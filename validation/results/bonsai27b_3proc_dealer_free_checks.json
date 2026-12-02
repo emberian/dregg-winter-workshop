@@ -1,7 +1,7 @@
 {
  "benchmark": "bonsai27b_full_layer0_3proc --dealer-free attack checks",
  "commit": "2f3cda4",
- "box": "bb2 (bb2-aux queue)",
+ "box": "epyc_milan (epyc_milan-aux queue)",
  "tokens": 2,
  "threads_per_process": 4,
  "script": "validation/results/bonsai27b_3proc_dealer_free_checks.sh",

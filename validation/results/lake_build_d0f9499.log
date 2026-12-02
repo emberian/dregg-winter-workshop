@@ -1,4 +1,4 @@
-# lake build at d0f9499 on hbox, Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
+# lake build at d0f9499 on i9_12900, Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9, Release)
 ✔ [2/36] Built Hfhss.C127OutputSwitch (1.1s)
 ✔ [4/36] Built Hfhss.TracedMatrixHss (2.4s)
 ✔ [6/36] Built Hfhss.Riesel61 (2.8s)
@@ -12,7 +12,7 @@ info: Hfhss/VectorSplineAndOneHot.lean:597:0: 'Hfhss.VectorSpline.vector_payload
 info: Hfhss/VectorSplineAndOneHot.lean:598:0: 'Hfhss.VectorSpline.vector_payload_recombine_additive' depends on axioms: [propext, Classical.choice, Quot.sound]
 info: Hfhss/VectorSplineAndOneHot.lean:599:0: 'Hfhss.VectorSpline.recombine_deg2_eq_spline' depends on axioms: [propext, Classical.choice, Quot.sound]
 info: Hfhss/VectorSplineAndOneHot.lean:600:0: 'Hfhss.VectorSpline.recombine_deg3_eq_spline' depends on axioms: [propext, Classical.choice, Quot.sound]
-info: Hfhss/VectorSplineAndOneHot.lean:601:0: 'Hfhss.VectorSpline.tooth_unit_sum_is_not_one_hot' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: Hfhss/VectorSplineAndOneHot.lean:601:0: 'Hfhss.VectorSpline.rejects_unit_sum_is_not_one_hot' depends on axioms: [propext, Classical.choice, Quot.sound]
 info: Hfhss/VectorSplineAndOneHot.lean:602:0: 'Hfhss.FinFieldSpec.one_hot_sketch_complete' depends on axioms: [propext, Quot.sound]
 info: Hfhss/VectorSplineAndOneHot.lean:603:0: 'Hfhss.FinFieldSpec.one_hot_sketch_soundness' depends on axioms: [propext, Classical.choice, Quot.sound]
 info: Hfhss/VectorSplineAndOneHot.lean:604:0: 'Hfhss.VectorSpline.one_hot_sketch_soundness_fp61' depends on axioms: [propext, Classical.choice, Quot.sound]
@@ -20,14 +20,14 @@ info: Hfhss/VectorSplineAndOneHot.lean:604:0: 'Hfhss.VectorSpline.one_hot_sketch
 info: Hfhss/AuthenticatedShares.lean:262:0: 'Hfhss.FinFieldSpec.mac_stream_forgery_le_one' depends on axioms: [propext, Quot.sound]
 info: Hfhss/AuthenticatedShares.lean:263:0: 'Hfhss.AuthShares.mac_stream_forgery_fp61' depends on axioms: [propext, Classical.choice, Quot.sound]
 info: Hfhss/AuthenticatedShares.lean:264:0: 'Hfhss.AuthShares.auth_pair_mac_sum' depends on axioms: [propext, Classical.choice, Quot.sound]
-info: Hfhss/AuthenticatedShares.lean:265:0: 'Hfhss.AuthShares.tooth_mac_check_discriminates' depends on axioms: [propext, Classical.choice, Quot.sound]
+info: Hfhss/AuthenticatedShares.lean:265:0: 'Hfhss.AuthShares.rejects_mac_check_discriminates' depends on axioms: [propext, Classical.choice, Quot.sound]
 ℹ [20/36] Built Hfhss.VerifiedGates (1.0s)
 info: Hfhss/VerifiedGates.lean:220:0: 'Hfhss.VerifiedGates.trunc_lin_exact' depends on axioms: [propext, Quot.sound]
 info: Hfhss/VerifiedGates.lean:221:0: 'Hfhss.VerifiedGates.range_check_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
 info: Hfhss/VerifiedGates.lean:222:0: 'Hfhss.VerifiedGates.range_out_of_domain_hi' depends on axioms: [propext, Classical.choice, Quot.sound]
 info: Hfhss/VerifiedGates.lean:223:0: 'Hfhss.VerifiedGates.range_out_of_domain_lo' depends on axioms: [propext, Classical.choice, Quot.sound]
 info: Hfhss/VerifiedGates.lean:224:0: 'Hfhss.FinFieldSpec.root_poly_zero' depends on axioms: [propext]
-info: Hfhss/VerifiedGates.lean:225:0: 'Hfhss.VerifiedGates.tooth_range_tuple_sacrifice' depends on axioms: [propext, Quot.sound]
+info: Hfhss/VerifiedGates.lean:225:0: 'Hfhss.VerifiedGates.rejects_range_tuple_sacrifice' depends on axioms: [propext, Quot.sound]
 ✔ [22/36] Built Hfhss.DarkPouw (16s)
 ✔ [24/36] Built Hfhss.ReceiverRerandomisation (466ms)
 ✔ [26/36] Built Hfhss.ThreeCustodianNoise (745ms)

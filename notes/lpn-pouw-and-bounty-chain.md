@@ -46,7 +46,7 @@ GPU outputs (`C'` and `MineStats` — best ticket, coordinates, winners, subtile
 | `u7_five_limb_recompose`, `half1_u7_acc_bounds`, `half2_u8_recompose_mod_m31`, `red31_fold_exact` | Exactness and zero-overflow bounds of `lpn_pouw.comp`'s 5-limb `u7`, 4-limb `u8` 7-diagonal Mersenne shifts, and double-fold `red31` |
 | `lpn_pouw_winning_tile_subtile_m31`, `lpn_pouw_pair_coheld_sound`, `m31_four_probes_exceed_123_bits` | Winning-tile sub-tile consistency and `< 2^-123` pair-coheld forgery bound against Miner + any single corrupt custodian `c : Fin 3` |
 | `lpn_pouw_e2e_exact`, `lpn_pouw_e2e_wrong_output_rare` | Full composition from 3-custodian LPN masking + K-slab mining + GPU denoising + `m_{12}` masking to exact integer `X W` |
-| `#tooth` falsifiers | `tooth_m31_noninvertible_er_collides`, `tooth_missing_denoise_term_wrong_m31`, `tooth_single_probe_set_forged_by_corrupt_custodian`, `tooth_lpn_pouw_output_wraps_without_range_check` |
+| `#falsifier` falsifiers | `rejects_m31_noninvertible_er_collides`, `rejects_missing_denoise_term_wrong_m31`, `rejects_single_probe_set_forged_by_corrupt_custodian`, `rejects_lpn_pouw_output_wraps_without_range_check` |
 
 ---
 

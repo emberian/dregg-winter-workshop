@@ -16,7 +16,7 @@
 //! Fixed point (fraction bits): inputs `x'` at `2^24` and `2^20`, gate at `2^17`, up at `2^18`, scores at `2^18`; every output at
 //! `2^24`.
 
-use super::mpc::ring::{Arith, Aw, Fm61, Fp61, Plane, Ring, Zm};
+use super::mpc::ring::{Arith, Aw, Fm61, Fp61, Plane, AuthRing, ZmExt2};
 use super::mpc::*;
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub};
 use dark_nonlin::vec_spline3pc::VecSplineTable;
@@ -90,9 +90,14 @@ impl Rsqrt {
         Self { fv, fy, y_int, newton: grow + 6, log2_inv_vmin }
     }
 
-    /// Two-plane exponent-seeded `rsqrt(v)` over `Zm`: multi-scale `spline_v2_with_flag` seed + 2 Newton steps
+    /// Two-plane exponent-seeded `rsqrt(v)` over `ZmExt2`: multi-scale `spline_v2_with_flag` seed + 2 Newton steps
     /// (`~16-22` online rounds instead of up to 443+ rounds of unseeded Newton).
-    pub fn eval_zm(&self, p: &mut Party, v: &Aw<Zm>) -> Aw<Zm> {
+    pub fn eval_zm(&self, p: &mut Party, v: &Aw<ZmExt2>) -> Aw<ZmExt2> {
+        let w_min = (2f64).powi(-(self.log2_inv_vmin as i32));
+        p.rsqrt_exp_zm_ext2(v, 1.0, w_min, self.fv, self.fv + 1, self.fy, self.y_int, 36)
+    }
+
+    pub fn eval_legacy_zm(&self, p: &mut Party, v: &Aw<super::mpc::ring::Zm>) -> Aw<super::mpc::ring::Zm> {
         let w_min = (2f64).powi(-(self.log2_inv_vmin as i32));
         p.rsqrt_exp_zm(v, 1.0, w_min, self.fv, self.fv + 1, self.fy, self.y_int, 36)
     }
@@ -249,28 +254,28 @@ pub fn soft_max(p: &mut Party, s: &Au, masked: &[bool], len: usize) -> Au {
 }
 
 // ------------------------------------------------------------------------------------------------------
-// Two-plane Zm ops (`trunc_rns` at 80 B/elem + guard-bucket `spline_v2` + 2-step exponent-seeded `rsqrt_exp_zm`)
+// Two-plane ZmExt2 ops (`trunc_rns` at 80 B/elem + guard-bucket `spline_v2` + 2-step exponent-seeded `rsqrt_exp_zm`)
 // ------------------------------------------------------------------------------------------------------
 
-fn tv_zm(p: &mut Party, x: &Aw<Zm>, vb: u32, s: u32) -> Aw<Zm> {
-    if s == 0 { x.clone() } else { Zm::trunc(p, x, vb, s, None) }
+fn tv_zm(p: &mut Party, x: &Aw<ZmExt2>, vb: u32, s: u32) -> Aw<ZmExt2> {
+    if s == 0 { x.clone() } else { ZmExt2::trunc_w(p, x, vb, s, None) }
 }
 
 fn row_sums_p<F: Plane>(x: &[u64], group: usize) -> Vec<u64> {
     x.chunks_exact(group).map(|c| c.iter().fold(0, |s, &v| F::add(s, v))).collect()
 }
 
-fn row_sums_zm(x: &Aw<Zm>, group: usize) -> Aw<Zm> {
+fn row_sums_zm(x: &Aw<ZmExt2>, group: usize) -> Aw<ZmExt2> {
     x.lin(|v| row_sums_p::<Fp61>(v, group), |v| row_sums_p::<Fm61>(v, group))
 }
 
-fn scale_zm(x: &Aw<Zm>, c: i128) -> Aw<Zm> {
-    let cf = Zm::from_i128(c);
-    Aw { v: x.v.iter().map(|&a| Zm::mul(a, cf)).collect(), m: x.m.iter().map(|&a| Zm::mul(a, cf)).collect() }
+fn scale_zm(x: &Aw<ZmExt2>, c: i128) -> Aw<ZmExt2> {
+    let cf = ZmExt2::from_i128(c);
+    x.scale(cf)
 }
 
 /// Two-plane `RMS_SCALE` (`trunc_rns` + 2-step exponent-seeded `Rsqrt::eval_zm`).
-pub fn rms_scale_zm(p: &mut Party, x20: &Aw<Zm>, c: &Aw<Zm>, d: usize) -> Aw<Zm> {
+pub fn rms_scale_zm(p: &mut Party, x20: &Aw<ZmExt2>, c: &Aw<ZmExt2>, d: usize) -> Aw<ZmExt2> {
     let rows = x20.len() / d;
     assert_eq!(c.len(), rows);
     let sq = p.square_r(x20); // x'^2 <= 1, at 2^40
@@ -287,7 +292,7 @@ pub fn rms_scale_zm(p: &mut Party, x20: &Aw<Zm>, c: &Aw<Zm>, d: usize) -> Aw<Zm>
 }
 
 /// Two-plane `RMS_NORM` (`trunc_rns` + 2-step exponent-seeded `Rsqrt::eval_zm`).
-pub fn rms_norm_zm(p: &mut Party, x: &Aw<Zm>, x20: &Aw<Zm>, c: &Aw<Zm>, d: usize) -> Aw<Zm> {
+pub fn rms_norm_zm(p: &mut Party, x: &Aw<ZmExt2>, x20: &Aw<ZmExt2>, c: &Aw<ZmExt2>, d: usize) -> Aw<ZmExt2> {
     assert_eq!(x20.len(), x.len());
     let ys = rms_scale_zm(p, x20, c, d);
     let pr = p.mul_rows_r(x, &ys, d);
@@ -296,36 +301,36 @@ pub fn rms_norm_zm(p: &mut Party, x: &Aw<Zm>, x20: &Aw<Zm>, c: &Aw<Zm>, d: usize
 }
 
 /// Two-plane `SILU` (`spline_to_v2` + `trunc_rns`).
-pub fn silu_op_zm(p: &mut Party, g: &Aw<Zm>) -> Aw<Zm> {
+pub fn silu_op_zm(p: &mut Party, g: &Aw<ZmExt2>) -> Aw<ZmExt2> {
     let t = [silu_table()];
     let spec = SplineSpec { tables: &t, tab_of: None, in_frac: GATE_FRAC, val_bits: GATE_FRAC + 6 };
-    (&p.spline_to_v2(&spec, &g.to_au2(), OUT_FRAC, 7)).into()
+    (&p.spline_to_v2_ext2(&spec, &g.to_au2_ext(), OUT_FRAC, 7)).into()
 }
 
 /// Two-plane `SWIGLU` (`spline_to_v2` + 1-round `mul_r` + `trunc_rns`).
-pub fn swiglu_op_zm(p: &mut Party, g: &Aw<Zm>, u: &Aw<Zm>) -> Aw<Zm> {
+pub fn swiglu_op_zm(p: &mut Party, g: &Aw<ZmExt2>, u: &Aw<ZmExt2>) -> Aw<ZmExt2> {
     let s = silu_op_zm(p, g);
     let pr = p.mul_r(&s, u);
     tv_zm(p, &pr, 42 + 15, 42 - OUT_FRAC)
 }
 
 /// Two-plane `GEGLU` (`spline_to_v2` + 1-round `mul_r` + `trunc_rns`).
-pub fn geglu_op_zm(p: &mut Party, g: &Aw<Zm>, u: &Aw<Zm>) -> Aw<Zm> {
+pub fn geglu_op_zm(p: &mut Party, g: &Aw<ZmExt2>, u: &Aw<ZmExt2>) -> Aw<ZmExt2> {
     let t = [gelu_table()];
     let spec = SplineSpec { tables: &t, tab_of: None, in_frac: GATE_FRAC, val_bits: GATE_FRAC + 6 };
-    let s: Aw<Zm> = (&p.spline_to_v2(&spec, &g.to_au2(), OUT_FRAC, 7)).into();
+    let s: Aw<ZmExt2> = (&p.spline_to_v2_ext2(&spec, &g.to_au2_ext(), OUT_FRAC, 7)).into();
     let pr = p.mul_r(&s, u);
     tv_zm(p, &pr, 42 + 15, 42 - OUT_FRAC)
 }
 
 /// Two-plane `SOFT_MAX` (`spline_to_v2` + 2-step exponent-seeded `Rsqrt::eval_zm` + `trunc_rns`).
-pub fn soft_max_zm(p: &mut Party, s: &Aw<Zm>, masked: &[bool], len: usize) -> Aw<Zm> {
+pub fn soft_max_zm(p: &mut Party, s: &Aw<ZmExt2>, masked: &[bool], len: usize) -> Aw<ZmExt2> {
     assert_eq!(masked.len(), s.len());
     let t = [exp_table()];
     let spec = SplineSpec { tables: &t, tab_of: None, in_frac: SCORE_FRAC, val_bits: SCORE_FRAC + 6 };
     let idx: Vec<usize> = (0..s.len()).filter(|&i| !masked[i]).collect();
-    let eu: Aw<Zm> = (&p.spline_to_v2(&spec, &s.gather(&idx).to_au2(), OUT_FRAC, 2)).into();
-    let mut e = Aw::<Zm>::zeros(s.len());
+    let eu: Aw<ZmExt2> = (&p.spline_to_v2_ext2(&spec, &s.gather(&idx).to_au2_ext(), OUT_FRAC, 2)).into();
+    let mut e = Aw::<ZmExt2>::zeros(s.len());
     for (k, &i) in idx.iter().enumerate() {
         e.v[i] = eu.v[k];
         e.m[i] = eu.m[k];

@@ -23,6 +23,7 @@
 //! Without `--sarvam` the weights are synthetic (`--shape`, default `256,64,16,4,64`). `--x-file`: `t x d` little-endian
 //! `f32` inputs (the post-attention RMSNorm output); default: Gaussian with standard deviation 0.5.
 
+use dark_pouw as protocol_api;
 #[allow(dead_code, unused_imports)]
 #[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
 mod mpc;

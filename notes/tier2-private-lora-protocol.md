@@ -36,7 +36,7 @@ Over both primes that is 797 MB (`HybridR2`) or 437 MB (`GaloisBsgs`). The keys 
 
 The result is exactly `X_q A B` over the integers while `|X_q A B| < t_0 t_1 / 2 = 2^40.98`. INT8 at `K = 3,584`, `r = 32` needs `2^36.7`. The worst-case noise of every stage, including the output after the switch (`2^36.9 < q_out / 2`), is checked by `check_noise` on every call. The exact integer chain is checked in `lean/Hfhss/C127OutputSwitch.lean`.
 
-**Why two output steps.** The switch to `q_out` runs after the `ModDown` to `q_0`. Its rounding (`t / 2 (1 + n gamma_W) = 2^36.9`) is the floor, so a 38-bit `q_out` is the smallest prime modulus that decrypts in the worst case (`tooth_c127_out_smaller_prime_fails`). It cuts the download from 66.1 to 44.8 MB per prime, against 264 MB for the four-component tensor modulo `Q`.
+**Why two output steps.** The switch to `q_out` runs after the `ModDown` to `q_0`. Its rounding (`t / 2 (1 + n gamma_W) = 2^36.9`) is the floor, so a 38-bit `q_out` is the smallest prime modulus that decrypts in the worst case (`rejects_c127_out_smaller_prime_fails`). It cuts the download from 66.1 to 44.8 MB per prime, against 264 MB for the four-component tensor modulo `Q`.
 
 ## 2. Threat model
 

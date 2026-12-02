@@ -79,9 +79,9 @@ residues, roots, tickets and shares; covered by the checks in section 3):
 | C++ joint rounding vs `JointRoundParams::round_entry` | same, 192 entries | all equal |
 | Cached-suffix Merkle build vs full build | same | same root and paths |
 | Vulkan transcript vs CPU miner, real `blk.0` gate and down, `T = 1, 4, 16, 64, 128` | `llama-dark-pouw-bench` on the i9-12900 + RX 6750 XT | bit-exact |
-| Short last row tile in the crate | `short_last_row_tile_transcript_product_cheater_and_proof` | passes; #tooth: a sub-tile row past `M` is rejected |
-| Joint-rounding window | `test-cmlwe` | exact at `|e| = Delta/4 - 1`; #tooth: 1,999 of 4,096 entries wrong at `Delta/2 - 1` |
-| 3-party round trip `K = 512, 5120, 17408` | `test-cmlwe` | `sum of shares = X W_int`; no single share equals `Z`; #tooth: a corrupted custodian partial is rejected |
+| Short last row tile in the crate | `short_last_row_tile_transcript_product_cheater_and_proof` | passes; #falsifier: a sub-tile row past `M` is rejected |
+| Joint-rounding window | `test-cmlwe` | exact at `|e| = Delta/4 - 1`; #falsifier: 1,999 of 4,096 entries wrong at `Delta/2 - 1` |
+| 3-party round trip `K = 512, 5120, 17408` | `test-cmlwe` | `sum of shares = X W_int`; no single share equals `Z`; #falsifier: a corrupted custodian partial is rejected |
 
 ## 4. Throughput
 

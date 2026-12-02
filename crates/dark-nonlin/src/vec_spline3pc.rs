@@ -22,7 +22,7 @@
 //!
 //! ## One-hot check
 //! A unit-sum test `sum_i v^{(0)}_i == 1` alone accepts `(1 - delta) e_alpha + delta e_{alpha+1}`
-//! ([`tests::tooth_old_unit_sum_accepts_blended_key_new_check_rejects`]). Here each evaluator pair holds a
+//! ([`tests::rejects_old_unit_sum_accepts_blended_key_new_check_rejects`]). Here each evaluator pair holds a
 //! pairwise seed the dealer never sees. After all correction words of a batch ([`ONE_HOT_BATCH`] gates) have
 //! arrived, the pair hashes that seed with their digest into a batch challenge `chi` ([`OneHotBatch`]) and
 //! per-gate coefficients `lambda, mu, nu, rho` ([`GateCoeffs`]), and checks, on shares,
@@ -52,7 +52,7 @@
 //! `beta_m = r_low^m` for the `r_low` of the authenticated mask (`mask_bound_payload` in
 //! `lean/Hfhss/MaskBinding.lean`: either the payload is `(S mod 2^F)^m`, or it has an entry off `alpha`, which the
 //! `mu` term catches except for at most one `lambda_m` and `K p61` of the `p61^2` pairs `(chi, mu)`:
-//! `vector_support_sound`; tooth `tooth_payload_component_off_support_rejected`, with a `mu = 0` control). The
+//! `vector_support_sound`; tooth `rejects_payload_component_off_support_rejected`, with a `mu = 0` control). The
 //! vector gate has no dealer-dealt Beaver triples, so its output is bound to the authenticated mask up to the
 //! assumptions in [`crate::mask_bind`] (honest MAC preprocessor; the key dealer may still substitute its own input
 //! share).
@@ -661,7 +661,7 @@ mod tests {
     /// A unit-sum test `sum_i u_i == 1` accepts a dealer key whose reconstruction is
     /// `(1 - delta) e_alpha + delta e_{alpha + 1}`; the one-hot check rejects it (and a single-slot shift).
     #[test]
-    fn tooth_old_unit_sum_accepts_blended_key_new_check_rejects() {
+    fn rejects_old_unit_sum_accepts_blended_key_new_check_rejects() {
         let g = AesGgm::new();
         for table in [VecSplineTable::quad256(-8.0, 16.0, silu), VecSplineTable::cubic64(-8.0, 16.0, silu)] {
             let k = table.buckets();
@@ -730,7 +730,7 @@ mod tests {
     /// A payload component off the support of `e_alpha` is caught by the `mu` term even though
     /// component 0 is a perfect unit vector.
     #[test]
-    fn tooth_payload_component_off_support_rejected() {
+    fn rejects_payload_component_off_support_rejected() {
         let g = AesGgm::new();
         let table = VecSplineTable::quad256(-8.0, 16.0, silu);
         let k = table.buckets();

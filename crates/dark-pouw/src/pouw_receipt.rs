@@ -827,7 +827,7 @@ impl SingleColumnPtq1Proof {
                 return Err(AuditReceiptError::ColumnTileAuthFailed(bl));
             }
             let leaf = ptq1_block_leaf_hash(bl, bj, &op.blocks, &op.q);
-            if !merkle_verify(expected_model_root, leaf, bl * tile_cols + bj, &op.path) {
+            if !merkle_verify(expected_model_root, leaf, bl * tile_cols + bj, &op.path, groups * tile_cols) {
                 return Err(AuditReceiptError::ColumnTileAuthFailed(bl));
             }
             let slice = &self.column_bytes[bl * COL_GROUP_BYTES..(bl + 1) * COL_GROUP_BYTES];

@@ -497,32 +497,32 @@ impl Ring for Zm {
 }
 
 /// Authenticated additive share over ring `R`: value shares `v` and MAC shares `m`, `sum_p m_p = Delta sum_p v_p`.
-pub struct Aw<R: Arith> {
+pub struct Aw<R: AuthRing> {
     pub v: Vec<R::E>,
-    pub m: Vec<R::E>,
+    pub m: Vec<R::Mac>,
 }
 
-impl<R: Arith> Clone for Aw<R> {
+impl<R: AuthRing> Clone for Aw<R> {
     fn clone(&self) -> Self {
         Self { v: self.v.clone(), m: self.m.clone() }
     }
 }
 
-impl<R: Arith> Default for Aw<R> {
+impl<R: AuthRing> Default for Aw<R> {
     fn default() -> Self {
         Self { v: Vec::new(), m: Vec::new() }
     }
 }
 
-impl<R: Arith> std::fmt::Debug for Aw<R> {
+impl<R: AuthRing> std::fmt::Debug for Aw<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Aw").field("ring", &R::NAME).field("v", &self.v).field("m", &self.m).finish()
     }
 }
 
-impl<R: Arith> Aw<R> {
+impl<R: AuthRing> Aw<R> {
     pub fn zeros(n: usize) -> Self {
-        Self { v: vec![R::zero(); n], m: vec![R::zero(); n] }
+        Self { v: vec![R::zero(); n], m: vec![R::mac_zero(); n] }
     }
     pub fn len(&self) -> usize {
         self.v.len()
@@ -534,27 +534,30 @@ impl<R: Arith> Aw<R> {
         Self { v: idx.iter().map(|&i| self.v[i]).collect(), m: idx.iter().map(|&i| self.m[i]).collect() }
     }
     pub fn add(&self, o: &Self) -> Self {
-        Self { v: R::vadd(&self.v, &o.v), m: R::vadd(&self.m, &o.m) }
+        Self { v: R::vadd(&self.v, &o.v), m: R::mac_vadd(&self.m, &o.m) }
     }
     pub fn sub(&self, o: &Self) -> Self {
-        Self { v: R::vsub(&self.v, &o.v), m: R::vsub(&self.m, &o.m) }
+        Self { v: R::vsub(&self.v, &o.v), m: R::mac_vsub(&self.m, &o.m) }
+    }
+    pub fn scale(&self, c: R::E) -> Self {
+        Self { v: self.v.iter().map(|&v| R::mul(v, c)).collect(), m: self.m.iter().map(|&m| R::mac_scale(c, m)).collect() }
     }
     pub fn neg(&self) -> Self {
-        Self { v: R::vneg(&self.v), m: R::vneg(&self.m) }
+        Self { v: R::vneg(&self.v), m: self.m.iter().copied().map(R::mac_neg).collect() }
     }
     pub fn extend(&mut self, o: &Self) {
         self.v.extend_from_slice(&o.v);
         self.m.extend_from_slice(&o.m);
     }
     pub fn is_zero(&self) -> bool {
-        self.v.iter().chain(&self.m).all(|&x| x == R::zero())
+        self.v.iter().all(|&x| x == R::zero()) && self.m.iter().all(|&m| m == R::mac_zero())
     }
 }
 
-impl<R: Ring> Aw<R> {
+impl<R: AuthRing> Aw<R> {
     /// The same plane-wise linear map on value and MAC shares ([`Ring::lin`]).
     pub fn lin(&self, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> Self {
-        Self { v: R::lin(&self.v, &fp, &fq), m: R::lin(&self.m, &fp, &fq) }
+        R::wire_lin(self, fp, fq)
     }
 }
 
@@ -631,64 +634,9 @@ impl Arith for ZmExt2 {
 
 /// Authenticated additive share over `Zm = F_p61 x F_m61` with `Ext2(p61) x Ext2(m61)` MACs:
 /// `v` holds 16-byte base-ring shares `(v_p, v_q)`, and `m` holds `Ext2` MAC shares `((m_p0, m_q0), (m_p1, m_q1))`.
-#[derive(Clone, Debug, Default)]
-pub struct AwExt2 {
-    pub v: Vec<(u64, u64)>,
-    pub m: Vec<ZmExt2Mac>,
-}
+pub type AwExt2 = Aw<ZmExt2>;
 
-impl AwExt2 {
-    pub fn zeros(n: usize) -> Self {
-        Self { v: vec![(0, 0); n], m: vec![ext2::zm_ext2_zero(); n] }
-    }
-    pub fn len(&self) -> usize {
-        debug_assert_eq!(self.v.len(), self.m.len());
-        self.v.len()
-    }
-    pub fn range(&self, r: std::ops::Range<usize>) -> Self {
-        Self { v: self.v[r.clone()].to_vec(), m: self.m[r].to_vec() }
-    }
-    pub fn gather(&self, idx: &[usize]) -> Self {
-        Self { v: idx.iter().map(|&i| self.v[i]).collect(), m: idx.iter().map(|&i| self.m[i]).collect() }
-    }
-    pub fn add(&self, o: &Self) -> Self {
-        Self {
-            v: Zm::vadd(&self.v, &o.v),
-            m: self.m.iter().zip(&o.m).map(|(&a, &b)| ext2::zm_ext2_add(a, b)).collect(),
-        }
-    }
-    pub fn sub(&self, o: &Self) -> Self {
-        Self {
-            v: Zm::vsub(&self.v, &o.v),
-            m: self.m.iter().zip(&o.m).map(|(&a, &b)| ext2::zm_ext2_sub(a, b)).collect(),
-        }
-    }
-    pub fn neg(&self) -> Self {
-        Self {
-            v: Zm::vneg(&self.v),
-            m: self.m.iter().map(|&a| ext2::zm_ext2_neg(a)).collect(),
-        }
-    }
-    pub fn extend(&mut self, o: &Self) {
-        self.v.extend_from_slice(&o.v);
-        self.m.extend_from_slice(&o.m);
-    }
-    pub fn is_zero(&self) -> bool {
-        self.v.iter().all(|&x| x == (0, 0)) && self.m.iter().all(|&m| m == ext2::zm_ext2_zero())
-    }
-    pub fn scale(&self, c: (u64, u64)) -> Self {
-        Self {
-            v: self.v.iter().map(|&x| Zm::mul(x, c)).collect(),
-            m: self.m.iter().map(|&m| ext2::zm_ext2_scale(c, m)).collect(),
-        }
-    }
-    pub fn lin(&self, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> Self {
-        let v = Zm::lin(&self.v, &fp, &fq);
-        let (m0, m1): (Vec<(u64, u64)>, Vec<(u64, u64)>) = self.m.iter().copied().unzip();
-        let y0 = Zm::lin(&m0, &fp, &fq);
-        let y1 = Zm::lin(&m1, &fp, &fq);
-        Self { v, m: y0.into_iter().zip(y1).collect() }
-    }
+impl Aw<ZmExt2> {
     pub fn to_au2_ext(&self) -> Au2Ext {
         let n = self.v.len();
         let (mut pv, mut qv, mut pm0, mut qm0, mut pm1, mut qm1) =
@@ -726,23 +674,22 @@ pub trait AuthRing: Arith {
     const MAC_BYTES: usize;
     const IS_TWO_PLANE: bool;
     type Mac: Copy + Default + PartialEq + std::fmt::Debug + Send + Sync + 'static;
-    type Wire: Clone + Default + std::fmt::Debug + Send + Sync;
 
-    fn wire_new(v: Vec<Self::E>, m: Vec<Self::Mac>) -> Self::Wire;
-    fn wire_zeros(n: usize) -> Self::Wire;
-    fn wire_len(w: &Self::Wire) -> usize;
-    fn wire_v(w: &Self::Wire) -> &[Self::E];
-    fn wire_m(w: &Self::Wire) -> &[Self::Mac];
-    fn wire_v_mut(w: &mut Self::Wire) -> &mut Vec<Self::E>;
-    fn wire_m_mut(w: &mut Self::Wire) -> &mut Vec<Self::Mac>;
-    fn wire_range(w: &Self::Wire, r: std::ops::Range<usize>) -> Self::Wire;
-    fn wire_gather(w: &Self::Wire, idx: &[usize]) -> Self::Wire;
-    fn wire_add(a: &Self::Wire, b: &Self::Wire) -> Self::Wire;
-    fn wire_sub(a: &Self::Wire, b: &Self::Wire) -> Self::Wire;
-    fn wire_neg(a: &Self::Wire) -> Self::Wire;
-    fn wire_extend(a: &mut Self::Wire, b: &Self::Wire);
-    fn wire_is_zero(a: &Self::Wire) -> bool;
-    fn wire_lin(a: &Self::Wire, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> Self::Wire;
+    fn wire_new(v: Vec<Self::E>, m: Vec<Self::Mac>) -> Aw<Self>;
+    fn wire_zeros(n: usize) -> Aw<Self>;
+    fn wire_len(w: &Aw<Self>) -> usize;
+    fn wire_v(w: &Aw<Self>) -> &[Self::E];
+    fn wire_m(w: &Aw<Self>) -> &[Self::Mac];
+    fn wire_v_mut(w: &mut Aw<Self>) -> &mut Vec<Self::E>;
+    fn wire_m_mut(w: &mut Aw<Self>) -> &mut Vec<Self::Mac>;
+    fn wire_range(w: &Aw<Self>, r: std::ops::Range<usize>) -> Aw<Self>;
+    fn wire_gather(w: &Aw<Self>, idx: &[usize]) -> Aw<Self>;
+    fn wire_add(a: &Aw<Self>, b: &Aw<Self>) -> Aw<Self>;
+    fn wire_sub(a: &Aw<Self>, b: &Aw<Self>) -> Aw<Self>;
+    fn wire_neg(a: &Aw<Self>) -> Aw<Self>;
+    fn wire_extend(a: &mut Aw<Self>, b: &Aw<Self>);
+    fn wire_is_zero(a: &Aw<Self>) -> bool;
+    fn wire_lin(a: &Aw<Self>, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> Aw<Self>;
 
     fn enc(v: &[Self::E]) -> Vec<u8>;
     fn dec(b: &[u8]) -> Vec<Self::E>;
@@ -767,10 +714,10 @@ pub trait AuthRing: Arith {
     fn mac_words(v: &[Self::Mac], out: &mut Vec<u64>);
     fn key_mac(p: &Party, i: usize) -> Self::Mac;
 
-    fn trunc_w(p: &mut Party, x: &Self::Wire, vb: u32, s: u32, dealer: Option<usize>) -> Self::Wire;
-    fn open_trunc_w(p: &mut Party, d: usize, w: &Self::Wire, tclass: &str) -> Vec<Self::E>;
-    fn pair_held_w(p: &mut Party, x: &Self::Wire, d: usize) -> Self::Wire;
-    fn ternary_gemm_w(codes: &linear::Codes, q: &[i128], n: usize, k: usize, x: &Self::Wire, t: usize) -> Self::Wire;
+    fn trunc_w(p: &mut Party, x: &Aw<Self>, vb: u32, s: u32, dealer: Option<usize>) -> Aw<Self>;
+    fn open_trunc_w(p: &mut Party, d: usize, w: &Aw<Self>, tclass: &str) -> Vec<Self::E>;
+    fn pair_held_w(p: &mut Party, x: &Aw<Self>, d: usize) -> Aw<Self>;
+    fn ternary_gemm_w(codes: &linear::Codes, q: &[i128], n: usize, k: usize, x: &Aw<Self>, t: usize) -> Aw<Self>;
     fn matmul_fast_w(x: &[Self::E], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::E>;
     fn mac_matmul_right(x: &[Self::E], my: &[Self::Mac], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac>;
     fn mac_matmul_left(mx: &[Self::Mac], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac>;
@@ -782,7 +729,6 @@ impl<R: Ring> AuthRing for R {
     const MAC_BYTES: usize = <R as Ring>::BYTES;
     const IS_TWO_PLANE: bool = <R as Ring>::BYTES == 16;
     type Mac = R::E;
-    type Wire = Aw<R>;
 
     fn wire_new(v: Vec<Self::E>, m: Vec<Self::Mac>) -> Aw<R> {
         Aw { v, m }
@@ -827,7 +773,7 @@ impl<R: Ring> AuthRing for R {
         a.is_zero()
     }
     fn wire_lin(a: &Aw<R>, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> Aw<R> {
-        a.lin(fp, fq)
+        Aw { v: R::lin(&a.v, &fp, &fq), m: R::lin(&a.m, &fp, &fq) }
     }
     fn enc(v: &[Self::E]) -> Vec<u8> {
         <R as Ring>::enc(v)
@@ -900,7 +846,6 @@ impl AuthRing for ZmExt2 {
     const MAC_BYTES: usize = 32;
     const IS_TWO_PLANE: bool = true;
     type Mac = ZmExt2Mac;
-    type Wire = AwExt2;
 
     fn wire_new(v: Vec<(u64, u64)>, m: Vec<ZmExt2Mac>) -> AwExt2 {
         AwExt2 { v, m }
@@ -945,7 +890,10 @@ impl AuthRing for ZmExt2 {
         a.is_zero()
     }
     fn wire_lin(a: &AwExt2, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> AwExt2 {
-        a.lin(fp, fq)
+        let v = Zm::lin(&a.v, &fp, &fq);
+        let (m0, m1): (Vec<_>, Vec<_>) = a.m.iter().copied().unzip();
+        let m = Zm::lin(&m0, &fp, &fq).into_iter().zip(Zm::lin(&m1, &fp, &fq)).collect();
+        Aw { v, m }
     }
     fn enc(v: &[(u64, u64)]) -> Vec<u8> {
         <Zm as Ring>::enc(v)
@@ -1028,7 +976,7 @@ impl AuthRing for ZmExt2 {
 /// `F = Fp61`.
 pub mod linear {
     use super::*;
-    use dark_pouw::bonsai_ternary_pouw::GROUP;
+    use super::super::protocol_api::bonsai_ternary_pouw::GROUP;
 
     /// [`dark_pouw::bonsai_ternary_pouw::signed_fwht_fp61`] over the plane `F`: `x <- H_block (signs * x)` per block.
     pub fn signed_fwht<F: Plane>(x: &mut [u64], signs: &[i8], block: usize) {
@@ -1486,7 +1434,7 @@ pub mod linear {
         if m == 0 || n == 0 || k == 0 {
             return vec![0u64; m * n];
         }
-        let nth = dark_pouw::par::num_threads().max(1);
+        let nth = super::super::protocol_api::par::num_threads().max(1);
         if m * n <= 256 && k >= 512 && nth > 1 {
             let chunks = nth.min(k / 256).max(1);
             let step = k.div_ceil(chunks);
@@ -1689,7 +1637,7 @@ mod tests {
     fn ternary_gemm_single_unpack_matches_four_plane_gemms() {
         let mut st = Stream::new(&[0x42; 32], "ring/tgemm-test", 0);
         let (n, k, t) = (37usize, 256usize, 3usize);
-        let g = k / dark_pouw::bonsai_ternary_pouw::GROUP;
+        let g = k / super::super::protocol_api::bonsai_ternary_pouw::GROUP;
         let raw_codes: Vec<i8> = (0..n * k).map(|_| (st.below(3) as i8) - 1).collect();
         let q: Vec<i128> = (0..n * g).map(|_| st.below(1 << 20) as i128 - (1 << 19)).collect();
         let x = Aw::<Zm> { v: Zm::rands(&mut st, t * k), m: Zm::rands(&mut st, t * k) };
@@ -1779,7 +1727,7 @@ mod tests {
 
         // Single-unpack 6-stream ternary GEMM over ZmExt2 matches plane-wise AwExt2::lin.
         let (n, k, t) = (37usize, 256usize, 3usize);
-        let g = k / dark_pouw::bonsai_ternary_pouw::GROUP;
+        let g = k / super::super::protocol_api::bonsai_ternary_pouw::GROUP;
         let raw_codes: Vec<i8> = (0..n * k).map(|_| (st.below(3) as i8) - 1).collect();
         let q: Vec<i128> = (0..n * g).map(|_| st.below(1 << 20) as i128 - (1 << 19)).collect();
         let x = AwExt2 {

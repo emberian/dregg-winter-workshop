@@ -6,27 +6,27 @@ import Hfhss.Riesel61
 
 Standalone mechanization of:
 1. Exact 1-corruption modular mask bijection `(x + r) mod M` on `Fin M`, together with
-   non-vacuity falsifiers `#tooth tooth_dealer_seeing_hatx_leaks_x` and
-   `#tooth tooth_colluding_evaluators_unmask` establishing the exact 1-corrupt-custodian bound.
+   non-vacuity falsifiers `#falsifier rejects_dealer_seeing_hatx_leaks_x` and
+   `#falsifier rejects_colluding_evaluators_unmask` establishing the exact 1-corrupt-custodian bound.
 2. Exact cyclic `DPF`-shifted LUT evaluation identity
    `∑_{i : Fin K} dpf(i) * T[(i + hat_x) mod K] = T[x]` over any `LawfulCommRing`.
 3. Quintic extension `B61Ext5` SPDZ linear MAC preimage uniqueness and exact forgery probability
    bound `RatProb 1 / p61^5 < 1 / 2^304`.
 -/
 
-namespace Hfhss
+namespace Hfhss.VerifiableDcfSpline
 
-/-- Elaboration-time `#tooth` audit gate: verifies a falsifier/counterexample theorem exists,
+/-- Elaboration-time `#falsifier` audit gate: verifies a falsifier/counterexample theorem exists,
     is non-trivial (not `True`), and uses zero `sorryAx`. -/
-elab "#tooth " id:ident : command => do
+elab "#falsifier " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
   let env ← Lean.getEnv
   let some ci := env.find? declName
     | throwError "unknown declaration '{declName}'"
   if ci.hasValue && ci.value!.hasSorry then
-    throwError "#tooth audit failed: '{declName}' contains sorryAx"
+    throwError "#falsifier audit failed: '{declName}' contains sorryAx"
   if ci.type.isConstOf ``True then
-    throwError "#tooth audit failed: '{declName}' has trivial type True"
+    throwError "#falsifier audit failed: '{declName}' has trivial type True"
 
 /-! ## 1. Exact 1-Corruption Mask Bijection & Privacy Threshold Falsifiers -/
 
@@ -114,7 +114,7 @@ theorem mask_bijection_unique (M : Nat) [NeZero M] (x hat_x : Fin M) :
 
 /-- Falsifier 1: if an evaluator sends `hat_x = (x + r) mod M` back to Dealer `c` (who knows `r`),
     Dealer `c` deterministically recovers `x` and distinguishes any `x0 ≠ x1`. -/
-theorem tooth_dealer_seeing_hatx_leaks_x (M : Nat) [NeZero M] (x0 x1 r : Fin M) (hne : x0 ≠ x1) :
+theorem rejects_dealer_seeing_hatx_leaks_x (M : Nat) [NeZero M] (x0 x1 r : Fin M) (hne : x0 ≠ x1) :
     subMod M (addMod M x0 r) r = x0 ∧
     subMod M (addMod M x1 r) r = x1 ∧
     addMod M x0 r ≠ addMod M x1 r := by
@@ -125,11 +125,11 @@ theorem tooth_dealer_seeing_hatx_leaks_x (M : Nat) [NeZero M] (x0 x1 r : Fin M) 
   rw [heq] at h0
   exact hne (h0.symm.trans h1)
 
-#tooth tooth_dealer_seeing_hatx_leaks_x
+#falsifier rejects_dealer_seeing_hatx_leaks_x
 
 /-- Falsifier 2: if both Evaluators `EvalA` and `EvalB` collude (combining `(rA, rB)` or `-r`
     from DPF keys with `hat_x`), they unmask `x = (xc + xA + xB) mod M`. -/
-theorem tooth_colluding_evaluators_unmask (M : Nat) [NeZero M]
+theorem rejects_colluding_evaluators_unmask (M : Nat) [NeZero M]
     (xc xA xB rc rA rB : Fin M) :
     let x := addMod M (addMod M xc xA) xB
     let r := addMod M (addMod M rc rA) rB
@@ -151,7 +151,7 @@ theorem tooth_colluding_evaluators_unmask (M : Nat) [NeZero M]
     have hsum : (M - r.val) + (x.val + r.val) = x.val + M := by omega
     rw [hsum, Nat.add_mod_right, Nat.mod_eq_of_lt hx]
 
-#tooth tooth_colluding_evaluators_unmask
+#falsifier rejects_colluding_evaluators_unmask
 
 /-! ## 2. Exact Cyclic `DPF`-Shifted LUT Identity over Any `LawfulCommRing` -/
 
@@ -257,7 +257,7 @@ theorem finSum_dpfUnit_mul {R : Type u} [inst : LawfulCommRing R] :
           rw [dpfUnit_eq_one hi', dpfUnit_eq_one hi]
         · have hi' : (⟨i.val, Nat.lt_succ_of_lt i.isLt⟩ : Fin (k + 1)) ≠ alpha := by
             intro heq
-            have hv : i.val = alpha'.val := congrArg Fin.val heq
+            have hv : i.val = alpha.val := congrArg (fun j : Fin (k + 1) => j.val) heq
             exact hi (Fin.ext hv)
           rw [dpfUnit_eq_zero hi', dpfUnit_eq_zero hi]
       rw [hprefix, finSum_dpfUnit_mul k alpha' (fun i => g ⟨i.val, Nat.lt_succ_of_lt i.isLt⟩)]
@@ -370,7 +370,6 @@ theorem b61Ext5_spdz_mac_forgery_bound :
     RatProb.lt b61Ext5MacForgeryProb twoPowNeg304Prob := by
   refine ⟨rfl, rfl, ?_⟩
   dsimp [RatProb.lt, b61Ext5MacForgeryProb, twoPowNeg304Prob, RatProb.div]
-  rw [Nat.one_mul, Nat.one_mul]
-  exact two_pow_304_lt_p61_pow5
+  simpa only [Nat.one_mul] using two_pow_304_lt_p61_pow5
 
-end Hfhss
+end Hfhss.VerifiableDcfSpline

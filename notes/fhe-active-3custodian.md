@@ -10,7 +10,7 @@ Lean: `lean/Hfhss/ActiveFhe.lean`.
 Results:
 - `validation/results/bonsai27b_3proc_modeb_active_suite.json` (Mode B)
 - `validation/results/fhe_active_malicious_suite.json` (standalone)
-- `validation/results/fhe_active_bench.json` and `fhe_active_bench_bb2.json`
+- `validation/results/fhe_active_bench.json` and `fhe_active_bench_epyc_milan.json`
 
 Scheme: `Q5 = 251 * 241 * 239 * 233 * 229`, `d_LWE = 2048`, as in `dark_pouw::bonsai_ternary_pouw`. Threat model: three custodians, at most one malicious, security with abort. The miner is untrusted too.
 
@@ -54,7 +54,7 @@ The phase is never opened, so the decryption noise `E W` stays hidden and Mode B
 
 ## 4. Results
 
-### Mode B suite (`bonsai27b_full_layer0_3proc --suite-modeb`, real processes, 2 tokens, real layer-0 weights; result of record from hbox at `1c275c1`)
+### Mode B suite (`bonsai27b_full_layer0_3proc --suite-modeb`, real processes, 2 tokens, real layer-0 weights; result of record from i9_12900 at `1c275c1`)
 
 Honest: `cos(y, f64) = 0.99998`, about `11.5 s` per run on 2 threads per process. That is in line with the unchecked Mode B run on the same laptop (`29.5 s` under heavier load), but the two are not back-to-back measurements.
 
@@ -92,14 +92,14 @@ This harness releases the phase to the client and is not a private decryption. S
 
 ### Costs (`K = 6144`, `N = 5120`, `T = 96`)
 
-| | laptop, 2 threads | bb2, 32 threads |
+| | laptop, 2 threads | epyc_milan, 32 threads |
 |---|---:|---:|
 | fingerprints per co-held component | `164 KB` | |
 | co-holder: body-share check | `15.7 ms` | `3.5 ms` |
 | co-holder: partial-decryption check | `3.4 ms` | `1.6 ms` |
 | bytes per half | `3,840 B` | |
 
-The bb2 figures were taken under a load average of about 18 from other jobs.
+The epyc_milan figures were taken under a load average of about 18 from other jobs.
 
 ## 5. Flooding and what the client learns
 
@@ -120,7 +120,7 @@ So the proof path is deleted rather than kept half-built:
 - `dark-fhe-active/src/wf.rs`, the proof and key-share wire encodings, the bench's keygen section and the `dsig-field` / `dsig-lattice-pcs` dependencies;
 - the Lean statements that modeled it: `wf_extract_nowrap` and its tooth, the ternary zero-check, the quotient-digit bound, and the binding of co-held components to a published key.
 
-Its last measurements stay as historical records of the commits they name (`validation/results/fhe_active_bench.json` at `df6f910`, `fhe_active_bench_bb2.json` at `ba4f78c`). They were `518,700 B` at `K = 6144` (`379,144 B` at the `K = 256` test size) and not zero-knowledge. That was against a `64 KiB` target that no longer applies.
+Its last measurements stay as historical records of the commits they name (`validation/results/fhe_active_bench.json` at `df6f910`, `fhe_active_bench_epyc_milan.json` at `ba4f78c`). They were `518,700 B` at `K = 6144` (`379,144 B` at the `K = 256` test size) and not zero-knowledge. That was against a `64 KiB` target that no longer applies.
 
 If a deployment ever needs keys that are not pair-derived (custodians outside a single honest-majority MPC, or a public key for outside encryptors), it needs that proof back. It would then need zero-knowledge masking inside the PCS (a hiding commitment and a masked final opening) and a smaller PCS opening; the old breakdown put 58% of the bytes in the rank-12 commitments.
 

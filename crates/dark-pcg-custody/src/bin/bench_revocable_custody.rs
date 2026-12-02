@@ -70,7 +70,7 @@ fn scenario(owner: &mut Owner, rng: &mut OsEntropy, d: usize, realm_a: u64, real
     let zero_rejected = !RevocationProof::from_bytes(&[0u8; REVOCATION_PROOF_BYTES]).unwrap().verify();
     let mut raw = proof.to_bytes();
     raw[20] ^= 1;
-    let tooth_rejected = RevocationProof::from_bytes(&raw).map_or(true, |p| !p.verify()) && zero_rejected;
+    let rejects_rejected = RevocationProof::from_bytes(&raw).map_or(true, |p| !p.verify()) && zero_rejected;
 
     let t = Instant::now();
     let after = owner.query(realm_a, &probe)?.expect("MAC check");
@@ -89,14 +89,14 @@ fn scenario(owner: &mut Owner, rng: &mut OsEntropy, d: usize, realm_a: u64, real
         concat!(
             "{{\"d\":{},\"episodes\":{},\"target\":{},",
             "\"enroll_ms_mean\":{:.3},\"query_ms\":{:.3},\"query_after_revoke_ms\":{:.3},\"revoke_refresh_proof_ms\":{:.3},",
-            "\"proof_bytes\":{},\"proof_verify_us\":{:.2},\"proof_ok\":{},\"proof_tooth_rejected\":{},",
+            "\"proof_bytes\":{},\"proof_verify_us\":{:.2},\"proof_ok\":{},\"proof_rejects_rejected\":{},",
             "\"scores_exact\":{},\"auth_before\":{},\"auth_after\":{},",
             "\"counterfactual\":{{\"scores_after_eq_fresh\":{},\"scores_after_eq_before_minus_target\":{}}},",
             "\"owner_link_bytes\":{},\"scores_before\":{},\"scores_after\":{}}}"
         ),
         d, EPISODES, TARGET,
         mean, query_ms, query_after_ms, revoke_ms,
-        proof.wire_bytes(), verify_us, proof_ok, tooth_rejected,
+        proof.wire_bytes(), verify_us, proof_ok, rejects_rejected,
         exact_before,
         auth_before.map(|e| e.to_string()).unwrap_or("null".into()),
         auth_after.map(|e| e.to_string()).unwrap_or("null".into()),

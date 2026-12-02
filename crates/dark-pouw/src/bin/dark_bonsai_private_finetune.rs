@@ -10,8 +10,8 @@
 //!      - Mode A1: Deployed 54-bit `C127` GPU Matrix-FHE (`Standard128`, `n = 512`, `QP = 162b`)
 //!      - Mode A2: Native 30-bit `uint32` `C127` GPU Matrix-FHE (`Standard128`, `n = 512`, `QP = 120b`)
 //!      - Mode A3: Native 30-bit `uint32` `C127` GPU Matrix-FHE (`Everyday80`, `n = 256`, `QP = 120b`)
-//!      - Mode B:  Cached-Share 3-Custodian RSS/Beaver LoRA (`Fp61`, `0 B` weight traffic/tok, `< 1 ms`)
-//!   3. **Exact Combined Output & `#tooth` Rejection Suite:** Verifies `Y = X W_base + scale * (X A B)`
+//!      - Mode B:  Cached-Share 3-Custodian RSS/Beaver LoRA (two-plane extension MACs and cached adapter shares)
+//!   3. **Exact Combined Output & `#falsifier` Rejection Suite:** Verifies `Y = X W_base + scale * (X A B)`
 //!      entry-by-entry (`0` mismatches) and asserts rejection of tampered base, LPN, RSS LoRA, and FHE LoRA.
 //!
 //! Usage:
@@ -21,7 +21,7 @@ use dark_pouw::bonsai_ternary_pouw::{BonsaiPacked, IntWeight};
 use dark_pouw::private_finetune::{
     combine_base_and_lora_shares, combine_base_shares_and_fhe_lora, exact_hybrid_reference,
     fp61_to_i64, plan_base_round, run_base_dark_pouw, run_base_lpn, run_fhe30_lora,
-    run_fhe54_lora_gpu, share_x_fp61, CachedRssLora, FlexBaseKey, FlexCrt, SecurityProfile,
+    run_fhe54_lora_gpu, share_x_rns, CachedRssLora, FlexBaseKey, FlexCrt, SecurityProfile,
 };
 use dark_pouw::vulkan_miner::{Ptq1Weight, VulkanMiner};
 use dark_pouw::xof::SeedSource;
@@ -151,7 +151,7 @@ fn main() -> Result<(), String> {
     ];
 
     let mut shape_jsons = Vec::new();
-    let mut all_tooth_passed = true;
+    let mut all_rejects_passed = true;
 
     for (label, proj_key, k, n_out) in shapes {
         println!("\n--- Projection: {label} ({k} x {n_out}, rank r={rank}) ---");
@@ -226,7 +226,7 @@ fn main() -> Result<(), String> {
                 true,
             );
             let rejected = tamper_res.is_err();
-            all_tooth_passed &= rejected;
+            all_rejects_passed &= rejected;
             if profile == SecurityProfile::Standard128 {
                 base_tamper_rejected_128 = rejected;
             } else if lq == 1 {
@@ -255,32 +255,32 @@ fn main() -> Result<(), String> {
         }
 
         let (base_sh_ref, w_ref, x_ref) = saved_base_shares.take().unwrap();
-        let (want_base, want_lora, want_combined) = exact_hybrid_reference(&x_ref, &w_ref, &a_i8, &b_i8, t_tok, rank, lora_scale);
+        let (want_base, _, want_combined) = exact_hybrid_reference(&x_ref, &w_ref, &a_i8, &b_i8, t_tok, rank, lora_scale);
 
         // LPN base path check + tamper rejection
         let w_arc = Arc::new(w_ref.clone());
         let (lpn_out, lpn_tm) = run_base_lpn(Arc::clone(&w_arc), &x_ref, t_tok, &seeds, false)?;
         let lpn_mism = lpn_out.iter().zip(&want_base).filter(|(a, b)| a != b).count();
         let lpn_tamper_rej = run_base_lpn(w_arc, &x_ref, t_tok, &seeds, true).is_err();
-        all_tooth_passed &= lpn_mism == 0 && lpn_tamper_rej;
+        all_rejects_passed &= lpn_mism == 0 && lpn_tamper_rej;
         println!(
             "  [base lpn_std128    ] offline={:.1}ms mask={:.1}ms miner={:.1}ms settle={:.1}ms unmask={:.1}ms total={:.1}ms | mism={lpn_mism} tamper_rej={lpn_tamper_rej}",
             lpn_tm.offline_ms, lpn_tm.mask_ms, lpn_tm.miner_ms, lpn_tm.settle_ms, lpn_tm.unmask_ms, lpn_tm.total_ms
         );
 
         // 2. Private LoRA Mode B: Cached-Share 3-Custodian RSS/Beaver LoRA (0 B weight traffic/tok)
-        let (rss_lora, rss_deal_ms) = CachedRssLora::setup(&a_i8, &b_i8, k, rank, n_out, &seeds);
-        let x_sh = share_x_fp61(&x_ref, &seeds);
-        let (lora_sh, _macs, mut rss_tm) = rss_lora.eval_online(&x_sh, t_tok, &seeds, false)?;
+        let (mut rss_lora, rss_deal_ms) = CachedRssLora::setup(&a_i8, &b_i8, k, rank, n_out)?;
+        let x_sh = share_x_rns(&x_ref, &seeds);
+        let (lora_sh, mut rss_tm) = rss_lora.eval_online(&x_sh, t_tok, false)?;
         rss_tm.offline_deal_ms = rss_deal_ms;
         let comb_rss = combine_base_and_lora_shares(&base_sh_ref, &lora_sh, lora_scale);
         let rss_comb_mism = comb_rss.iter().zip(&want_combined).filter(|(a, b)| a != b).count();
-        let rss_tamper_rej = rss_lora.eval_online(&x_sh, t_tok, &seeds, true).is_err();
-        all_tooth_passed &= rss_comb_mism == 0 && rss_tamper_rej;
+        let rss_tamper_rej = rss_lora.eval_online(&x_sh, t_tok, true).is_err();
+        all_rejects_passed &= rss_comb_mism == 0 && rss_tamper_rej;
         println!(
             "  [lora rss_3custodian] deal={:.2}ms | online={:.3}ms (s1={:.3}ms s2={:.3}ms verify={:.3}ms) weight_B/tok={} | combined_mism={rss_comb_mism} tamper_rej={rss_tamper_rej}",
             rss_tm.offline_deal_ms, rss_tm.online_total_ms, rss_tm.online_a_ms, rss_tm.online_b_ms,
-            rss_tm.freivalds_mac_verify_ms, rss_tm.weight_traffic_bytes_per_tok
+            rss_tm.mac_verify_ms, rss_tm.weight_traffic_bytes_per_tok
         );
 
         // 3. Private LoRA Mode A: Zero-Trust Non-Interactive GPU Matrix-FHE (54-bit std128, 30-bit std128, 30-bit ev80)
@@ -311,11 +311,8 @@ fn main() -> Result<(), String> {
         fhe30_80_tm.exact_mismatches = comb_fhe30_80.iter().zip(&want_combined).filter(|(a, b)| a != b).count();
         assert_eq!(fhe30_80_tm.exact_mismatches, 0, "30-bit Everyday80 FHE LoRA combined output must be exact");
 
-        // Tampering 30-bit FHE LoRA ciphertext corrupts result.
-        let (fhe30_80_tamper, _) =
-            run_fhe30_lora(SecurityProfile::Everyday80, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, true)?;
-        let fhe_tamper_detected = fhe30_80_tamper != want_lora;
-        all_tooth_passed &= fhe_tamper_detected;
+        let fhe_tamper_detected = run_fhe30_lora(SecurityProfile::Everyday80, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, true).is_err();
+        all_rejects_passed &= fhe_tamper_detected;
 
         let ev80_speedup_vs_30_128 = fhe30_128_tm.server_total_ms / fhe30_80_tm.server_total_ms.max(1e-6);
         let ev80_speedup_vs_54 = fhe54_tm.server_total_ms / fhe30_80_tm.server_total_ms.max(1e-6);
@@ -355,8 +352,8 @@ fn main() -> Result<(), String> {
         );
         let _ = writeln!(
             sj,
-            "      \"lora_rss_3custodian\": {{\"offline_deal_ms\": {:.2}, \"online_a_ms\": {:.3}, \"online_b_ms\": {:.3}, \"freivalds_mac_verify_ms\": {:.3}, \"online_total_ms\": {:.3}, \"weight_traffic_bytes_per_tok\": {}, \"online_act_bytes_per_custodian\": {}, \"combined_exact_mismatches\": {rss_comb_mism}, \"tamper_rejected_before_release\": {rss_tamper_rej}}},",
-            rss_tm.offline_deal_ms, rss_tm.online_a_ms, rss_tm.online_b_ms, rss_tm.freivalds_mac_verify_ms,
+            "      \"lora_rss_3custodian\": {{\"offline_deal_ms\": {:.2}, \"online_a_ms\": {:.3}, \"online_b_ms\": {:.3}, \"mac_verify_ms\": {:.3}, \"online_total_ms\": {:.3}, \"weight_traffic_bytes_per_tok\": {}, \"online_act_bytes_per_custodian\": {}, \"combined_exact_mismatches\": {rss_comb_mism}, \"tamper_rejected_before_release\": {rss_tamper_rej}}},",
+            rss_tm.offline_deal_ms, rss_tm.online_a_ms, rss_tm.online_b_ms, rss_tm.mac_verify_ms,
             rss_tm.online_total_ms, rss_tm.weight_traffic_bytes_per_tok, rss_tm.online_act_bytes_per_custodian
         );
         let _ = writeln!(sj, "      \"lora_fhe54_std128\": {},", fmt_fhe(&fhe54_tm, SecurityProfile::fhe54_lora_params()));
@@ -367,17 +364,17 @@ fn main() -> Result<(), String> {
             "      \"fhe_ev80_speedup_vs_fhe30_128\": {ev80_speedup_vs_30_128:.3}, \"fhe_ev80_speedup_vs_fhe54_128\": {ev80_speedup_vs_54:.3},");
         let _ = writeln!(
             sj,
-            "      \"tooth_checks\": {{\"base_128_tamper_rejected\": {base_tamper_rejected_128}, \"base_80_tamper_rejected\": {base_tamper_rejected_80}, \"lpn_tamper_rejected\": {lpn_tamper_rej}, \"rss_lora_tamper_rejected\": {rss_tamper_rej}, \"fhe_lora_tamper_detected\": {fhe_tamper_detected}}}"
+            "      \"rejects_checks\": {{\"base_128_tamper_rejected\": {base_tamper_rejected_128}, \"base_80_tamper_rejected\": {base_tamper_rejected_80}, \"lpn_tamper_rejected\": {lpn_tamper_rej}, \"rss_lora_tamper_rejected\": {rss_tamper_rej}, \"fhe_lora_tamper_detected\": {fhe_tamper_detected}}}"
         );
         let _ = write!(sj, "    }}");
         shape_jsons.push(sj);
     }
 
-    assert!(all_tooth_passed, "every adversarial #tooth rejection check must pass");
+    assert!(all_rejects_passed, "every adversarial #falsifier rejection check must pass");
     println!("\nALL HYBRID BASE + PRIVATE-LORA EXACTNESS & #TOOTH CHECKS PASSED!");
 
     let full_json = format!(
-        "{{\n  \"what\": \"Hybrid Open-Base Dark-PoUW + Encrypted Private-LoRA Finetune on Ternary-Bonsai-2.5-27B Layer-0 shapes (Standard128 vs Everyday80)\",\n  \"gpu_device\": \"{gpu_device}\",\n  \"cpu_threads\": {},\n  \"t_tok\": {t_tok},\n  \"rank\": {rank},\n  \"lora_scale\": {lora_scale},\n  \"all_tooth_checks_passed\": {all_tooth_passed},\n  \"projections\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"what\": \"Hybrid Open-Base Dark-PoUW + Encrypted Private-LoRA Finetune on Ternary-Bonsai-2.5-27B Layer-0 shapes (Standard128 vs Everyday80)\",\n  \"gpu_device\": \"{gpu_device}\",\n  \"cpu_threads\": {},\n  \"t_tok\": {t_tok},\n  \"rank\": {rank},\n  \"lora_scale\": {lora_scale},\n  \"all_rejects_checks_passed\": {all_rejects_passed},\n  \"projections\": [\n{}\n  ]\n}}\n",
         dark_pouw::par::num_threads(),
         shape_jsons.join(",\n")
     );

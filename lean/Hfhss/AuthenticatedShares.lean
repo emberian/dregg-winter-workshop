@@ -30,15 +30,15 @@ evaluators `a`, `b` of dealer `d` is checked with the pair split `k_a = Δ_d + �
 
 namespace Hfhss
 
-elab "#tooth_as " id:ident : command => do
+elab "#falsifier_as " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
   let env ← Lean.getEnv
   let some ci := env.find? declName
     | throwError "unknown declaration '{declName}'"
   if ci.hasValue && ci.value!.hasSorry then
-    throwError "#tooth_as audit failed: '{declName}' contains sorryAx"
+    throwError "#falsifier_as audit failed: '{declName}' contains sorryAx"
   if ci.type.isConstOf ``True then
-    throwError "#tooth_as audit failed: '{declName}' has trivial type True"
+    throwError "#falsifier_as audit failed: '{declName}' has trivial type True"
 
 namespace AuthShares
 
@@ -235,31 +235,31 @@ theorem mac_stream_forgery_fp61 (K : Fp61) (errs : List (Fp61 × Fp61)) (p : Fp6
 
 /-- **Tooth over `Fp61`**: the check is not vacuous: with `K = 0`, `ε = 1`, `ε' = 5`, the key part `D = 5`
     is the forgery and `D = 0` is rejected. -/
-theorem tooth_mac_check_discriminates :
+theorem rejects_mac_check_discriminates :
     FinFieldSpec.macResidual fp61Field 0 1 5 5 = fp61Field.zero ∧
     FinFieldSpec.macResidual fp61Field 0 1 5 0 ≠ fp61Field.zero := by
   decide
 
 end AuthShares
 
-#tooth_as AuthShares.dealt_mac_sum
-#tooth_as AuthShares.auth_pair_mac_sum
-#tooth_as AuthShares.auth3_mac_sum
-#tooth_as AuthShares.beaver_mac_sum
-#tooth_as AuthShares.pair_check_honest
-#tooth_as FinFieldSpec.mac_forgery_le_one
-#tooth_as FinFieldSpec.mac_only_error_rejected
-#tooth_as FinFieldSpec.mac_stream_forgery_le_one
-#tooth_as FinFieldSpec.forgery_with_known_key
-#tooth_as FinFieldSpec.sacrifice_t_le_one
-#tooth_as FinFieldSpec.sacrifice_tau_le_one
-#tooth_as AuthShares.sacrifice_residual_eq
-#tooth_as AuthShares.mac_stream_forgery_fp61
-#tooth_as AuthShares.tooth_mac_check_discriminates
+#falsifier_as AuthShares.dealt_mac_sum
+#falsifier_as AuthShares.auth_pair_mac_sum
+#falsifier_as AuthShares.auth3_mac_sum
+#falsifier_as AuthShares.beaver_mac_sum
+#falsifier_as AuthShares.pair_check_honest
+#falsifier_as FinFieldSpec.mac_forgery_le_one
+#falsifier_as FinFieldSpec.mac_only_error_rejected
+#falsifier_as FinFieldSpec.mac_stream_forgery_le_one
+#falsifier_as FinFieldSpec.forgery_with_known_key
+#falsifier_as FinFieldSpec.sacrifice_t_le_one
+#falsifier_as FinFieldSpec.sacrifice_tau_le_one
+#falsifier_as AuthShares.sacrifice_residual_eq
+#falsifier_as AuthShares.mac_stream_forgery_fp61
+#falsifier_as AuthShares.rejects_mac_check_discriminates
 
 end Hfhss
 
 #print axioms Hfhss.FinFieldSpec.mac_stream_forgery_le_one
 #print axioms Hfhss.AuthShares.mac_stream_forgery_fp61
 #print axioms Hfhss.AuthShares.auth_pair_mac_sum
-#print axioms Hfhss.AuthShares.tooth_mac_check_discriminates
+#print axioms Hfhss.AuthShares.rejects_mac_check_discriminates

@@ -837,10 +837,10 @@ mod worstcase_noise_tests {
         assert_eq!(H_QPT6, 87_553_987_462_305); // hPt6_value
         let jr = JointRoundParams::pt6();
         assert_eq!((jr.msg_min(), jr.msg_max()), (-40_000_000, 43_497_988)); // pt6Bias, pt6MsgMax_value
-        assert_eq!(dec_worstcase_max_k(20), 688); // pt6_3c_worstcase_correct, tooth_pt6_3c_side_condition_k689
+        assert_eq!(dec_worstcase_max_k(20), 688); // pt6_3c_worstcase_correct, rejects_pt6_3c_side_condition_k689
         assert_eq!(dec_worstcase_max_k(21), 1376); // pt6_3c_worstcase_delta21
         assert_eq!(dec_worstcase_max_k(23), 5504); // pt6_3c_worstcase_delta23
-        assert!(!dec_worstcase_ok(1024, 20) && !dec_worstcase_ok(3584, 20)); // tooth_pt6_3c_side_condition_qwen35
+        assert!(!dec_worstcase_ok(1024, 20) && !dec_worstcase_ok(3584, 20)); // rejects_pt6_3c_side_condition_qwen35
         assert!(dec_worstcase_ok(1024, 21) && dec_worstcase_ok(3584, 23));
         let j21 = JointRoundParams::new(Q_PT6, 21, 20_874_497);
         let j23 = JointRoundParams::new(Q_PT6, 23, 5_218_624);
@@ -868,7 +868,7 @@ mod worstcase_noise_tests {
     /// Tooth: one term past the bound, the same real rounding returns a wrong message for some dealer pad, for
     /// both signs of the noise, at `Delta = 2^20` (`K = 689`, below either qwen35 width) and at the raised `Delta`.
     #[test]
-    fn tooth_one_term_past_the_bound_rounds_wrong() {
+    fn rejects_one_term_past_the_bound_rounds_wrong() {
         for (jr, k) in [
             (JointRoundParams::pt6(), dec_worstcase_max_k(20) + 1),
             (JointRoundParams::new(Q_PT6, 21, 20_874_497), dec_worstcase_max_k(21) + 1),
@@ -940,10 +940,10 @@ mod worstcase_noise_tests {
         assert_ne!(got20, got);
     }
 
-    /// The Lean counterexample (`tooth_pt6_3c_k689_counterexample`): at `K = 689` and `e = -3 * 127 * 689` the
+    /// The Lean counterexample (`rejects_pt6_3c_k689_counterexample`): at `K = 689` and `e = -3 * 127 * 689` the
     /// integer `floor((Delta m + e + offset) / Delta) - bias` itself is `m - 1`.
     #[test]
-    fn tooth_k689_counterexample_matches_lean() {
+    fn rejects_k689_counterexample_matches_lean() {
         let jr = JointRoundParams::pt6();
         let x = (jr.delta() as i128) * (jr.m_bias as i128) + (jr.delta() / 4) as i128 - (3 * 127 * 689) as i128;
         assert!(x.rem_euclid(jr.delta() as i128) >= (jr.delta() / 2) as i128);

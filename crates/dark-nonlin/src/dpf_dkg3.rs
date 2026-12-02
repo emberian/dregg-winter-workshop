@@ -1474,7 +1474,7 @@ mod tests {
     /// share and `-e` into another so that the residuals cancel for every challenge. Each item's residual is now
     /// weighted, so this is rejected, in both rings.
     #[test]
-    fn tooth_shadow_errors_cannot_cancel() {
+    fn rejects_shadow_errors_cannot_cancel() {
         let sh = SHAPES[0];
         let (per, _) = helper_layout_b(&sh, 0);
         for ring in [false, true] {
@@ -1580,7 +1580,7 @@ mod tests {
     /// (B's pad for gate 5, level 2) passes the sacrifice, but gate 5's keys differ from the dealer's and its vector
     /// is not one-hot; every other gate still matches.
     #[test]
-    fn tooth_corrupt_helper_pad_breaks_only_that_gate() {
+    fn rejects_corrupt_helper_pad_breaks_only_that_gate() {
         let g = AesGgm::new();
         let sh = SHAPES[0];
         let n = 8;
@@ -1609,7 +1609,7 @@ mod tests {
     /// the one-hot test, but the mask is two buckets away from the keys' point: the dealer's keys for the mask the
     /// evaluators hold differ from theirs, so the gate evaluates the wrong bucket.
     #[test]
-    fn tooth_helper_product_error_caught_by_sacrifice() {
+    fn rejects_helper_product_error_caught_by_sacrifice() {
         let g = AesGgm::new();
         let sh = SHAPES[0];
         let n = 4;
@@ -1635,7 +1635,7 @@ mod tests {
     /// Tooth for the sacrifice on OLEs: a helper that corrupts B's share of the payload cross term `l_A l_B` of gate 1
     /// is rejected. With the sacrifice off, the keys stay one-hot but the `r_low^2` payload is wrong.
     #[test]
-    fn tooth_helper_payload_ole_error_caught_by_sacrifice() {
+    fn rejects_helper_payload_ole_error_caught_by_sacrifice() {
         let g = AesGgm::new();
         let sh = SHAPES[0];
         let n = 3;

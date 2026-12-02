@@ -4,9 +4,9 @@ export PATH=$HOME/.cargo/bin:$PATH
 set -e
 cd ~/hfhss-df; git fetch -q origin; git checkout -q 9855543; test "$(git rev-parse --short HEAD)" = 9855543 || { echo "checkout failed"; exit 1; }; cd crates/dark-pouw
 O=/tmp/dfstudy; rm -rf $O; mkdir -p $O; S=$O/summary.txt; : > $S
-CARGO_BUILD_JOBS=12 SWARM_MEM_MAX=32G swarm-build cargo test -q --release --bin bonsai27b_full_layer0_3proc pcgcorr::tests > $O/unit.log 2>&1 && echo "unit: ok" >> $S || echo "unit: FAILED" >> $S
+CARGO_BUILD_JOBS=12 cargo test -q --release --bin bonsai27b_full_layer0_3proc pcgcorr::tests > $O/unit.log 2>&1 && echo "unit: ok" >> $S || echo "unit: FAILED" >> $S
 grep -E "test result|panicked" $O/unit.log >> $S
-RUSTFLAGS="-C target-cpu=native" SWARM_MEM_MAX=48G swarm-build cargo build -q --release --bin bonsai27b_full_layer0_3proc
+RUSTFLAGS="-C target-cpu=native" cargo build -q --release --bin bonsai27b_full_layer0_3proc
 set +e
 B=./target/release/bonsai27b_full_layer0_3proc
 run() { # name tokens args...

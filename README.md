@@ -3,7 +3,7 @@
 [![Live Verifier](https://img.shields.io/badge/Live_Verifier-emberian.github.io%2Fhfhss-f59e0b?style=flat-square)](https://emberian.github.io/hfhss/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-38bdf8?style=flat-square)](LICENSE-APACHE)
 
-> **Live in-browser 5120×34816 `PTQ1_0` verifier & 3PC tamper demo:** [emberian.github.io/hfhss](https://emberian.github.io/hfhss/) · **Candid Security Model:** [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) · **Paper:** [`paper-dark-pouw/main.pdf`](paper-dark-pouw/main.pdf)
+> **Live in-browser 5120×34816 `PTQ1_0` verifier & recorded 3PC runs:** [emberian.github.io/hfhss](https://emberian.github.io/hfhss/) · **Candid Security Model:** [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) · **Paper:** [`paper-dark-pouw/main.pdf`](paper-dark-pouw/main.pdf)
 
 `hfhss` is a Rust + Lean 4 + Vulkan/Metal cryptography workspace (`MIT OR Apache-2.0`) for **confidential AI inference, private LoRA adaptation, and cryptographically verifiable unlearning** where no untrusted GPU miner or single custodian ever sees the user's prompt.
 
@@ -14,7 +14,7 @@ Tags on figures: `[Measured]` points to archived result files in `validation/res
 ## Why `hfhss` exists
 
 1. **Conventional proof-of-work burns energy on throwaway hashes, while "decentralized AI" broadcasts your prompt in plaintext.** **Dark-PoUW** lets untrusted GPU workers mine real `PTQ1_0` ternary LLM matmuls directly on encrypted activations, verified against registered weight roots and exact dual-prime integer settlement *before* any custodian decrypts.
-2. **Naive lattice FHE leaks keys under `IND-CPA^D` (Li–Micciancio) and active CCA reaction oracles.** `hfhss` enforces **verify-before-decrypt (`Settled`)**, deterministic Cauchy–Schwarz/Hölder activation bounds (sub-Gaussian Bernstein tails strictly on i.i.d. LWE noise), zero-noise `M31` `LPN-PoUW`, and **smudging-free 3-custodian MPC-rounded threshold decryption (`ePrint 2025/1781`)** inside `Ext2(p61) × Ext2(m61)` 3PC.
+2. **Naive lattice FHE leaks keys under `IND-CPA^D` (Li–Micciancio) and active CCA reaction oracles.** `hfhss` enforces **verify-before-decrypt (`Settled`)**, deterministic Cauchy–Schwarz/Hölder activation bounds (sub-Gaussian Bernstein tails strictly on i.i.d. LWE noise), zero-noise `M31` `LPN-PoUW`, and an **in-process reference for smudging-free 3-custodian MPC-rounded threshold decryption (`ePrint 2025/1781`)** inside `Ext2(p61) × Ext2(m61)` 3PC.
 3. **Single-machine "proofs of deletion" are theater.** `hfhss` splits episodic fast-weight memory across 3 independent custodians under `B61Ext5` SPDZ MACs and issues a `1,072 B` `prev_commits`-chained, 3-of-3 strict Ed25519-attested `ErasureReceipt` proving live-state SPDZ consistency and information-theoretic unrecoverability whenever **≥ 1 of 3 custodians** honestly deletes and refreshes.
 
 ---
@@ -27,11 +27,11 @@ Tags on figures: `[Measured]` points to archived result files in `validation/res
 - **Plane-independent `PTQ1_0` weight binding (`Ptq1WeightTree`):** Commits `128×128` `PTQ1_0` blocks (`0 B` dense randomizer bloat) and checks multi-scale admissibility (`full ≥ 127`, all 12 off-diagonal `32×32 ≥ 24`, multi-scale Kronecker `16×16 ≥ 12`).
 
 ### 2. Full 64-Layer Malicious 3PC (`Ext2(p61) × Ext2(m61)`) & Smudging-Free Threshold Decryption
-- **Two-plane malicious 3PC (`crates/dark-nonlin`, `bonsai27b_full64l_3pc_ratio_epyc_milan.json`):** `Ext2(p61) × Ext2(m61)` MACs (`< 2^-121.97` active soundness against single-limb zero-divisor deviations while keeping wire values at `16 B/elem`), `RHOS` pair-seeded client input masking, zero-`Delta`-leak `MAC2`, wrap-free `rns_trunc`, guard-bucket `spline_v2`, and parallel-prefix Gated-DeltaNet inversion. Runs all 64 Bonsai-27B layers + `248,320`-vocab LM head across 3 separate OS custodian processes with **`0/4` greedy token mismatches** (`cos = 0.9999688`, `2.50B` MAC-checked openings); Layer-0 48-token low-round finishes in **`64.8 s` (`179` rounds, `3.19 GB` online)**, `8,192`-key dark attention in **`8.19 s`**, and Gated-DeltaNet decode in **`92.2 ms/tok`** (`1.57 MB/tok`).
-- **Smudging-free 3-custodian MPC-rounded threshold decryption (`crates/dark-pouw/src/threshold_decrypt.rs`, `ePrint 2025/1781`):** Never opens raw partial decryptions `y_p` or noisy phase `Delta * m + e`. Keeps `[Y - A S]` secret-shared across `p61 * m61` and executes `rns_trunc` (`s - 3`) + exact 3-bit carry extraction inside `Ext2(p61) × Ext2(m61)` before opening exact integer `m` with **zero LWE noise residual** (`smudging_free_threshold_decrypt_exact_q5_and_qpt6`, `rejects_corrupted_custodian_partial_before_open`).
+- The Bonsai runner and `dark_custodiand` use `Ext2(p61) × Ext2(m61)` MACs by default. A single independent MAC-key guess in an affected plane succeeds with probability at most `1/min(p61,m61)² < 2^-121.97`. Values occupy 16 bytes and tags occupy 32 bytes. With one input token, the three-process 64-layer run returned token `6253`, matched the reference and passed the client MAC. In a separate Layer-0 run, output cosine was `0.999999`. The daemon rejected all 14 injected faults and each weakened control accepted. [Full model](docs/vectors/bonsai_full64_ext2.json) · [Layer 0](docs/vectors/bonsai_layer0_ext2.json) · [Daemon](docs/vectors/custodian_ext2.json)
+- **In-process MPC-rounded threshold decryption with centralized preprocessing (`crates/dark-pouw/src/threshold_decrypt.rs`, `ePrint 2025/1781`):** Never opens raw partial decryptions `y_p` or noisy phase `Delta * m + e`. Keeps `[Y - A S]` secret-shared across `p61 * m61` and executes `rns_trunc` (`s - 3`) + exact 3-bit carry extraction inside `Ext2(p61) × Ext2(m61)` before opening exact integer `m` with **zero LWE noise residual** (`smudging_free_threshold_decrypt_exact_q5_and_qpt6`, `rejects_corrupted_custodian_partial_before_open`).
 
 ### 3. Tier-2 Hybrid Private LoRA (`C127^(7)` 30-Bit Matrix-FHE) & Solana SBF Audit Bridge
-- **Hybrid Open-Base Dark-PoUW + Encrypted Private LoRA (`crates/dark-pouw/src/{c127_ctct_lora,private_finetune}.rs`):** Public `PTQ1_0` weights handle `99.2%` of FLOPs while creator LoRA adapters `(A, B)` stay encrypted under 30-bit `C127^(7)` Matrix-FHE (`15.04 TOP/s` sustained int8 `gemm_pt32` on RX 6750 XT AMDVLK, `27.3×` over 24T CPU, `0 B` scratch spills; deviceless Google `libtpu` AOT shows `0 B` HBM spills on `v5e`/`v6e` — compiler AOT, not physical TPU wall-clock) or cached 3PC RSS/Beaver (`11.1–12.8 ms` online, `0 B/tok` adapter wire).
+- **Hybrid Open-Base Dark-PoUW + Encrypted Private LoRA (`crates/dark-pouw/src/{c127_ctct_lora,private_finetune}.rs`):** Public `PTQ1_0` weights handle `99.2%` of FLOPs while creator LoRA adapters `(A, B)` stay encrypted under 30-bit `C127^(7)` Matrix-FHE (`15.04 TOP/s` sustained int8 `gemm_pt32` on RX 6750 XT AMDVLK, `27.3×` over 24T CPU, `0 B` scratch spills; deviceless Google `libtpu` AOT shows `0 B` HBM spills on `v5e`/`v6e` — compiler AOT, not physical TPU wall-clock) or cached Beaver multiplication with three in-process roles using two-plane extension MACs, fresh calls and authenticated output shares. The separate three-process runner evaluated both rank-32 adapter shapes at four rows. Its outputs matched the integer reference in every coordinate, with online times of 238.7 ms (gate) and 230.0 ms (down). [Three-process adapter measurements](validation/results/cached_lora_ext2_3proc.json)
 - **Honest Solana SBF Dispute & Erasure Bridge (`crates/dark-pouw/src/pouw_receipt.rs`, `crates/dark-pcg-custody/src/verifiable_unlearn.rs`):**
   - `BonsaiAuditReceipt` bundles **directly verified Solana SBF artifacts** with **zero synthetic OLAB/SNARK wrapper theater**: `DPWT` winning-tile proof, **`PTJ1` / `PTC1`** single-column dispute (`166 B` job, `104 B` ix-0, `32 B` ix-1, `1,205 B` `PTC1` cache holding the 40-tile `1,160 B` `K=5120` opening — verified `166/166 B` and `1,205/1,205 B` live against compiled `dreggference_col_dispute.so` in LiteSVM), verifier-owned `AuditVerifyExpectation` binding all 8 commitments, and **`1,072 B`** 3-custodian strict Ed25519-attested `prev_commits`-chained `ErasureReceipt`.
 
@@ -45,13 +45,13 @@ Tags on figures: `[Measured]` points to archived result files in `validation/res
 | **Dark-PoUW GPU `ffn_gate` (`5120×17408`, `T=2048`)** | RX 6750 XT Mesa RADV | **`61.87 ms` (`11.80 TOPS`)** | Faster than stock `ggml` Vulkan (`66.26 ms`) |
 | **Full 64-layer Bonsai-27B MTP (`DPW_SETTLE=1`)** | RX 6750 XT `Standard128` | **`13.19 s/tok`** (`2.08×` faster) | `3,627/3,627` pre-decrypt settled · `0.800%` `rel_err` |
 | **Single-plane exact `M31` `LPN-PoUW` (`gate|up T=4`)** | RX 6750 XT Vulkan | **`99.8 ms`** (**`9.92×`** vs `989.8 ms`) | Exact mod `M31` · `< 2^-123` pre-unmask · `max c_eff = 1.0031` |
-| **Full 64-layer `Ext2` malicious 3PC (3 OS procs)** | 32-core EPYC Milan | `0/4` token mismatch · `cos = 0.9999688` | `< 2^-121.97` `Ext2` MACs · `2.50B` checked openings |
+| **64-layer Bonsai Ext2, three custodian processes** | 4 threads per custodian | 1/1 greedy token matched | MAC passed on the returned token |
 | **Layer-0 48-tok low-round 3PC / Dark Attention `8k`** | 32-core EPYC Milan | **`64.8 s`** (`179` rds) / **`8.19 s`** (`109` rds) | `cos = 0.9999992` / `max_err = 6.08e-6` |
 | **30-bit `C127^(7)` `gemm_pt32` (`5120×5120×9216`)** | RX 6750 XT AMDVLK | **`160.66 ms` (`15.04 TOP/s`)** | `0 B` spills · `1,477,158/1,477,158` words exact |
 | **Solana SBF `PTJ1`/`PTC1` + `1,072 B` `ErasureReceipt`** | LiteSVM cross-check | `166/166 B` `PTJ1` · `1,205/1,205 B` `PTC1` | `133,567 CU` dispute · `183,271 CU` precompile erasure |
 
 ### Lean 4.36.0 Formal Assurance (`0 sorry`) & Cryptanalytic Falsifiers
-- **`2,208` theorems & lemmas across `137` files** (`lean/Hfhss/` + Mathlib `lean-real/HfhssReal/`), **`0 sorry`, `0 native_decide`**, and `#guard_msgs`-pinned `#print axioms` (`[propext, Classical.choice, Quot.sound]`):
+- The Lean 4 kernel checks the base library and Mathlib companion. `AuditAxioms.lean` imports the base modules and pins selected theorem dependencies with `#guard_msgs`.
   - **`Hfhss.IndCpaDAndVerifyBeforeDecrypt`** (`d4a84ec`): `approx_decryption_recovers_sk_equation`, `rlwe_single_query_sk_recovery`, `mlwe_d_query_full_sk_recovery`, `lpn_exact_recovery_zero_noise_leakage`, `int_cauchy_schwarz_sq`, `exact_rounding_destroys_bounded_noise`, `verify_before_decrypt_blocks_malformed_ct_oracle`, `post_settle_mutation_bypasses_verify_before_decrypt`, `c127_approx_requires_rounding_or_flooding`.
   - **`Hfhss.ErasureHonestModel`** (`d4a84ec`): `unsigned_erasure_receipt_forgeable`, `three_corrupt_snapshots_recover_target`, `replicated_cnf_two_corrupt_recovers_target`, `one_honest_custodian_erasure_it_unrecoverable`, `signed_chained_erasure_blocks_lazy_and_stale`.
   - Core protocol & security suites: `DarkPouw`, `WeightRandomizer`, `BernsteinAndEveryday80` + `HfhssReal/Bernstein`, `SettlementSoundness`, `LpnMask`, `LpnPouw`, `RnsTruncation`, `TwoPlane3pcSound`, `ActiveFhe`, `C127LeveledChain30`, `ReceiverRerandomisation`, `SilentPcgAndRevocation`, plus mechanized falsifiers of published constructions (3-party local rounding `BKS`/`2026/485`, static-`evk` half-space leaks, `2025/1767` Galois-ring char-2 bug, `2025/1905` Symphony slack forgery, power-of-two `Φ_{2^k}` factoring, and `F076` ultraflat NTRU autocorrelation leaks).
@@ -67,7 +67,7 @@ cargo test --release --manifest-path crates/dark-pouw/Cargo.toml threshold_decry
 # 2. Run hardened 1,072 B 3-custodian ErasureReceipt & offline-forgery rejection tests
 cargo test --release --manifest-path crates/dark-pcg-custody/Cargo.toml verifiable_unlearn
 
-# 3. Verify the Lean 4.36.0 proof suite (2,208 theorems & lemmas, 0 sorry)
+# 3. Verify the Lean 4.36.0 proof suite
 cd lean && lake build
 ```
 
@@ -79,7 +79,7 @@ cd lean && lake build
 
 Read [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) in full before citing any security guarantee:
 
-1. **Smudging-free `threshold_decrypt.rs` maturity boundary:** `crates/dark-pouw/src/threshold_decrypt.rs` is a verified **in-process 3-custodian functional prototype** demonstrating zero-noise-residual `rns_trunc` + 3-bit carry rounding and `Ext2` MAC abort. Turning it into a production UC-secure distributed deployment requires separated custodian processes, distributed preprocessing (no centralized dealer/global MAC key), and binding `threshold_decrypt_settled` directly to immutable `Settled` ciphertext/weight digests.
+1. **Smudging-free `threshold_decrypt.rs` maturity boundary:** `crates/dark-pouw/src/threshold_decrypt.rs` is a verified **in-process 3-custodian functional prototype** demonstrating zero-noise-residual `rns_trunc` + 3-bit carry rounding and `Ext2` MAC abort. Turning it into a production UC-secure distributed deployment requires separated custodian processes and distributed preprocessing. The reference already binds the settled output to the owner’s expected job and operands.
 2. **Honest `1,072 B` `ErasureReceipt` RAM-snapshot boundary:** No cryptography stops a single malicious host from copying its RAM before wiping. Security holds under **3-of-3 secret sharing** whenever **≥ 1 of 3 custodians** honestly deletes & refreshes `ρ` (even if 2 custodians snapshotted RAM); `3-of-3` pre-erasure collusion is unpreventable cryptographically and mitigated only by operator separation.
 3. **Metadata leakage:** Encryption and 3PC hide prompt/response *contents*, **not** sequence lengths, stop-token positions, or MTP timing. Privacy-sensitive deployments must enforce fixed-bucket prompt/output padding (`{64, 256, 1024, 4096}`).
 4. **Honest audit-receipt scope:** `BonsaiAuditReceipt` deliberately carries **no** outer lattice-SNARK wrapper; computational integrity across all 401 Bonsai-27B matmuls comes from pre-decrypt `Settled` + `Ext2 MAC2` + `DPWT` + `PTJ1` single-column fraud proofs + `1,072 B` attested `ErasureReceipt`.
@@ -92,13 +92,14 @@ Read [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) in full before citing an
 
 | Path | Role |
 | --- | --- |
-| `crates/dark-pouw/` | `Dark-PoUW` Compact-MLWE, `M31` `LPN-PoUW`, `threshold_decrypt` (`ePrint 2025/1781`), `pouw_receipt` (`PTJ1`/`PTC1`), `C127^(7)` Private LoRA & Vulkan datapath |
-| `crates/dark-nonlin/` | 3-custodian `Ext2(p61)×Ext2(m61)` `RMSNorm`, `SiLU`, `rns_trunc`, `spline_v2`, `dark_custodiand` daemon |
+| `crates/dark-pouw/` | `Dark-PoUW` Compact-MLWE, `M31` `LPN-PoUW`, `threshold_decrypt` (`ePrint 2025/1781`), `pouw_receipt` (`PTJ1`/`PTC1`), `C127^(7)` Private LoRA, Vulkan datapath, two-plane `ringmpc`, Bonsai runner and `dark_custodiand` |
+| `crates/dark-nonlin/` | DPF/DCF, shifted splines, RNS truncation primitives and the extension-field SPDZ reference |
 | `crates/dark-pcg-custody/` | Silent sparse Ring-LPN/GGM PCG & `verifiable_unlearn` (`1,072 B` attested `ErasureReceipt`) |
 | `crates/dark-fhe-active/` | Actively secure threshold Matrix-LWE harness |
-| `lean/`, `lean-real/` | `2,208` Lean 4.36 theorems/lemmas (`0 sorry`), axiom-pinned in `AuditAxioms.lean` |
-| `docs/`, `paper-dark-pouw/` | Interactive GitHub Pages verifier (`docs/index.html`), `docs/SECURITY_MODEL.md`, 6-page Typst paper (`main.pdf`) |
-| `validation/`, `notes/`, `rtl/`, `spikes/` | Archived `[Measured]` JSONs, per-construction engineering notes, `p61` systolic RTL, `[Modeled]` estimator scripts |
+| `crates/dark-ram/`, `crates/witness-enc/` | Private memory access and witness encryption experiments |
+| `lean/`, `lean-real/` | Lean 4 base modules, axiom audit and Mathlib companion |
+| `docs/`, `paper-dark-pouw/` | Interactive GitHub Pages verifier (`docs/index.html`), `docs/SECURITY_MODEL.md`, Typst paper (`main.pdf`) |
+| `validation/`, `notes/`, `rtl/`, `spikes/` | Archived measurement JSONs, per-construction engineering notes, `p61` systolic RTL, `[Modeled]` estimator scripts |
 
 ---
 

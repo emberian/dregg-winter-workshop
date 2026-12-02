@@ -268,7 +268,7 @@ info: realLog: log2 = Real.logb 2, exp2 x = 2 ^ x, pi = Real.pi, e = Real.exp 1
    proved: dual cost >= 127.900 bits for every lattice dimension and beta >= 50
    proved: hybrid cost >= 123.300 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
-== planes5.tooth_d1536.real
+== planes5.rejects_d1536.real
    parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
@@ -293,7 +293,7 @@ info: realLog: log2 = Real.logb 2, exp2 x = 2 ^ x, pi = Real.pi, e = Real.exp 1
    proved: dual cost >= 136.700 bits for every lattice dimension and beta >= 50
    proved: hybrid cost >= 132.200 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
-== planes6.tooth_d2048.real
+== planes6.rejects_d2048.real
    parameters: n = 2048, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
@@ -318,7 +318,7 @@ info: realLog: log2 = Real.logb 2, exp2 x = 2 ^ x, pi = Real.pi, e = Real.exp 1
    proved: dual cost >= 143.300 bits for every lattice dimension and beta >= 50
    proved: hybrid cost >= 139.100 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
-== planes7.tooth_d2560.real
+== planes7.rejects_d2560.real
    parameters: n = 2560, q = 39049078408188253 (2^55 <= q < 2^56), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
@@ -343,7 +343,7 @@ info: realLog: log2 = Real.logb 2, exp2 x = 2 ^ x, pi = Real.pi, e = Real.exp 1
    proved: dual cost >= 148.600 bits for every lattice dimension and beta >= 50
    proved: hybrid cost >= 144.600 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
-== planes8.tooth_d2560.real
+== planes8.rejects_d2560.real
    parameters: n = 2560, q = 8239355544127721383 (2^62 <= q < 2^63), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
@@ -368,7 +368,7 @@ info: realLog: log2 = Real.logb 2, exp2 x = 2 ^ x, pi = Real.pi, e = Real.exp 1
    proved: dual cost >= 153.100 bits for every lattice dimension and beta >= 50
    proved: hybrid cost >= 149.400 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
-== planes9.tooth_d3072.real
+== planes9.rejects_d3072.real
    parameters: n = 3072, q = 1639631753281416555217 (2^70 <= q < 2^71), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits

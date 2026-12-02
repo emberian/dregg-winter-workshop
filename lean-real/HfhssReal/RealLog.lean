@@ -13,7 +13,7 @@ import Hfhss.ConcreteSecurity.Rows
 With it every statement of `Hfhss.ConcreteSecurity` quantified over `RealLog` specialises to the
 real logarithm, `π` and `e` (`HfhssReal/Rows.lean`).
 
-Teeth (`tooth_no_realLog_*`): the laws admit no structure with `π` or `e` at either end of its
+Teeth (`rejects_no_realLog_*`): the laws admit no structure with `π` or `e` at either end of its
 15-digit window, with `π = 22/7`, with the natural logarithm as `log2`, or with `Real.exp` as
 `exp2`.
 -/
@@ -73,49 +73,49 @@ for `exp2`. -/
 
 /-- No `RealLog ℝ` has `π = 3.141592653589793`, the lower end of the window (`π` exceeds it by
     less than `10^-15`). -/
-theorem tooth_no_realLog_with_pi_at_lower : ¬ ∃ R : RealLog ℝ, R.pi = 3141592653589793 / 1000000000000000 := by
+theorem rejects_no_realLog_with_pi_at_lower : ¬ ∃ R : RealLog ℝ, R.pi = 3141592653589793 / 1000000000000000 := by
   rintro ⟨R, hR⟩
   have h := R.pi_gt
   rw [hR] at h
   norm_num at h
 
 /-- No `RealLog ℝ` has `π = 3.141592653589794`, the upper end of the window. -/
-theorem tooth_no_realLog_with_pi_at_upper : ¬ ∃ R : RealLog ℝ, R.pi = 3141592653589794 / 1000000000000000 := by
+theorem rejects_no_realLog_with_pi_at_upper : ¬ ∃ R : RealLog ℝ, R.pi = 3141592653589794 / 1000000000000000 := by
   rintro ⟨R, hR⟩
   have h := R.pi_lt
   rw [hR] at h
   norm_num at h
 
 /-- No `RealLog ℝ` has `e = 2.718281828459045`, the lower end of the window. -/
-theorem tooth_no_realLog_with_e_at_lower : ¬ ∃ R : RealLog ℝ, R.e = 2718281828459045 / 1000000000000000 := by
+theorem rejects_no_realLog_with_e_at_lower : ¬ ∃ R : RealLog ℝ, R.e = 2718281828459045 / 1000000000000000 := by
   rintro ⟨R, hR⟩
   have h := R.e_gt
   rw [hR] at h
   norm_num at h
 
 /-- No `RealLog ℝ` has `e = 2.718281828459046`, the upper end of the window. -/
-theorem tooth_no_realLog_with_e_at_upper : ¬ ∃ R : RealLog ℝ, R.e = 2718281828459046 / 1000000000000000 := by
+theorem rejects_no_realLog_with_e_at_upper : ¬ ∃ R : RealLog ℝ, R.e = 2718281828459046 / 1000000000000000 := by
   rintro ⟨R, hR⟩
   have h := R.e_lt
   rw [hR] at h
   norm_num at h
 
 /-- No `RealLog ℝ` has `π = 22/7`: `22/7` is outside the enclosure `pi_lt`. -/
-theorem tooth_no_realLog_with_pi_22_7 : ¬ ∃ R : RealLog ℝ, R.pi = 22 / 7 := by
+theorem rejects_no_realLog_with_pi_22_7 : ¬ ∃ R : RealLog ℝ, R.pi = 22 / 7 := by
   rintro ⟨R, hR⟩
   have h := R.pi_lt
   rw [hR] at h
   norm_num at h
 
 /-- No `RealLog ℝ` uses the natural logarithm: `Real.log 2 ≠ 1` breaks `log2_two`. -/
-theorem tooth_no_realLog_with_natural_log : ¬ ∃ R : RealLog ℝ, R.log2 = Real.log := by
+theorem rejects_no_realLog_with_natural_log : ¬ ∃ R : RealLog ℝ, R.log2 = Real.log := by
   rintro ⟨R, hR⟩
   have h := R.log2_two
   rw [hR] at h
   have := Real.log_two_lt_d9; norm_num at this; linarith
 
 /-- No `RealLog ℝ` pairs `Real.logb 2` with `exp2 = Real.exp`: `log2 (exp2 1) = 1` would force `e = 2`. -/
-theorem tooth_no_realLog_with_exp : ¬ ∃ R : RealLog ℝ, R.log2 = Real.logb 2 ∧ R.exp2 = Real.exp := by
+theorem rejects_no_realLog_with_exp : ¬ ∃ R : RealLog ℝ, R.log2 = Real.logb 2 ∧ R.exp2 = Real.exp := by
   rintro ⟨R, h2, he⟩
   have h := R.log2_exp2 1
   rw [h2, he] at h

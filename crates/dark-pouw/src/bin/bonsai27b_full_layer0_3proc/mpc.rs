@@ -44,7 +44,8 @@ use dark_nonlin::aes_ggm::{AesGgm, VdpfKey};
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_reduce128, fp61_sub, P61};
 use dark_nonlin::turboshake::turboshake128;
 use dark_nonlin::vec_spline3pc::{blend_adjacent_leaf_slots, VecSplineTable};
-use dark_pouw::par::par_map;
+use super::protocol_api;
+use protocol_api::par::par_map;
 
 #[path = "dealerfree.rs"]
 mod dealerfree;
@@ -57,7 +58,7 @@ pub mod rnsspline;
 #[path = "ring.rs"]
 pub mod ring;
 #[path = "ringmpc.rs"]
-mod ringmpc;
+pub(super) mod ringmpc;
 pub use ringmpc::{client_masked_input_r, client_verify_output_macs_r};
 #[allow(unused_imports)]
 pub(crate) use vgates::interp_coeffs;
@@ -380,18 +381,24 @@ impl Party {
         self.tamper_fired
     }
 
+    fn next_call(&mut self) -> u64 {
+        let call = self.call;
+        self.call = call.checked_add(1).expect("custodian call counter exhausted");
+        call
+    }
+
     /// Next call index and its dealer (rotating unless forced).
     fn begin(&mut self, dealer: Option<usize>) -> (u64, usize, usize, usize) {
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let d = dealer.unwrap_or((c % 3) as usize);
         (c, d, (d + 1) % 3, (d + 2) % 3)
     }
 
     /// Index of the next masked hand-over; every custodian calls this once per hand-over, so the pads line up.
     pub(super) fn next_hand(&mut self) -> u64 {
-        self.hand += 1;
-        self.hand - 1
+        let hand = self.hand;
+        self.hand = hand.checked_add(1).expect("handover counter exhausted");
+        hand
     }
 
     /// Dealer `d`'s shares `parts` (value, MAC, ...) as the message to `a`, each minus a pad from `seed(d, b)`; `b` adds
@@ -605,8 +612,7 @@ impl Party {
     /// `p + 1`, who knows `Delta_p`; `p + 2` adds `Delta_p rho_p`.
     pub fn auth3(&mut self, x: &[u64]) -> Au {
         let n = x.len();
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let me = self.id;
         let (nx, pv) = ((me + 1) % 3, (me + 2) % 3);
         let rho_me = Stream::new(&self.pair[pv], "auth3/rho", c).fps(n);
@@ -1125,8 +1131,7 @@ impl Party {
     pub fn matmul_pair(&mut self, d: usize, xs: &[Au], ys: &[Au], m: usize, k: usize, n: usize, gram: bool) -> Vec<Au> {
         let h = xs.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let me = self.id;
         let gen = |s: &mut Stream| -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
             let am: Vec<Vec<u64>> = (0..h).map(|_| s.fps(m * k)).collect();
@@ -1313,8 +1318,7 @@ impl Party {
     pub fn gdn_forward_sub(&mut self, d: usize, l: &[Au], p: &[Au], bv: &[Au], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> Vec<Au> {
         let h = l.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let me = self.id;
         let tt = t * t;
         let thd = t * hd;

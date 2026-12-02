@@ -11,9 +11,8 @@
 //! 1. each party `p` publishes a hash commitment `C_p` to its MAC shares on every recorded opening;
 //! 2. `chi_i in GF(p61^5)` is squeezed from `TurboSHAKE256` over the domain label, every opened share and
 //!    `C_0, C_1, C_2`, so no coefficient exists before every opening and MAC share is fixed;
-//! 3. each party commits to its residual `sigma_p = sum_i chi_i m_{p,i} - alpha_p sum_i chi_i y_i`;
-//!    the commitments are opened and checked, and the check passes iff `sum_i chi_i y_i = 0` and
-//!    `sum_p sigma_p = 0`.
+//! 3. the in-process evaluator computes each residual from the committed MAC shares, and
+//!    accepts when both the batched opening and the sum of the three residuals are zero.
 
 use crate::field61::{AuthShare3, B61Ext5};
 use crate::prg::{DealerPrg, DrawRange};
@@ -150,16 +149,7 @@ impl SpdzLayerContext {
         digest(&root)
     }
 
-    fn residual_commitment(party: usize, salt: &[u8; 32], sigma: &B61Ext5) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(96);
-        buf.extend_from_slice(b"dark-nonlin/spdz/residual-commit");
-        buf.push(party as u8);
-        buf.extend_from_slice(salt);
-        for &w in &sigma.0 {
-            buf.extend_from_slice(&w.to_le_bytes());
-        }
-        digest(&buf)
-    }
+
 
     /// Fiat–Shamir root over the domain label, every opened value share, and the MAC-share commitments.
     fn challenge_root(&self, domain: &[u8], mac_commits: &[[u8; 32]; 3]) -> [u8; 32] {
@@ -234,18 +224,6 @@ impl SpdzLayerContext {
         }
 
         let sigma: [B61Ext5; 3] = std::array::from_fn(|p| mac_acc[p].sub(self.alpha_shares[p].mul(opened_sum)));
-        let r = self.prg.reserve(1);
-        let res_salts = [
-            r.bytes::<32>(b"dark-nonlin/spdz/residual-salt-0", 0),
-            r.bytes::<32>(b"dark-nonlin/spdz/residual-salt-1", 0),
-            r.bytes::<32>(b"dark-nonlin/spdz/residual-salt-2", 0),
-        ];
-        let res_commits: [[u8; 32]; 3] = std::array::from_fn(|p| Self::residual_commitment(p, &res_salts[p], &sigma[p]));
-        for p in 0..3 {
-            if Self::residual_commitment(p, &res_salts[p], &sigma[p]) != res_commits[p] {
-                return Err(SplineError::ResidualCommitmentMismatch { party: p });
-            }
-        }
         let residual = sigma[0].add(sigma[1]).add(sigma[2]);
         if opened_sum != B61Ext5::ZERO || residual != B61Ext5::ZERO {
             return Err(SplineError::SpdzMacCheckFailed { residual, opened_sum });

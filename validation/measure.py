@@ -13,9 +13,9 @@ ROOT = Path(__file__).resolve().parent
 BINARY = ROOT / "target/release/run_scaling_suite"
 # HFHSS_CASES=headline measures only the rows that README and the notes quote; the full sweep is the default.
 SUBSET = os.getenv("HFHSS_CASES", "full")
-# HFHSS_BOX names the machine in the result file. The original sweep ran on hbox (i9-12900) and keeps its checks.
-BOX = os.getenv("HFHSS_BOX", "hbox")
-RESULT = ROOT / ("results/scaling_hbox.json" if (SUBSET, BOX) == ("full", "hbox") else f"results/validation_{SUBSET}_{BOX}.json")
+# HFHSS_BOX names the machine in the result file. The original sweep used an Intel Core i9-12900.
+BOX = os.getenv("HFHSS_BOX", "i9_12900")
+RESULT = ROOT / ("results/scaling_i9_12900.json" if (SUBSET, BOX) == ("full", "i9_12900") else f"results/validation_{SUBSET}_{BOX}.json")
 GROUP = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("::")[1][1:]
 HZ = os.sysconf("SC_CLK_TCK")
 SAMPLES = 101
@@ -86,7 +86,7 @@ def parse_cpus(spec):
     return sorted(out)
 
 
-# The benchmark runs only on MEAS, a fixed core set (HFHSS_CPUS; hbox keeps 0-21). Only those cores have to be idle:
+# The benchmark runs only on MEAS, a fixed core set (HFHSS_CPUS; i9_12900 keeps 0-21). Only those cores have to be idle:
 # load elsewhere on the box is recorded, never waited on. A case with n threads is pinned to the first n cores of MEAS.
 def sibling_group(c):
     """The logical CPUs of the physical core behind CPU c (one element without SMT)."""
@@ -108,7 +108,7 @@ def foreign_mean_limit(n):
 
 
 HOLDER_MAX = 0.30  # cores: one foreign thread averaging more than this on the measurement set over a capture contests it
-# Foreign threads at nice >= NICED (other lanes' builds run at nice 15 under swarm-build) get about 36/1024 of a core
+# Foreign threads at nice >= NICED (e.g. background builds at nice 15) get about 36/1024 of a core
 # against one of our nice-0 threads, so they fill our idle gaps rather than take our time. Their CPU on the measurement
 # set is recorded separately and does not contest a capture; the self-test's niced trial checks that the workload
 # still gets its CPU next to one.
@@ -589,7 +589,7 @@ def main():
     compiler = subprocess.check_output(["rustc", "+1.99.1", "-V"], text=True).strip()
     cpus = sorted(os.sched_getaffinity(0))
     mem_max = (GROUP / "memory.max").read_text().strip()
-    if BOX == "hbox" and os.getenv("HFHSS_CPUS") is None:  # the original whole-scope hbox sweep
+    if BOX == "i9_12900" and os.getenv("HFHSS_CPUS") is None:  # the original whole-scope i9_12900 sweep
         if "i9-12900" not in cpu or not set(range(22)) < set(cpus) or mem_max != str(8 << 30):
             raise SystemExit("Expected the i9-12900 build scope with CPUs 0-21 plus a driver core, and an 8 GiB cap")
     elif not set(MEAS) <= set(cpus) or len(MEAS) < 6 or mem_max == "max":

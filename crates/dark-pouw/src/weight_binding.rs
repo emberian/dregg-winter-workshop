@@ -293,7 +293,7 @@ pub fn verify_winning_tile_ptq1(
     }
     let (t, bl, bj, sv) = (pf.t as usize, pf.l as usize, pf.j as usize, pf.sv as usize);
     let leaf = ptq1_block_leaf_hash(bl, bj, &opening.blocks, &opening.q);
-    if !merkle_verify(&w.root, leaf, bl * (w.n / TILE) + bj, &opening.path) {
+    if !merkle_verify(&w.root, leaf, bl * (w.n / TILE) + bj, &opening.path, (w.k / TILE) * (w.n / TILE)) {
         return false;
     }
     let f = primes[t];
@@ -395,7 +395,7 @@ pub fn verify_winning_tile_registered(
         if strip.len() != r * SUB_R || strip.iter().any(|&b| b as u32 >= f.p) {
             return false;
         }
-        if !merkle_verify(&w.root, strip_leaf_hash(b'B', t, l, j, s, strip), b_leaf_index(w.k, w.n, r, t, l, j, s), path) {
+        if !merkle_verify(&w.root, strip_leaf_hash(b'B', t, l, j, s, strip), b_leaf_index(w.k, w.n, r, t, l, j, s), path, primes.len() * d.strips_b_per_plane()) {
             return false;
         }
     }
@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_ptq1_native_binding_matches_gpu_miner_and_rejects_tamper() {
+    fn rejects_ptq1_native_binding_matches_gpu_miner_and_rejects_tamper() {
         let d = Dims { m: 128, k: 256, n: 256, r: 128 };
         let primes = crate::primes18()[..2].to_vec();
         let mut s = 0xdead_beef_cafe_1234u64;
@@ -455,7 +455,7 @@ mod tests {
         let pf = prove_winning_tile(&job, &h, 0, i as usize, l as usize, j as usize, su as usize, sv as usize);
         let open = ptree.open(&pf);
         assert!(verify_winning_tile_ptq1(&h, &d, &primes, &pf, DigestMode::TurboShake256, u64::MAX, &ptree.record, &open));
-        // #tooth: flipping any byte in blocks or q rejects.
+        // #falsifier: flipping any byte in blocks or q rejects.
         let mut bad_blk = open.clone();
         bad_blk.blocks[0] ^= 1;
         assert!(!verify_winning_tile_ptq1(&h, &d, &primes, &pf, DigestMode::TurboShake256, u64::MAX, &ptree.record, &bad_blk));
@@ -465,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_admissibility_rejects_zero_lowrank_diag_banded_shift_perm_and_hadamard() {
+    fn rejects_admissibility_rejects_zero_lowrank_diag_banded_shift_perm_and_hadamard() {
         let f = Prime::new(251);
         let r = 128usize;
         // 1. Zero block

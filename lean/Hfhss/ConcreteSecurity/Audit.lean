@@ -231,21 +231,21 @@ def entries : List Name := Id.run do
     out := out ++ [sh ++ Name.mkSimple r ++ `dist, sh ++ Name.mkSimple r ++ `classical,
       sh ++ Name.mkSimple r ++ `quantum, sh ++ Name.mkSimple r ++ `primalAttained]
   out := out ++ [sh ++ `tmhssN2304 ++ `primalAttackBelow128]
-  out := out ++ [sh ++ `planes5 ++ `tooth_d1536, sh ++ `planes6 ++ `tooth_d2048, sh ++ `planes7 ++ `tooth_d2560,
-    sh ++ `planes8 ++ `tooth_d2560, sh ++ `planes9 ++ `tooth_d3072]
-  out := out ++ [cs ++ `prange_iterations, cs ++ `tooth_prange_not_129, cs ++ `tooth_prange_t15,
+  out := out ++ [sh ++ `planes5 ++ `rejects_d1536, sh ++ `planes6 ++ `rejects_d2048, sh ++ `planes7 ++ `rejects_d2560,
+    sh ++ `planes8 ++ `rejects_d2560, sh ++ `planes9 ++ `rejects_d3072]
+  out := out ++ [cs ++ `prange_iterations, cs ++ `rejects_prange_not_129, cs ++ `rejects_prange_t15,
     cs ++ `prange_iterations_with_shift_credit,
     cs ++ `aroraGe_cap_2560_one_corrupt, cs ++ `aroraGe_cap_2560_two_corrupt, cs ++ `aroraGe_cap_2560_joint,
-    cs ++ `aroraGe_cap_2048, cs ++ `tooth_aroraGe_cost_below_128_without_cap, cs ++ `tooth_aroraGe_cap_2_50,
-    cs ++ `aroraGe_cap_pt6_2304, cs ++ `tooth_aroraGe_pt6_2_40_fails_two_corrupt,
+    cs ++ `aroraGe_cap_2048, cs ++ `rejects_aroraGe_cost_below_128_without_cap, cs ++ `rejects_aroraGe_cap_2_50,
+    cs ++ `aroraGe_cap_pt6_2304, cs ++ `rejects_aroraGe_pt6_2_40_fails_two_corrupt,
     cs ++ `pt6_oneCorrupt_from_sampler, cs ++ `pt6_joint_from_sampler, cs ++ `pt6_twoCorrupt_from_sampler,
     cs ++ `mac_many_streams, cs ++ `mac_many_streams_bits, cs ++ `one_hot_sketch_fraction,
     cs ++ `one_hot_sketch_bits,
     cs ++ `finding_aroraGe_tmhss_4608, cs ++ `finding_aroraGe_n2304_support3, cs ++ `finding_scaling_residues,
     cs ++ `tmhss_modulus_divisible,
-    cs ++ `tooth_log2_one_ulp, cs ++ `tooth_log2_consistent, cs ++ `tooth_weigh_needs_distinct,
-    cs ++ `tooth_hybrid_rejects_above, cs ++ `tooth_hybrid_needs_tail,
-    cs ++ `tooth_hybrid_needs_every_block, cs ++ `tooth_primal_rejects_at_bound]
+    cs ++ `rejects_log2_one_ulp, cs ++ `rejects_log2_consistent, cs ++ `rejects_weigh_needs_distinct,
+    cs ++ `rejects_hybrid_rejects_above, cs ++ `rejects_hybrid_needs_tail,
+    cs ++ `rejects_hybrid_needs_every_block, cs ++ `rejects_primal_rejects_at_bound]
   for m in [`classical, `quantum] do
     out := out ++ [sh ++ `planes6 ++ m ++ `ph, sh ++ `planes6 ++ m ++ `ph ++ `check_fails_above,
       sh ++ `planes6 ++ m ++ `ph ++ `scan0_tight, sh ++ `planes6 ++ m ++ `ph ++ `first_block_attained]
@@ -744,27 +744,27 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
-== Shipped.planes5.tooth_d1536
+== Shipped.planes5.rejects_d1536
    parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
-== Shipped.planes6.tooth_d2048
+== Shipped.planes6.rejects_d2048
    parameters: n = 2048, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
-== Shipped.planes7.tooth_d2560
+== Shipped.planes7.rejects_d2560
    parameters: n = 2560, q = 39049078408188253 (2^55 <= q < 2^56), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
-== Shipped.planes8.tooth_d2560
+== Shipped.planes8.rejects_d2560
    parameters: n = 2560, q = 8239355544127721383 (2^62 <= q < 2^63), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
-== Shipped.planes9.tooth_d3072
+== Shipped.planes9.rejects_d3072
    parameters: n = 3072, q = 1639631753281416555217 (2^70 <= q < 2^71), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
@@ -772,10 +772,10 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
 == prange_iterations
    statement: PrangeSuccessLe pcgLpn 128
    rests on: cost models [PrangeSuccessLe]; model assumptions [none]; axioms [propext, Quot.sound]
-== tooth_prange_not_129
+== rejects_prange_not_129
    statement: ¬PrangeSuccessLe pcgLpn 129
    rests on: cost models [PrangeSuccessLe]; model assumptions [none]; axioms [propext, Quot.sound]
-== tooth_prange_t15
+== rejects_prange_t15
    statement: ¬PrangeSuccessLe { ringN := 2 ^ 14, c := 4, t := 15 } 128
    rests on: cost models [PrangeSuccessLe]; model assumptions [none]; axioms [propext, Quot.sound]
 == prange_iterations_with_shift_credit
@@ -793,16 +793,16 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
 == aroraGe_cap_2048
    statement: sampleCap < aroraGeMonomials 2048 5 ∧ sampleCap < aroraGeMonomials 2048 3 ∧ sampleCap < aroraGeMonomials 2048 7
    rests on: cost models [aroraGeMonomials]; model assumptions [none]; axioms [propext, Classical.choice, Quot.sound]
-== tooth_aroraGe_cost_below_128_without_cap
+== rejects_aroraGe_cost_below_128_without_cap
    statement: aroraGeMonomials 2560 5 ^ 237 < 2 ^ (128 * 100)
    rests on: cost models [aroraGeMonomials]; model assumptions [none]; axioms [propext, Classical.choice, Quot.sound]
-== tooth_aroraGe_cap_2_50
+== rejects_aroraGe_cap_2_50
    statement: ¬2 ^ 50 < aroraGeMonomials 2560 5
    rests on: cost models [aroraGeMonomials]; model assumptions [none]; axioms [propext, Quot.sound]
 == aroraGe_cap_pt6_2304
    statement: pt6JointCap < aroraGeMonomials 2304 3 ∧ pt6JointCap < aroraGeMonomials 2304 5
    rests on: cost models [aroraGeMonomials]; model assumptions [none]; axioms [propext, Classical.choice, Quot.sound]
-== tooth_aroraGe_pt6_2_40_fails_two_corrupt
+== rejects_aroraGe_pt6_2_40_fails_two_corrupt
    statement: ¬2 ^ 40 < aroraGeMonomials 2304 3
    rests on: cost models [aroraGeMonomials]; model assumptions [none]; axioms [propext, Quot.sound]
 == pt6_oneCorrupt_from_sampler
@@ -838,25 +838,25 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
 == tmhss_modulus_divisible
    statement: 2 ^ 27 * p61 % 2 ^ 27 = 0 ∧ 2 ^ 27 * p61 % p61 = 0
    rests on: cost models [none]; model assumptions [none]; axioms [none]
-== tooth_log2_one_ulp
+== rejects_log2_one_ulp
    statement: log2Hi 3 = log2Lo 3 + 1 ∧ log2Hi 175107974924611 = log2Lo 175107974924611 + 1
    rests on: cost models [none]; model assumptions [none]; axioms [none]
-== tooth_log2_consistent
+== rejects_log2_consistent
    statement: log2Lo 9 ≤ 2 * log2Hi 3 ∧ 2 * log2Lo 3 ≤ log2Hi 9 ∧ log2Lo 6 ≤ scale + log2Hi 3 ∧ scale + log2Lo 3 ≤ log2Hi 6
    rests on: cost models [none]; model assumptions [none]; axioms [none]
-== tooth_weigh_needs_distinct
+== rejects_weigh_needs_distinct
    statement: ¬Guess.lsum (Guess.wt [3]) (List.replicate 5 [0]) * 2 ≤ (List.replicate 5 [0]).length * (2 * 2) + (Guess.sq [3]).sum ^ 1
    rests on: cost models [none]; model assumptions [none]; axioms [propext]
-== tooth_hybrid_rejects_above
+== rejects_hybrid_rejects_above
    statement: hybridOK Shipped.planes6.params spikeClassical 0 1484 10 Shipped.planes6.weights 509 2359 460 Shipped.planes6.classical.blocks = false
    rests on: cost models [none]; model assumptions [none]; axioms [propext, Quot.sound]
-== tooth_hybrid_needs_tail
+== rejects_hybrid_needs_tail
    statement: hybridOK Shipped.planes6.params spikeClassical 0 1483 10 Shipped.planes6.weights 508 2359 460 Shipped.planes6.classical.blocks.dropLast = false
    rests on: cost models [none]; model assumptions [none]; axioms [propext]
-== tooth_hybrid_needs_every_block
+== rejects_hybrid_needs_every_block
    statement: hybridOK Shipped.planes6.params spikeClassical 0 1483 10 Shipped.planes6.weights 508 2359 460 (Shipped.planes6.classical.blocks.eraseIdx 5) = false
    rests on: cost models [none]; model assumptions [none]; axioms [propext]
-== tooth_primal_rejects_at_bound
+== rejects_primal_rejects_at_bound
    statement: primalExcluded Shipped.planes6.params false 518 = false
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.planes6.classical.ph

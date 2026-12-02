@@ -53,6 +53,7 @@
 //! same max-free softmax (and reports the error against exact softmax).
 
 // The framework modules are shared with other binaries, which use parts this one does not.
+use dark_pouw as protocol_api;
 #[allow(dead_code, unused_imports)]
 #[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
 mod mpc;

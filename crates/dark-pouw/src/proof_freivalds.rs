@@ -177,10 +177,11 @@ pub fn verify_winning_tile(
     if single_ticket(h, t, i, l, j, su, sv, &pf.m_sub, dm) >= target {
         return false;
     }
+    let leaves = primes.len() * (d.strips_a_per_plane() + d.strips_b_per_plane());
     let idx_a = t * d.strips_a_per_plane() + d.a_strip_index(i, l, su);
     let idx_b = primes.len() * d.strips_a_per_plane() + t * d.strips_b_per_plane() + (l * (d.n / r) + j) * subs + sv;
-    if !merkle_verify(&h.root, strip_leaf_hash(b'A', t, i, l, su, &pf.a_strip), idx_a, &pf.a_path)
-        || !merkle_verify(&h.root, strip_leaf_hash(b'B', t, l, j, sv, &pf.b_strip), idx_b, &pf.b_path)
+    if !merkle_verify(&h.root, strip_leaf_hash(b'A', t, i, l, su, &pf.a_strip), idx_a, &pf.a_path, leaves)
+        || !merkle_verify(&h.root, strip_leaf_hash(b'B', t, l, j, sv, &pf.b_strip), idx_b, &pf.b_path, leaves)
     {
         return false;
     }
@@ -726,11 +727,11 @@ mod tests {
         assert_ne!(weight_digest_i8(&w, 1, len), d0);
     }
 
-    /// #tooth H1: the Freivalds probes are functions of `(A, W)`, so a correct `X` settles only for the operands
+    /// #falsifier H1: the Freivalds probes are functions of `(A, W)`, so a correct `X` settles only for the operands
     /// it was computed from. A changed `A` or `W` entry, with `X` held fixed, is rejected, and each one moves the
     /// challenge itself.
     #[test]
-    fn tooth_integer_settlement_challenge_binds_operands() {
+    fn rejects_integer_settlement_challenge_binds_operands() {
         let (m, k, n) = (24usize, 96usize, 40usize);
         let a_abs_max = crate::subring_ct_pt::Q_PT6 / 2;
         let (a, w, x) = rand_case(0xB1, m, k, n, a_abs_max);

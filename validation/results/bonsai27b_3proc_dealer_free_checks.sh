@@ -2,9 +2,9 @@ export PATH=$HOME/.cargo/bin:$HOME/.elan/bin:$PATH
 set -e
 cd ~/hfhss-df && git fetch -q origin && git checkout -q 2f3cda4 && cd crates/dark-pouw
 O=/tmp/dfchecks; rm -rf $O; mkdir -p $O; S=$O/summary.txt; : > $S
-CARGO_BUILD_JOBS=8 RAYON_NUM_THREADS=4 SWARM_MEM_MAX=32G swarm-build cargo test -q --release --bin bonsai27b_full_layer0_3proc pcgcorr::tests > $O/unit.log 2>&1 && echo "unit: ok" >> $S || echo "unit: FAILED" >> $S
+CARGO_BUILD_JOBS=8 RAYON_NUM_THREADS=4 cargo test -q --release --bin bonsai27b_full_layer0_3proc pcgcorr::tests > $O/unit.log 2>&1 && echo "unit: ok" >> $S || echo "unit: FAILED" >> $S
 grep -E "^test |test result|panicked" $O/unit.log | head -20 >> $S
-RUSTFLAGS="-C target-cpu=native" SWARM_MEM_MAX=48G swarm-build cargo build -q --release --bin bonsai27b_full_layer0_3proc
+RUSTFLAGS="-C target-cpu=native" cargo build -q --release --bin bonsai27b_full_layer0_3proc
 set +e
 run() {
   name=$1; shift
@@ -24,4 +24,4 @@ run handoff_new --deviate pcg_handoff:0
 run reshare_new --deviate pcg_reshare:1
 run desync_new --deviate pcg_desync:1
 cat $S
-cd ~/hfhss-df/lean && SWARM_MEM_MAX=24G swarm-build lake build Hfhss.AuditAxioms > $O/lean.txt 2>&1; tail -3 $O/lean.txt >> $S; tail -3 $O/lean.txt
+cd ~/hfhss-df/lean && lake build Hfhss.AuditAxioms > $O/lean.txt 2>&1; tail -3 $O/lean.txt >> $S; tail -3 $O/lean.txt

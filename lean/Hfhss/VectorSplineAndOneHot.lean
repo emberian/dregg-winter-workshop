@@ -12,7 +12,7 @@ Models `crates/dark-nonlin/src/vec_spline3pc.rs`.
    and the general-`d` recombination specialised in `recombine_deg2_eq_spline` /
    `recombine_deg3_eq_spline`). The recombination is additive in `S`, so shares recombine locally
    (`vector_payload_recombine_additive`).
-2. **The `unit_sum == 1` check is not a one-hot check** (`tooth_unit_sum_is_not_one_hot`):
+2. **The `unit_sum == 1` check is not a one-hot check** (`rejects_unit_sum_is_not_one_hot`):
    `u = [1 - 5, 5]` over `Fp61` sums to `1`, is not `c * e_α`, and is rejected by the
    sketch `A(χ)^2 - C * A(χ^2)` at `χ = 2`.
 3. **One-hot sketch completeness** (`one_hot_sketch_complete`): `u = c * e_α` gives
@@ -25,17 +25,17 @@ Models `crates/dark-nonlin/src/vec_spline3pc.rs`.
 
 namespace Hfhss
 
-/-- Elaboration-time audit gate (same check as `#tooth` in `VerifiableDcfSpline.lean`):
+/-- Elaboration-time audit gate (same check as `#falsifier` in `VerifiableDcfSpline.lean`):
     the declaration exists, does not contain `sorryAx`, and its type is not `True`. -/
-elab "#tooth_vs " id:ident : command => do
+elab "#falsifier_vs " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
   let env ← Lean.getEnv
   let some ci := env.find? declName
     | throwError "unknown declaration '{declName}'"
   if ci.hasValue && ci.value!.hasSorry then
-    throwError "#tooth_vs audit failed: '{declName}' contains sorryAx"
+    throwError "#falsifier_vs audit failed: '{declName}' contains sorryAx"
   if ci.type.isConstOf ``True then
-    throwError "#tooth_vs audit failed: '{declName}' has trivial type True"
+    throwError "#falsifier_vs audit failed: '{declName}' has trivial type True"
 
 instance instNeZeroP61VectorSpline : NeZero p61 := ⟨by decide⟩
 
@@ -535,7 +535,7 @@ def toothU : List Fp61 := [⟨p61 - 4, by decide⟩, ⟨5, by decide⟩]
 /-- **Falsifier for the old `unit_sum == 1` check**: `u = [1 - 5, 5]` over `Fp61` sums to `1`,
     has two nonzero entries, is not `c * e_α` for any `c, α`, and the new sketch at `χ = 2`
     (`A(2)^2 - (∑ u) * A(4) = 6^2 - 1 * 16 = 20`) is nonzero, so the dealer is caught. -/
-theorem tooth_unit_sum_is_not_one_hot :
+theorem rejects_unit_sum_is_not_one_hot :
     toothU.foldr fp61Field.add fp61Field.zero = fp61Field.one ∧
     toothU.getD 0 fp61Field.zero ≠ fp61Field.zero ∧
     toothU.getD 1 fp61Field.zero ≠ fp61Field.zero ∧
@@ -558,7 +558,7 @@ theorem tooth_unit_sum_is_not_one_hot :
       congrArg (fun l => l.getD 0 fp61Field.zero) h
     exact absurd h0 (by decide)
 
-theorem tooth_sketch_value_ne_zero : (⟨20, by decide⟩ : Fp61) ≠ fp61Field.zero := by decide
+theorem rejects_sketch_value_ne_zero : (⟨20, by decide⟩ : Fp61) ≠ fp61Field.zero := by decide
 
 /-- **`Fp61`, `K = 256`**: a non-one-hot DPF output vector (two nonzero entries) passes the
     sketch check for at most `510` of the `p61` challenges, i.e. with probability `≤ 510 / p61`. -/
@@ -586,10 +586,10 @@ theorem one_hot_sketch_soundness_fp61 (C : Fp61) (u : List Fp61) (hlen : u.lengt
 
 end VectorSpline
 
-#tooth_vs VectorSpline.tooth_unit_sum_is_not_one_hot
-#tooth_vs VectorSpline.one_hot_sketch_soundness_fp61
-#tooth_vs FinFieldSpec.one_hot_sketch_soundness
-#tooth_vs FinFieldSpec.one_hot_sketch_complete
+#falsifier_vs VectorSpline.rejects_unit_sum_is_not_one_hot
+#falsifier_vs VectorSpline.one_hot_sketch_soundness_fp61
+#falsifier_vs FinFieldSpec.one_hot_sketch_soundness
+#falsifier_vs FinFieldSpec.one_hot_sketch_complete
 
 end Hfhss
 
@@ -598,7 +598,7 @@ end Hfhss
 #print axioms Hfhss.VectorSpline.vector_payload_recombine_additive
 #print axioms Hfhss.VectorSpline.recombine_deg2_eq_spline
 #print axioms Hfhss.VectorSpline.recombine_deg3_eq_spline
-#print axioms Hfhss.VectorSpline.tooth_unit_sum_is_not_one_hot
+#print axioms Hfhss.VectorSpline.rejects_unit_sum_is_not_one_hot
 #print axioms Hfhss.FinFieldSpec.one_hot_sketch_complete
 #print axioms Hfhss.FinFieldSpec.one_hot_sketch_soundness
 #print axioms Hfhss.VectorSpline.one_hot_sketch_soundness_fp61

@@ -5,13 +5,14 @@
 //! One OS process per custodian (`--custodian i --dir D`). The three form the `UnixStream` mesh of
 //! `bonsai27b_full_layer0_3proc/net.rs` under `D` and connect to the client at `D/client.sock`; the client is the
 //! llama.cpp `Dark-PoUW` hook (`tools/dark-pouw/dark-nonlin-client.cpp` on the llama.cpp branch) or `--selftest`.
-//! Each request carries this custodian's additive `Fp61` share of the op's input; the custodians authenticate it
-//! ([`mpc::Party::auth3`]), evaluate the op with the verified gates of `vgates.rs` ([`ops`]), flush the MAC checks, and
-//! open the output to the client with its MAC shares. The client accepts the output only if `sum m = Delta sum y`.
-//! Threat model and checks: `notes/bonsai27b-3proc-malicious.md` (at most one actively malicious custodian, abort).
+//! The default DNL4 interface accepts RHOS-masked inputs on two residue planes. The
+//! custodians evaluate with quadratic extension tags in both planes and flush their
+//! checks before the client validates MAC2 and releases the output.
+//! DNL3 and DNL2 support the earlier single-plane clients.
 //!
-//! Request frame (little-endian): `b"DNL2"`, `op: u8`, `rows: u32`, `cols: u32`, then the arrays of the op as
-//! `n: u64` + `n` shares (`u64`), and for `SOFT_MAX` the public mask (`rows cols` bits). Ops: 1 `RMS_NORM` (`x'` at
+//! Frame header (little-endian): version, `op: u8`, `rows: u32`, `cols: u32`.
+//! DNL4 carries public array lengths and masks; the parties exchange the input masks
+//! on the sockets. Ops: 1 RMS_NORM (input at
 //! `2^24`, `x'` at `2^20`, `c`), 2 `SILU` (`g`), 3 `SWIGLU` (`g`, `u`), 4 `SOFT_MAX` (`s`, mask), 5 `RMS_SCALE` (`x'` at
 //! `2^20`, `c`; the output is the `rows` per-row scalars, which the client multiplies in after its projection), 6
 //! `GEGLU` (`g`, `u`), 7 `SOFT_MAX_TREE` (`s`, then `b: u32` and `b` parent indices `u32`, `u32::MAX` for a node on the
@@ -19,9 +20,10 @@
 //! JSON).
 //!
 //! `--selftest [--weaken C] [--tamper CLASS:CUSTODIAN]` runs the client side here: random inputs in the op windows,
-//! all four ops, outputs against an `f64` reference.
+//! all seven ops, outputs against an `f64` reference.
 
-#[allow(dead_code)]
+use dark_pouw as protocol_api;
+#[allow(dead_code, unused_imports)]
 #[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
 mod mpc;
 #[allow(dead_code)]
@@ -176,8 +178,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
         p.stage(&format!("{name}_in"));
         if two_plane {
-            use mpc::ring::{Arith, Aw, Zm};
-            let masked_arrays_zm = |p: &mut Party, r: &mut Reader<'_>, want: &[usize]| -> Result<Vec<Aw<Zm>>, String> {
+            use mpc::ring::{Arith, Aw, ZmExt2};
+            let masked_arrays_zm = |p: &mut Party, r: &mut Reader<'_>, want: &[usize]| -> Result<Vec<Aw<ZmExt2>>, String> {
                 let k = r.u32() as usize;
                 if k != want.len() {
                     return Err(format!("{name}: array count {k}, expected {}", want.len()));
@@ -192,7 +194,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                     lens.push(n);
                     total += n;
                 }
-                let all = p.recv_masked_input_r::<Zm>(total, name)?;
+                let all = p.recv_masked_input_r::<ZmExt2>(total, name)?;
                 let mut out = Vec::with_capacity(k);
                 let mut off = 0;
                 for n in lens {
@@ -201,7 +203,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                 }
                 Ok(out)
             };
-            let y: Aw<Zm> = match op {
+            let y: Aw<ZmExt2> = match op {
                 OP_RMS_NORM => {
                     let mut a = masked_arrays_zm(&mut p, &mut r, &[rows * cols, rows * cols, rows])?;
                     let (xa, x20a, ca) = (a.remove(0), a.remove(0), a.remove(0));
@@ -255,10 +257,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             p.stage("out");
             let mut yv = y.v.clone();
             if p.fire("output") && !yv.is_empty() {
-                yv[0] = Zm::add(yv[0], Zm::from_i128(TAMPER_DELTA as i128));
+                yv[0] = ZmExt2::add(yv[0], ZmExt2::from_i128(TAMPER_DELTA as i128));
             }
-            p.open_to_client_r::<Zm>(name, ops::OUT_FRAC, &yv);
-            p.send_output_macs_r::<Zm>(&y);
+            p.open_to_client_r::<ZmExt2>(name, ops::OUT_FRAC, &yv);
+            p.send_output_macs_r::<ZmExt2>(&y);
             ops_done[op as usize] += 1;
             elems[op as usize] += (rows * cols) as u64;
             op_ms[op as usize] += t0.elapsed().as_secs_f64() * 1e3;
@@ -417,7 +419,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
 struct Client {
     /// Client-side output MAC check (off only in a weakened `mac` run of the suite).
     check_mac: bool,
-    /// Two-plane `Zm` (`DNL4`: `trunc_rns` + `spline_v2` + 2-step exponent-seeded `rsqrt_exp_zm`, default) vs legacy `DNL3` (`Fp61`).
+    /// Two-plane `ZmExt2` (`DNL4`: `trunc_rns` + `spline_v2` + 2-step exponent-seeded `rsqrt_exp_zm`, default) vs legacy `DNL3` (`Fp61`).
     two_plane: bool,
     links: Vec<Link>,
     children: Vec<Child>,
@@ -471,7 +473,7 @@ impl Client {
     }
 
     /// [`Client::call`] with the op's public tail (mask bits, tree parents) already encoded, using `DNL4` (two-plane
-    /// `Zm` `trunc_rns` + `spline_v2` + 2-step `rsqrt_exp_zm`, default) or `DNL3` (`Fp61`) pair-seeded `RHOS` input.
+    /// `ZmExt2` `trunc_rns` + `spline_v2` + 2-step `rsqrt_exp_zm`, default) or `DNL3` (`Fp61`) pair-seeded `RHOS` input.
     fn call_raw(&mut self, op: u8, rows: usize, cols: usize, arrays: &[Vec<u64>], tail: Option<&[u8]>) -> Result<Vec<f64>, String> {
         let mut flat: Vec<u64> = Vec::with_capacity(arrays.iter().map(|a| a.len()).sum());
         for a in arrays {
@@ -493,9 +495,9 @@ impl Client {
         }
         let n = if op == OP_RMS_SCALE { rows } else { rows * cols };
         if self.two_plane {
-            use mpc::ring::{Arith, Ring, Zm};
-            let flat_zm: Vec<(u64, u64)> = flat.iter().map(|&x| Zm::from_i128(fp_signed(x))).collect();
-            let rho_ok = mpc::client_masked_input_r::<Zm>(&mut self.links, &flat_zm)?;
+            use mpc::ring::{Arith, AuthRing, ZmExt2};
+            let flat_zm: Vec<(u64, u64)> = flat.iter().map(|&x| ZmExt2::from_i128(fp_signed(x))).collect();
+            let rho_ok = mpc::client_masked_input_r::<ZmExt2>(&mut self.links, &flat_zm)?;
             let outs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
             let outs = outs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
             let parse = |m: &[u8]| -> Option<(u32, Vec<(u64, u64)>)> {
@@ -503,16 +505,16 @@ impl Client {
                 if m.len() < 8 + tl || (m.len() - 8 - tl) % 16 != 0 {
                     return None;
                 }
-                Some((u32::from_le_bytes(m[4 + tl..8 + tl].try_into().ok()?), Zm::dec(&m[8 + tl..])))
+                Some((u32::from_le_bytes(m[4 + tl..8 + tl].try_into().ok()?), ZmExt2::dec(&m[8 + tl..])))
             };
             let parts: Vec<_> = outs.iter().map(|m| parse(m)).collect::<Option<Vec<_>>>().ok_or("CLIENT_FRAME_REJECT")?;
             if parts.iter().any(|p| p.1.len() != n) {
                 return Err("CLIENT_SHAPE_REJECT".into());
             }
-            let y: Vec<(u64, u64)> = (0..n).map(|i| Zm::add(Zm::add(parts[0].1[i], parts[1].1[i]), parts[2].1[i])).collect();
+            let y: Vec<(u64, u64)> = (0..n).map(|i| ZmExt2::add(ZmExt2::add(parts[0].1[i], parts[1].1[i]), parts[2].1[i])).collect();
             let macs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
             let macs = macs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
-            if self.check_mac && !(rho_ok && mpc::client_verify_output_macs_r::<Zm>(&y, &macs)) {
+            if self.check_mac && !(rho_ok && mpc::client_verify_output_macs_r::<ZmExt2>(&y, &macs)) {
                 return Err("CLIENT_MAC_REJECT".into());
             }
             if parts.iter().any(|p| p.0 != ops::OUT_FRAC) {
@@ -1044,8 +1046,9 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
         tamper_rows.push(format!("{{\"class\":\"{class}\",\"custodian\":{who},\"weakened\":\"{weaken}\",\"real_rejects_by_check\":{real_by_check},\"real_rejects\":{},\"weakened_accepts\":{weak_ok},\"weakened_fired\":{weak_fired},\"weakened_error_over_budget\":{},\"detected\":{detected}}}", !real_ok, if weak_dy.is_finite() { format!("{weak_dy:.3e}") } else { "null".into() }));
     }
     if let Some(p) = json_path {
+        let ring = if trunc_bits { "fp61" } else { "zm_ext2" };
         let rows: Vec<String> = res.iter().map(|(n, e, k)| format!("{{\"op\":\"{n}\",\"elements\":{k},\"max_abs_err\":{e:.4e}}}")).collect();
-        let json = format!("{{\"benchmark\":\"dark_custodiand_selftest\",\"threads_per_process\":{threads},\"honest_wall_ms\":{honest_ms:.1},\"ops\":[{}],\"tamper\":[{}],\"custodians\":[{}],\"pass\":{ok}}}\n", rows.join(","), tamper_rows.join(","), stats.join(","));
+        let json = format!("{{\"benchmark\":\"dark_custodiand_selftest\",\"mac_ring\":\"{ring}\",\"threads_per_process\":{threads},\"honest_wall_ms\":{honest_ms:.1},\"ops\":[{}],\"tamper\":[{}],\"custodians\":[{}],\"pass\":{ok}}}\n", rows.join(","), tamper_rows.join(","), stats.join(","));
         std::fs::write(&p, json).map_err(|e| e.to_string())?;
     }
     if ok { Ok(()) } else { Err("selftest failed".into()) }

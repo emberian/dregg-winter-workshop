@@ -33,7 +33,7 @@
 - **Output noise.** The switch multiplies the `q_0` noise (`<= 2^43.9`) by `q_out / q_0 = 2^-16` and adds one rounding `(delta_0 + delta_1 s) / q_0 <= t / 2 (1 + n gamma_W) = 2^36.9`.
   - The rounding term, not the `2^43.9`, sets the floor: the worst case fits when `q_out > 2^37.903`.
   - `lean/Hfhss/C127OutputSwitch.lean` checks this. `switch_decrypts` and `delta_divisible` give the algebra over any commutative ring. `c127_out_fits_q_out` evaluates the whole worst-case chain in exact naturals, rounding every division up, for both plaintext primes and both modes.
-  - Its tooth `tooth_c127_out_smaller_prime_fails` shows that `256,951,699,457`, the largest such prime below the threshold, does not fit.
+  - Its tooth `rejects_c127_out_smaller_prime_fails` shows that `256,951,699,457`, the largest such prime below the threshold, does not fit.
   - The Rust test `output_switch_exact_bound_matches_lean` evaluates the same chain in `u128`.
   - Teeth in `ct_x_ct_lora_is_exact_in_both_relin_modes`: plain rounding of `q_out c / q_0`, without the `t`-multiple, decrypts to a wrong plaintext. A changed coefficient of `d_0` or `d_1` does too, and so does a different secret key. The wire decoder rejects the three malformed encodings above.
 - **LoRA layout** (`X: T x K`, `A: K x r`, `B: r x N_out`).

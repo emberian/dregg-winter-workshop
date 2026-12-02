@@ -203,9 +203,9 @@ theorem scalar_one_hot_sound_fp61_k4096 (u : List Fp61) (hlen : u.length = 4096)
       ≤ 8191 * p61 :=
   scalar_one_hot_sound fp61Field fp61_two_ne_zero 4096 u hlen (by decide) hnot
 
-/-- **#tooth**: the blended key `[1 - 5, 5]` of `tooth_unit_sum_is_not_one_hot` sums to one, is not a unit vector,
+/-- **#falsifier**: the blended key `[1 - 5, 5]` of `rejects_unit_sum_is_not_one_hot` sums to one, is not a unit vector,
     and has residual `20 ≠ 0` at `(χ, ν) = (2, 0)`. -/
-theorem tooth_scalar_residual_blend :
+theorem rejects_scalar_residual_blend :
     toothU.foldr fp61Field.add fp61Field.zero = fp61Field.one ∧ ¬ IsUnitVec fp61Field toothU 2 ∧
     scalarResidual fp61Field toothU ⟨2, by decide⟩ fp61Field.zero = ⟨20, by decide⟩ := by
   refine ⟨by decide, ?_, by decide⟩
@@ -215,9 +215,9 @@ theorem tooth_scalar_residual_blend :
   · exact absurd (hz 1 (by decide)) (by decide)
   · exact absurd (hz 0 (by decide)) (by decide)
 
-/-- **#tooth (`ν` term)**: the zero vector (a dealer dealing `β = 0`) has `A(χ)^2 - A(χ^2) = 0` at every `χ`, so the
+/-- **#falsifier (`ν` term)**: the zero vector (a dealer dealing `β = 0`) has `A(χ)^2 - A(χ^2) = 0` at every `χ`, so the
     sketch alone accepts it at every challenge; its residual is `-ν`, non-zero at `ν = 1`. -/
-theorem tooth_zero_vector_needs_nu :
+theorem rejects_zero_vector_needs_nu :
     (∀ χ : Fp61, fp61Field.sub (fp61Field.mul (evalPoly fp61Field [fp61Field.zero, fp61Field.zero] χ)
         (evalPoly fp61Field [fp61Field.zero, fp61Field.zero] χ))
       (fp61Field.mul fp61Field.one (evalPoly fp61Field [fp61Field.zero, fp61Field.zero] (fp61Field.mul χ χ))) = fp61Field.zero) ∧

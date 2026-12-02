@@ -1021,11 +1021,11 @@ pub fn verify_lpn_winning_tile(
         return false;
     }
     let a_leaf = lpn_a_strip_leaf_hash(i, l, su, &pf.a_strip);
-    if !merkle_verify(&pf.a_root, a_leaf, d.a_strip_index(i, l, su), &pf.a_path) {
+    if !merkle_verify(&pf.a_root, a_leaf, d.a_strip_index(i, l, su), &pf.a_path, d.strips_a_per_plane()) {
         return false;
     }
     let w_leaf = ptq1_block_leaf_hash(l, j, &pf.w_opening.blocks, &pf.w_opening.q);
-    if !merkle_verify(&w.root, w_leaf, l * (w.n / TILE) + j, &pf.w_opening.path) {
+    if !merkle_verify(&w.root, w_leaf, l * (w.n / TILE) + j, &pf.w_opening.path, (w.k / TILE) * (w.n / TILE)) {
         return false;
     }
     let w_block = decode_ptq1_block_m31(&pf.w_opening.blocks, &pf.w_opening.q);
@@ -1357,7 +1357,7 @@ impl Drop for LpnVulkanMiner {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Tests (including #tooth falsifiers)
+// Tests (including #falsifier falsifiers)
 // ---------------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1454,7 +1454,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_lpn_pouw_ticket_midstate_and_tamper_checks() {
+    fn rejects_lpn_pouw_ticket_midstate_and_tamper_checks() {
         let (k, n) = (256usize, 128usize);
         let (_, ptq) = test_weight(k, n, 0x9999);
         let wtree = Ptq1WeightTree::commit(&ptq);
@@ -1473,19 +1473,19 @@ mod tests {
                 "midstate ticket matches standalone single_ticket ({dm:?})"
             );
             assert!(verify_lpn_winning_tile(&h, &d, &pf, dm, u64::MAX, &wtree.record));
-            // #tooth: flipping 1 entry of m_sub rejects.
+            // #falsifier: flipping 1 entry of m_sub rejects.
             let mut bad_m = pf.clone();
             bad_m.m_sub[0] = add31(bad_m.m_sub[0], 1);
             assert!(!verify_lpn_winning_tile(&h, &d, &bad_m, dm, u64::MAX, &wtree.record));
-            // #tooth: flipping 1 entry of a_strip rejects.
+            // #falsifier: flipping 1 entry of a_strip rejects.
             let mut bad_a = pf.clone();
             bad_a.a_strip[0] = add31(bad_a.a_strip[0], 1);
             assert!(!verify_lpn_winning_tile(&h, &d, &bad_a, dm, u64::MAX, &wtree.record));
-            // #tooth: out-of-range m_sub entry (>= M31) rejects.
+            // #falsifier: out-of-range m_sub entry (>= M31) rejects.
             let mut bad_r = pf.clone();
             bad_r.m_sub[5] = M31_U32;
             assert!(!verify_lpn_winning_tile(&h, &d, &bad_r, dm, u64::MAX, &wtree.record));
-            // #tooth: wrong digest mode rejects.
+            // #falsifier: wrong digest mode rejects.
             let other_dm = if dm == DigestMode::TurboShake256 {
                 DigestMode::NhUniversalTurboShake
             } else {
@@ -1496,7 +1496,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_lpn_pouw_admissibility_rejects_zero_perm_and_hadamard_over_m31() {
+    fn rejects_lpn_pouw_admissibility_rejects_zero_perm_and_hadamard_over_m31() {
         let r = 128usize;
         // 1. Zero block
         assert!(!block_admissible_m31(&vec![0u32; r * r], r));
@@ -1519,7 +1519,7 @@ mod tests {
         assert_eq!(min_off_diag_sub_rank_m31(&h128, r), 32);
         assert_eq!(kronecker_unfold_rank_m31(&h128, r), 1);
         assert!(!block_admissible_m31(&h128, r));
-        // #tooth: even if someone registers an H_128 PTQ1_0 weight, verify_lpn_winning_tile rejects it!
+        // #falsifier: even if someone registers an H_128 PTQ1_0 weight, verify_lpn_winning_tile rejects it!
         let mut h_i8 = vec![0i8; r * r];
         for row in 0..r {
             for col in 0..r {
@@ -1536,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_5limb_u7_and_4limb_u8_decomposition_matches_exact_m31() {
+    fn rejects_5limb_u7_and_4limb_u8_decomposition_matches_exact_m31() {
         // Directly checks the exact GPU kernel arithmetic (5 u7 limbs x trits, 4 u8 limbs x 4 u8 limbs)
         // against 128-bit reference sums mod M31 on worst-case boundary values including M31 - 1.
         let mut s = 0xfeed_face_cafe_beefu64;

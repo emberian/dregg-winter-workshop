@@ -1,5 +1,5 @@
 {
- "machine": "hbox (correctness run, not timing; load average 11.9 at the start)",
+ "machine": "i9_12900 (correctness run, not timing; load average 11.9 at the start)",
  "commit": "1c275c1",
  "benchmark": "bonsai27b_3proc_modeb_active_suite",
  "tokens": 2,

@@ -17,7 +17,7 @@ RMSNorm", items 1 and 2). Prior verdict on the norm half, at the Bonsai scope: `
 
 Gates (standing rules): the Amdahl gate for the norms uses the per-stage online times of a sequential protocol (online
 time is their sum, so removing a stage removes exactly its time): `rmsnorm_in` + `rmsnorm_post` are 2.0 s of 44.2 s
-in `validation/results/bonsai27b_3proc_bb2_dealer_native.json`, under the 2x the gate asks for, so no norm placement
+in `validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json`, under the 2x the gate asks for, so no norm placement
 can matter much locally; the round count is where they matter (section 4).
 
 ## 2. Built

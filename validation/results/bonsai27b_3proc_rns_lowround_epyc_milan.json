@@ -4338,7 +4338,7 @@
     ]
    }
   ],
-  "tooth_matmul_open": {
+  "rejects_matmul_open": {
    "T": 16,
    "K": 3584,
    "r": 32,

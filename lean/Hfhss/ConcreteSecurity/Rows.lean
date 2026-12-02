@@ -85,7 +85,7 @@ theorem shareSum_joint : shareSum cmlweShare 3 = [1, 12, 51, 88, 51, 12, 1] := b
 theorem noiseSum_one_corrupt : shareSum cmlweNoise 2 = [1, 12, 38, 12, 1] := by decide
 
 /-- Tooth: the one-corrupt variance is `2/3`, not the single-share `1/3` nor the joint `1`. -/
-theorem tooth_variance_one_corrupt :
+theorem rejects_variance_one_corrupt :
     VarianceIs (shareSum cmlweShare 2) 2 3 ∧ ¬ VarianceIs (shareSum cmlweShare 2) 1 3 ∧
       ¬ VarianceIs (shareSum cmlweShare 2) 1 1 := by decide
 

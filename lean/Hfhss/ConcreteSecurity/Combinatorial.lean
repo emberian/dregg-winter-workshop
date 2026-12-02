@@ -149,13 +149,13 @@ def pcgLpn : LpnParams := ⟨2 ^ 14, 4, 16⟩
 theorem prange_iterations : PrangeSuccessLe pcgLpn 128 := prangeCheck_sound (by decide +kernel)
 
 /-- Tooth: `2^-129` is false; the level is `128` to the bit. -/
-theorem tooth_prange_not_129 : ¬ PrangeSuccessLe pcgLpn 129 := by
+theorem rejects_prange_not_129 : ¬ PrangeSuccessLe pcgLpn 129 := by
   intro h
   have := prangeCheck_complete (by decide) (by decide) h
   exact absurd this (by decide +kernel)
 
 /-- Tooth: with `t = 15` nonzeros per polynomial the same bound fails. -/
-theorem tooth_prange_t15 : ¬ PrangeSuccessLe ⟨2 ^ 14, 4, 15⟩ 128 := by
+theorem rejects_prange_t15 : ¬ PrangeSuccessLe ⟨2 ^ 14, 4, 15⟩ 128 := by
   intro h
   have := prangeCheck_complete (by decide) (by decide) h
   exact absurd this (by decide +kernel)
@@ -214,14 +214,14 @@ theorem aroraGe_cap_2048 :
 set_option exponentiation.threshold 20000 in
 /-- Tooth: the cap is what stops the attack. Given `C(n + D, D)` samples, linear algebra at exponent
     `ω = 2.37` on the one-corrupt system costs `M^2.37 < 2^128`. -/
-theorem tooth_aroraGe_cost_below_128_without_cap : aroraGeMonomials 2560 5 ^ 237 < 2 ^ (128 * 100) := by
+theorem rejects_aroraGe_cost_below_128_without_cap : aroraGeMonomials 2560 5 ^ 237 < 2 ^ (128 * 100) := by
   have h := aroraGe_mul_factorial 2560 5
   have hlt : descFact (2560 + 5) 5 ^ 237 < 2 ^ (128 * 100) * descFact 5 5 ^ 237 := by decide +kernel
   rw [← h, Nat.mul_pow] at hlt
   exact Nat.lt_of_mul_lt_mul_right hlt
 
 /-- Tooth: a cap of `2^50` would not be enough. -/
-theorem tooth_aroraGe_cap_2_50 : ¬ (2 ^ 50 < aroraGeMonomials 2560 5) := by
+theorem rejects_aroraGe_cap_2_50 : ¬ (2 ^ 50 < aroraGeMonomials 2560 5) := by
   intro h
   have h2 := aroraGe_mul_factorial 2560 5
   have : 2 ^ 50 * descFact 5 5 < descFact (2560 + 5) 5 := by
@@ -238,7 +238,7 @@ theorem aroraGe_cap_pt6_2304 :
   ⟨aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel)⟩
 
 /-- Tooth: the former `2^40` joint cap left two-corrupt Arora–Ge (`D = 3`, `2^30.9` monomials) open. -/
-theorem tooth_aroraGe_pt6_2_40_fails_two_corrupt : ¬ (2 ^ 40 < aroraGeMonomials 2304 3) := by
+theorem rejects_aroraGe_pt6_2_40_fails_two_corrupt : ¬ (2 ^ 40 < aroraGeMonomials 2304 3) := by
   intro h
   have h2 := aroraGe_mul_factorial 2304 3
   have : 2 ^ 40 * descFact 3 3 < descFact (2304 + 3) 3 := by
@@ -289,7 +289,7 @@ theorem mac_many_streams_bits (K : Fp61) (L : List (List (Fp61 × Fp61))) (h : �
   exact Nat.le_trans (Nat.le_trans (Nat.mul_le_mul_right _ h1) (Nat.le_of_eq h2)) h3
 
 /-- Tooth: `p61 < 2^61`, so `61 - k` bits is not available from this count. -/
-theorem tooth_p61_lt_two_pow_61 : p61 < 2 ^ 61 := by decide
+theorem rejects_p61_lt_two_pow_61 : p61 < 2 ^ 61 := by decide
 
 /-! ## 5. One-hot sketch -/
 

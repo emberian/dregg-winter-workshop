@@ -296,150 +296,74 @@
   renderCalc();
   load();
 
-  // ------------------------------------------------------------------ Plaintext vs. Dark 3PC + Tamper 1 Custodian
-  let sbTrace = null;
-  let sbTimer = null;
-
-  const SB_MAP = {
-    "sb-honest": null,
-    "sb-zd": "zero_divisor",
-    "sb-mul": "mul_open",
-    "sb-echo": "echo_mul_open",
-    "sb-rho": "input_rho",
+  const records = {
+    full64: "vectors/bonsai_full64_ext2.json",
+    layer0: "vectors/bonsai_layer0_ext2.json",
+    daemon: "vectors/custodian_ext2.json",
   };
-
-  const CUST_SHARES = [
-    ["0x1a9f4c082b713e5d", "0x0e44b19c77f20a18"],
-    ["0x0f82e31a64c09b22", "0x1c71a04d398e55b4"],
-    ["0x162d907b418e22c9", "0x11a93e6208d71c03"],
-  ];
-
-  function renderCustodians(fault) {
-    const el = $("sb-custodians");
-    if (!el) return;
-    el.innerHTML = [0, 1, 2].map((cid) => {
-      let cls = "ok", state = "MAC OK";
-      if (fault) {
-        if (cid === fault.custodian) {
-          cls = "tampered";
-          state = "TAMPERED";
-        } else if (fault.id === "input_rho") {
-          cls = "aborted";
-          state = "CLIENT REJECT";
-        } else {
-          cls = "aborted";
-          state = "ABORT (101)";
-        }
-      }
-      const [vp, vq] = CUST_SHARES[cid];
-      return `<div class="sb-cust ${cls}">
-        <div class="cid"><span>C${cid}</span><span class="cstate">${state}</span></div>
-        <div class="cshare">v<sub>p</sub>=${vp}<br>v<sub>q</sub>=${vq}</div>
-      </div>`;
-    }).join("");
+  const buttons = document.querySelectorAll("[data-run]");
+  let selectedRun;
+  function requireRecord(condition) {
+    if (!condition) throw new Error("Required measurements are missing or failed.");
   }
-
-  function renderSideBySide(btnId, instant) {
-    if (!sbTrace) return;
-    if (sbTimer) { clearInterval(sbTimer); sbTimer = null; }
-    for (const id of Object.keys(SB_MAP)) {
-      const b = $(id);
-      if (b) b.classList.toggle("on", id === btnId);
+  function roleCounts(roles, field) {
+    requireRecord(roles.length === 3 && roles.every((role, i) =>
+      role.id === i && Number.isSafeInteger(role[field]) && role[field] > 0));
+    return roles.map(role => 'Custodian ' + role.id + ' · ' +
+      role[field].toLocaleString() + ' MAC-checked openings');
+  }
+  function describeRun(kind, data) {
+    requireRecord(data.mac_ring === "zm_ext2");
+    if (kind === "full64") {
+      const n = data.generated_tokens;
+      requireRecord(data.benchmark === "bonsai27b_full_model_3proc" && data.layers === 64 &&
+        Number.isSafeInteger(n) && n > 0 && data.tokens.length === n && data.reference_tokens.length === n &&
+        data.client_mac_ok.length === n && data.client_mac_ok.every(x => x === true) &&
+        data.tokens.every((t, i) => Number.isSafeInteger(t) && t === data.reference_tokens[i]) &&
+        data.token_mismatch_count === 0 && data.prompt_ids.length === data.prompt_tokens);
+      return [n + " of " + n + " generated tokens matched the reference. All output MACs passed.",
+        "Input IDs  " + data.prompt_ids.join(", ") + "\nOutput IDs  " + data.tokens.join(", ") +
+        "\nReference IDs  " + data.reference_tokens.join(", ") + "\n" +
+        roleCounts(data.custodians, "mac_checked_openings").join("\n")];
     }
-    const faultKey = SB_MAP[btnId];
-    const fault = faultKey ? sbTrace.tamper_traces.find((t) => t.id === faultKey) : null;
-    const toks = sbTrace.tokens;
-
-    $("sb-plain-prompt").textContent = sbTrace.prompt;
-    const l0 = sbTrace.layer0_rns_benchmark;
-    const ref = sbTrace.full64l_cleartext_reference;
-    const ratio = sbTrace.full64l_3pc_ratio;
-    $("sb-plain-meta").innerHTML =
-      `<div><b>Model:</b> ${esc(sbTrace.model)}</div>` +
-      `<div><b>Cleartext 64L baseline:</b> prefill 48 tok in <b>${fmt(ref.prefill_48_s, 2)} s</b> · decode <b>${fmt(ref.decode_s_per_tok, 2)} s/tok</b></div>` +
-      (ratio
-        ? `<div><b>32-core EPYC 64L 3PC vs. clear:</b> prefill <b>${fmt(ratio.prefill_slowdown_ratio, 1)}×</b> (${fmt(ratio.mpc_prefill_s_per_tok, 2)} vs ${fmt(ratio.ref_prefill_s_per_tok, 2)} s/tok) · decode <b>${fmt(ratio.decode_slowdown_ratio, 1)}×</b> · <b>${ratio.token_mismatch_count}</b> mismatches · max|Δlogit| <b>${ratio.prefill_max_logit_gap.toExponential(2)}</b></div>`
-        : `<div><b>Layer-0 48-tok 3PC:</b> cos <b>${l0.cos_y_vs_f64}</b> · max|err| <b>${l0.max_abs_err_y}</b> · <b>${l0.rounds}</b> rounds · <b>${fmt(l0.wall_ms / 1000, 1)} s</b></div>`);
-
-    renderCustodians(fault);
-
+    if (kind === "layer0") {
+      const run = data.modes.find(m => m.mode === "a");
+      requireRecord(data.benchmark === "bonsai27b_full_layer0_3proc" && run.client_output_mac_ok === true &&
+        Number.isSafeInteger(data.tokens) && data.tokens > 0 && Number.isFinite(run.cos_y_vs_f64_reference));
+      return ["Layer-0 output MAC passed for " + data.tokens + " input token(s).",
+        "Cosine against the floating-point reference  " + run.cos_y_vs_f64_reference +
+        "\nMaximum absolute output error  " + run.max_abs_err_y + "\n" +
+        roleCounts(run.custodians, "mac_checked_openings").join("\n")];
+    }
+    requireRecord(data.benchmark === "dark_custodiand_selftest" && data.pass === true &&
+      data.ops.length === 7 && data.tamper.length === 14 &&
+      new Set(data.tamper.map(t => t.class)).size === 14 &&
+      data.tamper.every(t => t.real_rejects_by_check === true && t.weakened_fired === true &&
+        t.weakened_accepts === true && t.detected === true));
+    return [data.tamper.length + " of " + data.tamper.length + " faults rejected. All weakened controls accepted.",
+      data.ops.map(o => o.op + " · maximum absolute error " + o.max_abs_err).join("\n") +
+      "\n\nRejected faults\n" + data.tamper.map(t => t.class).join(", ")];
+  }
+  async function showRun(kind) {
+    selectedRun = kind;
+    for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.run === kind));
     const banner = $("sb-banner");
-    const badge = $("sb-dark-badge");
-    if (!fault) {
-      banner.className = "sb-banner pass";
-      banner.textContent = `✓ HONEST 3PC VERIFIED — 0 token mismatches across ${toks.length} greedy tokens · 16 B/elem wire payload · Ext2(p61)×Ext2(m61) MACs (< 2^-121.97) · MAC2 OK`;
-      badge.className = "sb-pill ok";
-      badge.textContent = "0 bits prompt leaked · MAC OK";
-      $("sb-trace").innerHTML =
-        `<div class="t-ok">✓ All 3 custodians + client MAC2 verified (0 Δ words leaked)</div>` +
-        `<div><b>Wire ring:</b> ${esc(sbTrace.security.ring)} (${sbTrace.security.wire_bytes_per_elem} B/elem) · <b>MAC:</b> ${esc(sbTrace.security.mac_ring)} (&lt; 2<sup>−${sbTrace.security.mac_bits_active}</sup>)</div>` +
-        `<div><b>Layer-0 48-tok 3PC (EPYC Milan):</b> <b>${fmt(l0.wall_ms / 1000, 1)} s</b> · cos <b>${l0.cos_y_vs_f64}</b> · online <b>${fmt(l0.online_bytes_all_custodians / 1e9, 2)} GB</b> · <b>${l0.rounds}</b> rounds</div>` +
-        `<div><b>Source:</b> <code>${esc(l0.source)}</code></div>`;
-    } else {
-      banner.className = "sb-banner abort";
-      banner.textContent = `✗ ${fault.real_outcome} — Custodian ${fault.custodian} tampered (${fault.label}) · Fail-closed halt at token step ${fault.abort_at_step}; zero forged tokens released`;
-      badge.className = "sb-pill bad";
-      badge.textContent = "FAIL-CLOSED ABORT";
-      $("sb-trace").innerHTML =
-        `<div class="t-bad">✗ ${esc(fault.real_outcome)}</div>` +
-        `<div><b>Injected fault (Custodian ${fault.custodian}, ${esc(fault.stage)}):</b> ${esc(fault.deviation)}</div>` +
-        `<div><b>Caught by:</b> ${esc(fault.active_check)} · <b>Bound:</b> ${esc(fault.soundness_bound)}</div>` +
-        `<div><b>Weakened contrast:</b> ${esc(fault.weakened_note)}</div>` +
-        `<div><b>Source:</b> <code>${esc(fault.source)}</code></div>`;
-    }
-
-    const plainEl = $("sb-plain-stream");
-    const darkEl = $("sb-dark-stream");
-    const tokChip = (t, extraCls) =>
-      `<span class="sb-tok ${extraCls}" title="token #${t.id} · top-2 logit margin Δ=${t.margin}">${esc(t.piece)}<i>Δ${t.margin.toFixed(1)}</i></span>`;
-
-    const abortAt = fault ? fault.abort_at_step : toks.length;
-    const renderUpTo = (n) => {
-      plainEl.innerHTML = toks.slice(0, n).map((t) => tokChip(t, "")).join("");
-      $("sb-plain-count").textContent = `${n}/${toks.length} tok`;
-      const darkCount = Math.min(n, abortAt);
-      let dHtml = toks.slice(0, darkCount).map((t) => tokChip(t, "dark-ok")).join("");
-      if (fault && n >= abortAt) {
-        dHtml += `<span class="sb-tok halted">⛔ ${esc(fault.id === "input_rho" ? "CLIENT_MAC_REJECT" : "CUSTODIAN_ABORT (exit 101)")} · 0 forged tokens emitted</span>`;
-      }
-      darkEl.innerHTML = dHtml;
-      $("sb-dark-count").textContent = fault && n >= abortAt ? `HALTED @ tok ${abortAt}` : `${darkCount}/${toks.length} tok · MAC2 ✓`;
-    };
-
-    if (instant) {
-      renderUpTo(toks.length);
-      return;
-    }
-    let idx = 0;
-    renderUpTo(0);
-    sbTimer = setInterval(() => {
-      idx = Math.min(toks.length, idx + 2);
-      renderUpTo(idx);
-      if (idx >= toks.length) {
-        clearInterval(sbTimer);
-        sbTimer = null;
-      }
-    }, 35);
-  }
-
-  async function loadSideBySide() {
+    banner.className = "sb-banner";
+    banner.textContent = "Loading recorded run…";
+    $("sb-record").textContent = "";
+    $("sb-source").href = records[kind];
     try {
-      const res = await fetch("vectors/bonsai27b_3pc_trace.json", { cache: "no-store" });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      sbTrace = await res.json();
-    } catch (e) {
-      const b = $("sb-banner");
-      if (b) {
-        b.className = "sb-banner abort";
-        b.textContent = `Could not load vectors/bonsai27b_3pc_trace.json (${e.message}).`;
-      }
-      return;
+      const response = await fetch(records[kind]);
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      const [summary, details] = describeRun(kind, await response.json());
+      if (selectedRun !== kind) return;
+      banner.className = "sb-banner pass";
+      banner.textContent = summary;
+      $("sb-record").textContent = details;
+    } catch (error) {
+      if (selectedRun === kind) banner.textContent = "Record unavailable. " + error.message;
     }
-    for (const id of Object.keys(SB_MAP)) {
-      const btn = $(id);
-      if (btn) btn.addEventListener("click", () => renderSideBySide(id, false));
-    }
-    renderSideBySide("sb-honest", true);
   }
-  loadSideBySide();
+  for (const button of buttons) button.addEventListener("click", () => showRun(button.dataset.run));
+  showRun("full64");
 })();

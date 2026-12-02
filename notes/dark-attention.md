@@ -9,7 +9,7 @@ Qwen3.5-0.8B-Base). Lean: `lean/Hfhss/MaxFreeSoftmax.lean`.
 
 * **Attention decode on three custodians works, and costs one reshared scalar per key and query head for the
   products.** At `T = 8192` cached keys, one KV head with 4 query heads, head dimension 256, with the row maximum: at
-  most 306 MB per custodian, 686 rounds, 37 s on a heavily loaded box (bb2, 2 threads per custodian), output within
+  most 306 MB per custodian, 686 rounds, 37 s on a heavily loaded box (epyc_milan, 2 threads per custodian), output within
   `1.1e-5` of exact softmax. Traffic grows linearly in `T` at about 9.3 KB per key and query head; the exp spline and
   the ReLU spline of the row maximum are 98% of it. Rounds grow with `log2 T` (502 at `T = 64`).
 * **Gated DeltaNet decode on three custodians works, with traffic independent of context.** Chunked: the state is
@@ -166,12 +166,12 @@ bucket away. The public-shift modes' perplexity and needle numbers from the same
 
 ## 5. Measured: decode cost
 
-bb2 (EPYC-Milan, `-C target-cpu=native`), three custodian processes over Unix sockets, 2 threads each. The box was
+epyc_milan (EPYC-Milan, `-C target-cpu=native`), three custodian processes over Unix sockets, 2 threads each. The box was
 heavily loaded by other lanes during these runs (load average 66-94 on 32 cores), so milliseconds are upper bounds;
 bytes and rounds are exact. Bytes are the largest custodian's online sends (with 8-byte frame headers); add rounds x
 RTT for a network.
 
-**Attention decode, row-maximum mode** (the default; `validation/results/dark_attention_3proc_bb2.json`; one KV head,
+**Attention decode, row-maximum mode** (the default; `validation/results/dark_attention_3proc_epyc_milan.json`; one KV head,
 4 query heads, `D = 256`, synthetic rows):
 
 | `T` | online bytes | rounds | ms (loaded) | max abs error vs exact softmax |
@@ -188,12 +188,12 @@ each), scores 0.27 MB and values 0.27 MB (one 8-byte scalar per key and query he
 truncate-and-LUT gate (`notes/explore-dark-inference.md`, the wrap-free LUT work of `explore-dark`) is where the next
 factor is. Rounds grow with `log2 T` (the tree's levels).
 
-The public-shift mode on the same shapes (`validation/results/dark_attention_3proc_publicshift_bb2.json`, shift 16 on
+The public-shift mode on the same shapes (`validation/results/dark_attention_3proc_publicshift_epyc_milan.json`, shift 16 on
 synthetic rows built with a sink key so that no row saturates): 6.0, 10.4, 27.7, 96.6, 188.5 MB and 431-559 rounds
 at `T` = 64 ... 8,192, within `9e-6` to `4e-5` of the reference. It is cheaper by the ReLU tree, and does not work on
 Qwen3.5's scores (section 4).
 
-**Gated-DeltaNet decode** (`validation/results/dark_gdn_3proc_bb2.json`; 16 heads, `d_k = d_v = 128`, Qwen3.5-0.8B's
+**Gated-DeltaNet decode** (`validation/results/dark_gdn_3proc_epyc_milan.json`; 16 heads, `d_k = d_v = 128`, Qwen3.5-0.8B's
 linear-attention shape; synthetic inputs in the magnitudes measured on the real model, section 4):
 
 | chunk `C` | in-chunk token | chunk end | amortized per token | rounds per token | ms per token (loaded) | max abs error |
@@ -206,7 +206,7 @@ The cost does not depend on the context length: the state is `d_k x d_v` whateve
 (1.3-2.5 KB per element) are nearly all of it; the Freivalds checks are under 1% (3.3 MB of 446 MB at `C = 16`). The
 chunk end truncates every state entry once (after the merge in 01b3c36; it was twice), which is why it dominates
 small chunks; the in-chunk cost grows with the position `j` in the chunk. For comparison with the existing dark path's
-attention-free layer (`validation/results/bonsai27b_3proc_bb2_dealer_native.json`, Bonsai 27B layer 0, a 48-token
+attention-free layer (`validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json`, Bonsai 27B layer 0, a 48-token
 prefill from a zero state): its Gated-DeltaNet core stages (`gdn_forward_sub`, `gdn_gram`, `gdn_mix`, `decay_exp`,
 `gates_beta_g`) move about 3.4 MB online per token for 48 value heads, and the whole layer about 24 MB. That prefill
 neither starts from nor produces a state, so it is not the same operation; per head it is about 70 KB per token
@@ -215,9 +215,9 @@ against the decode's 1.9 MB per head per token at `C = 64`.
 ## 6. Tested: deviation suites
 
 Each class is one custodian deviating once; the real checker must abort at the check that targets it, and the
-weakened checker must let the same deviation through. Run at full width on bb2 (attention: `D = 256`, `T = 64`,
-row-maximum mode, at eb1b653, `validation/results/dark_attention_3proc_suite_bb2.json`; GDN: 4 heads, `d = 128`,
-`C = 8`, at 8a3e9b6, `validation/results/dark_gdn_3proc_suite_bb2.json`), all classes passing, and at small shapes on
+weakened checker must let the same deviation through. Run at full width on epyc_milan (attention: `D = 256`, `T = 64`,
+row-maximum mode, at eb1b653, `validation/results/dark_attention_3proc_suite_epyc_milan.json`; GDN: 4 heads, `d = 128`,
+`C = 8`, at 8a3e9b6, `validation/results/dark_gdn_3proc_suite_epyc_milan.json`), all classes passing, and at small shapes on
 the Mac after every change.
 
 * Attention (`--suite`, 9 classes): forged forwards of the cached keys, cached values, new key, new value, query and

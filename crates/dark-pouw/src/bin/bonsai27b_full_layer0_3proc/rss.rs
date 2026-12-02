@@ -289,8 +289,7 @@ impl Party {
     fn rss_matmul(&mut self, x: &Au, w: &RssWeight, t: usize) -> (Au, bool) {
         let (n, k) = (w.n, w.k);
         assert_eq!(x.len(), t * k, "rss_matmul: activation is not t x k");
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let (nx, pv) = ((self.id + 1) % 3, (self.id + 2) % 3);
         let xr = vadd(&x.v, &self.rss_zero("rss/x-zero", c, t * k));
         let mut send = xr.clone();
@@ -330,8 +329,7 @@ impl Party {
     /// from it (`rss_vec_copy`).
     pub fn rss_au(&mut self, w: &RssWeight) -> Au {
         assert_eq!(w.n, 1, "rss_au: a weight vector is 1 x k");
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let me = self.id;
         let (d1, d2) = (self.dk[(me + 1) % 3], self.dk[(me + 2) % 3]);
         let (mut wv, mut sv) = (w.w.clone(), w.s.clone());
@@ -389,8 +387,7 @@ impl<'w> RssBatch<'w> {
             p.flush();
             return VerifyReport { checked: 0, curious_delta: None };
         }
-        let c = p.call;
-        p.call += 1;
+        let c = p.next_call();
         let me = p.id;
         let (d1, d2) = (p.dk[(me + 1) % 3], p.dk[(me + 2) % 3]);
         let ktot: usize = self.items.iter().map(|it| it.w.k).sum();

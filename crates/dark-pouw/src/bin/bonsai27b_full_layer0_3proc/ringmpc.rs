@@ -17,7 +17,7 @@ type E<R> = <R as Arith>::E;
 /// MAC element type of `R` (`u64` at `Fp61`, `(u64, u64)` at legacy `Zm`, `ZmExt2Mac` = `Ext2(p61) x Ext2(m61)` at `ZmExt2`).
 type M<R> = <R as AuthRing>::Mac;
 /// Wire container type of `R` (`Aw<R>` for `R: Ring`, `AwExt2` for `ZmExt2`).
-type W<R> = <R as AuthRing>::Wire;
+type W<R> = Aw<R>;
 
 /// Derive a fresh per-opening / per-input 32-byte seed from a custodian pair seed (one-way PRF; never reveals the pair seed or `Delta`).
 pub(super) fn derive_pair_seed(pair_seed: &[u8; 32], domain: &[u8], ctr: u64) -> [u8; 32] {
@@ -44,7 +44,12 @@ fn ext2_coin_commitment(call: u64, dealer: usize, sender: usize, coin: &[u8; 32]
 /// per-input pair seeds, verifies every pair seed agrees between its two holders and that no custodian injected an
 /// offset, and broadcasts `x - rho` (`R::BYTES` per element: `16 B` for `ZmExt2`) to all three custodians.
 pub fn client_masked_input_a<R: AuthRing>(links: &mut [Link], x: &[E<R>]) -> Result<bool, String> {
-    let n = x.len();
+    client_masked_input_shares::<R>(links, &[x])
+}
+
+pub fn client_masked_input_shares<R: AuthRing>(links: &mut [Link], inputs: &[&[E<R>]]) -> Result<bool, String> {
+    let n = inputs.first().ok_or("missing input shares")?.len();
+    if links.len() != 3 || inputs.iter().any(|s| s.len() != n) { return Err("invalid shared input shape".into()); }
     let expect_len = 76 + R::BYTES;
     let mut msgs = Vec::with_capacity(3);
     for l in links.iter_mut() {
@@ -73,7 +78,7 @@ pub fn client_masked_input_a<R: AuthRing>(links: &mut [Link], x: &[E<R>]) -> Res
     let mut pub_in: Vec<E<R>> = (0..n)
         .map(|i| {
             let rho = R::add(R::add(r01[i], r12[i]), r02[i]);
-            R::sub(x[i], rho)
+            inputs.iter().fold(R::neg(rho), |masked, share| R::add(masked, share[i]))
         })
         .collect();
     if n > 0 && !offs_zero {
@@ -88,17 +93,23 @@ pub fn client_masked_input_a<R: AuthRing>(links: &mut [Link], x: &[E<R>]) -> Res
 }
 
 /// Client side of pair-seeded masked input (`RHOS`) over `Ring`.
-pub fn client_masked_input_r<R: Ring>(links: &mut [Link], x: &[E<R>]) -> Result<bool, String> {
+pub fn client_masked_input_r<R: AuthRing>(links: &mut [Link], x: &[E<R>]) -> Result<bool, String> {
     client_masked_input_a::<R>(links, x)
 }
 
 /// Client side of zero-`Delta`-leak output authentication (`MAC2`) over `AuthRing`. Wire payload stays `16 B/elem`
 /// for `ZmExt2` while custodians enforce full `Ext2(p61) x Ext2(m61)` (`>= 121.97`-bit) MAC verification on `u`.
 pub fn client_verify_output_macs_a<R: AuthRing>(y_obs: &[E<R>], macs: &[Vec<u8>]) -> bool {
-    if macs.len() != 3 || y_obs.is_empty() {
+    client_verify_output_shares::<R>(&[y_obs], macs)
+}
+
+/// Authenticate additive output shares by comparing the two evaluators' masked opening.
+pub fn client_verify_output_shares<R: AuthRing>(shares: &[&[E<R>]], macs: &[Vec<u8>]) -> bool {
+    let n = shares.first().map_or(0, |s| s.len());
+    if macs.len() != 3 || n == 0 || shares.iter().any(|s| s.len() != n) {
         return false;
     }
-    let u_bytes = y_obs.len() * R::BYTES;
+    let u_bytes = n * R::BYTES;
     if macs[0].len() != 76 || macs[1].len() != 76 + u_bytes || macs[2].len() != 76 + u_bytes {
         return false;
     }
@@ -119,21 +130,21 @@ pub fn client_verify_output_macs_a<R: AuthRing>(y_obs: &[E<R>], macs: &[Vec<u8>]
         return false;
     }
     let u = match std::panic::catch_unwind(|| R::dec(&macs[1][76..])) {
-        Ok(v) if v.len() == y_obs.len() => v,
+        Ok(v) if v.len() == n => v,
         _ => return false,
     };
     let to32 = |s: &[u8]| -> [u8; 32] { s.try_into().unwrap() };
-    let r01 = R::rands(&mut Stream::new(&to32(s01), "out/r", oc), y_obs.len());
-    let r12 = R::rands(&mut Stream::new(&to32(s12), "out/r", oc), y_obs.len());
-    let r02 = R::rands(&mut Stream::new(&to32(s02), "out/r", oc), y_obs.len());
-    (0..y_obs.len()).all(|i| {
+    let r01 = R::rands(&mut Stream::new(&to32(s01), "out/r", oc), n);
+    let r12 = R::rands(&mut Stream::new(&to32(s12), "out/r", oc), n);
+    let r02 = R::rands(&mut Stream::new(&to32(s02), "out/r", oc), n);
+    (0..n).all(|i| {
         let r = R::add(R::add(r01[i], r12[i]), r02[i]);
-        R::sub(u[i], r) == y_obs[i]
+        shares.iter().fold(r, |masked, s| R::add(masked, s[i])) == u[i]
     })
 }
 
 /// Client side of zero-`Delta`-leak output authentication (`MAC2`) over `Ring`.
-pub fn client_verify_output_macs_r<R: Ring>(y_obs: &[E<R>], macs: &[Vec<u8>]) -> bool {
+pub fn client_verify_output_macs_r<R: AuthRing>(y_obs: &[E<R>], macs: &[Vec<u8>]) -> bool {
     client_verify_output_macs_a::<R>(y_obs, macs)
 }
 
@@ -144,8 +155,8 @@ impl Party {
     }
 
     /// `Delta_i` in ring `R` (`i != id`).
-    pub fn key_r<R: Ring>(&self, i: usize) -> E<R> {
-        R::key_part(self, i)
+    pub fn key_r<R: AuthRing>(&self, i: usize) -> M<R> {
+        R::key_mac(self, i)
     }
 
     /// This custodian's term of the additive key split `Delta = sum_p Delta_{p+1}` in `R::Mac`.
@@ -196,7 +207,7 @@ impl Party {
     }
 
     /// [`Party::record`] in `Ring`.
-    pub fn record_r<R: Ring>(&mut self, d: usize, w: &[E<R>], mw: &[E<R>]) {
+    pub fn record_r<R: AuthRing>(&mut self, d: usize, w: &[E<R>], mw: &[M<R>]) {
         self.record_a::<R>(d, w, mw);
     }
 
@@ -278,7 +289,7 @@ impl Party {
         R::mac_words(&v, &mut self.sig[other]);
     }
 
-    pub(super) fn record_test_r<R: Ring>(&mut self, d: usize, mw: &[E<R>]) {
+    pub(super) fn record_test_r<R: AuthRing>(&mut self, d: usize, mw: &[M<R>]) {
         self.record_test_a::<R>(d, mw);
     }
 
@@ -337,7 +348,7 @@ impl Party {
         self.input_mask_share_at_a::<R>(n, 0)
     }
 
-    pub fn input_mask_share_r<R: Ring>(&self, n: usize) -> Vec<E<R>> {
+    pub fn input_mask_share_r<R: AuthRing>(&self, n: usize) -> Vec<E<R>> {
         self.input_mask_share_a::<R>(n)
     }
 
@@ -345,7 +356,7 @@ impl Party {
         R::rands(&mut Stream::new(&self.own, "client-input/rho", u64::MAX - step), n)
     }
 
-    pub fn input_mask_share_at_r<R: Ring>(&self, n: usize, step: u64) -> Vec<E<R>> {
+    pub fn input_mask_share_at_r<R: AuthRing>(&self, n: usize, step: u64) -> Vec<E<R>> {
         self.input_mask_share_at_a::<R>(n, step)
     }
 
@@ -357,7 +368,7 @@ impl Party {
         R::wire_new(v, m)
     }
 
-    pub fn add_public_vec_r<R: Ring>(&self, x: &Aw<R>, c: &[E<R>]) -> Aw<R> {
+    pub fn add_public_vec_r<R: AuthRing>(&self, x: &Aw<R>, c: &[E<R>]) -> Aw<R> {
         self.add_public_vec_a::<R>(x, c)
     }
 
@@ -369,7 +380,7 @@ impl Party {
         R::wire_new(v, m)
     }
 
-    pub fn add_const_r<R: Ring>(&self, x: &Aw<R>, c: E<R>) -> Aw<R> {
+    pub fn add_const_r<R: AuthRing>(&self, x: &Aw<R>, c: E<R>) -> Aw<R> {
         self.add_const_a::<R>(x, c)
     }
 
@@ -377,8 +388,7 @@ impl Party {
     /// element on the wire, 0 extra bytes for `Ext2` MACs!).
     pub fn auth3_a<R: AuthRing>(&mut self, x: &[E<R>]) -> W<R> {
         let n = x.len();
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let me = self.id;
         let (nx, pv) = ((me + 1) % 3, (me + 2) % 3);
         let rho_me = R::rands(&mut Stream::new(&self.pair[pv], "auth3/rho", c), n);
@@ -398,7 +408,7 @@ impl Party {
         R::wire_new(x.to_vec(), m)
     }
 
-    pub fn auth3_r<R: Ring>(&mut self, x: &[E<R>]) -> Aw<R> {
+    pub fn auth3_r<R: AuthRing>(&mut self, x: &[E<R>]) -> Aw<R> {
         self.auth3_a::<R>(x)
     }
 
@@ -412,7 +422,7 @@ impl Party {
         self.net.client.send(&msg).expect("client send");
     }
 
-    pub fn open_to_client_r<R: Ring>(&mut self, tag: &str, frac: u32, x: &[E<R>]) {
+    pub fn open_to_client_r<R: AuthRing>(&mut self, tag: &str, frac: u32, x: &[E<R>]) {
         self.open_to_client_a::<R>(tag, frac, x);
     }
 
@@ -431,14 +441,13 @@ impl Party {
         R::wire_new(v, m)
     }
 
-    pub fn pair_value_r<R: Ring>(&self, i: usize, j: usize, vals: &[E<R>]) -> Aw<R> {
+    pub fn pair_value_r<R: AuthRing>(&self, i: usize, j: usize, vals: &[E<R>]) -> Aw<R> {
         self.pair_value_a::<R>(i, j, vals)
     }
 
     /// Custodian side of pair-seeded masked client input (`RHOS`) over `AuthRing` `R`.
     pub fn recv_masked_input_a<R: AuthRing>(&mut self, n: usize, tag: &str) -> Result<W<R>, String> {
-        let ic = self.call;
-        self.call += 1;
+        let ic = self.next_call();
         let me = self.id;
         let dom = format!("bonsai3proc/in-mask-seed/v1/{tag}");
         let tamper_auth = self.fire("input_auth");
@@ -477,7 +486,7 @@ impl Party {
         Ok(self.add_public_vec_a::<R>(&rsum, &pub_in))
     }
 
-    pub fn recv_masked_input_r<R: Ring>(&mut self, n: usize, tag: &str) -> Result<Aw<R>, String> {
+    pub fn recv_masked_input_r<R: AuthRing>(&mut self, n: usize, tag: &str) -> Result<Aw<R>, String> {
         self.recv_masked_input_a::<R>(n, tag)
     }
 
@@ -485,8 +494,7 @@ impl Party {
     /// `R::Mac` (`Ext2(p61) x Ext2(m61)` at `ZmExt2`) between evaluators `{1, 2}` BEFORE releasing `MAC2` to the client.
     pub fn send_output_macs_a<R: AuthRing>(&mut self, y: &W<R>) {
         let n = R::wire_len(y);
-        let oc = self.call;
-        self.call += 1;
+        let oc = self.next_call();
         let me = self.id;
         let mut rsum = R::wire_zeros(n);
         let mut s_next = [0u8; 32];
@@ -565,7 +573,7 @@ impl Party {
         self.net.client.send(&msg).expect("client send");
     }
 
-    pub fn send_output_macs_r<R: Ring>(&mut self, y: &Aw<R>) {
+    pub fn send_output_macs_r<R: AuthRing>(&mut self, y: &Aw<R>) {
         self.send_output_macs_a::<R>(y);
     }
 
@@ -592,7 +600,7 @@ impl Party {
         o
     }
 
-    pub fn open_pair_r<R: Ring>(&mut self, d: usize, w: &Aw<R>, tclass: &str) -> Vec<E<R>> {
+    pub fn open_pair_r<R: AuthRing>(&mut self, d: usize, w: &Aw<R>, tclass: &str) -> Vec<E<R>> {
         self.open_pair_a::<R>(d, w, tclass)
     }
 
@@ -637,7 +645,7 @@ impl Party {
         (opened, mz)
     }
 
-    pub fn open_any_r<R: Ring>(&mut self, d: usize, x: &Aw<R>, tclass: &str) -> (Vec<E<R>>, Vec<E<R>>) {
+    pub fn open_any_r<R: AuthRing>(&mut self, d: usize, x: &Aw<R>, tclass: &str) -> (Vec<E<R>>, Vec<M<R>>) {
         self.open_any_a::<R>(d, x, tclass)
     }
 
@@ -658,7 +666,7 @@ impl Party {
         self.record_test_a::<R>(d, &m);
     }
 
-    pub fn zero_test_r<R: Ring>(&mut self, w: &Aw<R>) {
+    pub fn zero_test_r<R: AuthRing>(&mut self, w: &Aw<R>) {
         self.zero_test_a::<R>(w);
     }
 
@@ -671,7 +679,7 @@ impl Party {
         self.mul_map_at_a::<R>(x, y, map, None)
     }
 
-    pub fn mul_map_r<R: Ring>(&mut self, x: &Aw<R>, y: &Aw<R>, map: &[u32]) -> Aw<R> {
+    pub fn mul_map_r<R: AuthRing>(&mut self, x: &Aw<R>, y: &Aw<R>, map: &[u32]) -> Aw<R> {
         self.mul_map_a::<R>(x, y, map)
     }
 
@@ -892,7 +900,7 @@ impl Party {
         R::wire_new(z, mz)
     }
 
-    pub fn mul_map_at_r<R: Ring>(&mut self, x: &Aw<R>, y: &Aw<R>, map: &[u32], dealer: Option<usize>) -> Aw<R> {
+    pub fn mul_map_at_r<R: AuthRing>(&mut self, x: &Aw<R>, y: &Aw<R>, map: &[u32], dealer: Option<usize>) -> Aw<R> {
         self.mul_map_at_a::<R>(x, y, map, dealer)
     }
 
@@ -902,7 +910,7 @@ impl Party {
         self.mul_map_a::<R>(x, y, &map)
     }
 
-    pub fn mul_r<R: Ring>(&mut self, x: &Aw<R>, y: &Aw<R>) -> Aw<R> {
+    pub fn mul_r<R: AuthRing>(&mut self, x: &Aw<R>, y: &Aw<R>) -> Aw<R> {
         self.mul_a::<R>(x, y)
     }
 
@@ -912,7 +920,7 @@ impl Party {
         self.mul_map_a::<R>(x, y, &map)
     }
 
-    pub fn mul_rows_r<R: Ring>(&mut self, x: &Aw<R>, y: &Aw<R>, group: usize) -> Aw<R> {
+    pub fn mul_rows_r<R: AuthRing>(&mut self, x: &Aw<R>, y: &Aw<R>, group: usize) -> Aw<R> {
         self.mul_rows_a::<R>(x, y, group)
     }
 
@@ -1103,7 +1111,7 @@ impl Party {
         R::wire_new(z, mz)
     }
 
-    pub fn square_r<R: Ring>(&mut self, x: &Aw<R>) -> Aw<R> {
+    pub fn square_r<R: AuthRing>(&mut self, x: &Aw<R>) -> Aw<R> {
         self.square_a::<R>(x)
     }
 
@@ -1135,7 +1143,7 @@ impl Party {
         }
     }
 
-    pub fn to_pair_r<R: Ring>(&mut self, x: &Aw<R>, d: usize) -> Aw<R> {
+    pub fn to_pair_r<R: AuthRing>(&mut self, x: &Aw<R>, d: usize) -> Aw<R> {
         self.to_pair_a::<R>(x, d)
     }
 
@@ -1146,8 +1154,7 @@ impl Party {
     pub fn matmul_pair_a<R: AuthRing>(&mut self, d: usize, xs: &[W<R>], ys: &[W<R>], m: usize, k: usize, n: usize, gram: bool) -> Vec<W<R>> {
         let h = xs.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let me = self.id;
         let delta = R::from_i128(TAMPER_DELTA as i128);
         let gen = |s: &mut Stream| -> (Vec<Vec<E<R>>>, Vec<Vec<E<R>>>) {
@@ -1361,7 +1368,7 @@ impl Party {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn matmul_pair_r<R: Ring>(&mut self, d: usize, xs: &[Aw<R>], ys: &[Aw<R>], m: usize, k: usize, n: usize, gram: bool) -> Vec<Aw<R>> {
+    pub fn matmul_pair_r<R: AuthRing>(&mut self, d: usize, xs: &[Aw<R>], ys: &[Aw<R>], m: usize, k: usize, n: usize, gram: bool) -> Vec<Aw<R>> {
         self.matmul_pair_a::<R>(d, xs, ys, m, k, n, gram)
     }
 
@@ -1371,7 +1378,7 @@ impl Party {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_forward_sub_r<R: Ring>(&mut self, d: usize, l: &[Aw<R>], p: &[Aw<R>], bv: &[Aw<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> Vec<Aw<R>> {
+    pub fn gdn_forward_sub_r<R: AuthRing>(&mut self, d: usize, l: &[Aw<R>], p: &[Aw<R>], bv: &[Aw<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> Vec<Aw<R>> {
         self.gdn_forward_sub_a::<R>(d, l, p, bv, t, hd, fl, fp, fd, core_frac, delta_int_bits, core_int_bits)
     }
 
@@ -1383,8 +1390,7 @@ impl Party {
         }
         let h = l.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let me = self.id;
         let tt = t * t;
         let thd = t * hd;
@@ -1649,7 +1655,7 @@ impl Party {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_forward_sub_deltas_r<R: Ring>(&mut self, d: usize, l: &[Aw<R>], p: &[Aw<R>], bv: &[Aw<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> (Vec<Aw<R>>, Vec<Aw<R>>) {
+    pub fn gdn_forward_sub_deltas_r<R: AuthRing>(&mut self, d: usize, l: &[Aw<R>], p: &[Aw<R>], bv: &[Aw<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> (Vec<Aw<R>>, Vec<Aw<R>>) {
         self.gdn_forward_sub_deltas_a::<R>(d, l, p, bv, t, hd, fl, fp, fd, core_frac, delta_int_bits, core_int_bits)
     }
 
@@ -1676,8 +1682,7 @@ impl Party {
             return (0..h).map(|_| R::wire_zeros(m * n)).collect();
         }
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let hc = if x_pair_held && y_pair_held { 0 } else { self.next_hand() };
         let me = self.id;
         let delta = R::from_i128(TAMPER_DELTA as i128);
@@ -1947,7 +1952,7 @@ impl Party {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn matmul_3way_r<R: Ring>(
+    pub fn matmul_3way_r<R: AuthRing>(
         &mut self,
         d: usize,
         xs: &[Aw<R>],
@@ -2235,8 +2240,7 @@ impl Party {
     /// Setup phase for a static secret matrix `Y (k x n)` over `AuthRing` `R`.
     pub fn cache_right_a<R: AuthRing>(&mut self, d: usize, y: &W<R>, k: usize, n: usize) -> CachedRight<R> {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let me = self.id;
         let kn = k * n;
         if me == d {
@@ -2268,7 +2272,7 @@ impl Party {
         CachedRight { d, k, n, v_full: Vec::new(), v_sh, mv_sh, f_pub }
     }
 
-    pub fn cache_right_r<R: Ring>(&mut self, d: usize, y: &Aw<R>, k: usize, n: usize) -> CachedRight<R> {
+    pub fn cache_right_r<R: AuthRing>(&mut self, d: usize, y: &Aw<R>, k: usize, n: usize) -> CachedRight<R> {
         self.cache_right_a::<R>(d, y, k, n)
     }
 
@@ -2277,8 +2281,7 @@ impl Party {
         let (d, k, n) = (right.d, right.k, right.n);
         assert_eq!(R::wire_len(x), m * k);
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
-        let c = self.call;
-        self.call += 1;
+        let c = self.next_call();
         let hc = if x_is_pair_held { 0 } else { self.next_hand() };
         let me = self.id;
         let delta = R::from_i128(TAMPER_DELTA as i128);
@@ -2416,7 +2419,7 @@ impl Party {
         R::wire_new(z, mz)
     }
 
-    pub fn matmul_cached_right_r<R: Ring>(&mut self, x: &Aw<R>, right: &CachedRight<R>, m: usize, x_is_pair_held: bool) -> Aw<R> {
+    pub fn matmul_cached_right_r<R: AuthRing>(&mut self, x: &Aw<R>, right: &CachedRight<R>, m: usize, x_is_pair_held: bool) -> Aw<R> {
         self.matmul_cached_right_a::<R>(x, right, m, x_is_pair_held)
     }
 }
@@ -2635,7 +2638,7 @@ mod tests {
     /// `signed_fwht_fp61` on random field vectors.
     #[test]
     fn plane_fwht_at_fp61_is_signed_fwht_fp61() {
-        use dark_pouw::bonsai_ternary_pouw::signed_fwht_fp61;
+        use super::super::protocol_api::bonsai_ternary_pouw::signed_fwht_fp61;
         let mut s = Stream::new(&[9u8; 32], "test/fwht", 0);
         let k = 256;
         let signs: Vec<i8> = (0..k).map(|_| if s.below(2) == 0 { -1 } else { 1 }).collect();
@@ -2930,7 +2933,7 @@ mod tests {
         }
     }
 
-    /// #tooth (zero global Delta leak): over 3 sequential steps reusing the same global MAC key `Delta` in both
+    /// #falsifier (zero global Delta leak): over 3 sequential steps reusing the same global MAC key `Delta` in both
     /// `Fp61` and `Zm`, `send_output_macs_r` NEVER transmits any `Delta_i`, `Delta`, or raw MAC share to the client,
     /// authenticates honest outputs on every step, and rejects forged output shares, forged `MAC2` seeds/openings,
     /// and internal MAC corruptions.
@@ -3021,7 +3024,7 @@ mod tests {
         assert!(bad_mac.iter().any(|x| x.0.is_none()), "corrupted internal MAC must abort in send_output_macs_r");
     }
 
-    /// #tooth (RHOS client input masking): honest `recv_masked_input_r` authenticates client input with zero
+    /// #falsifier (RHOS client input masking): honest `recv_masked_input_r` authenticates client input with zero
     /// unauthenticated shares held by any custodian; `input_auth` aborts custodian MAC check; `input_rho` is caught
     /// by `client_masked_input_r` returning `Ok(false)`.
     #[test]

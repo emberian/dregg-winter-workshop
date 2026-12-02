@@ -754,7 +754,7 @@ def emit_teeth(out):
         notch = (LLAMA_D[p] - n) // 512
         out.append(f"/-- `planes = {p}` at `d = {n}` ({notch} step{'s' if notch > 1 else ''} of 512 below the shipped "
                    f"`{LLAMA_D[p]}`): BKZ-{pb} with `m = {m}` samples succeeds, {float(Fr(C.sieve, DEN) * pb):.1f} bits. -/")
-        out.append(f"theorem planes{p}.tooth_d{n} : PrimalAttackBelow {lean_params(P)} spikeClassical {TARGET_BITS} :=\n"
+        out.append(f"theorem planes{p}.rejects_d{n} : PrimalAttackBelow {lean_params(P)} spikeClassical {TARGET_BITS} :=\n"
                    f"  primalAttackBelow_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel) (by decide)\n")
         print(f"tooth planes{p}: d = {n}, beta = {pb}, m = {m}", file=sys.stderr, flush=True)
 

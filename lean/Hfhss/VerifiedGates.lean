@@ -18,20 +18,20 @@ Models `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/vgates.rs`.
 4. **Power-tuple algebra and the sacrifice tooth.** The public-coefficient expansion of `x³` and `x²` from
    `e = x - α` (`cube_expansion`, `square_expansion`), the sacrifice identity (`power_sacrifice_eq`), and a concrete
    `Fp61` instance in which a dealer's bad cube term makes the range polynomial vanish at the out-of-range value
-   `x = 7` while the sacrifice relation does not (`tooth_range_tuple_sacrifice`).
+   `x = 7` while the sacrifice relation does not (`rejects_range_tuple_sacrifice`).
 -/
 
 namespace Hfhss
 
-elab "#tooth_vg " id:ident : command => do
+elab "#falsifier_vg " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
   let env ← Lean.getEnv
   let some ci := env.find? declName
     | throwError "unknown declaration '{declName}'"
   if ci.hasValue && ci.value!.hasSorry then
-    throwError "#tooth_vg audit failed: '{declName}' contains sorryAx"
+    throwError "#falsifier_vg audit failed: '{declName}' contains sorryAx"
   if ci.type.isConstOf ``True then
-    throwError "#tooth_vg audit failed: '{declName}' has trivial type True"
+    throwError "#falsifier_vg audit failed: '{declName}' has trivial type True"
 
 namespace VerifiedGates
 
@@ -235,7 +235,7 @@ def cubeSacrifice (t α α' α3 : Fp61) : Fp61 :=
 /-- **Tooth: the range-tuple sacrifice is load-bearing.** The out-of-range value `x = 7` (`e = 4`, `α = 3`) makes the
     honest residual `7 · 6 · 5 = 210`; a dealer who replaces `α³ = 27` by `27 - 210` makes the range check accept,
     and the sacrifice relation (`t = 2`, `α' = 1`) rejects it. -/
-theorem tooth_range_tuple_sacrifice :
+theorem rejects_range_tuple_sacrifice :
     rangeResidual 4 3 9 27 = 210 ∧
     rangeResidual 4 3 9 (27 - 210) = 0 ∧
     cubeSacrifice 2 3 1 27 = 0 ∧
@@ -244,17 +244,17 @@ theorem tooth_range_tuple_sacrifice :
 
 end VerifiedGates
 
-#tooth_vg VerifiedGates.floor_sub_carry
-#tooth_vg VerifiedGates.opening_unwrap
-#tooth_vg VerifiedGates.trunc_lin_exact
-#tooth_vg VerifiedGates.range_check_sound
-#tooth_vg VerifiedGates.range_out_of_domain_hi
-#tooth_vg VerifiedGates.range_out_of_domain_lo
-#tooth_vg VerifiedGates.carry_classes
-#tooth_vg FinFieldSpec.root_poly_zero
-#tooth_vg VerifiedGates.cube_expansion
-#tooth_vg VerifiedGates.power_sacrifice_eq
-#tooth_vg VerifiedGates.tooth_range_tuple_sacrifice
+#falsifier_vg VerifiedGates.floor_sub_carry
+#falsifier_vg VerifiedGates.opening_unwrap
+#falsifier_vg VerifiedGates.trunc_lin_exact
+#falsifier_vg VerifiedGates.range_check_sound
+#falsifier_vg VerifiedGates.range_out_of_domain_hi
+#falsifier_vg VerifiedGates.range_out_of_domain_lo
+#falsifier_vg VerifiedGates.carry_classes
+#falsifier_vg FinFieldSpec.root_poly_zero
+#falsifier_vg VerifiedGates.cube_expansion
+#falsifier_vg VerifiedGates.power_sacrifice_eq
+#falsifier_vg VerifiedGates.rejects_range_tuple_sacrifice
 
 end Hfhss
 
@@ -264,4 +264,4 @@ end Hfhss
 #print axioms Hfhss.VerifiedGates.range_out_of_domain_lo
 #print axioms Hfhss.VerifiedGates.carry_classes
 #print axioms Hfhss.FinFieldSpec.root_poly_zero
-#print axioms Hfhss.VerifiedGates.tooth_range_tuple_sacrifice
+#print axioms Hfhss.VerifiedGates.rejects_range_tuple_sacrifice

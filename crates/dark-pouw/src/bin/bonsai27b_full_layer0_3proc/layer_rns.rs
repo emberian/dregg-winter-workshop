@@ -1,4 +1,4 @@
-//! The Mode A block (public ternary weights) over a generic wire ring ([`super::mpc::ring`]): at `R = Zm` the
+//! The Mode A block (public ternary weights) over a generic wire ring ([`super::mpc::ring`]): at `R = ZmExt2` the
 //! two-plane block over `M = p61 * m61`, in which every truncation is the wrap-free pair-seeded `trunc_rns` (80 bytes
 //! per element, no dealer) instead of the bit-dealt `trunc_v` (about 10 KB per element); at `R = Fp61` exactly
 //! [`super::layer::run_block_tree`]'s default Mode A path (same calls, same order, same bytes), which
@@ -16,12 +16,12 @@
 //!   truncation's error below `2 * 2^-20` the per-token slack is `dmax_g + 2^-19`, so `dlt < (t - 1) (7 dmax_g +
 //!   2^-19) < 4` still holds for `t` below about 3500;
 //! - the repeated squarings of the decay (`vb = 56`) and the forward substitution's `delta_int_bits`, `core_int_bits`
-//!   are `vb` declarations: at `Zm` a value past its `vb` costs privacy (`2^(log2|x| + 1 - 119)` per opening), never
+//!   are `vb` declarations: at `ZmExt2` a value past its `vb` costs privacy (`2^(log2|x| + 1 - 119)` per opening), never
 //!   correctness, since `trunc_rns` is exact for any `|x| < M / 2 - 3 2^119`;
 //! - nothing in the block compares a truncation output for equality (the `y_obs in {y, y - 1}` argument of
 //!   `sarvam_moe_3proc/gates.rs` has no counterpart here).
 //!
-//! ## Range checks, kept and dropped (at `Zm`)
+//! ## Range checks, kept and dropped (at `ZmExt2`)
 //! - Dropped: the output range check `trunc_v` runs after every truncation (`[0, 2^(vb - s + 2))` on the shifted
 //!   output). It exists because the bit-dealt truncation is only correct on `|x| < 2^vb`; `trunc_rns` is correct on the
 //!   whole `|x| < M / 2 - 3 2^119` and no later gate of the block needs these outputs in a window, except the spline
@@ -44,23 +44,23 @@
 use super::layer::{Ancestry, IntProj, Plan, RsqrtSite, FCW, FDW, FN, FNW, FQ, FROT, FX, TREE_ROOT};
 use super::mpc::ring::linear::Codes;
 use super::model::*;
-use super::mpc::ring::{linear, Arith, Aw, Fm61, Fp61, Ring, Zm};
+use super::mpc::ring::{linear, Arith, Aw, Fm61, Fp61, AuthRing, ZmExt2};
 use super::mpc::*;
 use dark_pouw::bonsai_ternary_pouw::HADAMARD_BLOCK;
 
 /// The operations of the block whose construction depends on the ring beyond [`Ring`].
-pub trait BlockRing: Ring {
+pub trait BlockRing: AuthRing {
     /// Verified spline, then verified truncation of its output to `2^out_frac` (`|f| < 2^out_int_bits`):
-    /// `spline_to_v` at `Fp61`, `spline_to_v2` at `Zm`.
+    /// `spline_to_v` at `Fp61`, `spline_to_v2` at `ZmExt2`.
     fn spline_to(p: &mut Party, spec: &SplineSpec, x: &Aw<Self>, out_frac: u32, out_int_bits: u32) -> Aw<Self>;
     /// Batched `beta = sigmoid(b)` (at `2^24`) and `g = gtabs(a)` (at `2^20`), sharing one `spline_v2` + `trunc_rns`
-    /// call at `Zm`.
+    /// call at `ZmExt2`.
     fn gates_beta_g(p: &mut Party, plan: &Plan, b: &Aw<Self>, a: &Aw<Self>, t: usize, st: &Sites) -> (Aw<Self>, Aw<Self>);
-    /// Wide-range `rsqrt(w)`: at `Zm` with `s.newton > 2`, uses the multi-scale dual-output `spline_v2` exponent seed
+    /// Wide-range `rsqrt(w)`: at `ZmExt2` with `s.newton > 2`, uses the multi-scale dual-output `spline_v2` exponent seed
     /// + 2 Newton steps (`rsqrt_exp_zm`); otherwise uses `s.table` + `s.newton` steps.
     fn rsqrt_wide(p: &mut Party, s: &RsqrtSite, w: &Aw<Self>) -> Aw<Self>;
     /// The decay window's lower side on `dlt` at `2^20`: abort unless `dlt > -8188` (the exp table covers `dlt / 8` on
-    /// `[-1023.5, 0.5)`); honest sums above `-4092` pass. `layer.rs`'s check at `Fp61`, its two-plane form at `Zm`.
+    /// `[-1023.5, 0.5)`); honest sums above `-4092` pass. `layer.rs`'s check at `Fp61`, its two-plane form at `ZmExt2`.
     fn decay_window(p: &mut Party, dlt: &Aw<Self>);
 }
 
@@ -88,11 +88,11 @@ impl BlockRing for Fp61 {
     }
 }
 
-impl BlockRing for Zm {
+impl BlockRing for ZmExt2 {
     /// `spline_to_v2` (rnsspline.rs): the input opened as `trunc_rns` opens it, the pair-seeded two-plane key, the output
     /// truncated by `trunc_rns`, with guard-bucket out-of-window abort.
     fn spline_to(p: &mut Party, spec: &SplineSpec, x: &Aw<Self>, out_frac: u32, out_int_bits: u32) -> Aw<Self> {
-        (&p.spline_to_v2(spec, &x.to_au2(), out_frac, out_int_bits)).into()
+        (&p.spline_to_v2_ext2(spec, &x.to_au2_ext(), out_frac, out_int_bits)).into()
     }
     fn gates_beta_g(p: &mut Party, plan: &Plan, b: &Aw<Self>, a: &Aw<Self>, t: usize, st: &Sites) -> (Aw<Self>, Aw<Self>) {
         let n = t * NV;
@@ -105,14 +105,14 @@ impl BlockRing for Zm {
         }
         let mut ba = b.clone();
         ba.extend(a);
-        tally::<Zm>(p, "spline", 2 * n, 0);
-        let y_q = p.spline_v2(&SplineSpec { tables: &tables, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: st.ab_vb }, &ba.to_au2());
-        let mut y_aw: Aw<Zm> = (&y_q).into();
+        tally::<ZmExt2>(p, "spline", 2 * n, 0);
+        let y_q = p.spline_v2_ext2(&SplineSpec { tables: &tables, tab_of: Some(&tab_of), in_frac: FN + FDW, val_bits: st.ab_vb }, &ba.to_au2_ext());
+        let mut y_aw: Aw<ZmExt2> = (&y_q).into();
         // Scale `beta` (in `[0, 1]` at `Q46`) locally by `16` so both `beta -> 2^24` and `g -> 2^20` share one `>> 26` truncation.
-        let s16 = Zm::from_i128(16);
+        let s16 = ZmExt2::from_i128(16);
         for i in 0..n {
-            y_aw.v[i] = Zm::mul(y_aw.v[i], s16);
-            y_aw.m[i] = Zm::mul(y_aw.m[i], s16);
+            y_aw.v[i] = ZmExt2::mul(y_aw.v[i], s16);
+            y_aw.m[i] = ZmExt2::mac_scale(s16, y_aw.m[i]);
         }
         let ob = plan.sigmoid.out_bits;
         let vb = ob + (st.beta_out + 4).max(st.g_out);
@@ -123,7 +123,7 @@ impl BlockRing for Zm {
         if s.newton > 2 {
             // Wide dynamic range (e.g. rs_qk, rs_g): exponent-seeded multi-scale spline_v2 + 2 Newton steps.
             let w_min = (2f64).powi(-2 * (s.y_int_bits as i32)) * 1.01;
-            p.rsqrt_exp_zm(w, s.table.width, w_min, s.fw, s.w_val_bits, s.fy, s.y_int_bits, s.fwn)
+            p.rsqrt_exp_zm_ext2(w, s.table.width, w_min, s.fw, s.w_val_bits, s.fy, s.y_int_bits, s.fwn)
         } else {
             rsqrt_wide_fallback(p, s, w)
         }
@@ -133,8 +133,8 @@ impl BlockRing for Zm {
     /// inside the table's `-8188`. (`range_check_rns(w, 32)` would only give `w >= -3 2^32 + 3`, `dlt >= -16380`.)
     fn decay_window(p: &mut Party, dlt: &Aw<Self>) {
         if p.checks.range {
-            let w = p.add_const_r::<Zm>(dlt, Zm::from_i128((4092i128 << 20) - 1));
-            p.range_check_rns_split(&w, 32, 2);
+            let w = p.add_const_r::<ZmExt2>(dlt, ZmExt2::from_i128((4092i128 << 20) - 1));
+            p.range_check_rns_split_ext2(&w, 32, 2);
         }
     }
 }
@@ -228,7 +228,7 @@ pub struct MlpR {
     pub gate_vb: u32,
     pub gate_out: u32,
     /// Declared bounds (bits, at their scales) of `up` (`2^37`), `act` (`2^44`) and `down` (`2^41`): `vb` of their
-    /// truncations (at `Zm` the privacy bound's size, at `Fp61` `trunc_v`'s range).
+    /// truncations (at `ZmExt2` the privacy bound's size, at `Fp61` `trunc_v`'s range).
     pub vb_up: u32,
     pub vb_act: u32,
     pub vb_down: u32,
@@ -276,23 +276,23 @@ impl PlanR {
     }
 }
 
-pub fn rotate_r<R: Ring>(x: &Aw<R>, t: usize, signs: &[i8]) -> Aw<R> {
+pub fn rotate_r<R: AuthRing>(x: &Aw<R>, t: usize, signs: &[i8]) -> Aw<R> {
     x.lin(|v| linear::rotate::<Fp61>(v, t, signs, HADAMARD_BLOCK), |v| linear::rotate::<Fm61>(v, t, signs, HADAMARD_BLOCK))
 }
 
-pub fn gemm_r<R: Ring>(proj: &ProjR, x: &Aw<R>, t: usize) -> Aw<R> {
-    R::ternary_gemm(&proj.codes, &proj.q, proj.n, proj.k, x, t)
+pub fn gemm_r<R: AuthRing>(proj: &ProjR, x: &Aw<R>, t: usize) -> Aw<R> {
+    R::ternary_gemm_w(&proj.codes, &proj.q, proj.n, proj.k, x, t)
 }
 
-fn dense_r<R: Ring>(x: &Aw<R>, t: usize, w: &[i64], rows: usize, cols: usize) -> Aw<R> {
+fn dense_r<R: AuthRing>(x: &Aw<R>, t: usize, w: &[i64], rows: usize, cols: usize) -> Aw<R> {
     x.lin(|v| linear::dense::<Fp61>(v, t, w, rows, cols), |v| linear::dense::<Fm61>(v, t, w, rows, cols))
 }
 
-fn scale_cols_r<R: Ring>(x: &Aw<R>, w: &[i128]) -> Aw<R> {
+fn scale_cols_r<R: AuthRing>(x: &Aw<R>, w: &[i128]) -> Aw<R> {
     x.lin(|v| linear::scale_cols::<Fp61>(v, w), |v| linear::scale_cols::<Fm61>(v, w))
 }
 
-fn row_sums_r<R: Ring>(x: &Aw<R>, group: usize) -> Aw<R> {
+fn row_sums_r<R: AuthRing>(x: &Aw<R>, group: usize) -> Aw<R> {
     x.lin(|v| linear::row_sums::<Fp61>(v, group), |v| linear::row_sums::<Fm61>(v, group))
 }
 
@@ -339,7 +339,7 @@ fn decay_dlt<F: super::mpc::ring::Plane>(g: &[u64], t: usize, anc: &Ancestry) ->
 /// count operations but their bytes are not `trunc_v`'s.
 static OPS: std::sync::Mutex<std::collections::BTreeMap<String, std::collections::BTreeMap<&'static str, (u64, u64)>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-fn tally<R: Ring>(p: &Party, op: &'static str, n: usize, words: usize) {
+fn tally<R: AuthRing>(p: &Party, op: &'static str, n: usize, words: usize) {
     let mut g = OPS.lock().unwrap();
     let e = g.entry(p.net.stage.clone()).or_default().entry(op).or_insert((0, 0));
     e.0 += n as u64;
@@ -387,20 +387,20 @@ fn spline_to<R: BlockRing>(p: &mut Party, spec: &SplineSpec, x: &Aw<R>, out_frac
 }
 
 /// `layer.rs`'s `tv`: verified truncation ([`Ring::trunc`]), nothing for `s = 0`.
-pub fn tv<R: Ring>(p: &mut Party, x: &Aw<R>, vb: u32, s: u32) -> Aw<R> {
+pub fn tv<R: AuthRing>(p: &mut Party, x: &Aw<R>, vb: u32, s: u32) -> Aw<R> {
     tvd(p, x, vb, s, None)
 }
 
 /// `layer.rs`'s `tvd`: [`tv`] with the dealer fixed.
-fn tvd<R: Ring>(p: &mut Party, x: &Aw<R>, vb: u32, s: u32, d: Option<usize>) -> Aw<R> {
+fn tvd<R: AuthRing>(p: &mut Party, x: &Aw<R>, vb: u32, s: u32, d: Option<usize>) -> Aw<R> {
     if s == 0 {
         return x.clone();
     }
     tally::<R>(p, "trunc", x.len(), 5 * x.len());
-    R::trunc(p, x, vb, s, d)
+    R::trunc_w(p, x, vb, s, d)
 }
 
-/// `layer::rsqrt_wide`: spline initial guess (or exponent-seeded multi-scale `rsqrt_exp_zm` for wide sites on `Zm`),
+/// `layer::rsqrt_wide`: spline initial guess (or exponent-seeded multi-scale `rsqrt_exp_zm` for wide sites on `ZmExt2`),
 /// then Newton steps `y <- y (3 - w y^2) / 2`.
 pub fn rsqrt_wide_r<R: BlockRing>(p: &mut Party, s: &RsqrtSite, w: &Aw<R>) -> Aw<R> {
     R::rsqrt_wide(p, s, w)
@@ -450,7 +450,7 @@ pub fn rmsnorm_r<R: BlockRing>(p: &mut Party, rs: &RsqrtSite, site: &NormSite, x
 
 /// The GDN mixer's per-token front: input norm, projections, conv (`conv` maps the pre-conv `qkv` rows to the conv
 /// output rows), SiLU, q/k L2 norms, gates.
-pub struct GdnFront<R: Arith> {
+pub struct GdnFront<R: AuthRing> {
     pub qkv: Aw<R>,
     pub z: Aw<R>,
     pub qkn: Aw<R>,
@@ -499,7 +499,7 @@ fn gdn_front_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw<R>,
     let (qscale, kscale) = (R::from_i128(qi(1.0 / (HD as f64).sqrt(), 12)), R::from_i128(1 << 12));
     let prd = Aw::<R> {
         v: prd.v.iter().enumerate().map(|(i, &e)| R::mul(e, if (i % (2 * KEY_DIM)) < KEY_DIM { qscale } else { kscale })).collect(),
-        m: prd.m.iter().enumerate().map(|(i, &e)| R::mul(e, if (i % (2 * KEY_DIM)) < KEY_DIM { qscale } else { kscale })).collect(),
+        m: prd.m.iter().enumerate().map(|(i, &m)| R::mac_scale(if (i % (2 * KEY_DIM)) < KEY_DIM { qscale } else { kscale }, m)).collect(),
     }; // 2^48
     let qkn = tv(p, &prd, 49, 24);
     trc(p, trace, "qkn", 24, &qkn);
@@ -671,7 +671,7 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
     let vmap: Vec<u32> = (0..t * VAL_DIM).map(|i| ((i / VAL_DIM) * NV + (i % VAL_DIM) / HD) as u32).collect();
     let bv = mul_map(p, &v, &beta, &vmap); // 2^40
     let bv = tvd(p, &bv, 46, 18, Some(D0)); // 2^22
-    // The forward substitution reads pair-held inputs. At Fp61 the truncations above already are (dealer D0); at Zm their
+    // The forward substitution reads pair-held inputs. At Fp61 the truncations above already are (dealer D0); at ZmExt2 their
     // outputs are three-way and D0 hands its shares of all four over in one message.
     let diag_idx: Vec<usize> = (0..NK).flat_map(|kh_| (0..t).map(move |ti| kh_ * t * t + ti * t + ti)).collect();
     let mut cat = lb.clone();
@@ -679,7 +679,7 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
         cat.extend(x);
     }
     tally::<R>(p, "to_pair", cat.len(), if R::BYTES == 16 { 2 * cat.len() } else { 0 });
-    let cat = R::pair_held(p, &cat, D0);
+    let cat = R::pair_held_w(p, &cat, D0);
     let (o1, o2, o3) = (lb.len(), lb.len() + pq.len(), lb.len() + pq.len() + bv.len());
     let (lb, pq, bv, qkd) = (cat.range(0..o1), cat.range(o1..o2), cat.range(o2..o3), cat.range(o3..cat.len()));
     let sixteen = R::from_i128(1 << 4);
@@ -697,7 +697,7 @@ pub fn run_block_tree_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0
         }
         for ti in 0..t {
             let di = kh_ * t + ti;
-            (pmat[h].v[ti * t + ti], pmat[h].m[ti * t + ti]) = (R::mul(qkd.v[di], sixteen), R::mul(qkd.m[di], sixteen));
+            (pmat[h].v[ti * t + ti], pmat[h].m[ti * t + ti]) = (R::mul(qkd.v[di], sixteen), R::mac_scale(sixteen, qkd.m[di]));
             for j in 0..HD {
                 let bi = ti * VAL_DIM + h * HD + j;
                 (bvh[h].v[ti * HD + j], bvh[h].m[ti * HD + j]) = (bv.v[bi], bv.m[bi]);
@@ -731,7 +731,7 @@ fn fs_words(t: usize) -> usize {
 }
 
 /// Per-head `t x HD` blocks to `t x VAL_DIM` rows.
-fn heads_to_rows<R: Arith>(hs: &[Aw<R>], t: usize) -> Aw<R> {
+fn heads_to_rows<R: AuthRing>(hs: &[Aw<R>], t: usize) -> Aw<R> {
     let mut core = Aw::<R>::zeros(t * VAL_DIM);
     for (h, ch) in hs.iter().enumerate() {
         for ti in 0..t {
@@ -748,7 +748,7 @@ fn heads_to_rows<R: Arith>(hs: &[Aw<R>], t: usize) -> Aw<R> {
 /// and query rows against every key, the decay of every (new token, earlier token) pair, one Beaver matrix product
 /// with the carried deltas, and the forward substitution among the new tokens. Cost per new token
 /// `O(n NV HD)` for `n` carried tokens, against the recurrent state's `O(NV HD^2)` (below it for `n < HD = 128`).
-pub struct GdnPast<R: Arith> {
+pub struct GdnPast<R: AuthRing> {
     pub n: usize,
     /// Per key head: `n x HD` at `2^24`, pair-held.
     pub k: Vec<Aw<R>>,
@@ -760,20 +760,20 @@ pub struct GdnPast<R: Arith> {
     pub qkv_tail: Aw<R>,
 }
 
-impl<R: Arith> GdnPast<R> {
+impl<R: AuthRing> GdnPast<R> {
     pub fn new() -> Self {
         Self { n: 0, k: vec![Aw::default(); NK], delta: vec![Aw::default(); NV], cum: Aw::default(), qkv_tail: Aw::default() }
     }
 }
 
-impl<R: Arith> Default for GdnPast<R> {
+impl<R: AuthRing> Default for GdnPast<R> {
     fn default() -> Self {
         Self::new()
     }
 }
 
 /// Rows `r` of an `rows x w` matrix stored row-major, transposed to `w x rows`.
-fn transpose<R: Arith>(x: &Aw<R>, rows: usize, w: usize) -> Aw<R> {
+fn transpose<R: AuthRing>(x: &Aw<R>, rows: usize, w: usize) -> Aw<R> {
     x.gather(&(0..w * rows).map(|i| (i % rows) * w + i / rows).collect::<Vec<_>>())
 }
 
@@ -806,7 +806,7 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
         for h in 0..NV {
             let (pv, pm) = if r == 0 { (c_prev.v[h], c_prev.m[h]) } else { (cum_new.v[(r - 1) * NV + h], cum_new.m[(r - 1) * NV + h]) };
             cum_new.v[r * NV + h] = R::add(pv, g.v[r * NV + h]);
-            cum_new.m[r * NV + h] = R::add(pm, g.m[r * NV + h]);
+            cum_new.m[r * NV + h] = R::mac_add(pm, g.m[r * NV + h]);
         }
     }
     let mut c_all = past.cum.clone();
@@ -818,7 +818,7 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
         for (k, &(r, s)) in pairs.iter().enumerate() {
             let (ti, si) = ((pn + r) * NV + h, s * NV + h);
             dlt.v[h * np + k] = R::sub(c_all.v[ti], c_all.v[si]);
-            dlt.m[h * np + k] = R::sub(c_all.m[ti], c_all.m[si]);
+            dlt.m[h * np + k] = R::mac_sub(c_all.m[ti], c_all.m[si]);
         }
     }
     let gam = if np > 0 { decay_r(p, plan, &dlt) } else { Aw::zeros(0) };
@@ -887,7 +887,7 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
         cat.extend(x);
     }
     tally::<R>(p, "to_pair", cat.len(), if R::BYTES == 16 { 2 * cat.len() } else { 0 });
-    let cat = R::pair_held(p, &cat, D0);
+    let cat = R::pair_held_w(p, &cat, D0);
     let (o1, o2, o3) = (lb.len(), lb.len() + pq.len(), lb.len() + pq.len() + bv.len());
     let (lb, pq, bv, qkd) = (cat.range(0..o1), cat.range(o1..o2), cat.range(o2..o3), cat.range(o3..cat.len()));
     let sixteen = R::from_i128(1 << 4);
@@ -913,7 +913,7 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
         }
         for r in 0..t {
             let di = kh_ * t + r;
-            (pnn[h].v[r * t + r], pnn[h].m[r * t + r]) = (R::mul(qkd.v[di], sixteen), R::mul(qkd.m[di], sixteen));
+            (pnn[h].v[r * t + r], pnn[h].m[r * t + r]) = (R::mul(qkd.v[di], sixteen), R::mac_scale(sixteen, qkd.m[di]));
             for j in 0..HD {
                 let bi = r * VAL_DIM + h * HD + j;
                 (bvh[h].v[r * HD + j], bvh[h].m[r * HD + j]) = (bv.v[bi], bv.m[bi]);
@@ -940,7 +940,7 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
         for x in &bvh {
             bcat.extend(x);
         }
-        let bcat = R::pair_held(p, &bcat.sub(&xs), D0);
+        let bcat = R::pair_held_w(p, &bcat.sub(&xs), D0);
         tally::<R>(p, "to_pair", bcat.len(), if R::BYTES == 16 { 2 * bcat.len() } else { 0 });
         for (h, b) in bvh.iter_mut().enumerate() {
             *b = bcat.range(h * t * HD..(h + 1) * t * HD);
@@ -969,7 +969,7 @@ pub fn gdn_mixer_r<R: BlockRing>(p: &mut Party, plan: &Plan, pr: &PlanR, x0: &Aw
         dcat.extend(d);
     }
     tally::<R>(p, "to_pair", dcat.len(), if R::BYTES == 16 { 2 * dcat.len() } else { 0 });
-    let dcat = R::pair_held(p, &dcat, D0); // step-major: step r holds NV x HD
+    let dcat = R::pair_held_w(p, &dcat, D0); // step-major: step r holds NV x HD
     for h in 0..NV {
         let rows: Vec<usize> = (0..t).flat_map(|r| (r * NV * HD + h * HD)..(r * NV * HD + (h + 1) * HD)).collect();
         past.delta[h].extend(&dcat.gather(&rows));

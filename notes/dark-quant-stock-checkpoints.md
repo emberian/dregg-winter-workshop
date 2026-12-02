@@ -25,7 +25,7 @@ four fixed prompts (32 tokens; a fragile metric, one near-tie flips it).
 
 ### Qwen3.5-0.8B-Base (186 decoder linears, 96 activation conversions)
 
-bb2, commit 2c06e99, 32 x 512 WikiText-2 test tokens (16,352 predicted), calibration 16 x 512 train tokens.
+epyc_milan, commit 2c06e99, 32 x 512 WikiText-2 test tokens (16,352 predicted), calibration 16 x 512 train tokens.
 `validation/results/dark_quant_qwen35_08b.json`.
 
 | config | ppl | top-1 agreement | greedy prefix (of 32) | a8 clamped / elements |
@@ -60,7 +60,7 @@ What this shows, and what it does not:
 ### Mistral-7B-v0.1 (224 decoder linears, 128 activation conversions)
 
 Not finished: the first run was killed by the box's OOM killer at a 44 GB peak (f32 weights on a shared box); the
-rerun at 79d1085 (bf16 storage, f32 compute) is still running on bb2 under a load average of 100-300. Its plane
+rerun at 79d1085 (bf16 storage, f32 compute) is still running on epyc_milan under a load average of 100-300. Its plane
 measurements are in section 2.
 
 ## 2. Wider weights through `lpn_mask`: stacked digit planes
@@ -113,9 +113,9 @@ public weight.
 The cost of `lpn_mask` depends on the shape and the number of stacked columns, not on the entries, so this is the
 ternary baseline against what a stock checkpoint of the same shape would cost.
 
-hbox (i9-12900, 16 threads), commit 59328ff, load average 80 before the run, so not a quiet box: two encodings with
+i9_12900 (i9-12900, 16 threads), commit 59328ff, load average 80 before the run, so not a quiet box: two encodings with
 the same kernel differ by up to 25% there. Medians of 3 after a warm-up, `T` input rows, milliseconds;
-`validation/results/dark_quant_stock_lpn_hbox_loaded.json`.
+`validation/results/dark_quant_stock_lpn_i9_12900_loaded.json`.
 
 | projection | encoding | stacked N | `128 max ||W_j||_1` | T=1 online (miner) | T=16 online (miner) | T=16 offline | `L^T W` |
 |---|---|---|---|---|---|---|---|

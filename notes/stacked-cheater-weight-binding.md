@@ -28,7 +28,7 @@ The public copy said "you cannot win without doing the multiply". For this miner
 - **Registry record.** `RegisteredWeight` holds the weight's `K`, `N` and tile size `r`, the plane primes, and the
   Merkle root over the same `B` strip leaves the job tree hashes, in the same order. Nothing else. An earlier version
   also stored a `min_block_rank` integer and trusted it. A cheater could register its own zero weight with that field
-  edited to `r`, keep the true root, and pass. `tooth_edited_rank_field_cheater_wins_old_verifier_loses_new` (crate)
+  edited to `r`, keep the true root, and pass. `rejects_edited_rank_field_cheater_wins_old_verifier_loses_new` (crate)
   and the fork test both replicate that check and show it accepting.
 - **Opening.** The proof opens the whole winning block `W_{l,j}` of plane `t`: all `r / 16` strips with their paths
   against the registered root (`WeightOpening`, about 16 KiB at `r = 128`).
@@ -51,7 +51,7 @@ The public copy said "you cannot win without doing the multiply". For this miner
   - `(X W) S` is itself a dense product, so gathering `X W` first does not help.
   - A registrant cannot pick `W` to make `W S` structured: `S` is a hash of the root that commits `W`.
   - The useful product is `C_t = (A W~_t) S_t^{-1}`, per plane, before the CRT.
-  - `tooth_gather_miner_on_raw_permutation_weight_rejected_randomized_accepted`: a permutation weight mined as itself
+  - `rejects_gather_miner_on_raw_permutation_weight_rejected_randomized_accepted`: a permutation weight mined as itself
     passes the pre-randomizer check and fails the current one. Mined as `W S` it passes.
 - **Real weights pass the rank rule.** Every block of Ternary Bonsai 2.5 27B layer 0 has rank at least 127 of 128 modulo
   all five Q5 plane primes, for both the stacked `gate|up` weight (`5120 x 34816`) and `down` (`17408 x 5120`)
@@ -62,7 +62,7 @@ miner commits. Two remaining degrees of freedom do not help:
 - **Choosing `A`.** `A` cannot cancel the noise: the noise is a hash of the root, which already commits to `A`.
 - **Reusing work across nonces.** The noise absorbs the nonce.
 
-A miner may still commit its own zero activations against the registered weight. That is a valid job, and on bb2 it ran
+A miner may still commit its own zero activations against the registered weight. That is a valid job, and on epyc_milan it ran
 at 0.96-1.06x the best honest miner's time per nonce (section 3): binding gives parity with that miner, not a lower
 bound on the work.
 
@@ -93,9 +93,9 @@ costs `K N r` multiply-adds. It also ran the denoise every nonce, although the p
 For each strategy's first winning nonce at the mining target, it records whether the root-only verifier and the
 registered verifier accept the proof.
 
-**Measured on bb2** (AMD EPYC-Milan, 32 cores, `-C target-cpu=native`), at `2e745fe`, before the randomizer.
+**Measured on epyc_milan** (AMD EPYC-Milan, 32 cores, `-C target-cpu=native`), at `2e745fe`, before the randomizer.
 Times are ms per nonce, one plane, the minimum of 5 after a warm-up
-(`validation/results/stacked_cheater_binding_bb2_t{1,8,32}_2e745fe.json`). Ratios are against the best honest
+(`validation/results/stacked_cheater_binding_epyc_milan_t{1,8,32}_2e745fe.json`). Ratios are against the best honest
 schedule; "rejected"/"accepted" is the registered verifier's verdict on each strategy's first winning proof at the
 mining target.
 
@@ -114,7 +114,7 @@ mining target.
 Measured against the faster honest schedule, the stacked miner on an unbound job is 0.57-1.76x as fast, and every one
 of its proofs is rejected. The registry-valid zero-activation miner runs at 0.96-1.06x. **With the randomizer** (`c440cd7`, interleaved rounds:
 every strategy is timed once per round, and each takes its minimum over 9 rounds;
-`validation/results/stacked_cheater_binding_bb2_t{1,8,32}_c440cd7.json`). An aux Lean build shared the host during
+`validation/results/stacked_cheater_binding_epyc_milan_t{1,8,32}_c440cd7.json`). An aux Lean build shared the host during
 this run, and the zero-activation miner, which does the same work as the honest one, measured 0.84-1.02x of it, so
 ratios within about 15% are noise. Within that:
 - mining on `W S` costs the same per nonce as mining the raw dense weight, as expected, since the Rust miner exploits no
@@ -130,14 +130,14 @@ dense `r x r x r` product per tile. That port is not done.
 ## 4. Teeth
 
 - Crate (`weight_binding::tests`, `dark_pouw_suite`):
-  - `tooth_edited_rank_field_cheater_wins_old_verifier_loses_new`: the trusted-rank verifier accepts the cheater's own
+  - `rejects_edited_rank_field_cheater_wins_old_verifier_loses_new`: the trusted-rank verifier accepts the cheater's own
     zero-weight record with the rank edited to `r`; the current verifier rejects it with the cheater's own opening.
   - `admissibility_gate_and_slack_pinned`: on the winning block, rank `r - 2` is rejected and `r - 1` accepted; a
     full-rank block of the same weight passes.
   - `opening_must_be_the_winning_block`: a swapped strip, another block's opening, a truncated opening and a mismatched
     `B` strip are all rejected.
   - `identity_weight_zero_blocks_rejected`, `rank_mod_p_small_cases`.
-  - `tooth_gather_miner_on_raw_permutation_weight_rejected_randomized_accepted`, `randomizer_round_trip`.
+  - `rejects_gather_miner_on_raw_permutation_weight_rejected_randomized_accepted`, `randomizer_round_trip`.
   - `stacked_cheater_proof_rejected_by_registered_weight`: the stacked cheater's zero-job proof passes the root-only
     verifier and fails the registered one, with either opening.
 - The C++ test, at `M = 128, 48, 16`:

@@ -13,7 +13,7 @@ Models `JointRoundParams::round_entry` in `crates/dark-pouw/src/subring_ct_pt.rs
 2. **Low part `X mod Δ`** (`lowstep_exact`). With `half = Δ/2`, `pad_low = r + b half`, `r < half`, the
    opening is `z = (x_low + pad_low) mod Δ` and the result is `z mod half + half (b xor ⌊z / half⌋) - r`.
    For `x_low < half` this equals `x_low` for every pad; for `x_low ≥ half` some pad gets it wrong
-   (`tooth_lowstep_top_bit_set`).
+   (`rejects_lowstep_top_bit_set`).
 
 `joint_round_exact` composes both: for every dealer pad the output is the message `m` whenever the noise
 satisfies `-Δ/4 ≤ e < Δ/4` and `m` lies in the window `0 ≤ m + bias`, `Δ (m + bias) + Δ/2 ≤ h`.
@@ -24,8 +24,8 @@ satisfies `-Δ/4 ≤ e < Δ/4` and `m` lies in the window `0 ≤ m + bias`, `Δ 
 side condition.
 
 **At the parameters the code runs (`Q_PT6`, `Δ = 2^20`, `K = 1024` and `K = 3584`) it does not hold.**
-`pt6_3c_worstcase_correct` proves correctness for every `K ≤ 688`; `tooth_pt6_3c_side_condition_k689` shows
-the side condition fails at `K = 689`; `tooth_pt6_3c_k689_counterexample` gives a concrete noise vector of
+`pt6_3c_worstcase_correct` proves correctness for every `K ≤ 688`; `rejects_pt6_3c_side_condition_k689` shows
+the side condition fails at `K = 689`; `rejects_pt6_3c_k689_counterexample` gives a concrete noise vector of
 length `689` (and hence `1024`, `3584`) whose phase leaves the window of step 2. The two `Δ` that cover the
 qwen35 projection widths in the worst case are `2^21` (`K ≤ 1376`) and `2^23` (`K ≤ 5504`), with the
 message windows stated in `pt6_3c_worstcase_delta21` / `pt6_3c_worstcase_delta23`.
@@ -107,9 +107,9 @@ theorem lowstep_exact (half r b x_low : Int) (hh : 0 < half) (hr0 : 0 ≤ r) (hr
       have h2 : (x_low + r - half) % half = x_low + r - half := Int.emod_eq_of_lt (by omega) (by omega)
       simp only [h1, h2, ite_true]; omega
 
-/-- **#tooth** for the step-2 side condition: with the top bit of `x_low` set, a valid pad
+/-- **#falsifier** for the step-2 side condition: with the top bit of `x_low` set, a valid pad
     (`r = half - 1`, `b = 0`) returns `x_low - Δ`, so the output is off by one message unit. -/
-theorem tooth_lowstep_top_bit_set :
+theorem rejects_lowstep_top_bit_set :
     lowOut (2 ^ 19) (2 ^ 19 - 1) 0 (2 ^ 19 + 1) = (2 ^ 19 + 1) - 2 ^ 20 := by decide
 
 /-! ## 3. Composition: the joint rounding returns `m` for every dealer pad -/
@@ -215,18 +215,18 @@ theorem pt6_3c_worstcase_correct (l : List (Int × Int)) (hlen : l.length ≤ 68
   exact worstcase_correct hPt6 (2 ^ 18) 40000000 3 127 688 (by decide) (by decide) l hlen hb m (by omega)
     (by rw [hh]; omega) r_lo bit r b hr0 hr1 hbit hl0 (by omega) hbb
 
-/-- **#tooth**: one step past the bound, `K = 689` violates the side condition `3 · 127 · K < Δ/4`. -/
-theorem tooth_pt6_3c_side_condition_k689 : ¬ (3 * 127 * 689 < (2 : Nat) ^ 18) := by decide
+/-- **#falsifier**: one step past the bound, `K = 689` violates the side condition `3 · 127 · K < Δ/4`. -/
+theorem rejects_pt6_3c_side_condition_k689 : ¬ (3 * 127 * 689 < (2 : Nat) ^ 18) := by decide
 
-/-- **#tooth**: the side condition fails at both qwen35 widths the code runs with `Δ = 2^20`. -/
-theorem tooth_pt6_3c_side_condition_qwen35 :
+/-- **#falsifier**: the side condition fails at both qwen35 widths the code runs with `Δ = 2^20`. -/
+theorem rejects_pt6_3c_side_condition_qwen35 :
     ¬ (3 * 127 * 1024 < (2 : Nat) ^ 18) ∧ ¬ (3 * 127 * 3584 < (2 : Nat) ^ 18) := by decide
 
-/-- **#tooth**: a concrete length-689 noise vector (`e_k = -3`, `w_k = 127`, admissible for three custodians)
+/-- **#falsifier**: a concrete length-689 noise vector (`e_k = -3`, `w_k = 127`, admissible for three custodians)
     leaves the exactness window: the low part of `X` has its top bit set, and with the all-zero dealer pad
-    the rounding of message `0` returns `-1`. `tooth_pt6_3c_qwen35_counterexamples` pads it with zero terms to the
+    the rounding of message `0` returns `-1`. `rejects_pt6_3c_qwen35_counterexamples` pads it with zero terms to the
     qwen35 widths `K = 1024` and `K = 3584`. -/
-theorem tooth_pt6_3c_k689_counterexample :
+theorem rejects_pt6_3c_k689_counterexample :
     let l := List.replicate 689 ((-3 : Int), (127 : Int))
     let X := offsetPhase (2 ^ 18) pt6Bias 0 (noiseSum l)
     (∀ p ∈ l, p.1.natAbs ≤ 3 ∧ p.2.natAbs ≤ 127) ∧
@@ -246,10 +246,10 @@ theorem noiseSum_append (l l' : List (Int × Int)) : noiseSum (l ++ l') = noiseS
   | nil => simp [noiseSum]
   | cons p t ih => simp only [List.cons_append, noiseSum, ih]; grind
 
-/-- **#tooth** at the widths the qwen35 path runs: for `K = 1024` and `K = 3584` there is an admissible noise vector
-    of exactly that length (the length-689 vector of `tooth_pt6_3c_k689_counterexample` padded with zero terms) for
+/-- **#falsifier** at the widths the qwen35 path runs: for `K = 1024` and `K = 3584` there is an admissible noise vector
+    of exactly that length (the length-689 vector of `rejects_pt6_3c_k689_counterexample` padded with zero terms) for
     which the all-zero dealer pad rounds message `0` to `-1` at `Delta = 2^20`. -/
-theorem tooth_pt6_3c_qwen35_counterexamples :
+theorem rejects_pt6_3c_qwen35_counterexamples :
     ∀ K ∈ [1024, 3584],
       let l := List.replicate 689 ((-3 : Int), (127 : Int)) ++ List.replicate (K - 689) ((0 : Int), (0 : Int))
       l.length = K ∧ (∀ p ∈ l, p.1.natAbs ≤ 3 ∧ p.2.natAbs ≤ 127) ∧
@@ -294,9 +294,9 @@ theorem pt6_3c_worstcase_delta23 (l : List (Int × Int)) (hlen : l.length ≤ 55
   exact worstcase_correct hPt6 (2 ^ 21) 5218624 3 127 5504 (by decide) (by decide) l hlen hb m (by omega)
     (by rw [hh]; omega) r_lo bit r b hr0 hr1 hbit hl0 (by omega) hbb
 
-/-- **#tooth**: the two raised-`Δ` widths are tight: `K = 1377` and `K = 5505` violate their side conditions,
+/-- **#falsifier**: the two raised-`Δ` widths are tight: `K = 1377` and `K = 5505` violate their side conditions,
     and the centred windows cannot grow by one (`Δ (msg_max + 1 + bias) + Δ/2 > h`). -/
-theorem tooth_raised_delta_tight :
+theorem rejects_raised_delta_tight :
     ¬ (3 * 127 * 1377 < (2 : Nat) ^ 19) ∧ ¬ (3 * 127 * 5505 < (2 : Nat) ^ 21) ∧
     2 ^ 21 * (20874497 + 1 + d21Bias) + 2 ^ 20 > hPt6 ∧
     2 ^ 23 * (5218624 + 1 + d23Bias) + 2 ^ 22 > hPt6 := by decide

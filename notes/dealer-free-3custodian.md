@@ -69,7 +69,7 @@ Tests (`cargo test --release -p dark-nonlin --lib dpf_dkg3`):
 - `dkg_correlation_drives_the_spline_gate`: masked opening, then `vspline_eval_share` on both keys; the outputs sum
   to the table value at `x`, for quad256 and cubic64 SiLU tables.
 - `helper_sends_only`: the helper receives 0 bytes.
-- `tooth_corrupt_helper_pad_breaks_only_that_gate`: one flipped OT pad from the helper changes exactly that gate's
+- `rejects_corrupt_helper_pad_breaks_only_that_gate`: one flipped OT pad from the helper changes exactly that gate's
   keys and makes its vector non-one-hot. All other gates still match the dealer's keys.
 
 ## 3. Setup cost (`validation/results/dpf_dkg3_setup.json`, `bench_dpf_dkg3`)
@@ -119,10 +119,10 @@ pad:
 **Result at the parameters the path runs (`Q_PT6`, `Delta = 2^20`, three custodians so `|e| <= 3`, INT8 weights):**
 - Decryption is worst-case correct for every `K <= 688`, every message in `[DEC_MSG_MIN, DEC_MSG_MAX]` and every
   dealer pad (`pt6_3c_worstcase_correct`).
-- `K = 689` breaks the side condition (`tooth_pt6_3c_side_condition_k689`). An admissible noise vector of length
-  `689` makes the all-zero pad round message `0` to `-1` (`tooth_pt6_3c_k689_counterexample`).
+- `K = 689` breaks the side condition (`rejects_pt6_3c_side_condition_k689`). An admissible noise vector of length
+  `689` makes the all-zero pad round message `0` to `-1` (`rejects_pt6_3c_k689_counterexample`).
 - So at the qwen35 widths `K = 1024` (gate, up) and `K = 3584` (down) the shipped path is **not** worst-case
-  correct (`tooth_pt6_3c_side_condition_qwen35`). It stays protected by the Hoeffding guard
+  correct (`rejects_pt6_3c_side_condition_qwen35`). It stays protected by the Hoeffding guard
   `assert_dec_noise_budget` (`<= 2^-64` per call).
 
 Worst-case parameters that do cover those widths, proved with centred windows that are tight:
@@ -150,7 +150,7 @@ the whole schedule before the client's input exists (stage `preprocess`, offline
 public (`--tokens`); custodians send `READY` after preprocessing, and the client measures `online_wall_ms` from its
 input to the output. 8 tokens, 2 threads: preprocessing `5.1 s`, then online `3.52 s` per custodian (dealer mode
 online `3.43 s`). Full-layer numbers on the build box are in
-`validation/results/bonsai27b_3proc_bb2_*.json`.
+`validation/results/bonsai27b_3proc_epyc_milan_*.json`.
 
 **Re-randomised product correlations (removed).** Round 2 had `d` deal product correlations and `a`, `b` shift them
 by offsets only they held. Since `78e1e4e` the products come from the verified PCG instead (section 8), and the shift
@@ -211,8 +211,8 @@ correlations).
 
 ## 6a. Build-box measurements
 
-**48 tokens, Mode A, bb2, 8 threads per process** (`bonsai27b_3proc_bb2_dealer.json`,
-`bonsai27b_3proc_bb2_dealer_free.json`, commit `07758a5`):
+**48 tokens, Mode A, epyc_milan, 8 threads per process** (`bonsai27b_3proc_epyc_milan_dealer.json`,
+`bonsai27b_3proc_epyc_milan_dealer_free.json`, commit `07758a5`):
 
 | | Rotating dealer | `--dealer-free` |
 |---|---:|---:|
@@ -225,13 +225,13 @@ correlations).
 
 The online cost is unchanged. The preprocessing cost was dominated by `dpf_dkg3` running on one thread while each
 process had eight. `50cbb1d` parallelises the per-gate work and drops the unneeded `Z_{2^128}` products for the high
-bits of `u`. The rerun at that commit (`bonsai27b_3proc_bb2_dealer_free_parallel.json`, bb2, 8 threads, the box under
+bits of `u`. The rerun at that commit (`bonsai27b_3proc_epyc_milan_dealer_free_parallel.json`, epyc_milan, 8 threads, the box under
 load 7-12) gives preprocessing **258 s** (from 349 s) and 9.0-11.9 GB per custodian (from 10.6-14.5 GB), online
 53.1 s, cos 0.9999991, client output MAC ok. The `mpc.rs:338` MAC-check panics at the end of that log come from the
 binary's built-in malicious-dealer test, which runs in dealer mode after the measured run and must abort. `6eaa3dd`
 adds a serial-vs-parallel test (identical material and traffic) and makes the worker count per calling thread.
 
-**Malicious suite with `--dealer-free`** (bb2, 2 tokens, `bonsai27b_3proc_malicious_suite_dealer_free.json`):
+**Malicious suite with `--dealer-free`** (epyc_milan, 2 tokens, `bonsai27b_3proc_malicious_suite_dealer_free.json`):
 every class is rejected by the real checker and accepted by the weakened one, including the three helper classes
 `dkg_product`, `dkg_ole` and `dkg_pad`. The exception is `spline_dealer`, whose deviation never fires in
 dealer-free mode because no dealer generates spline keys there; its counterparts are the `dkg_*` classes. That is
@@ -277,7 +277,7 @@ missing MAC key part), at most `3 N^2` of `N^3` triples pass the MAC-only test (
 (`sacrifice_accepts_error_chosen_after_coin`, `sacrifice_mac_accepts_error_chosen_after_coin`). Not proved: the
 release order itself and the hash as a random oracle.
 
-Attack checks at `2f3cda4` (bb2, 2 tokens, 4 threads; `validation/results/bonsai27b_3proc_dealer_free_checks.json`,
+Attack checks at `2f3cda4` (epyc_milan, 2 tokens, 4 threads; `validation/results/bonsai27b_3proc_dealer_free_checks.json`,
 script alongside): `pcg_oracle`, `pcg_rush`, `dfbit_pair`, `pcg_handoff`, `pcg_reshare` and `pcg_desync` abort
 against the current construction; `pcg_oracle` with `--weaken pcg_verify`, `pcg_rush` with `--weaken pcg_order` and
 `dfbit_pair` with `--weaken mac` complete; `--dealer-free --trunc-dual` is refused before READY. The honest run
@@ -293,7 +293,7 @@ came from runs whose outputs were not archived and from constructions that no lo
   carries its own challenge and weight from the A-B seed, so a nonzero error in `Fp61` passes with probability at
   most `2/p61`. In `Z_{2^128}`, an error below bit `R` passes with probability at most `2^-(128-R)`; errors confined to
   shadows or high bits change no output. Opposite errors in two shadows no longer cancel (tooth
-  `tooth_shadow_errors_cannot_cancel`).
+  `rejects_shadow_errors_cannot_cancel`).
 - **OT pads.** It controls the pads it completes. A pad error either changes the correction word, giving non-one-hot
   keys that the dual-execution or one-hot check rejects, or cancels between the two evaluators and changes nothing
   (test `coordinated_pad_errors_are_output_neutral`).
@@ -305,7 +305,7 @@ came from runs whose outputs were not archived and from constructions that no lo
 
 Each item is an obligation on the 3-custodian path, with the construction that closes it.
 
-- **Measured cost of dealer-free truncation** (`validation/results/bonsai27b_3proc_dealer_free_study.json`, bb2
+- **Measured cost of dealer-free truncation** (`validation/results/bonsai27b_3proc_dealer_free_study.json`, epyc_milan
   timing queue, 12 isolated cores, 4 threads per custodian, at `9855543`). Dealer arm with `--spline-dual`:
 
   | | dealer | dealer-free, masks inline | dealer-free, masks prefilled |

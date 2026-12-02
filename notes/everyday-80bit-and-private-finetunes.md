@@ -100,7 +100,11 @@ For non-interactive zero-trust encrypted LoRA `ct(X) ⊛ ct(A) ⊛ ct(B)` over `
 
 ---
 
-## 3. Part 2 Results: Hybrid Open-Base `Dark-PoUW` + Encrypted Private-LoRA Finetunes
+## 3. Historical results for the original adapter evaluator
+
+The RSS timings and tamper checks in this section used a cleartext simulator. The current cached adapter runs the authenticated two-plane Beaver protocol over three in-process socket roles. The historical RSS timings do not measure that protocol.
+
+### Hybrid Open-Base `Dark-PoUW` + Encrypted Private-LoRA Finetunes
 
 ### 3.1 Architecture (`crates/dark-pouw/src/private_finetune.rs` + `src/bin/dark_bonsai_private_finetune.rs`)
 
@@ -143,23 +147,23 @@ Measured locally on Apple M2 Max (12 CPU threads, `RUSTFLAGS="-C target-cpu=nati
 
 **GPU context (from verified RX 6750 XT `validation/results/rx6750xt_fhe30_bench.json`):** On an RX 6750 XT Vulkan GPU, `GpuFhe::lora_forward` already accelerates 54-bit `n = 512` LoRA **`17.1×` (Mesa RADV: `79.0 ms` vs `1,354.7 ms` 24t CPU) to `27.3×` (AMDVLK: `53.6 ms` vs `1,463.5 ms` CPU)**, while the native 30-bit `uint32` GPU kernels cut `ntt32` `3.38×` (`0.293 ms`), `slot32` `5.23×` (`0.149 ms`), and `gemm_pt32` `3.21×` with `0 B` scratch spills. Combined with the `3.02×–5.21×` algorithmic reduction of `Everyday80` (`n = 256`, single `K`-block on `ffn_down`), zero-trust encrypted LoRA drops cleanly into the tens-of-milliseconds regime alongside the `Dark-PoUW` base matmul.
 
-### 3.3 `#tooth` Adversarial & Privacy Verification Matrix
+### 3.3 `#falsifier` Adversarial & Privacy Verification Matrix
 
-All unit tests (`cargo test --release --lib private_finetune::tests`, `3/3` PASS) and full Bonsai Layer-0 checks (`dark_bonsai_private_finetune`, `all_tooth_checks_passed: true`) verified:
+All unit tests (`cargo test --release --lib private_finetune::tests`, `3/3` PASS) and full Bonsai Layer-0 checks (`dark_bonsai_private_finetune`, `all_rejects_checks_passed: true`) verified:
 
 1. **Exact hybrid algebraic composition:** `Y = X W_base + scale * (X A B)` has **`0` mismatches** across all `4 × 17,408 = 69,632` (`ffn_gate`) and `4 × 5,120 = 20,480` (`ffn_down`) entries for every mode (`Dark-PoUW` + RSS LoRA, `Dark-PoUW` + 54-bit FHE LoRA, `Dark-PoUW` + 30-bit `Standard128` FHE LoRA, `Dark-PoUW` + 30-bit `Everyday80` FHE LoRA).
 2. **Pre-decrypt tamper rejection on base `Dark-PoUW` (`Standard128` and `Everyday80`):** Flipping a single entry in the miner's output plane is rejected by pre-decrypt settlement **before custodian decryption is invoked** (`tamper_rejected_before_decrypt: true`).
 3. **Pre-decrypt tamper rejection on `LPN` base path:** Corrupting the miner response is caught by Freivalds settlement before unmasking (`tamper_rejected: true`).
 4. **Active-malicious tamper rejection on Cached-Share 3-Custodian RSS LoRA:** Injecting `+1` into custodian 1's intermediate share `Z_1` is caught by batched Freivalds + SPDZ MAC verification before output release (`tamper_rejected_before_release: true`).
 5. **Ciphertext tamper sensitivity on 30-bit FHE LoRA:** Perturbing a single ciphertext residue in `ct(Z_1) ⊛ ct(B)` produces a corrupted output (`tamper_detected: true`).
-6. **Miner blindness / operand hiding (`tooth_fhe30_everyday80_lora_exact_and_hides_operands`):** Two distinct `(A, B)` adapters and inputs `X` encrypted under `Rns30LoraInstance` yield near-uniform ciphertext residues indistinguishable from random (`chi-square` uniformity check + non-zero ciphertext distance, zero leakage of `X` or `(A, B)` to the miner).
+6. **Miner blindness / operand hiding (`rejects_fhe30_everyday80_lora_exact_and_hides_operands`):** Two distinct `(A, B)` adapters and inputs `X` encrypted under `Rns30LoraInstance` yield near-uniform ciphertext residues indistinguishable from random (`chi-square` uniformity check + non-zero ciphertext distance, zero leakage of `X` or `(A, B)` to the miner).
 7. **Strict `C127_SAMPLE_CAP = 2^24` enforcement:** `K = 17,408` automatically splits into 2 fresh-key `K`-blocks at `n = 512` (never bypassing the `RowLedger` cap), while fitting in 1 key at `n = 256` (`Everyday80`).
 
 ---
 
 ## 4. Reproducing
 
-- `llama-dark-pouw` unit & `#tooth` tests:
+- `llama-dark-pouw` unit & `#falsifier` tests:
   ```sh
   ./build/bin/llama-dark-pouw-test --invertibility
   ./build/bin/llama-dark-pouw-test-cmlwe

@@ -1,0 +1,47 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { H5, Q5, settleQ5Lift, loadVector, verifyAll } = require("../docs/verifier.js");
+const fixture = require("../docs/vectors/real_bonsai27b_proof.json");
+
+test("settlement preserves unit differences for positive and negative large lifts", () => {
+  const root = new Uint8Array(32);
+  const weights = new Int8Array(321).fill(125);
+  weights[320] = 1;
+  for (const sign of [-1, 1]) {
+    const bc = Array(321).fill(sign * Number(H5));
+    bc[320] = sign * 20000;
+    const exact = bc.reduce((acc, b, i) => acc + BigInt(b) * BigInt(weights[i]), 0n);
+    const z = sign * 20000;
+    assert.equal(exact, Q5 * BigInt(z));
+    assert.ok(exact * BigInt(sign) > 2n ** 53n);
+    const check = y => settleQ5Lift(bc, weights, [y], [z], 1, 321, 1, root);
+    assert.equal(check(0).ok, true);
+    for (const y of [-1, 1]) {
+      const verdict = check(y);
+      assert.equal(verdict.ok, false);
+      assert.deepEqual(verdict.badRows, { p61: [0], m61: [0] });
+    }
+  }
+});
+
+test("registered fixture requires every opening and the winning settlement slice", () => {
+  const good = loadVector(fixture);
+  const result = verifyAll(good);
+  assert.equal(result.ok, true, result.verdict);
+  for (const key of ["registered_ptq1", "ptq1_opening", "bc", "w", "y5", "z", "w_col_offset"]) {
+    const partial = { ...good };
+    delete partial[key];
+    assert.equal(verifyAll(partial).ok, false, key);
+  }
+  assert.equal(verifyAll({ ...good, t_tok: 0 }).ok, false);
+  const col = result.proof.j * good.dims.r + result.proof.sv * 16;
+  assert.equal(verifyAll({ ...good, w_col_offset: col + 1 }).ok, false);
+});
+
+test("a full 34816-column projection crosses exact accumulation chunks", () => {
+  const n = 34816;
+  const weights = Int8Array.from({ length: n }, (_, i) => (i % 3 - 1) * 127);
+  const y = Int16Array.from(weights, w => -127 * w);
+  const result = settleQ5Lift([-127], weights, y, new Int32Array(n), 1, 1, n, new Uint8Array(32));
+  assert.equal(result.ok, true, result.reason);
+});

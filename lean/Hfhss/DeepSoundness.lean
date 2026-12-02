@@ -13,7 +13,7 @@ zero `Lean.ofReduceBool`, zero custom `axiom` declarations) of:
      in `Z[Y]/(Y^n + 1)`, involutivity `conjY (conjY b) = b`, and exact inner-product
      constant-term extraction `[Y^0](a(Y) * b(Y⁻¹)) = ∑_i a_i b_i`.
    - Exact unconjugated reversed-convolution identity `[Y^0](a(Y) * b(Y)) = a_0 b_0 - ∑_{i>0} a_i b_{n-i}`
-     paired with concrete `#tooth` falsifiers refuting unconjugated `a(Y) * b(Y)`.
+     paired with concrete `#falsifier` falsifiers refuting unconjugated `a(Y) * b(Y)`.
    - Tensor lift to the odd-conductor Gaussian-period subring `C_{127}^{(7)}` (`deg_W = 18`)
      tensored with `Z[Y]/(Y^n + 1)` (`C127Period` + `trC127Pair` matching `benches/src/lib.rs`),
      proving coset-trace equivalence, multi-head selector orthogonality (`127 * ⟨u^{(h)}, q⟩`),
@@ -22,7 +22,7 @@ zero `Lean.ofReduceBool`, zero custom `axiom` declarations) of:
 2. **`CKS26` (`ACM CCS 2026`, `ePrint 2026/2546`) Exact-Divisible Modulus Defense**:
    - `divisible_modulus_kills_cks26_bias`: for `q = Δ * t` (`t = p61`, `Δ = 2^k`), the
      `ct × ct` imperfect-scaling bias seed `ν(q, t, μ) = q μ - t ⌊q/t⌋ μ` vanishes identically,
-     paired with a `#tooth` falsifier for indivisible `q = 2^64`.
+     paired with a `#falsifier` falsifier for indivisible `q = 2^64`.
 
 3. **`RatProb` Adaptive Reverse-Time Adjoint Soundness (`Fp61Ext5` / `Fp61Sq`)**:
    - Constructive `RatProb` rational probability and `finCount` uniform measure (`0` floats,
@@ -40,13 +40,13 @@ zero `Lean.ofReduceBool`, zero custom `axiom` declarations) of:
      - Univariate Vandermonde power vector `(1, ρ, ..., ρ^{d-1})` / `(ρ^1, ..., ρ^d)`: soundness
        error `≤ (d - 1) / |E|` (resp. `≤ d / |E|`), plus constructive separation showing a
        degree-2 polynomial witness fools `2` Vandermonde points (`2 / |E| > 1 / |E|`).
-     - `#tooth` pre-commitment `r`-leakage falsifier: rank-1 orthogonal forgery `ΔS(r) = e_0 ⊗ r_⊥`
+     - `#falsifier` pre-commitment `r`-leakage falsifier: rank-1 orthogonal forgery `ΔS(r) = e_0 ⊗ r_⊥`
        breaks transition soundness while passing verification with exact `RatProb = 1/1`.
 
 4. **Exact Series-Quotient Riesel-61 Reducer (`reduce_p61_lt_2p61sq`), `u128` Guard & `ovf == 127` Fold**:
    - Bit-accurate `u64`-wrapping model of Rust's shift-cascade `reduce_p61_lt_2p61sq`, proving
      the exact sharp threshold `rieselSeriesExactMax = 2 * p61^2 + (2^54 - 1) * p61 - 1`
-     (strictly exceeding `2 * p61^2 - p61 - 1`), paired with `#tooth` failure at `rieselSeriesExactMax`,
+     (strictly exceeding `2 * p61^2 - p61 - 1`), paired with `#falsifier` failure at `rieselSeriesExactMax`,
      `u128` pre-fold soundness across `[0, 2^128)`, `37 * p61^2 < 2^128` (`c127_mul_period_y`),
      sharp `64`-MAC vs `65`-MAC `u128` ceiling, and `ovf == 127` hardware pre-fold soundness.
 -/
@@ -319,12 +319,12 @@ theorem negMulY_unconj_const_eq_rev_conv {n : Nat} (a b : Fin n → Int) (hn : 0
   rw [hfirst, hneg]
   omega
 
-/-- **`#tooth` Falsifier 1 (`tooth_unconjugated_negacyclic_rev_conv`)**:
+/-- **`#falsifier` Falsifier 1 (`rejects_unconjugated_negacyclic_rev_conv`)**:
     In `Z[Y]/(Y^4 + 1)`, for `v = [0, 1, 2, 0]`:
     - Conjugated `[Y^0](v(Y) * v(Y⁻¹))` recovers exact inner product `⟨v, v⟩ = 5`,
     - Unconjugated `[Y^0](v(Y) * v(Y))` produces `-4 ≠ 5` (`-v_2^2 = -4`, dropping `v_1^2` completely!),
     - And for `e_1 = [0, 1, 0, 0]`, `[Y^0](e_1(Y) * e_1(Y)) = 0 ≠ 1 = ⟨e_1, e_1⟩`. -/
-theorem tooth_unconjugated_negacyclic_rev_conv :
+theorem rejects_unconjugated_negacyclic_rev_conv :
     let v : Fin 4 → Int
       | ⟨0, _⟩ => 0
       | ⟨1, _⟩ => 1
@@ -616,10 +616,10 @@ theorem divisible_modulus_kills_cks26_bias (Δ t : Nat) (ht : 0 < t) (μ : Int) 
   rw [hmul]
   omega
 
-/-- **`#tooth` Falsifier (`tooth_indivisible_u64_has_cks26_bias`)**:
+/-- **`#falsifier` Falsifier (`rejects_indivisible_u64_has_cks26_bias`)**:
     Under indivisible power-of-two ciphertext modulus `q = 2^64` and `t = p61`,
     `cks26BiasSeed (2^64) p61 1 ≠ 0` (`r_t(q) = 2^64 % p61 = 144115188075855864` survives!). -/
-theorem tooth_indivisible_u64_has_cks26_bias :
+theorem rejects_indivisible_u64_has_cks26_bias :
     cks26BiasSeed (2 ^ 64) p61 1 = 144115188075855864 ∧
     cks26BiasSeed (2 ^ 64) p61 1 ≠ 0 := by
   refine ⟨rfl, fun h => ?_⟩
@@ -3276,7 +3276,7 @@ theorem vandermonde_vs_random_vec_strict_gap (ρ1 ρ2 : E) (_hne : ρ1 ≠ ρ2) 
   exact ⟨W, hbroken, hver ρ1 (Or.inl rfl), hver ρ2 (Or.inr rfl),
          adjoint_epoch_soundness_random_vec F W hbroken⟩
 
-/-! ### `#tooth` Pre-Commitment `r`-Leakage Falsifier (`prob = 1/1` Rank-1 Orthogonal Forgery!) -/
+/-! ### `#falsifier` Pre-Commitment `r`-Leakage Falsifier (`prob = 1/1` Rank-1 Orthogonal Forgery!) -/
 
 /-- Constructive nonzero vector orthogonal to ANY leaked `r ∈ E^d` (`d ≥ 2`). -/
 def orthVec {d : Nat} (hd2 : 2 ≤ d) (r : VecE (E := E) d) : VecE (E := E) d :=
@@ -3354,11 +3354,11 @@ def forgeAdaptiveWitness {d : Nat} (hd2 : 2 ≤ d) (r : VecE (E := E) d) : Epoch
     q := fun _ _ => F.zero
     y := fun _ _ => F.zero }
 
-/-- **`#tooth` Falsifier 2 (`tooth_leaked_r_rank1_forgery_prob_one`)**:
+/-- **`#falsifier` Falsifier 2 (`rejects_leaked_r_rank1_forgery_prob_one`)**:
     When projection vector `r ∈ E^d` (`d ≥ 2`) is leaked BEFORE witness commitment, the explicit
     rank-1 orthogonal forgery `forgeAdaptiveWitness hd2 r` satisfies `EpochBroken` for EVERY `r`
     yet passes `verifyEpochProj` on `100%` of `E^d`, yielding exact `RatProb` = `1 / 1`! -/
-theorem tooth_leaked_r_rank1_forgery_prob_one {d : Nat} (hd2 : 2 ≤ d) :
+theorem rejects_leaked_r_rank1_forgery_prob_one {d : Nat} (hd2 : 2 ≤ d) :
     (∀ r : VecE (E := E) d, EpochBroken F (forgeAdaptiveWitness F hd2 r)) ∧
     (∀ r : VecE (E := E) d, verifyEpochProj F (forgeAdaptiveWitness F hd2 r) r = true) ∧
     RatProb.eqRat
@@ -3862,11 +3862,11 @@ theorem riesel_series_exact_domain :
         conv => rhs; rw [hx_eq, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlt_out]
   exact ⟨hlt_bound, hmain, fun x hx => (hmain x (Nat.lt_trans hx hlt_bound)).1⟩
 
-/-- **`#tooth` Falsifier 3 (`tooth_riesel_series_exact_boundary`)**:
+/-- **`#falsifier` Falsifier 3 (`rejects_riesel_series_exact_boundary`)**:
     `rieselSeriesExactMax = 2 * p61^2 + (2^54 - 1) * p61 - 1` is the EXACT single-integer cliff:
     - At `rieselSeriesExactMax - 1`, `reduceP61SeriesU64` returns canonical `(rieselSeriesExactMax - 1) % p61`,
     - At `rieselSeriesExactMax`, `z` underflows `u64` to `2^64 - 1`, returning a wrong residue (`> p61`)! -/
-theorem tooth_riesel_series_exact_boundary :
+theorem rejects_riesel_series_exact_boundary :
     reduceP61SeriesU64 (rieselSeriesExactMax - 1) = (rieselSeriesExactMax - 1) % p61 ∧
     reduceP61SeriesU64 rieselSeriesExactMax ≠ rieselSeriesExactMax % p61 := by
   refine ⟨rfl, ?_⟩
@@ -3874,10 +3874,10 @@ theorem tooth_riesel_series_exact_boundary :
   have hwant : rieselSeriesExactMax % p61 = 2287828610704211968 := rfl
   omega
 
-/-- **`#tooth` Falsifier 4 (`tooth_p61_wire_reducer_122bit_truncation`)**:
+/-- **`#falsifier` Falsifier 4 (`rejects_p61_wire_reducer_122bit_truncation`)**:
     In hardware `rtl/p61_wire_reducer.v` (122-bit port `x[121:0]`), feeding `x = 2^122` truncates
     to `x % 2^122 = 0`, producing `0 ≠ 2^122 % p61`! -/
-theorem tooth_p61_wire_reducer_122bit_truncation :
+theorem rejects_p61_wire_reducer_122bit_truncation :
     reduceP61 ((2 ^ 122) % (2 ^ 122)) = 0 ∧
     (2 ^ 122) % p61 = 540290109626904545 ∧
     reduceP61 ((2 ^ 122) % (2 ^ 122)) ≠ (2 ^ 122) % p61 := by
@@ -3887,7 +3887,7 @@ theorem tooth_p61_wire_reducer_122bit_truncation :
 
 /-- **Theorem 4b (`reduce_p61_u128_and_lazy_guard_bounds`)**:
     1. `37 * p61^2 < 2^128` (`c127_mul_period_y` 2-step `36 + 1 = 37` lazy accumulator fits in `u128`),
-    2. `65 * (p61 - 1)^2 < 2^128 < 66 * (p61 - 1)^2` (sharp `dot_lazy128_p61` `u128` ceiling + `#tooth`!),
+    2. `65 * (p61 - 1)^2 < 2^128 < 66 * (p61 - 1)^2` (sharp `dot_lazy128_p61` `u128` ceiling + `#falsifier`!),
     3. Universal soundness of `reduceP61U128` across the ENTIRE `[0, 2^128)` domain! -/
 theorem reduce_p61_u128_and_lazy_guard_bounds :
     (37 * (p61 * p61) < 2 ^ 128) ∧

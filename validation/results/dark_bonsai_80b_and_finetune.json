@@ -1131,7 +1131,7 @@
     "t_tok": 4,
     "rank": 32,
     "lora_scale": 1,
-    "all_tooth_checks_passed": true,
+    "all_rejects_checks_passed": true,
     "projections": [
       {
         "projection": "layer0_ffn_gate",
@@ -1332,7 +1332,7 @@
         },
         "fhe_ev80_speedup_vs_fhe30_128": 3.022,
         "fhe_ev80_speedup_vs_fhe54_128": 0.892,
-        "tooth_checks": {
+        "rejects_checks": {
           "base_128_tamper_rejected": true,
           "base_80_tamper_rejected": true,
           "lpn_tamper_rejected": true,
@@ -1539,7 +1539,7 @@
         },
         "fhe_ev80_speedup_vs_fhe30_128": 5.206,
         "fhe_ev80_speedup_vs_fhe54_128": 1.4,
-        "tooth_checks": {
+        "rejects_checks": {
           "base_128_tamper_rejected": true,
           "base_80_tamper_rejected": true,
           "lpn_tamper_rejected": true,

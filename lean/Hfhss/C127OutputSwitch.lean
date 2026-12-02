@@ -12,7 +12,7 @@
 2. `c127_out_fits_q_out`: the worst-case `l_inf` chain of `noise_bound` (in the Rust file), recomputed in
    exact natural numbers with every division rounded up, at `n = 512`, `K = 5120` (`K_1 = 285`), `r = 32`, both
    plaintext primes and both relinearization modes. Every stage fits its modulus, and the switched output
-   stays below `q_out / 2`. `tooth_c127_out_smaller_prime_fails` shows the largest prime `= 1 mod 127 * 2048`
+   stays below `q_out / 2`. `rejects_c127_out_smaller_prime_fails` shows the largest prime `= 1 mod 127 * 2048`
    below the threshold `2^37.903` does not fit.
 
 The chain's inputs (`gamma_W = 239`, the per-stage formulas) are those of `noise_bound`. The Rust test
@@ -86,13 +86,13 @@ theorem c127_out_fits_q_out : fitsAll qOut = true := by decide +kernel
 theorem q_out_is_38_bits_and_ntt_friendly : 2 ^ 37 ≤ qOut ∧ qOut < 2 ^ 38 ∧ qOut % (127 * 2048) = 1 := by
   decide
 
-/-- **#tooth**: `256,951,699,457`, the largest prime `= 1 mod 127 * 2048` below the threshold, does not fit,
+/-- **#falsifier**: `256,951,699,457`, the largest prime `= 1 mod 127 * 2048` below the threshold, does not fit,
     so the bound is not vacuous and `q_out` cannot drop below 38 bits. -/
-theorem tooth_c127_out_smaller_prime_fails : fitsAll 256951699457 = false := by decide +kernel
+theorem rejects_c127_out_smaller_prime_fails : fitsAll 256951699457 = false := by decide +kernel
 
-/-- **#tooth**: keeping the 38-bit modulus but skipping the `q_0` step (the pre-switch bound `2^43.9`
+/-- **#falsifier**: keeping the 38-bit modulus but skipping the `q_0` step (the pre-switch bound `2^43.9`
     against `q_out`) does not fit. -/
-theorem tooth_c127_unswitched_noise_exceeds_q_out :
+theorem rejects_c127_unswitched_noise_exceeds_q_out :
     ¬ (2 * (chain 2096009 false).2.1 < qOut) := by decide +kernel
 
 end Hfhss.C127OutputSwitch

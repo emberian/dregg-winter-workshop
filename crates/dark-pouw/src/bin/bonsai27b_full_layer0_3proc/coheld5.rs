@@ -29,13 +29,13 @@
 //! are compared right after it, before the exact decryption of `modeb.rs` starts.
 
 use super::*;
-use dark_pouw::bonsai_ternary_pouw::{settle_q5_lift, Dec5Plan, IntWeight, H5, Q5, SAMPLE_CAP5};
-use dark_pouw::coheld5::fp::{self as cf, next, prev, BatchCtx, BodyShare, DecCtx, Fingerprint, FpKey, HeldKey, PartialDec};
-use dark_pouw::coheld5::gate::{strict_or_weakened, Checked, Policy, Reject};
-use dark_pouw::coheld5::zq;
-use dark_pouw::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled};
-use dark_pouw::subring_ct_pt::JointRoundParams;
-use dark_pouw::xof::Digest;
+use super::protocol_api::bonsai_ternary_pouw::{settle_q5_lift, Dec5Plan, IntWeight, H5, Q5, SAMPLE_CAP5};
+use super::protocol_api::coheld5::fp::{self as cf, next, prev, BatchCtx, BodyShare, DecCtx, Fingerprint, FpKey, HeldKey, PartialDec};
+use super::protocol_api::coheld5::gate::{strict_or_weakened, Checked, Policy, Reject};
+use super::protocol_api::coheld5::zq;
+use super::protocol_api::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled};
+use super::protocol_api::subring_ct_pt::JointRoundParams;
+use super::protocol_api::xof::Digest;
 
 /// Scale and public shift of the wrap decode: `y = floor((z + WRAP_SHIFT) / 2^WRAP_SCALE) + c` lies in
 /// `[3 w, 3 w + 2]` for every `P < Q5 / 2 + 2 Delta` and carry `c in {0, 1}` (`Hfhss.ActiveFhe.wrap_decode_window`),
@@ -67,7 +67,7 @@ pub fn active_plan(w: &IntWeight, entries: usize) -> Dec5Plan {
     for db in 4..=36u32 {
         let tau = ((1u64 << db) / 4 - 1) as f64;
         let fail = cf::noise_tail_log2(w.col_l2sq_max, w.wmax, tau) + (entries.max(1) as f64).log2();
-        if fail <= dark_pouw::bonsai_ternary_pouw::DEC5_FAIL_LOG2_MAX {
+        if fail <= super::protocol_api::bonsai_ternary_pouw::DEC5_FAIL_LOG2_MAX {
             let delta = 1u64 << db;
             let window = (H5 - delta / 2) / delta;
             let jr = JointRoundParams::new(Q5, db, window / 2);
@@ -214,9 +214,8 @@ impl ModeBActive {
 
     /// Two-plane (`Zm`) version of [`Self::message_components`]: checks `sum X_ij - X in {0, Q5, 2 Q5, 3 Q5}` in both
     /// planes via [`Party::poly_check2`] before any body share exists.
-    pub fn message_components_zm(&self, p: &mut Party, ctx: &BatchCtx, x: &super::rnsgates::Au2, xq: &[u64]) -> (Vec<u64>, Vec<u64>) {
-        use super::rnsgates::Au2;
-        use dark_nonlin::rns_trunc::m61_sub;
+    pub fn message_components_zm(&self, p: &mut Party, ctx: &BatchCtx, x: &super::rnsgates::Au2Ext, xq: &[u64]) -> (Vec<u64>, Vec<u64>) {
+        use super::ring::AwExt2;
         let (me, len) = (self.me, xq.len());
         assert_eq!(x.len(), len);
         let out_pad = cf::pair_pad(&p.pair_seed(next(me)), ctx, &[b'x', me as u8], len);
@@ -230,25 +229,19 @@ impl ModeBActive {
         if held.iter().any(|&v| v >= Q5) {
             p.reject("mode-b message component", Reject::Range);
         }
-        let mut sum = Au2::zeros(len);
+        let mut sum = super::rnsgates::Au2Ext::zeros(len);
         let zeros = vec![0i128; len];
         let mine_i: Vec<i128> = mine.iter().map(|&v| v as i128).collect();
         let held_i: Vec<i128> = held.iter().map(|&v| v as i128).collect();
         for i in 0..3 {
             let vals = if i == me { &mine_i } else if next(i) == me { &held_i } else { &zeros };
-            sum = sum.add(&p.pair_value(i, next(i), vals));
+            sum = sum.add(&p.pair_value_ext2(i, next(i), vals));
         }
         if p.checks.msg {
-            let d = Au2 {
-                p: Au { v: vsub(&sum.p.v, &x.p.v), m: vsub(&sum.p.m, &x.p.m) },
-                q: Au {
-                    v: sum.q.v.iter().zip(&x.q.v).map(|(&a, &b)| m61_sub(a, b)).collect(),
-                    m: sum.q.m.iter().zip(&x.q.m).map(|(&a, &b)| m61_sub(a, b)).collect(),
-                },
-            };
+            let d = AwExt2::from(&sum).sub(&AwExt2::from(x)).to_au2_ext();
             let q = Q5 as i64;
             let dealer = (p.call % 3) as usize;
-            p.poly_check2(&d, &[0, q, 2 * q, 3 * q], dealer, "msg_tuple", true);
+            p.poly_check2_ext2(&d, &[0, q, 2 * q, 3 * q], dealer, "msg_tuple", true);
             p.flush();
         }
         (mine, held)
@@ -403,10 +396,9 @@ impl ModeBActive {
     /// Two-plane (`Zm`) version of [`Self::decrypt_phase`]: authenticates the pair-known `Q5` masks in both planes
     /// and decodes the wrap quotient `w in {0, 1, 2}` via a 64-bucket `F = 0` [`Party::spline_rns`] step table
     /// (`Q5 / 2^36 = 11.23`, `H5 / 2^36 = 5.61`, leaving >= 3-bucket margins between `w = 0, 1, 2`).
-    pub fn decrypt_phase_zm(&self, p: &mut Party, ctx: &BatchCtx, a: &[u64], prod: &MinerProduct, jr: &JointRoundParams) -> super::rnsgates::Au2 {
-        use super::rnsgates::Au2;
+    pub fn decrypt_phase_zm(&self, p: &mut Party, ctx: &BatchCtx, a: &[u64], prod: &MinerProduct, jr: &JointRoundParams) -> super::rnsgates::Au2Ext {
+        use super::ring::{Arith, AwExt2, ZmExt2};
         use super::rnsspline::PointCheck;
-        use dark_nonlin::rns_trunc::{m61_mul, m61_sub};
         use dark_nonlin::vec_spline3pc::VecSplineTable;
         let (me, n) = (self.me, self.n);
         let t = ctx.t;
@@ -474,20 +466,11 @@ impl ModeBActive {
         let r1: Vec<i128> = if me == 0 || me == 1 { zq::sub_vec(&v_pub, &m_with(p, 1 - me)).into_iter().map(|v| v as i128).collect() } else { zeros.clone() };
         let m12: Vec<i128> = if me == 1 || me == 2 { m_with(p, 3 - me).into_iter().map(|v| v as i128).collect() } else { zeros.clone() };
         let m20: Vec<i128> = if me == 2 || me == 0 { m_with(p, 2 - me).into_iter().map(|v| v as i128).collect() } else { zeros };
-        let a1 = p.pair_value(0, 1, &r1);
-        let a2 = p.pair_value(1, 2, &m12);
-        let a3 = p.pair_value(2, 0, &m20);
-        let z = Au2 {
-            p: Au {
-                v: (0..len).map(|i| fp61_sub(fp61_sub(a1.p.v[i], a2.p.v[i]), a3.p.v[i])).collect(),
-                m: (0..len).map(|i| fp61_sub(fp61_sub(a1.p.m[i], a2.p.m[i]), a3.p.m[i])).collect(),
-            },
-            q: Au {
-                v: (0..len).map(|i| m61_sub(m61_sub(a1.q.v[i], a2.q.v[i]), a3.q.v[i])).collect(),
-                m: (0..len).map(|i| m61_sub(m61_sub(a1.q.m[i], a2.q.m[i]), a3.q.m[i])).collect(),
-            },
-        };
-        let z = p.add_const2(&z, 2 * Q5 as i128);
+        let a1 = p.pair_value_ext2(0, 1, &r1);
+        let a2 = p.pair_value_ext2(1, 2, &m12);
+        let a3 = p.pair_value_ext2(2, 0, &m20);
+        let z = AwExt2::from(&a1).sub(&AwExt2::from(&a2)).sub(&AwExt2::from(&a3)).to_au2_ext();
+        let z = p.add_const2_ext2(&z, 2 * Q5 as i128);
         let wrap_tab = [VecSplineTable {
             k_bits: 6,
             frac_bits: 0,
@@ -498,18 +481,9 @@ impl ModeBActive {
             c: vec![(0..64).map(|b| if b < 11 { 0 } else if b < 22 { 1 } else { 2 }).collect()],
         }];
         let wrap_spec = SplineSpec { tables: &wrap_tab, tab_of: None, in_frac: 36, val_bits: 42 };
-        let wrap = p.spline_rns(&wrap_spec, &z, PointCheck::Hint);
+        let wrap = p.spline_rns_ext2(&wrap_spec, &z, PointCheck::Hint);
         p.flush();
-        Au2 {
-            p: Au {
-                v: (0..len).map(|i| fp61_sub(z.p.v[i], fp61_mul(Q5, wrap.p.v[i]))).collect(),
-                m: (0..len).map(|i| fp61_sub(z.p.m[i], fp61_mul(Q5, wrap.p.m[i]))).collect(),
-            },
-            q: Au {
-                v: (0..len).map(|i| m61_sub(z.q.v[i], m61_mul(Q5, wrap.q.v[i]))).collect(),
-                m: (0..len).map(|i| m61_sub(z.q.m[i], m61_mul(Q5, wrap.q.m[i]))).collect(),
-            },
-        }
+        AwExt2::from(&z).sub(&AwExt2::from(&wrap).scale(ZmExt2::from_i128(Q5 as i128))).to_au2_ext()
     }
 }
 
