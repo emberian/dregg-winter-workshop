@@ -12,8 +12,8 @@ description = "Zero-copy PDA Ring71+OuterLab SBF verifier (n0=900+) and batched 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-dreggference-wire = { path = "../dreggference-wire" }
-pinocchio = { version = "0.12", default-features = false }
+dreggference-wire = { path = "../dreggference-wire", default-features = false }
+pinocchio = { version = "0.12.0", default-features = false }
 solana-sha256-hasher = { version = "3.1", features = ["sha2"] }
 
 [target.'cfg(not(target_os = "solana"))'.dependencies]

@@ -137,10 +137,10 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
         user: &Keypair,
         model_id: u64,
         payment: PaymentSource,
-        rows: &crate::inference::MaskedRows,
+        rows: &crate::inference::MaskedMatrixInput,
         public_dir: &std::path::Path,
     ) -> Result<SubmittedPrompt, NodeError> {
-        crate::inference::store_matrix_blob(public_dir, &rows.input_root, &rows.public)?;
+        crate::inference::store_matrix_blob(public_dir, &rows.input_root, &rows.public_b_i40)?;
         self.submit_input(
             user,
             model_id,

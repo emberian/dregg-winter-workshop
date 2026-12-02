@@ -139,7 +139,7 @@ case "${MODE}" in
 esac
 
 SO_PATH="${ROOT_DIR}/target/deploy/dreggference_program.so"
-for crate in dreggference-program dreggference-col-dispute; do
+for crate in dreggference-program dreggference-col-dispute dreggference-batch-sumcheck dreggference-darkfba; do
     (cd "${ROOT_DIR}" && cargo-build-sbf --manifest-path "crates/${crate}/Cargo.toml" --sbf-out-dir target/deploy)
 done
 (cd "${ROOT_DIR}" && cargo build --release -p dreggference-node)
@@ -160,6 +160,8 @@ else
 fi
 PROG_KP="${WORK_DIR}/keys/program.json"
 COURT_KP="${WORK_DIR}/keys/court.json"
+BATCH_KP="${WORK_DIR}/keys/batch-sumcheck.json"
+DARKFBA_KP="${WORK_DIR}/keys/darkfba.json"
 TREASURY_KP="${WORK_DIR}/keys/treasury.json"
 USER_KP="${WORK_DIR}/keys/user.json"
 WORKER_KP="${WORK_DIR}/keys/worker.json"
@@ -168,7 +170,7 @@ C0_KP="${WORK_DIR}/keys/custodian-0.json"
 C1_KP="${WORK_DIR}/keys/custodian-1.json"
 C2_KP="${WORK_DIR}/keys/custodian-2.json"
 
-for kp in "${COURT_KP}" "${PROG_KP}" "${TREASURY_KP}" "${USER_KP}" "${WORKER_KP}" "${MINT_KP}" "${C0_KP}" "${C1_KP}" "${C2_KP}"; do
+for kp in "${COURT_KP}" "${BATCH_KP}" "${DARKFBA_KP}" "${PROG_KP}" "${TREASURY_KP}" "${USER_KP}" "${WORKER_KP}" "${MINT_KP}" "${C0_KP}" "${C1_KP}" "${C2_KP}"; do
     gen_kp "${kp}"
 done
 
@@ -236,7 +238,11 @@ solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" program deploy "${S
     --commitment confirmed
 
 solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" program deploy "${ROOT_DIR}/target/deploy/dreggference_col_dispute.so" --program-id "${COURT_KP}" --commitment confirmed
+solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" program deploy "${ROOT_DIR}/target/deploy/dreggference_batch_sumcheck.so" --program-id "${BATCH_KP}" --commitment confirmed
+solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" program deploy "${ROOT_DIR}/target/deploy/dreggference_darkfba.so" --program-id "${DARKFBA_KP}" --commitment confirmed
 COURT_ID="$(solana-keygen pubkey "${COURT_KP}")"
+BATCH_ID="$(solana-keygen pubkey "${BATCH_KP}")"
+DARKFBA_ID="$(solana-keygen pubkey "${DARKFBA_KP}")"
 PROGRAM_ID="$(solana-keygen pubkey "${PROG_KP}")"
 TREASURY_PK="$(solana-keygen pubkey "${TREASURY_KP}")"
 TOKEN_2022_ID="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
@@ -283,6 +289,8 @@ echo "[bootstrap] Initializing ProtocolConfig & Model #1..."
     --dregg-mint "${DREGG_MINT}" \
     --treasury "${TREASURY_PK}" \
     --col-dispute-program "${COURT_ID}" \
+    --batch-sumcheck-program "${BATCH_ID}" \
+    --darkfba-program "${DARKFBA_ID}" \
     --challenge-window-slots 16 \
     --erasure-window-slots 30 \
     --unbond-slots 100 \

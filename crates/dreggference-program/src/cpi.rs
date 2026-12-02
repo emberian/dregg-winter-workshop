@@ -15,11 +15,6 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::{CreateAccountAllowPrefund, Transfer};
 
-use spl_token_2022_interface::{
-    extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions},
-    state::Mint,
-};
-
 pub const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
 pub const MAX_CPI_ALLOC_PER_IX: usize = 10_240;
 
@@ -204,29 +199,62 @@ pub fn token_initialize_account3(
     Ok(())
 }
 
+const SPL_MINT_LEN: usize = 82;
+const TOKEN_2022_ACCOUNT_TYPE_OFFSET: usize = 165;
+const TOKEN_2022_ACCOUNT_TYPE_MINT: u8 = 1;
+
 /// Escrow and bond balances use raw, exactly transferable units. Metadata-only
 /// extensions do not change these units or grant authority over vault balances.
+/// Parses the 82-byte base SPL Mint and optional Token-2022 TLV extension header directly
+/// without pulling `spl-token-2022-interface` (and its legacy `pinocchio 0.11`) into SBF.
 fn validate_transfer_mint(data: &[u8], decimals: u8) -> ProgramResult {
-    let mint = StateWithExtensions::<Mint>::unpack(data)
-        .map_err(|_| err(DreggError::InvalidAccountData))?;
-    if mint.base.decimals != decimals {
+    if data.len() < SPL_MINT_LEN {
+        return Err(err(DreggError::InvalidAccountData));
+    }
+    // Base Mint layout: mint_authority(36) | supply(8) | decimals(1) | is_initialized(1) | freeze_authority(36).
+    let mint_auth_tag = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    let freeze_auth_tag = u32::from_le_bytes(data[46..50].try_into().unwrap());
+    if mint_auth_tag > 1 || freeze_auth_tag > 1 || data[45] != 1 {
+        return Err(err(DreggError::InvalidAccountData));
+    }
+    if data[44] != decimals {
         return Err(err(DreggError::MintMismatch));
     }
-    for ext in mint
-        .get_extension_types()
-        .map_err(|_| err(DreggError::InvalidAccountData))?
+    if data.len() == SPL_MINT_LEN {
+        return Ok(());
+    }
+    // Token-2022 extended mint: 82-byte Mint + 83-byte padding + 1-byte AccountType::Mint(1) + TLV list.
+    if data.len() <= TOKEN_2022_ACCOUNT_TYPE_OFFSET
+        || data[TOKEN_2022_ACCOUNT_TYPE_OFFSET] != TOKEN_2022_ACCOUNT_TYPE_MINT
     {
-        if !matches!(
-            ext,
-            ExtensionType::MetadataPointer
-                | ExtensionType::TokenMetadata
-                | ExtensionType::GroupPointer
-                | ExtensionType::TokenGroup
-                | ExtensionType::GroupMemberPointer
-                | ExtensionType::TokenGroupMember
-        ) {
+        return Err(err(DreggError::InvalidAccountData));
+    }
+    let mut off = TOKEN_2022_ACCOUNT_TYPE_OFFSET + 1;
+    while off < data.len() {
+        if off + 2 > data.len() {
             return Err(err(DreggError::InvalidAccountData));
         }
+        let ext_type = u16::from_le_bytes(data[off..off + 2].try_into().unwrap());
+        if ext_type == 0 {
+            // Uninitialized trailing TLV padding; remaining bytes must all be zero.
+            if data[off..].iter().any(|&b| b != 0) {
+                return Err(err(DreggError::InvalidAccountData));
+            }
+            break;
+        }
+        if off + 4 > data.len() {
+            return Err(err(DreggError::InvalidAccountData));
+        }
+        let ext_len = u16::from_le_bytes(data[off + 2..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off.checked_add(ext_len).is_none_or(|end| end > data.len()) {
+            return Err(err(DreggError::InvalidAccountData));
+        }
+        // Only metadata/group extensions are permitted (Token-2022 ExtensionType discriminants 18..=23).
+        if !matches!(ext_type, 18..=23) {
+            return Err(err(DreggError::InvalidAccountData));
+        }
+        off += ext_len;
     }
     Ok(())
 }
@@ -301,6 +329,14 @@ mod tests {
 
     #[test]
     fn transfer_mints_require_matching_decimals_and_custody_safe_extensions() {
+        use spl_token_2022_interface::extension::ExtensionType;
+        // Verify exact discriminant alignment with spl-token-2022-interface metadata allowlist.
+        assert_eq!(u16::from(ExtensionType::MetadataPointer), 18);
+        assert_eq!(u16::from(ExtensionType::TokenMetadata), 19);
+        assert_eq!(u16::from(ExtensionType::GroupPointer), 20);
+        assert_eq!(u16::from(ExtensionType::TokenGroup), 21);
+        assert_eq!(u16::from(ExtensionType::GroupMemberPointer), 22);
+        assert_eq!(u16::from(ExtensionType::TokenGroupMember), 23);
         // Mint::LEN == 82; multisig padding precedes the account-type byte at 165.
         let mut data = alloc::vec![0u8; 82];
         data[44] = 6;

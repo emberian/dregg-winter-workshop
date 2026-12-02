@@ -86,6 +86,20 @@ fn setup_localnet_pool() -> LocalnetHarness {
             &so_path.with_file_name("dreggference_col_dispute.so"),
         )
         .unwrap();
+    let batch_verifier = Address::new_unique();
+    chain
+        .load_program_from_file(
+            batch_verifier,
+            &so_path.with_file_name("dreggference_batch_sumcheck.so"),
+        )
+        .unwrap();
+    let darkfba = Address::new_unique();
+    chain
+        .load_program_from_file(
+            darkfba,
+            &so_path.with_file_name("dreggference_darkfba.so"),
+        )
+        .unwrap();
     let authority = Keypair::new();
     let program_data = dreggference_sdk::program_data_address(&program_id);
     let mut deployment = chain.svm.get_account(&program_data).unwrap();
@@ -141,6 +155,8 @@ fn setup_localnet_pool() -> LocalnetHarness {
         &authority.pubkey(),
         &InitConfigArgs {
             col_dispute_program_id: court.to_bytes(),
+            batch_sumcheck_program_id: batch_verifier.to_bytes(),
+            darkfba_program_id: darkfba.to_bytes(),
             dregg_mint: DREGG_MINT,
             builder_treasury: *treasury.pubkey().as_array(),
             gpu_bps: DEFAULT_GPU_BPS,
@@ -707,186 +723,7 @@ fn localnet_e2e_eager_pq_vfhe_ring71_outer_lab_r1() {
 
 #[test]
 fn localnet_e2e_streams_50kib_ring71_r2_proof_buffer_and_reclaims_rent() {
-    let mut h = setup_localnet_pool();
-    let user = Keypair::new();
-    let worker_kp = Keypair::new();
-    h.chain
-        .request_airdrop(&user.pubkey(), 20_000_000_000)
-        .unwrap();
-    h.chain
-        .request_airdrop(&worker_kp.pubkey(), 50_000_000_000)
-        .unwrap();
-
-    h.chain
-        .send_and_confirm(
-            &[ix_register_model(
-                &h.program_id,
-                &h.authority.pubkey(),
-                &RegisterModelArgs {
-                    model_id: 3,
-                    ptq1_merkle_root: [0x56; 32],
-                    dim_m: 128,
-                    dim_k: 256,
-                    dim_n: 256,
-                    dim_r: 128,
-                    block_admissible_flag: 1,
-                    creator_royalty_pubkey: [0; 32],
-                    royalty_bps: 0,
-                },
-            )],
-            &h.authority,
-            &[&h.authority],
-        )
-        .unwrap();
-
-    let user_usdc = h
-        .chain
-        .create_token_account(
-            token_program_address(),
-            h.usdc_mint,
-            user.pubkey(),
-            5_000_000,
-        )
-        .unwrap();
-    let sub = {
-        let mut uc = UserClient::new(&mut h.chain, h.program_id);
-        uc.submit_encrypted_prompt(
-            &user,
-            3,
-            JobMode::EagerPqVfhe,
-            PaymentSource::Token {
-                user_token_account: user_usdc,
-                mint: h.usdc_mint,
-                token_program: token_program_address(),
-                amount: 0,
-                decimals: USDC_DECIMALS,
-            },
-            b"stream 50 KiB Ring71+OuterLab r2 proof buffer test",
-        )
-        .unwrap()
-    };
-
-    // Stream the full 50,492 B 2-round Ring71+OuterLab fixture in <= 960 B chunks into SBF ProofBuffer!
-    let upload_ixs = dreggference_sdk::build_proof_upload_ixs(
-        &h.program_id,
-        &worker_kp.pubkey(),
-        sub.job_id,
-        dreggference_wire::protocol::ProofKind::Ring71OuterLab,
-        FIXTURE_OLAB_R2,
-    );
-    let mut upload_cu = 0u64;
-    for ix in &upload_ixs {
-        let tx = h
-            .chain
-            .send_and_confirm(&[ix.clone()], &worker_kp, &[&worker_kp])
-            .unwrap();
-        upload_cu += tx.compute_units;
-    }
-
-    // Read the reassembled 50,492 B proof directly back out of the Solana SBF ProofBuffer PDA
-    // and verify byte-exact persistence before handing it to the zero-copy verifier.
-    let (buf_pda, _) =
-        dreggference_sdk::proof_buffer_pda(&h.program_id, sub.job_id, &worker_kp.pubkey());
-    let raw_acc = h.chain.get_account_data(&buf_pda).unwrap().unwrap();
-    let hdr = dreggference_wire::protocol::ProofBufferHeader::unpack(&raw_acc).unwrap();
-    assert_eq!(hdr.written_len as usize, FIXTURE_OLAB_R2.len());
-    let payload = &raw_acc[dreggference_wire::protocol::ProofBufferHeader::HEADER_LEN
-        ..dreggference_wire::protocol::ProofBufferHeader::HEADER_LEN + hdr.total_len as usize];
-    assert_eq!(payload, FIXTURE_OLAB_R2);
-
-    // Feed the exact bytes read from the job PDA to the standalone SBF verifier.
-    use dreggference_batch_sumcheck::{client as batch, zero_copy_olab as zc};
-    let verifier = Address::new_unique();
-    h.chain
-        .load_program_from_file(
-            verifier,
-            &sbf_so_path().with_file_name("dreggference_batch_sumcheck.so"),
-        )
-        .unwrap();
-    let payer = worker_kp.pubkey();
-    let buffer = Keypair::new();
-    let state = Keypair::new();
-    for (account, bytes) in [
-        (&buffer, batch::buffer_account_size(payload.len())),
-        (&state, zc::required_state_size_for_proof(payload).unwrap()),
-    ] {
-        let rent = h.chain.svm.minimum_balance_for_rent_exemption(bytes);
-        let ix = batch::ix_create_session_account(
-            &payer,
-            &account.pubkey(),
-            rent,
-            bytes as u64,
-            &verifier,
-        );
-        h.chain
-            .send_and_confirm(&[ix], &worker_kp, &[&worker_kp, account])
-            .unwrap();
-    }
-    for (i, ix) in batch::build_upload_ixs(&verifier, &buffer.pubkey(), &payer, payload)
-        .into_iter()
-        .enumerate()
-    {
-        let mut keys = vec![&worker_kp];
-        if i == 0 {
-            keys.push(&buffer);
-        }
-        h.chain.send_and_confirm(&[ix], &worker_kp, &keys).unwrap();
-    }
-    let budget = batch::ix_set_compute_unit_limit(1_000_000);
-    let init = batch::ix_init_olab_standalone(&verifier, &state.pubkey(), &buffer.pubkey(), &payer);
-    h.chain
-        .send_and_confirm(&[budget.clone(), init], &worker_kp, &[&worker_kp, &state])
-        .unwrap();
-    for _ in 0..2500 {
-        let bytes = h.chain.get_account_data(&state.pubkey()).unwrap().unwrap();
-        if bytes[zc::OFF_VERIFIED] == 1 {
-            break;
-        }
-        let work = match bytes[zc::OFF_PHASE] {
-            zc::PHASE_INIT_LANE | zc::PHASE_FINAL_UNPACK => 2,
-            zc::PHASE_JL_COMBINE => 3,
-            _ => 1,
-        };
-        let step = batch::ix_step_olab(&verifier, &state.pubkey(), &buffer.pubkey(), work);
-        h.chain
-            .send_and_confirm(&[budget.clone(), step], &worker_kp, &[&worker_kp])
-            .unwrap();
-    }
-    let verified = h.chain.get_account_data(&state.pubkey()).unwrap().unwrap();
-    assert_eq!(verified[zc::OFF_VERIFIED], 1);
-    assert_eq!(verified[zc::OFF_PHASE], zc::PHASE_VERIFIED);
-    for account in [state, buffer] {
-        let close = batch::ix_close_account(&verifier, &account.pubkey(), &payer, &payer);
-        h.chain
-            .send_and_confirm(&[close], &worker_kp, &[&worker_kp])
-            .unwrap();
-    }
-
-    // Reclaim 100% of the ~50 KiB ProofBuffer rent lamports cleanly via CloseProofBuffer!
-    let bal_before = h.chain.get_lamports(&worker_kp.pubkey()).unwrap();
-    let close_tx = h
-        .chain
-        .send_and_confirm(
-            &[dreggference_sdk::ix_close_proof_buffer(
-                &h.program_id,
-                &worker_kp.pubkey(),
-                sub.job_id,
-                false,
-            )],
-            &worker_kp,
-            &[&worker_kp],
-        )
-        .unwrap();
-    let bal_after = h.chain.get_lamports(&worker_kp.pubkey()).unwrap();
-    assert!(bal_after > bal_before);
-    println!(
-        "[E2E-VFHE-R2-BUFFER] proof_bytes={} upload_txs={} upload_cu={} close_cu={} rent_reclaimed={}",
-        FIXTURE_OLAB_R2.len(),
-        upload_ixs.len(),
-        upload_cu,
-        close_tx.compute_units,
-        bal_after - bal_before
-    );
+    run_eager_pq_vfhe_fixture("R2-n0=900", FIXTURE_OLAB_R2, 2);
 }
 
 #[test]
@@ -1666,7 +1503,7 @@ fn localnet_e2e_ptq1_matrix_worker_emits_real_ptj1_sbf_witness() {
 
 #[test]
 fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
-    use dreggference_node::inference::MaskedRows;
+    use dreggference_node::inference::{CustodianProbeVerifier, ThinClientHint, PTJ1_K};
     let mut h = setup_localnet_pool();
     let owner = Keypair::new();
     let miner = Keypair::new();
@@ -1698,11 +1535,24 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
         .unwrap()
         .with_weight_tiles(bonsai_column::packed_weights())
         .unwrap();
-    let raw =
-        &include_bytes!("../../dreggference-col-dispute/tests/fixtures/bonsai_rows.i40")[..51200];
-    let rows = MaskedRows::new(raw).unwrap();
-    assert_ne!(rows.public, raw);
-    assert_ne!(MaskedRows::new(raw).unwrap().input_root, rows.input_root);
+
+    // Offline setup ONCE per model:
+    // - Owner gets a compact reusable ThinClientHint (U = S*W, d=64, 0 B model weights online!)
+    // - Each custodian gets its own 0-weight Freivalds CustodianProbeVerifier (TAU=17, 0 B weights online!)
+    let mut hint = ThinClientHint::precompute(&model, 64).unwrap();
+    let probes: Vec<CustodianProbeVerifier> = (0..3)
+        .map(|_| CustodianProbeVerifier::precompute(&model).unwrap())
+        .collect();
+
+    // Private owner signed-int8 activation matrix (2 x 5120).
+    let x_i8: Vec<i8> = (0..(2 * PTJ1_K))
+        .map(|i| ((i.wrapping_mul(37) % 127) as i8).wrapping_sub(63))
+        .collect();
+    let raw_bytes: Vec<u8> = x_i8.iter().map(|&v| v as u8).collect();
+    let (rows, handle) = hint.mask_int8_rows(&x_i8, 2).unwrap();
+    let (rows2, _) = hint.mask_int8_rows(&x_i8, 2).unwrap();
+    assert_ne!(rows.input_root, rows2.input_root);
+
     let public = tempfile::tempdir().unwrap();
     let mut submitted = UserClient::new(&mut h.chain, h.program_id)
         .submit_masked_matrix(
@@ -1722,9 +1572,10 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
         &h.peer_bus,
         &owner,
         &mut submitted,
-        raw,
+        &raw_bytes,
         &[miner.pubkey().to_bytes()],
     );
+    // Worker runs the ONLY full 2 x 5120 x 128 PTQ1_0 matmul across the entire system!
     let mut worker = WorkerNode::new(
         miner,
         h.program_id,
@@ -1746,11 +1597,15 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
             Duration::from_secs(5),
         )
         .unwrap();
-    // Each member independently needs the masked input, registered weights and complete output.
+
+    // Without probe verifiers, custodians refuse to sign.
     assert!(poll_members(&mut h.chain, &mut h.custodians, 1).is_empty());
-    for member in &mut h.custodians {
-        member.matrix_verifier = Some((model.clone(), public.path().to_owned()));
+    // Install 0-weight Freivalds probes on each custodian (0 full matmuls on custodians!).
+    for (member, probe) in h.custodians.iter_mut().zip(probes) {
+        member.matrix_verifier = Some((probe, public.path().to_owned()));
     }
+
+    // Tampering 1 byte of the worker's public output causes custodian probes to reject!
     let result = h
         .peer_bus
         .load_worker_result(submitted.job_id)
@@ -1773,8 +1628,17 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
             s.value,
             dreggference_node::custodian::PublicShare::ResponseVote { .. }
         )));
+
+    // Restore honest output and refresh custodian probes (the tampered check failed closed!).
     std::fs::write(&path, original).unwrap();
+    for member in &mut h.custodians {
+        member.matrix_verifier = Some((
+            CustodianProbeVerifier::precompute(&model).unwrap(),
+            public.path().to_owned(),
+        ));
+    }
     assert_eq!(poll_members(&mut h.chain, &mut h.custodians, 5).len(), 1);
+
     let job = h
         .chain
         .fetch_job(&h.program_id, submitted.job_id)
@@ -1787,27 +1651,24 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
         .chunks_exact(8)
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
         .collect();
-    let recovered = rows
-        .recover(&model, bonsai_column::ROOT, root, &vals)
-        .unwrap();
-    let reference = model
-        .execute_ptj1(
-            &InferenceRequest {
-                job_id: submitted.job_id,
-                model_id: 77,
-                mode: JobMode::Optimistic,
-                prompt: raw.to_vec(),
-                model_ptq1_root: bonsai_column::ROOT,
-            },
-            0,
-            0,
-        )
-        .unwrap();
-    assert_eq!(recovered, reference.masked_output);
-    assert_ne!(vals, recovered);
+
+    // Owner unmasks in O(M * d * N) with 0 B model weights!
+    let recovered = hint.unmask(&handle, root, &vals).unwrap();
+    let w_int = model.decode_int_weights().unwrap();
+    let mut expected = vec![0i64; 2 * 128];
+    for r in 0..2 {
+        for c in 0..128 {
+            let mut acc = 0i64;
+            for k in 0..PTJ1_K {
+                acc += i64::from(x_i8[r * PTJ1_K + k]) * i64::from(w_int[k * 128 + c]);
+            }
+            expected[r * 128 + c] = acc;
+        }
+    }
+    assert_eq!(recovered, expected);
+
+    // Tampered output cell is rejected by owner's root check!
     vals[0] ^= 1;
-    assert!(rows
-        .recover(&model, bonsai_column::ROOT, root, &vals)
-        .is_err());
+    assert!(hint.unmask(&handle, root, &vals).is_err());
     session.shutdown().unwrap();
 }

@@ -4,9 +4,10 @@
 
 use dreggference_wire::erasure::ErasureReceipt;
 use dreggference_wire::protocol::{
-    build_ed25519_batch3_ix_data, ix, seeds, BondOperatorArgs, InitConfigArgs, PostResponseArgs,
-    ProofKind, RegisterModelArgs, SubmitPromptArgs, DREGG_MINT, ED25519_PROGRAM_ID,
-    INSTRUCTIONS_SYSVAR_ID, MAX_PROOF_CHUNK, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
+    build_ed25519_batch3_ix_data, ix, seeds, BondOperatorArgs, FreezeBondedFbaArgs,
+    InitConfigArgs, PostResponseArgs, ProofKind, RegisterModelArgs, SubmitPromptArgs, DREGG_MINT,
+    ED25519_PROGRAM_ID, INSTRUCTIONS_SYSVAR_ID, MAX_PROOF_CHUNK, SLOT_HASHES_ID,
+    TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
 };
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -68,15 +69,8 @@ pub fn proof_buffer_pda(program_id: &Address, job_id: u64, uploader: &Address) -
     )
 }
 
-pub fn verify_state_pda(program_id: &Address, job_id: u64, uploader: &Address) -> (Address, u8) {
-    Address::find_program_address(
-        &[
-            seeds::VERIFY_STATE,
-            &job_id.to_le_bytes(),
-            uploader.as_ref(),
-        ],
-        program_id,
-    )
+pub fn fba_batch_pda(program_id: &Address, fba_batch: &Address) -> (Address, u8) {
+    Address::find_program_address(&[seeds::FBA_BATCH, fba_batch.as_ref()], program_id)
 }
 
 /// Standard compute budget instructions for heavy SBF verification transactions
@@ -112,6 +106,11 @@ pub fn ix_init_config(
             AccountMeta::new_readonly(system_program::ID, false),
             AccountMeta::new_readonly(program_data_address(program_id), false),
             AccountMeta::new_readonly(Address::new_from_array(args.col_dispute_program_id), false),
+            AccountMeta::new_readonly(
+                Address::new_from_array(args.batch_sumcheck_program_id),
+                false,
+            ),
+            AccountMeta::new_readonly(Address::new_from_array(args.darkfba_program_id), false),
         ],
         data: args.encode(),
     }
@@ -585,51 +584,102 @@ pub fn build_proof_upload_ixs(
     ixs
 }
 
-pub fn ix_verify_ring71_step(
+pub fn ix_verify_zclb_diagnostic(
     program_id: &Address,
-    uploader: &Address,
     job_id: u64,
-    work_budget: u8,
+    zclb_state: &Address,
 ) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
     let (job, _) = job_pda(program_id, job_id);
-    let (buf, _) = proof_buffer_pda(program_id, job_id, uploader);
-    let (st, _) = verify_state_pda(program_id, job_id, uploader);
-    let mut data = Vec::with_capacity(10);
-    data.push(ix::VERIFY_RING71_STEP);
+    let mut data = Vec::with_capacity(9);
+    data.push(ix::VERIFY_ZCLB_DIAGNOSTIC);
     data.extend_from_slice(&job_id.to_le_bytes());
-    data.push(work_budget);
     Instruction {
         program_id: *program_id,
         accounts: vec![
-            AccountMeta::new(*uploader, true),
+            AccountMeta::new_readonly(cfg, false),
             AccountMeta::new(job, false),
-            AccountMeta::new(buf, false),
-            AccountMeta::new(st, false),
-            AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(*zclb_state, false),
         ],
         data,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ix_settle_from_batch_sumcheck_sol(
+    program_id: &Address,
+    model_id: u64,
+    job_id: u64,
+    gpu_worker: &Address,
+    committee: &[Address; 3],
+    builder_treasury: &Address,
+    creator_royalty: &Address,
+    bpsc_state: &Address,
+    zclb_state: &Address,
+) -> Instruction {
+    let mut ixn = ix_settle_job_sol(
+        program_id,
+        model_id,
+        job_id,
+        gpu_worker,
+        committee,
+        builder_treasury,
+        creator_royalty,
+    );
+    ixn.data[0] = ix::SETTLE_FROM_BATCH_SUMCHECK;
+    ixn.accounts.push(AccountMeta::new_readonly(*bpsc_state, false));
+    ixn.accounts.push(AccountMeta::new_readonly(*zclb_state, false));
+    ixn
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ix_settle_from_batch_sumcheck_token(
+    program_id: &Address,
+    model_id: u64,
+    job_id: u64,
+    gpu_payout_ta: &Address,
+    custodian_payout_tas: &[Address; 3],
+    treasury_payout_ta: &Address,
+    creator_payout_ta: &Address,
+    committee: &[Address; 3],
+    payment_mint: &Address,
+    token_program: &Address,
+    bpsc_state: &Address,
+    zclb_state: &Address,
+) -> Instruction {
+    let mut ixn = ix_settle_job_token(
+        program_id,
+        model_id,
+        job_id,
+        gpu_payout_ta,
+        custodian_payout_tas,
+        treasury_payout_ta,
+        creator_payout_ta,
+        committee,
+        payment_mint,
+        token_program,
+    );
+    ixn.data[0] = ix::SETTLE_FROM_BATCH_SUMCHECK;
+    ixn.accounts.push(AccountMeta::new_readonly(*bpsc_state, false));
+    ixn.accounts.push(AccountMeta::new_readonly(*zclb_state, false));
+    ixn
 }
 
 pub fn ix_close_proof_buffer(
     program_id: &Address,
     uploader: &Address,
     job_id: u64,
-    _include_verify_state: bool,
 ) -> Instruction {
     let (buf, _) = proof_buffer_pda(program_id, job_id, uploader);
-    let (st, _) = verify_state_pda(program_id, job_id, uploader);
-    let accounts = vec![
-        AccountMeta::new(*uploader, true),
-        AccountMeta::new(buf, false),
-        AccountMeta::new(st, false),
-    ];
     let mut data = Vec::with_capacity(9);
     data.push(ix::CLOSE_PROOF_BUFFER);
     data.extend_from_slice(&job_id.to_le_bytes());
     Instruction {
         program_id: *program_id,
-        accounts,
+        accounts: vec![
+            AccountMeta::new(*uploader, true),
+            AccountMeta::new(buf, false),
+        ],
         data,
     }
 }
@@ -939,4 +989,130 @@ pub fn ix_close_job(
     let mut ixn = ix_refund_slashed_job(program, user, job_id, token);
     ixn.data = vec![ix::CLOSE_JOB];
     ixn
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ix_freeze_bonded_fba_batch(
+    program_id: &Address,
+    creator: &Address,
+    fba_batch: &Address,
+    darkfba_program: &Address,
+    committee: &[[u8; 32]; 3],
+    args: &FreezeBondedFbaArgs,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (reg, _) = registry_pda(program_id);
+    let (rec, _) = fba_batch_pda(program_id, fba_batch);
+    let mut accounts = vec![
+        AccountMeta::new(*creator, true),
+        AccountMeta::new_readonly(cfg, false),
+        AccountMeta::new_readonly(reg, false),
+        AccountMeta::new(*fba_batch, true),
+        AccountMeta::new(rec, false),
+        AccountMeta::new_readonly(*darkfba_program, false),
+    ];
+    accounts.extend(committee_bonds(program_id, committee));
+    accounts.push(AccountMeta::new_readonly(
+        Address::new_from_array(SLOT_HASHES_ID),
+        false,
+    ));
+    accounts.push(AccountMeta::new_readonly(system_program::ID, false));
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data: args.encode(),
+    }
+}
+
+pub fn ix_settle_bonded_fba_batch(
+    program_id: &Address,
+    fba_batch: &Address,
+    committee: &[[u8; 32]; 3],
+    builder_treasury: &Address,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (rec, _) = fba_batch_pda(program_id, fba_batch);
+    let mut accounts = vec![
+        AccountMeta::new_readonly(cfg, false),
+        AccountMeta::new(rec, false),
+        AccountMeta::new_readonly(*fba_batch, false),
+    ];
+    accounts.extend(committee_bonds(program_id, committee));
+    for pk in committee {
+        accounts.push(AccountMeta::new(Address::new_from_array(*pk), false));
+    }
+    accounts.push(AccountMeta::new(*builder_treasury, false));
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data: vec![ix::SETTLE_BONDED_FBA_BATCH],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ix_slash_bonded_fba_timeout(
+    program_id: &Address,
+    challenger: &Address,
+    fba_batch: &Address,
+    creator: &Address,
+    committee: &[[u8; 32]; 3],
+    challenger_dregg_ata: &Address,
+    treasury_dregg_ata: &Address,
+    dregg_mint: &Address,
+) -> Instruction {
+    let (cfg, _) = config_pda(program_id);
+    let (reg, _) = registry_pda(program_id);
+    let (rec, _) = fba_batch_pda(program_id, fba_batch);
+    let mut accounts = vec![
+        AccountMeta::new_readonly(*challenger, true),
+        AccountMeta::new(cfg, false),
+        AccountMeta::new(reg, false),
+        AccountMeta::new(rec, false),
+        AccountMeta::new_readonly(*fba_batch, false),
+        AccountMeta::new(*creator, false),
+    ];
+    for pk in committee {
+        let m = Address::new_from_array(*pk);
+        accounts.push(AccountMeta::new(operator_bond_pda(program_id, &m).0, false));
+        accounts.push(AccountMeta::new(
+            operator_vault_pda(program_id, &m).0,
+            false,
+        ));
+    }
+    accounts.extend([
+        AccountMeta::new(*challenger_dregg_ata, false),
+        AccountMeta::new(*treasury_dregg_ata, false),
+        AccountMeta::new_readonly(*dregg_mint, false),
+        AccountMeta::new_readonly(token_2022_program_address(), false),
+    ]);
+    Instruction {
+        program_id: *program_id,
+        accounts,
+        data: vec![ix::SLASH_BONDED_FBA_TIMEOUT],
+    }
+}
+
+/// Build `dreggference-darkfba` opcode 5: single-packet Farkas settlement gated on an active
+/// `$DREGG`-bonded operator verified directly against `dreggference-program`'s OperatorRegistry.
+pub fn ix_darkfba_settle_single_pkt_bonded(
+    darkfba_program: &Address,
+    dreggference_program: &Address,
+    fba_batch: &Address,
+    operator: &Address,
+    single_pkt_payload_without_opcode: &[u8],
+) -> Instruction {
+    let mut data = Vec::with_capacity(1 + single_pkt_payload_without_opcode.len());
+    data.push(5);
+    data.extend_from_slice(single_pkt_payload_without_opcode);
+    Instruction {
+        program_id: *darkfba_program,
+        accounts: vec![
+            AccountMeta::new(*fba_batch, false),
+            AccountMeta::new_readonly(*operator, true),
+            AccountMeta::new_readonly(operator_bond_pda(dreggference_program, operator).0, false),
+            AccountMeta::new_readonly(registry_pda(dreggference_program).0, false),
+            AccountMeta::new_readonly(*dreggference_program, false),
+        ],
+        data,
+    }
 }

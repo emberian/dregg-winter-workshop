@@ -5,29 +5,39 @@
 
 use std::path::PathBuf;
 
+use dreggference_batch_sumcheck::{
+    client as batch,
+    prover::{prove_batch_sumcheck_dense, DenseBatchMatmul, StaticWeightCommitment},
+    sumcheck::BPSC_STATE_LEN,
+    zero_copy_olab as zc,
+};
 use dreggference_sdk::{
     build_erasure_receipt_upload_ixs, build_proof_upload_ixs, compute_budget_ixs,
-    dregg_mint_address, instructions_sysvar_address, ix_advance_operator_epoch,
-    ix_append_proof_chunk, ix_bond_operator, ix_challenge_erasure, ix_close_proof_buffer,
-    ix_dispute_winning_tile, ix_init_config, ix_post_response, ix_register_model,
-    ix_request_unbond, ix_settle_job_sol, ix_settle_job_token, ix_slash_erasure_timeout,
-    ix_submit_erasure_receipt, ix_submit_prompt_sol, ix_submit_prompt_token, ix_verify_ring71_step,
-    ix_withdraw_unbond, job_pda, operator_bond_pda, operator_vault_pda, proof_buffer_pda,
-    token_2022_program_address, token_program_address, verify_state_pda,
+    dregg_mint_address, fba_batch_pda, instructions_sysvar_address, ix_advance_operator_epoch,
+    ix_bond_operator, ix_challenge_erasure, ix_close_proof_buffer,
+    ix_darkfba_settle_single_pkt_bonded, ix_dispute_winning_tile, ix_freeze_bonded_fba_batch,
+    ix_init_config, ix_post_response, ix_register_model, ix_request_unbond,
+    ix_settle_bonded_fba_batch, ix_settle_from_batch_sumcheck_token, ix_settle_job_sol,
+    ix_settle_job_token, ix_slash_bonded_fba_timeout, ix_slash_erasure_timeout,
+    ix_submit_erasure_receipt, ix_submit_prompt_sol, ix_submit_prompt_token,
+    ix_verify_zclb_diagnostic, ix_withdraw_unbond, job_pda, operator_bond_pda,
+    operator_vault_pda, registry_pda, token_2022_program_address,
+    token_program_address,
 };
 use dreggference_wire::erasure::{
     erasure_transcript_tag, settled_commits_root, ErasureReceipt, ERASURE_RECEIPT_BYTES,
 };
 use dreggference_wire::fp::{Ext5, Fp};
-use dreggference_wire::outer_lab::outer_lab_statement_digest;
+use dreggference_wire::outer_lab::{outer_lab_statement_digest, FBA_STATE_SIZE};
 use dreggference_wire::pouw::{
     DigestMode, Dims, Header, Ptq1WeightOpening, TileDisputeBundle, TileOpeningKind,
 };
 use dreggference_wire::protocol::{
-    compute_reputation_weight, ix as raw_ix, InitConfigArgs, JobMode, JobStatus, OperatorBond,
-    PostResponseArgs, PromptJob, ProofBufferHeader, ProofKind, RegisterModelArgs, SubmitPromptArgs,
-    VerifyStateHeader, DEFAULT_CUSTODIAN_BPS, DEFAULT_GPU_BPS, DEFAULT_SLASH_BPS,
-    DEFAULT_TREASURY_BPS, DREGG_MINT,
+    compute_fba_fee_split, compute_reputation_weight, select_committee,
+    FbaBatchRecord, FbaBatchStatus, FreezeBondedFbaArgs, InitConfigArgs, JobMode, JobStatus,
+    OperatorBond, OperatorRegistry, PostResponseArgs, PromptJob, ProofKind,
+    RegisterModelArgs, SubmitPromptArgs, DEFAULT_CUSTODIAN_BPS, DEFAULT_GPU_BPS, DEFAULT_SLASH_BPS,
+    DEFAULT_TREASURY_BPS, DREGG_MINT, SLOT_HASHES_ID,
 };
 use ed25519_dalek::SigningKey;
 use litesvm::LiteSVM;
@@ -60,7 +70,10 @@ struct TestEnv {
     svm: LiteSVM,
     program_id: Address,
     court_id: Address,
+    batch_sumcheck_id: Address,
+    darkfba_id: Address,
     authority: Keypair,
+    treasury_pk: Address,
     dregg_mint: Address,
     usdc_mint: Address,
     treasury_dregg_ta: Address,
@@ -247,6 +260,18 @@ fn setup_env() -> TestEnv {
         sbf_so_path().with_file_name("dreggference_col_dispute.so"),
     )
     .unwrap();
+    let batch_sumcheck_id = Address::new_unique();
+    svm.add_program_from_file(
+        batch_sumcheck_id,
+        sbf_so_path().with_file_name("dreggference_batch_sumcheck.so"),
+    )
+    .unwrap();
+    let darkfba_id = Address::new_unique();
+    svm.add_program_from_file(
+        darkfba_id,
+        sbf_so_path().with_file_name("dreggference_darkfba.so"),
+    )
+    .unwrap();
     let authority = Keypair::new();
     let metadata = dreggference_sdk::program_data_address(&program_id);
     let mut deployed = svm.get_account(&metadata).unwrap();
@@ -295,6 +320,8 @@ fn setup_env() -> TestEnv {
         &authority.pubkey(),
         &InitConfigArgs {
             col_dispute_program_id: *court_id.as_array(),
+            batch_sumcheck_program_id: *batch_sumcheck_id.as_array(),
+            darkfba_program_id: *darkfba_id.as_array(),
             dregg_mint: DREGG_MINT,
             builder_treasury: *treasury.pubkey().as_array(),
             gpu_bps: DEFAULT_GPU_BPS,
@@ -355,7 +382,10 @@ fn setup_env() -> TestEnv {
         svm,
         program_id,
         court_id,
+        batch_sumcheck_id,
+        darkfba_id,
         authority,
+        treasury_pk: treasury.pubkey(),
         dregg_mint,
         usdc_mint,
         treasury_dregg_ta,
@@ -913,98 +943,95 @@ fn e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf() {
         &[&user],
     );
 
-    // Upload the REAL 7,776 B Ring71 + OuterLab proof fixture in <= 960 B chunks!
+    // Verify via the unified zero-copy `dreggference-batch-sumcheck` (`ZCLB`, `0 B` heap!)
+    // and bind the verified `ZCLB` account to `PromptJob` via `VERIFY_ZCLB_DIAGNOSTIC`.
     let uploader = &user;
-    let upload_ixs = build_proof_upload_ixs(
-        &env.program_id,
+    let proof_kp = Keypair::new();
+    let state_kp = Keypair::new();
+    let proof_space = batch::buffer_account_size(FIXTURE_OLAB_R1.len());
+    let state_space = zc::required_state_size_for_proof(FIXTURE_OLAB_R1).unwrap();
+    let proof_rent = env.svm.minimum_balance_for_rent_exemption(proof_space);
+    let state_rent = env.svm.minimum_balance_for_rent_exemption(state_space);
+    for (kp, rent, space) in [
+        (&proof_kp, proof_rent, proof_space),
+        (&state_kp, state_rent, state_space),
+    ] {
+        let ix = batch::ix_create_session_account(
+            &uploader.pubkey(),
+            &kp.pubkey(),
+            rent,
+            space as u64,
+            &env.batch_sumcheck_id,
+        );
+        send_tx(&mut env.svm, &[ix], uploader, &[uploader, kp]);
+    }
+    let up_ixs = batch::build_upload_ixs(
+        &env.batch_sumcheck_id,
+        &proof_kp.pubkey(),
         &uploader.pubkey(),
-        0,
-        ProofKind::Ring71OuterLab,
         FIXTURE_OLAB_R1,
     );
-    let mut upload_cus = Vec::new();
-    for (idx, ix) in upload_ixs.iter().enumerate() {
-        let cu = send_tx(
-            &mut env.svm,
-            std::slice::from_ref(ix),
-            uploader,
-            &[uploader],
-        );
-        upload_cus.push(cu);
-        if idx == 0 {
-            println!(
-                "[CU] init_proof_buffer ({} B total): {cu}",
-                FIXTURE_OLAB_R1.len()
-            );
-        } else if idx == 1 {
-            println!("[CU] append_proof_chunk (960 B): {cu}");
-        }
-    }
-    println!(
-        "[CU] proof upload total: {} txs, {} total CU",
-        upload_cus.len(),
-        upload_cus.iter().sum::<u64>()
-    );
-
-    // Step `verify_ring71_step` inside real Agave SBF until `job.vfhe_verified == 1`!
-    let mut step_cus = Vec::new();
-    let work_budget = 2u8;
-    let mut phase = "InitLane";
-    for step_idx in 0..64 {
-        let mut ixs = compute_budget_ixs(1_400_000, 262_144).to_vec();
-        ixs.push(ix_verify_ring71_step(
-            &env.program_id,
-            &uploader.pubkey(),
-            0,
-            work_budget,
-        ));
-        let cu = send_tx(&mut env.svm, &ixs, uploader, &[uploader]);
-        step_cus.push(cu);
-        println!("[CU] verify_ring71_step #{step_idx} (budget={work_budget}): {cu} phase={phase}");
-        assert!(
-            cu <= 1_400_000,
-            "verify_ring71_step #{step_idx} exceeded 1.4M CU: {cu}"
-        );
-        let st_acc = env
-            .svm
-            .get_account(&verify_state_pda(&env.program_id, 0, &uploader.pubkey()).0)
-            .unwrap();
-        let hdr = VerifyStateHeader::unpack(&st_acc.data).unwrap();
-        use dreggference_wire::outer_lab::{OuterLabVerifyState, VerifyPhase};
-        let state = OuterLabVerifyState::from_bytes(&st_acc.data[VerifyStateHeader::HEADER_LEN..VerifyStateHeader::HEADER_LEN + hdr.state_len as usize]).unwrap();
-        phase = match &state.phase {
-            VerifyPhase::InitLane(_) => "InitLane",
-            VerifyPhase::InitAndJl => "InitAndJl",
-            VerifyPhase::JlBeta(_) => "JlBeta",
-            VerifyPhase::JlCombine(_) => "JlCombine",
-            VerifyPhase::RoundFoldInit => "RoundFoldInit",
-            VerifyPhase::RoundFoldCols(_) => "RoundFoldCols",
-            VerifyPhase::FinalInit => "FinalInit",
-            VerifyPhase::FinalUnpack(_) => "FinalUnpack",
-            VerifyPhase::FinalCols(_) => "FinalCols",
-            VerifyPhase::Verified => "Verified",
+    let mut upload_cu = 0u64;
+    for (i, ix) in up_ixs.iter().enumerate() {
+        let cu = if i == 0 {
+            send_tx(&mut env.svm, std::slice::from_ref(ix), uploader, &[uploader, &proof_kp])
+        } else {
+            send_tx(&mut env.svm, std::slice::from_ref(ix), uploader, &[uploader])
         };
-        if hdr.verified == 1 {
+        upload_cu += cu;
+    }
+    let budget = batch::ix_set_compute_unit_limit(1_000_000);
+    let init_ix = batch::ix_init_olab_standalone(
+        &env.batch_sumcheck_id,
+        &state_kp.pubkey(),
+        &proof_kp.pubkey(),
+        &uploader.pubkey(),
+    );
+    let init_cu = send_tx(
+        &mut env.svm,
+        &[budget.clone(), init_ix],
+        uploader,
+        &[uploader, &state_kp],
+    );
+    // Unverified ZCLB MUST be rejected by VERIFY_ZCLB_DIAGNOSTIC!
+    let consume_ix = ix_verify_zclb_diagnostic(&env.program_id, 0, &state_kp.pubkey());
+    let _ = send_tx_err(&mut env.svm, std::slice::from_ref(&consume_ix), uploader, &[uploader]);
+
+    let mut step_cus = vec![init_cu];
+    for _ in 0..128 {
+        let acc = env.svm.get_account(&state_kp.pubkey()).unwrap();
+        if acc.data[zc::OFF_VERIFIED] == 1 {
             break;
         }
+        let work = match acc.data[zc::OFF_PHASE] {
+            zc::PHASE_INIT_LANE | zc::PHASE_FINAL_UNPACK => 2,
+            zc::PHASE_JL_COMBINE => 3,
+            _ => 1,
+        };
+        let step = batch::ix_step_olab(
+            &env.batch_sumcheck_id,
+            &state_kp.pubkey(),
+            &proof_kp.pubkey(),
+            work,
+        );
+        let cu = send_tx(&mut env.svm, &[budget.clone(), step], uploader, &[uploader]);
+        assert!(cu <= 1_000_000, "ZCLB step exceeded 1.0M CU: {cu}");
+        step_cus.push(cu);
     }
-    assert!(step_cus.len() <= 64);
-    let max_step_cu = *step_cus.iter().max().unwrap();
-    let total_verify_cu: u64 = step_cus.iter().sum();
+    assert_eq!(
+        env.svm.get_account(&state_kp.pubkey()).unwrap().data[zc::OFF_VERIFIED],
+        1
+    );
+    let consume_cu = send_tx(&mut env.svm, &[consume_ix], uploader, &[uploader]);
     println!(
-        "[CU] Ring71 + OuterLab SBF verification COMPLETE: {} steps, max_step={} CU, total={} CU",
+        "[CU] Unified Zero-Copy ZCLB R1 COMPLETE: {} steps, max_step={} CU, upload={} CU, consume_zclb={} CU",
         step_cus.len(),
-        max_step_cu,
-        total_verify_cu
+        step_cus.iter().max().unwrap(),
+        upload_cu,
+        consume_cu
     );
 
-    let job_after = PromptJob::unpack(
-        &env.svm
-            .get_account(&job_pda(&env.program_id, 0).0)
-            .unwrap()
-            .data,
-    )
-    .unwrap();
+    let job_after = read_job(&env, 0);
     assert_eq!(job_after.vfhe_verified, 1);
 
     send_tx(&mut env.svm, &[settle_ix], &user, &[&user]);
@@ -1012,23 +1039,19 @@ fn e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf() {
     assert_eq!(token_balance(&env.svm, &gpu_usdc), 0);
     assert_eq!(token_balance(&env.svm, &env.treasury_usdc_ta), 0);
 
-    // Close ProofBuffer + VerifyState and verify rent reclamation!
+    // Reclaim 100% rent across ZCLB state and proof buffer!
     let bal_before = env.svm.get_account(&uploader.pubkey()).unwrap().lamports;
-    let close_ix = ix_close_proof_buffer(&env.program_id, &uploader.pubkey(), 0, true);
-    let close_cu = send_tx(&mut env.svm, &[close_ix], uploader, &[uploader]);
-    println!("[CU] close_proof_buffer (reclaim buffer + state rent): {close_cu}");
+    for target in [state_kp.pubkey(), proof_kp.pubkey()] {
+        let close_ix = batch::ix_close_account(
+            &env.batch_sumcheck_id,
+            &target,
+            &uploader.pubkey(),
+            &uploader.pubkey(),
+        );
+        send_tx(&mut env.svm, &[close_ix], uploader, &[uploader]);
+    }
     let bal_after = env.svm.get_account(&uploader.pubkey()).unwrap().lamports;
-    assert!(
-        bal_after > bal_before,
-        "expected rent lamports to be reclaimed"
-    );
-    assert_eq!(
-        env.svm
-            .get_account(&proof_buffer_pda(&env.program_id, 0, &uploader.pubkey()).0)
-            .map(|a| a.lamports)
-            .unwrap_or(0),
-        0
-    );
+    assert!(bal_after > bal_before);
 }
 
 #[test]
@@ -1154,7 +1177,7 @@ fn e2e_erasure_receipt_verification_and_timeout_slashing() {
     let rec_cu = send_tx(&mut env.svm, &sub_rec_ixs, m0_kp, &[m0_kp]);
     println!("[CU] submit_erasure_receipt (real 1,072 B 3-of-3 Ed25519 + chained hfhss receipt): {rec_cu}");
     assert!(rec_cu <= 1_400_000);
-    let close_rec_ix = ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0, false);
+    let close_rec_ix = ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0);
     send_tx(&mut env.svm, &[close_rec_ix], m0_kp, &[m0_kp]);
 
     let job0_after = PromptJob::unpack(
@@ -1625,23 +1648,51 @@ fn rejects_flipped_ring71_proof_byte() {
     let last = bad_proof.len() - 10;
     bad_proof[last] ^= 0x01;
 
-    for ix in build_proof_upload_ixs(
-        &env.program_id,
-        &user.pubkey(),
-        0,
-        ProofKind::Ring71OuterLab,
-        &bad_proof,
-    ) {
-        send_tx(&mut env.svm, &[ix], &user, &[&user]);
+    let proof_kp = Keypair::new();
+    let state_kp = Keypair::new();
+    let proof_space = batch::buffer_account_size(bad_proof.len());
+    let state_space = zc::required_state_size_for_proof(&bad_proof).unwrap();
+    for (kp, space) in [(&proof_kp, proof_space), (&state_kp, state_space)] {
+        let rent = env.svm.minimum_balance_for_rent_exemption(space);
+        let ix = batch::ix_create_session_account(
+            &user.pubkey(),
+            &kp.pubkey(),
+            rent,
+            space as u64,
+            &env.batch_sumcheck_id,
+        );
+        send_tx(&mut env.svm, &[ix], &user, &[&user, kp]);
     }
+    for (i, ix) in batch::build_upload_ixs(
+        &env.batch_sumcheck_id,
+        &proof_kp.pubkey(),
+        &user.pubkey(),
+        &bad_proof,
+    )
+    .into_iter()
+    .enumerate()
+    {
+        if i == 0 {
+            send_tx(&mut env.svm, &[ix], &user, &[&user, &proof_kp]);
+        } else {
+            send_tx(&mut env.svm, &[ix], &user, &[&user]);
+        }
+    }
+    let budget = batch::ix_set_compute_unit_limit(1_000_000);
+    let init_ix = batch::ix_init_olab_standalone(
+        &env.batch_sumcheck_id,
+        &state_kp.pubkey(),
+        &proof_kp.pubkey(),
+        &user.pubkey(),
+    );
+    send_tx(&mut env.svm, &[budget.clone(), init_ix], &user, &[&user, &state_kp]);
 
     let mut failed = false;
-    for _ in 0..64 {
+    for _ in 0..128 {
         env.svm.expire_blockhash();
-        let mut ixs = compute_budget_ixs(1_400_000, 262_144).to_vec();
-        ixs.push(ix_verify_ring71_step(&env.program_id, &user.pubkey(), 0, 2));
+        let step = batch::ix_step_olab(&env.batch_sumcheck_id, &state_kp.pubkey(), &proof_kp.pubkey(), 2);
         let bh = env.svm.latest_blockhash();
-        let msg = Message::new_with_blockhash(&ixs, Some(&user.pubkey()), &bh);
+        let msg = Message::new_with_blockhash(&[budget.clone(), step], Some(&user.pubkey()), &bh);
         let tx = Transaction::new(&[&user], msg, bh);
         if env.svm.send_transaction(tx).is_err() {
             failed = true;
@@ -1650,16 +1701,11 @@ fn rejects_flipped_ring71_proof_byte() {
     }
     assert!(
         failed,
-        "SBF verifier MUST reject flipped Ring71 proof byte!"
+        "Zero-copy ZCLB SBF verifier MUST reject flipped Ring71 proof byte!"
     );
-    let job = PromptJob::unpack(
-        &env.svm
-            .get_account(&job_pda(&env.program_id, 0).0)
-            .unwrap()
-            .data,
-    )
-    .unwrap();
-    assert_eq!(job.vfhe_verified, 0);
+    let consume_ix = ix_verify_zclb_diagnostic(&env.program_id, 0, &state_kp.pubkey());
+    let _ = send_tx_err(&mut env.svm, &[consume_ix], &user, &[&user]);
+    assert_eq!(read_job(&env, 0).vfhe_verified, 0);
 }
 
 #[test]
@@ -1772,12 +1818,7 @@ fn rejects_forged_erasure_receipt() {
     let _ = send_tx_err(&mut env.svm, &sub_ixs, m0_kp, &[m0_kp]);
     send_tx(
         &mut env.svm,
-        &[ix_close_proof_buffer(
-            &env.program_id,
-            &m0_kp.pubkey(),
-            0,
-            false,
-        )],
+        &[ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0)],
         m0_kp,
         &[m0_kp],
     );
@@ -1814,12 +1855,7 @@ fn rejects_forged_erasure_receipt() {
     let _ = send_tx_err(&mut env.svm, &[missing_precompile_ix], m0_kp, &[m0_kp]);
     send_tx(
         &mut env.svm,
-        &[ix_close_proof_buffer(
-            &env.program_id,
-            &m0_kp.pubkey(),
-            0,
-            false,
-        )],
+        &[ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0)],
         m0_kp,
         &[m0_kp],
     );
@@ -1834,12 +1870,7 @@ fn rejects_forged_erasure_receipt() {
         let _ = send_tx_err(&mut env.svm, &sub_ixs, m0_kp, &[m0_kp]);
         send_tx(
             &mut env.svm,
-            &[ix_close_proof_buffer(
-                &env.program_id,
-                &m0_kp.pubkey(),
-                0,
-                false,
-            )],
+            &[ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0)],
             m0_kp,
             &[m0_kp],
         );
@@ -2522,6 +2553,18 @@ fn rejects_unbond_slash_evasion() {
             sbf_so_path().with_file_name("dreggference_col_dispute.so"),
         )
         .unwrap();
+        let batch_v = Address::new_unique();
+        svm.add_program_from_file(
+            batch_v,
+            sbf_so_path().with_file_name("dreggference_batch_sumcheck.so"),
+        )
+        .unwrap();
+        let fba_p = Address::new_unique();
+        svm.add_program_from_file(
+            fba_p,
+            sbf_so_path().with_file_name("dreggference_darkfba.so"),
+        )
+        .unwrap();
         let data = dreggference_sdk::program_data_address(&pid);
         let mut deployment = svm.get_account(&data).unwrap();
         deployment.data[12] = 1;
@@ -2529,6 +2572,8 @@ fn rejects_unbond_slash_evasion() {
         svm.set_account(data, deployment).unwrap();
         let valid = InitConfigArgs {
             col_dispute_program_id: court.to_bytes(),
+            batch_sumcheck_program_id: batch_v.to_bytes(),
+            darkfba_program_id: fba_p.to_bytes(),
             dregg_mint: DREGG_MINT,
             builder_treasury: [0x11; 32],
             gpu_bps: DEFAULT_GPU_BPS,
@@ -2799,20 +2844,90 @@ fn rejects_toctou_buffer_mutation_and_cross_job_replay() {
             .to_vec();
         send_tx(&mut env.svm, &instructions, m0_kp, &[m0_kp])
     };
-    for ix in build_proof_upload_ixs(
-        &env.program_id,
+    // Verify the real R1 proof once via zero-copy ZCLB.
+    let proof_kp = Keypair::new();
+    let state_kp = Keypair::new();
+    let proof_space = batch::buffer_account_size(FIXTURE_OLAB_R1.len());
+    let state_space = zc::required_state_size_for_proof(FIXTURE_OLAB_R1).unwrap();
+    for (kp, space) in [(&proof_kp, proof_space), (&state_kp, state_space)] {
+        let rent = env.svm.minimum_balance_for_rent_exemption(space);
+        let ix = batch::ix_create_session_account(
+            &user.pubkey(),
+            &kp.pubkey(),
+            rent,
+            space as u64,
+            &env.batch_sumcheck_id,
+        );
+        send_tx(&mut env.svm, &[ix], &user, &[&user, kp]);
+    }
+    for (i, ix) in batch::build_upload_ixs(
+        &env.batch_sumcheck_id,
+        &proof_kp.pubkey(),
+        &user.pubkey(),
+        FIXTURE_OLAB_R1,
+    )
+    .into_iter()
+    .enumerate()
+    {
+        if i == 0 {
+            send_tx(&mut env.svm, &[ix], &user, &[&user, &proof_kp]);
+        } else {
+            send_tx(&mut env.svm, &[ix], &user, &[&user]);
+        }
+    }
+    let budget = batch::ix_set_compute_unit_limit(1_000_000);
+    let init_ix = batch::ix_init_olab_standalone(
+        &env.batch_sumcheck_id,
+        &state_kp.pubkey(),
+        &proof_kp.pubkey(),
+        &user.pubkey(),
+    );
+    send_tx(&mut env.svm, &[budget.clone(), init_ix], &user, &[&user, &state_kp]);
+
+    // 1. Cross-job / wrong-statement replay: job 0 commits a different `settled_root` -> REJECTED!
+    for _ in 0..128 {
+        if env.svm.get_account(&state_kp.pubkey()).unwrap().data[zc::OFF_VERIFIED] == 1 {
+            break;
+        }
+        let step = batch::ix_step_olab(
+            &env.batch_sumcheck_id,
+            &state_kp.pubkey(),
+            &proof_kp.pubkey(),
+            2,
+        );
+        send_tx(&mut env.svm, &[budget.clone(), step], &user, &[&user]);
+    }
+    assert_eq!(
+        env.svm.get_account(&state_kp.pubkey()).unwrap().data[zc::OFF_VERIFIED],
+        1
+    );
+    let wrong_job_ix = ix_verify_zclb_diagnostic(&env.program_id, 0, &state_kp.pubkey());
+    let _ = send_tx_err(&mut env.svm, &[wrong_job_ix], &user, &[&user]);
+
+    // 2. Frozen PBUF rejects any subsequent append (anti-TOCTOU).
+    let append_frozen = batch::ix_append_chunk(
+        &env.batch_sumcheck_id,
+        &proof_kp.pubkey(),
         &user.pubkey(),
         0,
-        ProofKind::Ring71OuterLab,
-        FIXTURE_OLAB_R1,
-    ) {
-        send_tx(&mut env.svm, &[ix], &user, &[&user]);
-    }
-    let mut step0_wrong = compute_budget_ixs(1_400_000, 262_144).to_vec();
-    step0_wrong.push(ix_verify_ring71_step(&env.program_id, &user.pubkey(), 0, 2));
-    let _ = send_tx_err(&mut env.svm, &step0_wrong, &user, &[&user]);
+        &[0xAA],
+    );
+    let _ = send_tx_err(&mut env.svm, &[append_frozen], &user, &[&user]);
 
-    // 2. Job 1 with matching `settled_root`: step 0 freezes ProofBuffer & pins `buffer_digest`!
+    // 3. Spoofed ZCLB account owned by wrong program MUST be rejected!
+    let fake_zclb = Keypair::new();
+    let real_acc = env.svm.get_account(&state_kp.pubkey()).unwrap();
+    env.svm
+        .set_account(
+            fake_zclb.pubkey(),
+            Account {
+                owner: env.program_id, // Wrong owner!
+                ..real_acc
+            },
+        )
+        .unwrap();
+
+    // Job 1 with matching `settled_root` rejects fake_zclb, accepts real verified ZCLB!
     {
         let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
@@ -2827,88 +2942,33 @@ fn rejects_toctou_buffer_mutation_and_cross_job_replay() {
                 escrow_amount: 0,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-
                 prompt_payload: b"toctou-guard-job".to_vec(),
             },
         )])
             .to_vec();
         send_and_assign(&mut env.svm, &instructions, &user, &[&user])
     };
-    let job1 = PromptJob::unpack(
-        &env.svm
-            .get_account(&job_pda(&env.program_id, 1).0)
-            .unwrap()
-            .data,
-    )
-    .unwrap();
+    let job1 = read_job(&env, 1);
     let (m1_kp, _, _) = find_operator_by_pk(&env.operators, &job1.committee[0]);
-    {
-        let instructions = (&attested_response(
-            &env,
-            &m1_kp.pubkey(),
-            &PostResponseArgs {
-                realm: 1,
-                target_episode: 1,
-                job_id: 1,
-                gpu_worker: *m1_kp.pubkey().as_array(),
-                settled_root: outer_lab_statement_digest(FIXTURE_OLAB_R1).unwrap(),
-                response_is_cid: 0,
-                response_payload: b"bound-resp".to_vec(),
-            },
-        ))
-            .to_vec();
-        send_tx(&mut env.svm, &instructions, m1_kp, &[m1_kp])
-    };
-    for ix in build_proof_upload_ixs(
-        &env.program_id,
-        &user.pubkey(),
-        1,
-        ProofKind::Ring71OuterLab,
-        FIXTURE_OLAB_R1,
-    ) {
-        send_tx(&mut env.svm, &[ix], &user, &[&user]);
-    }
-
-    let mut step_ixs = compute_budget_ixs(1_400_000, 262_144).to_vec();
-    step_ixs.push(ix_verify_ring71_step(&env.program_id, &user.pubkey(), 1, 2));
-    send_tx(&mut env.svm, &step_ixs, &user, &[&user]);
-
-    let buf_addr = proof_buffer_pda(&env.program_id, 1, &user.pubkey()).0;
-    let buf_hdr = ProofBufferHeader::unpack(&env.svm.get_account(&buf_addr).unwrap().data).unwrap();
-    assert_eq!(buf_hdr.frozen, 1);
-
-    let sealed = env.svm.get_account(&buf_addr).unwrap();
-    let mut legacy = sealed.clone();
-    legacy
-        .data
-        .truncate(ProofBufferHeader::HEADER_LEN + buf_hdr.total_len as usize);
-    env.svm.set_account(buf_addr, legacy).unwrap();
-    send_tx_err(&mut env.svm, &step_ixs, &user, &[&user]);
-    env.svm.set_account(buf_addr, sealed).unwrap();
-
-    // 2a. Appending to a frozen ProofBuffer MUST fail!
-    let append_frozen = ix_append_proof_chunk(&env.program_id, &user.pubkey(), 1, 0, &[0xAA]);
-    let _ = send_tx_err(&mut env.svm, &[append_frozen], &user, &[&user]);
-
-    // 2b. Closing ProofBuffer while omitting VerifyState PDA (`accounts.len() == 2`) MUST fail!
-    let mut bad_close_data = vec![raw_ix::CLOSE_PROOF_BUFFER];
-    bad_close_data.extend_from_slice(&1u64.to_le_bytes());
-    let bad_close_ix = Instruction {
-        program_id: env.program_id,
-        accounts: vec![
-            AccountMeta::new(user.pubkey(), true),
-            AccountMeta::new(buf_addr, false),
-        ],
-        data: bad_close_data,
-    };
-    let _ = send_tx_err(&mut env.svm, &[bad_close_ix], &user, &[&user]);
-
-    // 2c. Simulate hypothetical TOCTOU buffer mutation between step 0 and step 1 -> REJECTED by `buffer_digest`!
-    let mut mutated_acc = env.svm.get_account(&buf_addr).unwrap();
-    let last_idx = ProofBufferHeader::HEADER_LEN + buf_hdr.total_len as usize - 1;
-    mutated_acc.data[last_idx] ^= 0x01;
-    env.svm.set_account(buf_addr, mutated_acc).unwrap();
-    let _ = send_tx_err(&mut env.svm, &step_ixs, &user, &[&user]);
+    let resp1 = attested_response(
+        &env,
+        &m1_kp.pubkey(),
+        &PostResponseArgs {
+            realm: 1,
+            target_episode: 1,
+            job_id: 1,
+            gpu_worker: *m1_kp.pubkey().as_array(),
+            settled_root: outer_lab_statement_digest(FIXTURE_OLAB_R1).unwrap(),
+            response_is_cid: 0,
+            response_payload: b"bound-resp".to_vec(),
+        },
+    );
+    send_tx(&mut env.svm, &resp1, m1_kp, &[m1_kp]);
+    let fake_ix = ix_verify_zclb_diagnostic(&env.program_id, 1, &fake_zclb.pubkey());
+    let _ = send_tx_err(&mut env.svm, &[fake_ix], &user, &[&user]);
+    let real_ix = ix_verify_zclb_diagnostic(&env.program_id, 1, &state_kp.pubkey());
+    send_tx(&mut env.svm, &[real_ix], &user, &[&user]);
+    assert_eq!(read_job(&env, 1).vfhe_verified, 1);
 }
 
 #[test]
@@ -3082,12 +3142,7 @@ fn rejects_cross_job_erasure_receipt_replay() {
     let _ = send_tx_err(&mut env.svm, &sub_rec_ixs, m0_kp, &[m0_kp]);
     send_tx(
         &mut env.svm,
-        &[ix_close_proof_buffer(
-            &env.program_id,
-            &m0_kp.pubkey(),
-            0,
-            false,
-        )],
+        &[ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0)],
         m0_kp,
         &[m0_kp],
     );
@@ -3112,12 +3167,7 @@ fn rejects_cross_job_erasure_receipt_replay() {
     let _ = send_tx_err(&mut env.svm, &sub_rec_ixs, m0_kp, &[m0_kp]);
     send_tx(
         &mut env.svm,
-        &[ix_close_proof_buffer(
-            &env.program_id,
-            &m0_kp.pubkey(),
-            0,
-            false,
-        )],
+        &[ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0)],
         m0_kp,
         &[m0_kp],
     );
@@ -3212,12 +3262,7 @@ fn rejects_cross_job_erasure_receipt_replay() {
     let _ = send_tx_err(&mut env.svm, &sub_rec1, m1_kp, &[m1_kp]);
     send_tx(
         &mut env.svm,
-        &[ix_close_proof_buffer(
-            &env.program_id,
-            &m1_kp.pubkey(),
-            1,
-            false,
-        )],
+        &[ix_close_proof_buffer(&env.program_id, &m1_kp.pubkey(), 1)],
         m1_kp,
         &[m1_kp],
     );
@@ -4024,5 +4069,537 @@ fn overlapping_jobs_keep_independent_erasure_liabilities() {
     assert_eq!(committee_heads(&env, &first), heads);
     for pk in first.committee.iter().chain(&second.committee) {
         assert_eq!(read_member(&env, pk).active_challenges, 0);
+    }
+}
+
+#[test]
+fn e2e_paid_settle_from_batch_sumcheck_in_sbf() {
+    let mut env = setup_env();
+    let user = Keypair::new();
+    let gpu = Keypair::new();
+    let creator = Keypair::new();
+    env.svm.airdrop(&user.pubkey(), 50_000_000_000).unwrap();
+
+    // Real 4 x 32 x 32 PTQ1_0 dense batch (M=4 users, 4,096 weights, n0=59 Ring71 elements).
+    let (v_p, v_m, v_k, v_n) = (2u8, 2u8, 5u8, 5u8);
+    let static_w = StaticWeightCommitment::generate_ptq1(v_p, v_k, v_n, [0x42u8; 32], 7);
+    let batch_mm = DenseBatchMatmul::generate(v_p, v_m, v_k, v_n, 4, &static_w.weights_i64, 101);
+    let sc_bundle = prove_batch_sumcheck_dense(
+        static_w.weight_commit_root,
+        &static_w.weights_i64,
+        &batch_mm,
+    );
+    let open_proof = static_w.prove_opening(&sc_bundle.r_pt, sc_bundle.w_eval);
+
+    // Register model #50 with the exact static weight commitment root and dimensions (4, 32, 32).
+    send_tx(
+        &mut env.svm,
+        &[ix_register_model(
+            &env.program_id,
+            &env.authority.pubkey(),
+            &RegisterModelArgs {
+                model_id: 50,
+                ptq1_merkle_root: static_w.weight_commit_root,
+                dim_m: 1 << v_m,
+                dim_k: 1 << v_k,
+                dim_n: 1 << v_n,
+                dim_r: 16,
+                block_admissible_flag: 1,
+                creator_royalty_pubkey: creator.pubkey().to_bytes(),
+                royalty_bps: 0,
+            },
+        )],
+        &env.authority,
+        &[&env.authority],
+    );
+
+    // Submit a PAID EagerPqVfhe job in Token-2022 $DREGG (10 $DREGG, 0% surcharge rail: 85% GPU / 15% Custodians)!
+    let escrow = 10_000_000u64;
+    let user_dregg = create_token_account(
+        &mut env.svm,
+        token_2022_program_address(),
+        env.dregg_mint,
+        user.pubkey(),
+        escrow,
+    );
+    let gpu_dregg = create_token_account(
+        &mut env.svm,
+        token_2022_program_address(),
+        env.dregg_mint,
+        gpu.pubkey(),
+        0,
+    );
+    let creator_dregg = create_token_account(
+        &mut env.svm,
+        token_2022_program_address(),
+        env.dregg_mint,
+        creator.pubkey(),
+        0,
+    );
+    let sub_ix = ix_submit_prompt_token(
+        &env.program_id,
+        &user.pubkey(),
+        0,
+        &user_dregg,
+        &env.dregg_mint,
+        &token_2022_program_address(),
+        &SubmitPromptArgs {
+            model_id: 50,
+            mode: JobMode::EagerPqVfhe as u8,
+            escrow_amount: escrow,
+            payment_decimals: DREGG_DECIMALS,
+            prompt_is_cid: 1,
+            prompt_payload: sc_bundle.statement.batch_b_root.to_vec(),
+        },
+    );
+    send_and_assign(&mut env.svm, &[sub_ix], &user, &[&user]);
+    let job = read_job(&env, 0);
+    let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job.committee[0]);
+    let post_ixs = attested_response(
+        &env,
+        &m0_kp.pubkey(),
+        &PostResponseArgs {
+            realm: 0,
+            target_episode: 0,
+            job_id: 0,
+            gpu_worker: gpu.pubkey().to_bytes(),
+            settled_root: sc_bundle.statement.batch_z_root,
+            response_is_cid: 1,
+            response_payload: sc_bundle.statement.batch_y_root.to_vec(),
+        },
+    );
+    send_tx(&mut env.svm, &post_ixs, m0_kp, &[m0_kp]);
+
+    // Helper to stage a buffer on `dreggference-batch-sumcheck`.
+    let upload_pbuf = |svm: &mut LiteSVM, payload: &[u8]| -> Keypair {
+        let kp = Keypair::new();
+        let space = batch::buffer_account_size(payload.len());
+        let rent = svm.minimum_balance_for_rent_exemption(space);
+        let create = batch::ix_create_session_account(
+            &user.pubkey(),
+            &kp.pubkey(),
+            rent,
+            space as u64,
+            &env.batch_sumcheck_id,
+        );
+        send_tx(svm, &[create], &user, &[&user, &kp]);
+        for (i, ix) in
+            batch::build_upload_ixs(&env.batch_sumcheck_id, &kp.pubkey(), &user.pubkey(), payload)
+                .into_iter()
+                .enumerate()
+        {
+            if i == 0 {
+                send_tx(svm, &[ix], &user, &[&user, &kp]);
+            } else {
+                send_tx(svm, &[ix], &user, &[&user]);
+            }
+        }
+        kp
+    };
+
+    // 1. Verify BPS2 sumcheck + range-checked IO matrices on `dreggference-batch-sumcheck`.
+    let sc_pf = upload_pbuf(&mut env.svm, &sc_bundle.proof_bytes);
+    let sc_st = Keypair::new();
+    let sc_rent = env.svm.minimum_balance_for_rent_exemption(BPSC_STATE_LEN);
+    send_tx(
+        &mut env.svm,
+        &[batch::ix_create_session_account(
+            &user.pubkey(),
+            &sc_st.pubkey(),
+            sc_rent,
+            BPSC_STATE_LEN as u64,
+            &env.batch_sumcheck_id,
+        )],
+        &user,
+        &[&user, &sc_st],
+    );
+    send_tx(
+        &mut env.svm,
+        &[
+            batch::ix_set_compute_unit_limit(200_000),
+            batch::ix_verify_sumcheck_staged(
+                &env.batch_sumcheck_id,
+                &sc_st.pubkey(),
+                &sc_pf.pubkey(),
+                &user.pubkey(),
+                &sc_bundle.statement,
+            ),
+        ],
+        &user,
+        &[&user, &sc_st],
+    );
+    let io_buf = upload_pbuf(&mut env.svm, &batch_mm.pack_io_bytes());
+    send_tx(
+        &mut env.svm,
+        &[
+            batch::ix_set_compute_unit_limit(1_400_000),
+            batch::ix_verify_io_matrices(
+                &env.batch_sumcheck_id,
+                &sc_st.pubkey(),
+                &io_buf.pubkey(),
+            ),
+        ],
+        &user,
+        &[&user],
+    );
+
+    // 2. Chain BPS2 -> ZCLB static weight opening & step to Verified (0 B heap!).
+    let op_pf = upload_pbuf(&mut env.svm, &open_proof);
+    let op_space = zc::required_state_size_for_proof(&open_proof).unwrap();
+    let op_st = Keypair::new();
+    let op_rent = env.svm.minimum_balance_for_rent_exemption(op_space);
+    send_tx(
+        &mut env.svm,
+        &[batch::ix_create_session_account(
+            &user.pubkey(),
+            &op_st.pubkey(),
+            op_rent,
+            op_space as u64,
+            &env.batch_sumcheck_id,
+        )],
+        &user,
+        &[&user, &op_st],
+    );
+    let budget = batch::ix_set_compute_unit_limit(1_000_000);
+    send_tx(
+        &mut env.svm,
+        &[
+            budget.clone(),
+            batch::ix_chain_sumcheck_to_olab(
+                &env.batch_sumcheck_id,
+                &op_st.pubkey(),
+                &sc_st.pubkey(),
+                &op_pf.pubkey(),
+                &user.pubkey(),
+            ),
+        ],
+        &user,
+        &[&user, &op_st],
+    );
+
+    let c_addrs = job.committee.map(Address::new_from_array);
+    let c_payouts = core::array::from_fn(|i| {
+        if read_member(&env, &job.committee[i]).can_compound() {
+            operator_vault_pda(&env.program_id, &c_addrs[i]).0
+        } else {
+            find_operator_by_pk(&env.operators, &job.committee[i]).1
+        }
+    });
+    let settle_ix = ix_settle_from_batch_sumcheck_token(
+        &env.program_id,
+        50,
+        0,
+        &gpu_dregg,
+        &c_payouts,
+        &env.treasury_dregg_ta,
+        &creator_dregg,
+        &c_addrs,
+        &env.dregg_mint,
+        &token_2022_program_address(),
+        &sc_st.pubkey(),
+        &op_st.pubkey(),
+    );
+    // Unfinished ZCLB MUST be rejected before PHASE_VERIFIED!
+    let _ = send_tx_err(&mut env.svm, std::slice::from_ref(&settle_ix), &user, &[&user]);
+
+    for _ in 0..500 {
+        let acc = env.svm.get_account(&op_st.pubkey()).unwrap();
+        if acc.data[zc::OFF_VERIFIED] == 1 {
+            break;
+        }
+        let work = match acc.data[zc::OFF_PHASE] {
+            zc::PHASE_INIT_LANE | zc::PHASE_FINAL_UNPACK => 2,
+            zc::PHASE_JL_COMBINE => 3,
+            _ => 1,
+        };
+        let step =
+            batch::ix_step_olab(&env.batch_sumcheck_id, &op_st.pubkey(), &op_pf.pubkey(), work);
+        send_tx(&mut env.svm, &[budget.clone(), step], &user, &[&user]);
+    }
+    assert_eq!(
+        env.svm.get_account(&op_st.pubkey()).unwrap().data[zc::OFF_VERIFIED],
+        1
+    );
+
+    // 3. Atomic paid SETTLE_FROM_BATCH_SUMCHECK (0 challenge window wait!).
+    let bonds_before: Vec<u64> = job
+        .committee
+        .iter()
+        .map(|pk| read_member(&env, pk).bonded_amount)
+        .collect();
+    let atas_before: Vec<u64> = job
+        .committee
+        .iter()
+        .map(|pk| token_balance(&env.svm, &find_operator_by_pk(&env.operators, pk).1))
+        .collect();
+    let settle_cu = send_tx(&mut env.svm, &[settle_ix], &user, &[&user]);
+    println!("[CU] SETTLE_FROM_BATCH_SUMCHECK (paid $DREGG 85/15/0): {settle_cu}");
+
+    let final_job = read_job(&env, 0);
+    assert_eq!(final_job.vfhe_verified, 1);
+    assert_eq!(final_job.status, JobStatus::Settled as u8);
+    assert_eq!(token_balance(&env.svm, &gpu_dregg), 8_500_000);
+    assert_eq!(token_balance(&env.svm, &env.treasury_dregg_ta), 0);
+    // All 3 custodians received 500_000 $DREGG each (auto-compounded into OperatorBond if enabled, else ATA).
+    for i in 0..3 {
+        let b = read_member(&env, &job.committee[i]);
+        if b.can_compound() {
+            assert_eq!(b.bonded_amount, bonds_before[i] + 500_000);
+        } else {
+            let ta = find_operator_by_pk(&env.operators, &job.committee[i]).1;
+            assert_eq!(token_balance(&env.svm, &ta), atas_before[i] + 500_000);
+        }
+    }
+}
+
+#[test]
+fn e2e_bonded_darkfba_shared_security_pool_settle_and_slash() {
+    let mut env = setup_env();
+    let creator = Keypair::new();
+    let outsider = Keypair::new();
+    let challenger = Keypair::new();
+    env.svm.airdrop(&creator.pubkey(), 20_000_000_000).unwrap();
+    env.svm.airdrop(&outsider.pubkey(), 2_000_000_000).unwrap();
+    env.svm.airdrop(&challenger.pubkey(), 2_000_000_000).unwrap();
+
+    // Parse real 256-order Ext5 Dark FBA fixture!
+    let fixture = include_str!("../../dreggference-darkfba/tests/fixtures/ext5_256.txt");
+    let mut vals = std::collections::BTreeMap::new();
+    for line in fixture.lines() {
+        if line.starts_with("meta ") || line.trim().is_empty() {
+            continue;
+        }
+        let (k, v) = line.split_once('=').unwrap();
+        let bytes: Vec<u8> = (0..v.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&v[i..i + 2], 16).unwrap())
+            .collect();
+        vals.insert(k, bytes);
+    }
+    let init_ix_bytes = &vals["init_ix"];
+    let num_orders = u16::from_le_bytes([init_ix_bytes[1], init_ix_bytes[2]]);
+    let book_root: [u8; 32] = init_ix_bytes[3..35].try_into().unwrap();
+    let single_pkt_body = &vals["settle_single_pkt_ix"][1..];
+    let expected_state = &vals["expected_state"];
+
+    // The fixture is bound to Keypair::new_from_array([0, 1, ..., 31]).
+    let batch_seed: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let fba_batch = Keypair::new_from_array(batch_seed);
+    let batch_rent = env.svm.minimum_balance_for_rent_exemption(FBA_STATE_SIZE);
+    send_tx(
+        &mut env.svm,
+        &[solana_system_interface::instruction::create_account(
+            &creator.pubkey(),
+            &fba_batch.pubkey(),
+            batch_rent,
+            FBA_STATE_SIZE as u64,
+            &env.darkfba_id,
+        )],
+        &creator,
+        &[&creator, &fba_batch],
+    );
+
+    // Advance clock & SlotHashes forward from LiteSVM's initial slot to derive the deterministic $DREGG committee.
+    let start_slot = env.svm.get_sysvar::<Clock>().slot;
+    env.svm.warp_to_slot(start_slot + 3);
+    let cur_slot = env.svm.get_sysvar::<Clock>().slot;
+    let hashes_acc = env
+        .svm
+        .get_account(&Address::new_from_array(SLOT_HASHES_ID))
+        .unwrap();
+    let count = u64::from_le_bytes(hashes_acc.data[0..8].try_into().unwrap()) as usize;
+    let row = hashes_acc.data[8..8 + count * 40]
+        .chunks_exact(40)
+        .find(|r| u64::from_le_bytes(r[..8].try_into().unwrap()) <= cur_slot)
+        .expect("slot hash entry <= cur_slot");
+    let beacon_slot = u64::from_le_bytes(row[..8].try_into().unwrap());
+    let beacon_hash: [u8; 32] = row[8..40].try_into().unwrap();
+    let reg = OperatorRegistry::unpack(
+        &env.svm
+            .get_account(&registry_pda(&env.program_id).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
+    let bseed = u64::from_le_bytes(fba_batch.pubkey().as_ref()[..8].try_into().unwrap());
+    let committee = select_committee(
+        env.program_id.as_array(),
+        reg.active_slice(),
+        &reg.weights[..reg.count as usize],
+        &beacon_hash,
+        bseed,
+    )
+    .unwrap();
+
+    // 1. FREEZE_BONDED_FBA_BATCH: CPI freezes `FBA1`, locks 3 $DREGG custodian bonds, escrows fee!
+    let clearing_fee = 1_000_000u64;
+    let freeze_ix = ix_freeze_bonded_fba_batch(
+        &env.program_id,
+        &creator.pubkey(),
+        &fba_batch.pubkey(),
+        &env.darkfba_id,
+        &committee,
+        &FreezeBondedFbaArgs {
+            num_orders,
+            book_root,
+            clearing_fee,
+            beacon_slot,
+        },
+    );
+    let freeze_cu = send_tx(
+        &mut env.svm,
+        &[freeze_ix],
+        &creator,
+        &[&creator, &fba_batch],
+    );
+    println!("[CU] FREEZE_BONDED_FBA_BATCH (CPI -> darkfba op 0): {freeze_cu}");
+    for pk in &committee {
+        assert_eq!(read_member(&env, pk).active_challenges, 1);
+    }
+
+    // 2. Unbonded outsider MUST be rejected by `dreggference-darkfba` opcode 5!
+    let bad_op5 = ix_darkfba_settle_single_pkt_bonded(
+        &env.darkfba_id,
+        &env.program_id,
+        &fba_batch.pubkey(),
+        &outsider.pubkey(),
+        single_pkt_body,
+    );
+    let _ = send_tx_err(&mut env.svm, &[bad_op5], &outsider, &[&outsider]);
+
+    // 3. Active $DREGG-bonded custodian settles 256 orders in 1 tx via `dreggference-darkfba` opcode 5!
+    let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &committee[0]);
+    let op5_ix = ix_darkfba_settle_single_pkt_bonded(
+        &env.darkfba_id,
+        &env.program_id,
+        &fba_batch.pubkey(),
+        &m0_kp.pubkey(),
+        single_pkt_body,
+    );
+    let op5_cu = send_tx(&mut env.svm, &[op5_ix], m0_kp, &[m0_kp]);
+    println!("[CU] darkfba opcode 5 (256 orders + $DREGG registry check): {op5_cu}");
+    assert_eq!(
+        &env.svm.get_account(&fba_batch.pubkey()).unwrap().data,
+        expected_state
+    );
+
+    // 4. SETTLE_BONDED_FBA_BATCH on `dreggference-program`: releases bond locks + splits 85/15 fee!
+    let cust_before: Vec<u64> = committee
+        .iter()
+        .map(|pk| {
+            env.svm
+                .get_account(&Address::new_from_array(*pk))
+                .unwrap()
+                .lamports
+        })
+        .collect();
+    let treas_before = env.svm.get_account(&env.treasury_pk).unwrap().lamports;
+    let settle_fba_ix = ix_settle_bonded_fba_batch(
+        &env.program_id,
+        &fba_batch.pubkey(),
+        &committee,
+        &env.treasury_pk,
+    );
+    let settle_fba_cu = send_tx(&mut env.svm, &[settle_fba_ix], &creator, &[&creator]);
+    println!("[CU] SETTLE_BONDED_FBA_BATCH (85/15 fee + release locks): {settle_fba_cu}");
+    let rec = FbaBatchRecord::unpack(
+        &env.svm
+            .get_account(&fba_batch_pda(&env.program_id, &fba_batch.pubkey()).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
+    assert_eq!(rec.status, FbaBatchStatus::Settled as u8);
+    assert_eq!(rec.price, expected_state[39]);
+    assert_eq!(rec.dual, expected_state[40]);
+    assert_eq!(rec.volume, u32::from_le_bytes(expected_state[41..45].try_into().unwrap()));
+    assert_eq!(rec.fill_root, expected_state[45..77]);
+    let (exp_cust, exp_treas) = compute_fba_fee_split(clearing_fee, DEFAULT_TREASURY_BPS).unwrap();
+    for i in 0..3 {
+        assert_eq!(read_member(&env, &committee[i]).active_challenges, 0);
+        let after = env
+            .svm
+            .get_account(&Address::new_from_array(committee[i]))
+            .unwrap()
+            .lamports;
+        assert_eq!(after - cust_before[i], exp_cust[i]);
+    }
+    assert_eq!(
+        env.svm.get_account(&env.treasury_pk).unwrap().lamports - treas_before,
+        exp_treas
+    );
+
+    // 5. Timeout slash path: frozen batch never settled -> SLASH_BONDED_FBA_TIMEOUT slashes all 3 $DREGG bonds 50/50 & refunds creator!
+    let batch2 = Keypair::new();
+    send_tx(
+        &mut env.svm,
+        &[solana_system_interface::instruction::create_account(
+            &creator.pubkey(),
+            &batch2.pubkey(),
+            batch_rent,
+            FBA_STATE_SIZE as u64,
+            &env.darkfba_id,
+        )],
+        &creator,
+        &[&creator, &batch2],
+    );
+    let bseed2 = u64::from_le_bytes(batch2.pubkey().as_ref()[..8].try_into().unwrap());
+    let committee2 = select_committee(
+        env.program_id.as_array(),
+        reg.active_slice(),
+        &reg.weights[..reg.count as usize],
+        &beacon_hash,
+        bseed2,
+    )
+    .unwrap();
+    let freeze2 = ix_freeze_bonded_fba_batch(
+        &env.program_id,
+        &creator.pubkey(),
+        &batch2.pubkey(),
+        &env.darkfba_id,
+        &committee2,
+        &FreezeBondedFbaArgs {
+            num_orders: 2,
+            book_root: [0x99; 32],
+            clearing_fee: 500_000,
+            beacon_slot,
+        },
+    );
+    send_tx(&mut env.svm, &[freeze2], &creator, &[&creator, &batch2]);
+    let chal_dregg = create_token_account(
+        &mut env.svm,
+        token_2022_program_address(),
+        env.dregg_mint,
+        challenger.pubkey(),
+        0,
+    );
+    let slash_ix = ix_slash_bonded_fba_timeout(
+        &env.program_id,
+        &challenger.pubkey(),
+        &batch2.pubkey(),
+        &creator.pubkey(),
+        &committee2,
+        &chal_dregg,
+        &env.treasury_dregg_ta,
+        &env.dregg_mint,
+    );
+    // Premature slash BEFORE deadline_slot MUST fail!
+    let _ = send_tx_err(&mut env.svm, std::slice::from_ref(&slash_ix), &challenger, &[&challenger]);
+
+    // Warp past deadline_slot (cur_slot + erasure_window_slots=300) -> slash succeeds!
+    warp_slot(&mut env.svm, cur_slot + 305);
+    let creator_before = env.svm.get_account(&creator.pubkey()).unwrap().lamports;
+    let slash_cu = send_tx(&mut env.svm, &[slash_ix], &challenger, &[&challenger]);
+    println!("[CU] SLASH_BONDED_FBA_TIMEOUT (3 bonds 50/50 + fee refund): {slash_cu}");
+    assert!(token_balance(&env.svm, &chal_dregg) > 0);
+    assert!(token_balance(&env.svm, &env.treasury_dregg_ta) > 0);
+    assert_eq!(
+        env.svm.get_account(&creator.pubkey()).unwrap().lamports - creator_before,
+        500_000
+    );
+    for pk in &committee2 {
+        let b = read_member(&env, pk);
+        assert_eq!(b.active_challenges, 0);
+        assert_eq!(b.slashed_count, 1);
     }
 }

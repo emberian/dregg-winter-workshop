@@ -8,10 +8,11 @@ The tests load both compiled ELFs in LiteSVM via `solders==0.29.0`, submit signe
 
 | Operation | CU | Signed bytes | Data already on-chain |
 |---|---:|---:|---|
-| Ext5, 256 orders, complete book and compact certificate inline | 30,781 | 1,014 | Frozen 77-byte batch account |
-| Same batch, explicit fills inline | 24,353 | 755 | Frozen batch and opened book |
-| Same batch, explicit fills staged | 24,353 | 242 | Frozen batch, opened book and fills |
-| 2,000 orders, 32,767,500 lots, fills staged | 167,423 | 242 | Frozen batch, opened book and fills |
+| Ext5, 256 orders, complete book and compact certificate inline (`opcode 2`) | 30,320 | 1,014 | Frozen 77-byte batch account |
+| Ext5, 256 orders, active `$DREGG` operator + registry check (`opcode 5`) | 31,060 | 1,142 | Frozen batch + `OperatorBond` + `OperatorRegistry` |
+| Same batch, explicit fills inline (`opcode 1`) | 24,354 | 755 | Frozen batch and opened book |
+| Same batch, explicit fills staged (`opcode 1`) | 24,354 | 242 | Frozen batch, opened book and fills |
+| 2,000 orders, 32,767,500 lots, fills staged (`opcode 1`) | 167,424 | 242 | Frozen batch, opened book and fills |
 | Honest Bonsai cell | 133,573 | 277 | Signed claim, column cache and cell witness |
 | Forged Bonsai cell | 133,576 | 277 | Signed claim, column cache and cell witness |
 
@@ -34,6 +35,7 @@ The SHA-256 commitment seals the book until the opening is published. This settl
 | 2, open and clear | Writable batch | Payment tick u8, dual u8, marginal sell lots u32, marginal buy lots u32, salt [32], N packed orders |
 | 3, close | Writable signing batch, writable rent recipient, writable close ticket | Empty |
 | 4, request close | Writable signing batch, writable signing 44-byte ticket | Empty |
+| 5, bonded open and clear | Writable batch, signing operator, read-only `OperatorBond` (`DRGOPBD3`), read-only `OperatorRegistry` (`DRGREG02`), executable `dreggference-program` | Same payload as opcode 2 (`42 + 3*n` bytes) |
 
 All integers are little endian. Opcode 1 accepts 1–2,000 orders. Without inline fills it reads them immediately after the book in the witness account. Opcode 2 fits a complete 256-order book. It expands the two marginal totals into fills before running the same verifier. Settlement fixes the result in the batch account. To reclaim it, the batch signer records the digest and slot in a separate 44-byte program-owned ticket with opcode 4. Opcode 3 closes the unchanged batch and ticket together after 1,500 slots. Signing a superseded ticket can recover its rent separately. Bytes 38–44 contain the settled flag, payment tick, dual and volume u32. Bytes 45–76 contain SHA-256 of `dreggference/fba/fills/v1`, batch address, book digest, bytes 39–44 and the ordered u16 fills.
 

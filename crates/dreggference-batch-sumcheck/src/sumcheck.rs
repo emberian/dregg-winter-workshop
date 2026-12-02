@@ -108,40 +108,14 @@ impl Sha256Transcript {
     }
 }
 
-pub const BPSC_STATE_MAGIC: [u8; 4] = *b"BPS2";
-pub const SCPF_PROOF_MAGIC: [u8; 4] = *b"SCPF";
-
-pub const MAX_TAU_P: usize = 8;
-pub const MAX_TAU_M: usize = 16;
-pub const MAX_TAU_N: usize = 16;
-
-// Fixed layout of `BatchSumcheckSession` account (`BPSC_STATE_LEN = 3,064` bytes).
-pub const SC_OFF_MAGIC: usize = 0; // 4 B
-pub const SC_OFF_VERIFIED: usize = 4; // 1 B
-pub const SC_OFF_IO_VERIFIED: usize = 5; // 1 B
-pub const SC_OFF_V_P: usize = 6; // 1 B
-pub const SC_OFF_V_M: usize = 7; // 1 B
-pub const SC_OFF_V_K: usize = 8; // 1 B
-pub const SC_OFF_V_N: usize = 9; // 1 B
-pub const SC_OFF_NUM_USERS: usize = 12; // 4 B
-pub const SC_OFF_Q_MOD: usize = 16; // 8 B
-pub const SC_OFF_AUTHORITY: usize = 24; // 32 B
-pub const SC_OFF_WEIGHT_ROOT: usize = 56; // 32 B
-pub const SC_OFF_BATCH_B_ROOT: usize = 88; // 32 B
-pub const SC_OFF_BATCH_Y_ROOT: usize = 120; // 32 B
-pub const SC_OFF_BATCH_Z_ROOT: usize = 152; // 32 B
-pub const SC_OFF_Y_EVAL: usize = 184; // 40 B
-pub const SC_OFF_Z_EVAL: usize = 224; // 40 B
-pub const SC_OFF_B_EVAL: usize = 264; // 40 B
-pub const SC_OFF_W_EVAL: usize = 304; // 40 B
-pub const SC_OFF_TAU_P: usize = 344; // 8 * 40 = 320 B
-pub const SC_OFF_TAU_M: usize = 664; // 16 * 40 = 640 B
-pub const SC_OFF_TAU_N: usize = 1304; // 16 * 40 = 640 B
-pub const SC_OFF_R_PT: usize = 1944; // 28 * 40 = 1120 B (r_p || r_k || r_n)
-/// Reserved header byte set by range-checked IO verification.
-pub const SC_OFF_RANGE_VERSION: usize = 10;
-pub const Z_MAX: u64 = (crate::fp::HALF_P - 1) / crate::fp::Q5 - 1;
-pub const BPSC_STATE_LEN: usize = 3064;
+pub use dreggference_wire::outer_lab::{
+    BPSC_STATE_LEN, BPSC_STATE_MAGIC, MAX_TAU_M, MAX_TAU_N, MAX_TAU_P, SCPF_PROOF_MAGIC,
+    SC_OFF_AUTHORITY, SC_OFF_BATCH_B_ROOT, SC_OFF_BATCH_Y_ROOT, SC_OFF_BATCH_Z_ROOT,
+    SC_OFF_B_EVAL, SC_OFF_IO_VERIFIED, SC_OFF_MAGIC, SC_OFF_NUM_USERS, SC_OFF_Q_MOD,
+    SC_OFF_RANGE_VERSION, SC_OFF_R_PT, SC_OFF_TAU_M, SC_OFF_TAU_N, SC_OFF_TAU_P, SC_OFF_VERIFIED,
+    SC_OFF_V_K, SC_OFF_V_M, SC_OFF_V_N, SC_OFF_V_P, SC_OFF_WEIGHT_ROOT, SC_OFF_W_EVAL,
+    SC_OFF_Y_EVAL, SC_OFF_Z_EVAL, Z_MAX,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SumcheckError {

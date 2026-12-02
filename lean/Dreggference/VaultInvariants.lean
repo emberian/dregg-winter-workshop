@@ -1810,6 +1810,172 @@ theorem third_additive_share_is_unique
 
 
 
+/-! ## 7. Unified `ProtocolConfig` (`DRGCONF3`, `262 B`), Paid `EagerPqVfhe` Gate & Bonded Dark FBA (`FbaBatchRecord`, `266 B`) -/
+
+/-- Exact wire length of `ProtocolConfig` (`DRGCONF3`, pinning `col_dispute`, `batch_sumcheck`, and `darkfba`). -/
+def protocolConfigV3Len : Nat := 8 + 32 * 6 + 2 * 4 + 8 * 6 + 4 + 2
+
+/-- Exact wire length of `FbaBatchRecord` (`DRGFBA01`, `dreggference-wire/src/protocol.rs`). -/
+def fbaBatchRecordLen : Nat := 8 + 32 * 5 + 2 + 32 + 8 * 3 + 3 + 4 + 32 + 1
+
+theorem unified_account_wire_lengths_exact :
+    protocolConfigV3Len = 262 ∧ fbaBatchRecordLen = 266 := by
+  decide
+
+/-- Exact `SubmitPrompt` escrow gate (`dreggference-program/src/processor.rs`):
+    - Paid `EagerPqVfhe` is permitted ONLY when `promptIsCid = 1` (bound to `SETTLE_FROM_BATCH_SUMCHECK`).
+    - Unbound inline `EagerPqVfhe` diagnostics (`promptIsCid = 0`) MUST have `escrowAmount = 0`.
+    - `Optimistic` jobs MUST have `escrowAmount > 0`. -/
+def submitPromptEscrowGuard (mode promptIsCid : UInt8) (escrowAmount : Nat) : Bool :=
+  if mode == 1 then
+    if promptIsCid == 0 then escrowAmount == 0 else true
+  else if mode == 0 then
+    0 < escrowAmount
+  else false
+
+theorem eager_inline_requires_zero_escrow (escrowAmount : Nat) :
+    submitPromptEscrowGuard 1 0 escrowAmount = true ↔ escrowAmount = 0 := by
+  unfold submitPromptEscrowGuard
+  simp
+
+/-- Exact bonded Dark FBA clearing-fee split (`compute_fba_fee_split`, `protocol.rs`). -/
+structure FbaFeeSplit where
+  custodian0 : Nat
+  custodian1 : Nat
+  custodian2 : Nat
+  treasuryPayout : Nat
+  deriving DecidableEq, Repr
+
+def computeFbaFeeSplit (clearingFee treasuryBps : Nat) : FbaFeeSplit :=
+  let treasuryPayout := (clearingFee * treasuryBps) / bpsDenom
+  let custodianTotal := clearingFee - treasuryPayout
+  let each := custodianTotal / 3
+  let rem := custodianTotal % 3
+  { custodian0 := each + rem
+    custodian1 := each
+    custodian2 := each
+    treasuryPayout := treasuryPayout }
+
+/-- **Apex Theorem 4G-1 — Universal `u64` Bonded Dark FBA Clearing-Fee Conservation
+    (`fba_fee_split_conserves_lamports`)**:
+    For EVERY `clearingFee ≤ u64Max` and EVERY `treasuryBps ≤ 10,000`, the 3 custodian payouts
+    plus treasury payout conserve `clearingFee` to the exact lamport with `c0 - c1 < 3`. -/
+theorem fba_fee_split_conserves_lamports
+    (clearingFee : Nat) (hU64 : clearingFee ≤ u64Max)
+    (treasuryBps : Nat) (hBps : treasuryBps ≤ bpsDenom) :
+    let s := computeFbaFeeSplit clearingFee treasuryBps
+    s.custodian0 + s.custodian1 + s.custodian2 + s.treasuryPayout = clearingFee ∧
+    s.custodian0 ≤ u64Max ∧ s.custodian1 ≤ u64Max ∧
+    s.custodian2 ≤ u64Max ∧ s.treasuryPayout ≤ u64Max ∧
+    s.custodian0 - s.custodian1 < 3 := by
+  intro s
+  dsimp only [s, computeFbaFeeSplit]
+  have hTrLe : (clearingFee * treasuryBps) / bpsDenom ≤ clearingFee :=
+    mul_div_le_of_le (by decide) hBps
+  generalize hTr : (clearingFee * treasuryBps) / bpsDenom = tr at *
+  omega
+
+/-- Lifecycle state of a `$DREGG`-bonded Dark FBA batch anchor (`FbaBatchRecord`). -/
+inductive FbaStatus where
+  | frozen
+  | settled
+  | slashed
+  deriving DecidableEq, Repr
+
+structure BondedFbaState where
+  status : FbaStatus
+  clearingFee : Nat
+  deadlineSlot : Nat
+  activeChallenges : Fin 3 → Nat
+
+/-- `FREEZE_BONDED_FBA_BATCH` locks all 3 selected committee bonds (`activeChallenges + 1`). -/
+def freezeBondedFba (clearingFee deadlineSlot : Nat) (priorChallenges : Fin 3 → Nat) : BondedFbaState :=
+  { status := .frozen
+    clearingFee := clearingFee
+    deadlineSlot := deadlineSlot
+    activeChallenges := fun i => priorChallenges i + 1 }
+
+/-- `SETTLE_BONDED_FBA_BATCH` requires `status = frozen` and `fbaSettled = 1`, releasing all 3 locks. -/
+def settleBondedFba (st : BondedFbaState) (fbaSettled : UInt8) : Option BondedFbaState :=
+  if st.status == .frozen && fbaSettled == 1 then
+    some { st with status := .settled, activeChallenges := fun i => st.activeChallenges i - 1 }
+  else none
+
+/-- `SLASH_BONDED_FBA_TIMEOUT` requires `status = frozen`, `slot ≥ deadlineSlot`, `fbaSettled = 0`,
+    releasing all 3 locks, slashing all 3 committee bonds, and refunding `clearingFee` to creator. -/
+def slashBondedFbaTimeout (st : BondedFbaState) (curSlot : Nat) (fbaSettled : UInt8) :
+    Option (BondedFbaState × Nat) :=
+  if st.status == .frozen && curSlot ≥ st.deadlineSlot && fbaSettled == 0 then
+    some ({ st with status := .slashed, clearingFee := 0,
+                    activeChallenges := fun i => st.activeChallenges i - 1 }, st.clearingFee)
+  else none
+
+/-- **Apex Theorem 4G-2 — Bonded Dark FBA Lifecycle Mutual Exclusion & Lock Accounting
+    (`bonded_fba_lifecycle_sound`)**:
+    1. Freezing locks all 3 committee bonds (`activeChallenges i ≥ 1`), blocking withdrawal;
+    2. Settling requires `fbaSettled = 1`, restores every `activeChallenges i` to its prior count,
+       and makes any later settlement or timeout slash impossible;
+    3. Timeout slashing requires `curSlot ≥ deadlineSlot` and `fbaSettled = 0`, restores every
+       `activeChallenges i`, refunds exact `clearingFee`, and makes any later settlement or slash impossible. -/
+theorem bonded_fba_lifecycle_sound
+    (clearingFee deadlineSlot curSlot : Nat) (prior : Fin 3 → Nat) :
+    let frozen := freezeBondedFba clearingFee deadlineSlot prior
+    (∀ i, frozen.activeChallenges i = prior i + 1 ∧ 0 < frozen.activeChallenges i) ∧
+    (settleBondedFba frozen 0 = none) ∧
+    (∃ settled, settleBondedFba frozen 1 = some settled ∧
+      (∀ i, settled.activeChallenges i = prior i) ∧
+      settleBondedFba settled 1 = none ∧
+      slashBondedFbaTimeout settled curSlot 0 = none) ∧
+    (curSlot < deadlineSlot → slashBondedFbaTimeout frozen curSlot 0 = none) ∧
+    (curSlot ≥ deadlineSlot → slashBondedFbaTimeout frozen curSlot 1 = none) ∧
+    (curSlot ≥ deadlineSlot →
+      ∃ slashed refund, slashBondedFbaTimeout frozen curSlot 0 = some (slashed, refund) ∧
+        refund = clearingFee ∧
+        (∀ i, slashed.activeChallenges i = prior i) ∧
+        settleBondedFba slashed 1 = none ∧
+        slashBondedFbaTimeout slashed curSlot 0 = none) := by
+  intro frozen
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro i; exact ⟨rfl, Nat.succ_pos _⟩
+  · rfl
+  · refine ⟨{ frozen with status := .settled, activeChallenges := fun i => frozen.activeChallenges i - 1 },
+            rfl, ?_, rfl, rfl⟩
+    intro i; rfl
+  · intro hLt
+    unfold slashBondedFbaTimeout
+    have hNot : ¬ (deadlineSlot ≤ curSlot) := by omega
+    simp [frozen, freezeBondedFba, hNot]
+  · intro _
+    unfold slashBondedFbaTimeout
+    simp [frozen, freezeBondedFba]
+  · intro hGe
+    refine ⟨{ frozen with status := .slashed, clearingFee := 0,
+                          activeChallenges := fun i => frozen.activeChallenges i - 1 },
+            clearingFee, ?_, rfl, ?_, rfl, rfl⟩
+    · unfold slashBondedFbaTimeout
+      simp [frozen, freezeBondedFba, hGe]
+    · intro i; rfl
+
+/-- info: 'Dreggference.VaultInvariants.unified_account_wire_lengths_exact' does not depend on any axioms -/
+#guard_msgs in
+#print axioms unified_account_wire_lengths_exact
+
+/-- info: 'Dreggference.VaultInvariants.eager_inline_requires_zero_escrow' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms eager_inline_requires_zero_escrow
+
+/-- info: 'Dreggference.VaultInvariants.fba_fee_split_conserves_lamports' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms fba_fee_split_conserves_lamports
+
+/-- info: 'Dreggference.VaultInvariants.bonded_fba_lifecycle_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms bonded_fba_lifecycle_sound
+
 /-- info: 'Dreggference.VaultInvariants.third_additive_share_is_unique' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms third_additive_share_is_unique

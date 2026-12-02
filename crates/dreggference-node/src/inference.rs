@@ -423,6 +423,45 @@ impl Ptq1MatrixWorker {
             .expect("nonempty registered tree")[0])
     }
 
+    /// Decode the packed `PTQ1_0` tiles into a row-major `K x N` signed `i16` weight matrix
+    /// (used once offline during thin-client hint and custodian probe precomputation).
+    pub fn decode_int_weights(&self) -> Result<Vec<i16>, InferenceError> {
+        let n = self.n_cols as usize;
+        let tile_cols = n / PTJ1_GROUP;
+        let tiles: Vec<_> = self.weight_tiles.chunks_exact(PTJ1_TILE_BYTES).collect();
+        if tiles.len() != PTJ1_GROUPS * tile_cols {
+            return Err(InferenceError::InvalidMatrixDims(
+                "registered weight tiles required".into(),
+            ));
+        }
+        let mut out = vec![0i16; PTJ1_K * n];
+        for bj in 0..tile_cols {
+            for col_in_tile in 0..PTJ1_GROUP {
+                let c = bj * PTJ1_GROUP + col_in_tile;
+                for bl in 0..PTJ1_GROUPS {
+                    let tile = tiles[bl * tile_cols + bj];
+                    let packed = &tile[col_in_tile * PTQ1_BLOCK_BYTES
+                        ..(col_in_tile + 1) * PTQ1_BLOCK_BYTES];
+                    let scale = i16::from(tile[PTJ1_GROUP * PTQ1_BLOCK_BYTES + col_in_tile] as i8);
+                    let mut row = bl * PTJ1_GROUP;
+                    for (strip, planes) in [(&packed[..16], 5usize), (&packed[16..24], 5), (&packed[24..26], 4)] {
+                        let powers = [1u8, 3, 9, 27, 81];
+                        for &power in &powers[..planes] {
+                            for &b in strip {
+                                let digit = b.wrapping_mul(power);
+                                let trit = ((u16::from(digit) * 3) >> 8) as i16 - 1;
+                                out[row * n + c] = trit * scale;
+                                row += 1;
+                            }
+                        }
+                    }
+                    debug_assert_eq!(row, (bl + 1) * PTJ1_GROUP);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn with_vfhe_proof(mut self, proof_bytes: Vec<u8>) -> Self {
         self.vfhe_proof_fixture = Some(proof_bytes);
         self
@@ -982,273 +1021,1185 @@ pub fn store_matrix_blob(
     Ok(())
 }
 
-/// One-time, full-width additive pad over the exact PTJ1 modulus. The caller
-/// keeps the correction rows private and publishes only the masked matrix.
-pub struct MaskedRows {
-    pub public: Vec<u8>,
+/// Public masked matrix rows (`M x 5120` signed little-endian `i40`) and their `PTJ1` Merkle root.
+#[derive(Clone, Debug)]
+pub struct MaskedMatrixInput {
+    pub public_b_i40: Vec<u8>,
     pub input_root: [u8; 32],
-    private_pad: zeroize::Zeroizing<Vec<u8>>,
 }
-impl MaskedRows {
-    pub fn new(rows: &[u8]) -> Result<Self, InferenceError> {
-        Self::from_pad(rows, Self::sample_pad(rows.len()))
+
+/// Default sublinear thin-client LWE dimension (`d = 256`, `20x` smaller than `K = 5120`).
+pub const DEFAULT_THIN_LWE_DIM: usize = 256;
+/// `Standard128` 5-plane Compact-MLWE dimension matching `hfhss::bonsai_ternary_pouw::D_LWE5`.
+pub const STANDARD128_LWE_DIM: usize = 2560;
+/// Maximum active rows masked under one thin-client secret key (`SAMPLE_CAP5 = 2^16`).
+pub const THIN_CLIENT_SAMPLE_CAP: u64 = 1 << 16;
+/// Freivalds probe count over `Q5 = 251*241*239*233*229` (`229^-17 < 2^-133` soundness).
+pub const CUSTODIAN_PROBE_TAU: usize = 17;
+
+/// Per-request public randomness handle kept by the owner for `O(M * d * N)` unmasking
+/// (`0 B` model weights required at runtime).
+#[derive(Clone, Debug)]
+pub struct ThinClientUnmaskHandle {
+    pub seed_a: [u8; 32],
+    a_mat: Vec<u64>,
+    pub m_rows: usize,
+    pub n_cols: usize,
+    pub delta: u64,
+    pub weight_root: [u8; 32],
+}
+
+/// Reusable thin-client weight hint (`U = S * W mod Q5`, `d x N`, `0 B` model weights at runtime).
+///
+/// Precomputed once per registered model on a trusted setup host; the owner masks signed `int8`
+/// activations as Compact-MLWE `B = centered(A * S + Delta * X + E mod Q5)` (native `PTJ1`
+/// signed-i40 format) and unmasks the worker's `Y = B * W mod Q5` in `O(M * d * N)` operations
+/// via `round(centered(Y - A * U mod Q5) / Delta)` without ever touching the `5120 x N` weights.
+pub struct ThinClientHint {
+    pub weight_root: [u8; 32],
+    pub n_cols: u32,
+    pub lwe_dim: u32,
+    pub delta: u64,
+    pub col_l1_max: u64,
+    sk_seed: zeroize::Zeroizing<[u8; 32]>,
+    pub row_counter: u64,
+    /// Precomputed `U = S * W mod Q5` (`lwe_dim x n_cols`, row-major `u64` in `[0, Q5)`).
+    hint_u: zeroize::Zeroizing<Vec<u64>>,
+}
+
+fn expand_ternary_s_row(sk_seed: &[u8; 32], d_idx: usize) -> [i8; PTJ1_K] {
+    let mut h = TurboShake256::new(0x56);
+    h.absorb(b"dreggference/thin-hint/S/v1")
+        .absorb(sk_seed)
+        .absorb_u64(d_idx as u64);
+    let mut st = h.reader();
+    let mut row = [0i8; PTJ1_K];
+    for v in &mut row {
+        // Rejection-sampled ternary in {-1, 0, +1} with +-1 probability 1/6 each (matching hfhss coheld5).
+        let b = loop {
+            let x = st.next_byte();
+            if x < 252 {
+                break x % 6;
+            }
+        };
+        *v = match b {
+            0 => -1,
+            1 => 1,
+            _ => 0,
+        };
     }
-    fn sample_pad(len: usize) -> zeroize::Zeroizing<Vec<u8>> {
-        use rand_core::{OsRng, RngCore};
-        let mut pad = zeroize::Zeroizing::new(Vec::with_capacity(len));
-        let q = PTJ1_Q5 as u64;
-        let threshold = q.wrapping_neg() % q;
-        for _ in 0..len / 5 {
-            let r = loop {
-                let sample = OsRng.next_u64();
+    row
+}
+
+fn expand_uniform_q5_mat(seed_a: &[u8; 32], rows: usize, cols: usize) -> Vec<u64> {
+    let q = PTJ1_Q5 as u64;
+    let threshold = q.wrapping_neg() % q;
+    let mut out = vec![0u64; rows * cols];
+    for r in 0..rows {
+        let mut h = TurboShake256::new(0x57);
+        h.absorb(b"dreggference/thin-hint/A/v1")
+            .absorb(seed_a)
+            .absorb_u64(r as u64);
+        let mut st = h.reader();
+        for c in 0..cols {
+            let v = loop {
+                let mut bytes = [0u8; 8];
+                for b in &mut bytes {
+                    *b = st.next_byte();
+                }
+                let sample = u64::from_le_bytes(bytes);
                 if sample >= threshold {
-                    break (sample % q) as i64;
+                    break sample % q;
                 }
             };
-            let centered = if r > PTJ1_Q5 / 2 { r - PTJ1_Q5 } else { r };
-            pad.extend_from_slice(&centered.to_le_bytes()[..5]);
+            out[r * cols + c] = v;
         }
-        pad
     }
+    out
+}
 
-    fn from_pad(rows: &[u8], pad: zeroize::Zeroizing<Vec<u8>>) -> Result<Self, InferenceError> {
-        if rows.is_empty() || rows.len() % (5 * PTJ1_K) != 0 || rows.len() != pad.len() {
+fn compute_rows_merkle_root(public_b_i40: &[u8]) -> [u8; 32] {
+    let leaves: Vec<_> = public_b_i40
+        .chunks_exact(5 * PTJ1_K)
+        .enumerate()
+        .map(|(i, row)| sha256_parts(&[PTJ1_ROW_DOMAIN, &(i as u32).to_le_bytes(), row]))
+        .collect();
+    build_merkle_tree(&leaves, sha256_matrix_node)
+        .last()
+        .unwrap()[0]
+}
+
+fn compute_output_merkle_root(vals: &[u64], n: usize) -> [u8; 32] {
+    let leaves: Vec<_> = vals
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            sha256_parts(&[
+                PTJ1_OUTPUT_DOMAIN,
+                &((i / n) as u32).to_le_bytes(),
+                &((i % n) as u32).to_le_bytes(),
+                &v.to_le_bytes(),
+            ])
+        })
+        .collect();
+    build_merkle_tree(&leaves, sha256_matrix_node)
+        .last()
+        .unwrap()[0]
+}
+
+fn round_div_i128(v: i128, delta: i128) -> i64 {
+    let half = delta / 2;
+    let q = if v >= 0 {
+        (v + half) / delta
+    } else {
+        -((-v + half) / delta)
+    };
+    q as i64
+}
+
+impl ThinClientHint {
+    /// Precompute a reusable thin-client hint `U = S * W mod Q5` once per registered model.
+    pub fn precompute(worker: &Ptq1MatrixWorker, lwe_dim: usize) -> Result<Self, InferenceError> {
+        use rand_core::{OsRng, RngCore};
+        if lwe_dim == 0 || lwe_dim >= PTJ1_K {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "lwe_dim must lie in 1..{PTJ1_K}, got {lwe_dim}"
+            )));
+        }
+        let weight_root = worker.weight_root()?;
+        let n = worker.n_cols as usize;
+        let w = worker.decode_int_weights()?;
+        let mut col_l1_max = 0u64;
+        for c in 0..n {
+            let mut l1 = 0u64;
+            for k in 0..PTJ1_K {
+                l1 += w[k * n + c].unsigned_abs() as u64;
+            }
+            col_l1_max = col_l1_max.max(l1);
+        }
+        let delta = (2u64.saturating_mul(col_l1_max).saturating_add(1))
+            .checked_next_power_of_two()
+            .ok_or_else(|| InferenceError::InvalidMatrixDims("delta overflow".into()))?;
+        if 2u128 * (delta as u128) >= PTJ1_Q5 as u128 {
             return Err(InferenceError::InvalidMatrixDims(
-                "expected complete i40 rows and matching pad".into(),
+                "weight L1 norm exceeds Q5 headroom".into(),
             ));
         }
-        let mut public = Vec::with_capacity(rows.len());
-        for (input, mask) in rows.chunks_exact(5).zip(pad.chunks_exact(5)) {
-            let v = (signed_i40(input) + signed_i40(mask)).rem_euclid(PTJ1_Q5);
-            let centered = if v > PTJ1_Q5 / 2 { v - PTJ1_Q5 } else { v };
-            public.extend_from_slice(&centered.to_le_bytes()[..5]);
+
+        let mut sk_seed = zeroize::Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *sk_seed);
+
+        let mut hint_u = zeroize::Zeroizing::new(vec![0u64; lwe_dim * n]);
+        let mut acc = vec![0i64; n];
+        for d in 0..lwe_dim {
+            let s_row = expand_ternary_s_row(&sk_seed, d);
+            acc.fill(0);
+            for k in 0..PTJ1_K {
+                let sv = s_row[k];
+                if sv == 0 {
+                    continue;
+                }
+                let w_row = &w[k * n..(k + 1) * n];
+                if sv == 1 {
+                    for (a, &wv) in acc.iter_mut().zip(w_row) {
+                        *a += i64::from(wv);
+                    }
+                } else {
+                    for (a, &wv) in acc.iter_mut().zip(w_row) {
+                        *a -= i64::from(wv);
+                    }
+                }
+            }
+            for c in 0..n {
+                hint_u[d * n + c] = acc[c].rem_euclid(PTJ1_Q5) as u64;
+            }
         }
-        let leaves: Vec<_> = public
-            .chunks_exact(5 * PTJ1_K)
-            .enumerate()
-            .map(|(i, row)| sha256_parts(&[PTJ1_ROW_DOMAIN, &(i as u32).to_le_bytes(), row]))
-            .collect();
-        let root = build_merkle_tree(&leaves, sha256_matrix_node)
-            .last()
-            .unwrap()[0];
         Ok(Self {
-            public,
-            input_root: root,
-            private_pad: pad,
-        })
-    }
-    pub fn recover(
-        &self,
-        worker: &Ptq1MatrixWorker,
-        model_root: [u8; 32],
-        output_root: [u8; 32],
-        masked: &[u64],
-    ) -> Result<Vec<u64>, InferenceError> {
-        MatrixCorrection::prepare(worker, model_root, &self.private_pad)?
-            .recover(output_root, masked)
-    }
-}
-
-/// Offline one-time additive mask and its product with the registered weights.
-pub struct MatrixHint {
-    pad: zeroize::Zeroizing<Vec<u8>>,
-    correction: MatrixCorrection,
-    root: [u8; 32],
-}
-
-pub struct MatrixCorrection {
-    rows: u32,
-    cols: u32,
-    product: zeroize::Zeroizing<Vec<u64>>,
-}
-
-impl MatrixHint {
-    pub fn prepare(worker: &Ptq1MatrixWorker) -> Result<Self, InferenceError> {
-        let root = worker.weight_root()?;
-        let len = usize::try_from(worker.m_rows)
-            .unwrap()
-            .checked_mul(5 * PTJ1_K)
-            .ok_or_else(|| InferenceError::InvalidMatrixDims("hint dimensions overflow".into()))?;
-        let pad = MaskedRows::sample_pad(len);
-        let correction = MatrixCorrection::prepare(worker, root, &pad)?;
-        Ok(Self {
-            pad,
-            correction,
-            root,
+            weight_root,
+            n_cols: worker.n_cols,
+            lwe_dim: lwe_dim as u32,
+            delta,
+            col_l1_max,
+            sk_seed,
+            row_counter: 0,
+            hint_u,
         })
     }
 
-    pub fn write_new(&self, path: &std::path::Path) -> Result<(), InferenceError> {
+    pub fn write_file(&self, path: &std::path::Path) -> Result<(), InferenceError> {
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(std::path::Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(b"PMH1")?;
-        file.write_all(&self.root)?;
-        file.write_all(&self.correction.rows.to_le_bytes())?;
-        file.write_all(&self.correction.cols.to_le_bytes())?;
-        file.write_all(&self.pad)?;
-        for value in self.correction.product.iter() {
-            file.write_all(&value.to_le_bytes())?;
+        file.write_all(b"TCH1")?;
+        file.write_all(&self.weight_root)?;
+        file.write_all(&self.n_cols.to_le_bytes())?;
+        file.write_all(&self.lwe_dim.to_le_bytes())?;
+        file.write_all(&self.delta.to_le_bytes())?;
+        file.write_all(&self.col_l1_max.to_le_bytes())?;
+        file.write_all(&self.row_counter.to_le_bytes())?;
+        file.write_all(&*self.sk_seed)?;
+        for &v in self.hint_u.iter() {
+            file.write_all(&v.to_le_bytes())?;
         }
         file.as_file().sync_all()?;
-        file.persist_noclobber(path).map_err(|e| e.error)?;
+        file.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 
-    /// Atomically consume the selected private file before publishing masked rows.
-    pub fn consume(
+    pub fn load_file(
         path: &std::path::Path,
-        rows: u32,
-        cols: u32,
-        root: [u8; 32],
+        expected_n: u32,
+        expected_root: [u8; 32],
     ) -> Result<Self, InferenceError> {
         use std::io::Read;
         let invalid =
-            || InferenceError::InvalidMatrixDims("hint differs from the registered model".into());
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
-        let claim = tempfile::tempdir_in(dir)?;
-        let claimed = claim.path().join("used");
-        std::fs::rename(path, &claimed)?;
-        let mut file = std::fs::File::open(&claimed)?;
-        let mut header = [0; 44];
-        file.read_exact(&mut header)?;
-        if &header[..4] != b"PMH1"
-            || header[4..36] != root
-            || header[36..40] != rows.to_le_bytes()
-            || header[40..44] != cols.to_le_bytes()
+            || InferenceError::InvalidMatrixDims("thin-client hint mismatch or corrupt".into());
+        let mut file = std::fs::File::open(path)?;
+        let mut hdr = [0u8; 100];
+        file.read_exact(&mut hdr)?;
+        if &hdr[..4] != b"TCH1"
+            || hdr[4..36] != expected_root
+            || u32::from_le_bytes(hdr[36..40].try_into().unwrap()) != expected_n
         {
             return Err(invalid());
         }
-        let pad_len = (rows as usize)
-            .checked_mul(5 * PTJ1_K)
-            .ok_or_else(invalid)?;
-        let cells = (rows as usize)
-            .checked_mul(cols as usize)
-            .ok_or_else(invalid)?;
-        let bytes = cells
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(pad_len))
-            .and_then(|n| n.checked_add(44))
-            .ok_or_else(invalid)?;
-        if file.metadata()?.len() != bytes as u64 {
+        let lwe_dim = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
+        let delta = u64::from_le_bytes(hdr[44..52].try_into().unwrap());
+        let col_l1_max = u64::from_le_bytes(hdr[52..60].try_into().unwrap());
+        let row_counter = u64::from_le_bytes(hdr[60..68].try_into().unwrap());
+        let mut sk_seed = zeroize::Zeroizing::new([0u8; 32]);
+        sk_seed.copy_from_slice(&hdr[68..100]);
+        if lwe_dim == 0 || (lwe_dim as usize) >= PTJ1_K || delta == 0 {
             return Err(invalid());
         }
-        let mut pad = zeroize::Zeroizing::new(vec![0; pad_len]);
-        file.read_exact(&mut pad)?;
-        let mut product = zeroize::Zeroizing::new(Vec::with_capacity(cells));
-        let mut value = [0; 8];
+        let cells = (lwe_dim as usize)
+            .checked_mul(expected_n as usize)
+            .ok_or_else(invalid)?;
+        let expected_bytes = 100u64 + (cells as u64) * 8;
+        if file.metadata()?.len() != expected_bytes {
+            return Err(invalid());
+        }
+        let mut hint_u = zeroize::Zeroizing::new(Vec::with_capacity(cells));
         let mut reader = std::io::BufReader::new(file);
+        let mut word = [0u8; 8];
         for _ in 0..cells {
-            reader.read_exact(&mut value)?;
-            let w = u64::from_le_bytes(value);
-            if w >= PTJ1_Q5 as u64 {
+            reader.read_exact(&mut word)?;
+            let v = u64::from_le_bytes(word);
+            if v >= PTJ1_Q5 as u64 {
                 return Err(invalid());
             }
-            product.push(w);
+            hint_u.push(v);
         }
         Ok(Self {
-            root,
-            pad,
-            correction: MatrixCorrection {
-                rows,
-                cols,
-                product,
-            },
+            weight_root: expected_root,
+            n_cols: expected_n,
+            lwe_dim,
+            delta,
+            col_l1_max,
+            sk_seed,
+            row_counter,
+            hint_u,
         })
     }
 
-    pub fn mask(
-        self,
-        rows: &[u8],
-        root: [u8; 32],
-    ) -> Result<(MaskedRows, MatrixCorrection), InferenceError> {
-        if self.root != root {
+    /// Mask `m_rows` signed `int8` rows (`m_rows * 5120`) into Compact-MLWE `PTJ1` signed-i40
+    /// rows `B = centered(A * S + Delta * X + E mod Q5)` using `0 B` of model weights.
+    pub fn mask_int8_rows(
+        &mut self,
+        x_i8: &[i8],
+        m_rows: usize,
+    ) -> Result<(MaskedMatrixInput, ThinClientUnmaskHandle), InferenceError> {
+        use rand_core::{OsRng, RngCore};
+        if m_rows == 0 || x_i8.len() != m_rows * PTJ1_K {
             return Err(InferenceError::InvalidMatrixDims(
-                "hint weight root mismatch".into(),
+                "expected m_rows * 5120 signed int8 input values".into(),
             ));
         }
-        Ok((MaskedRows::from_pad(rows, self.pad)?, self.correction))
-    }
-}
-
-impl MatrixCorrection {
-    fn prepare(
-        worker: &Ptq1MatrixWorker,
-        model_root: [u8; 32],
-        pad: &[u8],
-    ) -> Result<Self, InferenceError> {
-        let mut request = InferenceRequest {
-            job_id: 0,
-            model_id: 0,
-            mode: JobMode::Optimistic,
-            prompt: pad.to_vec(),
-            model_ptq1_root: model_root,
-        };
-        let result = worker.execute_ptj1(&request, 0, 0);
-        zeroize::Zeroize::zeroize(&mut request.prompt);
-        let result = result?;
-        Ok(Self {
-            rows: worker.m_rows,
-            cols: worker.n_cols,
-            product: zeroize::Zeroizing::new(result.masked_output),
-        })
-    }
-
-    pub fn recover(
-        &self,
-        output_root: [u8; 32],
-        masked: &[u64],
-    ) -> Result<Vec<u64>, InferenceError> {
-        if masked.iter().any(|v| *v >= PTJ1_Q5 as u64) {
+        let next_counter = self
+            .row_counter
+            .checked_add(m_rows as u64)
+            .ok_or_else(|| InferenceError::InvalidMatrixDims("row counter overflow".into()))?;
+        if next_counter > THIN_CLIENT_SAMPLE_CAP {
             return Err(InferenceError::InvalidMatrixDims(
-                "noncanonical masked output".into(),
+                "thin-client key sample cap exceeded; rotate hint key".into(),
             ));
         }
-        let n = self.cols as usize;
-        if masked.len()
-            != (self.rows as usize)
-                .checked_mul(n)
-                .ok_or_else(|| InferenceError::InvalidMatrixDims("dimensions overflow".into()))?
-        {
-            return Err(InferenceError::InvalidMatrixDims(
-                "output dimensions differ".into(),
-            ));
-        }
-        let leaves: Vec<_> = masked
+        let max_abs_x = x_i8
             .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                sha256_parts(&[
-                    PTJ1_OUTPUT_DOMAIN,
-                    &((i / n) as u32).to_le_bytes(),
-                    &((i % n) as u32).to_le_bytes(),
-                    &v.to_le_bytes(),
-                ])
-            })
-            .collect();
-        if build_merkle_tree(&leaves, sha256_matrix_node)
-            .last()
-            .unwrap()[0]
-            != output_root
-        {
+            .map(|&v| v.unsigned_abs() as u128)
+            .max()
+            .unwrap_or(0);
+        let max_total = max_abs_x
+            .saturating_mul(self.col_l1_max as u128)
+            .saturating_mul(self.delta as u128)
+            .saturating_add(self.col_l1_max as u128);
+        if max_total >= (PTJ1_Q5 as u128) / 2 {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "activation magnitude {max_abs_x} exceeds exact Q5 wrap-free bound"
+            )));
+        }
+
+        let d = self.lwe_dim as usize;
+        let mut seed_a = [0u8; 32];
+        OsRng.fill_bytes(&mut seed_a);
+        let a_mat = expand_uniform_q5_mat(&seed_a, m_rows, d);
+
+        let q = PTJ1_Q5 as u128;
+        let mut b_acc = vec![0u128; m_rows * PTJ1_K];
+        for di in 0..d {
+            let s_row = expand_ternary_s_row(&self.sk_seed, di);
+            for r in 0..m_rows {
+                let av = a_mat[r * d + di] as u128;
+                if av == 0 {
+                    continue;
+                }
+                let neg_av = q - av;
+                let dst = &mut b_acc[r * PTJ1_K..(r + 1) * PTJ1_K];
+                for k in 0..PTJ1_K {
+                    match s_row[k] {
+                        1 => dst[k] += av,
+                        -1 => dst[k] += neg_av,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Add Delta * X + fresh OS ternary noise E (|e| <= 1, +-1 w.p. 1/4 each) and pack i40.
+        let mut noise_seed = zeroize::Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *noise_seed);
+        let mut nh = TurboShake256::new(0x58);
+        nh.absorb(b"dreggference/thin-hint/E/v1")
+            .absorb(&*noise_seed)
+            .absorb_u64(self.row_counter);
+        let mut nr = nh.reader();
+
+        let mut public_b_i40 = Vec::with_capacity(m_rows * 5 * PTJ1_K);
+        for i in 0..(m_rows * PTJ1_K) {
+            let nb = nr.next_byte() & 3;
+            let e: i64 = match nb {
+                0 => -1,
+                1 => 1,
+                _ => 0,
+            };
+            let msg_noise = (i64::from(x_i8[i]) * (self.delta as i64) + e).rem_euclid(PTJ1_Q5);
+            let v = ((b_acc[i] + msg_noise as u128) % q) as i64;
+            let centered = if v > PTJ1_Q5 / 2 { v - PTJ1_Q5 } else { v };
+            public_b_i40.extend_from_slice(&centered.to_le_bytes()[..5]);
+        }
+        let input_root = compute_rows_merkle_root(&public_b_i40);
+        self.row_counter = next_counter;
+        Ok((
+            MaskedMatrixInput {
+                public_b_i40,
+                input_root,
+            },
+            ThinClientUnmaskHandle {
+                seed_a,
+                a_mat,
+                m_rows,
+                n_cols: self.n_cols as usize,
+                delta: self.delta,
+                weight_root: self.weight_root,
+            },
+        ))
+    }
+
+    /// Sublinear `O(M * d * N)` thin-client unmasking (`0 B` model weights at runtime):
+    /// verifies `output_root`, subtracts `A * U mod Q5`, and rounds by `Delta` to recover exact `X * W`.
+    pub fn unmask(
+        &self,
+        handle: &ThinClientUnmaskHandle,
+        output_root: [u8; 32],
+        masked_y_q5: &[u64],
+    ) -> Result<Vec<i64>, InferenceError> {
+        let q = PTJ1_Q5 as u64;
+        if handle.weight_root != self.weight_root || handle.n_cols != self.n_cols as usize {
+            return Err(InferenceError::InvalidMatrixDims(
+                "unmask handle does not match thin-client hint".into(),
+            ));
+        }
+        let m = handle.m_rows;
+        let n = handle.n_cols;
+        let d = self.lwe_dim as usize;
+        if masked_y_q5.len() != m * n || masked_y_q5.iter().any(|&v| v >= q) {
+            return Err(InferenceError::InvalidMatrixDims(
+                "noncanonical or wrong-sized masked output".into(),
+            ));
+        }
+        if compute_output_merkle_root(masked_y_q5, n) != output_root {
             return Err(InferenceError::InvalidMatrixDims(
                 "output root differs from settlement".into(),
             ));
         }
-        if masked.len() != self.product.len() {
+        let mut out = Vec::with_capacity(m * n);
+        let q128 = PTJ1_Q5 as u128;
+        let half_q = (PTJ1_Q5 / 2) as i128;
+        let delta128 = handle.delta as i128;
+        for r in 0..m {
+            let mut au = vec![0u128; n];
+            for di in 0..d {
+                let av = handle.a_mat[r * d + di] as u128;
+                let u_row = &self.hint_u[di * n..(di + 1) * n];
+                for c in 0..n {
+                    au[c] += av * (u_row[c] as u128);
+                }
+            }
+            for c in 0..n {
+                let au_mod = (au[c] % q128) as u64;
+                let y = masked_y_q5[r * n + c];
+                let diff = if y >= au_mod { y - au_mod } else { y + q - au_mod };
+                let centered = if (diff as i128) > half_q {
+                    (diff as i128) - (q as i128)
+                } else {
+                    diff as i128
+                };
+                out.push(round_div_i128(centered, delta128));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Zero-weight custodian Freivalds right-projection verifier (`TAU = 17`, `229^-17 < 2^-133`
+/// active soundness over `Q5`).
+///
+/// Precomputes `WR = W * R mod Q5` (`5120 x 17`) once per model and drops `W`, replacing
+/// all 3 custodians' redundant `M x 5120 x N` full matmuls with `O(M * (K + N) * 17)` probes
+/// and fail-closed probe-key retirement upon first mismatch.
+#[derive(Clone, Debug)]
+pub struct CustodianProbeVerifier {
+    pub weight_root: [u8; 32],
+    pub m_rows: u32,
+    pub n_cols: u32,
+    /// Secret probes `R` (`n_cols x CUSTODIAN_PROBE_TAU`, row-major mod `Q5`).
+    r_mat: Vec<u64>,
+    /// Precomputed `W * R mod Q5` (`PTJ1_K x CUSTODIAN_PROBE_TAU`, row-major mod `Q5`).
+    wr_mat: Vec<u64>,
+    retired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CustodianProbeVerifier {
+    /// Precompute secret Freivalds probes `(R, W * R mod Q5)` once per registered model.
+    pub fn precompute(worker: &Ptq1MatrixWorker) -> Result<Self, InferenceError> {
+        use rand_core::{OsRng, RngCore};
+        let weight_root = worker.weight_root()?;
+        let n = worker.n_cols as usize;
+        let w = worker.decode_int_weights()?;
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let r_mat = expand_uniform_q5_mat(&seed, n, CUSTODIAN_PROBE_TAU);
+        let mut wr_mat = vec![0u64; PTJ1_K * CUSTODIAN_PROBE_TAU];
+        let q = PTJ1_Q5 as i128;
+        for k in 0..PTJ1_K {
+            let w_row = &w[k * n..(k + 1) * n];
+            let dst = &mut wr_mat[k * CUSTODIAN_PROBE_TAU..(k + 1) * CUSTODIAN_PROBE_TAU];
+            let mut acc = [0i128; CUSTODIAN_PROBE_TAU];
+            for c in 0..n {
+                let wv = i128::from(w_row[c]);
+                if wv == 0 {
+                    continue;
+                }
+                let r_row = &r_mat[c * CUSTODIAN_PROBE_TAU..(c + 1) * CUSTODIAN_PROBE_TAU];
+                for t in 0..CUSTODIAN_PROBE_TAU {
+                    acc[t] += wv * (r_row[t] as i128);
+                }
+            }
+            for t in 0..CUSTODIAN_PROBE_TAU {
+                dst[t] = acc[t].rem_euclid(q) as u64;
+            }
+        }
+        Ok(Self {
+            weight_root,
+            m_rows: worker.m_rows,
+            n_cols: worker.n_cols,
+            r_mat,
+            wr_mat,
+            retired: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn write_file(&self, path: &std::path::Path) -> Result<(), InferenceError> {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(b"CPV1")?;
+        file.write_all(&self.weight_root)?;
+        file.write_all(&self.m_rows.to_le_bytes())?;
+        file.write_all(&self.n_cols.to_le_bytes())?;
+        for &v in &self.r_mat {
+            file.write_all(&v.to_le_bytes())?;
+        }
+        for &v in &self.wr_mat {
+            file.write_all(&v.to_le_bytes())?;
+        }
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    pub fn load_file(path: &std::path::Path) -> Result<Self, InferenceError> {
+        use std::io::Read;
+        let invalid = || InferenceError::InvalidMatrixDims("corrupt custodian probe file".into());
+        let mut file = std::fs::File::open(path)?;
+        let mut hdr = [0u8; 44];
+        file.read_exact(&mut hdr)?;
+        if &hdr[..4] != b"CPV1" {
+            return Err(invalid());
+        }
+        let weight_root: [u8; 32] = hdr[4..36].try_into().unwrap();
+        let m_rows = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
+        let n_cols = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
+        if m_rows == 0 || n_cols == 0 || (n_cols as usize) % PTJ1_GROUP != 0 {
+            return Err(invalid());
+        }
+        let r_len = (n_cols as usize) * CUSTODIAN_PROBE_TAU;
+        let wr_len = PTJ1_K * CUSTODIAN_PROBE_TAU;
+        let expected_bytes = 44u64 + ((r_len + wr_len) as u64) * 8;
+        if file.metadata()?.len() != expected_bytes {
+            return Err(invalid());
+        }
+        let mut reader = std::io::BufReader::new(file);
+        let mut read_vec = |len: usize| -> Result<Vec<u64>, InferenceError> {
+            let mut out = Vec::with_capacity(len);
+            let mut w = [0u8; 8];
+            for _ in 0..len {
+                reader.read_exact(&mut w)?;
+                let v = u64::from_le_bytes(w);
+                if v >= PTJ1_Q5 as u64 {
+                    return Err(invalid());
+                }
+                out.push(v);
+            }
+            Ok(out)
+        };
+        let r_mat = read_vec(r_len)?;
+        let wr_mat = read_vec(wr_len)?;
+        Ok(Self {
+            weight_root,
+            m_rows,
+            n_cols,
+            r_mat,
+            wr_mat,
+            retired: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Sublinear `O(M * (K + N) * 17)` Freivalds verification (`0 B` weights at runtime):
+    /// authenticates both Merkle roots and checks `B * (W * R) == Y * R (mod Q5)`.
+    /// Retires this probe set fail-closed on the first arithmetic mismatch.
+    pub fn verify_worker_output(
+        &self,
+        expected_weight_root: [u8; 32],
+        input_root: [u8; 32],
+        output_root: [u8; 32],
+        b_i40: &[u8],
+        y_q5: &[u64],
+    ) -> bool {
+        if self.is_retired() || self.weight_root != expected_weight_root {
+            return false;
+        }
+        let m = self.m_rows as usize;
+        let n = self.n_cols as usize;
+        if b_i40.len() != m * 5 * PTJ1_K || y_q5.len() != m * n {
+            return false;
+        }
+        let q = PTJ1_Q5 as u64;
+        if y_q5.iter().any(|&v| v >= q) {
+            return false;
+        }
+        if compute_rows_merkle_root(b_i40) != input_root
+            || compute_output_merkle_root(y_q5, n) != output_root
+        {
+            return false;
+        }
+        let q128 = PTJ1_Q5 as i128;
+        for row_idx in 0..m {
+            let row_b = &b_i40[row_idx * 5 * PTJ1_K..(row_idx + 1) * 5 * PTJ1_K];
+            let row_y = &y_q5[row_idx * n..(row_idx + 1) * n];
+            let mut lhs = [0i128; CUSTODIAN_PROBE_TAU];
+            for (k, word) in row_b.chunks_exact(5).enumerate() {
+                let bv = i128::from(signed_i40(word));
+                if bv == 0 {
+                    continue;
+                }
+                let wr_row = &self.wr_mat[k * CUSTODIAN_PROBE_TAU..(k + 1) * CUSTODIAN_PROBE_TAU];
+                for t in 0..CUSTODIAN_PROBE_TAU {
+                    lhs[t] += bv * (wr_row[t] as i128);
+                }
+            }
+            let mut rhs = [0u128; CUSTODIAN_PROBE_TAU];
+            for c in 0..n {
+                let yv = row_y[c] as u128;
+                if yv == 0 {
+                    continue;
+                }
+                let r_row = &self.r_mat[c * CUSTODIAN_PROBE_TAU..(c + 1) * CUSTODIAN_PROBE_TAU];
+                for t in 0..CUSTODIAN_PROBE_TAU {
+                    rhs[t] += yv * (r_row[t] as u128);
+                }
+            }
+            for t in 0..CUSTODIAN_PROBE_TAU {
+                let l = lhs[t].rem_euclid(q128) as u64;
+                let r = (rhs[t] % (q as u128)) as u64;
+                if l != r {
+                    self.retired
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+// ===============================================================================================
+// Single-Plane Exact Mersenne M31 LPN-PoUW Delegation (matching hfhss::lpn_mask)
+// ===============================================================================================
+
+/// Mersenne prime `M31 = 2^31 - 1`.
+pub const M31: u64 = (1u64 << 31) - 1;
+/// Default LPN secret dimension `n1 = 1024` matching `hfhss::lpn_mask::N1`.
+pub const LPN_N1: usize = 1024;
+/// Required `-log2` dual-distinguisher advantage per check (`hfhss::lpn_mask::DUAL_BITS`).
+pub const LPN_DUAL_BITS: f64 = 130.0;
+pub const LPN_DUAL_FLOOR_SLACK: f64 = 40.0;
+/// Secret Freivalds probes per custodian pair (`M31^-4 < 2^-123` active soundness).
+pub const LPN_PAIR_PROBES: usize = 4;
+
+#[inline(always)]
+pub fn red31(x: u64) -> u64 {
+    let r = (x & M31) + (x >> 31);
+    let r = (r & M31) + (r >> 31);
+    if r >= M31 { r - M31 } else { r }
+}
+
+#[inline(always)]
+pub fn red31_i64(x: i64) -> u64 {
+    let r = red31(x.unsigned_abs());
+    if x < 0 && r != 0 { M31 - r } else { r }
+}
+
+#[inline(always)]
+fn add31(a: u64, b: u64) -> u64 {
+    let s = a + b;
+    if s >= M31 { s - M31 } else { s }
+}
+
+#[inline(always)]
+fn sub31(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { a + M31 - b }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LpnM31Params {
+    pub k: usize,
+    pub n1: usize,
+    pub t: usize,
+}
+
+impl LpnM31Params {
+    pub fn miss_log2(&self, m: usize) -> f64 {
+        assert!(m + self.t < self.k);
+        let (k, t) = (self.k as f64, self.t as f64);
+        (0..m)
+            .map(|i| ((k - t - i as f64) / (k - i as f64)).log2())
+            .sum()
+    }
+
+    pub fn dual_floor(&self) -> usize {
+        let (lp, lp1) = ((M31 as f64).log2(), ((M31 - 1) as f64).log2());
+        let mut lg_choose = 0f64;
+        let mut acc = f64::NEG_INFINITY;
+        for w in 1..=self.k {
+            lg_choose += ((self.k - w + 1) as f64 / w as f64).log2();
+            let e = lg_choose + (w - 1) as f64 * lp1 - self.n1 as f64 * lp;
+            let next = if acc == f64::NEG_INFINITY {
+                e
+            } else {
+                acc.max(e) + (1.0 + 2f64.powf(-(acc - e).abs())).log2()
+            };
+            if next > -LPN_DUAL_FLOOR_SLACK {
+                return w;
+            }
+            acc = next;
+        }
+        self.k
+    }
+
+    pub fn dual_log2(&self) -> f64 {
+        self.miss_log2(self.dual_floor())
+    }
+
+    pub fn deployed(k: usize) -> Self {
+        assert!(k > 2 * LPN_N1);
+        let mut p = Self {
+            k,
+            n1: LPN_N1,
+            t: 1,
+        };
+        let m = p.dual_floor();
+        while p.miss_log2(m) > -LPN_DUAL_BITS {
+            p.t += 1;
+            assert!(p.n1 + 1 + p.t < k);
+        }
+        p
+    }
+}
+
+fn expand_m31_stream(seed: &[u8; 32], label: &[u8], idx: u64, len: usize) -> Vec<u32> {
+    let mut h = TurboShake256::new(0x59);
+    h.absorb(label).absorb(seed).absorb_u64(idx);
+    let mut st = h.reader();
+    let mut out = Vec::with_capacity(len);
+    let thresh = (u32::MAX as u64 + 1) - ((u32::MAX as u64 + 1) % M31);
+    while out.len() < len {
+        let mut b = [0u8; 4];
+        for x in &mut b {
+            *x = st.next_byte();
+        }
+        let v = u32::from_le_bytes(b) as u64;
+        if v < thresh {
+            out.push((v % M31) as u32);
+        }
+    }
+    out
+}
+
+/// Public reusable `M31` LPN weight hint `U = L^T * W mod M31` (`n1 x N`).
+pub struct LpnM31WeightHint {
+    pub params: LpnM31Params,
+    pub n_cols: usize,
+    pub weight_root: [u8; 32],
+    pub l_seed: [u8; 32],
+    /// Public `L^T` (`n1 x K`, row-major mod `M31`).
+    pub lt: Vec<u32>,
+    /// Precomputed `U = L^T * W mod M31` (`n1 x N`, row-major mod `M31`).
+    pub ltw: Vec<u32>,
+    /// Decoded `W` kept for sparse `t`-row noise cancellation (`t << K`).
+    w_int: Vec<i16>,
+}
+
+impl LpnM31WeightHint {
+    pub fn precompute(
+        worker: &Ptq1MatrixWorker,
+        params: LpnM31Params,
+        l_seed: [u8; 32],
+    ) -> Result<Self, InferenceError> {
+        if params.k != PTJ1_K || params.n1 == 0 || params.t == 0 || params.n1 + 1 + params.t >= PTJ1_K
+        {
             return Err(InferenceError::InvalidMatrixDims(
-                "output dimensions differ".into(),
+                "invalid LPN-M31 parameters".into(),
             ));
         }
-        Ok(masked
+        let weight_root = worker.weight_root()?;
+        let n = worker.n_cols as usize;
+        let w = worker.decode_int_weights()?;
+        for c in 0..n {
+            let l1: u64 = (0..PTJ1_K).map(|k| w[k * n + c].unsigned_abs() as u64).sum();
+            if 2 * 128 * l1 >= M31 {
+                return Err(InferenceError::InvalidMatrixDims(
+                    "weight L1 norm exceeds exact M31 lift bound".into(),
+                ));
+            }
+        }
+        let mut lt = Vec::with_capacity(params.n1 * PTJ1_K);
+        let mut ltw = vec![0u32; params.n1 * n];
+        let mut acc = vec![0i64; n];
+        for i in 0..params.n1 {
+            let row = expand_m31_stream(&l_seed, b"dreggference/lpn-m31/L", i as u64, PTJ1_K);
+            acc.fill(0);
+            for k in 0..PTJ1_K {
+                let lv = row[k] as i64;
+                if lv == 0 {
+                    continue;
+                }
+                let w_row = &w[k * n..(k + 1) * n];
+                for c in 0..n {
+                    acc[c] += lv * i64::from(w_row[c]);
+                }
+            }
+            for c in 0..n {
+                ltw[i * n + c] = red31_i64(acc[c]) as u32;
+            }
+            lt.extend_from_slice(&row);
+        }
+        Ok(Self {
+            params,
+            n_cols: n,
+            weight_root,
+            l_seed,
+            lt,
+            ltw,
+            w_int: w,
+        })
+    }
+
+    /// Mask `m_rows` signed `int8` rows via `X' = X + H * L^T + S_sparse mod M31` and
+    /// precompute the exact sublinear correction `C = H * U + S_sparse * W mod M31`
+    /// (cost `(n1 + t) / K` of a full matmul, zero noise, zero rounding!).
+    pub fn mask_rows(&self, x_i8: &[i8], m_rows: usize) -> Result<(Vec<u32>, Vec<u32>), InferenceError> {
+        use rand_core::{OsRng, RngCore};
+        if m_rows == 0 || x_i8.len() != m_rows * PTJ1_K {
+            return Err(InferenceError::InvalidMatrixDims(
+                "expected m_rows * 5120 int8 rows".into(),
+            ));
+        }
+        let n1 = self.params.n1;
+        let t = self.params.t;
+        let n = self.n_cols;
+        let mut row_seed = zeroize::Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *row_seed);
+
+        let mut x_masked = vec![0u32; m_rows * PTJ1_K];
+        let mut corr = vec![0u32; m_rows * n];
+        for r in 0..m_rows {
+            let h_vec = expand_m31_stream(&row_seed, b"dreggference/lpn-m31/H", r as u64, n1);
+            // Sparse noise S_r with exactly `t` distinct nonzero coordinates in [0, K).
+            let mut sh = TurboShake256::new(0x5A);
+            sh.absorb(b"dreggference/lpn-m31/S")
+                .absorb(&*row_seed)
+                .absorb_u64(r as u64);
+            let mut sr = sh.reader();
+            let mut seen = vec![false; PTJ1_K];
+            let mut sparse = Vec::with_capacity(t);
+            while sparse.len() < t {
+                let mut b = [0u8; 2];
+                b[0] = sr.next_byte();
+                b[1] = sr.next_byte();
+                let pos = (u16::from_le_bytes(b) as usize) % PTJ1_K;
+                if !seen[pos] {
+                    seen[pos] = true;
+                    let mut vb = [0u8; 4];
+                    for x in &mut vb {
+                        *x = sr.next_byte();
+                    }
+                    let val = 1 + ((u32::from_le_bytes(vb) as u64) % (M31 - 1));
+                    sparse.push((pos, val as u32));
+                }
+            }
+
+            // Mask: M_r = H_r * L^T + S_r mod M31, then X'_r = X_r + M_r mod M31.
+            let mut m_acc = vec![0u128; PTJ1_K];
+            for i in 0..n1 {
+                let hv = h_vec[i] as u128;
+                let lt_row = &self.lt[i * PTJ1_K..(i + 1) * PTJ1_K];
+                for k in 0..PTJ1_K {
+                    m_acc[k] += hv * (lt_row[k] as u128);
+                }
+            }
+            for &(pos, val) in &sparse {
+                m_acc[pos] += val as u128;
+            }
+            for k in 0..PTJ1_K {
+                let xv = red31_i64(i64::from(x_i8[r * PTJ1_K + k]));
+                let mv = red31((m_acc[k] % (M31 as u128)) as u64);
+                x_masked[r * PTJ1_K + k] = add31(xv, mv) as u32;
+            }
+
+            // Sublinear exact correction: C_r = H_r * (L^T W) + S_r * W mod M31.
+            let mut c_acc = vec![0i128; n];
+            for i in 0..n1 {
+                let hv = h_vec[i] as i128;
+                let u_row = &self.ltw[i * n..(i + 1) * n];
+                for c in 0..n {
+                    c_acc[c] += hv * (u_row[c] as i128);
+                }
+            }
+            for &(pos, val) in &sparse {
+                let vv = val as i128;
+                let w_row = &self.w_int[pos * n..(pos + 1) * n];
+                for c in 0..n {
+                    c_acc[c] += vv * i128::from(w_row[c]);
+                }
+            }
+            for c in 0..n {
+                let r_mod = c_acc[c].rem_euclid(M31 as i128) as u32;
+                corr[r * n + c] = r_mod;
+            }
+        }
+        Ok((x_masked, corr))
+    }
+
+    /// Untrusted miner product `Y = X' * W mod M31`.
+    pub fn miner_eval_m31(&self, x_masked: &[u32], m_rows: usize) -> Vec<u32> {
+        let n = self.n_cols;
+        let mut out = vec![0u32; m_rows * n];
+        let mut acc = vec![0i64; n];
+        for r in 0..m_rows {
+            acc.fill(0);
+            let x_row = &x_masked[r * PTJ1_K..(r + 1) * PTJ1_K];
+            for k in 0..PTJ1_K {
+                let xv = x_row[k] as i64;
+                if xv == 0 {
+                    continue;
+                }
+                let w_row = &self.w_int[k * n..(k + 1) * n];
+                for c in 0..n {
+                    acc[c] += xv * i64::from(w_row[c]);
+                }
+            }
+            for c in 0..n {
+                out[r * n + c] = red31_i64(acc[c]) as u32;
+            }
+        }
+        out
+    }
+
+    /// Exact zero-noise centered unmasking: `X * W = center((Y - C) mod M31)`.
+    pub fn unmask_exact(y_m31: &[u32], corr: &[u32]) -> Result<Vec<i64>, InferenceError> {
+        if y_m31.len() != corr.len() || y_m31.iter().any(|&v| v as u64 >= M31) {
+            return Err(InferenceError::InvalidMatrixDims(
+                "invalid M31 miner output".into(),
+            ));
+        }
+        let half = (M31 / 2) as i64;
+        Ok(y_m31
             .iter()
-            .zip(self.product.iter())
-            .map(|(v, pad)| (v + PTJ1_Q5 as u64 - pad) % PTJ1_Q5 as u64)
+            .zip(corr)
+            .map(|(&y, &c)| {
+                let d = sub31(y as u64, c as u64) as i64;
+                if d > half { d - M31 as i64 } else { d }
+            })
             .collect())
+    }
+}
+
+/// Pair-coheld `M31` Freivalds settlement key (`3` pairs x `4` probes -> `M31^-4 < 2^-123`
+/// active soundness against miner + 1 corrupt custodian, fail-closed retirement on first reject).
+pub struct LpnM31SettleKey {
+    pub n_cols: usize,
+    pair_r: [Vec<Vec<u32>>; 3],
+    pair_wr: [Vec<Vec<u32>>; 3],
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl LpnM31SettleKey {
+    pub fn generate(hint: &LpnM31WeightHint) -> Self {
+        use rand_core::{OsRng, RngCore};
+        let n = hint.n_cols;
+        let pair_seeds: [[u8; 32]; 3] = std::array::from_fn(|_| {
+            let mut s = [0u8; 32];
+            OsRng.fill_bytes(&mut s);
+            s
+        });
+        let mut pair_r: [Vec<Vec<u32>>; 3] = Default::default();
+        let mut pair_wr: [Vec<Vec<u32>>; 3] = Default::default();
+        for p in 0..3 {
+            let r_list: Vec<Vec<u32>> = (0..LPN_PAIR_PROBES)
+                .map(|l| expand_m31_stream(&pair_seeds[p], b"dreggference/lpn-m31/probe", l as u64, n))
+                .collect();
+            let wr_list: Vec<Vec<u32>> = r_list
+                .iter()
+                .map(|rl| {
+                    (0..PTJ1_K)
+                        .map(|k| {
+                            let s: i64 = hint.w_int[k * n..(k + 1) * n]
+                                .iter()
+                                .zip(rl)
+                                .map(|(&wv, &rv)| i64::from(wv) * (rv as i64))
+                                .sum();
+                            red31_i64(s) as u32
+                        })
+                        .collect()
+                })
+                .collect();
+            pair_r[p] = r_list;
+            pair_wr[p] = wr_list;
+        }
+        Self {
+            n_cols: n,
+            pair_r,
+            pair_wr,
+            retired: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn verify_all_pairs(&self, x_masked: &[u32], y_m31: &[u32], m_rows: usize) -> bool {
+        if self.is_retired()
+            || x_masked.len() != m_rows * PTJ1_K
+            || y_m31.len() != m_rows * self.n_cols
+            || y_m31.iter().any(|&v| v as u64 >= M31)
+        {
+            return false;
+        }
+        for p in 0..3 {
+            for l in 0..LPN_PAIR_PROBES {
+                let rl = &self.pair_r[p][l];
+                let wrl = &self.pair_wr[p][l];
+                for r in 0..m_rows {
+                    let lhs: u128 = x_masked[r * PTJ1_K..(r + 1) * PTJ1_K]
+                        .iter()
+                        .zip(wrl)
+                        .map(|(&a, &b)| (a as u128) * (b as u128))
+                        .sum();
+                    let rhs: u128 = y_m31[r * self.n_cols..(r + 1) * self.n_cols]
+                        .iter()
+                        .zip(rl)
+                        .map(|(&a, &b)| (a as u128) * (b as u128))
+                        .sum();
+                    if (lhs % M31 as u128) != (rhs % M31 as u128) {
+                        self.retired
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod sublinear_delegation_tests {
+    use super::*;
+
+    fn reference_exact_int_matmul(worker: &Ptq1MatrixWorker, x_i8: &[i8], m_rows: usize) -> Vec<i64> {
+        let w = worker.decode_int_weights().unwrap();
+        let n = worker.n_cols as usize;
+        let mut out = vec![0i64; m_rows * n];
+        for r in 0..m_rows {
+            for c in 0..n {
+                let mut acc = 0i64;
+                for k in 0..PTJ1_K {
+                    acc += i64::from(x_i8[r * PTJ1_K + k]) * i64::from(w[k * n + c]);
+                }
+                out[r * n + c] = acc;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn thin_client_hint_unmasks_exact_product_with_zero_owner_weights_and_freivalds_verifies() {
+        let worker = Ptq1MatrixWorker::new(2, 128)
+            .unwrap()
+            .with_weight_tiles(bonsai_column::packed_weights())
+            .unwrap();
+        // Precompute reusable thin-client hint (d = 64 << K = 5120) and 0-weight custodian probes ONCE.
+        let hint = ThinClientHint::precompute(&worker, 64).unwrap();
+        let probe = CustodianProbeVerifier::precompute(&worker).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hint_path = dir.path().join("owner.tch1");
+        let probe_path = dir.path().join("custodian.cpv1");
+        hint.write_file(&hint_path).unwrap();
+        probe.write_file(&probe_path).unwrap();
+
+        let mut loaded_hint =
+            ThinClientHint::load_file(&hint_path, 128, bonsai_column::ROOT).unwrap();
+        let loaded_probe = CustodianProbeVerifier::load_file(&probe_path).unwrap();
+
+        // Owner masks bounded int8 activations with 0 B model weights!
+        let x_i8: Vec<i8> = (0..(2 * PTJ1_K))
+            .map(|i| ((i.wrapping_mul(37) % 127) as i8).wrapping_sub(63))
+            .collect();
+        let (masked, handle) = loaded_hint.mask_int8_rows(&x_i8, 2).unwrap();
+
+        // Worker runs the ONLY full 2 x 5120 x 128 PTQ1_0 matmul!
+        let witness = worker
+            .execute_ptj1(
+                &InferenceRequest {
+                    job_id: 9,
+                    model_id: 1,
+                    mode: JobMode::Optimistic,
+                    prompt: masked.public_b_i40.clone(),
+                    model_ptq1_root: bonsai_column::ROOT,
+                },
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(witness.input_root, masked.input_root);
+
+        // Custodian verifies worker output with 0 B weights in O(M * (K + N) * 17)!
+        assert!(loaded_probe.verify_worker_output(
+            bonsai_column::ROOT,
+            masked.input_root,
+            witness.output_root,
+            &masked.public_b_i40,
+            &witness.masked_output,
+        ));
+        assert!(!loaded_probe.is_retired());
+
+        // Owner unmasks in O(M * d * N) with 0 B weights -> EXACT integer X * W!
+        let recovered = loaded_hint
+            .unmask(&handle, witness.output_root, &witness.masked_output)
+            .unwrap();
+        let expected = reference_exact_int_matmul(&worker, &x_i8, 2);
+        assert_eq!(recovered, expected);
+
+        // Tampering 1 cell in Y is rejected by BOTH owner unmask (root mismatch) AND custodian probe (retires)!
+        let mut forged = witness.masked_output.clone();
+        forged[0] = (forged[0] + 1) % (PTJ1_Q5 as u64);
+        let forged_root = compute_output_merkle_root(&forged, 128);
+        assert!(loaded_hint
+            .unmask(&handle, witness.output_root, &forged)
+            .is_err());
+        assert!(!loaded_probe.verify_worker_output(
+            bonsai_column::ROOT,
+            masked.input_root,
+            forged_root,
+            &masked.public_b_i40,
+            &forged,
+        ));
+        assert!(loaded_probe.is_retired(), "probe key must fail-closed retire");
+        // Subsequent call on retired probe key fails closed even for honest output!
+        assert!(!loaded_probe.verify_worker_output(
+            bonsai_column::ROOT,
+            masked.input_root,
+            witness.output_root,
+            &masked.public_b_i40,
+            &witness.masked_output,
+        ));
+    }
+
+    #[test]
+    fn lpn_m31_exact_delegation_recovers_bonsai_product_and_retires_on_tamper() {
+        let worker = Ptq1MatrixWorker::new(2, 128)
+            .unwrap()
+            .with_weight_tiles(bonsai_column::packed_weights())
+            .unwrap();
+        // Verify full deployed parameters meet >= 130-bit dual attack floor at K = 5120.
+        let deployed = LpnM31Params::deployed(PTJ1_K);
+        assert_eq!(deployed.n1, 1024);
+        assert!(deployed.dual_log2() <= -LPN_DUAL_BITS);
+        assert!(deployed.t < PTJ1_K / 8);
+
+        // Run end-to-end exact M31 LPN-PoUW delegation with compact test n1=64, t=48 for fast CI.
+        let params = LpnM31Params {
+            k: PTJ1_K,
+            n1: 64,
+            t: 48,
+        };
+        let hint = LpnM31WeightHint::precompute(&worker, params, [0x42; 32]).unwrap();
+        let settle_key = LpnM31SettleKey::generate(&hint);
+        let x_i8: Vec<i8> = (0..(2 * PTJ1_K))
+            .map(|i| ((i.wrapping_mul(19) % 255) as i16 - 127) as i8)
+            .collect();
+        let (x_masked, corr) = hint.mask_rows(&x_i8, 2).unwrap();
+        let y_m31 = hint.miner_eval_m31(&x_masked, 2);
+        assert!(settle_key.verify_all_pairs(&x_masked, &y_m31, 2));
+        let recovered = LpnM31WeightHint::unmask_exact(&y_m31, &corr).unwrap();
+        let expected = reference_exact_int_matmul(&worker, &x_i8, 2);
+        assert_eq!(recovered, expected);
+
+        // Forging 1 cell fails pair-coheld settlement and permanently retires the key.
+        let mut forged = y_m31.clone();
+        forged[17] = add31(forged[17] as u64, 1) as u32;
+        assert!(!settle_key.verify_all_pairs(&x_masked, &forged, 2));
+        assert!(settle_key.is_retired());
+        assert!(!settle_key.verify_all_pairs(&x_masked, &y_m31, 2));
     }
 }

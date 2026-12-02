@@ -105,21 +105,21 @@
     ), height: 22pt)
     v(8pt)
     text(size: 9.9pt, fill: c-dim, [
-      The program conserves escrow through integer payout splits. Optimistic payment follows the challenge window. Ring71 diagnostics accept zero escrow.
+      The program conserves escrow through integer payout splits. Optimistic payment follows the challenge window; paid `EagerPqVfhe` settles atomically via `BPS2 + ZCLB` (`60,440 CU`).
     ])
   }
 )
 
-// 1C: Marketplace Collateral
+// 1C: Shared Security Pool
 #card(
   x: 40pt, y: 616pt, w: 328pt, h: 144pt,
-  title: "Marketplace Collateral",
-  tag: "OPTIMISTIC JOBS",
+  title: "Shared Security Pool",
+  tag: "ONE $DREGG REGISTRY",
   accent: c-violet,
   bg: c-violet-bg,
   pad-y: 10pt,
   {
-    text(size: 10.2pt, fill: c-body, [Custodians bond #mono("$DREGG", size: 9.8pt, fill: c-amber-hi) for marketplace responses. The auction and batch verifier run independently.])
+    text(size: 10.1pt, fill: c-body, [One active #mono("$DREGG", size: 9.6pt, fill: c-amber-hi) #mono("OperatorRegistry", size: 9.2pt, fill: c-ink) secures inference, bonded Dark FBA (`op 5` + timeout slash), and `BPS2 + ZCLB` batch settlement.])
     v(7pt)
     grid(
       columns: (1fr, 1fr, 1fr),
@@ -135,14 +135,14 @@
         align(center + horizon, {
           text(font: font-mono, size: 8.6pt, weight: "bold", fill: c-violet-hi, "DARK FBA")
           v(2pt)
-          text(size: 8.5pt, fill: c-dim, "Sealed Ext5\nbatch auctions")
+          text(size: 8.5pt, fill: c-dim, "Bonded op 5 +\ntimeout slash")
         })
       ),
       box(width: 100%, height: 52pt, inset: (x: 5pt, y: 6pt), radius: 6pt, fill: c-bg, stroke: 0.8pt + c-emerald.transparentize(45%),
         align(center + horizon, {
           text(font: font-mono, size: 8.6pt, weight: "bold", fill: c-emerald-hi, "BATCH PROOFS")
           v(2pt)
-          text(size: 8.5pt, fill: c-dim, "Static weight\nopenings")
+          text(size: 8.5pt, fill: c-dim, "Paid BPS2+ZCLB\natomic settle")
         })
       ),
     )
@@ -168,8 +168,8 @@
   accent: c-cyan,
   pad-y: 8pt,
   {
-    text(size: 10.6pt, fill: c-body, [
-      The worker executes publicly masked rows and signs the result. Each committee member recomputes the product before voting. The column court accepts a challenged output cell.
+    text(size: 10.5pt, fill: c-body, [
+      Worker runs the single `M x 5120 x N` `PTQ1_0` matmul on masked rows. Custodians verify with `0 B` weights via `TAU = 17` Freivalds (`< 2^-133`); column court checks disputed cells.
     ])
   }
 )
@@ -340,9 +340,9 @@
       ),
       box(inset: (x: 9pt, y: 7pt), radius: 6pt, fill: c-bg, stroke: 0.8pt + c-coral.transparentize(48%),
         {
-          text(font: font-mono, size: 9pt, weight: "bold", fill: c-coral-hi, "ERASURE TIMEOUT")
+          text(font: font-mono, size: 9pt, weight: "bold", fill: c-coral-hi, "ERASURE / FBA TIMEOUT")
           v(2pt)
-          text(size: 9.4pt, fill: c-dim, [The court debits only members missing their own signed transition receipt at timeout.])
+          text(size: 9.3pt, fill: c-dim, [Debits missing erasure signers or unsettled bonded Dark FBA committees after deadline.])
         }
       ),
     )
@@ -463,7 +463,7 @@
         {
           text(font: font-mono, size: 9pt, weight: "bold", fill: c-emerald-hi, "STEP 4 · DEEPER SECURITY")
           v(2pt)
-          text(size: 9.8pt, fill: c-body, [Bonded operators secure inference and custody])
+          text(size: 9.8pt, fill: c-body, [One bonded pool secures AI inference, Dark FBA & batch proofs.])
         }
       ),
     )
@@ -505,7 +505,7 @@
     ]
     v(3.5pt)
     bullet-item(accent: c-violet, lead: [Research Preview Scope:])[
-      A court-owned PTJ1 fraud verdict debits all three signers once. The auction verifies its separate clearing certificate on-chain.
+      PTJ1 fraud verdicts debit all 3 signers once. Bonded Dark FBA locks committee bonds (`85/15` fee split or `50/50` timeout slash); `BPS2+ZCLB` settles paid batch sumchecks atomically.
     ]
   }
 )

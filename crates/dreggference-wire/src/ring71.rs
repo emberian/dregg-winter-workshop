@@ -5,6 +5,7 @@
 
 use crate::fp::{mul64_hi, mul64_wide_lt62, Fp, HALF_P, P, TWO_P};
 use crate::keccak::Transcript;
+#[cfg(feature = "alloc")]
 use alloc::boxed::Box;
 
 /// Degree of `Phi_71 = 1 + X + ... + X^70`.
@@ -455,6 +456,7 @@ impl Ring71Coeff {
         Self(out)
     }
 
+    #[cfg(feature = "alloc")]
     #[inline(never)]
     pub fn mul(&self, rhs: &Self) -> Self {
         let mut a = Box::new([Fp::ZERO; CRT71_LEN]);
@@ -469,6 +471,7 @@ impl Ring71Coeff {
         Self(out)
     }
 
+    #[cfg(feature = "alloc")]
     #[inline(never)]
     pub fn to_ntt_box(&self) -> Box<Ring71Ntt> {
         let mut out = Box::new(Ring71Ntt::ZERO);
@@ -533,6 +536,7 @@ impl Ring71Coeff {
 
     /// Fast exact multiplication `self * chal (mod Phi_71)` exploiting sparse short challenges
     /// (`chal` in `C_{28, 9}`: 28 coeffs in `{-1, +1}`, 9 in `{-2, +2}`, zero NTTs, `< 1.3 KiB` stack).
+    #[cfg(feature = "alloc")]
     #[inline(never)]
     pub fn mul_short_chal(&self, chal: &Self) -> Self {
         let mut out = Self::ZERO;

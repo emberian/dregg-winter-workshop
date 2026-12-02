@@ -8,6 +8,11 @@ The SDK suite exercises all three committee locks, individual exoneration, expir
 
 ## Run the masked matrix path
 
-Register the matrix Merkle root and dimensions with the deployment authority. The worker and each participating custodian need the same packed PTQ1 tiles and access to the masked-object directory. Pass `--model-path weights.ptq1 --matrix-dir public-objects --matrix-rows M --matrix-cols N` to each process. The worker also takes `--backend ptq1-matrix`. The first job audits every local tile over the 18 primes. Each member subsequently verifies the product and the complete output object for every job.
+Register the matrix Merkle root and dimensions with the deployment authority. Only the worker needs the packed PTQ1 tiles online (`--model-path weights.ptq1 --matrix-dir public-objects --matrix-rows M --matrix-cols N --backend ptq1-matrix`). Precompute zero-weight online files once on a trusted host:
 
-On the owner, use `user submit --keypair OWNER --model-id ID --known-worker WORKER_PUBKEY --lamports AMOUNT --masked-matrix weights.ptq1 public-objects private-output.bin --prompt-file rows.i40 --peer-urls PEERS --wait` with the same program and RPC options as the validator script. The output file is created exclusively. Its little-endian 64-bit residues are the owner's unmasked product modulo Q5.
+- Owner reusable thin-client hint (`TCH1`, `U = S W`): `dreggference-node prepare-matrix-hint weights.ptq1 M N owner.tch1`
+- Custodian Freivalds right-projection probes (`CPV1`, `TAU = 17`): `dreggference-node prepare-custodian-probes weights.ptq1 M N custodian.cpv1`
+
+Start each custodian with `--custodian-probes custodian.cpv1 --matrix-dir public-objects --matrix-rows M --matrix-cols N` (`0 B` weights online). On the owner, use `user submit --keypair OWNER --model-id ID --known-worker WORKER_PUBKEY --lamports AMOUNT --masked-matrix-hint owner.tch1 public-objects private-output.bin --prompt-file rows.i40 --peer-urls PEERS --wait` with the same program and RPC options as the validator script (`--masked-matrix weights.ptq1 ...` remains supported for one-shot local testing). The output file is created exclusively; its little-endian 64-bit residues are the owner's unmasked product modulo Q5.
+
+When running all 12 multi-daemon tests in `localnet_e2e` on macOS, raise the file-descriptor limit first: `ulimit -n 4096 && cargo test -p dreggference-node --test localnet_e2e -- --test-threads=4`.
