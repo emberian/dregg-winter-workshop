@@ -1,4 +1,5 @@
 import Dsig.Tooth
+import Dsig.Crypto.ZkSumcheckChar2
 
 /-!
 # `Dsig.Crypto.BitzZkGkr`
@@ -14,13 +15,15 @@ Per layer the protocol reveals, besides masked sumcheck transcripts,
 
 `layerTriple` is that map. `layer_mask_bijection`: if `κ` and `x*_w - y*_w` are invertible, the
 translation `(a, b, c) ↦ (a + da, b + db, c + dc)` (explicit in `layerShift`) sends the triple of
-true children `(V0, V1)` to the triple of any other `(V0', V1')`. `layer_triple_bijective`: for
+true children `(V0, V1)` to the triple of any other `(V0', V1')`, with exact two-sided inverse
+`layerShift_symm_neg` / `layerShift_add_cancel`. `layer_triple_bijective`: for
 fixed children the map `(a, b, c) ↦ (A, B, C)` is a bijection of `F^3` (explicit preimage
-`layerPreimage`, and injective), so under uniform `(a, b, c)` the triple is uniform. The layer's
-masked sumcheck has claim `A_{m-1} + λ (A_{m-1} + B_{m-1})` and final value
-`eq(z, y*) (A B + κ_{m-1} C_{m-1})`, functions of the triples and the coins, so
-`Dsig.Crypto.ZkSumcheckChar2.char2_masked_sumcheck_simulator_bijection` applies to it with the
-`R` masks fixed. `Dsig.Crypto.BitzZkGkrCompose.gkr_zk_composition` composes the layers.
+`layerPreimage`, and injective), so under uniform `(a, b, c)` the triple is uniform.
+`layer_joint_simulator_bijection` composes `layer_mask_bijection` directly with
+`Dsig.Crypto.ZkSumcheckChar2.char2_masked_sumcheck_simulator_bijection` into a single-layer joint
+`(R_m, G_m)` bijection preserving both `(A, B, C)` and the masked sumcheck transcript.
+`Dsig.Crypto.BitzZkGkrCompose` composes all `L` layers together with the final leaf claim and
+inhabits `Honest` with the concrete grand-product GKR witness.
 
 `vanish_bool`: the factor `x (1 + x)` is zero on `{0, 1}` in characteristic 2, so `V'_m = V_m`
 on the cube and every layer relation is unchanged.
@@ -100,6 +103,100 @@ theorem layer_triple_bijective (κ kinv yw x0 xw sinv V0 V1 : F)
 
 theorem vanish_bool (h2 : (2 : F) = 0) (x : F) (hx : x = 0 ∨ x = 1) : x * (1 + x) = 0 := by
   rcases hx with rfl | rfl <;> grind
+
+/-- Translate a layer mask `R = (a, b, c)` by `layerShift`. -/
+def addLayerShift (kinv sinv yw x0 V0 V1 V0' V1' : F) (R : F × F × F) : F × F × F :=
+  let s := layerShift kinv sinv yw x0 V0 V1 V0' V1'
+  (R.1 + s.1, R.2.1 + s.2.1, R.2.2 + s.2.2)
+
+/-- Swapping `(V0, V1)` and `(V0', V1')` negates `layerShift` over any commutative ring. -/
+theorem layerShift_symm_neg (kinv sinv yw x0 V0 V1 V0' V1' : F) :
+    layerShift kinv sinv yw x0 V0' V1' V0 V1 =
+      (-(layerShift kinv sinv yw x0 V0 V1 V0' V1').1,
+       -(layerShift kinv sinv yw x0 V0 V1 V0' V1').2.1,
+       -(layerShift kinv sinv yw x0 V0 V1 V0' V1').2.2) := by
+  simp only [layerShift, Prod.mk.injEq]
+  refine ⟨?_, ?_, ?_⟩ <;> grind
+
+/-- Two-sided inverse of `addLayerShift` over any commutative ring: shifting `(V0, V1) → (V0', V1')`
+and then `(V0', V1') → (V0, V1)` returns `R`. -/
+theorem layerShift_add_cancel (kinv sinv yw x0 V0 V1 V0' V1' : F) (R : F × F × F) :
+    addLayerShift kinv sinv yw x0 V0' V1' V0 V1
+      (addLayerShift kinv sinv yw x0 V0 V1 V0' V1' R) = R := by
+  rcases R with ⟨a, b, c⟩
+  simp only [addLayerShift, layerShift, Prod.mk.injEq]
+  refine ⟨?_, ?_, ?_⟩ <;> grind
+
+/-- In characteristic 2, `addLayerShift` is an involution (`s + s = 0`). -/
+theorem layerShift_char2_involutive (h2 : (2 : F) = 0) (kinv sinv yw x0 V0 V1 V0' V1' : F)
+    (R : F × F × F) :
+    addLayerShift kinv sinv yw x0 V0 V1 V0' V1'
+      (addLayerShift kinv sinv yw x0 V0 V1 V0' V1' R) = R := by
+  rcases R with ⟨a, b, c⟩
+  simp only [addLayerShift, layerShift, Prod.mk.injEq]
+  refine ⟨?_, ?_, ?_⟩ <;> grind
+
+section SingleLayerJoint
+
+open Dsig.Crypto.ZkSumcheckChar2 (Transcript transcript Consistent pre delta addMask
+  char2_masked_sumcheck_simulator_bijection)
+
+/-- Single-layer joint simulator map `(R, G) ↦ (R', G + δ(W R, W' R'))`. -/
+def layerJointMap (n : Nat) (deg : Nat → Nat) (r : Nat → F) (rhoInv : F) (pinv : Nat → F)
+    (kinv sinv yw x0 V0 V1 V0' V1' : F)
+    (W W' : (F × F × F) → Nat → Nat → F)
+    (R : F × F × F) (G : Nat → Nat → F) : (F × F × F) × (Nat → Nat → F) :=
+  let R' := addLayerShift kinv sinv yw x0 V0 V1 V0' V1' R
+  (R', addMask G (delta n deg r rhoInv pinv (W R) (W' R')))
+
+/-- **Single-layer joint `(R_m, G_m)` simulator bijection.**
+Composes `layer_mask_bijection` with `char2_masked_sumcheck_simulator_bijection` for one layer:
+shifting `R` by `layerShift` matches `(A, B, C)`, hence matches the layer sumcheck's final value
+`eqv * (A * B + prevTerm)`, and shifting `G` by `delta` matches the masked sumcheck transcript;
+reversing `(V0, V1, W) ↔ (V0', V1', W')` is the exact two-sided inverse. -/
+theorem layer_joint_simulator_bijection (h2 : (2 : F) = 0)
+    (n : Nat) (deg : Nat → Nat) (r : Nat → F) (rho rhoInv : F) (pinv : Nat → F)
+    (claim prevTerm eqv κ kinv yw x0 xw sinv V0 V1 V0' V1' : F)
+    (W W' : (F × F × F) → Nat → Nat → F)
+    (hk : κ * kinv = 1) (hs : (xw - yw) * sinv = 1)
+    (hrho : rho * rhoInv = 1) (hdeg : ∀ k, 1 ≤ deg k)
+    (hpinv : ∀ k, k < n → pre r k * pinv k = 1)
+    (hW : ∀ R : F × F × F,
+      let T := layerTriple κ yw x0 xw V0 V1 R.1 R.2.1 R.2.2
+      Consistent n deg r (W R) claim (eqv * (T.1 * T.2.1 + prevTerm)))
+    (hW' : ∀ R : F × F × F,
+      let T := layerTriple κ yw x0 xw V0' V1' R.1 R.2.1 R.2.2
+      Consistent n deg r (W' R) claim (eqv * (T.1 * T.2.1 + prevTerm))) :
+    (∀ (R : F × F × F) (G : Nat → Nat → F),
+      let RG' := layerJointMap n deg r rhoInv pinv kinv sinv yw x0 V0 V1 V0' V1' W W' R G
+      (layerTriple κ yw x0 xw V0 V1 R.1 R.2.1 R.2.2, transcript n deg r rho (W R) G) =
+        (layerTriple κ yw x0 xw V0' V1' RG'.1.1 RG'.1.2.1 RG'.1.2.2,
+         transcript n deg r rho (W' RG'.1) RG'.2)) ∧
+    (∀ (R : F × F × F) (G : Nat → Nat → F),
+      let RG' := layerJointMap n deg r rhoInv pinv kinv sinv yw x0 V0 V1 V0' V1' W W' R G
+      layerJointMap n deg r rhoInv pinv kinv sinv yw x0 V0' V1' V0 V1 W' W RG'.1 RG'.2 = (R, G)) := by
+  refine ⟨fun R G => ?_, fun R G => ?_⟩
+  · have hT : layerTriple κ yw x0 xw V0 V1 R.1 R.2.1 R.2.2 =
+        layerTriple κ yw x0 xw V0' V1'
+          (addLayerShift kinv sinv yw x0 V0 V1 V0' V1' R).1
+          (addLayerShift kinv sinv yw x0 V0 V1 V0' V1' R).2.1
+          (addLayerShift kinv sinv yw x0 V0 V1 V0' V1' R).2.2 :=
+      layer_mask_bijection κ kinv yw x0 xw sinv V0 V1 V0' V1' hk hs R.1 R.2.1 R.2.2
+    have h1 := hW R
+    have h2' := hW' (addLayerShift kinv sinv yw x0 V0 V1 V0' V1' R)
+    dsimp only at h1 h2'
+    rw [← hT] at h2'
+    have hsc := (char2_masked_sumcheck_simulator_bijection h2 hrho hdeg hpinv h1 h2').1 G
+    simp only [layerJointMap]
+    exact Prod.ext hT hsc
+  · simp only [layerJointMap]
+    rw [layerShift_add_cancel kinv sinv yw x0 V0 V1 V0' V1' R]
+    refine Prod.ext rfl (funext fun k => funext fun cc => ?_)
+    simp only [addMask]
+    unfold delta ZkSumcheckChar2.E ZkSumcheckChar2.Dc
+    split <;> grind
+
+end SingleLayerJoint
 
 #tooth tooth_boolean_point_unmasks :
     ∀ {F : Type} [CommRing F] (yw x0 xw V0 V1 a b c : F),
