@@ -96,7 +96,7 @@ ones odd. For a unit vector at `k*`, (L) says `a_b(j) = k*_t`: the binary addres
 cell the one-hot column selects. Without (L) the one-hot columns would define addresses of
 their own, unrelated to the address bits the rest of a system checks. (S) and (L) alone do not
 exclude a vector of weight three whose indices XOR to the address, e.g. `{k* ^ 1, k* ^ 2,
-k* ^ 3}`; that is what (O) is for (tooth `tooth_address_column_of_weight_three`). Given unit
+k* ^ 3}`; that is what (O) is for (test `regression_address_column_of_weight_three`). Given unit
 vectors, (R) and (W) for all `j` hold iff the trace is consistent (induction on `j`; Lean:
 `Dsig.Piop.Twist`).
 
@@ -166,8 +166,8 @@ cycle index from an *arbitrary* column `inc`.
   the form the cycle sum-check uses, for every `j <= T`.
 * `unitVector_iff_orth_sum`: over a ring with `1 != 0`, a 0/1 vector is a unit vector iff its
   distinct entries multiply to zero (the Boolean-point form of (O)) and it sums to one (S).
-* `tooth_char2_sum_one_weight3`, `tooth_char2_sum_one_not_unit`,
-  `tooth_char2_orth_rejects_weight3`: over `GF(2)` the vector `(1,1,1,0)` passes (S), is not a
+* char2 sum one weight3, char2 sum one not unit,
+  char2 orth rejects weight3: over `GF(2)` the vector `(1,1,1,0)` passes (S), is not a
   unit vector, and fails (O). This is why wide digits carry the orthogonality check.
 
 Teeth (namespace `Twist.Teeth`, two-cycle traces over the integers), each a kernel-checked pair
@@ -175,10 +175,10 @@ Teeth (namespace `Twist.Teeth`, two-cycle traces over the integers), each a kern
 
 | forgery                         | rejected                         | accepted by                                  |
 |---------------------------------|----------------------------------|----------------------------------------------|
-| stale read                      | `tooth_stale_read_rejected`      | no (R): `..._passes_without_read_check`      |
-| increment against another cell  | `tooth_wrong_cell_rejected`      | no (W): `..._passes_without_write_check`     |
-| forged initial memory           | `tooth_forged_init_rejected`     | prover-chosen init: `..._passes_with_free_init` |
-| cycles exchanged                | `tooth_reordered_rejected`       | order `>` for `<`: `tooth_reordered_passes_with_gt` |
+| stale read                      | stale read rejected      | no (R): `..._passes_without_read_check`      |
+| increment against another cell  | wrong cell rejected      | no (W): `..._passes_without_write_check`     |
+| forged initial memory           | forged init rejected     | prover-chosen init: `..._passes_with_free_init` |
+| cycles exchanged                | reordered rejected       | order `>` for `<`: reordered passes with gt |
 
 ### 5.2 Sum-check and multilinear extensions (proved, generic)
 

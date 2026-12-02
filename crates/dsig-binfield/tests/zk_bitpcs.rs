@@ -50,6 +50,12 @@ fn an_honest_opening_verifies_and_a_wrong_value_or_lane_does_not() {
     bad.lanes[0] += BinExt::ONE;
     let v_bad = v + eq_table(&z[..LANE_VARS])[0];
     assert!(matches!(check(&c, &z, v_bad, &bad), Err(ZkBitError::Pcs(_))));
+    let encoded = proof.to_bytes();
+    assert_eq!(encoded.len(), proof.byte_len());
+    assert_eq!(dsig_binfield::zk_bitpcs::ZkBitProof::from_bytes(&encoded), Some(proof.clone()));
+    assert!(dsig_binfield::zk_bitpcs::ZkBitProof::from_bytes(&encoded[..encoded.len()-1]).is_none());
+    let pcs = proof.pcs.to_bytes();
+    assert_eq!(dsig_binfield::zk_pcs::ZkPcsProof::from_bytes(&pcs), Some(proof.pcs.clone()));
     println!("zk bit opening at 2^{N} bits: {} bytes", proof.byte_len());
 }
 
@@ -131,7 +137,7 @@ fn flip(words: &mut [u64], p: usize) {
 ///   interactive ideal-commitment model of `Dsig.Crypto.ZkBaseFold.basefold_simulator_bijection`;
 ///   nothing here checks it.
 #[test]
-fn tooth_plain_openings_reveal_a_bit_and_hiding_ones_do_not() {
+fn regression_plain_openings_reveal_a_bit_and_hiding_ones_do_not() {
     let mut rng = XofRng::from_seed([5; 32]);
     let z = point(&mut rng);
     assert!(blinding_spans(&z));

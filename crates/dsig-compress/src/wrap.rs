@@ -180,6 +180,7 @@ pub enum WrapError {
     Batch(BatchError),
     Bridge(BridgeError),
     Opening(AkitaVerifyError),
+    Proving(dsig_lattice_pcs::tail::ProveError),
 }
 
 impl From<GkrError> for WrapError {
@@ -364,7 +365,8 @@ pub fn prove_wrapped_with_rng<X, E: From<WrapError>>(
     let (bridge, form) = prove_bridge_with_masks(&stacked, &point, params.bridge_l1, &state.mask_raw, t)
         .map_err(|e| WrapError::from(e).into())?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
-    let (value, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), t.inner_mut());
+    let (value, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), t.inner_mut())
+        .map_err(|e| E::from(WrapError::Proving(e)))?;
     debug_assert_eq!(value, form.value);
     Ok((outputs, WrappedProof { root: state.root, gkr, batch, bridge, opening }, x))
 }

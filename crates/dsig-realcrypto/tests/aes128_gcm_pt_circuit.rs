@@ -213,7 +213,7 @@ fn pt_layout_padding_bytes_of_the_last_block_are_free() {
 }
 
 #[test]
-fn pt_layout_tooth_wrong_disclosed_byte() {
+fn pt_layout_regression_wrong_disclosed_byte() {
     // The disclosure claims plaintext byte 2 is other than it is. Only `c_dp2` on row 10 fails.
     let f = Fixture::new(short13(), &[1, 2, 3], 3);
     let mut tr = f.honest();
@@ -230,7 +230,7 @@ fn disclose_absent_byte(tr: &mut Aes128GcmPtTrace) {
 }
 
 #[test]
-fn pt_layout_tooth_disclosed_byte_outside_the_ciphertext() {
+fn pt_layout_regression_disclosed_byte_outside_the_ciphertext() {
     // `c_dp14` holds (the disclosed value is the committed bits); only `c_dx14` on row 10 fails.
     let f = Fixture::new(short13(), &[], 7);
     let mut tr = f.honest();
@@ -239,7 +239,7 @@ fn pt_layout_tooth_disclosed_byte_outside_the_ciphertext() {
 }
 
 #[test]
-fn pt_layout_tooth_plaintext_not_matching_the_keystream() {
+fn pt_layout_regression_plaintext_not_matching_the_keystream() {
     // Plaintext byte 4 (not disclosed) has bit 0 flipped. Only `c_ct4` on row 10 fails.
     let f = Fixture::new(short13(), &[1, 2, 3], 4);
     let mut tr = f.honest();
@@ -249,7 +249,7 @@ fn pt_layout_tooth_plaintext_not_matching_the_keystream() {
 }
 
 #[test]
-fn pt_layout_tooth_wrong_counter() {
+fn pt_layout_regression_wrong_counter() {
     // Block 0 encrypts counter 3 instead of 2 and its plaintext follows that keystream. The
     // counters differ only in bit 0 of byte 15: only `c_in120` on row 0 fails. Nothing is
     // disclosed, so the forged plaintext answers to no other claim.
@@ -260,7 +260,7 @@ fn pt_layout_tooth_wrong_counter() {
 }
 
 #[test]
-fn pt_layout_tooth_round_key_table_not_the_key_schedule() {
+fn pt_layout_regression_round_key_table_not_the_key_schedule() {
     // `rk` and every `ctr` row use round key 5 with bit 0 flipped, consistently, and the
     // plaintext follows that keystream. The tag check is untouched; only the pull `rk_rnd`
     // (round keys of `aes` into `rk`) fails. Nothing is disclosed.
@@ -274,7 +274,7 @@ fn pt_layout_tooth_round_key_table_not_the_key_schedule() {
 }
 
 #[test]
-fn pt_layout_tooth_key_row_of_rk_not_the_key() {
+fn pt_layout_regression_key_row_of_rk_not_the_key() {
     // `rk` row 0 and the key of `ctr` row 0 are the key with bit 0 flipped; the block is
     // encrypted under it. Only the pull `rk_r0` (the key of `aes` into `rk`) fails.
     let f = Fixture::new(short13(), &[], 8);
@@ -326,7 +326,7 @@ fn pt_prove_honest_short_message() {
 }
 
 #[test]
-fn pt_prove_tooth_wrong_disclosed_byte() {
+fn pt_prove_regression_wrong_disclosed_byte() {
     // A statement disclosing another byte than the proved one changes the transcript; the
     // verifier stops at the first relation it replays, the `aes` zerocheck.
     let mut f = Fixture::new(short13(), &[1, 2, 3], 14);
@@ -342,7 +342,7 @@ fn pt_prove_tooth_wrong_disclosed_byte() {
 }
 
 #[test]
-fn pt_prove_tooth_plaintext_not_matching_the_keystream() {
+fn pt_prove_regression_plaintext_not_matching_the_keystream() {
     let mut f = Fixture::new(short13(), &[1, 2, 3], 15);
     let mut tr = f.honest();
     tr.ctr[LAST_ROUND].pt[4] ^= 1;
@@ -350,14 +350,14 @@ fn pt_prove_tooth_plaintext_not_matching_the_keystream() {
 }
 
 #[test]
-fn pt_prove_tooth_wrong_counter() {
+fn pt_prove_regression_wrong_counter() {
     let mut f = Fixture::new(short13(), &[], 16);
     let tr = wrong_counter_trace(&f);
     assert_eq!(f.prove_then_verify(&tr), zerocheck(CTR_TABLE));
 }
 
 #[test]
-fn pt_prove_tooth_round_key_table_not_the_key_schedule() {
+fn pt_prove_regression_round_key_table_not_the_key_schedule() {
     let mut f = Fixture::new(short13(), &[], 17);
     let honest = f.honest();
     let mut keys = *Aes128::new(&f.k.key).round_keys();
@@ -367,7 +367,7 @@ fn pt_prove_tooth_round_key_table_not_the_key_schedule() {
 }
 
 #[test]
-fn pt_prove_tooth_disclosed_byte_outside_the_ciphertext() {
+fn pt_prove_regression_disclosed_byte_outside_the_ciphertext() {
     // The statement API refuses the disclosure; the public columns the witness carries reach the
     // closed verifier, which fails the `ctr` zerocheck (`c_dx14`).
     let mut f = Fixture::new(short13(), &[], 18);
@@ -386,7 +386,7 @@ fn pt_prove_tooth_disclosed_byte_outside_the_ciphertext() {
 }
 
 #[test]
-fn pt_prove_tooth_key_row_of_rk_not_the_key() {
+fn pt_prove_regression_key_row_of_rk_not_the_key() {
     let mut f = Fixture::new(short13(), &[], 19);
     let honest = f.honest();
     let mut keys = *Aes128::new(&f.k.key).round_keys();

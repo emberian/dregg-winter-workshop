@@ -20,3 +20,16 @@ fn truncated_opening_counts_are_rejected_before_reservation() {
         }
     }
 }
+
+#[test]
+fn hiding_sumcheck_encoding_is_canonical_and_length_bounded() {
+    use dsig_binfield::{BinExt, zk_sumcheck::ZkSumcheckProof};
+    let proof = ZkSumcheckProof { mask_sum: BinExt::Y, rounds: vec![vec![BinExt::ONE]], mask_evals: vec![BinExt::Y] };
+    let mut bytes = proof.to_bytes();
+    assert_eq!(bytes.len(), proof.byte_len());
+    assert_eq!(ZkSumcheckProof::from_bytes(&bytes), Some(proof));
+    bytes.push(0);
+    assert!(ZkSumcheckProof::from_bytes(&bytes).is_none());
+    bytes[4+BIN_EXT_BYTES..12+BIN_EXT_BYTES].fill(0xff);
+    assert!(ZkSumcheckProof::from_bytes(&bytes).is_none());
+}

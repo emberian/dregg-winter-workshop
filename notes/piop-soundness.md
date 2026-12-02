@@ -132,8 +132,8 @@ soundness is a separate theorem, and the composition is a corollary.
   contrapositive (`Sat d pub C` from too many good runs). Axioms: propext, choice, Quot.sound.
 - `Dsig.Piop.PiopSoundBusTeeth`: on `toyBus` (one LogUp pull, Fp61, `id`) the hypotheses are
   inhabited (`toyBus_valid`, `toyBus_honest_runGood`, `toyBus_bad_unsat`, `piopErr = 5`), and the
-  teeth `tooth_gkr_leaf` (no leaf check: fake balanced roots accepted on unsatisfying tables)
-  and `tooth_balance` (no balance check: honest GKR accepted on unsatisfying tables), each
+  teeth [gkr leaf](../lean/Dsig/Piop/PiopSoundBusTeeth.lean) (no leaf check: fake balanced roots accepted on unsatisfying tables)
+  and [balance](../lean/Dsig/Piop/PiopSoundBusTeeth.lean) (no balance check: honest GKR accepted on unsatisfying tables), each
   rejected by `verify`.
 
 ### Open, in order

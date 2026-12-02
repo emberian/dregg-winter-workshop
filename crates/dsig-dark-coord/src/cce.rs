@@ -631,6 +631,14 @@ impl<G: PayoffGame> CceMediator<G> {
         role.agree(&cert_words)?;
         let commit_words = crate::proof::to_words(&Self::commits_digest(&commits));
         role.agree(&commit_words)?;
+        let digest = |share: fn(&PadPacket) -> u64| {
+            let mut bytes = b"dsig-dark-coord/cce-pads/v1".to_vec();
+            for packet in player_pads {
+                bytes.extend_from_slice(&share(packet).to_le_bytes());
+            }
+            hash_leaf(&bytes)
+        };
+        role.check_replicas(&digest(|p| p.own_share), &digest(|p| p.next_share))?;
         let mut pad_shares = Vec::with_capacity(player_pads.len());
         let i = role.index;
         let j = (i + 1) % 3;
@@ -843,6 +851,15 @@ mod tests {
 
     #[test]
     fn dark_cce_role_rejects_mismatched_commits() {
+        reject_inconsistent_inputs(false);
+    }
+
+    #[test]
+    fn dark_cce_role_checks_pads_before_sampling() {
+        reject_inconsistent_inputs(true);
+    }
+
+    fn reject_inconsistent_inputs(bad_pad: bool) {
         let g = make_game(1, GameKind::General, 3, 3);
         let support = g.all_profiles();
         let cert = synthesize_cce_cert(&g, &support, &q(0), 12, 10_000).unwrap();
@@ -853,6 +870,9 @@ mod tests {
             for p in 0..3 {
                 packets_by_party[p].push(pkts[p]);
             }
+        }
+        if bad_pad {
+            packets_by_party[1][0].own_share ^= 1;
         }
         let (s0_next, s1_prev) = UnixStream::pair().unwrap();
         let (s1_next, s2_prev) = UnixStream::pair().unwrap();
@@ -869,7 +889,7 @@ mod tests {
                     let ring = UnixRing::new(party, prev, next).unwrap();
                     let mut role = Role::new(party, ring).unwrap();
                     let mut med = CceMediator::new(g_c, cert_c, &GapBound::Absolute(q(0))).unwrap();
-                    if party == 2 {
+                    if !bad_pad && party == 2 {
                         med.commit(0, Commit::Fixed(0)).unwrap();
                         for p in 1..3 {
                             med.commit(p, Commit::Follow).unwrap();
@@ -877,12 +897,14 @@ mod tests {
                     } else {
                         med.commit_all_follow().unwrap();
                     }
-                    med.sample_dark_role(&pkts, &mut role)
+                    let result = med.sample_dark_role(&pkts, &mut role);
+                    assert_eq!(role.count(), 0, "input agreement precedes sampling gates");
+                    result
                 })
             })
             .collect();
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        assert!(results.iter().all(|r| r.is_err()), "mismatched commits must abort all custodians");
+        assert!(results.iter().all(|r| *r == Err(Error::Share)));
     }
 
     #[test]

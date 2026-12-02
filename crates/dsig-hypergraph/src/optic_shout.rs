@@ -250,7 +250,7 @@ pub fn prove_optic_with_shout_from_wires(
     };
 
     let vars = cut_table_vars(n_in + n_sh);
-    let w_params = WhirParams::new(vars, false).expect("WHIR schedule");
+    let w_params = WhirParams::new(vars, false).map_err(|_| OpticShoutError::Shape)?;
     let mut cut_table = vec![Fp::ZERO; 1 << vars];
     for (i, &w) in hg.inputs().iter().enumerate() {
         cut_table[i] = wires[w as usize];
@@ -440,7 +440,7 @@ pub fn verify_optic_with_shout(
     };
 
     let vars = cut_table_vars(n_in + n_sh);
-    let w_params = WhirParams::new(vars, false).expect("WHIR schedule");
+    let w_params = WhirParams::new(vars, false).map_err(|_| OpticShoutError::Shape)?;
     let shout_comm_ref = proof.shout_proof.as_ref().map(|sp| &sp.commitment);
     bind_optic_shout_statement(
         hg,

@@ -151,7 +151,7 @@ fn completeness_and_hvzk_blinding() {
 }
 
 #[test]
-fn tooth_mutated_binext_claims_and_bridge_rejected() {
+fn regression_mutated_binext_claims_and_bridge_rejected() {
     let (params, bits, claim) = sample_instance(8, 303);
     let mut rng = XofRng::from_seed([33; 32]);
     let (comm, st) = commit_bits(&params, &bits, &mut rng).unwrap();
@@ -193,7 +193,7 @@ fn tooth_mutated_binext_claims_and_bridge_rejected() {
 }
 
 #[test]
-fn tooth_planted_bit_flip_witness_and_non_boolean_rejected() {
+fn regression_planted_bit_flip_witness_and_non_boolean_rejected() {
     let (params, bits, claim) = sample_instance(6, 404);
     let mut rng = XofRng::from_seed([44; 32]);
 
@@ -250,7 +250,7 @@ fn tooth_planted_bit_flip_witness_and_non_boolean_rejected() {
 }
 
 #[test]
-fn tooth_unbounded_quotient_inv2_parity_flip_stage1_and_stage2_rejected() {
+fn regression_unbounded_quotient_inv2_parity_flip_stage1_and_stage2_rejected() {
     let (params, bits, mut claim) = sample_instance(6, 505);
     let inv2 = Fp::new(P.div_ceil(2));
     assert_eq!(inv2, Fp::TWO.inverse());
@@ -374,7 +374,7 @@ fn tooth_unbounded_quotient_inv2_parity_flip_stage1_and_stage2_rejected() {
 }
 
 #[test]
-fn tooth_replayed_transcript_and_cross_commitment_splicing_rejected() {
+fn regression_replayed_transcript_and_cross_commitment_splicing_rejected() {
     let (params, bits, claim) = sample_instance(6, 606);
     let mut rng = XofRng::from_seed([66; 32]);
     let (comm1, st1) = commit_bits(&params, &bits, &mut rng).unwrap();

@@ -58,8 +58,8 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    opening, in `Checked` and in the plain engines, completes the missing component from one
    holder and compares it against the other holder's hash chain. A deviation escapes only if
    the erroneous triples miss the opened ones and form whole buckets, with probability
-   `C(M, k) / C(MB + B, kB)` maximised over `k`; `bucket_size` picks `B` for `2^-64` per chunk
-   (`B = 5` at `2^16`), and an exhaustive enumeration checks the formula. The teeth (simulated
+   `C(M, k) / C(MB + B, kB)` maximised over `k`; `bucket_size` picks `B` for at most `2^-160` per chunk. A shared budget of `2^32` chunks
+   bounds the failure probability per checked evaluation by `2^-128`, and an exhaustive enumeration checks the formula. The teeth (simulated
    deviations): a flipped bit in one `AND` message from each custodian, an error in one triple,
    an offset `Fp` product, a lie in a forwarded component, and one error added to every
    multiplication, which only the opened triples refuse. Each is refused, and accepted with the

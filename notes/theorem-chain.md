@@ -19,17 +19,17 @@ constant, about the same object, in the same encoding.
 
 Status as of 2026-11-29 18:40 EST: **fixed** (commit), **in progress** (uncommitted work seen
 in the owner's tree), or **open** (no commit since the finding was sent). The repository is
-given only where it is not dsig-v2. The owner is the workstream that holds the file.
+given only where it is not dsig-v2. Rows 3 and 4 reflect the theorem statements on 2026-12-02.
 
 | # | sev | owner | where | corrected statement or change needed | status |
 |---|---|---|---|---|---|
 | 1 | P0 | panzk kernel | panzk `articles/`, `lean/PanZk/OpenTheory` | Vendor the HOL4 `panSem` article pinned by hash, and prove `∃ r, checkText panSemArticle = .ok r ∧ hol4EvaluateEqns ⊆ r.exports` | open |
 | 2 | P0 | panzk kernel | panzk `HolMeta/EndToEnd.lean:133` ↔ `Pancake/CompileProof.lean:108` | `pan_evaluate_port`: `Pan.evaluate p s = .ok (res,s1) ↔ M.const holEvaluate … (E.prog p, E.state s) = E.res (res,s1)` under `noShMem p` and a deterministic FFI (full form in claim 1 findings) | open |
-| 3 | P0 | dsig-piop | `crates/dsig-piop/src/zk.rs:958`, `lean/Dsig/Piop/PiopZkSoundMain.lean` | `piop_zk_sound` / `piop_zk_sound_phase2` are proved in Lean for `d.evalChecks = []`; lifting `d.evalChecks = []` (for `p256_ecdsa_a_linked`, `p256_link_r3`, `mldsa65_residue`) and proving Rust `verify_zk` refines Lean remain open | partial (`evalChecks = []` proved; eval-check & Rust refinement open) |
-| 4 | P0 | binary zkVM | `lean/Dsig/Spine/Batch.lean:19` | `binPcs_opening_sound`: `BinPcs.verify vk cls η π = true → OpeningHolds (committedTable vk) cls η` up to ε; `circuit_contract`: the circuit coprocessor's claims ⇒ `RowSat (rows gs) …` | `binPcs_opening_sound` **fixed** `23f1f45`; `circuit_contract` open |
+| 3 | P0 | dsig-piop | `lean/Dsig/Piop/PiopZkSoundMain.lean` | `piop_zk_sound` covers validated evaluation checks under `SatEval`. Its two-phase counterpart counts the challenges that satisfy the merged statement. | Both Lean bounds are proved. Refinement of the deployed Rust verifier is open. |
+| 4 | P0 | binary zkVM | `lean/Dsig/Spine/Batch.lean`, `lean/Dsig/Spine/Circuit.lean` | `binPcs_opening_sound` bounds false openings in the modeled protocol. `circuit_contract_on_table` derives `RowSat` from the row defects, copy constraints and pinned input rows. | Both statements are proved for the Lean model. |
 | 5 | P0 | certificates | `crates/dsig-certs/src/nfa_absence.rs:1`, `Emit/CertDescriptorsSound.lean` | Bind the word to a public commitment (`WordCommitment`, 4-limb `244`-bit width-16 `Poseidon2` commitment `nfaWordCommit`) and conclude `Commit (nfaWord σ logRows w) = pubCommit pub → ¬ A.Lang (nfaWord …)` | **fixed** (`NfaAbsenceCircuit` binds the private word to a public 4-limb `Poseidon2` `WordCommitment`) |
 | 6 | P0 | dsig-piop | `crates/dsig-piop/src/zk.rs:1` | The doc says "Composed Honest-Verifier Zero-Knowledge" and no composed theorem exists. Say per component what is proved, as `2b11e0b` did for the ring switch | open |
-| 7 | P0-risk | hfhss D_LWE | hfhss `crates/dark-pouw/src/compact_mlwe.rs:28` | Do not move `D_LWE` to 2048 at Q_PT6: `planes6.tooth_d2048` (`ConcreteSecurity/Shipped/Teeth.lean:23`) gives a 111.5-bit attack | not changed (still 2560) |
+| 7 | P0-risk | hfhss D_LWE | hfhss `crates/dark-pouw/src/compact_mlwe.rs:28` | Do not move `D_LWE` to 2048 at Q_PT6: d2048 (`ConcreteSecurity/Shipped/Teeth.lean:23`) gives a 111.5-bit attack | not changed (still 2560) |
 | 8 | P1 | realcrypto | `Emit/P256EcdsaSound.lean:306` | `ecdsaP256Verify (qx,qy) e (sigR pub w) (sigS pub w) = true` | **fixed** `8c02703` (the Lean RFC 6979 tooth is open: there is no Lean witness builder) |
 | 9 | P1 | realcrypto | `Emit/MlDsa65Sound.lean:319` | Discharge `KeccakPermutationRelation` by a Keccak-GKR proof over `kin.bit`/`kout.bit`; tie `hA`/`hT`/`hmu` to code | obligation named and hypotheses tied to code, `64ca831`; honest KAT passes `verify_zk` (`tests/mldsa65_circuit.rs:85`); **discharge open** |
 | 10 | P1 | panzk compiler | panzk `Compile/PanCorrect.lean:88`, `Compile/Artifact.lean:503` | Add a decidable `PanSafe` checked by the emitter and conclude `∃ v s1, Pan.evaluate prog s = .ok (some (.Return v), s1) ∧ …` instead of assuming `hev`, `hres` | open |
@@ -38,7 +38,7 @@ given only where it is not dsig-v2. The owner is the workstream that holds the f
 | 13 | P1 | (no live owner) | `Emit/GuardrailTurnSound.lean:550` | Prove the perm / `hash_io` / `merkle_chain` part (`decodeState w` is the leaf under `root`), then induct `Inv` from genesis | open |
 | 14 | P1 | zero-knowledge | `Crypto/ZkBaseFold.lean:184` | The docstring named a nonexistent `ZkBaseFoldPads`; it must say Lemma 4.4 (`RightInverse S Ainv`) is a hypothesis | **fixed** `a7e4b67` (the lemma is still unproved) |
 | 15 | P1 | zero-knowledge | all ZK components | One composed statement for one shipped protocol: sumcheck ZK + PCS hiding + coin distribution as a distributional equality | open. Partial: `zk_bitpcs_simulator` (`Crypto/ZkBitPcs.lean:137`, `be76046`) composes the lane blinding with the BaseFold simulator into a fixed-coin bijection of the bit-table opening view for any two tables. It takes Lemma 4.4 (`RightInverse S Ainv`) and the ring-switch identity `hring` as hypotheses, and neither is instantiated for the real packing. Its `view` is the lanes plus the BaseFold `View` (opened symbols, mask claim, combined oracle). It leaves out the Merkle roots, salts and siblings, and the fold messages, all of which `zk_pcs::verify` reads (`zk_pcs.rs:256-264`). No shipped prover is composed with it yet |
-| 16 | P1 | hfhss fhe-active | hfhss `lean/Hfhss/ActiveFhe.lean:296`, `crates/dark-pouw/src/coheld5/fp.rs:30` | The Z_Q5 fingerprint bound: of the `Q5^8` key tuples at most `(Q5/229)^8` accept a deviation with `e_j ≢ 0 (mod Q5)` | **fixed** hfhss `b83167d`: `fingerprint_tau8_forgery_zq5` (count ≤ `(Q5/229)^8` of `Q5^8`), composed through `crt5_nonzero` and `fingerprint_forgery_mod_prime`. The inhabitant is `e = [1]`; the tooth is `tooth_fingerprint_zq5_multiple` (`e = [Q5]` is accepted by every key) |
+| 16 | P1 | hfhss fhe-active | hfhss `lean/Hfhss/ActiveFhe.lean:296`, `crates/dark-pouw/src/coheld5/fp.rs:30` | The Z_Q5 fingerprint bound: of the `Q5^8` key tuples at most `(Q5/229)^8` accept a deviation with `e_j ≢ 0 (mod Q5)` | **fixed** hfhss `b83167d`: `fingerprint_tau8_forgery_zq5` (count ≤ `(Q5/229)^8` of `Q5^8`), composed through `crt5_nonzero` and `fingerprint_forgery_mod_prime`. The inhabitant is `e = [1]`; the tooth is fingerprint zq5 multiple (`e = [Q5]` is accepted by every key) |
 | 17 | P1 | hfhss | hfhss `AuthenticatedShares.lean:225`, `ActiveFhe.lean` | An execution model in which the corrupt custodian's view is independent of `Δ_p`, `η`, `ξ`, and a union over a run of the per-check bounds | open |
 | 18 | P1 | hfhss | hfhss `AuthenticatedShares.lean:196,206`; `VerifiedGates.lean:91`; `DarkPouw.lean:875` | State "≤ 2/p61 per sacrificed tuple", the two-dealer argument behind `range_check_sound`, and the p61, k = 2 instance of in-MPC Freivalds | open |
 | 19 | P1 | hfhss | hfhss `subring_ct_pt.rs:416` | The default `pt6()` path at K > 688 relies on a float Hoeffding bound that is not in Lean; prove it, or restrict to `worstcase_3c` | open |
@@ -264,7 +264,7 @@ theorem pan_sound (code : List (Name × Pan.Function)) (start : Name) (bound : N
 - **Conclusion vs claim.** It is **weaker than "it really ran"**. It is conditional on `hev ∧ hres`: *if* the panLang run succeeds and does not raise `Error`, *then* it returned `sOut`. A satisfying witness does not imply that the source run succeeds; the run may raise `Error` or throw. This is upstream's `pan_to_crep` restriction, inherited, and README.md:44 states it honestly. For an end-to-end ZK claim it means a proof can be accepted for a program whose source semantics is `Error`. Contrast `emitted_sound` (crepLang), whose conclusion is an unconditional `Crep.evaluate prog initial = .ok (none, …)`.
 - **Composition.** It uses `compile_prog_correct` and dsig's `compileRegion_sound` on the same constants (PanCorrect.lean:103,110). Good.
 - **Axioms.** Checked: clean.
-- **Tooth.** PanTooth.lean:56 `tooth_pan_wrong_return_unsat` and :79 `tooth_pan_needs_ok`.
+- **Tooth.** PanTooth.lean:56 pan wrong return unsat and :79 pan needs ok.
 
 #### 5A. `emitted_sound` (Artifact.lean:480) / `emitted_pan_sound` (Artifact.lean:503)
 
@@ -312,7 +312,7 @@ theorem emitted_pan_sound {name : String} {prog : Pan.Prog} {initial : PanState}
  - Revisions (at the audit; since panzk c5cd307 the Lean dep has moved to the word backend, 70d27e9 as of b39030b): the Lean dep is dsig bda0f8a (lakefile.toml). `panzk-prove` uses ecdb82b and `panzk-zkvm` uses 50949a9. I checked that `crates/dsig-piop/src` and `lean/Dsig/Ir` have no diff between ecdb82b and bda0f8a, so this is not a live mismatch today. Still, three pins is a drift hazard (P2).
 - **Axioms.** Checked: clean, for both.
 - **Teeth.**
- - Lean: Artifact.lean:587 `tooth_prev_clock`, :608 `tooth_no_wf`; Compile/Tooth.lean:34 `tooth_wrong_final_value_unsat`, :66 `tooth_no_exit_check`.
+ - Lean: Artifact.lean:587 prev clock, :608 no wf; Compile/Tooth.lean:34 wrong final value unsat, :66 no exit check.
  - Rust: examples.rs:60 tampered public output, :74 different output, :89 tampered witness bit, :102 changed descriptor fails the pin.
 
 #### 6A. `compileRegion_sound` (dsig-v2 Compile.lean:243 at bda0f8a; since 7cfcb5e it is a wrapper of `compileRegionW_sound` at Compile.lean:71, and panzk c5cd307 pins 7cfcb5e)
@@ -343,7 +343,7 @@ def RowSat (rs : List GateRow) (pin : Nat → Bool) (o x y : Nat → Bool) : Pro
  x r = o rs[r].opx ∧ y r = o rs[r].opy ∧
  (if rs[r].live then o r = rs[r].rhs (x r) (y r) else o r = pin r)
 ```
-- **Vacuity.** `pin = o` makes the input-row clause trivially true, which is the intended "no public statement" form. The other hypotheses are inhabited by `rowSat_complete` / honest wires (BinaryCircuit.lean:268 `tooth_honest_and`).
+- **Vacuity.** `pin = o` makes the input-row clause trivially true, which is the intended "no public statement" form. The other hypotheses are inhabited by `rowSat_complete` / honest wires (BinaryCircuit.lean:268 honest and).
 - **Conclusion vs claim.** It covers the crepLang *fragment* `FStmt` with effects externalized. It is not about panLang and does not go through `compile_prog_correct`. The source the slice actually proves (`sliceK`) is linked to it only via `run_sound` / `slice_sound` and the open rows 5, 7, 8 of SEMANTIC_ZKVM.md §9.
 - **Composition (answer to (c), path B).**
  - `GateRow`, `rows` and `RowSat` are a **panzk-local Lean model** (BinaryCircuit.lean:34-87).
@@ -353,8 +353,8 @@ def RowSat (rs : List GateRow) (pin : Nat → Bool) (o x y : Nat → Bool) : Pro
  - So the conclusion concerns a separate Lean model, joined to the Rust checker by tests only.
 - **Axioms.** Checked: clean.
 - **Teeth.**
- - BinaryCircuit.lean: `tooth_false_output_rejected` (:271), `tooth_uncopied_operands_accept_false_output` (:282), `tooth_xor_is_not_or` (:293).
- - slice.rs: `tooth_forged_result` (:194) and others.
+ - BinaryCircuit.lean: false output rejected (:271), uncopied operands accept false output (:282), xor is not or (:293).
+ - slice.rs: forged result (:194) and others.
 
 #### 6B/7B. Spine, sumcheck, BinPcs
 
@@ -543,7 +543,7 @@ theorem guardrailTurn_step {pub w : TableAssignment} {tool : Nat}
 - **Vacuity.** `hαF`/`hαS` are discharged by Rust `Policy::is_well_formed` (`alpha < 2^16`), which `verify_turn` checks (guardrail_envelope.rs:781). `htool` is discharged by `set_turn_public` (:671-673), which sets `tool_k = (k == tool)`. `hscore`/`hcost`: `public.terms.in_range` (:785). The Rust honest-turn tests accept proofs, so `Sat` is inhabited under the Rust semantics. In Lean, satisfiability rests on the teeth only.
 - **Conclusion vs claim.** `TurnRel` is the field-level transition relation. It does not mention the `perm` table, the `hash_io`/`merkle_chain` buses or the slash line, which the module doc admits. So the predecessor `decodeState w` is whatever the prover committed: nothing proved binds it to the public `root`/commitment. `guardrailTurn_step` needs `hS : (decodeState w).Inv`, which the verifier does not check (the turn gates do not range-check the predecessor). The doc says that carrying it across turns "needs the hash_io bus and the binding of the commitment, which this file does not prove."
 - **Composition.** `emitted_turn : guardrailEmittedDescriptors.lookup "guardrail_turn" = some guardrailTurnDescriptor := rfl`. The pin matches (above). Rust `verify_turn` calls `verify_zk` on that descriptor.
-- **Teeth.** `tooth_shaved_fast_average_rejected` (:589) and `tooth_threshold_crossing_rejected` (:605). Rust tests at guardrail_envelope.rs:1102-1212 (`a_shaved_risk_average_is_rejected`, `a_state_outside_the_accumulator_is_rejected`, …).
+- **Teeth.** [shaved fast average rejected](../lean/Dsig/Emit/GuardrailTurnSound.lean) (:589) and [threshold crossing rejected](../lean/Dsig/Emit/GuardrailTurnSound.lean) (:605). Rust tests at guardrail_envelope.rs:1102-1212 (`a_shaved_risk_average_is_rejected`, `a_state_outside_the_accumulator_is_rejected`, …).
 
 ### Link 2: `sha256Compress_sound`
 
@@ -564,7 +564,7 @@ theorem sha256Compress_sound (pub wit : TableAssignment) (hin hout : Vector UInt
 - **Hypotheses.** `hpubIn`/`hpubOut` are discharged by `Sha256Circuit::public_inputs` (sha256_circuit.rs:214), which writes `h_in`/`h_out` at `FIN_ROW` = 64 via `io_column`.
 - **Conclusion.** `∃ m` hides the extraction map. The proof uses `block pub wit` (:294). For a random-like compression, almost every `(hin, hout)` has some preimage block, so the Prop alone says little; knowledge content needs the explicit form (P2 below).
 - **Composition.** The pin matches. Rust `Sha256Circuit::get` loads `Pinned::Sha256Compress` and `verify` calls `verify_zk` on it (no mirror).
-- **Teeth.** Sha256CompressTeeth.lean:151-187 (schedule word, sched pop, chain, round_a, round_e: each rejected, and accepted with the gate removed). Rust sha256_circuit.rs:68-139 (`tooth_wrong_public_h_out_rejected`, `tooth_forged_schedule_word_rejected`, `tooth_padding_row_acting_as_round_rejected`, …).
+- **Teeth.** Sha256CompressTeeth.lean:151-187 (schedule word, sched pop, chain, round_a, round_e: each rejected, and accepted with the gate removed). Rust sha256_circuit.rs:68-139 (`regression_wrong_public_h_out_rejected`, `regression_forged_schedule_word_rejected`, `regression_padding_row_acting_as_round_rejected`, …).
 
 ### Link 3: `compileHedgeTreeAutDescriptor_tree_sound`
 
@@ -586,11 +586,11 @@ def TreeEmbeddedIn (A : HedgeTreeAutSpec) (logNodes logSteps : Nat)
  pub "node" "is_root" root.id = Fp61.ofNat 1 ∧
  SubtreeValidOn logNodes logSteps pub root
 ```
-- **Vacuity.** `tooth_treeaut_embedded_true_tree_accepts` (Relations.lean:3230) exhibits an embedded tree and a satisfying witness, for parameters `1 1 3 4`. The emitted instance is `4 4 3 4` (Generators.lean:711). The theorem is parametric, so it covers the emitted instance.
+- **Vacuity.** treeaut embedded true tree accepts (Relations.lean:3230) exhibits an embedded tree and a satisfying witness, for parameters `1 1 3 4`. The emitted instance is `4 4 3 4` (Generators.lean:711). The theorem is parametric, so it covers the emitted instance.
 - **Hypotheses.** `SubtreeValidOn` (an embedding of the public node/hstep tables as a tree) is a verifier-side obligation. No Rust code checks it: treeaut_bool's only consumer is `crates/dsig-piop/tests/automata.rs:187-203`.
 - **Spec.** `evalHedgeTree` is the repository's own hedge-automaton semantics. There is no external standard to compare it to.
 - **Composition.** The pin matches; the consumer is test-only.
-- **Teeth.** `tooth_treeaut_unbound_child_label_forges` (:3244): the mutant without `child_label` accepts a forged witness, and under the real descriptor no witness exists. Rust `treeaut_tampered_child_label_rejected_by_label_bus`.
+- **Teeth.** treeaut unbound child label forges (:3244): the mutant without `child_label` accepts a forged witness, and under the real descriptor no witness exists. Rust `treeaut_tampered_child_label_rejected_by_label_bus`.
 
 ### Link 4: `mlDsa65_sound_witness` / `mlDsa65_sound`
 
@@ -639,7 +639,7 @@ theorem p256Ecdsa_sound (pub w : TableAssignment) (h : Sat p256EcdsaDescriptor p
 - **Conclusion vs claim (P1).** P-256 has prime order (cofactor 1). For any on-curve Q ≠ O and any e, a valid (r, s) exists mathematically: Q = dG, pick k, set r = (kG).x mod n and s = k⁻¹(e + rd), avoiding the zero cases. So once `Sat` gives "Q on curve" (it does, via `key_row`), the conclusion follows from the curve alone. As stated, the theorem does not say the witness contains a signature. The proof does construct one (`r = xc mod n`, `s` from the committed `s`).
 - **Hypotheses.** `hpec`/`hpkey`/`hpfin` are discharged by Rust `public_inputs` (p256_ecdsa_circuit.rs:670-688): limbs on every `ec` row, and on rows 0–1 of `fin`/`key`. U256 inputs discharge the `< 2^256` bounds. `ECfg.WF`/`Pre` are by `decide +kernel` (:260, :286).
 - **Composition.** The pin matches. `Pinned::P256Ecdsa.load` is at p256_ecdsa_circuit.rs:449; `verify` calls `verify_zk`.
-- **Teeth.** P256/EcdsaKeyTeeth.lean:120, :131 (toy curve; the file is untracked/new). Rust `ecdsa_tooth_wrong_digest_rejected` (tests/p256_ecdsa_circuit.rs:145) and `ecdsa_tooth_scalar_plus_n_rejected` (:167).
+- **Teeth.** P256/EcdsaKeyTeeth.lean:120, :131 (toy curve; the file is untracked/new). Rust `ecdsa_regression_wrong_digest_rejected` (tests/p256_ecdsa_circuit.rs:145) and `ecdsa_regression_scalar_plus_n_rejected` (:167).
 
 ### Link 6: `aes128GcmDescriptor_sound` / `_open`
 
@@ -667,7 +667,7 @@ theorem compileNfaAbsenceDescriptor_sound {σ n : Nat} (A : Nfa (Fin σ) n) (log
 `def nfaWord (σ logRows : Nat) (w : TableAssignment) : List (Fin σ) := (List.range (1 <<< logRows)).filterMap (nfaLetterAt σ w)` (:822).
 - **Conclusion vs application (P0 for any use as a certificate about a particular word; the Lean is correct).** The module doc promises only knowledge of *some* private word outside `L(A)`, and that relation is decidable from public data (it holds iff `L(A)` does not contain every word of length ≤ 2^logRows), so the proof tells the verifier nothing it could not compute. The word is read off the **witness** and drops the padding letters. `NfaAbsenceCircuit::verify` (crates/dsig-certs/src/nfa_absence.rs:371) passes `PublicInputs::new(&self.desc)` with **no public columns**. The statement a verifier learns is therefore "∃ word of length ≤ 2^logRows with word ∉ L(A)". For `kthFromEndNfa 20` and `akiaNfa`, the empty word (all rows padding) already satisfies it. The proof carries no information about any particular document. No user in the crate binds the word to a commitment (the only users are tests/nfa_absence.rs and tests/regex.rs).
 - **Composition.** The theorem composes to the pinned descriptor (via `nfaAkia_sound`/`nfaKthFromEnd_sound`). I did not recompute the pin.
-- **Tooth.** `tooth_nfa_missing_close_forges_absence` (:1028).
+- **Tooth.** nfa missing close forges absence (:1028).
 
 ### Link 8: `compileWotsMerkleWiringDescriptor_sound`
 
@@ -736,7 +736,7 @@ The BitZ bridge and the panzk zkVM are explicitly not ZK. This is confirmed in c
 | hiding PCS `dsig-binfield::zk_pcs` (library) | component only, **landed during this audit** (commit 32b9615, 16:19): `ZkBaseFold.basefold_simulator_bijection` / `simulator_view` | the stage-0 view (opened symbols of both codewords at *fixed* query points, `s'`, all of `G`) for two messages with the same claim, under the hypothesis `RightInverse S Ainv` | `Ainv` (Dia25 Lemma 4.4; docstring points to `Dsig.Crypto.ZkBaseFoldPads`, **which does not exist**); Merkle roots over unopened leaves and salts (ROM); the zk_pcs.rs:41 doc still says "not mechanised here" | — |
 | panzk semantic zkVM `panzk-zkvm` (ships, non-ZK) | **none**; panzk/docs/SEMANTIC_ZKVM.md:79-82: "The proof is not zero-knowledge ... **Open.**" | none for this route | hiding BinPcs, masked sumchecks, ZK bridge | — |
 | descriptor proofs `dsig-piop::prove_zk` (ships: panzk-prove lib.rs:116, dsig-realcrypto p256/sha256/aes circuits, dsig-zkstripe, dsig-certs) | **none**, though zk.rs:1 is titled "Composed Honest-Verifier Zero-Knowledge" | Libra sumcheck component: `libra_masked_sumcheck_simulator_bijection` (models ring-switch `LibraMaskBank::prove_sumcheck`, libra.rs:69; same math as `dsig_field::libra`, but the model is not tied to the zk.rs call site) | WHIR hiding (Whir.lean:57 "hiding is not stated"); 2-bit column blinding (no Lean); LogUp/psi channel blinding (no Lean); the composition | — |
-| Fp61 WHIR ring switch `prove_ring_switch` (ships) | **none**; lib.rs:8 and bitz_zk.rs:200 call it "statistical HVZK" / "already HVZK" | Libra bijection (component), `coupled_libra_bridge_affine_bijection` (one affine 2-value map), `tooth_kronecker_hides_what_limb_openings_reveal` | WHIR hiding, 1-bit column blinding, composition | (unclaimed) |
+| Fp61 WHIR ring switch `prove_ring_switch` (ships) | **none**; lib.rs:8 and bitz_zk.rs:200 call it "statistical HVZK" / "already HVZK" | Libra bijection (component), `coupled_libra_bridge_affine_bijection` (one affine 2-value map), kronecker hides what limb openings reveal | WHIR hiding, 1-bit column blinding, composition | (unclaimed) |
 | qsag zk-Hem v2 (ships) | **partial joint**: `shared_tape_four_view_simulation`, `all_fold_projected_four_view_sim` (Stage-0 views, `CoinBijectionSimulated`); full Thm V2.Z is a "paper proof" (qsag/crates/qsag-agg/SECURITY.md:205-208) | Lemmas V2.2-V2.4 in Lean (ZkHemV2.lean) | full-view simulator composition; FS-ZK is classical ROM prose; quantum FS reprogramming **[open]** | qsag (audited in claim 5b) |
 
 ### Links
@@ -790,10 +790,10 @@ structure Consistent (n : Nat) (deg : Nat → Nat) (r : Nat → F) (W : Nat → 
 - **Distribution.** None in Lean. The mask space is `Nat → Nat → F`, which is infinite, so "uniform" only makes sense on the finitely many coordinates `transcript` reads (`G k c`, `k < n`, `c ≤ deg k`). `delta` is a constant translation there, so it preserves the uniform product measure on `F^{Σ(deg k+1)}`. The prose inference in the docstring is valid, and `F` is meant to be `BinExt = GF(2^320)`. The Rust mask matches: `Char2Mask::random` samples exactly `deg k + 1` coefficients per round (zk_sumcheck.rs:72).
 - **Map fixed by public data?** No, and it does not need to be: `delta` depends on `W, W'` (witness) and on *all* coins `r, rhoInv, pinv`. For an *equality of distributions* at fixed coins, any `G`-independent measure-preserving bijection is enough. Because `delta` reads every coin, including `r_k` for rounds after the message it shifts, the argument needs the coins to be independent of `G`. That means **honest verifier only**: an adaptive (malicious) verifier, whose `r_k` depends on earlier messages, is not covered. Fiat-Shamir is prose ("inherits it in the random-oracle model", zk_sumcheck.rs:47).
 - **Simulator.** The char-2 file has no simulator definition. The Rust `simulate` (zk_sumcheck.rs:291) runs the honest prover on `dummy_rounds` (:304). Lean never proves that a `Consistent` dummy `W'` exists for every `(claim, final, r)`. It is easy (in char 2 a linear `a + bX` has `sum01 = b`), but missing.
-- **Vacuity.** Satisfiable in principle. No Lean inhabitant for the char-2 version: there is no `example` of two distinct `Consistent` witnesses over a char-2 ring with units. Contrast the Libra file's `tooth_simulator_hypotheses_satisfiable`. The Rust test `mask_translation_maps_transcripts` (zk_sumcheck.rs:526) builds one concrete instance: real Product3 rounds against a dummy, with the Lean `delta` formula reimplemented, and checks that the Rust transcripts are equal.
+- **Vacuity.** Satisfiable in principle. No Lean inhabitant for the char-2 version: there is no `example` of two distinct `Consistent` witnesses over a char-2 ring with units. Contrast the Libra file's simulator hypotheses satisfiable. The Rust test `mask_translation_maps_transcripts` (zk_sumcheck.rs:526) builds one concrete instance: real Product3 rounds against a dummy, with the Lean `delta` formula reimplemented, and checks that the Rust transcripts are equal.
 - **Composition.** The output is the input of link 5, and the same Lean constant is used (`gkr_zk_composition` calls it with `.1`). Its tie to Rust is by differential test (closed forms brute-forced in `mask_closed_forms_match_brute_force` plus the test above), not by proof: Lean uses coefficient form, Rust uses evaluations at nodes `0,2,..,d` with `s(1)` implied by the claim, so the information is equivalent.
 - **Axioms (checked).** `[propext, Classical.choice, Quot.sound]`.
-- **Teeth (ZK).** `tooth_zero_challenge_unmasks` (:414; needs `r_0 ≠ 0`), `tooth_libra_mask_vanishes_char2` (:426; the Libra mask leaks in char 2), Rust `tooth_additive_mask_leaks_in_characteristic_two` (zk_sumcheck.rs:585). **Not a ZK tooth:** `tooth_adaptive_cheater_is_caught_only_by_the_mask_opening` (zk_sumcheck.rs:455, commit 1e10278) is a *soundness* tooth: an adaptive prover passes `verify` and only the mask opening catches it. It says nothing about leakage.
+- **Teeth (ZK).** zero challenge unmasks (:414; needs `r_0 ≠ 0`), libra mask vanishes char2 (:426; the Libra mask leaks in char 2), Rust `regression_additive_mask_leaks_in_characteristic_two` (zk_sumcheck.rs:585). **Not a ZK tooth:** `regression_adaptive_cheater_is_caught_only_by_the_mask_opening` (zk_sumcheck.rs:455, commit 1e10278) is a *soundness* tooth: an adaptive prover passes `verify` and only the mask opening catches it. It says nothing about leakage.
 
 #### Link 2: `zero_challenge_count`
 
@@ -817,10 +817,10 @@ theorem libra_masked_sumcheck_simulator_bijection (hrho : rho * rhoInv = 1) (h2 
  addMask (addMask G (maskShift m rhoInv inv2 r W' W)) (maskShift m rhoInv inv2 r W W') = G) := by
 ```
 with `def simulate (m) (rho) (r) (W' G) := transcript m rho r W' G` (:668).
-- Same shape as link 1, for odd characteristic. `simulate` is the honest prover on `W'`; it takes the dummy witness as an argument, not the public data. Vacuity: `tooth_simulator_hypotheses_satisfiable` (:1037, over `Fin 7`). This is a decided example, but over `Z/7` with one round only.
+- Same shape as link 1, for odd characteristic. `simulate` is the honest prover on `W'`; it takes the dummy witness as an argument, not the public data. Vacuity: simulator hypotheses satisfiable (:1037, over `Fin 7`). This is a decided example, but over `Z/7` with one round only.
 - Honest verifier only ("Challenges are fixed in advance (honest verifier)", module doc :26-27). The module doc (:9) states: "nothing here covers the hiding of the polynomial commitment itself".
 - Models ring-switch `LibraMaskBank::prove_sumcheck` (dsig-ring-switch/src/libra.rs:69). The power-point mask in `dsig_field::libra` gives uniform coefficients up to `2^ell - 1`, consistent with `Poly F d` for `d = 2^ell - 1`. No test ties this Lean model to `dsig-piop/src/zk.rs`'s use.
-- Axioms checked (std three). Teeth: `known_mask_transcript_determines_witness_rounds` (:867; a known mask reveals the witness), `tooth_kronecker_hides_what_limb_openings_reveal` (:1010).
+- Axioms checked (std three). Teeth: `known_mask_transcript_determines_witness_rounds` (:867; a known mask reveals the witness), kronecker hides what limb openings reveal (:1010).
 
 #### Link 4: GKR layer triple
 
@@ -844,7 +844,7 @@ theorem layer_triple_bijective (κ kinv yw x0 xw sinv V0 V1 : F)
  layerTriple κ yw x0 xw V0 V1 a b c = layerTriple κ yw x0 xw V0 V1 a' b' c' →
  a = a' ∧ b = b' ∧ c = c') := by
 ```
-- A real bijection of `F^3`, so a uniform `(a, b, c)` gives a uniform triple. Hypotheses are satisfiable (any field with `κ ≠ 0` and `xw ≠ yw`). Rust conventions were checked against `prove_zk` (bitz_gkr.rs:381-438): `κ = vanish(y*_last)`, `yw = y*_0`, `prev_lde = R(y**_0, y**_1)`. Teeth: `tooth_boolean_point_unmasks` (:104) and `tooth_equal_coordinates_leak` (:110) are ZK teeth. Rust `tooth_plain_children_identify_the_witness` (bitz_gkr.rs:623) is a ZK tooth. Axioms checked.
+- A real bijection of `F^3`, so a uniform `(a, b, c)` gives a uniform triple. Hypotheses are satisfiable (any field with `κ ≠ 0` and `xw ≠ yw`). Rust conventions were checked against `prove_zk` (bitz_gkr.rs:381-438): `κ = vanish(y*_last)`, `yw = y*_0`, `prev_lde = R(y**_0, y**_1)`. Teeth: boolean point unmasks (:104) and equal coordinates leak (:110) are ZK teeth. Rust `regression_plain_children_identify_the_witness` (bitz_gkr.rs:623) is a ZK tooth. Axioms checked.
 
 #### Link 5: `gkr_zk_composition`
 
@@ -888,7 +888,7 @@ theorem bitz_masked_round_abort_distance (p l1 l2 s : Nat) (hp : p ≤ 2 ^ 61)
 ```
 - This is the one real ZK-shaped statement in dsig-v2. There is a simulator `simView` built from the statement `(p, M, v)` alone. The bound holds for every test `D` and is a count over uniform coins, i.e. a statistical-distance bound. Only the `(hat, R)` message is covered (the doc says so, :30-31 and bitz_bridge.rs:52-53).
 - Parameters match Rust (`bitz_bridge.rs:332-334`: `kb = 61 + l1_vars + 80`, `ke = 64 + log_n + 80`, where `log_n = l1 + l2` by `with_split`). The model is `realView`/`simView`, a list re-model of `masked_round`/`simulate_masked_round`. The Rust test `masked_round_is_simulatable` (bitz_bridge.rs:1213) checks it differentially.
-- Axioms checked **from source**: std three. The `.olean` in `.lake` is **stale** (03:10, source 15:03), so `bitz_masked_round_abort_distance` is "Unknown constant" when imported from the build. Teeth (ZK): `tooth_unmasked_round_separates` (:664), `tooth_short_mask_separates` (:673).
+- Axioms checked **from source**: std three. The `.olean` in `.lake` is **stale** (03:10, source 15:03), so `bitz_masked_round_abort_distance` is "Unknown constant" when imported from the build. Teeth (ZK): unmasked round separates (:664), short mask separates (:673).
 
 #### Link 7: zk_pcs hiding (component landed at 32b9615, during this audit)
 
@@ -899,11 +899,11 @@ theorem basefold_simulator_bijection (Ainv : (Nat → F) → Nat → F) (hA : Ri
  view S α t₂ (phi S Ainv α t₁ t₂ c).p (phi S Ainv α t₁ t₂ c).a (phi S Ainv α t₁ t₂ c).b := by
 ```
 - `view` (ZkBaseFold.lean:~91) consists of the opened symbols of `Enc(t,p)` and `Enc(a,b)` at the `q` fixed query points, `s' = λ(a)`, and all of `G = α(t,p) + (a,b)`. Revealing all of `G` is conservative. The query points are fields of `Shape`, so they are fixed in advance (honest verifier). The result is again relative to the claim (`hclaim`), i.e. to `s = f(r)`; see P1-a.
-- Vacuity: `hA : RightInverse S Ainv` is Dia25 Lemma 4.4. The docstring says `Dsig.Crypto.ZkBaseFoldPads` constructs it, but no such file exists. There is a toy discharge, `tooth_one_pad_right_inverse` (:279, over `Int`, one point). There is no theorem that the shipped domain or basis satisfies it.
-- Axioms checked from source: std three. Teeth (ZK): `tooth_no_pads_reveals_message` (:257), `tooth_mask_without_message_shift_leaks` (:273; renamed `tooth_coin_map_must_shift_mask`: it is a tooth of the coin map, not a leak).
+- Vacuity: `hA : RightInverse S Ainv` is Dia25 Lemma 4.4. The docstring says `Dsig.Crypto.ZkBaseFoldPads` constructs it, but no such file exists. There is a toy discharge, [one pad right inverse](../lean/Dsig/Crypto/ZkBaseFold.lean) (:279, over `Int`, one point). There is no theorem that the shipped domain or basis satisfies it.
+- Axioms checked from source: std three. Teeth (ZK): [no pads reveals message](../lean/Dsig/Crypto/ZkBaseFold.lean) (:257), mask without message shift leaks (:273; renamed [coin map must shift mask](../lean/Dsig/Crypto/ZkBaseFold.lean): it is a tooth of the coin map, not a leak).
 - Not composed with link 1 or 5. Not modelled: the Merkle roots over unopened leaves and the salts.
 
-Older doc, zk_pcs.rs:30-45, verbatim: "Simulator: \[Dia25, Thm. 4.3\] (paper; not mechanised here). An opening consumes the prover state: a second opening of the same `P''` would not be zero knowledge (the verifier cannot detect one ...)". ZK tooth: `tooth_unpadded_fibers_identify_the_message` (zk_pcs.rs:647). `zk_pcs_twin_messages_agree_in_distribution` (:683) is a sanity check, and it says so.
+Older doc, zk_pcs.rs:30-45, verbatim: "Simulator: \[Dia25, Thm. 4.3\] (paper; not mechanised here). An opening consumes the prover state: a second opening of the same `P''` would not be zero knowledge (the verifier cannot detect one ...)". ZK tooth: `regression_unpadded_fibers_identify_the_message` (zk_pcs.rs:647). `zk_pcs_twin_messages_agree_in_distribution` (:683) is a sanity check, and it says so.
 
 #### Link 8: WHIR hiding (missing)
 
@@ -911,7 +911,7 @@ Whir.lean:57, verbatim: "Zero knowledge: the blinding cells and `ZK_OOD` are mir
 
 #### Link 9: composition (missing everywhere)
 
-No Lean file in dsig-v2 or panzk mentions a joint view that includes PCS openings. panzk's only "simulation" files (`PanZk/Compile/FragmentSim*.lean`) are compiler forward/backward simulations, not ZK. Other grep hits that are *not* proof-ZK: `Policy/StatefulGuardrail.lean:682` `single_use_tag_distribution_independent_of_base` (MAC-tag hiding), `ZkStripe/CallTree.lean:109+` `zk_spec_*` (spec facts, `decide`), `Coalgebra/BisimUpTo`, `Compiler/LcnfToRvsdg` (program simulation), and `AkitaLatticePcs.lean:1499` `tooth_unmasked_quotient_leaks_hamming_weight` (a ZK tooth with no positive ZK theorem paired to it).
+No Lean file in dsig-v2 or panzk mentions a joint view that includes PCS openings. panzk's only "simulation" files (`PanZk/Compile/FragmentSim*.lean`) are compiler forward/backward simulations, not ZK. Other grep hits that are *not* proof-ZK: `Policy/StatefulGuardrail.lean:682` `single_use_tag_distribution_independent_of_base` (MAC-tag hiding), `ZkStripe/CallTree.lean:109+` `zk_spec_*` (spec facts, `decide`), `Coalgebra/BisimUpTo`, `Compiler/LcnfToRvsdg` (program simulation), and `AkitaLatticePcs.lean:1499` unmasked quotient leaks hamming weight (a ZK tooth with no positive ZK theorem paired to it).
 
 #### Link 10: qsag (component plus partial joint; not audited deeply)
 
@@ -919,8 +919,8 @@ No Lean file in dsig-v2 or panzk mentions a joint view that includes PCS opening
 
 ### Teeth: ZK versus soundness
 
-- **ZK teeth (a non-masked or degenerate transcript leaks):** Lean `tooth_zero_challenge_unmasks`, `tooth_libra_mask_vanishes_char2`, `tooth_boolean_point_unmasks`, `tooth_equal_coordinates_leak`, `tooth_unmasked_round_separates`, `tooth_short_mask_separates`, `known_mask_transcript_determines_witness_rounds`, `tooth_kronecker_hides_what_limb_openings_reveal`, AkitaLatticePcs `tooth_unmasked_quotient_leaks_hamming_weight`. Rust `tooth_additive_mask_leaks_in_characteristic_two` (zk_sumcheck.rs:585), `tooth_plain_children_identify_the_witness` (bitz_gkr.rs:623), `tooth_unpadded_fibers_identify_the_message` (zk_pcs.rs:647), and the negative control in `distinct_witnesses_for_same_public_statement_produce_indistinguishable_uniform_round_polys` (dsig-piop/tests/zk_piop.rs:123: unmasked `prove` separates `w_a`/`w_b`). The positive half of that test uses 8 runs and 16-bin chi-square, which is a sanity check despite the "indistinguishable" name.
-- **Soundness teeth, not ZK:** `tooth_adaptive_cheater_is_caught_only_by_the_mask_opening` (zk_sumcheck.rs:455, commit 1e10278), `zk_gkr_with_committed_masks` (bitz_gkr.rs:688), `zk_pcs_rejects_false_values_and_tampering`.
+- **ZK teeth (a non-masked or degenerate transcript leaks):** Lean zero challenge unmasks, libra mask vanishes char2, boolean point unmasks, equal coordinates leak, unmasked round separates, short mask separates, `known_mask_transcript_determines_witness_rounds`, kronecker hides what limb openings reveal, AkitaLatticePcs unmasked quotient leaks hamming weight. Rust `regression_additive_mask_leaks_in_characteristic_two` (zk_sumcheck.rs:585), `regression_plain_children_identify_the_witness` (bitz_gkr.rs:623), `regression_unpadded_fibers_identify_the_message` (zk_pcs.rs:647), and the negative control in `distinct_witnesses_for_same_public_statement_produce_indistinguishable_uniform_round_polys` (dsig-piop/tests/zk_piop.rs:123: unmasked `prove` separates `w_a`/`w_b`). The positive half of that test uses 8 runs and 16-bin chi-square, which is a sanity check despite the "indistinguishable" name.
+- **Soundness teeth, not ZK:** `regression_adaptive_cheater_is_caught_only_by_the_mask_opening` (zk_sumcheck.rs:455, commit 1e10278), `zk_gkr_with_committed_masks` (bitz_gkr.rs:688), `zk_pcs_rejects_false_values_and_tampering`.
 - **Missing ZK tooth:** no test or `example` shows that revealing `f(r)` (the shared `final` hypothesis), or opening the witness table through a non-hiding PCS, separates two witnesses with the same `(claim)`. That is the channel every composed claim depends on.
 
 ### Findings
@@ -1042,11 +1042,11 @@ theorem pt6_3c_worstcase_delta21 (l : List (Int × Int)) (hlen : l.length ≤ 13
 - **Composition:** each link's conclusion is literally the next link's input (same constants).
 - **Axioms:** checked by `lake env lean` on a scratch file. `worstcase_correct`, `_delta21` and `_delta23` use [propext, Quot.sound]; the k689 tooth uses [propext].
 - **Teeth:**
- - `tooth_lowstep_top_bit_set` :117.
- - `tooth_pt6_3c_side_condition_k689`.
- - `tooth_pt6_3c_k689_counterexample` :229.
- - `tooth_pt6_3c_qwen35_counterexamples` :252: at Δ = 2^20, K = 1024 and K = 3584 decode wrongly.
- - `tooth_raised_delta_tight`.
+ - lowstep top bit set :117.
+ - pt6 3c side condition k689.
+ - pt6 3c k689 counterexample :229.
+ - pt6 3c qwen35 counterexamples :252: at Δ = 2^20, K = 1024 and K = 3584 decode wrongly.
+ - raised delta tight.
 - **5' (the shipped default path is not covered):** `JointRoundParams::pt6` (Δ = 2^20) is the default of `encrypt_3custodian_shares` and `distributed_decrypt_*` (subring_ct_pt.rs:595, 652; compact_mlwe.rs:110, 313).
  - At K > 688 it relies on `assert_dec_noise_budget` / `dec_noise_tail_log2`, a float Hoeffding bound with no Lean counterpart.
  - The repo's own Lean tooth shows that this path is not worst-case correct.
@@ -1073,7 +1073,7 @@ theorem readout_worstcase (d W : Nat) (hside : ((d * (1 * W) : Nat) : Int) < 2 ^
  - Rust guards the readout with an **ℓ1** row check (`readout_budget_ok`, custody.rs:1469), used only in `run_scaling_suite.rs:447, 469`. The Lean instances are stated as d·‖S‖∞. The step "noise ≤ ℓ1" is only a Rust test (custody.rs:1658).
  - The lift window `LIFT_W_MIN` / `LIFT_W_MAX` is never checked at runtime outside tests.
 - **Axioms:** [propext, Quot.sound].
-- **Teeth:** `tooth_lift_high_edge` :114, `tooth_lift_low_edge` :122, `tooth_readout_d256`, `tooth_lift_open16_needs_top_bit`.
+- **Teeth:** lift high edge :114, lift low edge :122, readout d256, lift open16 needs top bit.
 - **Scope:** this is an honest-execution correctness result. It says nothing about malicious custodians.
 
 #### 8–10. MACs and sacrifice (Bonsai 3-process path, mpc.rs)
@@ -1104,8 +1104,8 @@ where `macResidual F K ε ε' D := F.sub ε' (F.mul (F.add K D) ε)`.
  - The bound needs D = Δ_p to be uniform **conditional on the corrupt custodian's view**. Nothing proves it. The custodian holds MAC shares such as `(Δ_a+Δ_b)(α) - μ + Δ_d α_b` (`dealt_mac_sum`), masked by μ, and no lemma states that its view is independent of Δ_p. Adaptivity across stages is not modelled.
 - **Sacrifice:** "a bad triple passes with probability ≤ 2 |F|" (AuthenticatedShares.lean docstring) is not a theorem. The two per-variable bounds are never combined.
 - **MAC algebra:** `dealt_mac_sum`, `auth_pair_mac_sum`, `auth3_mac_sum` and `beaver_mac_sum` are `grind` identities that transcribe mpc.rs.
-- **Axioms:** checked. [propext, Classical.choice, Quot.sound] for the Fp61 instances and `mac_many_streams`; [propext, Quot.sound] for the sacrifice lemmas. Neither AuthenticatedShares nor VerifiedGates is in `AuditAxioms.lean`. Their own `#print axioms` lines are not pinned by `#guard_msgs`, and `#tooth_as` checks `hasSorry` only on the declaration's own value, not transitively.
-- **Teeth:** `forgery_with_known_key` :191 and `tooth_mac_check_discriminates` :238. In Rust, the suite rows in bonsai27b-3proc-malicious.md §3 are tested only.
+- **Axioms:** checked. [propext, Classical.choice, Quot.sound] for the Fp61 instances and `mac_many_streams`; [propext, Quot.sound] for the sacrifice lemmas. Neither AuthenticatedShares nor VerifiedGates is in `AuditAxioms.lean`. Their own `#print axioms` lines are not pinned by `#guard_msgs`, and the local audit checks only the declaration's own value.
+- **Teeth:** `forgery_with_known_key` :191 and mac check discriminates :238. In Rust, the suite rows in bonsai27b-3proc-malicious.md §3 are tested only.
 - **Stale citation:** mpc.rs:23 cites `mac_forgery_le_inv_card`. That name does not exist in the Lean tree; it was the only dangling Lean reference my grep found in Rust or the notes.
 
 #### 11–14. Co-held fingerprints and Mode B (coheld5, ActiveFhe)
@@ -1143,7 +1143,7 @@ theorem flood_round_correct (Δ q m e B φ₁ φ₂ φ₃ φ₄ φ₅ φ₆ : In
 - **`flood_round_correct`:** generic only. Shipped `ActivePlan::for_weight` (dark-fhe-active/src/decrypt.rs:67) picks Δ by a float tail bound (`coheld::noise_tail_log2`). There is no worst-case Lean instance at the chosen Δ or B; the only instance is the tooth at Δ = 1024.
 - **Window instance:** `wrap_decode_window_covers_plan` is instantiated only at Δ = 2^16. Rust re-checks at runtime (`wrap_decode_ok`, coheld5.rs:69), which is adequate.
 - **Axioms:** checked; [propext, Classical.choice, Quot.sound].
-- **Teeth:** `tooth_fingerprint_known_key` :253, `tooth_fingerprint_discriminates`, `tooth_msg_check_without_range` :588, `tooth_wrap_decode_without_gap`, `postcheck_depends_on_noise` :371.
+- **Teeth:** fingerprint known key :253, fingerprint discriminates, msg check without range :588, wrap decode without gap, `postcheck_depends_on_noise` :371.
 - **In-flight (now committed `889b49a`):** `wf_extract_nowrap`, `coheld_binding_*`, `trit_of_zerocheck*` and `digits8_bound` are deleted, together with their AuditAxioms pins.
 
 #### 15. Two-prime public settlement
@@ -1164,7 +1164,7 @@ theorem settle_integer_gemm_sound {m l n : Nat} (amax : Nat) (A : Mat Int m l) (
  - The Fiat–Shamir (random-oracle) step is explicitly not mechanized.
 - **No concrete instance at the shipped (K, a_abs_max):** `hB` is trivially true and checked at runtime, so this is acceptable.
 - **Axioms:** checked; [propext, Classical.choice, Quot.sound].
-- **Teeth:** `tooth_one_prime_leg_accepts_every_probe` :411 and `tooth_range_check_needed` :452.
+- **Teeth:** one prime leg accepts every probe :411 and range check needed :452.
 - **Scope:** this bounds a cheating **miner**, not a custodian.
 
 #### 16. Mask binding (dark-nonlin spline keys)
@@ -1181,7 +1181,7 @@ theorem mask_binding_sound_fp61 (n : Nat) (hn : n + 1 ≤ 12) (u : List Fp61) (�
 - **Conclusion:** the hypothesis "u = e_α" is the output of the one-hot check (`ScalarOneHot`), a separate island.
 - **Trust assumption:** `W` is trusted preprocessing (Rust doc, spline3pc.rs:43). So this binds a malicious key dealer only under a trusted preprocessor.
 - **Axioms:** checked; [propext, Classical.choice, Quot.sound].
-- **Tooth:** `tooth_shifted_alpha_passes_one_hot_fails_binding` :321.
+- **Tooth:** shifted alpha passes one hot fails binding :321.
 - **Scope:** this path (qwen35 / bonsai e2e) is documented as semi-honest.
 
 #### 17–18. Verified gates and Mode B
@@ -1205,7 +1205,7 @@ theorem range_check_sound (W d m y1 y2 c : Int) (hd : 0 < d) (h1 : 0 ≤ y1 ∧ 
  - `carry_classes` has no consumer.
  - Mode B's "≤ 1/p61^2 per row" rests on the generic `public_freivalds_k_sound_ratProb`. It has no p61 / k = 2 instance and is not composed with the MAC-only zero test or the commit-reveal coin toss.
 - **Axioms:** checked; [propext, (Classical.choice,) Quot.sound].
-- **Tooth:** `tooth_range_tuple_sacrifice` :238.
+- **Tooth:** range tuple sacrifice :238.
 - **Disclosed opens:** selective failure in `trunc_v` (≈ 5.2 bits), bounded slack (one unit per truncation, about 3·dmax per spline), and unauthenticated conversion steps in Mode B (bonsai27b-3proc-malicious.md §5).
 
 #### 19. Parameters (D_LWE, σ, q)
@@ -1216,7 +1216,7 @@ theorem range_check_sound (W d m y1 y2 c : Int) (hd : 0 < d) (h1 : 0 ≤ y1 ∧ 
  - `D_LWE5 = 2048` with Q5 (bonsai_ternary_pouw.rs:53) is `planes5`.
 - **planes5 is below 128 bits quantum:** the proved quantum hybrid bound is ≥ 123.3 bits, under 128. Rust says "125.9 bits quantum … below 128" (bonsai_ternary_pouw.rs:17). So the active Mode B parameter set is under 128-bit quantum in both the Lean cost model and the estimate.
 - **`q5n2048Joint` row:** it models the semi-honest `Mlwe5Key`, not the coheld5 key. coheld5's sum of 6 components has σ_s² = 2 and σ_e² = 3/2 (`fp.rs:47 NOISE_VAR = 1.5`). The one-corrupt view coincides, as the notes argue (P2).
-- **In-flight (D_LWE → 2048):** at Q_PT6 this contradicts `planes6.tooth_d2048` (ConcreteSecurity/Shipped/Teeth.lean:23). That tooth is a 111.5-bit primal attack (BKZ-382, m = 1856), and the Rust doc (compact_mlwe.rs:12) itself says "D_LWE = 2048 fails 128-bit". Only a change of modulus (e.g. Q5, i.e. planes5) avoids that, and planes5 is itself < 128 quantum. The current tree still has 2560.
+- **In-flight (D_LWE → 2048):** at Q_PT6 this contradicts d2048 (ConcreteSecurity/Shipped/Teeth.lean:23). That tooth is a 111.5-bit primal attack (BKZ-382, m = 1856), and the Rust doc (compact_mlwe.rs:12) itself says "D_LWE = 2048 fails 128-bit". Only a change of modulus (e.g. Q5, i.e. planes5) avoids that, and planes5 is itself < 128 quantum. The current tree still has 2560.
 
 ### Dependency graph (by name; → means "conclusion used as hypothesis or term")
 
@@ -1262,20 +1262,20 @@ public_freivalds_k_sound_ratProb (island, no instance)
 
 **P0**
 - *None in the current committed tree.* No Lean model of a shipped Rust check differs from the Rust. I checked `round_entry`, `lift_*`, `extract`, `trunc_lin`, `range_check`, `mask_binding_target`, `settle_integer_gemm`, `reduce_p61_lt_2p61sq`, the wrap decode and the samplers.
-- **P0-risk (in-flight change "D_LWE=2048"):** if the compact-MLWE `D_LWE` (compact_mlwe.rs:28) moves to 2048 at Q_PT6, it ships the parameter that `planes6.tooth_d2048` (ConcreteSecurity/Shipped/Teeth.lean:23) proves has a 111.5-bit primal attack under the repo's own cost model. The Rust doc agrees (compact_mlwe.rs:12). The change must also change the modulus as well (to planes5 = Q5, which is itself < 128 quantum), or not make this change.
+- **P0-risk (in-flight change "D_LWE=2048"):** if the compact-MLWE `D_LWE` (compact_mlwe.rs:28) moves to 2048 at Q_PT6, it ships the parameter that d2048 (ConcreteSecurity/Shipped/Teeth.lean:23) proves has a 111.5-bit primal attack under the repo's own cost model. The Rust doc agrees (compact_mlwe.rs:12). The change must also change the modulus as well (to planes5 = Q5, which is itself < 128 quantum), or not make this change.
 
 **P1**
 1. **No end-to-end theorem (claim 4 itself).** Proposed statement: for a protocol model `Run` with one corrupt custodian strategy `A`, `Pr_{keys,coins}[¬abort ∧ out ≠ f(x)] ≤ Σ_checks δ_i`. It should be proved from `mac_many_streams`, the sacrifice bounds, `fingerprint_tau_forgery_count` and `two_prime_settlement_sound`, plus a lemma that `A`'s view is independent of its unknown key part.
 2. **The MAC / fingerprint bounds assume D is uniform given the adversary's view, and nothing proves it** (AuthenticatedShares.lean:225, ActiveFhe.lean:243, Combinatorial.lean:245). Errors are fixed in advance, which is non-adaptive. A view-independence lemma for Δ_p, η and ξ is needed, for example: "the corrupt custodian's transcript is a function of its pair seeds and masked values uniform independent of Δ_p".
 3. **The Z_Q5 → GF(p) fingerprint reduction is missing** (ActiveFhe.lean:273, 305; fp.rs:30). Proposed: `e mod Q5 ≠ 0 → (count of key ∈ Z_Q5^{n×8} accepting) · 229^8 ≤ Q5^{8n}`, using `crt5_nonzero` and uniformity of the CRT projection.
-4. **The default 3-custodian decryption at Δ = 2^20 for K > 688 rests on an unmechanized float Hoeffding bound** (`dec_noise_tail_log2`, subring_ct_pt.rs:416). The repo's own Lean tooth (`tooth_pt6_3c_qwen35_counterexamples`, ThreeCustodianNoise.lean:252) shows it is not worst-case correct. Either default to `worstcase_3c`, or mechanize the tail bound.
+4. **The default 3-custodian decryption at Δ = 2^20 for K > 688 rests on an unmechanized float Hoeffding bound** (`dec_noise_tail_log2`, subring_ct_pt.rs:416). The repo's own Lean tooth (pt6 3c qwen35 counterexamples, ThreeCustodianNoise.lean:252) shows it is not worst-case correct. Either default to `worstcase_3c`, or mechanize the tail bound.
 5. **Sacrifice "≤ 2/p61 per tuple" is not a theorem** (AuthenticatedShares.lean:196, 206). Neither is the two-dealer argument that supplies `range_check_sound`'s hypotheses `h12` and `hy2` (VerifiedGates.lean:91). Neither is the Mode B in-MPC Freivalds `≤ 1/p61^2` (only the generic `public_freivalds_k_sound_ratProb` exists, DarkPouw.lean:875, with no p61 / k = 2 instance).
 6. **planes5 (Q5, d = 2048, one-corrupt) is under 128-bit quantum:** hybrid ≥ 123.3 bits in `#concrete_security_audit` (ConcreteSecurity/Audit.lean). This is the active Mode B parameter set (bonsai_ternary_pouw.rs:17, disclosed).
 
 **P2**
 - mpc.rs:23 cites a non-existent `mac_forgery_le_inv_card`; it should be `mac_stream_forgery_fp61`.
 - README.md:74 theorem and pin counts are stale (686/148 vs 898/190).
-- AuthenticatedShares and VerifiedGates `#print axioms` are not `#guard_msgs`-pinned and not in AuditAxioms. `#tooth_as` / `#tooth_vg` check `hasSorry` non-transitively.
+- AuthenticatedShares and VerifiedGates `#print axioms` are not `#guard_msgs`-pinned and not in AuditAxioms. Both local audit commands check only the declaration itself.
 - The umbrella `Hfhss.olean` is stale relative to `Hfhss.lean` (MaskBinding import), so the full `lake build Hfhss` is unverified.
 - Several equivalences are argued, not proved:
  - `jointOut`'s ℤ-division vs Rust's Fp61 Δ⁻¹;
@@ -1476,13 +1476,13 @@ theorem deepList_rate_half_certified :
  checkWhirDeepListWitness (rateHalfDeepListWitness (16 + i)) quinticGoldilocksOrder) =
  true := by
  decide +kernel
-theorem deepList_tooth_johnson_radius :
+example :
  ¬ (checkWhirDeepListWitness { rateHalfDeepListWitness 20 with A := 46342 }
  quinticGoldilocksOrder = true) := by
-theorem deepList_tooth_four_points :
+example :
  ¬ (checkWhirDeepListWitness { rateHalfDeepListWitness 20 with m := 4 }
  quinticGoldilocksOrder = true) := by
-theorem deepList_tooth_one_query_fewer :
+example :
  ¬ (checkWhirDeepListWitness { rateHalfDeepListWitness 20 with queries := 531 }
  quinticGoldilocksOrder = true) := by
 ```
@@ -1568,7 +1568,7 @@ theorem zkHemV2_packed_all13_budget_lt_128
  - Queries 267/266 match `STAGE0_QUERIES` (params.rs:168-170).
  - 136/92/70 match `later_stage_queries` (params.rs:173-175) and the Lean `zkHemV2LaterQueries_values`.
 - **No automated Rust↔Lean pin of this stage table.** Grepping for the table's agreement/mcaNum constants (8203, 23519292652270) under crates/, aeneas/ and scripts/ finds nothing. The extracted `verify_quintic_schedule_envelope` (aeneas/qsag-whir-verified/src/lib.rs:640) checks only the stage count and the variable sums.
-- **Tooth.** `tooth_unadjusted_single_sched_fails_d16` (line 1152) and `tooth_scalar_stage_rejects_logDomain_path` (line 736).
+- **Tooth.** unadjusted single sched fails d16 (line 1152) and scalar stage rejects logDomain path (line 736).
 - SECURITY.md:403-405 correctly describes this theorem as arithmetic of transcribed terms.
 
 ### Link 13: closed QROM soundness of the modeled verifier
@@ -1861,7 +1861,7 @@ def maskLineSim {κ : Type} (β : F) (ℓ : LinForm ι F) (opened : κ → LinFo
 - **View.** (g, μ, opened R̂ symbols). This matches SECURITY.md:199-203.
 - **Hypotheses.** Witnesses are restricted to words P with *public* claim σ and opened values o. Satisfiable: the subtype is inhabited by any P, with σ := ℓ P.
 - **Rust match.** The Rust prover samples R uniformly in E with degree ≤ N/2^s+1 and checks β_R ∈ E^× (SECURITY.md:129).
-- **Tooth.** `tooth_zero_mask_challenge_reveals_word` (ZkHemV2.lean:216): β = 0 gives distinct views for distinct P.
+- **Tooth.** zero mask challenge reveals word (ZkHemV2.lean:216): β = 0 gives distinct views for distinct P.
 
 ### 3. Lemma V2.3(c): fold scalars, one fold
 
@@ -1880,9 +1880,9 @@ theorem v2_fold_scalars_perfectly_simulated (φ : F) (xs ws : List F) (hnd : xs.
  - `fold_challenge_good` (pcs.rs:862, enforced at pcs.rs:1043) is the `φ ≠ 0` and `1+φx ≠ 0` premise.
  - Distinctness and nonzeroness of `ω^(2^i)` follow from (G2).
 - **Teeth:**
- - `tooth_zero_fold_challenge_not_surjective` (:858)
- - `tooth_repeated_mask_point_not_injective` (:880)
- - `tooth_four_mask_points_not_surjective` (:932)
+ - zero fold challenge not surjective (:858)
+ - repeated mask point not injective (:880)
+ - four mask points not surjective (:932)
 
 ### 4. Lemma V2.2: quotient-ring form
 
@@ -1913,10 +1913,10 @@ def MaskRootsValid (s : Nat) (ωs : List QuinticGoldilocks) : Prop :=
  - That test's name claims freshness per seed, but it checks only the count. Freshness is covered by `coins_do_not_repeat_across_profiles` (protocol.rs:3302).
 - **Lemma V2.1 gap.** The coins are the **monomial coefficients** of B. Rust samples **hypercube cells** (`coins.fill_base(&mut table[cells - layout.blind_cells..])`, protocol.rs:758) and transforms them with `hypercube_to_monomial_coeffs`. The bridge is Lemma V2.1, which is [proof] only. No Lean exists (grep for "triangular" or "top cell" finds nothing), and no test covers it: the Rust rank tooth perturbs coefficients directly (pcs.rs:2625).
 - **Teeth:**
- - `tooth_blinding_base_field_point_not_surjective` (:1561)
- - `tooth_blinding_conjugate_points_not_surjective` (:1571)
- - Tests/ZkHemV2Teeth.lean:92 `tooth_residue_ring_base_field_not_surjective`
- - Tests/ZkHemV2Teeth.lean:130 `tooth_blinding_six_coefficients_not_injective`
+ - blinding base field point not surjective (:1561)
+ - blinding conjugate points not surjective (:1571)
+ - Tests/ZkHemV2Teeth.lean:92 residue ring base field not surjective
+ - Tests/ZkHemV2Teeth.lean:130 blinding six coefficients not injective
  - Tests/ZkHemV2Teeth.lean:137, :145 four-mask-point shortfall
 
 ### 5. LogUp joint disclosure
@@ -2156,12 +2156,12 @@ Theorems that would close the gap, stated against existing constants:
 
 ZK teeth (a leak when a hypothesis or mask is removed):
 - **Lean:**
- - `tooth_zero_mask_challenge_reveals_word` (ZkHemV2.lean:216)
- - `tooth_zero_fold_challenge_not_surjective` (:858)
- - `tooth_repeated_mask_point_not_injective` (:880)
- - `tooth_four_mask_points_not_surjective` (:932)
- - `tooth_blinding_base_field_point_not_surjective` (:1561)
- - `tooth_blinding_conjugate_points_not_surjective` (:1571)
+ - zero mask challenge reveals word (ZkHemV2.lean:216)
+ - zero fold challenge not surjective (:858)
+ - repeated mask point not injective (:880)
+ - four mask points not surjective (:932)
+ - blinding base field point not surjective (:1561)
+ - blinding conjugate points not surjective (:1571)
  - Tests/ZkHemV2Teeth.lean:92, :130, :137, :145
  - the obstruction `shared_polynomial_views_obstruct_full_sim` (Composed:447)
 - **Rust:**

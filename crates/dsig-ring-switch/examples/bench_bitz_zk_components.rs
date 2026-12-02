@@ -110,7 +110,7 @@ fn zk_gkr(bv: usize, pv: usize, masks: &ZkGkrMasks, rng: &mut XofRng) -> Cost {
     let (out, proof, _) = bitz_gkr::prove_zk(leaves, None, bv, pv, masks, b"g", &mut BinTranscript::new(b"c"));
     let prove = t0.elapsed();
     let t0 = Instant::now();
-    bitz_gkr::verify_zk(&out, bv, pv, b"g", &proof, &mut BinTranscript::new(b"c")).unwrap();
+    let (_leaf_claim, _mask_queries) = bitz_gkr::verify_zk(&out, bv, pv, b"g", &proof, &mut BinTranscript::new(b"c")).unwrap();
     Cost { bytes: proof.byte_len(), prove, verify: t0.elapsed() }
 }
 
@@ -348,7 +348,7 @@ fn measured(log_n: usize) {
     let mut verifies = Vec::new();
     for _ in 0..5 {
         let t0 = Instant::now();
-        zk::verify_opening_zk(&params, &r_p, v_p, &proof).unwrap();
+        zk::verify_opening_zk(&params, &r_p, v_p, &proof.commitment, &proof).unwrap();
         verifies.push(t0.elapsed());
     }
     verifies.sort();

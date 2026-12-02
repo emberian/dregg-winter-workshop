@@ -28,7 +28,7 @@
 //! triples misses the opened ones and is a union of whole buckets. For `k B` such triples among
 //! `n = M B + B` that happens with probability `C(M, k) / C(n, k B)` under the uniform
 //! permutation; [`bucket_size`] picks the least `B` for which the maximum over `1 <= k <= M` is
-//! at most `2^-STAT`, computed exactly in logarithms. Errors are fixed when the messages are
+//! at most `2^-(STAT + 32)`, computed exactly in logarithms. Errors are fixed when the messages are
 //! sent, before the permutation coins are opened, and the coins' third tape is held only by the
 //! two other custodians.
 //!
@@ -42,8 +42,10 @@ use dsig_field::{Fp, fp::P, keccak::hash_leaf, rng::XofRng};
 
 /// Pending products of one kind verified together.
 pub(crate) const CHUNK: usize = 1 << 16;
-/// Statistical security per verified chunk: a deviation escapes with probability `<= 2^-STAT`.
-pub(crate) const STAT: f64 = 64.0;
+/// Across both product types a session verifies at most 2^32 chunks.
+pub(crate) const STAT: f64 = 128.0;
+const CHUNK_BUDGET_BITS: u32 = 32;
+const PER_CHUNK_BITS: f64 = STAT + CHUNK_BUDGET_BITS as f64;
 /// Fewest buckets per verification, so that a handful of pending products does not need a
 /// large bucket (the outputs of the buckets beyond the pending products are discarded).
 pub(crate) const MIN_BUCKETS: usize = 4096;
@@ -152,12 +154,12 @@ pub(crate) fn escape_log2(m: u64, b: u64, opened: u64) -> f64 {
     best / core::f64::consts::LN_2
 }
 
-/// The least bucket size `B >= 2` with [`escape_log2`]`(M, B, B) <= -STAT` for the
+/// The least bucket size `B >= 2` with [`escape_log2`]`(M, B, B) <= -PER_CHUNK_BITS` for the
 /// `M = max(m, MIN_BUCKETS)` buckets that verify `m` products.
 pub(crate) fn bucket_size(m: usize) -> usize {
     let buckets = m.max(MIN_BUCKETS) as u64;
     (2..64)
-        .find(|&b| escape_log2(buckets, b, b) <= -STAT)
+        .find(|&b| escape_log2(buckets, b, b) <= -PER_CHUNK_BITS)
         .expect("a bucket of 64 is far below the bound at MIN_BUCKETS") as usize
 }
 
@@ -209,10 +211,11 @@ impl<L> Pending<L> {
 }
 
 /// Verify the pending products of one lane in chunks of at most [`CHUNK`].
-fn verify<L: Lane, C: Physical>(c: &mut C, p: &mut Pending<L>, skip: Skip) -> Result<(), Error> {
+fn verify<L: Lane, C: Physical>(c: &mut C, p: &mut Pending<L>, skip: Skip, remaining: &mut u64) -> Result<(), Error> {
     let (x, y, z) = (std::mem::take(&mut p.x), std::mem::take(&mut p.y), std::mem::take(&mut p.z));
     for start in (0..z.len()).step_by(CHUNK) {
         let end = (start + CHUNK).min(z.len());
+        *remaining = remaining.checked_sub(1).ok_or(Error::Shape)?;
         verify_chunk(c, &x[start..end], &y[start..end], &z[start..end], skip)?;
     }
     Ok(())
@@ -316,6 +319,7 @@ pub(crate) struct Checked<'a, C: Physical> {
     inner: &'a mut C,
     words: Pending<u64>,
     fps: Pending<Fp>,
+    remaining_chunks: u64,
     failed: Option<Error>,
     skip: Skip,
     /// Circuit multiplications so far (word `AND`s and `Fp` products, not verification ones),
@@ -341,6 +345,7 @@ impl<'a, C: Physical> Checked<'a, C> {
             inner,
             words: Pending::new(),
             fps: Pending::new(),
+            remaining_chunks: 1 << CHUNK_BUDGET_BITS,
             failed: None,
             skip,
             #[cfg(test)]
@@ -375,7 +380,7 @@ impl<'a, C: Physical> Checked<'a, C> {
     }
     fn verify_lane_words(&mut self) {
         if self.failed.is_none() && !self.skip.drops(Skip::Products) {
-            if let Err(e) = verify(self.inner, &mut self.words, self.skip) {
+            if let Err(e) = verify(self.inner, &mut self.words, self.skip, &mut self.remaining_chunks) {
                 self.failed = Some(e);
             }
         } else {
@@ -384,7 +389,7 @@ impl<'a, C: Physical> Checked<'a, C> {
     }
     fn verify_lane_fps(&mut self) {
         if self.failed.is_none() && !self.skip.drops(Skip::Products) {
-            if let Err(e) = verify(self.inner, &mut self.fps, self.skip) {
+            if let Err(e) = verify(self.inner, &mut self.fps, self.skip, &mut self.remaining_chunks) {
                 self.failed = Some(e);
             }
         } else {
@@ -527,10 +532,9 @@ mod tests {
         assert!((escape_log2(m as u64, b as u64, cut as u64) - best.log2()).abs() < 1e-9);
         // Without opened triples, corrupting every triple always escapes.
         assert_eq!(escape_log2(m as u64, b as u64, 0), 0.0);
-        // The production chunk needs five triples per bucket; four would leave about `2^-51`.
-        assert_eq!(bucket_size(CHUNK), 5);
-        assert_eq!(chunk_bucket_size(), 5);
-        assert!(escape_log2(CHUNK as u64, 4, 4) > -STAT);
+        let b = chunk_bucket_size() as u64;
+        assert!(escape_log2(CHUNK as u64, b, b) + f64::from(CHUNK_BUDGET_BITS) <= -STAT);
+        assert!(escape_log2(CHUNK as u64, b - 1, b - 1) > -PER_CHUNK_BITS);
         assert_eq!(bucket_size(1), bucket_size(MIN_BUCKETS));
         assert!(bucket_size(MIN_BUCKETS) >= bucket_size(CHUNK));
     }

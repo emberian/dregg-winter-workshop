@@ -26,6 +26,7 @@ pub mod zk_bitpcs;
 pub mod zk_masks;
 pub mod zk_pcs;
 pub mod zk_sumcheck;
+mod zk_wire;
 
 pub use ext::{BIN_EXT_BYTES, BinExt};
 pub use gf64::GF2_64;

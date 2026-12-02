@@ -40,7 +40,7 @@ fn main() {
 
         let t_prv = Instant::now();
         let mut p_tr = Transcript::new(b"bench-sparse");
-        let (v_sp, pf_sp) = prove_open(&params, &st_sparse, &point, &mut p_tr);
+        let (v_sp, pf_sp) = prove_open(&params, &st_sparse, &point, &mut p_tr).unwrap();
         let prv_sparse_ms = t_prv.elapsed().as_secs_f64() * 1000.0;
 
         let t_vfy = Instant::now();
@@ -61,7 +61,7 @@ fn main() {
 
         let t_prv_b = Instant::now();
         let mut p_tr_b = Transcript::new(b"bench-bits");
-        let (v_b, pf_b) = prove_open(&params, &st_bits, &point, &mut p_tr_b);
+        let (v_b, pf_b) = prove_open(&params, &st_bits, &point, &mut p_tr_b).unwrap();
         let prv_bits_ms = t_prv_b.elapsed().as_secs_f64() * 1000.0;
 
         let t_vfy_b = Instant::now();
@@ -82,7 +82,7 @@ fn main() {
 
             let t_prv_f = Instant::now();
             let mut p_tr_f = Transcript::new(b"bench-fp");
-            let (v_f, pf_f) = prove_open(&params, &st_fp, &point, &mut p_tr_f);
+            let (v_f, pf_f) = prove_open(&params, &st_fp, &point, &mut p_tr_f).unwrap();
             let prv_fp_ms = t_prv_f.elapsed().as_secs_f64() * 1000.0;
 
             let t_vfy_f = Instant::now();

@@ -21,8 +21,8 @@ fn dispatch() -> (LpBoundStatement, LpBoundWitness) {
         vec![0, 0, 1],
         vec![0, 0, -1],
     ];
-    let s = LpBoundStatement { a, c: vec![1, 3, 0], claim: 22 };
-    let w = LpBoundWitness { b: vec![0, -10, 8, 0, 8, 0, 4, 4], y: vec![1, 3, 0, 0, 0, 0, 2, 0], y0: 1 };
+    let s = LpBoundStatement { a, b: vec![0, -10, 8, 0, 8, 0, 4, 4], c: vec![1, 3, 0], claim: 22 };
+    let w = LpBoundWitness { y: vec![1, 3, 0, 0, 0, 0, 2, 0], y0: 1 };
     (s, w)
 }
 
@@ -50,6 +50,9 @@ fn lp_bound_honest_dispatch_verifies() {
     assert!(c.statement_fits(&s) && c.witness_fits(&s, &w));
     let proof = c.prove(&s, &w, &mut XofRng::from_seed([40; 32]));
     c.verify(&s, &proof).expect("honest proof verifies at the optimum");
+    let mut other = s.clone();
+    other.b[1] -= 1;
+    assert!(c.verify(&other, &proof).is_err());
     let oversized = LpBoundStatement { claim: i128::MAX, ..s.clone() };
     assert_eq!(c.verify(&oversized, &proof), Err(ZkVerifyError::Shape));
     let low = LpBoundStatement { claim: 21, ..s.clone() };
@@ -76,14 +79,12 @@ fn lp_bound_claim_above_optimum_rejected() {
     assert!(matches!(prove_verify(&c, &high, &w, 43), Err(ZkVerifyError::ChannelBalance)));
 }
 
-/// The prover commits a load of 8 instead of 10 and keeps the claim and the multipliers. The
-/// bound is about the committed `b`: `yᵀb + 22 = 6 > 0`. (For that load the optimum is 16, which
-/// the same multipliers certify.)
+/// At a public load of 8 the same multipliers certify 16. Asking for 22 gives `yᵀb + 22 = 6 > 0`.
 #[test]
-fn lp_bound_different_committed_b_rejected() {
+fn lp_bound_different_public_b_rejected() {
     let c = LpBoundCircuit::r16_v3();
-    let (s, mut w) = dispatch();
-    w.b[1] = -8;
+    let (mut s, w) = dispatch();
+    s.b[1] = -8;
     assert!(!check_lp_bound(&s, &w));
     assert!(check_lp_bound(&LpBoundStatement { claim: 16, ..s.clone() }, &w));
     assert!(matches!(prove_verify(&c, &s, &w, 44), Err(ZkVerifyError::ChannelBalance)));
@@ -125,18 +126,21 @@ fn kat_lp_bound_witness_matches_lean() {
             "y0" => y0 = ints()[0],
             "pub" | "wit" => {
                 let vals: Vec<u64> = ws[3..].iter().map(|x| x.parse().unwrap()).collect();
-                columns.push((ws[1].to_string(), ws[2].to_string(), vals));
+                columns.push((ws[0], ws[1], ws[2], vals));
             }
             other => panic!("unexpected KAT line kind {other}"),
         }
     }
-    let s = LpBoundStatement { a, c, claim };
-    let w = LpBoundWitness { b, y, y0 };
+    let s = LpBoundStatement { a, b, c, claim };
+    let w = LpBoundWitness { y, y0 };
     assert_eq!((s.clone(), w.clone()), dispatch(), "the KAT is the dispatch example");
     let circuit = LpBoundCircuit::r16_v3();
     let wit = circuit.witness(&s, &w);
     assert!(!columns.is_empty());
-    for (t, col, lean) in &columns {
+    for &(role, t, col, ref lean) in &columns {
+        let (_, table) = circuit.descriptor().table(t).unwrap();
+        let (_, column) = table.column(col).unwrap();
+        assert_eq!(column.kind() == dsig_piop::ir::ColumnKind::Public, role == "pub", "visibility of {t}.{col}");
         let ours: Vec<u64> =
             wit.get(t, col).unwrap_or_else(|| panic!("column {t}.{col}")).iter().map(|v| v.value()).collect();
         assert_eq!(&ours, lean, "column {t}.{col}");
@@ -145,12 +149,12 @@ fn kat_lp_bound_witness_matches_lean() {
 
 #[test]
 fn rejects_i128_wrapping_lp_bound() {
-    let mut s = LpBoundStatement { a: vec![], c: vec![], claim: i128::MAX };
-    let mut w = LpBoundWitness { b: vec![], y: vec![], y0: 2 };
+    let mut s = LpBoundStatement { a: vec![], b: vec![], c: vec![], claim: i128::MAX };
+    let mut w = LpBoundWitness { y: vec![], y0: 2 };
     assert!(!check_lp_bound(&s, &w));
     w.y0 = 1;
     w.y.push(1);
-    w.b.push(1);
+    s.b.push(1);
     assert!(!check_lp_bound(&s, &w));
     s.claim = 0;
     s.c = vec![i128::MIN];

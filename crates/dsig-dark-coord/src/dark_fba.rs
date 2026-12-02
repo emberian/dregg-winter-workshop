@@ -1713,10 +1713,19 @@ struct TripleFault {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpeningKind {
+    Mask,
+    MacError,
+    SacrificeError,
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 enum ExtraTestFault {
     AdjacentMacCancel { triple_idx: usize, delta: Ext5 },
     SacrificeW(Ext5),
+    ChangeOpening(OpeningKind),
     NonCanonicalFp61Bits,
 }
 
@@ -2046,6 +2055,39 @@ pub fn ingest_sealed_order(
     Ok(())
 }
 
+/// Three simultaneous commitments in the reference transcript. Fresh per-holder salts
+/// prevent a digest of a small residual from serving as a dictionary oracle.
+struct ShareCommitments {
+    salts: [[u8; 32]; 3],
+    digests: [blake3::Hash; 3],
+}
+
+impl ShareCommitments {
+    fn digest(salt: &[u8; 32], party: usize, shares: &[Ext5]) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new_keyed(salt);
+        hash.update(b"dsig/dark-fba/share-opening/v1");
+        hash.update(&[party as u8]);
+        for share in shares {
+            hash.update(&share.to_bytes());
+        }
+        hash.finalize()
+    }
+
+    fn verify(&self, shares: [&[Ext5]; 3], phase: TamperPhase) -> Result<(), DarkFbaError> {
+        if (0..3).all(|i| Self::digest(&self.salts[i], i, shares[i]) == self.digests[i]) {
+            Ok(())
+        } else {
+            Err(DarkFbaError::AuthenticationFailed { phase })
+        }
+    }
+
+    fn absorb(&self, fs: &mut Transcript) {
+        for digest in &self.digests {
+            fs.absorb(b"share-commitment", digest.as_bytes());
+        }
+    }
+}
+
 /// All three simulated custodian views and MAC keys, held in one process.
 struct Ext5Session {
     epoch: Epoch,
@@ -2162,6 +2204,29 @@ impl Ext5Session {
         own[0] + own[1] + own[2]
     }
 
+    fn commit_shares(&mut self, shares: [&[Ext5]; 3]) -> ShareCommitments {
+        let salts = array::from_fn(|i| {
+            let mut salt = [0; 32];
+            for word in salt.chunks_exact_mut(8) {
+                let r = self.tapes[i][0].next_u64() ^ self.tapes[i][1].next_u64();
+                word.copy_from_slice(&r.to_le_bytes());
+            }
+            salt
+        });
+        let digests = array::from_fn(|i| ShareCommitments::digest(&salts[i], i, shares[i]));
+        ShareCommitments { salts, digests }
+    }
+
+    #[cfg(test)]
+    fn change_opening<T: AsMut<[Ext5]>>(&self, mut shares: [T; 3], kind: OpeningKind) -> [T; 3] {
+        for (party, share) in shares.iter_mut().enumerate() {
+            if matches!(self.extra_faults[party], Some(ExtraTestFault::ChangeOpening(k)) if k == kind) {
+                share.as_mut()[0] += Ext5::ONE;
+            }
+        }
+        shares
+    }
+
     fn keys_agree(&self) -> bool {
         (0..3).all(|i| self.keys[i].alpha_next == self.keys[(i + 1) % 3].alpha_own)
     }
@@ -2201,9 +2266,9 @@ impl Ext5Session {
     ) -> Result<Vec<Fp>, DarkFbaError> {
         self.open_seq += 1;
         let seq = self.open_seq;
-        let r_coin = self.joint_ext5_coin();
         let pending = std::mem::take(&mut self.pending_mac);
-        let batch = || std::iter::once(&self.unit).chain(&pending).chain(wires);
+        let unit = self.unit;
+        let batch = || std::iter::once(&unit).chain(&pending).chain(wires);
         if !self.keys_agree() || !batch().all(Self::shares_agree) {
             return Err(DarkFbaError::AuthenticationFailed { phase });
         }
@@ -2212,11 +2277,16 @@ impl Ext5Session {
         if values[0] != Fp::ONE {
             return Err(DarkFbaError::AuthenticationFailed { phase });
         }
+        let errors: [Vec<Ext5>; 3] = array::from_fn(|i| {
+            batch().zip(&values).map(|(w, &v)| w[i].mac_own - self.keys[i].alpha_own.mul_base(v)).collect()
+        });
+        let error_views = errors.each_ref().map(Vec::as_slice);
+        let commitments = self.commit_shares(error_views);
         let mut b3 = blake3::Hasher::new();
         for v in &values {
             b3.update(&v.to_bytes());
         }
-        let mut fs = Transcript::new(b"dsig/dark-fba/spdz-mac/v2");
+        let mut fs = Transcript::new(b"dsig/dark-fba/spdz-mac/v3");
         fs.absorb(b"epoch0", &self.epoch[0].to_le_bytes());
         fs.absorb(b"epoch1", &self.epoch[1].to_le_bytes());
         fs.absorb(b"batch_address", &self.batch_address);
@@ -2224,18 +2294,16 @@ impl Ext5Session {
         fs.absorb(b"session_tag", &self.session_tag);
         fs.absorb(b"total_len", &(values.len() as u64).to_le_bytes());
         fs.absorb(b"seq", &seq.to_le_bytes());
-        fs.absorb(b"coin", &r_coin.to_bytes());
+        commitments.absorb(&mut fs);
+        fs.absorb(b"coin", &self.joint_ext5_coin().to_bytes());
         fs.absorb(b"vals_b3", b3.finalize().as_bytes());
         let chi = fs.challenge_ext();
-        let mut residual = Ext5::ZERO;
-        let mut power = Ext5::ONE;
-        for (w, &v) in batch().zip(&values) {
-            let err: Ext5 = w.iter().zip(&self.keys)
-                .map(|(s, key)| s.mac_own - key.alpha_own.mul_base(v))
-                .sum();
-            residual += power * err;
-            power *= chi;
-        }
+        #[cfg(test)]
+        let errors = self.change_opening(errors, OpeningKind::MacError);
+        commitments.verify(errors.each_ref().map(Vec::as_slice), phase)?;
+        let residual: Ext5 = errors.iter().map(|es| {
+            es.iter().rev().fold(Ext5::ZERO, |acc, &e| acc * chi + e)
+        }).sum();
         if residual != Ext5::ZERO {
             return Err(DarkFbaError::AuthenticationFailed { phase });
         }
@@ -2372,7 +2440,6 @@ impl Ext5Session {
             return Err(DarkFbaError::AuthenticationFailed { phase: TamperPhase::SpdzMacCheck });
         }
 
-        let chi = self.joint_ext5_coin();
         let mut check_own = w_own;
         // Also batch-verify every triple's Ext5 MAC WITHOUT opening `alpha` or `(a, b, c)`
         // by masking linear combinations with fresh authenticated random Ext5 elements.
@@ -2392,8 +2459,22 @@ impl Ext5Session {
                 + self.keys[i].alpha_next * mask_val[i]
                 + (mask_r[i] - mask_r[j])
         });
-        let mut comb_val_own = mask_val;
-        let mut comb_mac_own = mask_mac;
+        let masks: [[Ext5; 2]; 3] = array::from_fn(|i| [mask_val[i], mask_mac[i]]);
+        let mask_views = masks.each_ref().map(|v| v.as_slice());
+        let commits = self.commit_shares(mask_views);
+        let mut fs = Transcript::new(b"dsig/dark-fba/triple-sacrifice/v1");
+        fs.absorb(b"session", &self.session_tag);
+        fs.absorb(b"first", &(base_idx as u64).to_le_bytes());
+        fs.absorb(b"count", &(count as u64).to_le_bytes());
+        commits.absorb(&mut fs);
+        fs.absorb(b"coin", &self.joint_ext5_coin().to_bytes());
+        let chi = fs.challenge_ext();
+        let phase = TamperPhase::BeaverTripleSacrifice;
+        #[cfg(test)]
+        let masks = self.change_opening(masks, OpeningKind::Mask);
+        commits.verify(masks.each_ref().map(|v| v.as_slice()), phase)?;
+        let mut comb_val_own = masks.map(|pair| pair[0]);
+        let mut comb_mac_own = masks.map(|pair| pair[1]);
         // Assign strictly disjoint consecutive monomial powers `(chi^{3k+1}, chi^{3k+2}, chi^{3k+3})`
         // to `(a_k, b_k, c_k)` (with `mask` at `chi^0`), matching `spdz_batch_mac_check_sound`.
         let gamma_b = chi;
@@ -2418,11 +2499,17 @@ impl Ext5Session {
             pow *= step_mac;
         }
 
-        let sacrifice_ok = (check_own[0] + check_own[1] + check_own[2]) == Ext5::ZERO;
-        let comb_val_pub = comb_val_own[0] + comb_val_own[1] + comb_val_own[2];
-        let mac_residual: Ext5 = comb_mac_own.iter().zip(&self.keys)
-            .map(|(&mac, key)| mac - key.alpha_own * comb_val_pub)
-            .sum();
+        let openings: [[Ext5; 2]; 3] = array::from_fn(|i| [check_own[i], comb_val_own[i]]);
+        let views = openings.each_ref().map(|v| v.as_slice());
+        self.commit_shares(views).verify(views, phase)?;
+        let sacrifice_ok = check_own.into_iter().sum::<Ext5>() == Ext5::ZERO;
+        let comb_val_pub = comb_val_own.into_iter().sum::<Ext5>();
+        let errors: [[Ext5; 1]; 3] = array::from_fn(|i| [comb_mac_own[i] - self.keys[i].alpha_own * comb_val_pub]);
+        let error_commitments = self.commit_shares(errors.each_ref().map(|v| v.as_slice()));
+        #[cfg(test)]
+        let errors = self.change_opening(errors, OpeningKind::SacrificeError);
+        error_commitments.verify(errors.each_ref().map(|v| v.as_slice()), phase)?;
+        let mac_residual: Ext5 = errors.into_iter().flatten().sum();
         if !sacrifice_ok || mac_residual != Ext5::ZERO {
             return Err(DarkFbaError::AuthenticationFailed { phase: TamperPhase::BeaverTripleSacrifice });
         }
@@ -4403,6 +4490,25 @@ mod ext5_clearing_tests {
                 DarkFbaError::AuthenticationFailed { phase: TamperPhase::BeaverTripleSacrifice },
                 "custodian {corrupt} Beaver sacrifice w_own deviation"
             );
+        }
+    }
+
+    #[test]
+    fn changed_openings_abort_the_batch_and_sacrifice() {
+        let committee = build_committee(&sample_book(4), 19);
+        for party in 0..3 {
+            let mut session = Ext5Session::new(&committee, &[0; 32], &[0; 32], &[4; 32]);
+            for kind in [OpeningKind::Mask, OpeningKind::SacrificeError] {
+                session.extra_faults[party] = Some(ExtraTestFault::ChangeOpening(kind));
+                assert_eq!(session.refill_triples(1), Err(DarkFbaError::AuthenticationFailed {
+                    phase: TamperPhase::BeaverTripleSacrifice
+                }));
+                assert!(session.triples.is_empty());
+            }
+            session.extra_faults[party] = Some(ExtraTestFault::ChangeOpening(OpeningKind::MacError));
+            let phase = TamperPhase::SpdzMacCheck;
+            assert_eq!(session.open_batch_and_verify(&[], phase),
+                Err(DarkFbaError::AuthenticationFailed { phase }));
         }
     }
 

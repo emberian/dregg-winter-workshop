@@ -1237,12 +1237,12 @@ mod tests {
         (v_p, BitzOpening { commitment, bitz, opening })
     }
 
-    /// #tooth: lies about one `hat` or one `R` that keep the integer round valid (a shift by `p`)
+    /// regression: lies about one `hat` or one `R` that keep the integer round valid (a shift by `p`)
     /// pass the verifier's `Ext5` check; a prover that publishes them and runs the GKR on the
     /// asserted products is rejected by the hat products resp. the correction products. The same
     /// round without the lie verifies.
     #[test]
-    fn tooth_integer_lies_pass_mod_p_and_fail_in_the_exponent() {
+    fn regression_integer_lies_pass_mod_p_and_fail_in_the_exponent() {
         let log_n = 13;
         let params = BitzParams::new(log_n).unwrap();
         let words = random_words(log_n, 2);
@@ -1291,11 +1291,11 @@ mod tests {
         assert_eq!(verify_opening(&params, &r_p, v_p, &bad), Err(BitzError::MaskSumcheck));
     }
 
-    /// #tooth: a prover that commits `bits` but runs the bridge on `bits` with one bit flipped
+    /// regression: a prover that commits `bits` but runs the bridge on `bits` with one bit flipped
     /// (claiming the flipped table's honest value, so every bridge check passes) is caught by the
     /// data table's opening.
     #[test]
-    fn tooth_one_flipped_bit_is_caught_by_the_data_opening() {
+    fn regression_one_flipped_bit_is_caught_by_the_data_opening() {
         let log_n = 13;
         let params = BitzParams::new(log_n).unwrap();
         let words = random_words(log_n, 3);

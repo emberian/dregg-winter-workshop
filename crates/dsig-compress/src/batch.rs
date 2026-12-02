@@ -242,7 +242,7 @@ mod tests {
     /// A verifier that skipped the final check `claim == value * W~(r)` would accept each of
     /// these.
     #[test]
-    fn tooth_false_claims_and_tampered_rounds_are_rejected() {
+    fn regression_false_claims_and_tampered_rounds_are_rejected() {
         let n = 10;
         let words = table(n, 77);
         let claims = claims_on(&words, n, 3);
@@ -285,7 +285,7 @@ mod tests {
     /// `gamma` without absorbing the claimed values would accept the honest proof for them. Here
     /// the changed values change `gamma`, the cancellation is lost, and the proof is rejected.
     #[test]
-    fn tooth_values_that_cancel_under_an_unbound_gamma_are_rejected() {
+    fn regression_values_that_cancel_under_an_unbound_gamma_are_rejected() {
         let n = 10;
         let words = table(n, 78);
         let claims = claims_on(&words, n, 3);

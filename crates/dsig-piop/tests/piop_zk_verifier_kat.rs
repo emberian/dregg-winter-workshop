@@ -287,6 +287,19 @@ fn phase2_cases(out: &mut String) {
     emit("other_external", b"another commitment", &proof, &m);
 }
 
+#[test]
+fn phase_two_binds_public_values_and_external_commitment() {
+    let desc = load(PHASE2_CBOR, PHASE2_PIN);
+    let external = b"binary-half commitment";
+    let (proof, mut m) = phase2_proof(&desc, external, 8, coeffs);
+    let public = PublicInputs::new(&desc);
+    let verify = |external: &[u8], m: &[u64]| verify_zk2_closed(&public, &proof, external, phase2_values(m), &mut Transcript::new(PROTOCOL));
+    verify(external, &m).unwrap();
+    assert!(verify(b"another commitment", &m).is_err());
+    m[0] ^= 1;
+    assert!(verify(external, &m).is_err());
+}
+
 fn lean_file(kat: &str) -> String {
     let mut s = String::from(
         "/-\n# `Dsig.Piop.PiopZkKatData` — differential KAT cases for the hiding-mode PIOP verifier\n\n\

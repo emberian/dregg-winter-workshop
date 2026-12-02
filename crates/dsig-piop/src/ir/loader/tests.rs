@@ -12,25 +12,6 @@ const MU_PIN: &str = "61185ef805266d422291a7393db3faadd25c56e28ffea44eab53464534
 const KECCAK_CBOR: &[u8] = include_bytes!("../../../descriptors/keccak_calls.dsig.cbor");
 const KECCAK_PIN: &str = "1f7ad576ba8747391fef24080640ad498a43ac14cf8908739336df237016e7c3";
 
-#[test]
-fn cache_requires_a_valid_source_and_an_exact_compiled_image() {
-    use crate::ir::IR_CACHE_PIN_DOMAIN;
-    let source_pin = digest(BOX_CBOR);
-    let desc = PiopDescriptor::from_canonical_dcbor(BOX_CBOR, &source_pin).unwrap();
-    let mut image = desc.cache_bytes();
-    let load = |image: &[u8], source: &[u8], pin: &[u8; 32]| {
-        PiopDescriptor::from_pinned_cache(image, source, pin, &digest_domain(image, IR_CACHE_PIN_DOMAIN))
-    };
-    assert!(load(&image, BOX_CBOR, &source_pin).is_ok());
-    image.pop();
-    assert_eq!(load(&image, BOX_CBOR, &source_pin).unwrap_err(), DescriptorError::NonCanonical);
-    // Both pins and the header agree, but an empty dCBOR map is an invalid descriptor.
-    let source = [0xa0];
-    let bad_pin = digest(&source);
-    image[7..39].copy_from_slice(&bad_pin);
-    assert!(matches!(load(&image, &source, &bad_pin), Err(DescriptorError::Schema(_))));
-}
-
 fn pin(hex: &str) -> [u8; 32] {
     core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
 }

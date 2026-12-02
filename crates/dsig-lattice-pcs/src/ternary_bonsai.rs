@@ -370,7 +370,7 @@ impl TiledBonsaiMatrix {
         Self { rows, cols, tile_vars, roots, states, total_pos_adds, total_neg_subs }
     }
 
-    pub fn prove_open_tiled(&self, params: &AkitaParams, full_point: &[Ext5], tr: &mut Transcript) -> (Ext5, TiledBonsaiOpening) {
+    pub fn prove_open_tiled(&self, params: &AkitaParams, full_point: &[Ext5], tr: &mut Transcript) -> Result<(Ext5, TiledBonsaiOpening), crate::tail::ProveError> {
         let top_vars = self.states.len().next_power_of_two().trailing_zeros() as usize;
         assert_eq!(full_point.len(), self.tile_vars + top_vars);
         let lo_pt = &full_point[..self.tile_vars];
@@ -383,12 +383,12 @@ impl TiledBonsaiMatrix {
             .iter()
             .zip(&tile_evals)
             .map(|(st, &ev)| {
-                let (v, pf) = prove_open(params, st, lo_pt, tr);
+                let (v, pf) = prove_open(params, st, lo_pt, tr)?;
                 debug_assert_eq!(v, ev);
-                pf
+                Ok(pf)
             })
-            .collect();
-        (combined, TiledBonsaiOpening { tile_evals, tile_proofs })
+            .collect::<Result<_, _>>()?;
+        Ok((combined, TiledBonsaiOpening { tile_evals, tile_proofs }))
     }
 }
 
@@ -718,7 +718,7 @@ mod tests {
 
         let mut rng = SplitMix64::new(88);
         let point: Vec<Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
-        let (v_claim, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"tern-ok"));
+        let (v_claim, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"tern-ok")).unwrap();
         verify_open(&params, &st.root, &point, v_claim, ColumnKind::Ternary, None, &proof, &mut Transcript::new(b"tern-ok"))
             .unwrap();
 
@@ -731,7 +731,7 @@ mod tests {
         let mut bad_evals = vec![Fp::ZERO; 1 << log_n];
         bad_evals[0] = Fp::new(2);
         let st_bad = commit_raw_limbs(&params, ColumnKind::Ternary, bad_evals, bad_limbs, [0x66; 32]);
-        let (v_bad, pf_bad) = prove_open(&params, &st_bad, &point, &mut Transcript::new(b"tern-bad"));
+        let (v_bad, pf_bad) = prove_open(&params, &st_bad, &point, &mut Transcript::new(b"tern-bad")).unwrap();
         assert_eq!(pf_bad.weight, Some(1));
         assert_eq!(
             verify_open(&params, &st_bad.root, &point, v_bad, ColumnKind::Ternary, None, &pf_bad, &mut Transcript::new(b"tern-bad")),

@@ -144,7 +144,7 @@ pub trait LabRing: Copy + Eq + core::fmt::Debug + Send + Sync + 'static {
 /// that property. The products the protocol computes slot by slot are exact only for such
 /// vectors: for an arbitrary vector of 144 slots, the slotwise product and the product of the
 /// reductions differ, and a forged commitment could multiply to zero against a challenge while
-/// hashing as a nonzero element (`tooth_a_non_canonical_slot_vector_cannot_enter_a_proof`).
+/// hashing as a nonzero element (`regression_a_non_canonical_slot_vector_cannot_enter_a_proof`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring71(Ring71Ntt);
 
@@ -688,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_a_final_witness_above_the_bound_is_rejected_by_the_norm_check() {
+    fn regression_a_final_witness_above_the_bound_is_rejected_by_the_norm_check() {
         let (crs, lanes, rhs, proof) = run(400, 8);
         let bw = *schedule::<Ring71>(400).last().unwrap();
         let mut z = unpack_final::<Ring71>(&proof.final_witness, bw).unwrap();
@@ -726,7 +726,7 @@ mod tests {
     /// module can bypass: what keeps `e0` out of a proof from the outside is the private field and
     /// the canonical decoding of `from_wire`.
     #[test]
-    fn tooth_a_non_canonical_slot_vector_cannot_enter_a_proof() {
+    fn regression_a_non_canonical_slot_vector_cannot_enter_a_proof() {
         let mut e0 = Ring71Ntt::ZERO;
         e0.0[0] = Fp::ONE;
         let r0 = e0.to_coeff();

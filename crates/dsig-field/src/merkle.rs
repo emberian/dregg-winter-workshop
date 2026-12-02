@@ -135,7 +135,7 @@ pub fn root_from_opening(height: usize, leaves: &[(usize, Digest)], siblings: &[
     if height == 0 {
         return (leaves.len() == 1 && leaves[0].0 == 0 && siblings.is_empty()).then_some(leaves[0].1);
     }
-    if leaves.last()?.0 >> height != 0 {
+    if height >= usize::BITS as usize || leaves.last()?.0 >> height != 0 {
         return None;
     }
     let mut level: Vec<(usize, Digest)> = leaves.iter().map(|&(i, d)| ((1 << height) + i, d)).collect();
@@ -301,7 +301,7 @@ pub fn salted_root_from_opening(
     if height == 0 {
         return (leaves.len() == 1 && leaves[0].0 == 0 && siblings.is_empty()).then_some(leaves[0].1);
     }
-    if leaves.last()?.0 >> height != 0 {
+    if height >= usize::BITS as usize || leaves.last()?.0 >> height != 0 {
         return None;
     }
     let mut level: Vec<(usize, Digest32)> = leaves.iter().map(|&(i, d)| ((1 << height) + i, d)).collect();
@@ -334,6 +334,10 @@ mod tests {
 
     #[test]
     fn multi_opening_round_trips_and_rejects_tampering() {
+        for height in [usize::BITS as usize, usize::MAX] {
+            assert!(root_from_opening(height, &[(0, [0; 50])], &[]).is_none());
+            assert!(salted_root_from_opening(&[0; 32], height, &[(0, [0; 32])], &[]).is_none());
+        }
         let one = MerkleTree::from_leaves(1, |_| hash_leaf(b"single"));
         assert!(one.open(&[0]).is_empty());
         assert_eq!(root_from_opening(0, &[(0, hash_leaf(b"single"))], &[]), Some(one.root()));

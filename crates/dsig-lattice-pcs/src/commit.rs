@@ -329,10 +329,11 @@ fn decompose_fp_rows(params: &AkitaParams, evals: &[Fp]) -> Vec<Vec<Ring71Coeff>
     })
 }
 
-/// Commit a general `Fp61` table (`evals.len() == N`) via `GENERAL_LIMBS` balanced base-`2^11`
-/// limbs using the runtime-dispatched SIMD `int16` Ajtai GEMM (`AVX-512 VNNI` / `AVX-VNNI` /
-/// `aarch64 NEON` / scalar) as the default fast path. Bit-identical to [`commit_fp_ntt`].
-pub fn commit_fp(
+/// Commit a general field table using the CRT/NTT kernel.
+pub use commit_fp_ntt as commit_fp;
+
+/// Compute the same commitment using the signed 16-bit matrix kernel.
+pub fn commit_fp_int16(
     params: &AkitaParams,
     evals: &[Fp],
     blinder_seed: [u8; 32],
@@ -347,8 +348,7 @@ pub fn commit_fp(
     finish_root(params, ColumnKind::GeneralFp, evals.to_vec(), leaf_limbs, tier1, Vec::new(), blinder_seed, muls, 0)
 }
 
-/// Reference CRT/NTT path for [`commit_fp`]: computes the exact same commitments using `Ring71`
-/// CRT transforms (pinned bit-for-bit against [`commit_fp`] in tests).
+/// Compute a general field commitment using the `Ring71` CRT transforms.
 pub fn commit_fp_ntt(
     params: &AkitaParams,
     evals: &[Fp],

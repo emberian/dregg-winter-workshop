@@ -1,4 +1,4 @@
-//! `reg_aut`: mirrors of the Lean register-automaton checker, its `#tooth`s and `#guard`s, and
+//! `reg_aut`: mirrors of the Lean register-automaton checker, its regressions and `#guard`s, and
 //! the run synthesizer against brute-force semantics.
 
 use dsig_certs::reg_aut::*;
@@ -21,7 +21,7 @@ const G: Move = Move { target: 0, guard: Guard::GlobalGap, write: Some(0) };
 const L: Move = Move { target: 0, guard: Guard::LocalFresh, write: Some(0) };
 
 #[test]
-fn tooth_stale_session_reused_rejected() {
+fn regression_stale_session_reused_rejected() {
     let w = [(0, 3u64), (0, 9), (0, 3)];
     assert!(check_reg_aut_run(&lean_session(), &w, &[G, G, L]));
     assert!(!check_reg_aut_run(&lean_session(), &w, &[G, G, G]));
@@ -71,7 +71,7 @@ fn nullifier_uniqueness_over_256_bit_data() {
 }
 
 #[test]
-fn tooth_nullifier_differing_in_low_byte_only_is_fresh_but_exact_replay_is_not() {
+fn regression_nullifier_differing_in_low_byte_only_is_fresh_but_exact_replay_is_not() {
     let a = distinct_data();
     let mut x = [0xabu8; 32];
     let y = x;
@@ -97,7 +97,7 @@ fn session_protocol_binds_and_never_reuses_ids() {
 }
 
 #[test]
-fn tooth_move_not_offered_rejected() {
+fn regression_move_not_offered_rejected() {
     // A well-guarded move that the automaton does not offer at this state and letter.
     let a = session_protocol();
     let fake = Move { target: 0, guard: Guard::Any, write: None };
