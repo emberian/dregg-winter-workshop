@@ -829,7 +829,7 @@ impl Schedule {
         grind: usize,
     ) -> Result<(usize, usize), ScheduleError> {
         let base = 1usize << n;
-        'domains: for log_domain in min_d0.max(n + 1)..=(n + 7).min(dsig_field::fp::TWO_ADICITY) {
+        'domains: for log_domain in min_d0.max(n + 1)..=(n + 9).min(dsig_field::fp::TWO_ADICITY) {
             if log_domain <= k0 {
                 continue;
             }
@@ -1123,29 +1123,36 @@ impl PairSchedule {
             if pre_sum >= vars_est {
                 return Err(ScheduleError::Size);
             }
-            let mut full_folds = pre_folds.to_vec();
-            let mut full_doms = pre_doms.to_vec();
-            let mut rem_v = vars_est - pre_sum;
-            let mut ld = *pre_doms.last().unwrap();
-            // Add minimal valid tail folds down to `final_vars in 2..=8`, keeping rate ~1/4 so
-            // `JohnsonLinear` never goes infeasible on the unused dummy tail.
-            while rem_v > 8 {
-                let prev_k = *full_folds.last().unwrap();
-                let min_ld = ld.saturating_sub(prev_k);
-                let next_ld = min_ld.max(rem_v + 2).min(ld.saturating_sub(1));
-                let kv = (rem_v - 6).clamp(1, 4).min(next_ld.saturating_sub(2));
-                if kv == 0 || next_ld <= kv || next_ld >= ld || next_ld < min_ld {
-                    return Err(ScheduleError::Size);
+            let mut last_err = ScheduleError::Size;
+            for floor_pad in [2usize, 4] {
+                let mut full_folds = pre_folds.to_vec();
+                let mut full_doms = pre_doms.to_vec();
+                let mut rem_v = vars_est - pre_sum;
+                let mut ld = *pre_doms.last().unwrap();
+                let mut ok = true;
+                while rem_v > 8 {
+                    let prev_k = *full_folds.last().unwrap();
+                    let min_ld = ld.saturating_sub(prev_k);
+                    let next_ld = min_ld.max(rem_v + floor_pad).min(ld.saturating_sub(1));
+                    let kv = (rem_v - 6).clamp(1, 4).min(next_ld.saturating_sub(2));
+                    if kv == 0 || next_ld <= kv || next_ld >= ld || next_ld < min_ld {
+                        ok = false;
+                        break;
+                    }
+                    full_folds.push(kv);
+                    full_doms.push(next_ld);
+                    rem_v -= kv;
+                    ld = next_ld;
                 }
-                full_folds.push(kv);
-                full_doms.push(next_ld);
-                rem_v -= kv;
-                ld = next_ld;
+                if !ok || rem_v < 2 {
+                    continue;
+                }
+                match Schedule::from_plan_with_domains(cfg, full_doms, full_folds, grind) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last_err = e,
+                }
             }
-            if rem_v < 2 {
-                return Err(ScheduleError::Size);
-            }
-            Schedule::from_plan_with_domains(cfg, full_doms, full_folds, grind)
+            Err(last_err)
         };
 
         let single = if is_equal_simple {
@@ -1440,6 +1447,8 @@ impl PairSchedule {
                 Some((14, 21, 3, 2)), vec![24, 23, 22, 19], vec![3, 3, 3, 2], grind),
             (20, 20, Some(18), 16) => return Self::staggered(linked_cfg, vec![24], vec![4], n_b, 24, 4,
                 Some((18, 21, 4, 1)), vec![23, 22, 21, 20], vec![3, 3, 3, 2], grind),
+            (20, 17, Some(13), 16 | 22 | 24) => return Self::staggered(linked_cfg, vec![26], vec![6], n_b, 24, 3,
+                Some((13, 20, 4, 2)), vec![23, 22, 21], vec![3, 3, 3], grind),
             _ => {}
         }
         if n_b > n_a {
