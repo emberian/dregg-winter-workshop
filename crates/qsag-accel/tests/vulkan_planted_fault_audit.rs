@@ -547,6 +547,51 @@ fn test_all_spirv_pins_and_live_rx6750xt_faults() {
             Err(KernelRegistryError::PinMismatch { slot })
         );
         assert_ne!(dispatch(&gpu), expected, "mutant {slot:?}");
+        // Verify fused VRAM-resident `coset_lde_and_canopy` catches faults in BOTH secondary
+        // (`Fp5CosetLde`) and primary (`Poseidon2Gl24Merkle` / `TurboShake400Canopy`) slots.
+        match slot {
+            KernelSlot::Fp5CosetLde => {
+                let mut audited = gpu.fp5_session().unwrap().with_receipts(&key, anchor);
+                assert_eq!(
+                    audited.coset_lde_and_canopy(&[[7]], 2, 7, CanopyProfile::HemGl24, 0, 1),
+                    Err(qsag_accel::vulkan::VulkanError::Accel(
+                        qsag_accel::AccelError::BackendFailure
+                    ))
+                );
+                assert!(audited.take_receipts().is_empty());
+            }
+            KernelSlot::Poseidon2Gl24Merkle => {
+                let mut audited = gpu.fp5_session().unwrap().with_receipts(&key, anchor);
+                let (_, heap) = audited
+                    .coset_lde_and_canopy(&[[7]], 2, 7, CanopyProfile::HemGl24, 0, 1)
+                    .unwrap();
+                assert_ne!(heap[1].to_vec(), expected);
+                let receipts = audited.take_receipts();
+                assert_eq!(receipts.len(), 1);
+                assert!(registry.verify_keyed_receipt(&receipts[0], &key).is_err());
+            }
+            KernelSlot::TurboShake400Canopy => {
+                let mut audited = gpu.fp5_session().unwrap().with_receipts(&key, anchor);
+                let (_, heap) = audited
+                    .coset_lde_and_canopy(
+                        &[x4],
+                        2,
+                        7,
+                        CanopyProfile::ZkExtension {
+                            midstate: &[0; 25],
+                            turbo: false,
+                        },
+                        1,
+                        1,
+                    )
+                    .unwrap();
+                assert_ne!(heap[1].to_vec(), expected);
+                let receipts = audited.take_receipts();
+                assert_eq!(receipts.len(), 1);
+                assert!(registry.verify_keyed_receipt(&receipts[0], &key).is_err());
+            }
+            _ => {}
+        }
         // SAFETY: restore the embedded module for this slot.
         unsafe { gpu.audit_replace_kernel_spirv(slot, spirv_kernel_words(slot)) }.unwrap();
         assert_eq!(dispatch(&gpu), expected, "restored {slot:?}");

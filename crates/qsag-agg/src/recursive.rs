@@ -1,19 +1,19 @@
 //! Multi-shard hierarchical `Hem` composition (`QSAGHEM\x04`) and `[DKT26]` `< 2^{-128}` QROM
-//! binary recursive IVC (`QSAGIVC1`, [`crate::zk_hem::recursive_ivc`]) over Quintic `Fp5`:
+//! high-arity committee aggregation (`QSAGIVC2`, [`crate::zk_hem::recursive_ivc`]) over Quintic
+//! `Fp5`:
 //!
 //! 1. **Direct Regional Hierarchy ([`HierarchicalHemAggregate`])**: each regional quorum shard
 //!    (`JortsPoseidon2`, `CorduroyPoseidon2`, or mixed regional profiles) carries a verified
 //!    Quintic `Fp5` [`HemQuinticProof`] (`QSAGHQM2`) over the registry-pinned
 //!    [`hierarchical_hem_message`], bound under a length-prefixed `cSHAKE256` root commitment.
-//! 2. **Succinct Binary Recursive IVC ([`SuccinctIvcProof`])**: `O(1)`-size (`639,673 B`)
-//!    recursive binary tree proof over `[DKT26]` `< 2^{-128}` QROM Quintic `Fp5` WHIR
-//!    (`FixedPathWhirW24`), verifying both children's complete WHIR openings and row/column
-//!    sumchecks inside every internal step circuit.
+//! 2. **High-Arity Committee Aggregation ([`HighArityProof`])**: stacked and interleaved
+//!    commit-and-open batching (`QSAGIVC2`) over 400-bit Johnson-radius Quintic `Fp5` WHIR,
+//!    authenticating contiguous Jorts committees (up to `131,072` distinct `(shard, signer)`
+//!    pairs) with zero in-circuit WHIR verification.
 
 pub use crate::zk_hem::recursive_ivc::{
-    FixedPathWhirW24, IVC_BITMAP_BYTES, IvcPolicyRegistry, IvcRowCensus, IvcShard, IvcStepConfig,
-    IvcSubtreeStatement, IvcTableCommitment, IvcTreeStepRelation, SuccinctIvcProof,
-    SuccinctIvcStep, ivc_signing_message, prove_ivc_tree, verify_ivc_tree,
+    HighArityError, HighArityProof, IVC_BITMAP_BYTES, IvcPolicyRegistry, IvcShard,
+    IvcSubtreeStatement, ivc_signing_message, prove_high_arity_tree, verify_high_arity_tree,
 };
 
 use alloc::{collections::BTreeSet, vec::Vec};

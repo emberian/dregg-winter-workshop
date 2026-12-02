@@ -249,6 +249,34 @@ theorem nonExcludedDecompBound_sliced {F : Type} [LawfulField F] [DecidableEq F]
         hNoDec ((hasPolynomialExplanation_iff_decomposes x D d (A - 1) p.1 p.2 P).mp hE)⟩)
   exact h
 
+/-- Tight variant of `nonExcludedDecompBound_sliced` via `nonExcluded_pairs_card_le_tight`
+    (exploiting distinct first coordinates of `jetPt` on each slope slice). -/
+theorem nonExcludedDecompBound_sliced_tight {F : Type} [LawfulField F] [DecidableEq F]
+    (D S : List F) (d A B m Wx Dy : Nat) (hD : D.Nodup) (hS : S.Nodup)
+    (hcount : D.length * triCount 1 m Dy m < triCount d Wx Dy (Dy + 1))
+    (hd : 1 ≤ d) (hDy : 1 ≤ Dy) (hB : d + 1 ≤ B) (hDen : D.length * (d + 1) < B * B)
+    (hAB : B < A) (hchar : ∀ k, 1 ≤ k → k ≤ Dy → (CRing.natCast k : F) ≠ zero) :
+    NonExcludedDecompBound D S d A m Wx Dy
+      (((D.length * (B - (d + 1))) / (B * B - D.length * (d + 1))) *
+          Nat.max S.length (D.length * (D.length - 1) / 2) +
+        S.length * ((Nat.min Dy ((Wx + Dy - 1) / d)) *
+          (Dy * (D.length * (2 * d * Dy) / (A - B) + 1)))) := by
+  intro x L hNd hL
+  obtain ⟨_, hQdeg, hQw, _⟩ := explainer_spec x.1 x.2 D m d Wx Dy hcount
+  have hZ : (explainer x.1 x.2 D m d Wx Dy).degZ ≤ Dy :=
+    Nat.le_trans (degZ_le_degYZ _) hQdeg
+  have h := nonExcluded_pairs_card_le_tight x D S hD hS d A B Dy hd hDy hAB hB hDen
+    (explainer x.1 x.2 D m d Wx Dy) hQdeg (Wx + Dy - 1) hQw
+    (fun k h1 h2 => hchar k h1 (Nat.le_trans h2 hZ))
+    L hNd (fun p hp => by
+      obtain ⟨h1, h2, P, hPlen, hPa, hroot, hNoDec⟩ := hL p hp
+      have hdeg : (ofList P).natDeg ≤ d := by
+        have h3 := natDeg_ofList_le P
+        omega
+      exact ⟨h1, h2, ofList P, hdeg, hPa, hroot, fun hE =>
+        hNoDec ((hasPolynomialExplanation_iff_decomposes x D d (A - 1) p.1 p.2 P).mp hE)⟩)
+  exact h
+
 
 end Qsag
 
@@ -516,6 +544,28 @@ theorem slicedParamsOk_sound (n d A B m Dy : Nat) (h : slicedParamsOk n d A B m 
   have hWA : m * A - Dy + Dy ≤ m * A := Nat.le_of_eq (Nat.sub_add_cancel h6)
   exact cwyz26_affineFoldDecompBound_of_nonExcluded D S d A m (m * A - Dy) Dy _
     (nonExcludedDecompBound_sliced D S d A B m (m * A - Dy) Dy hD hS hcount h1 h2 h3 h5 h4
+      (fun k a b => QuinticGoldilocks.natCast_ne_zero k a (Nat.lt_of_le_of_lt b h7)))
+    hD hS hcount hWA
+
+
+/-- Tight residual count of `nonExcludedDecompBound_sliced_tight` (distinct-`fst` Bezout). -/
+@[expose] def slicedRestTight (n d A B Wx Dy s : Nat) : Nat :=
+  ((n * (B - (d + 1))) / (B * B - n * (d + 1))) * Nat.max s (n * (n - 1) / 2) +
+    s * ((Nat.min Dy ((Wx + Dy - 1) / d)) *
+      (Dy * (n * (2 * d * Dy) / (A - B) + 1)))
+
+/-- Tight decomposition bound for any `slicedParamsOk`-certified parameter tuple. -/
+theorem slicedParamsOk_sound_tight (n d A B m Dy : Nat) (h : slicedParamsOk n d A B m Dy = true)
+    (D S : List QuinticGoldilocks) (hD : D.Nodup) (hS : S.Nodup) (hn : D.length = n) :
+    AffineFoldDecompBound D S d A (Dy + slicedRestTight n d A B (m * A - Dy) Dy S.length) := by
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := of_decide_eq_true h
+  subst hn
+  have hcount : D.length * triCount 1 m Dy m < triCount d (m * A - Dy) Dy (Dy + 1) := by
+    rw [triCount_eq, triCount_eq]
+    exact Nat.lt_of_lt_of_le h8 (sumTo_le_of_le _ (Nat.min_le_left _ _))
+  have hWA : m * A - Dy + Dy ≤ m * A := Nat.le_of_eq (Nat.sub_add_cancel h6)
+  exact cwyz26_affineFoldDecompBound_of_nonExcluded D S d A m (m * A - Dy) Dy _
+    (nonExcludedDecompBound_sliced_tight D S d A B m (m * A - Dy) Dy hD hS hcount h1 h2 h3 h5 h4
       (fun k a b => QuinticGoldilocks.natCast_ne_zero k a (Nat.lt_of_le_of_lt b h7)))
     hD hS hcount hWA
 

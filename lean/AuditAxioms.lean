@@ -110,8 +110,11 @@ import all Qsag.Protocol.Aggregation.WhirAssignmentRecovery
 import all Qsag.Protocol.Aggregation.ZkHemV2
 import all Qsag.Protocol.Aggregation.ZkHemV2RateHalfJohnson
 import all Qsag.Protocol.Aggregation.RateHalfFoldWeld
+import all Qsag.Protocol.Aggregation.RateHalfWhirCertCore
 import all Qsag.Protocol.Aggregation.ZkHemV2ComposedZkAndCerts
 import all Qsag.Protocol.Aggregation.ZkHemV2PackedFiberCerts
+import all Qsag.Protocol.Aggregation.ZkHemV2JohnsonCert
+import all Qsag.Protocol.Aggregation.ZkHemV2RateHalfCert
 import all Qsag.Protocol.Aggregation.ZkHemV2ScheduleCert
 import all Qsag.Protocol.Aggregation.CorduroyAndHemAirCompleteness.CorduroyHypertreeEufCma
 import all Qsag.Protocol.Aggregation.CorduroyAndHemAirCompleteness.CorduroyThresholdEngine
@@ -526,8 +529,11 @@ run_cmd do
     `Qsag.Protocol.Aggregation.ZkHemV2,
     `Qsag.Protocol.Aggregation.ZkHemV2RateHalfJohnson,
     `Qsag.Protocol.Aggregation.RateHalfFoldWeld,
+    `Qsag.Protocol.Aggregation.RateHalfWhirCertCore,
     `Qsag.Protocol.Aggregation.ZkHemV2ComposedZkAndCerts,
     `Qsag.Protocol.Aggregation.ZkHemV2PackedFiberCerts,
+    `Qsag.Protocol.Aggregation.ZkHemV2JohnsonCert,
+    `Qsag.Protocol.Aggregation.ZkHemV2RateHalfCert,
     `Qsag.Protocol.Aggregation.ZkHemV2ScheduleCert,
     `Qsag.Protocol.Aggregation.CorduroyAndHemAirCompleteness.CorduroyHypertreeEufCma,
     `Qsag.Protocol.Aggregation.CorduroyAndHemAirCompleteness.CorduroyThresholdEngine,
@@ -917,3 +923,10 @@ run_cmd do
 #print axioms Qsag.Beep.deepList_rate_half_certified
 #print axioms Qsag.RateHalfJohnson.table_certified
 #print axioms Qsag.RateHalfJohnson.check_entry_list
+#print axioms Qsag.ZkHemV2JohnsonCert.deployedJohnsonScheduleCert
+#print axioms Qsag.ZkHemV2JohnsonCert.zkHemV2_deployed_johnson400_succinct_qrom_soundness_128
+#print axioms Qsag.ZkHemV2RateHalfCert.deployedRateHalfScheduleCert
+#print axioms Qsag.ZkHemV2RateHalfCert.zkHemV2_rateHalf_all13_budget_lt_128
+#print axioms Qsag.ZkHemV2RateHalfCert.zkHemV2_rateHalf_succinct_qrom_soundness_128
+#print axioms Qsag.Top.zkHemV2_deployed_succinct_qrom_gameBound_128
+#print axioms Qsag.Top.zkHemV2_rateHalf_succinct_qrom_gameBound_128

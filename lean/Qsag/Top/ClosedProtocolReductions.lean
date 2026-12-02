@@ -38,12 +38,17 @@ Standing assumptions and explicit boundaries, stated where they enter:
   reach;
 * **`zk-Hem v2` schedules (§1c).** `zkHemV2QuinticWhir_closed_qrom_soundness` discharges the
   certificate on `ZkHemV2Cert.zkHemV2QuinticSched`: one stage, no fold round, a 64-point coset
-  over `QuinticGoldilocks`, challenge width `400`. It is not a deployed table size.
-  `zkHemV2_deployed_succinct_qrom_gameBound_128` concerns the deployed family
-  `ZkHemV2Cert.zkHemV2ProdSched logCells` (`16 ≤ logCells ≤ 28`, `Q ≤ 2^64`) and is conditional:
-  it takes `ZkHemV2Packed.SeededScheduleCert env logCells` and the Merkle
-  collision bound `ZkHemV2Cert.merkle400QromBound Q` as hypotheses. Proved without hypotheses:
-  `packedProdQromError logCells Q + 6680 · Q^3 / 2^400 < 2^-128`;
+  over `QuinticGoldilocks`, challenge width `400`.
+  `zkHemV2_deployed_succinct_qrom_gameBound_128` concerns the deployed Johnson400 family
+  `ZkHemV2Cert.zkHemV2ProdSched logCells` (`16 ≤ logCells ≤ 28`, `Q ≤ 2^64`, wire tags 16–17)
+  at full packed challenge width `ZkHemV2Packed.packedRoundChallengeBits = 10544` bits,
+  discharging `ZkHemV2Packed.SeededScheduleCert` unconditionally via
+  `ZkHemV2JohnsonCert.deployedJohnsonScheduleCert`;
+  `zkHemV2_rateHalf_succinct_qrom_gameBound_128` does the same for the deployed RateHalfJohnson
+  family `ZkHemV2RateHalfCert.deployedRateHalfSched logCells` (`16 ≤ logCells ≤ 28`, `Q ≤ 2^64`,
+  wire tags 18–19) at full width `ZkHemV2Packed.rateHalfChallengeBits = 20240` bits via
+  `ZkHemV2RateHalfCert.deployedRateHalfScheduleCert`. Both remain conditional only on the
+  Merkle-root consistency premise and the Merkle collision bound `ZkHemV2Cert.merkle400QromBound Q`;
 * **Succinct vs. table-carrying Fiat–Shamir:** `whir_succinct_closed_qrom_soundness` and
   `whirSuccinctCollisionReduction` (`whirSuccinctCollisionReduction_validBreak`) hash ONLY succinct
   `(Option D, WhirPub F)` message prefixes in the Fiat–Shamir oracle and verify authentication
@@ -63,6 +68,8 @@ public import Qsag.Spec.IdealAggregate
 public import Qsag.Protocol.Aggregation.ClosedFsQromCompile
 public import Qsag.Protocol.Aggregation.ClosedWhirSchedule
 public import Qsag.Protocol.Aggregation.ZkHemV2PackedFiberCerts
+public import Qsag.Protocol.Aggregation.ZkHemV2JohnsonCert
+public import Qsag.Protocol.Aggregation.ZkHemV2RateHalfCert
 public import Qsag.Protocol.Signing.ExecEufCmaClosedGame
 import Qsag.Tactic.AssuranceKit
 
@@ -420,70 +427,140 @@ theorem zkHemV2QuinticWhir_closed_qrom_soundness {D : Type} [DecidableEq D]
   whir_exec_closed_qrom_soundness Qsag.ZkHemV2Cert.zkHemV2QuinticEnv
     Qsag.ZkHemV2Cert.zkHemV2QuinticSched M Qsag.ZkHemV2Cert.zkHemV2QuinticCert c aux x hx A
 
-/-- **Conditional on `WhirScheduleCert` for `zkHemV2ProdSched logCells` and on the Merkle
-    collision bound: succinct Fiat–Shamir acceptance below `2^-128`
-    (`zkHemV2_deployed_succinct_qrom_gameBound_128`).** For `16 ≤ logCells ≤ 28` and `Q ≤ 2^64`,
-    a statement outside the language is accepted with probability strictly below `2^-128`, hence
-    `Spec.GameBound` against `2^-128`. Hypotheses, none discharged here:
-    * `sc`: the verifier transition certificate for the seeded schedule at width
-      `400`. None is constructed for a deployed table size; the `mcaNum` entries of
-      `zkHemV2ProdStages` are numeric inputs (Stage 0 is pinned to the `[DKT26]` Theorem 5.12
-      count by `ZkHemV2Cert.zkHemV2ProdStages_dkt26_exact`).
+/-- **Unconditional `SeededScheduleCert`-discharged succinct Fiat–Shamir acceptance below `2^-128`
+    for all 13 deployed `Johnson400` sizes (`16 ≤ logCells ≤ 28`, `Q ≤ 2^64`, wire tags 16–17)
+    (`zkHemV2_deployed_succinct_qrom_gameBound_128`).**
+    Discharges `ZkHemV2Packed.SeededScheduleCert` unconditionally via
+    `ZkHemV2JohnsonCert.deployedJohnsonScheduleCert` at full packed round challenge width
+    `ZkHemV2Packed.packedRoundChallengeBits = 2000 + 32 * 267 = 10544` bits. Remaining hypotheses:
     * `hMerkle`: the collision-event probability is at most `ZkHemV2Cert.merkle400QromBound Q`
       (`6680 · Q^3 / 2^400`).
-    * `hRoots`: the Merkle-root consistency premise of `whir_succinct_closed_qrom_soundness`.
-    What is proved with no hypothesis is the arithmetic
-    `packedProdQromError logCells Q + 6680 · Q^3 / 2^400 < 2^-128`
-    (`ZkHemV2Cert.zkHemV2_prod_qrom_error_lt_128_at_2pow64`). -/
+    * `hRoots`: the Merkle-root consistency premise of `whir_succinct_closed_qrom_soundness`. -/
 theorem zkHemV2_deployed_succinct_qrom_gameBound_128 {D : Type} [DecidableEq D]
     {cardX cardAnc Q : Nat} (logCells : Nat)
     (hLo : 16 ≤ logCells) (hHi : logCells ≤ 28) (hQ : Q ≤ 2 ^ 64)
-    (env : Qsag.ClosedWhir.WhirEnv Qsag.QuinticGoldilocks)
     (M : Qsag.ClosedFs.MerkleSetup D Qsag.QuinticGoldilocks) (dfltRoot : D)
-    (sc : Qsag.ZkHemV2Packed.SeededScheduleCert env logCells)
     (codec : Qsag.ClosedFs.FsCodec
       (Qsag.ClosedFs.SuccinctRoundMsg D (Qsag.ClosedWhir.WhirPub Qsag.QuinticGoldilocks))
       (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells).numRounds cardX)
     (aux : Fin cardX → List (Qsag.QuinticGoldilocks × List D))
     (claim : Qsag.QuinticGoldilocks) (initRoots : Nat → D)
     (tblOf : Nat → D → Nat → Qsag.QuinticGoldilocks)
-    (hx : ¬ Qsag.ClosedWhir.whirInLang env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-      ((Qsag.ClosedWhir.whirSuccinctBridge env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-        400 dfltRoot).liftStmt claim initRoots tblOf))
-    (hRoots : ∀ (H : Fin cardX → BitVec 400) (o : Fin cardX),
+    (hx : ¬ Qsag.ClosedWhir.whirInLang (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+      (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+      ((Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+        Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).liftStmt claim initRoots tblOf))
+    (hRoots : ∀ (H : Fin cardX → BitVec Qsag.ZkHemV2Packed.packedRoundChallengeBits) (o : Fin cardX),
       Qsag.ClosedFs.succinctFsAccept
-        (Qsag.ClosedWhir.whirOracleIop env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400)
-        (Qsag.ClosedWhir.whirSuccinctBridge env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-          400 dfltRoot)
+        (Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) Qsag.ZkHemV2Packed.packedRoundChallengeBits)
+        (Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+          Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot)
         M codec aux claim initRoots H o = true →
       let str := Qsag.ClosedFs.fsTranscript codec H (codec.dec o)
-      ∀ q ∈ (Qsag.ClosedWhir.whirOracleIop env
-          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400).queries claim
+      ∀ q ∈ (Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+          Qsag.ZkHemV2Packed.packedRoundChallengeBits).queries claim
           (str.map (fun sc' => (sc'.1.pub, sc'.2))),
-        M.root q.1 ((Qsag.ClosedWhir.whirOracleIop env
-            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400).depth q.1)
-          (tblOf q.1 ((Qsag.ClosedWhir.whirSuccinctBridge env
-            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot).rootsOf
+        M.root q.1 ((Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+            Qsag.ZkHemV2Packed.packedRoundChallengeBits).depth q.1)
+          (tblOf q.1 ((Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+            Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).rootsOf
             initRoots (str.map Prod.fst) q.1)) =
-          (Qsag.ClosedWhir.whirSuccinctBridge env
-            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot).rootsOf
+          (Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+            Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).rootsOf
             initRoots (str.map Prod.fst) q.1)
-    (A : Qsag.QuantumAdv cardX 400 cardAnc Q)
+    (A : Qsag.QuantumAdv cardX Qsag.ZkHemV2Packed.packedRoundChallengeBits cardAnc Q)
     (hMerkle : Qsag.RatBound.le
-      (WhirSuccinctMerkleCollisionWinProb env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+      (WhirSuccinctMerkleCollisionWinProb (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
         M dfltRoot codec aux claim initRoots tblOf A)
       (Qsag.ZkHemV2Cert.merkle400QromBound Q)) :
     Qsag.RatBound.lt
-      (WhirSuccinctSoundnessWinProb env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+      (WhirSuccinctSoundnessWinProb (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
         M dfltRoot codec aux claim initRoots A)
       (Qsag.RatBound.invPow2 128) ∧
     Qsag.Spec.GameBound
       (Qsag.Spec.RatBound.ofBudget
-        (WhirSuccinctSoundnessWinProb env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+        (WhirSuccinctSoundnessWinProb (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
           M dfltRoot codec aux claim initRoots A))
       (Qsag.Spec.RatBound.ofBudget (Qsag.RatBound.invPow2 128)) := by
-  have hLt := Qsag.ZkHemV2Packed.zkHemV2_deployed_succinct_qrom_soundness_128
-    logCells hLo hHi hQ env M dfltRoot sc codec aux claim initRoots tblOf hx hRoots A hMerkle
+  have hLt := Qsag.ZkHemV2JohnsonCert.zkHemV2_deployed_johnson400_succinct_qrom_soundness_128
+    logCells hLo hHi hQ M dfltRoot codec aux claim initRoots tblOf hx hRoots A hMerkle
+  exact ⟨hLt, (Qsag.Spec.RatBound.ofBudget_le_iff _ _).mpr (Nat.le_of_lt hLt)⟩
+
+/-- **Unconditional `WhirScheduleCert`-discharged succinct Fiat–Shamir acceptance below `2^-128`
+    for all 13 deployed `RateHalfJohnson` sizes (`16 ≤ logCells ≤ 28`, `Q ≤ 2^64`, wire tags 18–19)
+    (`zkHemV2_rateHalf_succinct_qrom_gameBound_128`).**
+    Discharges `WhirScheduleCert` unconditionally via
+    `ZkHemV2RateHalfCert.deployedRateHalfScheduleCert` at full packed round challenge width
+    `ZkHemV2Packed.rateHalfChallengeBits = 2000 + 32 * 570 = 20240` bits. -/
+theorem zkHemV2_rateHalf_succinct_qrom_gameBound_128 {D : Type} [DecidableEq D]
+    {cardX cardAnc Q : Nat} (logCells : Nat)
+    (hLo : 16 ≤ logCells) (hHi : logCells ≤ 28) (hQ : Q ≤ 2 ^ 64)
+    (M : Qsag.ClosedFs.MerkleSetup D Qsag.QuinticGoldilocks) (dfltRoot : D)
+    (codec : Qsag.ClosedFs.FsCodec
+      (Qsag.ClosedFs.SuccinctRoundMsg D (Qsag.ClosedWhir.WhirPub Qsag.QuinticGoldilocks))
+      (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells).numRounds cardX)
+    (aux : Fin cardX → List (Qsag.QuinticGoldilocks × List D))
+    (claim : Qsag.QuinticGoldilocks) (initRoots : Nat → D)
+    (tblOf : Nat → D → Nat → Qsag.QuinticGoldilocks)
+    (hx : ¬ Qsag.ClosedWhir.whirInLang (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+      (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+      ((Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+        (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+        Qsag.ZkHemV2Packed.rateHalfChallengeBits dfltRoot).liftStmt claim initRoots tblOf))
+    (hRoots : ∀ (H : Fin cardX → BitVec Qsag.ZkHemV2Packed.rateHalfChallengeBits) (o : Fin cardX),
+      Qsag.ClosedFs.succinctFsAccept
+        (Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+          (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+          Qsag.ZkHemV2Packed.rateHalfChallengeBits)
+        (Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+          (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+          Qsag.ZkHemV2Packed.rateHalfChallengeBits dfltRoot)
+        M codec aux claim initRoots H o = true →
+      let str := Qsag.ClosedFs.fsTranscript codec H (codec.dec o)
+      ∀ q ∈ (Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+          (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+          Qsag.ZkHemV2Packed.rateHalfChallengeBits).queries claim
+          (str.map (fun sc' => (sc'.1.pub, sc'.2))),
+        M.root q.1 ((Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+            (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+            Qsag.ZkHemV2Packed.rateHalfChallengeBits).depth q.1)
+          (tblOf q.1 ((Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+            (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+            Qsag.ZkHemV2Packed.rateHalfChallengeBits dfltRoot).rootsOf
+            initRoots (str.map Prod.fst) q.1)) =
+          (Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+            (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+            Qsag.ZkHemV2Packed.rateHalfChallengeBits dfltRoot).rootsOf
+            initRoots (str.map Prod.fst) q.1)
+    (A : Qsag.QuantumAdv cardX Qsag.ZkHemV2Packed.rateHalfChallengeBits cardAnc Q)
+    (hMerkle : Qsag.RatBound.le
+      (WhirSuccinctMerkleCollisionWinProb (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+        (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+        M dfltRoot codec aux claim initRoots tblOf A)
+      (Qsag.ZkHemV2Cert.merkle400QromBound Q)) :
+    Qsag.RatBound.lt
+      (WhirSuccinctSoundnessWinProb (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+        (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+        M dfltRoot codec aux claim initRoots A)
+      (Qsag.RatBound.invPow2 128) ∧
+    Qsag.Spec.GameBound
+      (Qsag.Spec.RatBound.ofBudget
+        (WhirSuccinctSoundnessWinProb (Qsag.ZkHemV2RateHalfCert.deployedRateHalfEnv logCells)
+          (Qsag.ZkHemV2RateHalfCert.deployedRateHalfSched logCells)
+          M dfltRoot codec aux claim initRoots A))
+      (Qsag.Spec.RatBound.ofBudget (Qsag.RatBound.invPow2 128)) := by
+  have hLt := Qsag.ZkHemV2RateHalfCert.zkHemV2_rateHalf_succinct_qrom_soundness_128
+    logCells hLo hHi hQ M dfltRoot codec aux claim initRoots tblOf hx hRoots A hMerkle
   exact ⟨hLt, (Qsag.Spec.RatBound.ofBudget_le_iff _ _).mpr (Nat.le_of_lt hLt)⟩
 
 /-! ## 2. Closed adaptive EUF-CMA experiment with the epoch latch -/
@@ -613,6 +690,7 @@ theorem concrete_exec_euf_cma_spec_assumptions_witness :
   Qsag.Top.toom3_fp5_nine_triple_mul_eq
   Qsag.Top.zkHemV2QuinticWhir_closed_qrom_soundness
   Qsag.Top.zkHemV2_deployed_succinct_qrom_gameBound_128
+  Qsag.Top.zkHemV2_rateHalf_succinct_qrom_gameBound_128
   Qsag.Top.jorts_baggy_closed_euf_cma_same_trace_classification
   Qsag.Top.jorts_baggy_closed_euf_cma_keyed_target_bound
   Qsag.Top.jorts_baggy_closed_euf_cma_prf_keygen_hop
@@ -623,6 +701,8 @@ theorem concrete_exec_euf_cma_spec_assumptions_witness :
   Qsag.tooth_toom3_wrong_reduction_ne_quinticMul
 #tooth_pair Qsag.Top.zkHemV2_deployed_succinct_qrom_gameBound_128 vs
   Qsag.ZkHemV2Cert.tooth_v1_256bit_digest_violates_qrom_128_at_2pow64
+#tooth_pair Qsag.Top.zkHemV2_rateHalf_succinct_qrom_gameBound_128 vs
+  Qsag.ZkHemV2RateHalfCert.tooth_rateHalf_256bit_digest_violates_qrom_128
 
 end Qsag.Top
 end

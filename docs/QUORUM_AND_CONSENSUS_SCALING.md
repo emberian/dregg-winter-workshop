@@ -1,12 +1,12 @@
 # QSAG quorum custody and consensus scaling
 
-A public committee proof authenticates a signer bitmap and message against validator keys. A regional hierarchy carries the child proofs needed to verify its quorum. A binary IVC root carries one fixed-size proof for a contiguous power-of-two run of shards. These formats answer different bandwidth questions.
+A public committee proof authenticates a signer bitmap and message against validator keys. A regional hierarchy carries the child proofs needed to verify its quorum. A high-arity `QSAGIVC2` batch proof authenticates a contiguous run of completed Jorts committees in one stacked or interleaved WHIR proof. These formats answer different bandwidth questions.
 
 ## Reading the sizes
 
 - **Public committee.** The two `QSAGHQM2` lengths below come from the same deterministic Jorts fixture with active indices 0, 2 and 3. The test pins the serialized length and SHA-256 digest. Both Canopies use Quintic `Fp5` challenges and the same Stage-0 query schedule. Other signer sets can produce different openings. [Sparse wire vectors](../crates/qsag-agg/src/hem_quintic/tests.rs)
 - **Regional hierarchy.** `QSAGHEM\x04` binds each region's policy, message, epoch and quorum. A `PreparedPolicyRegistry` caches the policies and committee roots and exposes a 32 B registry root. Full hierarchy verification checks the attached regional proofs. [Hierarchy and registry](../crates/qsag-agg/src/recursive.rs)
-- **Binary IVC.** The public `IvcSubtreeStatement` binds the IVC registry root, message digest, half-open shard interval and total quorums. At every binary depth from 1 through 16 the canonical [DKT26] `SuccinctIvcProof` occupies 639,673 B, exclusive of the statement. A full tree has $2^d$ leaves and $2^d-1$ merges. Transfer time counts proof bits divided by link rate and excludes framing, network latency and computation. [Tree API](../crates/qsag-agg/src/zk_hem/recursive_ivc.rs) · [Root codec](../crates/qsag-agg/src/zk_hem/recursive_ivc/wire.rs)
+- **High-arity committee aggregation (`QSAGIVC2`).** The public `IvcSubtreeStatement` binds the IVC registry root, message digest, half-open shard interval and total unique signers. `HighArityProof` (`QSAGIVC2`, Johnson profiles tags 16 and 17; retiring the former fixed-639,673 B binary `QSAGIVC1` format) commits up to 131,072 distinct `(shard, signer)` leaf assignments into one stacked or interleaved table and publishes one 42-byte roster record per shard. The table below lists measured serialized `TurboShakeJohnson400` release sizes on distinct one-member Jorts committees (`high_arity_batch_timings`). Transfer time counts proof bits divided by link rate and excludes framing, network latency and computation. [Committee API](../crates/qsag-agg/src/zk_hem/recursive_ivc.rs) · [High-arity prover and codec](../crates/qsag-agg/src/zk_hem/recursive_ivc/high_arity_ivc.rs) · [Wire codec](../crates/qsag-agg/src/zk_hem/recursive_ivc/high_arity_ivc/wire.rs)
 - **Consensus traffic.** Alpenglow exercises a 64-vote FTS batch and a separate two-region Jorts finality workload. The payload totals count raw signatures before aggregation and exclude headers. [Alpenglow example](../crates/qsag-agg/examples/mock_solana_alpenglow.rs)
 
 For larger validator sets, the payload comparison assumes full participation. A height-20 Jorts signature carries 128 chain nodes and 20 authentication nodes. A hypothetical 96 B aggregate signature with one participation bit per registered validator fits a 1,232 B payload through 9,088 validators. These columns count bytes only.
@@ -27,17 +27,15 @@ For larger validator sets, the payload comparison assumes full participation. A 
 | 16–23 | 267 |
 | 24–28 | 266 |
 
-### Binary IVC (`QSAGIVC1`)
+### High-arity committee aggregation (`QSAGIVC2`)
 
-| Binary depth | Leaf shards | Internal merges | Root bytes | Root transfer at 100 Mbit/s (ms) |
+| Shards (1 signer each) | Code log | Stripes | Proof bytes (`TurboShakeJohnson400`) | Transfer at 100 Mbit/s (ms) |
 | --- | --- | --- | --- | --- |
-| 1 | 2 | 1 | 639,673 | 51.17 |
-| 2 | 4 | 3 | 639,673 | 51.17 |
-| 3 | 8 | 7 | 639,673 | 51.17 |
-| 4 | 16 | 15 | 639,673 | 51.17 |
-| 8 | 256 | 255 | 639,673 | 51.17 |
-| 12 | 4,096 | 4,095 | 639,673 | 51.17 |
-| 16 | 65,536 | 65,535 | 639,673 | 51.17 |
+| 2 | 18 | 1 | 350,127 | 28.01 |
+| 4 | 19 | 1 | 376,071 | 30.09 |
+| 16 | 21 | 1 | 477,147 | 38.17 |
+| 64 | 23 | 1 | 585,707 | 46.86 |
+| 256 | 24 | 2 | 761,549 | 60.92 |
 
 ### Signature payloads in the Alpenglow example
 

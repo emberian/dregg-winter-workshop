@@ -2578,11 +2578,14 @@ mod tests {
 
 #[cfg(feature = "std")]
 pub(crate) mod fp5;
+#[cfg(feature = "std")]
+pub use fp5::{
+    CanopyProfile, CodewordCanopy, RowEvaluations, Stage0CodewordCanopy, VulkanFp5Session,
+    WhirChallenges,
+};
 #[cfg(all(
     feature = "std",
     any(target_os = "macos", target_os = "linux"),
     target_pointer_width = "64"
 ))]
-pub(crate) use fp5::ComputePass;
-#[cfg(feature = "std")]
-pub use fp5::{CanopyProfile, RowEvaluations, VulkanFp5Session, WhirChallenges};
+pub(crate) use fp5::{ComputePass, FusedOp};
