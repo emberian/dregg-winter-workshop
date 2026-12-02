@@ -18,7 +18,7 @@ use crate::ring71::{
     NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, decompose_balanced71_into,
     dot71, sample_chal71_28_9, sample_deg2_71, sample_uniform71,
 };
-use crate::tail::ProveError;
+use crate::jl::ProveError;
 use crate::sumcheck::{Deg3RoundMsg, OpeningTerms, ZeroCheck, prove_opening_sumcheck};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

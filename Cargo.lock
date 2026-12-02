@@ -297,7 +297,6 @@ name = "dsig-agg"
 version = "0.1.0"
 dependencies = [
  "dsig-binfield",
- "dsig-dark-coord",
  "dsig-field",
  "dsig-keccak-gkr",
  "dsig-piop",
@@ -391,6 +390,7 @@ version = "0.1.0"
 dependencies = [
  "dsig-field",
  "dsig-hypergraph",
+ "dsig-vulkan",
  "dsig-whir",
 ]
 
@@ -471,6 +471,7 @@ name = "dsig-whir"
 version = "0.1.0"
 dependencies = [
  "dsig-field",
+ "dsig-vulkan",
 ]
 
 [[package]]
@@ -478,7 +479,6 @@ name = "dsig-zkstripe"
 version = "0.1.0"
 dependencies = [
  "dsig-agg",
- "dsig-dark-coord",
  "dsig-field",
  "dsig-piop",
 ]

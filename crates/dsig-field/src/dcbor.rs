@@ -208,5 +208,18 @@ mod tests {
         ] {
             assert_eq!(decode(bad), None, "{bad:x?}");
         }
+
+        // Exhaustive 1..3-byte canonical roundtrip: every accepted short encoding re-encodes identically.
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                for c in [0u8, 1, 0x17, 0x18, 0x61, 0x80, 0xa1, 0xff] {
+                    for s in [&[a][..], &[a, b], &[a, b, c]] {
+                        if let Some(v) = decode(s) {
+                            assert_eq!(encode_to_vec(&v), s);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

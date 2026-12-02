@@ -57,12 +57,13 @@
 //! \[Binius64\] Irreducible. Binius64 blueprint, §7.2.
 
 use dsig_field::keccak::Digest;
+use dsig_field::par;
 
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
-use crate::merkle::{MerkleTree, hash_leaf_ext, root_from_opening};
+use crate::merkle::{MerkleTree, hash_leaf_ext, hash_leaves, root_from_opening};
 use crate::pcs::{BinPcsError, BinPcsParams, FINAL_VARS, PhiLut, powers_alpha, ring_tensor};
-use crate::poly::{eq_at_index, eq_table, fold};
+use crate::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold, xor_transform_ext};
 use crate::transcript::BinTranscript;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -144,6 +145,25 @@ impl AffineDomain {
         }
         acc
     }
+
+    /// Four 256-entry byte lookup tables for `twiddle(s, j)` (`j < 2^32`), with `sh[s]` folded
+    /// into `lut[0]` so `twiddle(s, j) = lut[0][b0] ^ lut[1][b1] ^ lut[2][b2] ^ lut[3][b3]`.
+    fn byte_luts(&self, s: usize) -> [[GF2_64; 256]; 4] {
+        let tw = &self.tw[s];
+        let mut lut = [[GF2_64::ZERO; 256]; 4];
+        for b in 0..4 {
+            for m in 1usize..256 {
+                let bit = m.trailing_zeros() as usize;
+                let idx = 8 * b + bit;
+                lut[b][m] = lut[b][m & (m - 1)] ^ if idx < tw.len() { tw[idx] } else { GF2_64::ZERO };
+            }
+        }
+        let sh = self.sh[s];
+        for slot in &mut lut[0] {
+            *slot ^= sh;
+        }
+        lut
+    }
 }
 
 fn bit_reverse(x: usize, bits: usize) -> usize {
@@ -151,49 +171,60 @@ fn bit_reverse(x: usize, bits: usize) -> usize {
 }
 
 /// Evaluate `2^m` novel-basis coefficients on `S^(first)` of dimension `d` (the step-`first`
-/// domain of `dom`), as `crate::pcs::additive_fft` does on linear subspaces.
+/// domain of `dom`), parallelized across worker threads with byte-LUT twiddles.
 fn affine_ntt(coeffs: &[BinExt], d: usize, dom: &AffineDomain, first: usize) -> Vec<BinExt> {
     let m = coeffs.len().trailing_zeros() as usize;
     assert!(d >= m);
     let n = 1usize << d;
-    let mut cur: Vec<BinExt> = (0..n).map(|k| coeffs[bit_reverse(k >> (d - m), m)]).collect();
+    let mut cur = vec![BinExt::ZERO; n];
+    par::for_each_chunk_mut(&mut cur, 1 << 12, |off, chunk| {
+        for (k, slot) in chunk.iter_mut().enumerate() {
+            *slot = coeffs[bit_reverse((off + k) >> (d - m), m)];
+        }
+    });
+    if m == 0 {
+        return cur;
+    }
     let mut next = vec![BinExt::ZERO; n];
     for s in (0..m).rev() {
-        let half = 1usize << (d - s - 1);
-        for (p, out) in next.chunks_exact_mut(2).enumerate() {
-            let (b, j) = (p / half, p % half);
-            let base = b * 2 * half;
-            let o = cur[base + half + j];
-            let lo = cur[base + j] ^ o.mul_gf64(dom.twiddle(first + s, j));
-            out[0] = lo;
-            out[1] = lo ^ o;
-        }
+        let half_bits = d - s - 1;
+        let half = 1usize << half_bits;
+        let half_mask = half - 1;
+        let lut = dom.byte_luts(first + s);
+        let src = &cur[..];
+        let next_pairs: &mut [[BinExt; 2]] = next.as_chunks_mut::<2>().0;
+        par::for_each_chunk_mut(next_pairs, 1 << 11, |p_start, pair_chunk| {
+            for (k, out) in pair_chunk.iter_mut().enumerate() {
+                let p = p_start + k;
+                let b = p >> half_bits;
+                let j = p & half_mask;
+                let base = (b << (half_bits + 1)) + j;
+                let o = src[base + half];
+                let jb = (j as u32).to_le_bytes();
+                let tw = lut[0][jb[0] as usize] ^ lut[1][jb[1] as usize] ^ lut[2][jb[2] as usize] ^ lut[3][jb[3] as usize];
+                let lo = src[base] ^ o.mul_gf64(tw);
+                out[0] = lo;
+                out[1] = lo ^ o;
+            }
+        });
         core::mem::swap(&mut cur, &mut next);
     }
     cur
 }
 
 fn fold_code(code: &[BinExt], step: usize, r: BinExt, dom: &AffineDomain) -> Vec<BinExt> {
-    (0..code.len() / 2)
-        .map(|j| {
-            let (lo, hi) = (code[2 * j], code[2 * j + 1]);
-            lo ^ ((BinExt::from_gf64(dom.twiddle(step, j)) ^ r) * (lo ^ hi))
-        })
-        .collect()
+    let lut = dom.byte_luts(step);
+    par::map_range(code.len() / 2, 1 << 11, |j| {
+        let (lo, hi) = (code[2 * j], code[2 * j + 1]);
+        let jb = (j as u32).to_le_bytes();
+        let tw = lut[0][jb[0] as usize] ^ lut[1][jb[1] as usize] ^ lut[2][jb[2] as usize] ^ lut[3][jb[3] as usize];
+        lo ^ ((BinExt::from_gf64(tw) ^ r) * (lo ^ hi))
+    })
 }
 
 /// Hypercube values <-> monomial coefficients (the transform is an involution over `GF(2)`).
 fn xor_transform(v: &mut [BinExt]) {
-    let mut half = 1;
-    while half < v.len() {
-        for blk in v.chunks_exact_mut(2 * half) {
-            let (lo, hi) = blk.split_at_mut(half);
-            for (a, b) in lo.iter().zip(hi.iter_mut()) {
-                *b ^= *a;
-            }
-        }
-        half <<= 1;
-    }
+    xor_transform_ext(v);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -244,7 +275,9 @@ pub fn commit(params: &ZkPcsParams, message: &[BinExt], mut sample: impl FnMut()
     let (f1, f2) = (affine_ntt(&p1, params.d0(), &dom, 0), affine_ntt(&p2, params.d0(), &dom, 0));
     let w = 1usize << params.fold_schedule[0];
     let salts: Vec<BinExt> = (0..f1.len() / w).map(|_| sample()).collect();
-    let tree = MerkleTree::new((0..salts.len()).map(|j| leaf_digest(&f1[j * w..(j + 1) * w], &f2[j * w..(j + 1) * w], salts[j])).collect());
+    let tree = MerkleTree::new(hash_leaves(salts.len(), |j| {
+        leaf_digest(&f1[j * w..(j + 1) * w], &f2[j * w..(j + 1) * w], salts[j])
+    }));
     let commitment = ZkCommitment { root: tree.root() };
     (commitment.clone(), ZkProverState { params: params.clone(), commitment, p1, p2, f1, f2, salts, tree })
 }
@@ -301,6 +334,11 @@ pub enum Weight<'a> {
     /// multiple of `2^k`): `T(at + y) = phi_alpha(eq(z_hi, y))` for `y < 2^k`, where
     /// `phi_alpha(sum_k c_k gamma_k) = sum_k c_k alpha^k`; `0` outside the region.
     Ring { at: usize, z_hi: Vec<BinExt>, alpha: BinExt },
+    /// Multilinear equality weight on the `2^k`-symbol aligned region at `at` (`k = z.len()`,
+    /// `at` a multiple of `2^k`): `T(at + y) = eq(z, y)` for `y < 2^k`; `0` outside the region.
+    /// Streamed on the fly by the prover (`<= 80 KiB` auxiliary RAM) and folded in `O(k)` by the
+    /// verifier without allocating a `2^k` `eq_table`.
+    Eq { at: usize, z: Vec<BinExt> },
 }
 
 /// A linear query `<M, T> = value` with a structured weight.
@@ -324,6 +362,10 @@ impl Weight<'_> {
                 let k = z_hi.len();
                 k <= l && at % (1 << k) == 0 && at.checked_add(1 << k).is_some_and(|end| end <= 1 << l)
             }
+            Weight::Eq { at, z } => {
+                let k = z.len();
+                k <= l && at % (1 << k) == 0 && at.checked_add(1 << k).is_some_and(|end| end <= 1 << l)
+            }
         }
     }
 
@@ -337,18 +379,20 @@ impl Weight<'_> {
                 w
             }
             Weight::Ring { at, z_hi, alpha } => {
-                let phi = PhiLut::new(&powers_alpha(*alpha));
                 let mut w = vec![BinExt::ZERO; 1 << l];
-                for (slot, e) in w[*at..*at + (1 << z_hi.len())].iter_mut().zip(eq_table(z_hi)) {
-                    *slot = phi.apply(e);
-                }
+                accumulate_ring_weight(&mut w[*at..*at + (1 << z_hi.len())], z_hi, *alpha, BinExt::ONE);
+                w
+            }
+            Weight::Eq { at, z } => {
+                let mut w = vec![BinExt::ZERO; 1 << l];
+                StreamingEq::new(z).accumulate_scaled(&mut w[*at..*at + (1 << z.len())], BinExt::ONE);
                 w
             }
         }
     }
 
     /// Dense and sparse weights are bound by their nonzero entries `(index, value)` (the same bytes
-    /// for the same table); a ring weight by `(at, z_hi, alpha)`, which determine it.
+    /// for the same table); ring and eq weights by their compact descriptions, which determine them.
     fn bind(&self, t: &mut BinTranscript) {
         let mut bytes = Vec::new();
         let mut entry = |i: usize, x: BinExt| {
@@ -363,6 +407,13 @@ impl Weight<'_> {
                 bytes.extend_from_slice(&(z_hi.len() as u64).to_le_bytes());
                 z_hi.iter().chain([alpha]).for_each(|x| bytes.extend_from_slice(&x.to_bytes()));
                 t.absorb(b"zkpcs/weight-ring", &bytes);
+                return;
+            }
+            Weight::Eq { at, z } => {
+                bytes.extend_from_slice(&(*at as u64).to_le_bytes());
+                bytes.extend_from_slice(&(z.len() as u64).to_le_bytes());
+                z.iter().for_each(|x| bytes.extend_from_slice(&x.to_bytes()));
+                t.absorb(b"zkpcs/weight-eq", &bytes);
                 return;
             }
         }
@@ -410,8 +461,49 @@ impl Weight<'_> {
                 }
                 out
             }
+            Weight::Eq { at, z } => {
+                let (k, sel) = (z.len(), at >> z.len());
+                let mut out = vec![BinExt::ZERO; 1 << (l - m)];
+                if k <= m {
+                    let eq_val = eq_eval(&r[..k], z);
+                    let low = m - k;
+                    out[sel >> low] = eq_val * eq_at_index(&r[k..], sel & ((1 << low) - 1));
+                } else {
+                    let prefix = eq_eval(r, &z[..m]);
+                    let free = k - m;
+                    let tail = eq_table(&z[m..]);
+                    for (b, &e) in tail.iter().enumerate() {
+                        out[b | (sel << free)] = prefix * e;
+                    }
+                }
+                out
+            }
         }
     }
+}
+
+/// Stream `dst[y] ^= scale * phi_alpha(eq(z_hi, y))` in parallel using `<= 80 KiB` of factored
+/// `eq` storage (never allocating a full `2^z_hi.len()` `eq_table`).
+fn accumulate_ring_weight(dst: &mut [BinExt], z_hi: &[BinExt], alpha: BinExt, scale: BinExt) {
+    if scale == BinExt::ZERO {
+        return;
+    }
+    let phi = PhiLut::new(&powers_alpha(alpha));
+    let stream = StreamingEq::new(z_hi);
+    let lo_len = stream.lo_len();
+    let lo_vars = stream.lo_vars();
+    let lo_tab = stream.lo_table();
+    par::for_each_aligned_chunk_mut(dst, lo_len, 4, |start, chunk| {
+        for (sub_idx, sub) in chunk.chunks_exact_mut(lo_len).enumerate() {
+            let blk_scale = stream.block_scale((start >> lo_vars) + sub_idx);
+            if blk_scale == BinExt::ZERO {
+                continue;
+            }
+            for (a, &e_lo) in sub.iter_mut().zip(lo_tab) {
+                *a ^= scale * phi.apply(blk_scale * e_lo);
+            }
+        }
+    });
 }
 
 fn bind_statement(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[Query], t: &mut BinTranscript) -> Result<(), BinPcsError> {
@@ -429,22 +521,22 @@ fn bind_statement(params: &ZkPcsParams, commitment: &ZkCommitment, queries: &[Qu
     Ok(())
 }
 
-/// `T = sum_j beta^j T_j` (every entry), `s = sum_j beta^j s_j`.
+/// `T = sum_j beta^j T_j` (every entry), `s = sum_j beta^j s_j`, streaming structured weights in
+/// parallel into a single `2^l` buffer with `<= 80 KiB` auxiliary storage per claim.
 fn batch(queries: &[Query], beta: BinExt, l: usize) -> (Vec<BinExt>, BinExt) {
     let mut weight = vec![BinExt::ZERO; 1 << l];
     let (mut s, mut pow) = (BinExt::ZERO, BinExt::ONE);
     for (w, v) in queries {
         match w {
-            Weight::Dense(w) => dsig_field::par::for_each_chunk_mut(&mut weight, 4096, |start, chunk| {
+            Weight::Dense(w) => par::for_each_chunk_mut(&mut weight, 4096, |start, chunk| {
                 chunk.iter_mut().zip(&w[start..]).for_each(|(a, &b)| *a ^= pow * b);
             }),
             Weight::Sparse(terms) => terms.iter().for_each(|&(i, c)| weight[i] ^= pow * c),
             Weight::Ring { at, z_hi, alpha } => {
-                let phi = PhiLut::new(&powers_alpha(*alpha));
-                let eq = eq_table(z_hi);
-                dsig_field::par::for_each_chunk_mut(&mut weight[*at..*at + eq.len()], 4096, |start, chunk| {
-                    chunk.iter_mut().zip(&eq[start..]).for_each(|(a, &b)| *a ^= pow * phi.apply(b));
-                });
+                accumulate_ring_weight(&mut weight[*at..*at + (1 << z_hi.len())], z_hi, *alpha, pow);
+            }
+            Weight::Eq { at, z } => {
+                StreamingEq::new(z).accumulate_scaled(&mut weight[*at..*at + (1 << z.len())], pow);
             }
         }
         s ^= pow * *v;
@@ -477,22 +569,37 @@ pub fn open(state: ZkProverState, queries: &[LinearQuery], t: &mut BinTranscript
 
 /// [`open`] for structured weights.
 pub fn open_structured(state: ZkProverState, queries: &[Query], t: &mut BinTranscript) -> Result<ZkPcsProof, BinPcsError> {
-    let params = &state.params;
+    let ZkProverState { params, commitment, p1, mut p2, f1, f2, salts, tree } = state;
     let (l, v) = (params.vars, params.v());
-    bind_statement(params, &state.commitment, queries, t)?;
+    bind_statement(&params, &commitment, queries, t)?;
     let beta = t.challenge_ext();
-    let (weight, _) = batch(queries, beta, l);
-    let mut p2_low = state.p2[..1 << l].to_vec();
+    let (mut w_hyp, _) = batch(queries, beta, l);
+    let mut p2_low = p2[..1 << l].to_vec();
     xor_transform(&mut p2_low);
-    let mask_claim = weight.iter().zip(&p2_low).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * y));
+    let mask_claim = par::fold_range(
+        w_hyp.len(),
+        1 << 12,
+        || BinExt::ZERO,
+        |acc, i| acc ^ (w_hyp[i] * p2_low[i]),
+        |a, b| a ^ b,
+    );
+    drop(p2_low);
     t.absorb_ext(b"zkpcs/mask-claim", &[mask_claim]);
     let alpha = t.challenge_ext();
 
-    let mut g_hyp: Vec<BinExt> = state.p1.iter().zip(&state.p2).map(|(&a, &b)| (alpha * a) ^ b).collect();
+    // Reuse `p2` in place for `g_hyp = xor_transform(alpha * p1 + p2)` and release `p1` immediately.
+    par::for_each_chunk_mut(&mut p2, 1 << 12, |start, chunk| {
+        for (slot, &a) in chunk.iter_mut().zip(&p1[start..]) {
+            *slot ^= alpha * a;
+        }
+    });
+    drop(p1);
+    let mut g_hyp = p2;
     xor_transform(&mut g_hyp);
-    let mut w_hyp = weight;
-    w_hyp.resize(1 << v, BinExt::ZERO);
-    let mut code: Vec<BinExt> = state.f1.iter().zip(&state.f2).map(|(&a, &b)| (alpha * a) ^ b).collect();
+    // `T'(x, x_l) = T(x) (1 + x_l)` is identically zero on the top half (`x_l = 1`) for every
+    // folding round `step < l` (and `total = v - FINAL_VARS = l + 1 - 6 < l`), so `w_hyp` stays
+    // at half length `1 << (l - step)` throughout BaseFold.
+    let mut code: Vec<BinExt> = par::map_range(f1.len(), 1 << 12, |i| (alpha * f1[i]) ^ f2[i]);
     let dom = AffineDomain::new(params.d0(), v);
 
     let mut fold_sumcheck = Vec::with_capacity(v - FINAL_VARS);
@@ -501,44 +608,55 @@ pub fn open_structured(state: ZkProverState, queries: &[Query], t: &mut BinTrans
     let mut step = 0usize;
     for (stage, &k_fold) in params.fold_schedule.iter().enumerate() {
         for _ in 0..k_fold {
-            let msg = dsig_field::sumcheck::quadratic_message(&g_hyp, &w_hyp);
+            let msg = if w_hyp.len() < g_hyp.len() {
+                // Top half of `T'` is zero: only the first `w_hyp.len()` entries contribute.
+                dsig_field::sumcheck::quadratic_message(&g_hyp[..w_hyp.len()], &w_hyp)
+            } else {
+                dsig_field::sumcheck::quadratic_message(&g_hyp, &w_hyp)
+            };
             t.absorb_ext(b"zkpcs/fold-sc", &msg);
             let r = t.challenge_ext();
             fold_sumcheck.push(msg);
             g_hyp = fold(&g_hyp, r);
-            w_hyp = fold(&w_hyp, r);
+            if w_hyp.len() > 1 {
+                w_hyp = fold(&w_hyp, r);
+            } else {
+                // `step == l` boundary (only reachable if `FINAL_VARS == 0`): `w_hyp = [w0, 0]`.
+                w_hyp[0] *= BinExt::ONE ^ r;
+            }
             code = fold_code(&code, step, r, &dom);
             step += 1;
         }
         if stage + 1 < params.fold_schedule.len() {
             let w = 1usize << params.fold_schedule[stage + 1];
-            let tree = MerkleTree::new((0..code.len() / w).map(|j| hash_leaf_ext(&code[j * w..(j + 1) * w])).collect());
-            t.absorb_digest(b"zkpcs/inner-root", &tree.root());
-            inner_roots.push(tree.root());
-            inner_codes.push((code.clone(), tree, params.fold_schedule[stage + 1]));
+            let tree_inner = MerkleTree::new(hash_leaves(code.len() / w, |j| hash_leaf_ext(&code[j * w..(j + 1) * w])));
+            t.absorb_digest(b"zkpcs/inner-root", &tree_inner.root());
+            inner_roots.push(tree_inner.root());
+            inner_codes.push((code.clone(), tree_inner, params.fold_schedule[stage + 1]));
         }
     }
+    drop(w_hyp);
     let mut final_coeffs = g_hyp;
     xor_transform(&mut final_coeffs);
     t.absorb_ext(b"zkpcs/final", &final_coeffs);
 
-    let queries_idx = sample_queries(params, t);
+    let queries_idx = sample_queries(&params, t);
     let w0 = 1usize << params.fold_schedule[0];
-    let mut stage0 = ZkStage0Opening { fibers1: Vec::new(), fibers2: Vec::new(), salts: Vec::new(), siblings: state.tree.open(&queries_idx) };
+    let mut stage0 = ZkStage0Opening { fibers1: Vec::new(), fibers2: Vec::new(), salts: Vec::new(), siblings: tree.open(&queries_idx) };
     for &q in &queries_idx {
-        stage0.fibers1.extend_from_slice(&state.f1[q * w0..(q + 1) * w0]);
-        stage0.fibers2.extend_from_slice(&state.f2[q * w0..(q + 1) * w0]);
-        stage0.salts.push(state.salts[q]);
+        stage0.fibers1.extend_from_slice(&f1[q * w0..(q + 1) * w0]);
+        stage0.fibers2.extend_from_slice(&f2[q * w0..(q + 1) * w0]);
+        stage0.salts.push(salts[q]);
     }
     let mut inner = Vec::with_capacity(inner_codes.len());
     let mut cur_q = queries_idx;
-    for (codew, tree, k) in &inner_codes {
+    for (codew, tree_inner, k) in &inner_codes {
         let mut next: Vec<usize> = cur_q.iter().map(|&q| q >> k).collect();
         next.dedup();
         let w = 1usize << k;
         let mut fibers = Vec::with_capacity(next.len() * w);
         next.iter().for_each(|&q| fibers.extend_from_slice(&codew[q * w..(q + 1) * w]));
-        inner.push(ZkInnerOpening { fibers, siblings: tree.open(&next) });
+        inner.push(ZkInnerOpening { fibers, siblings: tree_inner.open(&next) });
         cur_q = next;
     }
     Ok(ZkPcsProof { mask_claim, fold_sumcheck, inner_roots, final_coeffs, stage0, inner })
@@ -947,16 +1065,19 @@ mod tests {
         }
     }
 
-    /// Structured test weights on `L` variables: a sparse one, a ring weight whose region is
-    /// folded completely (`k = 3 <= L - 5`) and one with region variables on the hypercube
-    /// (`k = L - 1`).
+    /// Structured test weights on `L` variables: a sparse one, ring weights (completely folded
+    /// and partially free), and streaming `Weight::Eq` weights (small and full-width).
     fn structured(s: &mut impl FnMut() -> BinExt) -> Vec<Weight<'static>> {
         let small: Vec<BinExt> = (0..3).map(|_| s()).collect();
         let big: Vec<BinExt> = (0..L - 1).map(|_| s()).collect();
+        let eq_small: Vec<BinExt> = (0..4).map(|_| s()).collect();
+        let eq_full: Vec<BinExt> = (0..L).map(|_| s()).collect();
         vec![
             Weight::sparse([(5, s()), (900, s()), (5, s()), (4095, s())]),
             Weight::Ring { at: 37 << 3, z_hi: small, alpha: s() },
             Weight::Ring { at: 1 << (L - 1), z_hi: big, alpha: s() },
+            Weight::Eq { at: 11 << 4, z: eq_small },
+            Weight::Eq { at: 0, z: eq_full },
         ]
     }
 

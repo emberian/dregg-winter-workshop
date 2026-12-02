@@ -48,9 +48,11 @@ honest proofs that Rust accepts and Lean rejects for their shape.
 
 ## L2: what is mechanized and what is computed
 
-- Kernel-checked in Lean: algebraic PIOP soundness over ideal oracles and straight-line
-  Fiat–Shamir extraction in the classical random-oracle model
-  (`Dsig.Crypto.StraightLineExtractor`, `straightLine_fs_soundness_ratProb`).
+- Kernel-checked in Lean: algebraic PIOP soundness over ideal oracles
+  (`Dsig.Piop.{PiopSound,PiopZkSoundMain}`), honest-verifier zero-knowledge simulators in the
+  interactive ideal-commitment model (`Dsig.Crypto.{ZkBaseFold,ZkBitPcs,ZkSpine}`), and concrete
+  rational-arithmetic security certificates (`Dsig.ConcreteSecurity.{Whir,WhirShipped}`).
+  Fiat–Shamir random-oracle extraction is not mechanized here.
 - Computed, not mechanized: the post-quantum QROM round-by-round bounds (`[CDHZ25]` Thms 6.10,
   8.3, 11.3 at query budget `t = 2^64`, 400-bit TurboSHAKE256 Merkle digests, and 16-bit
   proof-of-work query grinding on shipped plans) are evaluated by `dsig-whir::schedule` and

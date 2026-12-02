@@ -39,12 +39,13 @@
 //!
 //! The salted Merkle layer and Fiat–Shamir are not modelled.
 
-use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
+use dsig_binfield::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::zk_bitpcs::{self, LANE_VARS, ZkBitCommitment, ZkBitParams, ZkBitProof, ZkBitState};
-use dsig_binfield::zk_masks::{MaskBank, MaskLayout, dense_queries, sumcheck_queries};
-use dsig_binfield::zk_pcs::{self, ZkCommitment, ZkPcsParams, ZkPcsProof, ZkProverState};
+use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, sumcheck_queries};
+use dsig_binfield::zk_pcs::{self, Query, Weight, ZkCommitment, ZkPcsParams, ZkPcsProof, ZkProverState};
 use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
-use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
+use dsig_field::keccak::DIGEST_BYTES;
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
@@ -359,15 +360,37 @@ fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSpineE
 }
 
 /// The masked batching sumcheck's witness: `m · W` over the table. Round 0 reads packed bit words
-/// directly without allocating a `2^n`-element `Vec<BinExt>` for `m`.
+/// directly and streams `W` from factored `StreamingEq` blocks (`<= 80 KiB` per claim), so neither
+/// `m` nor `W` ever allocates a `2^n`-element `Vec<BinExt>`.
 enum BatchM<'a> {
     Bits(&'a [u64]),
     Folded(Vec<BinExt>),
 }
 
+enum BatchW {
+    /// Round 0 streaming form: `(eta^i, z_{i,0}, StreamingEq(z_i[1..]))` per claim, `half = 2^(n-1)`.
+    Streaming { half: usize, streams: Vec<(BinExt, BinExt, StreamingEq)> },
+    Folded(Vec<BinExt>),
+}
+
 struct BatchOracle<'a> {
     m: BatchM<'a>,
-    w: Vec<BinExt>,
+    w: BatchW,
+}
+
+impl<'a> BatchOracle<'a> {
+    fn new(words: &'a [u64], claims: &[ZkClaim], eta: BinExt) -> Self {
+        let n = claims[0].point.len();
+        assert!(n >= 1);
+        let half = 1usize << (n - 1);
+        let mut pow = BinExt::ONE;
+        let mut streams = Vec::with_capacity(claims.len());
+        for c in claims {
+            streams.push((pow, c.point[0], StreamingEq::new(&c.point[1..])));
+            pow *= eta;
+        }
+        Self { m: BatchM::Bits(words), w: BatchW::Streaming { half, streams } }
+    }
 }
 
 impl RoundOracle for BatchOracle<'_> {
@@ -375,41 +398,64 @@ impl RoundOracle for BatchOracle<'_> {
         assert_eq!(degree, 2);
         let x2 = <BinExt as dsig_field::Field>::domain_node(2);
         let one_plus_x2 = BinExt::ONE ^ x2;
-        let half = self.w.len() / 2;
-        let (e0, e1, e2) = match &self.m {
-            BatchM::Bits(words) => par::fold_range(
-                half,
+        let (e0, e1, e2) = match (&self.m, &self.w) {
+            (BatchM::Bits(words), BatchW::Streaming { half, streams }) => {
+                let lo_len = streams[0].2.lo_len();
+                let n_blocks = *half / lo_len;
+                par::fold_range(
+                    n_blocks,
+                    1,
+                    || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
+                    |(mut a0, mut a1, mut a2), blk| {
+                        let mut w0 = [BinExt::ZERO; 1024];
+                        let mut w1 = [BinExt::ZERO; 1024];
+                        for (pow, z0, stream) in streams {
+                            let s = *pow * stream.block_scale(blk);
+                            if s == BinExt::ZERO {
+                                continue;
+                            }
+                            let s0 = s * (BinExt::ONE ^ *z0);
+                            let s1 = s * *z0;
+                            let lo_tab = stream.lo_table();
+                            for k in 0..lo_len {
+                                let e = lo_tab[k];
+                                w0[k] ^= s0 * e;
+                                w1[k] ^= s1 * e;
+                            }
+                        }
+                        let base = blk * lo_len;
+                        for k in 0..lo_len {
+                            let j = base + k;
+                            let b0 = (words[j / 32] >> (2 * (j % 32))) & 1 == 1;
+                            let b1 = (words[j / 32] >> (2 * (j % 32) + 1)) & 1 == 1;
+                            let (wv0, wv1) = (w0[k], w1[k]);
+                            if b0 {
+                                a0 += wv0;
+                            }
+                            if b1 {
+                                a1 += wv1;
+                            }
+                            let m2 = match (b0, b1) {
+                                (false, false) => BinExt::ZERO,
+                                (true, false) => one_plus_x2,
+                                (false, true) => x2,
+                                (true, true) => BinExt::ONE,
+                            };
+                            if m2 != BinExt::ZERO {
+                                a2 += m2 * (wv0 + x2 * (wv1 + wv0));
+                            }
+                        }
+                        (a0, a1, a2)
+                    },
+                    |(x0, x1, x2), (y0, y1, y2)| (x0 + y0, x1 + y1, x2 + y2),
+                )
+            }
+            (BatchM::Folded(m), BatchW::Folded(w)) => par::fold_range(
+                w.len() / 2,
                 1 << 12,
                 || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
                 |(mut a0, mut a1, mut a2), j| {
-                    let b0 = (words[j / 32] >> (2 * (j % 32))) & 1 == 1;
-                    let b1 = (words[j / 32] >> (2 * (j % 32) + 1)) & 1 == 1;
-                    let (w0, w1) = (self.w[2 * j], self.w[2 * j + 1]);
-                    if b0 {
-                        a0 += w0;
-                    }
-                    if b1 {
-                        a1 += w1;
-                    }
-                    let m2 = match (b0, b1) {
-                        (false, false) => BinExt::ZERO,
-                        (true, false) => one_plus_x2,
-                        (false, true) => x2,
-                        (true, true) => BinExt::ONE,
-                    };
-                    if m2 != BinExt::ZERO {
-                        a2 += m2 * (w0 + x2 * (w1 + w0));
-                    }
-                    (a0, a1, a2)
-                },
-                |(x0, x1, x2), (y0, y1, y2)| (x0 + y0, x1 + y1, x2 + y2),
-            ),
-            BatchM::Folded(m) => par::fold_range(
-                half,
-                1 << 12,
-                || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
-                |(mut a0, mut a1, mut a2), j| {
-                    let (m0, m1, w0, w1) = (m[2 * j], m[2 * j + 1], self.w[2 * j], self.w[2 * j + 1]);
+                    let (m0, m1, w0, w1) = (m[2 * j], m[2 * j + 1], w[2 * j], w[2 * j + 1]);
                     a0 += m0 * w0;
                     a1 += m1 * w1;
                     a2 += (m0 + x2 * (m1 + m0)) * (w0 + x2 * (w1 + w0));
@@ -417,12 +463,16 @@ impl RoundOracle for BatchOracle<'_> {
                 },
                 |(x0, x1, x2), (y0, y1, y2)| (x0 + y0, x1 + y1, x2 + y2),
             ),
+            _ => unreachable!("m and w transition from round 0 to folded in lockstep"),
         };
         vec![e0, e1, e2]
     }
 
     fn bind(&mut self, r: BinExt) {
-        let half = self.w.len() / 2;
+        let half = match &self.w {
+            BatchW::Streaming { half, .. } => *half,
+            BatchW::Folded(w) => w.len() / 2,
+        };
         match &mut self.m {
             BatchM::Bits(words) => {
                 let one_plus_r = BinExt::ONE ^ r;
@@ -442,7 +492,20 @@ impl RoundOracle for BatchOracle<'_> {
                 *m = fold(m, r);
             }
         }
-        self.w = fold(&self.w, r);
+        match &mut self.w {
+            BatchW::Streaming { half, streams } => {
+                let mut next = vec![BinExt::ZERO; *half];
+                for (pow, z0, stream) in streams.iter() {
+                    // In characteristic 2, `eq(z0, r) = 1 ^ z0 ^ r`.
+                    let scale = *pow * (BinExt::ONE ^ *z0 ^ r);
+                    stream.accumulate_scaled(&mut next, scale);
+                }
+                self.w = BatchW::Folded(next);
+            }
+            BatchW::Folded(w) => {
+                *w = fold(w, r);
+            }
+        }
     }
 }
 
@@ -450,16 +513,17 @@ fn batch_value(claims: &[ZkClaim], eta: BinExt) -> BinExt {
     claims.iter().rev().fold(BinExt::ZERO, |acc, claim| acc * eta + claim.value)
 }
 
-fn prover_batch_weights(claims: &[ZkClaim], eta: BinExt) -> Vec<BinExt> {
-    let mut w = vec![BinExt::ZERO; 1 << claims[0].point.len()];
-    let mut pow = BinExt::ONE;
-    for c in claims {
-        for (x, e) in eq_table(&c.point).into_iter().enumerate() {
-            w[x] += pow * e;
-        }
-        pow *= eta;
-    }
-    w
+fn sparse_mask_queries(queries: &[SparseQuery], bank_vars: usize) -> Option<Vec<Query<'static>>> {
+    let limit = 1usize << bank_vars;
+    queries
+        .iter()
+        .map(|q| {
+            if q.terms.iter().any(|&(slot, _)| slot >= limit) {
+                return None;
+            }
+            Some((Weight::sparse(q.terms.iter().copied()), q.value))
+        })
+        .collect()
 }
 
 /// The proof's opening part.
@@ -474,8 +538,65 @@ pub struct ZkOpening {
 }
 
 impl ZkOpening {
+    const WIRE_TAG: &'static [u8; 4] = b"ZKO1";
+
     pub fn byte_len(&self) -> usize {
-        100 + self.batch.byte_len() + 40 + self.bit.byte_len() + self.mask_opening.byte_len()
+        Self::WIRE_TAG.len()
+            + 2 * DIGEST_BYTES
+            + BIN_EXT_BYTES
+            + 8
+            + self.batch.byte_len()
+            + 8
+            + self.bit.byte_len()
+            + 8
+            + self.mask_opening.byte_len()
+    }
+
+    /// Canonical bounded little-endian encoding of a zero-knowledge spine opening.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let batch_bytes = self.batch.to_bytes();
+        let bit_bytes = self.bit.to_bytes();
+        let mask_bytes = self.mask_opening.to_bytes();
+        let mut out = Vec::with_capacity(
+            Self::WIRE_TAG.len()
+                + 2 * DIGEST_BYTES
+                + BIN_EXT_BYTES
+                + 24
+                + batch_bytes.len()
+                + bit_bytes.len()
+                + mask_bytes.len(),
+        );
+        out.extend_from_slice(Self::WIRE_TAG);
+        out.extend_from_slice(&self.table.0.root);
+        out.extend_from_slice(&self.masks.root);
+        out.extend_from_slice(&self.mu.to_bytes());
+        for sub in [&batch_bytes, &bit_bytes, &mask_bytes] {
+            out.extend_from_slice(&(sub.len() as u64).to_le_bytes());
+            out.extend_from_slice(sub);
+        }
+        out
+    }
+
+    /// Decode one complete zero-knowledge spine opening, checking every length prefix against
+    /// remaining wire bytes before decoding or allocating.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        fn take<'a>(inp: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, tail) = inp.split_at_checked(n)?;
+            *inp = tail;
+            Some(head)
+        }
+        fn take_sub<'a>(inp: &mut &'a [u8]) -> Option<&'a [u8]> {
+            let len = usize::try_from(u64::from_le_bytes(take(inp, 8)?.try_into().ok()?)).ok()?;
+            take(inp, len)
+        }
+        let mut input = bytes.strip_prefix(Self::WIRE_TAG.as_slice())?;
+        let table = ZkBitCommitment(ZkCommitment { root: take(&mut input, DIGEST_BYTES)?.try_into().ok()? });
+        let masks = ZkCommitment { root: take(&mut input, DIGEST_BYTES)?.try_into().ok()? };
+        let mu = BinExt::from_bytes(take(&mut input, BIN_EXT_BYTES)?.try_into().ok()?);
+        let batch = ZkSumcheckProof::from_bytes(take_sub(&mut input)?)?;
+        let bit = ZkBitProof::from_bytes(take_sub(&mut input)?)?;
+        let mask_opening = ZkPcsProof::from_bytes(take_sub(&mut input)?)?;
+        input.is_empty().then_some(Self { table, masks, batch, mu, bit, mask_opening })
     }
 }
 
@@ -596,8 +717,7 @@ impl ZkSpineProver {
         let n = self.layout.bit_vars() + 1;
         let eta = t.challenge_ext();
         let h = batch_value(&self.claims, eta);
-        let w = prover_batch_weights(&self.claims, eta);
-        let mut oracle = BatchOracle { m: BatchM::Bits(&self.words), w };
+        let mut oracle = BatchOracle::new(&self.words, &self.claims, eta);
         let (batch, rho) = zk_sumcheck::prove(h, &mut oracle, &vec![2; n], &self.batch_mask.0, LABEL_BATCH, t);
         let BatchM::Folded(m_final) = oracle.m else {
             unreachable!("batch sumcheck runs at least one round");
@@ -617,10 +737,10 @@ impl ZkSpineProver {
         }
         let batch_q = MaskQueries { point: rho.clone(), evals: batch.mask_evals.clone() };
         sparse.extend(sumcheck_queries(&self.batch_mask.1, &batch_q));
-        let dense = dense_queries(&sparse, self.bank_vars).ok_or(ZkSpineError::Masks)?;
+        let structured = sparse_mask_queries(&sparse, self.bank_vars).ok_or(ZkSpineError::Masks)?;
         debug_assert!(sparse.iter().all(|q| self.bank.evaluate(q) == q.value));
         let masks = self.bank_commitment.clone();
-        let mask_opening = zk_pcs::open(self.bank_state, &dense, t).map_err(ZkSpineError::Pcs)?;
+        let mask_opening = zk_pcs::open_structured(self.bank_state, &structured, t).map_err(ZkSpineError::Pcs)?;
         Ok(ZkOpening { table, masks, batch, mu, bit, mask_opening })
     }
 }
@@ -735,9 +855,15 @@ impl ZkSpineVerifier {
             sparse.extend(sumcheck_queries(layout, q));
         }
         sparse.extend(sumcheck_queries(&self.batch_layout, &batch_q));
-        let dense = dense_queries(&sparse, self.bank_vars).ok_or(ZkSpineError::Masks)?;
-        zk_pcs::verify(&ZkPcsParams::qrom_128(self.bank_vars).map_err(ZkSpineError::Pcs)?, &opening.masks, &dense, &opening.mask_opening, t)
-            .map_err(ZkSpineError::Pcs)
+        let structured = sparse_mask_queries(&sparse, self.bank_vars).ok_or(ZkSpineError::Masks)?;
+        zk_pcs::verify_structured(
+            &ZkPcsParams::qrom_128(self.bank_vars).map_err(ZkSpineError::Pcs)?,
+            &opening.masks,
+            &structured,
+            &opening.mask_opening,
+            t,
+        )
+        .map_err(ZkSpineError::Pcs)
     }
 }
 
@@ -871,5 +997,69 @@ mod tests {
         let mut rng = XofRng::from_seed([11; 32]);
         let full_rank: Vec<BinExt> = (0..9).map(|_| ext(&mut rng)).collect();
         assert!(group_blinding_holds(&[full_rank]));
+    }
+
+    #[test]
+    fn zk_opening_wire_roundtrip_and_oom_rejection() {
+        let opening = ZkOpening {
+            table: ZkBitCommitment(ZkCommitment { root: [1u8; DIGEST_BYTES] }),
+            masks: ZkCommitment { root: [2u8; DIGEST_BYTES] },
+            batch: ZkSumcheckProof {
+                mask_sum: BinExt::ONE,
+                rounds: vec![vec![BinExt::basis(1), BinExt::basis(2)]],
+                mask_evals: vec![BinExt::basis(3)],
+            },
+            mu: BinExt::basis(4),
+            bit: ZkBitProof {
+                lanes: [BinExt::basis(5); 64],
+                pcs: ZkPcsProof {
+                    mask_claim: BinExt::basis(6),
+                    fold_sumcheck: vec![[BinExt::basis(7), BinExt::basis(8)]],
+                    inner_roots: vec![[3u8; DIGEST_BYTES]],
+                    final_coeffs: vec![BinExt::basis(9); 4],
+                    stage0: zk_pcs::ZkStage0Opening {
+                        fibers1: vec![BinExt::ONE],
+                        fibers2: vec![BinExt::ZERO],
+                        salts: vec![BinExt::basis(10)],
+                        siblings: vec![[4u8; DIGEST_BYTES]],
+                    },
+                    inner: vec![zk_pcs::ZkInnerOpening {
+                        fibers: vec![BinExt::basis(11)],
+                        siblings: vec![[5u8; DIGEST_BYTES]],
+                    }],
+                },
+            },
+            mask_opening: ZkPcsProof {
+                mask_claim: BinExt::basis(12),
+                fold_sumcheck: vec![[BinExt::basis(13), BinExt::basis(14)]],
+                inner_roots: vec![],
+                final_coeffs: vec![BinExt::basis(15); 2],
+                stage0: zk_pcs::ZkStage0Opening {
+                    fibers1: vec![BinExt::ONE],
+                    fibers2: vec![BinExt::ONE],
+                    salts: vec![BinExt::basis(16)],
+                    siblings: vec![],
+                },
+                inner: vec![],
+            },
+        };
+        let bytes = opening.to_bytes();
+        assert_eq!(bytes.len(), opening.byte_len());
+        assert_eq!(ZkOpening::from_bytes(&bytes), Some(opening));
+        assert_eq!(ZkOpening::from_bytes(&bytes[..bytes.len() - 1]), None);
+        let mut with_tail = bytes.clone();
+        with_tail.push(0);
+        assert_eq!(ZkOpening::from_bytes(&with_tail), None);
+        let mut bad_tag = bytes;
+        bad_tag[0] ^= 1;
+        assert_eq!(ZkOpening::from_bytes(&bad_tag), None);
+
+        // OOM length header in sub-proof length prefix rejected before allocation.
+        for huge in [u64::MAX, 1u64 << 50, 1_000_000] {
+            let mut bad = b"ZKO1".to_vec();
+            bad.extend_from_slice(&[0u8; 2 * DIGEST_BYTES + BIN_EXT_BYTES]);
+            bad.extend_from_slice(&huge.to_le_bytes());
+            assert_eq!(ZkOpening::from_bytes(&bad), None);
+        }
     }
 }

@@ -21,7 +21,7 @@ use crate::commit::AkitaCommitment;
 use crate::outer_lab::ExtraTrace;
 use crate::params::{AkitaParams, ColumnKind, DECOMP_BITS, LEAF_SCALARS_PER_RING};
 use crate::ring71::{DEG71, NTT71_LEN, Ring71Acc, Ring71Coeff, Ring71Ntt, add_mul_deg2_acc, mul_deg2_71};
-use crate::tail::JL_COPIES;
+use crate::jl::JL_COPIES;
 
 /// Optional linear-form claim on the committed blinded bridge mask `m`:
 /// proves `sum_{idx < mask_counts} eta_powers[idx] * m[idx] == mask_eval` in `Ext5`

@@ -17,6 +17,8 @@
 #![deny(warnings)]
 
 pub mod domain;
+#[cfg(feature = "vulkan")]
+pub mod gpu;
 pub mod merkle;
 pub mod pair;
 pub mod params;

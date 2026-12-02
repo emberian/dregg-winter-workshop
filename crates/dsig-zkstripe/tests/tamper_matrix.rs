@@ -13,7 +13,7 @@ use core::ops::Range;
 use dsig_field::Fp;
 use dsig_field::fp::P as FP_MODULUS;
 use dsig_field::rng::XofRng;
-use dsig_piop::dcbor::{self, Cbor};
+use dsig_field::dcbor::{self, Cbor};
 use dsig_piop::{ZkVerifyError, prove_zk, verify_zk_closed};
 use dsig_zkstripe::calltree::{
     CallTreeWitness, HOP_ACTION, HOP_JSON, HOP_POLICY, ReceiptError, Statement, TranscriptSigner, proof_transcript,

@@ -16,7 +16,6 @@ dsig-piop = { path = "../dsig-piop" }
 dsig-keccak-gkr = { path = "../dsig-keccak-gkr" }
 dsig-whir = { path = "../dsig-whir" }
 dsig-ring-switch = { path = "../dsig-ring-switch" }
-dsig-dark-coord = { path = "../dsig-dark-coord" }
 
 [lints]
 workspace = true

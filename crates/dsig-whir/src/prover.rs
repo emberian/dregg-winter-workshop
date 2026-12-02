@@ -317,12 +317,23 @@ pub(crate) struct Round0 {
 }
 
 pub(crate) fn round0(params: &WhirParams, state: &mut ProverState, claims: &[(Vec<Ext5>, Ext5)], t: &mut Transcript) -> Round0 {
+    let mask = state.blinding.as_ref().map(|b| b.mask.as_slice());
+    round0_with_coeffs(params, &mut state.coeffs, mask, claims, t)
+}
+
+pub(crate) fn round0_with_coeffs(
+    params: &WhirParams,
+    coeffs: &mut Vec<Fp>,
+    mask: Option<&[Ext5]>,
+    claims: &[(Vec<Ext5>, Ext5)],
+    t: &mut Transcript,
+) -> Round0 {
     let s = &params.schedule;
     let m = s.vars;
     let r0 = s.rounds[0];
     let k0 = r0.fold_vars;
     let omegas = t.challenge_exts(s.ood0);
-    let ood = eval_base_polys(&state.coeffs, &omegas);
+    let ood = eval_base_polys(coeffs, &omegas);
     t.absorb_ext(b"whir/ood", &ood);
     let gamma = t.challenge_ext();
 
@@ -337,7 +348,7 @@ pub(crate) fn round0(params: &WhirParams, state: &mut ProverState, claims: &[(Ve
     let mono_len = r0.dim.div_ceil(1 << k0);
     let mut tables: Vec<(Vec<Ext5>, Vec<Ext5>)> = par::map_range(points.len(), 4, |j| {
         let p = &points[j];
-        let mut res = residue(&state.coeffs, k0, &mono_entries(&p[k0..], mono_len));
+        let mut res = residue(coeffs, k0, &mono_entries(&p[k0..], mono_len));
         zeta(&mut res);
         (res, dsig_field::poly::eq_table(&p[..k0]))
     });
@@ -368,23 +379,23 @@ pub(crate) fn round0(params: &WhirParams, state: &mut ProverState, claims: &[(Ve
     let rem0 = m - k0;
     let mut coef: Vec<Ext5> = par::map_range(mono_len, 1 << 10, |h| {
         let lo = h << k0;
-        let hi = (lo + (1 << k0)).min(state.coeffs.len());
-        dot_base(&mono_r[..hi - lo], &state.coeffs[lo..hi])
+        let hi = (lo + (1 << k0)).min(coeffs.len());
+        dot_base(&mono_r[..hi - lo], &coeffs[lo..hi])
     });
     // The coefficients are read for the last time above; only the initial codeword, its tree
     // and the blinding are needed to answer the first round's queries.
-    state.coeffs = Vec::new();
+    *coeffs = Vec::new();
     let mut w = vec![Ext5::ZERO; 1 << rem0];
     for ((p, c), (_, te)) in points.iter().zip(&coefs).zip(&tables) {
         add_ext_term(&mut w, *c * te[0], &p[k0..]);
     }
     let mut beta_used = None;
-    if let Some(b) = &state.blinding {
-        let mu = inner(&padded_zeta(&b.mask, rem0), &w);
+    if let Some(mask_slice) = mask {
+        let mu = inner(&padded_zeta(mask_slice, rem0), &w);
         t.absorb_ext(b"whir/mask", &[mu]);
         let beta = t.challenge_ext();
         first.mask_claim = Some(mu);
-        coef.iter_mut().zip(&b.mask).for_each(|(c, r)| *c += beta * *r);
+        coef.iter_mut().zip(mask_slice).for_each(|(c, r)| *c += beta * *r);
         sigma += beta * mu;
         beta_used = Some(beta);
     }

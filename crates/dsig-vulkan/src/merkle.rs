@@ -259,6 +259,16 @@ impl Device {
         self.with_fp_words(rows, |words| self.merkle_tree_resident_words(words, leaf_len))
     }
 
+    /// Build a VRAM-resident [`GpuMerkleTree`] over rows of `leaf_elems` `Ext5` elements
+    /// (`5 * leaf_elems` canonical `u64` words per leaf).
+    pub fn merkle_tree_resident_ext5(&self, rows: &[dsig_field::ext5::Ext5], leaf_elems: usize) -> Result<GpuMerkleTree, Error> {
+        let mut words = Vec::with_capacity(rows.len() * 5);
+        for e in rows {
+            words.extend_from_slice(&e.0.map(Fp::value));
+        }
+        self.merkle_tree_resident_words(&words, leaf_elems * 5)
+    }
+
     /// Build a VRAM-resident [`GpuMerkleTree`] directly over an already device-resident `rows`
     /// buffer (`total_words` `u64` words, `leaf_words` per leaf) with zero PCIe upload.
     pub fn merkle_tree_from_buffer(&self, rows: &Buffer, total_words: usize, leaf_words: usize) -> Result<GpuMerkleTree, Error> {

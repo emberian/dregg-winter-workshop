@@ -13,10 +13,9 @@ use dsig_field::keccak::{DIGEST32_BYTES, DOMAIN_SALTED_LEAF, Digest, Digest32, R
 use dsig_field::merkle::{MerkleTree, SaltedMerkleTree};
 use dsig_field::par;
 use dsig_keccak_gkr::{FirstLaneRound, Variant};
-use dsig_lattice_pcs::params::{AkitaParams, GENERAL_LIMBS, LEAF_SCALARS_PER_RING, LIMB_BITS};
-use dsig_lattice_pcs::ring71::{CRT71_LEN, DEG71, Ring71Coeff, Ring71Ntt, decompose_balanced71_into, dot71};
 
 use crate::Error;
+use crate::ring::{CRT71_LEN, DEG71, ntt_tables};
 
 pub use dsig_field::keccak::bitsliced::STATE_BITS;
 
@@ -156,41 +155,63 @@ pub fn validate_canonical(words: &[u64]) -> Result<(), Error> {
     }
 }
 
-/// Batched `Ring71Coeff::to_ntt` (`70` coeff words -> `144` CRT slot words per ring).
+/// Batched `Ring71Coeff::to_ntt` (`70` coeff words -> `144` CRT slot words per ring), matching
+/// `dsig_lattice_pcs::ring71::Ring71Coeff::to_ntt` bit-for-bit.
 pub fn ring_ntt_words(words: &[u64]) -> Result<Vec<u64>, Error> {
     if !words.len().is_multiple_of(DEG71) || words.is_empty() {
         return Err(Error::Shape(format!("{} words is not a positive multiple of {DEG71}", words.len())));
     }
     validate_canonical(words)?;
+    let tab = ntt_tables();
     let rings: Vec<[u64; CRT71_LEN]> = par::map_range(words.len() / DEG71, 256, |r| {
-        let coeffs: [Fp; DEG71] = core::array::from_fn(|i| Fp::from_canonical(words[r * DEG71 + i]).expect("validated"));
-        Ring71Coeff(coeffs).to_ntt().0.map(Fp::value)
-    });
-    Ok(rings.into_iter().flatten().collect())
-}
-
-/// Tier-1 leaf commitments of `commit_fp` (`AkitaProverState::tier1`): per row, balanced
-/// base-`2^11` decomposition into `GENERAL_LIMBS` `Ring71` limbs, CRT NTT, and `A_ntt` Ajtai
-/// product.
-pub fn akita_tier1(params: &AkitaParams, evals: &[Fp]) -> Result<Vec<Vec<Ring71Coeff>>, Error> {
-    let shape = params.shape;
-    crate::ring::check_akita_shape(params, evals.len())?;
-    let n_col = shape.n_col;
-    Ok(par::map_range(shape.m_rows, 1, |row| {
-        let mut limbs = vec![Ring71Coeff::ZERO; GENERAL_LIMBS * n_col];
-        let mut split = [Ring71Coeff::ZERO; GENERAL_LIMBS];
-        for col in 0..n_col {
-            let base = (row * n_col + col) * LEAF_SCALARS_PER_RING;
-            let mut raw = [Fp::ZERO; DEG71];
-            raw[..LEAF_SCALARS_PER_RING].copy_from_slice(&evals[base..base + LEAF_SCALARS_PER_RING]);
-            decompose_balanced71_into(&Ring71Coeff(raw), LIMB_BITS, &mut split);
-            for l in 0..GENERAL_LIMBS {
-                limbs[l * n_col + col] = split[l];
+        let raw: [Fp; DEG71] = core::array::from_fn(|i| Fp::from_canonical(words[r * DEG71 + i]).expect("validated"));
+        let mut lo = [Fp::ZERO; 128];
+        for i in 0..DEG71 {
+            lo[i.reverse_bits() >> (usize::BITS - 7)] = raw[i];
+        }
+        for s in 0..7 {
+            let half = 1usize << s;
+            for b in 0..64 {
+                let base = (b / half) * 2 * half;
+                let j = b % half;
+                let u = lo[base + j];
+                let v = lo[base + j + half] * Fp::new(tab[32 + 64 * s + j]);
+                lo[base + j] = u + v;
+                lo[base + j + half] = u - v;
             }
         }
-        let ntt_vec: Vec<Ring71Ntt> = limbs.iter().map(Ring71Coeff::to_ntt).collect();
-        params.a_ntt.iter().map(|arow| dot71(&arow[..ntt_vec.len()], &ntt_vec)).collect()
-    }))
+        let mut hi = [Fp::ZERO; 16];
+        for t in 0..16 {
+            let mut acc = raw[t]
+                + raw[16 + t] * Fp::new(tab[1])
+                + raw[32 + t] * Fp::new(tab[2])
+                + raw[48 + t] * Fp::new(tab[3]);
+            if t < 6 {
+                acc += raw[64 + t] * Fp::new(tab[4]);
+            }
+            hi[t.reverse_bits() >> (usize::BITS - 4)] = acc * Fp::new(tab[16 + t]);
+        }
+        for s in 0..4 {
+            let half = 1usize << s;
+            for b in 0..8 {
+                let base = (b / half) * 2 * half;
+                let j = b % half;
+                let u = hi[base + j];
+                let v = hi[base + j + half] * Fp::new(tab[32 + 64 * s + j]);
+                hi[base + j] = u + v;
+                hi[base + j + half] = u - v;
+            }
+        }
+        let mut out = [0u64; CRT71_LEN];
+        for i in 0..128 {
+            out[i] = lo[i].value();
+        }
+        for i in 0..16 {
+            out[128 + i] = hi[i].value();
+        }
+        out
+    });
+    Ok(rings.into_iter().flatten().collect())
 }
 
 #[inline]
@@ -217,12 +238,8 @@ fn ntt_dif_slice(values: &mut [Fp]) {
     }
 }
 
-/// CPU reference of WHIR `into_fibers(encode(coeffs, log_domain), fold_k)` + 50-byte (`400`-bit) `MerkleTree`.
-pub fn whir_lde_commit_words(
-    coeffs: &[u64],
-    log_domain: usize,
-    fold_k: usize,
-) -> Result<(Vec<u64>, MerkleTree), Error> {
+/// CPU reference of WHIR `into_fibers(encode(coeffs, log_domain), fold_k)` (words only).
+pub fn whir_lde_words(coeffs: &[u64], log_domain: usize, fold_k: usize) -> Result<Vec<u64>, Error> {
     let (n_domain, log_block) = crate::whir::check_whir_lde_shape(coeffs.len(), log_domain, fold_k)?;
     validate_canonical(coeffs)?;
     let s = log_domain - log_block;
@@ -241,7 +258,6 @@ pub fn whir_lde_commit_words(
     });
     let code_br: Vec<Fp> = blocks_vec.into_iter().flatten().collect();
     let width = 1usize << fold_k;
-    let leaves = 1usize << (log_domain - fold_k);
     let mut fibers = vec![0u64; n_domain];
     par::for_each_chunk_mut(&mut fibers, 4096, |off, chunk| {
         for (i, o) in chunk.iter_mut().enumerate() {
@@ -252,10 +268,61 @@ pub fn whir_lde_commit_words(
             *o = code_br[blk | bit_reverse(st, fold_k)].value();
         }
     });
+    Ok(fibers)
+}
+
+/// CPU reference of WHIR `into_fibers(encode(coeffs, log_domain), fold_k)` + 50-byte (`400`-bit) `MerkleTree`.
+pub fn whir_lde_commit_words(
+    coeffs: &[u64],
+    log_domain: usize,
+    fold_k: usize,
+) -> Result<(Vec<u64>, MerkleTree), Error> {
+    let fibers = whir_lde_words(coeffs, log_domain, fold_k)?;
+    let width = 1usize << fold_k;
+    let leaves = 1usize << (log_domain - fold_k);
     let tree = MerkleTree::from_leaves(leaves, |j| {
         leaf_digest(&fibers[j * width..(j + 1) * width])
     });
     Ok((fibers, tree))
+}
+
+/// CPU reference of ZK WHIR round-0 commitment: `Z^` fibers, `R^(y_j)` mask evaluations, and the
+/// 50-byte (`400`-bit) `TurboSHAKE256` Merkle tree over `(tree_nonce | salt_j | fiber_j | mask_j)`.
+pub fn whir_lde_commit_zk_words(
+    coeffs: &[u64],
+    mask_coeffs: &[Ext5],
+    log_domain: usize,
+    fold_k: usize,
+    tree_nonce: [u8; 32],
+    salts: &[[u8; 32]],
+) -> Result<(Vec<u64>, Vec<Ext5>, MerkleTree), Error> {
+    let fibers = whir_lde_words(coeffs, log_domain, fold_k)?;
+    let log_leaves = log_domain - fold_k;
+    let leaves = 1usize << log_leaves;
+    let width = 1usize << fold_k;
+    if salts.len() != leaves {
+        return Err(Error::Shape(format!("ZK WHIR salts len {} != {leaves} leaves", salts.len())));
+    }
+    if mask_coeffs.len() > leaves {
+        return Err(Error::Shape(format!("ZK WHIR mask len {} exceeds {leaves} leaves", mask_coeffs.len())));
+    }
+    let mask_values = if mask_coeffs.is_empty() {
+        vec![Ext5::ZERO; leaves]
+    } else {
+        let mut limbs_out: [Vec<u64>; 5] = Default::default();
+        for (c, slot) in limbs_out.iter_mut().enumerate() {
+            let limb_coeffs: Vec<u64> = mask_coeffs.iter().map(|e| e.0[c].value()).collect();
+            *slot = whir_lde_words(&limb_coeffs, log_leaves, 0)?;
+        }
+        par::map_range(leaves, 1 << 12, |j| {
+            Ext5(core::array::from_fn(|c| {
+                Fp::from_canonical(limbs_out[c][j]).expect("validated")
+            }))
+        })
+    };
+    let zk_rows = crate::whir::pack_zk_whir_leaf_words(&tree_nonce, salts, &fibers, &mask_values, width);
+    let tree = merkle_tree_words(&zk_rows, width + crate::whir::ZK_WHIR_LEAF_OVERHEAD_WORDS)?;
+    Ok((fibers, mask_values, tree))
 }
 
 fn fold_one_fiber(values: &[Ext5], x0: Fp, zeta: Fp, r: &[Ext5]) -> Ext5 {
@@ -368,6 +435,11 @@ mod tests {
         let words: Vec<u64> = (0..4 * DEG71).map(|_| rng.next_u64() % P).collect();
         let f = ring_ntt_words(&words).unwrap();
         assert_eq!(f.len(), 4 * CRT71_LEN);
+        for r in 0..4 {
+            let raw: [Fp; DEG71] = core::array::from_fn(|i| Fp::from_canonical(words[r * DEG71 + i]).unwrap());
+            let want = dsig_lattice_pcs::ring71::Ring71Coeff(raw).to_ntt().0.map(Fp::value);
+            assert_eq!(&f[r * CRT71_LEN..(r + 1) * CRT71_LEN], &want);
+        }
         let mut bad = words.clone();
         bad[70] = P;
         bad[200] = u64::MAX;
@@ -375,12 +447,36 @@ mod tests {
     }
 
     #[test]
-    fn akita_tier1_matches_commit_fp() {
-        let params = AkitaParams::setup(12, [3; 32]).unwrap();
-        let mut rng = SplitMix64::new(4);
-        let evals: Vec<Fp> = (0..1 << 12).map(|_| rng.fp()).collect();
-        let st = dsig_lattice_pcs::commit::commit_fp(&params, &evals, [1; 32]);
-        assert_eq!(akita_tier1(&params, &evals).unwrap(), st.tier1);
+    fn whir_zk_lde_commit_matches_dsig_whir_bit_for_bit() {
+        let params = dsig_whir::WhirParams::new(10, true).unwrap();
+        let mut rng = dsig_field::rng::XofRng::from_seed([0x33; 32]);
+        let evals: Vec<Fp> = (0..1 << 10).map(|_| rng.fp()).collect();
+        let mut rng_cpu = dsig_field::rng::XofRng::from_seed([0x77; 32]);
+        let (comm_whir, _) = dsig_whir::commit(&params, &evals, &mut rng_cpu);
+
+        let mut rng_ref = dsig_field::rng::XofRng::from_seed([0x77; 32]);
+        let r0 = params.schedule.rounds[0];
+        let mut coeffs = evals;
+        dsig_whir::domain::mobius(&mut coeffs);
+        let blinding = dsig_whir::zk::Blinding::sample(
+            &mut rng_ref,
+            params.schedule.blind_cells,
+            params.schedule.mask_dim,
+            r0.fibers(),
+        );
+        coeffs.extend_from_slice(&blinding.blinders);
+        let coeff_words: Vec<u64> = coeffs.iter().map(|c| c.value()).collect();
+        let (_fibers, _mask_vals, tree) = whir_lde_commit_zk_words(
+            &coeff_words,
+            &blinding.mask,
+            r0.log_domain,
+            r0.fold_vars,
+            blinding.tree_nonce,
+            &blinding.salts,
+        )
+        .unwrap();
+        assert_eq!(tree.root(), comm_whir.root);
+        assert_eq!(Some(blinding.tree_nonce), comm_whir.tree_nonce);
     }
 
     #[test]

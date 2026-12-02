@@ -5,12 +5,52 @@
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::{Fp, TWO_ADICITY};
 use dsig_field::keccak::Digest;
+use dsig_field::par;
 
 use crate::merkle::{
     DIGEST_STRIDE_BYTES, GpuMerkleTree, append_merkle_dispatches, check_open_indices, octopus_sibling_nodes,
     unpack_digests,
 };
 use crate::{Buffer, Device, ERR_FLAG_INIT, Error, Kernel, Step, check_err_flag, copy_bytes_to_words, words_as_bytes};
+
+/// Extra 64-bit words per ZK WHIR round-0 leaf beyond the `2^fold_k` fiber `Fp` words:
+/// `tree_nonce` (4 words = 32 B) + `salt_j` (4 words = 32 B) + `mask_values[j]` (5 words = 40 B).
+pub const ZK_WHIR_LEAF_OVERHEAD_WORDS: usize = 4 + 4 + 5;
+
+/// Pack ZK WHIR round-0 Merkle leaf preimages into flat `u64` words matching
+/// `dsig_whir::merkle::hash_leaf0(Some(&tree_nonce), Some(&salts[j]), fiber_j, Some(mask_values[j]))`
+/// byte-for-byte: `[tree_nonce (4) | salts[j] (4) | fiber_j (width) | mask_values[j] (5)]`.
+pub fn pack_zk_whir_leaf_words(
+    tree_nonce: &[u8; 32],
+    salts: &[[u8; 32]],
+    fibers: &[u64],
+    mask_values: &[Ext5],
+    width: usize,
+) -> Vec<u64> {
+    let leaves = salts.len();
+    assert_eq!(mask_values.len(), leaves, "mask_values length must match leaf count");
+    assert_eq!(fibers.len(), leaves * width, "fibers length must equal leaves * width");
+    let nonce_words: [u64; 4] = core::array::from_fn(|k| {
+        u64::from_le_bytes(tree_nonce[8 * k..8 * k + 8].try_into().unwrap())
+    });
+    let leaf_words = width + ZK_WHIR_LEAF_OVERHEAD_WORDS;
+    let mut rows = vec![0u64; leaves * leaf_words];
+    par::for_each_aligned_chunk_mut(&mut rows, leaf_words, 64, |off, chunk| {
+        let j0 = off / leaf_words;
+        for (rel, row) in chunk.chunks_exact_mut(leaf_words).enumerate() {
+            let j = j0 + rel;
+            row[0..4].copy_from_slice(&nonce_words);
+            let s = &salts[j];
+            for k in 0..4 {
+                row[4 + k] = u64::from_le_bytes(s[8 * k..8 * k + 8].try_into().unwrap());
+            }
+            row[8..8 + width].copy_from_slice(&fibers[j * width..(j + 1) * width]);
+            let m = mask_values[j].0.map(Fp::value);
+            row[8 + width..leaf_words].copy_from_slice(&m);
+        }
+    });
+    rows
+}
 
 const CAP_NODES: usize = 2048;
 
@@ -186,7 +226,58 @@ pub(crate) fn append_whir_lde_dispatches<'a>(
     Ok(())
 }
 
+/// A VRAM-resident zero-knowledge WHIR round-0 oracle: the fiber codeword of `Z^ = f^ + x^N B^`
+/// and the 50-byte (`400`-bit) `TurboSHAKE256` Merkle tree over
+/// `(tree_nonce | salt_j | Z^|fiber_j | R^(y_j))` live in VRAM, alongside the GPU-evaluated
+/// mask values `R^(y_j)`.
+pub struct GpuWhirZkOracle {
+    pub oracle: GpuWhirOracle,
+    pub mask_values: Vec<Ext5>,
+}
+
+impl GpuWhirZkOracle {
+    #[inline]
+    pub fn root(&self) -> Digest {
+        self.oracle.root()
+    }
+
+    #[inline]
+    pub fn num_leaves(&self) -> usize {
+        self.oracle.num_leaves()
+    }
+
+    #[inline]
+    pub fn open_fp(&self, dev: &Device, indices: &[usize]) -> Result<(Vec<Fp>, Vec<Digest>), Error> {
+        self.oracle.open_fp(dev, indices)
+    }
+}
+
 impl Device {
+    /// Compute the WHIR Reed–Solomon LDE of `coeffs` over `2^log_domain` points in `2^fold_k`
+    /// fiber order (`fold_k = 0` yields `encode(coeffs, log_domain)[bit_reverse(j, log_domain)]`)
+    /// and download the canonical `u64` words.
+    pub fn whir_lde_words(&self, coeffs: &[u64], log_domain: usize, fold_k: usize) -> Result<Vec<u64>, Error> {
+        let (n_domain, log_block) = check_whir_lde_shape(coeffs.len(), log_domain, fold_k)?;
+        let in_bytes = words_as_bytes(coeffs);
+        let cbuf = self.buffer(in_bytes.len() as u64)?;
+        let work = self.buffer((n_domain * 8) as u64)?;
+        let fibers = self.buffer((n_domain * 8) as u64)?;
+        let err = self.buffer(8)?;
+        let mut steps = vec![
+            Step::Upload(&cbuf, in_bytes),
+            Step::Upload(&err, &ERR_FLAG_INIT),
+            Step::TimerStart,
+        ];
+        append_whir_lde_dispatches(&mut steps, &cbuf, &work, &fibers, &err, coeffs.len(), log_domain, log_block, fold_k)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&err, 0, 8));
+        steps.push(Step::Download(&fibers, 0, (n_domain * 8) as u64));
+        self.run_with(&steps, |slices| -> Result<Vec<u64>, Error> {
+            check_err_flag(slices[0])?;
+            Ok(copy_bytes_to_words(slices[1]))
+        })?
+    }
+
     /// Compute the WHIR Reed–Solomon LDE of `coeffs` over `2^log_domain` points, permute into
     /// contiguous `2^fold_k`-point fibers, and build the 50-byte (`400`-bit) `TurboSHAKE256`
     /// Merkle tree **entirely in VRAM** in a single submission (downloading only the 8-byte
@@ -241,27 +332,93 @@ impl Device {
         self.with_fp_words(coeffs, |words| self.whir_lde_commit_words(words, log_domain, fold_k))
     }
 
-    /// GPU-accelerated round-0 commitment for a shipped non-ZK [`dsig_whir::WhirParams`], matching
-    /// [`dsig_whir::commit`] bit-for-bit (`Commitment.root`) while keeping the fiber codeword and
-    /// 50-byte (`400`-bit) Merkle tree resident in VRAM.
-    pub fn commit_whir_round0(
+    /// GPU-accelerated zero-knowledge WHIR round-0 commitment: computes the Reed–Solomon LDE of
+    /// `coeffs` (`c_f || B`) in VRAM, evaluates the 5 `Fp` limbs of the `Ext5` mask polynomial
+    /// `mask_coeffs` (`R^(y_j)`) via GPU `WhirLde` (`fold_k = 0`), and commits the ZK leaves
+    /// `hash_leaf(tree_nonce | salt_j | Z^|fiber_j | R^(y_j))` into a VRAM-resident 50-byte
+    /// (`400`-bit) `TurboSHAKE256` [`GpuMerkleTree`], bit-identical to `dsig_whir::commit` (`zk = true`).
+    pub fn whir_lde_commit_zk_words(
         &self,
-        params: &dsig_whir::WhirParams,
-        evals: &[Fp],
-    ) -> Result<(dsig_whir::Commitment, GpuWhirOracle), Error> {
-        if params.zk() {
-            return Err(Error::Unsupported("commit_whir_round0 currently accelerates non-ZK WHIR round 0"));
+        coeffs: &[u64],
+        mask_coeffs: &[Ext5],
+        log_domain: usize,
+        fold_k: usize,
+        tree_nonce: [u8; 32],
+        salts: &[[u8; 32]],
+    ) -> Result<GpuWhirZkOracle, Error> {
+        let (n_domain, log_block) = check_whir_lde_shape(coeffs.len(), log_domain, fold_k)?;
+        let log_leaves = log_domain - fold_k;
+        let leaves = 1usize << log_leaves;
+        let width = 1usize << fold_k;
+        if salts.len() != leaves {
+            return Err(Error::Shape(format!("ZK WHIR salts len {} != {leaves} leaves", salts.len())));
         }
-        let expected = 1usize << params.num_vars();
-        if evals.len() != expected {
-            return Err(Error::Shape(format!("evals len {} != 2^{}", evals.len(), params.num_vars())));
+        if mask_coeffs.len() > leaves {
+            return Err(Error::Shape(format!("ZK WHIR mask len {} exceeds {leaves} leaves", mask_coeffs.len())));
         }
-        let mut coeffs = evals.to_vec();
-        dsig_whir::domain::mobius(&mut coeffs);
-        let r0 = params.schedule.rounds[0];
-        let oracle = self.whir_lde_commit_fp(&coeffs, r0.log_domain, r0.fold_vars)?;
-        let commitment = dsig_whir::Commitment { root: oracle.root(), tree_nonce: None };
-        Ok((commitment, oracle))
+
+        // 1. Compute `Z^` fibers on GPU (retaining `fibers` in VRAM for selective opens & folds).
+        let in_bytes = words_as_bytes(coeffs);
+        let cbuf = self.buffer(in_bytes.len() as u64)?;
+        let work = self.buffer((n_domain * 8) as u64)?;
+        let fibers = self.buffer((n_domain * 8) as u64)?;
+        let err = self.buffer(8)?;
+        let mut steps = vec![
+            Step::Upload(&cbuf, in_bytes),
+            Step::Upload(&err, &ERR_FLAG_INIT),
+            Step::TimerStart,
+        ];
+        append_whir_lde_dispatches(&mut steps, &cbuf, &work, &fibers, &err, coeffs.len(), log_domain, log_block, fold_k)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&err, 0, 8));
+        steps.push(Step::Download(&fibers, 0, (n_domain * 8) as u64));
+        let host_fibers = self.run_with(&steps, |slices| -> Result<Vec<u64>, Error> {
+            check_err_flag(slices[0])?;
+            Ok(copy_bytes_to_words(slices[1]))
+        })??;
+        drop(steps);
+        drop(work);
+        drop(cbuf);
+        drop(err);
+
+        // 2. Evaluate the 5 base limbs of `R^(y_j) = encode(&mask_coeffs, log_leaves)[bit_reverse(j)]` on GPU.
+        let mask_values = if mask_coeffs.is_empty() {
+            vec![Ext5::ZERO; leaves]
+        } else {
+            let mut limbs_out: [Vec<u64>; 5] = Default::default();
+            for (c, slot) in limbs_out.iter_mut().enumerate() {
+                let limb_coeffs: Vec<u64> = mask_coeffs.iter().map(|e| e.0[c].value()).collect();
+                *slot = self.whir_lde_words(&limb_coeffs, log_leaves, 0)?;
+            }
+            par::map_range(leaves, 1 << 12, |j| {
+                Ext5(core::array::from_fn(|c| {
+                    Fp::from_canonical(limbs_out[c][j]).expect("device mask LDE limb is canonical")
+                }))
+            })
+        };
+
+        // 3. Assemble ZK leaf rows and build the 50-byte VRAM-resident Merkle tree on GPU.
+        let zk_rows = pack_zk_whir_leaf_words(&tree_nonce, salts, &host_fibers, &mask_values, width);
+        let tree = self.merkle_tree_resident_words(&zk_rows, width + ZK_WHIR_LEAF_OVERHEAD_WORDS)?;
+        Ok(GpuWhirZkOracle {
+            oracle: GpuWhirOracle { fibers, tree, log_domain, fold_k, is_ext: false },
+            mask_values,
+        })
+    }
+
+    /// [`Self::whir_lde_commit_zk_words`] over canonical `Fp` coefficients.
+    pub fn whir_lde_commit_zk_fp(
+        &self,
+        coeffs: &[Fp],
+        mask_coeffs: &[Ext5],
+        log_domain: usize,
+        fold_k: usize,
+        tree_nonce: [u8; 32],
+        salts: &[[u8; 32]],
+    ) -> Result<GpuWhirZkOracle, Error> {
+        self.with_fp_words(coeffs, |words| {
+            self.whir_lde_commit_zk_words(words, mask_coeffs, log_domain, fold_k, tree_nonce, salts)
+        })
     }
 
     /// Fold all `2^(log_domain - fold_k)` fibers of a VRAM-resident [`GpuWhirOracle`] by `r`

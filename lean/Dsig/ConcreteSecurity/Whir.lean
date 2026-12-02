@@ -40,9 +40,8 @@ literature hypotheses are jointly satisfiable (do not imply `False`); it is NOT 
 of Reed-Solomon proximity or WHIR security.
 
 Related, not linked: `Dsig.Piop.Core` defines round-by-round errors of its own public-coin
-protocols as counts (`schwartzZippel_roots_le_deg` and the `RatProb` errors built on it), and
-`Dsig.Crypto.StraightLineExtractor` proves an agreement-count bound for polynomials. `Unmodelled`
-is not connected to either. The one term proved from a count here is the query term
+protocols as counts (`schwartzZippel_roots_le_deg` and the `RatProb` errors built on it).
+`Unmodelled` is not connected to them. The one term proved from a count here is the query term
 (`query_term_count`), and the factor proof of work puts on it is proved from a count too
 (`groundChallenges_fraction`).
 

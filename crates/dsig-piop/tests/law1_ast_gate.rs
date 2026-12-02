@@ -2555,7 +2555,7 @@ fn shape_teeth_bite_where_names_do_not() {
         ("type G = dsig_piop::ir::PolyGate;\nfn f() { let g = G::new(); }", "ir-constructed-outside-loader", 2),
         // A descriptor assembled as a dCBOR value and handed to the loader.
         (
-            "use dsig_piop::dcbor::Cbor as V;\nfn f() { let d = V::Map(Vec::new()); let b = enc(&d); PiopDescriptor::from_canonical_dcbor(&b, &PIN); }",
+            "use dsig_field::dcbor::Cbor as V;\nfn f() { let d = V::Map(Vec::new()); let b = enc(&d); PiopDescriptor::from_canonical_dcbor(&b, &PIN); }",
             "descriptor-dcbor-built-in-rust",
             1,
         ),

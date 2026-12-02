@@ -2572,6 +2572,9 @@ def one : RatProb := ⟨1, 1, Nat.zero_lt_one⟩
 /-- Exact cross-multiplied inequality `p.num / p.den ≤ q.num / q.den`. -/
 def le (p q : RatProb) : Prop := p.num * q.den ≤ q.num * p.den
 
+instance (p q : RatProb) : Decidable (p.le q) :=
+  inferInstanceAs (Decidable (p.num * q.den ≤ q.num * p.den))
+
 /-- Exact cross-multiplied rational equivalence `p.num / p.den = q.num / q.den`. -/
 def eqv (p q : RatProb) : Prop := p.num * q.den = q.num * p.den
 
