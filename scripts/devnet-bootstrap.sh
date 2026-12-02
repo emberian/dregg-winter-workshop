@@ -319,7 +319,8 @@ if [[ -n "${DREGG_LLAMA_BIN:-}" && -n "${DREGG_LLAMA_MODEL:-}" ]]; then
         WORKER_EXTRA+=(--dark-pouw-hook "${DREGG_DARK_POUW_HOOK}")
     fi
 else
-    WORKER_EXTRA+=(--backend ptq1)
+    echo "[bootstrap] NOTE: DREGG_LLAMA_BIN/DREGG_LLAMA_MODEL unset; launching non-LLM CI harness (--backend mock-echo --allow-mock-echo)"
+    WORKER_EXTRA+=(--backend mock-echo --allow-mock-echo)
 fi
 if [[ "${MODE}" == "eager-pq-vfhe" ]]; then
     WORKER_EXTRA+=(--vfhe-proof "${ROOT_DIR}/tests/fixtures/ring71_outer_lab_r1.bin")

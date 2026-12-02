@@ -1,12 +1,11 @@
 # `dreggference` Contracts & Off-Chain Integration Guide
 
-This developer guide covers **every Solana SBF program** in `dreggference` and its paired off-chain companions:
+This developer guide covers the **three live Solana SBF programs** in `dreggference` and their paired off-chain companions:
 
-1. **`dreggference-program`** (`434 KiB` SBF) — Permissionless confidential AI bulletin board, Token-2022 `$DREGG` custodian bond vaults, stateful `Ring71 + OuterLab` PQ vFHE verifier, `1,072 B` attested `ErasureReceipt` verifier, and `PTQ1_0` winning-tile slashing court.
-2. **`dreggference-darkfba`** (`18 KiB` SBF) — Sealed-bid Dark Frequent Batch Auction Farkas optimality settlement verifier (`256` orders in 1 tx / `31,178 CU`; `24,999 CU` witness-buffered; `2,000` orders in `171,993 CU`).
-3. **`dreggference-col-dispute`** (`32 KiB` SBF) — Objective single-column `PTQ1_0` inner-product dispute court (`K = 5120`, `Q5 = 771,400,770,593`, **`133,564–133,567 CU`** per resolved cell on real Bonsai layer 0 `4 × 34,816`).
-4. **`dreggference-agent-vault`** (`62 KiB` SBF) — On-chain **policy-guard PDA** enforcing closed typed actions, pinned pools, oracle slippage floors, ratcheted HWM cumulative drawdown, and convex risk polytopes (`A x' <= b` + Farkas dual witness, `13.8k–34.2k CU`; SPL/DEX swap CPI and live on-chain oracle feeds are next-stage custody wiring).
-5. **Off-Chain Companions** — `dreggference-node` (3-custodian daemon, HRW worker, user CLI), `keygate-solana-policy` (`DcborTreeAut` + signed policy engine), `dsig-dark-coord` (`Ext5` Dark FBA + `Ring71 + OuterLab` prover), and `qsag` (post-quantum threshold treasury custody).
+1. **`dreggference-program`** (`dreggference_program.so`) — Permissionless confidential AI bulletin board, Token-2022 `$DREGG` custodian bond vaults, `1,072 B` 3-custodian Ed25519-attested `ErasureReceipt` court, `DPWT` inadmissible-block slashing (`~295k CU`), and a stateful post-quantum `Ring71 + OuterLab` verifier primitive (`22` txs, zero BN254, zero trusted setup, `100%` rent reclaimed, verified on `r1` `n0 = 16` in SBF for compact `dsig-v2` PIOP/custody/receipt proofs — full 64-layer 27B transformer folding into `OuterLab` is explicit future work).
+2. **`dreggference-darkfba`** (`18 KiB` SBF) — MEV-immune sealed-bid Frequent Batch Auction Farkas optimality settlement verifier (`256` orders in 1 single tx / `31,178 CU`; `24,999 CU` witness-buffered; `2,000` orders staged in `171,993 CU`). Orders stay sealed across 3 `$DREGG`-bonded custodians in `Ext5` (`304`-bit SPDZ MAC) MPC before clearing; at settlement the anonymized `3 B` order tape (zero pubkeys) is published on-chain for 1-tx optimality verification (permanent post-clear hiding of unfilled orders requires wrapping Farkas in a ZK proof).
+3. **`dreggference-col-dispute`** (`32 KiB` SBF) — Objective single-column `PTQ1_0` inner-product fraud court (`K = 5120`, `Q5 = 771,400,770,593`, **`133,564–133,567 CU`** per resolved cell on real Bonsai layer 0 `4 × 34,816`).
+4. **Off-Chain Companions** — `dreggference-node` (3-custodian daemon, HRW worker defaulting to `--backend llama-dark-pouw`, plus `--backend ptq1-matrix` and gated `--backend mock-echo --allow-mock-echo`), `dsig-dark-coord` (`Ext5` Dark FBA + `Ring71 + OuterLab` prover), `qsag` (companion PQ threshold custody repo), and `keygate` (companion process-isolated credential & Solana signing broker).
 
 > [!IMPORTANT]
 > **Localnet & Solana Devnet Only (Research Preview).** Never deploy development keys or preview binaries to Solana Mainnet-Beta. Both `dreggference-node` and `scripts/*.sh` enforce hard mainnet refusal.
@@ -31,7 +30,7 @@ Default `$DREGG` Token-2022 mint: `XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump` 
 | `ProofBuffer` | `DRGPBUF1` | `["proof_buf", job_id.to_le_bytes(), uploader_pk]` | `59 + total_len` | Chunked proof uploader (`<= 960 B`/chunk, `128 KiB` cap, `frozen` flag after step 0) |
 | `VerifyState` | `DRGVST01` | `["verify_state", job_id.to_le_bytes(), uploader_pk]` | `86 + state_len` | Stateful `OuterLabVerifyState` checkpoint bound to `buffer_digest` |
 
-### 1.2 `dreggference-program` Instruction Opcodes (`0..=16`)
+### 1.2 `dreggference-program` Instruction Opcodes (`0..=17`)
 
 | Op | Name | Key Accounts (in order) | Payload Summary |
 |---:|---|---|---|
@@ -51,7 +50,8 @@ Default `$DREGG` Token-2022 mint: `XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump` 
 | `13` | `CHALLENGE_ERASURE` | `user(s)`, `config`, `job(w)` | `job_id: u64 \|\| target_op[32] \|\| realm: u64 \|\| target_episode: u64` (`56 B`); user-only inside `challenge_window_slots` |
 | `14` | `SUBMIT_ERASURE_RECEIPT` | `submitter(s)`, `job(w)`, `buf` | `job_id: u64` (`8 B`); verifies full `1,072 B` 3-custodian Ed25519-attested `ErasureReceipt` in `buf` |
 | `15` | `SLASH_ERASURE_TIMEOUT` | `challenger(s)`, `config(w)`, `registry(w)`, `job(w)`, `bond(w)`, `vault(w)`, `chal_ata(w)`, `treas_ata(w)`, `dregg_mint`, `token_2022` | `job_id: u64` (`8 B`); slashes `50/50` across `bonded + unbonding` after `erasure_window_slots` |
-| `16` | `DISPUTE_WINNING_TILE` | `submitter(s)`, `config(w)`, `registry(w)`, `model`, `job(w)`, `buf` `[+ bond(w), vault(w), chal_ata(w), treas_ata(w), dregg_mint, token_2022]` | `job_id: u64 \|\| offender_pk[32]` (`40 B`); slashes responder `50/50` on Merkle-valid inadmissible `PTQ1_0` block |
+| `16` | `DISPUTE_WINNING_TILE` | `submitter(s)`, `config(w)`, `registry(w)`, `model`, `job(w)`, `buf` `[+ bond(w), vault(w), chal_ata(w), treas_ata(w), dregg_mint, token_2022]` | `job_id: u64 \|\| offender_pk[32]` (`40 B`); slashes responder `50/50` on Merkle-valid inadmissible `PTQ1_0` block (`~295k CU`) |
+| `17` | `REFUND_SLASHED_JOB` | `user(s)`, `config`, `job(w)`, `user_dst(w)` `[+ escrow(w), mint, token_prog]` | `job_id: u64` (`8 B`); returns locked job escrow to `job.user` after a proven slash |
 
 ### 1.3 `$DREGG` Bond & Economics Mechanics
 
@@ -70,10 +70,11 @@ Default `$DREGG` Token-2022 mint: `XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump` 
 
 ---
 
-## 2. Program Summaries: Dark FBA, Single-Column Dispute, and Agent Vault
+## 2. Program Summaries: Dark FBA & Single-Column `PTQ1_0` Dispute
 
 ### 2.1 `dreggference-darkfba` (`18 KiB` SBF)
 See [docs/DARK_FBA_GUIDE.md](DARK_FBA_GUIDE.md) for the full wire specification.
+- **Honest Framing**: Orders stay sealed across 3 `$DREGG`-bonded custodians in `Ext5` (`304`-bit SPDZ MAC) MPC before clearing (eliminating pre-trade front-running and sandwiching). At settlement, the anonymized `3 B` order tape (zero trader pubkeys) is published on-chain so 1 single Solana tx (`~31k CU`) checks Farkas primal-dual optimality across 256 orders (up to 2,000 staged); permanent hiding of unfilled orders after settlement requires wrapping the Farkas check in a ZK proof.
 - **Account**: `77 B` `FBA1` batch state account (`magic`, `n`, `book_root`, `settled`, `price`, `dual`, `volume`, `fill_root`).
 - **Opcodes**: `0` (Freeze `book_root`), `1` (Witness-buffer settle up to `2,000` orders), `2` (Single-packet reveal + settle up to `256` orders in `1,014 B` signed tx / `31,178 CU`).
 
@@ -90,14 +91,7 @@ Objective on-chain single-column inner-product court for registered `PTQ1_0` ter
   - `2` (`InitCache`, `40 B`, `cache` signer): freezes `(model_root, n, j)`.
   - `3` (`AuthenticateNextGroup`, `4 B` witness offset, `[cache(w), witness]`): verifies one `3,712 B` `128x128` `PTQ1_0` tile + `TurboSHAKE256` (`0x10`/`0x11`) Merkle path against `model_root`, extracts column `j % 128`'s `29 B` slice into `PTC1`, increments `loaded_groups` (`0 -> 40`). Fails with `Custom(1)` on invalid Merkle proof.
   - `4` (`Resolve`, `8 B`: `offset:u32 || t:u32`, `[job(w), cache, witness]`): authenticates `5 * K = 25,600 B` signed `i40` input row `t` (`SHA256("dreggference/Bc-i40/v1" || t || row)`) against `input_root` (`Custom(2)`), authenticates claimed `u64` output cell `(t, j)` (`SHA256("dreggference/Yq5/v1" || t || j || claimed)`) against `output_root` (`Custom(3)`), computes exact `dot(row, col) mod Q5`, and writes the verdict.
-
-### 2.3 `dreggference-agent-vault` (`62 KiB` SBF) + `keygate-solana-policy`
-- **Account**: `AgentVaultConfig` (`2,064 B`, magic `AGTVLT01`, PDA `["agent-vault", owner, vault_seed.to_le_bytes()]`), holding up to `8` assets, `16` owner-pinned pools (`36 B` each), and `16` convex risk polytope rows (`80 B` each: `[i64; 8]` coefficients + `i128` RHS).
-- **Opcodes**:
-  - `0` (`IX_INIT_VAULT`, `[owner(s,w), vault(w), system]`): creates PDA and checks initial balances satisfy `A x_0 <= b`.
-  - `1` (`IX_UPDATE_POLICY`, `[owner(s), vault(w)]`): owner-only policy update (`VaultError::UnauthorizedOwner = 6004` rejects broker/agent escalation).
-  - `2` (`IX_EXECUTE_TYPED_ACTION`, `[broker(s), vault(w)]`): executes closed action `0=SwapPinned`, `1=RebalancePolytope`, or `2=EmergencyPause`, verifying nonce, slot deadline, pinned pool, `u128` exact ceil slippage floor, `i128` primal slacks `b - A x' >= 0`, Farkas dual consistency `y^T (b - s) == (A^T y)^T x'`, epoch spend cap, and ratcheted HWM cumulative drawdown cap (`13,879 – 34,183 CU`).
-- **Policy-Guard PDA Scope Note**: In this research preview, `dreggference-agent-vault` is a **policy-guard PDA** that validates and updates `tracked_balances` against broker-supplied `oracle_prices` / `executed_amount_out` with zero SPL/DEX CPI token transfers; live Pyth/Switchboard oracle account reads and live SPL/DEX swap CPIs are next-stage custody integration items (see [docs/SECURITY_MODEL.md](SECURITY_MODEL.md)). Likewise, `dreggference-darkfba` and `dreggference-col-dispute` are standalone SBF verifier programs whose finalized on-chain verdicts (`FBA1` `fill_root`, `PTJ1` slash status) await CPI wiring into SPL escrows and `dreggference-program` bond slashing.
+- **Composition Note**: `dreggference-darkfba` and `dreggference-col-dispute` are standalone SBF verifier programs whose finalized on-chain verdicts (`FBA1` `fill_root`, `PTJ1` fraud verdict) await authenticated CPI wiring into SPL escrows and `dreggference-program` `$DREGG` bond slashing (see [docs/SECURITY_MODEL.md](SECURITY_MODEL.md)).
 
 ---
 
@@ -110,7 +104,7 @@ Objective on-chain single-column inner-product court for registered `PTQ1_0` ter
 # One-command localnet bootstrap (starts validator, deploys program, bonds 3 custodians + 1 worker, runs prompt)
 ./scripts/devnet-bootstrap.sh --cluster localnet --mode optimistic
 
-# Full Eager PQ vFHE (Ring71 + OuterLab chunked upload + 34-step SBF verify + rent reclaim)
+# Stateful PQ Ring71 + OuterLab verifier primitive test (r1, n0 = 16, 22 SBF verify steps + rent reclaim)
 ./scripts/devnet-bootstrap.sh --cluster localnet --mode eager-pq-vfhe
 
 # Against an existing Devnet deployment:
@@ -199,19 +193,25 @@ dreggference-node custodian \
   --poll-ms 300
 
 # 3. Launch a permissionless GPU/CPU worker (HRW-sharded; zero bond required to compute)
-# Built-in PTQ1 reference backend:
+# Primary production/preview backend (real llama-dark-pouw GGUF inference):
 dreggference-node worker \
   --keypair ./worker.json \
   --peer-dir ./peer-bus \
-  --backend ptq1
-
-# Or bridge directly to llama-dark-pouw / hfhss GPU inference:
-dreggference-node worker \
-  --keypair ./worker.json \
-  --peer-dir ./peer-bus \
-  --backend subprocess \
+  --backend llama-dark-pouw \
   --backend-cmd /path/to/llama-completion \
   --model-path /path/to/bonsai-27b-PTQ1_0.gguf
+
+# Real K=5120 PTQ1_0 tiled matmul + PTJ1 witness backend (non-LLM):
+dreggference-node worker \
+  --keypair ./worker.json \
+  --peer-dir ./peer-bus \
+  --backend ptq1-matrix
+
+# CI/localnet protocol wiring harness ONLY (explicitly gated, non-LLM):
+dreggference-node worker \
+  --keypair ./worker.json \
+  --peer-dir ./peer-bus \
+  --backend mock-echo --allow-mock-echo
 ```
 
 ---
@@ -266,90 +266,15 @@ let settle_ix = Instruction {
 
 ---
 
-### Flow E — Non-Possession `keygate` + `dreggference-agent-vault` AI Trading Vault
+## 4. Companion Repositories: `qsag` PQ Custody & `keygate` Isolated Broker
 
-```rust
-use dreggference_agent_vault::state::{PinnedPoolEntry, PolytopeRowEntry, VAULT_SEED_PREFIX};
-use dreggference_agent_vault::wire::{
-    build_polytope_witness, ExecuteTypedActionArgs, InitVaultArgs, ACTION_REBALANCE_POLYTOPE,
-};
-use keygate_solana_policy::{AgentVaultAction, EvaluationContext, PolicyEngine};
-use solana_address::Address;
-use solana_instruction::{AccountMeta, Instruction};
-
-// 1. Derive AgentVaultConfig PDA (["agent-vault", owner, vault_seed_le])
-let (vault_pda, _bump) = Address::find_program_address(
-    &[VAULT_SEED_PREFIX, owner_pk.as_ref(), &vault_seed.to_le_bytes()],
-    &agent_vault_program_id,
-);
-
-// 2. Owner initializes vault once (opcode 0, 7,082–16,647 CU for 4–16 polytope rows)
-let init_ix = Instruction {
-    program_id: agent_vault_program_id,
-    accounts: vec![
-        AccountMeta::new(owner_pk, true),
-        AccountMeta::new(vault_pda, false),
-        AccountMeta::new_readonly(solana_system_interface::program::ID, false),
-    ],
-    data: InitVaultArgs {
-        vault_seed,
-        broker_signer: broker_pk.to_bytes(),
-        num_assets: 3,
-        high_water_mark_usd: 100_000_000_000, // $100,000 in USD-micros
-        max_drawdown_bps: 500,                // 5.00% cumulative drawdown cap
-        epoch_spend_cap: 80_000_000_000,      // $80,000 / epoch velocity cap
-        initial_balances,
-        pinned_pools,
-        risk_polytope,
-    }.encode(),
-};
-
-// 3. Untrusted LLM agent submits ONLY closed dCBOR action bytes (zero private keys, zero memos!)
-let action = AgentVaultAction::from_dcbor_bytes(&agent_dcbor_proposal)?;
-
-// 4. keygate broker evaluates DcborTreeAut + drawdown + velocity + convex polytope A x' <= b
-let prepared = policy_engine.evaluate_and_commit(action, &eval_ctx)?;
-
-// 5. Broker builds Farkas dual + primal slack witness and signs ExecuteTypedAction (opcode 2, 13.8k–34.2k CU)
-let (slacks, rhs_dual, lhs_dual) =
-    build_polytope_witness(&polytope_rows, 3, &prepared.witness.post_balances, &dual_weights)?;
-let exec_ix = Instruction {
-    program_id: agent_vault_program_id,
-    accounts: vec![
-        AccountMeta::new_readonly(broker_pk, true),
-        AccountMeta::new(vault_pda, false),
-    ],
-    data: ExecuteTypedActionArgs {
-        action_kind: ACTION_REBALANCE_POLYTOPE,
-        pool_idx: 0,
-        in_asset: 0,
-        out_asset: 1,
-        amount_in,
-        min_amount_out,
-        executed_amount_out,
-        max_slippage_bps: 50,
-        deadline_slot,
-        nonce,
-        pool_id,
-        pre_balances,
-        oracle_prices,
-        slacks,
-        dual_weights,
-        dual_dot_b_minus_s: rhs_dual,
-        dual_dot_at_y_x: lhs_dual,
-    }.encode(),
-};
-```
-
----
-
-## 4. Post-Quantum Threshold Treasury Custody (`qsag`)
-
-For treasuries, Builder Treasury multisigs, or vault owners migrating away from bare Ed25519 keys toward post-quantum threshold governance, pair `dreggference` with `qsag` (`qsag/docs/SOLANA_PQ_CUSTODY.md`):
+For treasuries, Builder Treasury multisigs, or operators migrating away from bare Ed25519 keys toward post-quantum threshold governance, see the companion [`qsag`](https://github.com/emberian/qsag) repository (`qsag/docs/SOLANA_PQ_CUSTODY.md`):
 
 - **Wallet Migration (`QSHEMOW2` / `QSAGZKH2`)**: The legacy Ed25519 owner proves knowledge of its RFC 8032 seed bound to `(genesis_hash, program_id, vault)` and binds the destination to a Shamir threshold JortsPoseidon2 committee (e.g., 2-of-3 or 3-of-4).
 - **Dual Spend Authorization (`5,522 B` staged across 6 packets `<= 1,231 B`)**: Every transfer requires both a **`4,328 B` JortsPoseidon2 threshold signature** from a threshold subset of custodians (with `BeltLatch` + `HemDynamicShamirQuorum` one-use leaf burning) AND a **`1,122 B` Compact1122** one-use signature, staged across five `1,231 B` chunks (`959 B` payload each) and one `999 B` final chunk (`727 B` payload).
-- **Honest SBF Heap Boundary**: While packet staging fits cleanly inside Solana's `1,232 B` transaction MTU, Compact1122's prebuilt `U384` verification tables currently occupy `2,730,000 B` (`~2.6 MiB`), exceeding Solana SBF's `262,144 B` (`256 KiB`) heap cap. On-chain native Compact1122 execution requires streaming/account-backed table storage; today `qsag` custody provides full off-chain quorum/relayer authorization and verifiable audit transcripts (`cargo run --release -p qsag-cli --no-default-features --example solana_pq_treasury`).
+- **Honest SBF Heap Boundary**: While packet staging fits cleanly inside Solana's `1,232 B` transaction MTU, Compact1122's prebuilt `U384` verification tables currently exceed Solana SBF's `256 KiB` heap cap; streaming account-backed SBF verification is tracked in `qsag`.
+
+For off-chain process-isolated non-possession Solana signing (closed `DcborTreeAut` action schema, pinned pool allowlists, spending/velocity/drawdown caps, and audit-before-effect), see the companion [`keygate`](https://github.com/emberian/keygate) repository (`keygate-solana-policy` + `keygate-broker::solana_vault`).
 
 ---
 
@@ -358,7 +283,6 @@ For treasuries, Builder Treasury multisigs, or vault owners migrating away from 
 - [docs/DARK_FBA_GUIDE.md](DARK_FBA_GUIDE.md) — Complete `FBA1` Dark FBA protocol, Farkas LP duality, and custodian clearing guide.
 - [docs/SECURITY_MODEL.md](SECURITY_MODEL.md) — End-to-end threat model, `IND-CPA^D` / verify-before-decrypt, `1,072 B` `ErasureReceipt`, and `AUDIT-1..6`.
 - [docs/CU_BENCHMARKS.md](CU_BENCHMARKS.md) — Measured Solana SBF CU & SOL/USD fee breakdowns for `dreggference-program`.
-- [docs/AGENT_VAULT_CU.md](AGENT_VAULT_CU.md) — Measured SBF CU & adversarial test suite for `dreggference-agent-vault`.
 - [docs/FORMAL_VERIFICATION.md](FORMAL_VERIFICATION.md) — Lean 4 (`v4.36.0`) mechanized theorems & cryptanalytic audit findings.
 - [docs/DEVNET_PREVIEW.md](DEVNET_PREVIEW.md) & [docs/LOCALNET_E2E.md](LOCALNET_E2E.md) — `dreggference-node` runbook & measured localnet E2E results.
-- [docs/VALIDATOR_SMOKE.md](VALIDATOR_SMOKE.md) — Multi-program `solana-test-validator` deployment & live RPC smoke verification log.
+- [docs/VALIDATOR_SMOKE.md](VALIDATOR_SMOKE.md) — 3-program `solana-test-validator` deployment & live RPC smoke verification log.
