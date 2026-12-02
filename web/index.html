@@ -17,7 +17,7 @@
             dreggference
             <span class="pill pill-devnet">DEVNET / LOCALNET RESEARCH PREVIEW</span>
           </h1>
-          <p>Confidential AI Pool, Sealed-Bid Dark FBA (FBA1), Attested Erasure &amp; Convex Risk-Polytope Agent Vaults on Solana</p>
+          <p>Confidential AI Pool, Sealed-Bid Dark FBA (FBA1), PTJ1 Single-Column Fraud Court &amp; Attested Erasure on Solana</p>
         </div>
       </div>
       <div class="topbar-meta">
@@ -52,13 +52,13 @@
           <input id="prog-fba" type="text" placeholder="Optional deployed FBA1 program ID" spellcheck="false">
         </div>
         <div class="field">
-          <label for="prog-vault">dreggference-agent-vault ID</label>
-          <input id="prog-vault" type="text" placeholder="Optional deployed Vault program ID" spellcheck="false">
+          <label for="prog-col">dreggference-col-dispute ID</label>
+          <input id="prog-col" type="text" placeholder="Optional deployed PTJ1 program ID" spellcheck="false">
         </div>
       </div>
 
       <div class="rpc-status-row">
-        <span id="rpc-status-text">Ready in 100% offline real-fixture mode. Select Devnet or Localnet and click Query Live Accounts to inspect on-chain PDAs (DRGCONF1, DRGOPBD1, DRGMODL1, DRGJOB01, FBA1, AGTVLT01).</span>
+        <span id="rpc-status-text">Ready in 100% offline real-fixture mode. Select Devnet or Localnet and click Query Live Accounts to inspect on-chain PDAs (DRGCONF1, DRGOPBD1, DRGMODL1, DRGJOB01, FBA1, PTJ1).</span>
         <span class="mono" id="rpc-slot-text">slot: —</span>
       </div>
 
@@ -98,10 +98,6 @@
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-erasure">
         <span>4. 1,072 B Attested Erasure</span>
         <span class="pill pill-violet">1-of-3 honest</span>
-      </button>
-      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-vault">
-        <span>5. Agent Policy-Guard PDA</span>
-        <span class="pill pill-amber">A x' &lt;= b</span>
       </button>
     </nav>
 
@@ -311,7 +307,6 @@
                 <tr><td class="mono">dreggference-program</td><td class="num">434 KiB</td><td class="num">32,485 (Opt) / 915k peak (vFHE)</td></tr>
                 <tr><td class="mono">dreggference-darkfba</td><td class="num">18 KiB</td><td class="num">24,999 (op 1) / 31,178 (op 2)</td></tr>
                 <tr><td class="mono">dreggference-col-dispute</td><td class="num">32 KiB</td><td class="num">133,564 – 133,567 (K=5120 cell)</td></tr>
-                <tr><td class="mono">dreggference-agent-vault</td><td class="num">62 KiB</td><td class="num">13,879 – 34,183 (4–16 rows)</td></tr>
               </tbody>
             </table>
           </div>
@@ -471,86 +466,27 @@
       </div>
     </section>
 
-    <!-- TAB 4: Agent Risk-Polytope (A x' <= b) Vault Simulator -->
-    <section id="tab-vault" class="tab-panel" role="tabpanel">
-      <div class="grid-4">
-        <div class="kpi">
-          <div class="kpi-label">Portfolio NAV (USD)</div>
-          <div class="kpi-val" id="v-kpi-nav">$100,000.00</div>
-          <div class="kpi-sub" id="v-kpi-hwm">Ratcheted HWM: $100,000.00</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">Drawdown Floor (5.00%)</div>
-          <div class="kpi-val" id="v-kpi-floor">$95,000.00</div>
-          <div class="kpi-sub" id="v-kpi-dd">Current drawdown: 0.00%</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">Epoch Spend / Cap</div>
-          <div class="kpi-val" id="v-kpi-spend">$0 / $80k</div>
-          <div class="kpi-sub" id="v-kpi-epoch">Epoch 1 · Nonce 0</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">SBF Execution Cost</div>
-          <div class="kpi-val">13.8k – 34.2k CU</div>
-          <div class="kpi-sub">4–16 polytope rows · 62 KiB .so</div>
-        </div>
-      </div>
-
-      <div class="card section-gap">
-        <h2>
-          <span>Non-Possession Agent Policy-Guard PDA (`keygate` + `dreggference-agent-vault`)</span>
-          <span class="pill pill-green" id="v-status-pill">HEALTHY</span>
-        </h2>
-        <p class="subtitle">
-          Policy-guard PDA simulator running exact BigInt arithmetic matching <span class="mono">crates/dreggference-agent-vault/src/{wire,processor}.rs</span> (pinned pools, <span class="mono">u128</span> ceil slippage floor, ratcheted HWM drawdown, convex polytope <span class="mono">A x' &lt;= b</span> slacks, and Farkas dual <span class="mono">y^T(b - s) == (A^T y)^T x'</span>; SPL/DEX CPI &amp; on-chain oracle reads are next-stage custody wiring).
-        </p>
-
-        <div class="btn-row" style="margin-bottom: 12px;">
-          <button type="button" class="btn btn-good" id="btn-v-safe">Execute Safe Swap ($10k USDC &rarr; 100 SOL)</button>
-          <button type="button" class="btn btn-danger" id="btn-v-honeypot">Try Honeypot Pool</button>
-          <button type="button" class="btn btn-danger" id="btn-v-slowbleed">Try Slow-Bleed Drawdown</button>
-          <button type="button" class="btn btn-warn" id="btn-v-polytope">Try Polytope Breach (Buy 210 SOL)</button>
-          <button type="button" class="btn btn-warn" id="btn-v-injection">Try Free-Text Memo / Broker Escalation</button>
-          <button type="button" class="btn" id="btn-v-reset">Reset Vault</button>
-        </div>
-
-        <div class="verdict verdict-pass" id="v-verdict">
-          <div class="verdict-title" id="v-verdict-title">READY · Vault Initialized ($100,000 NAV · 2 Pinned Pools · 3 Polytope Rows)</div>
-          <div id="v-verdict-body">Test a legitimate swap or launch a compromised-agent attack to verify deterministic on-chain rejection.</div>
-        </div>
-
-        <div class="grid-2">
-          <div>
-            <h3>Tracked Asset Balances &amp; Convex Risk Polytope (`A x' &lt;= b`)</h3>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr><th>Asset</th><th class="num">Oracle Price</th><th class="num">Balance</th><th class="num">USD Value</th></tr>
-                </thead>
-                <tbody id="v-assets-tbody"></tbody>
-              </table>
-            </div>
-
-            <h3 style="margin-top: 14px;">Exact Primal Slacks &amp; Farkas Dual Witness (`y = [1, 2, 1]`)</h3>
-            <div id="v-polytope-rows" class="phase-list"></div>
-          </div>
-
-          <div>
-            <h3>Drawdown Cushion vs. Ratcheted HWM &amp; Action Audit Log</h3>
-            <div class="kpi" style="margin-bottom: 10px;">
-              <div style="display:flex; justify-content:space-between; font-size:11.5px; margin-bottom:5px;">
-                <span class="mono">Drawdown Cushion Remaining (5.00% Cap)</span>
-                <span class="mono" id="v-dd-label">$5,000.00 above floor</span>
-              </div>
-              <div class="bar-track"><div class="bar-fill" id="v-dd-bar" style="width:100%"></div></div>
-              <div style="font-size:11px; color:var(--text-dim); margin-top:6px;" id="v-farkas-eq">
-                Farkas Dual Check: y^T(b - s) == (A^T y)^T x' = verified
-              </div>
-            </div>
-            <div class="log-box" id="v-log"></div>
-          </div>
-        </div>
-      </div>
+    <section class="card" style="margin-top: 18px;" aria-label="Architecture posters and constellation repositories">
+      <h2>
+        <span>Visual Posters &amp; Constellation Stack</span>
+        <span class="pill">3 Typst Posters · 7 Repositories</span>
+      </h2>
+      <p class="subtitle" style="margin-bottom: 8px;">
+        <strong>Architecture Posters:</strong>
+        <a href="https://github.com/emberian/dreggference/blob/main/posters/01-tokenomics.pdf" class="mono">01-tokenomics.pdf</a> &middot;
+        <a href="https://github.com/emberian/dreggference/blob/main/posters/02-onchain-flows.pdf" class="mono">02-onchain-flows.pdf</a> &middot;
+        <a href="https://github.com/emberian/dreggference/blob/main/posters/03-offchain-crypto.pdf" class="mono">03-offchain-crypto.pdf</a>
+        (<a href="https://github.com/emberian/dreggference/blob/main/posters/README.md">posters/README.md</a>)
+      </p>
+      <p class="subtitle">
+        <strong class="mono">dreggference</strong> (Solana SBF) &middot;
+        <a href="https://emberian.github.io/hfhss/" class="mono">hfhss</a> (Dark-PoUW &amp; 3PC) &middot;
+        <a href="https://github.com/emberian/llama-dark-pouw/tree/dark-pouw" class="mono">llama-dark-pouw</a> (Metal/Vulkan 27B) &middot;
+        <a href="https://emberian.github.io/dsig-v2/" class="mono">dsig-v2</a> (ZK Coprocessors &amp; Dark FBA) &middot;
+        <a href="https://emberian.github.io/panzk/" class="mono">panzk</a> (Pancake zkVM &amp; Passkeys) &middot;
+        <a href="https://emberian.github.io/qsag/" class="mono">qsag</a> (PQ Threshold &amp; Beam) &middot;
+        <a href="https://github.com/emberian/keygate" class="mono">keygate</a> (Isolated Credential &amp; Solana Broker)
+      </p>
     </section>
 
     <footer class="footer">
