@@ -16,10 +16,11 @@ use crate::cheater::noised_a;
 use crate::field::Prime;
 use crate::par::par_map;
 use crate::pouw::*;
-use crate::vulkan_ffi::{GpuBuffer, VkCompute};
+use crate::vulkan_ffi::{GpuBuffer, PipeId, VkCompute};
 use crate::xof::{keccak_p12, RATE};
 
 pub const TILE: usize = 128;
+pub const TM_VARIANTS: [usize; 4] = [16, 32, 64, 128];
 pub const PTQ1_BLOCK_BYTES: usize = 28;
 const BINDINGS: u32 = 8;
 const PUSH_BYTES: usize = 48;
@@ -28,6 +29,7 @@ const F_HASH: u32 = 1;
 const F_RUNSUM: u32 = 2;
 const F_Q: u32 = 4;
 const F_NH: u32 = 8;
+const F_WONLY: u32 = 16;
 
 // ---------------------------------------------------------------------------------------------------------
 // PTQ1_0 codec (`qs[24]`: 16 bytes x 5 trits, 8 bytes x 5 trits; `qh[2]`: 2 bytes x 4 trits; fp16 `d`)
@@ -186,11 +188,23 @@ pub struct PlaneOperands {
 
 /// Header-derived noise and the two left operands for plane `t` of an `A` residue plane (`M x K`).
 pub fn prepare_plane(a_plane: &[u8], h: &Header, t: usize, d: &Dims, f: &Prime) -> PlaneOperands {
+    prepare_plane_opt(Some(a_plane), h, t, d, f)
+}
+
+/// Same as [`prepare_plane`] for the legal `A = 0` zero-activation adversary on a registered weight:
+/// computes `A' = E_L E_R` directly without reading an activation matrix, `P = A' F_L`, and `F_R`.
+pub fn prepare_plane_zero_a(h: &Header, t: usize, d: &Dims, f: &Prime) -> PlaneOperands {
+    prepare_plane_opt(None, h, t, d, f)
+}
+
+fn prepare_plane_opt(a_plane: Option<&[u8]>, h: &Header, t: usize, d: &Dims, f: &Prime) -> PlaneOperands {
     d.check();
     assert_eq!(d.r, TILE, "the kernel is built for r = {TILE}");
-    assert_eq!(a_plane.len(), d.m * d.k);
+    if let Some(a) = a_plane {
+        assert_eq!(a.len(), d.m * d.k);
+    }
     let nz = sample_noise(h, t, d, f);
-    let a1: Vec<u8> = noised_a(Some(a_plane), &to_i16(&nz.el), &nz.er, d, f).into_iter().map(|v| v as u8).collect();
+    let a1: Vec<u8> = noised_a(a_plane, &to_i16(&nz.el), &nz.er, d, f).into_iter().map(|v| v as u8).collect();
     let kt = d.k / d.r;
     let slabs = par_map(kt, |l| {
         let mut slab = vec![0u8; d.m * d.r];
@@ -275,17 +289,20 @@ fn record(st: &mut MineStats, z: u64, target: u64, at: (u16, u16, u16, u8, u8)) 
 }
 
 /// CPU model of the kernel: centered int8 operands, the `[A'_l | P_l] [W_l ; F_{R,j}]` product per slab, PTQ1_0
-/// decode with integer scales, midstate tickets. Returns `C'` (`M x N`, values `< p`) and the mining statistics.
+/// decode with integer scales, midstate tickets. Supports any `M` divisible by `SUB_R = 16` (including short last
+/// row tiles). Returns `C'` (`M x N`, values `< p`) and the mining statistics.
 pub fn mine_plane_ptq1_cpu(
     ops: &PlaneOperands, w: &Ptq1Weight, d: &Dims, tm: TranscriptMode, dm: DigestMode, target: u64, do_hash: bool,
 ) -> (Vec<u32>, MineStats) {
+    d.check();
     assert_eq!((w.k, w.n, d.r), (d.k, d.n, TILE));
-    assert_eq!(d.m % TILE, 0, "the PTQ1_0 dataflow model covers full {TILE}-row tiles only");
-    let (r, p, mt, kt, nt) = (TILE, ops.p, d.m / TILE, d.k / TILE, d.n / TILE);
+    let (r, p, mt, kt, nt) = (TILE, ops.p, d.row_tiles(), d.k / TILE, d.n / TILE);
     let tiles = par_map(mt * nt, |ij| {
         let (i, j) = (ij / nt, ij % nt);
-        let mut csum = vec![0u32; r * r];
-        let mut bytes = vec![0u8; r * r];
+        let rows = d.rows_in_tile(i);
+        let n_su = d.strips_in_tile(i);
+        let mut csum = vec![0u32; rows * r];
+        let mut bytes = vec![0u8; rows * r];
         let mut st = MineStats { best: u64::MAX, ..Default::default() };
         // W_l and F_{R,j} as centered columns of the right operand.
         let mut rhs = vec![0i32; 2 * r * r];
@@ -296,7 +313,7 @@ pub fn mine_plane_ptq1_cpu(
                     rhs[(r + dd) * r + v] = center(ops.fr[dd * d.n + j * r + v], p);
                 }
             }
-            for u in 0..r {
+            for u in 0..rows {
                 let row = (i * r + u) * d.k + l * r;
                 let mut acc = [0i32; TILE];
                 for dd in 0..r {
@@ -317,7 +334,7 @@ pub fn mine_plane_ptq1_cpu(
                 }
             }
             if do_hash {
-                for s in 0..64 {
+                for s in 0..(8 * n_su) {
                     let (su, sv) = (s / 8, s % 8);
                     let mut sub = [0u8; 256];
                     for row in 0..SUB_R {
@@ -343,12 +360,42 @@ fn assemble(tiles: Vec<(Vec<u32>, MineStats)>, d: &Dims) -> (Vec<u32>, MineStats
     let mut total = MineStats { best: u64::MAX, ..Default::default() };
     for (ij, (ct, st)) in tiles.into_iter().enumerate() {
         let (i, j) = (ij / nt, ij % nt);
-        for row in 0..r {
+        let rows = d.rows_in_tile(i);
+        for row in 0..rows {
             c[(i * r + row) * d.n + j * r..(i * r + row) * d.n + (j + 1) * r].copy_from_slice(&ct[row * r..(row + 1) * r]);
         }
         total = total.merge(st);
     }
     (c, total)
+}
+
+/// CPU denoise matching the GPU `F_WONLY` formula `C = C' - (A' - A) W - (sum_l P_l) F_R mod p`
+/// on the first `n_out` rows (optimal when `n_out < r`, bit-identical to [`crate::cheater::denoise_plane_honest`]).
+pub fn denoise_plane_ptq1_short_cpu(
+    a_plane: &[u8], ops: &PlaneOperands, w: &Ptq1Weight, d: &Dims, f: &Prime, c_prime: &[u8], n_out: usize,
+) -> Vec<u32> {
+    assert!(n_out <= d.m && c_prime.len() >= n_out * d.n);
+    let kt = d.k / TILE;
+    // D = A' - A mod p (`n_out x K`), S = sum_l P_l mod p (`n_out x 128`).
+    let mut s_mat = vec![0u8; n_out * TILE];
+    for u in 0..n_out {
+        for l in 0..kt {
+            let off = u * d.k + l * TILE;
+            for c in 0..TILE {
+                s_mat[u * TILE + c] = f.add(s_mat[u * TILE + c] as u32, ops.pl[off + c] as u32) as u8;
+            }
+        }
+    }
+    let sfr = matmul_mod(&s_mat, n_out, &ops.fr, TILE, d.n, f);
+    let mut d_mat = vec![0u8; n_out * d.k];
+    for idx in 0..n_out * d.k {
+        d_mat[idx] = f.sub(ops.a1[idx] as u32, a_plane[idx] as u32) as u8;
+    }
+    let w_res = w.residue_plane(f);
+    let dw = matmul_mod(&d_mat, n_out, &w_res, d.k, d.n, f);
+    (0..n_out * d.n)
+        .map(|idx| f.sub(f.sub(c_prime[idx] as u32, dw[idx]), sfr[idx]))
+        .collect()
 }
 
 /// The canonical CPU miner ([`crate::cheater::mine_plane_fused`]) on the same plane: `A'` from `ops`,
@@ -381,26 +428,74 @@ pub struct GpuPlane {
     pub kernel_ms: f64,
     /// Host-to-device copy time of the plane operands.
     pub upload_ms: f64,
+    /// Row-tile variant (`TM in {16, 32, 64, 128}`) dispatched for this call.
+    pub tm_used: usize,
 }
 
-/// The `dpw_mine` pipeline and its device buffers (weights stay resident across planes and calls).
+fn spv_words(spv: &[u8]) -> Result<Vec<u32>, String> {
+    if spv.len() % 4 != 0 {
+        return Err(format!("SPIR-V length {} is not a multiple of 4", spv.len()));
+    }
+    Ok(spv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+}
+
+/// The `dpw_mine` pipeline family (`TM in {16, 32, 64, 128}`) and its device buffers
+/// (weights stay resident across planes, `TM` variants, and calls).
 pub struct VulkanMiner {
     vk: VkCompute,
+    /// Loaded pipelines indexed by `TM_VARIANTS` order (`[16, 32, 64, 128]`).
+    pipes: [Option<PipeId>; 4],
     // a1, pl, wb, wq, fr, mid, cout, bout
     bufs: [Option<GpuBuffer>; 8],
     weight: Option<(usize, usize)>,
 }
 
 impl VulkanMiner {
-    /// Build the pipeline from a SPIR-V module compiled from `shaders/dpw_mine.comp`; `int_dot` must be set for
-    /// the `-DDPW_DOT4` build (packed int8 dot products) and enables the matching device feature.
+    /// Build a single `TM = 128` pipeline from a SPIR-V module compiled from `shaders/dpw_mine.comp`;
+    /// `int_dot` must be set for the `-DDPW_DOT4` build (packed int8 dot products).
     pub fn new(spv: &[u8], int_dot: bool) -> Result<Self, String> {
-        if spv.len() % 4 != 0 {
-            return Err(format!("SPIR-V length {} is not a multiple of 4", spv.len()));
+        Self::new_with_variants(&[(TILE, spv)], int_dot)
+    }
+
+    /// Build a multi-`TM` miner from `(tm, spv_bytes)` pairs (`tm in {16, 32, 64, 128}`).
+    /// Requires at least `tm = 128` so arbitrary `M` multiples of 16 are supported; shorter `TM`
+    /// variants (`16, 32, 64`) cut compute and hashing work proportionally for small `M <= 64`.
+    pub fn new_with_variants(variants: &[(usize, &[u8])], int_dot: bool) -> Result<Self, String> {
+        if !variants.iter().any(|&(tm, _)| tm == TILE) {
+            return Err(format!("VulkanMiner::new_with_variants requires a TM = {TILE} SPIR-V variant"));
         }
-        let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        let vk = VkCompute::new(&words, BINDINGS, PUSH_BYTES as u32, int_dot)?;
-        Ok(Self { vk, bufs: Default::default(), weight: None })
+        let mut vk = VkCompute::open(int_dot)?;
+        let mut pipes = [None; 4];
+        for &(tm, spv) in variants {
+            let slot = TM_VARIANTS
+                .iter()
+                .position(|&x| x == tm)
+                .ok_or_else(|| format!("unsupported TM variant {tm}; expected one of {TM_VARIANTS:?}"))?;
+            let words = spv_words(spv)?;
+            pipes[slot] = Some(vk.add_pipeline(&words, BINDINGS, PUSH_BYTES as u32)?);
+        }
+        Ok(Self { vk, pipes, bufs: Default::default(), weight: None })
+    }
+
+    /// Picks the smallest loaded `TM` variant that fits `m` rows in a single row tile (`TM >= m`),
+    /// or `TM = 128` for `m > 64` or when shorter variants were not loaded.
+    pub fn selected_tm(&self, m: usize) -> usize {
+        if m <= TILE {
+            for (slot, &tm) in TM_VARIANTS.iter().enumerate() {
+                if m <= tm && self.pipes[slot].is_some() {
+                    return tm;
+                }
+            }
+        }
+        TILE
+    }
+
+    fn select_pipe(&self, m: usize) -> Result<(usize, PipeId), String> {
+        let tm = self.selected_tm(m);
+        let slot = TM_VARIANTS.iter().position(|&x| x == tm).unwrap();
+        self.pipes[slot]
+            .map(|p| (tm, p))
+            .ok_or_else(|| format!("TM = {tm} pipeline not loaded"))
     }
 
     pub fn device_name(&self) -> &str {
@@ -431,7 +526,7 @@ impl VulkanMiner {
         r
     }
 
-    /// Upload the PTQ1_0 blocks and group scales once; every later plane reads them.
+    /// Upload the PTQ1_0 blocks and group scales once; every later plane and `TM` variant reads them.
     pub fn load_weight(&mut self, w: &Ptq1Weight) -> Result<(), String> {
         self.upload(2, &w.blocks)?;
         let q: Vec<u8> = w.q.iter().map(|&v| v as u8).collect();
@@ -440,7 +535,7 @@ impl VulkanMiner {
         Ok(())
     }
 
-    /// Mine one plane. `n_out <= M` rows of `C'` are written back.
+    /// Mine one plane (`M` any positive multiple of `SUB_R = 16`). `n_out <= M` rows of `C'` are written back.
     #[allow(clippy::too_many_arguments)]
     pub fn mine_plane(
         &mut self, ops: &PlaneOperands, d: &Dims, tm: TranscriptMode, dm: DigestMode, target: u64, do_hash: bool,
@@ -450,18 +545,17 @@ impl VulkanMiner {
         if d.r != TILE {
             return Err(format!("kernel tile is {TILE}, dims ask for r = {}", d.r));
         }
-        if d.m % TILE != 0 {
-            return Err(format!("this host drives full {TILE}-row tiles only; M = {} has a short last row tile", d.m));
-        }
         if self.weight != Some((d.k, d.n)) {
             return Err(format!("loaded weight {:?} does not match K x N = {} x {}", self.weight, d.k, d.n));
         }
         if n_out > d.m || ops.a1.len() != d.m * d.k || ops.pl.len() != d.m * d.k || ops.fr.len() != d.r * d.n {
             return Err("plane operand shapes do not match the dims".into());
         }
-        if d.m / TILE > 65535 || d.n / TILE > 65535 || d.k / TILE > 65535 {
+        let (mt, nt) = (d.row_tiles(), d.n / TILE);
+        if mt > 65535 || nt > 65535 || d.k / TILE > 65535 {
             return Err("grid exceeds the 16-bit tile indices of the ticket".into());
         }
+        let (tm_used, pipe) = self.select_pipe(d.m)?;
         let flags = (if do_hash { F_HASH } else { 0 })
             | (if tm == TranscriptMode::RunningSum { F_RUNSUM } else { 0 })
             | F_Q
@@ -483,13 +577,8 @@ impl VulkanMiner {
         }
         self.upload(5, &mid)?;
         let upload_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let (mt, nt) = (d.m / TILE, d.n / TILE);
-        self.ensure(6, n_out * d.n)?;
+        self.ensure(6, (n_out * d.n).max(4))?;
         self.ensure(7, mt * nt * 6 * 4)?;
-        {
-            let refs: Vec<&GpuBuffer> = self.bufs.iter().map(|b| b.as_ref().unwrap()).collect();
-            self.vk.bind(&refs)?;
-        }
         let push: [u32; 12] = [
             d.m as u32,
             d.k as u32,
@@ -505,13 +594,21 @@ impl VulkanMiner {
             0,
         ];
         let push_bytes: Vec<u8> = push.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let kernel_ms = self.vk.dispatch(&push_bytes, nt as u32, mt as u32)?;
+        let bufs: Vec<GpuBuffer> = self.bufs.iter_mut().map(|b| b.take().unwrap()).collect();
+        let refs: Vec<&GpuBuffer> = bufs.iter().collect();
+        let dispatch_res = self.vk.run(pipe, &refs, &push_bytes, [nt as u32, mt as u32, 1]);
+        for (slot, b) in bufs.into_iter().enumerate() {
+            self.bufs[slot] = Some(b);
+        }
+        let kernel_ms = dispatch_res?;
 
         let mut c_prime = vec![0u8; n_out * d.n];
-        let cb = self.bufs[6].take().unwrap();
-        let r = self.vk.download(&cb, &mut c_prime);
-        self.bufs[6] = Some(cb);
-        r?;
+        if n_out > 0 {
+            let cb = self.bufs[6].take().unwrap();
+            let r = self.vk.download(&cb, &mut c_prime);
+            self.bufs[6] = Some(cb);
+            r?;
+        }
         let mut best_raw = vec![0u8; mt * nt * 24];
         let bb = self.bufs[7].take().unwrap();
         let r = self.vk.download(&bb, &mut best_raw);
@@ -532,7 +629,94 @@ impl VulkanMiner {
             };
             stats = stats.merge(tile);
         }
-        Ok(GpuPlane { c_prime, stats, kernel_ms, upload_ms })
+        Ok(GpuPlane { c_prime, stats, kernel_ms, upload_ms, tm_used })
+    }
+
+    /// Plain `A * W mod p` on GPU (`F_WONLY | F_Q`, Half 1 only, no hashing).
+    /// `a_mat` has `m_pad * K` bytes (`m_pad % 16 == 0`), returns the first `n_out` rows (`n_out * N` bytes) and kernel ms.
+    pub fn mul_weight_only(&mut self, a_mat: &[u8], m_pad: usize, k: usize, n: usize, p: u32, n_out: usize) -> Result<(Vec<u8>, f64), String> {
+        if m_pad == 0 || m_pad % SUB_R != 0 || a_mat.len() != m_pad * k || n_out > m_pad {
+            return Err("mul_weight_only: invalid shapes".into());
+        }
+        if self.weight != Some((k, n)) {
+            return Err(format!("loaded weight {:?} does not match K x N = {} x {}", self.weight, k, n));
+        }
+        let mt = m_pad.div_ceil(TILE);
+        let nt = n / TILE;
+        let (_, pipe) = self.select_pipe(m_pad)?;
+        self.upload(0, a_mat)?;
+        // Ensure all 8 bindings exist (unused bindings in F_WONLY still need valid descriptors).
+        for slot in [1, 4, 5] {
+            self.ensure(slot, 16)?;
+        }
+        self.ensure(6, (n_out * n).max(4))?;
+        self.ensure(7, mt * nt * 6 * 4)?;
+        let push: [u32; 12] = [
+            m_pad as u32,
+            k as u32,
+            n as u32,
+            n_out as u32,
+            p,
+            0,
+            F_Q | F_WONLY,
+            (k / TILE) as u32,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let push_bytes: Vec<u8> = push.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bufs: Vec<GpuBuffer> = self.bufs.iter_mut().map(|b| b.take().unwrap()).collect();
+        let refs: Vec<&GpuBuffer> = bufs.iter().collect();
+        let dispatch_res = self.vk.run(pipe, &refs, &push_bytes, [nt as u32, mt as u32, 1]);
+        for (slot, b) in bufs.into_iter().enumerate() {
+            self.bufs[slot] = Some(b);
+        }
+        let kernel_ms = dispatch_res?;
+        let mut out = vec![0u8; n_out * n];
+        if n_out > 0 {
+            let cb = self.bufs[6].take().unwrap();
+            let r = self.vk.download(&cb, &mut out);
+            self.bufs[6] = Some(cb);
+            r?;
+        }
+        Ok((out, kernel_ms))
+    }
+
+    /// GPU-accelerated exact denoising `C = C' - (A' - A) W - (sum_l P_l) F_R mod p` on rows `0..n_out`.
+    /// Uses `F_WONLY` on GPU for `(A' - A) W` and one skinny CPU `n_out x 128 x N` product for `(sum_l P_l) F_R`.
+    /// Returns denoised `C` (`n_out * N` values `< p`) and GPU kernel time in ms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_plane_gpu(
+        &mut self, a_plane: &[u8], ops: &PlaneOperands, d: &Dims, f: &Prime, c_prime: &[u8], n_out: usize,
+    ) -> Result<(Vec<u32>, f64), String> {
+        if n_out == 0 {
+            return Ok((Vec::new(), 0.0));
+        }
+        if n_out > d.m || c_prime.len() < n_out * d.n || a_plane.len() < n_out * d.k {
+            return Err("denoise_plane_gpu: shape mismatch".into());
+        }
+        let m_den = n_out.div_ceil(SUB_R) * SUB_R;
+        let mut d_mat = vec![0u8; m_den * d.k];
+        for idx in 0..n_out * d.k {
+            d_mat[idx] = f.sub(ops.a1[idx] as u32, a_plane[idx] as u32) as u8;
+        }
+        let (dw, kernel_ms) = self.mul_weight_only(&d_mat, m_den, d.k, d.n, f.p, n_out)?;
+        let kt = d.k / TILE;
+        let mut s_mat = vec![0u8; n_out * TILE];
+        for u in 0..n_out {
+            for l in 0..kt {
+                let off = u * d.k + l * TILE;
+                for c in 0..TILE {
+                    s_mat[u * TILE + c] = f.add(s_mat[u * TILE + c] as u32, ops.pl[off + c] as u32) as u8;
+                }
+            }
+        }
+        let sfr = matmul_mod(&s_mat, n_out, &ops.fr, TILE, d.n, f);
+        let out = (0..n_out * d.n)
+            .map(|idx| f.sub(f.sub(c_prime[idx] as u32, dw[idx] as u32), sfr[idx]))
+            .collect();
+        Ok((out, kernel_ms))
     }
 }
 
@@ -728,5 +912,45 @@ mod tests {
             assert_ne!(ticket_at(&c0, su), ticket_at(&c1, su));
         }
         assert_eq!(s0.subtiles, 64);
+    }
+
+    #[test]
+    fn short_row_tiles_and_gpu_denoise_formula_match_canonical_cpu() {
+        use crate::cheater::denoise_plane_honest;
+        let (k, n) = (256usize, 256usize);
+        let raw = stream_bytes(b"short-tm-w", 2 * k * n);
+        let mut w = vec![0i8; k * n];
+        for kk in 0..k {
+            for c in 0..n {
+                let q = 1 + (raw[(kk / 128) * n + c] % 31) as i8;
+                w[kk * n + c] = ((raw[k * n + kk * n + c] % 3) as i8 - 1) * q;
+            }
+        }
+        let pw = Ptq1Weight::from_int_weight(&w, k, n).unwrap();
+        let f = Prime::new(251);
+        let wres = pw.residue_plane(&f);
+        for &m in &[16usize, 32, 48, 64, 144] {
+            let d = Dims { m, k, n, r: 128 };
+            let a: Vec<u8> = stream_bytes(&[b's', m as u8], m * k).iter().map(|&b| (b as u32 % f.p) as u8).collect();
+            let job = Job::commit(d, vec![f], vec![a.clone()], vec![wres.clone()]);
+            let h = Header { sigma: [0x11; 32], eta: 7, root: job.root() };
+            let ops = prepare_plane(&a, &h, 0, &d, &f);
+            let (c_ref, st_ref, _) = cpu_reference_plane(&ops, &wres, &h, &d, &f, TranscriptMode::ProductTile, DigestMode::TurboShake256, u64::MAX >> 4);
+            let (c_mod, st_mod) = mine_plane_ptq1_cpu(&ops, &pw, &d, TranscriptMode::ProductTile, DigestMode::TurboShake256, u64::MAX >> 4, true);
+            assert_eq!(c_mod, c_ref, "M={m} C'");
+            assert_eq!(st_mod, st_ref, "M={m} stats");
+            assert_eq!(st_mod.subtiles, d.transcript_subtiles() as u64);
+            // Verify short GPU-style denoise formula equals canonical denoise on active prefix `n_out = 4`.
+            let c_bytes: Vec<u8> = c_mod.iter().map(|&v| v as u8).collect();
+            let c_den_short = denoise_plane_ptq1_short_cpu(&a, &ops, &pw, &d, &f, &c_bytes, 4);
+            let c_den_canon = denoise_plane_honest(&job, &h, 0, c_ref);
+            assert_eq!(c_den_short, c_den_canon[..4 * n], "M={m} short denoise");
+            let c_bare = bare_plane(&job, 0);
+            assert_eq!(c_den_short, c_bare[..4 * n], "M={m} equals A * W mod p");
+            // Verify prepare_plane_zero_a matches prepare_plane on zero matrix.
+            let z_ops = prepare_plane_zero_a(&h, 0, &d, &f);
+            let z_ref = prepare_plane(&vec![0u8; m * k], &h, 0, &d, &f);
+            assert_eq!((z_ops.a1, z_ops.pl, z_ops.fr), (z_ref.a1, z_ref.pl, z_ref.fr));
+        }
     }
 }

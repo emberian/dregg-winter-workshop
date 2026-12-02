@@ -19,6 +19,7 @@
 
 pub mod barrett;
 pub mod bonsai_ternary_pouw;
+pub mod bounty_pool;
 pub mod c127_bootstrap;
 pub mod c127_coeff_gemm;
 pub mod c127_ctct_lora;
@@ -38,6 +39,7 @@ pub mod keccak_x4;
 pub mod limb_gemm;
 pub mod lpn_digits;
 pub mod lpn_mask;
+pub mod lpn_pouw;
 pub mod par;
 pub mod pouw;
 pub mod proof_freivalds;

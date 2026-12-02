@@ -28,6 +28,7 @@ import Hfhss.ConcreteSecurity.SamplerLink
 import Hfhss.ConcreteSecurity.Shipped.PrimalHybridRows
 import Hfhss.MaskBinding
 import Hfhss.LpnMask
+import Hfhss.LpnPouw
 import Hfhss.LpnDigits
 import Hfhss.RssWeights
 import Hfhss.MaxFreeSoftmax
