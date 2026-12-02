@@ -53,10 +53,8 @@ leveled `C127` RNS-CKKS):
      actual measured `61.7–62.5`-bit private-LoRA noise (`docs/SECURITY_MODEL.md`) and joint-vector
      `sqrt(d_model * N)` TVD scaling (`c127_bootstrap.rs::dyadic_flood_log2_s`):
      exact CRT rounding (`≥ 26` bits headroom on `L = 3`, where flooding cannot fit) vs. joint-vector
-     Li-Micciancio flooding (`s_flood^2 ≥ 2^lambda * (d_model * N) * B_eval^2`, fitting `L = 6`
-     with honest `42`-bit headroom at `d_model = 64, N = 18432` and `39`-bit headroom at Bonsai
-     `d_model = 5120, N = 18432`) or per-session ephemeral key rotation (`ephemeral_key_cross_session_independence`).
--/
+     flooding subject to the dyadic sampler cap (`log2_s ≤ 118`). The measured-noise 64-bit
+     joint bound exceeds this cap even on the six-prime chain. -/
 
 namespace Hfhss.IndCpaDAndVerifyBeforeDecrypt
 
@@ -1159,10 +1157,9 @@ set_option exponentiation.threshold 1024 in
          headroom above `62.5b` noise (`2^26 * c127MeasuredNoiseHi < Q / 2`), whereas even 40-bit
          joint-vector flooding at `61.7b` noise EXCEEDS `Q / 2` (forcing exact CRT rounding or
          ephemeral keys on `L = 3`!);
-       - `L = 6` (`deployedRns30_n1024_L6_P2`, `Q ≈ 2^180`) fits 64-bit joint-vector flooding
-         (`stat_sec = 64`) above `62.5b` noise × `sqrt(64 * 18432)` (`10.08b` vector scaling,
-         total `136.58b`) with exact honest headroom `42 < headroom < 43` bits (and `> 39` bits
-         for Bonsai `d_model = 5120, N = 18432`), matching `dyadic_flood_log2_s(32, 64 * 18432, 8.0) = 46`. -/
+       - At both exposed vector sizes, even the largest dyadic scale supported by the sampler
+         is too small for the 64-bit joint bound. At noise bound 8 and statistical target 32,
+         the smaller vector instead needs an executable exponent of 46. -/
 theorem c127_approx_requires_rounding_or_flooding
     (lambda B_eval d_model N L_flood s_flood : Nat)
     (hlam : 2 ≤ lambda) (hB : 0 < B_eval) (hM : 1 ≤ d_model * N) :
@@ -1202,12 +1199,9 @@ theorem c127_approx_requires_rounding_or_flooding
       (deployedRns30_n512_L3_P1.Q / 2) ^ 2 <
         (2 ^ 40) ^ 2 * c127JointCoeffs64 * c127MeasuredNoiseLo ^ 2) ∧
      (deployedRns30_n1024_L6_P2.Valid ∧
-      (2 ^ 42) ^ 2 * ((2 ^ 64) ^ 2 * c127JointCoeffs64 * c127MeasuredNoiseHi ^ 2) <
-        (deployedRns30_n1024_L6_P2.Q / 2) ^ 2 ∧
-      (deployedRns30_n1024_L6_P2.Q / 2) ^ 2 <
-        (2 ^ 43) ^ 2 * ((2 ^ 64) ^ 2 * c127JointCoeffs64 * c127MeasuredNoiseHi ^ 2) ∧
-      (2 ^ 39) ^ 2 * ((2 ^ 64) ^ 2 * c127JointCoeffsBonsai * c127MeasuredNoiseHi ^ 2) <
-        (deployedRns30_n1024_L6_P2.Q / 2) ^ 2 ∧
+      (2 ^ 118) ^ 2 < (2 ^ 64) ^ 2 * c127JointCoeffs64 * c127MeasuredNoiseLo ^ 2 ∧
+      (2 ^ 118) ^ 2 < (2 ^ 64) ^ 2 * c127JointCoeffsBonsai * c127MeasuredNoiseLo ^ 2 ∧
+      46 ≤ 118 ∧
       ((2 ^ 32) ^ 2 * c127JointCoeffs64 * 8 ^ 2 ≤ (2 ^ 46) ^ 2 ∧
        (2 ^ 45) ^ 2 < (2 ^ 32) ^ 2 * c127JointCoeffs64 * 8 ^ 2))) := by
   refine ⟨?_, ⟨?_, ?_, ?_⟩, ⟨?_, ?_, ?_⟩, ⟨?_, ?_, ?_⟩⟩

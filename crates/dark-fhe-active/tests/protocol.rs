@@ -2,6 +2,8 @@
 //! The whole protocol with three custodians in one process, and every deviation of the malicious-custodian
 //! suite against the strict verifier and against the verifier with the matching check removed.
 
+#![cfg(feature = "fault-injection")]
+
 use dark_fhe_active::coheld::{next, prev, PartialDec};
 use dark_fhe_active::decrypt::{client_open, client_split, Release};
 use dark_fhe_active::gate::{Policy, Reject};
@@ -19,6 +21,10 @@ fn h(label: &[u8], a: u64, b: u64) -> Digest {
     let mut t = Ts::new(ds::SEED);
     t.absorb(label).absorb_u64(a).absorb_u64(b);
     t.digest()
+}
+
+fn fresh_key_id() -> u64 {
+    u64::from_le_bytes(dark_pouw::xof::from_os_rng()[..8].try_into().unwrap()) >> 4
 }
 
 fn custodians(policy: Policy, run: u64) -> [Custodian; 3] {
@@ -157,7 +163,8 @@ fn product(x: &[i64], w: &IntWeight) -> Vec<i64> {
 }
 
 fn ready_with(policy: Policy, deviate_key: Option<usize>) -> ([Custodian; 3], IntWeight) {
-    let mut cs = custodians(policy, 0);
+    let run = fresh_key_id();
+    let mut cs = custodians(policy, run);
     if let Some(o) = deviate_key {
         cs[o].deviate_key();
     }
@@ -263,7 +270,7 @@ fn rejects_without_the_settlement_a_wrong_miner_product_is_opened() {
 fn repeated_and_older_batches_retire_the_key() {
     let split = client_split(&message(3), &h(b"client", 5, 0));
     for stale in [4, 5] {
-        let mut cs = custodians(Policy::STRICT, 0);
+        let mut cs = custodians(Policy::STRICT, fresh_key_id());
         let input = ClientInput::for_custodian(&split, 0);
         cs[0].begin_batch(5, T, input.clone()).unwrap();
         assert_eq!(cs[0].begin_batch(stale, T, input.clone()), Err(Reject::Stale));

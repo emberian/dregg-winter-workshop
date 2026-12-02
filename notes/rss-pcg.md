@@ -24,7 +24,7 @@ triples for the dark matmul, opening `X - A` and `W - B` per product).
    every `b` (Bonsai 27B layer: `|W| ~ 3.9e8`). No measurement can move this; the cell is closed by the formula.
    Scope of that conclusion: fresh-`B` Beaver products against a reused weight at decode-sized batches. It says
    nothing about the PCG.
-2. **Variant built here (the strongest one found, agreed with Grok as the decisive experiment): the weight
+2. **Variant built here (the strongest one found): the weight
    layout.** The same twisted algebra, with the slot bits split into a batch slot `r`, an inner slice `i` and a
    column block `j`. Left samples (activation masks) live in the subalgebra of the subgroup trivial on `j`,
    right samples (weight masks) in the one trivial on `r`; characters of `H` restrict, so slot `(r, i, j)` holds
@@ -111,10 +111,10 @@ per triple falls as `1/N`).
 
 ## Review rounds
 
-- Devin (79d1085..b7d089f): the vector DPF packed control bits in a `u32` (wrong leaves at 17+ levels; fixed by
+- 79d1085..b7d089f: the vector DPF packed control bits in a `u32` (wrong leaves at 17+ levels; fixed by
   another lane in 41f1117, covered here by a 2^21 test); layout and scatter memory (fixed in f54453e); unchecked
   shapes in `validate`; traffic per batch in the bench.
-- Grok (at f54453e): f54453e had dropped the bucket-size bound (restored in 6be05e0); doc fixes on `a, a'`, the
+- f54453e: f54453e had dropped the bucket-size bound (restored in 6be05e0); doc fixes on `a, a'`, the
   leaf-word count and the subgroup hardness; `A_h` is pseudorandom only within the left subalgebra, so `D` is
   opened once per `(r, i)`.
 

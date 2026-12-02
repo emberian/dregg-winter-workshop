@@ -166,7 +166,7 @@ a few microseconds at 2-5 POPS of dense int8/FP8. On every listed device the per
 is set by the verified gates (SwiGLU, top-k rounds) and the link, not by which experts are read: dlsn's privacy over
 leaky costs about one extra HBM pass over the experts per batch and 1.2 MB per token on the wire.
 
-## Review findings (Grok, 2026-11-30) and their fixes
+## Review findings (2026-11-30) and their fixes
 
 - **P0, PIR (fixed in code and tested).** The range check of the dealer's offset `h` proves it only up to its slack,
   which includes `h = -1`; with `r = V - 1` the opening `z = i + V (h + 1) - r` went negative, wrapped `p61`, and
@@ -183,7 +183,6 @@ bound is `|delta| <= 403,285`, 38% of the domain.
   2.5 is read from the checkpoint's `config.json` (with the router's other hyperparameters checked) instead of
   assumed. Not addressed: the open-count test counts `open_all` only (PIR's masked `z` opening goes through
   `open_pair` by design), and PIR's negative tests require an abort without naming the check stage.
-- Devin's review could not run (its weekly quota was exhausted).
 
 ## Open
 

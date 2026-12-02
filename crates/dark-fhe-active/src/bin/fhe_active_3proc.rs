@@ -270,6 +270,7 @@ fn custodian_main(me: usize, dir: &Path, a: &Args) {
     let (tag, kb) = p.from_hub("setup/key-id");
     let key_id: Digest = p.parse("setup/key-id", kb.try_into().ok().filter(|_| tag == KEYID));
     let mut cu = Custodian::new(me, a.k, seeds, key_id, policy);
+    #[cfg(feature = "fault-injection")]
     if dev == "wrong-key" {
         cu.deviate_key();
     }
@@ -292,7 +293,10 @@ fn custodian_main(me: usize, dir: &Path, a: &Args) {
         let input: ClientInput = p.parse("batch/input", wire::client_input_from(&ib));
         p.check("batch/input", cu.begin_batch(batch, a.t, input).map(|_| ()));
         let r = p.time("body_share", || cu.body());
-        let mut body = p.check("batch/body", r);
+        let body = p.check("batch/body", r);
+        #[cfg(feature = "fault-injection")]
+        let mut body = body;
+        #[cfg(feature = "fault-injection")]
         if dev == "wrong-body" {
             // One unit of the plaintext entry `(0, 9)`.
             let delta = cu.plan().expect("plan").jr.delta();
@@ -396,11 +400,12 @@ fn run_scenario(exe: &Path, a: &Args) -> Outcome {
     let t0 = Instant::now();
     let mut children: Vec<std::process::Child> = (0..3)
         .map(|id| {
-            std::process::Command::new(exe)
-                .args(["--custodian", &id.to_string(), "--dir", dir.to_str().unwrap()])
-                .args(["--k", &a.k.to_string(), "--n", &a.n.to_string(), "--t", &a.t.to_string(), "--threads", &a.threads.to_string()])
-                .args(["--weaken", &a.weaken, "--deviate", &a.deviate])
-                .spawn()
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(["--custodian", &id.to_string(), "--dir", dir.to_str().unwrap()])
+                .args(["--k", &a.k.to_string(), "--n", &a.n.to_string(), "--t", &a.t.to_string(), "--threads", &a.threads.to_string()]);
+            #[cfg(feature = "fault-injection")]
+            cmd.args(["--weaken", &a.weaken, "--deviate", &a.deviate]);
+            cmd.spawn()
                 .expect("spawn custodian")
         })
         .collect();
@@ -547,6 +552,11 @@ fn outcome_json(class: &str, weaken: &str, o: &Outcome, a: &Args) -> String {
 
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
+    #[cfg(not(feature = "fault-injection"))]
+    if argv.iter().any(|s| matches!(s.as_str(), "--suite" | "--weaken" | "--deviate")) {
+        eprintln!("diagnostic flags require fault-injection");
+        std::process::exit(2);
+    }
     let get = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1)).cloned();
     let num = |name: &str, default: usize| get(name).map_or(default, |v| v.parse().expect("number"));
     let mut a = Args {

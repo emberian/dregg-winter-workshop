@@ -232,7 +232,7 @@ the Mac after every change.
   scaled by the token's cumulative decay.
 * `final_bit_dealer`: the dealer of the last truncation deals a non-bit mask bit with consistent MACs. The real
   checker rejects it at the final flush; without that flush (the construction before a2108ab) the client's output MAC
-  accepts an output off by the injected amount. Found by the Grok review (P0).
+  accepts an output off by the injected amount.
 
 ## 7. Open
 

@@ -542,9 +542,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.fingerprint_tau_forgery_count
 
-/-- info: 'Hfhss.ActiveFhe.fingerprint_tau8_forgery_f229' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.ActiveFhe.fingerprint_tau17_forgery_f229' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.fingerprint_tau8_forgery_f229
+#print axioms Hfhss.ActiveFhe.fingerprint_tau17_forgery_f229
 
 /-- info: 'Hfhss.ActiveFhe.rejects_fingerprint_known_key' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -578,13 +578,13 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.fingerprint_tau_forgery_zq5
 
-/-- info: 'Hfhss.ActiveFhe.zq5_tau8_fraction' does not depend on any axioms -/
+/-- info: 'Hfhss.ActiveFhe.zq5_tau17_fraction' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.zq5_tau8_fraction
+#print axioms Hfhss.ActiveFhe.zq5_tau17_fraction
 
-/-- info: 'Hfhss.ActiveFhe.fingerprint_tau8_forgery_zq5' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.ActiveFhe.fingerprint_tau17_forgery_zq5' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.fingerprint_tau8_forgery_zq5
+#print axioms Hfhss.ActiveFhe.fingerprint_tau17_forgery_zq5
 
 /-- info: 'Hfhss.ActiveFhe.rejects_fingerprint_zq5_multiple' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -594,9 +594,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.q5_factorisation
 
-/-- info: 'Hfhss.ActiveFhe.tau8_exceeds_2_pow_62' does not depend on any axioms -/
+/-- info: 'Hfhss.ActiveFhe.tau17_exceeds_2_pow_128' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.tau8_exceeds_2_pow_62
+#print axioms Hfhss.ActiveFhe.tau17_exceeds_2_pow_128
 
 /-- info: 'Hfhss.ActiveFhe.flood_round_correct' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in

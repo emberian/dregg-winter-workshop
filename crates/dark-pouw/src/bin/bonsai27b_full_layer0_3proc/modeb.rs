@@ -243,14 +243,21 @@ pub fn miner_main(dir: &std::path::Path, model_dir: &std::path::Path, threads: u
     for _ in 0..3 {
         let (s, _) = l.accept().map_err(|e| e.to_string())?;
         let mut lk = Link::new(s).map_err(|e| e.to_string())?;
-        let id = lk.recv().map_err(|e| e.to_string())?[0] as usize;
+        let hello = lk.recv().map_err(|e| e.to_string())?;
+        let [id] = hello.as_slice() else { return Err("invalid role frame".into()); };
+        let id = usize::from(*id);
+        if id >= links.len() || links[id].is_some() { return Err("invalid or duplicate role".into()); }
         links[id] = Some(lk);
     }
     let mut links: Vec<Link> = links.into_iter().map(|x| x.unwrap()).collect();
     let bodies: Vec<Vec<u64>> = links.iter_mut().map(|lk| dec_w(&lk.recv().expect("body"), 5)).collect();
     let tj = Instant::now();
     let k = w.k;
-    let t = bodies[0].len() / k;
+    let count = bodies[0].len();
+    if count == 0 || count % k != 0 || bodies.iter().any(|body| body.len() != count) {
+        return Err("inconsistent body dimensions".into());
+    }
+    let t = count / k;
     let b_body: Vec<u64> = (0..t * k).map(|i| bodies.iter().fold(0u128, |s, b| s + b[i] as u128) as u64 % Q5).collect();
     let ct = Mlwe5Ct { t_tok: t, k, seed_a: public_seed_a(), batch: 0, b_body };
     let out = mine_and_settle5(&ct, &w, &planes, 1);

@@ -234,16 +234,42 @@ pub struct Ptq1WeightOpening {
 
 impl Ptq1WeightTree {
     pub fn commit(w: &Ptq1Weight) -> Self {
-        assert!(w.k > 0 && w.n > 0 && w.k % TILE == 0 && w.n % TILE == 0);
+        Self::try_commit(w).expect("invalid registered weight")
+    }
+
+    pub fn try_commit(w: &Ptq1Weight) -> Result<Self, &'static str> {
+        if w.k == 0 || w.n == 0 || w.k % TILE != 0 || w.n % TILE != 0 {
+            return Err("weight dimensions");
+        }
         let (kt, nt) = (w.k / TILE, w.n / TILE);
-        let leaves = crate::par::par_map(kt * nt, |idx| {
+        if kt.checked_mul(w.n) != Some(w.q.len()) ||
+            w.q.len().checked_mul(PTQ1_BLOCK_BYTES) != Some(w.blocks.len()) {
+            return Err("weight storage length");
+        }
+        let tiles = crate::par::par_map(kt * nt, |idx| {
             let (bl, bj) = (idx / nt, idx % nt);
             let (blocks, q) = extract_ptq1_block(w, bl, bj);
-            ptq1_block_leaf_hash(bl, bj, &blocks, &q)
+            let mut effective = Ts::new(ds::LEAF);
+            for (col, &scale) in blocks.chunks_exact(PTQ1_BLOCK_BYTES).zip(&q) {
+                // Signed PTQ1 scales include -128, so a decoded +128 needs two bytes.
+                let mut decoded = [0; TILE * 2];
+                for (row, dest) in decoded.chunks_exact_mut(2).enumerate() {
+                    dest.copy_from_slice(&(ptq1_0_trit(col, row) as i16 * scale as i16).to_le_bytes());
+                }
+                effective.absorb(&decoded);
+            }
+            (ptq1_block_leaf_hash(bl, bj, &blocks, &q), effective.digest())
         });
+        for row in tiles.chunks_exact(nt) {
+            let mut seen = std::collections::HashSet::with_capacity(nt);
+            if row.iter().any(|(_, digest)| !seen.insert(*digest)) {
+                return Err("duplicate effective weight tile in output columns");
+            }
+        }
+        let leaves = tiles.into_iter().map(|(leaf, _)| leaf).collect();
         let tree = Merkle::build(leaves);
         let record = RegisteredPtq1Weight { k: w.k, n: w.n, root: tree.root() };
-        Self { record, tree, w: w.clone() }
+        Ok(Self { record, tree, w: w.clone() })
     }
 
     /// Open one `128 x 128` `PTQ1_0` block `(bl, bj)` with its Merkle inclusion path.
@@ -446,6 +472,14 @@ mod tests {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((s >> 33) % p as u64) as u8
         }
+    }
+
+    #[test]
+    fn refuses_repeated_effective_tiles() {
+        let mut w = Ptq1Weight { k: TILE, n: 2 * TILE, blocks: vec![0; 2 * TILE * PTQ1_BLOCK_BYTES], q: vec![1; 2 * TILE] };
+        assert!(Ptq1WeightTree::try_commit(&w).is_err());
+        w.q[TILE] = 2;
+        assert!(Ptq1WeightTree::try_commit(&w).is_ok());
     }
 
     #[test]

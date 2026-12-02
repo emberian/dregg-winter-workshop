@@ -252,6 +252,7 @@ impl FieldStream {
     /// Exact rejection-sampled uniform element in `[0, p)` (`p <= 256`).
     #[inline]
     pub fn next_mod(&mut self, p: u32) -> u32 {
+        assert!((1..=256).contains(&p), "byte sampling range must be in 1..=256");
         loop {
             let b = self.next_byte() as u32;
             if b < p {
@@ -274,10 +275,11 @@ impl FieldStream {
         u64::from_le_bytes(b)
     }
 
-    /// Bit-tight rejection-sampled uniform element in `[0, q)` (`0 < q <= 2^63`).
+    /// Bit-tight rejection-sampled uniform element in `[0, q)` (`q > 0`).
     #[inline]
     pub fn next_below(&mut self, q: u64) -> u64 {
-        let mask = q.next_power_of_two().wrapping_sub(1);
+        assert!(q > 0, "empty sampling range");
+        let mask = q.checked_next_power_of_two().unwrap_or(0).wrapping_sub(1);
         loop {
             let x = self.next_u64() & mask;
             if x < q {
@@ -345,6 +347,12 @@ pub fn merkle_verify(root: &Digest, leaf: Digest, mut idx: usize, path: &[Digest
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "empty sampling range")]
+    fn empty_sampling_range_fails_immediately() {
+        Ts::new(ds::SEED).reader().next_below(0);
+    }
 
     #[test]
     fn key_sample_budget_survives_a_process_restart() {

@@ -351,6 +351,7 @@ dependencies = [
  "aes-gcm-siv",
  "dark-nonlin",
  "dark-pcg-custody",
+ "ed25519-dalek",
  "hfhss-benches",
  "matrixmultiply",
  "rand_core",

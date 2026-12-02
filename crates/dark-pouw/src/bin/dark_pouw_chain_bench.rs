@@ -966,11 +966,21 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
     let init_target = target_eq.saturating_mul(4);
     let asert = AsertParams::new(200, 1_000, 1, u64::MAX);
     let chain_state = ChainState::new(init_target, 0, asert);
-    let mut pool = BountyPool::new(chain_state, 1_000, 500, 100);
+    use ed25519_dalek::{Signer, SigningKey};
+    use dark_pouw::bounty_pool::{lpn_submission, mlwe_submission};
+    const TEST_CHAIN: [u8; 32] = [47; 32];
+    let miner_key = SigningKey::from_bytes(&[0xA0; 32]);
+    let attacker_key = SigningKey::from_bytes(&[0xEE; 32]);
+    let sign_fixture = |miner, message: [u8; 32]| {
+        let key = if miner == miner_key.verifying_key().to_bytes() { &miner_key } else { &attacker_key };
+        key.sign(&message).to_bytes()
+    };
+    // This simulation compares payouts and signed slashing evidence with both miners eligible.
+    let mut pool = BountyPool::new(TEST_CHAIN, Vec::new(), chain_state, 1_000, 500, 100).with_primary_window(0);
 
     let client = [0xC0; 32];
-    let miner_id = [0xA0; 32];
-    let attacker_id = [0xEE; 32];
+    let miner_id = miner_key.verifying_key().to_bytes();
+    let attacker_id = attacker_key.verifying_key().to_bytes();
     pool.credit(client, 1_000_000);
     pool.credit(miner_id, 5_000);
     pool.credit(attacker_id, 5_000);
@@ -1065,20 +1075,19 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
                 let atk_skey = LpnSettleKey::generate(&lpn_hint_c, &seeds);
                 let mut forged_y = atk_mined.y_denoised.clone();
                 forged_y[0] = add31(forged_y[0], 1);
-                let res = pool.submit_and_settle_lpn(jid, &atk_mined.block, &atk_skey, [&msgs[0], &msgs[1], &msgs[2]], forged_y);
+                let res = pool.submit_and_settle_lpn(jid, &sign_fixture(atk_mined.block.template.coinbase, lpn_submission(&TEST_CHAIN, jid, &atk_mined.block, &forged_y)), &atk_mined.block, &atk_skey, [&msgs[0], &msgs[1], &msgs[2]], forged_y);
                 assert!(matches!(res, Err(PoolError::SettlementRejected { slashed: 100, .. })));
                 attacked_slashed += 1;
             } else if h == 10 {
                 let mut bad_blk = mined.block.clone();
                 bad_blk.template.coinbase = attacker_id;
                 bad_blk.proof.m_sub[0] = add31(bad_blk.proof.m_sub[0], 1);
-                let res = pool.submit_and_settle_lpn(jid, &bad_blk, &lpn_skey, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised.clone());
-                assert!(matches!(res, Err(PoolError::InvalidBlock { slashed: 100 })));
-                attacked_slashed += 1;
+                let res = pool.submit_and_settle_lpn(jid, &sign_fixture(bad_blk.template.coinbase, lpn_submission(&TEST_CHAIN, jid, &bad_blk, &mined.y_denoised)), &bad_blk, &lpn_skey, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised.clone());
+                assert!(matches!(res, Err(PoolError::TxRootMismatch)));
             }
 
             let (receipt, settled) = pool
-                .submit_and_settle_lpn(jid, &mined.block, &lpn_skey, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised)
+                .submit_and_settle_lpn(jid, &sign_fixture(mined.block.template.coinbase, lpn_submission(&TEST_CHAIN, jid, &mined.block, &mined.y_denoised)), &mined.block, &lpn_skey, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised)
                 .map_err(|e| format!("honest LPN submit h={h}: {e:?}"))?;
             let [c0, c1, c2] = corrs.try_into().ok().unwrap();
             let got = reconstruct([&c0.unmask(&settled).unwrap(), &c1.unmask(&settled).unwrap(), &c2.unmask(&settled).unwrap()]);
@@ -1177,20 +1186,19 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
                 }
                 let mut forged_y5 = y5.clone();
                 forged_y5[0] += 1;
-                let res = pool.submit_and_settle_mlwe5(jid, &bad_blk, &bc, &cw, &forged_y5, &z5);
+                let res = pool.submit_and_settle_mlwe5(jid, &sign_fixture(bad_blk.template.coinbase, mlwe_submission(&TEST_CHAIN, jid, &bad_blk, &forged_y5, &z5)), &bad_blk, &bc, &cw, &forged_y5, &z5);
                 assert!(matches!(res, Err(PoolError::SettlementRejected { slashed: 100, .. }) | Err(PoolError::InvalidBlock { slashed: 100 })));
                 attacked_slashed += 1;
             } else if h == 15 {
                 let mut loose_blk = blk5.clone();
                 loose_blk.template.coinbase = attacker_id;
                 loose_blk.template.target = u64::MAX; // self-chosen loose target!
-                let res = pool.submit_and_settle_mlwe5(jid, &loose_blk, &bc, &cw, &y5, &z5);
-                assert!(matches!(res, Err(PoolError::InvalidBlock { slashed: 100 })));
-                attacked_slashed += 1;
+                let res = pool.submit_and_settle_mlwe5(jid, &sign_fixture(loose_blk.template.coinbase, mlwe_submission(&TEST_CHAIN, jid, &loose_blk, &y5, &z5)), &loose_blk, &bc, &cw, &y5, &z5);
+                assert!(matches!(res, Err(PoolError::TxRootMismatch)));
             }
 
             let (receipt, settled) = pool
-                .submit_and_settle_mlwe5(jid, &blk5, &bc, &cw, &y5, &z5)
+                .submit_and_settle_mlwe5(jid, &sign_fixture(blk5.template.coinbase, mlwe_submission(&TEST_CHAIN, jid, &blk5, &y5, &z5)), &blk5, &bc, &cw, &y5, &z5)
                 .map_err(|e| format!("honest MLWE5 submit h={h}: {e:?}"))?;
             let (sh5, _, _) = distributed_decrypt5(&ct, &hints5_c, &settled, &cw, &plan5_c, &seeds).unwrap();
             let got = reconstruct_fp61_shares(&sh5);

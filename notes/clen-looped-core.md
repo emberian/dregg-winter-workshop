@@ -150,7 +150,7 @@ What the table says, and what it does not:
 
 ### 3.1 Design, written before the runs
 
-Revised once before any result: Devin's review of the first version found that weight decay was pulling the
+Revised once before any result: review of the first version found that weight decay was pulling the
 residual gates toward zero, that injection was confounded with looping, and that the loop count, the seed count
 and the held-out read were too thin. The changes are listed under each heading.
 

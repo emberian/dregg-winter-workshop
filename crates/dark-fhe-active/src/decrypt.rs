@@ -43,14 +43,44 @@ impl SampleBudget {
         Self { ledger: dark_pouw::xof::key_row_budget("coheld-bonsai", derivation, false) }
     }
 
-    pub fn charge(&mut self, rows: usize) -> Result<(), Reject> {
-        self.ledger.charge(rows as u64, SAMPLE_CAP5).map_err(|_| Reject::SampleBudget)?;
-        Ok(())
+    /// Each synced journal entry is (last_batch, cumulative_rows), scoped by the
+    /// key-derived ledger filename. No masks leave the custodian before this returns.
+    fn reserve(&self, batch: u64, rows: usize) -> std::io::Result<Result<(), Reject>> {
+        use std::fs::{File, OpenOptions};
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let path = self.ledger.path().ok_or_else(|| std::io::Error::other("missing durable ledger"))?;
+        let mut file = OpenOptions::new().read(true).append(true).create(true).open(path)?;
+        file.lock()?;
+        let len = file.metadata()?.len();
+        // A legacy 8-byte row count has no nonce history. Rotate that key.
+        if len % 16 != 0 { return Ok(Err(Reject::Retired)); }
+        let used = if len == 0 { 0 } else {
+            file.seek(SeekFrom::End(-16))?;
+            let mut entry = [0; 16];
+            file.read_exact(&mut entry)?;
+            let last = u64::from_le_bytes(entry[..8].try_into().unwrap());
+            if batch <= last { return Ok(Err(Reject::Stale)); }
+            u64::from_le_bytes(entry[8..].try_into().unwrap())
+        };
+        let Some(total) = used.checked_add(rows as u64).filter(|&n| rows > 0 && n <= SAMPLE_CAP5)
+            else { return Ok(Err(Reject::SampleBudget)); };
+        let mut entry = [0; 16];
+        entry[..8].copy_from_slice(&batch.to_le_bytes());
+        entry[8..].copy_from_slice(&total.to_le_bytes());
+        file.write_all(&entry)?;
+        file.sync_all()?;
+        if len == 0 {
+            for parent in path.ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
+                File::open(parent)?.sync_all()?;
+            }
+        }
+        Ok(Ok(()))
     }
 
-    pub fn used(&self) -> u64 {
-        self.ledger.used()
+    pub(crate) fn reserve_batch(&self, batch: u64, rows: usize) -> Result<(), Reject> {
+        self.reserve(batch, rows).map_err(|_| Reject::Retired)?
     }
+
 }
 
 /// Rounding parameters with room for the flooding terms: decryption is exact while
@@ -144,6 +174,7 @@ impl Product {
     }
 
     /// The miner's word, for a verifier with `Policy::settle` off.
+    #[cfg(feature = "fault-injection")]
     pub fn unsettled(y5: Vec<i64>) -> Self {
         Self { y5, settled: None }
     }
