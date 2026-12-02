@@ -6,12 +6,17 @@ and the Lean-emitted circuits loaded by `tape_loader`.
 
 ## What is built
 
-1. **Collaborative 3-custodian Spartan + Libra + WHIR prover (`src/proof.rs`).** The custodians
-   hold additive shares of the R1CS witness over `Fp`, commit jointly to one combined-leaf
-   Reed-Solomon codeword with correlated zero-sum masks, and run Libra-masked outer and inner
-   Spartan sumchecks, then WHIR folding and Octopus-deduplicated Merkle openings. No custodian
-   reconstructs the joint witness. Roles run as separate processes over Unix domain sockets
-   (`dark_fba::isolated_roles::public_proof_from_three_independent_socket_roles`).
+1. **Actively-secure collaborative 3-custodian Spartan + Libra + WHIR prover (`src/proof.rs`, `src/committee.rs`).** The custodians
+   hold replicated additive shares of the R1CS witness over `Fp`, run witness completion and preflight
+   inside `Checked` (sacrificed-triple verification before any opening), derive replicated round-0
+   mask polynomials from pairwise shared tape seeds, verify every linear and WHIR opening via
+   replicated view-chain comparison (`open_replicated_words` / `open_replicated_ext5`), and verify
+   all `sc1` quadratic `Ext5` inner products before opening via a 304-bit random linear mask check
+   (`verified_dot_ext5_batch`, formalized in `Dsig.DarkCoord.CollabProverPrivacy`). No single
+   custodian reconstructs the joint witness or extracts peers' private inputs before abort. Roles
+   run as separate processes over Unix domain sockets
+   (`dark_fba::isolated_roles::public_proof_from_three_independent_socket_roles`,
+   `dark_fba::isolated_roles::active_tamper_in_collaborative_prover_aborts_before_producing_proof`).
 2. **Commitments (`src/poseidon2.rs`).** Inputs and settlement notes are sealed with width-16
    Poseidon2 over `Fp` into a 50-byte digest: six canonical `Fp` limbs plus a 16-bit
    TurboSHAKE256 tag. The round constants and permutation are checked against the Lean
@@ -66,6 +71,15 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    when its submitted plan has a positive duality gap. The aggregate balance proof opens only the
    aggregate primal-dual gap. Both relations are Lean-emitted circuits
    (`dark-dispatch/local/v1`, `dark-dispatch/balance/v1`) loaded by pin.
+6. **Dark Coarse Correlated Equilibrium (`CCE`) mediator (`src/cce.rs`).** For any $N$-player
+   finite game (`FiniteGame` or `Polymatrix`), `CceCert` locks a joint distribution $\sigma$ over a
+   support with exact integer simplex and zero coarse-regret checks, an exact rational primal-dual
+   `LpCertificate`, and an integer Farkas lock verified by `dsig_certs::lrat_farkas::check_farkas_unsat`
+   (formalized in `Dsig.DarkCoord.CceSound`). `CceMediator::sample_dark_role` draws a single joint
+   action $a \sim \sigma$ inside 3-custodian `Checked` replicated MPC (oblivious prefix-sum CDF
+   selection + per-player one-time-pad delivery `a_i ^ pad_i`) so every player learns only their own
+   recommendation, no single custodian learns any player's action, and any single-custodian gate or
+   opening tamper aborts before ciphertexts are revealed.
 
 The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
 
@@ -83,20 +97,23 @@ The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
   own error.
 - **Crossing and settlement.** Opened: `(tick*, volume*)` and one one-time-padded note per slot
   (padded by the owner's key, so the custodians learn nothing per order).
-- **Not covered.** The collaborative prover runs outside `Checked`: its products are not
-  verified, so its privacy against an *active* custodian is open. Its preflight openings
-  compare views; its sumcheck and WHIR messages are consistent broadcasts (`public_words`), so
-  a custodian that shifts one shifts it for every party alike, and only the public
-  verification of the resulting proof can reject it. The order count, the epoch and timing are
-  public.
+- **Collaborative proving (`proof.rs`).** Witness completion and preflight run under `Checked`;
+  every `sc1` quadratic `Ext5` dot product runs through `verified_dot_ext5_batch` (one-time random
+  mask `u`, view-checked `d = chi * a + u`, zero-residual check `chi * z + w - <d, b> == 0` over
+  `|Ext5| > 2^304`) before the sumcheck evaluations are opened; and all linear, commitment, and WHIR
+  openings use replicated shares checked by `compare_views`. A single deviating custodian causes an
+  abort (`Error::Deviation`) without learning honest peers' shares beyond the public proof transcript.
+- **Not covered.** Pairwise tape seeds are exchanged in `Role::new` over caller-authenticated
+  channels (no distributed key generation / PKI setup is included). The order count, the epoch, and
+  message timing are public.
 
 ## Targets
 
-- **Malicious-secure proving.** The evaluation is secure with abort against one actively
-  deviating custodian (item 4). The collaborative prover (`proof.rs`) still trusts each
-  custodian's products, so its privacy against an active custodian is open. No custodian key
-  exists for a DKG to generate: the pairwise tape seeds are exchanged in `Role::new`, and the
-  traders' channels to the custodians are the caller's.
+- **Setup & channel authentication.** Both evaluation (`active.rs`) and collaborative proving
+  (`proof.rs`, `committee.rs`) are secure with abort against one actively deviating custodian once
+  authenticated pairwise channels and tape seeds are established. No custodian key exists for a DKG
+  to generate: the pairwise tape seeds are exchanged in `Role::new`, and the traders' channels to
+  the custodians are the caller's.
 - **Larger grids and compact submissions.** Admission is now independent of `K`, but a packet
   still carries `2K` field elements per custodian, and the pinned templates fix `K = 64`. A
   DPF-key submission (two evaluators expanding keys, resharing aggregates and per-order

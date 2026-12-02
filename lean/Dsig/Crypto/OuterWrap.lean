@@ -925,4 +925,162 @@ Without `|m| << p61 / 4`, a cheating prover can pick `m = (p61 + 1) / 2` so that
     (0 + 2 * ((Dsig.Piop.p61 + 1) / 2 : Int)) % (Dsig.Piop.p61 : Int) = 1 % (Dsig.Piop.p61 : Int) ∧
       decide ((1 : Int) % 2 = 1) ≠ decide ((0 : Nat) % 2 = 1) := by decide
 
+/-! ## 13. Concrete `Ext5` instantiations of `wrap_two_stage_sound` and `blinded_bridge_sound` -/
+
+/-- **Two-stage outer wrap soundness instantiated at the real `(BinExt320, Ext5)` fields.**
+Uses `Dsig.BinField.BinExt320` (`GF(2^320)`) for inner batching and
+`Dsig.Piop.Ext5Field.instLawfulIntegralDomain` (`Fp61[X] / (X^5 - X - 5)`, Ben-Or irreducible)
+with `castNat_ext5_inj` for the parity bridge: no field hypotheses remain. -/
+theorem wrap_two_stage_sound_ext5 {P : Type} (K : Nat)
+    (bs : List Bool)
+    (rows : Dsig.BinField.BinExt320 → P → List (List Bool))
+    (counts : Dsig.BinField.BinExt320 → P → List Nat)
+    (hK : ∀ γ ρ, (rows γ ρ).length = K)
+    (hlen : ∀ γ ρ, (counts γ ρ).length = K)
+    (hrow : ∀ γ ρ, ∀ es ∈ rows γ ρ, es.length < Dsig.Piop.p61)
+    (hc : ∀ γ ρ, ∀ c ∈ counts γ ρ, c < Dsig.Piop.p61)
+    (claimed truth : List Dsig.BinField.BinExt320) (hclen : claimed.length = truth.length)
+    (Check : Dsig.BinField.BinExt320 → P → List Bool → Prop)
+    [∀ γ ρ ps, Decidable (Check γ ρ ps)] (Rel : Prop)
+    (link : ∀ γ ρ, Check γ ρ ((rows γ ρ).map fun es => gf2BitDot es bs) →
+      rlc γ truth = rlc γ claimed)
+    (inner : claimed = truth → Rel)
+    (failed : ¬ Rel)
+    (S₁ : List Dsig.BinField.BinExt320) (hS₁ : S₁.Nodup) (Sρ : List P)
+    (S₂ : List Ext5) (hS₂ : S₂.Nodup) :
+    ((pairs (pairs S₁ Sρ) S₂).filter fun x =>
+        decide (rlc x.1.1 truth = rlc x.1.1 claimed) ||
+          (decide (Check x.1.1 x.1.2 ((counts x.1.1 x.1.2).map fun c => decide (c % 2 = 1))) &&
+            decide (FormHolds x.2 (rows x.1.1 x.1.2) bs (counts x.1.1 x.1.2)))).length
+      ≤ (claimed.length - 1) * Sρ.length * S₂.length + S₁.length * Sρ.length * (K - 1) :=
+  wrap_two_stage_sound Dsig.Piop.p61 K castNat_ext5_inj bs rows counts hK hlen hrow hc
+    claimed truth hclen Check Rel link inner failed S₁ hS₁ Sρ S₂ hS₂
+
+private theorem parities_of_blindedTrueCounts :
+    ∀ (rows : List (List Bool)) (bs : List Bool) (masks : List Int),
+      masks.length = rows.length →
+      (blindedTrueCounts rows bs masks).map (fun c => decide (c % 2 = 1)) =
+        rows.map fun es => gf2BitDot es bs
+  | [], _, [], _ => rfl
+  | es :: rows, bs, m :: masks, hlen => by
+      simp only [blindedTrueCounts, trueCounts, List.map_cons, List.zipWith_cons_cons, List.cons.injEq]
+      refine ⟨?_, parities_of_blindedTrueCounts rows bs masks (Nat.succ.inj hlen)⟩
+      rw [parity_add_two_mul]
+      exact (parity_of_count es bs _ rfl).symm
+
+/-- **Blinded parity bridge soundness over `Ext5` (`crates/dsig-compress/src/bridge.rs`).**
+For all but at most `K - 1` distinct challenges `η ∈ Ext5`, whenever the blinded linear form holds
+and `|c_true_i + 2 m_i - c'_i| < p61`, the claimed blinded parities equal the true `GF(2)` inner
+products of the committed bit table `bs`. -/
+theorem blinded_bridge_sound
+    (rows : List (List Bool)) (bs : List Bool) (masks blindedCounts : List Int)
+    (hm_len : masks.length = rows.length)
+    (hc_len : blindedCounts.length = rows.length)
+    (hdiff : ∀ i (h1 : i < (blindedTrueCounts rows bs masks).length)
+      (h2 : i < blindedCounts.length),
+      -(Dsig.Piop.p61 : Int) < (blindedTrueCounts rows bs masks)[i] - blindedCounts[i] ∧
+        (blindedTrueCounts rows bs masks)[i] - blindedCounts[i] < (Dsig.Piop.p61 : Int))
+    (S : List Ext5) (hS : S.Nodup) :
+    (S.filter fun η => decide (BlindedFormHolds η rows bs masks blindedCounts)).length ≤ rows.length - 1 ∨
+      blindedCounts.map (fun c => decide (c % 2 = 1)) = rows.map fun es => gf2BitDot es bs := by
+  by_cases h : blindedCounts = blindedTrueCounts rows bs masks
+  · right
+    rw [h]
+    exact parities_of_blindedTrueCounts rows bs masks hm_len
+  · left
+    exact blinded_bridge_bad_challenges_le_ext5 rows bs masks blindedCounts hm_len hc_len hdiff h S hS
+
+/-- **Two-stage blinded outer wrap soundness over `(BinExt320, Ext5)`.**
+Composes inner `GF(2^320)` batching (`γ ∈ BinExt320`) with the blinded parity bridge
+(`η ∈ Ext5`, `c' = c + 2 m` with `|c + 2 m - c'| < p61`). -/
+theorem blinded_wrap_two_stage_sound_ext5 {P : Type} (K : Nat)
+    (bs : List Bool)
+    (rows : Dsig.BinField.BinExt320 → P → List (List Bool))
+    (masks blindedCounts : Dsig.BinField.BinExt320 → P → List Int)
+    (hK : ∀ γ ρ, (rows γ ρ).length = K)
+    (hm_len : ∀ γ ρ, (masks γ ρ).length = K)
+    (hc_len : ∀ γ ρ, (blindedCounts γ ρ).length = K)
+    (hdiff : ∀ γ ρ i (h1 : i < (blindedTrueCounts (rows γ ρ) bs (masks γ ρ)).length)
+      (h2 : i < (blindedCounts γ ρ).length),
+      -(Dsig.Piop.p61 : Int) <
+        (blindedTrueCounts (rows γ ρ) bs (masks γ ρ))[i] - (blindedCounts γ ρ)[i] ∧
+      (blindedTrueCounts (rows γ ρ) bs (masks γ ρ))[i] - (blindedCounts γ ρ)[i] <
+        (Dsig.Piop.p61 : Int))
+    (claimed truth : List Dsig.BinField.BinExt320) (hclen : claimed.length = truth.length)
+    (Check : Dsig.BinField.BinExt320 → P → List Bool → Prop)
+    [∀ γ ρ ps, Decidable (Check γ ρ ps)] (Rel : Prop)
+    (link : ∀ γ ρ, Check γ ρ ((rows γ ρ).map fun es => gf2BitDot es bs) →
+      rlc γ truth = rlc γ claimed)
+    (inner : claimed = truth → Rel)
+    (failed : ¬ Rel)
+    (S₁ : List Dsig.BinField.BinExt320) (hS₁ : S₁.Nodup) (Sρ : List P)
+    (S₂ : List Ext5) (hS₂ : S₂.Nodup) :
+    ((pairs (pairs S₁ Sρ) S₂).filter fun x =>
+        decide (rlc x.1.1 truth = rlc x.1.1 claimed) ||
+          (decide (Check x.1.1 x.1.2 ((blindedCounts x.1.1 x.1.2).map fun c => decide (c % 2 = 1))) &&
+            decide (BlindedFormHolds x.2 (rows x.1.1 x.1.2) bs (masks x.1.1 x.1.2)
+              (blindedCounts x.1.1 x.1.2)))).length
+      ≤ (claimed.length - 1) * Sρ.length * S₂.length + S₁.length * Sρ.length * (K - 1) := by
+  have hne : claimed ≠ truth := fun h => failed (inner h)
+  have h1 := batch_bad_challenges_le claimed truth hclen hne S₁ hS₁
+  have h2 := two_stage_bad_le S₂ (fun gp : Dsig.BinField.BinExt320 × P => decide (rlc gp.1 truth = rlc gp.1 claimed))
+    (fun gp η => decide (Check gp.1 gp.2 ((blindedCounts gp.1 gp.2).map fun c => decide (c % 2 = 1))) &&
+      decide (BlindedFormHolds η (rows gp.1 gp.2) bs (masks gp.1 gp.2) (blindedCounts gp.1 gp.2)))
+    (K - 1) (pairs S₁ Sρ) (by
+      intro gp _ hγ
+      obtain ⟨γ, ρ⟩ := gp
+      have hfalse : ¬ rlc γ truth = rlc γ claimed := of_decide_eq_false hγ
+      by_cases hchk : Check γ ρ ((blindedCounts γ ρ).map fun c => decide (c % 2 = 1))
+      · have hfilter : (S₂.filter fun η =>
+            decide (Check γ ρ ((blindedCounts γ ρ).map fun c => decide (c % 2 = 1))) &&
+              decide (BlindedFormHolds η (rows γ ρ) bs (masks γ ρ) (blindedCounts γ ρ))) =
+            S₂.filter fun η => decide (BlindedFormHolds η (rows γ ρ) bs (masks γ ρ) (blindedCounts γ ρ)) := by
+          apply List.filter_congr
+          intro η _
+          simp [hchk]
+        show (S₂.filter fun η =>
+            decide (Check γ ρ ((blindedCounts γ ρ).map fun c => decide (c % 2 = 1))) &&
+              decide (BlindedFormHolds η (rows γ ρ) bs (masks γ ρ) (blindedCounts γ ρ))).length ≤ K - 1
+        rw [hfilter]
+        rcases blinded_bridge_sound (rows γ ρ) bs (masks γ ρ) (blindedCounts γ ρ)
+          ((hm_len γ ρ).trans (hK γ ρ).symm) ((hc_len γ ρ).trans (hK γ ρ).symm)
+          (hdiff γ ρ) S₂ hS₂ with h | h
+        · rw [hK γ ρ] at h
+          exact h
+        · exact absurd (link γ ρ (h ▸ hchk)) hfalse
+      · have hnone : (S₂.filter fun η =>
+            decide (Check γ ρ ((blindedCounts γ ρ).map fun c => decide (c % 2 = 1))) &&
+              decide (BlindedFormHolds η (rows γ ρ) bs (masks γ ρ) (blindedCounts γ ρ))) = [] := by
+          apply List.filter_eq_nil_iff.mpr
+          intro η _
+          simp [hchk]
+        show (S₂.filter fun η =>
+            decide (Check γ ρ ((blindedCounts γ ρ).map fun c => decide (c % 2 = 1))) &&
+              decide (BlindedFormHolds η (rows γ ρ) bs (masks γ ρ) (blindedCounts γ ρ))).length ≤ K - 1
+        rw [hnone]
+        exact Nat.zero_le _)
+  have hbad1 : ((pairs S₁ Sρ).filter fun gp : Dsig.BinField.BinExt320 × P =>
+      decide (rlc gp.1 truth = rlc gp.1 claimed)).length
+      = (S₁.filter fun γ => decide (rlc γ truth = rlc γ claimed)).length * Sρ.length :=
+    filter_pairs_fst_length (fun γ => decide (rlc γ truth = rlc γ claimed)) Sρ S₁
+  have hpl : (pairs S₁ Sρ).length = S₁.length * Sρ.length := by
+    have h := filter_pairs_fst_length (fun _ : Dsig.BinField.BinExt320 => true) Sρ S₁
+    have e1 : (pairs S₁ Sρ).filter (fun _ => true) = pairs S₁ Sρ :=
+      List.filter_eq_self.mpr fun _ _ => rfl
+    have e2 : S₁.filter (fun _ => true) = S₁ := List.filter_eq_self.mpr fun _ _ => rfl
+    rw [e1, e2] at h
+    exact h
+  rw [hbad1, hpl] at h2
+  have hmul : (S₁.filter fun γ => decide (rlc γ truth = rlc γ claimed)).length * Sρ.length * S₂.length
+      ≤ (claimed.length - 1) * Sρ.length * S₂.length :=
+    Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ h1)
+  exact Nat.le_trans h2 (Nat.add_le_add_right hmul _)
+
+/-- Deployed `Ext5` challenge field size exceeds `2^304`, and deployed `bridge.rs` parameters
+(`l1 <= 31`, `BRIDGE_MASK_MAX = 2^31`, `|m_ext| <= 2^50`) stay strictly below `p61` without wrap. -/
+theorem deployed_ext5_and_bridge_bounds :
+    2 ^ 304 < Dsig.Piop.p61 ^ 5 ∧
+      (2 ^ 31 : Int) + 2 * (2 ^ 31) + 2 * (2 ^ 50) < (Dsig.Piop.p61 : Int) := by
+  decide +kernel
+
 end Dsig.Crypto.OuterWrap

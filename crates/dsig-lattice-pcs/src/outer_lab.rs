@@ -65,8 +65,8 @@ fn best_gr_k(us: &[u64]) -> (u8, usize) {
         let mut overflow = false;
         for &u in us {
             let q = u >> k;
-            let add = (k as usize) + 1 + (q as usize);
-            match total_bits.checked_add(add) {
+            let add = usize::try_from(q).ok().and_then(|qv| qv.checked_add(k as usize + 1));
+            match add.and_then(|a| total_bits.checked_add(a)) {
                 Some(v) if v < best_bits => total_bits = v,
                 _ => {
                     overflow = true;
@@ -775,14 +775,16 @@ fn round_label(rnd: usize, sub: usize) -> [u8; 8] {
     out
 }
 
-fn absorb_t_msg(tr: &mut Transcript, msg: &TCommitMsg) {
+fn absorb_t_msg(tr: &mut Transcript, rnd: usize, msg: &TCommitMsg) {
     match msg {
         TCommitMsg::Outer(c) => {
+            tr.absorb(b"olab/u1-rnd", &round_label(rnd, c.len()));
             for e in c {
                 tr.absorb(b"olab/u1", &e.to_wire_bytes());
             }
         }
         TCommitMsg::Direct(cs) => {
+            tr.absorb(b"olab/t-rnd", &round_label(rnd, cs.len()));
             for c in cs {
                 for e in c {
                     tr.absorb(b"olab/t", &e.to_wire_bytes());
@@ -792,14 +794,16 @@ fn absorb_t_msg(tr: &mut Transcript, msg: &TCommitMsg) {
     }
 }
 
-fn absorb_h_msg(tr: &mut Transcript, msg: &HCommitMsg) {
+fn absorb_h_msg(tr: &mut Transcript, rnd: usize, msg: &HCommitMsg) {
     match msg {
         HCommitMsg::Outer(c) => {
+            tr.absorb(b"olab/u2-rnd", &round_label(rnd, c.len()));
             for e in c {
                 tr.absorb(b"olab/u2", &e.to_wire_bytes());
             }
         }
         HCommitMsg::Direct(hs) => {
+            tr.absorb(b"olab/h-rnd", &round_label(rnd, hs.len()));
             for e in hs {
                 tr.absorb(b"olab/h", &e.to_wire_bytes());
             }
@@ -1134,7 +1138,7 @@ pub fn commit_round0(
         (TCommitMsg::Direct(blocks_t), Vec::new())
     };
     tr.absorb(b"olab/plan", &plan.transcript_bytes());
-    absorb_t_msg(tr, &t_msg);
+    absorb_t_msg(tr, 0, &t_msg);
     OuterCommitted { u_coeff, u_ntt, t_msg, g_t_coeff }
 }
 
@@ -1156,7 +1160,7 @@ pub fn absorb_round0_commit(
         return Err(TailError::Shape);
     }
     tr.absorb(b"olab/plan", &plan.transcript_bytes());
-    absorb_t_msg(tr, &proof.rounds[0].t_msg);
+    absorb_t_msg(tr, 0, &proof.rounds[0].t_msg);
     Ok(())
 }
 
@@ -1175,15 +1179,22 @@ pub fn prove_round0_jl(
     if norm_sq_i128(&p) > rp.in_bound_sq.saturating_mul(256) {
         return Err(ProveError::JlProjection { round: 0 });
     }
-    let p64: Vec<i64> = p.iter().map(|&v| i64::try_from(v).expect("|p_j| < 2^63")).collect();
+    let p64: Vec<i64> = p
+        .iter()
+        .map(|&v| i64::try_from(v).map_err(|_| ProveError::JlProjection { round: 0 }))
+        .collect::<Result<_, _>>()?;
     let projection = pack_wide(&p64).ok_or(ProveError::JlProjection { round: 0 })?;
+    tr.absorb(b"olab/jl-proj-rnd", &round_label(0, 0));
     tr.absorb(b"olab/jl-proj", &projection);
     let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()).collect();
     let extras = build_extras(tr);
     let mut ws = pi.combine_all(&betas);
     for ex in &extras {
-        let base = ex.offset_rings * DEG71;
+        let base = ex.offset_rings.checked_mul(DEG71).ok_or(ProveError::JlProjection { round: 0 })?;
         for t in 0..JL_COPIES {
+            if base.checked_add(ex.weights[t].len()).is_none_or(|end| end > ws[t].len()) {
+                return Err(ProveError::JlProjection { round: 0 });
+            }
             for (k, &w) in ex.weights[t].iter().enumerate() {
                 ws[t][base + k] += w;
             }
@@ -1193,7 +1204,8 @@ pub fn prove_round0_jl(
         let l_tr = lane_of_functional71(&ws[t]);
         dot71(&l_tr, &committed.u_ntt)
     });
-    for e in &trace_elems {
+    for (t, e) in trace_elems.iter().enumerate() {
+        tr.absorb(b"olab/jl-tr-rnd", &round_label(0, t));
         tr.absorb(b"olab/jl-tr", &e.to_wire_bytes());
     }
     let [w0, w1, w2]: [Vec<Fp>; JL_COPIES] = ws.try_into().unwrap();
@@ -1210,13 +1222,18 @@ pub fn verify_round0_jl(
     build_extras: impl FnOnce(&mut Transcript) -> Vec<ExtraTrace>,
 ) -> Result<[Vec<Fp>; JL_COPIES], TailError> {
     let rp = plan.rounds[0];
-    let coeffs = rp.arity * rp.bw * DEG71;
+    let coeffs = rp
+        .arity
+        .checked_mul(rp.bw)
+        .and_then(|v| v.checked_mul(DEG71))
+        .ok_or(TailError::Shape)?;
     let pi = JlMatrix::sample(tr, 0, coeffs);
     let p = unpack_wide(&jl.projection, JL_ROWS).ok_or(TailError::Shape)?;
     let p128: Vec<i128> = p.iter().map(|&v| v as i128).collect();
     if norm_sq_i128(&p128) > rp.in_bound_sq.saturating_mul(256) {
         return Err(TailError::JlProjectionBound);
     }
+    tr.absorb(b"olab/jl-proj-rnd", &round_label(0, 0));
     tr.absorb(b"olab/jl-proj", &jl.projection);
     let betas: Vec<Vec<Fp>> = (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()).collect();
     let extras = build_extras(tr);
@@ -1231,17 +1248,18 @@ pub fn verify_round0_jl(
     }
     let mut ws = pi.combine_all(&betas);
     for ex in &extras {
-        let base = ex.offset_rings * DEG71;
-        if base + ex.weights[0].len() > coeffs {
-            return Err(TailError::Shape);
-        }
+        let base = ex.offset_rings.checked_mul(DEG71).ok_or(TailError::Shape)?;
         for t in 0..JL_COPIES {
+            if base.checked_add(ex.weights[t].len()).is_none_or(|end| end > coeffs) {
+                return Err(TailError::Shape);
+            }
             for (k, &w) in ex.weights[t].iter().enumerate() {
                 ws[t][base + k] += w;
             }
         }
     }
-    for e in &jl.trace_elems {
+    for (t, e) in jl.trace_elems.iter().enumerate() {
+        tr.absorb(b"olab/jl-tr-rnd", &round_label(0, t));
         tr.absorb(b"olab/jl-tr", &e.to_wire_bytes());
     }
     let [w0, w1, w2]: [Vec<Fp>; JL_COPIES] = ws.try_into().unwrap();
@@ -1285,7 +1303,7 @@ pub fn prove_after_round0_jl(
             } else {
                 (TCommitMsg::Direct(blocks_t), Vec::new())
             };
-            absorb_t_msg(tr, &t_msg);
+            absorb_t_msg(tr, rnd, &t_msg);
 
             let s: Vec<i64> = u_coeff.iter().flat_map(|e| e.centered()).collect();
             let pi = JlMatrix::sample(tr, rnd, s.len());
@@ -1293,22 +1311,29 @@ pub fn prove_after_round0_jl(
             if norm_sq_i128(&p) > rp.in_bound_sq.saturating_mul(256) {
                 return Err(ProveError::JlProjection { round: rnd });
             }
-            let p64: Vec<i64> = p.iter().map(|&v| i64::try_from(v).expect("|p_j| < 2^63")).collect();
+            let p64: Vec<i64> = p
+                .iter()
+                .map(|&v| i64::try_from(v).map_err(|_| ProveError::JlProjection { round: rnd }))
+                .collect::<Result<_, _>>()?;
             let projection = pack_wide(&p64).ok_or(ProveError::JlProjection { round: rnd })?;
+            tr.absorb(b"olab/jl-proj-rnd", &round_label(rnd, 0));
             tr.absorb(b"olab/jl-proj", &projection);
             let betas: Vec<Vec<Fp>> =
                 (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()).collect();
             let ws = pi.combine_all(&betas);
-            let mut trace_elems = [Ring71Coeff::ZERO; JL_COPIES];
+            let trace_elems: [Ring71Coeff; JL_COPIES] = core::array::from_fn(|t| {
+                let l_jl = lane_of_functional71(&ws[t]);
+                dot71(&l_jl, &u_ntt)
+            });
+            for (t, v) in trace_elems.iter().enumerate() {
+                tr.absorb(b"olab/jl-tr-rnd", &round_label(rnd, t));
+                tr.absorb(b"olab/jl-tr", &v.to_wire_bytes());
+            }
             let mut gammas = [[Fp::ZERO; 3]; JL_COPIES];
             for t in 0..JL_COPIES {
-                let l_jl = lane_of_functional71(&ws[t]);
-                let v = dot71(&l_jl, &u_ntt);
-                trace_elems[t] = v;
-                tr.absorb(b"olab/jl-tr", &v.to_wire_bytes());
                 let g = sample_deg2_71(tr, b"olab/jl_gamma", &round_label(rnd, 0x100 + t));
                 gammas[t] = g;
-                rhs = rhs.add(&mul_deg2_71(&v, &g));
+                rhs = rhs.add(&mul_deg2_71(&trace_elems[t], &g));
             }
             let len = lane.len();
             lane = par::map_range(len, 8, |i| {
@@ -1333,14 +1358,16 @@ pub fn prove_after_round0_jl(
         } else {
             (HCommitMsg::Direct(hs), Vec::new())
         };
-        absorb_h_msg(tr, &h_msg);
+        absorb_h_msg(tr, rnd, &h_msg);
 
         let cs = sample_fold_chals(tr, rnd, rp.arity);
         let z_coeff = fold_blocks(&u_ntt, rp.bw, &cs);
 
         if is_last {
             let flat: Vec<i64> = z_coeff.iter().flat_map(|e| e.centered()).collect();
-            let norm_sq: u128 = flat.iter().map(|&v| (v as i128 * v as i128) as u128).sum();
+            let norm_sq: u128 = flat
+                .iter()
+                .fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
             if norm_sq > rp.out_bound_sq {
                 return Err(ProveError::FinalL2 { norm_sq, bound_sq: rp.out_bound_sq });
             }
@@ -1381,12 +1408,15 @@ pub fn verify_after_round0_jl(
     mut rhs: Ring71Coeff,
     proof: &OuterLabProof,
 ) -> Result<(), TailError> {
-    if proof.rounds.len() != plan.rounds.len() {
+    if proof.rounds.len() != plan.rounds.len() || crs.rounds.len() != plan.rounds.len() {
         return Err(TailError::Shape);
     }
     for (rnd, (step, rp)) in proof.rounds.iter().zip(&plan.rounds).enumerate() {
         let rcrs = &crs.rounds[rnd];
         let is_last = rnd + 1 == plan.rounds.len();
+        if rp.arity < 2 || ((rp.commit_t || rp.commit_h) && rp.digits == 0) {
+            return Err(TailError::Shape);
+        }
         lane.resize(rp.arity * rp.bw, Ring71Ntt::ZERO);
 
         if rnd > 0 {
@@ -1397,15 +1427,20 @@ pub fn verify_after_round0_jl(
             if !t_ok {
                 return Err(TailError::Shape);
             }
-            absorb_t_msg(tr, &step.t_msg);
+            absorb_t_msg(tr, rnd, &step.t_msg);
 
-            let coeffs = rp.arity * rp.bw * DEG71;
+            let coeffs = rp
+                .arity
+                .checked_mul(rp.bw)
+                .and_then(|v| v.checked_mul(DEG71))
+                .ok_or(TailError::Shape)?;
             let pi = JlMatrix::sample(tr, rnd, coeffs);
             let p = unpack_wide(&step.jl.projection, JL_ROWS).ok_or(TailError::Shape)?;
             let p128: Vec<i128> = p.iter().map(|&v| v as i128).collect();
             if norm_sq_i128(&p128) > rp.in_bound_sq.saturating_mul(256) {
                 return Err(TailError::JlProjectionBound);
             }
+            tr.absorb(b"olab/jl-proj-rnd", &round_label(rnd, 0));
             tr.absorb(b"olab/jl-proj", &step.jl.projection);
             let betas: Vec<Vec<Fp>> =
                 (0..JL_COPIES).map(|_| (0..JL_ROWS).map(|_| tr.challenge_fp()).collect()).collect();
@@ -1416,10 +1451,13 @@ pub fn verify_after_round0_jl(
                 }
             }
             let ws = pi.combine_all(&betas);
+            for (t, v) in step.jl.trace_elems.iter().enumerate() {
+                tr.absorb(b"olab/jl-tr-rnd", &round_label(rnd, t));
+                tr.absorb(b"olab/jl-tr", &v.to_wire_bytes());
+            }
             let mut gammas = [[Fp::ZERO; 3]; JL_COPIES];
             for t in 0..JL_COPIES {
                 let v = step.jl.trace_elems[t];
-                tr.absorb(b"olab/jl-tr", &v.to_wire_bytes());
                 let g = sample_deg2_71(tr, b"olab/jl_gamma", &round_label(rnd, 0x100 + t));
                 gammas[t] = g;
                 rhs = rhs.add(&mul_deg2_71(&v, &g));
@@ -1444,7 +1482,7 @@ pub fn verify_after_round0_jl(
         if !h_ok {
             return Err(TailError::Shape);
         }
-        absorb_h_msg(tr, &step.h_msg);
+        absorb_h_msg(tr, rnd, &step.h_msg);
 
         let cs = sample_fold_chals(tr, rnd, rp.arity);
         if is_last {
@@ -1670,6 +1708,265 @@ mod tests {
                 verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-test"), lane.clone(), rhs, &bad_z),
                 Err(TailError::FinalL2Bound)
             );
+        }
+    }
+
+    #[test]
+    fn golomb_rice_codec_boundary_unary_tiebreak_and_rejections() {
+        // 1. Exercise `q >= 64` unary loop (many zeros + sparse large outliers forces small k with q >> 64).
+        let mut sparse = vec![0i64; 512];
+        sparse[17] = 1000;
+        sparse[300] = -2048;
+        sparse[511] = 16_384;
+        let enc_sparse = pack_l2_witness(&sparse).unwrap();
+        assert!(enc_sparse[0] <= 10, "expected small k exercising q >= 64 unary loop, got k={}", enc_sparse[0]);
+        assert_eq!(unpack_l2_witness(&enc_sparse, sparse.len()).unwrap(), sparse);
+
+        // 2. Zigzag boundary: `±((1 << 62) - 1)` is the exact largest encodable magnitude.
+        let max_valid = (1i64 << 62) - 1;
+        let boundary = vec![max_valid, -max_valid, 0, 1, -1];
+        let enc_bnd = pack_l2_witness(&boundary).unwrap();
+        assert_eq!(unpack_l2_witness(&enc_bnd, boundary.len()).unwrap(), boundary);
+
+        // 3. Out-of-range values `i64::MIN` and `±(1 << 62)` must be rejected on encode AND forged decode.
+        for bad_val in [i64::MIN, -(1i64 << 62), 1i64 << 62, i64::MAX] {
+            assert!(pack_l2_witness(&[bad_val]).is_none(), "pack accepted {bad_val}");
+        }
+        // Forge mode 0x80 carrying `-(1 << 62)` (which `pack_wide` accepts at width 64, but `unpack_l2_witness` must reject).
+        let raw_wide = pack_wide(&[-(1i64 << 62)]).unwrap();
+        let mut forged_80 = vec![0x80];
+        forged_80.extend_from_slice(&raw_wide);
+        assert!(unpack_l2_witness(&forged_80, 1).is_none());
+
+        // Forge GR stream carrying `u = (1 << 63) - 1` (zigzag decodes to `-(1 << 62)`).
+        let forged_gr = encode_gr_with_k(&[(1u64 << 63) - 1], 61);
+        assert!(unpack_l2_witness(&forged_gr, 1).is_none());
+
+        // 4. Nonzero trailing padding bits must be rejected.
+        let one_zero = pack_l2_witness(&[0i64]).unwrap();
+        assert_eq!(one_zero, vec![0x00, 0x01]);
+        assert!(unpack_l2_witness(&[0x00, 0x03], 1).is_none());
+        assert!(unpack_l2_witness(&[0x00, 0x81], 1).is_none());
+
+        // 5. Mode `0x80` tie-break: when `flat.len() + 1 == gr_len`, GR is canonical and `0x80` is rejected.
+        let tie_vec = vec![max_valid];
+        let tie_us = vec![zigzag_encode(max_valid).unwrap()];
+        let (opt_k, gr_len) = best_gr_k(&tie_us);
+        let flat_tie = pack_wide(&tie_vec).unwrap();
+        assert_eq!(flat_tie.len() + 1, gr_len, "expected exact length tie");
+        let tie_enc = pack_l2_witness(&tie_vec).unwrap();
+        assert_eq!(tie_enc[0], opt_k);
+        assert_eq!(unpack_l2_witness(&tie_enc, 1).unwrap(), tie_vec);
+        let mut tie_80 = vec![0x80];
+        tie_80.extend_from_slice(&flat_tie);
+        assert!(unpack_l2_witness(&tie_80, 1).is_none());
+
+        // 6. When flat is strictly shorter (`flat.len() + 1 < gr_len`), mode `0x80` is canonical and GR is rejected.
+        let mut rng = SplitMix64::new(909);
+        let wide_vec: Vec<i64> = (0..128)
+            .map(|_| ((rng.next_u64() & ((1u64 << 62) - 1)) as i64) * if rng.next_u64() & 1 == 0 { 1 } else { -1 })
+            .collect();
+        let wide_us: Vec<u64> = wide_vec.iter().map(|&v| zigzag_encode(v).unwrap()).collect();
+        let (wk, wgr_len) = best_gr_k(&wide_us);
+        let wflat = pack_wide(&wide_vec).unwrap();
+        assert!(wflat.len() + 1 < wgr_len);
+        let wide_enc = pack_l2_witness(&wide_vec).unwrap();
+        assert_eq!(wide_enc[0], 0x80);
+        assert_eq!(unpack_l2_witness(&wide_enc, wide_vec.len()).unwrap(), wide_vec);
+        let non_canon_gr = encode_gr_with_k(&wide_us, wk);
+        assert!(unpack_l2_witness(&non_canon_gr, wide_vec.len()).is_none());
+    }
+
+    #[test]
+    fn round0_jl_rejects_oversized_extra_trace_weights_and_overflow_projection() {
+        let n0 = 16usize;
+        let plan = OuterLabPlan::build(n0, 1u128 << 30).unwrap();
+        let crs = OuterLabCrs::setup(&plan, [3u8; 32]);
+        let witness = vec![Ring71Coeff::ZERO; n0];
+        let committed = commit_round0(&crs, &plan, &mut Transcript::new(b"jl-neg"), witness);
+        let (jl0, _) = prove_round0_jl(&plan, &mut Transcript::new(b"jl-neg2"), &committed, |_| Vec::new()).unwrap();
+
+        // Oversized weights on copy index 1 (not 0) must return `Err(TailError::Shape)` rather than panicking.
+        let coeffs = plan.rounds[0].arity * plan.rounds[0].bw * DEG71;
+        let err = verify_round0_jl(&plan, &mut Transcript::new(b"jl-neg2"), &jl0, |_| {
+            vec![ExtraTrace {
+                offset_rings: 0,
+                weights: [vec![Fp::ZERO; 1], vec![Fp::ZERO; coeffs + 1], vec![Fp::ZERO; 1]],
+                targets: [Fp::ZERO; JL_COPIES],
+            }]
+        })
+        .unwrap_err();
+        assert_eq!(err, TailError::Shape);
+
+        // Witness whose JL projection exceeds `i64` must fail cleanly with `ProveError::JlProjection` (no panic).
+        let mut huge_plan = plan.clone();
+        huge_plan.rounds[0].in_bound_sq = u128::MAX / 256;
+        let max_fp = Ring71Coeff([Fp::new((P - 1) / 2); DEG71]);
+        let huge_witness = vec![max_fp; n0];
+        let huge_committed = commit_round0(&crs, &huge_plan, &mut Transcript::new(b"jl-huge"), huge_witness);
+        let mut tr = Transcript::new(b"jl-huge2");
+        let res = prove_round0_jl(&huge_plan, &mut tr, &huge_committed, |_| Vec::new());
+        // Either JL norm fits or cleanly reports `JlProjection`, never panics.
+        assert!(matches!(res, Ok(_) | Err(ProveError::JlProjection { round: 0 })));
+    }
+
+    #[test]
+    fn deployed_outer_lab_schedules_nv_16_20_24_match_lean_specs() {
+        use crate::params::{AkitaShape, GENERAL_LIMBS};
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct ExpectedRound {
+            n_in: usize,
+            arity: usize,
+            bw: usize,
+            rank_a: usize,
+            commit_t: bool,
+            commit_h: bool,
+            rank_o: usize,
+            digit_bits: u32,
+            digits: usize,
+            in_bound_sq: u128,
+            out_bound_sq: u128,
+            beta_a_sq: u128,
+            beta_o_sq: u128,
+        }
+
+        const fn er(
+            n_in: usize,
+            arity: usize,
+            bw: usize,
+            rank_a: usize,
+            commit_t: bool,
+            commit_h: bool,
+            rank_o: usize,
+            digit_bits: u32,
+            digits: usize,
+            in_bound_sq: u128,
+            out_bound_sq: u128,
+            beta_a_sq: u128,
+            beta_o_sq: u128,
+        ) -> ExpectedRound {
+            ExpectedRound {
+                n_in,
+                arity,
+                bw,
+                rank_a,
+                commit_t,
+                commit_h,
+                rank_o,
+                digit_bits,
+                digits,
+                in_bound_sq,
+                out_bound_sq,
+                beta_a_sq,
+                beta_o_sq,
+            }
+        }
+
+        // Pinned to `Dsig.Crypto.OuterLabSound.deployed_plans_nv_16_20_24_verified`.
+        let expected: &[(&str, usize, usize, usize, usize, u128, &[ExpectedRound])] = &[
+            (
+                "norm1_mask1280",
+                16,
+                1,
+                1280,
+                642,
+                67_936_256,
+                &[er(642, 3, 214, 4, false, false, 0, 0, 0, 67_936_256, 13_043_761_152, 2_824_836_525_625, 0)],
+            ),
+            (
+                "norm1_mask1280",
+                20,
+                1,
+                1280,
+                2725,
+                250_132_392,
+                &[
+                    er(2725, 6, 455, 5, true, true, 4, 11, 6, 250_132_392, 70_126_289_280, 30_535_714_483_569, 2_393_644_007_424),
+                    er(755, 3, 252, 7, true, false, 6, 16, 4, 70_126_289_280, 16_081_961_599_488, 3_849_493_921_604_100, 548_930_955_929_192),
+                    er(336, 3, 112, 8, false, false, 0, 0, 0, 16_081_961_599_488, 3_087_736_627_101_696, 668_697_767_199_330_625, 0),
+                ],
+            ),
+            (
+                "norm1_mask1280",
+                24,
+                1,
+                1280,
+                10947,
+                4_195_680_256,
+                &[
+                    er(10947, 12, 913, 6, true, true, 5, 13, 5, 4_195_680_256, 1_392_303_355_810, 1_044_283_202_867_641, 47_523_954_544_984),
+                    er(1658, 6, 277, 8, true, true, 7, 16, 4, 1_392_303_355_810, 342_629_212_819_424, 166_979_961_047_457_856, 11_695_077_130_903_008),
+                    er(549, 3, 183, 10, true, false, 9, 21, 3, 342_629_212_819_424, 68_402_816_389_736_448, 18_335_558_530_064_257_024, 2_334_816_132_769_670_760),
+                    er(273, 3, 91, 12, false, false, 0, 0, 0, 68_402_816_389_736_448, 13_133_340_746_829_398_016, 2_844_230_795_407_553_872_896, 0),
+                ],
+            ),
+            (
+                "generalfp",
+                16,
+                GENERAL_LIMBS,
+                0,
+                1223,
+                119_803_631_329_280,
+                &[
+                    er(1223, 4, 306, 10, true, false, 9, 21, 3, 119_803_631_329_280, 29_368_261_071_667_200, 9_292_140_809_485_087_401, 1_002_436_644_579_573_760),
+                    er(426, 3, 142, 12, false, false, 0, 0, 0, 29_368_261_071_667_200, 5_638_706_125_760_102_400, 1_221_150_194_666_310_007_009, 0),
+                ],
+            ),
+            (
+                "generalfp",
+                20,
+                GENERAL_LIMBS,
+                0,
+                5000,
+                1_749_014_036_922_368,
+                &[
+                    er(5000, 8, 625, 11, true, true, 10, 16, 4, 1_749_014_036_922_368, 419_778_701_186_563_584, 280_947_925_863_424_692_601, 14_328_446_333_834_703_668),
+                    er(1117, 4, 280, 13, true, false, 12, 21, 3, 419_778_701_186_563_584, 90_676_737_336_013_639_680, 31_906_553_964_205_561_216_900, 3_095_099_301_069_265_567_744),
+                    er(436, 3, 146, 16, false, false, 0, 0, 0, 90_676_737_336_013_639_680, 17_409_933_568_514_618_818_560, 3_770_394_003_557_545_719_951_684, 0),
+                ],
+            ),
+            (
+                "generalfp",
+                24,
+                GENERAL_LIMBS,
+                0,
+                20489,
+                27_277_259_262_918_656,
+                &[
+                    er(20489, 12, 1708, 12, true, true, 11, 16, 4, 27_277_259_262_918_656, 6_546_569_771_424_608_768, 6_574_278_168_133_966_940_329, 223_456_248_197_959_979_284),
+                    er(2592, 6, 432, 15, true, true, 13, 16, 4, 6_546_569_771_424_608_768, 1_571_176_758_853_741_644_800, 782_550_714_562_830_435_131_001, 53_629_500_035_541_048_142_508),
+                    er(872, 3, 291, 17, true, false, 16, 21, 3, 1_571_176_758_853_741_644_800, 301_665_942_150_531_194_093_568, 83_501_633_706_431_707_305_562_500, 10_296_864_158_738_131_425_060_456),
+                    er(444, 3, 148, 20, false, false, 0, 0, 0, 301_665_942_150_531_194_093_568, 57_919_860_892_901_989_265_965_056, 12_543_453_732_190_469_622_474_292_641, 0),
+                ],
+            ),
+        ];
+
+        for &(label, nv, leaf, mask, exp_n0, exp_in_sq, exp_rounds) in expected {
+            let s = AkitaShape::with_options(nv, leaf, mask).unwrap();
+            let n0 = s.w1_len(s.widest_kind());
+            let plan = OuterLabPlan::build(n0, s.w1_bound_sq).unwrap();
+            assert_eq!(plan.n0, exp_n0, "{label} nv={nv} n0");
+            assert_eq!(plan.in_bound_sq, exp_in_sq, "{label} nv={nv} in_bound_sq");
+            assert_eq!(plan.rounds.len(), exp_rounds.len(), "{label} nv={nv} round count");
+            for (i, (rp, exp)) in plan.rounds.iter().zip(exp_rounds).enumerate() {
+                let got = er(
+                    rp.n_in,
+                    rp.arity,
+                    rp.bw,
+                    rp.rank_a,
+                    rp.commit_t,
+                    rp.commit_h,
+                    rp.rank_o,
+                    rp.digit_bits,
+                    rp.digits,
+                    rp.in_bound_sq,
+                    rp.out_bound_sq,
+                    rp.beta_a_sq,
+                    rp.beta_o_sq,
+                );
+                assert_eq!(&got, exp, "{label} nv={nv} round {i}");
+            }
         }
     }
 }

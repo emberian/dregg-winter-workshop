@@ -117,7 +117,7 @@ fn check_cce_agrees_with_the_lean_chicken_examples() {
     assert_eq!(check_cce(&g, &light), Ok(()));
     assert!(matches!(check_cce(&g, &vec![(vec![0, 0], w(1))]), Err(Reject::Deviation { .. })));
     let moved = vec![(vec![0, 1], w(1)), (vec![1, 0], w(1)), (vec![0, 0], w(1))];
-    assert!(matches!(check_cce(&g, &moved), Err(Reject::Deviation { constraint: Constraint { agent: 0, to: 1, .. }, .. })));
+    assert!(matches!(check_cce(&g, &moved), Err(Reject::Deviation { constraint: DeviationRow { agent: 0, to: 1, .. }, .. })));
     assert_eq!(check_cce(&g, &vec![(vec![0, 1], w(0))]), Err(Reject::ZeroTotal));
 }
 
@@ -248,7 +248,7 @@ fn dropped_fixture(g: &Polymatrix, mu: &Weights) -> Option<Weights> {
 /// One unit moved from a support profile onto a pool profile where a tight row's deviation
 /// pays (`gain > 0`), and pays more than at the source: the tight row's slack `0` becomes
 /// negative.
-fn moved_fixture(g: &Polymatrix, pool: &[Profile], mu: &Weights) -> Option<(Weights, Constraint, Profile)> {
+fn moved_fixture(g: &Polymatrix, pool: &[Profile], mu: &Weights) -> Option<(Weights, DeviationRow, Profile)> {
     let cs = constraints(g.agents(), g.actions(), Equilibrium::Cce);
     let sl = slacks(g, mu, Equilibrium::Cce);
     for (c, _) in cs.iter().zip(&sl).filter(|(_, s)| s.is_zero()) {
@@ -275,7 +275,7 @@ fn check_ce_tells_apart_a_cce_that_is_not_a_ce() {
     assert_eq!(check_cce(&g, &diag), Ok(()));
     assert_eq!(
         check_ce(&g, &diag),
-        Err(Reject::Deviation { constraint: Constraint { agent: 0, from: Some(0), to: 1 }, gain: BigInt::from(1) })
+        Err(Reject::Deviation { constraint: DeviationRow { agent: 0, from: Some(0), to: 1 }, gain: BigInt::from(1) })
     );
     let uniform: Weights = g.all_profiles().into_iter().map(|s| (s, w(1))).collect();
     assert_eq!(check_ce(&g, &uniform), Ok(()));
@@ -455,7 +455,7 @@ fn check_cce_rejects_a_deviation_whose_gain_overflows_i64() {
     assert_eq!(ref_util(&g, 0, &[0, 0, 0]), -(BigInt::from(i64::MAX) * 2i32));
     assert_eq!(
         check_cce(&g, &mu),
-        Err(Reject::Deviation { constraint: Constraint { agent: 0, from: None, to: 1 }, gain: BigInt::from(i64::MAX) * 2i32 })
+        Err(Reject::Deviation { constraint: DeviationRow { agent: 0, from: None, to: 1 }, gain: BigInt::from(i64::MAX) * 2i32 })
     );
     assert_eq!(round_to_passing_dyadic(&g, &[vec![0, 0, 0]], &[q(1)], Equilibrium::Cce, 8), None);
 }
@@ -467,7 +467,7 @@ fn margin_lp_refuses_a_positive_margin_on_a_row_zero_over_the_pool() {
     let pool = vec![vec![0u16]];
     assert_eq!(
         margin_lp(&g, &pool, Equilibrium::Cce, &q_frac(1, 2)).unwrap_err(),
-        CceError::MarginOnZeroRow(Constraint { agent: 0, from: None, to: 0 })
+        CceError::MarginOnZeroRow(DeviationRow { agent: 0, from: None, to: 0 })
     );
     assert_eq!(margin_lp(&g, &pool, Equilibrium::Cce, &q(0)).unwrap().exempt, 1);
 }

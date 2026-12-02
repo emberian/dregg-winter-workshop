@@ -1048,7 +1048,10 @@ fn prove_inner<R: TailRing>(
                 if norm_sq_i128(&p) > b_sq.saturating_mul(256) {
                     return Err(ProveError::JlProjection { round: rnd });
                 }
-                let mut p64: Vec<i64> = p.iter().map(|&v| i64::try_from(v).expect("|p_j| <= 16 B < 2^63")).collect();
+                let mut p64: Vec<i64> = p
+                    .iter()
+                    .map(|&v| i64::try_from(v).map_err(|_| ProveError::JlProjection { round: rnd }))
+                    .collect::<Result<_, _>>()?;
                 let forged = forge.filter(|f| f.round == rnd);
                 if let Some(JlForge { mode: JlForgeMode::ShiftProjection { shift }, .. }) = forged {
                     p64[0] += shift;
@@ -1096,7 +1099,9 @@ fn prove_inner<R: TailRing>(
             Output::FinalInf => Some(pack_final::<R>(&centered_flat(&z)).expect("honest ||z||_inf <= FINAL_MAX_ABS")),
             Output::FinalL2 { bound_sq } => {
                 let flat = centered_flat(&z);
-                let norm_sq = flat.iter().map(|&v| (v as i128 * v as i128) as u128).sum::<u128>();
+                let norm_sq = flat
+                    .iter()
+                    .fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
                 if norm_sq > bound_sq {
                     return Err(ProveError::FinalL2 { norm_sq, bound_sq });
                 }

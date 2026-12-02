@@ -9,6 +9,7 @@
 #![deny(warnings)]
 
 mod active;
+pub mod cce;
 mod circuit;
 pub mod optcert;
 pub mod committee;

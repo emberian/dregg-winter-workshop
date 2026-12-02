@@ -1767,4 +1767,101 @@ mod isolated_roles {
             assert_eq!(key.open(note).1, 2);
         }
     }
+
+    #[test]
+    fn active_tamper_in_collaborative_prover_aborts_before_producing_proof() {
+        use crate::committee::TamperRing;
+        use std::os::unix::net::UnixStream;
+        use std::thread;
+
+        let mut rng = XofRng::from_seed([0x9A; 32]);
+        let mut manifest = Vec::new();
+        let mut packets_by_party: [Vec<(Packet, Packet)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (slot, buy) in [true, false].into_iter().enumerate() {
+            let (m, packets, _) = submit(
+                EPOCH,
+                slot,
+                Order {
+                    buy,
+                    tick: if buy { 4 } else { 2 },
+                    quantity: 2,
+                },
+                &mut rng,
+            )
+            .unwrap();
+            for p in 0..3 {
+                packets_by_party[p].push((packets[p].clone(), packets[(p + 1) % 3].clone()));
+            }
+            manifest.push(m);
+        }
+
+        let run_prover = |flip_offset_in_prove: Option<usize>| -> [Result<(PublicBatch, BatchProof, usize), Error>; 3] {
+            let (s0_next, s1_prev) = UnixStream::pair().unwrap();
+            let (s1_next, s2_prev) = UnixStream::pair().unwrap();
+            let (s2_next, s0_prev) = UnixStream::pair().unwrap();
+            let rings = [
+                TamperRing::new(UnixRing::new(0, s0_prev, s0_next).unwrap(), None),
+                TamperRing::new(UnixRing::new(1, s1_prev, s1_next).unwrap(), None),
+                TamperRing::new(UnixRing::new(2, s2_prev, s2_next).unwrap(), None),
+            ];
+            let handles: Vec<_> = rings
+                .into_iter()
+                .zip(packets_by_party.clone())
+                .enumerate()
+                .map(|(i, (ring, pkts))| {
+                    let m = manifest.clone();
+                    thread::spawn(move || {
+                        let mut role = Role::new(i, ring)?;
+                        let mut own = Custodian::new(i)?;
+                        let mut peer = Custodian::new((i + 1) % 3)?;
+                        for (root, (p_own, p_peer)) in m.iter().zip(pkts) {
+                            own.ingest(EPOCH, root, p_own)?;
+                            peer.ingest(EPOCH, root, p_peer)?;
+                        }
+                        let candidate = evaluate_role(EPOCH, &own, &peer, &mut role)?;
+                        let start_rotates = role.links_mut().rotates;
+                        if i == 0
+                            && let Some(off) = flip_offset_in_prove
+                        {
+                            role.links_mut().flip_on_rotate = Some((start_rotates + off, 0));
+                        }
+                        let proof = prove_role(&m, &candidate, &mut role)?;
+                        let prove_rotates = role.links_mut().rotates - start_rotates;
+                        Ok((candidate.public, proof, prove_rotates))
+                    })
+                })
+                .collect();
+            let mut out: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let r2 = out.pop().unwrap();
+            let r1 = out.pop().unwrap();
+            let r0 = out.pop().unwrap();
+            [r0, r1, r2]
+        };
+
+        let honest = run_prover(None);
+        let (ref pub_batch, ref honest_proof, prove_rotates) = *honest[0].as_ref().unwrap();
+        verify(EPOCH, &manifest, pub_batch, honest_proof).unwrap();
+        assert!(prove_rotates >= 8, "expected multiple prove_role rotates, got {prove_rotates}");
+
+        // Active 1-bit tamper by custodian 0 at five points spanning witness completion (`Checked`),
+        // `tree0`, `sc1` verified Ext5 dot-products, and `sc2` / WHIR openings must abort every
+        // custodian with `Error::Deviation`.
+        let probes = [
+            0,
+            prove_rotates / 4,
+            prove_rotates / 2,
+            (3 * prove_rotates) / 4,
+            prove_rotates - 1,
+        ];
+        for off in probes {
+            let res = run_prover(Some(off));
+            for (p, r) in res.iter().enumerate() {
+                assert_eq!(
+                    r.as_ref().err(),
+                    Some(&Error::Deviation),
+                    "party {p} failed to abort with Deviation at prove_role rotate offset {off}/{prove_rotates}"
+                );
+            }
+        }
+    }
 }

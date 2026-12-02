@@ -312,20 +312,20 @@ pub enum Equilibrium {
 /// One equilibrium row: agent `agent` deviating to `to`, either always (`from = None`, CCE) or
 /// when recommended `from` (CE).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Constraint {
+pub struct DeviationRow {
     pub agent: usize,
     pub from: Option<u16>,
     pub to: u16,
 }
 
 /// The rows in a fixed order: CCE `(i, a')`; CE `(i, a, a')` with `a ≠ a'`.
-pub fn constraints(n: usize, m: usize, eq: Equilibrium) -> Vec<Constraint> {
+pub fn constraints(n: usize, m: usize, eq: Equilibrium) -> Vec<DeviationRow> {
     let mut out = Vec::new();
     for agent in 0..n {
         for a in 0..m as u16 {
             match eq {
-                Equilibrium::Cce => out.push(Constraint { agent, from: None, to: a }),
-                Equilibrium::Ce => out.extend((0..m as u16).filter(|&b| b != a).map(|to| Constraint { agent, from: Some(a), to })),
+                Equilibrium::Cce => out.push(DeviationRow { agent, from: None, to: a }),
+                Equilibrium::Ce => out.extend((0..m as u16).filter(|&b| b != a).map(|to| DeviationRow { agent, from: Some(a), to })),
             }
         }
     }
@@ -334,7 +334,7 @@ pub fn constraints(n: usize, m: usize, eq: Equilibrium) -> Vec<Constraint> {
 
 /// What the deviation of `c` gains at `s`: `u_i(a', s_{−i}) − u_i(s)` if the row applies to `s`,
 /// else `0`.
-pub fn gain(g: &Polymatrix, c: &Constraint, s: &[u16]) -> i128 {
+pub fn gain(g: &Polymatrix, c: &DeviationRow, s: &[u16]) -> i128 {
     if c.from.is_some_and(|a| s[c.agent] != a) {
         return 0;
     }
@@ -349,7 +349,7 @@ pub enum CceError {
     NegativeMargin,
     /// This row is `0` on every pool profile, so with `δ > 0` it reads `0 ≤ −δ`: no
     /// distribution on the pool meets it with the margin.
-    MarginOnZeroRow(Constraint),
+    MarginOnZeroRow(DeviationRow),
     /// No distribution on the pool meets every row with the margin.
     Infeasible,
     Solve(SolveError),
@@ -359,8 +359,8 @@ pub enum CceError {
 #[derive(Clone, Debug)]
 pub struct MarginLp {
     pub lp: Lp,
-    /// The constraint of LP row `r + 1` (row `0` is `Σ μ = 1`).
-    pub rows: Vec<Constraint>,
+    /// The deviation row of LP row `r + 1` (row `0` is `Σ μ = 1`).
+    pub rows: Vec<DeviationRow>,
     /// Rows whose coefficient is `0` on every pool profile. Only at `δ = 0`, where they read
     /// `0 ≤ 0` at every `μ` and are kept out of the LP; at `δ > 0` such a row is refused
     /// ([`CceError::MarginOnZeroRow`]).
@@ -460,7 +460,7 @@ pub enum Reject {
     /// The weights sum to zero: not a distribution.
     ZeroTotal,
     /// The deviation of this row gains `gain > 0` (in weight units).
-    Deviation { constraint: Constraint, gain: BigInt },
+    Deviation { constraint: DeviationRow, gain: BigInt },
 }
 
 /// `Σ_s μ(s) f(s)` (Lean `wsum`).
@@ -493,7 +493,7 @@ fn check_cce_by(g: &Polymatrix, mu: &Weights, dev_pay: impl Fn(&Polymatrix, usiz
         for a2 in 0..g.m as u16 {
             let dev = wsum(mu, |s| dev_pay(g, i, a2, s));
             if dev > follow {
-                return Err(Reject::Deviation { constraint: Constraint { agent: i, from: None, to: a2 }, gain: dev - &follow });
+                return Err(Reject::Deviation { constraint: DeviationRow { agent: i, from: None, to: a2 }, gain: dev - &follow });
             }
         }
     }
@@ -514,7 +514,7 @@ pub fn check_ce(g: &Polymatrix, mu: &Weights) -> Result<(), Reject> {
             for a2 in (0..g.m as u16).filter(|&b| b != a) {
                 let dev = wsum(&given, |s| g.dev_pay(i, a2, s));
                 if dev > follow {
-                    return Err(Reject::Deviation { constraint: Constraint { agent: i, from: Some(a), to: a2 }, gain: dev - &follow });
+                    return Err(Reject::Deviation { constraint: DeviationRow { agent: i, from: Some(a), to: a2 }, gain: dev - &follow });
                 }
             }
         }
