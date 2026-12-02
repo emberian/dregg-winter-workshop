@@ -28,7 +28,7 @@ fn texts(len: usize) -> Vec<(String, Vec<u8>)> {
 
 #[test]
 fn the_circuit_agrees_with_the_automaton_on_the_vectors_and_their_mutations() {
-    let dfa = panzk_passkey::json::DfaCo::new(artifacts::cdj_dfa(), "cdj").expect("the automaton");
+    let dfa = panzk_passkey::json::Automaton::new(artifacts::cdj_dfa()).expect("the automaton");
     let (mut acc, mut rej) = (0, 0);
     for len in [132, 241] {
         let c = cdj_xorand::circuit(len).expect("an emitted circuit");
@@ -65,7 +65,7 @@ fn the_circuit_agrees_with_the_automaton_on_the_vectors_and_their_mutations() {
 /// accepts it. This shows that row is needed for this text; it does not show every row is.
 #[test]
 fn accepting_a_rejected_text_needs_a_false_transition_row() {
-    let dfa = panzk_passkey::json::DfaCo::new(artifacts::cdj_dfa(), "cdj").expect("the automaton");
+    let dfa = panzk_passkey::json::Automaton::new(artifacts::cdj_dfa()).expect("the automaton");
     let c = cdj_xorand::circuit(132).expect("the 132-byte circuit");
     let (_, mut text) = texts(132).into_iter().find(|(n, _)| n == "valid").expect("the valid vector");
     // Replace the closing brace: no JSON text ends this way.

@@ -369,7 +369,7 @@ inner degree-2 sumcheck that reduces the three forms to one claim on the committ
   program needs no operand copies. `panzk-zkvm-emit xorand` prints it, and the slice refuses a
   lowered table that is not row for row the lowering of its gate table.
 * **Backends.** `panzk_zkvm::Backend::XorAnd` checks both the program and every block's
-  compression this way; `panzk_passkey::sha::ShaBackend::XorAnd` the passkey's three calls.
+  compression this way. The passkey includes its SHA-256 calls in the binary VOLE circuit.
   `Backend::Fp` (sections 3.3 and 3.4) stays the default.
 
 Not proved: the two sumchecks (the gap of links 16b and 17), and completeness of the circuit in

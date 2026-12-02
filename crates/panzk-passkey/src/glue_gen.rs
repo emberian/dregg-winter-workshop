@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use dsig_field::Fp;
 use dsig_piop::PiopDescriptor;
-use panzk_xorand::{Circuit, Lin};
+use panzk_xorand::{Circuit, Lin, Row};
 
 /// Maximum `clientDataJSON` length supported by the pinned 256-row `cdj_dfa` automaton.
 pub const MAX_CDJ_LEN: usize = 256;
@@ -190,27 +190,33 @@ pub fn render_schedule(cdj_len: usize, prefix_len: usize) -> Result<String, Stri
     Ok(out)
 }
 
-/// Gate builder over 2-input `GF(2)` rows `(live, c0, c1x, c1y, c2, opx, opy)`.
+/// Lower two-input Boolean functions to ordered XOR-AND rows.
 struct GateBuilder {
     inputs: usize,
-    rows: Vec<(bool, bool, bool, bool, bool, usize, usize)>,
+    rows: Vec<Row>,
     zero: usize,
     one: usize,
 }
 
 impl GateBuilder {
     fn new(inputs: usize) -> Self {
-        let mut rows = vec![(false, false, false, false, false, 0, 0); inputs];
-        let zero = rows.len();
-        rows.push((true, false, false, false, false, 0, 0));
-        let one = rows.len();
-        rows.push((true, true, false, false, false, 0, 0));
-        Self { inputs, rows, zero, one }
+        let mut g = Self { inputs, rows: Vec::new(), zero: inputs, one: inputs + 1 };
+        g.push(false, false, false, false, 0, 0);
+        g.push(true, false, false, false, 0, 0);
+        g
     }
 
-    fn push(&mut self, c0: bool, c1x: bool, c1y: bool, c2: bool, x: usize, y: usize) -> usize {
-        let id = self.rows.len();
-        self.rows.push((true, c0, c1x, c1y, c2, x, y));
+    fn push(&mut self, c0: bool, cx: bool, cy: bool, product: bool, x: usize, y: usize) -> usize {
+        let id = self.inputs + self.rows.len();
+        let mut c = Lin::constant(c0);
+        if cx { c.ws.push(x as u32); }
+        if cy { c.ws.push(y as u32); }
+        self.rows.push(Row {
+            out: id as u32,
+            a: if product { Lin::wire(x as u32) } else { Lin::zero() },
+            b: if product { Lin::wire(y as u32) } else { Lin::zero() },
+            c,
+        });
         id
     }
 
@@ -311,40 +317,11 @@ impl GateBuilder {
         borrow
     }
 
-    fn render_gates(&self, outputs: usize) -> String {
-        let mut s = format!("gates {} inputs {} outputs {}\n", self.rows.len(), self.inputs, outputs);
-        for &(live, c0, c1x, c1y, c2, opx, opy) in &self.rows {
-            let _ = writeln!(
-                s,
-                "{} {} {} {} {} {} {}",
-                live as u8, c0 as u8, c1x as u8, c1y as u8, c2 as u8, opx, opy
-            );
-        }
-        s
-    }
 
-    /// Lower the gate table directly into a `panzk_xorand::Circuit` (`w(out) = A B + C`).
-    fn to_xorand(&self) -> Circuit {
-        let n_rows = self.rows.len() - self.inputs;
-        let mut s = format!("xorand inputs {} rows {} outputs 0\n", self.inputs, n_rows);
-        for (idx, &(_, c0, c1x, c1y, c2, opx, opy)) in self.rows[self.inputs..].iter().enumerate() {
-            let out = self.inputs + idx;
-            let a = if c2 { format!("0 {opx}") } else { "0".to_string() };
-            let b = if c2 { format!("0 {opy}") } else { "0".to_string() };
-            let mut c = String::from(if c0 { "1" } else { "0" });
-            if c1x {
-                let _ = write!(c, " {opx}");
-            }
-            if c1y {
-                let _ = write!(c, " {opy}");
-            }
-            let _ = writeln!(s, "{out} | {a} | {b} | {c}");
-        }
-        Circuit::parse(s.trim_end()).expect("generated glue XOR-AND circuit parses")
-    }
 }
 
-fn build_glue_gates(cdj_len: usize, prefix_len: usize) -> Result<(String, GateBuilder, usize), String> {
+/// Lower the glue program for a valid client data and prefix length to XOR-AND rows.
+pub fn generate_lowered_glue(cdj_len: usize, prefix_len: usize) -> Result<Circuit, String> {
     let sh = Shape::new(cdj_len, prefix_len)?;
     let (evs, _first_resp, nvars) = build_plan(sh);
     let io = nvars + 2;
@@ -485,20 +462,7 @@ fn build_glue_gates(cdj_len: usize, prefix_len: usize) -> Result<(String, GateBu
             g.copy(bit);
         }
     }
-    let schedule = render_schedule(cdj_len, prefix_len)?;
-    Ok((schedule, g, inputs))
-}
-
-/// Generate `(schedule, gates)` texts for any valid `(cdj_len, prefix_len)` (`1 <= prefix_len < cdj_len <= 256`).
-pub fn generate_glue(cdj_len: usize, prefix_len: usize) -> Result<(String, String), String> {
-    let (schedule, g, outputs) = build_glue_gates(cdj_len, prefix_len)?;
-    Ok((schedule, g.render_gates(outputs)))
-}
-
-/// Generate the lowered XOR-AND [`Circuit`] of the glue program for any valid `(cdj_len, prefix_len)`.
-pub fn generate_lowered_glue(cdj_len: usize, prefix_len: usize) -> Result<Circuit, String> {
-    let (_, g, _) = build_glue_gates(cdj_len, prefix_len)?;
-    Ok(g.to_xorand())
+    Circuit::from_rows(inputs, g.rows, Vec::new()).map_err(|e| format!("{e:?}"))
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -550,14 +514,6 @@ fn is_const_zero(l: &Lin) -> bool {
 
 fn is_const_one(l: &Lin) -> bool {
     l.c && l.ws.is_empty()
-}
-
-fn render_lin(l: &Lin) -> String {
-    let mut s = String::from(if l.c { "1" } else { "0" });
-    for &w in &l.ws {
-        let _ = write!(s, " {w}");
-    }
-    s
 }
 
 /// Build a pruned binary minterm tree over the 8 input bits `[byte_wire_base .. byte_wire_base + 8)`
@@ -709,12 +665,12 @@ pub fn build_cdj_xorand_after_prefix(desc: &PiopDescriptor, prefix: &[u8], cdj_l
     }
 
     let inputs = 8 * suffix_len;
-    let mut rows: Vec<(usize, Lin, Lin, Lin)> = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
     let mut next_wire = inputs;
     let mut emit = |a: Lin, b: Lin, c: Lin| -> Lin {
         let out = next_wire;
         next_wire += 1;
-        rows.push((out, a, b, c));
+        rows.push(Row { out: out as u32, a, b, c });
         Lin { c: false, ws: vec![out as u32] }
     };
 
@@ -812,12 +768,7 @@ pub fn build_cdj_xorand_after_prefix(desc: &PiopDescriptor, prefix: &[u8], cdj_l
         .collect();
     let out_form = xor_lin_dedup(&accepting_forms);
 
-    let mut text = format!("xorand inputs {inputs} rows {} outputs 1\n", rows.len());
-    for (out, a, b, c) in &rows {
-        let _ = writeln!(text, "{out} | {} | {} | {}", render_lin(a), render_lin(b), render_lin(c));
-    }
-    let _ = writeln!(text, "{}", render_lin(&out_form));
-    Circuit::parse(text.trim_end()).map_err(|e| format!("{e:?}"))
+    Circuit::from_rows(inputs, rows, vec![out_form]).map_err(|e| format!("{e:?}"))
 }
 
 /// Sound `GF(2)` constant-propagation pass on an XOR-AND circuit under unconditionally fixed input
@@ -848,12 +799,7 @@ pub fn simplify_circuit_with_fixed(circuit: &Circuit, fixed_inputs: &[(u32, bool
         dedup_lin(Lin { c, ws })
     };
 
-    let mut text = format!(
-        "xorand inputs {} rows {} outputs {}\n",
-        inputs,
-        circuit.rows().len(),
-        circuit.outputs().len()
-    );
+    let mut rows = Vec::with_capacity(circuit.rows().len());
     let zero = Lin { c: false, ws: Vec::new() };
     for r in circuit.rows() {
         let a = subst(&r.a, &env);
@@ -875,13 +821,10 @@ pub fn simplify_circuit_with_fixed(circuit: &Circuit, fixed_inputs: &[(u32, bool
         if na.ws.is_empty() && nb.ws.is_empty() && nc.ws.len() <= 1 {
             env[r.out as usize] = Some(nc.clone());
         }
-        let _ = writeln!(text, "{} | {} | {} | {}", r.out, render_lin(&na), render_lin(&nb), render_lin(&nc));
+        rows.push(Row { out: r.out, a: na, b: nb, c: nc });
     }
-    for o in circuit.outputs() {
-        let so = subst(o, &env);
-        let _ = writeln!(text, "{}", render_lin(&so));
-    }
-    Circuit::parse(text.trim_end()).expect("simplified xorand circuit parses")
+    let outputs = circuit.outputs().iter().map(|o| subst(o, &env)).collect();
+    Circuit::from_rows(inputs, rows, outputs).expect("ordered simplified circuit")
 }
 
 /// Build the `PanZk.Passkey.DfaXorAnd.dfaCircuit` XOR-AND circuit for any `1 <= cdj_len <= 256`
@@ -949,12 +892,12 @@ pub fn build_cdj_xorand(desc: &PiopDescriptor, cdj_len: usize) -> Result<Circuit
     }
 
     let inputs = 8 * cdj_len;
-    let mut rows: Vec<(usize, Lin, Lin, Lin)> = Vec::new();
+    let mut rows: Vec<Row> = Vec::new();
     let mut next_wire = inputs;
     let mut emit = |a: Lin, b: Lin, c: Lin| -> Lin {
         let out = next_wire;
         next_wire += 1;
-        rows.push((out, a, b, c));
+        rows.push(Row { out: out as u32, a, b, c });
         Lin { c: false, ws: vec![out as u32] }
     };
 
@@ -1010,12 +953,7 @@ pub fn build_cdj_xorand(desc: &PiopDescriptor, cdj_len: usize) -> Result<Circuit
     }
     let out_form = xor_lin(&accepting_forms);
 
-    let mut text = format!("xorand inputs {inputs} rows {} outputs 1\n", rows.len());
-    for (out, a, b, c) in &rows {
-        let _ = writeln!(text, "{out} | {} | {} | {}", render_lin(a), render_lin(b), render_lin(c));
-    }
-    let _ = writeln!(text, "{}", render_lin(&out_form));
-    Circuit::parse(text.trim_end()).map_err(|e| format!("{e:?}"))
+    Circuit::from_rows(inputs, rows, vec![out_form]).map_err(|e| format!("{e:?}"))
 }
 
 #[cfg(test)]
@@ -1026,15 +964,51 @@ mod tests {
     use crate::vole::VoleSystem;
 
     #[test]
+    fn lowered_glue_preserves_output_ports_and_the_acceptance_predicate() {
+        use std::io::Read;
+        for (len, compressed) in [
+            (132, include_bytes!("../artifacts/glue_132_131.xorand.gz").as_slice()),
+            (241, include_bytes!("../artifacts/glue_241_131.xorand.gz").as_slice()),
+        ] {
+            let mut text = String::new();
+            flate2::read::GzDecoder::new(compressed).read_to_string(&mut text).unwrap();
+            let expected = Circuit::parse(text.trim_end()).unwrap();
+            let actual = generate_lowered_glue(len, 131).unwrap();
+            assert_eq!(actual.inputs(), expected.inputs());
+            let mut rng = dsig_field::rng::XofRng::from_seed([24; 32]);
+            for _ in 0..8 {
+                let mut bytes = vec![0; actual.inputs().div_ceil(8)];
+                rng.fill(&mut bytes);
+                let mut inputs: Vec<_> = (0..actual.inputs()).map(|i| bytes[i / 8] >> (i % 8) & 1 != 0).collect();
+                let control = inputs.len() - 128;
+                inputs[control..].fill(false);
+                inputs[control + 64] = true; // The checked input state has ok = 1.
+                let (a, b) = (actual.eval(&inputs), expected.eval(&inputs));
+                // Both lowerings copy the output port words into the last input-width wires.
+                let aw = a[a.len() - inputs.len()..].chunks_exact(64);
+                let bw = b[b.len() - inputs.len()..].chunks_exact(64);
+                for (i, (aw, bw)) in aw.zip(bw).enumerate() {
+                    if i == Shape::new(len, 131).unwrap().v_result() {
+                        // The glue collapses a nonzero Lean mismatch word to one bit.
+                        assert_eq!(aw.iter().any(|&b| b), bw.iter().any(|&b| b));
+                    } else {
+                        assert_eq!(aw, bw, "output word {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_schedule_matches_lean_emitted_artifacts_byte_for_byte() {
-        let (s132, _) = artifacts::glue(132, 131).unwrap();
+        let s132 = artifacts::schedule(132, 131).unwrap();
         assert_eq!(render_schedule(132, 131).unwrap(), s132.as_ref());
-        let (s241, _) = artifacts::glue(241, 131).unwrap();
+        let s241 = artifacts::schedule(241, 131).unwrap();
         assert_eq!(render_schedule(241, 131).unwrap(), s241.as_ref());
     }
 
     #[test]
-    fn arbitrary_webauthn_origin_and_length_works_in_vole_and_spine() {
+    fn arbitrary_webauthn_origin_and_length_satisfy_the_binary_circuit() {
         // Custom origin and challenge length (neither 132/131 nor 241/131).
         let origin = "https://auth.superintelligent.group:8443".to_string();
         let challenge = vec![0x42u8; 24];
@@ -1052,7 +1026,7 @@ mod tests {
         assert_eq!(auth_data.len(), 37);
 
         let mut cose_key = vec![0x11u8; 77];
-        for (off, byte) in crate::system::COSE_CONSTANTS {
+        for (off, byte) in crate::statement::COSE_CONSTANTS {
             cose_key[off] = byte;
         }
         let blind = [0x99u8; 32];
@@ -1079,9 +1053,8 @@ mod tests {
             sig_s: [1; 32],
         };
 
-        // 1. Dynamic glue works in `artifacts::glue` and `artifacts::system` (spine).
-        assert!(artifacts::glue(stmt.cdj_len, prefix_len).is_some());
-        let _sys = artifacts::system(&stmt).expect("spine system builds for arbitrary origin/length");
+        // The schedule and lowered program support this shape.
+        assert!(artifacts::schedule(stmt.cdj_len, prefix_len).is_some());
 
         // 2. Dynamic glue + dynamic DFA XOR-AND circuit work in `VoleSystem`.
         let vsys = VoleSystem::new(&stmt).expect("vole system builds for arbitrary origin/length");
@@ -1097,7 +1070,7 @@ mod tests {
 
     #[test]
     fn prefix_folded_suffix_dfa_matches_full_dfa_on_suffix_mutations() {
-        let dfa = crate::json::DfaCo::new(artifacts::cdj_dfa(), "cdj").unwrap();
+        let dfa = crate::json::Automaton::new(artifacts::cdj_dfa()).unwrap();
         let origin = "https://auth.example.org".to_string();
         let challenge = vec![0x33u8; 32];
         let pfx = crate::statement::limited_expected(&challenge, &origin);

@@ -67,7 +67,7 @@ fn accepts(stmt: &Statement, a: &Assertion) -> bool {
 }
 
 /// The half accepts a vector exactly when every check it fails is the signature. The signature is
-/// P-256's, which this half leaves to the prime-field proof and the MAC link (not built), so a
+/// P-256's, which this half leaves to the prime-field proof and the MAC link, so a
 /// tampered signature and a swapped key (the commitment is the other key's) pass here.
 #[test]
 fn the_binary_half_decides_every_check_but_the_signature() {
@@ -97,4 +97,19 @@ fn the_shared_bits_are_the_key_and_digest() {
     let mut msg = a.auth_data.clone();
     msg.extend(dsig_realcrypto::sha256::sha256(&a.client_data_json));
     assert_eq!(number(2), dsig_realcrypto::sha256::sha256(&msg), "e = SHA-256(authData || SHA-256(clientDataJSON))");
+}
+
+#[test]
+fn rejects_invalid_signatures_and_swapped_credentials() {
+    use panzk_passkey::{PasskeyError, zk_passkey::ZkPasskeySystem};
+    let mut checked = 0;
+    for (name, stmt, assertion, failing) in vectors_with_failing() {
+        if failing == ["signature"] {
+            let system = ZkPasskeySystem::new(&stmt).unwrap();
+            let result = system.prove(&stmt, &assertion, &panzk_voleith::Params::faest_128s(), [41; 32]);
+            assert!(matches!(result, Err(PasskeyError::Witness(_))), "{name}");
+            checked += 1;
+        }
+    }
+    assert!(checked >= 2);
 }

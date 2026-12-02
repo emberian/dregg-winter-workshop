@@ -52,7 +52,7 @@ fn parse_rejects_a_row_that_reads_ahead() {
 /// bit 0. The mutated circuit's own honest assignment satisfies every mutated row but gives a
 /// wrong hash; the real circuit rejects that assignment at exactly the mutated row.
 #[test]
-fn tooth_carry_row() {
+fn rejects_an_incorrect_sha256_carry_row() {
     let c = Circuit::parse(SHA256).unwrap();
     let k = (0..c.rows().len())
         .find(|&k| {
@@ -90,4 +90,17 @@ fn parse_refuses_counts_beyond_the_text() {
     for header in ["xorand inputs 0 rows 1073741823 outputs 0\n", "xorand inputs 0 rows 0 outputs 4000000000\n"] {
         assert!(matches!(Circuit::parse(header), Err(panzk_xorand::XorAndError::Parse { line: 0, what: "counts" })));
     }
+}
+
+#[test]
+fn typed_rows_preserve_the_gate_digest_and_wire_checks() {
+    let text = "xorand inputs 2 rows 1 outputs 1\n2 | 0 1 | 0 0 | 1\n0 2";
+    let parsed = Circuit::parse(text).unwrap();
+    let typed = Circuit::from_rows(2, parsed.rows().to_vec(), parsed.outputs().to_vec()).unwrap();
+    assert_eq!(typed, parsed);
+    assert_ne!(typed, Circuit::parse(&format!("{text}\n")).unwrap());
+    let mut rows = typed.rows().to_vec();
+    rows[0].b = Lin::wire(2);
+    assert!(Circuit::from_rows(2, rows, Vec::new()).is_err());
+    assert!(Circuit::from_rows(2, Vec::new(), vec![Lin::wire(2)]).is_err());
 }
