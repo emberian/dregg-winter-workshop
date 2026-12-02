@@ -419,8 +419,9 @@ fn faulty_revocation(f: Fault) {
     let prev_commits = o.realm_state_commits(30).unwrap();
     let custodians = o.custodian_pks();
     let rv = o.revoke_episode(30, 3).unwrap();
-    // Even if the liar forges honest-looking value/MAC deltas, StateMacCheck catches it (and honest custodians refuse to sign).
-    assert_eq!(rv.receipt.verify(&custodians, &prev_commits), Err(ErasureReject::StateMacCheck), "{f:?}");
+    // Both the aggregate/table relation and the independent live-state MAC check fail.
+    assert_eq!(rv.receipt.verify(&custodians, &prev_commits), Err(ErasureReject::ValueRelation), "{f:?}");
+    assert_ne!(rv.receipt.pi[0][3].add(rv.receipt.pi[1][3]).add(rv.receipt.pi[2][3]), Ext5::ZERO);
     assert_eq!(rv.receipt.signatures[0], [0u8; 64]);
     assert_eq!(rv.receipt.signatures[2], [0u8; 64]);
     assert_eq!(rv.custodian_ok, [false; 3]);

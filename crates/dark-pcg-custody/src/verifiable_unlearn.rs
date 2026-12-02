@@ -1083,10 +1083,28 @@ fn x_pow(j: usize) -> Ext5 {
     Ext5(e)
 }
 
+/// Private realm state owned by the operator, independently of its transport.
+pub struct PlasticCustodianState {
+    operator: [u8; 32],
+    role: usize,
+    realm: u64,
+    context: [u8; 32],
+    checkpoint: [u8; 32],
+    realms: HashMap<u64, Realm>,
+}
+
+impl PlasticCustodianState {
+    /// Context must commit to the authenticated owner, deployment and ordered committee.
+    pub fn new(operator: [u8; 32], role: usize, realm: u64, context: [u8; 32], checkpoint: [u8; 32]) -> Self {
+        Self { operator, role, realm, context, checkpoint, realms: HashMap::new() }
+    }
+}
+
 /// One custodian process (or thread): mesh links, owner link, realms, and Ed25519 attestation key.
 pub struct PlasticCustodian {
     mesh: Mesh,
     owner: Link,
+    scope: Option<(u64, [u8; 32], [u8; 32])>,
     realms: HashMap<u64, Realm>,
     rng: OsEntropy,
     signing_key: SigningKey,
@@ -1128,6 +1146,7 @@ impl PlasticCustodian {
         let (o, _) = owner_l.accept()?;
         Ok(Self {
             mesh: Mesh { id, peers },
+            scope: None,
             owner: Link::new(o),
             realms: HashMap::new(),
             rng: OsEntropy::open()?,
@@ -1142,20 +1161,39 @@ impl PlasticCustodian {
 
     /// Production custodian loop (no `AUDIT` share-dump or `FAULT` wire commands).
     pub fn serve(mut self) -> io::Result<()> {
-        let _ = self.serve_inner()?;
-        Ok(())
+        self.serve_inner()
     }
 
     /// Runs until `SHUTDOWN` and returns a local snapshot to the spawning test thread only.
     pub fn serve_with_snapshot(mut self) -> io::Result<HashMap<u64, PlasticRealmSnapshot>> {
-        self.serve_inner()
+        self.serve_inner()?;
+        Ok(self.realms.iter().map(|(&id, rm)| (id, rm.snapshot())).collect())
     }
 
-    fn serve_inner(&mut self) -> io::Result<HashMap<u64, PlasticRealmSnapshot>> {
+    /// Attach an authenticated transport to its existing operator-owned realm.
+    /// State survives transport errors. Repeated setup of an existing realm fails.
+    pub fn serve_with_state(mut self, state: &mut PlasticCustodianState, context: [u8; 32]) -> io::Result<()> {
+        if self.verifying_key_bytes() != state.operator || self.mesh.id != state.role || context != state.context {
+            return Err(invalid("custody state identity"));
+        }
+        self.scope = Some((state.realm, state.context, state.checkpoint));
+        std::mem::swap(&mut self.realms, &mut state.realms);
+        let result = self.serve_inner();
+        std::mem::swap(&mut self.realms, &mut state.realms);
+        result
+    }
+
+    fn serve_inner(&mut self) -> io::Result<()> {
         loop {
             let msg = self.owner.recv()?;
             let mut r = R::new(&msg);
-            let reply = match r.u8()? {
+            let command = r.u8()?;
+            if let Some((realm, _, _)) = self.scope {
+                if command != cmd::SHUTDOWN && msg.get(1..9) != Some(realm.to_le_bytes().as_slice()) {
+                    return Err(invalid("foreign custody realm"));
+                }
+            }
+            let reply = match command {
                 cmd::SETUP => self.setup(&mut r)?,
                 cmd::INGEST_MASK => self.ingest_mask(&mut r)?,
                 cmd::INGEST_COMMIT => self.ingest_commit(&mut r)?,
@@ -1164,7 +1202,7 @@ impl PlasticCustodian {
                 cmd::REVOKE => self.revoke(&mut r)?,
                 cmd::SHUTDOWN => {
                     self.owner.send(&W::default().u8(1).0)?;
-                    return Ok(self.realms.iter().map(|(&id, rm)| (id, rm.snapshot())).collect());
+                    return Ok(());
                 }
                 _ => return Err(invalid("unknown command")),
             };
@@ -1193,9 +1231,17 @@ impl PlasticCustodian {
             for (a, b) in public.iter_mut().zip(seed) { *a ^= b; }
         }
         let pcg = CustodianPcg::new(self.mesh.id, &own, &prev);
+        let mut head_salt = self.rng.seed32();
+        if let Some((_, context, checkpoint)) = self.scope {
+            let mut preimage = Zeroizing::new(b"pm/operator-realm/v1".to_vec());
+            preimage.extend_from_slice(&context);
+            preimage.extend_from_slice(&checkpoint);
+            preimage.extend_from_slice(&head_salt);
+            head_salt = commit(&preimage);
+        }
         let mut rm = Realm {
             chain_heads: [[0; 32]; 3],
-            head_salt: self.rng.seed32(),
+            head_salt,
             pcg,
             pp: Arc::new(PublicParams::new(public)),
             next_batch: 0,
@@ -1907,7 +1953,7 @@ impl PlasticCustodian {
                 rm.table = table_old.clone();
             }
 
-            let (val_delta, mac_delta): (Vec<u64>, Vec<Ext5>) = if self.fault == Fault::Honest {
+            let (mut val_delta, mut mac_delta): (Vec<u64>, Vec<Ext5>) = if self.fault == Fault::Honest {
                 let mut v = Vec::with_capacity(2 * DK * (1 + rm.table.len()));
                 let mut m = Vec::with_capacity(v.capacity());
                 for k in 0..DK {
@@ -1939,6 +1985,19 @@ impl PlasticCustodian {
                 }
                 (v, m)
             };
+
+            // Refresh randomizes the local aggregate and table independently. Their
+            // authenticated difference must still reconstruct to zero on both planes.
+            let mut diff_u = rm.agg_u.clone();
+            let mut diff_v = rm.agg_v.clone();
+            for ep in rm.table.values() {
+                diff_u.sub_assign(&ep.u);
+                diff_v.sub_assign(&ep.v);
+            }
+            for diff in [&diff_u, &diff_v] {
+                val_delta.extend_from_slice(&diff.v);
+                mac_delta.extend_from_slice(&diff.m);
+            }
 
             let c_i = rm.state_head();
             let commits = self.mesh.state_heads(&mut self.rng, b"pm/revoke-c", &c_i)?;
