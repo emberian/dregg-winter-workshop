@@ -410,7 +410,7 @@ theorem boundary_noise_at_half_delta_flips_rounding (half m : Int) (hh : 0 < hal
   rw [hre, Int.add_mul_ediv_right _ _ (by omega : (2 * half : Int) ≠ 0), Int.zero_ediv, Int.zero_add]
   exact ⟨rfl, by omega⟩
 
-/-- All 19 deployed `Standard128` and `Everyday80` Compact-MLWE rows from `Hfhss.BernsteinAndEveryday80`. -/
+/-- The 24 dense Compact-MLWE chooser rows for `Standard128` and `Everyday80` from `Hfhss.BernsteinAndEveryday80`. -/
 def allDeployedCmlweRows : List DeployedRow :=
   allStandard128Rows ++ allEveryday80SinglePrimeRows ++ allEveryday80DualFallbackRows
 
