@@ -311,4 +311,32 @@ theorem tier_fold_28_9_error (p : UniPoly (K m71)) (hlen : p.coeffs.length ≤ 2
   rw [chalSplitSet_length]
   exact Nat.le_trans (Nat.mul_le_mul_right _ (by omega)) chalSplit_28_9_counts.2
 
+theorem chalSplit_28_9_strict_bound : 2 * 2 ^ 129 < chalSplitCount 70 28 9 := by
+  decide +kernel
+
+/-- **Strict degree-2 Schwartz-Zippel fold soundness in `C_{28, 9}`.**
+Every nonzero quadratic polynomial over the field `K m71` vanishes on strictly fewer than
+`2^-129` of `chalSet28_9` (`2 / |C_{28, 9}| < 2^-129`). -/
+theorem outer_lab_fold_28_9_error_strict (p : UniPoly (K m71)) (hlen : p.coeffs.length ≤ 3)
+    (hne : ∃ c ∈ p.coeffs, c ≠ zero) :
+    (chalSet28_9.filter fun x => decide (p.eval x = zero)).length * 2 ^ 129 < chalSet28_9.length := by
+  have h := fold_split_error 28 9 2 p hlen hne
+  rw [chalSplitSet_length]
+  exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ h) chalSplit_28_9_strict_bound
+
+/-- Witness that the degree-2 factor of `2` is tight: for any two distinct challenges `c1 ≠ c2`,
+the monic quadratic `(X - c1)(X - c2) = c1*c2 - (c1 + c2) X + X^2` is nonzero and vanishes at
+both `c1` and `c2`. -/
+theorem quadratic_poly_vanishes_at_two_distinct_challenges (c1 c2 : K m71) (_hne : c1 ≠ c2) :
+    let p : UniPoly (K m71) := ⟨[mul c1 c2, neg (add c1 c2), one]⟩
+    p.coeffs.length = 3 ∧ (∃ c ∈ p.coeffs, c ≠ zero) ∧ p.eval c1 = zero ∧ p.eval c2 = zero := by
+  refine ⟨rfl, ⟨one, by simp, (LawfulIntegralDomain.zero_ne_one (R := K m71)).symm⟩, ?_, ?_⟩
+  · change add (mul c1 c2) (mul c1 (add (neg (add c1 c2)) (mul c1 (add one (mul c1 zero))))) = zero
+    rw [mul_zero, add_zero, mul_one, left_distrib, mul_neg, left_distrib, mul_comm c1 c2,
+      neg_add, add_comm (neg (mul c1 c1)), add_assoc (neg (mul c2 c1)),
+      add_left_neg, add_zero, add_right_neg]
+  · change add (mul c1 c2) (mul c2 (add (neg (add c1 c2)) (mul c2 (add one (mul c2 zero))))) = zero
+    rw [mul_zero, add_zero, mul_one, left_distrib, mul_neg, left_distrib,
+      neg_add, add_assoc (neg (mul c2 c1)), add_left_neg, add_zero, mul_comm c2 c1, add_right_neg]
+
 end Dsig.BinField

@@ -6,6 +6,7 @@
 //! 1-of-3 passive custodian share confidentiality over `Role<L>` (`UnixRing`) and public Rung-5
 //! integrity.
 
+use crate::active::Checked;
 use crate::circuit::{Replicated, Shares};
 use crate::committee::{Channels, Physical, Role};
 use crate::poseidon2;
@@ -1160,7 +1161,7 @@ fn unpack_exts(words: &[u64]) -> Result<Vec<Ext5>, Error> {
 enum Mode<'a, L> {
     Local { w: Vec<Fp>, r0: PartyR0 },
     Sim3 { w: Vec<Shares<Fp>>, r0s: Box<[PartyR0; 3]> },
-    Role3 { w: Vec<Shares<Fp>>, r0: PartyR0, role: &'a mut Role<L> },
+    Role3 { w: Vec<Shares<Fp>>, r0_own: PartyR0, r0_next: PartyR0, role: &'a mut Role<L> },
 }
 
 fn eval_lin_p(lin: &Lin, w: &[Shares<Fp>], p: usize) -> Ext5 {
@@ -1169,6 +1170,24 @@ fn eval_lin_p(lin: &Lin, w: &[Shares<Fp>], p: usize) -> Ext5 {
         acc += c * w[idx as usize].0[p];
     }
     Ext5::from_base(acc)
+}
+
+fn pack_tree0_words(r0: &PartyR0) -> Vec<u64> {
+    let mut msg = to_words(&r0.blinding.tree_nonce);
+    for d in &r0.leaf_digests {
+        msg.extend(to_words(d));
+    }
+    msg
+}
+
+fn pack_open_r0_words(o: &ExtraR0) -> Vec<u64> {
+    let mut msg = Vec::with_capacity(o.base.len() + o.ext.len() * 5 + o.salts.len() * 4);
+    msg.extend(o.base.iter().map(|x| x.value()));
+    msg.extend(pack_exts(&o.ext));
+    for s in &o.salts {
+        msg.extend(to_words(s));
+    }
+    msg
 }
 
 fn prove_core<L: Channels>(
@@ -1195,12 +1214,10 @@ fn prove_core<L: Channels>(
             });
             (3, MerkleTree::new(salt0, comb), nonces)
         }
-        Mode::Role3 { r0, role, .. } => {
-            let mut msg = to_words(&r0.blinding.tree_nonce);
-            for d in &r0.leaf_digests {
-                msg.extend(to_words(d));
-            }
-            let pub_w = role.public_words(&msg)?;
+        Mode::Role3 { r0_own, r0_next, role, .. } => {
+            let own_msg = pack_tree0_words(r0_own);
+            let next_msg = pack_tree0_words(r0_next);
+            let pub_w = role.open_replicated_words(&own_msg, &next_msg)?;
             let read_bytes = |ws: &[u64], len: usize| -> Vec<u8> {
                 ws.iter().flat_map(|w| w.to_le_bytes()).take(len).collect()
             };
@@ -1216,27 +1233,23 @@ fn prove_core<L: Channels>(
         }
     };
     let root0 = tree0.root();
-    let sum_exts = |mode: &mut Mode<'_, L>, own_or_sum: Vec<Ext5>| -> Result<Vec<Ext5>, Error> {
+    let open_rep_exts = |mode: &mut Mode<'_, L>, own: Vec<Ext5>, next: Vec<Ext5>| -> Result<Vec<Ext5>, Error> {
         match mode {
-            Mode::Local { .. } | Mode::Sim3 { .. } => Ok(own_or_sum),
+            Mode::Local { .. } | Mode::Sim3 { .. } => Ok(own),
             Mode::Role3 { role, .. } => {
-                let masked: Vec<Ext5> = own_or_sum.into_iter().map(|e| e + role.zero_sum_ext()).collect();
-                let all = role.public_words(&pack_exts(&masked))?;
-                let mut acc = vec![Ext5::ZERO; masked.len()];
-                for p in &all {
-                    for (a, v) in acc.iter_mut().zip(unpack_exts(p)?) {
-                        *a += v;
-                    }
-                }
-                Ok(acc)
+                let (i, j) = (role.index, (role.index + 1) % 3);
+                let sh: Vec<Shares<Ext5>> = own
+                    .into_iter()
+                    .zip(next)
+                    .map(|(a, b)| {
+                        let mut s = Shares([Ext5::ZERO; 3]);
+                        s.0[i] = a;
+                        s.0[j] = b;
+                        s
+                    })
+                    .collect();
+                role.open_replicated_ext5(&sh)
             }
-        }
-    };
-    let own_w_val = |mode: &Mode<'_, L>, idx: usize| -> Fp {
-        match mode {
-            Mode::Local { w, .. } => w[idx],
-            Mode::Sim3 { .. } => unreachable!(),
-            Mode::Role3 { w, role, .. } => w[idx].0[role.index],
         }
     };
     let mut fs = Transcript::new(b"dark-coord/spartan-whir/v1");
@@ -1248,12 +1261,21 @@ fn prove_core<L: Channels>(
         fs.absorb(b"nonce", n);
     }
     let tau = fs.challenge_exts(lay.n_row);
-    let s_g1_loc = match &mode {
-        Mode::Local { w, .. } => libra1_sum_share(lay, w),
-        Mode::Sim3 { w, .. } => (0..3).map(|p| libra1_sum_share(lay, &w.iter().map(|s| s.0[p]).collect::<Vec<_>>())).sum(),
-        Mode::Role3 { w, role, .. } => libra1_sum_share(lay, &w.iter().map(|s| s.0[role.index]).collect::<Vec<_>>()),
+    let (s_g1_own, s_g1_next) = match &mode {
+        Mode::Local { w, .. } => (libra1_sum_share(lay, w), Ext5::ZERO),
+        Mode::Sim3 { w, .. } => (
+            (0..3).map(|p| libra1_sum_share(lay, &w.iter().map(|s| s.0[p]).collect::<Vec<_>>())).sum(),
+            Ext5::ZERO,
+        ),
+        Mode::Role3 { w, role, .. } => {
+            let (i, j) = (role.index, (role.index + 1) % 3);
+            (
+                libra1_sum_share(lay, &w.iter().map(|s| s.0[i]).collect::<Vec<_>>()),
+                libra1_sum_share(lay, &w.iter().map(|s| s.0[j]).collect::<Vec<_>>()),
+            )
+        }
     };
-    let s_g1 = sum_exts(&mut mode, vec![s_g1_loc])?[0];
+    let s_g1 = open_rep_exts(&mut mode, vec![s_g1_own], vec![s_g1_next])?[0];
     fs.absorb_ext(b"s_g1", &[s_g1]);
     let rho1 = fs.challenge_ext();
     let mut eq_t = eq_table(&tau);
@@ -1284,10 +1306,8 @@ fn prove_core<L: Channels>(
                 for (m, row) in tape.rows.iter().enumerate() {
                     l_p[p][m] = eval_lin_p(&row.a, w, p);
                     r_p[p][m] = eval_lin_p(&row.b, w, p);
+                    o_p[p][m] = eval_lin_p(&row.c, w, p);
                 }
-            }
-            for (m, row) in tape.rows.iter().enumerate() {
-                o_p[i][m] = eval_lin_p(&row.c, w, i);
             }
         }
     }
@@ -1296,11 +1316,11 @@ fn prove_core<L: Channels>(
     let mut claim1 = rho1 * s_g1;
     for k in 0..lay.n_row {
         let half = eq_t.len() / 2;
-        let mut f_loc = [Ext5::ZERO; 3];
-        for idx in 0..half {
-            let eqx = extrap_quad(eq_t[2 * idx], eq_t[2 * idx + 1]);
-            match &mode {
-                Mode::Local { .. } => {
+        let msg = match &mut mode {
+            Mode::Local { w, .. } => {
+                let mut f_loc = [Ext5::ZERO; 3];
+                for idx in 0..half {
+                    let eqx = extrap_quad(eq_t[2 * idx], eq_t[2 * idx + 1]);
                     let lx = extrap_quad(l_p[0][2 * idx], l_p[0][2 * idx + 1]);
                     let rx = extrap_quad(r_p[0][2 * idx], r_p[0][2 * idx + 1]);
                     let ox = extrap_quad(o_p[0][2 * idx], o_p[0][2 * idx + 1]);
@@ -1308,7 +1328,16 @@ fn prove_core<L: Channels>(
                         f_loc[c] += eqx[c] * (lx[c] * rx[c] - ox[c]);
                     }
                 }
-                Mode::Sim3 { .. } => {
+                let g_loc = libra_round_eval_share(lay.n_row, k, &r_m, |t, l| {
+                    let b = lay.libra1_start + (5 * t + l) * 4;
+                    array::from_fn(|c| w[b + c])
+                });
+                array::from_fn(|c| f_loc[c] + rho1 * g_loc[c])
+            }
+            Mode::Sim3 { w, .. } => {
+                let mut f_loc = [Ext5::ZERO; 3];
+                for idx in 0..half {
+                    let eqx = extrap_quad(eq_t[2 * idx], eq_t[2 * idx + 1]);
                     for p in 0..3 {
                         let q = (p + 1) % 3;
                         let li = extrap_quad(l_p[p][2 * idx], l_p[p][2 * idx + 1]);
@@ -1321,37 +1350,66 @@ fn prove_core<L: Channels>(
                         }
                     }
                 }
-                Mode::Role3 { role, .. } => {
-                    let (i, j) = (role.index, (role.index + 1) % 3);
+                let g_loc = (0..3).fold([Ext5::ZERO; 3], |mut a, p| {
+                    let g = libra_round_eval_share(lay.n_row, k, &r_m, |t, l| {
+                        let b = lay.libra1_start + (5 * t + l) * 4;
+                        array::from_fn(|c| w[b + c].0[p])
+                    });
+                    for c in 0..3 {
+                        a[c] += g[c];
+                    }
+                    a
+                });
+                array::from_fn(|c| f_loc[c] + rho1 * g_loc[c])
+            }
+            Mode::Role3 { w, role, .. } => {
+                let (i, j) = (role.index, (role.index + 1) % 3);
+                let mut a_vecs: [Vec<Shares<Ext5>>; 3] = array::from_fn(|_| Vec::with_capacity(half));
+                let mut b_vecs: [Vec<Shares<Ext5>>; 3] = array::from_fn(|_| Vec::with_capacity(half));
+                let mut o_sum: [Shares<Ext5>; 3] = [Shares([Ext5::ZERO; 3]); 3];
+                for idx in 0..half {
+                    let eqx = extrap_quad(eq_t[2 * idx], eq_t[2 * idx + 1]);
                     let li = extrap_quad(l_p[i][2 * idx], l_p[i][2 * idx + 1]);
                     let lj = extrap_quad(l_p[j][2 * idx], l_p[j][2 * idx + 1]);
                     let ri = extrap_quad(r_p[i][2 * idx], r_p[i][2 * idx + 1]);
                     let rj = extrap_quad(r_p[j][2 * idx], r_p[j][2 * idx + 1]);
                     let oi = extrap_quad(o_p[i][2 * idx], o_p[i][2 * idx + 1]);
+                    let oj = extrap_quad(o_p[j][2 * idx], o_p[j][2 * idx + 1]);
                     for c in 0..3 {
-                        f_loc[c] += eqx[c] * (li[c] * (ri[c] + rj[c]) + lj[c] * ri[c] - oi[c]);
+                        let mut sa = Shares([Ext5::ZERO; 3]);
+                        sa.0[i] = eqx[c] * li[c];
+                        sa.0[j] = eqx[c] * lj[c];
+                        a_vecs[c].push(sa);
+                        let mut sb = Shares([Ext5::ZERO; 3]);
+                        sb.0[i] = ri[c];
+                        sb.0[j] = rj[c];
+                        b_vecs[c].push(sb);
+                        o_sum[c].0[i] += eqx[c] * oi[c];
+                        o_sum[c].0[j] += eqx[c] * oj[c];
                     }
                 }
-            }
-        }
-        let g_loc = match &mode {
-            Mode::Sim3 { w, .. } => (0..3).fold([Ext5::ZERO; 3], |mut a, p| {
-                let g = libra_round_eval_share(lay.n_row, k, &r_m, |t, l| {
+                let prods = role.verified_dot_ext5_batch(&[
+                    (&a_vecs[0], &b_vecs[0]),
+                    (&a_vecs[1], &b_vecs[1]),
+                    (&a_vecs[2], &b_vecs[2]),
+                ])?;
+                let g_i = libra_round_eval_share(lay.n_row, k, &r_m, |t, l| {
                     let b = lay.libra1_start + (5 * t + l) * 4;
-                    array::from_fn(|c| w[b + c].0[p])
+                    array::from_fn(|c| w[b + c].0[i])
                 });
+                let g_j = libra_round_eval_share(lay.n_row, k, &r_m, |t, l| {
+                    let b = lay.libra1_start + (5 * t + l) * 4;
+                    array::from_fn(|c| w[b + c].0[j])
+                });
+                let mut msg_sh = [Shares([Ext5::ZERO; 3]); 3];
                 for c in 0..3 {
-                    a[c] += g[c];
+                    msg_sh[c].0[i] = prods[c].0[i] - o_sum[c].0[i] + rho1 * g_i[c];
+                    msg_sh[c].0[j] = prods[c].0[j] - o_sum[c].0[j] + rho1 * g_j[c];
                 }
-                a
-            }),
-            _ => libra_round_eval_share(lay.n_row, k, &r_m, |t, l| {
-                let b = lay.libra1_start + (5 * t + l) * 4;
-                array::from_fn(|c| own_w_val(&mode, b + c))
-            }),
+                let msg_v = role.open_replicated_ext5(&msg_sh)?;
+                [msg_v[0], msg_v[1], msg_v[2]]
+            }
         };
-        let msg_v = sum_exts(&mut mode, (0..3).map(|c| f_loc[c] + rho1 * g_loc[c]).collect())?;
-        let msg = [msg_v[0], msg_v[1], msg_v[2]];
         fs.absorb_ext(b"sc1", &msg);
         let rk = fs.challenge_ext();
         claim1 = reduce_round(claim1, &msg, 3, rk).expect("a round has three values");
@@ -1366,7 +1424,7 @@ fn prove_core<L: Channels>(
             }
         }
     }
-    let tail1_loc = match &mode {
+    let (tail1_own, tail1_next) = match &mode {
         Mode::Local { w, .. } => {
             let g1: Ext5 = (0..lay.n_row)
                 .map(|t| {
@@ -1378,7 +1436,7 @@ fn prove_core<L: Channels>(
                         .sum::<Ext5>()
                 })
                 .sum();
-            vec![l_p[0][0], r_p[0][0], o_p[0][0], g1]
+            (vec![l_p[0][0], r_p[0][0], o_p[0][0], g1], Vec::new())
         }
         Mode::Sim3 { w, .. } => {
             let g1: Ext5 = (0..3)
@@ -1395,24 +1453,32 @@ fn prove_core<L: Channels>(
                         .sum::<Ext5>()
                 })
                 .sum();
-            vec![l_p[0][0] + l_p[1][0] + l_p[2][0], r_p[0][0] + r_p[1][0] + r_p[2][0], o_p[0][0] + o_p[1][0] + o_p[2][0], g1]
+            (
+                vec![l_p[0][0] + l_p[1][0] + l_p[2][0], r_p[0][0] + r_p[1][0] + r_p[2][0], o_p[0][0] + o_p[1][0] + o_p[2][0], g1],
+                Vec::new(),
+            )
         }
-        Mode::Role3 { role, .. } => {
-            let i = role.index;
-            let g1: Ext5 = (0..lay.n_row)
-                .map(|t| {
-                    (0..5)
-                        .map(|l| {
-                            let b = lay.libra1_start + (5 * t + l) * 4;
-                            ext_basis(l) * eval_quad_cell(array::from_fn(|c| own_w_val(&mode, b + c)), r_m[t])
-                        })
-                        .sum::<Ext5>()
-                })
-                .sum();
-            vec![l_p[i][0], r_p[i][0], o_p[i][0], g1]
+        Mode::Role3 { w, role, .. } => {
+            let (i, j) = (role.index, (role.index + 1) % 3);
+            let eval_g1 = |p: usize| -> Ext5 {
+                (0..lay.n_row)
+                    .map(|t| {
+                        (0..5)
+                            .map(|l| {
+                                let b = lay.libra1_start + (5 * t + l) * 4;
+                                ext_basis(l) * eval_quad_cell(array::from_fn(|c| w[b + c].0[p]), r_m[t])
+                            })
+                            .sum::<Ext5>()
+                    })
+                    .sum()
+            };
+            (
+                vec![l_p[i][0], r_p[i][0], o_p[i][0], eval_g1(i)],
+                vec![l_p[j][0], r_p[j][0], o_p[j][0], eval_g1(j)],
+            )
         }
     };
-    let tail1 = sum_exts(&mut mode, tail1_loc)?;
+    let tail1 = open_rep_exts(&mut mode, tail1_own, tail1_next)?;
     let v_lro = [tail1[0], tail1[1], tail1[2]];
     let g1_eval = tail1[3];
     fs.absorb_ext(b"v_lro", &v_lro);
@@ -1438,39 +1504,51 @@ fn finish_inner_and_whir<L: Channels>(
     mut mode: Mode<'_, L>,
     fs: &mut Transcript,
 ) -> Result<Proof, Error> {
-    let sum_exts = |mode: &mut Mode<'_, L>, v: Vec<Ext5>| -> Result<Vec<Ext5>, Error> {
+    let open_rep_exts = |mode: &mut Mode<'_, L>, own: Vec<Ext5>, next: Vec<Ext5>| -> Result<Vec<Ext5>, Error> {
         match mode {
-            Mode::Local { .. } | Mode::Sim3 { .. } => Ok(v),
+            Mode::Local { .. } | Mode::Sim3 { .. } => Ok(own),
             Mode::Role3 { role, .. } => {
-                let masked: Vec<Ext5> = v.into_iter().map(|e| e + role.zero_sum_ext()).collect();
-                let all = role.public_words(&pack_exts(&masked))?;
-                let mut acc = vec![Ext5::ZERO; masked.len()];
-                for p in &all {
-                    for (a, x) in acc.iter_mut().zip(unpack_exts(p)?) {
-                        *a += x;
-                    }
-                }
-                Ok(acc)
+                let (i, j) = (role.index, (role.index + 1) % 3);
+                let sh: Vec<Shares<Ext5>> = own
+                    .into_iter()
+                    .zip(next)
+                    .map(|(a, b)| {
+                        let mut s = Shares([Ext5::ZERO; 3]);
+                        s.0[i] = a;
+                        s.0[j] = b;
+                        s
+                    })
+                    .collect();
+                role.open_replicated_ext5(&sh)
             }
         }
     };
-    let w_eff: Vec<Fp> = match &mode {
-        Mode::Local { w, .. } => w.clone(),
-        Mode::Sim3 { w, .. } => w.iter().map(|s| s.0[0] + s.0[1] + s.0[2]).collect(),
-        Mode::Role3 { w, role, .. } => w.iter().map(|s| s.0[role.index]).collect(),
+    let (w_eff_own, w_eff_next): (Vec<Fp>, Vec<Fp>) = match &mode {
+        Mode::Local { w, .. } => (w.clone(), Vec::new()),
+        Mode::Sim3 { w, .. } => (w.iter().map(|s| s.0[0] + s.0[1] + s.0[2]).collect(), Vec::new()),
+        Mode::Role3 { w, role, .. } => {
+            let (i, j) = (role.index, (role.index + 1) % 3);
+            (w.iter().map(|s| s.0[i]).collect(), w.iter().map(|s| s.0[j]).collect())
+        }
     };
+    let is_role3 = !w_eff_next.is_empty();
     let alpha: [Ext5; 5] = array::from_fn(|_| fs.challenge_ext());
     let (mut kv, target2) =
         build_inner_weights(tape, lay, r_m, v_lro[0], v_lro[1], v_lro[2], s_g1, g1_eval, alpha);
     let inv32 = Fp::new(32).inverse();
-    let mut s00_11_loc = Vec::with_capacity(10);
-    for corner in [0usize, 3usize] {
-        for l in 0..5 {
-            let sum_k: Fp = (0..32).map(|k| w_eff[lay.libra2_base + (l << 7) + (k << 2) + corner]).sum();
-            s00_11_loc.push(Ext5::from_base(sum_k * inv32));
+    let compute_s00_11 = |we: &[Fp]| -> Vec<Ext5> {
+        let mut out = Vec::with_capacity(10);
+        for corner in [0usize, 3usize] {
+            for l in 0..5 {
+                let sum_k: Fp = (0..32).map(|k| we[lay.libra2_base + (l << 7) + (k << 2) + corner]).sum();
+                out.push(Ext5::from_base(sum_k * inv32));
+            }
         }
-    }
-    let s00_11 = sum_exts(&mut mode, s00_11_loc)?;
+        out
+    };
+    let s00_11_own = compute_s00_11(&w_eff_own);
+    let s00_11_next = if is_role3 { compute_s00_11(&w_eff_next) } else { Vec::new() };
+    let s00_11 = open_rep_exts(&mut mode, s00_11_own, s00_11_next)?;
     let s00: [Ext5; 5] = s00_11[..5].try_into().unwrap();
     let s11: [Ext5; 5] = s00_11[5..].try_into().unwrap();
     fs.absorb_ext(b"s00", &s00);
@@ -1479,24 +1557,30 @@ fn finish_inner_and_whir<L: Channels>(
     let s_g2: Ext5 = (0..5).map(|l| ext_basis(l) * scale_s2 * (s00[l] + s11[l])).sum();
     let rho2 = fs.challenge_ext();
     let mut claim2 = target2 + rho2 * s_g2;
-    let mut w_cur: Vec<Ext5> = w_eff.iter().map(|&x| Ext5::from_base(x)).collect();
+    let mut w_cur_own: Vec<Ext5> = w_eff_own.iter().map(|&x| Ext5::from_base(x)).collect();
+    let mut w_cur_next: Vec<Ext5> = w_eff_next.iter().map(|&x| Ext5::from_base(x)).collect();
     let mut r_w = Vec::with_capacity(lay.n_w);
     let mut sc2_rounds = Vec::with_capacity(lay.n_w);
     for k in 0..lay.n_w {
         let half = kv.len() / 2;
-        let mut f_loc = [Ext5::ZERO; 3];
-        for idx in 0..half {
-            let kx = extrap_quad(kv[2 * idx], kv[2 * idx + 1]);
-            let wx = extrap_quad(w_cur[2 * idx], w_cur[2 * idx + 1]);
-            for c in 0..3 {
-                f_loc[c] += kx[c] * wx[c];
+        let round_share = |wc: &[Ext5], we: &[Fp]| -> Vec<Ext5> {
+            let mut f_loc = [Ext5::ZERO; 3];
+            for idx in 0..half {
+                let kx = extrap_quad(kv[2 * idx], kv[2 * idx + 1]);
+                let wx = extrap_quad(wc[2 * idx], wc[2 * idx + 1]);
+                for c in 0..3 {
+                    f_loc[c] += kx[c] * wx[c];
+                }
             }
-        }
-        let g_loc = libra_round_eval_share(lay.n_w, k, &r_w, |t, l| {
-            let b = lay.libra2_base + (l << 7) + (t << 2);
-            array::from_fn(|c| w_eff[b + c])
-        });
-        let msg_v = sum_exts(&mut mode, (0..3).map(|c| f_loc[c] + rho2 * g_loc[c]).collect())?;
+            let g_loc = libra_round_eval_share(lay.n_w, k, &r_w, |t, l| {
+                let b = lay.libra2_base + (l << 7) + (t << 2);
+                array::from_fn(|c| we[b + c])
+            });
+            (0..3).map(|c| f_loc[c] + rho2 * g_loc[c]).collect()
+        };
+        let msg_own = round_share(&w_cur_own, &w_eff_own);
+        let msg_next = if is_role3 { round_share(&w_cur_next, &w_eff_next) } else { Vec::new() };
+        let msg_v = open_rep_exts(&mut mode, msg_own, msg_next)?;
         let msg = [msg_v[0], msg_v[1], msg_v[2]];
         fs.absorb_ext(b"sc2", &msg);
         let rk = fs.challenge_ext();
@@ -1504,17 +1588,25 @@ fn finish_inner_and_whir<L: Channels>(
         sc2_rounds.push(msg);
         r_w.push(rk);
         kv = fold(&kv, rk);
-        w_cur = fold(&w_cur, rk);
-    }
-    let mut tail2_loc = Vec::with_capacity(1 + 5 * lay.n_w);
-    tail2_loc.push(w_cur[0]);
-    for (k, &rk) in r_w.iter().enumerate() {
-        for l in 0..5 {
-            let b = lay.libra2_base + (l << 7) + (k << 2);
-            tail2_loc.push(eval_quad_cell(array::from_fn(|c| w_eff[b + c]), rk));
+        w_cur_own = fold(&w_cur_own, rk);
+        if is_role3 {
+            w_cur_next = fold(&w_cur_next, rk);
         }
     }
-    let tail2 = sum_exts(&mut mode, tail2_loc)?;
+    let build_tail2 = |wc0: Ext5, we: &[Fp]| -> Vec<Ext5> {
+        let mut out = Vec::with_capacity(1 + 5 * lay.n_w);
+        out.push(wc0);
+        for (k, &rk) in r_w.iter().enumerate() {
+            for l in 0..5 {
+                let b = lay.libra2_base + (l << 7) + (k << 2);
+                out.push(eval_quad_cell(array::from_fn(|c| we[b + c]), rk));
+            }
+        }
+        out
+    };
+    let tail2_own = build_tail2(w_cur_own[0], &w_eff_own);
+    let tail2_next = if is_role3 { build_tail2(w_cur_next[0], &w_eff_next) } else { Vec::new() };
+    let tail2 = open_rep_exts(&mut mode, tail2_own, tail2_next)?;
     let w_eval = tail2[0];
     let g2_evals: Vec<[Ext5; 5]> = tail2[1..].chunks_exact(5).map(|c| c.try_into().unwrap()).collect();
     fs.absorb_ext(b"w_eval", &[w_eval]);
@@ -1532,14 +1624,18 @@ fn finish_inner_and_whir<L: Channels>(
         fs.absorb_ext(b"whir/claim-value", &[*v]);
     }
     let omegas = fs.challenge_exts(sched.ood0);
-    let ood_loc: Vec<Ext5> = omegas
-        .iter()
-        .map(|&om| match &mode {
-            Mode::Local { r0, .. } | Mode::Role3 { r0, .. } => r0.eval_ood(om),
-            Mode::Sim3 { r0s, .. } => r0s.iter().map(|p| p.eval_ood(om)).sum(),
-        })
-        .collect();
-    let ood = sum_exts(&mut mode, ood_loc)?;
+    let (ood_own, ood_next): (Vec<Ext5>, Vec<Ext5>) = match &mode {
+        Mode::Local { r0, .. } => (omegas.iter().map(|&om| r0.eval_ood(om)).collect(), Vec::new()),
+        Mode::Sim3 { r0s, .. } => (
+            omegas.iter().map(|&om| r0s.iter().map(|p| p.eval_ood(om)).sum()).collect(),
+            Vec::new(),
+        ),
+        Mode::Role3 { r0_own, r0_next, .. } => (
+            omegas.iter().map(|&om| r0_own.eval_ood(om)).collect(),
+            omegas.iter().map(|&om| r0_next.eval_ood(om)).collect(),
+        ),
+    };
+    let ood = open_rep_exts(&mut mode, ood_own, ood_next)?;
     fs.absorb_ext(b"whir/ood", &ood);
     let gamma = fs.challenge_ext();
     let m = sched.vars;
@@ -1556,8 +1652,11 @@ fn finish_inner_and_whir<L: Channels>(
     let coefs: Vec<Ext5> = core::iter::successors(Some(Ext5::ONE), |g| Some(*g * gamma)).take(points.len()).collect();
     let mut sigma: Ext5 = coefs.iter().zip(&values).map(|(c, v)| *c * *v).sum();
     let mut p_tables: Vec<Vec<(Vec<Ext5>, Vec<Ext5>)>> = match &mode {
-        Mode::Local { r0, .. } | Mode::Role3 { r0, .. } => vec![r0.residue_tables(sched, &points)],
+        Mode::Local { r0, .. } => vec![r0.residue_tables(sched, &points)],
         Mode::Sim3 { r0s, .. } => r0s.iter().map(|p| p.residue_tables(sched, &points)).collect(),
+        Mode::Role3 { r0_own, r0_next, .. } => {
+            vec![r0_own.residue_tables(sched, &points), r0_next.residue_tables(sched, &points)]
+        }
     };
     let k0 = sched.rounds[0].fold_vars;
     let mut first = RoundProof {
@@ -1565,15 +1664,32 @@ fn finish_inner_and_whir<L: Channels>(
     };
     let mut r_round = Vec::with_capacity(k0);
     for _ in 0..k0 {
-        let mut loc = [Ext5::ZERO; 2];
-        for tbls in &p_tables {
-            for ((tz, te), c) in tbls.iter().zip(&coefs) {
+        let (own_msg, next_msg) = if is_role3 {
+            let mut l0 = [Ext5::ZERO; 2];
+            let mut l1 = [Ext5::ZERO; 2];
+            for ((tz, te), c) in p_tables[0].iter().zip(&coefs) {
                 let [a, b] = quadratic_message(tz, te);
-                loc[0] += *c * a;
-                loc[1] += *c * b;
+                l0[0] += *c * a;
+                l0[1] += *c * b;
             }
-        }
-        let msg_v = sum_exts(&mut mode, vec![loc[0], loc[1]])?;
+            for ((tz, te), c) in p_tables[1].iter().zip(&coefs) {
+                let [a, b] = quadratic_message(tz, te);
+                l1[0] += *c * a;
+                l1[1] += *c * b;
+            }
+            (vec![l0[0], l0[1]], vec![l1[0], l1[1]])
+        } else {
+            let mut loc = [Ext5::ZERO; 2];
+            for tbls in &p_tables {
+                for ((tz, te), c) in tbls.iter().zip(&coefs) {
+                    let [a, b] = quadratic_message(tz, te);
+                    loc[0] += *c * a;
+                    loc[1] += *c * b;
+                }
+            }
+            (vec![loc[0], loc[1]], Vec::new())
+        };
+        let msg_v = open_rep_exts(&mut mode, own_msg, next_msg)?;
         let msg = [msg_v[0], msg_v[1]];
         let (rk, next) = sumcheck_step(fs, sigma, msg);
         first.sumcheck.push(msg);
@@ -1592,21 +1708,29 @@ fn finish_inner_and_whir<L: Channels>(
     for ((pt, c), (_, te)) in points.drain(..).zip(&coefs).zip(&p_tables[0]) {
         add_ext_term(&mut w_whir, *c * te[0], &pt[k0..]);
     }
-    let mu_loc = match &mode {
-        Mode::Local { r0, .. } | Mode::Role3 { r0, .. } => inner(&padded_zeta(&r0.blinding.mask, rem0), &w_whir),
-        Mode::Sim3 { r0s, .. } => r0s.iter().map(|p| inner(&padded_zeta(&p.blinding.mask, rem0), &w_whir)).sum(),
+    let (mu_own, mu_next) = match &mode {
+        Mode::Local { r0, .. } => (inner(&padded_zeta(&r0.blinding.mask, rem0), &w_whir), Ext5::ZERO),
+        Mode::Sim3 { r0s, .. } => (
+            r0s.iter().map(|p| inner(&padded_zeta(&p.blinding.mask, rem0), &w_whir)).sum(),
+            Ext5::ZERO,
+        ),
+        Mode::Role3 { r0_own, r0_next, .. } => (
+            inner(&padded_zeta(&r0_own.blinding.mask, rem0), &w_whir),
+            inner(&padded_zeta(&r0_next.blinding.mask, rem0), &w_whir),
+        ),
     };
-    let mu = sum_exts(&mut mode, vec![mu_loc])?[0];
+    let mu = open_rep_exts(&mut mode, vec![mu_own], vec![mu_next])?[0];
     fs.absorb_ext(b"whir/mask", &[mu]);
     let beta = fs.challenge_ext();
     first.mask_claim = Some(mu);
     sigma += beta * mu;
-    let g_loc: Vec<Ext5> = match &mode {
-        Mode::Local { r0, .. } | Mode::Role3 { r0, .. } => {
-            let mut c = r0.fold_coeffs_r0(k0, mono_len, &r_round);
-            c.iter_mut().zip(&r0.blinding.mask).for_each(|(x, r)| *x += beta * *r);
-            c
-        }
+    let fold_r0_with_mask = |r0: &PartyR0| -> Vec<Ext5> {
+        let mut c = r0.fold_coeffs_r0(k0, mono_len, &r_round);
+        c.iter_mut().zip(&r0.blinding.mask).for_each(|(x, r)| *x += beta * *r);
+        c
+    };
+    let (g_own, g_next): (Vec<Ext5>, Vec<Ext5>) = match &mode {
+        Mode::Local { r0, .. } => (fold_r0_with_mask(r0), Vec::new()),
         Mode::Sim3 { r0s, .. } => {
             let mut acc = vec![Ext5::ZERO; mono_len];
             for p in r0s.iter() {
@@ -1614,24 +1738,22 @@ fn finish_inner_and_whir<L: Channels>(
                     *a += x + beta * *r;
                 }
             }
-            acc
+            (acc, Vec::new())
         }
+        Mode::Role3 { r0_own, r0_next, .. } => (fold_r0_with_mask(r0_own), fold_r0_with_mask(r0_next)),
     };
-    let g_poly = sum_exts(&mut mode, g_loc)?;
+    let g_poly = open_rep_exts(&mut mode, g_own, g_next)?;
     let (mut wp, queries0) = finish_whir_rounds(sched, tree0, first, g_poly, w_whir, sigma, fs);
     wp.ood = ood;
     let all_r0: Vec<ExtraR0> = match &mut mode {
         Mode::Local { r0, .. } => vec![r0.open_r0(k0, &queries0)],
         Mode::Sim3 { r0s, .. } => r0s.iter().map(|p| p.open_r0(k0, &queries0)).collect(),
-        Mode::Role3 { r0, role, .. } => {
-            let own = r0.open_r0(k0, &queries0);
-            let mut msg = Vec::with_capacity(own.base.len() + own.ext.len() * 5 + own.salts.len() * 4);
-            msg.extend(own.base.iter().map(|x| x.value()));
-            msg.extend(pack_exts(&own.ext));
-            for s in &own.salts {
-                msg.extend(to_words(s));
-            }
-            let pub_w = role.public_words(&msg)?;
+        Mode::Role3 { r0_own, r0_next, role, .. } => {
+            let own = r0_own.open_r0(k0, &queries0);
+            let next = r0_next.open_r0(k0, &queries0);
+            let own_msg = pack_open_r0_words(&own);
+            let next_msg = pack_open_r0_words(&next);
+            let pub_w = role.open_replicated_words(&own_msg, &next_msg)?;
             let bl = own.base.len();
             let el = own.ext.len();
             (0..3)
@@ -1639,7 +1761,7 @@ fn finish_inner_and_whir<L: Channels>(
                     let ws = &pub_w[p];
                     let base: Vec<Fp> = ws[..bl]
                         .iter()
-                        .map(|&v| if v < dsig_field::fp::P { Ok(Fp::new(v)) } else { Err(Error::Share) })
+                        .map(|&v| if v < dsig_field::fp::P { Ok(Fp::new(v)) } else { Err(Error::Deviation) })
                         .collect::<Result<_, _>>()?;
                     let ext = unpack_exts(&ws[bl..bl + 5 * el])?;
                     let salts: Vec<[u8; 32]> = ws[bl + 5 * el..]
@@ -1722,17 +1844,24 @@ pub(crate) fn prove_role<L: Channels>(
     role.agree(&to_words(&statement))?;
     let mut tape = Tape::new();
     rel.build_tape(&mut tape);
-    let base = rel.fill_mpc(role, input)?;
-    let w0 = tape.complete_mpc(role, base)?;
-    preflight_mpc(&tape, role, &w0)?;
+    let w0 = {
+        let mut checked = Checked::new(role);
+        let base = rel.fill_mpc(&mut checked, input)?;
+        let w0 = tape.complete_mpc(&mut checked, base)?;
+        preflight_mpc(&tape, &mut checked, &w0)?;
+        w0
+    };
     let lay = tape.finalize_layout();
     let w = fill_random_blinds_mpc(&lay, w0, role);
     let sched = whir_schedule(lay.n_w);
-    let mut rng = XofRng::from_os().map_err(|_| Error::Entropy)?;
-    let evals: Vec<Fp> = w.iter().map(|s| s.0[role.index]).collect();
-    let r0 = PartyR0::commit(&sched, &evals, &mut rng);
+    let [seed_own, seed_next] = role.tape_seeds();
+    let (i, j) = (role.index, (role.index + 1) % 3);
+    let evals_own: Vec<Fp> = w.iter().map(|s| s.0[i]).collect();
+    let evals_next: Vec<Fp> = w.iter().map(|s| s.0[j]).collect();
+    let r0_own = PartyR0::commit(&sched, &evals_own, &mut XofRng::from_seed(seed_own));
+    let r0_next = PartyR0::commit(&sched, &evals_next, &mut XofRng::from_seed(seed_next));
     let pub_wires = rel.public_wire_claims();
-    prove_core(statement, &pub_wires, &tape, &lay, Mode::Role3 { w, r0, role })
+    prove_core(statement, &pub_wires, &tape, &lay, Mode::Role3 { w, r0_own, r0_next, role })
 }
 
 pub(crate) fn streamed_check(

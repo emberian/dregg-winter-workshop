@@ -119,13 +119,13 @@ impl Circuit for Clear {
 /// BLAKE3, read in 8 KiB blocks. The tapes draw most of the evaluation's randomness (three
 /// words per `AND`, and the triples of the active verification), so they use the hardware block
 /// cipher rather than a software sponge.
-pub(crate) struct Tape {
+pub(crate) struct RandTape {
     cipher: aes::Aes128,
     counter: u64,
     block: [u8; 8192],
     used: usize,
 }
-impl Tape {
+impl RandTape {
     pub fn from_seed(seed: [u8; 32]) -> Self {
         use aes::cipher::KeyInit;
         let key = blake3::derive_key("dsig-dark-coord replicated tape v1", &seed);
@@ -168,7 +168,7 @@ impl Tape {
 /// Each party owns two adjacent components. The runner multiplexes the three
 /// roles in one address space. Each edge has a distinct private random tape.
 pub(crate) struct Replicated {
-    pub tapes: [Tape; 3],
+    pub tapes: [RandTape; 3],
     pub gates: u64,
     /// Per simulated party `i`: the chain over the components it received, and the chain over
     /// its own component `i`, as [`crate::committee::Physical::complete`] keeps them.
@@ -197,7 +197,7 @@ impl Replicated {
             tapes: array::from_fn(|_| {
                 let mut seed = [0; 32];
                 rng.fill(&mut seed);
-                Tape::from_seed(seed)
+                RandTape::from_seed(seed)
             }),
             gates: 0,
             views: array::from_fn(|_| Default::default()),

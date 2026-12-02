@@ -395,4 +395,113 @@ theorem chalSplitSet_length (t1 t2 : Nat) : (chalSplitSet t1 t2).length = chalSp
 theorem chalSplitSet_nodup (t1 t2 : Nat) : (chalSplitSet t1 t2).Nodup :=
   nodup_map_of_inj_on chalR _ (chalSplit_nodup 70 t1 t2) fun u hu v hv h => chalR_split_inj u v hu hv h
 
+/-- Parameterized two-tier challenge vectors of length `n` (`t1` in `{±1}`, `t2` in `{±2}`). -/
+abbrev chalSetTwoTier (n t1 t2 : Nat) : List (List Int) := chalSplit n t1 t2
+
+/-- The deployed `OuterLab` / `Ring71` challenge space `C_{28, 9} ⊆ Fp61[X] / Phi_71`. -/
+abbrev chalSet28_9 : List (K m71) := chalSplitSet 28 9
+
+/-- Exact `l_1` norm of an integer coefficient vector. -/
+def vecL1 : List Int → Nat
+  | [] => 0
+  | x :: xs => x.natAbs + vecL1 xs
+
+/-- Exact squared `l_2` norm of an integer coefficient vector. -/
+def vecL2Sq : List Int → Nat
+  | [] => 0
+  | x :: xs => x.natAbs * x.natAbs + vecL2Sq xs
+
+theorem chalSplit_l1_eq : ∀ n t1 t2 (v : List Int), v ∈ chalSplit n t1 t2 → vecL1 v = t1 + 2 * t2
+  | 0, 0, 0, v, h => by simp [chalSplit] at h; subst h; rfl
+  | 0, _ + 1, _, v, h => by simp [chalSplit] at h
+  | 0, 0, _ + 1, v, h => by simp [chalSplit] at h
+  | n + 1, t1, t2, v, h => by
+      simp only [chalSplit, List.mem_append] at h
+      rcases h with (h0 | h1) | h2
+      · obtain ⟨u, hu, rfl⟩ := List.mem_map.mp h0
+        simpa [vecL1] using chalSplit_l1_eq n t1 t2 u hu
+      · cases t1 with
+        | zero => simp at h1
+        | succ t1' =>
+            simp only [List.mem_flatMap, List.mem_map] at h1
+            obtain ⟨c, hc, u, hu, rfl⟩ := h1
+            have hcu := chalSplit_l1_eq n t1' t2 u hu
+            have hcabs : c.natAbs = 1 := by simp at hc; rcases hc with rfl | rfl <;> rfl
+            simp only [vecL1, hcabs, hcu]
+            omega
+      · cases t2 with
+        | zero => simp at h2
+        | succ t2' =>
+            simp only [List.mem_flatMap, List.mem_map] at h2
+            obtain ⟨c, hc, u, hu, rfl⟩ := h2
+            have hcu := chalSplit_l1_eq n t1 t2' u hu
+            have hcabs : c.natAbs = 2 := by simp at hc; rcases hc with rfl | rfl <;> rfl
+            simp only [vecL1, hcabs, hcu]
+            omega
+
+theorem chalSplit_l2_sq_eq : ∀ n t1 t2 (v : List Int), v ∈ chalSplit n t1 t2 → vecL2Sq v = t1 + 4 * t2
+  | 0, 0, 0, v, h => by simp [chalSplit] at h; subst h; rfl
+  | 0, _ + 1, _, v, h => by simp [chalSplit] at h
+  | 0, 0, _ + 1, v, h => by simp [chalSplit] at h
+  | n + 1, t1, t2, v, h => by
+      simp only [chalSplit, List.mem_append] at h
+      rcases h with (h0 | h1) | h2
+      · obtain ⟨u, hu, rfl⟩ := List.mem_map.mp h0
+        simpa [vecL2Sq] using chalSplit_l2_sq_eq n t1 t2 u hu
+      · cases t1 with
+        | zero => simp at h1
+        | succ t1' =>
+            simp only [List.mem_flatMap, List.mem_map] at h1
+            obtain ⟨c, hc, u, hu, rfl⟩ := h1
+            have hcu := chalSplit_l2_sq_eq n t1' t2 u hu
+            have hcabs : c.natAbs * c.natAbs = 1 := by simp at hc; rcases hc with rfl | rfl <;> rfl
+            simp only [vecL2Sq, hcabs, hcu]
+            omega
+      · cases t2 with
+        | zero => simp at h2
+        | succ t2' =>
+            simp only [List.mem_flatMap, List.mem_map] at h2
+            obtain ⟨c, hc, u, hu, rfl⟩ := h2
+            have hcu := chalSplit_l2_sq_eq n t1 t2' u hu
+            have hcabs : c.natAbs * c.natAbs = 4 := by simp at hc; rcases hc with rfl | rfl <;> rfl
+            simp only [vecL2Sq, hcabs, hcu]
+            omega
+
+/-- Every challenge in `C_{28, 9}` has exact `l_1` norm `46`. -/
+theorem chal28_9_l1_eq (v : List Int) (hv : v ∈ chalSplit 70 28 9) : vecL1 v = 46 :=
+  chalSplit_l1_eq 70 28 9 v hv
+
+/-- Every challenge in `C_{28, 9}` satisfies `||c||_1 <= 46`. -/
+theorem l1_le_46 (v : List Int) (hv : v ∈ chalSplit 70 28 9) : vecL1 v ≤ 46 :=
+  Nat.le_of_eq (chal28_9_l1_eq v hv)
+
+/-- Every challenge in `C_{28, 9}` has exact squared `l_2` norm `64`. -/
+theorem l2_sq_eq_64 (v : List Int) (hv : v ∈ chalSplit 70 28 9) : vecL2Sq v = 64 :=
+  chalSplit_l2_sq_eq 70 28 9 v hv
+
+theorem chalSet28_9_length : chalSet28_9.length = binom 70 28 * binom 42 9 * 2 ^ 37 :=
+  chalSplitSet_length 28 9
+
+theorem chalSet28_9_card_ge_2_130 : 2 ^ 130 ≤ chalSet28_9.length := by
+  rw [chalSet28_9_length]
+  decide +kernel
+
+theorem chalSet28_9_nodup : chalSet28_9.Nodup := chalSplitSet_nodup 28 9
+
+theorem chalR_28_9_inj (u v : List Int) (hu : u ∈ chalSplit 70 28 9)
+    (hv : v ∈ chalSplit 70 28 9) (h : chalR u = chalR v) : u = v :=
+  chalR_split_inj u v hu hv h
+
+/-- Falsifier: without the coefficient range bound `[-2, 2] ⊂ (-p61/2, p61/2)`, `chalR` is NOT
+injective into `K m71` because `p61 ≡ 0 (mod p61)`. -/
+theorem unbounded_coeff_collides_in_K_m71 :
+    chalR ([(p61 : Int)] ++ List.replicate 69 0) = chalR (List.replicate 70 0) ∧
+      ([(p61 : Int)] ++ List.replicate 69 0) ≠ List.replicate 70 0 := by
+  constructor
+  · apply K.ext
+    decide +kernel
+  · intro h
+    have h0 := congrArg List.head? h
+    simp [p61] at h0
+
 end Dsig.BinField

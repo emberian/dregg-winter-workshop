@@ -1,0 +1,257 @@
+import Dsig.Piop.Ext5Field
+import Dsig.Crypto.OuterWrap
+
+/-!
+# `Dsig.DarkCoord.CollabProverPrivacy` — Per-Round View Hiding & Active-Custodian Soundness for Collaborative Proving
+
+Mechanizes the active-custodian security upgrades in `crates/dsig-dark-coord/src/{committee.rs, proof.rs}`
+over `Ext5 = Fp61[X] / (X^5 - X - 5)`:
+
+1. **304-Bit Active Soundness of Replicated `Ext5` Dot-Product Verification (`verified_dot_ext5`)**:
+   - `replicated_dot_check_exact_residual`:
+     `χ * (<a, b> + e_z) + (<u, b> + e_w) - <χ * a + u, b> = χ * e_z + e_w`
+     (so `check` depends ONLY on the deviating custodian's own injected errors `(e_z, e_w)` and
+     public `χ`, revealing zero bits about honest peers' private vectors `(a, b)`).
+   - `replicated_dot_check_sound`: over the integral domain `Ext5` (`|Ext5| = p61^5 > 2^304`),
+     any nonzero error `e_z ≠ 0` passes for at most `1` challenge `χ ∈ S` (`< 2^-304`).
+2. **Per-Round Information-Theoretic View Hiding**:
+   - `replicated_dot_check_view_hiding`: for any secret input vector `a ∈ Ext5^m`, public challenge
+     `χ`, and observed masked opening `d ∈ Ext5^m`, the map `u ↦ χ * a + u` is an explicit bijection
+     on `Ext5^m` (inverse `d ↦ d - χ * a`), so `d` has identical distribution for all private
+     witnesses `a, a'`.
+   - `zero_sum_mask_view_hiding`: in a 3-party zero-sum masked opening `(v_1 + R_1 - R_2, v_2 + R_2 - R_0)`,
+     any two honest share pairs `(v_1, v_2)` and `(v_1', v_2')` with the same public sum
+     `v_1 + v_2 = v_1' + v_2'` map bijectively on the hidden pairwise tape `R_2` to the exact same
+     observed messages.
+3. **Replicated View-Comparison Catch (`view_comparison_catches_single_deviator`)**:
+   - With at most 1 deviating custodian `corrupt : Fin 3` and collision-free digest `H`, any
+     tampered forwarded share fails `compare_views` at an honest custodian before the next round.
+4. **Descriptive Falsifiers**:
+   - `unchecked_d_opening_leaks_secret_inner_product`: skipping `compare_views` between opening `d`
+     and opening `check` leaks `-<δ, b>` when `d` is shifted by `δ`.
+   - `reused_mask_u_reveals_secret_vector`: reusing mask `u` across distinct `χ_1 ≠ χ_2` determines
+     `a` uniquely via `(χ_1 - χ_2) * a = d_1 - d_2`.
+-/
+
+namespace Dsig.DarkCoord.CollabProverPrivacy
+
+set_option autoImplicit false
+
+open Dsig.Piop Dsig.Piop.Ext5Field Dsig.Crypto.OuterWrap CommRingOps LawfulCommRing
+
+def vscale {R : Type} [CommRingOps R] (c : R) (v : List R) : List R := v.map (mul c)
+def vneg {R : Type} [CommRingOps R] (v : List R) : List R := v.map neg
+def vsub {R : Type} [CommRingOps R] (u v : List R) : List R := vadd u (vneg v)
+
+theorem vscale_length {R : Type} [CommRingOps R] (c : R) (v : List R) : (vscale c v).length = v.length :=
+  List.length_map ..
+
+section VectorOps
+
+variable {R : Type} [LawfulCommRing R]
+local instance : Std.Associative (CommRingOps.add (R := R)) := ⟨LawfulCommRing.add_assoc⟩
+local instance : Std.Commutative (CommRingOps.add (R := R)) := ⟨LawfulCommRing.add_comm⟩
+local instance : Std.Associative (CommRingOps.mul (R := R)) := ⟨LawfulCommRing.mul_assoc⟩
+local instance : Std.Commutative (CommRingOps.mul (R := R)) := ⟨LawfulCommRing.mul_comm⟩
+
+theorem vadd_vsub_cancel : ∀ (x y : List R), x.length = y.length → vadd x (vsub y x) = y
+  | [], [], _ => rfl
+  | a :: as, b :: bs, h => by
+      simp only [vsub, vneg, List.map_cons, vadd, List.cons.injEq]
+      refine ⟨?_, vadd_vsub_cancel as bs (Nat.succ.inj h)⟩
+      rw [add_comm b (neg a), ← add_assoc, add_right_neg, zero_add]
+
+theorem vsub_vadd_cancel : ∀ (x u : List R), x.length = u.length → vsub (vadd x u) x = u
+  | [], [], _ => rfl
+  | a :: as, b :: bs, h => by
+      simp only [vsub, vneg, List.map_cons, vadd, List.cons.injEq]
+      refine ⟨?_, vsub_vadd_cancel as bs (Nat.succ.inj h)⟩
+      rw [add_comm a b, add_assoc, add_right_neg, add_zero]
+
+theorem rdot_vneg : ∀ (a b : List R), rdot (vneg a) b = neg (rdot a b)
+  | [], _ => by show (zero : R) = neg zero; exact (neg_zero R).symm
+  | _ :: _, [] => by show (zero : R) = neg zero; exact (neg_zero R).symm
+  | a :: as, b :: bs => by
+      show add (mul (neg a) b) (rdot (vneg as) bs) = neg (add (mul a b) (rdot as bs))
+      rw [rdot_vneg as bs, neg_mul, neg_add]
+
+/-! ## 1. Exact residual identity & 304-bit soundness of `verified_dot_ext5` -/
+
+/-- **Exact check residual identity (`verified_dot_ext5`).**
+Given honest private vectors `a, b`, fresh uniform blinding vector `u`, and adversary-injected
+additive errors `e_z` (on `z = <a, b> + e_z`) and `e_w` (on `w = <u, b> + e_w`), the opened check
+`χ * z + w - <χ * a + u, b>` equals `χ * e_z + e_w` identically — completely independent of the
+honest private vectors `(a, b)`! -/
+theorem replicated_dot_check_exact_residual
+    (χ e_z e_w : R) (a b u : List R) :
+    let z := add (rdot a b) e_z
+    let w := add (rdot u b) e_w
+    let d := vadd (vscale χ a) u
+    sub (add (mul χ z) w) (rdot d b) = add (mul χ e_z) e_w := by
+  dsimp only
+  rw [rdot_vadd, vscale, rdot_scale, left_distrib, sub_eq_add_neg, neg_add]
+  have h1 : add (add (add (mul χ (rdot a b)) (mul χ e_z)) (add (rdot u b) e_w))
+      (add (neg (mul χ (rdot a b))) (neg (rdot u b)))
+    = add (add (mul χ (rdot a b)) (neg (mul χ (rdot a b))))
+        (add (add (rdot u b) (neg (rdot u b))) (add (mul χ e_z) e_w)) := by ac_rfl
+  rw [h1, add_right_neg, add_right_neg, zero_add, zero_add]
+
+/-- **Per-round view-hiding bijection (`u ↦ χ * a + u`)**.
+For ANY secret vector `a`, ANY public challenge `χ`, and ANY observed masked opening `d` of equal
+length, there exists a UNIQUE blinding vector `u` (`u = d - χ * a`) satisfying `χ * a + u = d`.
+Hence for uniform one-time `u`, the distribution of `d` is uniform and independent of `a`. -/
+theorem replicated_dot_check_view_hiding
+    (χ : R) (a d : List R) (hlen : a.length = d.length) :
+    let u := vsub d (vscale χ a)
+    vadd (vscale χ a) u = d ∧
+      ∀ u', u'.length = d.length → vadd (vscale χ a) u' = d → u' = u := by
+  dsimp only
+  have hlen' : (vscale χ a).length = d.length := by rw [vscale_length, hlen]
+  refine ⟨vadd_vsub_cancel (vscale χ a) d hlen', fun u' hu' heq => ?_⟩
+  have hsub := congrArg (fun v => vsub v (vscale χ a)) heq
+  rw [vsub_vadd_cancel (vscale χ a) u' (by omega)] at hsub
+  exact hsub
+
+/-- **Zero-sum mask view hiding (`sum_exts` / `zero_sum_ext`)**.
+Corrupt custodian 0 knows its own pairwise tapes `(R0, R1)` and sees honest custodians' masked
+messages `m1 = v1 + R1 - R2` and `m2 = v2 + R2 - R0`. For ANY alternative honest share pair
+`(v1', v2')` having the same public sum `v1' + v2' = v1 + v2`, there is a UNIQUE hidden tape
+value `R2'` (`R2' = R2 + (v1' - v1)`) producing the exact same `(m1, m2)`. -/
+theorem zero_sum_mask_view_hiding
+    (R0 R1 R2 v1 v2 v1' v2' : R)
+    (hsum : add v1' v2' = add v1 v2) :
+    let m1 := sub (add v1 R1) R2
+    let m2 := sub (add v2 R2) R0
+    let R2' := add R2 (sub v1' v1)
+    sub (add v1' R1) R2' = m1 ∧
+      sub (add v2' R2') R0 = m2 ∧
+      ∀ r, sub (add v1' R1) r = m1 → r = R2' := by
+  dsimp only
+  refine ⟨?_, ?_, ?_⟩
+  · rw [sub_eq_add_neg, sub_eq_add_neg, sub_eq_add_neg, neg_add, neg_add, neg_neg]
+    have h1 : add (add v1' R1) (add (neg R2) (add (neg v1') v1))
+        = add (add v1' (neg v1')) (add (add v1 R1) (neg R2)) := by ac_rfl
+    rw [h1, add_right_neg, zero_add]
+  · rw [sub_eq_add_neg, sub_eq_add_neg, sub_eq_add_neg]
+    have h1 : add (add v2' (add R2 (add v1' (neg v1)))) (neg R0)
+        = add (add (add v1' v2') (neg v1)) (add R2 (neg R0)) := by ac_rfl
+    rw [h1, hsum]
+    have h2 : add (add (add v1 v2) (neg v1)) (add R2 (neg R0))
+        = add (add v1 (neg v1)) (add (add v2 R2) (neg R0)) := by ac_rfl
+    rw [h2, add_right_neg, zero_add]
+  · intro r hr
+    have h1 : sub (add v1' R1) r = sub (add v1' R1) (add R2 (sub v1' v1)) := by
+      rw [hr, sub_eq_add_neg, sub_eq_add_neg, sub_eq_add_neg, neg_add, neg_add, neg_neg]
+      have e : add (add v1' R1) (add (neg R2) (add (neg v1') v1))
+          = add (add v1' (neg v1')) (add (add v1 R1) (neg R2)) := by ac_rfl
+      rw [e, add_right_neg, zero_add]
+    rw [sub_eq_add_neg, sub_eq_add_neg] at h1
+    have h2 := add_left_cancel h1
+    have h3 := congrArg neg h2
+    rwa [neg_neg, neg_neg] at h3
+
+end VectorOps
+
+/-! ## 2. 304-bit `Ext5` dot-product soundness -/
+
+/-- The `Ext5` challenge field exceeds `2^304` elements (`p61^5 > 2^304`). -/
+theorem ext5_card_gt_2_304 : 2 ^ 304 < Dsig.Piop.p61 ^ 5 := by decide +kernel
+
+/-- **Active soundness of `verified_dot_ext5` over `Ext5`.**
+If an active custodian injects ANY nonzero additive error `e_z ≠ 0` into the dot product
+`z = <a, b> + e_z`, then for ANY error `e_w` injected into `w = <u, b> + e_w` and ANY `Nodup`
+challenge set `S ⊆ Ext5`, at most `1` challenge `χ ∈ S` passes `check = χ * e_z + e_w = 0`
+(probability `<= 1 / |Ext5| < 2^-304`). -/
+theorem replicated_dot_check_sound
+    (e_z e_w : Ext5) (hne : e_z ≠ zero)
+    (a b u : List Ext5) (S : List Ext5) (hS : S.Nodup) :
+    (S.filter fun χ =>
+      let z := add (rdot a b) e_z
+      let w := add (rdot u b) e_w
+      let d := vadd (vscale χ a) u
+      decide (sub (add (mul χ z) w) (rdot d b) = zero)).length ≤ 1 := by
+  let q : UniPoly Ext5 := ⟨[e_w, e_z]⟩
+  have hfilt :
+      (S.filter fun χ =>
+        let z := add (rdot a b) e_z
+        let w := add (rdot u b) e_w
+        let d := vadd (vscale χ a) u
+        decide (sub (add (mul χ z) w) (rdot d b) = zero))
+      = S.filter fun χ => decide (q.eval χ = zero) := by
+    apply List.filter_congr
+    intro χ _
+    apply decide_eq_decide.mpr
+    rw [replicated_dot_check_exact_residual χ e_z e_w a b u]
+    show add (mul χ e_z) e_w = zero ↔ add e_w (mul χ (add e_z (mul χ zero))) = zero
+    rw [mul_zero, add_zero, add_comm]
+  rw [hfilt]
+  exact schwartzZippel_roots_le_deg 1 q S hS (by simp [q]) ⟨e_z, by simp [q], hne⟩
+
+/-! ## 3. Replicated view-comparison catch against one deviating custodian -/
+
+/-- **View-comparison catches any single deviating custodian (`open_replicated_words`).**
+In 3-party replicated secret sharing, custodian `i` receives component `(i + 2) mod 3` from
+`(i + 1) mod 3` and compares its digest `H(recv[i])` against custodian `(i + 2) mod 3`'s digest
+`H(own[(i + 2) mod 3])`. If at most one custodian `corrupt : Fin 3` deviates (so the two honest
+custodians faithfully hash their true `own` share and compare received digests), and `H` is
+injective, then ANY honest custodian receiving a tampered share `recv[i] ≠ trueVal[(i + 2) % 3]`
+triggers a view-comparison mismatch at an honest custodian! -/
+theorem view_comparison_catches_single_deviator
+    {V D : Type} (H : V → D) (hInj : ∀ x y, H x = H y → x = y)
+    (corrupt : Fin 3) (trueVal recv own : Fin 3 → V)
+    (hHonestOwn : ∀ p : Fin 3, p ≠ corrupt → own p = trueVal p)
+    (hAllMatch : ∀ p : Fin 3, p ≠ corrupt → H (recv p) = H (own ⟨(p.val + 2) % 3, Nat.mod_lt _ (by omega)⟩))
+    (hHonestSend : ∀ p : Fin 3, ⟨(p.val + 1) % 3, Nat.mod_lt _ (by omega)⟩ ≠ corrupt →
+      recv p = trueVal ⟨(p.val + 2) % 3, Nat.mod_lt _ (by omega)⟩) :
+    ∀ p : Fin 3, p ≠ corrupt → recv p = trueVal ⟨(p.val + 2) % 3, Nat.mod_lt _ (by omega)⟩ := by
+  intro p hp
+  let sender : Fin 3 := ⟨(p.val + 1) % 3, Nat.mod_lt _ (by omega)⟩
+  let owner : Fin 3 := ⟨(p.val + 2) % 3, Nat.mod_lt _ (by omega)⟩
+  by_cases hs : sender = corrupt
+  · -- Sender is corrupt, so owner ≠ corrupt (since `p`, `sender`, `owner` are pairwise distinct!).
+    have ho : owner ≠ corrupt := by
+      intro hEq
+      have h1 : sender.val = owner.val := by rw [hs, hEq]
+      simp only [sender, owner] at h1
+      omega
+    have hmatch := hAllMatch p hp
+    have hown := hHonestOwn owner ho
+    have hrec : recv p = own owner := hInj _ _ hmatch
+    rw [hrec, hown]
+  · exact hHonestSend p hs
+
+/-! ## 4. Descriptive falsifiers -/
+
+/-- **Falsifier (`unchecked_d_opening_leaks_secret_inner_product`)**: if `compare_views` is NOT run
+between opening `d` and opening `check`, a deviating custodian shifting `d` to `d + δ` causes the
+opened `check` to equal `(χ * e_z + e_w) - <δ, b>`, directly leaking honest peers' private vector
+`b` via `<δ, b>`! -/
+theorem unchecked_d_opening_leaks_secret_inner_product
+    (χ e_z e_w : Ext5) (a b u delta : List Ext5) :
+    let z := add (rdot a b) e_z
+    let w := add (rdot u b) e_w
+    let dTampered := vadd (vadd (vscale χ a) u) delta
+    sub (add (mul χ z) w) (rdot dTampered b) = sub (add (mul χ e_z) e_w) (rdot delta b) := by
+  dsimp only
+  have hres := replicated_dot_check_exact_residual χ e_z e_w a b u
+  dsimp only at hres
+  rw [rdot_vadd, sub_eq_add_neg, neg_add, ← add_assoc,
+    ← sub_eq_add_neg (add (mul χ (add (rdot a b) e_z)) (add (rdot u b) e_w)) (rdot (vadd (vscale χ a) u) b),
+    hres, ← sub_eq_add_neg]
+
+/-- **Falsifier (`reused_mask_u_reveals_secret_vector`)**: reusing the same blinding vector `u`
+across two distinct challenges `χ_1 ≠ χ_2` determines every coordinate of the secret vector `a`
+uniquely over `Ext5` (`(χ_1 - χ_2) * a = d_1 - d_2`). -/
+theorem reused_mask_u_reveals_secret_vector
+    (χ1 χ2 a a' u : Ext5) (hdiff : χ1 ≠ χ2)
+    (h1 : add (mul χ1 a) u = add (mul χ1 a') u)
+    (h2 : add (mul χ2 a) u = add (mul χ2 a') u) : a = a' := by
+  have hm1 : mul χ1 a = mul χ1 a' := add_right_cancel h1
+  have hm2 : mul χ2 a = mul χ2 a' := add_right_cancel h2
+  have hsub : mul (sub χ1 χ2) (sub a a') = zero := by
+    rw [sub_mul, mul_sub, mul_sub, hm1, hm2, sub_self, sub_self, sub_self]
+  rcases LawfulIntegralDomain.mul_eq_zero _ _ hsub with hχ | ha
+  · exact absurd (eq_of_sub_eq_zero hχ) hdiff
+  · exact eq_of_sub_eq_zero ha
+
+end Dsig.DarkCoord.CollabProverPrivacy
