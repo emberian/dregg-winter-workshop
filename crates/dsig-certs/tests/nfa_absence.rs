@@ -45,7 +45,7 @@ fn lean_guard_example_accepts() {
 }
 
 #[test]
-fn tooth_nfa_underclosed_subset_forges_absence() {
+fn regression_nfa_underclosed_subset_forges_absence() {
     let a = Nfa::new(1, 1, |_| true, |_| true, |_, _, _| true);
     assert!(check_nfa_path(&a, &[0], &[0, 0]));
     assert!(a.accepts(&[0]));
@@ -53,7 +53,7 @@ fn tooth_nfa_underclosed_subset_forges_absence() {
 }
 
 #[test]
-fn tooth_missing_nfa_edge_rejected() {
+fn regression_missing_nfa_edge_rejected() {
     let a = Nfa::new(2, 1, |q| q == 0, |q| q == 1, |_, _, _| false);
     assert!(!check_nfa_path(&a, &[0], &[0, 1]));
 }
@@ -197,7 +197,7 @@ fn classes(doc: &[u8]) -> Vec<usize> {
 }
 
 #[test]
-fn tooth_akia_secret_scanner_bound_commitment_and_forgeries() {
+fn regression_akia_secret_scanner_bound_commitment_and_forgeries() {
     let c = NfaAbsenceCircuit::akia();
     let mut zk = XofRng::from_seed([9; 32]);
     let s1 = salt([21; 32]);
@@ -229,7 +229,7 @@ fn tooth_akia_secret_scanner_bound_commitment_and_forgeries() {
     assert!(c.trace(&wl).is_none());
     assert!(prove_akia_absent(leaked, &s1, &mut zk).is_none());
 
-    // #tooth: forging w = [] or w = "hello" against commit("AKIAIOSFODNN7EXAMPLE", s1) MUST FAIL!
+    // regression: forging w = [] or w = "hello" against commit("AKIAIOSFODNN7EXAMPLE", s1) MUST FAIL!
     let leak_commit = commit_akia_bytes(leaked, &s1);
     let (_, empty_proof) = prove_akia_absent(b"", &s1, &mut zk).expect("empty absent");
     assert!(verify_akia_absent(&leak_commit, &empty_proof).is_err(), "empty proof rejected against leak commitment");
@@ -242,7 +242,7 @@ fn tooth_akia_secret_scanner_bound_commitment_and_forgeries() {
         "direct empty-trace witness against leak commitment rejected"
     );
 
-    // #tooth: flipping 1 bit of any limb of a valid commitment MUST FAIL!
+    // regression: flipping 1 bit of any limb of a valid commitment MUST FAIL!
     for limb in 0..4 {
         let mut flipped = hello_c1;
         flipped[limb] = Fp::new(flipped[limb].value() ^ 1);
@@ -279,7 +279,7 @@ fn tooth_akia_secret_scanner_bound_commitment_and_forgeries() {
 }
 
 #[test]
-fn tooth_letterless_row_rejected() {
+fn regression_letterless_row_rejected() {
     let c = NfaAbsenceCircuit::akia();
     let mut zk = XofRng::from_seed([3; 32]);
     let s = salt([31; 32]);

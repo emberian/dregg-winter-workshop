@@ -119,7 +119,11 @@ fn dec(r: &mut &[u8], depth: usize) -> Option<Cbor> {
         0 => Cbor::Uint(n),
         1 => Cbor::Nint(n),
         2 => Cbor::Bytes(take(r, usize::try_from(n).ok()?)?.to_vec()),
-        3 => Cbor::Text(take(r, usize::try_from(n).ok()?)?.to_vec()),
+        3 => {
+            let bytes = take(r, usize::try_from(n).ok()?)?;
+            core::str::from_utf8(bytes).ok()?;
+            Cbor::Text(bytes.to_vec())
+        }
         4 => {
             let count = usize::try_from(n).ok()?;
             if count > r.len() {
@@ -171,6 +175,8 @@ mod tests {
     #[test]
     fn canonical_vectors_and_noncanonical_rejection() {
         use Cbor::*;
+        assert!(decode(&[0x61, 0xff]).is_none());
+        assert_eq!(decode(&[0x41, 0xff]), Some(Bytes(vec![0xff])));
         assert_eq!(encode_to_vec(&Uint(1_000_000)), [0x1a, 0x00, 0x0f, 0x42, 0x40]);
         assert_eq!(encode_to_vec(&Uint(u64::MAX)), [0x1b, 255, 255, 255, 255, 255, 255, 255, 255]);
         assert_eq!(encode_to_vec(&Nint(999)), [0x39, 0x03, 0xe7]);

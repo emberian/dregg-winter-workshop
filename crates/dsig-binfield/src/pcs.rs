@@ -656,7 +656,6 @@ pub fn open(
 
     // 1. Compute `s^(i)_u = m~(u, z^(i)_hi)` for each claim `i`.
     let mut lane_evals = Vec::with_capacity(claims.len());
-    let mut eq_his = Vec::with_capacity(claims.len());
     for (z, _) in claims {
         let eq_hi = eq_table(&z[6..]);
         // Group 8 words at a time with a 256-entry XOR subset table of `eq_hi`.
@@ -696,7 +695,6 @@ pub fn open(
         );
         t.absorb_ext(b"binpcs/lanes", &s_vec);
         lane_evals.push(s_vec);
-        eq_his.push(eq_hi);
     }
 
     let eta = t.challenge_ext();
@@ -728,12 +726,21 @@ pub fn open(
     }
 
     // `W(y) = phi_alpha(sum_i eta^i eq(z^(i)_hi, y))` for `y in 0..n_words`.
-    let w_table: Vec<BinExt> = par::map_range(n_words, 1 << 12, |y| {
-        let mut comb = eq_his[0][y];
-        for i in 1..claims.len() {
-            comb ^= eta_pows[i] * eq_his[i][y];
+    // The mixing challenge follows every lane opening. Regenerate one table at a
+    // time, so peak storage is independent of the number of claims.
+    let mut w_table = eq_table(&claims[0].0[6..]);
+    for ((z, _), &power) in claims[1..].iter().zip(&eta_pows[1..]) {
+        let weights = eq_table(&z[6..]);
+        par::for_each_chunk_mut(&mut w_table, 4096, |start, chunk| {
+            for (slot, &e) in chunk.iter_mut().zip(&weights[start..]) {
+                *slot ^= power * e;
+            }
+        });
+    }
+    par::for_each_chunk_mut(&mut w_table, 4096, |_, chunk| {
+        for slot in chunk {
+            *slot = phi.apply(*slot);
         }
-        phi.apply(comb)
     });
 
     // 2. Ring-Switching `(n - 6)`-round sumcheck `sum_y P(y) * W(y) = sigma`.

@@ -210,7 +210,7 @@ impl BuchiProgressCircuit {
         let mut is_odd: Vec<bool> = game.owner.iter().map(|&p| p == Player::Odd).collect();
         is_odd.resize(self.nodes, false);
         let mut edges = game.edges.clone();
-        let last = *edges.last().expect("non-empty edges");
+        let last = *edges.last()?;
         edges.resize(self.edges, last);
         Some((acc, is_odd, edges))
     }
@@ -221,15 +221,15 @@ impl BuchiProgressCircuit {
         synthesize(game, self.rank_bound)
     }
 
-    fn public_columns(&self, game: &BuchiGame) -> Vec<(&'static str, &'static str, Vec<Fp>)> {
-        let (acc, is_odd, edges) = self.pad_game(game).expect("game fits circuit");
-        vec![
+    fn public_columns(&self, game: &BuchiGame) -> Option<Vec<(&'static str, &'static str, Vec<Fp>)>> {
+        let (acc, is_odd, edges) = self.pad_game(game)?;
+        Some(vec![
             ("node", "acc", acc.iter().map(|&b| Fp::from(b)).collect()),
             ("node", "owner", is_odd.iter().map(|&b| Fp::from(b)).collect()),
             ("edge", "src", edges.iter().map(|&(u, _)| Fp::new(u as u64)).collect()),
             ("edge", "dst", edges.iter().map(|&(_, v)| Fp::new(v as u64)).collect()),
             ("start", "v0", vec![Fp::new(game.start as u64), Fp::ZERO]),
-        ]
+        ])
     }
 
     /// Fill every public and committed column from `(game, wit)` (need not be honest, so tooth
@@ -244,7 +244,7 @@ impl BuchiProgressCircuit {
         next.resize(self.nodes, 0);
 
         let mut w = Witness::new(&self.desc);
-        for (t, c, v) in self.public_columns(game) {
+        for (t, c, v) in self.public_columns(game).expect("game fits circuit") {
             w.set(t, c, v).expect("public column");
         }
 
@@ -369,7 +369,7 @@ impl BuchiProgressCircuit {
     /// Verify a Büchi liveness proof against the public `game`.
     pub fn verify(&self, game: &BuchiGame, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
         let mut p = PublicInputs::new(&self.desc);
-        for (t, c, v) in self.public_columns(game) {
+        for (t, c, v) in self.public_columns(game).ok_or(ZkVerifyError::Shape)? {
             p.set(t, c, v).map_err(ZkVerifyError::PublicInputs)?;
         }
         verify_zk_closed(&p, proof, &mut Transcript::new(PROTOCOL))

@@ -712,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_region_affine_reuse_and_gamma_exclusive_branches() {
+    fn regression_region_affine_reuse_and_gamma_exclusive_branches() {
         // Consuming `mask` in-place once in each mutually exclusive `Gamma` arm: max(1, 1) = 1.
         let ok_prog = parse_pancake(
             "fun f(1 pred, 1 x, 1 mask) {
@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_region_budget_exceeded() {
+    fn regression_region_budget_exceeded() {
         let prog = parse_pancake("fun f(1 a, 1 b) { return a * b; }").unwrap();
         let reg = pan_to_region(&prog, "f").unwrap();
         let wide = [Coeffect::unrestricted(32), Coeffect::unrestricted(32)];

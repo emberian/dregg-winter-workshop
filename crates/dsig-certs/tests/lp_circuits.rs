@@ -12,7 +12,7 @@ fn e(src: usize, dst: usize, weight: i128) -> Edge {
     Edge { src, dst, weight }
 }
 
-/// `tooth_suboptimal_path_rejected`'s graph: the direct edge (cost 4) beats the detour (cost 5).
+/// `regression_suboptimal_path_rejected`'s graph: the direct edge (cost 4) beats the detour (cost 5).
 fn triangle() -> Vec<Edge> {
     vec![e(0, 1, 2), e(1, 2, 3), e(0, 2, 4)]
 }
@@ -53,7 +53,7 @@ fn tropical_honest_negative_weights_verify() {
 }
 
 #[test]
-fn tooth_tropical_potential_off_by_one_on_one_edge_rejected() {
+fn regression_tropical_potential_off_by_one_on_one_edge_rejected() {
     let c = TropicalDualCircuit::e16_v8();
     let (s, mut a) = c.synthesize(&triangle(), 0, 2).expect("certificate");
     a.potential[1] += 1;
@@ -62,7 +62,7 @@ fn tooth_tropical_potential_off_by_one_on_one_edge_rejected() {
 }
 
 #[test]
-fn tooth_tropical_claimed_cost_below_shortest_rejected() {
+fn regression_tropical_claimed_cost_below_shortest_rejected() {
     let c = TropicalDualCircuit::e16_v8();
     let (honest, a) = c.synthesize(&triangle(), 0, 2).expect("certificate");
     let low = stmt(triangle(), 0, 2, honest.cost - 1);
@@ -75,7 +75,7 @@ fn tooth_tropical_claimed_cost_below_shortest_rejected() {
 }
 
 #[test]
-fn tooth_tropical_suboptimal_cost_rejected() {
+fn regression_tropical_suboptimal_cost_rejected() {
     let c = TropicalDualCircuit::e16_v8();
     let s = stmt(triangle(), 0, 2, 5);
     let mut on = vec![false; 16];
@@ -89,7 +89,7 @@ fn tooth_tropical_suboptimal_cost_rejected() {
 }
 
 #[test]
-fn tooth_tropical_missing_path_rejected() {
+fn regression_tropical_missing_path_rejected() {
     let c = TropicalDualCircuit::e16_v8();
     let (s, mut a) = c.synthesize(&triangle(), 0, 2).expect("certificate");
     a.on = vec![false; 16];
@@ -97,7 +97,7 @@ fn tooth_tropical_missing_path_rejected() {
 }
 
 #[test]
-fn tooth_tropical_wrong_public_graph_rejected() {
+fn regression_tropical_wrong_public_graph_rejected() {
     let c = TropicalDualCircuit::e16_v8();
     let (s, a) = c.synthesize(&triangle(), 0, 2).expect("certificate");
     let mut zk = XofRng::from_seed([9; 32]);
@@ -184,7 +184,7 @@ fn farkas_honest_three_variable_system_verifies() {
 }
 
 #[test]
-fn tooth_farkas_negative_multiplier_on_feasible_system_rejected() {
+fn regression_farkas_negative_multiplier_on_feasible_system_rejected() {
     let c = FarkasCircuit::r8_v3();
     let sys = vec![row(&[1], 1), row(&[-1], 0)];
     assert!(c.synthesize(&sys).is_none());
@@ -193,14 +193,14 @@ fn tooth_farkas_negative_multiplier_on_feasible_system_rejected() {
 }
 
 #[test]
-fn tooth_farkas_wrong_combination_rejected() {
+fn regression_farkas_wrong_combination_rejected() {
     let c = FarkasCircuit::r8_v3();
     assert!(!check_farkas_unsat(&guard_system(), &[1, 1, 0]));
     assert!(matches!(farkas(&c, &guard_system(), &pad(&[1, 1, 0]), 24), Err(ZkVerifyError::ChannelBalance)));
 }
 
 #[test]
-fn tooth_farkas_nonnegative_bound_rejected() {
+fn regression_farkas_nonnegative_bound_rejected() {
     let c = FarkasCircuit::r8_v3();
     // x <= 1 and -x <= 1: the combination 1, 1 cancels x but leaves 0 <= 2.
     let sys = vec![row(&[1], 1), row(&[-1], 1)];
@@ -209,7 +209,7 @@ fn tooth_farkas_nonnegative_bound_rejected() {
 }
 
 #[test]
-fn tooth_farkas_multiplier_wraparound_rejected() {
+fn regression_farkas_multiplier_wraparound_rejected() {
     let c = FarkasCircuit::r8_v3();
     // y = p - 1 is -1 in the field: the same forged combination as the negative multiplier.
     let sys = vec![row(&[1], 1), row(&[-1], 0)];

@@ -446,17 +446,20 @@ impl RoundOracle for BatchOracle<'_> {
     }
 }
 
-fn batch_weights(claims: &[ZkClaim], eta: BinExt) -> (Vec<BinExt>, BinExt) {
+fn batch_value(claims: &[ZkClaim], eta: BinExt) -> BinExt {
+    claims.iter().rev().fold(BinExt::ZERO, |acc, claim| acc * eta + claim.value)
+}
+
+fn prover_batch_weights(claims: &[ZkClaim], eta: BinExt) -> Vec<BinExt> {
     let mut w = vec![BinExt::ZERO; 1 << claims[0].point.len()];
-    let (mut h, mut pow) = (BinExt::ZERO, BinExt::ONE);
+    let mut pow = BinExt::ONE;
     for c in claims {
         for (x, e) in eq_table(&c.point).into_iter().enumerate() {
             w[x] += pow * e;
         }
-        h += pow * c.value;
         pow *= eta;
     }
-    (w, h)
+    w
 }
 
 /// The proof's opening part.
@@ -592,7 +595,8 @@ impl ZkSpineProver {
         }
         let n = self.layout.bit_vars() + 1;
         let eta = t.challenge_ext();
-        let (w, h) = batch_weights(&self.claims, eta);
+        let h = batch_value(&self.claims, eta);
+        let w = prover_batch_weights(&self.claims, eta);
         let mut oracle = BatchOracle { m: BatchM::Bits(&self.words), w };
         let (batch, rho) = zk_sumcheck::prove(h, &mut oracle, &vec![2; n], &self.batch_mask.0, LABEL_BATCH, t);
         let BatchM::Folded(m_final) = oracle.m else {
@@ -706,7 +710,7 @@ impl ZkSpineVerifier {
         }
         let n = self.layout.bit_vars() + 1;
         let eta = t.challenge_ext();
-        let (_, h) = batch_weights(&self.claims, eta);
+        let h = batch_value(&self.claims, eta);
         let (rho, f_final, batch_q) =
             zk_sumcheck::verify(h, &opening.batch, &vec![2; n], LABEL_BATCH, t).ok_or(ZkSpineError::Batch)?;
         let mut w_rho = BinExt::ZERO;
@@ -740,6 +744,17 @@ impl ZkSpineVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_value_depends_only_on_the_claim_scalars() {
+        let eta = BinExt::ONE.mul_gf64(GF2_64(7));
+        let claims = [2, 5, 9].map(|x| ZkClaim {
+            point: vec![BinExt::ONE; usize::BITS as usize],
+            value: BinExt::ONE.mul_gf64(GF2_64(x)),
+            blind: Blinding::Table,
+        });
+        assert_eq!(batch_value(&claims, eta), claims[0].value + eta * claims[1].value + eta * eta * claims[2].value);
+    }
 
     fn claim(point: Vec<BinExt>, coord: usize, span: core::ops::Range<usize>) -> ZkClaim {
         ZkClaim { point, value: BinExt::ZERO, blind: Blinding::Segment { coord, span } }

@@ -155,7 +155,7 @@ fn tooth(st: &Statement, ch: &Choices, want: &[&str], seed: u8, err: Result<(), 
 }
 
 #[test]
-fn tooth_z_at_gamma1_minus_beta_rejected() {
+fn regression_z_at_gamma1_minus_beta_rejected() {
     // `w'_approx` follows the new `z`. The exact row `3144 + 8 zs` is `2^23 = q + 8191`; its
     // reduced pair `v = 8191`, `k = 1` satisfies `m_op`, and only `m_ex` (`k = 0`) refuses it.
     let (st, mut ch) = instance(0);
@@ -164,7 +164,7 @@ fn tooth_z_at_gamma1_minus_beta_rejected() {
 }
 
 #[test]
-fn tooth_z_at_minus_gamma1_plus_beta_rejected() {
+fn regression_z_at_minus_gamma1_plus_beta_rejected() {
     // `zs = z + gamma1 - beta - 1 = -1` is represented as `q - 1`; the exact row is again refused
     // only by `m_ex`.
     let (st, mut ch) = instance(0);
@@ -173,7 +173,7 @@ fn tooth_z_at_minus_gamma1_plus_beta_rejected() {
 }
 
 #[test]
-fn tooth_hint_weight_omega_plus_one_rejected() {
+fn regression_hint_weight_omega_plus_one_rejected() {
     let (st, mut ch) = instance(0);
     let mut weight: usize = ch.h.iter().map(|p| p.iter().filter(|&&b| b).count()).sum();
     for (r, j) in (0..K).flat_map(|r| (0..N).map(move |j| (r, j))) {
@@ -189,7 +189,7 @@ fn tooth_hint_weight_omega_plus_one_rejected() {
 }
 
 #[test]
-fn tooth_flipped_w1_bit_rejected() {
+fn regression_flipped_w1_bit_rejected() {
     // Bit `0` of `w1[0][0]` as absorbed by the sponge differs from the one UseHint computed.
     let c = MlDsaCircuit::get();
     let (st, ch) = instance(0);
@@ -208,7 +208,7 @@ fn tooth_flipped_w1_bit_rejected() {
 }
 
 #[test]
-fn tooth_rejected_sample_in_ball_byte_claimed_accepted() {
+fn regression_rejected_sample_in_ball_byte_claimed_accepted() {
     // The first byte the FIPS loop rejects is accepted instead; `c`, `w'_approx` and `w1` follow.
     let (st, mut ch) = instance(0);
     let bytes = candidate_bytes(&ch.kout[7], &ch.kout[8]);
@@ -309,7 +309,7 @@ fn sample_in_ball_second_block_wiring_and_rejection() {
 }
 
 #[test]
-fn tooth_tampered_kout8_rejected_by_keccak_tables() {
+fn regression_tampered_kout8_rejected_by_keccak_tables() {
     // Flipping a bit in `kout[8]` (squeeze block 1) is refused by `bus/kf_wout` even on a
     // 1-block KAT where no block-1 byte is accepted.
     let c = MlDsaCircuit::get();
@@ -322,7 +322,7 @@ fn tooth_tampered_kout8_rejected_by_keccak_tables() {
 }
 
 #[test]
-fn tooth_tampered_ctilde_rejected_by_the_keccak_tables() {
+fn regression_tampered_ctilde_rejected_by_the_keccak_tables() {
     // The prover claims a different `c_tilde` as the output of the last absorb. `kf` computes the
     // permutations from `kin`, so its round-23 output of permutations 6 and 7 differs from the
     // claimed `kout`; only the `kf_wout` link between them refuses it. Before the Keccak tables
@@ -404,7 +404,7 @@ fn only_kf_gates(v: &[String], want: &str) {
 }
 
 #[test]
-fn tooth_round_output_gate_is_load_bearing() {
+fn regression_round_output_gate_is_load_bearing() {
     // Round 5 of permutation 2 outputs a state with bit 777 flipped, and round 6 starts from it.
     // Every bus balances; only the round-output gates of rows 5 and 6 refuse it.
     let c = MlDsaCircuit::get();
@@ -421,7 +421,7 @@ fn tooth_round_output_gate_is_load_bearing() {
 }
 
 #[test]
-fn tooth_theta_parity_gate_is_load_bearing() {
+fn regression_theta_parity_gate_is_load_bearing() {
     // Round 9 of permutation 4 uses a parity bit cx3z40 that is not the XOR of its column; its
     // offsets and output follow the wrong parity, and round 10 starts from that output. Every
     // bus balances; only the parity gate of row 9 and round gates of row 10 refuse it.
@@ -442,7 +442,7 @@ fn tooth_theta_parity_gate_is_load_bearing() {
 }
 
 #[test]
-fn tooth_theta_offset_gate_is_load_bearing() {
+fn regression_theta_offset_gate_is_load_bearing() {
     // Round 17 of permutation 0 uses an offset bit dx1z0 that is not c[0] ^ rotl(c[2], 1); its
     // output follows the wrong offset, and round 18 starts from that output.
     let c = MlDsaCircuit::get();

@@ -74,7 +74,6 @@ use std::path::{Path, PathBuf};
 /// Where IR types live. Relative to `crates/`.
 const IR_HOME: &[&str] = &[
     "dsig-piop/src/ir.rs",
-    "dsig-piop/src/ir/cache.rs",
     "dsig-piop/src/ir/loader.rs",
     "dsig-piop/src/ir/loader/tests.rs",
 ];
@@ -164,7 +163,7 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &[&str], &str)] = &[
             "OpenHypergraph::swap",
             "QTerm",
             "tests::eval_matches_terms",
-            "tests::tooth_netlist_payload_lengths",
+            "tests::regression_netlist_payload_lengths",
         ],
         &["Builder", "ConsTable", "Op", "OpenHypergraph", "QTerm"],
         &[],
@@ -186,7 +185,7 @@ const SCOPED_HOMES: &[(&str, &[&str], &[&str], &[&str], &str)] = &[
             "box_region",
             "tests::gamma_same_wire_width_is_max_of_arms",
             "tests::pinned",
-            "tests::tooth_port_and_carry_mismatches_rejected",
+            "tests::regression_port_and_carry_mismatches_rejected",
         ],
         &["Node", "Region", "RegionBuilder"],
         &["OpenHypergraph"],
@@ -1877,8 +1876,7 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
                     let ctor = (rest.starts_with('{') || rest.starts_with('(')) && !decl;
                     let path_use = rest.starts_with("::")
                         && !(word == "PiopDescriptor"
-                            && (rest.starts_with("::from_canonical_dcbor")
-                                || rest.starts_with("::from_pinned_cache")));
+                            && rest.starts_with("::from_canonical_dcbor"));
                     if ctor || path_use {
                         flag(n, "ir-constructed-outside-loader");
                     }
@@ -1918,7 +1916,6 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
                 if words_of(code).iter().any(|(_, x)| *x == "fn")
                     && t.starts_with("pub")
                     && !code.contains("fn from_canonical_dcbor")
-                    && !code.contains("fn from_pinned_cache")
                 {
                     let ret = return_type(&lines, n).unwrap_or_default();
                     let by_value = words_of(&ret).iter().any(|(p, x)| {
@@ -1984,7 +1981,7 @@ fn scan_with(files: &[(String, String)], ex: &Exempt) -> Vec<Violation> {
             }
         }
         if !home
-            && (file_code.contains("from_canonical_dcbor") || file_code.contains("from_pinned_cache"))
+            && file_code.contains("from_canonical_dcbor")
             && words_of(&file_code).iter().any(|(_, x)| {
                 let x = x.to_ascii_lowercase().replace('_', "");
                 x == "0x21" || x == "0x21u8" || x == "33u8" || x == "0x25" || x == "0x25u8" || x == "37u8"

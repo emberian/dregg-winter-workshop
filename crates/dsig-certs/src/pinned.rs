@@ -82,7 +82,7 @@ impl Pinned {
             ),
             Pinned::LpBoundR16V3 => (
                 include_bytes!("../descriptors/lp_bound_r16_v3.dsig.cbor"),
-                "b800c9759bec82b57124b4599512cc1a29487e4ff8a0bc0454dff1e86564be2e",
+                "8fff148d35d5c77efd3f960a4e05c2aa5352a79943c3940e79f244e7c68c1ed5",
             ),
             Pinned::DatalogPath => (
                 include_bytes!("../descriptors/datalog_path.dsig.cbor"),

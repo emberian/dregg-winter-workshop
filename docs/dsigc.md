@@ -8,12 +8,12 @@ accepts and the real one rejects, both checked by kernel evaluation of `checkSat
 
 | kind | spec | relation proved (Lean) | soundness theorem | teeth |
 |---|---|---|---|---|
-| `nfa` | `nfa v1` automaton | word ∉ L(A) | `compileNfaAbsenceDescriptor_sound` | `tooth_nfa_missing_close_forges_absence` |
-| `datalog` | `.dl` program (Soufflé subset) | goal ∈ least model of the program over the public EDB (`Dsig.Datalog.Positive.Derives`) | `Dsig.Emit.Datalog.Sound.compileDatalogDescriptor_sound` | `tooth_datalog_drop_lt`, `tooth_datalog_drop_act` |
-| `farkas` | dimensions | the public integer system `A x ≤ b` is infeasible | `Dsig.Emit.Certs.FarkasSound.compileFarkasDescriptor_sound` (`FarkasSpec.sound` for every accepted spec) | `tooth_farkas_drop_y_range` |
-| `stratified` | `.dl` with `!negation`, `.circuit domain N` | goal ∈ perfect model of the stratified program over the public EDB (`Dsig.Datalog.Strat.perfectModel`) | `Dsig.Emit.Strat.Sound.compileStratDescriptor_sound` | `tooth_strat_misstratified`, `tooth_strat_drop_close`, `tooth_strat_drop_need`, `tooth_strat_drop_lt`, `tooth_strat_drop_edbok` |
+| `nfa` | `nfa v1` automaton | word ∉ L(A) | `compileNfaAbsenceDescriptor_sound` | missing closure allows a false absence claim |
+| `datalog` | `.dl` program (Soufflé subset) | goal ∈ least model of the program over the public EDB (`Dsig.Datalog.Positive.Derives`) | `Dsig.Emit.Datalog.Sound.compileDatalogDescriptor_sound` | strict order and active-row checks |
+| `farkas` | dimensions | the public integer system `A x ≤ b` is infeasible | `Dsig.Emit.Certs.FarkasSound.compileFarkasDescriptor_sound` (`FarkasSpec.sound` for every accepted spec) | the multiplier-range regression |
+| `stratified` | `.dl` with `!negation`, `.circuit domain N` | goal ∈ perfect model of the stratified program over the public EDB (`Dsig.Datalog.Strat.perfectModel`) | `Dsig.Emit.Strat.Sound.compileStratDescriptor_sound` | stratification, closure, demand, order and EDB checks |
 | `linear` | `linear v1` rules (persistent, consumed, produced atoms) | a run takes the public initial multiset of facts to exactly the public final one, reading persistent facts from the public EDB (`Dsig.Horn.Linear.Reaches`) | `Dsig.Horn.Linear.linearDescriptor_sound` (names the run `firings c w`); for the heap machine `Dsig.Horn.Heap.heapDescriptor_sound` | `balance_without_births_admits_cycle` (Lean) and the circuit test `cycle_balances_without_births_and_is_rejected_with_them` |
-| `policy` | agent policy (`allow if` / `deny if`) | the request is a public fact, some allow rule fires, no deny rule fires (in the perfect model) | `Dsig.Policy.AgentPolicySound.compilePolicy_sound` | `tooth_policy_shape` and the stratified teeth |
+| `policy` | agent policy (`allow if` / `deny if`) | the request is a public fact, some allow rule fires, no deny rule fires (in the perfect model) | `Dsig.Policy.AgentPolicySound.compilePolicy_sound` | policy shape and stratification checks |
 
 Not yet programmable (see *Open* below): LRAT, register automata, ATL/tropical and parity.
 
@@ -234,7 +234,7 @@ c.verify(&system, &proof)?;
 ```
 
 The system is public; the multipliers stay private. **Tamper:** `lp_circuits.rs` checks that
-forged multipliers fail with the specific verifier error; `tooth_farkas_drop_y_range` shows that
+forged multipliers fail with the specific verifier error; the multiplier-range regression shows that
 without the multiplier range check the multiplier `-1` "proves" the feasible system `0 · x ≤ 1`.
 
 ```lean
@@ -289,18 +289,18 @@ into a run of the machine, every access on an allocated cell. Read as positive D
 rules accept a load from a freed cell (`datalog_reading_accepts_use_after_free`); read linearly
 they do not (`linear_rejects_use_after_free`).
 
-## `lp_bound`: a lower bound on a linear objective over a committed right-hand side
+## `lp_bound`: a lower bound on a linear objective over a public right-hand side
 
 Pinned only: `lp_bound_r16_v3` is `compileLpBoundDescriptor 4 3 10` (16 constraint rows, 3
-variables, entries in `[-512, 512)`). The constraint matrix `A`, the objective `c` and the claim
-`L` are public; the right-hand side `b` is committed. The certificate is a scaled dual solution:
+variables, entries in `[-512, 512)`). The constraint matrix `A`, right-hand side `b`, objective `c` and claim
+`L` are public. The certificate is a scaled dual solution:
 row multipliers `y ≥ 0` and an objective multiplier `y0 ≥ 1` with `yᵀA + y0 c = 0` and
 `yᵀb + y0 L ≤ 0`, so an optimal dual point proves the optimum itself.
 
 ```rust
 let c = LpBoundCircuit::r16_v3();
-let s = LpBoundStatement { a, c: cost, claim: 22 };           // public
-let w = LpBoundWitness { b: limits_and_loads, y, y0: 1 };     // private
+let s = LpBoundStatement { a, b: limits_and_loads, c: cost, claim: 22 };           // public
+let w = LpBoundWitness { y, y0: 1 };     // private
 assert!(check_lp_bound(&s, &w));
 let proof = c.prove(&s, &w, &mut XofRng::from_os()?);
 c.verify(&s, &proof)?;
@@ -311,17 +311,16 @@ theorem compileLpBoundDescriptor_sound (hR : 1 ≤ logRange) (hR24 : logRange �
     (hsz : logRows + 2 * logRange ≤ 60) (pub w)
     (h : Sat (compileLpBoundDescriptor logRows vars logRange) pub w) (x : List Rat)
     (hx : ∀ i < 1 <<< logRows,
-      dotRat ((List.range vars).map fun j => readInt (pub "row" s!"a{j}" i)) x ≤ (readInt (w "row" "b" i) : Rat)) :
+      dotRat ((List.range vars).map fun j => readInt (pub "row" s!"a{j}" i)) x ≤ (readInt (pub "row" "b" i) : Rat)) :
     (readInt (pub "bnd" "claim" 0) : Rat) ≤ dotRat ((List.range vars).map fun j => readInt (pub "bnd" s!"c{j}" 0)) x
 ```
 
-`b` is read from the committed column, so the bound is about whatever `b` the proof committed;
-the proof does not show that `A x ≤ b` has a solution, and nothing here ties `b` to a commitment
-the verifier already holds. `compileLpBoundDescriptor_objective_bounded`: `c · x` is also bounded
+The verifier supplies the loads and limits in `b`. The lower bound also holds for an infeasible
+system. `compileLpBoundDescriptor_objective_bounded`: `c · x` is also bounded
 below on `A x ≤ β` for every `β`. **Tamper:** `lpBound_rejects_zero_objective_multiplier` shows
 that without `y0_range` the multipliers `y = 0, y0 = 0` prove the false claim `1 ≤ x₀` over
 `0 · x ≤ 0`; `tests/lp_bound.rs` checks a flipped dual sign, a claim above the optimum, a
-different committed `b` and the zero multipliers against the verifier, and
+different public `b` and the zero multipliers against the verifier, and
 `kat_lp_bound_witness_matches_lean` the Rust witness against `lpBoundAssign`.
 
 ## `nfa`

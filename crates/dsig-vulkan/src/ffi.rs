@@ -610,6 +610,17 @@ pub(crate) struct RawBuffer {
     pub buffer: VkBuffer,
     memory: VkDeviceMemory,
     pub size: u64,
+    pub logical_size: u64,
+}
+
+impl RawBuffer {
+    fn check_range(&self, offset: u64, len: u64) -> Result<(), VulkanError> {
+        if offset.checked_add(len).is_some_and(|end| end <= self.logical_size) {
+            Ok(())
+        } else {
+            Err(VulkanError::OutOfBounds)
+        }
+    }
 }
 
 const MAX_POOL_BYTES: u64 = 2 << 30;
@@ -835,6 +846,9 @@ impl Engine {
                 VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 3,
                 VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 2,
                 VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => 1,
+                // Unit tests exercise real Vulkan submissions on headless software drivers.
+                #[cfg(test)]
+                4 => 1,
                 _ => 0,
             };
             if rank == 0 {
@@ -1114,7 +1128,7 @@ impl Engine {
         }
         let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         let (buffer, memory, size) = self.alloc(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)?;
-        Ok(RawBuffer { buffer, memory, size })
+        Ok(RawBuffer { buffer, memory, size, logical_size: size })
     }
 
     pub(crate) fn acquire_buffer(&self, need: u64) -> Result<RawBuffer, VulkanError> {
@@ -1139,12 +1153,15 @@ impl Engine {
             }
         }
         if let Some(i) = best_idx {
-            let raw = pool.free.swap_remove(i);
+            let mut raw = pool.free.swap_remove(i);
+            raw.logical_size = need;
             pool.free_bytes -= raw.size;
             return Ok(raw);
         }
         drop(pool);
-        self.create_raw_buffer(bucket)
+        let mut raw = self.create_raw_buffer(bucket)?;
+        raw.logical_size = need;
+        Ok(raw)
     }
 
     pub(crate) fn release_buffer(&self, b: RawBuffer) {
@@ -1218,15 +1235,33 @@ impl Engine {
         let mut staging_need = 0u64;
         let mut sets_need = 0u32;
         for op in ops {
-            match op {
-                Op::Upload { data, .. } => staging_need += align(data.len() as u64),
-                Op::Download { len, .. } => staging_need += align(*len),
-                Op::DownloadGather { offsets, elem_len, .. } => {
-                    staging_need += align((offsets.len() as u64).saturating_mul(*elem_len));
+            let bytes = match op {
+                Op::Upload { dst, offset, data } => {
+                    dst.check_range(*offset, data.len() as u64)?;
+                    data.len() as u64
                 }
-                Op::Dispatch { .. } => sets_need += 1,
-                _ => {}
-            }
+                Op::Fill { dst, offset, size, .. } => {
+                    dst.check_range(*offset, *size)?;
+                    if !offset.is_multiple_of(4) || !size.is_multiple_of(4) {
+                        return Err(VulkanError::OutOfBounds);
+                    }
+                    0
+                }
+                Op::Download { src, offset, len } => {
+                    src.check_range(*offset, *len)?;
+                    *len
+                }
+                Op::DownloadGather { src, offsets, elem_len } => {
+                    for &off in *offsets {
+                        src.check_range(off, *elem_len)?;
+                    }
+                    (offsets.len() as u64).checked_mul(*elem_len).ok_or(VulkanError::OutOfBounds)?
+                }
+                Op::Dispatch { .. } => { sets_need += 1; 0 }
+                _ => 0,
+            };
+            staging_need = bytes.checked_next_multiple_of(256)
+                .and_then(|n| staging_need.checked_add(n)).ok_or(VulkanError::OutOfBounds)?;
         }
         if sets_need > MAX_SETS {
             return Err(VulkanError::TooManyDispatches(sets_need as usize));
@@ -1268,9 +1303,6 @@ impl Engine {
                 }
                 match op {
                     Op::Upload { dst, offset, data } => {
-                        if offset + data.len() as u64 > dst.size {
-                            return Err(VulkanError::OutOfBounds);
-                        }
                         core::ptr::copy_nonoverlapping(data.as_ptr(), st.mapped.add(cursor as usize), data.len());
                         if !data.is_empty() {
                             let region = VkBufferCopy { src_offset: cursor, dst_offset: *offset, size: data.len() as u64 };
@@ -1279,15 +1311,9 @@ impl Engine {
                         cursor += align(data.len() as u64);
                     }
                     Op::Fill { dst, offset, size, value } => {
-                        if offset + size > dst.size || !offset.is_multiple_of(4) || !size.is_multiple_of(4) {
-                            return Err(VulkanError::OutOfBounds);
-                        }
                         (f.cmd_fill_buffer)(cmd, dst.buffer, *offset, *size, *value);
                     }
                     Op::Download { src, offset, len } => {
-                        if offset + len > src.size {
-                            return Err(VulkanError::OutOfBounds);
-                        }
                         if *len > 0 {
                             let region = VkBufferCopy { src_offset: *offset, dst_offset: cursor, size: *len };
                             (f.cmd_copy_buffer)(cmd, src.buffer, st.buffer, 1, &region);
@@ -1300,9 +1326,6 @@ impl Engine {
                         if *elem_len > 0 && !offsets.is_empty() {
                             let mut regions = Vec::with_capacity(offsets.len());
                             for (i, &off) in offsets.iter().enumerate() {
-                                if off.saturating_add(*elem_len) > src.size {
-                                    return Err(VulkanError::OutOfBounds);
-                                }
                                 regions.push(VkBufferCopy {
                                     src_offset: off,
                                     dst_offset: cursor + (i as u64) * (*elem_len),
@@ -1332,7 +1355,7 @@ impl Engine {
                         let mut set = 0;
                         check("vkAllocateDescriptorSets", (f.allocate_descriptor_sets)(d, &dsai, &mut set))?;
                         let infos: Vec<VkDescriptorBufferInfo> =
-                            buffers.iter().map(|b| VkDescriptorBufferInfo { buffer: b.buffer, offset: 0, range: VK_WHOLE_SIZE }).collect();
+                            buffers.iter().map(|b| VkDescriptorBufferInfo { buffer: b.buffer, offset: 0, range: b.logical_size.max(1) }).collect();
                         let writes: Vec<VkWriteDescriptorSet> = infos
                             .iter()
                             .enumerate()
@@ -1456,6 +1479,20 @@ impl Drop for Engine {
                 (self.destroy_instance)(self.instance, null());
                 dlclose(self.lib);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pooled_capacity_does_not_extend_the_logical_range() {
+        let raw = RawBuffer { buffer: 0, memory: 0, size: 4096, logical_size: 48 };
+        assert!(raw.check_range(32, 16).is_ok());
+        for (offset, length) in [(32, 17), (49, 0), (u64::MAX, 2)] {
+            assert!(matches!(raw.check_range(offset, length), Err(VulkanError::OutOfBounds)));
         }
     }
 }

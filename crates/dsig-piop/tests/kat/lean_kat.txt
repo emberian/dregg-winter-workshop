@@ -218,7 +218,7 @@ dcbor_dec 420102 ok
 dcbor_dec 580100 none
 dcbor_dec 60 ok
 dcbor_dec 6161 ok
-dcbor_dec 61ff ok
+dcbor_dec 61ff none
 dcbor_dec 62c3a9 ok
 dcbor_dec 62c3 none
 dcbor_dec 80 ok

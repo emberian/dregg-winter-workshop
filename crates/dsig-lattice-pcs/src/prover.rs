@@ -18,6 +18,7 @@ use crate::ring71::{
     NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt, decompose_balanced71_into,
     dot71, sample_chal71_28_9, sample_deg2_71, sample_uniform71,
 };
+use crate::tail::ProveError;
 use crate::sumcheck::{Deg3RoundMsg, OpeningTerms, ZeroCheck, prove_opening_sumcheck};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,13 +134,13 @@ pub fn prove_open(
     state: &AkitaProverState,
     point: &[Ext5],
     tr: &mut Transcript,
-) -> (Ext5, AkitaProof) {
+) -> Result<(Ext5, AkitaProof), ProveError> {
     assert_eq!(point.len(), params.shape.num_vars);
     assert!(params.shape.supports(state.kind));
     assert_eq!(params.shape.mask_counts, 0);
     absorb_open_header(tr, params, state.kind, &state.root, point);
     let v_claim = mle_eval_base(&state.evals, point);
-    (v_claim, prove_open_after_header(params, state, eq_table(point), v_claim, None, tr))
+    Ok((v_claim, prove_open_after_header(params, state, eq_table(point), v_claim, None, tr)?))
 }
 
 /// Open a public linear form of the committed column: proves `sum_x weights[x] f(x) = v`.
@@ -148,7 +149,7 @@ pub fn prove_open_linear(
     state: &AkitaProverState,
     form: &(impl LinearForm + ?Sized),
     tr: &mut Transcript,
-) -> (Ext5, AkitaProof) {
+) -> Result<(Ext5, AkitaProof), ProveError> {
     assert_eq!(params.shape.mask_counts, 0);
     prove_open_linear_with_mask(params, state, form, None, tr)
 }
@@ -161,7 +162,7 @@ pub fn prove_open_linear_with_mask(
     form: &(impl LinearForm + ?Sized),
     mask_claim: Option<BridgeMaskClaim<'_>>,
     tr: &mut Transcript,
-) -> (Ext5, AkitaProof) {
+) -> Result<(Ext5, AkitaProof), ProveError> {
     assert_eq!(form.num_weights(), params.shape.num_scalars());
     assert!(params.shape.supports(state.kind));
     assert_eq!(mask_claim.is_some(), params.shape.mask_counts > 0);
@@ -175,7 +176,7 @@ pub fn prove_open_linear_with_mask(
         |acc, x| if state.evals[x] == Fp::ZERO { acc } else { acc + weights[x].mul_base(state.evals[x]) },
         |a, b| a + b,
     );
-    (v_claim, prove_open_after_header(params, state, weights, v_claim, mask_claim, tr))
+    Ok((v_claim, prove_open_after_header(params, state, weights, v_claim, mask_claim, tr)?))
 }
 
 fn prove_open_after_header(
@@ -185,7 +186,7 @@ fn prove_open_after_header(
     v_claim: Ext5,
     mask_claim: Option<BridgeMaskClaim<'_>>,
     tr: &mut Transcript,
-) -> AkitaProof {
+) -> Result<AkitaProof, ProveError> {
     let s = &params.shape;
     let kind = state.kind;
     let (m_rows, n_col) = (s.m_rows, s.n_col);
@@ -300,8 +301,7 @@ fn prove_open_after_header(
     let committed = commit_round0(crs, plan, tr, w1);
     let (jl0, ws0) = prove_round0_jl(plan, tr, &committed, |t| {
         build_round0_extra_traces(params, kind, &row_evals, &thetas, mask_claim, t)
-    })
-    .expect("honest prover within round-0 JL bound");
+    })?;
 
     let alpha0 = sample_uniform71(tr, b"akita71/alpha0").to_ntt();
     let gammas0: [[Fp; 3]; 3] = core::array::from_fn(|t| sample_deg2_71(tr, b"akita71/jl_gamma", &[t as u8]));
@@ -315,10 +315,9 @@ fn prove_open_after_header(
     };
     let padded_len = plan.rounds[0].arity * plan.rounds[0].bw;
     let (lane0, rhs0) = fold_pub.aggregated_lane(&alpha0, &gammas0, &ws0, &jl0.trace_elems, padded_len);
-    let outer_lab = prove_after_round0_jl(crs, plan, tr, committed, jl0, lane0, rhs0)
-        .expect("honest prover within OuterLab l_2 bounds");
+    let outer_lab = prove_after_round0_jl(crs, plan, tr, committed, jl0, lane0, rhs0)?;
 
-    AkitaProof {
+    Ok(AkitaProof {
         kind,
         weight,
         sumcheck_msgs,
@@ -327,5 +326,5 @@ fn prove_open_after_header(
         row_evals,
         u_v,
         outer_lab,
-    }
+    })
 }

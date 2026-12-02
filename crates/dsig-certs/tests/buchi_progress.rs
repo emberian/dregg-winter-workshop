@@ -1,5 +1,5 @@
 //! `buchi_progress`: packed-word Jurdziński progress-measure liveness (`□◇ F`),
-//! synthesizer, checker, and pinned HVZK proof tests + `#tooth` rejection tests.
+//! synthesizer, checker, and pinned HVZK proof tests + regression rejection tests.
 
 use dsig_certs::buchi_progress::*;
 use dsig_field::rng::XofRng;
@@ -26,10 +26,13 @@ fn fair_liveness_loop_accepted_and_verified() {
     let mut rng = XofRng::from_seed([77; 32]);
     let proof = c.prove(&game, &wit, &mut rng);
     c.verify(&game, &proof).expect("fair liveness proof verifies");
+    let mut invalid = game.clone();
+    invalid.start = invalid.num_vertices;
+    assert_eq!(c.verify(&invalid, &proof), Err(ZkVerifyError::Shape));
 }
 
 #[test]
-fn tooth_unavoidable_non_accepting_self_loop_rejected() {
+fn regression_unavoidable_non_accepting_self_loop_rejected() {
     let c = BuchiProgressCircuit::v16_e32_r64();
     // Unavoidable non-accepting self-loop at v0 = 0.
     let odd_loop = BuchiGame {
@@ -71,7 +74,7 @@ fn tooth_unavoidable_non_accepting_self_loop_rejected() {
 }
 
 #[test]
-fn tooth_adversarial_odd_branch_to_non_accepting_cycle_rejected() {
+fn regression_adversarial_odd_branch_to_non_accepting_cycle_rejected() {
     let c = BuchiProgressCircuit::v16_e32_r64();
     // Odd owns vertex 0 and can either go to accepting 1 or self-loop at 0!
     // Even cannot force liveness because Odd can stay at 0 forever.

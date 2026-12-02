@@ -13,25 +13,22 @@ never projects a root or digest down to a single field limb.
 ## Law #1: relations are authored in Lean
 
 A constraint system is written in Lean, proved sound in Lean, and emitted by `lake exe dsig-emit`
-as a canonical RFC 8949 §4.2 dCBOR descriptor (and, for large descriptors, an optional pre-lowered
-`.ir` cache image emitted by `Dsig.Emit.IrCache` under dedicated TurboSHAKE256 domain `0x25`).
-Rust obtains IR only from those Lean-emitted bytes, after checking either their `0x21` dCBOR pin
-(`PiopDescriptor::from_canonical_dcbor`) or both their `0x21` dCBOR pin and dedicated `0x25` image
-pin (`PiopDescriptor::from_pinned_cache`). Both paths validate the canonical source schema.
-The image loader requires byte equality with the compiled form of that source.
-The realcrypto descriptor directory contains 16 distinct canonical descriptors and two corresponding
-compiled images. The pins distinguish circuit variants such as GCM block counts and linked P-256 relations.
+as a canonical RFC 8949 §4.2 dCBOR descriptor. Rust constructs the IR from these bytes through
+`PiopDescriptor::from_canonical_dcbor`, which checks the caller's pinned digest under domain
+`0x21` and validates the descriptor schema. The pins distinguish circuit variants such as GCM
+block counts and linked P-256 relations.
 `lake exe dsig-emit --check` compares emitter outputs to the checked-in artifacts.
 For registered satisfaction fixtures, Rust recomputes Lean's expected results with its own field,
-hash, codec and interpreter. The `every_pinned_descriptor_is_registered` test lists outstanding
-coverage. Thirteen canonical descriptors lacked registered cases at `8a00040`, including
-linked P-256 circuits, disclosed-plaintext GCM variants and the Büchi progress checker.
+hash, codec and interpreter. The `every_pinned_descriptor_is_registered` test checks coverage of every canonical descriptor.
+Challenge-dependent and polynomial evaluation relations also require their protocol verifiers.
+Their pins and executable acceptance and rejection tests are listed in
+`crates/dsig-satkat/kat/protocol-tests.tsv` and run in Rust CI.
 
 There are no exemptions except the functions listed in `AUTHORING_ALLOWLIST`,
 `RECOMPILE_CHECK_ALLOWLIST` (`dsig-certs/src/linear.rs::compile_descriptor`, which deterministically
 recompiles a Lean manifest to check byte equality against the pinned `.dsig.cbor`),
 `ENGINE_TEST_FIXTURES` and `VALUE_TYPES` in `crates/dsig-piop/tests/law1_ast_gate.rs`, each with
-its reason there. The gate also skips `IR_HOME` (`dsig-piop/src/ir.rs`, `ir/cache.rs`, `ir/loader.rs`,
+its reason there. The gate also skips `IR_HOME` (`dsig-piop/src/ir.rs`, `ir/loader.rs`,
 `ir/loader/tests.rs`), where the IR types and their pinned loaders are defined. Its one other
 exemption, `FFI_TRANSMUTE_ALLOWLIST`, admits `transmute` in `dsig-vulkan/src/ffi.rs` only, to cast
 the `dlsym` result to Vulkan's `vkGetInstanceProcAddr` type; it covers no descriptor or IR rule. The gate is a lexical lint over the Rust sources, not a semantic proof. Rust
@@ -43,9 +40,11 @@ concrete inputs rather than proved: `compileClearingR1cs_sound` is parametric so
 completeness checked on concrete books, and the hedge tree automaton has global soundness
 (`compileHedgeTreeAutDescriptor_tree_sound`) with completeness checked on one concrete tree.
 
-The KAT vectors are finite samples. They detect divergence between the proved Lean model and the
-executed Rust; they do not prove the Rust interpreter equal to the Lean `Sat`. That refinement is
-an open link in the theorem chain.
+The KAT vectors sample the behavior of the Lean model and Rust interpreter. A general
+refinement theorem remains open. The hiding verifier has a concrete difference on small tables.
+Rust uses at least five blinded variables. The Lean verifier currently uses the number of
+row variables plus two. The generated VPA, evaluation-product and two-phase parity vectors include
+honest proofs that Rust accepts and Lean rejects for their shape.
 
 ## L2: what is mechanized and what is computed
 

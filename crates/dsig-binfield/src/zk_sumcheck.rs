@@ -28,7 +28,7 @@
 //!
 //! The `e_k` are bound only by the caller's opening of the mask commitment: [`verify`] alone is
 //! not sound, since a prover that chooses `e_k` (or the mask) after the rounds can reach any final
-//! value (`tooth_adaptive_cheater_is_caught_only_by_the_mask_opening`). The caller must absorb the mask commitment into the transcript before calling [`prove`]
+//! value (`regression_adaptive_cheater_is_caught_only_by_the_mask_opening`). The caller must absorb the mask commitment into the transcript before calling [`prove`]
 //! / [`verify`] (so before `rho` is drawn) and discharge the returned [`MaskQueries`] as linear
 //! queries on it. `G` needs no opening: a wrong `G` only makes the checked claim `H + rho G` false.
 //!
@@ -187,8 +187,14 @@ pub struct ZkSumcheckProof {
 }
 
 impl ZkSumcheckProof {
-    pub fn byte_len(&self) -> usize {
+    /// Bytes of field elements when an enclosing protocol supplies the round shape.
+    pub fn scalar_bytes(&self) -> usize {
         crate::BIN_EXT_BYTES * (1 + self.rounds.iter().map(Vec::len).sum::<usize>() + self.mask_evals.len())
+    }
+
+    /// Size of the self-delimiting standalone encoding.
+    pub fn byte_len(&self) -> usize {
+        self.scalar_bytes() + 4 + 8 * (2 + self.rounds.len())
     }
 }
 
@@ -452,7 +458,7 @@ mod tests {
     /// the last mask value so that the reduced claim is the true `f(r)`. [`verify`] accepts and
     /// returns the true `f(r)`. Only the opening of the committed mask rejects.
     #[test]
-    fn tooth_adaptive_cheater_is_caught_only_by_the_mask_opening() {
+    fn regression_adaptive_cheater_is_caught_only_by_the_mask_opening() {
         use crate::{zk_masks, zk_pcs};
         let mut rng = XofRng::from_seed([9; 32]);
         let n = 6;
@@ -577,12 +583,12 @@ mod tests {
         Char2Mask { polys }
     }
 
-    /// #tooth: Libra's additive mask `sum_k g_k(x_k)` in characteristic 2 leaves the first round's
+    /// regression: Libra's additive mask `sum_k g_k(x_k)` in characteristic 2 leaves the first round's
     /// polynomial equal to the witness's (its contribution `2^(n-1) g_0(X) + const` is a constant
     /// times a power of two that vanishes), so two witnesses with the same claim and final value
     /// are told apart by the first message for every mask; the product mask hides it.
     #[test]
-    fn tooth_additive_mask_leaks_in_characteristic_two() {
+    fn regression_additive_mask_leaks_in_characteristic_two() {
         let mut rng = XofRng::from_seed([4; 32]);
         let n = 4;
         let degrees = vec![3; n];

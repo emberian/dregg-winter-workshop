@@ -26,6 +26,8 @@ macro_rules! fixture {
     };
 }
 
+const SHARED_CBOR: &[u8] = include_bytes!("../../dsig-piop/descriptors/shared_pull_range.dsig.cbor");
+fixture!(shared, SHARED_CBOR, "f4376c5177975ea0c37472bb85728fd03cd6a63fb425903dbe88bc226302308b");
 fixture!(dfa, DFA_CBOR, DFA_PIN);
 fixture!(umem, UMEM_CBOR, UMEM_PIN);
 fixture!(kbox, KRIPKE_BOX_CBOR, KRIPKE_BOX_PIN);
@@ -39,6 +41,7 @@ pub fn entries() -> Vec<Entry> {
         name,
         path: match name {
             "dfa_routing" => "crates/dsig-piop/descriptors/dfa_routing.dsig.cbor",
+            "shared_pull_range" => "crates/dsig-piop/descriptors/shared_pull_range.dsig.cbor",
             "umem_rw" => "crates/dsig-piop/descriptors/umem_rw.dsig.cbor",
             "kripke_box" => "crates/dsig-piop/descriptors/kripke_box.dsig.cbor",
             "kripke_mu" => "crates/dsig-piop/descriptors/kripke_mu.dsig.cbor",
@@ -54,6 +57,7 @@ pub fn entries() -> Vec<Entry> {
     };
     vec![
         e("dfa_routing", DFA_CBOR, dfa as fn() -> _, dfa_cases as fn() -> _),
+        e("shared_pull_range", SHARED_CBOR, shared, shared_cases),
         e("umem_rw", UMEM_CBOR, umem, umem_cases),
         e("kripke_box", KRIPKE_BOX_CBOR, kbox, kbox_cases),
         e("kripke_mu", KRIPKE_MU_CBOR, kmu, kmu_cases),
@@ -435,6 +439,20 @@ fn keccak_cases() -> Vec<Case> {
             let b = c.get("tout", "bit", 3);
             c.set("tout", "bit", 3, Fp::new(1) - b);
         }),
+        Case::honest(honest),
+    ]
+}
+
+fn shared_cases() -> Vec<Case> {
+    let mut w = Witness::new(shared());
+    set(&mut w, "a", "x", &[1, 5, 7, 9]);
+    set(&mut w, "a", "s", &[1, 1, 1, 0]);
+    set(&mut w, "b", "y", &[0, 5, 3, 7]);
+    set(&mut w, "rng", "m", &[1, 1, 0, 1, 0, 2, 0, 2]);
+    let honest = Cols::from_witness(&w);
+    vec![
+        mutate(&honest, "out_of_range", Breaks::Constraint("logup:range_3"), |c| c.set("b", "y", 0, Fp::new(8))),
+        mutate(&honest, "wrong_count", Breaks::Constraint("logup:range_3"), |c| c.set("rng", "m", 0, Fp::new(2))),
         Case::honest(honest),
     ]
 }

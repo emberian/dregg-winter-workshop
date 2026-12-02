@@ -1,4 +1,4 @@
-//! End-to-end witness synthesis, certificate verification, and `#tooth` falsifier tests for:
+//! End-to-end witness synthesis, certificate verification, and regression tests for:
 //! 1. `bisim`: `BisimUpTo` spanning-cut compression, simulation/inclusion greatest fixpoints,
 //!    Büchi live-lasso / ranked safety-absence dichotomy, and Alternating Finite Automata run-DAGs,
 //! 2. `dpo_inet`: Monic hypergraph DPO rewriting, two-modulus canonical register relay, and
@@ -42,7 +42,7 @@ use dsig_field::{Ext5, Fp};
 // ============================================================================
 
 #[test]
-fn bisim_spanning_cuts_compress_unrolled_dfa_and_tooth_escalating_wallet() {
+fn bisim_spanning_cuts_compress_unrolled_dfa_and_regression_escalating_wallet() {
     // Minimal 2-state parity-of-ones DFA vs an unrolled 6-state parity-mod-6 DFA:
     // Equivalence classes have size 1 + 3 = 4 each, so quadratic closure would need 2 * 3 = 6
     // cross pairs (12 directed), whereas spanning-star + transitivity cuts uses only 6 generators
@@ -67,11 +67,11 @@ fn bisim_spanning_cuts_compress_unrolled_dfa_and_tooth_escalating_wallet() {
     assert!(!cert.cuts.is_empty(), "non-hub transitions must exercise transitivity cuts");
     assert!(check_bisim_cert(&new_dfa, &old_dfa, &cert));
 
-    // `#tooth`: Dropping the transitivity cuts breaks `check_bisim_cert`!
+    // regression: Dropping the transitivity cuts breaks `check_bisim_cert`!
     let cert_no_cuts = BisimCert { generators: cert.generators.clone(), cuts: Vec::new() };
     assert!(!check_bisim_cert(&new_dfa, &old_dfa, &cert_no_cuts));
 
-    // `#tooth` (`tooth_escalating_upgrade_rejected` from `BisimUpTo.lean`):
+    // regression (escalating upgrade rejected from `BisimUpTo.lean`):
     // `wallet(true)` enables spend (`true`) after login (`false`), which `wallet(false)` forbids!
     let wallet = |allow_spend: bool| {
         let mut views = BTreeMap::new();
@@ -91,7 +91,7 @@ fn bisim_spanning_cuts_compress_unrolled_dfa_and_tooth_escalating_wallet() {
     let err = synthesize_bisim_cert(&wallet(true), &wallet(false)).unwrap_err();
     assert_eq!(err.word, vec![false, true], "minimal distinguishing trace is [login, spend]");
 
-    // `#tooth` (`tooth_new_final_rejected`): simulation ignores `is_final`, language inclusion checks it!
+    // regression (new final rejected): simulation ignores `is_final`, language inclusion checks it!
     let m_final = |f: bool| {
         let mut views = BTreeMap::new();
         views.insert(0usize, dsig_certs::bisim::View::<u8, usize> { is_final: f, edges: Vec::new() });
@@ -127,7 +127,7 @@ fn buchi_lasso_vs_rank_absence_dichotomy_and_afa_universal_tooth() {
         .expect_err("no cycle visits state 1 infinitely often");
     assert!(check_buchi_rank_absence_cert(&['a'], &empty_aut, &absence));
 
-    // `#tooth`: On a 1-state accepting self-loop, rank `0` fails strict descent `<`!
+    // regression: On a 1-state accepting self-loop, rank `0` fails strict descent `<`!
     let self_loop = BuchiAut {
         num_states: 1,
         init: vec![true],
@@ -140,7 +140,7 @@ fn buchi_lasso_vs_rank_absence_dichotomy_and_afa_universal_tooth() {
         &dsig_certs::bisim::BuchiRankAbsenceCert { reach: vec![true], rank: vec![0] }
     ));
 
-    // Alternating Finite Automaton universal `.Conj` test + `#tooth`:
+    // Alternating Finite Automaton universal `.Conj` test + regression:
     let make_conj_afa = |s2_accepts: bool| {
         let mut trans = BTreeMap::new();
         trans.insert(
@@ -163,7 +163,7 @@ fn buchi_lasso_vs_rank_absence_dichotomy_and_afa_universal_tooth() {
 
     let afa_bad = make_conj_afa(false);
     assert!(synthesize_afa_game_cert(&afa_bad, &[0u8]).is_none());
-    // `#tooth`: Forging layer 1 by dropping state 2 (`[false, true, false]`) or keeping state 2 (`[false, true, true]`) both fail!
+    // regression: Forging layer 1 by dropping state 2 (`[false, true, false]`) or keeping state 2 (`[false, true, true]`) both fail!
     assert!(!check_afa_game_cert(
         &afa_bad,
         &[0u8],
@@ -204,7 +204,7 @@ fn dpo_synthesis_and_dangling_and_freshness_teeth() {
     let (h, frame, sigma) = synthesize_dpo_step(&rule, &g).expect("monic DPO step must synthesize");
     assert!(check_dpo_step(&rule, &g, &h, &frame, &sigma));
 
-    // `#tooth` 1 (`tooth_dangling_vertex_corrupts_context`):
+    // regression 1 (dangling vertex corrupts context):
     // Deleting vertex `30` when an external context edge `9(10, 30)` is incident to `30` is rejected!
     let g_dangling = DpoGraph {
         vertices: vec![10, 20, 30],
@@ -215,7 +215,7 @@ fn dpo_synthesis_and_dangling_and_freshness_teeth() {
     };
     assert!(synthesize_dpo_step(&rule, &g_dangling).is_none());
 
-    // `#tooth` 2 (`tooth_nonfresh_rhs_merges_distinct_nodes`):
+    // regression 2 (nonfresh rhs merges distinct nodes):
     // Mapping pasted vertex `7` onto an existing vertex `7` of `frame` fails `freshOK`!
     let fresh_rule = DpoRule {
         keep: DpoGraph::empty(),
@@ -260,7 +260,7 @@ fn two_modulus_relay_synthesis_and_noncanonical_write_alias_tooth() {
         assert_eq!(reg_val(base, &banks[prog.len()], r), final_st[r]);
     }
 
-    // `#tooth` (`tooth_noncanonical_write_alias` from `DpoAndCanonRelay.lean`):
+    // regression (noncanonical write alias from `DpoAndCanonRelay.lean`):
     // Writing `z = [7]` (`< 256`) for `2 mod 5` satisfies `7 % 5 == 2 % 5` and limb range `< 256`,
     // yet `regVal = 7 != 2 = interpret` — rejected by the canonical `< modulus` check!
     let bad_instr = RelayInstr { left: 0, right: 0, dst: 0, op: RelayOp::Const(2) };
@@ -302,7 +302,7 @@ fn lafont_inet_pc_free_reduction_and_non_active_pair_tooth() {
     steps.reverse();
     assert!(check_flat_inet_reduction(&sig, &rules, &init_bag, &final_bag, &steps));
 
-    // `#tooth` (`InteractionNet.lean` `ε >< ε` non-active pair): two erasers on distinct principal wires `1` and `2`
+    // regression (`InteractionNet.lean` `ε >< ε` non-active pair): two erasers on distinct principal wires `1` and `2`
     // cannot annihilate!
     let non_active_init = vec![
         FlatCell { sym: 2, pwire: 1, aux0: 0, aux1: 0, arity: 0 },
@@ -356,7 +356,7 @@ fn tu_simplex_zero_gap_vs_odd_cycle_integrality_gap_tooth() {
     let (uni_u, sgn) = synthesize_unimodular_basis_inv(&uni_b).expect("det = 1");
     assert!(check_unimodular_basis_inv(3, &uni_b, &uni_u, sgn));
 
-    // `#tooth` (`tooth_odd_cycle_non_tu_integrality_gap` from `TuAndSos.lean`):
+    // regression (odd cycle non tu integrality gap from `TuAndSos.lean`):
     // Non-TU 3-cycle `K_3`: `det = 2`, fails `check_network_tu`, fails `synthesize_bipartite_coloring`,
     // fails `synthesize_unimodular_basis_inv`, fails Ghouila-Houri on all 8 signings, and has a
     // fractional LP optimum `(1/2, 1/2, 1/2)` of value `3/2 > 1` so `synthesize_tu_zero_gap` returns `None`!
@@ -430,7 +430,7 @@ fn rational_sos_gram_ldlt_synthesis_psatz_and_planted_root_tooth() {
     };
     assert!(check_psatz_unsat(&[g1, g2], &psatz));
 
-    // 4. `#tooth` 1: Indefinite quadratic `x^2 - 3xy + y^2` (`P(1, 1) = -1 < 0`) is rejected by `synthesize_quadratic_sos_cert`,
+    // 4. regression 1: Indefinite quadratic `x^2 - 3xy + y^2` (`P(1, 1) = -1 < 0`) is rejected by `synthesize_quadratic_sos_cert`,
     //    and negative weight `w = -1` on `-x^2` is rejected by `check_exact_sos_cert`!
     let p_indef = x
         .mul_poly(&x)
@@ -442,7 +442,7 @@ fn rational_sos_gram_ldlt_synthesis_psatz_and_planted_root_tooth() {
     let p_neg = x.mul_poly(&x).neg_poly();
     assert!(!check_exact_sos_cert(&p_neg, &SosCert { denom: 1, terms: vec![(-1, x.clone())] }));
 
-    // 5. `#tooth` 2 (`tooth_planted_evaluation_root_accepts_false_sos` from `TuAndSos.lean`):
+    // 5. regression 2 (planted evaluation root accepts false sos from `TuAndSos.lean`):
     //    For `P(x) = x - 3` (`P(0) = -3 < 0`), an UNBOUND point check at the planted root `r = 3`
     //    accepts `emptyCert = ⟨1, []⟩`, whereas Fiat–Shamir `prove_sos_at_point` / `verify_sos_at_point`
     //    squeezes a random challenge and rejects BOTH honest proving and planted-challenge forgery!
@@ -533,7 +533,7 @@ fn rmfe_ext5_and_bin_ext_homomorphism_packed_nfa_and_overpack_teeth() {
     assert!(check_packed3_nfa_paths_ext5(&a0, &a1, &a2, &w0, &w1, &w2, &p0, &p1, &p2));
     assert!(check_packed3_nfa_paths_bin_ext(&a0, &a1, &a2, &w0, &w1, &w2, &p0, &p1, &p2));
 
-    // `#tooth` 1: Corrupting ONLY lane 2 (`w2_bad = [0, 0, 0, 1]` lacks `10`) causes both packed
+    // regression 1: Corrupting ONLY lane 2 (`w2_bad = [0, 0, 0, 1]` lacks `10`) causes both packed
     // verifiers (`Ext5` and `BinExt320`) to reject!
     let mut bad_p2 = p2.clone();
     bad_p2[2] = 2; // forged jump `0 --0--> 2`
@@ -550,7 +550,7 @@ fn rmfe_ext5_and_bin_ext_homomorphism_packed_nfa_and_overpack_teeth() {
         &bad_p2
     ));
 
-    // `#tooth` 2 (`tooth_overpacked_4lane_wraps_mod_quintic` from `RmfePacking.lean`):
+    // regression 2 (overpacked 4lane wraps mod quintic from `RmfePacking.lean`):
     // Overpacking a 4th lane via cubic limb `X^3` (`deg 3`, so `X^3 * X^3 = X^6 == X^2 + 5X` in `Ext5`)
     // corrupts evaluation at `t = 1` (`6 != 1`)!
     let x3 = Ext5([Fp::ZERO, Fp::ZERO, Fp::ZERO, Fp::ONE, Fp::ZERO]);
@@ -559,7 +559,7 @@ fn rmfe_ext5_and_bin_ext_homomorphism_packed_nfa_and_overpack_teeth() {
     assert_eq!(eval_deg4_fp(Fp::ZERO, Fp::ZERO, Fp::ZERO, Fp::ONE, Fp::ZERO, Fp::ONE), Fp::ONE);
     assert_eq!(eval_deg4_fp(s0, s1, s2, s3, s4, Fp::ONE), Fp::new(6));
 
-    // `#tooth` 3 (`tooth_scalar_trace_projection_cancels_lane_errors` from `RmfePacking.lean`):
+    // regression 3 (scalar trace projection cancels lane errors from `RmfePacking.lean`):
     // Unweighed sum `l0 + l1 + l2` cancels `(1, -1, 0)`, whereas full `psi_ext5` catches `!= ZERO`!
     let cancel_u = TripleFp { l0: Fp::ONE, l1: -Fp::ONE, l2: Fp::ZERO };
     let projected = psi_ext5(phi_ext5(cancel_u) * phi_ext5(TripleFp::ONE));

@@ -461,6 +461,13 @@ fn t06_amount_over_cap_refused_and_rejected() {
         }
     }
     let d = desc();
+    let mut oversized = r.hops.clone();
+    for seg in &mut oversized[0].segments {
+        if let Segment::Private { len, .. } = seg {
+            *len = usize::MAX;
+        }
+    }
+    assert!(matches!(Statement::of(&oversized, &r.call_id, &DeltaRows::of(&d.json)), Err(ReceiptError::Shape { .. })));
     let st = Statement::of(&r.hops, &r.call_id, &DeltaRows::of(&d.json)).unwrap();
     let mut secrets: Vec<&[u8]> = vec![&witness.cred1.bytes, &witness.cred3.bytes];
     let mut salts: Vec<WordSalt> = vec![witness.cred1.salt, witness.cred3.salt];

@@ -412,7 +412,7 @@ impl ZkGrandProductProof {
 /// The leaf claim of the zero-knowledge GKR: `V'_d(point) = value`, i.e.
 /// `V_d~(point) + kappa R_d(point_0, point_1) = value`. The caller's leaf reduction proves it with
 /// the summand `eq(point, x) [leaf(x) + kappa R_d(x_0, x_1)]` and opens `R_d` at its final point,
-/// whose coordinate `x*_1` must differ from `point_1` (`BitzZkGkr.tooth_equal_coordinates_leak`:
+/// whose coordinate `x*_1` must differ from `point_1` (equal coordinates leak:
 /// opening `R_d` at `(point_0, point_1)` reveals `V_d~(point)`).
 #[must_use = "leaf claim must be discharged against the committed leaf table and R_d mask"]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -849,12 +849,12 @@ mod tests {
         (a, b)
     }
 
-    /// #tooth: the last layer's children of the plain GKR are `V_d~(0, y*)`, `V_d~(1, y*)`, so the
+    /// Regression: the last layer's children of the plain GKR are `V_d~(0, y*)`, `V_d~(1, y*)`, so the
     /// test "children equal those of candidate leaves `L1`" accepts every transcript of `L1` and
     /// none of `L2` (same products). The zero-knowledge children are masked by `R_d` and the same
     /// test accepts neither.
     #[test]
-    fn tooth_plain_children_identify_the_witness() {
+    fn regression_plain_children_identify_the_witness() {
         let (bv, pv) = (2, 3);
         let (l1, l2) = twin_leaves(bv, pv);
         let even = |l: &[BinExt]| -> Vec<BinExt> { l.iter().step_by(2).copied().collect() };
@@ -881,7 +881,7 @@ mod tests {
     /// Sanity check, not a tooth: low-bit bucket statistics of four kinds of revealed values
     /// (children, previous-layer mask values, round evaluations, mask openings) agree for two
     /// witnesses with the same products. The plain GKR would pass this too; the separating test
-    /// is `tooth_plain_children_identify_the_witness`.
+    /// is `regression_plain_children_identify_the_witness`.
     #[test]
     fn zk_transcripts_of_twin_witnesses_agree_in_distribution() {
         let (bv, pv) = (2, 3);

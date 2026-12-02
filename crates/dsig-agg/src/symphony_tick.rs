@@ -36,13 +36,12 @@
 //! Discharges `dsig_piop::verify`'s [`KeccakObligation`]s through `Keccak-GKR` and ring-switch
 //! HVZK openings against single-column `Fp61` WHIR commitments.
 
-use dsig_binfield::poly::{eq_table, fold, mle_eval_bits};
+use dsig_binfield::poly::mle_eval_bits;
 use dsig_binfield::zk_masks::{MaskBank, MaskLayout, sumcheck_queries};
-use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
+use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, ZkSumcheckProof};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTarget, BinTranscript, GF2_64};
-use dsig_field::Field;
 use dsig_field::ext5::EXT_BYTES;
-use dsig_field::keccak::{Digest, RATE, State, hash_leaf};
+use dsig_field::keccak::{Digest, State, hash_leaf};
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, par};
 use dsig_keccak_gkr::zk::{
@@ -63,7 +62,7 @@ use dsig_whir::Commitment as WhirCommitment;
 use crate::quasi::{self, QuasiAttestation, QuasiCommittee, QuasiError};
 use crate::sphincs::{self, Message, PublicKey, Signature, VERIFY_PERMUTATIONS};
 use crate::wiring::xmss_calls::{self, XmssHint};
-use crate::wiring::{self, Call, DIGEST_BYTES, Seg, WiringError, WiringProof, total_permutations};
+use crate::wiring::{self, Call, Seg, WiringError, WiringProof, total_permutations};
 use crate::xmss::{self, XMSS_VERIFY_PERMUTATIONS, XmssPublicKey, XmssSignature};
 
 // ------------------------------------------------------------------------------------------------
@@ -72,7 +71,7 @@ use crate::xmss::{self, XMSS_VERIFY_PERMUTATIONS, XmssPublicKey, XmssSignature};
 
 const TICK_PROTOCOL: &[u8] = b"dsig-agg/symphony-tick/v1";
 const WIRED_PROTOCOL: &[u8] = b"dsig-agg/symphony-wired-tick/v2";
-const ZK_WIRED_PROTOCOL: &[u8] = b"dsig-agg/symphony-zk-wired-tick/v1";
+const ZK_WIRED_PROTOCOL: &[u8] = b"dsig-agg/symphony-zk-wired-tick/v2";
 
 /// One envelope folded into a tick: the public half of a batch of verifications or a QUASI
 /// committee attestation.
@@ -698,7 +697,7 @@ pub fn verify_wired_tick(stmt: &TickStatement, proof: &WiredTickProof) -> Result
 // Hiding Libra-masked wired ticks (`dsig_keccak_gkr::zk` + Libra-masked wiring sumcheck)
 // ------------------------------------------------------------------------------------------------
 
-const STATE_BYTES: usize = 200;
+
 
 /// Libra-masked wiring sumcheck proof over the `Input || Output` data half.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -731,340 +730,8 @@ impl ZkWiredTickProof {
     }
 }
 
-#[derive(Clone, Copy)]
-enum ByteSpec {
-    Const(u8),
-    Copy { src_perm: usize, src_byte: u8 },
-    Free,
-}
-
-/// Compiled byte-level anchor plan for `calls` over `instances` permutations.
-struct WiringPlan {
-    /// Input byte anchors per permutation `0..perms`: `(perm, byte, const_val, chain_prev, copy_src)`.
-    in_anchors: Vec<(usize, u8, u8, bool, Option<(usize, u8)>)>,
-    /// Output expected digest bytes: `(perm, byte, expected_val)`.
-    out_anchors: Vec<(usize, u8, u8)>,
-}
-
-impl WiringPlan {
-    fn build(calls: &[Call], instances: usize) -> Result<Self, TickError> {
-        let mut call_end_perm = Vec::with_capacity(calls.len());
-        let mut in_anchors = Vec::new();
-        let mut out_anchors = Vec::new();
-        let mut next_perm = 0usize;
-
-        for (ci, call) in calls.iter().enumerate() {
-            let mut msg = Vec::with_capacity(call.len() + RATE);
-            for seg in &call.data {
-                match seg {
-                    Seg::Const(b) => msg.extend(b.iter().copied().map(ByteSpec::Const)),
-                    Seg::Digest(src_call) => {
-                        if *src_call >= ci {
-                            return Err(WiringError::ForwardDigest { call: ci }.into());
-                        }
-                        let src_perm = call_end_perm[*src_call];
-                        for sb in 0..DIGEST_BYTES as u8 {
-                            msg.push(ByteSpec::Copy { src_perm, src_byte: sb });
-                        }
-                    }
-                    Seg::Free(n) => msg.extend(core::iter::repeat_n(ByteSpec::Free, *n)),
-                }
-            }
-            let msg_len = msg.len();
-            let num_blocks = msg_len / RATE + 1;
-            let padded_len = num_blocks * RATE;
-            if next_perm + num_blocks > instances {
-                return Err(WiringError::TooManyPermutations { needed: next_perm + num_blocks, instances }.into());
-            }
-            msg.resize(padded_len, ByteSpec::Const(0));
-            msg[msg_len] = ByteSpec::Const(if msg_len == padded_len - 1 { 0x81 } else { 0x01 });
-            if msg_len < padded_len - 1 {
-                msg[padded_len - 1] = ByteSpec::Const(0x80);
-            }
-
-            for blk in 0..num_blocks {
-                let perm = next_perm + blk;
-                let chain = blk > 0;
-                for c in 0..RATE {
-                    match msg[blk * RATE + c] {
-                        ByteSpec::Const(val) => in_anchors.push((perm, c as u8, val, chain, None)),
-                        ByteSpec::Copy { src_perm, src_byte } => {
-                            in_anchors.push((perm, c as u8, 0, chain, Some((src_perm, src_byte))));
-                        }
-                        ByteSpec::Free => {}
-                    }
-                }
-                for c in RATE..STATE_BYTES {
-                    in_anchors.push((perm, c as u8, 0, chain, None));
-                }
-            }
-            let last_perm = next_perm + num_blocks - 1;
-            call_end_perm.push(last_perm);
-            if let Some(exp) = &call.expect {
-                for (c, &val) in exp.iter().enumerate() {
-                    out_anchors.push((last_perm, c as u8, val));
-                }
-            }
-            next_perm += num_blocks;
-        }
-        Ok(Self { in_anchors, out_anchors })
-    }
-
-    /// Evaluate the constant target `sum_x eq(s, x) c_x` and optionally materialize the dense weight
-    /// vector `W` (`2^raw_data_vars` entries) for the prover.
-    fn build_weights(&self, instances: usize, s: &[BinExt], dense: bool) -> (BinExt, Vec<BinExt>) {
-        let (s_row, s_hi) = s.split_at(ROW_VARS);
-        let eq_row = eq_table(s_row);
-        let eq_hi = eq_table(s_hi);
-        let mut nib_lut = [[BinExt::ZERO; 16]; 2 * STATE_BYTES];
-        for c in 0..STATE_BYTES {
-            for nib in 0..16usize {
-                let (mut lo, mut hi) = (BinExt::ZERO, BinExt::ZERO);
-                for b in 0..4 {
-                    if (nib >> b) & 1 == 1 {
-                        lo ^= eq_row[8 * c + b];
-                        hi ^= eq_row[8 * c + 4 + b];
-                    }
-                }
-                nib_lut[2 * c][nib] = lo;
-                nib_lut[2 * c + 1][nib] = hi;
-            }
-        }
-        let mut const_sum = BinExt::ZERO;
-        let mut w = if dense { vec![BinExt::ZERO; 2 * instances * (1 << ROW_VARS)] } else { Vec::new() };
-
-        for &(perm, byte, val, chain, copy) in &self.in_anchors {
-            let eh = eq_hi[perm];
-            let c = byte as usize;
-            if val != 0 {
-                let cv = nib_lut[2 * c][(val & 15) as usize] ^ nib_lut[2 * c + 1][(val >> 4) as usize];
-                const_sum ^= eh * cv;
-            }
-            if dense {
-                let base_in = perm * (1 << ROW_VARS) + 8 * c;
-                let base_prev = if chain { (instances + perm - 1) * (1 << ROW_VARS) + 8 * c } else { 0 };
-                let base_copy = copy.map(|(sp, sb)| (instances + sp) * (1 << ROW_VARS) + 8 * sb as usize);
-                for b in 0..8 {
-                    let wt = eh * eq_row[8 * c + b];
-                    w[base_in + b] ^= wt;
-                    if chain {
-                        w[base_prev + b] ^= wt;
-                    }
-                    if let Some(bc) = base_copy {
-                        w[bc + b] ^= wt;
-                    }
-                }
-            }
-        }
-        for &(perm, byte, val) in &self.out_anchors {
-            let eh = eq_hi[instances + perm];
-            let c = byte as usize;
-            if val != 0 {
-                let cv = nib_lut[2 * c][(val & 15) as usize] ^ nib_lut[2 * c + 1][(val >> 4) as usize];
-                const_sum ^= eh * cv;
-            }
-            if dense {
-                let base_out = (instances + perm) * (1 << ROW_VARS) + 8 * c;
-                for b in 0..8 {
-                    w[base_out + b] ^= eh * eq_row[8 * c + b];
-                }
-            }
-        }
-        (const_sum, w)
-    }
-
-    /// Evaluate `W~(r_wire)` in `O(active_perms)` verifier work without allocating `2^raw_data_vars`.
-    fn eval_weight(&self, instances: usize, s: &[BinExt], r_wire: &[BinExt]) -> BinExt {
-        let (s_row, s_hi) = s.split_at(ROW_VARS);
-        let (r_row, r_hi) = r_wire.split_at(ROW_VARS);
-        let eq_row = eq_table(s_row);
-        let eq_hi = eq_table(s_hi);
-        let er_row = eq_table(r_row);
-        let er_hi = eq_table(r_hi);
-
-        let dot_self: [BinExt; STATE_BYTES] = core::array::from_fn(|c| {
-            (0..8).fold(BinExt::ZERO, |acc, b| acc ^ (eq_row[8 * c + b] * er_row[8 * c + b]))
-        });
-        let dot_copy: [[BinExt; DIGEST_BYTES]; STATE_BYTES] = core::array::from_fn(|c| {
-            core::array::from_fn(|sb| {
-                (0..8).fold(BinExt::ZERO, |acc, b| acc ^ (eq_row[8 * c + b] * er_row[8 * sb + b]))
-            })
-        });
-
-        let mut acc = BinExt::ZERO;
-        for &(perm, byte, _, chain, copy) in &self.in_anchors {
-            let eh = eq_hi[perm];
-            let c = byte as usize;
-            let hi_r = if chain { er_hi[perm] ^ er_hi[instances + perm - 1] } else { er_hi[perm] };
-            acc ^= eh * hi_r * dot_self[c];
-            if let Some((sp, sb)) = copy {
-                acc ^= eh * er_hi[instances + sp] * dot_copy[c][sb as usize];
-            }
-        }
-        for &(perm, byte, _) in &self.out_anchors {
-            let c = byte as usize;
-            acc ^= eq_hi[instances + perm] * er_hi[instances + perm] * dot_self[c];
-        }
-        acc
-    }
-}
-
 fn zk_wiring_degrees(raw_data_vars: usize) -> Vec<usize> {
     (0..raw_data_vars).map(|k| if k + 1 == raw_data_vars { 3 } else { 2 }).collect()
-}
-
-fn bind_zk_wiring_calls(t: &mut BinTranscript, calls: &[Call], instances: usize) -> Vec<BinExt> {
-    let raw_data_vars = ROW_VARS + instances.trailing_zeros() as usize + 1;
-    let mut enc = Vec::new();
-    enc.extend_from_slice(&(instances as u64).to_le_bytes());
-    enc.extend_from_slice(&(calls.len() as u64).to_le_bytes());
-    for call in calls {
-        enc.extend_from_slice(&(call.data.len() as u64).to_le_bytes());
-        for s in &call.data {
-            match s {
-                Seg::Const(b) => {
-                    enc.push(0);
-                    enc.extend_from_slice(&(b.len() as u64).to_le_bytes());
-                    enc.extend_from_slice(b);
-                }
-                Seg::Digest(c) => {
-                    enc.push(1);
-                    enc.extend_from_slice(&(*c as u64).to_le_bytes());
-                }
-                Seg::Free(n) => {
-                    enc.push(2);
-                    enc.extend_from_slice(&(*n as u64).to_le_bytes());
-                }
-            }
-        }
-        match &call.expect {
-            Some(d) => {
-                enc.push(1);
-                enc.extend_from_slice(d);
-            }
-            None => enc.push(0),
-        }
-    }
-    t.absorb(b"symphony-zk/wiring-calls", &enc);
-    t.challenge_exts(raw_data_vars)
-}
-
-enum WireM<'a> {
-    Bits(&'a [u64]),
-    Folded(Vec<BinExt>),
-}
-
-struct ZkWiringOracle<'a> {
-    raw_data_vars: usize,
-    round: usize,
-    m: WireM<'a>,
-    w: Vec<BinExt>,
-    lde_mask: [BinExt; 2],
-    bound_u0: BinExt,
-    table_eval_masked: BinExt,
-}
-
-impl RoundOracle for ZkWiringOracle<'_> {
-    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
-        if self.round + 1 < self.raw_data_vars {
-            debug_assert_eq!(degree, 2);
-            let x2 = BinExt::domain_node(2);
-            let one_plus_x2 = BinExt::ONE ^ x2;
-            let half = self.w.len() / 2;
-            let (e0, e1, e2) = match &self.m {
-                WireM::Bits(words) => par::fold_range(
-                    half,
-                    1 << 12,
-                    || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
-                    |(mut a0, mut a1, mut a2), j| {
-                        let b0 = (words[j / 32] >> (2 * (j % 32))) & 1 == 1;
-                        let b1 = (words[j / 32] >> (2 * (j % 32) + 1)) & 1 == 1;
-                        let (w0, w1) = (self.w[2 * j], self.w[2 * j + 1]);
-                        if b0 {
-                            a0 ^= w0;
-                        }
-                        if b1 {
-                            a1 ^= w1;
-                        }
-                        let m2 = match (b0, b1) {
-                            (false, false) => BinExt::ZERO,
-                            (true, false) => one_plus_x2,
-                            (false, true) => x2,
-                            (true, true) => BinExt::ONE,
-                        };
-                        if m2 != BinExt::ZERO {
-                            a2 ^= m2 * (w0 ^ (x2 * (w1 ^ w0)));
-                        }
-                        (a0, a1, a2)
-                    },
-                    |p, q| (p.0 ^ q.0, p.1 ^ q.1, p.2 ^ q.2),
-                ),
-                WireM::Folded(m) => par::fold_range(
-                    half,
-                    1 << 12,
-                    || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
-                    |(mut a0, mut a1, mut a2), j| {
-                        let (m0, m1, w0, w1) = (m[2 * j], m[2 * j + 1], self.w[2 * j], self.w[2 * j + 1]);
-                        a0 ^= m0 * w0;
-                        a1 ^= m1 * w1;
-                        a2 ^= (m0 ^ (x2 * (m1 ^ m0))) * (w0 ^ (x2 * (w1 ^ w0)));
-                        (a0, a1, a2)
-                    },
-                    |p, q| (p.0 ^ q.0, p.1 ^ q.1, p.2 ^ q.2),
-                ),
-            };
-            vec![e0, e1, e2]
-        } else {
-            debug_assert_eq!(degree, 3);
-            let WireM::Folded(m) = &self.m else { unreachable!() };
-            let r_val = self.lde_mask[0] ^ (self.bound_u0 * self.lde_mask[1]);
-            let (dm, dw) = (m[0] ^ m[1], self.w[0] ^ self.w[1]);
-            (0..=3)
-                .map(|idx| {
-                    let x = BinExt::domain_node(idx as u64);
-                    let van = x * (x ^ BinExt::ONE);
-                    let mx = (m[0] ^ (x * dm)) ^ (van * r_val);
-                    let wx = self.w[0] ^ (x * dw);
-                    mx * wx
-                })
-                .collect()
-        }
-    }
-
-    fn bind(&mut self, r: BinExt) {
-        if self.round == 0 {
-            self.bound_u0 = r;
-        }
-        if self.round + 1 < self.raw_data_vars {
-            let half = self.w.len() / 2;
-            match &mut self.m {
-                WireM::Bits(words) => {
-                    let one_plus_r = BinExt::ONE ^ r;
-                    let next = par::map_range(half, 1 << 12, |j| {
-                        let b0 = (words[j / 32] >> (2 * (j % 32))) & 1 == 1;
-                        let b1 = (words[j / 32] >> (2 * (j % 32) + 1)) & 1 == 1;
-                        match (b0, b1) {
-                            (false, false) => BinExt::ZERO,
-                            (true, false) => one_plus_r,
-                            (false, true) => r,
-                            (true, true) => BinExt::ONE,
-                        }
-                    });
-                    self.m = WireM::Folded(next);
-                }
-                WireM::Folded(m) => {
-                    *m = fold(m, r);
-                }
-            }
-            self.w = fold(&self.w, r);
-        } else {
-            let WireM::Folded(m) = &self.m else { unreachable!() };
-            let van = r * (r ^ BinExt::ONE);
-            let r_val = self.lde_mask[0] ^ (self.bound_u0 * self.lde_mask[1]);
-            self.table_eval_masked = (m[0] ^ (r * (m[0] ^ m[1]))) ^ (van * r_val);
-        }
-        self.round += 1;
-    }
 }
 
 fn rand_bin_ext(rng: &mut XofRng) -> BinExt {
@@ -1084,7 +751,6 @@ pub fn prove_zk_wired_calls(
         return Err(TickError::WitnessShape(0));
     }
     let raw_data_vars = ROW_VARS + instances.trailing_zeros() as usize + 1;
-    let plan = WiringPlan::build(calls, instances)?;
     let wdeg = zk_wiring_degrees(raw_data_vars);
 
     let (_, batch, wiring_proof) = prove_zk_committed_with::<ZkWiringProof, (Char2Mask, MaskLayout, [BinExt; 2], usize), TickError>(
@@ -1100,19 +766,10 @@ pub fn prove_zk_wired_calls(
             (sc_mask, sc_layout, lde, lde_slot)
         },
         |(sc_mask, sc_layout, lde, lde_slot), stacked, _, t| {
-            let s = bind_zk_wiring_calls(t, calls, instances);
-            let (const_sum, w) = plan.build_weights(instances, &s, true);
-            let mut oracle = ZkWiringOracle {
-                raw_data_vars,
-                round: 0,
-                m: WireM::Bits(stacked),
-                w,
-                lde_mask: *lde,
-                bound_u0: BinExt::ZERO,
-                table_eval_masked: BinExt::ZERO,
-            };
+            let (relation, const_sum) = wiring::zk::Weights::bind(calls, instances, t)?;
+            let mut oracle = relation.oracle(stacked, *lde);
             let (sumcheck, r_wire) = zk_sumcheck::prove(const_sum, &mut oracle, &wdeg, sc_mask, b"symphony-zk/wire", t);
-            let table_eval_masked = oracle.table_eval_masked;
+            let table_eval_masked = oracle.table_eval_masked();
             t.absorb_ext(b"symphony-zk/wire-eval", &[table_eval_masked]);
             let kappa = r_wire[raw_data_vars - 1] * (r_wire[raw_data_vars - 1] ^ BinExt::ONE);
             if kappa == BinExt::ZERO {
@@ -1143,7 +800,6 @@ pub fn verify_zk_wired_calls(
         return Err(TickError::WitnessShape(0));
     }
     let raw_data_vars = ROW_VARS + instances.trailing_zeros() as usize + 1;
-    let plan = WiringPlan::build(calls, instances)?;
     let wdeg = zk_wiring_degrees(raw_data_vars);
 
     verify_zk_committed_with::<(MaskLayout, usize), TickError>(
@@ -1158,8 +814,7 @@ pub fn verify_zk_wired_calls(
             ((sc_layout, lde_slot), lde_slot + 2)
         },
         |(sc_layout, lde_slot), t| {
-            let s = bind_zk_wiring_calls(t, calls, instances);
-            let (const_sum, _) = plan.build_weights(instances, &s, false);
+            let (relation, const_sum) = wiring::zk::Weights::bind(calls, instances, t)?;
             let (r_wire, f_wire, mq_wire) =
                 zk_sumcheck::verify(const_sum, &wiring_proof.sumcheck, &wdeg, b"symphony-zk/wire", t)
                     .ok_or(TickError::Rejected)?;
@@ -1168,7 +823,7 @@ pub fn verify_zk_wired_calls(
             if kappa == BinExt::ZERO {
                 return Err(TickError::Rejected);
             }
-            let w_eval = plan.eval_weight(instances, &s, &r_wire);
+            let w_eval = relation.evaluate(&r_wire);
             if w_eval * wiring_proof.table_eval_masked != f_wire {
                 return Err(TickError::Rejected);
             }
@@ -1654,7 +1309,7 @@ mod tests {
         TickStatement { anchor: [7; 50], members: vec![TickMember::Xmss(entries)] }
     }
 
-    /// Quarantined unwired Keccak-only prover/verifier used strictly inside `#tooth` tests to
+    /// Quarantined unwired Keccak-only prover/verifier used strictly inside regression tests to
     /// prove why unwired ticks fail to reject dummy `Keccak-f(0)` / key-swapped traces.
     fn unwired_prove_quarantined(stmt: &TickStatement, inputs: &[State]) -> BatchCommitProof {
         let mut t = BinTranscript::new(TICK_PROTOCOL);
@@ -1797,10 +1452,10 @@ mod tests {
         assert!(verify_zk_wired_tick(&stmt, &bad_proof).is_err());
     }
 
-    /// #tooth: the quarantined unwired tick accepts dummy `Keccak-f(0)` pairs, a different key's
+    /// Regression: the quarantined unwired tick accepts dummy `Keccak-f(0)` pairs, a different key's
     /// signature, or a broken WOTS chain step; the wired tick rejects all three.
     #[test]
-    fn tooth_wired_tick_rejects_dummy_zero_and_wrong_wiring() {
+    fn regression_wired_tick_rejects_dummy_zero_and_wrong_wiring() {
         let (a, b) = (XmssKey::generate(&[1; 32], 1), XmssKey::generate(&[2; 32], 2));
         let m = [0x33u8; 32];
         let stmt = xmss_stmt(vec![(a.public_key(), m)]);

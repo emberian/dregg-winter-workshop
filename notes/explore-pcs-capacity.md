@@ -28,7 +28,7 @@ DKT26 Thm 5.12 (count `8 n t^3 / (3 rho_-)`, machine-checked in ArkLib `a5aa267`
 | Krachun-Kazanin-Haboeck, ePrint 2026/782 | gap `eta = Theta(1/log n)` to capacity | prime, multiplicative subgroups | scalar | **refutes**: a line with `2^{Omega(1/eta)}` close points, not entirely close | | |
 | DKTZ, ePrint 2026/2424 | below Johnson | binary additive domains | scalar | **refutes** beyond-Johnson gaps (and poly lists) there | | Lean-checked by its authors |
 
-The coordinator's caveat holds: 2609.08005 proves list decoding, not proximity gaps. The
+2609.08005 proves a list-decoding bound. The proximity gap requires a separate argument. The
 proximity-gap results up to capacity are Jeronimo's and DKT26's, both for a **fixed** gap to
 capacity, with exponents that grow like `exp(1.5/delta)` (DKT26) or are not instantiated
 (Jeronimo). Near capacity, in the `1/log n` window, the gap is refuted on exactly our kind of

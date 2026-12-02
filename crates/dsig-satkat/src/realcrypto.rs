@@ -9,7 +9,7 @@ use dsig_field::Fp;
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::Witness;
 use dsig_realcrypto::aes128_gcm::{Aes128, Aes128Gcm, gf256_mul, sbox_table};
-use dsig_realcrypto::aes128_gcm_circuit::{Aes128GcmCircuit, Aes128GcmTrace, LAST_ROUND, SboxSite, SboxUser};
+use dsig_realcrypto::aes128_gcm_circuit::{Aes128GcmCircuit, Aes128GcmPtCircuit, Aes128GcmTrace, LAST_ROUND, SboxSite, SboxUser};
 use dsig_realcrypto::hex;
 use dsig_realcrypto::pinned::Pinned;
 use dsig_realcrypto::p256_ecdsa::{GX, GY, Modulus, N, P, PublicKey, U256, inv_mod, verify_prehash};
@@ -65,6 +65,11 @@ pub fn entries() -> Vec<Entry> {
             || aes(7).descriptor(),
             || aes_cases(&aes_m7_input()),
         ),
+        e("aes128_gcm_pt_m2_n1", "crates/dsig-realcrypto/descriptors/aes128_gcm_pt_m2_n1.dsig.cbor", Pinned::Aes128GcmPtM2N1.artifact().0, true, || Aes128GcmPtCircuit::for_blocks(2).unwrap().descriptor(), || pt_cases(aes_m2_input())),
+        e("aes128_gcm_pt_m4_n1", "crates/dsig-realcrypto/descriptors/aes128_gcm_pt_m4_n1.dsig.cbor", Pinned::Aes128GcmPtM4N1.artifact().0, true, || Aes128GcmPtCircuit::for_blocks(4).unwrap().descriptor(), || pt_cases(aes_m4_input())),
+        e("aes128_gcm_pt_m7_n4", "crates/dsig-realcrypto/descriptors/aes128_gcm_pt_m7_n4.dsig.cbor", Pinned::Aes128GcmPtM7N4.artifact().0, true, || Aes128GcmPtCircuit::for_blocks(7).unwrap().descriptor(), || pt_cases(aes_m7_input())),
+        e("p256_ecdsa_a", "crates/dsig-realcrypto/descriptors/p256_ecdsa_a.dsig.cbor", Pinned::P256EcdsaA.artifact().0, true, || EcdsaCircuit::get_a().descriptor(), || ecdsa_a_cases(EcdsaCircuit::get_a())),
+        e("p256_ecdsa_a_shared", "crates/dsig-realcrypto/descriptors/p256_ecdsa_a_shared.dsig.cbor", Pinned::P256EcdsaAShared.artifact().0, true, || EcdsaCircuit::get_a_shared().descriptor(), || ecdsa_a_cases(EcdsaCircuit::get_a_shared())),
         e(
             "p256_ecdsa",
             "crates/dsig-realcrypto/descriptors/p256_ecdsa.dsig.cbor",
@@ -348,14 +353,19 @@ fn forge(q: &Pt, ch: Choices) -> (U256, U256, Choices) {
     (mul_n(&ch.u1, &s), r, Choices { s, w, ..ch })
 }
 
-fn ecdsa_cases() -> Vec<Case> {
-    let c = EcdsaCircuit::get();
+fn rfc6979_sample() -> (U256, U256, U256, U256, U256) {
     // RFC 6979 A.2.5, SHA-256, message "sample".
     let qx = u256("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6");
     let qy = u256("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299");
     let e = U256::from_be_bytes(&dsig_realcrypto::sha256::sha256(b"sample"));
     let r = u256("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716");
     let s = u256("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
+    (qx, qy, e, r, s)
+}
+
+fn ecdsa_cases() -> Vec<Case> {
+    let c = EcdsaCircuit::get();
+    let (qx, qy, e, r, s) = rfc6979_sample();
     let q = Pt::affine(qx, qy);
     let good = c.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
     assert!(good.closes && c.violations(&good).is_empty(), "honest assignment satisfies the gates");
@@ -530,5 +540,29 @@ fn mldsa_cases() -> Vec<Case> {
         case("tampered_ctilde", Breaks::Constraint("linmem:kf_wout"), c.witness(&ctilde)),
         case("flipped_round_output_bit", Breaks::Constraint("gate:kf_out777"), c.witness(&round_out)),
         case("honest", Breaks::Nothing, c.witness(&good)),
+    ]
+}
+
+fn pt_cases(input: AesInput) -> Vec<Case> {
+    let circuit = Aes128GcmPtCircuit::for_message(&input.aad, &input.ct).unwrap();
+    let trace = circuit.trace(&input.key, &input.iv, &input.aad, &input.ct, &vec![None; input.ct.len()]).unwrap();
+    let honest = Cols::from_witness(&circuit.witness(&trace));
+    vec![
+        mutate(&honest, "nonboolean_plaintext", Breaks::Constraint("gate:cb_pt0"), |c| c.set("ctr", "pt0", LAST_ROUND, Fp::new(2))),
+        mutate(&honest, "nonboolean_cipher_output", Breaks::Constraint("gate:cb_eo0"), |c| c.set("ctr", "eo0", 0, Fp::new(2))),
+        Case::honest(honest),
+    ]
+}
+
+fn ecdsa_a_cases(circuit: &'static EcdsaCircuit) -> Vec<Case> {
+    let (qx, qy, e, r, s) = rfc6979_sample();
+    let q = Pt::affine(qx, qy);
+    let assignment = circuit.assign(&q, &e, &Choices::honest(&q, &e, &r, &s));
+    assert!(assignment.closes && circuit.violations(&assignment).is_empty());
+    let honest = Cols::from_witness(&circuit.witness(&assignment));
+    vec![
+        mutate(&honest, "nonboolean_selector_gq", Breaks::Constraint("gate:bool_sgq"), |c| c.set("ec", "sgq", 1, Fp::new(2))),
+        mutate(&honest, "nonboolean_selector_o", Breaks::Constraint("gate:bool_so"), |c| c.set("ec", "so", 1, Fp::new(2))),
+        Case::honest(honest),
     ]
 }

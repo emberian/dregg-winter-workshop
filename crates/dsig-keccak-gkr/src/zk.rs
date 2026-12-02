@@ -155,7 +155,7 @@ pub struct ZkKeccakLayerProof {
 
 impl ZkKeccakLayerProof {
     pub fn byte_len(&self) -> usize {
-        self.main.byte_len() + 3 * BIN_EXT_BYTES + self.wiring.byte_len() + BIN_EXT_BYTES
+        self.main.scalar_bytes() + self.wiring.scalar_bytes() + 4 * BIN_EXT_BYTES
     }
 }
 

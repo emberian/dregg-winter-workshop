@@ -59,6 +59,7 @@ use dsig_piop::ir::ColumnKind;
 use dsig_piop::{PiopDescriptor, Witness};
 
 mod relation;
+pub(crate) mod zk;
 #[cfg(test)]
 mod derive_kat;
 use relation::{KIN_COPY, KIN_IS_CONST, KIN_SPONGE, KOUT_DIGEST, KOUT_IS_ROOT, KOUT_NEXT, NO_BITS, PermInfo, Relation, Run, Runs, WiringPub};
@@ -648,29 +649,36 @@ fn bind_statement(t: &mut BinTranscript, rel: &Relation, calls: &[Call], instanc
     t.challenge_exts(ROW_VARS + instances.trailing_zeros() as usize + 1)
 }
 
-/// `X_g(hi)` for every family, as a dense hi-major table (`x[hi * G + g]`).
-fn dense_x(layout: &Layout, tab: &Tables, instances: usize) -> Vec<BinExt> {
-    let g_count = layout.families();
-    let mut x = vec![BinExt::ZERO; 2 * instances * g_count];
-    for (g, fam) in layout.lane_families.iter().enumerate() {
+/// Visit the high-coordinate coefficients of one family. Multiple edges can contribute
+/// to the same position in the digest families.
+fn visit_x(layout: &Layout, tab: &Tables, instances: usize, g: usize, mut add: impl FnMut(usize, BinExt)) {
+    if let Some(fam) = layout.lane_families.get(g) {
         for &(p, chain) in &fam.members {
-            let w = tab.eq_hi[p as usize];
-            x[p as usize * g_count + g] ^= w;
+            let p = p as usize;
+            add(p, tab.eq_hi[p]);
             if chain {
-                x[(instances + p as usize - 1) * g_count + g] ^= w;
+                add(instances + p - 1, tab.eq_hi[p]);
             }
         }
-    }
-    let base = layout.lane_families.len();
-    for (l, fam) in layout.digest.iter().enumerate() {
-        let g = base + l;
+    } else {
+        let l = g - layout.lane_families.len();
+        let fam = &layout.digest[l];
         for &(dp, dl, sp) in &fam.copies {
-            x[(instances + sp as usize) * g_count + g] ^= tab.eq_hi[dp as usize] * tab.eq_lane[dl as usize];
+            add(instances + sp as usize, tab.eq_hi[dp as usize] * tab.eq_lane[dl as usize]);
         }
         for &p in &fam.expects {
             let hi = instances + p as usize;
-            x[hi * g_count + g] ^= tab.eq_hi[hi] * tab.eq_lane[l];
+            add(hi, tab.eq_hi[hi] * tab.eq_lane[l]);
         }
+    }
+}
+
+/// `X_g(hi)` for every family as a hi-major table.
+fn dense_x(layout: &Layout, tab: &Tables, instances: usize) -> Vec<BinExt> {
+    let families = layout.families();
+    let mut x = vec![BinExt::ZERO; 2 * instances * families];
+    for g in 0..families {
+        visit_x(layout, tab, instances, g, |hi, coefficient| x[hi * families + g] ^= coefficient);
     }
     x
 }
@@ -738,8 +746,7 @@ fn y_weight(layout: &Layout, tab: &Tables, gammas: &[BinExt]) -> Vec<BinExt> {
     }
     weight
 }
-/// `Y_g(lo)` for every family (the reference [`y_weight`] is tested against).
-#[cfg(test)]
+/// Low-coordinate weight table for each family.
 fn dense_y(layout: &Layout, tab: &Tables) -> Vec<Vec<BinExt>> {
     let rows = 1 << ROW_VARS;
     let mut out: Vec<Vec<BinExt>> = layout
@@ -847,6 +854,9 @@ fn table_at_hi(words: &[u64], eq_r: &[BinExt]) -> Vec<BinExt> {
         || vec![BinExt::ZERO; 1 << ROW_VARS],
         |mut acc, hi| {
             let w = eq_r[hi];
+            if w == BinExt::ZERO {
+                return acc;
+            }
             for (j, &word) in words[hi * WORDS_PER_STATE..(hi + 1) * WORDS_PER_STATE].iter().enumerate() {
                 let mut bits = word;
                 while bits != 0 {

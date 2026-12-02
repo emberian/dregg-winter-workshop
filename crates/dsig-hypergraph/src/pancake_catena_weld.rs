@@ -3840,7 +3840,7 @@ mod tests {
 
     /// Falsifiers: port-type, boundary and loop-carry mismatches are rejected by `check`.
     #[test]
-    fn tooth_port_and_carry_mismatches_rejected() {
+    fn regression_port_and_carry_mismatches_rejected() {
         // Loop carry: a body mapping (Word, Word) -> (Word) is not a carry map.
         let body = Region {
             inputs: vec![Ty::Word; 2],
@@ -4052,7 +4052,7 @@ mod tests {
             .unwrap();
         }
         // Constant divisor: a 50-bit dividend by 65535 is fine, a 59-bit one overflows q d and
-        // is refused by Lean `lowerChecked` (`tooth_weld_width_refusals`).
+        // is refused by Lean `lowerChecked` (weld width refusals).
         let (r, spec) = pinned("const_div");
         assert_eq!(spec.input_bits, vec![50]);
         lower_region_to_circuit(&r, &spec).unwrap();

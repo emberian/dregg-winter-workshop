@@ -1078,7 +1078,7 @@ mod tests {
     /// The netlist constructor refuses a payload shorter than its op's: two lookups into
     /// two-entry tables, the first given one entry, would otherwise read the second's first entry.
     #[test]
-    fn tooth_netlist_payload_lengths() {
+    fn regression_netlist_payload_lengths() {
         let lk = |at| Op::Lookup { len: 2, at };
         let wires = vec![Sort::Index, Sort::Field, Sort::Index, Sort::Field];
         let net = |first: Vec<Fp>, at2| {

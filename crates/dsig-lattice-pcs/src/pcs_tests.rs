@@ -8,7 +8,7 @@ use dsig_field::rng::SplitMix64;
 use dsig_field::transcript::Transcript;
 
 use crate::commit::{
-    commit_bits_packed, commit_bits_packed_with_mask, commit_fp, commit_fp_ntt, commit_raw_limbs,
+    commit_bits_packed, commit_bits_packed_with_mask, commit_fp_int16, commit_fp, commit_raw_limbs,
     commit_sparse_ones,
 };
 use crate::fold_rel::BridgeMaskClaim;
@@ -43,7 +43,7 @@ fn sparse_one_hot_matches_packed_bits_and_opens() {
 
     let mut rng = SplitMix64::new(99);
     let point = random_point(&mut rng, 14);
-    let (v_claim, proof) = prove_open(&params, &st_sparse, &point, &mut Transcript::new(b"akita-test"));
+    let (v_claim, proof) = prove_open(&params, &st_sparse, &point, &mut Transcript::new(b"akita-test")).unwrap();
     assert_eq!(proof.weight, Some(ones.len() as u128));
     verify_open(&params, &st_sparse.root, &point, v_claim, ColumnKind::Bit, Some(4), &proof, &mut Transcript::new(b"akita-test"))
         .unwrap();
@@ -58,14 +58,14 @@ fn general_fp61_simd_commit_matches_ntt_bit_for_bit_and_opens() {
     let params = AkitaParams::setup(13, [21u8; 32]).unwrap();
     let mut rng = SplitMix64::new(1234);
     let evals: Vec<Fp> = (0..params.shape.num_scalars()).map(|_| rng.fp()).collect();
-    let st_simd = commit_fp(&params, &evals, [33u8; 32]);
-    let st_ntt = commit_fp_ntt(&params, &evals, [33u8; 32]);
+    let st_simd = commit_fp_int16(&params, &evals, [33u8; 32]);
+    let st_ntt = commit_fp(&params, &evals, [33u8; 32]);
     assert_eq!(st_simd.leaf_limbs, st_ntt.leaf_limbs);
     assert_eq!(st_simd.tier1, st_ntt.tier1);
     assert_eq!(st_simd.root, st_ntt.root);
 
     let point = random_point(&mut rng, 13);
-    let (v_claim, proof) = prove_open(&params, &st_simd, &point, &mut Transcript::new(b"akita-fp"));
+    let (v_claim, proof) = prove_open(&params, &st_simd, &point, &mut Transcript::new(b"akita-fp")).unwrap();
     verify_open(&params, &st_simd.root, &point, v_claim, ColumnKind::GeneralFp, None, &proof, &mut Transcript::new(b"akita-fp"))
         .unwrap();
     assert_eq!(
@@ -79,13 +79,13 @@ fn general_fp61_simd_commit_matches_ntt_bit_for_bit_and_opens() {
 }
 
 #[test]
-fn tooth_expected_kind_and_parameters_are_bound() {
+fn regression_expected_kind_and_parameters_are_bound() {
     let params = AkitaParams::setup(13, [55u8; 32]).unwrap();
     let mut rng = SplitMix64::new(2026);
     let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
     let st = commit_bits_packed(&params, &packed, [66u8; 32]);
     let point = random_point(&mut rng, 13);
-    let (v_claim, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"bind"));
+    let (v_claim, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"bind")).unwrap();
     verify_open(&params, &st.root, &point, v_claim, ColumnKind::Bit, None, &proof, &mut Transcript::new(b"bind")).unwrap();
 
     assert_eq!(
@@ -113,7 +113,7 @@ fn adversarial_mutations_all_rejected() {
     let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
     let st = commit_bits_packed(&params, &packed, [66u8; 32]);
     let point = random_point(&mut rng, 13);
-    let (v_claim, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"adv"));
+    let (v_claim, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"adv")).unwrap();
     let run = |pf: &crate::prover::AkitaProof, v: Ext5| {
         verify_open(&params, &st.root, &point, v, ColumnKind::Bit, None, pf, &mut Transcript::new(b"adv"))
     };
@@ -165,7 +165,7 @@ fn adversarial_mutations_all_rejected() {
     let mut nonbool_evals = vec![Fp::ZERO; params.shape.num_scalars()];
     nonbool_evals[0] = fp_from_signed(-1);
     let st_nb = commit_raw_limbs(&params, ColumnKind::Bit, nonbool_evals, nonbool_limbs, [77u8; 32]);
-    let (v_nb, proof_nb) = prove_open(&params, &st_nb, &point, &mut Transcript::new(b"adv-nb"));
+    let (v_nb, proof_nb) = prove_open(&params, &st_nb, &point, &mut Transcript::new(b"adv-nb")).unwrap();
     assert_eq!(proof_nb.weight, Some(1));
     assert_eq!(
         verify_open(&params, &st_nb.root, &point, v_nb, ColumnKind::Bit, None, &proof_nb, &mut Transcript::new(b"adv-nb")),
@@ -188,7 +188,7 @@ fn linear_form_opening_and_blinded_mask_claim_and_teeth() {
     let (p0, p1, c) = (random_point(&mut rng, nv), random_point(&mut rng, nv), rng.ext5());
     let weights = two_point_weights(&p0, &p1, c);
 
-    let (v, proof) = prove_open_linear(&params, &st, &weights[..], &mut Transcript::new(b"akita-lin"));
+    let (v, proof) = prove_open_linear(&params, &st, &weights[..], &mut Transcript::new(b"akita-lin")).unwrap();
     let direct = dsig_field::poly::mle_eval_base(&st.evals, &p0) + c * dsig_field::poly::mle_eval_base(&st.evals, &p1);
     assert_eq!(v, direct);
     verify_open_linear(&params, &st.root, &weights[..], v, ColumnKind::Bit, None, &proof, &mut Transcript::new(b"akita-lin"))
@@ -215,7 +215,7 @@ fn linear_form_opening_and_blinded_mask_claim_and_teeth() {
         .map(|(&m, &ep)| ep.mul_base(fp_from_signed(m)))
         .sum();
     let mc = BridgeMaskClaim { eta_powers: &eta_powers, mask_eval };
-    let (mv, mproof) = prove_open_linear_with_mask(&mparams, &mst, &weights[..], Some(mc), &mut Transcript::new(b"akita-mask"));
+    let (mv, mproof) = prove_open_linear_with_mask(&mparams, &mst, &weights[..], Some(mc), &mut Transcript::new(b"akita-mask")).unwrap();
     verify_open_linear_with_mask(&mparams, &mst.root, &weights[..], mv, ColumnKind::Bit, None, Some(mc), &mproof, &mut Transcript::new(b"akita-mask"))
         .unwrap();
 
@@ -234,7 +234,7 @@ fn proof_size_report() {
         let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
         let st = commit_bits_packed(&params, &packed, [4u8; 32]);
         let point = random_point(&mut rng, nv);
-        let (v, pf) = prove_open(&params, &st, &point, &mut Transcript::new(b"size"));
+        let (v, pf) = prove_open(&params, &st, &point, &mut Transcript::new(b"size")).unwrap();
         verify_open(&params, &st.root, &point, v, ColumnKind::Bit, None, &pf, &mut Transcript::new(b"size")).unwrap();
         eprintln!(
             "nv={nv} shape=({}x{}) k0={} k1={} root={} B, opening={} B ({:.2} KiB)",

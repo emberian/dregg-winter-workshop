@@ -68,7 +68,7 @@
 //! and the lanes are those of the table `E(u, y)` = bit `u` of limb 0 of `P(y)`
 //! (Lean `Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`). That table is fixed at
 //! commitment and binary by construction, and it is the table every claim of the bridge is about.
-//! Teeth: `tooth_table_symbols_outside_the_subfield_are_rejected` and
+//! Teeth: `regression_table_symbols_outside_the_subfield_are_rejected` and
 //! `ring_switch_certifies_the_limb_zero_table`.
 
 use dsig_binfield::poly::mle_eval_bits;
@@ -96,6 +96,7 @@ const ZK_PROTOCOL: &[u8] = b"dsig-rs/bitz-zk-opening/v1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZkBitzError {
+    CommitmentMismatch,
     Params,
     Shape,
     Range,
@@ -443,7 +444,10 @@ fn prove_inner(
 }
 
 /// Verify [`commit_and_open_zk`].
-pub fn verify_opening_zk(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, proof: &ZkBitzProof) -> Result<(), ZkBitzError> {
+pub fn verify_opening_zk(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, expected_commitment: &ZkCommitment, proof: &ZkBitzProof) -> Result<(), ZkBitzError> {
+    if &proof.commitment != expected_commitment {
+        return Err(ZkBitzError::CommitmentMismatch);
+    }
     let (l2, kb) = (params.l2(), params.kb);
     if r_p.len() != params.log_n || proof.hat.len() != COORDS * l2 {
         return Err(ZkBitzError::Shape);
@@ -459,7 +463,7 @@ pub fn verify_opening_zk(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, proof: &Z
     let mut t = BinTranscript::new(ZK_PROTOCOL);
     t.absorb(b"bitz-zk/layout", &layout.descriptor());
     bind(params, r_p, v_p, &mut t);
-    t.absorb_digest(b"bitz-zk/root", &proof.commitment.root);
+    t.absorb_digest(b"bitz-zk/root", &expected_commitment.root);
     absorb_integers(&mut t, &proof.hat, &proof.correction);
 
     let (hb, hp) = layout.hat_vars;
@@ -472,7 +476,7 @@ pub fn verify_opening_zk(params: &BitzParams, r_p: &[Ext5], v_p: Ext5, proof: &Z
     let claims = zk_leaf::verify_leaf(params, &public, &hat_claim, &corr_claim, &proof.leaf, &mut t)?;
     let sparse = bank_queries(&layout, &hat_q, &corr_q, &claims);
     let queries = opening_queries(&layout, &sparse, &claims, &proof.data_lanes, &proof.mask_lanes, &mut t)?;
-    zk_pcs::verify_structured(&layout.pcs, &proof.commitment, &queries, &proof.opening, &mut t)?;
+    zk_pcs::verify_structured(&layout.pcs, expected_commitment, &queries, &proof.opening, &mut t)?;
     Ok(())
 }
 
@@ -499,23 +503,23 @@ mod tests {
         let (params, words, r_p) = statement(13, 1);
         let (v_p, proof) = commit_and_open_zk(&params, &words, &r_p, &mut XofRng::from_seed([2; 32])).unwrap();
         assert_eq!(v_p, super::super::ext5_eval(&params, &words, &r_p));
-        verify_opening_zk(&params, &r_p, v_p, &proof).unwrap();
+        verify_opening_zk(&params, &r_p, v_p, &proof.commitment, &proof).unwrap();
         let layout = ZkLayout::new(&params).unwrap();
         assert!(layout.shape.data_vars() >= zk_leaf::MIN_TABLE_VARS && layout.shape.mask_vars() >= zk_leaf::MIN_TABLE_VARS);
     }
 
     #[test]
-    fn tooth_tampered_zk_openings_are_rejected() {
+    fn regression_tampered_zk_openings_are_rejected() {
         let (params, words, r_p) = statement(13, 3);
         let (v_p, proof) = commit_and_open_zk(&params, &words, &r_p, &mut XofRng::from_seed([4; 32])).unwrap();
         let check = |f: &dyn Fn(&mut ZkBitzProof)| {
             let mut p = proof.clone();
             f(&mut p);
-            verify_opening_zk(&params, &r_p, v_p, &p)
+            verify_opening_zk(&params, &r_p, v_p, &proof.commitment, &p)
         };
         let mut wrong_v = v_p;
         wrong_v.0[0] += dsig_field::Fp::ONE;
-        assert_eq!(verify_opening_zk(&params, &r_p, wrong_v, &proof), Err(ZkBitzError::IntegerRound));
+        assert_eq!(verify_opening_zk(&params, &r_p, wrong_v, &proof.commitment, &proof), Err(ZkBitzError::IntegerRound));
         assert_eq!(check(&|p| p.data_lanes[7] += BinExt::ONE), Err(ZkBitzError::Lanes));
         assert_eq!(check(&|p| p.mask_lanes[0] += BinExt::ONE), Err(ZkBitzError::Lanes));
         assert_eq!(check(&|p| p.leaf.values[0] += BinExt::ONE), Err(ZkBitzError::Leaf(ZkLeafError::Final)));
@@ -525,12 +529,12 @@ mod tests {
             Err(ZkBitzError::CorrectionProducts)
         );
         assert!(matches!(check(&|p| p.opening.mask_claim += BinExt::ONE), Err(ZkBitzError::Pcs(_))));
-        assert_eq!(check(&|p| p.commitment.root[0] ^= 1), Err(ZkBitzError::HatProducts));
+        assert_eq!(check(&|p| p.commitment.root[0] ^= 1), Err(ZkBitzError::CommitmentMismatch));
         let last = proof.hat_gkr.layers.len() - 1;
         assert_eq!(check(&|p| p.hat_gkr.layers[last].children[1] += BinExt::ONE), Err(ZkBitzError::HatProducts));
         // A lone changed leaf-mask value moves the reduced claim f(r) and fails the leaf; an
         // adaptive change that keeps f(r) is caught by the opening (zk_sumcheck's
-        // tooth_adaptive_cheater_is_caught_only_by_the_mask_opening).
+        // regression_adaptive_cheater_is_caught_only_by_the_mask_opening).
         assert_eq!(check(&|p| p.leaf.sumcheck.mask_evals[3] += BinExt::ONE), Err(ZkBitzError::Leaf(ZkLeafError::Final)));
     }
 
@@ -538,14 +542,14 @@ mod tests {
     /// and GKRs used: the leaf reduction ties the committed table to the GKR leaf claim, so the
     /// verifier rejects at the leaf.
     #[test]
-    fn tooth_committed_table_must_be_the_proved_bits() {
+    fn regression_committed_table_must_be_the_proved_bits() {
         let (params, words, r_p) = statement(13, 5);
         let mut other = words.clone();
         other[3] ^= 1 << 9;
         let (v_p, proof) = prove_with(&params, &words, &Cheat { committed: Some(&other), ..Cheat::default() }, 6, &r_p).unwrap();
-        assert_eq!(verify_opening_zk(&params, &r_p, v_p, &proof), Err(ZkBitzError::Leaf(ZkLeafError::Final)));
+        assert_eq!(verify_opening_zk(&params, &r_p, v_p, &proof.commitment, &proof), Err(ZkBitzError::Leaf(ZkLeafError::Final)));
         let (v_p, proof) = prove_with(&params, &words, &Cheat::default(), 6, &r_p).unwrap();
-        verify_opening_zk(&params, &r_p, v_p, &proof).unwrap();
+        verify_opening_zk(&params, &r_p, v_p, &proof.commitment, &proof).unwrap();
     }
 
     fn other_gkr_masks(params: &BitzParams) -> (ZkGkrMasks, ZkGkrMasks) {
@@ -558,10 +562,10 @@ mod tests {
     /// GKRs run with masks other than the committed ones pass every in-protocol check (the
     /// masked sumchecks, the layer equations, the leaf); only the one opening rejects them.
     #[test]
-    fn tooth_uncommitted_gkr_masks_are_caught_by_the_opening() {
+    fn regression_uncommitted_gkr_masks_are_caught_by_the_opening() {
         let (params, words, r_p) = statement(13, 7);
         let (v_p, proof) = prove_with(&params, &words, &Cheat { other_masks: Some(other_gkr_masks(&params)), ..Cheat::default() }, 8, &r_p).unwrap();
-        assert!(matches!(verify_opening_zk(&params, &r_p, v_p, &proof), Err(ZkBitzError::Pcs(_))));
+        assert!(matches!(verify_opening_zk(&params, &r_p, v_p, &proof.commitment, &proof), Err(ZkBitzError::Pcs(_))));
     }
 
     /// The leaf's final equation is one equation in its four values. Moving `R_a(r_0, r_1)` by
@@ -570,7 +574,7 @@ mod tests {
     /// the changed proof and opens honestly: the leaf passes, and only the last-layer `R` queries
     /// of the one opening reject. The same run with the change undone verifies (the control).
     #[test]
-    fn tooth_compensated_last_layer_values_are_caught_by_the_opening() {
+    fn regression_compensated_last_layer_values_are_caught_by_the_opening() {
         let (params, words, r_p) = statement(13, 9);
         let run = |delta: BinExt| {
             let adapt = move |leaf: &mut ZkLeafProof, claims: &LeafClaims| {
@@ -580,7 +584,7 @@ mod tests {
             };
             let cheat = Cheat { adapt_leaf: Some(&adapt), ..Cheat::default() };
             let (v_p, proof) = prove_with(&params, &words, &cheat, 10, &r_p).unwrap();
-            verify_opening_zk(&params, &r_p, v_p, &proof)
+            verify_opening_zk(&params, &r_p, v_p, &proof.commitment, &proof)
         };
         assert_eq!(run(BinExt::ZERO), Ok(()));
         assert!(matches!(run(BinExt::ONE + BinExt::ONE.mul_gf64(GF2_64(5))), Err(ZkBitzError::Pcs(_))));
@@ -592,7 +596,7 @@ mod tests {
     /// the committed mask does not have. The prover continues on the changed transcript and opens
     /// honestly; only the leaf mask's queries in the one opening reject. Control: `d = 0` verifies.
     #[test]
-    fn tooth_adaptive_leaf_mask_values_are_caught_by_the_opening() {
+    fn regression_adaptive_leaf_mask_values_are_caught_by_the_opening() {
         let (params, words, r_p) = statement(13, 17);
         let run = |d: BinExt| {
             let adapt = move |leaf: &mut ZkLeafProof, claims: &LeafClaims| {
@@ -603,7 +607,7 @@ mod tests {
             };
             let cheat = Cheat { adapt_leaf: Some(&adapt), ..Cheat::default() };
             let (v_p, proof) = prove_with(&params, &words, &cheat, 18, &r_p).unwrap();
-            verify_opening_zk(&params, &r_p, v_p, &proof)
+            verify_opening_zk(&params, &r_p, v_p, &proof.commitment, &proof)
         };
         assert_eq!(run(BinExt::ZERO), Ok(()));
         assert!(matches!(run(BinExt::ONE + BinExt::ONE.mul_gf64(GF2_64(3))), Err(ZkBitzError::Pcs(_))));
@@ -615,14 +619,14 @@ mod tests {
     /// (`Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`); the extra limb puts a
     /// coefficient outside `GF(2^64)` into the region's query, and the one opening rejects.
     #[test]
-    fn tooth_table_symbols_outside_the_subfield_are_rejected() {
+    fn regression_table_symbols_outside_the_subfield_are_rejected() {
         let (params, words, r_p) = statement(13, 11);
         let layout = ZkLayout::new(&params).unwrap();
         let y = BinExt([GF2_64(0), GF2_64(1), GF2_64(0), GF2_64(0), GF2_64(0)]);
         for i in [5, layout.data_len + 3] {
             let (v_p, proof) =
                 prove_with(&params, &words, &Cheat { offset: Some((i, y)), ..Cheat::default() }, 12, &r_p).unwrap();
-            assert!(matches!(verify_opening_zk(&params, &r_p, v_p, &proof), Err(ZkBitzError::Pcs(_))), "symbol {i}");
+            assert!(matches!(verify_opening_zk(&params, &r_p, v_p, &proof.commitment, &proof), Err(ZkBitzError::Pcs(_))), "symbol {i}");
         }
     }
 
@@ -907,7 +911,7 @@ mod tests {
         let rand = Randomness::draw(&params, &layout, &mut rng);
         let keep = Cheat { keep_message: true, ..Cheat::default() };
         let (v_p, real, opened) = prove_inner(&params, &words, &keep, &rand, &r_p).unwrap();
-        verify_opening_zk(&params, &r_p, v_p, &real).unwrap();
+        verify_opening_zk(&params, &r_p, v_p, &real.commitment, &real).unwrap();
         let coins = replay(&params, &r_p, v_p, &real);
         let (r0, r1) = coins.claims.r01;
 

@@ -162,7 +162,7 @@ fn honest_proofs_verify_and_tampering_is_rejected() {
 /// The verifier keeps the commitments it bound before the challenges: an opening that carries
 /// others is refused before anything is checked against them.
 #[test]
-fn tooth_commitments_swapped_after_the_challenges() {
+fn regression_commitments_swapped_after_the_challenges() {
     let s = setup();
     let err = run_t(&s, honest(&s), &s.inputs, Tamper::Commitments).unwrap_err();
     assert_eq!(err, "finish: Commitment");
@@ -171,9 +171,9 @@ fn tooth_commitments_swapped_after_the_challenges() {
 /// Another proof's mask opening is rejected. This does not isolate the bank's binding: the donor's
 /// opening was made under other challenges, so it can fail at its sumcheck before the bank's
 /// Merkle paths are checked. Binding of the bank is the commitment check of
-/// `tooth_commitments_swapped_after_the_challenges` plus `zk_pcs`'s own tests.
+/// `regression_commitments_swapped_after_the_challenges` plus `zk_pcs`'s own tests.
 #[test]
-fn tooth_mask_opening_of_another_proof() {
+fn regression_mask_opening_of_another_proof() {
     let s = setup();
     let err = run_t(&s, honest(&s), &s.inputs, Tamper::MaskOpening).unwrap_err();
     assert!(err.starts_with("finish: Pcs"), "{err}");

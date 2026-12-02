@@ -13,7 +13,7 @@ use dsig_field::transcript::Transcript;
 use dsig_lattice_pcs::ajtai_int8::{
     Int8Ajtai71, Int16Ajtai71, Kernel, commit_slices_tiled_int8, commit_slices_tiled_int16,
 };
-use dsig_lattice_pcs::commit::{commit_fp, commit_fp_ntt};
+use dsig_lattice_pcs::commit::{commit_fp_int16, commit_fp};
 use dsig_lattice_pcs::params::{AkitaParams, GENERAL_LIMBS, LEAF_SCALARS_PER_RING, LIMB_BITS};
 use dsig_lattice_pcs::prover::prove_open;
 use dsig_lattice_pcs::ring71::{DEG71, Ring71Coeff, Ring71Ntt, decompose_balanced71_into, dot71};
@@ -72,8 +72,8 @@ fn bench_scale(log_n: usize) {
     let mut rng = XofRng::from_seed([7; 32]);
     let evals: Vec<Fp> = (0..n).map(|_| rng.fp()).collect();
 
-    let (c_simd_ms, st_simd) = best_of(3, || commit_fp(&params, &evals, [0x33; 32]));
-    let (c_ntt_ms, st_ntt) = best_of(3, || commit_fp_ntt(&params, &evals, [0x33; 32]));
+    let (c_simd_ms, st_simd) = best_of(3, || commit_fp_int16(&params, &evals, [0x33; 32]));
+    let (c_ntt_ms, st_ntt) = best_of(3, || commit_fp(&params, &evals, [0x33; 32]));
     assert_eq!(st_simd.root, st_ntt.root);
     assert_eq!(st_simd.tier1, st_ntt.tier1);
 
@@ -84,10 +84,10 @@ fn bench_scale(log_n: usize) {
     let point: Vec<Ext5> = (0..log_n).map(|_| srng.ext5()).collect();
     let (p_ms, (_, pf)) = best_of(2, || {
         let mut tr = Transcript::new(b"bench-fp");
-        prove_open(&params, &st_simd, &point, &mut tr)
+        prove_open(&params, &st_simd, &point, &mut tr).unwrap()
     });
     println!(
-        "2^{log_n} ({}x{}, k0={}, k1={}): commit_fp(SIMD) {c_simd_ms:.1} ms vs commit_fp_ntt {c_ntt_ms:.1} ms | prove {p_ms:.1} ms | proof {:.1} KiB",
+        "2^{log_n} ({}x{}, k0={}, k1={}): commit_fp_int16 {c_simd_ms:.1} ms vs commit_fp_ntt {c_ntt_ms:.1} ms | prove {p_ms:.1} ms | proof {:.1} KiB",
         params.shape.m_rows,
         params.shape.n_col,
         params.shape.kappa_0,

@@ -89,7 +89,7 @@ fn assert_model(cnf: &Cnf) {
 // ---- ports of the Lean teeth and guards ----
 
 #[test]
-fn tooth_non_rup_clause_rejected() {
+fn regression_non_rup_clause_rejected() {
     assert!(!check_lrat_unsat(
         &[vec![(0, true), (1, true)]],
         &[add(2, vec![], vec![1])]
@@ -138,7 +138,7 @@ fn guard_id_zero_rejected() {
 }
 
 #[test]
-fn tooth_negative_farkas_multiplier_unsound() {
+fn regression_negative_farkas_multiplier_unsound() {
     let r = Inequality {
         coeff: vec![0],
         bound: 1,
@@ -195,7 +195,7 @@ fn chain_refutation_accepted() {
 }
 
 #[test]
-fn tooth_dropped_hint_rejected() {
+fn regression_dropped_hint_rejected() {
     let f = vec![
         vec![(0, true)],
         vec![(0, false), (1, true)],
@@ -216,7 +216,7 @@ fn tooth_dropped_hint_rejected() {
 }
 
 #[test]
-fn tooth_dropped_hint_from_synthesized_proof_rejected() {
+fn regression_dropped_hint_from_synthesized_proof_rejected() {
     let cnf = pigeonhole(2);
     let proof = assert_refuted(&cnf);
     for (k, s) in proof.iter().enumerate() {
@@ -238,7 +238,7 @@ fn tooth_dropped_hint_from_synthesized_proof_rejected() {
 }
 
 #[test]
-fn tooth_non_unit_hint_order_rejected() {
+fn regression_non_unit_hint_order_rejected() {
     assert!(!check_lrat_unsat(
         &chain_cnf(),
         &[add(4, vec![], vec![2, 1, 3])]
@@ -246,7 +246,7 @@ fn tooth_non_unit_hint_order_rejected() {
 }
 
 #[test]
-fn tooth_hint_after_conflict_rejected() {
+fn regression_hint_after_conflict_rejected() {
     assert!(!check_lrat_unsat(
         &chain_cnf(),
         &[add(4, vec![], vec![1, 2, 3, 1])]
@@ -254,7 +254,7 @@ fn tooth_hint_after_conflict_rejected() {
 }
 
 #[test]
-fn tooth_deleted_clause_hint_rejected() {
+fn regression_deleted_clause_hint_rejected() {
     assert!(!check_lrat_unsat(
         &chain_cnf(),
         &[del(vec![1]), add(4, vec![], vec![1, 2, 3])]
@@ -262,7 +262,7 @@ fn tooth_deleted_clause_hint_rejected() {
 }
 
 #[test]
-fn tooth_non_increasing_id_rejected() {
+fn regression_non_increasing_id_rejected() {
     let good = [
         add(4, vec![(1, true)], vec![1, 2]),
         add(5, vec![], vec![1, 4, 3]),
@@ -278,7 +278,7 @@ fn tooth_non_increasing_id_rejected() {
 }
 
 #[test]
-fn tooth_empty_clause_not_last_rejected() {
+fn regression_empty_clause_not_last_rejected() {
     assert!(!check_lrat_unsat(
         &chain_cnf(),
         &[add(4, vec![], vec![1, 2, 3]), del(vec![2])]
@@ -286,13 +286,13 @@ fn tooth_empty_clause_not_last_rejected() {
 }
 
 #[test]
-fn tooth_empty_proof_and_trailing_deletion_rejected() {
+fn regression_empty_proof_and_trailing_deletion_rejected() {
     assert!(!check_lrat_unsat(&[vec![]], &[]));
     assert!(!check_lrat_unsat(&chain_cnf(), &[del(vec![1])]));
 }
 
 #[test]
-fn tooth_duplicate_literal_counts_twice() {
+fn regression_duplicate_literal_counts_twice() {
     let f = vec![vec![(0, true), (0, true)], vec![(0, false)]];
     assert!(!check_lrat_unsat(&f, &[add(3, vec![], vec![1, 2])]));
     assert!(check_lrat_unsat(&f, &[add(3, vec![], vec![2, 1])]));
@@ -387,7 +387,7 @@ fn farkas_length_mismatch_rejected() {
 }
 
 #[test]
-fn tooth_negative_multiplier_on_feasible_system_rejected() {
+fn regression_negative_multiplier_on_feasible_system_rejected() {
     // x <= 1 and -x <= 0 are satisfied by x = 0; -1 * (x <= 1) + -1 * (-x <= 0) gives 0 <= -1.
     let rows = vec![row(&[1], 1), row(&[-1], 0)];
     let forged = combine(&rows, &[1, 1]).unwrap().unwrap();

@@ -1,13 +1,10 @@
-//! Private constraint IR loaded from canonical, pin-verified dCBOR or an authenticated
-//! compiled image of the same descriptor.
+//! Private constraint IR loaded from canonical, pin-verified dCBOR.
 
-mod cache;
 mod loader;
 
 use core::ops::{Add, Mul, Neg, Sub};
 use dsig_field::{Ext5, Fp, poly};
 
-pub use cache::IR_CACHE_PIN_DOMAIN;
 pub use loader::{DCBOR_PIN_DOMAIN, DescriptorError, canonical_dcbor_without};
 
 /// A loaded, validated descriptor.

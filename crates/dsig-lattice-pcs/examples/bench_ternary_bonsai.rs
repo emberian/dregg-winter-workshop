@@ -121,7 +121,7 @@ fn main() {
         let com_t_ms = tc.elapsed().as_secs_f64() * 1000.0;
 
         let tp = Instant::now();
-        let (v_t, pf_t) = prove_open(&params_n1, &st_t, &point, &mut Transcript::new(b"akita-t"));
+        let (v_t, pf_t) = prove_open(&params_n1, &st_t, &point, &mut Transcript::new(b"akita-t")).unwrap();
         let prv_t_ms = tp.elapsed().as_secs_f64() * 1000.0;
 
         let tv = Instant::now();
@@ -147,7 +147,7 @@ fn main() {
         let st_fp = commit_fp(&params_fp, &st_t.evals, [0x22; 32]);
         let com_f_ms = tc_f.elapsed().as_secs_f64() * 1000.0;
         let tp_f = Instant::now();
-        let (v_f, pf_f) = prove_open(&params_fp, &st_fp, &point, &mut Transcript::new(b"akita-fp"));
+        let (v_f, pf_f) = prove_open(&params_fp, &st_fp, &point, &mut Transcript::new(b"akita-fp")).unwrap();
         let prv_f_ms = tp_f.elapsed().as_secs_f64() * 1000.0;
         let tv_f = Instant::now();
         verify_open(
@@ -208,7 +208,7 @@ fn main() {
         let (st25, stats25) = commit_ternary_packed(&params_25, &tile_5120, [0x52; 32]);
         let com25_ms = tc.elapsed().as_secs_f64() * 1000.0;
         let tp = Instant::now();
-        let (v25, pf25) = prove_open(&params_25, &st25, &pt25, &mut Transcript::new(b"b5120x4096"));
+        let (v25, pf25) = prove_open(&params_25, &st25, &pt25, &mut Transcript::new(b"b5120x4096")).unwrap();
         let prv25_ms = tp.elapsed().as_secs_f64() * 1000.0;
         let tv = Instant::now();
         verify_open(&params_25, &st25.root, &pt25, v25, ColumnKind::Ternary, None, &pf25, &mut Transcript::new(b"b5120x4096"))
@@ -237,7 +237,7 @@ fn main() {
             .map(|s| akita_prover_state_bytes(s) as f64 / (1024.0 * 1024.0))
             .sum();
         let tp = Instant::now();
-        let (v_full, op_full) = tiled.prove_open_tiled(&params_25, &pt27, &mut Transcript::new(b"b5120x17408"));
+        let (v_full, op_full) = tiled.prove_open_tiled(&params_25, &pt27, &mut Transcript::new(b"b5120x17408")).unwrap();
         let prv_full_ms = tp.elapsed().as_secs_f64() * 1000.0;
         let tv = Instant::now();
         verify_open_tiled(

@@ -236,7 +236,7 @@ fn p256_trace_check_rejects_single_mutations() {
 }
 
 #[test]
-fn tooth_flipped_message_bit() {
+fn regression_flipped_message_bit() {
     for k in kats().iter().take(4) {
         let mut msg = k.msg.clone();
         if msg.is_empty() {
@@ -249,7 +249,7 @@ fn tooth_flipped_message_bit() {
 }
 
 #[test]
-fn tooth_r_plus_one_and_s_plus_one() {
+fn regression_r_plus_one_and_s_plus_one() {
     let k = &kats()[0];
     let pk = key(k);
     assert!(!verify(&pk, &k.msg, &add_small(&k.r, 1), &k.s));
@@ -259,7 +259,7 @@ fn tooth_r_plus_one_and_s_plus_one() {
 /// ECDSA is malleable: `(r, n - s)` verifies whenever `(r, s)` does, because `-R` has the
 /// same `x`. `verify_low_s` admits only the representative with `s <= (n-1)/2`.
 #[test]
-fn tooth_high_s_malleability() {
+fn regression_high_s_malleability() {
     for k in kats() {
         let pk = key(&k);
         let s2 = n_minus(&k.s);
@@ -271,7 +271,7 @@ fn tooth_high_s_malleability() {
 }
 
 #[test]
-fn tooth_scalar_out_of_range() {
+fn regression_scalar_out_of_range() {
     let k = &kats()[0];
     let pk = key(k);
     let d = sha256(&k.msg);
@@ -297,7 +297,7 @@ fn tooth_scalar_out_of_range() {
 }
 
 #[test]
-fn tooth_public_key_off_curve() {
+fn regression_public_key_off_curve() {
     for k in kats() {
         let mut pk = k.pk.clone();
         let y = U256::from_be_bytes(pk[33..65].try_into().unwrap())
@@ -335,7 +335,7 @@ fn tooth_public_key_off_curve() {
 }
 
 #[test]
-fn tooth_public_key_identity_and_bad_encodings() {
+fn regression_public_key_identity_and_bad_encodings() {
     assert!(PublicKey::from_sec1(&[0x00]).is_none());
     assert!(PublicKey::from_sec1(&[0x04; 65][..64]).is_none());
     assert!(PublicKey::from_sec1(&[]).is_none());
@@ -349,14 +349,14 @@ fn tooth_public_key_identity_and_bad_encodings() {
 }
 
 #[test]
-fn tooth_swapped_r_s() {
+fn regression_swapped_r_s() {
     for k in kats().iter().take(4) {
         assert!(!verify(&key(k), &k.msg, &k.s, &k.r), "{}", k.name);
     }
 }
 
 #[test]
-fn tooth_wrong_key() {
+fn regression_wrong_key() {
     let ks = kats();
     let other = key(&ks[3]);
     for k in ks.iter().take(3) {
