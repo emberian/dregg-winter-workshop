@@ -1,33 +1,32 @@
-# `keygate` — Non-Possession Solana AI Agent Vaults, `< 30 ms` PQ Guardrails & OS-Isolated Credential Broker
+# `keygate` — Non-Possession Credential Broker, Isolated Solana Signing & `< 30 ms` PQ Guardrails
 
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-34d399?style=flat-square)](LICENSE-APACHE)
 
-`keygate` is a Rust credential broker and non-possession signing boundary (`MIT OR Apache-2.0`) designed for autonomous AI agents operating with API secrets, Git/service tokens, and Solana treasury vaults.
+`keygate` is a Rust credential broker and non-possession signing boundary (`MIT OR Apache-2.0`) designed for autonomous AI agents operating with HTTPS/LLM API secrets, Git/service tokens, and Solana signing keys.
 
-An untrusted or prompt-injected AI agent **never possesses raw API keys or Ed25519 private keys** and **never constructs arbitrary upstream requests or raw Solana instructions**. Instead, the broker holds sealed secrets inside a hardened OS boundary, validates attenuable macaroons + `< 30 ms` post-quantum zero-knowledge guardrails + closed dCBOR action grammars + convex risk polytopes, durably journals every operation (`fdatasync` audit-before-effect), and cuts active SSE streams in microseconds on revocation or expiry.
+An untrusted or prompt-injected AI agent **never possesses raw API keys or Ed25519 private keys** and **never constructs arbitrary upstream requests or raw Solana instructions**. Instead, the broker holds sealed secrets inside a hardened OS boundary, enforces attenuable macaroons + `< 30 ms` post-quantum zero-knowledge guardrails + strict typed Solana spending/allowlist limits, durably journals every operation (`fdatasync` audit-before-effect), and cuts active SSE streams in microseconds on revocation or expiry.
 
 ---
 
 ## Why `keygate` exists
 
 1. **Giving an AI agent a raw API key or Solana hot-wallet key turns any prompt injection into total compromise.** `keygate` separates custody from agency: secrets stay in `SecretBytes` (`zeroize` on `Drop`, redacted `Debug`, no `Display`/`Serialize`) inside a non-dumpable broker process.
-2. **Regex prompt filters and free-text tool calls are easily bypassed.** For HTTPS/LLM traffic, `keygate` enforces Lean-pinned post-quantum zero-knowledge NFA-absence receipts (`KGR1`) at admission (`16.51 ms` median). For Solana agent vaults, `keygate-solana-policy` restricts agents to a closed 3-tag deterministic CBOR tree automaton (`DcborTreeAut`) checked against an owner-signed convex risk polytope (`A x' <= b`) with explicit Farkas dual & primal slack witnesses.
+2. **Regex prompt filters and free-text tool calls are easily bypassed.** For HTTPS/LLM traffic, `keygate` enforces Lean-pinned post-quantum zero-knowledge NFA-absence receipts (`KGR1`) at admission (`16.51 ms` median). For Solana signing, `keygate-solana-policy` restricts agents to a closed 3-tag deterministic CBOR action grammar (`DcborTreeAut`) checked against owner-signed spending caps, slippage floors, drawdown limits, and pool allowlists inside the isolated broker process.
 3. **Streamed APIs and crash recovery create silent double-spend and secret-echo hazards.** `keygate` uses a durable ticket journal for exact retries (`Uncertain` outcomes fail closed), zero-disk-polling in-memory stream revocation (`< 100 µs` wake), and a cross-chunk suffix-automaton response guard that withholds credential reflections even across retired/rotated secrets.
 
 ---
 
 ## What actually ships today
 
-### 1. Non-Possession Solana AI Agent Vault Boundary (`keygate-solana-policy`, `keygate-broker::solana_vault`)
-- **Closed dCBOR action automaton (`DcborTreeAut`)**: accepts only three canonical, zero-free-text typed actions (`TAG_SWAP_PINNED`, `TAG_REBALANCE_POLYTOPE`, `TAG_EMERGENCY_PAUSE`). Arbitrary instructions, unknown CBOR tags, unpinned pools, and free-text memos are rejected before policy evaluation.
-- **Deterministic mathematical risk invariants (`PolicyEngine`)**:
-  - Owner-signed `SignedVaultPolicy` bound to `vault_id`, `owner_pubkey`, and `broker_pubkey`.
-  - Pinned DEX pool allowlist + exact integer oracle slippage floor (`ceil_bps_floor`).
-  - Monotonically ratcheted high-water-mark cumulative drawdown limit (blocks slow-bleed drains).
-  - Sliding-window slot velocity cap + epoch spend cap (blocks burst drains).
-  - Convex risk polytope `A x' <= b` over up to `MAX_ASSETS` portfolio balances with explicit primal slack & Farkas dual witness (`PolytopeWitness`).
-  - Policy-drift lock: `PreparedAction` binds `policy_version`, `policy_hash`, `pre_balances`, `oracle_prices`, and `executed_amount_out`, and `PolicyEngine::commit()` refuses stale prepared actions after any owner-signed policy update (`rejects_stale_prepared_action_after_policy_update`).
-- **Audit-before-effect `ExecuteTypedActionArgs` signing (`SolanaVaultSigner`)**: persists an `fdatasync`ed `AuditEvent::Begin` to the `0600` audit log *before* committing policy state or emitting & Ed25519-signing canonical `ExecuteTypedActionWire` instruction bytes (`IX_EXECUTE_TYPED_ACTION = 2u8`, matching [`dreggference-agent-vault`](https://github.com/emberian/dreggference) byte-for-byte) using the isolated key in `SecretBytes`.
+### 1. Process-Isolated Non-Possession Solana Signing & Spending Limits (`keygate-solana-policy`, `keygate-broker::solana_vault`)
+- **Zero key possession & closed typed actions (`DcborTreeAut`)**: the sandboxed agent never sees the Ed25519 signing seed (`SecretBytes`) and submits only canonical, zero-free-text typed actions (`SwapPinned`, `Rebalance`, `EmergencyPause`). Arbitrary instructions, unknown CBOR tags, unpinned pools, and free-text memos are rejected before policy evaluation.
+- **Owner-signed spending, velocity, drawdown & allowlist caps (`PolicyEngine`)**:
+  - Owner-signed policy bound to `vault_id`, `owner_pubkey`, and `broker_pubkey`.
+  - Pinned DEX pool allowlist + exact integer slippage floor (`ceil_bps_floor`).
+  - Monotonically ratcheted high-water-mark cumulative drawdown floor (blocks slow-bleed drains).
+  - Per-action notional cap, sliding-window slot velocity cap, epoch spend cap, and per-asset position/concentration limits checked in overflow-safe `i128` arithmetic.
+  - Policy-update lock: `PreparedAction` binds `policy_version`, `policy_hash`, `pre_balances`, `oracle_prices`, and `executed_amount_out`, so `PolicyEngine::commit()` refuses stale prepared actions whenever the owner rotates limits (`rejects_stale_prepared_action_after_policy_update`).
+- **Audit-before-effect signing (`SolanaVaultSigner`)**: persists an `fdatasync`ed `AuditEvent::Begin` to the `0600` audit log *before* committing policy state or signing the canonical action payload with the isolated Ed25519 key in `SecretBytes`.
 
 ### 2. `< 30 ms` Post-Quantum Guardrail Admission (`keygate-broker::guardrail`)
 - **`Caveat::GuardrailPolicy`** (macaroon binary tag 12, canonical 97 B) binds `(policy_id, descriptor_pin, verifier_pk)` to any attenuated token (`--guardrail-policy`, `--guardrail-descriptor-pin`, `--guardrail-pk`).
@@ -53,14 +52,14 @@ Three independent security hardening rounds (`46/46` mutation checks caught, `6/
 | **Stream revocation wake (in-memory)** | **`< 100 µs`** (`463 µs` median debug e2e) | `0` disk reads/decrypts per second on active SSE streams |
 | **Response guard scan throughput** | **`29–42 MiB/s`** per core | Release build; `50 µs`–`17 ms` automaton build up to `64 KiB` cap |
 | **Full-filesystem `ENOSPC` resilience (Linux `bwrap`)** | `799` audit + `405` tickets → `ENOSPC` | Zero torn records, zero false charges, clean replay on recovery |
-| **Hardening test suite (`HARDENING.md` + new suites)** | `163+` core/broker/CLI + `10` vault/PQ tests | `cargo clippy --workspace --all-targets -- -D warnings` clean |
+| **Hardening test suite (`HARDENING.md` + new suites)** | `163+` core/broker/CLI + `12` Solana/PQ tests | `cargo clippy --workspace --all-targets -- -D warnings` clean |
 
 ---
 
 ## Run in 3 Commands
 
 ```sh
-# 1. Run non-possession Solana Agent Vault policy, drawdown/velocity, polytope & broker signing tests
+# 1. Run non-possession Solana signing, spend/velocity/drawdown & allowlist broker tests
 cargo test --release -p keygate-solana-policy && cargo test --release -p keygate-broker --test solana_vault
 
 # 2. Run < 30 ms post-quantum AKIA NFA-absence + XMSS guardrail HTTP & Unix socket tests
@@ -76,7 +75,7 @@ cargo build --release --locked -p keygate && ./target/release/keygate --help
 
 ## Honest Threat Model & Explicit Boundaries
 
-1. **Solana Agent Vault on-chain settlement scope:** `SolanaVaultSigner` enforces the non-possession policy engine (including `policy_version`/`policy_hash` lock across `prepare`/`commit`) and directly emits & Ed25519-signs canonical `ExecuteTypedActionArgs` instruction wire bytes matching [`dreggference-agent-vault`](https://github.com/emberian/dreggference) byte-for-byte. However, RPC transaction submission lies with the caller, and `dreggference-agent-vault` is currently a Pinocchio SBF policy-guard PDA that validates signed state transitions without executing live SPL Token / DEX CPI or reading on-chain oracle accounts yet.
+1. **Solana signing boundary:** `keygate-solana-policy` + `SolanaVaultSigner` operate as an **off-chain process-isolated signing & policy boundary** inside `keygate-broker` (enforcing closed typed actions, spending/velocity/drawdown caps, pool allowlists, `policy_version`/`policy_hash` commit locks, and audit-before-effect). Callers supply authenticated balance/price snapshots and handle RPC submission; keygate itself does not submit Solana RPC transactions or replace on-chain program custody.
 2. **OS boundary requirement:** Run `keygate serve` under a dedicated OS user (`deployment = "separated"`, the default). Any process sharing the broker's UID can read the master key; `separated` mode refuses co-UID callers and plain-HTTP upstreams (`deployment = "development"` is for local testing only).
 3. **PQ guardrail body window:** The single-window `AKIA` NFA-absence circuit checks bodies up to `AKIA_MAX_BODY_BYTES = 128` bytes (larger bodies are rejected fail-closed under that policy so no trailing bytes go unchecked).
 4. **Response guard scope:** Defense in depth—catches any 16 consecutive bytes of a secret or fixed URL/JSON re-encodings; shorter fragments, base64, hex, or arbitrary encodings pass.
@@ -89,7 +88,7 @@ cargo build --release --locked -p keygate && ./target/release/keygate --help
 
 | Crate / File | Role |
 | --- | --- |
-| `crates/keygate-solana-policy` | Closed dCBOR `DcborTreeAut`, `VaultPolicy`, drawdown/velocity engine & convex risk polytope `A x' <= b` |
+| `crates/keygate-solana-policy` | Closed dCBOR `DcborTreeAut`, owner-signed policy, spend/velocity/drawdown caps & pool allowlists |
 | `crates/keygate-broker` | Async broker engine, `SolanaVaultSigner`, `PqGuardrailVerifier` (`KGR1`), Unix socket & HTTP gateway, Darwin/Linux hardening |
 | `crates/keygate-core` | Sealing, `SecretBytes`, attenuable macaroons (`GuardrailPolicy`), suffix-automaton guard, durable ticket journal & `0600` audit log |
 | `crates/keygate` | `keygate` CLI (`init`, `serve`, `set`, `mint`, `revoke`, `forget`) & `keygate-worker` (Bubblewrap / Seatbelt JS handler supervisor) |
@@ -101,13 +100,13 @@ cargo build --release --locked -p keygate && ./target/release/keygate --help
 
 | Repository | Role | Live Page |
 | --- | --- | --- |
-| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential inference marketplace, Dark FBA (`FBA1`), `PTJ1` fraud disputes & Agent Vault | [Explorer](https://emberian.github.io/dreggference/) |
-| [**`hfhss`**](https://github.com/emberian/hfhss) | Dark-PoUW blind encrypted inference, `Ext2` 3PC nonlinearities, `1,072 B` `ErasureReceipt`s & Lean proofs | [Live Verifier](https://emberian.github.io/hfhss/) |
+| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential inference marketplace, Dark FBA (`FBA1`) & `PTJ1` single-column fraud court | [Explorer](https://emberian.github.io/dreggference/) |
+| [**`hfhss`**](https://github.com/emberian/hfhss) | Dark-PoUW blind encrypted inference, `Ext2` 3PC, smudging-free threshold decrypt & `1,072 B` `ErasureReceipt`s | [Live Verifier](https://emberian.github.io/hfhss/) |
 | [**`llama-dark-pouw`**](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw) | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE & `LPN-PoUW` over 27B ternary models | — |
 | [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Law #1 Lean-emitted ZK coprocessors, shared bit-table spine & 3-custodian `Ext5` Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |
 | [**`panzk`**](https://github.com/emberian/panzk) | Pancake semantic zkVM + zero-knowledge WebAuthn ES256 passkey verifier (`113–132 ms` setup) | [Overview](https://emberian.github.io/panzk/) |
 | [**`qsag`**](https://github.com/emberian/qsag) | PQ threshold signing (`Cut-the-Hash`), `< 4.1 ms` Beam aggregation (`Hem` / `QSAGIVC2`) & 19-chain migration | [Overview](https://emberian.github.io/qsag/) |
-| **`keygate`** *(this repo)* | Non-possession credential broker, Solana Agent Vault risk-polytope engine & `< 30 ms` PQ guardrails | — |
+| **`keygate`** *(this repo)* | Non-possession credential broker, isolated Solana signing with spend/allowlist caps & `< 30 ms` PQ guardrails | — |
 
 ## License
 
