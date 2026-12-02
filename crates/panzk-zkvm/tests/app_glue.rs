@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use panzk_voleith::Params;
 use panzk_xorand::Circuit;
+use panzk_xorand::blake3::blake3_hash;
 use panzk_xorand::chacha20::chacha20_poly1305_encrypt;
 use panzk_zkvm::app_glue::{
     ChaCha20Poly1305Glue, CoprocKind, CoseKeyCommitmentGlue, GlueBuilder, GlueExp, GluePublicInputs,
@@ -191,4 +192,174 @@ fn chacha20_poly1305_and_dfa_one_line_ffi_roundtrip_and_falsifiers() {
     let mut bad_wit = GlueWitness::default();
     bad_wit.slices.insert(msg_slice, vec![u64::from_le_bytes(*b"[\"k\":1]\n")]);
     assert!(!compiled_dfa.check_witness(&pub_dfa, &bad_wit).unwrap());
+}
+
+#[test]
+fn rejects_mutated_aad_padding_bytes() {
+    // 5-byte TLS 1.3 AAD (`aad_bytes % 8 == 5 != 0`): trailing 3 bytes of `aad_vars[0]` and
+    // `aead_in_slice[6]` must be strictly zero-constrained.
+    let key = [0x42u8; 32];
+    let nonce = *b"tls13nonce00";
+    let aad = [0x17, 0x03, 0x03, 0x00, 0x18]; // 5 bytes
+    let pt = *b"12345678"; // 8 bytes
+    let (ct, tag) = chacha20_poly1305_encrypt(&key, &nonce, &aad, &pt);
+
+    let aead = ChaCha20Poly1305Glue::build(aad.len(), pt.len()).unwrap();
+    let (pub_in, wit) = aead.inputs_and_witness(&key, &nonce, &aad, &pt, &ct, &tag).unwrap();
+    let params = Params::faest_128f();
+    assert!(aead.compiled.check_witness(&pub_in, &wit).unwrap());
+    let proof = aead.compiled.prove(&params, &pub_in, &wit, [0x91; 32]).unwrap();
+    assert_eq!(aead.compiled.verify(&params, &pub_in, &proof), Ok(()));
+
+    // Mutate only trailing padding byte 7 (`bit 56`) of BOTH `aad_vars[0]` and `aead_in_slice[6]`:
+    // without F-2a this would forge a valid proof for non-canonical `pub_inputs`!
+    let mut forged_pub = pub_in.clone();
+    *forged_pub.vars.get_mut(&aead.aad_vars[0]).unwrap() |= 0xAAu64 << 56;
+    assert!(aead.compiled.verify(&params, &forged_pub, &proof).is_err());
+
+    let mut forged_wit = wit.clone();
+    forged_wit.slices.get_mut(&aead.aead_in_slice).unwrap()[6] |= 0xAAu64 << 56;
+    assert!(!aead.compiled.check_witness(&forged_pub, &forged_wit).unwrap());
+    assert!(aead.compiled.prove(&params, &forged_pub, &forged_wit, [0x92; 32]).is_err());
+}
+
+#[test]
+fn rejects_nonzero_high_nonce_bits() {
+    let key = [0x19u8; 32];
+    let nonce = *b"nonce_96bits";
+    let aad = *b"01234567"; // 8 bytes
+    let pt = *b"abcdefgh"; // 8 bytes
+    let (ct, tag) = chacha20_poly1305_encrypt(&key, &nonce, &aad, &pt);
+
+    let aead = ChaCha20Poly1305Glue::build(aad.len(), pt.len()).unwrap();
+    let (pub_in, wit) = aead.inputs_and_witness(&key, &nonce, &aad, &pt, &ct, &tag).unwrap();
+    let params = Params::faest_128f();
+    let proof = aead.compiled.prove(&params, &pub_in, &wit, [0x93; 32]).unwrap();
+    assert_eq!(aead.compiled.verify(&params, &pub_in, &proof), Ok(()));
+
+    // 1. Mutating upper 32 bits of `nonce_vars[1]` on a valid proof must fail verification.
+    let mut bad_pub = pub_in.clone();
+    *bad_pub.vars.get_mut(&aead.nonce_vars[1]).unwrap() |= 1u64 << 32;
+    assert!(aead.compiled.verify(&params, &bad_pub, &proof).is_err());
+
+    // 2. Setting upper 32 bits of BOTH `nonce_vars[1]` and `aead_in_slice[5]` must fail witness check.
+    let mut bad_wit = wit.clone();
+    bad_wit.slices.get_mut(&aead.aead_in_slice).unwrap()[5] |= 1u64 << 32;
+    assert!(!aead.compiled.check_witness(&bad_pub, &bad_wit).unwrap());
+    assert!(aead.compiled.prove(&params, &bad_pub, &bad_wit, [0x94; 32]).is_err());
+}
+
+#[test]
+fn preserves_sec_var_read_before_reassign() {
+    // `s` is a secret input read FIRST (`pub_initial_plus_5 == s + 5`), then reassigned
+    // (`s = s + 10`), then read again (`pub_updated == s`). Also verifies that assigning to a
+    // `Qual::Pub` variable constrains rather than silently overwriting it!
+    let mut b = GlueBuilder::new();
+    let pub_init = b.pub_var("pub_init");
+    let pub_updated = b.pub_var("pub_updated");
+    let s = b.sec_var("s");
+
+    b.assert_eq(GlueExp::add(GlueExp::var(s), GlueExp::konst(5)), GlueExp::var(pub_init));
+    b.assign(s, GlueExp::add(GlueExp::var(s), GlueExp::konst(10)));
+    b.assign(pub_updated, GlueExp::var(s));
+    let compiled = b.build().compile().unwrap();
+    assert!(compiled.var_input_base(s).is_some(), "sec var read before write must get input wires");
+
+    let params = Params::faest_128f();
+    let mut pub_in = GluePublicInputs::default();
+    pub_in.vars.insert(pub_init, 105); // 100 + 5
+    pub_in.vars.insert(pub_updated, 110); // 100 + 10
+    let mut wit = GlueWitness::default();
+    wit.vars.insert(s, 100);
+
+    assert!(compiled.check_witness(&pub_in, &wit).unwrap());
+    let proof = compiled.prove(&params, &pub_in, &wit, [0x95; 32]).unwrap();
+    assert_eq!(compiled.verify(&params, &pub_in, &proof), Ok(()));
+
+    // Wrong `pub_init` (`0 + 5 = 5` if `s` had been zero-initialized) is rejected!
+    let mut zero_init_pub = GluePublicInputs::default();
+    zero_init_pub.vars.insert(pub_init, 5);
+    zero_init_pub.vars.insert(pub_updated, 10);
+    assert!(!compiled.check_witness(&zero_init_pub, &wit).unwrap());
+
+    // Wrong `pub_updated` (if `b.assign(pub_updated, ...)` had silently overwritten `pub_updated`!) is rejected!
+    let mut forged_pub = pub_in.clone();
+    forged_pub.vars.insert(pub_updated, 999);
+    assert!(!compiled.check_witness(&forged_pub, &wit).unwrap());
+    assert!(compiled.verify(&params, &forged_pub, &proof).is_err());
+}
+
+#[test]
+fn propagates_store_into_ffi_witness() {
+    // Compute secret words via `Assign` + `Store` into a `sec_slice` and feed directly into `@blake3`!
+    let mut b = GlueBuilder::new();
+    let expected_dig: [_; 4] = core::array::from_fn(|i| b.pub_var(format!("dig_{i}")));
+    let secret_seed = b.sec_var("seed");
+    let scratch_in = b.sec_slice("scratch_in", 2); // 16 bytes
+    let digest_out = b.sec_slice("digest_out", 4);
+
+    b.store_word(scratch_in, 0, GlueExp::add(GlueExp::var(secret_seed), GlueExp::konst(0x1111_2222_3333_4444)));
+    b.store_word(scratch_in, 1, GlueExp::xor(GlueExp::var(secret_seed), GlueExp::konst(0xAAAA_BBBB_CCCC_DDDD)));
+    b.ffi(CoprocKind::Blake3 { in_bytes: 16 }, scratch_in, digest_out);
+    for (i, &dv) in expected_dig.iter().enumerate() {
+        let w = b.load_word(digest_out, i, format!("out_{i}"));
+        b.assert_eq(GlueExp::var(w), GlueExp::var(dv));
+    }
+    let compiled = b.build().compile().unwrap();
+    assert!(compiled.slice_input_base(scratch_in).is_none(), "fully Store-populated slice needs zero input wires");
+
+    let seed_val = 0x0102_0304_0506_0708u64;
+    let w0 = seed_val.wrapping_add(0x1111_2222_3333_4444);
+    let w1 = seed_val ^ 0xAAAA_BBBB_CCCC_DDDD;
+    let mut msg = [0u8; 16];
+    msg[0..8].copy_from_slice(&w0.to_le_bytes());
+    msg[8..16].copy_from_slice(&w1.to_le_bytes());
+    let dig = blake3_hash(&msg);
+
+    let mut pub_in = GluePublicInputs::default();
+    for (i, &dv) in expected_dig.iter().enumerate() {
+        pub_in.vars.insert(dv, u64::from_le_bytes(dig[8 * i..8 * i + 8].try_into().unwrap()));
+    }
+    let mut wit = GlueWitness::default();
+    wit.vars.insert(secret_seed, seed_val);
+
+    let params = Params::faest_128f();
+    assert!(compiled.check_witness(&pub_in, &wit).unwrap());
+    let proof = compiled.prove(&params, &pub_in, &wit, [0x96; 32]).unwrap();
+    assert_eq!(compiled.verify(&params, &pub_in, &proof), Ok(()));
+}
+
+#[test]
+fn rejects_out_of_bounds_mux_index() {
+    // Use an unguarded `sec_var` as `idx_var` in `mux_select` (3 candidates, `count = 3`):
+    // `idx_var >= 3` must NEVER silently evaluate to `0`!
+    let mut b = GlueBuilder::new();
+    let pub_out = b.pub_var("out");
+    let idx = b.sec_var("idx");
+    let c0 = b.sec_var("c0");
+    let c1 = b.sec_var("c1");
+    let c2 = b.sec_var("c2");
+    let sel = b.mux_select(idx, vec![c0, c1, c2], "sel");
+    b.assert_eq(GlueExp::var(sel), GlueExp::var(pub_out));
+    let compiled = b.build().compile().unwrap();
+
+    let params = Params::faest_128f();
+    let mut wit = GlueWitness::default();
+    wit.vars.insert(c0, 11);
+    wit.vars.insert(c1, 22);
+    wit.vars.insert(c2, 33);
+    wit.vars.insert(idx, 2);
+    let mut pub_ok = GluePublicInputs::default();
+    pub_ok.vars.insert(pub_out, 33);
+    assert!(compiled.check_witness(&pub_ok, &wit).unwrap());
+    let proof = compiled.prove(&params, &pub_ok, &wit, [0x97; 32]).unwrap();
+    assert_eq!(compiled.verify(&params, &pub_ok, &proof), Ok(()));
+
+    // Out-of-bounds `idx = 3` claiming `out = 0` must be strictly rejected!
+    let mut oob_wit = wit.clone();
+    oob_wit.vars.insert(idx, 3);
+    let mut pub_zero = GluePublicInputs::default();
+    pub_zero.vars.insert(pub_out, 0);
+    assert!(!compiled.check_witness(&pub_zero, &oob_wit).unwrap());
+    assert!(compiled.prove(&params, &pub_zero, &oob_wit, [0x98; 32]).is_err());
 }

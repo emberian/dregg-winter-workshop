@@ -94,7 +94,7 @@ fn honest_and_wrong_digest() {
 /// defines that output wire does not. The outer zero-check rejects; without its final check the
 /// whole proof, opening included, is accepted.
 #[test]
-fn tooth_outer_check() {
+fn falsifier_outer_check_rejects_broken_row() {
     let s = Setup::new();
     let blk = block(3);
     let mut h = H0;
@@ -123,7 +123,7 @@ fn tooth_outer_check() {
 /// its final check passes. They are not the vectors the table determines: the inner sumcheck
 /// rejects; without its final check the whole proof is accepted.
 #[test]
-fn tooth_inner_check() {
+fn falsifier_inner_check_rejects_lying_row_vectors() {
     let s = Setup::new();
     let blk = block(5);
     let mut h = H0;

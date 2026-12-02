@@ -1,21 +1,22 @@
 //! Official BLAKE3 and IETF RFC 8439 `ChaCha20-Poly1305` test vectors, plain (`XorAndCo`) and
-//! zero-knowledge (`XorAndZkCo`) `dsig-spine` proofs, and `#tooth` soundness / tamper tests.
+//! zero-knowledge (`XorAndZkCo`) `dsig-spine` proofs, and soundness / tamper falsifier tests.
 
 use dsig_binfield::{BinExt, BinTarget};
 use dsig_field::rng::XofRng;
 use panzk_xorand::blake3::{
     BLAKE3_INPUT_BITS, BLAKE3_OUTPUT_BITS, CHUNK_END, CHUNK_LEN, CHUNK_START, IV, KEYED_HASH,
     PARENT, ROOT, blake3_compress, blake3_derive_key, blake3_hash, blake3_hash_trace,
-    blake3_inputs, blake3_keyed_hash, blake3_output_words, compress_words, prove_blake3_compress,
-    prove_blake3_compress_zk, verify_blake3_compress, verify_blake3_compress_zk,
-    words_from_le_block, xof_output,
+    blake3_inputs, blake3_keyed_hash, blake3_output_words, blake3_statement_bytes, compress_words,
+    prove_blake3_compress, prove_blake3_compress_zk, verify_blake3_compress,
+    verify_blake3_compress_zk, words_from_le_block, xof_output,
 };
 use panzk_xorand::chacha20::{
     CHACHA20_INPUT_BITS, CHACHA20_OUTPUT_BITS, POLY1305_INPUT_BITS, POLY1305_OUTPUT_BITS,
-    chacha20_block_bytes, chacha20_inputs, chacha20_output_bytes, chacha20_poly1305_encrypt,
-    chacha20_xor, chacha20_xor_block, clamp_poly1305_r, poly1305_mac, poly1305_step,
-    poly1305_step_inputs, poly1305_step_outputs, poly1305_step_ref, prove_chacha20_poly1305,
-    prove_chacha20_poly1305_zk, verify_chacha20_poly1305, verify_chacha20_poly1305_zk,
+    aead_statement_bytes, chacha20_block_bytes, chacha20_inputs, chacha20_output_bytes,
+    chacha20_poly1305_encrypt, chacha20_xor, chacha20_xor_block, clamp_poly1305_r, poly1305_mac,
+    poly1305_step, poly1305_step_inputs, poly1305_step_outputs, poly1305_step_ref,
+    prove_chacha20_poly1305, prove_chacha20_poly1305_zk, verify_chacha20_poly1305,
+    verify_chacha20_poly1305_zk,
 };
 use panzk_xorand::{Circuit, Lin};
 
@@ -159,7 +160,7 @@ fn blake3_circuit_shape_and_official_vectors() {
 }
 
 #[test]
-fn tooth_blake3_carry_drop_forges_digest_and_circuit_rejects() {
+fn falsifier_blake3_carry_drop_forges_digest_and_circuit_rejects() {
     let c = blake3_compress();
     // Locate the first non-trivial carry row (`a` and `b` non-empty, `c` >= 5 terms).
     let k = (0..c.rows().len())
@@ -213,14 +214,14 @@ fn tooth_blake3_carry_drop_forges_digest_and_circuit_rejects() {
 }
 
 #[test]
-fn blake3_spine_plain_and_zk_prove_and_tooth_reject_tampering() {
+fn blake3_spine_plain_and_zk_prove_and_reject_tampering() {
     let mut rng = XofRng::from_seed([0x31; 32]);
     let mut secret_block = [0u8; 64];
     secret_block[..3].copy_from_slice(b"abc");
     let flags = CHUNK_START | CHUNK_END | ROOT;
     let target = BinTarget::Qrom128;
 
-    // 1. Plain `XorAndCo` proof + `#tooth` tamper checks:
+    // 1. Plain `XorAndCo` proof + tamper falsifier checks:
     let (digest, proof) = prove_blake3_compress(&IV, &secret_block, 0, 3, flags, target, &mut rng).unwrap();
     assert_eq!(
         hex_of(&digest),
@@ -230,7 +231,19 @@ fn blake3_spine_plain_and_zk_prove_and_tooth_reject_tampering() {
 
     let mut bad_digest = digest;
     bad_digest[11] ^= 0x04;
-    assert!(verify_blake3_compress(&IV, 0, 3, flags, &bad_digest, &proof, target).is_err());
+    let err_plain = verify_blake3_compress(&IV, 0, 3, flags, &bad_digest, &proof, target).unwrap_err();
+    assert!(
+        err_plain.contains("Outer"),
+        "Round-0 Fiat-Shamir binding must reject tampered public digest at the very first sumcheck: {err_plain}"
+    );
+    let mut bad_cv = IV;
+    bad_cv[0] ^= 1;
+    assert!(
+        verify_blake3_compress(&bad_cv, 0, 3, flags, &digest, &proof, target)
+            .unwrap_err()
+            .contains("Outer"),
+        "wrong chaining value must reject in Round-0 sumcheck"
+    );
     assert!(verify_blake3_compress(&IV, 1, 3, flags, &digest, &proof, target).is_err(), "wrong counter must reject");
     assert!(verify_blake3_compress(&IV, 0, 4, flags, &digest, &proof, target).is_err(), "wrong block_len must reject");
     assert!(
@@ -241,12 +254,24 @@ fn blake3_spine_plain_and_zk_prove_and_tooth_reject_tampering() {
     bad_proof.co_proof.finals[0] += BinExt::ONE;
     assert!(verify_blake3_compress(&IV, 0, 3, flags, &digest, &bad_proof, target).is_err());
 
-    // 2. Zero-knowledge `XorAndZkCo` proof + `#tooth` tamper checks:
+    // 2. Zero-knowledge `XorAndZkCo` proof + tamper falsifier checks:
     let (zk_digest, zk_proof) = prove_blake3_compress_zk(&IV, &secret_block, 0, 3, flags, &mut rng).unwrap();
     assert_eq!(zk_digest, digest);
     verify_blake3_compress_zk(&IV, 0, 3, flags, &zk_digest, &zk_proof).unwrap();
 
-    assert!(verify_blake3_compress_zk(&IV, 0, 3, flags, &bad_digest, &zk_proof).is_err());
+    let err_zk = verify_blake3_compress_zk(&IV, 0, 3, flags, &bad_digest, &zk_proof).unwrap_err();
+    assert!(
+        err_zk.contains("Outer"),
+        "Round-0 ZK Fiat-Shamir binding must reject tampered digest in XorAndZkCo before WiringZk: {err_zk}"
+    );
+    assert!(
+        verify_blake3_compress_zk(&bad_cv, 0, 3, flags, &zk_digest, &zk_proof)
+            .unwrap_err()
+            .contains("Outer"),
+        "wrong CV must reject in Round-0 ZK sumcheck"
+    );
+    assert!(verify_blake3_compress_zk(&IV, 1, 3, flags, &zk_digest, &zk_proof).is_err());
+    assert!(verify_blake3_compress_zk(&IV, 0, 4, flags, &zk_digest, &zk_proof).is_err());
     assert!(verify_blake3_compress_zk(&IV, 0, 3, flags ^ ROOT, &zk_digest, &zk_proof).is_err());
     let mut bad_zk = zk_proof.clone();
     bad_zk.co_proof.finals[1] += BinExt::ONE;
@@ -357,11 +382,11 @@ fn rfc8439_chacha20_block_encryption_and_poly1305_vectors() {
     assert_eq!(&got_tag[..], &want_aead_tag[..]);
 }
 
-/// `#tooth`: `t2 in [2^130 - 5, 2^130 - 1]` must trigger the final `u = t2 + 5` conditional
+/// Falsifier: `t2 in [2^130 - 5, 2^130 - 1]` must trigger the final `u = t2 + 5` conditional
 /// subtraction in `poly1305_step` (`r = 1`, `acc_in = 2^130 - 6`, `block = 1` -> `prod = 2^130 - 5 ≡ 0`!).
 /// Omitting the final conditional subtraction leaves `acc_out = 2^130 - 5`, forging a wrong MAC tag!
 #[test]
-fn tooth_poly1305_near_modulus_canonical_reduction_and_clamping() {
+fn falsifier_poly1305_near_modulus_canonical_reduction_and_clamping() {
     let p_circ = poly1305_step();
     let mut r_raw = [0u8; 16];
     r_raw[0] = 1;
@@ -418,19 +443,24 @@ fn chacha20_poly1305_aead_spine_plain_and_zk_prove_rfc8439_and_reject_tampering(
     assert_eq!(tag, want_tag);
     verify_chacha20_poly1305(&aead_nonce, &aad, &ct, &tag, &proof, target).unwrap();
 
-    // `#tooth` tamper checks on plain AEAD proof:
+    // Tamper falsifier checks on plain AEAD proof (verifying Round-0 Fiat-Shamir binding rejects
+    // at segment 0 `Outer` sumcheck before `Wiring` runs):
     let mut bad_ct = ct.clone();
     bad_ct[50] ^= 0x01;
-    assert!(verify_chacha20_poly1305(&aead_nonce, &aad, &bad_ct, &tag, &proof, target).is_err(), "1-bit ciphertext tamper rejected");
+    let err_ct = verify_chacha20_poly1305(&aead_nonce, &aad, &bad_ct, &tag, &proof, target).unwrap_err();
+    assert!(err_ct.contains("Outer"), "1-bit ciphertext tamper rejected in Round-0 sumcheck: {err_ct}");
     let mut bad_aad = aad.clone();
     bad_aad[3] ^= 0x80;
-    assert!(verify_chacha20_poly1305(&aead_nonce, &bad_aad, &ct, &tag, &proof, target).is_err(), "1-bit AAD tamper rejected");
+    let err_aad = verify_chacha20_poly1305(&aead_nonce, &bad_aad, &ct, &tag, &proof, target).unwrap_err();
+    assert!(err_aad.contains("Outer"), "1-bit AAD tamper rejected in Round-0 sumcheck: {err_aad}");
     let mut bad_tag = tag;
     bad_tag[15] ^= 0x01;
-    assert!(verify_chacha20_poly1305(&aead_nonce, &aad, &ct, &bad_tag, &proof, target).is_err(), "1-bit Poly1305 tag tamper rejected");
+    let err_tag = verify_chacha20_poly1305(&aead_nonce, &aad, &ct, &bad_tag, &proof, target).unwrap_err();
+    assert!(err_tag.contains("Outer"), "1-bit Poly1305 tag tamper rejected in Round-0 sumcheck: {err_tag}");
     let mut bad_nonce = aead_nonce;
     bad_nonce[0] ^= 0x01;
-    assert!(verify_chacha20_poly1305(&bad_nonce, &aad, &ct, &tag, &proof, target).is_err(), "1-bit nonce tamper rejected");
+    let err_nonce = verify_chacha20_poly1305(&bad_nonce, &aad, &ct, &tag, &proof, target).unwrap_err();
+    assert!(err_nonce.contains("Outer"), "1-bit nonce tamper rejected in Round-0 sumcheck: {err_nonce}");
 
     // Zero-knowledge `XorAndZkCo` AEAD proof (32-byte secret message + 12-byte AAD -> 2 ChaCha20
     // segments + 4 Poly1305 segments, hiding key, OTK, and plaintext):
@@ -442,14 +472,57 @@ fn chacha20_poly1305_aead_spine_plain_and_zk_prove_rfc8439_and_reject_tampering(
     assert_eq!(zk_tag, ref_tag);
     verify_chacha20_poly1305_zk(&aead_nonce, &aad, &zk_ct, &zk_tag, &zk_proof).unwrap();
 
-    // `#tooth` tamper checks on zero-knowledge AEAD proof:
+    // Tamper falsifier checks on zero-knowledge AEAD proof (Round-0 Fiat-Shamir binding):
     let mut bad_zk_tag = zk_tag;
     bad_zk_tag[0] ^= 1;
-    assert!(verify_chacha20_poly1305_zk(&aead_nonce, &aad, &zk_ct, &bad_zk_tag, &zk_proof).is_err());
+    let zk_err_tag = verify_chacha20_poly1305_zk(&aead_nonce, &aad, &zk_ct, &bad_zk_tag, &zk_proof).unwrap_err();
+    assert!(zk_err_tag.contains("Outer"), "1-bit ZK tag tamper rejected in Round-0 sumcheck: {zk_err_tag}");
     let mut bad_zk_ct = zk_ct.clone();
     bad_zk_ct[17] ^= 0x20;
-    assert!(verify_chacha20_poly1305_zk(&aead_nonce, &aad, &bad_zk_ct, &zk_tag, &zk_proof).is_err());
+    let zk_err_ct = verify_chacha20_poly1305_zk(&aead_nonce, &aad, &bad_zk_ct, &zk_tag, &zk_proof).unwrap_err();
+    assert!(zk_err_ct.contains("Outer"), "1-bit ZK ciphertext tamper rejected in Round-0 sumcheck: {zk_err_ct}");
+    let mut bad_zk_aad = aad.clone();
+    bad_zk_aad[0] ^= 0x01;
+    assert!(
+        verify_chacha20_poly1305_zk(&aead_nonce, &bad_zk_aad, &zk_ct, &zk_tag, &zk_proof)
+            .unwrap_err()
+            .contains("Outer")
+    );
+    let mut bad_zk_nonce = aead_nonce;
+    bad_zk_nonce[11] ^= 0x80;
+    assert!(
+        verify_chacha20_poly1305_zk(&bad_zk_nonce, &aad, &zk_ct, &zk_tag, &zk_proof)
+            .unwrap_err()
+            .contains("Outer")
+    );
     let mut bad_zk_proof = zk_proof.clone();
     bad_zk_proof.poly_proofs[0].finals[2] += BinExt::ONE;
     assert!(verify_chacha20_poly1305_zk(&aead_nonce, &aad, &zk_ct, &zk_tag, &bad_zk_proof).is_err());
+}
+
+#[test]
+fn round0_statement_serialization_is_collision_free_and_bijective() {
+    let digest = [0xAAu8; 32];
+    let s0 = blake3_statement_bytes(&IV, 7, 64, CHUNK_START | CHUNK_END | ROOT, &digest);
+    assert_eq!(s0.len(), 80);
+    // Every field flip produces a distinct 80-byte Round-0 statement.
+    let mut cv2 = IV;
+    cv2[7] ^= 1;
+    assert_ne!(s0, blake3_statement_bytes(&cv2, 7, 64, CHUNK_START | CHUNK_END | ROOT, &digest));
+    assert_ne!(s0, blake3_statement_bytes(&IV, 8, 64, CHUNK_START | CHUNK_END | ROOT, &digest));
+    assert_ne!(s0, blake3_statement_bytes(&IV, 7, 63, CHUNK_START | CHUNK_END | ROOT, &digest));
+    assert_ne!(s0, blake3_statement_bytes(&IV, 7, 64, CHUNK_START | CHUNK_END, &digest));
+    let mut d2 = digest;
+    d2[31] ^= 1;
+    assert_ne!(s0, blake3_statement_bytes(&IV, 7, 64, CHUNK_START | CHUNK_END | ROOT, &d2));
+
+    // Variable-length `aad` and `ciphertext` boundary shift (`"ab" || "c"` vs `"a" || "bc"`)
+    // cannot collide because both slices are framed with 8-byte LE lengths.
+    let nonce = [0x11u8; 12];
+    let tag = [0x22u8; 16];
+    let a0 = aead_statement_bytes(&nonce, b"ab", b"c", &tag);
+    let a1 = aead_statement_bytes(&nonce, b"a", b"bc", &tag);
+    assert_eq!(a0.len(), 12 + 8 + 2 + 8 + 1 + 16);
+    assert_eq!(a1.len(), a0.len());
+    assert_ne!(a0, a1, "length-framed AEAD statement bytes must prevent aad/ciphertext boundary collisions");
 }

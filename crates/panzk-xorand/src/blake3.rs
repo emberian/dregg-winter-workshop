@@ -453,6 +453,27 @@ pub fn blake3_chaining_words(bits: &[bool]) -> [u32; 8] {
 const BLAKE3_SPINE_DOMAIN: &[u8] = b"panzk-xorand/blake3-spine";
 const BLAKE3_ZK_DOMAIN: &[u8] = b"panzk-xorand/blake3-zk-spine";
 
+/// Canonical collision-free 80-byte Round-0 Fiat-Shamir serialization of a public BLAKE3
+/// compression statement: `cv[0..8]` (32B LE) || `counter` (8B LE) || `block_len` (4B LE) ||
+/// `flags` (4B LE) || `digest` (32B).
+pub fn blake3_statement_bytes(
+    cv: &[u32; 8],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+    digest: &[u8; 32],
+) -> [u8; 80] {
+    let mut out = [0u8; 80];
+    for (i, &w) in cv.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out[32..40].copy_from_slice(&counter.to_le_bytes());
+    out[40..44].copy_from_slice(&block_len.to_le_bytes());
+    out[44..48].copy_from_slice(&flags.to_le_bytes());
+    out[48..80].copy_from_slice(digest);
+    out
+}
+
 /// Plain binary-spine proof that a secret 64-byte block (with public `cv`, `counter`, `block_len`,
 /// `flags`) compresses under BLAKE3 to `digest`.
 #[derive(Clone, Debug)]
@@ -533,8 +554,9 @@ pub fn prove_blake3_compress(
 
     let mut words = vec![0u64; layout.words()];
     co.fill(&layout, &wires, &mut words);
+    let stmt = blake3_statement_bytes(cv, counter, block_len, flags, &digest);
     let mut t = BinTranscript::new(BLAKE3_SPINE_DOMAIN);
-    let mut prover = SpineProver::commit(layout, words, target, b"blake3", &mut t).map_err(|e| format!("{e:?}"))?;
+    let mut prover = SpineProver::commit(layout, words, target, &stmt, &mut t).map_err(|e| format!("{e:?}"))?;
     let co_proof = prover.run(&co, rng, &mut t).map_err(|e| format!("{e:?}"))?;
     let wiring_proof = prover.run(&wiring, rng, &mut t).map_err(|e| format!("{e:?}"))?;
     let opening = prover.open(&mut t).map_err(|e| format!("{e:?}"))?;
@@ -557,8 +579,9 @@ pub fn verify_blake3_compress(
     let mut wiring = Wiring::default();
     fix_blake3_public_statement(&mut wiring, |w| co.position(&layout, w), circuit, cv, counter, block_len, flags, digest);
 
+    let stmt = blake3_statement_bytes(cv, counter, block_len, flags, digest);
     let mut t = BinTranscript::new(BLAKE3_SPINE_DOMAIN);
-    let mut verifier = SpineVerifier::new(layout, &proof.opening.commitment, target, b"blake3", &mut t)
+    let mut verifier = SpineVerifier::new(layout, &proof.opening.commitment, target, &stmt, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     verifier.run(&co, &proof.co_proof, &mut t).map_err(|e| format!("{e:?}"))?;
     verifier.run(&wiring, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;
@@ -600,8 +623,9 @@ pub fn prove_blake3_compress_zk(
 
     let mut data = vec![0u64; layout.words()];
     co.fill(&layout, &wires, &mut data, rng);
+    let stmt = blake3_statement_bytes(cv, counter, block_len, flags, &digest);
     let mut t = BinTranscript::new(BLAKE3_ZK_DOMAIN);
-    let mut prover = ZkSpineProver::commit(layout, &data, &shapes, b"blake3-zk", rng, &mut t)
+    let mut prover = ZkSpineProver::commit(layout, &data, &shapes, &stmt, rng, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     let co_proof = prover.run(&co, rng, &mut t).map_err(|e| format!("{e:?}"))?;
     let wiring_proof = prover.run(&wz, rng, &mut t).map_err(|e| format!("{e:?}"))?;
@@ -629,8 +653,9 @@ pub fn verify_blake3_compress_zk(
         ZkCoProver::mask_degrees(&wz, &layout),
     ];
 
+    let stmt = blake3_statement_bytes(cv, counter, block_len, flags, digest);
     let mut t = BinTranscript::new(BLAKE3_ZK_DOMAIN);
-    let mut verifier = ZkSpineVerifier::new(layout, &shapes, &proof.opening, b"blake3-zk", &mut t)
+    let mut verifier = ZkSpineVerifier::new(layout, &shapes, &proof.opening, &stmt, &mut t)
         .map_err(|e| format!("{e:?}"))?;
     verifier.run(&co, &proof.co_proof, &mut t).map_err(|e| format!("{e:?}"))?;
     verifier.run(&wz, &proof.wiring_proof, &mut t).map_err(|e| format!("{e:?}"))?;
