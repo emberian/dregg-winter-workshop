@@ -14,6 +14,7 @@
 use std::sync::OnceLock;
 
 use dsig_certs::atl_tropical::Edge;
+use dsig_certs::buchi_progress::{BuchiGame, BuchiProgressCircuit, Player};
 use dsig_certs::datalog::{self, Columns, DatalogCircuit, Fact};
 use dsig_certs::farkas_circuit::FarkasCircuit;
 use dsig_certs::horn::{self, CfgCertificate, CtlCertificate, ENode, EgraphCertificate, Game, Kripke, NuCtlCertificate, ParityCertificate, build_gfp_witness};
@@ -39,6 +40,7 @@ macro_rules! circuit {
     };
 }
 
+circuit!(buchi: BuchiProgressCircuit = BuchiProgressCircuit::v16_e32_r64());
 circuit!(path: DatalogCircuit = DatalogCircuit::path());
 circuit!(rbac: DatalogCircuit = DatalogCircuit::rbac());
 circuit!(guard: StratCircuit = StratCircuit::guard());
@@ -121,6 +123,7 @@ pub fn entries() -> Vec<Entry> {
     let e = |name, path, cbor, descriptor, cases| Entry { name, path, cbor, heavy: false, descriptor, cases };
     vec![
         e("datalog_path", "crates/dsig-certs/descriptors/datalog_path.dsig.cbor", cbor(DatalogPath), (|| path().descriptor()) as fn() -> _, path_cases as fn() -> _),
+        e("buchi_progress", "crates/dsig-certs/descriptors/buchi_progress.dsig.cbor", cbor(BuchiProgress), || buchi().descriptor(), buchi_cases),
         e("datalog_rbac", "crates/dsig-certs/descriptors/datalog_rbac.dsig.cbor", cbor(DatalogRbac), || rbac().descriptor(), rbac_cases),
         e("strat_guard", "crates/dsig-certs/descriptors/strat_guard.dsig.cbor", cbor(StratGuard), || guard().descriptor(), guard_cases),
         e("policy_tool", "crates/dsig-certs/descriptors/policy_tool.dsig.cbor", cbor(PolicyTool), || tool().descriptor(), tool_cases),
@@ -148,7 +151,7 @@ pub fn entries() -> Vec<Entry> {
             "crates/dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dsig.cbor",
             GFP_TOOTH_CBOR,
             || horn_pinned(gfp_tooth(), GFP_TOOTH_PIN, GFP_TOOTH_PINS),
-            gfp_tooth_cases,
+            gfp_regression_cases,
         ),
         e(
             "horn_ctl_nu",
@@ -381,13 +384,13 @@ fn farkas_cases() -> Vec<Case> {
     let p = dsig_field::fp::P as i128;
     vec![
         Case::honest(Cols::from_witness(&c.witness(&guard, &y))),
-        // `tooth_farkas_wrong_combination_rejected`: `y = 1, 1, 0` leaves `yᵀA ≠ 0`.
+        // `regression_farkas_wrong_combination_rejected`: `y = 1, 1, 0` leaves `yᵀA ≠ 0`.
         case("wrong_combination", Breaks::Constraint("linmem:farkas_sum"), c.witness(&guard, &pad8(&[1, 1, 0]))),
-        // `tooth_farkas_negative_multiplier_on_feasible_system_rejected`.
+        // `regression_farkas_negative_multiplier_on_feasible_system_rejected`.
         case("negative_multiplier", Breaks::Constraint("before:y_range"), c.witness(&feasible, &pad8(&[-1, -1]))),
-        // `tooth_farkas_multiplier_wraparound_rejected`: `y = p - 1` is `-1` in the field.
+        // `regression_farkas_multiplier_wraparound_rejected`: `y = p - 1` is `-1` in the field.
         case("multiplier_wraparound", Breaks::Constraint("before:y_range"), c.witness(&feasible, &pad8(&[p - 1, p - 1]))),
-        // `tooth_farkas_nonnegative_bound_rejected`: `yᵀA = 0` but `yᵀb = 2`.
+        // `regression_farkas_nonnegative_bound_rejected`: `yᵀA = 0` but `yᵀb = 2`.
         case("nonnegative_bound", Breaks::Constraint("before:fb_negative"), c.witness(&loose, &pad8(&[1, 1]))),
     ]
 }
@@ -453,7 +456,7 @@ fn akia_cases() -> Vec<Case> {
     let clean = classes(b"deploy: region=us-east-1 user=AKIB0000 note='AKIA' then space AKI AKIAX");
     let wl = classes(b"aws_access_key_id = AKIAIOSFODNN7EXAMPLE");
     assert!(a.accepts(&wl));
-    // `tooth_akia_secret_scanner_proves_clean_document_and_rejects_leak`, forge 1: the sticky
+    // akia secret scanner proves clean document and rejects leak, forge 1: the sticky
     // accept state dropped everywhere.
     let mut dropped = forged_trace(c, &wl);
     for i in 0..c.capacity() {
@@ -469,7 +472,7 @@ fn akia_cases() -> Vec<Case> {
         restart.cur[i] = restart.nxt[i - 1].clone();
         restart.nxt[i] = restart.cur[i].clone();
     }
-    // `tooth_letterless_row_rejected`: row 3 of `AKIA1234` has no letter selected, skipping the
+    // `regression_letterless_row_rejected`: row 3 of `AKIA1234` has no letter selected, skipping the
     // `A` that completes `AKIA`.
     let w = classes(b"AKIA1234");
     let mut letterless = forged_trace(c, &w);
@@ -498,7 +501,7 @@ fn aws_cases() -> Vec<Case> {
     let w = classes.classify(b"aws_access_key_id = AKIAIOSFODNN7EXAMPLE\n");
     assert!(a.accepts(&w));
     let acc = a.accept().iter().next().expect("one accepting state");
-    // `tooth_user_regex_leak_cannot_be_hidden`: the accepting state dropped from every next set.
+    // `regression_user_regex_leak_cannot_be_hidden`: the accepting state dropped from every next set.
     let mut hidden = forged_trace(c, &w);
     let mut s = a.init().clone();
     for i in 0..c.capacity() {
@@ -534,17 +537,17 @@ fn triangle() -> Vec<Edge> {
 fn tropical_cases() -> Vec<Case> {
     let c = tropical();
     let (s, a) = c.synthesize(&triangle(), 0, 2).expect("certificate");
-    // `tooth_tropical_potential_off_by_one_on_one_edge_rejected`.
+    // `regression_tropical_potential_off_by_one_on_one_edge_rejected`.
     let mut off = a.clone();
     off.potential[1] += 1;
-    // `tooth_tropical_claimed_cost_below_shortest_rejected`: the goal potential lowered to the
+    // `regression_tropical_claimed_cost_below_shortest_rejected`: the goal potential lowered to the
     // lower public cost; every edge stays feasible, the path is not tight.
     let low = TropicalStatement { cost: s.cost - 1, ..s.clone() };
     let mut lowered = a.clone();
     lowered.potential[2] = low.cost;
-    // `tooth_tropical_missing_path_rejected`.
+    // `regression_tropical_missing_path_rejected`.
     let no_path = TropicalAssignment { on: vec![false; 16], ..a.clone() };
-    // `tooth_tropical_suboptimal_cost_rejected`: the detour of cost 5 claimed as shortest.
+    // `regression_tropical_suboptimal_cost_rejected`: the detour of cost 5 claimed as shortest.
     let sub = TropicalStatement { cost: 5, ..s.clone() };
     let mut on = vec![false; 16];
     on[0] = true;
@@ -599,7 +602,7 @@ fn diamond() -> Kripke {
     }
 }
 
-/// The `p`-loop of `horn_tooth_rank_free_descriptor_accepts_unfounded_eu`: one world, `p` holds,
+/// The `p`-loop of rank free descriptor accepts unfounded eu: one world, `p` holds,
 /// `q` never does, so `E[p U q]` is false there.
 fn p_loop() -> Kripke {
     Kripke { succs: vec![vec![0]], label: vec![vec![true, false]] }
@@ -649,7 +652,7 @@ fn ctl_cases() -> Vec<Case> {
 /// `horn_ctl_lfp_rules_rank_free` is `horn_ctl` without its rank bounds, a deliberately weakened descriptor.
 /// Its accepted case is the false claim the real descriptor rejects (`horn_ctl/unfounded_eu`);
 /// the goal and body buses it keeps still refuse their forgeries.
-fn gfp_tooth_cases() -> Vec<Case> {
+fn gfp_regression_cases() -> Vec<Case> {
     let c = gfp_tooth();
     let p = c.program();
     let accepted = unfounded_eu(c);
@@ -880,8 +883,8 @@ fn lin_weak_cases() -> Vec<Case> {
 /// limited to 4, a load of 10 behind the line. Optimum `(4, 6, 4)`, cost 22.
 fn dispatch() -> (LpBoundStatement, LpBoundWitness) {
     let a = vec![vec![-1, 0, 1], vec![0, -1, -1], vec![1, 0, 0], vec![-1, 0, 0], vec![0, 1, 0], vec![0, -1, 0], vec![0, 0, 1], vec![0, 0, -1]];
-    let s = LpBoundStatement { a, c: vec![1, 3, 0], claim: 22 };
-    let w = LpBoundWitness { b: vec![0, -10, 8, 0, 8, 0, 4, 4], y: vec![1, 3, 0, 0, 0, 0, 2, 0], y0: 1 };
+    let s = LpBoundStatement { a, b: vec![0, -10, 8, 0, 8, 0, 4, 4], c: vec![1, 3, 0], claim: 22 };
+    let w = LpBoundWitness { y: vec![1, 3, 0, 0, 0, 0, 2, 0], y0: 1 };
     (s, w)
 }
 
@@ -891,7 +894,7 @@ fn lp_bound_cases() -> Vec<Case> {
     let mut flipped = w.clone();
     flipped.y[6] = -2;
     let high = LpBoundStatement { claim: 23, ..s.clone() };
-    let mut other_b = w.clone();
+    let mut other_b = s.clone();
     other_b.b[1] = -8;
     let zero_s = LpBoundStatement { claim: 100, c: vec![0, 0, 0], ..s.clone() };
     let zero_w = LpBoundWitness { y: vec![0; 8], y0: 0, ..w.clone() };
@@ -901,9 +904,20 @@ fn lp_bound_cases() -> Vec<Case> {
         case("flipped_dual_sign", Breaks::Constraint("before:y_range"), c.witness(&s, &flipped)),
         // `lp_bound_claim_above_optimum_rejected`: `yᵀb + 23 = 1 > 0`.
         case("claim_above_optimum", Breaks::Constraint("before:fb_nonpositive"), c.witness(&high, &w)),
-        // `lp_bound_different_committed_b_rejected`: a load of 8, `yᵀb + 22 = 6 > 0`.
-        case("different_committed_b", Breaks::Constraint("before:fb_nonpositive"), c.witness(&s, &other_b)),
+        // `lp_bound_different_public_b_rejected`: a load of 8, `yᵀb + 22 = 6 > 0`.
+        case("different_public_b", Breaks::Constraint("before:fb_nonpositive"), c.witness(&other_b, &w)),
         // `lp_bound_zero_objective_multiplier_rejected`: `y = 0`, `y0 = 0`.
         case("zero_objective_multiplier", Breaks::Constraint("before:y0_range"), c.witness(&zero_s, &zero_w)),
+    ]
+}
+
+fn buchi_cases() -> Vec<Case> {
+    let game = BuchiGame { num_vertices: 2, owner: vec![Player::Even, Player::Odd], accepting: vec![false, true], edges: vec![(0, 1), (1, 0)], start: 0 };
+    let strategy = buchi().synthesize(&game).unwrap();
+    let honest = Cols::from_witness(&buchi().witness(&game, &strategy));
+    vec![
+        mutate(&honest, "nonboolean_membership", Breaks::Constraint("gate:bool_win"), |c| c.set("node", "win", 0, Fp::new(2))),
+        mutate(&honest, "nonboolean_owner", Breaks::Constraint("gate:bool_owner"), |c| c.set("node", "owner", 0, Fp::new(2))),
+        Case::honest(honest),
     ]
 }

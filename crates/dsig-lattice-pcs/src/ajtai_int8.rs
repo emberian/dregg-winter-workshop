@@ -17,8 +17,7 @@
 //! Kernels: AVX-512 VNNI, AVX-VNNI, aarch64 NEON (`vmlal_s16` + `dotprod` `vdotq_s32`), and
 //! portable scalar fallback, selected at runtime via [`Kernel::best`]. Tiled streaming helpers
 //! ([`commit_slices_tiled_int16`], [`commit_slices_tiled_int8`]) bound peak RAM to `< 20 MiB`
-//! regardless of `cols`, enabling `commit_fp` to use the SIMD GEMM directly as its default fast
-//! path with bit-for-bit equality to the NTT path.
+//! regardless of `cols`. Their outputs agree bit for bit with the NTT used by `commit_fp`.
 
 use dsig_field::fp::{Fp, P};
 use dsig_field::par;

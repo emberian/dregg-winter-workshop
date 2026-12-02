@@ -817,6 +817,13 @@ impl AeGraph {
 }
 
 impl SlottedEGraph {
+    /// Check a received certificate by repeating deterministic extraction on the verifier's
+    /// own saturated graph and public cost parameters. No indices in the certificate are
+    /// used to address the graph.
+    pub fn verify_extraction(&self, cert: &EqSatCert, num_inputs: u32, outputs: &[AppliedId], model: &CostModel, num_queries: u32) -> bool {
+        cert == &self.extract_certified(num_inputs, outputs, model, num_queries)
+    }
+
     /// Bottom-up multi-backend cost extraction producing a compact [`EqSatCert`].
     pub fn extract_certified(&self, num_inputs: u32, outputs: &[AppliedId], model: &CostModel, num_queries: u32) -> EqSatCert {
         let n_classes = self.classes.len();
@@ -1067,14 +1074,14 @@ fn read_app(bytes: &[u8], pos: &mut usize) -> Option<AppliedId> {
     if m != 4 || len != 2 {
         return None;
     }
-    let class = read_uint(bytes, pos)? as u32;
+    let class = u32::try_from(read_uint(bytes, pos)?).ok()?;
     let (ma, alen) = read_cbor_head(bytes, pos)?;
     if ma != 4 {
         return None;
     }
-    let mut args = Vec::with_capacity(alen as usize);
+    let mut args = Vec::new();
     for _ in 0..alen {
-        args.push(read_uint(bytes, pos)? as u32);
+        args.push(u32::try_from(read_uint(bytes, pos)?).ok()?);
     }
     Some(AppliedId { class, args })
 }
@@ -1193,7 +1200,7 @@ fn read_enode(bytes: &[u8], pos: &mut usize) -> Option<SlottedEnode> {
     }
     let tag = read_uint(bytes, pos)?;
     match (tag, len) {
-        (0, 2) => Some(SlottedEnode::Slot(read_uint(bytes, pos)? as u32)),
+        (0, 2) => Some(SlottedEnode::Slot(u32::try_from(read_uint(bytes, pos)?).ok()?)),
         (1, 2) => Some(SlottedEnode::Const(read_uint(bytes, pos)?)),
         (2, 3) => Some(SlottedEnode::Add(read_app(bytes, pos)?, read_app(bytes, pos)?)),
         (3, 3) => Some(SlottedEnode::Sub(read_app(bytes, pos)?, read_app(bytes, pos)?)),
@@ -1205,9 +1212,9 @@ fn read_enode(bytes: &[u8], pos: &mut usize) -> Option<SlottedEnode> {
             when_true: read_app(bytes, pos)?,
         }),
         (7, 5) => Some(SlottedEnode::LutQuery {
-            table_id: read_uint(bytes, pos)? as u32,
-            table_len: read_uint(bytes, pos)? as u32,
-            active_m: read_uint(bytes, pos)? as u32,
+            table_id: u32::try_from(read_uint(bytes, pos)?).ok()?,
+            table_len: u32::try_from(read_uint(bytes, pos)?).ok()?,
+            active_m: u32::try_from(read_uint(bytes, pos)?).ok()?,
             idx: read_app(bytes, pos)?,
         }),
         _ => None,
@@ -1247,12 +1254,12 @@ fn read_backend(bytes: &[u8], pos: &mut usize) -> Option<Option<TableBackendChoi
     match (tag, len) {
         (0, 1) => Some(None),
         (1, 3) => Some(Some(TableBackendChoice::Shout {
-            d: read_uint(bytes, pos)? as u8,
-            log_b: read_uint(bytes, pos)? as u8,
+            d: u8::try_from(read_uint(bytes, pos)?).ok()?,
+            log_b: u8::try_from(read_uint(bytes, pos)?).ok()?,
         })),
         (2, 1) => Some(Some(TableBackendChoice::ShapeBLogUp)),
         (3, 2) => Some(Some(TableBackendChoice::PronySyndrome {
-            active_m: read_uint(bytes, pos)? as u32,
+            active_m: u32::try_from(read_uint(bytes, pos)?).ok()?,
         })),
         _ => None,
     }
@@ -1297,12 +1304,12 @@ pub fn decode_cert_dcbor(bytes: &[u8]) -> Option<EqSatCert> {
     if m != 4 || len != 6 {
         return None;
     }
-    let num_inputs = read_uint(bytes, &mut pos)? as u32;
+    let num_inputs = u32::try_from(read_uint(bytes, &mut pos)?).ok()?;
     let (ms, slen) = read_cbor_head(bytes, &mut pos)?;
     if ms != 4 {
         return None;
     }
-    let mut steps = Vec::with_capacity(slen as usize);
+    let mut steps = Vec::new();
     for _ in 0..slen {
         let (mc, clen) = read_cbor_head(bytes, &mut pos)?;
         if mc != 4 || clen != 4 {
@@ -1315,9 +1322,9 @@ pub fn decode_cert_dcbor(bytes: &[u8]) -> Option<EqSatCert> {
         if mm != 4 {
             return None;
         }
-        let mut slot_map = Vec::with_capacity(mlen as usize);
+        let mut slot_map = Vec::new();
         for _ in 0..mlen {
-            slot_map.push(read_uint(bytes, &mut pos)? as u32);
+            slot_map.push(u32::try_from(read_uint(bytes, &mut pos)?).ok()?);
         }
         steps.push(CertStep { rule, lhs, rhs, slot_map });
     }
@@ -1325,7 +1332,7 @@ pub fn decode_cert_dcbor(bytes: &[u8]) -> Option<EqSatCert> {
     if mn != 4 {
         return None;
     }
-    let mut extracted_nodes = Vec::with_capacity(nlen as usize);
+    let mut extracted_nodes = Vec::new();
     for _ in 0..nlen {
         let (me, elen) = read_cbor_head(bytes, &mut pos)?;
         if me != 4 || elen != 2 {
@@ -1339,7 +1346,7 @@ pub fn decode_cert_dcbor(bytes: &[u8]) -> Option<EqSatCert> {
     if mo != 4 {
         return None;
     }
-    let mut output_roots = Vec::with_capacity(olen as usize);
+    let mut output_roots = Vec::new();
     for _ in 0..olen {
         output_roots.push(read_app(bytes, &mut pos)?);
     }
@@ -1411,6 +1418,10 @@ mod tests {
         let model = CostModel::default();
         eg.saturate(8);
         let cert = eg.extract_certified(2, std::slice::from_ref(&mux), &model, 64);
+        assert!(eg.verify_extraction(&cert, 2, std::slice::from_ref(&mux), &model, 64));
+        let mut substituted = cert.clone();
+        substituted.steps.clear();
+        assert!(!eg.verify_extraction(&substituted, 2, std::slice::from_ref(&mux), &model, 64));
         assert_eq!(cert.total_cost, 0);
         assert_eq!(cert.committed_intermediate_cells, 0);
         assert_eq!(cert.extracted_nodes.len(), 1);
@@ -1430,6 +1441,18 @@ mod tests {
         assert!(decode_cert_dcbor(&trailing).is_none());
         // Non-minimal CBOR head `0x18 0x06` for array length `6` is rejected:
         assert!(decode_cert_dcbor(&[0x98, 0x06]).is_none());
+    }
+
+    #[test]
+    fn declared_counts_and_narrow_integer_fields_are_checked() {
+        let mut short = vec![0x86, 0x00];
+        put_cbor_head(&mut short, 4, u64::MAX);
+        assert!(decode_cert_dcbor(&short).is_none());
+        let mut app = vec![0x82];
+        put_uint(&mut app, 1u64 << 32);
+        app.push(0x80);
+        assert!(read_app(&app, &mut 0).is_none());
+        assert!(read_backend(&[0x83, 1, 0x19, 1, 0, 0], &mut 0).is_none());
     }
 
     #[test]

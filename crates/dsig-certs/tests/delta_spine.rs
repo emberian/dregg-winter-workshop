@@ -26,7 +26,7 @@ impl SpineHash for Toy {
 }
 
 #[test]
-fn tooth_tick_wrong_key_or_root_rejected() {
+fn regression_tick_wrong_key_or_root_rejected() {
     let h = Toy { tagged: true };
     let root = |a: u64, b: u64| h.fork(&h.leaf(a), &h.leaf(b));
     let t = root(0, 7);
@@ -40,7 +40,7 @@ fn tooth_tick_wrong_key_or_root_rejected() {
 }
 
 #[test]
-fn tooth_double_remove_underflow_rejected() {
+fn regression_double_remove_underflow_rejected() {
     let h = Toy { tagged: false };
     let remove = Change { key: vec![], amount: -1 };
     let first = Row { old: 1, new: 0, path: vec![] };
@@ -125,7 +125,7 @@ fn setup() -> Fixture {
 }
 
 #[test]
-fn tooth_spine_forgeries_rejected() {
+fn regression_spine_forgeries_rejected() {
     let h = TurboShakeSpine;
     let (_, changes, rows, init, fin) = setup();
     assert!(check_tick(&h, &init, &fin, &changes, &rows));
@@ -155,7 +155,7 @@ fn tooth_spine_forgeries_rejected() {
 }
 
 #[test]
-fn tooth_underflow_tick_has_no_rows() {
+fn regression_underflow_tick_has_no_rows() {
     let (mut tree, ..) = setup();
     let before = tree.root();
     assert!(tree.tick(&[Change { key: key_of(5, 20), amount: -1 }]).is_none(), "count at key 5 is already 0");

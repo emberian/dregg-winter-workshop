@@ -120,7 +120,7 @@ mod tests {
                 commit_fp(&params, &evals, [1u8; 32])
             };
             let point: Vec<Ext5> = (0..nv).map(|_| rng.ext5()).collect();
-            let (v, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"wire"));
+            let (v, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"wire")).unwrap();
             let bytes = proof.to_bytes();
             assert_eq!(bytes.len(), proof.wire_bytes());
             let back = AkitaProof::from_bytes(&params, kind, &bytes).unwrap();

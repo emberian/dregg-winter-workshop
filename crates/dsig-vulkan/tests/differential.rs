@@ -133,6 +133,7 @@ fn merkle_tree_matches_cpu_and_openings_verify() {
     let q_big = vec![0usize, 1, 7, 511, 2048, 4095];
     let sib_big = res_big.open(&dev, &q_big).unwrap();
     assert_eq!(sib_big, cpu_big.open(&q_big));
+    assert!(res_big.leaf_digests(&dev, &[usize::MAX, 0]).is_err());
     let leaf_digs = res_big.leaf_digests(&dev, &q_big).unwrap();
     let opened_big: Vec<_> = q_big.iter().copied().zip(leaf_digs).collect();
     assert_eq!(root_from_opening(12, &opened_big, &sib_big), Some(cpu_big.root()));
@@ -159,6 +160,7 @@ fn merkle_tree_matches_cpu_and_openings_verify() {
             q.dedup();
             let sib_s = g_salted.open(&dev, &q).unwrap();
             assert_eq!(sib_s, c_salted.open(&q));
+            assert!(g_salted.leaf_digests(&dev, &[leaves, 0]).is_err());
             let ldig = g_salted.leaf_digests(&dev, &q).unwrap();
             let opened_s: Vec<_> = q.iter().copied().zip(ldig).collect();
             assert_eq!(
@@ -215,7 +217,7 @@ fn akita_tier1_matches_commit_fp_and_rejects_bad_witness() {
         assert_eq!(gpu_state.tier1, cpu::akita_tier1(&params, &evals).unwrap());
         if num_vars == 12 {
             let z: Vec<Ext5> = (0..num_vars).map(|_| Ext5::from_base(rng.fp())).collect();
-            let (val, proof) = dsig_lattice_pcs::prover::prove_open(&params, &gpu_state, &z, &mut dsig_field::Transcript::new(b"gpu-pcs"));
+            let (val, proof) = dsig_lattice_pcs::prover::prove_open(&params, &gpu_state, &z, &mut dsig_field::Transcript::new(b"gpu-pcs")).unwrap();
             dsig_lattice_pcs::verifier::verify_open(
                 &params,
                 &gpu_state.root,

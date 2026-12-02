@@ -277,7 +277,7 @@ pub struct ZkPcsProof {
 impl ZkPcsProof {
     pub fn byte_len(&self) -> usize {
         let e = crate::BIN_EXT_BYTES;
-        e * (1 + 2 * self.fold_sumcheck.len() + self.final_coeffs.len())
+        4 + 8 * (8 + 2 * self.inner.len()) + e * (1 + 2 * self.fold_sumcheck.len() + self.final_coeffs.len())
             + 50 * self.inner_roots.len()
             + e * (self.stage0.fibers1.len() + self.stage0.fibers2.len() + self.stage0.salts.len())
             + 50 * self.stage0.siblings.len()
@@ -322,7 +322,7 @@ impl Weight<'_> {
             Weight::Sparse(t) => t.windows(2).all(|p| p[0].0 < p[1].0) && t.iter().all(|&(i, c)| i < 1 << l && c != BinExt::ZERO),
             Weight::Ring { at, z_hi, .. } => {
                 let k = z_hi.len();
-                k <= l && at % (1 << k) == 0 && at + (1 << k) <= 1 << l
+                k <= l && at % (1 << k) == 0 && at.checked_add(1 << k).is_some_and(|end| end <= 1 << l)
             }
         }
     }
@@ -435,9 +435,17 @@ fn batch(queries: &[Query], beta: BinExt, l: usize) -> (Vec<BinExt>, BinExt) {
     let (mut s, mut pow) = (BinExt::ZERO, BinExt::ONE);
     for (w, v) in queries {
         match w {
-            Weight::Dense(w) => weight.iter_mut().zip(w.iter()).for_each(|(a, &b)| *a ^= pow * b),
+            Weight::Dense(w) => dsig_field::par::for_each_chunk_mut(&mut weight, 4096, |start, chunk| {
+                chunk.iter_mut().zip(&w[start..]).for_each(|(a, &b)| *a ^= pow * b);
+            }),
             Weight::Sparse(terms) => terms.iter().for_each(|&(i, c)| weight[i] ^= pow * c),
-            ring => weight.iter_mut().zip(ring.to_dense(l)).for_each(|(a, b)| *a ^= pow * b),
+            Weight::Ring { at, z_hi, alpha } => {
+                let phi = PhiLut::new(&powers_alpha(*alpha));
+                let eq = eq_table(z_hi);
+                dsig_field::par::for_each_chunk_mut(&mut weight[*at..*at + eq.len()], 4096, |start, chunk| {
+                    chunk.iter_mut().zip(&eq[start..]).for_each(|(a, &b)| *a ^= pow * phi.apply(b));
+                });
+            }
         }
         s ^= pow * *v;
         pow *= beta;
@@ -796,11 +804,11 @@ mod tests {
         out
     }
 
-    /// #tooth: without pads the opened stage-0 fibers of `P'` are those of the deterministic
+    /// regression: without pads the opened stage-0 fibers of `P'` are those of the deterministic
     /// encoding of the message, so "the opened fibers equal those of candidate `M1`" separates two
     /// messages with the same query values; with the pads the same test accepts neither.
     #[test]
-    fn tooth_unpadded_fibers_identify_the_message() {
+    fn regression_unpadded_fibers_identify_the_message() {
         let (params, m1, qs) = setup(5);
         let m2 = twin(&m1, &qs);
         let mut bare = params.clone();
@@ -834,7 +842,7 @@ mod tests {
 
     /// Sanity check, not a tooth: low-bit bucket statistics of revealed values agree for twin
     /// messages (the plain encoding would pass this too; the separating test is
-    /// `tooth_unpadded_fibers_identify_the_message`).
+    /// `regression_unpadded_fibers_identify_the_message`).
     #[test]
     fn zk_pcs_twin_messages_agree_in_distribution() {
         let (params, m1, qs) = setup(7);

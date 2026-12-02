@@ -73,7 +73,7 @@ fn user_regex_descriptor_proves_clean_config() {
 }
 
 #[test]
-fn tooth_user_regex_leak_cannot_be_hidden() {
+fn regression_user_regex_leak_cannot_be_hidden() {
     let (c, classes) = aws();
     let doc = b"aws_access_key_id = AKIAIOSFODNN7EXAMPLE\n";
     let w = classes.classify(doc);
@@ -108,7 +108,7 @@ fn tooth_user_regex_leak_cannot_be_hidden() {
 }
 
 #[test]
-fn tooth_wrong_pin_or_bytes_rejected() {
+fn regression_wrong_pin_or_bytes_rejected() {
     let (nfa, _) = compile_search("AKIA[A-Z0-9]{16}").expect("regex");
     let mut pin: [u8; 32] = unhex(AWS_PIN).try_into().expect("32 bytes");
     pin[0] ^= 1;

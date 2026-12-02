@@ -163,7 +163,6 @@ pub struct Device {
 pub struct Buffer {
     eng: Rc<Engine>,
     raw: RawBuffer,
-    logical_size: u64,
 }
 
 impl Drop for Buffer {
@@ -174,7 +173,7 @@ impl Drop for Buffer {
 
 impl Buffer {
     pub fn size(&self) -> u64 {
-        self.logical_size
+        self.raw.logical_size
     }
 
     pub fn capacity(&self) -> u64 {
@@ -224,7 +223,7 @@ impl Device {
 
     pub(crate) fn buffer(&self, bytes: u64) -> Result<Buffer, Error> {
         let raw = self.eng.acquire_buffer(bytes)?;
-        Ok(Buffer { eng: self.eng.clone(), raw, logical_size: bytes })
+        Ok(Buffer { eng: self.eng.clone(), raw })
     }
 
     pub(crate) fn ntt_tables_buffer(&self) -> Result<&Buffer, Error> {
@@ -245,7 +244,7 @@ impl Device {
             .iter()
             .map(|s| match s {
                 Step::Upload(b, data) => Op::Upload { dst: &b.raw, offset: 0, data },
-                Step::Zero(b, size) => Op::Fill { dst: &b.raw, offset: 0, size: size.next_multiple_of(4), value: 0 },
+                Step::Zero(b, size) => Op::Fill { dst: &b.raw, offset: 0, size: *size, value: 0 },
                 Step::Dispatch(k, bufs, push, groups) => {
                     let mut p = [0u8; ffi::PUSH_BYTES];
                     for (i, w) in push.iter().enumerate() {

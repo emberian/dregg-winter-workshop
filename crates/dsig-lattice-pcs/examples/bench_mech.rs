@@ -34,12 +34,12 @@ fn main() {
     let tile = PackedTernaryTile::sample_bonsai_tile(1, 1 << nv, nv, 7);
     let (st_tern, _) = time("ring71 commit_ternary_packed 2^18", 2, || commit_ternary_packed(&norm1, &tile, [3; 32]));
     let point: Vec<Ext5> = (0..nv).map(|_| rng.ext5()).collect();
-    time("ring71 prove_open bit 2^18", 1, || prove_open(&norm1, &st_bits, &point, &mut Transcript::new(b"b")));
-    time("ring71 prove_open ternary 2^18", 1, || prove_open(&norm1, &st_tern, &point, &mut Transcript::new(b"b")));
+    time("ring71 prove_open bit 2^18", 1, || prove_open(&norm1, &st_bits, &point, &mut Transcript::new(b"b")).unwrap());
+    time("ring71 prove_open ternary 2^18", 1, || prove_open(&norm1, &st_tern, &point, &mut Transcript::new(b"b")).unwrap());
     let general = AkitaParams::setup(16, [4; 32]).unwrap();
     let evals: Vec<Fp> = (0..general.shape.num_scalars()).map(|_| rng.fp()).collect();
     let st_fp = time("ring71 commit_fp 2^16", 1, || commit_fp(&general, &evals, [5; 32]));
-    time("ring71 prove_open general 2^16", 1, || prove_open(&general, &st_fp, &point[..16], &mut Transcript::new(b"g")));
+    time("ring71 prove_open general 2^16", 1, || prove_open(&general, &st_fp, &point[..16], &mut Transcript::new(b"g")).unwrap());
 
     let layer = TernaryGroupMatrix::sample_bonsai_layer(1024, 4096, 9);
     let x: Vec<Fp> = (0..4096).map(|_| rng.fp()).collect();

@@ -57,7 +57,7 @@ fn gf128_mul_is_a_commutative_field_product() {
 }
 
 #[test]
-fn tooth_tampered_ciphertext_aad_tag_iv_key_rejected() {
+fn regression_tampered_ciphertext_aad_tag_iv_key_rejected() {
     for k in kats() {
         let g = Aes128Gcm::new(&k.key);
         if !k.ct.is_empty() {
@@ -85,7 +85,7 @@ fn tooth_tampered_ciphertext_aad_tag_iv_key_rejected() {
 }
 
 #[test]
-fn tooth_aad_ciphertext_boundary_shift_rejected() {
+fn regression_aad_ciphertext_boundary_shift_rejected() {
     // GHASH binds len(A) and len(C): moving bytes across the AAD/CT boundary must not verify.
     let g = Aes128Gcm::new(&[9; 16]);
     let (ct, tag) = g.seal(&[3; 12], &[0u8; 16], &[0u8; 16]);

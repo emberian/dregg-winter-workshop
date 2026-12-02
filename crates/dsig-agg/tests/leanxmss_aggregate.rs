@@ -110,7 +110,7 @@ fn honest_aggregate_verifies_and_statement_or_hint_changes_are_rejected() {
 }
 
 #[test]
-fn tooth_a_signature_of_another_message_passes_gkr_alone_and_fails_the_wiring() {
+fn regression_a_signature_of_another_message_passes_gkr_alone_and_fails_the_wiring() {
     let (stmt, sigs) = valid();
     let (hints, inputs) = trace_aggregate(&stmt, &sigs).unwrap();
     // The aggregator holds signatures of `stmt`'s messages and claims a message nobody signed.
@@ -125,7 +125,7 @@ fn tooth_a_signature_of_another_message_passes_gkr_alone_and_fails_the_wiring() 
 }
 
 #[test]
-fn tooth_miswired_permutations_pass_gkr_alone_and_fail_the_wiring() {
+fn regression_miswired_permutations_pass_gkr_alone_and_fail_the_wiring() {
     let (stmt, sigs) = valid();
     let (hints, honest) = trace_aggregate(&stmt, &sigs).unwrap();
     // Each case keeps every state a valid permutation input and breaks one connection.
@@ -149,7 +149,7 @@ fn tooth_miswired_permutations_pass_gkr_alone_and_fail_the_wiring() {
 }
 
 #[test]
-fn tooth_a_digest_that_is_not_a_codeword_has_no_proof() {
+fn regression_a_digest_that_is_not_a_codeword_has_no_proof() {
     // EthLib's `digit` cases: one layer of the known answer signed again under a randomizer
     // whose digest is not a codeword, with the chain values at that digest's digits, so the
     // leaf, the path and the root are unchanged and the codeword check alone rejects.

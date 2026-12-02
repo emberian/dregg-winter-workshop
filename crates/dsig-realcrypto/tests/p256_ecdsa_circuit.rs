@@ -54,7 +54,7 @@ fn modmul_honest_proves() {
 }
 
 #[test]
-fn modmul_tooth_remainder_plus_modulus_rejected() {
+fn modmul_regression_remainder_plus_modulus_rejected() {
     // `r + n` with quotient `q - 1` satisfies `a b = q n + r`; only `r + z + 1 = n` fails.
     let c = ModmulCircuit::get();
     let mut rng = XofRng::from_seed([2; 32]);
@@ -66,7 +66,7 @@ fn modmul_tooth_remainder_plus_modulus_rejected() {
 }
 
 #[test]
-fn modmul_tooth_wrong_public_result_and_flipped_carry_rejected() {
+fn modmul_regression_wrong_public_result_and_flipped_carry_rejected() {
     let c = ModmulCircuit::get();
     let mut rng = XofRng::from_seed([3; 32]);
     let rows = modmul_rows();
@@ -142,11 +142,11 @@ fn prove_then_verify(qx: &U256, qy: &U256, e: &U256, a: &Assignment, rng: &mut X
 }
 
 #[test]
-fn ecdsa_tooth_wrong_digest_rejected() {
+fn ecdsa_regression_wrong_digest_rejected() {
     // An honest proof for `e` does not verify for another digest, and the honest assignment for
     // a digest the signature does not sign has no quotient for `xc w = u2 + qc n`. This is an
     // end-to-end check; the tooth for the digest equation `e w = u1` alone is
-    // `ecdsa_tooth_digest_isolated`.
+    // `ecdsa_regression_digest_isolated`.
     let c = EcdsaCircuit::get();
     let mut rng = XofRng::from_seed([5; 32]);
     let (qx, qy, e, r, s) = rfc6979();
@@ -175,7 +175,7 @@ fn ecdsa_extracted_signature_is_rfc6979() {
 }
 
 #[test]
-fn ecdsa_tooth_scalar_plus_n_rejected() {
+fn ecdsa_regression_scalar_plus_n_rejected() {
     // `u1 + n` drives the ladder to the same point (`n G = O`) and satisfies `e w = u1 + qb n`
     // with `qb - 1`. Only the range check `u1 < n` stands in the way.
     let c = EcdsaCircuit::get();
@@ -194,7 +194,7 @@ fn ecdsa_tooth_scalar_plus_n_rejected() {
 }
 
 #[test]
-fn ecdsa_tooth_flipped_carry_rejected() {
+fn ecdsa_regression_flipped_carry_rejected() {
     let c = EcdsaCircuit::get();
     let mut rng = XofRng::from_seed([7; 32]);
     let (qx, qy, e, r, s) = rfc6979();
@@ -270,7 +270,7 @@ fn only(v: &[(&'static str, String)], table: &str, slot: &str) -> bool {
 }
 
 #[test]
-fn ecdsa_tooth_inverse_isolated() {
+fn ecdsa_regression_inverse_isolated() {
     // A consistent ladder and scalar equations for `w = 7`, with `s = 1`: only `s w = 1 + qa n`
     // fails. With `s = 1 / 7` the same assignment is honest and the signature verifies.
     let c = EcdsaCircuit::get();
@@ -285,7 +285,7 @@ fn ecdsa_tooth_inverse_isolated() {
 }
 
 #[test]
-fn ecdsa_tooth_digest_isolated() {
+fn ecdsa_regression_digest_isolated() {
     // The ladder, the inverse and `xc w = u2` are consistent; the public digest is `e + 1`, which
     // the signature does not sign. Only `e w = u1 + qb n` fails.
     let c = EcdsaCircuit::get();
@@ -299,7 +299,7 @@ fn ecdsa_tooth_digest_isolated() {
 }
 
 #[test]
-fn ecdsa_tooth_noncanonical_abscissa_isolated() {
+fn ecdsa_regression_noncanonical_abscissa_isolated() {
     // The last row writes `x_R + p` (coordinates are only known modulo `p`), `fin` and `key` carry
     // `xc = x_R + p`, and the scalars are built for `r = (x_R + p) mod n`: every ladder and scalar
     // equation holds, FIPS verification rejects `(r, s)`, and only `xc + z + 1 = p` fails.
@@ -313,7 +313,7 @@ fn ecdsa_tooth_noncanonical_abscissa_isolated() {
 }
 
 #[test]
-fn ecdsa_tooth_table_entry_and_broken_chain_rejected() {
+fn ecdsa_regression_table_entry_and_broken_chain_rejected() {
     let c = EcdsaCircuit::get();
     let mut rng = XofRng::from_seed([8; 32]);
     let (qx, qy, e, r, s) = rfc6979();
@@ -340,7 +340,7 @@ fn ecdsa_tooth_table_entry_and_broken_chain_rejected() {
 }
 
 #[test]
-fn ecdsa_tooth_off_curve_key_isolated() {
+fn ecdsa_regression_off_curve_key_isolated() {
     // `(qx, qy + 1)` is off the curve. No ladder row uses the curve equation, so with the
     // signature fitted to where the ladder ends only `qy^2 = qx^3 + a qx + b` fails.
     let c = EcdsaCircuit::get();
@@ -357,7 +357,7 @@ fn ecdsa_tooth_off_curve_key_isolated() {
 }
 
 #[test]
-fn ecdsa_tooth_row0_not_generator_isolated() {
+fn ecdsa_regression_row0_not_generator_isolated() {
     // Row `0` adds `2G + Q` instead of `G + Q`, and the addition rows with digits `(1, 1)` take
     // that sum from it. Everything else is consistent; only `P1 = G` on row `0` fails.
     let c = EcdsaCircuit::get();
@@ -377,7 +377,7 @@ fn ecdsa_tooth_row0_not_generator_isolated() {
 }
 
 #[test]
-fn ecdsa_tooth_blank_selector_isolated() {
+fn ecdsa_regression_blank_selector_isolated() {
     // On one addition row with digits `(0, 0)` all four selectors are `0`: the second input is the
     // affine point `(0, 0)` rather than `O`, which the scalar accumulators do not see. Only the
     // one-hot `so + sg + sq + sgq = 1` fails.
@@ -400,7 +400,7 @@ fn ecdsa_tooth_blank_selector_isolated() {
 }
 
 #[test]
-fn ecdsa_tooth_abscissa_bus_isolated() {
+fn ecdsa_regression_abscissa_bus_isolated() {
     // `fin` carries the lifted abscissa `x_R + p` and scalars fitted to `r = (x_R + p) mod n`,
     // while `key` range-checks the canonical `x_R`. Every gate holds; only the bus `fin_xc`, which
     // makes `key` check the value `fin` multiplies, rejects it.

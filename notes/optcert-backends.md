@@ -217,8 +217,8 @@ Links to the Lean side:
 * `LpCertificate::farkas_rows` writes the dual half as an integer Farkas certificate for
   `{A x ≤ b, box, cᵀx ≤ L}`, `L < D(y)`, accepted by `dsig_certs::lrat_farkas::check_farkas_unsat`.
   Lean: `farkasUnsat_implies_infeasible_rat` (no rational `x`), so the LP optimum is at least `D(y)`.
-* The circuit for a committed right-hand side is `lp_bound` (`compileLpBoundDescriptor_sound`:
-  every rational `x` with `A x ≤ b`, `b` the committed column, has `claim ≤ c·x`). The pinned
+* The `lp_bound` circuit binds `A`, `b`, `c` and `claim` as public inputs. Every rational
+  `x` with `A x ≤ b` satisfies `claim ≤ c·x`. The pinned
   instance is 16 rows × 3 variables; the dispatch LPs below need 340+ rows (with box rows) and 90
   or 530 variables, beyond the descriptor's 62-variable tuple arity. Open: a multi-bus layout,
   a user-dimension `dsig-emit` kind, and the `LpCertificate → lp_bound` bridge.

@@ -1,0 +1,53 @@
+name: Rust tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 0"
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_TEST_THREADS: "2"
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [dsig-whir, dsig-dark-coord, dsig-certs, dsig-spine, dsig-binfield, dsig-satkat]
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked -p "${{ matrix.package }}"
+  law1:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked -p dsig-piop --test law1_ast_gate
+  vulkan-bounds:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+      - run: cargo test --locked -p dsig-vulkan --lib pooled_transfers_and_merkle_gathers_respect_logical_bounds -- --ignored
+  protocol-vectors:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check protocol-specific descriptor vectors
+        shell: bash
+        run: |
+          awk -F '\t' '{n = split($5, tests, " "); for (i = 1; i <= n; i++) print $1, $4, tests[i]}' crates/dsig-satkat/kat/protocol-tests.tsv | sort -u |
+          while read -r package suite test; do
+            cargo test --locked -p "$package" --test "$suite" "$test" -- --exact | tee "$RUNNER_TEMP/protocol-test.log"
+            grep -Fx 'running 1 test' "$RUNNER_TEMP/protocol-test.log"
+          done
+  extended-vectors:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked -p dsig-satkat --test sat_kat -- --ignored --test-threads=1
+      - run: cargo test --locked -p dsig-realcrypto --test p256_ecdsa_circuit wycheproof_all_valid_prove -- --ignored

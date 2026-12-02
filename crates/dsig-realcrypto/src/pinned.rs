@@ -156,80 +156,10 @@ impl Pinned {
 
     pub fn load(self) -> PiopDescriptor {
         let (bytes, pin_hex) = self.artifact();
-        let dcbor_pin = pin(pin_hex);
-        let (image, cache_pin_hex): (&[u8], &str) = match self {
-            Pinned::P256EcdsaALinked => (
-                include_bytes!("../descriptors/p256_ecdsa_a_linked.ir"),
-                "f5c8cec843d7041ecc73b78143eff6730d94f32565caa3512876878af45b0c70",
-            ),
-            Pinned::P256EcdsaAShared => (
-                include_bytes!("../descriptors/p256_ecdsa_a_shared.ir"),
-                "421ff21df7d56ddcc251b4d4d00d11972f1cc8b21e8b99e761875301eeb1f3a1",
-            ),
-            _ => return PiopDescriptor::from_canonical_dcbor(bytes, &dcbor_pin).expect("pinned descriptor"),
-        };
-        PiopDescriptor::from_pinned_cache(image, bytes, &dcbor_pin, &pin(cache_pin_hex))
-            .expect("pinned compiled descriptor")
+        PiopDescriptor::from_canonical_dcbor(bytes, &pin(pin_hex)).expect("pinned descriptor")
     }
 }
 
 fn pin(hex: &str) -> [u8; 32] {
     core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex pin"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compiled_circuit_caches_match_validated_descriptors() {
-        for id in [Pinned::P256EcdsaALinked, Pinned::P256EcdsaAShared] {
-            let (bytes, hash) = id.artifact();
-            let canonical = PiopDescriptor::from_canonical_dcbor(bytes, &pin(hash)).unwrap();
-            assert_eq!(canonical.cache_bytes(), id.load().cache_bytes());
-        }
-    }
-
-    #[test]
-    fn rejects_corrupted_circuit_cache_file() {
-        use dsig_piop::DescriptorError;
-        let id = Pinned::P256EcdsaALinked;
-        let mut image = id.load().cache_bytes();
-        let expected = pin(id.artifact().1);
-        let expected_cache = pin("f5c8cec843d7041ecc73b78143eff6730d94f32565caa3512876878af45b0c70");
-        assert_eq!(
-            PiopDescriptor::from_pinned_cache(
-                &image,
-                id.artifact().0,
-                &pin(Pinned::P256EcdsaAShared.artifact().1),
-                &expected_cache,
-            )
-            .unwrap_err(),
-            DescriptorError::PinMismatch
-        );
-        // Reusing the 0x21 dCBOR pin as the 0x25 cache pin must fail.
-        assert_eq!(
-            PiopDescriptor::from_pinned_cache(&image, id.artifact().0, &expected, &expected).unwrap_err(),
-            DescriptorError::PinMismatch
-        );
-        let midpoint = image.len() / 2;
-        image[midpoint] ^= 1;
-        let mut fname = String::from("p256-cache-");
-        fname.push_str(&std::process::id().to_string());
-        fname.push_str(".ir");
-        let path = std::env::temp_dir().join(fname);
-        let mut file = std::fs::File::create_new(&path).unwrap();
-        std::io::Write::write_all(&mut file, &image).unwrap();
-        drop(file);
-        let bytes = std::fs::read(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(
-            PiopDescriptor::from_pinned_cache(&bytes, id.artifact().0, &expected, &expected_cache).unwrap_err(),
-            DescriptorError::PinMismatch
-        );
-        assert_eq!(
-            PiopDescriptor::from_pinned_cache(&bytes[..midpoint], id.artifact().0, &expected, &expected_cache).unwrap_err(),
-            DescriptorError::PinMismatch
-        );
-    }
 }

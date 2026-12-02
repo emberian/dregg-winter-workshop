@@ -1229,7 +1229,7 @@ mod tests {
     /// is invisible to it. In `Z_p61[X] / Phi_71` every difference of distinct challenges is a unit
     /// (`every_nonzero_element_is_invertible`; `Dsig.Crypto.Phi71Field` for the field itself).
     #[test]
-    fn tooth_the_shipped_ring_has_challenge_pairs_with_a_zero_divisor_difference() {
+    fn regression_the_shipped_ring_has_challenge_pairs_with_a_zero_divisor_difference() {
         use crate::ring64::{RING_DIM, Ring64Coeff};
         const D: [i64; RING_DIM] = [0, 0, 1, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 1, 0, 0, 1, 0, -1, 1, 0, 1, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, -1, 0, 1, 0, 0, 0, 0, -1, 0, 1, 0];
         let support: Vec<usize> = (0..RING_DIM).filter(|&k| D[k] != 0).collect();

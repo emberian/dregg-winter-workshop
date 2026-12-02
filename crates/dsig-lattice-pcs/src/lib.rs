@@ -3,7 +3,7 @@
 //!
 //! Binding rests on Module-SIS over `Z_{p61}[X] / Phi_71(X)` with every tier and every folding
 //! round sized to `delta_0 <= 1.0045` (`>= 128`-bit Module-SIS security); the retired split ring
-//! `X^64 + 1` is kept only under `#[cfg(test)]` for historical zero-divisor `#tooth` tests.
+//! `X^64 + 1` is kept only under `#[cfg(test)]` for historical zero-divisor regression tests.
 
 #![deny(warnings)]
 

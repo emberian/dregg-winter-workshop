@@ -155,10 +155,10 @@ impl GpuMerkleTree {
 
     /// Download leaf digests at `indices` (for standalone verification when leaves were hashed in VRAM).
     pub fn leaf_digests(&self, dev: &Device, indices: &[usize]) -> Result<Vec<Digest>, Error> {
-        if indices.is_empty() {
+        let offsets = leaf_offsets(self.leaves, indices, DIGEST_STRIDE_BYTES)?;
+        if offsets.is_empty() {
             return Ok(Vec::new());
         }
-        let offsets: Vec<u64> = indices.iter().map(|&i| ((self.leaves + i) * DIGEST_STRIDE_BYTES) as u64).collect();
         if indices.iter().all(|&i| self.leaves + i < self.cap.len()) {
             return Ok(indices.iter().map(|&i| self.cap[self.leaves + i]).collect());
         }
@@ -173,6 +173,32 @@ impl GpuMerkleTree {
         let node_bytes = (2 * self.leaves * DIGEST_STRIDE_BYTES) as u64;
         let nodes = dev.run_with(&[Step::Download(&self.buffer, 0, node_bytes)], |slices| unpack_digests(slices[0]))?;
         Ok(GpuMerkle { nodes, leaves: self.leaves })
+    }
+}
+
+fn leaf_offsets(leaves: usize, indices: &[usize], stride: usize) -> Result<Vec<u64>, Error> {
+    if indices.iter().any(|&i| i >= leaves) {
+        return Err(Error::Shape("leaf index exceeds the leaf count".into()));
+    }
+    indices.iter().map(|&i| {
+        leaves.checked_add(i).and_then(|node| node.checked_mul(stride))
+            .and_then(|offset| u64::try_from(offset).ok())
+            .ok_or_else(|| Error::Shape("leaf offset overflow".into()))
+    }).collect()
+}
+
+#[cfg(test)]
+mod leaf_tests {
+    use super::*;
+
+    #[test]
+    fn leaf_reads_respect_the_tree_shape_and_request_order() {
+        for stride in [DIGEST_STRIDE_BYTES, DIGEST32_STRIDE_BYTES] {
+            assert_eq!(leaf_offsets(4, &[3, 0, 3], stride).unwrap(), [7, 4, 7].map(|i| (i * stride) as u64));
+            assert!(leaf_offsets(4, &[0, 4], stride).is_err());
+            assert!(leaf_offsets(4, &[usize::MAX], stride).is_err());
+            assert!(leaf_offsets(usize::MAX, &[1], stride).is_err());
+        }
     }
 }
 
@@ -388,10 +414,10 @@ impl GpuSaltedMerkleTree {
 
     /// Download 32-byte leaf digests at `indices`.
     pub fn leaf_digests(&self, dev: &Device, indices: &[usize]) -> Result<Vec<Digest32>, Error> {
-        if indices.is_empty() {
+        let offsets = leaf_offsets(self.leaves, indices, DIGEST32_STRIDE_BYTES)?;
+        if offsets.is_empty() {
             return Ok(Vec::new());
         }
-        let offsets: Vec<u64> = indices.iter().map(|&i| ((self.leaves + i) * DIGEST32_STRIDE_BYTES) as u64).collect();
         if indices.iter().all(|&i| self.leaves + i < self.cap.len()) {
             return Ok(indices.iter().map(|&i| self.cap[self.leaves + i]).collect());
         }
@@ -433,6 +459,30 @@ pub(crate) fn append_salted_merkle_dispatches<'a>(
 #[cfg(test)]
 mod index_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a Vulkan driver with shaderInt64"]
+    fn pooled_transfers_and_merkle_gathers_respect_logical_bounds() {
+        let device = Device::open().unwrap();
+        let large = device.buffer(512).unwrap();
+        device.run_with(&[Step::Upload(&large, &[0xa5; 512])], |_| ()).unwrap();
+        drop(large);
+        let small = device.buffer(32).unwrap();
+        device.run_with(&[Step::Upload(&small, &[0x5a; 32]), Step::Download(&small, 0, 32)], |data| {
+            assert_eq!(data[0], &[0x5a; 32]);
+        }).unwrap();
+        let overrun = device.run_with(&[Step::Download(&small, 31, 2)], |_| ());
+        assert!(matches!(overrun, Err(Error::Vulkan(crate::VulkanError::OutOfBounds))));
+
+        let words = [1, 2, 3, 4];
+        let tree = device.merkle_tree_resident_words(&words, 1).unwrap();
+        assert_eq!(tree.root(), crate::cpu::merkle_tree_words(&words, 1).unwrap().root());
+        let salted = device.merkle_tree_salted_resident_words(&words, 1, [7; 32]).unwrap();
+        assert_eq!(tree.leaf_digests(&device, &[0, 3]).unwrap().len(), 2);
+        assert_eq!(salted.leaf_digests(&device, &[0, 3]).unwrap().len(), 2);
+        assert!(matches!(tree.leaf_digests(&device, &[4]), Err(Error::Shape(_))));
+        assert!(matches!(salted.leaf_digests(&device, &[4]), Err(Error::Shape(_))));
+    }
 
     #[test]
     fn gather_indices_must_be_unique_ordered_and_in_bounds() {

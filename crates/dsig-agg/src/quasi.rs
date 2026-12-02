@@ -1126,10 +1126,10 @@ mod tests {
         assert!(matches!(verify_quasi_tick(&c, &m, &bad), Err(QuasiTickError::Tick(TickError::Wiring(_)))));
     }
 
-    /// #tooth: valid `Keccak-f` pairs of the same signers' honest verifications on another
+    /// regression: valid `Keccak-f` pairs of the same signers' honest verifications on another
     /// statement fold into a proof for that statement, and are rejected for `M`.
     #[test]
-    fn tooth_quasi_tick_rejects_pairs_from_another_statement() {
+    fn regression_quasi_tick_rejects_pairs_from_another_statement() {
         let c = small();
         let (m, other) = (statement(9), statement(10));
         let signers = [0u32, 1, 2];

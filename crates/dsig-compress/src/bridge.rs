@@ -8,8 +8,9 @@
 //!
 //! Bit `t` of `S_v` is the parity of the integer
 //! `c[v][t] = #{u : b(u, v) = 1 and bit t of alpha_u is 1} <= 2^l1`.
-//! To hide raw witness counts (and Hamming weights) while preserving every parity bit, the prover
-//! sends the blinded integer counts
+//! The lattice opening publishes the table's exact Hamming weight in `AkitaProof.weight`.
+//! The finite masks preserve count parities and can leak information about individual counts
+//! near their range boundaries. The prover sends
 //! `c'[v][t] = c[v][t] + 2 * m[v][t]`
 //! (an even mask `2 * m[v][t]` preserves `c'[v][t] mod 2 == c[v][t] mod 2`).
 //!
@@ -80,9 +81,14 @@ pub fn check_split(n: usize, l1: usize) -> Result<usize, BridgeError> {
 pub fn sample_bridge_masks(l2: usize, rng: &mut XofRng) -> Vec<i64> {
     let count = BIN_BITS << l2;
     let span = (2 * BRIDGE_MASK_MAX as u64) + 1;
-    // Rejection-free mask via 64-bit uniform reduced modulo `span` (bias < 2^-28, negligible vs 2^36).
+    let threshold = span.wrapping_neg() % span;
     (0..count)
-        .map(|_| (rng.next_u64() % span) as i64 - BRIDGE_MASK_MAX)
+        .map(|_| loop {
+            let x = rng.next_u64();
+            if x >= threshold {
+                break (x % span) as i64 - BRIDGE_MASK_MAX;
+            }
+        })
         .collect()
 }
 
@@ -703,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn blinded_counts_preserve_parities_hide_raw_counts_and_match_fast_weight_at() {
+    fn blinded_counts_preserve_parities_and_match_fast_weight_at() {
         for (n, l1) in [(10usize, 6usize), (12, 8), (13, 13), (14, 9)] {
             let words = table(n, 5 + n as u64);
             let r = BinTranscript::new(b"bridge-test/r").challenge_exts(n);
@@ -739,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_a_false_binary_claim_fails_the_parity_check() {
+    fn regression_a_false_binary_claim_fails_the_parity_check() {
         let (n, l1) = (12, 8);
         let words = table(n, 21);
         let r = BinTranscript::new(b"bridge-test/r").challenge_exts(n);
@@ -765,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_an_oversized_split_is_refused_before_any_allocation() {
+    fn regression_an_oversized_split_is_refused_before_any_allocation() {
         let r = BinTranscript::new(b"bridge-test/r").challenge_exts(67);
         let empty = BridgeProof { counts: Vec::new(), mask_eval: Ext5::ZERO };
         assert_eq!((BIN_BITS as u64) << 61, 0);
@@ -779,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_counts_with_honest_parities_but_wrong_values_break_the_linear_form() {
+    fn regression_counts_with_honest_parities_but_wrong_values_break_the_linear_form() {
         let (n, l1) = (12, 8);
         let words = table(n, 22);
         let r = BinTranscript::new(b"bridge-test/r").challenge_exts(n);

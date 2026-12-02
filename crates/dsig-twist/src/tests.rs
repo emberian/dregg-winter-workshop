@@ -132,13 +132,13 @@ fn forgery_accepted(params: &TwistParams, init: &Init, w: &TwistWitness, mode: M
     by_reference
 }
 
-fn tooth_params() -> Vec<TwistParams> {
+fn regression_params() -> Vec<TwistParams> {
     vec![TwistParams::new(4, 4, 4).unwrap(), TwistParams::new(4, 4, 2).unwrap(), TwistParams::new(4, 4, 1).unwrap()]
 }
 
 #[test]
-fn tooth_stale_read() {
-    for params in tooth_params() {
+fn regression_stale_read() {
+    for params in regression_params() {
         let init = random_init(&params, 1);
         let mut cycles = random_cycles(&params, 2);
         // Cycle 3 overwrites cell 9; cycle 6 reads it back.
@@ -159,8 +159,8 @@ fn tooth_stale_read() {
 }
 
 #[test]
-fn tooth_write_to_the_wrong_cell() {
-    for params in tooth_params() {
+fn regression_write_to_the_wrong_cell() {
+    for params in regression_params() {
         let init = random_init(&params, 3);
         let cycles = random_cycles(&params, 4);
         let (mut w, _) = TwistWitness::execute(&params, &init, &cycles).unwrap();
@@ -184,8 +184,8 @@ fn tooth_write_to_the_wrong_cell() {
 }
 
 #[test]
-fn tooth_forged_initial_memory() {
-    for params in tooth_params() {
+fn regression_forged_initial_memory() {
+    for params in regression_params() {
         let init = random_init(&params, 5);
         let Init::Image(mut forged_image) = init.clone() else { unreachable!() };
         forged_image[7] ^= 1;
@@ -228,8 +228,8 @@ fn forge_with_free_init(params: &TwistParams, real: &Init, forged: &Init, w: &Tw
 }
 
 #[test]
-fn tooth_reordered_trace() {
-    for params in tooth_params() {
+fn regression_reordered_trace() {
+    for params in regression_params() {
         let init = random_init(&params, 8);
         let (honest, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 9)).unwrap();
         // The same operations with the cycle order reversed.
@@ -249,7 +249,7 @@ fn tooth_reordered_trace() {
 /// one in characteristic 2 and the XOR of its indices is the address, so it passes the sum-is-one
 /// and link identities; only orthogonality stops it.
 #[test]
-fn tooth_address_column_of_weight_three() {
+fn regression_address_column_of_weight_three() {
     for params in [TwistParams::new(4, 4, 2).unwrap(), TwistParams::new(4, 4, 1).unwrap(), TwistParams::with_digits(4, 4, vec![1, 3]).unwrap()] {
         let init = random_init(&params, 10);
         let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 11)).unwrap();
@@ -288,7 +288,7 @@ fn tooth_address_column_of_weight_three() {
 /// the memory trace is consistent under the one-hot addressing, so only the link identity can
 /// catch it.
 #[test]
-fn tooth_one_hot_disagrees_with_the_binary_address() {
+fn regression_one_hot_disagrees_with_the_binary_address() {
     for params in [TwistParams::new(4, 4, 2).unwrap(), TwistParams::with_digits(4, 4, vec![1, 3]).unwrap()] {
         let init = random_init(&params, 14);
         let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 15)).unwrap();
@@ -315,7 +315,7 @@ fn tooth_one_hot_disagrees_with_the_binary_address() {
 
 /// Every element of an honest proof is bound: changing any one of them is rejected.
 #[test]
-fn tooth_every_proof_element_is_bound() {
+fn regression_every_proof_element_is_bound() {
     let params = TwistParams::with_digits(5, 4, vec![2, 1, 2]).unwrap();
     let init = random_init(&params, 12);
     let (w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 13)).unwrap();

@@ -34,7 +34,7 @@
 //!   only if the masks are bound before their `rho` is drawn.
 //! * Discharge the three returned [`MaskQueries`] against the mask commitment. [`verify_zk`]
 //!   alone is not sound: a prover that picks its mask values after the rounds passes it with any
-//!   trace (tooth `tooth_adaptive_mask_is_caught_only_by_the_mask_queries`).
+//!   trace (test `regression_adaptive_mask_is_caught_only_by_the_mask_queries`).
 //! * Open every returned [`ColumnClaim`] with a hiding opening (`dsig_binfield::zk_bitpcs`).
 //!
 //! # Hiding and the span check (section 8.3)

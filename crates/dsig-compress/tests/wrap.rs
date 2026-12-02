@@ -120,7 +120,7 @@ fn extra_claims_are_discharged_by_the_same_opening() {
 }
 
 #[test]
-fn tooth_an_extra_claim_that_is_not_opened_would_let_a_lie_through() {
+fn regression_an_extra_claim_that_is_not_opened_would_let_a_lie_through() {
     let params = WrapParams::new(INSTANCES).unwrap();
     let ins = inputs(8);
     let run = |hand_over: bool| {
@@ -149,7 +149,7 @@ fn tooth_an_extra_claim_that_is_not_opened_would_let_a_lie_through() {
 }
 
 #[test]
-fn tooth_forged_inner_proofs_are_rejected() {
+fn regression_forged_inner_proofs_are_rejected() {
     let params = WrapParams::new(INSTANCES).unwrap();
     let ins = inputs(3);
     let proof = prove(&params, &ins);
@@ -180,7 +180,7 @@ fn tooth_forged_inner_proofs_are_rejected() {
 }
 
 #[test]
-fn tooth_a_committed_table_that_is_not_the_permutation_table_is_rejected() {
+fn regression_a_committed_table_that_is_not_the_permutation_table_is_rejected() {
     use dsig_compress::{prove_batch, prove_bridge_with_masks, sample_bridge_masks};
     use dsig_lattice_pcs::commit::commit_bits_packed_with_mask;
     use dsig_lattice_pcs::prover::prove_open_linear_with_mask;
@@ -219,13 +219,13 @@ fn tooth_a_committed_table_that_is_not_the_permutation_table_is_rejected() {
     let (batch, point) = prove_batch(&table, &claims, &mut t).unwrap();
     let (bridge, form) = prove_bridge_with_masks(&table, &point, params.bridge_l1, &state.mask_raw, &mut t).unwrap();
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
-    let (_, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), t.inner_mut());
+    let (_, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), t.inner_mut()).unwrap();
     let forged = WrappedProof { root: state.root, gkr, batch, bridge, opening };
     assert!(matches!(verify(&params, &forged), Err(WrapError::Batch(_))));
 }
 
 #[test]
-fn tooth_tampered_outer_witness_and_blinded_bridge_are_rejected() {
+fn regression_tampered_outer_witness_and_blinded_bridge_are_rejected() {
     let params = WrapParams::new(INSTANCES).unwrap();
     let proof = prove(&params, &inputs(5));
     let (plan, _) = params.akita.lab_for(ColumnKind::Bit);
@@ -282,7 +282,7 @@ fn tooth_tampered_outer_witness_and_blinded_bridge_are_rejected() {
 }
 
 #[test]
-fn tooth_norm_bound_violation_is_rejected() {
+fn regression_norm_bound_violation_is_rejected() {
     let params = WrapParams::new(INSTANCES).unwrap();
     let proof = prove(&params, &inputs(6));
     let (plan, _) = params.akita.lab_for(ColumnKind::Bit);
@@ -347,7 +347,7 @@ fn checkpointed_wrap_verifies_with_half_the_gkr() {
 }
 
 #[test]
-fn tooth_a_wrong_midpoint_is_rejected() {
+fn regression_a_wrong_midpoint_is_rejected() {
     use dsig_compress::{prove_batch, prove_bridge_with_masks, sample_bridge_masks, verify_batch, verify_bridge};
     use dsig_lattice_pcs::commit::commit_bits_packed_with_mask;
     use dsig_lattice_pcs::prover::prove_open_linear_with_mask;
@@ -409,7 +409,7 @@ fn tooth_a_wrong_midpoint_is_rejected() {
     let (batch, point) = prove_batch(&table, &lifted, &mut t).unwrap();
     let (bridge, form) = prove_bridge_with_masks(&table, &point, params.bridge_l1, &state.mask_raw, &mut t).unwrap();
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
-    let (_, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), t.inner_mut());
+    let (_, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), t.inner_mut()).unwrap();
     let forged = WrappedProof { root: state.root.clone(), gkr, batch, bridge, opening };
     assert!(matches!(verify_v(&params, &forged), Err(WrapError::Batch(_))));
 
@@ -419,7 +419,7 @@ fn tooth_a_wrong_midpoint_is_rejected() {
     let (batch, point) = prove_batch(&table, &io_only, &mut pt).unwrap();
     let (bridge, form) = prove_bridge_with_masks(&table, &point, params.bridge_l1, &state.mask_raw, &mut pt).unwrap();
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
-    let (_, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), pt.inner_mut());
+    let (_, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), pt.inner_mut()).unwrap();
     let mut vt = BinTranscript::new(b"wrap-test/ablation");
     let (vpoint, vvalue) = verify_batch(&io_only, &batch, &mut vt).unwrap();
     let vform = verify_bridge(&vpoint, vvalue, params.bridge_l1, &bridge, &mut vt).unwrap();

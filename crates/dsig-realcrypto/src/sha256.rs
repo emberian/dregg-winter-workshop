@@ -239,14 +239,14 @@ mod tests {
     }
 
     #[test]
-    fn tooth_one_bit_message_flip_changes_digest() {
+    fn regression_one_bit_message_flip_changes_digest() {
         let mut m = b"abc".to_vec();
         m[1] ^= 1;
         assert_ne!(sha256(&m).to_vec(), hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
     }
 
     #[test]
-    fn tooth_forged_round_state_breaks_trace_consistency() {
+    fn regression_forged_round_state_breaks_trace_consistency() {
         let mut tr = compress_trace(&H0, &pad(b"abc")[0]);
         tr.vars[30][4] ^= 1;
         let replay = |tr: &CompressionTrace| {

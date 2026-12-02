@@ -65,7 +65,7 @@ fn padding_rows_are_inert() {
 }
 
 #[test]
-fn tooth_wrong_public_h_out_rejected() {
+fn regression_wrong_public_h_out_rejected() {
     let mut rng = XofRng::from_seed([4; 32]);
     let block = abc_block();
     let proof = prove(&H0, &block, &mut rng);
@@ -75,7 +75,7 @@ fn tooth_wrong_public_h_out_rejected() {
 }
 
 #[test]
-fn tooth_flipped_round_word_bit_rejected() {
+fn regression_flipped_round_word_bit_rejected() {
     let c = Sha256Circuit::get();
     let mut rng = XofRng::from_seed([5; 32]);
     let mut tr = c.trace(&H0, &abc_block());
@@ -84,7 +84,7 @@ fn tooth_flipped_round_word_bit_rejected() {
 }
 
 #[test]
-fn tooth_wrong_carry_rejected() {
+fn regression_wrong_carry_rejected() {
     // `ca + 1` with `anew - 2^32` keeps `round_a` satisfied; `anew` then leaves `[0, 2^32)` and is
     // no longer the packed `a` of the next row, which the state bus catches.
     let c = Sha256Circuit::get();
@@ -117,7 +117,7 @@ fn rounds_with_schedule(h_in: &[u32; 8], w: [u32; 64]) -> CompressionTrace {
 }
 
 #[test]
-fn tooth_forged_schedule_word_rejected() {
+fn regression_forged_schedule_word_rejected() {
     // W_20 is replaced, every later word follows the schedule recurrence from the forged value,
     // and the rounds are honest for the forged schedule: only the `sched` gate of row 20 fails.
     let c = Sha256Circuit::get();
@@ -136,7 +136,7 @@ fn tooth_forged_schedule_word_rejected() {
 }
 
 #[test]
-fn tooth_padding_row_acting_as_round_rejected() {
+fn regression_padding_row_acting_as_round_rejected() {
     // A forger skips round 63 (zero row) and supplies its honest contents in padding row 100
     // instead. Row kinds are preprocessed, so row 100 neither satisfies round 63 nor feeds the bus.
     let c = Sha256Circuit::get();

@@ -277,7 +277,7 @@ fn padding_rows_are_inert() {
 }
 
 #[test]
-fn tooth_tampered_public_tag_rejected() {
+fn regression_tampered_public_tag_rejected() {
     // The public columns are absorbed into the transcript before the first challenge, so a
     // statement other than the proved one changes every challenge and the verifier stops at the
     // first relation it replays, the `aes` zerocheck, whichever public value differs. The value
@@ -296,10 +296,10 @@ fn tooth_tampered_public_tag_rejected() {
 }
 
 #[test]
-fn tooth_tampered_public_ciphertext_bit_rejected() {
+fn regression_tampered_public_ciphertext_bit_rejected() {
     // `xb` on row 43 of `gh` (ciphertext byte 5 is byte 5 of GHASH block 0), read by the gates
     // `gh_z*` through `x = w0 ^ xb`. The error names `aes`, not `gh`, for the reason given in
-    // `tooth_tampered_public_tag_rejected`.
+    // `regression_tampered_public_tag_rejected`.
     let mut f = Fixture::new(case2(), 12);
     let proof = f.c.prove_trace(&f.honest(), &mut f.rng);
     let mut ct = f.k.ct.clone();
@@ -315,7 +315,7 @@ fn tooth_tampered_public_ciphertext_bit_rejected() {
 }
 
 #[test]
-fn tooth_tampered_public_iv_rejected() {
+fn regression_tampered_public_iv_rejected() {
     // `iv17` on row 0 of `aes`, read by gate `j_in17`.
     let mut f = Fixture::new(case2(), 13);
     let proof = f.c.prove_trace(&f.honest(), &mut f.rng);
@@ -331,7 +331,7 @@ fn tooth_tampered_public_iv_rejected() {
 }
 
 #[test]
-fn tooth_flipped_sbox_output_bit_rejected() {
+fn regression_flipped_sbox_output_bit_rejected() {
     // One bit of one S-box output flipped (`ht` round 5 byte 3, then `jt` round 10 byte 12), with
     // the rest of the round, every later round, `H`, GHASH, the tag and all multiplicities
     // computed from the flipped value. Every gate holds; the one violated relation is the pull
@@ -349,7 +349,7 @@ fn tooth_flipped_sbox_output_bit_rejected() {
 }
 
 #[test]
-fn tooth_forged_key_schedule_sbox_output_rejected() {
+fn regression_forged_key_schedule_sbox_output_rejected() {
     // The key schedule's S-box output for byte 1 of round 3 is replaced by a wrong byte, the round
     // keys 3..10 follow the schedule from it, and both encryptions, GHASH, the tag and the
     // multiplicities are computed from those keys. Every gate holds (the key-schedule gates read
@@ -397,7 +397,7 @@ fn rerun_ghash_from(tr: &mut Aes128GcmTrace, from: usize, z: u128) {
 }
 
 #[test]
-fn tooth_wrong_ghash_product_byte_rejected() {
+fn regression_wrong_ghash_product_byte_rejected() {
     // Row 200 of `gh` (block 1, step 72): `z5` is not the packed byte of `Z ^ x V`. Left alone
     // otherwise, gate `gh_z5` fails on row 200 and the pull `gh_chain` does not link row 201.
     let mut f = Fixture::new(case2(), 16);
@@ -424,7 +424,7 @@ fn tooth_wrong_ghash_product_byte_rejected() {
 }
 
 #[test]
-fn tooth_truncated_ghash_rejected() {
+fn regression_truncated_ghash_rejected() {
     // The forger stops GHASH one block early (dropping the length block) and puts `Y_6` in `ht`
     // of row 11, with the tag and multiplicities to match. Pull `aes_fin_s` asks for row
     // `128 m - 1` of `gh`, which holds `Y_7`.
@@ -443,7 +443,7 @@ fn tooth_truncated_ghash_rejected() {
 }
 
 #[test]
-fn tooth_flipped_round_key_bit_rejected() {
+fn regression_flipped_round_key_bit_rejected() {
     // One bit of round key 4 flipped, round keys 5..10 following the key schedule from it, and
     // both encryptions, GHASH, the tag and the multiplicities computed from those keys. The one
     // violated family is the key schedule on row 4: gate `key18` (word 0, `k = kp ^ g`) and gate
@@ -465,7 +465,7 @@ fn tooth_flipped_round_key_bit_rejected() {
 }
 
 #[test]
-fn tooth_wrong_multiplicity_rejected() {
+fn regression_wrong_multiplicity_rejected() {
     // `mh0` on row 0x63 of `sbox` (pull `sb_h0`) claims one read more than the trace makes.
     let mut f = Fixture::new(case2(), 20);
     let mut tr = f.honest();
@@ -490,7 +490,7 @@ fn tooth_wrong_multiplicity_rejected() {
 }
 
 #[test]
-fn tooth_padding_row_acting_as_last_round_rejected() {
+fn regression_padding_row_acting_as_last_round_rejected() {
     // The forger leaves row 10 of `aes` empty and supplies the honest last round in padding row
     // 12. Row kinds are preprocessed: on row 10 the gates `key*` still ask for the round constant
     // `0x36`, and rows 10 and 11 still send `aes_chain` and `aes_fin_e` tuples that an empty row

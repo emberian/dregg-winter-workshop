@@ -126,7 +126,7 @@ fn kat_trace_witness_shape() {
 }
 
 #[test]
-fn tooth_msg_bitflip() {
+fn regression_msg_bitflip() {
     for k in kats() {
         if k.msg.is_empty() {
             continue;
@@ -143,7 +143,7 @@ fn tooth_msg_bitflip() {
 }
 
 #[test]
-fn tooth_ctilde_bitflip() {
+fn regression_ctilde_bitflip() {
     for k in kats() {
         for bit in [0, 200, CTILDE_BYTES * 8 - 1] {
             let mut m = k.clone();
@@ -156,7 +156,7 @@ fn tooth_ctilde_bitflip() {
 }
 
 #[test]
-fn tooth_z_norm_bound() {
+fn regression_z_norm_bound() {
     for k in kats() {
         let sig = Signature::from_bytes(&k.sig).unwrap();
         for (poly, coeff, val) in [
@@ -187,7 +187,7 @@ fn tooth_z_norm_bound() {
 const HINT_OFF: usize = SIG_BYTES - OMEGA - K;
 
 #[test]
-fn tooth_hint_count_beyond_omega() {
+fn regression_hint_count_beyond_omega() {
     for k in kats() {
         let mut sig = k.sig.clone();
         sig[SIG_BYTES - 1] = OMEGA as u8 + 1;
@@ -199,7 +199,7 @@ fn tooth_hint_count_beyond_omega() {
 }
 
 #[test]
-fn tooth_hint_decreasing_counts() {
+fn regression_hint_decreasing_counts() {
     for k in kats() {
         let y = &k.sig[HINT_OFF..];
         let i = (0..K - 1).find(|&i| y[OMEGA + i] > 0).expect("some poly has a hint");
@@ -212,7 +212,7 @@ fn tooth_hint_decreasing_counts() {
 }
 
 #[test]
-fn tooth_hint_non_increasing_indices() {
+fn regression_hint_non_increasing_indices() {
     let mut tested = 0;
     for k in kats() {
         let y = &k.sig[HINT_OFF..];
@@ -236,7 +236,7 @@ fn tooth_hint_non_increasing_indices() {
 }
 
 #[test]
-fn tooth_hint_nonzero_padding() {
+fn regression_hint_nonzero_padding() {
     for k in kats() {
         let used = k.sig[SIG_BYTES - 1] as usize;
         if used == OMEGA {
@@ -249,7 +249,7 @@ fn tooth_hint_nonzero_padding() {
 }
 
 #[test]
-fn tooth_hint_well_formed_but_wrong() {
+fn regression_hint_well_formed_but_wrong() {
     for k in kats() {
         let mut s = Signature::from_bytes(&k.sig).unwrap();
         let ones: usize = s.h.iter().flatten().filter(|&&b| b).count();
@@ -266,7 +266,7 @@ fn tooth_hint_well_formed_but_wrong() {
 }
 
 #[test]
-fn tooth_wrong_context() {
+fn regression_wrong_context() {
     for k in pure_kats() {
         if k.ctx.is_empty() {
             assert!(!verify(&k.pk, &k.msg, b"x", &k.sig));
@@ -286,7 +286,7 @@ fn tooth_wrong_context() {
 }
 
 #[test]
-fn tooth_wrong_pk() {
+fn regression_wrong_pk() {
     for k in kats() {
         for bit in [0, 255, 32 * 8, PK_BYTES * 8 - 1] {
             let mut m = k.clone();
@@ -302,7 +302,7 @@ fn tooth_wrong_pk() {
 }
 
 #[test]
-fn tooth_wrong_lengths() {
+fn regression_wrong_lengths() {
     for k in kats() {
         let mp = k.m_prime();
         assert!(!verify_internal(&k.pk, &mp, &k.sig[..SIG_BYTES - 1]));

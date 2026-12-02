@@ -141,6 +141,7 @@ pub const BONSAI_FULL_ATTN_LAYERS: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BonsaiVerifyError {
     Shape,
+    CommitmentMismatch,
     InvalidSign,
     InvalidTritOverlap,
     InputSumcheck,
@@ -571,7 +572,7 @@ pub fn prove_bonsai_public_optic(
     }
     let (y, fwd_stats) = layer.forward_eval(x, block);
     let x_vars = input_table_vars(layer.cols);
-    let w_params = WhirParams::new(x_vars, false).expect("WHIR schedule");
+    let w_params = WhirParams::new(x_vars, false).map_err(|_| BonsaiVerifyError::Shape)?;
     let mut x_pad = vec![Fp::ZERO; 1 << x_vars];
     x_pad[..x.len()].copy_from_slice(x);
     let (x_commitment, x_state) = commit(&w_params, &x_pad, rng);
@@ -610,7 +611,7 @@ pub fn verify_bonsai_public_optic(
         return Err(BonsaiVerifyError::Shape);
     }
     let x_vars = input_table_vars(layer.cols);
-    let w_params = WhirParams::new(x_vars, false).expect("WHIR schedule");
+    let w_params = WhirParams::new(x_vars, false).map_err(|_| BonsaiVerifyError::Shape)?;
 
     t.absorb(b"bonsai-pub/layer", layer_digest);
     t.absorb(b"bonsai-pub/block", &(block as u64).to_le_bytes());
@@ -727,13 +728,13 @@ pub fn prove_bonsai_witness_trits(
     }
 
     let x_vars = input_table_vars(cols);
-    let x_params = WhirParams::new(x_vars, false).expect("WHIR x");
+    let x_params = WhirParams::new(x_vars, false).map_err(|_| BonsaiVerifyError::Shape)?;
     let mut x_pad = vec![Fp::ZERO; 1 << x_vars];
     x_pad[..cols].copy_from_slice(x);
     let (x_commitment, x_state) = commit(&x_params, &x_pad, rng);
 
     let w_vars = ((rows * cols).trailing_zeros() as usize).max(7);
-    let w_params = WhirParams::new(w_vars, false).expect("WHIR w");
+    let w_params = WhirParams::new(w_vars, false).map_err(|_| BonsaiVerifyError::Shape)?;
     let mut w_pad = vec![Fp::ZERO; 1 << w_vars];
     // Layout `W` with `u in 0..128` lowest, `g in 0..groups` middle, `i in 0..rows` highest (`i * cols + 128*g + u`)!
     w_pad[..w_fp.len()].copy_from_slice(w_fp);
@@ -860,9 +861,15 @@ pub fn verify_bonsai_witness_trits(
     signs: &[i8],
     y: &[Fp],
     block: usize,
+    expected_x: &Commitment,
+    expected_w: &Commitment,
     proof: &BonsaiWitnessTritProof,
     t: &mut Transcript,
 ) -> Result<(), BonsaiVerifyError> {
+    if expected_x != &proof.x_commitment || expected_w != &proof.w_commitment {
+        return Err(BonsaiVerifyError::CommitmentMismatch);
+    }
+    let cells = rows.checked_mul(cols).ok_or(BonsaiVerifyError::Shape)?;
     if !rows.is_power_of_two()
         || !cols.is_power_of_two()
         || !cols.is_multiple_of(BONSAI_GROUP_SIZE)
@@ -879,9 +886,9 @@ pub fn verify_bonsai_witness_trits(
     }
     let groups = cols / BONSAI_GROUP_SIZE;
     let x_vars = input_table_vars(cols);
-    let x_params = WhirParams::new(x_vars, false).expect("WHIR x");
-    let w_vars = ((rows * cols).trailing_zeros() as usize).max(7);
-    let w_params = WhirParams::new(w_vars, false).expect("WHIR w");
+    let x_params = WhirParams::new(x_vars, false).map_err(|_| BonsaiVerifyError::Shape)?;
+    let w_vars = (cells.trailing_zeros() as usize).max(7);
+    let w_params = WhirParams::new(w_vars, false).map_err(|_| BonsaiVerifyError::Shape)?;
 
     t.absorb(b"bonsai-wit/dims", &(rows as u64).to_le_bytes());
     t.absorb(b"bonsai-wit/cols", &(cols as u64).to_le_bytes());
@@ -889,8 +896,8 @@ pub fn verify_bonsai_witness_trits(
     let sign_bytes: Vec<u8> = signs.iter().map(|&s| s as u8).collect();
     t.absorb(b"bonsai-wit/signs", &sign_bytes);
     t.absorb_fp(b"bonsai-wit/scales", scales_g128);
-    t.absorb(b"bonsai-wit/x_comm", &proof.x_commitment.to_bytes());
-    t.absorb(b"bonsai-wit/w_comm", &proof.w_commitment.to_bytes());
+    t.absorb(b"bonsai-wit/x_comm", &expected_x.to_bytes());
+    t.absorb(b"bonsai-wit/w_comm", &expected_w.to_bytes());
     t.absorb_fp(b"bonsai-wit/y", y);
 
     let log_r = rows.trailing_zeros() as usize;
@@ -916,7 +923,7 @@ pub fn verify_bonsai_witness_trits(
         return Err(BonsaiVerifyError::InputSumcheck);
     }
     t.absorb_ext(b"bonsai-wit/x_eval", &[proof.x_eval]);
-    verify(&x_params, &proof.x_commitment, &[(rho_x, proof.x_eval)], &proof.x_whir, t)
+    verify(&x_params, expected_x, &[(rho_x, proof.x_eval)], &proof.x_whir, t)
         .map_err(BonsaiVerifyError::Whir)?;
 
     let log_ng = (rows * groups).trailing_zeros() as usize;
@@ -959,7 +966,7 @@ pub fn verify_bonsai_witness_trits(
     }
     verify(
         &w_params,
-        &proof.w_commitment,
+        expected_w,
         &[(w_lin_point, proof.w_lin_eval), (rho_trit, proof.w_trit_eval)],
         &proof.w_whir,
         t,
@@ -1057,7 +1064,7 @@ mod tests {
             .unwrap();
             let after: String = (0..2).map(|_| format!("{:?}", t.challenge_ext())).collect();
             let ver = verify_bonsai_witness_trits(
-                rows, cols, &scales, &signs, &y, block, &pf, &mut Transcript::new(b"kat-wit"),
+                rows, cols, &scales, &signs, &y, block, &pf.x_commitment, &pf.w_commitment, &pf, &mut Transcript::new(b"kat-wit"),
             );
             assert_eq!(ver.is_ok(), expect_ok, "{tag}: {ver:?}");
             kat_of(tag, format!("{y:?}{pf:?}{after}"))
@@ -1070,8 +1077,8 @@ mod tests {
             [gemv, honest, planted],
             [
                 "0fac4e062de0bfb8114c71f635162c220220475a73d23b4f02f9bba8ed010f07",
-                "02acf93c2f7ef9601b1a934ccb870b40059cdbeefa6eff190495b4bb225f005a",
-                "19ea62258091ae7317b1d117e3fe5a3b133b33d7490da37115bb0dc90d672d47",
+                "0aacc5975cc496e31844ea20f74b38fb0adb259b079820570d66836f1e7cbf09",
+                "16a05d39cfa303ba15f78dca85b2b34f05b3bfab85bcb72918aa9836715394f0",
             ]
         );
     }
@@ -1126,8 +1133,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(y_wit, y_pub);
-        verify_bonsai_witness_trits(rows, cols, &scales, &signs, &y_wit, block, &wit_pf, &mut Transcript::new(b"wit"))
+        verify_bonsai_witness_trits(rows, cols, &scales, &signs, &y_wit, block, &wit_pf.x_commitment, &wit_pf.w_commitment, &wit_pf, &mut Transcript::new(b"wit"))
             .unwrap();
+
+        assert_eq!(verify_bonsai_witness_trits(rows, cols, &scales, &signs, &y_wit, block,
+            &wit_pf.w_commitment, &wit_pf.x_commitment, &wit_pf, &mut Transcript::new(b"wit")),
+            Err(BonsaiVerifyError::CommitmentMismatch));
 
         // Mutate a SINGLE weight to `+2`: `2 * (2 - 1) * (2 + 1) = 6 != 0` -> MUST be rejected by `TritValidity`!
         let mut bad_w = w_fp;
@@ -1152,6 +1163,8 @@ mod tests {
                 &signs,
                 &y_bad,
                 block,
+                &bad_pf.x_commitment,
+                &bad_pf.w_commitment,
                 &bad_pf,
                 &mut Transcript::new(b"bad-trit")
             ),

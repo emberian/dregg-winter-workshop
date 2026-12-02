@@ -41,7 +41,7 @@ fn choice_game() -> FiniteGame {
 }
 
 #[test]
-fn tooth_atl_omitted_opponent_escape_rejected() {
+fn regression_atl_omitted_opponent_escape_rejected() {
     let g = escape_game();
     let c = escape_cert(&[0]);
     assert!(c.replies[0].iter().all(|&i| check_reply(&g, &c, 0, i)));
@@ -49,14 +49,14 @@ fn tooth_atl_omitted_opponent_escape_rejected() {
 }
 
 #[test]
-fn tooth_atl_cycle_stall_rejected() {
+fn regression_atl_cycle_stall_rejected() {
     let g = escape_game();
     assert_eq!(g.step(0, 0, 1), 0);
     assert!(!check_atl_reach_cert(&g, 0, &escape_cert(&[0, 1])));
 }
 
 #[test]
-fn tooth_atl_duplicate_masks_escape() {
+fn regression_atl_duplicate_masks_escape() {
     let g = escape_game();
     let c = escape_cert(&[0, 0]);
     assert_eq!(c.replies[0].len(), 2);
@@ -104,7 +104,7 @@ fn chain_game() -> FiniteGame {
 }
 
 #[test]
-fn tooth_atl_rank_not_descending_on_one_reply_rejected() {
+fn regression_atl_rank_not_descending_on_one_reply_rejected() {
     let g = chain_game();
     let mut c = synthesize_atl(&g, 0).expect("forced");
     assert!(check_atl_reach_cert(&g, 0, &c));
@@ -138,7 +138,7 @@ fn tooth_atl_rank_not_descending_on_one_reply_rejected() {
 }
 
 #[test]
-fn tooth_atl_reply_out_of_range_rejected() {
+fn regression_atl_reply_out_of_range_rejected() {
     let g = escape_game();
     let mut c = escape_cert(&[0, 1]);
     c.rank = vec![1, 0];
@@ -147,7 +147,7 @@ fn tooth_atl_reply_out_of_range_rejected() {
 }
 
 #[test]
-fn tooth_before_bits_forged_slack_rejected() {
+fn regression_before_bits_forged_slack_rejected() {
     let c = StrictBelow {
         lhs: 3,
         rhs: 3,
@@ -166,7 +166,7 @@ fn tooth_before_bits_forged_slack_rejected() {
 }
 
 #[test]
-fn tooth_before_wraparound_rejected() {
+fn regression_before_wraparound_rejected() {
     let a = P61 - (1 << 60);
     let forged = compile_before_bits(60, P61 - a - 1);
     const { assert!((1u64 << 60) < P61) };
@@ -276,7 +276,7 @@ fn price(last: i128) -> Vec<i128> {
 }
 
 #[test]
-fn tooth_suboptimal_path_rejected() {
+fn regression_suboptimal_path_rejected() {
     let g = vec![e(0, 1, 2), e(1, 2, 3), e(0, 2, 4)];
     assert_eq!(path_cost(&g, 0, 2, &[0, 1]), Ok(Some(5)));
     assert!(!check_tropical_dual_cert(
@@ -303,7 +303,7 @@ fn tooth_suboptimal_path_rejected() {
 }
 
 #[test]
-fn tooth_potential_off_by_one_on_one_edge_rejected() {
+fn regression_potential_off_by_one_on_one_edge_rejected() {
     let g = vec![e(0, 1, 2), e(1, 2, 3), e(0, 2, 4)];
     let mut c = DualCert {
         potential: price(4),
@@ -315,7 +315,7 @@ fn tooth_potential_off_by_one_on_one_edge_rejected() {
 }
 
 #[test]
-fn tooth_path_longer_than_edge_count_rejected() {
+fn regression_path_longer_than_edge_count_rejected() {
     let g = vec![e(0, 0, 0)];
     let c = DualCert {
         potential: vec![0],

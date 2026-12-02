@@ -66,7 +66,7 @@ The old split ring `R_64 = Z_{p61}[X] / (X^64 + 1) ~= Fp61^64` (64 linear slots,
 single-challenge LaBRADOR fold error, zero-divisor challenge differences, and `delta_0 = 1.013`
 Module-SIS break on folded tiers) has been removed from the shipped prover and verifier.
 `ring64.rs`, `lab_ring64.rs`, and `challenge.rs` are compiled only under `#[cfg(test)]` to keep
-the historical zero-divisor `#tooth` test executable; `labrador.rs` has been removed.
+the historical zero-divisor regression test executable; `labrador.rs` has been removed.
 
 ## Measurements
 
@@ -174,7 +174,7 @@ zero `sorry`s:
 | Exact-`l_2` JL block-fold residual (Cauchy-Schwarz) | `||w||_2 <= B_out + sqrt(1 + (r-1) L^2) * B_ext` | `Dsig.Crypto.TailExtraction.outer_lab_fold_residual_bound` |
 | Pre-tail relaxed two-transcript binding (`A(d' f - d f') = 0`) | `||d' f - d f'||_2 <= 8 L B_ext` | `Dsig.Crypto.TailExtraction.relaxed_two_transcript_binding_bound` |
 | 128-bit `Ring71` tier ranks (`delta_0 <= 1.0045`) | `sisRankOk71` checked over `nv = 20..26` | `Dsig.Crypto.TailExtraction.sis_rank_ring71_tiers_128bit` |
-| Blinded parity bridge (`c' = c + 2 m`) parity & no-wrap soundness | `<= (320 * 2^l2 - 1) / |Ext5| < 2^-290` | `Dsig.Crypto.OuterWrap.blinded_bridge_parities`, `blinded_bridge_bad_challenges_le_ext5`, `#tooth tooth_unbounded_mask_flips_parity_mod_p61` |
+| Blinded parity bridge (`c' = c + 2 m`) parity & no-wrap soundness | `<= (320 * 2^l2 - 1) / |Ext5| < 2^-290` | `Dsig.Crypto.OuterWrap.blinded_bridge_parities`, `blinded_bridge_bad_challenges_le_ext5`, `regression unbounded mask flips parity mod p61` |
 | Degree-2 `S_3` JL trace batching (`|S_3| = p61^3`) | `<= 2^-182.97` | follows directly from `GF(p61^70)` being a field |
 | 256-row JL norm soundness (`||u||_2 <= 16 B_in / sqrt(30)`) | `<= 2^-128` | cited (`[BS23, Lemma 2.2]`) |
 

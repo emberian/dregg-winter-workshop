@@ -252,6 +252,15 @@ pub struct Statement {
 
 impl Statement {
     pub fn of(hops: &[HopTranscript; 3], call_id: &[u8; 16], delta: &DeltaRows) -> Result<Self, ReceiptError> {
+        // Private spans occupy few wire bytes but expand in the redacted body and circuit.
+        let mut remaining = MAX_RECEIPT_BYTES;
+        for (h, hop) in hops.iter().enumerate() {
+            for segment in &hop.segments {
+                remaining = remaining.checked_sub(segment.len()).ok_or(ReceiptError::Shape {
+                    hop: h as u8, what: "expanded transcript exceeds receipt limit",
+                })?;
+            }
+        }
         // Every request names this call.
         let call_header = [b"\r\nX-Call-Id: ".as_slice(), &hex(call_id), b"\r\n"].concat();
         for (h, hop) in hops.iter().enumerate() {

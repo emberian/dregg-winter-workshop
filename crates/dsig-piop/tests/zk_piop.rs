@@ -190,7 +190,7 @@ fn seeded_proof_bytes_are_pinned() {
     assert_eq!(
         seeded_digests(None),
         [
-            "c35a2a025a1ea35d60e1a3a1f53c8c431dd6f28f845fb3b2064992b3ceee6c9d",
+            "aec4cb30333a6d399cd4c4ce44e12f5fae840590d69c45576fbd6d9c26d27c9d",
             "5a8f7bd8cdb3d7b4f600c07af7d47480e927a47bee26ffa2715b572ea4c7808c",
         ]
     );

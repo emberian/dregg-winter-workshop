@@ -251,7 +251,7 @@ fn hint_table_fills_the_honest_witness() {
 
 /// A hint that reads a wire created after its witness is refused, not evaluated on a default.
 #[test]
-fn tooth_hint_reading_a_later_wire_is_refused() {
+fn regression_hint_reading_a_later_wire_is_refused() {
     use dsig_field::dcbor::Cbor;
     let (term, bits) = hand_term_and_bits("divrem");
     let (r, spec) = (region_of_lean_term(term).unwrap(), ProofSpec { input_bits: bits });
@@ -305,7 +305,7 @@ fn two_table_circuits_are_refused_by_the_prover() {
 
 /// `weld_entry` refuses output types that disagree with wire sorts or static widths.
 #[test]
-fn tooth_output_types_are_shape_checked() {
+fn regression_output_types_are_shape_checked() {
     use dsig_field::dcbor::{Cbor, decode};
     let (term, bits) = hand_term_and_bits("index_out");
     let (r, spec) = (region_of_lean_term(term).unwrap(), ProofSpec { input_bits: bits });
@@ -319,7 +319,7 @@ fn tooth_output_types_are_shape_checked() {
 
 /// A circuit whose input types or widths do not cover its public inputs is refused by `check_public`.
 #[test]
-fn tooth_short_input_types_are_refused() {
+fn regression_short_input_types_are_refused() {
     let (term, bits) = hand_term_and_bits("divrem");
     let (r, spec) = (region_of_lean_term(term).unwrap(), ProofSpec { input_bits: bits });
     let ins = [Val::W(9), Val::W(2)];

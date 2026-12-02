@@ -301,11 +301,11 @@ fn weak_only(drop: ZkMode) -> impl Iterator<Item = ZkMode> {
     MODES.into_iter().filter(move |&m| m != ZkMode::SOUND && m != drop)
 }
 
-fn tooth_params() -> Vec<TwistParams> {
+fn regression_params() -> Vec<TwistParams> {
     vec![TwistParams::new(4, 10, 4).unwrap(), TwistParams::new(5, 10, 5).unwrap()]
 }
 
-/// The stale-read columns of `tests::tooth_stale_read`, blinded.
+/// The stale-read columns of `tests::regression_stale_read`, blinded.
 fn stale_read(params: &TwistParams) -> (Init, ZkWitness) {
     let init = random_init(params, 1);
     let mut cycles = random_cycles(params, 2);
@@ -320,8 +320,8 @@ fn stale_read(params: &TwistParams) -> (Init, ZkWitness) {
 }
 
 #[test]
-fn zk_tooth_stale_read() {
-    for params in tooth_params() {
+fn zk_regression_stale_read() {
+    for params in regression_params() {
         let (init, w) = stale_read(&params);
         assert!(!run_honest(&params, &init, &w, ZkMode::SOUND).accepted());
         let drop = ZkMode { drop_read: true, ..ZkMode::SOUND };
@@ -333,8 +333,8 @@ fn zk_tooth_stale_read() {
 }
 
 #[test]
-fn zk_tooth_write_to_the_wrong_cell() {
-    for params in tooth_params() {
+fn zk_regression_write_to_the_wrong_cell() {
+    for params in regression_params() {
         let big_k = 1usize << params.log_k;
         let init = random_init(&params, 3);
         let (mut w, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 4)).unwrap();
@@ -357,8 +357,8 @@ fn zk_tooth_write_to_the_wrong_cell() {
 }
 
 #[test]
-fn zk_tooth_forged_initial_memory() {
-    for params in tooth_params() {
+fn zk_regression_forged_initial_memory() {
+    for params in regression_params() {
         let init = random_init(&params, 5);
         let Init::Image(mut forged_image) = init.clone() else { unreachable!() };
         forged_image[7] ^= 1;
@@ -382,8 +382,8 @@ fn zk_tooth_forged_initial_memory() {
 }
 
 #[test]
-fn zk_tooth_reordered_trace() {
-    for params in tooth_params() {
+fn zk_regression_reordered_trace() {
+    for params in regression_params() {
         let init = random_init(&params, 8);
         let (honest, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 9)).unwrap();
         let rev = |v: &[u64]| v.iter().rev().copied().collect::<Vec<_>>();
@@ -404,8 +404,8 @@ fn zk_tooth_reordered_trace() {
 /// moves its last mask value after the fact. [`verify_zk`] accepts and every claim holds; only
 /// the mask queries reject. (The honest prover on the same columns is refused by the verifier.)
 #[test]
-fn tooth_adaptive_mask_is_caught_only_by_the_mask_queries() {
-    for params in tooth_params() {
+fn regression_adaptive_mask_is_caught_only_by_the_mask_queries() {
+    for params in regression_params() {
         let (init, w) = stale_read(&params);
         let honest = run_honest(&params, &init, &w, ZkMode::SOUND);
         assert!(!honest.verified);
@@ -424,8 +424,8 @@ fn tooth_adaptive_mask_is_caught_only_by_the_mask_queries() {
 /// sends the read word and the `rv` lane value the verifier's final checks want. [`verify_zk`]
 /// accepts and the mask queries match; only the claim openings reject.
 #[test]
-fn tooth_forged_final_values_are_caught_only_by_the_claims() {
-    for params in tooth_params() {
+fn regression_forged_final_values_are_caught_only_by_the_claims() {
+    for params in regression_params() {
         let (init, w) = stale_read(&params);
         let cheat = Cheat { forge_finals: true, ..Cheat::HONEST };
         let o = run(&params, &init, &init, &init, &w, ZkMode::SOUND, cheat, 77);
@@ -439,7 +439,7 @@ fn tooth_forged_final_values_are_caught_only_by_the_claims() {
 /// Every element of an honest proof is bound: changing any one of them is rejected by one of the
 /// three gates.
 #[test]
-fn zk_tooth_every_proof_element_is_bound() {
+fn zk_regression_every_proof_element_is_bound() {
     let params = TwistParams::new(4, 10, 4).unwrap();
     let init = random_init(&params, 12);
     let (data, _) = TwistWitness::execute(&params, &init, &random_cycles(&params, 13)).unwrap();

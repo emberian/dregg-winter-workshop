@@ -71,10 +71,10 @@ fn wrapped_aggregate_verifies_is_smaller_and_rejects_changed_statements() {
 /// The signature of another message: the traced permutations are valid `Keccak-f` pairs, so the
 /// GKR alone accepts them, and the proof is rejected at the wiring or where the wiring's claim
 /// meets the committed table. Which of the two is not fixed here; that a claim returned by the
-/// extra protocol is really opened is `tooth_an_extra_claim_that_is_not_opened_would_let_a_lie_through`
+/// extra protocol is really opened is `regression_an_extra_claim_that_is_not_opened_would_let_a_lie_through`
 /// in `tests/wrap.rs`.
 #[test]
-fn tooth_a_signature_of_another_message_is_rejected_through_the_wrap() {
+fn regression_a_signature_of_another_message_is_rejected_through_the_wrap() {
     let (stmt, sigs) = signers(2);
     let params = params_for(&stmt).unwrap();
     // An invalid signature has no trace.

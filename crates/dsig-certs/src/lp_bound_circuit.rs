@@ -1,9 +1,8 @@
-//! A lower bound on a linear objective over a committed right-hand side, proved in zero knowledge.
+//! A lower bound on a linear objective over a public right-hand side, proved in zero knowledge.
 //!
 //! **Statement** (`Dsig.Emit.Certs.LpBoundSound.compileLpBoundDescriptor_sound`): the constraint
-//! matrix `A`, the objective `c` and the claim `L` are public; the right-hand side `b` is
-//! committed. Every rational `x` with `A x <= b` has `L <= c . x`. The proof does not show that
-//! `A x <= b` has a solution.
+//! matrix `A`, right-hand side `b`, objective `c` and claim `L` are public. Every rational
+//! `x` with `A x <= b` has `L <= c . x`. Feasibility is a separate property.
 //!
 //! **Certificate** (`Dsig.CertCheckers.LpBoundCertificate`): a scaled dual solution, row
 //! multipliers `y >= 0` and an objective multiplier `y0 >= 1` with `yᵀA + y0 c = 0` and
@@ -13,9 +12,6 @@
 //! constraint. Entries of `A`, `b`, `c` and `L` are read in `[-half, half)`, row multipliers in
 //! `[0, 2^range_bits)`, `y0` in `[1, 2^range_bits]`, and `-(yᵀb + y0 L)` must be below
 //! `2^range_bits`.
-//!
-//! `b` is bound only by the proof's own commitment: the verifier learns that *some* committed `b`
-//! has the bound, not which. Tying it to a commitment the verifier already holds is not done here.
 
 use crate::pinned;
 use crate::tropical_circuit::int_fp;
@@ -25,18 +21,18 @@ use dsig_piop::{PiopDescriptor, PublicInputs, Witness, ZkPiopProof, ZkVerifyErro
 
 pub const PROTOCOL: &[u8] = b"dsig-certs/lp-bound";
 
-/// The public part: constraint rows `a`, objective `c`, claim `claim`.
+/// The public part: constraint rows `a`, right-hand side `b`, objective `c`, claim `claim`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LpBoundStatement {
     pub a: Vec<Vec<i128>>,
+    pub b: Vec<i128>,
     pub c: Vec<i128>,
     pub claim: i128,
 }
 
-/// The private part: the right-hand side `b` and the multipliers `y` (one per row), `y0`.
+/// The private part: the multipliers `y` (one per row), `y0`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LpBoundWitness {
-    pub b: Vec<i128>,
     pub y: Vec<i128>,
     pub y0: i128,
 }
@@ -60,7 +56,7 @@ fn checked_combination(y0: i128, c: i128, mut rows: impl Iterator<Item = (i128, 
 }
 
 fn bound_sum(s: &LpBoundStatement, w: &LpBoundWitness) -> Option<i128> {
-    checked_combination(w.y0, s.claim, w.y.iter().copied().zip(w.b.iter().copied()))
+    checked_combination(w.y0, s.claim, w.y.iter().copied().zip(s.b.iter().copied()))
 }
 
 /// A pinned `lp_bound` descriptor and its dimensions.
@@ -109,7 +105,9 @@ impl LpBoundCircuit {
     /// Whether the statement fits: at most `row_capacity` rows of at most `var_capacity`
     /// coefficients, every entry, the objective and the claim in `[-half, half)`.
     pub fn statement_fits(&self, s: &LpBoundStatement) -> bool {
-        s.a.len() <= self.rows
+        s.b.len() <= self.rows
+            && s.b.iter().all(|&v| self.in_window(v))
+            && s.a.len() <= self.rows
             && s.a.iter().all(|r| r.len() <= self.vars && r.iter().all(|&v| self.in_window(v)))
             && s.c.len() <= self.vars
             && s.c.iter().all(|&v| self.in_window(v))
@@ -119,9 +117,8 @@ impl LpBoundCircuit {
     /// Whether the witness fits the descriptor's ranges (it need not be a valid certificate).
     pub fn witness_fits(&self, s: &LpBoundStatement, w: &LpBoundWitness) -> bool {
         let r = 1i128 << self.range_bits;
-        w.b.len() <= self.rows
+        self.statement_fits(s)
             && w.y.len() <= self.rows
-            && w.b.iter().all(|&v| self.in_window(v))
             && w.y.iter().all(|&v| (0..r).contains(&v))
             && (1..=r).contains(&w.y0)
             && bound_sum(s, w).is_some_and(|fb| -r < fb && fb <= 0)
@@ -146,6 +143,7 @@ impl LpBoundCircuit {
             .collect();
         let c = Self::padded(&s.c, self.vars);
         cols.extend((0..self.vars).map(|j| ("bnd", format!("c{j}"), vec![int_fp(c[j]), Fp::ZERO])));
+        cols.push(("row", "b".into(), Self::padded(&s.b, self.rows).into_iter().map(int_fp).collect()));
         cols.push(("bnd", "claim".into(), vec![int_fp(s.claim), Fp::ZERO]));
         Some(cols)
     }
@@ -153,8 +151,8 @@ impl LpBoundCircuit {
     /// Fill every committed column from `w` (which need not be a valid certificate). Columns follow
     /// `Dsig.Emit.Certs.lpBoundAssign`.
     pub fn witness(&self, s: &LpBoundStatement, w: &LpBoundWitness) -> Witness<'_> {
-        assert!(w.b.len() <= self.rows && w.y.len() <= self.rows, "one entry per row");
-        let b = Self::padded(&w.b, self.rows);
+        assert!(s.b.len() <= self.rows && w.y.len() <= self.rows, "one entry per row");
+        let b = Self::padded(&s.b, self.rows);
         let y = Self::padded(&w.y, self.rows);
         let c = Self::padded(&s.c, self.vars);
         let mut out = Witness::new(&self.desc);
@@ -208,7 +206,6 @@ impl LpBoundCircuit {
         }
         let fps = |v: Vec<u64>| v.into_iter().map(Fp::new).collect::<Vec<_>>();
         let mut put = |t: &str, col: &str, v: Vec<Fp>| out.set(t, col, v).expect("committed column");
-        put("row", "b", b.iter().map(|&v| int_fp(v)).collect());
         put("row", "y", y.iter().map(|&v| int_fp(v)).collect());
         for j in 0..self.vars {
             put("row", &format!("s{j}"), std::mem::take(&mut s_cols[j]));

@@ -647,13 +647,13 @@ mod tests {
     }
 
     #[test]
-    fn tooth_one_flipped_data_bit_fails_the_leaf() {
+    fn regression_one_flipped_data_bit_fails_the_leaf() {
         let s = setup(13, 7, Some(1234));
         assert_eq!(run(&s, |_| ()).unwrap_err(), ZkLeafError::Final);
     }
 
     #[test]
-    fn tooth_tampered_leaf_proofs_are_rejected() {
+    fn regression_tampered_leaf_proofs_are_rejected() {
         let s = setup(13, 9, None);
         for k in 0..4 {
             let e = run(&s, |p| p.values[k] ^= BinExt::ONE).unwrap_err();
@@ -722,7 +722,7 @@ mod tests {
     /// combination under that `alpha`, would pass a leaf that did not bind them. Binding them
     /// before `alpha` changes `alpha`, and the proof fails.
     #[test]
-    fn tooth_leaf_claims_chosen_after_alpha_are_rejected() {
+    fn regression_leaf_claims_chosen_after_alpha_are_rejected() {
         let s = setup(13, 15, None);
         let shape = LeafShape::new(&s.params).unwrap();
         let mut tp = s.t.clone();

@@ -20,7 +20,7 @@
 ## What actually ships today
 
 ### 1. Distributed Dark FBA and the Ext5 reference simulator (`dsig-dark-coord`)
-- **Distributed clearing.** `evaluate_role` runs one `Checked<Role<UnixRing>>` per process. Three custodians exchange shares over Unix sockets and check multiplication batches by statistical cut-and-choose (target error at most 2⁻⁶⁴ per chunk).
+- **Distributed clearing.** `evaluate_role` runs one `Checked<Role<UnixRing>>` per process. Three custodians exchange shares over Unix sockets and check multiplication batches by statistical cut-and-choose (error at most 2⁻¹⁶⁰ per chunk and 2⁻¹²⁸ across at most 2³² chunks per session).
 - **Single-process active-MAC reference.** `clear_ext5_fba` holds all three views, MAC key shares and random tapes in one process. It checks replicated overlaps, Beaver sacrifice and batched Ext5 MACs for 1–2,000 orders on 64 ticks. Integrity failures report the phase. The simulator produces no evidence assigning fault to an individual custodian.
 - **Solana SBF wire parity (`FBA1`)**: `DarkFbaClearingCert` emits byte-exact instructions for [`dreggference-darkfba`](https://github.com/emberian/dreggference) (opcode 0 init, opcode 1 staged/inline settle, opcode 2 single-packet reveal+clear for `N ≤ 256`, and 77-byte settled account state) plus explicit integer Farkas UNSAT refutation locks via `dsig-certs`.
 - **Collaborative Spartan + Libra + WHIR prover** (`src/proof.rs`, `src/committee.rs`): replicated additive witness sharing with `verified_dot_ext5_batch` (`|Ext5| > 2^304`) and view-chain comparison across isolated Unix-socket custodian processes.
@@ -30,7 +30,7 @@
 - **zkTLS & WebAuthn primitives (`dsig-realcrypto`)**:
   - **SHA-256** (`Emit/Sha256CompressSound.lean`): proved `sha256Compress hin block = hout` (single compression block).
   - **AES-128-GCM** (`Emit/Aes128GcmSound.lean`, `Emit/Aes128GcmPtGctr.lean`): tag and disclosed-plaintext soundness up to `2^20` blocks.
-  - **P-256 ECDSA** (`Emit/P256EcdsaSound.lean`): ECDSA verification, pinned descriptor images checked against their validated dCBOR sources, and a joint staggered WHIR opening for the linked passkey circuit.
+  - **P-256 ECDSA** (`Emit/P256EcdsaSound.lean`): ECDSA verification, validated canonical dCBOR descriptors bound to their circuit pins, and a joint staggered WHIR opening for the linked passkey circuit.
   - **ML-DSA-65 (FIPS 204)** (`Emit/MlDsa65Sound.lean`, `Emit/MlDsa65KSound.lean`): 8 Keccak-f tables pinned in descriptor; keyless forgery rejected (`attack_mldsa65_forgery.rs`). *Completeness gap*: `verifyDecoded 2` covers 2-block `SampleInBall` challenges (not arbitrary multi-block rejection sampling).
 - **Post-quantum signature aggregation & compression (`dsig-agg`, `dsig-compress`)**: byte-exact leanSPHINCS / leanXMSS verification, Keccak-GKR aggregation, and Ring71 lattice wrapping over `Fp[X]/Φ₇₁(X)` with an OuterLab opening.
 - **Guardrail proof compatibility.** Version 2 binds a five-coordinate Ext5 slash tag and challenge to each turn. Providers require the new turn descriptor and proofs. Unequal-degree joint WHIR openings and the masked lattice and joint Shout openings also require matching prover and verifier versions.
@@ -56,14 +56,14 @@ Simulator timings on AMD EPYC (`--release`, commit `b559cd2`) and cross-verified
 
 *(See [`crates/dsig-dark-coord/README.md`](crates/dsig-dark-coord/README.md) for earlier 64/256/1,024 collaborative Spartan+WHIR prover timings measured at `778259c`, flagged as awaiting re-measurement after `proof.rs` refactors.)*
 
-### Linked P-256 ECDSA IR Cache & Joint WHIR Opening (`3752663`, via `panzk`)
-- **Descriptor loading.** The current loader validates the pinned canonical dCBOR and compares its compiled image. The historical cold-load measurement used image-only decoding.
+### Linked P-256 ECDSA and Joint WHIR Opening (`3752663`, via `panzk`)
+- **Descriptor loading.** The loader checks the canonical dCBOR against the expected circuit pin and validates the descriptor before use.
 - **Joint P-256 opening** (`faest-128s` seed 0): **`353,608 B`** vs `417,784 B + 95,124 B` split opening (`788,668 B` P-256 half vs `954,283 B` prior).
 
 ### Lean 4 Formal Assurance (`0 sorry`)
 - The Lean library covers descriptor semantics, proximity bounds and cryptographic arithmetic. The scope of a result depends on its public statement and assumptions.
 - **Dark FBA.** `Dsig/DarkCoord/DarkFbaSound.lean` covers strong duality, the integer Farkas refutation, batched MAC residuals, Beaver sacrifice and canonical bit decomposition. A failed MAC check establishes detection.
-- **`lean-arklib/` & `lean-real/`**: `lean-arklib` checks the WHIR Johnson-linear bound (DKT26 Thm 5.12) and `lean-real` checks unique-decoding & Johnson list bounds over 400-bit (`50 B`) Merkle QROM/ROM envelopes; `lake exe dsig-emit --check` enforces byte-exact agreement between Lean-emitted `.dsig.cbor`/`.ir` artifacts and checked-in pins.
+- **`lean-arklib/` & `lean-real/`**: `lean-arklib` checks the WHIR Johnson-linear bound (DKT26 Thm 5.12) and `lean-real` checks unique-decoding & Johnson list bounds over 400-bit (`50 B`) Merkle QROM/ROM envelopes; `lake exe dsig-emit --check` enforces byte-exact agreement between Lean-emitted `.dsig.cbor` artifacts and checked-in pins.
 - **`dsig-satkat`**: cross-language fixtures compare Lean's `checkSatBool` with the Rust interpreter on honest and mutated witnesses. The Ext5 guardrail fixtures include an altered fifth slash-tag coordinate.
 
 ---
@@ -98,6 +98,10 @@ Read [`notes/theorem-chain.md`](notes/theorem-chain.md) and [`GROUNDING.md`](GRO
 ---
 
 ## Workspace Map
+
+The standalone workspace entry points are `dsig-catena` for lowering, `dsig-spine` for shared-table proofs,
+`dsig-compress` for lattice wrapping, `dsig-vulkan` for GPU kernels, and `dsig-satkat` for cross-language tests.
+The Rust prover crates currently execute their CPU implementations. GPU kernel timings measure the standalone backend.
 
 | Crate | Role |
 | --- | --- |

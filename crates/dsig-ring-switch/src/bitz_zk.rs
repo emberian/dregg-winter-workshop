@@ -121,7 +121,7 @@
 //!   `1 + x`: this covers `b`, the padding, and the data half's unread high variables;
 //! * the GKR masks enter as `kappa eq(rho_01, x_01) R(x_0, x_1) prod_(j >= 2) (1 + x_j)`, so
 //!   `R_a` and `R_c` are opened at the final point `(r_0, r_1)`. Prover and verifier refuse
-//!   `r_1 = rho_1` for either GKR (`BitzZkGkr.tooth_equal_coordinates_leak`), and `r_b` in
+//!   `r_1 = rho_1` for either GKR (equal coordinates leak), and `r_b` in
 //!   `{0, 1}`. Both GKR leaf claims are bound to the transcript before `alpha`;
 //! * the summand is four products of two multilinear tables, degree 2 in every variable, over
 //!   `2^(n + 1)` points with `n = max(mvars, 16)` (17 to 18 rounds at log_n 13 to 18);

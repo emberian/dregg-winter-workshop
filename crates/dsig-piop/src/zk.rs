@@ -896,7 +896,7 @@ impl SplitBatchLayout {
     }
 }
 
-/// The group sizes [`psi_group_size`] chooses from, largest first.
+/// Group sizes used in the original inverse-grouping experiments, largest first.
 pub const PSI_GROUP_SIZES: [usize; 3] = [4, 2, 1];
 
 /// How many bus terms of one table share one committed blinded inverse ([`PsiGroups`]) in
@@ -3066,7 +3066,7 @@ mod tests {
     /// cell off is rejected by the `psi` opening, for a block of each size, and accepted when that
     /// block's claims are left out.
     #[test]
-    fn tooth_a_tampered_psi_block_is_caught_by_its_claims() {
+    fn regression_a_tampered_psi_block_is_caught_by_its_claims() {
         let desc = common::load(common::DETVPA_CBOR, common::DETVPA_PIN);
         let w = common::detvpa_witness(&desc, r#"{"a":"secret"}"#, 6..12);
         let plan = Schedule::new(&desc);
@@ -3093,7 +3093,7 @@ mod tests {
     /// and the Libra masks), and a weakened protocol that leaves that block's claims out of the
     /// batch accepts the same tampering.
     #[test]
-    fn tooth_a_tampered_block_is_caught_by_its_batched_claims() {
+    fn regression_a_tampered_block_is_caught_by_its_batched_claims() {
         let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
         let w = common::box_witness(&desc, &common::BOX_EDGES, &[0, 4, 9]);
         // The block count does not depend on the Libra slots (one block either way).
