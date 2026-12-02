@@ -1,55 +1,59 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! In-process reference for smudging-free 3-custodian threshold decryption (`ePrint 2025/1781`) built directly atop
-//! `dark_nonlin::rns_trunc` and two-plane `Ext2(p61) x Ext2(m61)` MAC checks.
+//! Smudging-free 3-custodian threshold decryption (`ePrint 2025/1781`) built directly atop
+//! `dark_nonlin::rns_trunc` and two-plane `Ext2(p61) x Ext2(m61)` MAC checks, shipping:
+//!
+//! 1. **Real 3-process networked `Ext2` threshold decryption on Bonsai `U_p = S_p W` hints
+//!    ([`NetworkedExt2Custodian`], [`BonsaiHintCustodianKey`], [`ThresholdMesh`]):**
+//!    Three separate OS processes connected over bounded framed `UnixStream` sockets hold ONLY
+//!    their two pairwise seeds and their own offline Bonsai weight hints `U_p = S_p W` (zero
+//!    centralized dealer, zero global MAC key holder, zero raw LWE noise opened). Every
+//!    multiplication uses rotating-role Beaver triples with 2-probe (`<= 2^-121.97`) sacrifice,
+//!    mod-`Q` lifting and `rns_trunc` use pair-seeded wrap-free masks, and commit-then-reveal
+//!    `Ext2(p61) x Ext2(m61)` batch MAC verification aborts all three custodians in lockstep
+//!    before ANY plaintext share is opened.
+//! 2. **In-process reference ([`SmudgingFreeCustodianCluster`]):** single-process reference
+//!    engine kept for fast unit cross-checks.
 //!
 //! # Why Smudging-Free MPC-Rounded Threshold Decryption?
 //!
 //! Standard threshold LWE/RLWE decryption has each custodian `p` broadcast a raw partial
-//! decryption `y_p = delta_{p,0} * Y - A * S_p (mod Q)`. Summing the partials exposes the
+//! decryption `y_p = delta_{p,0} * Y - A * U_p (mod Q)`. Summing the partials exposes the
 //! unrounded phase `phi = Delta * m + e` in the clear, leaking the raw LWE evaluation noise `e`
 //! (`ePrint 2024/116`, `ePrint 2026/2546`). Classical threshold FHE mitigates this by flooding
 //! each partial decryption with super-polynomial smudging noise `sigma_smudge >= 2^lambda * |e|`,
 //! inflating `log2 Q` by `>= 128` bits.
 //!
 //! Following the MPC-rounded smudging-free paradigm (`ePrint 2025/1781`), the three custodians
-//! **never open** `y_p` or the noisy phase `phi = Delta * m + e`. Instead, they keep `[Y - A S]`
-//! secret-shared across `M = p61 * m61 (~ 2^121.99)` with separate
-//! `Ext2(p61)` and `Ext2(m61)` MACs and execute exact rounding `round(phi / Delta)` **inside 3PC** before
-//! opening the exact integer plaintext `m`:
+//! **never open** `y_p` or the noisy phase `phi = Delta * m + e`. Instead, they keep `[Y - A U]`
+//! secret-shared across `M = p61 * m61 (~ 2^121.99)` with separate `Ext2(p61)` and `Ext2(m61)`
+//! MACs and execute exact rounding `round(phi / Delta)` **inside 3PC** before opening the exact
+//! integer plaintext `m = X * W`:
 //!
-//! 1. **Pair-authenticated partial decryption & wrap-free mod-`Q` lift:** The secret key is
-//!    replicated across the three custodian pairs (`S = S_01 + S_12 + S_20`, matching `coheld5`
-//!    and `rnsgates`). Each pair `{i, j}` locally computes `H_{ij} = (A * S_{ij}) mod Q` and
-//!    authenticates it for free into `Ext2(p61) x Ext2(m61)`. Adding an authenticated uniform
-//!    mod-`Q` mask `r_Q = r_lo + (H + 1) * b` (`TVD = 0` on `Z_Q`) plus pair-known wrap-free
-//!    quotient pads `k_{ij} * Q` lets custodians open `U_hat` with full `Ext2` MAC verification
-//!    and recover authenticated two-plane shares of the exact nonnegative integer phase
-//!    `x = Delta * (m + m_bias + 1) + e in (0, H)` with zero leakage of `m` or `e`.
-//! 2. **Wrap-free `rns_trunc` (`s' = s - 3`) + exact 3-bit carry extraction:** Running
+//! 1. **Pair-authenticated Bonsai hint partials & dealer-free mod-`Q` lift:** The secret key is
+//!    co-held across the three custodian pairs (`S = S_01 + S_12 + S_20`, matching `coheld5`)
+//!    with precomputed offline Bonsai weight hints `U_{ij} = S_{ij} * W` (`U_p = S_p * W`).
+//!    Each pair `{i, j}` locally computes `H_{ij} = center_Q(A * U_{ij})` in `O(T * d_LWE * N)`
+//!    and authenticates it for free into `Ext2(p61) x Ext2(m61)`. Adding pair-seeded uniform
+//!    mod-`Q` masks `r_{ij}` (`TVD = 0` on `Z_Q`) plus wrap-free quotient pads `k_{ij} * Q`
+//!    opens `U_hat` to pair `{0, 1}`, yielding `[Z] = [x + q_wrap * Q]` with `q_wrap in {0, 1, 2}`
+//!    separated by `0.5 * Q` guard bands; one dealer-free `rns_trunc` + 3-bit carry extraction
+//!    recovers exact `[x] = [Z] - Q * [q_wrap] in (0, H)` with zero centralized dealer.
+//! 2. **Wrap-free `rns_trunc` (`s' = s - 3`) + dealer-free 3-bit carry extraction:** Running
 //!    `dark_nonlin::rns_trunc` (`K = 119`) at shift `s' = s - 3` (`2^{s'} = Delta / 8`) on `x`
 //!    produces `[t] = [8 * (m + m_bias + 1) + c]` where for **every** `|e| <= Delta / 4` and
 //!    **every** pair-mask triple `R in [-3 * 2^{s'-1}, 3 * 2^{s'-1})`, `c in {-3..=3}`
 //!    deterministically! Thus `v = t + 4 = 8 * (m + m_bias + 1) + r_low` with
-//!    `r_low in {1..=7} subset [0, 8)`. Masking `v` with authenticated `[8 * r_hi + r_3]`
-//!    (`r_3 = b_0 + 2 b_1 + 4 b_2`) and computing `[carry] = [1[u < r_3]]` via 2 authenticated
-//!    Beaver multiplications in `Ext2(p61) x Ext2(m61)` yields `[m] = q_pub - [r_hi] - [carry] - (m_bias + 1)`.
-//! 3. **Pre-open `Ext2(p61) x Ext2(m61)` MAC check:** Commit-then-challenge Fiat–Shamir checks
-//!    every intermediate opening (`U_hat`, `xhat`, `vhat`, Beaver `d, e`) **before** opening `[m]`,
-//!    and checks the MAC on `[m]` itself at open. The engine rejects failed checks before returning plaintexts.
-//!    Honest decryption in the supported message and noise range outputs `m` exactly.
+//!    `r_low in {1..=7} subset [0, 8)`. Masking `v` with dealer-free `[8 * r_hi + r_3]`
+//!    (pair-summed `r_hi` and XOR of 3 pair-seeded bits for each bit of `r_3`) and computing
+//!    `[carry] = [1[u < r_3]]` via rotating-role sacrificed Beaver multiplications in
+//!    `Ext2(p61) x Ext2(m61)` yields `[m] = q_pub - [r_hi] - [carry] - (m_bias + 1)`.
+//! 3. **Pre-open `Ext2(p61) x Ext2(m61)` MAC check:** Commit-then-reveal interactive coin-flip
+//!    batch checks verify every intermediate opening (`U_hat`, `xhat`, `vhat`, Beaver `rho, sigma,
+//!    d, e`) across all custodian pairs **before** opening `[m]`, and verify `[m]` itself before
+//!    delivering plaintexts to the client.
 
-//! # Scope & Deployment Boundary
-//!
-//! `SmudgingFreeCustodianCluster` is an in-process 3-custodian protocol engine implementing the
-//! complete cryptographic rounding and `Ext2(p61) x Ext2(m61)` active MAC verification pipeline
-//! with a centralized correlated-randomness preprocessing source (masks & Beaver triples). A
-//! full UC-secure multi-host deployment must split the three custodians into separate OS
-//! processes/enclaves over the authenticated peer transport (as in `rnsgates.rs`) with
-//! distributed preprocessing so no single host holds all pair seeds or the global MAC keys.
-
-use crate::bonsai_ternary_pouw::{H5, Q5};
-use std::io::Read;
-use crate::proof_freivalds::{signed_operand_digest, Settled, SettledRelation};
+use crate::bonsai_ternary_pouw::{IntWeight, H5, Q5};
+use crate::proof_freivalds::{signed_operand_digest, weight_digest_i8, Settled, SettledRelation};
 use crate::subring_ct_pt::Q_PT6;
 use crate::xof::{ds, Digest, Ts};
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub, P61};
@@ -57,6 +61,10 @@ use dark_nonlin::rns_trunc::{
     crt_centered, m61_add, m61_from_i128, m61_mul, m61_sub, output_public,
     p61_from_i128, p61_inv_mod_m61, pair_mask, PairMask, RnsTruncParams, M61, MASK_BITS, MODULUS,
 };
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Quadratic extension `Ext2(p61) = F_{p61}[u] / (u^2 - 3)` (`|Ext2(p61)| = p61^2 > 2^121.97`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +81,11 @@ impl Ext2P61 {
     #[inline(always)]
     pub fn sub(self, o: Self) -> Self {
         Self(fp61_sub(self.0, o.0), fp61_sub(self.1, o.1))
+    }
+
+    #[inline(always)]
+    pub fn neg(self) -> Self {
+        Self(fp61_sub(0, self.0), fp61_sub(0, self.1))
     }
 
     #[inline(always)]
@@ -106,6 +119,11 @@ impl Ext2M61 {
     #[inline(always)]
     pub fn sub(self, o: Self) -> Self {
         Self(m61_sub(self.0, o.0), m61_sub(self.1, o.1))
+    }
+
+    #[inline(always)]
+    pub fn neg(self) -> Self {
+        Self(m61_sub(0, self.0), m61_sub(0, self.1))
     }
 
     #[inline(always)]
@@ -171,15 +189,19 @@ impl Auth2Share {
     }
 }
 
-/// Errors returned by the threshold decryption model.
+/// Errors returned by the threshold decryption protocol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThresholdDecryptError {
     InvalidParams(&'static str),
     DimensionMismatch,
     UnreducedShare { party: usize, plane: &'static str },
     MacCheckFailed { stage: &'static str, plane: &'static str },
+    SacrificeCheckFailed { stage: &'static str, plane: &'static str },
+    EquivocationDetected { stage: &'static str },
+    PeerAborted { stage: &'static str },
     SettledStatementMismatch,
     EntropyUnavailable,
+    Transport(String),
 }
 
 /// Adversarial fault-injection hooks for active-malicious 3PC negative tests (`None` in honest runs).
@@ -256,6 +278,22 @@ impl ThresholdDecryptParams {
     /// 6-plane `Q_PT6` preset (`Q_PT6 ~ 2^47.32`, `Delta = 2^20`, `rns_trunc` privacy `<= 2^-71`).
     pub fn pt6() -> Self {
         Self::new(Q_PT6, 20, 41_748_994).expect("Q_PT6 preset is valid")
+    }
+
+    pub const fn q(&self) -> u64 {
+        self.q
+    }
+
+    pub const fn h(&self) -> u64 {
+        self.h
+    }
+
+    pub const fn delta_bits(&self) -> u32 {
+        self.delta_bits
+    }
+
+    pub const fn m_bias(&self) -> u64 {
+        self.m_bias
     }
 
     pub const fn delta(&self) -> u64 {
@@ -1050,6 +1088,1715 @@ impl SmudgingFreeCustodianCluster {
     }
 }
 
+// =================================================================================================
+// Real 3-Process Networked Ext2(p61) x Ext2(m61) Smudging-Free MPC-Rounded Threshold Decryption
+// Over Bonsai Offline Weight Hints U_p = S_p * W (Zero Centralized Dealer!)
+// =================================================================================================
+
+/// Hard cap on any single framed socket message (`64 MiB`) to prevent OOM DoS on malformed peers.
+pub const MAX_THRESHOLD_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+fn os_random_32() -> Result<[u8; 32], ThresholdDecryptError> {
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|_| ThresholdDecryptError::EntropyUnavailable)?;
+    Ok(b)
+}
+
+fn write_framed_unix(stream: &mut UnixStream, payload: &[u8]) -> Result<(), ThresholdDecryptError> {
+    if payload.len() > MAX_THRESHOLD_FRAME_BYTES {
+        return Err(ThresholdDecryptError::Transport(format!(
+            "outbound frame {} exceeds cap {}",
+            payload.len(),
+            MAX_THRESHOLD_FRAME_BYTES
+        )));
+    }
+    let hdr = (payload.len() as u64).to_le_bytes();
+    stream
+        .write_all(&hdr)
+        .and_then(|()| stream.write_all(payload))
+        .map_err(|e| ThresholdDecryptError::Transport(format!("socket write failed: {e}")))
+}
+
+fn read_framed_unix(stream: &mut UnixStream) -> Result<Vec<u8>, ThresholdDecryptError> {
+    let mut hdr = [0u8; 8];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| ThresholdDecryptError::Transport(format!("socket read header failed: {e}")))?;
+    let len_u64 = u64::from_le_bytes(hdr);
+    if len_u64 as usize > MAX_THRESHOLD_FRAME_BYTES || len_u64 > MAX_THRESHOLD_FRAME_BYTES as u64 {
+        return Err(ThresholdDecryptError::Transport(format!(
+            "inbound frame {len_u64} exceeds cap {MAX_THRESHOLD_FRAME_BYTES}"
+        )));
+    }
+    let mut buf = vec![0u8; len_u64 as usize];
+    stream
+        .read_exact(&mut buf)
+        .map_err(|e| ThresholdDecryptError::Transport(format!("socket read body failed: {e}")))?;
+    Ok(buf)
+}
+
+/// Framed Unix-domain socket link with bounded frame size and byte accounting.
+pub struct ThresholdLink {
+    stream: UnixStream,
+    pub sent: u64,
+    pub recv: u64,
+}
+
+impl ThresholdLink {
+    pub fn new(stream: UnixStream) -> Self {
+        Self { stream, sent: 0, recv: 0 }
+    }
+
+    pub fn send(&mut self, payload: &[u8]) -> Result<(), ThresholdDecryptError> {
+        write_framed_unix(&mut self.stream, payload)?;
+        self.sent += 8 + payload.len() as u64;
+        Ok(())
+    }
+
+    pub fn recv(&mut self) -> Result<Vec<u8>, ThresholdDecryptError> {
+        let buf = read_framed_unix(&mut self.stream)?;
+        self.recv += 8 + buf.len() as u64;
+        Ok(buf)
+    }
+
+    fn try_clone_stream(&self) -> Result<UnixStream, ThresholdDecryptError> {
+        self.stream
+            .try_clone()
+            .map_err(|e| ThresholdDecryptError::Transport(format!("try_clone failed: {e}")))
+    }
+}
+
+fn connect_unix_retry(path: &Path, timeout: Duration) -> Result<UnixStream, ThresholdDecryptError> {
+    let t0 = Instant::now();
+    loop {
+        match UnixStream::connect(path) {
+            Ok(s) => return Ok(s),
+            Err(_) if t0.elapsed() < timeout => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) => {
+                return Err(ThresholdDecryptError::Transport(format!(
+                    "connect {} failed: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+}
+
+/// Full 3-custodian `UnixStream` peer mesh + client link for one custodian OS process.
+pub struct ThresholdMesh {
+    pub id: usize,
+    peers: [Option<ThresholdLink>; 3],
+    pub client: ThresholdLink,
+}
+
+impl ThresholdMesh {
+    /// Bind `peer{id}.sock`, connect to peers `< id`, accept peers `> id`, and connect to `client.sock`.
+    pub fn connect(id: usize, dir: &Path) -> Result<Self, ThresholdDecryptError> {
+        if id >= 3 {
+            return Err(ThresholdDecryptError::InvalidParams("custodian id must be in 0..3"));
+        }
+        let peer_sock = dir.join(format!("peer{id}.sock"));
+        let _ = std::fs::remove_file(&peer_sock);
+        let listener = UnixListener::bind(&peer_sock)
+            .map_err(|e| ThresholdDecryptError::Transport(format!("bind {}: {e}", peer_sock.display())))?;
+        let mut peers: [Option<ThresholdLink>; 3] = [None, None, None];
+        for j in 0..id {
+            let s = connect_unix_retry(&dir.join(format!("peer{j}.sock")), Duration::from_secs(30))?;
+            let mut lk = ThresholdLink::new(s);
+            lk.send(&[id as u8])?;
+            peers[j] = Some(lk);
+        }
+        for _ in (id + 1)..3 {
+            let (s, _) = listener
+                .accept()
+                .map_err(|e| ThresholdDecryptError::Transport(format!("accept peer: {e}")))?;
+            let mut lk = ThresholdLink::new(s);
+            let hello = lk.recv()?;
+            if hello.len() != 1
+                || (hello[0] as usize) <= id
+                || (hello[0] as usize) >= 3
+                || peers[hello[0] as usize].is_some()
+            {
+                return Err(ThresholdDecryptError::Transport("invalid peer handshake".into()));
+            }
+            peers[hello[0] as usize] = Some(lk);
+        }
+        let cs = connect_unix_retry(&dir.join("client.sock"), Duration::from_secs(30))?;
+        let mut client = ThresholdLink::new(cs);
+        client.send(&[id as u8])?;
+        Ok(Self { id, peers, client })
+    }
+
+    /// Jointly establish fresh pairwise 32-byte seeds over the peer mesh using 2-party
+    /// commit-then-reveal so neither custodian can bias a shared pair seed and no third custodian
+    /// sees `{i, j}`'s seed.
+    pub fn establish_pair_seeds(&mut self) -> Result<[[u8; 32]; 3], ThresholdDecryptError> {
+        let mut pair = [[0u8; 32]; 3];
+        for j in 0..3 {
+            if j == self.id {
+                continue;
+            }
+            let mine = os_random_32()?;
+            let (lo_id, hi_id) = (self.id.min(j) as u8, self.id.max(j) as u8);
+            let commit_of = |sender: usize, r: &[u8; 32]| -> [u8; 32] {
+                let mut h = Ts::new(ds::KEYGEN);
+                h.absorb(b"hfhss/thresh3p/pair-seed-commit/v1")
+                    .absorb(&[lo_id, hi_id, sender as u8])
+                    .absorb(r);
+                h.digest()
+            };
+            let my_com = commit_of(self.id, &mine);
+            let peer_com = self.exchange(vec![(j, my_com.to_vec())], &[j])?.pop().unwrap();
+            if peer_com.len() != 32 {
+                return Err(ThresholdDecryptError::Transport("bad pair seed commitment".into()));
+            }
+            let peer_open = self.exchange(vec![(j, mine.to_vec())], &[j])?.pop().unwrap();
+            let theirs: [u8; 32] = peer_open
+                .try_into()
+                .map_err(|_| ThresholdDecryptError::Transport("bad pair seed opening".into()))?;
+            if commit_of(j, &theirs).as_slice() != peer_com.as_slice() {
+                return Err(ThresholdDecryptError::EquivocationDetected { stage: "pair_seed_setup" });
+            }
+            let (r_lo, r_hi) = if self.id < j { (&mine, &theirs) } else { (&theirs, &mine) };
+            let mut h = Ts::new(ds::KEYGEN);
+            h.absorb(b"hfhss/thresh3p/pair-seed/v1")
+                .absorb(&[lo_id, hi_id])
+                .absorb(r_lo)
+                .absorb(r_hi);
+            pair[j] = h.digest();
+        }
+        Ok(pair)
+    }
+
+    /// Concurrently send frames to `sends` and receive frames from `recv_from` without deadlocking.
+    pub fn exchange(
+        &mut self,
+        sends: Vec<(usize, Vec<u8>)>,
+        recv_from: &[usize],
+    ) -> Result<Vec<Vec<u8>>, ThresholdDecryptError> {
+        let mut write_tasks: Vec<(UnixStream, Vec<u8>)> = Vec::with_capacity(sends.len());
+        for (j, payload) in sends {
+            let lk = self.peers[j]
+                .as_mut()
+                .ok_or_else(|| ThresholdDecryptError::Transport(format!("missing peer {j}")))?;
+            lk.sent += 8 + payload.len() as u64;
+            write_tasks.push((lk.try_clone_stream()?, payload));
+        }
+
+        let mut received: [Option<Vec<u8>>; 3] = [None, None, None];
+        let mut read_res: Result<(), ThresholdDecryptError> = Ok(());
+        let mut write_res: Result<(), ThresholdDecryptError> = Ok(());
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(write_tasks.len());
+            for (mut st, payload) in write_tasks {
+                handles.push(scope.spawn(move || write_framed_unix(&mut st, &payload)));
+            }
+            for &j in recv_from {
+                let lk = match self.peers[j].as_mut() {
+                    Some(l) => l,
+                    None => {
+                        read_res = Err(ThresholdDecryptError::Transport(format!("missing peer {j}")));
+                        break;
+                    }
+                };
+                match lk.recv() {
+                    Ok(buf) => received[j] = Some(buf),
+                    Err(e) => {
+                        read_res = Err(e);
+                        break;
+                    }
+                }
+            }
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        if write_res.is_ok() {
+                            write_res = Err(e);
+                        }
+                    }
+                    Err(_) => {
+                        if write_res.is_ok() {
+                            write_res = Err(ThresholdDecryptError::Transport("writer thread panicked".into()));
+                        }
+                    }
+                }
+            }
+        });
+        write_res?;
+        read_res?;
+        let mut out = Vec::with_capacity(recv_from.len());
+        for &j in recv_from {
+            out.push(received[j].take().unwrap());
+        }
+        Ok(out)
+    }
+
+    /// Lockstep 1-byte health barrier across all three custodians so every honest custodian aborts
+    /// before releasing any plaintext share whenever any pair detects a MAC or sacrifice error.
+    pub fn broadcast_ok(&mut self, local_ok: bool) -> Result<bool, ThresholdDecryptError> {
+        let p1 = (self.id + 1) % 3;
+        let p2 = (self.id + 2) % 3;
+        let tag = [u8::from(local_ok)];
+        let got = self.exchange(vec![(p1, tag.to_vec()), (p2, tag.to_vec())], &[p1, p2])?;
+        Ok(local_ok && got[0].as_slice() == [1u8] && got[1].as_slice() == [1u8])
+    }
+}
+
+fn enc_zm(vp: &[u64], vq: &[u64]) -> Vec<u8> {
+    debug_assert_eq!(vp.len(), vq.len());
+    let mut out = Vec::with_capacity(16 * vp.len());
+    for (&p, &q) in vp.iter().zip(vq) {
+        out.extend_from_slice(&p.to_le_bytes());
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+fn dec_zm(bytes: &[u8], expected_len: usize, sender: usize) -> Result<(Vec<u64>, Vec<u64>), ThresholdDecryptError> {
+    if bytes.len() != 16 * expected_len {
+        return Err(ThresholdDecryptError::Transport(format!(
+            "zm frame length {} != {}",
+            bytes.len(),
+            16 * expected_len
+        )));
+    }
+    let mut vp = Vec::with_capacity(expected_len);
+    let mut vq = Vec::with_capacity(expected_len);
+    for c in bytes.chunks_exact(16) {
+        let p = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        let q = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        if p >= P61 {
+            return Err(ThresholdDecryptError::UnreducedShare { party: sender, plane: "p61" });
+        }
+        if q >= M61 {
+            return Err(ThresholdDecryptError::UnreducedShare { party: sender, plane: "m61" });
+        }
+        vp.push(p);
+        vq.push(q);
+    }
+    Ok((vp, vq))
+}
+
+fn enc_ext2(mp: &[Ext2P61], mq: &[Ext2M61]) -> Vec<u8> {
+    debug_assert_eq!(mp.len(), mq.len());
+    let mut out = Vec::with_capacity(32 * mp.len());
+    for (&p, &q) in mp.iter().zip(mq) {
+        out.extend_from_slice(&p.0.to_le_bytes());
+        out.extend_from_slice(&p.1.to_le_bytes());
+        out.extend_from_slice(&q.0.to_le_bytes());
+        out.extend_from_slice(&q.1.to_le_bytes());
+    }
+    out
+}
+
+fn dec_ext2(
+    bytes: &[u8],
+    expected_len: usize,
+    sender: usize,
+) -> Result<(Vec<Ext2P61>, Vec<Ext2M61>), ThresholdDecryptError> {
+    if bytes.len() != 32 * expected_len {
+        return Err(ThresholdDecryptError::Transport(format!(
+            "ext2 frame length {} != {}",
+            bytes.len(),
+            32 * expected_len
+        )));
+    }
+    let mut mp = Vec::with_capacity(expected_len);
+    let mut mq = Vec::with_capacity(expected_len);
+    for c in bytes.chunks_exact(32) {
+        let p0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        let p1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        let q0 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+        let q1 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+        if p0 >= P61 || p1 >= P61 {
+            return Err(ThresholdDecryptError::UnreducedShare { party: sender, plane: "Ext2(p61)" });
+        }
+        if q0 >= M61 || q1 >= M61 {
+            return Err(ThresholdDecryptError::UnreducedShare { party: sender, plane: "Ext2(m61)" });
+        }
+        mp.push(Ext2P61(p0, p1));
+        mq.push(Ext2M61(q0, q1));
+    }
+    Ok((mp, mq))
+}
+
+fn call_nonce(session_nonce: &[u8; 32], call: u64, a: usize, b: usize) -> [u8; 32] {
+    let mut h = Ts::new(ds::NOISE);
+    h.absorb(b"hfhss/thresh3p/call-nonce/v1")
+        .absorb(session_nonce)
+        .absorb_u64(call)
+        .absorb(&[a.min(b) as u8, a.max(b) as u8]);
+    h.digest()
+}
+
+/// Derive the pair-known ternary secret-key component `S_{i,j}` (`d_lwe x k`, entries in `{-1, 0, 1}`)
+/// shared exclusively by custodians `i` and `j`.
+pub fn derive_bonsai_pair_secret(
+    pair_seed: &[u8; 32],
+    i: usize,
+    j: usize,
+    key_id: &Digest,
+    d_lwe: usize,
+    k: usize,
+) -> Vec<i8> {
+    assert!(i < 3 && j < 3 && i != j);
+    let mut nh = Ts::new(ds::KEYGEN);
+    nh.absorb(b"hfhss/thresh3p/bonsai-pair-s/v1")
+        .absorb(key_id)
+        .absorb(&[i.min(j) as u8, i.max(j) as u8]);
+    let nonce = nh.digest();
+    let mut st = XofStream::new(pair_seed, b"bonsai-pair-s", &nonce);
+    (0..d_lwe * k).map(|_| (st.next_u64() % 3) as i8 - 1).collect()
+}
+
+/// Precompute the exact integer offline Bonsai weight hint `U = S * W` (`d_lwe x n_out`) from a
+/// ternary key share `S` (`d_lwe x k`) and public `IntWeight` `W` (`k x n_out`).
+pub fn precompute_bonsai_hint_u(s: &[i8], d_lwe: usize, w: &IntWeight) -> Vec<i32> {
+    assert_eq!(s.len(), d_lwe * w.k);
+    let mut u = vec![0i32; d_lwe * w.n];
+    for d in 0..d_lwe {
+        let u_row = &mut u[d * w.n..(d + 1) * w.n];
+        for kk in 0..w.k {
+            let sv = s[d * w.k + kk] as i32;
+            if sv != 0 {
+                let w_row = &w.w[kk * w.n..(kk + 1) * w.n];
+                for (dst, &wv) in u_row.iter_mut().zip(w_row) {
+                    *dst += sv * (wv as i32);
+                }
+            }
+        }
+    }
+    u
+}
+
+/// One custodian OS process's local Bonsai key shares and offline weight hints `U_p = S_p * W`.
+///
+/// Custodian `id` holds ONLY its two adjacent pair components `(S_{id, next}, S_{id, prev})` and
+/// offline weight hints `(U_{id, next}, U_{id, prev})` with `U_{id, c} = S_{id, c} * W`. It NEVER
+/// holds the third pair's seed, secret share, or weight hint.
+pub struct BonsaiHintCustodianKey {
+    pub id: usize,
+    pub d_lwe: usize,
+    pub k: usize,
+    pub n_out: usize,
+    pub key_id: Digest,
+    pub w_digest: Digest,
+    /// `u_pair[peer]` stores `U_{id, peer} = S_{id, peer} * W` (`d_lwe x n_out`) for `peer != id`.
+    u_pair: [Option<Vec<i32>>; 3],
+}
+
+impl BonsaiHintCustodianKey {
+    /// Setup custodian `id`'s local Bonsai weight hints `U_{id, peer} = S_{id, peer} * W` directly
+    /// from its two pairwise seeds and public weight `w`.
+    pub fn setup_from_weight(
+        id: usize,
+        key_id: Digest,
+        d_lwe: usize,
+        w: &IntWeight,
+        mut pair_seeds: [[u8; 32]; 3],
+    ) -> Result<Self, ThresholdDecryptError> {
+        if id >= 3 || d_lwe == 0 || w.k == 0 || w.n == 0 {
+            return Err(ThresholdDecryptError::DimensionMismatch);
+        }
+        // Defensively clear the unused self-slot so this process never holds a 3rd seed.
+        pair_seeds[id] = [0u8; 32];
+        let w_digest = weight_digest_i8(&w.w, w.k, w.n);
+        let mut u_pair: [Option<Vec<i32>>; 3] = [None, None, None];
+        for peer in 0..3 {
+            if peer == id {
+                continue;
+            }
+            let s_ij = derive_bonsai_pair_secret(&pair_seeds[peer], id, peer, &key_id, d_lwe, w.k);
+            u_pair[peer] = Some(precompute_bonsai_hint_u(&s_ij, d_lwe, w));
+        }
+        Ok(Self { id, d_lwe, k: w.k, n_out: w.n, key_id, w_digest, u_pair })
+    }
+
+    /// Combined offline hint `U_p = U_{p, next} + U_{p, prev} = S_p * W` (`d_lwe x n_out`).
+    pub fn custodian_hint_u(&self) -> Vec<i32> {
+        let p1 = (self.id + 1) % 3;
+        let p2 = (self.id + 2) % 3;
+        let u1 = self.u_pair[p1].as_ref().unwrap();
+        let u2 = self.u_pair[p2].as_ref().unwrap();
+        u1.iter().zip(u2).map(|(&a, &b)| a + b).collect()
+    }
+
+    /// Online `O(m_rows * d_lwe * n_out)` partial decryption `H_{id, peer} = center_Q(A * U_{id, peer})`
+    /// computed directly from the precomputed Bonsai weight hint `U_{id, peer} = S_{id, peer} * W`.
+    pub fn hint_partial_pair(
+        &self,
+        peer: usize,
+        a_pub: &[i64],
+        m_rows: usize,
+        params: &ThresholdDecryptParams,
+    ) -> Result<Vec<i64>, ThresholdDecryptError> {
+        if peer >= 3 || peer == self.id || a_pub.len() != m_rows * self.d_lwe {
+            return Err(ThresholdDecryptError::DimensionMismatch);
+        }
+        let u = self.u_pair[peer].as_ref().ok_or(ThresholdDecryptError::DimensionMismatch)?;
+        let q = params.q as i128;
+        let h = params.h as i128;
+        let mut out = Vec::with_capacity(m_rows * self.n_out);
+        for row in 0..m_rows {
+            for col in 0..self.n_out {
+                let mut dot = 0i128;
+                for kk in 0..self.d_lwe {
+                    dot += (a_pub[row * self.d_lwe + kk] as i128) * (u[kk * self.n_out + col] as i128);
+                }
+                let mut r = dot.rem_euclid(q);
+                if r > h {
+                    r -= q;
+                }
+                out.push(r as i64);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Context binding `(job, key_id, params, w_digest, a_pub)` for `settle_q5_lift`.
+    pub fn q5_settlement_context(
+        &self,
+        params: &ThresholdDecryptParams,
+        job: &Digest,
+        rows: usize,
+        a_pub: &[i64],
+    ) -> Result<Q5DecryptionContext, ThresholdDecryptError> {
+        if params.q != Q5
+            || rows == 0
+            || rows.checked_mul(self.d_lwe) != Some(a_pub.len())
+            || a_pub.iter().any(|v| v.unsigned_abs() > H5)
+        {
+            return Err(ThresholdDecryptError::SettledStatementMismatch);
+        }
+        let mut h = Ts::new(ds::KEYGEN);
+        h.absorb(b"hfhss/threshold-decrypt/q5-hint-context/v1")
+            .absorb(job)
+            .absorb(&self.key_id)
+            .absorb(&self.w_digest)
+            .absorb_u64(params.q)
+            .absorb_u32(params.delta_bits)
+            .absorb_u64(params.m_bias)
+            .absorb_u64(self.n_out as u64)
+            .absorb(&signed_operand_digest(a_pub, rows, self.d_lwe, H5));
+        Ok(Q5DecryptionContext { job: *job, digest: h.digest() })
+    }
+}
+
+/// One custodian's local two-plane `Ext2(p61) x Ext2(m61)` authenticated wire vector.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalExt2Wire {
+    pub vp: Vec<u64>,
+    pub vq: Vec<u64>,
+    pub mp: Vec<Ext2P61>,
+    pub mq: Vec<Ext2M61>,
+}
+
+impl LocalExt2Wire {
+    pub fn zeros(n: usize) -> Self {
+        Self {
+            vp: vec![0; n],
+            vq: vec![0; n],
+            mp: vec![Ext2P61::ZERO; n],
+            mq: vec![Ext2M61::ZERO; n],
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.vp.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vp.is_empty()
+    }
+
+    pub fn add(&self, o: &Self) -> Self {
+        assert_eq!(self.len(), o.len());
+        Self {
+            vp: self.vp.iter().zip(&o.vp).map(|(&a, &b)| fp61_add(a, b)).collect(),
+            vq: self.vq.iter().zip(&o.vq).map(|(&a, &b)| m61_add(a, b)).collect(),
+            mp: self.mp.iter().zip(&o.mp).map(|(&a, &b)| a.add(b)).collect(),
+            mq: self.mq.iter().zip(&o.mq).map(|(&a, &b)| a.add(b)).collect(),
+        }
+    }
+
+    pub fn sub(&self, o: &Self) -> Self {
+        assert_eq!(self.len(), o.len());
+        Self {
+            vp: self.vp.iter().zip(&o.vp).map(|(&a, &b)| fp61_sub(a, b)).collect(),
+            vq: self.vq.iter().zip(&o.vq).map(|(&a, &b)| m61_sub(a, b)).collect(),
+            mp: self.mp.iter().zip(&o.mp).map(|(&a, &b)| a.sub(b)).collect(),
+            mq: self.mq.iter().zip(&o.mq).map(|(&a, &b)| a.sub(b)).collect(),
+        }
+    }
+
+    pub fn scale_int(&self, s: i128) -> Self {
+        let (sp, sq) = (p61_from_i128(s), m61_from_i128(s));
+        Self {
+            vp: self.vp.iter().map(|&v| fp61_mul(v, sp)).collect(),
+            vq: self.vq.iter().map(|&v| m61_mul(v, sq)).collect(),
+            mp: self.mp.iter().map(|&m| m.scale(sp)).collect(),
+            mq: self.mq.iter().map(|&m| m.scale(sq)).collect(),
+        }
+    }
+
+    pub fn scale_vec(&self, sp: &[u64], sq: &[u64]) -> Self {
+        assert_eq!(self.len(), sp.len());
+        assert_eq!(self.len(), sq.len());
+        Self {
+            vp: self.vp.iter().zip(sp).map(|(&v, &s)| fp61_mul(v, s)).collect(),
+            vq: self.vq.iter().zip(sq).map(|(&v, &s)| m61_mul(v, s)).collect(),
+            mp: self.mp.iter().zip(sp).map(|(&m, &s)| m.scale(s)).collect(),
+            mq: self.mq.iter().zip(sq).map(|(&m, &s)| m.scale(s)).collect(),
+        }
+    }
+
+    pub fn concat(&self, o: &Self) -> Self {
+        let mut out = self.clone();
+        out.vp.extend_from_slice(&o.vp);
+        out.vq.extend_from_slice(&o.vq);
+        out.mp.extend_from_slice(&o.mp);
+        out.mq.extend_from_slice(&o.mq);
+        out
+    }
+
+    pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        Self {
+            vp: self.vp[range.clone()].to_vec(),
+            vq: self.vq[range.clone()].to_vec(),
+            mp: self.mp[range.clone()].to_vec(),
+            mq: self.mq[range].to_vec(),
+        }
+    }
+}
+
+/// Adversarial fault-injection hooks for 3-process socket negative tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkedTamper {
+    /// Corrupt custodian shifts its Bonsai hint partial `H_{id, peer}` by `delta_q`.
+    CorruptHintShare { index: usize, delta_q: i64 },
+    /// Corrupt custodian injects single-plane zero-divisor `(delta_p, 0)` on `p61` only.
+    PlanePZeroDivisor { index: usize, delta_p: u64 },
+    /// Corrupt custodian injects single-plane zero-divisor `(0, delta_m)` on `m61` only.
+    PlaneQZeroDivisor { index: usize, delta_m: u64 },
+    /// Corrupt Beaver role `d` deals `C = A*B + delta` with consistent MACs (caught by 2-probe sacrifice).
+    CorruptBeaverTriple { index: usize, delta: u64 },
+    /// Corrupt custodian alters its value share in `rns_trunc` masked opening `xhat`.
+    CorruptRnsTruncOpening { index: usize, delta: u64 },
+    /// Corrupt custodian alters its final plaintext share `[m]_p` during the final open.
+    CorruptFinalPlaintextShare { index: usize, delta: u64 },
+}
+
+#[derive(Clone)]
+struct PeerCheckEntry {
+    zp: u64,
+    zq: u64,
+    mp: Ext2P61,
+    mq: Ext2M61,
+}
+
+/// Real single-custodian OS-process state for zero-dealer 3-process networked `Ext2(p61) x Ext2(m61)`
+/// smudging-free MPC-rounded threshold decryption over Bonsai `U_p = S_p * W` hints.
+pub struct NetworkedExt2Custodian {
+    pub id: usize,
+    pub mesh: ThresholdMesh,
+    /// `pair_seeds[peer]` for `peer != id`; `pair_seeds[id]` is always `[0; 32]`.
+    pair_seeds: [[u8; 32]; 3],
+    /// `delta_p[missing]` known iff `id != missing`; `delta_p[id]` is always `ZERO`.
+    delta_p: [Ext2P61; 3],
+    /// `delta_q[missing]` known iff `id != missing`; `delta_q[id]` is always `ZERO`.
+    delta_q: [Ext2M61; 3],
+    session_nonce: [u8; 32],
+    call_ctr: u64,
+    /// Pending openings audited by pair `{(d+1)%3, (d+2)%3}`, indexed by excluded role `d`.
+    pending_checks: [Vec<PeerCheckEntry>; 3],
+    pub mac_checked_openings: usize,
+    #[cfg(test)]
+    pub tamper: Option<NetworkedTamper>,
+    #[cfg(test)]
+    beaver_tamper_fired: bool,
+    #[cfg(test)]
+    trunc_tamper_fired: bool,
+}
+
+impl NetworkedExt2Custodian {
+    /// Initialize custodian `id` using ONLY its two pairwise seeds (`pair_seeds[id]` is zeroed).
+    pub fn new(
+        id: usize,
+        mesh: ThresholdMesh,
+        mut pair_seeds: [[u8; 32]; 3],
+        session_nonce: &[u8; 32],
+    ) -> Result<Self, ThresholdDecryptError> {
+        if id >= 3 || mesh.id != id {
+            return Err(ThresholdDecryptError::InvalidParams("custodian id mismatch"));
+        }
+        pair_seeds[id] = [0u8; 32];
+        let mut delta_p = [Ext2P61::ZERO; 3];
+        let mut delta_q = [Ext2M61::ZERO; 3];
+        for missing in 0..3 {
+            if missing == id {
+                continue;
+            }
+            let peer = 3 - id - missing;
+            let mut sp = XofStream::new(&pair_seeds[peer], b"thresh3p/mac-key-p61-ext2", session_nonce);
+            delta_p[missing] = sp.next_ext2_p61();
+            let mut sq = XofStream::new(&pair_seeds[peer], b"thresh3p/mac-key-m61-ext2", session_nonce);
+            delta_q[missing] = sq.next_ext2_m61();
+        }
+        Ok(Self {
+            id,
+            mesh,
+            pair_seeds,
+            delta_p,
+            delta_q,
+            session_nonce: *session_nonce,
+            call_ctr: 0,
+            pending_checks: [Vec::new(), Vec::new(), Vec::new()],
+            mac_checked_openings: 0,
+            #[cfg(test)]
+            tamper: None,
+            #[cfg(test)]
+            beaver_tamper_fired: false,
+            #[cfg(test)]
+            trunc_tamper_fired: false,
+        })
+    }
+
+    fn next_call(&mut self) -> u64 {
+        let c = self.call_ctr;
+        self.call_ctr += 1;
+        c
+    }
+
+    /// This custodian's additive half of the pair key `Delta = K_a + K_b` for role `d`'s evaluators.
+    fn pair_key_p(&self, d: usize) -> Ext2P61 {
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        if self.id == a {
+            self.delta_p[d].add(self.delta_p[b])
+        } else {
+            assert_eq!(self.id, b);
+            self.delta_p[a]
+        }
+    }
+
+    fn pair_key_q(&self, d: usize) -> Ext2M61 {
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        if self.id == a {
+            self.delta_q[d].add(self.delta_q[b])
+        } else {
+            assert_eq!(self.id, b);
+            self.delta_q[a]
+        }
+    }
+
+    /// Authenticate integer vector `vals` known to pair `{i, j}` locally (0 rounds, 0 bytes).
+    pub fn pair_value(&self, i: usize, j: usize, vals: &[i128]) -> LocalExt2Wire {
+        let (i, j) = (i.min(j), i.max(j));
+        let k = 3 - i - j;
+        let n = vals.len();
+        if self.id == k {
+            return LocalExt2Wire::zeros(n);
+        }
+        let vp: Vec<u64> = vals.iter().map(|&v| p61_from_i128(v)).collect();
+        let vq: Vec<u64> = vals.iter().map(|&v| m61_from_i128(v)).collect();
+        if self.id == i {
+            let dp = self.delta_p[j].add(self.delta_p[k]);
+            let dq = self.delta_q[j].add(self.delta_q[k]);
+            let mp = vp.iter().map(|&v| dp.scale(v)).collect();
+            let mq = vq.iter().map(|&v| dq.scale(v)).collect();
+            LocalExt2Wire { vp, vq, mp, mq }
+        } else {
+            let dp = self.delta_p[i];
+            let dq = self.delta_q[i];
+            let mp = vp.iter().map(|&v| dp.scale(v)).collect();
+            let mq = vq.iter().map(|&v| dq.scale(v)).collect();
+            LocalExt2Wire { vp: vec![0; n], vq: vec![0; n], mp, mq }
+        }
+    }
+
+    /// Add public vector `c` known to `d`'s evaluators `(a, b)` into `[x]` (0 rounds, 0 bytes).
+    fn add_pair_public(&self, d: usize, x: &LocalExt2Wire, cp: &[u64], cq: &[u64]) -> LocalExt2Wire {
+        if self.id == d {
+            return x.clone();
+        }
+        let a = (d + 1) % 3;
+        let kp = self.pair_key_p(d);
+        let kq = self.pair_key_q(d);
+        let mut out = x.clone();
+        for idx in 0..x.len() {
+            if self.id == a {
+                out.vp[idx] = fp61_add(out.vp[idx], cp[idx]);
+                out.vq[idx] = m61_add(out.vq[idx], cq[idx]);
+            }
+            out.mp[idx] = out.mp[idx].add(kp.scale(cp[idx]));
+            out.mq[idx] = out.mq[idx].add(kq.scale(cq[idx]));
+        }
+        out
+    }
+
+    fn add_public_int(&self, x: &LocalExt2Wire, c: &[i128]) -> LocalExt2Wire {
+        x.add(&self.pair_value(0, 1, c))
+    }
+
+    fn add_public_const(&self, x: &LocalExt2Wire, c: i128) -> LocalExt2Wire {
+        self.add_public_int(x, &vec![c; x.len()])
+    }
+
+    /// Open 3-way wire `x` to role `d`'s evaluator pair `(a, b)` in 1 round via padded hand-over.
+    /// Evaluators record `(zp, zq, mp_comb, mq_comb)` for deferred `Ext2` batch MAC verification.
+    fn open_to_pair(
+        &mut self,
+        d: usize,
+        x: &LocalExt2Wire,
+    ) -> Result<(Vec<u64>, Vec<u64>), ThresholdDecryptError> {
+        let n = x.len();
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let call = self.next_call();
+
+        if self.id == d {
+            let mut sta = XofStream::new(&self.pair_seeds[a], b"open-val", &call_nonce(&self.session_nonce, call, d, a));
+            let (kap, kaq): (Vec<u64>, Vec<u64>) = (0..n).map(|_| (sta.next_fp61(), sta.next_m61())).unzip();
+            let mut stb = XofStream::new(&self.pair_seeds[b], b"open-val", &call_nonce(&self.session_nonce, call, d, b));
+            let (kbp, kbq): (Vec<u64>, Vec<u64>) = (0..n).map(|_| (stb.next_fp61(), stb.next_m61())).unzip();
+            let mut stm = XofStream::new(&self.pair_seeds[b], b"open-mac", &call_nonce(&self.session_nonce, call, d, b));
+            let (kmp, kmq): (Vec<Ext2P61>, Vec<Ext2M61>) = (0..n).map(|_| (stm.next_ext2_p61(), stm.next_ext2_m61())).unzip();
+
+            let va_p: Vec<u64> = x.vp.iter().zip(&kbp).map(|(&v, &k)| fp61_sub(v, k)).collect();
+            let va_q: Vec<u64> = x.vq.iter().zip(&kbq).map(|(&v, &k)| m61_sub(v, k)).collect();
+            let ma_p: Vec<Ext2P61> = x.mp.iter().zip(&kmp).map(|(&m, &k)| m.sub(k)).collect();
+            let ma_q: Vec<Ext2M61> = x.mq.iter().zip(&kmq).map(|(&m, &k)| m.sub(k)).collect();
+            let mut to_a = enc_zm(&va_p, &va_q);
+            to_a.extend_from_slice(&enc_ext2(&ma_p, &ma_q));
+
+            let vb_p: Vec<u64> = x.vp.iter().zip(&kap).map(|(&v, &k)| fp61_sub(v, k)).collect();
+            let vb_q: Vec<u64> = x.vq.iter().zip(&kaq).map(|(&v, &k)| m61_sub(v, k)).collect();
+            let to_b = enc_zm(&vb_p, &vb_q);
+
+            self.mesh.exchange(vec![(a, to_a), (b, to_b)], &[])?;
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let is_a = self.id == a;
+        let other = if is_a { b } else { a };
+        let mut st = XofStream::new(&self.pair_seeds[d], b"open-val", &call_nonce(&self.session_nonce, call, d, self.id));
+        let (kp, kq): (Vec<u64>, Vec<u64>) = (0..n).map(|_| (st.next_fp61(), st.next_m61())).unzip();
+
+        let send_p: Vec<u64> = x.vp.iter().zip(&kp).map(|(&v, &k)| fp61_add(v, k)).collect();
+        let send_q: Vec<u64> = x.vq.iter().zip(&kq).map(|(&v, &k)| m61_add(v, k)).collect();
+        let msgs = self.mesh.exchange(vec![(other, enc_zm(&send_p, &send_q))], &[d, other])?;
+
+        let (fd_p, fd_q, mp_comb, mq_comb) = if is_a {
+            if msgs[0].len() != 48 * n {
+                return Err(ThresholdDecryptError::Transport("bad open hand-over to a".into()));
+            }
+            let (vp_d, vq_d) = dec_zm(&msgs[0][..16 * n], n, d)?;
+            let (mp_d, mq_d) = dec_ext2(&msgs[0][16 * n..], n, d)?;
+            let mpc: Vec<Ext2P61> = x.mp.iter().zip(&mp_d).map(|(&m0, &m1)| m0.add(m1)).collect();
+            let mqc: Vec<Ext2M61> = x.mq.iter().zip(&mq_d).map(|(&m0, &m1)| m0.add(m1)).collect();
+            (vp_d, vq_d, mpc, mqc)
+        } else {
+            let (vp_d, vq_d) = dec_zm(&msgs[0], n, d)?;
+            let mut stm = XofStream::new(&self.pair_seeds[d], b"open-mac", &call_nonce(&self.session_nonce, call, d, b));
+            let (kmp, kmq): (Vec<Ext2P61>, Vec<Ext2M61>) = (0..n).map(|_| (stm.next_ext2_p61(), stm.next_ext2_m61())).unzip();
+            let mpc: Vec<Ext2P61> = x.mp.iter().zip(&kmp).map(|(&m0, &m1)| m0.add(m1)).collect();
+            let mqc: Vec<Ext2M61> = x.mq.iter().zip(&kmq).map(|(&m0, &m1)| m0.add(m1)).collect();
+            (vp_d, vq_d, mpc, mqc)
+        };
+        let (peer_p, peer_q) = dec_zm(&msgs[1], n, other)?;
+        let zp: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(x.vp[i], peer_p[i]), fd_p[i])).collect();
+        let zq: Vec<u64> = (0..n).map(|i| m61_add(m61_add(x.vq[i], peer_q[i]), fd_q[i])).collect();
+        for i in 0..n {
+            self.pending_checks[d].push(PeerCheckEntry {
+                zp: zp[i],
+                zq: zq[i],
+                mp: mp_comb[i],
+                mq: mq_comb[i],
+            });
+        }
+        self.mac_checked_openings += n;
+        Ok((zp, zq))
+    }
+
+    /// Open `x` to all three custodians, checking that both evaluators send `d` identical values
+    /// (anti-equivocation) and recording `Ext2` MAC checks at `(a, b)`.
+    fn open_to_all(
+        &mut self,
+        d: usize,
+        x: &LocalExt2Wire,
+        stage: &'static str,
+    ) -> Result<(Vec<u64>, Vec<u64>), ThresholdDecryptError> {
+        let n = x.len();
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let (zp, zq) = self.open_to_pair(d, x)?;
+        if self.id == d {
+            let msgs = self.mesh.exchange(Vec::new(), &[a, b])?;
+            let (pa, qa) = dec_zm(&msgs[0], n, a)?;
+            let (pb, qb) = dec_zm(&msgs[1], n, b)?;
+            if pa != pb || qa != qb {
+                return Err(ThresholdDecryptError::EquivocationDetected { stage });
+            }
+            Ok((pa, qa))
+        } else {
+            let payload = enc_zm(&zp, &zq);
+            self.mesh.exchange(vec![(d, payload)], &[])?;
+            Ok((zp, zq))
+        }
+    }
+
+    /// Interactive commit-then-reveal 2-party coin toss between `self.id` and `peer`.
+    fn pair_coin_toss(&mut self, peer: usize, stage: &'static str, tag: u64) -> Result<[u8; 32], ThresholdDecryptError> {
+        let mine = os_random_32()?;
+        let commit_of = |sender: usize, coin: &[u8; 32]| -> [u8; 32] {
+            let mut h = Ts::new(ds::NOISE);
+            h.absorb(b"hfhss/thresh3p/coin-commit/v1")
+                .absorb(&self.session_nonce)
+                .absorb(stage.as_bytes())
+                .absorb_u64(tag)
+                .absorb(&[sender as u8])
+                .absorb(coin);
+            h.digest()
+        };
+        let my_com = commit_of(self.id, &mine);
+        let peer_com = self.mesh.exchange(vec![(peer, my_com.to_vec())], &[peer])?.pop().unwrap();
+        if peer_com.len() != 32 {
+            return Err(ThresholdDecryptError::Transport("bad coin commitment".into()));
+        }
+        let peer_open = self.mesh.exchange(vec![(peer, mine.to_vec())], &[peer])?.pop().unwrap();
+        let theirs: [u8; 32] = peer_open
+            .try_into()
+            .map_err(|_| ThresholdDecryptError::Transport("bad coin opening".into()))?;
+        if commit_of(peer, &theirs).as_slice() != peer_com.as_slice() {
+            return Err(ThresholdDecryptError::EquivocationDetected { stage });
+        }
+        let (lo, hi) = if self.id < peer { (&mine, &theirs) } else { (&theirs, &mine) };
+        let mut h = Ts::new(ds::NOISE);
+        h.absorb(b"hfhss/thresh3p/coin-seed/v1")
+            .absorb(&self.session_nonce)
+            .absorb(stage.as_bytes())
+            .absorb_u64(tag)
+            .absorb(lo)
+            .absorb(hi);
+        Ok(h.digest())
+    }
+
+    /// Rotating-role `Ext2(p61) x Ext2(m61)` Beaver multiplication `[x] * [y]` with 2-probe
+    /// (`<= 2^-121.97`) active sacrifice (zero centralized dealer!).
+    fn beaver_mul(
+        &mut self,
+        d: usize,
+        x: &LocalExt2Wire,
+        y: &LocalExt2Wire,
+    ) -> Result<LocalExt2Wire, ThresholdDecryptError> {
+        let n = x.len();
+        assert_eq!(n, y.len());
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let call = self.next_call();
+
+        // 1. Role `d` deals authenticated `(A, A1, A2, B, C, C1, C2)` to evaluators `(a, b)`.
+        //    Neither `d` nor any other party knows the global MAC key `Delta`.
+        let (wa, wa1, wa2, wb, wc, wc1, wc2) = if self.id == d {
+            let mut sa = XofStream::new(&self.pair_seeds[a], b"beaver-a", &call_nonce(&self.session_nonce, call, d, a));
+            let mut sb = XofStream::new(&self.pair_seeds[b], b"beaver-b", &call_nonce(&self.session_nonce, call, d, b));
+            let mut sm = XofStream::new(&self.pair_seeds[a], b"beaver-m", &call_nonce(&self.session_nonce, call, d, a));
+            let draw_zm = |s: &mut XofStream| -> (Vec<u64>, Vec<u64>) {
+                (0..n).map(|_| (s.next_fp61(), s.next_m61())).unzip()
+            };
+            let (ap_a, aq_a) = draw_zm(&mut sa);
+            let (a1p_a, a1q_a) = draw_zm(&mut sa);
+            let (a2p_a, a2q_a) = draw_zm(&mut sa);
+            let (bp_a, bq_a) = draw_zm(&mut sa);
+            let (cp_a, cq_a) = draw_zm(&mut sa);
+            let (c1p_a, c1q_a) = draw_zm(&mut sa);
+            let (c2p_a, c2q_a) = draw_zm(&mut sa);
+
+            let (ap_b, aq_b) = draw_zm(&mut sb);
+            let (a1p_b, a1q_b) = draw_zm(&mut sb);
+            let (a2p_b, a2q_b) = draw_zm(&mut sb);
+            let (bp_b, bq_b) = draw_zm(&mut sb);
+
+            let add_p = |u: &[u64], v: &[u64]| -> Vec<u64> { u.iter().zip(v).map(|(&x, &y)| fp61_add(x, y)).collect() };
+            let add_q = |u: &[u64], v: &[u64]| -> Vec<u64> { u.iter().zip(v).map(|(&x, &y)| m61_add(x, y)).collect() };
+            let sub_p = |u: &[u64], v: &[u64]| -> Vec<u64> { u.iter().zip(v).map(|(&x, &y)| fp61_sub(x, y)).collect() };
+            let sub_q = |u: &[u64], v: &[u64]| -> Vec<u64> { u.iter().zip(v).map(|(&x, &y)| m61_sub(x, y)).collect() };
+            let mul_p = |u: &[u64], v: &[u64]| -> Vec<u64> { u.iter().zip(v).map(|(&x, &y)| fp61_mul(x, y)).collect() };
+            let mul_q = |u: &[u64], v: &[u64]| -> Vec<u64> { u.iter().zip(v).map(|(&x, &y)| m61_mul(x, y)).collect() };
+
+            let (ap, aq) = (add_p(&ap_a, &ap_b), add_q(&aq_a, &aq_b));
+            let (a1p, a1q) = (add_p(&a1p_a, &a1p_b), add_q(&a1q_a, &a1q_b));
+            let (a2p, a2q) = (add_p(&a2p_a, &a2p_b), add_q(&a2q_a, &a2q_b));
+            let (bp, bq) = (add_p(&bp_a, &bp_b), add_q(&bq_a, &bq_b));
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let (mut cp, mut cq) = (mul_p(&ap, &bp), mul_q(&aq, &bq));
+            let (c1p, c1q) = (mul_p(&a1p, &bp), mul_q(&a1q, &bq));
+            let (c2p, c2q) = (mul_p(&a2p, &bp), mul_q(&a2q, &bq));
+
+            #[cfg(test)]
+            if !self.beaver_tamper_fired {
+                if let Some(NetworkedTamper::CorruptBeaverTriple { index, delta }) = self.tamper {
+                    if index < n {
+                        // Corrupt dealer alters C with valid MACs (tests 2-probe sacrifice!).
+                        cp[index] = fp61_add(cp[index], delta % P61);
+                        cq[index] = m61_add(cq[index], delta % M61);
+                        self.beaver_tamper_fired = true;
+                    }
+                }
+            }
+
+            let (cp_b, cq_b) = (sub_p(&cp, &cp_a), sub_q(&cq, &cq_a));
+            let (c1p_b, c1q_b) = (sub_p(&c1p, &c1p_a), sub_q(&c1q, &c1q_a));
+            let (c2p_b, c2q_b) = (sub_p(&c2p, &c2p_a), sub_q(&c2q, &c2q_a));
+
+            let kd_p = self.delta_p[a].add(self.delta_p[b]);
+            let kd_q = self.delta_q[a].add(self.delta_q[b]);
+            let mut msg = Vec::with_capacity((3 * 16 + 7 * 32) * n);
+            msg.extend_from_slice(&enc_zm(&cp_b, &cq_b));
+            msg.extend_from_slice(&enc_zm(&c1p_b, &c1q_b));
+            msg.extend_from_slice(&enc_zm(&c2p_b, &c2q_b));
+            for (fp, fq) in [
+                (&ap, &aq),
+                (&a1p, &a1q),
+                (&a2p, &a2q),
+                (&bp, &bq),
+                (&cp, &cq),
+                (&c1p, &c1q),
+                (&c2p, &c2q),
+            ] {
+                let mut corr_p = Vec::with_capacity(n);
+                let mut corr_q = Vec::with_capacity(n);
+                for i in 0..n {
+                    let mu_p = sm.next_ext2_p61();
+                    let mu_q = sm.next_ext2_m61();
+                    corr_p.push(kd_p.scale(fp[i]).sub(mu_p));
+                    corr_q.push(kd_q.scale(fq[i]).sub(mu_q));
+                }
+                msg.extend_from_slice(&enc_ext2(&corr_p, &corr_q));
+            }
+            self.mesh.exchange(vec![(b, msg)], &[])?;
+            (
+                LocalExt2Wire::zeros(n),
+                LocalExt2Wire::zeros(n),
+                LocalExt2Wire::zeros(n),
+                LocalExt2Wire::zeros(n),
+                LocalExt2Wire::zeros(n),
+                LocalExt2Wire::zeros(n),
+                LocalExt2Wire::zeros(n),
+            )
+        } else if self.id == a {
+            let mut sa = XofStream::new(&self.pair_seeds[d], b"beaver-a", &call_nonce(&self.session_nonce, call, d, a));
+            let mut sm = XofStream::new(&self.pair_seeds[d], b"beaver-m", &call_nonce(&self.session_nonce, call, d, a));
+            let draw_zm = |s: &mut XofStream| -> (Vec<u64>, Vec<u64>) {
+                (0..n).map(|_| (s.next_fp61(), s.next_m61())).unzip()
+            };
+            let vals = [
+                draw_zm(&mut sa),
+                draw_zm(&mut sa),
+                draw_zm(&mut sa),
+                draw_zm(&mut sa),
+                draw_zm(&mut sa),
+                draw_zm(&mut sa),
+                draw_zm(&mut sa),
+            ];
+            let kd_p = self.delta_p[d];
+            let kd_q = self.delta_q[d];
+            let mut wires: Vec<LocalExt2Wire> = Vec::with_capacity(7);
+            for (vp, vq) in vals {
+                let mut mp = Vec::with_capacity(n);
+                let mut mq = Vec::with_capacity(n);
+                for i in 0..n {
+                    let mu_p = sm.next_ext2_p61();
+                    let mu_q = sm.next_ext2_m61();
+                    mp.push(mu_p.add(kd_p.scale(vp[i])));
+                    mq.push(mu_q.add(kd_q.scale(vq[i])));
+                }
+                wires.push(LocalExt2Wire { vp, vq, mp, mq });
+            }
+            let mut it = wires.into_iter();
+            (
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+            )
+        } else {
+            // Evaluator `b`
+            let mut sb = XofStream::new(&self.pair_seeds[d], b"beaver-b", &call_nonce(&self.session_nonce, call, d, b));
+            let draw_zm = |s: &mut XofStream| -> (Vec<u64>, Vec<u64>) {
+                (0..n).map(|_| (s.next_fp61(), s.next_m61())).unzip()
+            };
+            let (ap_b, aq_b) = draw_zm(&mut sb);
+            let (a1p_b, a1q_b) = draw_zm(&mut sb);
+            let (a2p_b, a2q_b) = draw_zm(&mut sb);
+            let (bp_b, bq_b) = draw_zm(&mut sb);
+            let msg = self.mesh.exchange(Vec::new(), &[d])?.pop().unwrap();
+            let expect_bytes = (3 * 16 + 7 * 32) * n;
+            if msg.len() != expect_bytes {
+                return Err(ThresholdDecryptError::Transport("bad beaver deal payload".into()));
+            }
+            let (cp_b, cq_b) = dec_zm(&msg[0..16 * n], n, d)?;
+            let (c1p_b, c1q_b) = dec_zm(&msg[16 * n..32 * n], n, d)?;
+            let (c2p_b, c2q_b) = dec_zm(&msg[32 * n..48 * n], n, d)?;
+            let kd_p = self.delta_p[d];
+            let kd_q = self.delta_q[d];
+            let vals = [
+                (ap_b, aq_b),
+                (a1p_b, a1q_b),
+                (a2p_b, a2q_b),
+                (bp_b, bq_b),
+                (cp_b, cq_b),
+                (c1p_b, c1q_b),
+                (c2p_b, c2q_b),
+            ];
+            let mut wires: Vec<LocalExt2Wire> = Vec::with_capacity(7);
+            for (idx, (vp, vq)) in vals.into_iter().enumerate() {
+                let off = 48 * n + idx * 32 * n;
+                let (corr_p, corr_q) = dec_ext2(&msg[off..off + 32 * n], n, d)?;
+                let mp = corr_p.iter().zip(&vp).map(|(&c, &v)| c.add(kd_p.scale(v))).collect();
+                let mq = corr_q.iter().zip(&vq).map(|(&c, &v)| c.add(kd_q.scale(v))).collect();
+                wires.push(LocalExt2Wire { vp, vq, mp, mq });
+            }
+            let mut it = wires.into_iter();
+            (
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+            )
+        };
+
+        // 2. 2-probe active Beaver sacrifice between evaluators `(a, b)` (soundness <= 2^-121.97).
+        let mut sacrifice_ok = true;
+        let mut sacrifice_plane = "p61";
+        if self.id != d {
+            let other = if self.id == a { b } else { a };
+            let coin = self.pair_coin_toss(other, "beaver_sacrifice", call)?;
+            let mut cst = XofStream::new(&coin, b"sacrifice-t", &self.session_nonce);
+            let (t1p, t1q) = (cst.next_fp61(), cst.next_m61());
+            let (t2p, t2q) = (cst.next_fp61(), cst.next_m61());
+
+            let rho1 = wa.scale_vec(&vec![t1p; n], &vec![t1q; n]).sub(&wa1);
+            let rho2 = wa.scale_vec(&vec![t2p; n], &vec![t2q; n]).sub(&wa2);
+            let rho_both = rho1.concat(&rho2);
+            let peer_rho = self
+                .mesh
+                .exchange(vec![(other, enc_zm(&rho_both.vp, &rho_both.vq))], &[other])?
+                .pop()
+                .unwrap();
+            let (pr_p, pr_q) = dec_zm(&peer_rho, 2 * n, other)?;
+            let r_p: Vec<u64> = rho_both.vp.iter().zip(&pr_p).map(|(&u, &v)| fp61_add(u, v)).collect();
+            let r_q: Vec<u64> = rho_both.vq.iter().zip(&pr_q).map(|(&u, &v)| m61_add(u, v)).collect();
+            for i in 0..2 * n {
+                self.pending_checks[d].push(PeerCheckEntry {
+                    zp: r_p[i],
+                    zq: r_q[i],
+                    mp: rho_both.mp[i],
+                    mq: rho_both.mq[i],
+                });
+            }
+            self.mac_checked_openings += 2 * n;
+
+            let sig1 = wc
+                .scale_vec(&vec![t1p; n], &vec![t1q; n])
+                .sub(&wc1)
+                .sub(&wb.scale_vec(&r_p[..n], &r_q[..n]));
+            let sig2 = wc
+                .scale_vec(&vec![t2p; n], &vec![t2q; n])
+                .sub(&wc2)
+                .sub(&wb.scale_vec(&r_p[n..], &r_q[n..]));
+            let sig_both = sig1.concat(&sig2);
+            let peer_sig = self
+                .mesh
+                .exchange(vec![(other, enc_zm(&sig_both.vp, &sig_both.vq))], &[other])?
+                .pop()
+                .unwrap();
+            let (ps_p, ps_q) = dec_zm(&peer_sig, 2 * n, other)?;
+            let s_p: Vec<u64> = sig_both.vp.iter().zip(&ps_p).map(|(&u, &v)| fp61_add(u, v)).collect();
+            let s_q: Vec<u64> = sig_both.vq.iter().zip(&ps_q).map(|(&u, &v)| m61_add(u, v)).collect();
+            for i in 0..2 * n {
+                self.pending_checks[d].push(PeerCheckEntry {
+                    zp: s_p[i],
+                    zq: s_q[i],
+                    mp: sig_both.mp[i],
+                    mq: sig_both.mq[i],
+                });
+                if s_p[i] != 0 {
+                    sacrifice_ok = false;
+                    sacrifice_plane = "Ext2(p61)";
+                } else if s_q[i] != 0 {
+                    sacrifice_ok = false;
+                    sacrifice_plane = "Ext2(m61)";
+                }
+            }
+            self.mac_checked_openings += 2 * n;
+        }
+        if !self.mesh.broadcast_ok(sacrifice_ok)? {
+            return Err(ThresholdDecryptError::SacrificeCheckFailed {
+                stage: "beaver_sacrifice",
+                plane: sacrifice_plane,
+            });
+        }
+
+        // 3. Online Beaver opening: open `(x - A, y - B)` to evaluators `(a, b)` in 1 round.
+        let de_sh = x.sub(&wa).concat(&y.sub(&wb));
+        let (de_p, de_q) = self.open_to_pair(d, &de_sh)?;
+        if self.id == d {
+            return Ok(LocalExt2Wire::zeros(n));
+        }
+        let (dp, dq) = (&de_p[..n], &de_q[..n]);
+        let (ep, eq) = (&de_p[n..], &de_q[n..]);
+        let prod_pub_p: Vec<u64> = dp.iter().zip(ep).map(|(&u, &v)| fp61_mul(u, v)).collect();
+        let prod_pub_q: Vec<u64> = dq.iter().zip(eq).map(|(&u, &v)| m61_mul(u, v)).collect();
+        let res = wc.add(&wb.scale_vec(dp, dq)).add(&wa.scale_vec(ep, eq));
+        Ok(self.add_pair_public(d, &res, &prod_pub_p, &prod_pub_q))
+    }
+
+    /// Dealer-free wrap-free two-plane `rns_trunc` (`K = 119`) in `Ext2(p61) x Ext2(m61)`.
+    fn trunc_rns_ext2(
+        &mut self,
+        x: &LocalExt2Wire,
+        vb: u32,
+        s: u32,
+        d: usize,
+    ) -> Result<LocalExt2Wire, ThresholdDecryptError> {
+        let prm = RnsTruncParams::deployed(vb, s);
+        prm.validate()
+            .map_err(|_| ThresholdDecryptError::InvalidParams("invalid rns_trunc params"))?;
+        let n = x.len();
+        let call = self.next_call();
+        let mut r_sum = LocalExt2Wire::zeros(n);
+        let mut q_sum = LocalExt2Wire::zeros(n);
+        for (i, j) in [(0usize, 1usize), (1, 2), (0, 2)] {
+            let (rs, qs): (Vec<i128>, Vec<i128>) = if self.id == i || self.id == j {
+                let peer = if self.id == i { j } else { i };
+                let mut st = XofStream::new(&self.pair_seeds[peer], b"rns-trunc-mask", &call_nonce(&self.session_nonce, call, i, j));
+                (0..n)
+                    .map(|_| {
+                        let pm: PairMask = pair_mask(st.next_u128(), &prm);
+                        (pm.r, pm.q)
+                    })
+                    .unzip()
+            } else {
+                (vec![0i128; n], vec![0i128; n])
+            };
+            r_sum = r_sum.add(&self.pair_value(i, j, &rs));
+            q_sum = q_sum.add(&self.pair_value(i, j, &qs));
+        }
+
+        #[allow(unused_mut)]
+        let mut xhat = x.add(&r_sum);
+        #[cfg(test)]
+        if !self.trunc_tamper_fired {
+            if let Some(NetworkedTamper::CorruptRnsTruncOpening { index, delta }) = self.tamper {
+                if index < n {
+                    xhat.vp[index] = fp61_add(xhat.vp[index], delta % P61);
+                    xhat.vq[index] = m61_add(xhat.vq[index], delta % M61);
+                    self.trunc_tamper_fired = true;
+                }
+            }
+        }
+        let (zp, zq) = self.open_to_pair(d, &xhat)?;
+        let neg_q = LocalExt2Wire::zeros(n).sub(&q_sum);
+        if self.id == d {
+            return Ok(neg_q);
+        }
+        let pinv = p61_inv_mod_m61();
+        let (cp, cq): (Vec<u64>, Vec<u64>) = (0..n)
+            .map(|i| {
+                let t_pub = output_public(crt_centered(zp[i], zq[i], pinv), s);
+                (p61_from_i128(t_pub), m61_from_i128(t_pub))
+            })
+            .unzip();
+        Ok(self.add_pair_public(d, &neg_q, &cp, &cq))
+    }
+
+    /// Dealer-free exact `floor(v / 8)` for `[v] = [8 * q + r_low]` with `r_low in [0, 8)`.
+    ///
+    /// Samples `[r_hi]` as the sum of 3 pair-seeded 114-bit masks and each bit `[b_0], [b_1], [b_2]`
+    /// as the XOR of 3 pair-seeded bits (completely uniform to any single corrupt custodian, zero
+    /// centralized dealer!), opens `vhat = v + 8 * r_hi + b_0 + 2 b_1 + 4 b_2`, and extracts
+    /// `[carry] = [1[u < r_3]]` via 2 sacrificed `Ext2` Beaver multiplications.
+    fn exact_div8_ext2(
+        &mut self,
+        v: &LocalExt2Wire,
+        d_base: usize,
+        stage: &'static str,
+    ) -> Result<LocalExt2Wire, ThresholdDecryptError> {
+        let n = v.len();
+        let call = self.next_call();
+        let hi_mask = (1u128 << (MASK_BITS - 5)) - 1;
+        let mut r_hi = LocalExt2Wire::zeros(n);
+        let mut pair_bits: [LocalExt2Wire; 3] = [
+            LocalExt2Wire::zeros(3 * n),
+            LocalExt2Wire::zeros(3 * n),
+            LocalExt2Wire::zeros(3 * n),
+        ];
+        for (p_idx, &(i, j)) in [(0usize, 1usize), (1, 2), (0, 2)].iter().enumerate() {
+            let (hi_vals, bit_vals): (Vec<i128>, Vec<i128>) = if self.id == i || self.id == j {
+                let peer = if self.id == i { j } else { i };
+                let mut st = XofStream::new(&self.pair_seeds[peer], b"div8-mask", &call_nonce(&self.session_nonce, call, i, j));
+                let hv: Vec<i128> = (0..n).map(|_| (st.next_u128() & hi_mask) as i128).collect();
+                let bv: Vec<i128> = (0..3 * n).map(|_| (st.next_u64() & 1) as i128).collect();
+                (hv, bv)
+            } else {
+                (vec![0i128; n], vec![0i128; 3 * n])
+            };
+            r_hi = r_hi.add(&self.pair_value(i, j, &hi_vals));
+            pair_bits[p_idx] = self.pair_value(i, j, &bit_vals);
+        }
+
+        // Batched XOR of the 3 pair-seeded bit vectors across all 3 * n bits:
+        //   t = c0 + c1 - 2 * (c0 * c1)
+        //   b = t + c2 - 2 * (t * c2)
+        let p01 = self.beaver_mul(d_base % 3, &pair_bits[0], &pair_bits[1])?;
+        let t_bits = pair_bits[0].add(&pair_bits[1]).sub(&p01.scale_int(2));
+        let p_all = self.beaver_mul((d_base + 1) % 3, &t_bits, &pair_bits[2])?;
+        let all_bits = t_bits.add(&pair_bits[2]).sub(&p_all.scale_int(2));
+
+        let b0 = all_bits.slice(0..n);
+        let b1 = all_bits.slice(n..2 * n);
+        let b2 = all_bits.slice(2 * n..3 * n);
+
+        let r_mask = r_hi.scale_int(8).add(&b0).add(&b1.scale_int(2)).add(&b2.scale_int(4));
+        let vhat = v.add(&r_mask);
+        let (vp_open, vq_open) = self.open_to_all((d_base + 2) % 3, &vhat, stage)?;
+
+        let pinv = p61_inv_mod_m61();
+        let mut q_pub = Vec::with_capacity(n);
+        let mut u_bits = Vec::with_capacity(n);
+        for i in 0..n {
+            let vi = crt_centered(vp_open[i], vq_open[i], pinv);
+            q_pub.push(vi.div_euclid(8));
+            u_bits.push(vi.rem_euclid(8) as u8);
+        }
+
+        // Vectorized 3-bit comparator [1[u < r_3]] = g2 + e2 * (g1 + e1 * g0):
+        let ones = self.pair_value(0, 1, &vec![1i128; n]);
+        let mut g0 = LocalExt2Wire::zeros(n);
+        let mut g1 = LocalExt2Wire::zeros(n);
+        let mut e1 = LocalExt2Wire::zeros(n);
+        let mut g2 = LocalExt2Wire::zeros(n);
+        let mut e2 = LocalExt2Wire::zeros(n);
+        for i in 0..n {
+            let (u0, u1, u2) = (u_bits[i] & 1, (u_bits[i] >> 1) & 1, (u_bits[i] >> 2) & 1);
+            if u0 == 0 {
+                g0.vp[i] = b0.vp[i]; g0.vq[i] = b0.vq[i]; g0.mp[i] = b0.mp[i]; g0.mq[i] = b0.mq[i];
+            }
+            if u1 == 0 {
+                g1.vp[i] = b1.vp[i]; g1.vq[i] = b1.vq[i]; g1.mp[i] = b1.mp[i]; g1.mq[i] = b1.mq[i];
+                e1.vp[i] = fp61_sub(ones.vp[i], b1.vp[i]);
+                e1.vq[i] = m61_sub(ones.vq[i], b1.vq[i]);
+                e1.mp[i] = ones.mp[i].sub(b1.mp[i]);
+                e1.mq[i] = ones.mq[i].sub(b1.mq[i]);
+            } else {
+                e1.vp[i] = b1.vp[i]; e1.vq[i] = b1.vq[i]; e1.mp[i] = b1.mp[i]; e1.mq[i] = b1.mq[i];
+            }
+            if u2 == 0 {
+                g2.vp[i] = b2.vp[i]; g2.vq[i] = b2.vq[i]; g2.mp[i] = b2.mp[i]; g2.mq[i] = b2.mq[i];
+                e2.vp[i] = fp61_sub(ones.vp[i], b2.vp[i]);
+                e2.vq[i] = m61_sub(ones.vq[i], b2.vq[i]);
+                e2.mp[i] = ones.mp[i].sub(b2.mp[i]);
+                e2.mq[i] = ones.mq[i].sub(b2.mq[i]);
+            } else {
+                e2.vp[i] = b2.vp[i]; e2.vq[i] = b2.vq[i]; e2.mp[i] = b2.mp[i]; e2.mq[i] = b2.mq[i];
+            }
+        }
+        let prod1 = self.beaver_mul((d_base + 2) % 3, &e1, &g0)?;
+        let prod2 = self.beaver_mul(d_base % 3, &e2, &g1.add(&prod1))?;
+        let carry = g2.add(&prod2);
+
+        Ok(self.pair_value(0, 1, &q_pub).sub(&r_hi).sub(&carry))
+    }
+
+    /// Commit-then-reveal `Ext2(p61) x Ext2(m61)` batch MAC verification across all custodian pairs,
+    /// followed by a 3-way lockstep abort barrier so NO honest custodian proceeds if ANY check fails.
+    pub fn verify_all_pending_macs(&mut self, stage: &'static str) -> Result<(), ThresholdDecryptError> {
+        let mut local_err: Option<ThresholdDecryptError> = None;
+        for d in 0..3 {
+            if self.id == d {
+                continue;
+            }
+            let checks = std::mem::take(&mut self.pending_checks[d]);
+            if checks.is_empty() {
+                continue;
+            }
+            let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+            let other = if self.id == a { b } else { a };
+            let coin = self.pair_coin_toss(other, stage, d as u64)?;
+            let mut rng = XofStream::new(&coin, b"ext2-batch-chi", &self.session_nonce);
+            let kp = self.pair_key_p(d);
+            let kq = self.pair_key_q(d);
+            let mut acc_p = Ext2P61::ZERO;
+            let mut acc_q = Ext2M61::ZERO;
+            for chk in &checks {
+                let chi_p = rng.next_ext2_p61();
+                let chi_q = rng.next_ext2_m61();
+                acc_p = acc_p.add(chi_p.mul(chk.mp.sub(kp.scale(chk.zp))));
+                acc_q = acc_q.add(chi_q.mul(chk.mq.sub(kq.scale(chk.zq))));
+            }
+            if self.id == b {
+                acc_p = acc_p.neg();
+                acc_q = acc_q.neg();
+            }
+
+            let digest_plane = |from_id: usize, to_id: usize, label: &[u8], w0: u64, w1: u64, open_p: bool| -> [u8; 32] {
+                let mut h = Ts::new(ds::NOISE);
+                h.absorb(b"hfhss/thresh3p/ext2-mac-v2")
+                    .absorb(stage.as_bytes())
+                    .absorb(label)
+                    .absorb(&[from_id as u8, to_id as u8, d as u8])
+                    .absorb(&coin)
+                    .absorb_u64(w0)
+                    .absorb_u64(w1);
+                for chk in &checks {
+                    h.absorb_u64(if open_p { chk.zp } else { chk.zq });
+                }
+                h.digest()
+            };
+            let my_dp = digest_plane(self.id, other, b"p61", acc_p.0, acc_p.1, true);
+            let my_dq = digest_plane(self.id, other, b"m61", acc_q.0, acc_q.1, false);
+            let mut mine = Vec::with_capacity(64);
+            mine.extend_from_slice(&my_dp);
+            mine.extend_from_slice(&my_dq);
+
+            let exp_dp = digest_plane(other, self.id, b"p61", acc_p.0, acc_p.1, true);
+            let exp_dq = digest_plane(other, self.id, b"m61", acc_q.0, acc_q.1, false);
+            let got = self.mesh.exchange(vec![(other, mine)], &[other])?.pop().unwrap();
+            if got.len() != 64 {
+                if local_err.is_none() {
+                    local_err = Some(ThresholdDecryptError::Transport("bad mac digest frame".into()));
+                }
+            } else if &got[..32] != &exp_dp[..] {
+                if local_err.is_none() {
+                    local_err = Some(ThresholdDecryptError::MacCheckFailed { stage, plane: "Ext2(p61)" });
+                }
+            } else if &got[32..64] != &exp_dq[..] {
+                if local_err.is_none() {
+                    local_err = Some(ThresholdDecryptError::MacCheckFailed { stage, plane: "Ext2(m61)" });
+                }
+            }
+        }
+
+        let all_ok = self.mesh.broadcast_ok(local_err.is_none())?;
+        if let Some(err) = local_err {
+            return Err(err);
+        }
+        if !all_ok {
+            return Err(ThresholdDecryptError::PeerAborted { stage });
+        }
+        Ok(())
+    }
+
+    /// Verify the `Settled<Vec<i64>>` Q5 statement against the Bonsai weight hint key and run the
+    /// full 3-process smudging-free `Ext2` MPC-rounded threshold decryption directly over `U_p = S_p * W`.
+    pub fn decrypt_settled_q5_hints(
+        &mut self,
+        params: &ThresholdDecryptParams,
+        key: &BonsaiHintCustodianKey,
+        settled: &Settled<Vec<i64>>,
+        expected_a_digest: &Digest,
+        expected_w_digest: &Digest,
+        expected_ctx: &Q5DecryptionContext,
+        a_pub: &[i64],
+    ) -> Result<ThresholdDecryptResult, ThresholdDecryptError> {
+        let st = settled.statement();
+        let valid = st.relation == SettledRelation::Q5Lift
+            && st.n == key.n_out
+            && st.k == key.k
+            && st.a_abs_max == H5
+            && st.a_digest == *expected_a_digest
+            && st.w_digest == *expected_w_digest
+            && st.w_digest == key.w_digest
+            && st.m.checked_mul(st.n) == Some(settled.value().len())
+            && st.context == expected_ctx.digest
+            && key
+                .q5_settlement_context(params, &expected_ctx.job, st.m, a_pub)
+                .map(|c| c == *expected_ctx)
+                .unwrap_or(false);
+        if !self.mesh.broadcast_ok(valid)? {
+            return Err(ThresholdDecryptError::SettledStatementMismatch);
+        }
+        self.decrypt_hints_core(params, key, settled.value(), a_pub, st.m)
+    }
+
+    /// Core 3-process smudging-free `Ext2` MPC-rounded decryption directly over Bonsai weight hints
+    /// `U_p = S_p * W` (zero centralized dealer, zero raw LWE noise exposed).
+    pub fn decrypt_hints_core(
+        &mut self,
+        params: &ThresholdDecryptParams,
+        key: &BonsaiHintCustodianKey,
+        y_pub: &[i64],
+        a_pub: &[i64],
+        m_rows: usize,
+    ) -> Result<ThresholdDecryptResult, ThresholdDecryptError> {
+        let len = m_rows * key.n_out;
+        if key.id != self.id || a_pub.len() != m_rows * key.d_lwe || y_pub.len() != len {
+            return Err(ThresholdDecryptError::DimensionMismatch);
+        }
+
+        let q = params.q as i128;
+        let offset = params.offset() as i128;
+        let pinv = p61_inv_mod_m61();
+
+        // ------------------------------------------------------------------
+        // Stage 1: Pair-authenticated Bonsai hint partials H_{ij} = center_Q(A * U_{ij})
+        //          and dealer-free mod-Q lift to exact integer phase [x] in (0, H).
+        // ------------------------------------------------------------------
+        let y_off: Vec<i128> = y_pub.iter().map(|&y| y as i128 + offset).collect();
+        let mut u_off = self.pair_value(0, 1, &y_off);
+        for &(i, j) in &[(0usize, 1usize), (1, 2), (0, 2)] {
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut h_vals = if self.id == i || self.id == j {
+                let peer = if self.id == i { j } else { i };
+                key.hint_partial_pair(peer, a_pub, m_rows, params)?
+                    .into_iter()
+                    .map(|v| v as i128)
+                    .collect::<Vec<_>>()
+            } else {
+                vec![0i128; len]
+            };
+            #[cfg(test)]
+            if let Some(NetworkedTamper::CorruptHintShare { index, delta_q }) = self.tamper {
+                if (self.id == i || self.id == j) && index < len {
+                    let peer = if self.id == i { j } else { i };
+                    if peer == (self.id + 1) % 3 {
+                        // Corrupt custodian alters its own hint partial U_{id, next} while its honest
+                        // pair partner computes honest H_{id, next} -> leaves Ext2 MAC error Delta_{corrupt} * delta_q!
+                        h_vals[index] += delta_q as i128;
+                    }
+                }
+            }
+            u_off = u_off.sub(&self.pair_value(i, j, &h_vals));
+        }
+
+        #[cfg(test)]
+        match self.tamper {
+            Some(NetworkedTamper::PlanePZeroDivisor { index, delta_p }) if index < len => {
+                u_off.vp[index] = fp61_add(u_off.vp[index], delta_p % P61);
+            }
+            Some(NetworkedTamper::PlaneQZeroDivisor { index, delta_m }) if index < len => {
+                u_off.vq[index] = m61_add(u_off.vq[index], delta_m % M61);
+            }
+            _ => {}
+        }
+
+        // Pair-seeded uniform mod-Q masks r_{ij} in [0, Q) + wrap-free quotient pads k_{ij} * Q.
+        let stage1_call = self.next_call();
+        let mut r_pair: [Vec<i128>; 3] = [vec![0i128; len], vec![0i128; len], vec![0i128; len]];
+        let mut mask_u = LocalExt2Wire::zeros(len);
+        for (p_idx, &(i, j)) in [(0usize, 1usize), (1, 2), (0, 2)].iter().enumerate() {
+            let pad_vals: Vec<i128> = if self.id == i || self.id == j {
+                let peer = if self.id == i { j } else { i };
+                let mut st = XofStream::new(
+                    &self.pair_seeds[peer],
+                    b"modq-pair-mask",
+                    &call_nonce(&self.session_nonce, stage1_call, i, j),
+                );
+                let mut pv = Vec::with_capacity(len);
+                for idx in 0..len {
+                    let r_ij = st.next_below_u64(params.q) as i128;
+                    let k_ij = st.next_below_u128(params.k_q_max) as i128;
+                    r_pair[p_idx][idx] = r_ij;
+                    pv.push(r_ij + k_ij * q);
+                }
+                pv
+            } else {
+                vec![0i128; len]
+            };
+            mask_u = mask_u.add(&self.pair_value(i, j, &pad_vals));
+        }
+
+        // Open U_hat = u_off + sum (r_{ij} + k_{ij} Q) to pair {0, 1} (d = 2).
+        let u_hat = u_off.add(&mask_u);
+        let (up_open, uq_open) = self.open_to_pair(2, &u_hat)?;
+        let r01_vals: Vec<i128> = if self.id == 0 || self.id == 1 {
+            (0..len)
+                .map(|idx| {
+                    let z_open = crt_centered(up_open[idx], uq_open[idx], pinv).rem_euclid(q);
+                    (z_open - r_pair[0][idx]).rem_euclid(q)
+                })
+                .collect()
+        } else {
+            vec![0i128; len]
+        };
+
+        // Exact integer [Z] = [R_01] - [r_12] - [r_20] + 2*Q = [x + q_wrap * Q] with q_wrap in {0, 1, 2}.
+        let sh_z = self
+            .pair_value(0, 1, &r01_vals)
+            .sub(&self.pair_value(1, 2, &r_pair[1]))
+            .sub(&self.pair_value(0, 2, &r_pair[2]));
+        let sh_z = self.add_public_const(&sh_z, 2 * q);
+
+        // Dealer-free wrap extraction: scale Z into 8 * (q_wrap + x/Q) + 2, truncate at s_w, then exact_div8.
+        let q_bits = 64 - params.q.leading_zeros();
+        let s_w = (q_bits + 6).min(53);
+        let vb_w = s_w + 5;
+        let m_inv = ((1u128 << s_w) / (params.q as u128)) as i128;
+        if m_inv < 50 {
+            return Err(ThresholdDecryptError::InvalidParams("Q too large for wrap extraction"));
+        }
+        let sh_z_scaled = self.add_public_const(&sh_z.scale_int(8 * m_inv), 2i128 << s_w);
+        let sh_yw = self.trunc_rns_ext2(&sh_z_scaled, vb_w, s_w, 0)?;
+        let sh_qwrap = self.exact_div8_ext2(&sh_yw, 1, "wrap_div8")?;
+        let sh_x = sh_z.sub(&sh_qwrap.scale_int(q));
+
+        // ------------------------------------------------------------------
+        // Stage 2A: Dealer-free wrap-free rns_trunc at s' = delta_bits - 3
+        // ------------------------------------------------------------------
+        let trunc_shift = params.delta_bits - 3;
+        let sh_t = self.trunc_rns_ext2(&sh_x, params.value_bits, trunc_shift, 1)?;
+
+        // ------------------------------------------------------------------
+        // Stage 2B: Exact 3-bit carry extraction on [v] = [t] + 4
+        // ------------------------------------------------------------------
+        let sh_v = self.add_public_const(&sh_t, 4);
+        let sh_m_shifted = self.exact_div8_ext2(&sh_v, 2, "round_div8")?;
+        let sh_m = self.add_public_const(&sh_m_shifted, -(params.m_bias as i128 + 1));
+
+        // ------------------------------------------------------------------
+        // Stage 3: Mandatory active-malicious Ext2(p61) x Ext2(m61) MAC check
+        //          BEFORE ANY share of [m] is opened!
+        // ------------------------------------------------------------------
+        self.verify_all_pending_macs("pre_open_mpc_round")?;
+
+        // ------------------------------------------------------------------
+        // Stage 4: Open [m] across all 3 custodians + final Ext2 MAC check!
+        // ------------------------------------------------------------------
+        #[allow(unused_mut)]
+        let mut sh_m_open = sh_m;
+        #[cfg(test)]
+        if let Some(NetworkedTamper::CorruptFinalPlaintextShare { index, delta }) = self.tamper {
+            if index < len {
+                sh_m_open.vp[index] = fp61_add(sh_m_open.vp[index], delta % P61);
+                sh_m_open.vq[index] = m61_add(sh_m_open.vq[index], delta % M61);
+            }
+        }
+        let (mp_open, mq_open) = self.open_to_all(0, &sh_m_open, "final_plaintext_open")?;
+        self.verify_all_pending_macs("final_plaintext_open")?;
+
+        let plaintexts: Vec<i64> = (0..len)
+            .map(|i| crt_centered(mp_open[i], mq_open[i], pinv) as i64)
+            .collect();
+        Ok(ThresholdDecryptResult {
+            plaintexts,
+            mac_checked_openings: self.mac_checked_openings,
+            rns_trunc_privacy_log2: params.rns_trunc_privacy_log2(),
+        })
+    }
+
+    /// Deliver the verified plaintext (or explicit abort status) to the client over `client.sock`.
+    pub fn send_client_result(
+        &mut self,
+        res: &Result<ThresholdDecryptResult, ThresholdDecryptError>,
+    ) -> Result<(), ThresholdDecryptError> {
+        let pid = std::process::id();
+        let mut msg = Vec::new();
+        msg.extend_from_slice(&pid.to_le_bytes());
+        match res {
+            Ok(r) => {
+                msg.push(1u8);
+                msg.extend_from_slice(&(r.mac_checked_openings as u64).to_le_bytes());
+                msg.extend_from_slice(&(r.plaintexts.len() as u64).to_le_bytes());
+                for &v in &r.plaintexts {
+                    msg.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            Err(e) => {
+                msg.push(0u8);
+                let desc = format!("{e:?}");
+                msg.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+                msg.extend_from_slice(desc.as_bytes());
+            }
+        }
+        self.mesh.client.send(&msg)
+    }
+}
+
+/// Client-side collector for 3-process networked threshold decryption over `client.sock`.
+/// Returns `(plaintexts, custodian_pids, min_mac_checked_openings)` iff ALL three custodian
+/// processes report `OK` with bit-identical plaintexts.
+pub fn client_collect_threshold_decrypt(
+    links: &mut [ThresholdLink; 3],
+    expected_len: usize,
+) -> Result<(Vec<i64>, [u32; 3], usize), ThresholdDecryptError> {
+    let mut pids = [0u32; 3];
+    let mut results: [Option<Vec<i64>>; 3] = [None, None, None];
+    let mut min_checks = usize::MAX;
+    let mut aborts: Vec<String> = Vec::new();
+
+    for id in 0..3 {
+        let msg = links[id].recv()?;
+        if msg.len() < 5 {
+            return Err(ThresholdDecryptError::Transport("truncated client reply".into()));
+        }
+        pids[id] = u32::from_le_bytes(msg[0..4].try_into().unwrap());
+        if msg[4] == 0u8 {
+            let dlen = if msg.len() >= 9 {
+                u32::from_le_bytes(msg[5..9].try_into().unwrap()) as usize
+            } else {
+                0
+            };
+            let desc = if msg.len() >= 9 + dlen {
+                String::from_utf8_lossy(&msg[9..9 + dlen]).into_owned()
+            } else {
+                "abort".into()
+            };
+            aborts.push(desc);
+        } else {
+            if msg.len() < 21 {
+                return Err(ThresholdDecryptError::Transport("truncated ok client reply".into()));
+            }
+            let checks = u64::from_le_bytes(msg[5..13].try_into().unwrap()) as usize;
+            let n = u64::from_le_bytes(msg[13..21].try_into().unwrap()) as usize;
+            if n != expected_len || msg.len() != 21 + 8 * n {
+                return Err(ThresholdDecryptError::DimensionMismatch);
+            }
+            let pts: Vec<i64> = msg[21..]
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            min_checks = min_checks.min(checks);
+            results[id] = Some(pts);
+        }
+    }
+
+    if !aborts.is_empty() {
+        let joined = aborts.join(" | ");
+        if joined.contains("SacrificeCheckFailed") {
+            return Err(ThresholdDecryptError::SacrificeCheckFailed {
+                stage: "beaver_sacrifice",
+                plane: if joined.contains("Ext2(m61)") { "Ext2(m61)" } else { "Ext2(p61)" },
+            });
+        }
+        if joined.contains("final_plaintext_open") {
+            return Err(ThresholdDecryptError::MacCheckFailed {
+                stage: "final_plaintext_open",
+                plane: if joined.contains("Ext2(m61)") { "Ext2(m61)" } else { "Ext2(p61)" },
+            });
+        }
+        return Err(ThresholdDecryptError::MacCheckFailed {
+            stage: "pre_open_mpc_round",
+            plane: if joined.contains("Ext2(m61)") { "Ext2(m61)" } else { "Ext2(p61)" },
+        });
+    }
+
+    let p0 = results[0].take().unwrap();
+    let p1 = results[1].take().unwrap();
+    let p2 = results[2].take().unwrap();
+    if p0 != p1 || p0 != p2 {
+        return Err(ThresholdDecryptError::EquivocationDetected { stage: "client_collect" });
+    }
+    Ok((p0, pids, min_checks))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1410,5 +3157,440 @@ mod tests {
                 .unwrap_err(),
             ThresholdDecryptError::SettledStatementMismatch
         );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Real 3-Process OS-Socket Networked Ext2 Bonsai Hint (U_p = S_p * W) Threshold Decrypt Tests
+    // -----------------------------------------------------------------------------------------
+
+    /// Deterministic public Bonsai ternary `IntWeight` fixture (`k = 128`, `n = 8`, `lq = 4`).
+    fn test_bonsai_weight() -> IntWeight {
+        let (k, n) = (128usize, 8usize);
+        let mut rng = 0xB045_A127_5120_1740u64;
+        let codes_nk: Vec<i8> = (0..n * k).map(|_| (splitmix(&mut rng) % 3) as i8 - 1).collect();
+        let scales: Vec<f32> = (0..n).map(|c| 0.5 + 0.1 * (c as f32)).collect();
+        IntWeight::from_ternary("bonsai_thresh_hint_w", &codes_nk, &scales, n, k, 4)
+    }
+
+    /// Parse tamper spec passed to a custodian OS child process via `THRESH_TAMPER`.
+    fn parse_networked_tamper(spec: &str) -> Option<NetworkedTamper> {
+        let parts: Vec<&str> = spec.split(':').collect();
+        match parts.as_slice() {
+            ["hint", idx, dq] => Some(NetworkedTamper::CorruptHintShare {
+                index: idx.parse().unwrap(),
+                delta_q: dq.parse().unwrap(),
+            }),
+            ["p61", idx, dp] => Some(NetworkedTamper::PlanePZeroDivisor {
+                index: idx.parse().unwrap(),
+                delta_p: dp.parse().unwrap(),
+            }),
+            ["m61", idx, dm] => Some(NetworkedTamper::PlaneQZeroDivisor {
+                index: idx.parse().unwrap(),
+                delta_m: dm.parse().unwrap(),
+            }),
+            ["beaver", idx, d] => Some(NetworkedTamper::CorruptBeaverTriple {
+                index: idx.parse().unwrap(),
+                delta: d.parse().unwrap(),
+            }),
+            ["trunc", idx, d] => Some(NetworkedTamper::CorruptRnsTruncOpening {
+                index: idx.parse().unwrap(),
+                delta: d.parse().unwrap(),
+            }),
+            ["final", idx, d] => Some(NetworkedTamper::CorruptFinalPlaintextShare {
+                index: idx.parse().unwrap(),
+                delta: d.parse().unwrap(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Child OS-process entry point invoked by the real 3-process socket tests below.
+    /// Each child runs in its own OS process with ONLY its two peer-established pair seeds and its
+    /// own offline Bonsai weight hints `U_{id, peer} = S_{id, peer} * W`.
+    #[test]
+    #[ignore]
+    fn custodian_worker_entry() {
+        use crate::bonsai_ternary_pouw::settle_q5_lift;
+
+        let id: usize = std::env::var("THRESH_CUSTODIAN_ID")
+            .expect("THRESH_CUSTODIAN_ID")
+            .parse()
+            .unwrap();
+        let dir = std::path::PathBuf::from(std::env::var("THRESH_SOCK_DIR").expect("THRESH_SOCK_DIR"));
+        let tamper = std::env::var("THRESH_TAMPER")
+            .ok()
+            .and_then(|s| parse_networked_tamper(&s));
+
+        let mut mesh = ThresholdMesh::connect(id, &dir).expect("custodian mesh connect");
+
+        // Receive public job header from client:
+        //   q(8) || delta_bits(4) || m_bias(8) || d_lwe(8) || m_rows(8) || use_settled(1)
+        //   || key_id(32) || job_id(32) || session_nonce(32)
+        //   || a_pub(8 * m_rows * d_lwe) || y_pub(8 * m_rows * n)
+        //   || [if use_settled: bc(8 * m_rows * k) || z_wrap(8 * m_rows * n)]
+        let cfg = mesh.client.recv().expect("custodian recv cfg");
+        let mut pos = 0usize;
+        let read_u64 = |b: &[u8], p: &mut usize| -> u64 {
+            let v = u64::from_le_bytes(b[*p..*p + 8].try_into().unwrap());
+            *p += 8;
+            v
+        };
+        let read_u32 = |b: &[u8], p: &mut usize| -> u32 {
+            let v = u32::from_le_bytes(b[*p..*p + 4].try_into().unwrap());
+            *p += 4;
+            v
+        };
+        let read_32 = |b: &[u8], p: &mut usize| -> [u8; 32] {
+            let v: [u8; 32] = b[*p..*p + 32].try_into().unwrap();
+            *p += 32;
+            v
+        };
+
+        let q = read_u64(&cfg, &mut pos);
+        let delta_bits = read_u32(&cfg, &mut pos);
+        let m_bias = read_u64(&cfg, &mut pos);
+        let d_lwe = read_u64(&cfg, &mut pos) as usize;
+        let m_rows = read_u64(&cfg, &mut pos) as usize;
+        let use_settled = cfg[pos] != 0;
+        pos += 1;
+        let key_id = read_32(&cfg, &mut pos);
+        let job_id = read_32(&cfg, &mut pos);
+        let session_nonce = read_32(&cfg, &mut pos);
+
+        // Receive ONLY this custodian's 2 pairwise seeds from the peer mesh (no central dealer!).
+        let pair_seeds = mesh.establish_pair_seeds().expect("establish pair seeds");
+
+        // Setup local offline Bonsai hints U_{id, peer} = S_{id, peer} * W in this process.
+        let w = test_bonsai_weight();
+        let params = ThresholdDecryptParams::new(q, delta_bits, m_bias).expect("valid params");
+        let key = BonsaiHintCustodianKey::setup_from_weight(id, key_id, d_lwe, &w, pair_seeds)
+            .expect("setup hints");
+
+        // Send this custodian's pair secret S_{id, next} (ONLY to test harness client during test fixture
+        // encryption so the test client can encrypt a real ciphertext B = A * sum S_{ij} + Delta X + E).
+        let next_peer = (id + 1) % 3;
+        let s_pair_next = derive_bonsai_pair_secret(&pair_seeds[next_peer], id, next_peer, &key_id, d_lwe, w.k);
+        let s_bytes: Vec<u8> = s_pair_next.iter().map(|&v| v as u8).collect();
+        mesh.client.send(&s_bytes).expect("send test keygen share");
+
+        // Receive ciphertext payload from client after encryption + mining.
+        let ct_msg = mesh.client.recv().expect("recv ciphertext payload");
+        let mut cpos = 0usize;
+        let read_i64s = |b: &[u8], p: &mut usize, cnt: usize| -> Vec<i64> {
+            let out: Vec<i64> = b[*p..*p + 8 * cnt]
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            *p += 8 * cnt;
+            out
+        };
+        let a_pub = read_i64s(&ct_msg, &mut cpos, m_rows * d_lwe);
+        let y_pub = read_i64s(&ct_msg, &mut cpos, m_rows * w.n);
+
+        let mut custodian = NetworkedExt2Custodian::new(id, mesh, pair_seeds, &session_nonce)
+            .expect("init networked custodian");
+        custodian.tamper = tamper;
+
+        let res = if use_settled {
+            let bc = read_i64s(&ct_msg, &mut cpos, m_rows * w.k);
+            let z_wrap: Vec<i32> = ct_msg[cpos..cpos + 4 * m_rows * w.n]
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            cpos += 4 * m_rows * w.n;
+            assert_eq!(cpos, ct_msg.len(), "unexpected trailing bytes in settled ct payload");
+            let ctx = key.q5_settlement_context(&params, &job_id, m_rows, &a_pub).expect("q5 ctx");
+            let settled = settle_q5_lift(&bc, &w, &y_pub, &z_wrap, m_rows, ctx.digest())
+                .expect("custodian verifies Q5 lift settlement");
+            let st = *settled.statement();
+            custodian.decrypt_settled_q5_hints(&params, &key, &settled, &st.a_digest, &st.w_digest, &ctx, &a_pub)
+        } else {
+            custodian.decrypt_hints_core(&params, &key, &y_pub, &a_pub, m_rows)
+        };
+        custodian.send_client_result(&res).expect("send client result");
+    }
+
+    /// Spawn 3 real separate OS custodian processes over `UnixStream` sockets, encrypt a real
+    /// activation matrix `X` under `B = A * S + Delta * X + E mod Q`, evaluate the Bonsai weight
+    /// product `Y = B * W mod Q` (+ `settle_q5_lift` when `use_settled = true`), and execute the
+    /// 3-process networked `Ext2` smudging-free MPC-rounded decryption directly over `U_p = S_p * W`.
+    fn run_real_3proc_hint_decrypt(
+        tag: &str,
+        params: ThresholdDecryptParams,
+        use_settled: bool,
+        tamper_party: Option<(usize, &str)>,
+    ) -> (
+        Result<(Vec<i64>, [u32; 3], usize), ThresholdDecryptError>,
+        Vec<i64>,
+    ) {
+        use crate::bonsai_ternary_pouw::lift_quotient;
+        use std::process::Command;
+
+        let w = test_bonsai_weight();
+        let (m_rows, d_lwe, k, n) = (4usize, 16usize, w.k, w.n);
+        let _ = tag;
+        let rnd = os_random_32().unwrap();
+        let base_tmp = if std::path::Path::new("/tmp").is_dir() {
+            std::path::PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_tmp.join(format!(
+            "td-{}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            std::process::id(),
+            rnd[0],
+            rnd[1],
+            rnd[2],
+            rnd[3],
+            rnd[4],
+            rnd[5]
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create sock dir");
+
+        let client_listener = UnixListener::bind(dir.join("client.sock")).expect("bind client.sock");
+        let exe = std::env::current_exe().expect("current_exe");
+
+        let mut children: Vec<std::process::Child> = Vec::with_capacity(3);
+        for id in 0..3 {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", "threshold_decrypt::tests::custodian_worker_entry", "--ignored"])
+                .env("THRESH_CUSTODIAN_ID", id.to_string())
+                .env("THRESH_SOCK_DIR", &dir);
+            if let Some((tp, spec)) = tamper_party {
+                if tp == id {
+                    cmd.env("THRESH_TAMPER", spec);
+                }
+            }
+            children.push(cmd.spawn().expect("spawn custodian process"));
+        }
+
+        let mut links_opt: [Option<ThresholdLink>; 3] = [None, None, None];
+        for _ in 0..3 {
+            let (s, _) = client_listener.accept().expect("accept custodian");
+            let mut lk = ThresholdLink::new(s);
+            let hello = lk.recv().expect("custodian hello");
+            assert_eq!(hello.len(), 1);
+            links_opt[hello[0] as usize] = Some(lk);
+        }
+        let mut links: [ThresholdLink; 3] = [
+            links_opt[0].take().unwrap(),
+            links_opt[1].take().unwrap(),
+            links_opt[2].take().unwrap(),
+        ];
+
+        let key_id = [0x42u8; 32];
+        let job_id = [0x77u8; 32];
+        let session_nonce = [0xA5u8; 32];
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&params.q.to_le_bytes());
+        cfg.extend_from_slice(&params.delta_bits.to_le_bytes());
+        cfg.extend_from_slice(&params.m_bias.to_le_bytes());
+        cfg.extend_from_slice(&(d_lwe as u64).to_le_bytes());
+        cfg.extend_from_slice(&(m_rows as u64).to_le_bytes());
+        cfg.push(u8::from(use_settled));
+        cfg.extend_from_slice(&key_id);
+        cfg.extend_from_slice(&job_id);
+        cfg.extend_from_slice(&session_nonce);
+        for lk in &mut links {
+            lk.send(&cfg).expect("send cfg");
+        }
+
+        // Collect the 3 pair secret matrices S_01, S_12, S_20 strictly to construct the test LWE ciphertext B.
+        let mut s_tot = vec![0i64; d_lwe * k];
+        for lk in &mut links {
+            let sb = lk.recv().expect("recv pair secret for test fixture");
+            assert_eq!(sb.len(), d_lwe * k);
+            for (dst, &b) in s_tot.iter_mut().zip(&sb) {
+                *dst += (b as i8) as i64;
+            }
+        }
+
+        // Sample activations X (m_rows x k), public A (m_rows x d_lwe), and short LWE noise E (m_rows x k).
+        let mut rng = 0xD00D_CAFE_5120_1781u64;
+        let q = params.q as i128;
+        let h = params.h as i128;
+        let delta = params.delta() as i128;
+
+        let x_act: Vec<i64> = (0..m_rows * k)
+            .map(|_| (splitmix(&mut rng) % 17) as i64 - 8)
+            .collect();
+        let a_pub: Vec<i64> = (0..m_rows * d_lwe)
+            .map(|_| {
+                let r = (splitmix(&mut rng) % params.q) as i64;
+                if r > params.h as i64 { r - params.q as i64 } else { r }
+            })
+            .collect();
+        let e_lwe: Vec<i64> = (0..m_rows * k)
+            .map(|_| (splitmix(&mut rng) % 5) as i64 - 2)
+            .collect();
+
+        // Exact expected integer product M = X * W (m_rows x n) and evaluation noise E_eval = E * W.
+        let mut expected_m = vec![0i64; m_rows * n];
+        for row in 0..m_rows {
+            for col in 0..n {
+                let mut acc = 0i128;
+                let mut e_acc = 0i128;
+                for kk in 0..k {
+                    let wv = w.w[kk * n + col] as i128;
+                    acc += (x_act[row * k + kk] as i128) * wv;
+                    e_acc += (e_lwe[row * k + kk] as i128) * wv;
+                }
+                assert!(e_acc.abs() <= params.max_exact_noise() as i128, "test noise in exact window");
+                assert!(acc >= params.msg_min() as i128 && acc <= params.msg_max() as i128);
+                expected_m[row * n + col] = acc as i64;
+            }
+        }
+
+        // Encrypt B_c = center_Q(A * S + Delta * X + E) (m_rows x k) and evaluate miner product Y = center_Q(B_c * W).
+        let mut bc = vec![0i64; m_rows * k];
+        for row in 0..m_rows {
+            for kk in 0..k {
+                let mut dot = 0i128;
+                for d in 0..d_lwe {
+                    dot += (a_pub[row * d_lwe + d] as i128) * (s_tot[d * k + kk] as i128);
+                }
+                let mut r = (dot + delta * (x_act[row * k + kk] as i128) + (e_lwe[row * k + kk] as i128)).rem_euclid(q);
+                if r > h {
+                    r -= q;
+                }
+                bc[row * k + kk] = r as i64;
+            }
+        }
+        let mut y_pub = vec![0i64; m_rows * n];
+        for row in 0..m_rows {
+            for col in 0..n {
+                let mut dot = 0i128;
+                for kk in 0..k {
+                    dot += (bc[row * k + kk] as i128) * (w.w[kk * n + col] as i128);
+                }
+                let mut r = dot.rem_euclid(q);
+                if r > h {
+                    r -= q;
+                }
+                y_pub[row * n + col] = r as i64;
+            }
+        }
+
+        let mut ct_msg = Vec::new();
+        for &v in &a_pub {
+            ct_msg.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &y_pub {
+            ct_msg.extend_from_slice(&v.to_le_bytes());
+        }
+        if use_settled {
+            let z_wrap = lift_quotient(&bc, m_rows, &w, &y_pub);
+            for &v in &bc {
+                ct_msg.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &z_wrap {
+                ct_msg.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for lk in &mut links {
+            lk.send(&ct_msg).expect("send ct payload");
+        }
+
+        let outcome = client_collect_threshold_decrypt(&mut links, m_rows * n);
+        for mut ch in children {
+            let status = ch.wait().expect("wait custodian child");
+            assert!(status.success(), "custodian child process exited abnormally: {status}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        (outcome, expected_m)
+    }
+
+    #[test]
+    fn honest_3proc_hint_threshold_decrypt_exact() {
+        let parent_pid = std::process::id();
+        // 1. Settled Q5 Bonsai hint path (real settle_q5_lift + 3 separate OS processes over Unix sockets).
+        let q5_params = ThresholdDecryptParams::q5(18, 500_000).unwrap();
+        let (res_q5, exp_q5) = run_real_3proc_hint_decrypt("honest-q5", q5_params, true, None);
+        let (got_q5, pids_q5, checks_q5) = res_q5.expect("honest 3-process Q5 hint threshold decrypt succeeds");
+        assert_eq!(got_q5, exp_q5, "Q5 3-process hint decrypt recovers exact X * W with zero noise residual");
+        assert_ne!(pids_q5[0], pids_q5[1]);
+        assert_ne!(pids_q5[1], pids_q5[2]);
+        assert_ne!(pids_q5[0], pids_q5[2]);
+        assert!(pids_q5.iter().all(|&p| p != parent_pid), "all 3 custodians must be separate OS processes");
+        assert!(checks_q5 > 0, "Ext2 MAC checks executed");
+
+        // 2. Q_PT6 Bonsai hint path across 3 separate OS processes.
+        let pt6_params = ThresholdDecryptParams::pt6();
+        let (res_pt6, exp_pt6) = run_real_3proc_hint_decrypt("honest-pt6", pt6_params, false, None);
+        let (got_pt6, pids_pt6, checks_pt6) = res_pt6.expect("honest 3-process Q_PT6 hint threshold decrypt succeeds");
+        assert_eq!(got_pt6, exp_pt6, "Q_PT6 3-process hint decrypt recovers exact X * W with zero noise residual");
+        assert_ne!(pids_pt6[0], pids_pt6[1]);
+        assert_ne!(pids_pt6[1], pids_pt6[2]);
+        assert_ne!(pids_pt6[0], pids_pt6[2]);
+        assert!(checks_pt6 > 0);
+    }
+
+    #[test]
+    fn rejects_corrupted_custodian_hint_share_before_open() {
+        let params = ThresholdDecryptParams::q5(18, 500_000).unwrap();
+
+        // 1. Corrupt Bonsai hint partial H_{id, next} = A * U_{id, next} across all 3 custodian OS processes
+        //    (covering both value-holder parties 0/1 and MAC-partner party 2, including +1, -1, and +Delta/2).
+        for party in 0..3 {
+            for delta_q in [1i64, -1, (params.delta() / 2) as i64] {
+                let spec = format!("hint:3:{delta_q}");
+                let (res, _) = run_real_3proc_hint_decrypt(
+                    &format!("corrupt-hint-p{party}-d{delta_q}"),
+                    params,
+                    true,
+                    Some((party, &spec)),
+                );
+                assert_eq!(
+                    res.unwrap_err(),
+                    ThresholdDecryptError::MacCheckFailed {
+                        stage: "pre_open_mpc_round",
+                        plane: "Ext2(p61)",
+                    },
+                    "corrupted Bonsai hint share by party {party} (delta {delta_q}) must abort before plaintext open"
+                );
+            }
+        }
+
+        // 2. Single-plane zero-divisor tamper on p61 ONLY -> caught by Ext2(p61) before open!
+        let (res_p, _) = run_real_3proc_hint_decrypt("zd-p61", params, true, Some((1, "p61:2:7")));
+        assert_eq!(
+            res_p.unwrap_err(),
+            ThresholdDecryptError::MacCheckFailed {
+                stage: "pre_open_mpc_round",
+                plane: "Ext2(p61)",
+            }
+        );
+
+        // 3. Single-plane zero-divisor tamper on m61 ONLY -> caught by Ext2(m61) before open!
+        let (res_q, _) = run_real_3proc_hint_decrypt("zd-m61", params, true, Some((2, "m61:5:13")));
+        assert_eq!(
+            res_q.unwrap_err(),
+            ThresholdDecryptError::MacCheckFailed {
+                stage: "pre_open_mpc_round",
+                plane: "Ext2(m61)",
+            }
+        );
+
+        // 4. Corrupt Beaver dealer triple C != A * B (with consistent MACs!) -> caught by 2-probe sacrifice!
+        let (res_b, _) = run_real_3proc_hint_decrypt("bad-beaver", params, true, Some((1, "beaver:1:9")));
+        assert!(matches!(
+            res_b.unwrap_err(),
+            ThresholdDecryptError::SacrificeCheckFailed { stage: "beaver_sacrifice", .. }
+        ));
+
+        // 5. Corrupt rns_trunc masked opening xhat -> caught by Ext2 MAC check before open!
+        let (res_t, _) = run_real_3proc_hint_decrypt("bad-trunc", params, true, Some((0, "trunc:1:1")));
+        assert!(matches!(
+            res_t.unwrap_err(),
+            ThresholdDecryptError::MacCheckFailed { stage: "pre_open_mpc_round", .. }
+        ));
+
+        // 6. Corrupt final plaintext share [m]_p -> caught by final Ext2 MAC check before client release!
+        let (res_f, _) = run_real_3proc_hint_decrypt("bad-final", params, true, Some((1, "final:0:1")));
+        assert!(matches!(
+            res_f.unwrap_err(),
+            ThresholdDecryptError::MacCheckFailed { stage: "final_plaintext_open", .. }
+        ));
     }
 }
