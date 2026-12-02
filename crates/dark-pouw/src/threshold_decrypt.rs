@@ -4,7 +4,7 @@
 //!
 //! 1. **Real 3-process networked `Ext2` threshold decryption on Bonsai `U_p = S_p W` hints
 //!    ([`NetworkedExt2Custodian`], [`BonsaiHintCustodianKey`], [`ThresholdMesh`]):**
-//!    Three separate OS processes connected over bounded framed `UnixStream` sockets hold ONLY
+//!    Three separate OS processes connected over bounded framed Unix or TCP sockets hold ONLY
 //!    their two pairwise seeds and their own offline Bonsai weight hints `U_p = S_p W` (zero
 //!    centralized dealer, zero global MAC key holder, zero raw LWE noise opened). Every
 //!    multiplication uses rotating-role Beaver triples with 2-probe (`<= 2^-121.97`) sacrifice,
@@ -62,6 +62,7 @@ use dark_nonlin::rns_trunc::{
     p61_from_i128, p61_inv_mod_m61, pair_mask, PairMask, RnsTruncParams, M61, MASK_BITS, MODULUS,
 };
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use rand_core::{OsRng, RngCore};
@@ -131,6 +132,8 @@ pub enum ThresholdDecryptError {
     SettledStatementMismatch,
     EntropyUnavailable,
     SessionUnavailable,
+    /// The durable ledger of the local pair seeds cannot cover the requested rows.
+    RowBudgetExhausted,
     Transport(String),
 }
 
@@ -150,13 +153,13 @@ impl ThresholdDecryptError {
             EquivocationDetected { stage } => (6, *stage, ""),
             PeerAborted { stage } => (7, *stage, ""),
             SettledStatementMismatch => (8, "", ""), EntropyUnavailable => (9, "", ""),
-            Transport(_) => (10, "", ""), SessionUnavailable => (11, "", ""),
+            Transport(_) => (10, "", ""), SessionUnavailable => (11, "", ""), RowBudgetExhausted => (12, "", ""),
         };
         let location = Self::WIRE_STAGES.iter().position(|s| *s == stage).unwrap_or(0);
         [tag, location as u8, u8::from(plane == "Ext2(m61)")]
     }
 
-    fn from_wire(bytes: &[u8]) -> Result<Self, Self> {
+    pub(crate) fn from_wire(bytes: &[u8]) -> Result<Self, Self> {
         let &[tag, location, limb] = bytes else { return Err(Self::Transport("invalid error frame".into())); };
         if tag == 3 && location < 3 {
             let planes = ["p61", "m61", "Ext2(p61)", "Ext2(m61)"];
@@ -173,6 +176,7 @@ impl ThresholdDecryptError {
             6 => Self::EquivocationDetected { stage }, 7 => Self::PeerAborted { stage },
             8 => Self::SettledStatementMismatch, 9 => Self::EntropyUnavailable,
             10 => Self::Transport("peer transport failure".into()), 11 => Self::SessionUnavailable,
+            12 => Self::RowBudgetExhausted,
             _ => return Err(Self::Transport("unknown error code".into())),
         })
     }
@@ -1086,14 +1090,83 @@ impl SmudgingFreeCustodianCluster {
 /// Hard cap on any single framed socket message (`64 MiB`) to prevent OOM DoS on malformed peers.
 pub const MAX_THRESHOLD_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-fn os_random_32() -> Result<[u8; 32], ThresholdDecryptError> {
+pub(crate) fn os_random_32() -> Result<[u8; 32], ThresholdDecryptError> {
     let mut b = [0u8; 32];
     OsRng.try_fill_bytes(&mut b)
         .map_err(|_| ThresholdDecryptError::EntropyUnavailable)?;
     Ok(b)
 }
 
-fn write_framed_unix(stream: &mut UnixStream, payload: &[u8]) -> Result<(), ThresholdDecryptError> {
+/// Cap on a frame read before the peer has authenticated (handshake messages only).
+pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 256;
+
+/// Byte stream under a [`ThresholdLink`]: a Unix socket on one host or TCP between hosts.
+pub enum ThresholdStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl From<UnixStream> for ThresholdStream {
+    fn from(s: UnixStream) -> Self { Self::Unix(s) }
+}
+
+impl From<TcpStream> for ThresholdStream {
+    fn from(s: TcpStream) -> Self {
+        // Protocol rounds are small request/response frames; never wait on Nagle.
+        let _ = s.set_nodelay(true);
+        Self::Tcp(s)
+    }
+}
+
+impl ThresholdStream {
+    fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(match self {
+            Self::Unix(s) => Self::Unix(s.try_clone()?),
+            Self::Tcp(s) => Self::Tcp(s.try_clone()?),
+        })
+    }
+
+    fn shutdown(&self) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.shutdown(std::net::Shutdown::Both),
+            Self::Tcp(s) => s.shutdown(std::net::Shutdown::Both),
+        }
+    }
+
+    fn set_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_read_timeout(timeout).and_then(|()| s.set_write_timeout(timeout)),
+            Self::Tcp(s) => s.set_read_timeout(timeout).and_then(|()| s.set_write_timeout(timeout)),
+        }
+    }
+}
+
+impl Read for ThresholdStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ThresholdStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.flush(),
+            Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+fn write_framed(stream: &mut ThresholdStream, payload: &[u8]) -> Result<(), ThresholdDecryptError> {
     if payload.len() > MAX_THRESHOLD_FRAME_BYTES {
         return Err(ThresholdDecryptError::Transport(format!(
             "outbound frame {} exceeds cap {}",
@@ -1102,22 +1175,27 @@ fn write_framed_unix(stream: &mut UnixStream, payload: &[u8]) -> Result<(), Thre
         )));
     }
     let hdr = (payload.len() as u64).to_le_bytes();
-    stream
-        .write_all(&hdr)
-        .and_then(|()| stream.write_all(payload))
-        .map_err(|e| ThresholdDecryptError::Transport(format!("socket write failed: {e}")))
+    let io = |e: std::io::Error| ThresholdDecryptError::Transport(format!("socket write failed: {e}"));
+    // One segment for a round-sized frame; a large frame streams after its prefix.
+    if payload.len() <= 1 << 16 {
+        let mut frame = Vec::with_capacity(8 + payload.len());
+        frame.extend_from_slice(&hdr);
+        frame.extend_from_slice(payload);
+        return stream.write_all(&frame).map_err(io);
+    }
+    stream.write_all(&hdr).and_then(|()| stream.write_all(payload)).map_err(io)
 }
 
-fn read_framed_unix(stream: &mut UnixStream) -> Result<Vec<u8>, ThresholdDecryptError> {
+/// Read one frame of at most `cap` bytes. The length prefix is checked before any allocation.
+fn read_framed(stream: &mut ThresholdStream, cap: usize) -> Result<Vec<u8>, ThresholdDecryptError> {
+    let cap = cap.min(MAX_THRESHOLD_FRAME_BYTES);
     let mut hdr = [0u8; 8];
     stream
         .read_exact(&mut hdr)
         .map_err(|e| ThresholdDecryptError::Transport(format!("socket read header failed: {e}")))?;
     let len_u64 = u64::from_le_bytes(hdr);
-    if len_u64 as usize > MAX_THRESHOLD_FRAME_BYTES || len_u64 > MAX_THRESHOLD_FRAME_BYTES as u64 {
-        return Err(ThresholdDecryptError::Transport(format!(
-            "inbound frame {len_u64} exceeds cap {MAX_THRESHOLD_FRAME_BYTES}"
-        )));
+    if len_u64 > cap as u64 {
+        return Err(ThresholdDecryptError::Transport(format!("inbound frame {len_u64} exceeds cap {cap}")));
     }
     let mut buf = vec![0u8; len_u64 as usize];
     stream
@@ -1126,17 +1204,29 @@ fn read_framed_unix(stream: &mut UnixStream) -> Result<Vec<u8>, ThresholdDecrypt
     Ok(buf)
 }
 
+/// AES-256-GCM-SIV tag length added to every encrypted frame.
+const FRAME_TAG_BYTES: usize = 16;
+
 struct PeerCipher {
+    key: Digest,
     cipher: aes_gcm_siv::Aes256GcmSiv,
     sequence: u64,
 }
 
 impl PeerCipher {
-    fn new(secret: &Digest, nonce: &Digest, from: usize, to: usize) -> Self {
+    fn from_key(key: Digest) -> Self {
         use aes_gcm_siv::KeyInit;
+        Self { key, cipher: aes_gcm_siv::Aes256GcmSiv::new((&key).into()), sequence: 0 }
+    }
+
+    /// Session key for one direction of a custodian pair link. `previous` is the handshake key of an
+    /// authenticated transport, so the session key keeps that channel's forward secrecy and peer
+    /// authentication and adds the pair seed and the session nonce. It is zero on an in-process link.
+    fn for_session(previous: Option<&PeerCipher>, secret: &Digest, nonce: &Digest, from: usize, to: usize) -> Self {
         let mut kdf = Ts::new(ds::KEYGEN);
-        kdf.absorb(b"threshold/link/v1").absorb(secret).absorb(nonce).absorb(&[from as u8, to as u8]);
-        Self { cipher: aes_gcm_siv::Aes256GcmSiv::new((&kdf.digest()).into()), sequence: 0 }
+        kdf.absorb(b"threshold/link/v2").absorb(previous.map_or(&[0u8; 32], |c| &c.key))
+            .absorb(secret).absorb(nonce).absorb(&[from as u8, to as u8]);
+        Self::from_key(kdf.digest())
     }
 
     fn nonce(&mut self) -> Result<[u8; 12], ThresholdDecryptError> {
@@ -1147,9 +1237,9 @@ impl PeerCipher {
     }
 }
 
-/// Framed Unix socket with optional directional authenticated encryption.
+/// Framed Unix or TCP socket with optional directional authenticated encryption.
 pub struct ThresholdLink {
-    stream: UnixStream,
+    stream: ThresholdStream,
     pub sent: u64,
     pub recv: u64,
     tx: Option<PeerCipher>,
@@ -1157,19 +1247,45 @@ pub struct ThresholdLink {
 }
 
 impl ThresholdLink {
-    pub fn new(stream: UnixStream) -> Self {
-        Self { stream, sent: 0, recv: 0, tx: None, rx: None }
+    pub fn new(stream: impl Into<ThresholdStream>) -> Self {
+        Self { stream: stream.into(), sent: 0, recv: 0, tx: None, rx: None }
+    }
+
+    /// Install directional AES-256-GCM-SIV frame keys agreed by an authenticated handshake.
+    pub(crate) fn set_keys(&mut self, tx: Digest, rx: Digest) {
+        self.tx = Some(PeerCipher::from_key(tx));
+        self.rx = Some(PeerCipher::from_key(rx));
+    }
+
+    pub(crate) fn is_encrypted(&self) -> bool {
+        self.tx.is_some() && self.rx.is_some()
+    }
+
+    pub(crate) fn set_timeouts(&self, timeout: Duration) -> Result<(), ThresholdDecryptError> {
+        self.stream.set_timeouts(Some(timeout)).map_err(|e| ThresholdDecryptError::Transport(e.to_string()))
+    }
+
+    fn rekey_for_session(&mut self, secret: &Digest, nonce: &Digest, me: usize, peer: usize) {
+        self.tx = Some(PeerCipher::for_session(self.tx.as_ref(), secret, nonce, me, peer));
+        self.rx = Some(PeerCipher::for_session(self.rx.as_ref(), secret, nonce, peer, me));
     }
 
     pub fn send(&mut self, payload: &[u8]) -> Result<(), ThresholdDecryptError> {
         let payload = self.encode(payload.to_vec())?;
-        write_framed_unix(&mut self.stream, &payload)?;
+        write_framed(&mut self.stream, &payload)?;
         self.sent += 8 + payload.len() as u64;
         Ok(())
     }
 
     pub fn recv(&mut self) -> Result<Vec<u8>, ThresholdDecryptError> {
-        let buf = read_framed_unix(&mut self.stream)?;
+        self.recv_bounded(MAX_THRESHOLD_FRAME_BYTES)
+    }
+
+    /// Receive a frame whose plaintext is at most `max_plain` bytes. An oversized length prefix is
+    /// rejected before allocation.
+    pub fn recv_bounded(&mut self, max_plain: usize) -> Result<Vec<u8>, ThresholdDecryptError> {
+        let tag = if self.rx.is_some() { FRAME_TAG_BYTES } else { 0 };
+        let buf = read_framed(&mut self.stream, max_plain.saturating_add(tag))?;
         self.recv += 8 + buf.len() as u64;
         if let Some(rx) = &mut self.rx {
             use aes_gcm_siv::aead::Aead;
@@ -1197,7 +1313,7 @@ impl ThresholdLink {
         Ok(payload)
     }
 
-    fn try_clone_stream(&self) -> Result<UnixStream, ThresholdDecryptError> {
+    fn try_clone_stream(&self) -> Result<ThresholdStream, ThresholdDecryptError> {
         self.stream
             .try_clone()
             .map_err(|e| ThresholdDecryptError::Transport(format!("try_clone failed: {e}")))
@@ -1220,7 +1336,7 @@ fn connect_unix_retry(path: &Path, timeout: Duration) -> Result<UnixStream, Thre
     }
 }
 
-/// Full 3-custodian `UnixStream` peer mesh + client link for one custodian OS process.
+/// Full 3-custodian peer mesh + client link for one custodian OS process.
 pub struct ThresholdMesh {
     pub id: usize,
     peers: [Option<ThresholdLink>; 3],
@@ -1246,6 +1362,19 @@ impl ThresholdMesh {
             }
         }
         Ok((meshes, clients))
+    }
+
+    /// Assemble a mesh from links the caller already authenticated (one per peer, none for `id`).
+    pub(crate) fn from_links(
+        id: usize, peers: [Option<ThresholdLink>; 3], client: ThresholdLink,
+    ) -> Result<Self, ThresholdDecryptError> {
+        if id >= 3 || (0..3).any(|j| peers[j].is_some() == (j == id)) {
+            return Err(ThresholdDecryptError::InvalidParams("peer mesh is not fully connected"));
+        }
+        if !client.is_encrypted() || peers.iter().flatten().any(|link| !link.is_encrypted()) {
+            return Err(ThresholdDecryptError::InvalidParams("mesh links must be authenticated"));
+        }
+        Ok(Self { id, peers, client })
     }
 
     /// Bind `peer{id}.sock`, connect to peers `< id`, accept peers `> id`, and connect to `client.sock`.
@@ -1291,8 +1420,7 @@ impl ThresholdMesh {
         }
         for peer in peers.iter().flatten() {
             let timeout = Some(Duration::from_secs(30));
-            peer.stream.set_read_timeout(timeout).and_then(|_| peer.stream.set_write_timeout(timeout))
-                .map_err(|e| ThresholdDecryptError::Transport(e.to_string()))?;
+            peer.stream.set_timeouts(timeout).map_err(|e| ThresholdDecryptError::Transport(e.to_string()))?;
         }
         let cs = connect_unix_retry(&dir.join("client.sock"), Duration::from_secs(30))?;
         cs.set_read_timeout(Some(timeout)).and_then(|_| cs.set_write_timeout(Some(timeout)))
@@ -1349,7 +1477,7 @@ impl ThresholdMesh {
         sends: Vec<(usize, Vec<u8>)>,
         recv_from: &[usize],
     ) -> Result<Vec<Vec<u8>>, ThresholdDecryptError> {
-        let mut write_tasks: Vec<(UnixStream, Vec<u8>)> = Vec::with_capacity(sends.len());
+        let mut write_tasks: Vec<(ThresholdStream, Vec<u8>)> = Vec::with_capacity(sends.len());
         for (j, payload) in sends {
             let lk = self.peers[j]
                 .as_mut()
@@ -1366,7 +1494,7 @@ impl ThresholdMesh {
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(write_tasks.len());
             for (mut st, payload) in write_tasks {
-                handles.push(scope.spawn(move || write_framed_unix(&mut st, &payload)));
+                handles.push(scope.spawn(move || write_framed(&mut st, &payload)));
             }
             for &j in recv_from {
                 let lk = match self.peers[j].as_mut() {
@@ -1462,7 +1590,7 @@ impl ThresholdMesh {
 
     fn close_peers(&self) {
         for link in self.peers.iter().flatten() {
-            let _ = link.stream.shutdown(std::net::Shutdown::Both);
+            let _ = link.stream.shutdown();
         }
     }
 
@@ -1589,8 +1717,7 @@ pub fn derive_bonsai_pair_secret(
 pub fn precompute_bonsai_hint_u(s: &[i8], d_lwe: usize, w: &IntWeight) -> Vec<i32> {
     assert_eq!(s.len(), d_lwe * w.k);
     let mut u = vec![0i32; d_lwe * w.n];
-    for d in 0..d_lwe {
-        let u_row = &mut u[d * w.n..(d + 1) * w.n];
+    crate::par::par_chunks_mut(&mut u, w.n, |d, u_row| {
         for kk in 0..w.k {
             let sv = s[d * w.k + kk] as i32;
             if sv != 0 {
@@ -1600,7 +1727,7 @@ pub fn precompute_bonsai_hint_u(s: &[i8], d_lwe: usize, w: &IntWeight) -> Vec<i3
                 }
             }
         }
-    }
+    });
     u
 }
 
@@ -1695,21 +1822,20 @@ impl BonsaiHintCustodianKey {
         let u = self.u_pair[peer].as_ref().ok_or(ThresholdDecryptError::DimensionMismatch)?;
         let q = params.q as i128;
         let h = params.h as i128;
-        let mut out = Vec::with_capacity(m_rows * self.n_out);
-        for row in 0..m_rows {
-            for col in 0..self.n_out {
-                let mut dot = 0i128;
-                for kk in 0..self.d_lwe {
-                    dot += (a_pub[row * self.d_lwe + kk] as i128) * (u[kk * self.n_out + col] as i128);
+        // Row-major accumulation walks each hint row once; rows run in parallel.
+        let rows = crate::par::par_map(m_rows, |row| {
+            let mut acc = vec![0i128; self.n_out];
+            for (kk, &a) in a_pub[row * self.d_lwe..(row + 1) * self.d_lwe].iter().enumerate() {
+                for (dst, &uv) in acc.iter_mut().zip(&u[kk * self.n_out..(kk + 1) * self.n_out]) {
+                    *dst += (a as i128) * (uv as i128);
                 }
-                let mut r = dot.rem_euclid(q);
-                if r > h {
-                    r -= q;
-                }
-                out.push(r as i64);
             }
-        }
-        Ok(out)
+            acc.into_iter().map(|dot| {
+                let r = dot.rem_euclid(q);
+                (if r > h { r - q } else { r }) as i64
+            }).collect::<Vec<i64>>()
+        });
+        Ok(rows.concat())
     }
 
     /// Context binding `(job, key_id, params, w_digest, a_pub)` for `settle_q5_lift`.
@@ -1829,7 +1955,7 @@ impl LocalExt2Wire {
 }
 
 /// Adversarial fault-injection hooks for 3-process socket negative tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "fault-injection"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkedTamper {
     /// Corrupt custodian shifts its Bonsai hint partial `H_{id, peer}` by `delta_q`.
@@ -1845,6 +1971,41 @@ pub enum NetworkedTamper {
     /// Corrupt custodian alters its final plaintext share `[m]_p` during the final open.
     CorruptFinalPlaintextShare { index: usize, delta: u64 },
 }
+
+/// Parse a `class:index:delta` deviation for a diagnostic custodian (`hint`, `p61`, `m61`, `beaver`,
+/// `trunc` or `final`).
+#[cfg(any(test, feature = "fault-injection"))]
+pub fn parse_networked_tamper(spec: &str) -> Option<NetworkedTamper> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    match parts.as_slice() {
+        ["hint", idx, dq] => Some(NetworkedTamper::CorruptHintShare {
+            index: idx.parse().ok()?,
+            delta_q: dq.parse().ok()?,
+        }),
+        ["p61", idx, dp] => Some(NetworkedTamper::PlanePZeroDivisor {
+            index: idx.parse().ok()?,
+            delta_p: dp.parse().ok()?,
+        }),
+        ["m61", idx, dm] => Some(NetworkedTamper::PlaneQZeroDivisor {
+            index: idx.parse().ok()?,
+            delta_m: dm.parse().ok()?,
+        }),
+        ["beaver", idx, d] => Some(NetworkedTamper::CorruptBeaverTriple {
+            index: idx.parse().ok()?,
+            delta: d.parse().ok()?,
+        }),
+        ["trunc", idx, d] => Some(NetworkedTamper::CorruptRnsTruncOpening {
+            index: idx.parse().ok()?,
+            delta: d.parse().ok()?,
+        }),
+        ["final", idx, d] => Some(NetworkedTamper::CorruptFinalPlaintextShare {
+            index: idx.parse().ok()?,
+            delta: d.parse().ok()?,
+        }),
+        _ => None,
+    }
+}
+
 
 #[derive(Clone)]
 struct PeerCheckEntry {
@@ -1871,11 +2032,12 @@ pub struct NetworkedExt2Custodian {
     /// Pending openings audited by pair `{(d+1)%3, (d+2)%3}`, indexed by excluded role `d`.
     pending_checks: [Vec<PeerCheckEntry>; 3],
     pub mac_checked_openings: usize,
-    #[cfg(test)]
+    /// Diagnostic deviation of this custodian; `None` in an honest run.
+    #[cfg(any(test, feature = "fault-injection"))]
     pub tamper: Option<NetworkedTamper>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     beaver_tamper_fired: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     trunc_tamper_fired: bool,
 }
 
@@ -1884,14 +2046,19 @@ pub struct NetworkedExt2Custodian {
 struct SessionLease { dir: PathBuf, marker: PathBuf }
 
 impl SessionLease {
+    /// Journal directory of the local pair seeds: burned nonces, the in-flight marker and the row ledger.
+    fn key_dir(state: &Path, id: usize, pair: &[[u8; 32]; 3]) -> PathBuf {
+        let mut h = Ts::new(ds::KEYGEN);
+        h.absorb(b"threshold/local-key-id/v1").absorb_u64(id as u64);
+        for seed in pair { h.absorb(seed); }
+        state.join(h.digest().iter().map(|b| format!("{b:02x}")).collect::<String>())
+    }
+
     fn reserve(state: &Path, id: usize, pair: &[[u8; 32]; 3], nonce: &Digest) -> Result<Self, ThresholdDecryptError> {
         use std::fs::{File, OpenOptions};
         let io = |e: std::io::Error| ThresholdDecryptError::Transport(e.to_string());
         let hex = |d: &Digest| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let mut h = Ts::new(ds::KEYGEN);
-        h.absorb(b"threshold/local-key-id/v1").absorb_u64(id as u64);
-        for seed in pair { h.absorb(seed); }
-        let dir = state.join(hex(&h.digest()));
+        let dir = Self::key_dir(state, id, pair);
         let mut missing = Vec::new();
         let absolute = std::path::absolute(&dir).map_err(io)?;
         for ancestor in absolute.ancestors().take_while(|p| !p.is_dir()) {
@@ -1919,6 +2086,20 @@ impl SessionLease {
             .map_err(|e| ThresholdDecryptError::Transport(e.to_string()))
     }
 }
+
+/// Rows custodian `id` may still decrypt under its local pair seeds, read from its durable ledger
+/// without reserving a session or charging anything.
+pub fn q5_rows_remaining(state_dir: &Path, id: usize, mut pair_seeds: [Digest; 3]) -> u64 {
+    if id < 3 { pair_seeds[id] = [0; 32]; }
+    let dir = SessionLease::key_dir(state_dir, id, &pair_seeds);
+    let used = crate::xof::RowLedger::at(&dir, "q5-rows", &[0; 32]).used();
+    crate::bonsai_ternary_pouw::SAMPLE_CAP5.saturating_sub(used)
+}
+
+/// Entries one MPC rounding call carries; a larger decryption runs as consecutive batches on the same
+/// session. The largest frame of a call, the Beaver openings of the carry extraction, takes 816 bytes
+/// per entry, so a batch stays under half of [`MAX_THRESHOLD_FRAME_BYTES`] at any output width.
+const ROUND_BATCH_ENTRIES: usize = 1 << 15;
 
 impl NetworkedExt2Custodian {
     /// Initialize custodian `id` using ONLY its two pairwise seeds (`pair_seeds[id]` is zeroed).
@@ -1950,8 +2131,7 @@ impl NetworkedExt2Custodian {
         let lease = lease?;
         for (peer, link) in mesh.peers.iter_mut().enumerate() {
             if let Some(link) = link {
-                link.tx = Some(PeerCipher::new(&pair_seeds[peer], requested_nonce, id, peer));
-                link.rx = Some(PeerCipher::new(&pair_seeds[peer], requested_nonce, peer, id));
+                link.rekey_for_session(&pair_seeds[peer], requested_nonce, id, peer);
             }
         }
         let session_nonce = &mesh.session_entropy(requested_nonce)?;
@@ -1978,11 +2158,11 @@ impl NetworkedExt2Custodian {
             lease: Some(lease),
             pending_checks: [Vec::new(), Vec::new(), Vec::new()],
             mac_checked_openings: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             tamper: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             beaver_tamper_fired: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             trunc_tamper_fired: false,
         })
     }
@@ -2002,8 +2182,7 @@ impl NetworkedExt2Custodian {
         pair_seeds[id] = [0u8; 32];
         for (peer, link) in mesh.peers.iter_mut().enumerate() {
             if let Some(link) = link {
-                link.tx = Some(PeerCipher::new(&pair_seeds[peer], requested_nonce, id, peer));
-                link.rx = Some(PeerCipher::new(&pair_seeds[peer], requested_nonce, peer, id));
+                link.rekey_for_session(&pair_seeds[peer], requested_nonce, id, peer);
             }
         }
         let session_nonce = &mesh.session_entropy(requested_nonce)?;
@@ -2030,11 +2209,11 @@ impl NetworkedExt2Custodian {
             lease: None,
             pending_checks: [Vec::new(), Vec::new(), Vec::new()],
             mac_checked_openings: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             tamper: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             beaver_tamper_fired: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             trunc_tamper_fired: false,
         })
     }
@@ -2303,12 +2482,12 @@ impl NetworkedExt2Custodian {
             let (a1p, a1q) = (add_p(&a1p_a, &a1p_b), add_q(&a1q_a, &a1q_b));
             let (a2p, a2q) = (add_p(&a2p_a, &a2p_b), add_q(&a2q_a, &a2q_b));
             let (bp, bq) = (add_p(&bp_a, &bp_b), add_q(&bq_a, &bq_b));
-            #[cfg_attr(not(test), allow(unused_mut))]
+            #[cfg_attr(not(any(test, feature = "fault-injection")), allow(unused_mut))]
             let (mut cp, mut cq) = (mul_p(&ap, &bp), mul_q(&aq, &bq));
             let (c1p, c1q) = (mul_p(&a1p, &bp), mul_q(&a1q, &bq));
             let (c2p, c2q) = (mul_p(&a2p, &bp), mul_q(&a2q, &bq));
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             if !self.beaver_tamper_fired {
                 if let Some(NetworkedTamper::CorruptBeaverTriple { index, delta }) = self.tamper {
                     if index < n {
@@ -2568,7 +2747,7 @@ impl NetworkedExt2Custodian {
 
         #[allow(unused_mut)]
         let mut xhat = x.add(&r_sum);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-injection"))]
         if !self.trunc_tamper_fired {
             if let Some(NetworkedTamper::CorruptRnsTruncOpening { index, delta }) = self.tamper {
                 if index < n {
@@ -2822,7 +3001,7 @@ impl NetworkedExt2Custodian {
             std::fs::File::open(&lease.dir).and_then(|f| f.sync_all())
                 .map_err(|e| ThresholdDecryptError::Transport(e.to_string()))?;
             if !self.mesh.broadcast_ok(charged)? {
-                return Err(ThresholdDecryptError::InvalidParams("Q5 row cap exceeded"));
+                return Err(ThresholdDecryptError::RowBudgetExhausted);
             }
             self.round_hints(params, key, settled.value(), a_pub, st.m)
         })();
@@ -3019,6 +3198,33 @@ impl NetworkedExt2Custodian {
             return Err(ThresholdDecryptError::DimensionMismatch);
         }
 
+        // Bonsai hint partials H_{id, peer} = center_Q(A * U_{id, peer}) for this custodian's two pairs.
+        let mut hints: [Option<Vec<i64>>; 3] = [None, None, None];
+        for peer in (0..3).filter(|&peer| peer != self.id) {
+            hints[peer] = Some(key.hint_partial_pair(peer, a_pub, m_rows, params)?);
+        }
+        let mut plaintexts = Vec::with_capacity(len);
+        for start in (0..len).step_by(ROUND_BATCH_ENTRIES) {
+            let batch = start..(start + ROUND_BATCH_ENTRIES).min(len);
+            let partials = std::array::from_fn(|peer| hints[peer].as_deref().map(|h| &h[batch.clone()]));
+            plaintexts.extend(self.round_hint_batch(params, &y_pub[batch], partials)?);
+        }
+        Ok(ThresholdDecryptResult {
+            plaintexts,
+            mac_checked_openings: self.mac_checked_openings,
+            rns_trunc_privacy_log2: params.networked_trunc_privacy_log2(),
+        })
+    }
+
+    /// One batch of [`Self::round_hints`] given this custodian's hint partials by peer. Every opening
+    /// is MAC-checked before the batch's plaintexts return.
+    fn round_hint_batch(
+        &mut self,
+        params: &ThresholdDecryptParams,
+        y_pub: &[i64],
+        partials: [Option<&[i64]>; 3],
+    ) -> Result<Vec<i64>, ThresholdDecryptError> {
+        let len = y_pub.len();
         let offset = params.offset() as i128;
         let pinv = p61_inv_mod_m61();
 
@@ -3026,17 +3232,15 @@ impl NetworkedExt2Custodian {
         let y_off: Vec<i128> = y_pub.iter().map(|&y| y as i128 + offset).collect();
         let mut u_off = self.pair_value(0, 1, &y_off);
         for &(i, j) in &[(0usize, 1usize), (1, 2), (0, 2)] {
-            #[cfg_attr(not(test), allow(unused_mut))]
+            #[cfg_attr(not(any(test, feature = "fault-injection")), allow(unused_mut))]
             let mut h_vals = if self.id == i || self.id == j {
                 let peer = if self.id == i { j } else { i };
-                key.hint_partial_pair(peer, a_pub, m_rows, params)?
-                    .into_iter()
-                    .map(|v| v as i128)
-                    .collect::<Vec<_>>()
+                let partial = partials[peer].ok_or(ThresholdDecryptError::DimensionMismatch)?;
+                partial.iter().map(|&v| v as i128).collect::<Vec<_>>()
             } else {
                 vec![0i128; len]
             };
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             if let Some(NetworkedTamper::CorruptHintShare { index, delta_q }) = self.tamper {
                 if (self.id == i || self.id == j) && index < len {
                     let peer = if self.id == i { j } else { i };
@@ -3048,7 +3252,7 @@ impl NetworkedExt2Custodian {
             u_off = u_off.sub(&self.pair_value(i, j, &h_vals));
         }
 
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-injection"))]
         match self.tamper {
             Some(NetworkedTamper::PlanePZeroDivisor { index, delta_p }) if index < len => {
                 u_off.vp[index] = fp61_add(u_off.vp[index], delta_p % P61);
@@ -3064,7 +3268,7 @@ impl NetworkedExt2Custodian {
         // Stage 4: Open [m] across all 3 custodians + final Ext2 MAC check!
         #[allow(unused_mut)]
         let mut sh_m_open = sh_m;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-injection"))]
         if let Some(NetworkedTamper::CorruptFinalPlaintextShare { index, delta }) = self.tamper {
             if index < len {
                 sh_m_open.vp[index] = fp61_add(sh_m_open.vp[index], delta % P61);
@@ -3074,17 +3278,10 @@ impl NetworkedExt2Custodian {
         let (mp_open, mq_open) = self.open_to_all(0, &sh_m_open, "final_plaintext_open")?;
         self.verify_all_pending_macs("final_plaintext_open")?;
 
-        let plaintexts: Vec<i64> = (0..len)
-            .map(|i| crt_centered(mp_open[i], mq_open[i], pinv) as i64)
-            .collect();
-        Ok(ThresholdDecryptResult {
-            plaintexts,
-            mac_checked_openings: self.mac_checked_openings,
-            rns_trunc_privacy_log2: params.networked_trunc_privacy_log2(),
-        })
+        Ok((0..len).map(|i| crt_centered(mp_open[i], mq_open[i], pinv) as i64).collect())
     }
 
-    /// Deliver the verified plaintext (or explicit abort status) to the client over `client.sock`.
+    /// Deliver the verified plaintext (or explicit abort status) to the client over its link.
     pub fn send_client_result(
         &mut self,
         res: &Result<ThresholdDecryptResult, ThresholdDecryptError>,
@@ -3107,7 +3304,7 @@ impl NetworkedExt2Custodian {
     }
 }
 
-/// Client-side collector for 3-process networked threshold decryption over `client.sock`.
+/// Client-side collector for 3-process networked threshold decryption over the three client links.
 /// Returns `(plaintexts, custodian_pids, min_mac_checked_openings)` iff ALL three custodian
 /// processes report `OK` with bit-identical plaintexts.
 pub fn client_collect_threshold_decrypt(
@@ -3294,14 +3491,17 @@ mod tests {
         assert_eq!(ThresholdDecryptParams::pt6().networked_trunc_privacy_log2(), -60);
         let (a, b) = UnixStream::pair().unwrap();
         let (mut sender, mut receiver) = (ThresholdLink::new(a), ThresholdLink::new(b));
-        let cipher = || PeerCipher::new(&[3; 32], &[5; 32], 0, 1);
+        let cipher = || PeerCipher::for_session(None, &[3; 32], &[5; 32], 0, 1);
         sender.tx = Some(cipher());
         receiver.rx = Some(cipher());
         let encoded = sender.encode(vec![7]).unwrap();
-        write_framed_unix(&mut sender.stream, &encoded).unwrap();
+        write_framed(&mut sender.stream, &encoded).unwrap();
         assert_eq!(receiver.recv().unwrap(), [7]);
-        write_framed_unix(&mut sender.stream, &encoded).unwrap();
+        write_framed(&mut sender.stream, &encoded).unwrap();
         assert!(matches!(receiver.recv(), Err(ThresholdDecryptError::Transport(_))));
+        // An oversized length prefix is refused before the body is allocated or read.
+        write_framed(&mut sender.stream, &vec![0; MAX_HANDSHAKE_FRAME_BYTES + FRAME_TAG_BYTES + 1]).unwrap();
+        assert!(matches!(receiver.recv_bounded(MAX_HANDSHAKE_FRAME_BYTES), Err(ThresholdDecryptError::Transport(m)) if m.contains("exceeds cap")));
     }
 
     #[test]
@@ -3661,38 +3861,6 @@ mod tests {
         let codes_nk: Vec<i8> = (0..n * k).map(|_| (splitmix(&mut rng) % 3) as i8 - 1).collect();
         let scales: Vec<f32> = (0..n).map(|c| 0.5 + 0.1 * (c as f32)).collect();
         IntWeight::from_ternary("bonsai_thresh_hint_w", &codes_nk, &scales, n, k, 4)
-    }
-
-    /// Parse tamper spec passed to a custodian OS child process via `THRESH_TAMPER`.
-    fn parse_networked_tamper(spec: &str) -> Option<NetworkedTamper> {
-        let parts: Vec<&str> = spec.split(':').collect();
-        match parts.as_slice() {
-            ["hint", idx, dq] => Some(NetworkedTamper::CorruptHintShare {
-                index: idx.parse().unwrap(),
-                delta_q: dq.parse().unwrap(),
-            }),
-            ["p61", idx, dp] => Some(NetworkedTamper::PlanePZeroDivisor {
-                index: idx.parse().unwrap(),
-                delta_p: dp.parse().unwrap(),
-            }),
-            ["m61", idx, dm] => Some(NetworkedTamper::PlaneQZeroDivisor {
-                index: idx.parse().unwrap(),
-                delta_m: dm.parse().unwrap(),
-            }),
-            ["beaver", idx, d] => Some(NetworkedTamper::CorruptBeaverTriple {
-                index: idx.parse().unwrap(),
-                delta: d.parse().unwrap(),
-            }),
-            ["trunc", idx, d] => Some(NetworkedTamper::CorruptRnsTruncOpening {
-                index: idx.parse().unwrap(),
-                delta: d.parse().unwrap(),
-            }),
-            ["final", idx, d] => Some(NetworkedTamper::CorruptFinalPlaintextShare {
-                index: idx.parse().unwrap(),
-                delta: d.parse().unwrap(),
-            }),
-            _ => None,
-        }
     }
 
     /// Child OS-process entry point invoked by the real 3-process socket tests below.
