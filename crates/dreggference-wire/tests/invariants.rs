@@ -123,10 +123,10 @@ fn settlement_conserves_each_atomic_unit_including_odd_remainders() {
 fn committees_require_three_distinct_operators() {
     use dreggference_wire::protocol::select_committee;
     assert_eq!(
-        select_committee(&[[1; 32], [2; 32], [1; 32]], 5, &[7; 32], 0),
+        select_committee(&[[1; 32], [2; 32], [1; 32]], &[1; 3], &[7; 32], 0),
         None
     );
-    assert!(select_committee(&[[1; 32], [2; 32], [3; 32]], 5, &[7; 32], 0).is_some());
+    assert!(select_committee(&[[1; 32], [2; 32], [3; 32]], &[1; 3], &[7; 32], 0).is_some());
 }
 
 #[test]
@@ -156,5 +156,19 @@ fn native_attestation_offsets_require_canonical_non_torsion_points() {
         let mut bad_r = sig;
         bad_r[..32].copy_from_slice(&point);
         assert!(!matches([base; 3], [bad_r; 3]));
+    }
+}
+
+#[test]
+fn weighted_selection_uses_the_snapshot_and_excludes_zero_stake() {
+    use dreggference_wire::protocol::select_committee;
+    let keys = [[1; 32], [2; 32], [3; 32], [4; 32]];
+    let weights = [1, 1, 1u128 << 96, 0];
+    // Fixed beacon vectors make this test deterministic.
+    for id in 0..64 {
+        let draw = select_committee(&keys, &weights, &[9; 32], id).unwrap();
+        assert_eq!(draw[0], keys[2]);
+        assert!(!draw.contains(&keys[3]));
+        assert_ne!(draw[1], draw[2]);
     }
 }

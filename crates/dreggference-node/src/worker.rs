@@ -1,37 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Permissionless GPU/CPU pool worker daemon (`WorkerNode`):
-//! - Discovers `Open` `PromptJob` accounts via Highest Random Weight (HRW) rendezvous sharding
-//!   (`rank(job_id, worker_pk)`) with automatic slot-based failover.
-//! - Verifies all 3 custodians' signed partial decryption shares to recover the prompt.
-//! - Executes confidential inference through a pluggable [`InferenceBackend`]
-//!   (`SubprocessBridgeBackend` for real `llama-dark-pouw` / `hfhss` inference,
-//!   `Ptq1MatrixWorker` for real `K = 5120` `PTQ1_0` matmul + `PTJ1` witness emission,
-//!   or `MockEchoWorker` strictly for CI/localnet protocol testing).
-//! - Encrypts the completion directly to `job.user` (binding `settled_root` in the AEAD AAD)
-//!   and publishes a signed [`WorkerResultPacket`] (or posts `PostResponse` directly when the
-//!   worker is also a bonded committee member).
-//! - In `EagerPqVfhe` mode, streams the `Ring71 + OuterLab` proof payload in `<= 960 B` chunks
-//!   via `InitProofBuffer` + `AppendProofChunk`, steps `VerifyRing71Step` under `1.4M CU` /
-//!   `256 KiB` heap until `Verified`, and reclaims 100% of temporary rent via `CloseProofBuffer`.
+//! Public workers execute masked PTQ1 rows or an explicitly enabled diagnostic commitment.
+//! Each worker signs its result packet for the assigned committee.
 
 use std::collections::BTreeMap;
 
 use dreggference_sdk::{
-    build_proof_upload_ixs, compute_budget_ixs, ix_close_proof_buffer, ix_post_response,
-    ix_verify_ring71_step,
+    build_proof_upload_ixs, compute_budget_ixs, ix_close_proof_buffer, ix_verify_ring71_step,
 };
-use dreggference_wire::protocol::{
-    disc, JobMode, JobStatus, PostResponseArgs, ProofKind, PromptJob,
-};
+use dreggference_wire::protocol::{disc, JobMode, JobStatus, PromptJob, ProofKind};
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 
 use crate::admissibility::ModelAdmissibilityGate;
 use crate::chain::{ChainClient, TxReceipt};
-use crate::crypto::{
-    combine_custody_shares, derive_ephem_secret, encrypt_response_for_user, PromptCiphertext,
-};
+
 use crate::custodian::{PeerShareBus, WorkerResultPacket};
 use crate::hrw::should_claim_job;
 use crate::inference::{InferenceBackend, InferenceRequest};
@@ -72,6 +55,7 @@ pub struct WorkerNode<I: InferenceBackend, B: PeerShareBus> {
     pub known_workers: Vec<[u8; 32]>,
     /// Slots a runner-up worker waits before taking over an unclaimed `Open` job.
     pub failover_slots: u64,
+    pub matrix_dir: Option<std::path::PathBuf>,
     /// Work-budget parameter passed to each `VerifyRing71Step` transaction (default `2`).
     pub vfhe_work_budget: u8,
     /// Cached `Ring71 + OuterLab` proof bytes produced during inference for `EagerPqVfhe` jobs.
@@ -94,6 +78,7 @@ impl<I: InferenceBackend, B: PeerShareBus> WorkerNode<I, B> {
             admissibility: ModelAdmissibilityGate::strict(),
             known_workers,
             failover_slots: 12,
+            matrix_dir: None,
             vfhe_work_budget: 2,
             pending_vfhe_proofs: BTreeMap::new(),
         }
@@ -108,9 +93,7 @@ impl<I: InferenceBackend, B: PeerShareBus> WorkerNode<I, B> {
     }
 
     /// Execute one polling tick:
-    /// 1. Watch `Open` jobs assigned to this worker by HRW sharding, decrypt prompt from the
-    ///    3 signed custodian shares, run inference, encrypt completion to user, and hand off
-    ///    (or post directly if bonded in committee).
+    /// 1. Process a masked matrix or a diagnostic commitment and sign the output packet.
     /// 2. Watch `Responded` `EagerPqVfhe` jobs with `vfhe_verified == 0` for which we have a
     ///    proof, stream proof chunks, step the on-chain verifier to `Verified`, and reclaim rent.
     pub fn poll_once<C: ChainClient>(
@@ -126,6 +109,11 @@ impl<I: InferenceBackend, B: PeerShareBus> WorkerNode<I, B> {
             let Some(job) = PromptJob::unpack(&acc.data) else {
                 continue;
             };
+            if job.prompt_len == 0 || job.committee == [[0; 32]; 3] {
+                continue;
+            }
+            let context = crate::custodian::PeerJob::from_job(&self.program_id, &job);
+            self.peer_bus.observe_job(&context);
             let status = JobStatus::from_u8(job.status).unwrap_or(JobStatus::Open);
             let mode = JobMode::from_u8(job.mode).unwrap_or(JobMode::Optimistic);
 
@@ -150,87 +138,80 @@ impl<I: InferenceBackend, B: PeerShareBus> WorkerNode<I, B> {
                         continue;
                     }
 
-                    // Need all 3 verified custodian partial shares before we can decrypt the prompt.
-                    if job.prompt_is_cid != 0 || job.prompt_len == 0 {
+                    if job.committee == [[0; 32]; 3] || job.prompt_len == 0 {
                         continue;
                     }
-                    let env = match PromptCiphertext::from_bytes(
-                        &job.prompt_data[..job.prompt_len as usize],
-                    ) {
-                        Ok(e) => e,
-                        Err(_) => continue,
+                    let lease = self.peer_bus.load_shares(job.job_id)?;
+                    if crate::custodian::assigned_worker(&context, &lease) != Some(my_pk) {
+                        continue;
+                    }
+                    use crate::inference::PublicOperation;
+                    let public_input = match (self.backend.public_operation(), job.prompt_is_cid) {
+                        (PublicOperation::Diagnostic, 0)
+                            if job.prompt_len >= 36 && &job.prompt_data[..4] == b"DFC2" =>
+                        {
+                            bs58::encode(&job.prompt_data[4..36])
+                                .into_string()
+                                .into_bytes()
+                        }
+                        (PublicOperation::MaskedMatrix, 1) if job.prompt_len == 32 => {
+                            let Some(dir) = &self.matrix_dir else {
+                                continue;
+                            };
+                            let path = dir.join(bs58::encode(&job.prompt_data[..32]).into_string());
+                            match std::fs::read(path) {
+                                Ok(data) => data,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                                Err(e) => return Err(e.into()),
+                            }
+                        }
+                        _ => continue,
                     };
-                    let shares = self.peer_bus.load_shares(job.job_id)?;
-                    if shares.len() < 3 {
-                        continue;
-                    }
                     let model = chain.fetch_model(&self.program_id, job.model_id)?;
                     if self.admissibility.check_model(&model).is_err() {
                         report.models_rejected.push((job.job_id, job.model_id));
                         continue;
                     }
-                    let plaintext_prompt = combine_custody_shares(
-                        &job.committee,
-                        job.job_id,
-                        job.model_id,
-                        &env,
-                        &shares,
-                    )?;
                     let out = self.backend.infer(&InferenceRequest {
                         job_id: job.job_id,
                         model_id: job.model_id,
                         mode,
-                        prompt: plaintext_prompt,
+                        prompt: public_input,
                         model_ptq1_root: model.ptq1_merkle_root,
                     })?;
 
-                    let mut salt = Vec::with_capacity(48);
-                    salt.extend_from_slice(&job.job_id.to_le_bytes());
-                    salt.extend_from_slice(&job.model_id.to_le_bytes());
-                    salt.extend_from_slice(&out.settled_root);
-                    let resp_secret = derive_ephem_secret(
-                        b"dreggference/worker-resp-ephem/v1",
-                        &self.keypair,
-                        &salt,
-                    );
-                    let resp_env = encrypt_response_for_user(
-                        &job.user,
-                        job.job_id,
-                        job.model_id,
-                        &out.completion,
-                        resp_secret,
-                    )?;
-                    let resp_bytes = resp_env.to_bytes();
-
+                    let response = if let Some(matrix) = out.matrix {
+                        if matrix.input_root[..] != job.prompt_data[..32] {
+                            continue;
+                        }
+                        let dir = self.matrix_dir.as_ref().ok_or_else(|| {
+                            NodeError::Dispute("missing matrix data directory".into())
+                        })?;
+                        let values: Vec<_> = matrix
+                            .masked_output
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect();
+                        crate::inference::store_matrix_blob(dir, &matrix.output_root, &values)?;
+                        matrix.output_root.to_vec()
+                    } else {
+                        crate::custodian::diagnostic_envelope(
+                            &job,
+                            model.ptq1_merkle_root,
+                            &context,
+                            &my_pk,
+                        )?
+                    };
                     if let Some(proof_bytes) = out.vfhe_proof_bytes {
                         self.pending_vfhe_proofs.insert(job.job_id, proof_bytes);
                     }
-
-                    if job.committee.contains(&my_pk) {
-                        // Self-hosted GPU + bonded custodian can submit PostResponse directly!
-                        let ix = ix_post_response(
-                            &self.program_id,
-                            &self.pubkey(),
-                            &PostResponseArgs {
-                                job_id: job.job_id,
-                                gpu_worker: my_pk,
-                                settled_root: out.settled_root,
-                                response_is_cid: 0,
-                                response_payload: resp_bytes,
-                            },
-                        );
-                        let tx = chain.send_and_confirm(&[ix], &self.keypair, &[&self.keypair])?;
-                        report.responses_posted_directly.push((job.job_id, tx));
-                    } else {
-                        let pkt = WorkerResultPacket::sign(
-                            &self.keypair,
-                            job.job_id,
-                            job.model_id,
-                            out.settled_root,
-                            resp_bytes,
-                        );
-                        self.peer_bus.publish_worker_result(&pkt)?;
-                    }
+                    let pkt = WorkerResultPacket::sign(
+                        &self.keypair,
+                        &context,
+                        out.settled_root,
+                        response,
+                    );
+                    self.peer_bus.publish_worker_result(&pkt)?;
                     report.jobs_executed.push(job.job_id);
                 }
                 JobStatus::Responded if mode == JobMode::EagerPqVfhe && job.vfhe_verified == 0 => {

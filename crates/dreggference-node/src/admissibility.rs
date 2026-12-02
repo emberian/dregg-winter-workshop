@@ -8,7 +8,7 @@
 //! (full rank `>= r - 1`, all 12 off-diagonal `(r/4)x(r/4)` sub-blocks, and `16x16` Kronecker
 //! unfolding rank `>= 12`) and root pinning BEFORE any worker computes or any custodian signs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dreggference_wire::pouw::{
     block_admissible, decode_ptq1_block_mod_p, merkle_verify, ptq1_block_leaf_hash, Prime,
@@ -24,7 +24,12 @@ pub enum AdmissibilityError {
     #[error("model {0} has zero ptq1_merkle_root")]
     ZeroMerkleRoot(u64),
     #[error("model {model_id} has invalid dimensions (k={k}, n={n}, r={r})")]
-    InvalidDimensions { model_id: u64, k: u32, n: u32, r: u32 },
+    InvalidDimensions {
+        model_id: u64,
+        k: u32,
+        n: u32,
+        r: u32,
+    },
     #[error("model {0} is not in the operator's verified-admissible allowlist")]
     UnverifiedModel(u64),
     #[error("model {0} on-chain ptq1_merkle_root does not match verified allowlist root")]
@@ -42,8 +47,8 @@ pub enum AdmissibilityError {
 pub struct ModelAdmissibilityGate {
     /// Require `model_id` and its `ptq1_merkle_root` to be explicitly admitted via
     /// [`Self::verify_and_admit_ptq1_block`] or [`Self::admit_verified_root`] before responding.
-    pub require_verified_allowlist: bool,
     verified_models: BTreeMap<u64, [u8; 32]>,
+    verified_tiles: BTreeMap<(u64, [u8; 32], u32, u32), BTreeSet<usize>>,
 }
 
 impl Default for ModelAdmissibilityGate {
@@ -56,18 +61,8 @@ impl ModelAdmissibilityGate {
     /// Strict default: rejects any model not verified and admitted into `verified_models`.
     pub fn strict() -> Self {
         Self {
-            require_verified_allowlist: true,
             verified_models: BTreeMap::new(),
-        }
-    }
-
-    /// Permissive mode for local demos: still rejects `block_admissible_flag != 1`, zero roots,
-    /// invalid dimensions, and any explicitly rejected inadmissible block, while allowing
-    /// on-chain models with valid structural headers.
-    pub fn flag_and_dims_only() -> Self {
-        Self {
-            require_verified_allowlist: false,
-            verified_models: BTreeMap::new(),
+            verified_tiles: BTreeMap::new(),
         }
     }
 
@@ -79,7 +74,7 @@ impl ModelAdmissibilityGate {
     /// Cryptographically verify a `128 x 128` `PTQ1_0` weight block opening against
     /// `model.ptq1_merkle_root` AND check full `block_admissible` (full rank `>= 127`, all 12
     /// off-diagonal `32 x 32` sub-blocks `>= 24`, and `16 x 16` Kronecker unfolding rank `>= 12`)
-    /// over `GF(251)` before admitting `model` into the verified allowlist.
+    /// over every protocol prime. Admit the root once every tile has passed.
     pub fn verify_and_admit_ptq1_block(
         &mut self,
         model: &ModelRecord,
@@ -101,20 +96,35 @@ impl ModelAdmissibilityGate {
         }
         let leaf = ptq1_block_leaf_hash(bl, bj, &opening.blocks, &opening.q);
         let idx = bl * n_tiles + bj;
-        if !merkle_verify(&model.ptq1_merkle_root, leaf, idx, &opening.path) {
+        if opening.path.len() != (k_tiles * n_tiles).next_power_of_two().trailing_zeros() as usize
+            || !merkle_verify(&model.ptq1_merkle_root, leaf, idx, &opening.path)
+        {
             return Err(AdmissibilityError::InvalidMerkleOpening(model.model_id));
         }
-        let prime = Prime::new(PRIMES18[0]); // GF(251)
-        let mat = decode_ptq1_block_mod_p(&opening.blocks, &opening.q, &prime);
-        if !block_admissible(&mat, TILE, &prime) {
-            return Err(AdmissibilityError::InadmissiblePtq1Block {
-                model_id: model.model_id,
-                bl,
-                bj,
-            });
+        for modulus in PRIMES18 {
+            let prime = Prime::new(modulus);
+            let mat = decode_ptq1_block_mod_p(&opening.blocks, &opening.q, &prime);
+            if !block_admissible(&mat, TILE, &prime) {
+                return Err(AdmissibilityError::InadmissiblePtq1Block {
+                    model_id: model.model_id,
+                    bl,
+                    bj,
+                });
+            }
         }
-        self.verified_models
-            .insert(model.model_id, model.ptq1_merkle_root);
+        let key = (
+            model.model_id,
+            model.ptq1_merkle_root,
+            model.dim_k,
+            model.dim_n,
+        );
+        let verified = self.verified_tiles.entry(key).or_default();
+        verified.insert(idx);
+        if verified.len() == k_tiles * n_tiles {
+            self.verified_tiles.remove(&key);
+            self.verified_models
+                .insert(model.model_id, model.ptq1_merkle_root);
+        }
         Ok(())
     }
 
@@ -145,7 +155,7 @@ impl ModelAdmissibilityGate {
     /// Gate called before executing inference or signing `PostResponse` for `model`.
     pub fn check_model(&self, model: &ModelRecord) -> Result<(), AdmissibilityError> {
         self.check_header(model)?;
-        if self.require_verified_allowlist {
+        {
             let expected = self
                 .verified_models
                 .get(&model.model_id)
@@ -202,7 +212,7 @@ mod tests {
             Err(AdmissibilityError::UnverifiedModel(1))
         );
 
-        // Real PTQ1_0 Merkle + block_admissible check admits the honest model.
+        // One verified tile cannot admit a four-tile model.
         gate.verify_and_admit_ptq1_block(
             &honest_model,
             honest_pf.l as usize,
@@ -210,7 +220,29 @@ mod tests {
             &honest_open,
         )
         .unwrap();
-        gate.check_model(&honest_model).unwrap();
+        assert_eq!(
+            gate.check_model(&honest_model),
+            Err(AdmissibilityError::UnverifiedModel(1))
+        );
+
+        let leaves =
+            [0, 1].map(|j| ptq1_block_leaf_hash(0, j, &honest_open.blocks, &honest_open.q));
+        let mut two = dummy_model(
+            3,
+            dreggference_wire::pouw::node_hash(&leaves[0], &leaves[1]),
+        );
+        two.dim_k = 128;
+        let mut tile = honest_open;
+        tile.path = vec![leaves[1]];
+        gate.verify_and_admit_ptq1_block(&two, 0, 0, &tile).unwrap();
+        gate.verify_and_admit_ptq1_block(&two, 0, 0, &tile).unwrap();
+        assert_eq!(
+            gate.check_model(&two),
+            Err(AdmissibilityError::UnverifiedModel(3))
+        );
+        tile.path = vec![leaves[0]];
+        gate.verify_and_admit_ptq1_block(&two, 0, 1, &tile).unwrap();
+        gate.check_model(&two).unwrap();
 
         // Inadmissible stacked Walsh-Hadamard H_128 block MUST be rejected!
         let bad_root: [u8; 32] = FIXTURE_BAD_H128[..32].try_into().unwrap();

@@ -11,7 +11,7 @@ use curve25519_dalek::constants::X25519_BASEPOINT;
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use dreggference_wire::keccak::TurboShake256;
-use ed25519_dalek::{Signature, Signer as EdSigner, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer as EdSigner, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha512};
 use solana_keypair::Keypair;
 use thiserror::Error;
@@ -203,14 +203,8 @@ pub fn encrypt_prompt_for_committee(
     for (idx, pk) in ordered.iter().enumerate() {
         let peer_mont = ed25519_pk_to_montgomery(pk)?;
         let shared = x25519_ecdh(ephem_secret, &peer_mont)?;
-        let (pad, mac_share) = derive_custodian_mask(
-            idx as u8,
-            pk,
-            model_id,
-            &ephem_pk,
-            &shared,
-            plaintext.len(),
-        );
+        let (pad, mac_share) =
+            derive_custodian_mask(idx as u8, pk, model_id, &ephem_pk, &shared, plaintext.len());
         for (dst, src) in combined_pad.iter_mut().zip(&pad) {
             *dst ^= *src;
         }
@@ -339,8 +333,15 @@ pub fn verify_custody_partial_share(
     {
         return Err(CryptoError::InvalidCommitteeShares);
     }
-    let vk = VerifyingKey::from_bytes(&share.custodian_pk)
-        .map_err(|_| CryptoError::InvalidPublicKey)?;
+    verify_share_signature(share)
+}
+
+pub fn verify_share_signature(share: &CustodyPartialShare) -> Result<(), CryptoError> {
+    if share.committee_idx >= 3 {
+        return Err(CryptoError::InvalidCommitteeShares);
+    }
+    let vk =
+        VerifyingKey::from_bytes(&share.custodian_pk).map_err(|_| CryptoError::InvalidPublicKey)?;
     let sig_arr: [u8; 64] = share
         .signature
         .as_slice()
@@ -356,7 +357,7 @@ pub fn verify_custody_partial_share(
         &share.partial_pad,
         &share.partial_mac_share,
     );
-    vk.verify(&digest, &sig)
+    vk.verify_strict(&digest, &sig)
         .map_err(|_| CryptoError::InvalidCustodySignature)
 }
 
@@ -522,14 +523,7 @@ pub fn encrypt_response_for_user(
         plaintext.len(),
     );
     let ciphertext: Vec<u8> = plaintext.iter().zip(&pad).map(|(p, k)| p ^ k).collect();
-    let tag = compute_response_tag(
-        &mac_key,
-        job_id,
-        model_id,
-        user_pk,
-        &ephem_pk,
-        &ciphertext,
-    );
+    let tag = compute_response_tag(&mac_key, job_id, model_id, user_pk, &ephem_pk, &ciphertext);
     Ok(ResponseCiphertext {
         ephem_pk,
         tag,
@@ -577,9 +571,7 @@ pub fn decrypt_response_as_user(
 /// Deterministically derive a fresh 32-byte secret scalar seed from a domain, keypair, and nonce.
 pub fn derive_ephem_secret(domain: &[u8], kp: &Keypair, salt: &[u8]) -> [u8; 32] {
     let mut h = TurboShake256::new(0x46);
-    h.absorb(domain)
-        .absorb(&kp.to_bytes()[..32])
-        .absorb(salt);
+    h.absorb(domain).absorb(&kp.to_bytes()[..32]).absorb(salt);
     h.digest32()
 }
 
@@ -609,7 +601,14 @@ mod tests {
         let s1 = compute_custody_partial_share(&c1, &shuffled, 11, 7, &parsed).unwrap();
         let s2 = compute_custody_partial_share(&c2, &shuffled, 11, 7, &parsed).unwrap();
 
-        let recovered = combine_custody_shares(&shuffled, 11, 7, &parsed, &[s2.clone(), s0.clone(), s1.clone()]).unwrap();
+        let recovered = combine_custody_shares(
+            &shuffled,
+            11,
+            7,
+            &parsed,
+            &[s2.clone(), s0.clone(), s1.clone()],
+        )
+        .unwrap();
         assert_eq!(recovered, prompt);
 
         // 2-of-3 shares MUST be rejected
@@ -629,8 +628,7 @@ mod tests {
         // Response encryption & decryption
         let user_pk: [u8; 32] = user.to_bytes()[32..64].try_into().unwrap();
         let completion = b"Encrypted confidential completion: risk is within bounds.";
-        let resp_env =
-            encrypt_response_for_user(&user_pk, 11, 7, completion, [0x77; 32]).unwrap();
+        let resp_env = encrypt_response_for_user(&user_pk, 11, 7, completion, [0x77; 32]).unwrap();
         let resp_wire = resp_env.to_bytes();
         let resp_parsed = ResponseCiphertext::from_bytes(&resp_wire).unwrap();
 

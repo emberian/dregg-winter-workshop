@@ -11,8 +11,8 @@ pub use crate::outer_lab::outer_lab_statement_digest;
 
 /// Default `$DREGG` Token-2022 mint: `XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`.
 pub const DREGG_MINT: [u8; 32] = [
-    7, 224, 198, 86, 99, 248, 162, 101, 28, 210, 73, 223, 73, 52, 44, 141, 213, 255, 157, 148,
-    111, 27, 33, 47, 61, 196, 132, 152, 10, 247, 152, 15,
+    7, 224, 198, 86, 99, 248, 162, 101, 28, 210, 73, 223, 73, 52, 44, 141, 213, 255, 157, 148, 111,
+    27, 33, 47, 61, 196, 132, 152, 10, 247, 152, 15,
 ];
 
 /// Token-2022 Program ID: `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`.
@@ -68,11 +68,11 @@ pub mod seeds {
 
 /// Account discriminators (8-byte magic headers).
 pub mod disc {
-    pub const CONFIG: [u8; 8] = *b"DRGCONF1";
-    pub const REGISTRY: [u8; 8] = *b"DRGREG01";
+    pub const CONFIG: [u8; 8] = *b"DRGCONF2";
+    pub const REGISTRY: [u8; 8] = *b"DRGREG02";
     pub const MODEL: [u8; 8] = *b"DRGMODL1";
-    pub const OPERATOR: [u8; 8] = *b"DRGOPBD1";
-    pub const JOB: [u8; 8] = *b"DRGJOB01";
+    pub const OPERATOR: [u8; 8] = *b"DRGOPBD2";
+    pub const JOB: [u8; 8] = *b"DRGJOB02";
     pub const PROOF_BUF: [u8; 8] = *b"DRGPBUF1";
     pub const VERIFY_STATE: [u8; 8] = *b"DRGVST01";
 }
@@ -138,6 +138,7 @@ pub enum JobStatus {
     Settled = 2,
     Challenged = 3,
     Slashed = 4,
+    Cancelled = 5,
 }
 
 impl JobStatus {
@@ -148,6 +149,7 @@ impl JobStatus {
             2 => Some(Self::Settled),
             3 => Some(Self::Challenged),
             4 => Some(Self::Slashed),
+            5 => Some(Self::Cancelled),
             _ => None,
         }
     }
@@ -180,7 +182,8 @@ pub const fn compute_reputation_weight(bond: u64, max_bond_cap: u64, epochs_clea
     } else {
         max_bond_cap
     };
-    let factor = epochs_clean.saturating_add(1).isqrt();
+    let clean = if epochs_clean > 15 { 15 } else { epochs_clean };
+    let factor = (clean + 1).isqrt();
     (capped as u128) * (factor as u128)
 }
 
@@ -228,53 +231,51 @@ pub fn compute_settlement_split(
     })
 }
 
-/// Deterministic 3-distinct-operator committee selection from `operators` using
-/// `TurboSHAKE256("dreggference/committee/v1" || slot || slot_entropy || job_id)`.
+/// Sample without replacement from the stake snapshot committed at submission.
 pub fn select_committee(
     operators: &[[u8; 32]],
-    slot: u64,
-    slot_entropy: &[u8; 32],
+    weights: &[u128],
+    beacon: &[u8; 32],
     job_id: u64,
 ) -> Option<[[u8; 32]; 3]> {
-    let n = operators.len();
-    if n < 3 {
-        return None;
-    }
-    let first = &operators[0];
-    let second = operators.iter().find(|pk| *pk != first)?;
-    if !operators.iter().any(|pk| pk != first && pk != second) {
+    if operators.len() != weights.len() {
         return None;
     }
     let mut h = TurboShake256::new(0x31);
-    h.absorb(b"dreggference/committee/v1")
-        .absorb_u64(slot)
-        .absorb(slot_entropy)
+    h.absorb(b"dreggference/committee/v2")
+        .absorb(beacon)
         .absorb_u64(job_id);
-    let mut st = h.reader();
-    let mut chosen = [usize::MAX; 3];
-    let mut count = 0usize;
-    while count < 3 {
-        let mut raw = [0u8; 8];
-        for b in &mut raw {
-            *b = st.next_byte();
+    let mut rng = h.reader();
+    let mut chosen = [[0; 32]; 3];
+    for i in 0..3 {
+        let eligible = || {
+            operators
+                .iter()
+                .zip(weights)
+                .filter(|(pk, w)| **w > 0 && **pk != [0; 32] && !chosen[..i].contains(pk))
+        };
+        let total = eligible().try_fold(0u128, |sum, (_, w)| sum.checked_add(*w))?;
+        if total == 0 {
+            return None;
         }
-        let idx = (u64::from_le_bytes(raw) as usize) % n;
-        if chosen[..count].contains(&idx) {
-            continue;
-        }
-        // Also guard against duplicate pubkeys in registry.
-        let pk = operators[idx];
-        if chosen[..count].iter().any(|&c| operators[c] == pk) {
-            continue;
-        }
-        chosen[count] = idx;
-        count += 1;
+        let threshold = total.wrapping_neg() % total;
+        let mut ticket = loop {
+            let draw = u128::from_le_bytes(core::array::from_fn(|_| rng.next_byte()));
+            if draw >= threshold {
+                break draw % total;
+            }
+        };
+        let selected = eligible().find_map(|(pk, w)| {
+            if ticket < *w {
+                Some(*pk)
+            } else {
+                ticket -= *w;
+                None
+            }
+        })?;
+        chosen[i] = selected;
     }
-    Some([
-        operators[chosen[0]],
-        operators[chosen[1]],
-        operators[chosen[2]],
-    ])
+    Some(chosen)
 }
 
 /// Canonical 32-byte digest over a `ProofBuffer` payload, binding `(job_id, proof_kind, payload)`
@@ -371,7 +372,9 @@ pub fn verify_ed25519_batch3_ix_data(
             return false;
         }
         if !crate::ed25519_strict::strict_point(&expected_custodians[i])
-            || !crate::ed25519_strict::strict_point(expected_signatures[i][..32].try_into().unwrap())
+            || !crate::ed25519_strict::strict_point(
+                expected_signatures[i][..32].try_into().unwrap(),
+            )
         {
             return false;
         }
@@ -379,57 +382,39 @@ pub fn verify_ed25519_batch3_ix_data(
     true
 }
 
-/// Rolling on-chain entropy mixer folding `Clock` fields, actor pubkey, domain tag, and state bytes
-/// into `ProtocolConfig::entropy_pool` across `init_config`, `bond_operator`, `request_unbond`,
-/// `submit_prompt`, and `post_response`.
-pub fn mix_entropy_pool(
-    prev_pool: &[u8; 32],
-    tag: &[u8],
-    slot: u64,
-    epoch: u64,
-    unix_timestamp: i64,
-    actor: &[u8; 32],
-    extra: &[u8],
-) -> [u8; 32] {
-    let mut h = TurboShake256::new(0x34);
-    h.absorb(b"dreggference/entropy-pool/v1")
-        .absorb(prev_pool)
-        .absorb_u64(tag.len() as u64)
-        .absorb(tag)
-        .absorb_u64(slot)
-        .absorb_u64(epoch)
-        .absorb_u64(unix_timestamp as u64)
-        .absorb(actor)
-        .absorb_u64(extra.len() as u64)
-        .absorb(extra);
-    h.digest32()
-}
+pub const COLUMN_BOND_LAMPORTS: u64 = 10_000_000;
+pub const COLUMN_REVIEW_SLOTS: u64 = 1500;
+pub const JOB_EXPIRY_SLOTS: u64 = 1500;
+pub const COMMITTEE_DELAY_SLOTS: u64 = 2;
+pub const LOADER_ID: [u8; 32] = [
+    2, 168, 246, 145, 78, 136, 161, 176, 226, 16, 21, 62, 247, 99, 174, 43, 0, 194, 185, 61, 22,
+    193, 36, 210, 192, 83, 122, 16, 4, 128, 0, 0,
+];
+pub const SLOT_HASHES_ID: [u8; 32] = [
+    6, 167, 213, 23, 25, 47, 10, 175, 198, 242, 101, 227, 251, 119, 204, 122, 218, 130, 197, 41,
+    208, 190, 59, 19, 110, 45, 0, 85, 32, 0, 0, 0,
+];
 
-/// Derive unpredictable committee-selection entropy from `ProtocolConfig::entropy_pool`, `Clock`,
-/// `ModelRecord::ptq1_merkle_root`, `user_pk`, `job_id`, and caller `user_entropy`.
-#[allow(clippy::too_many_arguments)]
-pub fn derive_committee_entropy(
-    entropy_pool: &[u8; 32],
-    authority: &[u8; 32],
-    model_root: &[u8; 32],
-    user_pk: &[u8; 32],
-    job_id: u64,
-    slot: u64,
-    epoch: u64,
-    unix_timestamp: i64,
-    user_entropy: &[u8; 32],
-) -> [u8; 32] {
+/// One attestation domain per deployed program. Lengths and encoding flags bind inline/CID semantics.
+pub fn response_digest(program: &[u8; 32], job: &PromptJob, args: &PostResponseArgs) -> [u8; 32] {
+    let payload_hash = |bytes: &[u8]| {
+        let mut h = TurboShake256::new(0x35);
+        h.absorb(bytes);
+        h.digest32()
+    };
     let mut h = TurboShake256::new(0x35);
-    h.absorb(b"dreggference/committee-seed/v1")
-        .absorb(entropy_pool)
-        .absorb(authority)
-        .absorb(model_root)
-        .absorb(user_pk)
-        .absorb_u64(job_id)
-        .absorb_u64(slot)
-        .absorb_u64(epoch)
-        .absorb_u64(unix_timestamp as u64)
-        .absorb(user_entropy);
+    h.absorb(b"dreggference/response/v2")
+        .absorb(program)
+        .absorb_u64(job.job_id)
+        .absorb_u64(job.model_id)
+        .absorb(&job.user)
+        .absorb(&[job.prompt_is_cid, args.response_is_cid])
+        .absorb(&payload_hash(&job.prompt_data[..job.prompt_len as usize]))
+        .absorb(&payload_hash(&args.response_payload))
+        .absorb(&args.settled_root)
+        .absorb_u64(args.realm)
+        .absorb_u64(args.target_episode)
+        .absorb(&args.gpu_worker);
     h.digest32()
 }
 
@@ -442,7 +427,7 @@ pub struct ProtocolConfig {
     pub authority: [u8; 32],
     pub dregg_mint: [u8; 32],
     pub builder_treasury: [u8; 32],
-    pub entropy_pool: [u8; 32],
+    pub col_dispute_program_id: [u8; 32],
     pub gpu_bps: u16,
     pub custodian_bps: u16,
     pub treasury_bps: u16,
@@ -470,7 +455,7 @@ impl ProtocolConfig {
         write_bytes(dst, &mut o, &self.authority);
         write_bytes(dst, &mut o, &self.dregg_mint);
         write_bytes(dst, &mut o, &self.builder_treasury);
-        write_bytes(dst, &mut o, &self.entropy_pool);
+        write_bytes(dst, &mut o, &self.col_dispute_program_id);
         write_u16(dst, &mut o, self.gpu_bps);
         write_u16(dst, &mut o, self.custodian_bps);
         write_u16(dst, &mut o, self.treasury_bps);
@@ -496,7 +481,7 @@ impl ProtocolConfig {
             authority: read_32(src, &mut o),
             dregg_mint: read_32(src, &mut o),
             builder_treasury: read_32(src, &mut o),
-            entropy_pool: read_32(src, &mut o),
+            col_dispute_program_id: read_32(src, &mut o),
             gpu_bps: read_u16(src, &mut o),
             custodian_bps: read_u16(src, &mut o),
             treasury_bps: read_u16(src, &mut o),
@@ -518,49 +503,70 @@ impl ProtocolConfig {
 pub struct OperatorRegistry {
     pub count: u32,
     pub bump: u8,
-    pub operators: [[u8; 32]; MAX_ACTIVE_OPERATORS],
+    pub operators: alloc::vec::Vec<[u8; 32]>,
+    pub weights: alloc::vec::Vec<u128>,
 }
 
 impl OperatorRegistry {
-    pub const LEN: usize = 8 + 4 + 1 + 32 * MAX_ACTIVE_OPERATORS;
+    pub const LEN: usize = 8 + 4 + 1 + 48 * MAX_ACTIVE_OPERATORS;
 
     pub fn empty(bump: u8) -> Self {
         Self {
             count: 0,
             bump,
-            operators: [[0u8; 32]; MAX_ACTIVE_OPERATORS],
+            operators: alloc::vec![[0u8;32];MAX_ACTIVE_OPERATORS],
+            weights: alloc::vec![0; MAX_ACTIVE_OPERATORS],
         }
     }
 
     pub fn active_slice(&self) -> &[[u8; 32]] {
-        let n = (self.count as usize).min(MAX_ACTIVE_OPERATORS);
+        let n = (self.count as usize)
+            .min(self.operators.len())
+            .min(MAX_ACTIVE_OPERATORS);
         &self.operators[..n]
     }
 
-    pub fn insert(&mut self, pk: [u8; 32]) -> Result<(), DreggError> {
+    pub fn insert(&mut self, pk: [u8; 32], weight: u128) -> Result<(), DreggError> {
         let n = self.count as usize;
-        if self.operators[..n].contains(&pk) {
+        if n > MAX_ACTIVE_OPERATORS
+            || self.operators.len() != MAX_ACTIVE_OPERATORS
+            || self.weights.len() != MAX_ACTIVE_OPERATORS
+        {
+            return Err(DreggError::InvalidAccountData);
+        }
+        if let Some(i) = self.operators[..n].iter().position(|p| *p == pk) {
+            self.weights[i] = weight;
             return Ok(());
         }
         if n >= MAX_ACTIVE_OPERATORS {
             return Err(DreggError::RegistryFull);
         }
         self.operators[n] = pk;
+        self.weights[n] = weight;
         self.count += 1;
         Ok(())
     }
 
     pub fn remove(&mut self, pk: &[u8; 32]) {
         let n = self.count as usize;
+        if n > self.operators.len() || n > self.weights.len() {
+            return;
+        }
         if let Some(pos) = self.operators[..n].iter().position(|x| x == pk) {
             self.operators[pos] = self.operators[n - 1];
+            self.weights[pos] = self.weights[n - 1];
+            self.weights[n - 1] = 0;
             self.operators[n - 1] = [0u8; 32];
             self.count -= 1;
         }
     }
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
-        if dst.len() < Self::LEN {
+        if dst.len() < Self::LEN
+            || self.operators.len() != MAX_ACTIVE_OPERATORS
+            || self.weights.len() != MAX_ACTIVE_OPERATORS
+            || self.count as usize > MAX_ACTIVE_OPERATORS
+        {
             return None;
         }
         let mut o = 0;
@@ -570,6 +576,9 @@ impl OperatorRegistry {
         o += 1;
         for op in &self.operators {
             write_bytes(dst, &mut o, op);
+        }
+        for &w in &self.weights {
+            write_u128(dst, &mut o, w);
         }
         Some(())
     }
@@ -589,10 +598,14 @@ impl OperatorRegistry {
         let mut reg = Box::new(Self {
             count,
             bump,
-            operators: [[0u8; 32]; MAX_ACTIVE_OPERATORS],
+            operators: alloc::vec![[0u8;32];MAX_ACTIVE_OPERATORS],
+            weights: alloc::vec![0; MAX_ACTIVE_OPERATORS],
         });
         for op in &mut reg.operators {
             *op = read_32(src, &mut o);
+        }
+        for w in &mut reg.weights {
+            *w = read_u128(src, &mut o);
         }
         Some(reg)
     }
@@ -602,7 +615,8 @@ impl OperatorRegistry {
         Box::new(Self {
             count: 0,
             bump,
-            operators: [[0u8; 32]; MAX_ACTIVE_OPERATORS],
+            operators: alloc::vec![[0u8;32];MAX_ACTIVE_OPERATORS],
+            weights: alloc::vec![0; MAX_ACTIVE_OPERATORS],
         })
     }
 
@@ -694,6 +708,8 @@ pub struct OperatorBond {
     pub epochs_clean: u64,
     pub reputation_weight: u128,
     pub slashed_count: u32,
+    pub active_challenges: u32,
+    pub last_clean_epoch: u64,
     pub auto_compound: u8,
     pub active: u8,
     pub bump: u8,
@@ -701,7 +717,7 @@ pub struct OperatorBond {
 }
 
 impl OperatorBond {
-    pub const LEN: usize = 8 + 32 * 2 + 8 * 5 + 16 + 4 + 4;
+    pub const LEN: usize = 8 + 32 * 2 + 8 * 5 + 16 + 4 + 4 + 4 + 8;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -718,10 +734,12 @@ impl OperatorBond {
         write_u64(dst, &mut o, self.epochs_clean);
         write_u128(dst, &mut o, self.reputation_weight);
         write_u32(dst, &mut o, self.slashed_count);
+        write_u32(dst, &mut o, self.active_challenges);
         dst[o] = self.auto_compound;
         dst[o + 1] = self.active;
         dst[o + 2] = self.bump;
         dst[o + 3] = self.vault_bump;
+        dst[o + 4..o + 12].copy_from_slice(&self.last_clean_epoch.to_le_bytes());
         Some(())
     }
 
@@ -740,10 +758,12 @@ impl OperatorBond {
             epochs_clean: read_u64(src, &mut o),
             reputation_weight: read_u128(src, &mut o),
             slashed_count: read_u32(src, &mut o),
+            active_challenges: read_u32(src, &mut o),
             auto_compound: src[o],
             active: src[o + 1],
             bump: src[o + 2],
             vault_bump: src[o + 3],
+            last_clean_epoch: u64::from_le_bytes(src[o + 4..o + 12].try_into().ok()?),
         })
     }
 }
@@ -766,7 +786,7 @@ pub struct PromptJob {
     pub settled_root: [u8; 32],
     pub vfhe_verified: u8,
     pub erasure_challenger: [u8; 32],
-    pub erasure_target_operator: [u8; 32],
+    pub liveness_commitments: [[u8; 32]; 3],
     pub erasure_challenge_slot: u64,
     pub erasure_realm: u64,
     pub erasure_target_episode: u64,
@@ -779,6 +799,9 @@ pub struct PromptJob {
     pub response_data: [u8; MAX_INLINE_PAYLOAD],
     pub bump: u8,
     pub escrow_bump: u8,
+    pub column_case: [u8; 32],
+    pub column_opener: [u8; 32],
+    pub column_deadline: u64,
 }
 
 impl PromptJob {
@@ -796,10 +819,12 @@ impl PromptJob {
         + 32
         + 1
         + 32 * 2
+        + 64
         + 8 * 3
         + 1
         + (1 + 2 + MAX_INLINE_PAYLOAD) * 2
-        + 2;
+        + 2
+        + 72;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -828,7 +853,9 @@ impl PromptJob {
         dst[o] = self.vfhe_verified;
         o += 1;
         write_bytes(dst, &mut o, &self.erasure_challenger);
-        write_bytes(dst, &mut o, &self.erasure_target_operator);
+        for c in &self.liveness_commitments {
+            write_bytes(dst, &mut o, c);
+        }
         write_u64(dst, &mut o, self.erasure_challenge_slot);
         write_u64(dst, &mut o, self.erasure_realm);
         write_u64(dst, &mut o, self.erasure_target_episode);
@@ -844,6 +871,10 @@ impl PromptJob {
         write_bytes(dst, &mut o, &self.response_data);
         dst[o] = self.bump;
         dst[o + 1] = self.escrow_bump;
+        o += 2;
+        write_bytes(dst, &mut o, &self.column_case);
+        write_bytes(dst, &mut o, &self.column_opener);
+        write_u64(dst, &mut o, self.column_deadline);
         Some(())
     }
 
@@ -866,7 +897,7 @@ impl PromptJob {
             settled_root: [0; 32],
             vfhe_verified: 0,
             erasure_challenger: [0; 32],
-            erasure_target_operator: [0; 32],
+            liveness_commitments: [[0; 32]; 3],
             erasure_challenge_slot: 0,
             erasure_realm: 0,
             erasure_target_episode: 0,
@@ -879,6 +910,9 @@ impl PromptJob {
             response_data: [0; MAX_INLINE_PAYLOAD],
             bump: 0,
             escrow_bump: 0,
+            column_case: [0; 32],
+            column_opener: [0; 32],
+            column_deadline: 0,
         })
     }
 
@@ -912,7 +946,7 @@ impl PromptJob {
         job.vfhe_verified = src[o];
         o += 1;
         job.erasure_challenger = read_32(src, &mut o);
-        job.erasure_target_operator = read_32(src, &mut o);
+        job.liveness_commitments = core::array::from_fn(|_| read_32(src, &mut o));
         job.erasure_challenge_slot = read_u64(src, &mut o);
         job.erasure_realm = read_u64(src, &mut o);
         job.erasure_target_episode = read_u64(src, &mut o);
@@ -932,6 +966,10 @@ impl PromptJob {
         o += MAX_INLINE_PAYLOAD;
         job.bump = src[o];
         job.escrow_bump = src[o + 1];
+        o += 2;
+        job.column_case = read_32(src, &mut o);
+        job.column_opener = read_32(src, &mut o);
+        job.column_deadline = read_u64(src, &mut o);
         Some(job)
     }
 
@@ -1075,10 +1113,19 @@ pub mod ix {
     pub const SLASH_ERASURE_TIMEOUT: u8 = 15;
     pub const DISPUTE_WINNING_TILE: u8 = 16;
     pub const REFUND_SLASHED_JOB: u8 = 17;
+    pub const CANCEL_EXPIRED_JOB: u8 = 18;
+    pub const ASSIGN_COMMITTEE: u8 = 19;
+    pub const POST_LIVENESS: u8 = 20;
+    pub const SLASH_FROM_COL_DISPUTE: u8 = 21;
+    pub const ATTACH_PROMPT: u8 = 22;
+    pub const OPEN_COLUMN_CASE: u8 = 23;
+    pub const RELEASE_COLUMN_CASE: u8 = 24;
+    pub const CLOSE_JOB: u8 = 25;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitConfigArgs {
+    pub col_dispute_program_id: [u8; 32],
     pub dregg_mint: [u8; 32],
     pub builder_treasury: [u8; 32],
     pub gpu_bps: u16,
@@ -1097,6 +1144,7 @@ impl InitConfigArgs {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + 64 + 8 + 40 + 1);
         out.push(ix::INIT_CONFIG);
+        out.extend_from_slice(&self.col_dispute_program_id);
         out.extend_from_slice(&self.dregg_mint);
         out.extend_from_slice(&self.builder_treasury);
         out.extend_from_slice(&self.gpu_bps.to_le_bytes());
@@ -1113,11 +1161,12 @@ impl InitConfigArgs {
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() != 64 + 8 + 40 + 1 {
+        if body.len() != 96 + 8 + 40 + 1 {
             return None;
         }
         let mut o = 0;
         Some(Self {
+            col_dispute_program_id: read_32(body, &mut o),
             dregg_mint: read_32(body, &mut o),
             builder_treasury: read_32(body, &mut o),
             gpu_bps: read_u16(body, &mut o),
@@ -1226,27 +1275,25 @@ pub struct SubmitPromptArgs {
     pub escrow_amount: u64,
     pub payment_decimals: u8,
     pub prompt_is_cid: u8,
-    pub slot_entropy: [u8; 32],
     pub prompt_payload: Vec<u8>,
 }
 
 impl SubmitPromptArgs {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + 8 + 1 + 8 + 1 + 1 + 32 + 2 + self.prompt_payload.len());
+        let mut out = Vec::with_capacity(1 + 8 + 1 + 8 + 1 + 1 + 2 + self.prompt_payload.len());
         out.push(ix::SUBMIT_PROMPT);
         out.extend_from_slice(&self.model_id.to_le_bytes());
         out.push(self.mode);
         out.extend_from_slice(&self.escrow_amount.to_le_bytes());
         out.push(self.payment_decimals);
         out.push(self.prompt_is_cid);
-        out.extend_from_slice(&self.slot_entropy);
         out.extend_from_slice(&(self.prompt_payload.len() as u16).to_le_bytes());
         out.extend_from_slice(&self.prompt_payload);
         out
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() < 8 + 1 + 8 + 1 + 1 + 32 + 2 {
+        if body.len() < 8 + 1 + 8 + 1 + 1 + 2 {
             return None;
         }
         let mut o = 0;
@@ -1258,12 +1305,11 @@ impl SubmitPromptArgs {
         o += 1;
         let prompt_is_cid = body[o];
         o += 1;
-        let slot_entropy = read_32(body, &mut o);
         let len = read_u16(body, &mut o) as usize;
         if body.len() != o + len || len > MAX_INLINE_PAYLOAD {
             return None;
         }
-        if prompt_is_cid != 0 && len != 32 {
+        if prompt_is_cid > 1 || (prompt_is_cid == 1 && len != 0 && len != 32) {
             return None;
         }
         Some(Self {
@@ -1272,7 +1318,6 @@ impl SubmitPromptArgs {
             escrow_amount,
             payment_decimals,
             prompt_is_cid,
-            slot_entropy,
             prompt_payload: body[o..o + len].to_vec(),
         })
     }
@@ -1280,6 +1325,8 @@ impl SubmitPromptArgs {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostResponseArgs {
+    pub realm: u64,
+    pub target_episode: u64,
     pub job_id: u64,
     pub gpu_worker: [u8; 32],
     pub settled_root: [u8; 32],
@@ -1291,6 +1338,8 @@ impl PostResponseArgs {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + 8 + 64 + 1 + 2 + self.response_payload.len());
         out.push(ix::POST_RESPONSE);
+        out.extend_from_slice(&self.realm.to_le_bytes());
+        out.extend_from_slice(&self.target_episode.to_le_bytes());
         out.extend_from_slice(&self.job_id.to_le_bytes());
         out.extend_from_slice(&self.gpu_worker);
         out.extend_from_slice(&self.settled_root);
@@ -1301,10 +1350,12 @@ impl PostResponseArgs {
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() < 8 + 64 + 1 + 2 {
+        if body.len() < 24 + 64 + 1 + 2 {
             return None;
         }
         let mut o = 0;
+        let realm = read_u64(body, &mut o);
+        let target_episode = read_u64(body, &mut o);
         let job_id = read_u64(body, &mut o);
         let gpu_worker = read_32(body, &mut o);
         let settled_root = read_32(body, &mut o);
@@ -1318,6 +1369,8 @@ impl PostResponseArgs {
             return None;
         }
         Some(Self {
+            realm,
+            target_episode,
             job_id,
             gpu_worker,
             settled_root,

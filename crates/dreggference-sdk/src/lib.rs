@@ -88,6 +88,14 @@ pub fn compute_budget_ixs(cu_limit: u32, heap_bytes: u32) -> [Instruction; 2] {
     ]
 }
 
+pub fn program_data_address(program_id: &Address) -> Address {
+    Address::find_program_address(
+        &[program_id.as_ref()],
+        &Address::new_from_array(dreggference_wire::protocol::LOADER_ID),
+    )
+    .0
+}
+
 pub fn ix_init_config(
     program_id: &Address,
     authority: &Address,
@@ -102,6 +110,8 @@ pub fn ix_init_config(
             AccountMeta::new(cfg, false),
             AccountMeta::new(reg, false),
             AccountMeta::new_readonly(system_program::ID, false),
+            AccountMeta::new_readonly(program_data_address(program_id), false),
+            AccountMeta::new_readonly(Address::new_from_array(args.col_dispute_program_id), false),
         ],
         data: args.encode(),
     }
@@ -219,6 +229,7 @@ pub fn ix_advance_operator_epoch(
             AccountMeta::new_readonly(*authority, true),
             AccountMeta::new_readonly(cfg, false),
             AccountMeta::new(bond, false),
+            AccountMeta::new(registry_pda(program_id).0, false),
         ],
         data,
     }
@@ -281,24 +292,91 @@ pub fn ix_submit_prompt_token(
     }
 }
 
-pub fn ix_post_response(
-    program_id: &Address,
-    committee_member: &Address,
-    args: &PostResponseArgs,
-) -> Instruction {
-    let (cfg, _) = config_pda(program_id);
-    let (job, _) = job_pda(program_id, args.job_id);
-    let (bond, _) = operator_bond_pda(program_id, committee_member);
+pub fn ix_assign_committee(program_id: &Address, job_id: u64) -> Instruction {
     Instruction {
         program_id: *program_id,
         accounts: vec![
-            AccountMeta::new_readonly(*committee_member, true),
-            AccountMeta::new(cfg, false),
-            AccountMeta::new(job, false),
-            AccountMeta::new(bond, false),
+            AccountMeta::new(job_pda(program_id, job_id).0, false),
+            AccountMeta::new_readonly(
+                Address::new_from_array(dreggference_wire::protocol::SLOT_HASHES_ID),
+                false,
+            ),
         ],
+        data: vec![ix::ASSIGN_COMMITTEE],
+    }
+}
+
+pub fn ix_attach_prompt(
+    program_id: &Address,
+    user: &Address,
+    job_id: u64,
+    encrypted: &[u8],
+) -> Instruction {
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*user, true),
+            AccountMeta::new(job_pda(program_id, job_id).0, false),
+        ],
+        data: [&[ix::ATTACH_PROMPT], encrypted].concat(),
+    }
+}
+
+fn committee_bonds(program: &Address, committee: &[[u8; 32]; 3]) -> [AccountMeta; 3] {
+    committee.map(|pk| {
+        AccountMeta::new(
+            operator_bond_pda(program, &Address::new_from_array(pk)).0,
+            false,
+        )
+    })
+}
+
+pub fn ix_post_response(
+    program_id: &Address,
+    member: &Address,
+    args: &PostResponseArgs,
+    committee: &[[u8; 32]; 3],
+) -> Instruction {
+    let mut accounts = vec![
+        AccountMeta::new_readonly(*member, true),
+        AccountMeta::new_readonly(config_pda(program_id).0, false),
+        AccountMeta::new(job_pda(program_id, args.job_id).0, false),
+    ];
+    accounts.extend(committee_bonds(program_id, committee));
+    accounts.push(AccountMeta::new_readonly(
+        instructions_sysvar_address(),
+        false,
+    ));
+    Instruction {
+        program_id: *program_id,
+        accounts,
         data: args.encode(),
     }
+}
+
+pub fn ix_response_attestation(
+    program: &Address,
+    job: &dreggference_wire::protocol::PromptJob,
+    args: &PostResponseArgs,
+    signatures: &[[u8; 64]; 3],
+) -> Instruction {
+    let digest = dreggference_wire::protocol::response_digest(program.as_array(), job, args);
+    Instruction {
+        program_id: ed25519_program_address(),
+        accounts: Vec::new(),
+        data: build_ed25519_batch3_ix_data(&job.committee, &digest, signatures),
+    }
+}
+
+pub fn ix_cancel_expired_job(
+    program: &Address,
+    user: &Address,
+    job: u64,
+    token: Option<(&Address, &Address, &Address)>,
+) -> Instruction {
+    let mut instruction = ix_refund_slashed_job(program, user, job, token);
+    instruction.data[0] = ix::CANCEL_EXPIRED_JOB;
+    instruction
 }
 
 /// Recover the prompt user's escrow after a terminal slash. For token jobs pass
@@ -364,6 +442,7 @@ pub fn ix_settle_job_sol(
             AccountMeta::new(b0, false),
             AccountMeta::new(b1, false),
             AccountMeta::new(b2, false),
+            AccountMeta::new(registry_pda(program_id).0, false),
         ],
         data,
     }
@@ -410,6 +489,7 @@ pub fn ix_settle_job_token(
             AccountMeta::new(escrow, false),
             AccountMeta::new_readonly(*payment_mint, false),
             AccountMeta::new_readonly(*token_program, false),
+            AccountMeta::new(registry_pda(program_id).0, false),
         ],
         data,
     }
@@ -485,11 +565,7 @@ pub fn build_proof_upload_ixs(
     let mut off = 0usize;
     for chunk in payload.chunks(MAX_PROOF_CHUNK) {
         ixs.push(ix_append_proof_chunk(
-            program_id,
-            uploader,
-            job_id,
-            off as u32,
-            chunk,
+            program_id, uploader, job_id, off as u32, chunk,
         ));
         off += chunk.len();
     }
@@ -547,29 +623,49 @@ pub fn ix_close_proof_buffer(
 
 pub fn ix_challenge_erasure(
     program_id: &Address,
-    challenger: &Address,
+    user: &Address,
     job_id: u64,
-    target_operator: &Address,
-    realm: u64,
-    target_episode: u64,
+    committee: &[[u8; 32]; 3],
 ) -> Instruction {
-    let (cfg, _) = config_pda(program_id);
-    let (job, _) = job_pda(program_id, job_id);
-    let mut data = Vec::with_capacity(57);
-    data.push(ix::CHALLENGE_ERASURE);
-    data.extend_from_slice(&job_id.to_le_bytes());
-    data.extend_from_slice(target_operator.as_ref());
-    data.extend_from_slice(&realm.to_le_bytes());
-    data.extend_from_slice(&target_episode.to_le_bytes());
+    let mut accounts = vec![
+        AccountMeta::new_readonly(*user, true),
+        AccountMeta::new_readonly(config_pda(program_id).0, false),
+        AccountMeta::new(job_pda(program_id, job_id).0, false),
+    ];
+    accounts.extend(committee_bonds(program_id, committee));
     Instruction {
         program_id: *program_id,
-        accounts: vec![
-            AccountMeta::new_readonly(*challenger, true),
-            AccountMeta::new_readonly(cfg, false),
-            AccountMeta::new(job, false),
-        ],
-        data,
+        accounts,
+        data: [&[ix::CHALLENGE_ERASURE][..], &job_id.to_le_bytes()].concat(),
     }
+}
+
+pub fn build_post_liveness(
+    program: &Address,
+    member: &Address,
+    job_id: u64,
+    receipt: &ErasureReceipt,
+    member_index: usize,
+) -> Vec<Instruction> {
+    let mut data = vec![ix::POST_LIVENESS];
+    data.extend(receipt.to_core_bytes());
+    for head in &receipt.prev_commits {
+        data.extend_from_slice(head);
+    }
+    data.extend_from_slice(&receipt.signatures[member_index]);
+    vec![
+        solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(450_000),
+        Instruction {
+            program_id: *program,
+            accounts: vec![
+                AccountMeta::new_readonly(*member, true),
+                AccountMeta::new_readonly(config_pda(program).0, false),
+                AccountMeta::new(job_pda(program, job_id).0, false),
+                AccountMeta::new(operator_bond_pda(program, member).0, false),
+            ],
+            data,
+        },
+    ]
 }
 
 /// Build the `InitProofBuffer` + `AppendProofChunk` instructions staging a `1,072 B`
@@ -605,6 +701,7 @@ pub fn ix_submit_erasure_receipt(
     program_id: &Address,
     submitter: &Address,
     job_id: u64,
+    committee: &[[u8; 32]; 3],
 ) -> Instruction {
     let (job, _) = job_pda(program_id, job_id);
     let (buf, _) = proof_buffer_pda(program_id, job_id, submitter);
@@ -617,7 +714,11 @@ pub fn ix_submit_erasure_receipt(
             AccountMeta::new_readonly(*submitter, true),
             AccountMeta::new(job, false),
             AccountMeta::new_readonly(buf, false),
-        ],
+        ]
+        .into_iter()
+        .chain(committee_bonds(program_id, committee))
+        .chain([AccountMeta::new_readonly(config_pda(program_id).0, false)])
+        .collect(),
         data,
     }
 }
@@ -630,10 +731,12 @@ pub fn build_submit_erasure_receipt_precompile_ixs(
     job_id: u64,
     receipt: &ErasureReceipt,
 ) -> [Instruction; 2] {
-    let mut submit_ix = ix_submit_erasure_receipt(program_id, submitter, job_id);
-    submit_ix
-        .accounts
-        .push(AccountMeta::new_readonly(instructions_sysvar_address(), false));
+    let mut submit_ix =
+        ix_submit_erasure_receipt(program_id, submitter, job_id, &receipt.custodian_pks);
+    submit_ix.accounts.insert(
+        3,
+        AccountMeta::new_readonly(instructions_sysvar_address(), false),
+    );
     [ix_ed25519_erasure_attestation(receipt), submit_ix]
 }
 
@@ -642,7 +745,7 @@ pub fn ix_slash_erasure_timeout(
     program_id: &Address,
     challenger: &Address,
     job_id: u64,
-    offender: &Address,
+    committee: &[[u8; 32]; 3],
     challenger_dregg_ata: &Address,
     treasury_dregg_ata: &Address,
     dregg_mint: &Address,
@@ -650,26 +753,73 @@ pub fn ix_slash_erasure_timeout(
     let (cfg, _) = config_pda(program_id);
     let (reg, _) = registry_pda(program_id);
     let (job, _) = job_pda(program_id, job_id);
-    let (bond, _) = operator_bond_pda(program_id, offender);
-    let (vault, _) = operator_vault_pda(program_id, offender);
+
     let mut data = Vec::with_capacity(9);
     data.push(ix::SLASH_ERASURE_TIMEOUT);
     data.extend_from_slice(&job_id.to_le_bytes());
+    let mut accounts = vec![
+        AccountMeta::new_readonly(*challenger, false),
+        AccountMeta::new(cfg, false),
+        AccountMeta::new(reg, false),
+        AccountMeta::new(job, false),
+    ];
+    for pk in committee {
+        let member = Address::new_from_array(*pk);
+        accounts.push(AccountMeta::new(
+            operator_bond_pda(program_id, &member).0,
+            false,
+        ));
+        accounts.push(AccountMeta::new(
+            operator_vault_pda(program_id, &member).0,
+            false,
+        ));
+    }
+    accounts.extend([
+        AccountMeta::new(*challenger_dregg_ata, false),
+        AccountMeta::new(*treasury_dregg_ata, false),
+        AccountMeta::new_readonly(*dregg_mint, false),
+        AccountMeta::new_readonly(token_2022_program_address(), false),
+    ]);
     Instruction {
         program_id: *program_id,
+        accounts,
+        data,
+    }
+}
+
+pub fn ix_slash_from_col_dispute(
+    program: &Address,
+    job: &dreggference_wire::protocol::PromptJob,
+    verdict: &Address,
+    challenger: &Address,
+    bounty: &Address,
+    treasury: &Address,
+    mint: &Address,
+) -> Instruction {
+    let members = job.committee.map(Address::new_from_array);
+    let responder = members[0];
+    Instruction {
+        program_id: *program,
+        data: vec![ix::SLASH_FROM_COL_DISPUTE],
         accounts: vec![
             AccountMeta::new_readonly(*challenger, true),
-            AccountMeta::new(cfg, false),
-            AccountMeta::new(reg, false),
-            AccountMeta::new(job, false),
-            AccountMeta::new(bond, false),
-            AccountMeta::new(vault, false),
-            AccountMeta::new(*challenger_dregg_ata, false),
-            AccountMeta::new(*treasury_dregg_ata, false),
-            AccountMeta::new_readonly(*dregg_mint, false),
+            AccountMeta::new(config_pda(program).0, false),
+            AccountMeta::new(registry_pda(program).0, false),
+            AccountMeta::new(job_pda(program, job.job_id).0, false),
+            AccountMeta::new(operator_bond_pda(program, &responder).0, false),
+            AccountMeta::new(operator_vault_pda(program, &responder).0, false),
+            AccountMeta::new(*bounty, false),
+            AccountMeta::new(*treasury, false),
+            AccountMeta::new_readonly(*mint, false),
             AccountMeta::new_readonly(token_2022_program_address(), false),
+            AccountMeta::new_readonly(model_pda(program, job.model_id).0, false),
+            AccountMeta::new_readonly(*verdict, false),
+            AccountMeta::new(operator_bond_pda(program, &members[1]).0, false),
+            AccountMeta::new(operator_vault_pda(program, &members[1]).0, false),
+            AccountMeta::new(operator_bond_pda(program, &members[2]).0, false),
+            AccountMeta::new(operator_vault_pda(program, &members[2]).0, false),
+            AccountMeta::new(Address::new_from_array(job.column_opener), false),
         ],
-        data,
     }
 }
 
@@ -717,4 +867,57 @@ pub fn ix_dispute_winning_tile(
         accounts,
         data,
     }
+}
+
+/// Start a fraud case directly from the committee-attested roots. The challenger
+/// creates and signs the case account. Neither the worker nor responder is required.
+pub fn ix_open_column_case(
+    program: &Address,
+    court: &Address,
+    job: &dreggference_wire::protocol::PromptJob,
+    case: &Address,
+    opener: &Address,
+) -> Instruction {
+    let mut accounts = vec![
+        AccountMeta::new_readonly(config_pda(program).0, false),
+        AccountMeta::new(job_pda(program, job.job_id).0, false),
+        AccountMeta::new_readonly(model_pda(program, job.model_id).0, false),
+        AccountMeta::new(*case, true),
+        AccountMeta::new_readonly(*court, false),
+        AccountMeta::new(*opener, true),
+        AccountMeta::new_readonly(Address::default(), false),
+    ];
+    accounts.extend(committee_bonds(program, &job.committee));
+    Instruction {
+        program_id: *program,
+        data: vec![ix::OPEN_COLUMN_CASE],
+        accounts,
+    }
+}
+pub fn ix_release_column_case(
+    program: &Address,
+    job: &dreggference_wire::protocol::PromptJob,
+) -> Instruction {
+    let mut accounts = vec![
+        AccountMeta::new_readonly(config_pda(program).0, false),
+        AccountMeta::new(job_pda(program, job.job_id).0, false),
+        AccountMeta::new_readonly(Address::new_from_array(job.column_case), false),
+        AccountMeta::new(Address::new_from_array(job.user), false),
+    ];
+    accounts.extend(committee_bonds(program, &job.committee));
+    Instruction {
+        program_id: *program,
+        data: vec![ix::RELEASE_COLUMN_CASE],
+        accounts,
+    }
+}
+pub fn ix_close_job(
+    program: &Address,
+    user: &Address,
+    job_id: u64,
+    token: Option<(&Address, &Address, &Address)>,
+) -> Instruction {
+    let mut ixn = ix_refund_slashed_job(program, user, job_id, token);
+    ixn.data = vec![ix::CLOSE_JOB];
+    ixn
 }

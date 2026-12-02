@@ -9,14 +9,12 @@ use std::time::Duration;
 
 use dreggference_node::admissibility::ModelAdmissibilityGate;
 use dreggference_node::chain::{derive_ata, load_keypair_file, ChainClient, RpcChainClient};
-use dreggference_node::crypto::CustodyPartialShare;
+use dreggference_node::custodian::CustodyNotice;
 use dreggference_node::custodian::{
     CustodianNode, DirShareBus, ErasureAttestationShare, InMemoryShareBus, PeerShareBus,
     WorkerResultPacket,
 };
-use dreggference_node::inference::{
-    InferenceBackend, MockEchoWorker, Ptq1MatrixWorker, SubprocessBridgeBackend, SubprocessMode,
-};
+use dreggference_node::inference::{InferenceBackend, MockEchoWorker, Ptq1MatrixWorker};
 use dreggference_node::peer_net::{HttpPeerBus, PeerHttpServer};
 use dreggference_node::user::{PaymentSource, UserClient};
 use dreggference_node::worker::WorkerNode;
@@ -48,13 +46,16 @@ SUBCOMMANDS:
   init-config            Initialize ProtocolConfig & OperatorRegistry PDAs
   register-model         Register a PTQ1_0 model with creator royalty settings
   bond                   Bond Token-2022 $DREGG stake into an OperatorBondVault PDA
-  user submit            Encrypt prompt to 3-custodian committee, submit PromptJob, optionally wait/decrypt/settle
-  user decrypt           Fetch and decrypt the completion of an existing PromptJob
-  custodian              Run bonded 3-custodian pool daemon (partial decryption, PostResponse, ErasureReceipt)
-  worker                 Run permissionless GPU/CPU pool worker daemon
-                         Primary backend: --backend llama-dark-pouw --backend-cmd <llama-completion> --model-path <model.gguf>
-                         Matrix witness mode: --backend ptq1-matrix
-                         CI/localnet test harness: --backend mock-echo --allow-mock-echo
+  user submit            Read private input from --prompt-file PATH or stdin. Use --peer-urls
+                         for the committee mesh. --challenge-erasure verifies the full receipt.
+                         --masked-matrix WEIGHTS PUBLIC_DIR OUTPUT runs owner-masked PTQ1 rows.
+  user close-job         Reclaim terminal job and token-vault rent (--job-id ID --keypair KEY)
+  user cancel-expired    Refund the expired escrow (--job-id ID --keypair KEY; SPL accepts --token-program and --payment-ata)
+  user decrypt           Fetch and decrypt an existing diagnostic response
+  custodian              Run an assigned custody engine and response signer (--state-dir DIR)
+  worker                 Multiply masked rows with --backend ptq1-matrix --model-path WEIGHTS
+                         --matrix-dir PUBLIC_DIR --matrix-rows M --matrix-cols N
+                         Use --backend mock-echo --allow-mock-echo for a diagnostic commitment.
   status                 Inspect live ProtocolConfig, active custodians, and PromptJobs
 "#
     );
@@ -98,7 +99,10 @@ fn parse_addr(s: &str, name: &str) -> Result<Address, String> {
 fn parse_hex32(s: &str, name: &str) -> Result<[u8; 32], String> {
     let trimmed = s.strip_prefix("0x").unwrap_or(s);
     if trimmed.len() != 64 {
-        return Err(format!("{name} must be 64 hex chars (32 bytes), got {}", trimmed.len()));
+        return Err(format!(
+            "{name} must be 64 hex chars (32 bytes), got {}",
+            trimmed.len()
+        ));
     }
     let mut out = [0u8; 32];
     for i in 0..32 {
@@ -152,11 +156,11 @@ fn run() -> Result<(), String> {
         "register-model" => cmd_register_model(&mut rpc, program_id, &mut p),
         "bond" => cmd_bond(&mut rpc, program_id, &mut p),
         "user" => {
-            let action = p
-                .next()
-                .ok_or("expected 'user submit' or 'user decrypt'")?;
+            let action = p.next().ok_or("expected 'user submit' or 'user decrypt'")?;
             match action.as_str() {
                 "submit" => cmd_user_submit(&mut rpc, program_id, &mut p),
+                "cancel-expired" => cmd_user_recover(&mut rpc, program_id, &mut p, false),
+                "close-job" => cmd_user_recover(&mut rpc, program_id, &mut p, true),
                 "decrypt" => cmd_user_decrypt(&mut rpc, program_id, &mut p),
                 other => Err(format!("unknown user subcommand '{other}'")),
             }
@@ -182,18 +186,55 @@ fn cmd_init_config(
     let mut max_bond_cap: u64 = 100_000_000_000;
     let mut min_operator_bond: u64 = 1_000_000_000;
     let mut dregg_decimals: u8 = 6;
+    let mut court = None;
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
             "--dregg-mint" => dregg_mint = parse_addr(&p.take_val("--dregg-mint")?, "dregg-mint")?,
             "--treasury" => treasury = Some(parse_addr(&p.take_val("--treasury")?, "treasury")?),
-            "--unbond-slots" => unbond_slots = p.take_val("--unbond-slots")?.parse().map_err(|e| format!("{e}"))?,
-            "--challenge-window-slots" => challenge_window_slots = p.take_val("--challenge-window-slots")?.parse().map_err(|e| format!("{e}"))?,
-            "--erasure-window-slots" => erasure_window_slots = p.take_val("--erasure-window-slots")?.parse().map_err(|e| format!("{e}"))?,
-            "--max-bond-cap" => max_bond_cap = p.take_val("--max-bond-cap")?.parse().map_err(|e| format!("{e}"))?,
-            "--min-bond" => min_operator_bond = p.take_val("--min-bond")?.parse().map_err(|e| format!("{e}"))?,
-            "--dregg-decimals" => dregg_decimals = p.take_val("--dregg-decimals")?.parse().map_err(|e| format!("{e}"))?,
+            "--col-dispute-program" => {
+                court = Some(parse_addr(
+                    &p.take_val("--col-dispute-program")?,
+                    "col-dispute-program",
+                )?)
+            }
+            "--unbond-slots" => {
+                unbond_slots = p
+                    .take_val("--unbond-slots")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--challenge-window-slots" => {
+                challenge_window_slots = p
+                    .take_val("--challenge-window-slots")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--erasure-window-slots" => {
+                erasure_window_slots = p
+                    .take_val("--erasure-window-slots")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--max-bond-cap" => {
+                max_bond_cap = p
+                    .take_val("--max-bond-cap")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--min-bond" => {
+                min_operator_bond = p
+                    .take_val("--min-bond")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--dregg-decimals" => {
+                dregg_decimals = p
+                    .take_val("--dregg-decimals")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             other => return Err(format!("unknown flag for init-config: {other}")),
         }
     }
@@ -205,6 +246,7 @@ fn cmd_init_config(
         &program_id,
         &kp.pubkey(),
         &InitConfigArgs {
+            col_dispute_program_id: *court.ok_or("missing --col-dispute-program")?.as_array(),
             dregg_mint: *dregg_mint.as_array(),
             builder_treasury: *treasury_addr.as_array(),
             gpu_bps: DEFAULT_GPU_BPS,
@@ -247,14 +289,26 @@ fn cmd_register_model(
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
-            "--model-id" => model_id = p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?,
-            "--merkle-root-hex" => merkle_root = parse_hex32(&p.take_val("--merkle-root-hex")?, "merkle-root-hex")?,
+            "--model-id" => {
+                model_id = p
+                    .take_val("--model-id")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--merkle-root-hex" => {
+                merkle_root = parse_hex32(&p.take_val("--merkle-root-hex")?, "merkle-root-hex")?
+            }
             "--dim-m" => dim_m = p.take_val("--dim-m")?.parse().map_err(|e| format!("{e}"))?,
             "--dim-k" => dim_k = p.take_val("--dim-k")?.parse().map_err(|e| format!("{e}"))?,
             "--dim-n" => dim_n = p.take_val("--dim-n")?.parse().map_err(|e| format!("{e}"))?,
             "--dim-r" => dim_r = p.take_val("--dim-r")?.parse().map_err(|e| format!("{e}"))?,
             "--creator" => creator = Some(parse_addr(&p.take_val("--creator")?, "creator")?),
-            "--royalty-bps" => royalty_bps = p.take_val("--royalty-bps")?.parse().map_err(|e| format!("{e}"))?,
+            "--royalty-bps" => {
+                royalty_bps = p
+                    .take_val("--royalty-bps")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             other => return Err(format!("unknown flag for register-model: {other}")),
         }
     }
@@ -301,9 +355,18 @@ fn cmd_bond(
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
-            "--dregg-mint" => dregg_mint_opt = Some(parse_addr(&p.take_val("--dregg-mint")?, "dregg-mint")?),
-            "--operator-ata" => operator_ata_opt = Some(parse_addr(&p.take_val("--operator-ata")?, "operator-ata")?),
-            "--amount" => amount = p.take_val("--amount")?.parse().map_err(|e| format!("{e}"))?,
+            "--dregg-mint" => {
+                dregg_mint_opt = Some(parse_addr(&p.take_val("--dregg-mint")?, "dregg-mint")?)
+            }
+            "--operator-ata" => {
+                operator_ata_opt = Some(parse_addr(&p.take_val("--operator-ata")?, "operator-ata")?)
+            }
+            "--amount" => {
+                amount = p
+                    .take_val("--amount")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--auto-compound" => auto_compound = true,
             other => return Err(format!("unknown flag for bond: {other}")),
         }
@@ -345,54 +408,143 @@ fn cmd_user_submit(
     let mut keypair_path: Option<PathBuf> = None;
     let mut model_id: u64 = 1;
     let mut mode = JobMode::Optimistic;
-    let mut prompt_text: Option<String> = None;
+    let mut matrix_files: Option<(PathBuf, PathBuf, PathBuf)> = None;
+    let mut prompt_file = PathBuf::from("-");
+    let mut peer_urls: Vec<String> = Vec::new();
+    let mut peer_dir = PathBuf::from(".dreggference-peers");
     let mut lamports: Option<u64> = None;
     let mut payment_mint: Option<Address> = None;
     let mut payment_ata: Option<Address> = None;
     let mut token_program: Option<Address> = None;
     let mut token_amount: u64 = 1_000_000;
     let mut decimals: u8 = 6;
+    let mut workers = Vec::new();
     let mut wait = false;
     let mut poll_ms: u64 = 500;
     let mut timeout_secs: u64 = 60;
     let mut settle = false;
     let mut challenge_erasure = false;
-    let mut erasure_realm: u64 = 42;
-    let mut erasure_episode: u64 = 7;
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
-            "--model-id" => model_id = p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?,
+            "--model-id" => {
+                model_id = p
+                    .take_val("--model-id")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--mode" => {
                 mode = match p.take_val("--mode")?.as_str() {
                     "optimistic" => JobMode::Optimistic,
                     "eager-pq-vfhe" | "eager" => JobMode::EagerPqVfhe,
-                    other => return Err(format!("invalid --mode '{other}' (optimistic|eager-pq-vfhe)")),
+                    other => {
+                        return Err(format!(
+                            "invalid --mode '{other}' (optimistic|eager-pq-vfhe)"
+                        ))
+                    }
                 };
             }
-            "--prompt" => prompt_text = Some(p.take_val("--prompt")?),
-            "--lamports" => lamports = Some(p.take_val("--lamports")?.parse().map_err(|e| format!("{e}"))?),
-            "--payment-mint" => payment_mint = Some(parse_addr(&p.take_val("--payment-mint")?, "payment-mint")?),
-            "--payment-ata" => payment_ata = Some(parse_addr(&p.take_val("--payment-ata")?, "payment-ata")?),
-            "--token-program" => token_program = Some(parse_addr(&p.take_val("--token-program")?, "token-program")?),
-            "--amount" => token_amount = p.take_val("--amount")?.parse().map_err(|e| format!("{e}"))?,
-            "--decimals" => decimals = p.take_val("--decimals")?.parse().map_err(|e| format!("{e}"))?,
+            "--known-worker" => workers.push(parse_addr(&p.take_val(&flag)?, &flag)?.to_bytes()),
+            "--masked-matrix" => {
+                matrix_files = Some((
+                    p.take_val("packed weights")?.into(),
+                    p.take_val("public matrix directory")?.into(),
+                    p.take_val("private output file")?.into(),
+                ));
+            }
+            "--prompt-file" => prompt_file = PathBuf::from(p.take_val("--prompt-file")?),
+            "--peer-urls" => {
+                peer_urls = p
+                    .take_val("--peer-urls")?
+                    .split(',')
+                    .map(str::to_owned)
+                    .collect()
+            }
+            "--peer-dir" => peer_dir = PathBuf::from(p.take_val("--peer-dir")?),
+            "--lamports" => {
+                lamports = Some(
+                    p.take_val("--lamports")?
+                        .parse()
+                        .map_err(|e| format!("{e}"))?,
+                )
+            }
+            "--payment-mint" => {
+                payment_mint = Some(parse_addr(&p.take_val("--payment-mint")?, "payment-mint")?)
+            }
+            "--payment-ata" => {
+                payment_ata = Some(parse_addr(&p.take_val("--payment-ata")?, "payment-ata")?)
+            }
+            "--token-program" => {
+                token_program = Some(parse_addr(
+                    &p.take_val("--token-program")?,
+                    "token-program",
+                )?)
+            }
+            "--amount" => {
+                token_amount = p
+                    .take_val("--amount")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--decimals" => {
+                decimals = p
+                    .take_val("--decimals")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--wait" => wait = true,
-            "--poll-ms" => poll_ms = p.take_val("--poll-ms")?.parse().map_err(|e| format!("{e}"))?,
-            "--timeout-secs" => timeout_secs = p.take_val("--timeout-secs")?.parse().map_err(|e| format!("{e}"))?,
+            "--poll-ms" => {
+                poll_ms = p
+                    .take_val("--poll-ms")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--timeout-secs" => {
+                timeout_secs = p
+                    .take_val("--timeout-secs")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--settle" => settle = true,
             "--challenge-erasure" => challenge_erasure = true,
-            "--erasure-realm" => erasure_realm = p.take_val("--erasure-realm")?.parse().map_err(|e| format!("{e}"))?,
-            "--erasure-episode" => erasure_episode = p.take_val("--erasure-episode")?.parse().map_err(|e| format!("{e}"))?,
             other => return Err(format!("unknown flag for user submit: {other}")),
         }
     }
 
     let kp = load_keypair_file(keypair_path.as_deref().ok_or("missing --keypair")?)
         .map_err(|e| e.to_string())?;
-    let prompt = prompt_text.ok_or("missing --prompt")?;
+    if workers.is_empty() {
+        return Err("provide --known-worker PUBKEY for the paid worker roster".into());
+    }
+    if challenge_erasure && mode == JobMode::EagerPqVfhe {
+        return Err("erasure challenges require optimistic mode".into());
+    }
+    if settle && mode == JobMode::EagerPqVfhe {
+        return Err("eager jobs cannot settle; cancel after expiry to recover escrow".into());
+    }
+    wait |= settle || challenge_erasure;
+    let prompt = if prompt_file == std::path::Path::new("-") {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        bytes
+    } else {
+        std::fs::read(prompt_file).map_err(|e| e.to_string())?
+    };
+    let bus = if peer_urls.is_empty() {
+        AnyPeerBus::Dir(DirShareBus::new(peer_dir).map_err(|e| e.to_string())?)
+    } else {
+        AnyPeerBus::Http(HttpPeerBus::new(InMemoryShareBus::new(), peer_urls))
+    };
 
+    if mode == JobMode::EagerPqVfhe {
+        lamports = Some(0);
+        token_amount = 0;
+        println!("Running the unfunded proof diagnostic");
+    }
     let payment = if let Some(mint) = payment_mint {
         let tp = token_program.unwrap_or_else(token_2022_program_address);
         let ata = payment_ata.unwrap_or_else(|| derive_ata(&kp.pubkey(), &mint, &tp));
@@ -409,23 +561,38 @@ fn cmd_user_submit(
         }
     };
 
-    let slot = rpc.get_slot().map_err(|e| e.to_string())?;
-    let mut slot_entropy = [0u8; 32];
-    slot_entropy[..8].copy_from_slice(&slot.to_le_bytes());
-    slot_entropy[8..16].copy_from_slice(&model_id.to_le_bytes());
-
     let mut client = UserClient::new(rpc, program_id);
-    let submitted = client
-        .submit_encrypted_prompt(
-            &kp,
-            model_id,
-            mode,
-            payment,
-            prompt.as_bytes(),
-            slot_entropy,
-            None,
-        )
-        .map_err(|e| e.to_string())?;
+    let mut recovery = None;
+    let mut submitted = if let Some((weights, dir, out)) = matrix_files {
+        if mode != JobMode::Optimistic {
+            return Err("matrix jobs require optimistic mode".into());
+        }
+        let model = client
+            .chain
+            .fetch_model(&program_id, model_id)
+            .map_err(|e| e.to_string())?;
+        let worker = Ptq1MatrixWorker::new(model.dim_m, model.dim_n)
+            .and_then(|w| w.with_weight_tiles(std::fs::read(weights)?))
+            .map_err(|e| e.to_string())?;
+        if model.dim_k != dreggference_node::inference::PTJ1_K as u32
+            || prompt.len() != model.dim_m as usize * 5 * dreggference_node::inference::PTJ1_K
+            || worker.weight_root().map_err(|e| e.to_string())? != model.ptq1_merkle_root
+        {
+            return Err("matrix dimensions or weights differ from the registered model".into());
+        }
+        let rows =
+            dreggference_node::inference::MaskedRows::new(&prompt).map_err(|e| e.to_string())?;
+        wait = true;
+        let job = client
+            .submit_masked_matrix(&kp, model_id, payment, &rows, &dir)
+            .map_err(|e| e.to_string())?;
+        recovery = Some((rows, worker, model.ptq1_merkle_root, dir, out));
+        job
+    } else {
+        client
+            .submit_encrypted_prompt(&kp, model_id, mode, payment, &prompt)
+            .map_err(|e| e.to_string())?
+    };
     println!(
         "submit-prompt OK | job_id={} mode={:?} sig={} slot={} cu={}",
         submitted.job_id,
@@ -435,15 +602,86 @@ fn cmd_user_submit(
         submitted.receipt.compute_units
     );
 
-    if wait {
-        let resp = client
-            .poll_and_decrypt_response(
-                &kp,
-                submitted.job_id,
-                Duration::from_millis(poll_ms),
-                Duration::from_secs(timeout_secs),
+    if let Some(sealed) = &submitted.sealed_prompt {
+        if sealed.ciphertext.len() + 36 > dreggference_wire::protocol::MAX_INLINE_PAYLOAD {
+            let dir = keypair_path.as_ref().unwrap().with_extension("ciphertexts");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            dreggference_node::inference::store_matrix_blob(
+                &dir,
+                &sealed.commitment(),
+                &sealed.ciphertext,
             )
             .map_err(|e| e.to_string())?;
+            println!("Detached prompt ciphertext stored in {}", dir.display());
+        }
+    }
+    let mut custody = client
+        .ingest_private_episode(
+            &kp,
+            &mut submitted,
+            &prompt,
+            &workers,
+            &bus,
+            Duration::from_secs(timeout_secs),
+        )
+        .map_err(|e| e.to_string())?;
+    if wait {
+        let resp = if let Some((rows, backend, model_root, dir, out)) = recovery {
+            let start = std::time::Instant::now();
+            let job = loop {
+                let job = client
+                    .chain
+                    .fetch_job(&program_id, submitted.job_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("job missing")?;
+                if job.response_is_cid == 1 && job.response_len == 32 {
+                    break job;
+                }
+                if start.elapsed() > Duration::from_secs(timeout_secs) {
+                    return Err("timed out waiting for matrix output".into());
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+            };
+            let root: [u8; 32] = job.response_data[..32].try_into().unwrap();
+            let bytes = std::fs::read(dir.join(bs58::encode(root).into_string()))
+                .map_err(|e| e.to_string())?;
+            if bytes.len() % 8 != 0 {
+                return Err("incomplete matrix output".into());
+            }
+            let vals = bytes
+                .chunks_exact(8)
+                .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            let clear = rows
+                .recover(&backend, model_root, root, &vals)
+                .map_err(|e| e.to_string())?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(out)
+                .map_err(|e| e.to_string())?;
+            for value in &clear {
+                use std::io::Write;
+                file.write_all(&value.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+            dreggference_node::user::DecryptedResponse {
+                job_id: job.job_id,
+                completion: format!("recovered {} matrix values", clear.len()).into_bytes(),
+                settled_root: job.settled_root,
+                gpu_worker: Address::new_from_array(job.gpu_worker),
+                status: JobStatus::Responded,
+            }
+        } else {
+            client
+                .poll_and_decrypt_response(
+                    &kp,
+                    submitted.job_id,
+                    Duration::from_millis(poll_ms),
+                    Duration::from_secs(timeout_secs),
+                )
+                .map_err(|e| e.to_string())?
+        };
         println!(
             "response DECRYPTED | job_id={} gpu_worker={} text={}",
             resp.job_id,
@@ -452,19 +690,21 @@ fn cmd_user_submit(
         );
 
         if challenge_erasure {
-            let target_op = Address::new_from_array(submitted.committee[0]);
             let chal = client
-                .request_erasure_challenge(
-                    &kp,
-                    submitted.job_id,
-                    &target_op,
-                    erasure_realm,
-                    erasure_episode,
-                )
+                .request_erasure_challenge(&kp, submitted.job_id)
                 .map_err(|e| e.to_string())?;
+            let receipt = custody
+                .revoke(resp.settled_root)
+                .map_err(|e| e.to_string())?;
+            let relay =
+                CustodianNode::new(kp.insecure_clone(), program_id, InMemoryShareBus::new());
+            let txs = relay
+                .submit_attested_erasure_receipt(client.chain, submitted.job_id, &receipt)
+                .map_err(|e| e.to_string())?;
+            println!("erasure receipt accepted in {} transactions", txs.len());
             println!(
-                "challenge-erasure OK | job_id={} target={} sig={} slot={} cu={}",
-                submitted.job_id, target_op, chal.signature, chal.slot, chal.compute_units
+                "challenge-erasure OK | job_id={} sig={} slot={} cu={}",
+                submitted.job_id, chal.signature, chal.slot, chal.compute_units
             );
         }
 
@@ -483,7 +723,8 @@ fn cmd_user_submit(
                 let ready = match mode {
                     JobMode::Optimistic => {
                         job.status == JobStatus::Responded as u8
-                            && cur_slot >= job.response_slot.saturating_add(cfg.challenge_window_slots)
+                            && cur_slot
+                                >= job.response_slot.saturating_add(cfg.challenge_window_slots)
                     }
                     JobMode::EagerPqVfhe => {
                         job.status == JobStatus::Responded as u8 && job.vfhe_verified == 1
@@ -505,9 +746,15 @@ fn cmd_user_submit(
                             .chain
                             .fetch_model(&program_id, job.model_id)
                             .map_err(|e| e.to_string())?;
-                        let gpu_ta = derive_ata(&Address::new_from_array(job.gpu_worker), &mint, &tp);
-                        let treas_ta = derive_ata(&Address::new_from_array(cfg.builder_treasury), &mint, &tp);
-                        let creator_ta = derive_ata(&Address::new_from_array(model.creator_royalty_pubkey), &mint, &tp);
+                        let gpu_ta =
+                            derive_ata(&Address::new_from_array(job.gpu_worker), &mint, &tp);
+                        let treas_ta =
+                            derive_ata(&Address::new_from_array(cfg.builder_treasury), &mint, &tp);
+                        let creator_ta = derive_ata(
+                            &Address::new_from_array(model.creator_royalty_pubkey),
+                            &mint,
+                            &tp,
+                        );
                         let is_dregg = job.payment_mint == cfg.dregg_mint;
                         let mut cust_tas = [Address::default(); 3];
                         for i in 0..3 {
@@ -544,6 +791,103 @@ fn cmd_user_submit(
             }
         }
     }
+    if mode == JobMode::Optimistic && !challenge_erasure && !settle {
+        let cfg = client
+            .chain
+            .fetch_config(&program_id)
+            .map_err(|e| e.to_string())?;
+        loop {
+            let job = client
+                .chain
+                .fetch_job(&program_id, submitted.job_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("job missing")?;
+            let slot = client.chain.get_slot().map_err(|e| e.to_string())?;
+            match JobStatus::from_u8(job.status) {
+                Some(JobStatus::Open)
+                    if slot
+                        <= job
+                            .submit_slot
+                            .saturating_add(dreggference_wire::protocol::JOB_EXPIRY_SLOTS) => {}
+                Some(JobStatus::Responded)
+                    if job.erasure_resolved == 0
+                        && slot < job.response_slot.saturating_add(cfg.challenge_window_slots) => {}
+                Some(JobStatus::Challenged)
+                    if slot
+                        < job
+                            .erasure_challenge_slot
+                            .saturating_add(cfg.erasure_window_slots) =>
+                {
+                    let receipt = custody
+                        .revoke(job.settled_root)
+                        .map_err(|e| e.to_string())?;
+                    let relay = CustodianNode::new(
+                        kp.insecure_clone(),
+                        program_id,
+                        InMemoryShareBus::new(),
+                    );
+                    relay
+                        .submit_attested_erasure_receipt(client.chain, job.job_id, &receipt)
+                        .map_err(|e| e.to_string())?;
+                    break;
+                }
+                _ => break,
+            }
+            std::thread::sleep(Duration::from_millis(poll_ms));
+        }
+    }
+    custody.shutdown().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn cmd_user_recover(
+    rpc: &mut RpcChainClient,
+    program: Address,
+    p: &mut ArgParser,
+    close: bool,
+) -> Result<(), String> {
+    let mut key = None;
+    let mut id = None;
+    let mut program_token = token_2022_program_address();
+    let mut destination = None;
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => key = Some(PathBuf::from(p.take_val(&flag)?)),
+            "--job-id" => {
+                id = Some(
+                    p.take_val(&flag)?
+                        .parse::<u64>()
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+            "--token-program" => program_token = parse_addr(&p.take_val(&flag)?, &flag)?,
+            "--payment-ata" => destination = Some(parse_addr(&p.take_val(&flag)?, &flag)?),
+            _ => return Err(format!("unknown recovery option {flag}")),
+        }
+    }
+    let key =
+        load_keypair_file(key.as_deref().ok_or("missing --keypair")?).map_err(|e| e.to_string())?;
+    let id = id.ok_or("missing --job-id")?;
+    let job = rpc
+        .fetch_job(&program, id)
+        .map_err(|e| e.to_string())?
+        .ok_or("job missing")?;
+    let mint = Address::new_from_array(job.payment_mint);
+    let ata = destination.unwrap_or_else(|| derive_ata(&key.pubkey(), &mint, &program_token));
+    let token = (job.payment_mint != NATIVE_SOL_MINT).then_some((&ata, &mint, &program_token));
+    let ix = if close {
+        dreggference_sdk::ix_close_job(&program, &key.pubkey(), id, token)
+    } else {
+        dreggference_sdk::ix_cancel_expired_job(&program, &key.pubkey(), id, token)
+    };
+    let tx = rpc
+        .send_and_confirm(&[ix], &key, &[&key])
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{} job {id} in {}",
+        if close { "Closed" } else { "Refunded" },
+        tx.signature
+    );
     Ok(())
 }
 
@@ -557,7 +901,13 @@ fn cmd_user_decrypt(
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
-            "--job-id" => job_id = Some(p.take_val("--job-id")?.parse().map_err(|e| format!("{e}"))?),
+            "--job-id" => {
+                job_id = Some(
+                    p.take_val("--job-id")?
+                        .parse()
+                        .map_err(|e| format!("{e}"))?,
+                )
+            }
             other => return Err(format!("unknown flag for user decrypt: {other}")),
         }
     }
@@ -589,13 +939,19 @@ enum AnyPeerBus {
 }
 
 impl PeerShareBus for AnyPeerBus {
-    fn publish_share(&self, share: &CustodyPartialShare) -> Result<(), NodeError> {
+    fn observe_job(&self, job: &dreggference_node::custodian::PeerJob) {
+        match self {
+            Self::Dir(b) => b.observe_job(job),
+            Self::Http(b) => b.observe_job(job),
+        }
+    }
+    fn publish_share(&self, share: &CustodyNotice) -> Result<(), NodeError> {
         match self {
             AnyPeerBus::Dir(b) => b.publish_share(share),
             AnyPeerBus::Http(b) => b.publish_share(share),
         }
     }
-    fn load_shares(&self, job_id: u64) -> Result<Vec<CustodyPartialShare>, NodeError> {
+    fn load_shares(&self, job_id: u64) -> Result<Vec<CustodyNotice>, NodeError> {
         match self {
             AnyPeerBus::Dir(b) => b.load_shares(job_id),
             AnyPeerBus::Http(b) => b.load_shares(job_id),
@@ -628,9 +984,9 @@ impl PeerShareBus for AnyPeerBus {
 }
 
 fn parse_allow_model(spec: &str) -> Result<(u64, [u8; 32]), String> {
-    let (id_s, hex_s) = spec
-        .split_once(':')
-        .ok_or_else(|| format!("--allow-model expects '<model_id>:<64-hex-merkle-root>', got '{spec}'"))?;
+    let (id_s, hex_s) = spec.split_once(':').ok_or_else(|| {
+        format!("--allow-model expects '<model_id>:<64-hex-merkle-root>', got '{spec}'")
+    })?;
     let id: u64 = id_s
         .parse()
         .map_err(|e| format!("invalid model_id in --allow-model '{spec}': {e}"))?;
@@ -648,13 +1004,39 @@ fn cmd_custodian(
     let mut listen_addr: Option<String> = None;
     let mut peer_urls: Vec<String> = Vec::new();
     let mut allow_models: Vec<(u64, [u8; 32])> = Vec::new();
-    let mut allow_any_flag = false;
     let mut poll_ms: u64 = 500;
     let mut once = false;
 
+    let mut matrix_dir: Option<PathBuf> = None;
+    let mut model_path: Option<PathBuf> = None;
+    let mut matrix_rows = 1;
+    let mut matrix_cols = 128;
+    let mut state_dir = PathBuf::from(".dreggference-custody");
+    let mut custody_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     while let Some(flag) = p.next() {
         match flag.as_str() {
             "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--matrix-dir" => matrix_dir = Some(p.take_val("--matrix-dir")?.into()),
+            "--model-path" => model_path = Some(p.take_val("--model-path")?.into()),
+            "--matrix-rows" => {
+                matrix_rows = p
+                    .take_val("--matrix-rows")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--matrix-cols" => {
+                matrix_cols = p
+                    .take_val("--matrix-cols")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--state-dir" => state_dir = p.take_val("--state-dir")?.into(),
+            "--custody-ip" => {
+                custody_ip = p
+                    .take_val("--custody-ip")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--peer-dir" => peer_dir = PathBuf::from(p.take_val("--peer-dir")?),
             "--listen" => listen_addr = Some(p.take_val("--listen")?),
             "--peer" => peer_urls.push(p.take_val("--peer")?),
@@ -667,8 +1049,12 @@ fn cmd_custodian(
                 }
             }
             "--allow-model" => allow_models.push(parse_allow_model(&p.take_val("--allow-model")?)?),
-            "--allow-any-admissible-flag" => allow_any_flag = true,
-            "--poll-ms" => poll_ms = p.take_val("--poll-ms")?.parse().map_err(|e| format!("{e}"))?,
+            "--poll-ms" => {
+                poll_ms = p
+                    .take_val("--poll-ms")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--once" => once = true,
             other => return Err(format!("unknown flag for custodian: {other}")),
         }
@@ -678,9 +1064,9 @@ fn cmd_custodian(
     let (_srv, bus, transport_desc) = if listen_addr.is_some() || !peer_urls.is_empty() {
         let local = InMemoryShareBus::new();
         let srv = match listen_addr {
-            Some(ref bind) => Some(
-                PeerHttpServer::start(bind, local.clone()).map_err(|e| e.to_string())?,
-            ),
+            Some(ref bind) => {
+                Some(PeerHttpServer::start(bind, local.clone()).map_err(|e| e.to_string())?)
+            }
             None => None,
         };
         let desc = format!(
@@ -690,16 +1076,31 @@ fn cmd_custodian(
                 .unwrap_or_else(|| "none".to_string()),
             peer_urls.len()
         );
-        (srv, AnyPeerBus::Http(HttpPeerBus::new(local, peer_urls)), desc)
+        (
+            srv,
+            AnyPeerBus::Http(HttpPeerBus::new(local, peer_urls)),
+            desc,
+        )
     } else {
         let dir_bus = DirShareBus::new(&peer_dir).map_err(|e| e.to_string())?;
         let desc = format!("dir({})", peer_dir.display());
         (None, AnyPeerBus::Dir(dir_bus), desc)
     };
     let mut node = CustodianNode::new(kp, program_id, bus);
-    node.admissibility = if allow_any_flag {
-        ModelAdmissibilityGate::flag_and_dims_only()
-    } else {
+    node.matrix_verifier = match (matrix_dir, model_path) {
+        (Some(dir), Some(path)) => {
+            let tiles = std::fs::read(path).map_err(|e| e.to_string())?;
+            let verifier = Ptq1MatrixWorker::new(matrix_rows, matrix_cols)
+                .and_then(|eng| eng.with_weight_tiles(tiles))
+                .map_err(|e| e.to_string())?;
+            Some((verifier, dir))
+        }
+        (None, None) => None,
+        _ => return Err("matrix verification requires --matrix-dir and --model-path".into()),
+    };
+    node.custody_ip = custody_ip;
+    node.state_dir = Some(state_dir);
+    node.admissibility = {
         let mut g = ModelAdmissibilityGate::strict();
         for (mid, root) in allow_models {
             g.admit_verified_root(mid, root);
@@ -707,10 +1108,9 @@ fn cmd_custodian(
         g
     };
     eprintln!(
-        "custodian daemon started | pubkey={} transport={} strict_models={} rpc={}",
+        "custodian daemon started | pubkey={} transport={} rpc={}",
         node.pubkey(),
         transport_desc,
-        node.admissibility.require_verified_allowlist,
         rpc.rpc_url()
     );
 
@@ -718,7 +1118,10 @@ fn cmd_custodian(
         match node.poll_once(rpc) {
             Ok(rep) => {
                 for jid in rep.shares_published {
-                    println!("custodian {} published signed partial share for job {jid}", node.pubkey());
+                    println!(
+                        "custodian {} published signed partial share for job {jid}",
+                        node.pubkey()
+                    );
                 }
                 for (jid, tx) in rep.responses_posted {
                     println!(
@@ -758,19 +1161,25 @@ fn cmd_custodian(
 }
 
 enum AnyBackend {
-    Subprocess(SubprocessBridgeBackend),
     Ptq1Matrix(Ptq1MatrixWorker),
     MockEcho(MockEchoWorker),
 }
 
 impl InferenceBackend for AnyBackend {
+    fn public_operation(&self) -> dreggference_node::inference::PublicOperation {
+        match self {
+            AnyBackend::MockEcho(x) => x.public_operation(),
+            AnyBackend::Ptq1Matrix(x) => x.public_operation(),
+        }
+    }
     fn infer(
         &self,
         req: &dreggference_node::inference::InferenceRequest,
-    ) -> Result<dreggference_node::inference::InferenceOutput, dreggference_node::inference::InferenceError>
-    {
+    ) -> Result<
+        dreggference_node::inference::InferenceOutput,
+        dreggference_node::inference::InferenceError,
+    > {
         match self {
-            AnyBackend::Subprocess(e) => e.infer(req),
             AnyBackend::Ptq1Matrix(e) => e.infer(req),
             AnyBackend::MockEcho(e) => e.infer(req),
         }
@@ -787,19 +1196,14 @@ fn cmd_worker(
     let mut listen_addr: Option<String> = None;
     let mut peer_urls: Vec<String> = Vec::new();
     let mut allow_models: Vec<(u64, [u8; 32])> = Vec::new();
-    let mut allow_any_flag = false;
     let mut known_workers: Vec<[u8; 32]> = Vec::new();
     let mut failover_slots: u64 = 12;
-    let mut backend_kind = "llama-dark-pouw".to_string();
+    let mut matrix_dir = None;
+    let mut backend_kind = "ptq1-matrix".to_string();
     let mut allow_mock_echo = false;
     let mut matrix_rows: u32 = 1;
     let mut matrix_cols: u32 = 128;
-    let mut backend_cmd: Option<PathBuf> = None;
     let mut model_path: Option<PathBuf> = None;
-    let mut max_tokens: u32 = 96;
-    let mut dark_pouw_hook: Option<PathBuf> = None;
-    let mut dpw_scheme: Option<String> = None;
-    let mut dpw_layers: Option<String> = None;
     let mut vfhe_proof_path: Option<PathBuf> = None;
     let mut work_budget: u8 = 2;
     let mut poll_ms: u64 = 500;
@@ -820,25 +1224,45 @@ fn cmd_worker(
                 }
             }
             "--allow-model" => allow_models.push(parse_allow_model(&p.take_val("--allow-model")?)?),
-            "--allow-any-admissible-flag" => allow_any_flag = true,
             "--known-worker" => {
                 let addr = parse_addr(&p.take_val("--known-worker")?, "known-worker")?;
                 known_workers.push(*addr.as_array());
             }
-            "--failover-slots" => failover_slots = p.take_val("--failover-slots")?.parse().map_err(|e| format!("{e}"))?,
+            "--failover-slots" => {
+                failover_slots = p
+                    .take_val("--failover-slots")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--backend" => backend_kind = p.take_val("--backend")?,
             "--allow-mock-echo" => allow_mock_echo = true,
-            "--matrix-rows" => matrix_rows = p.take_val("--matrix-rows")?.parse().map_err(|e| format!("{e}"))?,
-            "--matrix-cols" => matrix_cols = p.take_val("--matrix-cols")?.parse().map_err(|e| format!("{e}"))?,
-            "--backend-cmd" => backend_cmd = Some(PathBuf::from(p.take_val("--backend-cmd")?)),
+            "--matrix-dir" => matrix_dir = Some(PathBuf::from(p.take_val("--matrix-dir")?)),
+            "--matrix-rows" => {
+                matrix_rows = p
+                    .take_val("--matrix-rows")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--matrix-cols" => {
+                matrix_cols = p
+                    .take_val("--matrix-cols")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--model-path" => model_path = Some(PathBuf::from(p.take_val("--model-path")?)),
-            "--max-tokens" => max_tokens = p.take_val("--max-tokens")?.parse().map_err(|e| format!("{e}"))?,
-            "--dark-pouw-hook" => dark_pouw_hook = Some(PathBuf::from(p.take_val("--dark-pouw-hook")?)),
-            "--dpw-scheme" => dpw_scheme = Some(p.take_val("--dpw-scheme")?),
-            "--dpw-layers" => dpw_layers = Some(p.take_val("--dpw-layers")?),
             "--vfhe-proof" => vfhe_proof_path = Some(PathBuf::from(p.take_val("--vfhe-proof")?)),
-            "--work-budget" => work_budget = p.take_val("--work-budget")?.parse().map_err(|e| format!("{e}"))?,
-            "--poll-ms" => poll_ms = p.take_val("--poll-ms")?.parse().map_err(|e| format!("{e}"))?,
+            "--work-budget" => {
+                work_budget = p
+                    .take_val("--work-budget")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
+            "--poll-ms" => {
+                poll_ms = p
+                    .take_val("--poll-ms")?
+                    .parse()
+                    .map_err(|e| format!("{e}"))?
+            }
             "--once" => once = true,
             other => return Err(format!("unknown flag for worker: {other}")),
         }
@@ -849,9 +1273,9 @@ fn cmd_worker(
     let (_srv, bus, transport_desc) = if listen_addr.is_some() || !peer_urls.is_empty() {
         let local = InMemoryShareBus::new();
         let srv = match listen_addr {
-            Some(ref bind) => Some(
-                PeerHttpServer::start(bind, local.clone()).map_err(|e| e.to_string())?,
-            ),
+            Some(ref bind) => {
+                Some(PeerHttpServer::start(bind, local.clone()).map_err(|e| e.to_string())?)
+            }
             None => None,
         };
         let desc = format!(
@@ -861,7 +1285,11 @@ fn cmd_worker(
                 .unwrap_or_else(|| "none".to_string()),
             peer_urls.len()
         );
-        (srv, AnyPeerBus::Http(HttpPeerBus::new(local, peer_urls)), desc)
+        (
+            srv,
+            AnyPeerBus::Http(HttpPeerBus::new(local, peer_urls)),
+            desc,
+        )
     } else {
         let dir_bus = DirShareBus::new(&peer_dir).map_err(|e| e.to_string())?;
         let desc = format!("dir({})", peer_dir.display());
@@ -869,35 +1297,13 @@ fn cmd_worker(
     };
 
     let backend = match backend_kind.as_str() {
-        "llama-dark-pouw" => {
-            let cmd = backend_cmd.ok_or(
-                "missing --backend-cmd (path to llama-completion) for primary --backend llama-dark-pouw \
-                 (for CI/localnet protocol testing without an LLM, pass --backend mock-echo --allow-mock-echo, \
-                 or --backend ptq1-matrix for real K=5120 PTQ1_0 matmul + PTJ1 witnesses)",
-            )?;
-            let model = model_path.ok_or(
-                "missing --model-path (<model.gguf>) for primary --backend llama-dark-pouw",
-            )?;
-            let mut sub = SubprocessBridgeBackend::llama_dark_pouw(cmd, model, max_tokens);
-            sub.mode = SubprocessMode::LlamaDarkPouw {
-                max_tokens,
-                hook_lib: dark_pouw_hook,
-                dpw_scheme,
-                dpw_layers,
-            };
-            sub.vfhe_proof_path = vfhe_proof_path;
-            AnyBackend::Subprocess(sub)
-        }
-        "subprocess" => {
-            let cmd = backend_cmd.ok_or("missing --backend-cmd for --backend subprocess")?;
-            let mut sub = SubprocessBridgeBackend::new(cmd);
-            sub.model_path = model_path;
-            sub.vfhe_proof_path = vfhe_proof_path;
-            AnyBackend::Subprocess(sub)
-        }
+        "llama-dark-pouw"|"subprocess" =>return Err("the tokenizing frontend runs on the prompt owner's host with dreggference-owner-llama; the worker accepts masked matrix requests".into()),
         "ptq1-matrix" => {
+            if matrix_dir.is_none(){return Err("--matrix-dir is required for public masked objects".into());}
             let mut eng = Ptq1MatrixWorker::new(matrix_rows, matrix_cols)
                 .map_err(|e| e.to_string())?;
+            let tiles = model_path.as_ref().ok_or("--backend ptq1-matrix requires --model-path with packed registered PTQ1 tiles")?;
+            eng = eng.with_weight_tiles(std::fs::read(tiles).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
             if let Some(ref pf_path) = vfhe_proof_path {
                 let bytes = std::fs::read(pf_path)
                     .map_err(|e| format!("read --vfhe-proof {}: {e}", pf_path.display()))?;
@@ -936,9 +1342,8 @@ fn cmd_worker(
     };
 
     let mut worker = WorkerNode::new(kp, program_id, backend, bus, known_workers);
-    worker.admissibility = if allow_any_flag {
-        ModelAdmissibilityGate::flag_and_dims_only()
-    } else {
+    worker.matrix_dir = matrix_dir;
+    worker.admissibility = {
         let mut g = ModelAdmissibilityGate::strict();
         for (mid, root) in allow_models {
             g.admit_verified_root(mid, root);
@@ -949,11 +1354,10 @@ fn cmd_worker(
     worker.vfhe_work_budget = work_budget;
 
     eprintln!(
-        "worker daemon started | pubkey={} backend={} transport={} strict_models={} rpc={}",
+        "worker daemon started | pubkey={} backend={} transport={} rpc={}",
         worker.pubkey(),
         backend_kind,
         transport_desc,
-        worker.admissibility.require_verified_allowlist,
         rpc.rpc_url()
     );
 
@@ -961,7 +1365,10 @@ fn cmd_worker(
         match worker.poll_once(rpc) {
             Ok(rep) => {
                 for jid in rep.jobs_executed {
-                    println!("worker {} executed confidential inference for job {jid}", worker.pubkey());
+                    println!(
+                        "worker {} executed confidential inference for job {jid}",
+                        worker.pubkey()
+                    );
                 }
                 for (jid, tx) in rep.responses_posted_directly {
                     println!(
@@ -1006,8 +1413,14 @@ fn cmd_status(rpc: &RpcChainClient, program_id: Address, genesis: &str) -> Resul
     println!("Genesis Hash:     {genesis}");
     println!("Current Slot:     {slot}");
     println!("Program ID:       {program_id}");
-    println!("DREGG Mint:       {}", Address::new_from_array(cfg.dregg_mint));
-    println!("Builder Treasury: {}", Address::new_from_array(cfg.builder_treasury));
+    println!(
+        "DREGG Mint:       {}",
+        Address::new_from_array(cfg.dregg_mint)
+    );
+    println!(
+        "Builder Treasury: {}",
+        Address::new_from_array(cfg.builder_treasury)
+    );
     println!(
         "Split (bps):      GPU={} Custodians={} Treasury={} Slash={}",
         cfg.gpu_bps, cfg.custodian_bps, cfg.treasury_bps, cfg.slash_bps

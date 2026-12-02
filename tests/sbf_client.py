@@ -25,7 +25,7 @@ class Client:
         self.transactions = []
         self.payer = Keypair()
         self.program = Pubkey.new_unique()
-        artifact = Path(crate) / "target/deploy" / (Path(crate).name.replace("-", "_") + ".so")
+        artifact = Path(__file__).resolve().parents[1] / "target/deploy" / (Path(crate).name.replace("-", "_") + ".so")
         self.vm.add_program_from_file(self.program, artifact)
         self.vm.airdrop(self.payer.pubkey(), 100_000_000_000)
 
