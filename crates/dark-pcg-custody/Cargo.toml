@@ -17,11 +17,6 @@ unsigned-diagnostics = []
 bonsai = ["dep:hfhss-benches"]
 
 [[bin]]
-name = "bench_revocable_custody"
-path = "src/bin/bench_revocable_custody.rs"
-required-features = ["unsigned-diagnostics"]
-
-[[bin]]
 name = "sovereign_plastic_agent_demo"
 path = "src/bin/sovereign_plastic_agent_demo.rs"
 required-features = ["bonsai"]

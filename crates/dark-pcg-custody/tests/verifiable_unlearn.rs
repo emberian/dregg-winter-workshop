@@ -262,7 +262,7 @@ fn rejects_erasure_receipt_zeros_and_every_byte_flip() {
         let mut bad = rc.clone();
         bad.pi[i][k] = bad.pi[i][k].add(Ext5::ONE);
         for c in 0..3 {
-            bad.transcript_tags[c] = erasure_transcript_tag(c, bad.realm, bad.target, &bad.commits, &bad.pi);
+            bad.transcript_tags[c] = erasure_transcript_tag(c, bad.realm, bad.target, &bad.prev_commits, &bad.commits, &bad.pi);
         }
         assert_eq!(bad.verify(&custodians, &prev_commits), Err(want));
     }
@@ -367,7 +367,7 @@ fn rejects_offline_forged_zero_sum_erasure_receipt() {
     ];
     let fake_pi = [p0, p1, p2];
     let fake_tags: [[u8; 32]; 3] =
-        std::array::from_fn(|i| erasure_transcript_tag(i, 25, 2, &fake_commits, &fake_pi));
+        std::array::from_fn(|i| erasure_transcript_tag(i, 25, 2, &real_prev, &fake_commits, &fake_pi));
 
     // Attacker even signs with 3 fresh attacker-controlled Ed25519 keys.
     let attacker_sks: [SigningKey; 3] = [
