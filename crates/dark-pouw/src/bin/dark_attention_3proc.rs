@@ -140,7 +140,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         p.tamper = None;
     }
     if let Some(gs) = &gsh {
-        let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+        let hdr = p.net.client.recv().map_err(|e| e.to_string())?;
+        let n_in = u64::from_le_bytes(hdr[..8].try_into().map_err(|_| "bad input header")?) as usize;
+        p.net.set_stage("input_auth");
+        let inp = p.recv_masked_input(n_in, "gdn")?;
         p.net.client.send(b"READY").map_err(|e| e.to_string())?;
         if p.net.client.recv().map_err(|e| e.to_string())? != b"GO" {
             return Err("expected GO".into());
@@ -160,18 +163,19 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let sh = sh.expect("--shape");
     sh.validate()?;
     let (t, g, d, rope) = (sh.t, sh.g, sh.d, sh.rope);
-    // Inputs: cached K, V (t x d, pre-RoPE), and the token's q (g x d), k, v (d), all at 2^FQ.
-    let inp = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+    // Inputs: cached K, V (t x d, pre-RoPE), and the token's q (g x d), k, v (d), all at 2^FQ, via RHOS masked input.
+    let hdr = p.net.client.recv().map_err(|e| e.to_string())?;
+    let n_in = u64::from_le_bytes(hdr[..8].try_into().map_err(|_| "bad input header")?) as usize;
     let want = 2 * t * d + g * d + 2 * d;
-    if inp.len() != want {
-        return Err(format!("input share has {} elements, expected {want}", inp.len()));
+    if n_in != want {
+        return Err(format!("input header has {n_in} elements, expected {want}"));
     }
-    // Prefill: authenticate the cache and append it (RoPE at positions 0..t, then replicate). Not the decode step.
+    // Prefill: masked input authentication + cache append (RoPE at positions 0..t, then replicate).
     p.net.set_stage("prefill");
     let t_pre = Instant::now();
-    let kv = p.auth3(&inp[..2 * t * d]);
-    let k_au = rope_au(&kv.range(0..t * d), d, rope, |r| r);
-    let v_au = kv.range(t * d..2 * t * d);
+    let inp = p.recv_masked_input(n_in, "attn")?;
+    let k_au = rope_au(&inp.range(0..t * d), d, rope, |r| r);
+    let v_au = inp.range(t * d..2 * t * d);
     let k_rep = replicate(&mut p, &mut seeds, &k_au, "prefill_key_forward", tamper_delta("prefill_key_forward"));
     let v_rep = replicate(&mut p, &mut seeds, &v_au, "prefill_value_forward", tamper_delta("prefill_value_forward"));
     p.flush();
@@ -185,7 +189,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     // ---- decode step for the token at position t ----
     let t_on = Instant::now();
     p.net.set_stage("dec_input");
-    let tok = p.auth3(&inp[2 * t * d..]);
+    let tok = inp.range(2 * t * d..want);
     let mut cache = KvCache { k_au, v_au, k_rep, v_rep };
     let o = decode(&mut p, &mut seeds, &sh, &mut cache, &tok.range(0..g * d), &tok.range(g * d..g * d + d), &tok.range(g * d + d..g * d + 2 * d), late_bit);
     p.net.set_stage("dec_output_check");
@@ -233,26 +237,8 @@ fn send_stats(p: &mut Party, id: usize, threads: usize, online_ms: f64, prefill_
 // Client
 // ------------------------------------------------------------------------------------------------------
 
-fn client_delta(macs: &[Vec<u8>]) -> Option<u64> {
-    let parts: Vec<(u64, u64)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()))).collect();
-    let mut delta = 0u64;
-    for j in 0..3 {
-        let (from1, from2) = (parts[(j + 1) % 3].1, parts[(j + 2) % 3].0);
-        if from1 != from2 {
-            return None;
-        }
-        delta = fp61_add(delta, from1);
-    }
-    Some(delta)
-}
-
 fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
-    let Some(delta) = client_delta(macs) else { return false };
-    let shares: Vec<Vec<u64>> = macs.iter().map(|m| dec_u64(&m[20..])).collect();
-    if shares.iter().any(|s| s.len() != y.len()) {
-        return false;
-    }
-    (0..y.len()).all(|i| fp61_add(fp61_add(shares[0][i], shares[1][i]), shares[2][i]) == fp61_mul(delta, y[i]))
+    mpc::client_verify_output_macs_r::<mpc::ring::Fp61>(y, macs)
 }
 
 /// The public logit bound of `attention_falsifiers.rs` for gains `1 + g`: `16 max_block sigma_max(D_q R D_k)` over all
@@ -447,15 +433,7 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
 /// receive the opening tagged `tag` (`out_len` elements), its MACs and the custodians' stats. `Err("CUSTODIAN_ABORT
 /// ...")` when a custodian aborts (its stderr tail is included).
 fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<(Vec<u64>, bool, Vec<String>, f64), String> {
-    let mut s0 = Stream::new(&urandom32(), "client/share0", 0);
-    let mut s1 = Stream::new(&urandom32(), "client/share1", 0);
-    let mut shares: [Vec<u64>; 3] = std::array::from_fn(|_| Vec::with_capacity(flat.len()));
-    for &x in flat {
-        let (a, b) = (s0.fp(), s1.fp());
-        shares[0].push(a);
-        shares[1].push(b);
-        shares[2].push(fp61_sub(fp61_sub(fp_from_i128(x as i128), a), b));
-    }
+    let flat_fp: Vec<u64> = flat.iter().map(|&x| fp_from_i128(x as i128)).collect();
     let dir = std::env::temp_dir().join(format!("dark3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
@@ -499,11 +477,15 @@ fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str,
         links[id] = Some(l);
     }
     let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
-    for (i, l) in links.iter_mut().enumerate() {
-        if let Err(e) = l.send(&enc_u64(&shares[i])) {
-            return Err(abort(&mut children, format!("input send: {e}")));
+    for l in links.iter_mut() {
+        if let Err(e) = l.send(&(flat_fp.len() as u64).to_le_bytes()) {
+            return Err(abort(&mut children, format!("input header send: {e}")));
         }
     }
+    let rho_ok = match mpc::client_masked_input_r::<mpc::ring::Fp61>(&mut links, &flat_fp) {
+        Ok(ok) => ok,
+        Err(e) => return Err(abort(&mut children, format!("RHOS input: {e}"))),
+    };
     for l in links.iter_mut() {
         match l.recv() {
             Ok(m) if m == b"READY" => {}
@@ -537,11 +519,11 @@ fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str,
         }
     }
     let macs = match recv_all(&mut links) {
-        Ok(m) if m.iter().all(|x| x.starts_with(b"MACS")) => m,
-        Ok(_) => return Err(abort(&mut children, "expected MACS".into())),
-        Err(e) => return Err(abort(&mut children, format!("MACS: {e}"))),
+        Ok(m) if m.iter().all(|x| x.starts_with(b"MAC2")) => m,
+        Ok(_) => return Err(abort(&mut children, "expected MAC2".into())),
+        Err(e) => return Err(abort(&mut children, format!("MAC2: {e}"))),
     };
-    let client_mac_ok = client_mac_check(&o, &macs);
+    let client_mac_ok = rho_ok && client_mac_check(&o, &macs);
     let online_ms = t_online.elapsed().as_secs_f64() * 1e3;
     let stats = match recv_all(&mut links) {
         Ok(m) if m.iter().all(|x| x.starts_with(b"STATS")) => m.iter().map(|x| String::from_utf8_lossy(&x[5..]).to_string()).collect::<Vec<_>>(),

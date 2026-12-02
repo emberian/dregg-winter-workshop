@@ -58,6 +58,7 @@ pub mod rnsspline;
 pub mod ring;
 #[path = "ringmpc.rs"]
 mod ringmpc;
+pub use ringmpc::{client_masked_input_r, client_verify_output_macs_r};
 pub(crate) use vgates::interp_coeffs;
 #[path = "pcgcorr.rs"]
 mod pcgcorr;
@@ -1558,16 +1559,14 @@ impl Party {
         self.net.client.send(&msg).expect("client send");
     }
 
-    /// After the last flush: send the output's MAC shares and this custodian's two key parts
-    /// `(Delta_{id+1}, Delta_{id+2})` to the client, which checks `sum m = Delta sum y`. Each `Delta_i` reaches the
-    /// client from both of its holders.
+    /// Custodian side of pair-seeded masked client input (`RHOS`) over `Fp61` (delegates to [`Party::recv_masked_input_r`]).
+    pub fn recv_masked_input(&mut self, n: usize, tag: &str) -> Result<Au, String> {
+        self.recv_masked_input_r::<ring::Fp61>(n, tag).map(Into::into)
+    }
+
+    /// After the last flush: authenticate `y` to the client via per-opening pair-seeded masks and custodian MAC
+    /// verification ([`Party::send_output_macs_r`]) so global `(Delta_0, Delta_1, Delta_2)` stays 100% secret forever.
     pub fn send_output_macs(&mut self, y: &Au) {
-        let me = self.id;
-        let m = &y.m;
-        let mut msg = b"MACS".to_vec();
-        msg.extend_from_slice(&self.dk[(me + 1) % 3].to_le_bytes());
-        msg.extend_from_slice(&self.dk[(me + 2) % 3].to_le_bytes());
-        msg.extend(enc_u64(m));
-        self.net.client.send(&msg).expect("client send");
+        self.send_output_macs_r::<ring::Fp61>(&y.clone().into());
     }
 }

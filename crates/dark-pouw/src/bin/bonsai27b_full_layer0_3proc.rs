@@ -246,20 +246,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     // authentication.
     let online_ms = match block {
         Block::Bits => {
-            let rho_p = p.input_mask_share(t * D);
             p.net.set_stage("input_auth");
-            let ra = p.auth3(&rho_p);
-            let mut rv = ra.v.clone();
-            if p.fire("input_rho") {
-                rv[0] = fp61_add(rv[0], TAMPER_DELTA);
-            }
-            let mut rmsg = b"RHOS".to_vec();
-            rmsg.extend(enc_u64(&rv));
-            rmsg.extend(enc_u64(&ra.m));
-            p.net.client.send(&rmsg).map_err(|e| e.to_string())?;
-            let pub_in = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
-            assert_eq!(pub_in.len(), t * D, "client sent a masked input of the wrong length");
-            let x0a = p.add_public_vec(&ra, &pub_in);
+            let x0a = p.recv_masked_input(t * D, "layer0/bits")?;
             let y = {
                 let mut hook = |pp: &mut Party, gr: &mpc::Au, tt: usize| mb.as_mut().unwrap().run(pp, gr, tt);
                 let h: layer::OutProjHook = if mode_b { Some(&mut hook) } else { None };
@@ -397,21 +385,9 @@ const TWO_PLANE_CLASSES: [&str; 42] = [
 /// to the client, the public `x0 - rho` back), the block, then the output and its MACs. At `R = Fp61` every message is
 /// the [`Block::Bits`] path's. Returns the online time up to the output.
 fn run_generic<R: layer_rns::BlockRing>(p: &mut Party, plan: &layer::Plan, anc: &layer::Ancestry, t: usize, trace: bool, t_on: Instant, out_hook: layer_rns::OutProjHookR<'_, R>) -> Result<f64, String> {
-    let rho = p.input_mask_share_r::<R>(t * D);
     let pr = layer_rns::PlanR::new(plan);
     p.net.set_stage("input_auth");
-    let ra = p.auth3_r::<R>(&rho);
-    let mut rv = ra.v.clone();
-    if p.fire("input_rho") {
-        rv[0] = R::add(rv[0], R::from_i128(TAMPER_DELTA as i128));
-    }
-    let mut rmsg = b"RHOS".to_vec();
-    rmsg.extend(R::enc(&rv));
-    rmsg.extend(R::enc(&ra.m));
-    p.net.client.send(&rmsg).map_err(|e| e.to_string())?;
-    let pub_in = R::dec(&p.net.client.recv().map_err(|e| e.to_string())?);
-    assert_eq!(pub_in.len(), t * D, "client sent a masked input of the wrong length");
-    let x0a = p.add_public_vec_r::<R>(&ra, &pub_in);
+    let x0a = p.recv_masked_input_r::<R>(t * D, "layer0/generic")?;
     let y = if std::env::args().any(|a| a == "--gdn-decode-check") {
         // The carried-state GDN mixer against the one-pass block: h1 of all t tokens at once, then of t - 1 tokens
         // followed by a one-token decode step on the carried state; both opened as "h1" (the client compares each with
@@ -547,42 +523,13 @@ struct RunCfg {
     two_plane: bool,
 }
 
-/// Client-side output check: `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
-/// `Delta` from the three `MACS` messages if every `Delta_i` agrees between its two holders.
-fn client_delta(macs: &[Vec<u8>]) -> Option<u64> {
-    let parts: Vec<(u64, u64)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()))).collect();
-    let mut delta = 0u64;
-    for j in 0..3 {
-        // Holder j + 1 reports (Delta_{j+2}, Delta_j); holder j + 2 reports (Delta_j, Delta_{j+1}).
-        let (from1, from2) = (parts[(j + 1) % 3].1, parts[(j + 2) % 3].0);
-        if from1 != from2 {
-            return None;
-        }
-        delta = fp61_add(delta, from1);
-    }
-    Some(delta)
-}
-
-/// Client-side check of the input mask: `sum_p m_p = Delta rho` for the `rho` the client used.
-fn client_rho_check(macs: &[Vec<u8>], rho: &[u64], rho_macs: &[Vec<u64>]) -> bool {
-    let Some(delta) = client_delta(macs) else { return false };
-    rho_macs.iter().all(|m| m.len() == rho.len()) && (0..rho.len()).all(|i| fp61_add(fp61_add(rho_macs[0][i], rho_macs[1][i]), rho_macs[2][i]) == dark_nonlin::field61::fp61_mul(delta, rho[i]))
-}
-
 fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
-    let parsed: Vec<(u64, u64, Vec<u64>)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()), dec_u64(&m[20..]))).collect();
-    let Some(delta) = client_delta(macs) else { return false };
-    if parsed.iter().any(|p| p.2.len() != y.len()) {
-        return false;
-    }
-    (0..y.len()).all(|i| fp61_add(fp61_add(parsed[0].2[i], parsed[1].2[i]), parsed[2].2[i]) == dark_nonlin::field61::fp61_mul(delta, y[i]))
+    mpc::client_verify_output_macs_r::<mpc::ring::Fp61>(y, macs)
 }
 
-/// The client's side of a two-plane run: the input mask it used and the custodians' MAC shares of it, and the opened
-/// output, all over `Zm = F_p61 x F_m61`.
+/// The client's side of a two-plane run: pair-seeded `RHOS` input validity and opened output over `Zm = F_p61 x F_m61`.
 struct ZClient {
-    rho: Vec<(u64, u64)>,
-    rho_macs: Vec<Vec<(u64, u64)>>,
+    rho_ok: bool,
     y: Vec<(u64, u64)>,
     /// The first opening whose planes did not name one integer (the run is rejected once the custodians exit).
     plane_reject: Option<String>,
@@ -592,29 +539,12 @@ struct ZClient {
 /// a value whose planes name different small integers lifts to at least `2^115`.
 const TWO_PLANE_LIFT_BOUND: u128 = 1 << 60;
 
-/// Masked input over `Zm`: each custodian's `RHOS` (value and MAC shares of `rho`, 16 bytes per element each), then the
-/// public `x0 - rho` in both planes to all three.
+/// Masked input over `Zm`: each custodian's pair-seeded `RHOS`, then the public `x0 - rho` in both planes to all three.
 fn client_two_plane_input(links: &mut [Link], x: &[i128]) -> Result<ZClient, String> {
-    use mpc::ring::{Arith, Ring, Zm};
-    let n = x.len();
-    let mut rho = vec![Zm::zero(); n];
-    let mut rho_macs = Vec::with_capacity(3);
-    for l in links.iter_mut() {
-        let m = l.recv().map_err(|e| format!("CUSTODIAN_ABORT before the input mask: {e}"))?;
-        if !m.starts_with(b"RHOS") || m.len() != 4 + 32 * n {
-            return Err("CUSTODIAN_ABORT: malformed two-plane input-mask message".into());
-        }
-        let v = Zm::dec(&m[4..4 + 16 * n]);
-        for i in 0..n {
-            rho[i] = Zm::add(rho[i], v[i]);
-        }
-        rho_macs.push(Zm::dec(&m[4 + 16 * n..]));
-    }
-    let pub_in = Zm::enc(&(0..n).map(|i| Zm::sub(Zm::from_i128(x[i]), rho[i])).collect::<Vec<_>>());
-    for l in links.iter_mut() {
-        l.send(&pub_in).map_err(|e| e.to_string())?;
-    }
-    Ok(ZClient { rho, rho_macs, y: Vec::new(), plane_reject: None })
+    use mpc::ring::{Arith, Zm};
+    let xz: Vec<(u64, u64)> = x.iter().map(|&v| Zm::from_i128(v)).collect();
+    let rho_ok = mpc::client_masked_input_r::<Zm>(links, &xz)?;
+    Ok(ZClient { rho_ok, y: Vec::new(), plane_reject: None })
 }
 
 impl ZClient {
@@ -648,28 +578,9 @@ impl ZClient {
         (tag, frac, val)
     }
 
-    /// The output's and the input mask's MAC checks in both planes: each key part must agree between its two holders,
-    /// and `sum_p m_p = Delta y` per plane, with the output's planes naming one integer ([`ZClient::open`]).
+    /// Zero-`Delta`-leak verification of the output opening (`MAC2`) and input mask (`RHOS`) in both planes.
     fn check_macs(&self, macs: &[Vec<u8>]) -> bool {
-        use mpc::ring::{Arith, Ring, Zm};
-        if macs.iter().any(|m| m.len() < 36 || (m.len() - 36) != 16 * self.y.len()) || self.y.is_empty() {
-            return false;
-        }
-        let parts: Vec<((u64, u64), (u64, u64), Vec<(u64, u64)>)> = macs.iter().map(|m| (Zm::dec(&m[4..20])[0], Zm::dec(&m[20..36])[0], Zm::dec(&m[36..]))).collect();
-        let mut delta = Zm::zero();
-        for j in 0..3 {
-            // Holder j + 1 reports (Delta_{j+2}, Delta_j); holder j + 2 reports (Delta_j, Delta_{j+1}).
-            let (from1, from2) = (parts[(j + 1) % 3].1, parts[(j + 2) % 3].0);
-            if from1 != from2 {
-                return false;
-            }
-            delta = Zm::add(delta, from1);
-        }
-        let sum3 = |v: &[Vec<(u64, u64)>], i: usize| Zm::add(Zm::add(v[0][i], v[1][i]), v[2][i]);
-        let ym: Vec<Vec<(u64, u64)>> = parts.iter().map(|p| p.2.clone()).collect();
-        let y_ok = (0..self.y.len()).all(|i| sum3(&ym, i) == Zm::mul(delta, self.y[i]));
-        let rho_ok = self.rho_macs.iter().all(|m| m.len() == self.rho.len()) && (0..self.rho.len()).all(|i| sum3(&self.rho_macs, i) == Zm::mul(delta, self.rho[i]));
-        y_ok && rho_ok
+        self.rho_ok && mpc::client_verify_output_macs_r::<mpc::ring::Zm>(&self.y, macs)
     }
 }
 
@@ -791,25 +702,11 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
     } else {
         None
     };
-    let mut rho = vec![0u64; t * D];
-    let mut rho_macs: Vec<Vec<u64>> = Vec::with_capacity(3);
-    for l in links.iter_mut().filter(|_| zc.is_none()) {
-        let m = l.recv().map_err(|e| format!("CUSTODIAN_ABORT before the input mask: {e}"))?;
-        if !m.starts_with(b"RHOS") || m.len() != 4 + 16 * t * D {
-            return Err("CUSTODIAN_ABORT: malformed input-mask message".into());
-        }
-        let v = dec_u64(&m[4..4 + 8 * t * D]);
-        for i in 0..t * D {
-            rho[i] = fp61_add(rho[i], v[i]);
-        }
-        rho_macs.push(dec_u64(&m[4 + 8 * t * D..]));
-    }
-    if zc.is_none() {
-        let pub_in = enc_u64(&(0..t * D).map(|i| fp61_sub(xv_all[i], rho[i])).collect::<Vec<_>>());
-        for l in links.iter_mut() {
-            l.send(&pub_in).map_err(|e| e.to_string())?;
-        }
-    }
+    let fp_rho_ok = if zc.is_none() {
+        mpc::client_masked_input_r::<mpc::ring::Fp61>(&mut links, &xv_all)?
+    } else {
+        true
+    };
     // Receive traced openings, the output, and stats.
     let online_wall_ms: f64;
     let mut stage_cos = Vec::new();
@@ -832,9 +729,9 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
             let _ = std::fs::remove_dir_all(&dir);
             return Err(format!("CUSTODIAN_ABORT exit codes {codes:?}"));
         };
-        if msgs[0].starts_with(b"MACS") {
+        if msgs[0].starts_with(b"MAC2") {
             let ok = match &zc {
-                None => client_mac_check(&y_field, &msgs) && client_rho_check(&msgs, &rho, &rho_macs),
+                None => fp_rho_ok && client_mac_check(&y_field, &msgs),
                 Some(z) => z.check_macs(&msgs),
             };
             client_mac_ok = Some(ok);
@@ -1592,9 +1489,9 @@ fn lora_run(dims: [usize; 4], threads: usize, tamper: Option<(&str, usize)>, wea
         }
     }
     let macs = match recv_all(&mut links) {
-        Ok(m) if m.iter().all(|x| x.starts_with(b"MACS")) => m,
-        Ok(_) => return Err(abort(&mut children, "expected MACS".into())),
-        Err(e) => return Err(abort(&mut children, format!("MACS: {e}"))),
+        Ok(m) if m.iter().all(|x| x.starts_with(b"MAC2")) => m,
+        Ok(_) => return Err(abort(&mut children, "expected MAC2".into())),
+        Err(e) => return Err(abort(&mut children, format!("MAC2: {e}"))),
     };
     let client_mac_ok = client_mac_check(&y_field, &macs);
     let online_ms = t_online.elapsed().as_secs_f64() * 1e3;

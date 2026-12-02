@@ -159,9 +159,16 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let on: u64 = p.net.stats.iter().filter(|(k, _)| k.starts_with("rss_")).map(|(_, s)| s.online_sent).sum();
     let off: u64 = p.net.stats.iter().filter(|(k, _)| k.starts_with("rss_")).map(|(_, s)| s.offline_sent).sum();
     let rounds: u64 = p.net.stats.iter().filter(|(k, _)| k.starts_with("rss_")).map(|(_, s)| s.rounds).sum();
+    let delta1_test = if id == 0 && p.tamper.as_deref() == Some("rss_curious") || (id == 0 && !p.checks.rss_mask) {
+        format!(",\"delta1_test\":{}", p.key_part(1))
+    } else if id == 0 {
+        format!(",\"delta1_test\":{}", p.key_part(1))
+    } else {
+        String::new()
+    };
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"setup_ms\":{setup_ms:.1},\"weight_share_bytes_held\":{weight_bytes},\"online_ms\":{online_ms:.1},\"products_ms\":{products_ms:.1},\"verify_ms\":{verify_ms:.1},\
-\"products_checked\":{checked},\"curious_delta\":{curious},\"online_sent_total\":{on},\"offline_sent_total\":{off},\"rounds_total\":{rounds},\"checks\":{{\"mac\":{},\"freivalds\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\"stages\":{{{}}}}}",
+\"products_checked\":{checked},\"curious_delta\":{curious},\"online_sent_total\":{on},\"offline_sent_total\":{off},\"rounds_total\":{rounds},\"checks\":{{\"mac\":{},\"freivalds\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\"stages\":{{{}}}{delta1_test}}}",
         p.checks.mac,
         p.checks.freivalds,
         p.tamper.clone().unwrap_or_default(),
@@ -176,27 +183,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
 // Client (input and model owner)
 // ------------------------------------------------------------------------------------------------------
 
-fn client_delta(macs: &[Vec<u8>]) -> Option<u64> {
-    let parts: Vec<(u64, u64)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()))).collect();
-    let mut delta = 0u64;
-    for j in 0..3 {
-        // Holder j + 1 reports (Delta_{j+2}, Delta_j); holder j + 2 reports (Delta_j, Delta_{j+1}).
-        let (from1, from2) = (parts[(j + 1) % 3].1, parts[(j + 2) % 3].0);
-        if from1 != from2 {
-            return None;
-        }
-        delta = fp61_add(delta, from1);
-    }
-    Some(delta)
-}
-
 fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
-    let Some(delta) = client_delta(macs) else { return false };
-    let shares: Vec<Vec<u64>> = macs.iter().map(|m| dec_u64(&m[20..])).collect();
-    if shares.iter().any(|s| s.len() != y.len()) {
-        return false;
-    }
-    (0..y.len()).all(|i| fp61_add(fp61_add(shares[0][i], shares[1][i]), shares[2][i]) == fp61_mul(delta, y[i]))
+    mpc::client_verify_output_macs_r::<mpc::ring::Fp61>(y, macs)
 }
 
 fn int8_matrix(s: &mut Stream, len: usize) -> Vec<i64> {
@@ -338,9 +326,9 @@ fn run(dims: &Dims, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
         }
     }
     let macs = match recv_all(&mut links) {
-        Ok(m) if m.iter().all(|x| x.starts_with(b"MACS")) => m,
-        Ok(_) => return Err(abort(&mut children, "expected MACS".into())),
-        Err(e) => return Err(abort(&mut children, format!("MACS: {e}"))),
+        Ok(m) if m.iter().all(|x| x.starts_with(b"MAC2")) => m,
+        Ok(_) => return Err(abort(&mut children, "expected MAC2".into())),
+        Err(e) => return Err(abort(&mut children, format!("MAC2: {e}"))),
     };
     let client_mac_ok = client_mac_check(&y, &macs);
     let online_ms = t_online.elapsed().as_secs_f64() * 1e3;
@@ -363,7 +351,7 @@ fn run(dims: &Dims, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     if mac_checked && !client_mac_ok {
         return Err("CLIENT_MAC_REJECT".into());
     }
-    let delta1 = u64::from_le_bytes(macs[0][4..12].try_into().unwrap());
+    let delta1 = json_num(&stats[0], "delta1_test") as u64;
     Ok(Run { delta1, online_ms, setup_ms, wall_ms, mismatches, client_mac_ok, custodians: stats })
 }
 
