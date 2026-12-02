@@ -253,9 +253,11 @@ def ordered_guess_curve(g, pmf, log2_p_grid, log2_mass_cut=-200.0):
     return out
 
 
-def dual_hybrid(n, q, cap, pmf, sigma_s, sigma_e, g_step=None, quantum=False):
-    """Probability-ordered dual hybrid (see module docstring); returns the cheapest (g, beta, P)."""
-    sieve = 0.265 if quantum else 0.292
+def dual_hybrid(n, q, cap, pmf, sigma_s, sigma_e, g_step=None, quantum=False, quantum_sieve=0.265):
+    """Probability-ordered dual hybrid (see module docstring); returns the cheapest (g, beta, P).
+
+    `quantum_sieve` is the quantum sieving exponent (0.265, or 0.257 for the `spikeQuantum257` Lean rows)."""
+    sieve = quantum_sieve if quantum else 0.292
     c = sigma_s / sigma_e
     log2q = math.log2(q)
     # success probability P from 0.993 down to 2^-120 (finer where the optimum sits)

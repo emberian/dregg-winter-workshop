@@ -856,7 +856,7 @@ mod worstcase_noise_tests {
 
     /// End to end at `K = 1024` under `worstcase_3c`: real 3-custodian encryption at `Delta = 2^21`, the exact
     /// integer product settled, and the distributed decryption with the matching parameters returns every message,
-    /// including both window edges. Decrypting the same ciphertext with the `Delta = 2^20` parameters (tooth) does
+    /// including both window edges. Decrypting the same ciphertext with the `Delta = 2^20` parameters (control) does
     /// not.
     #[test]
     fn worstcase_delta_round_trip_at_k1024() {
@@ -926,7 +926,7 @@ mod tests {
         (0..k).map(|i| ((n - i) as f64).log2() - ((i + 1) as f64).log2()).sum()
     }
 
-    /// Tooth: on every encryption path a key one encryption below its cap is served and charged, and the next
+    /// Control: on every encryption path a key one encryption below its cap is served and charged, and the next
     /// encryption is refused with the exact [`SampleCapExceeded`], charges nothing and issues no batch. Before
     /// the caps every one was served. Covers the single-key path at [`PT6_SINGLE_KEY_ROW_CAP`], the joint path at
     /// [`PT6_JOINT_KEY_ROW_CAP`], and a custodian's share used as a single key, which is charged on its own
@@ -1056,7 +1056,7 @@ mod tests {
         assert!(bits >= PT6_ONE_CORRUPT_MIN_BITS, "one-corrupt estimate 2^{bits} below the 2^{PT6_ONE_CORRUPT_MIN_BITS} floor");
     }
 
-    /// Tooth: a key re-derived from the same seed holds the same secret and the same counter, so a copy
+    /// Control: a key re-derived from the same seed holds the same secret and the same counter, so a copy
     /// filled to the cap refuses the other copy too, single key, share and joint key alike. Before the
     /// ledger every keygen call returned a zero counter and the second copy was served.
     #[test]

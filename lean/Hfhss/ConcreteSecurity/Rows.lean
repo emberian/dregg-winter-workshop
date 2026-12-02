@@ -84,7 +84,7 @@ theorem shareSum_one_corrupt : shareSum cmlweShare 2 = [1, 8, 18, 8, 1] := by de
 theorem shareSum_joint : shareSum cmlweShare 3 = [1, 12, 51, 88, 51, 12, 1] := by decide
 theorem noiseSum_one_corrupt : shareSum cmlweNoise 2 = [1, 12, 38, 12, 1] := by decide
 
-/-- Tooth: the one-corrupt variance is `2/3`, not the single-share `1/3` nor the joint `1`. -/
+/-- Control: the one-corrupt variance is `2/3`, not the single-share `1/3` nor the joint `1`. -/
 theorem rejects_variance_one_corrupt :
     VarianceIs (shareSum cmlweShare 2) 2 3 ∧ ¬ VarianceIs (shareSum cmlweShare 2) 1 3 ∧
       ¬ VarianceIs (shareSum cmlweShare 2) 1 1 := by decide
@@ -97,6 +97,10 @@ def spikeClassical : CostModel := ⟨584, 415, 1, 2, false, false⟩
 
 /-- The same with the quantum sieving exponent `0.265` and Grover over the candidate list. -/
 def spikeQuantum : CostModel := ⟨530, 415, 1, 2, false, true⟩
+
+/-- `spikeQuantum` with the quantum sieving exponent `0.257` of `validationQuantum` in place of
+    `0.265`. The `Everyday80` rows are stated under both. -/
+def spikeQuantum257 : CostModel := ⟨514, 415, 1, 2, false, true⟩
 
 /-- The accounting of `validation/concrete_lattice_estimator.py`, classical: `0.292 β`, dual vector
     `δ^d Vol^(1/d)`, advantage `exp(-2π²τ²)`, the Kannan factor `σ_e` in the primal volume. -/
@@ -112,6 +116,18 @@ def RowBound (P : LweParams) (C : CostModel) (w : List Nat) (X : Nat) (Td Th : N
     (∀ d β : Nat, 0 < d → 50 ≤ β → (Td.1 : K) / (Td.2 : K) ≤ Lattice.dualCost R P C d β) ∧
     (∀ (g d β N : Nat) (mass : K), 0 < d → 50 ≤ β → GuessList w g N mass →
       (Th.1 : K) / (Th.2 : K) ≤ Lattice.hybridCost R P C g d β N mass)
+
+/-- The three thresholds of a `RowBound P C w X Td Th` are each at least `bits`: the primal sieving
+    cost `C.sieveNum / 2000 · X` of the least block size, the dual threshold and the hybrid one. -/
+def MeetsBits (C : CostModel) (X : Nat) (Td Th : Nat × Nat) (bits : Nat) : Prop :=
+  2000 * bits ≤ C.sieveNum * X ∧ bits * Td.2 ≤ Td.1 ∧ bits * Th.2 ≤ Th.1
+
+instance (C : CostModel) (X : Nat) (Td Th : Nat × Nat) (bits : Nat) : Decidable (MeetsBits C X Td Th bits) := by
+  unfold MeetsBits; infer_instance
+
+/-- A row bound whose three thresholds are each at least `bits`, under cost model `C`. -/
+def RowBoundAtLeast (P : LweParams) (C : CostModel) (w : List Nat) (bits : Nat) : Prop :=
+  ∃ (X : Nat) (Td Th : Nat × Nat), RowBound P C w X Td Th ∧ MeetsBits C X Td Th bits
 
 /-- A row bound from the three evaluated checks. -/
 theorem rowBound_of_checks {P : LweParams} {C : CostModel} {w : List Nat} {X : Nat} {Td Th : Nat × Nat}

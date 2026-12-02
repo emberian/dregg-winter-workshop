@@ -285,7 +285,7 @@ def param_sets() -> list[dict]:
         ))
     # Compact Matrix-LWE (`compact_mlwe.rs`, D_LWE = 2560), 5-plane Bonsai (`bonsai_ternary_pouw.rs`,
     # Q5, D_LWE5 = 2560), 4-plane Standard128 (`private_finetune.rs`, Q4, D_LWE = 2560), and Everyday80
-    # (`D = 1216, 1472, 1792`): share P(+-1) = 1/6 each, noise P(+-1) = 1/8 per party, <= 2^16 samples/key.
+    # (`D = 1216, 1536, 1792`): share P(+-1) = 1/6 each, noise P(+-1) = 1/8 per party, <= 2^16 samples/key.
     q4 = 251 * 241 * 239 * 233
     for label, q, n, src in (
         ("compact_mlwe_pt6_n2560", Q_PT6, 2560, "crates/dark-pouw/src/compact_mlwe.rs (D_LWE = 2560, keygen_3custodian, sample_noise)"),
@@ -306,7 +306,7 @@ def param_sets() -> list[dict]:
             ))
     for label, q, n in (
         ("ev80_q4_n1216", q4, 1216),
-        ("ev80_q5_n1472", Q5, 1472),
+        ("ev80_q5_n1536", Q5, 1536),
         ("ev80_q6_n1792", Q_PT6, 1792),
     ):
         sec_pmf = share_sum_pmf(CMLWE_SHARE_PMF, 2)

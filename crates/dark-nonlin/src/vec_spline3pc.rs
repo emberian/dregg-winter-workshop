@@ -52,7 +52,7 @@
 //! `beta_m = r_low^m` for the `r_low` of the authenticated mask (`mask_bound_payload` in
 //! `lean/Hfhss/MaskBinding.lean`: either the payload is `(S mod 2^F)^m`, or it has an entry off `alpha`, which the
 //! `mu` term catches except for at most one `lambda_m` and `K p61` of the `p61^2` pairs `(chi, mu)`:
-//! `vector_support_sound`; tooth `rejects_payload_component_off_support_rejected`, with a `mu = 0` control). The
+//! `vector_support_sound`; control `rejects_payload_component_off_support_rejected`, with a `mu = 0` control). The
 //! vector gate has no dealer-dealt Beaver triples, so its output is bound to the authenticated mask up to the
 //! assumptions in [`crate::mask_bind`] (honest MAC preprocessor; the key dealer may still substitute its own input
 //! share).

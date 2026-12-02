@@ -76,6 +76,17 @@ pub fn random_prime(bits: u64, rng: &mut impl RngCore) -> BigUint {
     }
 }
 
+/// Uniform element of `Z_n^*`. A non-unit `r` makes `r^N` a non-unit mod `N^2`, so the ciphertext
+/// would reveal a factor of `N` to anyone taking a gcd.
+fn sample_unit(n: &BigUint, rng: &mut impl RngCore) -> BigUint {
+    loop {
+        let r = rng.gen_biguint_below(n);
+        if r.gcd(n).is_one() {
+            return r;
+        }
+    }
+}
+
 /// The key holder's secrets (the garbler in a garbled RAM).
 pub struct PaillierSecret {
     pub p: BigUint,
@@ -175,12 +186,7 @@ impl PaillierHss {
 
     /// `Enc(m) = (1 + m N) r^N mod N^2`.
     pub fn enc(&self, m: &BigUint, rng: &mut impl RngCore) -> BigUint {
-        let r = loop {
-            let r = rng.gen_biguint_below(&self.n);
-            if !r.is_zero() && r.gcd(&self.n).is_one() {
-                break r;
-            }
-        };
+        let r = sample_unit(&self.n, rng);
         let g = (BigUint::one() + (m % &self.n) * &self.n) % &self.n2;
         g * r.modpow(&self.n, &self.n2) % &self.n2
     }
@@ -198,12 +204,7 @@ impl PaillierHss {
             .d_enc
             .iter()
             .map(|di| {
-                let r = loop {
-                    let r = rng.gen_biguint_below(&self.n);
-                    if !r.is_zero() {
-                        break r;
-                    }
-                };
+                let r = sample_unit(&self.n, rng);
                 r.modpow(&self.n, &self.n2) * di.modpow(x, &self.n2) % &self.n2
             })
             .collect();
@@ -335,6 +336,20 @@ mod tests {
             let c1 = hss.mul(&ek1, &iw, &m1, base + 2);
             check_mem(&c0, &c1, x * y * w);
         }
+    }
+
+    /// Over a modulus where non-units are common, every sampled value is a unit, and all units occur.
+    #[test]
+    fn encryption_randomness_is_a_unit() {
+        let mut rng = ChaCha20Rng::seed_from_u64(7);
+        let n = BigUint::from(3u32 * 5 * 7);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..4000 {
+            let r = sample_unit(&n, &mut rng);
+            assert!(r < n && r.gcd(&n).is_one(), "r = {r}");
+            seen.insert(r);
+        }
+        assert_eq!(seen.len(), 2 * 4 * 6);
     }
 
     #[test]

@@ -85,7 +85,7 @@ the SPIR-V with different shader compilers, and at the profile shape `K_1 = 8`, 
 correctness (decryption to the exact integer product) is the existing test `ct_x_ct_lora_is_exact_in_both_relin_modes`;
 the gate shows the device computes the same ciphertext.
 
-Teeth: each mutation below must make the gate report a mismatch, and does. A gate that compared nothing, or
+Controls: each mutation below must make the gate report a mismatch, and does. A gate that compared nothing, or
 compared the device with itself, would pass all of them.
 
 | Mutation | Words differing |

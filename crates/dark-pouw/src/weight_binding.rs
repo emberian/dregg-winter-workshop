@@ -514,7 +514,7 @@ mod tests {
         let pf = prove_winning_tile(&job, &h, 0, i as usize, l as usize, j as usize, su as usize, sv as usize);
         let open = ptree.open(&pf);
         assert!(verify_winning_tile_ptq1(&h, &d, &primes, &pf, DigestMode::TurboShake256, u64::MAX, &ptree.record, &open));
-        // #falsifier: flipping any byte in blocks or q rejects.
+        // Falsifier: flipping any byte in blocks or q rejects.
         let mut bad_blk = open.clone();
         bad_blk.blocks[0] ^= 1;
         assert!(!verify_winning_tile_ptq1(&h, &d, &primes, &pf, DigestMode::TurboShake256, u64::MAX, &ptree.record, &bad_blk));

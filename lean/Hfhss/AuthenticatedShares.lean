@@ -30,7 +30,7 @@ evaluators `a`, `b` of dealer `d` is checked with the pair split `k_a = Δ_d + �
 
 namespace Hfhss
 
-elab "#falsifier_as " id:ident : command => do
+elab "#counterexample_as " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
   Hfhss.checkFalsifier id declName
 
@@ -236,20 +236,20 @@ theorem rejects_mac_check_discriminates :
 
 end AuthShares
 
-#falsifier_as AuthShares.dealt_mac_sum
-#falsifier_as AuthShares.auth_pair_mac_sum
-#falsifier_as AuthShares.auth3_mac_sum
-#falsifier_as AuthShares.beaver_mac_sum
-#falsifier_as AuthShares.pair_check_honest
-#falsifier_as FinFieldSpec.mac_forgery_le_one
-#falsifier_as FinFieldSpec.mac_only_error_rejected
-#falsifier_as FinFieldSpec.mac_stream_forgery_le_one
-#falsifier_as FinFieldSpec.forgery_with_known_key
-#falsifier_as FinFieldSpec.sacrifice_t_le_one
-#falsifier_as FinFieldSpec.sacrifice_tau_le_one
-#falsifier_as AuthShares.sacrifice_residual_eq
-#falsifier_as AuthShares.mac_stream_forgery_fp61
-#falsifier_as AuthShares.rejects_mac_check_discriminates
+#counterexample_as AuthShares.dealt_mac_sum
+#counterexample_as AuthShares.auth_pair_mac_sum
+#counterexample_as AuthShares.auth3_mac_sum
+#counterexample_as AuthShares.beaver_mac_sum
+#counterexample_as AuthShares.pair_check_honest
+#counterexample_as FinFieldSpec.mac_forgery_le_one
+#counterexample_as FinFieldSpec.mac_only_error_rejected
+#counterexample_as FinFieldSpec.mac_stream_forgery_le_one
+#counterexample_as FinFieldSpec.forgery_with_known_key
+#counterexample_as FinFieldSpec.sacrifice_t_le_one
+#counterexample_as FinFieldSpec.sacrifice_tau_le_one
+#counterexample_as AuthShares.sacrifice_residual_eq
+#counterexample_as AuthShares.mac_stream_forgery_fp61
+#counterexample_as AuthShares.rejects_mac_check_discriminates
 
 end Hfhss
 

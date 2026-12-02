@@ -17,8 +17,14 @@
 //!   offset-binary planes `beta`, and query masks: any 2 colluding custodians hold independent
 //!   uniform shares with zero information about the third custodian's share.
 //! - Independent OS-entropy `alpha_i : B61Ext5` MAC key shares per custodian (`p61^5 > 2^304`),
-//!   authenticated via pairwise post-quantum RLWE 1-out-of-2 base OTs and forward-ratcheted IKNP
-//!   `B61Ext5` COPEe / Beaver correlations ([`crate::ole`]) with zero replicated pair seeds.
+//!   authenticated via pairwise post-quantum RLWE 1-out-of-2 base OTs and forward-ratcheted,
+//!   KOS15-checked OT-extension `B61Ext5` COPEe / Beaver correlations ([`crate::ole`]) with zero
+//!   replicated pair seeds.
+//! - Any abort inside `INGEST_COMMIT`, `QUERY` or `REVOKE` (failed MAC check, failed triple
+//!   sacrifice, failed KOS15 check, malformed or missing peer message) destroys the realm for
+//!   good: its OT-extension endpoints, MAC key share and shares are zeroized and every later
+//!   command on that realm id answers [`RealmPoisoned`]. A custodian that could make an honest
+//!   peer abort and then continue with the same keys could test one guess about them per abort.
 //! - Interactive 3-party OS-entropy zero-sum refresh (`rho_0 + rho_1 + rho_2 = 0`) on revocation,
 //!   achieving 2-corrupt RAM-snapshot unrecoverability of erased episodes.
 //! - Salted, domain-separated `commit_reveal` on all challenge seeds, openings, MAC checks,
@@ -29,7 +35,7 @@
 //!   Ed25519 custodian attestations against the expected committee).
 //! - Production `serve()` exposes NO share-dumping audit or fault-injection wire commands.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -63,8 +69,52 @@ pub const ERASURE_RECEIPT_CORE_BYTES: usize = 16 + 3 * (32 + 4 * 40 + 32);
 /// Bytes of the full custodian-attested [`ErasureReceipt`] (`1,072 B`):
 /// `688 B` algebraic core + `3 * 32 B` `prev_commits` + `3 * 32 B` Ed25519 pubkeys + `3 * 64 B` Ed25519 signatures.
 pub const ERASURE_RECEIPT_BYTES: usize = ERASURE_RECEIPT_CORE_BYTES + 3 * 32 + 3 * 32 + 3 * 64;
-/// Domain separation string for the 3-custodian Ed25519 attestation digest.
-pub const ERASURE_ATTEST_DOMAIN: &[u8] = b"hfhss/plastic-memory/erasure-attest/v3";
+/// Domain separation string for the 3-custodian Ed25519 attestation digest. Identical to
+/// `dreggference-wire::erasure::ERASURE_ATTEST_DOMAIN`, so one signature verifies in both.
+pub const ERASURE_ATTEST_DOMAIN: &[u8] = b"dreggference/erasure-attest/v4";
+
+/// Settlement context every custodian binds into its erasure attestation: the settlement program
+/// id and the job the erasure belongs to. A receipt signed for one scope does not verify under
+/// another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErasureScope {
+    pub program: [u8; 32],
+    pub job_id: u64,
+}
+
+/// A realm that aborted and was destroyed. Every later command on that realm id fails with this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RealmPoisoned {
+    pub realm: u64,
+}
+
+impl std::fmt::Display for RealmPoisoned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "realm {} was destroyed after an abort", self.realm)
+    }
+}
+
+impl std::error::Error for RealmPoisoned {}
+
+/// The [`RealmPoisoned`] carried by `err`, if that is what it is.
+pub fn realm_poisoned(err: &io::Error) -> Option<RealmPoisoned> {
+    err.get_ref()?.downcast_ref::<RealmPoisoned>().copied()
+}
+
+/// Reply a custodian sends for any command on a poisoned realm. No other reply starts with
+/// `0xFF`, so the owner can recognise it whatever command it sent.
+const POISONED_REPLY_TAG: &[u8] = b"\xFFhfhss/pm/realm-poisoned/v1";
+
+fn poisoned_reply(realm: u64) -> Vec<u8> {
+    let mut out = POISONED_REPLY_TAG.to_vec();
+    out.extend_from_slice(&realm.to_le_bytes());
+    out
+}
+
+fn parse_poisoned_reply(reply: &[u8]) -> Option<u64> {
+    let realm = reply.strip_prefix(POISONED_REPLY_TAG)?;
+    Some(u64::from_le_bytes(realm.try_into().ok()?))
+}
 
 pub mod cmd {
     pub const SETUP: u8 = 1;
@@ -144,10 +194,17 @@ pub struct AVec {
     pub m: Vec<Ext5>,
 }
 
-impl Drop for AVec {
-    fn drop(&mut self) {
+impl Zeroize for AVec {
+    fn zeroize(&mut self) {
         self.v.zeroize();
         for tag in &mut self.m { tag.0.zeroize(); }
+        self.m.clear();
+    }
+}
+
+impl Drop for AVec {
+    fn drop(&mut self) {
+        self.zeroize();
     }
 }
 
@@ -236,6 +293,10 @@ pub enum Fault {
     RushingForgery,
     /// Perturbs an authenticated query score before returning to the owner.
     TamperQueryScore,
+    /// As OT-extension receiver, flips row 0 of every column in the mask in each extension
+    /// message, so that row's choice bit differs between columns (a guess that the peer's
+    /// `delta` is zero on the mask).
+    InconsistentChoiceColumns(u128),
 }
 
 /// Post-shutdown local snapshot returned ONLY to in-process test harnesses on clean `SHUTDOWN`.
@@ -259,13 +320,80 @@ struct Realm {
     pending_query_batch: Option<u64>,
     // The last successful state transition can be acknowledged again on a live link.
     // Keep only the public signed response, never an erased episode or its shares.
-    last_revoke: Option<(u64, Vec<u8>)>,
+    last_revoke: Option<(u64, ErasureScope, Vec<u8>)>,
+}
+
+impl Zeroize for Realm {
+    fn zeroize(&mut self) {
+        self.head_salt.zeroize();
+        self.alpha.0.zeroize();
+        self.ole.zeroize();
+        self.agg_u.zeroize();
+        self.agg_v.zeroize();
+        for episode in self.table.values_mut() {
+            episode.u.zeroize();
+            episode.v.zeroize();
+        }
+        self.table.clear();
+        self.reserved_batches.clear();
+        self.pending_query_batch = None;
+        self.next_batch = 0;
+    }
 }
 
 impl Drop for Realm {
     fn drop(&mut self) {
-        self.head_salt.zeroize();
-        self.alpha.0.zeroize();
+        self.zeroize();
+    }
+}
+
+/// What a realm command decided once its protocol body ran to the end.
+enum Step {
+    /// The realm stays live; send this reply.
+    Keep(Vec<u8>),
+    /// A check failed in a way every custodian saw. Destroy the realm, then send this reply.
+    Destroy(Vec<u8>),
+}
+
+/// Live realms and the ids of destroyed ones.
+#[derive(Default)]
+struct RealmTable {
+    live: HashMap<u64, Realm>,
+    poisoned: BTreeSet<u64>,
+}
+
+impl RealmTable {
+    fn missing(&self, realm: u64) -> io::Error {
+        if self.poisoned.contains(&realm) {
+            io::Error::new(io::ErrorKind::InvalidData, RealmPoisoned { realm })
+        } else {
+            invalid("unknown realm")
+        }
+    }
+
+    fn get(&self, realm: u64) -> io::Result<&Realm> {
+        self.live.get(&realm).ok_or_else(|| self.missing(realm))
+    }
+
+    fn get_mut(&mut self, realm: u64) -> io::Result<&mut Realm> {
+        if !self.live.contains_key(&realm) {
+            return Err(self.missing(realm));
+        }
+        Ok(self.live.get_mut(&realm).expect("checked"))
+    }
+
+    /// Hand the realm to a protocol body. Its id is recorded as poisoned from this moment, so
+    /// every way out of the body other than [`RealmTable::check_in`] (an error return, an early
+    /// return, a panic) leaves it destroyed.
+    fn check_out(&mut self, realm: u64) -> io::Result<Realm> {
+        let rm = self.live.remove(&realm).ok_or_else(|| self.missing(realm))?;
+        self.poisoned.insert(realm);
+        Ok(rm)
+    }
+
+    fn check_in(&mut self, realm: u64, rm: Realm) {
+        self.poisoned.remove(&realm);
+        self.live.insert(realm, rm);
     }
 }
 
@@ -292,6 +420,15 @@ impl Realm {
         append(0, &self.agg_u, &self.agg_v);
         for (&eid, ep) in &self.table { append(eid, &ep.u, &ep.v); }
         commit(&bytes)
+    }
+
+    fn is_wiped(&self) -> bool {
+        self.head_salt == [0u8; 32]
+            && self.alpha == Ext5::ZERO
+            && self.ole.is_zeroized()
+            && self.agg_u.v.is_empty()
+            && self.agg_v.v.is_empty()
+            && self.table.is_empty()
     }
 
     fn snapshot(&self) -> PlasticRealmSnapshot {
@@ -741,9 +878,12 @@ pub fn erasure_transcript_tag(id: usize, realm: u64, target: u64, prev_commits: 
     h.digest32()
 }
 
-/// Canonical 32-byte attestation digest signed by all 3 custodians over:
-/// `(realm, target, prev_commits, commits, core_688_receipt_digest)`.
+/// Canonical 32-byte attestation digest signed by all 3 custodians:
+/// `TurboSHAKE256(0x23; ERASURE_ATTEST_DOMAIN || program || job_id || realm || target ||
+/// prev_commits || commits || TurboSHAKE256(0x23; core_688))`, integers 8-byte little-endian.
+/// Byte-identical to `dreggference-wire::erasure::erasure_attestation_digest`.
 pub fn erasure_attestation_digest(
+    scope: &ErasureScope,
     realm: u64,
     target: u64,
     prev_commits: &[[u8; 32]; 3],
@@ -753,7 +893,11 @@ pub fn erasure_attestation_digest(
     debug_assert_eq!(core_receipt_bytes.len(), ERASURE_RECEIPT_CORE_BYTES);
     let core_digest = commit(core_receipt_bytes);
     let mut h = TurboShake256::new(ds::COMMIT);
-    h.absorb(ERASURE_ATTEST_DOMAIN).absorb_u64(realm).absorb_u64(target);
+    h.absorb(ERASURE_ATTEST_DOMAIN)
+        .absorb(&scope.program)
+        .absorb_u64(scope.job_id)
+        .absorb_u64(realm)
+        .absorb_u64(target);
     for c in prev_commits {
         h.absorb(c);
     }
@@ -870,9 +1014,10 @@ impl ErasureReceipt {
     ///    custodian's state commitment to transition (`commits[i] != prev_commits[i]`).
     /// 3. Enforces committee membership (`custodian_pks == expected_custodians`, all distinct non-zero).
     /// 4. Verifies all 3 strict Ed25519 signatures (`verify_strict`, rejecting small-order/malleable
-    ///    signatures) over [`erasure_attestation_digest`].
+    ///    signatures) over [`erasure_attestation_digest`] for `scope`.
     pub fn verify(
         &self,
+        scope: &ErasureScope,
         expected_custodians: &[[u8; 32]; 3],
         expected_prev_commits: &[[u8; 32]; 3],
     ) -> Result<(), ErasureReject> {
@@ -896,13 +1041,28 @@ impl ErasureReceipt {
         {
             return Err(ErasureReject::CustodianMismatch);
         }
-        let msg = self.attestation_digest();
+        let msg = self.attestation_digest(scope);
         for i in 0..3 {
             let vk = VerifyingKey::from_bytes(&expected_custodians[i]).map_err(|_| ErasureReject::CustodianMismatch)?;
             let sig = Signature::from_bytes(&self.signatures[i]);
             vk.verify_strict(&msg, &sig).map_err(|_| ErasureReject::InvalidSignature)?;
         }
         Ok(())
+    }
+
+    /// [`Self::verify`] plus the rule `dreggference-wire::erasure::ErasureReceipt::verify`
+    /// applies before anything else: a settled job erases the realm and episode numbered by its
+    /// own job id (`realm == target == scope.job_id`).
+    pub fn verify_settlement(
+        &self,
+        scope: &ErasureScope,
+        expected_custodians: &[[u8; 32]; 3],
+        expected_prev_commits: &[[u8; 32]; 3],
+    ) -> Result<(), ErasureReject> {
+        if self.realm != scope.job_id || self.target != scope.job_id {
+            return Err(ErasureReject::TranscriptBinding);
+        }
+        self.verify(scope, expected_custodians, expected_prev_commits)
     }
 
     pub fn opened_state_fingerprint(&self) -> Ext5 {
@@ -919,9 +1079,9 @@ impl ErasureReceipt {
         commit(&self.to_core_bytes())
     }
 
-    /// Canonical 32-byte attestation digest signed by all 3 custodians.
-    pub fn attestation_digest(&self) -> [u8; 32] {
-        erasure_attestation_digest(self.realm, self.target, &self.prev_commits, &self.commits, &self.to_core_bytes())
+    /// Canonical 32-byte attestation digest signed by all 3 custodians for `scope`.
+    pub fn attestation_digest(&self, scope: &ErasureScope) -> [u8; 32] {
+        erasure_attestation_digest(scope, self.realm, self.target, &self.prev_commits, &self.commits, &self.to_core_bytes())
     }
 
     /// Full `1,072 B` attested binary wire encoding (`688 B` core || `prev_commits` || `custodian_pks` || `signatures`).
@@ -1063,18 +1223,23 @@ pub struct PlasticCustodianState {
     realm: u64,
     context: [u8; 32],
     checkpoint: [u8; 32],
-    realms: HashMap<u64, Realm>,
+    realms: RealmTable,
 }
 
 impl PlasticCustodianState {
     /// Context must commit to the authenticated owner, deployment and ordered committee.
     pub fn new(operator: [u8; 32], role: usize, realm: u64, context: [u8; 32], checkpoint: [u8; 32]) -> Self {
-        Self { operator, role, realm, context, checkpoint, realms: HashMap::new() }
+        Self { operator, role, realm, context, checkpoint, realms: RealmTable::default() }
     }
 
     /// Local in-process snapshot of `realm` (never reachable via any wire command).
     pub fn realm_snapshot(&self, realm: u64) -> Option<PlasticRealmSnapshot> {
-        self.realms.get(&realm).map(Realm::snapshot)
+        self.realms.live.get(&realm).map(Realm::snapshot)
+    }
+
+    /// True once `realm` aborted and was destroyed.
+    pub fn realm_is_poisoned(&self, realm: u64) -> bool {
+        self.realms.poisoned.contains(&realm)
     }
 }
 
@@ -1083,7 +1248,7 @@ pub struct PlasticCustodian {
     mesh: Mesh,
     owner: Link,
     scope: Option<(u64, [u8; 32], [u8; 32])>,
-    realms: HashMap<u64, Realm>,
+    realms: RealmTable,
     rng: OsEntropy,
     signing_key: SigningKey,
     fault: Fault,
@@ -1127,7 +1292,7 @@ impl PlasticCustodian {
             mesh: Mesh { id, peers },
             scope: None,
             owner: Link::new(o),
-            realms: HashMap::new(),
+            realms: RealmTable::default(),
             rng: OsEntropy::open()?,
             signing_key,
             fault,
@@ -1146,11 +1311,13 @@ impl PlasticCustodian {
     /// Runs until `SHUTDOWN` and returns a local snapshot to the spawning test thread only.
     pub fn serve_with_snapshot(mut self) -> io::Result<HashMap<u64, PlasticRealmSnapshot>> {
         self.serve_inner()?;
-        Ok(self.realms.iter().map(|(&id, rm)| (id, rm.snapshot())).collect())
+        Ok(self.realms.live.iter().map(|(&id, rm)| (id, rm.snapshot())).collect())
     }
 
     /// Attach an authenticated transport to its existing operator-owned realm.
-    /// State survives transport errors. Repeated setup of an existing realm fails.
+    /// A live realm survives the loss of a transport between commands; a realm whose command
+    /// aborted is destroyed and stays poisoned in `state`. Repeated setup of an existing or
+    /// poisoned realm fails.
     pub fn serve_with_state(mut self, state: &mut PlasticCustodianState, context: [u8; 32]) -> io::Result<()> {
         if self.verifying_key_bytes() != state.operator || self.mesh.id != state.role || context != state.context {
             return Err(invalid("custody state identity"));
@@ -1172,34 +1339,75 @@ impl PlasticCustodian {
                     return Err(invalid("foreign custody realm"));
                 }
             }
-            let reply = match command {
-                cmd::SETUP => self.setup(&mut r)?,
-                cmd::INGEST_MASK => self.ingest_mask(&mut r)?,
-                cmd::INGEST_COMMIT => self.ingest_commit(&mut r)?,
-                cmd::QUERY_MASK => self.query_mask(&mut r)?,
-                cmd::QUERY => self.query(&mut r)?,
-                cmd::REVOKE => self.revoke(&mut r)?,
+            let outcome = match command {
+                cmd::SETUP => self.setup(&mut r),
+                cmd::INGEST_MASK => self.ingest_mask(&mut r),
+                cmd::INGEST_COMMIT => self.ingest_commit(&mut r),
+                cmd::QUERY_MASK => self.query_mask(&mut r),
+                cmd::QUERY => self.query(&mut r),
+                cmd::REVOKE => self.revoke(&mut r),
                 cmd::SHUTDOWN => {
                     self.owner.send(&W::default().u8(1).0)?;
                     return Ok(());
                 }
                 _ => return Err(invalid("unknown command")),
             };
+            let reply = match outcome {
+                Ok(reply) => reply,
+                // Raised by the realm lookup alone, before any peer message of this command, so
+                // the mesh is still in step and the custodian can keep serving its other realms.
+                Err(error) => match realm_poisoned(&error) {
+                    Some(poisoned) => poisoned_reply(poisoned.realm),
+                    None => return Err(error),
+                },
+            };
             self.owner.send(&reply)?;
         }
     }
 
-    fn realm(&mut self, id: u64) -> io::Result<&mut Realm> {
-        self.realms.get_mut(&id).ok_or_else(|| invalid("unknown realm"))
+    /// Run the interactive body of a realm command with the realm taken out of the table. The
+    /// realm goes back only when the body returns [`Step::Keep`]; on [`Step::Destroy`], on any
+    /// error and on unwinding it is dropped (which zeroizes it) and its id stays poisoned.
+    fn with_realm(
+        &mut self,
+        realm: u64,
+        body: impl FnOnce(&mut Self, &mut Realm) -> io::Result<Step>,
+    ) -> io::Result<Vec<u8>> {
+        let mut rm = self.realms.check_out(realm)?;
+        match body(self, &mut rm) {
+            Ok(Step::Keep(reply)) => {
+                self.realms.check_in(realm, rm);
+                Ok(reply)
+            }
+            Ok(Step::Destroy(reply)) => {
+                Self::destroy(rm);
+                Ok(reply)
+            }
+            Err(error) => {
+                Self::destroy(rm);
+                Err(error)
+            }
+        }
+    }
+
+    fn destroy(mut rm: Realm) {
+        rm.zeroize();
+        debug_assert!(rm.is_wiped());
     }
 
     fn setup(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
         let realm = r.u64()?;
-        if self.realms.contains_key(&realm) {
+        if self.realms.live.contains_key(&realm) {
             return Err(invalid("realm exists"));
         }
+        if self.realms.poisoned.contains(&realm) {
+            return Err(self.realms.missing(realm));
+        }
         let alpha = sample_ext5_os(&mut self.rng);
-        let ole = PeerOleMesh::setup(&mut self.mesh, &mut self.rng, realm)?;
+        let mut ole = PeerOleMesh::setup(&mut self.mesh, &mut self.rng, realm)?;
+        if let Fault::InconsistentChoiceColumns(columns) = self.fault {
+            ole.inject_inconsistent_choice_columns(columns);
+        }
         let mut head_salt = self.rng.seed32();
         if let Some((_, context, checkpoint)) = self.scope {
             let mut preimage = Zeroizing::new(b"pm/operator-realm/v1".to_vec());
@@ -1224,7 +1432,7 @@ impl PlasticCustodian {
         let init_commit = rm.state_head();
         rm.chain_heads = self.mesh.state_heads(&mut self.rng, b"pm/setup-heads", &init_commit)?;
         let context = head_context(&[0; 32], &rm.chain_heads, &[]);
-        self.realms.insert(realm, rm);
+        self.realms.live.insert(realm, rm);
         let pk = self.verifying_key_bytes();
         let mut reply = W::default().u64(0u64).bytes(&pk).bytes(&init_commit).0;
         let msg = head_digest(cmd::SETUP, realm, 0, self.mesh.id, &context, &reply);
@@ -1234,7 +1442,7 @@ impl PlasticCustodian {
 
     fn ingest_mask(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
         let (realm, eid) = (r.u64()?, r.u64()?);
-        let rm = self.realm(realm)?;
+        let rm = self.realms.get_mut(realm)?;
         if rm.table.contains_key(&eid) || rm.reserved_batches.contains_key(&eid) {
             return Err(invalid("episode exists"));
         }
@@ -1258,13 +1466,30 @@ impl PlasticCustodian {
         if u_i.len() != DK || v_i.len() != DK || b_i.len() != NBITS {
             return Err(invalid("ingest payload"));
         }
+        // Refusals that depend only on the owner's request are decided before the realm is
+        // checked out, so they do not destroy it.
+        if self.realms.get(realm)?.table.contains_key(&eid) {
+            return Err(invalid("episode exists"));
+        }
+        self.with_realm(realm, |this, rm| this.ingest_commit_body(rm, realm, eid, &u_i, &v_i, &b_i))
+    }
+
+    fn ingest_commit_body(
+        &mut self,
+        rm: &mut Realm,
+        realm: u64,
+        eid: u64,
+        u_i: &[u64],
+        v_i: &[u64],
+        b_i: &[u64],
+    ) -> io::Result<Step> {
         let id = self.mesh.id;
         let seed = self.rng.seed32();
 
         // Commit to each custodian's private share (never revealing u_i, v_i, b_i).
         let share_salt = Zeroizing::new(self.rng.seed32());
         let mut share_bytes = Zeroizing::new(Vec::with_capacity((2 * DK + NBITS) * 8));
-        for s in [&*u_i, &*v_i, &*b_i] {
+        for s in [u_i, v_i, b_i] {
             for &w in s {
                 share_bytes.extend_from_slice(&w.to_le_bytes());
             }
@@ -1277,17 +1502,13 @@ impl PlasticCustodian {
         let eps_commit = commit(&c_all.concat());
 
         let (b, alpha, u_claim, v_claim, beta) = {
-            let rm = self.realms.get_mut(&realm).ok_or_else(|| invalid("unknown realm"))?;
-            if rm.table.contains_key(&eid) {
-                return Err(invalid("episode exists"));
-            }
             let b = rm.reserved_batches.remove(&eid).unwrap_or_else(|| rm.take_batch());
             let alpha = rm.alpha;
             let mut flat_in = Zeroizing::new(Vec::with_capacity(2 * DK + NBITS));
-            flat_in.extend_from_slice(&u_i);
-            flat_in.extend_from_slice(&v_i);
-            flat_in.extend_from_slice(&b_i);
-            let flat_mac = rm.ole.authenticate_batch(&mut self.mesh, alpha, &flat_in)?;
+            flat_in.extend_from_slice(u_i);
+            flat_in.extend_from_slice(v_i);
+            flat_in.extend_from_slice(b_i);
+            let flat_mac = rm.ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &flat_in)?;
             let u_claim = Self::slice_avec(&flat_in, &flat_mac, 0, DK);
             let v_claim = Self::slice_avec(&flat_in, &flat_mac, DK, DK);
             let beta = Self::slice_avec(&flat_in, &flat_mac, 2 * DK, NBITS);
@@ -1307,10 +1528,9 @@ impl PlasticCustodian {
         let (chi, rho, gamma) = ingest_challenges(&tr);
 
         let (bx, by, nxx, nxy, nux, nuy, prod_b, prod_nx, prod_nu) = {
-            let rm = self.realms.get_mut(&realm).ok_or_else(|| invalid("unknown realm"))?;
             let total_rand = 3 * NBITS + 6 * DK;
             let rv = Zeroizing::new(sample_fps_os(&mut self.rng, total_rand));
-            let rm_macs = rm.ole.authenticate_batch(&mut self.mesh, alpha, &rv)?;
+            let rm_macs = rm.ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &rv)?;
             let mut off = 0;
             let mut take = |len: usize| -> AVec {
                 let out = Self::slice_avec(&rv, &rm_macs, off, len);
@@ -1444,7 +1664,6 @@ impl PlasticCustodian {
         for bytes in &all { s_t = s_t.add(canonical_ext(bytes)?); }
         let mut reject = ingest_verdict(s_t, totals[0], totals[3], totals[1]);
         if reject.is_none() && totals[2] > DK as u64 * 255 * 255 { reject = Some(IngestReject::Inconsistent); }
-        let rm = self.realms.get_mut(&realm).ok_or_else(|| invalid("unknown realm"))?;
         let prev_head = rm.chain_heads[id];
         if rm.state_head() != prev_head { return Err(invalid("live ingest head changed")); }
         let mut state_commit = prev_head;
@@ -1453,19 +1672,12 @@ impl PlasticCustodian {
             rm.agg_v.add_assign(&v_claim);
             rm.table.insert(eid, Rank1Episode { u: u_claim, v: v_claim });
             state_commit = rm.state_head();
-            let next = self.mesh.state_heads(&mut self.rng, b"pm/ingest-heads", &state_commit)
-                .and_then(|heads| if (0..3).all(|i| heads[i] != rm.chain_heads[i]) {
-                    Ok(heads)
-                } else { Err(invalid("unchanged ingest head")) });
-            match next {
-                Ok(heads) => { rm.chain_heads = heads; rm.last_revoke = None; }
-                Err(error) => {
-                    let pending = rm.table.remove(&eid).expect("inserted episode");
-                    rm.agg_u.sub_assign(&pending.u);
-                    rm.agg_v.sub_assign(&pending.v);
-                    return Err(error);
-                }
+            let heads = self.mesh.state_heads(&mut self.rng, b"pm/ingest-heads", &state_commit)?;
+            if (0..3).any(|i| heads[i] == rm.chain_heads[i]) {
+                return Err(invalid("unchanged ingest head"));
             }
+            rm.chain_heads = heads;
+            rm.last_revoke = None;
         }
         let mut reply = W::default()
             .u8(IngestReject::code(reject))
@@ -1482,12 +1694,14 @@ impl PlasticCustodian {
         let context = head_context(&prev_head, &rm.chain_heads, &totals);
         let msg = head_digest(cmd::INGEST_COMMIT, realm, eid, id, &context, &reply);
         reply.extend_from_slice(&self.signing_key.sign(&msg).to_bytes());
-        Ok(reply)
+        // A failed MAC check means a custodian deviated. The other verdicts say the owner's
+        // episode is not a valid update; they leave the realm as it was.
+        Ok(if reject == Some(IngestReject::MacCheck) { Step::Destroy(reply) } else { Step::Keep(reply) })
     }
 
     fn query_mask(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
         let realm = r.u64()?;
-        let rm = self.realm(realm)?;
+        let rm = self.realms.get_mut(realm)?;
         let b = rm.take_batch();
         rm.pending_query_batch = Some(b);
         Ok(W::default().u64(b).0)
@@ -1508,11 +1722,11 @@ impl PlasticCustodian {
     ) -> io::Result<Option<(Vec<u64>, Vec<Ext5>)>> {
         let n = ys.len();
         let ys_refs: Vec<&[u64]> = ys.iter().map(|y| y.v.as_slice()).collect();
-        let (z1, z2) = ole.dot2_shares(mesh, &x.v, &x2.v, &ys_refs)?;
+        let (z1, z2) = ole.dot2_shares(mesh, rng, &x.v, &x2.v, &ys_refs)?;
         let mut z_val = Vec::with_capacity(2 * n);
         z_val.extend_from_slice(&z1);
         z_val.extend_from_slice(&z2);
-        let mut z_mac = ole.authenticate_batch(mesh, alpha, &z_val)?;
+        let mut z_mac = ole.authenticate_batch(mesh, rng, alpha, &z_val)?;
 
         let chal_seed = rng.seed32();
         let chal_all = mesh.commit_reveal(rng, b"pm/dot-chal", &chal_seed, false)?;
@@ -1585,16 +1799,16 @@ impl PlasticCustodian {
         len: usize,
     ) -> io::Result<Option<(AVec, AVec, Vec<u64>, Vec<Ext5>)>> {
         let rv = Zeroizing::new(sample_fps_os(&mut self.rng, 3 * len));
-        let rm_macs = ole.authenticate_batch(&mut self.mesh, alpha, &rv)?;
+        let rm_macs = ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &rv)?;
         let a1 = Self::slice_avec(&rv, &rm_macs, 0, len);
         let a2 = Self::slice_avec(&rv, &rm_macs, len, len);
         let bv = Self::slice_avec(&rv, &rm_macs, 2 * len, len);
 
-        let (c1, c2) = ole.elem2_shares(&mut self.mesh, &a1.v, &a2.v, &bv.v)?;
+        let (c1, c2) = ole.elem2_shares(&mut self.mesh, &mut self.rng, &a1.v, &a2.v, &bv.v)?;
         let mut c_val = Vec::with_capacity(2 * len);
         c_val.extend_from_slice(&c1);
         c_val.extend_from_slice(&c2);
-        let mut c_mac = ole.authenticate_batch(&mut self.mesh, alpha, &c_val)?;
+        let mut c_mac = ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &c_val)?;
 
         let chal_seed = self.rng.seed32();
         let chal_all = self.mesh.commit_reveal(&mut self.rng, b"pm/mul-chal", &chal_seed, false)?;
@@ -1665,21 +1879,27 @@ impl PlasticCustodian {
         if q_i.len() != DK || r_i.len() != n_cands || cands.iter().any(|c| c.len() != DK) {
             return Err(invalid("query payload"));
         }
+        self.with_realm(realm, |this, rm| this.query_body(rm, realm, &q_i, &r_i, &cands))
+    }
+
+    fn query_body(
+        &mut self,
+        rm: &mut Realm,
+        realm: u64,
+        q_i: &[u64],
+        r_i: &[u64],
+        cands: &[Vec<u64>],
+    ) -> io::Result<Step> {
+        let n_cands = cands.len();
         let id = self.mesh.id;
-        let mut rm = self.realms.remove(&realm).ok_or_else(|| invalid("unknown realm"))?;
+        let rejected = || Step::Destroy(W::default().u8(0).0);
         let b = rm.pending_query_batch.take().unwrap_or_else(|| rm.take_batch());
         let alpha = rm.alpha;
 
         let mut qr_in = Zeroizing::new(Vec::with_capacity(DK + n_cands));
-        qr_in.extend_from_slice(&q_i);
-        qr_in.extend_from_slice(&r_i);
-        let qr_mac = match rm.ole.authenticate_batch(&mut self.mesh, alpha, &qr_in) {
-            Ok(m) => m,
-            Err(e) => {
-                self.realms.insert(realm, rm);
-                return Err(e);
-            }
-        };
+        qr_in.extend_from_slice(q_i);
+        qr_in.extend_from_slice(r_i);
+        let qr_mac = rm.ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &qr_in)?;
         let xq = Self::slice_avec(&qr_in, &qr_mac, 0, DK);
         let out_mask = Self::slice_avec(&qr_in, &qr_mac, DK, n_cands);
 
@@ -1687,7 +1907,6 @@ impl PlasticCustodian {
         let num_e = eids.len();
 
         if num_e == 0 {
-            self.realms.insert(realm, rm);
             // Score is 0 for all candidates; open [0 + out_mask] with SPDZ MAC check.
             let u_all_b = self.mesh.commit_reveal(&mut self.rng, b"pm/q-u0", &fp_bytes(&out_mask.v), false)?;
             let mut u_open = vec![0u64; n_cands];
@@ -1705,23 +1924,17 @@ impl PlasticCustodian {
             let sigma = mac_check_term(&mut chi_u, alpha, &u_open, &out_mask.m);
             let rev = self.mesh.commit_reveal(&mut self.rng, b"pm/q-sig0", &sigma.to_bytes(), self.fault == Fault::RushingForgery)?;
             if sum_canonical_ext(&rev)? != Ext5::ZERO {
-                return Ok(W::default().u8(0).0);
+                return Ok(rejected());
             }
             if self.fault == Fault::TamperQueryScore && !u_open.is_empty() {
                 u_open[0] = field::add(u_open[0], 1);
             }
-            return Ok(W::default().u8(1).fps(&u_open).0);
+            return Ok(Step::Keep(W::default().u8(1).fps(&u_open).0));
         }
 
         // Step 1: Authenticated dot products [b_e] = <[V_e], [xq]> via 3-of-3 Beaver masks (tx, tys).
         let dot_rand = Zeroizing::new(sample_fps_os(&mut self.rng, (2 + num_e) * DK));
-        let dot_macs = match rm.ole.authenticate_batch(&mut self.mesh, alpha, &dot_rand) {
-            Ok(m) => m,
-            Err(e) => {
-                self.realms.insert(realm, rm);
-                return Err(e);
-            }
-        };
+        let dot_macs = rm.ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &dot_rand)?;
         let tx = Self::slice_avec(&dot_rand, &dot_macs, 0, DK);
         let tx2 = Self::slice_avec(&dot_rand, &dot_macs, DK, DK);
         let mut tys = Vec::with_capacity(num_e);
@@ -1739,33 +1952,19 @@ impl PlasticCustodian {
             open_sh.extend((0..DK).map(|k| field::sub(ep.v.v[k], ty.v[k])));
             open_macs.push((0..DK).map(|k| ep.v.m[k].sub(ty.m[k])).collect::<Vec<_>>());
             tys.push(ty);
-            for c in &cands {
+            for c in cands {
                 a_val.push(dot(c, &ep.u.v));
                 a_mac.push(ext_lincomb(c, &ep.u.m));
             }
         }
 
-        let z_res = match Self::auth_dot_triples(&mut self.mesh, &mut self.rng, &mut rm.ole, alpha, b, &tx, &tx2, &tys, b"pm/q-dot") {
-            Ok(res) => res,
-            Err(e) => {
-                self.realms.insert(realm, rm);
-                return Err(e);
-            }
-        };
+        let z_res =
+            Self::auth_dot_triples(&mut self.mesh, &mut self.rng, &mut rm.ole, alpha, b, &tx, &tx2, &tys, b"pm/q-dot")?;
         let Some((z_val, z_mac)) = z_res else {
-            self.realms.insert(realm, rm);
-            return Ok(W::default().u8(0).0);
+            return Ok(rejected());
         };
-        let mul_res = match self.auth_elem_triples(&mut rm.ole, alpha, b, num_e * n_cands) {
-            Ok(res) => res,
-            Err(e) => {
-                self.realms.insert(realm, rm);
-                return Err(e);
-            }
-        };
-        self.realms.insert(realm, rm);
-        let Some((ta, tb, tc_val, tc_mac)) = mul_res else {
-            return Ok(W::default().u8(0).0);
+        let Some((ta, tb, tc_val, tc_mac)) = self.auth_elem_triples(&mut rm.ole, alpha, b, num_e * n_cands)? else {
+            return Ok(rejected());
         };
 
         // Open eps = xq - tx and delta_e = V_e - ty_e, and MAC-check all of them.
@@ -1774,7 +1973,7 @@ impl PlasticCustodian {
         for db in &del_all {
             let v = fp_from(db)?;
             if v.len() != open_vec.len() {
-                return Ok(W::default().u8(0).0);
+                return Ok(rejected());
             }
             for k in 0..open_vec.len() {
                 open_vec[k] = field::add(open_vec[k], v[k]);
@@ -1829,7 +2028,7 @@ impl PlasticCustodian {
         for ab in &ab_all {
             let v = fp_from(ab)?;
             if v.len() != 2 * prod_len {
-                return Ok(W::default().u8(0).0);
+                return Ok(rejected());
             }
             for k in 0..ab_open.len() {
                 ab_open[k] = field::add(ab_open[k], v[k]);
@@ -1869,7 +2068,7 @@ impl PlasticCustodian {
         for ub in &u_all {
             let v = fp_from(ub)?;
             if v.len() != n_cands {
-                return Ok(W::default().u8(0).0);
+                return Ok(rejected());
             }
             for j in 0..n_cands {
                 u_open[j] = field::add(u_open[j], v[j]);
@@ -1881,36 +2080,40 @@ impl PlasticCustodian {
         sigma = sigma.add(mac_check_term(&mut chi_u, alpha, &u_open, &u_mac));
         let rev = self.mesh.commit_reveal(&mut self.rng, b"pm/q-sig", &sigma.to_bytes(), self.fault == Fault::RushingForgery)?;
         if sum_canonical_ext(&rev)? != Ext5::ZERO {
-            return Ok(W::default().u8(0).0);
+            return Ok(rejected());
         }
         if self.fault == Fault::TamperQueryScore && !u_open.is_empty() {
             u_open[0] = field::add(u_open[0], 1);
         }
-        Ok(W::default().u8(1).fps(&u_open).0)
+        Ok(Step::Keep(W::default().u8(1).fps(&u_open).0))
     }
 
     fn revoke(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
         let (realm, target) = (r.u64()?, r.u64()?);
-        let rm = self.realm(realm)?;
-        if let Some((last_target, response)) = &rm.last_revoke {
-            if *last_target == target {
-                return Ok(response.clone());
+        let program: [u8; 32] = r.bytes()?.try_into().map_err(|_| invalid("erasure scope program"))?;
+        let scope = ErasureScope { program, job_id: r.u64()? };
+        self.with_realm(realm, |this, rm| this.revoke_body(rm, realm, target, &scope))
+    }
+
+    fn revoke_body(&mut self, rm: &mut Realm, realm: u64, target: u64, scope: &ErasureScope) -> io::Result<Step> {
+        if let Some((last_target, last_scope, response)) = &rm.last_revoke {
+            if *last_target == target && last_scope == scope {
+                return Ok(Step::Keep(response.clone()));
             }
         }
         if !rm.table.contains_key(&target) {
-            return Ok(vec![0]);
+            return Ok(Step::Keep(vec![0]));
         }
         let prev_commits = rm.chain_heads;
         let prev_c_i = rm.state_head();
         if prev_commits[self.mesh.id] != prev_c_i { return Err(invalid("live revoke head changed")); }
 
-        let mut rm = self.realms.remove(&realm).ok_or_else(|| invalid("unknown realm"))?;
         let tgt = rm.table.remove(&target).expect("checked");
         let agg_u_old = rm.agg_u.clone();
         let agg_v_old = rm.agg_v.clone();
         let table_old = rm.table.clone();
 
-        let attempt = (|| -> io::Result<(bool, Vec<u8>)> {
+        {
             let total_refresh = 2 * DK * (1 + rm.table.len());
             let rho_all = self.mesh.zero_sum_avec(&mut self.rng, total_refresh)?;
             let rho_au = Self::slice_avec(&rho_all.v, &rho_all.m, 0, DK);
@@ -1997,7 +2200,7 @@ impl PlasticCustodian {
             let _b = rm.take_batch();
             let alpha = rm.alpha;
             let mask_v = Zeroizing::new(sample_fps_os(&mut self.rng, 5));
-            let mask_m = rm.ole.authenticate_batch(&mut self.mesh, alpha, &mask_v)?;
+            let mask_m = rm.ole.authenticate_batch(&mut self.mesh, &mut self.rng, alpha, &mask_v)?;
             let mut ch = challenge(&ptr);
             ch.absorb_u64(0x5747);
             let mut y = Ext5([mask_v[0], mask_v[1], mask_v[2], mask_v[3], mask_v[4]]);
@@ -2042,7 +2245,7 @@ impl PlasticCustodian {
                 std::array::from_fn(|j| erasure_transcript_tag(j, realm, target, &prev_commits, &commits, &pi));
             let tag_i = all_tags[self.mesh.id];
             let core_bytes = encode_erasure_core(realm, target, &commits, &pi, &all_tags);
-            let attest_digest = erasure_attestation_digest(realm, target, &prev_commits, &commits, &core_bytes);
+            let attest_digest = erasure_attestation_digest(scope, realm, target, &prev_commits, &commits, &core_bytes);
             let pk_i = self.verifying_key_bytes();
             // Honest custodians refuse to sign a failed revocation check.
             let sig_i: [u8; 64] = if ok {
@@ -2062,21 +2265,15 @@ impl PlasticCustodian {
                 .bytes(&pk_i)
                 .bytes(&sig_i)
                 .0;
-            if ok { rm.chain_heads = commits; }
-            Ok((ok, response))
-        })();
-        if let Ok((true, response)) = &attempt {
-            rm.last_revoke = Some((target, response.clone()));
-        } else {
-            // Restore the signed state after either a rejected check or a malformed peer message.
-            // Preprocessing consumed by this attempt stays punctured.
-            rm.agg_u = agg_u_old;
-            rm.agg_v = agg_v_old;
-            rm.table = table_old;
-            rm.table.insert(target, tgt);
+            // A rejected revocation means a custodian deviated: the realm, target included, is
+            // destroyed rather than rolled back.
+            if !ok {
+                return Ok(Step::Destroy(response));
+            }
+            rm.chain_heads = commits;
+            rm.last_revoke = Some((target, *scope, response.clone()));
+            Ok(Step::Keep(response))
         }
-        self.realms.insert(realm, rm);
-        attempt.map(|(_, response)| response)
     }
 }
 
@@ -2239,6 +2436,9 @@ impl PlasticOwner {
         for (i, l) in self.links.iter_mut().enumerate() {
             out[i] = l.recv()?;
         }
+        if let Some(realm) = out.iter().find_map(|reply| parse_poisoned_reply(reply)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, RealmPoisoned { realm }));
+        }
         Ok(out)
     }
 
@@ -2349,6 +2549,8 @@ impl PlasticOwner {
     }
 
     /// Returns authenticated scores `STEP_DEN * c_j^T (I + dW) q`, or `None` on MAC/consistency rejection.
+    /// A rejection reported by the custodians themselves has destroyed the realm; the next call on
+    /// it fails with [`RealmPoisoned`].
     pub fn query(&mut self, realm: u64, q: &[i64], cands: &[Vec<i64>]) -> io::Result<Option<Vec<Score>>> {
         assert_eq!(q.len(), DK);
         let n = cands.len();
@@ -2399,9 +2601,13 @@ impl PlasticOwner {
         Ok(Some(out))
     }
 
-    pub fn revoke_episode(&mut self, realm: u64, target: u64) -> io::Result<RevokeOutcome> {
+    /// Erase episode `target` and collect the receipt, attested for the settlement `scope`.
+    /// `custodian_ok == [false; 3]` means the custodians rejected the revocation and destroyed
+    /// the realm.
+    pub fn revoke_episode(&mut self, realm: u64, target: u64, scope: &ErasureScope) -> io::Result<RevokeOutcome> {
         let prior = self.realm_state_commits(realm).ok_or_else(|| invalid("unknown realm chain head"))?;
-        let r = self.broadcast(W::default().u8(cmd::REVOKE).u64(realm).u64(target).0)?;
+        let request = W::default().u8(cmd::REVOKE).u64(realm).u64(target).bytes(&scope.program).u64(scope.job_id).0;
+        let r = self.broadcast(request)?;
         let mut custodian_ok = [false; 3];
         let mut prev_commits = [[0u8; 32]; 3];
         let mut commits = [[0u8; 32]; 3];
@@ -2427,7 +2633,7 @@ impl PlasticOwner {
         }
         let receipt = ErasureReceipt { realm, target, prev_commits, commits, pi, transcript_tags, custodian_pks, signatures };
         if custodian_ok.iter().all(|&b| b) {
-            receipt.verify(&self.custodian_pks, &prior).map_err(|why| invalid(&format!("invalid revocation: {why:?}")))?;
+            receipt.verify(scope, &self.custodian_pks, &prior).map_err(|why| invalid(&format!("invalid revocation: {why:?}")))?;
             self.realm_commits.insert(realm, commits);
         }
         Ok(RevokeOutcome { receipt, custodian_ok })
@@ -2466,6 +2672,91 @@ mod signed_head_tests {
             }
             reply[0] ^= 1;
             assert!(verify_head(&reply, &pk, op, 7, 11, 2, &prev).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod realm_lifecycle_tests {
+    use super::*;
+
+    /// Run three in-process custodians on `states` until the owner closure returns.
+    fn session(states: &mut [PlasticCustodianState; 3], keys: &[SigningKey; 3], drive: impl FnOnce(&mut PlasticOwner)) {
+        let mut tag = [0u8; 8];
+        OsEntropy::open().unwrap().fill(&mut tag);
+        let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("pmt-life-{}-{hex}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let pks: [[u8; 32]; 3] = std::array::from_fn(|i| keys[i].verifying_key().to_bytes());
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = states
+                .iter_mut()
+                .enumerate()
+                .map(|(i, st)| {
+                    let (d, sk) = (dir.clone(), keys[i].clone());
+                    sc.spawn(move || {
+                        PlasticCustodian::start_with_key_and_fault(i, &d, sk, Fault::Honest)?.serve_with_state(st, [7; 32])
+                    })
+                })
+                .collect();
+            let mut owner = PlasticOwner::connect_pinned(&dir, pks).unwrap();
+            drive(&mut owner);
+            owner.shutdown().unwrap();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+        });
+        for i in 0..3 {
+            let _ = std::fs::remove_file(dir.join(format!("pm-peer{i}.sock")));
+            let _ = std::fs::remove_file(dir.join(format!("pm-owner{i}.sock")));
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn destroyed_realm_is_wiped_and_only_check_in_revives_a_checked_out_realm() {
+        let mut rng = OsEntropy::open().unwrap();
+        let keys: [SigningKey; 3] = std::array::from_fn(|_| SigningKey::from_bytes(&rng.seed32()));
+        let pks: [[u8; 32]; 3] = std::array::from_fn(|i| keys[i].verifying_key().to_bytes());
+        let mut states: [PlasticCustodianState; 3] =
+            std::array::from_fn(|i| PlasticCustodianState::new(pks[i], i, 7, [7; 32], [9; 32]));
+        session(&mut states, &keys, |owner| {
+            owner.setup(7).unwrap();
+            let x: Vec<i64> = (0..DK).map(|i| (i % 41) as i64 - 20).collect();
+            let t: Vec<i64> = (0..DK).map(|i| ((i * 11 + 5) % 41) as i64 - 20).collect();
+            owner.ingest(7, 1, &IngestPayload::honest(&x, &t)).unwrap().verdict.unwrap();
+        });
+
+        let table = &mut states[0].realms;
+        // Checked out: already poisoned, so a body that never returns leaves it destroyed.
+        let rm = table.check_out(7).unwrap();
+        assert!(table.poisoned.contains(&7) && !table.live.contains_key(&7));
+        assert_eq!(realm_poisoned(&table.get(7).err().unwrap()), Some(RealmPoisoned { realm: 7 }));
+        assert!(table.check_out(7).is_err());
+        table.check_in(7, rm);
+        assert!(table.get(7).is_ok() && !table.poisoned.contains(&7));
+
+        // The wipe every destroyed realm goes through reaches the MAC key share, both shares of
+        // the state, and all four OT-extension endpoints (`delta` and every base-OT seed).
+        let mut rm = table.check_out(7).unwrap();
+        assert!(!rm.is_wiped() && !rm.ole.is_zeroized() && rm.alpha != Ext5::ZERO);
+        rm.zeroize();
+        assert!(rm.is_wiped() && rm.ole.is_zeroized());
+        assert_eq!((rm.alpha, rm.head_salt), (Ext5::ZERO, [0u8; 32]));
+        PlasticCustodian::destroy(rm);
+        assert!(states[0].realm_is_poisoned(7) && states[0].realm_snapshot(7).is_none());
+        assert_eq!(realm_poisoned(&states[0].realms.get_mut(7).err().unwrap()), Some(RealmPoisoned { realm: 7 }));
+        assert_eq!(states[0].realms.get(8).err().unwrap().to_string(), "unknown realm");
+    }
+
+    #[test]
+    fn poisoned_reply_frame_is_distinct_from_every_command_reply() {
+        let frame = poisoned_reply(0x0102_0304_0506_0708);
+        assert_eq!(parse_poisoned_reply(&frame), Some(0x0102_0304_0506_0708));
+        assert_eq!(frame[0], 0xFF);
+        // Status bytes and reject codes of real replies are all below 0xFF.
+        for reply in [&[0u8][..], &[1], &[0; 8], &[5; 273], &frame[..frame.len() - 1], &[frame.as_slice(), &[0]].concat()] {
+            assert_eq!(parse_poisoned_reply(reply), None);
         }
     }
 }

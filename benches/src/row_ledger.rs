@@ -135,11 +135,18 @@ impl RowLedger {
         let fail = |what: &str, e: std::io::Error| -> ! { panic!("row ledger {}: {what}: {e}", path.display()) };
         let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).unwrap_or_else(|e| fail("open", e));
         f.lock().unwrap_or_else(|e| fail("lock", e));
+        // An empty file has no synced count yet: its directory entry may not be durable either.
+        let unsynced_entry = f.metadata().unwrap_or_else(|e| fail("stat", e)).len() == 0;
         let used = read_count(&mut f, path);
         let next = used.checked_add(rows).filter(|&n| n <= cap).ok_or(used)?;
         f.seek(SeekFrom::Start(0)).unwrap_or_else(|e| fail("seek", e));
         f.write_all(&next.to_le_bytes()).unwrap_or_else(|e| fail("write", e));
-        f.sync_data().unwrap_or_else(|e| fail("sync", e));
+        if unsynced_entry {
+            f.sync_all().unwrap_or_else(|e| fail("sync", e));
+            sync_parent_dir(path).unwrap_or_else(|e| fail("sync directory", e));
+        } else {
+            f.sync_data().unwrap_or_else(|e| fail("sync", e));
+        }
         *mem = next;
         Ok(next)
     }
@@ -157,6 +164,13 @@ impl RowLedger {
             Err(e) => panic!("row ledger {}: open: {e}", path.display()),
         }
     }
+}
+
+/// Sync the directory holding `path`, which makes a newly created entry for `path` durable. Only the
+/// immediate parent: its ancestors hold no entry that creating `path` changed.
+pub fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::File::open(parent)?.sync_all()
 }
 
 fn read_count(f: &mut std::fs::File, path: &Path) -> u64 {
@@ -223,6 +237,30 @@ mod tests {
         assert_eq!(served, 1000);
         assert_eq!(RowLedger::at(&dir, "tm", &id).used(), 3000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first charge creates the counter file and syncs the one directory that holds it. A directory
+    /// above it that cannot be opened for reading does not stop the charge.
+    #[cfg(unix)]
+    #[test]
+    fn first_charge_syncs_only_the_parent_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let outer = temp_dir("parent_sync");
+        let dir = outer.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        sync_parent_dir(&dir.join("absent-file")).unwrap();
+        sync_parent_dir(Path::new("bare-file-name")).unwrap();
+        assert!(sync_parent_dir(&outer.join("missing-dir").join("file")).is_err());
+        // search-only: `state` stays reachable, `outer` itself cannot be opened
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let outer_unreadable = std::fs::File::open(&outer).is_err();
+        let l = RowLedger::at(&dir, "tm", &[9u8; 32]);
+        let charged = l.charge(5, 10);
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(outer_unreadable, "test needs a non-root user");
+        assert_eq!(charged, Ok(5));
+        assert_eq!(RowLedger::at(&dir, "tm", &[9u8; 32]).charge(5, 10), Ok(10));
+        let _ = std::fs::remove_dir_all(&outer);
     }
 
     /// A truncated or overlong counter file is not read as zero.

@@ -1762,7 +1762,7 @@ mod gate_tests {
         (0..k).map(|i| ((n - i) as f64).log2() - ((i + 1) as f64).log2()).sum()
     }
 
-    /// Tooth: one call below the cap is served and charged; the next is refused and charges nothing. An
+    /// Control: one call below the cap is served and charged; the next is refused and charges nothing. An
     /// uncapped connector (the construction before the cap) serves both.
     #[test]
     fn connector_refuses_the_call_that_crosses_the_row_cap() {

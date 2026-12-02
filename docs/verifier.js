@@ -999,6 +999,8 @@
       if (![d?.m, d?.k, d?.n, r, pub.t_tok].every(v => Number.isSafeInteger(v) && v > 0) ||
           r !== PTQ1_TILE || d.m % SUB_R || d.k % r || d.n % r || pub.t_tok > d.m)
         return { ok: false, detail: "invalid job dimensions" };
+      if (!Array.isArray(primes) || primes.length !== PRIMES5.length || primes.some((p, i) => p !== PRIMES5[i]))
+        return { ok: false, detail: `planes must be the registered primes ${PRIMES5.join(", ")}` };
       if (![pf.t, pf.i, pf.l, pf.j, pf.su, pf.sv].every(i => Number.isSafeInteger(i) && i >= 0))
         return { ok: false, detail: "invalid proof coordinates" };
       if (pf.t >= primes.length || pf.i >= rowTiles || pf.l >= d.k / r || pf.j >= d.n / r || pf.su >= stripsInTile(pf.i) || pf.sv >= subs) {

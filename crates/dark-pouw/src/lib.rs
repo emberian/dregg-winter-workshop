@@ -16,6 +16,9 @@
 //!     components and fingerprint checks taken before decryption (`coheld5`).
 //!   - A Vulkan compute port of the fused K-loop miner over PTQ1_0 ternary weights, bit-exact with the CPU
 //!     miner, loaded through `dlopen` with no build-time dependency (`vulkan_miner`, `vulkan_ffi`).
+//!   - A zero-custodian mode for open weights: public hint `A * W`, an ephemeral client secret encrypted as
+//!     constant-term RLWE messages, and two public settlements checked before the client decrypts
+//!     (`zero_custodian_pouw`).
 
 pub mod barrett;
 pub mod bonsai_ternary_pouw;
@@ -55,6 +58,7 @@ pub mod vulkan_ffi;
 pub mod vulkan_miner;
 pub mod weight_binding;
 pub mod xof;
+pub mod zero_custodian_pouw;
 
 use crate::crt::{centered_residue, Crt};
 use crate::field::{Prime, NUM_PLANES, PRIMES18};

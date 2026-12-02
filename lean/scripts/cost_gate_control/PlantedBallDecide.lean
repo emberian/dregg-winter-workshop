@@ -1,11 +1,11 @@
 import Hfhss.ConcreteSecurity.Shipped.Planes6
 
 /-!
-# A planted row for the cost gate (`scripts/cost_gate_tooth/PlantedBallDecide.lean`)
+# A planted row for the cost gate (`scripts/cost_gate_control/PlantedBallDecide.lean`)
 
 The hybrid half of `planes6.classical`, closed by one `decide +kernel` over a bounded quantifier
 (`∀ b ∈ blocks`, `List.decidableBAll`) instead of the chunked `hybridChunkOK` theorems the shipped row
-uses. The statement is true and the file elaborates; `scripts/concrete_security_cost.py --tooth`
+uses. The statement is true and the file elaborates; `scripts/concrete_security_cost.py --control`
 passes only if the gate rejects it for its peak memory. Not part of the `Hfhss` library.
 -/
 

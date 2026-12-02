@@ -8,17 +8,20 @@
 //!    blindly via `Compact-MLWE` + `VulkanMiner` (or CPU reference miner) and `LPN` masking, with
 //!    winning-tile proof verification and pre-decrypt Freivalds settlement before custodian decryption.
 //!    Supports both [`SecurityProfile::Standard128`] (`>= 128`-bit classical & quantum Core-SVP) and
-//!    [`SecurityProfile::Everyday80`] (`>= 88`-bit classical & `>= 80`-bit quantum Core-SVP, `beta >= 307`,
-//!    Arora-Ge sample requirement `>= 2^44.4` vs `m <= 2^16`, 2-probe `P61` settlement `<= 2^-121.9`).
+//!    [`SecurityProfile::Everyday80`] (5 planes, `d_lwe = 1536`: `>= 93.1`-bit classical and `>= 80.9`-bit
+//!    quantum under both sieving exponents `0.265` and `0.257`, `beta >= 326`; Arora-Ge sample requirement
+//!    `>= 2^44.3` vs `m <= 2^16`, 2-probe `P61` settlement `<= 2^-121.9`). The 4-plane `lq = 1` row
+//!    (`d_lwe = 1216`) is `>= 80.5` bits quantum at `0.265` and `>= 78.3` at `0.257`. Every figure in
+//!    [`SecurityProfile::base_params`] is a lower bound proved in `lean/Hfhss/ConcreteSecurity/Shipped/`.
 //! 2. **Private LoRA path (~0.5% of FLOPs, 100% encrypted creator weights `(A, B)`):**
 //!    - **Mode A (Zero-Trust Non-Interactive GPU Matrix-FHE):** Creator encrypts `ct(A), ct(B)` once
 //!      under `C_127^(7)` BGV; the same untrusted GPU miner evaluates `ct(X) (*) ct(A) (*) ct(B)` blindly
 //!      with zero committee holding the finetune. Supports:
-//!      - Deployed 54-bit `C127` GPU `ct x ct` LoRA (`n = 512`, `QP = 162b`, `167.6b` cl / `152.1b` qu);
+//!      - Deployed 54-bit `C127` GPU `ct x ct` LoRA (`n = 512`, `QP = 162b`, `>= 166.4b` cl / `>= 145.7b` qu);
 //!      - Native 30-bit `uint32` RNS `C127` GPU `ct x ct` LoRA (`Chain::rns30(n, 3, 1)`, `QP = 120b`,
 //!        three 15-bit CRT plaintext primes `[31751, 28703, 27941]` covering `> 2^44.5`):
-//!        - `Standard128`: `n = 512` (`N = 9,216`, `249.1b` classical / `225.8b` quantum Core-SVP)
-//!        - `Everyday80`:  `n = 256` (`N = 4,608`, `95.8b` classical / `86.9b` quantum Core-SVP, `2x-4x` faster)
+//!        - `Standard128`: `n = 512` (`N = 9,216`, `>= 247.0b` classical / `>= 215.6b` quantum Core-SVP)
+//!        - `Everyday80`:  `n = 256` (`N = 4,608`, `>= 95.0b` classical / `>= 83.2b` quantum Core-SVP, `2x-4x` faster)
 //!    - **Mode B:** Three in-process socket roles cache authenticated adapter shares. Each call
 //!      evaluates two Beaver matrix products with fresh masks and authenticates output shares
 //!      using extension tags over both residue planes.
@@ -63,7 +66,9 @@ use std::time::Instant;
 pub enum SecurityProfile {
     /// >= 128-bit classical and quantum Core-SVP (one-corrupt custodian / single-owner RLWE).
     Standard128,
-    /// >= 88-bit classical and >= 80-bit quantum Core-SVP (`beta >= 307`), sample-capped (`m <= 2^16`).
+    /// >= 90-bit classical and >= 80-bit quantum Core-SVP at sieving exponent `0.265`, sample-capped
+    /// (`m <= 2^16`). At `0.257` only the 5-plane row (`d_lwe = 1536`) stays above 80 bits (`>= 80.9`);
+    /// the 4-plane row is `>= 78.3`.
     Everyday80,
 }
 
@@ -78,8 +83,12 @@ pub struct BaseSecurityParams {
     pub bernstein_tail_log2: f64,
     pub settle_probes: usize,
     pub settle_dual_m61: bool,
+    /// Lean-proved lower bound, the least over primal uSVP, dual, dual hybrid and primal hybrid
+    /// (`spikeClassical`: `0.292 beta`).
     pub core_svp_classical_bits: f64,
+    /// The same under `spikeQuantum` (`0.265 beta`, Grover over the guess list).
     pub core_svp_quantum_bits: f64,
+    /// Lean-proved least block size of the primal attack.
     pub bkz_beta: usize,
     pub arora_ge_samples_log2: f64,
 }
@@ -123,9 +132,12 @@ impl SecurityProfile {
         }
     }
 
-    /// Verified one-corrupt Compact-MLWE base parameters (`spikes/compact_mlwe_lwe_estimate.py`).
+    /// One-corrupt Compact-MLWE base parameters. The security figures are the lower bounds of the Lean rows
+    /// `planes4`, `planes5`, `ev80Planes4`, `ev80Planes5` (`lean/Hfhss/ConcreteSecurity/Shipped/`), not the
+    /// point estimates of `spikes/compact_mlwe_lwe_estimate.py`, which are higher.
     /// For `lq == 1` (pure ternary), `Everyday80` drops to 4 planes (`Q4`, `d_lwe = 1216`); for `lq > 1`
-    /// (`4`-bit group scales), both profiles use 5 planes (`Q5`: `d_lwe = 2560` vs `1472`).
+    /// (`4`-bit group scales), both profiles use 5 planes (`Q5`: `d_lwe = 2560` vs `1536`).
+    /// `ev80Planes5` is also proved under the quantum sieving exponent `0.257`: `>= 80.9` bits.
     pub fn base_params(self, lq: u32) -> BaseSecurityParams {
         match (self, lq) {
             (Self::Standard128, 1) => BaseSecurityParams {
@@ -138,9 +150,9 @@ impl SecurityProfile {
                 bernstein_tail_log2: -80.0,
                 settle_probes: 3,
                 settle_dual_m61: true,
-                core_svp_classical_bits: 243.9,
-                core_svp_quantum_bits: 218.0,
-                bkz_beta: 835,
+                core_svp_classical_bits: 241.7,
+                core_svp_quantum_bits: 212.7,
+                bkz_beta: 851,
                 arora_ge_samples_log2: 49.7,
             },
             (Self::Standard128, _) => BaseSecurityParams {
@@ -153,9 +165,9 @@ impl SecurityProfile {
                 bernstein_tail_log2: -80.0,
                 settle_probes: 3,
                 settle_dual_m61: true,
-                core_svp_classical_bits: 187.6,
-                core_svp_quantum_bits: 168.6,
-                bkz_beta: 642,
+                core_svp_classical_bits: 186.0,
+                core_svp_quantum_bits: 164.8,
+                bkz_beta: 652,
                 arora_ge_samples_log2: 49.7,
             },
             (Self::Everyday80, 1) => BaseSecurityParams {
@@ -168,31 +180,32 @@ impl SecurityProfile {
                 bernstein_tail_log2: -52.0,
                 settle_probes: 2,
                 settle_dual_m61: false, // 2 * total_bound < P61 guaranteed for Q4, 2^-121.9 soundness
-                core_svp_classical_bits: 91.7,
-                core_svp_quantum_bits: 82.8,
+                core_svp_classical_bits: 90.2,
+                core_svp_quantum_bits: 80.5,
                 bkz_beta: 318,
-                arora_ge_samples_log2: 44.4,
+                arora_ge_samples_log2: 44.3,
             },
             (Self::Everyday80, _) => BaseSecurityParams {
                 profile: self,
                 n_planes: 5,
                 primes: PRIMES5_ALL,
                 q: Q5_ALL,
-                d_lwe: 1472,
+                d_lwe: 1536,
                 sample_cap: 1 << 16,
                 bernstein_tail_log2: -52.0,
                 settle_probes: 2,
                 settle_dual_m61: false, // 2 * total_bound < P61 checked dynamically in settle_base_ct
-                core_svp_classical_bits: 88.8,
-                core_svp_quantum_bits: 80.2,
-                bkz_beta: 307,
-                arora_ge_samples_log2: 45.7,
+                core_svp_classical_bits: 93.1,
+                core_svp_quantum_bits: 83.2,
+                bkz_beta: 326,
+                arora_ge_samples_log2: 46.0,
             },
         }
     }
 
-    /// Verified Core-SVP parameters for the 30-bit `uint32` `C127^(7)` RNS LoRA engine
-    /// (`Chain::rns30(n, 3, 1)`, `log2 QP = 120`, `spikes/c127_ctct_lwe_estimate.py`).
+    /// Core-SVP parameters for the 30-bit `uint32` `C127^(7)` RNS LoRA engine (`Chain::rns30(n, 3, 1)`,
+    /// `log2 QP = 120`): the lower bounds of the Lean rows `c127Lora30N512`, `c127Lora30N256`
+    /// (`validationClassical` / `validationQuantum`, quantum sieving exponent `0.257`).
     pub fn fhe30_lora_params(self) -> FheLoraSecurityParams {
         match self {
             Self::Standard128 => FheLoraSecurityParams {
@@ -203,8 +216,8 @@ impl SecurityProfile {
                 l_data: 3,
                 l_special: 1,
                 log2_qp: 120.0,
-                core_svp_classical_bits: 249.1,
-                core_svp_quantum_bits: 225.8,
+                core_svp_classical_bits: 247.0,
+                core_svp_quantum_bits: 215.6,
                 bkz_beta: 853,
             },
             Self::Everyday80 => FheLoraSecurityParams {
@@ -215,14 +228,15 @@ impl SecurityProfile {
                 l_data: 3,
                 l_special: 1,
                 log2_qp: 120.0,
-                core_svp_classical_bits: 95.8,
-                core_svp_quantum_bits: 86.9,
+                core_svp_classical_bits: 95.0,
+                core_svp_quantum_bits: 83.2,
                 bkz_beta: 328,
             },
         }
     }
 
-    /// Deployed 54-bit `C127^(7)` BGV LoRA parameters (`Standard128` only: `n = 256` at 162b is only 61b).
+    /// Deployed 54-bit `C127^(7)` BGV LoRA parameters (`Standard128` only: `n = 256` at 162b is only 61b);
+    /// the lower bounds of the Lean row `c127Lora54N512`.
     pub fn fhe54_lora_params() -> FheLoraSecurityParams {
         FheLoraSecurityParams {
             profile: Self::Standard128,
@@ -232,8 +246,8 @@ impl SecurityProfile {
             l_data: 2,
             l_special: 1,
             log2_qp: 162.0,
-            core_svp_classical_bits: 167.6,
-            core_svp_quantum_bits: 152.1,
+            core_svp_classical_bits: 166.4,
+            core_svp_quantum_bits: 145.7,
             bkz_beta: 574,
         }
     }
@@ -1090,7 +1104,7 @@ pub fn run_base_lpn(
 // ---------------------------------------------------------------------------------------------------------
 
 /// 30-bit `uint32` `C127^(7)` BGV `ct x ct` LoRA engine (`Chain::rns30(n, 3, 1)`, `QP ~ 2^120`).
-/// Supports both `Everyday80` (`n = 256`, `95.8b` cl / `86.9b` qu) and `Standard128` (`n = 512`, `249.1b` cl / `225.8b` qu).
+/// Supports both `Everyday80` (`n = 256`, `>= 95.0b` cl / `>= 83.2b` qu) and `Standard128` (`n = 512`, `>= 247.0b` cl / `>= 215.6b` qu).
 pub struct Rns30LoraInstance {
     pub ring: C127Ring,
     pub tm: TMod,
@@ -1118,8 +1132,74 @@ pub struct FheLoraTiming {
     pub proj_b_ms: f64,
     pub decrypt_ms: f64,
     pub gpu_used: bool,
+    /// The `GpuFhe` initialisation error behind a [`LoraBackend::GpuOrCpu`] run that evaluated on the CPU.
+    pub gpu_init_error: Option<String>,
     pub max_noise_bits: f64,
     pub exact_mismatches: usize,
+}
+
+/// Where the `C127` tensor products of a LoRA evaluation run. Every product is checked by
+/// [`verify_tensor`] before it is relinearised, whichever backend produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoraBackend {
+    /// Vulkan `GpuFhe`. A device that fails to initialise is an error.
+    Gpu,
+    /// Vulkan `GpuFhe`; if it fails to initialise, the error is written to stderr and to
+    /// [`FheLoraTiming::gpu_init_error`], and the evaluation runs on the CPU.
+    GpuOrCpu,
+    /// Exact CPU evaluation.
+    Cpu,
+}
+
+impl LoraBackend {
+    fn open<'r>(self, ring: &'r C127Ring, init_error: &mut Option<String>) -> Result<Option<GpuFhe<'r>>, String> {
+        match self {
+            Self::Cpu => Ok(None),
+            Self::Gpu => GpuFhe::new(ring).map(Some).map_err(|e| format!("GpuFhe initialisation failed: {e}")),
+            Self::GpuOrCpu => match GpuFhe::new(ring) {
+                Ok(gpu) => Ok(Some(gpu)),
+                Err(e) => {
+                    eprintln!("private_finetune: GpuFhe initialisation failed ({e}); evaluating the LoRA tensors on the CPU");
+                    *init_error = Some(e);
+                    Ok(None)
+                }
+            },
+        }
+    }
+}
+
+/// An error planted in a tensor product before it is verified: the evaluator's side of a rejection test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TensorFault {
+    None,
+    /// In `ct(X) (*) ct(A)`.
+    Stage1,
+    /// In the first `traced (*) ct(B)`.
+    Stage2,
+}
+
+impl TensorFault {
+    fn plant(self, stage: Self, at_first_block: bool, limb: &mut u64, p: u64) {
+        if self == stage && at_first_block {
+            *limb = add_p(*limb, 1, p);
+        }
+    }
+}
+
+/// Seed source of the key of one `(call, K-block, plaintext prime)`. `OsEntropy` stays `OsEntropy`: every draw
+/// is fresh, and the key counts its samples in a durable [`crate::xof::RowLedger`]. A benchmark source stays
+/// a benchmark source, re-keyed into `slot` so that calls, blocks and primes do not share `(s, a, e)`.
+fn lora_block_seeds<'a>(seeds: &SeedSource<'_>, slot: &'a mut Digest, call: u64, kb: usize, t_plain: u64) -> SeedSource<'a> {
+    match seeds {
+        SeedSource::OsEntropy => SeedSource::OsEntropy,
+        SeedSource::FixedForBenchmark(_) => {
+            let mut h = Ts::new(ds::SEED);
+            h.absorb(&seeds.draw(b"lora/block")).absorb_u64(call).absorb_u64(kb as u64).absorb_u64(t_plain);
+            *slot = h.digest();
+            let base: &'a Digest = slot;
+            SeedSource::FixedForBenchmark(base)
+        }
+    }
 }
 
 /// 3-prime exact CRT over `T_PRIMES_RNS30 = [31751, 28703, 27941]` (centered in `(-T/2, T/2]`).
@@ -1634,9 +1714,11 @@ fn max_k_per_c127_key(n: usize, l_digits: usize, r: usize, n_slices: usize) -> u
 }
 
 /// Evaluate exact encrypted LoRA `X * A * B` (`T x K -> r -> N_out`) on the 30-bit `uint32` `C127` RNS engine
-/// (GPU-accelerated via `GpuFhe`'s 30-bit `gemm_i8_32` when Vulkan is available, else exact Karatsuba DGEMM CPU),
+/// (`GpuFhe`'s 30-bit `gemm_i8_32` or exact Karatsuba DGEMM on the CPU, as `backend` says),
 /// automatically slicing `N_out` across `ceil(N_out / (18 n))` output slices and splitting `K` across fresh-key
-/// blocks when needed to obey `C127_SAMPLE_CAP = 2^25`.
+/// blocks when needed to obey `C127_SAMPLE_CAP = 2^25`. Both tensor products of every block are checked by
+/// `verify_tensor` before relinearisation. Keys and encryptions draw from `seeds`: with `OsEntropy` each
+/// key's sample count is a durable `RowLedger`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_fhe30_lora(
     profile: SecurityProfile,
@@ -1647,9 +1729,9 @@ pub fn run_fhe30_lora(
     k_in: usize,
     r: usize,
     n_out: usize,
-    use_gpu: bool,
+    backend: LoraBackend,
     seeds: &SeedSource,
-    tamper_ct: bool,
+    fault: TensorFault,
 ) -> Result<(Vec<i64>, FheLoraTiming), String> {
     let fhe_p = profile.fhe30_lora_params();
     let n = fhe_p.ring_n;
@@ -1664,6 +1746,7 @@ pub fn run_fhe30_lora(
     let (mut proj_a_ms, mut relin_trace_ms, mut proj_b_ms, mut dec_ms) = (0.0, 0.0, 0.0, 0.0);
     let mut max_noise = 0.0f64;
     let mut gpu_used = false;
+    let mut gpu_init_error = None;
 
     static CALL: BatchCounter = BatchCounter::new();
     let call = CALL.next();
@@ -1679,30 +1762,19 @@ pub fn run_fhe30_lora(
         let mut per_t_outputs = Vec::with_capacity(3);
 
         for &t_plain in &T_PRIMES_RNS30 {
-            let mut h = Ts::new(ds::SEED);
-            h.absorb(&seeds.draw(b"lora/block")).absorb_u64(call).absorb_u64(kb as u64).absorb_u64(t_plain);
-            let block_seed = h.digest();
-            let key_seed = SeedSource::FixedForBenchmark(&block_seed);
-            let seeds = &key_seed;
+            let first_block = kb == 0 && t_plain == T_PRIMES_RNS30[0];
+            let mut block_seed = [0u8; 32];
+            let seeds = &lora_block_seeds(seeds, &mut block_seed, call, kb, t_plain);
             let t0 = Instant::now();
             let inst = Rns30LoraInstance::keygen(n, t_plain, seeds);
             keygen_ms += t0.elapsed().as_secs_f64() * 1e3;
 
-            let mut gpu_opt = if use_gpu {
-                match GpuFhe::new(&inst.ring) {
-                    Ok(g) => {
-                        gpu_used = true;
-                        Some(g)
-                    }
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
+            let mut gpu_opt = backend.open(&inst.ring, &mut gpu_init_error)?;
+            gpu_used |= gpu_opt.is_some();
+            let p0 = inst.ring.pr[0].p;
 
             let t0 = Instant::now();
-            let a_seed = seeds.draw(b"lora/a");
-            let ct_a = inst.encrypt_slots(&inst.encode_a(a_sub, &sh0), sh0.k1, &SeedSource::FixedForBenchmark(&a_seed));
+            let ct_a = inst.encrypt_slots(&inst.encode_a(a_sub, &sh0), sh0.k1, seeds);
             let mut ct_b_slices = Vec::with_capacity(n_slices);
             for s in 0..n_slices {
                 let c0 = s * max_out;
@@ -1712,17 +1784,17 @@ pub fn run_fhe30_lora(
             enc_ad_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            let x_seed = seeds.draw(b"lora/x");
-            let ct_x = inst.encrypt_slots(&inst.encode_x(&x_sub, &sh0), sh0.k1, &SeedSource::FixedForBenchmark(&x_seed));
+            let ct_x = inst.encrypt_slots(&inst.encode_x(&x_sub, &sh0), sh0.k1, seeds);
             enc_x_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             // Step 1: ct(X) (*) ct(A) ONCE for all output slices!
             let t0 = Instant::now();
-            let tc1 = inst.tensor_30bit(&ct_x, &ct_a, gpu_opt.as_mut())?;
+            let mut tc1 = inst.tensor_30bit(&ct_x, &ct_a, gpu_opt.as_mut())?;
+            fault.plant(TensorFault::Stage1, first_block, &mut tc1[0][0][0], p0);
             proj_a_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            if gpu_opt.is_some() { verify_tensor(&inst.ring, &ct_x, &ct_a, tc1.each_ref().map(Vec::as_slice), None)?; }
+            verify_tensor(&inst.ring, &ct_x, &ct_a, tc1.each_ref().map(Vec::as_slice), None)?;
             let rel1 = inst.relinearize_r2(tc1);
             let left = inst.extract_rank(rel1, r);
             let traced = inst.trace_w_rvec(&left);
@@ -1732,11 +1804,8 @@ pub fn run_fhe30_lora(
             for (c0, ns, ct_b) in &ct_b_slices {
                 let t0 = Instant::now();
                 let mut tc2 = inst.tensor_30bit(&traced, ct_b, gpu_opt.as_mut())?;
-                if tamper_ct && kb == 0 && *c0 == 0 && t_plain == T_PRIMES_RNS30[0] {
-                    let pr = &inst.ring.pr[0];
-                    tc2[0][0][0] = add_p(tc2[0][0][0], pr.ctx().to_mont(1), pr.p);
-                }
-                if gpu_opt.is_some() || tamper_ct { verify_tensor(&inst.ring, &traced, ct_b, tc2.each_ref().map(Vec::as_slice), None)?; }
+                fault.plant(TensorFault::Stage2, first_block && *c0 == 0, &mut tc2[0][0][0], p0);
+                verify_tensor(&inst.ring, &traced, ct_b, tc2.each_ref().map(Vec::as_slice), None)?;
                 let out_r2 = inst.relinearize_r2(tc2);
                 proj_b_ms += t0.elapsed().as_secs_f64() * 1e3;
 
@@ -1775,15 +1844,18 @@ pub fn run_fhe30_lora(
         proj_b_ms,
         decrypt_ms: dec_ms,
         gpu_used,
+        gpu_init_error,
         max_noise_bits: max_noise,
         exact_mismatches: 0,
     };
     Ok((total_combined, timing))
 }
 
-/// Evaluate exact encrypted LoRA `X * A * B` on the deployed 54-bit `C127` GPU engine (`GpuFhe::lora_forward`,
-/// `n = 512`, `Standard128`, `167.6b` classical / `152.1b` quantum), with automatic output slicing and
-/// `C127_SAMPLE_CAP`-respecting fresh-key `K`-blocking.
+/// Evaluate exact encrypted LoRA `X * A * B` on the deployed 54-bit `C127` engine (`n = 512`, `Standard128`,
+/// `>= 166.4b` classical / `>= 145.7b` quantum; `GpuFhe` tensors or the CPU ones of `C127CtCt`, as `backend` says),
+/// with automatic output slicing and `C127_SAMPLE_CAP`-respecting fresh-key `K`-blocking. Both tensor products
+/// of every block are checked by `verify_tensor` before relinearisation. Keys and encryptions draw from
+/// `seeds`: with `OsEntropy` each key's sample count is a durable `RowLedger`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_fhe54_lora_gpu(
     x_i8: &[i8],
@@ -1793,22 +1865,41 @@ pub fn run_fhe54_lora_gpu(
     k_in: usize,
     r: usize,
     n_out: usize,
-    use_gpu: bool,
+    backend: LoraBackend,
     seeds: &SeedSource,
 ) -> Result<(Vec<i64>, FheLoraTiming), String> {
-    let n = N_SECURE;
+    run_fhe54_lora_at(N_SECURE, x_i8, a_i8, b_i8, t_tok, k_in, r, n_out, backend, seeds, TensorFault::None)
+}
+
+/// [`run_fhe54_lora_gpu`] at ring size `n`, with a planted `fault`. Only `n = N_SECURE` is a deployed size.
+#[allow(clippy::too_many_arguments)]
+fn run_fhe54_lora_at(
+    n: usize,
+    x_i8: &[i8],
+    a_i8: &[i8],
+    b_i8: &[i8],
+    t_tok: usize,
+    k_in: usize,
+    r: usize,
+    n_out: usize,
+    backend: LoraBackend,
+    seeds: &SeedSource,
+    fault: TensorFault,
+) -> Result<(Vec<i64>, FheLoraTiming), String> {
     let max_out = DEG_W * n;
     let n_slices = n_out.div_ceil(max_out);
     let max_k_blk = max_k_per_c127_key(n, 2, r, n_slices);
     let n_kblocks = k_in.div_ceil(max_k_blk);
     let k_step = k_in.div_ceil(n_kblocks);
     let ring = C127Ring::new(n);
+    let p0 = ring.pr[0].p;
 
     let mut total_combined = vec![0i64; t_tok * n_out];
     let (mut keygen_ms, mut enc_ad_ms, mut enc_x_ms) = (0.0, 0.0, 0.0);
     let (mut proj_a_ms, mut relin_trace_ms, mut proj_b_ms, mut dec_ms) = (0.0, 0.0, 0.0, 0.0);
     let mut max_noise = 0.0f64;
     let mut gpu_used = false;
+    let mut gpu_init_error = None;
 
     static CALL: BatchCounter = BatchCounter::new();
     let call = CALL.next();
@@ -1824,18 +1915,15 @@ pub fn run_fhe54_lora_gpu(
         let mut per_t = Vec::with_capacity(2);
 
         for &t_plain in &T_PRIMES {
-            let mut h = Ts::new(ds::SEED);
-            h.absorb(&seeds.draw(b"lora/block")).absorb_u64(call).absorb_u64(kb as u64).absorb_u64(t_plain);
-            let block_seed = h.digest();
-            let key_seed = SeedSource::FixedForBenchmark(&block_seed);
-            let seeds = &key_seed;
+            let first_block = kb == 0 && t_plain == T_PRIMES[0];
+            let mut block_seed = [0u8; 32];
+            let seeds = &lora_block_seeds(seeds, &mut block_seed, call, kb, t_plain);
             let t0 = Instant::now();
             let fhe = C127CtCt::keygen(&ring, t_plain, RelinMode::HybridR2, seeds);
             keygen_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            let a_seed = seeds.draw(b"lora/a");
-            let ct_a = fhe.encrypt(&fhe.encode_a(a_sub, &sh0), sh0.k1, &SeedSource::FixedForBenchmark(&a_seed));
+            let ct_a = fhe.encrypt(&fhe.encode_a(a_sub, &sh0), sh0.k1, seeds);
             let mut ct_b_slices = Vec::with_capacity(n_slices);
             for s in 0..n_slices {
                 let c0 = s * max_out;
@@ -1845,80 +1933,83 @@ pub fn run_fhe54_lora_gpu(
                     b_sub[j * ns..(j + 1) * ns].copy_from_slice(&b_i8[j * n_out + c0..j * n_out + c0 + ns]);
                 }
                 let sh_s = LoraShape::new(n, t_tok, k_sub, r, ns);
-                ct_b_slices.push((c0, sh_s, fhe.encrypt(&fhe.encode_b(&b_sub, &sh_s), r, &SeedSource::FixedForBenchmark(&seeds.draw(&[b"lora/b/".as_slice(), &c0.to_le_bytes()].concat())))));
+                ct_b_slices.push((c0, sh_s, fhe.encrypt(&fhe.encode_b(&b_sub, &sh_s), r, seeds)));
             }
             enc_ad_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            let x_seed = seeds.draw(b"lora/x");
-            let ct_x = fhe.encrypt(&fhe.encode_x(&x_sub, &sh0), sh0.k1, &SeedSource::FixedForBenchmark(&x_seed));
+            let ct_x = fhe.encrypt(&fhe.encode_x(&x_sub, &sh0), sh0.k1, seeds);
             enc_x_ms += t0.elapsed().as_secs_f64() * 1e3;
 
+            let mut gpu = backend.open(&ring, &mut gpu_init_error)?;
+            gpu_used |= gpu.is_some();
+
+            // Stage 1: ct(X) (*) ct(A), once for all output slices.
+            let dev_xa = match gpu.as_mut() {
+                Some(g) => Some((g.upload_rvec(&ct_x)?, g.upload_rvec(&ct_a)?)),
+                None => None,
+            };
+            let t0 = Instant::now();
+            let mut tc1 = match (gpu.as_mut(), &dev_xa) {
+                (Some(g), Some((d_x, d_a))) => {
+                    let (c01, c23) = g.batched(|g| g.tensor_rank(d_x, d_a, r))?;
+                    TensorCtRank { r, c01: download_tensor(g, c01)?, c23: download_tensor(g, c23)? }
+                }
+                _ => fhe.tensor_rank(&ct_x, &ct_a, r),
+            };
+            fault.plant(TensorFault::Stage1, first_block, &mut tc1.c01[0][0][0], p0);
+            verify_tensor(&ring, &ct_x, &ct_a, [&tc1.c01[0], &tc1.c01[1], &tc1.c23[0], &tc1.c23[1]], Some(r))?;
+            proj_a_ms += t0.elapsed().as_secs_f64() * 1e3;
+
+            let t0 = Instant::now();
+            let left = fhe.relinearize_extract_rank(tc1);
+            let traced = fhe.trace_w_rvec(&left);
+            let d_trace = match gpu.as_mut() {
+                Some(g) => Some(g.upload_rvec(&traced)?),
+                None => None,
+            };
+            relin_trace_ms += t0.elapsed().as_secs_f64() * 1e3;
+
+            // Stage 2: traced (*) ct(B), per output slice.
             let mut full_t = vec![0i64; t_tok * n_out];
-            let mut evaluated_on_gpu = false;
-            if use_gpu {
-                if let Ok(mut g) = GpuFhe::new(&ring) {
-                    gpu_used = true;
-                    evaluated_on_gpu = true;
-                    let d_x = g.upload_rvec(&ct_x)?;
-                    let d_a = g.upload_rvec(&ct_a)?;
-                    let t0 = Instant::now();
-                    let (c01, c23) = g.batched(|g| g.tensor_rank(&d_x, &d_a, r))?;
-                    let c01 = download_tensor(&mut g, c01)?;
-                    let c23 = download_tensor(&mut g, c23)?;
-                    verify_tensor(&ring, &ct_x, &ct_a, [&c01[0], &c01[1], &c23[0], &c23[1]], Some(r))?;
-                    proj_a_ms += t0.elapsed().as_secs_f64() * 1e3;
-                    let t0 = Instant::now();
-                    let left = fhe.relinearize_extract_rank(TensorCtRank { r, c01, c23 });
-                    let traced = fhe.trace_w_rvec(&left);
-                    let d_trace = g.upload_rvec(&traced)?;
-                    relin_trace_ms += t0.elapsed().as_secs_f64() * 1e3;
-                    for (c0, sh_s, ct_b) in &ct_b_slices {
-                        let d_b = g.upload_rvec(ct_b)?;
-                        let t0 = Instant::now();
-                        let tc = g.batched(|g| g.tensor(&d_trace, &d_b))?;
-                        let c = download_tensor(&mut g, tc)?;
-                        verify_tensor(&ring, &traced, ct_b, c.each_ref().map(Vec::as_slice), None)?;
-                        let out = fhe.relin_switch_out(TensorCt { c });
-                        g.free_rvec(d_b);
-                        proj_b_ms += t0.elapsed().as_secs_f64() * 1e3;
-                        let t0 = Instant::now();
-                        let (slots, nb) = fhe.decrypt_out(&out);
-                        max_noise = max_noise.max(nb);
-                        let res = fhe.decode_out(&slots, sh_s);
-                        for tok in 0..t_tok {
-                            full_t[tok * n_out + *c0..tok * n_out + *c0 + sh_s.n_out]
-                                .copy_from_slice(&res[tok * sh_s.n_out..(tok + 1) * sh_s.n_out]);
-                        }
-                        dec_ms += t0.elapsed().as_secs_f64() * 1e3;
+            for (c0, sh_s, ct_b) in &ct_b_slices {
+                let d_b = match gpu.as_mut() {
+                    Some(g) => Some(g.upload_rvec(ct_b)?),
+                    None => None,
+                };
+                let t0 = Instant::now();
+                let mut tc2 = match (gpu.as_mut(), &d_trace, &d_b) {
+                    (Some(g), Some(d_trace), Some(d_b)) => {
+                        let tc = g.batched(|g| g.tensor(d_trace, d_b))?;
+                        TensorCt { c: download_tensor(g, tc)? }
                     }
+                    _ => fhe.tensor(&traced, ct_b),
+                };
+                fault.plant(TensorFault::Stage2, first_block && *c0 == 0, &mut tc2.c[0][0][0], p0);
+                verify_tensor(&ring, &traced, ct_b, tc2.c.each_ref().map(Vec::as_slice), None)?;
+                let out = fhe.relin_switch_out(tc2);
+                if let (Some(g), Some(d_b)) = (gpu.as_mut(), d_b) {
+                    g.free_rvec(d_b);
+                }
+                proj_b_ms += t0.elapsed().as_secs_f64() * 1e3;
+
+                let t0 = Instant::now();
+                let (slots, nb) = fhe.decrypt_out(&out);
+                max_noise = max_noise.max(nb);
+                let res = fhe.decode_out(&slots, sh_s);
+                for tok in 0..t_tok {
+                    full_t[tok * n_out + *c0..tok * n_out + *c0 + sh_s.n_out]
+                        .copy_from_slice(&res[tok * sh_s.n_out..(tok + 1) * sh_s.n_out]);
+                }
+                dec_ms += t0.elapsed().as_secs_f64() * 1e3;
+            }
+            if let Some(g) = gpu.as_mut() {
+                if let Some(d_trace) = d_trace {
                     g.free_rvec(d_trace);
+                }
+                if let Some((d_x, d_a)) = dev_xa {
                     g.free_rvec(d_x);
                     g.free_rvec(d_a);
-                }
-            }
-            if !evaluated_on_gpu {
-                let t0 = Instant::now();
-                let tc1 = fhe.tensor_rank(&ct_x, &ct_a, r);
-                proj_a_ms += t0.elapsed().as_secs_f64() * 1e3;
-                let t0 = Instant::now();
-                let left = fhe.relinearize_extract_rank(tc1);
-                let traced = fhe.trace_w_rvec(&left);
-                relin_trace_ms += t0.elapsed().as_secs_f64() * 1e3;
-                for (c0, sh_s, ct_b) in &ct_b_slices {
-                    let t0 = Instant::now();
-                    let tc2 = fhe.tensor(&traced, ct_b);
-                    let out = fhe.relin_switch_out(tc2);
-                    proj_b_ms += t0.elapsed().as_secs_f64() * 1e3;
-                    let t0 = Instant::now();
-                    let (slots, nb) = fhe.decrypt_out(&out);
-                    max_noise = max_noise.max(nb);
-                    let res = fhe.decode_out(&slots, sh_s);
-                    for tok in 0..t_tok {
-                        full_t[tok * n_out + *c0..tok * n_out + *c0 + sh_s.n_out]
-                            .copy_from_slice(&res[tok * sh_s.n_out..(tok + 1) * sh_s.n_out]);
-                    }
-                    dec_ms += t0.elapsed().as_secs_f64() * 1e3;
                 }
             }
             per_t.push(full_t);
@@ -1948,6 +2039,7 @@ pub fn run_fhe54_lora_gpu(
             proj_b_ms,
             decrypt_ms: dec_ms,
             gpu_used,
+            gpu_init_error,
             max_noise_bits: max_noise,
             exact_mismatches: 0,
         },
@@ -2024,7 +2116,7 @@ pub fn combine_base_shares_and_fhe_lora(base_sh: &[[u64; 3]], fhe_lora: &[i64], 
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Unit & #falsifier tests
+// Unit & rejection tests
 // ---------------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2106,14 +2198,14 @@ mod tests {
                 assert_eq!(got_b, want_base[i], "base mismatch at {i}");
             }
 
-            // #falsifier (i): Tampered base miner output MUST be rejected before decryption!
+            // Rejection (i): Tampered base miner output MUST be rejected before decryption!
             let tamper_base = run_base_with_target(&key, &hints, &w, &w_planes, None, None, &x, t_tok, &jr, &seeds, true, u64::MAX);
-            assert!(tamper_base.is_err(), "#falsifier: tampered base output must be rejected before decryption");
+            assert!(tamper_base.is_err(), "tampered base output must be rejected before decryption");
 
             // 2. Honest Cached-Share 3-Custodian RSS/Beaver LoRA
             let (mut rss_lora, _) = CachedRssLora::setup(&a, &b, k, r, n_out).unwrap();
             let x_sh = share_x_rns(&x, &seeds);
-            // #falsifier (ii): No single custodian share equals X, A, or B
+            // Rejection (ii): No single custodian share equals X, A, or B
             assert_ne!(x_sh[0][0].0, fp_from_i64(x[0] as i64));
             let (lora_sh, rtm) = rss_lora.eval_online(&x_sh, t_tok, false).expect("honest rss lora");
             assert_eq!(rtm.weight_traffic_bytes_per_tok, 0);
@@ -2122,9 +2214,9 @@ mod tests {
                 assert_eq!(got_l, want_lora[i], "rss lora mismatch at {i}");
             }
 
-            // #falsifier (iii): Tampered RSS LoRA custodian product MUST be rejected before release!
+            // Rejection (iii): Tampered RSS LoRA custodian product MUST be rejected before release!
             let tamper_lora = rss_lora.eval_online(&x_sh, t_tok, true);
-            assert!(tamper_lora.is_err(), "#falsifier: tampered RSS LoRA must be rejected before release");
+            assert!(tamper_lora.is_err(), "tampered RSS LoRA must be rejected before release");
 
             // 3. Exact combined output Y = X W_base + scale * (X A B)
             let got_comb = combine_base_and_lora_shares(&base_sh, &lora_sh, lora_scale);
@@ -2134,7 +2226,7 @@ mod tests {
 
     #[test]
     fn rejects_fhe30_everyday80_lora_exact_and_hides_operands() {
-        // Test our 30-bit RNS C127 LoRA engine at Everyday80 (n = 256, 95.8b cl / 86.9b qu) on small K, r, N.
+        // 30-bit RNS C127 LoRA engine at Everyday80 (n = 256) on small K, r, N, evaluated on the CPU.
         let (t_tok, k, r, n_out) = (4, 256, 8, 256);
         let seeds = SeedSource::FixedForBenchmark(b"fhe30-ev80-test");
         let x = rand_i8(t_tok * k, 101);
@@ -2143,19 +2235,72 @@ mod tests {
         let w = synthetic_weight(k, n_out, 1, 404);
         let (_, want_lora, _) = exact_hybrid_reference(&x, &w, &a, &b, t_tok, r, 1);
 
-        let (got, tm) = run_fhe30_lora(SecurityProfile::Everyday80, &x, &a, &b, t_tok, k, r, n_out, false, &seeds, false)
-            .expect("30-bit Everyday80 FHE LoRA must succeed");
+        let run = |fault| run_fhe30_lora(SecurityProfile::Everyday80, &x, &a, &b, t_tok, k, r, n_out, LoraBackend::Cpu, &seeds, fault);
+        let (got, tm) = run(TensorFault::None).expect("30-bit Everyday80 FHE LoRA must succeed");
         assert_eq!(tm.ring_n, 256);
+        assert!(!tm.gpu_used && tm.gpu_init_error.is_none());
         assert!(tm.max_noise_bits < 88.0, "noise {} must fit inside Q_3 / 2 (2^88.9)", tm.max_noise_bits);
         assert_eq!(got, want_lora, "30-bit Everyday80 FHE LoRA must equal exact X * A * B");
 
-        assert!(run_fhe30_lora(SecurityProfile::Everyday80, &x, &a, &b, t_tok, k, r, n_out, false, &seeds, true).is_err());
+        // The CPU evaluator's tensors are verified like the GPU's: an error planted in either product is refused.
+        for fault in [TensorFault::Stage1, TensorFault::Stage2] {
+            let err = run(fault).expect_err("a tampered CPU tensor must be rejected");
+            assert!(err.contains("failed verification"), "{fault:?}: {err}");
+        }
 
-        // Verify security metadata clears >= 80-bit classical and quantum
+        // The profile figures are the Lean lower bounds and stay above the profile's 80 bits.
         let sp = SecurityProfile::Everyday80.fhe30_lora_params();
-        assert!(sp.core_svp_classical_bits >= 95.0 && sp.core_svp_quantum_bits >= 86.0);
-        let bp = SecurityProfile::Everyday80.base_params(1);
-        assert!(bp.core_svp_classical_bits >= 90.0 && bp.core_svp_quantum_bits >= 82.0 && !bp.settle_dual_m61);
+        assert!(sp.core_svp_classical_bits >= 95.0 && sp.core_svp_quantum_bits >= 83.2);
+        for lq in [1, 16] {
+            let bp = SecurityProfile::Everyday80.base_params(lq);
+            assert!(bp.core_svp_classical_bits >= 90.0 && bp.core_svp_quantum_bits >= 80.0 && !bp.settle_dual_m61);
+        }
+        assert_eq!(SecurityProfile::Everyday80.base_params(16).d_lwe, 1536);
+    }
+
+    /// The 54-bit engine on the CPU (small ring): exact output, and an error planted in either tensor
+    /// product is refused before relinearisation.
+    #[test]
+    fn rejects_fhe54_cpu_tensor_tamper_at_both_stages() {
+        let (n, t_tok, k, r, n_out) = (16, 4, 72, 4, 64);
+        let seeds = SeedSource::FixedForBenchmark(b"fhe54-cpu-verify");
+        let x = rand_i8(t_tok * k, 11);
+        let a = rand_i8(k * r, 12);
+        let b = rand_i8(r * n_out, 13);
+        let run = |fault| run_fhe54_lora_at(n, &x, &a, &b, t_tok, k, r, n_out, LoraBackend::Cpu, &seeds, fault);
+        let (got, tm) = run(TensorFault::None).expect("honest 54-bit CPU LoRA");
+        assert!(!tm.gpu_used && tm.datapath == "c127_54bit_cpu");
+        let xa: Vec<i64> = (0..t_tok * r)
+            .map(|i| (0..k).map(|c| x[(i / r) * k + c] as i64 * a[c * r + i % r] as i64).sum())
+            .collect();
+        let want: Vec<i64> = (0..t_tok * n_out)
+            .map(|i| (0..r).map(|j| xa[(i / n_out) * r + j] * b[j * n_out + i % n_out] as i64).sum())
+            .collect();
+        assert_eq!(got, want, "54-bit CPU LoRA must equal exact X * A * B");
+        for fault in [TensorFault::Stage1, TensorFault::Stage2] {
+            let err = run(fault).expect_err("a tampered CPU tensor must be rejected");
+            assert!(err.contains("failed verification"), "{fault:?}: {err}");
+        }
+    }
+
+    /// A caller's `OsEntropy` reaches the keys: it is not rewrapped as a benchmark source, so a key made
+    /// from it counts samples in a durable ledger; a benchmark source stays one and is re-keyed per block.
+    #[test]
+    fn rejects_benchmark_rewrap_of_os_entropy_block_seeds() {
+        let mut slot = [0u8; 32];
+        assert!(!lora_block_seeds(&SeedSource::OsEntropy, &mut slot, 0, 0, T_PRIMES_RNS30[0]).is_fixed_for_benchmark());
+        let bench = SeedSource::FixedForBenchmark(b"block-seeds");
+        let draw = |call, kb, t| {
+            let mut slot = [0u8; 32];
+            let src = lora_block_seeds(&bench, &mut slot, call, kb, t);
+            assert!(src.is_fixed_for_benchmark());
+            src.draw(b"k")
+        };
+        let base = draw(0, 0, T_PRIMES_RNS30[0]);
+        assert_eq!(base, draw(0, 0, T_PRIMES_RNS30[0]));
+        for other in [draw(1, 0, T_PRIMES_RNS30[0]), draw(0, 1, T_PRIMES_RNS30[0]), draw(0, 0, T_PRIMES_RNS30[1])] {
+            assert_ne!(base, other);
+        }
     }
 
     #[test]
@@ -2167,7 +2312,7 @@ mod tests {
         let (want_base, _, _) = exact_hybrid_reference(&x, &w, &vec![0i8; k * 4], &vec![0i8; 4 * n_out], t_tok, 4, 1);
         let (got, _) = run_base_lpn(Arc::clone(&w), &x, t_tok, &seeds, false).expect("honest LPN base");
         assert_eq!(got, want_base);
-        assert!(run_base_lpn(w, &x, t_tok, &seeds, true).is_err(), "#falsifier: tampered LPN base must reject");
+        assert!(run_base_lpn(w, &x, t_tok, &seeds, true).is_err(), "tampered LPN base must reject");
     }
 
     #[test]
@@ -2236,8 +2381,8 @@ mod tests {
             bernstein_tail_log2: -52.0,
             settle_probes: 2,
             settle_dual_m61: false, // dynamic 2 * total_bound >= P61 check must force use_m61 = true
-            core_svp_classical_bits: 91.7,
-            core_svp_quantum_bits: 82.8,
+            core_svp_classical_bits: 90.5,
+            core_svp_quantum_bits: 81.0,
             bkz_beta: 316,
             arora_ge_samples_log2: 47.1,
         };

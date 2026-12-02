@@ -25,11 +25,11 @@ Models `crates/dark-nonlin/src/vec_spline3pc.rs`.
 
 namespace Hfhss
 
-/-- Elaboration-time audit gate (same transitive check as `#falsifier` in `VerifiableDcfSpline.lean`):
+/-- Elaboration-time audit gate (same transitive check as `#counterexample` in `VerifiableDcfSpline.lean`):
     verifies a theorem exists, depends ONLY on standard Lean kernel axioms transitively (rejecting
     transitive `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and custom axioms), and is
     non-trivial (not `True` or reflexive `a = a`). -/
-elab "#falsifier_vs " id:ident : command => do
+elab "#counterexample_vs " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
   Hfhss.checkFalsifier id declName
 
@@ -582,10 +582,10 @@ theorem one_hot_sketch_soundness_fp61 (C : Fp61) (u : List Fp61) (hlen : u.lengt
 
 end VectorSpline
 
-#falsifier_vs VectorSpline.rejects_unit_sum_is_not_one_hot
-#falsifier_vs VectorSpline.one_hot_sketch_soundness_fp61
-#falsifier_vs FinFieldSpec.one_hot_sketch_soundness
-#falsifier_vs FinFieldSpec.one_hot_sketch_complete
+#counterexample_vs VectorSpline.rejects_unit_sum_is_not_one_hot
+#counterexample_vs VectorSpline.one_hot_sketch_soundness_fp61
+#counterexample_vs FinFieldSpec.one_hot_sketch_soundness
+#counterexample_vs FinFieldSpec.one_hot_sketch_complete
 
 end Hfhss
 

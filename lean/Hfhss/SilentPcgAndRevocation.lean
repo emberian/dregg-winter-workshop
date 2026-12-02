@@ -450,7 +450,7 @@ theorem x5_x_5_irreducible_fp61 :
     (∀ b c g0 g1 g2, ¬ MonicQuadraticFactorization 1 5 b c g0 g1 g2) :=
   ⟨fun _ _ _ _ _ h => x5_x_5_no_linear_factor h, fun _ _ _ _ _ h => x5_x_5_no_quadratic_factor h⟩
 
-/-- `#falsifier`: the same predicates are inhabited for the reducible `X^5 - X = X (X^4 - 1)`
+/-- `#counterexample`: the same predicates are inhabited for the reducible `X^5 - X = X (X^4 - 1)`
     `= (X^2 - 1)(X^3 + X)`, so they are not vacuous. -/
 theorem rejects_x5_minus_x_factors :
     MonicLinearFactorization 1 0 0 (p61 - 1) 0 0 0 ∧
@@ -686,7 +686,7 @@ theorem fingerprint_sum (φ : R → R) (hφ : ∀ a b, φ (a + b) = φ a + φ b)
     φ (Δ 0) + φ (Δ 1) + φ (Δ 2) = φ (recon Δ) := by
   unfold recon; rw [hφ, hφ]
 
-/-- `#falsifier`: a refresh vector that is not a zero-sharing moves the reconstructed value. -/
+/-- `#counterexample`: a refresh vector that is not a zero-sharing moves the reconstructed value. -/
 theorem rejects_refresh_needs_zero_sum :
     recon (R := Int) (fun i => (0 : Int) + (if i = 0 then 1 else 0)) ≠ recon (R := Int) (fun _ => 0) := by
   decide

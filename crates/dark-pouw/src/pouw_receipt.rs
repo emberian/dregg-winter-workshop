@@ -33,7 +33,7 @@ use crate::weight_binding::{
 };
 use crate::xof::{ds, merkle_verify, Digest, Ts};
 use dark_pcg_custody::verifiable_unlearn::{
-    ErasureReceipt, ErasureReject, ERASURE_RECEIPT_BYTES, ERASURE_RECEIPT_CORE_BYTES,
+    ErasureReceipt, ErasureReject, ErasureScope, ERASURE_RECEIPT_BYTES, ERASURE_RECEIPT_CORE_BYTES,
 };
 use sha2::{Digest as Sha2Digest, Sha256};
 
@@ -122,10 +122,11 @@ pub fn winning_tile_bundle_digest(dpwt_bytes: &[u8]) -> Digest {
     h.digest()
 }
 
-/// Deterministic digest of an attested [`ErasureReceipt`] (binds realm, target, `prev_commits`,
-/// `commits`, and the full `688 B` algebraic core).
-pub fn erasure_receipt_digest(rc: &ErasureReceipt) -> Digest {
-    rc.attestation_digest()
+/// Deterministic digest of an attested [`ErasureReceipt`]: the attestation digest the custodians
+/// signed (binds the settlement `scope`, realm, target, `prev_commits`, `commits`, and the full
+/// `688 B` algebraic core).
+pub fn erasure_receipt_digest(rc: &ErasureReceipt, scope: &ErasureScope) -> Digest {
+    rc.attestation_digest(scope)
 }
 
 /// Session-level Bonsai-27B audit statement binding all eight cryptographic commitments.
@@ -883,6 +884,8 @@ pub struct AuditVerifyExpectation {
     pub expected_col_j: u32,
     pub expected_custodians: [[u8; 32]; 3],
     pub expected_prev_commits: [[u8; 32]; 3],
+    /// Settlement program and job the custodians attested the erasure for.
+    pub erasure_scope: ErasureScope,
 }
 
 /// Self-contained, directly verified Bonsai-27B audit receipt bridging `hfhss` inference sessions
@@ -917,6 +920,7 @@ impl BonsaiAuditReceipt {
         response_commitment: Digest,
         mac2_root: Digest,
         erasure_receipt: &ErasureReceipt,
+        erasure_scope: &ErasureScope,
         bc_rows: &[i64],
         y5_mod_q5: &[u64],
         dispute_m: usize,
@@ -940,7 +944,7 @@ impl BonsaiAuditReceipt {
             winning_tile_digest: winning_tile_bundle_digest(&tile_dispute_bundle_bytes),
             settled_digest: settled_statement_digest(settled_statement),
             mac2_root,
-            erasure_receipt_digest: erasure_receipt_digest(erasure_receipt),
+            erasure_receipt_digest: erasure_receipt_digest(erasure_receipt, erasure_scope),
             col_dispute_job_digest: single_column_proof.job_statement_digest(),
         };
 
@@ -1030,10 +1034,10 @@ impl BonsaiAuditReceipt {
         if self.erasure_core_bytes != rc.to_core_bytes() {
             return Err(AuditReceiptError::MalformedWire("688 B erasure core mismatch"));
         }
-        if erasure_receipt_digest(&rc) != exp.expected_statement.erasure_receipt_digest {
+        if erasure_receipt_digest(&rc, &exp.erasure_scope) != exp.expected_statement.erasure_receipt_digest {
             return Err(AuditReceiptError::ErasureDigestMismatch);
         }
-        rc.verify(&exp.expected_custodians, &exp.expected_prev_commits)
+        rc.verify(&exp.erasure_scope, &exp.expected_custodians, &exp.expected_prev_commits)
             .map_err(AuditReceiptError::ErasureRejected)?;
 
         // 3. Verify PTJ1 / PTC1 single-column PTQ1_0 opening against verifier roots & challenged coord.
@@ -1196,7 +1200,9 @@ mod tests {
         owner.ingest(1, 1, &IngestPayload::honest(&x1, &t1)).unwrap().verdict.unwrap();
         let prev_commits = owner.realm_state_commits(1).unwrap();
         let custodians = owner.custodian_pks();
-        let erasure_receipt = owner.revoke_episode(1, 1).unwrap().receipt;
+        // dreggference settles `realm == target == job_id`; realm 1, episode 1 is job 1.
+        let erasure_scope = ErasureScope { program: [0x43; 32], job_id: 1 };
+        let erasure_receipt = owner.revoke_episode(1, 1, &erasure_scope).unwrap().receipt;
         owner.shutdown().unwrap();
         for th in threads {
             th.join().unwrap().unwrap();
@@ -1227,6 +1233,7 @@ mod tests {
             response_commitment,
             mac2_root,
             &erasure_receipt,
+            &erasure_scope,
             &bc,
             &y5_mod_q5,
             t_tok,
@@ -1248,6 +1255,7 @@ mod tests {
             expected_col_j: dispute_col_j as u32,
             expected_custodians: custodians,
             expected_prev_commits: prev_commits,
+            erasure_scope,
         };
         TestSession {
             receipt,

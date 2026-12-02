@@ -209,7 +209,7 @@ def PrimalHybridOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List N
 /-! `phBlocksCheck` is `PhBlocks` as one `Bool`: structural recursion over the certificate with one
 integer comparison per block and one `allFrom` scan of the primal test. A shipped row builds
 `PhBlocks` with `phBlocks_cons` instead, so that each block's scan is its own kernel evaluation;
-the rows' `check_fails_above` teeth evaluate `phBlocksCheck` itself. -/
+the rows' `check_fails_above` controls evaluate `phBlocksCheck` itself. -/
 
 /-- `PhBlocks` as a `Bool`, by the same recursion. -/
 def phBlocksCheck (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (gb : Int) : List (Nat × Nat) → Bool

@@ -2,7 +2,7 @@
 //! computed inside the MPC from the key dealer's authenticated mask, through bits it inputs, square checks and a
 //! linear tie, and every gate's key must satisfy `sum_i omega^i u_i = W` (vector payloads: `= r_low^m W`).
 //!
-//! Each tooth runs an attack twice: with the relevant check switched off it is accepted (layer and SPDZ MAC check)
+//! Each control runs an attack twice: with the relevant check switched off it is accepted (layer and SPDZ MAC check)
 //! and changes that gate's output; with the check on it is rejected, in the layer and in the MAC check.
 
 use dark_nonlin::field61::fp61_add;
@@ -135,7 +135,7 @@ fn run(l: &Layers, kind: Kind, seed: u8, f: &FaultInjection) -> Result<(Vec<[u64
 }
 
 /// The weakened run is accepted and changes exactly gate `g`'s output; the strict run fails with `want`.
-fn tooth(l: &Layers, kind: Kind, g: usize, weak: FaultInjection, strict: FaultInjection, want: fn(&SplineError) -> bool, what: &str) {
+fn weak_accepts_strict_rejects(l: &Layers, kind: Kind, g: usize, weak: FaultInjection, strict: FaultInjection, want: fn(&SplineError) -> bool, what: &str) {
     let (_, honest) = run(l, kind, 0x71, &FaultInjection::default()).unwrap();
     let (_, got) = run(l, kind, 0x71, &weak).unwrap_or_else(|e| panic!("{kind:?} {what}: weakened checker must accept, got {e:?}"));
     for i in 0..N {
@@ -188,7 +188,7 @@ fn a_shifted_key_with_matching_bits_passes_dealer_w_fails_tie() {
         for (g, j) in [(0usize, 1usize), (13, 5), (N - 1, k - 1)] {
             let legacy = FaultInjection { shift_alpha: Some((g, j)), legacy_dealer_w: true, ..Default::default() };
             let real = FaultInjection { shift_alpha: Some((g, j)), bits_follow_key: true, ..Default::default() };
-            tooth(&l, kind, g, legacy, real, is_tie, &format!("dealer-W vs computed-W, shift {j}"));
+            weak_accepts_strict_rejects(&l, kind, g, legacy, real, is_tie, &format!("dealer-W vs computed-W, shift {j}"));
         }
     }
 }
@@ -202,7 +202,7 @@ fn b_shifted_key_honest_bits_fails_binding() {
         for (g, j) in [(0usize, 1usize), (13, 5), (N - 1, k - 1)] {
             let weak = FaultInjection { shift_alpha: Some((g, j)), skip_mask_binding: true, ..Default::default() };
             let strict = FaultInjection { shift_alpha: Some((g, j)), ..Default::default() };
-            tooth(&l, kind, g, weak, strict, is_bind, &format!("shift {j}"));
+            weak_accepts_strict_rejects(&l, kind, g, weak, strict, is_bind, &format!("shift {j}"));
         }
     }
 }
@@ -216,7 +216,7 @@ fn c_non_bit_values_fail_square_check() {
         for (g, j) in [(4usize, 1usize), (22, 3)] {
             let weak = FaultInjection { nonbit_shift: Some((g, j)), shift_alpha: Some((g, j)), skip_square_check: true, ..Default::default() };
             let strict = FaultInjection { nonbit_shift: Some((g, j)), shift_alpha: Some((g, j)), ..Default::default() };
-            tooth(&l, kind, g, weak, strict, is_bit, &format!("non-bit shift {j}"));
+            weak_accepts_strict_rejects(&l, kind, g, weak, strict, is_bit, &format!("non-bit shift {j}"));
         }
     }
 }
@@ -231,7 +231,7 @@ fn d_bits_not_of_the_mask_fail_tie() {
         for (g, j) in [(2usize, 1usize), (31, k / 2)] {
             let weak = FaultInjection { shift_alpha: Some((g, j)), bits_follow_key: true, skip_mask_tie: true, ..Default::default() };
             let strict = FaultInjection { shift_alpha: Some((g, j)), bits_follow_key: true, ..Default::default() };
-            tooth(&l, kind, g, weak, strict, is_tie, &format!("bits of shifted mask, shift {j}"));
+            weak_accepts_strict_rejects(&l, kind, g, weak, strict, is_tie, &format!("bits of shifted mask, shift {j}"));
         }
         // A single flipped bit, key honest: the tie rejects. With the tie off, a top bit or (vector gates) a low
         // bit also moves `W` or `W_m` and the binding check rejects; a low bit of a scalar gate moves `[r_low]` in
@@ -264,7 +264,7 @@ fn e_vector_payload_wrong_r_low_fails_binding() {
         for (g, delta) in [(2usize, 1u64), (21, 700)] {
             let weak = FaultInjection { payload_r_low_delta: Some((g, delta)), skip_mask_binding: true, ..Default::default() };
             let strict = FaultInjection { payload_r_low_delta: Some((g, delta)), ..Default::default() };
-            tooth(&l, kind, g, weak, strict, is_bind, &format!("payload r_low + {delta}"));
+            weak_accepts_strict_rejects(&l, kind, g, weak, strict, is_bind, &format!("payload r_low + {delta}"));
         }
     }
 }
@@ -308,7 +308,7 @@ fn binding_preserving_non_unit_key_needs_one_hot() {
         for g in [3usize, 17] {
             let weak = FaultInjection { blend_binding_preserving: Some((g, 99)), skip_one_hot: true, ..Default::default() };
             let strict = FaultInjection { blend_binding_preserving: Some((g, 99)), ..Default::default() };
-            tooth(&l, kind, g, weak, strict, |e| matches!(e, SplineError::OneHotCheckFailed { .. }), "binding-preserving blend");
+            weak_accepts_strict_rejects(&l, kind, g, weak, strict, |e| matches!(e, SplineError::OneHotCheckFailed { .. }), "binding-preserving blend");
         }
     }
 }
@@ -330,7 +330,7 @@ fn scalar_r_low_old_accepts_new_rejects() {
         }
         let weak = FaultInjection { scalar_r_low_delta: Some((6, 5)), skip_mask_tie: true, ..Default::default() };
         let strict = FaultInjection { scalar_r_low_delta: Some((6, 5)), ..Default::default() };
-        tooth(&l, kind, 6, weak, strict, is_tie, "r_low + 5");
+        weak_accepts_strict_rejects(&l, kind, 6, weak, strict, is_tie, "r_low + 5");
     }
 }
 

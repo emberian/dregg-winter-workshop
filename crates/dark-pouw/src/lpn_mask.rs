@@ -640,12 +640,13 @@ impl LpnSettleKey {
         if *retired {
             return Err(LpnReject::Retired);
         }
+        // Party, call, shape and range errors are decided by public data alone: as in `settle`, they are
+        // returned without retiring the key. Only a failed probe retires it.
         let result = self.check_pair(pair, msgs, y, t_tok);
-        if result.is_err() {
+        if result == Err(LpnReject::Probe) {
             *retired = true;
-            return Err(LpnReject::Probe);
         }
-        Ok(())
+        result
     }
 
     fn check_pair(&self, pair: usize, msgs: [&MaskedMsg; 3], y: &[u32], t_tok: usize) -> Result<(), LpnReject> {
@@ -1227,16 +1228,16 @@ mod tests {
         dy
     }
 
-    /// #falsifier (a): Miner + 1 corrupt custodian `c` know all `2 * LPN_PROBES = 8` probes of pairs `S_c` and `S_{c-1}`
+    /// Falsifier (a): Miner + 1 corrupt custodian `c` know all `2 * LPN_PROBES = 8` probes of pairs `S_c` and `S_{c-1}`
     /// and construct a nonzero forgery `dY` in their common nullspace. A weakened checker checking only `c`'s pairs
     /// accepts `Y + dY` with 100% probability and corrupts the reconstructed output; the real pair-coheld `settle`
     /// rejects `Y + dY` at the honest pair `S_{(c+1)%3}` and immediately retires the key.
     #[test]
-    fn miner_plus_corrupt_custodian_cannot_forge_settle_tooth() {
+    fn rejects_settle_forgery_by_miner_plus_corrupt_custodian() {
         let (k, n, t_tok) = (256, 64, 2);
         let w = toy_weight(k, n, 41);
         let x = toy_x(t_tok, k, 42);
-        let seeds = SeedSource::FixedForBenchmark(b"lpn-tooth-a");
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-control-a");
         for corrupt in 0..3 {
             let r = run(LpnParams { k, n1: 32, t: 24 }, w.clone(), &x, t_tok, &seeds);
             let key = LpnSettleKey::generate(&r.hint, &seeds);
@@ -1275,16 +1276,55 @@ mod tests {
         }
     }
 
-    /// #falsifier (c): On a full-row-rank `W` with `N >= K` (`gate|up` shape), raw `Y = X' W mod p` lets Custodian 0
+    /// Malformed `verify_pair` inputs are reported as what they are and leave the key usable; a failed
+    /// probe is what retires it.
+    #[test]
+    fn verify_pair_rejects_malformed_input_without_retiring_the_key() {
+        let (k, n, t_tok) = (256, 64, 2);
+        let w = toy_weight(k, n, 41);
+        let x = toy_x(t_tok, k, 42);
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-verify-pair-structural");
+        let r = run(LpnParams { k, n1: 32, t: 24 }, w, &x, t_tok, &seeds);
+        let key = LpnSettleKey::generate(&r.hint, &seeds);
+        let good = [&r.msgs[0], &r.msgs[1], &r.msgs[2]];
+        let copy = |m: &MaskedMsg| MaskedMsg { party: m.party, batch: m.batch, call: m.call, data: m.data.clone() };
+        let mut short = copy(&r.msgs[1]);
+        short.data.pop();
+        let mut out_of_range = copy(&r.msgs[2]);
+        out_of_range.data[0] = P31 as u32;
+        let mut other_call = copy(&r.msgs[1]);
+        other_call.call[0] ^= 1;
+        let mut y_out_of_range = r.y.clone();
+        y_out_of_range[0] = u32::MAX;
+        assert_eq!(key.verify_pair(3, good, &r.y, t_tok), Err(LpnReject::Parties));
+        assert_eq!(key.verify_pair(0, [good[1], good[0], good[2]], &r.y, t_tok), Err(LpnReject::Parties));
+        assert_eq!(key.verify_pair(0, [good[0], &other_call, good[2]], &r.y, t_tok), Err(LpnReject::Call));
+        assert_eq!(key.verify_pair(0, [good[0], &short, good[2]], &r.y, t_tok), Err(LpnReject::Shape));
+        assert_eq!(key.verify_pair(0, good, &r.y[1..], t_tok), Err(LpnReject::Shape));
+        assert_eq!(key.verify_pair(0, good, &r.y, t_tok + 1), Err(LpnReject::Shape));
+        assert_eq!(key.verify_pair(0, [good[0], good[1], &out_of_range], &r.y, t_tok), Err(LpnReject::Range));
+        assert_eq!(key.verify_pair(0, good, &y_out_of_range, t_tok), Err(LpnReject::Range));
+        assert!(!key.is_retired());
+        for pair in 0..3 {
+            assert_eq!(key.verify_pair(pair, good, &r.y, t_tok), Ok(()));
+        }
+        let mut y_wrong = r.y.clone();
+        y_wrong[0] = add31(y_wrong[0] as u64, 1) as u32;
+        assert_eq!(key.verify_pair(0, good, &y_wrong, t_tok), Err(LpnReject::Probe));
+        assert!(key.is_retired());
+        assert_eq!(key.verify_pair(0, good, &r.y, t_tok), Err(LpnReject::Retired));
+    }
+
+    /// Falsifier (c): On a full-row-rank `W` with `N >= K` (`gate|up` shape), raw `Y = X' W mod p` lets Custodian 0
     /// right-invert `W` to recover 100% of `X'`. With pair `{1,2}`'s `m_{12}` masking, `s.masked_y_for_party0()` is
     /// uniform to Custodian 0 (right-inversion completely fails), two batches of the same call get independent masks,
     /// and the three unmasked shares still reconstruct `X W` identically.
     #[test]
-    fn custodian0_cannot_invert_full_row_rank_y_tooth() {
+    fn custodian0_cannot_invert_full_row_rank_y() {
         let (k, n, t_tok) = (128, 192, 1); // N >= K (`gate|up` regime)
         let w = toy_weight(k, n, 77);
         let x = toy_x(t_tok, k, 88);
-        let seeds = SeedSource::FixedForBenchmark(b"lpn-tooth-c");
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-control-c");
         let params = LpnParams { k, n1: 16, t: 16 };
         let pubm = LpnPublic::generate(params, &[11u8; 32]);
         let hint = LpnWeightHint::precompute(&pubm, w.clone()).unwrap();
@@ -1322,13 +1362,13 @@ mod tests {
         assert_ne!(diff_masked, diff_raw, "m12 must not cancel across batches of the same call");
     }
 
-    /// #falsifier (d): `share_input` mixes a monotone counter so consecutive calls under the exact same
+    /// Falsifier (d): `share_input` mixes a monotone counter so consecutive calls under the exact same
     /// `SeedSource::FixedForBenchmark` produce strictly distinct `call` IDs and distinct additive shares, while still
     /// reconstructing `X` identically.
     #[test]
-    fn share_input_monotone_counter_distinct_under_fixed_seed_tooth() {
+    fn share_input_monotone_counter_distinct_under_fixed_seed() {
         let x = toy_x(2, 64, 99);
-        let seeds = SeedSource::FixedForBenchmark(b"lpn-tooth-d-fixed");
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-control-d-fixed");
         let a = share_input(&x, &seeds);
         let b = share_input(&x, &seeds);
         assert_ne!(a.call, b.call, "monotone counter must prevent repeated call IDs under fixed benchmark seed");

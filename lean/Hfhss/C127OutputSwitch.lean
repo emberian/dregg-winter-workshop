@@ -86,11 +86,11 @@ theorem c127_out_fits_q_out : fitsAll qOut = true := by decide +kernel
 theorem q_out_is_38_bits_and_ntt_friendly : 2 ^ 37 ≤ qOut ∧ qOut < 2 ^ 38 ∧ qOut % (127 * 2048) = 1 := by
   decide
 
-/-- **#falsifier**: `256,951,699,457`, the largest prime `= 1 mod 127 * 2048` below the threshold, does not fit,
+/-- **Counterexample**: `256,951,699,457`, the largest prime `= 1 mod 127 * 2048` below the threshold, does not fit,
     so the bound is not vacuous and `q_out` cannot drop below 38 bits. -/
 theorem rejects_c127_out_smaller_prime_fails : fitsAll 256951699457 = false := by decide +kernel
 
-/-- **#falsifier**: keeping the 38-bit modulus but skipping the `q_0` step (the pre-switch bound `2^43.9`
+/-- **Counterexample**: keeping the 38-bit modulus but skipping the `q_0` step (the pre-switch bound `2^43.9`
     against `q_out`) does not fit. -/
 theorem rejects_c127_unswitched_noise_exceeds_q_out :
     ¬ (2 * (chain 2096009 false).2.1 < qOut) := by decide +kernel

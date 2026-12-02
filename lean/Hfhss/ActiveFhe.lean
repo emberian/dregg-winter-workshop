@@ -268,7 +268,7 @@ theorem fingerprint_tau_forgery_count (τ : Nat) (e : List E) (ξ : Fin τ → L
     (fun k _ _ hx hy =>
       fingerprint_key_unique F e (ξ k) j (c k) he (hj k) (by simpa using hx) (by simpa using hy))
 
-/-- **Tooth: the key must be unknown to the publisher.** A publisher that knows the key
+/-- **Control: the key must be unknown to the publisher.** A publisher that knows the key
     `ξ = [k₀, k₁]` with `k₀ ≠ 0` deviates by `e = [k₁, -k₀]`. The deviation is nonzero at position `1`
     (so it is the kind of deviation `fingerprint_forgery_le_one` bounds for an unknown key), its
     fingerprint `e · ξ` is `0`, and the deviated row passes the peers' check for every honest
@@ -315,13 +315,13 @@ theorem fingerprint_tau17_forgery_f229 (e : List (Fin 229)) (ξ : Fin 17 → Lis
     2 ^ 128 < f229.card ^ 17 :=
   ⟨fingerprint_tau_forgery_count f229 17 e ξ c j he hj, tau17_exceeds_2_pow_128⟩
 
-/-- **Tooth over `GF(229)`**: the check discriminates. For the deviation `e = [1]` and target `5`, the key
+/-- **Control over `GF(229)`**: the check discriminates. For the deviation `e = [1]` and target `5`, the key
     `5` accepts and the key `6` does not. -/
 theorem rejects_fingerprint_discriminates :
     dot f229 [1] [5] = 5 ∧ dot f229 [1] [6] ≠ 5 := by
   decide
 
-/-- **Known-key tooth over `GF(229)`**: for the key `ξ = [2, 3]` the deviation `e = [3, -2] = [3, 227]`
+/-- **Known-key control over `GF(229)`**: for the key `ξ = [2, 3]` the deviation `e = [3, -2] = [3, 227]`
     is nonzero and has fingerprint `0`. -/
 theorem rejects_fingerprint_known_key_f229 :
     f229.neg 2 = 227 ∧ (227 : Fin 229) ≠ f229.zero ∧ dot f229 [3, 227] [2, 3] = f229.zero := by
@@ -680,7 +680,7 @@ example : finCount 771400770593 (fun x =>
 example := fingerprint_tau17_forgery_zq5 [1] (fun _ => [0]) (fun _ => 5) 0 (by decide)
   (fun _ => by decide)
 
-/-- **Tooth: the deviation must be nonzero modulo `Q5`.** `e = [Q5]` is nonzero as an integer and
+/-- **Control: the deviation must be nonzero modulo `Q5`.** `e = [Q5]` is nonzero as an integer and
     `≡ 0 (mod Q5)`, and every one of the `Q5` keys accepts it at target `0`, so the bound
     `Q5 / 229` of `fingerprint_forgery_zq5` fails without `e_j ≢ 0 (mod Q5)`. -/
 theorem rejects_fingerprint_zq5_multiple :
@@ -729,7 +729,7 @@ theorem flood_round_correct (Δ q m e B φ₁ φ₂ φ₃ φ₄ φ₅ φ₆ : In
     Int.ediv_eq_zero_of_lt (by omega) (by omega)]
   omega
 
-/-- **Tooth: the flood bound is tight.** At `Δ = 1024`, `q = 256`, `e = 0` the hypothesis allows
+/-- **Control: the flood bound is tight.** At `Δ = 1024`, `q = 256`, `e = 0` the hypothesis allows
     `B ≤ 42`. With `B = 43` and all six flood terms equal to `-43`, the value rounds to `m - 1`. -/
 theorem rejects_flood_out_of_bound (m : Int) :
     roundQ 1024 256 (1024 * m + 0 + (-43 + -43 + -43 + -43 + -43 + -43)) = m - 1 ∧
@@ -739,7 +739,7 @@ theorem rejects_flood_out_of_bound (m : Int) :
   unfold roundQ
   omega
 
-/-- **Tooth: a check on the decrypted value depends on the secret noise.** At `Δ = 1024`, `q = 256`
+/-- **Control: a check on the decrypted value depends on the secret noise.** At `Δ = 1024`, `q = 256`
     with injected deviation `767 = 3 q - 1`, noise `0` rounds to `m` and noise `1` rounds to `m + 1`. A
     verifier that inspects the decrypted value therefore accepts or rejects depending on the noise. The
     fingerprint check does not: by `fingerprint_residual_same` its residual for a fixed deviation and
@@ -855,7 +855,7 @@ theorem known_auth_mac_only_rejected_fp61 (Di Dj Dk v ε' : Fp61) (hε' : ε' �
       (fp61Field.add (fp61Field.mul Di v) ε') ≠ fp61Field.zero :=
   (known_auth_mac_only_rejected fp61Field Di Dj Dk v ε' hε').1
 
-/-- **Tooth over `Fp61`**: with `Δ_j = Δ_k = 0`, `v = 0`, `v' = 1`, `ε' = 5`, the key part `Δ_i = 5`
+/-- **Control over `Fp61`**: with `Δ_j = Δ_k = 0`, `v = 0`, `v' = 1`, `ε' = 5`, the key part `Δ_i = 5`
     is the forgery and `Δ_i = 0` is rejected. -/
 theorem rejects_known_auth_discriminates :
     knownAuthResidual fp61Field 5 0 0 1 fp61Field.zero (fp61Field.add (fp61Field.mul (fp61Field.add 0 0) 1) 5)
@@ -908,7 +908,7 @@ theorem wrap_decode_window_covers_plan (Δ : Nat) (hΔ : Δ ≤ 2 ^ 34) :
 
 example : 385700385296 + 2 * 2 ^ 16 < 442381631488 := wrap_decode_window_covers_plan _ (by decide)
 
-/-- **Tooth: the window is load-bearing.** The phase `P = 442381631488` is the first one outside the
+/-- **Control: the window is load-bearing.** The phase `P = 442381631488` is the first one outside the
     window and is still below `Q5`. With `w = 0` and `c = 1` the decoded count `wrapY P 1 / 3` is `1`,
     not `w = 0`. -/
 theorem rejects_wrap_decode_without_gap :
@@ -964,7 +964,7 @@ theorem msg_components_sum (X01 X12 X20 X : Int)
 
 example : msg_component_check 0 (by decide) (by decide) (by decide) = Or.inl rfl := rfl
 
-/-- **Tooth: the range is load-bearing.** `D = p61` satisfies the congruence and is outside the set. -/
+/-- **Control: the range is load-bearing.** `D = p61` satisfies the congruence and is outside the set. -/
 theorem rejects_msg_check_without_range :
     ((2287828610704211969 : Int) * (2287828610704211969 - 771400770593)
       * (2287828610704211969 - 2 * 771400770593) * (2287828610704211969 - 3 * 771400770593))
@@ -1401,57 +1401,57 @@ theorem uniform_shift_count (B t : Nat) (ht : t ≤ 2 * B + 1) :
 example : finCount (2 * 2 + 1) (fun i =>
     !decide (-(2 : Int) ≤ ((i.val : Int) - 2) - 3 ∧ ((i.val : Int) - 2) - 3 ≤ 2)) = 3 := by decide
 
-#falsifier_as fingerprint_residual_indep
-#falsifier_as fingerprint_residual_same
-#falsifier_as fingerprint_honest_accepts
-#falsifier_as fingerprint_key_unique
-#falsifier_as fingerprint_forgery_le_one
-#falsifier_as fingerprint_tau_forgery
-#falsifier_as fingerprint_tau_forgery_count
-#falsifier_as rejects_fingerprint_known_key
-#falsifier_as fingerprint_tau17_forgery_f229
-#falsifier_as rejects_fingerprint_discriminates
-#falsifier_as rejects_fingerprint_known_key_f229
-#falsifier_as crt5_nonzero
-#falsifier_as int_emod_prime_cancel
-#falsifier_as finCount_same_residue_le
-#falsifier_as fingerprint_forgery_mod_prime
-#falsifier_as fingerprint_forgery_zq5
-#falsifier_as zdigit_injective
-#falsifier_as zdigit_zencode
-#falsifier_as finCount_div_mod_mul
-#falsifier_as finCount_tuple_le
-#falsifier_as fingerprint_tau_forgery_zq5
-#falsifier_as zq5_tau17_fraction
-#falsifier_as fingerprint_tau17_forgery_zq5
-#falsifier_as rejects_fingerprint_zq5_multiple
-#falsifier_as roundQ_eq_fdiv
-#falsifier_as flood_round_correct
-#falsifier_as rejects_flood_out_of_bound
-#falsifier_as postcheck_depends_on_noise
-#falsifier_as known_auth_mac_sum
-#falsifier_as known_auth_honest_accepts
-#falsifier_as known_auth_forgery_residual
-#falsifier_as known_auth_forgery_le_one
-#falsifier_as known_auth_mac_only_residual
-#falsifier_as known_auth_mac_only_rejected
-#falsifier_as known_auth_forgery_fp61
-#falsifier_as known_auth_mac_only_rejected_fp61
-#falsifier_as rejects_known_auth_discriminates
-#falsifier_as phase_wrap
-#falsifier_as wrap_decode_window
-#falsifier_as wrap_decode_window_covers_plan
-#falsifier_as rejects_wrap_decode_without_gap
-#falsifier_as p61_dvd_mul
-#falsifier_as p61_int_emod_mul
-#falsifier_as msg_component_check
-#falsifier_as msg_components_sum
-#falsifier_as rejects_msg_check_without_range
-#falsifier_as shift_tv_lower
-#falsifier_as shift_tv_lower_ceil
-#falsifier_as smudging_infeasible
-#falsifier_as finCount_val_lt
-#falsifier_as uniform_shift_count
+#counterexample_as fingerprint_residual_indep
+#counterexample_as fingerprint_residual_same
+#counterexample_as fingerprint_honest_accepts
+#counterexample_as fingerprint_key_unique
+#counterexample_as fingerprint_forgery_le_one
+#counterexample_as fingerprint_tau_forgery
+#counterexample_as fingerprint_tau_forgery_count
+#counterexample_as rejects_fingerprint_known_key
+#counterexample_as fingerprint_tau17_forgery_f229
+#counterexample_as rejects_fingerprint_discriminates
+#counterexample_as rejects_fingerprint_known_key_f229
+#counterexample_as crt5_nonzero
+#counterexample_as int_emod_prime_cancel
+#counterexample_as finCount_same_residue_le
+#counterexample_as fingerprint_forgery_mod_prime
+#counterexample_as fingerprint_forgery_zq5
+#counterexample_as zdigit_injective
+#counterexample_as zdigit_zencode
+#counterexample_as finCount_div_mod_mul
+#counterexample_as finCount_tuple_le
+#counterexample_as fingerprint_tau_forgery_zq5
+#counterexample_as zq5_tau17_fraction
+#counterexample_as fingerprint_tau17_forgery_zq5
+#counterexample_as rejects_fingerprint_zq5_multiple
+#counterexample_as roundQ_eq_fdiv
+#counterexample_as flood_round_correct
+#counterexample_as rejects_flood_out_of_bound
+#counterexample_as postcheck_depends_on_noise
+#counterexample_as known_auth_mac_sum
+#counterexample_as known_auth_honest_accepts
+#counterexample_as known_auth_forgery_residual
+#counterexample_as known_auth_forgery_le_one
+#counterexample_as known_auth_mac_only_residual
+#counterexample_as known_auth_mac_only_rejected
+#counterexample_as known_auth_forgery_fp61
+#counterexample_as known_auth_mac_only_rejected_fp61
+#counterexample_as rejects_known_auth_discriminates
+#counterexample_as phase_wrap
+#counterexample_as wrap_decode_window
+#counterexample_as wrap_decode_window_covers_plan
+#counterexample_as rejects_wrap_decode_without_gap
+#counterexample_as p61_dvd_mul
+#counterexample_as p61_int_emod_mul
+#counterexample_as msg_component_check
+#counterexample_as msg_components_sum
+#counterexample_as rejects_msg_check_without_range
+#counterexample_as shift_tv_lower
+#counterexample_as shift_tv_lower_ceil
+#counterexample_as smudging_infeasible
+#counterexample_as finCount_val_lt
+#counterexample_as uniform_shift_count
 
 end ActiveFhe
 end Hfhss

@@ -9,7 +9,7 @@ Bounds that are statements about natural numbers, with no real-number model.
    `C(n, k) · k (k-1) ⋯ (k-w+1) = C(n-w, k-w) · n (n-1) ⋯ (n-w+1)`, which lets ratios of binomials
    that are far too large to evaluate be compared through two short products.
 2. **Arora–Ge sample count** for the Compact Matrix-LWE (`Standard128` `d_lwe = 2560` and
-   `Everyday80` `d_lwe ∈ {1216, 1472, 1792}`) and `C127^(7)` / `SingleServerProfile` rows:
+   `Everyday80` `d_lwe ∈ {1216, 1536, 1792}`) and `C127^(7)` / `SingleServerProfile` rows:
    linearisation over an error support of size `D` has `C(n + D, D)` monomials and needs as many
    samples; the keys enforce `SAMPLE_CAP = 2^16` (Compact-MLWE), `C127_SAMPLE_CAP = 2^25` (`C127^(7)` LoRA),
    and `2^24` (`PT6_JOINT_KEY_ROW_CAP` / `SingleServerProfile`).
@@ -116,11 +116,11 @@ theorem aroraGe_cap_2560_two_corrupt : sampleCap < aroraGeMonomials 2560 3 :=
 theorem aroraGe_cap_2560_joint : sampleCap < aroraGeMonomials 2560 7 :=
   aroraGe_needs_more_samples (by decide +kernel)
 
-/-- **Everyday80 Compact Matrix-LWE** (`d_lwe ∈ {1216, 1472, 1792}`): `SAMPLE_CAP = 2^16` blocks
+/-- **Everyday80 Compact Matrix-LWE** (`d_lwe ∈ {1216, 1536, 1792}`): `SAMPLE_CAP = 2^16` blocks
     Arora–Ge linearisation across one-corrupt (`D = 5`), two-corrupt (`D = 3`), and joint (`D = 7`). -/
 theorem aroraGe_cap_everyday80 :
     sampleCap < aroraGeMonomials 1216 3 ∧ sampleCap < aroraGeMonomials 1216 5 ∧ sampleCap < aroraGeMonomials 1216 7 ∧
-    sampleCap < aroraGeMonomials 1472 3 ∧ sampleCap < aroraGeMonomials 1472 5 ∧ sampleCap < aroraGeMonomials 1472 7 ∧
+    sampleCap < aroraGeMonomials 1536 3 ∧ sampleCap < aroraGeMonomials 1536 5 ∧ sampleCap < aroraGeMonomials 1536 7 ∧
     sampleCap < aroraGeMonomials 1792 3 ∧ sampleCap < aroraGeMonomials 1792 5 ∧ sampleCap < aroraGeMonomials 1792 7 :=
   ⟨aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel),
    aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel),
@@ -143,7 +143,7 @@ theorem aroraGe_cap_c127_and_single_server :
    aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel)⟩
 
 set_option exponentiation.threshold 20000 in
-/-- Tooth: the cap is what stops the attack. Given `C(n + D, D)` samples, linear algebra at exponent
+/-- Control: the cap is what stops the attack. Given `C(n + D, D)` samples, linear algebra at exponent
     `ω = 2.37` on the one-corrupt system costs `M^2.37 < 2^128`. -/
 theorem rejects_aroraGe_cost_below_128_without_cap : aroraGeMonomials 2560 5 ^ 237 < 2 ^ (128 * 100) := by
   have h := aroraGe_mul_factorial 2560 5
@@ -151,7 +151,7 @@ theorem rejects_aroraGe_cost_below_128_without_cap : aroraGeMonomials 2560 5 ^ 2
   rw [← h, Nat.mul_pow] at hlt
   exact Nat.lt_of_mul_lt_mul_right hlt
 
-/-- Tooth: a cap of `2^50` would not be enough. -/
+/-- Control: a cap of `2^50` would not be enough. -/
 theorem rejects_aroraGe_cap_2_50 : ¬ (2 ^ 50 < aroraGeMonomials 2560 5) := by
   intro h
   have h2 := aroraGe_mul_factorial 2560 5
@@ -165,7 +165,7 @@ theorem aroraGe_cap_pt6_2304 :
     pt6JointCap < aroraGeMonomials 2304 3 ∧ pt6JointCap < aroraGeMonomials 2304 5 :=
   ⟨aroraGe_needs_more_samples (by decide +kernel), aroraGe_needs_more_samples (by decide +kernel)⟩
 
-/-- Tooth: the former `2^40` joint cap left two-corrupt Arora–Ge (`D = 3`, `2^30.9` monomials) open. -/
+/-- Control: the former `2^40` joint cap left two-corrupt Arora–Ge (`D = 3`, `2^30.9` monomials) open. -/
 theorem rejects_aroraGe_pt6_2_40_fails_two_corrupt : ¬ (2 ^ 40 < aroraGeMonomials 2304 3) := by
   intro h
   have h2 := aroraGe_mul_factorial 2304 3
@@ -216,7 +216,7 @@ theorem mac_many_streams_bits (K : Fp61) (L : List (List (Fp61 × Fp61))) (h : �
   have h3 : 2 ^ 60 ≤ p61 := by decide
   exact Nat.le_trans (Nat.le_trans (Nat.mul_le_mul_right _ h1) (Nat.le_of_eq h2)) h3
 
-/-- Tooth: `p61 < 2^61`, so `61 - k` bits is not available from this count. -/
+/-- Control: `p61 < 2^61`, so `61 - k` bits is not available from this count. -/
 theorem rejects_p61_lt_two_pow_61 : p61 < 2 ^ 61 := by decide
 
 /-! ## 5. One-hot sketch -/

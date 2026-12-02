@@ -18,11 +18,11 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `ev80Planes5`: `private_finetune.rs` `Everyday80` (`lq > 1`), `Q5`, `D = 1472`
+/-! ## `ev80Planes5`: `private_finetune.rs` `Everyday80` (`lq > 1`), `Q5`, `D = 1536`
 
-`q = 771400770593`, `n = 1472`, oneCorrupt view (2 honest shares). -/
+`q = 771400770593`, `n = 1536`, oneCorrupt view (2 honest shares). -/
 
-def ev80Planes5.params : LweParams := ⟨1472, 771400770593, 2, 3, 1, 2⟩
+def ev80Planes5.params : LweParams := ⟨1536, 771400770593, 2, 3, 1, 2⟩
 def ev80Planes5.weights : List Nat := [1, 8, 18, 8, 1]
 
 theorem ev80Planes5.view : Views.ViewOK ev80Planes5.params ev80Planes5.weights 2 := by decide

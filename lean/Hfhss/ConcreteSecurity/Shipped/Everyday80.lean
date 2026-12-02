@@ -1,9 +1,12 @@
 import Hfhss.ConcreteSecurity.Shipped.Everyday80.ev80Planes4_classical
 import Hfhss.ConcreteSecurity.Shipped.Everyday80.ev80Planes4_quantum
+import Hfhss.ConcreteSecurity.Shipped.Everyday80.ev80Planes4_quantum257
 import Hfhss.ConcreteSecurity.Shipped.Everyday80.ev80Planes5_classical
 import Hfhss.ConcreteSecurity.Shipped.Everyday80.ev80Planes5_quantum
+import Hfhss.ConcreteSecurity.Shipped.Everyday80.ev80Planes5_quantum257
 import Hfhss.ConcreteSecurity.Shipped.Everyday80.ev80Planes6_classical
 import Hfhss.ConcreteSecurity.Shipped.Everyday80.ev80Planes6_quantum
+import Hfhss.ConcreteSecurity.Shipped.Everyday80.ev80Planes6_quantum257
 
 /-!
 # Shipped lattice rows: `Everyday80` (`ConcreteSecurity/Shipped/Everyday80.lean`)

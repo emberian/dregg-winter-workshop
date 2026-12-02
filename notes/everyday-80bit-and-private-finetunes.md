@@ -23,6 +23,8 @@ Evaluated under one corrupt custodian (`sigma_s = sqrt(2/3)`, `sigma_e = sqrt(1/
 | `4` | `31.65` | `2560` | `>= 243.9 / 218.0` | **`1216`** | **`91.7 / 82.8`** (`318`) | `2^44.4` | `76.8` |
 | `5` | `39.49` | `2560` | `187.6 / 168.6` | **`1472`** | **`88.8 / 80.2`** (`307`) | `2^45.7` | `75.4` |
 | `6` | `47.32` | `2560` | `149.5 / 134.8` | **`1792`** | **`91.7 / 82.8`** (`316`) | `2^47.1` | `78.6` |
+
+**Correction (2026-12-02).** The table above holds Python point estimates and the 5-plane `D_LWE = 1472` it recommends. The Lean lower bound for that row was `78.4` quantum bits (dual hybrid), below 80, so the 5-plane `Everyday80` dimension is now **`1536`**. Lean-certified lower bounds (`lean/Hfhss/ConcreteSecurity/Shipped/`), classical / quantum at sieving exponent `0.265` / quantum at `0.257`: 4 planes `D = 1216`: `90.2 / 80.5 / 78.3`; 5 planes `D = 1536`: `93.1 / 83.2 / 80.9` (`beta >= 326`, Arora–Ge `2^46.0`); 6 planes `D = 1792`: `90.5 / 81.0 / 78.8`; `Standard128` 4/5/6 planes `D = 2560`: `241.7 / 212.7`, `186.0 / 164.8`, `148.3 / 132.2`. The planes 1–3 and 7–9 `Everyday80` dimensions have no Lean row. Every measurement below that names `D = 1472` was taken at that dimension and has not been repeated at `1536`.
 | `7` | `55.12` | `3072` | `157.0 / 141.6` | `2048` | `89.4 / 81.1` (`309`) | `2^48.1` | `77.4` |
 | `8` | `62.84` | `3584` | `162.9 / 147.0` | `2368` | `91.7 / 83.1` (`316`) | `2^49.1` | `79.9` |
 | `9` | `70.47` | `4096` | `167.9 / 151.6` | `2624` | `90.5 / 81.9` (`311`) | `2^49.9` | `79.0` |
@@ -147,7 +149,7 @@ Measured locally on Apple M2 Max (12 CPU threads, `RUSTFLAGS="-C target-cpu=nati
 
 **GPU context (from verified RX 6750 XT `validation/results/rx6750xt_fhe30_bench.json`):** On an RX 6750 XT Vulkan GPU, `GpuFhe::lora_forward` already accelerates 54-bit `n = 512` LoRA **`17.1×` (Mesa RADV: `79.0 ms` vs `1,354.7 ms` 24t CPU) to `27.3×` (AMDVLK: `53.6 ms` vs `1,463.5 ms` CPU)**, while the native 30-bit `uint32` GPU kernels cut `ntt32` `3.38×` (`0.293 ms`), `slot32` `5.23×` (`0.149 ms`), and `gemm_pt32` `3.21×` with `0 B` scratch spills. Combined with the `3.02×–5.21×` algorithmic reduction of `Everyday80` (`n = 256`, single `K`-block on `ffn_down`), zero-trust encrypted LoRA drops cleanly into the tens-of-milliseconds regime alongside the `Dark-PoUW` base matmul.
 
-### 3.3 `#falsifier` Adversarial & Privacy Verification Matrix
+### 3.3 Adversarial & Privacy Verification Matrix
 
 All unit tests (`cargo test --release --lib private_finetune::tests`, `3/3` PASS) and full Bonsai Layer-0 checks (`dark_bonsai_private_finetune`, `all_rejects_checks_passed: true`) verified:
 
@@ -163,7 +165,7 @@ All unit tests (`cargo test --release --lib private_finetune::tests`, `3/3` PASS
 
 ## 4. Reproducing
 
-- `llama-dark-pouw` unit & `#falsifier` tests:
+- `llama-dark-pouw` unit & falsifier tests:
   ```sh
   ./build/bin/llama-dark-pouw-test --invertibility
   ./build/bin/llama-dark-pouw-test-cmlwe

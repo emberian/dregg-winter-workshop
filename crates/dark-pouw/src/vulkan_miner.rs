@@ -881,11 +881,11 @@ mod tests {
     #[test]
     fn rejects_ptq1_dataflow_detects_a_flipped_weight_trit() {
         let d = Dims { m: 128, k: 128, n: 128, r: 128 };
-        let raw = stream_bytes(b"ptq1-tooth", d.k * d.n);
+        let raw = stream_bytes(b"ptq1-control", d.k * d.n);
         let w: Vec<i8> = raw.iter().map(|&b| (b % 3) as i8 - 1).collect();
         let f = Prime::new(241);
         let pw = Ptq1Weight::from_int_weight(&w, d.k, d.n).unwrap();
-        let a: Vec<u8> = stream_bytes(b"ptq1-tooth-a", d.m * d.k).iter().map(|&b| (b as u32 % 241) as u8).collect();
+        let a: Vec<u8> = stream_bytes(b"ptq1-control-a", d.m * d.k).iter().map(|&b| (b as u32 % 241) as u8).collect();
         let job = Job::commit(d, vec![f], vec![a.clone()], vec![pw.residue_plane(&f)]);
         let h = Header { sigma: [5u8; 32], eta: 1, root: job.root() };
         let ops = prepare_plane(&a, &h, 0, &d, &f);

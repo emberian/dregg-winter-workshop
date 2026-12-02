@@ -134,6 +134,10 @@ theorem ev80Planes6.quantum :
       ev80Planes6.quantum.hyb2 (hybridChunkOK_append (a := ev80Planes6.quantum.blocks3) (b := ev80Planes6.quantum.blocks4)
       ev80Planes6.quantum.hyb3 ev80Planes6.quantum.hyb4)))))
 
+/-- `ev80Planes6`, quantum: the primal, dual and hybrid thresholds are each at least `80` bits. -/
+theorem ev80Planes6.quantum.atLeast80 : RowBoundAtLeast ev80Planes6.params spikeQuantum ev80Planes6.weights 80 :=
+  ⟨_, _, _, ev80Planes6.quantum, by decide⟩
+
 /-- The dual check does not pass at `83.5` bits. -/
 theorem ev80Planes6.quantum.dual_check_fails_above :
     allFrom (dualOK ev80Planes6.params spikeQuantum 1792 167 2) 50 (316 - 50) = false :=

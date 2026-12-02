@@ -29,28 +29,30 @@ use crate::par::par_map;
 use crate::xof::{SeedSource, Ts};
 use std::time::Instant;
 
-/// Cryptographic parameter & rescaling profile for single-server leveled Matrix-FHE.
+/// Rescaling schedule and RNS chain for single-server leveled Matrix-FHE over
+/// `C_127^(7)[Y]/(Y^ring_n + 1)` (`N_RLWE = 18 * ring_n`) with `l_data + l_special` 30-bit primes.
+///
+/// A variant names a schedule, not a security level. [`Self::is_production_secure`] decides the
+/// level, and [`EphemeralSessionClient::new`] refuses every profile it rejects unless the caller
+/// passes [`ProfilePolicy::AllowNonProductionForTestsAndBenchmarks`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SingleServerProfile {
-    /// 128-bit classical Core-SVP (`130.5`b classical / `118.5`b quantum at `13` x 30-bit primes,
-    /// `n = 1024`, `N = 18,432`, `9,216` real token slots = `18 x 512` tokens/pass), dropping `1`
-    /// 30-bit prime per rescale (`Delta ~ 2^30`, `2` limbs per gated FFN layer -> up to `4` layers
-    /// leaving `3` output limbs = `90` bits at decryption, or `2` full Attention+FFN layers).
-    Standard128Fast30 {
-        l_data: usize,
-        l_special: usize,
-    },
-    /// 128-bit classical Core-SVP double-limb 60-bit scale (`Delta ~ q_{top-1} * q_top ~ 2^60` over
-    /// pure 30-bit primes `p_j < 2^30`, dropping `2` primes per rescale = `4` primes per gated FFN layer):
-    /// `n = 1024` (`11` data + `2` special = `13` primes, `130.5`b classical Core-SVP for `2` layers) or
-    /// `n = 2048` (`18` data + `3` special = `21` primes, BKZ-605 in the primal GSA estimate),
-    /// Flooding precision and modulus headroom depend on the complete output dimension and circuit.
-    Standard128Flooded60 {
+    /// Drops `1` 30-bit prime per rescale (`Delta ~ 2^30`, `2` limbs per gated FFN layer, `3` more
+    /// per causal-attention sub-block).
+    Fast30 {
         ring_n: usize,
         l_data: usize,
         l_special: usize,
     },
-    /// Compact parameter set (`ring_n < 1024`) strictly for fast unit/negative tests. Never 128-bit secure.
+    /// Double-limb 60-bit scale (`Delta ~ q_{top-1} * q_top ~ 2^60` over 30-bit primes, dropping `2`
+    /// primes per rescale = `4` primes per gated FFN layer). Flooding precision and modulus headroom
+    /// depend on the complete output dimension and circuit.
+    Flooded60 {
+        ring_n: usize,
+        l_data: usize,
+        l_special: usize,
+    },
+    /// Compact parameter set for fast unit tests. Never production secure.
     SmokeTestOnly {
         ring_n: usize,
         l_data: usize,
@@ -59,74 +61,125 @@ pub enum SingleServerProfile {
     },
 }
 
+/// Whether a session may be opened under a profile that [`SingleServerProfile::is_production_secure`] rejects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfilePolicy {
+    ProductionOnly,
+    /// For unit tests on toy rings and for measurements of chains outside the production caps. The
+    /// resulting session's ciphertexts are below the production security bar.
+    AllowNonProductionForTestsAndBenchmarks,
+}
+
 impl SingleServerProfile {
-    /// Four-layer classical benchmark 30-bit fast profile (`n = 1024, N = 18,432, 11 data + 2 special = 13 primes`).
-    pub fn standard128_4layer_ffn() -> Self {
-        Self::Standard128Fast30 { l_data: 11, l_special: 2 }
+    /// Largest certified production chain at `ring_n = 1024`: `11` primes (Lean row
+    /// `singleServerN1024P11`).
+    pub const MAX_PRODUCTION_PRIMES_N1024: usize = 11;
+    /// Largest certified production chain at `ring_n = 2048`: `21` primes (Lean row
+    /// `singleServerN2048P21`).
+    pub const MAX_PRODUCTION_PRIMES_N2048: usize = 21;
+
+    /// Three gated-FFN layers at `n = 1024, N = 18,432`: `10` data + `1` special = `11` primes
+    /// (Lean row `singleServerN1024P11`), `10 -> 4` data limbs. A fourth layer leaves `2` limbs, which
+    /// the client budget at this ring exceeds.
+    pub fn standard128_3layer_ffn() -> Self {
+        Self::Fast30 { ring_n: 1024, l_data: 10, l_special: 1 }
     }
 
-    /// Two-layer classical benchmark full Causal-Attention + Gated-FFN profile (`n = 1024, 12 data + 1 special = 13 primes`).
+    /// Three gated-FFN layers at 60-bit scale, `n = 2048`: `18` data + `3` special = `21` primes
+    /// (Lean row `singleServerN2048P21`), `18 -> 6` data limbs. A fourth layer would leave `2` limbs,
+    /// which the client budget of a `64 / 128`-wide block exceeds; at `n = 1024` two layers already
+    /// exceed what the `11`-prime production chain leaves.
+    pub fn standard128_3layer_flooded60() -> Self {
+        Self::Flooded60 { ring_n: 2048, l_data: 18, l_special: 3 }
+    }
+
+    /// Two causal-attention + gated-FFN layers, `n = 2048, N = 36,864`: `18` data + `3` special =
+    /// `21` primes (Lean row `singleServerN2048P21`). Each layer consumes `5` limbs, which does not
+    /// fit the `11`-prime production chain at `n = 1024`.
     pub fn standard128_2layer_attn_ffn() -> Self {
-        Self::Standard128Fast30 { l_data: 12, l_special: 1 }
-    }
-
-    /// Two-layer classical benchmark 60-bit multi-query `IND-CPA^D`-flooded profile (`n = 1024, 11 data + 2 special = 13 primes`).
-    pub fn standard128_2layer_flooded60() -> Self {
-        Self::Standard128Flooded60 { ring_n: 1024, l_data: 11, l_special: 2 }
-    }
-
-    /// Default 4-layer 60-bit multi-query `IND-CPA^D`-flooded profile (`n = 2048, 18 data + 3 special`).
-    pub fn standard128_4layer_flooded60() -> Self {
-        Self::Standard128Flooded60 { ring_n: 2048, l_data: 18, l_special: 3 }
+        Self::Fast30 { ring_n: 2048, l_data: 18, l_special: 3 }
     }
 
     pub fn ring_n(&self) -> usize {
         match *self {
-            Self::Standard128Fast30 { .. } => 1024,
-            Self::Standard128Flooded60 { ring_n, .. } => ring_n,
-            Self::SmokeTestOnly { ring_n, .. } => ring_n,
+            Self::Fast30 { ring_n, .. } | Self::Flooded60 { ring_n, .. } | Self::SmokeTestOnly { ring_n, .. } => ring_n,
         }
     }
 
     pub fn l_data(&self) -> usize {
         match *self {
-            Self::Standard128Fast30 { l_data, .. }
-            | Self::Standard128Flooded60 { l_data, .. }
-            | Self::SmokeTestOnly { l_data, .. } => l_data,
+            Self::Fast30 { l_data, .. } | Self::Flooded60 { l_data, .. } | Self::SmokeTestOnly { l_data, .. } => l_data,
         }
     }
 
     pub fn l_special(&self) -> usize {
         match *self {
-            Self::Standard128Fast30 { l_special, .. }
-            | Self::Standard128Flooded60 { l_special, .. }
-            | Self::SmokeTestOnly { l_special, .. } => l_special,
+            Self::Fast30 { l_special, .. } | Self::Flooded60 { l_special, .. } | Self::SmokeTestOnly { l_special, .. } => {
+                l_special
+            }
         }
     }
 
     pub fn limbs_per_rescale(&self) -> usize {
         match *self {
-            Self::Standard128Fast30 { .. } => 1,
-            Self::Standard128Flooded60 { .. } => 2,
+            Self::Fast30 { .. } => 1,
+            Self::Flooded60 { .. } => 2,
             Self::SmokeTestOnly { limbs_per_rescale, .. } => limbs_per_rescale,
         }
     }
 
+    /// True when the chain is no longer than a certified production chain at its ring degree. A
+    /// shorter chain of the same 30-bit prime sequence has a smaller modulus at the same dimension
+    /// and error distribution.
     pub fn is_production_secure(&self) -> bool {
-        if self.l_data() == 0 || self.l_special() == 0 {
+        if self.l_data() < 2 || self.l_special() == 0 {
             return false;
         }
         let max_primes = match (self, self.ring_n()) {
-            (Self::Standard128Fast30 { .. } | Self::Standard128Flooded60 { .. }, 1024) => 11,
-            (Self::Standard128Flooded60 { .. }, 2048) => 21,
+            (Self::Fast30 { .. } | Self::Flooded60 { .. }, 1024) => Self::MAX_PRODUCTION_PRIMES_N1024,
+            (Self::Fast30 { .. } | Self::Flooded60 { .. }, 2048) => Self::MAX_PRODUCTION_PRIMES_N2048,
             _ => return false,
         };
         self.l_data().checked_add(self.l_special()).is_some_and(|n| n <= max_primes)
     }
 
+    /// The RNS chain this profile prescribes, data primes first.
+    pub fn chain(&self) -> Chain {
+        Chain::rns30(self.ring_n(), self.l_data(), self.l_special())
+    }
+
+    /// Refuses a profile that [`Self::is_production_secure`] rejects unless `policy` opts in.
+    pub fn check_policy(&self, policy: ProfilePolicy) -> Result<(), String> {
+        if policy == ProfilePolicy::ProductionOnly && !self.is_production_secure() {
+            return Err(format!(
+                "profile {self:?} is not production secure (ring_n = {}, {} primes)",
+                self.ring_n(),
+                self.l_data().saturating_add(self.l_special())
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_policy`], and `ring` must be this profile's ring.
+    pub fn admit(&self, ring: &C127Ring, policy: ProfilePolicy) -> Result<(), String> {
+        self.check_policy(policy)?;
+        if self.l_data() < 2 || self.l_special() == 0 {
+            return Err(format!("profile {self:?} has no valid RNS chain"));
+        }
+        let chain = self.chain();
+        let want = chain.data.iter().chain(chain.special.iter()).copied();
+        if ring.n != self.ring_n()
+            || ring.l != chain.data.len()
+            || ring.out.is_some()
+            || !ring.pr.iter().map(|p| p.p).eq(want)
+        {
+            return Err(format!("ring (n = {}, {} primes) is not the ring of profile {self:?}", ring.n, ring.pr.len()));
+        }
+        Ok(())
+    }
+
     pub fn build_ring(&self) -> C127Ring {
-        let chain = Chain::rns30(self.ring_n(), self.l_data(), self.l_special());
-        C127Ring::with_chain(self.ring_n(), &chain)
+        C127Ring::with_chain(self.ring_n(), &self.chain())
     }
 }
 
@@ -389,11 +442,20 @@ pub struct EphemeralSessionClient<'r> {
 }
 
 impl<'r> EphemeralSessionClient<'r> {
-    pub fn new(eng: &'r CkksEngine<'r>, profile: SingleServerProfile, max_taps: usize, seeds: &SeedSource) -> (Self, CkksServerKeys) {
+    /// Generates the session key and evaluation keys. Refuses a profile that `policy` does not
+    /// admit, and an engine whose ring is not the profile's ring, before sampling any key.
+    pub fn new(
+        eng: &'r CkksEngine<'r>,
+        profile: SingleServerProfile,
+        policy: ProfilePolicy,
+        max_taps: usize,
+        seeds: &SeedSource,
+    ) -> Result<(Self, CkksServerKeys), String> {
+        profile.admit(eng.ring, policy)?;
         let tag = 0x514E_671E_u64 ^ (eng.ring.n as u64) ^ ((eng.ring.l as u64) << 16);
         let sk = SecretKey::keygen_with_tag(eng.ring, tag, seeds);
         let evk = CkksServerKeys::gen(eng.ring, &sk, max_taps.max(1), seeds);
-        (Self { eng, profile, sk, inputs_encrypted: std::cell::Cell::new(0) }, evk)
+        Ok((Self { eng, profile, sk, inputs_encrypted: std::cell::Cell::new(0) }, evk))
     }
 
     /// Initial fixed-point scale (`~ 2^30` for 1-limb rescaling, `~ 2^60` for 2-limb rescaling).
@@ -993,8 +1055,10 @@ pub struct SingleServerReport {
 
 /// Runs an end-to-end single-server multi-layer encrypted pass from fresh client keygen -> client
 /// encryption -> non-interactive server `eval_stack` -> one-shot `IND-CPA^D`-safe client decryption.
+/// Returns an error before building the ring when `policy` does not admit `profile`.
 pub fn run_single_server_multilayer(
     profile: SingleServerProfile,
+    policy: ProfilePolicy,
     layers: &[TransformerLayerWeights],
     x_slots: &[f64],
     seq_len: usize,
@@ -1002,6 +1066,7 @@ pub fn run_single_server_multilayer(
     seeds: &SeedSource,
 ) -> Result<SingleServerReport, String> {
     assert!(!layers.is_empty());
+    profile.check_policy(policy)?;
     let d_model = layers[0].ffn.d_model;
     let d_ff = layers[0].ffn.d_ff;
     let max_taps = layers
@@ -1016,7 +1081,7 @@ pub fn run_single_server_multilayer(
     assert_eq!(x_slots.len(), d_model * sc);
 
     let t0 = Instant::now();
-    let (client, evk) = EphemeralSessionClient::new(&eng, profile, max_taps, seeds);
+    let (client, evk) = EphemeralSessionClient::new(&eng, profile, policy, max_taps, seeds)?;
     let keygen_ms = t0.elapsed().as_secs_f64() * 1e3;
     let eval_keys_bytes = server_keys_wire_bytes(&ring, &evk);
 
@@ -1125,7 +1190,7 @@ mod tests {
         let eng = CkksEngine::new(&ring);
         for tag in [b"first-key".as_slice(), b"second-key"] {
             let seeds = SeedSource::FixedForBenchmark(tag);
-            let (client, _) = EphemeralSessionClient::new(&eng, profile, 1, &seeds);
+            let (client, _) = EphemeralSessionClient::new(&eng, profile, ProfilePolicy::AllowNonProductionForTestsAndBenchmarks, 1, &seeds).unwrap();
             let ct = client.encrypt_input(&vec![0.; eng.enc.slot_count()], 1, 1, &seeds);
             assert_eq!(ct.s_can_bound, (126 * ring.n) as f64);
         }
@@ -1151,6 +1216,7 @@ mod tests {
         let seeds = SeedSource::FixedForBenchmark(b"single-server-4layer-ffn");
         let rep = run_single_server_multilayer(
             profile,
+            ProfilePolicy::AllowNonProductionForTestsAndBenchmarks,
             &layers,
             &x,
             seq_cap,
@@ -1197,6 +1263,7 @@ mod tests {
         let seeds = SeedSource::FixedForBenchmark(b"single-server-2layer-attn-ffn");
         let rep = run_single_server_multilayer(
             profile,
+            ProfilePolicy::AllowNonProductionForTestsAndBenchmarks,
             &layers,
             &x,
             seq_cap,
@@ -1225,7 +1292,7 @@ mod tests {
         let eng = CkksEngine::new(&ring);
         let sc = eng.enc.slot_count(); // 144 real slots
         let seeds = SeedSource::FixedForBenchmark(b"indcpad-channel-negative-test");
-        let (client, evk) = EphemeralSessionClient::new(&eng, profile, 1, &seeds);
+        let (client, evk) = EphemeralSessionClient::new(&eng, profile, ProfilePolicy::AllowNonProductionForTestsAndBenchmarks, 1, &seeds).unwrap();
 
         let (d_model, d_ff) = (4usize, 8usize);
         let layers: Vec<TransformerLayerWeights> = (0..2)
@@ -1247,9 +1314,9 @@ mod tests {
         assert_eq!(ct_out.level(), 3, "11 - 2 * 4 = 3 limbs (~90 bits) left for flooding");
         assert_eq!(tel.len(), 2);
 
-        // P1-5 Negative Falsifier: Malicious server overwrites `ct_out.err_bound = 0.0`,
-        // `ct_out.slot_err_bound = 0.0`, and `ct_out.scale = 1e30` to try to bypass `QuantizedGrid`
-        // and weaken `NoiseFlooding`! Client MUST ignore all server-reported metadata!
+        // A malicious server overwrites `ct_out.err_bound = 0.0`, `ct_out.slot_err_bound = 0.0` and
+        // `ct_out.scale = 1e30` to try to bypass `QuantizedGrid` and weaken `NoiseFlooding`. The
+        // client must ignore all server-reported metadata.
         let mut ct_mal_meta = ct_out.clone();
         ct_mal_meta.err_bound = 0.0;
         ct_mal_meta.slot_err_bound = 0.0;
@@ -1307,6 +1374,132 @@ mod tests {
     }
 
     #[test]
+    fn production_ffn_profile_runs_three_layers_on_its_own_ring() {
+        let profile = SingleServerProfile::standard128_3layer_ffn();
+        let (d_model, d_ff) = (6usize, 12usize);
+        let layers: Vec<TransformerLayerWeights> = (0..3)
+            .map(|l| TransformerLayerWeights {
+                attn: None,
+                ffn: GatedFfnWeights::deterministic(d_model, d_ff, 64.0, 20, true, format!("prod-ffn-l{l}").as_bytes()),
+            })
+            .collect();
+        let seq_cap = profile.ring_n() / 2;
+        let x = sample_bounded_slots(d_model, seq_cap, seq_cap, 0, 0xF4E4_1234);
+        let seeds = SeedSource::FixedForBenchmark(b"production-3layer-ffn");
+        let rep = run_single_server_multilayer(
+            profile,
+            ProfilePolicy::ProductionOnly,
+            &layers,
+            &x,
+            seq_cap,
+            IndCpaDBoundary::OneShotEphemeral,
+            &seeds,
+        )
+        .expect("production 3-layer FFN profile decrypts");
+        assert_eq!((rep.initial_level, rep.final_level, rep.total_limbs_consumed), (10, 4, 6));
+        assert!(rep.accuracy.max_abs_err < 1e-3, "max_abs_err = {}", rep.accuracy.max_abs_err);
+        assert!(rep.accuracy.cosine_similarity > 0.99999, "cos = {}", rep.accuracy.cosine_similarity);
+    }
+
+    #[test]
+    fn production_attn_and_flooded_profiles_run_on_their_own_ring() {
+        let seeds = SeedSource::FixedForBenchmark(b"production-n2048");
+        let attn = SingleServerProfile::standard128_2layer_attn_ffn();
+        let (d_model, d_head, d_ff, win) = (4usize, 4usize, 8usize, 3usize);
+        let layers: Vec<TransformerLayerWeights> = (0..2)
+            .map(|l| TransformerLayerWeights {
+                attn: Some(CausalAttnWeights::deterministic(d_model, d_head, win, 32.0, 12, format!("p-attn-l{l}").as_bytes())),
+                ffn: GatedFfnWeights::deterministic(d_model, d_ff, 64.0, 16, false, format!("p-attn-ffn-l{l}").as_bytes()),
+            })
+            .collect();
+        let seq_cap = attn.ring_n() / 2;
+        let x = sample_bounded_slots(d_model, seq_cap, seq_cap, win - 1, 0xA77E_2026);
+        let rep = run_single_server_multilayer(attn, ProfilePolicy::ProductionOnly, &layers, &x, seq_cap, IndCpaDBoundary::OneShotEphemeral, &seeds)
+            .expect("production 2-layer attention + FFN profile decrypts");
+        assert_eq!((rep.initial_level, rep.final_level, rep.total_limbs_consumed), (18, 8, 10));
+        assert!(rep.accuracy.max_abs_err < 1e-3, "max_abs_err = {}", rep.accuracy.max_abs_err);
+
+        let flooded = SingleServerProfile::standard128_3layer_flooded60();
+        let layers: Vec<TransformerLayerWeights> = (0..3)
+            .map(|l| TransformerLayerWeights {
+                attn: None,
+                ffn: GatedFfnWeights::deterministic(6, 12, 64.0, 20, true, format!("p-flood-l{l}").as_bytes()),
+            })
+            .collect();
+        let seq_cap = flooded.ring_n() / 2;
+        let x = sample_bounded_slots(6, seq_cap, seq_cap, 0, 0xF100_0D60);
+        let rep = run_single_server_multilayer(
+            flooded,
+            ProfilePolicy::ProductionOnly,
+            &layers,
+            &x,
+            seq_cap,
+            IndCpaDBoundary::NoiseFlooding { stat_sec_bits: 40 },
+            &seeds,
+        )
+        .expect("production 3-layer flooded profile decrypts");
+        assert_eq!((rep.initial_level, rep.final_level, rep.total_limbs_consumed), (18, 6, 12));
+    }
+
+    #[test]
+    fn named_profiles_match_their_security_claim() {
+        for profile in [
+            SingleServerProfile::standard128_3layer_ffn(),
+            SingleServerProfile::standard128_2layer_attn_ffn(),
+            SingleServerProfile::standard128_3layer_flooded60(),
+        ] {
+            assert!(profile.is_production_secure(), "{profile:?}");
+            assert!(profile.check_policy(ProfilePolicy::ProductionOnly).is_ok());
+        }
+        for (ring_n, cap) in [(1024, 11), (2048, 21)] {
+            assert!(SingleServerProfile::Fast30 { ring_n, l_data: cap - 1, l_special: 1 }.is_production_secure());
+            assert!(!SingleServerProfile::Fast30 { ring_n, l_data: cap, l_special: 1 }.is_production_secure());
+            assert!(!SingleServerProfile::Flooded60 { ring_n, l_data: cap - 1, l_special: 2 }.is_production_secure());
+        }
+        assert!(!SingleServerProfile::Fast30 { ring_n: 512, l_data: 4, l_special: 1 }.is_production_secure());
+    }
+
+    #[test]
+    fn rejects_non_production_profile_without_opt_in() {
+        let seeds = SeedSource::FixedForBenchmark(b"policy");
+        let smoke = SingleServerProfile::SmokeTestOnly { ring_n: 8, l_data: 5, l_special: 1, limbs_per_rescale: 1 };
+        let ring = smoke.build_ring();
+        let eng = CkksEngine::new(&ring);
+        let err = EphemeralSessionClient::new(&eng, smoke, ProfilePolicy::ProductionOnly, 1, &seeds).err().unwrap();
+        assert!(err.contains("not production secure"), "{err}");
+        assert!(EphemeralSessionClient::new(&eng, smoke, ProfilePolicy::AllowNonProductionForTestsAndBenchmarks, 1, &seeds).is_ok());
+
+        // A production profile cannot be claimed for a session on some other ring.
+        let claimed = SingleServerProfile::standard128_3layer_ffn();
+        for policy in [ProfilePolicy::ProductionOnly, ProfilePolicy::AllowNonProductionForTestsAndBenchmarks] {
+            let err = EphemeralSessionClient::new(&eng, claimed, policy, 1, &seeds).err().unwrap();
+            assert!(err.contains("is not the ring of profile"), "{err}");
+        }
+
+        let layers = [TransformerLayerWeights {
+            attn: None,
+            ffn: GatedFfnWeights::deterministic(2, 4, 64.0, 12, false, b"policy"),
+        }];
+        let seq_cap = smoke.ring_n() / 2;
+        let x = sample_bounded_slots(2, seq_cap, seq_cap, 0, 7);
+        let thirteen_primes = SingleServerProfile::Fast30 { ring_n: 1024, l_data: 12, l_special: 1 };
+        for profile in [smoke, thirteen_primes] {
+            let err = run_single_server_multilayer(
+                profile,
+                ProfilePolicy::ProductionOnly,
+                &layers,
+                &x,
+                seq_cap,
+                IndCpaDBoundary::NoiseFlooding { stat_sec_bits: 4 },
+                &seeds,
+            )
+            .err()
+            .unwrap();
+            assert!(err.contains("not production secure"), "{err}");
+        }
+    }
+
+    #[test]
     fn server_refuses_depth_exhaustion_before_modulus_wraparound() {
         let profile = SingleServerProfile::SmokeTestOnly {
             ring_n: 8,
@@ -1324,6 +1517,7 @@ mod tests {
         let x = sample_bounded_slots(2, seq_cap, seq_cap, 0, 123);
         let res = run_single_server_multilayer(
             profile,
+            ProfilePolicy::AllowNonProductionForTestsAndBenchmarks,
             &layers,
             &x,
             seq_cap,

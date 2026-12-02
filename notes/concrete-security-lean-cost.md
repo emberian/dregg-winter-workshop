@@ -46,7 +46,7 @@ also the gate (below). Times are single-file wall clock; a parallel `lake build`
   by estimated kernel work (block sizes scanned, times `1 + bands / 24`; `WORK_BUDGET` units per
   declaration) and slices a block above the budget. Every row statement except `Planes1to4`'s is
   unchanged; `Planes1to4` is proved above the target (192 bits for planes 1-3, searched for planes 4).
-* `CheckerTeeth.lean`: the two hybrid teeth are now about `hybridOK` itself and evaluate only the
+* `CheckerControls.lean`: the two hybrid controls are now about `hybridOK` itself and evaluate only the
   rejecting piece (`hybridOK_false_of_chunk`, `hybridOK_false_of_adj`) instead of two full
   certificates.
 * `PrimalHybrid.lean`: the certificate is a `Bool` (`phBlocksCheck`) over an explicit `gb`, and the
@@ -58,7 +58,7 @@ also the gate (below). Times are single-file wall clock; a parallel `lake build`
 | file | before: peak RSS (MB) | before: wall (s) | after: peak RSS (MB) | after: wall (s) |
 |---|---:|---:|---:|---:|
 | `Audit.lean` | 1545 | 1.8 | 1575 | 0.8 |
-| `CheckerTeeth.lean` | 4318 | 66.9 | 1063 | 3.3 |
+| `CheckerControls.lean` | 4318 | 66.9 | 1063 | 3.3 |
 | `Combinatorial.lean` | 1540 | 2.6 | 1559 | 0.7 |
 | `Dual.lean` | 497 | 2.9 | 531 | 1.0 |
 | `Findings.lean` | 1507 | 1.8 | 1520 | 0.6 |
@@ -81,7 +81,7 @@ also the gate (below). Times are single-file wall clock; a parallel `lake build`
 | `Shipped/Planes9.lean` (4 files) | 5430 | 105.2 | 1608 | 130.0 |
 | `Shipped/PrimalHybridRows.lean` | (new) |  | 1033 | 132.3 |
 | `Shipped/Ring.lean` (13 files) | 8473 | 349.9 | 1851 | 592.1 |
-| `Shipped/Teeth.lean` | 479 | 0.3 | 470 | 0.3 |
+| `Shipped/Controls.lean` | 479 | 0.3 | 470 | 0.3 |
 | `Shipped/Tier1.lean` (10 files) | 8041 | 227.3 | 1522 | 339.5 |
 | `Shipped/TwoCorrupt.lean` (7 files) | 6161 | 165.0 | 1307 | 262.3 |
 | **total / max** | 8473 | 1862 | 1851 | 2682 |
@@ -100,9 +100,9 @@ Memory was the constraint; the next lever on time is sharing those forced values
     cd lean && lake build Hfhss.ConcreteSecurity.Audit Hfhss.ConcreteSecurity.PrimalHybrid \
         Hfhss.ConcreteSecurity.SamplerLink Hfhss.ConcreteSecurity.Shipped.PrimalHybridRows
     python3 scripts/concrete_security_cost.py --limit-mb 2048     # table; exit 1 over the limit
-    python3 scripts/concrete_security_cost.py --tooth             # exit 0 iff the gate rejects the plant
+    python3 scripts/concrete_security_cost.py --control             # exit 0 iff the gate rejects the plant
 
-The tooth, `scripts/cost_gate_tooth/PlantedBallDecide.lean`, is the Planes6 hybrid certificate
+The control, `scripts/cost_gate_control/PlantedBallDecide.lean`, is the Planes6 hybrid certificate
 closed by one `decide +kernel` over `∀ b ∈ planes6.classical.blocks` (`List.decidableBAll`): a true
 statement that elaborates, at 3.7 GB peak, which the gate rejects and a gate without the
 memory check would pass.

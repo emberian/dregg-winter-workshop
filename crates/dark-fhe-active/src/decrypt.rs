@@ -70,9 +70,9 @@ impl SampleBudget {
         file.write_all(&entry)?;
         file.sync_all()?;
         if len == 0 {
-            for parent in path.ancestors().skip(1).filter(|p| !p.as_os_str().is_empty()) {
-                File::open(parent)?.sync_all()?;
-            }
+            // The new directory entry lives in the immediate parent; ancestors hold no entry this call made.
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            File::open(parent)?.sync_all()?;
         }
         Ok(Ok(()))
     }
@@ -287,4 +287,35 @@ pub fn flood_component(pair_seed: &Digest, ctx: &DecCtx, owner: usize, n: usize,
 /// `rho + phi mod Q5`: one co-held component of the client-path mask.
 pub fn masked_flood(rho: &[u64], phi: &[i64]) -> Vec<u64> {
     rho.iter().zip(phi).map(|(&r, &f)| zq::add(r, zq::from_i64(f))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first reservation creates the journal and syncs the directory that holds it. A directory above it
+    /// that cannot be opened for reading does not stop the reservation, and later batches append.
+    #[cfg(unix)]
+    #[test]
+    fn first_reservation_syncs_only_the_journal_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let outer = std::env::temp_dir().join(format!("sample-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outer);
+        let dir = outer.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let budget = SampleBudget { ledger: dark_pouw::xof::RowLedger::shared_at(&dir, "coheld-bonsai", &[5u8; 32]) };
+        // search-only: `state` stays reachable, `outer` itself cannot be opened
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let outer_unreadable = std::fs::File::open(&outer).is_err();
+        let first = budget.reserve_batch(1, 3);
+        let stale = budget.reserve_batch(1, 3);
+        let second = budget.reserve_batch(2, 3);
+        std::fs::set_permissions(&outer, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(outer_unreadable, "test needs a non-root user");
+        assert!(first.is_ok(), "{first:?}");
+        assert!(matches!(stale, Err(Reject::Stale)), "{stale:?}");
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(std::fs::metadata(budget.ledger.path().unwrap()).unwrap().len(), 32);
+        let _ = std::fs::remove_dir_all(&outer);
+    }
 }

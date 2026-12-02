@@ -11,17 +11,22 @@
 //!      - Mode A2: Native 30-bit `uint32` `C127` GPU Matrix-FHE (`Standard128`, `n = 512`, `QP = 120b`)
 //!      - Mode A3: Native 30-bit `uint32` `C127` GPU Matrix-FHE (`Everyday80`, `n = 256`, `QP = 120b`)
 //!      - Mode B:  Cached-Share 3-Custodian RSS/Beaver LoRA (two-plane extension MACs and cached adapter shares)
-//!   3. **Exact Combined Output & `#falsifier` Rejection Suite:** Verifies `Y = X W_base + scale * (X A B)`
+//!   3. **Exact Combined Output & Rejection Suite:** Verifies `Y = X W_base + scale * (X A B)`
 //!      entry-by-entry (`0` mismatches) and asserts rejection of tampered base, LPN, RSS LoRA, and FHE LoRA.
 //!
 //! Usage:
-//!   `dark_bonsai_private_finetune [--model-dir DIR] [--spv-dir DIR] [--t-tok 4] [--rank 32] [--no-gpu] [--json PATH]`
+//!   `dark_bonsai_private_finetune [--model-dir DIR] [--spv-dir DIR] [--t-tok 4] [--rank 32] [--no-gpu | --require-gpu] [--json PATH]`
+//!
+//! The FHE LoRA tensors run on Vulkan `GpuFhe`. By default a device that fails to initialise is reported on
+//! stderr and the tensors run on the CPU; `--require-gpu` makes that failure an error and `--no-gpu` selects
+//! the CPU outright. The tensors are verified before relinearisation on every path. Seeds are OS entropy, so
+//! every key counts its samples in a durable row ledger (`$XDG_STATE_HOME/hfhss/rows`).
 
 use dark_pouw::bonsai_ternary_pouw::{BonsaiPacked, IntWeight};
 use dark_pouw::private_finetune::{
     combine_base_and_lora_shares, combine_base_shares_and_fhe_lora, exact_hybrid_reference,
     fp61_to_i64, plan_base_round, run_base_dark_pouw, run_base_lpn, run_fhe30_lora,
-    run_fhe54_lora_gpu, share_x_rns, CachedRssLora, FlexBaseKey, FlexCrt, SecurityProfile,
+    run_fhe54_lora_gpu, share_x_rns, CachedRssLora, FlexBaseKey, FlexCrt, LoraBackend, SecurityProfile, TensorFault,
 };
 use dark_pouw::vulkan_miner::{Ptq1Weight, VulkanMiner};
 use dark_pouw::xof::SeedSource;
@@ -123,6 +128,17 @@ fn main() -> Result<(), String> {
     let rank: usize = parse_arg(&args, "--rank", 32);
     let lora_scale: i64 = parse_arg(&args, "--scale", 1);
     let use_gpu = !args.iter().any(|a| a == "--no-gpu");
+    let require_gpu = args.iter().any(|a| a == "--require-gpu");
+    if require_gpu && !use_gpu {
+        return Err("--no-gpu and --require-gpu exclude each other".into());
+    }
+    let lora_backend = if !use_gpu {
+        LoraBackend::Cpu
+    } else if require_gpu {
+        LoraBackend::Gpu
+    } else {
+        LoraBackend::GpuOrCpu
+    };
     let json_path = arg(&args, "--json").map(PathBuf::from);
     let model_dir: Option<PathBuf> = arg(&args, "--model-dir")
         .map(PathBuf::from)
@@ -284,7 +300,7 @@ fn main() -> Result<(), String> {
         );
 
         // 3. Private LoRA Mode A: Zero-Trust Non-Interactive GPU Matrix-FHE (54-bit std128, 30-bit std128, 30-bit ev80)
-        let (fhe54_out, mut fhe54_tm) = run_fhe54_lora_gpu(&x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds)?;
+        let (fhe54_out, mut fhe54_tm) = run_fhe54_lora_gpu(&x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, lora_backend, &seeds)?;
         let comb_fhe54 = combine_base_shares_and_fhe_lora(&base_sh_ref, &fhe54_out, lora_scale);
         fhe54_tm.exact_mismatches = comb_fhe54.iter().zip(&want_combined).filter(|(a, b)| a != b).count();
         assert_eq!(fhe54_tm.exact_mismatches, 0, "54-bit FHE LoRA combined output must be exact");
@@ -295,7 +311,7 @@ fn main() -> Result<(), String> {
         );
 
         let (fhe30_128_out, mut fhe30_128_tm) =
-            run_fhe30_lora(SecurityProfile::Standard128, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, false)?;
+            run_fhe30_lora(SecurityProfile::Standard128, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, lora_backend, &seeds, TensorFault::None)?;
         let comb_fhe30_128 = combine_base_shares_and_fhe_lora(&base_sh_ref, &fhe30_128_out, lora_scale);
         fhe30_128_tm.exact_mismatches = comb_fhe30_128.iter().zip(&want_combined).filter(|(a, b)| a != b).count();
         assert_eq!(fhe30_128_tm.exact_mismatches, 0, "30-bit Standard128 FHE LoRA combined output must be exact");
@@ -306,12 +322,14 @@ fn main() -> Result<(), String> {
         );
 
         let (fhe30_80_out, mut fhe30_80_tm) =
-            run_fhe30_lora(SecurityProfile::Everyday80, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, false)?;
+            run_fhe30_lora(SecurityProfile::Everyday80, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, lora_backend, &seeds, TensorFault::None)?;
         let comb_fhe30_80 = combine_base_shares_and_fhe_lora(&base_sh_ref, &fhe30_80_out, lora_scale);
         fhe30_80_tm.exact_mismatches = comb_fhe30_80.iter().zip(&want_combined).filter(|(a, b)| a != b).count();
         assert_eq!(fhe30_80_tm.exact_mismatches, 0, "30-bit Everyday80 FHE LoRA combined output must be exact");
 
-        let fhe_tamper_detected = run_fhe30_lora(SecurityProfile::Everyday80, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, true).is_err();
+        let fhe_tamper_detected = [TensorFault::Stage1, TensorFault::Stage2].into_iter().all(|fault| {
+            run_fhe30_lora(SecurityProfile::Everyday80, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, lora_backend, &seeds, fault).is_err()
+        });
         all_rejects_passed &= fhe_tamper_detected;
 
         let ev80_speedup_vs_30_128 = fhe30_128_tm.server_total_ms / fhe30_80_tm.server_total_ms.max(1e-6);
@@ -370,8 +388,8 @@ fn main() -> Result<(), String> {
         shape_jsons.push(sj);
     }
 
-    assert!(all_rejects_passed, "every adversarial #falsifier rejection check must pass");
-    println!("\nALL HYBRID BASE + PRIVATE-LORA EXACTNESS & #TOOTH CHECKS PASSED!");
+    assert!(all_rejects_passed, "every adversarial rejection check must pass");
+    println!("\nALL HYBRID BASE + PRIVATE-LORA EXACTNESS & REJECTION CHECKS PASSED!");
 
     let full_json = format!(
         "{{\n  \"what\": \"Hybrid Open-Base Dark-PoUW + Encrypted Private-LoRA Finetune on Ternary-Bonsai-2.5-27B Layer-0 shapes (Standard128 vs Everyday80)\",\n  \"gpu_device\": \"{gpu_device}\",\n  \"cpu_threads\": {},\n  \"t_tok\": {t_tok},\n  \"rank\": {rank},\n  \"lora_scale\": {lora_scale},\n  \"all_rejects_checks_passed\": {all_rejects_passed},\n  \"projections\": [\n{}\n  ]\n}}\n",

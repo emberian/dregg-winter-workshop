@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Comprehensive algebraic, adversarial `#falsifier`, CBOR, and end-to-end FHE/RLWE tests for `dark-pouw`.
+//! Comprehensive algebraic, adversarial falsifier, CBOR, and end-to-end FHE/RLWE tests for `dark-pouw`.
 
 use dark_pouw::cbor::{decode_deterministic, CborError, CborVal};
 use dark_pouw::cheater::*;
@@ -58,7 +58,7 @@ fn crt18_covers_8192_and_rejects_crt17_fails_1024() {
     let h = (P61 - 1) / 2;
     let sq = (h as u128) * (h as u128);
     assert!(U192([sq as u64, (sq >> 64) as u64, 0]).mul_small_add(8192, 0) < crt.half);
-    // #falsifier: 17 primes fail centered bound even at K = 1024!
+    // Falsifier: 17 primes fail centered bound even at K = 1024!
     let mut m17 = U192([1, 0, 0]);
     for &p in &PRIMES18[..17] {
         m17 = m17.mul_small_add(p as u64, 0);
@@ -128,14 +128,14 @@ fn short_last_row_tile_transcript_product_cheater_and_proof() {
     let pf = prove_winning_tile(&job, &h, 1, 1, 2, 3, 0, 1);
     assert!(verify_winning_tile(&h, &d, &job.primes, &pf, DigestMode::TurboShake256, target));
     assert!(!verify_winning_tile(&h, &d_pad, &job.primes, &pf, DigestMode::TurboShake256, target));
-    // #falsifier: a sub-tile row past the job's rows (su = 1 in the 16-row tile) is out of range.
+    // Falsifier: a sub-tile row past the job's rows (su = 1 in the 16-row tile) is out of range.
     let mut past = pf.clone();
     past.su = 1;
     assert!(!verify_winning_tile(&h, &d, &job.primes, &past, DigestMode::TurboShake256, target));
 }
 
 #[test]
-fn winning_tile_strip_opening_deterministic_cbor_and_teeth() {
+fn winning_tile_strip_opening_deterministic_cbor_and_rejects_tampering() {
     let d = Dims { m: 128, k: 128, n: 128, r: 64 };
     let crt = Crt::new();
     let mut rng = SplitMix64::new(77);
@@ -154,12 +154,12 @@ fn winning_tile_strip_opening_deterministic_cbor_and_teeth() {
     assert!(verify_winning_tile(&h, &d, &job.primes, &decoded, DigestMode::TurboShake256, target));
     assert!(!verify_winning_tile(&h, &d, &job.primes, &decoded, DigestMode::TurboShake256, st.best));
 
-    // #falsifier 1: tampered Merkle strip rejected
+    // Falsifier 1: tampered Merkle strip rejected
     let mut bad_strip = decoded.clone();
     bad_strip.a_strip[0] = (bad_strip.a_strip[0] + 1) % 157;
     assert!(!verify_winning_tile(&h, &d, &job.primes, &bad_strip, DigestMode::TurboShake256, target));
 
-    // #falsifier 2: a claimed sub-tile that disagrees with the recomputed strip product is rejected even when the
+    // Falsifier 2: a claimed sub-tile that disagrees with the recomputed strip product is rejected even when the
     // ticket check is disabled (`target = u64::MAX`), so the exact integer relation is what bites.
     assert!(verify_winning_tile(&h, &d, &job.primes, &decoded, DigestMode::TurboShake256, u64::MAX));
     let p2 = job.primes[2].p as u8;
@@ -167,10 +167,10 @@ fn winning_tile_strip_opening_deterministic_cbor_and_teeth() {
     bad_m.m_sub[37] = (bad_m.m_sub[37] + 1) % p2;
     assert!(!verify_winning_tile(&h, &d, &job.primes, &bad_m, DigestMode::TurboShake256, u64::MAX));
 
-    // #falsifier 3: the exact-arithmetic guard is a release-mode check
+    // Falsifier 3: the exact-arithmetic guard is a release-mode check
     assert!(tile_arith_fits(251, 512) && !tile_arith_fits(251, 1 << 34));
 
-    // #falsifier 4: RFC 8949 §4.2 non-minimal integer (`0x18 0x05` for `5`) & unsorted map keys rejected!
+    // Falsifier 4: RFC 8949 §4.2 non-minimal integer (`0x18 0x05` for `5`) & unsorted map keys rejected!
     assert_eq!(decode_deterministic(&[0x18, 0x05]), Err(CborError::NonMinimalInteger));
     assert_eq!(decode_deterministic(&[0x9f, 0x01, 0xff]), Err(CborError::IndefiniteLengthForbidden));
     let bad_map = [0xa2, 0x61, b'b', 0x01, 0x61, b'a', 0x02]; // {"b":1, "a":2} out of order!
@@ -310,7 +310,7 @@ fn freshness_rejects_pt6_noise_not_recomputable_and_default_encryptions_differ()
         assert_eq!(recompute(&ct_fixed, Some(&seed_e_pub))[col][0], e_fixed[col], "control recomputation must match");
     }
 
-    // #falsifier (a): under OS entropy no public-only derivation reproduces the noise.
+    // Falsifier (a): under OS entropy no public-only derivation reproduces the noise.
     let ct = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, b_tok, k, &OS).unwrap();
     let e = real_noise(&ct);
     assert!(e.iter().flatten().all(|v| (-1..=1).contains(v)));
@@ -320,7 +320,7 @@ fn freshness_rejects_pt6_noise_not_recomputable_and_default_encryptions_differ()
         }
     }
 
-    // #falsifier (b): two default encryptions with caller-identical arguments differ (seed_a and noise).
+    // Falsifier (b): two default encryptions with caller-identical arguments differ (seed_a and noise).
     let ct2 = SeededPt6ActCt::encrypt(&ctx6, &sk6, &msg, b_tok, k, &OS).unwrap();
     assert_ne!(ct.seed_a, ct2.seed_a);
     assert_ne!(ct.b_body, ct2.b_body);
@@ -381,7 +381,7 @@ fn freshness_rejects_compact_mlwe_noise_not_recomputable_default_differs_and_sam
     let ct_fixed = key.encrypt_3custodian_shares(&m_sh, t_tok, &bench).unwrap();
     assert_eq!(recompute(&ct_fixed, Some(bench.draw3(b"cmlwe/seed_e")))[0], real_noise(&ct_fixed), "control recomputation must match");
 
-    // #falsifier (a)
+    // Falsifier (a)
     let ct = key.encrypt_3custodian_shares(&m_sh, t_tok, &OS).unwrap();
     let e = real_noise(&ct);
     assert!(e.iter().all(|v| (-3..=3).contains(v)) && e.iter().any(|&v| v != 0));
@@ -389,14 +389,14 @@ fn freshness_rejects_compact_mlwe_noise_not_recomputable_default_differs_and_sam
         assert_ne!(cand, e, "Compact-MLWE noise recomputable from public inputs");
     }
 
-    // #falsifier (b)
+    // Falsifier (b)
     let ct2 = key.encrypt_3custodian_shares(&m_sh, t_tok, &OS).unwrap();
     assert_ne!(ct.seed_a, ct2.seed_a);
     assert_ne!(ct.b_body, ct2.b_body);
     let ct_fixed2 = key.encrypt_3custodian_shares(&m_sh, t_tok, &bench).unwrap();
     assert_ne!(ct_fixed.b_body, ct_fixed2.b_body, "batch counter must separate fixed-seed encryptions under one key");
 
-    // #falsifier (c): the per-key sample cap is enforced before any work and does not consume budget on refusal.
+    // Falsifier (c): the per-key sample cap is enforced before any work and does not consume budget on refusal.
     let used = key.rows_used();
     assert_eq!(used, 4 * t_tok as u64);
     let over = (SAMPLE_CAP - used + 1) as usize;
@@ -431,7 +431,7 @@ fn bug2_freivalds_full_matrix_hash_rejects_non_stride_planted_fault() {
 }
 
 #[test]
-fn f1_integer_settlement_rejects_p61_shift_and_out_of_range_tooth() {
+fn f1_integer_settlement_rejects_p61_shift_and_out_of_range() {
     // Centered ciphertext-like `A` (`|a| <= (Q_PT6 - 1) / 2`) times `INT8` `W`, exact over `Z`.
     let (m, k, n) = (48usize, 256usize, 32usize);
     let a_abs_max = Q_PT6 / 2;
@@ -450,7 +450,7 @@ fn f1_integer_settlement_rejects_p61_shift_and_out_of_range_tooth() {
     let res128 = |v: &[i128], p: u64| v.iter().map(|&z| z.rem_euclid(p as i128) as u64).collect::<Vec<u64>>();
     let (a_p, w_p, a_m, w_m) = (res(&a, P61), res8(&w, P61), res(&a, M61), res8(&w, M61));
 
-    // #falsifier F1: `X + p61` at a non-stride entry stays inside the range bound and is invisible modulo `p61`:
+    // Falsifier F1: `X + p61` at a non-stride entry stays inside the range bound and is invisible modulo `p61`:
     // the old single-prime settlement accepts it, the dual-prime integer settlement rejects it.
     let mut forged = x.clone();
     let idx = 1usize;
@@ -461,7 +461,7 @@ fn f1_integer_settlement_rejects_p61_shift_and_out_of_range_tooth() {
     // The forged phase differs modulo `Q_PT6`, i.e. it would decrypt to a different message.
     assert_ne!(forged[idx].rem_euclid(Q_PT6 as i128), x[idx].rem_euclid(Q_PT6 as i128));
 
-    // #falsifier range: `X + p61 * M61` agrees with the honest product modulo BOTH primes, so only the range
+    // Falsifier range: `X + p61 * M61` agrees with the honest product modulo BOTH primes, so only the range
     // check can catch it.
     let mut wide = x.clone();
     wide[idx] += (P61 as i128) * (M61 as i128);
@@ -564,7 +564,7 @@ fn settle_compact(ct: &CompactMlweActCt, w: &[i8], rows: usize, n: usize, ctx: &
 }
 
 #[test]
-fn compact_mlwe_precomputed_hints_e2e_and_message_window_tooth() {
+fn compact_mlwe_precomputed_hints_e2e_and_message_window_edges() {
     let mut rng = SplitMix64::new(0x1337);
     // CompactMlwe `T`-row download (`40` rows vs `2432`) and bit-exact 3PC distributed decrypt.
     let (t_tok, k, n, r) = (40usize, 128usize, 128usize, 64usize);
@@ -616,7 +616,7 @@ fn compact_mlwe_precomputed_hints_e2e_and_message_window_tooth() {
         }
     }
 
-    // #falsifier window: `W = e_0` per column makes the message equal `x_{i,0}`. Messages at the window edges
+    // Falsifier window: `W = e_0` per column makes the message equal `x_{i,0}`. Messages at the window edges
     // decrypt exactly for every dealer pad; far outside the window the unwrap fails except with probability
     // `~2^-25` over the pads.
     let (t2, k2, n2) = (4usize, 128usize, 2usize);
@@ -644,7 +644,7 @@ fn compact_mlwe_precomputed_hints_e2e_and_message_window_tooth() {
     let _ = RING_N_PT;
 }
 
-/// #falsifier H2 (Compact-MLWE): a settlement token decrypts only the ciphertext and weight it settled. Tokens for
+/// Falsifier H2 (Compact-MLWE): a settlement token decrypts only the ciphertext and weight it settled. Tokens for
 /// another ciphertext, for this ciphertext with a nonzero padding row (a true statement, same active rows), for
 /// a different weight, or for a different output width are refused before any custodian work.
 #[test]
@@ -692,7 +692,7 @@ fn rejects_compact_settled_token_refuses_foreign_ciphertext_padding_and_weight()
     assert_eq!(ct1.distributed_decrypt_active_rows_3pc(&hints, &tok_narrow, n, &OS).err(), Some(SettlementMismatch::Shape));
 }
 
-/// #falsifier H2 (Tier-1 and Tier-2): a settlement token decrypts only the ciphertext and weight it settled, for the
+/// Falsifier H2 (Tier-1 and Tier-2): a settlement token decrypts only the ciphertext and weight it settled, for the
 /// single-key and 3-custodian Tier-1 paths and the Tier-2 `p61` path. Foreign ciphertext, foreign weight, a true
 /// statement with a nonzero padding row and a narrower weight are all refused before any key work. (A Tier-2
 /// decrypt takes `Settled<Vec<u64>>`, which only the `p61` settlement issues, so an integer token does not type-check.)

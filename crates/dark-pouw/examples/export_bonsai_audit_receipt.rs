@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use dark_pcg_custody::entropy::OsEntropy;
-use dark_pcg_custody::verifiable_unlearn::{IngestPayload, PlasticCustodian, PlasticOwner, DK};
+use dark_pcg_custody::verifiable_unlearn::{ErasureScope, IngestPayload, PlasticCustodian, PlasticOwner, DK};
 use dark_pouw::bonsai_ternary_pouw::{
     lift_quotient, primes5, settle_q5_lift, Crt5, IntWeight, H5, PRIMES5, Q5,
 };
@@ -138,7 +138,9 @@ fn main() {
     owner.ingest(1, 1, &IngestPayload::honest(&x1, &t1)).unwrap().verdict.unwrap();
     let prev_commits = owner.realm_state_commits(1).unwrap();
     let custodians = owner.custodian_pks();
-    let erasure_receipt = owner.revoke_episode(1, 1).unwrap().receipt;
+    // dreggference settles `realm == target == job_id`; realm 1, episode 1 is job 1.
+    let erasure_scope = ErasureScope { program: [0x43; 32], job_id: 1 };
+    let erasure_receipt = owner.revoke_episode(1, 1, &erasure_scope).unwrap().receipt;
     owner.shutdown().unwrap();
     for th in threads {
         th.join().unwrap().unwrap();
@@ -167,6 +169,7 @@ fn main() {
         [0x34u8; 32],
         [0x56u8; 32],
         &erasure_receipt,
+        &erasure_scope,
         &bc,
         &y5_mod_q5,
         t_tok,
@@ -187,6 +190,7 @@ fn main() {
         expected_col_j: dispute_col_j as u32,
         expected_custodians: custodians,
         expected_prev_commits: prev_commits,
+        erasure_scope,
     };
     receipt
         .verify(&exp, &bc_row)

@@ -334,20 +334,20 @@ theorem spline_point_check (α r K : Int) (_hK : 0 < K) (hα0 : 0 ≤ α) (hα :
 theorem spline_point_check_falsifier : (0 + 1) * (0 + 1 - 4 : Int) ≠ 0 ∧ (3 + 1) * (3 + 1 - 4 : Int) = 0 := by
   decide
 
-#falsifier_vg BitTruncation.spline_point_check
-#falsifier_vg BitTruncation.spline_point_check_falsifier
-#falsifier_vg BitTruncation.bit_unwrap
-#falsifier_vg BitTruncation.bit_floor_error
-#falsifier_vg BitTruncation.bit_trunc_exact
-#falsifier_vg BitTruncation.bit_range_no_alias
-#falsifier_vg BitTruncation.bit_range_sound
-#falsifier_vg BitTruncation.bit_range_complete
-#falsifier_vg BitTruncation.bit_floor_error_tight
-#falsifier_vg BitTruncation.bit_check_residual
-#falsifier_vg BitTruncation.bit_check_bit_independent
-#falsifier_vg BitTruncation.bit_check_nonbit
-#falsifier_vg BitTruncation.wrap_decode_window_bits
-#falsifier_vg BitTruncation.carry_classes_bits
+#counterexample_vg BitTruncation.spline_point_check
+#counterexample_vg BitTruncation.spline_point_check_falsifier
+#counterexample_vg BitTruncation.bit_unwrap
+#counterexample_vg BitTruncation.bit_floor_error
+#counterexample_vg BitTruncation.bit_trunc_exact
+#counterexample_vg BitTruncation.bit_range_no_alias
+#counterexample_vg BitTruncation.bit_range_sound
+#counterexample_vg BitTruncation.bit_range_complete
+#counterexample_vg BitTruncation.bit_floor_error_tight
+#counterexample_vg BitTruncation.bit_check_residual
+#counterexample_vg BitTruncation.bit_check_bit_independent
+#counterexample_vg BitTruncation.bit_check_nonbit
+#counterexample_vg BitTruncation.wrap_decode_window_bits
+#counterexample_vg BitTruncation.carry_classes_bits
 
 end BitTruncation
 end Hfhss

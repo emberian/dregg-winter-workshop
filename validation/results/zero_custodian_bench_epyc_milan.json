@@ -1,0 +1,649 @@
+{
+  "bench": "zero_custodian_bench",
+  "model": "Ternary-Bonsai-2.5-27B layer 0 (real weights, lq = 12)",
+  "note": "one process plays client, miner and setup verifier; peak RSS is dominated by the miner's NTT-domain hint",
+  "peak_rss_bytes_whole_process": 6170394624,
+  "runs": [
+    {
+      "d_lwe": 1536,
+      "delta_bits": 17,
+      "hint_ntt_bytes": 1132462080,
+      "k": 5120,
+      "n": 17408,
+      "points": [
+        {
+          "client": {
+            "decrypt_ms": 2.591262,
+            "encrypt_ms": 23.368428,
+            "settle_mask_ms": 183.90757299999999,
+            "settle_product_ms": 173.243967,
+            "sketch_build_ms": 102.098594,
+            "sketch_settle_product_ms_min_of_20": 0.227172,
+            "sketch_state_bytes": 720928,
+            "sketched_verify_and_decrypt_total_ms": 233.000759,
+            "state_bytes": 17985,
+            "transient_upload_row_buffer_bytes": 125829120,
+            "upload_generate_ms": 77.59743800000001
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 24.080752,
+            "product_ms": 12.228353,
+            "public_mask_precompute_ms": 56.700572,
+            "rows_per_s": 27.54130127966525
+          },
+          "rows": 1,
+          "wire_bytes": {
+            "public_mask_cacheable": 140544,
+            "query": 25608,
+            "response": 279808,
+            "session_upload": 119930880
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 1.42882,
+            "encrypt_ms": 30.778738,
+            "settle_mask_ms": 516.6704060000001,
+            "settle_product_ms": 227.576241,
+            "sketch_build_ms": 110.174594,
+            "sketch_settle_product_ms_min_of_20": 0.5969789999999999,
+            "sketch_state_bytes": 720928,
+            "sketched_verify_and_decrypt_total_ms": 520.62428,
+            "state_bytes": 22692,
+            "transient_upload_row_buffer_bytes": 125829120,
+            "upload_generate_ms": 432.445879
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 117.15293100000001,
+            "product_ms": 27.560101,
+            "public_mask_precompute_ms": 292.880358,
+            "rows_per_s": 27.640910737050966
+          },
+          "rows": 4,
+          "wire_bytes": {
+            "public_mask_cacheable": 562176,
+            "query": 102408,
+            "response": 1119232,
+            "session_upload": 479723520
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 5.1976569999999995,
+            "encrypt_ms": 25.596835,
+            "settle_mask_ms": 1772.746623,
+            "settle_product_ms": 175.433653,
+            "sketch_build_ms": 106.568203,
+            "sketch_settle_product_ms_min_of_20": 1.370834,
+            "sketch_state_bytes": 720928,
+            "sketched_verify_and_decrypt_total_ms": 1826.379982,
+            "state_bytes": 41520,
+            "transient_upload_row_buffer_bytes": 125829120,
+            "upload_generate_ms": 1298.9642850000002
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 379.95026600000006,
+            "product_ms": 57.9683,
+            "public_mask_precompute_ms": 915.410463,
+            "rows_per_s": 36.53647331316845
+          },
+          "rows": 16,
+          "wire_bytes": {
+            "public_mask_cacheable": 2248704,
+            "query": 409608,
+            "response": 4476928,
+            "session_upload": 1918894080
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 19.077607,
+            "encrypt_ms": 37.920752,
+            "settle_mask_ms": 6975.852902,
+            "settle_product_ms": 196.350197,
+            "sketch_build_ms": 108.76558999999999,
+            "sketch_settle_product_ms_min_of_20": 3.795786,
+            "sketch_state_bytes": 720928,
+            "sketched_verify_and_decrypt_total_ms": 6917.832048,
+            "state_bytes": 116832,
+            "transient_upload_row_buffer_bytes": 125829120,
+            "upload_generate_ms": 4947.301767999999
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 1484.3144309999998,
+            "product_ms": 230.299518,
+            "public_mask_precompute_ms": 3528.010088,
+            "rows_per_s": 37.32618647907664
+          },
+          "rows": 64,
+          "wire_bytes": {
+            "public_mask_cacheable": 8994816,
+            "query": 1638408,
+            "response": 17907712,
+            "session_upload": 7675576320
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 37.145953000000006,
+            "encrypt_ms": 69.90953900000001,
+            "settle_mask_ms": 14505.326235,
+            "settle_product_ms": 333.38131500000003,
+            "sketch_build_ms": 107.051117,
+            "sketch_settle_product_ms_min_of_20": 6.381068,
+            "sketch_state_bytes": 720928,
+            "sketched_verify_and_decrypt_total_ms": 13842.890435,
+            "state_bytes": 217248,
+            "transient_upload_row_buffer_bytes": 125829120,
+            "upload_generate_ms": 9998.500816000002
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 3065.732703,
+            "product_ms": 519.304567,
+            "public_mask_precompute_ms": 7190.564449000001,
+            "rows_per_s": 35.70395238875717
+          },
+          "rows": 128,
+          "wire_bytes": {
+            "public_mask_cacheable": 17989632,
+            "query": 3276808,
+            "response": 35815424,
+            "session_upload": 15351152640
+          }
+        }
+      ],
+      "profile": "everyday80",
+      "ring_n": 2048,
+      "setup_ms": 6484.239697999999,
+      "verify_setup_ms": 1151.471641,
+      "weight": "mlp.gate_proj",
+      "x_abs_max": 70
+    },
+    {
+      "d_lwe": 1536,
+      "delta_bits": 17,
+      "hint_ntt_bytes": 377487360,
+      "k": 5120,
+      "n": 5120,
+      "points": [
+        {
+          "client": {
+            "decrypt_ms": 0.29419199999999995,
+            "encrypt_ms": 23.257631,
+            "settle_mask_ms": 137.540815,
+            "settle_product_ms": 51.392596999999995,
+            "sketch_build_ms": 31.929448999999998,
+            "sketch_settle_product_ms_min_of_20": 0.106771,
+            "sketch_state_bytes": 327712,
+            "sketched_verify_and_decrypt_total_ms": 136.283663,
+            "state_bytes": 17985,
+            "transient_upload_row_buffer_bytes": 125829120,
+            "upload_generate_ms": 80.504351
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 7.934798999999999,
+            "product_ms": 4.17035,
+            "public_mask_precompute_ms": 41.338356,
+            "rows_per_s": 82.60947469543746
+          },
+          "rows": 1,
+          "wire_bytes": {
+            "public_mask_cacheable": 46848,
+            "query": 25608,
+            "response": 87808,
+            "session_upload": 119930880
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 0.881077,
+            "encrypt_ms": 23.912316,
+            "settle_mask_ms": 502.256878,
+            "settle_product_ms": 52.940417,
+            "sketch_build_ms": 33.165980999999995,
+            "sketch_settle_product_ms_min_of_20": 0.386412,
+            "sketch_state_bytes": 327712,
+            "sketched_verify_and_decrypt_total_ms": 452.50367,
+            "state_bytes": 22692,
+            "transient_upload_row_buffer_bytes": 125829120,
+            "upload_generate_ms": 312.85474100000005
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 33.274083,
+            "product_ms": 6.702994,
+            "public_mask_precompute_ms": 162.214307,
+            "rows_per_s": 100.05734036032702
+          },
+          "rows": 4,
+          "wire_bytes": {
+            "public_mask_cacheable": 187392,
+            "query": 102408,
+            "response": 351232,
+            "session_upload": 479723520
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 2.0758769999999998,
+            "encrypt_ms": 25.59517,
+            "settle_mask_ms": 1763.5933969999999,
+            "settle_product_ms": 55.028662,
+            "sketch_build_ms": 32.603383,
+            "sketch_settle_product_ms_min_of_20": 0.9112830000000001,
+            "sketch_state_bytes": 327712,
+            "sketched_verify_and_decrypt_total_ms": 1794.8144459999999,
+            "state_bytes": 41520,
+            "transient_upload_row_buffer_bytes": 125829120,
+            "upload_generate_ms": 1310.519808
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 137.686149,
+            "product_ms": 17.990339000000002,
+            "public_mask_precompute_ms": 674.8137599999999,
+            "rows_per_s": 102.77724148042188
+          },
+          "rows": 16,
+          "wire_bytes": {
+            "public_mask_cacheable": 749568,
+            "query": 409608,
+            "response": 1404928,
+            "session_upload": 1918894080
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 6.860621,
+            "encrypt_ms": 39.095738999999995,
+            "settle_mask_ms": 7004.423328,
+            "settle_product_ms": 62.356645,
+            "sketch_build_ms": 34.340318,
+            "sketch_settle_product_ms_min_of_20": 2.1737029999999997,
+            "sketch_state_bytes": 327712,
+            "sketched_verify_and_decrypt_total_ms": 7098.009851,
+            "state_bytes": 116832,
+            "transient_upload_row_buffer_bytes": 125829120,
+            "upload_generate_ms": 5114.058839999999
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 515.7720660000001,
+            "product_ms": 67.73592500000001,
+            "public_mask_precompute_ms": 2625.085519,
+            "rows_per_s": 109.68144564793111
+          },
+          "rows": 64,
+          "wire_bytes": {
+            "public_mask_cacheable": 2998272,
+            "query": 1638408,
+            "response": 5619712,
+            "session_upload": 7675576320
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 13.636864000000001,
+            "encrypt_ms": 58.354217999999996,
+            "settle_mask_ms": 13561.057634,
+            "settle_product_ms": 67.602764,
+            "sketch_build_ms": 35.69427700000001,
+            "sketch_settle_product_ms_min_of_20": 3.050482,
+            "sketch_state_bytes": 327712,
+            "sketched_verify_and_decrypt_total_ms": 13922.310228,
+            "state_bytes": 217248,
+            "transient_upload_row_buffer_bytes": 125829120,
+            "upload_generate_ms": 9950.125855999999
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 1111.304679,
+            "product_ms": 143.903374,
+            "public_mask_precompute_ms": 5235.927225000002,
+            "rows_per_s": 101.97512650916684
+          },
+          "rows": 128,
+          "wire_bytes": {
+            "public_mask_cacheable": 5996544,
+            "query": 3276808,
+            "response": 11239424,
+            "session_upload": 15351152640
+          }
+        }
+      ],
+      "profile": "everyday80",
+      "ring_n": 2048,
+      "setup_ms": 2022.534493,
+      "verify_setup_ms": 425.58625900000004,
+      "weight": "linear_attn.in_proj_qkv",
+      "x_abs_max": 70
+    },
+    {
+      "d_lwe": 2560,
+      "delta_bits": 17,
+      "hint_ntt_bytes": 2097152000,
+      "k": 5120,
+      "n": 17408,
+      "points": [
+        {
+          "client": {
+            "decrypt_ms": 0.445831,
+            "encrypt_ms": 37.342588000000006,
+            "settle_mask_ms": 512.002602,
+            "settle_product_ms": 172.434,
+            "sketch_build_ms": 107.67286700000001,
+            "sketch_settle_product_ms_min_of_20": 0.226231,
+            "sketch_state_bytes": 720928,
+            "sketched_verify_and_decrypt_total_ms": 508.724355,
+            "state_bytes": 35393,
+            "transient_upload_row_buffer_bytes": 419430400,
+            "upload_generate_ms": 259.676173
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 49.073243000000005,
+            "product_ms": 11.965297,
+            "public_mask_precompute_ms": 152.54147700000001,
+            "rows_per_s": 16.383091731879563
+          },
+          "rows": 1,
+          "wire_bytes": {
+            "public_mask_cacheable": 156160,
+            "query": 25608,
+            "response": 295424,
+            "session_upload": 399769600
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 1.4420410000000001,
+            "encrypt_ms": 47.347792,
+            "settle_mask_ms": 1734.056481,
+            "settle_product_ms": 183.476247,
+            "sketch_build_ms": 107.935663,
+            "sketch_settle_product_ms_min_of_20": 0.607045,
+            "sketch_state_bytes": 720928,
+            "sketched_verify_and_decrypt_total_ms": 1493.571193,
+            "state_bytes": 43172,
+            "transient_upload_row_buffer_bytes": 419430400,
+            "upload_generate_ms": 1038.228709
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 199.391953,
+            "product_ms": 20.646890000000003,
+            "public_mask_precompute_ms": 738.559317,
+            "rows_per_s": 18.178608583212736
+          },
+          "rows": 4,
+          "wire_bytes": {
+            "public_mask_cacheable": 624640,
+            "query": 102408,
+            "response": 1181696,
+            "session_upload": 1599078400
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 5.216575000000001,
+            "encrypt_ms": 38.529916,
+            "settle_mask_ms": 5849.208790000001,
+            "settle_product_ms": 178.192169,
+            "sketch_build_ms": 109.04708600000001,
+            "sketch_settle_product_ms_min_of_20": 1.40784,
+            "sketch_state_bytes": 720928,
+            "sketched_verify_and_decrypt_total_ms": 6060.920033,
+            "state_bytes": 74288,
+            "transient_upload_row_buffer_bytes": 419430400,
+            "upload_generate_ms": 4067.858526
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 741.2941729999999,
+            "product_ms": 56.724452,
+            "public_mask_precompute_ms": 2524.00689,
+            "rows_per_s": 20.049657362320335
+          },
+          "rows": 16,
+          "wire_bytes": {
+            "public_mask_cacheable": 2498560,
+            "query": 409608,
+            "response": 4726784,
+            "session_upload": 6396313600
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 20.131222,
+            "encrypt_ms": 57.486537999999996,
+            "settle_mask_ms": 22488.938430000002,
+            "settle_product_ms": 194.969529,
+            "sketch_build_ms": 112.21906,
+            "sketch_settle_product_ms_min_of_20": 4.097309,
+            "sketch_state_bytes": 720928,
+            "sketched_verify_and_decrypt_total_ms": 23534.225338,
+            "state_bytes": 198752,
+            "transient_upload_row_buffer_bytes": 419430400,
+            "upload_generate_ms": 16548.323799
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 3126.304902000001,
+            "product_ms": 237.75912799999998,
+            "public_mask_precompute_ms": 9795.779024000003,
+            "rows_per_s": 19.024608161218612
+          },
+          "rows": 64,
+          "wire_bytes": {
+            "public_mask_cacheable": 9994240,
+            "query": 1638408,
+            "response": 18907136,
+            "session_upload": 25585254400
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 38.683783999999996,
+            "encrypt_ms": 83.388416,
+            "settle_mask_ms": 41876.229869,
+            "settle_product_ms": 210.864866,
+            "sketch_build_ms": 125.80474,
+            "sketch_settle_product_ms_min_of_20": 6.723003,
+            "sketch_state_bytes": 720928,
+            "sketched_verify_and_decrypt_total_ms": 44257.590614,
+            "state_bytes": 364704,
+            "transient_upload_row_buffer_bytes": 419430400,
+            "upload_generate_ms": 32486.88354600001
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 6275.712351999999,
+            "product_ms": 434.017864,
+            "public_mask_precompute_ms": 19392.946544000002,
+            "rows_per_s": 19.07677296693266
+          },
+          "rows": 128,
+          "wire_bytes": {
+            "public_mask_cacheable": 19988480,
+            "query": 3276808,
+            "response": 37814272,
+            "session_upload": 51170508800
+          }
+        }
+      ],
+      "profile": "standard128",
+      "ring_n": 4096,
+      "setup_ms": 14146.150836,
+      "verify_setup_ms": 3382.339883,
+      "weight": "mlp.gate_proj",
+      "x_abs_max": 70
+    },
+    {
+      "d_lwe": 2560,
+      "delta_bits": 17,
+      "hint_ntt_bytes": 838860800,
+      "k": 5120,
+      "n": 5120,
+      "points": [
+        {
+          "client": {
+            "decrypt_ms": 0.27199,
+            "encrypt_ms": 36.313216000000004,
+            "settle_mask_ms": 410.267234,
+            "settle_product_ms": 49.469545,
+            "sketch_build_ms": 31.588561000000002,
+            "sketch_settle_product_ms_min_of_20": 0.10997699999999999,
+            "sketch_state_bytes": 327712,
+            "sketched_verify_and_decrypt_total_ms": 411.953111,
+            "state_bytes": 35393,
+            "transient_upload_row_buffer_bytes": 419430400,
+            "upload_generate_ms": 244.490429
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 17.393208,
+            "product_ms": 3.900963,
+            "public_mask_precompute_ms": 117.533174,
+            "rows_per_s": 46.96120830437588
+          },
+          "rows": 1,
+          "wire_bytes": {
+            "public_mask_cacheable": 62464,
+            "query": 25608,
+            "response": 103424,
+            "session_upload": 399769600
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 0.708917,
+            "encrypt_ms": 38.310242,
+            "settle_mask_ms": 1447.7938729999998,
+            "settle_product_ms": 50.612204,
+            "sketch_build_ms": 31.363032999999998,
+            "sketch_settle_product_ms_min_of_20": 0.380554,
+            "sketch_state_bytes": 327712,
+            "sketched_verify_and_decrypt_total_ms": 1447.582345,
+            "state_bytes": 43172,
+            "transient_upload_row_buffer_bytes": 419430400,
+            "upload_generate_ms": 1009.350498
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 69.752231,
+            "product_ms": 6.608671,
+            "public_mask_precompute_ms": 475.65871,
+            "rows_per_s": 52.382828060360005
+          },
+          "rows": 4,
+          "wire_bytes": {
+            "public_mask_cacheable": 249856,
+            "query": 102408,
+            "response": 413696,
+            "session_upload": 1599078400
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 2.1416239999999998,
+            "encrypt_ms": 38.458125,
+            "settle_mask_ms": 5605.430909,
+            "settle_product_ms": 52.100987,
+            "sketch_build_ms": 33.324515,
+            "sketch_settle_product_ms_min_of_20": 0.940746,
+            "sketch_state_bytes": 327712,
+            "sketched_verify_and_decrypt_total_ms": 5613.875716,
+            "state_bytes": 74288,
+            "transient_upload_row_buffer_bytes": 419430400,
+            "upload_generate_ms": 4077.3765470000008
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 282.38011800000004,
+            "product_ms": 17.488671,
+            "public_mask_precompute_ms": 1906.080123,
+            "rows_per_s": 53.35666994006502
+          },
+          "rows": 16,
+          "wire_bytes": {
+            "public_mask_cacheable": 999424,
+            "query": 409608,
+            "response": 1654784,
+            "session_upload": 6396313600
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 7.561565,
+            "encrypt_ms": 55.380864,
+            "settle_mask_ms": 21578.473948,
+            "settle_product_ms": 58.594103000000004,
+            "sketch_build_ms": 34.730271,
+            "sketch_settle_product_ms_min_of_20": 1.938859,
+            "sketch_state_bytes": 327712,
+            "sketched_verify_and_decrypt_total_ms": 22231.790671,
+            "state_bytes": 198752,
+            "transient_upload_row_buffer_bytes": 419430400,
+            "upload_generate_ms": 15797.704132
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 1121.715894,
+            "product_ms": 67.34263299999999,
+            "public_mask_precompute_ms": 7537.416398000001,
+            "rows_per_s": 53.824095741924744
+          },
+          "rows": 64,
+          "wire_bytes": {
+            "public_mask_cacheable": 3997696,
+            "query": 1638408,
+            "response": 6619136,
+            "session_upload": 25585254400
+          }
+        },
+        {
+          "client": {
+            "decrypt_ms": 30.216715,
+            "encrypt_ms": 84.26790600000001,
+            "settle_mask_ms": 44153.997068000004,
+            "settle_product_ms": 67.577837,
+            "sketch_build_ms": 38.636131,
+            "sketch_settle_product_ms_min_of_20": 3.157053,
+            "sketch_state_bytes": 327712,
+            "sketched_verify_and_decrypt_total_ms": 45802.233918,
+            "state_bytes": 364704,
+            "transient_upload_row_buffer_bytes": 419430400,
+            "upload_generate_ms": 32331.17877000001
+          },
+          "exact": true,
+          "miner": {
+            "mask_eval_ms": 2254.6833979999997,
+            "product_ms": 132.34947,
+            "public_mask_precompute_ms": 15320.978613,
+            "rows_per_s": 53.623057192021875
+          },
+          "rows": 128,
+          "wire_bytes": {
+            "public_mask_cacheable": 7995392,
+            "query": 3276808,
+            "response": 13238272,
+            "session_upload": 51170508800
+          }
+        }
+      ],
+      "profile": "standard128",
+      "ring_n": 4096,
+      "setup_ms": 3115.3982990000004,
+      "verify_setup_ms": 711.3996259999999,
+      "weight": "linear_attn.in_proj_qkv",
+      "x_abs_max": 70
+    }
+  ],
+  "threads": 16
+}

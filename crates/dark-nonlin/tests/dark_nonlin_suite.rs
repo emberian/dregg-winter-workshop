@@ -261,7 +261,7 @@ fn n2_rmsnorm_rows_on_one_ctx_never_reuse_a_stream() {
     assert!(log.len() > 40 * 2 * d, "log should hold every square tuple and Beaver triple ({} draws)", log.len());
     assert_eq!(first_repeated_draw(&log), None, "a (label, counter) pair was served twice in a 40-row run");
 
-    // Recorder tooth: a range drawn twice at the same index is reported.
+    // Recorder control: a range drawn twice at the same index is reported.
     let probe = DealerPrg::with_draw_log([0x01; 16]);
     let r = probe.reserve(2);
     let _ = r.words::<1>(b"probe", 0);
@@ -274,7 +274,7 @@ fn n2_rmsnorm_rows_on_one_ctx_never_reuse_a_stream() {
     let equal = (0..d).filter(|&j| fp61_sub(e0[j], e1[j]) == fp61_sub(x0[j], x1[j])).count();
     assert_eq!(equal, 0, "square-tuple masks repeated across rows on one context");
 
-    // Tooth: bypassing the counter (two contexts restarting at the same seed, as one restarting index did)
+    // Control: bypassing the counter (two contexts restarting at the same seed, as one restarting index did)
     // makes every coordinate leak the activation difference.
     let mut ca = SpdzLayerContext::new([0x21; 16]);
     let mut cb = SpdzLayerContext::new([0x21; 16]);
@@ -424,7 +424,7 @@ fn n6_every_integer_mask_has_40_bits_of_slack() {
     for out_bits in 1..=80 {
         assert!(statistical_slack_bits(out_bits, z2k_int_mask_bits(out_bits)) >= need, "z2k_to_int_3pc out_bits={out_bits}");
     }
-    // Tooth: the pre-fix parameters fail the same check.
+    // Control: the pre-fix parameters fail the same check.
     assert!(statistical_slack_bits(48, 58) < need, "e2e Fp61 rescale: |val| < 2^48 under a 58-bit mask");
     assert!(statistical_slack_bits(43, 52) < need, "RMSNorm Q40 -> Q20 rescale: inv < 2^43 under a 52-bit mask");
     assert!(statistical_slack_bits(SHARE_Q20_VALUE_BITS, 40) < need, "share_f64_vec_q20 with `>> 24` masks");

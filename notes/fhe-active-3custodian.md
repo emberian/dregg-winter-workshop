@@ -118,7 +118,7 @@ A proof that a published key share is a well-formed Matrix-LWE sample is needed 
 
 So the proof path is deleted rather than kept half-built:
 - `dark-fhe-active/src/wf.rs`, the proof and key-share wire encodings, the bench's keygen section and the `dsig-field` / `dsig-lattice-pcs` dependencies;
-- the Lean statements that modeled it: `wf_extract_nowrap` and its tooth, the ternary zero-check, the quotient-digit bound, and the binding of co-held components to a published key.
+- the Lean statements that modeled it: `wf_extract_nowrap` and its control, the ternary zero-check, the quotient-digit bound, and the binding of co-held components to a published key.
 
 Its last measurements stay as historical records of the commits they name (`validation/results/fhe_active_bench.json` at `df6f910`, `fhe_active_bench_epyc_milan.json` at `ba4f78c`). They were `518,700 B` at `K = 6144` (`379,144 B` at the `K = 256` test size) and not zero-knowledge. That was against a `64 KiB` target that no longer applies.
 
@@ -137,7 +137,7 @@ The one-corrupt view is the semi-honest one exactly (same component laws), match
 
 ## 7. Open
 
-- **Full malicious-custodian suite** (`--suite`, 2 tokens, rerun after the Mode B wiring): all 20 custodian classes and the out-of-calibration input have their teeth, including `modeb_body` and `modeb_dec` under the fingerprint check.
+- **Full malicious-custodian suite** (`--suite`, 2 tokens, rerun after the Mode B wiring): all 20 custodian classes and the out-of-calibration input have their controls, including `modeb_body` and `modeb_dec` under the fingerprint check.
 - **Selective failure inside the verified gates (MPC side, reported to that lane).** This affects the wrap decode of step 5 too. `trunc_v` returns the first dealer's run and only checks `delta^3 = delta` against the second. A first dealer that adds 1 to both floor parts (MACs consistent) makes the residual `c1 - c2 - 1`, which aborts exactly when `c1 = 0, c2 = 1`. Both carries depend on the input's low bits, so the abort probability depends on the phase. The fix belongs in `trunc_v` (an exact check of both runs).
   - A truncation dealer that tampers only `F_lo` (not `F_hi`) changes the output iff the opened `z' < H`. Knowing its mask `u`, it thereby chooses a threshold on the secret `x`, so the dual check's abort leaks one comparison bit.
   - The `trunc_mod` unwrap dealer has the same shape. It feeds the message components, so a data-dependent error there makes the message check abort data-dependently.

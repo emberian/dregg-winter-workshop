@@ -153,15 +153,15 @@ that differs from Train(A + C) is a row B had overwritten (`differ == explained`
 | Verifier (16 per-head forward-terminal + reverse-time adjoint scans + sumcheck with factor-table MLE check) | 7.974 ms (4.127) |
 | Proof size (claimed sum + 3 evals x 10 rounds + final `f`, `g`; 40 B each) | **1,320 B** |
 | Honest trajectory | accepted |
-| `#falsifier`: custodian 1's share of `y_t` at the first probe step, coordinate 5, `+1` | rejected |
-| `#falsifier`: custodian 2's share of one `S_T^T` entry `+1` (both CRT coordinates) | rejected |
-| `#falsifier`: one sumcheck round evaluation `+1` | rejected |
+| falsifier: custodian 1's share of `y_t` at the first probe step, coordinate 5, `+1` | rejected |
+| falsifier: custodian 2's share of one `S_T^T` entry `+1` (both CRT coordinates) | rejected |
+| falsifier: one sumcheck round evaluation `+1` | rejected |
 
 The verifier reads the opened trajectory (`k`, `v`, `q`, `p`, `u`, `y` for all 64 steps, and `S_0`, `S_T`) and recomputes
 the factor tables. It is therefore an `O(T d)`-per-head consistency check of the executed recurrence under random
 `B61Ext5` challenges, not a succinct argument over committed data. The challenges come from the run's seed.
 
-## 5. Tests and their teeth
+## 5. Tests and their controls
 
 `cargo test --release --manifest-path benches/Cargo.toml` runs 7 tests in 6.0 s. They cover JSON parsing and rejection,
 the pre-tokenizer split against HF, LSH orthogonality, the unit-key delta-rule property, 4 custodian steps on one head
@@ -170,7 +170,7 @@ uses `QWEN35_SNAPSHOT_DIR`, or the standard HF hub cache if that is unset, and i
 neither has the snapshot. It asserts:
 
 - the HF token ids and the HF layer-2 fixture values,
-- on a 2-head epoch: proof acceptance plus all three teeth, post-adapt recall `> 0.99`, B residual `< 1e-3`, A/C
+- on a 2-head epoch: proof acceptance plus all three controls, post-adapt recall `> 0.99`, B residual `< 1e-3`, A/C
   preservation `> 0.99`, and `differ == explained` against Train(A + C).
 
 Plants that turn this test red at the expected assertion:

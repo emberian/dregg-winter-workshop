@@ -145,10 +145,12 @@ fn main() -> Result<(), String> {
     let prev_commits = o.realm_state_commits(REALM_A).ok_or("missing prev commits")?;
     let custodians = o.custodian_pks();
     let tr = Instant::now();
-    let rv = o.revoke_episode(REALM_A, TARGET).map_err(io)?;
+    // The demo settles nowhere; it attests the erasure for its own program label and episode.
+    let scope = ErasureScope { program: *b"hfhss/sovereign-plastic-agent/v1", job_id: TARGET };
+    let rv = o.revoke_episode(REALM_A, TARGET, &scope).map_err(io)?;
     let revoke_ms = ms(tr);
     let tv = Instant::now();
-    let receipt_ok = rv.receipt.verify(&custodians, &prev_commits);
+    let receipt_ok = rv.receipt.verify(&scope, &custodians, &prev_commits);
     let verify_us = tv.elapsed().as_secs_f64() * 1e6;
     let rbytes = rv.receipt.to_bytes();
     let parse_ok = ErasureReceipt::from_bytes(&rbytes).as_ref() == Some(&rv.receipt);
