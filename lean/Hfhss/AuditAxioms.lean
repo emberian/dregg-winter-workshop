@@ -19,6 +19,11 @@ import Hfhss.RnsTruncation
 import Hfhss.RnsCompare
 import Hfhss.RnsSpline
 import Hfhss.RnsAttention
+import Hfhss.ReceiverRerandomisation
+import Hfhss.BernsteinAndEveryday80
+import Hfhss.C127LeveledChain30
+import Hfhss.TwoPlane3pcSound
+import Hfhss.LpnPouw
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -1090,3 +1095,237 @@ and zero custom `axiom` declarations.
 /-- info: 'Hfhss.C127CoeffGemm.montgomery_restore' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.C127CoeffGemm.montgomery_restore
+
+-- ActiveFhe: shiftMass support fix, counterexamples, and unconditional smudging TVD bounds
+/-- info: 'Hfhss.ActiveFhe.shiftMass_eq_l1_half_of_supported' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.shiftMass_eq_l1_half_of_supported
+
+/-- info: 'Hfhss.ActiveFhe.out_of_window_weight_breaks_naive_shiftMass' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.out_of_window_weight_breaks_naive_shiftMass
+
+/-- info: 'Hfhss.ActiveFhe.wide_uniform_tvd_violates_unbounded_hhide' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.wide_uniform_tvd_violates_unbounded_hhide
+
+/-- info: 'Hfhss.ActiveFhe.uniform_smudging_tvd_le' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.uniform_smudging_tvd_le
+
+/-- info: 'Hfhss.ActiveFhe.deployed_rns_trunc_smudging_vb48' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.deployed_rns_trunc_smudging_vb48
+
+/-- info: 'Hfhss.ActiveFhe.smudging_infeasible_tvd' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ActiveFhe.smudging_infeasible_tvd
+
+-- ReceiverRerandomisation: general R-bilinear matrix & TM-HSS traceMul receiver re-randomisation
+/-- info: 'Hfhss.ReceiverRerandomisation.rerand_product' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.rerand_product
+
+/-- info: 'Hfhss.ReceiverRerandomisation.rerand_mac' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.rerand_mac
+
+/-- info: 'Hfhss.ReceiverRerandomisation.rerand_sacrifice_residual' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.rerand_sacrifice_residual
+
+/-- info: 'Hfhss.ReceiverRerandomisation.rerand_shift_uniform' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.rerand_shift_uniform
+
+/-- info: 'Hfhss.ReceiverRerandomisation.matMulTransposeBilinear' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.matMulTransposeBilinear
+
+/-- info: 'Hfhss.ReceiverRerandomisation.lowerTriBilinear' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.lowerTriBilinear
+
+/-- info: 'Hfhss.ReceiverRerandomisation.traceMulBilinear' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.traceMulBilinear
+
+/-- info: 'Hfhss.ReceiverRerandomisation.rerand_zq_matmul_transpose_product' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.rerand_zq_matmul_transpose_product
+
+/-- info: 'Hfhss.ReceiverRerandomisation.rerand_traceMul_commutes_secret' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.rerand_traceMul_commutes_secret
+
+/-- info: 'Hfhss.ReceiverRerandomisation.missing_cross_constant_breaks_matmul_transpose_rerand' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ReceiverRerandomisation.missing_cross_constant_breaks_matmul_transpose_rerand
+
+-- BernsteinAndEveryday80: Standard128 vs Everyday80 rows, p61 threshold, CRT hints, pack_i16
+/-- info: 'Hfhss.BernsteinAndEveryday80.all_standard128_rows_valid' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.all_standard128_rows_valid
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.all_everyday80_single_prime_rows_valid' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.all_everyday80_single_prime_rows_valid
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.all_everyday80_dual_fallback_rows_valid' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.all_everyday80_dual_fallback_rows_valid
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.deployed_row_joint_round_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.deployed_row_joint_round_exact
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.single_prime_p61_settlement_sound_when_twice_bound_lt_p61' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.single_prime_p61_settlement_sound_when_twice_bound_lt_p61
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.everyday80_single_prime_row_lt_2pow_neg121' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.everyday80_single_prime_row_lt_2pow_neg121
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.dual_prime_two_probe_settlement_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.dual_prime_two_probe_settlement_sound
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.standard128_row_settlement_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.standard128_row_settlement_sound
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.overflows_single_prime_p61_at_q6_k17408_l127' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.overflows_single_prime_p61_at_q6_k17408_l127
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.aligned_activation_exceeds_bernstein_mbias_at_q4_k17408' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.aligned_activation_exceeds_bernstein_mbias_at_q4_k17408
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.crt_partials_eq_mod_q_hint' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.crt_partials_eq_mod_q_hint
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.pack_i16_lossless' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.pack_i16_lossless
+
+/-- info: 'Hfhss.BernsteinAndEveryday80.pack_i16_dot_lossless' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.BernsteinAndEveryday80.pack_i16_dot_lossless
+
+-- C127LeveledChain30: multi-level 30-bit RNS-CKKS chains, Lucas primes, hoisted hybrid key-switching
+/-- info: 'Hfhss.C127LeveledChain30.deployed_rns30_chains_valid' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.C127LeveledChain30.deployed_rns30_chains_valid
+
+/-- info: 'Hfhss.C127LeveledChain30.all_deployed_rns30_primes_are_prime' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127LeveledChain30.all_deployed_rns30_primes_are_prime
+
+/-- info: 'Hfhss.C127LeveledChain30.gemm_pt32_phase_invariant' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127LeveledChain30.gemm_pt32_phase_invariant
+
+/-- info: 'Hfhss.C127LeveledChain30.ct_mul_raw_phase_invariant' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127LeveledChain30.ct_mul_raw_phase_invariant
+
+/-- info: 'Hfhss.C127LeveledChain30.leveled_chain_rescale_invariant' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127LeveledChain30.leveled_chain_rescale_invariant
+
+/-- info: 'Hfhss.C127LeveledChain30.hybrid_key_switch_error_div_Psp' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.C127LeveledChain30.hybrid_key_switch_error_div_Psp
+
+/-- info: 'Hfhss.C127LeveledChain30.unscaled_key_switch_blows_up_without_special_prime' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.C127LeveledChain30.unscaled_key_switch_blows_up_without_special_prime
+
+-- TwoPlane3pcSound: Zm zero-divisor MAC vs Ext2 repair, GDN parallel-prefix scan, 2-step Newton rsqrt
+/-- info: 'Hfhss.TwoPlane3pcSound.product_ring_scalar_mac_zero_divisor_bound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.product_ring_scalar_mac_zero_divisor_bound
+
+/-- info: 'Hfhss.TwoPlane3pcSound.scalar_mac_zero_divisor_forgery' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.scalar_mac_zero_divisor_forgery
+
+/-- info: 'Hfhss.TwoPlane3pcSound.ext2_product_mac_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.ext2_product_mac_sound
+
+/-- info: 'Hfhss.TwoPlane3pcSound.gl2_coupled_mac_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.gl2_coupled_mac_sound
+
+/-- info: 'Hfhss.TwoPlane3pcSound.affine_step_assoc' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.affine_step_assoc
+
+/-- info: 'Hfhss.TwoPlane3pcSound.gdn_prefix_scan_eq_sequential' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.gdn_prefix_scan_eq_sequential
+
+/-- info: 'Hfhss.TwoPlane3pcSound.gdn_affine_step_matches_delta_rule' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.gdn_affine_step_matches_delta_rule
+
+/-- info: 'Hfhss.TwoPlane3pcSound.gdn_balanced_prefix_48_depth' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.gdn_balanced_prefix_48_depth
+
+/-- info: 'Hfhss.TwoPlane3pcSound.newton_rsqrt_two_step_residual_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.newton_rsqrt_two_step_residual_bound
+
+/-- info: 'Hfhss.TwoPlane3pcSound.newton_rsqrt_two_step_rel_err_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.newton_rsqrt_two_step_rel_err_bound
+
+/-- info: 'Hfhss.TwoPlane3pcSound.newton_rsqrt_two_step_twosided_rel_err_bound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.newton_rsqrt_two_step_twosided_rel_err_bound
+
+-- LpnPouw: deterministic 1-pass HRW parallel work distribution & burned-base-fee strict dominance
+/-- info: 'Hfhss.DarkPouw.LpnPouw.hrw_m_miners_disjoint_zero_duplicate_work' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnPouw.hrw_m_miners_disjoint_zero_duplicate_work
+
+/-- info: 'Hfhss.DarkPouw.LpnPouw.shared_best_job_without_hrw_duplicates_all_miners' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnPouw.shared_best_job_without_hrw_duplicates_all_miners
+
+/-- info: 'Hfhss.DarkPouw.LpnPouw.burned_base_fee_strict_dominance' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnPouw.burned_base_fee_strict_dominance
+
+/-- info: 'Hfhss.DarkPouw.LpnPouw.zero_base_fee_permits_free_wash_mining' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnPouw.zero_base_fee_permits_free_wash_mining

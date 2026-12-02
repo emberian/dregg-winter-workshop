@@ -70,15 +70,17 @@ custodian `p` knows every `Δ_i` except `Δ_p`.
     `p61` through `p61_dvd_mul`, `p61_int_emod_mul`). For `D = X01 + X12 + X20 - X` with components in
     `[0, Q5)` and `|X| < 2^41` the components sum to `X` modulo `Q5` (`msg_components_sum`). Without the
     range, `D = p61` passes (`tooth_msg_check_without_range`).
-10. **Flooding cannot smudge inside `Q5`.** For any weights `w` with mass `S` on `[0, L)` and a shift
-    `t`, the moved mass `D(t) = Σ_{x < L + t} (w x - w (x - t))` satisfies `S ≤ k D(t)` whenever
-    `L ≤ k t` (`shift_tv_lower`, `shift_tv_lower_ceil` with `k = ⌈L / t⌉`): the statistical distance
-    of a shift is at least `1 / k`. The six-term flood lives on `L = 12 B + 1` points, so hiding
-    `τ ≥ 1` to distance `2^-40` needs `2^40 ≤ 12 B + 1`; with correct rounding,
-    `4 (6 B + τ) < Δ ≤ Q5`, this forces `τ = 0` (`smudging_infeasible`). For the uniform
-    distribution on `[-B, B]` the distance of a shift by `t ≤ 2 B + 1` is exactly `t / (2 B + 1)`
-    (`uniform_shift_count`).
--/
+10. **Flooding cannot smudge inside `Q5`, while wide uniform windows do smudge.** For any weights
+    `w` supported on `[0, L)` (`SupportedOn w L`, total mass `S = natSum L w`) and shift `t`,
+    `shiftMass w L t` equals exact `S * TVD(w/S, shift_t(w/S))` (`shiftMass_eq_l1_half_of_supported`)
+    and satisfies `S ≤ k * shiftMass w L t` whenever `L ≤ k * t` (`shift_tv_lower`,
+    `shift_tv_lower_ceil` with `k = ⌈L / t⌉`). Without `SupportedOn w L`, out-of-window mass in
+    `[L, L + t)` inflates `shiftMass` above `S * TVD` (`out_of_window_weight_breaks_naive_shiftMass`,
+    `wide_uniform_tvd_violates_unbounded_hhide`). Under `SupportedOn w (12 * B + 1)` and rounding
+    `4 * (6 * B + τ) < Δ ≤ Q5`, hiding `τ` to `2^-40` forces `τ = 0` (`smudging_infeasible`).
+    Conversely, uniform smudging on `[0, L)` satisfies `shiftMass = min t L ≤ B` and unconditional
+    `TVD ≤ B / L ≤ 2^-40` whenever `2^40 * B ≤ L` (`uniform_smudging_tvd_le`), instantiated at the
+    deployed two-plane RNS truncation windows (`K = 119`, `vb = 48, 58`) and 40-bit noise flooding. -/
 
 namespace Hfhss
 namespace ActiveFhe
@@ -938,9 +940,19 @@ def shiftW (w : Nat → Nat) (t x : Nat) : Nat := if x < t then 0 else w (x - t)
     off the points `x < N`. -/
 def shiftMoved (w : Nat → Nat) (t N : Nat) : Nat := natSum N (fun x => w x - shiftW w t x)
 
+/-- Support predicate: `w` places zero mass outside `[0, L)`. -/
+def SupportedOn (w : Nat → Nat) (L : Nat) : Prop :=
+  ∀ x, L ≤ x → w x = 0
+
+/-- Exact `L1` distance numerator `Σ_{x < N} |w x - w (x - t)|` over `[0, N)`. -/
+def shiftL1 (w : Nat → Nat) (t N : Nat) : Nat :=
+  natSum N (fun x => (w x - shiftW w t x) + (shiftW w t x - w x))
+
 /-- The mass moved by the shift by `t` of weights on `[0, L)`: `D(t) = Σ_{x < L + t} (w x - w (x - t))`.
-    For weights supported on `[0, L)` with total `S` it is `S` times the statistical distance between
-    the law `w / S` and its shift by `t`. -/
+    When `SupportedOn w L` holds with total mass `S = natSum L w`, `2 * shiftMass w L t = shiftL1 w t N`
+    for every `N ≥ L + t`, so `shiftMass w L t` equals `S` times the exact statistical distance (TVD)
+    between `w / S` and its shift by `t`. Without `SupportedOn w L`, mass in `[L, L + t)` inflates
+    `shiftMass` above `S * TVD` (`out_of_window_weight_breaks_naive_shiftMass`). -/
 def shiftMass (w : Nat → Nat) (L t : Nat) : Nat := shiftMoved w t (L + t)
 
 theorem natSum_le_natSum {f g : Nat → Nat} : ∀ n, (∀ x, x < n → f x ≤ g x) → natSum n f ≤ natSum n g
@@ -1046,18 +1058,214 @@ theorem shift_tv_lower_ceil (w : Nat → Nat) (L t : Nat) (ht : 1 ≤ t) :
   rw [Nat.mul_comm]
   omega
 
-/-- **Smudging is infeasible.** Let `w` be the weights of the flood law, on `[0, L)` with
-    `L = 12 B + 1` (the sum of six terms of magnitude at most `B`, offset by `6 B`), total `S > 0`.
-    Hiding the shift `τ` to statistical distance `2^-40` means `2^40 D(τ) ≤ S`; correct rounding needs
-    `4 (6 B + τ) < Δ ≤ Q5` (as in `flood_round_correct` with `q = Δ / 4`). Together these force `τ = 0`.
-    By `shift_tv_lower` with `k = L`, distance `2^-40` needs `2^40 ≤ 12 B + 1`, which rounding below
-    `Q5` excludes. The bound holds for every flood law, not only the uniform one of
-    `uniform_shift_count`. `hhide` bounds `shiftMass`, which is `S` times the statistical distance
-    when `w` is supported on `[0, L)`. The theorem does not assume that support, and for other `w`,
-    `shiftMass` can only undercount, so the statement is the stronger one. -/
-theorem smudging_infeasible (w : Nat → Nat) (B τ Δ : Nat) (hS : 0 < natSum (12 * B + 1) w)
-    (hhide : 2 ^ 40 * shiftMass w (12 * B + 1) τ ≤ natSum (12 * B + 1) w)
+/-- If `w` vanishes from `L` onwards, summing up to any `N ≥ L` gives `natSum L w`. -/
+theorem natSum_eq_of_supported (w : Nat → Nat) (L : Nat) (hsupp : SupportedOn w L) :
+    ∀ N, L ≤ N → natSum N w = natSum L w
+  | 0, hLN => by have h0 : L = 0 := by omega
+                 rw [h0]
+  | N + 1, hLN => by
+    by_cases hEq : N + 1 = L
+    · rw [hEq]
+    · show natSum N w + w N = natSum L w
+      rw [natSum_eq_of_supported w L hsupp N (by omega), hsupp N (by omega), Nat.add_zero]
+
+/-- Pointwise identity for natural-number positive/negative parts:
+    `Σ f + Σ (g - f) = Σ g + Σ (f - g)`. -/
+theorem natSum_pos_neg_balance (f g : Nat → Nat) :
+    ∀ N, natSum N f + natSum N (fun x => g x - f x) = natSum N g + natSum N (fun x => f x - g x)
+  | 0 => rfl
+  | N + 1 => by
+    have ih := natSum_pos_neg_balance f g N
+    show (natSum N f + f N) + (natSum N (fun x => g x - f x) + (g N - f N))
+      = (natSum N g + g N) + (natSum N (fun x => f x - g x) + (f N - g N))
+    omega
+
+/-- Under `SupportedOn w L`, `shiftMoved w t N` stabilizes at `L` (and hence equals `shiftMass w L t`
+    for every `N ≥ L`). -/
+theorem shiftMoved_eq_of_supported (w : Nat → Nat) (L t : Nat) (hsupp : SupportedOn w L) :
+    ∀ N, L ≤ N → shiftMoved w t N = shiftMoved w t L
+  | 0, hLN => by have h0 : L = 0 := by omega
+                 rw [h0]
+  | N + 1, hLN => by
+    by_cases hEq : N + 1 = L
+    · rw [hEq]
+    · unfold shiftMoved
+      show natSum N (fun x => w x - shiftW w t x) + (w N - shiftW w t N) = shiftMoved w t L
+      rw [hsupp N (by omega), Nat.zero_sub, Nat.add_zero]
+      exact shiftMoved_eq_of_supported w L t hsupp N (by omega)
+
+/-- **Exact TVD identity under support.** When `SupportedOn w L`, for every `N ≥ L + t`,
+    `shiftMoved w t N = shiftMass w L t` and `2 * shiftMass w L t = shiftL1 w t N`.
+    Thus `shiftMass w L t / natSum L w` is literally the total variation distance between
+    `w / S` and its shift by `t`. -/
+theorem shiftMass_eq_l1_half_of_supported (w : Nat → Nat) (L t N : Nat)
+    (hsupp : SupportedOn w L) (hN : L + t ≤ N) :
+    shiftMoved w t N = shiftMass w L t ∧ 2 * shiftMass w L t = shiftL1 w t N := by
+  have hstabN : shiftMoved w t N = shiftMoved w t L :=
+    shiftMoved_eq_of_supported w L t hsupp N (by omega)
+  have hstabLT : shiftMass w L t = shiftMoved w t L :=
+    shiftMoved_eq_of_supported w L t hsupp (L + t) (Nat.le_add_right L t)
+  have hmove : shiftMoved w t N = shiftMass w L t := by rw [hstabN, hstabLT]
+  refine ⟨hmove, ?_⟩
+  have hbal := natSum_pos_neg_balance w (shiftW w t) N
+  have hwN : natSum N w = natSum L w := natSum_eq_of_supported w L hsupp N (by omega)
+  have hshN : natSum N (shiftW w t) = natSum L w := by
+    rw [natSum_shiftW]
+    exact natSum_eq_of_supported w L hsupp (N - t) (by omega)
+  have hsym : natSum N (fun x => shiftW w t x - w x) = shiftMoved w t N := by
+    unfold shiftMoved
+    omega
+  unfold shiftL1
+  rw [natSum_add]
+  change 2 * shiftMass w L t = shiftMoved w t N + natSum N (fun x => shiftW w t x - w x)
+  rw [hsym, hmove]
+  omega
+
+/-- Concrete weight function with mass outside `[0, 2)`: `w(0) = 1`, `w(2) = 100`, else `0`. -/
+def outOfWindowWeight (x : Nat) : Nat :=
+  if x = 0 then 1 else if x = 2 then 100 else 0
+
+/-- **Falsifier (`out_of_window_weight_breaks_naive_shiftMass`)**:
+    Without `SupportedOn w L`, `shiftMass w L t` is NOT a lower bound on `S * TVD(w, shift_t(w))`.
+    At `L = 2, t = 1, w(0) = 1, w(2) = 100`, window mass `S = natSum 2 w = 1`, total mass is
+    `101`, `shiftL1 w 1 4 = 202` (so `TVD = 1` and `S * TVD = 1`), yet `shiftMass w 2 1 = 101 > 1`
+    because out-of-window mass at `x = 2 ∈ [L, L + t)` inflates `shiftMass`. -/
+theorem out_of_window_weight_breaks_naive_shiftMass :
+    natSum 2 outOfWindowWeight = 1 ∧
+    natSum 3 outOfWindowWeight = 101 ∧
+    shiftMass outOfWindowWeight 2 1 = 101 ∧
+    shiftL1 outOfWindowWeight 1 4 = 202 ∧
+    ¬ (shiftMass outOfWindowWeight 2 1 ≤ natSum 2 outOfWindowWeight) := by
+  decide
+
+/-- Uniform indicator weight on `[0, L)`. -/
+def uniformWindow (L x : Nat) : Nat := if x < L then 1 else 0
+
+theorem uniformWindow_supported (L : Nat) : SupportedOn (uniformWindow L) L := by
+  intro x hx
+  unfold uniformWindow
+  have : ¬ x < L := by omega
+  simp [this]
+
+theorem uniformWindow_mass (L : Nat) : natSum L (uniformWindow L) = L := by
+  suffices h : ∀ n, n ≤ L → natSum n (uniformWindow L) = n from h L (Nat.le_refl L)
+  intro n
+  induction n with
+  | zero => intro _; rfl
+  | succ n ih =>
+    intro hn
+    show natSum n (uniformWindow L) + uniformWindow L n = n + 1
+    rw [ih (by omega)]
+    unfold uniformWindow
+    have : n < L := by omega
+    simp [this]
+
+theorem uniformWindow_shiftMoved (L t : Nat) :
+    ∀ N, shiftMoved (uniformWindow L) t N = min t (min N L)
+  | 0 => by simp [shiftMoved, natSum]
+  | N + 1 => by
+    unfold shiftMoved
+    show natSum N (fun x => uniformWindow L x - shiftW (uniformWindow L) t x)
+      + (uniformWindow L N - shiftW (uniformWindow L) t N) = min t (min (N + 1) L)
+    have ih : natSum N (fun x => uniformWindow L x - shiftW (uniformWindow L) t x)
+        = min t (min N L) := uniformWindow_shiftMoved L t N
+    rw [ih]
+    unfold uniformWindow shiftW
+    by_cases hNL : N < L <;> by_cases hNt : N < t <;>
+      simp only [hNL, hNt, ↓reduceIte, Nat.min_def] <;>
+      grind
+
+/-- For uniform weights on `[0, L)`, `shiftMass (uniformWindow L) L t = min t L`. -/
+theorem uniformWindow_shiftMass (L t : Nat) : shiftMass (uniformWindow L) L t = min t L := by
+  unfold shiftMass
+  rw [uniformWindow_shiftMoved]
+  omega
+
+/-- **Falsifier (`wide_uniform_tvd_violates_unbounded_hhide`)**:
+    A uniform distribution on `[0, 2^41)` has true statistical distance `1 / 2^41 ≤ 2^-40` under
+    shift `t = 1` (so `2^40 * shiftMass w (2^41) 1 ≤ natSum (2^41) w`), yet relative to the smaller
+    window `L = 2` (`natSum 2 w = 2`), `shiftMass w 2 1 = 1` violates `2^40 * shiftMass w 2 1 ≤ 2`.
+    Hence `TVD ≤ 2^-40` does NOT imply `hhide` unless `SupportedOn w L` holds. -/
+theorem wide_uniform_tvd_violates_unbounded_hhide :
+    let w := uniformWindow (2 ^ 41)
+    2 ^ 40 * shiftMass w (2 ^ 41) 1 ≤ natSum (2 ^ 41) w ∧
+    shiftMass w 2 1 = 1 ∧
+    natSum 2 w = 2 ∧
+    ¬ (2 ^ 40 * shiftMass w 2 1 ≤ natSum 2 w) := by
+  intro w
+  have h1 : shiftMass w (2 ^ 41) 1 = 1 := by
+    dsimp only [w]; rw [uniformWindow_shiftMass]; omega
+  have h2 : natSum (2 ^ 41) w = 2 ^ 41 := uniformWindow_mass (2 ^ 41)
+  have h3 : shiftMass w 2 1 = 1 := by
+    dsimp only [w, shiftMass]; rw [uniformWindow_shiftMoved]; omega
+  have h4 : natSum 2 w = 2 := by
+    dsimp only [w, natSum, uniformWindow]; decide
+  rw [h1, h2, h3, h4]
+  omega
+
+/-- **Unconditional smudging TVD upper bound.** For uniform smudging noise on `[0, L)` (`L > 0`)
+    and any secret shift `t ≤ B`:
+    1. `shiftMass (uniformWindow L) L t ≤ B` and `2 * shiftMass = shiftL1` (exact `L1 / 2` TVD);
+    2. Whenever `2^s * B ≤ L`, the statistical distance satisfies `TVD ≤ B / L ≤ 2^-s`, i.e.
+       `2^s * shiftMass (uniformWindow L) L t ≤ natSum L (uniformWindow L)`. -/
+theorem uniform_smudging_tvd_le (L B t s : Nat) (ht : t ≤ B) :
+    SupportedOn (uniformWindow L) L ∧
+    shiftMass (uniformWindow L) L t ≤ B ∧
+    2 * shiftMass (uniformWindow L) L t = shiftL1 (uniformWindow L) t (L + t) ∧
+    (2 ^ s * B ≤ L → 2 ^ s * shiftMass (uniformWindow L) L t ≤ natSum L (uniformWindow L)) := by
+  have hsupp := uniformWindow_supported L
+  have hsm := uniformWindow_shiftMass L t
+  have hl1 := (shiftMass_eq_l1_half_of_supported (uniformWindow L) L t (L + t) hsupp (Nat.le_refl _)).2
+  have hmass := uniformWindow_mass L
+  refine ⟨hsupp, ?_, hl1, ?_⟩
+  · rw [hsm]; exact Nat.le_trans (Nat.min_le_left t L) ht
+  · intro hL
+    rw [hsm, hmass]
+    exact Nat.le_trans (Nat.mul_le_mul_left (2 ^ s) (Nat.le_trans (Nat.min_le_left t L) ht)) hL
+
+/-- Deployed two-plane `RnsTruncation` smudging (`K = 119`, `L = 2^119`):
+    - at `vb = 48` (shift `|x - x'| < 2^49`), `TVD ≤ 2^-70 ≤ 2^-40`;
+    - at `vb = 58` (shift `|x - x'| < 2^59`), `TVD ≤ 2^-60 ≤ 2^-40`. -/
+theorem deployed_rns_trunc_smudging_vb48 (t : Nat) (ht : t ≤ 2 ^ 49) :
+    2 ^ 70 * shiftMass (uniformWindow (2 ^ 119)) (2 ^ 119) t
+      ≤ natSum (2 ^ 119) (uniformWindow (2 ^ 119)) ∧
+    2 ^ 40 * shiftMass (uniformWindow (2 ^ 119)) (2 ^ 119) t
+      ≤ natSum (2 ^ 119) (uniformWindow (2 ^ 119)) := by
+  have h70 := (uniform_smudging_tvd_le (2 ^ 119) (2 ^ 49) t 70 ht).2.2.2 (by decide)
+  have h40 := (uniform_smudging_tvd_le (2 ^ 119) (2 ^ 49) t 40 ht).2.2.2 (by decide)
+  exact ⟨h70, h40⟩
+
+theorem deployed_rns_trunc_smudging_vb58 (t : Nat) (ht : t ≤ 2 ^ 59) :
+    2 ^ 60 * shiftMass (uniformWindow (2 ^ 119)) (2 ^ 119) t
+      ≤ natSum (2 ^ 119) (uniformWindow (2 ^ 119)) ∧
+    2 ^ 40 * shiftMass (uniformWindow (2 ^ 119)) (2 ^ 119) t
+      ≤ natSum (2 ^ 119) (uniformWindow (2 ^ 119)) := by
+  have h60 := (uniform_smudging_tvd_le (2 ^ 119) (2 ^ 59) t 60 ht).2.2.2 (by decide)
+  have h40 := (uniform_smudging_tvd_le (2 ^ 119) (2 ^ 59) t 40 ht).2.2.2 (by decide)
+  exact ⟨h60, h40⟩
+
+/-- Deployed 40-bit statistical smudging at `Q_PT6` `Delta/4 = 2^18` noise bound requires `L = 2^58`
+    (which fits `M = p61 * m61 ≈ 2^122` but exceeds `Q5 ≈ 2^39.5`), giving `TVD ≤ B / L ≤ 2^-40`. -/
+theorem deployed_40bit_smudging_qpt6_noise (t : Nat) (ht : t ≤ 2 ^ 18) :
+    2 ^ 40 * shiftMass (uniformWindow (2 ^ 58)) (2 ^ 58) t
+      ≤ natSum (2 ^ 58) (uniformWindow (2 ^ 58)) ∧
+    771400770593 < 2 ^ 58 := by
+  exact ⟨(uniform_smudging_tvd_le (2 ^ 58) (2 ^ 18) t 40 ht).2.2.2 (by decide), by decide⟩
+
+/-- **Smudging is infeasible inside `Q5` (exact `L1` / TVD formulation).** For any flood law `w`
+    supported on `[0, 12 B + 1)` (`hsupp`, genuinely used via `shiftMass_eq_l1_half_of_supported`
+    to identify `shiftL1 w τ N = 2 * shiftMass w (12 B + 1) τ`), total mass `S > 0`, and any
+    summation window `N ≥ 12 B + 1 + τ`, hiding `τ` to exact total variation distance `≤ 2^-40`
+    (`2^40 * shiftL1 w τ N ≤ 2 * S`) together with `4 (6 B + τ) < Δ ≤ Q5` forces `τ = 0`. -/
+theorem smudging_infeasible_tvd (w : Nat → Nat) (B τ Δ N : Nat)
+    (hsupp : SupportedOn w (12 * B + 1)) (hN : 12 * B + 1 + τ ≤ N)
+    (hS : 0 < natSum (12 * B + 1) w)
+    (hhide : 2 ^ 40 * shiftL1 w τ N ≤ 2 * natSum (12 * B + 1) w)
     (h1 : 4 * (6 * B + τ) < Δ) (h2 : Δ ≤ 771400770593) : τ = 0 := by
+  have hl1 := (shiftMass_eq_l1_half_of_supported w (12 * B + 1) τ N hsupp hN).2
+  have hmass : 2 ^ 40 * shiftMass w (12 * B + 1) τ ≤ natSum (12 * B + 1) w := by
+    rw [← hl1] at hhide
+    omega
   by_cases hτ : τ = 0
   · exact hτ
   · exfalso
@@ -1069,14 +1277,30 @@ theorem smudging_infeasible (w : Nat → Nat) (B τ Δ : Nat) (hS : 0 < natSum (
       rw [h0, Nat.mul_zero] at hlow
       omega
     have hk : 2 ^ 40 ≤ 12 * B + 1 :=
-      Nat.le_of_mul_le_mul_right (Nat.le_trans hhide hlow) hD
+      Nat.le_of_mul_le_mul_right (Nat.le_trans hmass hlow) hD
     omega
+
+/-- **Smudging is infeasible inside `Q5` (`shiftMass` form).** Requires `SupportedOn w (12 B + 1)`
+    so `shiftMass w (12 B + 1) τ` equals `S * TVD` by `shiftMass_eq_l1_half_of_supported`. -/
+theorem smudging_infeasible (w : Nat → Nat) (B τ Δ : Nat)
+    (hsupp : SupportedOn w (12 * B + 1)) (hS : 0 < natSum (12 * B + 1) w)
+    (hhide : 2 ^ 40 * shiftMass w (12 * B + 1) τ ≤ natSum (12 * B + 1) w)
+    (h1 : 4 * (6 * B + τ) < Δ) (h2 : Δ ≤ 771400770593) : τ = 0 := by
+  have hl1 := (shiftMass_eq_l1_half_of_supported w (12 * B + 1) τ (12 * B + 1 + τ) hsupp (Nat.le_refl _)).2
+  exact smudging_infeasible_tvd w B τ Δ (12 * B + 1 + τ) hsupp (Nat.le_refl _) hS
+    (by rw [← hl1]; omega) h1 h2
 
 /-- The point mass at `0`. -/
 def pointMass (x : Nat) : Nat := if x = 0 then 1 else 0
 
+theorem pointMass_supported : SupportedOn pointMass 1 := by
+  intro x hx
+  unfold pointMass
+  have : x ≠ 0 := by omega
+  simp [this]
+
 /-- The hypotheses of `smudging_infeasible` hold at `τ = 0` (point mass, `B = 0`, `Δ = 1`). -/
-example : smudging_infeasible pointMass 0 0 1 (by decide) (by decide) (by decide) (by decide) = rfl :=
+example : smudging_infeasible pointMass 0 0 1 pointMass_supported (by decide) (by decide) (by decide) (by decide) = rfl :=
   rfl
 
 /-- At `τ = 1` and `B = 1` (`L = 13`) the uniform weights on `[0, 13)` move exactly one unit of mass
@@ -1087,10 +1311,11 @@ example : shiftMass (fun x => if x < 13 then 1 else 0) 13 1 = 1 ∧
     4 * (6 * 1 + 1) < 100 ∧ 100 ≤ 771400770593 := by
   decide
 
-/-- With `τ = 1`, every flood law on `[0, 13)` with positive mass violates the hiding hypothesis at
-    `Δ = 100`. -/
-example (w : Nat → Nat) (hS : 0 < natSum 13 w) : ¬ 2 ^ 40 * shiftMass w 13 1 ≤ natSum 13 w :=
-  fun h => absurd (smudging_infeasible w 1 1 100 hS h (by decide) (by decide)) (by decide)
+/-- With `τ = 1`, every flood law supported on `[0, 13)` with positive mass violates the hiding
+    hypothesis at `Δ = 100`. -/
+example (w : Nat → Nat) (hsupp : SupportedOn w 13) (hS : 0 < natSum 13 w) :
+    ¬ 2 ^ 40 * shiftMass w 13 1 ≤ natSum 13 w :=
+  fun h => absurd (smudging_infeasible w 1 1 100 hsupp hS h (by decide) (by decide)) (by decide)
 
 theorem finCount_val_lt : ∀ (N t : Nat), t ≤ N → finCount N (fun i => decide (i.val < t)) = t
   | 0, t, h => by simp [finCount]; omega

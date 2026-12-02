@@ -408,6 +408,218 @@ theorem tooth_lpn_pouw_output_wraps_without_range_check :
     centered 2147483647 1073741824 ≠ 1073741824 := by
   rw [centered_wrong_for_entry_at_half_p]; decide
 
+/-! ## 5. Deterministic 1-Pass HRW Work Distribution & Burned-Base-Fee Dominance -/
+
+section ParallelWorkAndFees
+
+/-- Deterministic 1-pass mining seed `sigma = H(prev || job_id || miner_pk)` with NO free nonce `eta`. -/
+def onePassSeed {Prev JobId MinerPk Seed : Type}
+    (H : Prev → JobId → MinerPk → Seed) (prev : Prev) (jobId : JobId) (minerPk : MinerPk) : Seed :=
+  H prev jobId minerPk
+
+/-- Under a 1-pass seed `sigma = H(prev || job_id || miner_pk)`, fixing `(prev, job_id, miner_pk)`
+    uniquely determines the mining seed (zero free-nonce grinding). -/
+theorem one_pass_seed_deterministic {Prev JobId MinerPk Seed : Type}
+    (H : Prev → JobId → MinerPk → Seed) (prev : Prev) (jobId : JobId) (minerPk : MinerPk) :
+    ∀ s1 s2, s1 = onePassSeed H prev jobId minerPk → s2 = onePassSeed H prev jobId minerPk → s1 = s2 := by
+  intro s1 s2 h1 h2; rw [h1, h2]
+
+/-- Argmax helper over `k + 1` miners `0 .. k` for HRW rendezvous scoring `sc : Fin M → Nat`. -/
+def hrwBestUpTo {M : Nat} (sc : Fin M → Nat) : (k : Nat) → k < M → Fin M
+  | 0, hk => ⟨0, hk⟩
+  | k + 1, hk =>
+    let best := hrwBestUpTo sc k (Nat.lt_of_succ_lt hk)
+    let cur : Fin M := ⟨k + 1, hk⟩
+    if sc best < sc cur then cur else best
+
+/-- HRW rendezvous primary miner for job `j` among `M > 0` miners. -/
+def hrwPrimary {JobId : Type} {M : Nat} (hM : 0 < M)
+    (score : JobId → Fin M → Nat) (j : JobId) : Fin M :=
+  hrwBestUpTo (score j) (M - 1) (by omega)
+
+theorem hrwBestUpTo_ge {M : Nat} (sc : Fin M → Nat) :
+    ∀ (k : Nat) (hk : k < M) (m : Fin M), m.val ≤ k → sc m ≤ sc (hrwBestUpTo sc k hk)
+  | 0, hk, m, hm => by
+    have h0 : m = ⟨0, hk⟩ := Fin.ext (Nat.eq_zero_of_le_zero hm)
+    subst h0; exact Nat.le_refl _
+  | k + 1, hk, m, hm => by
+    simp only [hrwBestUpTo]
+    by_cases hcmp : sc (hrwBestUpTo sc k (Nat.lt_of_succ_lt hk)) < sc ⟨k + 1, hk⟩
+    · simp only [hcmp, ↓reduceIte]
+      by_cases hmk : m.val = k + 1
+      · have heq : m = ⟨k + 1, hk⟩ := Fin.ext hmk
+        rw [heq]; exact Nat.le_refl _
+      · have ih := hrwBestUpTo_ge sc k (Nat.lt_of_succ_lt hk) m (by omega)
+        omega
+    · simp only [hcmp, ↓reduceIte]
+      by_cases hmk : m.val = k + 1
+      · have heq : m = ⟨k + 1, hk⟩ := Fin.ext hmk
+        rw [heq]; omega
+      · exact hrwBestUpTo_ge sc k (Nat.lt_of_succ_lt hk) m (by omega)
+
+/-- `hrwPrimary` achieves the global maximum score across all `M` miners, and when scores are
+    tie-free (`Injective (score j)`), every other miner has strictly lower score. -/
+theorem hrwPrimary_unique_max {JobId : Type} {M : Nat} (hM : 0 < M)
+    (score : JobId → Fin M → Nat) (j : JobId) :
+    (∀ m : Fin M, score j m ≤ score j (hrwPrimary hM score j)) ∧
+    ((∀ m1 m2 : Fin M, score j m1 = score j m2 → m1 = m2) →
+      ∀ m : Fin M, m ≠ hrwPrimary hM score j → score j m < score j (hrwPrimary hM score j)) := by
+  have hmax : ∀ m : Fin M, score j m ≤ score j (hrwPrimary hM score j) := fun m =>
+    hrwBestUpTo_ge (score j) (M - 1) (by omega) m (by have := m.isLt; omega)
+  refine ⟨hmax, ?_⟩
+  intro hinj m hne
+  have hle := hmax m
+  have hne_sc : score j m ≠ score j (hrwPrimary hM score j) := fun heq => hne (hinj m _ heq)
+  omega
+
+/-- Primary-window job queue assigned to miner `m : Fin M` by HRW rendezvous. -/
+def hrwQueue {JobId : Type} {M : Nat} (hM : 0 < M)
+    (score : JobId → Fin M → Nat) (jobs : List JobId) (m : Fin M) : List JobId :=
+  jobs.filter (fun j => hrwPrimary hM score j == m)
+
+/-- **Disjointness of HRW primary queues**: no job belongs to two distinct miners' primary windows. -/
+theorem hrw_queues_disjoint {JobId : Type} {M : Nat} (hM : 0 < M)
+    (score : JobId → Fin M → Nat) (jobs : List JobId) (m1 m2 : Fin M) (hne : m1 ≠ m2) (j : JobId) :
+    ¬ (j ∈ hrwQueue hM score jobs m1 ∧ j ∈ hrwQueue hM score jobs m2) := by
+  intro ⟨h1, h2⟩
+  simp only [hrwQueue, List.mem_filter, beq_iff_eq] at h1 h2
+  exact hne (h1.2.symm.trans h2.2)
+
+/-- Sum of queue lengths over the first `k` miners (`0 .. k-1`). -/
+def queueLenSum {JobId : Type} {M : Nat} (hM : 0 < M)
+    (score : JobId → Fin M → Nat) (jobs : List JobId) : (k : Nat) → k ≤ M → Nat
+  | 0, _ => 0
+  | k + 1, hk =>
+    queueLenSum hM score jobs k (Nat.le_of_succ_le hk) +
+    (hrwQueue hM score jobs ⟨k, hk⟩).length
+
+private theorem queueLenSum_cons {JobId : Type} {M : Nat} (hM : 0 < M)
+    (score : JobId → Fin M → Nat) (j : JobId) (rest : List JobId) :
+    ∀ (k : Nat) (hk : k ≤ M),
+      queueLenSum hM score (j :: rest) k hk
+        = queueLenSum hM score rest k hk + if (hrwPrimary hM score j).val < k then 1 else 0
+  | 0, _ => by simp [queueLenSum]
+  | k + 1, hk => by
+    simp only [queueLenSum, hrwQueue, List.filter_cons]
+    rw [queueLenSum_cons hM score j rest k (Nat.le_of_succ_le hk)]
+    by_cases heq : hrwPrimary hM score j = ⟨k, hk⟩
+    · have hval : (hrwPrimary hM score j).val = k := congrArg Fin.val heq
+      have h1 : ¬ (hrwPrimary hM score j).val < k := by omega
+      have h2 : (hrwPrimary hM score j).val < k + 1 := by omega
+      have hbeq : (hrwPrimary hM score j == ⟨k, hk⟩) = true := by simp [heq]
+      rw [hbeq, ite_eq_right_iff.mpr (fun h => absurd h h1), ite_eq_left_iff.mpr (fun h => absurd h2 h)]
+      simp only [↓reduceIte, List.length_cons]
+      omega
+    · have hval : (hrwPrimary hM score j).val ≠ k := fun hv => heq (Fin.ext hv)
+      have hbeq : (hrwPrimary hM score j == ⟨k, hk⟩) = false := beq_false_of_ne heq
+      rw [hbeq]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      by_cases hlt : (hrwPrimary hM score j).val < k
+      · have hlt1 : (hrwPrimary hM score j).val < k + 1 := by omega
+        rw [ite_eq_left_iff.mpr (fun h => absurd hlt h), ite_eq_left_iff.mpr (fun h => absurd hlt1 h)]; omega
+      · have hlt1 : ¬ (hrwPrimary hM score j).val < k + 1 := by omega
+        rw [ite_eq_right_iff.mpr (fun h => absurd h hlt), ite_eq_right_iff.mpr (fun h => absurd h hlt1)]; omega
+
+private theorem queueLenSum_total {JobId : Type} {M : Nat} (hM : 0 < M)
+    (score : JobId → Fin M → Nat) (jobs : List JobId) :
+    queueLenSum hM score jobs M (Nat.le_refl M) = jobs.length := by
+  induction jobs with
+  | nil =>
+    suffices ∀ k (hk : k ≤ M), queueLenSum hM score ([] : List JobId) k hk = 0 from
+      this M (Nat.le_refl M)
+    intro k hk
+    induction k with
+    | zero => rfl
+    | succ k ih => simp [queueLenSum, hrwQueue, ih (Nat.le_of_succ_le hk)]
+  | cons j rest ih =>
+    rw [queueLenSum_cons, ih]
+    have hlt : (hrwPrimary hM score j).val < M := (hrwPrimary hM score j).isLt
+    simp [hlt]
+
+/-- **Zero-Duplicate HRW Parallel Work Distribution (`hrw_m_miners_disjoint_zero_duplicate_work`)**:
+    Under deterministic 1-pass HRW rendezvous assignment across `M > 0` miners:
+    1. Every pair of distinct miners `m1 ≠ m2` picking any jobs `pick m1 ∈ hrwQueue m1`,
+       `pick m2 ∈ hrwQueue m2` execute strictly disjoint jobs (`pick m1 ≠ pick m2`);
+    2. The sum of all `M` miners' primary-window queue lengths equals `jobs.length` identically,
+       giving **0 duplicate work** (`queueLenSum - jobs.length = 0`). -/
+theorem hrw_m_miners_disjoint_zero_duplicate_work {JobId : Type} {M : Nat} (hM : 0 < M)
+    (score : JobId → Fin M → Nat) (jobs : List JobId)
+    (pick : Fin M → JobId) (hpick : ∀ m, pick m ∈ hrwQueue hM score jobs m) :
+    (∀ m1 m2 : Fin M, m1 ≠ m2 → pick m1 ≠ pick m2) ∧
+    queueLenSum hM score jobs M (Nat.le_refl M) = jobs.length ∧
+    queueLenSum hM score jobs M (Nat.le_refl M) - jobs.length = 0 := by
+  have hdisj : ∀ m1 m2 : Fin M, m1 ≠ m2 → pick m1 ≠ pick m2 := by
+    intro m1 m2 hne heq
+    have h1 := hpick m1
+    have h2 := hpick m2
+    rw [heq] at h1
+    exact hrw_queues_disjoint hM score jobs m1 m2 hne (pick m2) ⟨h1, h2⟩
+  have hsum := queueLenSum_total hM score jobs
+  exact ⟨hdisj, hsum, by omega⟩
+
+/-- **Falsifier (`shared_best_job_without_hrw_duplicates_all_miners`)**:
+    Without HRW rendezvous partitioning, if `M ≥ 2` miners all pick the same highest-tip job
+    `j_best`, every distinct pair collides and total duplicate executions equal `M - 1 > 0`. -/
+theorem shared_best_job_without_hrw_duplicates_all_miners {JobId : Type} {M : Nat} (hM : 2 ≤ M)
+    (j_best : JobId) :
+    let pick : Fin M → JobId := fun _ => j_best
+    (∃ m1 m2 : Fin M, m1 ≠ m2 ∧ pick m1 = pick m2) ∧ 0 < M - 1 := by
+  refine ⟨⟨⟨0, by omega⟩, ⟨1, by omega⟩, ?_, rfl⟩, by omega⟩
+  intro h
+  have hv : (0 : Nat) = 1 := congrArg Fin.val h
+  exact Nat.zero_ne_one hv
+
+/-! ### Burned-Base-Fee & Idle-Discount Strict Economic Dominance -/
+
+section FeeDominance
+
+variable {K : Type} [Field K] [LE K] [LT K] [Std.IsLinearOrder K] [Std.LawfulOrderLT K] [OrderedRing K]
+
+/-- Net miner payoff for executing a real user job (block reward `E_blk` + user tip `f_tip`;
+    base fee `f_base` was paid by the user and burned). -/
+def minerNetUser (E_blk f_tip : K) : K := E_blk + f_tip
+
+/-- Net miner payoff for wash-mining a self-posted job: pays `f_base + f_tip`, recovers `f_tip`,
+    permanently burns `f_base`, netting `E_blk - f_base`. -/
+def minerNetSelfDeal (E_blk f_base : K) : K := E_blk - f_base
+
+/-- Net expected miner payoff for mining an idle canonical vector with discounted ticket weight `γ < 1`. -/
+def minerNetIdle (E_blk gamma : K) : K := gamma * E_blk
+
+/-- **Burned-Base-Fee Strict Economic Dominance (`burned_base_fee_strict_dominance`)**:
+    When `E_blk > 0`, every job burns base fee `f_base > 0` and pays tip `f_tip ≥ 0`, and idle
+    canonical vectors carry ticket weight `gamma < 1`:
+    1. Real user jobs strictly dominate wash-mining by exact margin `f_base + f_tip > 0`;
+    2. Real user jobs strictly dominate idle fallback by exact margin `(1 - gamma) * E_blk + f_tip > 0`;
+    3. Whenever `f_base > (1 - gamma) * E_blk`, even idle fallback strictly dominates wash-mining. -/
+theorem burned_base_fee_strict_dominance (E_blk f_base f_tip gamma : K)
+    (hE : 0 < E_blk) (hBase : 0 < f_base) (hTip : 0 ≤ f_tip) (hGamma : gamma < 1) :
+    minerNetUser E_blk f_tip - minerNetSelfDeal E_blk f_base = f_base + f_tip ∧
+    minerNetSelfDeal E_blk f_base < minerNetUser E_blk f_tip ∧
+    minerNetUser E_blk f_tip - minerNetIdle E_blk gamma = (1 - gamma) * E_blk + f_tip ∧
+    minerNetIdle E_blk gamma < minerNetUser E_blk f_tip ∧
+    ((1 - gamma) * E_blk < f_base → minerNetSelfDeal E_blk f_base < minerNetIdle E_blk gamma) := by
+  unfold minerNetUser minerNetSelfDeal minerNetIdle
+  have h1g : (0 : K) < 1 - gamma := by grind
+  have hidle_gap : (0 : K) < (1 - gamma) * E_blk := OrderedRing.mul_pos h1g hE
+  refine ⟨by grind, by grind, by grind, by grind, fun h => by grind⟩
+
+/-- **Falsifier (`zero_base_fee_permits_free_wash_mining`)**:
+    When `f_base = 0` and `f_tip = 0` (no burned base fee), wash-mining matches zero-tip user mining
+    and strictly beats idle fallback (`gamma < 1`), incentivizing self-dealing whenever the pool is empty. -/
+theorem zero_base_fee_permits_free_wash_mining (E_blk gamma : K)
+    (hE : 0 < E_blk) (hGamma : gamma < 1) :
+    minerNetSelfDeal E_blk (0 : K) = minerNetUser E_blk (0 : K) ∧
+    minerNetIdle E_blk gamma < minerNetSelfDeal E_blk (0 : K) := by
+  unfold minerNetSelfDeal minerNetUser minerNetIdle
+  have h1g : (0 : K) < 1 - gamma := by grind
+  have hpos : (0 : K) < (1 - gamma) * E_blk := OrderedRing.mul_pos h1g hE
+  exact ⟨by grind, by grind⟩
+
+end FeeDominance
+
+end ParallelWorkAndFees
+
 end Hfhss.DarkPouw.LpnPouw
 
 #print axioms Hfhss.DarkPouw.LpnPouw.m31_marginal_tile_uniform
