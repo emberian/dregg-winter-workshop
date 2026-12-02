@@ -12,6 +12,7 @@
   <a class="brand" href="#">DARK<span>-</span>PoUW</a>
   <nav>
     <a href="#verify">Verify</a>
+    <a href="#sidebyside">Plaintext vs. Dark</a>
     <a href="#markets">Two Tiers</a>
     <a href="#agentic">Agentic Stack</a>
     <a href="#deep">Internals</a>
@@ -104,6 +105,58 @@
     <p class="sub">First 4 encrypted MTP batch rows × 1024 columns (first <code>H<sub>1024</sub></code> rotation block of the <code>4 × 5120</code> ciphertext), plane <span id="noise-p">p</span>, one pixel per residue. The <code>d = 2560</code> 3-custodian key came from OS entropy and was discarded after verifying <code>0</code> mismatches across all <code>139,264</code> decrypted <code>gate|up</code> outputs.</p>
     <canvas id="noise" width="1024" height="4" aria-label="ciphertext residues rendered as pixels"></canvas>
     <div class="toks" id="toks"></div>
+  </div>
+</section>
+
+<section id="sidebyside" class="sidebyside">
+  <h2>Plaintext vs. Dark 3PC · Tamper 1 Custodian</h2>
+  <p class="sub">Ungated side-by-side comparison backed by archived <strong>Ternary Bonsai 2.5 27B</strong> greedy token traces, top-2 logit margins, and 3-process malicious MAC abort suites. Every wire value stays <code>16 B/elem</code> over <code>Z<sub>p61</sub> × Z<sub>m61</sub></code> while <code>Ext2(p61) × Ext2(m61)</code> MACs enforce <code>&lt; 2<sup>−121.97</sup></code> active soundness against single-limb zero-divisor deviations.</p>
+
+  <div class="sb-controls" role="group" aria-label="3PC custodian replay and tamper controls">
+    <button class="sb-btn honest on" id="sb-honest" type="button"><small>Honest 3PC · 0 mismatches</small>Replay honest Bonsai 27B trace</button>
+    <button class="sb-btn tamper" id="sb-zd" type="button"><small>Tamper 1 Custodian · (0, δₘ)</small>Zero-divisor + guessed 61b real key</button>
+    <button class="sb-btn tamper" id="sb-mul" type="button"><small>Tamper 1 Custodian · mul_open</small>Forge Beaver product opening share</button>
+    <button class="sb-btn tamper" id="sb-echo" type="button"><small>Tamper 1 Custodian · echo_mul_open</small>Rushing peer MAC digest echo</button>
+    <button class="sb-btn tamper" id="sb-rho" type="button"><small>Tamper 1 Custodian · input_rho</small>Maul RHOS client input mask</button>
+  </div>
+
+  <div class="sb-banner pass" id="sb-banner" aria-live="polite">Loading archived Bonsai-27B 3PC trace…</div>
+
+  <div class="sb-panes">
+    <article class="card sb-pane sb-plain">
+      <div class="sb-head">
+        <div>
+          <p class="tag">Left · Cleartext Reference (f64 / f32)</p>
+          <h3>Plaintext Server Inference</h3>
+        </div>
+        <span class="sb-pill warn" id="sb-plain-badge">Prompt exposed to server</span>
+      </div>
+      <div class="sb-box">
+        <div class="sb-lbl">Server sees prompt in plaintext</div>
+        <p class="sb-prompt" id="sb-plain-prompt"></p>
+      </div>
+      <div class="sb-box">
+        <div class="sb-lbl">Greedy output stream &amp; top-2 logit margins <span id="sb-plain-count"></span></div>
+        <div class="sb-stream" id="sb-plain-stream"></div>
+      </div>
+      <div class="sb-meta" id="sb-plain-meta"></div>
+    </article>
+
+    <article class="card sb-pane sb-dark">
+      <div class="sb-head">
+        <div>
+          <p class="tag">Right · Dark 3-Custodian 3PC (Ext2 MAC + RHOS + MAC2)</p>
+          <h3>Blind Multi-Custodian Inference</h3>
+        </div>
+        <span class="sb-pill ok" id="sb-dark-badge">0 bits prompt leaked</span>
+      </div>
+      <div class="sb-custodians" id="sb-custodians"></div>
+      <div class="sb-box">
+        <div class="sb-lbl">Client-reconstructed output (after MAC2 check) <span id="sb-dark-count"></span></div>
+        <div class="sb-stream" id="sb-dark-stream"></div>
+      </div>
+      <div class="sb-trace" id="sb-trace"></div>
+    </article>
   </div>
 </section>
 
