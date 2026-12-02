@@ -98,11 +98,11 @@ against a checker without the one check that matters, which must show the gap):
 
 ## Measured
 
-Pending (hbox, single thread, `target-cpu=native`): `bench_matpcg` in the weight layout at `X` of `T x 4096`,
+Pending (i9_12900, single thread, `target-cpu=native`): `bench_matpcg` in the weight layout at `X` of `T x 4096`,
 `W^T` of `4096 x 8192` (`T` = 48, 64, 128), the RSS product at the same shapes, and `pcg_weights_3proc` at
 `T` = 48, 64.
 
-First hbox run (independent triples, before the row-major sparse-dense fix and the partitioned scatter):
+First i9_12900 run (independent triples, before the row-major sparse-dense fix and the partitioned scatter):
 `n = 128`, `N = 256`, `(c, t) = (2, 64)`: 75 ms per triple per party against 2.7 ms for the clear `128 x 128`
 product on the same core (ratio 28); point-function evaluation 56 % of it (about 35 ns per leaf word with the
 unpartitioned scatter), the column-strided sparse-dense step 23 %, dense products 16 %, `Psi` 5 %. Seed

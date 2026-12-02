@@ -133,7 +133,7 @@ Code: `Party::batch_zero2`, `batch_open`, the batched MAC-half opening in `splin
 
 ### Measured cost
 
-`spline_v2_cost_on_block_tables` (1000 elements per call, three custodians; the exact itemization `gate_bytes` is asserted to add up to the measured bytes less a per-call constant of under 1 KB). Before: 3ebded8 (hbox-aux job `69608859729e70`); after: 13023e4 (job `69609018529bb6`). Five online rounds before and after (incl. flush).
+`spline_v2_cost_on_block_tables` (1000 elements per call, three custodians; the exact itemization `gate_bytes` is asserted to add up to the measured bytes less a per-call constant of under 1 KB). Before: 3ebded8 (i9_12900-aux job `69608859729e70`); after: 13023e4 (job `69609018529bb6`). Five online rounds before and after (incl. flush).
 
 | Table (sites) | Bytes per gate before | after | Ratio | After, itemized: keys / bits / opening / square MAC words / square openings |
 |---|---:|---:|---:|---|

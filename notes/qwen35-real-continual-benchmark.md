@@ -153,9 +153,9 @@ that differs from Train(A + C) is a row B had overwritten (`differ == explained`
 | Verifier (16 per-head forward-terminal + reverse-time adjoint scans + sumcheck with factor-table MLE check) | 7.974 ms (4.127) |
 | Proof size (claimed sum + 3 evals x 10 rounds + final `f`, `g`; 40 B each) | **1,320 B** |
 | Honest trajectory | accepted |
-| `#tooth`: custodian 1's share of `y_t` at the first probe step, coordinate 5, `+1` | rejected |
-| `#tooth`: custodian 2's share of one `S_T^T` entry `+1` (both CRT coordinates) | rejected |
-| `#tooth`: one sumcheck round evaluation `+1` | rejected |
+| `#falsifier`: custodian 1's share of `y_t` at the first probe step, coordinate 5, `+1` | rejected |
+| `#falsifier`: custodian 2's share of one `S_T^T` entry `+1` (both CRT coordinates) | rejected |
+| `#falsifier`: one sumcheck round evaluation `+1` | rejected |
 
 The verifier reads the opened trajectory (`k`, `v`, `q`, `p`, `u`, `y` for all 64 steps, and `S_0`, `S_T`) and recomputes
 the factor tables. It is therefore an `O(T d)`-per-head consistency check of the executed recurrence under random

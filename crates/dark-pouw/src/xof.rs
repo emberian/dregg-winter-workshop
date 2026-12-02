@@ -39,10 +39,9 @@ pub fn from_os_rng() -> Digest {
 pub struct BatchCounter(std::sync::atomic::AtomicU64);
 
 impl BatchCounter {
+    pub const fn new() -> Self { Self(std::sync::atomic::AtomicU64::new(0)) }
     pub fn next(&self) -> u64 {
-        let v = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        assert!(v < u64::MAX, "batch counter exhausted");
-        v
+        self.0.try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |v| v.checked_add(1)).expect("batch counter exhausted")
     }
     pub fn issued(&self) -> u64 {
         self.0.load(std::sync::atomic::Ordering::SeqCst)
@@ -312,7 +311,10 @@ impl Merkle {
     }
 }
 
-pub fn merkle_verify(root: &Digest, leaf: Digest, mut idx: usize, path: &[Digest]) -> bool {
+pub fn merkle_verify(root: &Digest, leaf: Digest, mut idx: usize, path: &[Digest], leaves: usize) -> bool {
+    if idx >= leaves || path.len() != (usize::BITS - (leaves - 1).leading_zeros()) as usize {
+        return false;
+    }
     let mut acc = leaf;
     for sib in path {
         acc = if idx & 1 == 0 { node_hash(&acc, sib) } else { node_hash(sib, &acc) };
@@ -324,6 +326,16 @@ pub fn merkle_verify(root: &Digest, leaf: Digest, mut idx: usize, path: &[Digest
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merkle_path_matches_tree_shape() {
+        let leaves = [[1; 32], [2; 32], [3; 32]];
+        let tree = Merkle::build(leaves.to_vec());
+        assert!(merkle_verify(&tree.root(), leaves[2], 2, &tree.path(2), 3));
+        assert!(!merkle_verify(&leaves[0], leaves[0], 0, &[], 3));
+        assert!(!merkle_verify(&leaves[0], leaves[0], 0, &[], 0));
+        assert!(!merkle_verify(&tree.root(), leaves[2], 3, &tree.path(3), 3));
+    }
 
     /// `next_u64` (whole-word fast path) reads the same stream as eight `next_byte` calls, across block
     /// boundaries and at every byte offset.

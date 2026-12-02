@@ -33,7 +33,7 @@ generation. Hy4-flash is priced with the same model at its real sizes, to see wh
 ## The cost model (`spikes/moe_dark_cost_model.py`)
 
 Per token, per MoE layer, per custodian. Measured constants come from the Bonsai layer-0 three-custodian run
-(`validation/results/bonsai27b_3proc_bb2_dealer_native.json`, 48 tokens, 8 threads): one SwiGLU element (spline,
+(`validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json`, 48 tokens, 8 threads): one SwiGLU element (spline,
 truncations, Beaver product) costs 17.6 us and 1,304 B sent by custodian 0; the local share-times-public-weight
 projection runs at 5.1 GMAC/s on CPU. The GPU rate, 1.75e12 MAC/s, is modelled from the measured `gemm_i8.comp`
 byte-product rate (1.4e13/s, `notes/gpu-fhe-rx6750xt.md`) at 8 byte products per Fp61-share x int8 MAC. Modelled,

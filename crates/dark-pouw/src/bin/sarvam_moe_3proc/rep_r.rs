@@ -163,7 +163,7 @@ pub fn coins_r<R: Arith>(c: &[u64]) -> Vec<E<R>> {
 }
 
 /// One product `Z = X Y` to check, with `X` (`m x k`) and `Y` the authenticated operands.
-pub struct ItemR<'a, R: Arith> {
+pub struct ItemR<'a, R: Ring> {
     pub x: &'a Aw<R>,
     pub y: &'a Aw<R>,
     pub layout: Layout,
@@ -174,7 +174,7 @@ pub struct ItemR<'a, R: Arith> {
 }
 
 /// [`super::rep::ProdCheck`] in ring `R`.
-pub struct ProdCheckR<'a, R: Arith> {
+pub struct ProdCheckR<'a, R: Ring> {
     coin: ([u8; 32], [[u8; 32]; 3]),
     pub items: Vec<ItemR<'a, R>>,
 }

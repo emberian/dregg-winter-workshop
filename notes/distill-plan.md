@@ -46,7 +46,7 @@ section 4 ran on an M2 Max laptop (MPS); everything else is arithmetic on stated
 
 ### 1.1 The fully dark 3-custodian layer (measured baseline)
 
-The reference is `validation/results/bonsai27b_3proc_bb2_dealer_native.json`: Bonsai 27B layer 0 (Gated-DeltaNet
+The reference is `validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json`: Bonsai 27B layer 0 (Gated-DeltaNet
 plus SwiGLU), 48 tokens, custodian 0 on an EPYC-Milan box.
 
 - The layer's stages sum to 44.7 s in 1,608 rounds.

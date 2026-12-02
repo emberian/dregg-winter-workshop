@@ -96,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn barrett_tooth_correction_steps_are_live_and_bounded() {
+    fn barrett_rejects_correction_steps_are_live_and_bounded() {
         // The raw remainder is always `< 3q`, and inputs needing one correction occur, so neither
         // conditional subtraction is dead code nor is a third one ever needed.
         let q = 175_107_974_924_611u64;

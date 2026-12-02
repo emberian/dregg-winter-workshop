@@ -31,12 +31,12 @@ use super::mpc;
 /// The ring interface `gates.rs` uses (`super::planes::{ri, scale, MoeRing}`): the verified spline without output
 /// truncation, over this binary's rings.
 mod planes {
-    use super::mpc::ring::{Arith, Aw, Fp61, Ring, Zm};
+    use super::mpc::ring::{Arith, Aw, Fp61, AuthRing, ZmExt2};
     use super::mpc::{Party, SplineSpec};
 
-    pub trait MoeRing: Ring {
+    pub trait MoeRing: AuthRing {
         /// Verified spline of `x` (`spec.in_frac` fraction bits) to the table's `Q_out` output: `spline_v` at `Fp61`,
-        /// `spline_v2` at `Zm`.
+        /// `spline_v2` at `ZmExt2`.
         fn spline(p: &mut Party, spec: &SplineSpec, x: &Aw<Self>) -> Aw<Self>;
     }
 
@@ -46,9 +46,9 @@ mod planes {
         }
     }
 
-    impl MoeRing for Zm {
+    impl MoeRing for ZmExt2 {
         fn spline(p: &mut Party, spec: &SplineSpec, x: &Aw<Self>) -> Aw<Self> {
-            (&p.spline_v2(spec, &x.to_au2())).into()
+            (&p.spline_v2_ext2(spec, &x.to_au2_ext())).into()
         }
     }
 
@@ -56,8 +56,8 @@ mod planes {
         R::from_i128(c)
     }
 
-    pub fn scale<R: Arith>(x: &Aw<R>, c: R::E) -> Aw<R> {
-        Aw { v: x.v.iter().map(|&a| R::mul(a, c)).collect(), m: x.m.iter().map(|&a| R::mul(a, c)).collect() }
+    pub fn scale<R: AuthRing>(x: &Aw<R>, c: R::E) -> Aw<R> {
+        x.scale(c)
     }
 }
 
@@ -102,7 +102,7 @@ pub fn argmax_index<R: MoeRing>(p: &mut Party, tabs: &CmpTables, logits: &Aw<R>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mpc::ring::Zm;
+    use mpc::ring::ZmExt2;
     use super::super::net::*;
     use dark_nonlin::rns_trunc::{crt_centered, p61_inv_mod_m61};
     use dark_nonlin::turboshake::turboshake128;
@@ -114,7 +114,7 @@ mod tests {
         h
     }
 
-    /// `argmax_index` at `Zm` on logits input by custodian 0 (`auth3`), the index opened to 0 and 1.
+    /// `argmax_index` at `ZmExt2` on logits input by custodian 0 (`auth3`), the index opened to 0 and 1.
     /// `tamper`: (class, custodian); `weak`: the MAC check off. Returns the opened index or `None` on an abort.
     fn run(tag: &str, logits: Vec<i128>, tamper: Option<(&'static str, usize)>, weak: bool) -> Option<i128> {
         let dir = std::env::temp_dir().join(format!("argmax-{}-{tag}", std::process::id()));
@@ -136,13 +136,13 @@ mod tests {
                         }
                     }
                     catch_unwind(AssertUnwindSafe(|| {
-                        let mine: Vec<(u64, u64)> = logits.iter().map(|&v| if p.id == 0 { Zm::from_i128(v) } else { Zm::zero() }).collect();
-                        let x: Aw<Zm> = p.auth3_r::<Zm>(&mine);
+                        let mine: Vec<(u64, u64)> = logits.iter().map(|&v| if p.id == 0 { ZmExt2::from_i128(v) } else { ZmExt2::zero() }).collect();
+                        let x: Aw<ZmExt2> = p.auth3_r::<ZmExt2>(&mine);
                         let tabs = CmpTables::new();
                         let ix = argmax_index(&mut p, &tabs, &x);
-                        let (z, mz) = p.open_any_r::<Zm>(2, &ix, "argmax_open");
+                        let (z, mz) = p.open_any_r::<ZmExt2>(2, &ix, "argmax_open");
                         if p.id != 2 {
-                            p.record_r::<Zm>(2, &z, &mz);
+                            p.record_r::<ZmExt2>(2, &z, &mz);
                         }
                         p.flush();
                         z.first().map(|&(a, b)| crt_centered(a, b, p61_inv_mod_m61()))

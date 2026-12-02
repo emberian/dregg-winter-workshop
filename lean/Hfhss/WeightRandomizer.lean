@@ -19,8 +19,8 @@ take that away from every miner.
    enumeration proved complete and duplicate-free (`allM2_complete`, `allM2_nodup`) and the unit predicate by search
    (`unitB_iff`). `randomized_permutation_block_is_gatherable_no_more_often_than_random` evaluates one predicate:
    `swap · S` is a permutation matrix for `2` of the `48` units, as is `S`.
-5. Teeth: `tooth_unrandomized_permutation_is_gatherable` (without the randomizer the mined block is the permutation
-   itself, gatherable with probability `1`) and `tooth_zero_block_not_rescued` (`0 S = 0`, so the verifier's rank check
+5. Teeth: `rejects_unrandomized_permutation_is_gatherable` (without the randomizer the mined block is the permutation
+   itself, gatherable with probability `1`) and `rejects_zero_block_not_rescued` (`0 S = 0`, so the verifier's rank check
    on the opened block stays).
 
 The Rust side multiplies each column tile `W_{l,j}` on the right by `S_{t,j}`, i.e. `W_{l,j} S_{t,j}`, the product these
@@ -218,15 +218,15 @@ theorem randomized_permutation_block_is_gatherable_no_more_often_than_random :
     (allM2.filter unitB).length = 48 := by
   decide +kernel
 
-/-- **#tooth**: without the randomizer the mined block is `W` itself, a permutation, so a miner gathers instead of
+/-- **#falsifier**: without the randomizer the mined block is `W` itself, a permutation, so a miner gathers instead of
     multiplying, every time. -/
-theorem tooth_unrandomized_permutation_is_gatherable : isPerm swapW = true := by decide
+theorem rejects_unrandomized_permutation_is_gatherable : isPerm swapW = true := by decide
 
-/-- **#tooth**: a zero block stays zero under the randomizer, so the verifier's rank check on the opened block is still
+/-- **#falsifier**: a zero block stays zero under the randomizer, so the verifier's rank check on the opened block is still
     needed. -/
 def zeroMat [Semiring R] (r : Nat) : Mat R r r := fun _ _ => 0
 
-theorem tooth_zero_block_not_rescued [Semiring R] {r : Nat} (S : Mat R r r) :
+theorem rejects_zero_block_not_rescued [Semiring R] {r : Nat} (S : Mat R r r) :
     zeroMat (R := R) r * S = zeroMat r := by
   apply mat_ext; intro i j
   show ringSum r (fun t => (0 : R) * S t j) = 0
@@ -358,10 +358,10 @@ theorem perm_total_offdiag_nnz_le_128 (π : Fin 128 → Fin 128) :
   calc ((List.finRange 128).map _).sum ≤ (List.finRange 128).length := hle _ _ (fun i _ => hpair_row i)
     _ = 128 := hlen
 
-/-- **#tooth (low-rank shift `D + u v^T`)**: on any off-diagonal sub-block (`row` and `col` disjoint,
+/-- **#falsifier (low-rank shift `D + u v^T`)**: on any off-diagonal sub-block (`row` and `col` disjoint,
     `a ≠ b`), a diagonal matrix contributes `0`, so `D + u v^T` equals the rank-`≤ 1` outer product
     `u_row * v_col` (rejected by the off-diagonal rank `≥ 24` check). -/
-theorem tooth_diag_plus_rank1_offdiag [Semiring R] (d u v : Fin 128 → R) (a b : Fin 4) (hab : a ≠ b)
+theorem rejects_diag_plus_rank1_offdiag [Semiring R] (d u v : Fin 128 → R) (a b : Fin 4) (hab : a ≠ b)
     (r c : Fin 32) :
     let row : Fin 128 := ⟨32 * a.val + r.val, by omega⟩
     let col : Fin 128 := ⟨32 * b.val + c.val, by omega⟩
@@ -375,10 +375,10 @@ theorem tooth_diag_plus_rank1_offdiag [Semiring R] (d u v : Fin 128 → R) (a b 
   simp only [hne, ite_false]
   rw [Semiring.add_comm, Semiring.add_zero]
 
-/-- **#tooth (Kronecker / Walsh-Hadamard `A_4 ⊗ B_32`)**: the `16 × 16` Kronecker unfolding of any
+/-- **#falsifier (Kronecker / Walsh-Hadamard `A_4 ⊗ B_32`)**: the `16 × 16` Kronecker unfolding of any
     block `W[32 a + c, 32 b + d] = A[a, b] * B[c, d]` factors identically as the rank-`≤ 1` outer
     product `vec(A) * vec(B)^T` (rejected by the Kronecker unfolding rank `≥ 12` check). -/
-theorem tooth_kronecker_unfolding_rank_one [Semiring R] (A : Fin 4 → Fin 4 → R) (B : Fin 32 → Fin 32 → R)
+theorem rejects_kronecker_unfolding_rank_one [Semiring R] (A : Fin 4 → Fin 4 → R) (B : Fin 32 → Fin 32 → R)
     (a b c d : Fin 4) :
     let W := fun (i j : Fin 128) => A ⟨i.val / 32, by omega⟩ ⟨j.val / 32, by omega⟩ * B ⟨i.val % 32, by omega⟩ ⟨j.val % 32, by omega⟩
     W ⟨32 * a.val + c.val, by omega⟩ ⟨32 * b.val + d.val, by omega⟩ =
@@ -395,5 +395,5 @@ end Hfhss.DarkPouw.WeightRandomizer
 
 #print axioms Hfhss.DarkPouw.WeightRandomizer.pigeonhole_12_offdiag_perm
 #print axioms Hfhss.DarkPouw.WeightRandomizer.perm_total_offdiag_nnz_le_128
-#print axioms Hfhss.DarkPouw.WeightRandomizer.tooth_diag_plus_rank1_offdiag
-#print axioms Hfhss.DarkPouw.WeightRandomizer.tooth_kronecker_unfolding_rank_one
+#print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_diag_plus_rank1_offdiag
+#print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_kronecker_unfolding_rank_one

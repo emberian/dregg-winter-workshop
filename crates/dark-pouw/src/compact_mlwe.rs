@@ -449,7 +449,7 @@ mod tests {
     /// all three key shares, forms the phase `b - A S = Delta m + e` and reads every message, however fresh the
     /// per-encryption `seed_a` and `seed_e_p` are. Under an `OsEntropy` key the same attacker reads noise.
     #[test]
-    fn tooth_public_key_seed_decrypts_os_entropy_key_does_not() {
+    fn rejects_public_key_seed_decrypts_os_entropy_key_does_not() {
         let (t_tok, k) = (3usize, 16usize);
         let label: &[u8] = b"qwen35-cmlwe-k1024";
         let x: Vec<i64> = (0..t_tok * k).map(|i| ((i * 37) % 201) as i64 - 100).collect();

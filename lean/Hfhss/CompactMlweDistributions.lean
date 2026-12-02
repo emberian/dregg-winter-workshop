@@ -22,7 +22,7 @@ their uniform inputs (`8` noise inputs, `6` key inputs per custodian, all `8^3` 
 The step from OS entropy through `TurboSHAKE256` to uniform residues is not mechanized, and `noise` / `secret` are
 transcriptions of the Rust rules, not extracted from them: a change to `sample_noise` is caught by the Rust side
 (`compact_mlwe.rs` round-trip and worst-case tests), not by this file. Tooth:
-`tooth_next_mod2_noise_variance` (a sampler that tests `next_mod(2) == 0` instead has variance `1/2`, so the
+`rejects_next_mod2_noise_variance` (a sampler that tests `next_mod(2) == 0` instead has variance `1/2`, so the
 counts here do distinguish the deployed sampler).
 -/
 
@@ -78,9 +78,9 @@ theorem one_corrupt_secret_variance :
     (sumOf secretValues 2).length = 36 ∧ (sumOf secretValues 2).sum = 0 ∧ sumSq (sumOf secretValues 2) = 24 := by
   decide +kernel
 
-/-- **#tooth**: testing `next_mod(2) == 0` instead of `next_mod(4) == 0` gives `±1` w.p. `1/4` each, variance
+/-- **#falsifier**: testing `next_mod(2) == 0` instead of `next_mod(4) == 0` gives `±1` w.p. `1/4` each, variance
     `2/4 = 1/2` per custodian, which the per-custodian count `2 / 8` above rules out. -/
-theorem tooth_next_mod2_noise_variance :
+theorem rejects_next_mod2_noise_variance :
     let bad : List Int := ((List.finRange 2).flatMap fun a => (List.finRange 2).map fun b =>
       if a.val = 0 then 2 * (b.val : Int) - 1 else 0)
     sumSq bad * 8 ≠ sumSq noiseValues * bad.length ∧ sumSq bad * 2 = (bad.length : Int) ∧

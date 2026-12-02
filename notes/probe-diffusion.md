@@ -64,7 +64,7 @@ step reuse and its strongest alternative.
 `spikes/flow_dark_cost_model.py` counts one forward of FLUX.2 [klein] 4B and prices it with our own measurements:
 a SwiGLU element at the `silu_mlp` stage of the 3-custodian layer (17.57 us online, 1304 B for custodian 0), a softmax
 score at the marginal cost of the measured max-free attention decode step between `T = 4096` and `8192`
-(`validation/results/dark_attention_3proc_bb2.json`: 7.1 KB for custodian 0, 18.4 KB for the heaviest custodian,
+(`validation/results/dark_attention_3proc_epyc_milan.json`: 7.1 KB for custodian 0, 18.4 KB for the heaviest custodian,
 1.09 ms online at 2 threads on a loaded box). A score pays the same protocol steps in a prefill as in a decode step.
 
 | side | T (img + 512 txt) | gates / token / block | gates / image token / block | exponent share of custodian-0 bytes | custodian-0 bytes / token / forward | LPN wire / token / forward |

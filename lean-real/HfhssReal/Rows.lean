@@ -181,20 +181,20 @@ theorem bonsai4Plane.primalAttained.real : Lattice.primalSucceeds realLog bonsai
 theorem tmhssN2304.primalAttackBelow128.real : PrimalAttackBelowReal tmhssN2304.params validationClassical 128 :=
   PrimalAttackBelow.real tmhssN2304.primalAttackBelow128
 
-theorem planes5.tooth_d1536.real : PrimalAttackBelowReal ⟨1536, 771400770593, 2, 3, 1, 2⟩ spikeClassical 128 :=
-  PrimalAttackBelow.real planes5.tooth_d1536
+theorem planes5.rejects_d1536.real : PrimalAttackBelowReal ⟨1536, 771400770593, 2, 3, 1, 2⟩ spikeClassical 128 :=
+  PrimalAttackBelow.real planes5.rejects_d1536
 
-theorem planes6.tooth_d2048.real : PrimalAttackBelowReal ⟨2048, 175107974924611, 2, 3, 1, 2⟩ spikeClassical 128 :=
-  PrimalAttackBelow.real planes6.tooth_d2048
+theorem planes6.rejects_d2048.real : PrimalAttackBelowReal ⟨2048, 175107974924611, 2, 3, 1, 2⟩ spikeClassical 128 :=
+  PrimalAttackBelow.real planes6.rejects_d2048
 
-theorem planes7.tooth_d2560.real : PrimalAttackBelowReal ⟨2560, 39049078408188253, 2, 3, 1, 2⟩ spikeClassical 128 :=
-  PrimalAttackBelow.real planes7.tooth_d2560
+theorem planes7.rejects_d2560.real : PrimalAttackBelowReal ⟨2560, 39049078408188253, 2, 3, 1, 2⟩ spikeClassical 128 :=
+  PrimalAttackBelow.real planes7.rejects_d2560
 
-theorem planes8.tooth_d2560.real : PrimalAttackBelowReal ⟨2560, 8239355544127721383, 2, 3, 1, 2⟩ spikeClassical 128 :=
-  PrimalAttackBelow.real planes8.tooth_d2560
+theorem planes8.rejects_d2560.real : PrimalAttackBelowReal ⟨2560, 8239355544127721383, 2, 3, 1, 2⟩ spikeClassical 128 :=
+  PrimalAttackBelow.real planes8.rejects_d2560
 
-theorem planes9.tooth_d3072.real : PrimalAttackBelowReal ⟨3072, 1639631753281416555217, 2, 3, 1, 2⟩ spikeClassical 128 :=
-  PrimalAttackBelow.real planes9.tooth_d3072
+theorem planes9.rejects_d3072.real : PrimalAttackBelowReal ⟨3072, 1639631753281416555217, 2, 3, 1, 2⟩ spikeClassical 128 :=
+  PrimalAttackBelow.real planes9.rejects_d3072
 
 theorem tier1Joint.classical.real : RowBoundAutReal tier1Joint.params validationClassical 2304 tier1Joint.weights 473 (689, 5) (136, 1) := RowBoundAut.real tier1Joint.classical
 

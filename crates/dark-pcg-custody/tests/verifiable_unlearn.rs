@@ -431,17 +431,17 @@ fn faulty_revocation(f: Fault) {
 }
 
 #[test]
-fn tooth_lazy_revocation_is_caught() {
+fn rejects_lazy_revocation_is_caught() {
     faulty_revocation(Fault::LazyRevocation);
 }
 
 #[test]
-fn tooth_stale_share_replay_is_caught() {
+fn rejects_stale_share_replay_is_caught() {
     faulty_revocation(Fault::StaleReplay);
 }
 
 #[test]
-fn tooth_rushing_forgery_is_caught() {
+fn rejects_rushing_forgery_is_caught() {
     let ep = episodes();
     let mut m = mesh_with_faults([Fault::Honest, Fault::RushingForgery, Fault::Honest]);
     ingest_all(&mut m.owner, 31, &ep, &[1, 2, 3]);
@@ -450,7 +450,7 @@ fn tooth_rushing_forgery_is_caught() {
 }
 
 #[test]
-fn tooth_tampered_query_score_is_caught() {
+fn rejects_tampered_query_score_is_caught() {
     let ep = episodes();
     let cands: Vec<Vec<i64>> = (1..=3).map(|e| ep.t[&e].clone()).collect();
     let mut m = mesh_with_faults([Fault::Honest, Fault::Honest, Fault::TamperQueryScore]);
@@ -460,7 +460,7 @@ fn tooth_tampered_query_score_is_caught() {
 }
 
 #[test]
-fn tooth_removed_audit_and_fault_wire_opcodes_are_rejected() {
+fn rejects_removed_audit_and_fault_wire_opcodes_are_rejected() {
     for bad_op in [7u8, 8u8] {
         let mut m = mesh();
         m.owner.setup(33).unwrap();

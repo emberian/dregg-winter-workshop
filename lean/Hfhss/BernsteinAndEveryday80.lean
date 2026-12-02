@@ -520,7 +520,7 @@ theorem overflows_single_prime_p61_at_q6_k17408_l127 :
   have hAW : ∀ i j, (Bc * W) i j = 0 := fun _ _ => rfl
   refine ⟨by decide, by decide, by decide, ?_, ?_⟩
   · rw [hAW]; decide
-  · exact tooth_one_prime_leg_accepts_every_probe Bc W (fun i j => Yc i j + (Q6 : Int) * Zw i j)
+  · exact rejects_one_prime_leg_accepts_every_probe Bc W (fun i j => Yc i j + (Q6 : Int) * Zw i j)
       (fun i j => by
         rw [hAW, Int.sub_zero]
         have heq : Yc i j + (Q6 : Int) * Zw i j = (p61 : Int) := by decide

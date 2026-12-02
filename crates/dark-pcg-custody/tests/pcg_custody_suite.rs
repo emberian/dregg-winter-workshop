@@ -249,7 +249,7 @@ fn custody_mesh_revocation_is_counterfactual_and_teeth_hold() {
     assert!(proof.verify());
     assert!(proof.wire_bytes() < 2048);
 
-    // #tooth: all-zero proof and every single-byte flip must be rejected.
+    // #falsifier: all-zero proof and every single-byte flip must be rejected.
     assert!(!RevocationProof::from_bytes(&[0u8; REVOCATION_PROOF_BYTES]).unwrap().verify());
     let raw = proof.to_bytes();
     assert_eq!(RevocationProof::from_bytes(&raw).as_ref(), Some(&proof));
@@ -277,7 +277,7 @@ fn custody_mesh_revocation_is_counterfactual_and_teeth_hold() {
 }
 
 #[test]
-fn tooth_revocable_custody_rejects_lazy_unrevoked_shares() {
+fn rejects_revocable_custody_rejects_lazy_unrevoked_shares() {
     let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest, CustodianFault::LazyRevocation, CustodianFault::Honest]);
     let d = 64;
     let ts: Vec<Vec<i64>> = (0..4).map(|j| (0..d).map(|k| ((j * 17 + k * 5) % 255) as i64 - 127).collect()).collect();
@@ -295,7 +295,7 @@ fn tooth_revocable_custody_rejects_lazy_unrevoked_shares() {
 }
 
 #[test]
-fn tooth_revocable_custody_rejects_rushing_forgery() {
+fn rejects_revocable_custody_rejects_rushing_forgery() {
     let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest, CustodianFault::RushingForgery, CustodianFault::Honest]);
     let d = 32;
     let ts: Vec<Vec<i64>> = (0..3).map(|j| (0..d).map(|k| ((j * 13 + k * 3) % 255) as i64 - 127).collect()).collect();
@@ -313,7 +313,7 @@ fn tooth_revocable_custody_rejects_rushing_forgery() {
 }
 
 #[test]
-fn tooth_revocable_custody_rejects_tampered_query_score() {
+fn rejects_revocable_custody_rejects_tampered_query_score() {
     let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest, CustodianFault::Honest, CustodianFault::TamperQueryScore]);
     let d = 32;
     let t0: Vec<i64> = (0..d).map(|k| (k as i64 * 5) % 127).collect();
@@ -328,7 +328,7 @@ fn tooth_revocable_custody_rejects_tampered_query_score() {
 }
 
 #[test]
-fn tooth_revocable_custody_rejects_removed_audit_opcode() {
+fn rejects_revocable_custody_rejects_removed_audit_opcode() {
     let (mut owner, handles, dir) = spawn_rc_mesh([CustodianFault::Honest; 3]);
     owner.setup(0, 16).unwrap();
     // Opcode 7 (former cmd::AUDIT) must be rejected by production serve().

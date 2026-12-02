@@ -147,4 +147,4 @@ Both columns come from the same run: the compact path is `8.11x` faster end to e
 
 ## 6. Tests
 
-`26` release-mode tests exist (`14` in `crates/dark-nonlin/tests/dark_nonlin_suite.rs`, `12` in `crates/dark-pouw/tests/dark_pouw_suite.rs`), including `#tooth` tests that plant the attacks behind the section 2 fixes. Run logs are not archived.
+`26` release-mode tests exist (`14` in `crates/dark-nonlin/tests/dark_nonlin_suite.rs`, `12` in `crates/dark-pouw/tests/dark_pouw_suite.rs`), including `#falsifier` tests that plant the attacks behind the section 2 fixes. Run logs are not archived.

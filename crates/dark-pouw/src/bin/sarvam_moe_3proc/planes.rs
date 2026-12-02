@@ -105,7 +105,7 @@ pub fn rsqrt_eval<R: MoeRing>(rs: &Rsqrt, p: &mut Party, v: &Aw<R>) -> Aw<R> {
             v: ws.chunks_exact(2).map(|w| (w[0], w[1])).collect(),
             m: ms.chunks_exact(2).map(|w| (w[0], w[1])).collect(),
         };
-        let yz = rs.eval_zm(p, &vz);
+        let yz = rs.eval_legacy_zm(p, &vz);
         let mut ev = Vec::with_capacity(16 * yz.len());
         let mut em = Vec::with_capacity(16 * yz.len());
         ev.extend_from_slice(&Zm::enc(&yz.v));
@@ -142,6 +142,6 @@ pub fn to_plane<F: Plane>(acc: i128) -> u64 {
 }
 
 /// Every element times the public `c`.
-pub fn scale<R: Arith>(x: &Aw<R>, c: R::E) -> Aw<R> {
+pub fn scale<R: Ring>(x: &Aw<R>, c: R::E) -> Aw<R> {
     Aw { v: x.v.iter().map(|&a| R::mul(a, c)).collect(), m: x.m.iter().map(|&a| R::mul(a, c)).collect() }
 }

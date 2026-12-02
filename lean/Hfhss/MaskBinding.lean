@@ -13,7 +13,7 @@ them to `S`, and computes `W` from them. The evaluators check `∑_i ω^i u_i = 
 2. `mask_binding_sound` (`_alpha`): for `u = e_α`, `∑_i ω^i u_i = ω^{-r_top}` iff `α = (K - r_top) % K`;
    `vector_mask_binding_sound`: payload component `β e_α` matches `w ω^{-r_top}` iff `β = w`.
 3. `bits_tie_top_eq`, `bits_tie_low_eq`: bits in `{0, 1}` with `∑_{i < R+2} 2^i b_i = S` have top bits
-   `(S mod 2^R) / 2^F` and low bits `S mod 2^F`. `tooth_nonbit_breaks_uniqueness`: not without the square check.
+   `(S mod 2^R) / 2^F` and low bits `S mod 2^F`. `rejects_nonbit_breaks_uniqueness`: not without the square check.
 4. `wProd_eq`: the product `∏_t (1 + b_{F+t} (ν^{2^t} - 1))`, `ν = ω^{K-1}`, is `ω^{-r_top}` for bits.
 5. `vector_support_sound`, `lambda_keeps_entry`: the vector one-hot check's `μ` term. With component 0 equal to
    `e_α`, a payload part `w` with an entry off `α` gives residual `0` for at most `K |F|` of the pairs `(χ, μ)`,
@@ -633,9 +633,9 @@ theorem mask_bound_payload (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n 
       rw [length_polyAdd]; unfold polyScale; rw [List.length_map]; omega
     exact vector_support_sound fp61Field _ α hαlt _ hlen i hiα hq ν
 
-/-- **#tooth (square check)**: without `b_i ∈ {0, 1}` the decomposition is not unique. With `F = 1`, `k = 1`,
+/-- **#falsifier (square check)**: without `b_i ∈ {0, 1}` the decomposition is not unique. With `F = 1`, `k = 1`,
     `(b_0, b_1) = (2, 0)` and `(0, 1)` both sum to `2` (wrap bits `0`), but their top bits are `0` and `1`. -/
-theorem tooth_nonbit_breaks_uniqueness :
+theorem rejects_nonbit_breaks_uniqueness :
     natSum (fun i => if i = 0 then 2 else 0) 4 = natSum (fun i => if i = 1 then 1 else 0) 4 ∧
     natSum (fun t => (fun i => if i = 0 then 2 else 0) (1 + t)) 1 ≠ natSum (fun t => (fun i => if i = 1 then 1 else 0) (1 + t)) 1 := by
   decide
@@ -647,18 +647,18 @@ theorem omegaK_two : omegaK 2 = ⟨2250837852622143842, by decide⟩ := by
   rw [fp61_pow_val omega4096 _ (by decide)]
   decide
 
-/-- **#tooth (shifted `α`)**: `K = 4`, `r_top = 3`, honest index `1`. The key dealer's `e_2` is a unit vector:
+/-- **#falsifier (shifted `α`)**: `K = 4`, `r_top = 3`, honest index `1`. The key dealer's `e_2` is a unit vector:
     its one-hot residual is zero at every challenge pair, so the one-hot check accepts it; its binding residual is
     non-zero. The honest `e_1` has binding residual zero. -/
-theorem tooth_shifted_alpha_passes_one_hot_fails_binding :
+theorem rejects_shifted_alpha_passes_one_hot_fails_binding :
     (∀ χ ν : Fp61, scalarResidual fp61Field (oneHot fp61Field 4 2 fp61Field.one) χ ν = fp61Field.zero) ∧
     bindResidual fp61Field (oneHot fp61Field 4 2 fp61Field.one) (omegaK 2) 4 3 fp61Field.one ≠ fp61Field.zero ∧
     bindResidual fp61Field (oneHot fp61Field 4 1 fp61Field.one) (omegaK 2) 4 3 fp61Field.one = fp61Field.zero := by
   refine ⟨fun χ ν => scalar_one_hot_complete fp61Field 4 2 (by decide) χ ν, ?_, ?_⟩ <;> rw [omegaK_two] <;> decide
 
-/-- **#tooth (payload)**: right index (`1` for `r_top = 3`), payload `5 e_1` where `r_low^m = 6` was dealt:
+/-- **#falsifier (payload)**: right index (`1` for `r_top = 3`), payload `5 e_1` where `r_low^m = 6` was dealt:
     rejected; `6 e_1` accepted. -/
-theorem tooth_vector_payload_wrong_power :
+theorem rejects_vector_payload_wrong_power :
     bindResidual fp61Field (oneHot fp61Field 4 1 ⟨5, by decide⟩) (omegaK 2) 4 3 ⟨6, by decide⟩ ≠ fp61Field.zero ∧
     bindResidual fp61Field (oneHot fp61Field 4 1 ⟨6, by decide⟩) (omegaK 2) 4 3 ⟨6, by decide⟩ = fp61Field.zero := by
   refine ⟨?_, ?_⟩ <;> rw [omegaK_two] <;> decide
@@ -711,13 +711,13 @@ end MaskBinding
 #guard_msgs (whitespace := lax) in
 #print axioms Hfhss.MaskBinding.mask_binding_sound_fp61
 
-/-- info: 'Hfhss.MaskBinding.tooth_shifted_alpha_passes_one_hot_fails_binding' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.MaskBinding.rejects_shifted_alpha_passes_one_hot_fails_binding' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.tooth_shifted_alpha_passes_one_hot_fails_binding
+#print axioms Hfhss.MaskBinding.rejects_shifted_alpha_passes_one_hot_fails_binding
 
-/-- info: 'Hfhss.MaskBinding.tooth_vector_payload_wrong_power' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.MaskBinding.rejects_vector_payload_wrong_power' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.tooth_vector_payload_wrong_power
+#print axioms Hfhss.MaskBinding.rejects_vector_payload_wrong_power
 
 
 /-- info: 'Hfhss.MaskBinding.bits_tie_top_eq' depends on axioms: [propext, Quot.sound] -/
@@ -736,9 +736,9 @@ end MaskBinding
 #guard_msgs (whitespace := lax) in
 #print axioms Hfhss.MaskBinding.mask_bound_key
 
-/-- info: 'Hfhss.MaskBinding.tooth_nonbit_breaks_uniqueness' does not depend on any axioms -/
+/-- info: 'Hfhss.MaskBinding.rejects_nonbit_breaks_uniqueness' does not depend on any axioms -/
 #guard_msgs (whitespace := lax) in
-#print axioms Hfhss.MaskBinding.tooth_nonbit_breaks_uniqueness
+#print axioms Hfhss.MaskBinding.rejects_nonbit_breaks_uniqueness
 
 /-- info: 'Hfhss.MaskBinding.mask_bound_payload_of_support' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in

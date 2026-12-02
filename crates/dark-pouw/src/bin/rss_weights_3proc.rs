@@ -14,6 +14,7 @@
 
 #![allow(dead_code, unused_imports)]
 
+use dark_pouw as protocol_api;
 #[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
 mod mpc;
 #[path = "bonsai27b_full_layer0_3proc/net.rs"]

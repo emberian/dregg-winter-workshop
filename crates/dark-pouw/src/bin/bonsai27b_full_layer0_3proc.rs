@@ -55,6 +55,7 @@ mod model;
 mod model_full;
 #[path = "bonsai27b_full_layer0_3proc/modeb.rs"]
 mod modeb;
+use dark_pouw as protocol_api;
 #[path = "bonsai27b_full_layer0_3proc/mpc.rs"]
 #[allow(dead_code)]
 mod mpc;
@@ -270,9 +271,9 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
         Block::Fp61Generic => run_generic::<mpc::ring::Fp61>(&mut p, &plan, &anc, t, trace, t_on, None)?,
         Block::TwoPlane => {
-            let mut hook = |pp: &mut Party, gr: &mpc::ring::Aw<mpc::ring::Zm>, tt: usize| mb.as_mut().unwrap().run_zm(pp, gr, tt);
-            let h: layer_rns::OutProjHookR<'_, mpc::ring::Zm> = if mode_b { Some(&mut hook) } else { None };
-            run_generic::<mpc::ring::Zm>(&mut p, &plan, &anc, t, trace, t_on, h)?
+            let mut hook = |pp: &mut Party, gr: &mpc::ring::Aw<mpc::ring::ZmExt2>, tt: usize| mb.as_mut().unwrap().run_zm(pp, gr, tt);
+            let h: layer_rns::OutProjHookR<'_, mpc::ring::ZmExt2> = if mode_b { Some(&mut hook) } else { None };
+            run_generic::<mpc::ring::ZmExt2>(&mut p, &plan, &anc, t, trace, t_on, h)?
         }
     };
     let peer = p.net.peer_bytes();
@@ -332,7 +333,7 @@ enum Block {
     /// `--trunc-bits --fp61-generic`: the ring-generic block ([`layer_rns`]) at `R = Fp61`, the end-to-end check of the
     /// port against [`layer::run_block_tree`] (same per-stage bytes and rounds).
     Fp61Generic,
-    /// The default for mode a: the ring-generic block at `R = Zm` (two planes over `M = p61 m61`), `trunc_rns`
+    /// The default for mode a: the ring-generic block at `R = ZmExt2` (two planes over `M = p61 m61`), `trunc_rns`
     /// truncations and `spline_v2` splines.
     TwoPlane,
 }
@@ -527,7 +528,7 @@ struct RunCfg {
     /// `--fp61-generic` (with `--trunc-bits`): the ring-generic block at `Fp61` ([`Block::Fp61Generic`]).
     fp61_generic: bool,
     /// The custodians run the two-plane block ([`Block::TwoPlane`]): the client's input, openings and MAC check are over
-    /// `Zm`.
+    /// `ZmExt2`.
     two_plane: bool,
 }
 
@@ -535,7 +536,7 @@ fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
     mpc::client_verify_output_macs_r::<mpc::ring::Fp61>(y, macs)
 }
 
-/// The client's side of a two-plane run: pair-seeded `RHOS` input validity and opened output over `Zm = F_p61 x F_m61`.
+/// The client's side of a two-plane run: pair-seeded `RHOS` input validity and opened output over `ZmExt2 = F_p61 x F_m61`.
 struct ZClient {
     rho_ok: bool,
     y: Vec<(u64, u64)>,
@@ -547,21 +548,21 @@ struct ZClient {
 /// a value whose planes name different small integers lifts to at least `2^115`.
 const TWO_PLANE_LIFT_BOUND: u128 = 1 << 60;
 
-/// Masked input over `Zm`: each custodian's pair-seeded `RHOS`, then the public `x0 - rho` in both planes to all three.
+/// Masked input over `ZmExt2`: each custodian's pair-seeded `RHOS`, then the public `x0 - rho` in both planes to all three.
 fn client_two_plane_input(links: &mut [Link], x: &[i128]) -> Result<ZClient, String> {
-    use mpc::ring::{Arith, Zm};
-    let xz: Vec<(u64, u64)> = x.iter().map(|&v| Zm::from_i128(v)).collect();
-    let rho_ok = mpc::client_masked_input_r::<Zm>(links, &xz)?;
+    use mpc::ring::{Arith, ZmExt2};
+    let xz: Vec<(u64, u64)> = x.iter().map(|&v| ZmExt2::from_i128(v)).collect();
+    let rho_ok = mpc::client_masked_input_r::<ZmExt2>(links, &xz)?;
     Ok(ZClient { rho_ok, y: Vec::new(), plane_reject: None })
 }
 
 impl ZClient {
     /// A traced or output opening: the planes' sums, lifted to integers; an opening whose planes disagree is an error.
     fn open(&mut self, msgs: &[Vec<u8>]) -> (String, u32, Vec<f32>) {
-        use mpc::ring::{Arith, Ring, Zm};
+        use mpc::ring::{Arith, AuthRing, ZmExt2};
         let parse = |m: &[u8]| -> (String, u32, Vec<(u64, u64)>) {
             let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-            (String::from_utf8_lossy(&m[4..4 + tl]).to_string(), u32::from_le_bytes(m[4 + tl..8 + tl].try_into().unwrap()), Zm::dec(&m[8 + tl..]))
+            (String::from_utf8_lossy(&m[4..4 + tl]).to_string(), u32::from_le_bytes(m[4 + tl..8 + tl].try_into().unwrap()), ZmExt2::dec(&m[8 + tl..]))
         };
         let parts: Vec<_> = msgs.iter().map(|m| parse(m)).collect();
         let (tag, frac) = (parts[0].0.clone(), parts[0].1);
@@ -570,7 +571,7 @@ impl ZClient {
         if parts.iter().any(|q| q.0 != tag || q.1 != frac || q.2.len() != parts[0].2.len()) {
             self.plane_reject.get_or_insert(format!("CLIENT_PLANE_REJECT: the custodians disagree on the tag, scale or length of opening {tag}"));
         }
-        let sum: Vec<(u64, u64)> = (0..parts.iter().map(|q| q.2.len()).min().unwrap_or(0)).map(|i| Zm::add(Zm::add(parts[0].2[i], parts[1].2[i]), parts[2].2[i])).collect();
+        let sum: Vec<(u64, u64)> = (0..parts.iter().map(|q| q.2.len()).min().unwrap_or(0)).map(|i| ZmExt2::add(ZmExt2::add(parts[0].2[i], parts[1].2[i]), parts[2].2[i])).collect();
         let pinv = dark_nonlin::rns_trunc::p61_inv_mod_m61();
         let mut val = Vec::with_capacity(sum.len());
         for (i, &(a, b)) in sum.iter().enumerate() {
@@ -588,7 +589,7 @@ impl ZClient {
 
     /// Zero-`Delta`-leak verification of the output opening (`MAC2`) and input mask (`RHOS`) in both planes.
     fn check_macs(&self, macs: &[Vec<u8>]) -> bool {
-        self.rho_ok && mpc::client_verify_output_macs_r::<mpc::ring::Zm>(&self.y, macs)
+        self.rho_ok && mpc::client_verify_output_macs_r::<mpc::ring::ZmExt2>(&self.y, macs)
     }
 }
 
@@ -1241,8 +1242,9 @@ fn client_main(args: &[String]) -> Result<(), String> {
     for &i in ids {
         *tag_counts.entry(i).or_insert(0usize) += 1;
     }
+    let ring = if two_plane { "zm_ext2" } else { "fp61" };
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_full_layer0_3proc\",\n\"model\":\"Ternary-Bonsai-2.5-27B layer 0 (Gated-DeltaNet + SwiGLU), real weights\",\n\"prompt\":{:?},\n\"tokens\":{t},\n\"distinct_tokens\":{},\n\"processes\":\"client + 3 custodian OS processes (self-exec) over UnixStream; mode b adds a miner process\",\n\"threads_per_process\":{threads},\n\"trace_openings_to_client\":{trace},\n\"reference\":\"f64 forward of the same weights (transformers Qwen3_5GatedDeltaNet semantics, recurrent gated delta rule)\",\n\"reference_ms\":{ref_ms:.1},\n\"spline_correlations\":\"{}\",\n\"malicious_dealer_onehot_test\":{{\"tokens\":{},\"blended_key\":\"(1-delta) e_alpha + delta e_alpha+1, unit sum preserved\",\"rejected_by_custodians\":{tamper_rejected}}},\n\"modes\":[\n{}\n]\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_full_layer0_3proc\",\n\"mac_ring\":\"{ring}\",\n\"model\":\"Ternary-Bonsai-2.5-27B layer 0 (Gated-DeltaNet + SwiGLU), real weights\",\n\"prompt\":{:?},\n\"tokens\":{t},\n\"distinct_tokens\":{},\n\"processes\":\"client + 3 custodian OS processes (self-exec) over UnixStream; mode b adds a miner process\",\n\"threads_per_process\":{threads},\n\"trace_openings_to_client\":{trace},\n\"reference\":\"f64 forward of the same weights (transformers Qwen3_5GatedDeltaNet semantics, recurrent gated delta rule)\",\n\"reference_ms\":{ref_ms:.1},\n\"spline_correlations\":\"{}\",\n\"malicious_dealer_onehot_test\":{{\"tokens\":{},\"blended_key\":\"(1-delta) e_alpha + delta e_alpha+1, unit sum preserved\",\"rejected_by_custodians\":{tamper_rejected}}},\n\"modes\":[\n{}\n]\n}}\n",
         PROMPT,
         tag_counts.len(),
         if dealer_free && two_plane {
@@ -1278,7 +1280,7 @@ fn parse_lora(spec: &str) -> Result<[usize; 4], String> {
     Ok(d)
 }
 
-/// Custodian side of one private-LoRA call (`Y = X A B`) over ring `R` (`Zm` default, `Fp61` with `--trunc-bits`):
+/// Custodian side of one private-LoRA call (`Y = X A B`) over ring `R` (`ZmExt2` default, `Fp61` with `--trunc-bits`):
 ///
 /// Setup (before `READY`): receive static adapter shares `A (K x r)`, `B (r x N)` via zero-round `RHOS` masked input,
 /// hand them to `LORA_DEALER`'s pair, and (in dealt mode) pre-mask them once via [`Party::cache_right_r`] + `flush()`,
@@ -1287,7 +1289,7 @@ fn parse_lora(spec: &str) -> Result<[usize; 4], String> {
 /// Online (after `READY`): receive `X (T x K)` via `RHOS`, compute `XA = X A` (1 online round, folding `d`'s handover)
 /// and `Y = (XA) B` (1 online round) via [`Party::matmul_cached_right_r`] (or dealer-free PCG [`Party::matmul_3way_r`]
 /// when `--dealer-free`), flush MAC checks, and open `Y` with zero-`Delta`-leak `MAC2`.
-fn lora_custodian_r<R: mpc::ring::Ring>(mut p: Party, threads: usize, spec: &str, t_off: Instant) -> Result<(), String> {
+fn lora_custodian_r<R: mpc::ring::AuthRing>(mut p: Party, threads: usize, spec: &str, t_off: Instant) -> Result<(), String> {
     let [t, k, r, n] = parse_lora(spec)?;
     let id = p.id;
     let hdr_msg = p.net.client.recv().map_err(|e| e.to_string())?;
@@ -1350,7 +1352,7 @@ fn lora_custodian_r<R: mpc::ring::Ring>(mut p: Party, threads: usize, spec: &str
         .map(|(k, s)| format!("\"{k}\":{{\"ms\":{:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{},\"exchanges\":{}}}", s.ms, s.online_sent, s.offline_sent, s.rounds, s.exchanges))
         .collect();
     let peer = p.net.peer_bytes();
-    let ring_name = if R::BYTES == 16 { "zm" } else { "fp61" };
+    let ring_name = R::NAME;
     let json = format!(
         "{{\"id\":{id},\"ring\":\"{ring_name}\",\"cached_adapters\":{},\"dealer_free\":{},\"threads\":{threads},\"setup_ms\":{setup_ms:.1},\"online_ms\":{online_ms:.1},\"online_sent_total\":{on},\"offline_sent_total\":{off},\"rounds_total\":{rounds},\
 \"mac_checked_openings\":{},\"sacrifice_residuals\":{},\"reauthenticated_elements\":{},\"dealt_correlation_elements\":{},\"checks\":{{\"mac\":{},\"sacrifice\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\
@@ -1376,7 +1378,7 @@ fn lora_custodian_r<R: mpc::ring::Ring>(mut p: Party, threads: usize, spec: &str
 
 fn lora_custodian(p: Party, threads: usize, spec: &str, two_plane: bool, t_off: Instant) -> Result<(), String> {
     if two_plane {
-        lora_custodian_r::<mpc::ring::Zm>(p, threads, spec, t_off)
+        lora_custodian_r::<mpc::ring::ZmExt2>(p, threads, spec, t_off)
     } else {
         lora_custodian_r::<mpc::ring::Fp61>(p, threads, spec, t_off)
     }
@@ -1430,8 +1432,8 @@ fn lora_reference(x: &[i64], a: &[i64], b: &[i64], [t, k, r, n]: [usize; 4]) -> 
     y
 }
 
-/// One client + 3 custodian-process run of the private-LoRA call (`Zm` default, `Fp61` with `two_plane = false`).
-fn lora_run_r<R: mpc::ring::Ring>(dims: [usize; 4], threads: usize, dealer_free: bool, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<LoraRun, String> {
+/// One client + 3 custodian-process run of the private-LoRA call (`ZmExt2` default, `Fp61` with `two_plane = false`).
+fn lora_run_r<R: mpc::ring::AuthRing>(dims: [usize; 4], threads: usize, dealer_free: bool, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<LoraRun, String> {
     let [t, k, r, n] = dims;
     assert!((k * r) as f64 * 127f64.powi(3) < (P61 / 2) as f64, "|XAB| bound exceeds the signed Fp61 range");
     let mut rng = Stream::new(&urandom32(), "client/lora/values", 0);
@@ -1573,7 +1575,7 @@ fn lora_run_r<R: mpc::ring::Ring>(dims: [usize; 4], threads: usize, dealer_free:
 
 fn lora_run(dims: [usize; 4], threads: usize, two_plane: bool, dealer_free: bool, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<LoraRun, String> {
     if two_plane {
-        lora_run_r::<mpc::ring::Zm>(dims, threads, dealer_free, tamper, weaken)
+        lora_run_r::<mpc::ring::ZmExt2>(dims, threads, dealer_free, tamper, weaken)
     } else {
         lora_run_r::<mpc::ring::Fp61>(dims, threads, dealer_free, tamper, weaken)
     }
@@ -1581,7 +1583,7 @@ fn lora_run(dims: [usize; 4], threads: usize, two_plane: bool, dealer_free: bool
 
 /// `--lora-bench`: the private LoRA delta `Y = X A B` (all three secret) in the malicious-secure 3PC, per shape,
 /// with cached static adapter shares (`cache_right_r` + 1-round `matmul_cached_right_r`), `RHOS` masked input,
-/// exact-integer correctness, zero-`Delta`-leak `MAC2`, per-custodian bytes and rounds, and the `matmul_open` tooth.
+/// exact-integer correctness, zero-`Delta`-leak `MAC2`, per-custodian bytes and rounds, and a paired rejection and weakened control for a changed matrix opening.
 fn lora_bench_main(args: &[String]) -> Result<(), String> {
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
     let two_plane = !args.iter().any(|a| a == "--trunc-bits");
@@ -1591,7 +1593,7 @@ fn lora_bench_main(args: &[String]) -> Result<(), String> {
         Some(s) => s.split(';').map(parse_lora).collect::<Result<_, _>>()?,
         None => vec![[1, 3584, 32, 1024], [16, 3584, 32, 1024], [128, 3584, 32, 1024], [512, 3584, 32, 1024], [1, 17408, 32, 5120], [512, 17408, 32, 5120]],
     };
-    let tooth_dims = match arg(args, "--lora-tooth") {
+    let fault_dims = match arg(args, "--lora-fault").or_else(|| arg(args, "--lora-tooth")) {
         Some(s) => parse_lora(&s)?,
         None => [16, 3584, 32, 1024],
     };
@@ -1620,24 +1622,24 @@ fn lora_bench_main(args: &[String]) -> Result<(), String> {
         ));
     }
     let fired = |r: &LoraRun| r.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
-    let strong = lora_run(tooth_dims, threads, two_plane, dealer_free, Some(("matmul_open", 1)), None);
-    let weak = lora_run(tooth_dims, threads, two_plane, dealer_free, Some(("matmul_open", 1)), Some("mac"));
+    let strong = lora_run(fault_dims, threads, two_plane, dealer_free, Some(("matmul_open", 1)), None);
+    let weak = lora_run(fault_dims, threads, two_plane, dealer_free, Some(("matmul_open", 1)), Some("mac"));
     let strong_aborts = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT"));
     let (weak_ok, weak_fired, weak_mism, weak_client_mac) = match &weak {
         Ok(w) => (true, fired(w), w.mismatches, Some(w.client_mac_ok)),
         Err(_) => (false, false, 0, None),
     };
-    let tooth = strong_aborts && weak_ok && weak_fired && weak_mism > 0;
-    println!("tooth matmul_open (custodian 1) at {tooth_dims:?}: real checker {}, weakened (-mac) {} with {weak_mism} wrong Y entries (fired {weak_fired}; client MAC check, not enforced, says {weak_client_mac:?}) -> {}", match &strong { Err(e) => format!("REJECTS ({e})"), Ok(_) => "ACCEPTS".into() }, if weak_ok { "accepts" } else { "rejects" }, if tooth { "tooth" } else { "FAIL" });
-    let [tt, tk, tr, tn] = tooth_dims;
-    let ring_label = if two_plane { "Zm (Fp61 x Fm61)" } else { "Fp61" };
+    let detected = strong_aborts && weak_ok && weak_fired && weak_mism > 0;
+    println!("fault matmul_open (custodian 1) at {fault_dims:?}: real checker {}, weakened (-mac) {} with {weak_mism} wrong Y entries (fired {weak_fired}; client MAC check, not enforced, says {weak_client_mac:?}) -> {}", match &strong { Err(e) => format!("REJECTS ({e})"), Ok(_) => "ACCEPTS".into() }, if weak_ok { "accepts" } else { "rejects" }, if detected { "rejected with positive control" } else { "FAIL" });
+    let [tt, tk, tr, tn] = fault_dims;
+    let ring_label = if two_plane { "ZmExt2 (Fp61 x Fm61)" } else { "Fp61" };
     let json = format!(
         "{{\n\"benchmark\":\"lora_3pc_bench\",\n\"computation\":\"Y = X A B over {ring_label}, X (T x K), A (K x r), B (r x N) all secret, random INT8 entries (|v| <= 127), exact integer check\",\n\
 \"protocol\":\"3 custodian OS processes over UnixStream, at most one actively malicious, abort; adapter A, B received via RHOS and pre-masked once in setup (cache_right_r); online X via RHOS (0 custodian rounds), 1-round matmul_cached_right_r(X,A) + 1-round matmul_cached_right_r(XA,B) (0 online adapter bytes), flush + zero-Delta-leak MAC2\",\n\
 \"ring\":\"{}\",\n\"dealer_free\":{dealer_free},\n\"threads_per_custodian\":{threads},\n\
 \"runs\":[\n{}\n],\n\
-\"tooth_matmul_open\":{{\"T\":{tt},\"K\":{tk},\"r\":{tr},\"N\":{tn},\"deviating_custodian\":1,\"deviation\":\"wrong share of E = X - mask in the first matrix Beaver opening\",\"real_checker_outcome\":{:?},\"real_checker_aborts\":{strong_aborts},\"weakened_check_disabled\":\"mac\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_wrong_y_entries\":{weak_mism},\"weakened_client_mac_check_unenforced\":{},\"weakened_outcome\":{:?},\"tooth\":{tooth}}}\n}}\n",
-        if two_plane { "zm" } else { "fp61" },
+\"rejects_matmul_open\":{{\"T\":{tt},\"K\":{tk},\"r\":{tr},\"N\":{tn},\"deviating_custodian\":1,\"deviation\":\"wrong share of E = X - mask in the first matrix Beaver opening\",\"real_checker_outcome\":{:?},\"real_checker_aborts\":{strong_aborts},\"weakened_check_disabled\":\"mac\",\"weakened_accepts\":{weak_ok},\"weakened_tamper_fired\":{weak_fired},\"weakened_wrong_y_entries\":{weak_mism},\"weakened_client_mac_check_unenforced\":{},\"weakened_outcome\":{:?},\"tooth\":{detected}}}\n}}\n",
+        if two_plane { "zm_ext2" } else { "fp61" },
         rows.join(",\n"),
         strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
         weak_client_mac.map(|b| b.to_string()).unwrap_or("null".into()),
@@ -1645,7 +1647,7 @@ fn lora_bench_main(args: &[String]) -> Result<(), String> {
     );
     std::fs::write(&json_path, json).map_err(|e| e.to_string())?;
     println!("wrote {}", json_path.display());
-    if tooth { Ok(()) } else { Err("lora bench: matmul_open lacks its tooth".into()) }
+    if detected { Ok(()) } else { Err("LoRA opening check or its control failed".into()) }
 }
 
 fn main() {

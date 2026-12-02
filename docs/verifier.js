@@ -464,6 +464,8 @@
     if (!opening || opening.blocks.length !== PTQ1_TILE * PTQ1_BLOCK_BYTES || opening.q.length !== PTQ1_TILE) {
       return { ok: false, detail: "bad PTQ1_0 opening size" };
     }
+    const depth = Math.ceil(Math.log2((reg.k / PTQ1_TILE) * (reg.n / PTQ1_TILE)));
+    if (opening.path.length !== depth) return { ok: false, detail: "PTQ1 path depth differs from registry shape" };
     const leafIdx = pf.l * (reg.n / PTQ1_TILE) + pf.j;
     const leaf = ptq1BlockLeafHash(pf.l, pf.j, opening.blocks, opening.q);
     const { root: got, idxLeft } = merkleRoot(leaf, leafIdx, opening.path);
@@ -719,30 +721,6 @@
     p61: { big: P61, hi: Number(P61 >> 32n), lo: Number(P61 & 0xffffffffn) },
     m61: { big: M61, hi: Number(M61 >> 32n), lo: Number(M61 & 0xffffffffn) },
   };
-  const L21 = 2097152; // 2^21
-  const MASK21 = 0x1fffff;
-  function limbs3(lohi) {
-    const [lo, hi] = lohi;
-    return [lo & MASK21, ((lo >>> 21) | ((hi & 0x3ff) << 11)), hi >>> 10];
-  }
-  const L19 = 524288; // 2^19
-  const QL = { p61: [1, 0, L19 - 4096], m61: [MASK21, MASK21, L19 - 1] };
-  function reduce61(a0, a1, a2, isP, out, o) {
-    for (;;) {
-      let c = Math.floor(a0 / L21); a0 -= c * L21; a1 += c;
-      c = Math.floor(a1 / L21); a1 -= c * L21; a2 += c;
-      const h = Math.floor(a2 / L19); a2 -= h * L19;
-      if (h === 0) break;
-      if (isP) { a2 += h * 4096; a0 -= h; } else { a0 += h; }
-    }
-    const q = isP ? QL.p61 : QL.m61;
-    if (a2 > q[2] || (a2 === q[2] && (a1 > q[1] || (a1 === q[1] && a0 >= q[0])))) {
-      a0 -= q[0]; a1 -= q[1]; a2 -= q[2];
-      if (a0 < 0) { a0 += L21; a1 -= 1; }
-      if (a1 < 0) { a1 += L21; a2 -= 1; }
-    }
-    out[o] = a0; out[o + 1] = a1; out[o + 2] = a2;
-  }
   function modq(v, q) {
     const r = v % q;
     return r < 0n ? r + q : r;
@@ -818,8 +796,9 @@
   function settleQ5Lift(bc, w, y5, z, t, k, n, root) {
     const tm = {};
     let t0 = now();
+    if (![t,k,n].every(v => Number.isSafeInteger(v) && v > 0)) return { ok: false, reason: "invalid dimensions" };
     if (bc.length !== t * k || y5.length !== t * n || z.length !== t * n || w.length !== k * n) return { ok: false, reason: "shape mismatch" };
-    for (let q = 0; q < w.length; q++) if (w[q] === -128) return { ok: false, reason: "W contains -128" };
+    for (let q = 0; q < w.length; q++) if (!Number.isInteger(w[q]) || Math.abs(w[q]) > 127) return { ok: false, reason: "weight outside signed PTQ1 range" };
     const H5n = Number(H5);
     for (let q = 0; q < bc.length; q++) { const v = bc[q]; if (!Number.isSafeInteger(v) || Math.abs(v) > H5n) return { ok: false, reason: "|B_c| exceeds (Q5-1)/2" }; }
     for (let q = 0; q < y5.length; q++) { const v = y5[q]; if (!Number.isSafeInteger(v) || Math.abs(v) > H5n) return { ok: false, reason: "|Y5| exceeds (Q5-1)/2" }; }
@@ -849,11 +828,11 @@
     const rd = h.reader();
     const LEGS = 8;
     const mods = [Q61.p61, Q61.p61, Q61.p61, Q61.p61, Q61.p61, Q61.m61, Q61.m61, Q61.m61];
-    const v = new Float64Array(n * LEGS * 3);
+    const v = new BigUint64Array(n * LEGS);
     const v2 = new Float64Array(n * LEGS * 2);
     const draw = (j, leg, q) => {
       const lohi = rd.nextBelow61(q);
-      v.set(limbs3(lohi), (j * LEGS + leg) * 3);
+      v[j * LEGS + leg] = (BigInt(lohi[1]) << 32n) | BigInt(lohi[0]);
       v2[(j * LEGS + leg) * 2] = lohi[0] & 0x7fffffff;
       v2[(j * LEGS + leg) * 2 + 1] = (lohi[0] >>> 31) + lohi[1] * 2;
     };
@@ -862,68 +841,51 @@
     tm.probes = now() - t0;
 
     t0 = now();
-    if (n >= 32768) return { ok: false, reason: "N too large for exact float64 accumulation" };
-    const wv = new Float64Array(k * LEGS * 3);
+    const wv = new BigUint64Array(k * LEGS);
+    // Each signed partial has absolute value below 2^14 * 127 * 2^31 < 2^52.
+    // Combine chunks and shift the upper limbs using exact integer arithmetic.
+    const chunkSize = 16384;
     const acc = new Float64Array(LEGS * 2);
     for (let kk = 0; kk < k; kk++) {
-      acc.fill(0);
-      const row = kk * n;
-      for (let j = 0; j < n; j++) {
-        const wj = w[row + j];
-        if (wj === 0) continue;
-        const vo = j * LEGS * 2;
-        for (let q = 0; q < LEGS * 2; q++) acc[q] += wj * v2[vo + q];
+      const sums = Array(LEGS).fill(0n);
+      for (let first = 0; first < n; first += chunkSize) {
+        acc.fill(0);
+        const end = Math.min(n, first + chunkSize);
+        for (let j = first; j < end; j++) {
+          const weight = w[kk * n + j];
+          if (weight === 0) continue;
+          for (let i = 0; i < acc.length; i++) acc[i] += weight * v2[j * acc.length + i];
+        }
+        for (let leg = 0; leg < LEGS; leg++)
+          sums[leg] += BigInt(acc[2 * leg]) + (BigInt(acc[2 * leg + 1]) << 31n);
       }
-      for (let leg = 0; leg < LEGS; leg++) {
-        const a0 = acc[leg * 2], a1 = acc[leg * 2 + 1];
-        const a1h = Math.floor(a1 / 2048), a1l = a1 - a1h * 2048;
-        reduce61(a0, a1l * 1024, a1h, leg < 5, wv, (kk * LEGS + leg) * 3);
-      }
+      for (let leg = 0; leg < LEGS; leg++) wv[kk * LEGS + leg] = modq(sums[leg], mods[leg].big);
     }
     tm.w_times_v = now() - t0;
 
     t0 = now();
-    const Q5f = Number(Q5);
     const badRows = { p61: [], m61: [] };
-    const L20 = 1048576, L18 = 262144;
-    const lhsAcc = new Float64Array(LEGS * 6), rhsAcc = new Float64Array(LEGS * 9);
     for (let tt = 0; tt < t; tt++) {
-      lhsAcc.fill(0); rhsAcc.fill(0);
+      const lhs = Array(LEGS).fill(0n), rhs = Array(LEGS).fill(0n);
       for (let kk = 0; kk < k; kk++) {
-        const b = bc[tt * k + kk];
-        if (b === 0) continue;
-        const s = b < 0 ? -1 : 1, ab = Math.abs(b);
-        const b0 = s * (ab % L20), b1 = s * Math.floor(ab / L20);
-        const o = kk * LEGS * 3;
-        for (let leg = 0; leg < LEGS; leg++) {
-          const w0 = wv[o + leg * 3], w1 = wv[o + leg * 3 + 1], w2 = wv[o + leg * 3 + 2];
-          const a = leg * 6;
-          lhsAcc[a] += b0 * w0; lhsAcc[a + 1] += b0 * w1; lhsAcc[a + 2] += b0 * w2;
-          lhsAcc[a + 3] += b1 * w0; lhsAcc[a + 4] += b1 * w1; lhsAcc[a + 5] += b1 * w2;
-        }
+        const b = BigInt(bc[tt * k + kk]);
+        if (b === 0n) continue;
+        for (let leg = 0; leg < LEGS; leg++)
+          lhs[leg] += b * wv[kk * LEGS + leg];
       }
       for (let j = 0; j < n; j++) {
-        const x = y5[tt * n + j] + Q5f * z[tt * n + j];
-        if (x === 0) continue;
-        const s = x < 0 ? -1 : 1, ax = Math.abs(x);
-        const x0 = s * (ax % L18), x1 = s * (Math.floor(ax / L18) % L18), x2 = s * Math.floor(ax / (L18 * L18));
-        const o = j * LEGS * 3;
-        for (let leg = 0; leg < LEGS; leg++) {
-          const v0 = v[o + leg * 3], v1 = v[o + leg * 3 + 1], v2 = v[o + leg * 3 + 2];
-          const a = leg * 9;
-          rhsAcc[a] += x0 * v0; rhsAcc[a + 1] += x0 * v1; rhsAcc[a + 2] += x0 * v2;
-          rhsAcc[a + 3] += x1 * v0; rhsAcc[a + 4] += x1 * v1; rhsAcc[a + 5] += x1 * v2;
-          rhsAcc[a + 6] += x2 * v0; rhsAcc[a + 7] += x2 * v1; rhsAcc[a + 8] += x2 * v2;
-        }
+        const index = tt * n + j;
+        const x = BigInt(y5[index]) + Q5 * BigInt(z[index]);
+        if (x === 0n) continue;
+        for (let leg = 0; leg < LEGS; leg++)
+          rhs[leg] += x * v[j * LEGS + leg];
       }
       let okP = true, okM = true;
       for (let leg = 0; leg < LEGS; leg++) {
         const q = mods[leg].big;
-        const la = leg * 6, ra = leg * 9;
-        let lhs = 0n, rhs = 0n;
-        for (let bi = 0; bi < 2; bi++) for (let vi = 0; vi < 3; vi++) lhs += BigInt(lhsAcc[la + bi * 3 + vi]) << BigInt(20 * bi + 21 * vi);
-        for (let xi = 0; xi < 3; xi++) for (let vi = 0; vi < 3; vi++) rhs += BigInt(rhsAcc[ra + xi * 3 + vi]) << BigInt(18 * xi + 21 * vi);
-        if (modq(lhs, q) !== modq(rhs, q)) { if (leg < 5) okP = false; else okM = false; }
+        if (modq(lhs[leg], q) !== modq(rhs[leg], q)) {
+          if (leg < 5) okP = false; else okM = false;
+        }
       }
       if (!okP) badRows.p61.push(tt);
       if (!okM) badRows.m61.push(tt);
@@ -1004,7 +966,7 @@
       return res.ok;
     };
     const { header: h, target, dims: d, primes } = pub;
-    const r = d.r;
+    const r = d?.r;
     let pf = pub.proof, sizes = pub.sizes;
     let headerMs = null;
     const finish = (ok, verdict) => ({
@@ -1022,15 +984,19 @@
     }
 
     const subs = r / SUB_R;
-    const rowTiles = Math.ceil(d.m / r);
+    const rowTiles = Math.ceil(d?.m / r);
     const rowsInTile = (bi) => Math.min(d.m - bi * r, r);
     const stripsInTile = (bi) => rowsInTile(bi) / SUB_R;
     if (!step("Coordinates, TM=16 short-tile bounds & residue ranges", () => {
-      if (r < SUB_R || r % SUB_R || d.m <= 0 || d.m % SUB_R) return { ok: false, detail: "bad dims" };
+      if (![d?.m, d?.k, d?.n, r, pub.t_tok].every(v => Number.isSafeInteger(v) && v > 0) ||
+          r !== PTQ1_TILE || d.m % SUB_R || d.k % r || d.n % r || pub.t_tok > d.m)
+        return { ok: false, detail: "invalid job dimensions" };
+      if (![pf.t, pf.i, pf.l, pf.j, pf.su, pf.sv].every(i => Number.isSafeInteger(i) && i >= 0))
+        return { ok: false, detail: "invalid proof coordinates" };
       if (pf.t >= primes.length || pf.i >= rowTiles || pf.l >= d.k / r || pf.j >= d.n / r || pf.su >= stripsInTile(pf.i) || pf.sv >= subs) {
         return { ok: false, detail: "coordinates out of range" };
       }
-      if (pf.a_strip.length !== SUB_R * r || pf.b_strip.length !== r * SUB_R) return { ok: false, detail: "strip length" };
+      if (pf.m_sub.length !== SUB_R * SUB_R || pf.a_strip.length !== SUB_R * r || pf.b_strip.length !== r * SUB_R) return { ok: false, detail: "strip length" };
       const p = primes[pf.t];
       for (const arr of [pf.m_sub, pf.a_strip, pf.b_strip]) for (const x of arr) if (x >= p) return { ok: false, detail: `byte ${x} >= p = ${p}` };
       return { ok: true, detail: `plane t=${pf.t} (p=${p}), dims ${d.m}×${d.k}×${d.n}, tile (${pf.i},${pf.l},${pf.j}), sub (${pf.su},${pf.sv})` };
@@ -1051,6 +1017,7 @@
       ["W (weights)", () => stripLeafHash(0x42, pf.t, pf.l, pf.j, pf.sv, pf.b_strip), idxB, pf.b_path],
     ]) {
       if (!step(`Merkle path, ${label} strip → header.root`, () => {
+        if (path.length !== Math.ceil(Math.log2(primes.length * (spa + spb)))) return { ok: false, detail: "strip path depth differs from job shape" };
         const { root: got, idxLeft } = merkleRoot(leafFn(), idx, path);
         const ok = idxLeft === 0 && bytesEq(got, h.root);
         return { ok, detail: ok ? `leaf #${idx}, depth ${path.length}, root 0x${hex(h.root).slice(0, 16)}…` : `leaf #${idx}, depth-${path.length} path recomputes 0x${hex(got).slice(0, 16)}… ≠ header.root` };
@@ -1065,7 +1032,11 @@
       return { ok: diff === 0, detail: diff === 0 ? `256/256 entries exact; E_R, F_L ∈ GL_${r}(F_${p}) after ${noiseStats.attempts.join(" / ")} draw(s)` : `${diff}/256 entries differ from A'_strip · B'_strip mod ${p}` };
     })) return Object.assign(finish(false, `REJECTED: sub-tile ≠ A'_strip · B'_strip mod ${p}`), { diff });
 
-    if (pub.registered_ptq1 && pub.ptq1_opening) {
+    if (!pub.registered_ptq1 || !pub.ptq1_opening || !pub.bc || !pub.w || !pub.y5 || !pub.z)
+      return finish(false, "REJECTED: missing registered opening or settlement operands");
+    if (!Number.isSafeInteger(pub.t_tok) || pub.t_tok < 1 || pub.t_tok > d.m)
+      return finish(false, "REJECTED: invalid settlement row count");
+    {
       let decodedBlock = null;
       if (!step("PTQ1_0 weight Merkle opening → registered root & trit decode", () => {
         const res = verifyPtq1Opening(pf, d, p, pub.registered_ptq1, pub.ptq1_opening);
@@ -1083,10 +1054,10 @@
     }
     headerMs = now() - T0;
 
-    if (pub.bc && pub.w) {
+    {
       const colStart = pf.j * r + pf.sv * SUB_R;
-      const wOff = pub.w_col_offset || 0;
-      const nSettle = pub.n_settle || d.n;
+      const nSettle = pub.n_settle ?? d.n;
+      const wOff = pub.w_col_offset ?? (nSettle === d.n ? 0 : undefined);
       if (!step("Opened strips match public ciphertext B_c & PTQ1_0 weight slice (mod p)", () => {
         const t = pub.t_tok, k = d.k;
         for (let u = 0; u < SUB_R; u++) {
@@ -1097,7 +1068,10 @@
             if (pf.a_strip[u * r + kk] !== want) return { ok: false, detail: `A-strip (${u},${kk}) ≠ B_c mod ${p}` };
           }
         }
-        if (colStart >= wOff && colStart + SUB_R <= wOff + nSettle) {
+        if (!Number.isSafeInteger(wOff) || !Number.isSafeInteger(nSettle) || wOff < 0 ||
+            nSettle <= 0 || wOff + nSettle > d.n || colStart < wOff || colStart + SUB_R > wOff + nSettle)
+          return { ok: false, detail: "winning column strip outside settlement slice" };
+        {
           for (let kk = 0; kk < r; kk++) for (let v = 0; v < SUB_R; v++) {
             const wv = pub.w[(pf.l * r + kk) * nSettle + (colStart - wOff) + v];
             if (pf.b_strip[kk * SUB_R + v] !== ((wv % p) + p) % p) return { ok: false, detail: `W-strip (${kk},${v}) ≠ W mod ${p}` };
@@ -1107,8 +1081,8 @@
       })) return finish(false, "REJECTED: opened strips mismatch public operands");
     }
 
-    if (pub.y5 && pub.bc && pub.w) {
-      const nSettle = pub.n_settle || d.n;
+    {
+      const nSettle = pub.n_settle ?? d.n;
       let sres;
       if (!step("Settlement v2 range bounds: |B_c|, |Y5| ≤ (Q5−1)/2, |Z| ≤ z_max, 2·bound < p61·M61", () => {
         sres = settleQ5Lift(pub.bc, pub.w, pub.y5, pub.z, pub.t_tok, d.k, nSettle, h.root);
@@ -1129,7 +1103,7 @@
       });
       if (!both) return finish(false, "REJECTED: v2 dual-prime p61⁵ × M61³ Freivalds check failed");
     }
-    return finish(true, "VERIFIED — full-width 5120×34816 PTQ1_0 registered proof + v2 settlement exact");
+    return finish(true, `VERIFIED — registered PTQ1_0 proof and exact settlement of ${pub.t_tok} × ${pub.n_settle ?? d.n} outputs`);
   }
 
   /** Self-test against the crate's known answers (TurboSHAKE256, FieldStream, PTQ1_0 codec, operandDigest). */

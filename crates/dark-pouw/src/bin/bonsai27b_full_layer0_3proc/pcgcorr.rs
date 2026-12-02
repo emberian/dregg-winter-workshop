@@ -23,7 +23,7 @@
 use super::ring::{Arith, AuthRing};
 use super::*;
 use dark_pcg_custody::silent_pcg::{PairKey, PublicParams, RING_N};
-use dark_pouw::par::par_map;
+use super::protocol_api::par::par_map;
 
 /// Ring-generic bilinear product specification for [`Party::pcg_corr_r`].
 pub(super) struct ProdSpecR<'a, R: Arith> {

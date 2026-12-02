@@ -334,20 +334,20 @@ theorem spline_point_check (α r K : Int) (_hK : 0 < K) (hα0 : 0 ≤ α) (hα :
 theorem spline_point_check_tooth : (0 + 1) * (0 + 1 - 4 : Int) ≠ 0 ∧ (3 + 1) * (3 + 1 - 4 : Int) = 0 := by
   decide
 
-#tooth_vg BitTruncation.spline_point_check
-#tooth_vg BitTruncation.spline_point_check_tooth
-#tooth_vg BitTruncation.bit_unwrap
-#tooth_vg BitTruncation.bit_floor_error
-#tooth_vg BitTruncation.bit_trunc_exact
-#tooth_vg BitTruncation.bit_range_no_alias
-#tooth_vg BitTruncation.bit_range_sound
-#tooth_vg BitTruncation.bit_range_complete
-#tooth_vg BitTruncation.bit_floor_error_tight
-#tooth_vg BitTruncation.bit_check_residual
-#tooth_vg BitTruncation.bit_check_bit_independent
-#tooth_vg BitTruncation.bit_check_nonbit
-#tooth_vg BitTruncation.wrap_decode_window_bits
-#tooth_vg BitTruncation.carry_classes_bits
+#falsifier_vg BitTruncation.spline_point_check
+#falsifier_vg BitTruncation.spline_point_check_tooth
+#falsifier_vg BitTruncation.bit_unwrap
+#falsifier_vg BitTruncation.bit_floor_error
+#falsifier_vg BitTruncation.bit_trunc_exact
+#falsifier_vg BitTruncation.bit_range_no_alias
+#falsifier_vg BitTruncation.bit_range_sound
+#falsifier_vg BitTruncation.bit_range_complete
+#falsifier_vg BitTruncation.bit_floor_error_tight
+#falsifier_vg BitTruncation.bit_check_residual
+#falsifier_vg BitTruncation.bit_check_bit_independent
+#falsifier_vg BitTruncation.bit_check_nonbit
+#falsifier_vg BitTruncation.wrap_decode_window_bits
+#falsifier_vg BitTruncation.carry_classes_bits
 
 end BitTruncation
 end Hfhss

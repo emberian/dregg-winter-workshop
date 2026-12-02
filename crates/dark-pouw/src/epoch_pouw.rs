@@ -191,7 +191,7 @@ impl<'k> Epoch<'k> {
             for (k, _) in &self.pending {
                 k.retire();
             }
-            return Err(LpnReject::Probe { row: 0, probe: 0 });
+            return Err(LpnReject::Probe);
         }
         self.settled = true;
         let mut t = Ts::new(ds::TICKET);
@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(settle_calls(), before);
     }
 
-    /// #tooth (b1): Dropping an unfinished `Epoch` mid-flight (e.g., on an intermediate range abort or early return)
+    /// #falsifier (b1): Dropping an unfinished `Epoch` mid-flight (e.g., on an intermediate range abort or early return)
     /// automatically retires every `LpnSettleKey` recorded in it via `Drop`, preventing a 1-bit abort oracle from
     /// reusing the keys.
     #[test]
@@ -365,7 +365,7 @@ mod tests {
         );
     }
 
-    /// #tooth (b2): `EpochSealedShares` keeps outputs strictly secret-shared inside MPC before `Epoch::finish`;
+    /// #falsifier (b2): `EpochSealedShares` keeps outputs strictly secret-shared inside MPC before `Epoch::finish`;
     /// a valid `EpochReceipt` from a different epoch (even with identical `id`) is rejected by `release`.
     #[test]
     fn sealed_shares_require_matching_finished_receipt_tooth() {
@@ -385,7 +385,7 @@ mod tests {
         assert!(p0_matches <= 2, "single party share leaked {p0_matches} entries");
     }
 
-    /// #tooth (a-epoch): Miner + 1 corrupt custodian forge `Y` of layer 1 in the nullspace of all `2 * LPN_PROBES`
+    /// #falsifier (a-epoch): Miner + 1 corrupt custodian forge `Y` of layer 1 in the nullspace of all `2 * LPN_PROBES`
     /// probes known to `corrupt`. The honest pair's residuals remain nonzero, so `Epoch::finish` rejects and retires
     /// every key, while `finish_without_fold` accepts the forged output.
     #[test]

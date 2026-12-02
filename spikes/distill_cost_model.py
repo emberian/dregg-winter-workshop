@@ -8,7 +8,7 @@ Two parts, both arithmetic on stated inputs:
    prices read on 2026-11-30 (sources in the note).
 
 2. What a polynomial student buys on the fully dark 3-custodian layer, from our own
-   measurement validation/results/bonsai27b_3proc_bb2_dealer_native.json (Bonsai 27B
+   measurement validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json (Bonsai 27B
    layer 0, 48 tokens, custodian 0 stage times). The stages built on spline gates
    are the ones a polynomial student removes or reduces to Beaver products and
    verified truncations; what each keeps is costed at the measured price of one
@@ -150,7 +150,7 @@ def main():
             res["training"][util].append({"tier": name, "tokens": tok, "flops": flops, "gpu_hours": gpuh,
                                           "usd": cost, "decides": why})
     print("\nprice columns:", list(PRICES))
-    p = os.path.join(root, "validation/results/bonsai27b_3proc_bb2_dealer_native.json")
+    p = os.path.join(root, "validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json")
     dl = dark_layer(p)
     res["dark_layer"] = dl
     print(f"\n== dark 3PC layer (custodian 0, {dl['tokens']} tokens): total {dl['total_ms']/1e3:.1f} s, "

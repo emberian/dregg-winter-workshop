@@ -280,6 +280,6 @@ mod tests {
         y[at] = ((y[at] as u64 + 1) % P31) as u32;
         let key = LpnSettleKey::generate(&hint, &seeds);
         let parts: Vec<_> = msgs.iter().map(|m| key.partial(m).unwrap()).collect();
-        assert!(matches!(key.settle([&parts[0], &parts[1], &parts[2]], y, t_tok), Err(LpnReject::Probe { row: 1, .. })));
+        assert!(matches!(key.settle([&parts[0], &parts[1], &parts[2]], y, t_tok), Err(LpnReject::Probe)));
     }
 }

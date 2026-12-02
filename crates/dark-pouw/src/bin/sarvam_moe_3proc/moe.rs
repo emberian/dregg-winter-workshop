@@ -382,7 +382,7 @@ pub fn weigh<R: MoeRing>(p: &mut Party, b: &Bounds, act: &Aw<R>, g: &Aw<R>, f: u
 }
 
 /// Split `n x 2f` rows into gate and up halves.
-pub fn split_gu<R: Arith>(z: &Aw<R>, n: usize, f: usize) -> (Aw<R>, Aw<R>) {
+pub fn split_gu<R: super::mpc::ring::AuthRing>(z: &Aw<R>, n: usize, f: usize) -> (Aw<R>, Aw<R>) {
     let gi: Vec<usize> = (0..n).flat_map(|r| (0..f).map(move |j| r * 2 * f + j)).collect();
     let ui: Vec<usize> = gi.iter().map(|&i| i + f).collect();
     (z.gather(&gi), z.gather(&ui))
@@ -638,7 +638,7 @@ impl<R: MoeRing> ExpertAccess<R> for Dlsn {
 }
 
 /// `o` (`rows x e`) restricted to the columns `cols`.
-fn restrict_cols<R: Arith>(o: &Aw<R>, rows: usize, e: usize, cols: &[usize]) -> Aw<R> {
+fn restrict_cols<R: super::mpc::ring::AuthRing>(o: &Aw<R>, rows: usize, e: usize, cols: &[usize]) -> Aw<R> {
     let idx: Vec<usize> = (0..rows).flat_map(|r| cols.iter().map(move |&c| r * e + c)).collect();
     o.gather(&idx)
 }

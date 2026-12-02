@@ -1,4 +1,4 @@
-# validation/measure.py isolation self-test on persvati (AMD Ryzen AI 9 HX PRO 370, 24 threads), two runs.
+# validation/measure.py isolation self-test on ryzen_hx370 (AMD Ryzen AI 9 HX PRO 370, 24 threads), two runs.
 # Run 1 at ee274ca: fixed-work timing of nice-15 load (same threads vs SMT siblings); the self-test failed by design
 #   because that version still excluded niced load on SMT siblings.
 # Run 2 at d0af4f4: SMT-aware harness; the sibling placement must be refused. The self-test failed on the

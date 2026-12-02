@@ -799,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_nh_ticket_binds_subtile_header_and_index() {
+    fn rejects_nh_ticket_binds_subtile_header_and_index() {
         let h = Header { sigma: [1u8; 32], eta: 2, root: [3u8; 32] };
         let sub: [u8; 256] = stream_bytes(b"nh-sub", 256).try_into().unwrap();
         let base = single_ticket(&h, 0, 0, 0, 0, 0, 0, &sub, DigestMode::NhUniversalTurboShake);
@@ -853,7 +853,7 @@ mod tests {
     /// A winning tile mined in NH mode by the kernel's dataflow is a valid `WinningTileProof` under NH mode only;
     /// tampering with the sub-tile or a committed strip is rejected.
     #[test]
-    fn tooth_nh_mode_winning_tile_proof_end_to_end() {
+    fn rejects_nh_mode_winning_tile_proof_end_to_end() {
         use crate::proof_freivalds::{prove_winning_tile, verify_winning_tile};
         let d = Dims { m: 128, k: 256, n: 128, r: 128 };
         let f = Prime::new(239);
@@ -879,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_ptq1_dataflow_detects_a_flipped_weight_trit() {
+    fn rejects_ptq1_dataflow_detects_a_flipped_weight_trit() {
         let d = Dims { m: 128, k: 128, n: 128, r: 128 };
         let raw = stream_bytes(b"ptq1-tooth", d.k * d.n);
         let w: Vec<i8> = raw.iter().map(|&b| (b % 3) as i8 - 1).collect();

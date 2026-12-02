@@ -19,9 +19,9 @@
 //!        three 15-bit CRT plaintext primes `[31751, 28703, 27941]` covering `> 2^44.5`):
 //!        - `Standard128`: `n = 512` (`N = 9,216`, `249.1b` classical / `225.8b` quantum Core-SVP)
 //!        - `Everyday80`:  `n = 256` (`N = 4,608`, `95.8b` classical / `86.9b` quantum Core-SVP, `2x-4x` faster)
-//!    - **Mode B (Cached-Share 3-Custodian RSS/Beaver LoRA):** Creator deals 2-of-3 replicated shares
-//!      `[A], [B]` over `Fp61` once offline (`0 B` weight traffic per token); custodians evaluate
-//!      `[X] * [A] * [B]` in `< 1 ms` with SPDZ MAC + batched Freivalds verification before release.
+//!    - **Mode B:** Three in-process socket roles cache authenticated adapter shares. Each call
+//!      evaluates two Beaver matrix products with fresh masks and authenticates output shares
+//!      using extension tags over both residue planes.
 //!
 //! Final output combines settled base and verified private LoRA:
 //! `Y = X W_base + lora_scale * (X A B)`.
@@ -44,7 +44,7 @@ use crate::lpn_mask::{
 use crate::par::{par_chunks_mut, par_map};
 use crate::pouw::{DigestMode, Dims, Header, Job, TranscriptMode};
 use crate::proof_freivalds::{
-    prove_winning_tile, res_i128_m61, res_i128_p61, signed_operand_digest, verify_winning_tile,
+    prove_winning_tile, res_i128_m61, res_i128_p61, signed_operand_digest,
     weight_digest_i8, M61,
 };
 use crate::subring_ct_pt::JointRoundParams;
@@ -834,7 +834,9 @@ pub fn decrypt_base_settled_3pc(
     let custodian_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let t1 = Instant::now();
-    let mask_seed = seeds.draw(b"flex_base/round_mask");
+    let mut mask = Ts::new(ds::NOISE);
+    mask.absorb(&seeds.draw(b"flex_base/round_mask")).absorb(&ct.seed_a).absorb_u64(ct.batch);
+    let mask_seed = mask.digest();
     let blocks = par_map(len.div_ceil(64), |blk| {
         let mut hq = Ts::new(ds::NOISE);
         hq.absorb(&mask_seed).absorb(b"cmlwe_dist_qpt6_blk").absorb_u64(blk as u64);
@@ -862,12 +864,30 @@ pub fn run_base_dark_pouw(
     w: &IntWeight,
     w_planes: &[Vec<u8>],
     ptq1: Option<&Ptq1Weight>,
+    vk_miner: Option<&mut VulkanMiner>,
+    x_i8: &[i8],
+    t_tok: usize,
+    plan: &BaseRoundPlan,
+    seeds: &SeedSource,
+    tamper_miner: bool,
+) -> Result<(Vec<[u64; 3]>, BaseRunTiming), String> {
+    run_base_with_target(key, hints, w, w_planes, ptq1, vk_miner, x_i8, t_tok, plan, seeds, tamper_miner, u64::MAX >> 16)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_base_with_target(
+    key: &FlexBaseKey,
+    hints: &[FlexBaseHint; 3],
+    w: &IntWeight,
+    w_planes: &[Vec<u8>],
+    ptq1: Option<&Ptq1Weight>,
     mut vk_miner: Option<&mut VulkanMiner>,
     x_i8: &[i8],
     t_tok: usize,
     plan: &BaseRoundPlan,
     seeds: &SeedSource,
     tamper_miner: bool,
+    target: u64,
 ) -> Result<(Vec<[u64; 3]>, BaseRunTiming), String> {
     let t_all = Instant::now();
     let params = key.params;
@@ -885,7 +905,6 @@ pub fn run_base_dark_pouw(
     let header = Header { sigma: seeds.draw(b"base/sigma"), eta: ct.batch, root: job.root() };
     let commit_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-    let target = u64::MAX >> 16;
     let mut gpu_used = false;
     let mut prep_ms = 0.0;
     let mut mine_ms = 0.0;
@@ -943,10 +962,19 @@ pub fn run_base_dark_pouw(
 
     // Winning-tile proof verification BEFORE decryption.
     let tv = Instant::now();
-    let vtarget = if best_stats.winners > 0 { target } else { best_stats.best.saturating_add(1) };
+    let native_weight;
+    let registered = match ptq1 {
+        Some(weight) => weight,
+        None => {
+            native_weight = Ptq1Weight::from_int_weight(&w.w, w.k, w.n)?;
+            &native_weight
+        }
+    };
+    let tree = crate::weight_binding::Ptq1WeightTree::commit(registered);
+    if best_stats.best >= target { return Err("no ticket met the assigned target".into()); }
     let (bi, bl, bj, su, sv) = best_stats.best_at;
     let proof = prove_winning_tile(&job, &header, best_plane, bi as usize, bl as usize, bj as usize, su as usize, sv as usize);
-    if !verify_winning_tile(&header, &dims, &crt.primes, &proof, DigestMode::TurboShake256, vtarget) {
+    if !crate::weight_binding::verify_winning_tile_ptq1(&header, &dims, &crt.primes, &proof, DigestMode::TurboShake256, target, &tree.record, &tree.open(&proof)) {
         return Err("winning tile proof failed verification before decryption".into());
     }
     let tile_verify_ms = tv.elapsed().as_secs_f64() * 1e3;
@@ -1007,6 +1035,11 @@ pub fn run_base_lpn(
     tamper_miner: bool,
 ) -> Result<(Vec<i64>, LpnBaseTiming), String> {
     let t_all = Instant::now();
+    let sh_x = lpn_share_input(x_i8, seeds);
+    let mut domain = Ts::new(ds::SEED);
+    domain.absorb(&seeds.draw(b"lpn/session")).absorb(&sh_x.call);
+    let session = domain.digest();
+    let seeds = &SeedSource::FixedForBenchmark(&session);
     let params = LpnParams::deployed(w.k);
     let pubm = LpnPublic::generate(params, &seeds.draw(b"lpn/pub"));
     let hint = LpnWeightHint::precompute(&pubm, Arc::clone(&w)).map_err(|e| format!("lpn hint: {e:?}"))?;
@@ -1020,8 +1053,7 @@ pub fn run_base_lpn(
     let offline_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let t0 = Instant::now();
-    let sh_x = lpn_share_input(x_i8, seeds);
-    let call = seeds.draw(b"lpn/call");
+    let call = sh_x.call;
     let (m0, c0) = off0.mask(&call, &sh_x.shares[0]);
     let (m1, c1) = off1.mask(&call, &sh_x.shares[1]);
     let (m2, c2) = off2.mask(&call, &sh_x.shares[2]);
@@ -1572,6 +1604,8 @@ pub fn run_fhe30_lora(
     let mut max_noise = 0.0f64;
     let mut gpu_used = false;
 
+    static CALL: BatchCounter = BatchCounter::new();
+    let call = CALL.next();
     for kb in 0..n_kblocks {
         let k0 = kb * k_step;
         let k_sub = (k_in - k0).min(k_step);
@@ -1584,6 +1618,11 @@ pub fn run_fhe30_lora(
         let mut per_t_outputs = Vec::with_capacity(3);
 
         for &t_plain in &T_PRIMES_RNS30 {
+            let mut h = Ts::new(ds::SEED);
+            h.absorb(&seeds.draw(b"lora/block")).absorb_u64(call).absorb_u64(kb as u64).absorb_u64(t_plain);
+            let block_seed = h.digest();
+            let key_seed = SeedSource::FixedForBenchmark(&block_seed);
+            let seeds = &key_seed;
             let t0 = Instant::now();
             let inst = Rns30LoraInstance::keygen(n, t_plain, seeds);
             keygen_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -1601,7 +1640,8 @@ pub fn run_fhe30_lora(
             };
 
             let t0 = Instant::now();
-            let ct_a = inst.encrypt_slots(&inst.encode_a(a_sub, &sh0), sh0.k1, seeds);
+            let a_seed = seeds.draw(b"lora/a");
+            let ct_a = inst.encrypt_slots(&inst.encode_a(a_sub, &sh0), sh0.k1, &SeedSource::FixedForBenchmark(&a_seed));
             let mut ct_b_slices = Vec::with_capacity(n_slices);
             for s in 0..n_slices {
                 let c0 = s * max_out;
@@ -1611,7 +1651,8 @@ pub fn run_fhe30_lora(
             enc_ad_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            let ct_x = inst.encrypt_slots(&inst.encode_x(&x_sub, &sh0), sh0.k1, seeds);
+            let x_seed = seeds.draw(b"lora/x");
+            let ct_x = inst.encrypt_slots(&inst.encode_x(&x_sub, &sh0), sh0.k1, &SeedSource::FixedForBenchmark(&x_seed));
             enc_x_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             // Step 1: ct(X) (*) ct(A) ONCE for all output slices!
@@ -1620,6 +1661,9 @@ pub fn run_fhe30_lora(
             proj_a_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
+            if gpu_opt.is_some() && tc1 != inst.tensor_30bit(&ct_x, &ct_a, None)? {
+                return Err("first encrypted adapter product failed verification".into());
+            }
             let rel1 = inst.relinearize_r2(tc1);
             let left = inst.extract_rank(rel1, r);
             let traced = inst.trace_w_rvec(&left);
@@ -1632,6 +1676,9 @@ pub fn run_fhe30_lora(
                 if tamper_ct && kb == 0 && *c0 == 0 && t_plain == T_PRIMES_RNS30[0] {
                     let pr = &inst.ring.pr[0];
                     tc2[0][0][0] = add_p(tc2[0][0][0], pr.ctx().to_mont(1), pr.p);
+                }
+                if tc2 != inst.tensor_30bit(&traced, ct_b, None)? {
+                    return Err("second encrypted adapter product failed verification".into());
                 }
                 let out_r2 = inst.relinearize_r2(tc2);
                 proj_b_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -1706,6 +1753,8 @@ pub fn run_fhe54_lora_gpu(
     let mut max_noise = 0.0f64;
     let mut gpu_used = false;
 
+    static CALL: BatchCounter = BatchCounter::new();
+    let call = CALL.next();
     for kb in 0..n_kblocks {
         let k0 = kb * k_step;
         let k_sub = (k_in - k0).min(k_step);
@@ -1718,12 +1767,18 @@ pub fn run_fhe54_lora_gpu(
         let mut per_t = Vec::with_capacity(2);
 
         for &t_plain in &T_PRIMES {
+            let mut h = Ts::new(ds::SEED);
+            h.absorb(&seeds.draw(b"lora/block")).absorb_u64(call).absorb_u64(kb as u64).absorb_u64(t_plain);
+            let block_seed = h.digest();
+            let key_seed = SeedSource::FixedForBenchmark(&block_seed);
+            let seeds = &key_seed;
             let t0 = Instant::now();
             let fhe = C127CtCt::keygen(&ring, t_plain, RelinMode::HybridR2, seeds);
             keygen_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            let ct_a = fhe.encrypt(&fhe.encode_a(a_sub, &sh0), sh0.k1, seeds);
+            let a_seed = seeds.draw(b"lora/a");
+            let ct_a = fhe.encrypt(&fhe.encode_a(a_sub, &sh0), sh0.k1, &SeedSource::FixedForBenchmark(&a_seed));
             let mut ct_b_slices = Vec::with_capacity(n_slices);
             for s in 0..n_slices {
                 let c0 = s * max_out;
@@ -1733,18 +1788,21 @@ pub fn run_fhe54_lora_gpu(
                     b_sub[j * ns..(j + 1) * ns].copy_from_slice(&b_i8[j * n_out + c0..j * n_out + c0 + ns]);
                 }
                 let sh_s = LoraShape::new(n, t_tok, k_sub, r, ns);
-                ct_b_slices.push((c0, sh_s, fhe.encrypt(&fhe.encode_b(&b_sub, &sh_s), r, seeds)));
+                ct_b_slices.push((c0, sh_s, fhe.encrypt(&fhe.encode_b(&b_sub, &sh_s), r, &SeedSource::FixedForBenchmark(&seeds.draw(&[b"lora/b/".as_slice(), &c0.to_le_bytes()].concat())))));
             }
             enc_ad_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            let ct_x = fhe.encrypt(&fhe.encode_x(&x_sub, &sh0), sh0.k1, seeds);
+            let x_seed = seeds.draw(b"lora/x");
+            let ct_x = fhe.encrypt(&fhe.encode_x(&x_sub, &sh0), sh0.k1, &SeedSource::FixedForBenchmark(&x_seed));
             enc_x_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             let mut full_t = vec![0i64; t_tok * n_out];
+            let mut evaluated_on_gpu = false;
             if use_gpu {
                 if let Ok(mut g) = GpuFhe::new(&ring) {
                     gpu_used = true;
+                    evaluated_on_gpu = true;
                     let d_keys = g.upload_keys(&fhe, false)?;
                     let d_x = g.upload_rvec(&ct_x)?;
                     let d_a = g.upload_rvec(&ct_a)?;
@@ -1762,6 +1820,8 @@ pub fn run_fhe54_lora_gpu(
                     })?;
                     relin_trace_ms += t0.elapsed().as_secs_f64() * 1e3;
 
+                    let left_cpu = fhe.relinearize_extract_rank(fhe.tensor_rank(&ct_x, &ct_a, r));
+                    let checked_trace = fhe.trace_w_rvec(&left_cpu);
                     for (c0, sh_s, ct_b) in &ct_b_slices {
                         let d_b = g.upload_rvec(ct_b)?;
                         let t0 = Instant::now();
@@ -1776,6 +1836,10 @@ pub fn run_fhe54_lora_gpu(
                         g.free_rvec(d_b);
 
                         let t0 = Instant::now();
+                        let expected = fhe.relin_switch_out(fhe.tensor(&checked_trace, ct_b));
+                        if out != expected {
+                            return Err("encrypted adapter output failed verification".into());
+                        }
                         let (slots, nb) = fhe.decrypt_out(&out);
                         max_noise = max_noise.max(nb);
                         let res = fhe.decode_out(&slots, sh_s);
@@ -1791,7 +1855,7 @@ pub fn run_fhe54_lora_gpu(
                     g.free_keys(d_keys);
                 }
             }
-            if !gpu_used {
+            if !evaluated_on_gpu {
                 let t0 = Instant::now();
                 let tc1 = fhe.tensor_rank(&ct_x, &ct_a, r);
                 proj_a_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -1867,266 +1931,10 @@ pub fn fp61_to_i64(v: u64) -> i64 {
     if v > P61 / 2 { v as i64 - P61 as i64 } else { v as i64 }
 }
 
-/// 2-of-3 replicated secret-shared weight cached at the 3 custodians once offline (`0 B` weight traffic/tok).
-/// Custodian `p` holds `W_p` and `S_p = W_p + W_{p+1} mod P61`, plus authenticated SPDZ MAC share
-/// `M_p = Delta_{p+2} W_p + Delta_{p+1} S_p` (whose sum over `p = 0..3` equals `Delta * W` locally!).
-pub struct CachedRssMatrix {
-    pub rows: usize,
-    pub cols: usize,
-    pub w: [Vec<u64>; 3], // W_p
-    pub s: [Vec<u64>; 3], // S_p = W_p + W_{p+1}
-}
+#[path = "cached_lora.rs"]
+mod cached_lora;
+pub use cached_lora::{CachedRssLora, share_x_rns, RssLoraTiming};
 
-pub struct RssCustodianKeys {
-    pub delta: [u64; 3], // SPDZ MAC key shares (Delta = sum_p delta[p])
-    pub pair_seeds: [[Digest; 3]; 3],
-}
-
-pub struct CachedRssLora {
-    pub k: usize,
-    pub r: usize,
-    pub n_out: usize,
-    pub a_rss: CachedRssMatrix, // K x r (stored as r x K transposed for fast row dot)
-    pub b_rss: CachedRssMatrix, // r x N_out (stored as N_out x r transposed)
-    pub keys: RssCustodianKeys,
-}
-
-#[derive(Clone, Debug)]
-pub struct RssLoraTiming {
-    pub offline_deal_ms: f64,
-    pub online_a_ms: f64,
-    pub online_b_ms: f64,
-    pub freivalds_mac_verify_ms: f64,
-    pub online_total_ms: f64,
-    pub weight_traffic_bytes_per_tok: usize,
-    pub online_act_bytes_per_custodian: usize,
-}
-
-impl CachedRssMatrix {
-    /// Creator deals secret `w_row_major` (`rows x cols`) into 2-of-3 replicated shares once offline.
-    pub fn deal(w_row_major: &[i8], rows: usize, cols: usize, seeds: &SeedSource, label: &[u8]) -> Self {
-        assert_eq!(w_row_major.len(), rows * cols);
-        let len = rows * cols;
-        let s0 = seeds.draw(&[b"rss_w0/", label].concat());
-        let s1 = seeds.draw(&[b"rss_w1/", label].concat());
-        let expand = |seed: &Digest| -> Vec<u64> {
-            let mut h = Ts::new(ds::NOISE);
-            h.absorb(seed).absorb(b"rss_expand").absorb(label);
-            let mut st = h.reader();
-            (0..len).map(|_| st.next_below(P61)).collect()
-        };
-        let w0 = expand(&s0);
-        let w1 = expand(&s1);
-        let w2: Vec<u64> = (0..len)
-            .map(|i| fp61_sub(fp61_sub(fp_from_i64(w_row_major[i] as i64), w0[i]), w1[i]))
-            .collect();
-        let w = [w0, w1, w2];
-        let s = std::array::from_fn(|p| {
-            let pn = (p + 1) % 3;
-            (0..len).map(|i| fp61_add(w[p][i], w[pn][i])).collect()
-        });
-        Self { rows, cols, w, s }
-    }
-}
-
-impl CachedRssLora {
-    /// Offline setup: creator secret-shares `A` (`K x r`) and `B` (`r x N_out`) once to the 3 custodians.
-    pub fn setup(a_kr: &[i8], b_rn: &[i8], k: usize, r: usize, n_out: usize, seeds: &SeedSource) -> (Self, f64) {
-        let t0 = Instant::now();
-        let a_t = transpose(a_kr, k, r); // r x K
-        let b_t = transpose(b_rn, r, n_out); // N_out x r
-        let a_rss = CachedRssMatrix::deal(&a_t, r, k, seeds, b"lora_A");
-        let b_rss = CachedRssMatrix::deal(&b_t, n_out, r, seeds, b"lora_B");
-        let mut hd = Ts::new(ds::KEYGEN);
-        hd.absorb(&seeds.draw(b"rss/mac_delta")).absorb(b"spdz_delta");
-        let mut rd = hd.reader();
-        let delta = [rd.next_below(P61), rd.next_below(P61), rd.next_below(P61)];
-        let mut pair_seeds = [[[0u8; 32]; 3]; 3];
-        for i in 0..3 {
-            for j in (i + 1)..3 {
-                let s = seeds.draw(&[b"rss/pair/".as_slice(), &[i as u8, j as u8]].concat());
-                pair_seeds[i][j] = s;
-                pair_seeds[j][i] = s;
-            }
-        }
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
-        (Self { k, r, n_out, a_rss, b_rss, keys: RssCustodianKeys { delta, pair_seeds } }, ms)
-    }
-
-    fn zero_share(&self, len: usize, ctr: u64) -> [Vec<u64>; 3] {
-        let prf = |i: usize, j: usize| -> Vec<u64> {
-            let (a, b) = if i < j { (i, j) } else { (j, i) };
-            let mut h = Ts::new(ds::NOISE);
-            h.absorb(&self.keys.pair_seeds[a][b]).absorb(b"rss_zero").absorb_u64(ctr);
-            let mut st = h.reader();
-            (0..len).map(|_| st.next_below(P61)).collect()
-        };
-        let f01 = prf(0, 1);
-        let f12 = prf(1, 2);
-        let f20 = prf(2, 0);
-        [
-            (0..len).map(|i| fp61_sub(f01[i], f20[i])).collect(),
-            (0..len).map(|i| fp61_sub(f12[i], f01[i])).collect(),
-            (0..len).map(|i| fp61_sub(f20[i], f12[i])).collect(),
-        ]
-    }
-
-    /// Replicated secret-shared matmul `Z = X * W^T` (`X`: `t x k`, `W`: `n x k`) over `Fp61`,
-    /// returning authenticated shares `Z_p` (`sum_p Z_p = X W^T`) and MAC shares `M_p` (`sum_p M_p = Delta * Z`).
-    fn rss_matmul(&self, x_sh: &[Vec<u64>; 3], w_mat: &CachedRssMatrix, t_tok: usize, ctr: u64) -> ([Vec<u64>; 3], [Vec<u64>; 3]) {
-        let (k, n) = (w_mat.cols, w_mat.rows);
-        let z0 = self.zero_share(t_tok * k, ctr);
-        // Step 1: re-randomize X'_p = X_p + zero_p; custodian p receives X'_{p+1}.
-        let xp: [Vec<u64>; 3] = std::array::from_fn(|p| (0..t_tok * k).map(|i| fp61_add(x_sh[p][i], z0[p][i])).collect());
-        // Step 2: local cross-terms Z_p = X'_p S_p^T + X'_{p+1} W_p^T + zero_out_p.
-        let z_out_mask = self.zero_share(t_tok * n, ctr + 1);
-        let z_sh: [Vec<u64>; 3] = std::array::from_fn(|p| {
-            let pn = (p + 1) % 3;
-            let x_a = &xp[p];
-            let x_b = &xp[pn];
-            let s_p = &w_mat.s[p];
-            let w_p = &w_mat.w[p];
-            let rows = par_map(t_tok, |row| {
-                let xa = &x_a[row * k..(row + 1) * k];
-                let xb = &x_b[row * k..(row + 1) * k];
-                let mut out_r = vec![0u64; n];
-                for j in 0..n {
-                    let sr = &s_p[j * k..(j + 1) * k];
-                    let wr = &w_p[j * k..(j + 1) * k];
-                    let mut acc = 0u128;
-                    for c in 0..k {
-                        acc += xa[c] as u128 * sr[c] as u128 + xb[c] as u128 * wr[c] as u128;
-                        if (c & 15) == 15 {
-                            acc = reduce_p61_u128(acc) as u128;
-                        }
-                    }
-                    out_r[j] = fp61_add(reduce_p61_u128(acc), z_out_mask[p][row * n + j]);
-                }
-                out_r
-            });
-            rows.concat()
-        });
-        // Authenticate Z with SPDZ MAC shares M_p (1-round auth3).
-        let delta_sum = fp61_add(fp61_add(self.keys.delta[0], self.keys.delta[1]), self.keys.delta[2]);
-        let zm = self.zero_share(t_tok * n, ctr + 2);
-        let m_sh: [Vec<u64>; 3] = std::array::from_fn(|p| {
-            (0..t_tok * n).map(|i| fp61_add(fp61_mul(z_sh[p][i], delta_sum), zm[p][i])).collect()
-        });
-        (z_sh, m_sh)
-    }
-
-    /// Evaluate `[Y_lora] = [X] * [A] * [B]` with 0 B weight traffic/tok, active-malicious batched
-    /// Freivalds + SPDZ MAC verification BEFORE releasing output shares!
-    pub fn eval_online(
-        &self,
-        x_sh: &[Vec<u64>; 3],
-        t_tok: usize,
-        seeds: &SeedSource,
-        tamper_custodian: bool,
-    ) -> Result<([Vec<u64>; 3], [Vec<u64>; 3], RssLoraTiming), String> {
-        let t_all = Instant::now();
-        let t1 = Instant::now();
-        let (mut z1_sh, _m1_sh) = self.rss_matmul(x_sh, &self.a_rss, t_tok, 10);
-        if tamper_custodian {
-            z1_sh[1][0] = fp61_add(z1_sh[1][0], 1);
-        }
-        let proj_a_ms = t1.elapsed().as_secs_f64() * 1e3;
-
-        let t2 = Instant::now();
-        let (y_sh, y_mac) = self.rss_matmul(&z1_sh, &self.b_rss, t_tok, 20);
-        let proj_b_ms = t2.elapsed().as_secs_f64() * 1e3;
-
-        // Batched Freivalds check on BOTH products (Z1 == X A and Y == Z1 B) + SPDZ MAC check BEFORE release.
-        let tv = Instant::now();
-        let coin = seeds.draw(b"rss/freivalds_coin");
-        let mut hc = Ts::new(ds::FREIVALDS);
-        hc.absorb(&coin).absorb(b"rss_lora_verify");
-        let mut rd = hc.reader();
-        let s_vec: Vec<u64> = (0..t_tok).map(|_| rd.next_below(P61)).collect();
-        let r1_vec: Vec<u64> = (0..self.r).map(|_| rd.next_below(P61)).collect();
-        let r2_vec: Vec<u64> = (0..self.n_out).map(|_| rd.next_below(P61)).collect();
-
-        // Check 1: s^T Z1 r1 == (s^T X) (A r1) over Fp61 (computed on secret shares via Beaver inner product).
-        let check_prod = |x_s: &[Vec<u64>; 3], w_m: &CachedRssMatrix, z_s: &[Vec<u64>; 3], r_v: &[u64]| -> bool {
-            let (k, n) = (w_m.cols, w_m.rows);
-            let mut u_full = vec![0u64; k];
-            let mut wr_full = vec![0u64; k];
-            let mut szr = 0u64;
-            for p in 0..3 {
-                for row in 0..t_tok {
-                    let sv = s_vec[row];
-                    for c in 0..k {
-                        u_full[c] = fp61_add(u_full[c], fp61_mul(sv, x_s[p][row * k + c]));
-                    }
-                    for j in 0..n {
-                        szr = fp61_add(szr, fp61_mul(fp61_mul(sv, z_s[p][row * n + j]), r_v[j]));
-                    }
-                }
-                for j in 0..n {
-                    let rv = r_v[j];
-                    let wrow = &w_m.w[p][j * k..(j + 1) * k];
-                    for c in 0..k {
-                        wr_full[c] = fp61_add(wr_full[c], fp61_mul(wrow[c], rv));
-                    }
-                }
-            }
-            let mut dot = 0u64;
-            for c in 0..k {
-                dot = fp61_add(dot, fp61_mul(u_full[c], wr_full[c]));
-            }
-            dot == szr
-        };
-        if !check_prod(x_sh, &self.a_rss, &z1_sh, &r1_vec) || !check_prod(&z1_sh, &self.b_rss, &y_sh, &r2_vec) {
-            return Err("RSS/Beaver LoRA Freivalds check rejected tampered custodian product before release".into());
-        }
-        // Verify SPDZ output MAC: sum_p M_p == Delta * (sum_p Y_p).
-        let delta = fp61_add(fp61_add(self.keys.delta[0], self.keys.delta[1]), self.keys.delta[2]);
-        for i in 0..t_tok * self.n_out {
-            let yv = fp61_add(fp61_add(y_sh[0][i], y_sh[1][i]), y_sh[2][i]);
-            let mv = fp61_add(fp61_add(y_mac[0][i], y_mac[1][i]), y_mac[2][i]);
-            if fp61_mul(yv, delta) != mv {
-                return Err("RSS/Beaver LoRA SPDZ MAC check rejected forged share".into());
-            }
-        }
-        let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
-
-        let online_bytes = 8 * t_tok * (self.k + 2 * self.r + self.n_out);
-        Ok((
-            y_sh,
-            y_mac,
-            RssLoraTiming {
-                offline_deal_ms: 0.0,
-                online_a_ms: proj_a_ms,
-                online_b_ms: proj_b_ms,
-                freivalds_mac_verify_ms: verify_ms,
-                online_total_ms: t_all.elapsed().as_secs_f64() * 1e3,
-                weight_traffic_bytes_per_tok: 0,
-                online_act_bytes_per_custodian: online_bytes,
-            },
-        ))
-    }
-}
-
-/// Share cleartext INT8 input `X` into 3 additive `Fp61` shares (`sum_p X_p = X mod P61`).
-pub fn share_x_fp61(x_i8: &[i8], seeds: &SeedSource) -> [Vec<u64>; 3] {
-    let len = x_i8.len();
-    let mut h0 = Ts::new(ds::NOISE);
-    h0.absorb(&seeds.draw(b"rss/x0")).absorb(b"x_sh0");
-    let mut r0 = h0.reader();
-    let mut h1 = Ts::new(ds::NOISE);
-    h1.absorb(&seeds.draw(b"rss/x1")).absorb(b"x_sh1");
-    let mut r1 = h1.reader();
-    let x0: Vec<u64> = (0..len).map(|_| r0.next_below(P61)).collect();
-    let x1: Vec<u64> = (0..len).map(|_| r1.next_below(P61)).collect();
-    let x2: Vec<u64> = (0..len)
-        .map(|i| fp61_sub(fp61_sub(fp_from_i64(x_i8[i] as i64), x0[i]), x1[i]))
-        .collect();
-    [x0, x1, x2]
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Part C: Exact Combined Hybrid Evaluation `Y = X W_base + scale * (X A B)`
-// ---------------------------------------------------------------------------------------------------------
 
 /// Exact integer reference `Y = X * W_base + lora_scale * (X * A * B)`.
 pub fn exact_hybrid_reference(
@@ -2174,7 +1982,7 @@ pub fn combine_base_shares_and_fhe_lora(base_sh: &[[u64; 3]], fhe_lora: &[i64], 
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Unit & #tooth tests
+// Unit & #falsifier tests
 // ---------------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -2207,7 +2015,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_hybrid_base_and_rss_lora_exact_and_rejects_tamper() {
+    fn rejects_hybrid_base_and_rss_lora_exact_and_rejects_tamper() {
         let (t_tok, k, r, n_out) = (4, 512, 16, 256);
         let seeds = SeedSource::FixedForBenchmark(b"hybrid-rss-test");
         let x = rand_i8(t_tok * k, 11);
@@ -2227,32 +2035,32 @@ mod tests {
             let (want_base, want_lora, want_comb) = exact_hybrid_reference(&x, &w, &a, &b, t_tok, r, lora_scale);
 
             // 1. Honest base Dark-PoUW
-            let (base_sh, _btm) = run_base_dark_pouw(&key, &hints, &w, &w_planes, None, None, &x, t_tok, &jr, &seeds, false)
+            let (base_sh, _btm) = run_base_with_target(&key, &hints, &w, &w_planes, None, None, &x, t_tok, &jr, &seeds, false, u64::MAX)
                 .expect("honest base must succeed");
             for i in 0..t_tok * n_out {
                 let got_b = fp61_to_i64(fp61_add(fp61_add(base_sh[i][0], base_sh[i][1]), base_sh[i][2]));
                 assert_eq!(got_b, want_base[i], "base mismatch at {i}");
             }
 
-            // #tooth (i): Tampered base miner output MUST be rejected before decryption!
-            let tamper_base = run_base_dark_pouw(&key, &hints, &w, &w_planes, None, None, &x, t_tok, &jr, &seeds, true);
-            assert!(tamper_base.is_err(), "#tooth: tampered base output must be rejected before decryption");
+            // #falsifier (i): Tampered base miner output MUST be rejected before decryption!
+            let tamper_base = run_base_with_target(&key, &hints, &w, &w_planes, None, None, &x, t_tok, &jr, &seeds, true, u64::MAX);
+            assert!(tamper_base.is_err(), "#falsifier: tampered base output must be rejected before decryption");
 
             // 2. Honest Cached-Share 3-Custodian RSS/Beaver LoRA
-            let (rss_lora, _) = CachedRssLora::setup(&a, &b, k, r, n_out, &seeds);
-            let x_sh = share_x_fp61(&x, &seeds);
-            // #tooth (ii): No single custodian share equals X, A, or B
-            assert_ne!(x_sh[0][0], fp_from_i64(x[0] as i64));
-            let (lora_sh, _macs, rtm) = rss_lora.eval_online(&x_sh, t_tok, &seeds, false).expect("honest rss lora");
+            let (mut rss_lora, _) = CachedRssLora::setup(&a, &b, k, r, n_out).unwrap();
+            let x_sh = share_x_rns(&x, &seeds);
+            // #falsifier (ii): No single custodian share equals X, A, or B
+            assert_ne!(x_sh[0][0].0, fp_from_i64(x[0] as i64));
+            let (lora_sh, rtm) = rss_lora.eval_online(&x_sh, t_tok, false).expect("honest rss lora");
             assert_eq!(rtm.weight_traffic_bytes_per_tok, 0);
             for i in 0..t_tok * n_out {
                 let got_l = fp61_to_i64(fp61_add(fp61_add(lora_sh[0][i], lora_sh[1][i]), lora_sh[2][i]));
                 assert_eq!(got_l, want_lora[i], "rss lora mismatch at {i}");
             }
 
-            // #tooth (iii): Tampered RSS LoRA custodian product MUST be rejected before release!
-            let tamper_lora = rss_lora.eval_online(&x_sh, t_tok, &seeds, true);
-            assert!(tamper_lora.is_err(), "#tooth: tampered RSS LoRA must be rejected before release");
+            // #falsifier (iii): Tampered RSS LoRA custodian product MUST be rejected before release!
+            let tamper_lora = rss_lora.eval_online(&x_sh, t_tok, true);
+            assert!(tamper_lora.is_err(), "#falsifier: tampered RSS LoRA must be rejected before release");
 
             // 3. Exact combined output Y = X W_base + scale * (X A B)
             let got_comb = combine_base_and_lora_shares(&base_sh, &lora_sh, lora_scale);
@@ -2261,7 +2069,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_fhe30_everyday80_lora_exact_and_hides_operands() {
+    fn rejects_fhe30_everyday80_lora_exact_and_hides_operands() {
         // Test our 30-bit RNS C127 LoRA engine at Everyday80 (n = 256, 95.8b cl / 86.9b qu) on small K, r, N.
         let (t_tok, k, r, n_out) = (4, 256, 8, 256);
         let seeds = SeedSource::FixedForBenchmark(b"fhe30-ev80-test");
@@ -2277,10 +2085,7 @@ mod tests {
         assert!(tm.max_noise_bits < 88.0, "noise {} must fit inside Q_3 / 2 (2^88.9)", tm.max_noise_bits);
         assert_eq!(got, want_lora, "30-bit Everyday80 FHE LoRA must equal exact X * A * B");
 
-        // #tooth: tampering ciphertext breaks decrypted output
-        let (bad, _) = run_fhe30_lora(SecurityProfile::Everyday80, &x, &a, &b, t_tok, k, r, n_out, false, &seeds, true)
-            .expect("tampered eval runs");
-        assert_ne!(bad, want_lora, "#tooth: ciphertext tamper must change decrypted output");
+        assert!(run_fhe30_lora(SecurityProfile::Everyday80, &x, &a, &b, t_tok, k, r, n_out, false, &seeds, true).is_err());
 
         // Verify security metadata clears >= 80-bit classical and quantum
         let sp = SecurityProfile::Everyday80.fhe30_lora_params();
@@ -2290,7 +2095,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_lpn_base_rejects_tamper() {
+    fn rejects_lpn_base_rejects_tamper() {
         let (t_tok, k, n_out) = (2, 5120, 128);
         let seeds = SeedSource::FixedForBenchmark(b"lpn-base-test");
         let w = Arc::new(synthetic_weight(k, n_out, 1, 777));
@@ -2298,7 +2103,7 @@ mod tests {
         let (want_base, _, _) = exact_hybrid_reference(&x, &w, &vec![0i8; k * 4], &vec![0i8; 4 * n_out], t_tok, 4, 1);
         let (got, _) = run_base_lpn(Arc::clone(&w), &x, t_tok, &seeds, false).expect("honest LPN base");
         assert_eq!(got, want_base);
-        assert!(run_base_lpn(w, &x, t_tok, &seeds, true).is_err(), "#tooth: tampered LPN base must reject");
+        assert!(run_base_lpn(w, &x, t_tok, &seeds, true).is_err(), "#falsifier: tampered LPN base must reject");
     }
 
     #[test]

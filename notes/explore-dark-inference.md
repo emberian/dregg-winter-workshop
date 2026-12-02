@@ -11,7 +11,7 @@ There are two dark paths, and their bottlenecks differ.
   mining (11.0), denoise (12.8) and settlement (2.3).
   Source: `notes/bonsai27b-mtp-dark-gpu.md` section 6.
 * **The fully dark 3-custodian layer.** In `bonsai27b_full_layer0_3proc` (verified, 48 tokens, one EPYC-Milan box,
-  `validation/results/bonsai27b_3proc_bb2_dealer_native.json`) the ternary projections are local and cost 0 bytes
+  `validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json`) the ternary projections are local and cost 0 bytes
   and 3.6 s. The stages built on spline gates (SiLU, exp, rsqrt, sigmoid) take 35.6 s of the 44.7 s summed
   stage time (80%); the four largest are `silu_mlp` 14.7 s and 1.09 GB, `silu_conv` 6.3 s, `gated_norm` 6.1 s and
   `decay_exp` 5.2 s. Each SwiGLU element costs about 1.3 KB of custodian-0 traffic, for three
@@ -236,7 +236,7 @@ Bonsai layer 0, MLP output against f32, over the same passages (2,240 tokens):
 for `omega^-mid` (binding the DPF point) and for the range of `high`, two DPF keys and the one-hot check
 (`crates/dark-nonlin/src/wrapfree_lut.rs`, `CostModel`). At the per-bit cost of this repo's dealt bits, that is
 about 2.2 to 2.7 KB offline and about 70 B online per gate. Today's verified path costs 1,304 B per SwiGLU element,
-544 B of it online (`bonsai27b_3proc_bb2_dealer_native.json`). So the fused gate's protocol ideal is about 5x
+544 B of it online (`bonsai27b_3proc_epyc_milan_dealer_native.json`). So the fused gate's protocol ideal is about 5x
 lighter online, about 2x heavier in total, and the extra bytes are input-independent.
 
 **Compute.** `bench_wrapfree_lut` times the core (dealing, plus both evaluators' `EvalFull` and table dot product)

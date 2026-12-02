@@ -9,7 +9,7 @@ use super::layer_rns::{MlpR, NormSite, PlanR, ProjR, Sites};
 use super::model::*;
 use super::model_rns::{step, traffic, HeadR, LayerR, ModelR, ModelState};
 use super::mpc::ring::linear::Codes;
-use super::mpc::ring::{Arith, Aw, Zm};
+use super::mpc::ring::{Arith, Aw, ZmExt2};
 use super::mpc::Party;
 use super::net::*;
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
@@ -159,16 +159,16 @@ pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize, calib: Option<&P
         let (t0, (on0, off0, r0)) = (Instant::now(), traffic(&p));
         // masked input: pair-seeded RHOS (0 custodian rounds, never reveals Delta), public x0 - rho back
         p.net.set_stage("input_auth");
-        let x0 = p.recv_masked_input_r::<Zm>(t * D, &format!("full/{k}"))?;
+        let x0 = p.recv_masked_input_r::<ZmExt2>(t * D, &format!("full/{k}"))?;
         let idx = step(&mut p, &model, &mut st, &tabs, &x0);
         p.flush();
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         let mut iv = idx.v.clone();
         if p.fire("output") {
-            iv[0] = Zm::add(iv[0], Zm::from_i128(1));
+            iv[0] = ZmExt2::add(iv[0], ZmExt2::from_i128(1));
         }
-        p.open_to_client_r::<Zm>("y", 0, &iv);
-        p.send_output_macs_r::<Zm>(&idx);
+        p.open_to_client_r::<ZmExt2>("y", 0, &iv);
+        p.send_output_macs_r::<ZmExt2>(&idx);
         let (on1, off1, r1) = traffic(&p);
         steps.push(format!("{{\"tokens\":{t},\"ms\":{ms:.1},\"online_sent\":{},\"offline_sent\":{},\"rounds\":{}}}", on1 - on0, off1 - off0, r1 - r0));
     }
@@ -224,7 +224,7 @@ pub fn client_step(links: &mut [Link], x: &[f32]) -> Result<ClientStep, String> 
 }
 
 #[allow(dead_code)]
-fn _types(_: Aw<Zm>) {}
+fn _types(_: Aw<ZmExt2>) {}
 
 /// The outcome of one generation run at the client.
 pub struct GenRun {
@@ -462,7 +462,7 @@ pub fn full_client(args: &[String]) -> Result<(), String> {
     };
     let opt_f = |v: Option<f64>| v.map(|x| format!("{x:.6}")).unwrap_or_else(|| "null".into());
     let json = format!(
-        "{{\n\"benchmark\":\"bonsai27b_full_model_3proc\",\n\"layers\":{nlayers},\n\"prompt_tokens\":{tp},\n\"generated_tokens\":{n_new},\n\"prompt_ids\":{:?},\n\"tokens\":{:?},\n\"reference_tokens\":{},\n\"reference_margins\":{},\n\"agreeing_prefix\":{},\n\"token_mismatch_count\":{},\n\"prefill_max_logit_gap\":{},\n\"prefill_logit_cosine\":{},\n\"prefill_argmax_mpc\":{},\n\"prefill_argmax_ref\":{},\n\"client_mac_ok\":{:?},\n\"client_step_ms\":{:?},\n\"mpc_prefill_ms\":{mpc_prefill_ms:.1},\n\"mpc_prefill_s_per_tok\":{mpc_prefill_s_per_tok:.6},\n\"mpc_decode_ms\":{mpc_decode_ms:?},\n\"mpc_decode_s_per_tok_mean\":{},\n\"reference_prefill_ms\":{},\n\"reference_prefill_s_per_tok\":{},\n\"reference_decode_ms\":{},\n\"reference_decode_s_per_tok_mean\":{},\n\"prefill_slowdown_ratio\":{},\n\"decode_slowdown_ratio\":{},\n\"wall_ms\":{:.1},\n\"threads\":{threads},\n\"ref_threads\":{ref_threads},\n\"deviation\":{:?},\n\"debug_layers\":[{}],\n\"custodians\":[{}]\n}}\n",
+        "{{\n\"benchmark\":\"bonsai27b_full_model_3proc\",\n\"mac_ring\":\"zm_ext2\",\n\"layers\":{nlayers},\n\"prompt_tokens\":{tp},\n\"generated_tokens\":{n_new},\n\"prompt_ids\":{:?},\n\"tokens\":{:?},\n\"reference_tokens\":{},\n\"reference_margins\":{},\n\"agreeing_prefix\":{},\n\"token_mismatch_count\":{},\n\"prefill_max_logit_gap\":{},\n\"prefill_logit_cosine\":{},\n\"prefill_argmax_mpc\":{},\n\"prefill_argmax_ref\":{},\n\"client_mac_ok\":{:?},\n\"client_step_ms\":{:?},\n\"mpc_prefill_ms\":{mpc_prefill_ms:.1},\n\"mpc_prefill_s_per_tok\":{mpc_prefill_s_per_tok:.6},\n\"mpc_decode_ms\":{mpc_decode_ms:?},\n\"mpc_decode_s_per_tok_mean\":{},\n\"reference_prefill_ms\":{},\n\"reference_prefill_s_per_tok\":{},\n\"reference_decode_ms\":{},\n\"reference_decode_s_per_tok_mean\":{},\n\"prefill_slowdown_ratio\":{},\n\"decode_slowdown_ratio\":{},\n\"wall_ms\":{:.1},\n\"threads\":{threads},\n\"ref_threads\":{ref_threads},\n\"deviation\":{:?},\n\"debug_layers\":[{}],\n\"custodians\":[{}]\n}}\n",
         prompt,
         run.tokens,
         reference.as_ref().map(|g| format!("{:?}", g.ids)).unwrap_or("null".into()),
@@ -552,9 +552,9 @@ struct AttnRns {
 }
 
 impl super::model_rns::AttnMixer for AttnRns {
-    fn mix(&mut self, p: &mut Party, x0: &Aw<Zm>) -> Aw<Zm> {
+    fn mix(&mut self, p: &mut Party, x0: &Aw<ZmExt2>) -> Aw<ZmExt2> {
         let pos0 = self.cache.len();
-        let y = super::attn_rns::run_attn_mixer_rns(p, &self.w, &x0.to_au2(), &mut self.cache, pos0);
+        let y = super::attn_rns::run_attn_mixer_rns(p, &self.w, &x0.to_au2_ext(), &mut self.cache, pos0);
         (&y).into()
     }
 }

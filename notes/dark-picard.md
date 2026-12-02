@@ -4,7 +4,7 @@
 
 The 3-party engine evaluates layer `l + 1` only after every communication round of layer `l` has finished. One
 Bonsai 27B Gated-DeltaNet layer takes about 1,600 exchange rounds in `bonsai27b_full_layer0_3proc`
-(`validation/results/bonsai27b_3proc_bb2_dealer_native.json`, summed stage `rounds`), so the sequential round count
+(`validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json`, summed stage `rounds`), so the sequential round count
 of a token is `L * r_layer`. The proposal reads the residual stack `y_l = y_{l-1} + D_l(y_{l-1})` as one fixed-point
 equation over the whole trajectory `Y = (y_1 .. y_L)` and solves it by Picard iteration, optionally with Anderson
 acceleration and a warm start from the previous token's trajectory. Each iteration evaluates all `L` layers at once,

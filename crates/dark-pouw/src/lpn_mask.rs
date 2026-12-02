@@ -211,8 +211,8 @@ pub enum LpnReject {
     Weight,
     /// An entry of `Y` or of a custodian message is not in `[0, p)`.
     Range,
-    /// A Freivalds probe failed on row `row`; the key is retired.
-    Probe { row: usize, probe: usize },
+    /// Verification failed. The key is retired before returning this error.
+    Probe,
     /// This key rejected a product before and settles nothing more.
     Retired,
     /// The partials are not one per custodian `0, 1, 2`.
@@ -623,7 +623,22 @@ impl LpnSettleKey {
     /// Independent verification by custodian pair `S_pair = {pair, (pair + 1) % 3}` using ONLY `pair_r[pair]` and
     /// `pair_wr[pair]` (never revealed to custodian `(pair + 2) % 3`).
     pub fn verify_pair(&self, pair: usize, msgs: [&MaskedMsg; 3], y: &[u32], t_tok: usize) -> Result<(), LpnReject> {
-        assert!(pair < 3);
+        let mut retired = self.retired.lock().expect("settle key lock poisoned");
+        if *retired {
+            return Err(LpnReject::Retired);
+        }
+        let result = self.check_pair(pair, msgs, y, t_tok);
+        if result.is_err() {
+            *retired = true;
+            return Err(LpnReject::Probe);
+        }
+        Ok(())
+    }
+
+    fn check_pair(&self, pair: usize, msgs: [&MaskedMsg; 3], y: &[u32], t_tok: usize) -> Result<(), LpnReject> {
+        if pair >= 3 {
+            return Err(LpnReject::Parties);
+        }
         let (k, n) = (self.k, self.n);
         if msgs.iter().enumerate().any(|(c, m)| m.party != c) {
             return Err(LpnReject::Parties);
@@ -631,26 +646,24 @@ impl LpnSettleKey {
         if msgs.iter().any(|m| m.call != msgs[0].call) {
             return Err(LpnReject::Call);
         }
-        if y.len() != t_tok * n || msgs.iter().any(|m| m.data.len() != t_tok * k) {
+        if t_tok.checked_mul(n) != Some(y.len()) || msgs.iter().any(|m| t_tok.checked_mul(k) != Some(m.data.len())) {
             return Err(LpnReject::Shape);
         }
         if y.iter().any(|&v| v as u64 >= P31) || msgs.iter().any(|m| m.data.iter().any(|&v| v as u64 >= P31)) {
             return Err(LpnReject::Range);
         }
-        let probes = self.pair_r[pair].len();
+        let mut mismatch = 0u64;
         for i in 0..t_tok {
-            for (l, (rl, wrl)) in self.pair_r[pair].iter().zip(&self.pair_wr[pair]).enumerate() {
+            for (rl, wrl) in self.pair_r[pair].iter().zip(&self.pair_wr[pair]) {
                 let lhs = (y[i * n..(i + 1) * n].iter().zip(rl).map(|(&a, &b)| a as u128 * b as u128).sum::<u128>() % P31 as u128) as u64;
                 let rhs = msgs.iter().fold(0u64, |acc, m| {
                     let d = (m.data[i * k..(i + 1) * k].iter().zip(wrl).map(|(&a, &b)| a as u128 * b as u128).sum::<u128>() % P31 as u128) as u64;
                     add31(acc, d)
                 });
-                if lhs != rhs {
-                    return Err(LpnReject::Probe { row: i, probe: pair * probes + l });
-                }
+                mismatch |= lhs ^ rhs;
             }
         }
-        Ok(())
+        if mismatch == 0 { Ok(()) } else { Err(LpnReject::Probe) }
     }
 
     fn mask_y_for_party0(&self, call: &Digest, batches: [u64; 3], y: &[u32]) -> (Vec<u32>, Digest) {
@@ -677,11 +690,9 @@ impl LpnSettleKey {
             return Err(LpnReject::Retired);
         }
         let res = self.residuals(partials, &y, t_tok)?;
-        let probes = self.pair_r[0].len();
-        let per_row = 3 * probes;
-        if let Some(pos) = res.iter().position(|&e| e != 0) {
+        if res.iter().fold(0, |a, &b| a | b) != 0 {
             *retired = true;
-            return Err(LpnReject::Probe { row: pos / per_row, probe: pos % per_row });
+            return Err(LpnReject::Probe);
         }
         let batches = [partials[0].batch, partials[1].batch, partials[2].batch];
         let (y_masked_0, mask12_seed) = self.mask_y_for_party0(&partials[0].call, batches, &y);
@@ -879,7 +890,7 @@ mod tests {
         let mut y = r.y.clone();
         y[n + 5] = add31(y[n + 5] as u64, 1) as u32;
         let real = LpnSettleKey::generate(&r.hint, &seeds);
-        assert!(matches!(settle(&real, &r.msgs, y.clone(), t_tok), Err(LpnReject::Probe { row: 1, .. })));
+        assert!(matches!(settle(&real, &r.msgs, y.clone(), t_tok), Err(LpnReject::Probe)));
         assert_eq!(settle(&real, &r.msgs, r.y.clone(), t_tok).err(), Some(LpnReject::Retired));
         let weak = LpnSettleKey::generate_weakened(&r.hint, &seeds, 0);
         let s = settle(&weak, &r.msgs, y, t_tok).expect("no probes: accepts");
@@ -1205,7 +1216,7 @@ mod tests {
         dy
     }
 
-    /// #tooth (a): Miner + 1 corrupt custodian `c` know all `2 * LPN_PROBES = 8` probes of pairs `S_c` and `S_{c-1}`
+    /// #falsifier (a): Miner + 1 corrupt custodian `c` know all `2 * LPN_PROBES = 8` probes of pairs `S_c` and `S_{c-1}`
     /// and construct a nonzero forgery `dY` in their common nullspace. A weakened checker checking only `c`'s pairs
     /// accepts `Y + dY` with 100% probability and corrupts the reconstructed output; the real pair-coheld `settle`
     /// rejects `Y + dY` at the honest pair `S_{(c+1)%3}` and immediately retires the key.
@@ -1234,12 +1245,13 @@ mod tests {
             // Honest pair rejects `y_forged` directly:
             assert!(matches!(
                 key.verify_pair(p_honest, [&r.msgs[0], &r.msgs[1], &r.msgs[2]], &y_forged, t_tok),
-                Err(LpnReject::Probe { row: 0, probe }) if probe / LPN_PROBES == p_honest
+                Err(LpnReject::Probe)
             ));
-            // Real `settle` rejects at the honest pair and retires `key`:
+            assert_eq!(key.verify_pair(p_own, [&r.msgs[0], &r.msgs[1], &r.msgs[2]], &r.y, t_tok), Err(LpnReject::Retired));
+            // The failing pair retired the key before another query could use it.
             let err = settle(&key, &r.msgs, y_forged.clone(), t_tok).err();
             assert!(
-                matches!(err, Some(LpnReject::Probe { row: 0, probe }) if probe / LPN_PROBES == p_honest),
+                matches!(err, Some(LpnReject::Retired)),
                 "corrupt={corrupt}: expected honest pair {p_honest} rejection, got {err:?}"
             );
             assert!(key.is_retired());
@@ -1252,7 +1264,7 @@ mod tests {
         }
     }
 
-    /// #tooth (c): On a full-row-rank `W` with `N >= K` (`gate|up` shape), raw `Y = X' W mod p` lets Custodian 0
+    /// #falsifier (c): On a full-row-rank `W` with `N >= K` (`gate|up` shape), raw `Y = X' W mod p` lets Custodian 0
     /// right-invert `W` to recover 100% of `X'`. With pair `{1,2}`'s `m_{12}` masking, `s.masked_y_for_party0()` is
     /// uniform to Custodian 0 (right-inversion completely fails), two batches of the same call get independent masks,
     /// and the three unmasked shares still reconstruct `X W` identically.
@@ -1299,7 +1311,7 @@ mod tests {
         assert_ne!(diff_masked, diff_raw, "m12 must not cancel across batches of the same call");
     }
 
-    /// #tooth (d): `share_input` mixes a monotone counter so consecutive calls under the exact same
+    /// #falsifier (d): `share_input` mixes a monotone counter so consecutive calls under the exact same
     /// `SeedSource::FixedForBenchmark` produce strictly distinct `call` IDs and distinct additive shares, while still
     /// reconstructing `X` identically.
     #[test]

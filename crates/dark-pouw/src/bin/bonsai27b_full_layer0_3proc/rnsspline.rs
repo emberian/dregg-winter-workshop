@@ -3034,7 +3034,7 @@ mod tests {
     /// Out-of-window inputs abort instead of silently wrapping (`g_guard = 0` and `w - g_wrap = 0` in `batch_zero2`,
     /// 0 extra rounds): covers both regular tables (`F > 0`, bottom guard `-2^F`, top guard `K * 2^F`, ring wrap
     /// `valid + 2^(R+1)`, large positive/negative wrap) and one-tick tables (`F = 0`, `-1`, `K`, `2 K + 7`).
-    /// With `--weaken range` (`weaken_range: true`), wrapped inputs silently return the wrapped table value (`#tooth`).
+    /// With `--weaken range` (`weaken_range: true`), wrapped inputs silently return the wrapped table value (`#falsifier`).
     #[test]
     fn spline_v2_aborts_on_out_of_window_inputs_tooth() {
         let tab = steep_table(); // [-4, 4), K = 64, F = 16, R = 22, R_dpf = 23, tick = 2^-19

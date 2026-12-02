@@ -9,14 +9,14 @@ Lean 4.36.0 mechanization of `Dark-PoUW` (building on Komargodski–Weinstein
 `arXiv:2502.13065`):
 1. `skinny_denoise_exact`: exact `4 n^2 r` denoising over any noncommutative ring.
 2. `prime_ozaki18_crt_injective` & `prime8_covers_q40_int8_k5120`: exact CRT injectivity for
-   18-plane `p61` (`ct × ct`) and 8-plane `Q40` (`ct × pub W`), plus `#tooth` refutations for
+   18-plane `p61` (`ct × ct`) and 8-plane `Q40` (`ct × pub W`), plus `#falsifier` refutations for
    17-plane `p61`, 6-plane non-RNS `Q40`, and 2-plane unstructured PVW (`q = 60,491`).
 3. `marginal_tile_uniform_bijection_mat`: `GL_r` unit conditioning gives exact tile bijection,
-   paired with `#tooth` falsifiers (`Z_256` even-det collision, `Z_256` `3/4` parity bias,
+   paired with `#falsifier` falsifiers (`Z_256` even-det collision, `Z_256` `3/4` parity bias,
    naive `F_251` zero bias, `E_R = I` transcript collapse, and Appendix A `R = H D` break).
 4. Hardware-symmetry cost model (`Step`), `stacked_cheater_strictly_beats_naive_zero`,
    `overhead_amgm` (`2 * sqrt(6 * rho / n)` hash floor), and `honest_dominates_iff_fee_exceeds_overhead`.
-5. `public_freivalds_sound_ratProb` (`0` secret-key calls) + reaction-oracle `#tooth` theorems.
+5. `public_freivalds_sound_ratProb` (`0` secret-key calls) + reaction-oracle `#falsifier` theorems.
 -/
 
 namespace Hfhss.DarkPouw
@@ -207,7 +207,7 @@ theorem mat_mul_one [Semiring R] {m n : Nat} (A : Mat R m n) : A * matOne (R := 
 
 end SumsAndMatrices
 
-/-! ## 2. All-Prime Ozaki-II CRT Bases & Exact `#tooth` Range Boundaries -/
+/-! ## 2. All-Prime Ozaki-II CRT Bases & Exact `#falsifier` Range Boundaries -/
 
 def primeOzaki18 : List Nat :=
   [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167, 163, 157]
@@ -277,12 +277,12 @@ theorem prime_ozaki18_crt_injective :
 theorem prime8_covers_q40_int8_k5120 :
     2 * 5120 * (2 ^ 39) * 127 < prodList primeOzaki8 := by decide
 
-/-- **#tooth**: 6 Ozaki planes (`2^47.32`) do NOT cover non-RNS `Q40 × INT8` at `K = 5120` (`2^59.31`). -/
-theorem tooth_prime6_fails_q40_int8_k5120 :
+/-- **#falsifier**: 6 Ozaki planes (`2^47.32`) do NOT cover non-RNS `Q40 × INT8` at `K = 5120` (`2^59.31`). -/
+theorem rejects_prime6_fails_q40_int8_k5120 :
     ¬ (2 * 5120 * (2 ^ 39) * 127 < prodList primeOzaki6) := by decide
 
-/-- **#tooth**: 2-plane unstructured PVW (`q = 251 * 241 = 60,491`) overflows `INT8 × INT8` at `K = 5120`. -/
-theorem tooth_pvw2_overflows_int8_k5120 :
+/-- **#falsifier**: 2-plane unstructured PVW (`q = 251 * 241 = 60,491`) overflows `INT8 × INT8` at `K = 5120`. -/
+theorem rejects_pvw2_overflows_int8_k5120 :
     251 * 241 < 5120 * 127 * 127 ∧ 251 * 241 < 5120 * 127 := by decide
 
 /-- Tier-1 `ct × pub W` native 6-prime RNS (`Q_PT6 = prodList primeOzaki6`, `Δ = 2^20`, `K = 4096`):
@@ -293,18 +293,18 @@ theorem tier1_6plane_rns_zero_worstcase_failure_k4096 :
 
 theorem prime9_covers_q28_n4096 : 2 * 4096 * (268435399 / 2) ^ 2 < prodList primeOzaki9 := by decide
 
-/-- **#tooth**: 8 primes (`2^62.84`) fail centered `Q28 = 268,435,399` at `n = 256` (`2^63.00`). -/
-theorem tooth_prime8_fails_q28_n256 :
+/-- **#falsifier**: 8 primes (`2^62.84`) fail centered `Q28 = 268,435,399` at `n = 256` (`2^63.00`). -/
+theorem rejects_prime8_fails_q28_n256 :
     ¬ (2 * 256 * (268435399 / 2) ^ 2 < prodList primeOzaki8) := by decide
 
-/-- **#tooth**: 17 primes fall below `2 · 256 · (p61 - 1)^2` and cap centered `p61` at `K = 694`. -/
-theorem tooth_prime_ozaki17_insufficient :
+/-- **#falsifier**: 17 primes fall below `2 · 256 · (p61 - 1)^2` and cap centered `p61` at `K = 694`. -/
+theorem rejects_prime_ozaki17_insufficient :
     prodList primeOzaki17 < 2 * 256 * (p61 - 1) ^ 2 ∧
     2 * (694 * ((p61 - 1) / 2) ^ 2) < prodList primeOzaki17 ∧
     prodList primeOzaki17 ≤ 2 * (695 * ((p61 - 1) / 2) ^ 2) := by decide
 
-/-- **#tooth**: explicit collision over 17 primes inside the `K = 8192` centered `p61` range. -/
-theorem tooth_prime_ozaki17_collision_n8192 :
+/-- **#falsifier**: explicit collision over 17 primes inside the `K = 8192` centered `p61` range. -/
+theorem rejects_prime_ozaki17_collision_n8192 :
     ∃ x y : Int, x ≠ y ∧
       x.natAbs ≤ 8192 * ((p61 - 1) / 2) ^ 2 ∧ y.natAbs ≤ 8192 * ((p61 - 1) / 2) ^ 2 ∧
       ∀ m ∈ primeOzaki17, x % (m : Int) = y % (m : Int) := by
@@ -348,30 +348,30 @@ theorem marginal_tile_uniform_bijection_mat [Ring R] {m r : Nat} (A : Mat R m r)
     rw [mat_mul_assoc, h.2, mat_mul_one]
     exact mat_ext (fun i j => add_sub_cancel'' (A i j) (V i j))
 
-/-- **#tooth (`tooth_identity_units_collapse`)**: Marginal uniformity alone is NOT transcript
+/-- **#falsifier (`rejects_identity_units_collapse`)**: Marginal uniformity alone is NOT transcript
     hardness! Setting `E_{R,l} = F_{L,l} = 1` makes every input tile exactly uniform, yet for
     `A = B = 0` all `l` produce the identical tile `U * V` (`(n/r)^3` tickets in `(n/r)^2` work). -/
-theorem tooth_identity_units_collapse [Ring R] {L : Type} (U V : R) (ER FL : L → R)
+theorem rejects_identity_units_collapse [Ring R] {L : Type} (U V : R) (ER FL : L → R)
     (h1 : ∀ l, ER l = 1) (h2 : ∀ l, FL l = 1) (l₁ l₂ : L) :
     (0 + U * ER l₁) * (0 + FL l₁ * V) = (0 + U * ER l₂) * (0 + FL l₂ * V) := by
   rw [h1, h1, h2, h2]
 
-/-- **#tooth (`r = 0`)**: With zero noise, the transcript is seed-independent (pre-mineable). -/
-theorem tooth_r0_transcript_seed_independent [Ring R] {S : Type} (EL ER FL FR : S → R)
+/-- **#falsifier (`r = 0`)**: With zero noise, the transcript is seed-independent (pre-mineable). -/
+theorem rejects_r0_transcript_seed_independent [Ring R] {S : Type} (EL ER FL FR : S → R)
     (h0 : ∀ s, EL s = 0) (h0' : ∀ s, FL s = 0) (A B : R) (s₁ s₂ : S) :
     (A + EL s₁ * ER s₁) * (B + FL s₁ * FR s₁) = (A + EL s₂ * ER s₂) * (B + FL s₂ * FR s₂) := by
   rw [h0 s₁, h0 s₂, h0' s₁, h0' s₂,
       Semiring.zero_mul, Semiring.zero_mul, Semiring.zero_mul, Semiring.zero_mul]
 
-/-- **#tooth (Unbound noise / VZ25 ordering)**: If noise `(E, F)` is sampled before `(A, B)` are
+/-- **#falsifier (Unbound noise / VZ25 ordering)**: If noise `(E, F)` is sampled before `(A, B)` are
     committed in `root_AB`, a malicious miner picks `A = -E, B = -F` and collapses `(A+E)(B+F) = 0`. -/
-theorem tooth_unbound_noise_cancelled [Ring R] {S : Type} (E F : S → R) (s : S) :
+theorem rejects_unbound_noise_cancelled [Ring R] {S : Type} (E F : S → R) (s : S) :
     ∃ A B : R, (A + E s) * (B + F s) = 0 :=
   ⟨-(E s), -(F s), by rw [Ring.neg_add_cancel, Semiring.zero_mul]⟩
 
-/-- **#tooth (Appendix A `R = H * D` seed-independence refutation)**: When tile projector `P`
+/-- **#falsifier (Appendix A `R = H * D` seed-independence refutation)**: When tile projector `P`
     commutes with block-diagonal `D` (`d | r`), `(A H D) P (D⁻¹ H⁻¹ B) = A H P H⁻¹ B` — independent of `D`! -/
-theorem tooth_selfcancel_aligned_seed_independent [Ring R]
+theorem rejects_selfcancel_aligned_seed_independent [Ring R]
     (A B H Hi D Di P : R) (hD : D * Di = 1) (hc : D * P = P * D) :
     ((A * (H * D)) * P) * ((Di * Hi) * B) = ((A * H) * P) * (Hi * B) := by
   have e : D * (P * Di) = P := by rw [← Semiring.mul_assoc, hc, Semiring.mul_assoc, hD, Semiring.mul_one]
@@ -398,9 +398,9 @@ theorem mat2_ext {α : Type} {M N : Mat α 2 2}
     | ⟨_ + 2, h⟩, _ => absurd h (by omega)
     | _, ⟨_ + 2, h⟩ => absurd h (by omega))
 
-/-- **#tooth (`Z_256` fails bijection on even determinants)**: `ER = [[1,1],[1,3]]` (`det = 2`)
+/-- **#falsifier (`Z_256` fails bijection on even determinants)**: `ER = [[1,1],[1,3]]` (`det = 2`)
     maps distinct `U = 0` and `U' = [[128,128],[0,0]]` to the same tile over `Z_256`. -/
-theorem tooth_z256_tile_not_injective :
+theorem rejects_z256_tile_not_injective :
     let ER : Mat (Fin 256) 2 2 := mat2 1 1 1 3
     let A : Mat (Fin 256) 2 2 := mat2 1 2 3 4
     let U : Mat (Fin 256) 2 2 := mat2 0 0 0 0
@@ -411,7 +411,7 @@ theorem tooth_z256_tile_not_injective :
     fun h => absurd (congrFun (congrFun h 0) 0) (by decide),
     mat2_ext (by decide) (by decide) (by decide) (by decide)⟩
 
-theorem tooth_z255_tile_not_injective :
+theorem rejects_z255_tile_not_injective :
     let ER : Mat (Fin 255) 2 2 := mat2 1 1 1 4
     let A : Mat (Fin 255) 2 2 := mat2 1 2 3 4
     let U : Mat (Fin 255) 2 2 := mat2 0 0 0 0
@@ -435,12 +435,12 @@ def pairCount (m : Nat) (f : Nat → Nat → Bool) : Nat :=
   (List.range m).foldl
     (fun acc x => (List.range m).foldl (fun acc y => if f x y then acc + 1 else acc) acc) 0
 
-/-- **#tooth (`Z_256` LSB parity bias)**: `x * y mod 256` is even `49,152 / 65,536 = 3/4` of the time. -/
-theorem tooth_composite256_lsb_bias :
+/-- **#falsifier (`Z_256` LSB parity bias)**: `x * y mod 256` is even `49,152 / 65,536 = 3/4` of the time. -/
+theorem rejects_composite256_lsb_bias :
     pairCount 256 (fun x y => (x * y) % 256 % 2 == 0) = 49152 := by decide +kernel
 
-/-- **#tooth (Naive `F_251` zero bias without `GL_r` conditioning)**: `0` has `501 ≠ 251` preimages. -/
-theorem tooth_prime251_naive_zero_bias :
+/-- **#falsifier (Naive `F_251` zero bias without `GL_r` conditioning)**: `0` has `501 ≠ 251` preimages. -/
+theorem rejects_prime251_naive_zero_bias :
     pairCount 251 (fun x y => (x * y) % 251 == 0) = 501 ∧ 501 ≠ 251 := ⟨by decide +kernel, by decide⟩
 
 /-! ## 4. Hardware-Symmetry Cost Model, Stacked-`H_{i,l}` Cheater, `overhead_amgm`, & Economic Dominance -/
@@ -483,8 +483,8 @@ private theorem nrn_eq (n r : Nat) : n * r * n = n * n * r := by
 private theorem rnn_eq (n r : Nat) : r * n * n = n * n * r := by
   rw [Nat.mul_comm r n, Nat.mul_assoc, Nat.mul_comm r n, ← Nat.mul_assoc]
 
-/-- **#tooth**: Dense full-rank blinding (`r = n`) incurs `3×` cheater work. -/
-theorem tooth_dense_blinding_three_x_waste (n : Nat) :
+/-- **#falsifier**: Dense full-rank blinding (`r = n`) incurs `3×` cheater work. -/
+theorem rejects_dense_blinding_three_x_waste (n : Nat) :
     scheduleCost 1 (denseHonestSchedule n) = 3 * scheduleCost 1 (denseZeroSchedule n) := by
   simp only [scheduleCost, denseHonestSchedule, denseZeroSchedule, Step.cost]
   omega
@@ -550,8 +550,8 @@ theorem overhead_amgm (r n rho : Nat) :
   rw [Nat.pow_two, hlhs]
   exact hsqNat (6 * (r * r)) (rho * n)
 
-/-- **#tooth**: At `n = 4096, rho = 10`, usefulness overhead `6r/n + rho/r ≥ 24%` for EVERY `r`! -/
-theorem tooth_overhead_floor_n4096_rho10 :
+/-- **#falsifier**: At `n = 4096, rho = 10`, usefulness overhead `6r/n + rho/r ≥ 24%` for EVERY `r`! -/
+theorem rejects_overhead_floor_n4096_rho10 :
     ((List.range 4097).all fun r => decide (24 * (r * 4096) ≤ 100 * (6 * r * r + 10 * 4096))) = true := by
   decide +kernel
 
@@ -895,8 +895,8 @@ set_option exponentiation.threshold 512 in
 /-- Single-shot `B61Ext5` (`GF(p61^5)`) settlement check exceeds `304`-bit soundness! -/
 theorem b61ext5_card_gt_2pow_304 : 2 ^ 304 < p61 ^ 5 := by decide
 
-/-- **#tooth (`Z_256` Freivalds zero-divisor failure)**: `C = [[128]] ≠ [[0]]` passes `1/2 > 1/256`! -/
-theorem tooth_freivalds_z256_half_error :
+/-- **#falsifier (`Z_256` Freivalds zero-divisor failure)**: `C = [[128]] ≠ [[0]]` passes `1/2 > 1/256`! -/
+theorem rejects_freivalds_z256_half_error :
     let A : Mat (Fin 256) 1 1 := fun _ _ => 1
     let B : Mat (Fin 256) 1 1 := fun _ _ => 0
     let C : Mat (Fin 256) 1 1 := fun _ _ => 128
@@ -909,25 +909,25 @@ theorem tooth_freivalds_z256_half_error :
   show ¬ (vecCount 256 1 (freivaldsAccept A B C) * 256 ≤ 1 * 256 ^ 1)
   rw [hc]; decide
 
-/-- **#tooth (Bilinear `u^T D v` vs one-sided `D v`)**: Bilinear errs `(2p - 1) / p^2`, not `1/p`! -/
-theorem tooth_freivalds_bilinear_251 :
+/-- **#falsifier (Bilinear `u^T D v` vs one-sided `D v`)**: Bilinear errs `(2p - 1) / p^2`, not `1/p`! -/
+theorem rejects_freivalds_bilinear_251 :
     pairCount 251 (fun u v => (u * 1 * v) % 251 == 0) = 2 * 251 - 1 := by decide +kernel
 
 def lwePhase (q a b s : Int) : Int := (b - a * s) % q
 def lweDec (q delta a b s : Int) : Int := (lwePhase q a b s + delta / 2) / delta
 def lweComplains (q delta a b s tamper : Int) : Bool := lweDec q delta a (b + tamper) s != lweDec q delta a b s
 
-/-- **#tooth (Decrypt-and-complain settlement is a secret-key reaction distinguisher)**:
+/-- **#falsifier (Decrypt-and-complain settlement is a secret-key reaction distinguisher)**:
     Two secret keys `s = 0` and `s = 20` decrypt `(a=1, b=70)` identically (`1`), yet emit opposite
     complaint bits under perturbation `+30`! Key-free `freivaldsAccept` eliminates this oracle. -/
-theorem tooth_reaction_bit_distinguishes_keys :
+theorem rejects_reaction_bit_distinguishes_keys :
     lweDec 1024 64 1 70 0 = lweDec 1024 64 1 70 20 ∧
     lweComplains 1024 64 1 70 0 30 ≠ lweComplains 1024 64 1 70 20 30 := by decide
 
-/-- **#tooth (Honest-overflow residual)**: An honest product passes public Freivalds yet still
+/-- **#falsifier (Honest-overflow residual)**: An honest product passes public Freivalds yet still
     decrypts differently under `s = 0` vs `s = 20` if noise overflows `Δ/2` — proving `IND-CPA-D`
     additionally requires worst-case noise margin (`tier1_6plane_rns_zero_worstcase_failure_k4096`). -/
-theorem tooth_honest_overflow_survives_freivalds :
+theorem rejects_honest_overflow_survives_freivalds :
     ((5 * (7 * 9) * 11) % 251 == ((5 * 7) % 251 * ((9 * 11) % 251)) % 251) = true ∧
     lweDec 1024 64 1 70 0 = 1 ∧ lweDec 1024 64 1 70 20 = 1 ∧
     lweDec 1024 64 3 (3 * 70) 0 = 3 ∧ lweDec 1024 64 3 (3 * 70) 20 = 2 := by decide

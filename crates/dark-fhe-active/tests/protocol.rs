@@ -222,7 +222,7 @@ fn key_share_not_derived_from_the_pair_seeds_is_rejected_and_accepted_without_th
 }
 
 #[test]
-fn tooth_without_the_fingerprint_check_a_wrong_partial_decryption_is_opened() {
+fn rejects_without_the_fingerprint_check_a_wrong_partial_decryption_is_opened() {
     let (mut cs, w) = ready(NO_FINGERPRINT);
     let delta = cs[0].plan().unwrap().jr.delta();
     let x = message(1);
@@ -234,7 +234,7 @@ fn tooth_without_the_fingerprint_check_a_wrong_partial_decryption_is_opened() {
 }
 
 #[test]
-fn tooth_without_the_freshness_check_a_replayed_partial_decryption_is_opened() {
+fn rejects_without_the_freshness_check_a_replayed_partial_decryption_is_opened() {
     let (mut cs, w) = ready(NO_FRESHNESS);
     let x0 = message(1);
     let b0 = batch(&mut cs, &w, 0, &x0, &BatchDev::default());
@@ -246,7 +246,7 @@ fn tooth_without_the_freshness_check_a_replayed_partial_decryption_is_opened() {
 }
 
 #[test]
-fn tooth_without_the_settlement_a_wrong_miner_product_is_opened() {
+fn rejects_without_the_settlement_a_wrong_miner_product_is_opened() {
     let (mut cs, w) = ready(NO_SETTLE);
     let delta = cs[0].plan().unwrap().jr.delta() as i64;
     let x = message(1);

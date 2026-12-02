@@ -72,7 +72,7 @@ and what would refute it.
 
 ## Results
 
-All runs on persvati (24 cores, three custodian processes and the client on loopback, 4 threads per custodian,
+All runs on ryzen_hx370 (24 cores, three custodian processes and the client on loopback, 4 threads per custodian,
 load average 40-70 from other jobs: the times are not timing-quality; the bytes and rounds are exact). Results:
 `validation/results/moe_strategies_*.json`.
 
@@ -103,7 +103,7 @@ within 0.006-0.026 of the propagated gate-error bound (`reference.rs`) and its c
 - **dlsn vs leaky.** +1.2 MB per token (selection `k (E + 2f)` and scatter `E f` resharded: the cost model's 2.3 MB
   at 16 B per element, ours sends 8 B), +47% wall at T = 1 and +75% at T = 8, all of it the local all-expert GEMM.
   That GEMM is an `i128` field loop running at about 0.25 G products/s (0.5 counting the value and MAC passes) on 4 loaded threads; its roofline is the weight
-  bytes, 1.61 GB of FP8 codes per pass, about 30 ms at persvati's memory bandwidth, so the measured 4.5 s select is
+  bytes, 1.61 GB of FP8 codes per pass, about 30 ms at ryzen_hx370's memory bandwidth, so the measured 4.5 s select is
   about 100x above the floor: a prototype gap, not a protocol cost.
 - **union.** At T = 8 the batch's union is 31 of 128 experts (E / |U| = 4.1 on this batch; probe-moe's capture gives
   the distribution over batch sizes and the leakage of opening `U`), which cuts dlsn's select from 27 s to 5.1 s and
@@ -115,10 +115,10 @@ within 0.006-0.026 of the propagated gate-error bound (`reference.rs`) and its c
 
 **After the split-`i64` GEMM (commits 906bec9, 6c3d596; same box, same inputs).** The public-weight products sum
 each share's 32-bit halves in `i64` runs instead of one `i128` multiply per term (exact; tested at the extreme
-values). Against the previous commit, custodian 0, T = 1 (`..._t1_persvati.json` vs `..._t1_splitgemm_first_persvati.json`):
+values). Against the previous commit, custodian 0, T = 1 (`..._t1_ryzen_hx370.json` vs `..._t1_splitgemm_first_ryzen_hx370.json`):
 dlsn's all-expert select 4,351 -> 450 ms and its down 943 -> 301 ms, leaky's gate/up 277 -> 31 ms (leaky wall
 19.3 -> 5.3 s, dlsn 28.4 -> 7.6 s; the box's load differed between the runs). Rerun of the four sparse strategies
-(`validation/results/moe_strategies_sarvam_l1_t{1,8}_splitgemm_persvati.json`), T = 8 batch, worst custodian:
+(`validation/results/moe_strategies_sarvam_l1_t{1,8}_splitgemm_ryzen_hx370.json`), T = 8 batch, worst custodian:
 
 | strategy | wall | SwiGLU gates | top-k | strategy-only stages |
 |---|---|---|---|---|
@@ -129,7 +129,7 @@ dlsn's all-expert select 4,351 -> 450 ms and its down 943 -> 301 ms, leaky's gat
 
 So at T = 8 on these CPU custodians dlsn's privacy over leaky costs about 6% of the layer (it was 75% with the `i128`
 loop), union about 1%, and the verified SwiGLU gates are more than half of every sparse strategy's time. The T = 1
-wall times of that rerun are dominated by the box's load swings (leaky 11.5 s against 5.3 s in `..._t1_splitgemm_first_persvati.json`) and
+wall times of that rerun are dominated by the box's load swings (leaky 11.5 s against 5.3 s in `..._t1_splitgemm_first_ryzen_hx370.json`) and
 are not used for comparisons. The check's `M` precompute (1.0-1.3 s, once per batch) is now dlsn's largest
 T-independent stage.
 
@@ -191,8 +191,8 @@ bound is `|delta| <= 403,285`, 38% of the domain.
   custodian); it is measured at Sarvam expert dimensions with fewer experts.
 - The public-weight GEMM is an `i128` field loop; the int8 limb GEMM of `layer.rs` (`IntProj`) and the GPU GEMM are
   the strongest variants and are not wired in, so dlsn's local cost is still above its floor (the split-`i64` loop is about 10x faster than the first `i128` one).
-- No timing-quality run yet: every box was loaded (persvati 40-70, bb2 198, hbox 32). The dispatcher's `--timing`
-  queue with `--boxes persvati` is the next step for the times; bytes and rounds above are exact.
+- No timing-quality run yet: every box was loaded (ryzen_hx370 40-70, epyc_milan 198, i9_12900 32). The dispatcher's `--timing`
+  queue with `--boxes ryzen_hx370` is the next step for the times; bytes and rounds above are exact.
 - The client's input is authenticated by `auth3` of each custodian's share (as `dark_attention_3proc`), not the
   masked-input protocol of the Bonsai layer, so a corrupt custodian can shift the layer's input undetected.
 - The top-k is the k-round tournament (`k ceil(log2 E)` levels, 743 rounds of the stub's 1,112); a bitonic or

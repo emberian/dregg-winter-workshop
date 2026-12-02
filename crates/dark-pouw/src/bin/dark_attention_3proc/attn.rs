@@ -472,7 +472,7 @@ pub fn decode_zm(p: &mut Party, seeds: &mut RepSeeds, sh: &Shape, cache: &mut Kv
     );
     let lw = sh.lw();
     let rs = ops::Rsqrt::new(OF + lw, lw + sh.sum_min_log2);
-    let y = rs.eval_zm(p, &sums);
+    let y = rs.eval_legacy_zm(p, &sums);
     let inv = p.square_r(&y);
     let inv = Zm::trunc(p, &inv, 2 * rs.fy + lw + sh.sum_min_log2 + 1, 2 * rs.fy - INV_F + lw, None);
     p.net.set_stage("dec_values");

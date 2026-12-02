@@ -49,11 +49,11 @@ The input norm cannot do better than 16,480. Its outputs `z`, `a` and `b` feed s
 through the causal conv, which mixes tokens with different scalars, before its SiLU. On the post norm the up-side
 scalar factors through SwiGLU and `down` (`W_down (SiLU(s g) ⊙ (s u)) = s W_down (SiLU(s g) ⊙ u)`), so it costs a
 `D`-wide product after `down`. The gate side needs `s g` (17,408 products) before its spline. A bivariate table
-`SiLU(s, g)` would remove that product, but it widens `silu_mlp` (14.7 s of the 44.2 s online in the bb2 run) to
+`SiLU(s, g)` would remove that product, but it widens `silu_mlp` (14.7 s of the 44.2 s online in the epyc_milan run) to
 delete `rmsnorm_post` (1.26 s). `s` sits at `2^20` or `2^24`, not a power of two, so it cannot ride in a truncation.
 
 The "one round fewer" claim also fails. In mode a the projections are local (0 rounds, `linear_*` stages in
-`validation/results/bonsai27b_3proc_bb2_dealer_native.json`). Computing `x W` "in the same round" as `sum x^2` saves
+`validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json`). Computing `x W` "in the same round" as `sum x^2` saves
 nothing, and the rsqrt's rounds stay on the critical path because `s` is needed before the next spline.
 
 On the delegated path (the llama.cpp hook) norms run in cleartext at the client. Nothing there to save.
@@ -67,10 +67,10 @@ On the delegated path (the llama.cpp hook) norms run in cleartext at the client.
   `l2norm_qk` feeds `matmul_pair` and `gated_norm` feeds a product with `SiLU(z)`. In both cases the deferred product
   is as wide as today's `mul_rows` (`VAL_DIM`). Moving the q/k L2 scale onto the `t x t` gram instead is cheaper
   than `mul_rows` only for `t < HD = 128`. That is a different change, and it does not touch what makes those two
-  norms costly: `rs_qk` and `rs_g` run 16 Newton steps (1.1 s / 437 rounds and 6.1 s / 466 rounds in the bb2 run).
+  norms costly: `rs_qk` and `rs_g` run 16 Newton steps (1.1 s / 437 rounds and 6.1 s / 466 rounds in the epyc_milan run).
   The per-row rsqrt's round count is the lever there, not the per-element product.
 * Measured share: the two token norms (`rmsnorm_in`, `rmsnorm_post`) are 2.0 s of 44.2 s online in mode a
-  (`validation/results/bonsai27b_3proc_bb2_dealer_native.json`). Overlapping the rsqrt with the local projections
+  (`validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json`). Overlapping the rsqrt with the local projections
   hides at most that. The projections are 0 rounds but still take CPU time.
 * Secret norm weights (mode s): the separate product by the secret `g` (`scale_cols_sw` -> `mul_map`, `d` products
   per norm) could be removed by folding `g` into the secret projection weights offline (`diag(g) W` dealt as one RSS

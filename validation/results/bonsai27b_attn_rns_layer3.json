@@ -1,7 +1,7 @@
 {
  "what": "two-plane full-attention mixer of Ternary Bonsai 2.5 27B, layer 3 (attn_rns.rs): input RMSNorm through o_proj and residual, 3 custodians, one actively malicious, security with abort",
  "commit": "55cbc10 (measured), 0ad5599 (same suite rerun after review fixes: identical bytes, rounds and errors)",
- "box": "hbox (aux queue: bytes and rounds exact; wall times are not timing runs and are not reported)",
+ "box": "i9_12900 (aux queue: bytes and rounds exact; wall times are not timing runs and are not reported)",
  "tests": "cargo test --release --bin bonsai27b_full_layer0_3proc attn_rns_ (reference, rsqrt, calibration, mixer_matches, decode_equals, rejects, cost)",
  "input": "true layer-3 input: the 48-token chat-rendered model::PROMPT embedded and run through the f64 references of layers 0..2; token 49 is the first token of the fixed continuation 'Each custodian holds only a share'",
  "plan_layer3": {

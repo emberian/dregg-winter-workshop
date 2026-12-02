@@ -1277,6 +1277,13 @@ private theorem fin3_sum_perm_ring (h : Fin 3) (f : Fin 3 → R) :
   | ⟨1, _⟩ => show f 0 + f 1 + f 2 = f 1 + f 2 + f 0; grind
   | ⟨2, _⟩ => show f 0 + f 1 + f 2 = f 2 + f 0 + f 1; grind
 
+private theorem recon_dealt (h : Fin 3) (tgt u1 u2 : R) :
+    recon (sharingFromCorruptPairR h tgt u1 u2) = tgt := by
+  rw [fin3_sum_perm_ring h]
+  unfold sharingFromCorruptPairR
+  simp only [↓reduceIte, fin3_add1_ne h, fin3_add2_ne h, fin3_add2_ne_add1 h]
+  grind
+
 theorem generic_one_honest_erasure_algebra
     (h : Fin 3) (r rho : Fin 3 → R) (hρ : recon rho = 0) (tgt tgt' : R) :
     (∀ t : Fin 3 → R, recon (buildTwoCorruptViewR h r rho t).postLive = recon r) ∧
@@ -1326,10 +1333,7 @@ theorem generic_one_honest_erasure_algebra
       · unfold retargetSharingR; simp [h2ne]
   · intro u1 u2
     refine ⟨?_, ?_⟩
-    · rw [fin3_sum_perm_ring h]
-      unfold sharingFromCorruptPairR
-      simp only [↓reduceIte, h1ne, h2ne, h21ne]
-      grind
+    · exact recon_dealt h tgt u1 u2
     · apply hview_indep
       · unfold sharingFromCorruptPairR; simp [h1ne]
       · unfold sharingFromCorruptPairR; simp [h2ne, h21ne]
@@ -1350,9 +1354,9 @@ abbrev sharingFromCorruptPair := @sharingFromCorruptPairR Fp61 fp61CommRing
 /-- **Honest Boundary 1 (`three_corrupt_snapshots_recover_target`)**:
     No cryptographic receipt can prevent 3-of-3 colluding malicious custodians who ALL snapshot
     their pre-revocation RAM shares `(t 0, t 1, t 2)` from reconstructing `tgt = t 0 + t 1 + t 2`. -/
-theorem three_corrupt_snapshots_recover_target (t : Fin 3 → Fp61) (tgt : Fp61)
-    (hshare : recon t = tgt) :
-    t 0 + t 1 + t 2 = tgt := hshare
+theorem three_corrupt_snapshots_recover_target (h : Fin 3) (tgt u1 u2 : Fp61) :
+    recon (sharingFromCorruptPair h tgt u1 u2) = tgt := by
+  exact recon_dealt h tgt u1 u2
 
 /-- **Honest Boundary 2 (`replicated_cnf_two_corrupt_recovers_target`)**:
     In unpunctured 2-of-3 replicated (CNF) sharing (`silent_pcg.rs`), custodian `i` holds pair
@@ -1447,6 +1451,14 @@ structure ErasureAttestMsg (Commit Digest : Type) where
   prevCommits : Fin 3 → Commit
   commits : Fin 3 → Commit
   receiptDigest : Digest
+
+/-- Messages the honest role can sign after comparing the proposed vector with its
+    pinned chain and its locally computed, refreshed state commitment. -/
+def authorizedErasureMessages {Commit Digest : Type} [DecidableEq Commit]
+    (prev : Fin 3 → Commit) (h : Fin 3) (fresh : Commit)
+    (proposals : List (ErasureAttestMsg Commit Digest)) : List (ErasureAttestMsg Commit Digest) :=
+  proposals.filter fun m => decide (m.commits h = fresh ∧ fresh ≠ prev h ∧
+    m.prevCommits 0 = prev 0 ∧ m.prevCommits 1 = prev 1 ∧ m.prevCommits 2 = prev 2)
 
 /-- Custodian-attested, state-chained `ErasureReceipt` (`1,072 B` layout in `verifiable_unlearn.rs:750-759`). -/
 structure SignedChainedErasureReceipt (Commit Tag PubKey Sig : Type) where
@@ -1612,7 +1624,7 @@ private theorem finCount_quot_eq {N : Nat} (hN : 0 < N) (bad : Nat → Bool) :
          at most `2 * p61^5` of `(p61^5)^2` pairs pass `sum(sigma) = 0` (`≤ 2 / p61^5 < 2^-303`)! -/
 theorem signed_chained_erasure_blocks_lazy_and_stale :
     (fp61Ext5Field.card = p61 ^ 5 ∧ 2 ^ 304 < p61 ^ 5) ∧
-    (∀ {Commit Tag PubKey Sig Digest : Type}
+    (∀ {Commit Tag PubKey Sig Digest : Type} [DecidableEq Commit]
        (zeroCommit : Commit)
        (zeroPubKey : PubKey)
        (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
@@ -1620,11 +1632,11 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
        (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
        (expectedCommittee : Fin 3 → PubKey)
        (expectedPrevCommits : Fin 3 → Commit)
-       (h : Fin 3) (honestNewCommit : Commit)
+       (h : Fin 3) (honestNewCommit : Commit) (proposals : List (ErasureAttestMsg Commit Digest))
        (r : SignedChainedErasureReceipt Commit Tag PubKey Sig),
       (∀ (m : ErasureAttestMsg Commit Digest) (sig : Sig),
         sigVerify (expectedCommittee h) m sig = true →
-        m.prevCommits = expectedPrevCommits ∧ m.commits h = honestNewCommit) →
+        m ∈ authorizedErasureMessages expectedPrevCommits h honestNewCommit proposals) →
       signedChainedErasureVerify zeroCommit zeroPubKey tagFn digestFn sigVerify
         expectedCommittee expectedPrevCommits r →
       (∀ i : Fin 3, expectedCommittee i ≠ zeroPubKey) ∧
@@ -1668,13 +1680,14 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
   have hgt304 : 2 ^ 304 < p61 ^ 5 := p61_pow5_gt_2_pow_304.1
   have hposN : 0 < p61 ^ 5 := Nat.pow_pos p61_pos
   refine ⟨⟨hcard, hgt304⟩, ?_, ?_, ?_, ?_, ?_⟩
-  · intro Commit Tag PubKey Sig Digest zeroCommit zeroPubKey tagFn digestFn sigVerify
-          expectedCommittee expectedPrevCommits h honestNewCommit r heuf hver
+  · intro Commit Tag PubKey Sig Digest inst zeroCommit zeroPubKey tagFn digestFn sigVerify
+          expectedCommittee expectedPrevCommits h honestNewCommit proposals r heuf hver
     obtain ⟨hpk_nz, hpk_dist, hpks_all, hprev_nz, hprev_dist, hprev_all, hneq_all, hsigs, hcore⟩ := hver
-    have hpol := heuf _ (r.signatures h) (hsigs h)
+    have hlogged := heuf _ (r.signatures h) (hsigs h)
+    have hpol := _root_.of_decide_eq_true (List.mem_filter.mp hlogged).2
     have hpks_eq : r.custodianPks = expectedCommittee := funext hpks_all
     have hprev_eq : r.prevCommits = expectedPrevCommits := funext hprev_all
-    have hcom_h : r.commits h = honestNewCommit := hpol.2
+    have hcom_h : r.commits h = honestNewCommit := hpol.1
     have hne_h : r.commits h ≠ expectedPrevCommits h := by
       rw [← hprev_all h]; exact hneq_all h
     exact ⟨hpk_nz, hpk_dist, hprev_nz, hprev_dist, hpks_eq, hprev_eq, hcom_h, hne_h,

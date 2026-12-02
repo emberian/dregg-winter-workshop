@@ -15,18 +15,18 @@ Main results (`0 sorry`, zero custom axioms):
 1. **Slab bijection & marginal tile uniformity over `GF(M31)`**:
    `m31_slab_bijection_left`, `m31_slab_bijection_right`, `m31_marginal_tile_uniform`,
    and concrete `GL_2(GF(M31))` witness `m31_er_concrete_invertible`, paired with
-   `#tooth` `tooth_m31_noninvertible_er_collides`.
+   `#falsifier` `rejects_m31_noninvertible_er_collides`.
 2. **Exact `M31` slab reassociation & associative denoising**:
    `lpn_pouw_slab_reassoc_m31`, `lpn_pouw_skinny_denoise_m31`, `lpn_pouw_gpu_denoise_m31`,
-   `lpn_pouw_skinny_eq_gpu_denoise`, paired with `#tooth` `tooth_missing_denoise_term_wrong_m31`.
+   `lpn_pouw_skinny_eq_gpu_denoise`, paired with `#falsifier` `rejects_missing_denoise_term_wrong_m31`.
 3. **Exact GPU 5-limb `u7` / 4-limb `u8` arithmetic & Mersenne folding**:
    `u7_five_limb_recompose`, `half1_u7_acc_bounds`, `half2_u8_mersenne_shifts`,
    `half2_u8_recompose_mod_m31`, and `red31_fold_exact`.
 4. **Winning-tile + pair-coheld settlement soundness & end-to-end exactness**:
    `lpn_pouw_winning_tile_subtile_m31`, `honest_pair_excludes_corrupt`,
    `lpn_pouw_pair_coheld_sound`, `m31_four_probes_exceed_123_bits`,
-   `lpn_pouw_e2e_exact`, `lpn_pouw_e2e_wrong_output_rare`, paired with `#tooth` falsifiers
-   `tooth_single_probe_set_forged_by_corrupt_custodian` and `tooth_lpn_pouw_output_wraps_without_range_check`.
+   `lpn_pouw_e2e_exact`, `lpn_pouw_e2e_wrong_output_rare`, paired with `#falsifier` falsifiers
+   `rejects_single_probe_set_forged_by_corrupt_custodian` and `rejects_lpn_pouw_output_wraps_without_range_check`.
 -/
 
 namespace Hfhss.DarkPouw.LpnPouw
@@ -125,9 +125,9 @@ theorem m31_er_concrete_invertible :
   exact ⟨mat2_ext (by decide) (by decide) (by decide) (by decide),
     mat2_ext (by decide) (by decide) (by decide) (by decide)⟩
 
-/-- **#tooth (`tooth_m31_noninvertible_er_collides`)**: Without `GL_r(GF(M31))` rejection sampling,
+/-- **#falsifier (`rejects_m31_noninvertible_er_collides`)**: Without `GL_r(GF(M31))` rejection sampling,
     a non-zero singular `E_R = [[1, 2], [2, 4]]` maps distinct `U ≠ U'` to the exact same tile `A + U * E_R`. -/
-theorem tooth_m31_noninvertible_er_collides :
+theorem rejects_m31_noninvertible_er_collides :
     let ER : Mat F31 2 2 := mat2 1 2 2 4
     let A : Mat F31 2 2 := mat2 5 7 11 13
     let U : Mat F31 2 2 := mat2 0 0 0 0
@@ -220,9 +220,9 @@ theorem lpn_pouw_skinny_eq_gpu_denoise [Ring R] (A : Mat R M K) (W : Mat R K N)
       exact add_add_sub_sub' _ _ _)
   rw [hl, hr]
 
-/-- **#tooth (`tooth_missing_denoise_term_wrong_m31`)**: Dropping either denoise term fails modulo `M31`
+/-- **#falsifier (`rejects_missing_denoise_term_wrong_m31`)**: Dropping either denoise term fails modulo `M31`
     even at `1 × 1` dimension (`A = 1, W = 1, EL = ER = FL = FR = 1`). -/
-theorem tooth_missing_denoise_term_wrong_m31 :
+theorem rejects_missing_denoise_term_wrong_m31 :
     let A : F31 := 1
     let W : F31 := 1
     let EL : F31 := 1
@@ -429,11 +429,11 @@ theorem lpn_pouw_e2e_wrong_output_rare {T K N n1 : Nat} (c : Fin 3)
     lpn_wrong_output_rare X W Lt LtW X0 X1 X2 H0 H1 H2 S0 S1 S2 Xp Y C0 C1 C2 l1
       hXp hLtW hC0 hC1 hC2 hX hx hw hl1 i j hwrong⟩
 
-/-- **#tooth (`tooth_single_probe_set_forged_by_corrupt_custodian`)**:
+/-- **#falsifier (`rejects_single_probe_set_forged_by_corrupt_custodian`)**:
     If settlement checked ONLY a single probe `r = [r0, r1]` known to a corrupt custodian, the miner
     constructs a non-zero forgery `dY = [r1, -r0]` with `dY · r ≡ 0 (mod M31)` — passing with probability `1`!
     This proves why all three pair-coheld probe sets (`S_0, S_1, S_2`) are necessary. -/
-theorem tooth_single_probe_set_forged_by_corrupt_custodian (r0 r1 : Int) (hr : ¬ (2147483647 : Int) ∣ r0) :
+theorem rejects_single_probe_set_forged_by_corrupt_custodian (r0 r1 : Int) (hr : ¬ (2147483647 : Int) ∣ r0) :
     ∃ d0 d1 : Int, ¬ (2147483647 : Int) ∣ d1 ∧ (2147483647 : Int) ∣ d0 * r0 + d1 * r1 := by
   refine ⟨r1, -r0, ?_, ?_⟩
   · intro h; exact hr (Int.dvd_neg.mp h)
@@ -442,9 +442,9 @@ theorem tooth_single_probe_set_forged_by_corrupt_custodian (r0 r1 : Int) (hr : �
       rw [hcomm, Int.neg_mul]; omega
     rw [this]; exact Int.dvd_zero _
 
-/-- **#tooth (`tooth_lpn_pouw_output_wraps_without_range_check`)**:
+/-- **#falsifier (`rejects_lpn_pouw_output_wraps_without_range_check`)**:
     Without `2 * 128 * l1 < M31`, an exact integer output of `(M31 + 1) / 2` wraps to a negative value. -/
-theorem tooth_lpn_pouw_output_wraps_without_range_check :
+theorem rejects_lpn_pouw_output_wraps_without_range_check :
     centered 2147483647 1073741824 ≠ 1073741824 := by
   rw [centered_wrong_for_entry_at_half_p]; decide
 

@@ -107,7 +107,7 @@ pub fn greater<R: MoeRing>(p: &mut Party, tabs: &CmpTables, a: &Aw<R>, b: &Aw<R>
     let delta = scale(&a.sub(b), ri::<R>(2));
     let tie: Vec<R::E> = a_wins_tie.iter().map(|&w| ri::<R>(if w { 1 } else { -1 })).collect();
     let delta = p.add_public_vec_r(&delta, &tie);
-    let y = R::trunc(p, &delta, CMP_VB, CMP_S, None);
+    let y = <R as super::mpc::ring::AuthRing>::trunc_w(p, &delta, CMP_VB, CMP_S, None);
     // Both level-one tables read the same `y` (two independent truncations of `delta` could land on either side of a
     // threshold and make the sum 2).
     let mut yy = y.clone();
@@ -216,7 +216,7 @@ pub fn topk_tournament<R: MoeRing>(p: &mut Party, tabs: &CmpTables, c: &Aw<R>, t
             // lower the selected score by `big`
             for j in 0..e {
                 cur.v[r * e + j] = R::sub(cur.v[r * e + j], R::mul(bigf, oh.v[j]));
-                cur.m[r * e + j] = R::sub(cur.m[r * e + j], R::mul(bigf, oh.m[j]));
+                cur.m[r * e + j] = <R as super::mpc::ring::AuthRing>::mac_sub(cur.m[r * e + j], <R as super::mpc::ring::AuthRing>::mac_scale(bigf, oh.m[j]));
             }
         }
     }

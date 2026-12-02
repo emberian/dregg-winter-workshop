@@ -1,5 +1,5 @@
 {
- "machine": "bb2, 32-core EPYC; load average 18.1 at start and 15.4 at the end (other jobs on the box), so the timings are upper bounds",
+ "machine": "epyc_milan, 32-core EPYC; load average 18.1 at start and 15.4 at the end (other jobs on the box), so the timings are upper bounds",
  "commit": "ba4f78c",
  "note": "keygen proof and fingerprint checks as in d67ba09; the 'coholder_key_share_half_ms' and 'key_component_bytes' fields belong to the published-key-share design that b7c6688 removed",
  "runs": [

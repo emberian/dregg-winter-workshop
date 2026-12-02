@@ -32,8 +32,8 @@ Results:
    `settle_q5_lift_sound` (the `Q5` lift's own bounds: `|B_c|, |Y5| <= H5`, `|Z| <= z_max`, column `L1 <= l1`,
    `2 (H5 l1 + H5 + Q5 z_max) < p61 M61`) are corollaries of `two_prime_settlement_sound`.
 
-Teeth: `tooth_one_prime_leg_accepts_every_probe` (an error divisible by `p` passes the `p` leg at every probe,
-so neither leg suffices alone) and `tooth_range_check_needed` (`X = A W + p61 M61` passes both legs at every
+Teeth: `rejects_one_prime_leg_accepts_every_probe` (an error divisible by `p` passes the `p` leg at every probe,
+so neither leg suffices alone) and `rejects_range_check_needed` (`X = A W + p61 M61` passes both legs at every
 probe and is stopped only by the range check).
 -/
 
@@ -406,9 +406,9 @@ theorem settle_integer_gemm_error_lt_2pow_neg182 {m l n : Nat} (amax : Nat) (A :
 
 /-! ## Teeth -/
 
-/-- **#tooth**: an error divisible by `p` everywhere passes the `p` leg at every one of the `p^n` probes, so a
+/-- **#falsifier**: an error divisible by `p` everywhere passes the `p` leg at every one of the `p^n` probes, so a
     single-prime leg does not bind an integer product (each leg alone is beaten by a multiple of its prime). -/
-theorem tooth_one_prime_leg_accepts_every_probe {p m l n : Nat} (A : Mat Int m l) (W : Mat Int l n)
+theorem rejects_one_prime_leg_accepts_every_probe {p m l n : Nat} (A : Mat Int m l) (W : Mat Int l n)
     (X : Mat Int m n) (h : ∀ i j, (p : Int) ∣ X i j - (A * W) i j) :
     vecCount p n (legAccept p A W X) = p ^ n := by
   have hall : ∀ v, legAccept p A W X v = true := by
@@ -447,9 +447,9 @@ theorem tooth_one_prime_leg_accepts_every_probe {p m l n : Nat} (A : Mat Int m l
   simp only [ite_true]
   rw [vecSum_const, Nat.mul_one]
 
-/-- **#tooth**: `X = A W + p61 M61` (one entry) is divisible by both primes, so it passes both legs at every probe
+/-- **#falsifier**: `X = A W + p61 M61` (one entry) is divisible by both primes, so it passes both legs at every probe
     tuple. Only the range check `|X_ij| <= K a_abs_max 127` with `2 K a_abs_max 127 < p61 M61` stops it. -/
-theorem tooth_range_check_needed :
+theorem rejects_range_check_needed :
     let A : Mat Int 1 1 := fun _ _ => 0
     let W : Mat Int 1 1 := fun _ _ => 0
     let X : Mat Int 1 1 := fun _ _ => ((p61 * m61 : Nat) : Int)
@@ -462,9 +462,9 @@ theorem tooth_range_check_needed :
     rfl
   refine ⟨?_, ?_, ?_, ?_⟩
   · rw [hAW]; decide
-  · exact tooth_one_prime_leg_accepts_every_probe A W X (fun i j => by
+  · exact rejects_one_prime_leg_accepts_every_probe A W X (fun i j => by
       rw [hAW, Int.sub_zero]; exact ⟨(m61 : Int), by show ((p61 * m61 : Nat) : Int) = _; push_cast; rfl⟩)
-  · exact tooth_one_prime_leg_accepts_every_probe A W X (fun i j => by
+  · exact rejects_one_prime_leg_accepts_every_probe A W X (fun i j => by
       rw [hAW, Int.sub_zero]; exact ⟨(p61 : Int), by show ((p61 * m61 : Nat) : Int) = _; push_cast; exact Int.mul_comm _ _⟩)
   · decide
 

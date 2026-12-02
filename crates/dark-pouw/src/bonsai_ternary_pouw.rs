@@ -1082,10 +1082,10 @@ mod tests {
             .collect()
     }
 
-    /// #tooth H1: the same `(Y5, Z)` settles for `(B_c, W)` and is rejected once one entry of `B_c` or `W` changes;
+    /// #falsifier H1: the same `(Y5, Z)` settles for `(B_c, W)` and is rejected once one entry of `B_c` or `W` changes;
     /// both changes move the Freivalds challenge itself.
     #[test]
-    fn tooth_q5_settlement_challenge_binds_operands() {
+    fn rejects_q5_settlement_challenge_binds_operands() {
         let (k, n, t_tok) = (256usize, 128usize, 3usize);
         let w = toy_weight(k, n, 6, 21);
         let seeds = SeedSource::FixedForBenchmark(b"mlwe5-h1");
@@ -1125,11 +1125,11 @@ mod tests {
         assert_eq!(settle_q5_lift(&b_c, &w_stale, &y5, &z, t_tok, &ctx).map(|t| *t.statement()), Some(st));
     }
 
-    /// #tooth H2: a settlement token decrypts only the ciphertext and weight it settled. A token for another
+    /// #falsifier H2: a settlement token decrypts only the ciphertext and weight it settled. A token for another
     /// ciphertext, for a true statement about a different `B_c` with the same `Y5`, for a different weight, or for
     /// a different row count is refused before any custodian work.
     #[test]
-    fn tooth_q5_settled_token_refuses_foreign_ciphertext_weight_and_shape() {
+    fn rejects_q5_settled_token_refuses_foreign_ciphertext_weight_and_shape() {
         let (k, n, t_tok) = (256usize, 128usize, 3usize);
         let mut w = toy_weight(k, n, 6, 22);
         // Row `KZ` of `W` is zero, so changing column `KZ` of `B_c` leaves `B_c * W` unchanged.

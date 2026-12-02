@@ -1,7 +1,7 @@
 {
  "benchmark": "bonsai27b_full_layer0_3proc: dealer vs dealer-free cost study",
  "commit": "9855543",
- "box": "bb2, TIMING queue, 12 isolated cores, RUSTFLAGS=-C target-cpu=native",
+ "box": "epyc_milan, TIMING queue, 12 isolated cores, RUSTFLAGS=-C target-cpu=native",
  "threads_per_process": 4,
  "script": "validation/results/bonsai27b_3proc_dealer_free_study.sh",
  "design": "Dealer arm runs --spline-dual so both arms use the same spline construction. Caveat (review): the dealer arm deals inline on the online clock, while the prefilled dealer-free arm generates its masks and spline keys before the input; online_wall_ms compares an inline dealer with a preprocessed dealer-free run. Rounds count online exchanges only; all_exchanges counts every exchange. Prefill counts are the inline run's masks_used.",

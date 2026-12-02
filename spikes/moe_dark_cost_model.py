@@ -30,7 +30,7 @@ Units, per custodian, per token, per MoE layer:
   rd_B     weight bytes read from memory (int8 public weights; one pass serves the batch)
   nl       SwiGLU elements (spline gate, truncations, Beaver product); cmp: routing gates, priced as one spline each
 
-Measured constants (validation/results/bonsai27b_3proc_bb2_dealer_native.json, Bonsai 27B layer 0, 48 tokens,
+Measured constants (validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json, Bonsai 27B layer 0, 48 tokens,
 8 threads per custodian, one EPYC box over UnixStream):
   SwiGLU element: silu_mlp 14,684 ms, 454.6 MB online + 635.0 MB offline sent by custodian 0, 48 x 17,408
     elements -> 17.6 us and 1,304 B per element.

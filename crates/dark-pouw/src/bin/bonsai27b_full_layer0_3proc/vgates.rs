@@ -762,8 +762,8 @@ impl Party {
     /// Commit to a fresh coin seed (`H(seed)` to both peers). Returns this custodian's seed and all commitments.
     pub fn coin_commit(&mut self, label: &str) -> ([u8; 32], [[u8; 32]; 3]) {
         let me = self.id;
-        let mut st = self.os(label, self.call);
-        self.call += 1;
+        let call = self.next_call();
+        let mut st = self.os(label, call);
         let mut seed = [0u8; 32];
         seed[..16].copy_from_slice(&st.block());
         seed[16..].copy_from_slice(&st.block());

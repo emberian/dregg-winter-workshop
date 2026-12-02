@@ -12,11 +12,11 @@ Two dark paths (notes/explore-dark-inference.md):
 
 * 3PC (`bonsai27b_full_layer0_3proc`, `dark_attention_3proc`): public weights, so every projection is local.
   * A SwiGLU element (one verified spline gate, its truncations and the gate x up product) is priced at the measured
-    stage `silu_mlp` of `validation/results/bonsai27b_3proc_bb2_dealer_native.json`: 17.57 us (online, custodian 0,
+    stage `silu_mlp` of `validation/results/bonsai27b_3proc_epyc_milan_dealer_native.json`: 17.57 us (online, custodian 0,
     8 threads, EPYC-Milan) and 1304 B (custodian 0, online plus offline).
   * A softmax score (its auth3 opening, the max-free 2048-bucket exponent spline, the replication of the weight, its
     share of the two product checks) is priced at the marginal cost per score of the measured decode step in
-    `validation/results/dark_attention_3proc_bb2.json`, between its two largest T: bytes for custodian 0 and for the
+    `validation/results/dark_attention_3proc_epyc_milan.json`, between its two largest T: bytes for custodian 0 and for the
     heaviest custodian, and online time (2 threads per custodian on a loaded box: an upper-side time, not a quiet
     measurement). Per score the decode step and a prefill pay the same protocol steps.
   * Norm gates (one rsqrt per row and head) are counted at the SwiGLU element's price; they are under 1% at every T.
@@ -51,7 +51,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def score_price():
     """Marginal bytes (custodian 0, heaviest custodian) and online seconds per score from the measured decode step."""
-    d = json.load(open(os.path.join(HERE, "../validation/results/dark_attention_3proc_bb2.json")))
+    d = json.load(open(os.path.join(HERE, "../validation/results/dark_attention_3proc_epyc_milan.json")))
     a, b = sorted(d["runs"], key=lambda r: r["T"])[-2:]
     ds = (b["T"] - a["T"]) * b["G"]
 

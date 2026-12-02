@@ -25,6 +25,24 @@ import Hfhss.C127LeveledChain30
 import Hfhss.TwoPlane3pcSound
 import Hfhss.LpnPouw
 
+import Hfhss.AuthenticatedShares
+import Hfhss.BitTruncation
+import Hfhss.C127Rescale30
+import Hfhss.ErasureHonestModel
+import Hfhss.GdnChunk
+import Hfhss.GdnForest
+import Hfhss.IndCpaDAndVerifyBeforeDecrypt
+import Hfhss.LpnDigits
+import Hfhss.LpnMask
+import Hfhss.MaskBinding
+import Hfhss.MaxFreeSoftmax
+import Hfhss.RssWeights
+import Hfhss.SilentPcgAndRevocation
+import Hfhss.Tactics
+import Hfhss.VectorSplineAndOneHot
+import Hfhss.VerifiableDcfSpline
+import Hfhss.VerifiedGates
+
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
 
@@ -224,21 +242,21 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.prime8_covers_q40_int8_k5120
 
-/-- info: 'Hfhss.DarkPouw.tooth_prime6_fails_q40_int8_k5120' does not depend on any axioms -/
+/-- info: 'Hfhss.DarkPouw.rejects_prime6_fails_q40_int8_k5120' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.tooth_prime6_fails_q40_int8_k5120
+#print axioms Hfhss.DarkPouw.rejects_prime6_fails_q40_int8_k5120
 
-/-- info: 'Hfhss.DarkPouw.tooth_pvw2_overflows_int8_k5120' does not depend on any axioms -/
+/-- info: 'Hfhss.DarkPouw.rejects_pvw2_overflows_int8_k5120' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.tooth_pvw2_overflows_int8_k5120
+#print axioms Hfhss.DarkPouw.rejects_pvw2_overflows_int8_k5120
 
 /-- info: 'Hfhss.DarkPouw.tier1_6plane_rns_zero_worstcase_failure_k4096' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.tier1_6plane_rns_zero_worstcase_failure_k4096
 
-/-- info: 'Hfhss.DarkPouw.tooth_prime_ozaki17_insufficient' does not depend on any axioms -/
+/-- info: 'Hfhss.DarkPouw.rejects_prime_ozaki17_insufficient' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.tooth_prime_ozaki17_insufficient
+#print axioms Hfhss.DarkPouw.rejects_prime_ozaki17_insufficient
 
 /-- info: 'Hfhss.DarkPouw.marginal_tile_uniform_bijection' does not depend on any axioms -/
 #guard_msgs in
@@ -248,21 +266,21 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.marginal_tile_uniform_bijection_mat
 
-/-- info: 'Hfhss.DarkPouw.tooth_identity_units_collapse' does not depend on any axioms -/
+/-- info: 'Hfhss.DarkPouw.rejects_identity_units_collapse' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.tooth_identity_units_collapse
+#print axioms Hfhss.DarkPouw.rejects_identity_units_collapse
 
-/-- info: 'Hfhss.DarkPouw.tooth_selfcancel_aligned_seed_independent' depends on axioms: [propext] -/
+/-- info: 'Hfhss.DarkPouw.rejects_selfcancel_aligned_seed_independent' depends on axioms: [propext] -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.tooth_selfcancel_aligned_seed_independent
+#print axioms Hfhss.DarkPouw.rejects_selfcancel_aligned_seed_independent
 
-/-- info: 'Hfhss.DarkPouw.tooth_z256_tile_not_injective' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.DarkPouw.rejects_z256_tile_not_injective' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.tooth_z256_tile_not_injective
+#print axioms Hfhss.DarkPouw.rejects_z256_tile_not_injective
 
-/-- info: 'Hfhss.DarkPouw.tooth_composite256_lsb_bias' does not depend on any axioms -/
+/-- info: 'Hfhss.DarkPouw.rejects_composite256_lsb_bias' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.tooth_composite256_lsb_bias
+#print axioms Hfhss.DarkPouw.rejects_composite256_lsb_bias
 
 /-- info: 'Hfhss.DarkPouw.stacked_cheater_strictly_beats_naive_zero' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -284,13 +302,13 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.public_freivalds_k18_error_lt_2pow_neg128
 
-/-- info: 'Hfhss.DarkPouw.tooth_freivalds_z256_half_error' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.DarkPouw.rejects_freivalds_z256_half_error' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.tooth_freivalds_z256_half_error
+#print axioms Hfhss.DarkPouw.rejects_freivalds_z256_half_error
 
-/-- info: 'Hfhss.DarkPouw.tooth_reaction_bit_distinguishes_keys' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.DarkPouw.rejects_reaction_bit_distinguishes_keys' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.tooth_reaction_bit_distinguishes_keys
+#print axioms Hfhss.DarkPouw.rejects_reaction_bit_distinguishes_keys
 
 /-- info: 'Hfhss.DarkPouw.native_rns_int4_5planes_and_int8_7planes' does not depend on any axioms -/
 #guard_msgs in
@@ -321,9 +339,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.negMulY_unconj_const_eq_rev_conv
 
-/-- info: 'Hfhss.tooth_unconjugated_negacyclic_rev_conv' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.rejects_unconjugated_negacyclic_rev_conv' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.tooth_unconjugated_negacyclic_rev_conv
+#print axioms Hfhss.rejects_unconjugated_negacyclic_rev_conv
 
 /-- info: 'Hfhss.c127_coset_trace_matches_pair_formula' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -341,9 +359,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.divisible_modulus_kills_cks26_bias
 
-/-- info: 'Hfhss.tooth_indivisible_u64_has_cks26_bias' does not depend on any axioms -/
+/-- info: 'Hfhss.rejects_indivisible_u64_has_cks26_bias' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.tooth_indivisible_u64_has_cks26_bias
+#print axioms Hfhss.rejects_indivisible_u64_has_cks26_bias
 
 /-- info: 'Hfhss.FinFieldSpec.pow_card_sub_one_eq_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -385,9 +403,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.vandermonde_vs_random_vec_strict_gap
 
-/-- info: 'Hfhss.tooth_leaked_r_rank1_forgery_prob_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.rejects_leaked_r_rank1_forgery_prob_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.tooth_leaked_r_rank1_forgery_prob_one
+#print axioms Hfhss.rejects_leaked_r_rank1_forgery_prob_one
 
 /-- info: 'Hfhss.fp61Sq_epoch_soundness_lt_2_pow_neg121' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -401,13 +419,13 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.riesel_series_exact_domain
 
-/-- info: 'Hfhss.tooth_riesel_series_exact_boundary' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.rejects_riesel_series_exact_boundary' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.tooth_riesel_series_exact_boundary
+#print axioms Hfhss.rejects_riesel_series_exact_boundary
 
-/-- info: 'Hfhss.tooth_p61_wire_reducer_122bit_truncation' depends on axioms: [propext] -/
+/-- info: 'Hfhss.rejects_p61_wire_reducer_122bit_truncation' depends on axioms: [propext] -/
 #guard_msgs in
-#print axioms Hfhss.tooth_p61_wire_reducer_122bit_truncation
+#print axioms Hfhss.rejects_p61_wire_reducer_122bit_truncation
 
 /-- info: 'Hfhss.reduce_p61_u128_and_lazy_guard_bounds' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -434,13 +452,13 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.C127OutputSwitch.q_out_is_38_bits_and_ntt_friendly
 
-/-- info: 'Hfhss.C127OutputSwitch.tooth_c127_out_smaller_prime_fails' does not depend on any axioms -/
+/-- info: 'Hfhss.C127OutputSwitch.rejects_c127_out_smaller_prime_fails' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.C127OutputSwitch.tooth_c127_out_smaller_prime_fails
+#print axioms Hfhss.C127OutputSwitch.rejects_c127_out_smaller_prime_fails
 
-/-- info: 'Hfhss.C127OutputSwitch.tooth_c127_unswitched_noise_exceeds_q_out' does not depend on any axioms -/
+/-- info: 'Hfhss.C127OutputSwitch.rejects_c127_unswitched_noise_exceeds_q_out' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.C127OutputSwitch.tooth_c127_unswitched_noise_exceeds_q_out
+#print axioms Hfhss.C127OutputSwitch.rejects_c127_unswitched_noise_exceeds_q_out
 
 -- ThreeCustodianNoise: worst-case correctness of the 3-custodian joint rounding, and its teeth
 /-- info: 'Hfhss.ThreeCustodianNoise.unwrap_exact' depends on axioms: [propext, Quot.sound] -/
@@ -451,9 +469,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ThreeCustodianNoise.lowstep_exact
 
-/-- info: 'Hfhss.ThreeCustodianNoise.tooth_lowstep_top_bit_set' does not depend on any axioms -/
+/-- info: 'Hfhss.ThreeCustodianNoise.rejects_lowstep_top_bit_set' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.ThreeCustodianNoise.tooth_lowstep_top_bit_set
+#print axioms Hfhss.ThreeCustodianNoise.rejects_lowstep_top_bit_set
 
 /-- info: 'Hfhss.ThreeCustodianNoise.joint_round_exact' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -471,17 +489,17 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ThreeCustodianNoise.pt6_3c_worstcase_correct
 
-/-- info: 'Hfhss.ThreeCustodianNoise.tooth_pt6_3c_side_condition_k689' does not depend on any axioms -/
+/-- info: 'Hfhss.ThreeCustodianNoise.rejects_pt6_3c_side_condition_k689' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.ThreeCustodianNoise.tooth_pt6_3c_side_condition_k689
+#print axioms Hfhss.ThreeCustodianNoise.rejects_pt6_3c_side_condition_k689
 
-/-- info: 'Hfhss.ThreeCustodianNoise.tooth_pt6_3c_side_condition_qwen35' does not depend on any axioms -/
+/-- info: 'Hfhss.ThreeCustodianNoise.rejects_pt6_3c_side_condition_qwen35' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.ThreeCustodianNoise.tooth_pt6_3c_side_condition_qwen35
+#print axioms Hfhss.ThreeCustodianNoise.rejects_pt6_3c_side_condition_qwen35
 
-/-- info: 'Hfhss.ThreeCustodianNoise.tooth_pt6_3c_k689_counterexample' depends on axioms: [propext] -/
+/-- info: 'Hfhss.ThreeCustodianNoise.rejects_pt6_3c_k689_counterexample' depends on axioms: [propext] -/
 #guard_msgs in
-#print axioms Hfhss.ThreeCustodianNoise.tooth_pt6_3c_k689_counterexample
+#print axioms Hfhss.ThreeCustodianNoise.rejects_pt6_3c_k689_counterexample
 
 /-- info: 'Hfhss.ThreeCustodianNoise.pt6_3c_worstcase_delta21' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -491,9 +509,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ThreeCustodianNoise.pt6_3c_worstcase_delta23
 
-/-- info: 'Hfhss.ThreeCustodianNoise.tooth_raised_delta_tight' does not depend on any axioms -/
+/-- info: 'Hfhss.ThreeCustodianNoise.rejects_raised_delta_tight' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.ThreeCustodianNoise.tooth_raised_delta_tight
+#print axioms Hfhss.ThreeCustodianNoise.rejects_raised_delta_tight
 
 -- ActiveFhe: fingerprint check, flooding
 /-- info: 'Hfhss.ActiveFhe.fingerprint_residual_indep' depends on axioms: [propext, Classical.choice, Quot.sound] -/
@@ -520,17 +538,17 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.fingerprint_tau8_forgery_f229
 
-/-- info: 'Hfhss.ActiveFhe.tooth_fingerprint_known_key' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.ActiveFhe.rejects_fingerprint_known_key' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.tooth_fingerprint_known_key
+#print axioms Hfhss.ActiveFhe.rejects_fingerprint_known_key
 
-/-- info: 'Hfhss.ActiveFhe.tooth_fingerprint_known_key_f229' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.ActiveFhe.rejects_fingerprint_known_key_f229' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.tooth_fingerprint_known_key_f229
+#print axioms Hfhss.ActiveFhe.rejects_fingerprint_known_key_f229
 
-/-- info: 'Hfhss.ActiveFhe.tooth_fingerprint_discriminates' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.ActiveFhe.rejects_fingerprint_discriminates' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.tooth_fingerprint_discriminates
+#print axioms Hfhss.ActiveFhe.rejects_fingerprint_discriminates
 
 /-- info: 'Hfhss.ActiveFhe.crt5_nonzero' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -560,9 +578,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.fingerprint_tau8_forgery_zq5
 
-/-- info: 'Hfhss.ActiveFhe.tooth_fingerprint_zq5_multiple' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.ActiveFhe.rejects_fingerprint_zq5_multiple' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.tooth_fingerprint_zq5_multiple
+#print axioms Hfhss.ActiveFhe.rejects_fingerprint_zq5_multiple
 
 /-- info: 'Hfhss.ActiveFhe.q5_factorisation' does not depend on any axioms -/
 #guard_msgs in
@@ -576,9 +594,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.flood_round_correct
 
-/-- info: 'Hfhss.ActiveFhe.tooth_flood_out_of_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.ActiveFhe.rejects_flood_out_of_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.tooth_flood_out_of_bound
+#print axioms Hfhss.ActiveFhe.rejects_flood_out_of_bound
 
 /-- info: 'Hfhss.ActiveFhe.postcheck_depends_on_noise' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -662,13 +680,13 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.Settlement.settle_integer_gemm_error_lt_2pow_neg182
 
-/-- info: 'Hfhss.DarkPouw.Settlement.tooth_one_prime_leg_accepts_every_probe' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.DarkPouw.Settlement.rejects_one_prime_leg_accepts_every_probe' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.Settlement.tooth_one_prime_leg_accepts_every_probe
+#print axioms Hfhss.DarkPouw.Settlement.rejects_one_prime_leg_accepts_every_probe
 
-/-- info: 'Hfhss.DarkPouw.Settlement.tooth_range_check_needed' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Hfhss.DarkPouw.Settlement.rejects_range_check_needed' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.Settlement.tooth_range_check_needed
+#print axioms Hfhss.DarkPouw.Settlement.rejects_range_check_needed
 
 -- ScalarOneHot: the scalar DPF spline gates' one-hot check over its challenge pair
 
@@ -684,9 +702,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.VectorSpline.scalar_one_hot_sound_fp61_k4096
 
-/-- info: 'Hfhss.VectorSpline.tooth_scalar_residual_blend' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.VectorSpline.rejects_scalar_residual_blend' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.VectorSpline.tooth_scalar_residual_blend
+#print axioms Hfhss.VectorSpline.rejects_scalar_residual_blend
 
 -- CompactMlweDistributions: the sampled key and noise variances the lattice estimator is fed
 
@@ -714,9 +732,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.CompactMlweDistributions.one_corrupt_secret_variance
 
-/-- info: 'Hfhss.CompactMlweDistributions.tooth_next_mod2_noise_variance' does not depend on any axioms -/
+/-- info: 'Hfhss.CompactMlweDistributions.rejects_next_mod2_noise_variance' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.CompactMlweDistributions.tooth_next_mod2_noise_variance
+#print axioms Hfhss.CompactMlweDistributions.rejects_next_mod2_noise_variance
 
 -- ActiveFhe: pair-known authentication, phase wrap decoding, message component check, smudging
 /-- info: 'Hfhss.ActiveFhe.known_auth_mac_sum' does not depend on any axioms -/
@@ -747,9 +765,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.known_auth_mac_only_rejected_fp61
 
-/-- info: 'Hfhss.ActiveFhe.tooth_known_auth_discriminates' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.ActiveFhe.rejects_known_auth_discriminates' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.tooth_known_auth_discriminates
+#print axioms Hfhss.ActiveFhe.rejects_known_auth_discriminates
 
 /-- info: 'Hfhss.ActiveFhe.phase_wrap' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -763,9 +781,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.wrap_decode_window_covers_plan
 
-/-- info: 'Hfhss.ActiveFhe.tooth_wrap_decode_without_gap' does not depend on any axioms -/
+/-- info: 'Hfhss.ActiveFhe.rejects_wrap_decode_without_gap' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.tooth_wrap_decode_without_gap
+#print axioms Hfhss.ActiveFhe.rejects_wrap_decode_without_gap
 
 /-- info: 'Hfhss.ActiveFhe.msg_component_check' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -775,9 +793,9 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.msg_components_sum
 
-/-- info: 'Hfhss.ActiveFhe.tooth_msg_check_without_range' does not depend on any axioms -/
+/-- info: 'Hfhss.ActiveFhe.rejects_msg_check_without_range' does not depend on any axioms -/
 #guard_msgs in
-#print axioms Hfhss.ActiveFhe.tooth_msg_check_without_range
+#print axioms Hfhss.ActiveFhe.rejects_msg_check_without_range
 
 /-- info: 'Hfhss.ActiveFhe.shift_tv_lower' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
@@ -805,20 +823,20 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.Settlement.settle_q5_lift_sound
 
-/-- info: 'Hfhss.VectorSpline.tooth_zero_vector_needs_nu' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-- info: 'Hfhss.VectorSpline.rejects_zero_vector_needs_nu' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.VectorSpline.tooth_zero_vector_needs_nu
+#print axioms Hfhss.VectorSpline.rejects_zero_vector_needs_nu
 
 -- review fixes: padded qwen35 counterexamples
 /-- info: 'Hfhss.ThreeCustodianNoise.noiseSum_append' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ThreeCustodianNoise.noiseSum_append
 
-/-- info: 'Hfhss.ThreeCustodianNoise.tooth_pt6_3c_qwen35_counterexamples' depends on axioms: [propext,
+/-- info: 'Hfhss.ThreeCustodianNoise.rejects_pt6_3c_qwen35_counterexamples' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.ThreeCustodianNoise.tooth_pt6_3c_qwen35_counterexamples
+#print axioms Hfhss.ThreeCustodianNoise.rejects_pt6_3c_qwen35_counterexamples
 
 -- WeightRandomizer: W S is distributed like S for invertible W; GF(3) enumeration; teeth
 
@@ -840,15 +858,15 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.WeightRandomizer.randomized_permutation_block_is_gatherable_no_more_often_than_random
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.tooth_unrandomized_permutation_is_gatherable' depends on axioms: [propext,
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.rejects_unrandomized_permutation_is_gatherable' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.tooth_unrandomized_permutation_is_gatherable
+#print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_unrandomized_permutation_is_gatherable
 
-/-- info: 'Hfhss.DarkPouw.WeightRandomizer.tooth_zero_block_not_rescued' depends on axioms: [Quot.sound] -/
+/-- info: 'Hfhss.DarkPouw.WeightRandomizer.rejects_zero_block_not_rescued' depends on axioms: [Quot.sound] -/
 #guard_msgs in
-#print axioms Hfhss.DarkPouw.WeightRandomizer.tooth_zero_block_not_rescued
+#print axioms Hfhss.DarkPouw.WeightRandomizer.rejects_zero_block_not_rescued
 
 -- WeightRandomizer: uniformity of W S on GL_r (general and the GF(3) instance)
 

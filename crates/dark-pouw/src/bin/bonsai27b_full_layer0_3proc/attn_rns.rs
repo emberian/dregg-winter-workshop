@@ -1,4 +1,4 @@
-//! The full-attention mixer of Ternary Bonsai 2.5 27B (layers `i % 4 == 3`) on the two-plane path (`Zm = F_p61 x F_m61`,
+//! The full-attention mixer of Ternary Bonsai 2.5 27B (layers `i % 4 == 3`) on the two-plane path (`ZmExt2 = F_p61 x F_m61`,
 //! [`super::mpc::ring`]): input RMSNorm, the `q_proj` / `k_proj` / `v_proj` projections, per-head `q_norm` / `k_norm`,
 //! partial RoPE, causal GQA softmax attention against a secret KV cache, the sigmoid output gate, `o_proj` and the
 //! residual add. Interface: [`AttnLayer`], [`KvCache2`], [`run_attn_mixer_rns`].
@@ -100,8 +100,8 @@
 use super::layer::{RsqrtSite, FX};
 use super::layer_rns::rsqrt_wide_r;
 use super::model::{f32s, sigmoid, PackedTernary, Proj, D, EPS};
-use super::mpc::ring::{Arith, Aw, Fm61, Fp61, Plane, Ring, Zm};
-use super::mpc::rnsgates::Au2;
+use super::mpc::ring::{Arith, Aw, Fm61, Fp61, Plane, AuthRing, ZmExt2};
+use super::mpc::rnsgates::Au2Ext;
 use super::mpc::ring::linear;
 use super::mpc::*;
 use dark_nonlin::vec_spline3pc::VecSplineTable;
@@ -135,7 +135,7 @@ const FE: u32 = 20;
 /// Scale of the gated output `o` and of the `sigmoid` output.
 const FO: u32 = 20;
 
-type W = Aw<Zm>;
+type W = Aw<ZmExt2>;
 
 /// Integer `round(v 2^frac)`.
 fn qi(v: f64, frac: u32) -> i128 {
@@ -463,7 +463,7 @@ fn recip(p: &mut Party, site: &RecipSite, s: &W) -> W {
     for _ in 0..site.newton {
         let sr = p.mul_r(s, &r);
         let sr = tv(p, &sr, FE + FR + 2, FE + FR - 20);
-        let t = p.add_const_r(&sr.neg(), Zm::from_i128(2i128 << 20));
+        let t = p.add_const_r(&sr.neg(), ZmExt2::from_i128(2i128 << 20));
         let rt = p.mul_r(&r, &t);
         r = tv(p, &rt, FR + 20 + 4, 20);
     }
@@ -708,18 +708,18 @@ fn tv(p: &mut Party, x: &W, vb: u32, s: u32) -> W {
     if s == 0 {
         return x.clone();
     }
-    Zm::trunc(p, x, vb, s, None)
+    ZmExt2::trunc_w(p, x, vb, s, None)
 }
 
 fn scale(x: &W, c: i128) -> W {
-    let k = Zm::from_i128(c);
-    W { v: x.v.iter().map(|&e| Zm::mul(e, k)).collect(), m: x.m.iter().map(|&e| Zm::mul(e, k)).collect() }
+    let k = ZmExt2::from_i128(c);
+    x.scale(k)
 }
 
 fn spline_to(p: &mut Party, table: &VecSplineTable, x: &W, in_frac: u32, val_bits: u32, out_frac: u32, out_int_bits: u32) -> W {
     let tables = [table.clone()];
     let spec = SplineSpec { tables: &tables, tab_of: None, in_frac, val_bits };
-    (&p.spline_to_v2(&spec, &x.to_au2(), out_frac, out_int_bits)).into()
+    (&p.spline_to_v2_ext2(&spec, &x.to_au2_ext(), out_frac, out_int_bits)).into()
 }
 
 fn rotate_w(x: &W, t: usize, signs: &[i8]) -> W {
@@ -729,7 +729,7 @@ fn rotate_w(x: &W, t: usize, signs: &[i8]) -> W {
 /// The ternary GEMM on packed codes (the pack's own words, `code = weight + 1`, two bits per lane), unpacking each
 /// row once across all four `(v.p, v.q, m.p, m.q)` streams without cloning the weight buffer.
 fn gemm_w(proj: &PackedTernary, q: &[i128], x: &W, t: usize) -> W {
-    linear::gemm_zm_packed(&proj.words, q, proj.rows, proj.cols, x, t)
+    linear::gemm_zm_ext2_packed(&proj.words, q, proj.rows, proj.cols, x, t)
 }
 
 fn row_sums_w(x: &W, group: usize) -> W {
@@ -738,16 +738,16 @@ fn row_sums_w(x: &W, group: usize) -> W {
 
 /// Sums of consecutive segments of lengths `lens`.
 fn seg_sums(x: &W, lens: &[usize]) -> W {
-    let f = |v: &[(u64, u64)]| -> Vec<(u64, u64)> {
+    let sums = |v: &[u64], add: fn(u64, u64) -> u64| {
         let mut out = Vec::with_capacity(lens.len());
         let mut at = 0;
         for &n in lens {
-            out.push(v[at..at + n].iter().fold(Zm::zero(), |s, &e| Zm::add(s, e)));
+            out.push(v[at..at + n].iter().copied().fold(0, add));
             at += n;
         }
         out
     };
-    W { v: f(&x.v), m: f(&x.m) }
+    x.lin(|v| sums(v, Fp61::add), |v| sums(v, Fm61::add))
 }
 
 fn qscales(p: &PackedTernary) -> Vec<i128> {
@@ -819,8 +819,8 @@ pub type Trace<'a> = Option<&'a mut dyn FnMut(&mut Party, &str, u32, &W)>;
 /// sigmoid output gate, `o_proj`, residual add (module doc). `x0`: `t x D` residual at `2^24`, both planes; positions
 /// `pos0 .. pos0 + t` (`pos0` must equal `cache.len()`); appends the new tokens' K and V to `cache`. Returns
 /// `h1 = x0 + attn(x0)` at `2^24`.
-pub fn run_attn_mixer_rns(p: &mut Party, w: &AttnLayer, x0: &Au2, cache: &mut KvCache2, pos0: usize) -> Au2 {
-    run_attn_mixer_traced(p, w, &W::from(x0), cache, pos0, None).to_au2()
+pub fn run_attn_mixer_rns(p: &mut Party, w: &AttnLayer, x0: &Au2Ext, cache: &mut KvCache2, pos0: usize) -> Au2Ext {
+    run_attn_mixer_traced(p, w, &W::from(x0), cache, pos0, None).to_au2_ext()
 }
 
 /// [`run_attn_mixer_rns`] on an [`Aw`] with the diagnostic [`Trace`].
@@ -845,7 +845,7 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     let xs = tv(p, x0, FX + 7, FX - fxn);
     let sq = p.square_r(&xs); // 2^(2 fxn)
     let ss = row_sums_w(&sq, D);
-    let wv = p.add_const_r(&ss, Zm::from_i128(qi(D as f64 * EPS, 2 * fxn)));
+    let wv = p.add_const_r(&ss, ZmExt2::from_i128(qi(D as f64 * EPS, 2 * fxn)));
     let y = rsqrt_wide_r(p, &pl.rs_in, &wv); // 2^(fy + in_c)
     let fxy = fxn + pl.rs_in.fy + pl.in_c;
     let prd = p.mul_rows_r(&xs, &y, D); // 2^fxy, |.| <= 2^fxy (x y <= 1)
@@ -891,7 +891,7 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     let v16 = qkv16.range(nq + nk..nq + 2 * nk);
     let sq = p.square_r(&qk16); // 2^32
     let ss = row_sums_w(&sq, AHD);
-    let wv = p.add_const_r(&ss, Zm::from_i128(qi(AHD as f64 * EPS, 2 * FQK)));
+    let wv = p.add_const_r(&ss, ZmExt2::from_i128(qi(AHD as f64 * EPS, 2 * FQK)));
     let y = rsqrt_wide_r(p, &pl.rs_qk, &wv); // 2^(fy + qk_c)
     let prd = p.mul_rows_r(&qk16, &y, AHD); // 2^(16 + fy + qk_c), |q_i y| <= 1
     let fp = 16 + pl.rs_qk.fy + pl.qk_c + pl.fc;
@@ -1080,7 +1080,7 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     tr(p, "h1", FX, &h1);
     if p.fire("attn_kv_cache") {
         // A cache share changed after this call's last use: only the next call reads it.
-        cache.k[0].v[0] = Zm::add(cache.k[0].v[0], Zm::from_i128(TAMPER_DELTA as i128));
+        cache.k[0].v[0] = ZmExt2::add(cache.k[0].v[0], ZmExt2::from_i128(TAMPER_DELTA as i128));
     }
     p.stage("attn_done");
     h1
@@ -1283,17 +1283,17 @@ mod tests {
 
     /// Custodian 0's real inputs at `2^24`, authenticated (`auth3`).
     fn input(p: &mut Party, x: &[f32]) -> W {
-        let mine: Vec<(u64, u64)> = x.iter().map(|&v| if p.id == 0 { Zm::from_i128(qi(v as f64, FX)) } else { Zm::zero() }).collect();
-        p.auth3_r::<Zm>(&mine)
+        let mine: Vec<(u64, u64)> = x.iter().map(|&v| if p.id == 0 { ZmExt2::from_i128(qi(v as f64, FX)) } else { ZmExt2::zero() }).collect();
+        p.auth3_r::<ZmExt2>(&mine)
     }
 
     /// Open `x` to custodians 0 and 1 (dealer 2), MAC-checked in both planes, as real values at `2^frac`.
     fn open(p: &mut Party, x: &W, frac: u32) -> Option<Vec<f64>> {
-        let (z, mz) = p.open_any_r::<Zm>(2, x, "attn_trace");
+        let (z, mz) = p.open_any_r::<ZmExt2>(2, x, "attn_trace");
         if p.id == 2 {
             return None;
         }
-        p.record_r::<Zm>(2, &z, &mz);
+        p.record_r::<ZmExt2>(2, &z, &mz);
         let pinv = p61_inv_mod_m61();
         Some(z.iter().map(|&(a, b)| crt_centered(a, b, pinv) as f64 / (2f64).powi(frac as i32)).collect())
     }

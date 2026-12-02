@@ -185,6 +185,30 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// Three role-local meshes connected by Unix socket pairs for the in-process protocol.
+    pub fn local_three() -> std::io::Result<(Vec<Mesh>, Vec<Link>)> {
+        let mut roles = Vec::new();
+        let mut clients = Vec::new();
+        for id in 0..3 {
+            let (left, right) = UnixStream::pair()?;
+            clients.push(Link::new(left)?);
+            roles.push(Self { id, writers: Default::default(), peers: Default::default(),
+                client: Link::new(right)?, miner: None, stats: BTreeMap::new(),
+                stage: "setup".into(), stage_t0: Instant::now() });
+        }
+        for a in 0..3 {
+            for b in a+1..3 {
+                let (left, right) = UnixStream::pair()?;
+                for (i, j, socket) in [(a,b,left), (b,a,right)] {
+                    let mut link = Link::new(socket)?;
+                    roles[i].writers[j] = Some(PeerWriter::spawn(link.w.take().unwrap()));
+                    roles[i].peers[j] = Some(link);
+                }
+            }
+        }
+        Ok((roles, clients))
+    }
+
     /// Bind `peer{id}.sock`, connect to lower ids, accept higher ids, then connect to the client and, if
     /// `miner` is set, to the miner.
     pub fn start(id: usize, dir: &Path, miner: bool) -> std::io::Result<Self> {

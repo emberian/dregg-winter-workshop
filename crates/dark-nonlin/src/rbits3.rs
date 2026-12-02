@@ -270,7 +270,7 @@ mod tests {
     /// Tooth: one wrong `Z_{2^128}` product share (value 3, bit 7) is rejected by both evaluators; with the
     /// sacrifice off, that bit's arithmetic share no longer reconstructs to a bit.
     #[test]
-    fn tooth_helper_product_error_caught() {
+    fn rejects_helper_product_error_caught() {
         let n = 8;
         let off = 3 * helper_bytes_b(61) + 7 * 48;
         let mut cheat = move |m: &mut Vec<u8>| m[off] ^= 1;
@@ -289,7 +289,7 @@ mod tests {
 
     /// Review finding: shadow errors of opposite sign in two bits must not cancel (each residual is weighted).
     #[test]
-    fn tooth_shadow_errors_cannot_cancel() {
+    fn rejects_shadow_errors_cannot_cancel() {
         for ring in [false, true] {
             let mut cheat = move |m: &mut Vec<u8>| {
                 // Per bit: z (16), shadow z' (16), zf (8), shadow zf' (8).
