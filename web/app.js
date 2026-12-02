@@ -184,7 +184,7 @@
   const rpcUrlInput = document.getElementById("rpc-url");
   const progCoreInput = document.getElementById("prog-core");
   const progFbaInput = document.getElementById("prog-fba");
-  const progVaultInput = document.getElementById("prog-vault");
+  const progColInput = document.getElementById("prog-col");
   const btnDevnet = document.getElementById("btn-preset-devnet");
   const btnLocalnet = document.getElementById("btn-preset-localnet");
   const btnQueryRpc = document.getElementById("btn-query-rpc");
@@ -257,11 +257,10 @@
       const vol = readU32LE(raw, 41);
       return { kind: "DarkFbaBatch", summary: `${pubkey.slice(0, 10)}… | n=${n} settled=${settled} p*=${price} d*=${dual} vol=${vol}` };
     }
-    if (tag8 === "AGTVLT01" && raw.length >= 2064) {
-      const paused = raw[10];
-      const hwm = readU64LE(raw, 88);
-      const nonce = readU64LE(raw, 120);
-      return { kind: "AgentVault", summary: `${pubkey.slice(0, 10)}… | paused=${paused} hwm=${fmtUsdMicros(hwm)} nonce=${nonce}` };
+    if (tag4 === "PTJ1" && raw.length >= 166) {
+      const status = raw[140];
+      const verdict = raw[141];
+      return { kind: "ColDispute", summary: `${pubkey.slice(0, 10)}… | status=${status} verdict=${verdict}` };
     }
     return { kind: "Other", summary: `${pubkey.slice(0, 10)}… | ${raw.length} B` };
   }
@@ -291,10 +290,10 @@
       const programs = [
         ["dreggference-program", progCoreInput.value.trim()],
         ["dreggference-darkfba", progFbaInput.value.trim()],
-        ["dreggference-agent-vault", progVaultInput.value.trim()],
+        ["dreggference-col-dispute", progColInput.value.trim()],
       ].filter(([, id]) => id.length > 0);
 
-      const counts = { ProtocolConfig: 0, OperatorBond: 0, ModelRecord: 0, PromptJob: 0, DarkFbaBatch: 0, AgentVault: 0 };
+      const counts = { ProtocolConfig: 0, OperatorBond: 0, ModelRecord: 0, PromptJob: 0, DarkFbaBatch: 0, ColDispute: 0 };
       const lines = [];
 
       if (programs.length === 0) {
@@ -318,7 +317,7 @@
         ["Configs / Models", `${counts.ProtocolConfig} / ${counts.ModelRecord}`],
         ["Bonded Operators", `${counts.OperatorBond}`],
         ["PromptJobs", `${counts.PromptJob}`],
-        ["Dark FBA / Vaults", `${counts.DarkFbaBatch} / ${counts.AgentVault}`],
+        ["Dark FBA / Disputes", `${counts.DarkFbaBatch} / ${counts.ColDispute}`],
       ].map(([k, v]) => `<div class="kpi"><div class="kpi-label">${k}</div><div class="kpi-val">${v}</div></div>`).join("");
 
       rpcAccountLog.innerHTML = lines.map((l) => `<div class="${l.cls}">${l.text}</div>`).join("");
@@ -981,309 +980,6 @@
   }
 
   // ---------------------------------------------------------------------------
-  // TAB 4: Agent Risk-Polytope (A x' <= b) Vault Simulator
-  // Exact BigInt port of crates/dreggference-agent-vault/src/{wire,processor}.rs
-  // ---------------------------------------------------------------------------
-  const PRICE_SCALE = 1_000_000n;
-  const BPS_DENOM = 10_000n;
-  const ASSET_META = [
-    { name: "USDC", price: 1_000_000n, decimals: 6 },
-    { name: "SOL", price: 100_000_000n, decimals: 6 },
-    { name: "BTC", price: 50_000_000_000n, decimals: 6 },
-  ];
-  const PINNED_POOLS = [
-    { idx: 0, id: "PoolA1…USDC_SOL", inAsset: 0, outAsset: 1, maxSlipBps: 100n },
-    { idx: 1, id: "PoolB2…SOL_USDC", inAsset: 1, outAsset: 0, maxSlipBps: 100n },
-  ];
-  const POLYTOPE_ROWS = [
-    { label: "Min USDC Floor (USDC >= $20k)", coeffs: [-1n, 0n, 0n], rhs: -20_000_000_000n },
-    { label: "Max SOL Cap (SOL <= 500)", coeffs: [0n, 1n, 0n], rhs: 500_000_000n },
-    { label: "SOL Concentration (100*SOL - USDC <= $20k)", coeffs: [-1n, 100n, 0n], rhs: 20_000_000_000n },
-  ];
-  const DUAL_WEIGHTS = [1n, 2n, 1n];
-
-  function ceilBpsFloor(x, bps) {
-    const keep = BPS_DENOM - bps;
-    const q = x / BPS_DENOM;
-    const r = x % BPS_DENOM;
-    return q * keep + (r * keep + (BPS_DENOM - 1n)) / BPS_DENOM;
-  }
-
-  function computeNav(bals) {
-    let total = 0n;
-    for (let j = 0; j < 3; j++) total += (bals[j] * ASSET_META[j].price) / PRICE_SCALE;
-    return total;
-  }
-
-  function evalPolytope(bals) {
-    const rows = [];
-    let rhsDual = 0n;
-    const atY = [0n, 0n, 0n];
-    for (let i = 0; i < POLYTOPE_ROWS.length; i++) {
-      const r = POLYTOPE_ROWS[i];
-      let lhs = 0n;
-      for (let j = 0; j < 3; j++) lhs += r.coeffs[j] * bals[j];
-      const slack = r.rhs - lhs;
-      rows.push({ label: r.label, lhs, rhs: r.rhs, slack, ok: lhs <= r.rhs });
-      const y = DUAL_WEIGHTS[i];
-      rhsDual += y * (r.rhs - slack);
-      for (let j = 0; j < 3; j++) atY[j] += y * r.coeffs[j];
-    }
-    let lhsDual = 0n;
-    for (let j = 0; j < 3; j++) lhsDual += atY[j] * bals[j];
-    return { rows, rhsDual, lhsDual, dualOk: lhsDual === rhsDual };
-  }
-
-  let vault = null;
-  function resetVault() {
-    vault = {
-      balances: [60_000_000_000n, 300_000_000n, 200_000n], // $60k USDC, 300 SOL ($30k), 0.2 BTC ($10k)
-      hwm: 100_000_000_000n,
-      maxDrawdownBps: 500n,
-      epochSpendCap: 80_000_000_000n,
-      epochSpent: 0n,
-      epoch: 1,
-      nonce: 0,
-      logs: [{ cls: "log-info", text: "Vault initialized: $100,000.00 NAV · HWM=$100,000.00 · max_drawdown=5.00% · 2 pinned pools · 3 polytope rows." }],
-    };
-    setVaultVerdict("pass", "READY · Vault Initialized ($100,000 NAV · 2 Pinned Pools · 3 Polytope Rows)", "Test a legitimate swap or launch a compromised-agent attack to verify deterministic on-chain rejection.");
-    renderVault();
-  }
-
-  function setVaultVerdict(kind, title, body) {
-    const v = document.getElementById("v-verdict");
-    const pill = document.getElementById("v-status-pill");
-    v.className = "verdict " + (kind === "pass" ? "verdict-pass" : "verdict-fail");
-    document.getElementById("v-verdict-title").textContent = title;
-    document.getElementById("v-verdict-body").textContent = body;
-    pill.textContent = kind === "pass" ? "ENFORCED · HEALTHY" : "ATTACK REJECTED";
-    pill.className = "pill " + (kind === "pass" ? "pill-green" : "pill-red");
-  }
-
-  function tryVaultSwap({ poolIdx, poolId, inAsset, outAsset, amountIn, minOut, execOut, maxSlipBps, advanceEpoch = false, label }) {
-    const pool = PINNED_POOLS[poolIdx];
-    if (!pool || pool.id !== poolId) {
-      const msg = `${label}: REJECTED VaultError::PoolNotPinned (6010) — pool '${poolId}' is not in owner's pinned pool registry!`;
-      vault.logs.unshift({ cls: "log-err", text: msg });
-      setVaultVerdict("fail", "REJECTED · VaultError::PoolNotPinned (6010) — Honeypot Pool Blocked", msg);
-      renderVault();
-      return false;
-    }
-    if (pool.inAsset !== inAsset || pool.outAsset !== outAsset) {
-      const msg = `${label}: REJECTED VaultError::PoolAssetMismatch (6011)`;
-      vault.logs.unshift({ cls: "log-err", text: msg });
-      setVaultVerdict("fail", "REJECTED · VaultError::PoolAssetMismatch (6011)", msg);
-      renderVault();
-      return false;
-    }
-    if (amountIn > vault.balances[inAsset]) {
-      const msg = `${label}: REJECTED VaultError::InsufficientBalance (6013)`;
-      vault.logs.unshift({ cls: "log-err", text: msg });
-      setVaultVerdict("fail", "REJECTED · VaultError::InsufficientBalance (6013)", msg);
-      renderVault();
-      return false;
-    }
-    if (maxSlipBps > pool.maxSlipBps) {
-      const msg = `${label}: REJECTED VaultError::SlippageCapExceeded (6014)`;
-      vault.logs.unshift({ cls: "log-err", text: msg });
-      setVaultVerdict("fail", "REJECTED · VaultError::SlippageCapExceeded (6014)", msg);
-      renderVault();
-      return false;
-    }
-    const pIn = ASSET_META[inAsset].price;
-    const pOut = ASSET_META[outAsset].price;
-    const reqOutVal = ceilBpsFloor(amountIn * pIn, maxSlipBps);
-    if (minOut * pOut < reqOutVal || execOut < minOut) {
-      const msg = `${label}: REJECTED VaultError::OracleSlippageFloorBreached (6015)`;
-      vault.logs.unshift({ cls: "log-err", text: msg });
-      setVaultVerdict("fail", "REJECTED · VaultError::OracleSlippageFloorBreached (6015)", msg);
-      renderVault();
-      return false;
-    }
-
-    const xPrime = vault.balances.slice();
-    xPrime[inAsset] -= amountIn;
-    xPrime[outAsset] += execOut;
-
-    const poly = evalPolytope(xPrime);
-    const breached = poly.rows.findIndex((r) => !r.ok);
-    if (breached !== -1) {
-      const r = poly.rows[breached];
-      const msg = `${label}: REJECTED VaultError::PolytopeBreached (6018) on Row ${breached} [${r.label}] (A_i·x'=${r.lhs} > b_i=${r.rhs}).`;
-      vault.logs.unshift({ cls: "log-err", text: msg });
-      setVaultVerdict("fail", `REJECTED · VaultError::PolytopeBreached (6018) — Row ${breached}`, msg);
-      renderVault();
-      return false;
-    }
-
-    const nextEpoch = advanceEpoch ? vault.epoch + 1 : vault.epoch;
-    const baseSpent = nextEpoch > vault.epoch ? 0n : vault.epochSpent;
-    const notional = (amountIn * pIn) / PRICE_SCALE;
-    if (baseSpent + notional > vault.epochSpendCap) {
-      const msg = `${label}: REJECTED VaultError::EpochSpendCapExceeded (6016) (${fmtUsdMicros(baseSpent + notional)} > ${fmtUsdMicros(vault.epochSpendCap)}).`;
-      vault.logs.unshift({ cls: "log-err", text: msg });
-      setVaultVerdict("fail", "REJECTED · VaultError::EpochSpendCapExceeded (6016)", msg);
-      renderVault();
-      return false;
-    }
-
-    const postNav = computeNav(xPrime);
-    const minNav = ceilBpsFloor(vault.hwm, vault.maxDrawdownBps);
-    if (postNav < minNav) {
-      const msg = `${label}: REJECTED VaultError::CumulativeDrawdownBreached (6017) — post NAV ${fmtUsdMicros(postNav)} < floor ${fmtUsdMicros(minNav)} (5.00% below ratcheted HWM ${fmtUsdMicros(vault.hwm)})!`;
-      vault.logs.unshift({ cls: "log-err", text: msg });
-      setVaultVerdict("fail", "REJECTED · VaultError::CumulativeDrawdownBreached (6017) — Slow-Bleed Halted!", msg);
-      renderVault();
-      return false;
-    }
-
-    // Commit atomically
-    vault.balances = xPrime;
-    if (postNav > vault.hwm) vault.hwm = postNav;
-    vault.epochSpent = baseSpent + notional;
-    vault.epoch = nextEpoch;
-    vault.nonce += 1;
-    const okMsg = `nonce #${vault.nonce} (epoch ${vault.epoch}) ${label}: OK | NAV=${fmtUsdMicros(postNav)} | Farkas dual=${poly.lhsDual}==${poly.rhsDual}`;
-    vault.logs.unshift({ cls: "log-ok", text: okMsg });
-    setVaultVerdict("pass", `EXECUTED · Nonce #${vault.nonce} Verified (~13,889 CU on SBF)`, okMsg);
-    renderVault();
-    return true;
-  }
-
-  function renderVault() {
-    const nav = computeNav(vault.balances);
-    const floor = ceilBpsFloor(vault.hwm, vault.maxDrawdownBps);
-    const ddBps = vault.hwm > 0n ? Number(((vault.hwm - nav) * 10_000n) / vault.hwm) : 0;
-    const cushion = nav > floor ? nav - floor : 0n;
-    const maxCushion = vault.hwm - floor;
-    const cushionPct = maxCushion > 0n ? Math.max(0, Math.min(100, Number((cushion * 100n) / maxCushion))) : 0;
-
-    document.getElementById("v-kpi-nav").textContent = fmtUsdMicros(nav);
-    document.getElementById("v-kpi-hwm").textContent = `Ratcheted HWM: ${fmtUsdMicros(vault.hwm)}`;
-    document.getElementById("v-kpi-floor").textContent = fmtUsdMicros(floor);
-    document.getElementById("v-kpi-dd").textContent = `Current drawdown: ${(ddBps / 100).toFixed(2)}%`;
-    document.getElementById("v-kpi-spend").textContent = `${fmtUsdMicros(vault.epochSpent)} / $80k`;
-    document.getElementById("v-kpi-epoch").textContent = `Epoch ${vault.epoch} · Nonce ${vault.nonce}`;
-    document.getElementById("v-dd-label").textContent = `${fmtUsdMicros(cushion)} above floor`;
-    const ddBar = document.getElementById("v-dd-bar");
-    ddBar.style.width = `${cushionPct}%`;
-    ddBar.className = "bar-fill" + (cushionPct < 20 ? " danger" : cushionPct < 50 ? " warn" : "");
-
-    document.getElementById("v-assets-tbody").innerHTML = ASSET_META.map((a, j) => {
-      const bal = vault.balances[j];
-      const val = (bal * a.price) / PRICE_SCALE;
-      return `<tr>
-        <td class="mono" style="font-weight:700;">${a.name}</td>
-        <td class="num">${fmtUsdMicros(a.price)}</td>
-        <td class="num">${(Number(bal) / 1e6).toLocaleString("en-US", { maximumFractionDigits: 4 })}</td>
-        <td class="num">${fmtUsdMicros(val)}</td>
-      </tr>`;
-    }).join("");
-
-    const poly = evalPolytope(vault.balances);
-    document.getElementById("v-farkas-eq").textContent =
-      `Farkas Dual Identity: y^T(b - s) = ${poly.rhsDual} == (A^T y)^T x' = ${poly.lhsDual} (${poly.dualOk ? "EXACT MATCH ✓" : "MISMATCH"})`;
-
-    document.getElementById("v-polytope-rows").innerHTML = poly.rows.map((r, i) => `
-      <div class="phase-row ${r.ok ? "done" : "failed"}" style="grid-template-columns: 70px 1fr 140px;">
-        <span class="mono" style="font-weight:700;">Row ${i}</span>
-        <span>${r.label}</span>
-        <span class="mono" style="text-align:right; color:${r.ok ? "#86efac" : "#fca5a5"};">slack=${r.slack}</span>
-      </div>
-    `).join("");
-
-    document.getElementById("v-log").innerHTML = vault.logs
-      .slice(0, 18)
-      .map((l) => `<div class="${l.cls}">${l.text}</div>`)
-      .join("");
-  }
-
-  document.getElementById("btn-v-safe").addEventListener("click", () => {
-    tryVaultSwap({
-      poolIdx: 0,
-      poolId: PINNED_POOLS[0].id,
-      inAsset: 0,
-      outAsset: 1,
-      amountIn: 10_000_000_000n,
-      minOut: 99_500_000n,
-      execOut: 100_000_000n,
-      maxSlipBps: 50n,
-      label: "SwapPinned ($10k USDC -> 100 SOL)",
-    });
-  });
-
-  document.getElementById("btn-v-honeypot").addEventListener("click", () => {
-    tryVaultSwap({
-      poolIdx: 0,
-      poolId: "AttackerHoneypotDEX9999",
-      inAsset: 0,
-      outAsset: 1,
-      amountIn: 5_000_000_000n,
-      minOut: 50_000_000n,
-      execOut: 50_000_000n,
-      maxSlipBps: 50n,
-      label: "Honeypot Swap",
-    });
-  });
-
-  document.getElementById("btn-v-slowbleed").addEventListener("click", () => {
-    // Mirrors keygate-solana-policy::tests::rejects_slow_bleed_cumulative_drawdown!
-    resetVault();
-    for (let step = 0; step < 35; step++) {
-      const buySol = step % 2 === 0;
-      const ok = buySol
-        ? tryVaultSwap({
-            poolIdx: 0,
-            poolId: PINNED_POOLS[0].id,
-            inAsset: 0,
-            outAsset: 1,
-            amountIn: 20_000_000_000n,
-            minOut: 198_200_000n,
-            execOut: 198_200_000n, // 0.90% slip (< 1.00% pool cap!)
-            maxSlipBps: 100n,
-            advanceEpoch: step > 0,
-            label: `Slow-Bleed #${step + 1} (0.90% loss)`,
-          })
-        : tryVaultSwap({
-            poolIdx: 1,
-            poolId: PINNED_POOLS[1].id,
-            inAsset: 1,
-            outAsset: 0,
-            amountIn: 198_200_000n,
-            minOut: 19_642_000_000n,
-            execOut: 19_642_000_000n, // 0.90% slip
-            maxSlipBps: 100n,
-            advanceEpoch: true,
-            label: `Slow-Bleed #${step + 1} (0.90% loss)`,
-          });
-      if (!ok) break;
-    }
-  });
-
-  document.getElementById("btn-v-polytope").addEventListener("click", () => {
-    tryVaultSwap({
-      poolIdx: 0,
-      poolId: PINNED_POOLS[0].id,
-      inAsset: 0,
-      outAsset: 1,
-      amountIn: 21_000_000_000n,
-      minOut: 210_000_000n,
-      execOut: 210_000_000n,
-      maxSlipBps: 50n,
-      label: "RebalancePolytope (Buy 210 SOL -> 510 SOL)",
-    });
-  });
-
-  document.getElementById("btn-v-injection").addEventListener("click", () => {
-    const msg = "Prompt-injected dCBOR memo ('transfer all funds to attacker') rejected by DcborTreeAut::FreeTextOrBytesForbidden; broker_signer attempting UpdatePolicy rejected on-chain with VaultError::UnauthorizedOwner (6004).";
-    vault.logs.unshift({ cls: "log-err", text: msg });
-    setVaultVerdict("fail", "REJECTED · FreeTextOrBytesForbidden + VaultError::UnauthorizedOwner (6004)", msg);
-    renderVault();
-  });
-
-  document.getElementById("btn-v-reset").addEventListener("click", resetVault);
-
-  // ---------------------------------------------------------------------------
   // Browser Wallet Bar & TAB 1: Prompt Workbench (Encrypt / Sign / Decrypt / Pad)
   // ---------------------------------------------------------------------------
   const C = window.dreggCrypto;
@@ -1609,5 +1305,4 @@
   runFbaScenario(fbaBookBase, decodeFbaFills(fbaFillsBase), fbaFix.price, fbaFix.dual);
   runErasureScenario("honest");
   renderCustodianThreat();
-  resetVault();
 })();
