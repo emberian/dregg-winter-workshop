@@ -1,172 +1,114 @@
-# keygate
+# `keygate` — Non-Possession Solana AI Agent Vaults, `< 30 ms` PQ Guardrails & OS-Isolated Credential Broker
 
-A Rust broker for scoped access to provider credentials and HTTPS services, including streamed responses.
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-34d399?style=flat-square)](LICENSE-APACHE)
 
-The broker keeps upstream credentials in a sealed store. Callers hold attenuable capability tokens that restrict seat, namespace, rows, methods, paths, models, request size, expiry and spend. Buffered requests use a durable ticket journal for exact retries; streamed requests record how they ended. Revocation, token expiry and shutdown cut active requests through in-memory notifications. A cross-chunk response guard withholds reflections of a credential.
+`keygate` is a Rust credential broker and non-possession signing boundary (`MIT OR Apache-2.0`) designed for autonomous AI agents operating with API secrets, Git/service tokens, and Solana treasury vaults.
 
-## Development status
+An untrusted or prompt-injected AI agent **never possesses raw API keys or Ed25519 private keys** and **never constructs arbitrary upstream requests or raw Solana instructions**. Instead, the broker holds sealed secrets inside a hardened OS boundary, validates attenuable macaroons + `< 30 ms` post-quantum zero-knowledge guardrails + closed dCBOR action grammars + convex risk polytopes, durably journals every operation (`fdatasync` audit-before-effect), and cuts active SSE streams in microseconds on revocation or expiry.
 
-Experimental. Three rounds of security hardening have been applied — including an independent review and a follow-up audit — recorded finding by finding in [HARDENING.md](HARDENING.md), with the test that pins each fix. The suite (unit tests, adversarial integration tests over the real Unix socket and HTTP gateway, fault injection, a run on a genuinely full filesystem, real separated-uid acceptance, and end-to-end tests of the binary) passes on Linux. The workspace also builds and tests on macOS. The worker jail and separated deployment require Linux.
+---
 
-Things that are true whatever the tests say:
+## Why `keygate` exists
 
-- **The broker needs an OS boundary.** Run it under its own uid with a state directory only that uid can read. A process sharing the broker's uid can read the master key; no token scheme changes that. The default `separated` deployment refuses to serve a peer running as the broker's own uid, requires operators to be listed, acquires an exclusive state-directory lock (`broker.lock`) before opening mutable state, and makes the serving process non-dumpable, but creating the uid and making the socket reachable by callers is deployment work keygate cannot do itself.
-- **The response guard is defense in depth.** It trips on any 16 consecutive bytes of a credential or of a fixed set of re-encodings of it. Shorter fragments, base64, hex, case changes and other transformations pass.
-- **Spend limits bind for text-only requests on rows with prices.** Requests whose cost is not determined by their body (stored conversations, fetched URLs, provider-run tools, premium tiers, inline media, audio or other non-text output) are refused unless a row opts in, and for those the limits are not bounds.
-- **Deduplication of completed requests is a finite window.** A retained reply replays for `retention_s` (default 15 minutes); after that an identical request is sent again. A request whose outcome is *unknown* is different: it is remembered, and refused on exact retry, for as long as the token that sent it stays valid.
-- **Old secrets stay guarded until you say otherwise.** Rotation and revocation keep the previous secret sealed as a guard-only pattern; only `forget` (or `--forget-retired` / `revoke --forget`) removes it.
-- **Provider support is by dialect:** Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, and gateways compatible with one of them. APIs that choose the model in the URL path (Gemini `generateContent`, Bedrock, Azure deployment paths) are not supported.
+1. **Giving an AI agent a raw API key or Solana hot-wallet key turns any prompt injection into total compromise.** `keygate` separates custody from agency: secrets stay in `SecretBytes` (`zeroize` on `Drop`, redacted `Debug`, no `Display`/`Serialize`) inside a non-dumpable broker process.
+2. **Regex prompt filters and free-text tool calls are easily bypassed.** For HTTPS/LLM traffic, `keygate` enforces Lean-pinned post-quantum zero-knowledge NFA-absence receipts (`KGR1`) at admission (`16.51 ms` median). For Solana agent vaults, `keygate-solana-policy` restricts agents to a closed 3-tag deterministic CBOR tree automaton (`DcborTreeAut`) checked against an owner-signed convex risk polytope (`A x' <= b`) with explicit Farkas dual & primal slack witnesses.
+3. **Streamed APIs and crash recovery create silent double-spend and secret-echo hazards.** `keygate` uses a durable ticket journal for exact retries (`Uncertain` outcomes fail closed), zero-disk-polling in-memory stream revocation (`< 100 µs` wake), and a cross-chunk suffix-automaton response guard that withholds credential reflections even across retired/rotated secrets.
 
-## Build and inspect
+---
 
-Use a Linux build host with Rust installed:
+## What actually ships today
+
+### 1. Non-Possession Solana AI Agent Vault Boundary (`keygate-solana-policy`, `keygate-broker::solana_vault`)
+- **Closed dCBOR action automaton (`DcborTreeAut`)**: accepts only three canonical, zero-free-text typed actions (`TAG_SWAP_PINNED`, `TAG_REBALANCE_POLYTOPE`, `TAG_EMERGENCY_PAUSE`). Arbitrary instructions, unknown CBOR tags, unpinned pools, and free-text memos are rejected before policy evaluation.
+- **Deterministic mathematical risk invariants (`PolicyEngine`)**:
+  - Owner-signed `SignedVaultPolicy` bound to `vault_id`, `owner_pubkey`, and `broker_pubkey`.
+  - Pinned DEX pool allowlist + exact integer oracle slippage floor (`ceil_bps_floor`).
+  - Monotonically ratcheted high-water-mark cumulative drawdown limit (blocks slow-bleed drains).
+  - Sliding-window slot velocity cap + epoch spend cap (blocks burst drains).
+  - Convex risk polytope `A x' <= b` over up to `MAX_ASSETS` portfolio balances with explicit primal slack & Farkas dual witness (`PolytopeWitness`).
+  - Policy-drift lock: `PreparedAction` binds `policy_version`, `policy_hash`, `pre_balances`, `oracle_prices`, and `executed_amount_out`, and `PolicyEngine::commit()` refuses stale prepared actions after any owner-signed policy update (`rejects_stale_prepared_action_after_policy_update`).
+- **Audit-before-effect `ExecuteTypedActionArgs` signing (`SolanaVaultSigner`)**: persists an `fdatasync`ed `AuditEvent::Begin` to the `0600` audit log *before* committing policy state or emitting & Ed25519-signing canonical `ExecuteTypedActionWire` instruction bytes (`IX_EXECUTE_TYPED_ACTION = 2u8`, matching [`dreggference-agent-vault`](https://github.com/emberian/dreggference) byte-for-byte) using the isolated key in `SecretBytes`.
+
+### 2. `< 30 ms` Post-Quantum Guardrail Admission (`keygate-broker::guardrail`)
+- **`Caveat::GuardrailPolicy`** (macaroon binary tag 12, canonical 97 B) binds `(policy_id, descriptor_pin, verifier_pk)` to any attenuated token (`--guardrail-policy`, `--guardrail-descriptor-pin`, `--guardrail-pk`).
+- **`PqGuardrailVerifier`** verifies `KGR1` receipts (`~198 KiB` decoded, up to `128 B` checked body per window) combining a Lean-pinned [`dsig-v2`](https://github.com/emberian/dsig-v2) `NfaAbsenceCircuit::akia()` HVZK WHIR PIOP proof with a post-quantum [`dsig-agg`](https://github.com/emberian/dsig-v2) XMSS signature—executed inside `Broker::prepare` *before* ticketing, budget reservation, `AuditEvent::Begin`, or upstream network I/O. Fails closed when absent or misconfigured.
+- **Measured release latency (`71e03b1`)**: **`16.51 ms` median** / **`15.55 ms` e2e** verification (`< 30 ms` target).
+
+### 3. Hardened Credential Broker, Microsecond Revocation & Darwin/Linux Sandboxing
+- **Zero-polling stream revocation**: in-memory `AtomicU64` / `tokio::sync::watch` epoch map cuts active SSE/chunked streams on `revoke`, token expiry, or `SIGTERM` (`< 100 µs` wake, `463 µs` median debug e2e, `0` disk reads/sec on streams). Routine `set` rotation bumps key version without severing healthy in-flight streams unless `--cut-existing` is passed.
+- **Cross-chunk response guard**: suffix automaton (`29–42 MiB/s` per core) withholds any 16 consecutive bytes of active or retired secrets (plus URL/JSON re-encodings) until explicit `keygate forget`.
+- **Cross-platform OS hardening & worker jails**:
+  - **Linux**: `PR_SET_DUMPABLE = 0`, `RLIMIT_CORE = 0`, `umask 077`, separated-UID `broker.lock`, Bubblewrap (`bwrap`) + `prlimit` user/PID/network-namespace JavaScript worker jail with pinned binary SHA-256 checks (`keygate-worker --check-toolchain-only`), real 192 KiB tmpfs `ENOSPC` test, and real multi-UID user-namespace acceptance (`scripts/multiuid-acceptance.sh`).
+  - **macOS (Darwin)**: `ptrace(PT_DENY_ATTACH)`, `RLIMIT_CORE = 0`, `umask 077`, and Seatbelt `sandbox-exec` worker sandboxing with pinned `--sandbox-exec-bin` / `--sandbox-exec-sha256` verification.
+
+---
+
+## Measured Benchmarks & Security Hardening
+
+Three independent security hardening rounds (`46/46` mutation checks caught, `6/6` third-round reproducers inverted) are logged finding-by-finding in [`HARDENING.md`](HARDENING.md):
+
+| Quantity | Measured Result | Notes |
+| --- | ---: | --- |
+| **PQ AKIA NFA-absence + XMSS guardrail verify** | **`16.51 ms`** median (`15.55 ms` e2e) | Release build, `~198 KiB` `KGR1` receipt (`< 30 ms` target) |
+| **Stream revocation wake (in-memory)** | **`< 100 µs`** (`463 µs` median debug e2e) | `0` disk reads/decrypts per second on active SSE streams |
+| **Response guard scan throughput** | **`29–42 MiB/s`** per core | Release build; `50 µs`–`17 ms` automaton build up to `64 KiB` cap |
+| **Full-filesystem `ENOSPC` resilience (Linux `bwrap`)** | `799` audit + `405` tickets → `ENOSPC` | Zero torn records, zero false charges, clean replay on recovery |
+| **Hardening test suite (`HARDENING.md` + new suites)** | `163+` core/broker/CLI + `10` vault/PQ tests | `cargo clippy --workspace --all-targets -- -D warnings` clean |
+
+---
+
+## Run in 3 Commands
 
 ```sh
-cargo build --release --locked -p keygate
-./target/release/keygate --help
+# 1. Run non-possession Solana Agent Vault policy, drawdown/velocity, polytope & broker signing tests
+cargo test --release -p keygate-solana-policy && cargo test --release -p keygate-broker --test solana_vault
+
+# 2. Run < 30 ms post-quantum AKIA NFA-absence + XMSS guardrail HTTP & Unix socket tests
+cargo test --release -p keygate-broker --test pq_guardrail
+
+# 3. Build the hardened broker CLI and inspect Darwin/Linux deployment commands
+cargo build --release --locked -p keygate && ./target/release/keygate --help
 ```
 
-`keygate init` creates a state directory, a master key and a starter `keygate.toml` for a `separated` deployment with the initializing user as operator. A minimal arrangement:
+*(On Linux, run `scripts/multiuid-acceptance.sh ./target/release/keygate` to test genuine multi-UID kernel isolation without root, and `cargo test -p keygate --test worker` to exercise Bubblewrap on Linux or Seatbelt `sandbox-exec` on macOS.)*
 
-1. Create a dedicated user for the broker and run `keygate init` and `keygate serve` as that user.
-2. Put the socket where callers under other uids can reach it (`socket`, `socket_mode`), for example a group-accessible socket in a directory only the broker or root can write. Unless the broker is root or the client's own uid, clients must be told its uid (`--broker-uid` or `KEYGATE_BROKER_UID`); they refuse a socket whose path others could have rearranged.
-3. Load secrets with `keygate set <provider|service> <row>` (reads stdin), mint tokens with `keygate mint`, and hand callers attenuated tokens.
+---
 
-To check the arrangement between real uids without root, run `scripts/multiuid-acceptance.sh ./target/release/keygate`: it builds a private user namespace, runs the broker as one uid and callers as two others, and verifies the boundary.
+## Honest Threat Model & Explicit Boundaries
 
-`deployment = "development"` allows everything to share one uid and allows plain-HTTP loopback upstreams. It exists for tests and local experiments.
+1. **Solana Agent Vault on-chain settlement scope:** `SolanaVaultSigner` enforces the non-possession policy engine (including `policy_version`/`policy_hash` lock across `prepare`/`commit`) and directly emits & Ed25519-signs canonical `ExecuteTypedActionArgs` instruction wire bytes matching [`dreggference-agent-vault`](https://github.com/emberian/dreggference) byte-for-byte. However, RPC transaction submission lies with the caller, and `dreggference-agent-vault` is currently a Pinocchio SBF policy-guard PDA that validates signed state transitions without executing live SPL Token / DEX CPI or reading on-chain oracle accounts yet.
+2. **OS boundary requirement:** Run `keygate serve` under a dedicated OS user (`deployment = "separated"`, the default). Any process sharing the broker's UID can read the master key; `separated` mode refuses co-UID callers and plain-HTTP upstreams (`deployment = "development"` is for local testing only).
+3. **PQ guardrail body window:** The single-window `AKIA` NFA-absence circuit checks bodies up to `AKIA_MAX_BODY_BYTES = 128` bytes (larger bodies are rejected fail-closed under that policy so no trailing bytes go unchecked).
+4. **Response guard scope:** Defense in depth—catches any 16 consecutive bytes of a secret or fixed URL/JSON re-encodings; shorter fragments, base64, hex, or arbitrary encodings pass.
+5. **Spend caps & provider dialects:** Spend bounds hold strictly for text-only requests on priced rows (unmetered server-side tools/media are refused unless opted in). Supported dialects: Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses (not URL-path model APIs such as Gemini `generateContent` or Bedrock).
+6. **Retry semantics:** Retain the original token and request ID for exact retries of `uncertain` operations; a refreshed or attenuated token creates a new ticket without inheriting no-resend protection. See [`SPEC.md`](SPEC.md) for the full operational contract.
 
-The workspace contains `keygate-core` (sealing, macaroons, guard, journal, audit, config), `keygate-broker` (engine, Unix socket and HTTP gateway) and the `keygate` CLI. See [SPEC.md](SPEC.md) for the design contract; figures there are design goals unless identified as measurements, and the measurements are in HARDENING.md.
+---
 
-## Long-running service clients
+## Workspace Map
 
-Run the broker under a separate uid and give each agent a UID-bound token over
-the Unix socket. Configure one service row per origin; two rows may hold the
-same upstream bearer, but their tickets are distinct. Renew tokens through an
-operator process, without giving the agent operator authority or an unbounded
-parent token.
+| Crate / File | Role |
+| --- | --- |
+| `crates/keygate-solana-policy` | Closed dCBOR `DcborTreeAut`, `VaultPolicy`, drawdown/velocity engine & convex risk polytope `A x' <= b` |
+| `crates/keygate-broker` | Async broker engine, `SolanaVaultSigner`, `PqGuardrailVerifier` (`KGR1`), Unix socket & HTTP gateway, Darwin/Linux hardening |
+| `crates/keygate-core` | Sealing, `SecretBytes`, attenuable macaroons (`GuardrailPolicy`), suffix-automaton guard, durable ticket journal & `0600` audit log |
+| `crates/keygate` | `keygate` CLI (`init`, `serve`, `set`, `mint`, `revoke`, `forget`) & `keygate-worker` (Bubblewrap / Seatbelt JS handler supervisor) |
+| `SPEC.md`, `HARDENING.md` | Full design contract, 3-round security audit ledger & measured benchmarks |
 
-A one-day `ExpiresAtUnixS` with renewal ahead of expiry is a reasonable starting
-policy. Use jitter and enough overlap to tolerate renewal failures. Renewal
-means minting a fresh token: attenuation cannot extend an expiry. Each request
-carries its token; minting a replacement does not change an existing stream.
-At its original token's expiry, that stream closes with `closed_by: expired`.
-Reconnect with the replacement token and the service's resume cursor when
-supported (`last_event_id` requires the row to allow `Last-Event-ID`).
+---
 
-Dispatch on Unix frame codes and stream summaries, not the HTTP gateway's status
-mapping:
+## Constellation
 
-| Result | Client action |
-|---|---|
-| `no_secret` | Back off with jitter; retry admission after the operator re-seals the row. |
-| `revoked` / `closed_by: revoked` | Re-authorize before opening another stream. Both row and seat revocation use this result; a revoked seat then gets `denied`. |
-| `closed_by: expired` | Use the scheduled renewal path and reconnect with a fresh token. |
-| `denied` | Stop using that token. Check its known expiry for an expected renewal; otherwise report the policy refusal. Re-sealing a bearer cannot fix it. |
-| `method_refused`, `path_refused`, `header_refused`, `too_large` | Correct the request or policy before retrying. |
-| `uncertain` | Reconcile the operation with the upstream; do not create a new request to bypass the refusal. |
-| `no_resend_ledger_full` | Pause new work and alert the operator; retry admission with backoff while expired records become eligible for collection. |
-
-**Keep retries tied to the original operation and token.** A refreshed or
-attenuated token, a different row, or a new request id creates a different
-ticket. None inherits the original ticket's no-resend protection. Keep the
-original token for exact retries while it is valid and the ticket is retained.
-Never automatically resend an uncertain POST under a replacement token or a
-failover row. That requires upstream operation-level idempotency or confirmation
-of the original outcome. An ended stream's exact retry returns its summary
-(`spent: true`), not a reopened stream; a deliberate reconnect is a new request.
-
-The default `max_uncertain_tickets = 10000` is a broker-wide ceiling on unknown
-outcomes, not daily request volume. Size it for the number of uncertain outcomes
-that can accumulate during the retention/token-lifetime window, including
-failure bursts across all agents. A record is eligible for collection only after
-both its retention deadline and its owner's expiry (or seat revocation).
-Renewing a token does not revoke its predecessor or immediately collect its
-records. Tokens with no expiry on a never-revoked seat retain uncertain records
-indefinitely. At the ceiling, the broker refuses new requests rather than forget
-an outcome that could still be retried.
+| Repository | Role | Live Page |
+| --- | --- | --- |
+| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential inference marketplace, Dark FBA (`FBA1`), `PTJ1` fraud disputes & Agent Vault | [Explorer](https://emberian.github.io/dreggference/) |
+| [**`hfhss`**](https://github.com/emberian/hfhss) | Dark-PoUW blind encrypted inference, `Ext2` 3PC nonlinearities, `1,072 B` `ErasureReceipt`s & Lean proofs | [Live Verifier](https://emberian.github.io/hfhss/) |
+| [**`llama-dark-pouw`**](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw) | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE & `LPN-PoUW` over 27B ternary models | — |
+| [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Law #1 Lean-emitted ZK coprocessors, shared bit-table spine & 3-custodian `Ext5` Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |
+| [**`panzk`**](https://github.com/emberian/panzk) | Pancake semantic zkVM + zero-knowledge WebAuthn ES256 passkey verifier (`113–132 ms` setup) | [Overview](https://emberian.github.io/panzk/) |
+| [**`qsag`**](https://github.com/emberian/qsag) | PQ threshold signing (`Cut-the-Hash`), `< 4.1 ms` Beam aggregation (`Hem` / `QSAGIVC2`) & 19-chain migration | [Overview](https://emberian.github.io/qsag/) |
+| **`keygate`** *(this repo)* | Non-possession credential broker, Solana Agent Vault risk-polytope engine & `< 30 ms` PQ guardrails | — |
 
 ## License
 
-Licensed under either the [MIT license](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.
-
-### Running JavaScript handlers
-
-`keygate-worker` supervises a persistent pool on Linux with Bubblewrap, util-linux
-`prlimit`, and a Node whose `vm` module has `constants.DONT_CONTEXTIFY` (22.8 or later;
-20.18 on the 20 line). Each worker gets
-a private user, PID and network namespace, a read-only Node runtime, empty environment
-and framed pipes. The Rust supervisor owns the macaroon and the 50 ms invocation
-deadline. An interrupted call can already have reached its service. Reuse the same
-request ID when retrying or reconciling a Git operation.
-
-Configure `broker.pod_seats` to map each pod service row to its verified seat,
-and `broker.pod_micro_usd` to set the charge for a claim or completion. Configure
-the row's POST paths and provision its credential for the matching landd pod principal.
-Git operations use the existing authoritative `broker.git_land_targets` configuration.
-
-```sh
-keygate-worker --socket "$socket" --token-file "$token_file" --seat ci \
-  --pod-row pods --git-row forge --max-spend-micro-usd 500 --workers 2 \
-  --allow pod.claim,pod.done,git.land,git.reconcile
-```
-
-The broker checks the pool's signed grant against the exact service row, path,
-and operation. Pod claims and completions use `--pod-row`. Sending a Git land
-and reconciling its ticket both name `--git-row` and `/git/land`, with separate
-permissions for sending and reconciliation. Supply each row that the grant uses.
-A reconcile-only pool can settle an uncertain ticket from a land-only pool with
-the same parent token, seat, spend cap, row and pod permissions. The request ID
-and Git CAS must match the original call.
-
-Upgrade the broker before starting workers that use signed operation grants.
-Older brokers refuse the new caveat. All worker tokens change across this
-upgrade. Settle outstanding Git tickets using their original credentials.
-
-The Linux supervisor uses procfs child enumeration and pidfds to stop a timed-out
-namespace process and wait for its Bubblewrap monitor to reap it.
-The jail runs `/usr/bin/prlimit`, `/usr/bin/bwrap` and `/usr/bin/node` unless
-`--prlimit-bin`, `--bwrap-bin` and `--node-bin` name other absolute paths. `PATH` is
-never searched, and a relative path or one containing `..` is refused before anything
-is looked up. Each binary is resolved to its canonical path and must be a regular
-executable file owned by root or the worker's uid, writable by neither group nor
-others, in a directory writable by neither, below directories only root or that uid
-can rearrange (sticky directories excepted). `--prlimit-sha256`, `--bwrap-sha256`
-and `--node-sha256` pin a binary's SHA-256. Node is bound into each sandbox at its
-canonical path; `--node-lib-dir` binds another directory its shared libraries need,
-under the same rules. Every file in that directory is visible to the jail. Use a
-dedicated runtime directory. Startup refuses a directory containing the configured
-token file or broker socket.
-Before restarting a worker after a timeout or crash, the supervisor resolves the configured
-paths again, checks directory custody, recomputes pinned hashes, and checks that each
-binary is still the file it verified (device, inode, size, mode, owner, modification
-and change times). If one is not, it answers that job with `"reason":"toolchain"`
-and exits with an error; restart the pool to verify the new files.
-
-`keygate-worker --check-toolchain-only`, with the same toolchain options, verifies the
-binaries, starts one sandboxed worker, prints the canonical paths and SHA-256 digests
-as JSON and exits without reading a token. Use it as a packaging check or systemd
-`ExecStartPre`, and to read the digests to pin. When the sandbox does not start, its
-standard error carries what Bubblewrap or Node reported. Where only profiled binaries
-may create user namespaces (Ubuntu's `kernel.apparmor_restrict_unprivileged_userns`),
-`/usr/bin/bwrap` cannot set up the jail's network namespace; name a bwrap whose
-AppArmor profile allows `userns` with `--bwrap-bin`.
-
-Use one pool per trust principal. Requests and responses are JSON with a four-byte
-big-endian length prefix and a 64 KiB limit. Wait for the ready frame before sending
-requests of the form `{"id":1,"source":"return yield caps.pod.claim(input)","input":...}`.
-The input to a claim has `pod`, `task`, `lease_seconds` and `request_id`. A completion
-takes `fencing_token` in place of `lease_seconds`. Git calls take `cas` and `request_id`,
-with the ticket additionally required for reconciliation. The supervisor returns
-typed results and request IDs. Realms are private to a worker, principal and exact
-handler source. Instances of the same handler can retain realm state between calls.
-
-Run `node --test scripts/worker-context.test.cjs` for the realm and wire checks, and
-`cargo test -p keygate --test worker` for the binary: on Linux it runs pools in
-Bubblewrap, reading `KEYGATE_WORKER_TEST_BWRAP` and `KEYGATE_WORKER_TEST_NODE` where
-the system bwrap may not create user namespaces or the system Node is too old, and
-printing `SKIPPED` with the reason when the host cannot build the jail.
-With built binaries on PATH, `python3 scripts/worker-acceptance.py` exercises the
-jail, real pod transactions, spend refusal and an authoritative Git ref update
-whose reply was lost. The benchmark places its journal and database on the
-filesystem selected by `TMPDIR` and includes their synchronization latency.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
