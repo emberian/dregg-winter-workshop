@@ -504,9 +504,17 @@ where
             row,
         } => {
             let presented = broker
-                .preauthorize(namespace, &row, &token, caller)
-                .map(|max| {
-                    conn.frame_limit = conn.frame_limit.max(frame_limit_for(max));
+                .preauthorize_for_transport(namespace, &row, &token, caller)
+                .map(|(max, has_guardrail)| {
+                    let guardrail_overhead = if has_guardrail {
+                        crate::guardrail::MAX_RECEIPT_BYTES.div_ceil(3) * 4
+                    } else {
+                        0
+                    };
+                    let limit = frame_limit_for(max)
+                        .saturating_add(guardrail_overhead)
+                        .min(MAX_FRAME_BYTES);
+                    conn.frame_limit = conn.frame_limit.max(limit);
                     Response::Presented {
                         max_frame_bytes: conn.frame_limit,
                     }

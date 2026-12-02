@@ -48,8 +48,11 @@ const KEYGATE_REQUEST_ID: &str = "x-keygate-request-id";
 /// Base64-encoded guardrail verification receipt. Consumed by keygate at
 /// admission and never forwarded upstream.
 pub const KEYGATE_GUARDRAIL_RECEIPT: &str = "x-keygate-guardrail-receipt";
-/// Largest request head (request line and headers) the gateway reads.
-const MAX_HEAD_BYTES: usize = 128 << 10;
+/// Largest request head (request line and headers) the gateway reads. Sized to
+/// carry a base64-encoded post-quantum guardrail receipt in
+/// `x-keygate-guardrail-receipt` (~265 KiB for the AKIA HVZK WHIR + XMSS proof)
+/// while keeping unauthenticated heads strictly bounded.
+const MAX_HEAD_BYTES: usize = 512 << 10;
 
 type GatewayBody = Either<Full<Bytes>, RelayBody>;
 

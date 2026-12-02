@@ -19,7 +19,9 @@ pub use engine::{
     Authorized, Broker, BrokerOptions, BufferedReply, Caller, HeaderMode, LiveStream, StreamItem,
     StreamOutcome,
 };
-pub use guardrail::GuardrailVerifier;
+pub use guardrail::{
+    akia_descriptor_pin, xmss_pk_pin, GuardrailVerifier, PqGuardrailReceipt, PqGuardrailVerifier,
+};
 pub use keygate_core as core;
 pub use vault::RowEpoch;
 
