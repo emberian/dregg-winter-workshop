@@ -129,7 +129,7 @@
       title: "Stage 04 · Binary VOLE + Prime WHIR + 3x128-bit MAC Link",
       body: "For WebAuthn passkeys, binary glue + 3x SHA-256 (23,296 AND rows/block) + JSON suffix automaton run in VOLE-in-the-head, while P-256 ECDSA runs in hiding WHIR with cached IR and a staggered joint opening. Both halves share 768 interface bits bound by three 128-bit masked MACs derived after the VOLE commitment closes.",
       badges: ["MacLink.lean", "ZkPasskeySound.lean", "128.06 QROM bits", "tests/hiding.rs"],
-      note: "Limit: Cargo pins dsig-v2 @ 3752663 while lean/lake-manifest.json pins 23f1f45; hiding verify_zk -> Sat refinement remains open.",
+      note: "Limit: Both Cargo and lean/lake-manifest.json now pin dsig-v2 @ 3752663 (421/421 lake build green); hiding verify_zk -> Sat refinement remains open.",
     },
     hol: {
       title: "Stage 05 · Vendored HOL4 Articles & Lean OpenTheory Checker",

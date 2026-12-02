@@ -260,7 +260,7 @@
       <article class="card">
         <h3>Open &amp; Explicitly Disclosed</h3>
         <ul class="plain-list">
-          <li><strong>Cargo vs. Lean pin delta:</strong> Rust crates pin <code>dsig-v2 @ 3752663</code> (joint P-256 opening), while <code>lean/lake-manifest.json</code> currently pins <code>dsig-v2 @ 23f1f45</code>; the joint opening is verified by Rust regression tests until the Lean pin is bumped.</li>
+          <li><strong>Aligned <code>dsig-v2</code> pin (<code>df6a68b</code>):</strong> Both Cargo and <code>lean/lake-manifest.json</code> pin <code>dsig-v2 @ 3752663</code> (<code>421/421</code> <code>lake build</code> green), while Rust-to-Lean verifier refinement remains open below.</li>
           <li><strong>HOL4 <code>panSem</code> equivalence:</strong> OpenTheory articles are checked in Lean, but proving <code>Pan.evaluate</code> equals imported HOL4 <code>panSem</code> remains open (checked against HOL4 vectors today).</li>
           <li><strong>End-to-end Rust verifier soundness:</strong> Mechanized soundness from Rust's hiding <code>verify_zk</code> and VOLE ROM extraction to <code>Sat</code> remains open.</li>
           <li><strong>Passkey subset:</strong> ES256 only, 37-byte authenticator data, <code>1 ≤ prefix_len &lt; cdj_len ≤ 256</code>, no extensions or cross-origin assertions.</li>
