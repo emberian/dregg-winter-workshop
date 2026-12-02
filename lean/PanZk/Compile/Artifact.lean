@@ -7,7 +7,6 @@ import PanZk.Compile.FragCheck
 import PanZk.Pancake.Check
 import PanZk.Compile.CrepSem
 import Dsig.Tooth
-import Dsig.Compiler.RegionDescriptor.WordFixed
 
 /-! # The artifacts `panzk-emit` writes, and what they are
 
@@ -49,9 +48,10 @@ open Dsig.Compiler.RegionDescriptor
 open Dsig.Compiler.PanCatenaWeld (Region)
 
 set_option autoImplicit false
+set_option maxRecDepth 8192
 
 /-- The Rust loader's bound on descriptor bytes. -/
-def maxDescriptorBytes : Nat := 1 <<< 20
+def maxDescriptorBytes : Nat := 1 <<< 24
 
 structure Artifact where
   name : String
@@ -75,16 +75,11 @@ The witness file of a region run on `ins` to `outs` (`witnessText`) has a header
 * for each committed column `regionWitness` is defined from (`regionWitnessColumns`), in that
   order, one line (`committedLines`):
   * a column of table `w`: `committed w <column> v…`, every value in row order (dense);
-  * a column of table `r` that is not fixed: `committed r <column> sparse <row>:<value>…`, the
-    rows whose value is not `0`, in increasing order; every other row is `0`;
-  * a fixed column of `r` (`rFixedColumns`: `b0..b15` and `an`): no line. A loader rebuilds it
-    from the row index, `b_k` on row `j` is bit `k` of `j` and `an` the `and` of the two bytes
-    of `j`, on the `65536` rows of `r` (`fixedValue`), and refuses a file that supplies it.
+  * the multiplicity columns of the 256-row byte and nibble tables `r` and `n` use sparse
+    entries in increasing row order. All other rows have multiplicity zero.
 
-`committedLines` is the list of committed lines `witnessText` renders (`renderLine`), and
-`fileWitness` is the assignment a loader reads from such a list: a fixed column from the row
-index, every other column from its line, `0` off a sparse line's entries and where no line names
-the cell. `fileWitness_eq` proves it is `regionWitness` on every cell, so it satisfies the
+The descriptor supplies the preprocessed lookup columns. `committedLines` lists the committed
+columns and `fileWitness` reads each cell from its line, with zero for a missing entry. `fileWitness_eq` proves it is `regionWitness` on every cell, so it satisfies the
 statement (`fileWitness_sat`). The lines are in the form a strict loader may demand: no line for a
 fixed column (`committedLines_not_fixed`), no column named twice (`committedLines_keys_nodup`),
 and sparse rows strictly increasing, inside the column, with no `0` value
@@ -111,33 +106,24 @@ def ColumnText.value : ColumnText → Nat → Nat
   | .sparse es, row => (es.lookup row).getD 0
 
 /-- `t.col` is a fixed column of `r`: the file has no line for it. -/
-def isFixedColumn (t col : String) : Bool := t == "r" && (rFixedColumns.lookup col).isSome
-
-/-- The value a loader rebuilds for row `row` of the fixed column `col`. -/
-def fixedValue (col : String) (row : Nat) : Nat :=
-  match rFixedColumns.lookup col with
-  | some f => if row < 65536 then f row else 0
-  | none => 0
+def isFixedColumn (t col : String) : Bool :=
+  (t == "r" && col == "v") || (t == "n" && (col == "v" || col == "nh" || col == "na"))
 
 /-- Columns of `r` are written sparse, columns of `w` dense. -/
 def columnText (t : String) (vs : List Nat) : ColumnText :=
-  if t == "r" then .sparse (sparseFrom 0 vs) else .dense vs
+  if t == "r" || t == "n" then .sparse (sparseFrom 0 vs) else .dense vs
 
 /-- The committed lines of the witness file: every column of `regionWitnessColumns` that is not
 fixed, in order. -/
 def committedLines {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
     List (String × String × ColumnText) :=
-  (regionWitnessColumns region ins).filterMap fun c =>
-    if isFixedColumn c.1 c.2.1 then none else some (c.1, c.2.1, columnText c.1 c.2.2)
+  (regionWitnessColumns region ins).map fun c => (c.1, c.2.1, columnText c.1 c.2.2)
 
-/-- The assignment a witness file describes: a fixed column from the row index, every other column
-from its first line, and `0` where no line gives a value. -/
+/-- Committed cells are read from witness lines. Preprocessed cells live in the descriptor. -/
 def fileWitness (lines : List (String × String × ColumnText)) : TableAssignment := fun t col row =>
-  if isFixedColumn t col then Dsig.Piop.Fp61.ofNat (fixedValue col row)
-  else
-    match lines.find? (fun e => e.1 == t && e.2.1 == col) with
-    | some e => Dsig.Piop.Fp61.ofNat (e.2.2.value row)
-    | none => Dsig.Piop.Fp61.ofNat 0
+  match lines.find? (fun e => e.1 == t && e.2.1 == col) with
+  | some e => Dsig.Piop.Fp61.ofNat (e.2.2.value row)
+  | none => Dsig.Piop.Fp61.ofNat 0
 
 def renderLine : String × String × ColumnText → String
   | (t, col, .dense vs) => renderColumn s!"committed {t} {col}" vs
@@ -183,30 +169,6 @@ theorem columnText_value (t : String) (vs : List Nat) (row : Nat) :
   · simp only [ColumnText.value, sparseFrom_value, Nat.zero_le, ↓reduceIte, Nat.sub_zero]
   · rfl
 
-theorem find?_committedLines (t col : String) (hfix : isFixedColumn t col = false) :
-    ∀ L : List (String × String × List Nat),
-      (L.filterMap fun c => if isFixedColumn c.1 c.2.1 then none else some (c.1, c.2.1, columnText c.1 c.2.2)).find?
-          (fun e => e.1 == t && e.2.1 == col) =
-        (L.find? (fun e => e.1 == t && e.2.1 == col)).map fun c => (c.1, c.2.1, columnText c.1 c.2.2)
-  | [] => rfl
-  | c :: L => by
-    have ih := find?_committedLines t col hfix L
-    by_cases hc : isFixedColumn c.1 c.2.1 = true
-    · have hq : (c.1 == t && c.2.1 == col) = false := by
-        cases hq : (c.1 == t && c.2.1 == col)
-        · rfl
-        · simp only [Bool.and_eq_true, beq_iff_eq] at hq
-          rw [hq.1, hq.2, hfix] at hc
-          cases hc
-      rw [List.filterMap_cons, ite_eq_left hc, List.find?_cons_of_neg (by simp [hq]), ih]
-    · rw [List.filterMap_cons, ite_eq_right hc]
-      by_cases hq : (c.1 == t && c.2.1 == col) = true
-      · simp only [List.find?_cons, hq]
-        rfl
-      · simp only [List.find?_cons, Bool.not_eq_true] at hq ⊢
-        simp only [hq]
-        exact ih
-
 /-- The rows of a sparse line are strictly increasing, inside the column, and hold no `0`. -/
 theorem sparseFrom_canonical (start : Nat) : ∀ vs : List Nat,
     (sparseFrom start vs).Pairwise (fun x y => x.1 < y.1) ∧
@@ -229,63 +191,42 @@ def lineKey {α : Type} (e : String × String × α) : String × String := (e.1,
 theorem wColumnsOf_keys (c : WCircuit) (cells : Nat → String → Nat) :
     (wColumnsOf c cells).map lineKey =
       wDataCols.map (fun col => ("w", col)) ++ [("w", "mx"), ("w", "my"), ("w", "mz")] ++
-        rDataCols.map (fun col => ("r", col)) ++ ((rMults cells).map (·.1)).map (fun n => ("r", n)) := by
+        ((rMults cells).map (·.1)).map (fun n => ("r", n)) ++
+        ((nMults cells).map (·.1)).map (fun n => ("n", n)) := by
   simp [wColumnsOf, lineKey, Function.comp_def]
 
 /-- No two committed columns of the honest witness have the same table and name. -/
 theorem regionWitnessColumns_keys_nodup {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
     ((regionWitnessColumns region ins).map lineKey).Nodup := by
   show ((wColumnsOf _ _).map lineKey).Nodup
-  rw [wColumnsOf_keys, rMults_names]
+  rw [wColumnsOf_keys, rMults_names, nMults_names]
   decide
 
-theorem committedLines_keys_sublist (L : List (String × String × List Nat)) :
-    (L.filterMap fun c => if isFixedColumn c.1 c.2.1 then none else some (c.1, c.2.1, columnText c.1 c.2.2)).map
-      lineKey |>.Sublist (L.map lineKey) := by
-  induction L with
-  | nil => exact List.Sublist.slnil
-  | cons c L ih =>
-    rw [List.filterMap_cons]
-    by_cases hc : isFixedColumn c.1 c.2.1 = true
-    · rw [ite_eq_left hc]
-      exact ih.cons _
-    · rw [ite_eq_right hc]
-      exact ih.cons_cons _
-
-/-- The committed lines name each column at most once. -/
 theorem committedLines_keys_nodup {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
-    ((committedLines region ins).map lineKey).Nodup :=
-  (committedLines_keys_sublist _).nodup (regionWitnessColumns_keys_nodup region ins)
+    ((committedLines region ins).map lineKey).Nodup := by
+  rw [committedLines, List.map_map]
+  exact regionWitnessColumns_keys_nodup region ins
 
-/-- The witness file has no line for a fixed column. -/
 theorem committedLines_not_fixed {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
     ∀ e ∈ committedLines region ins, isFixedColumn e.1 e.2.1 = false := by
   intro e he
-  obtain ⟨c, _, hc⟩ := List.mem_filterMap.mp he
-  by_cases hf : isFixedColumn c.1 c.2.1 = true
-  · rw [ite_eq_left hf] at hc; cases hc
-  · rw [ite_eq_right hf] at hc
-    cases hc
-    simpa using hf
+  have h := List.mem_map_of_mem (f := lineKey) he
+  change lineKey e ∈ ((wColumnsOf _ _).map _).map _ at h
+  simp only [List.map_map] at h
+  change lineKey e ∈ (wColumnsOf _ _).map lineKey at h
+  rw [wColumnsOf_keys, rMults_names, nMults_names] at h
+  exact (by decide : ∀ k ∈ _, isFixedColumn k.1 k.2 = false) _ h
 
-/-- The assignment the witness file describes is the honest witness, on every cell. -/
+/-- Reading the emitted rows recovers the honest assignment cell for cell. -/
 theorem fileWitness_eq {a b : Nat} (region : Region a b) (ins : Fin a → Nat) :
     fileWitness (committedLines region ins) = regionWitness region ins := by
   funext t col row
-  unfold fileWitness
-  by_cases hfix : isFixedColumn t col = true
-  · rw [ite_eq_left hfix]
-    simp only [isFixedColumn, Bool.and_eq_true, beq_iff_eq, Option.isSome_iff_exists] at hfix
-    obtain ⟨rfl, f, hf⟩ := hfix
-    rw [regionWitness_fixed region ins hf row]
-    simp only [fixedValue, hf]
-  · rw [ite_eq_right hfix]
-    rw [committedLines, find?_committedLines t col (by simpa using hfix)]
-    show _ = witnessOfCols (regionWitnessColumns region ins) t col row
-    unfold witnessOfCols
-    cases (regionWitnessColumns region ins).find? (fun e => e.1 == t && e.2.1 == col) with
-    | none => rfl
-    | some c => simp only [Option.map_some]; rw [columnText_value]
+  simp only [fileWitness, committedLines, List.find?_map]
+  change _ = witnessOfCols (regionWitnessColumns region ins) t col row
+  unfold witnessOfCols
+  cases h : (regionWitnessColumns region ins).find? (fun e => e.1 == t && e.2.1 == col) with
+  | none => simp [Function.comp_def, h]
+  | some c => simp [Function.comp_def, h, columnText_value]
 
 /-- The assignment the witness file describes satisfies the statement of `ins` and its outputs. -/
 theorem fileWitness_sat {a b : Nat} (region : Region a b) (hr : region.IsWord)
