@@ -133,16 +133,42 @@ impl CompactMlweKey {
         let at = a_limbs_t(&expand_a_matrix(&seed_a, batch, t_tok, D_LWE), t_tok);
         // Per-limb sums are `< D_LWE * 2^A_LIMB < 2^36` (ternary `S_p`); `|A S_p| < D_LWE * Q_PT6 < 2^60`.
         let as_p: [Vec<i64>; 3] = std::array::from_fn(|p| gemm_at_w(&at, 2 * t_tok, D_LWE, &self.shares[p].s_flat, k));
+        // Each custodian's noise row `e_p[t]` is its own keyed stream, drawn in column order: sample the
+        // `3 * T` streams as independent tasks (the rejection sampler reads ~96 bytes per entry, so this is
+        // most of the encryption time), then combine over `(row, column chunk)`. Same streams, same draw
+        // order, and modular addition is associative, so the ciphertext is bit-identical to the per-row
+        // serial fold -- only the task shape changed (akapug dpw-encrypt-noise-parallel).
+        let mut e3 = vec![0i8; 3 * t_tok * k];
+        par_chunks_mut(&mut e3, k, |task, er| {
+            let (p, t) = (task % 3, task / 3);
+            let mut ste = noise_stream(&seed_e[p], p, &seed_a, batch, t);
+            for v in er.iter_mut() {
+                *v = sample_noise(&mut ste) as i8;
+            }
+        });
+        const COMBINE_COLS: usize = 1024;
         let mut b_body = vec![0u64; t_tok * k];
-        par_chunks_mut(&mut b_body, k, |t, b_row| {
-            for p in 0..3 {
-                let mut ste = noise_stream(&seed_e[p], p, &seed_a, batch, t);
-                for (col, dst) in b_row.iter_mut().enumerate() {
-                    let e_p = sample_noise(&mut ste);
+        par_chunks_mut(&mut b_body, COMBINE_COLS, |chunk, b_blk| {
+            // Flat `COMBINE_COLS` chunks can span a row boundary (`K` need not be a multiple of the
+            // chunk), so walk `(t, col)` from the flat index instead of dividing the chunk number.
+            let mut t = chunk * COMBINE_COLS / k;
+            let mut col = chunk * COMBINE_COLS % k;
+            for dst in b_blk.iter_mut() {
+                // sum_p (A S_p + Delta m_p + e_p) == (sum_p A S_p) + Delta * x + sum_p e_p (mod Q)
+                // identically; each `part` is already reduced to `[0, Q)`, so the plain `u64` triple sum
+                // needs at most two conditional subtracts.
+                let mut sum = 0u64;
+                for p in 0..3 {
+                    let e_p = e3[(t * 3 + p) * k + col] as i64;
                     let msg_p = (m_shares[t * k + col][p] as i128) * delta;
-                    let part = BQ.reduce_i128(limb_combine(&as_p[p], t_tok, k, t, col) + msg_p + e_p as i128);
-                    let sum = *dst + part;
-                    *dst = if sum >= Q_PT6 { sum - Q_PT6 } else { sum };
+                    sum += BQ.reduce_i128(limb_combine(&as_p[p], t_tok, k, t, col) + msg_p + e_p as i128);
+                }
+                sum = if sum >= Q_PT6 { sum - Q_PT6 } else { sum };
+                *dst = if sum >= Q_PT6 { sum - Q_PT6 } else { sum };
+                col += 1;
+                if col == k {
+                    col = 0;
+                    t += 1;
                 }
             }
         });
@@ -403,6 +429,29 @@ mod tests {
         assert_ne!(got20, got);
     }
 
+
+    /// The `3 x T` noise-stream flattening must not move a single ciphertext bit: pin `b_body`
+    /// (and the derived public seeds) of a fixed-seed encryption at both a decode-sized and a
+    /// mid-sized `T`, including a `K` that is not a multiple of the combine chunk.
+    #[test]
+    fn noise_stream_flattening_is_bit_identical() {
+        let mut golden = Ts::new(ds::KEYGEN);
+        for &(t_tok, k) in &[(1usize, 1300usize), (5, 5120), (16, 2048), (4, 3584)] {
+            let seeds = SeedSource::FixedForBenchmark(b"cmlwe-noise-flatten-golden");
+            let key = CompactMlweKey::keygen_3custodian(k, &seeds);
+            let jr = JointRoundParams::pt6();
+            let shares: Vec<[i64; 3]> = (0..t_tok * k)
+                .map(|i| { let (a, b) = (((i as i64) * 7919) % 4096, ((i as i64) * 104729) % 4096); [a, b, -a - b] })
+                .collect();
+            let ct = key.encrypt_3custodian_shares_with(&shares, t_tok, &seeds, &jr).expect("within sample cap");
+            assert_eq!(ct.t_tok, t_tok);
+            golden.absorb(&ct.seed_a).absorb_u64(ct.batch);
+            for v in &ct.b_body {
+                golden.absorb_u64(*v);
+            }
+        }
+        assert_eq!(golden.reader().next_below(Q_PT6), 149270855240900, "ciphertext bytes changed");
+    }
 
     #[test]
     fn d_lwe_keeps_kernel_bounds() {
