@@ -5,8 +5,10 @@
 
 // Ring71 Ajtai accumulate in the 144-slot CRT domain, bit-identical to ring71::dot71 pre-reduce:
 //   out[row][r][k] = sum_{c < cols} A[r][c][k] * V[row][c][k]  (mod p), r < rank, k < 144.
-// Workgroups: `rows * ceil(rank / 4)` groups of 64 threads; each group computes up to 4 ranks
-// across the 144 CRT slots (3 chunks of 64 slots, skipping k >= 144).
+// Workgroups: `rows * ceil(rank / 2) * 3` groups of 64 threads; each group computes up to 2 ranks
+// for one 64-slot chunk of the 144 CRT slots (chunk = wg % 3, skipping k >= 144). Spreading the
+// rank groups and CRT chunks over the grid gives 6x the workgroups of the former 4-rank, 3-chunk
+// loop, which left most SMs idle at the small m_rows of num_vars <= 18.
 // A layout: [rank][cols][144]; V layout: [rows][cols][144]; out: [rows][rank][144].
 
 #include "include/fp61.glsl"
@@ -25,26 +27,28 @@ layout(push_constant) uniform Push {
 } pc;
 
 const uint CRT_LEN = 144u;
-const uint RANKS_PER_WG = 4u;
+const uint RANKS_PER_WG = 2u;
 
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint wg = gl_WorkGroupID.x;
-    uint row = wg / pc.groups_per_row;
-    uint r0 = (wg % pc.groups_per_row) * RANKS_PER_WG;
+    uint chunk = wg % 3u;
+    uint rg = wg / 3u;
+    uint row = rg / pc.groups_per_row;
+    uint r0 = (rg % pc.groups_per_row) * RANKS_PER_WG;
     if (row >= pc.rows || r0 >= pc.rank) {
         return;
     }
     uint nr = min(RANKS_PER_WG, pc.rank - r0);
 
-    [[unroll]] for (uint chunk = 0u; chunk < 3u; ++chunk) {
+    {
         uint k = chunk * 64u + t;
         if (k >= CRT_LEN) {
-            continue;
+            return;
         }
-        uint64_t total[4] = uint64_t[4](0ul, 0ul, 0ul, 0ul);
-        uint64_t hi[4] = uint64_t[4](0ul, 0ul, 0ul, 0ul);
-        uint64_t lo[4] = uint64_t[4](0ul, 0ul, 0ul, 0ul);
+        uint64_t total[2] = uint64_t[2](0ul, 0ul);
+        uint64_t hi[2] = uint64_t[2](0ul, 0ul);
+        uint64_t lo[2] = uint64_t[2](0ul, 0ul);
         uint vbase = row * pc.cols * CRT_LEN + k;
         for (uint c0 = 0u; c0 < pc.cols; c0 += 64u) {
             uint c1 = min(c0 + 64u, pc.cols);
