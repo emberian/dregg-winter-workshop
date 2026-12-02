@@ -27,8 +27,9 @@ pub use polytope::{
     PolytopeError, PolytopeRow, PolytopeWitness, RiskPolytope,
 };
 pub use schema::{
-    AgentVaultAction, DcborTreeAut, SchemaError, BPS_DENOM, MAX_ACTION_DCBOR_BYTES, MAX_ASSETS,
-    MAX_PINNED_POOLS, MAX_POLYTOPE_ROWS, PAUSE_ACTION_WIRE_LEN, PRICE_SCALE, SWAP_ACTION_WIRE_LEN,
+    AgentVaultAction, DcborTreeAut, ExecuteTypedActionWire, SchemaError, BPS_DENOM,
+    IX_EXECUTE_TYPED_ACTION, MAX_ACTION_DCBOR_BYTES, MAX_ASSETS, MAX_PINNED_POOLS,
+    MAX_POLYTOPE_ROWS, PAUSE_ACTION_WIRE_LEN, PRICE_SCALE, SWAP_ACTION_WIRE_LEN,
     TAG_EMERGENCY_PAUSE, TAG_REBALANCE_POLYTOPE, TAG_SWAP_PINNED,
 };
 
@@ -52,6 +53,7 @@ mod tests {
     /// - 60_000 USDC = 60_000_000_000 ($60,000)
     /// - 300 SOL     = 300_000_000    ($30,000)
     /// - 0.2 BTC     = 200_000        ($10,000)
+    ///
     /// Total NAV = $100,000 = 100_000_000_000 USD-micros.
     fn fixture_engine() -> (PolicyEngine, Ed25519KeyPair, [u64; MAX_ASSETS], [u64; MAX_ASSETS]) {
         let owner = deterministic_keypair(0x11);
@@ -491,5 +493,64 @@ mod tests {
                 .unwrap_err(),
             PolytopeError::SlackMismatch { row: 0, .. }
         ));
+    }
+
+    #[test]
+    fn rejects_stale_prepared_action_after_policy_update() {
+        let (mut engine, owner, balances, prices) = fixture_engine();
+
+        // Prepare a valid $20,000 swap under policy v1 (max_action_notional_usd = $25,000).
+        let action = AgentVaultAction::SwapPinned {
+            pool_idx: 0,
+            in_asset: 0,
+            out_asset: 1,
+            amount_in: 20_000_000_000,
+            min_amount_out: 200_000_000,
+            max_slippage_bps: 50,
+            deadline_slot: 100,
+            nonce: 1,
+        };
+        let ctx = EvaluationContext {
+            current_slot: 50,
+            current_epoch: 1,
+            pre_balances: balances,
+            oracle_prices: prices,
+            executed_amount_out: 200_000_000,
+            dual_weights: None,
+        };
+        let stale = engine.prepare(action, &ctx).expect("v1 prepares cleanly");
+        assert_eq!(stale.policy_version, 1);
+        assert_eq!(stale.policy_hash, engine.policy_hash());
+
+        // Owner tightens policy to v2 (per-action cap lowered to $5,000) before commit.
+        let mut next_policy = engine.policy().clone();
+        next_policy.policy_version = 2;
+        next_policy.max_action_notional_usd = 5_000_000_000;
+        let signed_v2 = SignedVaultPolicy::sign(next_policy, &owner).expect("sign v2");
+        engine.update_policy(signed_v2).expect("update to v2");
+
+        // Committing the stale v1 PreparedAction MUST fail closed without mutating nonce!
+        assert_eq!(
+            engine.commit(&stale).unwrap_err(),
+            PolicyError::PreparedPolicyMismatch {
+                prepared_version: 1,
+                current_version: 2,
+            }
+        );
+        assert_eq!(engine.last_nonce(), 0);
+        assert_eq!(engine.epoch_spent_usd(), 0);
+
+        // Even spoofing `policy_version = 2` on the stale struct fails on `policy_hash` mismatch!
+        let mut spoofed = stale.clone();
+        spoofed.policy_version = 2;
+        spoofed.receipt.policy_version = 2;
+        assert_eq!(
+            engine.commit(&spoofed).unwrap_err(),
+            PolicyError::PreparedPolicyMismatch {
+                prepared_version: 2,
+                current_version: 2,
+            }
+        );
+        assert_eq!(engine.last_nonce(), 0);
     }
 }

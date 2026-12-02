@@ -9,10 +9,12 @@ use keygate_core::audit::AuditFaults;
 use keygate_core::config::Config;
 use keygate_core::secret::SecretBytes;
 use keygate_solana_policy::{
-    compute_nav_usd, AgentVaultAction, EvaluationContext, PinnedPool, PolicyError, PolytopeError,
-    PolytopeRow, RiskPolytope, SchemaError, SignedVaultPolicy, VaultPolicy, MAX_ASSETS,
+    compute_nav_usd, AgentVaultAction, EvaluationContext, ExecuteTypedActionWire, PinnedPool,
+    PolicyError, PolytopeError, PolytopeRow, RiskPolytope, SchemaError, SignedVaultPolicy,
+    VaultPolicy, IX_EXECUTE_TYPED_ACTION, MAX_ASSETS, TAG_EMERGENCY_PAUSE, TAG_REBALANCE_POLYTOPE,
+    TAG_SWAP_PINNED,
 };
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -276,4 +278,155 @@ fn broker_refuses_compromised_agent_attacks_without_signing() {
     // 4. Audit log must contain ZERO signed vault actions because every attack was refused!
     let audit_text = std::fs::read_to_string(broker.state_dir().join("audit.log")).unwrap();
     assert!(!audit_text.contains("solana_vault_sign"));
+}
+
+#[test]
+fn signed_wire_bytes_match_dreggference_agent_vault_execute_typed_action_args() {
+    let (_dir, broker) = open_test_broker(None);
+    let (signer, _owner, vault_id, balances, prices) = build_fixture();
+    let broker_pk = signer.public_key();
+    broker.register_solana_vault(signer).unwrap();
+
+    // 1. RebalancePolytope with explicit Farkas dual weights -> exact ExecuteTypedActionArgs bytes.
+    let rebal = AgentVaultAction::RebalancePolytope {
+        pool_idx: 0,
+        in_asset: 0,
+        out_asset: 1,
+        amount_in: 10_000_000_000,
+        min_amount_out: 99_500_000,
+        max_slippage_bps: 50,
+        deadline_slot: 100,
+        nonce: 1,
+    };
+    let ctx1 = EvaluationContext {
+        current_slot: 50,
+        current_epoch: 1,
+        pre_balances: balances,
+        oracle_prices: prices,
+        executed_amount_out: 100_000_000,
+        dual_weights: Some(vec![3, 5]),
+    };
+    let signed1 = broker
+        .sign_solana_vault_action(
+            Caller { uid: Some(1000) },
+            &vault_id,
+            &rebal.to_dcbor_bytes(),
+            &ctx1,
+        )
+        .expect("rebalance signs");
+    signed1.verify_signature().expect("verify_signature passes");
+
+    // Verify broker Ed25519 signature directly over the exact Solana instruction_data bytes.
+    let raw = &signed1.instruction_data;
+    signature::UnparsedPublicKey::new(&signature::ED25519, &broker_pk)
+        .verify(raw, &signed1.signature)
+        .expect("Ed25519 verifies directly over ExecuteTypedActionArgs wire bytes");
+
+    // Exact byte-offset layout check matching `dreggference-agent-vault::wire::ExecuteTypedActionArgs`:
+    // 240 + 24 * num_rows (2 rows => 288 bytes).
+    assert_eq!(raw.len(), 240 + 24 * 2);
+    assert_eq!(raw[0], IX_EXECUTE_TYPED_ACTION);
+    assert_eq!(raw[1], TAG_REBALANCE_POLYTOPE);
+    assert_eq!(raw[2], 0); // pool_idx
+    assert_eq!(raw[3], 0); // in_asset
+    assert_eq!(raw[4], 1); // out_asset
+    assert_eq!(
+        u64::from_le_bytes(raw[5..13].try_into().unwrap()),
+        10_000_000_000
+    );
+    assert_eq!(
+        u64::from_le_bytes(raw[13..21].try_into().unwrap()),
+        99_500_000
+    );
+    assert_eq!(
+        u64::from_le_bytes(raw[21..29].try_into().unwrap()),
+        100_000_000
+    );
+    assert_eq!(u16::from_le_bytes(raw[29..31].try_into().unwrap()), 50);
+    assert_eq!(u64::from_le_bytes(raw[31..39].try_into().unwrap()), 100);
+    assert_eq!(u64::from_le_bytes(raw[39..47].try_into().unwrap()), 1);
+    assert_eq!(&raw[47..79], &[0xA1u8; 32]);
+    assert_eq!(raw[207], 2); // num_rows
+
+    // Decode via strict ExecuteTypedActionWire decoder (mirrors dreggference-agent-vault::wire::decode).
+    let decoded = ExecuteTypedActionWire::decode_instruction(raw).expect("decodes cleanly");
+    assert_eq!(decoded.action_kind, TAG_REBALANCE_POLYTOPE);
+    assert_eq!(decoded.pool_id, [0xA1u8; 32]);
+    assert_eq!(decoded.pre_balances, balances);
+    assert_eq!(decoded.oracle_prices, prices);
+    assert_eq!(decoded.executed_amount_out, 100_000_000);
+    // Post balances: USDC = 50_000_000_000 (slack0 = -20B - (-50B) = 30B), SOL = 400_000_000 (slack1 = 500M - 400M = 100M).
+    assert_eq!(decoded.slacks, vec![30_000_000_000i128, 100_000_000i128]);
+    assert_eq!(decoded.dual_weights, vec![3u64, 5u64]);
+    // Dual check: 3 * (-50_000_000_000) + 5 * (400_000_000) = -148_000_000_000
+    assert_eq!(decoded.dual_dot_b_minus_s, -148_000_000_000i128);
+    assert_eq!(decoded.dual_dot_at_y_x, -148_000_000_000i128);
+    assert_eq!(decoded.encode().unwrap(), *raw);
+
+    // Tampering any signed wire byte MUST fail verification.
+    let mut tampered = signed1.clone();
+    tampered.instruction_data[21] ^= 1;
+    assert!(matches!(
+        tampered.verify_signature().unwrap_err(),
+        SolanaVaultError::InvalidBrokerSignature
+    ));
+
+    // 2. SwapPinned and EmergencyPause also encode byte-exact opcodes & payloads.
+    let post1 = signed1.witness.post_balances;
+    let swap = AgentVaultAction::SwapPinned {
+        pool_idx: 1,
+        in_asset: 1,
+        out_asset: 0,
+        amount_in: 50_000_000,
+        min_amount_out: 4_975_000_000,
+        max_slippage_bps: 50,
+        deadline_slot: 120,
+        nonce: 2,
+    };
+    let ctx2 = EvaluationContext {
+        current_slot: 65,
+        current_epoch: 1,
+        pre_balances: post1,
+        oracle_prices: prices,
+        executed_amount_out: 5_000_000_000,
+        dual_weights: None,
+    };
+    let signed2 = broker
+        .sign_solana_vault_action(
+            Caller { uid: Some(1000) },
+            &vault_id,
+            &swap.to_dcbor_bytes(),
+            &ctx2,
+        )
+        .expect("swap signs");
+    let decoded2 = ExecuteTypedActionWire::decode_instruction(&signed2.instruction_data).unwrap();
+    assert_eq!(decoded2.action_kind, TAG_SWAP_PINNED);
+    assert_eq!(decoded2.pool_id, [0xB2u8; 32]);
+    assert_eq!(decoded2.nonce, 2);
+
+    let pause = AgentVaultAction::EmergencyPause {
+        deadline_slot: 130,
+        nonce: 3,
+    };
+    let ctx3 = EvaluationContext {
+        current_slot: 70,
+        current_epoch: 1,
+        pre_balances: signed2.witness.post_balances,
+        oracle_prices: prices,
+        executed_amount_out: 0,
+        dual_weights: None,
+    };
+    let signed3 = broker
+        .sign_solana_vault_action(
+            Caller { uid: Some(1000) },
+            &vault_id,
+            &pause.to_dcbor_bytes(),
+            &ctx3,
+        )
+        .expect("pause signs");
+    let decoded3 = ExecuteTypedActionWire::decode_instruction(&signed3.instruction_data).unwrap();
+    assert_eq!(decoded3.action_kind, TAG_EMERGENCY_PAUSE);
+    assert_eq!(decoded3.pool_id, [0u8; 32]);
+    assert_eq!(decoded3.amount_in, 0);
+    assert_eq!(decoded3.nonce, 3);
 }

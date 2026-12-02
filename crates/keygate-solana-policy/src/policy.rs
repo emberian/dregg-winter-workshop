@@ -12,7 +12,8 @@ use crate::polytope::{
     PolytopeWitness, RiskPolytope,
 };
 use crate::schema::{
-    AgentVaultAction, BPS_DENOM, MAX_ASSETS, MAX_PINNED_POOLS, MAX_POLYTOPE_ROWS,
+    AgentVaultAction, ExecuteTypedActionWire, BPS_DENOM, MAX_ASSETS, MAX_PINNED_POOLS,
+    MAX_POLYTOPE_ROWS,
 };
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
@@ -276,6 +277,11 @@ pub enum PolicyError {
     StalePolicyVersion { got: u64, current: u64 },
     #[error("policy update changed immutable vault_id or owner_pubkey")]
     PolicyIdentityMismatch,
+    #[error("prepared action bound to stale policy v{prepared_version} (current v{current_version})")]
+    PreparedPolicyMismatch {
+        prepared_version: u64,
+        current_version: u64,
+    },
     #[error("vault is paused; owner-signed policy update required")]
     VaultPaused,
     #[error("stale or out-of-order nonce: got {got}, expected {expected}")]
@@ -329,6 +335,11 @@ pub struct PreparedAction {
     pub witness: PolytopeWitness,
     pub receipt: PolicyAdmissionReceipt,
     pub pool_id: Option<[u8; 32]>,
+    pub policy_version: u64,
+    pub policy_hash: [u8; 32],
+    pub pre_balances: [u64; MAX_ASSETS],
+    pub oracle_prices: [u64; MAX_ASSETS],
+    pub executed_amount_out: u64,
     next_nonce: u64,
     next_slot: u64,
     next_epoch: u64,
@@ -336,6 +347,24 @@ pub struct PreparedAction {
     next_hwm_usd: u64,
     notional_usd: u64,
     pause_vault: bool,
+}
+
+impl PreparedAction {
+    /// Materialize the exact `dreggference-agent-vault::wire::ExecuteTypedActionArgs`
+    /// instruction payload for this prepared action.
+    pub fn to_execute_typed_action_wire(&self) -> ExecuteTypedActionWire {
+        ExecuteTypedActionWire::from_action_parts(
+            self.action,
+            self.pool_id,
+            self.pre_balances,
+            self.oracle_prices,
+            self.executed_amount_out,
+            self.witness.slacks.clone(),
+            self.witness.dual_weights.clone(),
+            self.witness.dual_dot_b_minus_s,
+            self.witness.dual_dot_at_y_x,
+        )
+    }
 }
 
 /// Deterministic off-chain policy engine enforcing owner-signed `VaultPolicy`,
@@ -500,6 +529,11 @@ impl PolicyEngine {
                     witness,
                     receipt,
                     pool_id: None,
+                    policy_version: policy.policy_version,
+                    policy_hash: self.policy_hash,
+                    pre_balances: ctx.pre_balances,
+                    oracle_prices: ctx.oracle_prices,
+                    executed_amount_out: 0,
                     next_nonce: expected_nonce,
                     next_slot: ctx.current_slot,
                     next_epoch: ctx.current_epoch.max(self.current_epoch),
@@ -680,6 +714,11 @@ impl PolicyEngine {
                     witness,
                     receipt,
                     pool_id: Some(pool.pool_id),
+                    policy_version: policy.policy_version,
+                    policy_hash: self.policy_hash,
+                    pre_balances: ctx.pre_balances,
+                    oracle_prices: ctx.oracle_prices,
+                    executed_amount_out: ctx.executed_amount_out,
                     next_nonce: expected_nonce,
                     next_slot: ctx.current_slot,
                     next_epoch: ctx.current_epoch.max(self.current_epoch),
@@ -693,7 +732,25 @@ impl PolicyEngine {
     }
 
     /// Phase 2: commit a [`PreparedAction`] to the engine's monotonic state.
+    ///
+    /// Enforces exact `policy_version` and `policy_hash` match (preventing a
+    /// stale `PreparedAction` from committing after `update_policy()`), paused
+    /// state, strict monotonic nonce, and non-regressing slot.
     pub fn commit(&mut self, prepared: &PreparedAction) -> Result<(), PolicyError> {
+        if self.paused {
+            return Err(PolicyError::VaultPaused);
+        }
+        let current_version = self.signed_policy.policy.policy_version;
+        if prepared.policy_version != current_version
+            || prepared.policy_hash != self.policy_hash
+            || prepared.receipt.policy_version != current_version
+            || prepared.receipt.policy_hash != self.policy_hash
+        {
+            return Err(PolicyError::PreparedPolicyMismatch {
+                prepared_version: prepared.policy_version,
+                current_version,
+            });
+        }
         let expected_nonce = self
             .last_nonce
             .checked_add(1)
@@ -702,6 +759,12 @@ impl PolicyEngine {
             return Err(PolicyError::StaleNonce {
                 got: prepared.next_nonce,
                 expected: expected_nonce,
+            });
+        }
+        if prepared.next_slot < self.last_slot {
+            return Err(PolicyError::SlotRegression {
+                current_slot: prepared.next_slot,
+                last_slot: self.last_slot,
             });
         }
         self.last_nonce = prepared.next_nonce;
