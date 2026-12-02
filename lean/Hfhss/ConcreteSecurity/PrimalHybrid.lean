@@ -1,4 +1,4 @@
-import Hfhss.ConcreteSecurity.Hybrid
+import Hfhss.ConcreteSecurity.HybridFast
 
 /-!
 # Primal hybrid: guessing then primal uSVP (`ConcreteSecurity/PrimalHybrid.lean`)
@@ -252,6 +252,99 @@ theorem phBlocks_cons {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {gb : In
 
 theorem phBlocks_last {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {gb : Int} {g₀ X : Nat}
     (h : PhCost C Tnum Tden gb g₀ 0) : PhBlocks P C Tnum Tden gb [(g₀, X)] := h
+
+theorem phBlocks_cons_fast {P : LweParams} {C : CostModel} {Tnum Tden : Nat} {gb : Int} {g₀ X g₁ X' : Nat}
+    {rest : List (Nat × Nat)} (h1 : g₀ < g₁) (h2 : g₁ ≤ P.n + 1) (h3 : 50 ≤ X)
+    (h4 : primalScanFast (P.drop (g₁ - 1)) C.kannan 50 (X - 50) = true)
+    (h5 : PhCost C Tnum Tden gb g₀ X) (hr : PhBlocks P C Tnum Tden gb ((g₁, X') :: rest)) :
+    PhBlocks P C Tnum Tden gb ((g₀, X) :: (g₁, X') :: rest) :=
+  ⟨⟨h1, h2, h3, (primalScanFast_eq (P.drop (g₁ - 1)) C.kannan 50 (X - 50)).symm ▸ h4, h5⟩, hr⟩
+
+/-- Pair table `(Iv.log2 s, ivW s)` for `s, …, s + k - 1`, sharing forced `ivLogPi`, `ivLogE`. -/
+def lwTableA (lpi le : Iv) : Nat → Nat → List (Iv × Iv)
+  | _, 0 => []
+  | s, k + 1 =>
+    forceIv (Iv.log2 s) fun lb =>
+      forceIv ((lpi.add lb).add ((((lb.sub (Iv.const 1)).sub lpi).sub le).smul s)) fun wβ =>
+        (lb, wβ) :: lwTableA lpi le (s + 1) k
+
+def allLwPrefix (a : Atoms) (a2 : Iv) : Nat → Nat → List (Iv × Iv) → Bool
+  | _, 0, _ => true
+  | _, _ + 1, [] => false
+  | s, k + 1, (lb, wβ) :: rest =>
+    forceNat s fun β =>
+      forceIv ((wβ.smul 2).add (((((a.lq).smul 2).sub a.lE).sub lb).smul (β - 1))) fun yβ =>
+        (decide (0 < wβ.lo) && decide (0 < a2.lo) &&
+          (decide (yβ.hi ≤ 0) ||
+            decide ((β : Int) * yβ.hi * yβ.hi < 4 * ((β : Int) - 1) * a2.lo * wβ.lo))) &&
+          allLwPrefix a a2 (β + 1) k rest
+
+theorem allLwPrefix_sound (P : LweParams) (kannan : Bool) :
+    ∀ (m k s : Nat), allLwPrefix (atomsOf P) (primalA2 P kannan) s k (lwTableA ivLogPi ivLogE s m) = true →
+      allFrom (primalExcluded P kannan) s k = true
+  | _, 0, _, _ => rfl
+  | 0, _ + 1, _, h => Bool.noConfusion h
+  | m + 1, k + 1, s, h => by
+    rw [lwTableA, forceIv_eq, forceIv_eq, allLwPrefix, forceNat_eq, forceIv_eq, Bool.and_eq_true] at h
+    rw [allFrom, Bool.and_eq_true]
+    exact ⟨h.1, allLwPrefix_sound P kannan m k (s + 1) h.2⟩
+
+def phBlocksTabCheck (n : Nat) (C : CostModel) (Tnum Tden : Nat) (gb : Int) (a : Atoms)
+    (tab : List (Iv × Iv)) : List (Nat × Nat) → Bool
+  | [] => false
+  | (g₀, _) :: [] => decide (PhCost C Tnum Tden gb g₀ 0)
+  | (g₀, X) :: (g₁, X') :: rest =>
+    decide (g₀ < g₁) && decide (g₁ ≤ n + 1) && decide (50 ≤ X) &&
+      forceIv (primalA2A a (n - (g₁ - 1)) C.kannan) (fun a2 =>
+        allLwPrefix a a2 50 (X - 50) tab) &&
+      decide (PhCost C Tnum Tden gb g₀ X) &&
+      phBlocksTabCheck n C Tnum Tden gb a tab ((g₁, X') :: rest)
+
+def forceLwList {α : Type} : List (Iv × Iv) → (List (Iv × Iv) → α) → α
+  | [], k => k []
+  | (x, y) :: l, k => forceIv x fun x' => forceIv y fun y' => forceLwList l fun l' => k ((x', y') :: l')
+
+theorem forceLwList_eq {α : Type} : ∀ (l : List (Iv × Iv)) (k : List (Iv × Iv) → α), forceLwList l k = k l
+  | [], _ => rfl
+  | (x, y) :: l, k => by simp [forceLwList, forceIv_eq, forceLwList_eq l]
+
+/-- Single-table primal-hybrid certificate check: evaluates `(Iv.log2 β, ivW β)` once for `β ∈ [50, Xmax)`. -/
+def phBlocksCheckFast (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (gb : Int) (Xmax : Nat)
+    (blocks : List (Nat × Nat)) : Bool :=
+  forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi => forceIv ivLogE fun le =>
+    forceLwList (lwTableA lpi le 50 (Xmax - 50)) fun tab =>
+      phBlocksTabCheck P.n C Tnum Tden gb a tab blocks
+
+theorem phBlocksTabCheck_sound {P : LweParams} {C : CostModel} {Tnum Tden Xmax : Nat} {gb : Int} :
+    ∀ (l : List (Nat × Nat)),
+      phBlocksTabCheck P.n C Tnum Tden gb (atomsOf P) (lwTableA ivLogPi ivLogE 50 (Xmax - 50)) l = true →
+      PhBlocks P C Tnum Tden gb l
+  | [], h => Bool.noConfusion h
+  | (_, _) :: [], h => phBlocks_last (_root_.of_decide_eq_true h)
+  | (g₀, X) :: (g₁, X') :: rest, h => by
+    have h' : (decide (g₀ < g₁) && decide (g₁ ≤ P.n + 1) && decide (50 ≤ X) &&
+        forceIv (primalA2A (atomsOf P) (P.n - (g₁ - 1)) C.kannan) (fun a2 =>
+          allLwPrefix (atomsOf P) a2 50 (X - 50) (lwTableA ivLogPi ivLogE 50 (Xmax - 50))) &&
+        decide (PhCost C Tnum Tden gb g₀ X) &&
+        phBlocksTabCheck P.n C Tnum Tden gb (atomsOf P) (lwTableA ivLogPi ivLogE 50 (Xmax - 50))
+          ((g₁, X') :: rest)) = true := h
+    rw [forceIv_eq, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true,
+      Bool.and_eq_true] at h'
+    obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩ := h'
+    have hdropA : atomsOf (P.drop (g₁ - 1)) = atomsOf P := by cases P; rfl
+    have hdrop2 : primalA2A (atomsOf P) (P.n - (g₁ - 1)) C.kannan = primalA2 (P.drop (g₁ - 1)) C.kannan := by
+      cases P; rfl
+    rw [hdrop2, ← hdropA] at h4
+    exact ⟨⟨_root_.of_decide_eq_true h1, _root_.of_decide_eq_true h2, _root_.of_decide_eq_true h3,
+      allLwPrefix_sound (P.drop (g₁ - 1)) C.kannan (Xmax - 50) (X - 50) 50 h4, _root_.of_decide_eq_true h5⟩,
+      phBlocksTabCheck_sound ((g₁, X') :: rest) h6⟩
+
+theorem primalHybridOK_of_fast {P : LweParams} {C : CostModel} {Tnum Tden Xmax : Nat} {w : List Nat} {gb : Int}
+    {blocks : List (Nat × Nat)} (hT : 0 < Tden) (hW : 0 < w.sum) (hm : 0 < wmax w)
+    (hgb : GuessRateOK C w gb) (hgb0 : 0 ≤ gb) (hs : PrimalSlope P) (hhead : blocks.head?.map Prod.fst = some 0)
+    (hbl : phBlocksCheckFast P C Tnum Tden gb Xmax blocks = true) : PrimalHybridOK P C Tnum Tden w gb blocks := by
+  simp only [phBlocksCheckFast, forceAtoms_eq, forceIv_eq, forceLwList_eq] at hbl
+  exact ⟨hT, hW, hm, hgb, hgb0, hs, hhead, phBlocksTabCheck_sound blocks hbl⟩
 
 /-- A certificate from evaluated checks. Each hypothesis is about closed data in a shipped row and is
     closed by `decide` (`decide +kernel` for the two that run the `log2` certificates and the scan). -/

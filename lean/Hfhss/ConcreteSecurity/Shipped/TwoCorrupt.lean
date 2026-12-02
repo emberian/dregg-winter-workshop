@@ -1,7 +1,7 @@
 import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt.pt6n2560TwoCorrupt_classical
 import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt.pt6n2560TwoCorrupt_quantum
-import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt.q5n2048TwoCorrupt_classical
-import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt.q5n2048TwoCorrupt_quantum
+import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt.q5n2560TwoCorrupt_classical
+import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt.q5n2560TwoCorrupt_quantum
 
 /-!
 # Shipped lattice rows: `TwoCorrupt` (`ConcreteSecurity/Shipped/TwoCorrupt.lean`)

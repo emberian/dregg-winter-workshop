@@ -66,7 +66,8 @@ def tmhssN2304.quantum.blocks : List Block :=
   tmhssN2304.quantum.blocks0 ++ (tmhssN2304.quantum.blocks1)
 
 theorem tmhssN2304.quantum.hyb0 :
-    hybridChunkOK tmhssN2304.params validationQuantum (log2Hi 2304) 46 1 tmhssN2304.weights 179 2227 172 tmhssN2304.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK tmhssN2304.params validationQuantum (log2Hi 2304) 46 1 tmhssN2304.weights 179 2227 172 tmhssN2304.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 172) (by decide +kernel)
 
 theorem tmhssN2304.quantum.hyb1 :
     hybridChunkOK tmhssN2304.params validationQuantum (log2Hi 2304) 46 1 tmhssN2304.weights 179 2227 172 tmhssN2304.quantum.blocks1 = true := by decide +kernel
@@ -77,10 +78,10 @@ theorem tmhssN2304.quantum.hybPre :
 /-- `tmhssN2304`, quantum: primal `β ≥ 182` (46.8 bits), dual `≥ 46.7`, hybrid `≥ 46.0` bits. -/
 theorem tmhssN2304.quantum :
     RowBoundAut tmhssN2304.params validationQuantum 2304 tmhssN2304.weights 182 (467, 10) (46, 1) :=
-  rowBoundAut_of_parts (βd := 182) (βh := 179) (nr0 := 2227) (β0 := 172)
-    (blocks := tmhssN2304.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tmhssN2304.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := tmhssN2304.quantum.blocks0) (b := tmhssN2304.quantum.blocks1)
+  @rowBoundAut_of_fast_parts tmhssN2304.params validationQuantum 2304 tmhssN2304.weights 182 (467, 10) (46, 1) 182 179 2227 172 tmhssN2304.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tmhssN2304.quantum.hybPre
+    ((hybridChunkOK_append (a := tmhssN2304.quantum.blocks0) (b := tmhssN2304.quantum.blocks1)
       tmhssN2304.quantum.hyb0 tmhssN2304.quantum.hyb1))
 
 end Hfhss.ConcreteSecurity.Shipped

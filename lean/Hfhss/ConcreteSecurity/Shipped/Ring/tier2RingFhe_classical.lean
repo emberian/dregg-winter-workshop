@@ -153,58 +153,76 @@ def tier2RingFhe.classical.blocks : List Block :=
   tier2RingFhe.classical.blocks0 ++ (tier2RingFhe.classical.blocks1 ++ (tier2RingFhe.classical.blocks2 ++ (tier2RingFhe.classical.blocks3 ++ (tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9 ++ (tier2RingFhe.classical.blocks10 ++ (tier2RingFhe.classical.blocks11 ++ (tier2RingFhe.classical.blocks12 ++ (tier2RingFhe.classical.blocks13 ++ (tier2RingFhe.classical.blocks14 ++ (tier2RingFhe.classical.blocks15 ++ (tier2RingFhe.classical.blocks16 ++ (tier2RingFhe.classical.blocks17 ++ (tier2RingFhe.classical.blocks18))))))))))))))))))
 
 theorem tier2RingFhe.classical.hyb0 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb1 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb2 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb3 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb4 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb5 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb6 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks6 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks6 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb7 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks7 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks7 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb8 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks8 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks8 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb9 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks9 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks9 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb10 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks10 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks10 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb11 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks11 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks11 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb12 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks12 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks12 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb13 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks13 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks13 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb14 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks14 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks14 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb15 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks15 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks15 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb16 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks16 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks16 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb17 :
-    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks17 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights 839 4279 771 tier2RingFhe.classical.blocks17 = true :=
+  hybridChunkOK_of_from (s := 771) (by decide +kernel)
 
 theorem tier2RingFhe.classical.hyb18.s0 :
     blockSliceOK tier2RingFhe.params validationClassical (log2Hi 4608) 2449 10 tier2RingFhe.weights tier2RingFhe.classical.blocks18.b 50 263 = true := by decide +kernel
@@ -228,10 +246,10 @@ theorem tier2RingFhe.classical.hybPre :
 /-- `tier2RingFhe`, classical: primal `β ≥ 853` (249.1 bits), dual `≥ 248.7`, hybrid `≥ 244.9` bits. -/
 theorem tier2RingFhe.classical :
     RowBoundAut tier2RingFhe.params validationClassical 4608 tier2RingFhe.weights 853 (2487, 10) (2449, 10) :=
-  rowBoundAut_of_parts (βd := 852) (βh := 839) (nr0 := 4279) (β0 := 771)
-    (blocks := tier2RingFhe.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tier2RingFhe.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := tier2RingFhe.classical.blocks0) (b := tier2RingFhe.classical.blocks1 ++ (tier2RingFhe.classical.blocks2 ++ (tier2RingFhe.classical.blocks3 ++ (tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9 ++ (tier2RingFhe.classical.blocks10 ++ (tier2RingFhe.classical.blocks11 ++ (tier2RingFhe.classical.blocks12 ++ (tier2RingFhe.classical.blocks13 ++ (tier2RingFhe.classical.blocks14 ++ (tier2RingFhe.classical.blocks15 ++ (tier2RingFhe.classical.blocks16 ++ (tier2RingFhe.classical.blocks17 ++ (tier2RingFhe.classical.blocks18))))))))))))))))))
+  @rowBoundAut_of_fast_parts tier2RingFhe.params validationClassical 4608 tier2RingFhe.weights 853 (2487, 10) (2449, 10) 852 839 4279 771 tier2RingFhe.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tier2RingFhe.classical.hybPre
+    ((hybridChunkOK_append (a := tier2RingFhe.classical.blocks0) (b := tier2RingFhe.classical.blocks1 ++ (tier2RingFhe.classical.blocks2 ++ (tier2RingFhe.classical.blocks3 ++ (tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9 ++ (tier2RingFhe.classical.blocks10 ++ (tier2RingFhe.classical.blocks11 ++ (tier2RingFhe.classical.blocks12 ++ (tier2RingFhe.classical.blocks13 ++ (tier2RingFhe.classical.blocks14 ++ (tier2RingFhe.classical.blocks15 ++ (tier2RingFhe.classical.blocks16 ++ (tier2RingFhe.classical.blocks17 ++ (tier2RingFhe.classical.blocks18))))))))))))))))))
       tier2RingFhe.classical.hyb0 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks1) (b := tier2RingFhe.classical.blocks2 ++ (tier2RingFhe.classical.blocks3 ++ (tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9 ++ (tier2RingFhe.classical.blocks10 ++ (tier2RingFhe.classical.blocks11 ++ (tier2RingFhe.classical.blocks12 ++ (tier2RingFhe.classical.blocks13 ++ (tier2RingFhe.classical.blocks14 ++ (tier2RingFhe.classical.blocks15 ++ (tier2RingFhe.classical.blocks16 ++ (tier2RingFhe.classical.blocks17 ++ (tier2RingFhe.classical.blocks18)))))))))))))))))
       tier2RingFhe.classical.hyb1 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks2) (b := tier2RingFhe.classical.blocks3 ++ (tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9 ++ (tier2RingFhe.classical.blocks10 ++ (tier2RingFhe.classical.blocks11 ++ (tier2RingFhe.classical.blocks12 ++ (tier2RingFhe.classical.blocks13 ++ (tier2RingFhe.classical.blocks14 ++ (tier2RingFhe.classical.blocks15 ++ (tier2RingFhe.classical.blocks16 ++ (tier2RingFhe.classical.blocks17 ++ (tier2RingFhe.classical.blocks18))))))))))))))))
       tier2RingFhe.classical.hyb2 (hybridChunkOK_append (a := tier2RingFhe.classical.blocks3) (b := tier2RingFhe.classical.blocks4 ++ (tier2RingFhe.classical.blocks5 ++ (tier2RingFhe.classical.blocks6 ++ (tier2RingFhe.classical.blocks7 ++ (tier2RingFhe.classical.blocks8 ++ (tier2RingFhe.classical.blocks9 ++ (tier2RingFhe.classical.blocks10 ++ (tier2RingFhe.classical.blocks11 ++ (tier2RingFhe.classical.blocks12 ++ (tier2RingFhe.classical.blocks13 ++ (tier2RingFhe.classical.blocks14 ++ (tier2RingFhe.classical.blocks15 ++ (tier2RingFhe.classical.blocks16 ++ (tier2RingFhe.classical.blocks17 ++ (tier2RingFhe.classical.blocks18)))))))))))))))
@@ -253,6 +271,6 @@ theorem tier2RingFhe.classical :
 
 /-- The primal block size `853` is attained with `m = 4384` samples. -/
 theorem tier2RingFhe.primalAttained : PrimalAttainedAt tier2RingFhe.params validationClassical 4384 853 :=
-  primalAttainedAt_of_witness (by decide) 4384 853 (by decide) (by decide +kernel)
+  @primalAttainedAt_of_witness tier2RingFhe.params validationClassical (by decide +kernel) 4384 853 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

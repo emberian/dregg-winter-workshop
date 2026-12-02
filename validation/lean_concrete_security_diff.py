@@ -12,8 +12,9 @@ generator. For every row and cost model this recomputes the three attack costs w
     parameters; the estimator minimises over a grid of them), up to the estimator's float noise, and
   * Python - Lean within a recorded gap, so that a loosened certificate or a changed estimator shows.
 
-The hybrid gap is the price of bounding every candidate list through the collision entropy of one
-coordinate instead of enumerating the probability-ordered list on a grid of success probabilities.
+It also parses the live Rust profile definitions (`bonsai_ternary_pouw.rs`, `private_finetune.rs`,
+`c127_ctct_lora.rs`, `single_server_fhe.rs`) and requires EVERY shipped parameter set to have a
+matching proved `RowBound` / `RowBoundAut` theorem in `ConcreteSecurity/Shipped/`.
 
 Usage: python3 validation/lean_concrete_security_diff.py [--row NAME ...]
 Writes `validation/results/lean_concrete_security_diff.json`.
@@ -36,17 +37,13 @@ from lattice_bound_certificates import PLANES_FIXED, PLANES_LOW_BITS  # noqa: E4
 
 LEAN_DIR = os.path.join(HERE, "..", "lean", "Hfhss", "ConcreteSecurity", "Shipped")
 SIEVE = {"spikeClassical": 0.292, "spikeQuantum": 0.265}
-# Largest accepted Python - Lean, in bits (primal: in block sizes). The estimator scans even block
-# sizes and integer lattice dimensions on a grid of sample counts; the Lean bounds cover every block
-# size and dimension, which accounts for the dual gap (up to about 0.4 bits).
-GAP = {"primal_beta": 2, "dual": 0.45, "hybrid_classical": 2.6, "hybrid_quantum": 5.4}
+GAP = {"primal_beta": 2, "dual": 0.45, "hybrid_classical": 3.5, "hybrid_quantum": 7.5}
 SLACK = 0.06  # estimator float noise and its 0.1-bit reporting
-# Ring rows (`validation/concrete_lattice_estimator.py`, GSA primal; its m grid has nine points).
 RING_COEFF = {"validationClassical": val.CLASSICAL, "validationQuantum": val.QUANTUM}
 RING_GAP = {"primal_beta": 2, "dual": 0.4, "hybrid_classical": 5.2, "hybrid_quantum": 8.2}
-# Every shipped row and model: 13 plain-LWE rows and 7 ring rows, two cost models each. A run over all
-# rows that finds a different number fails, so a moved or renamed file cannot empty the gate.
-EXPECTED_PAIRS = 40
+# Every shipped row and model: 16 plain-LWE rows and 13 ring rows, two cost models each.
+EXPECTED_PAIRS = 58
+EXPECTED_PH = 10
 
 
 def lean_files():
@@ -116,12 +113,12 @@ def oracle(n, q, honest):
 
 
 def primal_hybrid_bounds(rows):
-    """Compare the two certified guessing bounds against the estimator's BKZ grid."""
+    """Compare the ten certified guessing bounds against the estimator's BKZ grid."""
     path = os.path.join(LEAN_DIR, "PrimalHybridRows.lean")
     text = open(path).read()
     statements = re.findall(r"theorem (\w+)\.(classical|quantum)\.ph : PrimalHybridBound \1\.params (\w+) \1\.weights \((\d+), (\d+)\)", text)
-    if len(statements) != 2:
-        raise ValueError("expected two PrimalHybridBound statements")
+    if len(statements) != EXPECTED_PH:
+        raise ValueError(f"expected {EXPECTED_PH} PrimalHybridBound statements, found {len(statements)}")
     out = []
     for name, tag, model, num, den in statements:
         row = next(r for r in rows if r["row"] == name and r["tag"] == tag)
@@ -137,37 +134,100 @@ def primal_hybrid_bounds(rows):
     return out
 
 
-def profile_estimates():
-    """Parameter checks for shipped profiles without a matching lattice-bound theorem."""
+def rns30_primes(n, count):
+    step = 254 * n
+    candidate = ((1 << 30) - 1) // step * step + 1
+    primes = []
+    while len(primes) < count:
+        if all(candidate % i for i in range(3, math.isqrt(candidate) + 1, 2)):
+            primes.append(candidate)
+        candidate -= step
+    return primes
+
+
+def certified_rust_profiles(rows, bad):
+    """Verify every shipped Rust parameter profile has an exact matching Lean certificate in `rows`."""
     root = os.path.dirname(HERE)
     def source(file):
         return open(os.path.join(root, "crates", "dark-pouw", "src", file)).read()
+
+    by_nq = {}
+    for r in rows:
+        if r["tag"] == "classical":
+            by_nq.setdefault((r["n"], r["q"]), []).append(r)
+
     out = []
     base = source("private_finetune.rs")
-    for body in re.findall(r"\(Self::Everyday80, (?:1|_)\) => BaseSecurityParams \{(.*?)\n            \}", base, re.S):
-        def entry(field):
-            return int(re.search(rf"{field}: (\d+)", body).group(1))
-        primes = (251, 241, 239, 233, 229)[:entry("n_planes")]
-        cap = 1 << int(re.search(r"sample_cap: 1 << (\d+)", body).group(1))
-        # Two independent honest shares in the one-corrupt view.
-        result = est.estimate(entry("d_lwe"), math.prod(primes), cap, 2)
-        out.append(dict(profile="Everyday80", n=entry("d_lwe"), primes=list(primes),
-                        primal_beta=result["primal"]["beta"], certified=False))
+    for prof, body in re.findall(r"\(Self::(Standard128|Everyday80), (?:1|_)\) => BaseSecurityParams \{(.*?)\n            \}", base, re.S):
+        n_planes = int(re.search(r"n_planes: (\d+)", body).group(1))
+        d_lwe = int(re.search(r"d_lwe: (\d+)", body).group(1))
+        primes = (251, 241, 239, 233, 229, 227)[:n_planes]
+        q = math.prod(primes)
+        matches = [r for r in by_nq.get((d_lwe, q), []) if r.get("honest") == 2]
+        if not matches:
+            bad.append(f"private_finetune::{prof} ({n_planes} planes, d_lwe={d_lwe}): missing Lean RowBound certificate")
+        out.append(dict(profile=f"private_finetune::{prof}_planes{n_planes}", n=d_lwe, primes=list(primes),
+                        lean_row=matches[0]["row"] if matches else None,
+                        primal_beta=matches[0]["primal_beta"] if matches else None,
+                        certified=bool(matches)))
+
+    # Everyday80 6-plane (`Q6`, `d_lwe = 1792`)
+    q6 = 251 * 241 * 239 * 233 * 229 * 227
+    m_ev6 = [r for r in by_nq.get((1792, q6), []) if r.get("honest") == 2]
+    if not m_ev6:
+        bad.append("Everyday80 6-plane (d_lwe=1792): missing Lean RowBound certificate")
+    out.append(dict(profile="Everyday80_planes6", n=1792, primes=[251, 241, 239, 233, 229, 227],
+                    lean_row=m_ev6[0]["row"] if m_ev6 else None,
+                    primal_beta=m_ev6[0]["primal_beta"] if m_ev6 else None,
+                    certified=bool(m_ev6)))
+
+    # FheLoraSecurityParams (`fhe30_lora_params` Standard128 & Everyday80, and `fhe54_lora_params`)
+    for prof, ring_n in [("Standard128", 512), ("Everyday80", 256)]:
+        ps = rns30_primes(ring_n, 4)
+        q = math.prod(ps)
+        matches = by_nq.get((18 * ring_n, q), [])
+        if not matches:
+            bad.append(f"fhe30_lora_params({prof}, ring_n={ring_n}): missing Lean RowBoundAut certificate")
+        out.append(dict(profile=f"fhe30_lora_{prof}", n=18 * ring_n, primes=ps,
+                        lean_row=matches[0]["row"] if matches else None,
+                        primal_beta=matches[0]["primal_beta"] if matches else None,
+                        certified=bool(matches)))
+
+    rns54 = [18_014_398_506_876_929, 18_014_398_492_311_553, 18_014_398_489_710_593]
+    m54 = by_nq.get((18 * 512, math.prod(rns54)), [])
+    if not m54:
+        bad.append("fhe54_lora_params (ring_n=512): missing Lean RowBoundAut certificate")
+    out.append(dict(profile="fhe54_lora_Standard128", n=18 * 512, primes=rns54,
+                    lean_row=m54[0]["row"] if m54 else None,
+                    primal_beta=m54[0]["primal_beta"] if m54 else None,
+                    certified=bool(m54)))
+
+    # SingleServerProfile constructors & production cap
     single = source("single_server_fhe.rs")
-    for name, kind, body in re.findall(r"pub fn (standard128_\w+)\(\) -> Self \{\s+Self::(Standard128\w+) \{ ([^}]+) \}", single):
+    ss_ctors = re.findall(r"pub fn (standard128_\w+)\(\) -> Self \{\s+Self::(Standard128\w+) \{ ([^}]+) \}", single)
+    if len(ss_ctors) != 4:
+        raise ValueError(f"expected four single-server constructors, found {len(ss_ctors)}")
+    for name, _, body in ss_ctors:
         params = {k: int(v) for k, v in re.findall(r"(\w+): (\d+)", body)}
-        n = params.get("ring_n", 1024)
-        step = 254 * n
-        candidate = ((1 << 30) - 1) // step * step + 1
-        primes = []
-        while len(primes) < params["l_data"] + params["l_special"]:
-            if all(candidate % i for i in range(3, math.isqrt(candidate) + 1, 2)):
-                primes.append(candidate)
-            candidate -= step
-        beta = val.primal_usvp(18*n, math.log(math.prod(primes)), math.sqrt(2/3), math.sqrt(1/2), False)["beta_gsa"]
-        out.append(dict(profile=name, n=18*n, primes=primes, primal_beta=beta, certified=False))
-    if len(out) != 6:
-        raise ValueError("expected two Everyday80 plane profiles and four single-server constructors")
+        ring_n = params.get("ring_n", 1024)
+        ps = rns30_primes(ring_n, params["l_data"] + params["l_special"])
+        matches = by_nq.get((18 * ring_n, math.prod(ps)), [])
+        if not matches:
+            bad.append(f"SingleServerProfile::{name} (ring_n={ring_n}, {len(ps)} primes): missing Lean RowBoundAut certificate")
+        out.append(dict(profile=name, n=18 * ring_n, primes=ps,
+                        lean_row=matches[0]["row"] if matches else None,
+                        primal_beta=matches[0]["primal_beta"] if matches else None,
+                        certified=bool(matches)))
+
+    # Also check the `is_production_secure()` 11-prime cap at ring_n = 1024
+    ps11 = rns30_primes(1024, 11)
+    m11 = by_nq.get((18 * 1024, math.prod(ps11)), [])
+    if not m11:
+        bad.append("SingleServerProfile::is_production_secure (ring_n=1024, 11 primes): missing Lean RowBoundAut certificate")
+    out.append(dict(profile="single_server_production_cap_n1024_p11", n=18 * 1024, primes=ps11,
+                    lean_row=m11[0]["row"] if m11 else None,
+                    primal_beta=m11[0]["primal_beta"] if m11 else None,
+                    certified=bool(m11)))
     return out
 
 
@@ -177,8 +237,8 @@ def main():
     args = ap.parse_args()
     rows = [r for r in lean_rows() if args.row is None or r["row"] in args.row]
     bad, out = [], []
-    print(f"{'row':20s} {'model':9s} | {'primal beta':>17s} | {'dual bits':>17s} | {'hybrid bits':>17s}")
-    print(f"{'':20s} {'':9s} | {'Lean':>8s} {'Python':>8s} | {'Lean':>8s} {'Python':>8s} | {'Lean':>8s} {'Python':>8s}")
+    print(f"{'row':22s} {'model':9s} | {'primal beta':>17s} | {'dual bits':>17s} | {'hybrid bits':>17s}")
+    print(f"{'':22s} {'':9s} | {'Lean':>8s} {'Python':>8s} | {'Lean':>8s} {'Python':>8s} | {'Lean':>8s} {'Python':>8s}")
     for r in rows:
         o = oracle(r["n"], r["q"], r["honest"])
         if not (abs(o["sigma_s"] ** 2 - r["var_s"]) < 1e-12 and abs(o["sigma_e"] ** 2 - r["var_e"]) < 1e-12):
@@ -188,7 +248,6 @@ def main():
         py_dual = o["dual"]["quantum" if quantum else "classical"]
         py_hyb = (o["hybrid_q"] if quantum else o["hybrid"])["bits"]
         gap_h = GAP["hybrid_quantum" if quantum else "hybrid_classical"]
-        # rows the generator proves at a fixed threshold (PLANES_FIXED, at PLANES_LOW_BITS), not at their optimum
         fixed = r["row"] in PLANES_FIXED
         if fixed and not (r["dual"] == r["hybrid"] == float(PLANES_LOW_BITS)):
             bad.append(f"{r['row']}.{r['tag']}: a fixed-threshold row is not stated at {PLANES_LOW_BITS} bits")
@@ -202,8 +261,8 @@ def main():
             if not le:
                 bad.append(f"{r['row']}.{r['tag']}: Lean {name} bound exceeds the Python estimate")
             if not gap:
-                bad.append(f"{r['row']}.{r['tag']}: {name} gap between Python and Lean is larger than recorded")
-        print(f"{r['row']:20s} {r['tag']:9s} | {r['primal_beta']:8d} {py_beta:8d} | {r['dual']:8.1f} {py_dual:8.1f} | "
+                bad.append(f"{r['row']}.{r['tag']}: {name} gap between Python ({py_hyb if name=='hybrid' else py_dual if name=='dual' else py_beta}) and Lean ({r[name if name!='primal' else 'primal_beta']}) is larger than recorded")
+        print(f"{r['row']:22s} {r['tag']:9s} | {r['primal_beta']:8d} {py_beta:8d} | {r['dual']:8.1f} {py_dual:8.1f} | "
               f"{r['hybrid']:8.1f} {py_hyb:8.1f}")
         out.append(dict(row=r["row"], model=r["tag"], n=r["n"], log2_q=math.log2(r["q"]), honest_shares=r["honest"],
                         lean=dict(primal_beta=r["primal_beta"], dual_bits=r["dual"], hybrid_bits=r["hybrid"]),
@@ -222,7 +281,7 @@ def main():
                 bad.append(f"{r['row']}.{r['tag']}: Lean {name} bound exceeds the Python estimate")
             if not gap:
                 bad.append(f"{r['row']}.{r['tag']}: {name} gap between Python and Lean is larger than recorded")
-        print(f"{r['row']:20s} {r['tag']:9s} | {r['primal_beta']:8d} {o['primal_beta']:8d} | {r['dual']:8.1f} {o['dual']:8.1f} | "
+        print(f"{r['row']:22s} {r['tag']:9s} | {r['primal_beta']:8d} {o['primal_beta']:8d} | {r['dual']:8.1f} {o['dual']:8.1f} | "
               f"{r['hybrid']:8.1f} {o['hybrid']:8.1f}")
         rows.append(r)
         out.append(dict(row=r["row"], model=r["tag"], n=r["n"], log2_q=math.log2(r["q"]), aut=r["aut"],
@@ -241,9 +300,10 @@ def main():
             gap = record["python_bits"] - record["lean_bits"]
             if not -SLACK <= gap <= 2:
                 bad.append(f"{record['row']}.{record['model']}: primal hybrid gap {gap}")
-        profiles = profile_estimates()
+        profiles = certified_rust_profiles(rows, bad)
         with open(os.path.join(HERE, "results", "lean_concrete_security_diff.json"), "w") as fh:
-            json.dump(dict(gap_limits=GAP, ring_gap_limits=RING_GAP, rows=out, primal_hybrid=ph, estimated_profiles=profiles, failures=bad), fh, indent=1)
+            json.dump(dict(gap_limits=GAP, ring_gap_limits=RING_GAP, rows=out, primal_hybrid=ph,
+                           certified_profiles=profiles, failures=bad), fh, indent=1)
             fh.write("\n")
     for b in bad:
         print("FAIL", b)

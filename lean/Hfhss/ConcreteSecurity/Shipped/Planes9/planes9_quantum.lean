@@ -113,22 +113,28 @@ def planes9.quantum.blocks : List Block :=
   planes9.quantum.blocks0 ++ (planes9.quantum.blocks1 ++ (planes9.quantum.blocks2 ++ (planes9.quantum.blocks3 ++ (planes9.quantum.blocks4 ++ (planes9.quantum.blocks5 ++ (planes9.quantum.blocks6))))))
 
 theorem planes9.quantum.hyb0 :
-    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 539) (by decide +kernel)
 
 theorem planes9.quantum.hyb1 :
-    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks1 = true := by decide +kernel
+    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 539) (by decide +kernel)
 
 theorem planes9.quantum.hyb2 :
-    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks2 = true := by decide +kernel
+    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 539) (by decide +kernel)
 
 theorem planes9.quantum.hyb3 :
-    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks3 = true := by decide +kernel
+    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks3 = true :=
+  hybridChunkOK_of_from (s := 539) (by decide +kernel)
 
 theorem planes9.quantum.hyb4 :
-    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks4 = true := by decide +kernel
+    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks4 = true :=
+  hybridChunkOK_of_from (s := 539) (by decide +kernel)
 
 theorem planes9.quantum.hyb5 :
-    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks5 = true := by decide +kernel
+    hybridChunkOK planes9.params spikeQuantum 0 747 5 planes9.weights 564 3894 539 planes9.quantum.blocks5 = true :=
+  hybridChunkOK_of_from (s := 539) (by decide +kernel)
 
 theorem planes9.quantum.hyb6.s0 :
     blockSliceOK planes9.params spikeQuantum 0 747 5 planes9.weights planes9.quantum.blocks6.b 50 85 = true := by decide +kernel
@@ -164,10 +170,10 @@ theorem planes9.quantum.hybPre :
 /-- `planes9`, quantum: primal `β ≥ 580` (153.7 bits), dual `≥ 153.1`, hybrid `≥ 149.4` bits. -/
 theorem planes9.quantum :
     RowBound planes9.params spikeQuantum planes9.weights 580 (1531, 10) (747, 5) :=
-  rowBound_of_parts (βd := 578) (βh := 564) (nr0 := 3894) (β0 := 539)
-    (blocks := planes9.quantum.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact planes9.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := planes9.quantum.blocks0) (b := planes9.quantum.blocks1 ++ (planes9.quantum.blocks2 ++ (planes9.quantum.blocks3 ++ (planes9.quantum.blocks4 ++ (planes9.quantum.blocks5 ++ (planes9.quantum.blocks6))))))
+  @rowBound_of_fast_parts planes9.params spikeQuantum planes9.weights 580 (1531, 10) (747, 5) 578 564 3894 539 planes9.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) planes9.quantum.hybPre
+    ((hybridChunkOK_append (a := planes9.quantum.blocks0) (b := planes9.quantum.blocks1 ++ (planes9.quantum.blocks2 ++ (planes9.quantum.blocks3 ++ (planes9.quantum.blocks4 ++ (planes9.quantum.blocks5 ++ (planes9.quantum.blocks6))))))
       planes9.quantum.hyb0 (hybridChunkOK_append (a := planes9.quantum.blocks1) (b := planes9.quantum.blocks2 ++ (planes9.quantum.blocks3 ++ (planes9.quantum.blocks4 ++ (planes9.quantum.blocks5 ++ (planes9.quantum.blocks6)))))
       planes9.quantum.hyb1 (hybridChunkOK_append (a := planes9.quantum.blocks2) (b := planes9.quantum.blocks3 ++ (planes9.quantum.blocks4 ++ (planes9.quantum.blocks5 ++ (planes9.quantum.blocks6))))
       planes9.quantum.hyb2 (hybridChunkOK_append (a := planes9.quantum.blocks3) (b := planes9.quantum.blocks4 ++ (planes9.quantum.blocks5 ++ (planes9.quantum.blocks6)))
@@ -177,6 +183,8 @@ theorem planes9.quantum :
 
 /-- The dual check does not pass at `153.2` bits. -/
 theorem planes9.quantum.dual_check_fails_above :
-    allFrom (dualOK planes9.params spikeQuantum 4096 766 5) 50 (579 - 50) = false := by decide +kernel
+    allFrom (dualOK planes9.params spikeQuantum 4096 766 5) 50 (579 - 50) = false :=
+  (dualScanFast_eq planes9.params spikeQuantum 4096 766 5 50 (579 - 50)).symm ▸
+    (by decide +kernel : dualScanFast planes9.params spikeQuantum 4096 766 5 50 (579 - 50) = false)
 
 end Hfhss.ConcreteSecurity.Shipped

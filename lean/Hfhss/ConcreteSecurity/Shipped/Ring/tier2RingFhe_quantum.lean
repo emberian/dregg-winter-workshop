@@ -136,40 +136,52 @@ def tier2RingFhe.quantum.blocks : List Block :=
   tier2RingFhe.quantum.blocks0 ++ (tier2RingFhe.quantum.blocks1 ++ (tier2RingFhe.quantum.blocks2 ++ (tier2RingFhe.quantum.blocks3 ++ (tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8 ++ (tier2RingFhe.quantum.blocks9 ++ (tier2RingFhe.quantum.blocks10 ++ (tier2RingFhe.quantum.blocks11 ++ (tier2RingFhe.quantum.blocks12))))))))))))
 
 theorem tier2RingFhe.quantum.hyb0 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb1 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks1 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb2 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks2 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb3 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks3 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks3 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb4 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks4 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks4 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb5 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks5 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks5 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb6 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks6 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks6 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb7 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks7 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks7 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb8 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks8 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks8 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb9 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks9 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks9 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb10 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks10 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks10 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb11 :
-    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks11 = true := by decide +kernel
+    hybridChunkOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights 826 4320 782 tier2RingFhe.quantum.blocks11 = true :=
+  hybridChunkOK_of_from (s := 782) (by decide +kernel)
 
 theorem tier2RingFhe.quantum.hyb12.s0 :
     blockSliceOK tier2RingFhe.params validationQuantum (log2Hi 4608) 1061 5 tier2RingFhe.weights tier2RingFhe.quantum.blocks12.b 50 70 = true := by decide +kernel
@@ -225,10 +237,10 @@ theorem tier2RingFhe.quantum.hybPre :
 /-- `tier2RingFhe`, quantum: primal `β ≥ 853` (219.2 bits), dual `≥ 218.9`, hybrid `≥ 212.2` bits. -/
 theorem tier2RingFhe.quantum :
     RowBoundAut tier2RingFhe.params validationQuantum 4608 tier2RingFhe.weights 853 (2189, 10) (1061, 5) :=
-  rowBoundAut_of_parts (βd := 852) (βh := 826) (nr0 := 4320) (β0 := 782)
-    (blocks := tier2RingFhe.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tier2RingFhe.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks0) (b := tier2RingFhe.quantum.blocks1 ++ (tier2RingFhe.quantum.blocks2 ++ (tier2RingFhe.quantum.blocks3 ++ (tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8 ++ (tier2RingFhe.quantum.blocks9 ++ (tier2RingFhe.quantum.blocks10 ++ (tier2RingFhe.quantum.blocks11 ++ (tier2RingFhe.quantum.blocks12))))))))))))
+  @rowBoundAut_of_fast_parts tier2RingFhe.params validationQuantum 4608 tier2RingFhe.weights 853 (2189, 10) (1061, 5) 852 826 4320 782 tier2RingFhe.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tier2RingFhe.quantum.hybPre
+    ((hybridChunkOK_append (a := tier2RingFhe.quantum.blocks0) (b := tier2RingFhe.quantum.blocks1 ++ (tier2RingFhe.quantum.blocks2 ++ (tier2RingFhe.quantum.blocks3 ++ (tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8 ++ (tier2RingFhe.quantum.blocks9 ++ (tier2RingFhe.quantum.blocks10 ++ (tier2RingFhe.quantum.blocks11 ++ (tier2RingFhe.quantum.blocks12))))))))))))
       tier2RingFhe.quantum.hyb0 (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks1) (b := tier2RingFhe.quantum.blocks2 ++ (tier2RingFhe.quantum.blocks3 ++ (tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8 ++ (tier2RingFhe.quantum.blocks9 ++ (tier2RingFhe.quantum.blocks10 ++ (tier2RingFhe.quantum.blocks11 ++ (tier2RingFhe.quantum.blocks12)))))))))))
       tier2RingFhe.quantum.hyb1 (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks2) (b := tier2RingFhe.quantum.blocks3 ++ (tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8 ++ (tier2RingFhe.quantum.blocks9 ++ (tier2RingFhe.quantum.blocks10 ++ (tier2RingFhe.quantum.blocks11 ++ (tier2RingFhe.quantum.blocks12))))))))))
       tier2RingFhe.quantum.hyb2 (hybridChunkOK_append (a := tier2RingFhe.quantum.blocks3) (b := tier2RingFhe.quantum.blocks4 ++ (tier2RingFhe.quantum.blocks5 ++ (tier2RingFhe.quantum.blocks6 ++ (tier2RingFhe.quantum.blocks7 ++ (tier2RingFhe.quantum.blocks8 ++ (tier2RingFhe.quantum.blocks9 ++ (tier2RingFhe.quantum.blocks10 ++ (tier2RingFhe.quantum.blocks11 ++ (tier2RingFhe.quantum.blocks12)))))))))

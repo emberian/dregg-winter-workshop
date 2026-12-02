@@ -178,6 +178,30 @@ theorem rowBoundAut_of_parts {P : LweParams} {C : CostModel} {aut : Nat} {w : Li
     fun g d β N mass hd hβ hG =>
       hybrid_cost_aut_ge R C hP haut (hybridOK_of_parts hpre hch) g d β N mass hd hβ hG⟩
 
+/-- `rowBound_of_parts` using `primalScanFast` and `dualScanFast` so `ivLogQ` is evaluated once. -/
+theorem rowBound_of_fast_parts {P : LweParams} {C : CostModel} {w : List Nat} {X : Nat} {Td Th : Nat × Nat}
+    {βd βh nr0 β0 : Nat} {blocks : List Block} (hP : P.WF)
+    (hprimal : primalScanFast P C.kannan 50 (X - 50) = true)
+    (hTd : 0 < Td.2) (hdend : 2000 * Td.1 ≤ C.sieveNum * βd * Td.2)
+    (hdual : dualScanFast P C P.n Td.1 Td.2 50 (βd - 50) = true)
+    (hpre : hybridPreOK P C Th.1 Th.2 w βh nr0 β0 blocks = true)
+    (hch : hybridChunkOK P C 0 Th.1 Th.2 w βh nr0 β0 blocks = true) :
+    RowBound P C w X Td Th :=
+  rowBound_of_parts hP ((primalScanFast_eq P C.kannan 50 (X - 50)).symm ▸ hprimal)
+    hTd hdend ((dualScanFast_eq P C P.n Td.1 Td.2 50 (βd - 50)).symm ▸ hdual) hpre hch
+
+/-- `rowBoundAut_of_parts` using `primalScanFast` and `dualScanFast` so `ivLogQ` is evaluated once. -/
+theorem rowBoundAut_of_fast_parts {P : LweParams} {C : CostModel} {aut : Nat} {w : List Nat} {X : Nat}
+    {Td Th : Nat × Nat} {βd βh nr0 β0 : Nat} {blocks : List Block} (hP : P.WF) (haut : 0 < aut)
+    (hprimal : primalScanFast P C.kannan 50 (X - 50) = true)
+    (hTd : 0 < Td.2) (hdend : 2000 * Td.1 ≤ C.sieveNum * βd * Td.2)
+    (hdual : dualScanFast P C P.n Td.1 Td.2 50 (βd - 50) = true)
+    (hpre : hybridPreOK P C Th.1 Th.2 w βh nr0 β0 blocks = true)
+    (hch : hybridChunkOK P C (log2Hi aut) Th.1 Th.2 w βh nr0 β0 blocks = true) :
+    RowBoundAut P C aut w X Td Th :=
+  rowBoundAut_of_parts hP haut ((primalScanFast_eq P C.kannan 50 (X - 50)).symm ▸ hprimal)
+    hTd hdend ((dualScanFast_eq P C P.n Td.1 Td.2 50 (βd - 50)).symm ▸ hdual) hpre hch
+
 /-- An explicit primal attack point of the model: block size `β ≥ 50`, `m` samples, sieving cost
     `s β` below `bits`. -/
 def PrimalAttackBelow (P : LweParams) (C : CostModel) (bits : Nat) : Prop :=

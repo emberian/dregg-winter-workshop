@@ -1329,6 +1329,72 @@ info: 'Hfhss.DarkPouw.WeightRandomizer.disjoint_halves_13_edits_rank_le_seven' d
 #guard_msgs in
 #print axioms Hfhss.TwoPlane3pcSound.newton_rsqrt_two_step_twosided_rel_err_bound
 
+/-- info: 'Hfhss.TwoPlane3pcSound.u2_sub_3_no_root_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.u2_sub_3_no_root_fp61
+
+/-- info: 'Hfhss.TwoPlane3pcSound.i2_add_1_no_root_fm61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.i2_add_1_no_root_fm61
+
+/-- info: 'Hfhss.TwoPlane3pcSound.neg_one_qnr_mod_m61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.neg_one_qnr_mod_m61
+
+/-- info: 'Hfhss.TwoPlane3pcSound.quad_irreducible_of_no_root' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.quad_irreducible_of_no_root
+
+/-- info: 'Hfhss.TwoPlane3pcSound.u2_sub_3_irreducible_fp61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.u2_sub_3_irreducible_fp61
+
+/-- info: 'Hfhss.TwoPlane3pcSound.i2_add_1_irreducible_fm61' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.i2_add_1_irreducible_fm61
+
+/-- info: 'Hfhss.TwoPlane3pcSound.normExt2P61_ne_zero' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.normExt2P61_ne_zero
+
+/-- info: 'Hfhss.TwoPlane3pcSound.normExt2M61_ne_zero' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.normExt2M61_ne_zero
+
+/-- info: 'Hfhss.TwoPlane3pcSound.p61_sq_gt_two_pow_121_97' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.p61_sq_gt_two_pow_121_97
+
+/-- info: 'Hfhss.TwoPlane3pcSound.ext2_batch_mac_tot_eq_lincomb' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.ext2_batch_mac_tot_eq_lincomb
+
+/-- info: 'Hfhss.TwoPlane3pcSound.ext2_batch_mac_complete' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.ext2_batch_mac_complete
+
+/-- info: 'Hfhss.TwoPlane3pcSound.ext2_batch_lincomb_sound_lt_2pow_neg121_97' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.ext2_batch_lincomb_sound_lt_2pow_neg121_97
+
+/-- info: 'Hfhss.TwoPlane3pcSound.corrupt_custodian_verify_eq_committed_lincomb' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.corrupt_custodian_verify_eq_committed_lincomb
+
+/-- info: 'Hfhss.TwoPlane3pcSound.ext2_two_plane_batch_mac_joint_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.ext2_two_plane_batch_mac_joint_sound
+
+/-- info: 'Hfhss.TwoPlane3pcSound.rejects_product_ring_batch_weight_zero_divisor' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.TwoPlane3pcSound.rejects_product_ring_batch_weight_zero_divisor
+
 -- LpnPouw: deterministic 1-pass HRW parallel work distribution & burned-base-fee strict dominance
 /-- info: 'Hfhss.DarkPouw.LpnPouw.hrw_m_miners_disjoint_zero_duplicate_work' depends on axioms: [propext,
  Classical.choice,

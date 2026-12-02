@@ -11,16 +11,44 @@ use dark_pcg_custody::field::{self, Ext5};
 use dark_pcg_custody::turboshake::TurboShake256;
 use dark_pcg_custody::verifiable_unlearn::*;
 
+struct MeshPermit;
+
+static ACTIVE_MESHES: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+const MAX_CONCURRENT_MESHES: usize = 8;
+
+impl MeshPermit {
+    fn acquire() -> Self {
+        let (lock, cvar) = &ACTIVE_MESHES;
+        let mut active = lock.lock().unwrap();
+        while *active >= MAX_CONCURRENT_MESHES {
+            active = cvar.wait(active).unwrap();
+        }
+        *active += 1;
+        MeshPermit
+    }
+}
+
+impl Drop for MeshPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &ACTIVE_MESHES;
+        let mut active = lock.lock().unwrap();
+        *active -= 1;
+        cvar.notify_one();
+    }
+}
+
 struct MeshHandle {
     owner: PlasticOwner,
     threads: Vec<JoinHandle<std::io::Result<HashMap<u64, PlasticRealmSnapshot>>>>,
     dir: PathBuf,
+    _permit: MeshPermit,
 }
 
 fn mesh_with_faults(faults: [Fault; 3]) -> MeshHandle {
-    let mut rng = OsEntropy::open().unwrap();
+    let permit = MeshPermit::acquire();
     let mut tag = [0u8; 8];
-    rng.fill(&mut tag);
+    OsEntropy::open().unwrap().fill(&mut tag);
     let hex: String = tag.iter().map(|b| format!("{b:02x}")).collect();
     let dir = std::env::temp_dir().join(format!("pmt-{}-{hex}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -32,7 +60,7 @@ fn mesh_with_faults(faults: [Fault; 3]) -> MeshHandle {
         })
         .collect();
     let owner = PlasticOwner::connect(&dir).unwrap();
-    MeshHandle { owner, threads, dir }
+    MeshHandle { owner, threads, dir, _permit: permit }
 }
 
 fn mesh() -> MeshHandle {
@@ -536,4 +564,209 @@ fn poisoned_updates_are_rejected_and_leave_state_untouched() {
 
     let snaps = m.close_with_snapshots();
     assert_eq!(snaps[0][&40].table.keys().copied().collect::<Vec<_>>(), vec![1, 2, 7]);
+}
+
+#[test]
+fn two_corrupt_pre_and_post_snapshots_cannot_reconstruct_erased_episode() {
+    use ed25519_dalek::SigningKey;
+
+    let ep = episodes();
+    let cands: Vec<Vec<i64>> = (1..=8).map(|e| ep.t[&e].clone()).collect();
+
+    for (realm, ids) in [(70u64, &[5u64][..]), (71u64, &[2u64, 5, 7][..])] {
+        let _permit = MeshPermit::acquire();
+        let mut rng = OsEntropy::open().unwrap();
+        let keys: [SigningKey; 3] = std::array::from_fn(|_| SigningKey::from_bytes(&rng.seed32()));
+        let pks: [[u8; 32]; 3] = std::array::from_fn(|i| keys[i].verifying_key().to_bytes());
+        let context = [0x5Au8; 32];
+        let checkpoint = [0xC3u8; 32];
+        let mut states: [PlasticCustodianState; 3] =
+            std::array::from_fn(|i| PlasticCustodianState::new(pks[i], i, realm, context, checkpoint));
+
+        // Session 1: setup + ingest over UnixStream mesh, then shut down to inspect pre-erasure RAM states.
+        let mut tag1 = [0u8; 8];
+        rng.fill(&mut tag1);
+        let hex1: String = tag1.iter().map(|b| format!("{b:02x}")).collect();
+        let dir1 = std::env::temp_dir().join(format!("pmt-s1-{}-{hex1}", std::process::id()));
+        std::fs::create_dir(&dir1).unwrap();
+        let pre_commits = std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            for (i, st) in states.iter_mut().enumerate() {
+                let d = dir1.clone();
+                let sk = keys[i].clone();
+                handles.push(sc.spawn(move || {
+                    PlasticCustodian::start_with_key_and_fault(i, &d, sk, Fault::Honest)?
+                        .serve_with_state(st, context)
+                }));
+            }
+            let mut owner = PlasticOwner::connect_pinned(&dir1, pks).unwrap();
+            ingest_all(&mut owner, realm, &ep, ids);
+            let heads = owner.realm_state_commits(realm).unwrap();
+            owner.shutdown().unwrap();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+            heads
+        });
+        cleanup_dir(&dir1);
+
+        let pre_snaps: [PlasticRealmSnapshot; 3] =
+            std::array::from_fn(|i| states[i].realm_snapshot(realm).expect("pre-erasure realm state"));
+
+        let s5 = reference_step(&ep.x[&5], &ep.t[&5]);
+        let target_u_fp: Vec<u64> = s5.u.iter().map(|&v| field::from_i64(v)).collect();
+        let target_v_fp: Vec<u64> = s5.v.iter().map(|&v| field::from_i64(v)).collect();
+        assert_eq!(
+            recon_vec(&pre_snaps[0].table[&5].0, &pre_snaps[1].table[&5].0, &pre_snaps[2].table[&5].0),
+            s5.u
+        );
+        assert_eq!(
+            recon_vec(&pre_snaps[0].table[&5].1, &pre_snaps[1].table[&5].1, &pre_snaps[2].table[&5].1),
+            s5.v
+        );
+
+        // Session 2: re-attach transport to operator states, revoke episode 5, verify receipt & query, shut down.
+        let mut tag2 = [0u8; 8];
+        rng.fill(&mut tag2);
+        let hex2: String = tag2.iter().map(|b| format!("{b:02x}")).collect();
+        let dir2 = std::env::temp_dir().join(format!("pmt-s2-{}-{hex2}", std::process::id()));
+        std::fs::create_dir(&dir2).unwrap();
+        std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            for (i, st) in states.iter_mut().enumerate() {
+                let d = dir2.clone();
+                let sk = keys[i].clone();
+                handles.push(sc.spawn(move || {
+                    PlasticCustodian::start_with_key_and_fault(i, &d, sk, Fault::Honest)?
+                        .serve_with_state(st, context)
+                }));
+            }
+            let mut owner = PlasticOwner::connect_pinned(&dir2, pks).unwrap();
+            owner.track_realm(realm, pre_commits).unwrap();
+            let rv = owner.revoke_episode(realm, 5).unwrap();
+            assert_eq!(rv.custodian_ok, [true; 3]);
+            assert_eq!(rv.receipt.verify(&pks, &pre_commits), Ok(()));
+            let scores_after = owner.query(realm, &ep.x[&5], &cands).unwrap().expect("post-revoke query");
+            if ids.len() == 1 {
+                assert!(scores_after.iter().all(|s| s.memory == 0), "single erased episode leaves zero memory");
+            }
+            owner.shutdown().unwrap();
+            for h in handles {
+                h.join().unwrap().unwrap();
+            }
+        });
+        cleanup_dir(&dir2);
+
+        let post_snaps: [PlasticRealmSnapshot; 3] =
+            std::array::from_fn(|i| states[i].realm_snapshot(realm).expect("post-erasure realm state"));
+        for snap in &post_snaps {
+            assert!(!snap.table.contains_key(&5), "erased episode must be absent from post-erasure table");
+        }
+        let remaining: Vec<u64> = ids.iter().copied().filter(|&e| e != 5).collect();
+        let (want_au, want_av) = cleartext_factors(&ep, &remaining);
+        assert_eq!(recon_vec(&post_snaps[0].agg_u, &post_snaps[1].agg_u, &post_snaps[2].agg_u), want_au);
+        assert_eq!(recon_vec(&post_snaps[0].agg_v, &post_snaps[1].agg_v, &post_snaps[2].agg_v), want_av);
+
+        // Extract realized refresh shares rho_i = post_agg_i - (pre_agg_i - pre_tgt_i) and verify zero-sum.
+        let rho_u: [Vec<u64>; 3] = std::array::from_fn(|i| {
+            (0..DK)
+                .map(|k| field::sub(post_snaps[i].agg_u[k], field::sub(pre_snaps[i].agg_u[k], pre_snaps[i].table[&5].0[k])))
+                .collect()
+        });
+        let rho_v: [Vec<u64>; 3] = std::array::from_fn(|i| {
+            (0..DK)
+                .map(|k| field::sub(post_snaps[i].agg_v[k], field::sub(pre_snaps[i].agg_v[k], pre_snaps[i].table[&5].1[k])))
+                .collect()
+        });
+        for k in 0..DK {
+            assert_eq!(field::add(field::add(rho_u[0][k], rho_u[1][k]), rho_u[2][k]), 0);
+            assert_eq!(field::add(field::add(rho_v[0][k], rho_v[1][k]), rho_v[2][k]), 0);
+        }
+
+        // Check every 2-corrupt subset {(1, 2), (0, 2), (0, 1)} against arbitrary counterfactual episodes.
+        let s8 = reference_step(&ep.x[&8], &ep.t[&8]);
+        let counterfactuals: [(Vec<u64>, Vec<u64>); 3] = [
+            (vec![0u64; DK], vec![0u64; DK]),
+            (
+                s5.u.iter().map(|&v| field::from_i64(-v)).collect(),
+                s5.v.iter().map(|&v| field::from_i64(-v)).collect(),
+            ),
+            (
+                s8.u.iter().map(|&v| field::from_i64(v)).collect(),
+                s8.v.iter().map(|&v| field::from_i64(v)).collect(),
+            ),
+        ];
+
+        for (honest, c1, c2) in [(0usize, 1usize, 2usize), (1, 0, 2), (2, 0, 1)] {
+            let sum_2_u: Vec<u64> = (0..DK)
+                .map(|k| field::add(pre_snaps[c1].table[&5].0[k], pre_snaps[c2].table[&5].0[k]))
+                .collect();
+            let sum_2_v: Vec<u64> = (0..DK)
+                .map(|k| field::add(pre_snaps[c1].table[&5].1[k], pre_snaps[c2].table[&5].1[k]))
+                .collect();
+            assert_ne!(sum_2_u, target_u_fp, "2 corrupt shares must not reconstruct u");
+            assert_ne!(sum_2_v, target_v_fp, "2 corrupt shares must not reconstruct v");
+
+            for (cf_u, cf_v) in &counterfactuals {
+                // Shift ONLY the unobserved honest custodian's pre-erasure share by (u' - u, v' - v).
+                let cf_u_h: Vec<u64> = (0..DK)
+                    .map(|k| field::add(pre_snaps[honest].table[&5].0[k], field::sub(cf_u[k], target_u_fp[k])))
+                    .collect();
+                let cf_v_h: Vec<u64> = (0..DK)
+                    .map(|k| field::add(pre_snaps[honest].table[&5].1[k], field::sub(cf_v[k], target_v_fp[k])))
+                    .collect();
+                let cf_agg_u_h: Vec<u64> = (0..DK)
+                    .map(|k| field::add(pre_snaps[honest].agg_u[k], field::sub(cf_u[k], target_u_fp[k])))
+                    .collect();
+                let cf_agg_v_h: Vec<u64> = (0..DK)
+                    .map(|k| field::add(pre_snaps[honest].agg_v[k], field::sub(cf_v[k], target_v_fp[k])))
+                    .collect();
+
+                for k in 0..DK {
+                    // Counterfactual shares validly reconstruct (u', v') with the exact same 2 corrupt pre-erasure shares.
+                    assert_eq!(field::add(cf_u_h[k], sum_2_u[k]), cf_u[k]);
+                    assert_eq!(field::add(cf_v_h[k], sum_2_v[k]), cf_v[k]);
+                    // And produce the exact same post-erasure share on the honest custodian (and all 3 custodians)!
+                    let cf_post_u_h = field::add(field::sub(cf_agg_u_h[k], cf_u_h[k]), rho_u[honest][k]);
+                    let cf_post_v_h = field::add(field::sub(cf_agg_v_h[k], cf_v_h[k]), rho_v[honest][k]);
+                    assert_eq!(cf_post_u_h, post_snaps[honest].agg_u[k]);
+                    assert_eq!(cf_post_v_h, post_snaps[honest].agg_v[k]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn two_corrupt_lazy_or_stale_custodians_still_caught_by_independent_alpha() {
+    let ep = episodes();
+    let cands: Vec<Vec<i64>> = (1..=4).map(|e| ep.t[&e].clone()).collect();
+
+    for (realm, honest_id, faults) in [
+        (80u64, 0usize, [Fault::Honest, Fault::LazyRevocation, Fault::LazyRevocation]),
+        (81u64, 1usize, [Fault::StaleReplay, Fault::Honest, Fault::StaleReplay]),
+    ] {
+        let mut m = mesh_with_faults(faults);
+        let o = &mut m.owner;
+        ingest_all(o, realm, &ep, &[1, 2, 3, 4]);
+        assert!(o.query(realm, &ep.x[&3], &cands).unwrap().is_some());
+        let prev_commits = o.realm_state_commits(realm).unwrap();
+        let custodians = o.custodian_pks();
+
+        let rv = o.revoke_episode(realm, 3).unwrap();
+        assert_eq!(rv.receipt.verify(&custodians, &prev_commits), Err(ErasureReject::ValueRelation), "{faults:?}");
+        // Even with two colluding faulty custodians, the lone honest custodian's independent alpha_h
+        // causes the live-state SPDZ MAC check (pi[*][3]) to reject deterministically.
+        assert_ne!(
+            rv.receipt.pi[0][3].add(rv.receipt.pi[1][3]).add(rv.receipt.pi[2][3]),
+            Ext5::ZERO,
+            "2-corrupt {faults:?} must fail live-state SPDZ MAC check"
+        );
+        assert_eq!(rv.receipt.signatures[honest_id], [0u8; 64], "honest custodian must refuse to sign");
+        assert_eq!(rv.custodian_ok, [false; 3]);
+        assert_eq!(o.realm_state_commits(realm), Some(prev_commits));
+        for snapshot in m.close_with_snapshots() {
+            assert!(snapshot[&realm].table.contains_key(&3), "failed 2-corrupt revocation must roll back");
+        }
+    }
 }

@@ -19,186 +19,264 @@ open Hfhss.ConcreteSecurity
 
 
 def planes5.classical.blocks0 : List Block :=
-  [mkBlock planes5.weights 0 2047 421 [],
-   mkBlock planes5.weights 2 2045 421 [],
-   mkBlock planes5.weights 4 2043 421 [],
-   mkBlock planes5.weights 6 2041 421 [],
-   mkBlock planes5.weights 8 2039 421 [],
-   mkBlock planes5.weights 10 2037 421 []]
+  [mkBlock planes5.weights 0 2559 563 [],
+   mkBlock planes5.weights 2 2557 563 [],
+   mkBlock planes5.weights 4 2555 563 [],
+   mkBlock planes5.weights 6 2553 563 []]
 
 def planes5.classical.blocks1 : List Block :=
-  [mkBlock planes5.weights 12 2035 421 [],
-   mkBlock planes5.weights 14 2033 421 [],
-   mkBlock planes5.weights 16 2031 421 [],
-   mkBlock planes5.weights 18 2029 421 [],
-   mkBlock planes5.weights 20 2027 421 [],
-   mkBlock planes5.weights 22 2025 421 []]
+  [mkBlock planes5.weights 8 2551 563 [],
+   mkBlock planes5.weights 10 2549 563 [],
+   mkBlock planes5.weights 12 2547 563 [],
+   mkBlock planes5.weights 14 2545 563 []]
 
 def planes5.classical.blocks2 : List Block :=
-  [mkBlock planes5.weights 24 2023 421 [],
-   mkBlock planes5.weights 26 2021 421 [],
-   mkBlock planes5.weights 28 2019 421 [],
-   mkBlock planes5.weights 30 2017 421 [42],
-   mkBlock planes5.weights 32 2015 421 [45],
-   mkBlock planes5.weights 34 2013 421 [48]]
+  [mkBlock planes5.weights 16 2543 563 [],
+   mkBlock planes5.weights 18 2541 563 [],
+   mkBlock planes5.weights 20 2539 563 [],
+   mkBlock planes5.weights 22 2537 563 []]
 
 def planes5.classical.blocks3 : List Block :=
-  [mkBlock planes5.weights 36 2011 421 [50],
-   mkBlock planes5.weights 38 2009 421 [53],
-   mkBlock planes5.weights 40 2007 421 [56],
-   mkBlock planes5.weights 42 2005 421 [59],
-   mkBlock planes5.weights 44 2003 421 [61],
-   mkBlock planes5.weights 46 2001 421 [64]]
+  [mkBlock planes5.weights 24 2535 563 [],
+   mkBlock planes5.weights 26 2533 563 [],
+   mkBlock planes5.weights 28 2531 563 [],
+   mkBlock planes5.weights 30 2529 563 []]
 
 def planes5.classical.blocks4 : List Block :=
-  [mkBlock planes5.weights 48 1999 421 [67],
-   mkBlock planes5.weights 50 1997 421 [69],
-   mkBlock planes5.weights 52 1995 421 [72],
-   mkBlock planes5.weights 54 1993 421 [75],
-   mkBlock planes5.weights 56 1991 421 [77],
-   mkBlock planes5.weights 58 1989 421 [80]]
+  [mkBlock planes5.weights 32 2527 563 [],
+   mkBlock planes5.weights 34 2525 563 [],
+   mkBlock planes5.weights 36 2523 563 [],
+   mkBlock planes5.weights 38 2521 563 []]
 
 def planes5.classical.blocks5 : List Block :=
-  [mkBlock planes5.weights 60 1987 421 [82],
-   mkBlock planes5.weights 62 1985 421 [85],
-   mkBlock planes5.weights 64 1983 421 [88],
-   mkBlock planes5.weights 66 1981 421 [90],
-   mkBlock planes5.weights 68 1979 421 [93],
-   mkBlock planes5.weights 70 1977 421 [96]]
+  [mkBlock planes5.weights 40 2519 563 [57],
+   mkBlock planes5.weights 42 2517 563 [60],
+   mkBlock planes5.weights 44 2515 563 [63],
+   mkBlock planes5.weights 46 2513 563 [65, 66]]
 
 def planes5.classical.blocks6 : List Block :=
-  [mkBlock planes5.weights 72 1975 421 [98],
-   mkBlock planes5.weights 74 1973 421 [101],
-   mkBlock planes5.weights 76 1971 421 [104],
-   mkBlock planes5.weights 78 1969 421 [106],
-   mkBlock planes5.weights 80 1967 421 [109],
-   mkBlock planes5.weights 82 1965 421 [112]]
+  [mkBlock planes5.weights 48 2511 563 [68],
+   mkBlock planes5.weights 50 2509 563 [71],
+   mkBlock planes5.weights 52 2507 563 [73, 74],
+   mkBlock planes5.weights 54 2505 563 [76]]
 
 def planes5.classical.blocks7 : List Block :=
-  [mkBlock planes5.weights 84 1963 421 [114],
-   mkBlock planes5.weights 86 1961 421 [117],
-   mkBlock planes5.weights 88 1959 421 [120],
-   mkBlock planes5.weights 90 1957 421 [122],
-   mkBlock planes5.weights 92 1955 421 [125],
-   mkBlock planes5.weights 94 1953 421 [128]]
+  [mkBlock planes5.weights 56 2503 563 [79],
+   mkBlock planes5.weights 58 2501 563 [81],
+   mkBlock planes5.weights 60 2499 563 [84],
+   mkBlock planes5.weights 62 2497 563 [87]]
 
 def planes5.classical.blocks8 : List Block :=
-  [mkBlock planes5.weights 96 1951 421 [131],
-   mkBlock planes5.weights 98 1949 421 [133],
-   mkBlock planes5.weights 100 1947 421 [135],
-   mkBlock planes5.weights 102 1945 421 [138],
-   mkBlock planes5.weights 104 1943 421 [141],
-   mkBlock planes5.weights 106 1941 421 [141]]
+  [mkBlock planes5.weights 64 2495 563 [89],
+   mkBlock planes5.weights 66 2493 563 [92],
+   mkBlock planes5.weights 68 2491 563 [95],
+   mkBlock planes5.weights 70 2489 563 [97]]
 
 def planes5.classical.blocks9 : List Block :=
-  [mkBlock planes5.weights 108 1939 421 [141],
-   mkBlock planes5.weights 110 1937 421 [141],
-   mkBlock planes5.weights 112 1935 421 [141],
-   mkBlock planes5.weights 114 1933 421 [141],
-   mkBlock planes5.weights 116 1931 421 [141],
-   mkBlock planes5.weights 118 1929 421 [141]]
+  [mkBlock planes5.weights 72 2487 563 [99],
+   mkBlock planes5.weights 74 2485 563 [102],
+   mkBlock planes5.weights 76 2483 563 [105],
+   mkBlock planes5.weights 78 2481 563 [107]]
 
 def planes5.classical.blocks10 : List Block :=
-  [mkBlock planes5.weights 120 1927 421 [141],
-   mkBlock planes5.weights 122 1925 421 [141],
-   mkBlock planes5.weights 124 1923 421 [141],
-   mkBlock planes5.weights 126 1921 421 [141],
-   mkBlock planes5.weights 128 1913 421 [141],
-   mkBlock planes5.weights 136 1905 421 [141]]
+  [mkBlock planes5.weights 80 2479 563 [110],
+   mkBlock planes5.weights 82 2477 563 [113],
+   mkBlock planes5.weights 84 2475 563 [115],
+   mkBlock planes5.weights 86 2473 563 [118]]
 
 def planes5.classical.blocks11 : List Block :=
-  [mkBlock planes5.weights 144 1897 421 [141],
-   mkBlock planes5.weights 152 1889 421 [141],
-   mkBlock planes5.weights 160 1881 421 [141],
-   mkBlock planes5.weights 168 1873 421 [141],
-   mkBlock planes5.weights 176 1865 421 [141],
-   mkBlock planes5.weights 184 1860 421 [141]]
+  [mkBlock planes5.weights 88 2471 563 [121],
+   mkBlock planes5.weights 90 2469 563 [123],
+   mkBlock planes5.weights 92 2467 563 [126],
+   mkBlock planes5.weights 94 2465 563 [129]]
 
-def planes5.classical.blocks12.b : Block :=
-  mkBlock planes5.weights 189 0 50 [36, 70, 141]
+def planes5.classical.blocks12 : List Block :=
+  [mkBlock planes5.weights 96 2463 563 [131],
+   mkBlock planes5.weights 98 2461 563 [134],
+   mkBlock planes5.weights 100 2459 563 [137],
+   mkBlock planes5.weights 102 2457 563 [139]]
 
-def planes5.classical.blocks12 : List Block := [planes5.classical.blocks12.b]
+def planes5.classical.blocks13 : List Block :=
+  [mkBlock planes5.weights 104 2455 563 [142],
+   mkBlock planes5.weights 106 2453 563 [144],
+   mkBlock planes5.weights 108 2451 563 [148],
+   mkBlock planes5.weights 110 2449 563 [150]]
+
+def planes5.classical.blocks14 : List Block :=
+  [mkBlock planes5.weights 112 2447 563 [152],
+   mkBlock planes5.weights 114 2445 563 [155],
+   mkBlock planes5.weights 116 2443 563 [158],
+   mkBlock planes5.weights 118 2441 563 [160]]
+
+def planes5.classical.blocks15 : List Block :=
+  [mkBlock planes5.weights 120 2439 563 [163],
+   mkBlock planes5.weights 122 2437 563 [166],
+   mkBlock planes5.weights 124 2435 563 [168],
+   mkBlock planes5.weights 126 2433 563 [171]]
+
+def planes5.classical.blocks16 : List Block :=
+  [mkBlock planes5.weights 128 2425 563 [173],
+   mkBlock planes5.weights 136 2417 563 [183],
+   mkBlock planes5.weights 144 2409 563 [189],
+   mkBlock planes5.weights 152 2401 563 [189]]
+
+def planes5.classical.blocks17 : List Block :=
+  [mkBlock planes5.weights 160 2393 563 [189],
+   mkBlock planes5.weights 168 2385 563 [189],
+   mkBlock planes5.weights 176 2377 563 [189],
+   mkBlock planes5.weights 184 2369 563 [189]]
+
+def planes5.classical.blocks18 : List Block :=
+  [mkBlock planes5.weights 192 2361 563 [189],
+   mkBlock planes5.weights 200 2353 563 [189],
+   mkBlock planes5.weights 208 2345 563 [189],
+   mkBlock planes5.weights 216 2337 563 [189]]
+
+def planes5.classical.blocks19 : List Block :=
+  [mkBlock planes5.weights 224 2329 563 [189],
+   mkBlock planes5.weights 232 2321 563 [189],
+   mkBlock planes5.weights 240 2313 563 [189],
+   mkBlock planes5.weights 248 2309 563 [189]]
+
+def planes5.classical.blocks20.b : Block :=
+  mkBlock planes5.weights 252 0 50 [36, 46, 94, 189]
+
+def planes5.classical.blocks20 : List Block := [planes5.classical.blocks20.b]
 
 def planes5.classical.blocks : List Block :=
-  planes5.classical.blocks0 ++ (planes5.classical.blocks1 ++ (planes5.classical.blocks2 ++ (planes5.classical.blocks3 ++ (planes5.classical.blocks4 ++ (planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12))))))))))))
+  planes5.classical.blocks0 ++ (planes5.classical.blocks1 ++ (planes5.classical.blocks2 ++ (planes5.classical.blocks3 ++ (planes5.classical.blocks4 ++ (planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20))))))))))))))))))))
 
 theorem planes5.classical.hyb0 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb1 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb2 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb3 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb4 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb5 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb6 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks6 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks6 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb7 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks7 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks7 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb8 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks8 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks8 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb9 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks9 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks9 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb10 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks10 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks10 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb11 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks11 = true := by decide +kernel
-
-theorem planes5.classical.hyb12.s0 :
-    blockSliceOK planes5.params spikeClassical 0 692 5 planes5.weights planes5.classical.blocks12.b 50 212 = true := by decide +kernel
-
-theorem planes5.classical.hyb12.s1 :
-    blockSliceOK planes5.params spikeClassical 0 692 5 planes5.weights planes5.classical.blocks12.b 262 212 = true := by decide +kernel
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks11 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
 
 theorem planes5.classical.hyb12 :
-    hybridChunkOK planes5.params spikeClassical 0 692 5 planes5.weights 474 1860 421 planes5.classical.blocks12 = true :=
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks12 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
+
+theorem planes5.classical.hyb13 :
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks13 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
+
+theorem planes5.classical.hyb14 :
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks14 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
+
+theorem planes5.classical.hyb15 :
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks15 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
+
+theorem planes5.classical.hyb16 :
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks16 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
+
+theorem planes5.classical.hyb17 :
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks17 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
+
+theorem planes5.classical.hyb18 :
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks18 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
+
+theorem planes5.classical.hyb19 :
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks19 = true :=
+  hybridChunkOK_of_from (s := 563) (by decide +kernel)
+
+theorem planes5.classical.hyb20.s0 :
+    blockSliceOK planes5.params spikeClassical 0 186 1 planes5.weights planes5.classical.blocks20.b 50 293 = true := by decide +kernel
+
+theorem planes5.classical.hyb20.s1 :
+    blockSliceOK planes5.params spikeClassical 0 186 1 planes5.weights planes5.classical.blocks20.b 343 294 = true := by decide +kernel
+
+theorem planes5.classical.hyb20 :
+    hybridChunkOK planes5.params spikeClassical 0 186 1 planes5.weights 637 2309 563 planes5.classical.blocks20 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
-    (blockSliceOK_join (s' := 262) (k₂ := 212) (k := 424)
-      planes5.classical.hyb12.s0 planes5.classical.hyb12.s1 rfl rfl))
+    (blockSliceOK_join (s' := 343) (k₂ := 294) (k := 587)
+      planes5.classical.hyb20.s0 planes5.classical.hyb20.s1 rfl rfl))
 
 theorem planes5.classical.hybPre :
-    hybridPreOK planes5.params spikeClassical 692 5 planes5.weights 474 1860 421 planes5.classical.blocks = true := by decide +kernel
+    hybridPreOK planes5.params spikeClassical 186 1 planes5.weights 637 2309 563 planes5.classical.blocks = true := by decide +kernel
 
-/-- `planes5`, classical: primal `β ≥ 485` (141.6 bits), dual `≥ 141.0`, hybrid `≥ 138.4` bits. -/
+/-- `planes5`, classical: primal `β ≥ 652` (190.4 bits), dual `≥ 189.8`, hybrid `≥ 186.0` bits. -/
 theorem planes5.classical :
-    RowBound planes5.params spikeClassical planes5.weights 485 (141, 1) (692, 5) :=
-  rowBound_of_parts (βd := 483) (βh := 474) (nr0 := 1860) (β0 := 421)
-    (blocks := planes5.classical.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact planes5.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := planes5.classical.blocks0) (b := planes5.classical.blocks1 ++ (planes5.classical.blocks2 ++ (planes5.classical.blocks3 ++ (planes5.classical.blocks4 ++ (planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12))))))))))))
-      planes5.classical.hyb0 (hybridChunkOK_append (a := planes5.classical.blocks1) (b := planes5.classical.blocks2 ++ (planes5.classical.blocks3 ++ (planes5.classical.blocks4 ++ (planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12)))))))))))
-      planes5.classical.hyb1 (hybridChunkOK_append (a := planes5.classical.blocks2) (b := planes5.classical.blocks3 ++ (planes5.classical.blocks4 ++ (planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12))))))))))
-      planes5.classical.hyb2 (hybridChunkOK_append (a := planes5.classical.blocks3) (b := planes5.classical.blocks4 ++ (planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12)))))))))
-      planes5.classical.hyb3 (hybridChunkOK_append (a := planes5.classical.blocks4) (b := planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12))))))))
-      planes5.classical.hyb4 (hybridChunkOK_append (a := planes5.classical.blocks5) (b := planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12)))))))
-      planes5.classical.hyb5 (hybridChunkOK_append (a := planes5.classical.blocks6) (b := planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12))))))
-      planes5.classical.hyb6 (hybridChunkOK_append (a := planes5.classical.blocks7) (b := planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12)))))
-      planes5.classical.hyb7 (hybridChunkOK_append (a := planes5.classical.blocks8) (b := planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12))))
-      planes5.classical.hyb8 (hybridChunkOK_append (a := planes5.classical.blocks9) (b := planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12)))
-      planes5.classical.hyb9 (hybridChunkOK_append (a := planes5.classical.blocks10) (b := planes5.classical.blocks11 ++ (planes5.classical.blocks12))
-      planes5.classical.hyb10 (hybridChunkOK_append (a := planes5.classical.blocks11) (b := planes5.classical.blocks12)
-      planes5.classical.hyb11 planes5.classical.hyb12)))))))))))))
+    RowBound planes5.params spikeClassical planes5.weights 652 (949, 5) (186, 1) :=
+  @rowBound_of_fast_parts planes5.params spikeClassical planes5.weights 652 (949, 5) (186, 1) 650 637 2309 563 planes5.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) planes5.classical.hybPre
+    ((hybridChunkOK_append (a := planes5.classical.blocks0) (b := planes5.classical.blocks1 ++ (planes5.classical.blocks2 ++ (planes5.classical.blocks3 ++ (planes5.classical.blocks4 ++ (planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20))))))))))))))))))))
+      planes5.classical.hyb0 (hybridChunkOK_append (a := planes5.classical.blocks1) (b := planes5.classical.blocks2 ++ (planes5.classical.blocks3 ++ (planes5.classical.blocks4 ++ (planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20)))))))))))))))))))
+      planes5.classical.hyb1 (hybridChunkOK_append (a := planes5.classical.blocks2) (b := planes5.classical.blocks3 ++ (planes5.classical.blocks4 ++ (planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20))))))))))))))))))
+      planes5.classical.hyb2 (hybridChunkOK_append (a := planes5.classical.blocks3) (b := planes5.classical.blocks4 ++ (planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20)))))))))))))))))
+      planes5.classical.hyb3 (hybridChunkOK_append (a := planes5.classical.blocks4) (b := planes5.classical.blocks5 ++ (planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20))))))))))))))))
+      planes5.classical.hyb4 (hybridChunkOK_append (a := planes5.classical.blocks5) (b := planes5.classical.blocks6 ++ (planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20)))))))))))))))
+      planes5.classical.hyb5 (hybridChunkOK_append (a := planes5.classical.blocks6) (b := planes5.classical.blocks7 ++ (planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20))))))))))))))
+      planes5.classical.hyb6 (hybridChunkOK_append (a := planes5.classical.blocks7) (b := planes5.classical.blocks8 ++ (planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20)))))))))))))
+      planes5.classical.hyb7 (hybridChunkOK_append (a := planes5.classical.blocks8) (b := planes5.classical.blocks9 ++ (planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20))))))))))))
+      planes5.classical.hyb8 (hybridChunkOK_append (a := planes5.classical.blocks9) (b := planes5.classical.blocks10 ++ (planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20)))))))))))
+      planes5.classical.hyb9 (hybridChunkOK_append (a := planes5.classical.blocks10) (b := planes5.classical.blocks11 ++ (planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20))))))))))
+      planes5.classical.hyb10 (hybridChunkOK_append (a := planes5.classical.blocks11) (b := planes5.classical.blocks12 ++ (planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20)))))))))
+      planes5.classical.hyb11 (hybridChunkOK_append (a := planes5.classical.blocks12) (b := planes5.classical.blocks13 ++ (planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20))))))))
+      planes5.classical.hyb12 (hybridChunkOK_append (a := planes5.classical.blocks13) (b := planes5.classical.blocks14 ++ (planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20)))))))
+      planes5.classical.hyb13 (hybridChunkOK_append (a := planes5.classical.blocks14) (b := planes5.classical.blocks15 ++ (planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20))))))
+      planes5.classical.hyb14 (hybridChunkOK_append (a := planes5.classical.blocks15) (b := planes5.classical.blocks16 ++ (planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20)))))
+      planes5.classical.hyb15 (hybridChunkOK_append (a := planes5.classical.blocks16) (b := planes5.classical.blocks17 ++ (planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20))))
+      planes5.classical.hyb16 (hybridChunkOK_append (a := planes5.classical.blocks17) (b := planes5.classical.blocks18 ++ (planes5.classical.blocks19 ++ (planes5.classical.blocks20)))
+      planes5.classical.hyb17 (hybridChunkOK_append (a := planes5.classical.blocks18) (b := planes5.classical.blocks19 ++ (planes5.classical.blocks20))
+      planes5.classical.hyb18 (hybridChunkOK_append (a := planes5.classical.blocks19) (b := planes5.classical.blocks20)
+      planes5.classical.hyb19 planes5.classical.hyb20)))))))))))))))))))))
 
-/-- The dual check does not pass at `141.1` bits. -/
+/-- The dual check does not pass at `189.9` bits. -/
 theorem planes5.classical.dual_check_fails_above :
-    allFrom (dualOK planes5.params spikeClassical 2048 1411 10) 50 (484 - 50) = false := by decide +kernel
+    allFrom (dualOK planes5.params spikeClassical 2560 1899 10) 50 (651 - 50) = false :=
+  (dualScanFast_eq planes5.params spikeClassical 2560 1899 10 50 (651 - 50)).symm ▸
+    (by decide +kernel : dualScanFast planes5.params spikeClassical 2560 1899 10 50 (651 - 50) = false)
 
-/-- The primal block size `485` is attained with `m = 1888` samples. -/
-theorem planes5.primalAttained : PrimalAttainedAt planes5.params spikeClassical 1888 485 :=
-  primalAttainedAt_of_witness (by decide) 1888 485 (by decide) (by decide +kernel)
+/-- The primal block size `652` is attained with `m = 2304` samples. -/
+theorem planes5.primalAttained : PrimalAttainedAt planes5.params spikeClassical 2304 652 :=
+  @primalAttainedAt_of_witness planes5.params spikeClassical (by decide +kernel) 2304 652 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

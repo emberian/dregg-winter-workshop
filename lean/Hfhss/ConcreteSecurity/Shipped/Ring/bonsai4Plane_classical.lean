@@ -167,88 +167,116 @@ def bonsai4Plane.classical.blocks : List Block :=
   bonsai4Plane.classical.blocks0 ++ (bonsai4Plane.classical.blocks1 ++ (bonsai4Plane.classical.blocks2 ++ (bonsai4Plane.classical.blocks3 ++ (bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8 ++ (bonsai4Plane.classical.blocks9 ++ (bonsai4Plane.classical.blocks10 ++ (bonsai4Plane.classical.blocks11 ++ (bonsai4Plane.classical.blocks12 ++ (bonsai4Plane.classical.blocks13 ++ (bonsai4Plane.classical.blocks14 ++ (bonsai4Plane.classical.blocks15 ++ (bonsai4Plane.classical.blocks16 ++ (bonsai4Plane.classical.blocks17 ++ (bonsai4Plane.classical.blocks18 ++ (bonsai4Plane.classical.blocks19 ++ (bonsai4Plane.classical.blocks20 ++ (bonsai4Plane.classical.blocks21 ++ (bonsai4Plane.classical.blocks22 ++ (bonsai4Plane.classical.blocks23 ++ (bonsai4Plane.classical.blocks24 ++ (bonsai4Plane.classical.blocks25 ++ (bonsai4Plane.classical.blocks26 ++ (bonsai4Plane.classical.blocks27 ++ (bonsai4Plane.classical.blocks28))))))))))))))))))))))))))))
 
 theorem bonsai4Plane.classical.hyb0 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb1 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb2 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb3 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb4 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb5 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb6 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks6 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks6 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb7 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks7 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks7 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb8 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks8 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks8 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb9 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks9 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks9 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb10 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks10 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks10 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb11 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks11 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks11 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb12 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks12 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks12 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb13 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks13 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks13 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb14 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks14 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks14 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb15 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks15 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks15 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb16 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks16 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks16 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb17 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks17 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks17 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb18 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks18 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks18 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb19 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks19 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks19 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb20 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks20 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks20 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb21 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks21 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks21 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb22 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks22 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks22 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb23 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks23 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks23 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb24 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks24 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks24 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb25 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks25 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks25 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb26 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks26 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks26 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb27 :
-    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks27 = true := by decide +kernel
+    hybridChunkOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights 727 2018 623 bonsai4Plane.classical.blocks27 = true :=
+  hybridChunkOK_of_from (s := 623) (by decide +kernel)
 
 theorem bonsai4Plane.classical.hyb28.s0 :
     blockSliceOK bonsai4Plane.params validationClassical (log2Hi 2304) 1061 5 bonsai4Plane.weights bonsai4Plane.classical.blocks28.b 50 225 = true := by decide +kernel
@@ -272,10 +300,10 @@ theorem bonsai4Plane.classical.hybPre :
 /-- `bonsai4Plane`, classical: primal `β ≥ 749` (218.7 bits), dual `≥ 218.1`, hybrid `≥ 212.2` bits. -/
 theorem bonsai4Plane.classical :
     RowBoundAut bonsai4Plane.params validationClassical 2304 bonsai4Plane.weights 749 (2181, 10) (1061, 5) :=
-  rowBoundAut_of_parts (βd := 747) (βh := 727) (nr0 := 2018) (β0 := 623)
-    (blocks := bonsai4Plane.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact bonsai4Plane.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := bonsai4Plane.classical.blocks0) (b := bonsai4Plane.classical.blocks1 ++ (bonsai4Plane.classical.blocks2 ++ (bonsai4Plane.classical.blocks3 ++ (bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8 ++ (bonsai4Plane.classical.blocks9 ++ (bonsai4Plane.classical.blocks10 ++ (bonsai4Plane.classical.blocks11 ++ (bonsai4Plane.classical.blocks12 ++ (bonsai4Plane.classical.blocks13 ++ (bonsai4Plane.classical.blocks14 ++ (bonsai4Plane.classical.blocks15 ++ (bonsai4Plane.classical.blocks16 ++ (bonsai4Plane.classical.blocks17 ++ (bonsai4Plane.classical.blocks18 ++ (bonsai4Plane.classical.blocks19 ++ (bonsai4Plane.classical.blocks20 ++ (bonsai4Plane.classical.blocks21 ++ (bonsai4Plane.classical.blocks22 ++ (bonsai4Plane.classical.blocks23 ++ (bonsai4Plane.classical.blocks24 ++ (bonsai4Plane.classical.blocks25 ++ (bonsai4Plane.classical.blocks26 ++ (bonsai4Plane.classical.blocks27 ++ (bonsai4Plane.classical.blocks28))))))))))))))))))))))))))))
+  @rowBoundAut_of_fast_parts bonsai4Plane.params validationClassical 2304 bonsai4Plane.weights 749 (2181, 10) (1061, 5) 747 727 2018 623 bonsai4Plane.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) bonsai4Plane.classical.hybPre
+    ((hybridChunkOK_append (a := bonsai4Plane.classical.blocks0) (b := bonsai4Plane.classical.blocks1 ++ (bonsai4Plane.classical.blocks2 ++ (bonsai4Plane.classical.blocks3 ++ (bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8 ++ (bonsai4Plane.classical.blocks9 ++ (bonsai4Plane.classical.blocks10 ++ (bonsai4Plane.classical.blocks11 ++ (bonsai4Plane.classical.blocks12 ++ (bonsai4Plane.classical.blocks13 ++ (bonsai4Plane.classical.blocks14 ++ (bonsai4Plane.classical.blocks15 ++ (bonsai4Plane.classical.blocks16 ++ (bonsai4Plane.classical.blocks17 ++ (bonsai4Plane.classical.blocks18 ++ (bonsai4Plane.classical.blocks19 ++ (bonsai4Plane.classical.blocks20 ++ (bonsai4Plane.classical.blocks21 ++ (bonsai4Plane.classical.blocks22 ++ (bonsai4Plane.classical.blocks23 ++ (bonsai4Plane.classical.blocks24 ++ (bonsai4Plane.classical.blocks25 ++ (bonsai4Plane.classical.blocks26 ++ (bonsai4Plane.classical.blocks27 ++ (bonsai4Plane.classical.blocks28))))))))))))))))))))))))))))
       bonsai4Plane.classical.hyb0 (hybridChunkOK_append (a := bonsai4Plane.classical.blocks1) (b := bonsai4Plane.classical.blocks2 ++ (bonsai4Plane.classical.blocks3 ++ (bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8 ++ (bonsai4Plane.classical.blocks9 ++ (bonsai4Plane.classical.blocks10 ++ (bonsai4Plane.classical.blocks11 ++ (bonsai4Plane.classical.blocks12 ++ (bonsai4Plane.classical.blocks13 ++ (bonsai4Plane.classical.blocks14 ++ (bonsai4Plane.classical.blocks15 ++ (bonsai4Plane.classical.blocks16 ++ (bonsai4Plane.classical.blocks17 ++ (bonsai4Plane.classical.blocks18 ++ (bonsai4Plane.classical.blocks19 ++ (bonsai4Plane.classical.blocks20 ++ (bonsai4Plane.classical.blocks21 ++ (bonsai4Plane.classical.blocks22 ++ (bonsai4Plane.classical.blocks23 ++ (bonsai4Plane.classical.blocks24 ++ (bonsai4Plane.classical.blocks25 ++ (bonsai4Plane.classical.blocks26 ++ (bonsai4Plane.classical.blocks27 ++ (bonsai4Plane.classical.blocks28)))))))))))))))))))))))))))
       bonsai4Plane.classical.hyb1 (hybridChunkOK_append (a := bonsai4Plane.classical.blocks2) (b := bonsai4Plane.classical.blocks3 ++ (bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8 ++ (bonsai4Plane.classical.blocks9 ++ (bonsai4Plane.classical.blocks10 ++ (bonsai4Plane.classical.blocks11 ++ (bonsai4Plane.classical.blocks12 ++ (bonsai4Plane.classical.blocks13 ++ (bonsai4Plane.classical.blocks14 ++ (bonsai4Plane.classical.blocks15 ++ (bonsai4Plane.classical.blocks16 ++ (bonsai4Plane.classical.blocks17 ++ (bonsai4Plane.classical.blocks18 ++ (bonsai4Plane.classical.blocks19 ++ (bonsai4Plane.classical.blocks20 ++ (bonsai4Plane.classical.blocks21 ++ (bonsai4Plane.classical.blocks22 ++ (bonsai4Plane.classical.blocks23 ++ (bonsai4Plane.classical.blocks24 ++ (bonsai4Plane.classical.blocks25 ++ (bonsai4Plane.classical.blocks26 ++ (bonsai4Plane.classical.blocks27 ++ (bonsai4Plane.classical.blocks28))))))))))))))))))))))))))
       bonsai4Plane.classical.hyb2 (hybridChunkOK_append (a := bonsai4Plane.classical.blocks3) (b := bonsai4Plane.classical.blocks4 ++ (bonsai4Plane.classical.blocks5 ++ (bonsai4Plane.classical.blocks6 ++ (bonsai4Plane.classical.blocks7 ++ (bonsai4Plane.classical.blocks8 ++ (bonsai4Plane.classical.blocks9 ++ (bonsai4Plane.classical.blocks10 ++ (bonsai4Plane.classical.blocks11 ++ (bonsai4Plane.classical.blocks12 ++ (bonsai4Plane.classical.blocks13 ++ (bonsai4Plane.classical.blocks14 ++ (bonsai4Plane.classical.blocks15 ++ (bonsai4Plane.classical.blocks16 ++ (bonsai4Plane.classical.blocks17 ++ (bonsai4Plane.classical.blocks18 ++ (bonsai4Plane.classical.blocks19 ++ (bonsai4Plane.classical.blocks20 ++ (bonsai4Plane.classical.blocks21 ++ (bonsai4Plane.classical.blocks22 ++ (bonsai4Plane.classical.blocks23 ++ (bonsai4Plane.classical.blocks24 ++ (bonsai4Plane.classical.blocks25 ++ (bonsai4Plane.classical.blocks26 ++ (bonsai4Plane.classical.blocks27 ++ (bonsai4Plane.classical.blocks28)))))))))))))))))))))))))
@@ -307,6 +335,6 @@ theorem bonsai4Plane.classical :
 
 /-- The primal block size `749` is attained with `m = 2080` samples. -/
 theorem bonsai4Plane.primalAttained : PrimalAttainedAt bonsai4Plane.params validationClassical 2080 749 :=
-  primalAttainedAt_of_witness (by decide) 2080 749 (by decide) (by decide +kernel)
+  @primalAttainedAt_of_witness bonsai4Plane.params validationClassical (by decide +kernel) 2080 749 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

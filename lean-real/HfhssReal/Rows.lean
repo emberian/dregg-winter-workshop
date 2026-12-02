@@ -5,20 +5,24 @@ import Hfhss.ConcreteSecurity.Shipped.Planes6
 import Hfhss.ConcreteSecurity.Shipped.Planes7
 import Hfhss.ConcreteSecurity.Shipped.Planes8
 import Hfhss.ConcreteSecurity.Shipped.Planes9
+import Hfhss.ConcreteSecurity.Shipped.Everyday80
 import Hfhss.ConcreteSecurity.Shipped.Ring
+import Hfhss.ConcreteSecurity.Shipped.Tier1
+import Hfhss.ConcreteSecurity.Shipped.SingleServer
+import Hfhss.ConcreteSecurity.Shipped.C127Lora
+import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt
+import Hfhss.ConcreteSecurity.Shipped.PrimalHybridRows
 import Hfhss.ConcreteSecurity.Shipped.Teeth
 import Hfhss.ConcreteSecurity.CheckerTeeth
-import Hfhss.ConcreteSecurity.Shipped.Tier1
-import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt
 import HfhssReal.RealLog
 
 /-!
 # Shipped rows over the real numbers (`HfhssReal/Rows.lean`)
 
-Every shipped-row theorem of `Hfhss.ConcreteSecurity.Shipped` is a statement for all `RealLog`
-structures. Here each is applied to `realLog`, so the bounds are about `Real.logb 2`, `Real.rpow`,
-`Real.pi` and `Real.exp 1` and rest on no model assumption. `logDelta_real` and the other `_real`
-lemmas show, by `rfl`, what the cost-model definitions are at `realLog`.
+Every shipped-row and primal-hybrid theorem of `Hfhss.ConcreteSecurity.Shipped` is a statement for all
+`RealLog` structures. Here each is applied to `realLog`, so the bounds are about `Real.logb 2`,
+`Real.rpow`, `Real.pi` and `Real.exp 1` and rest on no model assumption. `logDelta_real` and the other
+`_real` lemmas show, by `rfl`, what the cost-model definitions are at `realLog`.
 -/
 
 namespace HfhssReal
@@ -62,11 +66,19 @@ def RowBoundAutReal (P : LweParams) (C : CostModel) (aut : ℕ) (w : List ℕ) (
   (∀ (g d β N : ℕ) (mass : ℝ), 0 < d → 50 ≤ β → GuessList w g N mass →
     (Th.1 : ℝ) / Th.2 ≤ Lattice.hybridCostAut realLog P C aut g d β N mass)
 
+/-- `PrimalHybridBound` at the real numbers. -/
+def PrimalHybridBoundReal (P : LweParams) (C : CostModel) (w : List ℕ) (T : ℕ × ℕ) : Prop :=
+  ∀ (g m β N : ℕ) (mass : ℝ), 50 ≤ β → Lattice.primalSucceeds realLog (P.drop g) C m β → GuessList w g N mass →
+    (T.1 : ℝ) / T.2 ≤ Lattice.primalHybridCost C realLog β N mass
+
 theorem RowBound.real {P C w X Td Th} (h : RowBound P C w X Td Th) : RowBoundReal P C w X Td Th :=
   h realLog
 
 theorem RowBoundAut.real {P C aut w X Td Th} (h : RowBoundAut P C aut w X Td Th) :
     RowBoundAutReal P C aut w X Td Th :=
+  h realLog
+
+theorem PrimalHybridBound.real {P C w T} (h : PrimalHybridBound P C w T) : PrimalHybridBoundReal P C w T :=
   h realLog
 
 /-- An explicit primal attack point over the real numbers. -/
@@ -83,21 +95,27 @@ theorem PrimalAttainedAt.real {P C m X} (h : PrimalAttainedAt P C m X) :
 /-- The hybrid clause is not vacuous over `ℝ`: the empty guess is a candidate list. -/
 theorem guessList_empty_real (w : List ℕ) : GuessList (K := ℝ) w 0 1 1 := guessList_empty w
 
-/-! ## Every shipped row -/
+/-! ## Every shipped row and primal-hybrid certificate -/
+
+theorem ev80Planes4.classical.real : RowBoundReal ev80Planes4.params spikeClassical ev80Planes4.weights 318 (461, 5) (451, 5) := RowBound.real ev80Planes4.classical
+
+theorem ev80Planes4.quantum.real : RowBoundReal ev80Planes4.params spikeQuantum ev80Planes4.weights 318 (837, 10) (161, 2) := RowBound.real ev80Planes4.quantum
+
+theorem ev80Planes5.classical.real : RowBoundReal ev80Planes5.params spikeClassical ev80Planes5.weights 307 (893, 10) (438, 5) := RowBound.real ev80Planes5.classical
+
+theorem ev80Planes5.quantum.real : RowBoundReal ev80Planes5.params spikeQuantum ev80Planes5.weights 307 (81, 1) (392, 5) := RowBound.real ev80Planes5.quantum
+
+theorem ev80Planes6.classical.real : RowBoundReal ev80Planes6.params spikeClassical ev80Planes6.weights 316 (919, 10) (181, 2) := RowBound.real ev80Planes6.classical
+
+theorem ev80Planes6.quantum.real : RowBoundReal ev80Planes6.params spikeQuantum ev80Planes6.weights 316 (417, 5) (81, 1) := RowBound.real ev80Planes6.quantum
 
 theorem pt6n2560Joint.classical.real : RowBoundReal pt6n2560Joint.params spikeClassical pt6n2560Joint.weights 527 (1533, 10) (756, 5) := RowBound.real pt6n2560Joint.classical
 
 theorem pt6n2560Joint.quantum.real : RowBoundReal pt6n2560Joint.params spikeQuantum pt6n2560Joint.weights 527 (1391, 10) (1357, 10) := RowBound.real pt6n2560Joint.quantum
 
-theorem q5n2048Joint.classical.real : RowBoundReal q5n2048Joint.params spikeClassical q5n2048Joint.weights 495 (1439, 10) (708, 5) := RowBound.real q5n2048Joint.classical
+theorem q5n2560Joint.classical.real : RowBoundReal q5n2560Joint.params spikeClassical q5n2560Joint.weights 664 (1933, 10) (190, 1) := RowBound.real q5n2560Joint.classical
 
-theorem q5n2048Joint.quantum.real : RowBoundReal q5n2048Joint.params spikeQuantum q5n2048Joint.weights 495 (653, 5) (1269, 10) := RowBound.real q5n2048Joint.quantum
-
-theorem pt6n2560Joint.primalAttained.real : Lattice.primalSucceeds realLog pt6n2560Joint.params spikeClassical 2336 527 :=
-  PrimalAttainedAt.real pt6n2560Joint.primalAttained
-
-theorem q5n2048Joint.primalAttained.real : Lattice.primalSucceeds realLog q5n2048Joint.params spikeClassical 1872 495 :=
-  PrimalAttainedAt.real q5n2048Joint.primalAttained
+theorem q5n2560Joint.quantum.real : RowBoundReal q5n2560Joint.params spikeQuantum q5n2560Joint.weights 664 (877, 5) (1701, 10) := RowBound.real q5n2560Joint.quantum
 
 theorem planes1.classical.real : RowBoundReal planes1.params spikeClassical planes1.weights 658 (192, 1) (192, 1) := RowBound.real planes1.classical
 
@@ -111,44 +129,57 @@ theorem planes3.classical.real : RowBoundReal planes3.params spikeClassical plan
 
 theorem planes3.quantum.real : RowBoundReal planes3.params spikeQuantum planes3.weights 725 (192, 1) (192, 1) := RowBound.real planes3.quantum
 
-theorem planes4.classical.real : RowBoundReal planes4.params spikeClassical planes4.weights 640 (186, 1) (908, 5) := RowBound.real planes4.classical
+theorem planes4.classical.real : RowBoundReal planes4.params spikeClassical planes4.weights 851 (1238, 5) (2417, 10) := RowBound.real planes4.classical
 
-theorem planes4.quantum.real : RowBoundReal planes4.params spikeQuantum planes4.weights 640 (844, 5) (1603, 10) := RowBound.real planes4.quantum
+theorem planes4.quantum.real : RowBoundReal planes4.params spikeQuantum planes4.weights 851 (2247, 10) (2127, 10) := RowBound.real planes4.quantum
 
-theorem planes5.classical.real : RowBoundReal planes5.params spikeClassical planes5.weights 485 (141, 1) (692, 5) := RowBound.real planes5.classical
+theorem planes5.classical.real : RowBoundReal planes5.params spikeClassical planes5.weights 652 (949, 5) (186, 1) := RowBound.real planes5.classical
 
-theorem planes5.quantum.real : RowBoundReal planes5.params spikeQuantum planes5.weights 485 (1279, 10) (1233, 10) := RowBound.real planes5.quantum
-
-theorem planes5.primalAttained.real : Lattice.primalSucceeds realLog planes5.params spikeClassical 1888 485 :=
-  PrimalAttainedAt.real planes5.primalAttained
+theorem planes5.quantum.real : RowBoundReal planes5.params spikeQuantum planes5.weights 652 (861, 5) (824, 5) := RowBound.real planes5.quantum
 
 theorem planes6.classical.real : RowBoundReal planes6.params spikeClassical planes6.weights 518 (753, 5) (1483, 10) := RowBound.real planes6.classical
 
 theorem planes6.quantum.real : RowBoundReal planes6.params spikeQuantum planes6.weights 518 (1367, 10) (661, 5) := RowBound.real planes6.quantum
 
-theorem planes6.primalAttained.real : Lattice.primalSucceeds realLog planes6.params spikeClassical 2352 518 :=
-  PrimalAttainedAt.real planes6.primalAttained
-
 theorem planes7.classical.real : RowBoundReal planes7.params spikeClassical planes7.weights 543 (1579, 10) (1559, 10) := RowBound.real planes7.classical
 
 theorem planes7.quantum.real : RowBoundReal planes7.params spikeQuantum planes7.weights 543 (1433, 10) (1391, 10) := RowBound.real planes7.quantum
-
-theorem planes7.primalAttained.real : Lattice.primalSucceeds realLog planes7.params spikeClassical 2816 543 :=
-  PrimalAttainedAt.real planes7.primalAttained
 
 theorem planes8.classical.real : RowBoundReal planes8.params spikeClassical planes8.weights 563 (819, 5) (1617, 10) := RowBound.real planes8.classical
 
 theorem planes8.quantum.real : RowBoundReal planes8.params spikeQuantum planes8.weights 563 (743, 5) (723, 5) := RowBound.real planes8.quantum
 
-theorem planes8.primalAttained.real : Lattice.primalSucceeds realLog planes8.params spikeClassical 3280 563 :=
-  PrimalAttainedAt.real planes8.primalAttained
-
 theorem planes9.classical.real : RowBoundReal planes9.params spikeClassical planes9.weights 580 (1687, 10) (167, 1) := RowBound.real planes9.classical
 
 theorem planes9.quantum.real : RowBoundReal planes9.params spikeQuantum planes9.weights 580 (1531, 10) (747, 5) := RowBound.real planes9.quantum
 
-theorem planes9.primalAttained.real : Lattice.primalSucceeds realLog planes9.params spikeClassical 3744 580 :=
-  PrimalAttainedAt.real planes9.primalAttained
+theorem pt6n2560TwoCorrupt.classical.real : RowBoundReal pt6n2560TwoCorrupt.params spikeClassical pt6n2560TwoCorrupt.weights 504 (293, 2) (1427, 10) := RowBound.real pt6n2560TwoCorrupt.classical
+
+theorem pt6n2560TwoCorrupt.quantum.real : RowBoundReal pt6n2560TwoCorrupt.params spikeQuantum pt6n2560TwoCorrupt.weights 504 (133, 1) (249, 2) := RowBound.real pt6n2560TwoCorrupt.quantum
+
+theorem q5n2560TwoCorrupt.classical.real : RowBoundReal q5n2560TwoCorrupt.params spikeClassical q5n2560TwoCorrupt.weights 631 (918, 5) (889, 5) := RowBound.real q5n2560TwoCorrupt.classical
+
+theorem q5n2560TwoCorrupt.quantum.real : RowBoundReal q5n2560TwoCorrupt.params spikeQuantum q5n2560TwoCorrupt.weights 631 (833, 5) (1539, 10) := RowBound.real q5n2560TwoCorrupt.quantum
+
+theorem c127Lora30N256.classical.real : RowBoundAutReal c127Lora30N256.params validationClassical 4608 c127Lora30N256.weights 328 (957, 10) (95, 1) := RowBoundAut.real c127Lora30N256.classical
+
+theorem c127Lora30N256.quantum.real : RowBoundAutReal c127Lora30N256.params validationQuantum 4608 c127Lora30N256.weights 328 (421, 5) (416, 5) := RowBoundAut.real c127Lora30N256.quantum
+
+theorem c127Lora30N512.classical.real : RowBoundAutReal c127Lora30N512.params validationClassical 9216 c127Lora30N512.weights 853 (249, 1) (247, 1) := RowBoundAut.real c127Lora30N512.classical
+
+theorem c127Lora30N512.quantum.real : RowBoundAutReal c127Lora30N512.params validationQuantum 9216 c127Lora30N512.weights 853 (1096, 5) (1078, 5) := RowBoundAut.real c127Lora30N512.quantum
+
+theorem c127Lora54N512.classical.real : RowBoundAutReal c127Lora54N512.params validationClassical 9216 c127Lora54N512.weights 574 (838, 5) (832, 5) := RowBoundAut.real c127Lora54N512.classical
+
+theorem c127Lora54N512.quantum.real : RowBoundAutReal c127Lora54N512.params validationQuantum 9216 c127Lora54N512.weights 574 (295, 2) (1457, 10) := RowBoundAut.real c127Lora54N512.quantum
+
+theorem bonsai4Plane.classical.real : RowBoundAutReal bonsai4Plane.params validationClassical 2304 bonsai4Plane.weights 749 (2181, 10) (1061, 5) := RowBoundAut.real bonsai4Plane.classical
+
+theorem bonsai4Plane.quantum.real : RowBoundAutReal bonsai4Plane.params validationQuantum 2304 bonsai4Plane.weights 749 (1919, 10) (911, 5) := RowBoundAut.real bonsai4Plane.quantum
+
+theorem tier2RingFhe.classical.real : RowBoundAutReal tier2RingFhe.params validationClassical 4608 tier2RingFhe.weights 853 (2487, 10) (2449, 10) := RowBoundAut.real tier2RingFhe.classical
+
+theorem tier2RingFhe.quantum.real : RowBoundAutReal tier2RingFhe.params validationQuantum 4608 tier2RingFhe.weights 853 (2189, 10) (1061, 5) := RowBoundAut.real tier2RingFhe.quantum
 
 theorem tmhssN2304.classical.real : RowBoundAutReal tmhssN2304.params validationClassical 2304 tmhssN2304.weights 182 (531, 10) (105, 2) := RowBoundAut.real tmhssN2304.classical
 
@@ -158,13 +189,97 @@ theorem tmhssN4608.classical.real : RowBoundAutReal tmhssN4608.params validation
 
 theorem tmhssN4608.quantum.real : RowBoundAutReal tmhssN4608.params validationQuantum 4608 tmhssN4608.weights 506 (130, 1) (637, 5) := RowBoundAut.real tmhssN4608.quantum
 
-theorem tier2RingFhe.classical.real : RowBoundAutReal tier2RingFhe.params validationClassical 4608 tier2RingFhe.weights 853 (2487, 10) (2449, 10) := RowBoundAut.real tier2RingFhe.classical
+theorem singleServerN1024P11.classical.real : RowBoundAutReal singleServerN1024P11.params validationClassical 18432 singleServerN1024P11.weights 564 (823, 5) (1643, 10) := RowBoundAut.real singleServerN1024P11.classical
 
-theorem tier2RingFhe.quantum.real : RowBoundAutReal tier2RingFhe.params validationQuantum 4608 tier2RingFhe.weights 853 (2189, 10) (1061, 5) := RowBoundAut.real tier2RingFhe.quantum
+theorem singleServerN1024P11.quantum.real : RowBoundAutReal singleServerN1024P11.params validationQuantum 18432 singleServerN1024P11.weights 564 (1449, 10) (1441, 10) := RowBoundAut.real singleServerN1024P11.quantum
 
-theorem bonsai4Plane.classical.real : RowBoundAutReal bonsai4Plane.params validationClassical 2304 bonsai4Plane.weights 749 (2181, 10) (1061, 5) := RowBoundAut.real bonsai4Plane.classical
+theorem singleServerN1024P13.classical.real : RowBoundAutReal singleServerN1024P13.params validationClassical 18432 singleServerN1024P13.weights 447 (261, 2) (651, 5) := RowBoundAut.real singleServerN1024P13.classical
 
-theorem bonsai4Plane.quantum.real : RowBoundAutReal bonsai4Plane.params validationQuantum 2304 bonsai4Plane.weights 749 (1919, 10) (911, 5) := RowBoundAut.real bonsai4Plane.quantum
+theorem singleServerN1024P13.quantum.real : RowBoundAutReal singleServerN1024P13.params validationQuantum 18432 singleServerN1024P13.weights 447 (574, 5) (1143, 10) := RowBoundAut.real singleServerN1024P13.quantum
+
+theorem singleServerN2048P21.classical.real : RowBoundAutReal singleServerN2048P21.params validationClassical 36864 singleServerN2048P21.weights 605 (883, 5) (1763, 10) := RowBoundAut.real singleServerN2048P21.classical
+
+theorem singleServerN2048P21.quantum.real : RowBoundAutReal singleServerN2048P21.params validationQuantum 36864 singleServerN2048P21.weights 605 (777, 5) (1549, 10) := RowBoundAut.real singleServerN2048P21.quantum
+
+theorem tier1Joint.classical.real : RowBoundAutReal tier1Joint.params validationClassical 2304 tier1Joint.weights 473 (689, 5) (136, 1) := RowBoundAut.real tier1Joint.classical
+
+theorem tier1Joint.quantum.real : RowBoundAutReal tier1Joint.params validationQuantum 2304 tier1Joint.weights 473 (1213, 10) (1189, 10) := RowBoundAut.real tier1Joint.quantum
+
+theorem tier1OneCorrupt.classical.real : RowBoundAutReal tier1OneCorrupt.params validationClassical 2304 tier1OneCorrupt.weights 465 (677, 5) (667, 5) := RowBoundAut.real tier1OneCorrupt.classical
+
+theorem tier1OneCorrupt.quantum.real : RowBoundAutReal tier1OneCorrupt.params validationQuantum 2304 tier1OneCorrupt.weights 465 (596, 5) (583, 5) := RowBoundAut.real tier1OneCorrupt.quantum
+
+theorem tier1TwoCorrupt.classical.real : RowBoundAutReal tier1TwoCorrupt.params validationClassical 2304 tier1TwoCorrupt.weights 452 (658, 5) (129, 1) := RowBoundAut.real tier1TwoCorrupt.classical
+
+theorem tier1TwoCorrupt.quantum.real : RowBoundAutReal tier1TwoCorrupt.params validationQuantum 2304 tier1TwoCorrupt.weights 452 (1159, 10) (112, 1) := RowBoundAut.real tier1TwoCorrupt.quantum
+
+theorem planes6.classical.ph.real : PrimalHybridBoundReal planes6.params spikeClassical planes6.weights (753, 5) := PrimalHybridBound.real planes6.classical.ph
+
+theorem planes6.quantum.ph.real : PrimalHybridBoundReal planes6.params spikeQuantum planes6.weights (1367, 10) := PrimalHybridBound.real planes6.quantum.ph
+
+theorem planes5.classical.ph.real : PrimalHybridBoundReal planes5.params spikeClassical planes5.weights (379, 2) := PrimalHybridBound.real planes5.classical.ph
+
+theorem planes5.quantum.ph.real : PrimalHybridBoundReal planes5.params spikeQuantum planes5.weights (1719, 10) := PrimalHybridBound.real planes5.quantum.ph
+
+theorem ev80Planes4.classical.ph.real : PrimalHybridBoundReal ev80Planes4.params spikeClassical ev80Planes4.weights (461, 5) := PrimalHybridBound.real ev80Planes4.classical.ph
+
+theorem ev80Planes4.quantum.ph.real : PrimalHybridBoundReal ev80Planes4.params spikeQuantum ev80Planes4.weights (837, 10) := PrimalHybridBound.real ev80Planes4.quantum.ph
+
+theorem ev80Planes5.classical.ph.real : PrimalHybridBoundReal ev80Planes5.params spikeClassical ev80Planes5.weights (89, 1) := PrimalHybridBound.real ev80Planes5.classical.ph
+
+theorem ev80Planes5.quantum.ph.real : PrimalHybridBoundReal ev80Planes5.params spikeQuantum ev80Planes5.weights (404, 5) := PrimalHybridBound.real ev80Planes5.quantum.ph
+
+theorem ev80Planes6.classical.ph.real : PrimalHybridBoundReal ev80Planes6.params spikeClassical ev80Planes6.weights (458, 5) := PrimalHybridBound.real ev80Planes6.classical.ph
+
+theorem ev80Planes6.quantum.ph.real : PrimalHybridBoundReal ev80Planes6.params spikeQuantum ev80Planes6.weights (416, 5) := PrimalHybridBound.real ev80Planes6.quantum.ph
+
+theorem c127Lora30N256.primalAttained.real : Lattice.primalSucceeds realLog c127Lora30N256.params validationClassical 4560 328 :=
+  PrimalAttainedAt.real c127Lora30N256.primalAttained
+
+theorem c127Lora30N512.primalAttained.real : Lattice.primalSucceeds realLog c127Lora30N512.params validationClassical 8848 853 :=
+  PrimalAttainedAt.real c127Lora30N512.primalAttained
+
+theorem c127Lora54N512.primalAttained.real : Lattice.primalSucceeds realLog c127Lora54N512.params validationClassical 8704 574 :=
+  PrimalAttainedAt.real c127Lora54N512.primalAttained
+
+theorem ev80Planes4.primalAttained.real : Lattice.primalSucceeds realLog ev80Planes4.params spikeClassical 1120 318 :=
+  PrimalAttainedAt.real ev80Planes4.primalAttained
+
+theorem ev80Planes5.primalAttained.real : Lattice.primalSucceeds realLog ev80Planes5.params spikeClassical 1408 307 :=
+  PrimalAttainedAt.real ev80Planes5.primalAttained
+
+theorem ev80Planes6.primalAttained.real : Lattice.primalSucceeds realLog ev80Planes6.params spikeClassical 1680 316 :=
+  PrimalAttainedAt.real ev80Planes6.primalAttained
+
+theorem pt6n2560Joint.primalAttained.real : Lattice.primalSucceeds realLog pt6n2560Joint.params spikeClassical 2336 527 :=
+  PrimalAttainedAt.real pt6n2560Joint.primalAttained
+
+theorem q5n2560Joint.primalAttained.real : Lattice.primalSucceeds realLog q5n2560Joint.params spikeClassical 2384 664 :=
+  PrimalAttainedAt.real q5n2560Joint.primalAttained
+
+theorem planes4.primalAttained.real : Lattice.primalSucceeds realLog planes4.params spikeClassical 2352 851 :=
+  PrimalAttainedAt.real planes4.primalAttained
+
+theorem planes5.primalAttained.real : Lattice.primalSucceeds realLog planes5.params spikeClassical 2304 652 :=
+  PrimalAttainedAt.real planes5.primalAttained
+
+theorem planes6.primalAttained.real : Lattice.primalSucceeds realLog planes6.params spikeClassical 2352 518 :=
+  PrimalAttainedAt.real planes6.primalAttained
+
+theorem planes7.primalAttained.real : Lattice.primalSucceeds realLog planes7.params spikeClassical 2816 543 :=
+  PrimalAttainedAt.real planes7.primalAttained
+
+theorem planes8.primalAttained.real : Lattice.primalSucceeds realLog planes8.params spikeClassical 3280 563 :=
+  PrimalAttainedAt.real planes8.primalAttained
+
+theorem planes9.primalAttained.real : Lattice.primalSucceeds realLog planes9.params spikeClassical 3744 580 :=
+  PrimalAttainedAt.real planes9.primalAttained
+
+theorem bonsai4Plane.primalAttained.real : Lattice.primalSucceeds realLog bonsai4Plane.params validationClassical 2080 749 :=
+  PrimalAttainedAt.real bonsai4Plane.primalAttained
+
+theorem tier2RingFhe.primalAttained.real : Lattice.primalSucceeds realLog tier2RingFhe.params validationClassical 4384 853 :=
+  PrimalAttainedAt.real tier2RingFhe.primalAttained
 
 theorem tmhssN2304.primalAttained.real : Lattice.primalSucceeds realLog tmhssN2304.params validationClassical 2256 182 :=
   PrimalAttainedAt.real tmhssN2304.primalAttained
@@ -172,14 +287,65 @@ theorem tmhssN2304.primalAttained.real : Lattice.primalSucceeds realLog tmhssN23
 theorem tmhssN4608.primalAttained.real : Lattice.primalSucceeds realLog tmhssN4608.params validationClassical 4400 506 :=
   PrimalAttainedAt.real tmhssN4608.primalAttained
 
-theorem tier2RingFhe.primalAttained.real : Lattice.primalSucceeds realLog tier2RingFhe.params validationClassical 4384 853 :=
-  PrimalAttainedAt.real tier2RingFhe.primalAttained
+theorem singleServerN1024P11.primalAttained.real : Lattice.primalSucceeds realLog singleServerN1024P11.params validationClassical 18112 564 :=
+  PrimalAttainedAt.real singleServerN1024P11.primalAttained
 
-theorem bonsai4Plane.primalAttained.real : Lattice.primalSucceeds realLog bonsai4Plane.params validationClassical 2080 749 :=
-  PrimalAttainedAt.real bonsai4Plane.primalAttained
+theorem singleServerN1024P13.primalAttained.real : Lattice.primalSucceeds realLog singleServerN1024P13.params validationClassical 18320 447 :=
+  PrimalAttainedAt.real singleServerN1024P13.primalAttained
+
+theorem singleServerN2048P21.primalAttained.real : Lattice.primalSucceeds realLog singleServerN2048P21.params validationClassical 35472 605 :=
+  PrimalAttainedAt.real singleServerN2048P21.primalAttained
+
+theorem tier1Joint.primalAttained.real : Lattice.primalSucceeds realLog tier1Joint.params validationClassical 2160 473 :=
+  PrimalAttainedAt.real tier1Joint.primalAttained
+
+theorem tier1OneCorrupt.primalAttained.real : Lattice.primalSucceeds realLog tier1OneCorrupt.params validationClassical 2144 465 :=
+  PrimalAttainedAt.real tier1OneCorrupt.primalAttained
+
+theorem tier1TwoCorrupt.primalAttained.real : Lattice.primalSucceeds realLog tier1TwoCorrupt.params validationClassical 2096 452 :=
+  PrimalAttainedAt.real tier1TwoCorrupt.primalAttained
+
+theorem pt6n2560TwoCorrupt.primalAttained.real : Lattice.primalSucceeds realLog pt6n2560TwoCorrupt.params spikeClassical 2288 504 :=
+  PrimalAttainedAt.real pt6n2560TwoCorrupt.primalAttained
+
+theorem q5n2560TwoCorrupt.primalAttained.real : Lattice.primalSucceeds realLog q5n2560TwoCorrupt.params spikeClassical 2304 631 :=
+  PrimalAttainedAt.real q5n2560TwoCorrupt.primalAttained
+
+theorem planes6.classical.ph.first_block_attained.real : Lattice.primalSucceeds realLog (planes6.params.drop 7) spikeClassical 2368 516 :=
+  PrimalAttainedAt.real planes6.classical.ph.first_block_attained
+
+theorem planes6.quantum.ph.first_block_attained.real : Lattice.primalSucceeds realLog (planes6.params.drop 7) spikeQuantum 2368 516 :=
+  PrimalAttainedAt.real planes6.quantum.ph.first_block_attained
+
+theorem planes5.classical.ph.first_block_attained.real : Lattice.primalSucceeds realLog (planes5.params.drop 7) spikeClassical 2400 649 :=
+  PrimalAttainedAt.real planes5.classical.ph.first_block_attained
+
+theorem planes5.quantum.ph.first_block_attained.real : Lattice.primalSucceeds realLog (planes5.params.drop 7) spikeQuantum 2400 649 :=
+  PrimalAttainedAt.real planes5.quantum.ph.first_block_attained
+
+theorem ev80Planes4.classical.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes4.params.drop 7) spikeClassical 1088 316 :=
+  PrimalAttainedAt.real ev80Planes4.classical.ph.first_block_attained
+
+theorem ev80Planes4.quantum.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes4.params.drop 7) spikeQuantum 1088 316 :=
+  PrimalAttainedAt.real ev80Planes4.quantum.ph.first_block_attained
+
+theorem ev80Planes5.classical.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes5.params.drop 7) spikeClassical 1376 305 :=
+  PrimalAttainedAt.real ev80Planes5.classical.ph.first_block_attained
+
+theorem ev80Planes5.quantum.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes5.params.drop 7) spikeQuantum 1376 305 :=
+  PrimalAttainedAt.real ev80Planes5.quantum.ph.first_block_attained
+
+theorem ev80Planes6.classical.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes6.params.drop 7) spikeClassical 1712 314 :=
+  PrimalAttainedAt.real ev80Planes6.classical.ph.first_block_attained
+
+theorem ev80Planes6.quantum.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes6.params.drop 7) spikeQuantum 1712 314 :=
+  PrimalAttainedAt.real ev80Planes6.quantum.ph.first_block_attained
 
 theorem tmhssN2304.primalAttackBelow128.real : PrimalAttackBelowReal tmhssN2304.params validationClassical 128 :=
   PrimalAttackBelow.real tmhssN2304.primalAttackBelow128
+
+theorem planes4.rejects_d1536.real : PrimalAttackBelowReal ⟨1536, 3368562317, 2, 3, 1, 2⟩ spikeClassical 128 :=
+  PrimalAttackBelow.real planes4.rejects_d1536
 
 theorem planes5.rejects_d1536.real : PrimalAttackBelowReal ⟨1536, 771400770593, 2, 3, 1, 2⟩ spikeClassical 128 :=
   PrimalAttackBelow.real planes5.rejects_d1536
@@ -196,39 +362,16 @@ theorem planes8.rejects_d2560.real : PrimalAttackBelowReal ⟨2560, 823935554412
 theorem planes9.rejects_d3072.real : PrimalAttackBelowReal ⟨3072, 1639631753281416555217, 2, 3, 1, 2⟩ spikeClassical 128 :=
   PrimalAttackBelow.real planes9.rejects_d3072
 
-theorem tier1Joint.classical.real : RowBoundAutReal tier1Joint.params validationClassical 2304 tier1Joint.weights 473 (689, 5) (136, 1) := RowBoundAut.real tier1Joint.classical
+theorem ev80Planes4.rejects_d960.real : PrimalAttackBelowReal ⟨960, 3368562317, 2, 3, 1, 2⟩ spikeClassical 80 :=
+  PrimalAttackBelow.real ev80Planes4.rejects_d960
 
-theorem tier1Joint.quantum.real : RowBoundAutReal tier1Joint.params validationQuantum 2304 tier1Joint.weights 473 (1213, 10) (1189, 10) := RowBoundAut.real tier1Joint.quantum
+theorem ev80Planes5.rejects_d1216.real : PrimalAttackBelowReal ⟨1216, 771400770593, 2, 3, 1, 2⟩ spikeClassical 80 :=
+  PrimalAttackBelow.real ev80Planes5.rejects_d1216
 
-theorem tier1OneCorrupt.classical.real : RowBoundAutReal tier1OneCorrupt.params validationClassical 2304 tier1OneCorrupt.weights 465 (677, 5) (667, 5) := RowBoundAut.real tier1OneCorrupt.classical
+theorem ev80Planes6.rejects_d1536.real : PrimalAttackBelowReal ⟨1536, 175107974924611, 2, 3, 1, 2⟩ spikeClassical 80 :=
+  PrimalAttackBelow.real ev80Planes6.rejects_d1536
 
-theorem tier1OneCorrupt.quantum.real : RowBoundAutReal tier1OneCorrupt.params validationQuantum 2304 tier1OneCorrupt.weights 465 (596, 5) (583, 5) := RowBoundAut.real tier1OneCorrupt.quantum
-
-theorem tier1TwoCorrupt.classical.real : RowBoundAutReal tier1TwoCorrupt.params validationClassical 2304 tier1TwoCorrupt.weights 452 (658, 5) (129, 1) := RowBoundAut.real tier1TwoCorrupt.classical
-
-theorem tier1TwoCorrupt.quantum.real : RowBoundAutReal tier1TwoCorrupt.params validationQuantum 2304 tier1TwoCorrupt.weights 452 (1159, 10) (112, 1) := RowBoundAut.real tier1TwoCorrupt.quantum
-
-theorem tier1Joint.primalAttained.real : Lattice.primalSucceeds realLog tier1Joint.params validationClassical 2160 473 :=
-  PrimalAttainedAt.real tier1Joint.primalAttained
-
-theorem tier1OneCorrupt.primalAttained.real : Lattice.primalSucceeds realLog tier1OneCorrupt.params validationClassical 2144 465 :=
-  PrimalAttainedAt.real tier1OneCorrupt.primalAttained
-
-theorem tier1TwoCorrupt.primalAttained.real : Lattice.primalSucceeds realLog tier1TwoCorrupt.params validationClassical 2096 452 :=
-  PrimalAttainedAt.real tier1TwoCorrupt.primalAttained
-
-theorem pt6n2560TwoCorrupt.classical.real : RowBoundReal pt6n2560TwoCorrupt.params spikeClassical pt6n2560TwoCorrupt.weights 504 (293, 2) (1427, 10) := RowBound.real pt6n2560TwoCorrupt.classical
-
-theorem pt6n2560TwoCorrupt.quantum.real : RowBoundReal pt6n2560TwoCorrupt.params spikeQuantum pt6n2560TwoCorrupt.weights 504 (133, 1) (249, 2) := RowBound.real pt6n2560TwoCorrupt.quantum
-
-theorem q5n2048TwoCorrupt.classical.real : RowBoundReal q5n2048TwoCorrupt.params spikeClassical q5n2048TwoCorrupt.weights 469 (1363, 10) (661, 5) := RowBound.real q5n2048TwoCorrupt.classical
-
-theorem q5n2048TwoCorrupt.quantum.real : RowBoundReal q5n2048TwoCorrupt.params spikeQuantum q5n2048TwoCorrupt.weights 469 (1237, 10) (574, 5) := RowBound.real q5n2048TwoCorrupt.quantum
-
-theorem pt6n2560TwoCorrupt.primalAttained.real : Lattice.primalSucceeds realLog pt6n2560TwoCorrupt.params spikeClassical 2288 504 :=
-  PrimalAttainedAt.real pt6n2560TwoCorrupt.primalAttained
-
-theorem q5n2048TwoCorrupt.primalAttained.real : Lattice.primalSucceeds realLog q5n2048TwoCorrupt.params spikeClassical 1856 469 :=
-  PrimalAttainedAt.real q5n2048TwoCorrupt.primalAttained
+theorem singleServerN1024P13.rejects_n9216.real : PrimalAttackBelowReal ⟨9216, 2160934278695634584119798052275468322184610533332283144918624985107578298603485203105329815733716000018016553319704577, 2, 3, 1, 2⟩ validationClassical 128 :=
+  PrimalAttackBelow.real singleServerN1024P13.rejects_n9216
 
 end HfhssReal

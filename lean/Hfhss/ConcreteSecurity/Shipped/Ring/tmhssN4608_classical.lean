@@ -113,22 +113,28 @@ def tmhssN4608.classical.blocks : List Block :=
   tmhssN4608.classical.blocks0 ++ (tmhssN4608.classical.blocks1 ++ (tmhssN4608.classical.blocks2 ++ (tmhssN4608.classical.blocks3 ++ (tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6))))))
 
 theorem tmhssN4608.classical.hyb0 :
-    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 475) (by decide +kernel)
 
 theorem tmhssN4608.classical.hyb1 :
-    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 475) (by decide +kernel)
 
 theorem tmhssN4608.classical.hyb2 :
-    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 475) (by decide +kernel)
 
 theorem tmhssN4608.classical.hyb3 :
-    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 475) (by decide +kernel)
 
 theorem tmhssN4608.classical.hyb4 :
-    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 475) (by decide +kernel)
 
 theorem tmhssN4608.classical.hyb5 :
-    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights 500 4404 475 tmhssN4608.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 475) (by decide +kernel)
 
 theorem tmhssN4608.classical.hyb6.s0 :
     blockSliceOK tmhssN4608.params validationClassical (log2Hi 4608) 146 1 tmhssN4608.weights tmhssN4608.classical.blocks6.b 50 225 = true := by decide +kernel
@@ -148,10 +154,10 @@ theorem tmhssN4608.classical.hybPre :
 /-- `tmhssN4608`, classical: primal `β ≥ 506` (147.8 bits), dual `≥ 147.7`, hybrid `≥ 146.0` bits. -/
 theorem tmhssN4608.classical :
     RowBoundAut tmhssN4608.params validationClassical 4608 tmhssN4608.weights 506 (1477, 10) (146, 1) :=
-  rowBoundAut_of_parts (βd := 506) (βh := 500) (nr0 := 4404) (β0 := 475)
-    (blocks := tmhssN4608.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tmhssN4608.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := tmhssN4608.classical.blocks0) (b := tmhssN4608.classical.blocks1 ++ (tmhssN4608.classical.blocks2 ++ (tmhssN4608.classical.blocks3 ++ (tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6))))))
+  @rowBoundAut_of_fast_parts tmhssN4608.params validationClassical 4608 tmhssN4608.weights 506 (1477, 10) (146, 1) 506 500 4404 475 tmhssN4608.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tmhssN4608.classical.hybPre
+    ((hybridChunkOK_append (a := tmhssN4608.classical.blocks0) (b := tmhssN4608.classical.blocks1 ++ (tmhssN4608.classical.blocks2 ++ (tmhssN4608.classical.blocks3 ++ (tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6))))))
       tmhssN4608.classical.hyb0 (hybridChunkOK_append (a := tmhssN4608.classical.blocks1) (b := tmhssN4608.classical.blocks2 ++ (tmhssN4608.classical.blocks3 ++ (tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6)))))
       tmhssN4608.classical.hyb1 (hybridChunkOK_append (a := tmhssN4608.classical.blocks2) (b := tmhssN4608.classical.blocks3 ++ (tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6))))
       tmhssN4608.classical.hyb2 (hybridChunkOK_append (a := tmhssN4608.classical.blocks3) (b := tmhssN4608.classical.blocks4 ++ (tmhssN4608.classical.blocks5 ++ (tmhssN4608.classical.blocks6)))
@@ -161,6 +167,6 @@ theorem tmhssN4608.classical :
 
 /-- The primal block size `506` is attained with `m = 4400` samples. -/
 theorem tmhssN4608.primalAttained : PrimalAttainedAt tmhssN4608.params validationClassical 4400 506 :=
-  primalAttainedAt_of_witness (by decide) 4400 506 (by decide) (by decide +kernel)
+  @primalAttainedAt_of_witness tmhssN4608.params validationClassical (by decide +kernel) 4400 506 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

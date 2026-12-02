@@ -70,7 +70,8 @@ def tmhssN2304.classical.blocks : List Block :=
   tmhssN2304.classical.blocks0 ++ (tmhssN2304.classical.blocks1)
 
 theorem tmhssN2304.classical.hyb0 :
-    hybridChunkOK tmhssN2304.params validationClassical (log2Hi 2304) 105 2 tmhssN2304.weights 180 2219 171 tmhssN2304.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK tmhssN2304.params validationClassical (log2Hi 2304) 105 2 tmhssN2304.weights 180 2219 171 tmhssN2304.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 171) (by decide +kernel)
 
 theorem tmhssN2304.classical.hyb1 :
     hybridChunkOK tmhssN2304.params validationClassical (log2Hi 2304) 105 2 tmhssN2304.weights 180 2219 171 tmhssN2304.classical.blocks1 = true := by decide +kernel
@@ -81,19 +82,19 @@ theorem tmhssN2304.classical.hybPre :
 /-- `tmhssN2304`, classical: primal `β ≥ 182` (53.1 bits), dual `≥ 53.1`, hybrid `≥ 52.5` bits. -/
 theorem tmhssN2304.classical :
     RowBoundAut tmhssN2304.params validationClassical 2304 tmhssN2304.weights 182 (531, 10) (105, 2) :=
-  rowBoundAut_of_parts (βd := 182) (βh := 180) (nr0 := 2219) (β0 := 171)
-    (blocks := tmhssN2304.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tmhssN2304.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := tmhssN2304.classical.blocks0) (b := tmhssN2304.classical.blocks1)
+  @rowBoundAut_of_fast_parts tmhssN2304.params validationClassical 2304 tmhssN2304.weights 182 (531, 10) (105, 2) 182 180 2219 171 tmhssN2304.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tmhssN2304.classical.hybPre
+    ((hybridChunkOK_append (a := tmhssN2304.classical.blocks0) (b := tmhssN2304.classical.blocks1)
       tmhssN2304.classical.hyb0 tmhssN2304.classical.hyb1))
 
 /-- The primal block size `182` is attained with `m = 2256` samples. -/
 theorem tmhssN2304.primalAttained : PrimalAttainedAt tmhssN2304.params validationClassical 2256 182 :=
-  primalAttainedAt_of_witness (by decide) 2256 182 (by decide) (by decide +kernel)
+  @primalAttainedAt_of_witness tmhssN2304.params validationClassical (by decide +kernel) 2256 182 (by decide +kernel) (by decide +kernel)
 
 /-- Finding: this row has an explicit primal attack below 128 bits (53.1). -/
 theorem tmhssN2304.primalAttackBelow128 :
     PrimalAttackBelow tmhssN2304.params validationClassical 128 :=
-  primalAttackBelow_of_witness (by decide) 2256 182 (by decide) (by decide +kernel) (by decide)
+  @primalAttackBelow_of_witness tmhssN2304.params validationClassical 128 (by decide +kernel) 2256 182 (by decide +kernel) (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

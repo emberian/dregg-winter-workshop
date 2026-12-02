@@ -115,31 +115,40 @@ def pt6n2560Joint.classical.blocks : List Block :=
   pt6n2560Joint.classical.blocks0 ++ (pt6n2560Joint.classical.blocks1 ++ (pt6n2560Joint.classical.blocks2 ++ (pt6n2560Joint.classical.blocks3 ++ (pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7 ++ (pt6n2560Joint.classical.blocks8 ++ (pt6n2560Joint.classical.blocks9)))))))))
 
 theorem pt6n2560Joint.classical.hyb0 :
-    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 476) (by decide +kernel)
 
 theorem pt6n2560Joint.classical.hyb1 :
-    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 476) (by decide +kernel)
 
 theorem pt6n2560Joint.classical.hyb2 :
-    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 476) (by decide +kernel)
 
 theorem pt6n2560Joint.classical.hyb3 :
-    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 476) (by decide +kernel)
 
 theorem pt6n2560Joint.classical.hyb4 :
-    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 476) (by decide +kernel)
 
 theorem pt6n2560Joint.classical.hyb5 :
-    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 476) (by decide +kernel)
 
 theorem pt6n2560Joint.classical.hyb6 :
-    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks6 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks6 = true :=
+  hybridChunkOK_of_from (s := 476) (by decide +kernel)
 
 theorem pt6n2560Joint.classical.hyb7 :
-    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks7 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks7 = true :=
+  hybridChunkOK_of_from (s := 476) (by decide +kernel)
 
 theorem pt6n2560Joint.classical.hyb8 :
-    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks8 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights 518 2390 476 pt6n2560Joint.classical.blocks8 = true :=
+  hybridChunkOK_of_from (s := 476) (by decide +kernel)
 
 theorem pt6n2560Joint.classical.hyb9.s0 :
     blockSliceOK pt6n2560Joint.params spikeClassical 0 756 5 pt6n2560Joint.weights pt6n2560Joint.classical.blocks9.b 50 234 = true := by decide +kernel
@@ -159,10 +168,10 @@ theorem pt6n2560Joint.classical.hybPre :
 /-- `pt6n2560Joint`, classical: primal `β ≥ 527` (153.9 bits), dual `≥ 153.3`, hybrid `≥ 151.2` bits. -/
 theorem pt6n2560Joint.classical :
     RowBound pt6n2560Joint.params spikeClassical pt6n2560Joint.weights 527 (1533, 10) (756, 5) :=
-  rowBound_of_parts (βd := 525) (βh := 518) (nr0 := 2390) (β0 := 476)
-    (blocks := pt6n2560Joint.classical.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact pt6n2560Joint.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks0) (b := pt6n2560Joint.classical.blocks1 ++ (pt6n2560Joint.classical.blocks2 ++ (pt6n2560Joint.classical.blocks3 ++ (pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7 ++ (pt6n2560Joint.classical.blocks8 ++ (pt6n2560Joint.classical.blocks9)))))))))
+  @rowBound_of_fast_parts pt6n2560Joint.params spikeClassical pt6n2560Joint.weights 527 (1533, 10) (756, 5) 525 518 2390 476 pt6n2560Joint.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) pt6n2560Joint.classical.hybPre
+    ((hybridChunkOK_append (a := pt6n2560Joint.classical.blocks0) (b := pt6n2560Joint.classical.blocks1 ++ (pt6n2560Joint.classical.blocks2 ++ (pt6n2560Joint.classical.blocks3 ++ (pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7 ++ (pt6n2560Joint.classical.blocks8 ++ (pt6n2560Joint.classical.blocks9)))))))))
       pt6n2560Joint.classical.hyb0 (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks1) (b := pt6n2560Joint.classical.blocks2 ++ (pt6n2560Joint.classical.blocks3 ++ (pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7 ++ (pt6n2560Joint.classical.blocks8 ++ (pt6n2560Joint.classical.blocks9))))))))
       pt6n2560Joint.classical.hyb1 (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks2) (b := pt6n2560Joint.classical.blocks3 ++ (pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7 ++ (pt6n2560Joint.classical.blocks8 ++ (pt6n2560Joint.classical.blocks9)))))))
       pt6n2560Joint.classical.hyb2 (hybridChunkOK_append (a := pt6n2560Joint.classical.blocks3) (b := pt6n2560Joint.classical.blocks4 ++ (pt6n2560Joint.classical.blocks5 ++ (pt6n2560Joint.classical.blocks6 ++ (pt6n2560Joint.classical.blocks7 ++ (pt6n2560Joint.classical.blocks8 ++ (pt6n2560Joint.classical.blocks9))))))
@@ -175,10 +184,12 @@ theorem pt6n2560Joint.classical :
 
 /-- The dual check does not pass at `153.4` bits. -/
 theorem pt6n2560Joint.classical.dual_check_fails_above :
-    allFrom (dualOK pt6n2560Joint.params spikeClassical 2560 767 5) 50 (526 - 50) = false := by decide +kernel
+    allFrom (dualOK pt6n2560Joint.params spikeClassical 2560 767 5) 50 (526 - 50) = false :=
+  (dualScanFast_eq pt6n2560Joint.params spikeClassical 2560 767 5 50 (526 - 50)).symm ▸
+    (by decide +kernel : dualScanFast pt6n2560Joint.params spikeClassical 2560 767 5 50 (526 - 50) = false)
 
 /-- The primal block size `527` is attained with `m = 2336` samples. -/
 theorem pt6n2560Joint.primalAttained : PrimalAttainedAt pt6n2560Joint.params spikeClassical 2336 527 :=
-  primalAttainedAt_of_witness (by decide) 2336 527 (by decide) (by decide +kernel)
+  @primalAttainedAt_of_witness pt6n2560Joint.params spikeClassical (by decide +kernel) 2336 527 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

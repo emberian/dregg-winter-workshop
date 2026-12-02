@@ -108,22 +108,28 @@ def tier1TwoCorrupt.quantum.blocks : List Block :=
   tier1TwoCorrupt.quantum.blocks0 ++ (tier1TwoCorrupt.quantum.blocks1 ++ (tier1TwoCorrupt.quantum.blocks2 ++ (tier1TwoCorrupt.quantum.blocks3 ++ (tier1TwoCorrupt.quantum.blocks4 ++ (tier1TwoCorrupt.quantum.blocks5 ++ (tier1TwoCorrupt.quantum.blocks6))))))
 
 theorem tier1TwoCorrupt.quantum.hyb0 :
-    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 407) (by decide +kernel)
 
 theorem tier1TwoCorrupt.quantum.hyb1 :
-    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks1 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 407) (by decide +kernel)
 
 theorem tier1TwoCorrupt.quantum.hyb2 :
-    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks2 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 407) (by decide +kernel)
 
 theorem tier1TwoCorrupt.quantum.hyb3 :
-    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks3 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks3 = true :=
+  hybridChunkOK_of_from (s := 407) (by decide +kernel)
 
 theorem tier1TwoCorrupt.quantum.hyb4 :
-    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks4 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks4 = true :=
+  hybridChunkOK_of_from (s := 407) (by decide +kernel)
 
 theorem tier1TwoCorrupt.quantum.hyb5 :
-    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks5 = true := by decide +kernel
+    hybridChunkOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights 436 2144 407 tier1TwoCorrupt.quantum.blocks5 = true :=
+  hybridChunkOK_of_from (s := 407) (by decide +kernel)
 
 theorem tier1TwoCorrupt.quantum.hyb6.s0 :
     blockSliceOK tier1TwoCorrupt.params validationQuantum (log2Hi 2304) 112 1 tier1TwoCorrupt.weights tier1TwoCorrupt.quantum.blocks6.b 50 128 = true := by decide +kernel
@@ -147,10 +153,10 @@ theorem tier1TwoCorrupt.quantum.hybPre :
 /-- `tier1TwoCorrupt`, quantum: primal `β ≥ 452` (116.2 bits), dual `≥ 115.9`, hybrid `≥ 112.0` bits. -/
 theorem tier1TwoCorrupt.quantum :
     RowBoundAut tier1TwoCorrupt.params validationQuantum 2304 tier1TwoCorrupt.weights 452 (1159, 10) (112, 1) :=
-  rowBoundAut_of_parts (βd := 451) (βh := 436) (nr0 := 2144) (β0 := 407)
-    (blocks := tier1TwoCorrupt.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tier1TwoCorrupt.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := tier1TwoCorrupt.quantum.blocks0) (b := tier1TwoCorrupt.quantum.blocks1 ++ (tier1TwoCorrupt.quantum.blocks2 ++ (tier1TwoCorrupt.quantum.blocks3 ++ (tier1TwoCorrupt.quantum.blocks4 ++ (tier1TwoCorrupt.quantum.blocks5 ++ (tier1TwoCorrupt.quantum.blocks6))))))
+  @rowBoundAut_of_fast_parts tier1TwoCorrupt.params validationQuantum 2304 tier1TwoCorrupt.weights 452 (1159, 10) (112, 1) 451 436 2144 407 tier1TwoCorrupt.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tier1TwoCorrupt.quantum.hybPre
+    ((hybridChunkOK_append (a := tier1TwoCorrupt.quantum.blocks0) (b := tier1TwoCorrupt.quantum.blocks1 ++ (tier1TwoCorrupt.quantum.blocks2 ++ (tier1TwoCorrupt.quantum.blocks3 ++ (tier1TwoCorrupt.quantum.blocks4 ++ (tier1TwoCorrupt.quantum.blocks5 ++ (tier1TwoCorrupt.quantum.blocks6))))))
       tier1TwoCorrupt.quantum.hyb0 (hybridChunkOK_append (a := tier1TwoCorrupt.quantum.blocks1) (b := tier1TwoCorrupt.quantum.blocks2 ++ (tier1TwoCorrupt.quantum.blocks3 ++ (tier1TwoCorrupt.quantum.blocks4 ++ (tier1TwoCorrupt.quantum.blocks5 ++ (tier1TwoCorrupt.quantum.blocks6)))))
       tier1TwoCorrupt.quantum.hyb1 (hybridChunkOK_append (a := tier1TwoCorrupt.quantum.blocks2) (b := tier1TwoCorrupt.quantum.blocks3 ++ (tier1TwoCorrupt.quantum.blocks4 ++ (tier1TwoCorrupt.quantum.blocks5 ++ (tier1TwoCorrupt.quantum.blocks6))))
       tier1TwoCorrupt.quantum.hyb2 (hybridChunkOK_append (a := tier1TwoCorrupt.quantum.blocks3) (b := tier1TwoCorrupt.quantum.blocks4 ++ (tier1TwoCorrupt.quantum.blocks5 ++ (tier1TwoCorrupt.quantum.blocks6)))

@@ -103,22 +103,28 @@ def tier1Joint.classical.blocks : List Block :=
   tier1Joint.classical.blocks0 ++ (tier1Joint.classical.blocks1 ++ (tier1Joint.classical.blocks2 ++ (tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6))))))
 
 theorem tier1Joint.classical.hyb0 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 435) (by decide +kernel)
 
 theorem tier1Joint.classical.hyb1 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 435) (by decide +kernel)
 
 theorem tier1Joint.classical.hyb2 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 435) (by decide +kernel)
 
 theorem tier1Joint.classical.hyb3 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 435) (by decide +kernel)
 
 theorem tier1Joint.classical.hyb4 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 435) (by decide +kernel)
 
 theorem tier1Joint.classical.hyb5 :
-    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights 466 2177 435 tier1Joint.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 435) (by decide +kernel)
 
 theorem tier1Joint.classical.hyb6.s0 :
     blockSliceOK tier1Joint.params validationClassical (log2Hi 2304) 136 1 tier1Joint.weights tier1Joint.classical.blocks6.b 50 208 = true := by decide +kernel
@@ -138,10 +144,10 @@ theorem tier1Joint.classical.hybPre :
 /-- `tier1Joint`, classical: primal `β ≥ 473` (138.1 bits), dual `≥ 137.8`, hybrid `≥ 136.0` bits. -/
 theorem tier1Joint.classical :
     RowBoundAut tier1Joint.params validationClassical 2304 tier1Joint.weights 473 (689, 5) (136, 1) :=
-  rowBoundAut_of_parts (βd := 472) (βh := 466) (nr0 := 2177) (β0 := 435)
-    (blocks := tier1Joint.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tier1Joint.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := tier1Joint.classical.blocks0) (b := tier1Joint.classical.blocks1 ++ (tier1Joint.classical.blocks2 ++ (tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6))))))
+  @rowBoundAut_of_fast_parts tier1Joint.params validationClassical 2304 tier1Joint.weights 473 (689, 5) (136, 1) 472 466 2177 435 tier1Joint.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tier1Joint.classical.hybPre
+    ((hybridChunkOK_append (a := tier1Joint.classical.blocks0) (b := tier1Joint.classical.blocks1 ++ (tier1Joint.classical.blocks2 ++ (tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6))))))
       tier1Joint.classical.hyb0 (hybridChunkOK_append (a := tier1Joint.classical.blocks1) (b := tier1Joint.classical.blocks2 ++ (tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6)))))
       tier1Joint.classical.hyb1 (hybridChunkOK_append (a := tier1Joint.classical.blocks2) (b := tier1Joint.classical.blocks3 ++ (tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6))))
       tier1Joint.classical.hyb2 (hybridChunkOK_append (a := tier1Joint.classical.blocks3) (b := tier1Joint.classical.blocks4 ++ (tier1Joint.classical.blocks5 ++ (tier1Joint.classical.blocks6)))
@@ -151,6 +157,6 @@ theorem tier1Joint.classical :
 
 /-- The primal block size `473` is attained with `m = 2160` samples. -/
 theorem tier1Joint.primalAttained : PrimalAttainedAt tier1Joint.params validationClassical 2160 473 :=
-  primalAttainedAt_of_witness (by decide) 2160 473 (by decide) (by decide +kernel)
+  @primalAttainedAt_of_witness tier1Joint.params validationClassical (by decide +kernel) 2160 473 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

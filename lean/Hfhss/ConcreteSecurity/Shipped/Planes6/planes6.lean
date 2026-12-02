@@ -18,7 +18,7 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `planes6`: `min_secure_d_lwe(6)`; also `compact_mlwe::Q_PT6`, `D_LWE = 2560` (the pinned row)
+/-! ## `planes6`: `compact_mlwe::Q_PT6`, `D_LWE = 2560` (the pinned 6-plane row)
 
 `q = 175107974924611`, `n = 2560`, oneCorrupt view (2 honest shares). -/
 

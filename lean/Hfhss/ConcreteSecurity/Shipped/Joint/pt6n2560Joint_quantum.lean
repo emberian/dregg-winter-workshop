@@ -109,25 +109,32 @@ def pt6n2560Joint.quantum.blocks : List Block :=
   pt6n2560Joint.quantum.blocks0 ++ (pt6n2560Joint.quantum.blocks1 ++ (pt6n2560Joint.quantum.blocks2 ++ (pt6n2560Joint.quantum.blocks3 ++ (pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6 ++ (pt6n2560Joint.quantum.blocks7)))))))
 
 theorem pt6n2560Joint.quantum.hyb0 :
-    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 482) (by decide +kernel)
 
 theorem pt6n2560Joint.quantum.hyb1 :
-    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks1 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 482) (by decide +kernel)
 
 theorem pt6n2560Joint.quantum.hyb2 :
-    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks2 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 482) (by decide +kernel)
 
 theorem pt6n2560Joint.quantum.hyb3 :
-    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks3 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks3 = true :=
+  hybridChunkOK_of_from (s := 482) (by decide +kernel)
 
 theorem pt6n2560Joint.quantum.hyb4 :
-    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks4 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks4 = true :=
+  hybridChunkOK_of_from (s := 482) (by decide +kernel)
 
 theorem pt6n2560Joint.quantum.hyb5 :
-    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks5 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks5 = true :=
+  hybridChunkOK_of_from (s := 482) (by decide +kernel)
 
 theorem pt6n2560Joint.quantum.hyb6 :
-    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks6 = true := by decide +kernel
+    hybridChunkOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights 513 2407 482 pt6n2560Joint.quantum.blocks6 = true :=
+  hybridChunkOK_of_from (s := 482) (by decide +kernel)
 
 theorem pt6n2560Joint.quantum.hyb7.s0 :
     blockSliceOK pt6n2560Joint.params spikeQuantum 0 1357 10 pt6n2560Joint.weights pt6n2560Joint.quantum.blocks7.b 50 92 = true := by decide +kernel
@@ -159,10 +166,10 @@ theorem pt6n2560Joint.quantum.hybPre :
 /-- `pt6n2560Joint`, quantum: primal `β ≥ 527` (139.7 bits), dual `≥ 139.1`, hybrid `≥ 135.7` bits. -/
 theorem pt6n2560Joint.quantum :
     RowBound pt6n2560Joint.params spikeQuantum pt6n2560Joint.weights 527 (1391, 10) (1357, 10) :=
-  rowBound_of_parts (βd := 525) (βh := 513) (nr0 := 2407) (β0 := 482)
-    (blocks := pt6n2560Joint.quantum.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact pt6n2560Joint.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks0) (b := pt6n2560Joint.quantum.blocks1 ++ (pt6n2560Joint.quantum.blocks2 ++ (pt6n2560Joint.quantum.blocks3 ++ (pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6 ++ (pt6n2560Joint.quantum.blocks7)))))))
+  @rowBound_of_fast_parts pt6n2560Joint.params spikeQuantum pt6n2560Joint.weights 527 (1391, 10) (1357, 10) 525 513 2407 482 pt6n2560Joint.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) pt6n2560Joint.quantum.hybPre
+    ((hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks0) (b := pt6n2560Joint.quantum.blocks1 ++ (pt6n2560Joint.quantum.blocks2 ++ (pt6n2560Joint.quantum.blocks3 ++ (pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6 ++ (pt6n2560Joint.quantum.blocks7)))))))
       pt6n2560Joint.quantum.hyb0 (hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks1) (b := pt6n2560Joint.quantum.blocks2 ++ (pt6n2560Joint.quantum.blocks3 ++ (pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6 ++ (pt6n2560Joint.quantum.blocks7))))))
       pt6n2560Joint.quantum.hyb1 (hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks2) (b := pt6n2560Joint.quantum.blocks3 ++ (pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6 ++ (pt6n2560Joint.quantum.blocks7)))))
       pt6n2560Joint.quantum.hyb2 (hybridChunkOK_append (a := pt6n2560Joint.quantum.blocks3) (b := pt6n2560Joint.quantum.blocks4 ++ (pt6n2560Joint.quantum.blocks5 ++ (pt6n2560Joint.quantum.blocks6 ++ (pt6n2560Joint.quantum.blocks7))))
@@ -173,6 +180,8 @@ theorem pt6n2560Joint.quantum :
 
 /-- The dual check does not pass at `139.2` bits. -/
 theorem pt6n2560Joint.quantum.dual_check_fails_above :
-    allFrom (dualOK pt6n2560Joint.params spikeQuantum 2560 696 5) 50 (526 - 50) = false := by decide +kernel
+    allFrom (dualOK pt6n2560Joint.params spikeQuantum 2560 696 5) 50 (526 - 50) = false :=
+  (dualScanFast_eq pt6n2560Joint.params spikeQuantum 2560 696 5 50 (526 - 50)).symm ▸
+    (by decide +kernel : dualScanFast pt6n2560Joint.params spikeQuantum 2560 696 5 50 (526 - 50) = false)
 
 end Hfhss.ConcreteSecurity.Shipped
