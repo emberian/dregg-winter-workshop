@@ -30,7 +30,7 @@ def reference(orders):
     price = max((tick for fill, (buy, tick, _) in zip(fills, orders) if fill and not buy), default=64)
     dual = min(range(64), key=lambda d: sum(q * max(0, tick-d if buy else d-tick)
                                            for buy, tick, q in orders))
-    return price, dual, fills
+    return (dual if price != 64 else 64), dual, fills
 
 
 def encode(orders):
@@ -44,6 +44,18 @@ def fill_bytes(fills):
 class DarkFba(unittest.TestCase):
     def setUp(self):
         self.client = Client(CRATE)
+
+    def test_rent_recovery_requires_state_signature(self):
+        state = Keypair()
+        self.client.allocate(state, 77, self.client.program)
+        recipient = Keypair().pubkey()
+        self.client.vm.airdrop(recipient, 1_000_000)
+        before = self.client.vm.get_balance(recipient)
+        rent = self.client.vm.get_balance(state.pubkey())
+        self.client.call(bytes([3]), [meta(state.pubkey(), True), meta(recipient, True)], error="InvalidInstructionData")
+        self.client.call(bytes([3]), [meta(state.pubkey(), True, True), meta(recipient, True)], signers=[state])
+        self.assertEqual(self.client.vm.get_balance(recipient), before + rent)
+        self.assertIsNone(self.client.vm.get_account(state.pubkey()))
 
     def freeze(self, orders, fills=None, upload=True):
         key = Keypair()
@@ -117,7 +129,7 @@ class DarkFba(unittest.TestCase):
         self.check_batch(orders, False)
 
     def test_rejects_suboptimal_clearing_price(self):
-        # Both payments respect every limit. Only the lowest maximum-volume tick is canonical.
+        # Both payments respect every limit. Only the crossing tick is the canonical payment.
         orders = [(True, 50, 5), (False, 12, 5)]
         self.clear(self.freeze(orders), 13, 12, [5, 5], "Custom(2)")
 
@@ -143,7 +155,7 @@ class DarkFba(unittest.TestCase):
         self.clear((state, book), 10, 10, [6, 6], "InvalidInstructionData")
         self.assertEqual(self.client.read(state)[38], 0)
 
-    def test_price_distinct_from_dual_and_no_cross(self):
+    def test_payment_at_dual_and_no_cross(self):
         self.check_batch([(False, 5, 1), (True, 55, 2)], True)
         self.check_batch([(False, 55, 1), (True, 5, 1), (False, 0, 0)], True)
 
