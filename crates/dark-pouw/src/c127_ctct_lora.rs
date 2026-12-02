@@ -1226,6 +1226,15 @@ impl TMod {
 /// Arora-Ge / XL algebraic attacks over `CBD(1)` noise (`D = 3`). Persisted via [`RowLedger`] when durable.
 pub const C127_SAMPLE_CAP: u64 = 1 << 24;
 
+#[inline(never)]
+pub(crate) fn zeroize_slice<T: Copy>(buf: &mut [T], zero: T) {
+    for v in buf.iter_mut() {
+        // SAFETY: `v` is a valid, aligned, exclusively borrowed element.
+        unsafe { std::ptr::write_volatile(v, zero) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 fn secret_ledger_id(s: &[i8]) -> Digest {
     let mut h = Ts::new(ds::KEYGEN);
     h.absorb(b"c127ctct-row-ledger").absorb_u64(s.len() as u64);
@@ -1240,6 +1249,15 @@ pub struct SecretKey {
     pub s_eval: Vec<Vec<u64>>,
     batches: BatchCounter,
     samples_used: Arc<RowLedger>,
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.s, 0i8);
+        for limb in &mut self.s_eval {
+            zeroize_slice(limb, 0u64);
+        }
+    }
 }
 
 impl SecretKey {
@@ -1274,9 +1292,11 @@ impl SecretKey {
 
     fn sample_uniform_coeffs(ring: &C127Ring, tag: u64, seeds: &SeedSource) -> Vec<i8> {
         let label = format!("c127ctct/sk/{tag}");
-        let seed = seeds.draw(label.as_bytes());
+        let mut seed = seeds.draw(label.as_bytes());
         let mut st = stream(ds::KEYGEN, &seed, b"c127ctct_sk", &[tag]);
-        (0..ring.rlen()).map(|_| st.next_mod(3) as i8 - 1).collect()
+        let s = (0..ring.rlen()).map(|_| st.next_mod(3) as i8 - 1).collect();
+        zeroize_slice(&mut seed, 0u8);
+        s
     }
 
     /// Sparse ternary secret: exactly `weight` nonzero coefficients (in the basis `X^x eta_w`), positions uniform
@@ -1284,16 +1304,19 @@ impl SecretKey {
     pub fn keygen_sparse(ring: &C127Ring, weight: usize, seeds: &SeedSource) -> Self {
         let rl = ring.rlen();
         assert!(weight <= rl);
-        let seed = seeds.draw(b"c127ctct/sk_sparse");
+        let mut seed = seeds.draw(b"c127ctct/sk_sparse");
         let mut st = stream(ds::KEYGEN, &seed, b"c127ctct_sk_sparse", &[weight as u64]);
-        // Partial Fisher-Yates over the positions.
+        // Partial Fisher-Yates over the positions, with branchless sign selection and volatile cleanup.
         let mut pos: Vec<u32> = (0..rl as u32).collect();
         let mut s = vec![0i8; rl];
         for i in 0..weight {
             let j = i + st.next_below((rl - i) as u64) as usize;
             pos.swap(i, j);
-            s[pos[i] as usize] = if st.next_byte() & 1 == 0 { 1 } else { -1 };
+            let sign = 1i8 - 2 * ((st.next_byte() & 1) as i8);
+            s[pos[i] as usize] = sign;
         }
+        zeroize_slice(&mut pos, 0u32);
+        zeroize_slice(&mut seed, 0u8);
         Self::from_coeffs(ring, s)
     }
 
@@ -1357,6 +1380,7 @@ impl SecretKey {
 }
 
 /// `k` `R`-ciphertexts `(b_k, a_k)` in the evaluation domain, `[prime][k * 18n + l * n + x]`.
+#[derive(Clone)]
 pub struct RVecCt {
     pub k: usize,
     pub b: Vec<Vec<u64>>,
@@ -1386,7 +1410,14 @@ pub fn out_bits() -> usize {
 
 impl RVecCt {
     pub fn wire_bytes(&self, ring: &C127Ring) -> usize {
-        let per = self.k * ring.rlen() * q_bytes();
+        let lvl = self.b.len();
+        assert!(lvl <= ring.pr.len());
+        let coeff_bytes = (ring.pr[..lvl]
+            .iter()
+            .map(|p| 64 - p.p.leading_zeros() as usize)
+            .sum::<usize>())
+        .div_ceil(8);
+        let per = self.k * ring.rlen() * coeff_bytes;
         if self.seed_a.is_some() { 32 + per } else { 2 * per }
     }
 
@@ -1579,8 +1610,33 @@ impl KsKey {
         let kp = layout.qp(layout.top());
         let specials = layout.specials.clone();
         let pmod = |j: usize| specials.iter().fold(1u64, |acc, &s| mulmod(acc, ring.pr[s].p % ring.pr[j].p, ring.pr[j].p));
-        let seed_a = seeds.draw(&[b"c127ctct/ksk_a/".as_slice(), label].concat());
-        let seed_e = seeds.draw(&[b"c127ctct/ksk_e/".as_slice(), label].concat());
+        let batch = sk.next_batch();
+        let shape_tag = match shape {
+            KeyShape::R => 1u64,
+            KeyShape::R2 => 2u64,
+        };
+        let raw_a = seeds.draw(&[b"c127ctct/ksk_a/".as_slice(), label].concat());
+        let mut raw_e = seeds.draw(&[b"c127ctct/ksk_e/".as_slice(), label].concat());
+        let mut ha = Ts::new(ds::SEED);
+        ha.absorb(&raw_a)
+            .absorb(b"c127ctct/ksk_batch_a")
+            .absorb_u64(label.len() as u64)
+            .absorb(label)
+            .absorb_u64(noise_mult)
+            .absorb_u64(shape_tag)
+            .absorb_u64(batch);
+        let seed_a = ha.digest();
+        let mut he = Ts::new(ds::NOISE);
+        he.absorb(&raw_e)
+            .absorb(b"c127ctct/ksk_batch_e")
+            .absorb_u64(label.len() as u64)
+            .absorb(label)
+            .absorb_u64(noise_mult)
+            .absorb_u64(shape_tag)
+            .absorb_u64(batch)
+            .absorb(&seed_a);
+        let mut seed_e = he.digest();
+        zeroize_slice(&mut raw_e, 0u8);
         let len = match shape {
             KeyShape::R => ring.rlen(),
             KeyShape::R2 => ring.r2len(),
@@ -1609,10 +1665,11 @@ impl KsKey {
                         let mut e = vec![0u64; len];
                         par_chunks_mut(&mut e, n, |row, dst| {
                             let mut tmp = vec![0i64; n];
-                            cbd1(&mut stream(ds::NOISE, &seed_e, b"c127ctct_ksk_e", &[i as u64, row as u64]), &mut tmp);
+                            cbd1(&mut stream(ds::NOISE, &seed_e, b"c127ctct_ksk_e", &[batch, i as u64, row as u64]), &mut tmp);
                             for (d, &v) in dst.iter_mut().zip(&tmp) {
                                 *d = pr.from_i128(noise_mult as i128 * v as i128);
                             }
+                            zeroize_slice(&mut tmp, 0i64);
                         });
                         match shape {
                             KeyShape::R => ring.fwd_r(j, &mut e),
@@ -1643,6 +1700,7 @@ impl KsKey {
                     .collect()
             })
             .collect();
+        zeroize_slice(&mut seed_e, 0u8);
         key.b = b;
         key
     }
@@ -1841,19 +1899,23 @@ impl<'r> C127CtCt<'r> {
         assert_eq!(slots.len(), k * rl);
         self.keys.sk.charge_samples((k * rl) as u64)?;
         let batch = self.keys.sk.next_batch();
-        let (raw_a, raw_e) = (seeds.draw(b"c127ctct/seed_a"), seeds.draw(b"c127ctct/seed_e"));
+        let (raw_a, mut raw_e) = (seeds.draw(b"c127ctct/seed_a"), seeds.draw(b"c127ctct/seed_e"));
         let mut ha = Ts::new(ds::SEED);
         ha.absorb(&raw_a).absorb(b"c127ctct/batch_a").absorb_u64(t_u64).absorb_u64(batch);
         let seed_a = ha.digest();
         let mut he = Ts::new(ds::NOISE);
         he.absorb(&raw_e).absorb(b"c127ctct/batch_e").absorb_u64(t_u64).absorb_u64(batch).absorb(&seed_a);
-        let seed_e = he.digest();
-        let coeffs: Vec<Vec<i64>> = par_map(k, |kk| {
+        let mut seed_e = he.digest();
+        zeroize_slice(&mut raw_e, 0u8);
+        let mut coeffs: Vec<Vec<i64>> = par_map(k, |kk| {
             let mut e = vec![0i64; rl];
             cbd1(&mut stream(ds::NOISE, &seed_e, b"c127ctct_e", &[t_u64, batch, kk as u64]), &mut e);
             let m = self.tm.encode(&slots[kk * rl..(kk + 1) * rl], n);
-            m.iter().zip(&e).map(|(&m, &e)| m + t * e).collect()
+            let out: Vec<i64> = m.iter().zip(&e).map(|(&m, &e)| m + t * e).collect();
+            zeroize_slice(&mut e, 0i64);
+            out
         });
+        zeroize_slice(&mut seed_e, 0u8);
         let a = RVecCt::expand_a(ring, &seed_a, k);
         let b = (0..ring.l)
             .map(|j| {
@@ -1866,10 +1928,14 @@ impl<'r> C127CtCt<'r> {
                     for ((d, &cv), (&av, &sv)) in row.iter_mut().zip(&c).zip(ak.iter().zip(&self.keys.sk.s_eval[j])) {
                         *d = pr.sub(cv, pr.mul(av, sv));
                     }
+                    zeroize_slice(&mut c, 0u64);
                 });
                 b
             })
             .collect();
+        for row in &mut coeffs {
+            zeroize_slice(row, 0i64);
+        }
         Ok(RVecCt { k, b, a, seed_a: Some(seed_a) })
     }
 
@@ -2987,25 +3053,31 @@ impl C127Ring {
         assert!(coeffs.len() == rl && lvl >= 1 && lvl <= self.l);
         sk.charge_samples(rl as u64)?;
         let batch = sk.next_batch();
-        let (raw_a, raw_e) = (seeds.draw(b"c127level/seed_a"), seeds.draw(b"c127level/seed_e"));
+        let (raw_a, mut raw_e) = (seeds.draw(b"c127level/seed_a"), seeds.draw(b"c127level/seed_e"));
         let mut ha = Ts::new(ds::SEED);
         ha.absorb(&raw_a).absorb(b"c127level/batch_a").absorb_u64(t).absorb_u64(batch);
         let seed_a = ha.digest();
         let mut he = Ts::new(ds::NOISE);
         he.absorb(&raw_e).absorb(b"c127level/batch_e").absorb_u64(t).absorb_u64(batch).absorb(&seed_a);
-        let seed_e = he.digest();
+        let mut seed_e = he.digest();
+        zeroize_slice(&mut raw_e, 0u8);
         let mut e = vec![0i64; rl];
         cbd1(&mut stream(ds::NOISE, &seed_e, b"c127level_e", &[t, batch]), &mut e);
-        let m: Vec<i128> = coeffs.iter().zip(&e).map(|(&c, &ev)| center_mod(c, t) + t as i128 * ev as i128).collect();
+        zeroize_slice(&mut seed_e, 0u8);
+        let mut m: Vec<i128> = coeffs.iter().zip(&e).map(|(&c, &ev)| center_mod(c, t) + t as i128 * ev as i128).collect();
+        zeroize_slice(&mut e, 0i64);
         let a = RVecCt::expand_a_level(self, &seed_a, 1, lvl);
         let b = (0..lvl)
             .map(|j| {
                 let pr = &self.pr[j];
                 let mut c: Vec<u64> = m.iter().map(|&v| pr.from_i128(v)).collect();
                 self.fwd_r(j, &mut c);
-                c.iter().zip(&a[j]).zip(&sk.s_eval[j]).map(|((&cv, &av), &sv)| pr.sub(cv, pr.mul(av, sv))).collect()
+                let out: Vec<u64> = c.iter().zip(&a[j]).zip(&sk.s_eval[j]).map(|((&cv, &av), &sv)| pr.sub(cv, pr.mul(av, sv))).collect();
+                zeroize_slice(&mut c, 0u64);
+                out
             })
             .collect();
+        zeroize_slice(&mut m, 0i128);
         Ok(LevelCt { b, a, t, scale: 1, bound: (1.5 * t as f64).log2() })
     }
 
@@ -3569,7 +3641,7 @@ mod tests {
                         }
                     }
                 }
-                // #tooth: dropping `c_3` (the `a_u ⊛ a_v` trace) breaks decryption.
+                // Falsifier: dropping `c_3` (the `a_u ⊛ a_v` trace) breaks decryption.
                 let zero = vec![vec![0u64; ring.r2len()]; ring.l];
                 let (bad, _) = fhe.decrypt_r2(&[&tc.c[0], &tc.c[1], &tc.c[2], &zero]);
                 assert_ne!(bad, p1);
@@ -3630,7 +3702,7 @@ mod tests {
                 let want_t: Vec<i64> = want.iter().map(|v| v.rem_euclid(tt)).collect();
                 assert_eq!(per_t[per_t.len() - 1].iter().map(|v| v.rem_euclid(tt)).collect::<Vec<_>>(), want_t);
 
-                // #tooth: the switch to `q_out` without the `t`-multiple correction (plain rounding of
+                // Falsifier: the switch to `q_out` without the `t`-multiple correction (plain rounding of
                 // `q_out c / q_0`) adds rounding that is not a multiple of `t` and breaks the plaintext.
                 let tc2 = fhe.tensor(&fhe.trace_w_rvec(&fhe.relinearize_extract(fhe.tensor(&ct_x, &ct_a), sh.r)), &ct_b);
                 let mut u = fhe.relin_accumulate(&tc2.c[2], &tc2.c[3]);
@@ -3659,18 +3731,18 @@ mod tests {
                 let (nv, _) = fhe.decrypt_out(&naive);
                 assert_ne!(fhe.decode_out(&nv, &sh), per_t[per_t.len() - 1], "plain rounding kept the plaintext");
 
-                // #tooth: a different secret key decrypts to garbage.
+                // Falsifier: a different secret key decrypts to garbage.
                 let other = C127CtCt::keygen(&ring, t, mode, &SeedSource::FixedForBenchmark(b"other-key"));
                 let (wrong, _) = other.decrypt_out(&out);
                 assert_ne!(other.decode_out(&wrong, &sh), per_t[per_t.len() - 1]);
-                // #tooth: `d_0` and `d_1` are live: one changed coefficient changes the message.
+                // Falsifier: `d_0` and `d_1` are live: one changed coefficient changes the message.
                 for comp in 0..2 {
                     let mut tampered = out.clone();
                     tampered.d[comp][7] = (tampered.d[comp][7] + (1 << 30)) % Q_OUT;
                     let (tw, _) = fhe.decrypt_out(&tampered);
                     assert_ne!(fhe.decode_out(&tw, &sh), per_t[per_t.len() - 1], "component {comp}");
                 }
-                // #tooth: the wire decoder rejects a non-canonical coefficient, a truncation and padding bits.
+                // Falsifier: the wire decoder rejects a non-canonical coefficient, a truncation and padding bits.
                 let mut bad = wire.clone();
                 bad[..5].fill(0xff);
                 assert!(OutCt::from_wire(&bad, ring.r2len()).is_err());
@@ -3690,7 +3762,7 @@ mod tests {
     #[test]
     fn orbit_untwist_rejects_wrong_keys_and_noise_not_divisible_by_n() {
         let ring = C127Ring::new(16);
-        let seeds = SeedSource::FixedForBenchmark(b"c127-orbit-tooth");
+        let seeds = SeedSource::FixedForBenchmark(b"c127-orbit-falsifier");
         let (sh, x, a, _, xa, _) = lora_case(&ring);
         let t = T_PRIMES[0];
         let mut fhe = C127CtCt::keygen(&ring, t, RelinMode::GaloisBsgs, &seeds);
@@ -3706,7 +3778,7 @@ mod tests {
             (0..sh.r).all(|zz| (0..sh.t_tok).all(|tok| (p[zz * rln + tok] - xa[tok * sh.r + zz]).rem_euclid(tt) == 0))
         };
         assert!(matches(&good));
-        // #tooth: one coefficient of a baby key, then of a giant key.
+        // Falsifier: one coefficient of a baby key, then of a giant key.
         let g = fhe.keys.galois.as_mut().unwrap();
         g.baby[1].b[0][0][3] = ring.pr[0].add(g.baby[1].b[0][0][3], ring.pr[0].ctx().to_mont(1 << 20));
         assert!(!matches(&summed(&fhe)), "tampered baby key went unnoticed");
@@ -3717,7 +3789,7 @@ mod tests {
         assert!(!g.giant.is_empty());
         g.giant[0].b[1][2][5] = ring.pr[2].add(g.giant[0].b[1][2][5], ring.pr[2].ctx().to_mont(1 << 40));
         assert!(!matches(&summed(&fhe)), "tampered giant key went unnoticed");
-        // #tooth: orbit keys whose noise is a multiple of `t` but not of `t n`. Reassembling `R2` divides the
+        // Falsifier: orbit keys whose noise is a multiple of `t` but not of `t n`. Reassembling `R2` divides the
         // orbit noise by `n` modulo `Q`, which destroys the plaintext.
         let two_n = 2 * n;
         let gk = fhe.keys.galois.as_mut().unwrap();
@@ -3981,7 +4053,7 @@ mod tests {
         assert_eq!(gamma_w(), 239);
         let all = |qs: u64| T_PRIMES.iter().all(|&t| [false, true].iter().all(|&gal| exact_fits(qs as u128, t as u128, gal)));
         assert!(all(Q_OUT));
-        // #tooth: the largest prime `= 1 mod 127 * 2048` below the threshold `2^37.903` does not fit.
+        // Falsifier: the largest prime `= 1 mod 127 * 2048` below the threshold `2^37.903` does not fit.
         let below = 256_951_699_457u64;
         assert!(is_prime(below) && (below - 1) % (127 * 2048) == 0 && !all(below));
         // The f64 runtime bound agrees in direction at the deployed prime.
@@ -3998,7 +4070,7 @@ mod tests {
             for t in T_PRIMES {
                 let b = noise_bound(N_SECURE, t, gamma_w(), mode, &sh);
                 assert!(b.stage2 < lq - 1.0 && b.out_q0 < lq0 - 1.0 && b.out < lqo - 1.0, "{mode:?} t={t}: {b:?}");
-                // #tooth: the bound is tight to a bit; an output prime of half the size would not fit.
+                // Falsifier: the bound is tight to a bit; an output prime of half the size would not fit.
                 assert!(b.out > lqo - 2.0, "{mode:?} t={t}: {b:?}");
                 assert!(b.stage1 <= b.relin && b.relin < b.trace && b.trace < b.stage2);
             }
@@ -4398,14 +4470,14 @@ mod tests {
         assert_eq!(ring.level_decrypt(&dense.sk, &ring.level_key_switch(&fresh, &to_dense, t)).0, m);
     }
 
-    /// #tooth: two consecutive `encrypt` calls under `SeedSource::FixedForBenchmark` produce independent `(a, e)`
+    /// Falsifier: two consecutive `encrypt` calls under `SeedSource::FixedForBenchmark` produce independent `(a, e)`
     /// (preventing two-time pad `b_x - b_a = m_x - m_a`), two distinct `T_PRIMES` instances produce independent
     /// `(s, a, e)`, and durable `RowLedger` persistence stops sample-cap exhaustion across key drop/reopen.
     #[test]
-    fn tooth_fixed_benchmark_never_reuses_nonce_or_secret_across_batches_or_t_and_enforces_cap() {
+    fn fixed_benchmark_never_reuses_nonce_or_secret_across_batches_or_t_and_enforces_cap() {
         let ring = C127Ring::new(8);
         let rl = ring.rlen();
-        let seeds = SeedSource::FixedForBenchmark(b"c127-nonce-reuse-tooth");
+        let seeds = SeedSource::FixedForBenchmark(b"c127-nonce-reuse-check");
         let fhe0 = C127CtCt::keygen(&ring, T_PRIMES[0], RelinMode::HybridR2, &seeds);
         let fhe1 = C127CtCt::keygen(&ring, T_PRIMES[1], RelinMode::HybridR2, &seeds);
 
@@ -4454,5 +4526,85 @@ mod tests {
         assert_eq!(reopened.keys.sk.samples_used(), C127_SAMPLE_CAP);
         assert!(reopened.try_encrypt(&m1, 1, &seeds).is_err(), "reopened key must preserve exhausted sample cap");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kskey_gen_layout_never_reuses_mask_or_leaks_target_diff_on_repeated_label() {
+        let chain = Chain::rns30(8, 3, 1);
+        let ring = C127Ring::with_chain(8, &chain);
+        let seeds = SeedSource::FixedForBenchmark(b"c127-ksk-nonce-reuse");
+        let sk = SecretKey::keygen_with_tag(&ring, 99, &seeds);
+        let lay = KsLayout::per_prime(&ring, ring.l);
+
+        let t1 = sk.automorphism(&ring, 5, 0);
+        let t2 = sk.automorphism(&ring, 5, 1);
+        assert_ne!(t1[0], t2[0]);
+
+        // Two switching keys generated with the EXACT same `(sk, seeds, label)` must advance `sk.next_batch()`
+        // so neither `seed_a` nor `seed_e` repeats; otherwise `b_1[0][0] - b_2[0][0]` would equal `P * (t1 - t2) mod q_0`!
+        let k1 = KsKey::gen_layout(&ring, &sk, 1, &t1, KeyShape::R, lay.clone(), &seeds, b"shared-ksk-label");
+        let k2 = KsKey::gen_layout(&ring, &sk, 1, &t2, KeyShape::R, lay, &seeds, b"shared-ksk-label");
+        assert_ne!(k1.seed_a, k2.seed_a, "KsKey::gen_layout reused seed_a across calls with identical label");
+        assert_ne!(k1.a_r[0][0], k2.a_r[0][0], "KsKey::gen_layout reused public mask a_r");
+
+        let pr0 = &ring.pr[0];
+        let p_sp = ring.pr[ring.specials[0]].p;
+        let g = pr0.ctx().to_mont(p_sp % pr0.p);
+        let leaked_diff: Vec<u64> = t1[0]
+            .iter()
+            .zip(&t2[0])
+            .map(|(&u, &v)| pr0.mul(g, pr0.sub(u, v)))
+            .collect();
+        let b_diff: Vec<u64> = k1.b[0][0]
+            .iter()
+            .zip(&k2.b[0][0])
+            .map(|(&u, &v)| pr0.sub(u, v))
+            .collect();
+        assert_ne!(b_diff, leaked_diff, "two-time-pad on KsKey leaked P * (t1 - t2) in cleartext");
+    }
+
+    #[test]
+    fn rvec_wire_bytes_tracks_active_rns_chain_and_level_and_zeroize_clears_slice() {
+        // Deployed 54-bit chain keeps exact 14 B/coeff (`(54 + 54) / 8 = 13.5 -> 14`).
+        let ring54 = C127Ring::new(8);
+        let rl54 = ring54.rlen();
+        let ct54 = RVecCt {
+            k: 2,
+            b: vec![vec![0u64; 2 * rl54]; 2],
+            a: vec![vec![0u64; 2 * rl54]; 2],
+            seed_a: Some([1u8; 32]),
+        };
+        assert_eq!(ct54.wire_bytes(&ring54), 32 + 2 * rl54 * q_bytes());
+
+        // 30-bit chain at L = 6 (180 bits -> 23 B/coeff) shrinks monotonically as limbs are rescaled.
+        let ring30 = C127Ring::with_chain(8, &Chain::rns30(8, 6, 2));
+        let rl30 = ring30.rlen();
+        let ct_l6 = RVecCt {
+            k: 3,
+            b: vec![vec![0u64; 3 * rl30]; 6],
+            a: vec![vec![0u64; 3 * rl30]; 6],
+            seed_a: None,
+        };
+        let ct_l2 = RVecCt {
+            k: 3,
+            b: vec![vec![0u64; 3 * rl30]; 2],
+            a: vec![vec![0u64; 3 * rl30]; 2],
+            seed_a: None,
+        };
+        let ct_l1 = RVecCt {
+            k: 3,
+            b: vec![vec![0u64; 3 * rl30]; 1],
+            a: vec![vec![0u64; 3 * rl30]; 1],
+            seed_a: None,
+        };
+        assert_eq!(ct_l6.wire_bytes(&ring30), 2 * 3 * rl30 * 23);
+        assert_eq!(ct_l2.wire_bytes(&ring30), 2 * 3 * rl30 * 8);
+        assert_eq!(ct_l1.wire_bytes(&ring30), 2 * 3 * rl30 * 4);
+        assert!(ct_l1.wire_bytes(&ring30) < ct_l2.wire_bytes(&ring30));
+        assert!(ct_l2.wire_bytes(&ring30) < ct_l6.wire_bytes(&ring30));
+
+        let mut secret_buf = vec![1i8, -1, 1, -1, 1];
+        zeroize_slice(&mut secret_buf, 0i8);
+        assert!(secret_buf.iter().all(|&v| v == 0));
     }
 }
