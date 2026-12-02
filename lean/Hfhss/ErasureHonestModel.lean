@@ -1,0 +1,1798 @@
+import Hfhss.SilentPcgAndRevocation
+import Hfhss.WeightRandomizer
+
+/-!
+# Honest Cryptographic Security Model of `ErasureReceipt` (`ErasureHonestModel.lean`)
+
+Mechanizes the exact cryptographic security and honest threat-model boundaries of
+`crates/dark-pcg-custody/src/verifiable_unlearn.rs` (`ErasureReceipt`), with zero magical thinking:
+
+1. **Constructive `FinFieldSpec Fp61Ext5` (`fp61Ext5Field`, `|Ext5| = p61^5 > 2^304`)**:
+   - Proves `mulFp61Ext5_assoc` and builds an explicit 5-step polynomial Euclidean GCD inverter
+     over `Fp61[X]`, discharging irreducibility of `X^5 - X - 5` via `SilentPcg.x5_x_5_irreducible_fp61`
+     to instantiate `FinFieldSpec Fp61Ext5` with `card = p61 ^ 5 > 2 ^ 304` (`0` custom axioms).
+2. **Constructive Forgery Falsifier on Unsigned Receipts (`unsigned_erasure_receipt_forgeable`)**:
+   - Models every check of `ErasureReceipt::verify_algebraic_core_only` (`verifiable_unlearn.rs:794-819`:
+     non-zero pairwise-distinct `commits`, `sum(y) ≠ 0`, unkeyed `erasure_transcript_tag`, and
+     `sum(pi_val) = sum(pi_mac) = sum(sigma) = 0` in `Fp61Ext5`).
+   - Explicitly constructs an offline forgery for ANY `(realm, target)`, ANY 3 distinct non-zero
+     `commits`, and ANY `pi[0], pi[1]` by setting `pi[2][k] := -(pi[0][k] + pi[1][k])` for
+     `k ∈ {0, 1, 3}` and `pi[2][2] := 1 - (pi[0][2] + pi[1][2])` — proving custodian signatures
+     and `prev_commits` chaining are mathematically mandatory.
+3. **1-of-3 Honest Deletion Information-Theoretic Unrecoverability (`one_honest_custodian_erasure_it_unrecoverable`)
+   & Honest RAM-Snapshot Boundaries**:
+   - Honest physical boundaries: `three_corrupt_snapshots_recover_target` (3-of-3 RAM snapshots
+     trivially reconstruct `tgt`) and `replicated_cnf_two_corrupt_recovers_target` (unpunctured
+     2-of-3 CNF shares allow 2 colluding parties to reconstruct `tgt`).
+   - Under **3-of-3 additive secret sharing** `(s_0, s_1, s_2)` over `Fp61` with zero-sum refresh
+     `ρ_0 + ρ_1 + ρ_2 = 0`, proves via an explicit two-sided finite bijection (`retargetSharing`)
+     that when **≥ 1 custodian `h : Fin 3` honestly deletes `tgt_h` and refreshes**, the joint view
+     of BOTH corrupt custodians — including pre-revocation RAM snapshots of their 2 shares of `tgt`
+     and aggregate shares, ALL THREE post-revocation live shares, and ALL THREE `ErasureReceipt`
+     deltas — has **identical `finCount` distribution for every `tgt, tgt' ∈ Fp61`**
+     (zero mutual information, posterior strictly uniform `1 / p61` over `Fp61`).
+4. **Signed & State-Chained `ErasureReceipt` Live-State Unlearning Soundness
+   (`signed_chained_erasure_blocks_lazy_and_stale`)**:
+   - Proves over concrete `Fp61Ext5` (`|Ext5| = p61^5 > 2^304`) that when all 3 registered
+     custodians sign `(realm, target, prev_commits, new_commits, receipt_digest)` and ≥ 1 custodian
+     is honest:
+     (a) stale `prev_commits` or unauthorized committees are rejected deterministically;
+     (b) any truthful-delta state discrepancy `δ ≠ 0` fails `sum(pi_val) = 0` except on at most
+         `1` of `p61^5` challenges (`< 2^-304`);
+     (c) any clever-liar `LazyRevocation` (skipping `-tgt`) or `StaleReplay` (forging `val_delta := ρ`
+         to pass `sum(pi_val) = 0` and `sum(pi_mac) = 0`) fails `StateMacCheck` (`sum(sigma) = 0`)
+         except on at most `1` of `p61^5` challenges / MAC keys (`≤ 1 / p61^5 < 2^-304`, and
+         jointly `≤ 2 / p61^5 < 2^-303` over `(c, D)`).
+-/
+
+namespace Hfhss.ErasureHonestModel
+
+open Lean.Grind
+open Hfhss
+open Hfhss.SilentPcg
+
+attribute [local instance] Semiring.natCast Ring.intCast
+
+/-! ## 1. Constructive `FinFieldSpec Fp61Ext5` (`|Ext5| = p61^5 > 2^304`) -/
+
+section Ext5Field
+
+theorem mulFp61Ext5_assoc (a b c : Fp61Ext5) :
+    mulFp61Ext5 (mulFp61Ext5 a b) c = mulFp61Ext5 a (mulFp61Ext5 b c) := by
+  unfold mulFp61Ext5
+  dsimp only
+  congr 1 <;> apply Fin.ext <;> dsimp
+  all_goals {
+    simp only [Nat.add_mod, Nat.mul_mod, Nat.mod_mod]
+    simp only [← Nat.mul_mod, ← Nat.add_mod]
+    apply congrArg (· % p61)
+    grind
+  }
+
+theorem addFp61Ext5_assoc (a b c : Fp61Ext5) :
+    addFp61Ext5 (addFp61Ext5 a b) c = addFp61Ext5 a (addFp61Ext5 b c) := by
+  cases a; cases b; cases c
+  simp [addFp61Ext5, fp61Field.add_assoc]
+
+theorem addFp61Ext5_comm (a b : Fp61Ext5) :
+    addFp61Ext5 a b = addFp61Ext5 b a := by
+  cases a; cases b
+  simp [addFp61Ext5, fp61Field.add_comm]
+
+theorem addFp61Ext5_zero (a : Fp61Ext5) :
+    addFp61Ext5 a zeroFp61Ext5 = a := by
+  cases a
+  unfold addFp61Ext5 zeroFp61Ext5
+  dsimp only
+  congr 1 <;> exact fp61Field.add_zero _
+
+theorem addFp61Ext5_neg (a : Fp61Ext5) :
+    addFp61Ext5 a (negFp61Ext5 a) = zeroFp61Ext5 := by
+  cases a
+  unfold addFp61Ext5 negFp61Ext5 zeroFp61Ext5
+  dsimp only
+  congr 1 <;> exact fp61Field.add_neg _
+
+theorem negFp61Ext5_add (a : Fp61Ext5) :
+    addFp61Ext5 (negFp61Ext5 a) a = zeroFp61Ext5 := by
+  rw [addFp61Ext5_comm, addFp61Ext5_neg]
+
+theorem oneFp61Ext5_ne_zero : oneFp61Ext5 ≠ zeroFp61Ext5 := by
+  intro h
+  exact fp61Field.one_ne_zero (congrArg Fp61Ext5.c0 h)
+
+theorem mulFp61Ext5_zero (a : Fp61Ext5) : mulFp61Ext5 a zeroFp61Ext5 = zeroFp61Ext5 := by
+  unfold mulFp61Ext5 zeroFp61Ext5
+  dsimp only
+  congr 1 <;> apply Fin.ext <;> simp
+
+/-- Base-`Fp61` scalar embedding `c ↦ (c, 0, 0, 0, 0)` into `Fp61Ext5`. -/
+def constExt5 (c : Fp61) : Fp61Ext5 :=
+  let z : Fp61 := ⟨0, p61_pos⟩
+  ⟨c, z, z, z, z⟩
+
+theorem constExt5_zero : constExt5 fp61Field.zero = zeroFp61Ext5 := rfl
+theorem constExt5_one : constExt5 fp61Field.one = oneFp61Ext5 := rfl
+
+theorem constExt5_add (a b : Fp61) :
+    constExt5 (fp61Field.add a b) = addFp61Ext5 (constExt5 a) (constExt5 b) := by
+  unfold constExt5 addFp61Ext5
+  dsimp only
+  have hz : fp61Field.add ⟨0, p61_pos⟩ ⟨0, p61_pos⟩ = ⟨0, p61_pos⟩ := fp61Field.add_zero _
+  rw [hz]
+
+theorem constExt5_neg (a : Fp61) :
+    constExt5 (fp61Field.neg a) = negFp61Ext5 (constExt5 a) := by
+  unfold constExt5 negFp61Ext5
+  dsimp only
+  have hz : fp61Field.neg ⟨0, p61_pos⟩ = ⟨0, p61_pos⟩ := SilentPcg.spec_neg_zero fp61Field
+  rw [hz]
+
+theorem constExt5_sub (a b : Fp61) :
+    constExt5 (fp61Field.sub a b) = subFp61Ext5 (constExt5 a) (constExt5 b) := by
+  rw [fp61Field.sub_eq_add_neg, constExt5_add, constExt5_neg]
+  rfl
+
+theorem constExt5_mul (a b : Fp61) :
+    constExt5 (fp61Field.mul a b) = mulFp61Ext5 (constExt5 a) (constExt5 b) := by
+  unfold constExt5 mulFp61Ext5 fp61Field mkPrimeFieldSpec
+  dsimp only
+  congr 1 <;> apply Fin.ext <;> simp
+
+/-- Natural power in `Fp61Ext5`. -/
+def npowExt5 (x : Fp61Ext5) : Nat → Fp61Ext5
+  | 0 => oneFp61Ext5
+  | n + 1 => mulFp61Ext5 (npowExt5 x n) x
+
+def natCastExt5 : Nat → Fp61Ext5
+  | 0 => zeroFp61Ext5
+  | n + 1 => addFp61Ext5 (natCastExt5 n) oneFp61Ext5
+
+def intCastExt5 : Int → Fp61Ext5
+  | .ofNat n => natCastExt5 n
+  | .negSucc n => negFp61Ext5 (natCastExt5 (n + 1))
+
+private theorem negFp61Ext5_zero : negFp61Ext5 zeroFp61Ext5 = zeroFp61Ext5 := by
+  have h := addFp61Ext5_neg zeroFp61Ext5
+  rw [addFp61Ext5_comm, addFp61Ext5_zero] at h
+  exact h
+
+private theorem negFp61Ext5_neg (a : Fp61Ext5) : negFp61Ext5 (negFp61Ext5 a) = a := by
+  have h1 := addFp61Ext5_neg (negFp61Ext5 a)
+  have h2 := congrArg (addFp61Ext5 a) h1
+  rw [← addFp61Ext5_assoc, addFp61Ext5_neg, addFp61Ext5_comm zeroFp61Ext5,
+      addFp61Ext5_zero, addFp61Ext5_zero] at h2
+  exact h2
+
+private theorem mulFp61Ext5_neg_left (a b : Fp61Ext5) :
+    mulFp61Ext5 (negFp61Ext5 a) b = negFp61Ext5 (mulFp61Ext5 a b) := by
+  have hsum : addFp61Ext5 (mulFp61Ext5 a b) (mulFp61Ext5 (negFp61Ext5 a) b) = zeroFp61Ext5 := by
+    rw [mulFp61Ext5_comm a b, mulFp61Ext5_comm (negFp61Ext5 a) b, ← mulFp61Ext5_left_distrib,
+        addFp61Ext5_neg, mulFp61Ext5_zero]
+  have h2 := congrArg (addFp61Ext5 (negFp61Ext5 (mulFp61Ext5 a b))) hsum
+  rw [← addFp61Ext5_assoc, negFp61Ext5_add, addFp61Ext5_comm zeroFp61Ext5,
+      addFp61Ext5_zero, addFp61Ext5_zero] at h2
+  exact h2
+
+/-- Reducible `Lean.Grind.CommRing` instance on `Fp61Ext5` (`GF(p61)[X]/(X^5 - X - 5)`). -/
+@[instance_reducible] def ext5CommRing : CommRing Fp61Ext5 where
+  add := addFp61Ext5
+  mul := mulFp61Ext5
+  neg := negFp61Ext5
+  sub := subFp61Ext5
+  natCast := ⟨natCastExt5⟩
+  ofNat := fun n => ⟨natCastExt5 n⟩
+  intCast := ⟨intCastExt5⟩
+  nsmul := ⟨fun n x => mulFp61Ext5 (natCastExt5 n) x⟩
+  zsmul := ⟨fun i x => mulFp61Ext5 (intCastExt5 i) x⟩
+  npow := ⟨npowExt5⟩
+  add_zero := addFp61Ext5_zero
+  add_comm := addFp61Ext5_comm
+  add_assoc := addFp61Ext5_assoc
+  mul_assoc := mulFp61Ext5_assoc
+  mul_comm := mulFp61Ext5_comm
+  mul_one := fun a => by
+    show mulFp61Ext5 a (addFp61Ext5 zeroFp61Ext5 oneFp61Ext5) = a
+    rw [addFp61Ext5_comm, addFp61Ext5_zero, mulFp61Ext5_one]
+  one_mul := fun a => by
+    show mulFp61Ext5 (addFp61Ext5 zeroFp61Ext5 oneFp61Ext5) a = a
+    rw [addFp61Ext5_comm, addFp61Ext5_zero, mulFp61Ext5_comm, mulFp61Ext5_one]
+  left_distrib := mulFp61Ext5_left_distrib
+  right_distrib := fun a b c => by
+    show mulFp61Ext5 (addFp61Ext5 a b) c = addFp61Ext5 (mulFp61Ext5 a c) (mulFp61Ext5 b c)
+    rw [mulFp61Ext5_comm, mulFp61Ext5_left_distrib, mulFp61Ext5_comm c a, mulFp61Ext5_comm c b]
+  zero_mul := fun a => by
+    show mulFp61Ext5 zeroFp61Ext5 a = zeroFp61Ext5
+    rw [mulFp61Ext5_comm, mulFp61Ext5_zero]
+  mul_zero := mulFp61Ext5_zero
+  pow_zero := fun _ => by
+    show oneFp61Ext5 = addFp61Ext5 zeroFp61Ext5 oneFp61Ext5
+    rw [addFp61Ext5_comm, addFp61Ext5_zero]
+  pow_succ := fun _ _ => rfl
+  ofNat_succ := fun n => by
+    show addFp61Ext5 (natCastExt5 n) oneFp61Ext5 =
+         addFp61Ext5 (natCastExt5 n) (addFp61Ext5 zeroFp61Ext5 oneFp61Ext5)
+    rw [addFp61Ext5_comm zeroFp61Ext5, addFp61Ext5_zero]
+  ofNat_eq_natCast := fun _ => rfl
+  nsmul_eq_natCast_mul := fun _ _ => rfl
+  neg_add_cancel := negFp61Ext5_add
+  sub_eq_add_neg := fun _ _ => rfl
+  neg_zsmul := fun i a => by
+    show mulFp61Ext5 (intCastExt5 (-i)) a = negFp61Ext5 (mulFp61Ext5 (intCastExt5 i) a)
+    rw [← mulFp61Ext5_neg_left]
+    congr 1
+    match i with
+    | .ofNat 0 => exact negFp61Ext5_zero.symm
+    | .ofNat (_ + 1) => rfl
+    | .negSucc _ => exact (negFp61Ext5_neg _).symm
+  zsmul_natCast_eq_nsmul := fun _ _ => rfl
+  intCast_ofNat := fun _ => rfl
+  intCast_neg := fun i => by
+    show intCastExt5 (-i) = negFp61Ext5 (intCastExt5 i)
+    match i with
+    | .ofNat 0 => exact negFp61Ext5_zero.symm
+    | .ofNat (_ + 1) => rfl
+    | .negSucc _ => exact (negFp61Ext5_neg _).symm
+
+attribute [local instance] ext5CommRing
+
+theorem ext5_one_eq : oneFp61Ext5 = (1 : Fp61Ext5) := by
+  show oneFp61Ext5 = addFp61Ext5 zeroFp61Ext5 oneFp61Ext5
+  rw [addFp61Ext5_comm, addFp61Ext5_zero]
+
+/-! ### Generic Polynomial Euclidean GCD over any Field `K` (`[CommRing K]`) -/
+
+section GenericPolyEuclid
+
+variable {K : Type} [CommRing K]
+
+private def pZeroK : Nat → K := fun _ => 0
+private def pOneK  : Nat → K := fun k => if k = 0 then 1 else 0
+private def pAddK (P Q : Nat → K) : Nat → K := fun k => P k + Q k
+private def pSubK (P Q : Nat → K) : Nat → K := fun k => P k - Q k
+private def pScaleK (c : K) (P : Nat → K) : Nat → K := fun k => c * P k
+private def pShiftK (s : Nat) (P : Nat → K) : Nat → K := fun k => if k < s then 0 else P (k - s)
+
+private def sumRangeK : Nat → (Nat → K) → K
+  | 0, _ => 0
+  | n + 1, f => sumRangeK n f + f n
+
+private theorem sumRangeK_zero : ∀ n, sumRangeK (K := K) n (fun _ => 0) = 0
+  | 0 => rfl
+  | n + 1 => by rw [sumRangeK, sumRangeK_zero n]; grind
+
+private theorem sumRangeK_add (f g : Nat → K) :
+    ∀ n, sumRangeK n (fun i => f i + g i) = sumRangeK n f + sumRangeK n g
+  | 0 => by simp only [sumRangeK]; grind
+  | n + 1 => by rw [sumRangeK, sumRangeK, sumRangeK, sumRangeK_add f g n]; grind
+
+private theorem sumRangeK_scale (c : K) (f : Nat → K) :
+    ∀ n, sumRangeK n (fun i => c * f i) = c * sumRangeK n f
+  | 0 => by simp only [sumRangeK]; grind
+  | n + 1 => by rw [sumRangeK, sumRangeK, sumRangeK_scale c f n]; grind
+
+private theorem sumRangeK_congr {n : Nat} {f g : Nat → K} (h : ∀ i, i < n → f i = g i) :
+    sumRangeK n f = sumRangeK n g := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    rw [sumRangeK, sumRangeK, ih (fun i hi => h i (by omega)), h n (by omega)]
+
+private def pMulK (P Q : Nat → K) : Nat → K :=
+  fun k => sumRangeK (k + 1) (fun i => P i * Q (k - i))
+
+private def DegLeK (d : Nat) (P : Nat → K) : Prop :=
+  ∀ k, d < k → P k = 0
+
+private theorem pMulK_pOne (G : Nat → K) : pMulK G pOneK = G := by
+  funext k
+  unfold pMulK pOneK
+  cases k with
+  | zero =>
+    simp only [sumRangeK, Nat.sub_self, ↓reduceIte]
+    grind
+  | succ k =>
+    rw [sumRangeK]
+    simp only [Nat.sub_self, ↓reduceIte]
+    have h0 : sumRangeK (k + 1) (fun i => G i * (if k + 1 - i = 0 then (1 : K) else 0)) = 0 := by
+      rw [sumRangeK_congr (g := fun _ => 0)]
+      · exact sumRangeK_zero (k + 1)
+      · intro i hi
+        have hne : k + 1 - i ≠ 0 := by omega
+        simp only [hne, ↓reduceIte]; grind
+    rw [h0]; grind
+
+private theorem pMulK_pZero (G : Nat → K) : pMulK G pZeroK = pZeroK := by
+  funext k
+  unfold pMulK pZeroK
+  rw [sumRangeK_congr (g := fun _ => 0)]
+  · exact sumRangeK_zero (k + 1)
+  · intro _ _; grind
+
+private theorem pMulK_add_right (G Q1 Q2 : Nat → K) :
+    pMulK G (pAddK Q1 Q2) = pAddK (pMulK G Q1) (pMulK G Q2) := by
+  funext k
+  unfold pMulK pAddK
+  rw [← sumRangeK_add]
+  exact sumRangeK_congr (fun _ _ => by grind)
+
+private theorem pMulK_scale_right (G : Nat → K) (c : K) (Q : Nat → K) :
+    pMulK G (pScaleK c Q) = pScaleK c (pMulK G Q) := by
+  funext k
+  unfold pMulK pScaleK
+  rw [← sumRangeK_scale]
+  exact sumRangeK_congr (fun _ _ => by grind)
+
+private theorem pMulK_shift1_right (G Q : Nat → K) :
+    pMulK G (pShiftK 1 Q) = pShiftK 1 (pMulK G Q) := by
+  funext k
+  cases k with
+  | zero =>
+    simp only [pMulK, pShiftK, sumRangeK, Nat.sub_zero, Nat.zero_lt_one, ↓reduceIte]
+    grind
+  | succ k =>
+    have hnl : ¬ (k + 1 < 1) := by omega
+    change pMulK G (pShiftK 1 Q) (k + 1) = (if k + 1 < 1 then 0 else pMulK G Q (k + 1 - 1))
+    simp only [hnl, ↓reduceIte, Nat.add_sub_cancel]
+    unfold pMulK pShiftK
+    rw [sumRangeK]
+    simp only [Nat.sub_self, Nat.zero_lt_one, ↓reduceIte]
+    have hrest : sumRangeK (k + 1) (fun i => G i * (if k + 1 - i < 1 then (0 : K) else Q (k + 1 - i - 1))) =
+                 sumRangeK (k + 1) (fun i => G i * Q (k - i)) := by
+      apply sumRangeK_congr
+      intro i hi
+      have h1 : ¬ (k + 1 - i < 1) := by omega
+      have h2 : k + 1 - i - 1 = k - i := by omega
+      simp [h1, h2]
+    rw [hrest]; grind
+
+private theorem pShiftK_add (a b : Nat) (Q : Nat → K) :
+    pShiftK a (pShiftK b Q) = pShiftK (a + b) Q := by
+  funext k
+  unfold pShiftK
+  by_cases ha : k < a
+  · have hab : k < a + b := by omega
+    simp [ha, hab]
+  · by_cases hab : k < a + b
+    · have hb : k - a < b := by omega
+      simp [ha, hab, hb]
+    · have hb : ¬ (k - a < b) := by omega
+      have hsub : k - a - b = k - (a + b) := by omega
+      simp [ha, hab, hb, hsub]
+
+private theorem pMulK_shift_right (G : Nat → K) :
+    ∀ (s : Nat) (Q : Nat → K), pMulK G (pShiftK s Q) = pShiftK s (pMulK G Q)
+  | 0, Q => by
+    have h0 : ∀ P : Nat → K, pShiftK 0 P = P := fun P => by funext k; simp [pShiftK]
+    rw [h0, h0]
+  | s + 1, Q => by
+    have hsp : pShiftK (s + 1) Q = pShiftK 1 (pShiftK s Q) := by
+      rw [pShiftK_add, Nat.add_comm 1 s]
+    have hsp2 : pShiftK (s + 1) (pMulK G Q) = pShiftK 1 (pShiftK s (pMulK G Q)) := by
+      rw [pShiftK_add, Nat.add_comm 1 s]
+    rw [hsp, pMulK_shift1_right, pMulK_shift_right G s Q, ← hsp2]
+
+private def DegDivK (G : Nat → K) (dQ : Nat) (A : Nat → K) : Prop :=
+  ∃ Q : Nat → K, DegLeK dQ Q ∧ A = pMulK G Q
+
+private theorem degDivK_mono {G : Nat → K} {d1 d2 : Nat} {A : Nat → K} (hle : d1 ≤ d2)
+    (h : DegDivK G d1 A) : DegDivK G d2 A := by
+  rcases h with ⟨Q, hQ, hA⟩
+  exact ⟨Q, fun k hk => hQ k (by omega), hA⟩
+
+private def sumRangeExt5 : Nat → (Nat → Fp61Ext5) → Fp61Ext5
+  | 0, _ => 0
+  | n + 1, f => sumRangeExt5 n f + f n
+
+private def evHom (emb : K → Fp61Ext5) (N : Nat) (P : Nat → K) : Fp61Ext5 :=
+  sumRangeExt5 N (fun k => emb (P k) * genXFp61Ext5 ^ k)
+
+private theorem evHom_eq_of_degLe (emb : K → Fp61Ext5) (hz : emb 0 = 0)
+    {P : Nat → K} {d : Nat} (hd : DegLeK d P) :
+    ∀ N, d < N → evHom emb N P = evHom emb (d + 1) P
+  | 0, h => by omega
+  | N + 1, h => by
+    by_cases heq : N = d
+    · subst heq; rfl
+    · have hgt : d < N := by omega
+      unfold evHom
+      rw [sumRangeExt5, hd N hgt, hz]
+      have h0 : sumRangeExt5 N (fun k => emb (P k) * genXFp61Ext5 ^ k) +
+                (0 : Fp61Ext5) * genXFp61Ext5 ^ N =
+                sumRangeExt5 N (fun k => emb (P k) * genXFp61Ext5 ^ k) := by grind
+      rw [h0]
+      exact evHom_eq_of_degLe emb hz hd N hgt
+
+private theorem evHom_sub (emb : K → Fp61Ext5) (hsub : ∀ x y, emb (x - y) = emb x - emb y)
+    (N : Nat) (P Q : Nat → K) :
+    evHom emb N (pSubK P Q) = evHom emb N P - evHom emb N Q := by
+  induction N with
+  | zero => simp only [evHom, sumRangeExt5]; grind
+  | succ N ih =>
+    unfold evHom at ih ⊢
+    rw [sumRangeExt5, sumRangeExt5, sumRangeExt5, ih]
+    have hc : emb (pSubK P Q N) = emb (P N) - emb (Q N) := hsub (P N) (Q N)
+    rw [hc]
+    grind
+
+private theorem evHom_scale (emb : K → Fp61Ext5) (hmul : ∀ x y, emb (x * y) = emb x * emb y)
+    (N : Nat) (c : K) (P : Nat → K) :
+    evHom emb N (pScaleK c P) = emb c * evHom emb N P := by
+  induction N with
+  | zero => simp only [evHom, sumRangeExt5]; grind
+  | succ N ih =>
+    unfold evHom at ih ⊢
+    rw [sumRangeExt5, sumRangeExt5, ih]
+    have hc : emb (pScaleK c P N) = emb c * emb (P N) := hmul c (P N)
+    rw [hc]
+    grind
+
+private theorem pow_add_ext5 (x : Fp61Ext5) (a : Nat) :
+    ∀ b : Nat, x ^ (a + b) = x ^ a * x ^ b
+  | 0 => by rw [Nat.add_zero]; grind
+  | b + 1 => by
+    rw [Nat.add_succ, Semiring.pow_succ, Semiring.pow_succ, pow_add_ext5 x a b]
+    grind
+
+private theorem evHom_shift (emb : K → Fp61Ext5) (hz : emb 0 = 0) (s : Nat) :
+    ∀ (m : Nat) (P : Nat → K), evHom emb (s + m) (pShiftK s P) = genXFp61Ext5 ^ s * evHom emb m P
+  | 0, P => by
+    have h0 : ∀ n, n ≤ s → evHom emb n (pShiftK s P) = 0 := by
+      intro n hn
+      induction n with
+      | zero => rfl
+      | succ n ihn =>
+        have hprev := ihn (by omega)
+        unfold evHom at hprev ⊢
+        rw [sumRangeExt5, hprev]
+        unfold pShiftK
+        have hlt : n < s := by omega
+        simp only [hlt, ↓reduceIte, hz]
+        grind
+    rw [Nat.add_zero, h0 s (Nat.le_refl s)]
+    simp only [evHom, sumRangeExt5]; grind
+  | m + 1, P => by
+    rw [show s + (m + 1) = (s + m) + 1 by omega]
+    have ih := evHom_shift emb hz s m P
+    unfold evHom at ih ⊢
+    rw [sumRangeExt5, sumRangeExt5, ih]
+    unfold pShiftK
+    have hlt : ¬ (s + m < s) := by omega
+    have hsub : s + m - s = m := by omega
+    simp only [hlt, ↓reduceIte, hsub, pow_add_ext5 genXFp61Ext5 s m]
+    grind
+
+private def InIdealK (emb : K → Fp61Ext5) (a : Fp61Ext5) (d : Nat) (P : Nat → K) : Prop :=
+  DegLeK d P ∧ ∃ u : Fp61Ext5, evHom emb (d + 1) P = u * a
+
+private theorem inIdealK_change_deg (emb : K → Fp61Ext5) (hz : emb 0 = 0)
+    {a : Fp61Ext5} {d1 d2 : Nat} {P : Nat → K}
+    (hd2 : DegLeK d2 P) (h : InIdealK emb a d1 P) : InIdealK emb a d2 P := by
+  obtain ⟨hd1, u, hu⟩ := h
+  refine ⟨hd2, u, ?_⟩
+  rcases Nat.le_total d1 d2 with hle | hle
+  · rw [evHom_eq_of_degLe emb hz hd1 (d2 + 1) (by omega)]; exact hu
+  · rw [← evHom_eq_of_degLe emb hz hd2 (d1 + 1) (by omega)]; exact hu
+
+private def cancelStepK (finv : K → K) (dB : Nat) (B : Nat → K) (degIdx : Nat) (A : Nat → K) : Nat → K :=
+  let s := degIdx - dB
+  let c := A degIdx * finv (B dB)
+  pSubK A (pScaleK c (pShiftK s B))
+
+private theorem cancelStepK_props (finv : K → K) (hinv : ∀ x : K, x ≠ 0 → finv x * x = 1)
+    (emb : K → Fp61Ext5) (hz : emb 0 = 0)
+    (hsub_emb : ∀ x y, emb (x - y) = emb x - emb y)
+    (hmul_emb : ∀ x y, emb (x * y) = emb x * emb y)
+    {a : Fp61Ext5} {dB degIdx : Nat} {B A : Nat → K}
+    (hB_nz : B dB ≠ 0) (hle : dB ≤ degIdx)
+    (hA : InIdealK emb a degIdx A) (hB : InIdealK emb a dB B) :
+    let A' := cancelStepK finv dB B degIdx A
+    (∀ k, degIdx ≤ k → A' k = 0) ∧
+    (∃ u : Fp61Ext5, evHom emb (degIdx + 1) A' = u * a) ∧
+    (∀ (G : Nat → K) (dG dMax : Nat), dG ≤ dB → degIdx ≤ dMax →
+      DegDivK G (dB - dG) B → DegDivK G (dMax - dG) A' → DegDivK G (dMax - dG) A) := by
+  intro A'
+  obtain ⟨hdA, uA, huA⟩ := hA
+  obtain ⟨hdB, uB, huB⟩ := hB
+  let s := degIdx - dB
+  let c := A degIdx * finv (B dB)
+  refine ⟨?_, ?_, ?_⟩
+  · intro k hk
+    dsimp only [A', cancelStepK, pSubK, pScaleK, pShiftK]
+    by_cases hkeq : k = degIdx
+    · subst hkeq
+      have hlt : ¬ (k < k - dB) := by omega
+      have hsub : k - (k - dB) = dB := by omega
+      simp only [hlt, ↓reduceIte, hsub]
+      have hassoc : A k * finv (B dB) * B dB = A k * (finv (B dB) * B dB) := by grind
+      rw [hassoc, hinv (B dB) hB_nz]
+      grind
+    · have hkgt : degIdx < k := by omega
+      have hAk : A k = 0 := hdA k hkgt
+      have hks : ¬ (k < degIdx - dB) := by omega
+      have hBk : B (k - (degIdx - dB)) = 0 := hdB _ (by omega)
+      simp only [hks, ↓reduceIte, hAk, hBk]
+      grind
+  · dsimp only [A', cancelStepK]
+    rw [evHom_sub emb hsub_emb, evHom_scale emb hmul_emb]
+    have hsplit : degIdx + 1 = s + (dB + 1) := by dsimp [s]; omega
+    rw [hsplit, evHom_shift emb hz s (dB + 1) B, ← hsplit, huA, huB]
+    exact ⟨uA - emb c * genXFp61Ext5 ^ s * uB, by grind⟩
+  · intro G dG dMax hdG hdMax ⟨QB, hQB, hBeq⟩ ⟨QA', hQA', hA'eq⟩
+    refine ⟨pAddK QA' (pScaleK c (pShiftK s QB)), ?_, ?_⟩
+    · intro k hk
+      unfold pAddK pScaleK pShiftK
+      rw [hQA' k hk]
+      by_cases hks : k < s
+      · simp only [hks, ↓reduceIte]; grind
+      · simp only [hks, ↓reduceIte]
+        rw [hQB (k - s) (by dsimp [s] at *; omega)]
+        grind
+    · rw [pMulK_add_right, pMulK_scale_right, pMulK_shift_right, ← hA'eq, ← hBeq]
+      funext k
+      dsimp only [A', cancelStepK, pAddK, pSubK]
+      grind
+
+private def pRemAuxK (finv : K → K) (dB : Nat) (B : Nat → K) : Nat → (Nat → K) → (Nat → K)
+  | 0, A => if dB = 0 then cancelStepK finv 0 B 0 A else A
+  | m + 1, A =>
+    if dB ≤ m + 1 then pRemAuxK finv dB B m (cancelStepK finv dB B (m + 1) A)
+    else A
+
+private theorem pRemAuxK_spec (finv : K → K) (hinv : ∀ x : K, x ≠ 0 → finv x * x = 1)
+    (emb : K → Fp61Ext5) (hz : emb 0 = 0)
+    (hsub_emb : ∀ x y, emb (x - y) = emb x - emb y)
+    (hmul_emb : ∀ x y, emb (x * y) = emb x * emb y)
+    {a : Fp61Ext5} {dB : Nat} {B : Nat → K}
+    (hB_nz : B dB ≠ 0) (hB : InIdealK emb a dB B) :
+    ∀ (dA : Nat) (A : Nat → K), InIdealK emb a dA A →
+      let R := pRemAuxK finv dB B dA A
+      (dB = 0 → ∀ k, R k = 0) ∧
+      (0 < dB → InIdealK emb a (dB - 1) R) ∧
+      (∀ (G : Nat → K) (dG dMax : Nat), dG ≤ dB → dA ≤ dMax →
+        DegDivK G (dB - dG) B → DegDivK G (dMax - dG) R → DegDivK G (dMax - dG) A)
+  | 0, A, hA => by
+    by_cases hd0 : dB = 0
+    · subst hd0
+      rw [pRemAuxK, ite_eq_left_iff.mpr (fun h => absurd rfl h)]
+      obtain ⟨hkill, _, hdiv⟩ := cancelStepK_props finv hinv emb hz hsub_emb hmul_emb hB_nz (Nat.le_refl 0) hA hB
+      refine ⟨fun _ k => hkill k (Nat.zero_le k), fun h => by omega, ?_⟩
+      intro G dG dMax hdG hdMax hdivB hdivR
+      exact hdiv G dG dMax hdG hdMax hdivB hdivR
+    · rw [pRemAuxK, ite_eq_right_iff.mpr (fun h => absurd h hd0)]
+      refine ⟨fun h => absurd h hd0, fun _ => ?_, fun _ _ _ _ _ _ hdivR => hdivR⟩
+      exact inIdealK_change_deg emb hz (fun k hk => hA.1 k (by omega)) hA
+  | m + 1, A, hA => by
+    by_cases hle : dB ≤ m + 1
+    · rw [pRemAuxK, ite_eq_left_iff.mpr (fun h => absurd hle h)]
+      obtain ⟨hkill, ⟨u', hu'⟩, hdiv_step⟩ :=
+        cancelStepK_props finv hinv emb hz hsub_emb hmul_emb hB_nz hle hA hB
+      let A' := cancelStepK finv dB B (m + 1) A
+      have hdegA' : DegLeK m A' := fun k hk => hkill k (by omega)
+      have hdegA'1 : DegLeK (m + 1) A' := fun k hk => hkill k (by omega)
+      have hA'1 : InIdealK emb a (m + 1) A' := ⟨hdegA'1, ⟨u', hu'⟩⟩
+      have hA' : InIdealK emb a m A' := inIdealK_change_deg emb hz hdegA' hA'1
+      obtain ⟨ih0, ihpos, ihdiv⟩ := pRemAuxK_spec finv hinv emb hz hsub_emb hmul_emb hB_nz hB m A' hA'
+      refine ⟨ih0, ihpos, ?_⟩
+      intro G dG dMax hdG hdMax hdivB hdivR
+      have hdivA' := ihdiv G dG dMax hdG (by omega) hdivB hdivR
+      exact hdiv_step G dG dMax hdG hdMax hdivB hdivA'
+    · rw [pRemAuxK, ite_eq_right_iff.mpr (fun h => absurd h hle)]
+      refine ⟨fun hd0 => by omega, fun _ => ?_, fun _ _ _ _ _ _ hdivR => hdivR⟩
+      exact inIdealK_change_deg emb hz (fun k hk => hA.1 k (by omega)) hA
+
+private def findDegK [DecidableEq K] : Nat → (Nat → K) → Option Nat
+  | 0, P => if P 0 == 0 then none else some 0
+  | d + 1, P => if P (d + 1) == 0 then findDegK d P else some (d + 1)
+
+private theorem findDegK_le [DecidableEq K] : ∀ (D : Nat) (P : Nat → K) (m : Nat), findDegK D P = some m → m ≤ D
+  | 0, P, m, h => by
+    unfold findDegK at h
+    by_cases hz : P 0 == 0 <;> simp [hz] at h; omega
+  | D + 1, P, m, h => by
+    unfold findDegK at h
+    by_cases hz : P (D + 1) == 0
+    · simp only [hz, ↓reduceIte] at h
+      exact Nat.le_trans (findDegK_le D P m h) (Nat.le_succ D)
+    · simp only [hz, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at h
+      omega
+
+private theorem findDegK_spec [DecidableEq K] :
+    ∀ (D : Nat) (P : Nat → K), DegLeK D P →
+      match findDegK D P with
+      | none => P = pZeroK
+      | some m => m ≤ D ∧ DegLeK m P ∧ P m ≠ 0
+  | 0, P, hdeg => by
+    unfold findDegK
+    by_cases h0 : P 0 = 0
+    · simp only [h0, BEq.rfl, ↓reduceIte]
+      funext k
+      by_cases hk : k = 0
+      · subst hk; exact h0
+      · exact hdeg k (by omega)
+    · have hb : (P 0 == 0) = false := beq_false_of_ne h0
+      simp only [hb, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨Nat.le_refl 0, hdeg, h0⟩
+  | d + 1, P, hdeg => by
+    unfold findDegK
+    by_cases htop : P (d + 1) = 0
+    · simp only [htop, BEq.rfl, ↓reduceIte]
+      have hdeg' : DegLeK d P := by
+        intro k hk
+        by_cases hkeq : k = d + 1
+        · subst hkeq; exact htop
+        · exact hdeg k (by omega)
+      have ih := findDegK_spec d P hdeg'
+      cases hfd : findDegK d P with
+      | none => rw [hfd] at ih; exact ih
+      | some m =>
+        rw [hfd] at ih
+        exact ⟨by omega, ih.2.1, ih.2.2⟩
+    · have hb : (P (d + 1) == 0) = false := beq_false_of_ne htop
+      simp only [hb, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨Nat.le_refl (d + 1), hdeg, htop⟩
+
+private def pGcdK [DecidableEq K] (finv : K → K) (dB dA : Nat) (A B : Nat → K) : Nat × (Nat → K) :=
+  let R := pRemAuxK finv dB B dA A
+  if _ : dB = 0 then (0, B)
+  else
+    match hfd : findDegK (dB - 1) R with
+    | none => (dB, B)
+    | some dR =>
+      have _ : dR < dB := by
+        have := findDegK_le (dB - 1) R dR hfd
+        omega
+      pGcdK finv dR dB B R
+termination_by dB
+
+private theorem pGcdK_spec [DecidableEq K] (finv : K → K) (hinv : ∀ x : K, x ≠ 0 → finv x * x = 1)
+    (emb : K → Fp61Ext5) (hz : emb 0 = 0)
+    (hsub_emb : ∀ x y, emb (x - y) = emb x - emb y)
+    (hmul_emb : ∀ x y, emb (x * y) = emb x * emb y)
+    {a : Fp61Ext5} (dB dA : Nat) (A B : Nat → K)
+    (hle : dB ≤ dA) (hB_nz : B dB ≠ 0)
+    (hA : InIdealK emb a dA A) (hB : InIdealK emb a dB B) :
+    let (dG, G) := pGcdK finv dB dA A B
+    dG ≤ dB ∧ G dG ≠ 0 ∧ InIdealK emb a dG G ∧ DegDivK G (dA - dG) A ∧ DegDivK G (dB - dG) B := by
+  rw [pGcdK]
+  obtain ⟨h0_rem, hpos_rem, hdiv_rem⟩ :=
+    pRemAuxK_spec finv hinv emb hz hsub_emb hmul_emb hB_nz hB dA A hA
+  let R := pRemAuxK finv dB B dA A
+  by_cases hd0 : dB = 0
+  · simp only [hd0, ↓reduceDIte]
+    subst hd0
+    have hR0 : R = pZeroK := funext (h0_rem rfl)
+    have hdivR : DegDivK B (dA - 0) R := ⟨pZeroK, fun _ _ => rfl, by rw [hR0, pMulK_pZero]⟩
+    have hdivB : DegDivK B 0 B := ⟨pOneK, fun k hk => by simp [pOneK]; omega, (pMulK_pOne B).symm⟩
+    exact ⟨Nat.le_refl 0, hB_nz, hB, hdiv_rem B 0 dA (Nat.le_refl 0) (Nat.le_refl dA) hdivB hdivR, hdivB⟩
+  · simp only [hd0, ↓reduceDIte]
+    have hpos : 0 < dB := by omega
+    have hR_id : InIdealK emb a (dB - 1) R := hpos_rem hpos
+    have hfspec := findDegK_spec (dB - 1) R hR_id.1
+    cases hfd : findDegK (dB - 1) R with
+    | none =>
+      rw [hfd] at hfspec
+      dsimp only
+      have hdivR : DegDivK B (dA - dB) R := ⟨pZeroK, fun _ _ => rfl, by rw [hfspec, pMulK_pZero]⟩
+      have hdivB : DegDivK B (dB - dB) B := ⟨pOneK, by simp [DegLeK, pOneK]; omega, (pMulK_pOne B).symm⟩
+      exact ⟨Nat.le_refl dB, hB_nz, hB, hdiv_rem B dB dA (Nat.le_refl dB) (Nat.le_refl dA) hdivB hdivR, hdivB⟩
+    | some dR =>
+      rw [hfd] at hfspec
+      dsimp only
+      obtain ⟨hdR_le, hdR_deg, hR_nz⟩ := hfspec
+      have _ : dR < dB := by omega
+      have hR_id' : InIdealK emb a dR R := inIdealK_change_deg emb hz hdR_deg hR_id
+      have hrec := pGcdK_spec finv hinv emb hz hsub_emb hmul_emb dR dB B R (by omega) hR_nz hB hR_id'
+      rcases hp : pGcdK finv dR dB B R with ⟨dG, G⟩
+      rw [hp] at hrec
+      obtain ⟨hdG_le, hG_nz, hG_id, hdivB, hdivR_dB⟩ := hrec
+      have hdivR_dA : DegDivK G (dA - dG) R := degDivK_mono (by omega) hdivR_dB
+      have hdivA := hdiv_rem G dG dA (by omega) (Nat.le_refl dA) hdivB hdivR_dA
+      exact ⟨by omega, hG_nz, hG_id, hdivA, hdivB⟩
+termination_by dB
+
+private def modPolyX5K : Nat → K
+  | 0 => -(5 : K)
+  | 1 => -(1 : K)
+  | 5 => (1 : K)
+  | _ => 0
+
+/-- Generic monic-factor coefficient extraction over `K` (avoids calling `grind` on concrete `Fp61`!). -/
+private theorem modPolyX5K_factor_eqs (finv : K → K) (hinv : ∀ x : K, x ≠ 0 → finv x * x = 1)
+    {dG : Nat} {G QM : Nat → K}
+    (hdG_le : dG ≤ 4) (hG_nz : G dG ≠ 0)
+    (hdegG : DegLeK dG G) (hdegQ : DegLeK (5 - dG) QM)
+    (hfac : modPolyX5K (K := K) = pMulK G QM) :
+    dG = 0 ∨
+    (∃ r h0 h1 h2 h3 : K,
+      h3 + r = 0 ∧ h2 + r * h3 = 0 ∧ h1 + r * h2 = 0 ∧ h0 + r * h1 + 1 = 0 ∧ r * h0 + 5 = 0) ∨
+    (∃ b c g0 g1 g2 : K,
+      g2 + b = 0 ∧ g1 + b * g2 + c = 0 ∧ g0 + b * g1 + c * g2 = 0 ∧
+      b * g0 + c * g1 + 1 = 0 ∧ c * g0 + 5 = 0) := by
+  let c := finv (G dG)
+  let Gm := pScaleK c G
+  let Qm := pScaleK (G dG) QM
+  have hGm_mon : Gm dG = 1 := by dsimp [Gm, pScaleK, c]; exact hinv (G dG) hG_nz
+  have hfac_m : ∀ k, modPolyX5K (K := K) k = pMulK Gm Qm k := by
+    intro k
+    have hk := congrFun hfac k
+    rw [hk]
+    unfold pMulK Gm Qm pScaleK
+    apply sumRangeK_congr
+    intro i _
+    have hcan : (c * G i) * (G dG * QM (k - i)) = (c * G dG) * (G i * QM (k - i)) := by grind
+    have hc1 : c * G dG = 1 := hinv (G dG) hG_nz
+    rw [hcan, hc1]
+    grind
+  have hdegGm : DegLeK dG Gm := fun k hk => by dsimp [Gm, pScaleK]; rw [hdegG k hk]; grind
+  have hdegQm : DegLeK (5 - dG) Qm := fun k hk => by dsimp [Qm, pScaleK]; rw [hdegQ k hk]; grind
+  have hQm_mon : Qm (5 - dG) = 1 := by
+    have h5 := hfac_m 5
+    have hm5 : modPolyX5K (K := K) 5 = 1 := rfl
+    rw [hm5] at h5
+    unfold pMulK at h5
+    have honly : ∀ n, n ≤ 6 →
+        sumRangeK n (fun i => Gm i * Qm (5 - i)) =
+          if dG < n then Gm dG * Qm (5 - dG) else 0 := by
+      intro n hn
+      induction n with
+      | zero => simp [sumRangeK]
+      | succ n ihn =>
+        rw [sumRangeK, ihn (by omega)]
+        by_cases hlt : dG < n
+        · have hlt' : dG < n + 1 := by omega
+          rw [ite_eq_left_iff.mpr (fun h => absurd hlt h),
+              ite_eq_left_iff.mpr (fun h => absurd hlt' h),
+              hdegGm n hlt]
+          grind
+        · by_cases heq : n = dG
+          · subst heq
+            have hnlt : ¬ (n < n) := Nat.lt_irrefl n
+            have hlt1 : n < n + 1 := by omega
+            rw [ite_eq_right_iff.mpr (fun h => absurd h hnlt),
+                ite_eq_left_iff.mpr (fun h => absurd hlt1 h)]
+            grind
+          · have hnlt : ¬ (dG < n) := hlt
+            have hnlt1 : ¬ (dG < n + 1) := by omega
+            have h5n : 5 - dG < 5 - n := by omega
+            rw [ite_eq_right_iff.mpr (fun h => absurd h hnlt),
+                ite_eq_right_iff.mpr (fun h => absurd h hnlt1),
+                hdegQm (5 - n) h5n]
+            grind
+    rw [honly 6 (Nat.le_refl 6)] at h5
+    have hlt6 : dG < 6 := by omega
+    rw [ite_eq_left_iff.mpr (fun h => absurd hlt6 h), hGm_mon] at h5
+    grind
+  have hdG_cases : dG = 0 ∨ dG = 1 ∨ dG = 2 ∨ dG = 3 ∨ dG = 4 := by omega
+  rcases hdG_cases with rfl | rfl | rfl | rfl | rfl
+  · exact Or.inl rfl
+  · right; left
+    have e4 := hfac_m 4; have e3 := hfac_m 3; have e2 := hfac_m 2; have e1 := hfac_m 1; have e0 := hfac_m 0
+    dsimp only [modPolyX5K, pMulK, sumRangeK] at hQm_mon e4 e3 e2 e1 e0
+    rw [hdegGm 2 (by decide), hdegGm 3 (by decide), hdegGm 4 (by decide)] at e4
+    rw [hdegGm 2 (by decide), hdegGm 3 (by decide)] at e3
+    rw [hdegGm 2 (by decide)] at e2
+    rw [hGm_mon] at e4 e3 e2 e1
+    rw [hQm_mon] at e4
+    exact ⟨Gm 0, Qm 0, Qm 1, Qm 2, Qm 3, by grind, by grind, by grind, by grind, by grind⟩
+  · right; right
+    have e4 := hfac_m 4; have e3 := hfac_m 3; have e2 := hfac_m 2; have e1 := hfac_m 1; have e0 := hfac_m 0
+    dsimp only [modPolyX5K, pMulK, sumRangeK] at hdegQm hQm_mon e4 e3 e2 e1 e0
+    rw [hdegGm 3 (by decide), hdegGm 4 (by decide), hdegQm 4 (by decide)] at e4
+    rw [hdegGm 3 (by decide)] at e3
+    rw [hGm_mon] at e4 e3 e2
+    rw [hQm_mon] at e4 e3
+    exact ⟨Gm 1, Gm 0, Qm 0, Qm 1, Qm 2, by grind, by grind, by grind, by grind, by grind⟩
+  · right; right
+    have e4 := hfac_m 4; have e3 := hfac_m 3; have e2 := hfac_m 2; have e1 := hfac_m 1; have e0 := hfac_m 0
+    dsimp only [modPolyX5K, pMulK, sumRangeK] at hdegQm hQm_mon e4 e3 e2 e1 e0
+    rw [hdegGm 4 (by decide), hdegQm 3 (by decide), hdegQm 4 (by decide)] at e4
+    rw [hdegQm 3 (by decide)] at e3
+    rw [hGm_mon] at e4 e3
+    rw [hQm_mon] at e4 e3 e2
+    exact ⟨Qm 1, Qm 0, Gm 0, Gm 1, Gm 2, by grind, by grind, by grind, by grind, by grind⟩
+  · right; left
+    have e4 := hfac_m 4; have e3 := hfac_m 3; have e2 := hfac_m 2; have e1 := hfac_m 1; have e0 := hfac_m 0
+    dsimp only [modPolyX5K, pMulK, sumRangeK] at hdegQm hQm_mon e4 e3 e2 e1 e0
+    rw [hdegQm 2 (by decide), hdegQm 3 (by decide), hdegQm 4 (by decide)] at e4
+    rw [hdegQm 2 (by decide), hdegQm 3 (by decide)] at e3
+    rw [hdegQm 2 (by decide)] at e2
+    rw [hGm_mon] at e4
+    rw [hQm_mon] at e4 e3 e2 e1
+    exact ⟨Qm 0, Gm 0, Gm 1, Gm 2, Gm 3, by grind, by grind, by grind, by grind, by grind⟩
+
+end GenericPolyEuclid
+
+/-! ### Instantiating `GenericPolyEuclid` at `K = Fp61` -/
+
+section InstantiateFp61
+
+private def polyOfExt5 (a : Fp61Ext5) : Nat → Fp61
+  | 0 => a.c0
+  | 1 => a.c1
+  | 2 => a.c2
+  | 3 => a.c3
+  | 4 => a.c4
+  | _ => fp61Field.zero
+
+private theorem fp61_finv_mul (x : Fp61) (hx : x ≠ fp61Field.zero) :
+    fp61Field.mul (fp61Field.inv x) x = (letI := SilentPcg.toCommRing fp61Field; (1 : Fp61)) := by
+  rw [fp61Field.mul_comm, fp61Field.mul_inv_cancel x hx]
+  exact SilentPcg.spec_one_eq fp61Field
+
+private theorem fp61_val_natE_five : (SilentPcg.natE fp61Field 5).val = 5 := by
+  rw [SilentPcg.natE_fp61]
+  dsimp only
+  rw [p61_eq_dec]
+
+private theorem genX_pow5_eq :
+    genXFp61Ext5 ^ 5 = genXFp61Ext5 + constExt5 (SilentPcg.natE fp61Field 5) := by
+  show npowExt5 genXFp61Ext5 5 = addFp61Ext5 genXFp61Ext5 (constExt5 (SilentPcg.natE fp61Field 5))
+  simp only [npowExt5, constExt5, genXFp61Ext5, oneFp61Ext5, mulFp61Ext5, addFp61Ext5,
+             fp61Field, mkPrimeFieldSpec]
+  congr 1 <;> apply Fin.ext <;> dsimp <;> rw [fp61_val_natE_five, p61_eq_dec] <;> decide
+
+/-- Every nonzero `a : Fp61Ext5` has a multiplicative inverse in `Fp61Ext5`. -/
+theorem fp61Ext5_exists_inv (a : Fp61Ext5) (ha : a ≠ zeroFp61Ext5) :
+    ∃ b : Fp61Ext5, mulFp61Ext5 a b = oneFp61Ext5 := by
+  let R61 : CommRing Fp61 := SilentPcg.toCommRing fp61Field
+  have hdeg_pa : @DegLeK Fp61 R61 4 (polyOfExt5 a) := by
+    intro k hk; unfold polyOfExt5; split <;> first | omega | rfl
+  have hpa_id : @InIdealK Fp61 R61 constExt5 a 4 (polyOfExt5 a) := by
+    refine ⟨hdeg_pa, 1, ?_⟩
+    cases a with | mk c0 c1 c2 c3 c4 =>
+    have hev : evHom constExt5 5 (polyOfExt5 ⟨c0, c1, c2, c3, c4⟩) = ⟨c0, c1, c2, c3, c4⟩ := by
+      unfold evHom
+      simp only [sumRangeExt5, polyOfExt5]
+      show addFp61Ext5
+        (addFp61Ext5
+          (addFp61Ext5
+            (addFp61Ext5
+              (addFp61Ext5 zeroFp61Ext5 (mulFp61Ext5 (constExt5 c0) (npowExt5 genXFp61Ext5 0)))
+              (mulFp61Ext5 (constExt5 c1) (npowExt5 genXFp61Ext5 1)))
+            (mulFp61Ext5 (constExt5 c2) (npowExt5 genXFp61Ext5 2)))
+          (mulFp61Ext5 (constExt5 c3) (npowExt5 genXFp61Ext5 3)))
+        (mulFp61Ext5 (constExt5 c4) (npowExt5 genXFp61Ext5 4)) = ⟨c0, c1, c2, c3, c4⟩
+      simp only [npowExt5, constExt5, genXFp61Ext5, oneFp61Ext5, zeroFp61Ext5,
+                 mulFp61Ext5, addFp61Ext5, fp61Field, mkPrimeFieldSpec]
+      have hp1 : 1 % p61 = 1 := by rw [p61_eq_dec]
+      congr 1 <;> apply Fin.ext <;> dsimp
+      · simp [hp1, Nat.mod_eq_of_lt c0.isLt]
+      · simp [hp1, Nat.mod_eq_of_lt c1.isLt]
+      · simp [hp1, Nat.mod_eq_of_lt c2.isLt]
+      · simp [hp1, Nat.mod_eq_of_lt c3.isLt]
+      · simp [hp1, Nat.mod_eq_of_lt c4.isLt]
+    rw [hev]
+    show ⟨c0, c1, c2, c3, c4⟩ = (1 : Fp61Ext5) * ⟨c0, c1, c2, c3, c4⟩
+    grind
+  have hmod_id : @InIdealK Fp61 R61 constExt5 a 5 (@modPolyX5K Fp61 R61) := by
+    refine ⟨fun k hk => by unfold modPolyX5K; split <;> first | omega | rfl, 0, ?_⟩
+    unfold evHom
+    simp only [sumRangeExt5, modPolyX5K]
+    have hn1_fp : SilentPcg.natE fp61Field 1 = fp61Field.one :=
+      fp61Field.zero_add fp61Field.one
+    have h0 : constExt5 (@OfNat.ofNat Fp61 0 (R61.ofNat 0)) = (0 : Fp61Ext5) := rfl
+    have h1 : constExt5 (@OfNat.ofNat Fp61 1 (R61.ofNat 1)) = (1 : Fp61Ext5) := by
+      show constExt5 (SilentPcg.natE fp61Field 1) = (1 : Fp61Ext5)
+      rw [hn1_fp, constExt5_one, ext5_one_eq]
+    have hn1 : constExt5 (@Neg.neg Fp61 R61.toNeg (@OfNat.ofNat Fp61 1 (R61.ofNat 1))) = -(1 : Fp61Ext5) := by
+      show constExt5 (fp61Field.neg (SilentPcg.natE fp61Field 1)) = negFp61Ext5 (1 : Fp61Ext5)
+      rw [hn1_fp, constExt5_neg, constExt5_one, ext5_one_eq]
+    have hn5 : constExt5 (@Neg.neg Fp61 R61.toNeg (@OfNat.ofNat Fp61 5 (R61.ofNat 5))) =
+        -constExt5 (SilentPcg.natE fp61Field 5) :=
+      constExt5_neg (SilentPcg.natE fp61Field 5)
+    rw [h0, h1, hn1, hn5, genX_pow5_eq]
+    clear hn1_fp h0 h1 hn1 hn5 hdeg_pa hpa_id
+    grind
+  have hfd_spec := @findDegK_spec Fp61 R61 _ 4 (polyOfExt5 a) hdeg_pa
+  cases hfd : @findDegK Fp61 R61 _ 4 (polyOfExt5 a) with
+  | none =>
+    rw [hfd] at hfd_spec
+    exfalso; apply ha
+    cases a with | mk c0 c1 c2 c3 c4 =>
+    have e0 := congrFun hfd_spec 0; have e1 := congrFun hfd_spec 1
+    have e2 := congrFun hfd_spec 2; have e3 := congrFun hfd_spec 3; have e4 := congrFun hfd_spec 4
+    simp only [polyOfExt5, pZeroK] at e0 e1 e2 e3 e4
+    exact (by subst e0 e1 e2 e3 e4; rfl : (⟨c0, c1, c2, c3, c4⟩ : Fp61Ext5) = zeroFp61Ext5)
+  | some dB =>
+    rw [hfd] at hfd_spec
+    obtain ⟨hdB_le4, hdB_deg, hB_nz⟩ := hfd_spec
+    have hB_id := @inIdealK_change_deg Fp61 R61 constExt5 constExt5_zero a 4 dB (polyOfExt5 a) hdB_deg hpa_id
+    have hgcd := @pGcdK_spec Fp61 R61 _ fp61Field.inv fp61_finv_mul constExt5 constExt5_zero
+      constExt5_sub constExt5_mul a dB 5 (@modPolyX5K Fp61 R61) (polyOfExt5 a)
+      (by omega) hB_nz hmod_id hB_id
+    rcases hp : @pGcdK Fp61 R61 _ fp61Field.inv dB 5 (@modPolyX5K Fp61 R61) (polyOfExt5 a) with ⟨dG, G⟩
+    rw [hp] at hgcd
+    obtain ⟨hdG_le_dB, hG_nz, ⟨hdegG, u, hu⟩, ⟨QM, hdegQ, hfac⟩, _⟩ := hgcd
+    have htri := @modPolyX5K_factor_eqs Fp61 R61 fp61Field.inv fp61_finv_mul
+      dG G QM (by omega) hG_nz hdegG hdegQ hfac
+    have hdG0 : dG = 0 := by
+      letI : CommRing Fp61 := R61
+      have hval_add : ∀ x y : Fp61, (fp61Field.add x y).val = (x.val + y.val) % p61 := fun _ _ => rfl
+      have hval_mul : ∀ x y : Fp61, (fp61Field.mul x y).val = (x.val * y.val) % p61 := fun _ _ => rfl
+      have hval_one : (letI := SilentPcg.toCommRing fp61Field; (1 : Fp61)).val = 1 := by
+        rw [← SilentPcg.spec_one_eq fp61Field]; rfl
+      have hval_five : (letI := SilentPcg.toCommRing fp61Field; (5 : Fp61)).val = 5 := fp61_val_natE_five
+      rcases htri with hd0 | ⟨r, h0, h1, h2, h3, z4, z3, z2, z1, z0⟩ |
+                        ⟨b, c, g0, g1, g2, z4, z3, z2, z1, z0⟩
+      · exact hd0
+      · exfalso
+        apply x5_x_5_no_linear_factor (r := r.val) (h0 := h0.val) (h1 := h1.val) (h2 := h2.val) (h3 := h3.val)
+        refine ⟨?_, ?_, ?_, ?_, ?_⟩
+        · have hv : (fp61Field.add h3 r).val = 0 := congrArg Fin.val z4
+          rw [hval_add] at hv; exact hv
+        · have hv : (fp61Field.add h2 (fp61Field.mul r h3)).val = 0 := congrArg Fin.val z3
+          rw [hval_add, hval_mul] at hv
+          simpa [Nat.add_mod, Nat.mul_mod, Nat.mod_mod] using hv
+        · have hv : (fp61Field.add h1 (fp61Field.mul r h2)).val = 0 := congrArg Fin.val z2
+          rw [hval_add, hval_mul] at hv
+          simpa [Nat.add_mod, Nat.mul_mod, Nat.mod_mod] using hv
+        · have hv : (fp61Field.add (fp61Field.add h0 (fp61Field.mul r h1)) (1 : Fp61)).val = 0 :=
+            congrArg Fin.val z1
+          rw [hval_add, hval_add, hval_mul, hval_one] at hv
+          simp only [Nat.add_mod, Nat.mul_mod, Nat.mod_mod] at hv
+          simpa [← Nat.mul_mod, ← Nat.add_mod] using hv
+        · have hv : (fp61Field.add (fp61Field.mul r h0) (5 : Fp61)).val = 0 :=
+            congrArg Fin.val z0
+          rw [hval_add, hval_mul, hval_five] at hv
+          simp only [Nat.add_mod, Nat.mul_mod, Nat.mod_mod] at hv
+          simpa [← Nat.mul_mod, ← Nat.add_mod] using hv
+      · exfalso
+        apply x5_x_5_no_quadratic_factor (b := b.val) (c := c.val) (g0 := g0.val) (g1 := g1.val) (g2 := g2.val)
+        refine ⟨?_, ?_, ?_, ?_, ?_⟩
+        · have hv : (fp61Field.add g2 b).val = 0 := congrArg Fin.val z4
+          rw [hval_add] at hv; exact hv
+        · have hv : (fp61Field.add (fp61Field.add g1 (fp61Field.mul b g2)) c).val = 0 :=
+            congrArg Fin.val z3
+          rw [hval_add, hval_add, hval_mul] at hv
+          simp only [Nat.add_mod, Nat.mul_mod, Nat.mod_mod] at hv
+          simpa [← Nat.mul_mod, ← Nat.add_mod] using hv
+        · have hv : (fp61Field.add (fp61Field.add g0 (fp61Field.mul b g1)) (fp61Field.mul c g2)).val = 0 :=
+            congrArg Fin.val z2
+          rw [hval_add, hval_add, hval_mul, hval_mul] at hv
+          simp only [Nat.add_mod, Nat.mul_mod, Nat.mod_mod] at hv
+          simpa [← Nat.mul_mod, ← Nat.add_mod] using hv
+        · have hv : (fp61Field.add (fp61Field.add (fp61Field.mul b g0) (fp61Field.mul c g1)) (1 : Fp61)).val = 0 :=
+            congrArg Fin.val z1
+          rw [hval_add, hval_add, hval_mul, hval_mul, hval_one] at hv
+          simp only [Nat.add_mod, Nat.mul_mod, Nat.mod_mod] at hv
+          simpa [← Nat.mul_mod, ← Nat.add_mod] using hv
+        · have hv : (fp61Field.add (fp61Field.mul c g0) (5 : Fp61)).val = 0 :=
+            congrArg Fin.val z0
+          rw [hval_add, hval_mul, hval_five] at hv
+          simp only [Nat.add_mod, Nat.mul_mod, Nat.mod_mod] at hv
+          simpa [← Nat.mul_mod, ← Nat.add_mod] using hv
+    subst hdG0
+    have hev0 : evHom constExt5 1 G = constExt5 (G 0) := by
+      simp only [evHom, sumRangeExt5]; grind
+    rw [hev0] at hu
+    let b := constExt5 (fp61Field.inv (G 0)) * u
+    refine ⟨b, ?_⟩
+    have hprod : b * a = 1 := by
+      dsimp [b]
+      have hassoc : constExt5 (fp61Field.inv (G 0)) * u * a =
+          constExt5 (fp61Field.inv (G 0)) * (u * a) := by grind
+      rw [hassoc, ← hu]
+      show mulFp61Ext5 (constExt5 (fp61Field.inv (G 0))) (constExt5 (G 0)) = (1 : Fp61Ext5)
+      rw [← constExt5_mul]
+      have hf1 : fp61Field.mul (fp61Field.inv (G 0)) (G 0) = fp61Field.one := by
+        rw [fp61Field.mul_comm]; exact fp61Field.mul_inv_cancel (G 0) hG_nz
+      rw [hf1, constExt5_one, ext5_one_eq]
+    show a * b = oneFp61Ext5
+    rw [ext5_one_eq]
+    grind
+
+end InstantiateFp61
+
+/-- Base-`p61` encoding `Fp61Ext5 ≃ Fin (p61 ^ 5)` for `FinFieldSpec`. -/
+def toFinExt5 (u : Fp61Ext5) : Fin (p61 ^ 5) :=
+  ⟨u.c0.val + p61 * (u.c1.val + p61 * (u.c2.val + p61 * (u.c3.val + p61 * u.c4.val))), by
+    have h0 := u.c0.isLt; have h1 := u.c1.isLt; have h2 := u.c2.isLt
+    have h3 := u.c3.isLt; have h4 := u.c4.isLt
+    have step : ∀ (c acc bound : Nat), c < p61 → acc < bound → c + p61 * acc < p61 * bound := by
+      intro c acc bound hc hacc
+      have hm := Nat.mul_le_mul_left p61 (by omega : acc + 1 ≤ bound)
+      rw [Nat.mul_add, Nat.mul_one] at hm
+      omega
+    have s4 : u.c3.val + p61 * u.c4.val < p61 * p61 := step _ _ _ h3 h4
+    have s3 : u.c2.val + p61 * (u.c3.val + p61 * u.c4.val) < p61 * (p61 * p61) := step _ _ _ h2 s4
+    have s2 : u.c1.val + p61 * (u.c2.val + p61 * (u.c3.val + p61 * u.c4.val)) < p61 * (p61 * (p61 * p61)) :=
+      step _ _ _ h1 s3
+    have s1 := step _ _ _ h0 s2
+    have hpow : p61 * (p61 * (p61 * (p61 * p61))) = p61 ^ 5 := by
+      simp [Nat.pow_succ, Nat.mul_comm]
+    omega⟩
+
+def ofFinExt5 (i : Fin (p61 ^ 5)) : Fp61Ext5 :=
+  let v0 := i.val
+  let v1 := v0 / p61
+  let v2 := v1 / p61
+  let v3 := v2 / p61
+  let v4 := v3 / p61
+  have div_step : ∀ {x B : Nat}, x < p61 * B → x / p61 < B := by
+    intro x B hx
+    by_cases hge : B ≤ x / p61
+    · have hm := Nat.mul_le_mul_left p61 hge
+      have hd := Nat.div_add_mod x p61
+      omega
+    · omega
+  have hpow : p61 ^ 5 = p61 * (p61 * (p61 * (p61 * p61))) := by
+    simp [Nat.pow_succ, Nat.mul_comm]
+  have hv1 : v1 < p61 * (p61 * (p61 * p61)) := div_step (hpow ▸ i.isLt)
+  have hv2 : v2 < p61 * (p61 * p61) := div_step hv1
+  have hv3 : v3 < p61 * p61 := div_step hv2
+  have hv4 : v4 < p61 := div_step hv3
+  ⟨⟨v0 % p61, Nat.mod_lt _ p61_pos⟩,
+   ⟨v1 % p61, Nat.mod_lt _ p61_pos⟩,
+   ⟨v2 % p61, Nat.mod_lt _ p61_pos⟩,
+   ⟨v3 % p61, Nat.mod_lt _ p61_pos⟩,
+   ⟨v4, hv4⟩⟩
+
+private theorem div_mod_horner (c acc : Nat) (hc : c < p61) :
+    (c + p61 * acc) % p61 = c ∧ (c + p61 * acc) / p61 = acc := by
+  have hrem : (c + p61 * acc) % p61 = c := by
+    rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hc]
+  refine ⟨hrem, ?_⟩
+  have hd := Nat.div_add_mod (c + p61 * acc) p61
+  rw [hrem] at hd
+  by_cases hlt : (c + p61 * acc) / p61 < acc
+  · have hm := Nat.mul_le_mul_left p61 (by omega : (c + p61 * acc) / p61 + 1 ≤ acc)
+    rw [Nat.mul_add, Nat.mul_one] at hm; omega
+  · by_cases hgt : acc < (c + p61 * acc) / p61
+    · have hm := Nat.mul_le_mul_left p61 (by omega : acc + 1 ≤ (c + p61 * acc) / p61)
+      rw [Nat.mul_add, Nat.mul_one] at hm; omega
+    · omega
+
+private theorem recompose_div_mod (x m : Nat) : x % m + m * (x / m) = x := by
+  rw [Nat.add_comm]
+  exact Nat.div_add_mod x m
+
+theorem toFinExt5_ofFinExt5 (i : Fin (p61 ^ 5)) : toFinExt5 (ofFinExt5 i) = i :=
+  Fin.ext (by
+    dsimp [toFinExt5, ofFinExt5]
+    rw [recompose_div_mod (i.val / p61 / p61 / p61) p61,
+        recompose_div_mod (i.val / p61 / p61) p61,
+        recompose_div_mod (i.val / p61) p61,
+        recompose_div_mod i.val p61])
+
+theorem ofFinExt5_toFinExt5 (u : Fp61Ext5) : ofFinExt5 (toFinExt5 u) = u := by
+  cases u with | mk c0 c1 c2 c3 c4 =>
+  dsimp [toFinExt5, ofFinExt5]
+  obtain ⟨r0, q0⟩ := div_mod_horner c0.val _ c0.isLt
+  obtain ⟨r1, q1⟩ := div_mod_horner c1.val _ c1.isLt
+  obtain ⟨r2, q2⟩ := div_mod_horner c2.val _ c2.isLt
+  obtain ⟨r3, q3⟩ := div_mod_horner c3.val _ c3.isLt
+  congr 1 <;> apply Fin.ext <;> dsimp
+  · exact r0
+  · rw [q0]; exact r1
+  · rw [q0, q1]; exact r2
+  · rw [q0, q1, q2]; exact r3
+  · rw [q0, q1, q2, q3]
+
+/-- `FinFieldSpec` on `Fp61Ext5 = GF(p61)[X]/(X^5 - X - 5)` (`card = p61 ^ 5 > 2 ^ 304`). -/
+noncomputable def fp61Ext5Field : FinFieldSpec Fp61Ext5 where
+  card := p61 ^ 5
+  card_gt_one := by have hp : p61 = 2287828610704211969 := rfl; rw [hp]; omega
+  zero := zeroFp61Ext5
+  one  := oneFp61Ext5
+  add  := addFp61Ext5
+  sub  := subFp61Ext5
+  neg  := negFp61Ext5
+  mul  := mulFp61Ext5
+  inv  := fun a =>
+    if ha : a = zeroFp61Ext5 then zeroFp61Ext5
+    else Classical.choose (fp61Ext5_exists_inv a ha)
+  toFin := toFinExt5
+  ofFin := ofFinExt5
+  toFin_ofFin := toFinExt5_ofFinExt5
+  ofFin_toFin := ofFinExt5_toFinExt5
+  add_assoc := addFp61Ext5_assoc
+  add_comm := addFp61Ext5_comm
+  add_zero := addFp61Ext5_zero
+  add_neg := addFp61Ext5_neg
+  sub_eq_add_neg := fun _ _ => rfl
+  mul_assoc := mulFp61Ext5_assoc
+  mul_comm := mulFp61Ext5_comm
+  mul_one := mulFp61Ext5_one
+  left_distrib := mulFp61Ext5_left_distrib
+  one_ne_zero := oneFp61Ext5_ne_zero
+  mul_inv_cancel := fun a ha => by
+    simp only [ha, ↓reduceDIte]
+    exact Classical.choose_spec (fp61Ext5_exists_inv a ha)
+
+theorem fp61Ext5Field_card : fp61Ext5Field.card = p61 ^ 5 := by
+  unfold fp61Ext5Field; rfl
+
+end Ext5Field
+
+/-! ## 2. Constructive Forgery Falsifier on Unsigned `ErasureReceipt` -/
+
+section UnsignedForgery
+
+attribute [local instance] ext5CommRing
+
+/-- Sum of 3 `Fp61Ext5` elements (`ErasureReceipt::sum` in `verifiable_unlearn.rs:780-782`). -/
+def ext5Sum3 (v : Fin 3 → Fp61Ext5) : Fp61Ext5 :=
+  addFp61Ext5 (addFp61Ext5 (v 0) (v 1)) (v 2)
+
+/-- Standalone unsigned `ErasureReceipt` layout (`688 B` algebraic core in `verifiable_unlearn.rs`). -/
+structure UnsignedErasureReceipt (Commit Tag : Type) where
+  realm : Nat
+  target : Nat
+  commits : Fin 3 → Commit
+  pi : Fin 3 → Fin 4 → Fp61Ext5
+  transcriptTags : Fin 3 → Tag
+
+/-- Exact predicate of standalone unsigned `ErasureReceipt::verify_algebraic_core_only`
+    (`verifiable_unlearn.rs:794-819`, formerly `ErasureReceipt::verify` at lines 706-731). -/
+def unsignedErasureVerify {Commit Tag : Type}
+    (zeroCommit : Commit)
+    (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+    (r : UnsignedErasureReceipt Commit Tag) : Prop :=
+  (∀ i : Fin 3, r.commits i ≠ zeroCommit) ∧
+  (r.commits 0 ≠ r.commits 1 ∧ r.commits 1 ≠ r.commits 2 ∧ r.commits 0 ≠ r.commits 2) ∧
+  (ext5Sum3 (fun i => r.pi i 2) ≠ zeroFp61Ext5 ∧ ∃ i : Fin 3, r.pi i 2 ≠ zeroFp61Ext5) ∧
+  (∀ i : Fin 3, r.transcriptTags i = tagFn i r.realm r.target r.commits r.pi) ∧
+  ext5Sum3 (fun i => r.pi i 0) = zeroFp61Ext5 ∧
+  ext5Sum3 (fun i => r.pi i 1) = zeroFp61Ext5 ∧
+  ext5Sum3 (fun i => r.pi i 3) = zeroFp61Ext5
+
+/-- Offline algebraic receipt forger: given ANY `(realm, target)`, ANY 3 distinct non-zero `commits`,
+    ANY arbitrary rows `pi0, pi1` for custodians `0, 1`, and `y2` (e.g. `1 - (pi0[2] + pi1[2])`),
+    sets `pi[2][k] := -(pi0[k] + pi1[k])` for `k ∈ {0, 1, 3}` and computes unkeyed `tagFn`. -/
+def forgeUnsignedErasureReceipt {Commit Tag : Type}
+    (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+    (realm target : Nat)
+    (commits : Fin 3 → Commit)
+    (pi0 pi1 : Fin 4 → Fp61Ext5)
+    (y2 : Fp61Ext5) : UnsignedErasureReceipt Commit Tag :=
+  let pi : Fin 3 → Fin 4 → Fp61Ext5 := fun i k =>
+    if i = 0 then pi0 k
+    else if i = 1 then pi1 k
+    else
+      if k = 2 then y2
+      else negFp61Ext5 (addFp61Ext5 (pi0 k) (pi1 k))
+  { realm := realm
+    target := target
+    commits := commits
+    pi := pi
+    transcriptTags := fun i => tagFn i realm target commits pi }
+
+/-- **Constructive Forgery Falsifier (`unsigned_erasure_receipt_forgeable`)**:
+    For ANY `(realm, target)`, ANY 3 pairwise-distinct non-zero `commits`, ANY arbitrary `pi0, pi1`,
+    and ANY `y2` with `pi0[2] + pi1[2] + y2 ≠ 0` (and unconditionally at `y2 := 1 - (pi0[2] + pi1[2])`),
+    `forgeUnsignedErasureReceipt` satisfies EVERY check of `unsignedErasureVerify` with zero custodian
+    secret keys and zero `prev_commits` binding! -/
+theorem unsigned_erasure_receipt_forgeable {Commit Tag : Type}
+    (zeroCommit : Commit)
+    (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+    (realm target : Nat)
+    (commits : Fin 3 → Commit)
+    (hnonZero : ∀ i : Fin 3, commits i ≠ zeroCommit)
+    (hdist : commits 0 ≠ commits 1 ∧ commits 1 ≠ commits 2 ∧ commits 0 ≠ commits 2)
+    (pi0 pi1 : Fin 4 → Fp61Ext5) :
+    (∀ y2 : Fp61Ext5,
+      addFp61Ext5 (addFp61Ext5 (pi0 2) (pi1 2)) y2 ≠ zeroFp61Ext5 →
+      unsignedErasureVerify zeroCommit tagFn
+        (forgeUnsignedErasureReceipt tagFn realm target commits pi0 pi1 y2)) ∧
+    unsignedErasureVerify zeroCommit tagFn
+      (forgeUnsignedErasureReceipt tagFn realm target commits pi0 pi1
+        (subFp61Ext5 oneFp61Ext5 (addFp61Ext5 (pi0 2) (pi1 2)))) := by
+  have hgen : ∀ y2 : Fp61Ext5,
+      addFp61Ext5 (addFp61Ext5 (pi0 2) (pi1 2)) y2 ≠ zeroFp61Ext5 →
+      unsignedErasureVerify zeroCommit tagFn
+        (forgeUnsignedErasureReceipt tagFn realm target commits pi0 pi1 y2) := by
+    intro y2 hsum_nz
+    have h10 : (1 : Fin 3) ≠ 0 := by decide
+    have h20 : (2 : Fin 3) ≠ 0 := by decide
+    have h21 : (2 : Fin 3) ≠ 1 := by decide
+    have hk02 : (0 : Fin 4) ≠ 2 := by decide
+    have hk12 : (1 : Fin 4) ≠ 2 := by decide
+    have hk32 : (3 : Fin 4) ≠ 2 := by decide
+    refine ⟨hnonZero, hdist, ⟨?_, ?_⟩, fun _ => rfl, ?_, ?_, ?_⟩
+    · dsimp only [forgeUnsignedErasureReceipt, ext5Sum3]
+      simp only [Fin.isValue, ↓reduceIte, h10, h20, h21]
+      exact hsum_nz
+    · by_cases hp0 : pi0 2 = zeroFp61Ext5
+      · by_cases hp1 : pi1 2 = zeroFp61Ext5
+        · refine ⟨2, ?_⟩
+          dsimp only [forgeUnsignedErasureReceipt]
+          simp only [Fin.isValue, h20, h21, ↓reduceIte]
+          intro hy2
+          rw [hp0, hp1, hy2, addFp61Ext5_zero, addFp61Ext5_zero] at hsum_nz
+          exact hsum_nz rfl
+        · refine ⟨1, ?_⟩
+          dsimp only [forgeUnsignedErasureReceipt]
+          simp only [Fin.isValue, h10, ↓reduceIte]
+          exact hp1
+      · refine ⟨0, ?_⟩
+        dsimp only [forgeUnsignedErasureReceipt]
+        simp only [Fin.isValue, ↓reduceIte]
+        exact hp0
+    · dsimp only [forgeUnsignedErasureReceipt, ext5Sum3]
+      simp only [Fin.isValue, ↓reduceIte, h10, h20, h21, hk02]
+      exact addFp61Ext5_neg _
+    · dsimp only [forgeUnsignedErasureReceipt, ext5Sum3]
+      simp only [Fin.isValue, ↓reduceIte, h10, h20, h21, hk12]
+      exact addFp61Ext5_neg _
+    · dsimp only [forgeUnsignedErasureReceipt, ext5Sum3]
+      simp only [Fin.isValue, ↓reduceIte, h10, h20, h21, hk32]
+      exact addFp61Ext5_neg _
+  refine ⟨hgen, hgen _ ?_⟩
+  show (pi0 2 + pi1 2) + (oneFp61Ext5 - (pi0 2 + pi1 2)) ≠ zeroFp61Ext5
+  rw [ext5_one_eq]
+  have h1 : (pi0 2 + pi1 2) + ((1 : Fp61Ext5) - (pi0 2 + pi1 2)) = (1 : Fp61Ext5) := by grind
+  rw [h1, ← ext5_one_eq]
+  exact oneFp61Ext5_ne_zero
+
+end UnsignedForgery
+
+/-! ## 3. 1-of-3 Honest Deletion Information-Theoretic Unrecoverability & RAM-Snapshot Boundaries -/
+
+section GenericRingErasure
+
+variable {R : Type} [CommRing R]
+
+/-- Complete joint view over any commutative ring `R` available to the 2 corrupt custodians
+    `{h + 1, h + 2}` when custodian `h : Fin 3` honestly deletes `t h` and refreshes by `rho`. -/
+structure TwoCorruptViewR (R : Type) where
+  snapTargetC1 : R
+  snapTargetC2 : R
+  snapAggC1    : R
+  snapAggC2    : R
+  postLive     : Fin 3 → R
+  receiptDelta : Fin 3 → R
+
+def buildTwoCorruptViewR (h : Fin 3) (r rho t : Fin 3 → R) : TwoCorruptViewR R where
+  snapTargetC1 := t (h + 1)
+  snapTargetC2 := t (h + 2)
+  snapAggC1    := r (h + 1) + t (h + 1)
+  snapAggC2    := r (h + 2) + t (h + 2)
+  postLive     := fun i => (r i + t i) - t i + rho i
+  receiptDelta := fun i => (((r i + t i) - t i + rho i) - (r i + t i)) + t i
+
+def retargetSharingR (h : Fin 3) (tgt tgt' : R) (t : Fin 3 → R) : Fin 3 → R :=
+  fun i => if i = h then t h + (tgt' - tgt) else t i
+
+def sharingFromCorruptPairR (h : Fin 3) (tgt u1 u2 : R) : Fin 3 → R :=
+  fun i =>
+    if i = h then tgt - u1 - u2
+    else if i = h + 1 then u1
+    else u2
+
+private theorem fin3_add1_ne (h : Fin 3) : h + 1 ≠ h := by
+  revert h; decide
+
+private theorem fin3_add2_ne (h : Fin 3) : h + 2 ≠ h := by
+  revert h; decide
+
+private theorem fin3_add2_ne_add1 (h : Fin 3) : h + 2 ≠ h + 1 := by
+  revert h; decide
+
+private theorem fin3_sum_perm_ring (h : Fin 3) (f : Fin 3 → R) :
+    recon f = f h + f (h + 1) + f (h + 2) := by
+  unfold recon
+  match h with
+  | ⟨0, _⟩ => rfl
+  | ⟨1, _⟩ => show f 0 + f 1 + f 2 = f 1 + f 2 + f 0; grind
+  | ⟨2, _⟩ => show f 0 + f 1 + f 2 = f 2 + f 0 + f 1; grind
+
+theorem generic_one_honest_erasure_algebra
+    (h : Fin 3) (r rho : Fin 3 → R) (hρ : recon rho = 0) (tgt tgt' : R) :
+    (∀ t : Fin 3 → R, recon (buildTwoCorruptViewR h r rho t).postLive = recon r) ∧
+    (∀ t : Fin 3 → R,
+      retargetSharingR h tgt' tgt (retargetSharingR h tgt tgt' t) = t ∧
+      (recon t = tgt → recon (retargetSharingR h tgt tgt' t) = tgt') ∧
+      buildTwoCorruptViewR h r rho (retargetSharingR h tgt tgt' t) =
+        buildTwoCorruptViewR h r rho t) ∧
+    (∀ (u1 u2 : R),
+      recon (sharingFromCorruptPairR h tgt u1 u2) = tgt ∧
+      buildTwoCorruptViewR h r rho (sharingFromCorruptPairR h tgt u1 u2) =
+        buildTwoCorruptViewR h r rho (sharingFromCorruptPairR h tgt' u1 u2)) ∧
+    (∀ u1 u2 cand : R,
+      (cand - u1 - u2) + u1 + u2 = cand ∧
+      ∀ th : R, th + u1 + u2 = cand → th = cand - u1 - u2) := by
+  have h1ne := fin3_add1_ne h
+  have h2ne := fin3_add2_ne h
+  have h21ne := fin3_add2_ne_add1 h
+  have hview_indep : ∀ t1 t2 : Fin 3 → R,
+      t1 (h + 1) = t2 (h + 1) → t1 (h + 2) = t2 (h + 2) →
+      buildTwoCorruptViewR h r rho t1 = buildTwoCorruptViewR h r rho t2 := by
+    intro t1 t2 hc1 hc2
+    unfold buildTwoCorruptViewR
+    congr 1
+    · rw [hc1]
+    · rw [hc2]
+    · funext i; grind
+    · funext i; grind
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro t
+    unfold buildTwoCorruptViewR
+    unfold recon at hρ ⊢
+    dsimp only
+    grind
+  · intro t
+    refine ⟨?_, ?_, ?_⟩
+    · funext i
+      unfold retargetSharingR
+      by_cases hi : i = h <;> simp only [hi, ↓reduceIte] <;> grind
+    · intro ht
+      rw [fin3_sum_perm_ring h] at ht ⊢
+      unfold retargetSharingR
+      simp only [↓reduceIte, h1ne, h2ne]
+      grind
+    · apply hview_indep
+      · unfold retargetSharingR; simp [h1ne]
+      · unfold retargetSharingR; simp [h2ne]
+  · intro u1 u2
+    refine ⟨?_, ?_⟩
+    · rw [fin3_sum_perm_ring h]
+      unfold sharingFromCorruptPairR
+      simp only [↓reduceIte, h1ne, h2ne, h21ne]
+      grind
+    · apply hview_indep
+      · unfold sharingFromCorruptPairR; simp [h1ne]
+      · unfold sharingFromCorruptPairR; simp [h2ne, h21ne]
+  · intro u1 u2 cand
+    exact ⟨by grind, fun th hth => by grind⟩
+
+end GenericRingErasure
+
+section HonestDeletionUnrecoverability
+
+local instance fp61CommRing : CommRing Fp61 := SilentPcg.toCommRing fp61Field
+
+abbrev TwoCorruptErasureView := TwoCorruptViewR Fp61
+abbrev buildTwoCorruptView := @buildTwoCorruptViewR Fp61 fp61CommRing
+abbrev retargetSharing := @retargetSharingR Fp61 fp61CommRing
+abbrev sharingFromCorruptPair := @sharingFromCorruptPairR Fp61 fp61CommRing
+
+/-- **Honest Boundary 1 (`three_corrupt_snapshots_recover_target`)**:
+    No cryptographic receipt can prevent 3-of-3 colluding malicious custodians who ALL snapshot
+    their pre-revocation RAM shares `(t 0, t 1, t 2)` from reconstructing `tgt = t 0 + t 1 + t 2`. -/
+theorem three_corrupt_snapshots_recover_target (t : Fin 3 → Fp61) (tgt : Fp61)
+    (hshare : recon t = tgt) :
+    t 0 + t 1 + t 2 = tgt := hshare
+
+/-- **Honest Boundary 2 (`replicated_cnf_two_corrupt_recovers_target`)**:
+    In unpunctured 2-of-3 replicated (CNF) sharing (`silent_pcg.rs`), custodian `i` holds pair
+    components `(x i, x (i + 2))`, so two colluding custodians `0` and `1` jointly hold
+    `(x 0, x 2)` and `(x 1, x 0)` and recover `x 0 + x 1 + x 2 = tgt`. Hence 2-corrupt RAM-snapshot
+    immunity specifically requires **3-of-3 additive secret sharing** (or GGM puncturing prior to
+    corruption). -/
+theorem replicated_cnf_two_corrupt_recovers_target (x : Fin 3 → Fp61) (tgt : Fp61)
+    (hshare : recon x = tgt) :
+    let view0 := (x 0, x (0 + 2))
+    let view1 := (x 1, x (1 + 2))
+    view0.1 + view1.1 + view0.2 = tgt := by
+  intro view0 view1
+  dsimp only [view0, view1]
+  have h02 : (0 : Fin 3) + 2 = 2 := rfl
+  rw [h02]
+  exact hshare
+
+theorem div_lt_of_lt_mul {x N : Nat} (hx : x < N * N) : x / N < N := by
+  by_cases hge : N ≤ x / N
+  · have hm := Nat.mul_le_mul_left N hge
+    have hd := Nat.div_add_mod x N
+    omega
+  · omega
+
+/-- Bijection `Fin (p61 * p61) ≃ Fp61 × Fp61` for exact uniform `finCount` counting over `Fp61^2`. -/
+def decodeFp61Pair (idx : Fin (p61 * p61)) : Fp61 × Fp61 :=
+  (⟨idx.val % p61, Nat.mod_lt _ p61_pos⟩, ⟨idx.val / p61, div_lt_of_lt_mul idx.isLt⟩)
+
+/-- **1-of-3 Honest Deletion Information-Theoretic Unrecoverability
+    (`one_honest_custodian_erasure_it_unrecoverable`)**:
+    Under 3-of-3 additive secret sharing over `Fp61` with zero-sum refresh `recon rho = 0`,
+    whenever **≥ 1 custodian `h : Fin 3` honestly deletes `t h` and refreshes**, for ANY remaining
+    episode shares `r` and ANY two candidate erased values `tgt, tgt' : Fp61`:
+    1. **Exact post-revocation counterfactual erasure**: Post-revocation live shares reconstruct
+       to `recon r` (`tgt` completely removed from live weights);
+    2. **Explicit finite bijection (`retargetSharing`)**: `retargetSharing h tgt tgt'` is an exact
+       two-sided bijection between sharings of `tgt` (`recon t = tgt`) and sharings of `tgt'`
+       (`recon t' = tgt'`) under which `buildTwoCorruptView h r rho` is **POINTWISE IDENTICAL**!
+    3. **Zero mutual information / identical `finCount` view distribution over `Fp61^2`**:
+       For EVERY boolean distinguisher `D : TwoCorruptErasureView → Bool` inspecting BOTH corrupt
+       custodians' pre-revocation RAM snapshots, ALL THREE post-revocation shares, and ALL THREE
+       `ErasureReceipt` deltas, the exact accepting count over `(u1, u2) ∈ Fp61^2` is identical
+       for `tgt` and `tgt'`!
+    4. **Strict posterior uniformity (`1 / p61`)**: Given ANY fixed corrupt shares `(u1, u2)`,
+       for EVERY candidate `cand ∈ Fp61` there exists a UNIQUE honest share `th ∈ Fp61`
+       (`th = cand - u1 - u2`) satisfying `th + u1 + u2 = cand`. -/
+theorem one_honest_custodian_erasure_it_unrecoverable
+    (h : Fin 3) (r rho : Fin 3 → Fp61) (hρ : recon rho = 0) (tgt tgt' : Fp61) :
+    (∀ t : Fin 3 → Fp61, recon (buildTwoCorruptView h r rho t).postLive = recon r) ∧
+    (∀ t : Fin 3 → Fp61,
+      retargetSharing h tgt' tgt (retargetSharing h tgt tgt' t) = t ∧
+      (recon t = tgt → recon (retargetSharing h tgt tgt' t) = tgt') ∧
+      buildTwoCorruptView h r rho (retargetSharing h tgt tgt' t) =
+        buildTwoCorruptView h r rho t) ∧
+    (∀ (u1 u2 : Fp61),
+      recon (sharingFromCorruptPair h tgt u1 u2) = tgt ∧
+      buildTwoCorruptView h r rho (sharingFromCorruptPair h tgt u1 u2) =
+        buildTwoCorruptView h r rho (sharingFromCorruptPair h tgt' u1 u2)) ∧
+    (∀ D : TwoCorruptErasureView → Bool,
+      finCount (p61 * p61) (fun idx =>
+        let p := decodeFp61Pair idx
+        D (buildTwoCorruptView h r rho (sharingFromCorruptPair h tgt p.1 p.2))) =
+      finCount (p61 * p61) (fun idx =>
+        let p := decodeFp61Pair idx
+        D (buildTwoCorruptView h r rho (sharingFromCorruptPair h tgt' p.1 p.2)))) ∧
+    (∀ u1 u2 cand : Fp61,
+      fp61Field.add (fp61Field.add (fp61Field.sub (fp61Field.sub cand u1) u2) u1) u2 = cand ∧
+      ∀ th : Fp61, fp61Field.add (fp61Field.add th u1) u2 = cand →
+        th = fp61Field.sub (fp61Field.sub cand u1) u2) := by
+  obtain ⟨h1, h2, h3, h4⟩ := @generic_one_honest_erasure_algebra Fp61 fp61CommRing h r rho hρ tgt tgt'
+  refine ⟨h1, h2, h3, ?_, h4⟩
+  intro D
+  congr 1; funext idx
+  dsimp only
+  unfold buildTwoCorruptView sharingFromCorruptPair
+  rw [(h3 (decodeFp61Pair idx).1 (decodeFp61Pair idx).2).2]
+
+end HonestDeletionUnrecoverability
+
+/-! ## 4. Signed & State-Chained `ErasureReceipt` Live-State Unlearning Soundness -/
+
+section SignedChainedSoundness
+
+attribute [local instance] ext5CommRing
+
+/-- Canonical attestation message signed by all 3 custodians (`erasure_attestation_digest`
+    in `verifiable_unlearn.rs:693-712`). -/
+structure ErasureAttestMsg (Commit Digest : Type) where
+  realm : Nat
+  target : Nat
+  prevCommits : Fin 3 → Commit
+  commits : Fin 3 → Commit
+  receiptDigest : Digest
+
+/-- Custodian-attested, state-chained `ErasureReceipt` (`1,072 B` layout in `verifiable_unlearn.rs:750-759`). -/
+structure SignedChainedErasureReceipt (Commit Tag PubKey Sig : Type) where
+  realm : Nat
+  target : Nat
+  prevCommits : Fin 3 → Commit
+  commits : Fin 3 → Commit
+  pi : Fin 3 → Fin 4 → Fp61Ext5
+  transcriptTags : Fin 3 → Tag
+  custodianPks : Fin 3 → PubKey
+  signatures : Fin 3 → Sig
+
+/-- Verifier for `SignedChainedErasureReceipt` matching `ErasureReceipt::verify`
+    (`verifiable_unlearn.rs:828-868`). -/
+def signedChainedErasureVerify {Commit Tag PubKey Sig Digest : Type}
+    (zeroCommit : Commit)
+    (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+    (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
+    (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
+    (expectedCommittee : Fin 3 → PubKey)
+    (expectedPrevCommits : Fin 3 → Commit)
+    (r : SignedChainedErasureReceipt Commit Tag PubKey Sig) : Prop :=
+  let core : UnsignedErasureReceipt Commit Tag :=
+    ⟨r.realm, r.target, r.commits, r.pi, r.transcriptTags⟩
+  let msg : ErasureAttestMsg Commit Digest :=
+    ⟨r.realm, r.target, r.prevCommits, r.commits, digestFn core⟩
+  (∀ i : Fin 3, r.custodianPks i = expectedCommittee i) ∧
+  (expectedCommittee 0 ≠ expectedCommittee 1 ∧
+   expectedCommittee 1 ≠ expectedCommittee 2 ∧
+   expectedCommittee 0 ≠ expectedCommittee 2) ∧
+  (∀ i : Fin 3, r.prevCommits i = expectedPrevCommits i) ∧
+  (∀ i : Fin 3, r.commits i ≠ r.prevCommits i) ∧
+  (∀ i : Fin 3, sigVerify (expectedCommittee i) msg (r.signatures i) = true) ∧
+  unsignedErasureVerify zeroCommit tagFn core
+
+/-- Single-coordinate linear fingerprint residual `delta * c + rest` in `Fp61Ext5`. -/
+def ext5CoordResidual (delta rest c : Fp61Ext5) : Fp61Ext5 :=
+  addFp61Ext5 (mulFp61Ext5 delta c) rest
+
+/-- Live-state SPDZ MAC check residual `∑ sigma_i = mac_err - (K + D) * val_err` over `Fp61Ext5`
+    (`verifiable_unlearn.rs:1870`). -/
+def ext5StateMacResidual (K valErr macErr D : Fp61Ext5) : Fp61Ext5 :=
+  subFp61Ext5 macErr (mulFp61Ext5 (addFp61Ext5 K D) valErr)
+
+/-- Joint live-state check residual at challenge `c` and unknown MAC key component `D ∈ Fp61Ext5`. -/
+def ext5LazyOrStaleResidual (K deltaV restV : Fp61Ext5) (macErr : Fp61Ext5 → Fp61Ext5)
+    (c D : Fp61Ext5) : Fp61Ext5 :=
+  ext5StateMacResidual K (ext5CoordResidual deltaV restV c) (macErr c) D
+
+private theorem ext5_linear_unique {a b x y : Fp61Ext5} (ha : a ≠ zeroFp61Ext5)
+    (hx : addFp61Ext5 (mulFp61Ext5 a x) b = zeroFp61Ext5)
+    (hy : addFp61Ext5 (mulFp61Ext5 a y) b = zeroFp61Ext5) :
+    x = y := by
+  obtain ⟨ainv, hainv⟩ := fp61Ext5_exists_inv a ha
+  have hdiff : a * (x - y) = (0 : Fp61Ext5) := by
+    have hx' : a * x + b = (0 : Fp61Ext5) := hx
+    have hy' : a * y + b = (0 : Fp61Ext5) := hy
+    grind
+  have hmul : ainv * (a * (x - y)) = ainv * (0 : Fp61Ext5) := congrArg (ainv * ·) hdiff
+  have ha1 : ainv * a = (1 : Fp61Ext5) := by
+    show mulFp61Ext5 ainv a = (1 : Fp61Ext5)
+    rw [mulFp61Ext5_comm, hainv, ext5_one_eq]
+  have hassoc : ainv * (a * (x - y)) = (ainv * a) * (x - y) := by grind
+  rw [hassoc, ha1] at hmul
+  grind
+
+private theorem ext5_affine_roots_le_one (a b : Fp61Ext5) (ha : a ≠ zeroFp61Ext5) :
+    finCount (p61 ^ 5) (fun i =>
+      addFp61Ext5 (mulFp61Ext5 a (ofFinExt5 i)) b == zeroFp61Ext5) ≤ 1 := by
+  apply finCount_le_one_of_unique
+  intro i j hi hj
+  have hi' : addFp61Ext5 (mulFp61Ext5 a (ofFinExt5 i)) b = zeroFp61Ext5 := by simpa using hi
+  have hj' : addFp61Ext5 (mulFp61Ext5 a (ofFinExt5 j)) b = zeroFp61Ext5 := by simpa using hj
+  have heq := ext5_linear_unique ha hi' hj'
+  have htf := congrArg toFinExt5 heq
+  rwa [toFinExt5_ofFinExt5, toFinExt5_ofFinExt5] at htf
+
+private theorem ext5_mac_forgery_le_one (K valErr macErr : Fp61Ext5) (hval : valErr ≠ zeroFp61Ext5) :
+    finCount (p61 ^ 5) (fun i =>
+      ext5StateMacResidual K valErr macErr (ofFinExt5 i) == zeroFp61Ext5) ≤ 1 := by
+  have hneg_nz : negFp61Ext5 valErr ≠ zeroFp61Ext5 := by
+    intro h
+    apply hval
+    have h2 := congrArg negFp61Ext5 h
+    rw [negFp61Ext5_neg, negFp61Ext5_zero] at h2
+    exact h2
+  have hfun : (fun i : Fin (p61 ^ 5) =>
+        ext5StateMacResidual K valErr macErr (ofFinExt5 i) == zeroFp61Ext5) =
+      (fun i : Fin (p61 ^ 5) =>
+        addFp61Ext5 (mulFp61Ext5 (negFp61Ext5 valErr) (ofFinExt5 i))
+                    (subFp61Ext5 macErr (mulFp61Ext5 K valErr)) == zeroFp61Ext5) := by
+    funext i
+    have halg : ext5StateMacResidual K valErr macErr (ofFinExt5 i) =
+        addFp61Ext5 (mulFp61Ext5 (negFp61Ext5 valErr) (ofFinExt5 i))
+                    (subFp61Ext5 macErr (mulFp61Ext5 K valErr)) := by
+      show macErr - (K + ofFinExt5 i) * valErr = (-valErr) * ofFinExt5 i + (macErr - K * valErr)
+      grind
+    rw [halg]
+  rw [hfun]
+  exact ext5_affine_roots_le_one (negFp61Ext5 valErr) (subFp61Ext5 macErr (mulFp61Ext5 K valErr)) hneg_nz
+
+private theorem finCount_quot_eq {N : Nat} (hN : 0 < N) (bad : Nat → Bool) :
+    ∀ M : Nat, finCount (M * N) (fun idx => bad (idx.val / N)) =
+      finCount M (fun q => bad q.val) * N
+  | 0 => by
+    rw [finCount_cast (Nat.zero_mul N)]
+    simp [finCount]
+  | M + 1 => by
+    have hmul : (M + 1) * N = M * N + N := Nat.succ_mul M N
+    rw [finCount_cast hmul, finCount_add_split (M * N) N]
+    rw [finCount_quot_eq hN bad M]
+    have htail : finCount N (fun r => bad ((M * N + r.val) / N)) =
+        (if bad M = true then 1 else 0) * N := by
+      have hfn : (fun r : Fin N => bad ((M * N + r.val) / N)) = (fun _ : Fin N => bad M) := by
+        funext r
+        have hdiv : (M * N + r.val) / N = M := by
+          rw [Nat.add_comm, Nat.add_mul_div_right _ _ hN, Nat.div_eq_of_lt r.isLt, Nat.zero_add]
+        rw [hdiv]
+      rw [hfn]
+      cases hb : bad M
+      · simp only [Bool.false_eq_true, ↓reduceIte, Nat.zero_mul]
+        have hf0 : ∀ k, finCount k (fun _ => false) = 0 := by
+          intro k; induction k with | zero => rfl | succ k ihk => simp [finCount, ihk]
+        exact hf0 N
+      · simp [finCount_const_true]
+    rw [htail]
+    simp only [finCount, Nat.add_mul]
+
+/-- **Signed & State-Chained `ErasureReceipt` Blocks `LazyRevocation` & `StaleReplay`
+    (`signed_chained_erasure_blocks_lazy_and_stale`)**:
+    Over concrete `Fp61Ext5 = GF(p61)[X]/(X^5 - X - 5)` (`fp61Ext5Field.card = p61^5 > 2^304`):
+    1. **Signature & `prev_commits` Chaining Soundness**: When ≥ 1 custodian `h : Fin 3` is honest
+       (whose public key `expectedCommittee h` satisfies EUF-CMA unforgeability against messages
+       `h` refused to sign, and `h` only signs when `prevCommits = expectedPrevCommits`,
+       `commits h = honestNewCommit ≠ expectedPrevCommits h`, and `ok = true`), ANY receipt with
+       stale `prevCommits ≠ expectedPrevCommits`, wrong `commits h`, or failed `sum(pi)` check
+       is **deterministically rejected**!
+    2. **Discrepancy of `LazyRevocation` and `StaleReplay`**:
+       - Skipping `-tgt_c` (`LazyRevocation`) leaves exact live-state discrepancy `(s_c + ρ_c) - (s_c - tgt_c + ρ_c) = tgt_c`;
+       - Reverting to `s_c` (`StaleReplay`) leaves exact live-state discrepancy `s_c - (s_c - tgt_c + ρ_c) = tgt_c - ρ_c`.
+    3. **Truthful-Delta Branch (`sum(pi_val) = 0`)**: For ANY non-zero value discrepancy
+       `delta_v ≠ 0` reported in `pi_val`, at most `1` of `p61^5` post-commit challenges `c ∈ Fp61Ext5`
+       satisfies `ext5CoordResidual delta_v rest c = 0`, giving strict acceptance probability
+       `≤ 1 / p61^5 < 2^-304` (`RatProb.lt ... ⟨1, 2 ^ 304, _⟩`)!
+    4. **Forged-Delta Branch (`StateMacCheck` `sum(sigma) = 0`)**: Even when a corrupt custodian
+       lies in `pi_val` and `pi_mac` (setting `val_delta_c := ρ_c` as in `Fault::LazyRevocation`
+       and `Fault::StaleReplay`):
+       - For ANY non-zero opened value discrepancy `valErr ≠ 0` and ANY `macErr`, at most `1` of
+         `p61^5` secret MAC key shares `D ∈ Fp61Ext5` passes `sum(sigma) = 0` (`< 2^-304`);
+       - Jointly over `(c, D) ∈ Fp61Ext5 × Fp61Ext5` for ANY `delta_v ≠ 0` and ANY adaptive `macErr(c)`,
+         at most `2 * p61^5` of `(p61^5)^2` pairs pass `sum(sigma) = 0` (`≤ 2 / p61^5 < 2^-303`)! -/
+theorem signed_chained_erasure_blocks_lazy_and_stale :
+    (fp61Ext5Field.card = p61 ^ 5 ∧ 2 ^ 304 < p61 ^ 5) ∧
+    (∀ {Commit Tag PubKey Sig Digest : Type}
+       (zeroCommit : Commit)
+       (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+       (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
+       (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
+       (expectedCommittee : Fin 3 → PubKey)
+       (expectedPrevCommits : Fin 3 → Commit)
+       (h : Fin 3) (honestNewCommit : Commit)
+       (r : SignedChainedErasureReceipt Commit Tag PubKey Sig),
+      (∀ (m : ErasureAttestMsg Commit Digest) (sig : Sig),
+        sigVerify (expectedCommittee h) m sig = true →
+        m.prevCommits = expectedPrevCommits ∧ m.commits h = honestNewCommit) →
+      signedChainedErasureVerify zeroCommit tagFn digestFn sigVerify
+        expectedCommittee expectedPrevCommits r →
+      r.prevCommits = expectedPrevCommits ∧
+      r.commits h = honestNewCommit ∧
+      r.commits h ≠ expectedPrevCommits h ∧
+      ext5Sum3 (fun i => r.pi i 0) = zeroFp61Ext5 ∧
+      ext5Sum3 (fun i => r.pi i 1) = zeroFp61Ext5 ∧
+      ext5Sum3 (fun i => r.pi i 3) = zeroFp61Ext5) ∧
+    (∀ (sOld tgt rho : Fp61Ext5),
+      (sOld + rho) - (sOld - tgt + rho) = tgt ∧
+      sOld - (sOld - tgt + rho) = tgt - rho) ∧
+    (∀ (delta rest : Fp61Ext5), delta ≠ zeroFp61Ext5 →
+      finCount (p61 ^ 5) (fun i =>
+        ext5CoordResidual delta rest (ofFinExt5 i) == zeroFp61Ext5) ≤ 1 ∧
+      RatProb.lt
+        (finUniformProb (p61 ^ 5) (Nat.pow_pos p61_pos) (fun i =>
+          ext5CoordResidual delta rest (ofFinExt5 i) == zeroFp61Ext5))
+        ⟨1, 2 ^ 304, Nat.two_pow_pos 304⟩) ∧
+    (∀ (K valErr macErr : Fp61Ext5), valErr ≠ zeroFp61Ext5 →
+      finCount (p61 ^ 5) (fun i =>
+        ext5StateMacResidual K valErr macErr (ofFinExt5 i) == zeroFp61Ext5) ≤ 1 ∧
+      RatProb.lt
+        (finUniformProb (p61 ^ 5) (Nat.pow_pos p61_pos) (fun i =>
+          ext5StateMacResidual K valErr macErr (ofFinExt5 i) == zeroFp61Ext5))
+        ⟨1, 2 ^ 304, Nat.two_pow_pos 304⟩) ∧
+    (∀ (K deltaV restV : Fp61Ext5) (macErr : Fp61Ext5 → Fp61Ext5), deltaV ≠ zeroFp61Ext5 →
+      finCount (p61 ^ 5 * p61 ^ 5) (fun idx =>
+        let c := ofFinExt5 ⟨idx.val / p61 ^ 5, div_lt_of_lt_mul idx.isLt⟩
+        let D := ofFinExt5 ⟨idx.val % p61 ^ 5, Nat.mod_lt _ (Nat.pow_pos p61_pos)⟩
+        ext5LazyOrStaleResidual K deltaV restV macErr c D == zeroFp61Ext5) ≤ 2 * p61 ^ 5) := by
+  have hcard : fp61Ext5Field.card = p61 ^ 5 := fp61Ext5Field_card
+  have hgt304 : 2 ^ 304 < p61 ^ 5 := p61_pow5_gt_2_pow_304.1
+  have hposN : 0 < p61 ^ 5 := Nat.pow_pos p61_pos
+  refine ⟨⟨hcard, hgt304⟩, ?_, ?_, ?_, ?_, ?_⟩
+  · intro Commit Tag PubKey Sig Digest zeroCommit tagFn digestFn sigVerify
+          expectedCommittee expectedPrevCommits h honestNewCommit r heuf hver
+    obtain ⟨_, _, hprev_all, hneq_all, hsigs, hcore⟩ := hver
+    have hpol := heuf _ (r.signatures h) (hsigs h)
+    have hprev_eq : r.prevCommits = expectedPrevCommits := funext hprev_all
+    have hcom_h : r.commits h = honestNewCommit := hpol.2
+    have hne_h : r.commits h ≠ expectedPrevCommits h := by
+      rw [← hprev_all h]; exact hneq_all h
+    exact ⟨hprev_eq, hcom_h, hne_h, hcore.2.2.2.2.1, hcore.2.2.2.2.2.1, hcore.2.2.2.2.2.2⟩
+  · intro sOld tgt rho
+    exact ⟨by grind, by grind⟩
+  · intro delta rest hdelta
+    have hle1 : finCount (p61 ^ 5) (fun i =>
+        ext5CoordResidual delta rest (ofFinExt5 i) == zeroFp61Ext5) ≤ 1 :=
+      ext5_affine_roots_le_one delta rest hdelta
+    refine ⟨hle1, ?_⟩
+    unfold finUniformProb RatProb.lt
+    dsimp only
+    rcases Nat.eq_zero_or_pos (finCount (p61 ^ 5) (fun i =>
+        ext5CoordResidual delta rest (ofFinExt5 i) == zeroFp61Ext5)) with h0 | h1
+    · rw [h0]; omega
+    · have heq1 : finCount (p61 ^ 5) (fun i =>
+          ext5CoordResidual delta rest (ofFinExt5 i) == zeroFp61Ext5) = 1 := by omega
+      rw [heq1]; omega
+  · intro K valErr macErr hval
+    have hle1 : finCount (p61 ^ 5) (fun i =>
+        ext5StateMacResidual K valErr macErr (ofFinExt5 i) == zeroFp61Ext5) ≤ 1 :=
+      ext5_mac_forgery_le_one K valErr macErr hval
+    refine ⟨hle1, ?_⟩
+    unfold finUniformProb RatProb.lt
+    dsimp only
+    rcases Nat.eq_zero_or_pos (finCount (p61 ^ 5) (fun i =>
+        ext5StateMacResidual K valErr macErr (ofFinExt5 i) == zeroFp61Ext5)) with h0 | h1
+    · rw [h0]; omega
+    · have heq1 : finCount (p61 ^ 5) (fun i =>
+          ext5StateMacResidual K valErr macErr (ofFinExt5 i) == zeroFp61Ext5) = 1 := by omega
+      rw [heq1]; omega
+  · intro K deltaV restV macErr hdeltaV
+    let N := p61 ^ 5
+    let badC : Nat → Bool := fun q =>
+      if hq : q < N then ext5CoordResidual deltaV restV (ofFinExt5 ⟨q, hq⟩) == zeroFp61Ext5
+      else false
+    let P : Fin (N * N) → Bool := fun idx =>
+      ext5LazyOrStaleResidual K deltaV restV macErr
+        (ofFinExt5 ⟨idx.val / N, div_lt_of_lt_mul idx.isLt⟩)
+        (ofFinExt5 ⟨idx.val % N, Nat.mod_lt _ hposN⟩) == zeroFp61Ext5
+    show finCount (N * N) P ≤ 2 * N
+    have hsplit : finCount (N * N) P ≤
+        finCount (N * N) (fun idx => badC (idx.val / N)) +
+        finCount (N * N) (fun idx => !badC (idx.val / N) && P idx) := by
+      refine Nat.le_trans (finCount_mono (Q := fun idx =>
+          badC (idx.val / N) || (!badC (idx.val / N) && P idx)) ?_) (finCount_or_le _ _ _)
+      intro idx hi
+      cases hb : badC (idx.val / N) <;> simp [hi]
+    have hbad_le1 : finCount N (fun q => badC q.val) ≤ 1 := by
+      have hfn : (fun q : Fin N => badC q.val) =
+          (fun q : Fin N => ext5CoordResidual deltaV restV (ofFinExt5 q) == zeroFp61Ext5) := by
+        funext q; simp [badC, q.isLt]
+      rw [hfn]
+      exact ext5_affine_roots_le_one deltaV restV hdeltaV
+    have c1 : finCount (N * N) (fun idx => badC (idx.val / N)) ≤ N := by
+      rw [finCount_quot_eq hposN badC N]
+      calc finCount N (fun q => badC q.val) * N ≤ 1 * N := Nat.mul_le_mul_right N hbad_le1
+        _ = N := Nat.one_mul N
+    have c2 : finCount (N * N) (fun idx => !badC (idx.val / N) && P idx) ≤ N := by
+      have hc2_raw : finCount (N * N) (fun idx => !badC (idx.val / N) && P idx) ≤ N * 1 := by
+        apply finCount_mul_fiber_bound N N 1 hposN
+        intro q
+        have hdm : ∀ r : Fin N, (q.val * N + r.val) / N = q.val ∧ (q.val * N + r.val) % N = r.val := by
+          intro r
+          constructor
+          · rw [Nat.add_comm, Nat.add_mul_div_right _ _ hposN, Nat.div_eq_of_lt r.isLt, Nat.zero_add]
+          · rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt r.isLt]
+        by_cases hbq : badC q.val = true
+        · refine Nat.le_trans (finCount_mono (Q := fun _ => false) ?_) ?_
+          · intro r hr
+            rw [(hdm r).1, hbq] at hr
+            simp at hr
+          · have hf0 : ∀ m, finCount m (fun _ => false) = 0 := by
+              intro m; induction m with | zero => rfl | succ m ihm => simp [finCount, ihm]
+            rw [hf0]; exact Nat.zero_le 1
+        · have hval_nz : ext5CoordResidual deltaV restV (ofFinExt5 q) ≠ zeroFp61Ext5 := by
+            intro hz
+            apply hbq
+            simp [badC, q.isLt, hz]
+          have hmac_le1 := ext5_mac_forgery_le_one K
+            (ext5CoordResidual deltaV restV (ofFinExt5 q)) (macErr (ofFinExt5 q)) hval_nz
+          refine Nat.le_trans (finCount_mono ?_) hmac_le1
+          intro r hr
+          obtain ⟨hdq, hmr⟩ := hdm r
+          dsimp only [P] at hr
+          simp only [hdq, Bool.and_eq_true] at hr
+          have hp_part := hr.2
+          have hq_eta : ∀ (hlt : q.val < N), (⟨q.val, hlt⟩ : Fin N) = q := fun _ => rfl
+          have hr_ext : (⟨(q.val * N + r.val) % N, Nat.mod_lt _ hposN⟩ : Fin N) = r := Fin.ext hmr
+          rw [hq_eta, hr_ext] at hp_part
+          exact hp_part
+      rwa [Nat.mul_one] at hc2_raw
+    calc
+      finCount (N * N) P ≤
+          finCount (N * N) (fun idx => badC (idx.val / N)) +
+          finCount (N * N) (fun idx => !badC (idx.val / N) && P idx) := hsplit
+      _ ≤ N + N := Nat.add_le_add c1 c2
+      _ = 2 * N := (Nat.two_mul N).symm
+
+end SignedChainedSoundness
+
+/-! ## 5. Kernel Axiom Audit -/
+
+/-- info: 'Hfhss.ErasureHonestModel.fp61Ext5Field' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms fp61Ext5Field
+
+/-- info: 'Hfhss.ErasureHonestModel.unsigned_erasure_receipt_forgeable' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms unsigned_erasure_receipt_forgeable
+
+/--
+info: 'Hfhss.ErasureHonestModel.three_corrupt_snapshots_recover_target' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms three_corrupt_snapshots_recover_target
+
+/--
+info: 'Hfhss.ErasureHonestModel.replicated_cnf_two_corrupt_recovers_target' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms replicated_cnf_two_corrupt_recovers_target
+
+/--
+info: 'Hfhss.ErasureHonestModel.one_honest_custodian_erasure_it_unrecoverable' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms one_honest_custodian_erasure_it_unrecoverable
+
+/--
+info: 'Hfhss.ErasureHonestModel.signed_chained_erasure_blocks_lazy_and_stale' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms signed_chained_erasure_blocks_lazy_and_stale
+
+end Hfhss.ErasureHonestModel
