@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/keygate-core", "crates/keygate-broker", "crates/keygate"]
+members = [
+    "crates/keygate-core",
+    "crates/keygate-solana-policy",
+    "crates/keygate-broker",
+    "crates/keygate",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +15,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 keygate-core = { path = "crates/keygate-core" }
+keygate-solana-policy = { path = "crates/keygate-solana-policy" }
 keygate-broker = { path = "crates/keygate-broker" }
 
 dsig-agg = { git = "https://github.com/emberian/dsig-v2.git", rev = "7b9748b9f71ad9aebb17ba81bec04f1ba4219feb" }

@@ -157,6 +157,7 @@ struct Inner {
     seats: watch::Sender<Arc<BTreeMap<String, u64>>>,
     seat_admin: Mutex<()>,
     ref_readers: Mutex<crate::git_target::RefReaders>,
+    solana_vaults: Mutex<BTreeMap<[u8; 32], Arc<crate::solana_vault::SolanaVaultSigner>>>,
     disk_slots: Arc<Semaphore>,
     /// Flips to `true` once; every flight and stream watches it.
     shutdown: watch::Sender<bool>,
@@ -483,6 +484,7 @@ impl Broker {
                 seats: watch::Sender::new(Arc::new(seats)),
                 seat_admin: Mutex::new(()),
                 ref_readers: Mutex::default(),
+                solana_vaults: Mutex::new(BTreeMap::new()),
                 disk_slots: Arc::new(Semaphore::new(16)),
                 shutdown: watch::Sender::new(false),
                 flights: watch::Sender::new(0),
@@ -556,6 +558,70 @@ impl Broker {
     /// The deployment as it is named on the wire.
     pub fn status_deployment(&self) -> &'static str {
         deployment_name(self.inner.cfg.deployment)
+    }
+
+    /// Register an isolated non-possession [`crate::solana_vault::SolanaVaultSigner`]
+    /// with this broker. Fails if a signer for the same `vault_id` is already
+    /// registered.
+    pub fn register_solana_vault(
+        &self,
+        signer: crate::solana_vault::SolanaVaultSigner,
+    ) -> Result<[u8; 32], crate::solana_vault::SolanaVaultError> {
+        let vault_id = signer.vault_id();
+        let mut map = self
+            .inner
+            .solana_vaults
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&vault_id) {
+            return Err(crate::solana_vault::SolanaVaultError::VaultAlreadyRegistered(
+                hex::encode(vault_id),
+            ));
+        }
+        map.insert(vault_id, Arc::new(signer));
+        Ok(vault_id)
+    }
+
+    /// Admit and sign a raw dCBOR-encoded Solana agent vault action through
+    /// the broker's policy & durable audit-before-effect boundary.
+    pub fn sign_solana_vault_action(
+        &self,
+        caller: Caller,
+        vault_id: &[u8; 32],
+        raw_dcbor: &[u8],
+        ctx: &keygate_solana_policy::EvaluationContext,
+    ) -> Result<crate::solana_vault::SignedVaultAction, crate::solana_vault::SolanaVaultError> {
+        let signer = {
+            let map = self
+                .inner
+                .solana_vaults
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(vault_id).cloned().ok_or_else(|| {
+                crate::solana_vault::SolanaVaultError::UnknownVault(hex::encode(vault_id))
+            })?
+        };
+        signer.admit_and_sign_dcbor(raw_dcbor, ctx, Some((&self.inner.audit, caller.uid)))
+    }
+
+    /// Apply an owner-signed policy update to a registered Solana vault signer.
+    pub fn update_solana_vault_policy(
+        &self,
+        caller: Caller,
+        vault_id: &[u8; 32],
+        next: keygate_solana_policy::SignedVaultPolicy,
+    ) -> Result<(), crate::solana_vault::SolanaVaultError> {
+        let signer = {
+            let map = self
+                .inner
+                .solana_vaults
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.get(vault_id).cloned().ok_or_else(|| {
+                crate::solana_vault::SolanaVaultError::UnknownVault(hex::encode(vault_id))
+            })?
+        };
+        signer.update_policy(next, Some((&self.inner.audit, caller.uid)))
     }
 
     /// May a peer with this uid make calls? In a separated deployment a

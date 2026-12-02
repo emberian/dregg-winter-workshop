@@ -830,12 +830,15 @@ dependencies = [
  "dsig-certs",
  "dsig-field",
  "dsig-piop",
+ "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
  "keygate-core",
+ "keygate-solana-policy",
  "libc",
  "reqwest",
+ "ring",
  "rustix",
  "serde",
  "serde_json",
@@ -861,6 +864,18 @@ dependencies = [
  "thiserror",
  "toml",
  "url",
+ "zeroize",
+]
+
+[[package]]
+name = "keygate-solana-policy"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "dsig-field",
+ "ring",
+ "serde",
+ "thiserror",
  "zeroize",
 ]
 
