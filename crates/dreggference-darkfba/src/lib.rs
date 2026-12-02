@@ -21,8 +21,7 @@ const BALANCE: ProgramError = ProgramError::Custom(3);
 const LIMIT: ProgramError = ProgramError::Custom(4);
 const SLACK: ProgramError = ProgramError::Custom(5);
 
-/// The submitted payment tick is the first maximum-volume tick. The dual is the
-/// first tick where cumulative asks cover strictly better bids. They can differ.
+/// Nonempty batches pay the first tick where cumulative asks cover strictly better bids.
 fn verify(orders: &[u8], fills: &[u8], price: u8, dual: u8) -> Result<u32, ProgramError> {
     if price > EMPTY || dual >= EMPTY {
         return Err(PRICE);
@@ -70,21 +69,18 @@ fn verify(orders: &[u8], fills: &[u8], price: u8, dual: u8) -> Result<u32, Progr
 
     let mut supply = 0u32;
     let mut best_volume = 0u32;
-    let mut first_best = EMPTY;
     let mut first_cross = EMPTY;
     for t in 0..64 {
         supply += asks[t];
         let vol = supply.min(demand);
-        if vol > best_volume {
-            best_volume = vol;
-            first_best = t as u8;
-        }
+        best_volume = best_volume.max(vol);
         demand -= bids[t];
         if first_cross == EMPTY && supply >= demand {
             first_cross = t as u8;
         }
     }
-    if first_best != price || first_cross != dual || best_volume != filled[0] {
+    let payment = if best_volume == 0 { EMPTY } else { dual };
+    if payment != price || first_cross != dual || best_volume != filled[0] {
         return Err(PRICE);
     }
     Ok(best_volume)
@@ -124,6 +120,23 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
         .ok_or(ProgramError::NotEnoughAccountKeys)?;
     if !batch.owned_by(id) || !batch.is_writable() {
         return Err(ProgramError::InvalidAccountOwner);
+    }
+    // Initialization requires the state keypair. Its signature also authorizes rent recovery.
+    if *tag == 3 {
+        let [recipient] = rest else { return Err(BAD) };
+        if !args.is_empty()
+            || !batch.is_signer()
+            || !recipient.is_writable()
+            || recipient.address() == batch.address()
+        {
+            return Err(BAD);
+        }
+        let balance = recipient
+            .lamports()
+            .checked_add(batch.lamports())
+            .ok_or(BAD)?;
+        recipient.set_lamports(balance);
+        return batch.close();
     }
     let signer = batch.is_signer();
     let address = batch.address().clone();
