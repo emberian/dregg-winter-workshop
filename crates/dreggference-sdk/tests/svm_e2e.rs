@@ -2467,7 +2467,7 @@ fn rejects_toctou_buffer_mutation_and_cross_job_replay() {
 
     // 2c. Simulate hypothetical TOCTOU buffer mutation between step 0 and step 1 -> REJECTED by `buffer_digest`!
     let mut mutated_acc = env.svm.get_account(&buf_addr).unwrap();
-    let last_idx = mutated_acc.data.len() - 1;
+    let last_idx = ProofBufferHeader::HEADER_LEN + buf_hdr.total_len as usize - 1;
     mutated_acc.data[last_idx] ^= 0x01;
     env.svm.set_account(buf_addr, mutated_acc).unwrap();
     let _ = send_tx_err(&mut env.svm, &step_ixs, &user, &[&user]);

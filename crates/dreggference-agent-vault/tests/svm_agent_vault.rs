@@ -84,6 +84,9 @@ fn setup_env(
     svm.set_sysvar(&clock);
 
     let (vault, _bump) = vault_pda(&program_id, &owner.pubkey(), vault_seed);
+    if vault_seed == PREFUNDED_SEED {
+        svm.airdrop(&vault, 1_000_000).unwrap();
+    }
     let init_args = InitVaultArgs {
         vault_seed,
         broker_signer: broker.pubkey().to_bytes(),
@@ -923,4 +926,21 @@ fn spend_cap_charges_fractional_units_and_requires_nonzero_prices() {
     assert_eq!(compute_notional_usd(1, 1_000_001), Some(2));
     assert_eq!(compute_notional_usd(1, 0), None);
     assert_eq!(check_slippage_floor(1, 1, 1, 0, 100), None);
+}
+
+const PREFUNDED_SEED: u64 = 0xffff_0123;
+
+#[test]
+fn initializes_a_prefunded_vault() {
+    let (env, _) = setup_env(
+        PREFUNDED_SEED,
+        8,
+        standard_balances_8(),
+        1_000_000,
+        750,
+        10_000,
+        standard_pools(),
+        vec![],
+    );
+    assert_eq!(read_vault_config(&env).vault_seed, PREFUNDED_SEED);
 }
