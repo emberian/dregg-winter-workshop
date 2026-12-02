@@ -1141,7 +1141,14 @@ mod tests {
         assert_eq!(safe_grid, m);
         assert!(recover_sk_from_dec(&safe_grid).iter().zip(&sk.s).filter(|(a, b)| a == b).count() < rl / 2);
 
-        // 3. Safe path B: Exact integer Karney `NoiseFlooding { stat_sec_bits: 40 }` blocks leak & keeps < 1e-6 accuracy!
+        // 3. Safe path B: Exact integer Karney `NoiseFlooding { stat_sec_bits: 40 }` blocks leak!
+        //    With joint-vector TVD flooding (`s = 2^ceil(log2(2^40 * sqrt(288) * 1.5)) = 2^45`),
+        //    at 58-bit `scale = p_1 * p_2 * 0.25` each smudged coefficient has `sigma = 2^45 / scale ~ 1.22e-4`
+        //    (`max_err` over 288 draws sits tightly inside `(0.5 * sigma, 8.0 * sigma)`), while encrypting at
+        //    `lvl = 4` with 88-bit `scale_lvl4 = p_1 * p_2 * p_3 * 0.25` keeps `max_err < 1e-6` (`sigma ~ 1.14e-13`).
+        let (log2_s, s_f64) = dyadic_flood_log2_s(40, rl, client_budget.coeff_err_bound).unwrap();
+        assert_eq!(log2_s, 45);
+        let sigma_msg = s_f64 / scale;
         let safe_flood1 = rescaler
             .decrypt_coeffs_indcpad(&sk, &ct, &client_budget, IndCpaDBoundary::NoiseFlooding { stat_sec_bits: 40 }, &seeds)
             .expect("40-bit statistical flooding fits Q_3 / 2");
@@ -1150,8 +1157,20 @@ mod tests {
             .expect("second flooded decrypt advances BatchCounter");
         assert_ne!(safe_flood1, safe_flood2);
         let max_flood_err = safe_flood1.iter().zip(&m).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
-        assert!(max_flood_err < 1e-6, "60-bit flooded max_err = {max_flood_err}");
+        assert!(
+            max_flood_err > 0.5 * sigma_msg && max_flood_err < 8.0 * sigma_msg,
+            "58-bit scale flooded max_err = {max_flood_err} outside (0.5, 8.0) * sigma ({sigma_msg})"
+        );
         assert!(recover_sk_from_dec(&safe_flood1).iter().zip(&sk.s).filter(|(a, b)| a == b).count() < rl / 2);
+
+        let scale_lvl4 = scale * (ring.pr[3].p as f64);
+        let ct_lvl4 = rescaler.encrypt_coeffs(&sk, &m, scale_lvl4, 4, &seeds);
+        let budget_lvl4 = ClientRescaleBudget::fresh(&ring, 4, scale_lvl4, 0.5).unwrap();
+        let safe_flood_lvl4 = rescaler
+            .decrypt_coeffs_indcpad(&sk, &ct_lvl4, &budget_lvl4, IndCpaDBoundary::NoiseFlooding { stat_sec_bits: 40 }, &seeds)
+            .expect("40-bit statistical flooding at 88-bit scale fits Q_4 / 2");
+        let max_flood_err_lvl4 = safe_flood_lvl4.iter().zip(&m).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_flood_err_lvl4 < 1e-6, "88-bit flooded max_err = {max_flood_err_lvl4}");
 
         // 4. P1-5 Negative Falsifier: A malicious server evaluates a noisy rescaling step (raising true noise
         //    to `~ 2^12`) and then LIES by overwriting `ct_mal.err_bound = 0.0` (attempting to trick
