@@ -469,43 +469,124 @@ impl EcdsaLinkedCircuit {
         }
         (tcol, qcol, fps(&mult))
     }
+}
 
-    /// Prove a FIPS 186-5 P-256 signature `(r, s)` on hidden `(qx, qy, e)` together with its
-    /// 3-repetition `GF(2^128)` MAC link bound to `external` (the binary VOLE commitment).
-    ///
-    /// Returns `None` if `(qx, qy, e, r, s)` is not a valid FIPS 186-5 P-256 signature.
-    /// Otherwise returns `(proof, macs, phase2_challenge)`.
+/// First-phase state of [`EcdsaLinkedCircuit`] after witness assignment and `batch` commitment,
+/// ready to absorb `external` (`vole_com`) and finish Phase 2 concurrently with the binary half.
+pub struct EcdsaLinkedCommitted<'d> {
+    circuit: &'d EcdsaLinkedCircuit,
+    link_secret: LinkSecret,
+    w: Witness<'d>,
+    committed: dsig_piop::ZkCommitted<'d>,
+    transcript: Transcript,
+}
+
+/// Second-phase state of [`EcdsaLinkedCircuit`] after absorbing `external` and squeezing the
+/// joint Phase-2 challenge and revealed MACs.
+pub struct EcdsaLinkedPhase2<'d> {
+    circuit: &'d EcdsaLinkedCircuit,
+    link_secret: LinkSecret,
+    w: Witness<'d>,
+    p2: dsig_piop::ZkPhase2<'d>,
+    transcript: Transcript,
+    macs: [u128; EcdsaLinkedCircuit::REPS],
+    challenge: Ext5,
+    half: Half,
+}
+
+impl<'d> EcdsaLinkedCommitted<'d> {
+    /// Absorb `external` (the binary VOLE commitment) and squeeze the joint Phase-2 challenge
+    /// together with the honest 3-repetition MACs.
+    pub fn draw_phase2(self, external: &[u8]) -> EcdsaLinkedPhase2<'d> {
+        self.draw_phase2_with_reveal(external, Reveal::HONEST)
+    }
+
+    /// Lower-level Phase-2 transition with explicit [`Reveal`] override.
+    pub fn draw_phase2_with_reveal(mut self, external: &[u8], reveal: Reveal<'_>) -> EcdsaLinkedPhase2<'d> {
+        let p2 = self.committed.draw_phase2(external, &mut self.transcript);
+        let c = p2.challenge();
+        let a = challenges(&link_bytes(c), EcdsaLinkedCircuit::REPS);
+        let macs: [u128; EcdsaLinkedCircuit::REPS] = reveal
+            .macs
+            .map_or_else(|| self.link_secret.macs(&a), <[u128]>::to_vec)
+            .try_into()
+            .expect("3 MACs");
+        EcdsaLinkedPhase2 {
+            circuit: self.circuit,
+            link_secret: self.link_secret,
+            w: self.w,
+            p2,
+            transcript: self.transcript,
+            macs,
+            challenge: c,
+            half: reveal.half,
+        }
+    }
+
+    /// Absorb `external` and complete the hiding WHIR proof in one step.
+    pub fn finish_linked(self, external: &[u8], rng: &mut XofRng) -> (ZkPiopProof, [u128; EcdsaLinkedCircuit::REPS], Ext5) {
+        let p2 = self.draw_phase2(external);
+        let macs = p2.macs;
+        let c = p2.challenge;
+        (p2.finish_linked(rng), macs, c)
+    }
+}
+
+impl<'d> EcdsaLinkedPhase2<'d> {
+    pub fn macs(&self) -> &[u128; EcdsaLinkedCircuit::REPS] {
+        &self.macs
+    }
+
+    pub fn challenge(&self) -> Ext5 {
+        self.challenge
+    }
+
+    /// Assign the second-phase `link` / `link_rng` columns and finish the hiding WHIR proof.
+    pub fn finish_linked(mut self, rng: &mut XofRng) -> ZkPiopProof {
+        let c = self.challenge;
+        let a = challenges(&link_bytes(c), EcdsaLinkedCircuit::REPS);
+        for (name, v) in self.circuit.public_phase2(c, &self.macs) {
+            self.w.set("link", &name, v).expect("second-phase public column");
+        }
+        let (tcol, qcol, mult) = self.circuit.second_phase_committed(&self.link_secret, &a, &self.macs, self.half);
+        self.w.set("link", "t", tcol).expect("t");
+        self.w.set("link", "q", qcol).expect("q");
+        self.w.set("link_rng", "mult", mult).expect("mult");
+        let (proof, keccak) = self.p2.finish(&self.w, rng, &mut self.transcript).expect("complete witness");
+        assert!(keccak.is_empty());
+        proof
+    }
+}
+
+impl EcdsaLinkedCircuit {
+    /// Phase 1 of [`EcdsaLinkedCircuit::prove_linked`]: verify FIPS 186-5 ECDSA, assign the
+    /// P-256 and first-phase `link` witness columns, and commit the first-phase `batch` oracle.
     #[allow(clippy::too_many_arguments)]
-    pub fn prove_linked(
-        &self,
+    pub fn commit_linked<'d>(
+        &'d self,
         qx: &[u8; 32],
         qy: &[u8; 32],
         e: &[u8; 32],
         r: &[u8; 32],
         s: &[u8; 32],
         masks: &[u128; Self::REPS],
-        external: &[u8],
         rng: &mut XofRng,
-    ) -> Option<(ZkPiopProof, [u128; Self::REPS], Ext5)> {
+    ) -> Option<EcdsaLinkedCommitted<'d>> {
         let secret = LinkSecret::new(qx, qy, e, masks);
-        self.prove_linked_with_secret(qx, qy, e, r, s, &secret, external, Reveal::HONEST, rng)
+        self.commit_linked_with_secret(qx, qy, e, r, s, secret, rng)
     }
 
-    /// Lower-level prover allowing explicit `link_secret` and `reveal` overrides (used to test
-    /// interface-mismatch and forged-MAC rejection).
     #[allow(clippy::too_many_arguments)]
-    pub fn prove_linked_with_secret(
-        &self,
+    fn commit_linked_with_secret<'d>(
+        &'d self,
         qx: &[u8; 32],
         qy: &[u8; 32],
         e: &[u8; 32],
         r: &[u8; 32],
         s: &[u8; 32],
-        link_secret: &LinkSecret,
-        external: &[u8],
-        reveal: Reveal<'_>,
+        link_secret: LinkSecret,
         rng: &mut XofRng,
-    ) -> Option<(ZkPiopProof, [u128; Self::REPS], Ext5)> {
+    ) -> Option<EcdsaLinkedCommitted<'d>> {
         assert_eq!(link_secret.masks.len(), Self::REPS, "one mask per repetition");
         let (qxu, qyu, eu, ru, su) = (
             U256::from_be_bytes(qx),
@@ -545,25 +626,53 @@ impl EcdsaLinkedCircuit {
             w.set("link", col, fps(v)).expect("first-phase link column");
         }
 
-        let mut t = Transcript::new(LINKED_PROTOCOL);
-        let p2 = commit_zk(&w, rng, &mut t).expect("complete first phase").draw_phase2(external, &mut t);
-        let c = p2.challenge();
-        let a = challenges(&link_bytes(c), Self::REPS);
-        let macs: [u128; Self::REPS] = reveal
-            .macs
-            .map_or_else(|| link_secret.macs(&a), <[u128]>::to_vec)
-            .try_into()
-            .expect("3 MACs");
-        for (name, v) in self.public_phase2(c, &macs) {
-            w.set("link", &name, v).expect("second-phase public column");
-        }
-        let (tcol, qcol, mult) = self.second_phase_committed(link_secret, &a, &macs, reveal.half);
-        w.set("link", "t", tcol).expect("t");
-        w.set("link", "q", qcol).expect("q");
-        w.set("link_rng", "mult", mult).expect("mult");
-        let (proof, keccak) = p2.finish(&w, rng, &mut t).expect("complete witness");
-        assert!(keccak.is_empty());
-        Some((proof, macs, c))
+        let mut transcript = Transcript::new(LINKED_PROTOCOL);
+        let committed = commit_zk(&w, rng, &mut transcript).expect("complete first phase");
+        Some(EcdsaLinkedCommitted { circuit: self, link_secret, w, committed, transcript })
+    }
+
+    /// Prove a FIPS 186-5 P-256 signature `(r, s)` on hidden `(qx, qy, e)` together with its
+    /// 3-repetition `GF(2^128)` MAC link bound to `external` (the binary VOLE commitment).
+    ///
+    /// Returns `None` if `(qx, qy, e, r, s)` is not a valid FIPS 186-5 P-256 signature.
+    /// Otherwise returns `(proof, macs, phase2_challenge)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_linked(
+        &self,
+        qx: &[u8; 32],
+        qy: &[u8; 32],
+        e: &[u8; 32],
+        r: &[u8; 32],
+        s: &[u8; 32],
+        masks: &[u128; Self::REPS],
+        external: &[u8],
+        rng: &mut XofRng,
+    ) -> Option<(ZkPiopProof, [u128; Self::REPS], Ext5)> {
+        let secret = LinkSecret::new(qx, qy, e, masks);
+        self.prove_linked_with_secret(qx, qy, e, r, s, &secret, external, Reveal::HONEST, rng)
+    }
+
+    /// Lower-level prover allowing explicit `link_secret` and `reveal` overrides (used to test
+    /// interface-mismatch and forged-MAC rejection).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_linked_with_secret(
+        &self,
+        qx: &[u8; 32],
+        qy: &[u8; 32],
+        e: &[u8; 32],
+        r: &[u8; 32],
+        s: &[u8; 32],
+        link_secret: &LinkSecret,
+        external: &[u8],
+        reveal: Reveal<'_>,
+        rng: &mut XofRng,
+    ) -> Option<(ZkPiopProof, [u128; Self::REPS], Ext5)> {
+        let p2 = self
+            .commit_linked_with_secret(qx, qy, e, r, s, link_secret.clone(), rng)?
+            .draw_phase2_with_reveal(external, reveal);
+        let macs = p2.macs;
+        let c = p2.challenge;
+        Some((p2.finish_linked(rng), macs, c))
     }
 
     /// Verify a composed linked P-256 proof against `external` and revealed `macs`, returning the

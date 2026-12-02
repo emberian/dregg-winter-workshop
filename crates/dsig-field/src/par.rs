@@ -75,6 +75,31 @@ pub fn for_each_chunk_mut<T: Send>(data: &mut [T], min_chunk: usize, f: impl Fn(
     });
 }
 
+/// Like [`for_each_chunk_mut`], keeping every chunk offset and interior boundary a multiple of
+/// `align` elements (`align >= 1`).
+pub fn for_each_aligned_chunk_mut<T: Send>(
+    data: &mut [T],
+    align: usize,
+    min_units: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    assert!(align >= 1);
+    let units = data.len().div_ceil(align);
+    let workers = threads().min(units.div_ceil(min_units.max(1))).max(1);
+    if workers <= 1 || units <= 1 {
+        if !data.is_empty() {
+            f(0, data);
+        }
+        return;
+    }
+    let chunk = units.div_ceil(workers) * align;
+    pool().install(|| {
+        data.par_chunks_mut(chunk).enumerate().for_each(|(k, part)| {
+            f(k * chunk, part);
+        });
+    });
+}
+
 /// `(0..n).map(f).collect()` in parallel, in order, written straight into the output buffer.
 ///
 /// If `f` panics the panic propagates out of the scope before the length is set, so the

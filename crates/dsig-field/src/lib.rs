@@ -15,6 +15,7 @@ pub mod libra;
 pub mod memstat;
 pub mod merkle;
 pub mod opcount;
+pub mod pack;
 pub mod par;
 pub mod poly;
 pub mod poseidon2;

@@ -318,7 +318,11 @@ pub fn ntt_twiddles(log_len: usize) -> &'static [Fp] {
     CACHE[log_len].get_or_init(|| {
         let half = 1usize << (log_len - 1);
         let w_len = Fp::two_adic_generator(log_len);
-        if half < (1 << 14) {
+        // Never enter the work-stealing `rayon` pool inside `OnceLock::get_or_init`: if multiple
+        // pool workers call `ntt_twiddles(log_len)` concurrently (e.g. `domain::encode` when
+        // `2^s >= threads`), work-stealing from inside `get_or_init` would steal a sibling task
+        // that re-enters the same `OnceLock` on the initializing thread and deadlock.
+        if half < (1 << 18) || crate::par::threads() <= 1 {
             let mut tw = Vec::with_capacity(half);
             let mut cur = Fp::ONE;
             for _ in 0..half {
@@ -327,12 +331,19 @@ pub fn ntt_twiddles(log_len: usize) -> &'static [Fp] {
             }
             tw
         } else {
+            let workers = crate::par::threads().min(half >> 15).max(1);
+            let chunk_len = half.div_ceil(workers);
             let mut tw = vec![Fp::ZERO; half];
-            crate::par::for_each_chunk_mut(&mut tw, 1 << 13, |off, chunk| {
-                let mut cur = w_len.pow(off as u64);
-                for slot in chunk {
-                    *slot = cur;
-                    cur *= w_len;
+            std::thread::scope(|s| {
+                for (k, chunk) in tw.chunks_mut(chunk_len).enumerate() {
+                    let off = k * chunk_len;
+                    s.spawn(move || {
+                        let mut cur = w_len.pow(off as u64);
+                        for slot in chunk {
+                            *slot = cur;
+                            cur *= w_len;
+                        }
+                    });
                 }
             });
             tw
