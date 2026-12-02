@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>panzk — Pancake Semantic zkVM &amp; Zero-Knowledge WebAuthn Passkeys</title>
+<meta name="description" content="Semantic zkVM compiling CakeML Pancake directly to Lean-verified dsig descriptors, plus a zero-knowledge WebAuthn ES256 passkey verifier (113–132 ms cold setup, 11.5 s first prove, 946 KB faest-128s).">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#">pan<span>zk</span></a>
+  <nav class="nav" aria-label="Primary navigation">
+    <a href="#passkey">Passkey Explorer</a>
+    <a href="#pipeline">Compiler Pipeline</a>
+    <a href="#benchmarks">Benchmarks</a>
+    <a href="#quickstart">Quickstart</a>
+    <a href="#boundaries">Limits</a>
+    <a href="#constellation">Stack</a>
+  </nav>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <p class="kicker">CakeML Pancake Semantic zkVM · Zero-Knowledge WebAuthn ES256 Passkeys</p>
+    <h1>Compile semantics, not CPUs.<br><em>Prove passkeys in zero knowledge.</em></h1>
+    <p class="lede">
+      <code>panzk</code> eliminates the fetch/decode/register-file tax of traditional zkVMs by compiling CakeML's low-level <strong>Pancake</strong> language directly into Lean-verified <code>dsig-v2</code> descriptors over one shared committed bit table. Its flagship application—<code>panzk-passkey</code>—proves ES256 WebAuthn assertions without exposing the credential public key, signature, or client data JSON.
+    </p>
+
+    <div class="stat-grid">
+      <div class="stat">
+        <div class="stat-val">113.9 ms</div>
+        <div class="stat-lbl">Median cold passkey setup</div>
+        <div class="stat-sub">113–132 ms (down from 670 ms via pinned IR)</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">11.50 s</div>
+        <div class="stat-lbl">First passkey prove (32t EPYC)</div>
+        <div class="stat-sub">Down from 62.16 s · 255–348 ms verify</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">946 KB</div>
+        <div class="stat-lbl">faest-128s total proof size</div>
+        <div class="stat-sub">1,111 KB qrom-s · 500 KB honestly open</div>
+      </div>
+      <div class="stat">
+        <div class="stat-val">2,710</div>
+        <div class="stat-lbl">Lean 4 theorems &amp; lemmas</div>
+        <div class="stat-sub">171 modules · 0 sorry · OpenTheory kernel</div>
+      </div>
+    </div>
+
+    <div class="cta-row">
+      <a class="btn primary" href="#passkey">Inspect Passkey Proof Breakdown</a>
+      <a class="btn" href="https://github.com/emberian/panzk">GitHub Repository</a>
+      <a class="btn" href="https://github.com/emberian/panzk/blob/main/docs/PASSKEY.md">Passkey Report</a>
+    </div>
+  </section>
+
+  <section class="panel-grid two-col">
+    <article class="card">
+      <div class="eyebrow">01 · Semantic zkVM (Zero PC Overhead)</div>
+      <h2>One bit table, algebra-matched coprocessors.</h2>
+      <p>
+        Standard zkVMs lower source programs to RISC-V traces and pay cycle-by-cycle overhead for every hash, signature, and byte parser. <code>panzk</code> lowers <code>panLang</code>/<code>crepLang</code> into RVSDG regions (<code>&gamma;</code> conditionals, bounded <code>&theta;</code> loops) and routes SHA-256, P-256 ECDSA, Twist RAM, and JSON automata to specialized coprocessors sharing a single committed bit table.
+      </p>
+    </article>
+    <article class="card">
+      <div class="eyebrow">02 · Privacy-Preserving WebAuthn</div>
+      <h2>Prove hardware-bound login without leaking your key.</h2>
+      <p>
+        Smart-wallet passkey login normally exposes your P-256 public key and raw authenticator payload on-chain. <code>panzk-passkey</code> hides the public key, signature, blinding bytes, authenticator data, and client data JSON behind a 128-bit MAC-linked hybrid proof: VOLE-in-the-head over <code>GF(2)</code> for SHA-256 + JSON + Pancake glue, linked to a hiding WHIR P-256 ECDSA proof.
+      </p>
+    </article>
+  </section>
+
+  <section id="passkey" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Interactive Proof-Byte Anatomy</div>
+        <h2>WebAuthn Passkey Compression Explorer (Before vs. <code>403de4d</code>)</h2>
+      </div>
+      <p class="section-note">
+        Compare measured serialized proof bytes on the 132-byte <code>valid</code> vector (AMD EPYC Milan, 32 threads, seed 0) and see exactly where bytes sit today.
+      </p>
+    </div>
+
+    <div class="explorer-shell">
+      <div class="toggle-row" role="group" aria-label="Passkey profile selector">
+        <button class="chip active" data-profile="after-faest" type="button">After (403de4d) · faest-128s</button>
+        <button class="chip" data-profile="before-faest" type="button">Before · faest-128s</button>
+        <button class="chip" data-profile="after-qrom" type="button">After (403de4d) · qrom-s</button>
+        <button class="chip" data-profile="before-qrom" type="button">Before · qrom-s</button>
+      </div>
+
+      <div class="metrics-strip" id="pk-metrics"></div>
+
+      <div class="bar-block">
+        <div class="bar-label">
+          <span>Serialized Proof Composition</span>
+          <strong id="pk-total-label"></strong>
+        </div>
+        <div class="stacked-bar" id="pk-bar" role="img" aria-label="Serialized proof byte breakdown"></div>
+        <div class="legend" id="pk-legend"></div>
+      </div>
+
+      <div class="callout info">
+        <strong>Why the 500 KB target remains open:</strong>
+        Even if the entire <code>353,608 B</code> joint WHIR opening were dropped to zero, the remaining payload on seed 0 is still <code>593,943 B</code> under <code>faest-128s</code> (<code>158,835 B</code> VOLE + <code>397,320 B</code> P-256 column/inverse evaluations + <code>36,920 B</code> PIOP sumchecks + framing) and <code>758,517 B</code> under <code>qrom-s</code>. Breaking 500 KB requires compressing the PIOP evaluation layer itself, not just the PCS opening.
+      </div>
+    </div>
+  </section>
+
+  <section id="pipeline" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Verified Compilation Chain</div>
+        <h2>From CakeML Pancake to Shared-Spine Proofs</h2>
+      </div>
+      <p class="section-note">
+        Click any compilation stage to inspect its Lean module, proved guarantee, and open verification link.
+      </p>
+    </div>
+
+    <div class="stage-row" role="tablist" aria-label="Compiler stages">
+      <button class="stage-btn active" data-stage="pan" role="tab" aria-selected="true" type="button">
+        <span>01</span><strong>panLang + PanSafe</strong>
+      </button>
+      <button class="stage-btn" data-stage="crep" role="tab" aria-selected="false" type="button">
+        <span>02</span><strong>crepLang + Region IR</strong>
+      </button>
+      <button class="stage-btn" data-stage="desc" role="tab" aria-selected="false" type="button">
+        <span>03</span><strong>Pinned dCBOR Descriptor</strong>
+      </button>
+      <button class="stage-btn" data-stage="hybrid" role="tab" aria-selected="false" type="button">
+        <span>04</span><strong>VOLE + WHIR + MAC Link</strong>
+      </button>
+      <button class="stage-btn" data-stage="hol" role="tab" aria-selected="false" type="button">
+        <span>05</span><strong>OpenTheory HOL4</strong>
+      </button>
+    </div>
+
+    <div class="stage-panel" id="stage-panel" role="tabpanel"></div>
+  </section>
+
+  <section id="benchmarks" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Measured on Linux AMD EPYC Milan (32 Threads)</div>
+        <h2>Passkey Performance &amp; Resource Trade-Offs</h2>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Build &amp; Profile</th>
+            <th>Cold Setup</th>
+            <th>First Prove</th>
+            <th>Warm Prove</th>
+            <th>Verify</th>
+            <th>Total Proof</th>
+            <th>Peak RSS</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Before · <code>faest-128s</code></td>
+            <td><code>670–680 ms</code></td>
+            <td><code>62.16 s</code></td>
+            <td><code>9.30 s</code></td>
+            <td><code>265–268 ms</code></td>
+            <td><code>1,113.2–1,113.5 KB</code></td>
+            <td><code>925.8 MiB</code></td>
+          </tr>
+          <tr>
+            <td>Before · <code>qrom-s</code></td>
+            <td><code>670–680 ms</code></td>
+            <td><code>66.50 s</code></td>
+            <td><code>9.99 s</code></td>
+            <td><code>656–713 ms</code></td>
+            <td><code>1,278.3–1,280.8 KB</code></td>
+            <td><code>954.6 MiB</code></td>
+          </tr>
+          <tr class="hi-row">
+            <td><strong>After (<code>403de4d</code>) · <code>faest-128s</code></strong></td>
+            <td><strong><code>113–132 ms</code></strong></td>
+            <td><strong><code>11.50 s</code></strong></td>
+            <td><code>8.80–11.22 s</code></td>
+            <td><code>255–348 ms</code></td>
+            <td><strong><code>945.9–948.0 KB</code></strong></td>
+            <td><code>1,712.0 MiB</code></td>
+          </tr>
+          <tr class="hi-row">
+            <td><strong>After (<code>403de4d</code>) · <code>qrom-s</code></strong></td>
+            <td><strong><code>113–132 ms</code></strong></td>
+            <td><strong><code>11.45 s</code></strong></td>
+            <td><code>10.58–11.12 s</code></td>
+            <td><code>492–503 ms</code></td>
+            <td><strong><code>1,110.6–1,110.9 KB</code></strong></td>
+            <td><code>1,710.0 MiB</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="quickstart" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Reproduce in 3 Commands</div>
+        <h2>Build &amp; Verify Locally</h2>
+      </div>
+    </div>
+
+    <div class="code-stack">
+      <div class="code-card">
+        <div class="code-head">
+          <span>1. Build &amp; run the zero-knowledge WebAuthn ES256 passkey prover</span>
+          <button class="copy-btn" data-copy="RUSTFLAGS='-C target-cpu=native' cargo build --locked --release -p panzk-passkey --example zk_passkey && target/release/examples/zk_passkey valid faest_128s 1" type="button">Copy</button>
+        </div>
+        <pre><code>RUSTFLAGS='-C target-cpu=native' cargo build --locked --release -p panzk-passkey --example zk_passkey &amp;&amp; target/release/examples/zk_passkey valid faest_128s 1</code></pre>
+      </div>
+      <div class="code-card">
+        <div class="code-head">
+          <span>2. Run passkey hiding, twin-signature replay &amp; splice-tamper tests</span>
+          <button class="copy-btn" data-copy="cargo test --release -p panzk-passkey --test hiding" type="button">Copy</button>
+        </div>
+        <pre><code>cargo test --release -p panzk-passkey --test hiding</code></pre>
+      </div>
+      <div class="code-card">
+        <div class="code-head">
+          <span>3. Run compiled Pancake descriptor &amp; semantic zkVM vertical slice tests</span>
+          <button class="copy-btn" data-copy="cargo test --release -p panzk-prove --test examples && cargo test --release -p panzk-zkvm" type="button">Copy</button>
+        </div>
+        <pre><code>cargo test --release -p panzk-prove --test examples &amp;&amp; cargo test --release -p panzk-zkvm</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="boundaries" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Honest Assurance Scope</div>
+        <h2>Threat Model &amp; Known Gaps</h2>
+      </div>
+    </div>
+
+    <div class="panel-grid two-col">
+      <article class="card">
+        <h3>Verified &amp; Enforced</h3>
+        <ul class="plain-list">
+          <li><strong><code>pan_sound_strong</code> (<code>0 sorry</code>):</strong> For <code>PanSafe</code> functions, descriptor satisfaction guarantees clean <code>panLang</code> execution and state agreement without assuming a non-failing run.</li>
+          <li><strong><code>zk_passkey_sound</code> &amp; <code>zk_passkey_rbr_sound_qromS</code>:</strong> Composes binary half, prime-field P-256 half, and 3×128-bit MAC link at <code>128.06</code> modeled QROM bits (<code>Q ≤ 2^64</code>).</li>
+          <li><strong><code>sha256_xorand_sound</code> &amp; <code>voleqs_sha256</code>:</strong> <code>23,296</code> AND-row <code>GF(2)</code> SHA-256 compression proved equivalent to FIPS 180-4.</li>
+        </ul>
+      </article>
+      <article class="card">
+        <h3>Open &amp; Explicitly Disclosed</h3>
+        <ul class="plain-list">
+          <li><strong>Cargo vs. Lean pin delta:</strong> Rust crates pin <code>dsig-v2 @ 3752663</code> (joint P-256 opening), while <code>lean/lake-manifest.json</code> currently pins <code>dsig-v2 @ 23f1f45</code>; the joint opening is verified by Rust regression tests until the Lean pin is bumped.</li>
+          <li><strong>HOL4 <code>panSem</code> equivalence:</strong> OpenTheory articles are checked in Lean, but proving <code>Pan.evaluate</code> equals imported HOL4 <code>panSem</code> remains open (checked against HOL4 vectors today).</li>
+          <li><strong>End-to-end Rust verifier soundness:</strong> Mechanized soundness from Rust's hiding <code>verify_zk</code> and VOLE ROM extraction to <code>Sat</code> remains open.</li>
+          <li><strong>Passkey subset:</strong> ES256 only, 37-byte authenticator data, <code>1 ≤ prefix_len &lt; cdj_len ≤ 256</code>, no extensions or cross-origin assertions.</li>
+        </ul>
+      </article>
+    </div>
+  </section>
+
+  <section id="constellation" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Full Stack</div>
+        <h2>The 7-Repo Constellation</h2>
+      </div>
+    </div>
+    <div class="constellation-grid">
+      <a class="c-card" href="https://emberian.github.io/dreggference/">
+        <strong>dreggference</strong>
+        <span>Solana SBF dark inference marketplace, FBA1, PTJ1 disputes &amp; Agent Vault</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/hfhss/">
+        <strong>hfhss</strong>
+        <span>Dark-PoUW blind encrypted inference, Ext2 3PC &amp; 1,072 B ErasureReceipts</span>
+      </a>
+      <a class="c-card" href="https://github.com/emberian/llama-dark-pouw/tree/dark-pouw">
+        <strong>llama-dark-pouw</strong>
+        <span>Metal &amp; Vulkan GPU miner/runtime for 27B PTQ1_0 &amp; LPN-PoUW</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/dsig-v2/">
+        <strong>dsig-v2</strong>
+        <span>Law #1 Lean ZK coprocessors, shared bit table &amp; Ext5 Dark FBA</span>
+      </a>
+      <a class="c-card current" href="#">
+        <strong>panzk</strong>
+        <span>Pancake semantic zkVM &amp; ZK WebAuthn passkey verifier</span>
+      </a>
+      <a class="c-card" href="https://emberian.github.io/qsag/">
+        <strong>qsag</strong>
+        <span>PQ threshold signing, &lt; 4.1 ms Beam aggregation &amp; 19-chain migration</span>
+      </a>
+      <a class="c-card" href="https://github.com/emberian/keygate">
+        <strong>keygate</strong>
+        <span>Non-possession Solana Agent Vault policy engine &amp; &lt; 30 ms PQ guardrails</span>
+      </a>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span><code>panzk</code> · Dual-licensed MIT OR Apache-2.0 · Zero external CDN dependencies</span>
+  <span><a href="https://github.com/emberian/panzk">Source</a> · <a href="https://github.com/emberian/panzk/blob/main/docs/PASSKEY.md">PASSKEY.md</a> · <a href="https://github.com/emberian/panzk/blob/main/docs/SEMANTIC_ZKVM.md">SEMANTIC_ZKVM.md</a></span>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
