@@ -282,6 +282,7 @@ pub fn nh_digest(key: &[u32; NH_KEY_WORDS], sub: &[u8; 256]) -> [u64; NH_ROUNDS]
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn single_ticket(
     h: &Header,
     t: usize,
@@ -415,19 +416,13 @@ fn noise_fr_subcols(h: &Header, t: usize, j: usize, sv: usize, r: usize, f: &Pri
 }
 
 pub fn tile_arith_fits(p: u32, r: usize) -> bool {
-    let pm = (p - 1) as u128;
-    let Some(max_entry) = (r as u128)
-        .checked_mul(pm)
-        .and_then(|x| x.checked_add(1))
-        .and_then(|x| x.checked_mul(pm))
-    else {
+    if !(2..=256).contains(&p) {
         return false;
-    };
-    max_entry <= u64::MAX as u128
-        && max_entry
-            .checked_mul(max_entry)
-            .and_then(|x| x.checked_mul(r as u128))
-            .is_some()
+    }
+    // Both noise products reduce their dot products before the final product.
+    // The largest unreduced entry is (p-1) + r*(p-1)^2.
+    let pm = u128::from(p - 1);
+    (r as u128) * pm * pm + pm <= u128::from(u32::MAX)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -443,7 +438,7 @@ fn noised_subtile_mod_p(
     f: &Prime,
     a_strip: &[u8],
     b_strip: &[u8],
-) -> [u8; 256] {
+) -> [u8; 256]{
     let el_sub = noise_el_subrows(h, t, i, su, r, f);
     let er_blk = noise_block(h, t, NoiseKind::ER, l, f, r);
     let fl_blk = noise_block(h, t, NoiseKind::FL, l, f, r);
@@ -464,7 +459,7 @@ fn noised_subtile_mod_p(
             let er_col = &er_t[k * r..(k + 1) * r];
             let mut acc = a_row[k] as u32;
             for (&e, &c) in el_row.iter().zip(er_col) {
-                acc += e * c;
+                acc = acc.wrapping_add(e.wrapping_mul(c));
             }
             out_row[k] = f.red(acc);
         }
@@ -483,7 +478,7 @@ fn noised_subtile_mod_p(
             let fr_col = &fr_t[v * r..(v + 1) * r];
             let mut acc = b_row[v] as u32;
             for (&fl, &fr) in fl_row.iter().zip(fr_col) {
-                acc += fl * fr;
+                acc = acc.wrapping_add(fl.wrapping_mul(fr));
             }
             tilde_b_t[v * r + k] = f.red(acc);
         }
@@ -496,7 +491,7 @@ fn noised_subtile_mod_p(
             let tb_col = &tilde_b_t[v * r..(v + 1) * r];
             let mut s = 0u32;
             for (&a, &b) in ta_row.iter().zip(tb_col) {
-                s += a * b;
+                s = s.wrapping_add(a.wrapping_mul(b));
             }
             out_row[v] = f.red(s) as u8;
         }
@@ -513,7 +508,12 @@ pub fn off_diag_min_rank(r: usize) -> usize {
 /// (`r <= 128`, `p < 256` => `r * (p-1)^2 < 2^23 << u32::MAX`, zero per-entry Barrett calls).
 #[inline(never)]
 pub fn rank_mod_p(m: &[u8], r: usize, f: &Prime) -> usize {
-    let mut a: Vec<u32> = m.iter().map(|&v| f.red(v as u32)).collect();
+    rank_until(m, r, f, r)
+}
+
+fn rank_until(m: &[u8], r: usize, f: &Prime, required: usize) -> usize {
+    // Entries are reduced when their column or pivot row is visited.
+    let mut a: Vec<u32> = m.iter().map(|&v| v as u32).collect();
     let p = f.p;
     let mut rank = 0;
     for col in 0..r {
@@ -545,12 +545,24 @@ pub fn rank_mod_p(m: &[u8], r: usize, f: &Prime) -> usize {
             }
         }
         rank += 1;
+        if rank == required {
+            break;
+        }
     }
     rank
 }
 
 #[inline(never)]
 pub fn kronecker_unfold_rank(block: &[u8], r: usize, f: &Prime) -> usize {
+    rank_until(
+        &unfold_matrix(r, |row, col| block[row * r + col]),
+        16,
+        f,
+        16,
+    )
+}
+
+fn unfold_matrix(r: usize, mut entry: impl FnMut(usize, usize) -> u8) -> [u8; 256] {
     let sub = r / 4;
     let mut kmat = [0u8; 16 * 16];
     for a in 0..4 {
@@ -558,12 +570,12 @@ pub fn kronecker_unfold_rank(block: &[u8], r: usize, f: &Prime) -> usize {
             let row = 4 * a + b;
             for c in 0..4 {
                 for d in 0..4 {
-                    kmat[row * 16 + (4 * c + d)] = block[(a * sub + c) * r + (b * sub + d)];
+                    kmat[row * 16 + (4 * c + d)] = entry(a * sub + c, b * sub + d);
                 }
             }
         }
     }
-    rank_mod_p(&kmat, 16, f)
+    kmat
 }
 
 /// Structural admissibility predicate matching `hfhss/crates/dark-pouw/src/weight_binding.rs::block_admissible`:
@@ -591,42 +603,60 @@ pub fn block_admissible(block: &[u8], r: usize, f: &Prime) -> bool {
                 let src = (a * sub + row) * r + b * sub;
                 sub_buf[row * sub..(row + 1) * sub].copy_from_slice(&block[src..src + sub]);
             }
-            if rank_mod_p(&sub_buf, sub, f) < off_min {
+            if rank_until(&sub_buf, sub, f, off_min) < off_min {
                 return false;
             }
         }
     }
-    rank_mod_p(block, r, f) >= r - RANK_SLACK
+    rank_until(block, r, f, r - RANK_SLACK) >= r - RANK_SLACK
 }
 
-/// Fast-path admissibility failure detector for `PTQ1_0` (`r = 128`) fraud proofs inside a single Solana tx:
-/// returns `Some(reason)` iff the decoded `128 x 128` block provably violates `block_admissible`
-/// via the `16 x 16` Kronecker unfolding (`< 12`) OR any of the 12 off-diagonal `32 x 32` sub-blocks (`< 24`)
-/// OR a rank-deficient row/col pattern (`full_rank < 127`).
-/// For `r <= 32`, checks full `block_admissible` directly in `< 200k CU`.
+/// Test the full predicate for small blocks, or the unfolding and one selected
+/// off-diagonal minor for larger blocks.
 pub fn check_block_inadmissible_fast(block: &[u8], r: usize, f: &Prime, off_diag_idx: u8) -> bool {
-    if r < 16 || r % 4 != 0 || block.len() != r * r {
-        return true;
-    }
-    if kronecker_unfold_rank(block, r, f) < KRON_UNFOLD_MIN_RANK {
+    if r < 16 || r % 4 != 0 || r.checked_mul(r) != Some(block.len()) {
         return true;
     }
     if r <= 32 {
         return !block_admissible(block, r, f);
     }
-    let off_min = off_diag_min_rank(r);
-    let sub = r / 4;
-    let mut sub_buf = vec![0u8; sub * sub];
-    // Map `off_diag_idx` (0..12) to `(a, b)` with `a != b`.
-    let idx = (off_diag_idx as usize) % 12;
-    let a = idx / 3;
-    let b_raw = idx % 3;
-    let b = if b_raw >= a { b_raw + 1 } else { b_raw };
-    for row in 0..sub {
-        let src = (a * sub + row) * r + b * sub;
-        sub_buf[row * sub..(row + 1) * sub].copy_from_slice(&block[src..src + sub]);
+    inadmissible_minor(r, f, off_diag_idx, |row, col| block[row * r + col])
+}
+
+/// Evaluate the same two minor checks directly on an authenticated PTQ1 tile.
+/// Each entry depends only on a packed column and its signed scale.
+pub fn ptq1_inadmissible_minor(blocks: &[u8], q: &[i8], f: &Prime, off_diag_idx: u8) -> bool {
+    if blocks.len() != TILE * PTQ1_BLOCK_BYTES || q.len() != TILE {
+        return false;
     }
-    rank_mod_p(&sub_buf, sub, f) < off_min
+    inadmissible_minor(TILE, f, off_diag_idx, |row, col| {
+        let block = &blocks[col * PTQ1_BLOCK_BYTES..(col + 1) * PTQ1_BLOCK_BYTES];
+        f.from_i64(i64::from(ptq1_0_trit(block, row)) * i64::from(q[col])) as u8
+    })
+}
+
+fn inadmissible_minor(
+    r: usize,
+    f: &Prime,
+    off_diag_idx: u8,
+    mut entry: impl FnMut(usize, usize) -> u8,
+) -> bool {
+    let unfolding = unfold_matrix(r, &mut entry);
+    if rank_until(&unfolding, 16, f, KRON_UNFOLD_MIN_RANK) < KRON_UNFOLD_MIN_RANK {
+        return true;
+    }
+    let sub = r / 4;
+    let idx = usize::from(off_diag_idx) % 12;
+    let a = idx / 3;
+    let b = idx % 3 + usize::from(idx % 3 >= a);
+    let mut minor = vec![0u8; sub * sub];
+    for (i, row) in minor.chunks_exact_mut(sub).enumerate() {
+        for (j, dst) in row.iter_mut().enumerate() {
+            *dst = entry(a * sub + i, b * sub + j);
+        }
+    }
+    let required = off_diag_min_rank(r);
+    rank_until(&minor, sub, f, required) < required
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

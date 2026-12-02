@@ -14,31 +14,17 @@ const MASK61: u64 = (1u64 << 61) - 1;
 /// Two-adicity of `p - 1 = 127 * 2^54`.
 pub const TWO_ADICITY: usize = 54;
 
-/// Shift-only reduction of `x < 2^122` to `[0, P)` with zero integer divisions.
+/// Reduce a product below 2^122 using only 64-bit division by a constant.
+/// Write x = c0 + (128*u + c1)*2^54 and use 127*2^54 = -1 mod P.
 #[inline(always)]
 pub const fn reduce122(x: u128) -> u64 {
-    let lo = x as u64;
-    let c0 = lo & MASK54;
-    let c1 = (lo >> 54) & 0x7f;
+    let c0 = x as u64 & MASK54;
+    let c1 = ((x as u64) >> 54) & 127;
     let u = (x >> 61) as u64;
     let s = u + c1;
-    let t1 = s + (s >> 7);
-    let t2 = t1 + (t1 >> 14);
-    let t3 = t2 + (t2 >> 28);
-    let q_sub = (t3 + (t3 >> 56)) >> 7;
-    let q = u + q_sub;
-    let r = s + q_sub - (q_sub << 7);
-    let mut z = (r << 54) + c0 + TWO_P - q;
-    if z >= TWO_P {
-        z -= TWO_P;
-    }
-    if z >= TWO_P {
-        z -= TWO_P;
-    }
-    if z >= P {
-        z -= P;
-    }
-    z
+    let q = u + s / 127;
+    // The first two terms are below P and q < 2P.
+    (((s % 127) << 54) + c0 + TWO_P - q) % P
 }
 
 /// Exact reduction of any `x: u128` modulo `P`.
@@ -61,7 +47,7 @@ impl Fp {
 
     #[inline(always)]
     pub const fn new(x: u64) -> Self {
-        Self(reduce122(x as u128))
+        Self(x % P)
     }
 
     #[inline(always)]
@@ -85,7 +71,7 @@ impl Fp {
 
     #[inline(always)]
     pub const fn add_c(self, rhs: Self) -> Self {
-        let s = self.0 + rhs.0;
+        let s = self.0.wrapping_add(rhs.0);
         Self(if s >= P { s - P } else { s })
     }
 
@@ -94,7 +80,7 @@ impl Fp {
         Self(if self.0 >= rhs.0 {
             self.0 - rhs.0
         } else {
-            self.0 + P - rhs.0
+            self.0.wrapping_add(P).wrapping_sub(rhs.0)
         })
     }
 
