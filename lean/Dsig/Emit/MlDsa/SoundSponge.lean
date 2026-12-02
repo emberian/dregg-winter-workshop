@@ -6,9 +6,10 @@ import Dsig.Emit.MlDsa.Shake
 Row `2048 p + i` of `kin` / `kout` is bit `i` of the state entering / leaving Keccak
 permutation `p`. `Sat` constrains how the input of each permutation is formed (`kin_bit`): the
 message and padding bits of SHAKE256(`mu || w1Encode(w1)`) for `p ≤ 6`, the previous output XOR
-the next block for `1 ≤ p ≤ 6`, and `c_tilde || pad` for `p = 7`, `c_tilde` being the first 384
-output bits of permutation `6`. It does not constrain the permutation itself: that is the
-`keccak24` call, carried here as the hypothesis `KeccakPermutationRelation`.
+the next block for `1 ≤ p ≤ 6`, `c_tilde || pad` for `p = 7` (`c_tilde` being the first 384
+output bits of permutation `6`), and `kout[7]` for `p = 8` (the second squeeze block of
+`SampleInBall`). It does not constrain the permutation itself: that is the `keccak24` call,
+carried here as the hypothesis `KeccakPermutationRelation`.
 -/
 namespace Dsig.Emit.MlDsa
 
@@ -21,14 +22,14 @@ def kinState (pub wit : TableAssignment) (p : Nat) : Array UInt64 :=
   ofBits fun n => decide (rowZ (d := DS) pub wit kinTable (2048 * p + n) "bit" = 1)
 
 /-- **The Keccak relation of the base descriptor's `keccak24` call** `mldsa_perm`: output bit
-    `n < 1600` of each of the eight permutations is bit `n` of Keccak-f[1600] of its input bits.
+    `n < 1600` of each of the nine permutations is bit `n` of Keccak-f[1600] of its input bits.
     For the descriptors with the Keccak-f tables (`mlDsa65DescriptorK`,
     `mlDsa65ResidueDescriptor`) it follows from `Sat` of their part `DK`
     (`Dsig.Emit.MlDsa.KF.keccakPermutationRelation_of_sat`). The ideal check of `dsig-piop`
     (`IdealOracle::keccak_relation`) also requires the bits `1600 ..` of each instance to be `0`,
     so it implies this relation. -/
 def KeccakPermutationRelation (pub wit : TableAssignment) : Prop :=
-  ∀ p, p < 8 → ∀ n, n < 1600 →
+  ∀ p, p < 9 → ∀ n, n < 1600 →
     rowZ (d := DS) pub wit koutTable (2048 * p + n) "bit" =
       if laneBit (keccakF (kinState pub wit p)) n then 1 else 0
 
@@ -45,7 +46,7 @@ theorem find_kin_sx : kinTable.columns.find? (fun x => x.name == "sx") =
 theorem find_kin_pa : kinTable.columns.find? (fun x => x.name == "pa") =
     some (.preprocessedValues "pa" ((List.range kRowsN).map fun r =>
       if kinXor (r / 2048) (r % 2048) then
-        (if r / 2048 == 7 then 6 * 2048 else 2048 * (r / 2048 - 1)) + r % 2048
+        2048 * (r / 2048 - 1) + r % 2048
       else 0)) := rfl
 theorem find_kin_isc : kinTable.columns.find? (fun x => x.name == "isc") =
     some (.preprocessedValues "isc" ((List.range kRowsN).map fun r =>
@@ -65,24 +66,26 @@ theorem kinConst_lt (p i : Nat) : (kinConst p i).getD 0 < 2 := by
       · decide
       · simp only [Option.getD_some]; unfold b2n; split <;> decide
     · split
+      · split
+        · decide
+        · simp only [Option.getD_some]; unfold b2n; split <;> decide
       · decide
-      · simp only [Option.getD_some]; unfold b2n; split <;> decide
 
 section
 variable {pub wit : TableAssignment} (hsat : Sat DS pub wit)
 include hsat
 
-theorem kin_bitcol {c : String} (hc : c ∈ ["bit", "blk", "prev"]) (r : Nat) (hr : r < 16384) :
+theorem kin_bitcol {c : String} (hc : c ∈ ["bit", "blk", "prev"]) (r : Nat) (hr : r < 32768) :
     rowZ (d := DS) pub wit kinTable r c = 0 ∨ rowZ (d := DS) pub wit kinTable r c = 1 :=
   bit_col hsat (n := s!"kinb_{c}") (kGate_mem (List.mem_append_left _ (List.mem_map.mpr ⟨c, hc, rfl⟩)))
     find_kin r hr
 
-theorem kin_gate {g : EmitPolyGate} (hg : g ∈ kGates) (ht : g.table = "kin") (r : Nat) (hr : r < 16384) :
+theorem kin_gate {g : EmitPolyGate} (hg : g ∈ kGates) (ht : g.table = "kin") (r : Nat) (hr : r < 32768) :
     evalZ (rowZ (d := DS) pub wit kinTable r) g.expr % (p61 : Int) = 0 :=
   polyGate_rowZ (t := kinTable) (by rw [ht]; exact find_kin) (hsat.1 g (kGate_mem hg)) r hr
 
 /-- The input bit of row `r` of `kin`: `prev XOR blk` on continuation rows, `blk` otherwise. -/
-theorem kin_bit (r : Nat) (hr : r < 16384) :
+theorem kin_bit (r : Nat) (hr : r < 32768) :
     rowZ (d := DS) pub wit kinTable r "bit" =
       if kinXor (r / 2048) (r % 2048) then
         (if rowZ (d := DS) pub wit kinTable r "prev" = rowZ (d := DS) pub wit kinTable r "blk" then 0 else 1)
@@ -105,16 +108,14 @@ theorem kin_bit (r : Nat) (hr : r < 16384) :
     simp at gX gP ⊢ <;> (try simp only [p61_cast] at gX) <;> (try simp only [p61_cast] at gP) <;> omega
 
 /-- A continuation row reads `prev` from the output row `pa`. -/
-theorem kin_prev (r : Nat) (hr : r < 16384) (hx : kinXor (r / 2048) (r % 2048) = true) :
+theorem kin_prev (r : Nat) (hr : r < 32768) (hx : kinXor (r / 2048) (r % 2048) = true) :
     rowZ (d := DS) pub wit kinTable r "prev" =
-      rowZ (d := DS) pub wit koutTable
-        ((if r / 2048 == 7 then 6 * 2048 else 2048 * (r / 2048 - 1)) + r % 2048) "bit" := by
-  have hpa : (if r / 2048 == 7 then 6 * 2048 else 2048 * (r / 2048 - 1)) + r % 2048 < 16384 := by
-    cases h : (r / 2048 == 7) <;> simp only [ite_true, ite_false, Bool.false_eq_true] <;> omega
-  have h := pull_idx (p := p_k_prev) find_kin find_kout (shift_lt 14 (by decide)) (shift_lt 14 (by decide))
+      rowZ (d := DS) pub wit koutTable (2048 * (r / 2048 - 1) + r % 2048) "bit" := by
+  have hpa : 2048 * (r / 2048 - 1) + r % 2048 < 32768 := by omega
+  have h := pull_idx (p := p_k_prev) find_kin find_kout (shift_lt 15 (by decide)) (shift_lt 15 (by decide))
     (hsat.2.1 _ (kPull_mem (by simp [kPulls]))) find_kout_i rfl rfl r hr
     (act_of_pre find_kin_sx r hr (by simp [b2n, hx]))
-    (a := (if r / 2048 == 7 then 6 * 2048 else 2048 * (r / 2048 - 1)) + r % 2048)
+    (a := 2048 * (r / 2048 - 1) + r % 2048)
     (by
       show rowZ (d := DS) pub wit kinTable r "pa" = _
       rw [rowZ_pre find_kin_pa r hr (by simp only [hx, ite_true]; unfold p61; omega)]
@@ -124,7 +125,7 @@ theorem kin_prev (r : Nat) (hr : r < 16384) (hx : kinXor (r / 2048) (r % 2048) =
   exact (rowZ_eq_of_ofInt h).symm
 
 /-- A row with a fixed block bit holds it. -/
-theorem kin_const (r : Nat) (hr : r < 16384) (v : Nat) (hv : kinConst (r / 2048) (r % 2048) = some v) :
+theorem kin_const (r : Nat) (hr : r < 32768) (v : Nat) (hv : kinConst (r / 2048) (r % 2048) = some v) :
     rowZ (d := DS) pub wit kinTable r "blk" = v := by
   have g := kin_gate hsat (g := g_k_const) (by simp [kGates]) rfl r hr
   simp only [g_k_const, gate, c, evalZ, evalZAdd, evalZMul, Int.mul_one, Int.add_zero] at g
@@ -188,7 +189,7 @@ theorem kin_chain (hK : KeccakPermutationRelation pub wit) (msg : List UInt8) (h
     intro _
     apply kinState_eq 0 _ (by rw [xorBytes_size]; exact hsz 0)
     intro n hn
-    have hr : 2048 * 0 + n < 16384 := by omega
+    have hr : 2048 * 0 + n < 32768 := by omega
     rw [kin_bit hsat _ hr]
     rw [laneBit_xorBytes _ (hsz 0) _ (Nat.le_of_eq (padBlock_length msg 0 7 hplen (by decide))) n hn,
       padBlock_length msg 0 7 hplen (by decide)]
@@ -213,7 +214,7 @@ theorem kin_chain (hK : KeccakPermutationRelation pub wit) (msg : List UInt8) (h
     have ihp := ih (by omega)
     apply kinState_eq (p + 1) _ (by rw [xorBytes_size]; exact hsz (p + 1))
     intro n hn
-    have hr : 2048 * (p + 1) + n < 16384 := by omega
+    have hr : 2048 * (p + 1) + n < 32768 := by omega
     have hdiv : (2048 * (p + 1) + n) / 2048 = p + 1 := by omega
     have hmod : (2048 * (p + 1) + n) % 2048 = n := by omega
     rw [kin_bit hsat _ hr]
@@ -223,8 +224,7 @@ theorem kin_chain (hK : KeccakPermutationRelation pub wit) (msg : List UInt8) (h
       rw [hdiv, hmod]; unfold kinXor; simp; omega
     simp only [hx, ite_true]
     rw [kin_prev hsat _ hr hx]
-    simp only [hdiv, hmod, show ¬ ((p + 1 == 7) = true) by simp; omega, ite_false, Bool.false_eq_true,
-      show p + 1 - 1 = p by omega]
+    simp only [hdiv, hmod, show p + 1 - 1 = p by omega]
     rw [hK p (by omega) n hn]
     have hst : absorbChain msg (p + 1) = keccakF (kinState pub wit p) := by
       simp only [absorbChain, ihp]
@@ -299,7 +299,7 @@ theorem kin_sib (hK : KeccakPermutationRelation pub wit) :
     rw [hpad]; simp [ctildeOf_length]
   apply kinState_eq 7 _ (by rw [xorBytes_size]; rfl)
   intro n hn
-  have hr : 2048 * 7 + n < 16384 := by omega
+  have hr : 2048 * 7 + n < 32768 := by omega
   have hdiv : (2048 * 7 + n) / 2048 = 7 := by omega
   have hmod : (2048 * 7 + n) % 2048 = n := by omega
   rw [kin_bit hsat _ hr, laneBit_xorBytes _ rfl _ (Nat.le_of_eq (padBlock_length _ 0 1 hplen (by decide)))
@@ -310,8 +310,9 @@ theorem kin_sib (hK : KeccakPermutationRelation pub wit) :
   · have hx : kinXor ((2048 * 7 + n) / 2048) ((2048 * 7 + n) % 2048) = true := by
       rw [hdiv, hmod]; unfold kinXor; simp; omega
     simp only [hx, ite_true]
-    rw [kin_prev hsat _ hr hx, kin_const hsat _ hr 0 (by rw [hdiv, hmod]; unfold kinConst; simp; omega)]
-    simp only [hdiv, hmod, beq_self_eq_true, ite_true]
+    rw [kin_prev hsat _ hr hx,
+      kin_const hsat _ hr 0 (by rw [hdiv, hmod]; unfold kinConst; simp [show ¬ n ≥ 1088 by omega, h384])]
+    simp only [hdiv, hmod, show 7 - 1 = 6 by decide]
     rw [hK 6 (by decide) n (by omega), padBlock_bit _ 86 0 n hpad (by omega)]
     simp only [show n / 8 < 136 by omega, decide_true, Bool.true_and, ctildeOf_length,
       show 136 * 0 + n / 8 < 48 by omega, ite_true]
@@ -327,7 +328,8 @@ theorem kin_sib (hK : KeccakPermutationRelation pub wit) :
     by_cases h1088 : n < 1088
     · rw [kin_const hsat _ hr (b2n (decide (n < 389) || n == 1087)) (by
         rw [hdiv, hmod]; unfold kinConst
-        simp only [show ¬ n ≥ 1088 by omega, ite_false, show ¬ 7 < 7 by omega, h384]),
+        simp only [show ¬ n ≥ 1088 by omega, ite_false, show ¬ 7 < 7 by omega, beq_self_eq_true,
+          ite_true, h384]),
         padBlock_bit _ 86 0 n hpad h1088]
       simp only [show n / 8 < 136 by omega, decide_true, Bool.true_and, ctildeOf_length,
         show ¬ 136 * 0 + n / 8 < 48 by omega, ite_false]
@@ -347,18 +349,51 @@ theorem kin_sib (hK : KeccakPermutationRelation pub wit) :
     · rw [kin_const hsat _ hr 0 (by rw [hdiv, hmod]; unfold kinConst; simp; omega)]
       simp [bI, show ¬ n / 8 < 136 by omega]
 
-/-- **The SampleInBall stream.** Bit `b` of byte `k < 136` of `H(c_tilde)` is output bit `8 k + b`
-    of permutation `7`. -/
-theorem shake_sib (hK : KeccakPermutationRelation pub wit) (k b : Nat) (hk : k < 136) (hb : b < 8) :
-    ((shake256 (ctildeOf pub wit) (136 * 1)).getD k 0).toNat.testBit b =
-      decide (rowZ (d := DS) pub wit koutTable (2048 * 7 + (8 * k + b)) "bit" = 1) := by
+/-- The input of permutation `8` is the output of permutation `7` (squeeze block 1). -/
+theorem kin_sib2 (hK : KeccakPermutationRelation pub wit) :
+    kinState pub wit 8 = keccakF (kinState pub wit 7) := by
+  apply kinState_eq 8 _ (keccakF_size _)
+  intro n hn
+  have hr : 2048 * 8 + n < 32768 := by omega
+  have hdiv : (2048 * 8 + n) / 2048 = 8 := by omega
+  have hmod : (2048 * 8 + n) % 2048 = n := by omega
+  have hx : kinXor ((2048 * 8 + n) / 2048) ((2048 * 8 + n) % 2048) = true := by
+    rw [hdiv, hmod]; unfold kinXor; simp [hn]
+  rw [kin_bit hsat _ hr]
+  simp only [hx, ite_true]
+  rw [kin_prev hsat _ hr hx,
+    kin_const hsat _ hr 0 (by rw [hdiv, hmod]; unfold kinConst; split <;> simp)]
+  simp only [hdiv, hmod, show 8 - 1 = 7 by decide]
+  rw [hK 7 (by decide) n hn]
+  unfold bI
+  cases laneBit (keccakF (kinState pub wit 7)) n <;> decide
+
+/-- **The SampleInBall stream.** Bit `b` of byte `k < 272` of `H(c_tilde)` is output bit
+    `sibOutRow (8 k + b)` of `kout` (block 0 in permutation `7`, block 1 in permutation `8`). -/
+theorem shake_sib (hK : KeccakPermutationRelation pub wit) (k b : Nat) (hk : k < 272) (hb : b < 8) :
+    ((shake256 (ctildeOf pub wit) (136 * 2)).getD k 0).toNat.testBit b =
+      decide (rowZ (d := DS) pub wit koutTable (sibOutRow (8 * k + b)) "bit" = 1) := by
   rw [shake256_sib _ (ctildeOf_length pub wit)]
-  have hst : absorbChain (ctildeOf pub wit) 1 = keccakF (kinState pub wit 7) := by
+  have hst1 : absorbChain (ctildeOf pub wit) 1 = keccakF (kinState pub wit 7) := by
     rw [absorbChain.eq_2, kin_sib hsat hK]; rfl
-  rw [hst, hK 7 (by decide) (8 * k + b) (by omega)]
-  simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hk, Option.map_some,
-    Option.getD_some, stateByte_testBit, hb, decide_true, Bool.true_and]
-  cases laneBit (keccakF (kinState pub wit 7)) (8 * k + b) <;> decide
+  have hst2 : keccakF (absorbChain (ctildeOf pub wit) 1) = keccakF (kinState pub wit 8) := by
+    rw [hst1, kin_sib2 hsat hK]
+  by_cases h136 : k < 136
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by simp [h136]),
+      List.getElem?_map, List.getElem?_range h136, Option.map_some, Option.getD_some,
+      hst1, stateByte_testBit,
+      show sibOutRow (8 * k + b) = 2048 * 7 + (8 * k + b) by unfold sibOutRow; split <;> omega,
+      hK 7 (by decide) (8 * k + b) (by omega)]
+    simp only [hb, decide_true, Bool.true_and]
+    cases laneBit (keccakF (kinState pub wit 7)) (8 * k + b) <;> decide
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by simp; omega),
+      List.length_map, List.length_range, List.getElem?_map,
+      List.getElem?_range (show k - 136 < 136 by omega), Option.map_some, Option.getD_some,
+      hst2, stateByte_testBit,
+      show sibOutRow (8 * k + b) = 2048 * 8 + (8 * (k - 136) + b) by unfold sibOutRow; split <;> omega,
+      hK 8 (by decide) (8 * (k - 136) + b) (by omega)]
+    simp only [hb, decide_true, Bool.true_and]
+    cases laneBit (keccakF (kinState pub wit 8)) (8 * (k - 136) + b) <;> decide
 
 end
 

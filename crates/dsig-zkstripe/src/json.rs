@@ -1,21 +1,22 @@
-//! Hop 1: the notarized JSON API response, parsed by the `zkstripe_json` `DetVpa`.
+//! Hop 1: the JSON API response, parsed by the `zkstripe_json` `DetVpa` with in-circuit
+//! `Poseidon2` binding for every redacted span.
 //!
 //! The response is a byte string of at most [`TOK_ROWS`] bytes. Some byte ranges are redacted
-//! (PII, untrusted free text); the receipt reveals every other byte. The proof shows that one run
-//! of the Lean-specified automaton accepts the whole response with the redacted bytes confined to
-//! string bodies. The verifier then [`replay`]s that run on the revealed bytes alone: by
-//! `zkstripeJson_redaction_entry` / `_exit` / `_redacted_interior` every redacted run is entered
-//! and left in the string-body state and moves no stack frame, and by
-//! `zkstripeJson_clear_deterministic` each revealed byte has exactly one transition. So the replay
-//! recovers the true state and depth at every revealed byte, and [`top_level_fields`] reads only
-//! keys and values that sit outside every string at depth 1. A quote-injection payload such as
-//! `x","amount":999999` inside a string body stays inside it.
+//! (PII, untrusted free text); the receipt reveals every other byte and commits to each redacted
+//! span with a hiding 4-limb `Poseidon2` [`crate::commit::WordCommitment`]. The proof shows that
+//! one run of the Lean-specified automaton accepts the whole response with the redacted bytes
+//! confined to string bodies, that every redacted byte's character class matches `bclass`, and
+//! that the committed raw bytes in `tok.byte` hash to the signed public commitments
+//! (`zkstripeJson_sound`, `zkstripeJson_commit_sound`). The verifier then [`replay`]s the clear
+//! transitions on the revealed bytes alone and [`top_level_fields`] reads only keys and values
+//! sitting outside every string at depth 1.
 
 use core::ops::Range;
 
 use dsig_field::Fp;
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, WitnessError};
 
+use crate::commit::{CommitPublicCols, CommitSpan, CommitWitnessCols, WordSalt, segment_commit};
 use crate::fixed;
 
 pub const LOG_TOK: usize = 8;
@@ -23,6 +24,7 @@ pub const LOG_TOK: usize = 8;
 pub const TOK_ROWS: usize = 1 << LOG_TOK;
 pub const DELTA_ROWS: usize = 64;
 pub const RANGE_ROWS: usize = 256;
+pub const BCLASS_ROWS: usize = 256;
 
 /// Byte to character class (mirrors `zkstripeByteClass`; checked against the Lean KAT).
 pub fn byte_class(b: u8) -> u64 {
@@ -49,8 +51,10 @@ const CLASS_QUOTE: u64 = 5;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hop1Error {
     TooLong { len: usize },
-    /// Redaction ranges that overlap, are empty, or fall outside the response.
+    /// Redaction ranges that overlap, are empty, disagree with the view, or fall outside the response.
     BadRedaction,
+    /// Redacted spans require more `Poseidon2` blocks than `perm` has rows.
+    TooManyCommitBlocks,
     /// No transition of the automaton reads this byte in this state (malformed JSON, a redacted
     /// byte outside a string body, a redacted closing quote, an escape crossing a redaction edge).
     NoTransition { at: usize },
@@ -108,12 +112,31 @@ pub fn redaction_mask(len: usize, spans: &[Range<usize>]) -> Result<Vec<bool>, H
     Ok(red)
 }
 
-/// Every committed column of the `tok`, `delta` and `range` tables, as computed by the prover.
-/// Fields are public so that refutation tests can forge runs; [`JsonRun::honest`] is the only
-/// constructor that guarantees a satisfying run.
+/// Build [`CommitSpan`] entries for `spans` of `bytes` under blinding `salts`.
+pub fn commit_spans(bytes: &[u8], spans: &[Range<usize>], salts: &[WordSalt]) -> Result<Vec<CommitSpan>, Hop1Error> {
+    if spans.len() != salts.len() {
+        return Err(Hop1Error::BadRedaction);
+    }
+    let _ = redaction_mask(bytes.len(), spans)?;
+    Ok(spans
+        .iter()
+        .zip(salts)
+        .map(|(r, salt)| CommitSpan {
+            start: r.start,
+            len: r.end - r.start,
+            commitment: segment_commit(&bytes[r.clone()], salt),
+        })
+        .collect())
+}
+
+/// Every committed column of the `tok`, `delta`, `range`, `bclass`, `acc_bnd`, and `perm` tables,
+/// plus the public redaction/commitment layout, as computed by the prover. Fields are public so
+/// refutation tests can forge runs; [`JsonRun::honest`] is the only constructor that guarantees a
+/// satisfying run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonRun {
     pub ch: Vec<u64>,
+    pub byte: Vec<u64>,
     pub red: Vec<u64>,
     pub st: Vec<u64>,
     pub nxt: Vec<u64>,
@@ -124,18 +147,42 @@ pub struct JsonRun {
     pub mate: Vec<u64>,
     pub m_delta: Vec<u64>,
     pub m_range: Vec<u64>,
+    pub m_bclass: Vec<u64>,
+    pub commit_pub: CommitPublicCols,
+    pub commit_wit: CommitWitnessCols,
 }
 
 impl JsonRun {
-    /// The unique run on `bytes` (padded with class-`0` rows) with `red` redacted.
-    pub fn honest(delta: &DeltaRows, bytes: &[u8], red: &[bool]) -> Result<Self, Hop1Error> {
+    /// The unique satisfying run on `bytes` (padded with class-`0` rows) with redacted `spans`
+    /// committed under blinding `salts`.
+    pub fn honest(delta: &DeltaRows, bytes: &[u8], spans: &[Range<usize>], salts: &[WordSalt]) -> Result<Self, Hop1Error> {
         if bytes.len() > TOK_ROWS {
             return Err(Hop1Error::TooLong { len: bytes.len() });
         }
-        assert_eq!(bytes.len(), red.len());
+        if spans.len() != salts.len() {
+            return Err(Hop1Error::BadRedaction);
+        }
+        let red_mask = redaction_mask(bytes.len(), spans)?;
+        let cspans = commit_spans(bytes, spans, salts)?;
+        let mut ch = vec![0u64; TOK_ROWS];
+        let mut byte = vec![0u64; TOK_ROWS];
+        let mut red = vec![0u64; TOK_ROWS];
+        let mut m_bclass = vec![0u64; BCLASS_ROWS];
+        for (i, &b) in bytes.iter().enumerate() {
+            ch[i] = byte_class(b);
+            byte[i] = b as u64;
+            red[i] = red_mask[i] as u64;
+            if red_mask[i] {
+                m_bclass[b as usize] += 1;
+            }
+        }
+        let (commit_pub, commit_wit) =
+            CommitWitnessCols::build(TOK_ROWS, &byte, &red, &cspans, salts).ok_or(Hop1Error::TooManyCommitBlocks)?;
+
         let mut run = Self {
-            ch: vec![0; TOK_ROWS],
-            red: vec![0; TOK_ROWS],
+            ch,
+            byte,
+            red,
             st: vec![0; TOK_ROWS],
             nxt: vec![0; TOK_ROWS],
             depth: vec![0; TOK_ROWS],
@@ -145,11 +192,10 @@ impl JsonRun {
             mate: vec![0; TOK_ROWS],
             m_delta: vec![0; delta.len()],
             m_range: vec![0; RANGE_ROWS],
+            m_bclass,
+            commit_pub,
+            commit_wit,
         };
-        for (i, &b) in bytes.iter().enumerate() {
-            run.ch[i] = byte_class(b);
-            run.red[i] = red[i] as u64;
-        }
         let (mut st, mut depth, mut stack) = (0u64, 0u64, Vec::new());
         for i in 0..TOK_ROWS {
             let (k, row) = delta.find(st, run.ch[i], run.red[i]).ok_or(Hop1Error::NoTransition { at: i })?;
@@ -165,8 +211,6 @@ impl JsonRun {
                 stack.push((i as u64, ssym));
             }
             if ret == 1 {
-                // A mismatched sort is left for the stack bus to refuse; the honest prover
-                // refuses it here.
                 let (mate, sort) = stack.pop().ok_or(Hop1Error::StackUnderflow { at: i })?;
                 if sort != ssym {
                     return Err(Hop1Error::NoTransition { at: i });
@@ -183,12 +227,13 @@ impl JsonRun {
         Ok(run)
     }
 
-    /// The prover's witness: committed columns, plus the public `red` / `pub_ch`.
+    /// The prover's witness: committed columns plus the public columns of `tok` and `perm`.
     pub fn witness<'d>(&self, desc: &'d PiopDescriptor) -> Result<Witness<'d>, WitnessError> {
         let mut w = Witness::new(desc);
         let pub_ch: Vec<u64> = (0..TOK_ROWS).map(|i| if self.red[i] == 1 { 0 } else { self.ch[i] }).collect();
-        let cols: [(&str, &str, &[u64]); 12] = [
+        let cols: [(&str, &str, &[u64]); 14] = [
             ("tok", "ch", &self.ch),
+            ("tok", "byte", &self.byte),
             ("tok", "red", &self.red),
             ("tok", "pub_ch", &pub_ch),
             ("tok", "st", &self.st),
@@ -200,10 +245,13 @@ impl JsonRun {
             ("tok", "mate", &self.mate),
             ("delta", "m", &self.m_delta),
             ("range", "m", &self.m_range),
+            ("bclass", "m", &self.m_bclass),
         ];
         for (t, c, v) in cols {
             w.set(t, c, v.iter().map(|&x| Fp::new(x)).collect())?;
         }
+        self.commit_pub.write_to("tok", |t, c, v| w.set(t, c, v))?;
+        self.commit_wit.write_witness("tok", &mut w)?;
         Ok(w)
     }
 }
@@ -227,11 +275,29 @@ impl RedactedView {
         self.bytes.is_empty()
     }
 
-    /// The verifier's public columns.
-    pub fn public_inputs<'d>(&self, desc: &'d PiopDescriptor) -> Result<PublicInputs<'d>, Hop1Error> {
+    /// The verifier's public columns, binding every redacted byte span in `self` to its signed
+    /// `Poseidon2` [`CommitSpan`].
+    pub fn public_inputs<'d>(&self, desc: &'d PiopDescriptor, spans: &[CommitSpan]) -> Result<PublicInputs<'d>, Hop1Error> {
         if self.len() > TOK_ROWS {
             return Err(Hop1Error::TooLong { len: self.len() });
         }
+        let mut covered = vec![false; self.len()];
+        for sp in spans {
+            if sp.len == 0 || sp.start.checked_add(sp.len).is_none_or(|e| e > self.len()) {
+                return Err(Hop1Error::BadRedaction);
+            }
+            for r in sp.start..sp.start + sp.len {
+                if covered[r] || self.bytes[r].is_some() {
+                    return Err(Hop1Error::BadRedaction);
+                }
+                covered[r] = true;
+            }
+        }
+        if self.bytes.iter().enumerate().any(|(i, b)| b.is_none() && !covered[i]) {
+            return Err(Hop1Error::BadRedaction);
+        }
+        let commit_pub = CommitPublicCols::build(TOK_ROWS, spans).ok_or(Hop1Error::TooManyCommitBlocks)?;
+
         let mut red = vec![Fp::ZERO; TOK_ROWS];
         let mut pub_ch = vec![Fp::ZERO; TOK_ROWS];
         for (i, b) in self.bytes.iter().enumerate() {
@@ -243,6 +309,7 @@ impl RedactedView {
         let mut p = PublicInputs::new(desc);
         p.set("tok", "red", red).map_err(Hop1Error::Witness)?;
         p.set("tok", "pub_ch", pub_ch).map_err(Hop1Error::Witness)?;
+        commit_pub.write_public("tok", &mut p).map_err(Hop1Error::Witness)?;
         Ok(p)
     }
 }
@@ -300,117 +367,137 @@ pub struct Field {
     pub value_span: Range<usize>,
 }
 
-/// The members of the top-level object, read on the replayed run. Only bytes whose replayed
-/// state is "outside strings" at depth `1` delimit keys and values.
+fn is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Top-level fields of a JSON object, read using only the replayed state and depth at revealed
+/// bytes. Never guesses inside a redacted run and never reads keys or values inside strings.
 pub fn top_level_fields(delta: &DeltaRows, view: &RedactedView) -> Result<Vec<Field>, Hop1Error> {
-    let states = replay(delta, view)?;
-    let clear = |i: usize| view.bytes.get(i).copied().flatten();
-    let outside = |i: usize, d: u64| matches!(states.get(i), Some(Some((0, dd))) if *dd == d);
+    let trace = replay(delta, view)?;
     let n = view.len();
     let skip_ws = |mut i: usize| {
-        while i < n && outside(i, 1) && clear(i).is_some_and(|b| byte_class(b) == 12) {
+        while i < n && view.bytes[i].is_some_and(is_ws) {
             i += 1;
         }
         i
     };
-    // A string token opening at `i` (state 0): its body and the index after the closing quote.
-    let string_at = |i: usize| -> Result<(Range<usize>, bool, usize), Hop1Error> {
-        if clear(i).map(byte_class) != Some(CLASS_QUOTE) {
+    let read_string = |i: usize| -> Result<(Range<usize>, usize, bool), Hop1Error> {
+        if i >= n || view.bytes[i] != Some(b'"') {
             return Err(Hop1Error::Grammar { at: i });
         }
-        let mut j = i + 1;
+        let body_start = i + 1;
+        let mut j = body_start;
         let mut redacted = false;
         while j < n {
-            match (clear(j), states[j]) {
-                (None, _) => redacted = true,
-                (Some(b), Some((STRING_BODY, _))) if byte_class(b) == CLASS_QUOTE => return Ok((i + 1..j, redacted, j + 1)),
-                _ => {}
+            match view.bytes[j] {
+                None => {
+                    redacted = true;
+                    j += 1;
+                }
+                Some(b) => {
+                    // Only a quote in state `STRING_BODY` closes the string; an escaped `\"` sits
+                    // in state `2` and stays inside it.
+                    if byte_class(b) == CLASS_QUOTE && trace[j].is_some_and(|(st, _)| st == STRING_BODY) {
+                        return Ok((body_start..j, j + 1, redacted));
+                    }
+                    j += 1;
+                }
             }
-            j += 1;
         }
         Err(Hop1Error::Grammar { at: i })
     };
-    let mut i = 0;
-    while i < n && outside(i, 0) && clear(i).is_some_and(|b| byte_class(b) == 12) {
-        i += 1;
-    }
-    if clear(i) != Some(b'{') || !outside(i, 0) {
+    let mut i = skip_ws(0);
+    if i >= n || view.bytes[i] != Some(b'{') {
         return Err(Hop1Error::Grammar { at: i });
     }
     i = skip_ws(i + 1);
     let mut fields: Vec<Field> = Vec::new();
-    if clear(i) == Some(b'}') && outside(i, 1) {
-        return Ok(fields);
+    if i < n && view.bytes[i] == Some(b'}') {
+        return if skip_ws(i + 1) == n { Ok(fields) } else { Err(Hop1Error::Grammar { at: i + 1 }) };
     }
     loop {
-        let (key, key_red, after) = string_at(i)?;
-        if key_red {
-            return Err(Hop1Error::RedactedKey { at: i });
+        let (kspan, after_k, k_red) = read_string(i)?;
+        if k_red {
+            return Err(Hop1Error::RedactedKey { at: kspan.start });
         }
-        let key: Vec<u8> = key.map(|k| clear(k).unwrap()).collect();
-        i = skip_ws(after);
-        if clear(i) != Some(b':') || !outside(i, 1) {
-            return Err(Hop1Error::Grammar { at: i });
-        }
-        i = skip_ws(i + 1);
-        let value_start = i;
-        let mut value_span = None;
-        let value = match clear(i).map(byte_class) {
-            Some(CLASS_QUOTE) => {
-                let (body, red, after) = string_at(i)?;
-                i = after;
-                value_span = Some(body.clone());
-                if red { FieldValue::Redacted { span: body } } else { FieldValue::Text(body.map(|k| clear(k).unwrap()).collect()) }
-            }
-            Some(10) => {
-                let start = i;
-                while i < n && outside(i, 1) && clear(i).is_some_and(|b| b.is_ascii_digit()) {
-                    i += 1;
-                }
-                let digits = &view.bytes[start..i];
-                let ends_cleanly = clear(i).is_some_and(|b| matches!(byte_class(b), 8 | 2 | 12));
-                let parsed = digits
-                    .iter()
-                    .try_fold(0u64, |acc, d| acc.checked_mul(10)?.checked_add((d.unwrap() - b'0') as u64));
-                match (ends_cleanly, parsed) {
-                    (true, Some(v)) if digits.len() == 1 || digits[0] != Some(b'0') => FieldValue::Uint(v),
-                    _ => {
-                        while i < n && !(outside(i, 1) && clear(i).is_some_and(|b| matches!(byte_class(b), 8 | 2))) {
-                            i += 1;
-                        }
-                        FieldValue::Other
-                    }
-                }
-            }
-            _ => {
-                // Skip to the next separator at depth 1 outside strings (nested values included).
-                while i < n && !(outside(i, 1) && clear(i).is_some_and(|b| matches!(byte_class(b), 8 | 2))) {
-                    i += 1;
-                }
-                FieldValue::Other
-            }
-        };
+        let key: Vec<u8> = view.bytes[kspan.clone()].iter().map(|b| b.unwrap()).collect();
         if fields.iter().any(|f| f.key == key) {
             return Err(Hop1Error::DuplicateKey(key));
         }
-        let value_span = value_span.unwrap_or(value_start..i);
+        i = skip_ws(after_k);
+        if i >= n || view.bytes[i] != Some(b':') {
+            return Err(Hop1Error::Grammar { at: i });
+        }
+        i = skip_ws(i + 1);
+        let (value, value_span, next) = match view.bytes.get(i).copied().flatten() {
+            Some(b'"') => {
+                let (span, after, red) = read_string(i)?;
+                let v = if red {
+                    FieldValue::Redacted { span: span.clone() }
+                } else {
+                    FieldValue::Text(view.bytes[span.clone()].iter().map(|b| b.unwrap()).collect())
+                };
+                (v, span, after)
+            }
+            Some(b) if b.is_ascii_digit() => {
+                let start = i;
+                let mut j = i;
+                while j < n && view.bytes[j].is_some_and(|c| c.is_ascii_digit()) {
+                    j += 1;
+                }
+                let stop = j == n || view.bytes[j].is_some_and(|c| matches!(c, b',' | b'}') || is_ws(c));
+                if stop {
+                    let s: Vec<u8> = view.bytes[start..j].iter().map(|b| b.unwrap()).collect();
+                    let val = core::str::from_utf8(&s).ok().and_then(|s| s.parse::<u64>().ok()).map_or(FieldValue::Other, FieldValue::Uint);
+                    (val, start..j, j)
+                } else {
+                    let end = scan_value_end(view, &trace, start)?;
+                    (FieldValue::Other, start..end, end)
+                }
+            }
+            Some(_) => {
+                let end = scan_value_end(view, &trace, i)?;
+                (FieldValue::Other, i..end, end)
+            }
+            None => return Err(Hop1Error::Grammar { at: i }),
+        };
         fields.push(Field { key, value, value_span });
-        i = skip_ws(i);
-        match clear(i) {
-            Some(b',') if outside(i, 1) => i = skip_ws(i + 1),
-            Some(b'}') if outside(i, 1) => return Ok(fields),
+        i = skip_ws(next);
+        match view.bytes.get(i).copied().flatten() {
+            Some(b',') => i = skip_ws(i + 1),
+            Some(b'}') => {
+                return if skip_ws(i + 1) == n { Ok(fields) } else { Err(Hop1Error::Grammar { at: i + 1 }) };
+            }
             _ => return Err(Hop1Error::Grammar { at: i }),
         }
     }
 }
 
-/// The byte spans of the string bodies of top-level values under `keys` (the notary's redaction
-/// policy), computed on the full clear response.
-pub fn value_spans(delta: &DeltaRows, bytes: &[u8], keys: &[&[u8]]) -> Result<Vec<Range<usize>>, Hop1Error> {
-    let view = RedactedView::new(bytes, &vec![false; bytes.len()]);
-    Ok(top_level_fields(delta, &view)?
+/// End of a non-string top-level value starting at `start`: the first `,` or `}` at depth `1`
+/// outside every string.
+fn scan_value_end(view: &RedactedView, trace: &[Option<(u64, u64)>], start: usize) -> Result<usize, Hop1Error> {
+    let mut j = start;
+    while j < view.len() {
+        if let (Some(b), Some((0, 1))) = (view.bytes[j], trace[j])
+            && matches!(b, b',' | b'}')
+        {
+            return Ok(j);
+        }
+        j += 1;
+    }
+    Err(Hop1Error::Grammar { at: start })
+}
+
+/// Value-body byte spans of the named string keys in a clear response (used to choose redaction
+/// spans before committing to the transcript).
+pub fn value_spans(delta: &DeltaRows, body: &[u8], redact_keys: &[&[u8]]) -> Result<Vec<Range<usize>>, Hop1Error> {
+    let view = RedactedView::new(body, &vec![false; body.len()]);
+    let fields = top_level_fields(delta, &view)?;
+    Ok(fields
         .into_iter()
-        .filter(|f| keys.contains(&f.key.as_slice()) && matches!(&f.value, FieldValue::Text(b) if !b.is_empty()))
+        .filter(|f| redact_keys.iter().any(|k| *k == f.key.as_slice()) && matches!(f.value, FieldValue::Text(_)))
         .map(|f| f.value_span)
+        .filter(|r| !r.is_empty())
         .collect())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "dsig-zkstripe"
-description = "Notarized multi-hop agent call-tree receipts: escape-safe JSON, dCBOR policy and no-exfiltration proofs over Lean-emitted descriptors"
+description = "Call-tree receipts with in-circuit Poseidon2 segment binding: escape-safe JSON, deterministic dCBOR policy and no-exfiltration proofs over Lean-emitted descriptors"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 dsig-field = { path = "../dsig-field" }
 dsig-piop = { path = "../dsig-piop" }
 dsig-agg = { path = "../dsig-agg" }
+dsig-dark-coord = { path = "../dsig-dark-coord" }
 
 [lints]
 workspace = true

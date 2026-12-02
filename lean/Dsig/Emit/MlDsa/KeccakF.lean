@@ -4,18 +4,18 @@ import Dsig.Emit.MlDsa.KeccakBits
 /-! # Keccak-f[1600] inside the `mldsa65_verify` descriptor
 
 `mlDsa65DescriptorK` is `mlDsa65Descriptor` with three more tables and five LinMem buses that
-constrain the eight Keccak-f[1600] permutations of the sponge, and with no `keccak24` call. Its
+constrain the nine Keccak-f[1600] permutations of the sponge, and with no `keccak24` call. Its
 `Sat` implies the old descriptor's `Sat` and the relation the call stood for
 (`Dsig.Emit.MlDsa.KeccakFSound`), so nothing is left for a coprocessor.
 
-* `kf` (`2^8` rows): row `24 p + r` (`p < 8`, `r < 24`) is round `r` of permutation `p`. Columns:
+* `kf` (`2^8` rows): row `24 p + r` (`p < 9`, `r < 24`) is round `r` of permutation `p`. Columns:
   the state bits `a{n}` entering the round (`n = 64 l + z`, lane `l = x + 5 y`), the theta column
   parities `cx{x}z{z}` (XOR of the five bits of column `x` at `z`), the theta offsets
   `dx{x}z{z}` (`c[x-1][z] XOR c[x+1][z-1]`), and the round output `o{n}`, which is
   `iota ∘ chi ∘ pi ∘ rho` of `a XOR d`. Every one of them is a bit. The theta output itself is not
   committed: `chi` reads it as `a XOR d`, which keeps every gate at degree at most `8` and the
   table below the `4096`-column bound.
-* `kpin`, `kpout` (`2^9` rows): row `64 p + w` holds the bits `b0 .. b31` of rows
+* `kpin`, `kpout` (`2^10` rows): row `64 p + w` holds the bits `b0 .. b31` of rows
   `32 (64 p + w) + j` of `kin` / `kout`, so bit `j` of row `64 p + w` is state bit `32 w + j` of
   permutation `p`.
 
@@ -23,8 +23,8 @@ Buses (all tuples start with a distinct row index, so a popped tuple names its p
 * `kf_chain`: round `r < 23` pushes `(i + 1, o as 50 words)`, round `r ≥ 1` pops `(i, a as words)`.
 * `kf_bin`, `kf_bout`: every row of `kin` / `kout` pushes `(i, bit)`; every row of `kpin` /
   `kpout` pops `(32 i + j, b{j})` for `j < 32`.
-* `kf_win`: `kpin` rows with `w < 50` push `(i, Σ 2^j b{j})`; round 0 pops `(64 p + w, word w of a)`.
-* `kf_wout`: round 23 pushes `(64 p + w, word w of o)`; `kpout` rows with `w < 50` pop
+* `kf_win`: `kpin` rows with `p < 9` and `w < 50` push `(i, Σ 2^j b{j})`; round 0 pops `(64 p + w, word w of a)`.
+* `kf_wout`: round 23 pushes `(64 p + w, word w of o)`; `kpout` rows with `p < 9` and `w < 50` pop
   `(i, Σ 2^j b{j})`.
 
 Once its columns are bits every gate expression is a small integer (at most `2^10` in absolute
@@ -40,9 +40,10 @@ set_option autoImplicit false
 
 def kfLog : Nat := 8
 def kfRowsN : Nat := 256
-def kfLive : Nat := 192
-def kpLog : Nat := 9
-def kpRowsN : Nat := 512
+def kfLive : Nat := 216
+def kpLog : Nat := 10
+def kpRowsN : Nat := 1024
+def kpLive : Nat := 576
 
 def rcBit (r z : Nat) : Nat := b2n ((keccakRC.getD r 0).toNat.testBit z)
 
@@ -117,7 +118,7 @@ def kfTable : EmitTable :=
 
 def kpTable (name : String) : EmitTable :=
   { name := name, logRows := kpLog
-    columns := [.preprocessedIndex "i", pre kpRowsN "wl" fun r => b2n (r % 64 < 50)] ++
+    columns := [.preprocessedIndex "i", pre kpRowsN "wl" fun r => b2n (r < kpLive && r % 64 < 50)] ++
       (List.range 32).map fun j => .committed (pbCol j) }
 
 def kpinTable : EmitTable := kpTable "kpin"

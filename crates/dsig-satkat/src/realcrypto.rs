@@ -496,7 +496,7 @@ fn mldsa_cases() -> Vec<Case> {
 
     // The first candidate byte the FIPS SampleInBall loop rejects is accepted instead.
     let sib = assigned(&|ch| {
-        let fips = fips_accepts(&candidate_bytes(&ch.kout[7]));
+        let fips = fips_accepts(&candidate_bytes(&ch.kout[7], &ch.kout[8]));
         let before = |t: usize| fips[..t].iter().filter(|&&a| a).count();
         let t = (0..fips.len()).find(|&t| !fips[t] && before(t) < 49).expect("a rejected candidate");
         ch.accepts[t] = true;

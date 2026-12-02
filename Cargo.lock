@@ -477,6 +477,7 @@ name = "dsig-zkstripe"
 version = "0.1.0"
 dependencies = [
  "dsig-agg",
+ "dsig-dark-coord",
  "dsig-field",
  "dsig-piop",
 ]

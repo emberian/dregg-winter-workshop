@@ -4,12 +4,12 @@
 
 use std::time::Instant;
 
-use dsig_field::keccak::State;
+use dsig_field::keccak::{State, keccak_f};
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkVerifyError;
 use dsig_realcrypto::hex;
 use dsig_realcrypto::mldsa65::{
-    self, BETA, GAMMA1, K, L, N, OMEGA, PK_BYTES, Q, SIG_BYTES, format_message, use_hint, verify_trace,
+    self, BETA, GAMMA1, K, L, N, OMEGA, PK_BYTES, Q, SIG_BYTES, TAU, format_message, use_hint, verify_trace,
 };
 use dsig_realcrypto::mldsa65_circuit::*;
 use dsig_realcrypto::mldsa65_residue_circuit::{Quotient, RESIDUE_TABLES};
@@ -310,13 +310,56 @@ fn rejected_sample_in_ball_byte_claimed_accepted_is_refused() {
     // The first byte the FIPS loop rejects is accepted instead; `c`, `w'_approx`, `k`, `h` and
     // `w1` follow, so the residue identity holds for the wrong challenge.
     let (st, mut ch) = instance(0);
-    let bytes = candidate_bytes(&ch.kout[7]);
+    let bytes = candidate_bytes(&ch.kout[7], &ch.kout[8]);
     let fips = fips_accepts(&bytes);
     let accepted_before = |t: usize| fips[..t].iter().filter(|&&a| a).count();
     let t = (0..bytes.len()).find(|&t| !fips[t] && accepted_before(t) < 49).expect("a rejected candidate");
     ch.accepts[t] = true;
     let a = circuit().assign(&st, &ch);
     refused(&st, &a, &["st/st_le", "bus/kf_wout"], 18, zerocheck("st"));
+}
+
+#[test]
+fn sample_in_ball_second_block_wiring_and_rejection() {
+    let c = circuit();
+    let (st, mut ch) = instance(0);
+
+    // Block 0 candidate bytes all 255 -> 0 accepts in block 0, all 49 accepts from block 1.
+    let mut k7: State = [0u64; 25];
+    k7[0] = 0x1234_5678_9abc_def0;
+    for lane in &mut k7[1..17] {
+        *lane = u64::MAX;
+    }
+    let mut k8 = k7;
+    keccak_f(&mut k8);
+    ch.kout[7] = k7;
+    ch.kout[8] = k8;
+    let bytes = candidate_bytes(&k7, &k8);
+    let fips = fips_accepts(&bytes);
+    assert!(fips[..128].iter().all(|&a| !a));
+    assert_eq!(fips[128..].iter().filter(|&&a| a).count(), TAU);
+    ch.accepts = fips;
+
+    let a = c.assign(&st, &ch);
+    assert!(a.closes);
+    assert_eq!(c.violations(&a), ["bus/kf_wout"]);
+
+    let accepted_before = |t: usize| fips[..t].iter().filter(|&&a| a).count();
+    let bad_t = (128..bytes.len())
+        .find(|&t| !fips[t] && accepted_before(t) < TAU)
+        .expect("a rejected candidate in block 1");
+    let mut bad_ch = ch.clone();
+    bad_ch.accepts[bad_t] = true;
+    let bad_a = c.assign(&st, &bad_ch);
+    assert_eq!(c.violations(&bad_a), ["st/st_le", "bus/kf_wout"]);
+
+    // Tampering with `kout[8]` on an honest KAT is refused by `bus/kf_wout`.
+    let (st0, mut ch0) = instance(0);
+    ch0.kout[8][0] ^= 1;
+    let a0 = c.assign(&st0, &ch0);
+    assert!(a0.closes);
+    assert!(!a0.keccak_holds());
+    assert_eq!(c.violations(&a0), ["bus/kf_wout"]);
 }
 
 #[test]
@@ -340,8 +383,8 @@ fn keyless_forgery_on_unsigned_message_is_refused() {
     let m_prime = format_message(b"this message was never signed by the holder of this key", b"").expect("context");
     let st = Statement::for_message(&pk, &m_prime).expect("public key");
     let mut kout: [State; PERMS] = [[0u64; 25]; PERMS];
-    kout[PERMS - 2] = core::array::from_fn(|i| 0x0101_0101_0101_0101u64.wrapping_mul(0x5a + i as u64));
-    let accepts = fips_accepts(&candidate_bytes(&kout[PERMS - 1]));
+    kout[6] = core::array::from_fn(|i| 0x0101_0101_0101_0101u64.wrapping_mul(0x5a + i as u64));
+    let accepts = fips_accepts(&candidate_bytes(&kout[7], &kout[8]));
     let ch = Choices { z: vec![[0i32; N]; L], h: vec![[false; N]; K], kout, accepts };
     let a = circuit().assign(&st, &ch);
     assert!(a.closes, "the forged assignment fits every decomposition");

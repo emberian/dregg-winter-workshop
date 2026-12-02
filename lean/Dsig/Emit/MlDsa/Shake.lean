@@ -4,7 +4,8 @@ import Dsig.Emit.MlDsa.Bits
 
 `shake256_ctilde`: for an 832-byte message (`mu || w1Encode(w1)`), `H(msg, 48)` is the first 48
 bytes of the state after seven absorbed blocks (`absorbChain`). `shake256_sib`: for a 48-byte
-`c_tilde`, the first 136 bytes of `H(c_tilde)` are the state after one absorbed block.
+`c_tilde`, the first 272 bytes (two rate blocks) of `H(c_tilde)` are the state after one absorbed
+block followed by one more `keccakF` squeeze.
 `padBlock_bit` gives the bits of the padded blocks.
 -/
 namespace Dsig.Emit.MlDsa
@@ -54,13 +55,15 @@ theorem shake256_ctilde (msg : List UInt8) (h : msg.length = 832) :
   simp only [show (48 + 136 - 1) / 136 = 1 by decide, shakeSqueeze, List.append_nil]
   exact take_map_range _ 48 136 (by decide)
 
-/-- The first rate block of `H(c_tilde)`. -/
+/-- The first two rate blocks of `H(c_tilde)`. -/
 theorem shake256_sib (ct : List UInt8) (h : ct.length = 48) :
-    shake256 ct (136 * 1) = (List.range 136).map (stateByte (absorbChain ct 1)) := by
+    shake256 ct (136 * 2) =
+      (List.range 136).map (stateByte (absorbChain ct 1)) ++
+        (List.range 136).map (stateByte (keccakF (absorbChain ct 1))) := by
   unfold shake256 shake
   rw [shakeAbsorb_eq ct 1 (by rw [shakePad_48 ct h]; simp [h])]
-  simp only [show (136 * 1 + 136 - 1) / 136 = 1 by decide, shakeSqueeze, List.append_nil]
-  exact take_map_range _ 136 136 (by decide)
+  simp only [show (136 * 2 + 136 - 1) / 136 = 2 by decide, shakeSqueeze, List.append_nil]
+  rw [List.take_of_length_le (by simp)]
 
 theorem padBlock_length (msg : List UInt8) (p k : Nat) (hk : (shakePad 136 msg).length = 136 * k)
     (hp : p < k) : (padBlock msg p).length = 136 := by

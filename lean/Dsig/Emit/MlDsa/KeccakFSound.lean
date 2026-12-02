@@ -51,13 +51,13 @@ variable {pub wit : TableAssignment}
 theorem kf_i (r : Nat) (hr : r < 256) : kv pub wit kfTable r "i" = r :=
   rowZ_idx (t := kfTable) rfl r (by unfold p61; omega)
 
-theorem kp_i (name : String) (r : Nat) (hr : r < 512) : kv pub wit (kpTable name) r "i" = r :=
+theorem kp_i (name : String) (r : Nat) (hr : r < 1024) : kv pub wit (kpTable name) r "i" = r :=
   rowZ_idx (t := kpTable name) rfl r (by unfold p61; omega)
 
-theorem kin_i (r : Nat) (hr : r < 16384) : kv pub wit kinTable r "i" = r :=
+theorem kin_i (r : Nat) (hr : r < 32768) : kv pub wit kinTable r "i" = r :=
   rowZ_idx (t := kinTable) rfl r (by unfold p61; omega)
 
-theorem kout_i (r : Nat) (hr : r < 16384) : kv pub wit koutTable r "i" = r :=
+theorem kout_i (r : Nat) (hr : r < 32768) : kv pub wit koutTable r "i" = r :=
   rowZ_idx (t := koutTable) rfl r (by unfold p61; omega)
 
 theorem b2n_lt (b : Bool) : b2n b < p61 := by cases b <;> decide
@@ -69,9 +69,9 @@ theorem kf_pp (t : Nat) (ht : t < 256) : kv pub wit kfTable t "pp" = ((if t < kf
   rowZ_pre (d := DK) (t := kfTable) (T := kfRowsN) (f := fun t => if t < kfLive then t / 24 else 0) rfl t ht
     (by split <;> (unfold p61; omega))
 
-theorem kp_wl (name : String) (r : Nat) (hr : r < 512) :
-    kv pub wit (kpTable name) r "wl" = b2n (r % 64 < 50) :=
-  rowZ_pre (d := DK) (t := kpTable name) (T := kpRowsN) (f := fun r => b2n (r % 64 < 50)) rfl r hr (b2n_lt _)
+theorem kp_wl (name : String) (r : Nat) (hr : r < 1024) :
+    kv pub wit (kpTable name) r "wl" = b2n (r < kpLive && r % 64 < 50) :=
+  rowZ_pre (d := DK) (t := kpTable name) (T := kpRowsN) (f := fun r => b2n (r < kpLive && r % 64 < 50)) rfl r hr (b2n_lt _)
 
 /-- The `rc` columns, read from the round constants. -/
 theorem find_rc : ∀ z, z < 64 →
@@ -294,22 +294,22 @@ of `kin` / `kout`. -/
 theorem kp_link (hsat : Sat DK pub wit) (bn name src : String) (srcT : EmitTable)
     (hb : kfBitBus bn src name ∈ kfBuses)
     (hfind : DK.tables.find? (fun t => t.name == name) = some (kpTable name))
-    (hsrc : DK.tables.find? (fun t => t.name == src) = some srcT) (hsl : srcT.logRows = 14)
-    (hsi : ∀ r, r < 16384 → kv pub wit srcT r "i" = r)
-    (r : Nat) (hr : r < 512) (j : Nat) (hj : j < 32) :
+    (hsrc : DK.tables.find? (fun t => t.name == src) = some srcT) (hsl : srcT.logRows = 15)
+    (hsi : ∀ r, r < 32768 → kv pub wit srcT r "i" = r)
+    (r : Nat) (hr : r < 1024) (j : Nat) (hj : j < 32) :
     kv pub wit (kpTable name) r (pbCol j) = kv pub wit srcT (32 * r + j) "bit" := by
   have hmem : term "pop" name (k 1) [.add [.mul [k 32, c "i"], k j], .col (pbCol j)] ∈
       (kfBitBus bn src name).terms :=
     List.mem_cons_of_mem _ (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩)
   obtain ⟨pushT, hpm, hpo, t', ht', r', hr', _, htup⟩ :=
-    linmemBus_pop_pushed (kfBus_sat hsat hb) hmem rfl hfind r (by show r < 1 <<< 9; exact hr) rfl
+    linmemBus_pop_pushed (kfBus_sat hsat hb) hmem rfl hfind r (by show r < 1 <<< 10; exact hr) rfl
   rcases List.mem_cons.mp hpm with rfl | hpm
   · change DK.tables.find? (fun t => t.name == src) = some t' at ht'
     rw [hsrc] at ht'
     injection ht' with ht'
     subst ht'
     rw [hsl] at hr'
-    have hr'' : r' < 16384 := hr'
+    have hr'' : r' < 32768 := hr'
     rw [evalEmitTuple_row, evalEmitTuple_row] at htup
     simp only [term, List.map_cons, List.map_nil] at htup
     obtain ⟨h1, h2⟩ := pair_eq htup
@@ -325,12 +325,12 @@ theorem kp_link (hsat : Sat DK pub wit) (bn name src : String) (srcT : EmitTable
   · obtain ⟨j', _, rfl⟩ := List.mem_map.mp hpm
     exact absurd hpo (by simp [term])
 
-theorem kpin_link (hsat : Sat DK pub wit) (r : Nat) (hr : r < 512) (j : Nat) (hj : j < 32) :
+theorem kpin_link (hsat : Sat DK pub wit) (r : Nat) (hr : r < 1024) (j : Nat) (hj : j < 32) :
     kv pub wit kpinTable r (pbCol j) = kv pub wit kinTable (32 * r + j) "bit" :=
   kp_link hsat "kf_bin" "kpin" "kin" kinTable (List.mem_cons_of_mem _ List.mem_cons_self) find_kpin find_kin rfl
     (fun r hr => kin_i r hr) r hr j hj
 
-theorem kpout_link (hsat : Sat DK pub wit) (r : Nat) (hr : r < 512) (j : Nat) (hj : j < 32) :
+theorem kpout_link (hsat : Sat DK pub wit) (r : Nat) (hr : r < 1024) (j : Nat) (hj : j < 32) :
     kv pub wit kpoutTable r (pbCol j) = kv pub wit koutTable (32 * r + j) "bit" :=
   kp_link hsat "kf_bout" "kpout" "kout" koutTable
     (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)) find_kpout find_kout rfl
@@ -344,18 +344,18 @@ variable {pub wit : TableAssignment}
 theorem kp_bit (hsat : Sat DK pub wit) (name : String)
     (hfind : DK.tables.find? (fun t => t.name == name) = some (kpTable name))
     (hg : ∀ j, j < 32 → mkBoolGate s!"{name}b_{pbCol j}" name (pbCol j) ∈ kfGates)
-    (r : Nat) (hr : r < 512) (j : Nat) (hj : j < 32) :
+    (r : Nat) (hr : r < 1024) (j : Nat) (hj : j < 32) :
     kv pub wit (kpTable name) r (pbCol j) = zb (kb pub wit (kpTable name) r (pbCol j)) := by
   have h := polyGate_rowZ (t := kpTable name) hfind (hsat.1 _ (mem_kfGates (hg j hj))) r
-    (by show r < 1 <<< 9; exact hr)
+    (by show r < 1 <<< 10; exact hr)
   exact zb_of_bit (bit_of_bool (rowZ_nonneg _ _ _ _ _) (rowZ_lt _ _ _ _ _) h)
 
-theorem kpin_bit (hsat : Sat DK pub wit) (r : Nat) (hr : r < 512) (j : Nat) (hj : j < 32) :
+theorem kpin_bit (hsat : Sat DK pub wit) (r : Nat) (hr : r < 1024) (j : Nat) (hj : j < 32) :
     kv pub wit kpinTable r (pbCol j) = zb (kb pub wit kpinTable r (pbCol j)) :=
   kp_bit hsat "kpin" find_kpin (fun j hj => List.mem_append_left _ (List.mem_append_right _
     (List.mem_map.mpr ⟨pbCol j, List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩, rfl⟩))) r hr j hj
 
-theorem kpout_bit (hsat : Sat DK pub wit) (r : Nat) (hr : r < 512) (j : Nat) (hj : j < 32) :
+theorem kpout_bit (hsat : Sat DK pub wit) (r : Nat) (hr : r < 1024) (j : Nat) (hj : j < 32) :
     kv pub wit kpoutTable r (pbCol j) = zb (kb pub wit kpoutTable r (pbCol j)) :=
   kp_bit hsat "kpout" find_kpout (fun j hj => List.mem_append_right _
     (List.mem_map.mpr ⟨pbCol j, List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩, rfl⟩)) r hr j hj
@@ -377,7 +377,7 @@ theorem ev_pack {tb : EmitTable} {r : Nat} (bit : ∀ j, j < 32 → kv pub wit t
   evalZ_pack _ pbCol _ bit 32 (Nat.le_refl _)
 
 /-- **`kf_win`.** Round `0` of permutation `p` reads its input words from `kpin`. -/
-theorem kf_in (hsat : Sat DK pub wit) (p : Nat) (hp : p < 8) (w : Nat) (hw : w < 50) (j : Nat) (hj : j < 32) :
+theorem kf_in (hsat : Sat DK pub wit) (p : Nat) (hp : p < 9) (w : Nat) (hw : w < 50) (j : Nat) (hj : j < 32) :
     A pub wit (24 * p) (32 * w + j) = kb pub wit kpinTable (64 * p + w) (pbCol j) := by
   have hlive : 24 * p < kfLive := by unfold kfLive; omega
   have hmem : term "pop" "kf" (c "fst") [.add [.mul [k 64, c "pp"], k w], wordK aCol w] ∈ kfWinBus.terms :=
@@ -391,7 +391,7 @@ theorem kf_in (hsat : Sat DK pub wit) (p : Nat) (hp : p < 8) (w : Nat) (hw : w <
   · change DK.tables.find? (fun t => t.name == "kpin") = some t' at ht'
     rw [find_kpin] at ht'
     obtain rfl : t' = kpinTable := (Option.some.inj ht').symm
-    have hr'' : r' < 512 := hr'
+    have hr'' : r' < 1024 := hr'
     rw [evalEmitTuple_row, evalEmitTuple_row] at htup
     simp only [term, List.map_cons, List.map_nil] at htup
     obtain ⟨h1, h2⟩ := pair_eq htup
@@ -412,15 +412,16 @@ theorem kf_in (hsat : Sat DK pub wit) (p : Nat) (hp : p < 8) (w : Nat) (hw : w <
     exact absurd hpo (by simp [term])
 
 /-- **`kf_wout`.** Round `23` of permutation `p` writes its output words to `kpout`. -/
-theorem kf_out (hsat : Sat DK pub wit) (p : Nat) (hp : p < 8) (w : Nat) (hw : w < 50) (j : Nat) (hj : j < 32) :
+theorem kf_out (hsat : Sat DK pub wit) (p : Nat) (hp : p < 9) (w : Nat) (hw : w < 50) (j : Nat) (hj : j < 32) :
     kb pub wit kpoutTable (64 * p + w) (pbCol j) = kb pub wit kfTable (24 * p + 23) (oCol (32 * w + j)) := by
-  have hrl : 64 * p + w < 512 := by omega
+  have hrl : 64 * p + w < 1024 := by omega
   have hmem : term "pop" "kpout" (c "wl") [c "i", packK] ∈ kfWoutBus.terms := List.mem_cons_self
   have hact := act_of_pre (d := DK) (pub := pub) (wit := wit) (t := kpoutTable) (c := "wl") (T := kpRowsN)
-    (f := fun r => b2n (r % 64 < 50)) rfl (64 * p + w) hrl (by simp [b2n]; omega)
+    (f := fun r => b2n (r < kpLive && r % 64 < 50)) rfl (64 * p + w) hrl
+    (by unfold kpLive; simp [b2n]; omega)
   obtain ⟨pushT, hpm, hpo, t', ht', r', hr', hm', htup⟩ :=
     linmemBus_pop_pushed (kfBus_sat hsat (b := kfWoutBus) (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self))))) hmem rfl find_kpout
-      (64 * p + w) (by show 64 * p + w < 1 <<< 9; exact hrl) hact
+      (64 * p + w) (by show 64 * p + w < 1 <<< 10; exact hrl) hact
   rcases List.mem_cons.mp hpm with rfl | hpm
   · exact absurd hpo (by simp [term])
   · obtain ⟨w', hw', rfl⟩ := List.mem_map.mp hpm
@@ -506,14 +507,14 @@ def S (pub wit : TableAssignment) (p r : Nat) : Array UInt64 := ofBits (A pub wi
 /-- The bits leaving round `23` of permutation `p`. -/
 def Out (pub wit : TableAssignment) (p : Nat) (n : Nat) : Bool := kb pub wit kfTable (24 * p + 23) (oCol n)
 
-theorem round_out (hsat : Sat DK pub wit) (p : Nat) (hp : p < 8) (r : Nat) (hr : r < 24) :
+theorem round_out (hsat : Sat DK pub wit) (p : Nat) (hp : p < 9) (r : Nat) (hr : r < 24) :
     keccakRound (S pub wit p r) (keccakRC.getD r 0) = ofBits (fun n => kb pub wit kfTable (24 * p + r) (oCol n)) := by
   rw [S, keccakRound_ofBits]
   apply ofBits_congr
   intro n hn
   rw [kf_round hsat (24 * p + r) (by unfold kfLive; omega) n hn, show (24 * p + r) % 24 = r by omega]
 
-theorem kf_step (hsat : Sat DK pub wit) (p : Nat) (hp : p < 8) (r : Nat) (hr : r < 23) :
+theorem kf_step (hsat : Sat DK pub wit) (p : Nat) (hp : p < 9) (r : Nat) (hr : r < 23) :
     S pub wit p (r + 1) = keccakRound (S pub wit p r) (keccakRC.getD r 0) := by
   rw [round_out hsat p hp r (by omega), S]
   apply ofBits_congr
@@ -528,7 +529,7 @@ theorem keccakF_range (a : Array UInt64) :
   unfold keccakF
   rw [← Array.foldl_toList, keccakRC_toList, List.foldl_map]
 
-theorem fold_rounds (hsat : Sat DK pub wit) (p : Nat) (hp : p < 8) : ∀ m, m ≤ 23 →
+theorem fold_rounds (hsat : Sat DK pub wit) (p : Nat) (hp : p < 9) : ∀ m, m ≤ 23 →
     (List.range m).foldl (fun s r => keccakRound s (keccakRC.getD r 0)) (S pub wit p 0) = S pub wit p m
   | 0, _ => rfl
   | m + 1, hm => by
@@ -537,7 +538,7 @@ theorem fold_rounds (hsat : Sat DK pub wit) (p : Nat) (hp : p < 8) : ∀ m, m �
 
 /-- **The permutation.** Keccak-f[1600] of the state entering round `0` is the state leaving
 round `23`. -/
-theorem kf_perm (hsat : Sat DK pub wit) (p : Nat) (hp : p < 8) :
+theorem kf_perm (hsat : Sat DK pub wit) (p : Nat) (hp : p < 9) :
     keccakF (S pub wit p 0) = ofBits (Out pub wit p) := by
   rw [keccakF_range, List.range_succ, List.foldl_append, fold_rounds hsat p hp 23 (Nat.le_refl _),
     List.foldl_cons, List.foldl_nil, round_out hsat p hp 23 (by decide)]
@@ -548,7 +549,7 @@ theorem kb_eq_of_kv {t t' : EmitTable} {r r' : Nat} {cl cl' : String}
   simp only [kb, h]
 
 /-- Round `0` of permutation `p` starts from the `kin` state. -/
-theorem kf_kin (hsat : Sat DK pub wit) (p : Nat) (hp : p < 8) : S pub wit p 0 = kinState pub wit p := by
+theorem kf_kin (hsat : Sat DK pub wit) (p : Nat) (hp : p < 9) : S pub wit p 0 = kinState pub wit p := by
   unfold S kinState
   apply ofBits_congr
   intro n hn

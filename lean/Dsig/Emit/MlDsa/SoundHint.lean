@@ -196,13 +196,13 @@ theorem shift_lt (L : Nat) (hL : L ≤ 24) : (1 <<< L) < p61 := shift_lt_p61 hL
 theorem h_k (t : Nat) (ht : t < hLive) (b : Nat) (hb : b < 4) :
     rowZ (d := DS) pub wit kinTable (kinRowOfMsgBit (512 + 4 * t + b)) "blk" = he pub wit t s!"o{b}" := by
   have htl : t < 2048 := by unfold hLive at ht; omega
-  have hrow : kinRowOfMsgBit (512 + 4 * t + b) < 16384 := by
+  have hrow : kinRowOfMsgBit (512 + 4 * t + b) < 32768 := by
     unfold kinRowOfMsgBit hLive at *; omega
   have hmem : pullIdx s!"h_k{b}" "h" "kin" "live" s!"mw{b}" (c s!"ka{b}") [c s!"o{b}"] [c "blk"] ∈
       DS.logupPulls :=
     hPull_mem (List.mem_cons_of_mem _ (List.mem_map.mpr ⟨b, List.mem_range.mpr hb, rfl⟩))
   have h := pull_idx (p := pullIdx s!"h_k{b}" "h" "kin" "live" s!"mw{b}" (c s!"ka{b}") [c s!"o{b}"]
-      [c "blk"]) find_h find_kin (shift_lt 11 (by decide)) (shift_lt 14 (by decide))
+      [c "blk"]) find_h find_kin (shift_lt 11 (by decide)) (shift_lt 15 (by decide))
     (hsat.2.1 _ hmem) find_kin_i rfl rfl t htl
     (act_of_pre find_h_live t htl (by simp [b2n, ht]))
     (a := kinRowOfMsgBit (512 + 4 * t + b))

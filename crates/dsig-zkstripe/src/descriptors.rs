@@ -4,17 +4,17 @@
 
 use dsig_piop::{DescriptorError, PiopDescriptor};
 
-/// Hop 1: byte-class JSON `DetVpa` (`compileDetVpaDescriptor zkstripeJsonVpaSpec 8 6 8`).
+/// Hop 1: byte-class JSON `DetVpa` with `bclass` and in-circuit `Poseidon2` segment binding.
 pub const JSON_CBOR: &[u8] = include_bytes!("../descriptors/zkstripe_json.dsig.cbor");
-pub const JSON_PIN: &str = "9bd3aa8f481e555818520d128d73e9602a2eef8192865d9708da0b9db00e032d";
+pub const JSON_PIN: &str = "5c5f9b937a183e608252c2db5067f15932d07fb3a9856feb613bf87a5e46d6df";
 
 /// Hop 2: policy manifest `CborTreeAut` (`compileCborTreeAutDescriptor zkPolicyAut 5 5`).
 pub const POLICY_CBOR: &[u8] = include_bytes!("../descriptors/zkstripe_policy.dsig.cbor");
 pub const POLICY_PIN: &str = "737e5dd79a987d474cd202104e6c3a72b9df599136a4b2aa63c29464af970bd1";
 
-/// Hop 3: `□ ¬ exfiltrate` window cover (`compileZkStripeExfilDescriptor 9 8 13`).
+/// Hop 3: `□ ¬ exfiltrate` window cover with in-circuit `Poseidon2` segment binding.
 pub const EXFIL_CBOR: &[u8] = include_bytes!("../descriptors/zkstripe_exfil.dsig.cbor");
-pub const EXFIL_PIN: &str = "0e520bf35647025db2dcef9844ca0dc28a3eeb8b665b8b6ade0233bf57eaeead";
+pub const EXFIL_PIN: &str = "c63cb659a761f743f866332d537d07023179ff352f08f9262b780fdb83f9a345";
 
 /// Parse a 64-character lowercase hex pin.
 pub fn pin_from_hex(hex: &str) -> Option<[u8; 32]> {

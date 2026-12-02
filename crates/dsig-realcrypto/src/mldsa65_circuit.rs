@@ -8,17 +8,17 @@
 //! ([`Statement::new`]); [`Statement::with_a_hat`] refuses a supplied `A_hat` that is not
 //! `ExpandA(rho)`. `mu = H(H(pk, 64) || M', 64)` is computed natively by [`Statement::for_message`].
 //!
-//! The eight Keccak-f[1600] permutations of the sponge are part of the descriptor: the `kf`
+//! The nine Keccak-f[1600] permutations of the sponge are part of the descriptor: the `kf`
 //! table computes their 24 rounds and `kpin`, `kpout` link them to the `kin` / `kout` state bits
 //! (`Dsig.Emit.MlDsa.KeccakF`). The descriptor has no coprocessor call, so `Sat` is the whole
 //! relation. `Dsig.Emit.MlDsa.mlDsa65K_sound_witness` (Lean) proves that `Sat` of the descriptor
 //! and these public columns imply that the signature read off the witness is accepted by
-//! `verifyDecoded 1` (Algorithm 8 with SampleInBall read from the first SHAKE256 block).
+//! `verifyDecoded 2` (Algorithm 8 with SampleInBall read from the first two SHAKE256 blocks).
 //! [`MlDsaCircuit::verify`] runs `dsig_piop::verify_zk_closed`, a PIOP for `Sat` with its own
 //! soundness error (the PIOP's soundness is not mechanised in Lean).
 //!
 //! The witness is filled by column name from a prover's [`Choices`]: the signature `(z, h)`, the
-//! eight Keccak output states it claims, and which SampleInBall candidate bytes it accepts.
+//! nine Keccak output states it claims, and which SampleInBall candidate bytes it accepts.
 //! Everything else (`w'_approx`, the challenge `c`, the sponge input bits, every quotient, bit
 //! decomposition and multiplicity) is derived from those, running the descriptor's own
 //! preprocessed program for the row machine `m`.
@@ -50,15 +50,22 @@ pub const PROTOCOL: &[u8] = b"dsig-realcrypto/mldsa65-verify";
 pub const TABLES: [&str; 10] = ["m", "h", "kin", "kout", "st", "sp", "sb", "kf", "kpin", "kpout"];
 
 /// Keccak-f[1600] permutations of the circuit: `0..7` absorb `mu || w1Encode(w1)`, `7` is
-/// `SampleInBall`'s `H(c_tilde)`.
-pub const PERMS: usize = 8;
+/// `SampleInBall`'s `H(c_tilde)` block 0 (`c_tilde || pad`), and `8` is squeeze block 1
+/// (`kin[8] = kout[7]`).
+pub const PERMS: usize = 9;
+/// Permutations absorbing `mu || w1Encode(w1)`.
+const COMMIT_PERMS: usize = 7;
 
 /// Rows of `kin` / `kout` per permutation.
 const STATE_ROWS: usize = 2048;
 const STATE_BITS: usize = 1600;
 const RATE_BITS: usize = 1088;
-/// Candidate bytes of SampleInBall the circuit reads: bytes `8..136` of the first block.
-const ST_ROWS: usize = 128;
+/// Candidate bytes of SampleInBall the circuit reads: bytes `8..136` of block 0 (`kout[7]`)
+/// followed by bytes `0..136` of block 1 (`kout[8]`), `128 + 136 = 264`.
+pub const ST_ROWS: usize = 264;
+/// Total rows of the `st` table (`2^9`), holding `ST_ROWS` live candidate bytes followed by done
+/// padding rows.
+const ST_TABLE_ROWS: usize = 512;
 /// Hint rows `256 r + j`.
 const H_LIVE: usize = K * N;
 
@@ -220,7 +227,7 @@ pub struct Choices {
     pub h: Vec<[bool; N]>,
     /// The claimed output of each Keccak-f[1600] permutation of the circuit.
     pub kout: [State; PERMS],
-    /// Which of the 128 candidate bytes SampleInBall accepts.
+    /// Which of the 264 candidate bytes SampleInBall accepts.
     pub accepts: [bool; ST_ROWS],
 }
 
@@ -243,13 +250,14 @@ fn state_byte(s: &State, b: usize) -> u8 {
     (s[b / 8] >> (8 * (b % 8))) as u8
 }
 
-/// The SampleInBall candidate bytes of the claimed output of permutation `7`.
-pub fn candidate_bytes(kout7: &State) -> [u8; ST_ROWS] {
-    core::array::from_fn(|t| state_byte(kout7, 8 + t))
+/// The 264 SampleInBall candidate bytes of the claimed outputs of permutations `7` and `8`:
+/// bytes `8..136` of `kout[7]` followed by bytes `0..136` of `kout[8]`.
+pub fn candidate_bytes(kout7: &State, kout8: &State) -> [u8; ST_ROWS] {
+    core::array::from_fn(|t| if t < 128 { state_byte(kout7, 8 + t) } else { state_byte(kout8, t - 128) })
 }
 
 impl Choices {
-    /// The honest choices of an accepted verification trace.
+    /// The honest choices of an accepted verification trace (1- or 2-block SampleInBall).
     pub fn honest(tr: &VerifyTrace) -> Choices {
         assert!(tr.accepted, "the signature verifies");
         let inputs: Vec<&State> = tr
@@ -259,20 +267,35 @@ impl Choices {
             .filter(|(_, s)| **s == KeccakSite::Commitment)
             .map(|(s, _)| s)
             .collect();
-        assert_eq!(inputs.len(), PERMS - 1, "H(mu || w1Encode(w1), 48) takes seven permutations");
-        let sib = tr
+        assert_eq!(inputs.len(), COMMIT_PERMS, "H(mu || w1Encode(w1), 48) takes seven permutations");
+        let sib_inputs: Vec<&State> = tr
             .keccak_inputs
             .iter()
             .zip(&tr.keccak_sites)
-            .find(|(_, s)| **s == KeccakSite::SampleInBall)
-            .map(|(s, _)| *s)
-            .expect("SampleInBall permutation");
-        let kout: [State; PERMS] = core::array::from_fn(|p| {
-            let mut s = if p < PERMS - 1 { *inputs[p] } else { sib };
+            .filter(|(_, s)| **s == KeccakSite::SampleInBall)
+            .map(|(s, _)| s)
+            .collect();
+        assert!(
+            (1..=2).contains(&sib_inputs.len()),
+            "SampleInBall takes one or two permutations (got {})",
+            sib_inputs.len()
+        );
+        let mut kout: [State; PERMS] = [[0u64; 25]; PERMS];
+        for p in 0..COMMIT_PERMS {
+            let mut s = *inputs[p];
             keccak_f(&mut s);
-            s
-        });
-        let accepts = fips_accepts(&candidate_bytes(&kout[PERMS - 1]));
+            kout[p] = s;
+        }
+        let mut s7 = *sib_inputs[0];
+        keccak_f(&mut s7);
+        kout[7] = s7;
+        if sib_inputs.len() == 2 {
+            assert_eq!(*sib_inputs[1], kout[7], "second SampleInBall permutation starts from kout[7]");
+        }
+        let mut s8 = kout[7];
+        keccak_f(&mut s8);
+        kout[8] = s8;
+        let accepts = fips_accepts(&candidate_bytes(&kout[7], &kout[8]));
         Choices { z: tr.z.clone(), h: tr.h.clone(), kout, accepts }
     }
 }
@@ -622,7 +645,7 @@ fn check_shared_layout(desc: &PiopDescriptor) {
     let kin = Fill::new(desc, "kin");
     let msg_rows = (0..kin.rows()).all(|r| {
         let (p, i) = (r / STATE_ROWS, r % STATE_ROWS);
-        (kin.u("isc", r) == 1 || (p < PERMS - 1 && i < RATE_BITS)) && (kin.u("ismu", r) == 0 || r < 512)
+        (kin.u("isc", r) == 1 || (p < COMMIT_PERMS && i < RATE_BITS)) && (kin.u("ismu", r) == 0 || r < 512)
     });
     assert!(msg_rows, "only absorbed message bits are unfixed, and mu is the first 512");
     assert!(desc.keccak_gkr_calls().is_empty(), "Keccak-f is constrained by the kf tables, not by a coprocessor call");
@@ -707,16 +730,19 @@ impl Shared {
             }
         }
 
-        // st: the SampleInBall rejection loop over the candidate bytes.
-        let bytes: Vec<u64> =
-            (0..ST_ROWS).map(|t| (0..8).map(|b| kout.u("bit", stt.u(&format!("ba{b}"), t) as usize) << b).sum()).collect();
+        // st: the SampleInBall rejection loop over the 264 candidate bytes (`0..ST_ROWS`)
+        // followed by done padding rows (`ST_ROWS..ST_TABLE_ROWS`).
+        assert_eq!(stt.rows(), ST_TABLE_ROWS, "st table has 512 rows");
+        let bytes: Vec<u64> = (0..ST_TABLE_ROWS)
+            .map(|t| (0..8).map(|b| kout.u("bit", stt.u(&format!("ba{b}"), t) as usize) << b).sum())
+            .collect();
         let mut cur = (N - TAU) as u64;
         let mut steps: Vec<(usize, u64)> = Vec::with_capacity(TAU);
-        for t in 0..ST_ROWS {
+        for t in 0..ST_TABLE_ROWS {
             let bt = bytes[t];
             closes &= stt.set_bits("b", 8, t, bt);
             let dn = cur == N as u64;
-            let le = ch.accepts[t] || dn;
+            let le = if t < ST_ROWS { ch.accepts[t] || dn } else { bt <= cur };
             closes &= le == (bt <= cur);
             let dl = if le { cur.wrapping_sub(bt) } else { bt.wrapping_sub(cur + 1) };
             closes &= stt.set_bits("dl", 9, t, dl & 0x1ff) && dl < 1 << 9;
@@ -734,12 +760,14 @@ impl Shared {
             let nxt = cur + acc as u64;
             stt.set("nxt", t, nxt);
             stt.set("itag", t, if acc { cur } else { 0 });
-            if t + 1 < ST_ROWS {
+            if t + 1 < ST_TABLE_ROWS {
                 stt.bump("mch", t);
             }
             cur = nxt;
+            if t + 1 == ST_ROWS {
+                closes &= cur == N as u64 && steps.len() == TAU;
+            }
         }
-        closes &= cur == N as u64 && steps.len() == TAU;
 
         // sp, sb: the steps of Algorithm 29 and the state of `c` before and after each.
         let (mut pl, mut mi) = ([0u64; N], [0u64; N]);
@@ -838,38 +866,36 @@ impl Shared {
             *v.last_mut().expect("nonempty") ^= 0x80;
             v
         };
-        let blocks = padded(&msg, PERMS - 1);
-        for p in 0..PERMS {
-            for i in 0..STATE_ROWS {
-                let r = STATE_ROWS * p + i;
-                // Rows without a fixed block bit are message bits (`check_shared_layout`).
-                let blk = if kin.u("isc", r) == 1 {
-                    kin.u("cv", r)
-                } else {
-                    let n = RATE_BITS * p + i;
-                    ((blocks[n / 8] >> (n % 8)) & 1) as u64
-                };
-                if kin.u("ismu", r) == 1 {
-                    kin.set("mub", r, blk);
-                }
-                let (prev, bit) = if kin.u("sx", r) == 1 {
-                    let prev = kout.u("bit", kin.u("pa", r) as usize);
-                    kout.bump("mp", kin.u("pa", r) as usize);
-                    (prev, prev ^ blk)
-                } else {
-                    (0, blk)
-                };
-                kin.set("blk", r, blk);
-                kin.set("prev", r, prev);
-                kin.set("bit", r, bit);
+        let blocks = padded(&msg, COMMIT_PERMS);
+        for r in 0..kin.rows() {
+            let (p, i) = (r / STATE_ROWS, r % STATE_ROWS);
+            // Rows without a fixed block bit are message bits (`check_shared_layout`).
+            let blk = if kin.u("isc", r) == 1 {
+                kin.u("cv", r)
+            } else {
+                let n = RATE_BITS * p + i;
+                ((blocks[n / 8] >> (n % 8)) & 1) as u64
+            };
+            if kin.u("ismu", r) == 1 {
+                kin.set("mub", r, blk);
             }
+            let (prev, bit) = if kin.u("sx", r) == 1 {
+                let prev = kout.u("bit", kin.u("pa", r) as usize);
+                kout.bump("mp", kin.u("pa", r) as usize);
+                (prev, prev ^ blk)
+            } else {
+                (0, blk)
+            };
+            kin.set("blk", r, blk);
+            kin.set("prev", r, prev);
+            kin.set("bit", r, bit);
         }
         for i in 0..sp.rows() {
             if sp.u("live", i) == 1 {
                 kout.bump("ms", sp.u("sa", i) as usize);
             }
         }
-        for t in 0..ST_ROWS {
+        for t in 0..stt.rows() {
             for b in 0..8 {
                 kout.bump(&format!("mb{b}"), stt.u(&format!("ba{b}"), t) as usize);
             }

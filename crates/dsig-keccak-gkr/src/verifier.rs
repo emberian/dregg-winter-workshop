@@ -30,6 +30,8 @@ pub enum GkrError {
     CommitmentMismatch,
     MainSumcheck { layer: usize },
     Wiring { layer: usize },
+    Batch,
+    Blinding,
     Pcs(BinPcsError),
 }
 

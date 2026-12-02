@@ -27,30 +27,30 @@ theorem find_sb_i : sbTable.columns.find? (fun x => x.name == "i") = some (.prep
 theorem find_sp_i : spTable.columns.find? (fun x => x.name == "i") = some (.preprocessedIndex "i") := rfl
 
 theorem find_sb_live : sbTable.columns.find? (fun x => x.name == "live") =
-    some (.preprocessedValues "live" ((List.range kRowsN).map fun r => b2n (r < sbLive))) := rfl
+    some (.preprocessedValues "live" ((List.range sbRowsN).map fun r => b2n (r < sbLive))) := rfl
 theorem find_sb_dsel : sbTable.columns.find? (fun x => x.name == "dsel") =
-    some (.preprocessedValues "dsel" ((List.range kRowsN).map fun r =>
+    some (.preprocessedValues "dsel" ((List.range sbRowsN).map fun r =>
       b2n (r < sbLive && r % 256 == 256 - tau + r / 256))) := rfl
 theorem find_sb_xc : sbTable.columns.find? (fun x => x.name == "xc") =
-    some (.preprocessedValues "xc" ((List.range kRowsN).map fun r => r % 256)) := rfl
+    some (.preprocessedValues "xc" ((List.range sbRowsN).map fun r => r % 256)) := rfl
 theorem find_sb_blk : sbTable.columns.find? (fun x => x.name == "blk") =
-    some (.preprocessedValues "blk" ((List.range kRowsN).map fun r =>
+    some (.preprocessedValues "blk" ((List.range sbRowsN).map fun r =>
       if r < sbLive then r / 256 else 0)) := rfl
 theorem find_sb_nfb : sbTable.columns.find? (fun x => x.name == "nfb") =
-    some (.preprocessedValues "nfb" ((List.range kRowsN).map fun r =>
+    some (.preprocessedValues "nfb" ((List.range sbRowsN).map fun r =>
       b2n (256 ≤ r && r < sbLive))) := rfl
 theorem find_sb_fb : sbTable.columns.find? (fun x => x.name == "fb") =
-    some (.preprocessedValues "fb" ((List.range kRowsN).map fun r => b2n (r < 256))) := rfl
+    some (.preprocessedValues "fb" ((List.range sbRowsN).map fun r => b2n (r < 256))) := rfl
 theorem find_sb_lastb : sbTable.columns.find? (fun x => x.name == "lastb") =
-    some (.preprocessedValues "lastb" ((List.range kRowsN).map fun r =>
+    some (.preprocessedValues "lastb" ((List.range sbRowsN).map fun r =>
       b2n (sbLive - 256 ≤ r && r < sbLive))) := rfl
 theorem find_sb_pa : sbTable.columns.find? (fun x => x.name == "pa") =
-    some (.preprocessedValues "pa" ((List.range kRowsN).map fun r =>
+    some (.preprocessedValues "pa" ((List.range sbRowsN).map fun r =>
       if 256 ≤ r && r < sbLive then r - 256 else 0)) := rfl
 theorem find_sb_mpa : sbTable.columns.find? (fun x => x.name == "mpa") =
-    some (.preprocessedValues "mpa" ((List.range kRowsN).map fun r => cplAddr (r % 256))) := rfl
+    some (.preprocessedValues "mpa" ((List.range sbRowsN).map fun r => cplAddr (r % 256))) := rfl
 theorem find_sb_mma : sbTable.columns.find? (fun x => x.name == "mma") =
-    some (.preprocessedValues "mma" ((List.range kRowsN).map fun r => cmiAddr (r % 256))) := rfl
+    some (.preprocessedValues "mma" ((List.range sbRowsN).map fun r => cmiAddr (r % 256))) := rfl
 theorem find_sp_base : spTable.columns.find? (fun x => x.name == "base") =
     some (.preprocessedValues "base" ((List.range 64).map fun i => if i < tau then 256 * i else 0)) := rfl
 
@@ -158,7 +158,7 @@ theorem sb_init (x : Nat) (hx : x < 256) : rowZ (d := DS) pub wit sbTable x "plp
   have g1 := sb_gate hsat (g := g_sb_init_pl) (by simp [sbGates]) rfl x (by omega)
   have g2 := sb_gate hsat (g := g_sb_init_mi) (by simp [sbGates]) rfl x (by omega)
   simp only [g_sb_init_pl, g_sb_init_mi, gate, c, evalZ, evalZMul, Int.mul_one] at g1 g2
-  rw [rowZ_pre find_sb_fb x (by unfold kRowsN; omega) (b2n_lt _)] at g1 g2
+  rw [rowZ_pre find_sb_fb x (by unfold sbRowsN; omega) (b2n_lt _)] at g1 g2
   simp only [b2n, hx, decide_true, ite_true, Int.ofNat_one, Int.one_mul] at g1 g2
   have := rowZ_nonneg (d := DS) pub wit sbTable x "plp"
   have := rowZ_lt (d := DS) pub wit sbTable x "plp"
@@ -190,11 +190,11 @@ theorem sb_row (k x : Nat) (hk : k < tau) (hx : x < 256)
   simp only [g_sb_eq, g_sb_ne, g_sb_pl, g_sb_mi, sbNext, gate, live, c, Dsig.Emit.MlDsa.k, one_minus, evalZ, evalZAdd,
     evalZMul, Int.mul_one, Int.add_zero] at gEq gNe gPl gMi
   have hlive : rowZ (d := DS) pub wit sbTable (256 * k + x) "live" = 1 := by
-    rw [rowZ_pre find_sb_live _ (by unfold kRowsN; omega) (b2n_lt _)]; simp [b2n, hr]
+    rw [rowZ_pre find_sb_live _ (by unfold sbRowsN; omega) (b2n_lt _)]; simp [b2n, hr]
   have hxc : rowZ (d := DS) pub wit sbTable (256 * k + x) "xc" = x := by
-    rw [rowZ_pre find_sb_xc _ (by unfold kRowsN; omega) (by unfold p61; omega), hmod]
+    rw [rowZ_pre find_sb_xc _ (by unfold sbRowsN; omega) (by unfold p61; omega), hmod]
   have hds : rowZ (d := DS) pub wit sbTable (256 * k + x) "dsel" = if x = 256 - tau + k then 1 else 0 := by
-    rw [rowZ_pre find_sb_dsel _ (by unfold kRowsN; omega) (b2n_lt _)]
+    rw [rowZ_pre find_sb_dsel _ (by unfold sbRowsN; omega) (b2n_lt _)]
     simp only [b2n, hr, decide_true, Bool.true_and, hmod, hdiv, beq_iff_eq]
     split <;> simp_all
   simp only [hlive, hxc, hds, Int.one_mul] at gEq gNe gPl gMi
@@ -317,7 +317,7 @@ theorem sb_out (x : Nat) (hx : x < 256) :
       p ∈ sbPulls → p.extraSources = [] → p.source = "sb" → p.target = "m" → p.selector = c "lastb" →
       p.sourceTuple = [c pre, c col] → p.targetTuple = [c "i", valE] →
       sbTable.columns.find? (fun y => y.name == pre) =
-        some (.preprocessedValues pre ((List.range kRowsN).map fun r => addr (r % 256))) →
+        some (.preprocessedValues pre ((List.range sbRowsN).map fun r => addr (r % 256))) →
       addr x < 65536 →
       (mv pub wit (addr x) : Int) = rowZ (d := D) pub wit sbTable (256 * 48 + x) col := by
     intro p col pre addr hp hone hs ht hsel hst htt hpre ha
