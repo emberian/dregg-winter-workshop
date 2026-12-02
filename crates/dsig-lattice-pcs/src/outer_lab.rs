@@ -160,6 +160,10 @@ pub fn unpack_l2_witness(bytes: &[u8], count: usize) -> Option<Vec<i64>> {
     }
     let k = mode as u32;
     let mask = if k == 0 { 0 } else { (1u128 << k) - 1 };
+    // Each codeword needs k remainder bits and at least one unary stop bit.
+    if count.checked_mul(k as usize + 1)?.div_ceil(8) > body.len() {
+        return None;
+    }
     let max_q = (1u64 << (63 - k)) - 1;
     let mut us = Vec::with_capacity(count);
     let mut src = body.iter();
@@ -1608,6 +1612,14 @@ mod tests {
         Ring71Coeff::from_signed(&core::array::from_fn(|_| {
             (rng.next_u64() % (2 * bound as u64 + 1)) as i64 - bound
         }))
+    }
+
+    #[test]
+    fn witness_decoders_reject_counts_inconsistent_with_the_payload() {
+        for bytes in [&[0u8][..], &[61, 0], &[0x80, 2]] {
+            assert!(unpack_l2_witness(bytes, usize::MAX).is_none());
+        }
+        assert_eq!(unpack_l2_witness(&[0], 0), Some(vec![]));
     }
 
     #[test]

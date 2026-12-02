@@ -112,7 +112,8 @@ pub fn proximity_radius(log_inv_rate: usize) -> f64 {
 
 impl BinPcsParams {
     pub fn new(bit_vars: usize, log_inv_rate: usize, fold: usize, target: BinTarget) -> Result<Self, BinPcsError> {
-        if bit_vars < 6 + FINAL_VARS + 1 || bit_vars - 6 + log_inv_rate > 60 || !(1..=4).contains(&log_inv_rate) || !(2..=6).contains(&fold) {
+        if !(1..=4).contains(&log_inv_rate) || !(2..=6).contains(&fold)
+            || !(6 + FINAL_VARS + 1..=66 - log_inv_rate).contains(&bit_vars) {
             return Err(BinPcsError::Size);
         }
         let word_vars = bit_vars - 6;
@@ -1240,6 +1241,13 @@ mod tests {
     /// `queries`; `BinPcsParams::new` must reject immediately with `BinPcsError::Size` rather than
     /// spinning forever, and the feasible deployed schedules (`13..=59` for QROM, `13..=64` for
     /// classical) match the query counts certified in `Dsig.Spine.Batch`.
+    #[test]
+    fn extreme_input_dimensions_return_size_errors() {
+        for (bits, rate) in [(13, usize::MAX), (usize::MAX, 4), (usize::MAX, usize::MAX)] {
+            assert_eq!(BinPcsParams::new(bits, rate, 2, BinTarget::Classical128), Err(BinPcsError::Size));
+        }
+    }
+
     #[test]
     fn infeasible_mca_domain_returns_size_error_and_deployed_queries_match_lean() {
         for bit_vars in 13..=59 {

@@ -37,8 +37,8 @@ and byte-exact on-chain clearing verifier (`dreggference-darkfba`):
    - `beaver_triple_sacrifice_exact_residual` & `beaver_triple_sacrifice_sound`: `304`-bit `Ext5`
      batched Beaver-triple sacrifice check reveals zero bits of honest triples and catches any
      nonzero triple error `e_j ≠ 0` for all but at most `M` challenges `χ ∈ S`.
-   - `replicated_pair_identifies_corrupt_custodian`: 3-pair replicated overlap + `Ext5` MAC
-     attribution never falsely accuses an honest custodian under 1-of-3 active corruption.
+   - `replicated_pair_identifies_corrupt_custodian` assumes the honest pair passes and the
+     passing pair is unique. Network scheduling and coin generation are outside this theorem.
    - `fp61_three_share_reduction_exact`: exactness of the two-subtraction canonical `Fp61`
      3-share bit decomposition over `p61 = 2^61 - 2^54 + 1`.
 -/
@@ -65,7 +65,7 @@ structure FbaOrder where
 
 /-- Canonical order validity: `tick < 64` and zero-quantity padding has `buy = false ∧ tick = 0`. -/
 def orderValid (o : FbaOrder) : Bool :=
-  decide (o.tick < numTicks) && (!(decide (o.qty = 0)) || (!o.buy && decide (o.tick = 0)))
+  decide (o.tick < numTicks ∧ o.qty ≤ 65535) && (!(decide (o.qty = 0)) || (!o.buy && decide (o.tick = 0)))
 
 /-- Compact clearing certificate matching `DarkFbaClearingCert` / `dreggference-darkfba`. -/
 structure DarkFbaCert where
@@ -711,11 +711,11 @@ def checkOrdersLoop (price dual : Nat) (closedSell closedBuy : Bool) :
         checkOrdersLoop price dual closedSell' closedBuy' os fs
   | _, _ => false
 
-/-- Executable Dark FBA clearing verifier mirroring `dreggference-darkfba::verify` and
-`DarkFbaClearingCert::verify`. -/
+/-- Economic checks on decoded FBA1 orders, including the wire quantity and book-size limits.
+The caller separately authenticates the frozen book and checks the wire commitments. -/
 def checkDarkFbaCert (cert : DarkFbaCert) : Bool :=
   let (bestVol, firstBest, firstCross) := scanTicks cert.orders numTicks
-  decide (0 < cert.orders.length) &&
+  decide (0 < cert.orders.length ∧ cert.orders.length ≤ 2000) &&
     decide (cert.orders.length = cert.fills.length) &&
     decide (cert.price ≤ numTicks) &&
     decide (cert.dual < numTicks) &&
@@ -804,6 +804,44 @@ theorem checkDarkFbaCert_sound (cert : DarkFbaCert)
     rw [hprice] at hp1 hp2 hp3
     rw [hvolEq] at hp2 hp3
     exact ⟨hp1, hp2, hp3⟩
+
+/-- Earlier partially filled orders at the dual tick precede only zero fills on the same side. -/
+def MarginalPriority (dual : Nat) (entries : List (FbaOrder × Nat)) : Prop :=
+  entries.Pairwise fun a b =>
+    a.1.tick = dual → b.1.tick = dual → a.1.buy = b.1.buy → a.2 < a.1.qty → b.2 = 0
+
+private theorem checkOrdersLoop_priority (price dual : Nat) :
+    ∀ (os : List FbaOrder) (fs : List Nat) (cs cb : Bool),
+      checkOrdersLoop price dual cs cb os fs = true →
+      MarginalPriority dual (os.zip fs) ∧
+      (∀ x ∈ os.zip fs, x.1.tick = dual → (if x.1.buy then cb else cs) = true → x.2 = 0)
+  | [], _, _, _, _ => by simp [MarginalPriority]
+  | _ :: _, [], _, _, _ => by simp [MarginalPriority]
+  | o :: os, f :: fs, cs, cb, h => by
+    simp only [checkOrdersLoop, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨_, hslot⟩, htail⟩ := h
+    obtain ⟨hp, hz⟩ := checkOrdersLoop_priority price dual os fs _ _ htail
+    simp only [List.zip_cons_cons, MarginalPriority, List.pairwise_cons, List.mem_cons]
+    constructor
+    · refine ⟨?_, hp⟩
+      intro x hx ho hxTick hside hpartial
+      apply hz x hx hxTick
+      cases hb : o.buy <;> simp [ho, ← hside, hb, hpartial]
+    · intro x hx hxTick closed
+      rcases hx with rfl | hx
+      · simp only at hxTick closed ⊢
+        simpa [hxTick, closed] using hslot
+      · apply hz x hx hxTick
+        cases hb : x.1.buy <;> simp [hb] at closed ⊢ <;> simp [closed]
+
+theorem checkDarkFbaCert_marginal_priority (cert : DarkFbaCert)
+    (h : checkDarkFbaCert cert = true) :
+    MarginalPriority cert.dual (cert.orders.zip cert.fills) := by
+  simp only [checkDarkFbaCert, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact (checkOrdersLoop_priority cert.price cert.dual _ _ false false h.1.1.1.1.1.2).1
+
+theorem oversized_wire_quantity_rejected :
+    checkDarkFbaCert ⟨[⟨true, 0, 65536⟩], [0], 64, 0, 0⟩ = false := by decide +kernel
 
 /-! ## 4. `Ext5` (`304`-Bit) Active-Malicious 3PC SPDZ-MAC Soundness & Identifiable Abort -/
 

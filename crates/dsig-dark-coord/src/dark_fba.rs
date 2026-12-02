@@ -1033,6 +1033,8 @@ const TRIPLE_CHUNK: usize = 16_384;
 /// clearing certificate verifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DarkFbaError {
+    /// Fresh clearing-session randomness was unavailable.
+    Entropy,
     InvalidBatchSize,
     InvalidOrder { slot: usize },
     InvalidPrice { price: u8, dual: u8 },
@@ -1869,11 +1871,11 @@ fn split_fp_shares(v: Fp, rng: &mut XofRng) -> [Fp; 3] {
     [s0, s1, v - s0 - s1]
 }
 
-fn derive_sub_seed(base: &[u8; 32], domain: &[u8], tag: u64) -> [u8; 32] {
+fn derive_sub_seed(base: &[u8; 32], domain: &[u8], tag: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(domain);
     h.update(base);
-    h.update(tag.to_le_bytes());
+    h.update(tag);
     h.finalize().into()
 }
 
@@ -1931,12 +1933,12 @@ pub fn ingest_sealed_order(
             RandTape::from_seed(derive_sub_seed(
                 &custodians[i].tape_own_seed,
                 b"dsig/dark-fba/ingest/v1",
-                slot as u64,
+                &(slot as u64).to_le_bytes(),
             )),
             RandTape::from_seed(derive_sub_seed(
                 &custodians[i].tape_next_seed,
                 b"dsig/dark-fba/ingest/v1",
-                slot as u64,
+                &(slot as u64).to_le_bytes(),
             )),
         ]
     });
@@ -2021,24 +2023,29 @@ struct Ext5Session {
 }
 
 impl Ext5Session {
-    fn new(custodians: &[Ext5Custodian; 3], batch_address: &[u8; 32], salt: &[u8; 32]) -> Self {
+    fn new(custodians: &[Ext5Custodian; 3], batch_address: &[u8; 32], salt: &[u8; 32], nonce: &[u8; 32]) -> Self {
         let mut session_tag_h = Sha256::new();
-        session_tag_h.update(b"dsig/dark-fba/ext5-session/v1");
+        session_tag_h.update(b"dsig/dark-fba/ext5-session/v2");
+        session_tag_h.update(nonce);
         session_tag_h.update(batch_address);
         session_tag_h.update(salt);
-        let tag_bytes: [u8; 32] = session_tag_h.finalize().into();
-        let tag = u64::from_le_bytes(tag_bytes[0..8].try_into().expect("8 bytes"));
+        for custodian in custodians {
+            for order in &custodian.orders {
+                session_tag_h.update(order.packet_digest);
+            }
+        }
+        let tag: [u8; 32] = session_tag_h.finalize().into();
         let tapes = array::from_fn(|i| {
             [
                 RandTape::from_seed(derive_sub_seed(
                     &custodians[i].tape_own_seed,
                     b"dsig/dark-fba/session/v1",
-                    tag,
+                    &tag,
                 )),
                 RandTape::from_seed(derive_sub_seed(
                     &custodians[i].tape_next_seed,
                     b"dsig/dark-fba/session/v1",
-                    tag,
+                    &tag,
                 )),
             ]
         });
@@ -2944,13 +2951,14 @@ impl Ext5Session {
     }
 }
 
-/// Run the full 3-custodian actively-secure `Ext5` (`304`-bit SPDZ MAC) sealed Dark FBA clearing
+/// Simulate the 3-custodian authenticated `Ext5` (`304`-bit SPDZ MAC) sealed Dark FBA clearing
 /// protocol across `N = 1..=2000` limit orders and emit a byte-exact `DarkFbaClearingCert`.
 ///
 /// Every admission check, histogram aggregation, 64-tick crossing (`p*`, `d*`, `V*`), and
 /// price-priority / slot-priority partial fill allocation runs inside `Fp61` secret-shared MPC
-/// authenticated with `304`-bit `Ext5` SPDZ MACs. Any deviating custodian is aborted and uniquely
-/// identified BEFORE any clearing outcome is released.
+/// authenticated with `Ext5` SPDZ MACs. This entry point holds all three views in one process.
+/// A successful clear publishes the complete book, including unfilled orders. Network message
+/// ordering and agreement are outside the simulation.
 pub fn clear_ext5_fba(
     custodians: &[Ext5Custodian; 3],
     batch_address: [u8; 32],
@@ -2966,7 +2974,9 @@ pub fn clear_ext5_fba(
         return Err(DarkFbaError::InvalidBatchSize);
     }
 
-    let mut s = Ext5Session::new(custodians, &batch_address, &salt);
+    let mut nonce = [0u8; 32];
+    XofRng::from_os().map_err(|_| DarkFbaError::Entropy)?.fill(&mut nonce);
+    let mut s = Ext5Session::new(custodians, &batch_address, &salt, &nonce);
     // Verify global replicated `Ext5` MAC key & authenticated unit consistency across all
     // three custodian pairs before any Beaver triple generation or admission opening.
     let _ = s.open_batch_and_verify(&[], TamperPhase::SpdzMacCheck)?;
@@ -4278,6 +4288,19 @@ mod ext5_clearing_tests {
     }
 
     #[test]
+    fn clearing_retries_and_distinct_admissions_use_separate_tapes() {
+        let mut committee = build_committee(&sample_book(3), 7);
+        let first_coin = |c: &[Ext5Custodian; 3], nonce: u8| {
+            Ext5Session::new(c, &[0; 32], &[0; 32], &[nonce; 32]).joint_ext5_coin()
+        };
+        let original = first_coin(&committee, 1);
+        assert_ne!(original, first_coin(&committee, 2));
+        let order = Order { buy: true, tick: 63, quantity: u16::MAX };
+        ingest_sealed_order(&mut committee, order, &mut XofRng::from_seed([8; 32])).unwrap();
+        assert_ne!(original, first_coin(&committee, 1));
+    }
+
+    #[test]
     fn clears_16_64_and_256_orders_matching_reference_oracle_and_farkas_lock() {
         let batch_addr = [0x42u8; 32];
         let salt = [0xA5u8; 32];
@@ -4576,6 +4599,28 @@ mod ext5_clearing_tests {
         let mut raw = honest.to_bytes().unwrap();
         raw.pop();
         assert_eq!(DarkFbaClearingCert::from_bytes(&raw), Err(DarkFbaError::Encoding));
+    }
+
+    #[test]
+    fn wire_limits_one_sided_books_and_maximum_surplus() {
+        let bid = Order { buy: true, tick: 63, quantity: u16::MAX };
+        let ask = Order { buy: false, tick: 0, quantity: u16::MAX };
+        let pad = Order { buy: false, tick: 0, quantity: 0 };
+        let cert = |orders, fills, price, dual, volume| {
+            DarkFbaClearingCert::from_cleared_book([1; 32], [2; 32], orders, fills, price, dual, volume)
+        };
+        assert_eq!(cert(vec![], vec![], 64, 0, 0), Err(DarkFbaError::InvalidBatchSize));
+        for (order, dual) in [(bid, 63), (ask, 0), (pad, 0)] {
+            assert!(cert(vec![order], vec![0], 64, dual, 0).unwrap().verify_farkas_unsat());
+        }
+        assert!(Order { tick: 64, ..bid }.to_wire_bytes().is_err());
+        assert!(Order::from_wire_bytes([1, 0, 0x80]).is_err());
+        assert!(Order::from_wire_bytes([0, 0, 0x40]).is_err());
+        let n = DREGGFERENCE_FBA_MAX_ORDERS;
+        let orders = [vec![bid; n / 2], vec![ask; n / 2]].concat();
+        let volume = (n / 2) as u32 * u32::from(u16::MAX);
+        let max_book = cert(orders, vec![u16::MAX; n], 0, 0, volume).unwrap();
+        assert_eq!(max_book.surplus, u64::from(volume) * 63);
     }
 
     #[test]

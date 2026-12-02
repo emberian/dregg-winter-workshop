@@ -419,7 +419,7 @@ pub(crate) fn pack_wide(z: &[i64]) -> Option<Vec<u8>> {
 pub(crate) fn unpack_wide(bytes: &[u8], count: usize) -> Option<Vec<i64>> {
     let (&width, body) = bytes.split_first()?;
     let width = width as u32;
-    if !(2..=WIDE_MAX_BITS).contains(&width) || body.len() != (count * width as usize).div_ceil(8) {
+    if !(2..=WIDE_MAX_BITS).contains(&width) || body.len() != count.checked_mul(width as usize)?.div_ceil(8) {
         return None;
     }
     let mask = (1u128 << width) - 1;
