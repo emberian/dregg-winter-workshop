@@ -110,7 +110,7 @@ pub fn rsqrt_eval<R: MoeRing>(rs: &Rsqrt, p: &mut Party, v: &Aw<R>) -> Aw<R> {
         let mut em = Vec::with_capacity(16 * yz.len());
         ev.extend_from_slice(&Zm::enc(&yz.v));
         em.extend_from_slice(&Zm::enc(&yz.m));
-        return Aw { v: R::dec(&ev), m: R::dec(&em) };
+        return Aw { v: super::net::wire_value(R::dec(&ev)), m: super::net::wire_value(R::dec(&em)) };
     }
     let fy = rs.fy;
     const FS: u32 = 20;

@@ -319,11 +319,11 @@ fn absorb_u64_matrix(h: &mut Ts, x: &[u64]) {
 }
 
 /// Key-free Freivalds check of `C_q = A_q * B_q mod p61` with one `B61Ext5` probe derived from
-/// `context_bind`, dims and every entry of `C_q`. Binds `C` only modulo `p61`. Entries must be residues.
+/// `context_bind`, dims and all three matrices. Binds `C` only modulo `p61`. Entries must be residues.
 pub fn freivalds_mod_p61_ext5(
     a_q: &[u64], b_q: &[u64], c_q: &[u64], m: usize, k: usize, n: usize, context_bind: &Digest,
 ) -> bool {
-    if a_q.len() != m * k || b_q.len() != k * n || c_q.len() != m * n {
+    if m.checked_mul(k) != Some(a_q.len()) || k.checked_mul(n) != Some(b_q.len()) || m.checked_mul(n) != Some(c_q.len()) {
         return false;
     }
     if a_q.iter().chain(b_q).chain(c_q).any(|&x| x >= P61) {
@@ -331,17 +331,18 @@ pub fn freivalds_mod_p61_ext5(
     }
     let mut h = Ts::new(ds::FREIVALDS);
     h.absorb(context_bind).absorb_u32(m as u32).absorb_u32(k as u32).absorb_u32(n as u32);
+    h.absorb(&residue_operand_digest(a_q, m, k)).absorb(&residue_operand_digest(b_q, k, n));
     absorb_u64_matrix(&mut h, c_q);
     let v = sample_ext5_vec(&mut h.reader(), n);
     freivalds_leg_p61(a_q, b_q, c_q, m, k, n, &v, identity_res, identity_res, identity_res)
 }
 
 /// Key-free Freivalds check of `C_q = A_q * B_q mod M61` with three independent `GF(M61)` probes derived
-/// from `context_bind`, dims and every entry of `C_q`. Binds `C` only modulo `M61`. Entries must be residues.
+/// from `context_bind`, dims and all three matrices. Binds `C` only modulo `M61`. Entries must be residues.
 pub fn freivalds_mod_m61_x3(
     a_q: &[u64], b_q: &[u64], c_q: &[u64], m: usize, k: usize, n: usize, context_bind: &Digest,
 ) -> bool {
-    if a_q.len() != m * k || b_q.len() != k * n || c_q.len() != m * n {
+    if m.checked_mul(k) != Some(a_q.len()) || k.checked_mul(n) != Some(b_q.len()) || m.checked_mul(n) != Some(c_q.len()) {
         return false;
     }
     if a_q.iter().chain(b_q).chain(c_q).any(|&x| x >= M61) {
@@ -349,6 +350,7 @@ pub fn freivalds_mod_m61_x3(
     }
     let mut h = Ts::new(ds::FREIVALDS);
     h.absorb(b"m61x3").absorb(context_bind).absorb_u32(m as u32).absorb_u32(k as u32).absorb_u32(n as u32);
+    h.absorb(&operand_digest(b'M', a_q, m, k, 8, |v| v)).absorb(&operand_digest(b'M', b_q, k, n, 8, |v| v));
     absorb_u64_matrix(&mut h, c_q);
     let v = sample_m61x3_vec(&mut h.reader(), n);
     freivalds_leg_m61(a_q, b_q, c_q, m, k, n, &v, identity_res, identity_res, identity_res)
@@ -641,6 +643,12 @@ pub fn exact_int_gemm(a: &[i64], w: &[i8], m: usize, k: usize, n: usize) -> Vec<
 mod tests {
     use super::*;
     use hfhss_benches::SplitMix64;
+
+    #[test]
+    fn m61_transcript_accepts_its_full_residue_range() {
+        assert!(freivalds_mod_m61_x3(&[M61 - 1], &[M61 - 1], &[1], 1, 1, 1, &[0; 32]));
+        assert!(!freivalds_mod_m61_x3(&[M61 - 1], &[M61 - 2], &[1], 1, 1, 1, &[0; 32]));
+    }
 
     /// Residue materialization and `scale_base` fold that the lazy kernels replaced (reference only).
     fn old_res(vals: &[i64], p: u64) -> Vec<u64> {

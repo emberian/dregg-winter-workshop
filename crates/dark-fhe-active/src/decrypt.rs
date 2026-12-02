@@ -33,20 +33,23 @@ use dark_pouw::subring_ct_pt::JointRoundParams;
 use dark_pouw::xof::{ds, Digest, Ts};
 
 /// Rows of Matrix-LWE samples published under one key.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SampleBudget {
-    used: u64,
+    ledger: std::sync::Arc<dark_pouw::xof::RowLedger>,
 }
 
 impl SampleBudget {
+    pub fn new(derivation: &[Digest]) -> Self {
+        Self { ledger: dark_pouw::xof::key_row_budget("coheld-bonsai", derivation, false) }
+    }
+
     pub fn charge(&mut self, rows: usize) -> Result<(), Reject> {
-        let n = self.used.checked_add(rows as u64).filter(|&n| n <= SAMPLE_CAP5).ok_or(Reject::SampleBudget)?;
-        self.used = n;
+        self.ledger.charge(rows as u64, SAMPLE_CAP5).map_err(|_| Reject::SampleBudget)?;
         Ok(())
     }
 
     pub fn used(&self) -> u64 {
-        self.used
+        self.ledger.used()
     }
 }
 

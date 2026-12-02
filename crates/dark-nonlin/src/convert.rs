@@ -46,6 +46,28 @@ pub struct Z2kPair {
     pub bits: u32,
 }
 
+/// Input wires authenticated when the preceding conversion produced their ring shares.
+pub struct AuthenticatedRingInput {
+    words: [u32; 3],
+    tags: [crate::field61::AuthShare3; 3],
+}
+
+pub trait SplineInput: Sync {
+    fn words(&self) -> [u32; 3];
+    fn tags(&self) -> Option<&[crate::field61::AuthShare3; 3]>;
+}
+
+impl SplineInput for AuthenticatedRingInput {
+    fn words(&self) -> [u32; 3] { self.words }
+    fn tags(&self) -> Option<&[crate::field61::AuthShare3; 3]> { Some(&self.tags) }
+}
+
+// Direct model inputs enter the protocol for the first time at the spline.
+impl SplineInput for [u32; 3] {
+    fn words(&self) -> [u32; 3] { *self }
+    fn tags(&self) -> Option<&[crate::field61::AuthShare3; 3]> { None }
+}
+
 impl Z2kPair {
     #[inline]
     fn mask(bits: u32) -> u128 {
@@ -74,6 +96,19 @@ impl Z2kPair {
     pub fn trunc(self, t: u32) -> Self {
         assert!(t < self.bits);
         Self { sa: self.sa >> t, sb: self.sb >> t, bits: self.bits - t, ..self }
+    }
+
+    /// Seal every owner's converted word under the MAC key of the receiving layer.
+    pub fn to_authenticated_ring(
+        self, bits: u32, mask: u64, ctx: &crate::spdz::SpdzLayerContext,
+        draws: &crate::prg::DrawRange, index: u64,
+    ) -> AuthenticatedRingInput {
+        let words = self.to_ring_3pc(bits, mask);
+        let tags = std::array::from_fn(|p| {
+            let (pad, rho) = ctx.dealer_auth_random_at(draws, b"dark-nonlin/converted-ring-input", index, p as u32);
+            pad.add_public(crate::field61::fp61_sub(words[p] as u64, rho), ctx.alpha_shares())
+        });
+        AuthenticatedRingInput { words, tags }
     }
 
     /// Uniform 3-of-3 shares of `v mod 2^ring_bits` (`ring_bits <= 32`), re-randomized with a dealer zero-sharing.
@@ -185,4 +220,22 @@ pub fn rescale_fp61_to_i128_3pc(xs: &[[u64; 3]], val_bits: u32, shift: u32, prg:
     let half = if shift > 0 { 1u128 << (shift - 1) } else { 0 };
     let z: Vec<Z2kPair> = fp61_to_z128_3pc(xs, val_bits, prg).into_iter().map(|p| p.add_public(half).trunc(shift)).collect();
     z2k_to_int_3pc(&z, val_bits - shift + 1, prg)
+}
+
+#[cfg(test)]
+mod ring_binding_tests {
+    use super::*;
+    use crate::spline3pc::{eval_spline_layer_3pc, FaultInjection, SpdzLayerContext, SplineError};
+    use crate::tables::SplineTable4096;
+
+    #[test]
+    fn spline_rejects_a_changed_conversion_output() {
+        let mut ctx = SpdzLayerContext::new([4; 16]);
+        let draw = ctx.prg().reserve(1);
+        let z = Z2kPair { d: 0, a: 1, b: 2, sa: 17, sb: 3, bits: 32 };
+        let mut input = z.to_authenticated_ring(32, 9, &ctx, &draw, 0);
+        input.words[0] ^= 1;
+        eval_spline_layer_3pc(&SplineTable4096::silu(), &[input], &mut ctx, &FaultInjection::default()).unwrap();
+        assert!(matches!(ctx.verify_layer_batch(b"converted-input"), Err(SplineError::SpdzMacCheckFailed { .. })));
+    }
 }

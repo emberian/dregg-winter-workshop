@@ -292,7 +292,7 @@ impl Party {
         } else {
             self.net.exchange(vec![((me + 2) % 3, enc_u64(&reshare_to))], &[(me + 1) % 3], Traffic::Offline).pop().unwrap()
         };
-        let got = dec_u64(&got);
+        let got = wire_value(dec_u64(&got));
         let mut off = 0;
         for (k, p) in prods.iter().enumerate() {
             let xr = &xs[k];
@@ -336,7 +336,7 @@ impl Party {
             return None;
         }
         if me == a {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+            let v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()));
             let mut o = 0;
             let mut take = |dst: &mut Vec<u64>| {
                 let n = dst.len();
@@ -409,7 +409,7 @@ impl Party {
             rho_sh.extend((0..p.nx).map(|i| fp61_sub(fp61_mul(t, xk.x[i]), xs.x[i])));
             checks.push((s, k, t, tau));
         }
-        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&rho_sh))], &[other], Traffic::Offline).pop().unwrap());
+        let th = wire_value(dec_u64(&self.net.exchange(vec![(other, enc_u64(&rho_sh))], &[other], Traffic::Offline).pop().unwrap()));
         assert_eq!(th.len(), rho_sh.len(), "PCG sacrifice opening length");
         let mut off = 0;
         for (s, k, t, tau) in checks {
@@ -525,7 +525,7 @@ impl Party {
         if !reshare_to.is_empty() && self.fire("pcg_reshare") {
             reshare_to[0] = R::add(reshare_to[0], R::from_i128(TAMPER_DELTA as i128));
         }
-        let got = R::dec(&self.net.exchange(vec![((me + 2) % 3, R::enc(&reshare_to))], &[(me + 1) % 3], Traffic::Offline).pop().unwrap());
+        let got = wire_value(R::dec(&self.net.exchange(vec![((me + 2) % 3, R::enc(&reshare_to))], &[(me + 1) % 3], Traffic::Offline).pop().unwrap()));
         let mut off = 0;
         let (pm, nx_) = ((me + 2) % 3, (me + 1) % 3);
         let (k_pm, k_nx) = (R::key_mac(self, pm), R::key_mac(self, nx_));
@@ -556,24 +556,36 @@ impl Party {
                 msg.extend(R::enc(&p.z));
                 msg.extend(R::mac_enc(&p.mz));
             }
-            self.net.exchange(vec![(a, msg)], &[], Traffic::Offline);
+            for frame in msg.chunks(super::MAX_FRAME) {
+                self.net.send_to(a, frame.to_vec(), Traffic::Offline);
+            }
             if self.checks.pcg_verify && self.checks.pcg_order {
                 self.net.send_to(b, vec![1], Traffic::Offline);
             }
             return None;
         }
         if me == a {
-            let raw = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+            // The public product shapes fix the total size before reading any frame.
+            let words = y.len() + out.iter().map(|p| p.x.len() + p.z.len()).sum::<usize>();
+            let bytes = words * (R::BYTES + R::MAC_BYTES);
+            let mut raw = Vec::with_capacity(bytes);
+            while raw.len() < bytes {
+                let frame = self.net.recv_from(d, Traffic::Offline);
+                if frame.len() != (bytes - raw.len()).min(super::MAX_FRAME) {
+                    wire_value::<()>(Err(super::WireError::InvalidLength));
+                }
+                raw.extend_from_slice(&frame);
+            }
             let mut bo = 0usize;
             let take_v = |bo: &mut usize, dst: &mut Vec<R::E>| {
                 let nb = dst.len() * R::BYTES;
-                let dec = R::dec(&raw[*bo..*bo + nb]);
+                let dec = wire_value(R::dec(&raw[*bo..*bo + nb]));
                 *bo += nb;
                 add_into_r(dst, &dec);
             };
             let take_m = |bo: &mut usize, dst: &mut Vec<R::Mac>| {
                 let nb = dst.len() * R::MAC_BYTES;
-                let dec = R::mac_dec(&raw[*bo..*bo + nb]);
+                let dec = wire_value(R::mac_dec(&raw[*bo..*bo + nb]));
                 *bo += nb;
                 add_into_mac(dst, &dec);
             };
@@ -621,7 +633,7 @@ impl Party {
             rho_sh.extend((0..p.nx).map(|i| R::sub(R::mul(t, xk.x[i]), xs.x[i])));
             checks.push((s, k, t));
         }
-        let th = R::dec(&self.net.exchange(vec![(other, R::enc(&rho_sh))], &[other], Traffic::Offline).pop().unwrap());
+        let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&rho_sh))], &[other], Traffic::Offline).pop().unwrap()));
         assert_eq!(th.len(), rho_sh.len(), "PCG sacrifice opening length");
         let mut off = 0;
         for (s, k, t) in checks {
@@ -635,8 +647,8 @@ impl Party {
             // for scalar MACs (`MAC_BYTES == BYTES`), `my` is a single `R::E` slice; for `ZmExt2` (`MAC_BYTES == 32`),
             // apply `f` once to `m0` and once to `m1`.
             let f_my: Vec<R::Mac> = if R::MAC_BYTES == R::BYTES {
-                let my_e = R::dec(&R::mac_enc(my));
-                R::mac_dec(&R::enc(&(p.f)(&rho, &my_e)))
+                let my_e = wire_value(R::dec(&R::mac_enc(my)));
+                wire_value(R::mac_dec(&R::enc(&(p.f)(&rho, &my_e))))
             } else {
                 // Ext2 MAC: `my` encodes `[m0 (16B), m1 (16B)]` per entry.
                 let raw = R::mac_enc(my);
@@ -646,14 +658,14 @@ impl Party {
                     m0_b.extend_from_slice(&ch[..R::BYTES]);
                     m1_b.extend_from_slice(&ch[R::BYTES..]);
                 }
-                let f0 = R::enc(&(p.f)(&rho, &R::dec(&m0_b)));
-                let f1 = R::enc(&(p.f)(&rho, &R::dec(&m1_b)));
+                let f0 = R::enc(&(p.f)(&rho, &wire_value(R::dec(&m0_b))));
+                let f1 = R::enc(&(p.f)(&rho, &wire_value(R::dec(&m1_b))));
                 let mut combined = Vec::with_capacity(p.nz * R::MAC_BYTES);
                 for (c0, c1) in f0.chunks_exact(R::BYTES).zip(f1.chunks_exact(R::BYTES)) {
                     combined.extend_from_slice(c0);
                     combined.extend_from_slice(c1);
                 }
-                R::mac_dec(&combined)
+                wire_value(R::mac_dec(&combined))
             };
             let mut residuals = Vec::with_capacity(p.nz);
             for e in 0..p.nz {

@@ -196,5 +196,22 @@
    }
   }
  },
- "cost_note": "bytes summed over the three custodians per stage [online, offline, rounds]; rounds per stage the max over custodians, summed over stages. prefill48: 1417.2 MB = 29.5 MB per token, 264 rounds; decode1 at position 48: 37.1 MB, 264 rounds"
+ "cost_note": "bytes summed over the three custodians per stage [online, offline, rounds]; rounds per stage the max over custodians, summed over stages. prefill48: 1417.2 MB = 29.5 MB per token, 264 rounds; decode1 at position 48: 37.1 MB, 264 rounds",
+ "extension_spline_checks": {
+  "date": "2026-12-02",
+  "test": "attn_rns_cost_layer3_prefill48_decode1",
+  "configuration": "Three custodians, extension-field spline checks, at most 4096 gates per batch. Same layer and checkpoint prompt as above.",
+  "prefill48": {
+   "online_bytes": 3888735840,
+   "offline_bytes": 2563079880,
+   "rounds": 1757,
+   "attention_cosine": 0.9999999970876154
+  },
+  "decode1": {
+   "online_bytes": 95273248,
+   "offline_bytes": 64480104,
+   "rounds": 400,
+   "attention_cosine": 0.9999999975599317
+  }
+ }
 }

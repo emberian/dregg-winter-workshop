@@ -12,15 +12,17 @@ dark-nonlin = { path = "../dark-nonlin" }
 dark-pcg-custody = { path = "../dark-pcg-custody" }
 matrixmultiply = { version = "0.3", features = ["threading"] }
 sha2 = "0.10"
+aes-gcm-siv = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand_core = { version = "0.6", features = ["getrandom"] }
 
 [features]
 default = []
+fault-injection = []
 # Measurement-only stubs for the dealer-free study's Amdahl gate (bonsai27b_full_layer0_3proc, env
 # BONSAI3P_STUBS). Insecure; never enabled by default.
 measure_stubs = []
-
-[dev-dependencies]
-serde_json = "1"
 
 [[bin]]
 name = "stacked_cheater_binding"
@@ -93,13 +95,3 @@ path = "src/bin/dark_pouw_chain_bench.rs"
 [[bin]]
 name = "dark_bonsai_private_finetune"
 path = "src/bin/dark_bonsai_private_finetune.rs"
-
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-
-[profile.test]
-opt-level = 3
-
-[workspace]

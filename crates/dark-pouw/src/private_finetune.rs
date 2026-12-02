@@ -29,7 +29,7 @@
 use crate::barrett::Barrett;
 use crate::bonsai_ternary_pouw::IntWeight;
 use crate::c127_ctct_lora::{
-    inv_mod_any, C127CtCt, C127Ring, Chain, KeyShape, KsKey, KsLayout, LoraShape, OutCt, RelinMode,
+    inv_mod_any, C127CtCt, C127Ring, Chain, KeyShape, KsKey, KsLayout, LoraShape, TensorCt, TensorCtRank, RelinMode,
     RVecCt, SecretKey, Shape, TMod, DEG_W, N_SECURE, TRACE_STEPS, T_PRIMES,
 };
 use crate::c127_gpu::{from_mont32, mont32_params, to_mont32, GpuFhe};
@@ -52,7 +52,6 @@ use crate::vulkan_miner::{prepare_plane, Ptq1Weight, VulkanMiner};
 use crate::xof::{ds, BatchCounter, Digest, SeedSource, Ts};
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub, P61};
 use hfhss_benches::reduce_p61_u128;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -269,7 +268,7 @@ pub struct FlexBaseKey {
     params: BaseSecurityParams,
     shares: [Vec<i8>; 3], // d_lwe x k each
     batches: BatchCounter,
-    rows_used: Arc<AtomicU64>,
+    rows_used: std::sync::Arc<crate::xof::RowLedger>,
 }
 
 #[derive(Clone)]
@@ -456,7 +455,7 @@ impl FlexBaseKey {
             });
             s
         });
-        Self { identity: Arc::new(()), k, params, shares, batches: BatchCounter::default(), rows_used: Arc::new(AtomicU64::new(0)) }
+        Self { identity: Arc::new(()), k, params, shares, batches: BatchCounter::default(), rows_used: crate::xof::key_row_budget("flex-mlwe", &own, seeds.is_fixed_for_benchmark()) }
     }
 
     pub fn precompute_hints(&self, w: &IntWeight) -> [FlexBaseHint; 3] {
@@ -493,16 +492,7 @@ impl FlexBaseKey {
         }
         let req = t_tok as u64;
         let cap = self.params.sample_cap;
-        let mut used = self.rows_used.load(Ordering::SeqCst);
-        loop {
-            let Some(next) = used.checked_add(req).filter(|&n| n <= cap) else {
-                return Err(BaseEncryptError::SampleCap(SampleCapExceeded { requested_rows: req, rows_used: used, cap }));
-            };
-            match self.rows_used.compare_exchange_weak(used, next, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => break,
-                Err(cur) => used = cur,
-            }
-        }
+        self.rows_used.charge(req, cap).map_err(|rows_used| BaseEncryptError::SampleCap(SampleCapExceeded { requested_rows: req, rows_used, cap: cap }))?;
 
         let q = self.params.q;
         let bq = Barrett::new(q);
@@ -847,7 +837,7 @@ pub fn decrypt_base_settled_3pc(
         let start = blk * 64;
         let end = (start + 64).min(len);
         (start..end)
-            .map(|idx| jr.round_entry(idx, [u_shares[0][idx], u_shares[1][idx], u_shares[2][idx]], &mut stq, &mut stp))
+            .map(|idx| jr.round_authenticated(idx, [u_shares[0][idx], u_shares[1][idx], u_shares[2][idx]], &mut stq, &mut stp))
             .collect::<Vec<[u64; 3]>>()
     });
     let shares: Vec<[u64; 3]> = blocks.into_iter().flatten().collect();
@@ -1169,6 +1159,72 @@ fn cbd1_vec(seed: &Digest, label: &[u8], tag: &[u64], len: usize) -> Vec<i64> {
         })
         .collect()
 }
+
+/// Private-coin Freivalds over every ciphertext component, prime and slot. For a fixed
+/// erroneous matrix a trial misses with probability at most 1/p. Rank-compressed b-columns
+/// are in the coefficient basis and use the same inverse transform as the tensor producer.
+fn verify_tensor(
+    ring: &C127Ring, left: &RVecCt, right: &RVecCt, components: [&[Vec<u64>]; 4], rank: Option<usize>,
+) -> Result<(), String> {
+    let (n, k, rl) = (ring.n, left.k, ring.rlen());
+    let seed = crate::xof::from_os_rng();
+    for (ci, planes) in components.iter().enumerate() {
+        let lhs = if ci % 2 == 0 { &left.b } else { &left.a };
+        let rhs = if ci < 2 { &right.b } else { &right.a };
+        let compressed = rank.filter(|_| ci < 2);
+        let cols = compressed.unwrap_or(n);
+        if planes.len() != ring.l || left.k != right.k { return Err("tensor shape".into()); }
+        for (j, matrix) in planes.iter().enumerate() {
+            let pr = &ring.pr[j];
+            let p = pr.p;
+            if matrix.len() != DEG_W * n * cols || matrix.iter().any(|&v| v >= p) {
+                return Err("noncanonical tensor component".into());
+            }
+            let mut rhs_coefficients;
+            let rhs_plane = if compressed.is_some() {
+                rhs_coefficients = rhs[j].clone();
+                pr.ntt_rows(&mut rhs_coefficients, true);
+                &rhs_coefficients
+            } else { &rhs[j] };
+            let valid = par_map(DEG_W, |slot| {
+                let mut transcript = Ts::new(ds::NOISE);
+                transcript.absorb(b"lora/tensor-check/v1").absorb(&seed)
+                    .absorb_u64(ci as u64).absorb_u64(j as u64).absorb_u64(slot as u64);
+                let mut stream = transcript.reader();
+                let ctx = pr.ctx();
+                let dot = |a: &[u64], b: &[u64]| a.iter().zip(b).fold(0, |acc, (&x,&y)| add_p(acc, ctx.mul(x,y), p));
+                let rounds = 128u32.div_ceil(p.ilog2());
+                (0..rounds).all(|_| {
+                    let v: Vec<_> = (0..cols).map(|_| ctx.to_mont(stream.next_below(p))).collect();
+                    let intermediate: Vec<_> = (0..k).map(|i| {
+                        let at = i*rl + slot*n;
+                        dot(&rhs_plane[at..at+cols], &v)
+                    }).collect();
+                    (0..n).all(|row| {
+                        let at = slot*n + row;
+                        let expect = (0..k).fold(0, |acc,i| add_p(acc, ctx.mul(lhs[j][i*rl+at], intermediate[i]), p));
+                        let got = if compressed.is_some() {
+                            (0..cols).fold(0, |acc,z| add_p(acc, ctx.mul(matrix[z*rl+at], v[z]), p))
+                        } else { dot(&matrix[at*n..(at+1)*n], &v) };
+                        got == expect
+                    })
+                })
+            });
+            if valid.contains(&false) { return Err("encrypted adapter tensor failed verification".into()); }
+        }
+    }
+    Ok(())
+}
+
+fn download_tensor<const C: usize>(gpu: &mut GpuFhe<'_>, device: [Vec<crate::c127_gpu::DVec>; C])
+    -> Result<[Vec<Vec<u64>>; C], String> {
+    let mut planes = std::array::from_fn(|_| Vec::new());
+    for (dst, buffers) in planes.iter_mut().zip(device) {
+        for buf in buffers { dst.push(gpu.download(&buf)?); gpu.free(buf); }
+    }
+    Ok(planes)
+}
+
 
 #[inline]
 fn add_p(a: u64, b: u64, p: u64) -> u64 {
@@ -1661,9 +1717,7 @@ pub fn run_fhe30_lora(
             proj_a_ms += t0.elapsed().as_secs_f64() * 1e3;
 
             let t0 = Instant::now();
-            if gpu_opt.is_some() && tc1 != inst.tensor_30bit(&ct_x, &ct_a, None)? {
-                return Err("first encrypted adapter product failed verification".into());
-            }
+            if gpu_opt.is_some() { verify_tensor(&inst.ring, &ct_x, &ct_a, tc1.each_ref().map(Vec::as_slice), None)?; }
             let rel1 = inst.relinearize_r2(tc1);
             let left = inst.extract_rank(rel1, r);
             let traced = inst.trace_w_rvec(&left);
@@ -1677,9 +1731,7 @@ pub fn run_fhe30_lora(
                     let pr = &inst.ring.pr[0];
                     tc2[0][0][0] = add_p(tc2[0][0][0], pr.ctx().to_mont(1), pr.p);
                 }
-                if tc2 != inst.tensor_30bit(&traced, ct_b, None)? {
-                    return Err("second encrypted adapter product failed verification".into());
-                }
+                if gpu_opt.is_some() || tamper_ct { verify_tensor(&inst.ring, &traced, ct_b, tc2.each_ref().map(Vec::as_slice), None)?; }
                 let out_r2 = inst.relinearize_r2(tc2);
                 proj_b_ms += t0.elapsed().as_secs_f64() * 1e3;
 
@@ -1803,43 +1855,29 @@ pub fn run_fhe54_lora_gpu(
                 if let Ok(mut g) = GpuFhe::new(&ring) {
                     gpu_used = true;
                     evaluated_on_gpu = true;
-                    let d_keys = g.upload_keys(&fhe, false)?;
                     let d_x = g.upload_rvec(&ct_x)?;
                     let d_a = g.upload_rvec(&ct_a)?;
-
                     let t0 = Instant::now();
                     let (c01, c23) = g.batched(|g| g.tensor_rank(&d_x, &d_a, r))?;
+                    let c01 = download_tensor(&mut g, c01)?;
+                    let c23 = download_tensor(&mut g, c23)?;
+                    verify_tensor(&ring, &ct_x, &ct_a, [&c01[0], &c01[1], &c23[0], &c23[1]], Some(r))?;
                     proj_a_ms += t0.elapsed().as_secs_f64() * 1e3;
-
                     let t0 = Instant::now();
-                    let traced = g.batched(|g| {
-                        let left = g.relinearize_extract_rank(c01, c23, r, &d_keys, t_plain)?;
-                        let tr = g.trace_w_rvec(&left, &d_keys, t_plain)?;
-                        g.free_rvec(left);
-                        Ok(tr)
-                    })?;
+                    let left = fhe.relinearize_extract_rank(TensorCtRank { r, c01, c23 });
+                    let traced = fhe.trace_w_rvec(&left);
+                    let d_trace = g.upload_rvec(&traced)?;
                     relin_trace_ms += t0.elapsed().as_secs_f64() * 1e3;
-
-                    let left_cpu = fhe.relinearize_extract_rank(fhe.tensor_rank(&ct_x, &ct_a, r));
-                    let checked_trace = fhe.trace_w_rvec(&left_cpu);
                     for (c0, sh_s, ct_b) in &ct_b_slices {
                         let d_b = g.upload_rvec(ct_b)?;
                         let t0 = Instant::now();
-                        let [d0, d1] = g.batched(|g| {
-                            let tc = g.tensor(&traced, &d_b)?;
-                            g.relin_switch_out(tc, &d_keys, t_plain)
-                        })?;
-                        proj_b_ms += t0.elapsed().as_secs_f64() * 1e3;
-                        let out = OutCt { d: [g.download(&d0)?, g.download(&d1)?] };
-                        g.free(d0);
-                        g.free(d1);
+                        let tc = g.batched(|g| g.tensor(&d_trace, &d_b))?;
+                        let c = download_tensor(&mut g, tc)?;
+                        verify_tensor(&ring, &traced, ct_b, c.each_ref().map(Vec::as_slice), None)?;
+                        let out = fhe.relin_switch_out(TensorCt { c });
                         g.free_rvec(d_b);
-
+                        proj_b_ms += t0.elapsed().as_secs_f64() * 1e3;
                         let t0 = Instant::now();
-                        let expected = fhe.relin_switch_out(fhe.tensor(&checked_trace, ct_b));
-                        if out != expected {
-                            return Err("encrypted adapter output failed verification".into());
-                        }
                         let (slots, nb) = fhe.decrypt_out(&out);
                         max_noise = max_noise.max(nb);
                         let res = fhe.decode_out(&slots, sh_s);
@@ -1849,10 +1887,9 @@ pub fn run_fhe54_lora_gpu(
                         }
                         dec_ms += t0.elapsed().as_secs_f64() * 1e3;
                     }
-                    g.free_rvec(traced);
+                    g.free_rvec(d_trace);
                     g.free_rvec(d_x);
                     g.free_rvec(d_a);
-                    g.free_keys(d_keys);
                 }
             }
             if !evaluated_on_gpu {
@@ -1988,6 +2025,28 @@ pub fn combine_base_shares_and_fhe_lora(base_sh: &[[u64; 3]], fhe_lora: &[i64], 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tensor_projections_match_full_and_rank_layouts() {
+        let ring = C127Ring::new(8);
+        let fhe = C127CtCt::keygen(&ring, T_PRIMES[0], RelinMode::HybridR2, &SeedSource::FixedForBenchmark(b"tensor-check"));
+        let operand = |tag: u64| {
+            let planes = |base: u64| (0..ring.l).map(|j| {
+                (0..3 * ring.rlen()).map(|i| ring.pr[j].ctx().to_mont(base + i as u64)).collect()
+            }).collect();
+            RVecCt { k: 3, b: planes(tag), a: planes(tag + 11), seed_a: None }
+        };
+        let (a, b) = (operand(3), operand(17));
+        let mut full = fhe.tensor(&a, &b).c;
+        verify_tensor(&ring, &a, &b, full.each_ref().map(Vec::as_slice), None).unwrap();
+        *full[3][ring.l - 1].last_mut().unwrap() ^= 1;
+        assert!(verify_tensor(&ring, &a, &b, full.each_ref().map(Vec::as_slice), None).is_err());
+        let mut compressed = fhe.tensor_rank(&a, &b, 3);
+        let check = |c: &TensorCtRank| verify_tensor(&ring, &a, &b, [&c.c01[0], &c.c01[1], &c.c23[0], &c.c23[1]], Some(3));
+        check(&compressed).unwrap();
+        *compressed.c01[1][0].last_mut().unwrap() ^= 1;
+        assert!(check(&compressed).is_err());
+    }
 
     fn synthetic_weight(k: usize, n: usize, lq: u32, seed: u64) -> IntWeight {
         let mut s = seed;

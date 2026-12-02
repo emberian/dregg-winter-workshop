@@ -82,7 +82,7 @@ pub fn replicate(p: &mut Party, seeds: &mut RepSeeds, x: &Au, class: &str, delta
     if p.fire(class) {
         send[0] = fp61_add(send[0], delta);
     }
-    let next = dec_u64(&p.net.exchange(vec![(pv, enc_u64(&send))], &[nx], Traffic::Online).pop().unwrap());
+    let next = wire_value(dec_u64(&p.net.exchange(vec![(pv, enc_u64(&send))], &[nx], Traffic::Online).pop().unwrap()));
     assert_eq!(next.len(), x.len(), "replicate: forwarded share has the wrong length");
     let sum = vadd(&own, &next);
     Rep { own, next, sum }

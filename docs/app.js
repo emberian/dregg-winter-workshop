@@ -113,7 +113,7 @@
       what: (i) => `Stacked-H zero-weight shortcut: cheater commits its own B=0 job at 16×5120×34816, mines a real winning ticket at η=${i.eta} that passes unbound verification, then fails PTQ1_0 registered binding.`,
       build: () => V.tampers.stackedH(vec),
       crate: () => ({
-        expectOk: js.rust.t1_registered,
+        expectOk: js.rust.t1_registered, step: "weight-opening", reason: "strip-mismatch",
         notes: [[`unbound verifier accepts cheater: ${js.rust.t1_unbound}`, js.rust.t1_unbound]],
       }),
     },
@@ -121,7 +121,7 @@
       what: (i) => `Fake registered low-rank shift J₁₂₈ − I₁₂₈ (−I + 1·1ᵀ, valid ternary {0,1} PTQ1_0 block): passes unbound mining, PTQ1_0 Merkle, and full rank (${i.full}/128 ≥ 127), then caught by off-diagonal 32×32 rank (${i.min_off32}/32 < 24).`,
       build: () => V.tampers.lowRankShift(vec),
       crate: (i) => ({
-        expectOk: js.rust.t2_registered,
+        expectOk: js.rust.t2_registered, step: "block-rank", reason: "off-diagonal",
         notes: [[`crate ranks (${i.full}/128, off32=${i.min_off32}/32)`, i.full === 128 && i.min_off32 === 1]],
       }),
     },
@@ -129,7 +129,7 @@
       what: (i) => `Fake registered Walsh-Hadamard H₁₂₈ (valid ±1 PTQ1_0 block): passes unbound mining, PTQ1_0 Merkle, full rank (${i.full}/128), AND off-diagonal 32×32 (${i.min_off32}/32), then caught by 16×16 Kronecker unfolding rank (${i.kron16}/16 < 12).`,
       build: () => V.tampers.kroneckerH128(vec),
       crate: (i) => ({
-        expectOk: js.rust.t3_registered,
+        expectOk: js.rust.t3_registered, step: "block-rank", reason: "kronecker",
         notes: [[`crate ranks (${i.full}/128, off32=${i.min_off32}/32, kron=${i.kron16}/16)`, i.full === 128 && i.min_off32 === 32 && i.kron16 === 1]],
       }),
     },
@@ -137,7 +137,7 @@
       what: (i) => `Negate 1 nonzero ternary trit inside the opened PTQ1_0 block at (row=${i.row}, col=${i.col}): trit ${i.before} → ${i.after} (scale q=${i.scale}), re-encoded into the 28 B PTQ1_0 block.`,
       build: () => V.tampers.flipPtq1Trit(vec),
       crate: (i) => ({
-        expectOk: js.rust.t4_ptq1,
+        expectOk: js.rust.t4_ptq1, step: "weight-opening", reason: "registered-root",
         notes: [
           [`flip site (${i.row},${i.col}) = crate (${js.rust.t4_flip[0]},${js.rust.t4_flip[1]})`, i.row === js.rust.t4_flip[0] && i.col === js.rust.t4_flip[1]],
           [`crate v2 settle on flipped W: reject`, !js.rust.t4_settle],
@@ -147,7 +147,7 @@
     "b-t5": {
       what: (i) => `Forge settlement output Y5[0, 0]: ${int(i.before)} → ${int(i.after)} (+1 with quotient lift Z unchanged). Full tile proof, PTQ1_0 opening, and range bounds all pass; dual-prime p61⁵ × M61³ Freivalds rejects.`,
       build: () => V.tampers.forgeY(vec),
-      crate: () => ({ expectOk: js.rust.t5_settle, notes: [] }),
+      crate: () => ({ expectOk: js.rust.t5_settle, step: "freivalds", reason: "product-mismatch", notes: [] }),
     },
   };
 
@@ -165,7 +165,10 @@
     $("what").textContent = a.what(info);
     $("steps").innerHTML = res.steps.map((s) => `<li class="${s.ok ? "ok" : "no"}"><span class="ic">${s.ok ? "✓" : "✗"}</span><span class="nm">${esc(s.name)}</span><span class="ms">${fmt(s.ms)} ms</span><span class="dt">${esc(s.detail || "")}</span></li>`).join("") +
       (res.ok ? "" : `<li class="skip"><span class="ic">·</span><span class="nm">remaining checks halted: fail-closed on first rejection</span><span class="ms"></span></li>`);
-    const agree = res.ok === cross.expectOk;
+    const failure = res.steps.find(s => !s.ok);
+    const agree = res.ok === cross.expectOk && (res.ok ? !cross.step :
+      failure?.id === cross.step && failure?.reason === cross.reason && !!cross.reason) &&
+      cross.notes.every(([, ok]) => ok);
     const notes = cross.notes.map(([t, ok]) => `<span class="${ok ? "match" : "mismatch"}">${ok ? "✓" : "✗"} ${esc(t)}</span>`).join("");
     const openBytes = pub.ptq1_opening ? pub.ptq1_opening.bytes : 0;
     const settleRan = res.steps.some((s) => s.name.includes("Settlement") || s.name.includes("Freivalds"));

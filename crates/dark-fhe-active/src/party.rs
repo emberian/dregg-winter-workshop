@@ -102,7 +102,7 @@ impl Custodian {
             s,
             peers,
             retired: std::cell::Cell::new(false),
-            budget: SampleBudget::default(),
+            budget: SampleBudget::new(&[seeds[next(me)], seeds[prev(me)], key_id]),
             loaded: None,
             batch: None,
             x_own: Vec::new(),

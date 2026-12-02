@@ -596,7 +596,7 @@ fn main() -> Result<(), String> {
             let idx = blk * 64 + off;
             let y = if y5_full[idx] < 0 { (y5_full[idx] + Q5 as i64) as u64 } else { y5_full[idx] as u64 };
             let u_arr = [plan.jr.offset_share0(add_q5(y, neg_au_full[0][idx])), neg_au_full[1][idx], neg_au_full[2][idx]];
-            *dst = plan.jr.round_entry(idx, u_arr, &mut stq, &mut stp);
+            *dst = plan.jr.round_authenticated(idx, u_arr, &mut stq, &mut stp);
         }
     });
     let dec_mismatches: usize = par_map(active_full, |idx| {

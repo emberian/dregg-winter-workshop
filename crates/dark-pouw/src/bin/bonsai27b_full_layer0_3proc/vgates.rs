@@ -259,7 +259,7 @@ impl Party {
         let mut send = vadd(&mine, &kme);
         send.extend_from_slice(extra);
         let r = self.net.exchange(vec![(other, enc_u64(&send))], &[d, other], Traffic::Online);
-        let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
+        let (fd, th) = (wire_value(dec_u64(&r[0])), wire_value(dec_u64(&r[1])));
         let ne = extra.len();
         let opened: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(mine[i], th[i]), fd[i])).collect();
         let ex: Vec<u64> = (0..ne).map(|i| fp61_add(extra[i], th[n + i])).collect();
@@ -370,7 +370,7 @@ impl Party {
             let mut mu = self.ps(d, "tl/mac", c);
             (u, l, h, mu.fps(n), mu.fps(n), mu.fps(n))
         } else {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+            let v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()));
             assert_eq!(v.len(), 6 * n);
             let g = |k: usize| v[k * n..(k + 1) * n].to_vec();
             (g(0), g(1), g(2), g(3), g(4), g(5))
@@ -519,7 +519,7 @@ impl Party {
         let (bs, base) = if self.id == (d + 1) % 3 {
             (self.ps(d, "tx/a", c).fps(nb), self.ps(d, "tx/mac", c).fps(nb))
         } else {
-            let mut v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+            let mut v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()));
             assert_eq!(v.len(), 2 * nb);
             let m = v.split_off(nb);
             (v, m)
@@ -672,7 +672,7 @@ impl Party {
                 bases.push(mu.fps(n));
             }
         } else {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+            let v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()));
             assert_eq!(v.len(), if sacrifice { 4 * kk - 2 } else { 2 * kk - 1 } * n);
             let g = |k: usize| v[k * n..(k + 1) * n].to_vec();
             for j in 0..kk - 1 {
@@ -751,7 +751,7 @@ impl Party {
         }
         let mut m = w.m.clone();
         if me == a {
-            let md = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            let md = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap()));
             #[cfg(test)]
             self.zero_test_seen.push(md.clone());
             m = vadd(&m, &md);
@@ -841,7 +841,7 @@ impl Party {
         if me == a && self.fire(tclass) {
             mine[0] = fp61_add(mine[0], TAMPER_DELTA);
         }
-        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&mine))], &[other], Traffic::Online).pop().unwrap());
+        let th = wire_value(dec_u64(&self.net.exchange(vec![(other, enc_u64(&mine))], &[other], Traffic::Online).pop().unwrap()));
         let o = vadd(&mine, &th);
         self.record(d, &o, &w.m);
         o
@@ -865,7 +865,7 @@ impl Party {
         let l = t0.payload_len();
         let kb = t0.buckets();
         let fbits = t0.frac_bits;
-        let kb_cw = VdpfKey::key_bytes(t0.k_bits, 2 * l) - 16;
+        let kb_cw = VdpfKey::key_bytes(t0.k_bits, 2 * l) - 16 + if pre.is_some() { 4 } else { 0 };
         let tab = |i: usize| -> &VecSplineTable { &spec.tables[spec.tab_of.map(|v| v[i] as usize).unwrap_or(0)] };
         const CH: usize = 512;
         let chunks = n.div_ceil(CH);
@@ -970,10 +970,10 @@ impl Party {
             let (us, roots): (Vec<u64>, Vec<[u8; 16]>) = if lead {
                 per.into_iter().unzip()
             } else {
-                let ub = dec_u64(&off[n * kb_cw..n * kb_cw + 8 * n]);
+                let ub = wire_value(dec_u64(&off[n * kb_cw..n * kb_cw + 8 * n]));
                 (ub, per.into_iter().map(|p| p.1).collect())
             };
-            let base = if lead { self.ps(d, "vs/mac", c).fps(n) } else { dec_u64(&off[n * kb_cw + 8 * n..]) };
+            let base = if lead { self.ps(d, "vs/mac", c).fps(n) } else { wire_value(dec_u64(&off[n * kb_cw + 8 * n..])) };
             (off, us, roots, base)
         };
         let mu_ = self.mac_of(d, &base, &us);

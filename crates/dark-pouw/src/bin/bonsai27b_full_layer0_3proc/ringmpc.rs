@@ -128,7 +128,7 @@ pub fn client_verify_output_shares<R: AuthRing>(shares: &[&[E<R>]], macs: &[Vec<
     if &macs[1][76..] != &macs[2][76..] {
         return false;
     }
-    let u = match std::panic::catch_unwind(|| R::dec(&macs[1][76..])) {
+    let u = match R::dec(&macs[1][76..]) {
         Ok(v) if v.len() == n => v,
         _ => return false,
     };
@@ -407,7 +407,7 @@ impl Party {
         if self.fire("input_auth") {
             send[0] = R::add(send[0], R::from_i128(TAMPER_DELTA as i128));
         }
-        let u = R::dec(&self.net.exchange(vec![(nx, R::enc(&send))], &[pv], Traffic::Online).pop().unwrap());
+        let u = wire_value(R::dec(&self.net.exchange(vec![(nx, R::enc(&send))], &[pv], Traffic::Online).pop().unwrap()));
         assert_eq!(u.len(), n, "auth3: malformed share message");
         let (kn, kp) = (R::key_mac(self, nx), R::key_mac(self, pv));
         let kx = R::mac_add(kn, kp);
@@ -488,7 +488,7 @@ impl Party {
         rmsg.extend_from_slice(&s_prev);
         rmsg.extend(R::enc(&[off0]));
         self.net.client.send(&rmsg).map_err(|e| e.to_string())?;
-        let pub_in = R::dec(&self.net.client.recv().map_err(|e| e.to_string())?);
+        let pub_in = R::dec(&self.net.client.recv().map_err(|e| e.to_string())?)?;
         if pub_in.len() != n {
             return Err(format!("client sent masked input of {} elements, expected {n}", pub_in.len()));
         }
@@ -603,7 +603,7 @@ impl Party {
         if me == a && self.fire(tclass) {
             mine[0] = R::add(mine[0], R::from_i128(TAMPER_DELTA as i128));
         }
-        let th = R::dec(&self.net.exchange(vec![(other, R::enc(&mine))], &[other], Traffic::Online).pop().unwrap());
+        let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&mine))], &[other], Traffic::Online).pop().unwrap()));
         assert_eq!(th.len(), mine.len(), "open_pair: malformed half");
         let o = R::vadd(&mine, &th);
         self.record_a::<R>(d, &o, R::wire_m(w));
@@ -639,15 +639,15 @@ impl Party {
             mine[0] = R::add(mine[0], R::from_i128(TAMPER_DELTA as i128));
         }
         let r = self.net.exchange(vec![(other, R::enc(&R::vadd(&mine, &kme)))], &[d, other], Traffic::Online);
-        let th = R::dec(&r[1]);
+        let th = wire_value(R::dec(&r[1]));
         assert_eq!(th.len(), n, "open_any: malformed half");
         let vb = n * R::BYTES;
         let mb = n * R::MAC_BYTES;
         assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "open_any: malformed hand-over");
-        let fd_v = R::dec(&r[0][..vb]);
+        let fd_v = wire_value(R::dec(&r[0][..vb]));
         let opened: Vec<E<R>> = (0..n).map(|i| R::add(R::add(mine[i], th[i]), fd_v[i])).collect();
         let mz = if lead {
-            let fd_m = R::mac_dec(&r[0][vb..]);
+            let fd_m = wire_value(R::mac_dec(&r[0][vb..]));
             R::mac_vadd(R::wire_m(x), &fd_m)
         } else {
             R::mac_vadd(R::wire_m(x), &R::mac_rands(&mut Stream::new(&self.pair[d], "omr/kappa", hc), n))
@@ -669,7 +669,7 @@ impl Party {
         }
         let mut m = R::wire_m(w).to_vec();
         if me == a {
-            let md = R::mac_dec(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            let md = wire_value(R::mac_dec(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap()));
             assert_eq!(md.len(), m.len(), "zero_test: malformed MAC share");
             m = R::mac_vadd(&m, &md);
         }
@@ -741,13 +741,13 @@ impl Party {
                     cm[n + m] = R::mac_add(cm[n + m], R::mac_scale(delta, kd));
                 }
                 if n > 0 && self.fire("mac_corr") {
-                    let one_m = R::mac_dec(&{
+                    let one_m = wire_value(R::mac_dec(&{
                         let mut b0 = R::enc(&[R::from_i128(1)]);
                         if R::MAC_BYTES > R::BYTES {
                             b0.extend(R::enc(&[R::zero()]));
                         }
                         b0
-                    })[0];
+                    }))[0];
                     cm[0] = R::mac_add(cm[0], one_m);
                 }
                 let mut off = R::enc(&gb);
@@ -798,11 +798,11 @@ impl Party {
                 let mmb = m * R::MAC_BYTES;
                 assert_eq!(raw.len(), nb + auxiliary_len * R::BYTES + 2 * nmb + mmb);
                 let mut o = 0;
-                let ga = R::dec(&raw[o..o + nb]); o += nb;
-                let ua = R::mac_dec(&raw[o..o + nmb]); o += nmb;
-                let ub = R::mac_dec(&raw[o..o + mmb]); o += mmb;
-                let ug = R::mac_dec(&raw[o..o + nmb]); o += nmb;
-                let g2 = R::dec(&raw[o..]);
+                let ga = wire_value(R::dec(&raw[o..o + nb])); o += nb;
+                let ua = wire_value(R::mac_dec(&raw[o..o + nmb])); o += nmb;
+                let ub = wire_value(R::mac_dec(&raw[o..o + mmb])); o += mmb;
+                let ug = wire_value(R::mac_dec(&raw[o..o + nmb])); o += nmb;
+                let g2 = wire_value(R::dec(&raw[o..]));
                 (ga, ua, ub, ug, g2)
             };
             let (mal, mbe, mga) = (self.mac_of_a::<R>(d, &ua, &al), self.mac_of_a::<R>(d, &ub, &be), self.mac_of_a::<R>(d, &ug, &ga));
@@ -825,16 +825,16 @@ impl Party {
             send.extend(R::vadd(&f_mine, &ky));
             send.extend_from_slice(&rho_share);
             let r = self.net.exchange(vec![(other, R::enc(&send))], &[d, other], Traffic::Online);
-            let th = R::dec(&r[1]);
+            let th = wire_value(R::dec(&r[1]));
             assert_eq!(th.len(), send.len(), "mul_map: malformed opening half");
             let vb = (n + m) * R::BYTES;
             let mb = (n + m) * R::MAC_BYTES;
             assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "mul_map: malformed folded hand-over");
-            let fd_v = R::dec(&r[0][..vb]);
+            let fd_v = wire_value(R::dec(&r[0][..vb]));
             let e: Vec<E<R>> = (0..n).map(|i| R::add(R::add(e_mine[i], th[i]), fd_v[i])).collect();
             let f: Vec<E<R>> = (0..m).map(|j| R::add(R::add(f_mine[j], th[n + j]), fd_v[n + j])).collect();
             let (xm, ym) = if lead {
-                let fd_m = R::mac_dec(&r[0][vb..]);
+                let fd_m = wire_value(R::mac_dec(&r[0][vb..]));
                 (R::mac_vadd(R::wire_m(x), &fd_m[..n]), R::mac_vadd(R::wire_m(y), &fd_m[n..]))
             } else {
                 let kapx = R::mac_rands(&mut Stream::new(&self.pair[d], "mul/kapx", hc), n);
@@ -853,10 +853,10 @@ impl Party {
                 let (nvb, nmb, mvb, mmb) = (n * R::BYTES, n * R::MAC_BYTES, m * R::BYTES, m * R::MAC_BYTES);
                 assert_eq!(raw.len(), nvb + nmb + mvb + mmb, "mul_map: malformed hand-over");
                 let mut o = 0;
-                let dv = R::dec(&raw[o..o + nvb]); o += nvb;
-                let dm = R::mac_dec(&raw[o..o + nmb]); o += nmb;
-                let dyv = R::dec(&raw[o..o + mvb]); o += mvb;
-                let dym = R::mac_dec(&raw[o..o + mmb]);
+                let dv = wire_value(R::dec(&raw[o..o + nvb])); o += nvb;
+                let dm = wire_value(R::mac_dec(&raw[o..o + nmb])); o += nmb;
+                let dyv = wire_value(R::dec(&raw[o..o + mvb])); o += mvb;
+                let dym = wire_value(R::mac_dec(&raw[o..o + mmb]));
                 for i in 0..n {
                     xv[i] = R::add(xv[i], dv[i]);
                     xm[i] = R::mac_add(xm[i], dm[i]);
@@ -872,7 +872,7 @@ impl Party {
             if lead && n > 0 && self.fire("mul_open") {
                 ef[0] = R::add(ef[0], delta);
             }
-            let th = R::dec(&self.net.exchange(vec![(other, R::enc(&ef))], &[other], Traffic::Online).pop().unwrap());
+            let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&ef))], &[other], Traffic::Online).pop().unwrap()));
             assert_eq!(th.len(), ef.len(), "mul_map: malformed opening half");
             let e: Vec<E<R>> = (0..n).map(|i| R::add(ef[i], th[i])).collect();
             let f: Vec<E<R>> = (0..m).map(|j| R::add(ef[n + j], th[n + j])).collect();
@@ -978,13 +978,13 @@ impl Party {
                     cm[n] = R::mac_add(cm[n], R::mac_scale(delta, kd));
                 }
                 if n > 0 && self.fire("sq_mac_corr") {
-                    let one_m = R::mac_dec(&{
+                    let one_m = wire_value(R::mac_dec(&{
                         let mut b0 = R::enc(&[R::from_i128(1)]);
                         if R::MAC_BYTES > R::BYTES {
                             b0.extend(R::enc(&[R::zero()]));
                         }
                         b0
-                    })[0];
+                    }))[0];
                     cm[0] = R::mac_add(cm[0], one_m);
                 }
                 let mut off = R::enc(&qb);
@@ -1027,10 +1027,10 @@ impl Party {
                 let (nb, nmb) = (n * R::BYTES, n * R::MAC_BYTES);
                 assert_eq!(raw.len(), 2 * nb + 2 * nmb);
                 let mut o = 0;
-                let q = R::dec(&raw[o..o + nb]); o += nb;
-                let ua = R::mac_dec(&raw[o..o + nmb]); o += nmb;
-                let uq = R::mac_dec(&raw[o..o + nmb]); o += nmb;
-                let w = R::dec(&raw[o..o + nb]);
+                let q = wire_value(R::dec(&raw[o..o + nb])); o += nb;
+                let ua = wire_value(R::mac_dec(&raw[o..o + nmb])); o += nmb;
+                let uq = wire_value(R::mac_dec(&raw[o..o + nmb])); o += nmb;
+                let w = wire_value(R::dec(&raw[o..o + nb]));
                 (q, ua, uq, w)
             };
             let (mal, mq) = (self.mac_of_a::<R>(d, &ua, &al), self.mac_of_a::<R>(d, &uq, &qs));
@@ -1051,14 +1051,14 @@ impl Party {
                 send.extend(&rho_mine);
             }
             let r = self.net.exchange(vec![(other, R::enc(&send))], &[d, other], Traffic::Online);
-            let th = R::dec(&r[1]);
+            let th = wire_value(R::dec(&r[1]));
             assert_eq!(th.len(), send.len(), "square: malformed opening half");
             let (vb, mb) = (n * R::BYTES, n * R::MAC_BYTES);
             assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "square: malformed folded hand-over");
-            let fd_v = R::dec(&r[0][..vb]);
+            let fd_v = wire_value(R::dec(&r[0][..vb]));
             let e: Vec<E<R>> = (0..n).map(|i| R::add(R::add(e_mine[i], th[i]), fd_v[i])).collect();
             let xm = if lead {
-                let fd_m = R::mac_dec(&r[0][vb..]);
+                let fd_m = wire_value(R::mac_dec(&r[0][vb..]));
                 R::mac_vadd(R::wire_m(x), &fd_m)
             } else {
                 let kap = R::mac_rands(&mut Stream::new(&self.pair[d], "sq/kapx", hc), n);
@@ -1075,8 +1075,8 @@ impl Party {
                 let raw = self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap();
                 let (vb, mb) = (n * R::BYTES, n * R::MAC_BYTES);
                 assert_eq!(raw.len(), vb + mb, "square: malformed hand-over");
-                let dv = R::dec(&raw[..vb]);
-                let dm = R::mac_dec(&raw[vb..]);
+                let dv = wire_value(R::dec(&raw[..vb]));
+                let dm = wire_value(R::mac_dec(&raw[vb..]));
                 for i in 0..n {
                     xs[i] = R::add(xs[i], dv[i]);
                     xm[i] = R::mac_add(xm[i], dm[i]);
@@ -1089,7 +1089,7 @@ impl Party {
             if lead && n > 0 && self.fire("sq_open") {
                 em[0] = R::add(em[0], delta);
             }
-            let th = R::dec(&self.net.exchange(vec![(other, R::enc(&em))], &[other], Traffic::Online).pop().unwrap());
+            let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&em))], &[other], Traffic::Online).pop().unwrap()));
             assert_eq!(th.len(), em.len(), "square: malformed opening half");
             let e: Vec<E<R>> = (0..n).map(|i| R::add(em[i], th[i])).collect();
             let rho = if sac { (0..n).map(|i| R::add(em[n + i], th[n + i])).collect() } else { Vec::new() };
@@ -1145,8 +1145,8 @@ impl Party {
             let raw = self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap();
             let (vb, mb) = (n * R::BYTES, n * R::MAC_BYTES);
             assert_eq!(raw.len(), vb + mb, "to_pair: malformed hand-over");
-            let dv = R::dec(&raw[..vb]);
-            let dm = R::mac_dec(&raw[vb..]);
+            let dv = wire_value(R::dec(&raw[..vb]));
+            let dm = wire_value(R::mac_dec(&raw[vb..]));
             R::wire_new(R::vadd(R::wire_v(x), &dv), R::mac_vadd(R::wire_m(x), &dm))
         } else {
             let (mut v, mut m) = (R::wire_v(x).to_vec(), R::wire_m(x).to_vec());
@@ -1245,13 +1245,13 @@ impl Party {
                 macs[o] = R::mac_add(macs[o], R::mac_scale(delta, kd));
             }
             if self.fire("mm_mac_corr") {
-                let one_m = R::mac_dec(&{
+                let one_m = wire_value(R::mac_dec(&{
                     let mut b0 = R::enc(&[R::from_i128(1)]);
                     if R::MAC_BYTES > R::BYTES {
                         b0.extend(R::enc(&[R::zero()]));
                     }
                     b0
-                })[0];
+                }))[0];
                 macs[0] = R::mac_add(macs[0], one_m);
             }
             let mut off = R::enc(&corr);
@@ -1288,9 +1288,9 @@ impl Party {
                     let cb = h * m * n * R::BYTES;
                     let mb = h * per_mac * R::MAC_BYTES;
                     assert_eq!(raw.len(), 2 * cb + mb);
-                    let cm_all = R::dec(&raw[..cb]);
-                    let macb = R::mac_dec(&raw[cb..cb + mb]);
-                    let c2_all = R::dec(&raw[cb + mb..]);
+                    let cm_all = wire_value(R::dec(&raw[..cb]));
+                    let macb = wire_value(R::mac_dec(&raw[cb..cb + mb]));
+                    let c2_all = wire_value(R::dec(&raw[cb + mb..]));
                     let cm = (0..h).map(|hh| cm_all[hh * m * n..(hh + 1) * m * n].to_vec()).collect();
                     let c2 = (0..h).map(|hh| c2_all[hh * m * n..(hh + 1) * m * n].to_vec()).collect();
                     (cm, macb, c2)
@@ -1331,7 +1331,7 @@ impl Party {
         if lead && self.fire("matmul_open") {
             msg[0] = R::add(msg[0], delta);
         }
-        let th = R::dec(&self.net.exchange(vec![(other, R::enc(&msg))], &[other], Traffic::Online).pop().unwrap());
+        let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&msg))], &[other], Traffic::Online).pop().unwrap()));
         assert_eq!(th.len(), msg.len(), "matmul_pair: malformed opening half");
         let per = if gram { m * k } else { m * k + k * n } + if sac { m * k } else { 0 };
         let kk = self.kp_a::<R>(d);
@@ -1488,13 +1488,13 @@ impl Party {
                     macs[o] = R::mac_add(macs[o], R::mac_scale(dv, kd));
                 }
                 if self.fire("fs_mac_corr") {
-                    let one_m = R::mac_dec(&{
+                    let one_m = wire_value(R::mac_dec(&{
                         let mut b0 = R::enc(&[R::from_i128(1)]);
                         if R::MAC_BYTES > R::BYTES {
                             b0.extend(R::enc(&[R::zero()]));
                         }
                         b0
-                    })[0];
+                    }))[0];
                     macs[0] = R::mac_add(macs[0], one_m);
                 }
                 let mut off = R::enc(&corr);
@@ -1547,9 +1547,9 @@ impl Party {
                 let cb = 2 * h * thd * R::BYTES;
                 let mb = h * per_mac * R::MAC_BYTES;
                 assert_eq!(raw.len(), 2 * cb + mb);
-                let c_all = R::dec(&raw[..cb]);
-                let macb = R::mac_dec(&raw[cb..cb + mb]);
-                let s_all = R::dec(&raw[cb + mb..]);
+                let c_all = wire_value(R::dec(&raw[..cb]));
+                let macb = wire_value(R::mac_dec(&raw[cb..cb + mb]));
+                let s_all = wire_value(R::dec(&raw[cb + mb..]));
                 let cm = (0..h).map(|hh| c_all[2 * hh * thd..(2 * hh + 1) * thd].to_vec()).collect();
                 let cpm = (0..h).map(|hh| c_all[(2 * hh + 1) * thd..(2 * hh + 2) * thd].to_vec()).collect();
                 let c2 = (0..h).map(|hh| s_all[2 * hh * thd..(2 * hh + 1) * thd].to_vec()).collect();
@@ -1585,7 +1585,7 @@ impl Party {
         if lead && self.fire("fs_open") {
             msg[tt] = R::add(msg[tt], delta);
         }
-        let th = R::dec(&self.net.exchange(vec![(other, R::enc(&msg))], &[other], Traffic::Online).pop().unwrap());
+        let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&msg))], &[other], Traffic::Online).pop().unwrap()));
         assert_eq!(th.len(), msg.len(), "gdn_forward_sub: malformed opening half");
         let opened = |blk: usize, hh: usize| -> Vec<E<R>> { (0..tt).map(|i| R::add(msg[(nblk * hh + blk) * tt + i], th[(nblk * hh + blk) * tt + i])).collect() };
         let e: Vec<Vec<E<R>>> = (0..h).map(|hh| opened(0, hh)).collect();
@@ -1764,13 +1764,13 @@ impl Party {
                     macs[o] = R::mac_add(macs[o], R::mac_scale(dv, kd));
                 }
                 if self.fire(t_mac) {
-                    let one_m = R::mac_dec(&{
+                    let one_m = wire_value(R::mac_dec(&{
                         let mut b0 = R::enc(&[R::from_i128(1)]);
                         if R::MAC_BYTES > R::BYTES {
                             b0.extend(R::enc(&[R::zero()]));
                         }
                         b0
-                    })[0];
+                    }))[0];
                     macs[0] = R::mac_add(macs[0], one_m);
                 }
                 let mut off = R::enc(&corr);
@@ -1839,9 +1839,9 @@ impl Party {
                     let cb = h * mn * R::BYTES;
                     let mb = h * per_mac * R::MAC_BYTES;
                     assert_eq!(raw.len(), 2 * cb + mb, "matmul_3way_a: malformed offline corr");
-                    let cm_all = R::dec(&raw[..cb]);
-                    let macb = R::mac_dec(&raw[cb..cb + mb]);
-                    let c2_all = R::dec(&raw[cb + mb..]);
+                    let cm_all = wire_value(R::dec(&raw[..cb]));
+                    let macb = wire_value(R::mac_dec(&raw[cb..cb + mb]));
+                    let c2_all = wire_value(R::dec(&raw[cb + mb..]));
                     let cm = (0..h).map(|hh| cm_all[hh * mn..(hh + 1) * mn].to_vec()).collect();
                     let c2 = (0..h).map(|hh| c2_all[hh * mn..(hh + 1) * mn].to_vec()).collect();
                     (cm, macb, c2)
@@ -1886,16 +1886,16 @@ impl Party {
             send.extend_from_slice(&rho_mine);
         }
         let (fd_v, fd_m, th) = if x_pair_held && y_pair_held {
-            let th = R::dec(&self.net.exchange(vec![(other, R::enc(&send))], &[other], Traffic::Online).pop().unwrap());
+            let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&send))], &[other], Traffic::Online).pop().unwrap()));
             (Vec::new(), Vec::new(), th)
         } else {
             let r = self.net.exchange(vec![(other, R::enc(&send))], &[d, other], Traffic::Online);
-            let th = R::dec(&r[1]);
+            let th = wire_value(R::dec(&r[1]));
             let vb = (nx + ny) * R::BYTES;
             let mb = (nx + ny) * R::MAC_BYTES;
             assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "matmul_3way_a: malformed folded hand-over");
-            let fdv = R::dec(&r[0][..vb]);
-            let fdm = if lead { R::mac_dec(&r[0][vb..]) } else { Vec::new() };
+            let fdv = wire_value(R::dec(&r[0][..vb]));
+            let fdm = if lead { wire_value(R::mac_dec(&r[0][vb..])) } else { Vec::new() };
             (fdv, fdm, th)
         };
         assert_eq!(th.len(), send.len(), "matmul_3way_a: malformed opening half");
@@ -2277,13 +2277,13 @@ impl Party {
         let macb = if lead {
             R::mac_rands(&mut self.ps(d, "cr/mac", c), kn)
         } else {
-            let v = R::mac_dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+            let v = wire_value(R::mac_dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()));
             assert_eq!(v.len(), kn, "cache_right: malformed MAC corr");
             v
         };
         let mv_sh = self.mac_of_a::<R>(d, &macb, &v_sh);
         let f_half = R::vsub(R::wire_v(y), &v_sh);
-        let th = R::dec(&self.net.exchange(vec![(other, R::enc(&f_half))], &[other], Traffic::Offline).pop().unwrap());
+        let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&f_half))], &[other], Traffic::Offline).pop().unwrap()));
         assert_eq!(th.len(), kn, "cache_right: malformed F opening");
         let f_pub = R::vadd(&f_half, &th);
         self.record_a::<R>(d, &f_pub, &R::mac_vsub(R::wire_m(y), &mv_sh));
@@ -2331,13 +2331,13 @@ impl Party {
                 macs[mk] = R::mac_add(macs[mk], R::mac_scale(delta, kd));
             }
             if self.fire("mm_mac_corr") {
-                let one_m = R::mac_dec(&{
+                let one_m = wire_value(R::mac_dec(&{
                     let mut b0 = R::enc(&[R::from_i128(1)]);
                     if R::MAC_BYTES > R::BYTES {
                         b0.extend(R::enc(&[R::zero()]));
                     }
                     b0
-                })[0];
+                }))[0];
                 macs[0] = R::mac_add(macs[0], one_m);
             }
             let mut off = R::enc(&corr);
@@ -2371,7 +2371,7 @@ impl Party {
             let cb = mn * R::BYTES;
             let mb = (mk + mn) * R::MAC_BYTES;
             assert_eq!(raw.len(), (1 + coords) * cb + mb, "matmul_cached_right: malformed offline corr");
-            (R::dec(&raw[..cb]), R::mac_dec(&raw[cb..cb + mb]), R::dec(&raw[cb + mb..]))
+            (wire_value(R::dec(&raw[..cb])), wire_value(R::mac_dec(&raw[cb..cb + mb])), wire_value(R::dec(&raw[cb + mb..])))
         };
         let mu_sh = self.mac_of_a::<R>(d, &macb[..mk], &u_sh);
         let mc_sh = self.mac_of_a::<R>(d, &macb[mk..], &c_sh);
@@ -2385,7 +2385,7 @@ impl Party {
         let (e, me_mac, rho) = if x_is_pair_held {
             let mut msg = e_mine;
             msg.extend(rho_mine);
-            let th = R::dec(&self.net.exchange(vec![(other, R::enc(&msg))], &[other], Traffic::Online).pop().unwrap());
+            let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&msg))], &[other], Traffic::Online).pop().unwrap()));
             assert_eq!(th.len(), (1 + coords) * mk, "matmul_cached_right: malformed opening");
             let e: Vec<E<R>> = (0..mk).map(|i| R::add(msg[i], th[i])).collect();
             let rho: Vec<E<R>> = (0..coords * mk).map(|i| R::add(msg[mk + i], th[mk + i])).collect();
@@ -2395,15 +2395,15 @@ impl Party {
             let mut send = R::vadd(&e_mine, &kp);
             send.extend(&rho_mine);
             let r = self.net.exchange(vec![(other, R::enc(&send))], &[d, other], Traffic::Online);
-            let th = R::dec(&r[1]);
+            let th = wire_value(R::dec(&r[1]));
             assert_eq!(th.len(), (1 + coords) * mk, "matmul_cached_right: malformed opening");
             let (vb, mb) = (mk * R::BYTES, mk * R::MAC_BYTES);
             assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "matmul_cached_right: malformed hand-over");
-            let fd_v = R::dec(&r[0][..vb]);
+            let fd_v = wire_value(R::dec(&r[0][..vb]));
             let e: Vec<E<R>> = (0..mk).map(|i| R::add(R::add(e_mine[i], th[i]), fd_v[i])).collect();
             let rho: Vec<E<R>> = (0..coords * mk).map(|i| R::add(rho_mine[i], th[mk + i])).collect();
             let mx = if lead {
-                let fd_m = R::mac_dec(&r[0][vb..]);
+                let fd_m = wire_value(R::mac_dec(&r[0][vb..]));
                 R::mac_vadd(R::wire_m(x), &fd_m)
             } else {
                 let kap = R::mac_rands(&mut Stream::new(&self.pair[d], "mcr/kap", hc), mk);
@@ -2998,7 +2998,7 @@ mod tests {
             let zm_open: Vec<Vec<(u64, u64)>> = (0..3).map(|c| {
                 let m = &out[c].1[base];
                 let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-                <Zm as Ring>::dec(&m[8 + tl..])
+                wire_value(<Zm as Ring>::dec(&m[8 + tl..]))
             }).collect();
             let y_zm: Vec<(u64, u64)> = (0..3).map(|i| Zm::add(Zm::add(zm_open[0][i], zm_open[1][i]), zm_open[2][i])).collect();
             let macs_zm: Vec<Vec<u8>> = (0..3).map(|c| out[c].1[base + 1].clone()).collect();
@@ -3019,7 +3019,7 @@ mod tests {
             let fp_open: Vec<Vec<u64>> = (0..3).map(|c| {
                 let m = &out[c].1[base + 2];
                 let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-                <Fp61 as Ring>::dec(&m[8 + tl..])
+                wire_value(<Fp61 as Ring>::dec(&m[8 + tl..]))
             }).collect();
             let y_fp: Vec<u64> = (0..3).map(|i| Fp61::add(Fp61::add(fp_open[0][i], fp_open[1][i]), fp_open[2][i])).collect();
             let macs_fp: Vec<Vec<u8>> = (0..3).map(|c| out[c].1[base + 3].clone()).collect();
@@ -3103,7 +3103,7 @@ mod tests {
             if let (Some(os), Some(ms)) = (outs, macs) {
                 let decs: Vec<Vec<(u64, u64)>> = os.iter().map(|m| {
                     let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-                    <Zm as Ring>::dec(&m[8 + tl..])
+                    wire_value(<Zm as Ring>::dec(&m[8 + tl..]))
                 }).collect();
                 let sum: Vec<(u64, u64)> = (0..4).map(|i| Zm::add(Zm::add(decs[0][i], decs[1][i]), decs[2][i])).collect();
                 mac_ok = client_verify_output_macs_r::<Zm>(&sum, &ms);
@@ -3402,7 +3402,7 @@ mod tests {
                 let m = &honest_out[c].1[0];
                 let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
                 assert_eq!(m[8 + tl..].len(), 3 * 16, "ZmExt2 wire opening must remain 16 B/elem");
-                <ZmExt2 as AuthRing>::dec(&m[8 + tl..])
+                wire_value(<ZmExt2 as AuthRing>::dec(&m[8 + tl..]))
             })
             .collect();
         let y_obs: Vec<(u64, u64)> = (0..3).map(|i| ZmExt2::add(ZmExt2::add(opens[0][i], opens[1][i]), opens[2][i])).collect();

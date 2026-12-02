@@ -273,6 +273,36 @@ impl Mesh {
         self.stats.entry(self.stage.clone()).or_default().rounds += 1;
     }
 
+    /// Each member commits before either opens its OS contribution.
+    pub fn pair_seeds(&mut self) -> Result<[[u8; 32]; 3], String> {
+        let mut seeds = [[0; 32]; 3];
+        for peer in 0..3 {
+            if peer == self.id { continue; }
+            let me = self.id;
+            let mine = os_random_32();
+            let hash = |label: &[u8], id: usize, coins: &[u8]| {
+                let mut bytes = label.to_vec();
+                bytes.extend([peer.min(me) as u8, peer.max(me) as u8, id as u8]);
+                bytes.extend(coins);
+                let mut digest = [0; 32];
+                turboshake256(&bytes, 0x1f, &mut digest);
+                digest
+            };
+            let commit = hash(b"custody/pair-commit/v1", self.id, &mine);
+            let mut swap = |msg: &[u8]| self.exchange(vec![(peer, msg.to_vec())], &[peer], Traffic::Offline).pop().unwrap();
+            let commitment = swap(&commit);
+            let other = swap(&mine);
+            if other.len() != 32 || commitment != hash(b"custody/pair-commit/v1", peer, &other) {
+                return Err("pair contribution failed authentication".into());
+            }
+            let mut combined = mine;
+            for (out,x) in combined.iter_mut().zip(other) { *out ^= x; }
+            seeds[peer] = hash(b"custody/pair-seed/v1", 3, &combined);
+        }
+        Ok(seeds)
+    }
+
+
     /// Send to some peers and receive from some peers concurrently (no deadlock on large frames), reusing the
     /// persistent per-peer writer threads spawned in [`Mesh::start`].
     pub fn exchange(&mut self, sends: Vec<(usize, Vec<u8>)>, recv_from: &[usize], kind: Traffic) -> Vec<Vec<u8>> {
@@ -333,8 +363,44 @@ pub fn enc_u64(v: &[u64]) -> Vec<u8> {
     o
 }
 
-pub fn dec_u64(b: &[u8]) -> Vec<u64> {
-    b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireError { InvalidLength, UnreducedElement }
+
+impl From<WireError> for String {
+    fn from(error: WireError) -> Self { format!("invalid protocol frame ({error:?})") }
+}
+
+pub fn dec_words(b: &[u8]) -> Result<Vec<u64>, WireError> {
+    if b.len() % 8 != 0 { return Err(WireError::InvalidLength); }
+    Ok(b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect())
+}
+
+pub fn dec_u64(b: &[u8]) -> Result<Vec<u64>, WireError> {
+    let words = dec_words(b)?;
+    if words.iter().any(|&x| x >= dark_nonlin::field61::P61) { return Err(WireError::UnreducedElement); }
+    Ok(words)
+}
+
+// The synchronous MPC primitives run in one dedicated worker per session.
+// On invalid input unwind the complete worker, dropping its channels before reporting the error.
+pub fn wire_value<T>(result: Result<T, WireError>) -> T {
+    result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error)))
+}
+
+/// Reject diagnostic command lines before loading a model or opening any sockets.
+pub fn fault_flags_disabled(args: &[String]) -> bool {
+    !cfg!(feature = "fault-injection") && args.iter().any(|a| matches!(a.as_str(),
+        "--tamper" | "--weaken" | "--tamper-layer" | "--tamper-onehot" | "--deviate" | "--suite" | "--suite-modeb"))
+}
+
+pub fn run_wire_session<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => match payload.downcast::<WireError>() {
+            Ok(error) => Err((*error).into()),
+            Err(other) => std::panic::resume_unwind(other),
+        }
+    }
 }
 
 pub fn enc_u128(v: &[u128]) -> Vec<u8> {

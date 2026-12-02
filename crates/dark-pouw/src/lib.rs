@@ -50,6 +50,7 @@ pub mod ring_fhe;
 pub mod single_server_fhe;
 pub mod subring_ct_pt;
 pub mod threshold_decrypt;
+pub mod threshold_service;
 pub mod vulkan_ffi;
 pub mod vulkan_miner;
 pub mod weight_binding;

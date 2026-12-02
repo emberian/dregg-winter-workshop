@@ -127,6 +127,8 @@ pub struct FaultInjection {
     /// Corrupt custodian `c` substitutes its own input share at gate `g`: `x_c' = x_c + j 2^F` and
     /// `r_c' = r_c - j 2^F` (so `u_c` is unchanged), then deals honestly for that mask.
     pub substitute_own_share: Option<(usize, usize)>,
+    /// Evaluator changes one reported table coefficient after key evaluation.
+    pub coefficient_delta: Option<(usize, usize, u64)>,
     /// The design of 302a43b: the key dealer supplies `W` (here: inputs `W_m` matching the key it generated); no
     /// bits, square checks or tie.
     pub legacy_dealer_w: bool,
@@ -273,13 +275,15 @@ pub(crate) struct WireAuth {
 /// the key dealer (each: broadcast `v - rho` against `P`'s `[rho]`), `[s_p]` a blind `P` deals. The returned `[r_p]`
 /// is the one [`crate::mask_bind`] ties the claimed mask bits to.
 #[inline]
-pub(crate) fn wire_zero_check(ctx: &SpdzLayerContext, auth: &DrawRange, k: u64, w: Wire, ring_bits: u32) -> WireAuth {
+pub(crate) fn wire_zero_check(ctx: &SpdzLayerContext, auth: &DrawRange, k: u64, w: Wire, source: Option<AuthShare3>, ring_bits: u32) -> WireAuth {
     let alpha_sh = ctx.alpha_shares();
     let carry = ((w.x_p as u64 + w.r_p as u64) >> ring_bits) & 1;
-    let (rho_x_sh, rho_x) = ctx.dealer_auth_random(auth, b"dark-nonlin/spline/auth-x-input", k);
     let (rho_k_sh, rho_k) = ctx.dealer_auth_random(auth, b"dark-nonlin/spline/auth-carry-input", k);
     let (rho_r_sh, rho_r) = ctx.dealer_auth_random(auth, b"dark-nonlin/spline/auth-mask-input", k);
-    let x_auth = rho_x_sh.add_public(fp61_sub(w.x_p as u64, rho_x), alpha_sh);
+    let x_auth = source.unwrap_or_else(|| {
+        let (pad, rho) = ctx.dealer_auth_random(auth, b"dark-nonlin/spline/auth-x-input", k);
+        pad.add_public(fp61_sub(w.x_p as u64, rho), alpha_sh)
+    });
     let k_auth = rho_k_sh.add_public(fp61_sub(carry, rho_k), alpha_sh);
     let r_auth = rho_r_sh.add_public(fp61_sub(w.r_p as u64, rho_r), alpha_sh);
     let s_auth = ctx.dealer_auth(auth, b"dark-nonlin/spline/auth-blind", k, w.s_bl);
@@ -291,11 +295,11 @@ pub(crate) fn wire_zero_check(ctx: &SpdzLayerContext, auth: &DrawRange, k: u64, 
 /// The three wires of a gate (in `[c, a, b]` order), with the lying-evaluator fault applied to wire `a`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gate_wires(
-    ctx: &SpdzLayerContext, auth: &DrawRange, g64: u64, wires: &[Wire; 3], ring_bits: u32, a: usize, u_a_honest: u32, faults: &FaultInjection,
+    ctx: &SpdzLayerContext, auth: &DrawRange, g64: u64, source: Option<&[AuthShare3; 3]>, wires: &[Wire; 3], ring_bits: u32, a: usize, u_a_honest: u32, faults: &FaultInjection,
 ) -> [WireAuth; 3] {
     std::array::from_fn(|wi| {
         let w = wires[wi];
-        let mut wa = wire_zero_check(ctx, auth, 3 * g64 + wi as u64, w, ring_bits);
+        let mut wa = wire_zero_check(ctx, auth, 3 * g64 + wi as u64, w, source.map(|s| s[w.party]), ring_bits);
         if w.party == a && faults.corrupt_eval_a_hide_clear && w.u_w != u_a_honest {
             wa.z.val[a] = fp61_add(wa.z.val[a], fp61_sub(w.u_w as u64, u_a_honest as u64));
         }
@@ -471,10 +475,10 @@ pub(crate) fn scalar_bind_prepare(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scalar_bind_output(
     ctx: &SpdzLayerContext, auth: &DrawRange, prep: &BindPrep, w: &[WireAuth; 3], vec_a: &[u64], vec_b: &[u64], omega_pw: &[u64],
-    coeffs: &[(u64, u64)], hat_low: u64, gate: usize, faults: &FaultInjection,
+    coeffs: &[(u64, u64)], columns: &[&[u64]], hat_top: usize, hat_low: u64, gate: usize, faults: &FaultInjection,
 ) -> ([u64; 3], Vec<AuthShare3>, BindFlags) {
     let a_sh = [(fp61_dot_lazy(vec_a, omega_pw), fp61_dot_lazy(vec_b, omega_pw))];
-    let (mut zs, flags, y) = crate::mask_bind::bind_finish_scalar_output(ctx, auth, prep, &a_sh, coeffs, hat_low, gate, faults);
+    let (mut zs, flags, y) = crate::mask_bind::bind_finish_scalar_output(ctx, auth, prep, &a_sh, coeffs, (vec_a, vec_b), columns, hat_top, hat_low, gate, faults);
     zs.splice(0..0, w.iter().map(|x| x.z));
     (y, zs, flags)
 }
@@ -502,7 +506,7 @@ pub fn blend_scalar_adjacent_leaf_slots(k_a: &mut DpfKey, k_b: &mut DpfKey, alph
 
 pub fn eval_spline_layer_3pc(
     table: &SplineTable4096,
-    x_shares: &[[u32; 3]],
+    x_shares: &[impl crate::convert::SplineInput],
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> SplineLayerResult {
@@ -520,9 +524,9 @@ pub fn eval_spline_layer_3pc(
             // 1. Dealer ring masks `(r_a, r_b, r_c)`
             let dm = rng.words::<2>(b"dark-nonlin/spline/dealer-mask", g64);
             let (r_a, r_b, r_c) = (dm[0] as u32, (dm[0] >> 32) as u32, dm[1] as u32);
-            let mut xs = *xs;
+            let (input_tags, xs) = (xs.tags(), xs.words());
             let (x_c, r_c) = faults.own_share(gate, xs[c], r_c, FRAC_BITS, 32);
-            xs[c] = x_c;
+
             let r_full = r_a.wrapping_add(r_b).wrapping_add(r_c);
             let r_top = (r_full >> FRAC_BITS) as usize;
             let alpha_idx = faults.key_alpha(gate, (K_BUCKETS - r_top) & (K_BUCKETS - 1), K_BUCKETS);
@@ -543,7 +547,7 @@ pub fn eval_spline_layer_3pc(
             faults.scalar_key_faults(gate, BUCKET_BITS, alpha_idx, &mut k_a, &mut k_b);
             let tw = auth.fp61_at::<3>(b"dark-nonlin/bind/one-hot-tuple", 3 * g64, 0);
 
-            let (u_c, u_a_honest, u_b_honest) = (xs[c].wrapping_add(r_c), xs[a].wrapping_add(r_a), xs[b].wrapping_add(r_b));
+            let (u_c, u_a_honest, u_b_honest) = (x_c.wrapping_add(r_c), xs[a].wrapping_add(r_a), xs[b].wrapping_add(r_b));
             let u_a_wire = match faults.corrupt_eval_a_u_delta { Some((fg, d)) if fg == gate => u_a_honest.wrapping_add(d), _ => u_a_honest };
             let hat_x = u_a_wire.wrapping_add(u_b_honest).wrapping_add(u_c);
 
@@ -557,7 +561,7 @@ pub fn eval_spline_layer_3pc(
                 Wire { party: a, x_p: xs[a], r_p: r_a, u_w: u_a_wire, s_bl: s_a_clear },
                 Wire { party: b, x_p: xs[b], r_p: r_b, u_w: u_b_honest, s_bl: s_b_clear },
             ];
-            let wa = gate_wires(ctx, auth, g64, &wires, 32, a, u_a_honest, faults);
+            let wa = gate_wires(ctx, auth, g64, input_tags, &wires, 32, a, u_a_honest, faults);
             let prep = scalar_bind_prepare(ctx, auth, g64, &spec, gate, faults, &wa, [r_c, r_a, r_b], alpha_idx);
 
             dpf_eval_full_into(&k_a, &mut vec_a);
@@ -575,7 +579,7 @@ pub fn eval_spline_layer_3pc(
                 let r_low = faults.dealt_r_low(gate, r_low);
                 (eval_linear_term(c, a, b, a0_a, a0_b, a1_a, a1_b, hat_low, r_low, rlow_sh0, &bv, faults.legacy_triple_delta(gate)), zs, fl)
             } else {
-                scalar_bind_output(ctx, auth, &prep, &wa, &vec_a, &vec_b, &omega_pw, &[(a0_a, a0_b), (a1_a, a1_b)], hat_low, gate, faults)
+                scalar_bind_output(ctx, auth, &prep, &wa, &vec_a, &vec_b, &omega_pw, &[(a0_a, a0_b), (a1_a, a1_b)], &[&table.a0, &table.a1], hat_top, hat_low, gate, faults)
             };
             out.push((y, view, zs, kb, rz, fl));
         }
@@ -610,7 +614,7 @@ use crate::tables::{
 /// `16x` fewer `EvalFull` leaves & dot-product iterations than 4096-bucket linear, `164 B` DPF keys!
 pub fn eval_quad_spline_layer_3pc(
     table: &SplineTable256Quad,
-    x_shares: &[[u32; 3]],
+    x_shares: &[impl crate::convert::SplineInput],
     ctx: &mut SpdzLayerContext,
     faults: &FaultInjection,
 ) -> SplineLayerResult {
@@ -628,9 +632,9 @@ pub fn eval_quad_spline_layer_3pc(
 
             let dm = rng.words::<2>(b"dark-nonlin/qspline/dealer-mask", g64);
             let (r_a, r_b, r_c) = (dm[0] as u32 & QUAD_RING_MASK, (dm[0] >> 32) as u32 & QUAD_RING_MASK, dm[1] as u32 & QUAD_RING_MASK);
-            let mut xs = *xs;
+            let (input_tags, xs) = (xs.tags(), xs.words());
             let (x_c, r_c) = faults.own_share(gate, xs[c], r_c, QUAD_FRAC_BITS, QUAD_RING_BITS);
-            xs[c] = x_c;
+
             let r_full = r_a.wrapping_add(r_b).wrapping_add(r_c) & QUAD_RING_MASK;
             let r_top = (r_full >> QUAD_FRAC_BITS) as usize;
             let alpha_idx = faults.key_alpha(gate, (K_QUAD_BUCKETS - r_top) & (K_QUAD_BUCKETS - 1), K_QUAD_BUCKETS);
@@ -650,7 +654,7 @@ pub fn eval_quad_spline_layer_3pc(
             faults.scalar_key_faults(gate, QUAD_BUCKET_BITS, alpha_idx, &mut k_a, &mut k_b);
             let tw = auth.fp61_at::<3>(b"dark-nonlin/bind/one-hot-tuple", 3 * g64, 0);
 
-            let u_c = (xs[c] + r_c) & QUAD_RING_MASK;
+            let u_c = (x_c + r_c) & QUAD_RING_MASK;
             let u_a_honest = (xs[a] + r_a) & QUAD_RING_MASK;
             let u_b_honest = (xs[b] + r_b) & QUAD_RING_MASK;
             let u_a_wire = match faults.corrupt_eval_a_u_delta {
@@ -671,7 +675,7 @@ pub fn eval_quad_spline_layer_3pc(
                 Wire { party: a, x_p: xs[a], r_p: r_a, u_w: u_a_wire, s_bl: s_a_clear },
                 Wire { party: b, x_p: xs[b], r_p: r_b, u_w: u_b_honest, s_bl: s_b_clear },
             ];
-            let wa = gate_wires(ctx, auth, g64, &wires, QUAD_RING_BITS as u32, a, u_a_honest, faults);
+            let wa = gate_wires(ctx, auth, g64, input_tags, &wires, QUAD_RING_BITS as u32, a, u_a_honest, faults);
             let prep = scalar_bind_prepare(ctx, auth, g64, &spec, gate, faults, &wa, [r_c, r_a, r_b], alpha_idx);
 
             dpf_eval_full_into(&k_a, &mut vec_a);
@@ -692,7 +696,7 @@ pub fn eval_quad_spline_layer_3pc(
                 (eval_quad_term(c, a, b, c0_a, c0_b, c1_a, c1_b, c2_a, c2_b, hat_low, r_low, r_low_sq, &r_sh, &bv, bad), zs, fl)
             } else {
                 let co = [(c0_a, c0_b), (c1_a, c1_b), (c2_a, c2_b)];
-                scalar_bind_output(ctx, auth, &prep, &wa, &vec_a, &vec_b, &omega_pw, &co, hat_low, gate, faults)
+                scalar_bind_output(ctx, auth, &prep, &wa, &vec_a, &vec_b, &omega_pw, &co, &[&table.c0, &table.c1, &table.c2], hat_top, hat_low, gate, faults)
             };
             out.push((y, view, zs, kb, rz, fl));
         }

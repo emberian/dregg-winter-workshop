@@ -109,7 +109,7 @@ impl RssWeight {
         if msg.len() < 16 {
             return Err("rss weight message: short header".into());
         }
-        let hdr = dec_u64(&msg[..16]);
+        let hdr = dec_words(&msg[..16])?;
         let (n, k) = (hdr[0] as usize, hdr[1] as usize);
         let len = n.checked_mul(k).ok_or("rss weight message: n k overflows")?;
         let mut off = 16;
@@ -125,7 +125,7 @@ impl RssWeight {
                 1 => {
                     let body = msg.get(off..off + 8 * len).ok_or("rss weight message: short explicit share")?;
                     off += 8 * len;
-                    let v = dec_u64(body);
+                    let v = dec_u64(body)?;
                     if v.iter().any(|&x| x >= P61) {
                         return Err("rss weight message: share element not reduced".into());
                     }
@@ -296,7 +296,7 @@ impl Party {
         if self.fire("rss_forward") {
             send[0] = fp61_add(send[0], TAMPER_DELTA);
         }
-        let xn = dec_u64(&self.net.exchange(vec![(pv, enc_u64(&send))], &[nx], Traffic::Online).pop().unwrap());
+        let xn = wire_value(dec_u64(&self.net.exchange(vec![(pv, enc_u64(&send))], &[nx], Traffic::Online).pop().unwrap()));
         assert_eq!(xn.len(), t * k, "rss_matmul: forwarded share has the wrong length");
         assert!(xn.iter().all(|&v| v < P61), "rss_matmul: forwarded share element not reduced mod p61");
         let bad_copy = self.fire("rss_weight_copy");
@@ -469,7 +469,7 @@ impl Party {
             self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
             (Au::zeros(n), None)
         } else if me == a {
-            let got = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            let got = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap()));
             assert_eq!(got.len(), 2 * n, "rss hand-off: wrong length");
             assert!(got.iter().all(|&v| v < P61), "rss hand-off: element not reduced mod p61");
             (Au { v: vadd(&x.v, &got[..n]), m: vadd(&x.m, &got[n..]) }, Some(got))

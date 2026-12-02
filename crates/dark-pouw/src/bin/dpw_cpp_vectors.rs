@@ -6,7 +6,7 @@
 //! C++ test regenerates from the same xorshift: `A` 41-bit signed integers, `B` ternary. Per plane: the `E_R` block 0
 //! head, the denoised `C = A B mod p`, best ticket and winner count for `ProductTile` and `RunningSum`, the stacked-`H`
 //! cheater's best and winners, and the winning-tile proof coordinates. The `"jr"` section holds joint-rounding vectors
-//! (`JointRoundParams::round_entry` over the per-64-entry dealer streams of the distributed decryption).
+//! (`JointRoundParams::round_authenticated` over the per-64-entry dealer streams of the distributed decryption).
 
 use dark_pouw::cheater::{solve_plane_honest, solve_plane_stacked_cheater};
 use dark_pouw::field::Prime;
@@ -96,7 +96,7 @@ fn main() {
         let mut stp = hp.reader();
         for idx in blk * 64..((blk + 1) * 64).min(entries) {
             let u = [g.next() % q, g.next() % q, g.next() % q];
-            let o = jr.round_entry(idx, u, &mut stq, &mut stp);
+            let o = jr.round_authenticated(idx, u, &mut stq, &mut stp);
             rows.push(format!("[{},{},{},{},{},{}]", u[0], u[1], u[2], o[0], o[1], o[2]));
         }
     }

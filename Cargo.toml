@@ -1,0 +1,14 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["benches", "validation", "spikes"]
+resolver = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.test]
+opt-level = 3
+
+[profile.test.package.witness-enc]
+opt-level = 2

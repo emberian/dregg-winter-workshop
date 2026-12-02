@@ -84,7 +84,7 @@ impl<'a> Reader<'a> {
     fn arr(&mut self) -> Result<Vec<u64>, String> {
         let n = u64::from_le_bytes(self.take(8)?.try_into().unwrap());
         if n > (net::MAX_FRAME / 8) as u64 { return Err("oversized array".into()); }
-        let v = dec_u64(self.take(8 * n as usize)?);
+        let v = dec_u64(self.take(8 * n as usize)?)?;
         if v.iter().any(|&x| x >= P61) { return Err("share outside Fp61".into()); }
         Ok(v)
     }
@@ -100,22 +100,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
     dark_pouw::par::set_num_threads(threads);
     let mut net = Mesh::start(id, &dir, false).map_err(|e| format!("mesh: {e}"))?;
-    let mut pair = [[0u8; 32]; 3];
-    for j in 0..3 {
-        if j == id {
-            continue;
-        }
-        if id < j {
-            pair[j] = urandom32();
-            net.send_to(j, pair[j].to_vec(), Traffic::Offline);
-        } else {
-            pair[j].copy_from_slice(&net.recv_from(j, Traffic::Offline));
-        }
-    }
+    let pair = net.pair_seeds()?;
     let mut p = Party::new(net, pair, urandom32());
     p.trunc_dual = args.iter().any(|a| a == "--trunc-dual");
     p.spline_dual = args.iter().any(|a| a == "--spline-dual");
-    p.tamper = arg(args, "--tamper");
+    #[cfg(feature = "fault-injection")]
+    { p.tamper = arg(args, "--tamper"); }
+    #[cfg(feature = "fault-injection")]
     if let Some(ws) = arg(args, "--weaken") {
         for w in ws.split(',') {
             match w {
@@ -515,7 +506,7 @@ impl Client {
                 if m.len() < 8 + tl || (m.len() - 8 - tl) % 16 != 0 {
                     return None;
                 }
-                Some((u32::from_le_bytes(m[4 + tl..8 + tl].try_into().ok()?), ZmExt2::dec(&m[8 + tl..])))
+                Some((u32::from_le_bytes(m[4 + tl..8 + tl].try_into().ok()?), ZmExt2::dec(&m[8 + tl..]).ok()?))
             };
             let parts: Vec<_> = outs.iter().map(|m| parse(m)).collect::<Option<Vec<_>>>().ok_or("CLIENT_FRAME_REJECT")?;
             if parts.iter().any(|p| p.1.len() != n) {
@@ -541,7 +532,7 @@ impl Client {
             if m.len() < 8 + tl || (m.len() - 8 - tl) % 8 != 0 {
                 return None;
             }
-            Some((u32::from_le_bytes(m[4 + tl..8 + tl].try_into().ok()?), dec_u64(&m[8 + tl..])))
+            Some((u32::from_le_bytes(m[4 + tl..8 + tl].try_into().ok()?), dec_u64(&m[8 + tl..]).ok()?))
         };
         let parts: Vec<_> = outs.iter().map(|m| parse(m)).collect::<Option<Vec<_>>>().ok_or("CLIENT_FRAME_REJECT")?;
         if parts.iter().any(|p| p.1.len() != n) {
@@ -954,7 +945,7 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
     let stats = c.quit()?;
     let honest_ms = t.elapsed().as_secs_f64() * 1e3;
     let mut ok = true;
-    let honest_only = args.iter().any(|a| a == "--honest-only");
+    let honest_only = !cfg!(feature = "fault-injection") || args.iter().any(|a| a == "--honest-only");
     for (name, err, n) in &res {
         let lim = tol.iter().find(|t| t.0 == *name).unwrap().1;
         println!("selftest: {name:>9}: {n:>6} elements, max |err| {err:.3e} (tolerance {lim:.2e}) {}", if *err <= lim { "ok" } else { "FAIL" });
@@ -1066,8 +1057,12 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let r = if args.iter().any(|a| a == "--custodian") {
-        custodian_main(&args)
+    let r = if net::fault_flags_disabled(&args) {
+        Err("diagnostic flags require the fault-injection feature".into())
+    } else if args.iter().any(|a| a == "--threshold-q5" || a == "--threshold-client") {
+        dark_pouw::threshold_service::run(&args)
+    } else if args.iter().any(|a| a == "--custodian") {
+        run_wire_session(|| custodian_main(&args))
     } else if args.iter().any(|a| a == "--tables") {
         // worst-case error over the whole domain, both window cases, of candidate tables
         use dark_nonlin::vec_spline3pc::VecSplineTable;

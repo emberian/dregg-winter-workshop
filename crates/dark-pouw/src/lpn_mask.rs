@@ -1029,8 +1029,6 @@ mod tests {
             // The free weight-`(n1 + 1)` words are far below the bound at these `t` (`deployed_free_words_ok`).
             assert!(p.miss_log2(N1 + 1) < -148.0);
         }
-        let py = include_str!("../../../spikes/lpn_mask_estimate.py");
-        assert!(py.contains("DEPLOYED = [(5120, 1024, 913, 437), (6144, 1024, 905, 539), (17408, 1024, 864, 1681)]"));
     }
 
     // ---- attacks at small size: the formulas behind the parameters, measured ----

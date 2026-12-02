@@ -1025,8 +1025,8 @@ impl BonsaiAuditReceipt {
         }
 
         // 2. Verify attested ErasureReceipt + 688 B core parity.
-        let rc = ErasureReceipt::from_bytes(&self.erasure_attested_bytes)
-            .ok_or(AuditReceiptError::MalformedWire("invalid attested ErasureReceipt"))?;
+        let rc = ErasureReceipt::try_from_bytes(&self.erasure_attested_bytes)
+            .map_err(|_| AuditReceiptError::MalformedWire("invalid attested ErasureReceipt"))?;
         if self.erasure_core_bytes != rc.to_core_bytes() {
             return Err(AuditReceiptError::MalformedWire("688 B erasure core mismatch"));
         }

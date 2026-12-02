@@ -60,3 +60,33 @@ test("a sparsely perturbed separable block fails the full-width projection", () 
   assert.equal(verdict.ok, false);
   assert.match(verdict.reason, /Kronecker/);
 });
+
+test("each browser demo reaches its designated security check", () => {
+  const { tampers } = require("../docs/verifier.js");
+  const v = loadVector(fixture);
+  for (const [name, id, reason] of [
+    ["stackedH", "weight-opening", "strip-mismatch"],
+    ["lowRankShift", "block-rank", "off-diagonal"],
+    ["kroneckerH128", "block-rank", "kronecker"],
+    ["flipPtq1Trit", "weight-opening", "registered-root"],
+    ["forgeY", "freivalds", "product-mismatch"],
+  ]) {
+    const { pub } = tampers[name](v);
+    const r = verifyAll(pub);
+    assert.equal(r.ok, false, name);
+    assert.deepEqual(r.steps.filter(s => !s.ok).map(s => [s.id, s.reason]), [[id, reason]], name);
+    assert.ok(r.steps.some(s => s.id === "noise-replay" && s.ok), name);
+    if (["stackedH", "lowRankShift", "kroneckerH128"].includes(name)) {
+      const pf = r.proof, p = pub.primes[pf.t], { r: width, k } = pub.dims;
+      const col = pf.j * width + pf.sv * 16 - pub.w_col_offset;
+      const reduce = x => ((x % p) + p) % p;
+      for (let row = 0; row < 16; row++) for (let j = 0; j < width; j++) {
+        const i = pf.i * width + pf.su * 16 + row, l = pf.l * width + j;
+        assert.equal(pf.a_strip[row * width + j], i < pub.t_tok ? reduce(pub.bc[i * k + l]) : 0, name);
+        assert.equal(pf.b_strip[j * 16 + row], reduce(pub.w[l * pub.n_settle + col + row]), name);
+      }
+      const settled = settleQ5Lift(pub.bc, pub.w, pub.y5, pub.z, pub.t_tok, k, pub.n_settle, pub.header.root);
+      assert.equal(settled.ok, true, name + " settlement: " + settled.reason);
+    }
+  }
+});

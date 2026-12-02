@@ -60,16 +60,7 @@ fn pcg_err(e: silent_pcg::PcgError) -> io::Error {
     invalid(&format!("{e:?}"))
 }
 
-fn fp_from(b: &[u8]) -> io::Result<Vec<u64>> {
-    if b.len() % 8 != 0 {
-        return Err(invalid("fp slice length"));
-    }
-    let out: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-    if out.iter().any(|&v| v >= P61) {
-        return Err(invalid("non-canonical fp"));
-    }
-    Ok(out)
-}
+use crate::field::decode_fps as fp_from;
 
 fn x_pow(j: usize) -> Ext5 {
     let mut e = [0u64; 5];
@@ -557,14 +548,14 @@ impl Custodian {
             if cb.len() != 8 {
                 return Ok(None);
             }
-            c_open = field::add(c_open, u64::from_le_bytes(cb[..8].try_into().unwrap()));
+            c_open = field::add(c_open, field::decode_fp(cb)?);
         }
         if c_open != 0 {
             return Ok(None);
         }
         sigma = sigma.add(c_mac.sub(alpha.scale(c_open)));
         let sig_all = self.commit_reveal(b"dot/sac-sig", &sigma.to_bytes(), false)?;
-        let sig_tot = sig_all.iter().fold(Ext5::ZERO, |acc, v| acc.add(Ext5::from_bytes(v)));
+        let sig_tot = sig_all.iter().map(|v| Ext5::from_bytes(v)).try_fold(Ext5::ZERO, |acc, v| v.map(|x| acc.add(x)))?;
         if sig_tot != Ext5::ZERO {
             return Ok(None);
         }
@@ -676,7 +667,7 @@ impl Custodian {
         chi_u.absorb_u64(0x0001_0001);
         sigma = sigma.add(mac_check_term(&mut chi_u, alpha, &u_open, &u_mac));
         let sig_all = self.commit_reveal(b"rc/query-sig", &sigma.to_bytes(), self.fault == CustodianFault::RushingForgery)?;
-        let total = sig_all.iter().fold(Ext5::ZERO, |acc, v| acc.add(Ext5::from_bytes(v)));
+        let total = sig_all.iter().map(|v| Ext5::from_bytes(v)).try_fold(Ext5::ZERO, |acc, v| v.map(|x| acc.add(x)))?;
         if total != Ext5::ZERO {
             return Ok(W::default().u8(0).0);
         }
@@ -824,9 +815,9 @@ impl Custodian {
             if trip_all[j].len() != 120 {
                 return Err(invalid("revoke trip len"));
             }
-            pi[j][0] = Ext5::from_bytes(&trip_all[j][0..40]);
-            pi[j][1] = Ext5::from_bytes(&trip_all[j][40..80]);
-            pi[j][2] = Ext5::from_bytes(&trip_all[j][80..120]);
+            pi[j][0] = Ext5::from_bytes(&trip_all[j][0..40])?;
+            pi[j][1] = Ext5::from_bytes(&trip_all[j][40..80])?;
+            pi[j][2] = Ext5::from_bytes(&trip_all[j][80..120])?;
             y_all = y_all.add(pi[j][2]);
         }
         let sigma = mac.sub(alpha.mul(y_all));
@@ -835,7 +826,7 @@ impl Custodian {
             if sig_all[j].len() != 40 {
                 return Err(invalid("revoke sig len"));
             }
-            pi[j][3] = Ext5::from_bytes(&sig_all[j]);
+            pi[j][3] = Ext5::from_bytes(&sig_all[j])?;
         }
         let tag_i = revocation_transcript_tag(self.id, realm, target, &commits, &pi);
         self.realms.insert(realm, rm);
@@ -891,8 +882,9 @@ impl Custodian {
         let got = self.commit_reveal(b"rc/pcg-ver", &msg, false)?;
         let (mut s, mut cv) = (Ext5::ZERO, 0u64);
         for v in &got {
-            s = s.add(Ext5::from_bytes(&v[..40]));
-            cv = field::add(cv, u64::from_le_bytes(v[40..48].try_into().unwrap()));
+            if v.len() != 48 { return Err(invalid("PCG verification frame length")); }
+            s = s.add(Ext5::from_bytes(&v[..40])?);
+            cv = field::add(cv, field::decode_fp(&v[40..])?);
         }
         let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
         let ok = s == Ext5::ZERO && cv == 0;
@@ -947,10 +939,7 @@ impl RevocationProof {
             commits[i] = r.bytes()?.try_into().map_err(|_| invalid("commit len"))?;
             for k in 0..4 {
                 let raw = r.bytes()?;
-                if raw.len() != 40 || raw.chunks_exact(8).any(|c| u64::from_le_bytes(c.try_into().unwrap()) >= P61) {
-                    return Err(invalid("bad ext5"));
-                }
-                pi[i][k] = Ext5::from_bytes(raw);
+                pi[i][k] = Ext5::from_bytes(raw)?;
             }
             transcript_tags[i] = r.bytes()?.try_into().map_err(|_| invalid("tag len"))?;
         }
@@ -976,30 +965,31 @@ impl RevocationProof {
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        Self::try_from_bytes(b).ok()
+    }
+
+    pub fn try_from_bytes(b: &[u8]) -> Result<Self, field::DecodeError> {
         if b.len() != REVOCATION_PROOF_BYTES {
-            return None;
+            return Err(field::DecodeError::InvalidLength);
         }
-        let realm = u64::from_le_bytes(b[0..8].try_into().ok()?);
-        let target = u64::from_le_bytes(b[8..16].try_into().ok()?);
+        let realm = u64::from_le_bytes(b[0..8].try_into()?);
+        let target = u64::from_le_bytes(b[8..16].try_into()?);
         let mut commits = [[0u8; 32]; 3];
         let mut pi = [[Ext5::ZERO; 4]; 3];
         let mut transcript_tags = [[0u8; 32]; 3];
         let mut off = 16;
         for i in 0..3 {
-            commits[i] = b[off..off + 32].try_into().ok()?;
+            commits[i] = b[off..off + 32].try_into()?;
             off += 32;
             for k in 0..4 {
                 let raw = &b[off..off + 40];
-                if raw.chunks_exact(8).any(|c| u64::from_le_bytes(c.try_into().unwrap()) >= P61) {
-                    return None;
-                }
-                pi[i][k] = Ext5::from_bytes(raw);
+                pi[i][k] = Ext5::from_bytes(raw)?;
                 off += 40;
             }
-            transcript_tags[i] = b[off..off + 32].try_into().ok()?;
+            transcript_tags[i] = b[off..off + 32].try_into()?;
             off += 32;
         }
-        Some(Self { realm, target, commits, pi, transcript_tags })
+        Ok(Self { realm, target, commits, pi, transcript_tags })
     }
 
     /// Strict verification over EVERY byte: non-zero distinct state commits, non-degenerate masked state,

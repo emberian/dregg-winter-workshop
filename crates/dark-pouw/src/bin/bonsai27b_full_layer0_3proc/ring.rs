@@ -169,19 +169,18 @@ pub mod ext2 {
         }
         out
     }
-    pub fn zm_ext2_dec(b: &[u8]) -> Vec<ZmExt2Mac> {
-        assert_eq!(b.len() % 32, 0, "malformed Ext2 MAC message: {} bytes", b.len());
+    pub fn zm_ext2_dec(b: &[u8]) -> Result<Vec<ZmExt2Mac>, WireError> {
+        if b.len() % 32 != 0 { return Err(WireError::InvalidLength); }
         b.chunks_exact(32)
-            .enumerate()
-            .map(|(i, c)| {
+            .map(|c| {
                 let p0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
                 let q0 = u64::from_le_bytes(c[8..16].try_into().unwrap());
                 let p1 = u64::from_le_bytes(c[16..24].try_into().unwrap());
                 let q1 = u64::from_le_bytes(c[24..32].try_into().unwrap());
                 if p0 >= P61 || q0 >= M61 || p1 >= P61 || q1 >= M61 {
-                    panic!("malformed Ext2 MAC message: element {i} = (({p0}, {q0}), ({p1}, {q1})) is not reduced");
+                    return Err(WireError::UnreducedElement);
                 }
-                ((p0, q0), (p1, q1))
+                Ok(((p0, q0), (p1, q1)))
             })
             .collect()
     }
@@ -358,7 +357,7 @@ pub trait Ring: Arith {
     fn enc(v: &[Self::E]) -> Vec<u8>;
     /// Decode a received message. [`Zm`] aborts on a word that is not a reduced element of its plane (an honest sender
     /// only sends reduced words); [`Fp61`] decodes as today's `dec_u64`.
-    fn dec(b: &[u8]) -> Vec<Self::E>;
+    fn dec(b: &[u8]) -> Result<Vec<Self::E>, WireError>;
     /// Append the words of `v` to a MAC-check stream.
     fn words(v: &[Self::E], out: &mut Vec<u64>);
     /// `Delta_i` (both planes' key parts at [`Zm`]); `p` must hold it (`i != p.id`).
@@ -389,7 +388,7 @@ impl Ring for Fp61 {
     fn enc(v: &[u64]) -> Vec<u8> {
         enc_u64(v)
     }
-    fn dec(b: &[u8]) -> Vec<u64> {
+    fn dec(b: &[u8]) -> Result<Vec<u64>, WireError> {
         dec_u64(b)
     }
     fn words(v: &[u64], out: &mut Vec<u64>) {
@@ -432,16 +431,15 @@ impl Ring for Zm {
         }
         out
     }
-    fn dec(b: &[u8]) -> Vec<(u64, u64)> {
-        assert_eq!(b.len() % 16, 0, "malformed two-plane message: {} bytes", b.len());
+    fn dec(b: &[u8]) -> Result<Vec<(u64, u64)>, WireError> {
+        if b.len() % 16 != 0 { return Err(WireError::InvalidLength); }
         b.chunks_exact(16)
-            .enumerate()
-            .map(|(i, c)| {
+            .map(|c| {
                 let (p, q) = (u64::from_le_bytes(c[..8].try_into().unwrap()), u64::from_le_bytes(c[8..].try_into().unwrap()));
                 if p >= P61 || q >= M61 {
-                    panic!("malformed two-plane message: element {i} = ({p}, {q}) is not reduced");
+                    return Err(WireError::UnreducedElement);
                 }
-                (p, q)
+                Ok((p, q))
             })
             .collect()
     }
@@ -692,7 +690,7 @@ pub trait AuthRing: Arith {
     fn wire_lin(a: &Aw<Self>, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> Aw<Self>;
 
     fn enc(v: &[Self::E]) -> Vec<u8>;
-    fn dec(b: &[u8]) -> Vec<Self::E>;
+    fn dec(b: &[u8]) -> Result<Vec<Self::E>, WireError>;
     fn words(v: &[Self::E], out: &mut Vec<u64>);
 
     fn mac_zero() -> Self::Mac {
@@ -709,7 +707,7 @@ pub trait AuthRing: Arith {
         a.iter().zip(b).map(|(&x, &y)| Self::mac_sub(x, y)).collect()
     }
     fn mac_enc(v: &[Self::Mac]) -> Vec<u8>;
-    fn mac_dec(b: &[u8]) -> Vec<Self::Mac>;
+    fn mac_dec(b: &[u8]) -> Result<Vec<Self::Mac>, WireError>;
     fn mac_rands(s: &mut Stream, n: usize) -> Vec<Self::Mac>;
     fn mac_words(v: &[Self::Mac], out: &mut Vec<u64>);
     fn key_mac(p: &Party, i: usize) -> Self::Mac;
@@ -778,7 +776,7 @@ impl<R: Ring> AuthRing for R {
     fn enc(v: &[Self::E]) -> Vec<u8> {
         <R as Ring>::enc(v)
     }
-    fn dec(b: &[u8]) -> Vec<Self::E> {
+    fn dec(b: &[u8]) -> Result<Vec<Self::E>, WireError> {
         <R as Ring>::dec(b)
     }
     fn words(v: &[Self::E], out: &mut Vec<u64>) {
@@ -803,7 +801,7 @@ impl<R: Ring> AuthRing for R {
     fn mac_enc(v: &[Self::Mac]) -> Vec<u8> {
         <R as Ring>::enc(v)
     }
-    fn mac_dec(b: &[u8]) -> Vec<Self::Mac> {
+    fn mac_dec(b: &[u8]) -> Result<Vec<Self::Mac>, WireError> {
         <R as Ring>::dec(b)
     }
     fn mac_rands(s: &mut Stream, n: usize) -> Vec<Self::Mac> {
@@ -898,7 +896,7 @@ impl AuthRing for ZmExt2 {
     fn enc(v: &[(u64, u64)]) -> Vec<u8> {
         <Zm as Ring>::enc(v)
     }
-    fn dec(b: &[u8]) -> Vec<(u64, u64)> {
+    fn dec(b: &[u8]) -> Result<Vec<(u64, u64)>, WireError> {
         <Zm as Ring>::dec(b)
     }
     fn words(v: &[(u64, u64)], out: &mut Vec<u64>) {
@@ -923,7 +921,7 @@ impl AuthRing for ZmExt2 {
     fn mac_enc(v: &[ZmExt2Mac]) -> Vec<u8> {
         ext2::zm_ext2_enc(v)
     }
-    fn mac_dec(b: &[u8]) -> Vec<ZmExt2Mac> {
+    fn mac_dec(b: &[u8]) -> Result<Vec<ZmExt2Mac>, WireError> {
         ext2::zm_ext2_dec(b)
     }
     fn mac_rands(s: &mut Stream, n: usize) -> Vec<ZmExt2Mac> {
@@ -1741,4 +1739,17 @@ mod tests {
             assert_eq!(fast.m, slow.m);
         }
     }
+}
+
+#[test]
+fn rejects_noncanonical_values_and_mac_coordinates() {
+    let word = 13u64.wrapping_neg().to_le_bytes();
+    assert_eq!(<Fp61 as Ring>::dec(&word), Err(WireError::UnreducedElement));
+    for i in 0..4 {
+        let mut frame = [0; 32];
+        frame[8*i..8*i+8].copy_from_slice(&word);
+        assert_eq!(ext2::zm_ext2_dec(&frame), Err(WireError::UnreducedElement));
+        assert_eq!(<Zm as Ring>::dec(&frame), Err(WireError::UnreducedElement));
+    }
+    assert_eq!(<Zm as Ring>::dec(&[0; 15]), Err(WireError::InvalidLength));
 }
