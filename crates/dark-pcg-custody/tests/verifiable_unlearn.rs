@@ -243,6 +243,16 @@ fn rejects_erasure_receipt_zeros_and_every_byte_flip() {
     let rc = m.owner.revoke_episode(20, 5).unwrap().receipt;
     assert_eq!(rc.verify(&custodians, &prev_commits), Ok(()));
 
+    let mut noncanonical_scalar = rc.clone();
+    noncanonical_scalar.signatures[0][32..].fill(0xff);
+    assert_eq!(noncanonical_scalar.verify(&custodians, &prev_commits), Err(ErasureReject::InvalidSignature));
+    let mut small_order_key = rc.clone();
+    let mut keys = custodians;
+    keys[0] = [0; 32];
+    keys[0][0] = 1;
+    small_order_key.custodian_pks = keys;
+    assert_eq!(small_order_key.verify(&keys, &prev_commits), Err(ErasureReject::InvalidSignature));
+
     // Perturbing pi (even with recomputed tags) hits ValueRelation / MacRelation / StateMacCheck.
     for (i, k, want) in [
         (0, 0, ErasureReject::ValueRelation),
@@ -269,6 +279,43 @@ fn rejects_erasure_receipt_zeros_and_every_byte_flip() {
         };
         assert!(rejected, "byte offset {pos} of ErasureReceipt was ignored by verify()!");
     }
+    m.close();
+}
+
+#[test]
+fn invalid_returned_attestation_preserves_the_owner_chain_head() {
+    use dark_pcg_custody::wire::Link;
+    use std::os::unix::net::UnixStream;
+
+    let mut m = mesh();
+    ingest_all(&mut m.owner, 55, &episodes(), &[1]);
+    let prior = m.owner.realm_state_commits(55);
+    let (front, back) = UnixStream::pair().unwrap();
+    let mut peer = std::mem::replace(&mut m.owner.links[0], Link::new(front));
+    let relay = std::thread::spawn(move || {
+        let mut proxy = Link::new(back);
+        peer.send(&proxy.recv().unwrap()).unwrap();
+        let mut response = peer.recv().unwrap();
+        *response.last_mut().unwrap() ^= 1;
+        proxy.send(&response).unwrap();
+        peer
+    });
+    assert!(m.owner.revoke_episode(55, 1).is_err());
+    assert_eq!(m.owner.realm_state_commits(55), prior);
+    m.owner.links[0] = relay.join().unwrap();
+    m.close();
+}
+
+#[test]
+fn refresh_accepts_full_width_remaining_episode_ids() {
+    let ep = episodes();
+    let mut m = mesh();
+    ingest_all(&mut m.owner, 56, &ep, &[1]);
+    let payload = IngestPayload::honest(&ep.x[&2], &ep.t[&2]);
+    m.owner.ingest(56, u64::MAX, &payload).unwrap().verdict.unwrap();
+    let prior = m.owner.realm_state_commits(56).unwrap();
+    let rc = m.owner.revoke_episode(56, 1).unwrap().receipt;
+    rc.verify(&m.owner.custodian_pks(), &prior).unwrap();
     m.close();
 }
 
@@ -362,7 +409,10 @@ fn faulty_revocation(f: Fault) {
     assert_eq!(rv.receipt.signatures[0], [0u8; 64]);
     assert_eq!(rv.receipt.signatures[2], [0u8; 64]);
     assert_eq!(rv.custodian_ok, [false; 3]);
-    m.close();
+    assert_eq!(o.realm_state_commits(30), Some(prev_commits));
+    for snapshot in m.close_with_snapshots() {
+        assert!(snapshot[&30].table.contains_key(&3), "failed revocation removed the live episode");
+    }
 }
 
 #[test]
