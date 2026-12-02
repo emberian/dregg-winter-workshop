@@ -153,6 +153,8 @@ fn distinct_witnesses_for_same_public_statement_produce_indistinguishable_unifor
 /// column became its own block of the batch, when the public entry points moved to
 /// `psi_group_size` bus terms per committed inverse, and when `dsig-whir` moved to 400-bit (`50 B`)
 /// Merkle trees with 16-bit PoW grinding, leaf syndrome compression, and staggered single-tree pairs.
+/// The current pins include the wider blinding faces on short tables and the smaller projection's
+/// coefficient cap in unequal WHIR merges.
 fn seeded_digests(k: Option<usize>) -> [String; 2] {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let digest = |w: &dsig_piop::Witness<'_>, seed: u8| {
@@ -188,8 +190,8 @@ fn seeded_proof_bytes_are_pinned() {
     assert_eq!(
         seeded_digests(None),
         [
-            "59db1c21713cce8a9e1426f200beacd50433ffd7e86deeb5e01796d30aa71903",
-            "26ed985b0da93a6cd8a512774eef2468ebbaa66a15a90cf9f26e6e5c3bb975fe",
+            "c35a2a025a1ea35d60e1a3a1f53c8c431dd6f28f845fb3b2064992b3ceee6c9d",
+            "5a8f7bd8cdb3d7b4f600c07af7d47480e927a47bee26ffa2715b572ea4c7808c",
         ]
     );
 }
@@ -201,7 +203,77 @@ fn group_of_one_reproduces_the_per_term_proof_bytes() {
         seeded_digests(Some(1)),
         [
             "9299734e128255160dbe184cd441a6b40ecebed98beb945c60563c1bfe33a5d6",
-            "32b50c07c46034033e8f9582525dda3b0b98e840894b3abdca5184ab75f68d8b",
+            "a9ba203d4017b07ead3f602d45754834801501ee596d8a1fc6d02ae2ad2a9863",
         ]
     );
+}
+
+#[path = "../../dsig-field/test-support/rank.rs"]
+mod linear_algebra;
+
+fn check_opening_rank(rows: usize, points: &[Vec<Ext5>]) {
+    let matrix: Vec<Vec<Fp>> = points.iter().flat_map(|pt| {
+        let weights = dsig_field::poly::eq_table(pt);
+        (0..5).map(move |l| weights.iter().map(|w| w.0[l]).collect::<Vec<_>>())
+    }).collect();
+    // The blinding columns alone span the entire output. Thus *every* change
+    // to the original rows can be cancelled, even when all openings are joined.
+    let blind_rank = linear_algebra::rank(matrix.clone(), rows);
+    assert_eq!(blind_rank, 5 * points.len());
+    assert_eq!(linear_algebra::rank(matrix, 0), blind_rank);
+}
+
+#[test]
+fn joint_openings_hide_every_original_cell_in_pinned_descriptors() {
+    use dsig_piop::zk::blinded_column_vars;
+    let mut rng = XofRng::from_seed([74; 32]);
+    let descriptors: &[(&[u8], &str, &str)] = &[
+        (include_bytes!("../../dsig-realcrypto/descriptors/p256_ecdsa_a_linked.dsig.cbor"),
+         "91bc87e8b1a536ed7539f1501791c0136db2eb30355ef821b916a6f0684a37a8", "key"),
+        (include_bytes!("../../dsig-certs/descriptors/nfa_absence_akia.dsig.cbor"),
+         "4c96e225acbe0b416d53b2f46426a7731a638a13f300c50ad213febe99441c89", "bnd"),
+        (include_bytes!("../../dsig-agg/descriptors/guardrail_turn.dsig.cbor"),
+         "2944558460a846d7b442315884a6f4a48f8ffd52fc865756f608ed316e0e8d26", "turn"),
+    ];
+    let mut check = |n| {
+        let points: Vec<_> = (0..3).map(|_| (0..blinded_column_vars(n)).map(|_| rng.ext5()).collect()).collect();
+        check_opening_rank(1 << n, &points);
+    };
+    for &(bytes, pin, small) in descriptors {
+        let desc = load(bytes, pin);
+        assert_eq!(desc.table(small).unwrap().1.log_rows(), 1);
+        for table in desc.tables() {
+            check(table.log_rows());
+        }
+    }
+    // Also exercise four-row columns independently of the current descriptor inventory.
+    check(2);
+}
+
+#[test]
+fn joint_rank_of_replayed_column_and_inverse_openings() {
+    use std::collections::BTreeMap;
+    let desc = load(DETVPA_CBOR, DETVPA_PIN);
+    let w = detvpa_witness(&desc, r#"{"a":"secret"}"#, 6..12);
+    let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([62; 32]), &mut Transcript::new(PROTOCOL)).unwrap();
+    let claims = dsig_piop::zk::verify_zk_unopened(&w.public_inputs(), &proof, &mut Transcript::new(PROTOCOL)).unwrap();
+    let mut columns = BTreeMap::new();
+    for c in claims.columns {
+        columns.entry((c.table, c.column)).or_insert_with(Vec::new).push(c.point);
+    }
+    let mut inverses = BTreeMap::new();
+    for c in claims.psi {
+        inverses.entry((c.group, c.limb)).or_insert_with(Vec::new).push(c.point);
+    }
+    assert!(columns.values().any(|p| p.len() >= 2));
+    assert!(inverses.values().any(|p| p.len() == 2));
+    for ((table, _), mut points) in columns {
+        // An eval check and a bus may repeat the same channel point.
+        points.dedup();
+        check_opening_rank(desc.tables()[table].rows(), &points);
+    }
+    for points in inverses.values() {
+        // Discard the entire first quarter, which contains every original row.
+        check_opening_rank(1 << (points[0].len() - 2), points);
+    }
 }

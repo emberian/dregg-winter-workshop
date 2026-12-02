@@ -7,6 +7,13 @@
 // with hash_node = one 12-round permutation on left(50) | right(50) | 0x1B | 0.. | 0x80, exactly
 // dsig_field::keccak::hash_node. Digests are 7 u64 words (bytes 50..56 zero).
 
+// The 32-byte salted tree prefixes both children with its salt and heap index.
+#ifdef TREE_SALTED
+#define DIGEST_WORDS 4u
+#else
+#define DIGEST_WORDS 7u
+#endif
+
 #include "include/keccak.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -26,12 +33,29 @@ void main() {
         return;
     }
     uint p = pc.first + k;
-    uint lb = (2u * p) * 7u;
-    uint rb = (2u * p + 1u) * 7u;
+    uint lb = (2u * p) * DIGEST_WORDS;
+    uint rb = (2u * p + 1u) * DIGEST_WORDS;
     uint64_t a[25];
     [[unroll]] for (uint w = 0u; w < 25u; ++w) {
         a[w] = 0ul;
     }
+#ifdef TREE_SALTED
+    a[0] = nodes[0];
+    a[1] = nodes[1];
+    a[2] = nodes[2];
+    a[3] = nodes[3];
+    a[4] = uint64_t(p);
+    a[5] = nodes[lb + 0u];
+    a[6] = nodes[lb + 1u];
+    a[7] = nodes[lb + 2u];
+    a[8] = nodes[lb + 3u];
+    a[9] = nodes[rb + 0u];
+    a[10] = nodes[rb + 1u];
+    a[11] = nodes[rb + 2u];
+    a[12] = nodes[rb + 3u];
+    a[13] = uint64_t(pc.domain);
+    a[16] = 0x8000000000000000ul;
+#else
     // Left digest: bytes 0..50 -> lanes 0..5 and the low 2 bytes of lane 6.
     [[unroll]] for (uint w = 0u; w < 7u; ++w) {
         a[w] = nodes[lb + w];
@@ -48,10 +72,17 @@ void main() {
     // Byte 100 = lane 12, byte 4: the domain byte. Byte 135: 0x80.
     a[12] ^= uint64_t(pc.domain) << 32;
     a[16] ^= 0x8000000000000000ul;
+#endif
     keccak_p(a, 12u);
-    uint ob = p * 7u;
+    uint ob = p * DIGEST_WORDS;
+#ifdef TREE_SALTED
+    [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+        nodes[ob + w] = a[w];
+    }
+#else
     [[unroll]] for (uint w = 0u; w < 6u; ++w) {
         nodes[ob + w] = a[w];
     }
     nodes[ob + 6u] = a[6] & 0xFFFFul;
+#endif
 }

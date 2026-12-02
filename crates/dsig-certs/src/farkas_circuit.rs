@@ -108,8 +108,7 @@ impl FarkasCircuit {
         fits.then_some(y)
     }
 
-    fn public_columns(&self, system: &[Inequality]) -> Vec<(String, Vec<Fp>)> {
-        let sys = self.padded_system(system).expect("system fits the descriptor");
+    fn public_columns(&self, sys: &[(Vec<i128>, i128)]) -> Vec<(String, Vec<Fp>)> {
         let mut cols: Vec<(String, Vec<Fp>)> =
             (0..self.vars).map(|j| (format!("a{j}"), sys.iter().map(|(a, _)| int_fp(a[j])).collect())).collect();
         cols.push(("b".into(), sys.iter().map(|&(_, b)| int_fp(b)).collect()));
@@ -121,7 +120,7 @@ impl FarkasCircuit {
         assert_eq!(y.len(), self.rows, "one multiplier per row");
         let sys = self.padded_system(system).expect("system fits the descriptor");
         let mut w = Witness::new(&self.desc);
-        for (c, v) in self.public_columns(system) {
+        for (c, v) in self.public_columns(&sys) {
             w.set("row", &c, v).expect("public column");
         }
         let range = 1usize << self.range_bits;
@@ -182,8 +181,9 @@ impl FarkasCircuit {
     }
 
     pub fn verify(&self, system: &[Inequality], proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
+        let sys = self.padded_system(system).ok_or(ZkVerifyError::Shape)?;
         let mut p = PublicInputs::new(&self.desc);
-        for (c, v) in self.public_columns(system) {
+        for (c, v) in self.public_columns(&sys) {
             p.set("row", &c, v).map_err(ZkVerifyError::PublicInputs)?;
         }
         verify_zk_closed(&p, proof, &mut Transcript::new(PROTOCOL))

@@ -30,6 +30,8 @@ pub enum WitnessError {
     /// the drawn challenges, so the hiding prover's blinded inverse of it (or of a product of
     /// denominators that includes it) does not exist.
     BusDenominatorZero { table: String, row: usize },
+    /// The joint opening challenges did not give a full-rank map on the column blinders.
+    DegenerateOpening { table: String },
 }
 
 /// `[table][column] -> values`; unassigned columns are empty.

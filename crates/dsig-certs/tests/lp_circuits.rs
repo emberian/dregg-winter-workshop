@@ -32,7 +32,12 @@ fn tropical_honest_triangle_verifies() {
     assert_eq!((c.edge_capacity(), c.node_capacity(), c.half()), (16, 8, 512));
     let (s, a) = c.synthesize(&triangle(), 0, 2).expect("certificate");
     assert_eq!(s.cost, 4);
-    prove_verify(&c, &s, &a, 1).expect("honest proof verifies");
+    let proof = c.prove(&s, &a, &mut XofRng::from_seed([1; 32]));
+    c.verify(&s, &proof).expect("honest proof verifies");
+    let bad_goal = TropicalStatement { goal: usize::MAX, ..s.clone() };
+    assert_eq!(c.verify(&bad_goal, &proof), Err(ZkVerifyError::Shape));
+    let aliased_cost = TropicalStatement { cost: s.cost + i128::from(dsig_field::fp::P), ..s };
+    assert_eq!(c.verify(&aliased_cost, &proof), Err(ZkVerifyError::Shape));
 }
 
 #[test]
@@ -163,7 +168,9 @@ fn farkas_honest_guard_system_verifies() {
     assert_eq!((c.row_capacity(), c.var_capacity()), (8, 3));
     let y = c.synthesize(&guard_system()).expect("infeasible");
     assert!(check_farkas_unsat(&guard_system(), &y[..3]));
-    farkas(&c, &guard_system(), &y, 20).expect("honest proof verifies");
+    let proof = c.prove(&guard_system(), &y, &mut XofRng::from_seed([20; 32]));
+    c.verify(&guard_system(), &proof).expect("honest proof verifies");
+    assert_eq!(c.verify(&[row(&[], i128::MIN)], &proof), Err(ZkVerifyError::Shape));
     farkas(&c, &guard_system(), &pad(&[1, 1, 1]), 21).expect("Lean guard multipliers verify");
 }
 
