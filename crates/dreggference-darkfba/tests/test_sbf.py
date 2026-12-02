@@ -178,6 +178,36 @@ class DarkFba(unittest.TestCase):
         self.check_batch([(False, 5, 1), (True, 55, 2)], True)
         self.check_batch([(False, 55, 1), (True, 5, 1), (False, 0, 0)], True)
 
+    def test_bonded_size_and_opcode5_separation(self):
+        # Opcode 0 rejects 142-byte bonded accounts (must go through PDA-signed opcode 6 CPI).
+        bonded = Keypair()
+        self.client.allocate(bonded, 142, self.client.program)
+        self.client.call(
+            b"\0" + struct.pack("<H", 2) + bytes(32),
+            [meta(bonded.pubkey(), True, True)],
+            signers=[bonded],
+            error="InvalidInstructionData",
+        )
+        # Uninitialized 142-byte account can still reclaim rent via tag 3.
+        recipient = self.client.payer.pubkey()
+        self.client.call(
+            bytes([3]),
+            [meta(bonded.pubkey(), True, True), meta(recipient, True)],
+            signers=[bonded],
+        )
+        self.assertIsNone(self.client.vm.get_account(bonded.pubkey()))
+        # Opcode 6 rejects a non-PDA / wrong-owner source_record account.
+        bonded2, fake_rec = Keypair(), Keypair()
+        self.client.allocate(bonded2, 142, self.client.program)
+        self.client.allocate(fake_rec, 266, self.client.program)
+        fake_prog = Keypair().pubkey()
+        self.client.call(
+            bytes([6]) + struct.pack("<H", 2) + bytes(32) + bytes(fake_prog),
+            [meta(bonded2.pubkey(), True, True), meta(fake_rec.pubkey(), False, True)],
+            signers=[bonded2, fake_rec],
+            error="Custom(7)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

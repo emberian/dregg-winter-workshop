@@ -32,8 +32,8 @@ Options:
   --rpc-url <URL>               Override RPC URL (default: http://127.0.0.1:8899 or https://api.devnet.solana.com)
   --work-dir <DIR>              Directory for generated keypairs, logs, PID files, and peer bus
   --authority <KEYPAIR.json>    Use an existing funded authority keypair (recommended for devnet)
-  --prompt-file <PATH>          Optimistic signed-i40 rows (default: bundled Bonsai rows)
-  --mode <optimistic|eager-pq-vfhe>
+  --prompt-file <PATH>          Signed int8 matrix activation rows (M * 5120 bytes; default: bundled Bonsai int8 rows)
+  --mode <optimistic|eager-pq-vfhe|zero-custodian>
                                 Job mode (default: optimistic)
   --challenge-erasure           Issue a live ErasureChallenge and verify the 1,072 B 3-custodian
                                 Ed25519-attested ErasureReceipt on-chain before settlement

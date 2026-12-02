@@ -214,6 +214,7 @@ mod tests {
             model_id,
             registrar: [1; 32],
             ptq1_merkle_root: root,
+            batch_sumcheck_weight_root: [0; 32],
             dim_m: 128,
             dim_k: 256,
             dim_n: 256,

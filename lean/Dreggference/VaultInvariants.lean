@@ -157,12 +157,13 @@ structure PromptJobState where
   columnOpener : Digest32
   columnDeadline : UInt64
   slashedMask : UInt8
+  custodyHeads : Fin 3 → Digest32
 
 def promptJobWireLen : Nat :=
   8 + 8 + 32 + 8 + 2 + 32 + 1 + 8 + 32 * 3 + 32 * 2 + 8 * 2 + 32 + 1 + 32 * 2 + 64 +
-  8 * 3 + 1 + (1 + 2 + 600) * 2 + 2 + 73
+  8 * 3 + 1 + (1 + 2 + 600) * 2 + 2 + 73 + 96
 
-theorem promptJob_wire_len_exact : promptJobWireLen = 1742 := by decide
+theorem promptJob_wire_len_exact : promptJobWireLen = 1838 := by decide
 
 /-! ## 2. Exact Universal `u64` Settlement (`70/15/15`, `85/15/0`) & `50/50` Slash Conservation -/
 
@@ -996,7 +997,7 @@ theorem unmasked_cross_instruction_double_slash :
       ⟨1, pk0, 0, 0, .responded, zeroDigest32, 0,
        (fun i => match i with | ⟨0, _⟩ => pk0 | ⟨1, _⟩ => pk1 | ⟨2, _⟩ => pk2),
        pk0, pk0, 0, 10, zeroDigest32, 0, zeroDigest32, (fun _ => zeroDigest32),
-       0, 1, 1, 0, zeroDigest32, zeroDigest32, 0, 0⟩
+       0, 1, 1, 0, zeroDigest32, zeroDigest32, 0, 0, (fun _ => zeroDigest32)⟩
     ∃ j1 bAfterTile j2 bHardened,
       disputeWinningTileSlash 20 100 5 1 0 defaultSlashBps job0 bonds0 = some (j1, bAfterTile) ∧
       (bAfterTile 0).slashedCount = 1 ∧ (bAfterTile 0).bondedAmount = 50000 ∧
@@ -1018,7 +1019,7 @@ theorem unmasked_cross_instruction_double_slash :
     ⟨1, pk0, 0, 0, .responded, zeroDigest32, 0,
      (fun i => match i with | ⟨0, _⟩ => pk0 | ⟨1, _⟩ => pk1 | ⟨2, _⟩ => pk2),
      pk0, pk0, 0, 10, zeroDigest32, 0, zeroDigest32, (fun _ => zeroDigest32),
-     0, 1, 1, 0, zeroDigest32, zeroDigest32, 0, 0⟩
+     0, 1, 1, 0, zeroDigest32, zeroDigest32, 0, 0, (fun _ => zeroDigest32)⟩
   have hD : disputeWinningTileSlash 20 100 5 1 0 defaultSlashBps job0 bonds0 =
       some ({ (slashCommitteeMemberGuarded 0 defaultSlashBps 5 job0 bonds0).1 with status := .slashed },
             (slashCommitteeMemberGuarded 0 defaultSlashBps 5 job0 bonds0).2) := by
@@ -1372,11 +1373,11 @@ theorem sybil_cap_committee_capture_bounds
 /-! ## 6. Persisted `OperatorBond.last_custody_commit` & `(program_id, job_id)`-Bound Erasure Chaining -/
 
 def erasureCoreBytes         : Nat := 688
-def erasureLivenessBodyBytes : Nat := erasureCoreBytes + 64 -- 752 B (`processor.rs:1801`, reads heads from 3 bonds!)
+def erasureLivenessBodyBytes : Nat := erasureCoreBytes + 96 + 64 -- 848 B (`processor.rs:1863`: core || prev_commits[96] || sig[64])
 def erasureAttestedBytes     : Nat := erasureCoreBytes + 3 * 32 + 3 * 32 + 3 * 64 -- 1,072 B
 
 theorem erasure_wire_sizes_exact :
-    erasureLivenessBodyBytes = 752 ∧ erasureAttestedBytes = 1072 := by decide
+    erasureLivenessBodyBytes = 848 ∧ erasureAttestedBytes = 1072 := by decide
 
 /-- Exact domain string `"dreggference/erasure-attest/v4"` (`dreggference-wire/src/erasure.rs:30`). -/
 def erasureAttestDomainBytes : List UInt8 :=
@@ -1472,7 +1473,9 @@ def verifyChainedAgainstHeads (r : ErasureReceiptModel) (heads : Fin 3 → Diges
   (r.commits 0 != zeroDigest32 && r.commits 1 != zeroDigest32 && r.commits 2 != zeroDigest32) &&
   (r.commits 0 != heads 0 && r.commits 1 != heads 1 && r.commits 2 != heads 2)
 
-/-- A member opens the receipt committed by this job and releases its own liability. -/
+/-- A member opens the receipt committed by this job against `job.custodyHeads` (persisted on-chain
+    at `POST_RESPONSE`, never self-comparing `r.prevCommits`), releases its own liability, and on
+    the 3rd signature advances all 3 operators' persisted `lastCustodyCommit` heads. -/
 def postLivenessStep
     (H : List UInt8 → Digest32)
     (sigVerify : Digest32 → Digest32 → Digest32 → Bool)
@@ -1482,15 +1485,14 @@ def postLivenessStep
     (member : Fin 3) (r : ErasureReceiptModel) (sig : Digest32)
     (job : PromptJobState) (bonds : Fin 3 → OperatorBond) :
     Option (PromptJobState × (Fin 3 → OperatorBond)) :=
-  let heads := r.prevCommits
-  let digest := erasureAttestDigest H programId job.jobId heads r
+  let digest := erasureAttestDigest H programId job.jobId r.prevCommits r
   if now < deadline &&
      decide (job.status = .challenged) &&
      job.livenessCommitments member == zeroDigest32 &&
      digest == job.settledRoot &&
      r.realm == job.jobId &&
      r.target == job.jobId &&
-     verifyChainedAgainstHeads r heads &&
+     verifyChainedAgainstHeads r job.custodyHeads &&
      sigVerify (job.committee member) digest sig &&
      (bonds member).activeChallenges != 0 then
     let bondsRel : Fin 3 → OperatorBond := fun j =>
@@ -1500,16 +1502,20 @@ def postLivenessStep
     let allDone : Bool :=
       newHeads 0 != zeroDigest32 && newHeads 1 != zeroDigest32 && newHeads 2 != zeroDigest32
     if allDone then
+      let bondsFinal : Fin 3 → OperatorBond := fun j =>
+        { bondsRel j with lastCustodyCommit := newHeads j }
       some ({ job with
         livenessCommitments := newHeads
         settledRoot := settledRootFn newHeads
         erasureResolved := 1
-        status := .responded }, bondsRel)
+        status := .responded }, bondsFinal)
     else
       some ({ job with livenessCommitments := newHeads }, bondsRel)
   else none
 
-/-- A complete certificate clears the liabilities still outstanding for this job. -/
+/-- A complete certificate checks `verifyChainedAgainstHeads r job.custodyHeads` (anchored on-chain
+    at `POST_RESPONSE`), clears remaining liabilities, and advances every operator's
+    `lastCustodyCommit` to `r.commits i`. -/
 def submitErasureReceiptStep
     (H : List UInt8 → Digest32)
     (sigVerify : Digest32 → Digest32 → Digest32 → Bool)
@@ -1519,31 +1525,35 @@ def submitErasureReceiptStep
     (r : ErasureReceiptModel)
     (job : PromptJobState) (bonds : Fin 3 → OperatorBond) :
     Option (PromptJobState × (Fin 3 → OperatorBond)) :=
-  let heads := r.prevCommits
-  let digest := erasureAttestDigest H programId job.jobId heads r
+  let digest := erasureAttestDigest H programId job.jobId r.prevCommits r
   if now < deadline &&
      decide (job.status = .challenged) &&
      job.erasureResolved == 0 &&
      digest == job.settledRoot &&
      r.realm == job.jobId &&
      r.target == job.jobId &&
-     verifyChainedAgainstHeads r heads &&
+     verifyChainedAgainstHeads r job.custodyHeads &&
      (r.custodianPks 0 == job.committee 0 && r.custodianPks 1 == job.committee 1 &&
       r.custodianPks 2 == job.committee 2) &&
      sigVerify (job.committee 0) digest (r.sigs 0) &&
      sigVerify (job.committee 1) digest (r.sigs 1) &&
      sigVerify (job.committee 2) digest (r.sigs 2) &&
      decide (∀ i, job.livenessCommitments i = zeroDigest32 → (bonds i).activeChallenges ≠ 0) then
-    let bondsAdv := fun i => if job.livenessCommitments i = zeroDigest32 then
-      { bonds i with activeChallenges := (bonds i).activeChallenges - 1 } else bonds i
+    let bondsAdv := fun i =>
+      if job.livenessCommitments i = zeroDigest32 then
+        { bonds i with
+          activeChallenges := (bonds i).activeChallenges - 1
+          lastCustodyCommit := r.commits i }
+      else
+        { bonds i with lastCustodyCommit := r.commits i }
     some ({ job with
       settledRoot := settledRootFn r.commits
       erasureResolved := 1
       status := .responded }, bondsAdv)
   else none
 
-/-- **Apex Theorem 4E-1 — Hardened `POST_LIVENESS` Independent Liability Release
-    (`postLiveness_releases_member_liability`)**. -/
+/-- **Apex Theorem 4E-1 — Hardened `POST_LIVENESS` Anchored Custody-Head Chaining & Independent
+    Liability Release (`postLiveness_releases_member_liability`)**. -/
 theorem postLiveness_releases_member_liability
     (H : List UInt8 → Digest32)
     (sigVerify : Digest32 → Digest32 → Digest32 → Bool)
@@ -1555,13 +1565,14 @@ theorem postLiveness_releases_member_liability
       some (job', bonds')) :
     (bonds' member).bondedAmount = (bonds member).bondedAmount ∧
     (bonds' member).activeChallenges + 1 = (bonds member).activeChallenges ∧
+    r.prevCommits member = job.custodyHeads member ∧
     job'.livenessCommitments member ≠ zeroDigest32 ∧
-    job'.livenessCommitments member ≠ r.prevCommits member ∧
+    job'.livenessCommitments member ≠ job.custodyHeads member ∧
     member ∉ timeoutSlashSet job'.livenessCommitments ∧
     ((∀ i : Fin 3, job'.livenessCommitments i ≠ zeroDigest32) →
       job'.erasureResolved = 1 ∧ job'.status = .responded ∧
       job'.settledRoot = settledRootFn job'.livenessCommitments ∧
-      ∀ i : Fin 3, (bonds' i).lastCustodyCommit = (bonds i).lastCustodyCommit) := by
+      ∀ i : Fin 3, (bonds' i).lastCustodyCommit = job'.livenessCommitments i) := by
   unfold postLivenessStep at hOk
   dsimp only [] at hOk
   split at hOk
@@ -1570,10 +1581,12 @@ theorem postLiveness_releases_member_liability
     rcases hGuard with ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, _⟩, _⟩, hChained⟩, _⟩, hActNz⟩
     unfold verifyChainedAgainstHeads at hChained
     simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq] at hChained
-    rcases hChained with ⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, ⟨⟨hNz0, hNz1⟩, hNz2⟩⟩, ⟨⟨hCh0, hCh1⟩, hCh2⟩⟩
+    rcases hChained with ⟨⟨⟨⟨⟨_, _⟩, _⟩, ⟨⟨hPrev0, hPrev1⟩, hPrev2⟩⟩, ⟨⟨hNz0, hNz1⟩, hNz2⟩⟩, ⟨⟨hCh0, hCh1⟩, hCh2⟩⟩
+    have hMemPrev : r.prevCommits member = job.custodyHeads member := by
+      match member with | ⟨0, _⟩ => exact hPrev0 | ⟨1, _⟩ => exact hPrev1 | ⟨2, _⟩ => exact hPrev2
     have hMemNz : r.commits member ≠ zeroDigest32 := by
       match member with | ⟨0, _⟩ => exact hNz0 | ⟨1, _⟩ => exact hNz1 | ⟨2, _⟩ => exact hNz2
-    have hMemFresh : r.commits member ≠ r.prevCommits member := by
+    have hMemFresh : r.commits member ≠ job.custodyHeads member := by
       match member with
       | ⟨0, _⟩ => exact hCh0
       | ⟨1, _⟩ => exact hCh1
@@ -1585,15 +1598,14 @@ theorem postLiveness_releases_member_liability
         (if (2 : Fin 3) = member then r.commits member else job.livenessCommitments 2) != zeroDigest32) = true
     · simp only [hAll, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hOk
       rcases hOk with ⟨rfl, rfl⟩
-      refine ⟨by simp, by simp [hSubAdd], ?_, ?_, ?_, fun _ => ⟨rfl, rfl, rfl, ?_⟩⟩
+      refine ⟨by simp, by simp [hSubAdd], hMemPrev, ?_, ?_, ?_, fun _ => ⟨rfl, rfl, rfl, ?_⟩⟩
       · simpa using hMemNz
       · simpa using hMemFresh
       · simp [timeoutSlashSet, List.mem_filter, hMemNz]
-      · intro i
-        by_cases hi : i = member <;> simp [hi]
+      · intro i; rfl
     · simp only [hAll, Bool.false_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hOk
       rcases hOk with ⟨rfl, rfl⟩
-      refine ⟨by simp, by simp [hSubAdd], ?_, ?_, ?_, ?_⟩
+      refine ⟨by simp, by simp [hSubAdd], hMemPrev, ?_, ?_, ?_, ?_⟩
       · simpa using hMemNz
       · simpa using hMemFresh
       · simp [timeoutSlashSet, List.mem_filter, hMemNz]
@@ -1614,23 +1626,38 @@ theorem unanswered_member_remains_in_timeout_slash_set
     rcases hCases with rfl | rfl | rfl <;> simp
   simpa [timeoutSlashSet, List.mem_filter, hUnanswered] using hIn
 
-/-- Receipt verification for another job cannot roll back a newer operator checkpoint. -/
-theorem full_receipt_preserves_checkpoints
+/-- Full receipt verification anchors `r.prevCommits = job.custodyHeads` (never self-comparing),
+    forbids stale replay (`r.commits i ≠ job.custodyHeads i`), and advances all 3 operators'
+    persisted `lastCustodyCommit` heads to `r.commits i`. -/
+theorem full_receipt_advances_custody_commits
     (H : List UInt8 → Digest32) (verify : Digest32 → Digest32 → Digest32 → Bool)
     (root : (Fin 3 → Digest32) → Digest32) (prog : Digest32) (now dl : UInt64)
     (r : ErasureReceiptModel) (job job' : PromptJobState) (before after : Fin 3 → OperatorBond)
     (h : submitErasureReceiptStep H verify root prog now dl r job before = some (job', after)) :
-    job'.erasureResolved = 1 ∧ ∀ i, (after i).lastCustodyCommit = (before i).lastCustodyCommit ∧
+    job'.erasureResolved = 1 ∧
+    ∀ i, r.prevCommits i = job.custodyHeads i ∧
+      r.commits i ≠ job.custodyHeads i ∧
+      (after i).lastCustodyCommit = r.commits i ∧
       (after i).activeChallenges = (if job.livenessCommitments i = zeroDigest32 then
         (before i).activeChallenges - 1 else (before i).activeChallenges) := by
   unfold submitErasureReceiptStep at h
   dsimp only [] at h
   split at h
-  · injection h with he
+  · rename_i hGuard
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hGuard
+    have hChained := hGuard.1.1.1.1.1.2
+    unfold verifyChainedAgainstHeads at hChained
+    simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq] at hChained
+    rcases hChained with ⟨⟨⟨⟨⟨_, _⟩, _⟩, ⟨⟨hPrev0, hPrev1⟩, hPrev2⟩⟩, _⟩, ⟨⟨hCh0, hCh1⟩, hCh2⟩⟩
+    injection h with he
     cases he
     refine ⟨rfl, ?_⟩
     intro i
-    by_cases hi : job.livenessCommitments i = zeroDigest32 <;> simp [hi]
+    have hP : r.prevCommits i = job.custodyHeads i := by
+      match i with | ⟨0, _⟩ => exact hPrev0 | ⟨1, _⟩ => exact hPrev1 | ⟨2, _⟩ => exact hPrev2
+    have hC : r.commits i ≠ job.custodyHeads i := by
+      match i with | ⟨0, _⟩ => exact hCh0 | ⟨1, _⟩ => exact hCh1 | ⟨2, _⟩ => exact hCh2
+    by_cases hi : job.livenessCommitments i = zeroDigest32 <;> simp [hi, hP, hC]
   · cases h
 
 /-- Different programs and job IDs select different attestation preimages. -/
@@ -1818,25 +1845,56 @@ def protocolConfigV3Len : Nat := 8 + 32 * 6 + 2 * 4 + 8 * 6 + 4 + 2
 /-- Exact wire length of `FbaBatchRecord` (`DRGFBA01`, `dreggference-wire/src/protocol.rs`). -/
 def fbaBatchRecordLen : Nat := 8 + 32 * 5 + 2 + 32 + 8 * 3 + 3 + 4 + 32 + 1
 
+/-- Exact wire length of `ModelRecord` (`DRGMODL1`, including `batch_sumcheck_weight_root`). -/
+def modelRecordLen : Nat := 8 + 8 + 32 * 4 + 4 * 4 + 1 + 2 + 1
+
 theorem unified_account_wire_lengths_exact :
-    protocolConfigV3Len = 262 ∧ fbaBatchRecordLen = 266 := by
+    protocolConfigV3Len = 262 ∧ fbaBatchRecordLen = 266 ∧ modelRecordLen = 164 := by
   decide
 
 /-- Exact `SubmitPrompt` escrow gate (`dreggference-program/src/processor.rs`):
-    - Paid `EagerPqVfhe` is permitted ONLY when `promptIsCid = 1` (bound to `SETTLE_FROM_BATCH_SUMCHECK`).
-    - Unbound inline `EagerPqVfhe` diagnostics (`promptIsCid = 0`) MUST have `escrowAmount = 0`.
-    - `Optimistic` jobs MUST have `escrowAmount > 0`. -/
+    - Mode 0 (`Optimistic`): requires `escrowAmount > 0`.
+    - Mode 1 (`EagerPqVfhe`): paid allowed only when `promptIsCid = 1`; inline (`0`) requires `0`.
+    - Mode 2 (`ZeroCustodian`): requires `promptIsCid = 1` and `escrowAmount > 0`. -/
 def submitPromptEscrowGuard (mode promptIsCid : UInt8) (escrowAmount : Nat) : Bool :=
   if mode == 1 then
     if promptIsCid == 0 then escrowAmount == 0 else true
   else if mode == 0 then
     0 < escrowAmount
+  else if mode == 2 then
+    promptIsCid == 1 && 0 < escrowAmount
   else false
 
 theorem eager_inline_requires_zero_escrow (escrowAmount : Nat) :
     submitPromptEscrowGuard 1 0 escrowAmount = true ↔ escrowAmount = 0 := by
   unfold submitPromptEscrowGuard
   simp
+
+/-- **Apex Theorem 4F — Zero-Custodian Sovereign Payout Conservation (`85/15` SOL/SPL, `100/0` `$DREGG`)
+    (`zero_custodian_split_conserves_and_zero_surcharge_on_dregg`)**:
+    Setting `custodianBps = 0` routes the 15% custodian share straight to the GPU worker:
+    exact lamport/unit conservation for all `u64`, zero custodian payouts, and 100% GPU payout
+    (net of creator royalty) with 0% treasury surcharge on `$DREGG`! -/
+theorem zero_custodian_split_conserves_and_zero_surcharge_on_dregg
+    (totalAmount : Nat) (hU64 : totalAmount ≤ u64Max)
+    (paymentMint : List UInt8) (treasuryBps royaltyBps : Nat)
+    (hRoy : royaltyBps ≤ bpsDenom) (hTreas : treasuryBps ≤ bpsDenom) :
+    let s := computeSettlementSplit totalAmount paymentMint 0 treasuryBps royaltyBps
+    s.totalSum = totalAmount ∧
+    s.custodianTotal = 0 ∧
+    (paymentMint = dreggMintBytes →
+      s.treasuryPayout = 0 ∧ s.gpuPayout = totalAmount - s.creatorRoyalty) := by
+  intro s
+  have hBase := payout_split_conserves_lamports totalAmount hU64 paymentMint 0 treasuryBps royaltyBps
+    hRoy (by omega)
+  refine ⟨hBase.2.1, ?_, ?_⟩
+  · simp [s, computeSettlementSplit, SettlementSplit.custodianTotal]
+  · intro hDregg
+    have hT0 : s.treasuryPayout = 0 := hBase.2.2.2.2.2.2.2.2.2 hDregg
+    have hCT : s.custodianTotal = 0 := by simp [s, computeSettlementSplit, SettlementSplit.custodianTotal]
+    have hSum : s.totalSum = totalAmount := hBase.2.1
+    unfold SettlementSplit.totalSum at hSum
+    omega
 
 /-- Exact bonded Dark FBA clearing-fee split (`compute_fba_fee_split`, `protocol.rs`). -/
 structure FbaFeeSplit where
@@ -1887,74 +1945,125 @@ structure BondedFbaState where
   clearingFee : Nat
   deadlineSlot : Nat
   activeChallenges : Fin 3 → Nat
+  committeeConsented : Bool
+  fbaAccountClosed : Bool
 
-/-- `FREEZE_BONDED_FBA_BATCH` locks all 3 selected committee bonds (`activeChallenges + 1`). -/
-def freezeBondedFba (clearingFee deadlineSlot : Nat) (priorChallenges : Fin 3 → Nat) : BondedFbaState :=
-  { status := .frozen
-    clearingFee := clearingFee
-    deadlineSlot := deadlineSlot
-    activeChallenges := fun i => priorChallenges i + 1 }
+/-- Hardened `FREEZE_BONDED_FBA_BATCH` (`op = 28`): REQUIRES 3-of-3 Ed25519 committee consent
+    (`committeeConsent = true`), strictly positive `clearingFee > 0`, and valid `deadlineSlot ≥ curSlot + erasureWindow`.
+    Locks all 3 committee bonds (`activeChallenges + 1`) and marks the bonded `142 B` `FBA1` account open. -/
+def freezeBondedFba (clearingFee curSlot erasureWindow deadlineSlot : Nat)
+    (committeeConsent : Bool) (priorChallenges : Fin 3 → Nat) : Option BondedFbaState :=
+  if committeeConsent && 0 < clearingFee && curSlot + erasureWindow ≤ deadlineSlot then
+    some
+      { status := .frozen
+        clearingFee := clearingFee
+        deadlineSlot := deadlineSlot
+        activeChallenges := fun i => priorChallenges i + 1
+        committeeConsented := true
+        fbaAccountClosed := false }
+  else none
 
-/-- `SETTLE_BONDED_FBA_BATCH` requires `status = frozen` and `fbaSettled = 1`, releasing all 3 locks. -/
+/-- `dreggference-darkfba` tag `3`/`4` closure guard on a bonded `FBA1` batch:
+    STRICTLY REJECTS closing while `status = .frozen` (blocks permanent bond-bricking!). -/
+def closeBondedFbaAccount (st : BondedFbaState) : Option BondedFbaState :=
+  if st.status != .frozen && !st.fbaAccountClosed then
+    some { st with fbaAccountClosed := true }
+  else none
+
+/-- `SETTLE_BONDED_FBA_BATCH` requires `status = frozen`, `!fbaAccountClosed`, and `fbaSettled = 1`,
+    releasing all 3 locks. -/
 def settleBondedFba (st : BondedFbaState) (fbaSettled : UInt8) : Option BondedFbaState :=
-  if st.status == .frozen && fbaSettled == 1 then
+  if st.status == .frozen && !st.fbaAccountClosed && fbaSettled == 1 then
     some { st with status := .settled, activeChallenges := fun i => st.activeChallenges i - 1 }
   else none
 
-/-- `SLASH_BONDED_FBA_TIMEOUT` requires `status = frozen`, `slot ≥ deadlineSlot`, `fbaSettled = 0`,
-    releasing all 3 locks, slashing all 3 committee bonds, and refunding `clearingFee` to creator. -/
+/-- `SLASH_BONDED_FBA_TIMEOUT` requires `status = frozen`, `!fbaAccountClosed`, `slot ≥ deadlineSlot`,
+    and `fbaSettled = 0`, releasing all 3 locks, slashing all 3 bonds, and refunding `clearingFee`. -/
 def slashBondedFbaTimeout (st : BondedFbaState) (curSlot : Nat) (fbaSettled : UInt8) :
     Option (BondedFbaState × Nat) :=
-  if st.status == .frozen && curSlot ≥ st.deadlineSlot && fbaSettled == 0 then
+  if st.status == .frozen && !st.fbaAccountClosed && curSlot ≥ st.deadlineSlot && fbaSettled == 0 then
     some ({ st with status := .slashed, clearingFee := 0,
                     activeChallenges := fun i => st.activeChallenges i - 1 }, st.clearingFee)
   else none
 
-/-- **Apex Theorem 4G-2 — Bonded Dark FBA Lifecycle Mutual Exclusion & Lock Accounting
+/-- **Apex Theorem 4G-2 — Hardened Bonded Dark FBA Consent, Non-Closability & Lifecycle Soundness
     (`bonded_fba_lifecycle_sound`)**:
-    1. Freezing locks all 3 committee bonds (`activeChallenges i ≥ 1`), blocking withdrawal;
-    2. Settling requires `fbaSettled = 1`, restores every `activeChallenges i` to its prior count,
-       and makes any later settlement or timeout slash impossible;
-    3. Timeout slashing requires `curSlot ≥ deadlineSlot` and `fbaSettled = 0`, restores every
-       `activeChallenges i`, refunds exact `clearingFee`, and makes any later settlement or slash impossible. -/
+    1. Unconsented (`committeeConsent = false`) or zero-fee (`clearingFee = 0`) freezes are ALWAYS rejected;
+    2. Once validly frozen, `closeBondedFbaAccount` (`darkfba` tag `3`/`4`) ALWAYS returns `none`
+       (impossible to brick operator bonds while `Frozen`!), and every `activeChallenges i = prior i + 1 > 0`;
+    3. Settling requires `fbaSettled = 1`, restores all 3 `activeChallenges`, allows subsequent clean
+       `closeBondedFbaAccount`, and makes any later settle or timeout slash impossible;
+    4. Timeout slashing requires `curSlot ≥ deadlineSlot` and `fbaSettled = 0`, restores all 3
+       `activeChallenges`, refunds exact `clearingFee`, allows clean closure, and blocks double slash. -/
 theorem bonded_fba_lifecycle_sound
-    (clearingFee deadlineSlot curSlot : Nat) (prior : Fin 3 → Nat) :
-    let frozen := freezeBondedFba clearingFee deadlineSlot prior
-    (∀ i, frozen.activeChallenges i = prior i + 1 ∧ 0 < frozen.activeChallenges i) ∧
-    (settleBondedFba frozen 0 = none) ∧
-    (∃ settled, settleBondedFba frozen 1 = some settled ∧
-      (∀ i, settled.activeChallenges i = prior i) ∧
-      settleBondedFba settled 1 = none ∧
-      slashBondedFbaTimeout settled curSlot 0 = none) ∧
-    (curSlot < deadlineSlot → slashBondedFbaTimeout frozen curSlot 0 = none) ∧
-    (curSlot ≥ deadlineSlot → slashBondedFbaTimeout frozen curSlot 1 = none) ∧
-    (curSlot ≥ deadlineSlot →
-      ∃ slashed refund, slashBondedFbaTimeout frozen curSlot 0 = some (slashed, refund) ∧
-        refund = clearingFee ∧
-        (∀ i, slashed.activeChallenges i = prior i) ∧
-        settleBondedFba slashed 1 = none ∧
-        slashBondedFbaTimeout slashed curSlot 0 = none) := by
-  intro frozen
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+    (clearingFee curSlot0 erasureWindow deadlineSlot curSlot : Nat) (prior : Fin 3 → Nat)
+    (hFeePos : 0 < clearingFee) (hDl : curSlot0 + erasureWindow ≤ deadlineSlot) :
+    (freezeBondedFba clearingFee curSlot0 erasureWindow deadlineSlot false prior = none) ∧
+    (freezeBondedFba 0 curSlot0 erasureWindow deadlineSlot true prior = none) ∧
+    (∃ frozen,
+      freezeBondedFba clearingFee curSlot0 erasureWindow deadlineSlot true prior = some frozen ∧
+      frozen.committeeConsented = true ∧
+      closeBondedFbaAccount frozen = none ∧
+      (∀ i, frozen.activeChallenges i = prior i + 1 ∧ 0 < frozen.activeChallenges i) ∧
+      (settleBondedFba frozen 0 = none) ∧
+      (∃ settled, settleBondedFba frozen 1 = some settled ∧
+        (∀ i, settled.activeChallenges i = prior i) ∧
+        (∃ closed, closeBondedFbaAccount settled = some closed ∧ closed.fbaAccountClosed = true) ∧
+        settleBondedFba settled 1 = none ∧
+        slashBondedFbaTimeout settled curSlot 0 = none) ∧
+      (curSlot < deadlineSlot → slashBondedFbaTimeout frozen curSlot 0 = none) ∧
+      (curSlot ≥ deadlineSlot → slashBondedFbaTimeout frozen curSlot 1 = none) ∧
+      (curSlot ≥ deadlineSlot →
+        ∃ slashed refund, slashBondedFbaTimeout frozen curSlot 0 = some (slashed, refund) ∧
+          refund = clearingFee ∧
+          (∀ i, slashed.activeChallenges i = prior i) ∧
+          (∃ closed, closeBondedFbaAccount slashed = some closed ∧ closed.fbaAccountClosed = true) ∧
+          settleBondedFba slashed 1 = none ∧
+          slashBondedFbaTimeout slashed curSlot 0 = none)) := by
+  refine ⟨by simp [freezeBondedFba], by simp [freezeBondedFba], ?_⟩
+  let frozen : BondedFbaState :=
+    { status := .frozen
+      clearingFee := clearingFee
+      deadlineSlot := deadlineSlot
+      activeChallenges := fun i => prior i + 1
+      committeeConsented := true
+      fbaAccountClosed := false }
+  refine ⟨frozen, ?_, rfl, rfl, ?_, rfl, ?_, ?_, ?_, ?_⟩
+  · unfold freezeBondedFba; simp [hFeePos, hDl, frozen]
   · intro i; exact ⟨rfl, Nat.succ_pos _⟩
-  · rfl
   · refine ⟨{ frozen with status := .settled, activeChallenges := fun i => frozen.activeChallenges i - 1 },
-            rfl, ?_, rfl, rfl⟩
+            rfl, ?_, ⟨_, rfl, rfl⟩, rfl, rfl⟩
     intro i; rfl
   · intro hLt
     unfold slashBondedFbaTimeout
     have hNot : ¬ (deadlineSlot ≤ curSlot) := by omega
-    simp [frozen, freezeBondedFba, hNot]
+    simp [frozen, hNot]
   · intro _
     unfold slashBondedFbaTimeout
-    simp [frozen, freezeBondedFba]
+    simp [frozen]
   · intro hGe
     refine ⟨{ frozen with status := .slashed, clearingFee := 0,
                           activeChallenges := fun i => frozen.activeChallenges i - 1 },
-            clearingFee, ?_, rfl, ?_, rfl, rfl⟩
+            clearingFee, ?_, rfl, ?_, ⟨_, rfl, rfl⟩, rfl, rfl⟩
     · unfold slashBondedFbaTimeout
-      simp [frozen, freezeBondedFba, hGe]
+      simp [frozen, hGe]
     · intro i; rfl
+
+/-- info: 'Dreggference.VaultInvariants.erasure_wire_sizes_exact' does not depend on any axioms -/
+#guard_msgs in
+#print axioms erasure_wire_sizes_exact
+
+/-- info: 'Dreggference.VaultInvariants.full_receipt_advances_custody_commits' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms full_receipt_advances_custody_commits
+
+/-- info: 'Dreggference.VaultInvariants.zero_custodian_split_conserves_and_zero_surcharge_on_dregg' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms zero_custodian_split_conserves_and_zero_surcharge_on_dregg
 
 /-- info: 'Dreggference.VaultInvariants.unified_account_wire_lengths_exact' does not depend on any axioms -/
 #guard_msgs in

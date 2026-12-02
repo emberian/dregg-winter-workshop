@@ -4,10 +4,10 @@
 
 use dreggference_wire::erasure::ErasureReceipt;
 use dreggference_wire::protocol::{
-    build_ed25519_batch3_ix_data, ix, seeds, BondOperatorArgs, FreezeBondedFbaArgs,
-    InitConfigArgs, PostResponseArgs, ProofKind, RegisterModelArgs, SubmitPromptArgs, DREGG_MINT,
-    ED25519_PROGRAM_ID, INSTRUCTIONS_SYSVAR_ID, MAX_PROOF_CHUNK, SLOT_HASHES_ID,
-    TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
+    build_ed25519_batch3_ix_data, fba_freeze_digest, ix, seeds, BondOperatorArgs,
+    FreezeBondedFbaArgs, InitConfigArgs, PostResponseArgs, ProofKind, RegisterModelArgs,
+    SubmitPromptArgs, DREGG_MINT, ED25519_PROGRAM_ID, INSTRUCTIONS_SYSVAR_ID, MAX_PROOF_CHUNK,
+    SLOT_HASHES_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
 };
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -111,6 +111,7 @@ pub fn ix_init_config(
                 false,
             ),
             AccountMeta::new_readonly(Address::new_from_array(args.darkfba_program_id), false),
+            AccountMeta::new_readonly(Address::new_from_array(args.dregg_mint), false),
         ],
         data: args.encode(),
     }
@@ -350,6 +351,86 @@ pub fn ix_post_response(
         program_id: *program_id,
         accounts,
         data: args.encode(),
+    }
+}
+
+/// Post a direct response for a `JobMode::ZeroCustodian` job with a single active `$DREGG`-bonded
+/// GPU operator signer (no 3-custodian committee, no Ed25519 precompile, 4 accounts).
+pub fn ix_post_response_zero_custodian(
+    program_id: &Address,
+    gpu_worker: &Address,
+    args: &PostResponseArgs,
+) -> Instruction {
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(*gpu_worker, true),
+            AccountMeta::new_readonly(config_pda(program_id).0, false),
+            AccountMeta::new(job_pda(program_id, args.job_id).0, false),
+            AccountMeta::new(operator_bond_pda(program_id, gpu_worker).0, false),
+        ],
+        data: args.encode(),
+    }
+}
+
+pub fn ix_settle_job_zero_custodian_sol(
+    program_id: &Address,
+    model_id: u64,
+    job_id: u64,
+    gpu_worker: &Address,
+    builder_treasury: &Address,
+    creator_royalty: &Address,
+) -> Instruction {
+    let mut data = Vec::with_capacity(9);
+    data.push(ix::SETTLE_JOB);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(config_pda(program_id).0, false),
+            AccountMeta::new_readonly(model_pda(program_id, model_id).0, false),
+            AccountMeta::new(job_pda(program_id, job_id).0, false),
+            AccountMeta::new(*gpu_worker, false),
+            AccountMeta::new(*builder_treasury, false),
+            AccountMeta::new(*creator_royalty, false),
+            AccountMeta::new(operator_bond_pda(program_id, gpu_worker).0, false),
+            AccountMeta::new(registry_pda(program_id).0, false),
+        ],
+        data,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ix_settle_job_zero_custodian_token(
+    program_id: &Address,
+    model_id: u64,
+    job_id: u64,
+    gpu_payout_ta_or_vault: &Address,
+    treasury_payout_ta: &Address,
+    creator_payout_ta: &Address,
+    gpu_worker: &Address,
+    payment_mint: &Address,
+    token_program: &Address,
+) -> Instruction {
+    let mut data = Vec::with_capacity(9);
+    data.push(ix::SETTLE_JOB);
+    data.extend_from_slice(&job_id.to_le_bytes());
+    Instruction {
+        program_id: *program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(config_pda(program_id).0, false),
+            AccountMeta::new_readonly(model_pda(program_id, model_id).0, false),
+            AccountMeta::new(job_pda(program_id, job_id).0, false),
+            AccountMeta::new(*gpu_payout_ta_or_vault, false),
+            AccountMeta::new(*treasury_payout_ta, false),
+            AccountMeta::new(*creator_payout_ta, false),
+            AccountMeta::new(operator_bond_pda(program_id, gpu_worker).0, false),
+            AccountMeta::new(job_escrow_pda(program_id, job_id).0, false),
+            AccountMeta::new_readonly(*payment_mint, false),
+            AccountMeta::new_readonly(*token_program, false),
+            AccountMeta::new(registry_pda(program_id).0, false),
+        ],
+        data,
     }
 }
 
@@ -865,6 +946,28 @@ pub fn ix_slash_from_col_dispute(
     treasury: &Address,
     mint: &Address,
 ) -> Instruction {
+    if job.is_zero_custodian() {
+        let worker = Address::new_from_array(job.gpu_worker);
+        return Instruction {
+            program_id: *program,
+            data: vec![ix::SLASH_FROM_COL_DISPUTE],
+            accounts: vec![
+                AccountMeta::new_readonly(*challenger, true),
+                AccountMeta::new(config_pda(program).0, false),
+                AccountMeta::new(registry_pda(program).0, false),
+                AccountMeta::new(job_pda(program, job.job_id).0, false),
+                AccountMeta::new(operator_bond_pda(program, &worker).0, false),
+                AccountMeta::new(operator_vault_pda(program, &worker).0, false),
+                AccountMeta::new(*bounty, false),
+                AccountMeta::new(*treasury, false),
+                AccountMeta::new_readonly(*mint, false),
+                AccountMeta::new_readonly(token_2022_program_address(), false),
+                AccountMeta::new_readonly(model_pda(program, job.model_id).0, false),
+                AccountMeta::new_readonly(*verdict, false),
+                AccountMeta::new(Address::new_from_array(job.column_opener), false),
+            ],
+        };
+    }
     let members = job.committee.map(Address::new_from_array);
     let responder = members[0];
     Instruction {
@@ -956,7 +1059,15 @@ pub fn ix_open_column_case(
         AccountMeta::new(*opener, true),
         AccountMeta::new_readonly(Address::default(), false),
     ];
-    accounts.extend(committee_bonds(program, &job.committee));
+    if job.is_zero_custodian() {
+        let worker = Address::new_from_array(job.gpu_worker);
+        accounts.push(AccountMeta::new(
+            operator_bond_pda(program, &worker).0,
+            false,
+        ));
+    } else {
+        accounts.extend(committee_bonds(program, &job.committee));
+    }
     Instruction {
         program_id: *program,
         data: vec![ix::OPEN_COLUMN_CASE],
@@ -973,7 +1084,15 @@ pub fn ix_release_column_case(
         AccountMeta::new_readonly(Address::new_from_array(job.column_case), false),
         AccountMeta::new(Address::new_from_array(job.user), false),
     ];
-    accounts.extend(committee_bonds(program, &job.committee));
+    if job.is_zero_custodian() {
+        let worker = Address::new_from_array(job.gpu_worker);
+        accounts.push(AccountMeta::new(
+            operator_bond_pda(program, &worker).0,
+            false,
+        ));
+    } else {
+        accounts.extend(committee_bonds(program, &job.committee));
+    }
     Instruction {
         program_id: *program,
         data: vec![ix::RELEASE_COLUMN_CASE],
@@ -989,6 +1108,30 @@ pub fn ix_close_job(
     let mut ixn = ix_refund_slashed_job(program, user, job_id, token);
     ixn.data = vec![ix::CLOSE_JOB];
     ixn
+}
+
+/// Build the Solana native `Ed25519SigVerify` precompile instruction (`364 B`) proving
+/// 3-of-3 committee consent over `(program_id, fba_batch, num_orders, book_root, clearing_fee, deadline_slot)`.
+pub fn ix_ed25519_fba_freeze_consent(
+    program_id: &Address,
+    fba_batch: &Address,
+    committee: &[[u8; 32]; 3],
+    args: &FreezeBondedFbaArgs,
+    signatures: &[[u8; 64]; 3],
+) -> Instruction {
+    let msg = fba_freeze_digest(
+        program_id.as_array(),
+        fba_batch.as_array(),
+        args.num_orders,
+        &args.book_root,
+        args.clearing_fee,
+        args.deadline_slot,
+    );
+    Instruction {
+        program_id: ed25519_program_address(),
+        accounts: Vec::new(),
+        data: build_ed25519_batch3_ix_data(committee, &msg, signatures),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1017,6 +1160,10 @@ pub fn ix_freeze_bonded_fba_batch(
         false,
     ));
     accounts.push(AccountMeta::new_readonly(system_program::ID, false));
+    accounts.push(AccountMeta::new_readonly(
+        instructions_sysvar_address(),
+        false,
+    ));
     Instruction {
         program_id: *program_id,
         accounts,
