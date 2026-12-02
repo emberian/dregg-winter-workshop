@@ -405,6 +405,50 @@ theorem everyday80_single_prime_row_lt_2pow_neg121 {m n : Nat}
   · rw [h0, Nat.zero_mul]; exact hpos
   · exact Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left two_pow_121_lt_p61_sq hc) hcnt
 
+/-- Prime and mask width of each `field_stream::next_below` settlement draw. -/
+inductive ProbeField where
+  | settledP61 | settledM61 | lpnM31
+
+def ProbeField.modulus : ProbeField → Nat
+  | .settledP61 => p61 | .settledM61 => m61 | .lpnM31 => 2 ^ 31 - 1
+
+def ProbeField.bits : ProbeField → Nat
+  | .settledP61 | .settledM61 => 61 | .lpnM31 => 31
+
+/-- The doubling loop stops at the stated width, before any u64 shift can wrap. -/
+theorem ProbeField.mask_width (f : ProbeField) :
+    2 ^ (f.bits - 1) < f.modulus ∧ f.modulus ≤ 2 ^ f.bits ∧ f.bits < 64 := by
+  cases f <;> decide
+
+/-- One iteration. A rejected word causes the C++ sampler to draw again. -/
+def ProbeField.draw (f : ProbeField) (word : UInt64) : Option Nat :=
+  let masked := word.toNat &&& (2 ^ f.bits - 1)
+  if masked < f.modulus then some masked else none
+
+/-- Every accepted residue has the same set of possible high parts. Each high
+part encodes a distinct 64-bit word and division recovers it. Thus one uniform
+word, conditioned on acceptance, gives a uniform residue in each of the three
+deployed fields. This is a counting statement about the sampler input. -/
+theorem probe_draw_uniform_fibers (f : ProbeField) (residue : Fin f.modulus) :
+    (∀ hi : Fin (2 ^ (64 - f.bits)),
+      let word := UInt64.ofNat (hi.val * 2 ^ f.bits + residue.val)
+      f.draw word = some residue.val ∧ word.toNat / 2 ^ f.bits = hi.val) ∧
+    (∀ word : UInt64, f.draw word = some residue.val →
+      word.toNat / 2 ^ f.bits < 2 ^ (64 - f.bits) ∧
+      word.toNat = word.toNat / 2 ^ f.bits * 2 ^ f.bits + residue.val) := by
+  have hr := residue.isLt
+  have hmask := (f.mask_width).2.1
+  constructor
+  · intro hi
+    have hh := hi.isLt
+    cases f <;> simp only [ProbeField.draw, ProbeField.bits, ProbeField.modulus,
+      Nat.and_two_pow_sub_one_eq_mod, UInt64.toNat_ofNat'] at * <;>
+      split <;> simp_all <;> omega
+  · intro word hw
+    have h64 := word.toNat_lt
+    cases f <;> simp only [ProbeField.draw, ProbeField.bits, ProbeField.modulus,
+      Nat.and_two_pow_sub_one_eq_mod] at * <;> split at hw <;> simp_all <;> omega
+
 /-- C++ checks the same number of columns over both primes in a dual-prime lift. -/
 theorem dual_prime_probe_settlement_sound {m l n : Nat}
     (s bits : Nat) (hpBits : 2 ^ bits < p61 ^ s) (hmBits : 2 ^ bits < m61 ^ s)
@@ -762,6 +806,15 @@ theorem pack_i16_dot_lossless (a u : Nat → Int) :
       rw [ite_eq_right_iff.mpr (fun h => absurd h hfit), hc, outlierDot_append]
       simp only [outlierDot, Int.mul_zero, Int.add_zero]
       omega
+
+#audit_hfhss_theorem ProbeField.mask_width
+/-- info: 'Hfhss.BernsteinAndEveryday80.ProbeField.mask_width' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ProbeField.mask_width
+#audit_hfhss_theorem probe_draw_uniform_fibers
+/-- info: 'Hfhss.BernsteinAndEveryday80.probe_draw_uniform_fibers' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms probe_draw_uniform_fibers
 
 #audit_hfhss_theorem dense_chooser_windows_and_probes
 /-- info: 'Hfhss.BernsteinAndEveryday80.dense_chooser_windows_and_probes' does not depend on any axioms -/
