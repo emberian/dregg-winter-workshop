@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 keygate-core.workspace = true
+keygate-solana-policy.workspace = true
 base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
@@ -18,11 +19,13 @@ dsig-agg.workspace = true
 dsig-certs.workspace = true
 dsig-field.workspace = true
 dsig-piop.workspace = true
+hex.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 libc.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
