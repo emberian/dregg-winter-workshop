@@ -129,9 +129,12 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     loop {
         let req = p.net.client.recv().map_err(|e| format!("client: {e}"))?;
         let mut r = Reader { b: &req, o: 0 };
-        if r.take(4) != b"DNL2" {
-            return Err("bad request magic".into());
-        }
+        let magic = r.take(4);
+        let masked_in = match magic {
+            b"DNL3" => true,
+            b"DNL2" => false,
+            _ => return Err("bad request magic".into()),
+        };
         let op = r.take(1)[0];
         let (rows, cols) = (r.u32() as usize, r.u32() as usize);
         if op != OP_QUIT && (rows == 0 || cols == 0) {
@@ -166,76 +169,133 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         p.stage(&format!("{name}_in"));
+        // DNL3: receive all op input arrays via pair-seeded RHOS masked input (prevents input mauling before auth3).
+        let masked_arrays = |p: &mut Party, r: &mut Reader<'_>, want: &[usize]| -> Result<Vec<Au>, String> {
+            let k = r.u32() as usize;
+            if k != want.len() {
+                return Err(format!("{name}: array count {k}, expected {}", want.len()));
+            }
+            let mut lens = Vec::with_capacity(k);
+            let mut total = 0usize;
+            for &w in want {
+                let n = u64::from_le_bytes(r.take(8).try_into().unwrap()) as usize;
+                if n != w {
+                    return Err(format!("{name}: shape {n}, expected {w}"));
+                }
+                lens.push(n);
+                total += n;
+            }
+            let all = p.recv_masked_input(total, name)?;
+            let mut out = Vec::with_capacity(k);
+            let mut off = 0;
+            for n in lens {
+                out.push(all.range(off..off + n));
+                off += n;
+            }
+            Ok(out)
+        };
         let y = match op {
             OP_RMS_NORM => {
-                let (x, x20, c) = (r.arr(), r.arr(), r.arr());
-                if x.len() != rows * cols || x20.len() != rows * cols || c.len() != rows {
-                    return Err("rms_norm: shape".into());
-                }
-                let (xa, x20a, ca) = (p.auth3(&x), p.auth3(&x20), p.auth3(&c));
+                let (xa, x20a, ca) = if masked_in {
+                    let mut a = masked_arrays(&mut p, &mut r, &[rows * cols, rows * cols, rows])?;
+                    (a.remove(0), a.remove(0), a.remove(0))
+                } else {
+                    let (x, x20, c) = (r.arr(), r.arr(), r.arr());
+                    if x.len() != rows * cols || x20.len() != rows * cols || c.len() != rows {
+                        return Err("rms_norm: shape".into());
+                    }
+                    (p.auth3(&x), p.auth3(&x20), p.auth3(&c))
+                };
                 p.stage(name);
                 ops::rms_norm(&mut p, &xa, &x20a, &ca, cols)
             }
             OP_RMS_SCALE => {
-                let (x20, c) = (r.arr(), r.arr());
-                if x20.len() != rows * cols || c.len() != rows {
-                    return Err("rms_scale: shape".into());
-                }
-                let (x20a, ca) = (p.auth3(&x20), p.auth3(&c));
+                let (x20a, ca) = if masked_in {
+                    let mut a = masked_arrays(&mut p, &mut r, &[rows * cols, rows])?;
+                    (a.remove(0), a.remove(0))
+                } else {
+                    let (x20, c) = (r.arr(), r.arr());
+                    if x20.len() != rows * cols || c.len() != rows {
+                        return Err("rms_scale: shape".into());
+                    }
+                    (p.auth3(&x20), p.auth3(&c))
+                };
                 p.stage(name);
                 ops::rms_scale(&mut p, &x20a, &ca, cols)
             }
             OP_GEGLU => {
-                let (g, u) = (r.arr(), r.arr());
-                if g.len() != rows * cols || u.len() != rows * cols {
-                    return Err("geglu: shape".into());
-                }
-                let (ga, ua) = (p.auth3(&g), p.auth3(&u));
+                let (ga, ua) = if masked_in {
+                    let mut a = masked_arrays(&mut p, &mut r, &[rows * cols, rows * cols])?;
+                    (a.remove(0), a.remove(0))
+                } else {
+                    let (g, u) = (r.arr(), r.arr());
+                    if g.len() != rows * cols || u.len() != rows * cols {
+                        return Err("geglu: shape".into());
+                    }
+                    (p.auth3(&g), p.auth3(&u))
+                };
                 p.stage(name);
                 ops::geglu_op(&mut p, &ga, &ua)
             }
             OP_SOFT_MAX_TREE => {
-                let s = r.arr();
+                let sa = if masked_in {
+                    masked_arrays(&mut p, &mut r, &[rows * cols])?.remove(0)
+                } else {
+                    let s = r.arr();
+                    if s.len() != rows * cols {
+                        return Err("soft_max_tree: shape".into());
+                    }
+                    p.auth3(&s)
+                };
                 let parents = r.u32s();
-                if s.len() != rows * cols || parents.is_empty() || cols < parents.len() {
+                if parents.is_empty() || cols < parents.len() {
                     return Err("soft_max_tree: shape".into());
                 }
-                // the custodians derive the mask from the public tree, so no row can see another branch's nodes;
-                // every row sees its own node (and, for a nonempty prefix, the cached tokens), so no row is fully masked
                 let masked = ops::tree_mask(&parents, cols - parents.len(), rows, cols)?;
-                let sa = p.auth3(&s);
                 p.stage(name);
                 ops::soft_max(&mut p, &sa, &masked, cols)
             }
             OP_SILU => {
-                let g = r.arr();
-                if g.len() != rows * cols {
-                    return Err("silu: shape".into());
-                }
-                let ga = p.auth3(&g);
+                let ga = if masked_in {
+                    masked_arrays(&mut p, &mut r, &[rows * cols])?.remove(0)
+                } else {
+                    let g = r.arr();
+                    if g.len() != rows * cols {
+                        return Err("silu: shape".into());
+                    }
+                    p.auth3(&g)
+                };
                 p.stage(name);
                 ops::silu_op(&mut p, &ga)
             }
             OP_SWIGLU => {
-                let (g, u) = (r.arr(), r.arr());
-                if g.len() != rows * cols || u.len() != rows * cols {
-                    return Err("swiglu: shape".into());
-                }
-                let (ga, ua) = (p.auth3(&g), p.auth3(&u));
+                let (ga, ua) = if masked_in {
+                    let mut a = masked_arrays(&mut p, &mut r, &[rows * cols, rows * cols])?;
+                    (a.remove(0), a.remove(0))
+                } else {
+                    let (g, u) = (r.arr(), r.arr());
+                    if g.len() != rows * cols || u.len() != rows * cols {
+                        return Err("swiglu: shape".into());
+                    }
+                    (p.auth3(&g), p.auth3(&u))
+                };
                 p.stage(name);
                 ops::swiglu_op(&mut p, &ga, &ua)
             }
             OP_SOFT_MAX => {
-                let s = r.arr();
+                let sa = if masked_in {
+                    masked_arrays(&mut p, &mut r, &[rows * cols])?.remove(0)
+                } else {
+                    let s = r.arr();
+                    if s.len() != rows * cols {
+                        return Err("soft_max: shape".into());
+                    }
+                    p.auth3(&s)
+                };
                 let masked = dec_bits(r.take((rows * cols).div_ceil(8)), rows * cols);
-                if s.len() != rows * cols {
-                    return Err("soft_max: shape".into());
-                }
-                // the mask is public: every row needs an unmasked entry (its maximum, exp(0) = 1, keeps sum >= 1)
                 if masked.chunks_exact(cols).any(|row| row.iter().all(|&m| m)) {
                     return Err("soft_max: a fully masked row".into());
                 }
-                let sa = p.auth3(&s);
                 p.stage(name);
                 ops::soft_max(&mut p, &sa, &masked, cols)
             }
@@ -324,23 +384,28 @@ impl Client {
         self.call_raw(op, rows, cols, arrays, tail.as_deref())
     }
 
-    /// [`Client::call`] with the op's public tail (mask bits, tree parents) already encoded.
+    /// [`Client::call`] with the op's public tail (mask bits, tree parents) already encoded, using `DNL3` pair-seeded
+    /// `RHOS` input masking so no custodian ever holds an unauthenticated input share.
     fn call_raw(&mut self, op: u8, rows: usize, cols: usize, arrays: &[Vec<u64>], tail: Option<&[u8]>) -> Result<Vec<f64>, String> {
-        let shared: Vec<[Vec<u64>; 3]> = arrays.iter().map(|a| self.share(a)).collect();
-        for i in 0..3 {
-            let mut m = b"DNL2".to_vec();
-            m.push(op);
-            m.extend_from_slice(&(rows as u32).to_le_bytes());
-            m.extend_from_slice(&(cols as u32).to_le_bytes());
-            for s in &shared {
-                m.extend_from_slice(&(s[i].len() as u64).to_le_bytes());
-                m.extend(enc_u64(&s[i]));
-            }
-            if let Some(tl) = tail {
-                m.extend_from_slice(tl);
-            }
-            self.links[i].send(&m).map_err(|e| e.to_string())?;
+        let mut flat: Vec<u64> = Vec::with_capacity(arrays.iter().map(|a| a.len()).sum());
+        for a in arrays {
+            flat.extend_from_slice(a);
         }
+        let mut hdr = b"DNL3".to_vec();
+        hdr.push(op);
+        hdr.extend_from_slice(&(rows as u32).to_le_bytes());
+        hdr.extend_from_slice(&(cols as u32).to_le_bytes());
+        hdr.extend_from_slice(&(arrays.len() as u32).to_le_bytes());
+        for a in arrays {
+            hdr.extend_from_slice(&(a.len() as u64).to_le_bytes());
+        }
+        if let Some(tl) = tail {
+            hdr.extend_from_slice(tl);
+        }
+        for i in 0..3 {
+            self.links[i].send(&hdr).map_err(|e| e.to_string())?;
+        }
+        let rho_ok = mpc::client_masked_input_r::<mpc::ring::Fp61>(&mut self.links, &flat)?;
         let outs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
         let outs = outs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
         let parse = |m: &[u8]| -> Option<(u32, Vec<u64>)> {
@@ -359,7 +424,7 @@ impl Client {
         let y: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(parts[0].1[i], parts[1].1[i]), parts[2].1[i])).collect();
         let macs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
         let macs = macs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
-        if self.check_mac && !client_mac_check(&y, &macs) {
+        if self.check_mac && !(rho_ok && client_mac_check(&y, &macs)) {
             return Err("CLIENT_MAC_REJECT".into());
         }
         // the output scale is a protocol constant, not something a custodian reports
@@ -405,24 +470,9 @@ impl Client {
     }
 }
 
-/// `Delta_i` must agree between its two holders, and `sum_p m_p = Delta sum_p y_p`.
+/// Zero-`Delta`-leak client output verification (`MAC2`).
 fn client_mac_check(y: &[u64], macs: &[Vec<u8>]) -> bool {
-    if macs.iter().any(|m| m.len() < 20 || &m[..4] != b"MACS") {
-        return false;
-    }
-    let parsed: Vec<(u64, u64, Vec<u64>)> = macs.iter().map(|m| (u64::from_le_bytes(m[4..12].try_into().unwrap()), u64::from_le_bytes(m[12..20].try_into().unwrap()), dec_u64(&m[20..]))).collect();
-    let mut delta = 0u64;
-    for j in 0..3 {
-        let (from1, from2) = (parsed[(j + 1) % 3].1, parsed[(j + 2) % 3].0);
-        if from1 != from2 {
-            return false;
-        }
-        delta = fp61_add(delta, from1);
-    }
-    if parsed.iter().any(|p| p.2.len() != y.len()) {
-        return false;
-    }
-    (0..y.len()).all(|i| fp61_add(fp61_add(parsed[0].2[i], parsed[1].2[i]), parsed[2].2[i]) == fp61_mul(delta, y[i]))
+    mpc::client_verify_output_macs_r::<mpc::ring::Fp61>(y, macs)
 }
 
 /// Deterministic test inputs.
@@ -792,8 +842,9 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
     // reported, not required, as in the Bonsai malicious-custodian suite (notes/bonsai27b-3proc-malicious.md).
     // pc_open (a polynomial check's opening) is not listed: the zero test it corrupts (mpc::record_test) has no
     // --weaken flag, so it is always caught and there is no weakened run to compare with.
-    let classes: [(&str, &str); 12] = [
+    let classes: [(&str, &str); 13] = [
         ("input_auth", "mac"),
+        ("input_rho", "mac"),
         ("mac_corr", "mac"),
         ("mul_open", "mac"),
         ("square_out", "mac"),

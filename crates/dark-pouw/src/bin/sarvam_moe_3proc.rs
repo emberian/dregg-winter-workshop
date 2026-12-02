@@ -349,33 +349,9 @@ fn pir_bench(args: &[String], spec: &str) -> Result<(), String> {
 // Client
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The MAC key from the custodians' `MACS` messages (each sends `Delta_{id+1}`, `Delta_{id+2}`, every plane): every key
-/// part must arrive identically from both custodians that hold it.
-fn client_delta<R: Ring>(macs: &[Vec<u8>]) -> Option<R::E> {
-    let b = R::BYTES;
-    if macs.iter().any(|m| m.len() < 4 + 2 * b) {
-        return None;
-    }
-    let parts: Vec<(R::E, R::E)> = macs.iter().map(|m| (R::dec(&m[4..4 + b])[0], R::dec(&m[4 + b..4 + 2 * b])[0])).collect();
-    let mut delta = R::zero();
-    for j in 0..3 {
-        let (from1, from2) = (parts[(j + 1) % 3].1, parts[(j + 2) % 3].0);
-        if from1 != from2 {
-            return None;
-        }
-        delta = R::add(delta, from1);
-    }
-    Some(delta)
-}
-
-/// `sum_p m_p = Delta y` for every output element, in every plane.
+/// Zero-`Delta`-leak output verification (`MAC2`) over ring `R`.
 fn client_mac_check<R: Ring>(y: &[R::E], macs: &[Vec<u8>]) -> bool {
-    let Some(delta) = client_delta::<R>(macs) else { return false };
-    let shares: Vec<Vec<R::E>> = macs.iter().map(|m| R::dec(&m[4 + 2 * R::BYTES..])).collect();
-    if shares.iter().any(|s| s.len() != y.len()) {
-        return false;
-    }
-    (0..y.len()).all(|i| R::add(R::add(shares[0][i], shares[1][i]), shares[2][i]) == R::mul(delta, y[i]))
+    mpc::client_verify_output_macs_r::<R>(y, macs)
 }
 
 struct Outcome {
@@ -487,9 +463,9 @@ fn run_procs<R: MoeRing>(cargs: &[String], x: &[i64], out_len: usize, threads: u
         }
     }
     let macs = match recv_all(&mut links) {
-        Ok(m) if m.iter().all(|x| x.starts_with(b"MACS")) => m,
-        Ok(_) => return Err(abort(&mut children, "expected MACS".into())),
-        Err(e) => return Err(abort(&mut children, format!("MACS: {e}"))),
+        Ok(m) if m.iter().all(|x| x.starts_with(b"MAC2")) => m,
+        Ok(_) => return Err(abort(&mut children, "expected MAC2".into())),
+        Err(e) => return Err(abort(&mut children, format!("MAC2: {e}"))),
     };
     let mac_ok = client_mac_check::<R>(&y, &macs);
     let wall_ms = t0.elapsed().as_secs_f64() * 1e3;

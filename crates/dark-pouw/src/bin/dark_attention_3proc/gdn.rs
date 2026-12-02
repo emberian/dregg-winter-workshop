@@ -384,24 +384,24 @@ impl GdnDecoder {
     }
 }
 
-/// Runs the decode of `sh.steps` tokens from `inp` (`S_0`, then the tokens, as additive shares); returns the
-/// authenticated outputs (`steps x H x d_v`, at `2^FV`). Stages: `gdn_tok*` (every token; `gdn_tok_check` is its
-/// Freivalds checks), `gdn_end*` (every `C`-th token).
-pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &[u64], late_bit: bool, final_flush: bool) -> Result<Au, String> {
+/// Runs the decode of `sh.steps` tokens from `inp` (`S_0`, then the tokens, already authenticated via `RHOS` masked
+/// client input); returns the authenticated outputs (`steps x H x d_v`, at `2^FV`). Stages: `gdn_tok*` (every token;
+/// `gdn_tok_check` is its Freivalds checks), `gdn_end*` (every `C`-th token).
+pub fn custodian(p: &mut Party, seeds: &mut RepSeeds, sh: &GdnShape, inp: &Au, late_bit: bool, final_flush: bool) -> Result<Au, String> {
     let (h, dk, dv) = (sh.heads, sh.dk, sh.dv);
     if inp.len() != sh.input_len() {
-        return Err(format!("gdn input share has {} elements, expected {}", inp.len(), sh.input_len()));
+        return Err(format!("gdn input has {} elements, expected {}", inp.len(), sh.input_len()));
     }
     // setup: the state S_0 (H x d_k x d_v at 2^FS), authenticated and replicated
     p.net.set_stage("gdn_setup");
-    let s0_all = p.auth3(&inp[..h * dk * dv]);
+    let s0_all = inp.range(0..h * dk * dv);
     let mut dec = GdnDecoder::new(p, seeds, sh, &s0_all);
     p.flush();
     let mut outs = Au { v: Vec::new(), m: Vec::new() };
     let base = h * dk * dv;
     for step in 0..sh.steps {
         p.net.set_stage("gdn_tok");
-        let tok = p.auth3(&inp[base + step * sh.tok_len()..base + (step + 1) * sh.tok_len()]);
+        let tok = inp.range(base + step * sh.tok_len()..base + (step + 1) * sh.tok_len());
         outs.extend(&dec.step(p, seeds, sh, &tok, late_bit && step + 1 == sh.steps));
     }
     // the last gates' bit checks and sacrifices are compared only at a flush: flush before the caller opens

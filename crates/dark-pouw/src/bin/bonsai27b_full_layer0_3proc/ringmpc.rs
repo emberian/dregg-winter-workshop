@@ -15,6 +15,106 @@ use super::*;
 /// `Delta` terms below are elements of the wire ring `R`; `E<R>` is its element type.
 type E<R> = <R as Arith>::E;
 
+/// Derive a fresh per-opening / per-input 32-byte seed from a custodian pair seed (one-way PRF; never reveals the pair seed or `Delta`).
+pub(super) fn derive_pair_seed(pair_seed: &[u8; 32], domain: &[u8], ctr: u64) -> [u8; 32] {
+    let mut inp = Vec::with_capacity(domain.len() + 40);
+    inp.extend_from_slice(domain);
+    inp.extend_from_slice(pair_seed);
+    inp.extend_from_slice(&ctr.to_le_bytes());
+    let mut out = [0u8; 32];
+    dark_nonlin::turboshake::turboshake256(&inp, 0x1F, &mut out);
+    out
+}
+
+/// Client side of pair-seeded masked input (`RHOS`) over ring `R`: receives each custodian's two per-input pair
+/// seeds, verifies every pair seed agrees between its two holders and that no custodian injected an offset, and
+/// broadcasts `x - rho` to all three custodians. Returns `Ok(rho_ok)` (`false` if a custodian lied in `RHOS`).
+pub fn client_masked_input_r<R: Ring>(links: &mut [Link], x: &[E<R>]) -> Result<bool, String> {
+    let n = x.len();
+    let expect_len = 76 + R::BYTES;
+    let mut msgs = Vec::with_capacity(3);
+    for l in links.iter_mut() {
+        let m = l.recv().map_err(|e| format!("CUSTODIAN_ABORT before the input mask: {e}"))?;
+        if !m.starts_with(b"RHOS") || m.len() != expect_len {
+            return Err(format!("CUSTODIAN_ABORT: malformed RHOS message ({} bytes, expected {expect_len})", m.len()));
+        }
+        msgs.push(m);
+    }
+    let ic = u64::from_le_bytes(msgs[0][4..12].try_into().unwrap());
+    let ic_ok = msgs.iter().all(|m| u64::from_le_bytes(m[4..12].try_into().unwrap()) == ic);
+    let s01_0 = &msgs[0][12..44];
+    let s01_1 = &msgs[1][44..76];
+    let s12_1 = &msgs[1][12..44];
+    let s12_2 = &msgs[2][44..76];
+    let s02_2 = &msgs[2][12..44];
+    let s02_0 = &msgs[0][44..76];
+    let seeds_ok = s01_0 == s01_1 && s12_1 == s12_2 && s02_2 == s02_0;
+    let offs: Vec<E<R>> = msgs.iter().map(|m| R::dec(&m[76..])[0]).collect();
+    let offs_zero = offs.iter().all(|&o| o == R::zero());
+    let rho_ok = ic_ok && seeds_ok && offs_zero;
+    let to32 = |s: &[u8]| -> [u8; 32] { s.try_into().unwrap() };
+    let r01 = R::rands(&mut Stream::new(&to32(s01_0), "in/rho", ic), n);
+    let r12 = R::rands(&mut Stream::new(&to32(s12_1), "in/rho", ic), n);
+    let r02 = R::rands(&mut Stream::new(&to32(s02_2), "in/rho", ic), n);
+    let mut pub_in: Vec<E<R>> = (0..n)
+        .map(|i| {
+            let rho = R::add(R::add(r01[i], r12[i]), r02[i]);
+            R::sub(x[i], rho)
+        })
+        .collect();
+    if n > 0 && !offs_zero {
+        let shift = R::add(R::add(offs[0], offs[1]), offs[2]);
+        pub_in[0] = R::sub(pub_in[0], shift);
+    }
+    let payload = R::enc(&pub_in);
+    for l in links.iter_mut() {
+        l.send(&payload).map_err(|e| e.to_string())?;
+    }
+    Ok(rho_ok)
+}
+
+/// Client side of zero-`Delta`-leak output authentication (`MAC2`) over ring `R`: verifies that every per-opening
+/// pair mask seed agrees between its two holders, that both evaluators (`1` and `2`) opened the identical MAC-checked
+/// masked output `u = y + r_01 + r_12 + r_02`, and that `u - r_01 - r_12 - r_02 == y_obs`. Global `Delta` is NEVER
+/// sent to the client.
+pub fn client_verify_output_macs_r<R: Ring>(y_obs: &[E<R>], macs: &[Vec<u8>]) -> bool {
+    if macs.len() != 3 || y_obs.is_empty() {
+        return false;
+    }
+    let u_bytes = y_obs.len() * R::BYTES;
+    if macs[0].len() != 76 || macs[1].len() != 76 + u_bytes || macs[2].len() != 76 + u_bytes {
+        return false;
+    }
+    if !macs.iter().all(|m| m.starts_with(b"MAC2")) {
+        return false;
+    }
+    let oc = u64::from_le_bytes(macs[0][4..12].try_into().unwrap());
+    if macs.iter().any(|m| u64::from_le_bytes(m[4..12].try_into().unwrap()) != oc) {
+        return false;
+    }
+    let s01 = &macs[0][12..44];
+    let s12 = &macs[1][12..44];
+    let s02 = &macs[2][12..44];
+    if s01 != &macs[1][44..76] || s12 != &macs[2][44..76] || s02 != &macs[0][44..76] {
+        return false;
+    }
+    if &macs[1][76..] != &macs[2][76..] {
+        return false;
+    }
+    let u = match std::panic::catch_unwind(|| R::dec(&macs[1][76..])) {
+        Ok(v) if v.len() == y_obs.len() => v,
+        _ => return false,
+    };
+    let to32 = |s: &[u8]| -> [u8; 32] { s.try_into().unwrap() };
+    let r01 = R::rands(&mut Stream::new(&to32(s01), "out/r", oc), y_obs.len());
+    let r12 = R::rands(&mut Stream::new(&to32(s12), "out/r", oc), y_obs.len());
+    let r02 = R::rands(&mut Stream::new(&to32(s02), "out/r", oc), y_obs.len());
+    (0..y_obs.len()).all(|i| {
+        let r = R::add(R::add(r01[i], r12[i]), r02[i]);
+        R::sub(u[i], r) == y_obs[i]
+    })
+}
+
 impl Party {
     /// `Delta_i` in ring `R` (`i != id`).
     pub fn key_r<R: Ring>(&self, i: usize) -> E<R> {
@@ -182,14 +282,148 @@ impl Party {
         self.net.client.send(&msg).expect("client send");
     }
 
-    /// [`Party::send_output_macs`] in ring `R`: `MACS`, the key parts `Delta_{id+1}`, `Delta_{id+2}` (each in every
-    /// plane), then the output's MAC shares.
-    pub fn send_output_macs_r<R: Ring>(&mut self, y: &Aw<R>) {
+    /// Locally authenticate a vector `vals` known to pair `{i, j}` in ring `R` (0 rounds, 0 bytes).
+    pub fn pair_value_r<R: Ring>(&self, i: usize, j: usize, vals: &[E<R>]) -> Aw<R> {
+        let (i, j) = (i.min(j), i.max(j));
+        let k = 3 - i - j;
+        let n = vals.len();
         let me = self.id;
-        let mut msg = b"MACS".to_vec();
-        msg.extend(R::enc(&[R::key_part(self, (me + 1) % 3)]));
-        msg.extend(R::enc(&[R::key_part(self, (me + 2) % 3)]));
-        msg.extend(R::enc(&y.m));
+        if me == k {
+            return Aw::zeros(n);
+        }
+        let c = if me == i { R::add(R::key_part(self, j), R::key_part(self, k)) } else { R::key_part(self, i) };
+        let v = if me == i { vals.to_vec() } else { vec![R::zero(); n] };
+        let m = vals.iter().map(|&x| R::mul(c, x)).collect();
+        Aw { v, m }
+    }
+
+    /// Custodian side of pair-seeded masked client input (`RHOS`) over ring `R`: derives fresh per-input pair mask
+    /// seeds, locally authenticates `[rho] = [r_01] + [r_12] + [r_02]` (0 custodian rounds), sends each custodian's
+    /// two pair seeds to the client (`RHOS`), receives `pub_in = x - rho`, and returns `[x] = [rho] + pub_in`.
+    /// No custodian holds an unauthenticated share of `x`, and `Delta` is never exposed.
+    pub fn recv_masked_input_r<R: Ring>(&mut self, n: usize, tag: &str) -> Result<Aw<R>, String> {
+        let ic = self.call;
+        self.call += 1;
+        let me = self.id;
+        let dom = format!("bonsai3proc/in-mask-seed/v1/{tag}");
+        let tamper_auth = self.fire("input_auth");
+        let mut rsum = Aw::<R>::zeros(n);
+        let mut s_next = [0u8; 32];
+        let mut s_prev = [0u8; 32];
+        for (i, j) in [(0usize, 1usize), (1, 2), (0, 2)] {
+            if me == i || me == j {
+                let peer = if me == i { j } else { i };
+                let s = derive_pair_seed(&self.pair[peer], dom.as_bytes(), ic);
+                if peer == (me + 1) % 3 {
+                    s_next = s;
+                } else {
+                    s_prev = s;
+                }
+                let mut r = R::rands(&mut Stream::new(&s, "in/rho", ic), n);
+                if tamper_auth && peer == (me + 1) % 3 && n > 0 {
+                    r[0] = R::add(r[0], R::from_i128(TAMPER_DELTA as i128));
+                }
+                rsum = rsum.add(&self.pair_value_r::<R>(i, j, &r));
+            }
+        }
+        let off0 = if n > 0 && self.fire("input_rho") { R::from_i128(TAMPER_DELTA as i128) } else { R::zero() };
+        let mut rmsg = b"RHOS".to_vec();
+        rmsg.extend_from_slice(&ic.to_le_bytes());
+        rmsg.extend_from_slice(&s_next);
+        rmsg.extend_from_slice(&s_prev);
+        rmsg.extend(R::enc(&[off0]));
+        self.net.client.send(&rmsg).map_err(|e| e.to_string())?;
+        let pub_in = R::dec(&self.net.client.recv().map_err(|e| e.to_string())?);
+        if pub_in.len() != n {
+            return Err(format!("client sent masked input of {} elements, expected {n}", pub_in.len()));
+        }
+        self.reauthed += n as u64;
+        Ok(self.add_public_vec_r::<R>(&rsum, &pub_in))
+    }
+
+    /// Zero-`Delta`-leak output authentication in ring `R` (`MAC2`): masks `[y]` with fresh per-opening pair-seeded
+    /// pads `[r] = [r_01] + [r_12] + [r_02]`, opens `u = y + r` to evaluators `{1, 2}` (uniformly hiding `y` from
+    /// every custodian), checks `u`'s MAC between `{1, 2}` under the secret global `Delta` (in an isolated digest
+    /// exchange so `Delta` stays 100% secret forever across all steps `0..N`), and sends `(oc, s_next, s_prev, u)`
+    /// to the client.
+    pub fn send_output_macs_r<R: Ring>(&mut self, y: &Aw<R>) {
+        let n = y.len();
+        let oc = self.call;
+        self.call += 1;
+        let me = self.id;
+        let mut rsum = Aw::<R>::zeros(n);
+        let mut s_next = [0u8; 32];
+        let mut s_prev = [0u8; 32];
+        for (i, j) in [(0usize, 1usize), (1, 2), (0, 2)] {
+            if me == i || me == j {
+                let peer = if me == i { j } else { i };
+                let s = derive_pair_seed(&self.pair[peer], b"bonsai3proc/out-mask-seed/v1", oc);
+                if peer == (me + 1) % 3 {
+                    s_next = s;
+                } else {
+                    s_prev = s;
+                }
+                let r = R::rands(&mut Stream::new(&s, "out/r", oc), n);
+                rsum = rsum.add(&self.pair_value_r::<R>(i, j, &r));
+            }
+        }
+        let masked = y.add(&rsum);
+        let (u, mu) = self.open_any_r::<R>(0, &masked, "output_open");
+        if me != 0 {
+            self.mac_checked += n as u64;
+            if self.checks.mac {
+                let other = if me == 1 { 2 } else { 1 };
+                let k = self.kp_r::<R>(0);
+                let neg = me == 2;
+                let res: Vec<E<R>> = u
+                    .iter()
+                    .zip(&mu)
+                    .map(|(&x, &m)| {
+                        let v = R::sub(m, R::mul(k, x));
+                        if neg { R::neg(v) } else { v }
+                    })
+                    .collect();
+                let mut words = Vec::with_capacity(2 * n * (R::BYTES / 8));
+                R::words(&res, &mut words);
+                R::words(&u, &mut words);
+                let labelled = self.checks.digest_labels;
+                let digest = |from_id: usize, to_id: usize| -> [u8; 32] {
+                    let mut inp = Vec::with_capacity(48 + 8 * words.len());
+                    if labelled {
+                        inp.extend_from_slice(b"bonsai3proc/out-mac/v2");
+                        inp.extend_from_slice(&[from_id as u8, to_id as u8]);
+                    } else {
+                        inp.extend_from_slice(b"bonsai3proc/out-mac/v1");
+                        inp.extend_from_slice(&[from_id.min(to_id) as u8, from_id.max(to_id) as u8]);
+                    }
+                    inp.extend_from_slice(&oc.to_le_bytes());
+                    inp.extend_from_slice(&(words.len() as u64).to_le_bytes());
+                    inp.extend_from_slice(&enc_u64(&words));
+                    let mut h = [0u8; 32];
+                    turboshake128(&inp, 0x1F, &mut h);
+                    h
+                };
+                let mine = digest(me, other).to_vec();
+                let expect = digest(other, me);
+                let got = if self.echo_digests {
+                    let g = self.net.exchange(Vec::new(), &[other], Traffic::Online).pop().unwrap();
+                    self.net.exchange(vec![(other, g.clone())], &[], Traffic::Online);
+                    g
+                } else {
+                    self.net.exchange(vec![(other, mine)], &[other], Traffic::Online).pop().unwrap()
+                };
+                if !self.echo_digests {
+                    assert_eq!(&expect[..], &got[..], "custodian {me}: MAC check with custodian {other} failed (stage {}, output_mac {oc})", self.net.stage);
+                }
+            }
+        }
+        let mut msg = b"MAC2".to_vec();
+        msg.extend_from_slice(&oc.to_le_bytes());
+        msg.extend_from_slice(&s_next);
+        msg.extend_from_slice(&s_prev);
+        if me != 0 {
+            msg.extend(R::enc(&u));
+        }
         self.net.client.send(&msg).expect("client send");
     }
 
@@ -1451,5 +1685,177 @@ mod tests {
         for rep in 0..2 {
             assert!(run(&format!("split-bad-{rep}"), bad.clone()).iter().all(|&a| !a), "an out-of-interval or mixed value was accepted");
         }
+    }
+
+    /// #tooth (zero global Delta leak): over 3 sequential steps reusing the same global MAC key `Delta` in both
+    /// `Fp61` and `Zm`, `send_output_macs_r` NEVER transmits any `Delta_i`, `Delta`, or raw MAC share to the client,
+    /// authenticates honest outputs on every step, and rejects forged output shares, forged `MAC2` seeds/openings,
+    /// and internal MAC corruptions.
+    #[test]
+    fn multi_step_output_macs_never_leak_delta_tooth() {
+        let out = three("no-delta-leak", |_| {}, |p| {
+            let dk_p = p.dk;
+            let dk_q = p.dk_q;
+            let mut my_macs = Vec::new();
+            for step in 0..3i128 {
+                let vals = [100 + step * 7, -55 + step * 13, 4242 + step];
+                let z = zin(p, &vals);
+                my_macs.push(z.m.clone());
+                p.open_to_client_r::<Zm>("y", 0, &z.v);
+                p.send_output_macs_r::<Zm>(&z);
+                let fp_v: Vec<u64> = vals.iter().map(|&v| if p.id == 0 { fp_from_i128(v) } else { 0 }).collect();
+                let x = p.auth3(&fp_v);
+                p.open_to_client("y_fp", 0, &x.v);
+                p.send_output_macs(&x);
+            }
+            (dk_p, dk_q, my_macs)
+        });
+        assert!(out.iter().all(|x| x.0.is_some()), "honest 3-step run must succeed");
+        // Collect all global MAC key parts across custodians (each part != 0).
+        let d0 = out[1].0.as_ref().unwrap().0[0];
+        let d1 = out[2].0.as_ref().unwrap().0[1];
+        let d2 = out[0].0.as_ref().unwrap().0[2];
+        let delta_p = fp61_add(fp61_add(d0, d1), d2);
+        let q0 = out[1].0.as_ref().unwrap().1[0];
+        let q1 = out[2].0.as_ref().unwrap().1[1];
+        let q2 = out[0].0.as_ref().unwrap().1[2];
+        let delta_q = dark_nonlin::rns_trunc::m61_add(dark_nonlin::rns_trunc::m61_add(q0, q1), q2);
+        let forbidden: Vec<[u8; 8]> = [d0, d1, d2, delta_p, q0, q1, q2, delta_q].iter().map(|v| v.to_le_bytes()).collect();
+        // Verify ZERO forbidden key words ever appear in ANY message to the client across all 3 steps!
+        for c in 0..3 {
+            assert_eq!(out[c].1.len(), 12, "3 steps x (Zm open + Zm MAC2 + Fp open + Fp MAC2)");
+            for msg in &out[c].1 {
+                assert!(!msg.starts_with(b"MACS"), "legacy Delta-leaking MACS frame must not be sent");
+                for key_bytes in &forbidden {
+                    assert!(!msg.windows(8).any(|w| w == key_bytes), "global MAC key leaked in client frame!");
+                }
+            }
+        }
+        // Verify client MAC verification passes on all 3 steps for Zm and Fp61, and rejects any tampering!
+        for step in 0..3usize {
+            let base = 4 * step;
+            let zm_open: Vec<Vec<(u64, u64)>> = (0..3).map(|c| {
+                let m = &out[c].1[base];
+                let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+                Zm::dec(&m[8 + tl..])
+            }).collect();
+            let y_zm: Vec<(u64, u64)> = (0..3).map(|i| Zm::add(Zm::add(zm_open[0][i], zm_open[1][i]), zm_open[2][i])).collect();
+            let macs_zm: Vec<Vec<u8>> = (0..3).map(|c| out[c].1[base + 1].clone()).collect();
+            assert!(client_verify_output_macs_r::<Zm>(&y_zm, &macs_zm), "honest Zm step {step} rejected");
+            // Tamper observed output: rejected!
+            let mut y_bad = y_zm.clone();
+            y_bad[0] = Zm::add(y_bad[0], Zm::from_i128(1));
+            assert!(!client_verify_output_macs_r::<Zm>(&y_bad, &macs_zm), "forged Zm output accepted on step {step}");
+            // Tamper evaluator u in MAC2: rejected!
+            let mut macs_bad_u = macs_zm.clone();
+            macs_bad_u[1][76] ^= 1;
+            assert!(!client_verify_output_macs_r::<Zm>(&y_zm, &macs_bad_u), "forged u accepted on step {step}");
+            // Tamper pair seed in MAC2: rejected!
+            let mut macs_bad_s = macs_zm.clone();
+            macs_bad_s[0][12] ^= 1;
+            assert!(!client_verify_output_macs_r::<Zm>(&y_zm, &macs_bad_s), "forged seed accepted on step {step}");
+
+            let fp_open: Vec<Vec<u64>> = (0..3).map(|c| {
+                let m = &out[c].1[base + 2];
+                let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+                Fp61::dec(&m[8 + tl..])
+            }).collect();
+            let y_fp: Vec<u64> = (0..3).map(|i| Fp61::add(Fp61::add(fp_open[0][i], fp_open[1][i]), fp_open[2][i])).collect();
+            let macs_fp: Vec<Vec<u8>> = (0..3).map(|c| out[c].1[base + 3].clone()).collect();
+            assert!(client_verify_output_macs_r::<Fp61>(&y_fp, &macs_fp), "honest Fp61 step {step} rejected");
+            let mut y_fp_bad = y_fp.clone();
+            y_fp_bad[0] = Fp61::add(y_fp_bad[0], 1);
+            assert!(!client_verify_output_macs_r::<Fp61>(&y_fp_bad, &macs_fp), "forged Fp61 output accepted on step {step}");
+        }
+        // Internal MAC corruption before `send_output_macs_r` MUST abort at the custodians!
+        let bad_mac = three("bad-out-mac", |_| {}, |p| {
+            let mut z = zin(p, &[7, 11]);
+            if p.id == 1 {
+                z.m[0] = Zm::add(z.m[0], Zm::from_i128(1));
+            }
+            p.send_output_macs_r::<Zm>(&z);
+        });
+        assert!(bad_mac.iter().any(|x| x.0.is_none()), "corrupted internal MAC must abort in send_output_macs_r");
+    }
+
+    /// #tooth (RHOS client input masking): honest `recv_masked_input_r` authenticates client input with zero
+    /// unauthenticated shares held by any custodian; `input_auth` aborts custodian MAC check; `input_rho` is caught
+    /// by `client_masked_input_r` returning `Ok(false)`.
+    #[test]
+    fn rhos_masked_input_rejects_mauling_tooth() {
+        let run_case = |tag: &str, tamper: Option<(&'static str, usize)>| -> (bool, bool, Vec<i128>) {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let msg = info.payload().downcast_ref::<String>().cloned().unwrap_or_default();
+                if !msg.contains("MAC check with custodian") {
+                    prev(info);
+                }
+            }));
+            let dir = std::env::temp_dir().join(format!("ring-rhos-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+            let x_vals: Vec<i128> = vec![123, -456, 7890, 0];
+            let x_zm: Vec<(u64, u64)> = x_vals.iter().map(|&v| Zm::from_i128(v)).collect();
+            let client = std::thread::spawn(move || {
+                let mut links: Vec<Option<Link>> = vec![None, None, None];
+                for _ in 0..3 {
+                    let mut l = Link::new(listener.accept().unwrap().0).unwrap();
+                    let id = l.recv().unwrap()[0] as usize;
+                    links[id] = Some(l);
+                }
+                let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+                let rho_ok = client_masked_input_r::<Zm>(&mut links, &x_zm).unwrap();
+                let outs: Result<Vec<Vec<u8>>, _> = links.iter_mut().map(|l| l.recv()).collect();
+                let macs: Result<Vec<Vec<u8>>, _> = links.iter_mut().map(|l| l.recv()).collect();
+                (rho_ok, outs.ok(), macs.ok())
+            });
+            let tag_s = tag.to_string();
+            let hs: Vec<_> = (0..3)
+                .map(|id| {
+                    let dir = dir.clone();
+                    let tag_s = tag_s.clone();
+                    std::thread::spawn(move || {
+                        let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0u8; 32] } else { seed(&tag_s, id, j) });
+                        let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, seed(&tag_s, id, id + 10));
+                        if let Some((cls, who)) = tamper {
+                            if who == id {
+                                p.tamper = Some(cls.into());
+                            }
+                        }
+                        catch_unwind(AssertUnwindSafe(|| {
+                            let x = p.recv_masked_input_r::<Zm>(4, "tooth").unwrap();
+                            p.open_to_client_r::<Zm>("y", 0, &x.v);
+                            p.send_output_macs_r::<Zm>(&x);
+                            p.flush();
+                        }))
+                        .is_ok()
+                    })
+                })
+                .collect();
+            let all_cust_ok = hs.into_iter().all(|h| h.join().unwrap());
+            let (rho_ok, outs, macs) = client.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::panic::take_hook();
+            let mut got = Vec::new();
+            let mut mac_ok = false;
+            if let (Some(os), Some(ms)) = (outs, macs) {
+                let decs: Vec<Vec<(u64, u64)>> = os.iter().map(|m| {
+                    let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+                    Zm::dec(&m[8 + tl..])
+                }).collect();
+                let sum: Vec<(u64, u64)> = (0..4).map(|i| Zm::add(Zm::add(decs[0][i], decs[1][i]), decs[2][i])).collect();
+                mac_ok = client_verify_output_macs_r::<Zm>(&sum, &ms);
+                let pinv = p61_inv_mod_m61();
+                got = sum.iter().map(|&(a, b)| crt_centered(a, b, pinv)).collect();
+            }
+            (all_cust_ok, rho_ok && mac_ok, got)
+        };
+        let (ok, chk, got) = run_case("honest", None);
+        assert!(ok && chk && got == vec![123, -456, 7890, 0], "honest RHOS failed: ok={ok} chk={chk} got={got:?}");
+        let (ok_auth, _, _) = run_case("input-auth", Some(("input_auth", 1)));
+        assert!(!ok_auth, "input_auth mauling must abort at custodian MAC check");
+        let (ok_rho, chk_rho, _) = run_case("input-rho", Some(("input_rho", 1)));
+        assert!(ok_rho && !chk_rho, "input_rho tampering must be caught by client RHOS check");
     }
 }

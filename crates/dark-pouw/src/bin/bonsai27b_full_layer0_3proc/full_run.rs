@@ -157,19 +157,9 @@ pub fn full_custodian(mut p: Party, dir: &Path, nlayers: usize, calib: Option<&P
         }
         let t = u64::from_le_bytes(hdr[..8].try_into().map_err(|_| "bad step header")?) as usize;
         let (t0, (on0, off0, r0)) = (Instant::now(), traffic(&p));
-        // masked input: auth3 of a fresh rho, its shares to the client, the public x0 - rho back
+        // masked input: pair-seeded RHOS (0 custodian rounds, never reveals Delta), public x0 - rho back
         p.net.set_stage("input_auth");
-        let rho = p.input_mask_share_at_r::<Zm>(t * D, k);
-        let ra = p.auth3_r::<Zm>(&rho);
-        let mut rmsg = b"RHOS".to_vec();
-        rmsg.extend(Zm::enc(&ra.v));
-        rmsg.extend(Zm::enc(&ra.m));
-        p.net.client.send(&rmsg).map_err(|e| e.to_string())?;
-        let pub_in = Zm::dec(&p.net.client.recv().map_err(|e| e.to_string())?);
-        if pub_in.len() != t * D {
-            return Err("client sent a masked input of the wrong length".into());
-        }
-        let x0 = p.add_public_vec_r::<Zm>(&ra, &pub_in);
+        let x0 = p.recv_masked_input_r::<Zm>(t * D, &format!("full/{k}"))?;
         let idx = step(&mut p, &model, &mut st, &tabs, &x0);
         p.flush();
         let ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -227,7 +217,7 @@ pub fn client_step(links: &mut [Link], x: &[f32]) -> Result<ClientStep, String> 
         return Err(format!("expected the token opening, got {tag} with {} values", val.len()));
     }
     let macs = recv3(links)?;
-    let mac_ok = macs.iter().all(|m| m.starts_with(b"MACS")) && zc.check_macs(&macs) && zc.plane_reject.is_none();
+    let mac_ok = macs.iter().all(|m| m.starts_with(b"MAC2")) && zc.check_macs(&macs) && zc.plane_reject.is_none();
     let v = val[0] as f64;
     let token = if v >= 0.0 && v < VOCAB as f64 && v.fract() == 0.0 { Some(v as u32) } else { None };
     Ok(ClientStep { token, mac_ok, debug })
