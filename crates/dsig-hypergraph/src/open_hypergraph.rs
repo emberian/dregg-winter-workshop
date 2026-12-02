@@ -40,7 +40,10 @@ const NONE: u32 = u32::MAX;
 /// Hash-consing table: `(op, payload, sources)` to targets.
 type ConsTable = HashMap<(Op, Vec<Fp>, Vec<WireId>), Vec<WireId>>;
 
-/// Wire labels. `Index` wires carry table addresses: they have no tangent.
+/// Wire labels. `Index` wires carry table addresses: `Index` inputs receive no initial tangent in
+/// [`crate::jvp`] and zero cotangent in `to_optic`, while `Lookup` cuts tangents and cotangents
+/// (`GateIndex` propagates its `Field` gate's tangent onto its gated `Index` target until consumed
+/// by `Lookup`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Sort {
     Field,

@@ -9,15 +9,21 @@ transposed Jacobian.
 
 * `jvpEdges es v t`: tangents edge by edge at primal values `v`; a target port's tangent is the
   product-rule derivative of its monomials (`lin c a ↦ c ṫ_a`, `bil c a b ↦ c (ṫ_a v_b + v_a ṫ_b)`),
-  a lookup target's tangent is `0` (Rust `jvp`: `Index` wires carry no tangent).
+  and a `Lookup` target's tangent is `0`.
 * `revEdges es v a`: cotangents, last edge first; an edge reads the cotangents of its targets,
   clears them, and adds `c g` (linear) or `c v_b g`, `c v_a g` (bilinear) to its sources.
 * `pair_jvp_eq_pair_rev`: `⟨a, jvp t⟩ = ⟨rev a, t⟩` on every wire `< n`, for every edge list
   whose edges are `EdgeShaped` (distinct targets, wires `< n`, the arity of their op).
-* `rev_is_transposed_jacobian`: for a netlist with shaped edges, scatter `q` on the outputs and
-  read the reverse pass on the inputs; that is `Jᵀ q`: `Σ_k q_k (J dx)_k = Σ_i (Jᵀ q)_i dx_i`
-  for every `dx`. As in Rust, an `Index` input carries no tangent (`jvp`) and contributes no
-  cotangent (`to_optic` sends it the zero wire): `dx` passes through `fieldMask`.
+  `edgeShaped_of_wf_ordered` derives `EdgeShaped` from `Hg.wf` (bounds and arities) together with
+  `Hg.ordered` (distinct target ports); `wf_alone_allows_duplicate_targets` and
+  `duplicate_target_port_breaks_naive_rev` show `Hg.wf` alone is insufficient.
+* `rev_is_transposed_jacobian` and `revInputCotangents_is_transposed_jacobian`: for a netlist with
+  shaped edges, scatter `q` on the outputs and read the reverse pass on the inputs; that is `Jᵀ q`:
+  `Σ_k q_k (J dx)_k = Σ_i (Jᵀ q)_i dx_i` for every `dx`. As in Rust, an `Index` input receives no
+  initial tangent in `jvp` (`fieldMask`) and zero cotangent in `revInputCotangents` / `toOptic`
+  (`index_wire_cotangent_zero`), while `GateIndex` propagates its `Field` gate's tangent onto its
+  gated `Index` target until cut by `Lookup` (`gateIndex_propagates_tangent_and_cotangent`,
+  `revEdges_index_zero_without_gateIndex`).
 
 `Dsig.Hypergraph.Optic` lays the reverse pass out as a hypergraph and
 `Dsig.Hypergraph.OpticSound.toOptic_rev_eval` proves that evaluating it gives `revEdges`.
@@ -359,8 +365,9 @@ theorem pair_zero_right (n : Nat) (a : Assign) : pair n a (fun _ => Fp61.zero) =
   rsum_eq_zero n _ (fun _ _ => by simp)
 
 /-- `dx` with the entries of `Index` inputs (and of input ids past the sort list) set to `0`:
-Rust `jvp` writes a direction only on `Field` inputs. No operation targets an `Index` wire, so
-this is every wire without a tangent. -/
+Rust `jvp` seeds a nonzero initial tangent only on `Field` inputs (`Lookup` targets also receive
+zero tangent, while `GateIndex` propagates its `Field` gate's tangent onto its `Index` target
+until cut by a `Lookup`). -/
 def fieldMask (net : Net) (dx : List Fp61) : List Fp61 :=
   List.zipWith (fun w x => if net.wires.getD w .index = .field then x else Fp61.zero) net.inputs dx
 
@@ -386,6 +393,414 @@ theorem rev_is_transposed_jacobian (net : Net) (nw : Nat) (v : Assign) (q dx : L
   have hzip : ∀ wq ∈ net.outputs.zip q, wq.1 < nw := fun wq hwq => houtlt _ (List.of_mem_zip hwq).1
   rw [pair_writeAll nw _ _ net.inputs _ hin hm hinlt, pair_zero_right, fzero_add] at h1
   rw [← h1, scatter, pair_scatter_aux nw _ _ _ hzip, pair_zero_left, fzero_add]
+
+/-! ## `EdgeShaped` from `Hg.wf` + `Hg.ordered`, and duplicate-target counterexample -/
+
+theorem mem_slice {α : Type} {xs : List α} {lo hi : Nat} {x : α} (h : x ∈ slice xs lo hi) :
+    x ∈ xs :=
+  List.mem_of_mem_drop (List.mem_of_mem_take h)
+
+theorem sourceSortAt_withAt (o : Nat) (op : Op) (i : Nat) :
+    (op.withAt o).sourceSortAt i = op.sourceSortAt i := by
+  cases op <;> rfl
+
+theorem targetSort_withAt (o : Nat) (op : Op) :
+    (op.withAt o).targetSort = op.targetSort := by
+  cases op <;> rfl
+
+/-- Sort and arity invariants checked by `Hg.wf` on every non-`Lookup` edge. -/
+def EdgeSortOk (wires : List WSort) (ed : Edge) : Prop :=
+  ed.op.lookupLen? = none →
+    ed.srcs.length = ed.op.arity.1 ∧
+    ed.tgts.length = ed.op.arity.2 ∧
+    (∀ i < ed.srcs.length, wires.getD (ed.srcs.getD i 0) .index = ed.op.sourceSortAt i) ∧
+    (∀ w ∈ ed.tgts, wires.getD w .index = ed.op.targetSort)
+
+/-- `Hg.wf` establishes wire bounds `< g.wires.length`, exact port arities, and port sorts on
+every edge of `g`, as well as boundary bounds on `inputs` and `outputs`. -/
+theorem wf_edge_bounds_and_arity {g : Hg} (hwf : g.wf = true) :
+    (∀ w ∈ g.inputs, w < g.wires.length) ∧
+    (∀ w ∈ g.outputs, w < g.wires.length) ∧
+    ∀ ed ∈ g.edgeList,
+      (∀ w ∈ ed.srcs, w < g.wires.length) ∧
+      (∀ w ∈ ed.tgts, w < g.wires.length) ∧
+      ed.srcs.length = ed.op.arity.1 ∧
+      ed.tgts.length = ed.op.arity.2 ∧
+      EdgeSortOk g.wires ed := by
+  have hwfA : g.wfArr = true := by rwa [← Hg.wf_eq_arr]
+  unfold Hg.wfArr at hwfA
+  simp only [Bool.and_eq_true, and_assoc] at hwfA
+  obtain ⟨_, _, hCsrS, hCsrT, _, _, _, hIO, hEdges⟩ := hwfA
+  unfold Hg.csrOkArr at hCsrS hCsrT
+  simp only [Bool.and_eq_true, and_assoc, List.all_eq_true, decide_eq_true_eq] at hCsrS hCsrT hIO
+  obtain ⟨_, _, _, _, hSW⟩ := hCsrS
+  obtain ⟨_, _, _, _, hTW⟩ := hCsrT
+  refine ⟨fun w hw => hIO w (List.mem_append_left _ hw),
+    fun w hw => hIO w (List.mem_append_right _ hw), ?_⟩
+  intro ed hed
+  obtain ⟨e, he, hedEq⟩ := List.mem_iff_getElem.mp hed
+  have heLen : e < g.ops.length := by simpa [Hg.edgeList] using he
+  have hedShape : ed = ⟨g.ops[e], g.payload g.ops[e], g.srcs e, g.tgts e⟩ := by
+    rw [← hedEq]
+    simp [Hg.edgeList]
+  subst hedShape
+  have hSrcLt : ∀ w ∈ g.srcs e, w < g.wires.length := fun w hw => hSW w (mem_slice hw)
+  have hTgtLt : ∀ w ∈ g.tgts e, w < g.wires.length := fun w hw => hTW w (mem_slice hw)
+  have hE := List.all_eq_true.mp hEdges e (List.mem_range.mpr heLen)
+  simp only [Array.getD_eq_getD_getElem?, Array.toList_extract, List.extract_eq_take_drop,
+    List.getElem?_toArray, List.getElem?_eq_getElem heLen, Option.getD_some,
+    Bool.and_eq_true, and_assoc, beq_iff_eq, List.all_eq_true] at hE
+  have hSS : List.take (g.sOffsets[e + 1]?.getD 0 - g.sOffsets[e]?.getD 0)
+      (List.drop (g.sOffsets[e]?.getD 0) g.sWires) = g.srcs e := by
+    simp [Hg.srcs, slice, List.getD_eq_getElem?_getD]
+  have hTS : List.take (g.tOffsets[e + 1]?.getD 0 - g.tOffsets[e]?.getD 0)
+      (List.drop (g.tOffsets[e]?.getD 0) g.tWires) = g.tgts e := by
+    simp [Hg.tgts, slice, List.getD_eq_getElem?_getD]
+  rw [hSS, hTS] at hE
+  obtain ⟨_, hSL, hTL, _, hSSort, hTSort⟩ := hE
+  refine ⟨hSrcLt, hTgtLt, hSL, hTL, fun _ => ⟨hSL, hTL, ?_, ?_⟩⟩
+  · intro i hi
+    have hwMem : (g.srcs e)[i] ∈ g.srcs e := List.getElem_mem hi
+    have hwLt : (g.srcs e)[i] < g.wires.length := hSrcLt _ hwMem
+    have hZipMem : ((g.srcs e)[i], i) ∈ (g.srcs e).zipIdx := by
+      rw [List.mem_iff_getElem]
+      exact ⟨i, by simp [hi], by simp⟩
+    have hS := hSSort _ hZipMem
+    rw [getD_of_lt _ _ hi]
+    simpa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hwLt] using hS
+  · intro w hw
+    have hwLt : w < g.wires.length := hTgtLt w hw
+    simpa [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hwLt] using hTSort w hw
+
+theorem orderedFrom_tgts_nodup : ∀ (es : List Edge) (d : List Nat),
+    orderedFrom es d = true → ∀ ed ∈ es, ed.tgts.Nodup
+  | [], _, _, _, h => by cases h
+  | e :: es, d, ho, ed, hed => by
+    simp only [orderedFrom, Bool.and_eq_true, decide_eq_true_eq] at ho
+    rcases List.mem_cons.mp hed with rfl | hed
+    · exact ho.1.2
+    · exact orderedFrom_tgts_nodup es _ ho.2 ed hed
+
+/-- `Hg.ordered` forces every edge's target port list to be duplicate-free. -/
+theorem ordered_edge_tgts_nodup {g : Hg} (hord : g.ordered = true) :
+    ∀ ed ∈ g.edgeList, ed.tgts.Nodup := by
+  unfold Hg.ordered at hord
+  simp only [Bool.and_eq_true] at hord
+  exact orderedFrom_tgts_nodup g.edgeList g.inputs hord.1.2
+
+/-- **`Hg.wf` + `Hg.ordered` implies `EdgeShaped`.** `Hg.wf` gives wire bounds and port arities;
+`Hg.ordered` gives duplicate-free target ports. -/
+theorem edgeShaped_of_wf_ordered {g : Hg} (hwf : g.wf = true) (hord : g.ordered = true) :
+    ∀ ed ∈ g.edgeList, EdgeShaped g.wires.length ed := by
+  obtain ⟨_, _, hBnd⟩ := wf_edge_bounds_and_arity hwf
+  have hNd := ordered_edge_tgts_nodup hord
+  intro ed hed
+  obtain ⟨hs, ht, hsl, htl, _⟩ := hBnd ed hed
+  exact ⟨hNd ed hed, hs, ht, fun _ => ⟨hsl, htl⟩⟩
+
+theorem toHg_edge_correspondence {net : Net} {e : Nat} (he : e < net.edges.length) :
+    net.toHg.srcs e = net.edges[e].srcs ∧ net.toHg.tgts e = net.edges[e].tgts := by
+  have hle : e ≤ net.edges.length := Nat.le_of_lt he
+  have hle1 : e + 1 ≤ net.edges.length := he
+  simp only [Hg.srcs, Hg.tgts, Net.toHg]
+  rw [prefixOffsets_getD (net.edges.map (fun x => x.srcs.length)) 0 e (by simpa using hle),
+    prefixOffsets_getD (net.edges.map (fun x => x.srcs.length)) 0 (e + 1) (by simpa using hle1),
+    prefixOffsets_getD (net.edges.map (fun x => x.tgts.length)) 0 e (by simpa using hle),
+    prefixOffsets_getD (net.edges.map (fun x => x.tgts.length)) 0 (e + 1) (by simpa using hle1)]
+  have hS := slice_flatten (net.edges.map (·.srcs)) e (by simpa using he)
+  have hT := slice_flatten (net.edges.map (·.tgts)) e (by simpa using he)
+  simp only [List.map_map, Function.comp_def, List.getElem_map] at hS hT
+  simpa only [Nat.zero_add] using And.intro hS hT
+
+/-- `Net` corollary: if `net.toHg.wf = true`, every edge in `net.edges` has in-range wires,
+exact port arities, and valid port sorts. -/
+theorem wf_net_edge_bounds_and_arity {net : Net} (hwf : net.toHg.wf = true) :
+    (∀ w ∈ net.inputs, w < net.wires.length) ∧
+    (∀ w ∈ net.outputs, w < net.wires.length) ∧
+    ∀ ed ∈ net.edges,
+      (∀ w ∈ ed.srcs, w < net.wires.length) ∧
+      (∀ w ∈ ed.tgts, w < net.wires.length) ∧
+      ed.srcs.length = ed.op.arity.1 ∧
+      ed.tgts.length = ed.op.arity.2 ∧
+      EdgeSortOk net.wires ed := by
+  obtain ⟨hin, hout, hBnd⟩ := wf_edge_bounds_and_arity hwf
+  refine ⟨hin, hout, ?_⟩
+  intro ed hed
+  obtain ⟨e, he, rfl⟩ := List.mem_iff_getElem.mp hed
+  have heOps : e < net.toHg.ops.length := by simp [Net.toHg, placeEdges_length, he]
+  have heList : e < net.toHg.edgeList.length := by simp [Hg.edgeList, heOps]
+  have hMem : net.toHg.edgeList[e] ∈ net.toHg.edgeList := List.getElem_mem heList
+  have hEd : net.toHg.edgeList[e] =
+      ⟨net.toHg.ops[e], net.toHg.payload net.toHg.ops[e], net.toHg.srcs e, net.toHg.tgts e⟩ := by
+    simp [Hg.edgeList]
+  have hOp : net.toHg.ops[e] =
+      net.edges[e].op.withAt (((net.edges.map (fun x => x.pl.length)).take e).sum) := by
+    simp only [Net.toHg, List.getElem_map, placeEdges_getElem net.edges 0 e he, Nat.zero_add]
+  obtain ⟨hS, hT⟩ := toHg_edge_correspondence he
+  have hB := hBnd _ hMem
+  rw [hEd, hS, hT, hOp, Op.arity_withAt] at hB
+  obtain ⟨hs, ht, hsl, htl, hsort⟩ := hB
+  refine ⟨hs, ht, hsl, htl, fun hnl => ?_⟩
+  have hnl' : (net.edges[e].op.withAt (((net.edges.map (fun x => x.pl.length)).take e).sum)).lookupLen? = none := by
+    rwa [lookupLen_withAt]
+  obtain ⟨_, _, hss, hts⟩ := hsort hnl'
+  refine ⟨hsl, htl, fun i hi => ?_, fun w hw => ?_⟩
+  · simpa [Net.toHg, sourceSortAt_withAt] using hss i hi
+  · simpa [Net.toHg, targetSort_withAt] using hts w hw
+
+/-- **`net.toHg.wf` + `net.ordered` implies `EdgeShaped` on `net.edges`.** -/
+theorem edgeShaped_of_net_wf_ordered {net : Net} (hwf : net.toHg.wf = true)
+    (hord : net.ordered = true) : ∀ ed ∈ net.edges, EdgeShaped net.wires.length ed := by
+  obtain ⟨_, _, hBnd⟩ := wf_net_edge_bounds_and_arity hwf
+  unfold Net.ordered at hord
+  simp only [Bool.and_eq_true] at hord
+  have hNd := orderedFrom_tgts_nodup net.edges net.inputs hord.1.2
+  intro ed hed
+  obtain ⟨hs, ht, hsl, htl, _⟩ := hBnd ed hed
+  exact ⟨hNd ed hed, hs, ht, fun _ => ⟨hsl, htl⟩⟩
+
+/-- An `Outer 1 2` hyperedge (`arity = (3, 2)`) whose two target ports alias wire `3`. -/
+def dupTargetEdge : Edge := ⟨.outer 1 2, [], [0, 1, 2], [3, 3]⟩
+
+/-- A structurally valid (`Hg.wf = true`, Rust `OpenHypergraph::validate` passes) hypergraph
+containing `dupTargetEdge`. -/
+def dupTargetHg : Hg where
+  wires := [.field, .field, .field, .field]
+  ops := [.outer 1 2]
+  sOffsets := [0, 3]
+  sWires := [0, 1, 2]
+  tOffsets := [0, 2]
+  tWires := [3, 3]
+  inputs := [0, 1, 2]
+  outputs := [3]
+  params := []
+
+/-- `Hg.wf` alone allows an edge to list the same target wire twice (`dupTargetHg.wf = true`),
+violating `ed.tgts.Nodup`, `EdgeShaped`, and `Hg.ordered`. -/
+theorem wf_alone_allows_duplicate_targets :
+    dupTargetHg.wf = true ∧
+    dupTargetHg.ordered = false ∧
+    dupTargetEdge ∈ dupTargetHg.edgeList ∧
+    ¬ dupTargetEdge.tgts.Nodup ∧
+    ¬ EdgeShaped dupTargetHg.wires.length dupTargetEdge := by
+  refine ⟨by decide, by decide, by decide, by decide, ?_⟩
+  intro h
+  exact absurd h.1 (by decide)
+
+/-- When an edge has duplicate target ports (`tgts = [3, 3]`), `tanEdge` overwrites wire `3` with
+the last port's tangent while `revEdge` pushes `a 3` back through *both* ports, breaking
+`pair_tanEdge` and `pair_jvp_eq_pair_rev`. -/
+theorem duplicate_target_port_breaks_naive_rev :
+    let v : Assign := fun _ => Fp61.one
+    let t : Assign := fun w => if w = 0 then Fp61.one else Fp61.zero
+    let a : Assign := fun w => if w = 3 then Fp61.one else Fp61.zero
+    pair dupTargetHg.wires.length a (tanEdge dupTargetEdge v t) ≠
+      pair dupTargetHg.wires.length (revEdge dupTargetEdge v a) t ∧
+    pair dupTargetHg.wires.length a (jvpEdges dupTargetHg.edgeList v t) ≠
+      pair dupTargetHg.wires.length (revEdges dupTargetHg.edgeList v a) t := by
+  decide
+
+/-! ## `Index` wires, `GateIndex`, and boundary cotangents -/
+
+/-- Input cotangents matching `(toOptic net).rev`: `revEdges` on `Field` inputs and `0` on
+`Index` inputs (or out-of-range wire ids). -/
+def revInputCotangents (net : Net) (v : Assign) (q : List Fp61) : List Fp61 :=
+  net.inputs.map fun w =>
+    if net.wires.getD w .index = .field then revEdges net.edges v (scatter net.outputs q) w
+    else Fp61.zero
+
+@[simp] theorem revInputCotangents_length (net : Net) (v : Assign) (q : List Fp61) :
+    (revInputCotangents net v q).length = net.inputs.length := by
+  simp [revInputCotangents]
+
+/-- Every input position whose wire has sort `.index` receives zero cotangent in
+`revInputCotangents`. -/
+theorem index_wire_cotangent_zero (net : Net) (v : Assign) (q : List Fp61) {i : Nat}
+    (hi : i < net.inputs.length) (hidx : net.wires.getD net.inputs[i] .index = .index) :
+    (revInputCotangents net v q)[i]'(by rw [revInputCotangents_length]; exact hi) = Fp61.zero := by
+  simp only [revInputCotangents, List.getElem_map]
+  rw [hidx]
+  rfl
+
+/-- **`revInputCotangents` computes `Jᵀ q` against unmasked `dx`.** Pairing `revInputCotangents`
+directly with any `dx` equals `<q, jvpEdges(fieldMask net dx)>`, matching `OpticSound.toOptic_vjp`
+without needing `fieldMask` on the right-hand side. -/
+theorem revInputCotangents_is_transposed_jacobian (net : Net) (nw : Nat) (v : Assign)
+    (q dx : List Fp61) (hdx : dx.length = net.inputs.length)
+    (hin : net.inputs.Nodup) (hinlt : ∀ w ∈ net.inputs, w < nw) (houtlt : ∀ w ∈ net.outputs, w < nw)
+    (hed : ∀ ed ∈ net.edges, EdgeShaped nw ed) :
+    lsum ((net.outputs.zip q).map fun wq =>
+        Fp61.mul wq.2 (jvpEdges net.edges v (writeAll (fun _ => Fp61.zero) net.inputs (fieldMask net dx)) wq.1)) =
+      lsum (List.zipWith Fp61.mul (revInputCotangents net v q) dx) := by
+  rw [rev_is_transposed_jacobian net nw v q dx hdx hin hinlt houtlt hed]
+  unfold revInputCotangents fieldMask
+  generalize revEdges net.edges v (scatter net.outputs q) = r
+  clear hdx hin hinlt houtlt hed
+  induction net.inputs generalizing dx with
+  | nil => simp [lsum]
+  | cons w ws ih =>
+    cases dx with
+    | nil => simp [lsum]
+    | cons x xs =>
+      simp only [List.map_cons, List.zipWith_cons_cons, lsum, List.foldr_cons]
+      rw [← lsum, ← lsum, ih xs]
+      split <;> simp
+
+theorem addAt_zero (a : Assign) (w : Nat) : addAt a w Fp61.zero = a := by
+  funext u
+  by_cases h : u = w
+  · subst h; simp [addAt, update]
+  · simp [addAt, update, h]
+
+theorem addAt_ne (a : Assign) {w u : Nat} (x : Fp61) (hne : u ≠ w) : addAt a w x u = a u := by
+  simp [addAt, update, hne]
+
+theorem pushTerm_zero (srcs : List Nat) (vs : List Fp61) (a : Assign) (q : QTerm) :
+    pushTerm srcs vs Fp61.zero a q = a := by
+  cases q with
+  | const _ => rfl
+  | lin c i => simp [pushTerm, addAt_zero]
+  | bil c i j => simp [pushTerm, addAt_zero]
+
+theorem pushTerm_keep_of_src_ne (srcs : List Nat) (vs : List Fp61) (g : Fp61) (a : Assign)
+    (q : QTerm) (hq : q.idxLt srcs.length) {w : Nat}
+    (hne : ∀ i < srcs.length, srcs.getD i 0 ≠ w) :
+    pushTerm srcs vs g a q w = a w := by
+  cases q with
+  | const _ => rfl
+  | lin c i =>
+    simp only [QTerm.idxLt] at hq
+    exact addAt_ne a _ (hne i hq).symm
+  | bil c i j =>
+    simp only [QTerm.idxLt] at hq
+    simp only [pushTerm]
+    rw [addAt_ne _ _ (hne j hq.2).symm, addAt_ne _ _ (hne i hq.1).symm]
+
+theorem pushTerms_keep_of_src_ne (srcs : List Nat) (vs : List Fp61) (g : Nat → Fp61)
+    {w : Nat} (hne : ∀ i < srcs.length, srcs.getD i 0 ≠ w) :
+    ∀ (a : Assign) (ts : List (Nat × QTerm)), (∀ pt ∈ ts, pt.2.idxLt srcs.length) →
+    pushTerms srcs vs g a ts w = a w
+  | a, [], _ => rfl
+  | a, pt :: ts, hb => by
+    simp only [pushTerms]
+    rw [pushTerms_keep_of_src_ne srcs vs g hne _ ts (fun q hq => hb q (List.mem_cons_of_mem _ hq)),
+      pushTerm_keep_of_src_ne srcs vs (g pt.1) a pt.2 (hb pt (List.mem_cons_self ..)) hne]
+
+theorem writeAll_zeros_eq_zero_of_eq_zero : ∀ (a : Assign) (ws : List Nat) (w : Nat),
+    a w = Fp61.zero → writeAll a ws (ws.map fun _ => Fp61.zero) w = Fp61.zero
+  | a, [], w, hw => hw
+  | a, u :: ws, w, hw => by
+    simp only [List.map_cons, writeAll]
+    refine writeAll_zeros_eq_zero_of_eq_zero _ ws w ?_
+    by_cases h : w = u
+    · subst h; simp [update]
+    · simp [update, h, hw]
+
+theorem sourceSortAt_field_of_ne_gateIndex {op : Op} (hnl : op.lookupLen? = none)
+    (hng : op ≠ .gateIndex) (i : Nat) : op.sourceSortAt i = .field := by
+  cases op with
+  | lookup _ _ => simp [Op.lookupLen?] at hnl
+  | gateIndex => exact absurd rfl hng
+  | _ => rfl
+
+theorem revEdge_preserves_index_zero (wires : List WSort) (ed : Edge) (v a : Assign)
+    (hsort : EdgeSortOk wires ed)
+    (ha : ∀ u, wires.getD u .index = .index → a u = Fp61.zero) :
+    ∀ w, wires.getD w .index = .index → revEdge ed v a w = Fp61.zero := by
+  intro w hw
+  unfold revEdge
+  have ha0 : ∀ u, wires.getD u .index = .index →
+      writeAll a ed.tgts (ed.tgts.map fun _ => Fp61.zero) u = Fp61.zero :=
+    fun u hu => writeAll_zeros_eq_zero_of_eq_zero a ed.tgts u (ha u hu)
+  cases hlk : ed.op.lookupLen? with
+  | some _ => exact ha0 w hw
+  | none =>
+    simp only
+    obtain ⟨hsl, htl, hss, hts⟩ := hsort hlk
+    by_cases hg : ed.op = .gateIndex
+    · have ht0Lt : 0 < ed.tgts.length := by rw [hg] at htl; simp [Op.arity] at htl; omega
+      have ht0Mem : ed.tgts.getD 0 0 ∈ ed.tgts := by
+        rw [getD_of_lt _ _ ht0Lt]; exact List.getElem_mem ht0Lt
+      have ht0Idx : wires.getD (ed.tgts.getD 0 0) .index = .index := by
+        have h := hts _ ht0Mem
+        rwa [hg, Op.targetSort] at h
+      have hg0 : a (ed.tgts.getD 0 0) = Fp61.zero := ha _ ht0Idx
+      simp only [hg, Op.terms, pushTerms, hg0, pushTerm_zero]
+      exact ha0 w hw
+    · have hne : ∀ i < ed.srcs.length, ed.srcs.getD i 0 ≠ w := by
+        intro i hi heq
+        have h1 := hss i hi
+        rw [heq, hw, sourceSortAt_field_of_ne_gateIndex hlk hg i] at h1
+        cases h1
+      rw [pushTerms_keep_of_src_ne ed.srcs (ed.srcs.map v) _ hne _ _
+        (fun pt hpt => hsl ▸ (terms_bounds ed.op ed.pl hlk pt hpt).2)]
+      exact ha0 w hw
+
+theorem revEdges_preserves_index_zero (wires : List WSort) (v : Assign) :
+    ∀ (es : List Edge) (a : Assign),
+      (∀ ed ∈ es, EdgeSortOk wires ed) →
+      (∀ u, wires.getD u .index = .index → a u = Fp61.zero) →
+      ∀ w, wires.getD w .index = .index → revEdges es v a w = Fp61.zero
+  | [], a, _, ha, w, hw => ha w hw
+  | ed :: es, a, hsort, ha, w, hw => by
+    simp only [revEdges]
+    exact revEdge_preserves_index_zero wires ed v (revEdges es v a)
+      (hsort ed (List.mem_cons_self ..))
+      (revEdges_preserves_index_zero wires v es a
+        (fun e he => hsort e (List.mem_cons_of_mem _ he)) ha)
+      w hw
+
+theorem scatter_eq_zero_of_not_mem (outs : List Nat) (q : List Fp61) {w : Nat}
+    (hw : w ∉ outs) : scatter outs q w = Fp61.zero := by
+  unfold scatter
+  have haux : ∀ (wqs : List (Nat × Fp61)) (a : Assign),
+      (∀ wq ∈ wqs, wq.1 ≠ w) →
+      (wqs.foldl (fun a wq => addAt a wq.1 wq.2) a) w = a w := by
+    intro wqs
+    induction wqs with
+    | nil => intros; rfl
+    | cons wq rest ih =>
+      intro a hne
+      simp only [List.foldl_cons]
+      rw [ih _ (fun x hx => hne x (List.mem_cons_of_mem _ hx)),
+        addAt_ne a wq.2 (hne wq (List.mem_cons_self ..)).symm]
+  exact haux (outs.zip q) (fun _ => Fp61.zero) fun wq hwq heq =>
+    hw (heq ▸ (List.of_mem_zip hwq).1)
+
+/-- **Unmasked `revEdges` is already `0` on `Index` wires when no `Index` wire is an output.**
+In any well-sorted netlist (`EdgeSortOk`, implied by `net.toHg.wf = true`) whose outputs carry
+non-`.index` sorts (so `Lookup` cuts every `Index` wire and any `GateIndex` feeds only `Lookup`s
+or internal `GateIndex`es rather than `net.outputs`), raw `revEdges` itself assigns `0` to every
+`Index` wire (including every `Index` input). -/
+theorem revEdges_index_zero_without_gateIndex (net : Net) (v : Assign) (q : List Fp61)
+    (hsort : ∀ ed ∈ net.edges, EdgeSortOk net.wires ed)
+    (hout : ∀ u ∈ net.outputs, net.wires.getD u .index ≠ .index)
+    {w : Nat} (hw : net.wires.getD w .index = .index) :
+    revEdges net.edges v (scatter net.outputs q) w = Fp61.zero := by
+  refine revEdges_preserves_index_zero net.wires v net.edges (scatter net.outputs q) hsort ?_ w hw
+  intro u hu
+  exact scatter_eq_zero_of_not_mem net.outputs q fun hmem => hout u hmem hu
+
+/-- When a `GateIndex` edge's `Index` target IS exposed directly on `outputs`, `jvpEdges`
+propagates `dx_act * v_idx` onto that `Index` output wire, and raw `revEdges` pushes a nonzero
+cotangent `q * v_act` onto the `Index` source wire; `fieldMask` and `revInputCotangents` zero out
+the `Index` boundary so `<q, jvpEdges(fieldMask dx)> = <revInputCotangents, dx>` still holds. -/
+theorem gateIndex_propagates_tangent_and_cotangent :
+    let net : Net := ⟨[.field, .index, .index], [⟨.gateIndex, [], [0, 1], [2]⟩], [0, 1], [2]⟩
+    let v : Assign := fun w =>
+      if w = 0 then Fp61.ofNat 2 else if w = 1 then Fp61.ofNat 5 else Fp61.ofNat 10
+    let dx : List Fp61 := [Fp61.ofNat 3, Fp61.ofNat 7]
+    let q : List Fp61 := [Fp61.ofNat 4]
+    let jvpOut := jvpEdges net.edges v (writeAll (fun _ => Fp61.zero) net.inputs (fieldMask net dx)) 2
+    let rawRev := revEdges net.edges v (scatter net.outputs q)
+    net.toHg.wf = true ∧
+    net.ordered = true ∧
+    net.wires.getD 2 .field = .index ∧
+    jvpOut = Fp61.ofNat 15 ∧ jvpOut ≠ Fp61.zero ∧
+    rawRev 0 = Fp61.ofNat 20 ∧
+    rawRev 1 = Fp61.ofNat 8 ∧ rawRev 1 ≠ Fp61.zero ∧
+    revInputCotangents net v q = [Fp61.ofNat 20, Fp61.zero] := by
+  decide
 
 /-! ## Teeth -/
 
