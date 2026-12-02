@@ -88,8 +88,8 @@
         <span class="pill pill-green">DFCT / DFRS</span>
       </button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-jobs">
-        <span>2. Ring71 + OuterLab Stepper</span>
-        <span class="pill pill-devnet">34 steps</span>
+        <span>2. PQ Ring71 + OuterLab Primitive</span>
+        <span class="pill pill-devnet">r1 · n0=16</span>
       </button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-fba">
         <span>3. Dark FBA 256-Order</span>
@@ -205,19 +205,19 @@
     <section id="tab-jobs" class="tab-panel" role="tabpanel">
       <div class="grid-4">
         <div class="kpi">
-          <div class="kpi-label">Optimistic 3-Tx Lifecycle</div>
-          <div class="kpi-val">32,485 CU</div>
-          <div class="kpi-sub">~$0.0023 @ $150/SOL (submit + post + settle)</div>
+          <div class="kpi-label">Optimistic AI + Slashing (Real Today)</div>
+          <div class="kpi-val">32.5k / 133k CU</div>
+          <div class="kpi-sub">Optimistic settle + PTJ1 (`~133k`) &amp; DPWT (`~295k`)</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Eager PQ vFHE Peak Step</div>
-          <div class="kpi-val">915,031 CU</div>
-          <div class="kpi-sub">Strictly &lt;= 1.0M CU/tx (1.4M SBF cap)</div>
+          <div class="kpi-label">PQ Ring71 + OuterLab Primitive</div>
+          <div class="kpi-val">22 txs · &lt;=1.0M CU</div>
+          <div class="kpi-sub">Zero BN254 · zero trusted setup · 100% rent reclaimed</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Real Fixture (r1, n0=16)</div>
+          <div class="kpi-label">Verified SBF Witness (r1, n0=16)</div>
           <div class="kpi-val">7,776 B</div>
-          <div class="kpi-sub">9 chunks (&lt;= 960 B) · 100% rent reclaimed</div>
+          <div class="kpi-sub">Compact PIOP/custody/receipt primitive (NOT 64-layer 27B)</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">$DREGG Treasury Fee</div>
@@ -229,11 +229,11 @@
       <div class="grid-2 section-gap">
         <div class="card">
           <h2>
-            <span>Stateful Ring71 + OuterLab SBF Verifier</span>
+            <span>On-Chain PQ Ring71 + OuterLab Verifier Primitive</span>
             <span class="pill pill-devnet" id="r71-step-badge">Step 0 / 34</span>
           </h2>
           <p class="subtitle">
-            Real fixture <span class="mono">ring71_outer_lab_r1.bin</span> (<span class="mono">delta_0 &lt;= 1.0045</span>, 144-slot CRT over <span class="mono">Z_{p61}[X]/Phi_71(X)</span>, SHA-256 <span class="mono" id="r71-sha"></span>).
+            Stateful Agave SBF verifier (<span class="mono">22</span> txs optimized; <span class="mono">34</span>-step unbatched phase trace below) for compact <span class="mono">dsig-v2</span> PIOP / custody / receipt proofs compiling into <span class="mono">OuterLab</span> (<span class="mono">ring71_outer_lab_r1.bin</span>, <span class="mono">n0 = 16</span>, <span class="mono">delta_0 &lt;= 1.0045</span>, SHA-256 <span class="mono" id="r71-sha"></span>). <strong>Honest scope:</strong> real Bonsai-27B AI verification today uses optimistic <span class="mono">$DREGG</span> bonds + <span class="mono">PTJ1</span> single-column slashing (<span class="mono">~133k CU</span>) + <span class="mono">DPWT</span> (<span class="mono">~295k CU</span>) + <span class="mono">1,072 B</span> <span class="mono">ErasureReceipt</span>; full 64-layer transformer folding into <span class="mono">OuterLab</span> is explicit future work.
           </p>
 
           <div class="verdict verdict-pass" id="r71-verdict">
@@ -304,9 +304,9 @@
                 <tr><th>Program / Workflow</th><th class="num">SBF Size</th><th class="num">Measured CU</th></tr>
               </thead>
               <tbody>
-                <tr><td class="mono">dreggference-program</td><td class="num">434 KiB</td><td class="num">32,485 (Opt) / 915k peak (vFHE)</td></tr>
-                <tr><td class="mono">dreggference-darkfba</td><td class="num">18 KiB</td><td class="num">24,999 (op 1) / 31,178 (op 2)</td></tr>
-                <tr><td class="mono">dreggference-col-dispute</td><td class="num">32 KiB</td><td class="num">133,564 – 133,567 (K=5120 cell)</td></tr>
+                <tr><td class="mono">dreggference-program</td><td class="num">528 KiB</td><td class="num">32.5k (Opt) · ~295k (DPWT) · 22 txs (Ring71 r1)</td></tr>
+                <tr><td class="mono">dreggference-darkfba</td><td class="num">18 KiB</td><td class="num">24,999 (op 1) / 31,178 (op 2, 256 orders)</td></tr>
+                <tr><td class="mono">dreggference-col-dispute</td><td class="num">32 KiB</td><td class="num">133,564 – 133,567 (Bonsai 4×34,816 K=5120 cell)</td></tr>
               </tbody>
             </table>
           </div>
@@ -341,11 +341,11 @@
 
       <div class="card section-gap">
         <h2>
-          <span>In-Browser `FBA1` Farkas Verifier &amp; MEV Attack Lab</span>
+          <span>MEV-Immune Sealed-Bid Dark FBA (`FBA1`) Verifier &amp; Attack Lab</span>
           <span class="pill pill-green" id="fba-status-pill">VERIFIED</span>
         </h2>
         <p class="subtitle">
-          Executes an exact JavaScript port of <span class="mono">crates/dreggference-darkfba/src/lib.rs::verify()</span> and SHA-256 commitment checks (<span class="mono">dreggference/fba/book/v1</span>, <span class="mono">dreggference/fba/fills/v1</span>) directly over the real 256-order <span class="mono">Ext5</span> fixture.
+          <strong>Exact Privacy &amp; Optimality Model:</strong> Orders stay sealed across 3 <span class="mono">$DREGG</span>-bonded custodians in <span class="mono">Ext5</span> (<span class="mono">304</span>-bit SPDZ MAC) MPC before clearing (eliminating pre-trade front-running and sandwiching). At settlement, the anonymized <span class="mono">3 B</span> order tape (zero trader pubkeys) is published on-chain so <strong>1 single Solana tx (<span class="mono">31,178 CU</span>)</strong> verifies Farkas primal-dual optimality across 256 orders (up to 2,000 staged). Permanent hiding of unfilled orders after settlement requires wrapping the Farkas check in a ZK proof. Below runs an exact JS port of <span class="mono">crates/dreggference-darkfba/src/lib.rs::verify()</span> over the real 256-order <span class="mono">Ext5</span> fixture.
         </p>
 
         <div class="btn-row" style="margin-bottom: 12px;">
@@ -491,7 +491,7 @@
 
     <footer class="footer">
       <span>dreggference · Apache-2.0 OR MIT · Static zero-build verifier (works 100% offline &amp; on GitHub Pages)</span>
-      <span>Docs: <a href="../docs/DARK_FBA_GUIDE.md">DARK_FBA_GUIDE.md</a> · <a href="../docs/CONTRACTS_INTEGRATION_GUIDE.md">CONTRACTS_INTEGRATION_GUIDE.md</a> · <a href="../docs/SECURITY_MODEL.md">SECURITY_MODEL.md</a></span>
+      <span>Docs: <a href="https://github.com/emberian/dreggference/blob/main/docs/DARK_FBA_GUIDE.md">DARK_FBA_GUIDE.md</a> · <a href="https://github.com/emberian/dreggference/blob/main/docs/CONTRACTS_INTEGRATION_GUIDE.md">CONTRACTS_INTEGRATION_GUIDE.md</a> · <a href="https://github.com/emberian/dreggference/blob/main/docs/SECURITY_MODEL.md">SECURITY_MODEL.md</a></span>
     </footer>
   </div>
 

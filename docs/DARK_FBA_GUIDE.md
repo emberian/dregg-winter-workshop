@@ -1,6 +1,9 @@
-# Sealed-Bid Dark Frequent Batch Auctions (`dreggference-darkfba`) on Solana
+# MEV-Immune Sealed-Bid Frequent Batch Auctions (`Dark FBA` / `dreggference-darkfba`) on Solana
 
-This guide documents the architecture, binary wire format (`FBA1`), off-chain 3-custodian MPC clearing (`dsig-dark-coord`), on-chain Solana SBF Farkas optimality verifier (`crates/dreggference-darkfba`), and honest threat model of `dreggference` Dark Frequent Batch Auctions (Dark FBA).
+> **At a Glance (Exact Privacy & Settlement Model):**
+> Orders stay **sealed across 3 `$DREGG`-bonded custodians in `Ext5` (`304`-bit SPDZ MAC) MPC before clearing** — eliminating pre-trade front-running and sandwiching. At settlement, the **anonymized `3 B` order tape (zero trader pubkeys)** is published on-chain so **1 single Solana tx (`~31k CU`)** checks Farkas primal-dual optimality across `256` orders (up to `2,000` staged). Permanent hiding of unfilled orders after settlement requires wrapping the Farkas check in a ZK proof.
+
+This guide documents the architecture, binary wire format (`FBA1`), off-chain 3-custodian MPC clearing (`dsig-dark-coord`), on-chain Solana SBF Farkas optimality verifier (`crates/dreggference-darkfba`), and honest threat model of `dreggference` Dark Frequent Batch Auctions (`Dark FBA`).
 
 ---
 
