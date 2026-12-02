@@ -661,17 +661,21 @@ impl Party {
 
     /// [`Party::zero_test`] in `AuthRing` `R`.
     pub fn zero_test_a<R: AuthRing>(&mut self, w: &W<R>) {
-        let (_c, d, a, _b) = self.begin(None);
+        let (call, d, a, b) = self.begin(None);
         let me = self.id;
         if me == d {
-            self.net.exchange(vec![(a, R::mac_enc(R::wire_m(w)))], &[], Traffic::Online);
+            let pad = R::mac_rands(&mut self.ps(b, "zero/mac", call), R::wire_m(w).len());
+            self.net.exchange(vec![(a, R::mac_enc(&R::mac_vadd(R::wire_m(w), &pad)))], &[], Traffic::Online);
             return;
         }
         let mut m = R::wire_m(w).to_vec();
         if me == a {
             let md = wire_value(R::mac_dec(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap()));
-            assert_eq!(md.len(), m.len(), "zero_test: malformed MAC share");
+            if md.len() != m.len() { wire_value(Err::<(), _>(WireError::InvalidLength)); }
             m = R::mac_vadd(&m, &md);
+        } else {
+            let pad = R::mac_rands(&mut self.ps(d, "zero/mac", call), m.len());
+            m = R::mac_vsub(&m, &pad);
         }
         self.record_test_a::<R>(d, &m);
     }

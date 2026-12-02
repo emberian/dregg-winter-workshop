@@ -4,8 +4,11 @@ import Hfhss.WeightRandomizer
 /-!
 # Honest Cryptographic Security Model of `ErasureReceipt` (`ErasureHonestModel.lean`)
 
-Mechanizes the exact cryptographic security and honest threat-model boundaries of
-`crates/dark-pcg-custody/src/verifiable_unlearn.rs` (`ErasureReceipt`), with zero magical thinking:
+The implemented `CustodianPcg` tolerates at most one corrupt custodian. Its two honest
+custodians share a seed unavailable to the corrupt party. Two pre-erasure snapshots
+contain all three pair seeds, including all MAC key material and episode masks.
+The independent additive-sharing and hidden-uniform-key experiments below have
+stronger hypotheses. Their two-corrupt privacy and forgery bounds apply only in those experiments.
 
 1. **Constructive `FinFieldSpec Fp61Ext5` (`fp61Ext5Field`, `|Ext5| = p61^5 > 2^304`)**:
    - Proves `mulFp61Ext5_assoc` and builds an explicit 5-step polynomial Euclidean GCD inverter
@@ -19,7 +22,7 @@ Mechanizes the exact cryptographic security and honest threat-model boundaries o
      `commits`, and ANY `pi[0], pi[1]` by setting `pi[2][k] := -(pi[0][k] + pi[1][k])` for
      `k ∈ {0, 1, 3}` and `pi[2][2] := 1 - (pi[0][2] + pi[1][2])` — proving custodian signatures
      and `prev_commits` chaining are mathematically mandatory.
-3. **1-of-3 Honest Deletion Information-Theoretic Unrecoverability & Refresh Necessity**:
+3. **Ideal independent additive sharing: 1-of-3 honest deletion Information-Theoretic Unrecoverability & Refresh Necessity**:
    - Honest physical boundaries: `three_corrupt_snapshots_recover_target` (3-of-3 RAM snapshots
      reconstruct `tgt`), `replicated_cnf_two_corrupt_recovers_target` (unpunctured 2-of-3 CNF
      shares allow 2 colluding parties to reconstruct `tgt`), and `all_three_pre_and_post_determine_target`
@@ -1231,7 +1234,7 @@ theorem unsigned_erasure_receipt_forgeable {Commit Tag : Type}
 
 end UnsignedForgery
 
-/-! ## 3. 1-of-3 Honest Deletion Information-Theoretic Unrecoverability & RAM-Snapshot Boundaries -/
+/-! ## 3. Ideal additive model: 1-of-3 honest deletion Information-Theoretic Unrecoverability & RAM-Snapshot Boundaries -/
 
 section GenericRingErasure
 
@@ -1722,7 +1725,7 @@ structure SignedChainedErasureReceipt (Commit Tag PubKey Sig : Type) where
 def signedChainedErasureVerify {Commit Tag PubKey Sig Digest : Type}
     (zeroCommit : Commit)
     (zeroPubKey : PubKey)
-    (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+    (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
     (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
     (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
     (expectedCommittee : Fin 3 → PubKey)
@@ -1744,7 +1747,7 @@ def signedChainedErasureVerify {Commit Tag PubKey Sig Digest : Type}
   (∀ i : Fin 3, r.prevCommits i = expectedPrevCommits i) ∧
   (∀ i : Fin 3, r.commits i ≠ r.prevCommits i) ∧
   (∀ i : Fin 3, sigVerify (expectedCommittee i) msg (r.signatures i) = true) ∧
-  unsignedErasureVerify zeroCommit tagFn core
+  unsignedErasureVerify zeroCommit (tagFn r.prevCommits) core
 
 /-- Single-coordinate linear fingerprint residual `delta * c + rest` in `Fp61Ext5`. -/
 def ext5CoordResidual (delta rest c : Fp61Ext5) : Fp61Ext5 :=
@@ -1938,7 +1941,7 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
     -- (1) Contrapositive rejection of stale prevCommits, wrong honest commit, or non-transitioning state
     (∀ {Commit Tag PubKey Sig Digest : Type} [DecidableEq Commit]
        (zeroCommit : Commit) (zeroPubKey : PubKey)
-       (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+       (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
        (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
        (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
        (expectedCommittee : Fin 3 → PubKey) (expectedPrevCommits : Fin 3 → Commit)
@@ -1959,7 +1962,7 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
     -- (2) Algebraic bridge from `signedChainedErasureVerify` (`r.pi`) directly to live MAC residuals
     (∀ {Commit Tag PubKey Sig Digest : Type}
        (zeroCommit : Commit) (zeroPubKey : PubKey)
-       (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+       (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
        (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
        (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
        (expectedCommittee : Fin 3 → PubKey) (expectedPrevCommits : Fin 3 → Commit)
@@ -1977,7 +1980,7 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
     -- (4) Direct `signedChainedErasureVerify` forgery bound over secret MAC key `D = alpha h` (`<= 1/p61^5 < 2^-304`)
     (∀ {Commit Tag PubKey Sig Digest : Type}
        (zeroCommit : Commit) (zeroPubKey : PubKey)
-       (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+       (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
        (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
        (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
        (expectedCommittee : Fin 3 → PubKey) (expectedPrevCommits : Fin 3 → Commit)
@@ -2002,7 +2005,7 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
     -- (5) Direct `signedChainedErasureVerify` joint `(c, D)` forgery bound (`<= 2 / p61^5 < 2^-303`)
     (∀ {Commit Tag PubKey Sig Digest : Type}
        (zeroCommit : Commit) (zeroPubKey : PubKey)
-       (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+       (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
        (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
        (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
        (expectedCommittee : Fin 3 → PubKey) (expectedPrevCommits : Fin 3 → Commit)
@@ -2028,7 +2031,7 @@ theorem signed_chained_erasure_blocks_lazy_and_stale :
   have hposN : 0 < p61 ^ 5 := Nat.pow_pos p61_pos
   have hbridge : ∀ {Commit Tag PubKey Sig Digest : Type}
       (zeroCommit : Commit) (zeroPubKey : PubKey)
-      (tagFn : Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
+      (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
       (digestFn : UnsignedErasureReceipt Commit Tag → Digest)
       (sigVerify : PubKey → ErasureAttestMsg Commit Digest → Sig → Bool)
       (expectedCommittee : Fin 3 → PubKey) (expectedPrevCommits : Fin 3 → Commit)

@@ -20,7 +20,12 @@
 //! lift exact ([`reconstruct`]). Nothing is rounded: the sparse noise is cancelled exactly because `S_c W` costs
 //! `t N` operations, which is what makes LPN noise cheaper here than LWE noise.
 //!
-//! ## Who knows what
+//! ## Trust boundary
+//! The reference verifier holds every probe set, receives raw `Y`, and constructs all three
+//! correction views in one process. The views below describe separated protocol roles. A host
+//! with access to the verifier's memory observes the combined state.
+//!
+//! ## Who knows what in the separated-role model
 //! * Miner: `L`, `W`, `X'`. Against the miner plus any one custodian `c`, `X' - (x_c + M_c)` still contains the
 //!   two other masks, each an LPN sample `h L^T + s` with fresh `h` and `s` per row. Under decisional LPN over
 //!   `F_p` (dimension `n1`, `K` samples, `t` errors, public `L` shared by all rows: a hybrid over rows), `X'` is
@@ -528,17 +533,16 @@ pub struct ProbePartial {
     pair_dots: [Vec<u64>; 3],
 }
 
-/// Pair-coheld secret probes `r^{(pair)}_l in F_p^N` and `W r^{(pair)}_l` (`pair in 0..3`, where pair `S_j = {j, j+1}`
-/// holds `pair_r[j]` and custodian `(j + 2) % 3` never sees it). Even if the Miner colludes with any 1 corrupt
-/// custodian `c`, the honest pair `S_{(c+1)%3}` holds `LPN_PROBES` independent hidden probes rejecting any forged `Y`
-/// with probability `>= 1 - p^-LPN_PROBES`. Retired after its first rejection.
+/// Single-process settlement reference. This object contains the secret probes of all
+/// three modeled custodian pairs and receives raw miner output. The hidden-pair forgery
+/// bound requires the verifier's memory to be private from the miner.
 pub struct LpnSettleKey {
     weight: Arc<IntWeight>,
     registered_root: std::sync::OnceLock<Option<Digest>>,
     pub k: usize,
     pub n: usize,
     w_digest: Digest,
-    /// `pair_r[j]` is held ONLY by custodian pair `S_j = {j, (j+1)%3}`.
+    /// Probes for modeled pair `S_j = {j, (j+1)%3}`.
     pair_r: [Vec<Vec<u32>>; 3],
     pair_wr: [Vec<Vec<u32>>; 3],
     /// Pair `{1, 2}` secret key for masking `Y` before Custodian 0 sees it.
@@ -595,7 +599,7 @@ impl LpnSettleKey {
     pub(crate) fn registered_weight_root(&self) -> Option<Digest> {
         *self.registered_root.get_or_init(|| {
             let w = crate::vulkan_miner::Ptq1Weight::from_int_weight(&self.weight.w, self.k, self.n).ok()?;
-            Some(crate::weight_binding::Ptq1WeightTree::commit(&w).record.root)
+            Some(crate::weight_binding::Ptq1WeightTree::try_commit(&w).ok()?.record.root)
         })
     }
 

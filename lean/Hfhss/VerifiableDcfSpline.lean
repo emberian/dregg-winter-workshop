@@ -1,4 +1,4 @@
-import Lean
+import Hfhss.Tactics
 import Hfhss.Riesel61
 
 /-!
@@ -22,18 +22,7 @@ namespace Hfhss.VerifiableDcfSpline
     `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and custom axioms). -/
 elab "#falsifier " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
-  let env ← Lean.getEnv
-  let some ci := env.find? declName
-    | throwError "unknown declaration '{declName}'"
-  let axioms ← Lean.collectAxioms declName
-  for ax in axioms do
-    unless [``propext, ``Quot.sound, ``Classical.choice].contains ax do
-      throwError "#falsifier audit failed: '{declName}' depends on disallowed axiom '{ax}'"
-  if ci.type.isConstOf ``True then
-    throwError "#falsifier audit failed: '{declName}' has trivial type True"
-  if let some (a, b) := ci.type.eqOrIff? then
-    if a == b then
-      throwError "#falsifier audit failed: '{declName}' has reflexive type"
+  Hfhss.checkFalsifier id declName
 
 /-! ## 1. Exact 1-Corruption Mask Bijection & Privacy Threshold Falsifiers -/
 

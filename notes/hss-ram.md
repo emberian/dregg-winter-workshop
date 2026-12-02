@@ -368,7 +368,7 @@ same); the scan is shown for reads and writes. Refutation: if the tuned tree wer
 scan read at `2^20`, or had not crossed it by `2^24`, the crossover claim fails.
 
 A first run put all three parties on one hardware thread (a dispatcher fault pinned a 4-core timing job to one
-CPU) and modelled latency as rounds x RTT. Grok attacked that design (one-core sum, a latency model without compute,
+CPU) and modelled latency as rounds x RTT. Review identified weaknesses (one-core sum, a latency model without compute,
 mixed trust models in the baseline, untuned tree, one index stream, `W` only 1 and 4, rows from three commits); the
 rows below are the rerun it proposed, minus quiet cores: the timing queues did not start jobs, so these ran on
 shared boxes (load 15 to 25), which the per-seed ranges reflect. The scan's `sub_depth` stayed at 9 (its sweep was

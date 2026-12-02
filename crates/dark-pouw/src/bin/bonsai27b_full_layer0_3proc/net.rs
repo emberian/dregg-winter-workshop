@@ -390,7 +390,7 @@ pub fn wire_value<T>(result: Result<T, WireError>) -> T {
 /// Reject diagnostic command lines before loading a model or opening any sockets.
 pub fn fault_flags_disabled(args: &[String]) -> bool {
     !cfg!(feature = "fault-injection") && args.iter().any(|a| matches!(a.as_str(),
-        "--tamper" | "--weaken" | "--tamper-layer" | "--tamper-onehot" | "--deviate" | "--suite" | "--suite-modeb"))
+        "--compare-test-key" | "--tamper" | "--weaken" | "--tamper-layer" | "--tamper-onehot" | "--deviate" | "--suite" | "--suite-modeb"))
 }
 
 pub fn run_wire_session<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -412,11 +412,13 @@ pub fn enc_u128(v: &[u128]) -> Vec<u8> {
 }
 
 pub fn dec_u128(b: &[u8]) -> Vec<u128> {
+    if b.len() % 16 != 0 { return wire_value(Err(WireError::InvalidLength)); }
     b.chunks_exact(16).map(|c| u128::from_le_bytes(c.try_into().unwrap())).collect()
 }
 
 /// Fixed-width little-endian packing of values below `2^(8 w)`.
 pub fn enc_w(v: &[u64], w: usize) -> Vec<u8> {
+    if !(1..=8).contains(&w) { return wire_value(Err(WireError::InvalidLength)); }
     let mut o = Vec::with_capacity(w * v.len());
     for x in v {
         o.extend_from_slice(&x.to_le_bytes()[..w]);
@@ -425,6 +427,7 @@ pub fn enc_w(v: &[u64], w: usize) -> Vec<u8> {
 }
 
 pub fn dec_w(b: &[u8], w: usize) -> Vec<u64> {
+    if !(1..=8).contains(&w) || b.len() % w != 0 { return wire_value(Err(WireError::InvalidLength)); }
     b.chunks_exact(w).map(|c| {
         let mut a = [0u8; 8];
         a[..w].copy_from_slice(c);
@@ -443,6 +446,7 @@ pub fn enc_bits(v: &[bool]) -> Vec<u8> {
 }
 
 pub fn dec_bits(b: &[u8], n: usize) -> Vec<bool> {
+    if b.len() != n.div_ceil(8) { return wire_value(Err(WireError::InvalidLength)); }
     (0..n).map(|i| (b[i / 8] >> (i % 8)) & 1 == 1).collect()
 }
 
@@ -512,5 +516,19 @@ impl Stream {
 
     pub fn fps(&mut self, n: usize) -> Vec<u64> {
         (0..n).map(|_| self.fp()).collect()
+    }
+}
+
+#[cfg(test)]
+mod frame_length_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_word_and_bit_frames_abort_the_session() {
+        assert!(run_wire_session(|| Ok(dec_u128(&[0; 15]))).is_err());
+        assert!(run_wire_session(|| Ok(dec_w(&[0; 6], 5))).is_err());
+        assert!(run_wire_session(|| Ok(dec_w(&[], 0))).is_err());
+        assert!(run_wire_session(|| Ok(dec_bits(&[0], 9))).is_err());
+        assert!(run_wire_session(|| Ok(dec_bits(&[0, 0], 8))).is_err());
     }
 }

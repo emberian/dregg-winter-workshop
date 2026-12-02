@@ -60,17 +60,17 @@ pub enum SingleServerProfile {
 }
 
 impl SingleServerProfile {
-    /// Default 4-layer 128-bit secure 30-bit fast profile (`n = 1024, N = 18,432, 11 data + 2 special = 13 primes`).
+    /// Four-layer classical benchmark 30-bit fast profile (`n = 1024, N = 18,432, 11 data + 2 special = 13 primes`).
     pub fn standard128_4layer_ffn() -> Self {
         Self::Standard128Fast30 { l_data: 11, l_special: 2 }
     }
 
-    /// Default 2-layer 128-bit secure full Causal-Attention + Gated-FFN profile (`n = 1024, 12 data + 1 special = 13 primes`).
+    /// Two-layer classical benchmark full Causal-Attention + Gated-FFN profile (`n = 1024, 12 data + 1 special = 13 primes`).
     pub fn standard128_2layer_attn_ffn() -> Self {
         Self::Standard128Fast30 { l_data: 12, l_special: 1 }
     }
 
-    /// Default 2-layer 128-bit secure 60-bit multi-query `IND-CPA^D`-flooded profile (`n = 1024, 11 data + 2 special = 13 primes`).
+    /// Two-layer classical benchmark 60-bit multi-query `IND-CPA^D`-flooded profile (`n = 1024, 11 data + 2 special = 13 primes`).
     pub fn standard128_2layer_flooded60() -> Self {
         Self::Standard128Flooded60 { ring_n: 1024, l_data: 11, l_special: 2 }
     }
@@ -113,13 +113,15 @@ impl SingleServerProfile {
     }
 
     pub fn is_production_secure(&self) -> bool {
-        match *self {
-            Self::Standard128Fast30 { l_data, l_special } => l_data + l_special <= 13,
-            Self::Standard128Flooded60 { ring_n, l_data, l_special } => {
-                (ring_n >= 1024 && l_data + l_special <= 13) || (ring_n >= 2048 && l_data + l_special <= 24)
-            }
-            Self::SmokeTestOnly { .. } => false,
+        if self.l_data() == 0 || self.l_special() == 0 {
+            return false;
         }
+        let max_primes = match (self, self.ring_n()) {
+            (Self::Standard128Fast30 { .. } | Self::Standard128Flooded60 { .. }, 1024) => 11,
+            (Self::Standard128Flooded60 { .. }, 2048) => 21,
+            _ => return false,
+        };
+        self.l_data().checked_add(self.l_special()).is_some_and(|n| n <= max_primes)
     }
 
     pub fn build_ring(&self) -> C127Ring {
@@ -530,15 +532,12 @@ impl<'r> EphemeralSessionClient<'r> {
                         let h = self.eng.enc.causal_shift_galois(tau);
                         let gkey = keys.shift_keys.get(&h).ok_or("missing Galois shift key")?;
                         let ks_ce = 2f64.powf(ring.ks_bound(gkey, lvl, 1, 1));
-                        let n_sp = gkey.layout.specials.len() as f64;
-                        let c_sp = if gkey.layout.specials.len() == 1 { 0.5 } else { 0.5 * (1.0 + n_sp) };
-                        let ks_se = c_sp * n_f * phi_inf * (1.0 + s_can)
-                            + n_f * phi_inf * (ks_ce - c_sp * (1.0 + ring.mul_factor())).max(0.0);
+                        let ks_se = crate::c127_coeff_gemm::switch_slot_error(ring, gkey, phi_inf, s_can, lvl);
                         (k_se + ks_se, k_ce + ks_ce)
                     };
                     let kf = attn.d_head as f64;
                     let ks_ce = 2f64.powf(ring.ks_bound(&keys.relin, lvl, 1, 1));
-                    let ks_se = n_f * phi_inf * (1.0 + s_can);
+                    let ks_se = crate::c127_coeff_gemm::switch_slot_error(ring, &keys.relin, phi_inf, s_can, lvl);
                     let raw_se = kf * ((q_sc * q_sm) * kt_se + (k_sc * k_sm) * q_se + q_se * kt_se) + ks_se;
                     let raw_ce = (kf * c_fac * ((q_sc * q_sm) * kt_ce + (k_sc * k_sm) * q_ce)
                         + kf * ring.mul_factor() * q_ce * kt_ce
@@ -553,7 +552,7 @@ impl<'r> EphemeralSessionClient<'r> {
                 check_step(attn.d_head, lvl_s, v_sc, v_sm, v_se, v_ce)?;
                 let mut ctx_sm = 0.0f64;
                 let ks_ce = 2f64.powf(ring.ks_bound(&keys.relin, lvl_s, 1, 1));
-                let ks_se = n_f * phi_inf * (1.0 + s_can);
+                let ks_se = crate::c127_coeff_gemm::switch_slot_error(ring, &keys.relin, phi_inf, s_can, lvl_s);
                 let mut ctx_se = ks_se;
                 let mut ctx_ce = ks_ce;
                 for (tau, &(_, ssc, ssm, sse, sce)) in score_buds.iter().enumerate() {
@@ -563,10 +562,7 @@ impl<'r> EphemeralSessionClient<'r> {
                         let h = self.eng.enc.causal_shift_galois(tau);
                         let gkey = keys.shift_keys.get(&h).ok_or("missing Galois shift key")?;
                         let g_ce = 2f64.powf(ring.ks_bound(gkey, lvl_s, 1, 1));
-                        let n_sp = gkey.layout.specials.len() as f64;
-                        let c_sp = if gkey.layout.specials.len() == 1 { 0.5 } else { 0.5 * (1.0 + n_sp) };
-                        let g_se = c_sp * n_f * phi_inf * (1.0 + s_can)
-                            + n_f * phi_inf * (g_ce - c_sp * (1.0 + ring.mul_factor())).max(0.0);
+                        let g_se = crate::c127_coeff_gemm::switch_slot_error(ring, gkey, phi_inf, s_can, lvl_s);
                         (v_se + g_se, v_ce + g_ce)
                     };
                     ctx_sm += ssm * v_sm;
@@ -612,7 +608,7 @@ impl<'r> EphemeralSessionClient<'r> {
             }
             let _ = (&mut u_sc, &mut v_sc);
             let ks_ce = 2f64.powf(ring.ks_bound(&keys.relin, lvl, 1, 1));
-            let ks_se = n_f * phi_inf * (1.0 + s_can);
+            let ks_se = crate::c127_coeff_gemm::switch_slot_error(ring, &keys.relin, phi_inf, s_can, lvl);
             let g_raw_sm = u_sm * v_sm;
             let g_raw_se = (u_sc * u_sm) * v_se + (v_sc * v_sm) * u_se + u_se * v_se + ks_se;
             let g_raw_ce = (c_fac * ((u_sc * u_sm) * v_ce + (v_sc * v_sm) * u_ce)

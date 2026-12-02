@@ -1555,6 +1555,13 @@ pub struct KsKey {
 }
 
 impl KsKey {
+    pub(crate) fn rounding_factor(&self) -> f64 {
+        match self.layout.specials.len() {
+            1 => 0.5,
+            k => (1 + k) as f64 * 0.5,
+        }
+    }
+
     /// Ring prime indices of the key's basis.
     pub fn primes(&self) -> Vec<usize> {
         self.layout.qp(self.layout.top())
@@ -1582,6 +1589,7 @@ impl KsKey {
     }
 
     /// A key with the deployed layout ([`KsLayout::per_prime`] over every data prime).
+    #[cfg(test)]
     fn gen(
         ring: &C127Ring,
         sk: &SecretKey,
@@ -1592,6 +1600,19 @@ impl KsKey {
         label: &[u8],
     ) -> Self {
         Self::gen_layout(ring, sk, noise_mult, target, shape, KsLayout::per_prime(ring, ring.l), seeds, label)
+    }
+
+    /// A key with the deployed layout ([`KsLayout::per_prime`] over every data prime).
+    fn gen_reserved(
+        ring: &C127Ring,
+        sk: &SecretKey,
+        noise_mult: u64,
+        target: &[Vec<u64>],
+        shape: KeyShape,
+        seeds: &SeedSource,
+        label: &[u8],
+    ) -> Self {
+        Self::gen_layout_reserved(ring, sk, noise_mult, target, shape, KsLayout::per_prime(ring, ring.l), seeds, label)
     }
 
     /// Switching key from `target` (evaluation domain, indexed by ring prime) to `sk`, for `layout`.
@@ -1606,6 +1627,32 @@ impl KsKey {
         seeds: &SeedSource,
         label: &[u8],
     ) -> Self {
+        let len = match shape {
+            KeyShape::R => ring.rlen(),
+            KeyShape::R2 => ring.r2len(),
+        };
+        // Each independent CBD vector is shared across all RNS residues of its digit.
+        let samples = len.checked_mul(layout.groups.len()).expect("switch-key sample count");
+        sk.charge_samples(samples as u64).expect("C127 sample cap during switching key generation");
+        Self::gen_layout_reserved(ring, sk, noise_mult, target, shape, layout, seeds, label)
+    }
+
+    /// All independent errors for this key must have been charged to sk by the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gen_layout_reserved(
+        ring: &C127Ring,
+        sk: &SecretKey,
+        noise_mult: u64,
+        target: &[Vec<u64>],
+        shape: KeyShape,
+        layout: KsLayout,
+        seeds: &SeedSource,
+        label: &[u8],
+    ) -> Self {
+        let len = match shape {
+            KeyShape::R => ring.rlen(),
+            KeyShape::R2 => ring.r2len(),
+        };
         let n = ring.n;
         let kp = layout.qp(layout.top());
         let specials = layout.specials.clone();
@@ -1637,10 +1684,6 @@ impl KsKey {
             .absorb(&seed_a);
         let mut seed_e = he.digest();
         zeroize_slice(&mut raw_e, 0u8);
-        let len = match shape {
-            KeyShape::R => ring.rlen(),
-            KeyShape::R2 => ring.r2len(),
-        };
         let groups = layout.groups.clone();
         let mut key = KsKey { shape, layout, seed_a, b: Vec::new(), a_r: Vec::new() };
         if shape == KeyShape::R {
@@ -1761,12 +1804,12 @@ impl GaloisKeys {
             .map(|bi| {
                 let (a, kb) = (bi / b5, bi % b5);
                 let h = if a == 0 { pow5(kb, two_n) } else { two_n - pow5(kb, two_n) };
-                KsKey::gen(ring, sk, tn, &sk.galois(ring, h), KeyShape::R, seeds, format!("t{t}/baby{a}_{kb}").as_bytes())
+                KsKey::gen_reserved(ring, sk, tn, &sk.galois(ring, h), KeyShape::R, seeds, format!("t{t}/baby{a}_{kb}").as_bytes())
             })
             .collect();
         let giant = (1..n / (2 * b5))
             .map(|m| {
-                KsKey::gen(ring, sk, tn, &sk.galois(ring, pow5(b5 * m, two_n)), KeyShape::R, seeds, format!("t{t}/giant{m}").as_bytes())
+                KsKey::gen_reserved(ring, sk, tn, &sk.galois(ring, pow5(b5 * m, two_n)), KeyShape::R, seeds, format!("t{t}/giant{m}").as_bytes())
             })
             .collect();
         Self { b5, baby, giant }
@@ -1845,18 +1888,25 @@ impl<'r> C127CtCt<'r> {
     pub fn keygen(ring: &'r C127Ring, t: u64, mode: RelinMode, seeds: &SeedSource) -> Self {
         assert!(T_PRIMES.contains(&t) || ring.n < N_SECURE);
         let sk = SecretKey::keygen_with_tag(ring, t, seeds);
-        Self::from_secret(ring, sk, t, mode, seeds)
+        Self::from_secret(ring, sk, t, mode, seeds).expect("C127 evaluation-key sample cap")
     }
 
     /// Production keygen with a durable file-backed [`RowLedger`] in `dir`.
     pub fn keygen_durable(ring: &'r C127Ring, t: u64, mode: RelinMode, dir: &Path, seeds: &SeedSource) -> std::io::Result<Self> {
         assert!(T_PRIMES.contains(&t) || ring.n < N_SECURE);
         let sk = SecretKey::keygen_durable(ring, t, dir, seeds)?;
-        Ok(Self::from_secret(ring, sk, t, mode, seeds))
+        Self::from_secret(ring, sk, t, mode, seeds).map_err(|e| std::io::Error::other(format!("evaluation key exceeds sample cap: {e:?}")))
     }
 
-    fn from_secret(ring: &'r C127Ring, sk: SecretKey, t: u64, mode: RelinMode, seeds: &SeedSource) -> Self {
+    fn from_secret(ring: &'r C127Ring, sk: SecretKey, t: u64, mode: RelinMode, seeds: &SeedSource) -> Result<Self, SampleCapExceeded> {
         let (n, nn) = (ring.n, ring.n * ring.n);
+        let b5 = GaloisKeys::split(n).min(n / 2);
+        let (r2_keys, r_keys) = match mode {
+            RelinMode::HybridR2 => (2, TRACE_STEPS.len()),
+            RelinMode::GaloisBsgs => (1, TRACE_STEPS.len() + 2 * b5 + n / (2 * b5) - 1),
+        };
+        let samples = (r2_keys * ring.r2len() as u128 + r_keys as u128 * ring.rlen() as u128) * ring.l as u128;
+        sk.charge_samples(u64::try_from(samples).unwrap_or(u64::MAX))?;
         let sz = || -> Vec<Vec<u64>> {
             (0..ring.pr.len()).map(|j| (0..ring.r2len()).map(|idx| sk.s_eval[j][(idx / nn) * n + idx % n]).collect()).collect()
         };
@@ -1868,9 +1918,9 @@ impl<'r> C127CtCt<'r> {
                 szj.iter().enumerate().map(|(idx, &v)| pr.mul(v, sk.s_eval[j][idx / n])).collect()
             })
             .collect();
-        let k_z = (mode == RelinMode::HybridR2).then(|| KsKey::gen(ring, &sk, t, &sz(), KeyShape::R2, seeds, format!("t{t}/z").as_bytes()));
+        let k_z = (mode == RelinMode::HybridR2).then(|| KsKey::gen_reserved(ring, &sk, t, &sz(), KeyShape::R2, seeds, format!("t{t}/z").as_bytes()));
         let galois = (mode == RelinMode::GaloisBsgs).then(|| GaloisKeys::gen(ring, &sk, t, seeds));
-        let k_xz = KsKey::gen(ring, &sk, t, &sxz, KeyShape::R2, seeds, format!("t{t}/xz").as_bytes());
+        let k_xz = KsKey::gen_reserved(ring, &sk, t, &sxz, KeyShape::R2, seeds, format!("t{t}/xz").as_bytes());
         let k_sigma = TRACE_STEPS.map(|st| {
             let tgt: Vec<Vec<u64>> = sk
                 .s_eval
@@ -1881,9 +1931,9 @@ impl<'r> C127CtCt<'r> {
                     v
                 })
                 .collect();
-            KsKey::gen(ring, &sk, t, &tgt, KeyShape::R, seeds, format!("t{t}/sigma{st}").as_bytes())
+            KsKey::gen_reserved(ring, &sk, t, &tgt, KeyShape::R, seeds, format!("t{t}/sigma{st}").as_bytes())
         });
-        Self { ring, tm: TMod::new(t), mode, keys: CtCtKeys { sk, k_z, galois, k_xz, k_sigma } }
+        Ok(Self { ring, tm: TMod::new(t), mode, keys: CtCtKeys { sk, k_z, galois, k_xz, k_sigma } })
     }
 
     pub fn t(&self) -> u64 {
@@ -3021,6 +3071,12 @@ impl C127Ring {
     /// `log2` of the worst-case noise one key switch with `key` adds at level `lvl` for plaintext modulus `t`:
     /// the digits times the key noise divided by `P`, plus the `ModDown` rounding.
     pub fn ks_bound(&self, key: &KsKey, lvl: usize, t: u64, t_key: u64) -> f64 {
+        let digits = self.ks_digit_log2(key, lvl, t_key);
+        log2_add(digits, self.round_bound(t, 2.0 * key.rounding_factor()))
+    }
+
+    /// Log2 of the digit error alone, before modulus-down rounding.
+    pub(crate) fn ks_digit_log2(&self, key: &KsKey, lvl: usize, t_key: u64) -> f64 {
         let lp: f64 = key.layout.specials.iter().map(|&j| (self.pr[j].p as f64).log2()).sum();
         let mut acc = f64::NEG_INFINITY;
         for (s, e) in key.layout.at(lvl) {
@@ -3028,7 +3084,7 @@ impl C127Ring {
             let digit = lgroup + ((e - s) as f64 / 2.0).log2();
             acc = log2_add(acc, digit + (t_key as f64).log2() + self.mul_factor().log2() - lp);
         }
-        log2_add(acc, self.round_bound(t, key.layout.specials.len() as f64))
+        acc
     }
 
     /// Plaintext coefficients (centered or canonical residues modulo `t`, layout `[w n + x]`) in the evaluation
@@ -4514,7 +4570,7 @@ mod tests {
         {
             let durable_fhe = C127CtCt::keygen_durable(&ring, T_PRIMES[0], RelinMode::HybridR2, &dir, &seeds).unwrap();
             assert!(durable_fhe.keys.sk.is_durable());
-            let rem = C127_SAMPLE_CAP - rl as u64;
+            let rem = C127_SAMPLE_CAP - durable_fhe.keys.sk.samples_used() - rl as u64;
             durable_fhe.keys.sk.charge_samples(rem).unwrap();
             assert!(durable_fhe.try_encrypt(&m1, 1, &seeds).is_ok());
             assert_eq!(durable_fhe.keys.sk.samples_used(), C127_SAMPLE_CAP);
@@ -4522,10 +4578,25 @@ mod tests {
             assert!(durable_fhe.try_encrypt(&m1, 1, &seeds).is_err());
             assert_eq!(durable_fhe.keys.sk.batches_issued(), issued, "refused encrypt must not advance batch");
         }
-        let reopened = C127CtCt::keygen_durable(&ring, T_PRIMES[0], RelinMode::HybridR2, &dir, &seeds).unwrap();
-        assert_eq!(reopened.keys.sk.samples_used(), C127_SAMPLE_CAP);
-        assert!(reopened.try_encrypt(&m1, 1, &seeds).is_err(), "reopened key must preserve exhausted sample cap");
+        assert!(C127CtCt::keygen_durable(&ring, T_PRIMES[0], RelinMode::HybridR2, &dir, &seeds).is_err());
+        let reopened = SecretKey::keygen_durable(&ring, T_PRIMES[0], &dir, &seeds).unwrap();
+        assert_eq!(reopened.samples_used(), C127_SAMPLE_CAP);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_key_family_charges_all_samples_before_drawing_any_keys() {
+        use crate::c127_coeff_gemm::CkksServerKeys;
+        let ring = C127Ring::with_chain(8, &Chain::rns30(8, 3, 1));
+        let seeds = SeedSource::FixedForBenchmark(b"server-key-family-cap");
+        let sk = SecretKey::keygen_with_tag(&ring, 1, &seeds);
+        let cost = (ring.rlen() * ring.l * 2) as u64;
+        sk.charge_samples(C127_SAMPLE_CAP - cost).unwrap();
+        assert!(CkksServerKeys::try_gen(&ring, &sk, 2, &seeds).is_ok());
+        assert_eq!(sk.samples_used(), C127_SAMPLE_CAP);
+        let issued = sk.batches_issued();
+        assert!(CkksServerKeys::try_gen(&ring, &sk, 2, &seeds).is_err());
+        assert_eq!(sk.batches_issued(), issued);
     }
 
     #[test]

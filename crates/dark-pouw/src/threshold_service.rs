@@ -148,9 +148,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if mesh.client.recv().map_err(|e| format!("{e:?}"))? != [1] {
         return Err("collector readiness check failed".into());
     }
-    let mut party = NetworkedExt2Custodian::new(id, mesh, keys, &job.nonce, state)
-        .map_err(|e| format!("{e:?}"))?;
-    let result = (|| {
+    let checked = (|| {
         // Bound allocation before accepting an untrusted product. The budget accommodates
         // decimal i64/i32 entries and whitespace in the two JSON arrays.
         use std::io::Read;
@@ -165,11 +163,35 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if bytes.len() > cap {
             return Err(ThresholdDecryptError::DimensionMismatch);
         }
-        let product: Product = serde_json::from_slice(&bytes)
-            .map_err(|_| ThresholdDecryptError::SettledStatementMismatch)?;
-        let settled = settle_q5_lift(&job.bc, &w, &product.y, &product.z, job.rows, ctx.digest())
-            .ok_or(ThresholdDecryptError::SettledStatementMismatch)?;
-        party.decrypt_settled_q5_hints(
+        let product: Product = if let Some(payload) = bytes.strip_prefix(b"Q5P1") {
+            if len.checked_mul(12) != Some(payload.len()) {
+                return Err(ThresholdDecryptError::DimensionMismatch);
+            }
+            let (y, z) = payload.chunks_exact(12).map(|entry| (
+                i64::from_le_bytes(entry[..8].try_into().unwrap()),
+                i32::from_le_bytes(entry[8..].try_into().unwrap()),
+            )).unzip();
+            Product { y, z }
+        } else {
+            serde_json::from_slice(&bytes).map_err(|_| ThresholdDecryptError::SettledStatementMismatch)?
+        };
+        settle_q5_lift(&job.bc, &w, &product.y, &product.z, job.rows, ctx.digest())
+            .ok_or(ThresholdDecryptError::SettledStatementMismatch)
+    })();
+    if !mesh.broadcast_ok(checked.is_ok()).map_err(|e| format!("{e:?}"))? {
+        let why = ThresholdDecryptError::SettledStatementMismatch;
+        mesh.client.send_abort(&why).map_err(|e| format!("{e:?}"))?;
+        return Err(format!("{why:?}"));
+    }
+    let settled = checked.map_err(|e| format!("{e:?}"))?;
+    if !mesh.agree_settled(&settled, H5).map_err(|e| format!("{e:?}"))? {
+        let why = ThresholdDecryptError::SettledStatementMismatch;
+        mesh.client.send_abort(&why).map_err(|e| format!("{e:?}"))?;
+        return Err(format!("{why:?}"));
+    }
+    let mut party = NetworkedExt2Custodian::new(id, mesh, keys, &job.nonce, state)
+        .map_err(|e| format!("{e:?}"))?;
+    let result = party.decrypt_settled_q5_hints(
             &params,
             &key,
             &settled,
@@ -177,8 +199,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             &key.w_digest,
             &ctx,
             &job.a_pub,
-        )
-    })();
+        );
     party
         .send_client_result(&result)
         .map_err(|e| format!("{e:?}"))?;

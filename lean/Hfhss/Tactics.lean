@@ -10,6 +10,19 @@ macro "hfhss_bound" "[" eqn:term "]" : tactic =>
   `(tactic| (simp only [$eqn:term] at * <;> first | decide | omega))
 
 open Lean Meta Elab Command in
+def checkFalsifier (id : Syntax) (name : Name) : CommandElabM Unit := do
+  let .thmInfo info ← getConstInfo name | throwErrorAt id "expected a theorem"
+  for ax in ← collectAxioms name do
+    unless [``propext, ``Quot.sound, ``Classical.choice].contains ax do
+      throwErrorAt id "unexpected axiom {ax}"
+  liftTermElabM <| forallTelescope info.type fun xs conclusion => do
+    if conclusion.isConstOf ``True then throwErrorAt id "trivial conclusion"
+    if let some (a, b) := conclusion.eqOrIff? then
+      if a == b then throwErrorAt id "reflexive conclusion"
+    for x in xs do
+      if (← inferType x) == conclusion then throwErrorAt id "conclusion supplied as a premise"
+
+open Lean Meta Elab Command in
 /-- Check the transitive axiom set and common syntactic forms of vacuity.
 Satisfiability of arbitrary hypotheses still requires a separate witness. -/
 elab "#audit_hfhss_theorem " id:ident : command => do

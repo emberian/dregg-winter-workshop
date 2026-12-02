@@ -165,10 +165,9 @@ fn main() {
     let json_path = args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).cloned();
     let seeds = SeedSource::OsEntropy;
 
-    // Suite 1: 4-Layer 128-bit Secure Gated-FFN / Bilinear-SwiGLU Stack (`Standard128Fast30`, 9,216 tokens)
+    // Suite 1: 4-Layer classical benchmark Gated-FFN / Bilinear-SwiGLU Stack (`Standard128Fast30`, 9,216 tokens)
     // Residual-normalized Xavier/PTQ weights (`||W||_1 / w_quant <= 1`) prevent Cleartext/FHE variance explosion across depth.
     let prof_fast = SingleServerProfile::standard128_4layer_ffn();
-    assert!(prof_fast.is_production_secure());
     let seq_cap = prof_fast.ring_n() / 2; // 512 tokens x 18 sequences = 9,216 tokens
     let max_i8_ffn = ((96 / d_model.max(1)).clamp(1, 16)) as i8;
     let layers_4ffn: Vec<TransformerLayerWeights> = (0..4)
@@ -189,7 +188,7 @@ fn main() {
     .expect("Suite 1: 4-layer Gated-FFN failed");
     print_report("1. 4-Layer Gated-FFN / Bilinear-SwiGLU (Standard128Fast30, OneShotEphemeral, 0-Committee, 0-RTT)", &rep_4ffn);
 
-    // Suite 2: 2-Layer 128-bit Secure Full MOAI Causal-Attention + Gated-FFN Transformer Stack
+    // Suite 2: 2-Layer classical benchmark Full MOAI Causal-Attention + Gated-FFN Transformer Stack
     let prof_attn = SingleServerProfile::standard128_2layer_attn_ffn();
     let win = 4usize;
     let max_i8_attn = ((32 / d_attn.max(1)).clamp(1, 8)) as i8;
@@ -226,9 +225,8 @@ fn main() {
     .expect("Suite 2: 2-layer Causal-Attn + Gated-FFN failed");
     print_report("2. 2-Layer Full Causal-Attention + Gated-FFN (MOAI Rotation-Free Dots, Standard128Fast30)", &rep_2attn);
 
-    // Suite 3: 2-Layer 128-bit Secure 60-bit Double-Limb `IND-CPA^D` Noise-Flooded Stack (`stat_sec_bits = 32`)
+    // Suite 3: 2-Layer classical benchmark 60-bit Double-Limb `IND-CPA^D` Noise-Flooded Stack (`stat_sec_bits = 32`)
     let prof_flood60 = SingleServerProfile::standard128_2layer_flooded60();
-    assert!(prof_flood60.is_production_secure());
     let layers_2flood: Vec<TransformerLayerWeights> = (0..2)
         .map(|l| TransformerLayerWeights {
             attn: None,

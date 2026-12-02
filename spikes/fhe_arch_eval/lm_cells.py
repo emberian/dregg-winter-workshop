@@ -1,4 +1,4 @@
-"""The TinyStories comparison of the Koopman, tree and attention cells, as Grok's design review asked for.
+"""The TinyStories comparison of the Koopman, tree and attention cells.
 
 Seven cells at matched non-embedding parameters (791,680 within 2%, by MLP width or tree rank), d = 128,
 4 layers (6 tree levels), T = 128:

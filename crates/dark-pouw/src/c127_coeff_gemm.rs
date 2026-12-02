@@ -610,22 +610,32 @@ pub struct CkksServerKeys {
     pub shift_keys: BTreeMap<usize, KsKey>,
 }
 
+pub(crate) fn switch_slot_error(ring: &C127Ring, key: &KsKey, phi_inf: f64, s_can: f64, lvl: usize) -> f64 {
+    let digits = ring.ks_digit_log2(key, lvl, 1).exp2();
+    ring.n as f64 * phi_inf * (key.rounding_factor() * (1.0 + s_can) + digits)
+}
+
 impl CkksServerKeys {
     pub fn gen(ring: &C127Ring, sk: &SecretKey, max_taps: usize, seeds: &SeedSource) -> Self {
+        Self::try_gen(ring, sk, max_taps, seeds).expect("C127 server-key sample cap")
+    }
+    pub fn try_gen(ring: &C127Ring, sk: &SecretKey, max_taps: usize, seeds: &SeedSource) -> Result<Self, SampleCapExceeded> {
         let layout = KsLayout::per_prime(ring, ring.l);
+        let samples = ring.rlen() as u128 * layout.groups.len() as u128 * max_taps.max(1) as u128;
+        sk.charge_samples(u64::try_from(samples).unwrap_or(u64::MAX))?;
         let s2: Vec<Vec<u64>> = (0..ring.pr.len())
             .map(|j| sk.s_eval[j].iter().map(|&v| ring.pr[j].ctx().mul(v, v)).collect())
             .collect();
-        let relin = KsKey::gen_layout(ring, sk, 1, &s2, KeyShape::R, layout.clone(), seeds, b"ckks30/relin");
+        let relin = KsKey::gen_layout_reserved(ring, sk, 1, &s2, KeyShape::R, layout.clone(), seeds, b"ckks30/relin");
         let enc = C127CkksEncoder::new(ring.n);
         let mut shift_keys = BTreeMap::new();
         for tau in 1..max_taps {
             let h = enc.causal_shift_galois(tau);
             let tgt = sk.automorphism(ring, h, 0);
             let label = format!("ckks30/shift/{tau}/{h}");
-            shift_keys.insert(h, KsKey::gen_layout(ring, sk, 1, &tgt, KeyShape::R, layout.clone(), seeds, label.as_bytes()));
+            shift_keys.insert(h, KsKey::gen_layout_reserved(ring, sk, 1, &tgt, KeyShape::R, layout.clone(), seeds, label.as_bytes()));
         }
-        Self { layout, relin, shift_keys }
+        Ok(Self { layout, relin, shift_keys })
     }
 }
 
@@ -1300,10 +1310,7 @@ impl<'r> CkksEngine<'r> {
             });
         }
         let ks_coeff_err = 2f64.powf(self.ring.ks_bound(gkey, lvl, 1, 1));
-        let n_sp = gkey.layout.specials.len() as f64;
-        let c_sp = if gkey.layout.specials.len() == 1 { 0.5 } else { 0.5 * (1.0 + n_sp) };
-        let ks_slot_err = c_sp * (self.ring.n as f64) * self.phi_inf * (1.0 + x.s_can_bound)
-            + (self.ring.n as f64) * self.phi_inf * (ks_coeff_err - c_sp * (1.0 + self.ring.mul_factor())).max(0.0);
+        let ks_slot_err = switch_slot_error(&self.ring, gkey, self.phi_inf, x.s_can_bound, lvl);
         let out = CkksChannelCt {
             ct: RVecCt { k, b, a, seed_a: None },
             seq_len: x.seq_len,
@@ -1433,7 +1440,7 @@ impl<'r> CkksEngine<'r> {
             .fold(0.0f64, f64::max);
         let ks_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
         let n_f = self.ring.n as f64;
-        let ks_slot = n_f * self.phi_inf * (1.0 + x.s_can_bound);
+        let ks_slot = switch_slot_error(&self.ring, &keys.relin, self.phi_inf, x.s_can_bound, lvl);
         let pt_slot_round = (taps as f64) * 0.5 * n_f * self.phi_inf * (x.scale * x.slot_msg_bound + x.slot_err_bound);
         let raw_slot_err = max_k_l1 * q_div * (x.slot_err_bound + ks_slot) + pt_slot_round + ks_slot;
         let raw = CkksChannelCt {
@@ -1508,7 +1515,7 @@ impl<'r> CkksEngine<'r> {
         }
         let s_can = u.s_can_bound.max(v.s_can_bound);
         let ks_coeff_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
-        let ks_slot_err = (self.ring.n as f64) * self.phi_inf * (1.0 + s_can);
+        let ks_slot_err = switch_slot_error(&self.ring, &keys.relin, self.phi_inf, s_can, lvl);
         // Exact canonical homomorphism (`tau(a * b) = tau(a) ⊙ tau(b)`, factor = 1.0!):
         let raw_slot_err = (u.scale * u.slot_msg_bound) * v.slot_err_bound
             + (v.scale * v.slot_msg_bound) * u.slot_err_bound
@@ -1598,7 +1605,7 @@ impl<'r> CkksEngine<'r> {
         }
         let s_can = u.s_can_bound.max(v.s_can_bound);
         let ks_coeff_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
-        let ks_slot_err = (self.ring.n as f64) * self.phi_inf * (1.0 + s_can);
+        let ks_slot_err = switch_slot_error(&self.ring, &keys.relin, self.phi_inf, s_can, lvl);
         let kf = k as f64;
         let raw_slot_err = kf
             * ((u.scale * u.slot_msg_bound) * v.slot_err_bound
@@ -1682,7 +1689,7 @@ impl<'r> CkksEngine<'r> {
         }
         let s_can = x.s_can_bound.max(w_enc.s_can_bound);
         let ks_coeff_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
-        let ks_slot_err = (self.ring.n as f64) * self.phi_inf * (1.0 + s_can);
+        let ks_slot_err = switch_slot_error(&self.ring, &keys.relin, self.phi_inf, s_can, lvl);
         let kf = k as f64;
         let raw_slot_err = kf
             * ((x.scale * x.slot_msg_bound) * w_enc.slot_err_bound

@@ -77,10 +77,6 @@ __pycache__/
 .venv/
 
 # Agent / editor / OS metadata
-.claude/
-.grok/
-.devin/
-.codex/
 .gemini/
 .cursor/
 .aider*

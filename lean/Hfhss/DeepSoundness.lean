@@ -55,7 +55,7 @@ zero `Lean.ofReduceBool`, zero custom `axiom` declarations) of:
 
 namespace Hfhss
 
-/-- Constructive `by_cases` using `[Decidable P]` so `Classical.choice` is NEVER invoked! -/
+/-- Case analysis uses the supplied decision procedure. Its axiom dependencies include those of that instance. -/
 private def dec_by_cases {P : Prop} [Decidable P] {Q : Sort _} (pos : P → Q) (neg : ¬ P → Q) : Q :=
   if h : P then pos h else neg h
 

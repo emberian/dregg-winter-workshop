@@ -10,7 +10,7 @@ This document states—without magical thinking or marketing inflation—what `h
 |---|---|---|---|
 | **Client / Prompt Owner** | Own prompt tokens, final decrypted output (after `MAC2` / `Settled`), sequence lengths | Honest for own privacy; untrusted during episode ingest (checked via `NotBits`, `NotGradientStep`, `LossNotReduced`) | Malformed inputs rejected before mutating shared state |
 | **Untrusted GPU Miner / Worker** | Encrypted activations (`B` mod `Q` or LPN-masked `X'` mod `M31`), public `PTQ1_0` weights `W` (Tier 1) or encrypted weights `ct(W)` (Tier 2), public headers & commitments | **Actively malicious** (may forge outputs, inject crafted noise, mine shortcuts like stacked-`H` / `H_128` / permutations, or collude with up to 1 custodian) | Rejected **before decryption** (`Settled`, `WinningTileProof`, `SingleColumnPtq1Proof`) and slashed on-chain |
-| **3 Custodians (`C0, C1, C2`)** | Additive/replicated secret shares (`1`-of-`3` view = uniform random), pairwise seeds, own `S_p` & hint `U_p = S_p W` | **Malicious minority (`<= 1` corrupt custodian)** for confidentiality & active soundness; **`<= 2` corrupt custodians** for information-theoretic unrecoverability after erasure (provided `>= 1` custodian honestly deletes & refreshes) | Fail-closed abort with soundness `< 2^-121.97` (`Ext2` MACs) / `< 2^-123` (`LPN-PoUW`) / `< 2^-182` (`p61 * M61`) |
+| **3 Custodians (`C0, C1, C2`)** | Additive/replicated secret shares (`1`-of-`3` view = uniform random), pairwise seeds, own `S_p` & hint `U_p = S_p W` | **At most one corrupt custodian** for confidentiality, active soundness and erasure | Fail-closed abort with soundness `< 2^-121.97` (`Ext2` MACs) / `< 2^-123` (`LPN-PoUW`) / `< 2^-182` (`p61 * M61`) |
 | **Public Verifier / On-Chain Program (`dreggference`)** | Public `BonsaiAuditReceipt` (`DPWT`, `688 B` / `1,072 B` `ErasureReceipt`, `PTJ1` `198 B` job + `PTC1` `1,205 B` / `1,160 B` single-column `PTQ1_0` dispute witness, `Settled` / `MAC2` commitments) | Zero trusted hardware; verifies purely from registered `Ptq1WeightTree` roots, committee pubkeys, and prior state commitments | Rejects invalid receipts, forged column dots, mismatched roots, and offline receipt forgeries |
 | **Network Observer** | Packet sizes, round counts, timing, sequence/batch dimensions (`T`, `K`, `N`) | Passive or active network eavesdropper | Sees **metadata** (lengths & timing) unless fixed-bucket padding is enabled (§4) |
 
@@ -37,8 +37,8 @@ Even when an *honest* ciphertext decrypts with zero error (`round((Delta * m + e
 
 1. **Exact `M31` `LPN-PoUW` (`crates/dark-pouw/src/{lpn_mask,lpn_pouw}.rs`) — Zero Noise, Zero Rounding:**
    - Operates over exact integers in the Mersenne prime field `GF(M31)` (`M31 = 2^31 - 1`) with **zero lattice noise and zero rounding step**. There is no decryption-failure boundary to probe.
-   - **Pre-unmask pair-coheld settlement:** Each custodian pair `S_p = {p, (p + 1) mod 3}` holds `4` secret probes unseen by the third custodian; any forged `Y` fails before unmasking with probability `>= 1 - M31^-4 > 1 - 2^-123` (`lean/Hfhss/LpnPouw.lean`).
-   - **Fail-closed key retirement & output masking:** `LpnSettleKey` permanently retires on its first rejection (`Epoch::finish` / `Drop`), and pair `{1, 2}` masks `Y + m_{12} mod M31` before Custodian 0 observes `Y` (preventing right-inversion on wide `N >= K` projections).
+   - Each of the three modeled pairs has four private probes. Under independent uniform sampling, a fixed wrong result passes an unseen pair's checks with probability at most `M31^-4 < 2^-123`. A failed probe retires the settlement key.
+   - The Rust reference verifier holds all three probe sets and receives raw `Y`. It supplies a masked vector to custodian 0's correction calculation. A host that runs the verifier can inspect `Y` and the probes. Protection against compromise of that host requires separating the pair keys and the check across processes.
 
 2. **Tier-1 `Dark-PoUW` Compact-MLWE (`crates/dark-pouw/src/{bonsai_ternary_pouw,private_finetune,proof_freivalds}.rs` & `llama-dark-pouw`):**
    - **Verify-Before-Decrypt (`Settled` / `settled_ct`):** Before custodians ever touch secret shares `S_p` or hints `U_p = S_p W`, the public verifier checks the exact integer quotient-lift identity `B_c W = Y_c + Q Z_wrap` over `Z` via hard range checks plus Fiat-Shamir Freivalds probes modulo `p61` and `M61` (`<= 2^-182` under `Standard128`; `2` probes mod `p61` `<= 2^-121.9` under `Everyday80` whenever `2 * total_bound < p61`, automatically activating `M61` when `2 * total_bound >= p61` such as `Q_6, K = 17408, L = 127`). Because `distributed_decrypt5` / `cmlwe_decrypt_3pc_settled` accepts **only** a type-checked `Settled` token bound to `(B_c, W, dims, root)`, a malicious miner **cannot inject crafted noise into the decryption input**.
@@ -96,9 +96,9 @@ Deployments requiring resistance to length-based side channels (e.g., medical, l
 
 **Hard physical truth:** *No cryptographic protocol can prove that a single dishonest machine did not copy its own RAM to disk, take a VM snapshot, or exfiltrate its memory over a side channel before zeroizing its buffers.* Any system claiming a "cryptographic proof that one server deleted your data" is selling theater.
 
-### 5.1 What 3-of-3 Secret Sharing + `ErasureReceipt` Actually Proves
+### 5.1 Replicated custody and erasure receipts
 
-In `crates/dark-pcg-custody/src/verifiable_unlearn.rs`, episodic fast-weight memory is split across **three independent custodians** using 3-of-3 additive secret sharing with `B61Ext5` SPDZ MACs. When episode `e*` is revoked, the custodians delete `[U_{e*}], [V_{e*}]`, subtract them from the live factor aggregates `([agg_U], [agg_V])`, add fresh OS-entropy pairwise zero-shares `rho` to every surviving share (immediately zeroizing the refresh seeds), commit to the new state, run a live-state SPDZ MAC check, and emit an attested `ErasureReceipt`.
+In `crates/dark-pcg-custody/src/verifiable_unlearn.rs`, episodic fast-weight memory is split across **three independent custodians** using pair-seeded replicated masks with `B61Ext5` SPDZ MACs. When episode `e*` is revoked, the custodians delete `[U_{e*}], [V_{e*}]`, subtract them from the live factor aggregates `([agg_U], [agg_V])`, add fresh OS-entropy pairwise zero-shares `rho` to every surviving share (immediately zeroizing the refresh seeds), commit to the new state, run a live-state SPDZ MAC check, and emit an attested `ErasureReceipt`.
 
 This proves **two concrete, non-magical guarantees**:
 
@@ -106,10 +106,7 @@ This proves **two concrete, non-magical guarantees**:
    - No lazy or stale custodian can leave episode `e*` inside the live shared fast-weight adapter (or replay pre-revocation shares) without failing the live-state `B61Ext5` SPDZ MAC check (`sum(pi[*][3]) = 0`) and causing honest custodians to abort and refuse to sign.
    - Verified post-revocation live queries are mathematically identical to a twin world in which episode `e*` was never ingested (`revoke_matches_twin_world_and_forgets_only_the_target`).
 
-2. **Information-theoretic unrecoverability if `>= 1` of 3 custodians is honest:**
-   - Suppose **two** of the three custodians are completely malicious and secretly copied their entire RAM to cold storage before executing revocation!
-   - As long as **at least one** custodian honestly deletes its share of episode `e*` and refreshes its live shares with fresh OS-entropy `rho`, the two colluding dishonest custodians hold only 2 of 3 additive shares of a uniform 3-of-3 sharing — which is **statistically independent** of episode `e*`. The revoked episode is **information-theoretically unrecoverable forever** (even against an unbounded post-quantum adversary with the two dishonest RAM dumps!).
-   - Conversely, if **all 3** custodians collude and snapshot their RAM prior to erasure, **no cryptography can prevent them from reconstructing the past state offline**; mitigation is strictly operational and jurisdictional separation across the three bonded custodian operators.
+2. **Snapshot confidentiality requires at most one corrupt custodian.** A single snapshot lacks the seed shared by the two honest parties. Episode confidentiality depends on computational PRF security and honest erasure. Two pre-erasure snapshots contain all three seeds and can reconstruct episode masks, the MAC key and pairwise refreshes. Independent additive-sharing privacy results in Lean assume a different key distribution.
 
 ### 5.2 Closing Standalone Offline `ErasureReceipt` Forgery
 
@@ -122,6 +119,8 @@ Earlier versions checked only the unauthenticated `688 B` algebraic core (`sum(p
 - The unauthenticated algebraic helper is explicitly renamed `verify_algebraic_core_only()` with a security warning and tested against offline zero-sum forgery (`rejects_offline_forged_zero_sum_erasure_receipt`).
 
 ---
+
+Per-block rank screens eliminate simple shortcuts. A signed Hadamard transform can pass these screens and still support fast multiplication. Governance must authenticate the registered model root independently of the miner. Registration checks for repeated effective tiles across output columns.
 
 ## 6. Honest Audit-Receipt Boundary (`hfhss -> dreggference`)
 
@@ -145,7 +144,7 @@ Build `dark-pouw` with `--features fault-injection` to run the daemon or Bonsai 
 
 ### Settled Q5 terminal service
 
-Use a fresh mode-0700 Unix socket directory for each invocation. The owner provisions a trusted JSON job at each custodian with fields `job`, `key_id` and `nonce` (32-byte arrays), `rows`, `k`, `n`, `delta_bits`, `m_bias`, and row-major integer arrays `a_pub`, `bc` and `weights`. Use the key identifier, pair keys, scale and ciphertext body from the co-held Q5 encryption batch. Supply its public LWE mask as centered residues with 2560 columns. The miner supplies a separate JSON product with centered `y` and signed quotient `z`. Provision each custodian with only its two independent high-entropy pair keys in a three-entry JSON array, indexed by peer id with the self slot zero. Protect these key files and each custodian’s persistent state from other roles and rollback.
+Use a fresh mode-0700 Unix socket directory for each invocation. The owner provisions a trusted JSON job at each custodian with fields `job`, `key_id` and `nonce` (32-byte arrays), `rows`, `k`, `n`, `delta_bits`, `m_bias`, and row-major integer arrays `a_pub`, `bc` and `weights`. Use the key identifier, pair keys, scale and ciphertext body from the co-held Q5 encryption batch. Supply its public LWE mask as centered residues with 2560 columns. The miner supplies a separate product file. The binary format starts with ASCII `Q5P1` followed by exactly `rows * n` row-major pairs, each a little-endian signed 64-bit centered value and a little-endian signed 32-bit quotient. The service also accepts the previous JSON arrays `y` and `z`. Provision each custodian with only its two independent high-entropy pair keys in a three-entry JSON array, indexed by peer id with the self slot zero. Protect these key files and each custodian’s persistent state from other roles and rollback.
 
 ```sh
 bonsai27b_full_layer0_3proc --threshold-client --dir "$socket_dir" --job "$job"
@@ -154,4 +153,4 @@ dark_custodiand --threshold-q5 --custodian "$id" --dir "$socket_dir" --job "$job
   --product "$product" --pair-keys "$local_keys" --state-dir "$persistent_state"
 ```
 
-Both binaries support the custodian entry point. The collector prints the plaintext JSON array after three matching replies. Local OS access control protects the client endpoint. Directional AES-256-GCM-SIV keys authenticate and encrypt inter-custodian frames. Each new session requires a fresh owner nonce. An abort or crash after reservation requires replacement pair keys and corresponding encryption hints. The privacy bounds assume at most one corrupt custodian, honest owner inputs, an admissible message and absolute noise at most one quarter of the scale.
+Both binaries support the custodian entry point. The collector prints the plaintext JSON array after three matching replies. Local OS access control protects the client endpoint. Directional AES-256-GCM-SIV keys authenticate and encrypt inter-custodian frames. Each accepted session requires a fresh owner nonce. Custodians check the lift and agree on the statement before reserving that nonce. Rejected preflight leaves the nonce available. Each local key directory persists the total number of rows charged against the 65,536-row limit. An abort or crash after reservation requires replacement pair keys and corresponding encryption hints. The privacy bounds assume at most one corrupt custodian, honest owner inputs, an admissible message and absolute noise at most one quarter of the scale.

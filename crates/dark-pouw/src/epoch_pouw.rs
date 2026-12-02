@@ -133,9 +133,16 @@ impl<'k> Epoch<'k> {
         t_tok: usize,
     ) -> Result<EpochSealedShares, LpnReject> {
         let product_idx = self.pending.len();
+        let old_root = self.root;
         let tok = self.record(layer, key, msgs, partials, y, t_tok)?;
         let [c0, c1, c2] = corr;
-        let shares = [c0.unmask(&tok)?, c1.unmask(&tok)?, c2.unmask(&tok)?];
+        let shares = (|| Ok([c0.unmask(&tok)?, c1.unmask(&tok)?, c2.unmask(&tok)?]))();
+        let shares = shares.map_err(|e| {
+            self.pending.pop();
+            self.root = old_root;
+            key.retire();
+            e
+        })?;
         Ok(EpochSealedShares { epoch_id: self.id, epoch_tag: self.epoch_tag, product_idx, shares })
     }
 
@@ -155,7 +162,10 @@ impl<'k> Epoch<'k> {
         let mut h = Ts::new(ds::NODE);
         h.absorb(b"epoch_pouw/product").absorb(&self.root).absorb_u32(layer).absorb(&tok.call);
         for (c, m) in msgs.iter().enumerate() {
-            assert_eq!((m.party, m.batch, m.call), (c, tok.batches[c], tok.call), "message is not the one these partials came from");
+            if (m.party, m.batch, m.call) != (c, tok.batches[c], tok.call) {
+                key.retire();
+                return Err(LpnReject::Call);
+            }
             h.absorb(&digest_u32(b"epoch_pouw/msg", &m.data));
         }
         h.absorb(&dy);
@@ -175,6 +185,7 @@ impl<'k> Epoch<'k> {
     }
 
     fn finish_with_folds(mut self, fold_seed: &Digest, folds: usize) -> Result<EpochReceipt, LpnReject> {
+        if self.pending.is_empty() { return Err(LpnReject::Call); }
         let failed = (0..folds).any(|f| {
             let mut h = Ts::new(ds::FREIVALDS);
             h.absorb(b"epoch_pouw/fold").absorb(fold_seed).absorb(&self.root).absorb_u32(f as u32);
@@ -213,6 +224,11 @@ mod tests {
     use crate::lpn_mask::{miner_product, settle_calls, share_input, LpnCorrection, LpnCustodian, LpnParams, LpnPublic, LpnWeightHint};
     use crate::xof::SeedSource;
     use std::sync::Arc;
+
+    #[test]
+    fn empty_epoch_cannot_mint_a_ticket() {
+        assert_eq!(Epoch::new(1, &[0; 32]).finish(&[0; 32]), Err(LpnReject::Call));
+    }
 
     fn weight(k: usize, n: usize, seed: u64) -> Arc<IntWeight> {
         let groups = k / crate::bonsai_ternary_pouw::GROUP;

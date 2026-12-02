@@ -40,13 +40,15 @@ Raw approximate CKKS decryption `(Delta * m + e_eval) / Delta` is **not** `IND-C
 
 ## 3. `[Measured]` 32-Core CPU Benchmarks (`Standard128`: `130.5`-Bit Classical Core-SVP)
 
-Measured via `cargo run --release --example single_server_fhe_bench` on a 32-core AMD EPYC host (32 worker threads, background load average `8.4–9.4`; every run clears **`130.5`-bit classical / `118.5`-bit quantum Core-SVP** at `n = 1024`, `N_RLWE = 18,432`, `13` x 30-bit primes, `log2(Q P) = 389.9` bits, verified with `spikes/compact_mlwe_lwe_estimate.py`):
+Measured via `cargo run --release --example single_server_fhe_bench` on a 32-core AMD EPYC host (32 worker threads, background load average `8.4–9.4`; the historical benchmark profile measures **`130.5`-bit classical / `118.5`-bit quantum Core-SVP** at `n = 1024`, `N_RLWE = 18,432`, `13` x 30-bit primes, `log2(Q P) = 389.9` bits, verified with `spikes/compact_mlwe_lwe_estimate.py`):
 
 | Benchmark Suite (`0` Custodians, `0` Client RTTs) | Active Tokens |Dims (`d_model / d_ff`) | RNS Limbs (`in -> out`) | Server Total (`ms/tok`) | Upload / EVK / Download | Empirical Err / Headroom | Accuracy vs. Quantized Plaintext |
 | --- | ---: | --- | :---: | ---: | --- | --- | --- |
 | **1. `4`-Layer Gated-FFN / Bilinear-SwiGLU** (`Standard128Fast30`, `OneShotEphemeral`) | `9,216` (`18 x 512`) | `64 / 128` | `11 -> 3` (`-8` of `11+2`) | **`9.59–11.01 s`** (**`1.04–1.19 ms/tok`**) | `47.25` / `9.43` / `27.00 MiB` | `15.61b` / **`60.80b`** (`58.43b` worst-case) | `max_err = 4.18e-4`, `rel_l2 = 3.16e-4`, **`cos = 0.999999969`** |
 | **2. `2`-Layer Causal-Attn (`W=4`) + Gated-FFN** (`Standard128Fast30`, MOAI `0`-rot dots) | `9,162` (`18 x 509`) | `32 / 64` (`d_h = 16`) | `12 -> 2` (`-10` of `12+1`) | **`13.80 s`** (**`1.51 ms/tok`**) | `25.31` / `41.13` / `9.00 MiB` | `13.35b` / **`31.40b`** (`0.25b` worst-case) | `max_err = 3.67e-4`, `rel_l2 = 3.25e-4`, **`cos = 0.999999963`** |
 | **3. Historical two-layer flooding run** (`Standard128Flooded60`, `sigma = 2^16 * B`) | `9,216` (`18 x 512`) | `64 / 128` | `11 -> 3` (`-8` of `11+2`) | **`6.32 s`** (**`0.69 ms/tok`**) | `47.25` / `9.43` / `27.00 MiB` | `13.62b` / **`31.55b`** (`29.70b` worst-case) | `max_err = 1.73e-3`, `rel_l2 = 2.10e-3`, **`cos = 0.999997806`** |
+
+The production filter accepts up to 11 total 30-bit primes at `n = 1024` and 21 at `n = 2048`. For uniform ternary secrets, CBD(1) errors, and up to $2^{24}$ samples, the smaller of the primal uSVP and dual estimates at these endpoints is 130.8 and 139.8 quantum bits, respectively, using $0.257\beta$ and deducting $\log_2(18n)$ for automorphisms. These are model estimates. The 13-prime profile at `n = 1024` falls below the 128-bit quantum threshold. The historical `sigma = 2^16 B` run has about 5.9 bits of joint margin over 64 × 18,432 coefficients. The exact Karney rejection sampler is variable-time.
 
 The historical flooding row measures scalar noise. The joint-vector policy above uses a larger width. Precision and decryption timing for that policy require a separate measurement.
 

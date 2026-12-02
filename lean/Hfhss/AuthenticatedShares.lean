@@ -1,4 +1,4 @@
-import Lean
+import Hfhss.Tactics
 import Hfhss.VectorSplineAndOneHot
 
 /-!
@@ -32,18 +32,7 @@ namespace Hfhss
 
 elab "#falsifier_as " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
-  let env ← Lean.getEnv
-  let some ci := env.find? declName
-    | throwError "unknown declaration '{declName}'"
-  let axioms ← Lean.collectAxioms declName
-  for ax in axioms do
-    unless [``propext, ``Quot.sound, ``Classical.choice].contains ax do
-      throwError "#falsifier_as audit failed: '{declName}' depends on disallowed axiom '{ax}'"
-  if ci.type.isConstOf ``True then
-    throwError "#falsifier_as audit failed: '{declName}' has trivial type True"
-  if let some (a, b) := ci.type.eqOrIff? then
-    if a == b then
-      throwError "#falsifier_as audit failed: '{declName}' has reflexive type"
+  Hfhss.checkFalsifier id declName
 
 namespace AuthShares
 

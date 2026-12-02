@@ -86,6 +86,9 @@ impl RowLedger {
             .clone()
     }
 
+    /// Path of the durable per-secret counter when persistence is enabled.
+    pub fn path(&self) -> Option<&Path> { self.file.as_deref() }
+
     /// Whether this counter persists to a locked file on disk.
     pub fn is_durable(&self) -> bool {
         self.file.is_some()

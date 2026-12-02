@@ -6,6 +6,9 @@ publish = false
 license = "Apache-2.0 OR MIT"
 description = "Standalone harness for the actively secure 3-custodian threshold Matrix-LWE: pair-derived keys and fingerprint-checked encryption and partial decryption"
 
+[features]
+fault-injection = ["dark-pouw/fault-injection"]
+
 [dependencies]
 dark-pouw = { path = "../dark-pouw" }
 

@@ -127,7 +127,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     p.trunc_dual = args.iter().any(|a| a == "--trunc-dual");
     if p.dealer_free && p.trunc_dual {
         // trunc_lin's mask and floors are dealt by one custodian, and its dual check has the floor-bias selective
-        // failure (review finding, Devin P2): --dealer-free truncates with trunc_x on dealer-free bits only.
+        // failure: --dealer-free truncates with trunc_x on dealer-free bits only.
         return Err("--dealer-free cannot be combined with --trunc-dual (trunc_lin deals its mask and floors)".into());
     }
     p.spline_dual = args.iter().any(|a| a == "--spline-dual");

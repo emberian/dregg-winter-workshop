@@ -95,7 +95,9 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
     }
     let mut p = Party::new(net, pair, urandom32());
-    p.tamper = arg(args, "--tamper");
+    #[cfg(feature = "fault-injection")]
+    { p.tamper = arg(args, "--tamper"); }
+    #[cfg(feature = "fault-injection")]
     for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
         match w {
             "freivalds" => p.checks.freivalds = false,
@@ -160,13 +162,12 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let on: u64 = p.net.stats.iter().filter(|(k, _)| k.starts_with("rss_")).map(|(_, s)| s.online_sent).sum();
     let off: u64 = p.net.stats.iter().filter(|(k, _)| k.starts_with("rss_")).map(|(_, s)| s.offline_sent).sum();
     let rounds: u64 = p.net.stats.iter().filter(|(k, _)| k.starts_with("rss_")).map(|(_, s)| s.rounds).sum();
-    let delta1_test = if id == 0 && p.tamper.as_deref() == Some("rss_curious") || (id == 0 && !p.checks.rss_mask) {
+    #[cfg(feature = "fault-injection")]
+    let delta1_test = if id == 0 && args.iter().any(|v| v == "--compare-test-key") {
         format!(",\"delta1_test\":{}", p.key_part(1))
-    } else if id == 0 {
-        format!(",\"delta1_test\":{}", p.key_part(1))
-    } else {
-        String::new()
-    };
+    } else { String::new() };
+    #[cfg(not(feature = "fault-injection"))]
+    let delta1_test = "";
     let json = format!(
         "{{\"id\":{id},\"threads\":{threads},\"setup_ms\":{setup_ms:.1},\"weight_share_bytes_held\":{weight_bytes},\"online_ms\":{online_ms:.1},\"products_ms\":{products_ms:.1},\"verify_ms\":{verify_ms:.1},\
 \"products_checked\":{checked},\"curious_delta\":{curious},\"online_sent_total\":{on},\"offline_sent_total\":{off},\"rounds_total\":{rounds},\"checks\":{{\"mac\":{},\"freivalds\":{}}},\"tamper\":{:?},\"tamper_fired\":{},\"stages\":{{{}}}{delta1_test}}}",
@@ -194,6 +195,7 @@ fn int8_matrix(s: &mut Stream, len: usize) -> Vec<i64> {
 
 struct Run {
     /// `Delta_1` as custodian 0 reports it in its output MAC message.
+    #[cfg(feature = "fault-injection")]
     delta1: u64,
     online_ms: f64,
     setup_ms: f64,
@@ -213,6 +215,10 @@ fn json_num(s: &str, key: &str) -> f64 {
 /// One client + 3 custodian-process run. `Err("CUSTODIAN_ABORT ...")` when a custodian aborts (its stderr tail is
 /// included), `Err("CLIENT_MAC_REJECT")` when the output MAC fails and MAC checks are not weakened.
 fn run(dims: &Dims, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<Run, String> {
+    #[cfg(not(feature = "fault-injection"))]
+    if tamper.is_some() || weaken.is_some() {
+        return Err("diagnostic flags require fault-injection".into());
+    }
     let (t, k) = (dims.t, dims.k);
     assert!((k as f64) * 127.0 * 127.0 < (P61 / 2) as f64);
     let mut rng = Stream::new(&urandom32(), "client/rss/values", 0);
@@ -250,11 +256,15 @@ fn run(dims: &Dims, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     for i in 0..3 {
         let mut c = Command::new(&exe);
         c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(["--dims", &dims.spec(), "--threads", &threads.to_string()]);
+        #[cfg(feature = "fault-injection")]
+        if i == 0 && tamper == Some(("rss_curious", 1)) { c.arg("--compare-test-key"); }
+        #[cfg(feature = "fault-injection")]
         if let Some((class, who)) = tamper {
             if who == i {
                 c.args(["--tamper", class]);
             }
         }
+        #[cfg(feature = "fault-injection")]
         if let Some(w) = weaken {
             c.args(["--weaken", w]);
         }
@@ -352,17 +362,87 @@ fn run(dims: &Dims, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     if mac_checked && !client_mac_ok {
         return Err("CLIENT_MAC_REJECT".into());
     }
-    let delta1 = json_num(&stats[0], "delta1_test") as u64;
-    Ok(Run { delta1, online_ms, setup_ms, wall_ms, mismatches, client_mac_ok, custodians: stats })
+    #[cfg(feature = "fault-injection")]
+    let delta1 = serde_json::from_str::<serde_json::Value>(&stats[0]).map_err(|e| e.to_string())?
+        .get("delta1_test").and_then(|v| v.as_u64()).unwrap_or(0);
+    Ok(Run { #[cfg(feature = "fault-injection")] delta1, online_ms, setup_ms, wall_ms, mismatches, client_mac_ok, custodians: stats })
 }
 
 /// Deviation classes: (tamper class, deviating custodian, what it does).
+#[cfg(feature = "fault-injection")]
 const CLASSES: [(&str, usize, &str); 4] = [
     ("rss_local", 1, "adds 2^8 to one entry of its local product share before authenticating it"),
     ("rss_forward", 2, "forwards its re-randomized activation share with 2^8 added to one entry"),
     ("rss_weight_copy", 0, "computes with W_p[0] + 2^8 (and S_p accordingly) and uses the same wrong copy in the check"),
     ("rss_weight_copy_product", 2, "computes with W_p[0] + 2^8 (and S_p accordingly) and checks with the dealt copy"),
 ];
+
+#[cfg(feature = "fault-injection")]
+fn diagnostic_suite(suite_dims: &Dims, threads: usize) -> Result<(Vec<String>, bool), String> {
+    // Deviation suite: the real checker must abort through a custodian's MAC-stream comparison (the zero test feeds
+    // it); with the Freivalds check disabled the same deviation must complete with a wrong Y that the client's
+    // output MAC check accepts (the deviation is authenticated by auth3, so only the Freivalds check sees it).
+    let fired = |r: &Run| r.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
+    let mut suite = Vec::new();
+    let mut all_ok = true;
+    for (class, who, what) in CLASSES {
+        let strong = run(suite_dims, threads, Some((class, who)), None);
+        let strong_by_check = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian"));
+        let weak = run(suite_dims, threads, Some((class, who)), Some("freivalds"));
+        let (weak_ok, weak_fired, weak_mism, weak_mac) = match &weak {
+            Ok(w) => (true, fired(w), w.mismatches, w.client_mac_ok),
+            Err(_) => (false, false, 0, false),
+        };
+        let ok = strong_by_check && weak_ok && weak_fired && weak_mism > 0 && weak_mac;
+        all_ok &= ok;
+        println!(
+            "{class} (custodian {who}): real checker {}; without the Freivalds check {} with {weak_mism} wrong Y entries, client MAC {weak_mac} -> {}",
+            if strong_by_check { "REJECTS by check".to_string() } else { format!("{:?}", strong.as_ref().err()) },
+            if weak_ok { "accepts" } else { "rejects" },
+            if ok { "ok" } else { "FAIL" }
+        );
+        suite.push(format!(
+            "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker_rejects_by_check\":{strong_by_check},\"real_outcome\":{:?},\"weakened\":\"freivalds\",\"weakened_accepts\":{weak_ok},\"weakened_fired\":{weak_fired},\"weakened_wrong_entries\":{weak_mism},\"weakened_client_mac_ok\":{weak_mac},\"ok\":{ok}}}",
+            strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
+        ));
+    }
+    // Detection-only row: a deviation inside the check (the product is honest) must make the real checker abort by
+    // a check, with no wrong output to compare (there is no weakened run: without the check the deviation never runs).
+    let inside = run(suite_dims, threads, Some(("rss_check_wr", 2)), None);
+    let inside_ok = matches!(&inside, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian"));
+    all_ok &= inside_ok;
+    println!("rss_check_wr (custodian 2 shifts its share of W^T r inside the check): real checker {} -> {}", if inside_ok { "REJECTS by check" } else { "does not reject by check" }, if inside_ok { "ok" } else { "FAIL" });
+    suite.push(format!(
+        "{{\"class\":\"rss_check_wr\",\"custodian\":2,\"deviation\":\"adds 2^8 to its value share of W^T r inside the check (product honest)\",\"real_checker_rejects_by_check\":{inside_ok},\"real_outcome\":{:?},\"ok\":{inside_ok}}}",
+        inside.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into())
+    ));
+    // Privacy row: custodian 1, honest but curious, solves the shares of `W^T r` it receives from custodian 0 in the
+    // check for its own missing key part. With the hand-off re-randomized the candidate must miss `Delta_1`; with
+    // the 7ee5127 hand-off (`--weaken rss_mask`) it must hit it exactly.
+    let cand = |r: &Run| -> Option<u64> {
+        let c = &r.custodians[1];
+        let i = c.find("\"curious_delta\":\"")? + 17;
+        c[i..].split('"').next()?.parse().ok()
+    };
+    let masked = run(suite_dims, threads, Some(("rss_curious", 1)), None)?;
+    let unmasked = run(suite_dims, threads, Some(("rss_curious", 1)), Some("rss_mask"))?;
+    let (cm, cu) = (cand(&masked), cand(&unmasked));
+    let masked_hides = cm.is_some() && cm != Some(masked.delta1);
+    let unmasked_leaks = cu == Some(unmasked.delta1);
+    let privacy_ok = masked_hides && unmasked_leaks && masked.mismatches == 0 && unmasked.mismatches == 0;
+    all_ok &= privacy_ok;
+    println!(
+        "rss_curious (custodian 1 solves the check's hand-off for Delta_1): re-randomized hand-off {}; 7ee5127 hand-off (--weaken rss_mask) {} -> {}",
+        if masked_hides { "key not recovered" } else { "KEY RECOVERED" },
+        if unmasked_leaks { "key recovered exactly" } else { "not recovered" },
+        if privacy_ok { "ok" } else { "FAIL" }
+    );
+    suite.push(format!(
+        "{{\"class\":\"rss_curious\",\"custodian\":1,\"deviation\":\"none (honest but curious): solves the received shares of W^T r for its missing key part Delta_1\",\"masked_candidate_equals_delta1\":{},\"weakened\":\"rss_mask\",\"unmasked_candidate_equals_delta1\":{unmasked_leaks},\"ok\":{privacy_ok}}}",
+        !masked_hides
+    ));
+    Ok((suite, all_ok))
+}
 
 fn bench_main(args: &[String]) -> Result<(), String> {
     let threads: usize = arg(args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(2);
@@ -395,68 +475,10 @@ fn bench_main(args: &[String]) -> Result<(), String> {
             fmt(&on), fmt(&rd), fmt(&pm), fmt(&vm), r.custodians.join(","),
         ));
     }
-    // Deviation suite: the real checker must abort through a custodian's MAC-stream comparison (the zero test feeds
-    // it); with the Freivalds check disabled the same deviation must complete with a wrong Y that the client's
-    // output MAC check accepts (the deviation is authenticated by auth3, so only the Freivalds check sees it).
-    let fired = |r: &Run| r.custodians.iter().any(|c| c.contains("\"tamper_fired\":true"));
-    let mut suite = Vec::new();
-    let mut all_ok = true;
-    for (class, who, what) in CLASSES {
-        let strong = run(&suite_dims, threads, Some((class, who)), None);
-        let strong_by_check = matches!(&strong, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian"));
-        let weak = run(&suite_dims, threads, Some((class, who)), Some("freivalds"));
-        let (weak_ok, weak_fired, weak_mism, weak_mac) = match &weak {
-            Ok(w) => (true, fired(w), w.mismatches, w.client_mac_ok),
-            Err(_) => (false, false, 0, false),
-        };
-        let ok = strong_by_check && weak_ok && weak_fired && weak_mism > 0 && weak_mac;
-        all_ok &= ok;
-        println!(
-            "{class} (custodian {who}): real checker {}; without the Freivalds check {} with {weak_mism} wrong Y entries, client MAC {weak_mac} -> {}",
-            if strong_by_check { "REJECTS by check".to_string() } else { format!("{:?}", strong.as_ref().err()) },
-            if weak_ok { "accepts" } else { "rejects" },
-            if ok { "ok" } else { "FAIL" }
-        );
-        suite.push(format!(
-            "{{\"class\":\"{class}\",\"custodian\":{who},\"deviation\":\"{what}\",\"real_checker_rejects_by_check\":{strong_by_check},\"real_outcome\":{:?},\"weakened\":\"freivalds\",\"weakened_accepts\":{weak_ok},\"weakened_fired\":{weak_fired},\"weakened_wrong_entries\":{weak_mism},\"weakened_client_mac_ok\":{weak_mac},\"ok\":{ok}}}",
-            strong.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into()),
-        ));
-    }
-    // Detection-only row: a deviation inside the check (the product is honest) must make the real checker abort by
-    // a check, with no wrong output to compare (there is no weakened run: without the check the deviation never runs).
-    let inside = run(&suite_dims, threads, Some(("rss_check_wr", 2)), None);
-    let inside_ok = matches!(&inside, Err(e) if e.starts_with("CUSTODIAN_ABORT") && e.contains("MAC check with custodian"));
-    all_ok &= inside_ok;
-    println!("rss_check_wr (custodian 2 shifts its share of W^T r inside the check): real checker {} -> {}", if inside_ok { "REJECTS by check" } else { "does not reject by check" }, if inside_ok { "ok" } else { "FAIL" });
-    suite.push(format!(
-        "{{\"class\":\"rss_check_wr\",\"custodian\":2,\"deviation\":\"adds 2^8 to its value share of W^T r inside the check (product honest)\",\"real_checker_rejects_by_check\":{inside_ok},\"real_outcome\":{:?},\"ok\":{inside_ok}}}",
-        inside.as_ref().err().cloned().unwrap_or_else(|| "ACCEPTED".into())
-    ));
-    // Privacy row: custodian 1, honest but curious, solves the shares of `W^T r` it receives from custodian 0 in the
-    // check for its own missing key part. With the hand-off re-randomized the candidate must miss `Delta_1`; with
-    // the 7ee5127 hand-off (`--weaken rss_mask`) it must hit it exactly.
-    let cand = |r: &Run| -> Option<u64> {
-        let c = &r.custodians[1];
-        let i = c.find("\"curious_delta\":\"")? + 17;
-        c[i..].split('"').next()?.parse().ok()
-    };
-    let masked = run(&suite_dims, threads, Some(("rss_curious", 1)), None)?;
-    let unmasked = run(&suite_dims, threads, Some(("rss_curious", 1)), Some("rss_mask"))?;
-    let (cm, cu) = (cand(&masked), cand(&unmasked));
-    let masked_hides = cm.is_some() && cm != Some(masked.delta1);
-    let unmasked_leaks = cu == Some(unmasked.delta1);
-    let privacy_ok = masked_hides && unmasked_leaks && masked.mismatches == 0 && unmasked.mismatches == 0;
-    all_ok &= privacy_ok;
-    println!(
-        "rss_curious (custodian 1 solves the check's hand-off for Delta_1): re-randomized hand-off {}; 7ee5127 hand-off (--weaken rss_mask) {} -> {}",
-        if masked_hides { "key not recovered" } else { "KEY RECOVERED" },
-        if unmasked_leaks { "key recovered exactly" } else { "not recovered" },
-        if privacy_ok { "ok" } else { "FAIL" }
-    );
-    suite.push(format!(
-        "{{\"class\":\"rss_curious\",\"custodian\":1,\"deviation\":\"none (honest but curious): solves the received shares of W^T r for its missing key part Delta_1\",\"masked_candidate_equals_delta1\":{},\"weakened\":\"rss_mask\",\"unmasked_candidate_equals_delta1\":{unmasked_leaks},\"ok\":{privacy_ok}}}",
-        !masked_hides
-    ));
+    #[cfg(feature = "fault-injection")]
+    let (suite, all_ok) = diagnostic_suite(&suite_dims, threads)?;
+    #[cfg(not(feature = "fault-injection"))]
+    let (suite, all_ok) = (Vec::<String>::new(), true);
     let json = format!(
         "{{\n\"benchmark\":\"rss_weights_3proc\",\n\"computation\":\"Y_j = X W_j^T over Fp61, X (T x K) and every W_j (N_j x K) secret, random INT8 entries, exact integer check by the client\",\n\
 \"protocol\":\"3 custodian OS processes over UnixStream, at most one actively malicious, abort; weights 2-of-3 replicated (owner deals once, setup); auth3 of the input; per product: zero-shared re-randomization and forwarding of the activation share, local cross-term product, zero-shared auth3 of the output; one batched Freivalds check per batch (commit-reveal coin, one Beaver inner product, one zero test, MAC flush) before the output opening\",\n\
@@ -473,6 +495,10 @@ fn bench_main(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if net::fault_flags_disabled(&args) {
+        eprintln!("diagnostic flags require the fault-injection feature");
+        std::process::exit(2);
+    }
     let res = if args.iter().any(|a| a == "--custodian") { custodian_main(&args) } else { bench_main(&args) };
     if let Err(e) = res {
         eprintln!("error: {e}");

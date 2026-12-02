@@ -8,6 +8,8 @@ use ark_ff::{BigInteger, Field, One, PrimeField};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Params {
+    /// Explicit functional-test profile. Production parameters require admissibility checks.
+    pub insecure_functional_test: bool,
     /// `d_R`, the degree of `R_q = F_q[Y]/(Y^{d_R} + 1)`.
     pub ring_degree: usize,
     /// `k`, the rows of the MSIS matrix.
@@ -36,6 +38,7 @@ impl Params {
     /// Table 4 of the paper, `lambda = 100`.
     pub fn table4() -> Self {
         Params {
+            insecure_functional_test: false,
             ring_degree: 64,
             rows: 71,
             left_legs: 192,
@@ -49,7 +52,7 @@ impl Params {
 
     /// Functional-test parameters. They give no security at all.
     pub fn insecure_toy() -> Self {
-        Params { ring_degree: 2, rows: 1, left_legs: 2, right_legs: 1, c0: 5, g: 1000, quo_chunks: 2, rem_chunks: 1 }
+        Params { insecure_functional_test: true, ring_degree: 2, rows: 1, left_legs: 2, right_legs: 1, c0: 5, g: 1000, quo_chunks: 2, rem_chunks: 1 }
     }
 
     /// `n = (k + 1) d_R`, the number of forms.
@@ -86,7 +89,7 @@ impl Params {
         let n = self.n();
         ensure!(n % 2 == 0, "n must be even");
         ensure!(self.left_legs >= 1 && self.right_legs >= 1, "legs");
-        ensure!(self.left_legs * self.right_legs == n / 2, "K1 K2 must equal n / 2");
+        ensure!(self.left_legs.checked_mul(self.right_legs) == Some(n / 2), "K1 K2 must equal n / 2");
         ensure!(qm1_div(2 * d as u64).1 && qm1_div(n as u64).1, "2 d_R and n must divide q - 1");
         ensure!(self.g >= 1 && self.g < 1 << 62, "range g");
         ensure!(self.quo_chunks >= 1 && self.rem_chunks >= 1 && self.quo_chunks <= n, "chunks");
@@ -114,7 +117,11 @@ impl Params {
     /// reach; for any parameters, the search bound must satisfy `2 B + 1 < q`.
     pub fn admit(&self, shape: &Shape) -> Result<()> {
         self.validate()?;
-        if *self == Params::table4() {
+        if !self.insecure_functional_test {
+            // P3/P4 have a pinned certificate for these structural parameters. Chunking
+            // changes the layout tested by P1/P2/P5, independently of this certificate.
+            let certified = Params { quo_chunks: self.quo_chunks, rem_chunks: self.rem_chunks, ..Params::table4() };
+            ensure!(*self == certified, "no P3/P4 certificate for these witness-encryption parameters");
             ensure!(
                 shape.unknowns <= TABLE4_CERTIFIED_UNKNOWNS,
                 "N = {} exceeds the {} unknowns the Table 4 certificate covers",
@@ -163,18 +170,19 @@ pub struct Layout {
 impl Layout {
     pub fn new(s: &Shape, p: &Params) -> Result<Self> {
         p.admit(s)?;
-        let nc = if s.constraints == 0 { 0 } else { s.constraints.div_ceil(p.rem_chunks) * p.rem_chunks };
+        let nc = s.constraints.div_ceil(p.rem_chunks).checked_mul(p.rem_chunks).ok_or_else(|| anyhow::anyhow!("constraint count overflow"))?;
         ensure!(nc > 0 || p.rem_chunks == 1, "J' must be 1 for a system without constraints");
-        let nu = s.nu();
-        let points = s.unknowns + 2 + nu * nc;
+        let nu = s.fmax.checked_add(1).and_then(usize::checked_next_power_of_two).ok_or_else(|| anyhow::anyhow!("constraint degree overflow"))?;
+        let points = nu.checked_mul(nc).and_then(|n| n.checked_add(s.unknowns)).and_then(|n| n.checked_add(2)).ok_or_else(|| anyhow::anyhow!("point count overflow"))?;
+        ensure!(points <= 1 << 28, "evaluation domain exceeds 2^28");
         let domain = points.next_power_of_two();
         ensure!(domain.trailing_zeros() <= 28, "evaluation domain exceeds the 2^28 subgroup of F_q^*");
         let delta = points.div_ceil(p.quo_chunks);
-        ensure!(p.quo_chunks * delta <= points + p.n(), "J Delta exceeds D + n");
+        ensure!(p.quo_chunks.checked_mul(delta).is_some_and(|v| v <= points + p.n()), "J Delta exceeds D + n");
         let l = Layout { unknowns: s.unknowns, constraints: nc, nu, points, domain, delta, delta_rem: nu * nc / p.rem_chunks };
         // The security theorem needs (P1), (P2) and (P5) at the statement's shape; the toy
         // parameters make no security claim and are not checked.
-        if *p == Params::table4() {
+        if !p.insecure_functional_test {
             crate::admissible::ensure_admissible(&l, p)?;
         }
         Ok(l)
@@ -194,4 +202,20 @@ pub fn ciphertext_bytes(s: &Shape, p: &Params, message_len: usize) -> Result<u12
     let l = Layout::new(s, p)?;
     let (g1, g2) = crate::admissible::element_counts(&l, p);
     Ok(g1 * 32 + g2 * 64 + crate::scheme::HEADER_BYTES as u128 + message_len as u128)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_secure_profiles_must_pass_the_shape_checks() {
+        let p = Params { quo_chunks: 12, ..Params::table4() };
+        let s = Shape { unknowns: 2, constraints: 1, fmax: 1 };
+        assert!(p.validate().is_ok());
+        let err = Layout::new(&s, &p).unwrap_err();
+        assert!(err.to_string().contains("p1: false"), "{err}");
+        let uncertified = Params { g: 10, ..p };
+        assert!(Layout::new(&s, &uncertified).unwrap_err().to_string().contains("P3/P4"));
+    }
 }

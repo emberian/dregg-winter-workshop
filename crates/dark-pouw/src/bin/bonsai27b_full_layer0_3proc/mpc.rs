@@ -739,7 +739,7 @@ impl Party {
             self.net.exchange(vec![(a, enc_u64(&zb))], &[], Traffic::Online);
             let msg = self.net.exchange(Vec::new(), &[a], Traffic::Online).pop().unwrap();
             let nb = n.div_ceil(8);
-            let kz = dec_bits(&msg[..nb], n);
+            let kz = dec_bits(wire_value(msg.get(..nb).ok_or(WireError::InvalidLength)), n);
             if mac {
                 let za = wire_value(dec_u64(&msg[nb..]));
                 let cmu = wire_value(dec_u64(&corr[40 * n..]));
@@ -777,6 +777,7 @@ impl Party {
         if me == a {
             let tr: Vec<u128> = sh.iter().map(|&s| (s.wrapping_add(half) >> shift) & mmask).collect();
             let w = dec_u128(&self.net.exchange(Vec::new(), &[b], Traffic::Online).pop().unwrap());
+            wire_value((w.len() == n).then_some(()).ok_or(WireError::InvalidLength));
             let out = (0..n)
                 .map(|i| {
                     let wv = tr[i].wrapping_add(w[i]) & mmask;
@@ -883,7 +884,7 @@ impl Party {
         let other = if lead { b } else { a };
         // A PCG product is already sacrificed by `pcg_corr` (post-commitment coin, MAC-only test). Opening its
         // sacrifice mask a second time under this call's pair coin would give the evaluators `(t - t') X`, i.e. the mask
-        // `X` and with it the input (review finding, Devin P1 on 78e1e4e), so this call's own sacrifice is skipped.
+        // `X` and with it the input, so this call's own sacrifice is skipped.
         let sac = pcg.is_none();
         #[cfg(test)]
         let sac = sac || self.force_prim_sac;
@@ -1029,7 +1030,7 @@ impl Party {
         let other = if lead { b } else { a };
         // A PCG product is already sacrificed by `pcg_corr` (post-commitment coin, MAC-only test). Opening its
         // sacrifice mask a second time under this call's pair coin would give the evaluators `(t - t') X`, i.e. the mask
-        // `X` and with it the input (review finding, Devin P1 on 78e1e4e), so this call's own sacrifice is skipped.
+        // `X` and with it the input, so this call's own sacrifice is skipped.
         let sac = pcg.is_none();
         let (al, a2, qs, w, mal, mq) = if let Some(pc) = pcg {
             let [p0, p1]: [pcgcorr::PairProd; 2] = pc.prods.try_into().ok().expect("two products");
@@ -1196,7 +1197,7 @@ impl Party {
         let split = |v: Vec<u64>, w: usize| -> Vec<Vec<u64>> { v.chunks(w).map(|c| c.to_vec()).collect() };
         // A PCG product is already sacrificed by `pcg_corr` (post-commitment coin, MAC-only test). Opening its
         // sacrifice mask a second time under this call's pair coin would give the evaluators `(t - t') X`, i.e. the mask
-        // `X` and with it the input (review finding, Devin P1 on 78e1e4e), so this call's own sacrifice is skipped.
+        // `X` and with it the input, so this call's own sacrifice is skipped.
         let sac = pcg.is_none();
         let (am, bm, a2, cm, c2, mam, mbm, mcm) = if let Some(pc) = pcg {
             let [p0, p1]: [pcgcorr::PairProd; 2] = pc.prods.try_into().ok().expect("two products");
@@ -1413,7 +1414,7 @@ impl Party {
         let split = |v: Vec<u64>, w: usize| -> Vec<Vec<u64>> { v.chunks(w).map(|c| c.to_vec()).collect() };
         // A PCG product is already sacrificed by `pcg_corr` (post-commitment coin, MAC-only test). Opening its
         // sacrifice mask a second time under this call's pair coin would give the evaluators `(t - t') X`, i.e. the mask
-        // `X` and with it the input (review finding, Devin P1 on 78e1e4e), so this call's own sacrifice is skipped.
+        // `X` and with it the input, so this call's own sacrifice is skipped.
         let sac = pcg.is_none();
         let (am, ap, bm, a2, a3, cm, cpm, c2, c3, mam, map_, mbm, mcm, mcp) = if let Some(pc) = pcg {
             let [pa, pp, p2, p3]: [pcgcorr::PairProd; 4] = pc.prods.try_into().ok().expect("four products");
