@@ -576,9 +576,11 @@ impl Broker {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if map.contains_key(&vault_id) {
-            return Err(crate::solana_vault::SolanaVaultError::VaultAlreadyRegistered(
-                hex::encode(vault_id),
-            ));
+            return Err(
+                crate::solana_vault::SolanaVaultError::VaultAlreadyRegistered(hex::encode(
+                    vault_id,
+                )),
+            );
         }
         map.insert(vault_id, Arc::new(signer));
         Ok(vault_id)
@@ -2699,7 +2701,9 @@ stream_paths = ["/events"]
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_dir, broker) = test_broker(&format!("http://{}", listener.local_addr().unwrap()));
         let caller = Caller { uid: None };
-        let expires = unix_time().unwrap() + 1;
+        let wall = keygate_core::clock_from(std::time::SystemTime::now()).unwrap();
+        let expires = wall.as_secs() + 2 + u64::from(wall.subsec_millis() >= 500);
+        let wait_past = Duration::from_secs(expires) - wall + Duration::from_millis(50);
         let token = broker
             .mint("seat", None, vec![Caveat::ExpiresAtUnixS(expires)], caller)
             .unwrap();
@@ -2726,7 +2730,7 @@ stream_paths = ["/events"]
             .unwrap();
         let armed = broker.arm(&p).unwrap();
         // Stand in for journal/audit contention after admission.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(wait_past).await;
         assert!(unix_time().unwrap() >= expires);
         let err = broker
             .disk(move |b| {
@@ -2745,7 +2749,9 @@ stream_paths = ["/events"]
         // Even if `begin` ran just before the deadline and the runtime only
         // polls `CutWatch` after it has passed, the first poll cuts without
         // waiting on a fresh countdown.
-        let expires_soon = unix_time().unwrap() + 2;
+        let wall2 = keygate_core::clock_from(std::time::SystemTime::now()).unwrap();
+        let expires_soon = wall2.as_secs() + 3 + u64::from(wall2.subsec_millis() >= 500);
+        let wait_past2 = Duration::from_secs(expires_soon) - wall2 + Duration::from_millis(50);
         let token2 = broker
             .mint(
                 "seat",
@@ -2781,7 +2787,7 @@ stream_paths = ["/events"]
                 b.begin(&p, ticket.id, b.arm(&p).unwrap()).unwrap()
             })
             .await;
-        tokio::time::sleep(Duration::from_millis(2100)).await;
+        tokio::time::sleep(wait_past2).await;
         assert_eq!(
             tokio::time::timeout(Duration::from_millis(5), flight.watch.cut())
                 .await

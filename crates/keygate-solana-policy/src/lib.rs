@@ -55,7 +55,12 @@ mod tests {
     /// - 0.2 BTC     = 200_000        ($10,000)
     ///
     /// Total NAV = $100,000 = 100_000_000_000 USD-micros.
-    fn fixture_engine() -> (PolicyEngine, Ed25519KeyPair, [u64; MAX_ASSETS], [u64; MAX_ASSETS]) {
+    fn fixture_engine() -> (
+        PolicyEngine,
+        Ed25519KeyPair,
+        [u64; MAX_ASSETS],
+        [u64; MAX_ASSETS],
+    ) {
         let owner = deterministic_keypair(0x11);
         let broker = deterministic_keypair(0x22);
         let owner_pk: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
@@ -74,22 +79,22 @@ mod tests {
             owner_pubkey: owner_pk,
             broker_pubkey: broker_pk,
             policy_version: 1,
-            max_action_notional_usd: 25_000_000_000,   // $25,000 per action
-            max_drawdown_bps: 500,                     // 5.00% max cumulative drawdown
-            epoch_spend_cap_usd: 80_000_000_000,       // $80,000 per epoch
-            sliding_window_slots: 10,                  // 10-slot velocity window
-            sliding_window_cap_usd: 30_000_000_000,    // $30,000 per 10 slots
+            max_action_notional_usd: 25_000_000_000, // $25,000 per action
+            max_drawdown_bps: 500,                   // 5.00% max cumulative drawdown
+            epoch_spend_cap_usd: 80_000_000_000,     // $80,000 per epoch
+            sliding_window_slots: 10,                // 10-slot velocity window
+            sliding_window_cap_usd: 30_000_000_000,  // $30,000 per 10 slots
             pinned_pools: vec![
                 PinnedPool {
                     pool_id: [0xA1; 32],
-                    in_asset: 0,  // USDC
-                    out_asset: 1, // SOL
+                    in_asset: 0,           // USDC
+                    out_asset: 1,          // SOL
                     max_slippage_bps: 100, // 1.00%
                 },
                 PinnedPool {
                     pool_id: [0xB2; 32],
-                    in_asset: 1,  // SOL
-                    out_asset: 0, // USDC
+                    in_asset: 1,           // SOL
+                    out_asset: 0,          // USDC
                     max_slippage_bps: 100, // 1.00%
                 },
             ],
@@ -165,9 +170,8 @@ mod tests {
         );
 
         // 5. Map node (JSON-like free-form object) is forbidden.
-        let map_node = dcbor::encode_to_vec(
-            &Cbor::sorted_map(vec![(Cbor::Uint(0), Cbor::Uint(1))]).unwrap(),
-        );
+        let map_node =
+            dcbor::encode_to_vec(&Cbor::sorted_map(vec![(Cbor::Uint(0), Cbor::Uint(1))]).unwrap());
         assert_eq!(
             AgentVaultAction::from_dcbor_bytes(&map_node),
             Err(SchemaError::UnexpectedNodeKind)

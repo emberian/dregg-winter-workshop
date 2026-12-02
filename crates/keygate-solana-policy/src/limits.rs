@@ -103,7 +103,10 @@ impl PositionLimits {
 
     /// Evaluate every linear position guardrail `sum_j coeffs[j] * x'[j] <= max_value`
     /// in exact checked `i128` arithmetic and return the non-negative headrooms.
-    pub fn check(&self, post_balances: [u64; MAX_ASSETS]) -> Result<PositionCheckResult, LimitError> {
+    pub fn check(
+        &self,
+        post_balances: [u64; MAX_ASSETS],
+    ) -> Result<PositionCheckResult, LimitError> {
         self.validate_shape()?;
         let n_assets = self.num_assets as usize;
         let mut headrooms = Vec::with_capacity(self.limits.len());
