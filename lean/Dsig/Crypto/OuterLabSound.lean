@@ -1,6 +1,7 @@
 import Dsig.Crypto.Phi71Field
 import Dsig.Crypto.TailExtraction
 import Dsig.Crypto.OuterWrap
+import Dsig.Tactics.FieldAlg
 
 /-!
 # `Dsig.Crypto.OuterLabSound` — End-to-End Algebraic, Trace-JL, Geometry, and Norm Soundness of `OuterLab`
@@ -673,8 +674,8 @@ theorem buildNextLane_dot_sub_rhs_eq_rlc
         ← rdot_powsFrom alpha (npow alpha (1 + rankA + rankO)) _,
         hResALen, hResBtLen, hResBhLen,
         rdot_vsub_right, rdot_vsub_right, rdot_vsub_right]
-      simp only [TCommitMsg.resolveRows, evalFoldedRhs, sub_eq_add_neg, neg_add]
-      ac_rfl
+      simp only [TCommitMsg.resolveRows, evalFoldedRhs]
+      field_alg
     | direct hs =>
       simp only [HCommitMsg.expectedGhLen, HCommitMsg.resolveVal] at hgh ⊢
       rw [hsplit _ _ _ hlz hlgt,
@@ -686,8 +687,8 @@ theorem buildNextLane_dot_sub_rhs_eq_rlc
         ← rdot_powsFrom alpha alpha _,
         ← rdot_powsFrom alpha (npow alpha (1 + rankA)) _,
         hResALen, hResBtLen, rdot_vsub_right, rdot_vsub_right]
-      simp only [TCommitMsg.resolveRows, rdot, add_zero, sub_eq_add_neg, neg_add]
-      ac_rfl
+      simp only [TCommitMsg.resolveRows, rdot]
+      field_alg
   | direct ts =>
     simp only [TCommitMsg.expectedGtLen] at hgt
     have hgt_nil : gt = [] := List.eq_nil_of_length_eq_zero hgt
@@ -709,8 +710,8 @@ theorem buildNextLane_dot_sub_rhs_eq_rlc
         ← rdot_powsFrom alpha alpha _,
         ← rdot_powsFrom alpha (npow alpha (1 + rankA)) _,
         hResALen, hResBhLen, rdot_vsub_right, rdot_vsub_right]
-      simp only [evalFoldedRhs, rdot, add_zero, sub_eq_add_neg, neg_add]
-      ac_rfl
+      simp only [evalFoldedRhs, rdot]
+      field_alg
     | direct hs =>
       simp only [HCommitMsg.expectedGhLen, HCommitMsg.resolveVal] at hgh ⊢
       have hgh_nil : gh = [] := List.eq_nil_of_length_eq_zero hgh
@@ -719,8 +720,8 @@ theorem buildNextLane_dot_sub_rhs_eq_rlc
         List.append_nil, List.append_nil, rlc_append]
       simp only [List.length_singleton]
       rw [hrlc1, hp1, ← rdot_powsFrom alpha alpha _, hResALen, rdot_vsub_right]
-      simp only [rdot, add_zero, sub_eq_add_neg, neg_add]
-      ac_rfl
+      simp only [rdot]
+      field_alg
 
 /-- **Completeness of `build_next_lane`**. -/
 theorem buildNextLane_complete
@@ -758,9 +759,8 @@ private theorem rdot_head_comb (l0 u0 : List R) :
   | c :: cs, l :: ls, u :: us, hl, hu => by
       simp only [matComb, List.zipWith_cons_cons, rdot]
       rw [rdot_vadd_right, rdot_vscale_right, rdot_vadd, vscale, rdot_scale,
-        ← rdot_head_comb l0 u0 cs ls us (Nat.succ.inj hl) (Nat.succ.inj hu),
-        left_distrib]
-      ac_rfl
+        ← rdot_head_comb l0 u0 cs ls us (Nat.succ.inj hl) (Nat.succ.inj hu)]
+      field_alg
 
 private theorem folded_dot_expand_gen :
     ∀ (cs : List R) (ls us : List (List R)),
@@ -781,16 +781,9 @@ private theorem folded_dot_expand_gen :
         folded_dot_expand_gen cs ls us hl' hu',
         rdot_append_exact _ _ _ _ hlenZip,
         rdot_scale c cs (List.zipWith (fun l' u' => add (rdot l u') (rdot l' u)) ls us),
-        ← rdot_head_comb l u cs ls us hl' hu',
-        left_distrib, ← mul_assoc]
-      show add (add (mul (mul c c) (rdot l u)) (mul c (rdot l (matComb cs us))))
-               (add (mul c (rdot (matComb cs ls) u))
-                 (add (rdot (cs.map fun c => mul c c) (List.zipWith rdot ls us))
-                   (rdot (hCrossCoeffs cs) (honestHCross ls us))))
-        = add (add (mul (mul c c) (rdot l u)) (rdot (cs.map fun c => mul c c) (List.zipWith rdot ls us)))
-              (add (add (mul c (rdot l (matComb cs us))) (mul c (rdot (matComb cs ls) u)))
-                   (rdot (hCrossCoeffs cs) (honestHCross ls us)))
-      ac_rfl
+        ← rdot_head_comb l u cs ls us hl' hu']
+      simp only [rdot]
+      field_alg
 
 private theorem rdot_sq_eq_sum_plus_diag :
     ∀ (cs : List R) (ds : List R),
@@ -800,16 +793,8 @@ private theorem rdot_sq_eq_sum_plus_diag :
   | [], [], _ => by simp [hDiagCoeffs, rdot, add_zero]
   | c :: cs, d :: ds, hlen => by
       simp only [List.map_cons, hDiagCoeffs, List.length_cons, List.replicate_succ, rdot]
-      rw [rdot_sq_eq_sum_plus_diag cs ds (Nat.succ.inj hlen), one_mul, sub_eq_add_neg,
-        right_distrib, neg_mul, one_mul]
-      have h1 : add d (add (mul (mul c c) d) (neg d)) = mul (mul c c) d := by
-        rw [add_comm d, add_assoc, add_left_neg, add_zero]
-      calc add (mul (mul c c) d)
-            (add (rdot (List.replicate ds.length one) ds) (rdot (hDiagCoeffs cs) ds))
-          = add (add d (add (mul (mul c c) d) (neg d)))
-                (add (rdot (List.replicate ds.length one) ds) (rdot (hDiagCoeffs cs) ds)) := by rw [h1]
-        _ = add (add d (rdot (List.replicate ds.length one) ds))
-                (add (add (mul (mul c c) d) (neg d)) (rdot (hDiagCoeffs cs) ds)) := by ac_rfl
+      rw [rdot_sq_eq_sum_plus_diag cs ds (Nat.succ.inj hlen)]
+      field_alg
 
 private theorem rdot_ones_zip_eq_vdotBlocks :
     ∀ (ls us : List (List R)), ls.length = us.length →
@@ -841,8 +826,8 @@ theorem folded_linear_poly_identity
   rw [hsub]
   unfold hCoeffs
   rw [rdot_append_exact _ _ _ _ hlenDiag]
-  simp only [vdotBlocks, sub_eq_add_neg, neg_add]
-  ac_rfl
+  simp only [vdotBlocks]
+  field_alg
 
 /-- Affine polynomial in `k` variables. -/
 inductive AffPoly (R : Type) : Nat → Type where
@@ -918,14 +903,8 @@ theorem foldResidualQuadPoly_eval : ∀ (k : Nat) (deltaLin : R) (dDiag d0 dCros
         foldResidualQuadPoly_eval k (sub deltaLin d) ds bs0 (dCross.drop k) xs hd' hb0' hxs hdrop]
       simp only [hDiagCoeffs, hCrossCoeffs, List.map_cons, rdot]
       rw [rdot_append_left, List.length_map, hxs, rdot_scale,
-        rdot_comm (dCross.take k) xs,
-        right_distrib, sub_eq_add_neg (mul x x), right_distrib, neg_mul, one_mul,
-        sub_eq_add_neg deltaLin d]
-      have hmul1 : mul (mul d x) x = mul (mul x x) d := by ac_rfl
-      have hmul2 : mul (rdot xs (dCross.take k)) x = mul x (rdot xs (dCross.take k)) := mul_comm _ _
-      have hmul3 : mul b0 x = mul x b0 := mul_comm _ _
-      rw [hmul1, hmul2, hmul3]
-      ac_rfl
+        rdot_comm (dCross.take k) xs]
+      field_alg
 
 theorem foldResidualQuadPoly_nonzero_of_deltaLin :
     ∀ (k : Nat) (deltaLin : R) (dDiag d0 dCross : List R),
@@ -1565,21 +1544,11 @@ theorem phi71_trace_zero_projection_identity (m : Nat) (v : Nat → Int) :
       = (m : Int) * ((m : Int) * sq m v - sumR m v * sumR m v) := by
   have h1 : ∀ i, ((m : Int) * v i - sumR m v) * ((m : Int) * v i - sumR m v)
       = ((m : Int) * (m : Int)) * (v i * v i) + (-(2 * ((m : Int) * sumR m v))) * v i
-          + sumR m v * sumR m v := by
-    intro i
-    simp only [Int.sub_mul, Int.mul_sub, Int.neg_mul]
-    have e1 : (m : Int) * v i * ((m : Int) * v i) = (m : Int) * (m : Int) * (v i * v i) := by ac_rfl
-    have e2 : (m : Int) * v i * sumR m v = (m : Int) * sumR m v * v i := by ac_rfl
-    have e3 : sumR m v * ((m : Int) * v i) = (m : Int) * sumR m v * v i := by ac_rfl
-    have e4 : 2 * ((m : Int) * sumR m v) * v i = 2 * ((m : Int) * sumR m v * v i) := by ac_rfl
-    rw [e1, e2, e3, e4]; omega
+          + sumR m v * sumR m v := fun _ => by field_alg
   unfold sq
   rw [sumR_congr m _ _ (fun i _ => h1 i), sumR_add, sumR_add, sumR_mul_left, sumR_mul_left,
     sumR_const_int]
-  have e5 : (-(2 * ((m : Int) * sumR m v))) * sumR m v = -(2 * ((m : Int) * (sumR m v * sumR m v))) := by
-    rw [Int.neg_mul]; congr 1; ac_rfl
-  rw [e5, Int.mul_sub, Int.mul_assoc]
-  omega
+  field_alg
 
 /-- **$\Phi_{71}$ trace-zero hyperplane norm contraction**:
 `||pi_{H_0}(v)||_2^2 ≤ ||v||_2^2` (exact integer form `sq 71 (71 v - sum v) ≤ 71^2 * sq 71 v`). -/
@@ -1964,16 +1933,13 @@ theorem multi_ring_outer_lab_sis_bound
                 Int.mul_le_mul_of_nonneg_left hY (by omega)
               have eL : A * B * (sq m (vsum k w) + sq m (w k) + 2 * ip m (vsum k w) (w k))
                   = A * B * sq m (vsum k w) + A * B * sq m (w k) + A * B * (2 * ip m (vsum k w) (w k)) := by
-                simp only [Int.mul_add]
+                field_alg
               have eM : (A * B + B * B) * sq m (vsum k w) + (A * B + A * A) * sq m (w k)
                   = A * B * sq m (vsum k w) + A * B * sq m (w k) + (B * B * sq m (vsum k w) + A * A * sq m (w k)) := by
-                simp only [Int.add_mul]; omega
+                field_alg
               have eR : (A * B + B * B) * (A * sumR k V) + (A * B + A * A) * (B * V k)
                   = A * B * ((A + B) * (sumR k V + V k)) := by
-                simp only [Int.add_mul, Int.mul_add]
-                have t2 : B * B * (A * sumR k V) = A * B * (B * sumR k V) := by ac_rfl
-                have t4 : A * A * (B * V k) = A * B * (A * V k) := by ac_rfl
-                rw [t2, t4]; omega
+                field_alg
               omega
             rw [sumR_succ, sumR_succ]
             exact Int.le_of_mul_le_mul_left hmul hABpos

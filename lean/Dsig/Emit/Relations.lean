@@ -1,6 +1,7 @@
 import Dsig.Emit.Generators
 import Dsig.Automata.DcborTreeAut
 import Dsig.Policy.PolicyCompilerPass
+import Dsig.Tactics.FieldAlg
 
 /-! # `Dsig.Emit.Relations` — Master `.dsig.cbor` Registry & Kernel-Checked Generator Soundness Theorems
 
@@ -458,11 +459,7 @@ private theorem dfa_bus_counts (T : Nat) (f : Nat → List Fp61) (tup : List Fp6
 private theorem dfa_gate_zero_of_one (x y : Fp61) (hy : y = Fp61.ofNat 1) :
     CommRingOps.mul x (CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) y) CommRingOps.one) =
       Fp61.ofNat 0 := by
-  subst hy
-  have hZ : CommRingOps.mul (CommRingOps.sub (Fp61.ofNat 1) (Fp61.ofNat 1)) CommRingOps.one =
-      (CommRingOps.zero : Fp61) := by decide
-  rw [hZ]
-  exact LawfulCommRing.mul_zero x
+  subst hy; field_alg
 
 /-- Transition row taken by the honest run at trace step `i`. -/
 private def dfaStepNatRow (A : FinDfa) (syms : List Nat) (i : Nat) : List Nat :=
@@ -1332,7 +1329,7 @@ private theorem kripkeMu_descent_core (pub : TableAssignment) (x tau : Nat → F
     have hZeroS : Fp61.ofNat S = Fp61.ofNat 0 := by
       have h1 : CommRingOps.add (tau (kripkeMu_iter nxt u₀ b)) (Fp61.ofNat S) =
           CommRingOps.add (tau (kripkeMu_iter nxt u₀ b)) CommRingOps.zero := by
-        rw [LawfulCommRing.add_zero]; exact hTele.symm
+        rw [← hTele]; field_alg
       exact LawfulCommRing.add_left_cancel h1
     have hSLtP : S < p61 :=
       Nat.lt_of_le_of_lt (Nat.le_trans hSHi (Nat.mul_le_mul_right G (by omega))) hProdLt
@@ -1436,8 +1433,7 @@ theorem compileMuRankDescentDescriptor_sound (logWorlds logRels logRange : Nat)
     rw [hvEq]
     have hTauEq : wit "world" "tau" w =
         CommRingOps.add (wit "world" "tau" v') (Fp61.ofNat (gap + 1)) := by
-      rw [hTupM.2.2, Fp61.ofNat_add_ring, ← hGapEq, LawfulCommRing.sub_add_cancel,
-        LawfulCommRing.add_sub_cancel_left]
+      rw [hTupM.2.2, Fp61.ofNat_add_ring, ← hGapEq]; field_alg
     exact ⟨hv'W, hTupM.2.1,
       ⟨j, hjR, hRelLive j hjR hMNz, hTupE.1, hTupE.2.trans hTupM.1.symm⟩,
       ⟨gap + 1, Nat.le_add_left 1 gap, Nat.succ_le_of_lt hGapG, hTauEq⟩⟩

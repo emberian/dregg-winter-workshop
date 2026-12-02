@@ -15,6 +15,7 @@ use dsig_whir::schedule::{PairSchedule, DEFAULT_FOLD, DEFAULT_TARGET_BITS};
 use dsig_whir::{Config, Regime, Schedule};
 
 const LEAN: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/WhirShipped.lean");
+const LEAN_JOINT_P256: &str = include_str!("../../../lean/Dsig/Crypto/JointP256Opening.lean");
 
 fn regime_name(r: Regime) -> &'static str {
     match r {
@@ -61,6 +62,43 @@ fn grind_suffix(bits: usize) -> String {
 
 fn round(r: &dsig_whir::schedule::RoundSpec) -> String {
     format!("{}:{}:{}:{}:{}:{}", r.fold_vars, r.log_domain, r.dim, r.queries, r.ood_next, eta_index(r.eta, r.rate))
+}
+
+fn round0_str(r: &dsig_whir::schedule::RoundSpec) -> String {
+    format!("{}:{}:{}:{}:{}", r.fold_vars, r.log_domain, r.dim, r.queries, eta_index(r.eta, r.rate))
+}
+
+/// The descriptor line of a staggered 3-commitment opening (`PairParams::staggered`, commit `3752663`).
+fn staggered_line(name: &str, p: &PairSchedule) -> String {
+    let a = &p.single;
+    let b = &p.b_single;
+    let a0 = &a.rounds[0];
+    let b0 = &b.rounds[0];
+    let rm = p.rem.as_ref().expect("three-commitment staggered schedule");
+    let r0 = &rm.single.rounds[0];
+    let g: Vec<String> = p.g_rounds.iter().map(round).collect();
+    format!(
+        "whir-staggered name={} regime={} na={} nb={} nrem={} zk={} ooda={} oodb={} oodr={} g_ood={} mr={} final={}/{} k={} rbr_sixteenths={} a0={} b0={} rem0={} rounds={}",
+        name,
+        regime_name(p.config.regime),
+        a.config.num_vars,
+        b.config.num_vars,
+        rm.single.config.num_vars,
+        p.config.zk as usize,
+        a.ood0,
+        b.ood0,
+        rm.single.ood0,
+        p.g_ood,
+        rm.merge_g_round,
+        p.final_vars,
+        p.final_dim,
+        p.challenge_rounds,
+        (16.0 * p.rbr_bits).floor() as usize,
+        round0_str(a0),
+        round0_str(b0),
+        round0_str(r0),
+        g.join(",")
+    ) + &grind_suffix(a0.grind_bits)
 }
 
 /// The descriptor line of a pair opening: round 0 of the shared single schedule (without its
@@ -191,6 +229,30 @@ fn lean_pair_lines_match_the_calculator() {
     assert_eq!(pinned, table, "the pinned pairs are exactly the pair table");
 }
 
+/// Both deployed `3752663` staggered 3-commitment linked P-256 schedules (`PairParams::staggered`)
+/// match the exact parameters proved `≥ 128b` QROM-sound in `Dsig/Crypto/JointP256Opening.lean`.
+#[test]
+fn lean_staggered_p256_lines_match_the_calculator() {
+    let lines: Vec<&str> = LEAN_JOINT_P256
+        .lines()
+        .map(|l| l.trim().trim_start_matches("info: "))
+        .filter(|l| l.starts_with("whir-staggered "))
+        .collect();
+    assert_eq!(lines.len(), 2, "expected both linked P-256 staggered schedules pinned in Lean");
+    for l in &lines {
+        let name = field(l, "name");
+        let na: usize = field(l, "na").parse().unwrap();
+        let nb: usize = field(l, "nb").parse().unwrap();
+        let nrem: usize = field(l, "nrem").parse().unwrap();
+        let p = PairParams::staggered(na, nb, Some(nrem))
+            .unwrap_or_else(|e| panic!("no staggered schedule for {l}: {e:?}"));
+        assert_matches(l, &staggered_line(name, &p.schedule));
+    }
+    let mut names: Vec<&str> = lines.iter().map(|l| field(l, "name")).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["p256_linked_joint", "p256_linked_legacy"]);
+}
+
 /// The `Schedule::optimized` search takes minutes without optimisation.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow unoptimised; run with --release")]
@@ -213,6 +275,13 @@ fn print_candidate_lines() {
     }
     for p in PAIR_PLANS.iter().filter(|p| ns.contains(&p.num_vars)) {
         println!("{}", pair_line(&PairParams::shipped(p.num_vars).expect("pair row builds").schedule));
+    }
+    for (name, na, nb, nrem) in [
+        ("p256_linked_joint", 21, 19, Some(14)),
+        ("p256_linked_legacy", 20, 20, Some(18)),
+    ] {
+        let p = PairParams::staggered(na, nb, nrem).expect("staggered linked P-256 schedule builds");
+        println!("{}", staggered_line(name, &p.schedule));
     }
     for &n in &ns {
         if let Some(s) = compute("regime", Regime::JohnsonLinear, n, true) {

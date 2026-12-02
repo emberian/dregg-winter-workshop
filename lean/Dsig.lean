@@ -229,3 +229,6 @@ import Dsig.Crypto.OuterLabSound
 import Dsig.DarkCoord.CceSound
 import Dsig.DarkCoord.CollabProverPrivacy
 import Dsig.DarkCoord.DarkFbaSound
+import Dsig.Tactics
+import Dsig.Crypto.JointP256Opening
+import Dsig.Emit.P256.EcdsaLinkedSound
