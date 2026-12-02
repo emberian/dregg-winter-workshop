@@ -905,7 +905,158 @@ theorem unprotected_verify_sumcheck_hijacks_victim_rent :
   unfold stepBatchAccount
   simp
 
+/-! ## 5F. Unified `SETTLE_FROM_BATCH_SUMCHECK` Cross-Program Binding (`dreggference-program`) -/
+
+/-- Minimal on-chain view of a `ZCLB` static-weight opening account (`zero_copy_olab.rs`). -/
+structure ZclbOpeningView where
+  owner : Digest32
+  magicIsZclb : Bool
+  mode : UInt8
+  phase : UInt8
+  verified : UInt8
+  transcriptVersion : UInt8
+  vW : UInt8
+  stmtDigest : Digest32
+  wEval : List UInt8
+  rPt : List UInt8
+  deriving DecidableEq
+
+/-- Minimal on-chain view of a `BPS2` session account consumed by `dreggference-program`. -/
+structure Bps2SessionView where
+  owner : Digest32
+  magicIsBps2 : Bool
+  verified : UInt8
+  ioVerified : UInt8
+  rangeVersion : UInt8
+  qMod : UInt64
+  vP : UInt8
+  vM : UInt8
+  vK : UInt8
+  vN : UInt8
+  weightRoot : Digest32
+  batchBRoot : Digest32
+  batchYRoot : Digest32
+  wEval : List UInt8
+  rPt : List UInt8
+  deriving DecidableEq
+
+/-- Exact cross-program guard in `dreggference-program::handle_settle_from_batch_sumcheck`. -/
+def settleFromBatchSumcheckGuard
+    (pinnedVerifier : Digest32)
+    (modelRoot promptRoot responseRoot : Digest32)
+    (dimM dimK dimN : Nat)
+    (bpsc : Bps2SessionView)
+    (zclb : ZclbOpeningView) : Bool :=
+  let vW := bpsc.vP.toNat + bpsc.vK.toNat + bpsc.vN.toNat
+  bpsc.owner == pinnedVerifier &&
+  zclb.owner == pinnedVerifier &&
+  bpsc.magicIsBps2 &&
+  bpsc.verified == 1 &&
+  bpsc.ioVerified == 1 &&
+  bpsc.rangeVersion == 1 &&
+  bpsc.qMod.toNat == Q5 &&
+  0 < vW && vW ≤ maxSumcheckVars &&
+  2 ^ bpsc.vM.toNat == dimM &&
+  2 ^ bpsc.vK.toNat == dimK &&
+  2 ^ bpsc.vN.toNat == dimN &&
+  bpsc.weightRoot == modelRoot &&
+  bpsc.batchBRoot == promptRoot &&
+  bpsc.batchYRoot == responseRoot &&
+  zclb.magicIsZclb &&
+  zclb.mode == 1 &&
+  zclb.phase == 10 &&
+  zclb.verified == 1 &&
+  zclb.transcriptVersion == 2 &&
+  zclb.vW.toNat == vW &&
+  zclb.stmtDigest == bpsc.weightRoot &&
+  zclb.wEval == bpsc.wEval &&
+  zclb.rPt == bpsc.rPt
+
+/-- **Apex Theorem 5F-1 — Cross-Program `SETTLE_FROM_BATCH_SUMCHECK` Binding Soundness
+    (`settleFromBatchSumcheck_binds_model_prompt_response`)**:
+    Whenever `settleFromBatchSumcheckGuard` accepts:
+    1. Both `BPS2` and `ZCLB` are owned by `pinnedVerifier` (`cfg.batch_sumcheck_program_id`);
+    2. `BPS2` has range-checked `Q5` IO verification (`verified = 1`, `ioVerified = 1`, `rangeVersion = 1`);
+    3. `ZCLB` has completed static-weight opening verification (`mode = 1`, `phase = 10`, `verified = 1`,
+       `transcriptVersion = 2`);
+    4. `(modelRoot, promptRoot, responseRoot)` and `(wEval, rPt)` are pinned identically across
+       `ModelRecord`, `PromptJob`, `BPS2`, and `ZCLB`! -/
+theorem settleFromBatchSumcheck_binds_model_prompt_response
+    (pinnedVerifier modelRoot promptRoot responseRoot : Digest32)
+    (dimM dimK dimN : Nat)
+    (bpsc : Bps2SessionView)
+    (zclb : ZclbOpeningView)
+    (hOk : settleFromBatchSumcheckGuard pinnedVerifier modelRoot promptRoot responseRoot
+             dimM dimK dimN bpsc zclb = true) :
+    bpsc.owner = pinnedVerifier ∧
+    zclb.owner = pinnedVerifier ∧
+    bpsc.verified = 1 ∧
+    bpsc.ioVerified = 1 ∧
+    bpsc.rangeVersion = 1 ∧
+    bpsc.qMod.toNat = Q5 ∧
+    2 ^ bpsc.vM.toNat = dimM ∧
+    2 ^ bpsc.vK.toNat = dimK ∧
+    2 ^ bpsc.vN.toNat = dimN ∧
+    bpsc.weightRoot = modelRoot ∧
+    zclb.stmtDigest = modelRoot ∧
+    bpsc.batchBRoot = promptRoot ∧
+    bpsc.batchYRoot = responseRoot ∧
+    zclb.mode = 1 ∧
+    zclb.phase = 10 ∧
+    zclb.verified = 1 ∧
+    zclb.transcriptVersion = 2 ∧
+    zclb.wEval = bpsc.wEval ∧
+    zclb.rPt = bpsc.rPt := by
+  unfold settleFromBatchSumcheckGuard at hOk
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hOk
+  rcases hOk with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hBo, hZo⟩, _⟩, hBv⟩, hBio⟩, hBrv⟩, hQ⟩, _⟩, _⟩, hDm⟩, hDk⟩, hDn⟩, hWr⟩, hBr⟩, hYr⟩, _⟩, hZm⟩, hZp⟩, hZv⟩, hZtv⟩, _⟩, hZs⟩, hWe⟩, hRp⟩
+  exact ⟨hBo, hZo, hBv, hBio, hBrv, hQ, hDm, hDk, hDn, hWr, hZs.trans hWr, hBr, hYr,
+         hZm, hZp, hZv, hZtv, hWe, hRp⟩
+
+/-- **Apex Theorem 5F-2 — Spoofed Verifier or Mismatched Root Rejected
+    (`settleFromBatchSumcheck_rejects_mismatch`)**. -/
+theorem settleFromBatchSumcheck_rejects_mismatch
+    (pinnedVerifier modelRoot promptRoot responseRoot : Digest32)
+    (dimM dimK dimN : Nat)
+    (bpsc : Bps2SessionView)
+    (zclb : ZclbOpeningView)
+    (hBad : bpsc.owner ≠ pinnedVerifier ∨ zclb.owner ≠ pinnedVerifier ∨
+            bpsc.weightRoot ≠ modelRoot ∨ bpsc.batchBRoot ≠ promptRoot ∨
+            bpsc.batchYRoot ≠ responseRoot ∨ zclb.stmtDigest ≠ bpsc.weightRoot ∨
+            zclb.verified ≠ 1 ∨ bpsc.ioVerified ≠ 1 ∨ bpsc.rangeVersion ≠ 1) :
+    settleFromBatchSumcheckGuard pinnedVerifier modelRoot promptRoot responseRoot
+      dimM dimK dimN bpsc zclb = false := by
+  cases h : settleFromBatchSumcheckGuard pinnedVerifier modelRoot promptRoot responseRoot
+      dimM dimK dimN bpsc zclb with
+  | false => rfl
+  | true =>
+    have hProps := settleFromBatchSumcheck_binds_model_prompt_response
+      pinnedVerifier modelRoot promptRoot responseRoot dimM dimK dimN bpsc zclb h
+    rcases hProps with ⟨hBo, hZo, _, hBio, hBrv, _, _, _, _, hWr, hZs, hBr, hYr, _, _, hZv, _, _, _⟩
+    rcases hBad with h1 | h2 | h3 | h4 | h5 | h6 | h7 | h8 | h9
+    · exact absurd hBo h1
+    · exact absurd hZo h2
+    · exact absurd hWr h3
+    · exact absurd hBr h4
+    · exact absurd hYr h5
+    · exact absurd (hZs.trans hWr.symm) h6
+    · exact absurd hZv h7
+    · exact absurd hBio h8
+    · exact absurd hBrv h9
+
 /-! ## 6. Compile-Time Pinned Axiom Audit (`#guard_msgs`, Zero `Lean.ofReduceBool`!) -/
+
+/-- info: 'Dreggference.BatchSumcheckSound.settleFromBatchSumcheck_binds_model_prompt_response' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms settleFromBatchSumcheck_binds_model_prompt_response
+
+/-- info: 'Dreggference.BatchSumcheckSound.settleFromBatchSumcheck_rejects_mismatch' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms settleFromBatchSumcheck_rejects_mismatch
 
 /-- info: 'Dreggference.BatchSumcheckSound.batch_sumcheck_constants_exact' does not depend on any axioms -/
 #guard_msgs in

@@ -7,9 +7,16 @@ use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 use solana_sha256_hasher::hashv;
 const OBSERVATION_SLOTS: u64 = 1500;
 
-pinocchio::program_entrypoint!(process, 3);
+pinocchio::program_entrypoint!(process, 6);
 pinocchio::nostd_panic_handler!();
 pinocchio::no_allocator!();
+
+const REGISTRY_DISC: &[u8] = b"DRGREG02";
+const OPERATOR_DISC: &[u8] = b"DRGOPBD3";
+const MAX_ACTIVE_OPERATORS: usize = 64;
+const REGISTRY_MIN_LEN: usize = 8 + 4 + 1 + 48 * MAX_ACTIVE_OPERATORS;
+const OPERATOR_BOND_LEN: usize = 180;
+const UNAUTHORIZED_OPERATOR: ProgramError = ProgramError::Custom(7);
 
 pub const STATE_SIZE: usize = 77;
 pub const MAX_ORDERS: usize = 2000;
@@ -112,6 +119,110 @@ fn settle(
         fills,
     ]);
     state[45..77].copy_from_slice(root.as_ref());
+    Ok(())
+}
+
+fn settle_single_packet(
+    state: &mut [u8],
+    address: &Address,
+    args: &[u8],
+) -> ProgramResult {
+    if &state[..4] != MAGIC || state[38] != 0 {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    let n = u16::from_le_bytes([state[4], state[5]]) as usize;
+    let book = &args[10..];
+    if n > 256 || book.len() != 32 + 3 * n {
+        return Err(BAD);
+    }
+    let mut fills = [0u8; 512];
+    let fills = &mut fills[..2 * n];
+    let dual = args[1];
+    // At the dual, marginal lots on each side go to the earliest slots.
+    // Thus two totals encode every partial or zero fill in a 256-order book.
+    let mut remaining = [
+        u32::from_le_bytes(args[2..6].try_into().unwrap()),
+        u32::from_le_bytes(args[6..10].try_into().unwrap()),
+    ];
+    for (row, out) in book[32..].chunks_exact(3).zip(fills.chunks_exact_mut(2)) {
+        let qty = u16::from_le_bytes([row[0], row[1]]);
+        let tick = row[2] & 63;
+        let buy = row[2] & 64 != 0;
+        let fill = if tick == dual {
+            let left = &mut remaining[buy as usize];
+            let take = (*left).min(u32::from(qty));
+            *left -= take;
+            take as u16
+        } else if (tick > dual) == buy {
+            qty
+        } else {
+            0
+        };
+        out.copy_from_slice(&fill.to_le_bytes());
+    }
+    if remaining != [0, 0] {
+        return Err(BALANCE);
+    }
+    settle(state, address, book, args[0], dual, fills)
+}
+
+/// Verify that `operator` is an active `$DREGG`-bonded custodian registered in
+/// `dreggference-program`'s `OperatorRegistry` (`DRGREG02`) and `OperatorBond` (`DRGOPBD3`) PDAs.
+fn verify_active_bonded_operator(
+    operator: &AccountView,
+    operator_bond: &AccountView,
+    registry: &AccountView,
+    bond_program: &AccountView,
+) -> ProgramResult {
+    if !operator.is_signer()
+        || !bond_program.executable()
+        || !operator_bond.owned_by(bond_program.address())
+        || !registry.owned_by(bond_program.address())
+    {
+        return Err(UNAUTHORIZED_OPERATOR);
+    }
+    let op_bytes = operator.address().as_ref();
+    let bond = operator_bond.try_borrow()?;
+    if bond.len() < OPERATOR_BOND_LEN
+        || &bond[..8] != OPERATOR_DISC
+        || &bond[8..40] != op_bytes
+        || bond[137] != 1
+    {
+        return Err(UNAUTHORIZED_OPERATOR);
+    }
+    let expected_bond = hashv(&[
+        b"operator",
+        op_bytes,
+        &[bond[138]],
+        bond_program.address().as_ref(),
+        b"ProgramDerivedAddress",
+    ]);
+    if operator_bond.address().as_ref() != expected_bond.as_ref() {
+        return Err(UNAUTHORIZED_OPERATOR);
+    }
+    let reg = registry.try_borrow()?;
+    if reg.len() < REGISTRY_MIN_LEN || &reg[..8] != REGISTRY_DISC {
+        return Err(UNAUTHORIZED_OPERATOR);
+    }
+    let expected_reg = hashv(&[
+        b"registry",
+        &[reg[12]],
+        bond_program.address().as_ref(),
+        b"ProgramDerivedAddress",
+    ]);
+    if registry.address().as_ref() != expected_reg.as_ref() {
+        return Err(UNAUTHORIZED_OPERATOR);
+    }
+    let count = u32::from_le_bytes(reg[8..12].try_into().unwrap()) as usize;
+    if count > MAX_ACTIVE_OPERATORS {
+        return Err(UNAUTHORIZED_OPERATOR);
+    }
+    let in_registry = reg[13..13 + 32 * count]
+        .chunks_exact(32)
+        .any(|pk| pk == op_bytes);
+    if !in_registry {
+        return Err(UNAUTHORIZED_OPERATOR);
+    }
     Ok(())
 }
 
@@ -242,44 +353,12 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
             };
             settle(&mut state, &address, book, args[4], args[5], fills)
         }
-        (2, []) if args.len() >= 42 => {
-            if &state[..4] != MAGIC || state[38] != 0 {
-                return Err(ProgramError::InvalidAccountData);
-            }
-            let n = u16::from_le_bytes([state[4], state[5]]) as usize;
-            let book = &args[10..];
-            if n > 256 || book.len() != 32 + 3 * n {
-                return Err(BAD);
-            }
-            let mut fills = [0u8; 512];
-            let fills = &mut fills[..2 * n];
-            let dual = args[1];
-            // At the dual, marginal lots on each side go to the earliest slots.
-            // Thus two totals encode every partial or zero fill in a 256-order book.
-            let mut remaining = [
-                u32::from_le_bytes(args[2..6].try_into().unwrap()),
-                u32::from_le_bytes(args[6..10].try_into().unwrap()),
-            ];
-            for (row, out) in book[32..].chunks_exact(3).zip(fills.chunks_exact_mut(2)) {
-                let qty = u16::from_le_bytes([row[0], row[1]]);
-                let tick = row[2] & 63;
-                let buy = row[2] & 64 != 0;
-                let fill = if tick == dual {
-                    let left = &mut remaining[buy as usize];
-                    let take = (*left).min(u32::from(qty));
-                    *left -= take;
-                    take as u16
-                } else if (tick > dual) == buy {
-                    qty
-                } else {
-                    0
-                };
-                out.copy_from_slice(&fill.to_le_bytes());
-            }
-            if remaining != [0, 0] {
-                return Err(BALANCE);
-            }
-            settle(&mut state, &address, book, args[0], dual, fills)
+        (2, []) if args.len() >= 42 => settle_single_packet(&mut state, &address, args),
+        // Opcode 5: Single-packet Farkas settlement gated on an active `$DREGG`-bonded
+        // operator verified directly against `dreggference-program`'s OperatorRegistry & Bond PDAs.
+        (5, [operator, operator_bond, registry, bond_program]) if args.len() >= 42 => {
+            verify_active_bonded_operator(operator, operator_bond, registry, bond_program)?;
+            settle_single_packet(&mut state, &address, args)
         }
         _ => Err(BAD),
     }

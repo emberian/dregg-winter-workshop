@@ -4,10 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use dreggference_sdk::{
-    build_proof_upload_ixs, compute_budget_ixs, ix_close_proof_buffer, ix_verify_ring71_step,
-};
-use dreggference_wire::protocol::{disc, JobMode, JobStatus, PromptJob, ProofKind};
+use dreggference_batch_sumcheck::{client as batch, zero_copy_olab as zc};
+use dreggference_sdk::ix_verify_zclb_diagnostic;
+use dreggference_wire::protocol::{disc, JobMode, JobStatus, PromptJob};
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
@@ -247,73 +246,118 @@ impl<I: InferenceBackend, B: PeerShareBus> WorkerNode<I, B> {
         Ok(report)
     }
 
-    /// Stream a full `Ring71 + OuterLab` proof payload into `ProofBuffer` in `<= 960 B` chunks,
-    /// step `VerifyRing71Step` inside Solana SBF until `verified == 1`, and close both
-    /// `ProofBuffer` and `VerifyState` to reclaim 100% of temporary rent lamports.
+    /// Stream a full `Ring71 + OuterLab` proof (`r1` or full `r2` `n0 = 900`) into the unified
+    /// zero-copy `dreggference-batch-sumcheck` (`ZCLB`, `0 B` heap) verifier, step to `Verified`,
+    /// bind it to `job_id` via `VERIFY_ZCLB_DIAGNOSTIC` on `dreggference-program`, and reclaim
+    /// 100% of temporary rent lamports.
     pub fn stream_and_verify_ring71<C: ChainClient>(
         &self,
         chain: &mut C,
         job_id: u64,
         proof_bytes: &[u8],
     ) -> Result<VfheVerificationReport, NodeError> {
-        let upload_ixs = build_proof_upload_ixs(
-            &self.program_id,
-            &self.pubkey(),
-            job_id,
-            ProofKind::Ring71OuterLab,
-            proof_bytes,
-        );
+        let cfg = chain.fetch_config(&self.program_id)?;
+        let verifier = Address::new_from_array(cfg.batch_sumcheck_program_id);
+        let payer = self.pubkey();
+
+        let proof_acc = Keypair::new();
+        let state_acc = Keypair::new();
+        let proof_space = batch::buffer_account_size(proof_bytes.len());
+        let state_space = zc::required_state_size_for_proof(proof_bytes)
+            .map_err(|e| NodeError::Dispute(format!("invalid Ring71 proof header: {e:?}")))?;
+        let proof_rent = chain.minimum_balance_for_rent_exemption(proof_space)?;
+        let state_rent = chain.minimum_balance_for_rent_exemption(state_space)?;
+
+        let mut upload_txs = 0usize;
         let mut upload_total_cu = 0u64;
-        for ix in &upload_ixs {
-            let tx = chain.send_and_confirm(&[ix.clone()], &self.keypair, &[&self.keypair])?;
+        for (acc, rent, space) in [
+            (&proof_acc, proof_rent, proof_space),
+            (&state_acc, state_rent, state_space),
+        ] {
+            let ix = batch::ix_create_session_account(
+                &payer,
+                &acc.pubkey(),
+                rent,
+                space as u64,
+                &verifier,
+            );
+            let tx = chain.send_and_confirm(&[ix], &self.keypair, &[&self.keypair, acc])?;
+            upload_txs += 1;
             upload_total_cu += tx.compute_units;
         }
 
-        let mut verify_steps = 0usize;
-        let mut verify_max_step_cu = 0u64;
-        let mut verify_total_cu = 0u64;
+        let up_ixs = batch::build_upload_ixs(&verifier, &proof_acc.pubkey(), &payer, proof_bytes);
+        for (i, ix) in up_ixs.into_iter().enumerate() {
+            let tx = if i == 0 {
+                chain.send_and_confirm(&[ix], &self.keypair, &[&self.keypair, &proof_acc])?
+            } else {
+                chain.send_and_confirm(&[ix], &self.keypair, &[&self.keypair])?
+            };
+            upload_txs += 1;
+            upload_total_cu += tx.compute_units;
+        }
+
+        let budget = batch::ix_set_compute_unit_limit(1_000_000);
+        let init_ix =
+            batch::ix_init_olab_standalone(&verifier, &state_acc.pubkey(), &proof_acc.pubkey(), &payer);
+        let init_tx = chain.send_and_confirm(
+            &[budget.clone(), init_ix],
+            &self.keypair,
+            &[&self.keypair, &state_acc],
+        )?;
+
+        let mut verify_steps = 1usize;
+        let mut verify_max_step_cu = init_tx.compute_units;
+        let mut verify_total_cu = init_tx.compute_units;
         let mut done = false;
 
-        for _ in 0..256 {
-            let mut ixs = compute_budget_ixs(1_400_000, 262_144).to_vec();
-            ixs.push(ix_verify_ring71_step(
-                &self.program_id,
-                &self.pubkey(),
-                job_id,
-                self.vfhe_work_budget,
-            ));
-            let tx = chain.send_and_confirm(&ixs, &self.keypair, &[&self.keypair])?;
+        for _ in 0..2500 {
+            let Some(data) = chain.get_account_data(&state_acc.pubkey())? else {
+                break;
+            };
+            if data.get(zc::OFF_VERIFIED) == Some(&1) {
+                done = true;
+                break;
+            }
+            let phase = data.get(zc::OFF_PHASE).copied().unwrap_or(0);
+            let work = match phase {
+                zc::PHASE_INIT_LANE | zc::PHASE_FINAL_UNPACK => self.vfhe_work_budget.max(2),
+                zc::PHASE_JL_COMBINE => 3,
+                _ => 1,
+            };
+            let step_ix = batch::ix_step_olab(&verifier, &state_acc.pubkey(), &proof_acc.pubkey(), work);
+            let tx = chain.send_and_confirm(&[budget.clone(), step_ix], &self.keypair, &[&self.keypair])?;
             verify_steps += 1;
             verify_max_step_cu = verify_max_step_cu.max(tx.compute_units);
             verify_total_cu += tx.compute_units;
-
-            if let Some(hdr) =
-                chain.fetch_verify_state_header(&self.program_id, job_id, &self.pubkey())?
-            {
-                if hdr.verified == 1 {
-                    done = true;
-                    break;
-                }
-            }
         }
         if !done {
             return Err(NodeError::VfheNotConverged(job_id));
         }
 
-        let bal_before = chain.get_lamports(&self.pubkey())?;
-        let close_ix = ix_close_proof_buffer(&self.program_id, &self.pubkey(), job_id, true);
-        let close_tx = chain.send_and_confirm(&[close_ix], &self.keypair, &[&self.keypair])?;
-        let bal_after = chain.get_lamports(&self.pubkey())?;
+        // Bind the verified ZCLB state to PromptJob on `dreggference-program`.
+        let consume_ix = ix_verify_zclb_diagnostic(&self.program_id, job_id, &state_acc.pubkey());
+        let consume_tx = chain.send_and_confirm(&[consume_ix], &self.keypair, &[&self.keypair])?;
+        verify_total_cu += consume_tx.compute_units;
+
+        let bal_before = chain.get_lamports(&payer)?;
+        let mut close_cu = 0u64;
+        for target in [state_acc.pubkey(), proof_acc.pubkey()] {
+            let close_ix = batch::ix_close_account(&verifier, &target, &payer, &payer);
+            let close_tx = chain.send_and_confirm(&[close_ix], &self.keypair, &[&self.keypair])?;
+            close_cu += close_tx.compute_units;
+        }
+        let bal_after = chain.get_lamports(&payer)?;
 
         Ok(VfheVerificationReport {
             job_id,
             proof_bytes: proof_bytes.len(),
-            upload_txs: upload_ixs.len(),
+            upload_txs,
             upload_total_cu,
             verify_steps,
             verify_max_step_cu,
             verify_total_cu,
-            close_cu: close_tx.compute_units,
+            close_cu,
             rent_reclaimed_lamports: bal_after.saturating_sub(bal_before),
         })
     }

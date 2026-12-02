@@ -5,19 +5,30 @@ use alloc::vec::Vec;
 use pinocchio::Resize;
 
 use dreggference_wire::erasure::{settled_commits_root, ErasureReceipt, ERASURE_RECEIPT_BYTES};
-use dreggference_wire::outer_lab::{outer_lab_statement_digest, OuterLabVerifyState};
+use dreggference_wire::fp::Q5;
+use dreggference_wire::outer_lab::{
+    BPSC_STATE_LEN, BPSC_STATE_MAGIC, FBA_OFF_BOOK_ROOT, FBA_OFF_DUAL, FBA_OFF_FILL_ROOT,
+    FBA_OFF_MAGIC, FBA_OFF_NUM_ORDERS, FBA_OFF_PRICE, FBA_OFF_SETTLED, FBA_OFF_VOLUME,
+    FBA_STATE_MAGIC, FBA_STATE_SIZE, FIXED_HEADER_LEN, MAX_SUMCHECK_VARS, MODE_STANDALONE_OLAB,
+    MODE_STATIC_WEIGHT_OPENING, OFF_MAGIC, OFF_MODE, OFF_PHASE, OFF_R_PT, OFF_STMT_DIGEST,
+    OFF_TRANSCRIPT_VERSION, OFF_VERIFIED, OFF_V_W, OFF_W_EVAL, PHASE_VERIFIED, SC_OFF_BATCH_B_ROOT,
+    SC_OFF_BATCH_Y_ROOT, SC_OFF_IO_VERIFIED, SC_OFF_MAGIC, SC_OFF_Q_MOD, SC_OFF_RANGE_VERSION,
+    SC_OFF_R_PT, SC_OFF_VERIFIED, SC_OFF_V_K, SC_OFF_V_M, SC_OFF_V_N, SC_OFF_V_P,
+    SC_OFF_WEIGHT_ROOT, SC_OFF_W_EVAL, ZCLB_STATE_MAGIC,
+};
 use dreggference_wire::pouw::{
     merkle_verify, ptq1_block_leaf_hash, ptq1_inadmissible_minor, Prime, TileDisputeBundle,
     TileOpeningKind, PRIMES18, TILE,
 };
 use dreggference_wire::protocol::{
-    compute_proof_buffer_digest, compute_reputation_weight, compute_settlement_split, ix,
+    compute_fba_fee_split, compute_reputation_weight, compute_settlement_split, ix,
     response_digest, seeds, select_committee, verify_ed25519_batch3_ix_data, BondOperatorArgs,
-    DreggError, InitConfigArgs, JobMode, JobStatus, ModelRecord, OperatorBond, OperatorRegistry,
-    PostResponseArgs, PromptJob, ProofBufferHeader, ProofKind, ProtocolConfig, RegisterModelArgs,
-    SubmitPromptArgs, VerifyStateHeader, BPS_DENOM, COLUMN_BOND_LAMPORTS, COLUMN_REVIEW_SLOTS,
-    COMMITTEE_DELAY_SLOTS, ED25519_PROGRAM_ID, JOB_EXPIRY_SLOTS, LOADER_ID, MAX_PROOF_BUFFER,
-    MAX_PROOF_CHUNK, NATIVE_SOL_MINT, SLOT_HASHES_ID,
+    DreggError, FbaBatchRecord, FbaBatchStatus, FreezeBondedFbaArgs, InitConfigArgs, JobMode,
+    JobStatus, ModelRecord, OperatorBond, OperatorRegistry, PostResponseArgs, PromptJob,
+    ProofBufferHeader, ProofKind, ProtocolConfig, RegisterModelArgs, SubmitPromptArgs, BPS_DENOM,
+    COLUMN_BOND_LAMPORTS, COLUMN_REVIEW_SLOTS, COMMITTEE_DELAY_SLOTS, ED25519_PROGRAM_ID,
+    JOB_EXPIRY_SLOTS, LOADER_ID, MAX_PROOF_BUFFER, MAX_PROOF_CHUNK, NATIVE_SOL_MINT,
+    SLOT_HASHES_ID,
 };
 use pinocchio::{
     cpi::{Seed, Signer},
@@ -47,7 +58,7 @@ pub fn process_instruction(
         ix::BOND_OPERATOR => Some(8),
         ix::SUBMIT_PROMPT => Some(5),
         ix::APPEND_PROOF_CHUNK | ix::MIGRATE_ACCOUNT => Some(2),
-        ix::VERIFY_RING71_STEP => Some(4),
+        ix::FREEZE_BONDED_FBA_BATCH => Some(10),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -80,14 +91,20 @@ pub fn process_instruction(
         ix::OPEN_COLUMN_CASE => handle_open_column_case(program_id, accounts, body),
         ix::SLASH_FROM_COL_DISPUTE => handle_col_verdict(program_id, accounts, body),
         ix::SETTLE_JOB => handle_settle_job(program_id, accounts, body),
+        ix::SETTLE_FROM_BATCH_SUMCHECK => {
+            handle_settle_from_batch_sumcheck(program_id, accounts, body)
+        }
         ix::INIT_PROOF_BUFFER => handle_init_proof_buffer(program_id, accounts, body),
         ix::APPEND_PROOF_CHUNK => handle_append_proof_chunk(program_id, accounts, body),
-        ix::VERIFY_RING71_STEP => handle_verify_ring71_step(program_id, accounts, body),
+        ix::VERIFY_ZCLB_DIAGNOSTIC => handle_verify_zclb_diagnostic(program_id, accounts, body),
         ix::CLOSE_PROOF_BUFFER => handle_close_proof_buffer(program_id, accounts, body),
         ix::CHALLENGE_ERASURE => handle_challenge_erasure(program_id, accounts, body),
         ix::SUBMIT_ERASURE_RECEIPT => handle_submit_erasure_receipt(program_id, accounts, body),
         ix::SLASH_ERASURE_TIMEOUT => handle_slash_erasure_timeout(program_id, accounts, body),
         ix::DISPUTE_WINNING_TILE => handle_dispute_winning_tile(program_id, accounts, body),
+        ix::FREEZE_BONDED_FBA_BATCH => handle_freeze_bonded_fba_batch(program_id, accounts, body),
+        ix::SETTLE_BONDED_FBA_BATCH => handle_settle_bonded_fba_batch(program_id, accounts, body),
+        ix::SLASH_BONDED_FBA_TIMEOUT => handle_slash_bonded_fba_timeout(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }
@@ -290,10 +307,24 @@ fn handle_init_config(
     }
     let args = InitConfigArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
     let court = accounts.get(5).ok_or(ProgramError::NotEnoughAccountKeys)?;
-    if !court.executable()
-        || court.address().as_array() != &args.col_dispute_program_id
-        || args.col_dispute_program_id == [0; 32]
-        || court.address() == program_id
+    let batch_verifier = accounts.get(6).ok_or(ProgramError::NotEnoughAccountKeys)?;
+    let darkfba = accounts.get(7).ok_or(ProgramError::NotEnoughAccountKeys)?;
+    for (acc, expected_id) in [
+        (court, &args.col_dispute_program_id),
+        (batch_verifier, &args.batch_sumcheck_program_id),
+        (darkfba, &args.darkfba_program_id),
+    ] {
+        if !acc.executable()
+            || acc.address().as_array() != expected_id
+            || *expected_id == [0; 32]
+            || acc.address() == program_id
+        {
+            return Err(ProgramError::IncorrectProgramId);
+        }
+    }
+    if args.col_dispute_program_id == args.batch_sumcheck_program_id
+        || args.col_dispute_program_id == args.darkfba_program_id
+        || args.batch_sumcheck_program_id == args.darkfba_program_id
     {
         return Err(ProgramError::IncorrectProgramId);
     }
@@ -346,6 +377,8 @@ fn handle_init_config(
         dregg_mint: args.dregg_mint,
         builder_treasury: args.builder_treasury,
         col_dispute_program_id: args.col_dispute_program_id,
+        batch_sumcheck_program_id: args.batch_sumcheck_program_id,
+        darkfba_program_id: args.darkfba_program_id,
         gpu_bps: args.gpu_bps,
         custodian_bps: args.custodian_bps,
         treasury_bps: args.treasury_bps,
@@ -776,7 +809,12 @@ fn handle_submit_prompt(
     }
     let args = SubmitPromptArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
     let mode = JobMode::from_u8(args.mode).ok_or(err(DreggError::InvalidInstruction))?;
-    if (mode == JobMode::EagerPqVfhe) != (args.escrow_amount == 0) {
+    // Paid EagerPqVfhe jobs require prompt_is_cid == 1 so SETTLE_FROM_BATCH_SUMCHECK binds
+    // (model_root, prompt_root, response_root). Unbound inline diagnostics require zero escrow.
+    if mode == JobMode::EagerPqVfhe && args.prompt_is_cid == 0 && args.escrow_amount != 0 {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    if mode == JobMode::Optimistic && args.escrow_amount == 0 {
         return Err(err(DreggError::InvalidInstruction));
     }
 
@@ -1197,46 +1235,13 @@ fn handle_refund_job(
 }
 
 #[inline(never)]
-fn handle_settle_job(
+fn execute_job_settlement(
     program_id: &Address,
     accounts: &mut [AccountView],
-    body: &[u8],
+    cfg: &ProtocolConfig,
+    model: &ModelRecord,
+    job: &mut PromptJob,
 ) -> ProgramResult {
-    if accounts.len() < 12 || body.len() != 8 {
-        return Err(err(DreggError::InvalidInstruction));
-    }
-    let job_id = u64::from_le_bytes(body.try_into().unwrap());
-
-    let cfg = load_config(&accounts[0], program_id)?;
-    let model = load_model(&accounts[1], program_id)?;
-    let mut job = load_job(&accounts[2], program_id)?;
-    if job.column_case != [0; 32] {
-        return Err(err(DreggError::InvalidJobStatus));
-    }
-    if job.job_id != job_id
-        || job.model_id != model.model_id
-        || job.status != JobStatus::Responded as u8
-    {
-        return Err(err(DreggError::InvalidJobStatus));
-    }
-
-    let mode = JobMode::from_u8(job.mode).ok_or(err(DreggError::InvalidAccountData))?;
-    let clock = Clock::get()?;
-    match mode {
-        JobMode::Optimistic => {
-            let ready = job
-                .response_slot
-                .checked_add(cfg.challenge_window_slots)
-                .ok_or(err(DreggError::ArithmeticOverflow))?;
-            if clock.slot < ready {
-                return Err(err(DreggError::ChallengeWindowActive));
-            }
-        }
-        JobMode::EagerPqVfhe => {
-            if job.vfhe_verified != 1 || job.escrow_amount != 0 { return Err(err(DreggError::VfheNotVerified)); }
-        }
-    }
-
     let is_dregg = job.payment_mint == cfg.dregg_mint;
     let split = compute_settlement_split(
         job.escrow_amount,
@@ -1282,7 +1287,7 @@ fn handle_settle_job(
         transfer_pda_lamports_indexed(accounts, 2, 7, split.treasury_payout)?;
         transfer_pda_lamports_indexed(accounts, 2, 8, split.creator_royalty)?;
     } else {
-        if accounts.len() < 15 {
+        if accounts.len() < 16 {
             return Err(ProgramError::NotEnoughAccountKeys);
         }
         if !is_valid_token_program(accounts[14].address()) {
@@ -1291,7 +1296,7 @@ fn handle_settle_job(
         if accounts[13].address().as_ref() != job.payment_mint {
             return Err(err(DreggError::MintMismatch));
         }
-        let id_bytes = job_id.to_le_bytes();
+        let id_bytes = job.job_id.to_le_bytes();
         check_bump(
             &accounts[12],
             program_id,
@@ -1421,6 +1426,155 @@ fn handle_settle_job(
 }
 
 #[inline(never)]
+fn handle_settle_job(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() < 13 || body.len() != 8 {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let job_id = u64::from_le_bytes(body.try_into().unwrap());
+
+    let cfg = load_config(&accounts[0], program_id)?;
+    let model = load_model(&accounts[1], program_id)?;
+    let mut job = load_job(&accounts[2], program_id)?;
+    if job.column_case != [0; 32] {
+        return Err(err(DreggError::InvalidJobStatus));
+    }
+    if job.job_id != job_id
+        || job.model_id != model.model_id
+        || job.status != JobStatus::Responded as u8
+    {
+        return Err(err(DreggError::InvalidJobStatus));
+    }
+
+    let mode = JobMode::from_u8(job.mode).ok_or(err(DreggError::InvalidAccountData))?;
+    let clock = Clock::get()?;
+    match mode {
+        JobMode::Optimistic => {
+            let ready = job
+                .response_slot
+                .checked_add(cfg.challenge_window_slots)
+                .ok_or(err(DreggError::ArithmeticOverflow))?;
+            if clock.slot < ready {
+                return Err(err(DreggError::ChallengeWindowActive));
+            }
+        }
+        JobMode::EagerPqVfhe => {
+            if job.vfhe_verified != 1 || job.escrow_amount != 0 {
+                return Err(err(DreggError::VfheNotVerified));
+            }
+        }
+    }
+
+    execute_job_settlement(program_id, accounts, &cfg, &model, &mut job)
+}
+
+/// Atomically settle an `EagerPqVfhe` job (paid or zero-escrow) by verifying chained
+/// `BPS2` (`BatchSumcheckSession`) + `ZCLB` (`ZeroCopyOuterLabState`, `0 B` heap) accounts
+/// owned by `cfg.batch_sumcheck_program_id` and bound to `(model_root, prompt_root, response_root)`.
+#[inline(never)]
+fn handle_settle_from_batch_sumcheck(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if body.len() != 8 || accounts.len() < 15 {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let job_id = u64::from_le_bytes(body.try_into().unwrap());
+
+    let cfg = load_config(&accounts[0], program_id)?;
+    let model = load_model(&accounts[1], program_id)?;
+    let mut job = load_job(&accounts[2], program_id)?;
+    if job.job_id != job_id
+        || job.model_id != model.model_id
+        || job.mode != JobMode::EagerPqVfhe as u8
+        || job.status != JobStatus::Responded as u8
+        || job.column_case != [0; 32]
+        || job.prompt_is_cid != 1
+        || job.prompt_len != 32
+        || job.response_is_cid != 1
+        || job.response_len != 32
+        || cfg.batch_sumcheck_program_id == [0; 32]
+    {
+        return Err(err(DreggError::InvalidJobStatus));
+    }
+
+    let base_len = if job.payment_mint == NATIVE_SOL_MINT {
+        13
+    } else {
+        16
+    };
+    if accounts.len() != base_len + 2 {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    }
+
+    let verifier_id = Address::new_from_array(cfg.batch_sumcheck_program_id);
+    let bpsc_acc = &accounts[base_len];
+    let zclb_acc = &accounts[base_len + 1];
+    if !bpsc_acc.owned_by(&verifier_id) || !zclb_acc.owned_by(&verifier_id) {
+        return Err(err(DreggError::BatchSumcheckInvalid));
+    }
+
+    {
+        let bpsc = bpsc_acc.try_borrow()?;
+        let zclb = zclb_acc.try_borrow()?;
+        if bpsc.len() < BPSC_STATE_LEN
+            || bpsc[SC_OFF_MAGIC..SC_OFF_MAGIC + 4] != BPSC_STATE_MAGIC
+            || bpsc[SC_OFF_VERIFIED] != 1
+            || bpsc[SC_OFF_IO_VERIFIED] != 1
+            || bpsc[SC_OFF_RANGE_VERSION] != 1
+            || bpsc[SC_OFF_Q_MOD..SC_OFF_Q_MOD + 8] != Q5.to_le_bytes()
+        {
+            return Err(err(DreggError::BatchSumcheckInvalid));
+        }
+
+        let v_p = bpsc[SC_OFF_V_P] as usize;
+        let v_m = bpsc[SC_OFF_V_M] as usize;
+        let v_k = bpsc[SC_OFF_V_K] as usize;
+        let v_n = bpsc[SC_OFF_V_N] as usize;
+        let v_w = v_p + v_k + v_n;
+        if v_w == 0
+            || v_w > MAX_SUMCHECK_VARS
+            || 1u32.checked_shl(v_m as u32) != Some(model.dim_m)
+            || 1u32.checked_shl(v_k as u32) != Some(model.dim_k)
+            || 1u32.checked_shl(v_n as u32) != Some(model.dim_n)
+        {
+            return Err(err(DreggError::BatchSumcheckInvalid));
+        }
+
+        // Exact cryptographic binding to (model_root, prompt_root, response_root).
+        if bpsc[SC_OFF_WEIGHT_ROOT..SC_OFF_WEIGHT_ROOT + 32] != model.ptq1_merkle_root
+            || bpsc[SC_OFF_BATCH_B_ROOT..SC_OFF_BATCH_B_ROOT + 32] != job.prompt_data[..32]
+            || bpsc[SC_OFF_BATCH_Y_ROOT..SC_OFF_BATCH_Y_ROOT + 32] != job.response_data[..32]
+        {
+            return Err(err(DreggError::BatchSumcheckInvalid));
+        }
+
+        // Verify chained zero-copy Ring71+OuterLab static weight opening account (`ZCLB` v2).
+        if zclb.len() < FIXED_HEADER_LEN
+            || zclb[OFF_MAGIC..OFF_MAGIC + 4] != ZCLB_STATE_MAGIC
+            || zclb[OFF_MODE] != MODE_STATIC_WEIGHT_OPENING
+            || zclb[OFF_PHASE] != PHASE_VERIFIED
+            || zclb[OFF_VERIFIED] != 1
+            || zclb[OFF_TRANSCRIPT_VERSION] != 2
+            || zclb[OFF_V_W] as usize != v_w
+            || zclb[OFF_STMT_DIGEST..OFF_STMT_DIGEST + 32]
+                != bpsc[SC_OFF_WEIGHT_ROOT..SC_OFF_WEIGHT_ROOT + 32]
+            || zclb[OFF_W_EVAL..OFF_W_EVAL + 40] != bpsc[SC_OFF_W_EVAL..SC_OFF_W_EVAL + 40]
+            || zclb[OFF_R_PT..OFF_R_PT + v_w * 40] != bpsc[SC_OFF_R_PT..SC_OFF_R_PT + v_w * 40]
+        {
+            return Err(err(DreggError::BatchSumcheckInvalid));
+        }
+    }
+
+    job.vfhe_verified = 1;
+    execute_job_settlement(program_id, &mut accounts[..base_len], &cfg, &model, &mut job)
+}
+
+#[inline(never)]
 fn handle_init_proof_buffer(
     program_id: &Address,
     accounts: &mut [AccountView],
@@ -1543,194 +1697,53 @@ fn handle_append_proof_chunk(
     Ok(())
 }
 
-// An optional 32-byte trailer is appended only when a complete upload freezes.
-// The native hash binds the original transcript commitment and the actual bytes.
-fn frozen_payload_tag(root: &[u8; 32], commitment: &[u8; 32], payload: &[u8]) -> [u8; 32] {
-    solana_sha256_hasher::hashv(&[b"dreggference/frozen-proof/v2", root, commitment, payload])
-        .to_bytes()
-}
-
+/// Consume a verified standalone zero-copy `ZCLB` account (`r1` or full `r2` `n0 = 900`, `0 B` heap)
+/// owned by `cfg.batch_sumcheck_program_id` for a zero-escrow diagnostic `EagerPqVfhe` job.
 #[inline(never)]
-fn handle_verify_ring71_step(
+fn handle_verify_zclb_diagnostic(
     program_id: &Address,
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    if accounts.len() < 5 || body.len() != 9 {
+    let [cfg_acc, job_acc, zclb_acc] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    if body.len() != 8 {
         return Err(err(DreggError::InvalidInstruction));
     }
-    let job_id = u64::from_le_bytes(body[0..8].try_into().unwrap());
-    let work_budget = (body[8] as usize).max(1);
-
-    let (s0, rest1) = accounts.split_at_mut(1);
-    let uploader = &s0[0];
-    let (s1, rest2) = rest1.split_at_mut(1);
-    let job_acc = &mut s1[0];
-    let (s2, rest3) = rest2.split_at_mut(1);
-    let buf_acc = &mut s2[0];
-    let state_acc = &mut rest3[0];
-
-    if !uploader.is_signer() {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
-    require_program_owned(buf_acc, program_id)?;
-
+    let job_id = u64::from_le_bytes(body.try_into().unwrap());
+    let cfg = load_config(cfg_acc, program_id)?;
     let mut job = load_job(job_acc, program_id)?;
     if job.job_id != job_id
         || job.mode != JobMode::EagerPqVfhe as u8
         || job.status != JobStatus::Responded as u8
         || job.vfhe_verified != 0
+        || job.escrow_amount != 0
+        || job.prompt_is_cid != 0
+        || cfg.batch_sumcheck_program_id == [0; 32]
     {
         return Err(err(DreggError::InvalidJobStatus));
     }
-
-    let up_pk = *uploader.address().as_array();
-    let buf_data = buf_acc.try_borrow()?;
-    let mut buf_hdr =
-        ProofBufferHeader::unpack(&buf_data).ok_or(err(DreggError::InvalidAccountData))?;
-    check_bump(
-        buf_acc,
-        program_id,
-        &[
-            seeds::PROOF_BUF,
-            &buf_hdr.job_id.to_le_bytes(),
-            &buf_hdr.uploader,
-        ],
-        buf_hdr.bump,
-    )?;
-    if buf_hdr.job_id != job_id
-        || buf_hdr.uploader != up_pk
-        || buf_hdr.proof_kind != ProofKind::Ring71OuterLab as u8
-    {
-        return Err(err(DreggError::Unauthorized));
-    }
-    if buf_hdr.written_len != buf_hdr.total_len {
-        return Err(err(DreggError::ProofBufferIncomplete));
-    }
-    let payload_end = ProofBufferHeader::HEADER_LEN + buf_hdr.total_len as usize;
-    if buf_data.len() < payload_end {
-        return Err(err(DreggError::InvalidAccountData));
-    }
-    let payload = &buf_data[ProofBufferHeader::HEADER_LEN..payload_end];
-
-    // A sealed checkpoint binds the originally accepted job root in its native
-    // payload tag. Legacy buffers and new uploads still check the full statement.
-    if buf_data.len() == payload_end
-        && outer_lab_statement_digest(payload) != Some(job.settled_root)
-    {
+    if !zclb_acc.owned_by(&Address::new_from_array(cfg.batch_sumcheck_program_id)) {
         return Err(err(DreggError::Ring71VerifyFailed));
     }
-
-    let id_bytes = job_id.to_le_bytes();
-    let st_bump = verify_pda(
-        state_acc.address(),
-        &[seeds::VERIFY_STATE, &id_bytes, &up_pk],
-        program_id,
-    )?;
-
-    let (mut state, cur_digest, new_tag) = if state_acc.data_len() == 0 {
-        if buf_hdr.frozen != 0 || buf_data.len() != payload_end {
-            return Err(err(DreggError::InvalidAccountData));
-        }
-        let digest = compute_proof_buffer_digest(job_id, buf_hdr.proof_kind, payload);
-        let st =
-            OuterLabVerifyState::init(payload).map_err(|_| err(DreggError::Ring71VerifyFailed))?;
-        (
-            st,
-            digest,
-            Some(frozen_payload_tag(&job.settled_root, &digest, payload)),
-        )
-    } else {
-        require_program_owned(state_acc, program_id)?;
-        let st_data = state_acc.try_borrow()?;
-        let st_hdr =
-            VerifyStateHeader::unpack(&st_data).ok_or(err(DreggError::InvalidAccountData))?;
-        if st_hdr.bump != st_bump {
-            return Err(err(DreggError::InvalidPda));
-        }
-        if st_hdr.job_id != job_id || st_hdr.uploader != up_pk {
-            return Err(err(DreggError::Unauthorized));
-        }
-        if st_hdr.verified != 0 {
-            return Err(err(DreggError::InvalidJobStatus));
-        }
-        let bound = match &buf_data[payload_end..] {
-            tag if tag.len() == 32 => {
-                tag == frozen_payload_tag(&job.settled_root, &st_hdr.buffer_digest, payload)
-            }
-            _ => false,
-        };
-        if buf_hdr.frozen != 1 || !bound {
+    {
+        let zclb = zclb_acc.try_borrow()?;
+        if zclb.len() < FIXED_HEADER_LEN
+            || zclb[OFF_MAGIC..OFF_MAGIC + 4] != ZCLB_STATE_MAGIC
+            || zclb[OFF_MODE] != MODE_STANDALONE_OLAB
+            || zclb[OFF_PHASE] != PHASE_VERIFIED
+            || zclb[OFF_VERIFIED] != 1
+            || zclb[OFF_TRANSCRIPT_VERSION] != 1
+            || zclb[OFF_STMT_DIGEST..OFF_STMT_DIGEST + 32] != job.settled_root
+        {
             return Err(err(DreggError::Ring71VerifyFailed));
         }
-        let end = VerifyStateHeader::HEADER_LEN + st_hdr.state_len as usize;
-        if st_data.len() < end {
-            return Err(err(DreggError::InvalidAccountData));
-        }
-        let st = OuterLabVerifyState::from_bytes(&st_data[VerifyStateHeader::HEADER_LEN..end])
-            .map_err(|_| err(DreggError::Ring71VerifyFailed))?;
-        (st, st_hdr.buffer_digest, None)
-    };
-
-    let done = state
-        .step(payload, work_budget)
-        .map_err(|_| err(DreggError::Ring71VerifyFailed))?;
-    drop(buf_data);
-
-    if let Some(tag) = new_tag {
-        buf_hdr.frozen = 1;
-        ensure_account_size(uploader, buf_acc, payload_end + tag.len())?;
-        let mut buf_dst = crate::cpi::writable_data(buf_acc)?;
-        buf_dst[payload_end..].copy_from_slice(&tag);
-        buf_hdr
-            .pack(&mut buf_dst)
-            .ok_or(err(DreggError::InvalidAccountData))?;
     }
-
-    let encoded = state.to_bytes();
-    let needed = VerifyStateHeader::HEADER_LEN + encoded.len();
-    if new_tag.is_some() {
-        let bump_s = [st_bump];
-        create_pda_account(
-            uploader,
-            state_acc,
-            needed,
-            program_id,
-            &[
-                Seed::from(seeds::VERIFY_STATE),
-                Seed::from(&id_bytes),
-                Seed::from(&up_pk[..]),
-                Seed::from(&bump_s),
-            ],
-        )?;
-    } else {
-        ensure_account_size(uploader, state_acc, needed)?;
-    }
-
-    {
-        let st_hdr = VerifyStateHeader {
-            job_id,
-            uploader: up_pk,
-            verified: if done { 1 } else { 0 },
-            state_len: encoded.len() as u32,
-            bump: st_bump,
-            buffer_digest: cur_digest,
-        };
-        let mut st_dst = crate::cpi::writable_data(state_acc)?;
-        st_hdr
-            .pack(&mut st_dst)
-            .ok_or(err(DreggError::InvalidAccountData))?;
-        st_dst[VerifyStateHeader::HEADER_LEN..VerifyStateHeader::HEADER_LEN + encoded.len()]
-            .copy_from_slice(&encoded);
-    }
-
-    if done {
-        job.vfhe_verified = 1;
-        let mut j_dst = crate::cpi::writable_data(job_acc)?;
-        job.pack(&mut j_dst)
-            .ok_or(err(DreggError::InvalidAccountData))?;
-    }
-    Ok(())
+    job.vfhe_verified = 1;
+    let mut j_dst = crate::cpi::writable_data(job_acc)?;
+    job.pack(&mut j_dst)
+        .ok_or(err(DreggError::InvalidAccountData))
 }
 
 #[inline(never)]
@@ -1739,7 +1752,7 @@ fn handle_close_proof_buffer(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    if accounts.len() < 3 || body.len() != 8 {
+    if accounts.len() < 2 || body.len() != 8 {
         return Err(err(DreggError::InvalidInstruction));
     }
     let job_id = u64::from_le_bytes(body.try_into().unwrap());
@@ -1751,17 +1764,10 @@ fn handle_close_proof_buffer(
     }
     let up_pk = *uploader.address().as_array();
 
-    let (s1, rest2) = rest.split_at_mut(1);
-    let buf_acc = &mut s1[0];
-    let state_acc = &mut rest2[0];
+    let buf_acc = &mut rest[0];
     let _ = verify_pda(
         buf_acc.address(),
         &[seeds::PROOF_BUF, &id_bytes, &up_pk],
-        program_id,
-    )?;
-    let _ = verify_pda(
-        state_acc.address(),
-        &[seeds::VERIFY_STATE, &id_bytes, &up_pk],
         program_id,
     )?;
 
@@ -1779,30 +1785,7 @@ fn handle_close_proof_buffer(
             return Err(err(DreggError::Unauthorized));
         }
     }
-    close_pda_account(buf_acc, uploader)?;
-
-    if state_acc.data_len() > 0 {
-        require_program_owned(state_acc, program_id)?;
-        {
-            let hdr = VerifyStateHeader::unpack(&state_acc.try_borrow()?)
-                .ok_or(err(DreggError::InvalidAccountData))?;
-            check_bump(
-                state_acc,
-                program_id,
-                &[
-                    seeds::VERIFY_STATE,
-                    &hdr.job_id.to_le_bytes(),
-                    &hdr.uploader,
-                ],
-                hdr.bump,
-            )?;
-            if hdr.job_id != job_id || hdr.uploader != up_pk {
-                return Err(err(DreggError::Unauthorized));
-            }
-        }
-        close_pda_account(state_acc, uploader)?;
-    }
-    Ok(())
+    close_pda_account(buf_acc, uploader)
 }
 
 #[inline(never)]
@@ -2694,4 +2677,295 @@ fn handle_close_job(program: &Address, accounts: &mut [AccountView], body: &[u8]
     }
     let (user, rest) = accounts.split_at_mut(1);
     close_pda_account(&mut rest[0], &mut user[0])
+}
+
+fn load_fba_record(
+    account: &AccountView,
+    program_id: &Address,
+) -> Result<FbaBatchRecord, ProgramError> {
+    require_program_owned(account, program_id)?;
+    let state =
+        FbaBatchRecord::unpack(&account.try_borrow()?).ok_or(err(DreggError::InvalidAccountData))?;
+    check_bump(account, program_id, &[seeds::FBA_BATCH, &state.batch], state.bump)?;
+    Ok(state)
+}
+
+/// Freeze a Dark FBA (`FBA1`) batch via CPI to `cfg.darkfba_program_id`, locking 3 `$DREGG`-bonded
+/// custodians selected from `OperatorRegistry` via `SlotHashes` and escrowing the clearing fee.
+#[inline(never)]
+fn handle_freeze_bonded_fba_batch(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    use pinocchio::instruction::{InstructionAccount, InstructionView};
+    let [creator, cfg_acc, reg_acc, fba_batch, fba_record, darkfba_prog, b0, b1, b2, hashes, _system] =
+        accounts
+    else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let args = FreezeBondedFbaArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    if !creator.is_signer()
+        || !creator.is_writable()
+        || !fba_batch.is_signer()
+        || !fba_batch.is_writable()
+        || !darkfba_prog.executable()
+        || fba_record.data_len() != 0
+        || hashes.address().as_array() != &SLOT_HASHES_ID
+    {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+
+    let cfg = load_config(cfg_acc, program_id)?;
+    if cfg.darkfba_program_id == [0; 32]
+        || darkfba_prog.address().as_array() != &cfg.darkfba_program_id
+        || !fba_batch.owned_by(darkfba_prog.address())
+        || fba_batch.data_len() != FBA_STATE_SIZE
+    {
+        return Err(err(DreggError::FbaSettlementInvalid));
+    }
+
+    let reg = load_registry(reg_acc, program_id)?;
+    if reg.count < 3 {
+        return Err(err(DreggError::InsufficientOperators));
+    }
+
+    let clock = Clock::get()?;
+    if args.beacon_slot > clock.slot || clock.slot.saturating_sub(args.beacon_slot) > 64 {
+        return Err(err(DreggError::InvalidJobStatus));
+    }
+    let beacon_hash: [u8; 32] = {
+        let data = hashes.try_borrow()?;
+        let count = u64::from_le_bytes(
+            data.get(..8)
+                .ok_or(ProgramError::InvalidAccountData)?
+                .try_into()
+                .unwrap(),
+        );
+        let entries = data.get(8..).ok_or(ProgramError::InvalidAccountData)?;
+        if count > 512 || count as usize > entries.len() / 40 {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        let history = &entries[..count as usize * 40];
+        let row = history
+            .chunks_exact(40)
+            .find(|r| u64::from_le_bytes(r[..8].try_into().unwrap()) == args.beacon_slot)
+            .ok_or(err(DreggError::InvalidJobStatus))?;
+        row[8..40].try_into().unwrap()
+    };
+
+    let batch_pk = *fba_batch.address().as_array();
+    let batch_seed = u64::from_le_bytes(batch_pk[..8].try_into().unwrap());
+    let committee = select_committee(
+        program_id.as_array(),
+        reg.active_slice(),
+        &reg.weights[..reg.count as usize],
+        &beacon_hash,
+        batch_seed,
+    )
+    .ok_or(err(DreggError::InsufficientOperators))?;
+
+    let deadline_slot = clock
+        .slot
+        .checked_add(cfg.erasure_window_slots)
+        .ok_or(err(DreggError::ArithmeticOverflow))?;
+    for (i, acc) in [b0, b1, b2].into_iter().enumerate() {
+        let mut bond = committee_bond(acc, program_id, &committee[i])?;
+        if bond.active == 0 || bond.bonded_amount < cfg.min_operator_bond {
+            return Err(err(DreggError::OperatorNotActive));
+        }
+        bond.active_challenges = bond
+            .active_challenges
+            .checked_add(1)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        bond.withdraw_locked_until_slot = bond.withdraw_locked_until_slot.max(deadline_slot);
+        store_bond(acc, &bond)?;
+    }
+
+    let rec_bump = verify_pda(
+        fba_record.address(),
+        &[seeds::FBA_BATCH, &batch_pk],
+        program_id,
+    )?;
+    let bump_s = [rec_bump];
+    create_pda_account(
+        creator,
+        fba_record,
+        FbaBatchRecord::LEN,
+        program_id,
+        &[
+            Seed::from(seeds::FBA_BATCH),
+            Seed::from(&batch_pk[..]),
+            Seed::from(&bump_s),
+        ],
+    )?;
+    if args.clearing_fee > 0 {
+        Transfer {
+            from: creator,
+            to: fba_record,
+            lamports: args.clearing_fee,
+        }
+        .invoke()?;
+    }
+
+    // CPI into `dreggference-darkfba` opcode 0 to freeze the canonical 77-byte `FBA1` batch state.
+    let mut cpi_data = [0u8; 35];
+    cpi_data[0] = 0;
+    cpi_data[1..3].copy_from_slice(&args.num_orders.to_le_bytes());
+    cpi_data[3..35].copy_from_slice(&args.book_root);
+    let metas = [InstructionAccount::writable_signer(fba_batch.address())];
+    let ix = InstructionView {
+        program_id: darkfba_prog.address(),
+        accounts: &metas,
+        data: &cpi_data,
+    };
+    pinocchio::cpi::invoke(&ix, &[&*fba_batch])?;
+
+    let rec = FbaBatchRecord {
+        batch: batch_pk,
+        creator: *creator.address().as_array(),
+        committee,
+        num_orders: args.num_orders,
+        book_root: args.book_root,
+        clearing_fee: args.clearing_fee,
+        freeze_slot: clock.slot,
+        deadline_slot,
+        status: FbaBatchStatus::Frozen as u8,
+        price: 0,
+        dual: 0,
+        volume: 0,
+        fill_root: [0; 32],
+        bump: rec_bump,
+    };
+    rec.pack(&mut crate::cpi::writable_data(fba_record)?)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
+/// Settle a `$DREGG`-bonded Dark FBA batch once `dreggference-darkfba` marks `FBA1.settled == 1`,
+/// releasing the 3 custodians' bond locks and distributing the escrowed clearing fee (85/15).
+#[inline(never)]
+fn handle_settle_bonded_fba_batch(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 10 || !body.is_empty() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let cfg = load_config(&accounts[0], program_id)?;
+    let mut rec = load_fba_record(&accounts[1], program_id)?;
+    if rec.status != FbaBatchStatus::Frozen as u8
+        || cfg.darkfba_program_id == [0; 32]
+        || accounts[2].address().as_array() != &rec.batch
+        || !accounts[2].owned_by(&Address::new_from_array(cfg.darkfba_program_id))
+    {
+        return Err(err(DreggError::FbaSettlementInvalid));
+    }
+
+    let (price, dual, volume, fill_root) = {
+        let fba = accounts[2].try_borrow()?;
+        if fba.len() != FBA_STATE_SIZE
+            || fba[FBA_OFF_MAGIC..FBA_OFF_MAGIC + 4] != FBA_STATE_MAGIC
+            || fba[FBA_OFF_NUM_ORDERS..FBA_OFF_NUM_ORDERS + 2] != rec.num_orders.to_le_bytes()
+            || fba[FBA_OFF_BOOK_ROOT..FBA_OFF_BOOK_ROOT + 32] != rec.book_root
+            || fba[FBA_OFF_SETTLED] != 1
+        {
+            return Err(err(DreggError::FbaSettlementInvalid));
+        }
+        let price = fba[FBA_OFF_PRICE];
+        let dual = fba[FBA_OFF_DUAL];
+        let volume = u32::from_le_bytes(fba[FBA_OFF_VOLUME..FBA_OFF_VOLUME + 4].try_into().unwrap());
+        let fill_root: [u8; 32] = fba[FBA_OFF_FILL_ROOT..FBA_OFF_FILL_ROOT + 32]
+            .try_into()
+            .unwrap();
+        (price, dual, volume, fill_root)
+    };
+
+    for i in 0..3 {
+        if accounts[6 + i].address().as_array() != &rec.committee[i] {
+            return Err(err(DreggError::Unauthorized));
+        }
+    }
+    let (cust_payouts, treasury_payout) =
+        compute_fba_fee_split(rec.clearing_fee, cfg.treasury_bps)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+    if treasury_payout > 0 && accounts[9].address().as_array() != &cfg.builder_treasury {
+        return Err(err(DreggError::Unauthorized));
+    }
+
+    for i in 0..3 {
+        release_challenge(&mut accounts[3 + i], program_id, &rec.committee[i])?;
+    }
+    for i in 0..3 {
+        transfer_pda_lamports_indexed(accounts, 1, 6 + i, cust_payouts[i])?;
+    }
+    transfer_pda_lamports_indexed(accounts, 1, 9, treasury_payout)?;
+
+    rec.price = price;
+    rec.dual = dual;
+    rec.volume = volume;
+    rec.fill_root = fill_root;
+    rec.status = FbaBatchStatus::Settled as u8;
+    rec.pack(&mut crate::cpi::writable_data(&mut accounts[1])?)
+        .ok_or(err(DreggError::InvalidAccountData))
+}
+
+/// Slash the 3 `$DREGG`-bonded custodians if their frozen Dark FBA batch remains unsettled
+/// past `deadline_slot`, refunding the escrowed clearing fee to the batch creator.
+#[inline(never)]
+fn handle_slash_bonded_fba_timeout(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    if accounts.len() != 16 || !body.is_empty() || !accounts[0].is_signer() {
+        return Err(err(DreggError::InvalidInstruction));
+    }
+    let cfg = load_config(&accounts[1], program_id)?;
+    let mut rec = load_fba_record(&accounts[3], program_id)?;
+    if rec.status != FbaBatchStatus::Frozen as u8
+        || cfg.darkfba_program_id == [0; 32]
+        || accounts[4].address().as_array() != &rec.batch
+        || !accounts[4].owned_by(&Address::new_from_array(cfg.darkfba_program_id))
+        || accounts[5].address().as_array() != &rec.creator
+    {
+        return Err(err(DreggError::FbaSettlementInvalid));
+    }
+    if Clock::get()?.slot < rec.deadline_slot {
+        return Err(err(DreggError::ErasureWindowNotExpired));
+    }
+    {
+        let fba = accounts[4].try_borrow()?;
+        if fba.len() != FBA_STATE_SIZE
+            || fba[FBA_OFF_MAGIC..FBA_OFF_MAGIC + 4] != FBA_STATE_MAGIC
+            || fba[FBA_OFF_SETTLED] != 0
+        {
+            return Err(err(DreggError::FbaSettlementInvalid));
+        }
+    }
+
+    for i in 0..3 {
+        let bond_idx = 6 + 2 * i;
+        release_challenge(&mut accounts[bond_idx], program_id, &rec.committee[i])?;
+        slash_operator_bond_indexed(
+            program_id,
+            accounts,
+            0,
+            1,
+            2,
+            bond_idx,
+            bond_idx + 1,
+            12,
+            13,
+            14,
+            15,
+            &rec.committee[i],
+        )?;
+    }
+
+    transfer_pda_lamports_indexed(accounts, 3, 5, rec.clearing_fee)?;
+    rec.clearing_fee = 0;
+    rec.status = FbaBatchStatus::Slashed as u8;
+    rec.pack(&mut crate::cpi::writable_data(&mut accounts[3])?)
+        .ok_or(err(DreggError::InvalidAccountData))
 }

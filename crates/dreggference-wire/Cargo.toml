@@ -19,5 +19,6 @@ ed25519-dalek = "2.2"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
 
 [features]
-default = []
-std = ["dep:ed25519-dalek"]
+default = ["alloc"]
+alloc = []
+std = ["alloc", "dep:ed25519-dalek"]

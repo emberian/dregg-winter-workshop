@@ -213,6 +213,9 @@ for attempt in 1 2 3 4 5; do
 done
 
 CORE_PROGRAM_ID=""
+COURT_PROGRAM_ID=""
+BATCH_PROGRAM_ID=""
+DARKFBA_PROGRAM_ID=""
 echo "[smoke] Deploying all 4 SBF programs over live JSON-RPC..."
 for entry in "${PROGRAMS[@]}"; do
     crate="${entry%%:*}"
@@ -224,6 +227,10 @@ for entry in "${PROGRAMS[@]}"; do
         CORE_PROGRAM_ID="${pid}"
     elif [[ "${crate}" == "dreggference-col-dispute" ]]; then
         COURT_PROGRAM_ID="${pid}"
+    elif [[ "${crate}" == "dreggference-batch-sumcheck" ]]; then
+        BATCH_PROGRAM_ID="${pid}"
+    elif [[ "${crate}" == "dreggference-darkfba" ]]; then
+        DARKFBA_PROGRAM_ID="${pid}"
     fi
     echo "[smoke] Deploying ${so} -> ${pid}"
     DEPLOY_OUT="$(solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" \
@@ -308,6 +315,8 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --dregg-mint "${DREGG_MINT}" \
         --treasury "${TREASURY_PK}" \
         --col-dispute-program "${COURT_PROGRAM_ID}" \
+        --batch-sumcheck-program "${BATCH_PROGRAM_ID}" \
+        --darkfba-program "${DARKFBA_PROGRAM_ID}" \
         --challenge-window-slots 8 \
         --erasure-window-slots 20 \
         --unbond-slots 100 \
@@ -335,11 +344,20 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --keypair "${C2_KP}" --dregg-mint "${DREGG_MINT}" --operator-ata "${C2_ATA}" --amount 50000000000
 
     PEER_URLS="http://127.0.0.1:19100,http://127.0.0.1:19101,http://127.0.0.1:19102,http://127.0.0.1:19103"
-    echo "[smoke] Starting 3 custodian + 1 worker daemons over HTTP/TCP peer mesh (${PEER_URLS})..."
+    echo "[smoke] Precomputing reusable 0-weight Freivalds custodian probes (CPV1, TAU=17) & thin-client hint (TCH1, U=S*W)..."
+    for idx in 0 1 2; do
+        "${NODE_BIN}" prepare-custodian-probes "${MATRIX_WEIGHTS}" "${MATRIX_ROWS}" 128 "${WORK_DIR}/custodian-${idx}.cpv1"
+    done
+    "${NODE_BIN}" prepare-matrix-hint "${MATRIX_WEIGHTS}" 128 "${WORK_DIR}/owner.tch1" --lwe-dim 256
+
+    echo "[smoke] Starting 3 zero-weight custodian + 1 worker daemons over HTTP/TCP peer mesh (${PEER_URLS})..."
     for idx in 0 1 2; do
         kp_var="C${idx}_KP"
         port=$((19100 + idx))
-        "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" custodian "${MATRIX_ARGS[@]}" --state-dir "${WORK_DIR}/custody-${idx}" \
+        "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" custodian \
+            --custodian-probes "${WORK_DIR}/custodian-${idx}.cpv1" \
+            --matrix-dir "${MATRIX_PUBLIC}" \
+            --state-dir "${WORK_DIR}/custody-${idx}" \
             --keypair "${!kp_var}" \
             --listen "127.0.0.1:${port}" \
             --peer-urls "${PEER_URLS}" \
@@ -359,12 +377,11 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     echo $! > "${WORK_DIR}/pids/worker.pid"
     sleep 1
 
-    "${NODE_BIN}" prepare-matrix-hint "${MATRIX_WEIGHTS}" "${MATRIX_ROWS}" 128 "${WORK_DIR}/private.hint"
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" user submit \
         --keypair "${USER_KP}" \
         --model-id 1 \
         --mode optimistic \
-        --known-worker "$(solana-keygen pubkey "${WORKER_KP}")" --masked-matrix-hint "${WORK_DIR}/private.hint" "${MATRIX_PUBLIC}" "${WORK_DIR}/output.u64" \
+        --known-worker "$(solana-keygen pubkey "${WORKER_KP}")" --masked-matrix-hint "${WORK_DIR}/owner.tch1" "${MATRIX_PUBLIC}" "${WORK_DIR}/output.i64" \
         --prompt-file "${MATRIX_INPUT}" --peer-urls "${PEER_URLS}" --challenge-erasure \
         --payment-mint "${DREGG_MINT}" \
         --payment-ata "${USER_ATA}" \
@@ -375,13 +392,12 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --settle \
         --poll-ms 300 \
         --timeout-secs 90
-    python3 - "${MATRIX_INPUT}" "${MATRIX_WEIGHTS}" "${WORK_DIR}/output.u64" <<'PYTHON'
+    python3 - "${MATRIX_INPUT}" "${MATRIX_WEIGHTS}" "${WORK_DIR}/output.i64" <<'PYTHON'
 import struct
 import sys
 from pathlib import Path
 
 inputs, tiles, output = (Path(p).read_bytes() for p in sys.argv[1:])
-q5 = 771400770593
 weights = [[] for _ in range(128)]
 for group in range(40):
     tile = tiles[group * 3712:(group + 1) * 3712]
@@ -392,12 +408,13 @@ for group in range(40):
             for power in range(planes):
                 column.extend(((((b * 3**power) % 256) * 3 // 256) - 1) * scale for b in strip)
 expected = bytearray()
-for start in range(0, len(inputs), 25600):
-    row = [int.from_bytes(inputs[i:i+5], "little", signed=True) for i in range(start, start + 25600, 5)]
+for start in range(0, len(inputs), 5120):
+    row = list(struct.unpack_from("<5120b", inputs, start))
     for col in weights:
-        expected.extend(struct.pack("<Q", sum(a * b for a, b in zip(row, col, strict=True)) % q5))
+        expected.extend(struct.pack("<q", sum(a * b for a, b in zip(row, col, strict=True))))
 if output != expected:
-    raise SystemExit("recovered output differs from the reference Q5 matrix product")
+    raise SystemExit("recovered thin-client output differs from exact reference integer X * W")
+print(f"[smoke] Verified all {len(output) // 8} exact integer X*W cells recovered with 0 B owner/custodian weights!")
 PYTHON
 
     echo "[smoke] Live on-chain protocol status:"

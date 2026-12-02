@@ -1054,6 +1054,7 @@ dependencies = [
 name = "dreggference-sdk"
 version = "0.1.0"
 dependencies = [
+ "dreggference-batch-sumcheck",
  "dreggference-node",
  "dreggference-wire",
  "ed25519-dalek",

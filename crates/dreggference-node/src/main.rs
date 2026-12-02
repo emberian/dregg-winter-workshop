@@ -53,8 +53,10 @@ SUBCOMMANDS:
   user cancel-expired    Refund the expired escrow (--job-id ID --keypair KEY; SPL accepts --token-program and --payment-ata)
   user decrypt           Fetch and decrypt an existing diagnostic response
   custodian              Run an assigned custody engine and response signer (--state-dir DIR)
-  prepare-matrix-hint WEIGHTS M N FILE   Prepare a private, single-use mask and correction offline.
+  prepare-matrix-hint WEIGHTS N FILE [--lwe-dim D]   Precompute a reusable thin-client U = S*W hint (0 B weights online).
                          Pass --masked-matrix-hint FILE PUBLIC_DIR OUTPUT to user submit.
+  prepare-custodian-probes WEIGHTS M N FILE   Precompute 0-weight Freivalds custodian probes (CPV1, TAU=17).
+                         Pass --custodian-probes FILE --matrix-dir PUBLIC_DIR to custodian.
   worker                 Multiply masked rows with --backend ptq1-matrix --model-path WEIGHTS
                          --matrix-dir PUBLIC_DIR --matrix-rows M --matrix-cols N
                          Use --backend mock-echo --allow-mock-echo for a diagnostic commitment.
@@ -145,20 +147,46 @@ fn run() -> Result<(), String> {
         .ok_or_else(|| "missing subcommand (run with --help)".to_string())?;
     if sub == "prepare-matrix-hint" {
         let weights = std::fs::read(p.take_val("weights")?).map_err(|e| e.to_string())?;
+        let cols = p
+            .take_val("columns")?
+            .parse()
+            .map_err(|_| "invalid columns")?;
+        let path = PathBuf::from(p.take_val("thin-client hint path")?);
+        let mut lwe_dim = dreggference_node::inference::DEFAULT_THIN_LWE_DIM;
+        while let Some(flag) = p.next() {
+            match flag.as_str() {
+                "--lwe-dim" => {
+                    lwe_dim = p
+                        .take_val("--lwe-dim")?
+                        .parse()
+                        .map_err(|_| "invalid --lwe-dim")?;
+                }
+                other => return Err(format!("unexpected hint option '{other}'")),
+            }
+        }
+        let worker = Ptq1MatrixWorker::new(1, cols)
+            .and_then(|w| w.with_weight_tiles(weights))
+            .map_err(|e| e.to_string())?;
+        return dreggference_node::inference::ThinClientHint::precompute(&worker, lwe_dim)
+            .and_then(|hint| hint.write_file(&path))
+            .map_err(|e| e.to_string());
+    }
+    if sub == "prepare-custodian-probes" {
+        let weights = std::fs::read(p.take_val("weights")?).map_err(|e| e.to_string())?;
         let rows = p.take_val("rows")?.parse().map_err(|_| "invalid rows")?;
         let cols = p
             .take_val("columns")?
             .parse()
             .map_err(|_| "invalid columns")?;
-        let path = PathBuf::from(p.take_val("private hint path")?);
+        let path = PathBuf::from(p.take_val("custodian probes path")?);
         if p.next().is_some() {
-            return Err("unexpected hint arguments".into());
+            return Err("unexpected custodian-probes arguments".into());
         }
         let worker = Ptq1MatrixWorker::new(rows, cols)
             .and_then(|w| w.with_weight_tiles(weights))
             .map_err(|e| e.to_string())?;
-        return dreggference_node::inference::MatrixHint::prepare(&worker)
-            .and_then(|hint| hint.write_new(&path))
+        return dreggference_node::inference::CustodianProbeVerifier::precompute(&worker)
+            .and_then(|pv| pv.write_file(&path))
             .map_err(|e| e.to_string());
     }
     let program_id = parse_addr(
@@ -207,6 +235,8 @@ fn cmd_init_config(
     let mut min_operator_bond: u64 = 1_000_000_000;
     let mut dregg_decimals: u8 = 6;
     let mut court = None;
+    let mut batch_verifier = None;
+    let mut darkfba = None;
 
     while let Some(flag) = p.next() {
         match flag.as_str() {
@@ -217,6 +247,18 @@ fn cmd_init_config(
                 court = Some(parse_addr(
                     &p.take_val("--col-dispute-program")?,
                     "col-dispute-program",
+                )?)
+            }
+            "--batch-sumcheck-program" => {
+                batch_verifier = Some(parse_addr(
+                    &p.take_val("--batch-sumcheck-program")?,
+                    "batch-sumcheck-program",
+                )?)
+            }
+            "--darkfba-program" => {
+                darkfba = Some(parse_addr(
+                    &p.take_val("--darkfba-program")?,
+                    "darkfba-program",
                 )?)
             }
             "--unbond-slots" => {
@@ -267,6 +309,10 @@ fn cmd_init_config(
         &kp.pubkey(),
         &InitConfigArgs {
             col_dispute_program_id: *court.ok_or("missing --col-dispute-program")?.as_array(),
+            batch_sumcheck_program_id: *batch_verifier
+                .ok_or("missing --batch-sumcheck-program")?
+                .as_array(),
+            darkfba_program_id: *darkfba.ok_or("missing --darkfba-program")?.as_array(),
             dregg_mint: *dregg_mint.as_array(),
             builder_treasury: *treasury_addr.as_array(),
             gpu_bps: DEFAULT_GPU_BPS,
@@ -582,7 +628,7 @@ fn cmd_user_submit(
 
     let mut client = UserClient::new(rpc, program_id);
     let mut recovery = None;
-    let mut submitted = if let Some((weights, dir, out)) = matrix_files {
+    let mut submitted = if let Some((hint_or_weights, dir, out)) = matrix_files {
         if mode != JobMode::Optimistic {
             return Err("matrix jobs require optimistic mode".into());
         }
@@ -591,23 +637,35 @@ fn cmd_user_submit(
             .fetch_model(&program_id, model_id)
             .map_err(|e| e.to_string())?;
         if model.dim_k != dreggference_node::inference::PTJ1_K as u32
-            || prompt.len() != model.dim_m as usize * 5 * dreggference_node::inference::PTJ1_K {
-            return Err("matrix dimensions differ from the registered model".into());
+            || prompt.len() != model.dim_m as usize * dreggference_node::inference::PTJ1_K
+        {
+            return Err(
+                "thin-client masked matrix input requires M * 5120 signed int8 bytes".into(),
+            );
         }
-        use dreggference_node::inference::MatrixHint;
-        let hint = if precomputed_hint {
-            MatrixHint::consume(&weights, model.dim_m, model.dim_n, model.ptq1_merkle_root)
+        use dreggference_node::inference::{ThinClientHint, DEFAULT_THIN_LWE_DIM};
+        let mut hint = if precomputed_hint {
+            ThinClientHint::load_file(&hint_or_weights, model.dim_n, model.ptq1_merkle_root)
         } else {
             let worker = Ptq1MatrixWorker::new(model.dim_m, model.dim_n)
-                .and_then(|w| w.with_weight_tiles(std::fs::read(weights)?)).map_err(|e| e.to_string())?;
-            MatrixHint::prepare(&worker)
-        }.map_err(|e| e.to_string())?;
-        let (rows, correction) = hint.mask(&prompt, model.ptq1_merkle_root).map_err(|e| e.to_string())?;
+                .and_then(|w| w.with_weight_tiles(std::fs::read(&hint_or_weights)?))
+                .map_err(|e| e.to_string())?;
+            ThinClientHint::precompute(&worker, DEFAULT_THIN_LWE_DIM)
+        }
+        .map_err(|e| e.to_string())?;
+        let x_i8: Vec<i8> = prompt.iter().map(|&b| b as i8).collect();
+        let (rows, handle) = hint
+            .mask_int8_rows(&x_i8, model.dim_m as usize)
+            .map_err(|e| e.to_string())?;
+        if precomputed_hint {
+            hint.write_file(&hint_or_weights)
+                .map_err(|e| e.to_string())?;
+        }
         wait = true;
         let job = client
             .submit_masked_matrix(&kp, model_id, payment, &rows, &dir)
             .map_err(|e| e.to_string())?;
-        recovery = Some((correction, dir, out));
+        recovery = Some((hint, handle, dir, out));
         job
     } else {
         client
@@ -656,7 +714,7 @@ fn cmd_user_submit(
         )
         .map_err(|e| e.to_string())?;
     if wait {
-        let resp = if let Some((correction, dir, out)) = recovery {
+        let resp = if let Some((hint, handle, dir, out)) = recovery {
             let start = std::time::Instant::now();
             let job = loop {
                 let job = client
@@ -682,8 +740,8 @@ fn cmd_user_submit(
                 .chunks_exact(8)
                 .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
                 .collect::<Vec<_>>();
-            let clear = correction
-                .recover(root, &vals)
+            let clear = hint
+                .unmask(&handle, root, &vals)
                 .map_err(|e| e.to_string())?;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -697,7 +755,7 @@ fn cmd_user_submit(
             }
             dreggference_node::user::DecryptedResponse {
                 job_id: job.job_id,
-                completion: format!("recovered {} matrix values", clear.len()).into_bytes(),
+                completion: format!("recovered {} exact integer matrix values (0 B owner weights)", clear.len()).into_bytes(),
                 settled_root: job.settled_root,
                 gpu_worker: Address::new_from_array(job.gpu_worker),
                 status: JobStatus::Responded,
@@ -1047,6 +1105,7 @@ fn cmd_custodian(
 
     let mut matrix_dir: Option<PathBuf> = None;
     let mut model_path: Option<PathBuf> = None;
+    let mut probe_path: Option<PathBuf> = None;
     let mut matrix_rows = 1;
     let mut matrix_cols = 128;
     let mut state_dir = PathBuf::from(".dreggference-custody");
@@ -1056,6 +1115,7 @@ fn cmd_custodian(
             "--keypair" => keypair_path = Some(PathBuf::from(p.take_val("--keypair")?)),
             "--matrix-dir" => matrix_dir = Some(p.take_val("--matrix-dir")?.into()),
             "--model-path" => model_path = Some(p.take_val("--model-path")?.into()),
+            "--custodian-probes" => probe_path = Some(p.take_val("--custodian-probes")?.into()),
             "--matrix-rows" => {
                 matrix_rows = p
                     .take_val("--matrix-rows")?
@@ -1125,16 +1185,29 @@ fn cmd_custodian(
         (None, AnyPeerBus::Dir(dir_bus), desc)
     };
     let mut node = CustodianNode::new(kp, program_id, bus);
-    node.matrix_verifier = match (matrix_dir, model_path) {
-        (Some(dir), Some(path)) => {
+    node.matrix_verifier = match (matrix_dir, probe_path, model_path) {
+        (Some(dir), Some(pp), _) => {
+            let probes = dreggference_node::inference::CustodianProbeVerifier::load_file(&pp)
+                .map_err(|e| e.to_string())?;
+            Some((probes, dir))
+        }
+        (Some(dir), None, Some(path)) => {
             let tiles = std::fs::read(path).map_err(|e| e.to_string())?;
-            let verifier = Ptq1MatrixWorker::new(matrix_rows, matrix_cols)
+            let worker = Ptq1MatrixWorker::new(matrix_rows, matrix_cols)
                 .and_then(|eng| eng.with_weight_tiles(tiles))
                 .map_err(|e| e.to_string())?;
-            Some((verifier, dir))
+            // Precompute 0-weight Freivalds probes once at startup and drop full weights immediately.
+            let probes = dreggference_node::inference::CustodianProbeVerifier::precompute(&worker)
+                .map_err(|e| e.to_string())?;
+            Some((probes, dir))
         }
-        (None, None) => None,
-        _ => return Err("matrix verification requires --matrix-dir and --model-path".into()),
+        (None, None, None) => None,
+        _ => {
+            return Err(
+                "matrix verification requires --matrix-dir plus --custodian-probes (or --model-path)"
+                    .into(),
+            )
+        }
     };
     node.custody_ip = custody_ip;
     node.state_dir = Some(state_dir);
