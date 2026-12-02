@@ -20,6 +20,8 @@
 //! challenges and its own 128-bit mask: different bits survive all of them with probability
 //! `2^-128 REPS = 2^-384` per query (the repetitions' challenges are independent).
 
+use dsig_binfield::clmul::clmul_u64;
+use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
 use panzk_xorand::Lin;
 
 /// Shared bits: `x`, `y`, `e`.
@@ -37,29 +39,40 @@ fn mul_x(a: u128) -> u128 {
     (a << 1) ^ (carry * 0x87)
 }
 
-/// The product in `GF(2^128)`.
+/// Constant-time product in `GF(2^128) = GF(2)[X] / (X^128 + X^7 + X^2 + X + 1)` via carryless
+/// 64×64 multiplication (`clmul_u64`, Karatsuba) and branch-free reduction.
+#[inline]
 pub fn mul(a: u128, b: u128) -> u128 {
-    let (mut acc, mut p) = (0u128, a);
-    for i in 0..128 {
-        if (b >> i) & 1 == 1 {
-            acc ^= p;
-        }
-        p = mul_x(p);
-    }
-    acc
+    let (a0, a1) = (a as u64, (a >> 64) as u64);
+    let (b0, b1) = (b as u64, (b >> 64) as u64);
+    let p0 = clmul_u64(a0, b0);
+    let p2 = clmul_u64(a1, b1);
+    let pm = clmul_u64(a0 ^ a1, b0 ^ b1) ^ p0 ^ p2;
+    let lo = p0 ^ (pm << 64);
+    let hi = p2 ^ (pm >> 64);
+    let top = (hi >> 121) ^ (hi >> 126) ^ (hi >> 127);
+    let red_top = top ^ (top << 1) ^ (top << 2) ^ (top << 7);
+    lo ^ hi ^ (hi << 1) ^ (hi << 2) ^ (hi << 7) ^ red_top
 }
 
-/// The challenges from the link challenge, six per MAC: `a_{r,j}` is the first 16 bytes of
-/// `SHA-256("panzk-passkey/mac" || r || j || link)`.
+/// The challenges from the link challenge, six per MAC, via 400-bit `TurboSHAKE256`
+/// (`DOMAIN_IDEAL_ORACLE`) for full 128-bit QROM consistency.
 pub fn challenges(link: &[u8]) -> [[u128; BLOCKS]; REPS] {
+    let mut pre = Vec::with_capacity(28 + link.len());
+    pre.extend_from_slice(b"panzk-passkey/mac/v2");
+    pre.extend_from_slice(&(link.len() as u64).to_le_bytes());
+    pre.extend_from_slice(link);
+    let mut seed = [0u8; 50];
+    turboshake256(&pre, DOMAIN_IDEAL_ORACLE, &mut seed);
     core::array::from_fn(|r| {
         core::array::from_fn(|j| {
-            let mut buf = b"panzk-passkey/mac".to_vec();
-            buf.push(r as u8);
-            buf.push(j as u8);
-            buf.extend_from_slice(link);
-            let h = dsig_realcrypto::sha256::sha256(&buf);
-            u128::from_le_bytes(h[..16].try_into().expect("16 bytes"))
+            let mut buf = [0u8; 52];
+            buf[..50].copy_from_slice(&seed);
+            buf[50] = r as u8;
+            buf[51] = j as u8;
+            let mut out = [0u8; 16];
+            turboshake256(&buf, DOMAIN_IDEAL_ORACLE, &mut out);
+            u128::from_le_bytes(out)
         })
     })
 }

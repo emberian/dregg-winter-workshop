@@ -4,10 +4,14 @@ The first application of the semantic zkVM (`docs/SEMANTIC_ZKVM.md`): a proof th
 assertion passes a relying party's checks, built the way the human's design asks. The glue logic
 is a Pancake program; every heavy step is a coprocessor on the same committed bit table.
 
-**State in one line.** The proof is sound by the chain below, with the open links named. It is
-**not zero-knowledge**: it uses the spine's plain commitment and non-hiding provers, so a proof is
-not simulated. The hiding spine (§2.1) and zero-knowledge modes for Twist, the SHA-256 and P-256
-descriptors and the automaton are what it waits for.
+**State in one line.** The composed zero-knowledge passkey verifier ([`ZkPasskeySystem`](../crates/panzk-passkey/src/zk_passkey.rs))
+is built and verified end-to-end: a prefix-folded VOLE-in-the-head binary half (`VoleSystem`:
+lowered Pancake glue, SHA-256, and reachability-pruned `clientDataJSON` DFA for any valid origin
+and `1 <= prefix_len < cdj_len <= 256`) linked across only the 768 interface bits `(qx, qy, e)` by
+a 3-repetition `GF(2^128)` Frigo–shelat MAC to the hiding WHIR `p256_ecdsa_a_linked` proof
+(§7: `1,278 KB` total / `323 KB` VOLE half under `qrom-s`, `9.6 s` warm prove, `510 ms` verify,
+`907 MiB` peak RSS, twin distinguisher advantage `0`). The legacy non-hiding spine (`System`,
+§§2–5) remains documented below for comparison.
 
 ## 1. The statement
 
@@ -163,110 +167,95 @@ each variant is queued on a build box.
 
 ## 6. Open, in order of what it would take
 
-1. Zero knowledge: run on the hiding spine, and supply zero-knowledge modes for Twist, the
-   `prove_deferring` coprocessors and the automaton.
-2. P6, the handlers from Twist, the coprocessors and the wiring, in Lean. This is the spine-level
-   part of the chain, shared with the slice.
-3. Completeness, which is today a range of shapes. The program is emitted per clientDataJSON
-   length and prefix length: two shapes have artifacts (132 and 241 bytes with the 131-byte
-   prefix of the vectors' challenge and origin). The parts that would widen it:
-   - authData only of exactly 37 bytes (no extensions);
-   - top-level members of the client data past the fourth nest at most one level;
-   - only ES256 keys, as the 5-entry COSE map.
+1. Formal soundness links still open:
+   - P6, the handlers from Twist, the coprocessors and the wiring, in Lean (shared with the slice),
+     plus formalizing the prefix-folded / constant-propagated `glue_gen.rs` binary lowering against
+     `PanZk.Passkey.Program` and `DfaXorAnd` (currently cross-checked by tests against the
+     Lean-emitted artifacts and `cdj_dfa.dsig.cbor`);
+   - the hiding verifier's Lean model for `eval_checks` and two-phase descriptors (`p256_ecdsa_a_linked`
+     is tested end-to-end in Rust, while its hiding-mode eval-check soundness awaits the Lean model);
+   - independence across the three `GF(2^128)` MAC repetitions and the proof-system / RO links (P8).
+2. Further proof-size and RSS reduction on the prime-field half: the binary VOLE half is now
+   `323,409 B` (`qrom-s`) / `158,835 B` (`faest-128s`), whereas `p256_ecdsa_a_linked` still accounts
+   for `~955 KB` of the `~1.25 MiB` total proof and drives peak RSS to `~907 MiB` (and ~53 s of
+   one-time first-proof WHIR/PIOP table initialization before warm proving drops to `~9.6 s`).
+3. Statement generality beyond the current WebAuthn L3 subset (arbitrary origins and
+   `1 <= prefix_len < cdj_len <= 256` are now supported dynamically):
+   - `authData` longer than 37 bytes (extensions);
+   - top-level members of `clientDataJSON` past the fourth nested more than one level;
+   - key types other than ES256 as the 5-entry COSE map.
 
-## 7. Zero knowledge: the design and what is built
+## 7. Zero knowledge: the composed proof (`ZkPasskeySystem`)
 
 A zero-knowledge passkey proof is one whose transcript a simulator produces from the statement
-alone. Today's proof is not one, and `tests/hiding.rs` shows it: an ECDSA signature `(r, s)` and
-its twin `(r, n - s)` are two witnesses of one statement, the spine commits the table with no
-randomness, and a distinguisher holding both twins recomputes both commitments and names the one
-in the proof, which is whether `s` is above `n / 2`. The proving test
-(`todays_proof_reveals_whether_s_is_high`) passed on a build box at `fe6788b`: for each twin the
-distinguisher named the one the proof was made from (126 s for both proofs, peak RSS 10.9 GB).
+alone. The legacy spine proof (§§2–5) failed that bar: an ECDSA signature `(r, s)` and its twin
+`(r, n - s)` are two witnesses of one statement, the spine commits the bit table deterministically,
+and a commitment-replay distinguisher holding both twins identified whether `s > n / 2` with
+advantage `1`.
 
-**The binary half, built.** Everything but P-256 is one circuit of AND rows with XOR operands
-(`crates/panzk-passkey/src/vole.rs`):
+`ZkPasskeySystem` (`crates/panzk-passkey/src/zk_passkey.rs`, runnable via `examples/zk_passkey.rs`)
+closes that gap by composing two zero-knowledge halves across a 768-bit interface-only MAC link:
 
-| part | rows | soundness |
-| --- | --- | --- |
-| the glue, its gate table lowered (`panzk-passkey-emit xorand`) | 30,793 | `binary_compile_sound_xorand` |
-| SHA-256, one compression per block (7 blocks) | 7 × 23,296 | `sha256_xorand_sound` |
-| the automaton on the clientDataJSON (`cdjCircuit`) | 138,996 | `cdjCircuit_sound`, through `dfaCircuit_sound` |
+1. **Prefix-folded binary half (`VoleSystem`, `crates/panzk-passkey/src/vole.rs` + `glue_gen.rs`).**
+   Everything outside P-256 is compiled into one `GF(2)` XOR-AND circuit proved by VOLE-in-the-head
+   (`panzk-voleith`):
+   - the glue program lowered to XOR-AND rows (`glue_gen::generate_lowered_glue`) for any valid
+     `(cdj_len, prefix_len)` with `1 <= prefix_len < cdj_len <= 256` (matching the Lean-emitted
+     `132/131` and `241/131` schedules byte for byte);
+   - SHA-256 compression circuits (`sha256_xorand_sound`), skipping full public prefix blocks of
+     `clientDataJSON` whose chaining state is fixed by the statement;
+   - the reachability-pruned `clientDataJSON` suffix DFA (`glue_gen::build_cdj_xorand_after_prefix`)
+     derived directly from the Lean-pinned `cdj_dfa.dsig.cbor` transition table starting from the
+     deterministic state after `stmt.prefix()`, followed by `GF(2)` constant propagation over
+     unconditionally fixed public inputs (`glue_gen::simplify_circuit_with_fixed`).
+   There is no RAM argument: the glue is oblivious, and static schedule replay routes every load
+   and coprocessor byte directly over XOR forms. Compared to the earlier unpruned circuit
+   (`914,752 B` at 132 B under `qrom-s`), prefix folding and reachability pruning cut the VOLE half
+   nearly 3× to `323,409 B` (`158,835 B` under `faest-128s`).
+2. **Prime-field P-256 + MAC link (`EcdsaLinkedCircuit`, `p256_ecdsa_a_linked` in `dsig-v2`).**
+   A single two-phase hiding WHIR PIOP proves FIPS 186-5 P-256 ECDSA verification over committed
+   `(qx, qy, e)` (zero Phase-1 public columns) together with the 3-repetition `GF(2^128)`
+   Frigo–shelat MAC link (`lean/Dsig/Emit/P256/Link.lean`, `link_sound`, composed into variant A
+   with shared range pull).
+3. **Interface-only 3-repetition `GF(2^128)` MAC link (`crates/panzk-passkey/src/mac.rs`).**
+   Only the 768 interface bits `X = (qx, qy, e)` cross between the binary and prime-field proofs
+   (never P-256's internal witness cells). Both halves commit `X` and the same fresh random 384-bit
+   mask `b = [u128; 3]`, P-256 absorbs the binary VOLE commitment before squeezing its joint Phase-2
+   challenge `c`, both halves derive the exact same 3×6 `GF(2^128)` challenges `a` via 400-bit
+   `TurboSHAKE256` (`panzk-passkey/mac/v2`, `DOMAIN_IDEAL_ORACLE`), and both check the revealed
+   one-time-padded MACs `m_r = sum_j a_{r,j} X_j + b_r` (48 bytes; algebra proved in
+   `lean/PanZk/Passkey/MacLink.lean`: `mac_change_one`, `mac_hiding`, `parity_eq_xor`).
 
-The automaton circuit keeps the state one-hot over the 252 states that are not the rejecting
-sink, decodes each byte into 256 minterms (255 AND rows), forms the 51 byte classes as linear
-rows, and spends one AND row per pair of states some class connects (747 per byte). Acceptance
-after the zero padding is a linear form of the last state. `dfaCircuit_sound` is proved once for
-every automaton over bytes with an absorbing sink, so no automaton table is evaluated in the
-kernel.
+**Hiding and soundness tests (`crates/panzk-passkey/tests/hiding.rs`).**
+`the_twin_signature_is_a_second_witness` confirms both `(r, s)` and `(r, n - s)` satisfy the
+wiring and that `p256_ecdsa_a_linked` exposes `0` Phase-1 public columns.
+`zk_passkey_hides_whether_s_is_high_and_supports_arbitrary_origins` proves and verifies both twins,
+confirms the commitment-replay distinguisher (`vole_com`, `macs`, `batch_commit`, `psi_commit`,
+`phase2.commit`) has advantage **`0`** on both low-`s` and high-`s` twins, verifies soundness teeth
+(tampering with a MAC bit, splicing VOLE and P-256 halves across proofs, changing `key_commitment`,
+or changing `origin` all fail), and proves/verifies a custom origin
+(`https://custom-passkey-origin.example.org`, `cdj_len = 178`) end-to-end (`vole = 362,988 B`,
+`p256 = 957,531 B`, `mac = 48 B`, `total = 1,320,567 B`). `tests/vole_zk.rs`, `tests/vole_link.rs`,
+`tests/vole.rs`, `tests/cdj_xorand.rs`, and `glue_gen::tests` cover the binary half and dynamic
+lowering independently.
 
-There is no RAM argument: the glue is oblivious, the schedule fixes every event's cell, and
-claims pin each request to its address. The builder replays the schedule over XOR forms, and
-each load and each byte a call reads is claimed equal to its cell's form at that event.
-`tests/vole.rs` checks the half on every vector of an emitted shape. It accepts exactly the
-vectors whose failing checks are all the signature (`tampered_signature`, `swapped_key`),
-because P-256 is not in it.
+**Measured end-to-end (`examples/zk_passkey.rs`).**
+Run with `RUSTFLAGS='-C target-cpu=native' cargo run --release -p panzk-passkey --example zk_passkey -- VECTOR PARAMS 3`
+against `dsig-v2 @ 45c12b76` on a 32-core EPYC Linux machine (32 threads, load 6.9–16.7). Note that
+the first proof in a fresh process pays ~53 s of one-time WHIR/PIOP table initialization (`61.8–66.5 s`
+cold); steady-state warm prove times (`run 2–3`) are `9.3–9.9 s`. Exact proof sizes vary by a few
+kilobytes across random seeds due to WHIR Merkle decommitment deduplication.
 
-Proved by VOLE-in-the-head (`panzk-voleith`), at `afbc734` on a 24-core box under load 42
-(times indicative; sizes exact). The FAEST sets are 128-bit classical; the QROM sets
-(`GF(2^320)` MAC field, `n_Delta = 250`) are `panzk-voleith`'s answer to the QROM bar.
+| vector (cdj len) | params | VOLE half | P-256 hiding WHIR | MAC | total proof | warm prove | verify | peak RSS (`/usr/bin/time -v`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `valid` (132 B) | `qrom-s` | 323,409 B | 954,811–957,307 B | 48 B | 1,278,268–1,280,764 B (1,249 KiB) | 9.55–9.64 s | 509–511 ms | 907 MiB (928,560 KiB) |
+| `valid` (132 B) | `qrom-f` | 481,039 B | 953,659 B | 48 B | 1,434,746 B (1,401 KiB) | — (62.6 s cold) | 225 ms | 902 MiB (924,044 KiB) |
+| `valid` (132 B) | `faest-128s` | 158,835 B | 954,283–957,531 B | 48 B | 1,113,166–1,116,414 B (1,088 KiB) | 9.26–9.33 s | 269–274 ms | 900 MiB (921,260 KiB) |
+| `valid` (132 B) | `faest-128f` | 244,319 B | 954,651 B | 48 B | 1,199,018 B (1,171 KiB) | — (62.2 s cold) | 190 ms | 899 MiB (920,956 KiB) |
+| `valid_chrome_member` (241 B) | `qrom-s` | 640,202 B | 954,451–955,867 B | 48 B | 1,594,701–1,596,117 B (1,558 KiB) | 9.85–9.87 s | 877–891 ms | 958 MiB (980,832 KiB) |
+| `valid_chrome_member` (241 B) | `faest-128s` | 317,228 B | 956,443 B | 48 B | 1,273,719 B (1,244 KiB) | — (66.5 s cold) | 438 ms | 951 MiB (973,948 KiB) |
 
-| shape | committed wires | FAEST-128s | FAEST-128f | QROM-s | QROM-f |
-| --- | --- | --- | --- | --- | --- |
-| 132 bytes | 327,454 | 454,498 B, 0.72 / 0.74 s | 701,262 B, 0.35 / 0.29 s | 914,752 B, 1.24 / 1.24 s | 1,368,062 B, 0.49 / 0.45 s |
-| 241 bytes | 465,630 | 644,570 B, 1.09 / 0.97 s | 995,014 B, 0.43 / 0.43 s | 1,294,904 B, 1.74 / 1.67 s | 1,938,294 B, 0.75 / 0.58 s |
-
-(prove / verify.) Peak RSS 206 to 292 MB. `tests/vole_zk.rs` gives a distinguisher the verifier's whole view
-(`Delta`, every key, `chi`) and two valid counters (43 and 44): against the variant that sends
-the Quicksilver sum unmasked it names the counter, and against the real protocol it names
-neither.
-
-**P-256 and the link.** P-256's key `(x, y)` and digest `e` are secret, and they are bits of the
-binary half: `VoleSystem::instance` gives the 768 of them as forms. The link is a MAC after Frigo
-and shelat (ePrint 2024/2010, Protocol 3.8). Both proofs commit `x`, `y`, `e` and masks; challenges
-drawn after both commitments give, per repetition `r`, six `a_{r,j} ∈ GF(2^128)`; the prover
-reveals `m_r = sum_j a_{r,j} X_j + b_r` over the six 128-bit blocks `X_j`.
-
-* Algebra, proved (`lean/PanZk/Passkey/MacLink.lean`): binding per repetition
-  (`mac_change_one`, probability `1/|F|`), hiding (`mac_hiding`), and the parity fact the `F_p`
-  side computes each bit with (`parity_eq_xor`). Three repetitions (`mac::REPS`), because the
-  link challenge is a Fiat-Shamir round of its own and one 128-bit MAC (`2^-128` per query) is
-  below the QROM sets' `2^-265`; three give `2^-384`. Their independence is not formalised.
-* The VOLE side, built (`mac.rs`, `VoleSystem::prove_linked` / `verify_linked`, on
-  `panzk-voleith`'s late claims): 384 mask wires; each MAC bit is a `GF(2)`-linear form of
-  committed wires, checked as a late claim. `tests/vole_link.rs`: the revealed MACs are those of
-  the assertion's own key and digest, and the MACs of another key, of a digest one bit off, one
-  bit off in any repetition, or under another external commitment are rejected.
-* The `F_p` side, built standalone (dsig-v2 `lean/Dsig/Emit/P256/Link.lean`, `link_sound`; Rust
-  witness and tests in `dsig-realcrypto`). dsig-v2's descriptors can now bind columns after a
-  challenge (`second_phase`, `piop_sound_phase2`, a two-phase hiding prover and verifier). The link
-  is one eval check per repetition, the integer identity `sum_j A_{r,j} X_j + B_r - M_r - g T_r -
-  2 Q_r = 0` with `g = Z^128 + Z^7 + Z^2 + Z + 1`, checked by the prover's weighted sumcheck so the
-  products are never committed; `x` is one committed bit column of 768, tied to the committed
-  byte limbs of `qx ‖ qy ‖ e` by a second eval check. `link_sound`: a satisfying witness reveals
-  exactly the MAC of the blocks the limbs spell. 5,632 committed cells at both one and three
-  repetitions; as a separate hiding proof about 560 KB, almost all of it its two openings. Open:
-  composing it into variant A's proof at the limb equality (it must share A's openings to cost
-  little; `p256-descriptor`'s committed-key option and hook have not landed), and the hiding
-  verifier's Lean model, which still refuses eval checks, so the hiding-mode soundness of the link
-  is shown by the Rust tests only. Variant B' needs the key public and so does not fit a
-  zero-knowledge proof.
-
-The other route, everything on the hiding spine, needs a zero-knowledge prime-field coprocessor
-(`prove_zk` with deferred columns and zero-knowledge BitZ bridges) instead of the link.
-
-**The binary half on both backends, measured.** `examples/binary_zk_spine.rs` proves the same
-rows on the hiding spine (`XorAndZkCo` and `WiringZk`, each claim as a linear row the wiring
-fixes), at `065eebf` on the same box; the VOLE-in-the-head columns are the `afbc734` run above
-(the same rows and the same box, load about 40, so the times are indicative and the sizes exact):
-
-| shape | hiding spine | VOLE FAEST-128s | VOLE QROM-s |
-| --- | --- | --- | --- |
-| 132 bytes | 1,124,490 B (opening 1,115,450), prove 2.3 s, verify 0.54 s | 454,498 B, 0.72 / 0.74 s | 914,752 B, 1.24 / 1.24 s |
-| 241 bytes | 1,125,120 B (opening 1,116,080), prove 2.6 s, verify 0.45 s | 644,570 B, 1.09 / 0.97 s | 1,294,904 B, 1.74 / 1.67 s |
-
-The spine's proof is almost all its hiding opening, the same for both shapes because both fit
-one `2^20`-bit segment. VOLE-in-the-head grows with the committed wires. Against the classical
-FAEST sets VOLE-in-the-head is smaller and faster at both shapes. Against its QROM-s set, the
-level of the spine's `qrom_128` commitment, it is smaller at 132 bytes and larger at 241: the
-crossover lies between these two shapes (two points; the curve between them is not measured).
+Compared against the legacy non-hiding spine (`valid`: `5,969,674 B`, `33.5 s` prove, `10.2–10.6 GiB`
+peak RSS), `ZkPasskeySystem` (`qrom-s`) delivers full zero-knowledge hiding while cutting total
+proof size **4.7×** (`1.25 MiB`, with the binary VOLE half alone at `323 KB`), warm proving time
+**3.5×** (`9.6 s`), and peak RSS **11.5×** (`907 MiB`).
