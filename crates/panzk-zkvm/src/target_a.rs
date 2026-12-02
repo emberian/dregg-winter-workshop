@@ -1,0 +1,517 @@
+//! Target A: native compilation of the `sha_msg` Pancake program via CakeML (`cake --pancake`).
+//!
+//! Takes the exact Pancake source corresponding to `PanZk.Zkvm.sliceK k` (`magic`, `length`,
+//! `@sha256` FFI call, digest comparison), compiles it to native machine code using `cake --pancake`
+//! + a C99 FFI runtime harness (`ffisha256`), executes the resulting native binary on concrete
+//! `(Statement, Message)` inputs, and compares the native 64-bit result word and 32-byte digest
+//! bit-for-bit against Target B (`panzk-zkvm` succinct ZK proving).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use crate::program::{MAGIC, VAR_RESULT};
+use crate::{Message, SliceError, Statement, System};
+
+/// Errors produced by Target A compilation, execution, or dual-target comparison.
+#[derive(Debug)]
+pub enum TargetAError {
+    Io(std::io::Error),
+    CakeFailed { status: Option<i32>, stderr: String },
+    CcFailed { status: Option<i32>, stderr: String },
+    RunFailed { status: Option<i32>, stderr: String },
+    ParseOutput(String),
+    TargetB(SliceError),
+    Mismatch(String),
+}
+
+impl From<std::io::Error> for TargetAError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<SliceError> for TargetAError {
+    fn from(e: SliceError) -> Self {
+        Self::TargetB(e)
+    }
+}
+
+/// Canonical Pancake source for `PanZk.Zkvm.sliceK k` (`8 * k`-byte payload).
+///
+/// Heap layout at `@base`:
+/// - `cell 0` (`+0`): magic word (`"panzkv01"`, `0x3130766b7a6e6170`)
+/// - `cell 1` (`+8`): payload byte length (`8 * k`)
+/// - `cells 2 .. 2+k` (`+16 .. +16+8k`): payload bytes
+/// - `cells 2+k .. 6+k` (`+16+8k .. +48+8k`): 32-byte digest output buffer written by `@sha256`
+/// - `cells 6+k .. 10+k` (`+48+8k .. +80+8k`): expected 32-byte public digest
+/// - `cell 10+k` (`+80+8k`): 64-bit mismatch word written by `main` (`0` iff all checks pass)
+pub fn pancake_source(k: usize) -> String {
+    assert!(k >= 1, "payload must be at least 1 word");
+    let payload_bytes = 8 * k;
+    let dig_off = 16 + payload_bytes;
+    let pub_off = dig_off + 32;
+    let res_off = pub_off + 32;
+    format!(
+        "\
+fun sha_msg(1 base, 1 d0, 1 d1, 1 d2, 1 d3) {{
+  var magic = lds 1 base;
+  var len = lds 1 (base + 8);
+  @sha256(base + 16, {payload_bytes}, base + {dig_off}, 32);
+  var h0 = lds 1 (base + {dig_off});
+  var h1 = lds 1 (base + {dig1});
+  var h2 = lds 1 (base + {dig2});
+  var h3 = lds 1 (base + {dig3});
+  var res = (magic ^ {MAGIC}) | (len ^ {payload_bytes}) | (h0 ^ d0) | (h1 ^ d1) | (h2 ^ d2) | (h3 ^ d3);
+  return res;
+}}
+
+fun main() {{
+  var base = @base;
+  var d0 = lds 1 (base + {pub_off});
+  var d1 = lds 1 (base + {pub1});
+  var d2 = lds 1 (base + {pub2});
+  var d3 = lds 1 (base + {pub3});
+  var res = sha_msg(base, d0, d1, d2, d3);
+  st (base + {res_off}), res;
+  return 0;
+}}
+",
+        dig1 = dig_off + 8,
+        dig2 = dig_off + 16,
+        dig3 = dig_off + 24,
+        pub1 = pub_off + 8,
+        pub2 = pub_off + 16,
+        pub3 = pub_off + 24,
+    )
+}
+
+/// Self-contained C99 FFI runtime harness for the compiled Pancake `sha_msg` binary.
+///
+/// Implements `ffisha256` (FIPS 180-4 SHA-256), `cml_clear`, `cml_exit`, and a `main` driver that
+/// loads `(magic_hex, length_dec, payload_hex, expected_digest_hex)` from CLI arguments into
+/// `cml_heap`, invokes `cml_main()`, and prints `result=0x<16-hex> digest=<64-hex>`.
+pub fn c_harness_source(k: usize) -> String {
+    assert!(k >= 1, "payload must be at least 1 word");
+    let payload_bytes = 8 * k;
+    let dig_cell = 2 + k;
+    let pub_cell = 6 + k;
+    let res_cell = 10 + k;
+    format!(
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void cml_main(void);
+extern void *cml_heap;
+extern void *cml_stack;
+extern void *cml_stackend;
+
+static const uint32_t SHA_K[64] = {{
+  0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+  0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+  0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+  0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+  0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+  0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+  0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+  0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+}};
+
+static inline uint32_t rotr32(uint32_t x, unsigned n) {{ return (x >> n) | (x << (32 - n)); }}
+
+static void sha256_compute(const uint8_t *msg, size_t len, uint8_t out[32]) {{
+  uint32_t h[8] = {{
+    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+  }};
+  size_t padded_len = ((len + 9 + 63) / 64) * 64;
+  uint8_t *buf = (uint8_t *)calloc(padded_len, 1);
+  if (!buf) exit(97);
+  memcpy(buf, msg, len);
+  buf[len] = 0x80;
+  uint64_t bit_len = (uint64_t)len * 8;
+  for (int i = 0; i < 8; i++) buf[padded_len - 1 - i] = (uint8_t)(bit_len >> (8 * i));
+  for (size_t off = 0; off < padded_len; off += 64) {{
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {{
+      w[i] = ((uint32_t)buf[off + 4*i] << 24) | ((uint32_t)buf[off + 4*i + 1] << 16) |
+             ((uint32_t)buf[off + 4*i + 2] << 8) | (uint32_t)buf[off + 4*i + 3];
+    }}
+    for (int i = 16; i < 64; i++) {{
+      uint32_t s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+      uint32_t s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+      w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }}
+    uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+    for (int i = 0; i < 64; i++) {{
+      uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      uint32_t ch = (e & f) ^ ((~e) & g);
+      uint32_t t1 = hh + S1 + ch + SHA_K[i] + w[i];
+      uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = S0 + maj;
+      hh = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }}
+    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+  }}
+  free(buf);
+  for (int i = 0; i < 8; i++) {{
+    out[4*i]   = (uint8_t)(h[i] >> 24);
+    out[4*i+1] = (uint8_t)(h[i] >> 16);
+    out[4*i+2] = (uint8_t)(h[i] >> 8);
+    out[4*i+3] = (uint8_t)(h[i]);
+  }}
+}}
+
+static int hex_nibble(char c) {{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}}
+
+static int parse_hex(const char *hex, uint8_t *dst, size_t nbytes) {{
+  if (strlen(hex) != 2 * nbytes) return -1;
+  for (size_t i = 0; i < nbytes; i++) {{
+    int hi = hex_nibble(hex[2*i]);
+    int lo = hex_nibble(hex[2*i + 1]);
+    if (hi < 0 || lo < 0) return -1;
+    dst[i] = (uint8_t)((hi << 4) | lo);
+  }}
+  return 0;
+}}
+
+void ffisha256(unsigned char *c, long clen, unsigned char *a, long alen) {{
+  if (clen < 0 || alen < 32) exit(99);
+  sha256_compute(c, (size_t)clen, a);
+}}
+
+static uint64_t *g_heap = NULL;
+
+void cml_clear(void) {{}}
+
+void cml_exit(int arg) {{
+  printf("result=0x%016lx digest=", (unsigned long)g_heap[{res_cell}]);
+  const uint8_t *dig = (const uint8_t *)&g_heap[{dig_cell}];
+  for (int i = 0; i < 32; i++) printf("%02x", dig[i]);
+  printf("\n");
+  fflush(stdout);
+  exit(arg);
+}}
+
+int main(int argc, char **argv) {{
+  if (argc != 5) {{
+    fprintf(stderr, "usage: sha_msg <magic_hex> <len_dec> <payload_hex> <expected_digest_hex>\n");
+    return 2;
+  }}
+  size_t heap_sz = 1024 * 1024;
+  size_t stack_sz = 1024 * 1024;
+  uint8_t *mem = (uint8_t *)aligned_alloc(4096, heap_sz + stack_sz);
+  if (!mem) return 3;
+  memset(mem, 0, heap_sz + stack_sz);
+  g_heap = (uint64_t *)mem;
+
+  g_heap[0] = strtoull(argv[1], NULL, 16);
+  g_heap[1] = strtoull(argv[2], NULL, 10);
+  if (parse_hex(argv[3], (uint8_t *)&g_heap[2], {payload_bytes}) != 0) {{
+    fprintf(stderr, "invalid payload hex (expected {payload_bytes} bytes)\n");
+    return 4;
+  }}
+  if (parse_hex(argv[4], (uint8_t *)&g_heap[{pub_cell}], 32) != 0) {{
+    fprintf(stderr, "invalid expected digest hex (expected 32 bytes)\n");
+    return 5;
+  }}
+  g_heap[{res_cell}] = 0xffffffffffffffffULL;
+
+  cml_heap = mem;
+  cml_stack = mem + heap_sz;
+  cml_stackend = mem + heap_sz + stack_sz;
+  cml_main();
+  return 0;
+}}
+"#
+    )
+}
+
+/// Configuration for invoking CakeML's `cake --pancake` compiler and a host C linker.
+#[derive(Clone, Debug)]
+pub struct TargetACompiler {
+    pub cake_bin: PathBuf,
+    pub cc_bin: PathBuf,
+    pub target: String,
+}
+
+impl TargetACompiler {
+    pub fn new(cake_bin: impl Into<PathBuf>, cc_bin: impl Into<PathBuf>, target: impl Into<String>) -> Self {
+        Self { cake_bin: cake_bin.into(), cc_bin: cc_bin.into(), target: target.into() }
+    }
+
+    /// Construct from `CAKE_BIN` (required), `CC` (default `"cc"`), and `CAKE_TARGET` (default `"x64"`).
+    pub fn from_env() -> Option<Self> {
+        let cake_bin = std::env::var_os("CAKE_BIN")?;
+        let cc_bin = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
+        let target = std::env::var("CAKE_TARGET").unwrap_or_else(|_| "x64".into());
+        Some(Self::new(cake_bin, cc_bin, target))
+    }
+
+    /// Compile `pancake_source(k)` via `cake --pancake --target=<target>` and link with `c_harness_source(k)`.
+    pub fn compile(&self, k: usize, work_dir: &Path) -> Result<TargetABinary, TargetAError> {
+        fs::create_dir_all(work_dir)?;
+        let pnk_path = work_dir.join(format!("sha_msg_k{k}.pnk"));
+        let asm_path = work_dir.join(format!("sha_msg_k{k}.S"));
+        let c_path = work_dir.join(format!("harness_k{k}.c"));
+        let bin_path = work_dir.join(format!("sha_msg_k{k}"));
+
+        let src = pancake_source(k);
+        let c_src = c_harness_source(k);
+        fs::write(&pnk_path, &src)?;
+        fs::write(&c_path, &c_src)?;
+
+        let t0 = Instant::now();
+        let pnk_file = fs::File::open(&pnk_path)?;
+        let cake_out = Command::new(&self.cake_bin)
+            .arg("--pancake")
+            .arg(format!("--target={}", self.target))
+            .stdin(pnk_file)
+            .output()?;
+        if !cake_out.status.success() {
+            return Err(TargetAError::CakeFailed {
+                status: cake_out.status.code(),
+                stderr: String::from_utf8_lossy(&cake_out.stderr).into_owned(),
+            });
+        }
+        let cake_time = t0.elapsed();
+        let asm_lines = cake_out.stdout.iter().filter(|&&b| b == b'\n').count();
+        fs::write(&asm_path, &cake_out.stdout)?;
+
+        let t1 = Instant::now();
+        let cc_out = Command::new(&self.cc_bin)
+            .args(["-O2", "-no-pie", "-o"])
+            .arg(&bin_path)
+            .arg(&asm_path)
+            .arg(&c_path)
+            .output()?;
+        if !cc_out.status.success() {
+            return Err(TargetAError::CcFailed {
+                status: cc_out.status.code(),
+                stderr: String::from_utf8_lossy(&cc_out.stderr).into_owned(),
+            });
+        }
+        let link_time = t1.elapsed();
+        let binary_bytes = fs::metadata(&bin_path)?.len();
+
+        Ok(TargetABinary {
+            k,
+            bin_path,
+            asm_path,
+            asm_lines,
+            binary_bytes,
+            cake_time,
+            link_time,
+        })
+    }
+}
+
+/// A compiled native Target A executable produced by `cake --pancake` + `cc`.
+#[derive(Clone, Debug)]
+pub struct TargetABinary {
+    pub k: usize,
+    pub bin_path: PathBuf,
+    pub asm_path: PathBuf,
+    pub asm_lines: usize,
+    pub binary_bytes: u64,
+    pub cake_time: Duration,
+    pub link_time: Duration,
+}
+
+/// Output of running a compiled native Target A executable on one `(Statement, Message)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetAOutput {
+    pub result_word: u64,
+    pub digest: [u8; 32],
+    pub wall_time: Duration,
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+impl TargetABinary {
+    /// Execute the native x86-64 binary on `(stmt, msg)`.
+    pub fn run(&self, stmt: &Statement, msg: &Message) -> Result<TargetAOutput, TargetAError> {
+        let t0 = Instant::now();
+        let out = Command::new(&self.bin_path)
+            .arg(format!("{:016x}", msg.magic))
+            .arg(msg.length.to_string())
+            .arg(encode_hex(&msg.payload))
+            .arg(encode_hex(&stmt.digest))
+            .output()?;
+        let wall_time = t0.elapsed();
+        if !out.status.success() {
+            return Err(TargetAError::RunFailed {
+                status: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut parts = stdout.split_whitespace();
+        let res_tok = parts
+            .next()
+            .and_then(|s| s.strip_prefix("result=0x"))
+            .ok_or_else(|| TargetAError::ParseOutput(stdout.as_ref().to_owned()))?;
+        let dig_tok = parts
+            .next()
+            .and_then(|s| s.strip_prefix("digest="))
+            .ok_or_else(|| TargetAError::ParseOutput(stdout.as_ref().to_owned()))?;
+        let result_word = u64::from_str_radix(res_tok, 16)
+            .map_err(|e| TargetAError::ParseOutput(format!("bad result hex: {e}")))?;
+        let digest = decode_hex_32(dig_tok)
+            .ok_or_else(|| TargetAError::ParseOutput(format!("bad digest hex: {dig_tok}")))?;
+        Ok(TargetAOutput { result_word, digest, wall_time })
+    }
+}
+
+/// Summary of verifying Target A (native machine code) and Target B (succinct ZK proof) on the
+/// exact same Pancake program and inputs.
+#[derive(Clone, Debug)]
+pub struct DualTargetReport {
+    pub k: usize,
+    pub target_a_result: u64,
+    pub target_b_result: u64,
+    pub target_a_digest: [u8; 32],
+    pub target_b_digest: [u8; 32],
+    pub proof_bytes: Option<usize>,
+    pub target_a_exec: Duration,
+    pub target_b_wire: Duration,
+    pub target_b_prove: Option<Duration>,
+    pub target_b_verify: Option<Duration>,
+}
+
+/// Run BOTH Target A (`bin`) and Target B (`system`) on `(stmt, msg)`, verifying bit-for-bit
+/// agreement on `result_word` and `digest`, and proving + verifying Target B whenever accepted
+/// (or confirming Target B refuses with `WitnessMismatch` whenever rejected).
+pub fn verify_dual_target(
+    system: &System,
+    bin: &TargetABinary,
+    stmt: &Statement,
+    msg: &Message,
+    seed: [u8; 32],
+) -> Result<DualTargetReport, TargetAError> {
+    let a = bin.run(stmt, msg)?;
+
+    let t_w = Instant::now();
+    let trace = system.trace(msg)?;
+    let input = system.input_words(stmt, &trace);
+    let wires = system.wires(&input);
+    let outputs = system.output_words(&wires);
+    let target_b_wire = t_w.elapsed();
+
+    let target_b_result = outputs[VAR_RESULT];
+    let target_b_digest = dsig_realcrypto::sha256::sha256(&msg.payload);
+
+    if a.result_word != target_b_result {
+        return Err(TargetAError::Mismatch(format!(
+            "result word mismatch: Target A = {:#018x}, Target B = {:#018x}",
+            a.result_word, target_b_result
+        )));
+    }
+    if a.digest != target_b_digest {
+        return Err(TargetAError::Mismatch(format!(
+            "digest mismatch: Target A = {}, Target B = {}",
+            encode_hex(&a.digest),
+            encode_hex(&target_b_digest)
+        )));
+    }
+
+    let (proof_bytes, target_b_prove, target_b_verify) = if a.result_word == 0 {
+        if system.is_zero_knowledge() {
+            let tp = Instant::now();
+            let proof = system.zk_prove(stmt, msg, seed)?;
+            let prove_d = tp.elapsed();
+            let tv = Instant::now();
+            system.zk_verify(stmt, &proof)?;
+            let verify_d = tv.elapsed();
+            (Some(proof.byte_len().0), Some(prove_d), Some(verify_d))
+        } else {
+            let tp = Instant::now();
+            let proof = system.prove(stmt, msg, seed)?;
+            let prove_d = tp.elapsed();
+            let tv = Instant::now();
+            system.verify(stmt, &proof)?;
+            let verify_d = tv.elapsed();
+            (Some(proof.byte_len().0), Some(prove_d), Some(verify_d))
+        }
+    } else {
+        let refused = if system.is_zero_knowledge() {
+            matches!(system.zk_prove(stmt, msg, seed), Err(SliceError::WitnessMismatch(_)))
+        } else {
+            matches!(system.prove(stmt, msg, seed), Err(SliceError::WitnessMismatch(_)))
+        };
+        if !refused {
+            return Err(TargetAError::Mismatch(
+                "Target A rejected (nonzero result) but Target B did not return WitnessMismatch".into(),
+            ));
+        }
+        (None, None, None)
+    };
+
+    Ok(DualTargetReport {
+        k: bin.k,
+        target_a_result: a.result_word,
+        target_b_result,
+        target_a_digest: a.digest,
+        target_b_digest,
+        proof_bytes,
+        target_a_exec: a.wall_time,
+        target_b_wire,
+        target_b_prove,
+        target_b_verify,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pancake_source_and_harness_layout_match_slice_shape() {
+        for k in [4usize, 8, 16] {
+            let src = pancake_source(k);
+            let bytes = 8 * k;
+            let dig_off = 16 + bytes;
+            let pub_off = dig_off + 32;
+            let res_off = pub_off + 32;
+            assert!(src.contains(&format!("@sha256(base + 16, {bytes}, base + {dig_off}, 32);")));
+            assert!(src.contains(&format!("(len ^ {bytes})")));
+            assert!(src.contains(&format!("(magic ^ {MAGIC})")));
+            assert!(src.contains(&format!("lds 1 (base + {pub_off})")));
+            assert!(src.contains(&format!("st (base + {res_off}), res;")));
+
+            let c = c_harness_source(k);
+            assert!(c.contains(&format!("g_heap[{}]", 10 + k)));
+            assert!(c.contains(&format!("g_heap[{}]", 6 + k)));
+            assert!(c.contains(&format!("g_heap[{}]", 2 + k)));
+        }
+    }
+}
