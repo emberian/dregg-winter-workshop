@@ -22,15 +22,17 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use dsig_realcrypto::sha256::{H0, compress, pad, sha256 as native_sha256};
-use panzk_xorand::{Circuit, Lin, sha256, sha256_block_wire, sha256_hin_wire, sha256_inputs_words};
+use panzk_xorand::{Circuit, Lin, Row, sha256, sha256_block_wire, sha256_hin_wire, sha256_inputs_words};
 
 use crate::cdj_xorand;
 use crate::schedule::{Event, Schedule};
 use crate::statement::{AUTH_DATA_LEN, Assertion, COSE_KEY_LEN, Statement, le_words};
-use crate::system::{
-    CALL_JSON, CALL_P256, CALL_SHA_CDJ, CALL_SHA_KEY, CALL_SHA_MSG, COSE_CONSTANTS, COSE_X, COSE_Y, KEY_LEN, MSG_LEN, PasskeyError,
-    public_words,
-};
+use crate::PasskeyError;
+use crate::schedule::{CALL_JSON, CALL_P256, CALL_SHA_CDJ, CALL_SHA_KEY, CALL_SHA_MSG, public_words};
+use crate::statement::{COSE_CONSTANTS, COSE_X, COSE_Y};
+
+const MSG_LEN: usize = AUTH_DATA_LEN + 32;
+const KEY_LEN: usize = COSE_KEY_LEN + 32;
 
 /// Bits of each number P-256 shares with this half.
 pub const SHARED_NUMBER_BITS: usize = 256;
@@ -70,15 +72,6 @@ fn remap(l: &Lin, f: impl Fn(usize) -> usize) -> Lin {
     Lin { c: l.c, ws: l.ws.iter().map(|&w| f(w as usize) as u32).collect() }
 }
 
-fn render(l: &Lin) -> String {
-    let mut s = String::from(if l.c { "1" } else { "0" });
-    for w in &l.ws {
-        s.push(' ');
-        s.push_str(&w.to_string());
-    }
-    s
-}
-
 /// A 64-bit word as forms, bit `i` first.
 type Word = Vec<Lin>;
 
@@ -113,7 +106,7 @@ impl VoleSystem {
         let prefix = stmt.prefix();
         let prefix_len = prefix.len();
         let rp_id_hash = native_sha256(&stmt.rp_id);
-        let (schedule, _) = crate::artifacts::glue(stmt.cdj_len, prefix_len).ok_or_else(|| art("no glue program for this shape"))?;
+        let schedule = crate::artifacts::schedule(stmt.cdj_len, prefix_len).ok_or_else(|| art("no glue program for this shape"))?;
         let sched = Schedule::parse(&schedule).map_err(PasskeyError::Artifact)?;
         let prog = lowered_glue(stmt.cdj_len, prefix_len).ok_or_else(|| art("no lowered glue for this shape"))?;
         let cdj = crate::glue_gen::build_cdj_xorand_after_prefix(crate::artifacts::cdj_dfa(), &prefix, stmt.cdj_len)
@@ -153,8 +146,8 @@ impl VoleSystem {
         let sw = |b: usize, w: usize| if w < 768 { s0 + 768 * b + w } else { inputs + p_rows + s_rows * b + (w - 768) };
         let dw = |w: usize| if w < cdj.inputs() { d0 + w } else { inputs + p_rows + s_rows * nb + (w - cdj.inputs()) };
         let rows = p_rows + s_rows * nb + cdj.rows().len();
-        let mut text = format!("xorand inputs {inputs} rows {rows} outputs 0\n");
-        let mut row = |out: usize, a: Lin, b: Lin, c: Lin| text.push_str(&format!("{out} | {} | {} | {}\n", render(&a), render(&b), render(&c)));
+        let mut combined = Vec::with_capacity(rows);
+        let mut row = |out: usize, a, b, c| combined.push(Row { out: out as u32, a, b, c });
         for r in prog.rows() {
             row(pw(r.out as usize), remap(&r.a, pw), remap(&r.b, pw), remap(&r.c, pw));
         }
@@ -167,7 +160,7 @@ impl VoleSystem {
         for r in cdj.rows() {
             row(dw(r.out as usize), remap(&r.a, dw), remap(&r.b, dw), remap(&r.c, dw));
         }
-        let raw_circuit = Circuit::parse(text.trim_end()).map_err(|e| PasskeyError::Artifact(format!("{e:?}")))?;
+        let raw_circuit = Circuit::from_rows(inputs, combined, Vec::new()).map_err(|e| PasskeyError::Artifact(format!("{e:?}")))?;
 
         let mut sys = Self {
             sched,

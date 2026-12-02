@@ -34,6 +34,15 @@ pub struct Assertion {
 pub const AUTH_DATA_LEN: usize = 37;
 pub const COSE_KEY_LEN: usize = 77;
 
+/// `es256Template`'s constant bytes: `(offset, byte)`.
+pub const COSE_CONSTANTS: [(usize, u8); 13] = [
+    (0, 0xA5), (1, 0x01), (2, 0x02), (3, 0x03), (4, 0x26), (5, 0x20), (6, 0x01), (7, 0x21), (8, 0x58), (9, 0x20),
+    (42, 0x22), (43, 0x58), (44, 0x20),
+];
+pub const COSE_X: usize = 10;
+pub const COSE_Y: usize = 45;
+
+
 /// RFC 4648 §5 without padding.
 pub fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

@@ -46,6 +46,59 @@ fn vector(name: &str) -> (Statement, Assertion) {
     )
 }
 
+/// Count payloads after multi-opening deduplication and final-round syndrome coding.
+fn report_wire(proof: &dsig_piop::ZkPiopProof) {
+    use dsig_piop::zk::WhirOpenings;
+    use dsig_whir::{Opening, RoundProof};
+
+    let mut queries = 0;
+    let mut salts = 0;
+    let mut siblings = 0;
+    let mut whir_sc = 0;
+    let mut count = |o: &Opening| {
+        queries += 8 * o.base.len() + 40 * o.ext.len();
+        salts += o.salts.iter().map(|s| s.len()).sum::<usize>();
+        siblings += o.siblings.iter().map(|h| h.len()).sum::<usize>();
+    };
+    let mut rounds = Vec::<&RoundProof>::new();
+    match &proof.whir {
+        WhirOpenings::Separate { batch, psi } => {
+            rounds.extend(&batch.rounds);
+            rounds.extend(psi.iter().flat_map(|w| &w.rounds));
+        }
+        WhirOpenings::Pair(pair) => {
+            for i in 0..2 {
+                count(&pair.opening0[i]);
+                whir_sc += 80 * pair.sumcheck0[i].len() + 40 * usize::from(pair.mask0[i].is_some());
+            }
+            if let Some(rem) = &pair.rem_opening {
+                count(&rem.opening0);
+                whir_sc += 80 * rem.sumcheck0.len() + 40 * usize::from(rem.mask0.is_some());
+            }
+            rounds.extend(&pair.prefix_rounds);
+            rounds.extend(&pair.rounds);
+        }
+    }
+    let late = proof.phase2.as_ref().and_then(|p| p.proof.as_ref());
+    rounds.extend(late.into_iter().flat_map(|w| &w.rounds));
+    for round in rounds {
+        count(&round.opening);
+        whir_sc += 80 * round.sumcheck.len() + 40 * usize::from(round.mask_claim.is_some());
+    }
+    let piop_sc: usize = proof.zerochecks.iter().map(|z| &z.sumcheck)
+        .chain(proof.inv_checks.iter().map(|z| &z.sumcheck))
+        .chain(proof.channel_check.iter().map(|z| &z.sumcheck))
+        .map(|s| 40 * (1 + s.mask_evals.len() + s.rounds.iter().map(Vec::len).sum::<usize>()))
+        .sum();
+    let evals = 40 * (proof.zerochecks.iter().map(|z| z.committed_evals.len()).sum::<usize>()
+        + proof.inv_checks.iter().map(|z| z.committed_evals.len() + z.psi_evals.len()).sum::<usize>()
+        + proof.channel_check.iter().flat_map(|c| &c.table_evals).map(|(c,p)| c.len() + p.len()).sum::<usize>());
+    let (a,b) = proof.whir_bytes();
+    let openings = a + b + late.map_or(0, |w| w.to_bytes().len());
+    let other = proof.to_bytes().len() - queries - salts - siblings - whir_sc - piop_sc - evals;
+    println!("p256_bytes openings={openings} query_values={queries} salts={salts} merkle_siblings={siblings} whir_sumcheck={whir_sc} piop_sumcheck={piop_sc} column_evaluations={evals} other={other}");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let name = args.get(1).map_or("valid", String::as_str);
@@ -59,11 +112,16 @@ fn main() {
     let runs: usize = args.get(3).map_or(1, |s| s.parse().expect("positive run count"));
     let (stmt, assertion) = vector(name);
     let t_setup = Instant::now();
-    let sys = ZkPasskeySystem::new(&stmt).expect("zk passkey system");
     let _ = EcdsaLinkedCircuit::get();
+    let linked_ms = t_setup.elapsed().as_secs_f64() * 1e3;
     let _ = EcdsaCircuit::get_a_shared();
+    let circuits_ms = t_setup.elapsed().as_secs_f64() * 1e3;
+    let sys = ZkPasskeySystem::new(&stmt).expect("zk passkey system");
     let setup_s = t_setup.elapsed().as_secs_f64();
 
+    if runs == 0 {
+        println!("linked_load={linked_ms:.2}ms circuits_load={circuits_ms:.2}ms setup={:.2}ms", setup_s * 1e3);
+    }
     for run in 0..runs {
         let mut seed = [0x42u8; 32];
         seed[0] = seed[0].wrapping_add(run as u8);
@@ -75,9 +133,10 @@ fn main() {
         sys.verify(&stmt, &params, &proof).expect("zk passkey verify");
         let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
 
+        report_wire(&proof.p256);
         let sz = proof.size_breakdown(&sys, &stmt, &params).expect("size breakdown");
         println!(
-            "zk_passkey vector={name} params={} run={}/{runs} threads={} setup={setup_s:.2}s prove={prove_s:.2}s verify={verify_ms:.1}ms vole={}B p256={}B mac={}B total={}B ({:.1} KiB)",
+            "zk_passkey vector={name} params={} run={}/{runs} threads={} linked_load={linked_ms:.2}ms circuits_load={circuits_ms:.2}ms setup={setup_s:.2}s prove={prove_s:.2}s verify={verify_ms:.1}ms vole={}B p256={}B mac={}B total={}B ({:.1} KiB)",
             params.name,
             run + 1,
             dsig_field::par::threads(),

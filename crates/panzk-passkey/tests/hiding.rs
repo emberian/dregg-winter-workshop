@@ -3,10 +3,8 @@
 //! 3-repetition `GF(2^128)` interface-only MAC link).
 //!
 //! An ECDSA signature `(r, s)` and its twin `(r, n - s)` both verify, so an assertion and its twin
-//! are two valid witnesses for one statement. Unlike the legacy non-hiding spine proof (which
-//! deterministic-committed all 1.88M P-256 cells and leaked whether `s > n / 2`), `ZkPasskeySystem`
-//! bridges ONLY the 768 interface bits `(qx, qy, e)` under fresh one-time-padded MAC masks and
-//! independent VOLE / WHIR randomness, giving the twin commitment-replay distinguisher advantage `0`.
+//! are two valid witnesses for one statement. The replay probes compare their randomized
+//! commitments and MACs under independent prover seeds.
 
 use std::time::Instant;
 
@@ -14,9 +12,8 @@ use dsig_piop::ir::ColumnKind;
 use dsig_realcrypto::p256_ecdsa::{Modulus, N as P256_N, ProjectivePoint, U256, divrem_wide, inv_mod, verify_prehash};
 use dsig_realcrypto::p256_link::EcdsaLinkedCircuit;
 use dsig_realcrypto::sha256::sha256;
-use panzk_passkey::artifacts;
 use panzk_passkey::statement::{Assertion, Statement};
-use panzk_passkey::system::{COSE_CONSTANTS, COSE_X, COSE_Y};
+use panzk_passkey::statement::{COSE_CONSTANTS, COSE_X, COSE_Y};
 use panzk_passkey::zk_passkey::{ZkPasskeyProof, ZkPasskeySystem};
 
 /// The order of the P-256 group, big-endian.
@@ -152,12 +149,16 @@ fn the_twin_signature_is_a_second_witness() {
     let (stmt, [lo, hi]) = twins();
     assert!(!high(&lo.sig_s) && high(&hi.sig_s));
     assert_ne!(lo.sig_s, hi.sig_s);
-    let sys = artifacts::system(&stmt).expect("an emitted program for this shape");
-    let checks = sys.checks(&stmt).expect("checks");
+    let sys = ZkPasskeySystem::new(&stmt).unwrap();
     for a in [&lo, &hi] {
-        let run = sys.run(&stmt, a).expect("a run");
-        let words = sys.table(&run).expect("a table");
-        assert!(sys.wiring_holds(&checks, &words), "both twins satisfy the wiring");
+        let w = sys.vole().witness(&stmt, a).unwrap();
+        assert!(sys.vole().holds(&stmt, &w));
+        let qx = U256::from_be_bytes(a.cose_key[COSE_X..COSE_X + 32].try_into().unwrap());
+        let qy = U256::from_be_bytes(a.cose_key[COSE_Y..COSE_Y + 32].try_into().unwrap());
+        let pk = dsig_realcrypto::p256_ecdsa::PublicKey::from_affine(qx, qy).unwrap();
+        let mut msg = a.auth_data.clone();
+        msg.extend_from_slice(&sha256(&a.client_data_json));
+        assert!(verify_prehash(&pk, &sha256(&msg), &a.sig_r, &a.sig_s));
     }
     // The linked P-256 descriptor exposes ZERO Phase-1 public columns (neither qx, qy, e, r, nor s).
     let desc = EcdsaLinkedCircuit::get().descriptor();
@@ -249,11 +250,21 @@ fn zk_passkey_hides_whether_s_is_high_and_supports_arbitrary_origins() {
     assert_ne!(proofs[0].p256.batch_commit, proofs[1].p256.batch_commit);
     assert_ne!(proofs[0].macs, proofs[1].macs);
 
-    // Soundness teeth:
     // 1. Tampering with any revealed MAC bit fails.
     let mut bad_mac = proofs[0].clone();
     bad_mac.macs[0] ^= 1;
     assert!(sys.verify(&stmt, &params, &bad_mac).is_err(), "tampered MAC must be rejected");
+
+    let encoded = proofs[0].p256.to_bytes();
+    let mut decoded = proofs[0].clone();
+    decoded.p256 = dsig_piop::ZkPiopProof::from_bytes(&encoded).expect("decode joint opening");
+    sys.verify(&stmt, &params, &decoded).expect("verify decoded proof");
+    let dsig_piop::zk::WhirOpenings::Pair(whir) = &mut decoded.p256.whir else { panic!("expected joint opening") };
+    whir.rem_opening.take().expect("authenticated phase-two queries");
+    assert!(sys.verify(&stmt, &params, &decoded).is_err(), "missing phase-two opening");
+    let mut substituted = proofs[0].clone();
+    substituted.p256.phase2 = proofs[1].p256.phase2.clone();
+    assert!(sys.verify(&stmt, &params, &substituted).is_err(), "substituted phase-two commitment");
 
     // 2. Splicing VOLE half of proof 0 with P-256 half of proof 1 fails.
     let spliced = ZkPasskeyProof {

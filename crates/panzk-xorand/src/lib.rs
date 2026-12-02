@@ -39,6 +39,8 @@ pub mod blake3;
 pub mod chacha20;
 pub mod zk;
 
+use std::sync::OnceLock;
+
 use dsig_binfield::poly::{eq_eval, eq_table};
 use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
@@ -111,7 +113,7 @@ impl Lin {
 }
 
 /// Append-only builder of ordered XOR-AND circuits (`PanZk.Zkvm.XorAnd.B` over arbitrary bit widths),
-/// serialized through [`Circuit::parse`] so every circuit passes the same structural check and
+/// using the same row checks as [`Circuit::parse`] so every circuit is ordered and
 /// receives its canonical `DOMAIN_GATE_TABLE` digest.
 pub(crate) struct CircuitBuilder {
     inputs: usize,
@@ -174,32 +176,9 @@ impl CircuitBuilder {
         self.add_bits(x, y).try_into().expect("32 sum bits")
     }
 
-    /// Render to `.xorand` text and parse through [`Circuit::parse`] (enforcing wire ordering and
-    /// computing the canonical circuit digest).
+    /// Finish an ordered circuit under the builder's original newline-terminated encoding.
     pub(crate) fn finish(self, outputs: Vec<Lin>) -> Circuit {
-        use std::fmt::Write as _;
-        fn write_lin(buf: &mut String, l: &Lin) {
-            buf.push(if l.c { '1' } else { '0' });
-            for &w in &l.ws {
-                let _ = write!(buf, " {w}");
-            }
-        }
-        let mut text = String::with_capacity(64 + self.rows.len() * 48 + outputs.len() * 16);
-        let _ = writeln!(text, "xorand inputs {} rows {} outputs {}", self.inputs, self.rows.len(), outputs.len());
-        for r in &self.rows {
-            let _ = write!(text, "{} | ", r.out);
-            write_lin(&mut text, &r.a);
-            text.push_str(" | ");
-            write_lin(&mut text, &r.b);
-            text.push_str(" | ");
-            write_lin(&mut text, &r.c);
-            text.push('\n');
-        }
-        for o in &outputs {
-            write_lin(&mut text, o);
-            text.push('\n');
-        }
-        Circuit::parse(&text).expect("builder produces a well-formed ordered xorand circuit")
+        Circuit::from_rows_with_terminator(self.inputs, self.rows, outputs, true).expect("ordered XOR-AND circuit")
     }
 }
 
@@ -231,6 +210,15 @@ pub struct Row {
 }
 
 impl Row {
+    fn check(&self, inputs: usize, k: usize) -> Result<(), XorAndError> {
+        let me = inputs + k;
+        let below = |f: &Lin| f.ws.iter().all(|&i| (i as usize) < me);
+        if self.out as usize != me || !below(&self.a) || !below(&self.b) || !below(&self.c) {
+            return Err(XorAndError::Shape { row: k });
+        }
+        Ok(())
+    }
+
     pub fn holds(&self, w: &[bool]) -> bool {
         w[self.out as usize] == ((self.a.eval(w) & self.b.eval(w)) ^ self.c.eval(w))
     }
@@ -255,13 +243,22 @@ pub enum XorAndError {
 }
 
 /// A parsed circuit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Circuit {
     inputs: usize,
     rows: Vec<Row>,
     outputs: Vec<Lin>,
-    digest: Vec<u8>,
+    digest: OnceLock<[u8; 32]>,
+    trailing_newline: bool,
 }
+
+impl PartialEq for Circuit {
+    fn eq(&self, other: &Self) -> bool {
+        self.inputs == other.inputs && self.rows == other.rows && self.outputs == other.outputs
+            && self.digest() == other.digest()
+    }
+}
+impl Eq for Circuit {}
 
 fn parse_lin(s: &str, line: usize) -> Result<Lin, XorAndError> {
     let err = |what| XorAndError::Parse { line, what };
@@ -276,6 +273,67 @@ fn parse_lin(s: &str, line: usize) -> Result<Lin, XorAndError> {
 }
 
 impl Circuit {
+    /// Construct an ordered circuit directly from rows, hashing the canonical text without a
+    /// trailing newline. This produces the same circuit as parsing that text.
+    pub fn from_rows(inputs: usize, rows: Vec<Row>, outputs: Vec<Lin>) -> Result<Self, XorAndError> {
+        Self::from_rows_with_terminator(inputs, rows, outputs, false)
+    }
+
+    fn from_rows_with_terminator(inputs: usize, rows: Vec<Row>, outputs: Vec<Lin>, newline: bool) -> Result<Self, XorAndError> {
+        let wires = inputs.checked_add(rows.len()).filter(|&n| n <= 1 << 30)
+            .ok_or(XorAndError::Parse { line: 0, what: "counts" })?;
+        for (k, row) in rows.iter().enumerate() {
+            row.check(inputs, k)?;
+        }
+        for (j, out) in outputs.iter().enumerate() {
+            if out.ws.iter().any(|&w| w as usize >= wires) {
+                return Err(XorAndError::Parse { line: rows.len() + 1 + j, what: "output wire" });
+            }
+        }
+        Ok(Self { inputs, rows, outputs, digest: OnceLock::new(), trailing_newline: newline })
+    }
+
+    /// The spine transcript binds the original gate text. Backends consuming typed rows directly
+    /// need never serialize those rows merely to construct a temporary circuit.
+    fn digest(&self) -> &[u8; 32] {
+        self.digest.get_or_init(|| self.canonical_digest())
+    }
+
+    fn canonical_digest(&self) -> [u8; 32] {
+        use std::fmt::Write as _;
+        fn write_lin(buf: &mut String, l: &Lin) {
+            buf.push(if l.c { '1' } else { '0' });
+            for &w in &l.ws {
+                let _ = write!(buf, " {w}");
+            }
+        }
+        let mut text = String::with_capacity(64 + self.rows.len() * 48 + self.outputs.len() * 16);
+        let _ = writeln!(text, "xorand inputs {} rows {} outputs {}", self.inputs, self.rows.len(), self.outputs.len());
+        for r in &self.rows {
+            let _ = write!(text, "{} | ", r.out);
+            write_lin(&mut text, &r.a);
+            text.push_str(" | ");
+            write_lin(&mut text, &r.b);
+            text.push_str(" | ");
+            write_lin(&mut text, &r.c);
+            text.push('\n');
+        }
+        for o in &self.outputs {
+            write_lin(&mut text, o);
+            text.push('\n');
+        }
+        if !self.trailing_newline {
+            text.pop();
+        }
+        Self::digest_text(&text)
+    }
+
+    fn digest_text(text: &str) -> [u8; 32] {
+        let mut digest = [0u8; 32];
+        dsig_field::keccak::turboshake256(text.as_bytes(), dsig_field::keccak::DOMAIN_GATE_TABLE, &mut digest);
+        digest
+    }
+
     /// Parse `xorand inputs I rows R outputs O`, `R` lines `OUT | A | B | C`, `O` lines of forms.
     /// Row `k` must define wire `I + k` and read only wires below it; an output form may read
     /// any wire.
@@ -301,11 +359,7 @@ impl Circuit {
             let [out, a, b, c] = parts.as_slice() else { return Err(err(l, "four fields")) };
             let out = out.trim().parse::<u32>().map_err(|_| err(l, "out"))?;
             let row = Row { out, a: parse_lin(a, l)?, b: parse_lin(b, l)?, c: parse_lin(c, l)? };
-            let me = inputs + k;
-            let below = |f: &Lin| f.ws.iter().all(|&i| (i as usize) < me);
-            if out as usize != me || !below(&row.a) || !below(&row.b) || !below(&row.c) {
-                return Err(XorAndError::Shape { row: k });
-            }
+            row.check(inputs, k)?;
             rows.push(row);
         }
         let mut outputs = Vec::with_capacity(o);
@@ -320,9 +374,8 @@ impl Circuit {
         if lines.any(|l| !l.trim().is_empty()) {
             return Err(err(n + o + 1, "trailing lines"));
         }
-        let mut digest = vec![0u8; 32];
-        dsig_field::keccak::turboshake256(text.as_bytes(), dsig_field::keccak::DOMAIN_GATE_TABLE, &mut digest);
-        Ok(Self { inputs, rows, outputs, digest })
+        let digest = Self::digest_text(text);
+        Ok(Self { inputs, rows, outputs, digest: OnceLock::from(digest), trailing_newline: text.ends_with('\n') })
     }
 
     pub fn inputs(&self) -> usize {
@@ -479,7 +532,7 @@ impl<'a> XorAndCo<'a> {
         if layout.segment(self.seg).vars != self.circuit.segment_vars() {
             return Err(XorAndError::Segment);
         }
-        t.absorb(LABEL, &self.circuit.digest);
+        t.absorb(LABEL, self.circuit.digest());
         t.absorb(LABEL, &(self.seg.0 as u64).to_le_bytes());
         Ok(t.challenge_exts(self.circuit.row_vars()))
     }

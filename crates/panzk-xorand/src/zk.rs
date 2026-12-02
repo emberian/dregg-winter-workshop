@@ -186,7 +186,7 @@ impl<'a> XorAndZkCo<'a> {
         if layout.segment(self.seg).vars != self.shape.vars {
             return Err(XorAndError::Segment);
         }
-        t.absorb(LABEL_ZK, &self.circuit.digest);
+        t.absorb(LABEL_ZK, self.circuit.digest());
         t.absorb(LABEL_ZK, &(self.seg.0 as u64).to_le_bytes());
         Ok(t.challenge_exts(self.shape.row_vars))
     }

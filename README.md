@@ -26,26 +26,16 @@ Licensed under `MIT OR Apache-2.0`.
   `slice_sound`). One program, a message parser with a SHA-256 call, is built, and the Rust
   prover proves and verifies its runs. The theorem from an accepting verifier to its semantics is open
   (`SEMANTIC_ZKVM.md` §7, §9).
-- **A zero-knowledge passkey verifier** (`crates/panzk-passkey`, [`docs/PASSKEY.md`](docs/PASSKEY.md)).
-  It proves `Relation st` (`lean/PanZk/Passkey/Relation.lean`): an assertion passing the WebAuthn
-  L3 §7.2 checks that file keeps, signed by the key behind a public commitment, for any valid
-  WebAuthn origin and `1 <= prefix_len < cdj_len <= 256`. `ZkPasskeySystem` composes a
-  prefix-folded VOLE-in-the-head binary half (lowered Pancake glue, SHA-256, and reachability-pruned
-  `clientDataJSON` DFA) with `p256_ecdsa_a_linked` (hiding WHIR P-256 ECDSA + 3-repetition
-  `GF(2^128)` Frigo–shelat MAC link over only the 768 interface bits `(qx, qy, e)`). Under
-  `qrom-s` on a 32-core EPYC (`valid`, 132 B `clientDataJSON`), the proof is `1,278–1,281 KB` total
-  (`323 KB` VOLE half + `~955 KB` hiding WHIR P-256 + `48 B` MACs; `1,113 KB` under `faest-128s`),
-  proves in `9.6 s` warm (`~63 s` first cold prove with one-time table init), verifies in `510 ms`,
-  peaks at `907 MiB` RSS, and gives the ECDSA twin-signature distinguisher advantage `0`
-  (`tests/hiding.rs`). `passkey_sound` (`Chain.lean`) concludes `Relation st` from accepting
-  handlers and normal termination; the handler-wiring link P6, the Lean hiding-mode eval-check
-  model, and the proof-system links P8 remain open (`PASSKEY.md` §§3, 6).
-- **SHA-256 over `GF(2)`** (`crates/panzk-xorand`). The compression is 23,296 AND rows with XOR
-  operands, emitted from Lean. `sha256_xorand_sound` proves that satisfying rows compute the
-  FIPS 180-4 compression function. In the
-  passkey this backend proves the seven SHA-256 blocks in 0.26 s and 22,120 bytes, against
-  8.71 s and 2,070,174 bytes on the `F_p` descriptor (`[Measured]`, bb2, 32 threads, `76c9961`,
-  `docs/PASSKEY.md` §5).
+- **A zero-knowledge WebAuthn passkey verifier.** The binary half proves the Pancake glue,
+  SHA-256 and the prefix-folded client data parser. A hiding P-256 proof verifies the signature.
+  Three masked MACs bind the key coordinates and signed digest across both halves. On the
+  132-byte test vector, full setup fell from 670 ms to under 150 ms and the first proof from
+  62–67 s to about 11 s on a 32-thread EPYC. The first-seed total fell from 1,278,268 to
+  1,110,557 bytes for `qrom-s` and from 1,113,166 to 947,551 bytes for `faest-128s`.
+  The smaller WHIR opening costs more memory and warm proving time. [Measurements and theorem scope](docs/PASSKEY.md)
+- **SHA-256 over `GF(2)`** (`crates/panzk-xorand`). The Lean-emitted compression circuit uses
+  23,296 AND rows with XOR operands. `sha256_xorand_sound` proves that satisfying the rows
+  computes the FIPS 180-4 compression function.
 - **VOLE-in-the-head with a Quicksilver check** (`crates/panzk-voleith`), a second prover for the
   same XOR-AND rows. `voleqs_sha256` (`PanZk.Zkvm.VoleQs`) concludes that the claimed digest is
   `sha256Compress` of the committed block, given accepting runs at three distinct keys, the VOLE
