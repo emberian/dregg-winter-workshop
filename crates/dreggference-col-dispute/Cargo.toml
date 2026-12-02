@@ -11,7 +11,7 @@ rust-version = "1.89"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pinocchio = { version = "0.12", default-features = false }
+pinocchio = { version = "0.12.0", default-features = false }
 solana-sha256-hasher = { version = "3.1", features = ["sha2"] }
 sha3 = { version = "0.10.9", default-features = false }
 

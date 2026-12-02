@@ -1006,7 +1006,75 @@ theorem omitting_dual_nonnegativity_allows_mev_underfill :
       dsimp only [canonicalDualWitness] at hFill
       omega
 
+/-! ## 6B. Bonded `$DREGG` Custodian Verification (`dreggference-darkfba` Opcode 5) -/
+
+/-- Minimal view of `OperatorBond` (`180 B`) + `OperatorRegistry` (`3,085 B`) checked in
+    `dreggference-darkfba::verify_active_bonded_operator` (`opcode 5`, zero-alloc SBF). -/
+structure BondedOperatorWitness where
+  operator : Digest32
+  operatorIsSigner : Bool
+  bondProgram : Digest32
+  bondProgramExecutable : Bool
+  bondAccountOwner : Digest32
+  bondPdaMatches : Bool
+  bondOperatorField : Digest32
+  bondActive : UInt8
+  registryOwner : Digest32
+  registryPdaMatches : Bool
+  activeRegistry : List Digest32
+  deriving DecidableEq
+
+/-- Exact zero-alloc active-operator check matching `dreggference-darkfba/src/lib.rs` opcode 5. -/
+def verifyActiveBondedOperator (w : BondedOperatorWitness) : Bool :=
+  w.operatorIsSigner &&
+  w.bondProgramExecutable &&
+  w.bondAccountOwner == w.bondProgram &&
+  w.registryOwner == w.bondProgram &&
+  w.bondPdaMatches &&
+  w.registryPdaMatches &&
+  w.bondOperatorField == w.operator &&
+  w.bondActive == 1 &&
+  w.activeRegistry.length ≤ 64 &&
+  w.activeRegistry.contains w.operator
+
+/-- **Apex Theorem 3H — Bonded Dark FBA Opcode 5 Soundness & Farkas Optimality
+    (`opcode5_bonded_settle_requires_active_operator_and_farkas`)**:
+    Any `opcode 5` single-packet settlement accepted by `dreggference-darkfba` simultaneously:
+    1. Proves `w.operator` is a signing, active (`bondActive = 1`) `$DREGG`-bonded operator
+       present in `bondProgram`'s authenticated `OperatorRegistry` PDA (`≤ 64` active slots);
+    2. Certifies global Farkas LP surplus optimality (`ValidFarkasClearing`) over the frozen book
+       via `shipped_darkfba_farkas_optimal`! -/
+theorem opcode5_bonded_settle_requires_active_operator_and_farkas
+    (w : BondedOperatorWitness) (book : List FbaOrder) (fills : List UInt16) (price dual : Nat)
+    (hOp : verifyActiveBondedOperator w = true)
+    (hShip : verifyShippedClearing book fills price dual) :
+    let sealed := book.map FbaOrder.toSealed
+    let fillInts := fills.map (fun f => (f.toNat : Int))
+    let witnesses := canonicalDualWitnesses dual book fills
+    w.operatorIsSigner = true ∧
+    w.bondAccountOwner = w.bondProgram ∧
+    w.registryOwner = w.bondProgram ∧
+    w.bondActive = 1 ∧
+    w.operator ∈ w.activeRegistry ∧
+    ValidFarkasClearing sealed (dual : Int) witnesses ∧
+    buyFilled sealed fillInts = sellFilled sealed fillInts ∧
+    totalQuoteFlow (dual : Int) sealed fillInts = 0 ∧
+    (∀ altFills : List Int,
+      PrimalFeasible sealed altFills →
+      totalSurplus sealed altFills ≤ totalSurplus sealed fillInts) := by
+  unfold verifyActiveBondedOperator at hOp
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.contains_eq_mem] at hOp
+  rcases hOp with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hSig, _⟩, hBo⟩, hRo⟩, _⟩, _⟩, _⟩, hAct⟩, _⟩, hxMem⟩
+  have hFarkas := shipped_darkfba_farkas_optimal book fills price dual hShip
+  exact ⟨hSig, hBo, hRo, hAct, hxMem, hFarkas.1, hFarkas.2.1, hFarkas.2.2.1, hFarkas.2.2.2.2⟩
+
 /-! ## 7. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
+
+/-- info: 'Dreggference.DarkFbaFarkas.opcode5_bonded_settle_requires_active_operator_and_farkas' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms opcode5_bonded_settle_requires_active_operator_and_farkas
 
 /-- info: 'Dreggference.DarkFbaFarkas.fbaState_encoded_length' depends on axioms: [propext] -/
 #guard_msgs in

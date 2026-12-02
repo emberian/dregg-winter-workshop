@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dreggference_sdk::{
-    config_pda, ed25519_program_address, job_pda, model_pda, operator_bond_pda, registry_pda,
-    verify_state_pda,
+    config_pda, ed25519_program_address, fba_batch_pda, job_pda, model_pda, operator_bond_pda,
+    registry_pda,
 };
 use dreggference_wire::protocol::{
-    ModelRecord, OperatorBond, OperatorRegistry, PromptJob, ProtocolConfig, VerifyStateHeader,
+    FbaBatchRecord, ModelRecord, OperatorBond, OperatorRegistry, PromptJob, ProtocolConfig,
 };
 use litesvm::LiteSVM;
 use serde_json::{json, Value};
@@ -174,19 +174,22 @@ pub trait ChainClient {
         }
     }
 
-    fn fetch_verify_state_header(
+    fn minimum_balance_for_rent_exemption(&self, space: usize) -> Result<u64, ChainError> {
+        Ok((space as u64 + 128).saturating_mul(6960))
+    }
+
+    fn fetch_fba_batch(
         &self,
         program_id: &Address,
-        job_id: u64,
-        uploader: &Address,
-    ) -> Result<Option<VerifyStateHeader>, ChainError> {
-        let (pda, _) = verify_state_pda(program_id, job_id, uploader);
+        fba_batch: &Address,
+    ) -> Result<Option<FbaBatchRecord>, ChainError> {
+        let (pda, _) = fba_batch_pda(program_id, fba_batch);
         match self.get_account_data(&pda)? {
             None => Ok(None),
-            Some(data) if data.len() < VerifyStateHeader::HEADER_LEN => Ok(None),
-            Some(data) => VerifyStateHeader::unpack(&data)
+            Some(data) if data.len() < FbaBatchRecord::LEN => Ok(None),
+            Some(data) => FbaBatchRecord::unpack(&data)
                 .map(Some)
-                .ok_or_else(|| ChainError::Decode("failed to unpack VerifyStateHeader".into())),
+                .ok_or_else(|| ChainError::Decode("failed to unpack FbaBatchRecord".into())),
         }
     }
 }

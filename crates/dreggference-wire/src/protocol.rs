@@ -63,18 +63,18 @@ pub mod seeds {
     pub const JOB: &[u8] = b"job";
     pub const JOB_ESCROW: &[u8] = b"job_escrow";
     pub const PROOF_BUF: &[u8] = b"proof_buf";
-    pub const VERIFY_STATE: &[u8] = b"verify_state";
+    pub const FBA_BATCH: &[u8] = b"fba_batch";
 }
 
 /// Account discriminators (8-byte magic headers).
 pub mod disc {
-    pub const CONFIG: [u8; 8] = *b"DRGCONF2";
+    pub const CONFIG: [u8; 8] = *b"DRGCONF3";
     pub const REGISTRY: [u8; 8] = *b"DRGREG02";
     pub const MODEL: [u8; 8] = *b"DRGMODL1";
     pub const OPERATOR: [u8; 8] = *b"DRGOPBD3";
     pub const JOB: [u8; 8] = *b"DRGJOB03";
     pub const PROOF_BUF: [u8; 8] = *b"DRGPBUF1";
-    pub const VERIFY_STATE: [u8; 8] = *b"DRGVST01";
+    pub const FBA_BATCH: [u8; 8] = *b"DRGFBA01";
 }
 
 /// Custom Solana program error codes (`ProgramError::Custom(code)`).
@@ -111,6 +111,8 @@ pub enum DreggError {
     MintMismatch = 28,
     ProofBufferFrozen = 29,
     ChallengeWindowExpired = 30,
+    FbaSettlementInvalid = 31,
+    BatchSumcheckInvalid = 32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,7 +160,6 @@ impl JobStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ProofKind {
-    Ring71OuterLab = 0,
     WinningTileDispute = 1,
     ErasureReceipt = 2,
 }
@@ -166,12 +167,45 @@ pub enum ProofKind {
 impl ProofKind {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
-            0 => Some(Self::Ring71OuterLab),
             1 => Some(Self::WinningTileDispute),
             2 => Some(Self::ErasureReceipt),
             _ => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FbaBatchStatus {
+    Frozen = 0,
+    Settled = 1,
+    Slashed = 2,
+}
+
+impl FbaBatchStatus {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Frozen),
+            1 => Some(Self::Settled),
+            2 => Some(Self::Slashed),
+            _ => None,
+        }
+    }
+}
+
+/// Exact clearing fee conservation for a `$DREGG`-bonded Dark FBA batch:
+/// `treasury_bps` to Builder Treasury, remainder split equally across the 3 bonded custodians
+/// (rounding dust to `committee[0]`).
+pub fn compute_fba_fee_split(clearing_fee: u64, treasury_bps: u16) -> Option<([u64; 3], u64)> {
+    if u64::from(treasury_bps) > BPS_DENOM {
+        return None;
+    }
+    let treasury_payout =
+        ((clearing_fee as u128) * (treasury_bps as u128) / (BPS_DENOM as u128)) as u64;
+    let custodian_total = clearing_fee.checked_sub(treasury_payout)?;
+    let each = custodian_total / 3;
+    let rem = custodian_total % 3;
+    Some(([each + rem, each, each], treasury_payout))
 }
 
 /// Sybil-capped reputation weight: `min(bond, max_bond_cap) * isqrt(epochs_clean + 1)`.
@@ -278,18 +312,6 @@ pub fn select_committee(
         chosen[i] = selected;
     }
     Some(chosen)
-}
-
-/// Canonical 32-byte digest over a `ProofBuffer` payload, binding `(job_id, proof_kind, payload)`
-/// across multi-transaction `VerifyRing71Step` calls (`TurboSHAKE256(0x32, "dreggference/proof-buf/v1" || ...)`).
-pub fn compute_proof_buffer_digest(job_id: u64, proof_kind: u8, payload: &[u8]) -> [u8; 32] {
-    let mut h = TurboShake256::new(0x32);
-    h.absorb(b"dreggference/proof-buf/v1")
-        .absorb_u64(job_id)
-        .absorb(&[proof_kind])
-        .absorb_u64(payload.len() as u64)
-        .absorb(payload);
-    h.digest32()
 }
 
 /// Encode self-contained `Ed25519SigVerify` precompile instruction data (`364 B`) verifying all 3
@@ -438,6 +460,8 @@ pub struct ProtocolConfig {
     pub dregg_mint: [u8; 32],
     pub builder_treasury: [u8; 32],
     pub col_dispute_program_id: [u8; 32],
+    pub batch_sumcheck_program_id: [u8; 32],
+    pub darkfba_program_id: [u8; 32],
     pub gpu_bps: u16,
     pub custodian_bps: u16,
     pub treasury_bps: u16,
@@ -454,7 +478,7 @@ pub struct ProtocolConfig {
 }
 
 impl ProtocolConfig {
-    pub const LEN: usize = 8 + 32 * 4 + 2 * 4 + 8 * 6 + 4 + 2;
+    pub const LEN: usize = 8 + 32 * 6 + 2 * 4 + 8 * 6 + 4 + 2;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -466,6 +490,8 @@ impl ProtocolConfig {
         write_bytes(dst, &mut o, &self.dregg_mint);
         write_bytes(dst, &mut o, &self.builder_treasury);
         write_bytes(dst, &mut o, &self.col_dispute_program_id);
+        write_bytes(dst, &mut o, &self.batch_sumcheck_program_id);
+        write_bytes(dst, &mut o, &self.darkfba_program_id);
         write_u16(dst, &mut o, self.gpu_bps);
         write_u16(dst, &mut o, self.custodian_bps);
         write_u16(dst, &mut o, self.treasury_bps);
@@ -492,6 +518,8 @@ impl ProtocolConfig {
             dregg_mint: read_32(src, &mut o),
             builder_treasury: read_32(src, &mut o),
             col_dispute_program_id: read_32(src, &mut o),
+            batch_sumcheck_program_id: read_32(src, &mut o),
+            darkfba_program_id: read_32(src, &mut o),
             gpu_bps: read_u16(src, &mut o),
             custodian_bps: read_u16(src, &mut o),
             treasury_bps: read_u16(src, &mut o),
@@ -1056,57 +1084,95 @@ impl ProofBufferHeader {
     }
 }
 
-/// Header of `VerifyState` PDA (`HEADER_LEN = 86` bytes), followed by `state_len` serialized bytes.
+/// On-chain `$DREGG`-bonded Dark FBA batch anchor (`LEN = 266` bytes), linking an `FBA1`
+/// batch account owned by `cfg.darkfba_program_id` to a 3-custodian committee drawn from
+/// `dreggference-program`'s active `OperatorRegistry` and secured by their `$DREGG` bonds.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifyStateHeader {
-    pub job_id: u64,
-    pub uploader: [u8; 32],
-    pub verified: u8,
-    pub state_len: u32,
+pub struct FbaBatchRecord {
+    pub batch: [u8; 32],
+    pub creator: [u8; 32],
+    pub committee: [[u8; 32]; 3],
+    pub num_orders: u16,
+    pub book_root: [u8; 32],
+    pub clearing_fee: u64,
+    pub freeze_slot: u64,
+    pub deadline_slot: u64,
+    pub status: u8,
+    pub price: u8,
+    pub dual: u8,
+    pub volume: u32,
+    pub fill_root: [u8; 32],
     pub bump: u8,
-    pub buffer_digest: [u8; 32],
 }
 
-impl VerifyStateHeader {
-    pub const HEADER_LEN: usize = 8 + 8 + 32 + 1 + 4 + 1 + 32;
+impl FbaBatchRecord {
+    pub const LEN: usize = 8 + 32 * 5 + 2 + 32 + 8 * 3 + 3 + 4 + 32 + 1;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
-        if dst.len() < Self::HEADER_LEN {
+        if dst.len() < Self::LEN {
             return None;
         }
         let mut o = 0;
-        write_bytes(dst, &mut o, &disc::VERIFY_STATE);
-        write_u64(dst, &mut o, self.job_id);
-        write_bytes(dst, &mut o, &self.uploader);
-        dst[o] = self.verified;
-        o += 1;
-        write_u32(dst, &mut o, self.state_len);
+        write_bytes(dst, &mut o, &disc::FBA_BATCH);
+        write_bytes(dst, &mut o, &self.batch);
+        write_bytes(dst, &mut o, &self.creator);
+        for c in &self.committee {
+            write_bytes(dst, &mut o, c);
+        }
+        write_u16(dst, &mut o, self.num_orders);
+        write_bytes(dst, &mut o, &self.book_root);
+        write_u64(dst, &mut o, self.clearing_fee);
+        write_u64(dst, &mut o, self.freeze_slot);
+        write_u64(dst, &mut o, self.deadline_slot);
+        dst[o] = self.status;
+        dst[o + 1] = self.price;
+        dst[o + 2] = self.dual;
+        o += 3;
+        write_u32(dst, &mut o, self.volume);
+        write_bytes(dst, &mut o, &self.fill_root);
         dst[o] = self.bump;
-        o += 1;
-        write_bytes(dst, &mut o, &self.buffer_digest);
         Some(())
     }
 
     pub fn unpack(src: &[u8]) -> Option<Self> {
-        if src.len() < Self::HEADER_LEN || src[..8] != disc::VERIFY_STATE {
+        if src.len() < Self::LEN || src[..8] != disc::FBA_BATCH {
             return None;
         }
         let mut o = 8;
-        let job_id = read_u64(src, &mut o);
-        let uploader = read_32(src, &mut o);
-        let verified = src[o];
-        o += 1;
-        let state_len = read_u32(src, &mut o);
+        let batch = read_32(src, &mut o);
+        let creator = read_32(src, &mut o);
+        let committee = [
+            read_32(src, &mut o),
+            read_32(src, &mut o),
+            read_32(src, &mut o),
+        ];
+        let num_orders = read_u16(src, &mut o);
+        let book_root = read_32(src, &mut o);
+        let clearing_fee = read_u64(src, &mut o);
+        let freeze_slot = read_u64(src, &mut o);
+        let deadline_slot = read_u64(src, &mut o);
+        let status = src[o];
+        let price = src[o + 1];
+        let dual = src[o + 2];
+        o += 3;
+        let volume = read_u32(src, &mut o);
+        let fill_root = read_32(src, &mut o);
         let bump = src[o];
-        o += 1;
-        let buffer_digest = read_32(src, &mut o);
         Some(Self {
-            job_id,
-            uploader,
-            verified,
-            state_len,
+            batch,
+            creator,
+            committee,
+            num_orders,
+            book_root,
+            clearing_fee,
+            freeze_slot,
+            deadline_slot,
+            status,
+            price,
+            dual,
+            volume,
+            fill_root,
             bump,
-            buffer_digest,
         })
     }
 }
@@ -1127,7 +1193,9 @@ pub mod ix {
     pub const SETTLE_JOB: u8 = 8;
     pub const INIT_PROOF_BUFFER: u8 = 9;
     pub const APPEND_PROOF_CHUNK: u8 = 10;
-    pub const VERIFY_RING71_STEP: u8 = 11;
+    /// Consume a verified standalone zero-copy `ZCLB` proof (`r1` or `r2` `n0 = 900`) owned by
+    /// `cfg.batch_sumcheck_program_id` for a zero-escrow diagnostic `EagerPqVfhe` job.
+    pub const VERIFY_ZCLB_DIAGNOSTIC: u8 = 11;
     pub const CLOSE_PROOF_BUFFER: u8 = 12;
     pub const CHALLENGE_ERASURE: u8 = 13;
     pub const SUBMIT_ERASURE_RECEIPT: u8 = 14;
@@ -1143,11 +1211,26 @@ pub mod ix {
     pub const RELEASE_COLUMN_CASE: u8 = 24;
     pub const CLOSE_JOB: u8 = 25;
     pub const MIGRATE_ACCOUNT: u8 = 26;
+    /// Atomically settle an `EagerPqVfhe` job (paid or zero-escrow) by verifying chained
+    /// `BPS2` + `ZCLB` accounts owned by `cfg.batch_sumcheck_program_id` bound to
+    /// `(model_root, prompt_root, response_root)`.
+    pub const SETTLE_FROM_BATCH_SUMCHECK: u8 = 27;
+    /// Freeze an `FBA1` batch via CPI to `cfg.darkfba_program_id`, locking 3 `$DREGG`-bonded
+    /// custodians from `OperatorRegistry` and escrowing the clearing fee.
+    pub const FREEZE_BONDED_FBA_BATCH: u8 = 28;
+    /// Settle a frozen `$DREGG`-bonded Dark FBA batch once `FBA1` clears (`settled == 1`),
+    /// releasing custodian bond locks and distributing the clearing fee (85/15).
+    pub const SETTLE_BONDED_FBA_BATCH: u8 = 29;
+    /// Slash the 3 `$DREGG`-bonded custodians if an `FBA1` batch misses its clearing deadline
+    /// (`settled == 0`), refunding the clearing fee to the batch creator.
+    pub const SLASH_BONDED_FBA_TIMEOUT: u8 = 30;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitConfigArgs {
     pub col_dispute_program_id: [u8; 32],
+    pub batch_sumcheck_program_id: [u8; 32],
+    pub darkfba_program_id: [u8; 32],
     pub dregg_mint: [u8; 32],
     pub builder_treasury: [u8; 32],
     pub gpu_bps: u16,
@@ -1164,9 +1247,11 @@ pub struct InitConfigArgs {
 
 impl InitConfigArgs {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + 64 + 8 + 40 + 1);
+        let mut out = Vec::with_capacity(1 + 32 * 5 + 8 + 40 + 1);
         out.push(ix::INIT_CONFIG);
         out.extend_from_slice(&self.col_dispute_program_id);
+        out.extend_from_slice(&self.batch_sumcheck_program_id);
+        out.extend_from_slice(&self.darkfba_program_id);
         out.extend_from_slice(&self.dregg_mint);
         out.extend_from_slice(&self.builder_treasury);
         out.extend_from_slice(&self.gpu_bps.to_le_bytes());
@@ -1183,12 +1268,14 @@ impl InitConfigArgs {
     }
 
     pub fn decode(body: &[u8]) -> Option<Self> {
-        if body.len() != 96 + 8 + 40 + 1 {
+        if body.len() != 32 * 5 + 8 + 40 + 1 {
             return None;
         }
         let mut o = 0;
         Some(Self {
             col_dispute_program_id: read_32(body, &mut o),
+            batch_sumcheck_program_id: read_32(body, &mut o),
+            darkfba_program_id: read_32(body, &mut o),
             dregg_mint: read_32(body, &mut o),
             builder_treasury: read_32(body, &mut o),
             gpu_bps: read_u16(body, &mut o),
@@ -1201,6 +1288,39 @@ impl InitConfigArgs {
             max_bond_cap: read_u64(body, &mut o),
             min_operator_bond: read_u64(body, &mut o),
             dregg_decimals: body[o],
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreezeBondedFbaArgs {
+    pub num_orders: u16,
+    pub book_root: [u8; 32],
+    pub clearing_fee: u64,
+    pub beacon_slot: u64,
+}
+
+impl FreezeBondedFbaArgs {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 2 + 32 + 8 + 8);
+        out.push(ix::FREEZE_BONDED_FBA_BATCH);
+        out.extend_from_slice(&self.num_orders.to_le_bytes());
+        out.extend_from_slice(&self.book_root);
+        out.extend_from_slice(&self.clearing_fee.to_le_bytes());
+        out.extend_from_slice(&self.beacon_slot.to_le_bytes());
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != 2 + 32 + 8 + 8 {
+            return None;
+        }
+        let mut o = 0;
+        Some(Self {
+            num_orders: read_u16(body, &mut o),
+            book_root: read_32(body, &mut o),
+            clearing_fee: read_u64(body, &mut o),
+            beacon_slot: read_u64(body, &mut o),
         })
     }
 }

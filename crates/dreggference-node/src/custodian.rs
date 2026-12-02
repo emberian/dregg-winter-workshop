@@ -714,48 +714,44 @@ fn verifies_worker_output(
     job: &PromptJob,
     model: &dreggference_wire::protocol::ModelRecord,
     packet: &WorkerResultPacket,
-    verifier: Option<&(crate::inference::Ptq1MatrixWorker, PathBuf)>,
+    verifier: Option<&(crate::inference::CustodianProbeVerifier, PathBuf)>,
 ) -> bool {
     if job.prompt_is_cid == 0 {
         return diagnostic_response(job, model.ptq1_merkle_root)
             .is_ok_and(|expected| expected == packet.response_payload);
     }
-    let Some((engine, dir)) = verifier else {
+    let Some((probe, dir)) = verifier else {
         return false;
     };
     if job.prompt_len != 32
         || packet.response_payload.len() != 32
-        || engine.m_rows != model.dim_m
-        || engine.n_cols != model.dim_n
+        || probe.m_rows != model.dim_m
+        || probe.n_cols != model.dim_n
     {
         return false;
     }
-    let Ok(prompt) = std::fs::read(dir.join(bs58::encode(&job.prompt_data[..32]).into_string()))
-    else {
+    let input_root: [u8; 32] = job.prompt_data[..32].try_into().unwrap();
+    let output_root: [u8; 32] = packet.response_payload[..32].try_into().unwrap();
+    let Ok(prompt) = std::fs::read(dir.join(bs58::encode(input_root).into_string())) else {
         return false;
     };
-    let req = crate::inference::InferenceRequest {
-        job_id: job.job_id,
-        model_id: job.model_id,
-        mode: JobMode::Optimistic,
-        prompt,
-        model_ptq1_root: model.ptq1_merkle_root,
-    };
-    let Ok(check) = engine.execute_ptj1(&req, 0, 0) else {
+    let Ok(values_raw) = std::fs::read(dir.join(bs58::encode(output_root).into_string())) else {
         return false;
     };
-    if check.input_root != job.prompt_data[..32]
-        || check.output_root.as_slice() != packet.response_payload
-    {
+    if values_raw.len() % 8 != 0 {
         return false;
     }
-    let Ok(values) = std::fs::read(dir.join(bs58::encode(check.output_root).into_string())) else {
-        return false;
-    };
-    values.into_iter().eq(check
-        .masked_output
-        .iter()
-        .flat_map(|cell| cell.to_le_bytes()))
+    let values: Vec<u64> = values_raw
+        .chunks_exact(8)
+        .map(|w| u64::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    probe.verify_worker_output(
+        model.ptq1_merkle_root,
+        input_root,
+        output_root,
+        &prompt,
+        &values,
+    )
 }
 /// Bonded `$DREGG` custodian daemon participant.
 pub struct CustodianNode<B: PeerShareBus> {
@@ -763,7 +759,8 @@ pub struct CustodianNode<B: PeerShareBus> {
     pub program_id: Address,
     pub peer_bus: B,
     pub custody_ip: IpAddr,
-    pub matrix_verifier: Option<(crate::inference::Ptq1MatrixWorker, PathBuf)>,
+    /// Zero-weight Freivalds right-projection verifier (`CPV1`, `TAU = 17`) replacing full matmul recomputation.
+    pub matrix_verifier: Option<(crate::inference::CustodianProbeVerifier, PathBuf)>,
     pub state_dir: Option<PathBuf>,
     sessions: BTreeMap<u64, LocalSession>,
     /// Pre-response model admissibility gate (refuses unverified / inadmissible models).
@@ -834,17 +831,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         report.models_rejected.push((job.job_id, job.model_id));
                         continue;
                     };
-                    if self
-                        .admissibility
-                        .check_with_weights(
-                            &model,
-                            self.matrix_verifier
-                                .as_ref()
-                                .filter(|_| job.prompt_is_cid == 1)
-                                .map(|(w, _)| w),
-                        )
-                        .is_err()
-                    {
+                    if self.admissibility.check_model(&model).is_err() {
                         report.models_rejected.push((job.job_id, job.model_id));
                         continue;
                     }
@@ -1171,7 +1158,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                 }
             }
         }
-        let close_ix = ix_close_proof_buffer(&self.program_id, &self.pubkey(), job_id, false);
+        let close_ix = ix_close_proof_buffer(&self.program_id, &self.pubkey(), job_id);
         txs.push(chain.send_and_confirm(&[close_ix], &self.keypair, &[&self.keypair])?);
         Ok(txs)
     }
@@ -1258,7 +1245,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
         receipts.push(chain.send_and_confirm(&dispute_ixs, &self.keypair, &[&self.keypair])?);
 
         // Reclaim temporary ProofBuffer rent cleanly.
-        let close_ix = ix_close_proof_buffer(&self.program_id, &self.pubkey(), job_id, false);
+        let close_ix = ix_close_proof_buffer(&self.program_id, &self.pubkey(), job_id);
         receipts.push(chain.send_and_confirm(&[close_ix], &self.keypair, &[&self.keypair])?);
 
         Ok(receipts)

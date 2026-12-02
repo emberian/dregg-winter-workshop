@@ -2,7 +2,7 @@
 use dreggference_wire::{
     codec::{unpack_l2_witness, unpack_wide},
     fp::{reduce122, reduce128, Fp, P},
-    outer_lab::{OuterLabPlan, OuterLabStatement, OuterLabVerifyState},
+    outer_lab::{outer_lab_statement_digest, OuterLabPlan, OLAB_STMT_MAGIC},
     pouw::{
         check_block_inadmissible_fast, decode_ptq1_block_mod_p, ptq1_inadmissible_minor,
         tile_arith_fits, Prime, PRIMES18, PTQ1_BLOCK_BYTES, TILE,
@@ -87,17 +87,19 @@ fn codecs_reject_counts_exceeding_the_payload() {
 }
 
 #[test]
-fn plan_and_checkpoint_require_canonical_encodings() {
+fn plan_requires_canonical_encodings() {
     let fixture = include_bytes!("../../../tests/fixtures/ring71_outer_lab_r1.bin");
-    let (stmt, _) = OuterLabStatement::parse_prefix(fixture).unwrap();
-    let mut bytes = Vec::new();
-    stmt.plan.write_to(&mut bytes);
+    assert_eq!(&fixture[..4], &OLAB_STMT_MAGIC);
+    assert!(outer_lab_statement_digest(fixture).is_some());
+    // Skip OLAB(4) + crs_seed(32) + lane_seed(32) + proto_len(2) + proto + rhs(534) to reach plan bytes.
+    let proto_len = u16::from_le_bytes(fixture[68..70].try_into().unwrap()) as usize;
+    let plan_off = 70 + proto_len + RING71_WIRE_BYTES;
+    let mut plan_slice = &fixture[plan_off..];
+    assert!(OuterLabPlan::read_from(&mut plan_slice).is_some());
+    let mut bad = fixture[plan_off..].to_vec();
     let first_round = 4 + 16 + 1;
-    bytes[first_round + 16] = 2;
-    assert!(OuterLabPlan::read_from(&mut &bytes[..]).is_none());
-    let mut state = OuterLabVerifyState::init(fixture).unwrap().to_bytes();
-    state.push(0);
-    assert!(OuterLabVerifyState::from_bytes(&state).is_err());
+    bad[first_round + 16] = 2; // non-canonical bool for commit_t
+    assert!(OuterLabPlan::read_from(&mut &bad[..]).is_none());
 }
 
 #[test]

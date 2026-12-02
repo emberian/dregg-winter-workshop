@@ -8,7 +8,7 @@ use dreggference_wire::erasure::{
     erasure_attestation_digest, settled_commits_root, ErasureReceipt, ErasureReject,
     ERASURE_RECEIPT_BYTES, ERASURE_RECEIPT_CORE_BYTES,
 };
-use dreggference_wire::outer_lab::{outer_lab_statement_digest, OuterLabVerifyState, VerifyPhase};
+use dreggference_wire::outer_lab::outer_lab_statement_digest;
 use dreggference_wire::pouw::{
     block_admissible, check_block_inadmissible_fast, decode_ptq1_block_mod_p,
     kronecker_unfold_rank, merkle_verify, ptq1_block_leaf_hash, verify_winning_tile_ptq1,
@@ -24,63 +24,17 @@ const FIXTURE_INADMISSIBLE_H128: &[u8] =
     include_bytes!("../../../tests/fixtures/inadmissible_ptq1_stacked_h_r128.bin");
 
 #[test]
-fn verifies_real_ring71_outer_lab_r1_with_state_persistence_each_step() {
-    let mut state = OuterLabVerifyState::init(FIXTURE_OLAB_R1).expect("init r1");
-    let mut steps = 0usize;
-    loop {
-        let done = state.step(FIXTURE_OLAB_R1, 2).expect("step r1");
-        steps += 1;
-        let encoded = state.to_bytes();
-        let decoded = OuterLabVerifyState::from_bytes(&encoded).expect("roundtrip state");
-        assert_eq!(decoded, state);
-        state = decoded;
-        if done {
-            break;
-        }
-    }
-    assert!(matches!(state.phase, VerifyPhase::Verified));
-    assert!(steps >= 6, "expected chunked verification steps, got {steps}");
-}
-
-#[test]
-fn verifies_real_ring71_outer_lab_r2_multi_round_with_round_fold_step() {
-    let mut state = OuterLabVerifyState::init(FIXTURE_OLAB_R2).expect("init r2");
-    let mut saw_round_fold = false;
-    let mut steps = 0usize;
-    loop {
-        let done = state.step(FIXTURE_OLAB_R2, 8).expect("step r2");
-        steps += 1;
-        if matches!(state.phase, VerifyPhase::RoundFoldCols(_)) {
-            saw_round_fold = true;
-            // Verify RoundFoldCols serialization round-trip!
-            let encoded = state.to_bytes();
-            let decoded = OuterLabVerifyState::from_bytes(&encoded).expect("roundtrip r2");
-            assert_eq!(decoded, state);
-        }
-        if done {
-            break;
-        }
-    }
-    assert!(saw_round_fold, "expected 2-round proof to enter RoundFoldCols");
-    assert!(state.is_verified());
-    assert!(steps > 10);
-}
-
-#[test]
-fn rejects_flipped_ring71_proof_byte() {
-    for &flip_offset in &[
-        FIXTURE_OLAB_R1.len() - 1,
-        FIXTURE_OLAB_R1.len() - 100,
-        FIXTURE_OLAB_R1.len() / 2,
-        100,
-    ] {
-        let mut tampered = FIXTURE_OLAB_R1.to_vec();
-        tampered[flip_offset] ^= 0x01;
-        assert!(
-            OuterLabVerifyState::verify_all(&tampered).is_err(),
-            "accepted flipped byte at offset {flip_offset}"
-        );
-    }
+fn outer_lab_statement_digest_parses_real_r1_and_r2_and_rejects_tamper() {
+    let d1 = outer_lab_statement_digest(FIXTURE_OLAB_R1).expect("r1 statement digest");
+    let d2 = outer_lab_statement_digest(FIXTURE_OLAB_R2).expect("r2 statement digest");
+    assert_ne!(d1, d2);
+    // Flipping a byte inside the statement header changes the digest or invalidates the plan.
+    let mut bad_magic = FIXTURE_OLAB_R1.to_vec();
+    bad_magic[0] ^= 0x01;
+    assert!(outer_lab_statement_digest(&bad_magic).is_none());
+    let mut bad_seed = FIXTURE_OLAB_R1.to_vec();
+    bad_seed[10] ^= 0x01;
+    assert_ne!(outer_lab_statement_digest(&bad_seed), Some(d1));
 }
 
 #[test]

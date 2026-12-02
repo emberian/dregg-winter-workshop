@@ -81,7 +81,7 @@
     badge("LEAN 4 MECHANIZED", accent: c-amber),
   ),
   title: [On-Chain Solana SBF Flows — Zero Central Infrastructure],
-  subtitle: [Three live-deployed Solana SBF flows: Confidential AI + PTJ1 Slashing, Frozen-Book Dark FBA, and On-Chain PQ Ring71 + OuterLab Primitive.],
+  subtitle: [Three unified Solana SBF flows on Pinocchio 0.12.0: Confidential AI + PTJ1 Slashing, Bonded Dark FBA (`op 5`), and Zero-Copy `BPS2 + ZCLB` Batch Settlement.],
   right-box: box(
     width: 470pt, height: 90pt,
     radius: 10pt,
@@ -149,9 +149,9 @@
   ])
 })
 
-#step-box(484pt, 182pt, 272pt, 116pt, "0-Trust GPU + 3 Custodians", accent: c-amber, tag: "POST_RESPONSE", {
-  text(size: 9.7pt, fill: c-body, [
-    The assigned worker executes masked PTQ1 rows. Each custodian recomputes the product, checks the ciphertext and verifies the retirement certificate before voting.
+#step-box(484pt, 182pt, 272pt, 116pt, "0-Trust GPU + 3 Custodians", accent: c-amber, tag: "0 B CUSTODIAN WEIGHTS", {
+  text(size: 9.6pt, fill: c-body, [
+    Worker runs the single `PTQ1_0` matmul on thin-client masked rows. Each custodian checks `0 B`-weight `TAU = 17` Freivalds probes (`< 2^-133`) & retirement cert before voting.
   ])
 })
 
@@ -199,38 +199,38 @@
 #lane-bg(x: 214pt, y: 406pt, w: 1346pt, h: 170pt, accent: c-violet)
 #lane-rail(
   406pt, 170pt,
-  "FLOW B · DARK FBA",
-  "Frozen-Book Sealed-Bid FBA",
-  [Sealed across 3 custodians before clearing; 1-tx Farkas optimality (`~31k CU`) at settlement.],
-  ("dreggference-darkfba", "22,000 B · SBF"),
+  "FLOW B · BONDED FBA",
+  "Bonded Sealed-Bid Dark FBA",
+  [Linked to `$DREGG` `OperatorRegistry`; 1-tx Farkas (`31k CU`, `0 B` heap) & timeout slash.],
+  ("dreggference-darkfba", "25 KiB · op 5 bonded"),
   accent: c-violet,
 )
 
-#step-box(222pt, 416pt, 238pt, 150pt, "Sealed Limit Orders", accent: c-cyan, tag: "OPCODE 0 FREEZE", {
-  text(size: 9.8pt, fill: c-body, [
-    The batch creator freezes a salted digest of ordered limit prices, quantities and sides. The clearing contract subsequently authenticates that same book and reports the clearing volume.
+#step-box(222pt, 416pt, 238pt, 150pt, "Bonded Freeze (CPI op 0)", accent: c-cyan, tag: "42,357 CU · 3 BONDS", {
+  text(size: 9.7pt, fill: c-body, [
+    #mono("FREEZE_BONDED_FBA_BATCH", size: 8.2pt, fill: c-cyan-hi) draws 3 `$DREGG` custodians from `OperatorRegistry` via `SlotHashes`, locks their bonds, escrows the clearing fee, and CPI-freezes `FBA1`.
   ])
 })
 
 #step-box(484pt, 416pt, 272pt, 150pt, "3 Custodians (Ext5 3PC MPC)", accent: c-amber, tag: "304-BIT SPDZ MAC", {
   text(size: 9.8pt, fill: c-body, [
-    3 custodians clear #strong[256–2,000] orders off-chain inside active-malicious #mono("B61Ext5", size: 8.6pt, fill: c-amber-hi) (#mono("304", size: 8.6pt, fill: c-amber-hi)-bit SPDZ MAC) MPC with full multi-level partial fills. Any single deviating custodian triggers deterministic abort.
+    3 bonded custodians clear #strong[256–2,000] orders off-chain inside active-malicious #mono("B61Ext5", size: 8.6pt, fill: c-amber-hi) (#mono("304", size: 8.6pt, fill: c-amber-hi)-bit SPDZ MAC) MPC with multi-level partial fills. Any deviating custodian aborts deterministically.
   ])
 })
 
-#step-box(780pt, 416pt, 348pt, 150pt, "1-Tx Farkas Optimality (FBA1)", accent: c-violet, tag: "~31k CU · 1,014 B TX", {
-  text(size: 9.8pt, fill: c-body, [
-    #mono("opcode 2", size: 8.6pt, fill: c-violet-hi) settles #strong[256 orders in 1 single Solana tx] (`30,781 CU`, `1,014 B <= 1,232 B` MTU; `opcode 1` staged up to `2,000` orders in `167,423 CU`). A 1-byte Farkas LP dual #mono("d*", size: 8.8pt, fill: c-violet-hi) certifies #strong[zero duality gap] — rejecting MEV underfills, limit breaches & slot jumps.
-  ])
-})
-
-#step-box(1152pt, 416pt, 398pt, 150pt, "Anonymized Tape & Honest Boundary", accent: c-emerald, bg: c-lane, tag: "POST-CLEAR TAPE", {
+#step-box(780pt, 416pt, 348pt, 150pt, "Bonded Farkas Settle (op 5)", accent: c-violet, tag: "31,060 CU · 0 B HEAP", {
   text(size: 9.7pt, fill: c-body, [
-    Once the digest is frozen, the program verifies the maximum volume, crossing price and FIFO fills for the opened book. The price of every nonempty batch equals its dual tick.
+    #mono("opcode 5", size: 8.6pt, fill: c-violet-hi) verifies active #mono("$DREGG", size: 8.5pt, fill: c-amber-hi) #mono("OperatorRegistry", size: 8.3pt, fill: c-ink) + #mono("OperatorBond", size: 8.3pt, fill: c-ink) PDAs and settles #strong[256 orders in 1 tx] (`31,060 CU`; `op 1` up to `2,000` in `167,424 CU`). A 1-byte Farkas dual certifies #strong[zero duality gap].
   ])
-  v(6pt)
-  text(size: 9.4pt, fill: c-coral-hi, [
-    #strong[Honest post-clear boundary:] At settlement, the anonymized `3 B` order tape (#strong[zero trader pubkeys]) is published on-chain to verify Farkas in `31k CU`. Permanent hiding of unfilled orders after settlement requires wrapping Farkas in a ZK proof.
+})
+
+#step-box(1152pt, 416pt, 398pt, 150pt, "85/15 Fee Split or 50/50 Slash", accent: c-emerald, bg: c-lane, tag: "20,983 CU SETTLE", {
+  text(size: 9.6pt, fill: c-body, [
+    #mono("SETTLE_BONDED_FBA_BATCH", size: 8.2pt, fill: c-emerald-hi) (`20,983 CU`) checks `FBA1.settled == 1`, releases all 3 bond locks, and splits fees (`85%` custodians / `15%` treasury). Missed deadlines slash all 3 bonds `50/50` (`76,293 CU`) and refund creator.
+  ])
+  v(4pt)
+  text(size: 9.1pt, fill: c-coral-hi, [
+    #strong[Honest post-clear boundary:] Anonymized `3 B` order tape (zero pubkeys) is opened on-chain at settlement; permanent hiding of unfilled orders requires a ZK wrapper.
   ])
 })
 
@@ -239,43 +239,43 @@
 #arrow-h(1129pt, 1150pt, 491pt, c-violet)
 
 // ===========================================================================
-// SWIMLANE C: ON-CHAIN PQ RING71 + OUTERLAB VERIFIER PRIMITIVE (y: 590..760pt, h = 170pt)
+// SWIMLANE C: UNIFIED ZERO-COPY BPS2 + ZCLB BATCH SETTLEMENT (y: 590..760pt, h = 170pt)
 // ===========================================================================
 #lane-bg(x: 214pt, y: 590pt, w: 1346pt, h: 170pt, accent: c-amber)
 #lane-rail(
   590pt, 170pt,
-  "FLOW C · PQ PRIMITIVE",
-  "Ring71 + OuterLab Verifier",
-  [Stateful PQ lattice verifier for compact `dsig-v2` proofs (`r1`, `n0 = 16`, `31` txs).],
-  ("dreggference-program", "dreggference-batch-sumcheck"),
+  "FLOW C · UNIFIED ZCLB",
+  "Zero-Copy BPS2 + ZCLB",
+  [One canonical `0 B`-heap verifier: `r1`, `r2` (`n0 = 900`), and paid `PTQ1_0` batch sumcheck.],
+  ("dreggference-batch-sumcheck", "dreggference-program"),
   accent: c-amber,
 )
 
-#step-box(222pt, 600pt, 238pt, 150pt, "Compact dsig-v2 Witness", accent: c-cyan, tag: "R1 · N0 = 16 · 7,726 B", {
-  text(size: 9.8pt, fill: c-body, [
-    Off-chain #mono("dsig-v2", size: 8.6pt, fill: c-cyan-hi) compiles compact PIOP / custody / receipt relations into a post-quantum #mono("Ring71 + OuterLab", size: 8.6pt, fill: c-cyan-hi) proof (#mono("delta_0 <= 1.0045", size: 8.5pt, fill: c-ink), 144-slot CRT over #mono("Z_{p61}[X]/Phi_71", size: 8.4pt, fill: c-ink), zero trusted setup).
+#step-box(222pt, 600pt, 238pt, 150pt, "BPS2 Sumcheck + Range IO", accent: c-cyan, tag: "< 150k CU · MOD Q5", {
+  text(size: 9.6pt, fill: c-body, [
+    #mono("BPS2", size: 8.5pt, fill: c-cyan-hi) verifies dense mod-#mono("Q5", size: 8.5pt, fill: c-ink) batch matmul sumcheck (`20` rounds `< 150k CU`) and range-checks `(B_c, Y_c, Z_wrap)` (`|Z| <= Z_MAX`), preventing mod-`p61` lift wraparound.
   ])
 })
 
-#step-box(484pt, 600pt, 272pt, 150pt, "Chunked ProofBuffer Upload", accent: c-amber, tag: "<= 960 B / CHUNK", {
-  text(size: 9.8pt, fill: c-body, [
-    #mono("InitProofBuffer", size: 8.5pt, fill: c-ink) + #mono("AppendProofChunk", size: 8.5pt, fill: c-ink) stream the `7,726 B` bundle in `10` MTU-safe txs. Step #0 pins the payload digest in the verifier checkpoint and writes a 32-byte authentication tag in the proof buffer trailer.
+#step-box(484pt, 600pt, 272pt, 150pt, "0 B Heap Zero-Copy ZCLB", accent: c-amber, tag: "NO_ALLOCATOR · R2 N0=900", {
+  text(size: 9.6pt, fill: c-body, [
+    Replaces legacy heap-bound `r1`-only verifier twin. Streams directly in-place on Solana accounts (`0 B` SBF heap): `r1` (`31` steps, `727k CU` peak), full `r2` (`n0 = 900`, `50 KiB`), and `n0 = 937` static weight openings `< 1.0M CU/tx`.
   ])
 })
 
-#step-box(780pt, 600pt, 348pt, 150pt, "Stateful SBF Lattice Stepper", accent: c-violet, tag: "31 TXS · <= 1.0M CU", {
-  text(size: 9.8pt, fill: c-body, [
-    The 7,726-byte fixture takes 31 compiled SBF verification steps, using 20,767,106 CU in total and 893,611 CU in the most expensive transaction. Each step checks the frozen input.
+#step-box(780pt, 600pt, 348pt, 150pt, "SETTLE_FROM_BATCH_SUMCHECK", accent: c-violet, tag: "60,440 CU · PAID ESCROW", {
+  text(size: 9.6pt, fill: c-body, [
+    #mono("dreggference-program", size: 8.4pt, fill: c-violet-hi) verifies pinned `BPS2 + ZCLB` accounts bound to `(model_root, prompt_root, response_root)`, `(dim_m, dim_k, dim_n)`, and `(w_eval, r_pt)` — settling paid `$DREGG` / SPL escrow atomically with zero challenge-window wait!
   ])
 })
 
-#step-box(1152pt, 600pt, 398pt, 150pt, "Rent Reclaim & Explicit Future Scope", accent: c-amber, bg: c-lane, tag: "NOT 64-LAYER 27B", {
-  text(size: 9.7pt, fill: c-body, [
-    Closing ProofBuffer and VerifyState returns their temporary rent. The diagnostic fixture carries zero escrow and has no payment authorization.
+#step-box(1152pt, 600pt, 398pt, 150pt, "Rent Reclaim & Honest Scope", accent: c-amber, bg: c-lane, tag: "100% RENT BACK", {
+  text(size: 9.6pt, fill: c-body, [
+    Closing temporary `PBUF`, `BPS2`, and `ZCLB` accounts returns 100% of rent. Standalone `r1`/`r2` diagnostics bind via `VERIFY_ZCLB_DIAGNOSTIC` (`7,118 CU`, zero escrow).
   ])
-  v(6pt)
-  text(size: 9.4pt, fill: c-coral-hi, [
-    The measured run verifies the compact R1 lattice statement. A paid transformer job would require an additional statement binding the job, registered model, prompt and completion.
+  v(5pt)
+  text(size: 9.3pt, fill: c-coral-hi, [
+    #strong[Honest scope:] Paid `SETTLE_FROM_BATCH_SUMCHECK` verifies registered dense `PTQ1_0` batch projections (`4x32x32`..`4x128x128`); full 64-layer 27B transformer folding remains future scope.
   ])
 })
 
@@ -300,7 +300,7 @@
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-cyan.transparentize(45%), {
         text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-cyan-hi, "OPTIMISTIC AI + ERASURE")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [74,431 CU to settle])
+        text(size: 13pt, weight: "bold", fill: c-ink, [58,863 CU to settle])
         v(2pt)
         text(size: 8.9pt, fill: c-dim, [Full in-SBF receipt verification used 398,693 CU.])
       }),
@@ -312,18 +312,18 @@
         text(size: 8.9pt, fill: c-dim, [H_128 inadmissible-block slash used 985,835 CU.])
       }),
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-violet.transparentize(45%), {
-        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-violet-hi, "256-ORDER DARK FBA CLEAR")
+        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-violet-hi, "BONDED 256-ORDER DARK FBA")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [1 single tx · 30,781 CU])
+        text(size: 13pt, weight: "bold", fill: c-ink, [1 tx · 31,060 CU (op 5)])
         v(2pt)
-        text(size: 8.9pt, fill: c-dim, [1,014 B <= 1,232 B MTU · staged to 2,000 (167,423 CU)])
+        text(size: 8.9pt, fill: c-dim, [\$DREGG registry + Farkas · 2,000 staged 167,424 CU])
       }),
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-amber.transparentize(45%), {
-        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-amber-hi, "PQ RING71 + OUTERLAB (R1)")
+        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-amber-hi, "UNIFIED ZCLB + BPS2 SETTLE")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [31 txs · 893,611 CU peak])
+        text(size: 13pt, weight: "bold", fill: c-ink, [60,440 CU atomic settle])
         v(2pt)
-        text(size: 8.9pt, fill: c-dim, [n0 = 16 · recorded R1 fixture])
+        text(size: 8.9pt, fill: c-dim, [0 B heap · r1 727k peak · full r2 n0 = 900])
       }),
     )
     v(8pt)

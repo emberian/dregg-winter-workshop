@@ -1393,7 +1393,128 @@ theorem rejects_cross_job_replay (Hbuf Htag : List UInt8 → Digest32)
     injection hEqSome with hRootEq
     exact hNeRoot hRootEq
 
+/-! ## 8B. Unified Canonical Zero-Copy `ZCLB` 11-Phase State Machine (`dreggference-batch-sumcheck`)
+
+`dreggference-program` removed its legacy heap-bound `r1`-only `OLVS` twin and now consumes
+verified zero-copy `ZCLB` accounts (`0 B` heap, supporting `r1`, full `r2` `n0 = 900`, and
+chained static-weight openings `n0 = 937`) owned by `cfg.batch_sumcheck_program_id`. -/
+
+/-- Exact 11 phases of the canonical zero-copy `ZCLB` verifier (`dreggference-wire/src/outer_lab.rs`). -/
+inductive ZclbPhaseTag where
+  | initLane        -- 0
+  | initLaneFromEq  -- 1
+  | initAndJl       -- 2
+  | jlBeta          -- 3
+  | jlCombine       -- 4
+  | roundFoldInit   -- 5
+  | roundFoldCols   -- 6
+  | finalInit       -- 7
+  | finalUnpack     -- 8
+  | finalCols       -- 9
+  | verified        -- 10
+  deriving DecidableEq, Repr
+
+def ZclbPhaseTag.toByte : ZclbPhaseTag → UInt8
+  | .initLane       => 0
+  | .initLaneFromEq => 1
+  | .initAndJl      => 2
+  | .jlBeta         => 3
+  | .jlCombine      => 4
+  | .roundFoldInit  => 5
+  | .roundFoldCols  => 6
+  | .finalInit      => 7
+  | .finalUnpack    => 8
+  | .finalCols      => 9
+  | .verified       => 10
+
+def ZclbPhaseTag.fromByte (b : UInt8) : Option ZclbPhaseTag :=
+  match b.toNat with
+  | 0  => some .initLane
+  | 1  => some .initLaneFromEq
+  | 2  => some .initAndJl
+  | 3  => some .jlBeta
+  | 4  => some .jlCombine
+  | 5  => some .roundFoldInit
+  | 6  => some .roundFoldCols
+  | 7  => some .finalInit
+  | 8  => some .finalUnpack
+  | 9  => some .finalCols
+  | 10 => some .verified
+  | _  => none
+
+/-- Exact `ZCLB` fixed-header byte offsets (`dreggference-wire/src/outer_lab.rs`). -/
+def zclbOffMagic             : Nat := 0
+def zclbOffMode              : Nat := 4
+def zclbOffPhase             : Nat := 5
+def zclbOffVerified          : Nat := 7
+def zclbOffVW                : Nat := 9
+def zclbOffStmtDigest        : Nat := 80
+def zclbOffTranscriptVersion : Nat := 703
+def zclbOffWEval             : Nat := 3784
+def zclbOffRPt               : Nat := 3824
+def zclbFixedHeaderLen       : Nat := 121488
+
+theorem zclb_phase_and_header_exact :
+    (∀ t : ZclbPhaseTag, ZclbPhaseTag.fromByte t.toByte = some t) ∧
+    (∀ t₁ t₂ : ZclbPhaseTag, t₁.toByte = t₂.toByte → t₁ = t₂) ∧
+    (∀ b : UInt8, b.toNat ≥ 11 → ZclbPhaseTag.fromByte b = none) ∧
+    zclbOffMagic + 4 = zclbOffMode ∧
+    zclbOffMode + 1 = zclbOffPhase ∧
+    zclbOffPhase < zclbOffVerified ∧
+    zclbOffVerified < zclbOffVW ∧
+    zclbOffStmtDigest + 32 < zclbOffTranscriptVersion ∧
+    zclbOffTranscriptVersion < zclbOffWEval ∧
+    zclbOffWEval + 40 = zclbOffRPt ∧
+    zclbOffRPt + 28 * 40 < zclbFixedHeaderLen := by
+  refine ⟨?_, ?_, ?_, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+  · intro t; cases t <;> rfl
+  · intro t₁ t₂ hEq; cases t₁ <;> cases t₂ <;> first | rfl | cases hEq
+  · intro b hb
+    unfold ZclbPhaseTag.fromByte
+    split <;> first | rfl | omega
+
+/-- Exact `VERIFY_ZCLB_DIAGNOSTIC` guard in `dreggference-program/src/processor.rs`. -/
+def verifyZclbDiagnosticGuard
+    (pinnedVerifier jobSettledRoot zclbOwner zclbStmtDigest : Digest32)
+    (jobEscrow : Nat) (jobPromptIsCid zclbMode zclbPhase zclbVerified zclbTranscriptVersion : UInt8) : Bool :=
+  jobEscrow == 0 &&
+  jobPromptIsCid == 0 &&
+  zclbOwner == pinnedVerifier &&
+  zclbMode == 0 &&
+  zclbPhase == ZclbPhaseTag.verified.toByte &&
+  zclbVerified == 1 &&
+  zclbTranscriptVersion == 1 &&
+  zclbStmtDigest == jobSettledRoot
+
+theorem zclb_diagnostic_requires_standalone_verified_and_zero_escrow
+    (pinnedVerifier jobSettledRoot zclbOwner zclbStmtDigest : Digest32)
+    (jobEscrow : Nat) (jobPromptIsCid zclbMode zclbPhase zclbVerified zclbTranscriptVersion : UInt8)
+    (hOk : verifyZclbDiagnosticGuard pinnedVerifier jobSettledRoot zclbOwner zclbStmtDigest
+             jobEscrow jobPromptIsCid zclbMode zclbPhase zclbVerified zclbTranscriptVersion = true) :
+    jobEscrow = 0 ∧
+    jobPromptIsCid = 0 ∧
+    zclbOwner = pinnedVerifier ∧
+    zclbMode = 0 ∧
+    zclbPhase = 10 ∧
+    zclbVerified = 1 ∧
+    zclbTranscriptVersion = 1 ∧
+    zclbStmtDigest = jobSettledRoot := by
+  unfold verifyZclbDiagnosticGuard at hOk
+  simp only [Bool.and_eq_true, beq_iff_eq, ZclbPhaseTag.toByte] at hOk
+  rcases hOk with ⟨⟨⟨⟨⟨⟨⟨hE, hC⟩, hO⟩, hM⟩, hP⟩, hV⟩, hTv⟩, hS⟩
+  exact ⟨hE, hC, hO, hM, hP, hV, hTv, hS⟩
+
 /-! ## 9. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
+
+/-- info: 'Dreggference.OuterLabState.zclb_phase_and_header_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms zclb_phase_and_header_exact
+
+/-- info: 'Dreggference.OuterLabState.zclb_diagnostic_requires_standalone_verified_and_zero_escrow' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms zclb_diagnostic_requires_standalone_verified_and_zero_escrow
 
 /-- info: 'Dreggference.OuterLabState.ring71WireBytes_exact' does not depend on any axioms -/
 #guard_msgs in

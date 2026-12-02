@@ -1,24 +1,28 @@
 # Solana SBF compute units
 
-The historical table uses the SBF build at `0e87c8a`. PDA derivation costs vary with generated account addresses. The budget instruction and token CPIs are included where the corresponding transaction uses them.
+All four SBF programs build on `pinocchio 0.12.0` sharing zero-alloc `dreggference-wire`. PDA derivation costs vary slightly with generated account addresses; budget instructions and token CPIs are included where the transaction uses them.
+
+## Current unified SBF measurements
 
 | Workflow | Environment | CU |
 | --- | --- | ---: |
-| Initialize configuration and registry | Local validator | 12,145 |
-| Register model | Local validator | 8,078 |
-| Bond operator, initialize Token-2022 vault | Local validator, three operators | 22,051–26,582 |
-| Submit SPL escrow and freeze registry | Local validator | 25,561 |
-| Open erasure challenge on three bonds | Local validator | 20,827 |
-| Settle DREGG escrow after erasure | Local validator | 59,068 |
-| Submit SPL escrow plus second-phase assignment | LiteSVM, sum of two transactions | 45,202 |
-| Post attested response | LiteSVM | 65,877 |
-| Verify full erasure receipt, in-SBF signature path | LiteSVM | 373,353 |
-| Resolve timeout with one missing member | LiteSVM | 40,071 |
-| Registered rank-16 winning-tile verification | LiteSVM | 893,421 |
-| Rank-128 inadmissible PTQ1 block and slash | LiteSVM | 305,034 |
+| Initialize configuration (`DRGCONF3`, 4 pinned programs) and registry | Local validator | 13,806 |
+| Register model | Local validator | 6,591 |
+| Bond operator, initialize Token-2022 vault | Local validator, three operators | 22,114–25,145 |
+| Submit SPL escrow and freeze registry | Local validator | 23,991 |
+| Open erasure challenge on three bonds | Local validator | 22,399 |
+| Settle DREGG escrow after erasure (0 B owner/custodian weights) | Local validator | 58,863 |
+| `SETTLE_FROM_BATCH_SUMCHECK` (`op = 27`, paid `$DREGG` 85/15/0 + auto-compound) | LiteSVM | 60,440 |
+| `VERIFY_ZCLB_DIAGNOSTIC` (`op = 11`, zero-escrow standalone `ZCLB`) | LiteSVM | 7,118 |
+| `FREEZE_BONDED_FBA_BATCH` (`op = 28`, CPI -> `darkfba op 0`, 3 bonds locked) | LiteSVM | 42,357 |
+| `dreggference-darkfba` `opcode 5` (256 orders + active `$DREGG` registry check) | LiteSVM | 31,060 |
+| `SETTLE_BONDED_FBA_BATCH` (`op = 29`, 85/15 fee split + release 3 bond locks) | LiteSVM | 20,983 |
+| `SLASH_BONDED_FBA_TIMEOUT` (`op = 30`, 50/50 slash 3 bonds + fee refund) | LiteSVM | 76,293 |
+| Unified zero-copy `ZCLB` R1 (31 steps, `0 B` heap) | LiteSVM | 726,661 peak / 13,715,741 total |
+| Verify full erasure receipt, in-SBF signature path | LiteSVM | 398,693 |
+| Rank-128 inadmissible PTQ1 block (`H_128`) and slash | LiteSVM | 985,835 |
+| Single-column PTJ1 cell dispute (honest / forged) | LiteSVM | 133,573 / 133,576 |
 
-The current loopback validator used 74,431 CU to settle the masked-matrix job. In LiteSVM the full receipt verification used 398,693 CU and the inadmissible H_128 block slash used 985,835 CU.
-
-The current 7,726-byte R1 fixture completed in 31 LiteSVM verification transactions totaling 20,767,106 CU. The peak was 893,611 CU. The browser trace records each transaction. The bound statement permits a verified zero-escrow diagnostic to settle.
+Eliminating the legacy heap `OuterLabVerifyState` (`OLVS`) twin and `spl-token-2022-interface` cut `dreggference_program.so` from `524,096 B` to `322,656 B`, while moving R1 verification onto the canonical zero-copy `ZCLB` verifier reduced R1 total compute from `20,767,106 CU` (peak `893,611 CU`) to `13,715,741 CU` (peak `726,661 CU`) with `0 B` heap.
 
 Reproduce the core measurements after building the programs with `cargo test -p dreggference-sdk --test svm_e2e -- --nocapture`. The local validator and standalone auction and court instructions have their own measurement guides. [Validator smoke](VALIDATOR_SMOKE.md) · [Auction and court benchmarks](DARKFBA_AND_DISPUTE_CU.md)

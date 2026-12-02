@@ -110,7 +110,7 @@
     ]
     v(4pt)
     bullet-item(accent: c-emerald, lead: [`DPW_NONLIN=0` Thin-Client / Sovereign Mode:])[
-      A private one-time hint carries the pad and its precomputed product. The owner subtracts that product online. Each custodian checks the masked result with the registered weights.
+      Reusable `TCH1` thin-client hints (`U = S W`, `0 B` weights online) unmask in `O(M · d · N)`; custodians check `0 B`-weight `TAU = 17` Freivalds probes (`< 2^-133`) -- killing 5x redundant matmuls.
     ]
   })
 )
@@ -180,8 +180,8 @@
   accent: c-amber,
   pad-y: 9pt,
   crypto-body({
-    bullet-item(accent: c-amber, lead: [Mod-`Q` Precomputed Weight Hints (`U_p = S_p W`):])[
-      Threshold inference uses shared weight hints. The marketplace owner can consume a private one-time PTQ1 hint to recover its result without loading weights online.
+    bullet-item(accent: c-amber, lead: [Mod-`Q` & `M31` Precomputed Weight Hints (`U = S W`):])[
+      Owner holds reusable `U = S W` (`Q5`, `0 B` weights online) or exact `M31` `LPN-PoUW` (`U = L^T W`, `n1 = 1024, t = 445`); custodians check `0 B`-weight Freivalds probes (`< 2^-133` / `< 2^-123`) with fail-closed retirement.
     ]
     v(4pt)
     bullet-item(accent: c-amber, lead: [Active-Malicious `Ext2` / `Ext5` 3PC:])[
