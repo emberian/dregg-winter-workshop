@@ -60,12 +60,14 @@ Top-level composition module (zero `import all`) connecting:
    BLS12-381 coordinates, conditional on a `PrimeOrderGroup` hypothesis for `bls381G1`.
 8. `zk-Hem v2` R1CS migration (`ZkHemV2Migration`): `production_curves_all_certified_prime`
    (primality of the twelve base-field and scalar-order moduli; integers only, no group-order
-   statement), `zkHemV2_r1cs_migration_extract_or_qrom_128_break` and
-   `zkHemV2_r1cs_migration_trace_conservation_and_nodup` for `zkHemV2MigrationMachine` (an
-   uninterpreted `verifyProof`, snapshot and nullifier checks, `NullifierRegistry.register`).
+   statement), `zkHemV2_r1cs_migration_extract_or_qrom_128_break` (where the settlement gate is
+   constrained directly to `ZkHemV2Migration.succinctWhirMigrationVerify`, i.e.
+   `ClosedFs.succinctFsAccept` on the deployed `Johnson400` schedule at full packed round challenge
+   width `packedRoundChallengeBits = 10544`, with `SeededScheduleCert` discharged unconditionally
+   by `ZkHemV2JohnsonCert.deployedJohnsonScheduleCert`), and
+   `zkHemV2_r1cs_migration_trace_conservation_and_nodup` for `zkHemV2MigrationMachine`.
    Standing hypotheses of these two: `hCodeSound` / `ZkHemV2ExtractorSound` (the extractor's
-   output owns the key), a single-seed `ZkHemV2Packed.SeededScheduleCert` (the full round-state
-   certificate is open for deployed sizes), and the Merkle collision bound `merkle400QromBound Q`.
+   output owns the key) and the Merkle collision bound `merkle400QromBound Q`.
    `settled_committed_witness_ownership` instead authenticates the opened WHIR codeword and
    checks the recovered R1CS assignment against the actual receipt, public inputs and curve key.
    Its premise is successful recovery. The R1CS shape and public-input map are parameters here.
@@ -2628,30 +2630,26 @@ theorem settled_committed_witness_ownership {Salt D : Type} [DecidableEq D]
   refine ⟨ent, ?_, ZkHemV2Migration.committed_extraction_ownsKey shape pub nf st setup sub indices openings w decoded⟩
   exact hNf.trans (ZkHemV2Migration.realCurveR1csScheme_nullifier shape pub nf _).symm
 
-/-- **Accepted `zkHemV2MigrationMachine` step: owning witness, or a statement outside the WHIR
-    language whose Fiat–Shamir acceptance is below `2^-128`
+/-- **Accepted WHIR-gated `zkHemV2MigrationMachine` step: owning witness, or a succinct WHIR
+    acceptance on a statement outside the WHIR language whose settlement and Fiat–Shamir
+    acceptance probabilities are both below `2^-128`
     (`zkHemV2_r1cs_migration_extract_or_qrom_128_break`).**
-    For `16 ≤ logCells ≤ 28` and `Q ≤ 2^64`, if `zkHemV2MigrationMachine` accepts `sub`, then
-    either `extract sub` satisfies `Spec.ValidLegacyOwnership` for
+    For `16 ≤ logCells ≤ 28` and `Q ≤ 2^64`, the migration machine's proof gate is constrained
+    directly to `ZkHemV2Migration.succinctWhirMigrationVerify` (i.e. `ClosedFs.succinctFsAccept`
+    on `ZkHemV2JohnsonCert.deployedJohnsonEnv logCells` and `ZkHemV2Cert.zkHemV2ProdSched logCells`
+    at full packed round challenge width `ZkHemV2Packed.packedRoundChallengeBits = 10544` bits,
+    with `SeededScheduleCert` discharged unconditionally by
+    `ZkHemV2JohnsonCert.deployedJohnsonScheduleCert`). If this machine accepts `sub` at `(H, o)`,
+    then either `extract sub` satisfies `Spec.ValidLegacyOwnership` for
     `ZkHemV2Migration.realCurveR1csScheme` (snapshot entitlement, derived nullifier, `ownsKey`),
-    the nullifier was unspent and the receipt carries the claim; or the lifted statement of `sub`
-    is outside `whirInLang` of `ZkHemV2Cert.zkHemV2ProdSched logCells`, and then every `Q`-query
-    adversary's succinct Fiat–Shamir acceptance probability on it is below `2^-128`.
-    The split is the decidable `checkOwnership` on `extract sub`. Hypotheses, none discharged here:
-    * `hCodeSound`: language membership of the lifted statement implies `ownsKey` for
-      `extract sub`. This is the knowledge-soundness content; `extract`, `claimOf` and `tblOf` are
-      parameters and no extractor is constructed.
-    * `sc` bounds the verifier transitions by the seeded per-round counts. The OOD component
-      has a positive counting budget across all supported sizes.
+    the nullifier was unspent and the receipt carries the claim; or `sub` passed `succinctFsAccept`
+    at `(H, o)` while its lifted statement is outside `whirInLang`, and then every `Q`-query
+    adversary's WHIR-gated migration settlement probability and `succinctFsAccept` probability are
+    both strictly below `2^-128`.
+    Remaining hypotheses:
+    * `hCodeSound`: language membership of the lifted statement implies `ownsKey` for `extract sub`.
     * In the second branch, the Merkle-root consistency premise and the collision-event bound
-      `ZkHemV2Cert.merkle400QromBound Q` are premises of the implication.
-    `verifyProof` is an arbitrary Boolean function: nothing relates it to `succinctFsAccept`, so
-    the second branch bounds the WHIR verifier's acceptance, not `verifyProof`'s.
-    `realCurveR1csScheme.ownsKey` asks for `0 < sk < scalarOrd`, equality of both canonical affine coordinates
-    with the computed scalar multiple of the curve generator, destination binding, and
-    `r1csSatisfied (shapeOf curve) (pubInputsOf claim) wires`; `shapeOf` and `pubInputsOf` are
-    parameters. Mapping the proof-system wires to the extracted scalar remains part of extractor soundness.
-    `IsPrimeNat … scalarOrd` holds for every `MigrationCurveKind` regardless of the step. -/
+      `ZkHemV2Cert.merkle400QromBound Q` are premises of the implication. -/
 theorem zkHemV2_r1cs_migration_extract_or_qrom_128_break {D : Type} [DecidableEq D]
     {cardX cardAnc Q : Nat} (logCells : Nat)
     (hLo : 16 ≤ logCells) (hHi : logCells ≤ 28) (hQ : Q ≤ 2 ^ 64)
@@ -2660,11 +2658,8 @@ theorem zkHemV2_r1cs_migration_extract_or_qrom_128_break {D : Type} [DecidableEq
       List Qsag.Goldilocks)
     (deriveNullifier : Qsag.ZkHemV2Migration.LegacyCredential → Qsag.Spec.Digest256)
     (snapshot : Qsag.Spec.EnrolledSnapshot Qsag.ZkHemV2Migration.LegacyCredential)
-    (verifyProof : Qsag.ZkHemV2Migration.ZkHemV2MigrationSubmission D → Bool)
     (extract : Qsag.ZkHemV2Migration.StraightLineExtractor D)
-    (env : Qsag.ClosedWhir.WhirEnv Qsag.QuinticGoldilocks)
     (M : Qsag.ClosedFs.MerkleSetup D Qsag.QuinticGoldilocks) (dfltRoot : D)
-    (sc : Qsag.ZkHemV2Packed.SeededScheduleCert env logCells)
     (codec : Qsag.ClosedFs.FsCodec
       (Qsag.ClosedFs.SuccinctRoundMsg D (Qsag.ClosedWhir.WhirPub Qsag.QuinticGoldilocks))
       (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells).numRounds cardX)
@@ -2672,75 +2667,116 @@ theorem zkHemV2_r1cs_migration_extract_or_qrom_128_break {D : Type} [DecidableEq
     (claimOf : Qsag.ZkHemV2Migration.ZkHemV2MigrationSubmission D → Qsag.QuinticGoldilocks)
     (tblOf : Nat → D → Nat → Qsag.QuinticGoldilocks)
     (hCodeSound : ∀ sub : Qsag.ZkHemV2Migration.ZkHemV2MigrationSubmission D,
-      Qsag.ClosedWhir.whirInLang env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-        ((Qsag.ClosedWhir.whirSuccinctBridge env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-          400 dfltRoot).liftStmt (claimOf sub) (fun _ => sub.proof.initRoot) tblOf) →
+      Qsag.ClosedWhir.whirInLang (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+        ((Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+          Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).liftStmt
+          (claimOf sub) (fun _ => sub.proof.initRoot) tblOf) →
       (Qsag.ZkHemV2Migration.realCurveR1csScheme shapeOf pubInputsOf deriveNullifier).ownsKey
         sub.claim.legacyPk (extract sub) sub.claim)
+    (H : Fin cardX → BitVec Qsag.ZkHemV2Packed.packedRoundChallengeBits) (o : Fin cardX)
     {st st' : Qsag.ZkHemV2Migration.ZkHemV2MigrateState}
     {sub : Qsag.ZkHemV2Migration.ZkHemV2MigrationSubmission D}
     {out : Qsag.Spec.MigrationReceipt Qsag.ZkHemV2Migration.LegacyCredential}
-    (hStep : (Qsag.ZkHemV2Migration.zkHemV2MigrationMachine verifyProof deriveNullifier
-      snapshot).step st sub = some (st', out)) :
+    (hStep : (Qsag.ZkHemV2Migration.zkHemV2MigrationMachine
+      (Qsag.ZkHemV2Migration.succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf H o)
+      deriveNullifier snapshot).step st sub = some (st', out)) :
     (Qsag.Spec.ValidLegacyOwnership
         (Qsag.ZkHemV2Migration.realCurveR1csScheme shapeOf pubInputsOf deriveNullifier)
         snapshot sub.claim (extract sub) out.amount ∧
       Qsag.IsPrimeNat sub.claim.legacyPk.curve.cert.scalarOrd ∧
       sub.claim.nullifier ∉ st.spentNullifiers ∧
       out.claim = sub.claim) ∨
-    (¬ Qsag.ClosedWhir.whirInLang env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-        ((Qsag.ClosedWhir.whirSuccinctBridge env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-          400 dfltRoot).liftStmt (claimOf sub) (fun _ => sub.proof.initRoot) tblOf) ∧
-      ((∀ (H : Fin cardX → BitVec 400) (o : Fin cardX),
+    (Qsag.ZkHemV2Migration.succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf H o sub = true ∧
+      ¬ Qsag.ClosedWhir.whirInLang (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+        ((Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+          Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).liftStmt
+          (claimOf sub) (fun _ => sub.proof.initRoot) tblOf) ∧
+      ((∀ (H' : Fin cardX → BitVec Qsag.ZkHemV2Packed.packedRoundChallengeBits) (o' : Fin cardX),
           Qsag.ClosedFs.succinctFsAccept
-            (Qsag.ClosedWhir.whirOracleIop env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400)
-            (Qsag.ClosedWhir.whirSuccinctBridge env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-              400 dfltRoot)
-            M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) H o = true →
-          let str := Qsag.ClosedFs.fsTranscript codec H (codec.dec o)
-          ∀ q ∈ (Qsag.ClosedWhir.whirOracleIop env
-              (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400).queries (claimOf sub)
+            (Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+              (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+              Qsag.ZkHemV2Packed.packedRoundChallengeBits)
+            (Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+              (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+              Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot)
+            M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) H' o' = true →
+          let str := Qsag.ClosedFs.fsTranscript codec H' (codec.dec o')
+          ∀ q ∈ (Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+              (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+              Qsag.ZkHemV2Packed.packedRoundChallengeBits).queries (claimOf sub)
               (str.map (fun sc' => (sc'.1.pub, sc'.2))),
-            M.root q.1 ((Qsag.ClosedWhir.whirOracleIop env
-                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400).depth q.1)
-              (tblOf q.1 ((Qsag.ClosedWhir.whirSuccinctBridge env
-                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot).rootsOf
+            M.root q.1 ((Qsag.ClosedWhir.whirOracleIop
+                (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                Qsag.ZkHemV2Packed.packedRoundChallengeBits).depth q.1)
+              (tblOf q.1 ((Qsag.ClosedWhir.whirSuccinctBridge
+                (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).rootsOf
                 (fun _ => sub.proof.initRoot) (str.map Prod.fst) q.1)) =
-              (Qsag.ClosedWhir.whirSuccinctBridge env
-                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot).rootsOf
+              (Qsag.ClosedWhir.whirSuccinctBridge
+                (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).rootsOf
                 (fun _ => sub.proof.initRoot) (str.map Prod.fst) q.1) →
-        ∀ (A : Qsag.QuantumAdv cardX 400 cardAnc Q),
+        ∀ (A : Qsag.QuantumAdv cardX Qsag.ZkHemV2Packed.packedRoundChallengeBits cardAnc Q),
         Qsag.RatBound.le
-          ⟨Qsag.uniformOracleSum 400 cardX (fun H =>
+          ⟨Qsag.uniformOracleSum Qsag.ZkHemV2Packed.packedRoundChallengeBits cardX (fun H' =>
               Qsag.QVec.queryMassOn
                 (Qsag.ClosedFs.succinctFsCollisionEvent
-                  (Qsag.ClosedWhir.whirOracleIop env
-                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400)
-                  (Qsag.ClosedWhir.whirSuccinctBridge env
-                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot)
-                  M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) tblOf H)
-                (Qsag.runQuantumAdv A H)),
-            (2 ^ 400) ^ cardX * (Qsag.prefixScale A Q (Nat.le_refl Q) * Qsag.QVec.stateNormSq A.init),
-            Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos 400))
+                  (Qsag.ClosedWhir.whirOracleIop
+                    (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                    Qsag.ZkHemV2Packed.packedRoundChallengeBits)
+                  (Qsag.ClosedWhir.whirSuccinctBridge
+                    (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                    Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot)
+                  M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) tblOf H')
+                (Qsag.runQuantumAdv A H')),
+            (2 ^ Qsag.ZkHemV2Packed.packedRoundChallengeBits) ^ cardX *
+              (Qsag.prefixScale A Q (Nat.le_refl Q) * Qsag.QVec.stateNormSq A.init),
+            Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos Qsag.ZkHemV2Packed.packedRoundChallengeBits))
               (Nat.mul_pos (Qsag.prefixScale_pos A Q (Nat.le_refl Q)) A.h_init_pos)⟩
           (Qsag.ZkHemV2Cert.merkle400QromBound Q) →
         Qsag.RatBound.lt
-          ⟨Qsag.uniformOracleSum 400 cardX (fun H =>
+          ⟨Qsag.uniformOracleSum Qsag.ZkHemV2Packed.packedRoundChallengeBits cardX (fun H' =>
+              Qsag.QVec.queryMassOn
+                (fun o' => ((Qsag.ZkHemV2Migration.zkHemV2MigrationMachine
+                  (Qsag.ZkHemV2Migration.succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf H' o')
+                  deriveNullifier snapshot).step st sub).isSome)
+                (Qsag.runQuantumAdv A H')),
+            (2 ^ Qsag.ZkHemV2Packed.packedRoundChallengeBits) ^ cardX *
+              (Qsag.prefixScale A Q (Nat.le_refl Q) * Qsag.QVec.stateNormSq A.init),
+            Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos Qsag.ZkHemV2Packed.packedRoundChallengeBits))
+              (Nat.mul_pos (Qsag.prefixScale_pos A Q (Nat.le_refl Q)) A.h_init_pos)⟩
+          (Qsag.RatBound.invPow2 128) ∧
+        Qsag.RatBound.lt
+          ⟨Qsag.uniformOracleSum Qsag.ZkHemV2Packed.packedRoundChallengeBits cardX (fun H' =>
               Qsag.QVec.queryMassOn
                 (Qsag.ClosedFs.succinctFsAccept
-                  (Qsag.ClosedWhir.whirOracleIop env
-                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400)
-                  (Qsag.ClosedWhir.whirSuccinctBridge env
-                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot)
-                  M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) H)
-                (Qsag.runQuantumAdv A H)),
-            (2 ^ 400) ^ cardX * (Qsag.prefixScale A Q (Nat.le_refl Q) * Qsag.QVec.stateNormSq A.init),
-            Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos 400))
+                  (Qsag.ClosedWhir.whirOracleIop
+                    (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                    Qsag.ZkHemV2Packed.packedRoundChallengeBits)
+                  (Qsag.ClosedWhir.whirSuccinctBridge
+                    (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                    Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot)
+                  M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) H')
+                (Qsag.runQuantumAdv A H')),
+            (2 ^ Qsag.ZkHemV2Packed.packedRoundChallengeBits) ^ cardX *
+              (Qsag.prefixScale A Q (Nat.le_refl Q) * Qsag.QVec.stateNormSq A.init),
+            Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos Qsag.ZkHemV2Packed.packedRoundChallengeBits))
               (Nat.mul_pos (Qsag.prefixScale_pos A Q (Nat.le_refl Q)) A.h_init_pos)⟩
           (Qsag.RatBound.invPow2 128))) :=
   Qsag.ZkHemV2Migration.zkHemV2_r1cs_single_transcript_extract_or_qrom_128_break
-    logCells hLo hHi hQ shapeOf pubInputsOf deriveNullifier snapshot verifyProof extract env M
-    dfltRoot sc codec aux claimOf tblOf hCodeSound hStep
+    logCells hLo hHi hQ shapeOf pubInputsOf deriveNullifier snapshot extract M
+    dfltRoot codec aux claimOf tblOf hCodeSound H o hStep
 
 /-- **Conservation and no double claim along every reachable trace of
     `zkHemV2MigrationMachine`**, given `ZkHemV2Migration.ZkHemV2ExtractorSound` (every submission
@@ -2848,6 +2884,8 @@ theorem zkHemV2_r1cs_migration_trace_conservation_and_nodup {D : Type}
 
 #tooth_pair Qsag.Top.zkHemV2_r1cs_migration_extract_or_qrom_128_break vs
   Qsag.ZkHemV2Migration.tooth_zkHemV2MigrationMachine_rejects_double_nullifier
+#tooth_pair Qsag.Top.zkHemV2_r1cs_migration_extract_or_qrom_128_break vs
+  Qsag.ZkHemV2Migration.tooth_succinctWhirMigrationMachine_rejects_failing_whir
 
 end Qsag.Top
 end

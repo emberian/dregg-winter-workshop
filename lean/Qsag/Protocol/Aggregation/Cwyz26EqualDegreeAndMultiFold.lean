@@ -2014,6 +2014,64 @@ theorem sliced_singleStep_bridge_four_challenge_bound
       (Nat.add_le_add (Nat.mul_le_mul_left 3 (Nat.mul_le_mul hFLo hGLo)) (Nat.mul_le_mul hFHi hGHi))
   exact Nat.le_trans hBase (Nat.add_le_add_left hComb _)
 
+/-- Tight closed-form bad-quadruple count using `slicedRestTight` (distinct-`fst` Bezout). -/
+def slicedFourChallengeCountTight (n d A B m Dy q : Nat) : Nat :=
+  let badMca := Dy + slicedRestTight n (d + 1) (A + 1) B (m * (A + 1) - Dy) Dy q
+  let jbLo := JohnsonBound.johnsonBound n A d
+  let jbHi := JohnsonBound.johnsonBound n A (d + 1)
+  (q * q) * badMca + (3 * (jbLo * jbLo) + jbHi * jbHi) * (q ^ 3)
+
+/-- Tight closed-form `QuinticGoldilocks` specialization of `singleStep_bridge_four_challenge_fold_bound`. -/
+theorem sliced_singleStep_bridge_four_challenge_bound_tight
+    (D_in D_out S kernel : List QuinticGoldilocks) (d A B m Dy m_K : Nat)
+    (curOracle : Nat → QuinticGoldilocks)
+    (curClaim w₀ w₁ w₂ c_F c_G : QuinticGoldilocks)
+    (hPair : IsAntipodalDomainPair D_in D_out)
+    (hS : S.Nodup) (hdA : d + 2 ≤ A)
+    (hKernLen : kernel.length = 2 * m_K)
+    (hParams : slicedParamsOk D_out.length (d + 1) (A + 1) B m Dy = true)
+    (hInvalidIn : ∀ Q : List QuinticGoldilocks,
+      polyWitnessValid D_in (2 * A) (2 * d + 1) curOracle kernel curClaim Q = false)
+    (L : List (Fin (quadPool S).length)) (hNd : L.Nodup)
+    (hFlip : ∀ ch ∈ L, ¬¬ ∃ P : List QuinticGoldilocks,
+      let q := (quadPool S).get ch
+      polyWitnessValid D_out (A + 1) (d + 1)
+        (hemVirtualFoldOracle q.2.1 q.2.2.1 q.2.2.2 D_in D_out curOracle)
+        (hemKernelFold q.1 kernel)
+        (hemBridgeFoldClaim curClaim w₀ w₁ w₂ c_F c_G q.1 q.2.1 q.2.2.1 q.2.2.2) P = true) :
+    L.length ≤ slicedFourChallengeCountTight D_out.length d A B m Dy S.length := by
+  have hBase := singleStep_bridge_four_challenge_fold_bound D_in D_out S kernel d A m_K
+    (Dy + slicedRestTight D_out.length (d + 1) (A + 1) B (m * (A + 1) - Dy) Dy S.length)
+    curOracle curClaim w₀ w₁ w₂ c_F c_G hPair hS hdA hKernLen
+    (slicedParamsOk_sound_tight D_out.length (d + 1) (A + 1) B m Dy hParams D_out S hPair.nodup_out hS rfl)
+    hInvalidIn L hNd hFlip
+  obtain ⟨_, _, _, hBltA1, hDenB, _, _, _⟩ :=
+    of_decide_eq_true ((slicedParamsOk_def _ _ _ _ _ _).symm.trans hParams)
+  have hBLeA : B ≤ A := by omega
+  have hBBLeAA : B * B ≤ A * A := Nat.mul_le_mul hBLeA hBLeA
+  have hDenHi : D_out.length * (d + 1) < A * A :=
+    Nat.lt_of_lt_of_le (Nat.lt_of_le_of_lt (Nat.mul_le_mul_left D_out.length (by omega)) hDenB) hBBLeAA
+  have hDenLo : D_out.length * d < A * A :=
+    Nat.lt_of_le_of_lt (Nat.mul_le_mul_left D_out.length (by omega)) hDenHi
+  let fE := lookupDomOracle D_out (cosetEvenOracle curOracle)
+  let fO := lookupDomOracle D_out (cosetOddOracle D_in curOracle)
+  have hFLo := gsDecodeList_length_le_johnson D_out fE d A hPair.nodup_out (by omega) hDenLo
+  have hGLo := gsDecodeList_length_le_johnson D_out fO d A hPair.nodup_out (by omega) hDenLo
+  have hFHi := gsDecodeList_length_le_johnson D_out fE (d + 1) A hPair.nodup_out hdA hDenHi
+  have hGHi := gsDecodeList_length_le_johnson D_out fO (d + 1) A hPair.nodup_out hdA hDenHi
+  unfold slicedFourChallengeCountTight
+  dsimp only
+  have hComb :
+      (3 * ((gsDecodeList d A D_out fE).length * (gsDecodeList d A D_out fO).length) +
+       (gsDecodeList (d + 1) A D_out fE).length * (gsDecodeList (d + 1) A D_out fO).length) *
+        (S.length ^ 3) ≤
+      (3 * (JohnsonBound.johnsonBound D_out.length A d * JohnsonBound.johnsonBound D_out.length A d) +
+       JohnsonBound.johnsonBound D_out.length A (d + 1) *
+         JohnsonBound.johnsonBound D_out.length A (d + 1)) * (S.length ^ 3) :=
+    Nat.mul_le_mul_right _
+      (Nat.add_le_add (Nat.mul_le_mul_left 3 (Nat.mul_le_mul hFLo hGLo)) (Nat.mul_le_mul hFHi hGHi))
+  exact Nat.le_trans hBase (Nat.add_le_add_left hComb _)
+
 /-- Inductive `k`-step chain `[D_0, D_1, ..., D_k]` of antipodal coset domains (`|D_j| = 2^(k - j) |D_k|`). -/
 inductive IsAntipodalDomainChain {F : Type} [LawfulField F] : List (List F) → Prop
   | single (D : List F) (hNd : D.Nodup) : IsAntipodalDomainChain [D]
@@ -2368,6 +2426,7 @@ Inhabitedness witnesses, `#tooth_pair` counterexamples and the audits of upstrea
 #verify_constructive Qsag.antipodal_joint_agree_lifts
 #verify_constructive Qsag.singleStep_bridge_four_challenge_fold_bound
 #verify_constructive Qsag.sliced_singleStep_bridge_four_challenge_bound
+#verify_constructive Qsag.sliced_singleStep_bridge_four_challenge_bound_tight
 #verify_constructive Qsag.intraStage_kFold_state_restoration_soundness
 #verify_constructive Qsag.dfm175_budget_at_2pow22
 
@@ -2388,7 +2447,7 @@ theorem slicedFourChallengeCount_def (n d A B m Dy q : Nat) :
 -- (end exports for lane agg-whir-cert)
 
 -- Equations for `Tests/HemMultistageCascadeTeeth` and `ClosedWhirSchedule` (no body exposed).
-#export_eqns splitEvenOdd threePool quadPool
+#export_eqns splitEvenOdd threePool quadPool slicedFourChallengeCount slicedFourChallengeCountTight
 
 /-! ## Executed witnesses and teeth (audited and paired in `Tests/QromCoherentOracleTests`) -/
 

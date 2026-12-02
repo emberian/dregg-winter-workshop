@@ -380,28 +380,27 @@ impl VulkanFp5Session<'_> {
             |job, out| {
                 let mut n = n;
                 let mut base = t.is_base();
-                let mut first = true;
+                let mut evals = [[0; 5]; 3];
+                let mut first_steps =
+                    vec![ResidentStep::Copy(at(2, scratch), at(1, 0), n as usize * 5)];
+                first_steps.extend(reduction(6, 0..(n / 2), n, 3, base, 0, 0));
+                job.run(
+                    &[
+                        (at(0, 0), t.words()),
+                        (at(2, scratch), weights.as_flattened()),
+                    ],
+                    &first_steps,
+                    &mut [(at(2, 0), evals.as_flattened_mut())],
+                )?;
                 while n > 1 {
                     let half = n / 2;
                     let words = n as usize * 5;
-                    let mut evals = [[0; 5]; 3];
-                    let inputs = if first {
-                        vec![
-                            (at(0, 0), t.words()),
-                            (at(2, scratch), weights.as_flattened()),
-                        ]
-                    } else {
-                        vec![]
-                    };
-                    let mut steps = vec![ResidentStep::Copy(at(2, scratch), at(1, 0), words)];
-                    steps.extend(reduction(6, 0..half, n, 3, base, 0, 0));
-                    job.run(&inputs, &steps, &mut [(at(2, 0), evals.as_flattened_mut())])?;
+                    let hw = words / 2;
                     let r = challenge(evals);
                     qsag_asm::volatile_fill(&mut evals, [0; 5]);
                     // Save folded Z behind the active weight prefix. After the
                     // first contraction both halves fit in the original B.
-                    let hw = words / 2;
-                    let steps = [
+                    let mut steps = vec![
                         fold(half, 0, base, 5, 0),
                         ResidentStep::Copy(at(1, 0), at(1, hw), hw),
                         ResidentStep::Copy(at(2, scratch), at(0, 0), words),
@@ -412,11 +411,17 @@ impl VulkanFp5Session<'_> {
                     if half == 1 {
                         job.run(&[(at(2, 0), &r)], &steps, &mut [(at(1, 0), out)])?;
                     } else {
-                        job.run(&[(at(2, 0), &r)], &steps, &mut [])?;
+                        // Folded weights remain live in B[0..hw]; fuse next round's reduction
+                        // into the same submission to avoid an extra fence round-trip.
+                        steps.extend(reduction(6, 0..(half / 2), half, 3, false, 0, 0));
+                        job.run(
+                            &[(at(2, 0), &r)],
+                            &steps,
+                            &mut [(at(2, 0), evals.as_flattened_mut())],
+                        )?;
                     }
                     n = half;
                     base = false;
-                    first = false;
                 }
                 Ok(())
             },
@@ -458,66 +463,84 @@ impl VulkanFp5Session<'_> {
         let partial = 110;
         let weights = partial + (len / 2).div_ceil(256) * 40;
         let saved = weights + eq.len() * 5;
+        let zeros = saved + 15 * len / 2;
         let mut result = [[0; 5]; 3];
+        let push_row_reductions =
+            |steps: &mut Vec<ResidentStep>, n: u32, prefix: usize, first: bool| {
+                let half = n / 2;
+                let middle = (prefix / 2) as u32;
+                for (mode, range, terms, dest) in [
+                    (4, 0..middle, 8, 0),
+                    (5, (middle + 1).min(half)..half, 3, 40),
+                    (4, middle..(middle + 1).min(half), 8, 55),
+                    (5, middle..(middle + 1).min(half), 3, 95),
+                ] {
+                    if !range.is_empty() {
+                        let [a, mut b] = reduction(mode, range, n, terms, first, 0, partial as u32);
+                        if let ResidentStep::Dispatch { constants, .. } = &mut b {
+                            constants[6] = dest;
+                        }
+                        steps.extend([a, b]);
+                    }
+                }
+            };
         self.resident(
             KernelSlot::Fp5SumcheckReduce,
-            [15 * len / 2, 15 * len / 2, saved + 15 * len / 2],
+            [15 * len / 2, 15 * len / 2, zeros + 110],
             result.as_flattened_mut(),
             |job, out| {
+                let zero_buf = [0u64; 110];
+                let mut inputs = vec![(at(2, 0), &zero_buf[..]), (at(2, zeros), &zero_buf[..])];
+                for (i, t) in tables.iter().enumerate() {
+                    inputs.push((at(0, i * len), t));
+                }
+                inputs.push((at(2, weights), eq.as_flattened()));
+                let mut first_steps = vec![ResidentStep::Copy(
+                    at(2, weights),
+                    at(1, 0),
+                    (n / 2) as usize * 5,
+                )];
+                push_row_reductions(&mut first_steps, n, prefix, true);
+                let mut evals = RowEvaluations::default();
+                job.run(
+                    &inputs,
+                    &first_steps,
+                    &mut [
+                        (at(2, 0), evals.sbox.as_flattened_mut()),
+                        (at(2, 40), evals.mul.as_flattened_mut()),
+                        (at(2, 55), evals.boundary_sbox.as_flattened_mut()),
+                        (at(2, 95), evals.boundary_mul.as_flattened_mut()),
+                    ],
+                )?;
                 let mut first = true;
                 while n > 1 {
                     let half = n / 2;
-                    let middle = (prefix / 2) as u32;
-                    let mut inputs = vec![(at(2, 0), &[0u64; 110][..])];
-                    if first {
-                        for (i, t) in tables.iter().enumerate() {
-                            inputs.push((at(0, i * len), t));
-                        }
-                        inputs.push((at(2, weights), eq.as_flattened()));
-                    }
-                    let mut steps = vec![ResidentStep::Copy(
-                        at(2, weights),
-                        at(1, 0),
-                        half as usize * 5,
-                    )];
-                    for (mode, range, terms, dest) in [
-                        (4, 0..middle, 8, 0),
-                        (5, (middle + 1).min(half)..half, 3, 40),
-                        (4, middle..(middle + 1).min(half), 8, 55),
-                        (5, middle..(middle + 1).min(half), 3, 95),
-                    ] {
-                        if !range.is_empty() {
-                            let [a, mut b] =
-                                reduction(mode, range, n, terms, first, 0, partial as u32);
-                            if let ResidentStep::Dispatch { constants, .. } = &mut b {
-                                constants[6] = dest;
-                            }
-                            steps.extend([a, b]);
-                        }
-                    }
-                    let mut evals = RowEvaluations::default();
-                    job.run(
-                        &inputs,
-                        &steps,
-                        &mut [
-                            (at(2, 0), evals.sbox.as_flattened_mut()),
-                            (at(2, 40), evals.mul.as_flattened_mut()),
-                            (at(2, 55), evals.boundary_sbox.as_flattened_mut()),
-                            (at(2, 95), evals.boundary_mul.as_flattened_mut()),
-                        ],
-                    )?;
-                    let r = challenge(evals);
+                    let r = challenge(core::mem::take(&mut evals));
                     let mut steps = vec![fold(3 * half, 0, first, 5, 0)];
                     if half > 1 {
                         let size = half as usize * 15;
+                        let next_prefix = prefix / 2;
                         steps.extend([
                             ResidentStep::Copy(at(1, 0), at(2, saved), size),
                             ResidentStep::Copy(at(2, weights), at(0, 0), half as usize * 5),
                             fold(half / 2, 0, false, 5, 1),
                             ResidentStep::Copy(at(1, 0), at(2, weights), half as usize / 2 * 5),
                             ResidentStep::Copy(at(2, saved), at(0, 0), size),
+                            ResidentStep::Copy(at(2, zeros), at(2, 0), 110),
                         ]);
-                        job.run(&[(at(2, 0), &r)], &steps, &mut [])?;
+                        // Folded `eq` stays live in B[0..(half/2)*5]; fuse the next round's
+                        // reductions into the same submission.
+                        push_row_reductions(&mut steps, half, next_prefix, false);
+                        job.run(
+                            &[(at(2, 0), &r)],
+                            &steps,
+                            &mut [
+                                (at(2, 0), evals.sbox.as_flattened_mut()),
+                                (at(2, 40), evals.mul.as_flattened_mut()),
+                                (at(2, 55), evals.boundary_sbox.as_flattened_mut()),
+                                (at(2, 95), evals.boundary_mul.as_flattened_mut()),
+                            ],
+                        )?;
                     } else {
                         job.run(&[(at(2, 0), &r)], &steps, &mut [(at(1, 0), out)])?;
                     }
@@ -579,21 +602,29 @@ impl VulkanFp5Session<'_> {
             out.as_flattened_mut(),
             |job, out| {
                 let mut m = n;
+                let mut tail = ch.kernel_tail(m);
+                let mut products = [[0; 5]; 3];
+                job.run(
+                    &[
+                        (at(2, 0), tail.as_flattened()),
+                        (at(0, 0), t.words()),
+                        (at(1, 0), kernel.as_flattened()),
+                    ],
+                    &reduction(
+                        0,
+                        0..count(m.div_ceil(2))?,
+                        count(m)?,
+                        3,
+                        t.is_base(),
+                        0,
+                        20,
+                    ),
+                    &mut [(at(2, 20), products.as_flattened_mut())],
+                )?;
                 for i in 0..rounds {
                     let half = m.div_ceil(2);
                     let next = half + 1;
                     let base = i == 0 && t.is_base();
-                    let tail = ch.kernel_tail(m);
-                    let mut inputs = vec![(at(2, 0), tail.as_flattened())];
-                    if i == 0 {
-                        inputs.extend([(at(0, 0), t.words()), (at(1, 0), kernel.as_flattened())]);
-                    }
-                    let mut products = [[0; 5]; 3];
-                    job.run(
-                        &inputs,
-                        &reduction(0, 0..count(half)?, count(m)?, 3, base, 0, 20),
-                        &mut [(at(2, 20), products.as_flattened_mut())],
-                    )?;
                     let phi = ch.phi(products).ok_or(VulkanError::FoldChallengeRejected)?;
                     let p_words = m * if base { 1 } else { 5 };
                     let mut steps = vec![
@@ -610,7 +641,7 @@ impl VulkanFp5Session<'_> {
                         &mut [(at(2, 20), b.as_flattened_mut())],
                     )?;
                     let c = ch.mix(b);
-                    let steps = [
+                    let mut steps = vec![
                         ResidentStep::Copy(at(1, 0), at(2, saved), next * 5),
                         fold(count(next)?, count(m)?, base, 3, 0),
                         ResidentStep::Copy(at(1, 0), at(0, 0), next * 5),
@@ -623,7 +654,28 @@ impl VulkanFp5Session<'_> {
                             &mut [(at(0, 0), out), (at(1, 0), dual.as_flattened_mut())],
                         )?;
                     } else {
-                        job.run(&[(at(2, 0), c.as_flattened())], &steps, &mut [])?;
+                        // Fuse next round's `reduce_a` into this submission (`20..35` is free
+                        // inside `20..saved` while `fold` reads `c` from `0..15`).
+                        let next_tail = ch.kernel_tail(next);
+                        steps.push(ResidentStep::Copy(at(2, 20), at(2, 0), 15));
+                        steps.extend(reduction(
+                            0,
+                            0..count(next.div_ceil(2))?,
+                            count(next)?,
+                            3,
+                            false,
+                            0,
+                            20,
+                        ));
+                        job.run(
+                            &[
+                                (at(2, 0), c.as_flattened()),
+                                (at(2, 20), next_tail.as_flattened()),
+                            ],
+                            &steps,
+                            &mut [(at(2, 20), products.as_flattened_mut())],
+                        )?;
+                        tail = next_tail;
                     }
                     m = next;
                 }

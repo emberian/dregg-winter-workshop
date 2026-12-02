@@ -2,7 +2,7 @@
 //! (`merkle_layer_poseidon2.comp` modes 1, 2, 3) and Quintic `Fp5` Kronecker tables:
 //! - Mode 1: `qsag-agg` two-block full-`pk_seed` Poseidon2 sponge (`sig::merkle_node_hash`)
 //! - Mode 2: `qsag-agg` Poseidon2 WHIR Canopy internal node (`sponge::poseidon2_canopy_internal`)
-//! - Mode 3: `qsag-agg` fixed-tweak Weighted Jive (`zk_hem::recursive_ivc::matrix::compress`)
+//! - Mode 3: fixed-tweak Weighted Jive (`merkle_layer_poseidon2_fixed_tweak_cpu`)
 
 #![cfg(feature = "std")]
 

@@ -577,26 +577,13 @@ pub(crate) fn commit_inner(
     let d0 = dims[0];
     assert_eq!(coeffs.len(), 1 << log_cells);
     assert_eq!(mask.len(), mask_len(log_cells, d0.step_vars));
-    let phase = crate::profile::span("zkhem2_commit_encode");
-    let encode_cpu = || {
-        (
-            SecretBuffer::new(encode_base(&coeffs, d0.log_domain)),
-            SecretBuffer::new(encode_ext_folded(&mask, d0.log_domain, d0.step_vars)),
-        )
-    };
-    #[cfg(feature = "vulkan")]
-    let (z_code, r_code) = if let Some(gpu) = gpu {
-        crate::vulkan::encode_stage0(gpu, &coeffs, &mask, d0.log_domain, d0.step_vars)
-            .map_err(super::protocol::ZkHemV2Error::Vulkan)?
-    } else {
-        encode_cpu()
-    };
-    #[cfg(not(feature = "vulkan"))]
-    let (z_code, r_code) = encode_cpu();
-    drop(phase);
-    let _merkle = crate::profile::span("zkhem2_commit_merkle");
     let hasher = Hasher::new(profile);
-    let cpu_tree = || {
+    let commit_cpu = || {
+        let phase = crate::profile::span("zkhem2_commit_encode");
+        let z_code = SecretBuffer::new(encode_base(&coeffs, d0.log_domain));
+        let r_code = SecretBuffer::new(encode_ext_folded(&mask, d0.log_domain, d0.step_vars));
+        drop(phase);
+        let _merkle = crate::profile::span("zkhem2_commit_merkle");
         let mut leaves = vec![[0u8; DIGEST_BYTES]; d0.fibers];
         crate::pcs::fill_indexed(&mut leaves, |j| {
             let mut salt = hasher.salt(salt_seed, j as u32);
@@ -606,35 +593,28 @@ pub(crate) fn commit_inner(
             qsag_asm::volatile_fill(&mut z, Goldilocks::ZERO);
             digest
         });
-        MerkleTree::build(hasher, 0, leaves)
+        (z_code, r_code, MerkleTree::build(hasher, 0, leaves))
     };
     #[cfg(feature = "vulkan")]
-    let tree = if let Some(gpu) = gpu {
-        let word4 = |bytes: &[u8; 32]| {
-            core::array::from_fn(|i| u64::from_le_bytes(bytes.as_chunks::<8>().0[i]))
-        };
-        let mask = crate::vulkan::ext_words(&r_code);
-        let framing = qsag_accel::vulkan::CanopyProfile::ZkStage0 {
-            midstate: hasher.tree_midstate(),
-            turbo: profile.uses_turboshake(),
-            salt_seed: word4(salt_seed),
-            nonce: word4(tree_nonce),
-            mask_code: &mask,
-        };
-        crate::vulkan::tree(
+    let (z_code, r_code, tree) = if let Some(gpu) = gpu {
+        crate::vulkan::commit_stage0(
             gpu,
             hasher,
-            framing,
-            0,
-            d0.arity(),
-            &crate::vulkan::base_words(&z_code),
+            hasher.tree_midstate(),
+            profile.uses_turboshake(),
+            &coeffs,
+            &mask,
+            d0.log_domain,
+            d0.step_vars,
+            salt_seed,
+            tree_nonce,
         )
         .map_err(super::protocol::ZkHemV2Error::Vulkan)?
     } else {
-        cpu_tree()
+        commit_cpu()
     };
     #[cfg(not(feature = "vulkan"))]
-    let tree = cpu_tree();
+    let (z_code, r_code, tree) = commit_cpu();
     Ok(Committed {
         profile,
         log_cells,
@@ -1861,24 +1841,21 @@ pub(crate) fn open_prover<C: Channel>(
             claim,
             ch,
             |i, d, poly, hasher| {
-                let code = SecretBuffer::new(
-                    crate::vulkan::encode_ext(gpu, poly, d.log_domain, SHIFT)
-                        .map_err(super::protocol::ZkHemV2Error::Vulkan)?,
-                );
                 let framing = qsag_accel::vulkan::CanopyProfile::ZkExtension {
                     midstate: hasher.tree_midstate(),
                     turbo: st.profile.uses_turboshake(),
                 };
-                let tree = crate::vulkan::tree(
+                crate::vulkan::commit_ext(
                     gpu,
                     hasher,
+                    poly,
+                    d.log_domain,
+                    SHIFT,
                     framing,
                     i as u8,
                     d.arity(),
-                    &crate::vulkan::ext_words(&code),
                 )
-                .map_err(super::protocol::ZkHemV2Error::Vulkan)?;
-                Ok((code.into_inner(), tree))
+                .map_err(super::protocol::ZkHemV2Error::Vulkan)
             },
             |p, st, steps, guarded, ch| gpu_folds(gpu, p, st, steps, guarded, ch),
         );
