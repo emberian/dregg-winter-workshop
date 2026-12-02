@@ -22,6 +22,9 @@ pub const PRICE_SCALE: u128 = 1_000_000;
 /// Maximum accepted canonical dCBOR payload length for a single action.
 pub const MAX_ACTION_DCBOR_BYTES: usize = 128;
 
+/// Instruction discriminator matching `dreggference-agent-vault::wire::IX_EXECUTE_TYPED_ACTION`.
+pub const IX_EXECUTE_TYPED_ACTION: u8 = 2;
+
 /// Closed action enum tag values (shared byte-for-byte with the on-chain SBF program).
 pub const TAG_SWAP_PINNED: u8 = 0;
 pub const TAG_REBALANCE_POLYTOPE: u8 = 1;
@@ -90,6 +93,10 @@ pub enum SchemaError {
     },
     #[error("invalid wire encoding length {0}")]
     InvalidWireLength(usize),
+    #[error("unexpected instruction opcode {got} (expected {expected})")]
+    InvalidInstructionOpcode { got: u8, expected: u8 },
+    #[error("polytope witness length mismatch ({slacks} slacks vs {dual_weights} dual weights)")]
+    WitnessLengthMismatch { slacks: usize, dual_weights: usize },
 }
 
 /// Bottom-up tree states for [`DcborTreeAut`].
@@ -451,4 +458,288 @@ fn encode_swap_wire(
     out.extend_from_slice(&deadline_slot.to_le_bytes());
     out.extend_from_slice(&nonce.to_le_bytes());
     out
+}
+
+/// Canonical Solana SBF instruction payload matching
+/// `dreggference-agent-vault::wire::ExecuteTypedActionArgs` byte-for-byte.
+///
+/// Encoded layout (`240 + 24 * num_rows` bytes):
+/// - `[0]`: `IX_EXECUTE_TYPED_ACTION` (`2u8`)
+/// - `[1..5]`: `action_kind`, `pool_idx`, `in_asset`, `out_asset` (`4 * u8`)
+/// - `[5..29]`: `amount_in`, `min_amount_out`, `executed_amount_out` (`3 * u64` LE)
+/// - `[29..31]`: `max_slippage_bps` (`u16` LE)
+/// - `[31..47]`: `deadline_slot`, `nonce` (`2 * u64` LE)
+/// - `[47..79]`: `pool_id` (`[u8; 32]`)
+/// - `[79..143]`: `pre_balances` (`[u64; MAX_ASSETS]` LE)
+/// - `[143..207]`: `oracle_prices` (`[u64; MAX_ASSETS]` LE)
+/// - `[207]`: `num_rows` (`u8`, `<= MAX_POLYTOPE_ROWS`)
+/// - `[208 .. 208 + 16*num_rows]`: `slacks` (`[i128; num_rows]` LE)
+/// - next `8*num_rows` bytes: `dual_weights` (`[u64; num_rows]` LE)
+/// - final `32` bytes: `dual_dot_b_minus_s`, `dual_dot_at_y_x` (`2 * i128` LE)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecuteTypedActionWire {
+    pub action_kind: u8,
+    pub pool_idx: u8,
+    pub in_asset: u8,
+    pub out_asset: u8,
+    pub amount_in: u64,
+    pub min_amount_out: u64,
+    pub executed_amount_out: u64,
+    pub max_slippage_bps: u16,
+    pub deadline_slot: u64,
+    pub nonce: u64,
+    pub pool_id: [u8; 32],
+    pub pre_balances: [u64; MAX_ASSETS],
+    pub oracle_prices: [u64; MAX_ASSETS],
+    pub slacks: Vec<i128>,
+    pub dual_weights: Vec<u64>,
+    pub dual_dot_b_minus_s: i128,
+    pub dual_dot_at_y_x: i128,
+}
+
+impl ExecuteTypedActionWire {
+    /// Construct an `ExecuteTypedActionWire` from a validated typed action,
+    /// market context, and convex polytope witness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_action_parts(
+        action: AgentVaultAction,
+        pool_id: Option<[u8; 32]>,
+        pre_balances: [u64; MAX_ASSETS],
+        oracle_prices: [u64; MAX_ASSETS],
+        executed_amount_out: u64,
+        slacks: Vec<i128>,
+        dual_weights: Vec<u64>,
+        dual_dot_b_minus_s: i128,
+        dual_dot_at_y_x: i128,
+    ) -> Self {
+        match action {
+            AgentVaultAction::SwapPinned {
+                pool_idx,
+                in_asset,
+                out_asset,
+                amount_in,
+                min_amount_out,
+                max_slippage_bps,
+                deadline_slot,
+                nonce,
+            } => Self {
+                action_kind: TAG_SWAP_PINNED,
+                pool_idx,
+                in_asset,
+                out_asset,
+                amount_in,
+                min_amount_out,
+                executed_amount_out,
+                max_slippage_bps,
+                deadline_slot,
+                nonce,
+                pool_id: pool_id.unwrap_or([0u8; 32]),
+                pre_balances,
+                oracle_prices,
+                slacks,
+                dual_weights,
+                dual_dot_b_minus_s,
+                dual_dot_at_y_x,
+            },
+            AgentVaultAction::RebalancePolytope {
+                pool_idx,
+                in_asset,
+                out_asset,
+                amount_in,
+                min_amount_out,
+                max_slippage_bps,
+                deadline_slot,
+                nonce,
+            } => Self {
+                action_kind: TAG_REBALANCE_POLYTOPE,
+                pool_idx,
+                in_asset,
+                out_asset,
+                amount_in,
+                min_amount_out,
+                executed_amount_out,
+                max_slippage_bps,
+                deadline_slot,
+                nonce,
+                pool_id: pool_id.unwrap_or([0u8; 32]),
+                pre_balances,
+                oracle_prices,
+                slacks,
+                dual_weights,
+                dual_dot_b_minus_s,
+                dual_dot_at_y_x,
+            },
+            AgentVaultAction::EmergencyPause {
+                deadline_slot,
+                nonce,
+            } => Self {
+                action_kind: TAG_EMERGENCY_PAUSE,
+                pool_idx: 0,
+                in_asset: 0,
+                out_asset: 0,
+                amount_in: 0,
+                min_amount_out: 0,
+                executed_amount_out: 0,
+                max_slippage_bps: 0,
+                deadline_slot,
+                nonce,
+                pool_id: [0u8; 32],
+                pre_balances,
+                oracle_prices,
+                slacks,
+                dual_weights,
+                dual_dot_b_minus_s,
+                dual_dot_at_y_x,
+            },
+        }
+    }
+
+    /// Encode with leading `IX_EXECUTE_TYPED_ACTION` (`2u8`) opcode matching
+    /// `dreggference-agent-vault::wire::ExecuteTypedActionArgs::encode`.
+    pub fn encode(&self) -> Result<Vec<u8>, SchemaError> {
+        if self.action_kind > TAG_EMERGENCY_PAUSE {
+            return Err(SchemaError::UnknownActionTag(self.action_kind as u64));
+        }
+        if self.slacks.len() != self.dual_weights.len() {
+            return Err(SchemaError::WitnessLengthMismatch {
+                slacks: self.slacks.len(),
+                dual_weights: self.dual_weights.len(),
+            });
+        }
+        check_bound("num_rows", self.slacks.len() as u64, MAX_POLYTOPE_ROWS as u64)?;
+        let mut out = Vec::with_capacity(
+            1 + 4
+                + 24
+                + 2
+                + 16
+                + 32
+                + MAX_ASSETS * 16
+                + 1
+                + self.slacks.len() * 16
+                + self.dual_weights.len() * 8
+                + 32,
+        );
+        out.push(IX_EXECUTE_TYPED_ACTION);
+        out.push(self.action_kind);
+        out.push(self.pool_idx);
+        out.push(self.in_asset);
+        out.push(self.out_asset);
+        out.extend_from_slice(&self.amount_in.to_le_bytes());
+        out.extend_from_slice(&self.min_amount_out.to_le_bytes());
+        out.extend_from_slice(&self.executed_amount_out.to_le_bytes());
+        out.extend_from_slice(&self.max_slippage_bps.to_le_bytes());
+        out.extend_from_slice(&self.deadline_slot.to_le_bytes());
+        out.extend_from_slice(&self.nonce.to_le_bytes());
+        out.extend_from_slice(&self.pool_id);
+        for b in &self.pre_balances {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        for p in &self.oracle_prices {
+            out.extend_from_slice(&p.to_le_bytes());
+        }
+        out.push(self.slacks.len() as u8);
+        for s in &self.slacks {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        for y in &self.dual_weights {
+            out.extend_from_slice(&y.to_le_bytes());
+        }
+        out.extend_from_slice(&self.dual_dot_b_minus_s.to_le_bytes());
+        out.extend_from_slice(&self.dual_dot_at_y_x.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Decode a full Solana instruction starting with `IX_EXECUTE_TYPED_ACTION` (`2u8`).
+    pub fn decode_instruction(bytes: &[u8]) -> Result<Self, SchemaError> {
+        let (&op, body) = bytes
+            .split_first()
+            .ok_or(SchemaError::InvalidWireLength(0))?;
+        if op != IX_EXECUTE_TYPED_ACTION {
+            return Err(SchemaError::InvalidInstructionOpcode {
+                got: op,
+                expected: IX_EXECUTE_TYPED_ACTION,
+            });
+        }
+        Self::decode_body(body)
+    }
+
+    /// Decode the post-opcode instruction body, matching
+    /// `dreggference-agent-vault::wire::ExecuteTypedActionArgs::decode` byte-for-byte.
+    pub fn decode_body(mut cur: &[u8]) -> Result<Self, SchemaError> {
+        fn take<'a>(c: &mut &'a [u8], n: usize, total_len: usize) -> Result<&'a [u8], SchemaError> {
+            if c.len() < n {
+                return Err(SchemaError::InvalidWireLength(total_len));
+            }
+            let (h, t) = c.split_at(n);
+            *c = t;
+            Ok(h)
+        }
+        let total_len = cur.len();
+        let action_kind = take(&mut cur, 1, total_len)?[0];
+        if action_kind > TAG_EMERGENCY_PAUSE {
+            return Err(SchemaError::UnknownActionTag(action_kind as u64));
+        }
+        let pool_idx = take(&mut cur, 1, total_len)?[0];
+        let in_asset = take(&mut cur, 1, total_len)?[0];
+        let out_asset = take(&mut cur, 1, total_len)?[0];
+        let amount_in = u64::from_le_bytes(take(&mut cur, 8, total_len)?.try_into().expect("8"));
+        let min_amount_out =
+            u64::from_le_bytes(take(&mut cur, 8, total_len)?.try_into().expect("8"));
+        let executed_amount_out =
+            u64::from_le_bytes(take(&mut cur, 8, total_len)?.try_into().expect("8"));
+        let max_slippage_bps =
+            u16::from_le_bytes(take(&mut cur, 2, total_len)?.try_into().expect("2"));
+        let deadline_slot =
+            u64::from_le_bytes(take(&mut cur, 8, total_len)?.try_into().expect("8"));
+        let nonce = u64::from_le_bytes(take(&mut cur, 8, total_len)?.try_into().expect("8"));
+        let pool_id: [u8; 32] = take(&mut cur, 32, total_len)?.try_into().expect("32");
+        let mut pre_balances = [0u64; MAX_ASSETS];
+        for slot in &mut pre_balances {
+            *slot = u64::from_le_bytes(take(&mut cur, 8, total_len)?.try_into().expect("8"));
+        }
+        let mut oracle_prices = [0u64; MAX_ASSETS];
+        for slot in &mut oracle_prices {
+            *slot = u64::from_le_bytes(take(&mut cur, 8, total_len)?.try_into().expect("8"));
+        }
+        let num_rows = take(&mut cur, 1, total_len)?[0] as usize;
+        check_bound("num_rows", num_rows as u64, MAX_POLYTOPE_ROWS as u64)?;
+        let mut slacks = Vec::with_capacity(num_rows);
+        for _ in 0..num_rows {
+            slacks.push(i128::from_le_bytes(
+                take(&mut cur, 16, total_len)?.try_into().expect("16"),
+            ));
+        }
+        let mut dual_weights = Vec::with_capacity(num_rows);
+        for _ in 0..num_rows {
+            dual_weights.push(u64::from_le_bytes(
+                take(&mut cur, 8, total_len)?.try_into().expect("8"),
+            ));
+        }
+        let dual_dot_b_minus_s =
+            i128::from_le_bytes(take(&mut cur, 16, total_len)?.try_into().expect("16"));
+        let dual_dot_at_y_x =
+            i128::from_le_bytes(take(&mut cur, 16, total_len)?.try_into().expect("16"));
+        if !cur.is_empty() {
+            return Err(SchemaError::InvalidWireLength(total_len));
+        }
+        Ok(Self {
+            action_kind,
+            pool_idx,
+            in_asset,
+            out_asset,
+            amount_in,
+            min_amount_out,
+            executed_amount_out,
+            max_slippage_bps,
+            deadline_slot,
+            nonce,
+            pool_id,
+            pre_balances,
+            oracle_prices,
+            slacks,
+            dual_weights,
+            dual_dot_b_minus_s,
+            dual_dot_at_y_x,
+        })
+    }
 }
