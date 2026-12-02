@@ -139,6 +139,7 @@ import Dsig.Emit.CertLpDescriptors
 import Dsig.Emit.FarkasSound
 import Dsig.Emit.FarkasSpec
 import Dsig.Emit.LpBoundSound
+import Dsig.Emit.TropicalSound
 import Dsig.Emit.RealCryptoDescriptors
 import Dsig.Emit.Sha256Words
 import Dsig.Emit.Sha256CompressTable
@@ -176,6 +177,7 @@ import Dsig.Emit.MlDsa.KeccakFSound
 import Dsig.Emit.MlDsa65KSound
 import Dsig.Emit.MlDsa65Teeth
 import Dsig.Emit.MlDsa.ResidueCoeff
+import Dsig.Emit.MlDsa65ResidueSound
 import Dsig.Emit.MlDsa.Kat
 import Dsig.Emit.Relations
 import Dsig.Emit.WotsMerkleWiring
