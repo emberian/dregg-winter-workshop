@@ -1040,15 +1040,22 @@ pub fn prove_linked(
 
 /// The commitment digest of a linked proof, as [`LinkedProver::commitment`] gave it to the
 /// other proof: the verifier recomputes it to check that proof absorbed this one.
+///
+/// Validates `params` and the proof's vector shapes before hashing so malformed variable-length
+/// fields cannot enter `chall1` or `commitment_digest` before downstream checks run.
 pub fn linked_commitment(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result<Digest, VoleError> {
+    params.check_linked(8 * DIGEST_BYTES)?;
     let shape = Shape::new(inst, params)?;
+    check_shapes(&shape, params, &proof.msg1, &proof.msg2, &proof.openings)?;
     Ok(commitment_digest(&chall1(&shape, &proof.msg1), &proof.msg2))
 }
 
 /// The link challenge a linked proof was made under, from which the verifier computes the late
 /// claims it expects.
 pub fn link_challenge(inst: &Instance<'_>, params: &Params, proof: &Proof, ext: &[u8]) -> Result<Digest, VoleError> {
+    params.check_linked(8 * DIGEST_BYTES)?;
     let shape = Shape::new(inst, params)?;
+    check_shapes(&shape, params, &proof.msg1, &proof.msg2, &proof.openings)?;
     Ok(chall_link(&chall1(&shape, &proof.msg1), &proof.msg2, ext))
 }
 

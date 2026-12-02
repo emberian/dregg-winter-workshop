@@ -155,6 +155,42 @@ theorem checkText_tdModel_cdefsB {text : String} {r : Report} (h : checkText tex
     SeqTrue ((tdModel B V).setFvar φ) (th.hyps.map eraseTm) (eraseTm th.concl) :=
   checkText_tdModel_cdefs h hth (cdefsOnlyB_sound hc hth) B V hax φ
 
+/-- Full type-instance satisfaction form of `checkText_tdModel`: every theorem an accepted
+article exports satisfies `Sat` in `tdModel B V` (all type instances and valuations) whenever its
+recorded axioms hold there and every recorded type definition's predicate is inhabited. -/
+theorem checkText_tdModel_sat {text : String} {r : Report} (h : checkText text = .ok r)
+    {th : Thm} (hth : th ∈ r.exports) (B : DBase) (V : NeVar)
+    (hax : Sat (th.axioms.map axSeq) (tdModel B V))
+    (hinh : ∀ d, d ∈ th.defs → TdefInh (tdModel B V) d) :
+    Sat [(th.hyps.map eraseTm, eraseTm th.concl)] (tdModel B V) := by
+  obtain ⟨s, hs, hok⟩ := checkText_exports_ok h th hth
+  have hdefs : Sat (th.defs.flatMap defSeqs) (tdModel B V) := by
+    refine sat_flatMap ?_
+    intro d hd
+    have hdo := hok.defs d hd
+    cases d with
+    | cdef name rhs => exact sat_cdef B V hdo.cdef_inv.2
+    | tdef name absN repN vs pred =>
+      exact sat_tdef B V hdo.tdef_inv.2.1 (dOk_of_image hs _ _ (Nat.le_refl _) hdo.tdef_inv.1)
+        (hinh _ hd)
+  have htot : Sat (thAxs th.axioms th.defs) (tdModel B V) := by
+    rw [thAxs]; exact sat_append hax hdefs
+  refine ⟨fun φ q hq => ?_, fun σ φ q hq => ?_⟩
+  · rw [List.mem_singleton] at hq; subst hq
+    exact checkText_sat h hth _ (sat_setFvar htot φ)
+  · rw [List.mem_singleton] at hq; subst hq
+    exact checkText_sat h hth _ (sat_setFvar ((satClass _).reindex _ σ htot) φ)
+
+/-- Full type-instance satisfaction form of `checkText_tdModel_cdefsB`: for an article whose
+report passes `cdefsOnlyB`, every export holds at every type instance in `tdModel B V`. -/
+theorem checkText_tdModel_cdefsB_sat {text : String} {r : Report} (h : checkText text = .ok r)
+    (hc : cdefsOnlyB r = true) {th : Thm} (hth : th ∈ r.exports) (B : DBase) (V : NeVar)
+    (hax : Sat (th.axioms.map axSeq) (tdModel B V)) :
+    Sat [(th.hyps.map eraseTm, eraseTm th.concl)] (tdModel B V) :=
+  checkText_tdModel_sat h hth B V hax fun d hd => by
+    obtain ⟨n, rhs, rfl⟩ := cdefsOnlyB_sound hc hth d hd
+    trivial
+
 /-- An exported theorem that records neither axioms nor type definitions
 holds in the model of definitions over any base, under every valuation. -/
 theorem checkText_tdModel_closed {text : String} {r : Report} (h : checkText text = .ok r)

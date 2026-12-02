@@ -70,6 +70,10 @@ by `panzk-passkey-dfa-emit`, loaded under its dCBOR pin. Rust restates no variab
 | P5 | the emitted gate table satisfied, the statement on its input rows, `result = 0` and `ok = 1` on its output rows, and the handlers ⟹ `Relation st` | `Gates.passkey_sound_gates` (with `binary_mexec`, `externalize_wf` for every shape) | proved |
 | P6 | handlers accept ⟸ Twist, the coprocessors and the wiring | `system.rs` | tested (teeth below), not proved |
 | P7 | the handlers reading responses from the input rows and requests and stored values from the output rows (as the wiring ties them) accept exactly when the step-time handlers do | `Final.passkey_run_eq_runF`, `passkey_sound_final` | proved, for every shape (link 7 of §9, for this program) |
+| P7a | prefix-folded `clientDataJSON` suffix XOR-AND DFA soundness for any valid WebAuthn origin and `1 ≤ prefixLen < cdjLen ≤ 256` | `DfaXorAnd.dfaCircuitPrefixFolded_sound`, `ZkPasskeySound.cdjSuffixCircuit_sound` | proved |
+| P7b | 3-repetition `GF(2^128)` MAC link binding (`2^-384 ≤ 2^-265`) and 3-mask joint HVZK bijection + exact counting | `MacLink.mac_reps_sound`, `mac_passkey_reps_sound`, `mac_reps_hiding`, `mac_reps_hiding_count` | proved |
+| P7c | composed `ZkPasskeySystem` soundness (`BinaryHalfHolds` + `PrimeHalfHolds` + 768-bit `MacLink` ⟹ `Relation st`) and composed RBR soundness taking deployed `qromS` (`B = 265`, `REPS = 3`, `BinExt320`) directly as an input | `ZkPasskeySound.zk_passkey_sound`, `zk_passkey_rbr_sound`, `zk_passkey_rbr_sound_qromS`, `zk_passkey_mac_hvzk` | proved |
+| P7d | concrete `BinExt320` (`GF(2^320)`) field/embedding injectivity (`hemb`) and `VoleHash` key-vector extension linearity + `2^-(320 r)` universality (`hadd`, `hsmul`, `huniv`) discharging `VoleQsRbr` hypotheses | `BinExtVole.embBinExt320_inj`, `voleHashExt_add`, `voleHashExt_smul`, `voleHashExt_tensor_eq`, `voleHashExt_univ`, `VoleQsRbr.kos_round_voleHash_qromS` | proved |
 | P8 | spine, sumchecks, BitZ bridges, `BinPcs`, Fiat–Shamir | `SEMANTIC_ZKVM.md` §9 links 14–21 | as stated there |
 
 Every theorem above prints only `propext`, `Classical.choice`, `Quot.sound`.
@@ -169,12 +173,17 @@ each variant is queued on a build box.
 
 1. Formal soundness links still open:
    - P6, the handlers from Twist, the coprocessors and the wiring, in Lean (shared with the slice),
-     plus formalizing the prefix-folded / constant-propagated `glue_gen.rs` binary lowering against
-     `PanZk.Passkey.Program` and `DfaXorAnd` (currently cross-checked by tests against the
-     Lean-emitted artifacts and `cdj_dfa.dsig.cbor`);
+     plus connecting Rust's `GF(2)` constant-propagation pass (`glue_gen::simplify_circuit_with_fixed`)
+     to `PanZk.Passkey.Program` and `DfaXorAnd.dfaCircuitFrom` (prefix-folded suffix DFA soundness
+     itself is now proved in `DfaXorAndSound.lean` / `ZkPasskeySound.lean`, and `glue_gen.rs` is
+     cross-checked against Lean-emitted artifacts and `cdj_dfa.dsig.cbor`);
    - the hiding verifier's Lean model for `eval_checks` and two-phase descriptors (`p256_ecdsa_a_linked`
      is tested end-to-end in Rust, while its hiding-mode eval-check soundness awaits the Lean model);
-   - independence across the three `GF(2^128)` MAC repetitions and the proof-system / RO links (P8).
+   - the proof-system / RO / Fiat–Shamir links (P8). Note that multi-repetition (`REPS = 3`) MAC
+     independence (`MacLink.mac_reps_sound`, `2^-384 ≤ 2^-265`), joint 3-mask HVZK
+     (`mac_reps_hiding`), composed `ZkPasskeySystem` RBR soundness with deployed `qromS`
+     (`ZkPasskeySound.zk_passkey_rbr_sound_qromS`), and concrete `BinExt320` + `VoleHash`
+     embedding/universality hypotheses (`BinExtVole`, `VoleQsRbr`) are now mechanized in Lean.
 2. Further proof-size and RSS reduction on the prime-field half: the binary VOLE half is now
    `323,409 B` (`qrom-s`) / `158,835 B` (`faest-128s`), whereas `p256_ecdsa_a_linked` still accounts
    for `~955 KB` of the `~1.25 MiB` total proof and drives peak RSS to `~907 MiB` (and ~53 s of
@@ -224,7 +233,15 @@ closes that gap by composing two zero-knowledge halves across a 768-bit interfac
    challenge `c`, both halves derive the exact same 3×6 `GF(2^128)` challenges `a` via 400-bit
    `TurboSHAKE256` (`panzk-passkey/mac/v2`, `DOMAIN_IDEAL_ORACLE`), and both check the revealed
    one-time-padded MACs `m_r = sum_j a_{r,j} X_j + b_r` (48 bytes; algebra proved in
-   `lean/PanZk/Passkey/MacLink.lean`: `mac_change_one`, `mac_hiding`, `parity_eq_xor`).
+   `lean/PanZk/Passkey/MacLink.lean`: `mac_change_one`, `mac_hiding`, `mac_reps_sound`,
+   `mac_passkey_reps_sound`, `mac_reps_hiding`, `mac_reps_hiding_count`, `parity_eq_xor`, and
+   composed into `ZkPasskeySound.zk_passkey_sound` / `zk_passkey_rbr_sound_qromS`).
+   - Hardening verified in `panzk-voleith` and `panzk-passkey`: `linked_commitment` and
+     `link_challenge` validate `params.check_linked` and `check_shapes` before hashing into
+     `chall1` / `commitment_digest`; `ZkPasskeySystem` enforces `LINK_RBR_BITS = 304` (minimum of
+     the `2^-384` 3-rep MAC bound and the `p^5 > 2^304` `Ext5` Phase-2 challenge domain, both
+     above `265`), compile-time `EcdsaLinkedCircuit::REPS == mac::REPS`, and `Zeroizing` cleanup
+     of prover seeds, MAC masks, and `VoleLinked` witness bits (`tests/linked.rs`, `tests/vole_link.rs`).
 
 **Hiding and soundness tests (`crates/panzk-passkey/tests/hiding.rs`).**
 `the_twin_signature_is_a_second_witness` confirms both `(r, s)` and `(r, n - s)` satisfy the

@@ -221,6 +221,46 @@ theorem exists_derivModel_of_sat {axs : List (List Term × Term)} (hax : selectA
     {M : Model} (h : Sat axs M) : Consistent axs (fun _ => False) ∧ ∃ F, DerivModel axs F :=
   ⟨consistent_of_sat h, exists_derivModel_of_consistent hax (consistent_of_sat h)⟩
 
+/-- Any standard model whose `@` constant at every choice type `(α → bool) → α` is
+`Classical.epsilon` satisfies `SELECT_AX` at every type instance (`Sat [selectAx] M`).
+In particular, every `StdBase M` (including `tdModel holBase V` and `linkModel D V`) satisfies
+`Sat [selectAx] M`. -/
+theorem selectAx_sat_of_eps {M : Model}
+    (hSel : ∀ α, ∃ inst : Nonempty (semTy M.var M.op α),
+      HEq (M.const selName .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) α))
+        (fun P => @Classical.epsilon _ inst P)) :
+    Sat [selectAx] M := by
+  refine ⟨fun φ q hq => ?_, fun σ φ q hq => ?_⟩
+  · rw [List.mem_singleton] at hq
+    subst hq
+    obtain ⟨inst, hs⟩ := hSel tyA
+    refine selectAx_true _ fun P x hx => ?_
+    have e : (M.const selName .undef (arrowAt 0 (predTy tyA) tyA) :
+        (semTy M.var M.op tyA → Prop) → semTy M.var M.op tyA) =
+        fun P => @Classical.epsilon _ inst P := eq_of_heq hs
+    show P (((M.setFvar φ).const selName .undef (arrowAt 0 (predTy tyA) tyA) :
+      (semTy M.var M.op tyA → Prop) → semTy M.var M.op tyA) P)
+    change P ((M.const selName .undef (arrowAt 0 (predTy tyA) tyA) :
+      (semTy M.var M.op tyA → Prop) → semTy M.var M.op tyA) P)
+    rw [e]
+    exact Classical.epsilon_spec ⟨x, hx⟩
+  · rw [List.mem_singleton] at hq
+    subst hq
+    obtain ⟨inst, hs⟩ := hSel (σ "a")
+    refine selectAx_true _ fun P x hx => ?_
+    have e : ((M.reindex σ).const selName .undef (arrowAt 0 (predTy tyA) tyA) :
+        (semTy M.var M.op (σ "a") → Prop) → semTy M.var M.op (σ "a")) =
+        fun P => @Classical.epsilon _ inst P := by
+      show cast (semTy_tySubst M.var M.op σ (arrowAt 0 (predTy tyA) tyA))
+        (M.const selName .undef (tySubst σ (arrowAt 0 (predTy tyA) tyA))) = _
+      exact eq_of_heq ((cast_heq _ _).trans hs)
+    show P ((((M.reindex σ).setFvar φ).const selName .undef (arrowAt 0 (predTy tyA) tyA) :
+      (semTy M.var M.op (σ "a") → Prop) → semTy M.var M.op (σ "a")) P)
+    change P (((M.reindex σ).const selName .undef (arrowAt 0 (predTy tyA) tyA) :
+      (semTy M.var M.op (σ "a") → Prop) → semTy M.var M.op (σ "a")) P)
+    rw [e]
+    exact Classical.epsilon_spec ⟨x, hx⟩
+
 /-- The theory with `SELECT_AX` is consistent. -/
 theorem select_consistent : Consistent [selectAx] (fun _ => False) :=
   consistent_of_sat selModel_sat

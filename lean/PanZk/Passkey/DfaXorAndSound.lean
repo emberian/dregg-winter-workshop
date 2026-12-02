@@ -391,14 +391,18 @@ theorem runB_sound (hwf : A.WF) (h256 : A.alphabetSize = 256) (hsink : ∀ a, A.
     have hv : bitsVal w bs < A.alphabetSize := by simpa [h256, hbs] using bitsVal_lt w bs
     exact hrest _ (hwf.2 run hrun _ hv) (hstep run hrun hinv)
 
-theorem init_inv (w : Nat → Bool) : Inv (plan A sink) w A.init (initState A (plan A sink)) := by
+theorem init_inv_from (q0 : Nat) (w : Nat → Bool) :
+    Inv (plan A sink) w q0 (initStateFrom (plan A sink) q0) := by
   intro q
   rw [look_val]
-  simp only [initState, List.map_map, Function.comp_def, Lin.val_const]
+  simp only [initStateFrom, List.map_map, Function.comp_def, Lin.val_const]
   rw [lookB_map]
-  by_cases h : q = A.init
+  by_cases h : q = q0
   · subst h; simp [Bool.and_comm]
   · simp [h, Ne.symm h]
+
+theorem init_inv (w : Nat → Bool) : Inv (plan A sink) w A.init (initState A (plan A sink)) :=
+  init_inv_from A sink A.init w
 
 theorem accForm_val (pad : Nat) (w : Nat → Bool) (run : Nat) (st : List (Nat × Lin))
     (hinv : Inv (plan A sink) w run st) :
@@ -432,21 +436,59 @@ end run
 theorem byteForms_length (n : Nat) : ∀ bs ∈ byteForms n, bs.length = 8 := by
   simp [byteForms]
 
+theorem finDfaRunFrom_lt (A : FinDfa) (hwf : A.WF) :
+    ∀ (u : List Nat) (q : Nat), q < A.numStates → (∀ a ∈ u, a < A.alphabetSize) →
+      finDfaRunFrom A q u < A.numStates
+  | [], _, hq, _ => hq
+  | a :: u, q, hq, hu =>
+    finDfaRunFrom_lt A hwf u (A.step q a)
+      (hwf.2 q hq a (hu a List.mem_cons_self))
+      (fun b hb => hu b (List.mem_cons_of_mem _ hb))
+
+/-- **Soundness of the prefix-folded automaton circuit.** Starting from any valid state
+`q0 < A.numStates`, an assignment satisfying `dfaCircuitFrom A sink q0 n pad` whose output is `1`
+holds `n` suffix bytes that carry `A` from `q0` (followed by `pad` zeros) to an accepting state. -/
+theorem dfaCircuitFrom_sound (A : FinDfa) (sink q0 n pad : Nat) (hwf : A.WF) (h256 : A.alphabetSize = 256)
+    (hsink : ∀ a, A.step sink a = sink) (hq0 : q0 < A.numStates) (w : Nat → Bool)
+    (hsat : Sat (dfaCircuitFrom A sink q0 n pad) w)
+    (hout : ∀ o ∈ (dfaCircuitFrom A sink q0 n pad).outputs, o.val w = true) :
+    A.acc (finDfaRunFrom A q0 ((byteForms n).map (bitsVal w) ++ List.replicate pad 0)) = true := by
+  have hrun := Sound.circuit (runB_sound A sink hwf h256 hsink (byteForms n) (byteForms_length n)
+    (initStateFrom (plan A sink) q0)) (8 * n) (fun st => [accForm A (plan A sink) pad st]) w hsat
+  have hI := hrun q0 hq0 (init_inv_from A sink q0 w)
+  have ho := hout _ (List.mem_singleton_self _)
+  rw [accForm_val A sink pad w _ _ hI] at ho
+  rw [runFrom_append]
+  simp only [Bool.and_eq_true] at ho
+  exact ho.2
+
+/-- **Prefix-folded automaton soundness on `prefix ++ suffix`.** Folding any public byte prefix
+`pfx` into `q0 = finDfaRunFrom A A.init (pfx.map UInt8.toNat)` yields full acceptance of
+`pfx ++ suffix ++ pad zeros`. -/
+theorem dfaCircuitPrefixFolded_sound (A : FinDfa) (sink : Nat) (pfx : List UInt8) (n pad : Nat)
+    (hwf : A.WF) (h256 : A.alphabetSize = 256) (hsink : ∀ a, A.step sink a = sink)
+    (w : Nat → Bool)
+    (hsat : Sat (dfaCircuitFrom A sink (finDfaRunFrom A A.init (pfx.map UInt8.toNat)) n pad) w)
+    (hout : ∀ o ∈ (dfaCircuitFrom A sink (finDfaRunFrom A A.init (pfx.map UInt8.toNat)) n pad).outputs,
+      o.val w = true) :
+    finDfaAccepts A (pfx.map UInt8.toNat ++ (byteForms n).map (bitsVal w) ++ List.replicate pad 0) = true := by
+  have hpfx : ∀ a ∈ pfx.map UInt8.toNat, a < A.alphabetSize := by
+    intro a ha
+    obtain ⟨b, _, rfl⟩ := List.mem_map.mp ha
+    rw [h256]; exact UInt8.toNat_lt b
+  have hq0 := finDfaRunFrom_lt A hwf (pfx.map UInt8.toNat) A.init hwf.1 hpfx
+  have hacc := dfaCircuitFrom_sound A sink _ n pad hwf h256 hsink hq0 w hsat hout
+  unfold finDfaAccepts
+  rw [List.append_assoc, runFrom_append]
+  exact hacc
+
 /-- **Soundness of the automaton circuit.** An assignment that satisfies `dfaCircuit A sink n pad`
 and makes its output `1` holds `n` bytes on its input wires that `A` accepts, followed by `pad`
 zeros. -/
 theorem dfaCircuit_sound (A : FinDfa) (sink n pad : Nat) (hwf : A.WF) (h256 : A.alphabetSize = 256)
     (hsink : ∀ a, A.step sink a = sink) (w : Nat → Bool) (hsat : Sat (dfaCircuit A sink n pad) w)
     (hout : ∀ o ∈ (dfaCircuit A sink n pad).outputs, o.val w = true) :
-    finDfaAccepts A ((byteForms n).map (bitsVal w) ++ List.replicate pad 0) = true := by
-  have hrun := Sound.circuit (runB_sound A sink hwf h256 hsink (byteForms n) (byteForms_length n)
-    (initState A (plan A sink))) (8 * n) (fun st => [accForm A (plan A sink) pad st]) w hsat
-  have hI := hrun A.init hwf.1 (init_inv A sink w)
-  have ho := hout _ (List.mem_singleton_self _)
-  rw [accForm_val A sink pad w _ _ hI] at ho
-  unfold finDfaAccepts
-  rw [runFrom_append]
-  simp only [Bool.and_eq_true] at ho
-  exact ho.2
+    finDfaAccepts A ((byteForms n).map (bitsVal w) ++ List.replicate pad 0) = true :=
+  dfaCircuitFrom_sound A sink A.init n pad hwf h256 hsink hwf.1 w hsat hout
 
 end PanZk.Passkey.DfaXorAnd

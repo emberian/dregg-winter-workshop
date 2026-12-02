@@ -82,3 +82,46 @@ fn the_commitment_the_other_proof_absorbs_is_the_proofs_own() {
     assert_eq!(linked_commitment(&inst, &p, &two_step).unwrap(), digest);
     assert_eq!(verify_linked(&inst, &p, &two_step, &ext, &late2), Ok(()));
 }
+
+#[test]
+fn linked_commitment_rejects_malformed_proof_shapes_and_weak_params() {
+    let c = Circuit::parse(TEXT).unwrap();
+    let inst = Instance { circuit: &c, fixed: vec![(3, true)], claims: vec![] };
+    let w = c.eval(&[false, true, true, true]);
+    let p = Params::faest_128f();
+    let late = |ch: &panzk_voleith::ro::Digest| -> Vec<(Lin, bool)> {
+        forms(&ch[..]).into_iter().map(|l| (l.clone(), l.eval(&w))).collect()
+    };
+    let (proof, _) = prove_linked(inst.clone(), &p, w.clone(), [9; 32], b"ext", late).unwrap();
+
+    // Truncated or extra corrections must be rejected before hashing into chall1.
+    let mut bad_corr = proof.clone();
+    bad_corr.msg1.corrections.pop();
+    assert_eq!(linked_commitment(&inst, &p, &bad_corr), Err(panzk_voleith::VoleError::Shape("corrections")));
+    assert_eq!(link_challenge(&inst, &p, &bad_corr, b"ext"), Err(panzk_voleith::VoleError::Shape("corrections")));
+
+    // Wrong-length d or u_hash must be rejected before hashing into commitment_digest.
+    let mut bad_d = proof.clone();
+    bad_d.msg2.d.push(0);
+    assert_eq!(linked_commitment(&inst, &p, &bad_d), Err(panzk_voleith::VoleError::Shape("d or u_hash")));
+
+    let mut bad_u = proof.clone();
+    bad_u.msg2.u_hash.pop();
+    assert_eq!(linked_commitment(&inst, &p, &bad_u), Err(panzk_voleith::VoleError::Shape("d or u_hash")));
+
+    // Non-canonical tail padding bits in `msg2.d` (`ell` is not a multiple of 64) must be rejected.
+    let mut bad_pad = proof.clone();
+    *bad_pad.msg2.d.last_mut().unwrap() |= 1u64 << 63;
+    assert_eq!(linked_commitment(&inst, &p, &bad_pad), Err(panzk_voleith::VoleError::Shape("d or u_hash")));
+
+    // Truncated openings must be rejected early.
+    let mut bad_open = proof.clone();
+    bad_open.openings.pop();
+    assert_eq!(linked_commitment(&inst, &p, &bad_open), Err(panzk_voleith::VoleError::Shape("openings")));
+
+    // Weak QROM parameters must be rejected by linked_commitment and check_linked.
+    let mut weak_qrom = Params::qrom_s();
+    weak_qrom.w_grind = 15;
+    assert_eq!(linked_commitment(&inst, &weak_qrom, &proof), Err(panzk_voleith::VoleError::Params));
+    assert_eq!(weak_qrom.check_linked(384), Err(panzk_voleith::VoleError::Params));
+}

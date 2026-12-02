@@ -2208,6 +2208,10 @@ private theorem panPort_semTyList_ne : (ts : List HolType) →
       · exact panPort_semTyList_ne ts A h
 end
 
+private theorem holPanSemEvaluateName_not_base : holPanSemEvaluateName ∉ baseNames := by
+  simp [holPanSemEvaluateName, baseNames, tName, fName, notName, andName, orName, impName,
+    allName, exName, selName]
+
 private noncomputable def panPortModel : Model where
   var := panPortV
   op := panPortOp
@@ -2215,13 +2219,39 @@ private noncomputable def panPortModel : Model where
     if h : name = holPanSemEvaluateName ∧ prov = .undef ∧ ty = panEvalConstTy then
       cast (by rw [h.2.2]; rfl) panEvalTotal
     else
-      match eqAt? panPortV panPortOp name prov ty with
-      | some v => v
-      | none => Classical.choice (panPort_semTy_ne ty)
+      match prov with
+      | .undef =>
+        match holAt? panPortV panPortOp panPort_semTy_ne name ty with
+        | some v => v
+        | none =>
+          match eqAt? panPortV panPortOp name .undef ty with
+          | some v => v
+          | none => Classical.choice (panPort_semTy_ne ty)
+      | _ => Classical.choice (panPort_semTy_ne ty)
   fvar := fun _ ty => Classical.choice (panPort_semTy_ne ty)
   eqStd := fun α iArr iArrB iBool => by
     have hne : eqName ≠ holPanSemEvaluateName := by decide
-    simp only [hne, false_and, ↓reduceDIte, eqAt?_std]; rfl
+    simp only [hne, false_and, ↓reduceDIte, holAt?_other _ _ _ eqName_not_base, eqAt?_std]; rfl
+
+private theorem panPortModel_stdBase : StdBase panPortModel := by
+  have val : ∀ {n : OTName} {T : HolType} {v : semTy panPortV panPortOp T},
+      n ≠ holPanSemEvaluateName →
+      holAt? panPortV panPortOp panPort_semTy_ne n T = some v →
+      HEq (panPortModel.const n .undef T) v := fun {n T v} hn hh => by
+    have hc : panPortModel.const n .undef T = v := by
+      show (if h : n = holPanSemEvaluateName ∧ CProv.undef = .undef ∧ T = panEvalConstTy then _ else _) = v
+      simp only [hn, false_and, ↓reduceDIte, hh]
+    exact heq_of_eq hc
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, fun α => ?_, fun α => ?_, fun α => ?_⟩
+  · exact val (by decide) (by rw [holAt?_T]; exact c0At?_std _ _ _ 0)
+  · exact val (by decide) (by rw [holAt?_F]; exact c0At?_std _ _ _ 0)
+  · exact val (by decide) (by rw [holAt?_not]; exact c1At?_std _ _ _ 0 0 0)
+  · exact val (by decide) (by rw [holAt?_and]; exact c2At?_std _ _ _ 0 0 0 0 0)
+  · exact val (by decide) (by rw [holAt?_or]; exact c2At?_std _ _ _ 0 0 0 0 0)
+  · exact val (by decide) (by rw [holAt?_imp]; exact c2At?_std _ _ _ 0 0 0 0 0)
+  · exact val (by decide) (by rw [holAt?_all]; exact cqAt?_std _ _ (fun A P => ∀ x : A, P x) _ 0 0 0 0)
+  · exact val (by decide) (by rw [holAt?_ex]; exact cqAt?_std _ _ (fun A P => ∃ x : A, P x) _ 0 0 0 0)
+  · exact ⟨panPort_semTy_ne α, val (by decide) (by rw [holAt?_sel]; exact selAt?_std _ _ _ _ 0 0 0)⟩
 
 private noncomputable def panPortRep : PanSemRep panPortModel where
   tyProg := ppTy "prog"
@@ -2313,16 +2343,18 @@ private noncomputable def panPortRep : PanSemRep panPortModel where
   writeBytes_ok := fun _ _ _ => rfl
   deterministicFfi_ok := fun _ _ _ _ => rfl
 
-/-- Non-vacuity witness: there exists a concrete standard HOL `Model` and faithful
-`PanSemRep` whose `holEvaluate` satisfies all 18 `PanEvaluateEquations` AND injectivity,
-so `pan_evaluate_port` is strictly non-vacuous. -/
+/-- Non-vacuity witness: there exists a concrete standard HOL `Model` (`StdBase M`, hence
+satisfying `SELECT_AX` and all 13 `BoolDefs.axioms`) and faithful `PanSemRep` whose `holEvaluate`
+satisfies all 18 `PanEvaluateEquations` AND injectivity, so `pan_evaluate_port` is strictly
+non-vacuous. -/
 theorem pan_evaluate_port_nonvacuous :
     ∃ (M : Model) (R : PanSemRep M),
+      StdBase M ∧
       PanEvaluateEquations M R ∧
       (∀ r1 s1 r2 s2,
         R.pair (R.encOptRes r1) (R.encState s1) = R.pair (R.encOptRes r2) (R.encState s2) →
         r1 = r2 ∧ s1 = s2) := by
-  refine ⟨panPortModel, panPortRep, ?_, fun r1 s1 r2 s2 h => ?_⟩
+  refine ⟨panPortModel, panPortRep, panPortModel_stdBase, ?_, fun r1 s1 r2 s2 h => ?_⟩
   · -- Prove all 18 equations hold for `panEvalTotal` with zero sorrys!
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro s; change panEvalTotalGo .Skip s = _; unfold panEvalTotalGo; rfl
