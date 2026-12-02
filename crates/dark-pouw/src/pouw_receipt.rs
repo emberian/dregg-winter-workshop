@@ -368,7 +368,7 @@ pub fn encode_bc_row_i40(row: &[i64]) -> Option<Vec<u8>> {
 }
 
 #[inline(always)]
-fn decode_signed_i40(b: &[u8]) -> i64 {
+pub(crate) fn decode_signed_i40(b: &[u8]) -> i64 {
     (b[0] as i64)
         | ((b[1] as i64) << 8)
         | ((b[2] as i64) << 16)
