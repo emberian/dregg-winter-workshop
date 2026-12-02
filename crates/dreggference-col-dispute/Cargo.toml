@@ -1,0 +1,24 @@
+[package]
+name = "dreggference-col-dispute"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.89"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false }
+solana-sha256-hasher = { version = "3.1", features = ["sha2"] }
+sha3 = { version = "0.10.9", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+overflow-checks = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
