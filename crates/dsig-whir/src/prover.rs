@@ -314,6 +314,8 @@ pub(crate) struct Round0 {
     /// The `k0` sumcheck challenges and, with zero knowledge, the mask-line challenge.
     pub r: Vec<Ext5>,
     pub beta: Option<Ext5>,
+    /// The Round-0 weight terms (`claims` then `ood`, weighted by powers of `gamma`).
+    pub terms: Vec<crate::sumcheck::Term>,
 }
 
 pub(crate) fn round0(params: &WhirParams, state: &mut ProverState, claims: &[(Vec<Ext5>, Ext5)], t: &mut Transcript) -> Round0 {
@@ -400,7 +402,12 @@ pub(crate) fn round0_with_coeffs(
         beta_used = Some(beta);
     }
     let hyp = padded_zeta(&coef, rem0);
-    Round0 { ood, first, coef, hyp, w, sigma, r: r_round, beta: beta_used }
+    let terms = points
+        .into_iter()
+        .zip(coefs)
+        .map(|(point, coef)| crate::sumcheck::Term { coef, offset: 0, point })
+        .collect();
+    Round0 { ood, first, coef, hyp, w, sigma, r: r_round, beta: beta_used, terms }
 }
 
 /// Prove `f(point_i) = value_i` for every claim on the committed polynomial. Consumes `state`

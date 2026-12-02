@@ -96,7 +96,7 @@ fn piop_prefix(p: &ZkPiopProof) -> Vec<u8> {
     let (a, b) = p.whir_bytes();
     let whir = match &p.whir {
         WhirOpenings::Separate { psi, .. } => 1 + 4 + a + 1 + if psi.is_some() { 4 + b } else { 0 },
-        WhirOpenings::Pair(_) => 1 + 4 + a,
+        WhirOpenings::Pair(_) | WhirOpenings::Ring71Tail(_) => 1 + 4 + a,
     };
     let tail = 1 + if p.anchor_eval.is_some() { 40 } else { 0 } + whir;
     let prefix = full[..full.len() - tail].to_vec();

@@ -68,7 +68,9 @@ use crate::oracle::KeccakObligation;
 use crate::protocol::{self, Schedule};
 use crate::witness::{Phase2Public, PublicInputs, Witness, WitnessError};
 
+mod ring71_tail;
 mod unified;
+pub use ring71_tail::Ring71TailProof;
 pub(crate) use unified::LINKED_PSI_GROUP;
 pub use unified::{
     EcCollapseProof, FkCollapseProof, InnerProdProof, ProdCollapseProof, UnifiedLinkedProof,
@@ -336,17 +338,19 @@ pub enum WhirOpenings {
     Separate { batch: WhirProof, psi: Option<WhirProof> },
     /// Both opened by one shared-rounds proof ([`dsig_whir::pair`]).
     Pair(PairProof),
+    /// Three hiding WHIR Round-0 openings closed by one `Ring71` + Outer-Committed `LaBRADOR` tail.
+    Ring71Tail(Ring71TailProof),
 }
 
 /// How a descriptor's commitments are made and opened: a single staggered-folding WHIR tree
 /// ([`WhirPlan::Pair`]) whenever `psi` exists (equal or unequal sizes, plus optional split-batch
-/// remainder), and a single shipped schedule ([`WhirPlan::Separate`]) when there are no buses.
-/// In the linked P-256 layout the third commitment holds the second-phase columns. Every
-/// claim on those columns is authenticated at the same position in the joint opening.
+/// remainder), a hybrid Round-0 WHIR + `Ring71` tail ([`WhirPlan::Ring71Tail`]) on unified linked
+/// two-phase circuits, and a single shipped schedule ([`WhirPlan::Separate`]) when there are no buses.
 /// Prover and verifier both derive the schedule from the descriptor.
 enum WhirPlan {
     Separate { batch: WhirParams, psi: Option<WhirParams> },
     Pair { params: PairParams, swapped: bool },
+    Ring71Tail(&'static ring71_tail::Ring71TailPlan),
 }
 
 fn whir_plan(batch_hi_vars: usize, batch_rem_vars: Option<usize>, psi_vars: Option<usize>) -> Result<WhirPlan, usize> {
@@ -385,12 +389,14 @@ impl WhirPlan {
             WhirPlan::Separate { batch, .. } => batch.clone(),
             WhirPlan::Pair { params, swapped: false } => params.single(),
             WhirPlan::Pair { params, swapped: true } => params.b_single(),
+            WhirPlan::Ring71Tail(plan) => plan.whir[0].clone(),
         }
     }
     fn third(&self) -> Option<WhirParams> {
         match self {
             WhirPlan::Separate { .. } => None,
             WhirPlan::Pair { params, .. } => params.rem_single(),
+            WhirPlan::Ring71Tail(plan) => Some(plan.whir[2].clone()),
         }
     }
     fn psi(&self) -> Option<WhirParams> {
@@ -398,6 +404,7 @@ impl WhirPlan {
             WhirPlan::Separate { psi, .. } => psi.clone(),
             WhirPlan::Pair { params, swapped: false } => Some(params.b_single()),
             WhirPlan::Pair { params, swapped: true } => Some(params.single()),
+            WhirPlan::Ring71Tail(plan) => Some(plan.whir[1].clone()),
         }
     }
 }
@@ -410,6 +417,7 @@ impl ZkPiopProof {
             WhirOpenings::Separate { batch, psi } => (batch.to_bytes().len(), psi.as_ref().map_or(0, |w| w.to_bytes().len())),
             WhirOpenings::Pair(pp) if self.unified.is_some() => (pp.to_packed_bytes().len(), 0),
             WhirOpenings::Pair(pp) => (pp.to_bytes().len(), 0),
+            WhirOpenings::Ring71Tail(tp) => (tp.to_packed_bytes().len(), 0),
         }
     }
 
@@ -514,6 +522,7 @@ impl ZkPiopProof {
                 put_u32(&mut out, b.len());
                 out.extend_from_slice(&b);
             }
+            WhirOpenings::Ring71Tail(_) => unreachable!("Ring71Tail serializes via unified format"),
         }
         if let Some(rc) = &self.batch_rem_commit {
             // Sentinel `u32::MAX` distinguishes a split-batch trailer from a plain `phase2` blob
@@ -2383,6 +2392,7 @@ fn zk_finish(
             (Some(comm), WhirOpenings::Pair(proof))
         }
         (WhirPlan::Pair { .. }, None) => unreachable!("a pair plan has a psi layout"),
+        (WhirPlan::Ring71Tail(_), _) => unreachable!("Ring71Tail opens via zk_finish_linked"),
         (WhirPlan::Separate { .. }, psi_bundle) => {
             let mut jobs = vec![(batch_params, Some(batch_state), batch_claims, None)];
             let psi_commit = match psi_bundle {
@@ -2590,6 +2600,21 @@ fn verify_zk<'d>(
             } else {
                 dsig_whir::pair::verify_pair_with_rem(pp, [comm, &proof.batch_commit], [&pclaims, &batch_claims], rem_ver, wp, &mut branch)
             }
+            .map_err(ZkVerifyError::Whir)?;
+        }
+        (WhirPlan::Ring71Tail(plan), WhirOpenings::Ring71Tail(tp)) => {
+            let comm = proof.psi_commit.as_ref().ok_or(ZkVerifyError::Shape)?;
+            let (_, p2, lclaims) = late.as_ref().ok_or(ZkVerifyError::Shape)?;
+            let pclaims = psi_claims(psi_whir_claims);
+            let mut branch = t.clone();
+            branch.absorb(LABEL_OPEN_PAIR_PHASE2, &[]);
+            ring71_tail::verify_ring71_tail(
+                plan,
+                [&proof.batch_commit, comm, &p2.commit],
+                [&batch_claims, &pclaims, lclaims.as_slice()],
+                tp,
+                &mut branch,
+            )
             .map_err(ZkVerifyError::Whir)?;
         }
         (WhirPlan::Separate { .. }, WhirOpenings::Separate { batch, psi }) => {
