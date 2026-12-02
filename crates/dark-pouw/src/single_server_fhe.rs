@@ -483,6 +483,34 @@ impl<'r> EphemeralSessionClient<'r> {
         self.eng.encrypt_channels(&self.sk, x_slots, d_model, seq_len, scale0, self.eng.ring.l, seeds)
     }
 
+    /// [`Self::encrypt_input`] returning the sample-cap refusal instead of panicking.
+    pub fn try_encrypt_input(
+        &self,
+        x_slots: &[f64],
+        d_model: usize,
+        seq_len: usize,
+        seeds: &SeedSource,
+    ) -> Result<CkksChannelCt, crate::compact_mlwe::SampleCapExceeded> {
+        self.inputs_encrypted.set(self.inputs_encrypted.get() + 1);
+        let scale0 = self.initial_scale();
+        self.eng.try_encrypt_channels(&self.sk, x_slots, d_model, seq_len, scale0, self.eng.ring.l, seeds)
+    }
+
+    /// Decryption onto the grid `step * Z` under the session key, which stays alive. The call is refused unless the
+    /// client-computed worst-case slot error is below `step / 4`; when the exact result of the budgeted circuit
+    /// lies on that grid, the value returned is therefore that exact result, a function of the plaintext alone,
+    /// so repeated queries give an `IND-CPA^D` adversary nothing it cannot compute from the inputs (for
+    /// ciphertexts evaluated as budgeted; a server that deviates is outside that model).
+    pub fn decrypt_quantized_grid(
+        &self,
+        ct: &CkksChannelCt,
+        client_budget: &ClientChannelBudget,
+        step: f64,
+        seeds: &SeedSource,
+    ) -> Result<Vec<f64>, String> {
+        self.eng.decrypt_channels_indcpad(&self.sk, ct, client_budget, IndCpaDBoundary::QuantizedGrid { step }, seeds)
+    }
+
     /// Computes the output budget from the public ring profile, evaluation keys,
     /// initial scale, input bound and circuit before inspecting the returned ciphertext.
     pub fn compute_circuit_budget(
