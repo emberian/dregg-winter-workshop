@@ -156,10 +156,49 @@ impl Pinned {
 
     pub fn load(self) -> PiopDescriptor {
         let (bytes, pin_hex) = self.artifact();
-        PiopDescriptor::from_canonical_dcbor(bytes, &pin(pin_hex)).expect("pinned descriptor")
+        let pin = pin(pin_hex);
+        let image: &[u8] = match self {
+            Pinned::P256EcdsaALinked => include_bytes!("../descriptors/p256_ecdsa_a_linked.ir"),
+            Pinned::P256EcdsaAShared => include_bytes!("../descriptors/p256_ecdsa_a_shared.ir"),
+            _ => return PiopDescriptor::from_canonical_dcbor(bytes, &pin).expect("pinned descriptor"),
+        };
+        PiopDescriptor::from_pinned_cache(image, &pin).expect("pinned compiled descriptor")
     }
 }
 
 fn pin(hex: &str) -> [u8; 32] {
     core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex pin"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_circuit_caches_match_validated_descriptors() {
+        for id in [Pinned::P256EcdsaALinked, Pinned::P256EcdsaAShared] {
+            let (bytes, hash) = id.artifact();
+            let canonical = PiopDescriptor::from_canonical_dcbor(bytes, &pin(hash)).unwrap();
+            assert_eq!(canonical.cache_bytes(), id.load().cache_bytes());
+        }
+    }
+
+    #[test]
+    fn rejects_corrupted_circuit_cache_file() {
+        use dsig_piop::DescriptorError;
+        let id = Pinned::P256EcdsaALinked;
+        let mut image = id.load().cache_bytes();
+        let expected = pin(id.artifact().1);
+        assert_eq!(PiopDescriptor::from_pinned_cache(&image, &pin(Pinned::P256EcdsaAShared.artifact().1)).unwrap_err(), DescriptorError::PinMismatch);
+        let midpoint = image.len() / 2;
+        image[midpoint] ^= 1;
+        let path = std::env::temp_dir().join(format!("p256-cache-{}.ir", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut file, &image).unwrap();
+        drop(file);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(PiopDescriptor::from_pinned_cache(&bytes, &expected).unwrap_err(), DescriptorError::PinMismatch);
+        assert_eq!(PiopDescriptor::from_pinned_cache(&bytes[..midpoint], &expected).unwrap_err(), DescriptorError::PinMismatch);
+    }
 }

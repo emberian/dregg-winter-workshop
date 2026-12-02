@@ -1416,6 +1416,16 @@ impl PairSchedule {
     /// (`n_a >= n_b`, zero-knowledge mode) with optional split-batch remainder `n_rem` and `grind`
     /// bits of proof of work.
     pub fn staggered_auto(n_a: usize, n_b: usize, n_rem: Option<usize>, grind: usize) -> Result<Self, ScheduleError> {
+        // Rebuild these measured geometries through the usual soundness and hiding checks.
+        let linked_cfg = Config { num_vars: n_a, fold: DEFAULT_FOLD, regime: Regime::JohnsonLinear,
+            target_bits: DEFAULT_TARGET_BITS, zk: true };
+        match (n_a, n_b, n_rem, grind) {
+            (21, 19, Some(14), 16) => return Self::staggered(linked_cfg, vec![25], vec![5], n_b, 25, 3,
+                Some((14, 21, 3, 2)), vec![24, 23, 22, 19], vec![3, 3, 3, 2], grind),
+            (20, 20, Some(18), 16) => return Self::staggered(linked_cfg, vec![24], vec![4], n_b, 24, 4,
+                Some((18, 21, 4, 1)), vec![23, 22, 21, 20], vec![3, 3, 3, 2], grind),
+            _ => {}
+        }
         if n_b > n_a {
             return Err(ScheduleError::Size);
         }

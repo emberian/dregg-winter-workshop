@@ -1,8 +1,7 @@
-//! The constraint IR. Every type here has private fields and no public constructor: the only
-//! way to obtain one is [`PiopDescriptor::from_canonical_dcbor`], which checks the pinned digest
-//! before it reads a single byte of the descriptor's semantics. Rust code can inspect and
-//! evaluate the IR; it cannot author it.
+//! Private constraint IR loaded from canonical, pin-verified dCBOR or an authenticated
+//! compiled image of the same descriptor.
 
+mod cache;
 mod loader;
 
 use core::ops::{Add, Mul, Neg, Sub};
