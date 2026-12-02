@@ -217,6 +217,12 @@ fn zk_passkey_hides_whether_s_is_high_and_supports_arbitrary_origins() {
         let verify_ms = t1.elapsed().as_secs_f64() * 1e3;
 
         let sz = proof.size_breakdown(&sys, &stmt, &params).expect("size");
+        assert!(
+            sz.total_bytes < 500_000,
+            "ZK passkey proof on {} must be strictly below 500,000 B, got {} B",
+            params.name,
+            sz.total_bytes
+        );
         eprintln!(
             "[zk-passkey twin={b} high_s={}] prove={prove_s:.2}s verify={verify_ms:.1}ms vole={}B p256={}B mac={}B total={}B ({:.1} KiB)",
             high(&a.sig_s),
@@ -250,6 +256,17 @@ fn zk_passkey_hides_whether_s_is_high_and_supports_arbitrary_origins() {
     assert_ne!(proofs[0].p256.batch_commit, proofs[1].p256.batch_commit);
     assert_ne!(proofs[0].macs, proofs[1].macs);
 
+    // 0. Canonical full ZkPasskeyProof wire roundtrip and truncation / trailing-byte rejection.
+    let full_bytes = proofs[0].to_bytes(&sys, &stmt, &params).expect("encode full ZkPasskeyProof");
+    assert_eq!(full_bytes.len(), proofs[0].size_breakdown(&sys, &stmt, &params).unwrap().total_bytes);
+    let roundtripped = ZkPasskeyProof::from_bytes(&full_bytes, &sys, &stmt, &params).expect("decode full ZkPasskeyProof");
+    sys.verify(&stmt, &params, &roundtripped).expect("verify roundtripped ZkPasskeyProof");
+    assert!(ZkPasskeyProof::from_bytes(&full_bytes[..full_bytes.len() - 1], &sys, &stmt, &params).is_err());
+    assert!(ZkPasskeyProof::from_bytes(&full_bytes[..64], &sys, &stmt, &params).is_err());
+    let mut trailing = full_bytes;
+    trailing.push(0);
+    assert!(ZkPasskeyProof::from_bytes(&trailing, &sys, &stmt, &params).is_err());
+
     // 1. Tampering with any revealed MAC bit fails.
     let mut bad_mac = proofs[0].clone();
     bad_mac.macs[0] ^= 1;
@@ -259,12 +276,45 @@ fn zk_passkey_hides_whether_s_is_high_and_supports_arbitrary_origins() {
     let mut decoded = proofs[0].clone();
     decoded.p256 = dsig_piop::ZkPiopProof::from_bytes(&encoded).expect("decode joint opening");
     sys.verify(&stmt, &params, &decoded).expect("verify decoded proof");
-    let dsig_piop::zk::WhirOpenings::Pair(whir) = &mut decoded.p256.whir else { panic!("expected joint opening") };
-    whir.rem_opening.take().expect("authenticated phase-two queries");
+    let dsig_piop::zk::WhirOpenings::Ring71Tail(whir) = &mut decoded.p256.whir else {
+        panic!("expected WHIR-R0 + Ring71 tail opening")
+    };
+    assert!(!whir.opening0[2].base.is_empty(), "authenticated phase-two queries");
+    whir.opening0[2].base.clear();
     assert!(sys.verify(&stmt, &params, &decoded).is_err(), "missing phase-two opening");
+    let mut bad_pow = proofs[0].clone();
+    let dsig_piop::zk::WhirOpenings::Ring71Tail(w_pow) = &mut bad_pow.p256.whir else { unreachable!() };
+    w_pow.pow_nonce ^= 1;
+    assert!(sys.verify(&stmt, &params, &bad_pow).is_err(), "tampered PoW nonce must be rejected");
+    let mut bad_tail = proofs[0].clone();
+    let dsig_piop::zk::WhirOpenings::Ring71Tail(w_tail) = &mut bad_tail.p256.whir else { unreachable!() };
+    w_tail.akita_proof.sumcheck_final += dsig_field::Ext5::ONE;
+    assert!(sys.verify(&stmt, &params, &bad_tail).is_err(), "tampered Ring71 tail claim must be rejected");
     let mut substituted = proofs[0].clone();
     substituted.p256.phase2 = proofs[1].p256.phase2.clone();
     assert!(sys.verify(&stmt, &params, &substituted).is_err(), "substituted phase-two commitment");
+
+    // 1b. Legacy split-batch `batch_rem_commit` dual-encoding malleability is rejected on linked P-256.
+    let mut legacy_rem = proofs[0].clone();
+    legacy_rem.p256.batch_rem_commit = Some(proofs[0].p256.batch_commit);
+    assert!(
+        matches!(
+            sys.verify(&stmt, &params, &legacy_rem),
+            Err(panzk_passkey::PasskeyError::Rejected { ref reason, .. }) if reason.contains("Shape")
+        ),
+        "split-batch remainder commitment must be rejected on linked P-256"
+    );
+
+    // 1c. Tampered evaluation-collapse claims on `ec` or `fin+key` are rejected.
+    let mut bad_ec = proofs[0].clone();
+    bad_ec.p256.unified.as_mut().expect("unified").ec_collapse.outer_main.factor_evals[0] += dsig_field::Ext5::ONE;
+    assert!(sys.verify(&stmt, &params, &bad_ec).is_err(), "tampered ec outer collapse must be rejected");
+    let mut bad_ec_inner = proofs[0].clone();
+    bad_ec_inner.p256.unified.as_mut().expect("unified").ec_collapse.inner_lo.final_val += dsig_field::Ext5::ONE;
+    assert!(sys.verify(&stmt, &params, &bad_ec_inner).is_err(), "tampered ec inner collapse must be rejected");
+    let mut bad_fk = proofs[0].clone();
+    bad_fk.p256.unified.as_mut().expect("unified").fk_collapse.total_sum += dsig_field::Ext5::ONE;
+    assert!(sys.verify(&stmt, &params, &bad_fk).is_err(), "tampered fk collapse must be rejected");
 
     // 2. Splicing VOLE half of proof 0 with P-256 half of proof 1 fails.
     let spliced = ZkPasskeyProof {

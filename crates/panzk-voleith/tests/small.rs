@@ -247,7 +247,7 @@ fn malformed_instances_are_refused() {
     assert_eq!(panzk_voleith::Shape::new(&empty, &weak).err(), Some(VoleError::Params));
     let short = Params { name: "short", k: vec![8; 15], w_grind: 7, ..Params::faest_128s() };
     assert_eq!(panzk_voleith::Shape::new(&empty, &short).err(), Some(VoleError::Params));
-    let deep = Params { name: "deep", k: vec![17; 8], ..Params::faest_128s() };
+    let deep = Params { name: "deep", k: vec![19; 7], ..Params::faest_128s() };
     assert_eq!(panzk_voleith::Shape::new(&empty, &deep).err(), Some(VoleError::Params));
 }
 

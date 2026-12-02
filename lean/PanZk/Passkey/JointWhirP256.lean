@@ -857,6 +857,127 @@ theorem staggeredTriple_qrom_le_128 (U : Unmodelled)
   exact ⟨Frac.le_trans hrbr hb264,
          Frac.le_trans (hQ p _ logQueryBudget (by decide) hrbr hside) hqrom⟩
 
+/-! ### 3b. Deployed Hybrid WHIR Round-0 (400-bit Merkle) + `Ring71`/OuterLab Tail Schedule -/
+
+/-- Hybrid 3-commitment hiding WHIR Round-0 + `Ring71` tail schedule (`dsig-piop/src/zk/ring71_tail.rs`):
+three 400-bit-Merkle hiding Round-0 WHIR commitments (`A = batch`, `B = psi`, `Rem = late`)
+sharing one PoW-ground shift query round, whose `5 * (D_A + D_B + D_R)` folded `Fp61` limbs pack
+into one `2^tailVars` `Ring71` + Outer-Committed `LaBRADOR` tail (`delta_0 <= 1.0045`). -/
+structure WhirR0Ring71TailSchedule where
+  regime : Regime
+  na : Nat
+  nb : Nat
+  nrem : Nat
+  oodA : Nat
+  oodB : Nat
+  oodRem : Nat
+  r0A : Round
+  r0B : Round
+  r0Rem : Round
+  grind : Nat
+  tailVars : Nat
+  challengeRounds : Nat
+  deriving DecidableEq, Repr
+
+/-- Exact `Fp61` limb capacity consumed by `(g_A, g_B, g_R)` in the `Ring71` tail. -/
+def WhirR0Ring71TailSchedule.tailFpCells (p : WhirR0Ring71TailSchedule) : Nat :=
+  5 * (ceilDivPow2 p.r0A.dim p.r0A.fold + ceilDivPow2 p.r0B.dim p.r0B.fold +
+       ceilDivPow2 p.r0Rem.dim p.r0Rem.fold)
+
+/-- Exact RBR error fractions of the 3 hiding Round-0 commitments plus their 3-way union-bounded
+shift query round (list size 1 for the extracted `Ring71` tail polynomials). -/
+def whirR0Ring71TailTerms (p : WhirR0Ring71TailSchedule) : List Frac :=
+  let xA := radOf p.regime p.r0A
+  let xB := radOf p.regime p.r0B
+  let xR := radOf p.regime p.r0Rem
+  let shift3 :=
+    (xA.theta ^ p.r0A.queries + xB.theta ^ p.r0B.queries + xR.theta ^ p.r0Rem.queries) *
+      Frac.twoNeg p.grind +
+      overE (3 + p.r0A.queries + p.r0B.queries + p.r0Rem.queries)
+  tripleCommitRound0Terms true p.oodA p.r0A xA ++
+    tripleCommitRound0Terms true p.oodB p.r0B xB ++
+    tripleCommitRound0Terms true p.oodRem p.r0Rem xR ++
+    [shift3]
+
+/-- Alignment, ZK blinding dimension, `Ring71` tail capacity, and `[CDHZ25]` side-condition check. -/
+def whirR0Ring71TailSideOk (p : WhirR0Ring71TailSchedule) : Bool :=
+  let expDimA := 2 ^ p.na + blindCells true p.r0A.logDomain [(p.r0A.fold, p.r0A.queries, 0, p.r0A.eta)]
+  let expDimB := 2 ^ p.nb + blindCells true p.r0B.logDomain [(p.r0B.fold, p.r0B.queries, 0, p.r0B.eta)]
+  let expDimR := 2 ^ p.nrem + blindCells true p.r0Rem.logDomain [(p.r0Rem.fold, p.r0Rem.queries, 0, p.r0Rem.eta)]
+  let vq := p.r0A.queries + p.r0B.queries + p.r0Rem.queries
+  let md := Nat.max (p.r0A.logDomain - p.r0A.fold)
+    (Nat.max (p.r0B.logDomain - p.r0B.fold) (p.r0Rem.logDomain - p.r0Rem.fold))
+  decide (p.r0A.dim = expDimA) &&
+  decide (p.r0B.dim = expDimB) &&
+  decide (p.r0Rem.dim = expDimR) &&
+  decide (p.tailFpCells ≤ 2 ^ p.tailVars) &&
+  decide (p.r0A.fold < p.r0A.logDomain) &&
+  decide (p.r0B.fold < p.r0B.logDomain) &&
+  decide (p.r0Rem.fold < p.r0Rem.logDomain) &&
+  decide (p.challengeRounds < 2 ^ 9) &&
+  decide (vq + p.challengeRounds ≤ 2 ^ 15) &&
+  decide (md ≤ 28)
+
+/-- Executable kernel-decidable verifier for [`WhirR0Ring71TailSchedule`] against 400-bit Merkle
+`[CDHZ25]` QROM `≤ 2^-128` at `2^64` quantum queries. -/
+def whirR0Ring71TailCheck (p : WhirR0Ring71TailSchedule) : Bool :=
+  whirR0Ring71TailSideOk p &&
+  roundCert p.regime p.r0A &&
+  roundCert p.regime p.r0B &&
+  roundCert p.regime p.r0Rem &&
+  (whirR0Ring71TailTerms p).all (fun t => decide (t ≤ budget p.challengeRounds)) &&
+  decide (budget p.challengeRounds ≤ Frac.twoNeg 264) &&
+  decide (qromEnvelope logQueryBudget p.challengeRounds (budget p.challengeRounds) ≤ Frac.twoNeg targetBits)
+
+def buildWhirR0Ring71Tail (regime : Regime) (na nb nrem : Nat)
+    (aPlan bPlan remPlan : Nat × Nat × Nat × Nat) (grind tailVars challengeRounds : Nat) :
+    WhirR0Ring71TailSchedule :=
+  let (ka, da, ta, ja) := aPlan
+  let (kb, db, tb, jb) := bPlan
+  let (kr, dr, tr, jr) := remPlan
+  let dimA := 2 ^ na + blindCells true da [(ka, ta, 0, ja)]
+  let dimB := 2 ^ nb + blindCells true db [(kb, tb, 0, jb)]
+  let dimR := 2 ^ nrem + blindCells true dr [(kr, tr, 0, jr)]
+  { regime, na, nb, nrem, oodA := 2, oodB := 2, oodRem := 2
+    r0A := ⟨ka, da, dimA, ta, 0, ja⟩
+    r0B := ⟨kb, db, dimB, tb, 0, jb⟩
+    r0Rem := ⟨kr, dr, dimR, tr, 0, jr⟩
+    grind, tailVars, challengeRounds }
+
+/-- **Deployed sub-500 KB linked P-256 schedule (`dsig-piop/src/zk/ring71_tail.rs`):**
+`A: (20, d=26, k=5, q=85, eta=128)`, `B: (17, d=25, k=3, q=64, eta=181)`,
+`Rem: (13, d=23, k=3, q=51, eta=183)`, single `grind=26`, `Ring71` tail `2^18` (`252,030 ≤ 262,144`
+`Fp61` cells), 400-bit (`50 B`) Merkle digests, `[CDHZ25]` QROM `≥ 128` bits. -/
+def p256LinkedRing71TailSchedule : WhirR0Ring71TailSchedule :=
+  buildWhirR0Ring71Tail .johnsonLinear 20 17 13
+    (5, 26, 85, 128) (3, 25, 64, 181) (3, 23, 51, 183) 26 18 64
+
+/-- **Kernel-checked 400-bit Merkle QROM-128 certificate for `p256LinkedRing71TailSchedule`.** -/
+theorem p256LinkedRing71TailSchedule_ok :
+    whirR0Ring71TailCheck p256LinkedRing71TailSchedule = true := by decide +kernel
+
+/-- Negative tightness check: shrinking the `Ring71` tail capacity from `2^18` to `2^17` or
+dropping 2 queries from `A0` causes `whirR0Ring71TailCheck` to reject. -/
+theorem p256LinkedRing71Tail_tight_rejected :
+    whirR0Ring71TailCheck { p256LinkedRing71TailSchedule with tailVars := 17 } = false ∧
+    whirR0Ring71TailCheck { p256LinkedRing71TailSchedule with
+      r0A := { p256LinkedRing71TailSchedule.r0A with queries := 83 } } = false := by
+  decide +kernel
+
+/-- Soundness extraction from `whirR0Ring71TailCheck p = true`: `tailFpCells ≤ 2^tailVars`,
+every Round-0 and 3-way union-bounded Shift RBR term is `≤ budget p.challengeRounds ≤ 2^-264`,
+and the 400-bit-Merkle `[CDHZ25]` QROM envelope at `2^64` quantum queries is `≤ 2^-128`. -/
+theorem whirR0Ring71TailCheck_sound {p : WhirR0Ring71TailSchedule}
+    (h : whirR0Ring71TailCheck p = true) :
+    p.tailFpCells ≤ 2 ^ p.tailVars ∧
+    (∀ t ∈ whirR0Ring71TailTerms p, t ≤ budget p.challengeRounds) ∧
+    budget p.challengeRounds ≤ Frac.twoNeg 264 ∧
+    qromEnvelope logQueryBudget p.challengeRounds (budget p.challengeRounds) ≤ Frac.twoNeg targetBits := by
+  simp only [whirR0Ring71TailCheck, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨⟨hside, _⟩, _⟩, _⟩, hterms⟩, hb264⟩, hqrom⟩ := h
+  simp only [whirR0Ring71TailSideOk, Bool.and_eq_true, decide_eq_true_eq] at hside
+  exact ⟨hside.1.1.1.1.1.1.2, hterms, hb264, hqrom⟩
+
 end StaggeredSchedule
 
 /-! ## 4. `EvalCollapse` Sparse-Weight Subcube Soundness & 1-Bit Blinding HVZK -/
@@ -1100,6 +1221,12 @@ end EvalCollapseAndOneBitBlinding
 
 /-- info: 'PanZk.Passkey.JointWhirP256.p256LinkedCompressedSchedule_ok' depends on axioms: [propext] -/
 #guard_msgs in #print axioms p256LinkedCompressedSchedule_ok
+
+/-- info: 'PanZk.Passkey.JointWhirP256.p256LinkedRing71TailSchedule_ok' does not depend on any axioms -/
+#guard_msgs in #print axioms p256LinkedRing71TailSchedule_ok
+
+/-- info: 'PanZk.Passkey.JointWhirP256.p256LinkedRing71Tail_tight_rejected' does not depend on any axioms -/
+#guard_msgs in #print axioms p256LinkedRing71Tail_tight_rejected
 
 /-- info: 'PanZk.Passkey.JointWhirP256.dropped_query_schedule_rejected' depends on axioms: [propext] -/
 #guard_msgs in #print axioms dropped_query_schedule_rejected

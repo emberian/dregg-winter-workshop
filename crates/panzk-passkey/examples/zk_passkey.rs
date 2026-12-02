@@ -51,6 +51,58 @@ fn report_wire(proof: &dsig_piop::ZkPiopProof) {
     use dsig_piop::zk::WhirOpenings;
     use dsig_whir::{Opening, RoundProof};
 
+    if let Some(u) = &proof.unified {
+        let mut q_bits = 0usize;
+        let mut salts = 0usize;
+        let mut siblings = 0usize;
+        let mut sc_exts = 0usize;
+        let mut ring71_tail = 0usize;
+        let mut count = |o: &Opening| {
+            q_bits += 61 * o.base.len() + 305 * o.ext.len();
+            salts += o.salts.iter().map(|s| s.len()).sum::<usize>();
+            siblings += o.siblings.iter().map(|h| h.len()).sum::<usize>();
+        };
+        match &proof.whir {
+            WhirOpenings::Pair(pair) => {
+                for i in 0..2 {
+                    count(&pair.opening0[i]);
+                    sc_exts += 2 * pair.sumcheck0[i].len() + usize::from(pair.mask0[i].is_some());
+                }
+                if let Some(rem) = &pair.rem_opening {
+                    count(&rem.opening0);
+                    sc_exts += 2 * rem.sumcheck0.len() + usize::from(rem.mask0.is_some());
+                }
+                for round in pair.prefix_rounds.iter().chain(&pair.rounds) {
+                    count(&round.opening);
+                    sc_exts += 2 * round.sumcheck.len() + usize::from(round.mask_claim.is_some());
+                }
+            }
+            WhirOpenings::Ring71Tail(tail) => {
+                for i in 0..3 {
+                    count(&tail.opening0[i]);
+                    sc_exts += 2 * tail.sumcheck0[i].len() + 1;
+                }
+                ring71_tail = tail.root_g.to_wire_bytes().len() + tail.akita_proof.wire_bytes();
+            }
+            WhirOpenings::Separate { .. } => panic!("unified uses Pair or Ring71Tail"),
+        }
+        let queries = q_bits.div_ceil(8);
+        let whir_sc = (305 * sc_exts).div_ceil(8);
+        let piop_sc_exts = 1
+            + u.sumcheck.rounds.iter().map(Vec::len).sum::<usize>()
+            + u.sumcheck.mask_evals.len();
+        let piop_sc = (305 * piop_sc_exts).div_ceil(8);
+        let eval_exts = u.ext_count() - piop_sc_exts;
+        let evals = (305 * eval_exts).div_ceil(8);
+        let openings = proof.whir_bytes().0;
+        let total = proof.to_bytes().len();
+        let other = total.saturating_sub(queries + salts + siblings + whir_sc + ring71_tail + piop_sc + evals);
+        println!(
+            "p256_bytes openings={openings} query_values={queries} salts={salts} merkle_siblings={siblings} whir_sumcheck={whir_sc} ring71_tail={ring71_tail} piop_sumcheck={piop_sc} column_evaluations={evals} other={other}"
+        );
+        return;
+    }
+
     let mut queries = 0;
     let mut salts = 0;
     let mut siblings = 0;
@@ -78,6 +130,7 @@ fn report_wire(proof: &dsig_piop::ZkPiopProof) {
             rounds.extend(&pair.prefix_rounds);
             rounds.extend(&pair.rounds);
         }
+        WhirOpenings::Ring71Tail(_) => unreachable!("Ring71Tail is handled in the unified branch"),
     }
     let late = proof.phase2.as_ref().and_then(|p| p.proof.as_ref());
     rounds.extend(late.into_iter().flat_map(|w| &w.rounds));
@@ -135,6 +188,11 @@ fn main() {
 
         report_wire(&proof.p256);
         let sz = proof.size_breakdown(&sys, &stmt, &params).expect("size breakdown");
+        let wire = proof.to_bytes(&sys, &stmt, &params).expect("passkey wire encode");
+        assert_eq!(wire.len(), sz.total_bytes, "canonical wire matches size_breakdown");
+        let decoded = panzk_passkey::zk_passkey::ZkPasskeyProof::from_bytes(&wire, &sys, &stmt, &params)
+            .expect("passkey wire decode");
+        sys.verify(&stmt, &params, &decoded).expect("decoded passkey proof verifies");
         println!(
             "zk_passkey vector={name} params={} run={}/{runs} threads={} linked_load={linked_ms:.2}ms circuits_load={circuits_ms:.2}ms setup={setup_s:.2}s prove={prove_s:.2}s verify={verify_ms:.1}ms vole={}B p256={}B mac={}B total={}B ({:.1} KiB)",
             params.name,
