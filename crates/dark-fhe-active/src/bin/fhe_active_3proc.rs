@@ -248,19 +248,24 @@ fn custodian_main(me: usize, dir: &Path, a: &Args) {
     let dev = if me == DEVIANT { a.deviate.as_str() } else { "none" };
     let policy = policy_of(&a.weaken);
 
-    // Pair seeds: the lower id samples and sends (a key exchange on the pair's channel in a deployment).
     let mut seeds = [[0u8; 32]; 3];
-    for c in [nx, pv] {
-        if me < c {
-            seeds[c] = dark_pouw::xof::from_os_rng();
-            p.link(c).send(SEED, &seeds[c]);
-        }
-    }
-    for c in [nx, pv] {
-        if me > c {
-            let b = p.from_peer(c, SEED, "setup/pair-seed");
-            seeds[c] = p.parse("setup/pair-seed", b.try_into().ok());
-        }
+    for c in 0..3 {
+        if c == me { continue; }
+        let mine = dark_pouw::xof::from_os_rng();
+        let commit = |owner: usize, value: &[u8]| {
+            let mut t = Ts::new(ds::KEYGEN);
+            t.absorb(b"active/pair-seed-commit/v1").absorb(&[me.min(c) as u8, me.max(c) as u8, owner as u8]).absorb(value);
+            t.digest()
+        };
+        p.link(c).send(SEED, &commit(me, &mine));
+        let com = p.from_peer(c, SEED, "setup/pair-commit");
+        p.link(c).send(SEED, &mine);
+        let coin = p.from_peer(c, SEED, "setup/pair-opening");
+        let valid = coin.len() == 32 && com == commit(c, &coin);
+        p.check("setup/pair-opening", valid.then_some(()).ok_or(Reject::Shape));
+        let mut combined = mine;
+        for (x,y) in combined.iter_mut().zip(coin) { *x ^= y; }
+        seeds[c] = commit(3, &combined);
     }
     let (tag, kb) = p.from_hub("setup/key-id");
     let key_id: Digest = p.parse("setup/key-id", kb.try_into().ok().filter(|_| tag == KEYID));

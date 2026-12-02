@@ -621,7 +621,7 @@ impl Party {
         if self.fire("input_auth") {
             send[0] = fp61_add(send[0], TAMPER_DELTA);
         }
-        let u = dec_u64(&self.net.exchange(vec![(nx, enc_u64(&send))], &[pv], Traffic::Online).pop().unwrap());
+        let u = wire_value(dec_u64(&self.net.exchange(vec![(nx, enc_u64(&send))], &[pv], Traffic::Online).pop().unwrap()));
         let (kn, kp) = (self.dk[nx], self.dk[pv]);
         let kx = fp61_add(kn, kp);
         let m = (0..n).map(|i| fp61_add(fp61_add(fp61_mul(kx, x[i]), fp61_mul(kp, u[i])), fp61_mul(kn, rho_nx[i]))).collect();
@@ -687,7 +687,7 @@ impl Party {
         } else if me == a {
             let mut sd = self.ps(d, "unwrap/a", c);
             let r = self.net.exchange(Vec::new(), &[d, b], Traffic::Online);
-            let (rd, zb) = (dec_u64(&r[0]), dec_u64(&r[1]));
+            let (rd, zb) = (wire_value(dec_u64(&r[0])), wire_value(dec_u64(&r[1])));
             let mut kz = Vec::with_capacity(n);
             let mut out = Vec::with_capacity(n);
             let mut za = Vec::with_capacity(if mac { n } else { 0 });
@@ -730,7 +730,7 @@ impl Party {
             let mut pads = Vec::with_capacity(n);
             for i in 0..n {
                 let o = 40 * i;
-                let pad_b = u64::from_le_bytes(corr[o..o + 8].try_into().unwrap());
+                let pad_b = wire_value(dec_u64(&corr[o..o + 8]))[0];
                 rb.push(u128::from_le_bytes(corr[o + 8..o + 24].try_into().unwrap()));
                 bb.push(u128::from_le_bytes(corr[o + 24..o + 40].try_into().unwrap()));
                 zb.push(((x[i] as u128 + pad_b as u128) % q as u128) as u64);
@@ -741,8 +741,8 @@ impl Party {
             let nb = n.div_ceil(8);
             let kz = dec_bits(&msg[..nb], n);
             if mac {
-                let za = dec_u64(&msg[nb..]);
-                let cmu = dec_u64(&corr[40 * n..]);
+                let za = wire_value(dec_u64(&msg[nb..]));
+                let cmu = wire_value(dec_u64(&corr[40 * n..]));
                 let mux = self.mac_of(d, &cmu, &pads);
                 let mxv = mx.unwrap();
                 let zraw: Vec<u64> = (0..n).map(|i| fp61_add(za[i], zb[i])).collect();
@@ -901,7 +901,7 @@ impl Party {
                 let mut mu = self.ps(d, "mul/mac", c);
                 (ga, mu.fps(n), mu.fps(m), mu.fps(n), g2)
             } else {
-                let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+                let v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()));
                 assert_eq!(v.len(), 4 * n + m);
                 (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..2 * n + m].to_vec(), v[2 * n + m..3 * n + m].to_vec(), v[3 * n + m..].to_vec())
             };
@@ -913,7 +913,7 @@ impl Party {
             self.hand_recv_b(d, hc, &mut [&mut xv, &mut xm, &mut yv, &mut ym]);
         }
         if lead {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            let v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap()));
             for i in 0..n {
                 xv[i] = madd(xv[i], v[i]);
                 xm[i] = madd(xm[i], v[n + i]);
@@ -934,7 +934,7 @@ impl Party {
         if lead && self.fire("mul_open") {
             ef[0] = fp61_add(ef[0], TAMPER_DELTA);
         }
-        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&ef))], &[other], Traffic::Online).pop().unwrap());
+        let th = wire_value(dec_u64(&self.net.exchange(vec![(other, enc_u64(&ef))], &[other], Traffic::Online).pop().unwrap()));
         let e: Vec<u64> = (0..n).map(|i| fp61_add(ef[i], th[i])).collect();
         let f: Vec<u64> = (0..m).map(|j| fp61_add(ef[n + j], th[n + j])).collect();
         self.record(d, &e, &vsub(&xm, &mal));
@@ -1045,7 +1045,7 @@ impl Party {
                 let mut mu = self.ps(d, "sq/mac", c);
                 (q, mu.fps(n), mu.fps(n), w)
             } else {
-                let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+                let v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()));
                 assert_eq!(v.len(), 4 * n);
                 (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..3 * n].to_vec(), v[3 * n..].to_vec())
             };
@@ -1057,7 +1057,7 @@ impl Party {
             self.hand_recv_b(d, hc, &mut [&mut xs, &mut xm]);
         }
         if lead {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            let v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap()));
             for i in 0..n {
                 xs[i] = madd(xs[i], v[i]);
                 xm[i] = madd(xm[i], v[n + i]);
@@ -1070,7 +1070,7 @@ impl Party {
         if sac {
             em.extend((0..n).map(|i| fp61_sub(fp61_mul(tch, al[i]), a2[i])));
         }
-        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&em))], &[other], Traffic::Online).pop().unwrap());
+        let th = wire_value(dec_u64(&self.net.exchange(vec![(other, enc_u64(&em))], &[other], Traffic::Online).pop().unwrap()));
         let e: Vec<u64> = (0..n).map(|i| fp61_add(em[i], th[i])).collect();
         self.record(d, &e, &vsub(&xm, &mal));
         if sac {
@@ -1116,7 +1116,7 @@ impl Party {
             self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
             Au::zeros(n)
         } else if me == a {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            let v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap()));
             Au { v: vadd(&x.v, &v[..n]), m: vadd(&x.m, &v[n..]) }
         } else {
             let (mut v, mut m) = (x.v.clone(), x.m.clone());
@@ -1215,7 +1215,7 @@ impl Party {
                 let macb: Vec<u64> = mu.fps(h * per_mac);
                 (cm, macb, c2)
             } else {
-                let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+                let v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()));
                 assert_eq!(v.len(), h * (2 * m * n + per_mac));
                 let cm = (0..h).map(|hh| v[hh * m * n..(hh + 1) * m * n].to_vec()).collect();
                 let o = h * m * n;
@@ -1259,7 +1259,7 @@ impl Party {
         if lead && self.fire("matmul_open") {
             msg[0] = fp61_add(msg[0], TAMPER_DELTA);
         }
-        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&msg))], &[other], Traffic::Online).pop().unwrap());
+        let th = wire_value(dec_u64(&self.net.exchange(vec![(other, enc_u64(&msg))], &[other], Traffic::Online).pop().unwrap()));
         let per = if gram { m * k } else { m * k + k * n } + if sac { m * k } else { 0 };
         let kk = self.kp(d);
         let mut opened_e = Vec::with_capacity(h);
@@ -1432,7 +1432,7 @@ impl Party {
                 let macb = self.ps(d, "fs/mac", c).fps(h * per_mac);
                 (cm, cpm, macb, c2, c3)
             } else {
-                let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+                let v = wire_value(dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()));
                 assert_eq!(v.len(), h * (4 * thd + per_mac));
                 let cm = (0..h).map(|hh| v[2 * hh * thd..(2 * hh + 1) * thd].to_vec()).collect();
                 let cpm = (0..h).map(|hh| v[(2 * hh + 1) * thd..(2 * hh + 2) * thd].to_vec()).collect();
@@ -1467,7 +1467,7 @@ impl Party {
                 msg.extend((0..tt).map(|i| fp61_sub(fp61_mul(tch, ap[hh][i]), a3[hh][i])));
             }
         }
-        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&msg))], &[other], Traffic::Online).pop().unwrap());
+        let th = wire_value(dec_u64(&self.net.exchange(vec![(other, enc_u64(&msg))], &[other], Traffic::Online).pop().unwrap()));
         let nblk = if sac { 4 } else { 2 };
         let opened = |blk: usize, hh: usize| -> Vec<u64> { (0..tt).map(|i| fp61_add(msg[(nblk * hh + blk) * tt + i], th[(nblk * hh + blk) * tt + i])).collect() };
         let e: Vec<Vec<u64>> = (0..h).map(|hh| opened(0, hh)).collect();

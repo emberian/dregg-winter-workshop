@@ -437,10 +437,6 @@ fn dark_forward(
     let mq: Vec<u128> = (0..I).map(|j| ((c.w_gu.col_scale[j] as f64 / act_gu) * ring_scale * (2f64).powi(32)).round() as u128).collect();
     let off = ((-silu_tab.x_min * ring_scale).round() as u128) << 32 | (1u128 << 31);
     let zr = prg.reserve((t * I) as u64);
-    let gate_ring: Vec<[u32; 3]> = par_map(t * I, |idx| {
-        z[idx].scale(mq[idx % I]).add_public(off).trunc(32).to_ring_3pc(RING_BITS64 as u32, zr.words::<1>(b"bonsai/gate-ring-zmask", idx as u64)[0])
-    });
-    drop(z);
     drop(gate_fp);
     rep.stage("convert_gate_to_ring18", ms_since(t7));
     rep.wan("convert_gate_to_ring18", t * I * 3 * 16);
@@ -451,14 +447,21 @@ fn dark_forward(
     let t8 = Instant::now();
     // Chunks of 2^20 gates, each with a fresh MAC key and its own batched Fiat-Shamir check, bound the
     // per-gate SPDZ zero-check state (three `AuthShare3` per gate) to one chunk.
-    let mut silu_q54 = Vec::with_capacity(gate_ring.len());
-    for chunk in gate_ring.chunks(SILU_CHUNK) {
+    let mut silu_q54 = Vec::with_capacity(z.len());
+    for (chunk_index, chunk) in z.chunks(SILU_CHUNK).enumerate() {
         let mut silu_ctx = SpdzLayerContext::new(os16());
-        let (ys, _views, _kb) = eval_cubic64_spline_layer_3pc(silu_tab, chunk, &mut silu_ctx, &FaultInjection::default()).expect("silu");
+        let draws = silu_ctx.prg().reserve(chunk.len() as u64);
+        let gate_ring = par_map(chunk.len(), |j| {
+            let idx = chunk_index * SILU_CHUNK + j;
+            let mask = zr.words::<1>(b"bonsai/gate-ring-zmask", idx as u64)[0];
+            chunk[j].scale(mq[idx % I]).add_public(off).trunc(32)
+                .to_authenticated_ring(RING_BITS64 as u32, mask, &silu_ctx, &draws, j as u64)
+        });
+        let (ys, _views, _kb) = eval_cubic64_spline_layer_3pc(silu_tab, &gate_ring, &mut silu_ctx, &FaultInjection::default()).expect("silu");
         silu_ctx.verify_layer_batch(b"bonsai27b-l0-silu64").expect("silu SPDZ MAC check");
         silu_q54.extend_from_slice(&ys);
     }
-    drop(gate_ring);
+    drop(z);
     rep.stage("silu64_cubic_3pc", ms_since(t8));
     rep.wan("silu64_dpf_keys", 2 * t * I * DPF_KEY_BYTES64);
     rep.wan("silu64_online", t * I * ONLINE_BYTES_PER_GATE64);

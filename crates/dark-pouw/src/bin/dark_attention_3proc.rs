@@ -576,7 +576,7 @@ fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str,
             if &m[4..4 + tl] != tag.as_bytes() {
                 return Err(abort(&mut children, "unexpected opening tag".into()));
             }
-            let sv = Zm::dec(&m[8 + tl..]);
+            let sv = wire_value(Zm::dec(&m[8 + tl..]));
             if sv.len() != o.len() {
                 return Err(abort(&mut children, format!("output share has {} elements, expected {}", sv.len(), o.len())));
             }
@@ -600,7 +600,7 @@ fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str,
             if &m[4..4 + tl] != tag.as_bytes() {
                 return Err(abort(&mut children, "unexpected opening tag".into()));
             }
-            let sv = dec_u64(&m[8 + tl..]);
+            let sv = wire_value(dec_u64(&m[8 + tl..]));
             if sv.len() != o.len() {
                 return Err(abort(&mut children, format!("output share has {} elements, expected {}", sv.len(), o.len())));
             }

@@ -141,8 +141,9 @@ pub fn eval_rmsnorm_3pc(
     // Step 2: exact `Fp61 -> Z_2^128`, public scale, local truncation to `Z_2^32`.
     let s_z = fp61_to_z128_3pc(&[s_sh], RMS_SUM_SQ_BITS, ctx.prg())[0];
     let v_z = s_z.scale(c_q96).add_public(1u128 << 95).trunc(96).add_public(offset_u32 as u128);
-    let zm = ctx.prg().reserve(1).words::<1>(b"dark-nonlin/rms/v-zmask", 0)[0];
-    let v_shares = [v_z.to_ring_3pc(32, zm)];
+    let draw = ctx.prg().reserve(1);
+    let zm = draw.words::<1>(b"dark-nonlin/rms/v-zmask", 0)[0];
+    let v_shares = [v_z.to_authenticated_ring(32, zm, ctx, &draw, 0)];
 
     // Step 3: rsqrt spline (`Q40`), exact rescale to `Q20`.
     let (inv_rms_vec, _views, key_bytes) = eval_spline_layer_3pc(rsqrt_table, &v_shares, ctx, &FaultInjection::default())?;

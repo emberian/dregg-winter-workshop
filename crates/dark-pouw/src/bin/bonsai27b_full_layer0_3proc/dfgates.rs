@@ -84,7 +84,7 @@ impl Party {
         let others: Vec<usize> = (0..3).filter(|&j| j != self.id).collect();
         let got = self.net.exchange(others.iter().map(|&j| (j, enc_u64(&mine))).collect(), &others, Traffic::Offline);
         for (j, g) in others.iter().zip(got) {
-            assert_eq!(dec_u64(&g), mine, "custodian {}: mask prefill counts differ from custodian {j}'s", self.id);
+            assert_eq!(wire_value(dec_words(&g)), mine, "custodian {}: mask prefill counts differ from custodian {j}'s", self.id);
         }
         // In chunks, so generation never holds more than one chunk's intermediate products; `d` stores nothing (its
         // shares are zeros) and only counts.

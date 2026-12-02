@@ -174,7 +174,7 @@ impl Oram {
             p.net.exchange(vec![(2, enc_u64(&send))], &[], Traffic::Online);
             mine = Vec::new();
         } else if me == 2 {
-            mine = dec_u64(&p.net.exchange(Vec::new(), &[0], Traffic::Online).pop().unwrap());
+            mine = wire_value(dec_u64(&p.net.exchange(Vec::new(), &[0], Traffic::Online).pop().unwrap()));
             assert_eq!(mine.len(), len, "oram: shuffle message of the wrong length");
         }
         if me == 1 || me == 2 {
@@ -189,7 +189,7 @@ impl Oram {
             p.net.exchange(vec![(0, enc_u64(&mine))], &[], Traffic::Online);
             mine = vec![0; len];
         } else if me == 0 {
-            mine = dec_u64(&p.net.exchange(Vec::new(), &[1], Traffic::Online).pop().unwrap());
+            mine = wire_value(dec_u64(&p.net.exchange(Vec::new(), &[1], Traffic::Online).pop().unwrap()));
             assert_eq!(mine.len(), len, "oram: shuffle message of the wrong length");
         }
         if me == 0 || me == 2 {

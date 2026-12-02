@@ -3,8 +3,9 @@
 //! [`crate::vec_spline3pc`] has a rotating dealer `d` pick the mask `r`, the point `alpha = -r_top mod K` and
 //! the payload `beta = (1, r_low, ..., r_low^deg)`, and send both evaluators the correction words. `d` therefore
 //! knows every mask it deals. Here the two evaluators `A`, `B` generate the same correlation jointly and the third
-//! custodian `H` only supplies input-independent commodity randomness: it sends, never receives, and never sees
-//! `r`, `alpha`, `beta` or any correction word.
+//! custodian `H` supplies commodity randomness and checks both OT candidates on a blinded tree prefix.
+//! The evaluators share a private XOR translation. The helper knows the blinded prefix and tree corrections,
+//! while the actual point, leaf slot, payload and leaf correction remain private.
 //!
 //! ## Construction
 //! - **Mask.** `A` samples `x`, `B` samples `y` (`R = k + F` bits each). `alpha = x_top xor y_top` and
@@ -24,8 +25,7 @@
 //!   `(tau_A - tau_B) (e_slot (x) beta - C_A + C_B)`, where the one-hot `e_slot` over the `8` leaf slots is a fixed
 //!   linear map of the monomials of the three low bits of `alpha`. Products of shared values are two `OLE`s each.
 //!
-//! The keys are byte-identical to `vspline_deal(table, r, seed_A, seed_B)` (`tests::dkg_keys_equal_dealer_keys`),
-//! so [`crate::vec_spline3pc::vspline_eval_share`] and the one-hot check apply unchanged.
+//! The keys encode the ordinary DPF on the blinded prefix plus a private evaluator-side prefix translation, so [`crate::vec_spline3pc::vspline_eval_share`] and the one-hot check apply unchanged.
 //!
 //! ## What `H` is still trusted for
 //! Semi-honest `H` learns nothing: its view is its own two pair seeds. A *malicious* `H` can deal inconsistent
@@ -248,11 +248,12 @@ struct PairKeys {
     bits: Aes128,
     ole: Aes128,
     ot: Aes128,
+    prefix: Aes128,
 }
 
 impl PairKeys {
     fn new(pair: &[u8; 32]) -> Self {
-        Self { bits: derive_key(pair, "bits"), ole: derive_key(pair, "ole"), ot: derive_key(pair, "ot") }
+        Self { bits: derive_key(pair, "bits"), ole: derive_key(pair, "ole"), ot: derive_key(pair, "ot"), prefix: derive_key(pair, "blinded-prefix/v1") }
     }
 }
 
@@ -344,6 +345,80 @@ fn corr_b_local(pk: &PairKeys, sh: &Shape, gate: u64) -> CorrB {
     c
 }
 
+// H can recompute the GGM on a random prefix. The evaluators privately translate
+// that prefix by an independent XOR mask before using the key. H never obtains the
+// translation, the three leaf-slot bits, the arithmetic payload, or the leaf correction.
+struct PrefixInput {
+    root: [u8; 16],
+    bits: usize,
+    masks: Vec<[u8; 16]>,
+}
+
+fn prefix_input(pk: &PairKeys, gate: u64, depth: usize) -> PrefixInput {
+    let mut x = Xof::new(&pk.prefix, gate);
+    PrefixInput {
+        root: split_t(x.block()).0,
+        bits: x.u128() as usize & ((1 << depth) - 1),
+        masks: (0..depth).map(|_| x.block()).collect(),
+    }
+}
+
+fn candidates(agg: ([u8; 16], [u8; 16], bool, bool), bit: usize, mask: &[u8; 16], pads: &[[u8; 16]; 2], e: usize) -> [[u8; 16]; 2] {
+    std::array::from_fn(|j| {
+        let side = if (j ^ 1 ^ bit) == 0 { &agg.0 } else { &agg.1 };
+        xor16(&xor16(side, mask), &pads[j ^ e])
+    })
+}
+
+type Children = (Vec<([u8; 16], bool)>, Vec<([u8; 16], bool)>);
+type Aggregate = ([u8; 16], [u8; 16], bool, bool);
+
+fn expand_level(g: &AesGgm, seeds: &[[u8; 16]]) -> (Children, Aggregate) {
+    let (mut left, mut right, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
+    g.expand(seeds, &mut left, &mut right, &mut tmp);
+    let branch = |v: Vec<[u8; 16]>| {
+        let nodes: Vec<_> = v.into_iter().map(split_t).collect();
+        let sum = nodes.iter().fold(([0; 16], false), |(s,t), (x,b)| (xor16(&s, x), t ^ b));
+        (nodes, sum)
+    };
+    let (ls, (al, tl)) = branch(left);
+    let (rs, (ar, tr)) = branch(right);
+    ((ls, rs), (al, ar, tl, tr))
+}
+
+fn advance_level(kids: &Children, ts: &[bool], cw: &[u8; 16], cwl: bool, cwr: bool) -> (Vec<[u8; 16]>, Vec<bool>) {
+    (0..ts.len()).flat_map(|i| [(kids.0[i], cwl), (kids.1[i], cwr)].map(|((s,t), ct)| {
+        if ts[i] { (xor16(&s, cw), t ^ ct) } else { (s,t) }
+    })).unzip()
+}
+
+// The two 32-byte ciphertexts (one pair per direction) are exactly the strings the
+// recipients will already see on their evaluator link. The independent copy from H
+// authenticates both candidates, including the unchosen one, without revealing a pad.
+fn prefix_receipts(g: &AesGgm, depth: usize, inputs: [PrefixInput; 2], a: &CorrA, b: &CorrB, to_a: &mut Vec<u8>, to_b: &mut Vec<u8>) {
+    let mut seeds = inputs.each_ref().map(|p| vec![p.root]);
+    let mut ts = [vec![false], vec![true]];
+    for lvl in 0..depth {
+        let [(ka, ga), (kb, gb)] = seeds.each_ref().map(|s| expand_level(g, s));
+        let [ba, bb] = inputs.each_ref().map(|p| (p.bits >> (depth - 1 - lvl)) & 1);
+        let ca = candidates(ga, ba, &inputs[0].masks[lvl], &a.ot1_r[lvl], bb ^ b.ot1_delta[lvl] as usize);
+        let cb = candidates(gb, bb, &inputs[1].masks[lvl], &b.ot2_r[lvl], ba ^ a.ot2_delta[lvl] as usize);
+        for x in cb { to_a.extend_from_slice(&x); }
+        for x in ca { to_b.extend_from_slice(&x); }
+        let bit = ba ^ bb != 0;
+        let cw = if bit { xor16(&ga.0, &gb.0) } else { xor16(&ga.1, &gb.1) };
+        let (tl,tr) = (ga.2 ^ gb.2 ^ bit ^ true, ga.3 ^ gb.3 ^ bit);
+        for dst in [&mut *to_a, &mut *to_b] {
+            dst.extend_from_slice(&cw);
+            dst.extend_from_slice(&[tl as u8, tr as u8]);
+        }
+        (seeds[0], ts[0]) = advance_level(&ka, &ts[0], &cw, tl, tr);
+        (seeds[1], ts[1]) = advance_level(&kb, &ts[1], &cw, tl, tr);
+    }
+}
+
+const PREFIX_RECEIPT: usize = 32 + 18;
+
 /// H completes both sides: B's product shares and OT pad, A's OT pad. Returns the bytes for A and for B.
 fn helper_gate(a: &CorrA, b: &CorrB, sh: &Shape, to_a: &mut Vec<u8>, to_b: &mut Vec<u8>) {
     for i in 0..sh.total_bits() {
@@ -374,7 +449,7 @@ fn helper_gate(a: &CorrA, b: &CorrB, sh: &Shape, to_a: &mut Vec<u8>, to_b: &mut 
 }
 
 fn helper_bytes_b(sh: &Shape) -> usize {
-    32 * sh.ring_bits() + 16 * sh.fp_bits() + 16 * sh.ole_dims().iter().map(|(p, q)| p * q).sum::<usize>() + 16 * sh.depth()
+    32 * sh.ring_bits() + 16 * sh.fp_bits() + 16 * sh.ole_dims().iter().map(|(p, q)| p * q).sum::<usize>() + (16 + PREFIX_RECEIPT) * sh.depth()
 }
 
 pub(crate) fn read_u128(b: &[u8], off: &mut usize) -> u128 {
@@ -383,10 +458,12 @@ pub(crate) fn read_u128(b: &[u8], off: &mut usize) -> u128 {
     v
 }
 
-pub(crate) fn read_u64(b: &[u8], off: &mut usize) -> u64 {
-    let v = u64::from_le_bytes(b[*off..*off + 8].try_into().unwrap());
+pub(crate) fn read_fp(b: &[u8], off: &mut usize) -> Result<u64, DkgAbort> {
+    let bytes = b.get(*off..).and_then(|tail| tail.get(..8)).ok_or(DkgAbort::InvalidFrame)?;
+    let v = u64::from_le_bytes(bytes.try_into().unwrap());
+    if v >= P61 { return Err(DkgAbort::UnreducedElement); }
     *off += 8;
-    v
+    Ok(v)
 }
 
 fn read16(b: &[u8], off: &mut usize) -> [u8; 16] {
@@ -401,8 +478,8 @@ fn put_fps(out: &mut Vec<u8>, v: &[u64]) {
     }
 }
 
-fn get_fps(b: &[u8], off: &mut usize, n: usize) -> Vec<u64> {
-    (0..n).map(|_| read_u64(b, off)).collect()
+fn get_fps(b: &[u8], off: &mut usize, n: usize) -> Result<Vec<u64>, DkgAbort> {
+    (0..n).map(|_| read_fp(b, off)).collect()
 }
 
 pub(crate) fn pack_bits(bits: &[bool]) -> Vec<u8> {
@@ -413,9 +490,11 @@ pub(crate) fn pack_bits(bits: &[bool]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn unpack_bits(b: &[u8], n: usize) -> Vec<bool> {
-    assert!(b.len() == n.div_ceil(8), "bit message length");
-    (0..n).map(|i| (b[i / 8] >> (i % 8)) & 1 == 1).collect()
+pub(crate) fn unpack_bits(b: &[u8], n: usize) -> Result<Vec<bool>, DkgAbort> {
+    if b.len() != n.div_ceil(8) || (n % 8 != 0 && b.last().is_some_and(|x| x >> (n % 8) != 0)) {
+        return Err(DkgAbort::InvalidFrame);
+    }
+    Ok((0..n).map(|i| (b[i / 8] >> (i % 8)) & 1 == 1).collect())
 }
 
 // ------------------------------------------------------------------------------------------------------
@@ -431,7 +510,7 @@ pub fn run_helper(chan: &mut impl Chan3, sh: Shape, base: u64, n: usize, with_a:
 /// Bytes of the helper's message to `B` per gate, and the offset inside it of B's pad for OT level `lvl`.
 pub fn helper_layout_b(sh: &Shape, lvl: usize) -> (usize, usize) {
     let per = helper_bytes_b(sh);
-    (per, per - 16 * sh.depth() + 16 * lvl)
+    (per, per - (16 + PREFIX_RECEIPT) * sh.depth() + 16 * lvl)
 }
 
 /// Offset, inside one gate's helper message to `B`, of B's `Z_{2^128}` share of the product for mask bit `bit`.
@@ -445,9 +524,13 @@ pub fn helper_offset_b_bit_product(sh: &Shape, bit: usize) -> usize {
 pub fn run_helper_with(chan: &mut impl Chan3, sh: Shape, base: u64, n: usize, with_a: &[u8; 32], with_b: &[u8; 32], tamper: Option<&mut dyn FnMut(&mut Vec<u8>, &mut Vec<u8>)>) {
     sh.check();
     let (pka, pkb) = (PairKeys::new(with_a), PairKeys::new(with_b));
+    let ggm = AesGgm::new();
     let per = par_map(n, |g| {
         let (mut ta, mut tb) = (Vec::with_capacity(16 * sh.depth()), Vec::with_capacity(helper_bytes_b(&sh)));
-        helper_gate(&corr_a_local(&pka, &sh, base + g as u64), &corr_b_local(&pkb, &sh, base + g as u64), &sh, &mut ta, &mut tb);
+        let gate = base + g as u64;
+        let (a, b) = (corr_a_local(&pka, &sh, gate), corr_b_local(&pkb, &sh, gate));
+        helper_gate(&a, &b, &sh, &mut ta, &mut tb);
+        prefix_receipts(&ggm, sh.depth(), [&pka, &pkb].map(|pk| prefix_input(pk, gate, sh.depth())), &a, &b, &mut ta, &mut tb);
         (ta, tb)
     });
     let (mut to_a, mut to_b) = (Vec::with_capacity(16 * sh.depth() * n), Vec::with_capacity(helper_bytes_b(&sh) * n));
@@ -525,10 +608,10 @@ impl Ev {
 
     /// Commodity bit products: `x_i y_i` shares in `Z_{2^128}` (all bits) and `Fp61` (first `fp_bits`).
     #[allow(clippy::type_complexity)]
-    fn bit_products(&self, chan: &mut impl Chan3, mine: &[Vec<bool>]) -> (Vec<Vec<u128>>, Vec<Vec<u64>>) {
+    fn bit_products(&self, chan: &mut impl Chan3, mine: &[Vec<bool>]) -> Result<(Vec<Vec<u128>>, Vec<Vec<u64>>), DkgAbort> {
         let r = self.sh.total_bits();
         let masked: Vec<bool> = (0..self.n).flat_map(|g| (0..r).map(move |i| (g, i))).map(|(g, i)| mine[g][i] ^ self.corr[g].bit_mask[i]).collect();
-        let other = unpack_bits(&self.swap(chan, pack_bits(&masked)), self.n * r);
+        let other = unpack_bits(&self.swap(chan, pack_bits(&masked)), self.n * r)?;
         let per: Vec<(Vec<u128>, Vec<u64>)> = par_map(self.n, |g| {
             let c = &self.corr[g];
             let (mut v64, mut vfp) = (Vec::with_capacity(r), Vec::with_capacity(self.sh.fp_bits()));
@@ -553,11 +636,11 @@ impl Ev {
             (v64, vfp)
         });
         let (s64, sfp): (Vec<Vec<u128>>, Vec<Vec<u64>>) = per.into_iter().unzip();
-        (s64, sfp)
+        Ok((s64, sfp))
     }
 
     /// One round of OLEs: `items[(gate, ole_index)] = my vector`. Returns my shares of each outer product.
-    fn oles(&self, chan: &mut impl Chan3, items: &[(usize, usize, Vec<u64>)]) -> Vec<Vec<u64>> {
+    fn oles(&self, chan: &mut impl Chan3, items: &[(usize, usize, Vec<u64>)]) -> Result<Vec<Vec<u64>>, DkgAbort> {
         let dims = self.sh.ole_dims();
         let mut msg = Vec::new();
         for (g, o, x) in items {
@@ -573,28 +656,33 @@ impl Ev {
             starts.push(off);
             off += 8 * if self.is_a { dims[*o].1 } else { dims[*o].0 };
         }
-        assert_eq!(off, other.len(), "OLE message length");
+        if off != other.len() { return Err(DkgAbort::InvalidFrame); }
         par_map(items.len(), |it| {
             let (g, o, x) = &items[it];
             let (p, q) = dims[*o];
             let c = &self.corr[*g];
             let mut off = starts[it];
-            if self.is_a {
+            Ok(if self.is_a {
                 // A: x_i e_j + z_A.
-                let e = get_fps(&other, &mut off, q);
+                let e = get_fps(&other, &mut off, q)?;
                 (0..p * q).map(|ij| fp61_add(fp61_mul(x[ij / q], e[ij % q]), c.ole_z[*o][ij])).collect()
             } else {
                 // B: d_i v_j + z_B.
-                let d = get_fps(&other, &mut off, p);
+                let d = get_fps(&other, &mut off, p)?;
                 (0..p * q).map(|ij| fp61_add(fp61_mul(d[ij / q], c.ole_mask[*o][ij % q]), c.ole_z[*o][ij])).collect()
-            }
-        })
+            })
+        }).into_iter().collect()
     }
 }
 
 /// The sacrifice of the helper's commodity correlations failed: some product or OLE share it sent is wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DkgAbort;
+pub enum DkgAbort {
+    InvalidFrame,
+    UnreducedElement,
+    SacrificeFailed,
+    CandidateMismatch,
+}
 
 /// Sacrifice every commodity correlation the helper completed against its shadow (Beaver-style, as in SPDZ):
 /// for a correlation `(u, v, z = u v + delta)` and its shadow `(u', v, z' = u' v + delta')` the pair draws `t` from
@@ -646,6 +734,7 @@ fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) ->
         ev.swap(chan, msg);
     } else {
         let rho = ev.swap(chan, Vec::new());
+        if rho.len() != ev.n * (16 * r + 8 * (fpb + dims.iter().map(|d| d.0).sum::<usize>())) { return Err(DkgAbort::InvalidFrame); }
         let mut off = 0;
         for (gi, c) in ev.corr.iter().enumerate() {
             let (t_ring, t_fp, t_ole, w_ole) = &chs[gi];
@@ -657,12 +746,12 @@ fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) ->
             }
             for i in 0..fpb {
                 let (t, w) = t_fp[i];
-                let rh = read_u64(&rho, &mut off);
+                let rh = read_fp(&rho, &mut off)?;
                 let v = c.bit_mask[i] as u64;
                 res_fp = fp61_add(res_fp, fp61_mul(w, fp61_sub(fp61_sub(fp61_mul(t, c.bit_zfp[i]), c.bit_szfp[i]), fp61_mul(rh, v))));
             }
             for (o, &(p, q)) in dims.iter().enumerate() {
-                let rh = get_fps(&rho, &mut off, p);
+                let rh = get_fps(&rho, &mut off, p)?;
                 for e in 0..p * q {
                     let term = fp61_sub(fp61_sub(fp61_mul(t_ole[o], c.ole_z[o][e]), c.ole_sz[o][e]), fp61_mul(rh[e / q], c.ole_mask[o][e % q]));
                     res_fp = fp61_add(res_fp, fp61_mul(w_ole[o][e], term));
@@ -674,12 +763,23 @@ fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) ->
     let mut mine = res_ring.to_le_bytes().to_vec();
     mine.extend_from_slice(&res_fp.to_le_bytes());
     let theirs = ev.swap(chan, mine);
+    if theirs.len() != 24 { return Err(DkgAbort::InvalidFrame); }
     let mut off = 0;
-    let (tr, tf) = (read_u128(&theirs, &mut off), read_u64(&theirs, &mut off));
+    let (tr, tf) = (read_u128(&theirs, &mut off), read_fp(&theirs, &mut off)?);
     if res_ring.wrapping_add(tr) == 0 && fp61_add(res_fp, tf) == 0 {
         Ok(())
     } else {
-        Err(DkgAbort)
+        Err(DkgAbort::SacrificeFailed)
+    }
+}
+
+pub(crate) fn agree_on_frame<T>(chan: &mut impl Chan3, peer: usize, result: Result<T, DkgAbort>) -> Result<T, DkgAbort> {
+    let code = match &result { Ok(_) => 0, Err(DkgAbort::UnreducedElement) => 1, Err(_) => 2 };
+    let other = chan.swap(peer, vec![code]);
+    match other.as_slice() {
+        [0] => result,
+        [1] => Err(DkgAbort::UnreducedElement),
+        _ => Err(DkgAbort::InvalidFrame),
     }
 }
 
@@ -688,11 +788,10 @@ fn sacrifice(chan: &mut impl Chan3, ev: &Ev, with_peer: &[u8; 32], base: u64) ->
 /// `A`-`B` seed, and a wrong one aborts ([`DkgAbort`]). `check = false` is the weakened protocol the tests compare
 /// against.
 /// Test only: evaluator `A`, in the run with gate base `.0`, flips a bit of its OT candidate `.2` at GGM level `.1`
-/// (a selective failure); `OT_CHEAT_SHARES` records `(gate, A's own bit at that level)`.
+/// so both receiver choices exercise the same rejection path.
 #[cfg(test)]
 static OT_CHEAT: std::sync::Mutex<Option<(u64, usize, usize)>> = std::sync::Mutex::new(None);
-#[cfg(test)]
-static OT_CHEAT_SHARES: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
+
 
 pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n: usize, seeds: Seeds, check: bool) -> Result<Vec<GateShare>, DkgAbort> {
     sh.check();
@@ -708,63 +807,67 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
 
     // Commodity material: local half from the pair seed, the rest from H.
     let from_h = chan.recv(ROLE_H);
-    let per_msg = if is_a { 16 * depth } else { helper_bytes_b(&sh) };
-    assert_eq!(n * per_msg, from_h.len(), "helper message length");
-    let corr: Vec<Corr> = par_map(n, |gi| {
-        let gate = base + gi as u64;
-        let mut off = gi * per_msg;
-        if is_a {
-            let mut c = corr_a_local(&pk, &sh, gate);
-            c.ot2_rd = (0..depth).map(|_| read16(&from_h, &mut off)).collect();
-            Corr {
-                bit_mask: c.bit_u,
-                bit_z: c.bit_z,
-                bit_zfp: c.bit_zfp,
-                bit_smask: c.bit_su,
-                bit_sz: c.bit_sz,
-                bit_smaskfp: c.bit_sufp,
-                bit_szfp: c.bit_szfp,
-                ole_smask: c.ole_su,
-                ole_sz: c.ole_sz,
-                ole_mask: c.ole_u,
-                ole_z: c.ole_z,
-                ot_send_r: c.ot1_r,
-                ot_recv: c.ot2_delta.into_iter().zip(c.ot2_rd).collect(),
-            }
-        } else {
-            let mut c = corr_b_local(&pk, &sh, gate);
-            for i in 0..sh.total_bits() {
-                if i < sh.ring_bits() {
-                    c.bit_z.push(read_u128(&from_h, &mut off));
-                    c.bit_sz.push(read_u128(&from_h, &mut off));
+    let per_msg = if is_a { (16 + PREFIX_RECEIPT) * depth } else { helper_bytes_b(&sh) };
+    let parsed = (|| {
+        if from_h.len() != n * per_msg { return Err(DkgAbort::InvalidFrame); }
+        par_map(n, |gi| {
+            let gate = base + gi as u64;
+            let mut off = gi * per_msg;
+            if is_a {
+                let mut c = corr_a_local(&pk, &sh, gate);
+                c.ot2_rd = (0..depth).map(|_| read16(&from_h, &mut off)).collect();
+                Ok(Corr {
+                    bit_mask: c.bit_u,
+                    bit_z: c.bit_z,
+                    bit_zfp: c.bit_zfp,
+                    bit_smask: c.bit_su,
+                    bit_sz: c.bit_sz,
+                    bit_smaskfp: c.bit_sufp,
+                    bit_szfp: c.bit_szfp,
+                    ole_smask: c.ole_su,
+                    ole_sz: c.ole_sz,
+                    ole_mask: c.ole_u,
+                    ole_z: c.ole_z,
+                    ot_send_r: c.ot1_r,
+                    ot_recv: c.ot2_delta.into_iter().zip(c.ot2_rd).collect(),
+                })
+            } else {
+                let mut c = corr_b_local(&pk, &sh, gate);
+                for i in 0..sh.total_bits() {
+                    if i < sh.ring_bits() {
+                        c.bit_z.push(read_u128(&from_h, &mut off));
+                        c.bit_sz.push(read_u128(&from_h, &mut off));
+                    }
+                    if i < sh.fp_bits() {
+                        c.bit_zfp.push(read_fp(&from_h, &mut off)?);
+                        c.bit_szfp.push(read_fp(&from_h, &mut off)?);
+                    }
                 }
-                if i < sh.fp_bits() {
-                    c.bit_zfp.push(read_u64(&from_h, &mut off));
-                    c.bit_szfp.push(read_u64(&from_h, &mut off));
+                for (p, q) in sh.ole_dims() {
+                    c.ole_z.push(get_fps(&from_h, &mut off, p * q)?);
+                    c.ole_sz.push(get_fps(&from_h, &mut off, p * q)?);
                 }
+                c.ot1_rd = (0..depth).map(|_| read16(&from_h, &mut off)).collect();
+                Ok(Corr {
+                    bit_mask: c.bit_v,
+                    bit_z: c.bit_z,
+                    bit_zfp: c.bit_zfp,
+                    bit_smask: Vec::new(),
+                    bit_sz: c.bit_sz,
+                    bit_smaskfp: Vec::new(),
+                    bit_szfp: c.bit_szfp,
+                    ole_smask: Vec::new(),
+                    ole_sz: c.ole_sz,
+                    ole_mask: c.ole_v,
+                    ole_z: c.ole_z,
+                    ot_send_r: c.ot2_r,
+                    ot_recv: c.ot1_delta.into_iter().zip(c.ot1_rd).collect(),
+                })
             }
-            for (p, q) in sh.ole_dims() {
-                c.ole_z.push(get_fps(&from_h, &mut off, p * q));
-                c.ole_sz.push(get_fps(&from_h, &mut off, p * q));
-            }
-            c.ot1_rd = (0..depth).map(|_| read16(&from_h, &mut off)).collect();
-            Corr {
-                bit_mask: c.bit_v,
-                bit_z: c.bit_z,
-                bit_zfp: c.bit_zfp,
-                bit_smask: Vec::new(),
-                bit_sz: c.bit_sz,
-                bit_smaskfp: Vec::new(),
-                bit_szfp: c.bit_szfp,
-                ole_smask: Vec::new(),
-                ole_sz: c.ole_sz,
-                ole_mask: c.ole_v,
-                ole_z: c.ole_z,
-                ot_send_r: c.ot2_r,
-                ot_recv: c.ot1_delta.into_iter().zip(c.ot1_rd).collect(),
-            }
-        }
-    });
+        }).into_iter().collect::<Result<Vec<_>, DkgAbort>>()
+    })();
+    let peer = if is_a { ROLE_B } else { ROLE_A };
+    let corr = agree_on_frame(chan, peer, parsed)?;
     let ev = Ev { is_a, sh, n, corr };
     if check {
         sacrifice(chan, &ev, &with_peer, base)?;
@@ -773,19 +876,28 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     // Private inputs: mask bits, root seed, selection masks.
     let mut bits = Vec::with_capacity(n);
     let mut roots = Vec::with_capacity(n);
-    let mut sel_masks: Vec<Vec<[u8; 16]>> = Vec::with_capacity(n);
+    let translation_key = derive_key(&with_peer, "private-prefix-translation/v1");
+    let mut translations = Vec::with_capacity(n);
+    let mut prefix = Vec::with_capacity(n);
     for gi in 0..n as u64 {
-        let mut xo = Xof::new(&own_key, base + gi);
-        bits.push((0..sh.total_bits()).map(|_| xo.bit()).collect::<Vec<bool>>());
-        roots.push(split_t(xo.block()).0);
-        sel_masks.push((0..depth).map(|_| xo.block()).collect());
+        let gate = base + gi;
+        let mut xo = Xof::new(&own_key, gate);
+        let mut local_bits: Vec<_> = (0..sh.total_bits()).map(|_| xo.bit()).collect();
+        let tree = prefix_input(&pk, gate, depth);
+        let mut blind = Xof::new(&translation_key, gate);
+        let [ma, mb] = std::array::from_fn(|_| blind.u128() as usize & ((1 << depth) - 1));
+        let actual = tree.bits ^ if is_a { ma } else { mb };
+        for j in 0..depth { local_bits[f + VDPF_LEAF_BITS + j] = (actual >> j) & 1 != 0; }
+        bits.push(local_bits);
+        roots.push(tree.root);
+        translations.push((ma ^ mb) as u32);
+        prefix.push(tree);
     }
 
-    // 1. Bit products -> arithmetic shares; OT choices for every level ride along.
-    let (b64, bfp) = ev.bit_products(chan, &bits);
-    let lvl_bit = |gate: usize, lvl: usize| bits[gate][f + (sh.k_bits - 1 - lvl)];
+    let (b64, bfp) = ev.bit_products(chan, &bits)?;
+    let lvl_bit = |gate: usize, lvl: usize| (prefix[gate].bits >> (depth - 1 - lvl)) & 1 != 0;
     let choices: Vec<bool> = (0..n).flat_map(|gi| (0..depth).map(move |lvl| (gi, lvl))).map(|(gi, lvl)| lvl_bit(gi, lvl) ^ ev.corr[gi].ot_recv[lvl].0).collect();
-    let their_choices = unpack_bits(&ev.swap(chan, pack_bits(&choices)), n * depth);
+    let their_choices = unpack_bits(&ev.swap(chan, pack_bits(&choices)), n * depth)?;
     let arith128 = |gi: usize, i: usize| (bits[gi][i] as u128).wrapping_sub(b64[gi][i].wrapping_mul(2));
     let arithfp = |gi: usize, i: usize| fp61_sub(bits[gi][i] as u64, fp61_add(bfp[gi][i], bfp[gi][i]));
     let rmask: u128 = (1u128 << r) - 1;
@@ -847,7 +959,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             o += 2;
         }
     }
-    let res = ev.oles(chan, &items);
+    let res = ev.oles(chan, &items)?;
     let per = n_pow + 6;
     let mut beta: Vec<Vec<u64>> = Vec::with_capacity(n);
     let mut mono: Vec<[u64; 8]> = Vec::with_capacity(n);
@@ -890,7 +1002,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             items.push((gi, n_pow + 11, vec![if is_a { u_fp[gi] } else { kshare }]));
         }
     }
-    let res = ev.oles(chan, &items);
+    let res = ev.oles(chan, &items)?;
     let mut u_mac: Vec<u64> = Vec::with_capacity(n);
     for gi in 0..n {
         let rr = &res[per3 * gi..per3 * (gi + 1)];
@@ -944,7 +1056,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             items.push((gi, o_t0 + 1, onehot[gi].to_vec()));
         }
     }
-    let res = ev.oles(chan, &items);
+    let res = ev.oles(chan, &items)?;
     let t0: Vec<Vec<u64>> = (0..n)
         .map(|gi| {
             let (r1, r2) = (&res[2 * gi], &res[2 * gi + 1]);
@@ -966,41 +1078,24 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     let mut t_packed = vec![0u64; n];
     for lvl in 0..depth {
         // Children of every node, and this party's XOR aggregates.
-        #[allow(clippy::type_complexity)]
-        let per: Vec<((Vec<([u8; 16], bool)>, Vec<([u8; 16], bool)>), ([u8; 16], [u8; 16], bool, bool))> = par_map(n, |gi| {
-            let (mut nl, mut nr, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
-            g.expand(&seeds_v[gi], &mut nl, &mut nr, &mut tmp);
-            let lk: Vec<([u8; 16], bool)> = nl.iter().map(|&s| split_t(s)).collect();
-            let rk: Vec<([u8; 16], bool)> = nr.iter().map(|&s| split_t(s)).collect();
-            let (mut al, mut ar, mut tl, mut tr) = ([0u8; 16], [0u8; 16], false, false);
-            for ((sl, xl), (sr, xr)) in lk.iter().zip(&rk) {
-                al = xor16(&al, sl);
-                ar = xor16(&ar, sr);
-                tl ^= xl;
-                tr ^= xr;
-            }
-            ((lk, rk), (al, ar, tl, tr))
-        });
-        let (kids, agg): (Vec<_>, Vec<_>) = per.into_iter().unzip();
-        // OT sender messages: candidate j is the aggregate on side j ^ 1 ^ my_bit, re-masked.
+        let (kids, agg): (Vec<_>, Vec<_>) = par_map(n, |gi| expand_level(g, &seeds_v[gi])).into_iter().unzip();
+        let expected = |gi: usize| {
+            let start = (gi + 1) * per_msg - (depth - lvl) * PREFIX_RECEIPT;
+            &from_h[start..start + PREFIX_RECEIPT]
+        };
         let mut msg = Vec::with_capacity(32 * n);
         for gi in 0..n {
             let mb = lvl_bit(gi, lvl);
-            let (al, ar, _, _) = agg[gi];
-            let side = |j: usize| if (j ^ 1 ^ mb as usize) == 0 { al } else { ar };
             let e = their_choices[gi * depth + lvl] as usize;
-            let pads = ev.corr[gi].ot_send_r[lvl];
-            for j in 0..2 {
-                #[allow(unused_mut)]
-                let mut cand = xor16(&xor16(&side(j), &sel_masks[gi][lvl]), &pads[j ^ e]);
+            let pair = candidates(agg[gi], mb as usize, &prefix[gi].masks[lvl], &ev.corr[gi].ot_send_r[lvl], e);
+            #[allow(unused_mut)]
+            for (j, mut cand) in pair.into_iter().enumerate() {
+                let _ = j;
                 #[cfg(test)]
                 if is_a {
                     if let Some((b, l, c)) = *OT_CHEAT.lock().unwrap() {
                         if b == base && l == lvl && c == j {
                             cand[0] ^= 1;
-                            if j == 0 {
-                                OT_CHEAT_SHARES.lock().unwrap().push((gi, mb));
-                            }
                         }
                     }
                 }
@@ -1008,13 +1103,16 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             }
         }
         let other = ev.swap(chan, msg);
+        let ok = other.len() == 32*n && (0..n).all(|gi| other[32*gi..32*(gi+1)] == expected(gi)[..32]);
+        let peer_ok = ev.swap(chan, vec![ok as u8]);
+        if !ok || peer_ok != [1] { return Err(DkgAbort::CandidateMismatch); }
         // Receive: M_{my_bit} xor r_delta = peer's aggregate on side not-alpha, under the peer's mask.
         let mut shares = Vec::with_capacity(18 * n);
         for gi in 0..n {
             let mb = lvl_bit(gi, lvl) as usize;
             let mut o = 32 * gi + 16 * mb;
             let got = xor16(&read16(&other, &mut o), &ev.corr[gi].ot_recv[lvl].1);
-            let sh_s = xor16(&got, &sel_masks[gi][lvl]);
+            let sh_s = xor16(&got, &prefix[gi].masks[lvl]);
             let (_, _, tl, tr) = agg[gi];
             let bit = lvl_bit(gi, lvl);
             shares.extend_from_slice(&sh_s);
@@ -1022,29 +1120,17 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             shares.push((tr ^ bit) as u8);
         }
         let other = ev.swap(chan, shares.clone());
+        let ok = other.len() == 18*n && (0..n).all(|gi| (0..18).all(|i| {
+            shares[18*gi+i] ^ other[18*gi+i] == expected(gi)[32+i]
+        }));
+        let peer_ok = ev.swap(chan, vec![ok as u8]);
+        if !ok || peer_ok != [1] { return Err(DkgAbort::CandidateMismatch); }
         let next: Vec<([u8; 16], bool, bool, Vec<[u8; 16]>, Vec<bool>)> = par_map(n, |gi| {
             let o = 18 * gi;
             let cws: [u8; 16] = xor16(&shares[o..o + 16].try_into().unwrap(), &other[o..o + 16].try_into().unwrap());
             let cwl = (shares[o + 16] ^ other[o + 16]) & 1 == 1;
             let cwr = (shares[o + 17] ^ other[o + 17]) & 1 == 1;
-            let (lk, rk) = &kids[gi];
-            let len = seeds_v[gi].len();
-            let mut ns = Vec::with_capacity(2 * len);
-            let mut nt = Vec::with_capacity(2 * len);
-            for i in 0..len {
-                let tp = ts_v[gi][i];
-                let ((mut sl, mut tl), (mut sr, mut tr)) = (lk[i], rk[i]);
-                if tp {
-                    sl = xor16(&sl, &cws);
-                    tl ^= cwl;
-                    sr = xor16(&sr, &cws);
-                    tr ^= cwr;
-                }
-                ns.push(sl);
-                nt.push(tl);
-                ns.push(sr);
-                nt.push(tr);
-            }
+            let (ns, nt) = advance_level(&kids[gi], &ts_v[gi], &cws, cwl, cwr);
             (cws, cwl, cwr, ns, nt)
         });
         for (gi, (cws, cwl, cwr, ns, nt)) in next.into_iter().enumerate() {
@@ -1093,7 +1179,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
             items.push((gi, o_sw + 1, vec![sigma[gi]]));
         }
     }
-    let res = ev.oles(chan, &items);
+    let res = ev.oles(chan, &items)?;
     let mut cw_share = Vec::with_capacity(8 * nw * n);
     for gi in 0..n {
         for i in 0..nw {
@@ -1105,7 +1191,8 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
     put_fps(&mut msg, &cw_share);
     let other = ev.swap(chan, msg);
     let mut off = 0;
-    let theirs = get_fps(&other, &mut off, cw_share.len());
+    if other.len() != 8 * cw_share.len() { return Err(DkgAbort::InvalidFrame); }
+    let theirs = get_fps(&other, &mut off, cw_share.len())?;
     Ok((0..n)
         .map(|gi| {
             let leaf_cw: Vec<u64> = (0..nw).map(|i| fp61_add(cw_share[gi * nw + i], theirs[gi * nw + i])).collect();
@@ -1114,6 +1201,7 @@ pub fn run_evaluator(chan: &mut impl Chan3, g: &AesGgm, sh: Shape, base: u64, n:
                     domain_bits: sh.k_bits,
                     payload_len: le,
                     party: if is_a { 0 } else { 1 },
+                    prefix_xor: Some(translations[gi]),
                     root_seed: roots[gi],
                     s_cw: s_cw[gi].clone(),
                     t_cw_packed: t_packed[gi],
@@ -1246,6 +1334,13 @@ mod tests {
     use crate::aes_ggm::vdpf_eval_full;
     use crate::vec_spline3pc::vspline_deal;
 
+    #[test]
+    fn rejects_unreduced_field_word() {
+        for a in [1u64, P61 - 1] {
+            assert_eq!(read_fp(&a.wrapping_neg().to_le_bytes(), &mut 0), Err(DkgAbort::UnreducedElement));
+        }
+    }
+
     fn table(sh: Shape) -> VecSplineTable {
         let out_bits = (sh.degree() * sh.frac_bits) as u32 + 4;
         VecSplineTable::from_fn(sh.k_bits, sh.frac_bits, sh.degree(), out_bits.max(20), -1.0, 2.0, |x| x)
@@ -1276,11 +1371,8 @@ mod tests {
             let sd = seeds(si as u8);
             let n = 48;
             let (oa, ob, _) = run_local(sh, 1000, n, sd);
-            let t = table(sh);
-            let rmask = (1u64 << sh.ring_bits()) - 1;
             for gi in 0..n {
-                let r = ((oa[gi].r_share as u64 + ob[gi].r_share as u64) & rmask) as u32;
-                let (k0, k1) = vspline_deal(&g, &t, r, oa[gi].key.root_seed, ob[gi].key.root_seed);
+                let (k0, k1) = dealer_ref(&g, sh, &oa[gi], &ob[gi]);
                 assert_eq!(oa[gi].key, k0, "shape {sh:?} gate {gi}: A's key");
                 assert_eq!(ob[gi].key, k1, "shape {sh:?} gate {gi}: B's key");
             }
@@ -1363,7 +1455,8 @@ mod tests {
                 }
                 let kb: Vec<u64> = beta.iter().map(|&b| fp61_mul(k, b)).collect();
                 beta.extend(kb);
-                let (k0, k1) = vdpf_gen(&g, sh.k_bits, alpha, &beta, oa[gi].key.root_seed, ob[gi].key.root_seed);
+                let (mut k0, mut k1) = vdpf_gen(&g, sh.k_bits, alpha ^ ((oa[gi].key.prefix_xor.unwrap() as usize) << VDPF_LEAF_BITS), &beta, oa[gi].key.root_seed, ob[gi].key.root_seed);
+                k0.prefix_xor = oa[gi].key.prefix_xor; k1.prefix_xor = k0.prefix_xor;
                 assert_eq!((&oa[gi].key, &ob[gi].key), (&k0, &k1), "shape {sh:?} gate {gi}");
             }
         }
@@ -1378,7 +1471,7 @@ mod tests {
             to_b[o..o + 8].copy_from_slice(&v.to_le_bytes());
         };
         let (ra, rb, _) = run_local_with(sh, 0, n, seeds(51), true, Some(&mut |_: &mut Vec<u8>, b: &mut Vec<u8>| cheat(b)));
-        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort), Some(DkgAbort)));
+        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort::SacrificeFailed), Some(DkgAbort::SacrificeFailed)));
         let sd = seeds(51);
         let k = fp61_add(sd.ka, sd.kb);
         let (wa, wb, _) = run_local_with(sh, 0, n, sd, false, Some(&mut |_: &mut Vec<u8>, b: &mut Vec<u8>| cheat(b)));
@@ -1456,16 +1549,17 @@ mod tests {
                 }
                 let kb: Vec<u64> = beta.iter().map(|&b| fp61_mul(k, b)).collect();
                 beta.extend(kb);
-                let (k0, k1) = vdpf_gen(&g, sh.k_bits, alpha, &beta, pa[gi].key.root_seed, pb[gi].key.root_seed);
+                let (mut k0, mut k1) = vdpf_gen(&g, sh.k_bits, alpha ^ ((pa[gi].key.prefix_xor.unwrap() as usize) << VDPF_LEAF_BITS), &beta, pa[gi].key.root_seed, pb[gi].key.root_seed);
+                k0.prefix_xor = pa[gi].key.prefix_xor; k1.prefix_xor = k0.prefix_xor;
                 assert_eq!((&pa[gi].key, &pb[gi].key), (&k0, &k1));
                 assert_eq!(fp61_add(pa[gi].u_mac_base, pb[gi].u_mac_base), fp61_mul(k, fp61_add(pa[gi].u_fp, pb[gi].u_fp)));
             }
             // Tooth: another own seed for A gives other material, so the equality above is not vacuous.
             let (oa, _, _) = run_local(sh, 11, n, LocalSeeds { a: seeds(71).a, ..sd });
             assert!(!same_shares(&oa, &pa), "tooth: a different own seed must change the material");
-            // The A-B seed only fixes the sacrifice challenges: the material does not depend on it.
+            // The evaluator pair seed also hides the tree prefix from the helper.
             let (ca, _, _) = run_local(sh, 11, n, LocalSeeds { ab: seeds(71).ab, ..sd });
-            assert!(same_shares(&ca, &pa));
+            assert!(!same_shares(&ca, &pa));
             set_threads(1);
         }
     }
@@ -1498,7 +1592,7 @@ mod tests {
                 }
             };
             let (ra, rb, _) = run_local_with(sh, 0, 2, seeds(80), true, Some(&mut cheat));
-            assert_eq!((ra.err(), rb.err()), (Some(DkgAbort), Some(DkgAbort)), "ring = {ring}");
+            assert_eq!((ra.err(), rb.err()), (Some(DkgAbort::SacrificeFailed), Some(DkgAbort::SacrificeFailed)), "ring = {ring}");
         }
     }
 
@@ -1513,7 +1607,7 @@ mod tests {
         let (ha, hb, _) = run_local(sh, 0, n, seeds(81));
         let mut cheat = |to_a: &mut Vec<u8>, to_b: &mut Vec<u8>| {
             let (per_b, ob) = helper_layout_b(&sh, 1);
-            let oa = 16 * sh.depth() + 16; // gate 1, level 1 in A's message (16 bytes per level)
+            let oa = (16 + PREFIX_RECEIPT) * sh.depth() + 16; // gate 1, level 1 in A's message (16 bytes per level)
             for k in 0..16 {
                 to_a[oa + k] ^= 0x5a;
                 to_b[per_b + ob + k] ^= 0x5a;
@@ -1573,15 +1667,17 @@ mod tests {
     fn dealer_ref(g: &AesGgm, sh: Shape, a: &GateShare, b: &GateShare) -> (VdpfKey, VdpfKey) {
         let rmask = (1u64 << sh.ring_bits()) - 1;
         let r = ((a.r_share as u64 + b.r_share as u64) & rmask) as u32;
-        vspline_deal(g, &table(sh), r, a.key.root_seed, b.key.root_seed)
+        let mask = (1u32 << sh.k_bits) - 1;
+        let alpha = (r >> sh.frac_bits).wrapping_neg() & mask;
+        let permuted = alpha ^ (a.key.prefix_xor.unwrap() << VDPF_LEAF_BITS);
+        let rr = ((permuted.wrapping_neg() & mask) << sh.frac_bits) | (r & ((1 << sh.frac_bits)-1));
+        let (mut x, mut y) = vspline_deal(g, &table(sh), rr, a.key.root_seed, b.key.root_seed);
+        x.prefix_xor = a.key.prefix_xor; y.prefix_xor = b.key.prefix_xor;
+        (x,y)
     }
 
-    /// Tooth (OT pads are not sacrificed; the one-hot check catches them): a helper that corrupts one OT pad
-    /// (B's pad for gate 5, level 2) passes the sacrifice, but gate 5's keys differ from the dealer's and its vector
-    /// is not one-hot; every other gate still matches.
     #[test]
-    fn rejects_corrupt_helper_pad_breaks_only_that_gate() {
-        let g = AesGgm::new();
+    fn rejects_corrupt_helper_pad() {
         let sh = SHAPES[0];
         let n = 8;
         let mut cheat = |_: &mut Vec<u8>, to_b: &mut Vec<u8>| {
@@ -1589,19 +1685,7 @@ mod tests {
             to_b[5 * per + off] ^= 0x40;
         };
         let (oa, ob, _) = run_local_with(sh, 0, n, seeds(5), true, Some(&mut cheat));
-        let (oa, ob) = (oa.expect("pads are not sacrificed"), ob.expect("pads are not sacrificed"));
-        let k = 1usize << sh.k_bits;
-        for gi in 0..n {
-            let (k0, k1) = dealer_ref(&g, sh, &oa[gi], &ob[gi]);
-            let nonzero = sum_full(&g, &oa[gi], &ob[gi])[..k].iter().filter(|&&v| v != 0).count();
-            if gi == 5 {
-                assert_ne!(oa[gi].key, k0);
-                assert!(nonzero > 1, "corrupted gate still one-hot");
-            } else {
-                assert_eq!((oa[gi].key.clone(), ob[gi].key.clone()), (k0, k1), "gate {gi}");
-                assert_eq!(nonzero, 1);
-            }
-        }
+        assert_eq!((oa.err(), ob.err()), (Some(DkgAbort::CandidateMismatch), Some(DkgAbort::CandidateMismatch)));
     }
 
     /// Tooth for the sacrifice: a helper that adds 1 to B's `Z_{2^128}` share of one mask-bit product (gate 2, the
@@ -1620,7 +1704,7 @@ mod tests {
             to_b[o..o + 16].copy_from_slice(&v.to_le_bytes());
         };
         let (ra, rb, _) = run_local_with(sh, 0, n, seeds(6), true, Some(&mut |_: &mut Vec<u8>, b: &mut Vec<u8>| cheat(b)));
-        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort), Some(DkgAbort)));
+        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort::SacrificeFailed), Some(DkgAbort::SacrificeFailed)));
         let (wa, wb, _) = run_local_with(sh, 0, n, seeds(6), false, Some(&mut |_: &mut Vec<u8>, b: &mut Vec<u8>| cheat(b)));
         let (wa, wb) = (wa.expect("weakened accepts"), wb.expect("weakened accepts"));
         let k = 1usize << sh.k_bits;
@@ -1646,7 +1730,7 @@ mod tests {
             to_b[o..o + 8].copy_from_slice(&v.to_le_bytes());
         };
         let (ra, rb, _) = run_local_with(sh, 0, n, seeds(7), true, Some(&mut |_: &mut Vec<u8>, b: &mut Vec<u8>| cheat(b)));
-        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort), Some(DkgAbort)));
+        assert_eq!((ra.err(), rb.err()), (Some(DkgAbort::SacrificeFailed), Some(DkgAbort::SacrificeFailed)));
         let (wa, wb, _) = run_local_with(sh, 0, n, seeds(7), false, Some(&mut |_: &mut Vec<u8>, b: &mut Vec<u8>| cheat(b)));
         let (wa, wb) = (wa.unwrap(), wb.unwrap());
         let k = 1usize << sh.k_bits;
@@ -1660,39 +1744,21 @@ mod tests {
             assert_eq!(full[2 * k + alpha] == fp61_mul(r_low, r_low), gi != 1, "gate {gi}");
         }
     }
-    /// Selective failure by a malicious evaluator (open, not prevented): `A` corrupts only OT candidate 0 at the top
-    /// GGM level. `B` reads the candidate indexed by its own share bit, so a gate's keys break exactly when that bit
-    /// is 0. The test reads the breakage per gate from the keys; a real run gives `A` one accept/reject per check
-    /// (the one-hot check opens one summed residual), so `A` attacks one gate and learns that gate's top point bit,
-    /// with its own share, from abort or survival; on survival the mask is used on a real input with that bit known
-    /// to `A`. This test passes against the current construction; a fix must make it fail.
     #[test]
-    fn evaluator_corrupting_one_ot_candidate_learns_the_point_bit() {
-        let g = AesGgm::new();
+    fn rejects_corrupted_ot_candidate_independently_of_point_bit() {
         let sh = SHAPES[0];
-        let n = 64;
-        let base = 0x5e1ec7_u64;
-        *OT_CHEAT.lock().unwrap() = Some((base, 0, 0));
-        let (oa, ob, _) = run_local_with(sh, base, n, seeds(41), true, None);
-        *OT_CHEAT.lock().unwrap() = None;
-        let (oa, ob) = (oa.expect("no DKG check covers the OT candidates"), ob.expect("no DKG check covers the OT candidates"));
-        let shares: Vec<(usize, bool)> = std::mem::take(&mut *OT_CHEAT_SHARES.lock().unwrap());
-        assert_eq!(shares.len(), n);
-        let k = 1usize << sh.k_bits;
-        let (mut broken, mut learned) = (0, 0);
-        for &(gi, ma) in &shares {
-            let rmask = (1u64 << sh.ring_bits()) - 1;
-            let r = (oa[gi].r_share as u64 + ob[gi].r_share as u64) & rmask;
-            let alpha = (k - (r >> sh.frac_bits) as usize) & (k - 1);
-            let top = (alpha >> (sh.k_bits - 1)) & 1 == 1;
-            let (k0, _) = dealer_ref(&g, sh, &oa[gi], &ob[gi]);
-            let is_broken = oa[gi].key != k0;
-            broken += is_broken as usize;
-            // A's guess: B's bit is the corrupted index (0) iff the gate broke.
-            let guess = ma ^ !is_broken;
-            learned += (guess == top) as usize;
+        let sd = seeds(41);
+        let pk = PairKeys::new(&sd.bh);
+        for index in 0..2 {
+            for choice in 0..2 {
+                let base = (0x5e1ec7..).find(|&gate| {
+                    prefix_input(&pk, gate, sh.depth()).bits >> (sh.depth()-1) == choice
+                }).unwrap();
+                *OT_CHEAT.lock().unwrap() = Some((base, 0, index));
+                let (a, b, _) = run_local_with(sh, base, 1, sd, true, None);
+                *OT_CHEAT.lock().unwrap() = None;
+                assert_eq!((a.err(), b.err()), (Some(DkgAbort::CandidateMismatch), Some(DkgAbort::CandidateMismatch)));
+            }
         }
-        assert_eq!(learned, n, "the attacker should recover every gate's top point bit");
-        assert!((n / 4..=3 * n / 4).contains(&broken), "{broken} of {n} gates broke");
     }
 }

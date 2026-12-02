@@ -133,7 +133,7 @@ pub struct ModeBActive {
     pub fingerprint_bytes: usize,
     /// Batches issued under this key: every batch gets fresh noise, pads, masks and `A`.
     batches: u64,
-    rows_used: u64,
+    rows_used: std::sync::Arc<super::protocol_api::xof::RowLedger>,
 }
 
 impl ModeBActive {
@@ -159,7 +159,8 @@ impl ModeBActive {
             fingerprint_bytes += fp.bytes();
             fps[owner] = Some((fp, key));
         }
-        Self { me, k, n, key_id, w_digest, s, hint, fps, fingerprint_bytes, batches: 0, rows_used: 0 }
+        let rows_used = super::protocol_api::xof::key_row_budget("coheld-bonsai", &[p.pair_seed(next(me)), p.pair_seed(prev(me)), key_id], false);
+        Self { me, k, n, key_id, w_digest, s, hint, fps, fingerprint_bytes, batches: 0, rows_used }
     }
 
     fn fp(&self, owner: usize) -> &(Fingerprint, FpKey) {
@@ -170,8 +171,7 @@ impl ModeBActive {
     /// two encryptions reuse them.
     pub fn next_batch(&mut self, p: &Party, t_rows: usize, seed_a: &Digest) -> BatchCtx {
         // Every batch is `t_rows` Matrix-LWE samples under this key: charge them before any work.
-        let used = self.rows_used.checked_add(t_rows as u64).filter(|&u| u <= SAMPLE_CAP5).unwrap_or_else(|| p.reject("mode-b sample budget", Reject::SampleBudget));
-        self.rows_used = used;
+        self.rows_used.charge(t_rows as u64, SAMPLE_CAP5).unwrap_or_else(|_| p.reject("mode-b sample budget", Reject::SampleBudget));
         let batch = self.batches;
         self.batches += 1;
         BatchCtx { key_id: self.key_id, seed_a: *seed_a, batch, t: t_rows }

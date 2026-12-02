@@ -60,6 +60,25 @@ pub enum SeedSource<'a> {
     FixedForBenchmark(&'a [u8]),
 }
 
+pub use hfhss_benches::row_ledger::RowLedger;
+
+/// Keep the count with the derivation secret across key objects, processes and restarts.
+/// A configured state directory also makes deterministic benchmark keys durable.
+pub fn key_row_budget(label: &str, derivation: &[Digest], benchmark: bool) -> std::sync::Arc<RowLedger> {
+    use hfhss_benches::row_ledger::state_dir;
+    let mut h = Ts::new(ds::KEYGEN);
+    h.absorb(b"dark-pouw/key-row-budget/v1");
+    for part in derivation { h.absorb(part); }
+    let id = h.digest();
+    if let Some(dir) = state_dir() { return RowLedger::shared_at(dir, label, &id); }
+    if benchmark { return RowLedger::ephemeral_for_test(label, &id); }
+    let dir = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))
+        .expect("configure the sample ledger state directory").join("hfhss/rows");
+    std::fs::create_dir_all(&dir).expect("create sample ledger directory");
+    RowLedger::shared_at(&dir, label, &id)
+}
+
 impl SeedSource<'_> {
     pub fn draw(&self, label: &[u8]) -> Digest {
         match self {
@@ -326,6 +345,29 @@ pub fn merkle_verify(root: &Digest, leaf: Digest, mut idx: usize, path: &[Digest
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_sample_budget_survives_a_process_restart() {
+        const TEST: &str = "xof::tests::key_sample_budget_survives_a_process_restart";
+        const PHASE: &str = "HFHSS_TEST_LEDGER_PHASE";
+        if let Ok(phase) = std::env::var(PHASE) {
+            let ledger = key_row_budget("restart-test", &[[4; 32]], false);
+            assert!(ledger.is_durable());
+            match phase.as_str() {
+                "first" => assert_eq!(ledger.charge(7, 7), Ok(7)),
+                "second" => assert_eq!(ledger.charge(1, 7), Err(7)),
+                _ => panic!("invalid ledger test phase"),
+            }
+            return;
+        }
+        let suffix = u64::from_le_bytes(from_os_rng()[..8].try_into().unwrap());
+        let dir = std::env::temp_dir().join(format!("sample-ledger-{suffix:x}"));
+        let run = |phase: &str| std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST]).env("XDG_STATE_HOME", &dir).env(PHASE, phase).status().unwrap().success();
+        let ok = run("first") && run("second");
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(ok);
+    }
 
     #[test]
     fn merkle_path_matches_tree_shape() {

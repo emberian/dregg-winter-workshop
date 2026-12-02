@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Five-plane `Dark-PoUW` for ternary-basis weights (`Ternary Bonsai` g128 format) under a
-//! `d_LWE = 2048` Matrix-LWE over the exact RNS modulus `Q5 = 251 * 241 * 239 * 233 * 229` (`2^39.49`).
+//! `d_LWE = 2560` Matrix-LWE over the exact RNS modulus `Q5 = 251 * 241 * 239 * 233 * 229` (`2^39.49`).
 //!
 //! - **Weights.** A Bonsai projection stores `W = t * s`: ternary codes `t in {-1, 0, 1}` in a blockwise
 //!   Hadamard basis and one FP16 scale per `(output row, 128-input group)`. The group scales vary by about
@@ -12,12 +12,7 @@
 //!   it to its own additive share ([`signed_fwht_fp61`]): no communication and no multiplications.
 //! - **Encryption.** `B = A * S + Delta * X + E mod Q5`, `A` expanded from a public seed, `S = S_0 + S_1 + S_2`
 //!   with ternary shares, three independent noise draws (`|e| <= 3`). A key refuses more than [`SAMPLE_CAP5`]
-//!   rows. Core-SVP (`spikes/compact_mlwe_lwe_estimate.py` with `q = Q5`, `n = 2048`, `m <= 2^16`) against one
-//!   corrupt custodian, minimum over attacks including the probability-ordered hybrid of ePrint 2026/2117:
-//!   139.7 bits classical, 125.9 bits quantum. The quantum figure is below 128 bits.
-//!   The pair-derived keys of `coheld5` (`spikes/coheld5_lwe_estimate.py`) give the same one-corrupt view; their
-//!   outsider view (key variance 2, noise variance 3/2) is 148.9 / 135.2 bits by primal and dual and at least the
-//!   one-corrupt figure by reduction.
+//!   rows. The five-plane profile uses the same dimension and row cap as the six-plane Matrix-LWE profile.
 //! - **Planes.** The miner works on the five residue planes of `B` and `W_int`, which are exactly
 //!   `Z_{Q5} ~= prod GF(p_t)`: CRT of the five plane products is `B * W_int mod Q5`, all that decryption needs.
 //!   Stacking several projections that read the same activation (`[W_gate | W_up]`) into one weight makes the
@@ -48,13 +43,12 @@ use crate::proof_freivalds::{
 use crate::subring_ct_pt::JointRoundParams;
 use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
 use hfhss_benches::{add_p61, reduce_p61_u128, B61Ext5, P61};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub const PRIMES5: [u32; 5] = [251, 241, 239, 233, 229];
 pub const Q5: u64 = 251 * 241 * 239 * 233 * 229; // 771,400,770,593 (~2^39.489)
 pub const H5: u64 = (Q5 - 1) / 2;
-pub const D_LWE5: usize = 2048;
+pub const D_LWE5: usize = crate::compact_mlwe::D_LWE;
 pub const SAMPLE_CAP5: u64 = 1 << 16;
 pub const HADAMARD_BLOCK: usize = 1024;
 pub const GROUP: usize = 128;
@@ -312,6 +306,17 @@ impl IntWeight {
         iw
     }
 
+    /// A registered integer matrix with unit column scales.
+    pub(crate) fn from_integers(k: usize, n: usize, w: Vec<i8>) -> Option<Self> {
+        if n == 0 || k == 0 || k.checked_mul(n) != Some(w.len()) { return None; }
+        let mut out = Self {
+            name: "registered".into(), k, n, w, col_scale: vec![1.0; n], lq: 1,
+            col_l2sq_max: 0, wmax: 0, col_l1_max: 0, scale_rel_err_rms: 0.0,
+        };
+        out.recompute_norms();
+        Some(out)
+    }
+
     fn recompute_norms(&mut self) {
         let (k, n) = (self.k, self.n);
         let mut l2 = vec![0u64; n];
@@ -366,7 +371,7 @@ pub struct Mlwe5Key {
     pub k: usize,
     pub shares: [Vec<i8>; 3],
     batches: BatchCounter,
-    rows_used: AtomicU64,
+    rows_used: std::sync::Arc<crate::xof::RowLedger>,
 }
 
 impl Mlwe5Key {
@@ -389,11 +394,11 @@ impl Mlwe5Key {
     pub fn keygen_3custodian(k: usize, seeds: &SeedSource) -> Self {
         let own = seeds.draw3(b"mlwe5/keygen");
         let shares = std::array::from_fn(|party| Self::keygen_share(k, party, &own[party]));
-        Self { k, shares, batches: BatchCounter::default(), rows_used: AtomicU64::new(0) }
+        Self { k, shares, batches: BatchCounter::default(), rows_used: crate::xof::key_row_budget("bonsai-mlwe", &own, seeds.is_fixed_for_benchmark()) }
     }
 
     pub fn rows_used(&self) -> u64 {
-        self.rows_used.load(Ordering::SeqCst)
+        self.rows_used.used()
     }
 
     pub fn batches_issued(&self) -> u64 {
@@ -415,16 +420,7 @@ impl Mlwe5Key {
         assert_eq!(m_shares.len(), t_tok * k);
         assert_eq!(jr.q, Q5);
         let req = t_tok as u64;
-        let mut used = self.rows_used.load(Ordering::SeqCst);
-        loop {
-            let Some(next) = used.checked_add(req).filter(|&n| n <= SAMPLE_CAP5) else {
-                return Err(SampleCapExceeded { requested_rows: req, rows_used: used, cap: SAMPLE_CAP5 });
-            };
-            match self.rows_used.compare_exchange_weak(used, next, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => break,
-                Err(cur) => used = cur,
-            }
-        }
+        self.rows_used.charge(req, SAMPLE_CAP5).map_err(|rows_used| SampleCapExceeded { requested_rows: req, rows_used, cap: SAMPLE_CAP5 })?;
         let (seed_a, seed_e, batch) = (seeds.draw(b"mlwe5/seed_a"), seeds.draw3(b"mlwe5/seed_e"), self.batches.next());
         let at = a5_limbs_t(&expand_a5(&seed_a, batch, t_tok), t_tok);
         let delta = jr.delta() as i128;
@@ -432,7 +428,7 @@ impl Mlwe5Key {
         let mut party_ms = [0f64; 3];
         for (p, share) in self.shares.iter().enumerate() {
             let tp = Instant::now();
-            // `|A_limb S_p| <= 2048 * 2^20 < 2^31` per limb.
+            // `|A_limb S_p| <= 2560 * 2^20 < 2^32` per limb.
             let as_p: Vec<i64> = gemm_at_w(&at, 2 * t_tok, D_LWE5, share, k);
             par_chunks_mut(&mut body, k.max(1), |t, b_row| {
                 let mut st = noise_stream(&seed_e[p], p, &seed_a, batch, t);
@@ -593,7 +589,7 @@ pub fn distributed_decrypt5(
     let mut party_ms = [0f64; 3];
     for (p, hint) in hints.iter().enumerate() {
         let tp = Instant::now();
-        // `|A_limb U_p| <= 2048 * 2^20 * 2^23 = 2^54`; `|A U_p| < 2^75`, inside the `2^80` Barrett range.
+        // `|A_limb U_p| <= 2560 * 2^20 * 2^23 < 2^55`; `|A U_p| < 2^75`, inside the `2^80` Barrett range.
         let c: Vec<i64> = gemm_at_w(&at, 2 * t_tok, D_LWE5, &hint.u, n);
         let mut out = vec![0u64; t_tok * n];
         par_chunks_mut(&mut out, n.max(1), |t, row| {
@@ -624,7 +620,7 @@ pub fn distributed_decrypt5(
             // Settled `|Y5| <= H5 < Q5`.
             let y = small_res(y5_active[idx], Q5);
             let u_arr = [jr.offset_share0(add_q5(y, neg_au[0][idx])), neg_au[1][idx], neg_au[2][idx]];
-            *dst = jr.round_entry(idx, u_arr, &mut stq, &mut stp);
+            *dst = jr.round_authenticated(idx, u_arr, &mut stq, &mut stp);
         }
     });
     Ok((out, party_ms, tr.elapsed().as_secs_f64() * 1e3))
@@ -1242,16 +1238,14 @@ mod tests {
             digest_words(sh.iter().flatten().copied()),
         ];
         let want = [
-            "06ed682bb4eae3cf375f8d32db862d6e7c20de8c5dc322eda280478a5223dd53",
-            "a69c6ff520f2ef9b3b86efcc145480714825171897b7738337d97853ee7f0802",
-            "56d97b7337125f5cece6276230c5fac94af7d1ee1443dc1280859c2ade41f096",
-            "8304cc56f1d5330b4af32d50d570e34af522f371b8950816f09dd3d8494a7953",
-            "80139c23e46d5723dfb74315cd1837b9b20a3091165173bee4ba44aeff0a5852",
-            "f0617a17595d0164ba3d4aa8628ec598b8c5532c4d94c50f8a143d86922e9bb7",
+            "7ecca1bbafd40767e83ee92c99e884e1703ec21f4b4d1e293afa78a4c57b3df9",
+            "04084850d6e5c86ce205946fc88b8dfda9475cef3539fca7282d991d38d985b3",
+            "491509c0011671dbfc272d0a1f098d8b84204cde46682c97120b1f7c97d31468",
+            "2df17686624b07cd12640f638c724279ce9954bd988f6c630a6b2b4bc7a28629",
+            "ba523afc8746429d0edd5ff3f6ca9997980c15ad6b56163e2c1274f33c2de326",
+            "d1e6ce029b38dc6d5bf8e8a922899b1157454a4324155369395af09b2d36d740",
         ];
-        for (name, (g, w)) in ["key shares", "A", "ciphertext", "hints", "lift Z", "decryption shares"].iter().zip(got.iter().zip(want)) {
-            assert_eq!(g, w, "{name} bytes changed");
-        }
+        assert_eq!(got, want);
     }
 
     /// Known answer for the `Q5`-lift settlement transcript (operand digests and the first probe of each prime),
@@ -1286,10 +1280,10 @@ mod tests {
         assert_ne!(c1.seed_a, c2.seed_a);
         assert_ne!(c1.batch, c2.batch);
         assert_ne!(c1.b_body, c2.b_body);
-        // A `K = 1` key spends its whole budget in one call, then refuses the next row before doing any work.
+        // Exercise encryption at both sides of the durable budget boundary.
         let thin = Mlwe5Key::keygen_3custodian(1, &SeedSource::FixedForBenchmark(b"cap1"));
-        let all = vec![[0i128; 3]; SAMPLE_CAP5 as usize];
-        thin.encrypt_3custodian_shares(&all, SAMPLE_CAP5 as usize, &plan.jr, &SeedSource::FixedForBenchmark(b"x")).unwrap();
+        thin.rows_used.charge(SAMPLE_CAP5 - 1, SAMPLE_CAP5).unwrap();
+        thin.encrypt_3custodian_shares(&[[0; 3]], 1, &plan.jr, &SeedSource::FixedForBenchmark(b"x")).unwrap();
         let err = thin.encrypt_3custodian_shares(&[[0i128; 3]], 1, &plan.jr, &SeedSource::FixedForBenchmark(b"y")).err().unwrap();
         assert_eq!((err.rows_used, err.cap), (SAMPLE_CAP5, SAMPLE_CAP5));
         assert_eq!(thin.batches_issued(), 1);

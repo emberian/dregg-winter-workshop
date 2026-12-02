@@ -103,23 +103,11 @@ fn pcg_err(e: crate::silent_pcg::PcgError) -> io::Error {
     invalid(&format!("{e:?}"))
 }
 
-fn fp_from(b: &[u8]) -> io::Result<Vec<u64>> {
-    if b.len() % 8 != 0 {
-        return Err(invalid("fp slice len"));
-    }
-    let out: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-    if out.iter().any(|&v| v >= P61) {
-        return Err(invalid("non-canonical fp"));
-    }
-    Ok(out)
-}
+use crate::field::decode_fps as fp_from;
 
 /// `<a, b>` in `F_p61` (16 products per `u128` reduction).
 fn canonical_ext(bytes: &[u8]) -> io::Result<Ext5> {
-    if bytes.len() != 40 || bytes.chunks_exact(8).any(|c| u64::from_le_bytes(c.try_into().unwrap()) >= P61) {
-        return Err(invalid("non-canonical extension element"));
-    }
-    Ok(Ext5::from_bytes(bytes))
+    Ok(Ext5::from_bytes(bytes)?)
 }
 
 fn sum_canonical_ext(parts: &[Vec<u8>]) -> io::Result<Ext5> {
@@ -966,46 +954,35 @@ impl ErasureReceipt {
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        Self::try_from_bytes(b).ok()
+    }
+
+    pub fn try_from_bytes(b: &[u8]) -> Result<Self, field::DecodeError> {
         if b.len() != ERASURE_RECEIPT_BYTES {
-            return None;
+            return Err(field::DecodeError::InvalidLength);
         }
-        let realm = u64::from_le_bytes(b[0..8].try_into().ok()?);
-        let target = u64::from_le_bytes(b[8..16].try_into().ok()?);
-        let mut commits = [[0u8; 32]; 3];
-        let mut pi = [[Ext5::ZERO; 4]; 3];
-        let mut transcript_tags = [[0u8; 32]; 3];
-        let mut off = 16;
-        for i in 0..3 {
-            commits[i] = b[off..off + 32].try_into().ok()?;
-            off += 32;
-            for k in 0..4 {
-                let raw = &b[off..off + 40];
-                if raw.chunks_exact(8).any(|c| u64::from_le_bytes(c.try_into().unwrap()) >= P61) {
-                    return None;
-                }
-                pi[i][k] = Ext5::from_bytes(raw);
-                off += 40;
-            }
-            transcript_tags[i] = b[off..off + 32].try_into().ok()?;
-            off += 32;
-        }
+        let core = crate::revocable_custody::RevocationProof::try_from_bytes(&b[..ERASURE_RECEIPT_CORE_BYTES])?;
+        let mut off = ERASURE_RECEIPT_CORE_BYTES;
         let mut prev_commits = [[0u8; 32]; 3];
         for c in &mut prev_commits {
-            *c = b[off..off + 32].try_into().ok()?;
+            *c = b[off..off + 32].try_into()?;
             off += 32;
         }
         let mut custodian_pks = [[0u8; 32]; 3];
         for pk in &mut custodian_pks {
-            *pk = b[off..off + 32].try_into().ok()?;
+            *pk = b[off..off + 32].try_into()?;
             off += 32;
         }
         let mut signatures = [[0u8; 64]; 3];
         for sig in &mut signatures {
-            *sig = b[off..off + 64].try_into().ok()?;
+            *sig = b[off..off + 64].try_into()?;
             off += 64;
         }
         debug_assert_eq!(off, ERASURE_RECEIPT_BYTES);
-        Some(Self { realm, target, prev_commits, commits, pi, transcript_tags, custodian_pks, signatures })
+        Ok(Self {
+            realm: core.realm, target: core.target, commits: core.commits, pi: core.pi,
+            transcript_tags: core.transcript_tags, prev_commits, custodian_pks, signatures,
+        })
     }
 
     pub fn to_dcbor(&self) -> Vec<u8> {
@@ -1522,7 +1499,7 @@ impl PlasticCustodian {
             if cb.len() != 8 {
                 return Ok(None);
             }
-            c_open = field::add(c_open, fp_from(cb)?[0]);
+            c_open = field::add(c_open, field::decode_fp(cb)?);
         }
         if c_open != 0 {
             return Ok(None);
@@ -1643,8 +1620,7 @@ impl PlasticCustodian {
             if cb.len() != 8 {
                 return Ok(None);
             }
-            let value = u64::from_le_bytes(cb[..8].try_into().unwrap());
-            if value >= P61 { return Ok(None); }
+            let value = field::decode_fp(cb)?;
             c_open = field::add(c_open, value);
         }
         if c_open != 0 {
@@ -1685,6 +1661,7 @@ impl PlasticCustodian {
             let mut u_open = vec![0u64; n_cands];
             for ub in &u_all_b {
                 let v = fp_from(ub)?;
+                if v.len() != n_cands { return Err(invalid("query output mask length")); }
                 for j in 0..n_cands {
                     u_open[j] = field::add(u_open[j], v[j]);
                 }
@@ -2330,10 +2307,7 @@ impl PlasticOwner {
             commits[i] = revoke_field(&mut fields)?;
             for element in &mut pi[i] {
                 let raw: [u8; 40] = revoke_field(&mut fields)?;
-                if raw.chunks_exact(8).any(|c| u64::from_le_bytes(c.try_into().unwrap()) >= P61) {
-                    return Err(invalid("non-canonical erasure fingerprint"));
-                }
-                *element = Ext5::from_bytes(&raw);
+                *element = Ext5::from_bytes(&raw)?;
             }
             transcript_tags[i] = revoke_field(&mut fields)?;
             custodian_pks[i] = revoke_field(&mut fields)?;

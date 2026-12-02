@@ -98,15 +98,17 @@ impl Au2Ext {
 
 /// Abort on a received word that is not a reduced element of its plane: an honest sender only sends reduced words,
 /// and an unreduced one would take the receiver's field arithmetic outside its exact domain.
-fn check_words(v: &[u64], bound: u64, what: &str) {
-    if let Some(i) = v.iter().position(|&w| w >= bound) {
-        panic!("malformed {what}: word {i} = {} is not reduced", v[i]);
+fn check_words(v: &[u64], bound: u64, _what: &str) {
+    if v.iter().any(|&w| w >= bound) {
+        wire_value::<()>(Err(WireError::UnreducedElement));
     }
 }
 
 /// [`check_words`] for a message laid out as consecutive runs of `(length, plane bound)`.
 pub(super) fn check_layout(v: &[u64], runs: &[(usize, u64)], what: &str) {
-    assert_eq!(v.len(), runs.iter().map(|r| r.0).sum::<usize>(), "malformed {what}: length {}", v.len());
+    if runs.iter().try_fold(0usize, |sum, r| sum.checked_add(r.0)) != Some(v.len()) {
+        wire_value::<()>(Err(WireError::InvalidLength));
+    }
     let mut at = 0;
     for &(k, b) in runs {
         check_words(&v[at..at + k], b, what);
@@ -356,7 +358,7 @@ impl Party {
         send.extend(qadd(&mq, &kq));
         send.extend_from_slice(extra);
         let r = self.net.exchange(vec![(other, enc_u64(&send))], &[d, other], Traffic::Online);
-        let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
+        let (fd, th) = (wire_value(dec_words(&r[0])), wire_value(dec_words(&r[1])));
         if lead {
             check_layout(&fd, &[(n, P61), (n, M61), (n, P61), (n, M61)], "open2 hand-over");
         } else {
@@ -683,7 +685,7 @@ impl Party {
         }
         let lead = me == a;
         let other = if lead { b } else { a };
-        let msg = if lead { Vec::new() } else { dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()) };
+        let msg = if lead { Vec::new() } else { wire_value(dec_words(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap())) };
         if !lead {
             let per = (4 * kk - 2) * n;
             check_layout(&msg, &[(per, P61), (per, M61)], "power tuples");
@@ -876,7 +878,7 @@ impl Party {
         }
         let lead = me == a;
         let other = if lead { b } else { a };
-        let off = if lead { Vec::new() } else { dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()) };
+        let off = if lead { Vec::new() } else { wire_value(dec_words(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap())) };
         if !lead {
             check_layout(&off, &[(4 * n + m, P61), (4 * n + m, M61)], "product tuples");
         }
@@ -888,7 +890,7 @@ impl Party {
         let mut xs = x.clone();
         let mut ys = y.clone();
         if lead {
-            let v = dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            let v = wire_value(dec_words(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap()));
             check_layout(&v, &[(2 * n + 2 * m, P61), (2 * n + 2 * m, M61)], "product hand-over");
             let mut at = 0;
             let mut fold = |dst: &mut Vec<u64>, q: bool| {
@@ -927,7 +929,7 @@ impl Party {
         if lead && self.fire("mul2_open") {
             ef[0] = FP::add(ef[0], TAMPER_DELTA);
         }
-        let th = dec_u64(&self.net.exchange(vec![(other, enc_u64(&ef))], &[other], Traffic::Online).pop().unwrap());
+        let th = wire_value(dec_words(&self.net.exchange(vec![(other, enc_u64(&ef))], &[other], Traffic::Online).pop().unwrap()));
         let w = 2 * n + m;
         check_layout(&th, &[(w, P61), (w, M61)], "product opening half");
         let sum = |o: usize, k: usize, q: bool| -> Vec<u64> { (o..o + k).map(|i| if q { FQ::add(ef[i], th[i]) } else { FP::add(ef[i], th[i]) }).collect() };
@@ -1111,7 +1113,7 @@ impl Party {
         send.extend(qadd(&mq, &kq));
         send.extend_from_slice(extra);
         let r = self.net.exchange(vec![(other, enc_u64(&send))], &[d, other], Traffic::Online);
-        let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
+        let (fd, th) = (wire_value(dec_words(&r[0])), wire_value(dec_words(&r[1])));
         if lead {
             check_layout(&fd, &[(n, P61), (n, M61), (n, P61), (n, M61), (n, P61), (n, M61)], "open2_ext2 hand-over");
         } else {
@@ -1356,7 +1358,7 @@ impl Party {
         }
         let lead = me == a;
         let other = if lead { b } else { a };
-        let msg = if lead { Vec::new() } else { dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()) };
+        let msg = if lead { Vec::new() } else { wire_value(dec_words(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap())) };
         if !lead {
             let per = (6 * kk - 2) * n;
             check_layout(&msg, &[(per, P61), (per, M61)], "power tuples ext2");

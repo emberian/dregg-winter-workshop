@@ -13,7 +13,7 @@ use dark_pouw::compact_mlwe::{
 use dark_pouw::ring_fhe::{keygen_filtered, RingCtx, SeededActCt, KEYGEN_MAX_L1};
 use dark_pouw::subring_ct_pt::{
     assert_dec_noise_budget, dec_noise_tail_log2, keygen_pt6, keygen_pt6_3custodian, SeededPt6ActCt, SubringPt6Ctx,
-    DEC_FAIL_LOG2_MAX, DEC_INTEGER_MASK_SPLITS, DEC_MSG_MAX, DEC_MSG_MIN, DELTA_PT6, PRIMES6_PT, Q_PT6, RING_N_PT,
+    DEC_FAIL_LOG2_MAX, JointRoundParams, DEC_MSG_MAX, DEC_MSG_MIN, DELTA_PT6, PRIMES6_PT, Q_PT6, RING_N_PT,
 };
 use dark_pouw::xof::{ds, Digest, SeedSource, Ts};
 use dark_pouw::{crt_mod_p61, primes18, slice_planes};
@@ -519,13 +519,11 @@ fn custodian_3pc_threshold_rlwe_encrypt_and_distributed_decrypt_to_shares() {
 
 #[test]
 fn n6_integer_mask_slack_and_r6_noise_budget() {
-    // Every integer mask split in the joint rounding carries >= 40 bits of statistical slack.
-    for (name, mask_bits, value_bits) in DEC_INTEGER_MASK_SPLITS {
-        assert!(mask_bits >= value_bits + 40, "{name}: mask {mask_bits} b over a {value_bits} b value");
-    }
-    assert_eq!(DEC_INTEGER_MASK_SPLITS[0].2, 64 - ((Q_PT6 - 1) / 2 - 1).leading_zeros());
-    // The previous 52-bit split of `r_lo` left under 6 bits of slack and fails this bar.
-    assert!(52 < DEC_INTEGER_MASK_SPLITS[0].2 + 40);
+    let params = JointRoundParams::pt6();
+    let (stage1, stage2) = params.quotient_pad_ranges();
+    // The first mask hides at most three carries. The second hides the phase quotient.
+    assert!(stage1 / 3 >= 1u128 << 64);
+    assert!(stage2 / (1 + params.q / params.delta()) as u128 >= 1u128 << 64);
 
     // The 3-custodian rounding budget holds for the Qwen3.5 Layer-0 projections (`T = 40`) and is refused
     // where the Hoeffding bound no longer reaches `2^-64`.

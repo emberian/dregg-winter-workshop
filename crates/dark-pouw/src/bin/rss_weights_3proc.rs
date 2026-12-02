@@ -117,7 +117,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     let setup_ms = t_setup.elapsed().as_secs_f64() * 1e3;
     let weight_bytes: usize = weights.iter().map(|w| 16 * w.w.len()).sum();
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
-    let x = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?);
+    let x = dec_u64(&p.net.client.recv().map_err(|e| e.to_string())?)?;
     if x.len() != dims.t * dims.k {
         return Err(format!("input share has {} elements, expected {}", x.len(), dims.t * dims.k));
     }
@@ -318,7 +318,7 @@ fn run(dims: &Dims, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
         if &m[4..4 + tl] != b"y" {
             return Err(abort(&mut children, "unexpected opening tag".into()));
         }
-        let sv = dec_u64(&m[8 + tl..]);
+        let sv = wire_value(dec_u64(&m[8 + tl..]));
         if sv.len() != y.len() {
             return Err(abort(&mut children, format!("output share has {} elements, expected {}", sv.len(), y.len())));
         }

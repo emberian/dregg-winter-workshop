@@ -108,22 +108,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     dark_pouw::par::set_num_threads(threads);
     let t_off = Instant::now();
     let mut net = Mesh::start(id, &dir, mode_b).map_err(|e| format!("mesh: {e}"))?;
-    // Pairwise seeds: the lower id samples and sends (setup traffic, not visible to the client).
-    let mut pair = [[0u8; 32]; 3];
-    for j in 0..3 {
-        if j == id {
-            continue;
-        }
-        if id < j {
-            pair[j] = urandom32();
-            net.send_to(j, pair[j].to_vec(), Traffic::Offline);
-        } else {
-            pair[j].copy_from_slice(&net.recv_from(j, Traffic::Offline));
-        }
-    }
+    let pair = net.pair_seeds()?;
     let mut p = Party::new(net, pair, urandom32());
-    p.tamper_onehot = args.iter().any(|a| a == "--tamper-onehot") && id == 0;
-    p.tamper = arg(args, "--tamper");
+    #[cfg(feature = "fault-injection")]
+    {
+        p.tamper_onehot = args.iter().any(|a| a == "--tamper-onehot") && id == 0;
+        p.tamper = arg(args, "--tamper");
+    }
     if secret && p.tamper.as_deref() == Some("linear") {
         return Err("--tamper linear deviates in the public projection, which mode s does not run (its product deviations are rss_local, rss_forward, rss_weight_copy, rss_weight_copy_product)".into());
     }
@@ -147,6 +138,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     if !p.trunc_dual && matches!(p.tamper.as_deref(), Some("trunc_dealer" | "bias_and_hide" | "cube_tuple" | "floor_bias")) {
         return Err(format!("--tamper {} targets the old two-dealer truncation: add --trunc-dual", p.tamper.as_deref().unwrap()));
     }
+    #[cfg(feature = "fault-injection")]
     for w in arg(args, "--weaken").iter().flat_map(|w| w.split(',')) {
         match w {
             "mac" => p.checks.mac = false,
@@ -562,7 +554,7 @@ impl ZClient {
         use mpc::ring::{Arith, AuthRing, ZmExt2};
         let parse = |m: &[u8]| -> (String, u32, Vec<(u64, u64)>) {
             let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-            (String::from_utf8_lossy(&m[4..4 + tl]).to_string(), u32::from_le_bytes(m[4 + tl..8 + tl].try_into().unwrap()), ZmExt2::dec(&m[8 + tl..]))
+            (String::from_utf8_lossy(&m[4..4 + tl]).to_string(), u32::from_le_bytes(m[4 + tl..8 + tl].try_into().unwrap()), wire_value(ZmExt2::dec(&m[8 + tl..])))
         };
         let parts: Vec<_> = msgs.iter().map(|m| parse(m)).collect();
         let (tag, frac) = (parts[0].0.clone(), parts[0].1);
@@ -757,7 +749,7 @@ fn run_mode(mode: &str, threads: usize, trace: bool, x0: &[f32], t: usize, r: &R
             let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
             let tag = String::from_utf8_lossy(&m[4..4 + tl]).to_string();
             let frac = u32::from_le_bytes(m[4 + tl..8 + tl].try_into().unwrap());
-            (tag, frac, dec_u64(&m[8 + tl..]))
+            (tag, frac, wire_value(dec_u64(&m[8 + tl..])))
         };
         let (tag, frac, val) = match zc.as_mut() {
             None => {
@@ -1296,7 +1288,7 @@ fn lora_custodian_r<R: mpc::ring::AuthRing>(mut p: Party, threads: usize, spec: 
     if hdr_msg.len() != 32 {
         return Err("lora: bad dimension header".into());
     }
-    let hdr = dec_u64(&hdr_msg);
+    let hdr = dec_words(&hdr_msg)?;
     if hdr != [t as u64, k as u64, r as u64, n as u64] {
         return Err(format!("lora: client input dims {hdr:?} do not match --lora {spec}"));
     }
@@ -1526,7 +1518,7 @@ fn lora_run_r<R: mpc::ring::AuthRing>(dims: [usize; 4], threads: usize, dealer_f
         if &m[4..4 + tl] != b"y" {
             return Err(abort(&mut children, "unexpected opening tag".into()));
         }
-        let sv = R::dec(&m[8 + tl..]);
+        let sv = wire_value(R::dec(&m[8 + tl..]));
         if sv.len() != t * n {
             return Err(abort(&mut children, format!("output share has {} elements, expected {}", sv.len(), t * n)));
         }
@@ -1652,8 +1644,12 @@ fn lora_bench_main(args: &[String]) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let res = if args.iter().any(|a| a == "--custodian") {
-        custodian_main(&args)
+    let res = if net::fault_flags_disabled(&args) {
+        Err("diagnostic flags require the fault-injection feature".into())
+    } else if args.iter().any(|a| a == "--threshold-q5" || a == "--threshold-client") {
+        dark_pouw::threshold_service::run(&args)
+    } else if args.iter().any(|a| a == "--custodian") {
+        run_wire_session(|| custodian_main(&args))
     } else if args.iter().any(|a| a == "--miner") {
         let dir = PathBuf::from(arg(&args, "--dir").unwrap());
         let threads = arg(&args, "--threads").map(|s| s.parse().unwrap()).unwrap_or(3);

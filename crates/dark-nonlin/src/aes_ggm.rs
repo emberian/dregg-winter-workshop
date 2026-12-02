@@ -341,6 +341,8 @@ pub struct VdpfKey {
     pub domain_bits: usize,
     pub payload_len: usize,
     pub party: u8,
+    /// Evaluator-private permutation of the GGM prefix for jointly generated keys.
+    pub prefix_xor: Option<u32>,
     pub root_seed: [u8; 16],
     pub s_cw: Vec<[u8; 16]>,
     /// Control-bit corrections, bit `2 lvl` for the left child and `2 lvl + 1` for the right; bits at and above
@@ -371,6 +373,7 @@ impl VdpfKey {
         for &w in &self.leaf_cw {
             out.extend_from_slice(&w.to_le_bytes());
         }
+        if let Some(mask) = self.prefix_xor { out.extend_from_slice(&mask.to_le_bytes()); }
         out
     }
 
@@ -383,9 +386,16 @@ impl VdpfKey {
             return None;
         }
         let depth = domain_bits - VDPF_LEAF_BITS;
-        if cw.len() != 8 + 16 * depth + 8 * VDPF_LEAF_SLOTS * payload_len {
-            return None;
-        }
+        let len = payload_len.checked_mul(8 * VDPF_LEAF_SLOTS)?.checked_add(8 + 16 * depth)?;
+        let prefix_xor = match cw.len().checked_sub(len)? {
+            0 => None,
+            4 => {
+                let mask = u32::from_le_bytes(cw[len..].try_into().ok()?);
+                if (mask as u64) >= 1u64 << depth { return None; }
+                Some(mask)
+            }
+            _ => return None,
+        };
         let t_cw_packed = u64::from_le_bytes(cw[0..8].try_into().ok()?);
         if t_cw_packed.checked_shr(2 * depth as u32).unwrap_or(0) != 0 {
             return None;
@@ -405,7 +415,7 @@ impl VdpfKey {
             leaf_cw.push(w);
             off += 8;
         }
-        Some(Self { domain_bits, payload_len, party, root_seed, s_cw, t_cw_packed, leaf_cw })
+        Some(Self { domain_bits, payload_len, party, prefix_xor, root_seed, s_cw, t_cw_packed, leaf_cw })
     }
 }
 
@@ -460,8 +470,8 @@ pub fn vdpf_gen(g: &AesGgm, domain_bits: usize, alpha: usize, beta: &[u64], seed
         })
         .collect();
     (
-        VdpfKey { domain_bits, payload_len: l, party: 0, root_seed: r0, s_cw: s_cw.clone(), t_cw_packed, leaf_cw: leaf_cw.clone() },
-        VdpfKey { domain_bits, payload_len: l, party: 1, root_seed: r1, s_cw, t_cw_packed, leaf_cw },
+        VdpfKey { domain_bits, payload_len: l, party: 0, prefix_xor: None, root_seed: r0, s_cw: s_cw.clone(), t_cw_packed, leaf_cw: leaf_cw.clone() },
+        VdpfKey { domain_bits, payload_len: l, party: 1, prefix_xor: None, root_seed: r1, s_cw, t_cw_packed, leaf_cw },
     )
 }
 
@@ -501,6 +511,8 @@ pub fn vdpf_eval_subtree_into(g: &AesGgm, key: &VdpfKey, sub_depth: usize, node:
     let (leaves, span, l) = (1usize << sub_depth, 1usize << (sub_depth + VDPF_LEAF_BITS), key.payload_len);
     assert_eq!(out.len(), span * l);
     let VdpfScratch { seeds, ts, nl, nr, tmp, blk, words } = sc;
+    let mask = key.prefix_xor.unwrap_or(0) as usize;
+    let node = node ^ (mask >> sub_depth);
     // Walk the root-to-node path, one seed at a time.
     let (mut s, mut t) = (key.root_seed, key.party == 1);
     for lvl in 0..top {
@@ -564,7 +576,7 @@ pub fn vdpf_eval_subtree_into(g: &AesGgm, key: &VdpfKey, sub_depth: usize, node:
         let t = ts[leaf];
         let w = &words[leaf * n..(leaf + 1) * n];
         for slot in 0..VDPF_LEAF_SLOTS {
-            let x = leaf * VDPF_LEAF_SLOTS + slot;
+            let x = (leaf ^ (mask & (leaves - 1))) * VDPF_LEAF_SLOTS + slot;
             for m in 0..l {
                 let idx = slot * l + m;
                 let mut v = w[idx];

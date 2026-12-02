@@ -88,11 +88,7 @@ impl<'a> R<'a> {
         self.take(n)
     }
     pub fn fps(&mut self) -> io::Result<Vec<u64>> {
-        let bytes = self.bytes()?;
-        if bytes.len() % 8 != 0 { return Err(invalid()); }
-        let words: Vec<_> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-        if words.iter().any(|&v| v >= crate::field::P61) { return Err(invalid()); }
-        Ok(words)
+        Ok(crate::field::decode_fps(self.bytes()?)?)
     }
 }
 

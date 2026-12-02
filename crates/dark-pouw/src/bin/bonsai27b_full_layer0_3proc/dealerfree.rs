@@ -123,7 +123,7 @@ impl Party {
         if me == d {
             return None;
         }
-        let kb_cw = VdpfKey::key_bytes(sh.k_bits, sh.key_payload_len()) - 16;
+        let kb_cw = VdpfKey::key_bytes(sh.k_bits, sh.key_payload_len()) - 16 + 4;
         let mut cws = Vec::with_capacity(n * kb_cw);
         for s in &shares {
             let cw = s.key.cw_bytes();

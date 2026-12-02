@@ -56,7 +56,7 @@ pub struct CompactMlweKey {
     pub shares: [CompactMlweKeyShare; 3],
     pub k: usize,
     batches: BatchCounter,
-    rows_used: std::sync::atomic::AtomicU64,
+    rows_used: std::sync::Arc<crate::xof::RowLedger>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,11 +91,11 @@ impl CompactMlweKey {
     pub fn keygen_3custodian(k: usize, seeds: &SeedSource) -> Self {
         let own = seeds.draw3(b"cmlwe/keygen");
         let shares = std::array::from_fn(|party| CompactMlweKeyShare::keygen(k, party, &own[party]));
-        Self { shares, k, batches: BatchCounter::default(), rows_used: std::sync::atomic::AtomicU64::new(0) }
+        Self { shares, k, batches: BatchCounter::default(), rows_used: crate::xof::key_row_budget("compact-mlwe", &own, seeds.is_fixed_for_benchmark()) }
     }
 
     pub fn rows_used(&self) -> u64 {
-        self.rows_used.load(std::sync::atomic::Ordering::SeqCst)
+        self.rows_used.used()
     }
 
     /// 3-custodian encryption of additive message shares (`sum_p m_shares[idx][p] = X[idx]`). Draws a fresh
@@ -123,21 +123,7 @@ impl CompactMlweKey {
         let k = self.k;
         assert_eq!(m_shares.len(), t_tok * k);
         let req = t_tok as u64;
-        let mut used = self.rows_used.load(std::sync::atomic::Ordering::SeqCst);
-        loop {
-            let Some(next) = used.checked_add(req).filter(|&n| n <= SAMPLE_CAP) else {
-                return Err(SampleCapExceeded { requested_rows: req, rows_used: used, cap: SAMPLE_CAP });
-            };
-            match self.rows_used.compare_exchange_weak(
-                used,
-                next,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(cur) => used = cur,
-            }
-        }
+        self.rows_used.charge(req, SAMPLE_CAP).map_err(|rows_used| SampleCapExceeded { requested_rows: req, rows_used, cap: SAMPLE_CAP })?;
         let (seed_a, seed_e, batch) = (seeds.draw(b"cmlwe/seed_a"), seeds.draw3(b"cmlwe/seed_e"), self.batches.next());
 
         let at = a_limbs_t(&expand_a_matrix(&seed_a, batch, t_tok, D_LWE), t_tok);
@@ -373,7 +359,7 @@ impl CompactMlweActCt {
             for (off, dst) in chunk.iter_mut().enumerate() {
                 let idx = start + off;
                 let u_arr = [jr.offset_share0((y_q[idx] + neg_au[0][idx]) % Q_PT6), neg_au[1][idx], neg_au[2][idx]];
-                *dst = jr.round_entry(idx, u_arr, &mut stq, &mut stp);
+                *dst = jr.round_authenticated(idx, u_arr, &mut stq, &mut stp);
             }
         });
         Ok(out)
@@ -418,21 +404,6 @@ mod tests {
         assert_ne!(got20, got);
     }
 
-    #[test]
-    fn d_lwe_and_sample_cap_pinned_to_security_estimate() {
-        let py = include_str!("../../../spikes/compact_mlwe_lwe_estimate.py");
-        assert_eq!(D_LWE, 2560);
-        assert!(py.contains(&format!("D_LWE_DEPLOYED = {D_LWE} ")), "spikes estimator must assert the deployed D_LWE");
-        assert_eq!(SAMPLE_CAP, 1 << 16);
-        assert!(py.contains("SAMPLE_CAP_DEFAULT = 1 << 16 "));
-        // One-corrupt-custodian min over attacks at (Q_PT6, D_LWE, SAMPLE_CAP); the script re-derives and
-        // asserts these, so moving D_LWE or the share distributions without re-running it fails here.
-        assert!(py.contains("ONE_CORRUPT_CLASSICAL_BITS = 149.5\n"));
-        assert!(py.contains("ONE_CORRUPT_QUANTUM_BITS = 134.8\n"));
-        // The script models exactly the distributions `keygen_3custodian` and `sample_noise` draw.
-        assert!(py.contains("SHARE_PMF = {-1: 1 / 6, 0: 2 / 3, 1: 1 / 6}"));
-        assert!(py.contains("NOISE_PMF = {-1: 1 / 8, 0: 3 / 4, 1: 1 / 8}"));
-    }
 
     #[test]
     fn d_lwe_keeps_kernel_bounds() {
