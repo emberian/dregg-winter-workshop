@@ -72,19 +72,16 @@ pub(crate) struct ShardSigner {
     pub(crate) mu: Digest5,
 }
 
-/// The per-signer step program and its constraint index, shared by every shard of a batch.
-#[derive(Clone)]
-pub(crate) struct ShardCircuit {
+/// Cached immutable per-profile step program and constraint index.
+pub(crate) struct ShardProgram {
     pub(crate) program: Vec<StepOp>,
     pub(crate) unique_ops: Vec<ConstraintKind>,
     pub(crate) step_to_uid: Vec<usize>,
     pub(crate) step_c0_base: Vec<Goldilocks>,
-    pub(crate) num_signer_slots: usize,
 }
 
-impl ShardCircuit {
-    pub(crate) fn new(profile: AggSigProfile, num_signer_slots: usize) -> Self {
-        let _phase = crate::profile::span("shard_circuit_new");
+impl ShardProgram {
+    fn build(profile: AggSigProfile) -> Self {
         let program = build_signer_program(profile);
         let (unique_ops, step_to_uid, step_c0_base) = index_unique_program_ops(&program);
         Self {
@@ -92,6 +89,45 @@ impl ShardCircuit {
             unique_ops,
             step_to_uid,
             step_c0_base,
+        }
+    }
+}
+
+/// The per-signer step program and its constraint index, shared by every shard of a batch.
+#[derive(Clone)]
+pub(crate) struct ShardCircuit {
+    pub(crate) shared: alloc::sync::Arc<ShardProgram>,
+    pub(crate) num_signer_slots: usize,
+}
+
+impl core::ops::Deref for ShardCircuit {
+    type Target = ShardProgram;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+
+impl ShardCircuit {
+    pub(crate) fn new(profile: AggSigProfile, num_signer_slots: usize) -> Self {
+        let _phase = crate::profile::span("shard_circuit_new");
+        #[cfg(feature = "std")]
+        let shared = {
+            use alloc::sync::Arc;
+            use std::sync::OnceLock;
+            static CACHE: [OnceLock<Arc<ShardProgram>>; 32] =
+                [const { OnceLock::new() }; 32];
+            let slot = profile as usize;
+            if let Some(cell) = CACHE.get(slot) {
+                Arc::clone(cell.get_or_init(|| Arc::new(ShardProgram::build(profile))))
+            } else {
+                Arc::new(ShardProgram::build(profile))
+            }
+        };
+        #[cfg(not(feature = "std"))]
+        let shared = alloc::sync::Arc::new(ShardProgram::build(profile));
+        Self {
+            shared,
             num_signer_slots,
         }
     }

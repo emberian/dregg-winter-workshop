@@ -15,7 +15,9 @@ use super::field5::Fp5;
 use super::params::{DIGEST_BYTES, EXT_BYTES, Profile, SALT_BYTES, TREE_NONCE_BYTES};
 use crate::field::{Goldilocks, GoldilocksOps as _};
 use crate::sponge::{
-    cshake256_from_midstate_into, cshake256_static_midstate, turboshake256_from_midstate_into,
+    cshake256_from_midstate_50_x4, cshake256_from_midstate_50_x8, cshake256_from_midstate_into,
+    cshake256_static_midstate, turboshake256_from_midstate_50_x4,
+    turboshake256_from_midstate_50_x8, turboshake256_from_midstate_into,
     turboshake256_static_midstate,
 };
 
@@ -203,13 +205,79 @@ impl Hasher {
 /// Hash operations used by the binary Canopy multiproof traversal.
 pub trait CanopyHash<const N: usize>: Copy + Sync {
     fn node(self, index: u32, left: &[u8; N], right: &[u8; N]) -> [u8; N];
+    fn nodes_batch(self, indices: &[u32], pairs: &[([u8; N], [u8; N])], out: &mut [[u8; N]]) {
+        debug_assert_eq!(indices.len(), pairs.len());
+        debug_assert_eq!(indices.len(), out.len());
+        for ((dst, &idx), (left, right)) in out.iter_mut().zip(indices).zip(pairs) {
+            *dst = self.node(idx, left, right);
+        }
+    }
     fn root(self, stage: u8, depth: u8, top: &[u8; N]) -> [u8; N];
     fn pair_order(self, u: u64, hu: [u8; N], hs: [u8; N]) -> Option<([u8; N], [u8; N])>;
+}
+
+#[inline(always)]
+fn pack_zkhem_node(node_idx: u32, left: &Digest, right: &Digest) -> [u8; 5 + 2 * DIGEST_BYTES] {
+    let mut buf = [0u8; 5 + 2 * DIGEST_BYTES];
+    buf[0] = TAG_NODE;
+    buf[1..5].copy_from_slice(&node_idx.to_le_bytes());
+    buf[5..5 + DIGEST_BYTES].copy_from_slice(left);
+    buf[5 + DIGEST_BYTES..].copy_from_slice(right);
+    buf
 }
 
 impl CanopyHash<DIGEST_BYTES> for Hasher {
     fn node(self, index: u32, left: &Digest, right: &Digest) -> Digest {
         self.node(index, left, right)
+    }
+    fn nodes_batch(self, indices: &[u32], pairs: &[(Digest, Digest)], out: &mut [Digest]) {
+        debug_assert_eq!(indices.len(), pairs.len());
+        debug_assert_eq!(indices.len(), out.len());
+        let mut i = 0usize;
+        if qsag_asm::cpuid::probe_capabilities().avx512 {
+            while i + 8 <= indices.len() {
+                let bufs: [[u8; 105]; 8] = core::array::from_fn(|k| {
+                    pack_zkhem_node(indices[i + k], &pairs[i + k].0, &pairs[i + k].1)
+                });
+                let refs: [&[u8]; 8] = core::array::from_fn(|k| bufs[k].as_slice());
+                let digests = if self.turbo {
+                    turboshake256_from_midstate_50_x8(&TURBO_TREE_MIDSTATE, refs)
+                } else {
+                    cshake256_from_midstate_50_x8(&TREE_MIDSTATE, refs)
+                };
+                out[i..i + 8].copy_from_slice(&digests);
+                i += 8;
+            }
+        }
+        while i + 4 <= indices.len() {
+            let bufs: [[u8; 105]; 4] = core::array::from_fn(|k| {
+                pack_zkhem_node(indices[i + k], &pairs[i + k].0, &pairs[i + k].1)
+            });
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| bufs[k].as_slice());
+            let digests = if self.turbo {
+                turboshake256_from_midstate_50_x4(&TURBO_TREE_MIDSTATE, refs)
+            } else {
+                cshake256_from_midstate_50_x4(&TREE_MIDSTATE, refs)
+            };
+            out[i..i + 4].copy_from_slice(&digests);
+            i += 4;
+        }
+        let rem = indices.len() - i;
+        if rem >= 2 {
+            let bufs: [[u8; 105]; 4] = core::array::from_fn(|k| {
+                let idx = i + k.min(rem - 1);
+                pack_zkhem_node(indices[idx], &pairs[idx].0, &pairs[idx].1)
+            });
+            let refs: [&[u8]; 4] = core::array::from_fn(|k| bufs[k].as_slice());
+            let digests = if self.turbo {
+                turboshake256_from_midstate_50_x4(&TURBO_TREE_MIDSTATE, refs)
+            } else {
+                cshake256_from_midstate_50_x4(&TREE_MIDSTATE, refs)
+            };
+            out[i..i + rem].copy_from_slice(&digests[..rem]);
+        } else if rem == 1 {
+            out[i] = self.node(indices[i], &pairs[i].0, &pairs[i].1);
+        }
     }
     fn root(self, stage: u8, depth: u8, top: &Digest) -> Digest {
         self.root(stage, depth, top)
@@ -252,8 +320,24 @@ impl<const N: usize> CanopyTree<N> {
         while width >= 1 {
             let (upper, lower) = nodes.split_at_mut(2 * width);
             let children = &lower[..2 * width];
-            crate::pcs::fill_indexed(&mut upper[width..], |i| {
-                hasher.node((width + i) as u32, &children[2 * i], &children[2 * i + 1])
+            super::pcs::par_chunks_mut(&mut upper[width..], |off, part| {
+                let mut idx_buf = [0u32; 8];
+                let mut pair_buf = [([0u8; N], [0u8; N]); 8];
+                let mut pos = 0usize;
+                while pos < part.len() {
+                    let take = (part.len() - pos).min(8);
+                    for k in 0..take {
+                        let i = off + pos + k;
+                        idx_buf[k] = (width + i) as u32;
+                        pair_buf[k] = (children[2 * i], children[2 * i + 1]);
+                    }
+                    hasher.nodes_batch(
+                        &idx_buf[..take],
+                        &pair_buf[..take],
+                        &mut part[pos..pos + take],
+                    );
+                    pos += take;
+                }
             });
             width /= 2;
         }
@@ -332,9 +416,13 @@ pub(crate) fn verify_canopy<const N: usize>(
     }
     let mut active: Vec<(usize, [u8; N])> =
         sorted_leaves.iter().map(|&(i, h)| (n + i, h)).collect();
+    let mut parent_indices: Vec<u32> = Vec::with_capacity(active.len());
+    let mut pairs: Vec<([u8; N], [u8; N])> = Vec::with_capacity(active.len());
+    let mut hashed: Vec<[u8; N]> = Vec::with_capacity(active.len());
     let mut cursor = 0usize;
     for _ in 0..log_leaves {
-        let mut write = 0usize;
+        parent_indices.clear();
+        pairs.clear();
         let mut k = 0usize;
         while k < active.len() {
             let (u, hu) = active[k];
@@ -352,10 +440,16 @@ pub(crate) fn verify_canopy<const N: usize>(
             let Some((left, right)) = hasher.pair_order(u as u64, hu, hs) else {
                 return false;
             };
-            active[write] = (u >> 1, hasher.node((u >> 1) as u32, &left, &right));
-            write += 1;
+            parent_indices.push((u >> 1) as u32);
+            pairs.push((left, right));
         }
-        active.truncate(write);
+        let count = parent_indices.len();
+        hashed.resize(count, [0u8; N]);
+        hasher.nodes_batch(&parent_indices, &pairs, &mut hashed);
+        for i in 0..count {
+            active[i] = (parent_indices[i] as usize, hashed[i]);
+        }
+        active.truncate(count);
     }
     cursor == siblings.len()
         && matches!(active.as_slice(), [(1, top)] if hasher.root(stage, log_leaves as u8, top) == *root)
@@ -482,8 +576,21 @@ impl Transcript {
         if !self.charge() {
             return;
         }
-        let input = frame(&[b"ABSORB", &self.chain, label, payload]);
-        self.hasher.fs_into(&input, &mut self.chain);
+        let total = 32 + 6 + self.chain.len() + label.len() + payload.len();
+        if total <= 512 {
+            let mut buf = [0u8; 512];
+            let mut p = 0usize;
+            for f in [b"ABSORB".as_slice(), &self.chain, label, payload] {
+                buf[p..p + 8].copy_from_slice(&(f.len() as u64).to_le_bytes());
+                p += 8;
+                buf[p..p + f.len()].copy_from_slice(f);
+                p += f.len();
+            }
+            self.hasher.fs_into(&buf[..p], &mut self.chain);
+        } else {
+            let input = frame(&[b"ABSORB", &self.chain, label, payload]);
+            self.hasher.fs_into(&input, &mut self.chain);
+        }
         self.counter = 0;
     }
 
@@ -492,7 +599,16 @@ impl Transcript {
     }
 
     pub fn absorb_fp5_slice(&mut self, label: &[u8], vals: &[Fp5]) {
-        let mut bytes = Vec::with_capacity(EXT_BYTES * vals.len());
+        let byte_len = EXT_BYTES * vals.len();
+        if byte_len <= 400 {
+            let mut bytes = [0u8; 400];
+            for (dst, v) in bytes[..byte_len].as_chunks_mut::<EXT_BYTES>().0.iter_mut().zip(vals) {
+                *dst = v.to_le_bytes();
+            }
+            self.absorb(label, &bytes[..byte_len]);
+            return;
+        }
+        let mut bytes = Vec::with_capacity(byte_len);
         for v in vals {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -503,14 +619,29 @@ impl Transcript {
         if !self.charge() {
             return false;
         }
-        let input = frame(&[
-            kind,
-            &self.chain,
-            label,
-            &self.counter.to_le_bytes(),
-            &attempt.to_le_bytes(),
-        ]);
-        self.hasher.fs_into(&input, out);
+        let ctr_le = self.counter.to_le_bytes();
+        let att_le = attempt.to_le_bytes();
+        let total = 40 + kind.len() + self.chain.len() + label.len() + 16;
+        if total <= 256 {
+            let mut buf = [0u8; 256];
+            let mut p = 0usize;
+            for f in [
+                kind,
+                self.chain.as_slice(),
+                label,
+                ctr_le.as_slice(),
+                att_le.as_slice(),
+            ] {
+                buf[p..p + 8].copy_from_slice(&(f.len() as u64).to_le_bytes());
+                p += 8;
+                buf[p..p + f.len()].copy_from_slice(f);
+                p += f.len();
+            }
+            self.hasher.fs_into(&buf[..p], out);
+        } else {
+            let input = frame(&[kind, &self.chain, label, &ctr_le, &att_le]);
+            self.hasher.fs_into(&input, out);
+        }
         true
     }
 
