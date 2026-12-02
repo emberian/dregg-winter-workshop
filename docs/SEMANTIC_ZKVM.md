@@ -252,7 +252,7 @@ are standard random-oracle arguments.
 - the bit table is committed as `GF(2^320)` values, five times the `GF(2^64)` code of `BinPcs`,
   and the smallest hiding table is `2^18` bits.
 
-Idle-box timings with `-C target-cpu=native` are queued on bb2.
+Idle-box timings with `-C target-cpu=native` are queued on a dedicated 32-core EPYC host.
 
 ## 3. Coprocessors
 
@@ -708,7 +708,7 @@ Each block adds about 300 kB, nearly all of it the `F_p` descriptor's PIOP proof
 BitZ bridges; the program's gate check stays at 2,360 bytes. The cost per block is the SHA-256
 coprocessor's (section 3.3), which is where the next work is.
 
-**The XOR-AND backend** (section 3.5; hbox, i9-12900 shared at load 18–44, native build,
+**The XOR-AND backend** (section 3.5; i9-12900 workstation shared at load 18–44, native build,
 median of 5, `fb614d0`; `notes/explore-zkvm.md` has the full table). One thread:
 
 | payload | `F_p` + BitZ: prove / proof | XOR-AND: prove / proof | committed |
