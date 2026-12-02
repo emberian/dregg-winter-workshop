@@ -80,7 +80,7 @@ How long a ticket is remembered depends on what is known about it:
 |---|---|---|---|
 | `Live` | authorized, never sent | `live_ttl_s` (default 120 s), then refunded | the same ticket, no second charge |
 | `Replayable` | buffered reply received | `retention_s` (default 900 s) | the retained reply; after the window, a new send |
-| `Closed` | stream ended | `retention_s` | its closing summary (`status, bytes, complete, withheld, revoked, closed_by`); after the window, a new stream |
+| `Closed` | stream ended | `retention_s` | its closing summary (`status, bytes, complete, withheld, revoked, closed_by`, plus `error_class` after `closed_by: upstream_error`); after the window, a new stream |
 | `Withheld` | reply contained a guarded secret | `retention_s` | a refusal; after the window, a new send |
 | `Uncertain` | may have reached the upstream; outcome unknown | at least `retention_s`, **and for as long as the token that sent it could retry** | a refusal (`uncertain`), never a send |
 
@@ -93,6 +93,7 @@ How long a ticket is remembered depends on what is known about it:
 - Audit-before-effect: `Begin` is appended and synced to the `0600` audit log before any upstream I/O; if that fails the call is refused.
 - A fresh immediate send reserves its budget and starts in flight in one synced journal record. Recovery treats an in-flight ticket as uncertain. The broker checks the capability deadline again after the audit sync and before handing the request to the sender.
 - The broker writes outcome audit lines before returning. The next synced audit append or an orderly writer shutdown flushes them. They survive process termination after a successful write. A power loss can discard trailing outcome lines. The journal commits ticket outcomes independently.
+- Transport failures carry a fixed `error_class`: on a stream summary with `closed_by: upstream_error`, and on a `failed` audit record when the HTTP client reported the failure. It is one of `timeout`, `connect`, `reset` (the peer reset or aborted the connection), `closed` (the peer closed it before the message was complete), `tls`, `body` or `other`, read from the client's error kinds and the I/O and hyper causes in its source chain, never from its text. Elsewhere the field is absent, so summaries and records written without it still parse.
 
 ### 1.5 Budgets
 
