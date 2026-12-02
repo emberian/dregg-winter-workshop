@@ -33,10 +33,11 @@ codes, the WHIR protocol and quantum adversaries are not modelled in this develo
 * `RomEnvelope_AsStated`: the classical random-oracle analogue.
 
 Each formula is transcribed from the module documentation of `schedule.rs`, which cites the
-papers; none is checked against the papers here. `Unmodelled.concrete` shows that the hypotheses
-are jointly consistent under a strictly positive concrete model (unique-decoding list/MCA floor
-`1` and `2^d / |E|`, positive claim-combination RBR floor `(maxClaims + ood0) / |E|`, and the
-exact `[CDHZ25]` QROM and classical ROM envelopes).
+papers; none is checked against the papers here. `Unmodelled.consistencyWitness` is a toy
+positive-lower-bound witness (`list = 1`, `mca = udMca d`, `rbr = (maxClaims + ood0) / |E|`, plus
+the monotone `[CDHZ25]` QROM and classical ROM envelopes) showing ONLY that the external
+literature hypotheses are jointly satisfiable (do not imply `False`); it is NOT a concrete proof
+of Reed-Solomon proximity or WHIR security.
 
 Related, not linked: `Dsig.Piop.Core` defines round-by-round errors of its own public-coin
 protocols as counts (`schwartzZippel_roots_le_deg` and the `RatProb` errors built on it), and
@@ -596,28 +597,28 @@ theorem romEnvelope_mono (logT : Nat) {a b : Frac} (h : a ≤ b) :
     romEnvelope logT a ≤ romEnvelope logT b :=
   Frac.add_le_add (Frac.mul_le_mul_left _ h) (Frac.le_refl _)
 
-/-- Concrete positive RBR soundness floor of a WHIR schedule: `(maxClaims + ood0) / |E|` whenever
-the schedule has at least one round (the mandatory round-0 claim-combination error at list size
-`≥ 1`). -/
-def concreteFloorRbr (s : Schedule) : Frac :=
+/-- Toy lower-bound RBR floor `(maxClaims + ood0) / |E|` used solely inside
+`Unmodelled.consistencyWitness` to witness satisfiability of the external literature hypotheses
+(NOT a proof of WHIR RBR soundness). -/
+def toyFloorRbr (s : Schedule) : Frac :=
   if s.rounds.isEmpty then 0 else overE (maxClaims + s.ood0)
 
-/-- Concrete positive `[CDHZ25]` QROM soundness bound evaluated at `concreteFloorRbr s` (including
-the 400-bit Merkle BHT term `6380 t^3 / 2^400`). -/
-def concreteFloorQrom (s : Schedule) (logT : Nat) : Frac :=
-  qromEnvelope logT (challengeRounds s) (concreteFloorRbr s)
+/-- Toy `[CDHZ25]` QROM envelope evaluated at `toyFloorRbr s` (consistency witness only). -/
+def toyFloorQrom (s : Schedule) (logT : Nat) : Frac :=
+  qromEnvelope logT (challengeRounds s) (toyFloorRbr s)
 
-/-- Concrete positive classical ROM soundness bound evaluated at `concreteFloorRbr s` (including
-the 400-bit Merkle collision term `4 t^2 / 2^400`). -/
-def concreteFloorRom (s : Schedule) (logT : Nat) : Frac :=
-  romEnvelope logT (concreteFloorRbr s)
+/-- Toy classical ROM envelope evaluated at `toyFloorRbr s` (consistency witness only). -/
+def toyFloorRom (s : Schedule) (logT : Nat) : Frac :=
+  romEnvelope logT (toyFloorRbr s)
 
-/-- **Strictly positive concrete consistency model (`Unmodelled.concrete`).** Replaces the
-vacuous all-zero witness with real positive lower bounds across all five fields: list size `1`,
-unique-decoding MCA floor `2^d / |E|`, round-0 claim-combination RBR floor `(maxClaims + ood0) / |E|`,
-and the exact `[CDHZ25]` QROM and classical ROM envelopes. -/
-def Unmodelled.concrete : Unmodelled :=
-  ⟨fun _ _ _ => 1, fun d _ _ => udMca d, concreteFloorRbr, concreteFloorQrom, concreteFloorRom⟩
+/-- **Toy lower-bound consistency witness (`Unmodelled.consistencyWitness`) — NOT a security proof.**
+Instantiates the uninterpreted `Unmodelled` record with trivial positive lower-bound constants
+(`list = 1`, `mca = udMca d`, `rbr = toyFloorRbr`, `qrom = toyFloorQrom`, `rom = toyFloorRom`)
+solely to verify that the external literature hypotheses (`BCIKS20`, `DKT26`, `ACFY24`,
+`ProofOfWork`, `CDHZ25`, `RomEnvelope`) are mutually consistent (do not entail `False`). Actual
+Reed-Solomon proximity and WHIR soundness depend strictly on those external literature theorems. -/
+def Unmodelled.consistencyWitness : Unmodelled :=
+  ⟨fun _ _ _ => 1, fun d _ _ => udMca d, toyFloorRbr, toyFloorQrom, toyFloorRom⟩
 
 theorem overE_mono {a b : Nat} (h : a ≤ b) : overE a ≤ overE b := by
   rw [Frac.le_def]
@@ -700,11 +701,11 @@ theorem udMca_le_jlCodeMca (d k : Nat) (theta : Frac) (hcert : jlCodeCert d k th
     _ ≤ ((2 * jlM d k theta + 1) ^ 3 * 2 ^ d) * (2 ^ d * fieldE) := Nat.mul_le_mul_right _ hle
     _ = (2 * jlM d k theta + 1) ^ 3 * (2 ^ d) ^ 2 * fieldE := by rw [Nat.pow_two]; ac_rfl
 
-private theorem concreteFloorRbr_le_of_terms (s : Schedule) (rs : List Rad) (eps : Frac)
+private theorem toyFloorRbr_le_of_terms (s : Schedule) (rs : List Rad) (eps : Frac)
     (hne : s.rounds ≠ []) (hlen : rs.length = s.rounds.length)
-    (hrad : ∀ p ∈ s.rounds.zip rs, RadOk Unmodelled.concrete p.1 p.2)
+    (hrad : ∀ p ∈ s.rounds.zip rs, RadOk Unmodelled.consistencyWitness p.1 p.2)
     (hterms : ∀ t ∈ termsWith s rs, t ≤ eps) :
-    concreteFloorRbr s ≤ eps := by
+    toyFloorRbr s ≤ eps := by
   cases hs : s.rounds with
   | nil => exact absurd hs hne
   | cons r0 rest =>
@@ -722,36 +723,38 @@ private theorem concreteFloorRbr_le_of_terms (s : Schedule) (rs : List Rad) (eps
         apply overE_mono
         calc maxClaims + s.ood0 = 1 * (maxClaims + s.ood0) := (Nat.one_mul _).symm
           _ ≤ x0.list * (maxClaims + s.ood0) := Nat.mul_le_mul_right _ hlist
-      unfold concreteFloorRbr
+      unfold toyFloorRbr
       rw [hs]
       simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
       exact Frac.le_trans hle_comb (hterms _ hcomb_mem)
 
-theorem Unmodelled.concrete_rbr_pos (s : Schedule) (hne : s.rounds ≠ []) :
-    (0 : Frac) < Unmodelled.concrete.rbr s := by
+theorem Unmodelled.consistencyWitness_rbr_pos (s : Schedule) (hne : s.rounds ≠ []) :
+    (0 : Frac) < Unmodelled.consistencyWitness.rbr s := by
   cases hs : s.rounds with
   | nil => exact absurd hs hne
   | cons _ _ =>
-    show (0 : Frac) < concreteFloorRbr s
-    unfold concreteFloorRbr overE
+    show (0 : Frac) < toyFloorRbr s
+    unfold toyFloorRbr overE
     rw [hs]
     simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false, Frac.lt_def]
     show 0 * fieldE < (maxClaims + s.ood0) * 1
     unfold maxClaims; omega
 
+/-- Consistency check ONLY: the external literature hypotheses do not entail `False`, witnessed by
+the toy lower-bound model `Unmodelled.consistencyWitness`. -/
 theorem hypotheses_consistent :
-    BCIKS20_Thm1_4_UniqueDecoding .concrete ∧ BCIKS20_Thm1_5_Johnson .concrete
-      ∧ DKT26_Thm5_12_JohnsonLinear_Preprint .concrete ∧ ACFY24_Thm5_2_RbrTerms .concrete
-      ∧ ProofOfWork_RbrTerms_AsAnalysed .concrete
-      ∧ CDHZ25_QromEnvelope .concrete ∧ RomEnvelope_AsStated .concrete :=
+    BCIKS20_Thm1_4_UniqueDecoding .consistencyWitness ∧ BCIKS20_Thm1_5_Johnson .consistencyWitness
+      ∧ DKT26_Thm5_12_JohnsonLinear_Preprint .consistencyWitness ∧ ACFY24_Thm5_2_RbrTerms .consistencyWitness
+      ∧ ProofOfWork_RbrTerms_AsAnalysed .consistencyWitness
+      ∧ CDHZ25_QromEnvelope .consistencyWitness ∧ RomEnvelope_AsStated .consistencyWitness :=
   ⟨⟨fun _ _ _ _ => Nat.le_refl 1, fun d _ _ _ _ _ => Frac.le_refl (udMca d)⟩,
    ⟨fun _ rho _ _ j h0 _ _ _ hj _ _ => one_le_johnsonList rho j h0 hj,
     fun d _ rho sLo sHi j _ h0 hlo hhi hsLo hj _ hth =>
       udMca_le_johnsonMca d rho sLo sHi j h0 hlo hhi hsLo hj hth⟩,
    ⟨fun _ rho _ j h0 _ hj => one_le_johnsonList rho j h0 hj,
     fun d k theta hcert => udMca_le_jlCodeMca d k theta hcert⟩,
-   fun s rs eps _ hne hlen hrad hterms => concreteFloorRbr_le_of_terms s rs eps hne hlen hrad hterms,
-   fun s rs eps _ hne hlen hrad hterms => concreteFloorRbr_le_of_terms s rs eps hne hlen hrad hterms,
+   fun s rs eps _ hne hlen hrad hterms => toyFloorRbr_le_of_terms s rs eps hne hlen hrad hterms,
+   fun s rs eps _ hne hlen hrad hterms => toyFloorRbr_le_of_terms s rs eps hne hlen hrad hterms,
    fun s _ logT _ hrbr _ => qromEnvelope_mono logT (challengeRounds s) hrbr,
    fun _ _ logT hrbr => romEnvelope_mono logT hrbr⟩
 
@@ -1105,19 +1108,19 @@ theorem pair_qrom_le (U : Unmodelled) (rbrPair : PairSchedule → Frac) (qromPai
   simp only [pairCheck, Bool.and_eq_true, decide_eq_true_eq] at h
   exact Frac.le_trans (hQ p _ logQueryBudget (by decide) hb h.1.1.2) h.2
 
-/-- Concrete positive RBR soundness floor of a pair opening: `(maxClaims + ood0) / |E|` whenever
-`G` has at least one round. -/
-def concretePairFloorRbr (p : PairSchedule) : Frac :=
+/-- Toy lower-bound RBR floor `(maxClaims + ood0) / |E|` for a pair schedule (consistency witness
+only — NOT a proof of pair WHIR soundness). -/
+def toyPairFloorRbr (p : PairSchedule) : Frac :=
   if p.g.isEmpty then 0 else overE (maxClaims + p.ood0)
 
-/-- Concrete positive `[CDHZ25]` QROM soundness bound of a pair opening at `concretePairFloorRbr p`. -/
-def concretePairFloorQrom (p : PairSchedule) (logT : Nat) : Frac :=
-  qromEnvelope logT (pairChallengeRounds p) (concretePairFloorRbr p)
+/-- Toy `[CDHZ25]` QROM envelope evaluated at `toyPairFloorRbr p` (consistency witness only). -/
+def toyPairFloorQrom (p : PairSchedule) (logT : Nat) : Frac :=
+  qromEnvelope logT (pairChallengeRounds p) (toyPairFloorRbr p)
 
-private theorem concretePairFloorRbr_le_of_terms (p : PairSchedule) (x : Rad) (gs : List Rad)
-    (eps : Frac) (hne : p.g ≠ []) (hr0 : RadOk Unmodelled.concrete p.r0 x)
+private theorem toyPairFloorRbr_le_of_terms (p : PairSchedule) (x : Rad) (gs : List Rad)
+    (eps : Frac) (hne : p.g ≠ []) (hr0 : RadOk Unmodelled.consistencyWitness p.r0 x)
     (hterms : ∀ t ∈ pairTermsWith p x gs, t ≤ eps) :
-    concretePairFloorRbr p ≤ eps := by
+    toyPairFloorRbr p ≤ eps := by
   cases hg : p.g with
   | nil => exact absurd hg hne
   | cons _ _ =>
@@ -1130,19 +1133,19 @@ private theorem concretePairFloorRbr_le_of_terms (p : PairSchedule) (x : Rad) (g
       apply overE_mono
       calc maxClaims + p.ood0 = 1 * (maxClaims + p.ood0) := (Nat.one_mul _).symm
         _ ≤ x.list * (maxClaims + p.ood0) := Nat.mul_le_mul_right _ hlist
-    unfold concretePairFloorRbr
+    unfold toyPairFloorRbr
     rw [hg]
     simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
     exact Frac.le_trans hle_comb (hterms _ hcomb_mem)
 
-/-- The pair hypotheses are jointly satisfiable by the strictly positive concrete model
-(`Unmodelled.concrete`, `concretePairFloorRbr`, `concretePairFloorQrom`). -/
+/-- Consistency check ONLY: the pair literature hypotheses are jointly satisfiable by the toy
+lower-bound model (`Unmodelled.consistencyWitness`, `toyPairFloorRbr`, `toyPairFloorQrom`). -/
 theorem pair_hypotheses_consistent :
-    PairRbrTerms_AsAnalysed .concrete concretePairFloorRbr
-      ∧ PairProofOfWork_RbrTerms_AsAnalysed .concrete concretePairFloorRbr
-      ∧ PairQromEnvelope concretePairFloorRbr concretePairFloorQrom :=
-  ⟨fun p x gs eps _ hne _ hr0 _ hterms => concretePairFloorRbr_le_of_terms p x gs eps hne hr0 hterms,
-   fun p x gs eps _ hne _ hr0 _ hterms => concretePairFloorRbr_le_of_terms p x gs eps hne hr0 hterms,
+    PairRbrTerms_AsAnalysed .consistencyWitness toyPairFloorRbr
+      ∧ PairProofOfWork_RbrTerms_AsAnalysed .consistencyWitness toyPairFloorRbr
+      ∧ PairQromEnvelope toyPairFloorRbr toyPairFloorQrom :=
+  ⟨fun p x gs eps _ hne _ hr0 _ hterms => toyPairFloorRbr_le_of_terms p x gs eps hne hr0 hterms,
+   fun p x gs eps _ hne _ hr0 _ hterms => toyPairFloorRbr_le_of_terms p x gs eps hne hr0 hterms,
    fun p _ logT _ hrbr _ => qromEnvelope_mono logT (pairChallengeRounds p) hrbr⟩
 
 /-- Pair rounds from the plan: round 0 `(k0, t0, eta0)` on `2^d0` points with the zero-knowledge

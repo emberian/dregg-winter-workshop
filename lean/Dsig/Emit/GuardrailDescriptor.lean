@@ -226,6 +226,10 @@ def symbolicInput : List Lin :=
 /-- The four output limbs as affine forms over the last round's S-box columns. -/
 def outputForms : List Lin := (permute linOps symbolicInput).take 4
 
+/-- The first five output limbs as affine forms over the last round's S-box columns
+    (limb 4 supplies the 5th coefficient of the `Ext5` slash-line slope). -/
+def outputForms5 : List Lin := (permute linOps symbolicInput).take 5
+
 /-- Every S-box as `(output column, affine input)`, in application order. -/
 def sboxSchedule : List (String × Lin) :=
   let step (tag : String) (rc : Nat → Nat → Nat) (acc : List Lin × List (String × Lin)) (r : Nat) :=
@@ -328,6 +332,9 @@ def merkleGates (table : String) : List EmitPolyGate :=
     { name := s!"merkle_pad_{j}", table := table, expr := sel (.col s!"in_{9 + j}") })
 
 def outputExprs : List EmitExpr := outputForms.map Lin.toExpr
+
+/-- The 5th Poseidon2 output limb (`state[4]`) as a descriptor expression. -/
+def outputExpr4 : EmitExpr := (outputForms5.getD 4 Lin.zero).toExpr
 
 /-- The bus term every hash row answers: `(row, 12 inputs, 4 output limbs)`. -/
 def ioPop (table : String) : EmitLinMemTerm :=
@@ -465,9 +472,145 @@ def genesisDescriptor : CanonicalDescriptor :=
     beforeBounds := []
     keccakCalls := [] }
 
+/-! ## 7. `Ext5` slash-line turn descriptor (`guardrail_turn_ext5`)
+
+Upgrades the turn slash line from a 61-bit `Fp61` challenge `x` to a 304-bit `Ext5 = Fp61[X] / (X^5 - X - 5)`
+challenge `(x_0, ..., x_4)` and tag `(tag_0, ..., tag_4)`, keeping `guardrail_turn` untouched as legacy.
+The secret `base` is embedded as `[base_0, base_1, base_2, base_3, 0]`, `slope_0..3` remain bound by
+`hash_io` on permutation row `2`, and `slope_4` is bound to permutation row `2`'s 5th output limb
+via `sel_slope` and the dedicated `slope_hi` bus. -/
+
+def ext5Limbs : Nat := 5
+
+def turnExt5PublicColumns : List String :=
+  names "nul" digestLimbs ++ names "cnew" digestLimbs ++ names "root" digestLimbs ++
+  names "tag" ext5Limbs ++ names "x" ext5Limbs ++
+  ["score", "cost", "alpha_f", "alpha_s", "tau_f", "tau_s", "tier_cut", "tier",
+   "spend_cap"] ++ names "tool" capBits
+
+def turnExt5CommittedColumns : List String :=
+  ["epoch", "spend", "ef", "es", "cap"] ++ names "base" secretLimbs ++ names "salt" saltLimbs ++
+  names "nsalt" saltLimbs ++ ["ef_n", "es_n"] ++ names "cold" digestLimbs ++
+  names "slope" ext5Limbs ++
+  names "efb" ewmaBits ++ names "rfb" ewmaBits ++ names "gfb" ewmaBits ++
+  names "esb" ewmaBits ++ names "rsb" ewmaBits ++ names "gsb" ewmaBits ++
+  names "spb" spendBits ++ names "slb" spendBits ++ names "cpb" capBits ++ names "trb" ewmaBits ++
+  names "epb" epochBits
+
+/-- Helper to form a canonical sum without single-element `EmitExpr.add`. -/
+private def mkAddExpr : List EmitExpr → EmitExpr
+  | [] => .const 0
+  | [e] => e
+  | es => .add es
+
+/-- Polynomial product `c_d = Σ_{i+j=d, 0≤i,j<5} s_i * x_j` as a list of `EmitExpr` terms. -/
+private def ext5ConvTerms (sPfx xPfx : String) (d : Nat) : List EmitExpr :=
+  (List.range ext5Limbs).filterMap fun i =>
+    if i ≤ d ∧ d - i < ext5Limbs then
+      some (.mul [.col s!"{sPfx}_{i}", .col s!"{xPfx}_{d - i}"])
+    else
+      none
+
+/-- Coordinate `k ∈ {0..4}` of `slope * x` in `Ext5 = Fp61[X] / (X^5 - X - 5)` (`X^5 = X + 5`):
+    - `k = 0`: `c_0 + 5 c_5`
+    - `k = 1`: `c_1 + c_5 + 5 c_6`
+    - `k = 2`: `c_2 + c_6 + 5 c_7`
+    - `k = 3`: `c_3 + c_7 + 5 c_8`
+    - `k = 4`: `c_4 + c_8` -/
+def ext5MulCoordExpr (sPfx xPfx : String) : Nat → EmitExpr
+  | 0 => mkAddExpr (ext5ConvTerms sPfx xPfx 0 ++ [.mul [.const 5, mkAddExpr (ext5ConvTerms sPfx xPfx 5)]])
+  | 1 => mkAddExpr (ext5ConvTerms sPfx xPfx 1 ++ ext5ConvTerms sPfx xPfx 5 ++
+      [.mul [.const 5, mkAddExpr (ext5ConvTerms sPfx xPfx 6)]])
+  | 2 => mkAddExpr (ext5ConvTerms sPfx xPfx 2 ++ ext5ConvTerms sPfx xPfx 6 ++
+      [.mul [.const 5, mkAddExpr (ext5ConvTerms sPfx xPfx 7)]])
+  | 3 => mkAddExpr (ext5ConvTerms sPfx xPfx 3 ++ ext5ConvTerms sPfx xPfx 7 ++
+      [.mul [.const 5, mkAddExpr (ext5ConvTerms sPfx xPfx 8)]])
+  | _ => mkAddExpr (ext5ConvTerms sPfx xPfx 4 ++ ext5ConvTerms sPfx xPfx 8)
+
+def turnExt5Gates : List EmitPolyGate :=
+  let bitCols := ["efb", "rfb", "gfb", "esb", "rsb", "gsb", "trb"]
+  bitCols.flatMap (fun pfx => boolGates "turn" pfx ewmaBits) ++
+  boolGates "turn" "spb" spendBits ++ boolGates "turn" "slb" spendBits ++
+  boolGates "turn" "cpb" capBits ++ boolGates "turn" "epb" epochBits ++
+  ewmaGates "f" "alpha_f" "tau_f" "ef" "ef_n" "efb" "rfb" "gfb" ++
+  ewmaGates "s" "alpha_s" "tau_s" "es" "es_n" "esb" "rsb" "gsb" ++
+  [ eqGate "spend_bits" "turn" (.add [.col "spend", .col "cost"]) (bitSum "spb" spendBits),
+    eqGate "spend_below_cap" "turn"
+      (.sub (.col "spend_cap") (.add [.col "spend", .col "cost"])) (bitSum "slb" spendBits),
+    eqGate "cap_bits" "turn" (.col "cap") (bitSum "cpb" capBits),
+    eqGate "cap_tool" "turn"
+      (.add ((List.range capBits).map fun k => .mul [.col s!"tool_{k}", .col s!"cpb_{k}"]))
+      (.const 1),
+    mkBoolGate "bool_tier" "turn" "tier",
+    eqGate "tier_split" "turn"
+      (.add [
+        .mul [.sub (.const 1) (.col "tier"),
+              .sub (.sub (.col "tier_cut") (.const 1)) (.col "ef_n")],
+        .mul [.col "tier", .sub (.col "ef_n") (.col "tier_cut")]])
+      (bitSum "trb" ewmaBits),
+    eqGate "epoch_bits" "turn" (.add [.col "epoch", .const 1]) (bitSum "epb" epochBits) ] ++
+  (List.range secretLimbs).map (fun j =>
+    eqGate s!"slash_line_{j}" "turn" (.col s!"tag_{j}")
+      (.add [.col s!"base_{j}", ext5MulCoordExpr "slope" "x" j])) ++
+  [ eqGate "slash_line_4" "turn" (.col "tag_4") (ext5MulCoordExpr "slope" "x" 4) ]
+
+def permExt5Columns (logRows ioRows depth : Nat) : List EmitColumn :=
+  [.preprocessedIndex "idx", rangeSelector "sel_io" logRows 0 ioRows,
+   rangeSelector "sel_slope" logRows 2 3] ++
+  (if depth = 0 then [] else [rangeSelector "is_merkle" logRows ioRows (ioRows + depth)]) ++
+  (names "in" poseidonRate).map EmitColumn.committed ++
+  (if depth = 0 then [] else
+    (names "cur" digestLimbs ++ names "sib" digestLimbs ++ ["dir"]).map EmitColumn.committed) ++
+  sboxSchedule.map fun nx => EmitColumn.committed nx.1
+
+def guardrailTurnExt5Descriptor : CanonicalDescriptor :=
+  { tables := [
+      { name := "turn", logRows := 1,
+        columns := [.preprocessedValues "on" [1, 0]] ++
+          turnExt5PublicColumns.map EmitColumn.pubCol ++
+          turnExt5CommittedColumns.map EmitColumn.committed },
+      { name := "perm", logRows := turnPermLogRows,
+        columns := permExt5Columns turnPermLogRows turnIoRows treeDepth } ]
+    polyGates := turnExt5Gates ++ sboxGates "perm" ++ merkleGates "perm"
+    logupPulls := []
+    linmemBuses := [
+      { name := "hash_io",
+        terms := [
+          ioPush "turn" "on" 0
+            (stateInputs (.col "epoch") (.col "spend") (.col "ef") (.col "es") "salt")
+            (cols "cold" digestLimbs),
+          ioPush "turn" "on" 1 (keyedInputs domNullifier) (cols "nul" digestLimbs),
+          ioPush "turn" "on" 2 (keyedInputs domSlope) (cols "slope" secretLimbs),
+          ioPush "turn" "on" 3
+            (stateInputs (.add [.col "epoch", .const 1]) (.add [.col "spend", .col "cost"])
+              (.col "ef_n") (.col "es_n") "nsalt")
+            (cols "cnew" digestLimbs),
+          ioPop "perm" ] },
+      { name := "slope_hi",
+        terms := [
+          { op := "push", table := "turn", multiplicity := .col "on",
+            tuple := [EmitExpr.const 2, EmitExpr.col "slope_4"] },
+          { op := "pop", table := "perm", multiplicity := .col "sel_slope",
+            tuple := [EmitExpr.col "idx", outputExpr4] } ] },
+      { name := "merkle_chain",
+        terms := [
+          { op := "push", table := "perm", multiplicity := .col "is_merkle",
+            tuple := [EmitExpr.add [.col "idx", .const 1]] ++ outputExprs },
+          { op := "pop", table := "perm", multiplicity := .col "is_merkle",
+            tuple := [EmitExpr.col "idx"] ++ cols "cur" digestLimbs },
+          { op := "push", table := "turn", multiplicity := .col "on",
+            tuple := [EmitExpr.const turnIoRows] ++ cols "cold" digestLimbs },
+          { op := "pop", table := "turn", multiplicity := .col "on",
+            tuple := [EmitExpr.const (turnIoRows + treeDepth)] ++ cols "root" digestLimbs } ] } ]
+    beforeBounds := []
+    keccakCalls := [] }
+
+#guard (validateDescriptor guardrailTurnExt5Descriptor).isOk
+
 def guardrailEmittedDescriptors : List (String × CanonicalDescriptor) := [
   ("guardrail_turn", guardrailTurnDescriptor),
-  ("guardrail_genesis", genesisDescriptor)
+  ("guardrail_genesis", genesisDescriptor),
+  ("guardrail_turn_ext5", guardrailTurnExt5Descriptor)
 ]
 
 end Dsig.Emit.Guardrail

@@ -1,9 +1,10 @@
 import Dsig.CertCheckers.LratAndFarkas
 import Dsig.DarkCoord.CollabProverPrivacy
 import Dsig.DarkCoord.FbaBatchSound
+import Dsig.Tactics.AxiomAudit
 
 /-!
-# `Dsig.DarkCoord.DarkFbaSound` — Farkas / Complementary-Slackness Clearing Optimality & `Ext5` Active-Malicious 3PC Soundness
+# `Dsig.DarkCoord.DarkFbaSound` — Farkas / Complementary-Slackness Clearing Optimality & `Ext5` Active-Malicious SPDZ Integrity
 
 Mechanizes the sealed Frequent Batch Auction clearing engine (`crates/dsig-dark-coord/src/dark_fba.rs`)
 and byte-exact on-chain clearing verifier (`dreggference-darkfba`):
@@ -27,20 +28,31 @@ and byte-exact on-chain clearing verifier (`dreggference-darkfba`):
      `price`, strict ITM full fill + marginal slot-priority, global rational LP surplus optimality,
      maximum clearable volume across ticks `0..64`, and ties-low clearing price optimality.
 
-2. **`Ext5` (`304`-Bit) Active-Malicious 3PC SPDZ-MAC Soundness & Identifiable Abort**:
+2. **`Ext5` (`304`-Bit) SPDZ-MAC Algebra & Unattributed Single-Share Tamper Detection**:
+   - **Scope note**: `clear_ext5_fba` in `dark_fba.rs` is a single-process `Ext5` SPDZ reference
+     simulator that checks replicated key/wire overlap, a single masked global MAC residual sum,
+     and aggregate triple sacrifice, returning unattributed `AuthenticationFailed { phase }` with
+     no pair-voting blame or dispute opening (while networked 3-process execution uses `evaluate_role`).
    - `spdz_mac_linear_hom`, `spdz_beaver_mul_exact`: local linear ops and Beaver multiplications
      preserve the `Ext5` SPDZ MAC invariant `m = α * x` with exact additive error propagation.
    - `spdz_mac_forgery_bound`: over `Ext5` (`|Ext5| = p61^5 > 2^304`), any nonzero value tamper
      `e_x ≠ 0` passes for at most `1` MAC key `α ∈ S` (`≤ 1 / |Ext5| < 2^-304`).
-   - `spdz_batch_mac_check_sound`: batched `Ext5` SPDZ MAC check `∑ χ^j e_j = 0` passes for at
-     most `k` challenges `χ ∈ S` whenever any residual `e_j ≠ 0`.
+   - `spdz_batch_mac_check_sound`: tight degree-`k - 1` bound — batched `Ext5` SPDZ MAC check
+     `∑_{j < k} χ^j e_j = 0` passes for at most `errs.length - 1` challenges `χ ∈ S` whenever any
+     residual `e_j ≠ 0` (zero roots when `k = 1`).
    - `beaver_triple_sacrifice_exact_residual` & `beaver_triple_sacrifice_sound`: `304`-bit `Ext5`
      batched Beaver-triple sacrifice check reveals zero bits of honest triples and catches any
      nonzero triple error `e_j ≠ 0` for all but at most `M` challenges `χ ∈ S`.
-   - `replicated_pair_identifies_corrupt_custodian` & `replicated_overlap_tamper_accuses_corrupt`:
-     concrete 3-party replicated share & `Ext5` MAC check theorem (`pairCheckReplicated`,
-     `identifyCorrupt`) proving both zero false accusation and exact attribution of corrupt
-     custodians under single-party active corruption.
+   - `ext5_integrity_honest_passes`, `single_key_share_tamper_aborts`,
+     `single_wire_share_tamper_aborts`: exact unattributed detection/abort theorems matching Rust's
+     `AuthenticationFailed { phase }` for ANY single-share key (`alphaOwn` OR `alphaNext`) or wire
+     (`valOwn`, `valNext`, `macOwn`, `macNext`) tamper.
+   - `replicated_pair_identifies_corrupt_custodian`, `replicated_overlap_tamper_accuses_corrupt`,
+     & `single_key_tamper_unattributable_when_batch_sum_zero`: honest single-share analysis of
+     pair-checking (`pairCheckReplicated` + `pairMacCheckLoop`) proving single-share key tamper
+     uniquely attributes `corrupt` iff the weighted opened value sum `batchValEval ≠ 0`, and
+     exhibiting the exact zero-batch counterexample showing why pair-voting attribution fails on
+     single-share faults while unattributed `ext5IntegrityCheck` always aborts.
    - `spdz_triple_batch_mac_check_sound`: disjoint consecutive powers `(χ^{3k+1}, χ^{3k+2}, χ^{3k+3})`
      for `(a_k, b_k, c_k)` in `Ext5Session::refill_triples` prevent adjacent-triple MAC cancellation.
    - `fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero` & `fp61_three_share_reduction_exact`:
@@ -995,15 +1007,29 @@ theorem spdz_mac_forgery_bound
     exact this
   exact schwartzZippel_roots_le_deg 1 q S hS (by simp [q]) ⟨neg e_x, by simp [q], hneg⟩
 
-/-- **Apex Theorem 3 (`spdz_batch_mac_check_sound`) — Batched `Ext5` SPDZ MAC Soundness**:
+/-- **Apex Theorem 3 (`spdz_batch_mac_check_sound`) — Tight Batched `Ext5` SPDZ MAC Soundness**:
 If a batch of `k` opened values carries errors `errs : List Ext5` with at least one nonzero
-MAC residual `e ∈ errs, e ≠ 0`, then over ANY `Nodup` challenge set `S ⊆ Ext5`, at most
-`errs.length` challenges `χ ∈ S` satisfy the batched check `∑_{j<k} χ^j e_j = 0`. -/
+MAC residual `e ∈ errs, e ≠ 0`, then `⟨errs⟩` has degree at most `errs.length - 1`, so over ANY
+`Nodup` challenge set `S ⊆ Ext5`, at most `errs.length - 1` challenges `χ ∈ S` satisfy the batched
+check `∑_{j<k} χ^j e_j = 0` (tight: `0` roots for a single nonzero error `k = 1`). -/
 theorem spdz_batch_mac_check_sound
     (errs : List Ext5) (hbad : ∃ e ∈ errs, e ≠ zero)
     (S : List Ext5) (hS : S.Nodup) :
-    (S.filter fun χ => decide (UniPoly.eval ⟨errs⟩ χ = zero)).length ≤ errs.length := by
-  exact schwartzZippel_roots_le_deg errs.length ⟨errs⟩ S hS (by simp) hbad
+    (S.filter fun χ => decide (UniPoly.eval ⟨errs⟩ χ = zero)).length ≤ errs.length - 1 := by
+  have hlen : errs.length ≤ (errs.length - 1) + 1 := by
+    cases errs with
+    | nil => rcases hbad with ⟨_, hm, _⟩; cases hm
+    | cons _ _ => simp
+  exact schwartzZippel_roots_le_deg (errs.length - 1) ⟨errs⟩ S hS hlen hbad
+
+/-- Tightness check on `spdz_batch_mac_check_sound`: a single nonzero error `[e_0]` (`k = 1`)
+has strictly `0` passing challenges `χ ∈ S` (confirming the tight `errs.length - 1` degree bound). -/
+theorem spdz_batch_mac_check_single_nonzero_zero_roots
+    (e0 : Ext5) (hne : e0 ≠ zero) (S : List Ext5) (hS : S.Nodup) :
+    (S.filter fun χ => decide (UniPoly.eval ⟨[e0]⟩ χ = zero)).length = 0 := by
+  have hle := spdz_batch_mac_check_sound [e0] ⟨e0, List.mem_cons_self, hne⟩ S hS
+  simp only [List.length_singleton, Nat.sub_self] at hle
+  omega
 
 /-- **Apex Theorem 4 (`beaver_triple_sacrifice_sound`) — 304-Bit Batched Triple Sacrifice Soundness**:
 If ANY Beaver triple among `M` triples carries a nonzero error `e ∈ es, e ≠ 0`, then for ANY
@@ -1135,7 +1161,45 @@ def pairCheckReplicated {R : Type} [CommRingOps R] [DecidableEq R]
       decide ((w p1).valNext = (w p2).valOwn) && decide ((w p1).macNext = (w p2).macOwn))
     && pairMacCheckLoop (key p1) (key p2) p1 p2 χ one zero zero zero zero wires
 
-/-- Concrete unique-passing custodian attribution rule mirroring `open_batch_and_verify`. -/
+/-- All-party replicated overlap check matching the single-process `Ext5` reference simulator:
+every adjacent custodian pair `(p, p + 1)` must agree on its replicated MAC key share `α_{p+1}`
+and on every wire's replicated `(val_{p+1}, mac_{p+1})` shares. Returns `false` (`AuthenticationFailed`)
+without assigning custodian identity whenever any single replicated share is tampered. -/
+def replicatedOverlapCheck {R : Type} [DecidableEq R]
+    (key : Fin 3 → ReplicatedKey R)
+    (wires : List (Fin 3 → ReplicatedShare R)) : Bool :=
+  (List.finRange 3).all fun p =>
+    let q := nextParty p
+    decide ((key p).alphaNext = (key q).alphaOwn) &&
+      wires.all fun w =>
+        decide ((w p).valNext = (w q).valOwn) && decide ((w p).macNext = (w q).macOwn)
+
+/-- Single masked global SPDZ MAC residual accumulator across all 3 parties (matching Rust's
+single-process `Ext5` simulator: one global masked residual sum, zero pair-voting and zero
+custodian attribution). -/
+def globalMaskedMacLoop {R : Type} [CommRingOps R] [DecidableEq R]
+    (key : Fin 3 → ReplicatedKey R) (χ pow accVal accMac : R) :
+    List (Fin 3 → ReplicatedShare R) → Bool
+  | [] =>
+    let alphaGlobal := add (add (key 0).alphaOwn (key 1).alphaOwn) (key 2).alphaOwn
+    decide (sub accMac (mul alphaGlobal accVal) = zero)
+  | w :: ws =>
+    let v := add (add (w 0).valOwn (w 1).valOwn) (w 2).valOwn
+    let m := add (add (w 0).macOwn (w 1).macOwn) (w 2).macOwn
+    globalMaskedMacLoop key χ (mul pow χ) (add accVal (mul pow v)) (add accMac (mul pow m)) ws
+
+/-- Combined unattributed `Ext5` simulator integrity check (`replicatedOverlapCheck` +
+one masked global SPDZ MAC residual check on `mask :: wires`). Returns `false` on any failure
+(`AuthenticationFailed { phase }`), with no custodian attribution. -/
+def ext5IntegrityCheck {R : Type} [CommRingOps R] [DecidableEq R]
+    (key : Fin 3 → ReplicatedKey R)
+    (mask : Fin 3 → ReplicatedShare R)
+    (wires : List (Fin 3 → ReplicatedShare R))
+    (χ : R) : Bool :=
+  replicatedOverlapCheck key (mask :: wires) &&
+    globalMaskedMacLoop key χ one zero zero (mask :: wires)
+
+/-- Concrete unique-passing custodian attribution rule for replicated pair-checking. -/
 def identifyCorrupt (ok : Fin 3 → Bool) : Option (Fin 3) :=
   match (List.finRange 3).filter ok with
   | [c] => some c
@@ -1146,6 +1210,8 @@ section ReplicatedProofs
 variable {R : Type} [LawfulCommRing R] [DecidableEq R]
 local instance : Std.Associative (CommRingOps.add (R := R)) := ⟨LawfulCommRing.add_assoc⟩
 local instance : Std.Commutative (CommRingOps.add (R := R)) := ⟨LawfulCommRing.add_comm⟩
+local instance : Std.Associative (CommRingOps.mul (R := R)) := ⟨LawfulCommRing.mul_assoc⟩
+local instance : Std.Commutative (CommRingOps.mul (R := R)) := ⟨LawfulCommRing.mul_comm⟩
 
 private theorem fin3_cases (P : Fin 3 → Prop) (h0 : P 0) (h1 : P 1) (h2 : P 2) : ∀ x : Fin 3, P x
   | ⟨0, _⟩ => h0
@@ -1312,10 +1378,305 @@ private theorem fin3_filter_unique (f : Fin 3 → Bool) (c : Fin 3)
   · simp [hc, ho 0 (by decide), ho 2 (by decide)]
   · simp [hc, ho 0 (by decide), ho 1 (by decide)]
 
-/-- **Identifiable Abort Completeness (`replicated_overlap_tamper_accuses_corrupt`)**:
-Whenever corrupt custodian `corrupt` tampers with its key shares (breaking both adjacent key overlaps
-`alphaOwn ≠ α corrupt` and `alphaNext ≠ α (nextParty corrupt)`), BOTH pairs containing `corrupt`
-fail `pairCheckReplicated`, so `identifyCorrupt` returns `some corrupt` unconditionally. -/
+private theorem list_all_false_of_mem {α : Type} {l : List α} {f : α → Bool} {a : α}
+    (hm : a ∈ l) (hf : f a = false) : l.all f = false := by
+  rw [List.all_eq_false]
+  exact ⟨a, hm, by rw [hf]; decide⟩
+
+private theorem prevParty_next (p : Fin 3) : nextParty (nextParty (nextParty p)) = p := by
+  revert p; decide
+
+private theorem globalMaskedMacLoop_honest
+    (α : Fin 3 → R) (χ : R) :
+    ∀ (pow accVal accMac : R) (wires : List (Fin 3 → ReplicatedShare R)),
+      accMac = mul (add (add (α 0) (α 1)) (α 2)) accVal →
+      (∀ w ∈ wires, ∃ (v m : Fin 3 → R),
+        add (add (m 0) (m 1)) (m 2) =
+          mul (add (add (α 0) (α 1)) (α 2)) (add (add (v 0) (v 1)) (v 2)) ∧
+        ∀ p, w p = honestShare v m p) →
+      globalMaskedMacLoop (honestKey α) χ pow accVal accMac wires = true
+  | _, accVal, accMac, [], hAcc, _ => by
+      unfold globalMaskedMacLoop
+      rw [decide_eq_true_eq]
+      change sub accMac (mul (add (add (α 0) (α 1)) (α 2)) accVal) = zero
+      rw [hAcc, sub_self]
+  | pow, accVal, accMac, w :: ws, hAcc, hw => by
+      obtain ⟨v, m, hmac, hview⟩ := hw w List.mem_cons_self
+      simp only [globalMaskedMacLoop]
+      apply globalMaskedMacLoop_honest α χ (mul pow χ) _ _ ws
+      · simp only [hview, honestShare]
+        rw [hAcc, hmac,
+          left_distrib (add (add (α 0) (α 1)) (α 2)) accVal (mul pow (add (add (v 0) (v 1)) (v 2)))]
+        congr 1
+        ac_rfl
+      · intro w' hw'
+        exact hw w' (List.mem_cons_of_mem w hw')
+
+/-- **Honest Completeness of Unattributed `Ext5` Simulator Integrity Check (`ext5_integrity_honest_passes`)**:
+When all 3 custodians hold consistent replicated MAC key shares `honestKey α` and authenticated wires
+satisfying `∑ m_i = (∑ α_i)(∑ v_i)`, `ext5IntegrityCheck` returns `true` for every challenge `χ`. -/
+theorem ext5_integrity_honest_passes
+    (α : Fin 3 → R) (mask : Fin 3 → ReplicatedShare R) (wires : List (Fin 3 → ReplicatedShare R))
+    (hwires : ∀ w ∈ mask :: wires, ∃ (v m : Fin 3 → R),
+      add (add (m 0) (m 1)) (m 2) =
+        mul (add (add (α 0) (α 1)) (α 2)) (add (add (v 0) (v 1)) (v 2)) ∧
+      ∀ p, w p = honestShare v m p)
+    (χ : R) :
+    ext5IntegrityCheck (honestKey α) mask wires χ = true := by
+  simp only [ext5IntegrityCheck, Bool.and_eq_true]
+  constructor
+  · simp only [replicatedOverlapCheck, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+    intro p _
+    refine ⟨rfl, fun w hw => ?_⟩
+    obtain ⟨v, m, _, hview⟩ := hwires w hw
+    simp [hview, honestShare]
+  · exact globalMaskedMacLoop_honest α χ one zero zero (mask :: wires) (by rw [mul_zero]) hwires
+
+/-- **Single-Share Key Tamper Unattributed Detection (`single_key_share_tamper_aborts`)**:
+Matching Rust's single-share key fault injector (`tamper_mac_key` mutating ONLY `alphaOwn`, or a
+corrupt custodian mutating ONLY `alphaNext`), if corrupt custodian `corrupt` tampers EITHER
+`alphaOwn ≠ α corrupt` OR `alphaNext ≠ α (nextParty corrupt)`, then `replicatedOverlapCheck` (and
+hence `ext5IntegrityCheck`) unconditionally returns `false` (`AuthenticationFailed`, no attribution). -/
+theorem single_key_share_tamper_aborts
+    (α : Fin 3 → R) (corrupt : Fin 3)
+    (key' : Fin 3 → ReplicatedKey R)
+    (mask : Fin 3 → ReplicatedShare R)
+    (wires : List (Fin 3 → ReplicatedShare R))
+    (hkey : ∀ p, p ≠ corrupt → key' p = honestKey α p)
+    (hBad : (key' corrupt).alphaOwn ≠ α corrupt ∨ (key' corrupt).alphaNext ≠ α (nextParty corrupt))
+    (χ : R) :
+    replicatedOverlapCheck key' (mask :: wires) = false ∧
+      ext5IntegrityCheck key' mask wires χ = false := by
+  have hov : replicatedOverlapCheck key' (mask :: wires) = false := by
+    unfold replicatedOverlapCheck
+    rcases hBad with hOwn | hNext
+    · apply list_all_false_of_mem (a := nextParty (nextParty corrupt)) (List.mem_finRange _)
+      have hne : nextParty (nextParty corrupt) ≠ corrupt := nextParty_next_ne corrupt
+      have hkeyNe : (key' (nextParty (nextParty corrupt))).alphaNext ≠
+          (key' (nextParty (nextParty (nextParty corrupt)))).alphaOwn := by
+        rw [hkey _ hne, prevParty_next]
+        simp only [honestKey, prevParty_next]
+        exact fun hEq => hOwn hEq.symm
+      simp [decide_eq_false hkeyNe]
+    · apply list_all_false_of_mem (a := corrupt) (List.mem_finRange _)
+      have hne : nextParty corrupt ≠ corrupt := nextParty_ne corrupt
+      have hkeyNe : (key' corrupt).alphaNext ≠ (key' (nextParty corrupt)).alphaOwn := by
+        rw [hkey _ hne]
+        exact hNext
+      simp [decide_eq_false hkeyNe]
+  exact ⟨hov, by simp [ext5IntegrityCheck, hov]⟩
+
+/-- **Single-Share Wire Tamper Unattributed Detection (`single_wire_share_tamper_aborts`)**:
+Matching Rust's single-share wire fault injectors (`tamper_order_mac`, `tamper_order_value_and_mac`,
+`tamper_cell_mac`), if corrupt custodian `corrupt` tampers ANY ONE of its four replicated shares
+(`valOwn`, `valNext`, `macOwn`, or `macNext`) on ANY wire `w ∈ mask :: wires`, then
+`replicatedOverlapCheck` (and hence `ext5IntegrityCheck`) unconditionally returns `false`
+(`AuthenticationFailed`, no attribution). -/
+theorem single_wire_share_tamper_aborts
+    (corrupt : Fin 3)
+    (key' : Fin 3 → ReplicatedKey R)
+    (mask : Fin 3 → ReplicatedShare R)
+    (wires : List (Fin 3 → ReplicatedShare R))
+    (w : Fin 3 → ReplicatedShare R) (hwMem : w ∈ mask :: wires)
+    (v m : Fin 3 → R)
+    (hwHonest : ∀ p, p ≠ corrupt → w p = honestShare v m p)
+    (hBad : (w corrupt).valOwn ≠ v corrupt ∨ (w corrupt).valNext ≠ v (nextParty corrupt) ∨
+      (w corrupt).macOwn ≠ m corrupt ∨ (w corrupt).macNext ≠ m (nextParty corrupt))
+    (χ : R) :
+    replicatedOverlapCheck key' (mask :: wires) = false ∧
+      ext5IntegrityCheck key' mask wires χ = false := by
+  have hov : replicatedOverlapCheck key' (mask :: wires) = false := by
+    unfold replicatedOverlapCheck
+    rcases hBad with hVO | hVN | hMO | hMN
+    · apply list_all_false_of_mem (a := nextParty (nextParty corrupt)) (List.mem_finRange _)
+      have hne : nextParty (nextParty corrupt) ≠ corrupt := nextParty_next_ne corrupt
+      have hwBad : (w (nextParty (nextParty corrupt))).valNext ≠
+          (w (nextParty (nextParty (nextParty corrupt)))).valOwn := by
+        rw [hwHonest _ hne, prevParty_next]
+        simp only [honestShare, prevParty_next]
+        exact fun hEq => hVO hEq.symm
+      have hwAll : ((mask :: wires).all fun u =>
+          decide ((u (nextParty (nextParty corrupt))).valNext =
+              (u (nextParty (nextParty (nextParty corrupt)))).valOwn) &&
+          decide ((u (nextParty (nextParty corrupt))).macNext =
+              (u (nextParty (nextParty (nextParty corrupt)))).macOwn)) = false :=
+        list_all_false_of_mem hwMem (by simp [decide_eq_false hwBad])
+      simp [hwAll]
+    · apply list_all_false_of_mem (a := corrupt) (List.mem_finRange _)
+      have hne : nextParty corrupt ≠ corrupt := nextParty_ne corrupt
+      have hwBad : (w corrupt).valNext ≠ (w (nextParty corrupt)).valOwn := by
+        rw [hwHonest _ hne]; exact hVN
+      have hwAll : ((mask :: wires).all fun u =>
+          decide ((u corrupt).valNext = (u (nextParty corrupt)).valOwn) &&
+          decide ((u corrupt).macNext = (u (nextParty corrupt)).macOwn)) = false :=
+        list_all_false_of_mem hwMem (by simp [decide_eq_false hwBad])
+      simp [hwAll]
+    · apply list_all_false_of_mem (a := nextParty (nextParty corrupt)) (List.mem_finRange _)
+      have hne : nextParty (nextParty corrupt) ≠ corrupt := nextParty_next_ne corrupt
+      have hwBad : (w (nextParty (nextParty corrupt))).macNext ≠
+          (w (nextParty (nextParty (nextParty corrupt)))).macOwn := by
+        rw [hwHonest _ hne, prevParty_next]
+        simp only [honestShare, prevParty_next]
+        exact fun hEq => hMO hEq.symm
+      have hwAll : ((mask :: wires).all fun u =>
+          decide ((u (nextParty (nextParty corrupt))).valNext =
+              (u (nextParty (nextParty (nextParty corrupt)))).valOwn) &&
+          decide ((u (nextParty (nextParty corrupt))).macNext =
+              (u (nextParty (nextParty (nextParty corrupt)))).macOwn)) = false :=
+        list_all_false_of_mem hwMem (by simp [decide_eq_false hwBad])
+      simp [hwAll]
+    · apply list_all_false_of_mem (a := corrupt) (List.mem_finRange _)
+      have hne : nextParty corrupt ≠ corrupt := nextParty_ne corrupt
+      have hwBad : (w corrupt).macNext ≠ (w (nextParty corrupt)).macOwn := by
+        rw [hwHonest _ hne]; exact hMN
+      have hwAll : ((mask :: wires).all fun u =>
+          decide ((u corrupt).valNext = (u (nextParty corrupt)).valOwn) &&
+          decide ((u corrupt).macNext = (u (nextParty corrupt)).macOwn)) = false :=
+        list_all_false_of_mem hwMem (by simp [decide_eq_false hwBad])
+      simp [hwAll]
+  exact ⟨hov, by simp [ext5IntegrityCheck, hov]⟩
+
+/-- Weighted sum `∑_{k} χ^k * (v_0(w_k) + v_1(w_k) + v_2(w_k))` of opened wire values across a
+batch (evaluated via `UniPoly.eval`). -/
+def batchValEval (wires : List (Fin 3 → ReplicatedShare R)) (χ : R) : R :=
+  UniPoly.eval ⟨wires.map fun w => add (add (w 0).valOwn (w 1).valOwn) (w 2).valOwn⟩ χ
+
+private theorem pairMacCheckLoop_tampered_key_sum
+    (α : Fin 3 → R) (p1 : Fin 3) (k1 k2 : ReplicatedKey R) (χ : R) :
+    let p2 := nextParty p1
+    let p3 := nextParty p2
+    let δ := sub (add (add (α p1) (α p2)) (α p3)) (add (add k1.alphaOwn k2.alphaOwn) k2.alphaNext)
+    ∀ (pow chk1Own chk1Next chk2Own chk2Next : R)
+      (wires' : List (Fin 3 → ReplicatedShare R)),
+      (∀ w ∈ wires', ∃ (v m : Fin 3 → R),
+        add (add (m 0) (m 1)) (m 2) =
+          mul (add (add (α 0) (α 1)) (α 2)) (add (add (v 0) (v 1)) (v 2)) ∧
+        ∀ p, w p = honestShare v m p) →
+      pairMacCheckLoop k1 k2 p1 p2 χ pow chk1Own chk1Next chk2Own chk2Next wires' = true →
+      add (add (add chk1Own chk2Own) chk2Next) (mul pow (mul δ (batchValEval wires' χ))) = zero := by
+  intro p2 p3 δ pow chk1Own chk1Next chk2Own chk2Next wires'
+  induction wires' generalizing pow chk1Own chk1Next chk2Own chk2Next with
+  | nil =>
+      intro _ hloop
+      simp only [pairMacCheckLoop, Bool.and_eq_true, decide_eq_true_eq] at hloop
+      simp only [batchValEval, List.map_nil, UniPoly.eval, UniPoly.evalCoeffs]
+      rw [mul_zero, mul_zero, add_zero]
+      exact hloop.2
+  | cons w ws ih =>
+      intro hw hloop
+      obtain ⟨v, m, hmac, hview⟩ := hw w List.mem_cons_self
+      simp only [pairMacCheckLoop] at hloop
+      have hih := ih (mul pow χ) _ _ _ _ (fun w' hw' => hw w' (List.mem_cons_of_mem w hw')) hloop
+      have hp1p2p3 : p1 = nextParty p3 := by
+        dsimp only [p3, p2]; exact (prevParty_next p1).symm
+      let V : R := add (add (v p1) (v p2)) (v p3)
+      have hVeq : V = add (add (v 0) (v 1)) (v 2) := by
+        have h := fin3_sum_perm v p3
+        rw [← hp1p2p3] at h
+        exact h
+      have hMeq : add (add (m p1) (m p2)) (m p3) = add (add (m 0) (m 1)) (m 2) := by
+        have h := fin3_sum_perm m p3
+        rw [← hp1p2p3] at h
+        exact h
+      have hAeq : add (add (α p1) (α p2)) (α p3) = add (add (α 0) (α 1)) (α 2) := by
+        have h := fin3_sum_perm α p3
+        rw [← hp1p2p3] at h
+        exact h
+      have hval_step : add (add (w p1).valOwn (w p2).valOwn) (w p2).valNext = V := by
+        simp only [hview, honestShare, V, p3, p2]
+      have hd_sum :
+          add (add (sub (w p1).macOwn (mul k1.alphaOwn V))
+                   (sub (w p2).macOwn (mul k2.alphaOwn V)))
+              (sub (w p2).macNext (mul k2.alphaNext V)) = mul δ V := by
+        simp only [hview, honestShare]
+        change add (add (sub (m p1) (mul k1.alphaOwn V))
+                        (sub (m p2) (mul k2.alphaOwn V)))
+                   (sub (m p3) (mul k2.alphaNext V)) = mul δ V
+        simp only [sub_eq_add_neg]
+        have hre :
+            add (add (add (m p1) (neg (mul k1.alphaOwn V))) (add (m p2) (neg (mul k2.alphaOwn V))))
+                (add (m p3) (neg (mul k2.alphaNext V)))
+          = add (add (add (m p1) (m p2)) (m p3))
+                (neg (add (add (mul k1.alphaOwn V) (mul k2.alphaOwn V)) (mul k2.alphaNext V))) := by
+          rw [neg_add, neg_add]; ac_rfl
+        rw [hre, ← right_distrib k1.alphaOwn k2.alphaOwn V,
+          ← right_distrib (add k1.alphaOwn k2.alphaOwn) k2.alphaNext V,
+          hMeq, hmac, ← hAeq, ← hVeq]
+        dsimp only [δ]
+        rw [sub_eq_add_neg,
+          right_distrib (add (add (α p1) (α p2)) (α p3)) (neg (add (add k1.alphaOwn k2.alphaOwn) k2.alphaNext)) V,
+          neg_mul]
+      have hval_poly : batchValEval (w :: ws) χ = add V (mul χ (batchValEval ws χ)) := by
+        simp only [batchValEval, List.map_cons, UniPoly.eval, UniPoly.evalCoeffs]
+        simp only [hview, honestShare, hVeq]
+      rw [hval_step] at hih
+      have hre_acc :
+          add (add (add chk1Own (mul pow (sub (w p1).macOwn (mul k1.alphaOwn V))))
+                   (add chk2Own (mul pow (sub (w p2).macOwn (mul k2.alphaOwn V)))))
+              (add chk2Next (mul pow (sub (w p2).macNext (mul k2.alphaNext V))))
+        = add (add (add chk1Own chk2Own) chk2Next)
+              (mul pow (add (add (sub (w p1).macOwn (mul k1.alphaOwn V))
+                                 (sub (w p2).macOwn (mul k2.alphaOwn V)))
+                            (sub (w p2).macNext (mul k2.alphaNext V)))) := by
+        rw [left_distrib pow, left_distrib pow]; ac_rfl
+      rw [hre_acc, hd_sum] at hih
+      rw [hval_poly, left_distrib δ, left_distrib pow]
+      have hmul_assoc : mul pow (mul δ (mul χ (batchValEval ws χ)))
+          = mul (mul pow χ) (mul δ (batchValEval ws χ)) := by ac_rfl
+      rw [hmul_assoc, ← add_assoc]
+      exact hih
+
+/-- **Necessity Falsifier (`single_key_tamper_unattributable_when_batch_sum_zero`)**:
+When `corrupt = 0` tampers ONLY `alphaOwn` (matching Rust `tamper_mac_key`, leaving `alphaNext`
+honest) and the wire batch is empty (`batchValEval [] χ = 0`), BOTH pair `{1, 2}` (`excluded = 0`)
+AND pair `{0, 1}` (`excluded = 2`) pass `pairCheckReplicated`, so `identifyCorrupt` returns `none`
+— whereas unattributed `replicatedOverlapCheck` STILL returns `false` unconditionally! This proves
+why `batchValEval ≠ 0` is essential for single-share attribution and why Rust's single-process
+`Ext5` simulator uses unattributed `AuthenticationFailed { phase }`. -/
+theorem single_key_tamper_unattributable_when_batch_sum_zero
+    (α : Fin 3 → R) (badOwn : R) (hBad : badOwn ≠ α 0) (χ : R) :
+    let key' : Fin 3 → ReplicatedKey R := fun p =>
+      if p = 0 then ⟨badOwn, α 1⟩ else honestKey α p
+    pairCheckReplicated key' ([] : List (Fin 3 → ReplicatedShare R)) χ 0 = true ∧
+      pairCheckReplicated key' ([] : List (Fin 3 → ReplicatedShare R)) χ 2 = true ∧
+      identifyCorrupt (pairCheckReplicated key' ([] : List (Fin 3 → ReplicatedShare R)) χ) = none ∧
+      replicatedOverlapCheck key' ([] : List (Fin 3 → ReplicatedShare R)) = false := by
+  intro key'
+  have h0 : pairCheckReplicated key' [] χ 0 = true := by
+    simp [pairCheckReplicated, pairMacCheckLoop, key', honestKey, nextParty, zero_add]
+  have h2 : pairCheckReplicated key' [] χ 2 = true := by
+    simp [pairCheckReplicated, pairMacCheckLoop, key', honestKey, nextParty, zero_add]
+  have h1 : pairCheckReplicated key' [] χ 1 = false := by
+    simp [pairCheckReplicated, key', honestKey, nextParty, hBad.symm]
+  have hid : identifyCorrupt (pairCheckReplicated key' [] χ) = none := by
+    unfold identifyCorrupt
+    have hfin : List.finRange 3 = [0, 1, 2] := by decide
+    rw [hfin]
+    simp [h0, h1, h2]
+  have hov : replicatedOverlapCheck key' [] = false := by
+    unfold replicatedOverlapCheck
+    apply list_all_false_of_mem (a := 2) (List.mem_finRange _)
+    have hkeyNe : (key' 2).alphaNext ≠ (key' (nextParty 2)).alphaOwn := by
+      simp [key', honestKey, nextParty, hBad.symm]
+    simp [decide_eq_false hkeyNe]
+  exact ⟨h0, h2, hid, hov⟩
+
+end ReplicatedProofs
+
+section ReplicatedDomain
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- **Single-Share Key Tamper Pair Attribution (`replicated_overlap_tamper_accuses_corrupt`)**:
+Over an integral domain (`LawfulIntegralDomain R`, e.g. `Ext5`), if corrupt custodian `corrupt`
+tampers with **EITHER** a single key share `(key' corrupt).alphaOwn ≠ α corrupt` (matching Rust
+`tamper_mac_key`) **OR** `(key' corrupt).alphaNext ≠ α (nextParty corrupt)` (or both) while wires
+are honest with nonzero weighted opened sum `batchValEval wires' χ ≠ zero`, then:
+- the honest pair (`excluded = corrupt`) passes `pairCheckReplicated`;
+- one other pair fails the key-overlap check;
+- the remaining pair fails either key-overlap (if both key shares were tampered) or
+  **`pairMacCheckLoop`** (via the nonzero residual `δ * batchValEval wires' χ ≠ 0`);
+so `identifyCorrupt` returns `some corrupt`. -/
 theorem replicated_overlap_tamper_accuses_corrupt
     (α : Fin 3 → R) (corrupt : Fin 3)
     (key' : Fin 3 → ReplicatedKey R)
@@ -1324,31 +1685,78 @@ theorem replicated_overlap_tamper_accuses_corrupt
     (hwires : ∀ w ∈ wires', ∃ (v m : Fin 3 → R),
       add (add (m 0) (m 1)) (m 2) =
         mul (add (add (α 0) (α 1)) (α 2)) (add (add (v 0) (v 1)) (v 2)) ∧
-      ∀ p, p ≠ corrupt → w p = honestShare v m p)
-    (hBadOwn : (key' corrupt).alphaOwn ≠ α corrupt)
-    (hBadNext : (key' corrupt).alphaNext ≠ α (nextParty corrupt))
-    (χ : R) :
+      ∀ p, w p = honestShare v m p)
+    (hBadKey : (key' corrupt).alphaOwn ≠ α corrupt ∨
+      (key' corrupt).alphaNext ≠ α (nextParty corrupt))
+    (χ : R)
+    (hBatchNz : batchValEval wires' χ ≠ zero) :
     identifyCorrupt (pairCheckReplicated key' wires' χ) = some corrupt := by
+  have hwires_excl : ∀ w ∈ wires', ∃ (v m : Fin 3 → R),
+      add (add (m 0) (m 1)) (m 2) =
+        mul (add (add (α 0) (α 1)) (α 2)) (add (add (v 0) (v 1)) (v 2)) ∧
+      ∀ p, p ≠ corrupt → w p = honestShare v m p := by
+    intro w hw
+    obtain ⟨v, m, hmac, hall⟩ := hwires w hw
+    exact ⟨v, m, hmac, fun p _ => hall p⟩
   have hPass : pairCheckReplicated key' wires' χ corrupt = true :=
-    honest_pair_passes_under_single_corrupt α corrupt key' wires' hkey hwires χ
+    honest_pair_passes_under_single_corrupt α corrupt key' wires' hkey hwires_excl χ
   have hFailOther : ∀ e : Fin 3, e ≠ corrupt → pairCheckReplicated key' wires' χ e = false := by
     intro e he
-    have hp1_cases := fin3_other_is_next corrupt e he
-    simp only [pairCheckReplicated, Bool.and_eq_false_iff, decide_eq_false_iff_not]
-    left; left
-    rcases hp1_cases with h1 | h2
-    · rw [h1]
-      have hne2 : nextParty corrupt ≠ corrupt := nextParty_ne corrupt
-      rw [hkey (nextParty corrupt) hne2]
-      exact hBadNext
-    · have hne1 : nextParty e ≠ corrupt := fin3_next_ne_of_next_next corrupt e h2
-      rw [h2, hkey (nextParty e) hne1]
-      simp only [honestKey, h2]
-      exact fun hEq => hBadOwn hEq.symm
+    cases hEqBool : pairCheckReplicated key' wires' χ e with
+    | false => rfl
+    | true =>
+      exfalso
+      simp only [pairCheckReplicated, Bool.and_eq_true, decide_eq_true_eq] at hEqBool
+      obtain ⟨⟨hKeyOv, _⟩, hLoop⟩ := hEqBool
+      have hp1_cases := fin3_other_is_next corrupt e he
+      rcases hp1_cases with h1 | h2
+      · -- `nextParty e = corrupt`, so pair is `(corrupt, nextParty corrupt)`.
+        rw [h1] at hKeyOv hLoop
+        have hne2 : nextParty corrupt ≠ corrupt := nextParty_ne corrupt
+        rw [hkey (nextParty corrupt) hne2] at hKeyOv hLoop
+        have hNextEq : (key' corrupt).alphaNext = α (nextParty corrupt) := hKeyOv
+        have hOwnNe : (key' corrupt).alphaOwn ≠ α corrupt := by
+          rcases hBadKey with hO | hN
+          · exact hO
+          · exact absurd hNextEq hN
+        have hSum := pairMacCheckLoop_tampered_key_sum α corrupt (key' corrupt)
+          (honestKey α (nextParty corrupt)) χ one zero zero zero zero wires' hwires hLoop
+        simp only [zero_add, one_mul, honestKey] at hSum
+        rcases LawfulIntegralDomain.mul_eq_zero _ _ hSum with hδ | hB
+        · have hEqSum := eq_of_sub_eq_zero hδ
+          have hOwnEq : α corrupt = (key' corrupt).alphaOwn := by
+            have h1' : add (α corrupt) (add (α (nextParty corrupt)) (α (nextParty (nextParty corrupt))))
+                = add ((key' corrupt).alphaOwn) (add (α (nextParty corrupt)) (α (nextParty (nextParty corrupt)))) := by
+              rw [← add_assoc, ← add_assoc]; exact hEqSum
+            exact add_right_cancel h1'
+          exact hOwnNe hOwnEq.symm
+        · exact hBatchNz hB
+      · -- `nextParty (nextParty e) = corrupt`, so pair is `(nextParty e, corrupt)`.
+        have hne1 : nextParty e ≠ corrupt := fin3_next_ne_of_next_next corrupt e h2
+        rw [hkey (nextParty e) hne1] at hKeyOv hLoop
+        have hKeyOv' : α corrupt = (key' corrupt).alphaOwn := by
+          simpa only [honestKey, h2] using hKeyOv
+        have hOwnEq : (key' corrupt).alphaOwn = α corrupt := hKeyOv'.symm
+        have hNextNe : (key' corrupt).alphaNext ≠ α (nextParty corrupt) := by
+          rcases hBadKey with hO | hN
+          · exact absurd hOwnEq hO
+          · exact hN
+        have hLoop' : pairMacCheckLoop (honestKey α (nextParty e)) (key' corrupt)
+            (nextParty e) (nextParty (nextParty e)) χ one zero zero zero zero wires' = true := by
+          simpa only [h2] using hLoop
+        have hSum := pairMacCheckLoop_tampered_key_sum α (nextParty e)
+          (honestKey α (nextParty e)) (key' corrupt) χ one zero zero zero zero wires' hwires hLoop'
+        simp only [zero_add, one_mul, honestKey, h2, hOwnEq] at hSum
+        rcases LawfulIntegralDomain.mul_eq_zero _ _ hSum with hδ | hB
+        · have hEqSum := eq_of_sub_eq_zero hδ
+          have hNextEq : α (nextParty corrupt) = (key' corrupt).alphaNext :=
+            add_left_cancel hEqSum
+          exact hNextNe hNextEq.symm
+        · exact hBatchNz hB
   unfold identifyCorrupt
   rw [fin3_filter_unique _ corrupt hPass hFailOther]
 
-end ReplicatedProofs
+end ReplicatedDomain
 
 /-! ### Canonical `< p61` Share-Bit Verification & 3-Share Reduction -/
 
@@ -1590,5 +1998,43 @@ info: 'Dsig.DarkCoord.DarkFbaSound.fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero' 
 /-- info: 'Dsig.DarkCoord.DarkFbaSound.fp61_three_share_reduction_exact' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms fp61_three_share_reduction_exact
+
+/--
+info: [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.checkDarkFbaCert_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.fba_complementary_slackness_strong_duality | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.DarkCoord.DarkFbaSound.ComplementarySlackness]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.fba_farkas_refutes_strictly_better_surplus | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.spdz_mac_forgery_bound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.spdz_batch_mac_check_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.spdz_batch_mac_check_single_nonzero_zero_roots | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.beaver_triple_sacrifice_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.ext5_integrity_honest_passes | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.single_key_share_tamper_aborts | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.single_wire_share_tamper_aborts | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.replicated_pair_identifies_corrupt_custodian | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.replicated_overlap_tamper_accuses_corrupt | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.single_key_tamper_unattributable_when_batch_sum_zero | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.spdz_triple_batch_mac_check_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.fp61_three_share_reduction_exact | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [none]
+-/
+#guard_msgs in
+#audit_iacr_theorems [
+  checkDarkFbaCert_sound,
+  fba_complementary_slackness_strong_duality,
+  fba_farkas_refutes_strictly_better_surplus,
+  spdz_mac_forgery_bound,
+  spdz_batch_mac_check_sound,
+  spdz_batch_mac_check_single_nonzero_zero_roots,
+  beaver_triple_sacrifice_sound,
+  ext5_integrity_honest_passes,
+  single_key_share_tamper_aborts,
+  single_wire_share_tamper_aborts,
+  replicated_pair_identifies_corrupt_custodian,
+  replicated_overlap_tamper_accuses_corrupt,
+  single_key_tamper_unattributable_when_batch_sum_zero,
+  spdz_triple_batch_mac_check_sound,
+  fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero,
+  fp61_three_share_reduction_exact
+]
 
 end Dsig.DarkCoord.DarkFbaSound

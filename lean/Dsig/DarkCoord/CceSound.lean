@@ -1,31 +1,35 @@
 import Dsig.CertCheckers.PolymatrixCce
 import Dsig.CertCheckers.LratAndFarkas
+import Dsig.Tactics.AxiomAudit
 
 /-!
 # `Dsig.DarkCoord.CceSound` — Soundness and Private Delivery for the Dark CCE Mediator
 
 Formalizes `crates/dsig-dark-coord/src/cce.rs`:
 1. **General `N`-player finite games & exact CCE certificates** (`FiniteGame`, `CceDist`, `CceCert`,
-   `checkCceCert`, `checkCceCertWithFarkas`):
+   `buildCceLp`, `checkCceCert`, `checkCceCertWithFarkas`):
    - `cceCert_sound`: a verified certificate implies BOTH a valid simplex distribution
      (`weights.sum > 0`, nonnegative integer weights, every profile within action bounds) AND exact
      zero coarse regret for every player `i` and deviation `a' < actions i`.
-   - `cceCertWithFarkas_sound`: composes primal simplex + zero-regret verification with
-     `Dsig.CertCheckers.farkasUnsat_implies_infeasible`, certifying dual welfare optimality over
-     the support.
-   - `polymatrix_to_finiteGame_cce`: bridges `Dsig.CertCheckers.Cce.Polymatrix` to `FiniteGame`.
+   - `cceCertWithFarkas_sound`: requires `cert.farkasRows = buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen`
+     (matching `cce.rs:445-456` so arbitrary unbound rows like `[0·x ≤ -1]` are rejected), composes
+     primal simplex + zero-regret verification with `farkasUnsat_implies_infeasible_rat`, and proves
+     that EVERY valid CCE distribution `d'` on `cert.dist.support` has expected social welfare
+     strictly below `cert.welfareCutNum / cert.welfareCutDen`.
+   - `polymatrix_cce_bridge`: bridges `Dsig.CertCheckers.Cce.Polymatrix` to `FiniteGame`.
 2. **Oblivious CDF prefix selection (`sample_dark_inner`)**:
    - `cdfIndicator_unique_true`: for every `r < weights.sum`, the XOR-of-comparisons indicator
      `(r < P_j) ^^ (r < P_{j-1})` is strictly one-hot at the unique interval `[P_{j-1}, P_j)`
      containing `r`, so `xorSelect` recovers the exact owning profile's action.
 3. **3-custodian one-time-pad delivery secrecy**:
-   - `otp_delivery_bijection`: holding any 2 of 3 XOR shares of `pad_i` and observing
+   - `otp_delivery_hides_action`: holding any 2 of 3 XOR shares of `pad_i` and observing
      `ct_i = a_i ^^^ pad_i` determines a unique third share for every candidate action `a_i`,
      hiding every player's action from any single custodian and hiding `a_{-i}` from player `i`.
 4. **Descriptive falsifiers**:
    - `positive_regret_joint_law_rejected`
    - `zero_weight_simplex_rejected`
    - `negative_weight_signed_law_masks_positive_regret`
+   - `forged_arbitrary_farkas_row_rejected`
 -/
 
 namespace Dsig.DarkCoord.CceSound
@@ -92,11 +96,42 @@ def coarseRegret {n : Nat} (G : FiniteGame n) (d : CceDist n) (i : Fin n) (a' : 
 def ZeroCoarseRegret {n : Nat} (G : FiniteGame n) (d : CceDist n) : Prop :=
   ∀ i : Fin n, ∀ a' : Nat, a' < G.actions i → coarseRegret G d i a' ≤ 0
 
-/-- Scaled-integer CCE certificate with optional integer Farkas optimality lock. -/
+/-- Joint social welfare `W(s) = ∑_i u_i(s)` of pure joint profile `s`. -/
+def jointWelfare {n : Nat} (G : FiniteGame n) (s : Fin n → Nat) : Int :=
+  ((List.finRange n).map fun i => G.util i s).sum
+
+/-- Coordinate basis row of length `m` with `val` at index `k` and `0` elsewhere. -/
+def unitRow (m k : Nat) (val : Int) : List Int :=
+  (List.range m).map fun j => if j = k then val else 0
+
+/-- Exact game-bound integer Farkas inequality system over `d.support` for rational welfare cutoff
+`cutNum / cutDen` (`cutDen > 0`), mirroring `cce.rs::build_cce_lp` + `lp.rs::farkas_rows`:
+1. Simplex equality `∑_k x_k ≤ 1` and `-∑_k x_k ≤ -1`;
+2. Box bounds `x_k ≤ 1` and `-x_k ≤ 0` for each `k < d.support.length`;
+3. Coarse-regret rows `∑_k (u_i(a', s_{k,-i}) - u_i(s_k)) x_k ≤ 0` for all `i, a'`;
+4. Welfare cutoff row `∑_k (-cutDen * W(s_k)) x_k ≤ -cutNum` (refuting welfare `≥ cutNum / cutDen`). -/
+def buildCceLp {n : Nat} (G : FiniteGame n) (d : CceDist n) (cutNum : Int) (cutDen : Nat) :
+    List Inequality :=
+  let m := d.support.length
+  let simplexRows : List Inequality :=
+    [⟨List.replicate m 1, 1⟩, ⟨List.replicate m (-1), -1⟩]
+  let boxRows : List Inequality :=
+    (List.range m).flatMap fun k => [⟨unitRow m k 1, 1⟩, ⟨unitRow m k (-1), 0⟩]
+  let regretRows : List Inequality :=
+    (List.finRange n).flatMap fun i =>
+      (List.range (G.actions i)).map fun a' =>
+        ⟨d.support.map fun s => G.util i (deviateProfile s i a') - G.util i s, 0⟩
+  let welfareRow : Inequality :=
+    ⟨d.support.map fun s => -(cutDen : Int) * jointWelfare G s, -cutNum⟩
+  simplexRows ++ boxRows ++ regretRows ++ [welfareRow]
+
+/-- Scaled-integer CCE certificate with optional game-bound integer Farkas optimality lock. -/
 structure CceCert (n : Nat) where
   dist : CceDist n
-  farkasRows : List Inequality
-  farkasMults : List Int
+  welfareCutNum : Int := 0
+  welfareCutDen : Nat := 1
+  farkasRows : List Inequality := []
+  farkasMults : List Int := []
 
 /-- Executable CCE verifier (primal simplex + zero coarse regret). -/
 def checkCceCert {n : Nat} (G : FiniteGame n) (cert : CceCert n) : Bool :=
@@ -107,9 +142,15 @@ def checkCceCert {n : Nat} (G : FiniteGame n) (cert : CceCert n) : Bool :=
       (List.range (G.actions i)).all fun a' =>
         decide (coarseRegret G cert.dist i a' ≤ 0)
 
-/-- Executable CCE verifier with integer Farkas optimality lock (`checkFarkasUnsat`). -/
+/-- Executable CCE verifier with game-bound integer Farkas optimality lock (matching
+`cce.rs:445-456`): binds `cert.farkasRows` directly to `buildCceLp G cert.dist cert.welfareCutNum
+cert.welfareCutDen` before checking `checkFarkasUnsat`, rejecting arbitrary unbound rows such as
+`[0·x ≤ -1]`. -/
 def checkCceCertWithFarkas {n : Nat} (G : FiniteGame n) (cert : CceCert n) : Bool :=
-  checkCceCert G cert && checkFarkasUnsat cert.farkasRows cert.farkasMults
+  checkCceCert G cert &&
+    decide (0 < cert.welfareCutDen) &&
+    (cert.farkasRows == buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen) &&
+    checkFarkasUnsat cert.farkasRows cert.farkasMults
 
 /-- **Primal CCE certificate soundness (`cceCert_sound`).**
 A verified CCE certificate establishes both simplex validity (`w_k >= 0`, `sum w_k > 0`, all
@@ -125,18 +166,189 @@ theorem cceCert_sound {n : Nat} (G : FiniteGame n) (cert : CceCert n)
   · intro i a' ha'
     exact hreg i (List.mem_finRange i) a' (List.mem_range.mpr ha')
 
-/-- **Primal-dual Farkas-locked CCE soundness (`cceCertWithFarkas_sound`).**
-Passing `checkCceCertWithFarkas` proves simplex validity, exact zero coarse regret, AND
-infeasibility of the Farkas dual system (ruling out any CCE on the support strictly beating the
-certified welfare bound). -/
+private theorem dot_map_eq_wsumZip {n : Nat} :
+    ∀ (ss : List (Fin n → Nat)) (ws : List Nat) (f : (Fin n → Nat) → Int),
+      dot (ss.map f) (ws.map Int.ofNat) = wsumZip ss ws f
+  | [], _, _ => rfl
+  | _ :: _, [], _ => rfl
+  | s :: ss, w :: ws, f => by
+      simp only [List.map_cons, dot, wsumZip, dot_map_eq_wsumZip ss ws f]
+      rw [Int.mul_comm]
+      rfl
+
+private theorem wsumZip_sub {n : Nat} :
+    ∀ (ss : List (Fin n → Nat)) (ws : List Nat) (f g : (Fin n → Nat) → Int),
+      wsumZip ss ws (fun s => f s - g s) = wsumZip ss ws f - wsumZip ss ws g
+  | [], _, _, _ => rfl
+  | _ :: _, [], _, _ => rfl
+  | s :: ss, w :: ws, f, g => by
+      simp only [wsumZip, wsumZip_sub ss ws f g]
+      rw [Int.mul_sub]
+      omega
+
+private theorem wsumZip_scale {n : Nat} (c : Int) :
+    ∀ (ss : List (Fin n → Nat)) (ws : List Nat) (f : (Fin n → Nat) → Int),
+      wsumZip ss ws (fun s => c * f s) = c * wsumZip ss ws f
+  | [], _, _ => by simp [wsumZip]
+  | _ :: _, [], _ => by simp [wsumZip]
+  | s :: ss, w :: ws, f => by
+      simp only [wsumZip, wsumZip_scale c ss ws f, Int.mul_add]
+      ac_rfl
+
+private theorem dot_replicate_const (c : Int) :
+    ∀ (ws : List Nat),
+      dot (List.replicate ws.length c) (ws.map Int.ofNat) = c * (ws.sum : Int)
+  | [] => by simp [dot]
+  | w :: ws => by
+      simp only [List.length_cons, List.replicate_succ, List.map_cons, dot,
+        dot_replicate_const c ws, List.sum_cons, Int.natCast_add, Int.mul_add]
+      rfl
+
+private theorem dot_range'_ite (start : Nat) (val : Int) (k : Nat) :
+    ∀ (ws : List Nat),
+      dot ((List.range' start ws.length).map fun j => if j = k then val else 0) (ws.map Int.ofNat)
+        = if h : start ≤ k ∧ k < start + ws.length then val * (ws[k - start]'(by omega) : Int) else 0
+  | [] => by
+      simp only [List.length_nil, List.range'_zero, List.map_nil, dot]
+      split
+      · omega
+      · rfl
+  | w :: ws => by
+      simp only [List.length_cons, List.range'_succ, List.map_cons, dot]
+      rw [dot_range'_ite (start + 1) val k ws]
+      by_cases hEq : start = k
+      · subst hEq
+        have h1 : ¬ (start + 1 ≤ start ∧ start < start + 1 + ws.length) := by omega
+        have h2 : start ≤ start ∧ start < start + (ws.length + 1) := by omega
+        simp [h1, h2]
+      · by_cases hIn : start + 1 ≤ k ∧ k < start + 1 + ws.length
+        · have hIn' : start ≤ k ∧ k < start + (ws.length + 1) := by omega
+          have hidx : k - start = (k - (start + 1)) + 1 := by omega
+          simp only [hEq, ↓reduceIte, Int.zero_mul, Int.zero_add]
+          rw [dite_eq_left hIn, dite_eq_left hIn']
+          have hget : (w :: ws)[k - start]'(by simp; omega) = ws[k - (start + 1)]'(by omega) := by
+            simp [hidx]
+          rw [hget]
+        · have hOut : ¬ (start ≤ k ∧ k < start + (ws.length + 1)) := by omega
+          simp [hEq, hIn, hOut]
+
+private theorem getElem_le_sum : ∀ (ws : List Nat) (k : Nat) (hk : k < ws.length), ws[k] ≤ ws.sum
+  | [], _, hk => by cases hk
+  | w :: _, 0, _ => by simp
+  | _ :: ws, k + 1, hk => by
+      have ih := getElem_le_sum ws k (by simp at hk; omega)
+      simp only [List.getElem_cons_succ, List.sum_cons]
+      omega
+
+private theorem dotRat_div (as : List Int) (ws : List Nat) (T : Rat) :
+    dotRat as (ws.map fun (w : Nat) => (w : Rat) / T) = (dot as (ws.map Int.ofNat) : Rat) / T := by
+  induction as generalizing ws with
+  | nil => cases ws <;> simp [dotRat, dot, Rat.div_def, Rat.zero_mul]
+  | cons a as ih =>
+    cases ws with
+    | nil => simp [dotRat, dot, Rat.div_def, Rat.zero_mul]
+    | cons w ws =>
+      simp only [List.map_cons, dotRat, dot, ih, Rat.intCast_add, Rat.intCast_mul]
+      have hw : ((Int.ofNat w : Int) : Rat) = (w : Rat) := rfl
+      rw [hw, Rat.div_def, Rat.div_def, Rat.div_def, Rat.add_mul, Rat.mul_assoc]
+
+private theorem rat_div_le_of_mul_le (a b : Int) (T : Nat) (hT : 0 < T)
+    (hle : a ≤ b * (T : Int)) : (a : Rat) / (T : Rat) ≤ (b : Rat) := by
+  have hTpos : (0 : Rat) < (T : Rat) := by exact_mod_cast hT
+  have hleR : (a : Rat) ≤ (b : Rat) * (T : Rat) := by exact_mod_cast hle
+  have hinv : (0 : Rat) ≤ (T : Rat)⁻¹ := by
+    have : (0 : Rat) < (T : Rat)⁻¹ := Rat.inv_pos.mpr hTpos
+    grind
+  have hmul := Rat.mul_le_mul_of_nonneg_right hleR hinv
+  have hTne : (T : Rat) ≠ 0 := by grind
+  rw [Rat.div_def]
+  have hcancel : (b : Rat) * (T : Rat) * (T : Rat)⁻¹ = (b : Rat) := by
+    rw [Rat.mul_assoc, Rat.mul_inv_cancel _ hTne, Rat.mul_one]
+  rwa [hcancel] at hmul
+
+/-- **Primal-dual game-bound Farkas-locked CCE soundness (`cceCertWithFarkas_sound`).**
+Passing `checkCceCertWithFarkas` proves:
+1. Primal simplex validity and exact zero coarse regret of `cert.dist`;
+2. `cert.farkasRows = buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen` (binding the
+   Farkas certificate directly to the game `G` and support `cert.dist.support`);
+3. Rational infeasibility of `buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen`; and
+4. **Dual welfare optimality**: EVERY valid CCE distribution `d'` on `cert.dist.support` has
+   expected social welfare strictly below `cert.welfareCutNum / cert.welfareCutDen`. -/
 theorem cceCertWithFarkas_sound {n : Nat} (G : FiniteGame n) (cert : CceCert n)
     (h : checkCceCertWithFarkas G cert = true) :
     ValidSimplex G cert.dist ∧
       ZeroCoarseRegret G cert.dist ∧
-      ¬ ∃ x : List Int, ∀ r ∈ cert.farkasRows, dot r.coeff x ≤ r.bound := by
-  simp only [checkCceCertWithFarkas, Bool.and_eq_true] at h
-  have ⟨hs, hr⟩ := cceCert_sound G cert h.1
-  exact ⟨hs, hr, farkasUnsat_implies_infeasible h.2⟩
+      0 < cert.welfareCutDen ∧
+      cert.farkasRows = buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen ∧
+      (¬ ∃ x : List Rat, ∀ r ∈ buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen,
+          dotRat r.coeff x ≤ r.bound) ∧
+      (∀ d' : CceDist n, d'.support = cert.dist.support →
+          ValidSimplex G d' → ZeroCoarseRegret G d' →
+          (cert.welfareCutDen : Int) * d'.wsum (jointWelfare G) <
+            cert.welfareCutNum * (d'.totalWeight : Int)) := by
+  simp only [checkCceCertWithFarkas, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  obtain ⟨⟨⟨hcert, hden⟩, hrows⟩, hfarkas⟩ := h
+  have ⟨hs, hr⟩ := cceCert_sound G cert hcert
+  rw [hrows] at hfarkas
+  have hinfeas := farkasUnsat_implies_infeasible_rat hfarkas
+  refine ⟨hs, hr, hden, hrows, hinfeas, ?_⟩
+  intro d' hsupp hsimp' hreg'
+  refine Decidable.byContradiction fun hnotlt => ?_
+  have hge : cert.welfareCutNum * (d'.totalWeight : Int) ≤
+      (cert.welfareCutDen : Int) * d'.wsum (jointWelfare G) := by omega
+  let T : Nat := d'.totalWeight
+  have hT : 0 < T := hsimp'.2.1
+  have hlen : cert.dist.support.length = d'.weights.length := by
+    rw [← hsupp]; exact hsimp'.1
+  let x : List Rat := d'.weights.map fun (w : Nat) => (w : Rat) / (T : Rat)
+  apply hinfeas
+  refine ⟨x, ?_⟩
+  intro r hrMem
+  unfold buildCceLp at hrMem
+  simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false,
+    List.mem_flatMap, List.mem_range, List.mem_map] at hrMem
+  rw [dotRat_div]
+  rcases hrMem with ((hSimp | hBounds) | hReg) | hWelf
+  · rcases hSimp with rfl | rfl
+    · apply rat_div_le_of_mul_le _ _ T hT
+      rw [hlen, dot_replicate_const 1 d'.weights]
+      show 1 * (T : Int) ≤ 1 * (T : Int)
+      omega
+    · apply rat_div_le_of_mul_le _ _ T hT
+      rw [hlen, dot_replicate_const (-1) d'.weights]
+      show (-1 : Int) * (T : Int) ≤ (-1 : Int) * (T : Int)
+      omega
+  · rcases hBounds with ⟨k, hk, rfl | rfl⟩
+    · apply rat_div_le_of_mul_le _ _ T hT
+      unfold unitRow
+      rw [hlen, List.range_eq_range', dot_range'_ite 0 1 k d'.weights]
+      have hk' : 0 ≤ k ∧ k < 0 + d'.weights.length := by omega
+      rw [dite_eq_left hk']
+      simp only [Nat.sub_zero, Int.one_mul]
+      have hle := getElem_le_sum d'.weights k (by omega)
+      unfold T CceDist.totalWeight
+      omega
+    · apply rat_div_le_of_mul_le _ _ T hT
+      unfold unitRow
+      rw [hlen, List.range_eq_range', dot_range'_ite 0 (-1) k d'.weights]
+      have hk' : 0 ≤ k ∧ k < 0 + d'.weights.length := by omega
+      rw [dite_eq_left hk']
+      simp only [Nat.sub_zero]
+      omega
+  · rcases hReg with ⟨i, _, a', ha', rfl⟩
+    apply rat_div_le_of_mul_le _ _ T hT
+    rw [← hsupp, dot_map_eq_wsumZip, wsumZip_sub]
+    have hri := hreg' i a' ha'
+    unfold coarseRegret CceDist.wsum at hri
+    dsimp only
+    omega
+  · subst hWelf
+    apply rat_div_le_of_mul_le _ _ T hT
+    rw [← hsupp, dot_map_eq_wsumZip, wsumZip_scale]
+    show -(cert.welfareCutDen : Int) * d'.wsum (jointWelfare G) ≤ -cert.welfareCutNum * (T : Int)
+    rw [Int.neg_mul, Int.neg_mul]
+    dsimp only [T]
+    omega
 
 /-- Exact rational cross-multiplication equivalence: for positive scale `T = d.totalWeight > 0`,
 zero scaled regret implies `sum_k (w_k / T) u_i(a', s_{-i}) ≤ sum_k (w_k / T) u_i(s)`. -/
@@ -201,7 +413,7 @@ theorem polymatrix_cce_bridge {n m : Nat} (hm : 0 < m)
     (P : Dsig.CertCheckers.Cce.Polymatrix n m)
     (mu : List (Dsig.CertCheckers.Cce.Profile n m × Nat))
     (h : checkCceCert (polymatrixToFiniteGame hm P)
-      ⟨⟨mu.map fun p j => (p.1 j).val, mu.map (·.2)⟩, [], []⟩ = true) :
+      { dist := ⟨mu.map fun p j => (p.1 j).val, mu.map (·.2)⟩ } = true) :
     Dsig.CertCheckers.Cce.IsCce P.util mu := by
   have ⟨hs, hreg⟩ := cceCert_sound (polymatrixToFiniteGame hm P) _ h
   refine ⟨hs.2.1, fun i a' => ?_⟩
@@ -400,21 +612,51 @@ def constProf (a b c : Nat) : Fin 3 → Nat
 `(0, 0, 0)` gives player 0 a strictly positive coarse regret (`+16 > 0`) for deviating to action `1`,
 and `checkCceCert` rejects it. -/
 theorem positive_regret_joint_law_rejected :
-    let badCert : CceCert 3 := ⟨⟨[constProf 0 0 0], [1]⟩, [], []⟩
+    let badCert : CceCert 3 := { dist := ⟨[constProf 0 0 0], [1]⟩ }
     coarseRegret threePlayerGame badCert.dist ⟨0, by omega⟩ 1 = 16 ∧
       checkCceCert threePlayerGame badCert = false := by
   decide
 
 /-- Honest collision-free pure profile `(0, 1, 2)` has zero coarse regret and passes `checkCceCert`. -/
 theorem collision_free_profile_accepted :
-    let goodCert : CceCert 3 := ⟨⟨[constProf 0 1 2], [1]⟩, [], []⟩
+    let goodCert : CceCert 3 := { dist := ⟨[constProf 0 1 2], [1]⟩ }
     checkCceCert threePlayerGame goodCert = true := by
+  decide
+
+/-- Honest collision-free profile `(0, 1, 2)` has welfare `30`; supplying valid Farkas multipliers
+(`30` on `simplex_le`, `1` on `welfare_cut`) on `buildCceLp threePlayerGame goodDist 31 1` passes
+`checkCceCertWithFarkas`, certifying that no CCE on this support reaches welfare `≥ 31`. -/
+theorem collision_free_profile_farkas_locked :
+    let goodDist : CceDist 3 := ⟨[constProf 0 1 2], [1]⟩
+    let rows := buildCceLp threePlayerGame goodDist 31 1
+    let mults : List Int := 30 :: List.replicate (rows.length - 2) 0 ++ [1]
+    let lockedCert : CceCert 3 := {
+      dist := goodDist, welfareCutNum := 31, welfareCutDen := 1,
+      farkasRows := rows, farkasMults := mults
+    }
+    checkCceCertWithFarkas threePlayerGame lockedCert = true := by
+  decide
+
+/-- **Falsifier (`forged_arbitrary_farkas_row_rejected`)**: supplying an arbitrary trivially
+infeasible Farkas row `[0·x ≤ -1]` with multiplier `[1]` passes bare `checkFarkasUnsat` (`true`),
+yet is unconditionally REJECTED by `checkCceCertWithFarkas` (`false`) because `farkasRows` is
+bound directly to `buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen` (matching
+`cce.rs:445-456`). -/
+theorem forged_arbitrary_farkas_row_rejected :
+    let goodDist : CceDist 3 := ⟨[constProf 0 1 2], [1]⟩
+    let forgedCert : CceCert 3 := {
+      dist := goodDist, welfareCutNum := 0, welfareCutDen := 1,
+      farkasRows := [⟨[0], -1⟩], farkasMults := [1]
+    }
+    checkCceCert threePlayerGame forgedCert = true ∧
+      checkFarkasUnsat forgedCert.farkasRows forgedCert.farkasMults = true ∧
+      checkCceCertWithFarkas threePlayerGame forgedCert = false := by
   decide
 
 /-- **Falsifier (`zero_weight_simplex_rejected`)**: all-zero weights make every coarse-regret
 inequality trivially `0 ≤ 0`, so only the positive-total simplex check rejects it. -/
 theorem zero_weight_simplex_rejected :
-    let zeroCert : CceCert 3 := ⟨⟨[constProf 0 0 0], [0]⟩, [], []⟩
+    let zeroCert : CceCert 3 := { dist := ⟨[constProf 0 0 0], [0]⟩ }
     coarseRegret threePlayerGame zeroCert.dist ⟨0, by omega⟩ 1 = 0 ∧
       checkCceCert threePlayerGame zeroCert = false := by
   decide
@@ -432,5 +674,27 @@ theorem negative_weight_signed_law_masks_positive_regret :
       (2 * (d0_good - u0_good) + (-1) * (d0_bad - u0_bad)) ≤ 0 ∧
       (d0_bad - u0_bad) > 0 := by
   decide
+
+/-! ## 6. Compile-Time IACR Axiom & Vacuity Audit -/
+
+/--
+info: [IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.cceCert_sound | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.cceCertWithFarkas_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.polymatrix_cce_bridge | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.oblivious_cdf_pick_correct | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.otp_delivery_hides_action | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.collision_free_profile_farkas_locked | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CceSound.forged_arbitrary_farkas_row_rejected | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+-/
+#guard_msgs in
+#audit_iacr_theorems [
+  cceCert_sound,
+  cceCertWithFarkas_sound,
+  polymatrix_cce_bridge,
+  oblivious_cdf_pick_correct,
+  otp_delivery_hides_action,
+  collision_free_profile_farkas_locked,
+  forged_arbitrary_farkas_row_rejected
+]
 
 end Dsig.DarkCoord.CceSound
