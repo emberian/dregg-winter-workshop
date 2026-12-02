@@ -2,7 +2,7 @@
 //! Zero-Copy Account-Backed `Ring71 + OuterLab` Streaming Verifier (`0 B` heap!).
 //!
 //! Operates directly in-place on a Solana account's `&mut [u8]` buffer (up to `10 MiB`),
-//! enabling full-scale multi-round `OuterLab` verification (`r2`, `n0 = 900`, `50,492 B` proof,
+//! enabling full-scale multi-round `OuterLab` verification (`r2`, `n0 = 900`, `50,020 B` proof,
 //! `~810 KiB` state account) AND chained static-weight multilinear openings from Batched `PTQ1_0`
 //! Sumcheck with `pinocchio::no_allocator!()` (provably `0 B` SBF heap) and `< 1.0M CU/tx`.
 
@@ -97,6 +97,7 @@ pub const OFF_UNPACK_BYTE_POS: usize = 320;
 pub const OFF_UNPACK_BIT_N: usize = 324;
 pub const OFF_JL_SEED: usize = 328;
 pub const OFF_TRANSCRIPT: usize = 360; // 344 B (338 used)
+pub const OFF_TRANSCRIPT_VERSION: usize = 703;
 pub const OFF_LANE_RNG: usize = 704; // 184 B (177 used)
 pub const OFF_RHS: usize = 888; // 560 B
 pub const OFF_RHS_NEXT: usize = 1448; // 560 B
@@ -1245,6 +1246,7 @@ fn write_common_plan_layout(
     let neg_hc_off = neg_ca_off + max_neg_ca * RING71_RAW_BYTES;
 
     state[OFF_MAGIC..OFF_MAGIC + 4].copy_from_slice(&ZCLB_STATE_MAGIC);
+    state[OFF_TRANSCRIPT_VERSION] = 1;
     state[OFF_ROUND] = 0;
     state[OFF_VERIFIED] = 0;
     state[OFF_N_ROUNDS] = plan.n_rounds as u8;
@@ -1349,7 +1351,7 @@ pub fn init_standalone_olab(
     state[OFF_STMT_DIGEST..OFF_STMT_DIGEST + 32].copy_from_slice(&stmt_digest);
     state[OFF_LANE_SEED..OFF_LANE_SEED + 32].copy_from_slice(&lane_seed);
 
-    let tr = Transcript::new(protocol);
+    let tr = Transcript::outer_lab(protocol, &crs_seed, &lane_seed, rhs_bytes);
     write_transcript(state, &tr);
     write_ring_raw(state, OFF_RHS, &rhs);
     write_xof(state, OFF_LANE_RNG, &XofRng::from_seed(lane_seed));
@@ -1530,7 +1532,10 @@ pub fn step_zero_copy(
     proof_buf: &[u8],
     work_budget: usize,
 ) -> Result<bool, OuterLabError> {
-    if state.len() < FIXED_HEADER_LEN || state[OFF_MAGIC..OFF_MAGIC + 4] != ZCLB_STATE_MAGIC {
+    if state.len() < FIXED_HEADER_LEN
+        || state[OFF_MAGIC..OFF_MAGIC + 4] != ZCLB_STATE_MAGIC
+        || state[OFF_TRANSCRIPT_VERSION] != 1
+    {
         return Err(OuterLabError::CorruptState);
     }
     let proof_len = get_u32(state, OFF_PROOF_LEN) as usize;

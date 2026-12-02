@@ -4,6 +4,7 @@
 
 pub mod admissibility;
 pub mod chain;
+mod connections;
 pub mod crypto;
 pub mod custodian;
 pub mod custody_mesh;

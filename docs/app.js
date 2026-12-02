@@ -5,145 +5,17 @@
   const FIXTURES = window.DREGG_FIXTURES;
   const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
-  // ---------------------------------------------------------------------------
-  // Utility helpers: hex, UTF-8, little-endian readers, Base58, SHA-256
-  // ---------------------------------------------------------------------------
-  function hexToBytes(hex) {
-    const clean = hex.trim();
-    const out = new Uint8Array(clean.length / 2);
-    for (let i = 0; i < out.length; i++) {
-      out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-    }
-    return out;
-  }
-
-  function bytesToHex(bytes) {
-    let s = "";
-    for (let i = 0; i < bytes.length; i++) {
-      s += bytes[i].toString(16).padStart(2, "0");
-    }
-    return s;
-  }
-
-  function asciiBytes(str) {
-    const out = new Uint8Array(str.length);
-    for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i);
-    return out;
-  }
-
-  function concatBytes(parts) {
-    let total = 0;
-    for (const p of parts) total += p.length;
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const p of parts) {
-      out.set(p, off);
-      off += p.length;
-    }
-    return out;
-  }
-
-  function readU16LE(b, off) {
-    return b[off] | (b[off + 1] << 8);
-  }
+  const {hexToBytes, bytesToHex, asciiBytes, concatBytes, readU16LE, readU64LE,
+    u16LE, u32LE, bytesToBase58, sha256: sha256Sync} = window.dreggCrypto;
 
   function readU32LE(b, off) {
     return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
-  }
-
-  function readU64LE(b, off) {
-    let v = 0n;
-    for (let i = 7; i >= 0; i--) v = (v << 8n) | BigInt(b[off + i]);
-    return v;
-  }
-
-  function u16LE(v) {
-    return new Uint8Array([v & 0xff, (v >>> 8) & 0xff]);
-  }
-
-  function u32LE(v) {
-    return new Uint8Array([v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]);
-  }
-
-  const B58_ALPHA = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-  function bytesToBase58(bytes) {
-    let n = 0n;
-    for (const b of bytes) n = (n << 8n) + BigInt(b);
-    let out = "";
-    while (n > 0n) {
-      out = B58_ALPHA[Number(n % 58n)] + out;
-      n /= 58n;
-    }
-    for (const b of bytes) {
-      if (b === 0) out = "1" + out;
-      else break;
-    }
-    return out || "1";
   }
 
   function base64ToBytes(b64) {
     const bin = atob(b64);
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  }
-
-  // Pure-JS SHA-256 (FIPS 180-4) so offline file:// works identically to HTTPS/localhost WebCrypto.
-  const SHA256_K = new Uint32Array([
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-  ]);
-
-  function sha256Sync(msg) {
-    const bitLen = BigInt(msg.length) * 8n;
-    const padLen = ((msg.length + 9 + 63) >> 6) << 6;
-    const buf = new Uint8Array(padLen);
-    buf.set(msg);
-    buf[msg.length] = 0x80;
-    for (let i = 0; i < 8; i++) {
-      buf[padLen - 1 - i] = Number((bitLen >> BigInt(i * 8)) & 0xffn);
-    }
-    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-    const w = new Uint32Array(64);
-    for (let off = 0; off < padLen; off += 64) {
-      for (let i = 0; i < 16; i++) {
-        w[i] = ((buf[off + i * 4] << 24) | (buf[off + i * 4 + 1] << 16) |
-                (buf[off + i * 4 + 2] << 8) | buf[off + i * 4 + 3]) >>> 0;
-      }
-      for (let i = 16; i < 64; i++) {
-        const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
-        const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
-        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
-      }
-      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-      for (let i = 0; i < 64; i++) {
-        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
-        const ch = (e & f) ^ (~e & g);
-        const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
-        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
-        const maj = (a & b) ^ (a & c) ^ (b & c);
-        const t2 = (S0 + maj) >>> 0;
-        h = g; g = f; f = e; e = (d + t1) >>> 0;
-        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-      }
-      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
-    }
-    const out = new Uint8Array(32);
-    const hs = [h0, h1, h2, h3, h4, h5, h6, h7];
-    for (let i = 0; i < 8; i++) {
-      out[i * 4] = (hs[i] >>> 24) & 0xff;
-      out[i * 4 + 1] = (hs[i] >>> 16) & 0xff;
-      out[i * 4 + 2] = (hs[i] >>> 8) & 0xff;
-      out[i * 4 + 3] = hs[i] & 0xff;
-    }
     return out;
   }
 
@@ -235,11 +107,11 @@
       const activeOps = readU32LE(raw, 8 + 128 + 8 + 48);
       return { kind: "ProtocolConfig", summary: `${pubkey.slice(0, 10)}… | next_job_id=${nextJob} active_operators=${activeOps}` };
     }
-    if (["DRGOPBD1","DRGOPBD2"].includes(tag8) && raw.length >= (tag8 === "DRGOPBD2" ? 148 : 136)) {
+    if (["DRGOPBD1","DRGOPBD2","DRGOPBD3"].includes(tag8) && raw.length >= ({DRGOPBD3: 180, DRGOPBD2: 148, DRGOPBD1: 136}[tag8])) {
       const op = bytesToBase58(raw.slice(8, 40));
       const bonded = readU64LE(raw, 72);
       const clean = readU64LE(raw, 104);
-      const active = raw[tag8 === "DRGOPBD2" ? 137 : 133];
+      const active = raw[tag8 === "DRGOPBD1" ? 133 : 137];
       return { kind: "OperatorBond", summary: `op=${op.slice(0, 10)}… | bonded=${bonded} epochs_clean=${clean} active=${active}` };
     }
     if (tag8 === "DRGMODL1" && raw.length >= 132) {
@@ -247,7 +119,7 @@
       const royalty = readU16LE(raw, 129);
       return { kind: "ModelRecord", summary: `model_id=${modelId} | royalty_bps=${royalty}` };
     }
-    if (["DRGJOB01","DRGJOB02"].includes(tag8) && raw.length >= (tag8 === "DRGJOB02" ? 1741 : 1605)) {
+    if (["DRGJOB01","DRGJOB02","DRGJOB03"].includes(tag8) && raw.length >= ({DRGJOB03: 1742, DRGJOB02: 1741, DRGJOB01: 1605}[tag8])) {
       const jobId = readU64LE(raw, 8);
       const mode = raw[56] === 1 ? "EagerPqVfhe" : "Optimistic";
       const statuses = ["Open", "Responded", "Settled", "Challenged", "Slashed", "Cancelled"];
@@ -382,7 +254,7 @@
 
     if (verified === 1) {
       verdict.className = "verdict verdict-pass";
-      vTitle.textContent = "Recorded run completed · 22 verification steps";
+      vTitle.textContent = `Recorded run completed · ${r71.total_steps} verification steps`;
       vBody.textContent = `Peak step ${fmtNum(r71.max_step_cu)} CU (<= 1.4M cap), total ${fmtNum(r71.total_verify_cu)} CU. CloseProofBuffer (${fmtNum(r71.close_cu)} CU) reclaims 100% of temporary rent.`;
     } else if (cur) {
       verdict.className = "verdict verdict-pass";
@@ -390,8 +262,8 @@
       vBody.textContent = cur.desc;
     } else {
       verdict.className = "verdict verdict-pass";
-      vTitle.textContent = "READY · ProofBuffer uploaded (7,776 B), awaiting step #0";
-      vBody.textContent = "Inspect each of the 22 recorded SBF transactions.";
+      vTitle.textContent = `READY · ProofBuffer uploaded (${fmtNum(r71.size_bytes)} B), awaiting step #0`;
+      vBody.textContent = `Inspect each of the ${r71.total_steps} recorded SBF transactions.`;
     }
 
     phasesEl.innerHTML = r71.phases.map((ph) => {
@@ -845,10 +717,10 @@
     const values = pi.map(row => Array.from({length:20}, (_, i) => readU64LE(row,8*i)));
     const sums = values[0].map((_, i) => (values[0][i]+values[1][i]+values[2][i]) % P61);
     const zero = k => sums.slice(5*k,5*k+5).every(v => v === 0n);
-    const digest = hash(asciiBytes("hfhss/plastic-memory/erasure-attest/v3"), context,
+    const digest = hash(asciiBytes("dreggference/erasure-attest/v4"), hexToBytes(erFix.program), u64LE(erFix.job_id), context,
       ...prev, ...commits, hash(bytes.slice(0,688)));
     return [
-      ["Job context", "Realm and target episode",readU64LE(context,0) === BigInt(erFix.realm) && readU64LE(context,8) === BigInt(erFix.target)],
+      ["Job context", "Realm and target episode",readU64LE(context,0) === BigInt(erFix.job_id) && readU64LE(context,8) === BigInt(erFix.job_id)],
       ["Field encodings","60 canonical limbs",values.flat().every(v => v < P61)],
       ["Value and MAC relations","Zero value, MAC and live-state residuals",zero(0) && zero(1) && zero(3)],
       ["State fingerprint","Nonzero aggregate",!zero(2)],
@@ -856,7 +728,7 @@
         bytesEq(tag, hash(asciiBytes("hfhss/plastic-memory/erasure-tag/v2"),u64LE(BigInt(i)),context,...commits,...pi)))],
       ["State chain","Anchored previous commitments and three transitions",canonicalSet(prev) &&
         bytesToHex(digest) === erFix.settled_root &&
-        prev.every((v,i) => !bytesEq(v,commits[i]))],
+        prev.every((v,i) => bytesToHex(v) === erFix.previous_heads[i] && !bytesEq(v,commits[i]))],
       ["Committee","Assigned public keys",canonicalSet(keys) && keys.every((v,i) => bytesToHex(v) === erFix.committee[i])],
       ["Attestation","Three strict Ed25519 signatures",keys.every((key,i) => ed25519Verify(key,digest,signatures[i]))],
     ];

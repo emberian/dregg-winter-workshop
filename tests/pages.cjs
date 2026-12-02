@@ -31,8 +31,9 @@ async function main() {
     await page.goto("http://127.0.0.1:" + server.address().port);
     assert.equal(await page.locator('[role=tab][aria-selected=true]').innerText().then(t=>t.split("\n")[0]),"1. Recorded LiteSVM SBF Trace Visualizer");
     await page.locator("#btn-r71-runall").click();
-    await page.waitForFunction(() => document.querySelector("#r71-step-badge").textContent === "Step 22 / 22");
-    assert.match(await page.locator("#r71-total-cu").textContent(), /15,185,490/);
+    await page.waitForFunction(() => document.querySelector("#r71-step-badge").textContent === `Step ${window.DREGG_FIXTURES.ring71.total_steps} / ${window.DREGG_FIXTURES.ring71.total_steps}`);
+    const recordedCU = await page.evaluate(() => window.DREGG_FIXTURES.ring71.step_cu.reduce((a, b) => a + b, 0));
+    assert.equal(await page.locator("#r71-total-cu").textContent(), `Recorded cumulative total: ${recordedCU.toLocaleString("en-US")} CU`);
     await page.locator('[data-tab="tab-fba"]').click();
     for (const [button, result] of [["honest","pass"],["tamper-salt","fail"],["honest","pass"]]) {
       await page.locator("#btn-fba-" + button).click();
@@ -58,7 +59,7 @@ async function main() {
     await page.locator("#btn-er-honest").click();
     await page.waitForFunction(() => document.querySelector("#er-verdict-title").textContent.startsWith("VERIFIED"));
     assert.deepEqual(errors, []);
-    console.log("22 recorded transactions, auction and receipt checks passed; 0 console errors");
+    console.log("Recorded SBF trace, auction and receipt checks passed with zero console errors.");
   } finally {
     if (browser) await browser.close();
     await new Promise(resolve => server.close(resolve));

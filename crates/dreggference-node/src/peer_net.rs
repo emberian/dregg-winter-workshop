@@ -41,13 +41,21 @@ impl PeerHttpServer {
         let stop_flag = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
+            let slots = &crate::connections::HTTP_REQUESTS;
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                        let _ = handle_http_conn(stream, &local_bus);
+                    Ok((stream, peer)) => {
+                        let Some(permit) = slots.acquire(peer.ip(), &stream) else {
+                            continue;
+                        };
+                        let bus = local_bus.clone();
+                        thread::spawn(move || {
+                            let _permit = permit;
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let _ = handle_http_conn(stream, &bus);
+                        });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(15));
@@ -279,7 +287,7 @@ impl PeerShareBus for HttpPeerBus {
     fn load_shares(&self, job_id: u64) -> Result<Vec<CustodyNotice>, NodeError> {
         let mut by_idx = std::collections::BTreeMap::new();
         for s in self.local.load_shares(job_id)? {
-            by_idx.insert((s.custodian_pk, s.kind()), s);
+            by_idx.insert((s.custodian_pk, s.kind(), s.signature.clone()), s);
         }
         for peer in &self.peers {
             if let Ok(resp) = self.agent.get(&format!("{peer}/shares/{job_id}")).call() {
@@ -301,7 +309,7 @@ impl PeerShareBus for HttpPeerBus {
                                 .is_ok()
                         {
                             if self.local.publish_share(&s).is_ok() {
-                                by_idx.entry((s.custodian_pk, s.kind())).or_insert(s);
+                                by_idx.entry((s.custodian_pk, s.kind(), s.signature.clone())).or_insert(s);
                             }
                         }
                     }
@@ -357,7 +365,7 @@ impl PeerShareBus for HttpPeerBus {
     fn load_erasure_sigs(&self, job_id: u64) -> Result<Vec<ErasureAttestationShare>, NodeError> {
         let mut by_idx = std::collections::BTreeMap::new();
         for s in self.local.load_erasure_sigs(job_id)? {
-            by_idx.insert(s.custodian_pk, s);
+            by_idx.insert((s.custodian_pk, s.attestation_digest), s);
         }
         for peer in &self.peers {
             if let Ok(resp) = self
@@ -368,7 +376,7 @@ impl PeerShareBus for HttpPeerBus {
                 if let Ok(list) = resp.into_json::<Vec<ErasureAttestationShare>>() {
                     for s in list {
                         if s.job_id == job_id && s.verify().is_ok() {
-                            by_idx.entry(s.custodian_pk).or_insert(s);
+                            by_idx.entry((s.custodian_pk, s.attestation_digest)).or_insert(s);
                         }
                     }
                 }
@@ -384,6 +392,23 @@ mod tests {
     use crate::custodian::PublicShare;
     use solana_keypair::Keypair;
     use solana_signer::Signer;
+
+    #[test]
+    fn incomplete_request_leaves_capacity_for_other_clients() {
+        let server = PeerHttpServer::start("127.0.0.1:0", InMemoryShareBus::new()).unwrap();
+        let mut pending = TcpStream::connect(server.local_addr()).unwrap();
+        pending.write_all(b"GET /").unwrap();
+        let mut ready = TcpStream::connect(server.local_addr()).unwrap();
+        ready
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        ready
+            .write_all(b"GET /absent HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut reply = String::new();
+        ready.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 404"));
+    }
 
     #[test]
     fn http_peer_bus_exchanges_signed_shares_over_real_tcp_sockets() {

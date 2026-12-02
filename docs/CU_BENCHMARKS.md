@@ -1,6 +1,6 @@
 # Solana SBF compute units
 
-The recorded trace and table use the SBF build at `0e87c8a`. PDA derivation costs vary with generated account addresses. The budget instruction and token CPIs are included where the corresponding transaction uses them.
+The historical table uses the SBF build at `0e87c8a`. PDA derivation costs vary with generated account addresses. The budget instruction and token CPIs are included where the corresponding transaction uses them.
 
 | Workflow | Environment | CU |
 | --- | --- | ---: |
@@ -17,6 +17,6 @@ The recorded trace and table use the SBF build at `0e87c8a`. PDA derivation cost
 | Registered rank-16 winning-tile verification | LiteSVM | 893,421 |
 | Rank-128 inadmissible PTQ1 block and slash | LiteSVM | 305,034 |
 
-The 7,776-byte Ring71 R1 fixture used 22 verification transactions totaling 15,185,490 CU, with a peak of 966,125 CU. The browser trace contains every measured step. A successful diagnostic proof sets the verification flag and leaves eager settlement disabled.
+The current 7,726-byte R1 fixture completed in 31 LiteSVM verification transactions totaling 20,813,804 CU. The peak was 895,111 CU. The browser trace records each transaction. The bound statement permits a verified zero-escrow diagnostic to settle.
 
 Reproduce the core measurements after building the programs with `cargo test -p dreggference-sdk --test svm_e2e -- --nocapture`. The local validator and standalone auction and court instructions have their own measurement guides. [Validator smoke](VALIDATOR_SMOKE.md) · [Auction and court benchmarks](DARKFBA_AND_DISPUTE_CU.md)

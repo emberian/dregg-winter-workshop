@@ -3,7 +3,7 @@
 //! Fiat-Shamir duplex [`Transcript`], [`XofRng`], and [`FieldStream`] matching `dsig-v2` and
 //! `hfhss` bit-for-bit.
 
-use crate::fp::{Fp, P};
+use crate::fp::{Ext5, Fp, P};
 
 /// 25-lane Keccak-1600 state.
 pub type State = [u64; 25];
@@ -114,6 +114,13 @@ pub struct Sponge12 {
 }
 
 impl Sponge12 {
+    pub fn write_bytes(&self, out: &mut [u8; 201]) {
+        for i in 0..25 {
+            out[8 * i..8 * i + 8].copy_from_slice(&self.state[i].to_le_bytes());
+        }
+        out[200] = self.pos as u8;
+    }
+
     pub const fn new() -> Self {
         Self {
             state: [0; 25],
@@ -302,9 +309,46 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    pub fn absorb_ext(&mut self, label: &[u8], elems: &[Ext5]) {
+        self.sponge.absorb(&(label.len() as u64).to_le_bytes());
+        self.sponge.absorb(label);
+        self.sponge
+            .absorb(&((elems.len() * Ext5::BYTES) as u64).to_le_bytes());
+        for &e in elems {
+            self.sponge.absorb(&e.to_bytes());
+        }
+        self.used = self.buffer.len();
+    }
+
+    pub fn challenge_ext(&mut self) -> Ext5 {
+        Ext5([
+            self.challenge_fp(),
+            self.challenge_fp(),
+            self.challenge_fp(),
+            self.challenge_fp(),
+            self.challenge_fp(),
+        ])
+    }
+
+    pub fn write_bytes(&self, out: &mut [u8; Self::SERIALIZED_LEN]) {
+        let mut sp = [0u8; 201];
+        self.sponge.write_bytes(&mut sp);
+        out[..201].copy_from_slice(&sp);
+        out[201..201 + RATE].copy_from_slice(&self.buffer);
+        out[201 + RATE] = self.used as u8;
+    }
+
     pub const SERIALIZED_LEN: usize = 201 + RATE + 1;
 
     /// Bound to `"dsig-v2/transcript"` + `protocol`.
+    pub fn outer_lab(protocol: &[u8], crs: &[u8; 32], lane: &[u8; 32], rhs: &[u8]) -> Self {
+        let mut tr = Self::new(protocol);
+        tr.absorb(b"olab/crs", crs);
+        tr.absorb(b"olab/lane", lane);
+        tr.absorb(b"olab/rhs", rhs);
+        tr
+    }
+
     pub fn new(protocol: &[u8]) -> Self {
         Self::with_domain(b"dsig-v2/transcript", protocol)
     }
@@ -396,6 +440,13 @@ pub struct XofRng {
 }
 
 impl XofRng {
+    pub fn write_bytes(&self, out: &mut [u8; Self::SERIALIZED_LEN]) {
+        out[..32].copy_from_slice(&self.seed);
+        out[32..40].copy_from_slice(&self.counter.to_le_bytes());
+        out[40..40 + RATE].copy_from_slice(&self.block);
+        out[40 + RATE] = self.used as u8;
+    }
+
     pub const SERIALIZED_LEN: usize = 32 + 8 + RATE + 1;
 
     pub fn from_seed(seed: [u8; 32]) -> Self {

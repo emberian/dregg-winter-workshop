@@ -10,6 +10,7 @@ members = [
 # from `dreggference-program`'s `pinocchio/alloc` feature unification so
 # `dreggference_darkfba.so` stays ~18 KiB and `dreggference_col_dispute.so` ~32 KiB).
 exclude = [
+    "crates/dreggference-batch-sumcheck",
     "crates/dreggference-darkfba",
     "crates/dreggference-col-dispute",
 ]

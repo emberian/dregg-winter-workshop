@@ -16,7 +16,7 @@ export PATH="${HOME}/.local/share/solana/install/active_release/bin:${PATH}"
 CLUSTER="localnet"
 RPC_URL=""
 WORK_DIR=""
-PROMPT_FILE=/dev/stdin
+PROMPT_FILE=""
 MODE="optimistic"
 CHALLENGE_ERASURE=0
 KEEP_RUNNING=0
@@ -32,7 +32,7 @@ Options:
   --rpc-url <URL>               Override RPC URL (default: http://127.0.0.1:8899 or https://api.devnet.solana.com)
   --work-dir <DIR>              Directory for generated keypairs, logs, PID files, and peer bus
   --authority <KEYPAIR.json>    Use an existing funded authority keypair (recommended for devnet)
-  --prompt-file <PATH>          Private input file (default: stdin)
+  --prompt-file <PATH>          Optimistic signed-i40 rows (default: bundled Bonsai rows)
   --mode <optimistic|eager-pq-vfhe>
                                 Job mode (default: optimistic)
   --challenge-erasure           Issue a live ErasureChallenge and verify the 1,072 B 3-custodian
@@ -114,6 +114,29 @@ cleanup() {
     done
 }
 trap cleanup EXIT
+
+source "${ROOT_DIR}/scripts/bonsai-demo.sh"
+case "${MODE}" in
+    optimistic)
+        prepare_demo_matrix
+        MODEL1_ROOT_HEX="${MATRIX_ROOT}"
+        PROMPT_FILE="${MATRIX_INPUT}"
+        WORKER_EXTRA=(--backend ptq1-matrix "${MATRIX_ARGS[@]}")
+        USER_EXTRA=(--masked-matrix "${MATRIX_WEIGHTS}" "${MATRIX_PUBLIC}" "${WORK_DIR}/output.u64" --settle)
+        AMOUNT=1000000
+        if [[ "${CHALLENGE_ERASURE}" -eq 1 ]]; then USER_EXTRA+=(--challenge-erasure); fi
+        ;;
+    eager-pq-vfhe)
+        if [[ "${CHALLENGE_ERASURE}" -eq 1 ]]; then echo "Erasure challenges require optimistic mode" >&2; exit 2; fi
+        PROMPT_FILE="${PROMPT_FILE:-/dev/stdin}"
+        MODEL1_ROOT_HEX="$(head -c 32 "${ROOT_DIR}/tests/fixtures/winning_tile_ptq1_r128.bin" | od -An -tx1 | tr -d ' \n')"
+        MATRIX_ARGS=()
+        WORKER_EXTRA=(--backend mock-echo --allow-mock-echo --vfhe-proof "${ROOT_DIR}/tests/fixtures/ring71_outer_lab_r1.bin")
+        USER_EXTRA=(--settle)
+        AMOUNT=0
+        ;;
+    *) echo "Unknown job mode: ${MODE}" >&2; exit 2 ;;
+esac
 
 SO_PATH="${ROOT_DIR}/target/deploy/dreggference_program.so"
 for crate in dreggference-program dreggference-col-dispute; do
@@ -214,7 +237,6 @@ solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" program deploy "${S
 
 solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" program deploy "${ROOT_DIR}/target/deploy/dreggference_col_dispute.so" --program-id "${COURT_KP}" --commitment confirmed
 COURT_ID="$(solana-keygen pubkey "${COURT_KP}")"
-MODEL1_ROOT_HEX="$(head -c 32 "${ROOT_DIR}/tests/fixtures/winning_tile_ptq1_r128.bin" | od -An -tx1 | tr -d ' \n')"
 PROGRAM_ID="$(solana-keygen pubkey "${PROG_KP}")"
 TREASURY_PK="$(solana-keygen pubkey "${TREASURY_KP}")"
 TOKEN_2022_ID="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
@@ -271,6 +293,7 @@ echo "[bootstrap] Initializing ProtocolConfig & Model #1..."
     --keypair "${AUTH_KP}" \
     --model-id 1 \
     --merkle-root-hex "${MODEL1_ROOT_HEX}" \
+    --dim-m "${MATRIX_ROWS:-1}" --dim-k 5120 --dim-n 128 --dim-r 128 \
     --creator "${TREASURY_PK}" \
     --royalty-bps 0
 
@@ -288,7 +311,7 @@ P0="http://127.0.0.1:${PEER_BASE_PORT}"
 P1="http://127.0.0.1:$((PEER_BASE_PORT + 1))"
 P2="http://127.0.0.1:$((PEER_BASE_PORT + 2))"
 
-"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian --state-dir "${WORK_DIR}/custody-0" \
+"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian ${MATRIX_ARGS[@]+"${MATRIX_ARGS[@]}"} --state-dir "${WORK_DIR}/custody-0" \
     --keypair "${C0_KP}" \
     --listen "127.0.0.1:${PEER_BASE_PORT}" \
     --peer-urls "${P1},${P2}" \
@@ -296,7 +319,7 @@ P2="http://127.0.0.1:$((PEER_BASE_PORT + 2))"
     --poll-ms 300 >"${WORK_DIR}/logs/custodian-0.log" 2>&1 &
 echo $! > "${WORK_DIR}/pids/custodian-0.pid"
 
-"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian --state-dir "${WORK_DIR}/custody-1" \
+"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian ${MATRIX_ARGS[@]+"${MATRIX_ARGS[@]}"} --state-dir "${WORK_DIR}/custody-1" \
     --keypair "${C1_KP}" \
     --listen "127.0.0.1:$((PEER_BASE_PORT + 1))" \
     --peer-urls "${P0},${P2}" \
@@ -304,18 +327,13 @@ echo $! > "${WORK_DIR}/pids/custodian-0.pid"
     --poll-ms 300 >"${WORK_DIR}/logs/custodian-1.log" 2>&1 &
 echo $! > "${WORK_DIR}/pids/custodian-1.pid"
 
-"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian --state-dir "${WORK_DIR}/custody-2" \
+"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" custodian ${MATRIX_ARGS[@]+"${MATRIX_ARGS[@]}"} --state-dir "${WORK_DIR}/custody-2" \
     --keypair "${C2_KP}" \
     --listen "127.0.0.1:$((PEER_BASE_PORT + 2))" \
     --peer-urls "${P0},${P1}" \
     --allow-model "1:${MODEL1_ROOT_HEX}" \
     --poll-ms 300 >"${WORK_DIR}/logs/custodian-2.log" 2>&1 &
 echo $! > "${WORK_DIR}/pids/custodian-2.pid"
-
-WORKER_EXTRA=(--backend mock-echo --allow-mock-echo)
-if [[ "${MODE}" == "eager-pq-vfhe" ]]; then
-    WORKER_EXTRA+=(--vfhe-proof "${ROOT_DIR}/tests/fixtures/ring71_outer_lab_r1.bin")
-fi
 
 "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" worker \
     --keypair "${WORKER_KP}" \
@@ -324,12 +342,6 @@ fi
     --poll-ms 300 \
     "${WORKER_EXTRA[@]}" >"${WORK_DIR}/logs/worker.log" 2>&1 &
 echo $! > "${WORK_DIR}/pids/worker.pid"
-
-USER_EXTRA=()
-if [[ "${MODE}" == "optimistic" ]]; then USER_EXTRA+=(--settle); fi
-if [[ "${CHALLENGE_ERASURE}" -eq 1 && "${MODE}" == "optimistic" ]]; then
-    USER_EXTRA+=(--challenge-erasure)
-fi
 
 echo "[bootstrap] Submitting live encrypted prompt (mode=${MODE}, challenge_erasure=${CHALLENGE_ERASURE}) and awaiting decrypted response + settlement..."
 "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" user submit \
@@ -340,7 +352,7 @@ echo "[bootstrap] Submitting live encrypted prompt (mode=${MODE}, challenge_eras
     --payment-mint "${DREGG_MINT}" \
     --payment-ata "${USER_ATA}" \
     --token-program "${TOKEN_2022_ID}" \
-    --amount 1000000 \
+    --amount "${AMOUNT}" \
     --decimals 6 \
     --wait \
     "${USER_EXTRA[@]}" \
@@ -350,7 +362,7 @@ echo "[bootstrap] Submitting live encrypted prompt (mode=${MODE}, challenge_eras
 echo "[bootstrap] Final on-chain status:"
 "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${PROGRAM_ID}" status
 
-echo "[bootstrap] Worker ATA balance (received 85% in \$DREGG, 0% treasury surcharge):"
+echo "[bootstrap] Worker ATA balance:"
 spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${WORKER_ATA}"
 echo "[bootstrap] Treasury ATA balance (0 in \$DREGG payment mode):"
 spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${TREASURY_ATA}"
