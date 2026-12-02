@@ -299,10 +299,10 @@ impl Node {
             Node::Col(_) => 1,
             Node::Const(_) => 0,
             Node::Add(xs) => xs.iter().map(Node::degree).max().unwrap_or(0),
-            Node::Mul(xs) => xs.iter().map(Node::degree).sum(),
+            Node::Mul(xs) => xs.iter().map(Node::degree).fold(0, usize::saturating_add),
             Node::Sub(a, b) => a.degree().max(b.degree()),
             Node::Neg(a) => a.degree(),
-            Node::Pow(a, k) => a.degree() * *k as usize,
+            Node::Pow(a, k) => a.degree().saturating_mul(*k as usize),
         }
     }
 

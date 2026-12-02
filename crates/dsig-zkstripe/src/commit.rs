@@ -8,7 +8,6 @@
 //! (`zkstripe_json`) and Hop 3 (`zkstripe_exfil`) enforce this commitment in-circuit via
 //! `zkSegmentBinding_sound`.
 
-use std::sync::OnceLock;
 
 use dsig_dark_coord::{POSEIDON2_SBOXES, poseidon2_permute, poseidon2_permute_traced};
 use dsig_field::Fp;
@@ -87,32 +86,7 @@ pub fn segment_commit(bytes: &[u8], salt: &WordSalt) -> WordCommitment {
     chain
 }
 
-/// Names of the 150 S-box witness columns in application order (`Guardrail.sboxSchedule`).
-pub fn sbox_columns() -> &'static [String] {
-    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        let mut out = Vec::with_capacity(POSEIDON2_SBOXES);
-        let full = |tag: &str, out: &mut Vec<String>| {
-            for r in 0..4 {
-                for i in 0..16 {
-                    let mut s = String::from(tag);
-                    s.push_str(&r.to_string());
-                    s.push('_');
-                    s.push_str(&i.to_string());
-                    out.push(s);
-                }
-            }
-        };
-        full("f", &mut out);
-        for r in 0..22 {
-            let mut s = String::from("p");
-            s.push_str(&r.to_string());
-            out.push(s);
-        }
-        full("g", &mut out);
-        out
-    })
-}
+pub use dsig_field::poseidon2::sbox_columns;
 
 fn indexed(prefix: &str, i: usize) -> String {
     let mut s = String::with_capacity(prefix.len() + 4);

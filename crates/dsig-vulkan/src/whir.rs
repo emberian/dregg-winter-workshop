@@ -7,7 +7,7 @@ use dsig_field::fp::{Fp, TWO_ADICITY};
 use dsig_field::keccak::Digest;
 
 use crate::merkle::{
-    DIGEST_STRIDE_BYTES, GpuMerkleTree, append_merkle_dispatches, octopus_sibling_nodes,
+    DIGEST_STRIDE_BYTES, GpuMerkleTree, append_merkle_dispatches, check_open_indices, octopus_sibling_nodes,
     unpack_digests,
 };
 use crate::{Buffer, Device, ERR_FLAG_INIT, Error, Kernel, Step, check_err_flag, copy_bytes_to_words, words_as_bytes};
@@ -81,12 +81,12 @@ fn pack_fold_params(log_domain: usize, fold_k: usize, r: &[Ext5]) -> Vec<u64> {
 /// VRAM-resident `TurboSHAKE256` Merkle tree.
 pub struct GpuWhirOracle {
     /// Contiguous fiber evaluations (`2^log_domain` `Fp` or `Ext5` cells) resident in VRAM.
-    pub fibers: Buffer,
+    fibers: Buffer,
     /// Heap-ordered 50-byte (`400`-bit) `TurboSHAKE256` Merkle tree over the `2^(log_domain - fold_k)` fibers.
-    pub tree: GpuMerkleTree,
-    pub log_domain: usize,
-    pub fold_k: usize,
-    pub is_ext: bool,
+    tree: GpuMerkleTree,
+    log_domain: usize,
+    fold_k: usize,
+    is_ext: bool,
 }
 
 impl GpuWhirOracle {
@@ -104,8 +104,9 @@ impl GpuWhirOracle {
     /// single PCIe gather submission, returning `(opened_fiber_cells, deduplicated_siblings)`.
     pub fn open_fp(&self, dev: &Device, indices: &[usize]) -> Result<(Vec<Fp>, Vec<Digest>), Error> {
         if self.is_ext {
-            return Err(Error::Shape("oracle holds Ext5 fibers; use open_ext5".into()));
+            return Err(Error::Shape("open_fp requires base-field fibers".into()));
         }
+        check_open_indices(self.num_leaves(), indices)?;
         if indices.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }

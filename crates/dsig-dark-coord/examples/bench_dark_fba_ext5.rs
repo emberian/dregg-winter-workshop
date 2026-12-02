@@ -1,4 +1,4 @@
-//! Benchmark real 3-custodian `Ext5` (`304`-bit SPDZ MAC) actively-secure sealed Dark FBA
+//! Benchmark the single-process `Ext5` active-MAC Dark FBA reference simulator for
 //! clearing latency, certificate size, and Farkas lock verification for `N = 16, 64, 256`:
 //! `cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5 -- [N...]`
 

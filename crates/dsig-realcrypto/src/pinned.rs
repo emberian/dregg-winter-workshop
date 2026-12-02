@@ -168,7 +168,7 @@ impl Pinned {
             ),
             _ => return PiopDescriptor::from_canonical_dcbor(bytes, &dcbor_pin).expect("pinned descriptor"),
         };
-        PiopDescriptor::from_pinned_cache(image, &dcbor_pin, &pin(cache_pin_hex))
+        PiopDescriptor::from_pinned_cache(image, bytes, &dcbor_pin, &pin(cache_pin_hex))
             .expect("pinned compiled descriptor")
     }
 }
@@ -200,6 +200,7 @@ mod tests {
         assert_eq!(
             PiopDescriptor::from_pinned_cache(
                 &image,
+                id.artifact().0,
                 &pin(Pinned::P256EcdsaAShared.artifact().1),
                 &expected_cache,
             )
@@ -208,7 +209,7 @@ mod tests {
         );
         // Reusing the 0x21 dCBOR pin as the 0x25 cache pin must fail.
         assert_eq!(
-            PiopDescriptor::from_pinned_cache(&image, &expected, &expected).unwrap_err(),
+            PiopDescriptor::from_pinned_cache(&image, id.artifact().0, &expected, &expected).unwrap_err(),
             DescriptorError::PinMismatch
         );
         let midpoint = image.len() / 2;
@@ -223,11 +224,11 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(
-            PiopDescriptor::from_pinned_cache(&bytes, &expected, &expected_cache).unwrap_err(),
+            PiopDescriptor::from_pinned_cache(&bytes, id.artifact().0, &expected, &expected_cache).unwrap_err(),
             DescriptorError::PinMismatch
         );
         assert_eq!(
-            PiopDescriptor::from_pinned_cache(&bytes[..midpoint], &expected, &expected_cache).unwrap_err(),
+            PiopDescriptor::from_pinned_cache(&bytes[..midpoint], id.artifact().0, &expected, &expected_cache).unwrap_err(),
             DescriptorError::PinMismatch
         );
     }

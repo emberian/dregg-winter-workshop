@@ -539,10 +539,11 @@ fn preprocessed_max(t: &Table, c: usize) -> Option<u64> {
 fn table(v: &Value, path: &str) -> R<Table> {
     let [cols, log_rows, name] = fields(v, path, ["columns", "log_rows", "name"])?;
     let name = ident(name, &format!("{path}.name"))?;
-    let log_rows = int(log_rows, &format!("{path}.log_rows"))? as usize;
-    if !(1..=MAX_LOG_ROWS).contains(&log_rows) {
+    let log_rows = int(log_rows, &format!("{path}.log_rows"))?;
+    if !(1..=MAX_LOG_ROWS as u64).contains(&log_rows) {
         return schema(&format!("{path}.log_rows"), format_args!("expected 1..={MAX_LOG_ROWS}"));
     }
+    let log_rows = log_rows as usize;
     let cols = array(cols, &format!("{path}.columns"))?;
     if cols.is_empty() || cols.len() > MAX_COLUMNS {
         return schema(&format!("{path}.columns"), format_args!("expected 1..={MAX_COLUMNS} columns"));

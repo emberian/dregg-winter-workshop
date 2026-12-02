@@ -1346,19 +1346,19 @@ mod tests {
         Relation::from_descriptor(&PiopDescriptor::from_canonical_dcbor(bytes, &pin).expect("mutant loads by pin"))
     }
 
-    const NO_DIGEST_COPY: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_digest_copy.dsig.cbor");
+    const NO_DIGEST_COPY: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_no_digest_copy.dsig.cbor");
     const NO_DIGEST_COPY_PIN: &str = "ba03f91f552eba0b3392cdb205335b3e5618428df3935253036148399fe7e553";
-    const NO_SPONGE_COPY: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_sponge_copy.dsig.cbor");
+    const NO_SPONGE_COPY: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_no_sponge_copy.dsig.cbor");
     const NO_SPONGE_COPY_PIN: &str = "f8322d241072eaae3f080f2d204d1013c286244f3dca6e04eba3812fbd139a09";
-    const NO_ROOT_BIT: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_root_bit.dsig.cbor");
+    const NO_ROOT_BIT: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_no_root_bit.dsig.cbor");
     const NO_ROOT_BIT_PIN: &str = "734fffaa92a05056199d17adabe27bf3aa243ca6838aaa9ed555b3d6cf8f2015";
-    const NO_SPONGE_XOR: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_sponge_xor.dsig.cbor");
+    const NO_SPONGE_XOR: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_no_sponge_xor.dsig.cbor");
     const NO_SPONGE_XOR_PIN: &str = "42f595045e3ca6062ef73a9366d8ce2a3d75e71928d2c67d6e8a46abd05d4495";
-    const NO_BLOCK_BOOL: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_tooth_no_block_bool.dsig.cbor");
+    const NO_BLOCK_BOOL: &[u8] = include_bytes!("../tests/descriptors/wots_merkle_wiring_no_block_bool.dsig.cbor");
     const NO_BLOCK_BOOL_PIN: &str = "4eb457ae9a6eee9a2e9bc0625aac986e4a1f64750aee068aabdb801b8be185ad";
 
     #[test]
-    fn tooth_a_forged_digest_copy_needs_the_digest_copy_bus() {
+    fn a_forged_digest_copy_needs_the_digest_copy_bus() {
         let (calls, mut trace) = fixture();
         let columns = public_columns(&calls, 128).unwrap();
         // The first chain step that copies a digest (permutations 0 and 1 are the message and
@@ -1376,7 +1376,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_a_forged_root_needs_the_root_bit_gate() {
+    fn a_forged_root_needs_the_root_bit_gate() {
         let (mut calls, trace) = fixture();
         let words = table(&trace, 128);
         let last = calls.last_mut().unwrap();
@@ -1402,7 +1402,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_a_dropped_sponge_xor_gate_frees_continuation_blocks() {
+    fn a_dropped_sponge_xor_gate_frees_continuation_blocks() {
         let (calls, words) = forged_continuation();
         assert!(check_direct(&calls, &words, 128).is_err());
         assert!(roundtrip(&calls, &words, 128).is_err());
@@ -1412,7 +1412,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_a_dropped_sponge_copy_bus_unlinks_continuation_blocks() {
+    fn a_dropped_sponge_copy_bus_unlinks_continuation_blocks() {
         // Without `sponge_copy` nothing binds `prev`, so the eliminated continuation rows lose
         // their link to the previous output and become free.
         let (calls, words) = forged_continuation();
@@ -1563,11 +1563,11 @@ mod tests {
         Run { start, len, flags, link_byte: 0, link, bits: NO_BITS }
     }
 
-    /// The Rust analogue of `tooth_wiring_stmt_needs_one_to_one_pointers`: two input lanes
+    /// Two input lanes
     /// naming the one copied output lane fail the pointer cover (`DigestPtrInj`); one lane
     /// passes. Likewise two `next` states naming one continuation.
     #[test]
-    fn tooth_duplicate_pointers_are_matching_errors() {
+    fn duplicate_pointers_are_matching_errors() {
         let rel = wots_merkle_relation();
         let copy = 1 << KIN_COPY;
         let digest = vec![vec![run(0, 8, 1 << KOUT_DIGEST, 0)]];
@@ -1780,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn tooth_swapped_chain_steps_are_rejected() {
+    fn swapped_chain_steps_are_rejected() {
         let (calls, mut trace) = fixture();
         // Permutations 2.. are chain steps; swap two of them: every state is still a valid
         // Keccak-f input, only the wiring breaks.

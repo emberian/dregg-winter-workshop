@@ -171,18 +171,12 @@ fn main() {
                 let t0 = Instant::now();
                 let form = dsig_compress::verify_bridge(&point, value, params.bridge_l1, &decoded.bridge, &mut t).unwrap();
                 let bridge_ms = ms(t0);
-                let mut weight_ms = 0.0;
                 let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
                 let t0 = Instant::now();
                 verify_open_linear_with_mask(
                     &params.akita,
                     &decoded.root,
-                    |z| {
-                        let t1 = Instant::now();
-                        let w = form.weight_at(z);
-                        weight_ms = ms(t1);
-                        w
-                    },
+                    &form,
                     form.value,
                     ColumnKind::Bit,
                     None,
@@ -191,13 +185,13 @@ fn main() {
                     t.inner_mut(),
                 )
                 .unwrap();
-                let open_ms = ms(t0) - weight_ms;
+                let open_ms = ms(t0);
                 let s = &params.akita.shape;
                 let (plan, _) = params.akita.lab_for(ColumnKind::Bit);
                 let d0_b = root_hermite_delta0_ring71(s.beta_b_sq, s.kappa_0);
                 let d0_a = root_hermite_delta0_ring71(s.beta_a_sq, s.kappa_1);
                 println!(
-                    "           stages: gkr {gkr_ms:.1} + batch {batch_ms:.1} + bridge parity {bridge_ms:.1} + bridge weight {weight_ms:.1} + lattice opening {open_ms:.1} ms"
+                    "           stages: gkr {gkr_ms:.1} + batch {batch_ms:.1} + bridge parity {bridge_ms:.1} + lattice opening (including bridge weight) {open_ms:.1} ms"
                 );
                 let o = &decoded.opening;
                 let sc_b = (o.sumcheck_msgs.len() * 3 + o.sumcheck_p4.len() + 1) * 40 + 17;

@@ -255,7 +255,7 @@ This covers Büchi and parity conditions on public game graphs. Not covered: the
 μ-calculus formulas (or LTL via automata, CTL\*) to parity games, with its correctness theorem.
 That theorem connects game winning to formula truth, and it is the large one; only the
 one-player fairness instances are stated directly against path semantics.
-`Dsig/Kripke/ParityProgress.lean` (another lane) has a bespoke progress-measure PIOP on the older
+`Dsig/Kripke/ParityProgress.lean` has a bespoke progress-measure PIOP on the older
 IR. This layer's certificate goes through the shared Horn descriptor instead.
 
 ## 7. `dsig-emit` kinds

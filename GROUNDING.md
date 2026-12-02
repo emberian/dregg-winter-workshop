@@ -17,10 +17,15 @@ as a canonical RFC 8949 §4.2 dCBOR descriptor (and, for large descriptors, an o
 `.ir` cache image emitted by `Dsig.Emit.IrCache` under dedicated TurboSHAKE256 domain `0x25`).
 Rust obtains IR only from those Lean-emitted bytes, after checking either their `0x21` dCBOR pin
 (`PiopDescriptor::from_canonical_dcbor`) or both their `0x21` dCBOR pin and dedicated `0x25` image
-pin (`PiopDescriptor::from_pinned_cache`). `lake exe dsig-emit --check` fails unless every
-checked-in descriptor, `.ir` image, and KAT file is byte-identical to the emitter's output, and
-the Rust KAT tests recompute every Lean-computed value with the Rust field, hash, codec and
-interpreter.
+pin (`PiopDescriptor::from_pinned_cache`). Both paths validate the canonical source schema.
+The image loader requires byte equality with the compiled form of that source.
+The realcrypto descriptor directory contains 16 distinct canonical descriptors and two corresponding
+compiled images. The pins distinguish circuit variants such as GCM block counts and linked P-256 relations.
+`lake exe dsig-emit --check` compares emitter outputs to the checked-in artifacts.
+For registered satisfaction fixtures, Rust recomputes Lean's expected results with its own field,
+hash, codec and interpreter. The `every_pinned_descriptor_is_registered` test lists outstanding
+coverage. Thirteen canonical descriptors lacked registered cases at `8a00040`, including
+linked P-256 circuits, disclosed-plaintext GCM variants and the Büchi progress checker.
 
 There are no exemptions except the functions listed in `AUTHORING_ALLOWLIST`,
 `RECOMPILE_CHECK_ALLOWLIST` (`dsig-certs/src/linear.rs::compile_descriptor`, which deterministically
@@ -55,9 +60,8 @@ an open link in the theorem chain.
 
 A soundness claim states which of the two it rests on.
 
-## L3: every soundness claim has a tooth
+## L3. Mutation tests for verifier soundness
 
-A soundness theorem counts as covering a verifier only when it is paired with a concrete mutation,
-written with `#tooth`: a mutated descriptor or forged witness that the real checker rejects and that
+A soundness theorem counts as covering a verifier only when it is paired with a mutation test using a changed descriptor or witness that the real checker rejects and that
 the checker with the guarded constraint removed would accept. Not every soundness theorem has one
 yet (for example `sha256Compress_sound`); those do not count as coverage until they do.

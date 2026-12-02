@@ -46,6 +46,13 @@ pub(crate) fn unpack_digests(bytes: &[u8]) -> Vec<Digest> {
         .collect()
 }
 
+pub(crate) fn check_open_indices(leaves: usize, indices: &[usize]) -> Result<(), Error> {
+    if indices.last().is_some_and(|&i| i >= leaves) || indices.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Error::Shape("Merkle indices must be strictly increasing and below the leaf count".into()));
+    }
+    Ok(())
+}
+
 /// Compute the exact Steiner/Octopus sibling node indices required to open `indices` on a tree of
 /// `leaves` leaves (same order as [`dsig_field::merkle::MerkleTree::open`]).
 pub(crate) fn octopus_sibling_nodes(leaves: usize, indices: &[usize]) -> Vec<usize> {
@@ -96,8 +103,8 @@ impl GpuMerkle {
 /// The full `2 * leaves` node heap lives in `buffer` on the GPU; only the upper cap (`<= 2048`
 /// nodes, including the root `cap[1]`) is transferred to host memory at commit time.
 pub struct GpuMerkleTree {
-    pub buffer: Buffer,
-    pub leaves: usize,
+    pub(crate) buffer: Buffer,
+    pub(crate) leaves: usize,
     pub(crate) root: Digest,
     pub(crate) cap: Vec<Digest>,
 }
@@ -116,6 +123,7 @@ impl GpuMerkleTree {
     /// Gather only the Steiner/Octopus-deduplicated sibling digests for sorted, strictly
     /// increasing `indices` (`< 100 KiB` over PCIe instead of the full multi-megabyte heap).
     pub fn open(&self, dev: &Device, indices: &[usize]) -> Result<Vec<Digest>, Error> {
+        check_open_indices(self.leaves, indices)?;
         let sib_nodes = octopus_sibling_nodes(self.leaves, indices);
         if sib_nodes.is_empty() {
             return Ok(Vec::new());
@@ -322,8 +330,8 @@ pub(crate) fn unpack_digests32(bytes: &[u8]) -> Vec<Digest32> {
 /// A VRAM-resident 32-byte tree-salted, index-tweaked `TurboSHAKE256` Merkle tree
 /// (`nodes[0]` stores `tree_salt`, `nodes[1]` is the root).
 pub struct GpuSaltedMerkleTree {
-    pub buffer: Buffer,
-    pub leaves: usize,
+    pub(crate) buffer: Buffer,
+    pub(crate) leaves: usize,
     pub(crate) salt: Digest32,
     pub(crate) root: Digest32,
     pub(crate) cap: Vec<Digest32>,
@@ -348,6 +356,7 @@ impl GpuSaltedMerkleTree {
     /// Gather only the Steiner/Octopus-deduplicated 32-byte sibling digests for sorted, strictly
     /// increasing `indices`.
     pub fn open(&self, dev: &Device, indices: &[usize]) -> Result<Vec<Digest32>, Error> {
+        check_open_indices(self.leaves, indices)?;
         let sib_nodes = octopus_sibling_nodes(self.leaves, indices);
         if sib_nodes.is_empty() {
             return Ok(Vec::new());
@@ -419,4 +428,18 @@ pub(crate) fn append_salted_merkle_dispatches<'a>(
         width /= 2;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    #[test]
+    fn gather_indices_must_be_unique_ordered_and_in_bounds() {
+        assert!(check_open_indices(4, &[]).is_ok());
+        assert!(check_open_indices(4, &[0, 3]).is_ok());
+        for indices in [&[4][..], &[usize::MAX], &[2, 1], &[0, 0]] {
+            assert!(matches!(check_open_indices(4, indices), Err(Error::Shape(_))));
+        }
+    }
 }

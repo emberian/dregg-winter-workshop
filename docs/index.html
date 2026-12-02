@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>dsig-v2 — Lean-Verified ZK Coprocessors &amp; 3-Custodian Dark FBA</title>
-<meta name="description" content="Law #1 Lean-emitted ZK coprocessors over one shared bit table (SHA-256, AES-128-GCM, P-256, ML-DSA-65, NFA absence, Farkas) and actively-secure 3-custodian Ext5 Dark FBA with Solana SBF parity (31,178 CU).">
+<meta name="description" content="Lean-emitted ZK coprocessors, three-process Dark FBA over Unix sockets, and a single-process Ext5 active-MAC simulator with Solana SBF certificate parity.">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -22,10 +22,10 @@
 
 <main class="wrap">
   <section class="hero">
-    <p class="kicker">Law #1 Lean 4 → dCBOR Coprocessors · 304-Bit Ext5 SPDZ Dark Coordination</p>
-    <h1>Verified ZK coprocessors.<br><em>Zero MEV dark batch clearing.</em></h1>
+    <p class="kicker">Law #1 Lean 4 → dCBOR Coprocessors · Distributed Dark FBA</p>
+    <h1>Verified ZK coprocessors.<br><em>Sealed batch clearing.</em></h1>
     <p class="lede">
-      <code>dsig-v2</code> compiles Lean-proved constraint descriptors into pinned deterministic CBOR and executes heavy cryptography, automata, and certificates over <strong>one shared committed bit table</strong>. Alongside the coprocessor spine, <code>dsig-dark-coord</code> clears sealed Frequent Batch Auctions across three custodians with <strong>304-bit <code>Ext5</code> SPDZ MACs</strong> and emits Farkas optimality certificates that verify in <strong>31,178 CU</strong> on Solana SBF.
+      <code>dsig-v2</code> runs pinned Lean descriptors for cryptography, automata and certificates. For sealed auctions, <code>evaluate_role</code> connects three processes over <code>UnixRing</code> with statistical cut-and-choose checks. A separate single-process active-MAC simulator, <code>clear_ext5_fba</code>, produces Farkas clearing certificates.
     </p>
 
     <div class="stat-grid">
@@ -41,13 +41,13 @@
       </div>
       <div class="stat">
         <div class="stat-val">304-bit</div>
-        <div class="stat-lbl">Ext5 SPDZ active MPC MAC</div>
-        <div class="stat-sub">Identifiable 1-of-3 abort · 2N+3 Farkas lock</div>
+        <div class="stat-lbl">Ext5 reference simulator</div>
+        <div class="stat-sub">Single process · batched active-MAC checks</div>
       </div>
       <div class="stat">
-        <div class="stat-val">19–20 ms</div>
-        <div class="stat-lbl">Cold linked P-256 IR load</div>
-        <div class="stat-sub">353.6 KB joint WHIR opening (was 512.9 KB)</div>
+        <div class="stat-val">353,608 B</div>
+        <div class="stat-lbl">Joint linked P-256 WHIR opening</div>
+        <div class="stat-sub">Measured linked passkey proof component</div>
       </div>
     </div>
 
@@ -70,7 +70,7 @@
       <div class="eyebrow">02 · Dark FBA Without Blind Trust</div>
       <h2>Sealed orders, mathematical clearing optimality.</h2>
       <p>
-        Traders secret-share limit orders across 3 custodians over <code>Fp61</code>. No single custodian learns any order before clearing. Active <code>Ext5</code> Beaver sacrifice and deferred SPDZ MAC checks attribute any single-custodian deviation before opening; settlement then locks global LP optimality via an exact <code>2N+3</code> integer Farkas dual witness verified on Solana SBF.
+        The distributed engine shares orders across three processes and checks multiplications before opening the clearing. The Ext5 simulator holds every share and random tape in one process. Its MAC and sacrifice checks detect inconsistencies and report the failing phase. Solana SBF checks the resulting certificate against the revealed order book.
       </p>
     </article>
   </section>
@@ -123,7 +123,7 @@
 
       <div class="callout warn">
         <strong>Honest Privacy Boundary — Post-Clear Book Revelation:</strong>
-        When settling via Solana <code>dreggference-darkfba</code> (opcodes 1 &amp; 2), orders stay secret from every single custodian <em>prior to clearing</em>, stopping pre-trade frontrunning. At settlement, the plaintext order book (including unfilled resting orders) is revealed so SBF checks Farkas optimality in <code>31,178 CU</code> without ZK overhead. Use the collaborative Spartan + WHIR prover in <code>dsig-dark-coord</code> when resting orders must stay hidden post-clear.
+        Solana settlement reveals the plaintext orders, including unfilled orders, for verification. The 256-order single-packet settlement used 31,178 CU in LiteSVM. The standalone Ext5 simulation offers no process isolation for order contents.
       </div>
     </div>
   </section>
@@ -135,7 +135,7 @@
         <h2>Coprocessor &amp; Proof Architecture</h2>
       </div>
       <p class="section-note">
-        Select a layer to inspect its Lean soundness theorem, Rust crate, and documented scope boundary.
+        The workspace provers run on the CPU. The standalone <code>dsig-spine</code> library demonstrates shared bit-table openings, and <code>dsig-vulkan</code> exposes GPU kernels for differential tests and benchmarks.
       </p>
     </div>
 
@@ -189,25 +189,25 @@
         </thead>
         <tbody>
           <tr>
-            <td><strong>Dark FBA 3PC Clear (N=64)</strong></td>
+            <td><strong>Ext5 simulator clear (N=64)</strong></td>
             <td>EPYC <code>--release</code> · <code>b559cd2</code></td>
             <td><code>712.47 ms</code></td>
             <td><code>468 B</code> cert · <code>235 B</code> op2 ix</td>
             <td>27/27 tests · byte-exact SBF match</td>
           </tr>
           <tr>
-            <td><strong>Dark FBA 3PC Clear (N=256)</strong></td>
+            <td><strong>Ext5 simulator clear (N=256)</strong></td>
             <td>EPYC <code>--release</code> · <code>b559cd2</code></td>
             <td><code>1,023.09 ms</code></td>
             <td><code>1,428 B</code> cert · <code>811 B</code> op2 ix</td>
             <td>LiteSVM SBF: <code>24,999 CU</code> (op1) / <code>31,178 CU</code> (op2, <code>1,014 B</code> tx)</td>
           </tr>
           <tr>
-            <td><strong>Linked P-256 ECDSA Cold Load</strong></td>
+            <td><strong>Historical linked P-256 image-only load</strong></td>
             <td>EPYC Milan · <code>3752663</code></td>
             <td><code>19.02–20.48 ms</code> (1 IR) · <code>37.3–43.4 ms</code> (2)</td>
             <td><code>353,608 B</code> joint WHIR opening</td>
-            <td>Pinned TurboSHAKE IR cache · was <code>221.99 ms</code> / <code>512.9 KB</code></td>
+            <td>Current loading also validates the canonical descriptor</td>
           </tr>
           <tr>
             <td><strong>AKIA NFA-Absence + XMSS Guardrail</strong></td>
@@ -239,7 +239,7 @@
     <div class="code-stack">
       <div class="code-card">
         <div class="code-head">
-          <span>1. Benchmark 3-custodian Ext5 Dark FBA + Farkas UNSAT lock (N = 16, 64, 256)</span>
+          <span>1. Benchmark single-process Ext5 Dark FBA + Farkas UNSAT lock (N = 16, 64, 256)</span>
           <button class="copy-btn" data-copy="cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5" type="button">Copy</button>
         </div>
         <pre><code>cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5</code></pre>
@@ -254,9 +254,9 @@
       <div class="code-card">
         <div class="code-head">
           <span>3. Enforce Law #1 lexical AST gate &amp; cross-language Lean/Rust descriptor KATs</span>
-          <button class="copy-btn" data-copy="cargo test --release -p dsig-piop --test law1_ast_gate && cargo test --release -p dsig-satkat" type="button">Copy</button>
+          <button class="copy-btn" data-copy="cargo test --release -p dsig-piop --test law1_ast_gate && cargo test --release -p dsig-satkat --test sat_kat guardrail" type="button">Copy</button>
         </div>
-        <pre><code>cargo test --release -p dsig-piop --test law1_ast_gate &amp;&amp; cargo test --release -p dsig-satkat</code></pre>
+        <pre><code>cargo test --release -p dsig-piop --test law1_ast_gate &amp;&amp; cargo test --release -p dsig-satkat --test sat_kat guardrail</code></pre>
       </div>
     </div>
   </section>
@@ -273,15 +273,15 @@
       <article class="card">
         <h3>What IS Proved &amp; Verified</h3>
         <ul class="plain-list">
-          <li><strong>Dark FBA LP optimality &amp; abort:</strong> Weak/strong duality, <code>2N+3</code> integer Farkas refutation, 304-bit <code>Ext5</code> SPDZ MAC bound, and zero-false-accusation 1-of-3 identifiable abort in <code>DarkFbaSound.lean</code> (<code>0 sorry</code>).</li>
+          <li><strong>Dark FBA</strong> covers LP duality, the <code>2N+3</code> integer Farkas refutation, and algebraic checks for MAC and sacrifice failures.</li>
           <li><strong>Descriptor semantics:</strong> SHA-256 compression, AES-128-GCM tag/plaintext, P-256 ECDSA verify (incl. linked opening), ML-DSA-65 (2-block <code>SampleInBall</code> challenge), and agent receipt checks proved in Lean and byte-pinned into Rust.</li>
-          <li><strong>Cross-language SAT KATs:</strong> Lean's <code>checkSatBool</code> and Rust's interpreter agree on every pinned descriptor and negative constraint mutation in <code>dsig-satkat</code>.</li>
+          <li><strong>Cross-language SAT KATs:</strong> The <code>dsig-satkat</code> fixtures compare Lean and Rust on honest and mutated witnesses, including an altered fifth slash-tag coordinate in the Ext5 guardrail.</li>
         </ul>
       </article>
       <article class="card">
         <h3>What Remains Open</h3>
         <ul class="plain-list">
-          <li><strong>Hiding Rust PIOP verifier refinement:</strong> <code>PiopZkSoundMain.lean</code> proves <code>piop_zk_sound</code> / <code>piop_zk_sound_phase2</code> on <code>d.evalChecks = []</code> descriptors (excluding eval-check circuits <code>p256_ecdsa_a_linked</code>, <code>p256_link_r3</code>, <code>mldsa65_residue</code>); Rust-to-Lean <code>Sat</code> refinement remains open (<code>notes/theorem-chain.md</code>).</li>
+          <li><strong>Hiding verifier refinement.</strong> The ideal-oracle Lean bounds cover validated eval checks through <code>SatEval</code>. Relating the Rust verifier to that model remains open.</li>
           <li><strong>End-to-end ZK composition:</strong> Component bijections (sumcheck, BitZ masked round) exist, but no single composed simulator covers Merkle salts + Fiat–Shamir on a shipped prover.</li>
           <li><strong>Custodian setup &amp; remaining Rust circuits:</strong> <code>dsig-dark-coord</code> assumes caller-authenticated pairwise channels for initial tape seeds (no DKG). Only Catena lowering (<code>30/2,495</code> corpus) remains in <code>OPEN_MOVES</code> (<code>notes/law1-inventory.md</code>).</li>
         </ul>

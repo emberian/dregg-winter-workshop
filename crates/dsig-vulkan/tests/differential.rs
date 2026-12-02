@@ -258,6 +258,9 @@ fn whir_lde_commit_and_fold_match_cpu_and_reject_non_canonical() {
         let mut dedup_q = queries;
         dedup_q.sort_unstable();
         dedup_q.dedup();
+        for invalid in [&[oracle.num_leaves()][..], &[1, 0], &[0, 0]] {
+            assert!(matches!(oracle.open_fp(&dev, invalid), Err(Error::Shape(_))));
+        }
         let (opened_cells, sibs) = oracle.open_fp(&dev, &dedup_q).unwrap();
         assert_eq!(sibs, cpu_tree.open(&dedup_q));
         let opened_digests: Vec<_> = dedup_q
