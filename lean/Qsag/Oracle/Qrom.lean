@@ -2668,6 +2668,15 @@ theorem uniformOracleSum_le (w : Nat) : ∀ (n : Nat)
   | 0, _, _, h => h _
   | n + 1, _, _, h => qsum_le_qsum (fun _ => uniformOracleSum_le w n _ _ (fun _ => h _))
 
+/-- Event inclusion after the same coherent run preserves the probability numerator,
+including when the receipt check depends on the sampled oracle and its output. -/
+theorem coherentReadoutMass_mono {cardX w cardAnc Q : Nat} (A : QuantumAdv cardX w cardAnc Q)
+    {S T : (Fin cardX → BitVec w) → Fin cardX → Bool}
+    (h : ∀ H o, S H o = true → T H o = true) :
+    uniformOracleSum w cardX (fun H => QVec.queryMassOn (S H) (runQuantumAdv A H)) ≤
+    uniformOracleSum w cardX (fun H => QVec.queryMassOn (T H) (runQuantumAdv A H)) :=
+  uniformOracleSum_le w cardX _ _ fun H => QVec.queryMassOn_mono (h H) _
+
 theorem uniformOracleSum_qsum (w : Nat) : ∀ (n k : Nat)
     (f : (Fin n → BitVec w) → Fin k → Nat),
     uniformOracleSum w n (fun H => qsum k (f H)) =
@@ -8063,3 +8072,8 @@ end Qsag.PreprocessingGame
 end
 
 #verify_constructive Qsag.QVec.queryMassOn_mono
+
+#verify_constructive Qsag.coherentReadoutMass_mono
+/-- info: 'Qsag.coherentReadoutMass_mono' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Qsag.coherentReadoutMass_mono

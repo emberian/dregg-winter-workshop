@@ -39,7 +39,9 @@ wire zero-knowledge, the certified curve roster, Ironwood (`0x03`) value binding
    valid witness under the supplied language-to-ownership implication, or its statement is outside
    the WHIR language and, given consistent roots and a collision-event bound, both the WHIR-gated
    migration settlement mass and the WHIR accept mass are `< 2^{-128}` for every
-   `logCells ∈ [16, 28]` and `Q ≤ 2 ^ 64` (see also
+   `logCells ∈ [16, 28]` and `Q ≤ 2 ^ 64`. The header and decoded rounds/openings enter the gate.
+   Equivalence of the Rust body parser, nonce-bound transcript and synthesized curve relations
+   to the supplied codec and statement map remains a separate refinement obligation (see also
    `zkHemV2_whir_settlement_false_statement_lt_128`).
 -/
 
@@ -50,6 +52,7 @@ public import Qsag.Protocol.Aggregation.ZkHemV2
 public import Qsag.Protocol.Aggregation.ZkHemV2PackedFiberCerts
 public import Qsag.Protocol.Aggregation.ZkHemV2JohnsonCert
 import Qsag.Math.Tactic.CommRing
+public meta import Qsag.Tactics.WireMagic
 import Qsag.Tactic.AssuranceKit
 
 public section
@@ -214,15 +217,94 @@ theorem tooth_raw_redpallas_rk_hides_ask (rk ask₁ ask₂ : FqPallas) (hNe : as
 
 /-! ## §2. Zero-Knowledge Wire Privacy of Single-Transcript `ZkHemV2` Migration Submissions -/
 
+/-- The first ten bytes consumed by `ZkHemV2Proof::from_bytes`. The split and
+IVC decoders use distinct eight-byte magic values before reading the profile. -/
+def singleProofHeader (profile : ZkHemV2.ZkHemV2Profile) (logCells : UInt8) : List UInt8 :=
+  (wire_magic% "QSAGZKH2") ++ [profile.wireTag, logCells]
+
+/-- Header of `hem::relations::OwnershipProof` through the inner table height.
+The ownership decoder requires the inner and outer profile tags to agree. -/
+def ownershipProofHeader (profile : ZkHemV2.ZkHemV2Profile) (logCells : UInt8) : List UInt8 :=
+  (wire_magic% "QSHEMOW2") ++ [profile.wireTag] ++ singleProofHeader profile logCells
+
+/-- A single-proof header cannot be decoded as either a collaborative split
+proof or a high-arity committee proof, for any following payload. -/
+theorem singleProofHeader_separates_formats (profile : ZkHemV2.ZkHemV2Profile)
+    (logCells : UInt8) (payload : List UInt8) :
+    ((singleProofHeader profile logCells ++ payload).take 8 ≠ (wire_magic% "QSAGZKS2")) ∧
+    ((singleProofHeader profile logCells ++ payload).take 8 ≠ (wire_magic% "QSAGIVC2")) := by
+  have hLen : (wire_magic% "QSAGZKH2").length = 8 := by decide +kernel
+  unfold singleProofHeader
+  rw [List.append_assoc, ← hLen, List.take_left]
+  decide +kernel
+
 /-- Wire-visible transcript components of a single-transcript `zk-Hem v2` R1CS migration proof:
     carries `treeNonce`, 400-bit Merkle roots, blinded `mask_line` evaluations, blinded
     `foldScalars`, and blinded Stage-0 coset residues — **zero witness wires appear on the wire**! -/
 structure ZkHemV2MigrationWireProof (D : Type) where
   profile : ZkHemV2.ZkHemV2Profile
+  header : List UInt8
   treeNonce : BitVec 256
   initRoot : D
   roundMsgs : List (SuccinctRoundMsg D (WhirPub QuinticGoldilocks))
   openings : List (QuinticGoldilocks × List D)
+
+def littleWord (xs : List UInt8) : Nat :=
+  xs.foldr (fun b acc => b.toNat + 256 * acc) 0
+
+/-- Read the ownership envelope, single-proof prefix, tree nonce and first root.
+Return the untouched body for the shape-dependent round and PCS decoder. -/
+def readOwnershipCommitment (expected : ZkHemV2.ZkHemV2Profile) (height : UInt8)
+    (wire : List UInt8) : Option (BitVec 256 × List UInt8 × List UInt8) :=
+  if wire.take 19 = ownershipProofHeader expected height ∧ 101 ≤ wire.length then
+    some (BitVec.ofNat 256 (littleWord ((wire.drop 19).take 32)), (wire.drop 51).take 50,
+      wire.drop 101)
+  else none
+
+/-- The adapter preserves the exact byte offsets of the nonce, digest and body;
+the root has the full 50-byte digest width. -/
+theorem readOwnershipCommitment_fields (expected : ZkHemV2.ZkHemV2Profile) (height : UInt8)
+    (wire : List UInt8) (nonce : BitVec 256) (root body : List UInt8)
+    (h : readOwnershipCommitment expected height wire = some (nonce, root, body)) :
+    wire.take 19 = ownershipProofHeader expected height ∧ 101 ≤ wire.length ∧
+    nonce = BitVec.ofNat 256 (littleWord ((wire.drop 19).take 32)) ∧
+    root = (wire.drop 51).take 50 ∧ root.length = 50 ∧ body = wire.drop 101 := by
+  unfold readOwnershipCommitment at h
+  split at h
+  next hg =>
+    cases h
+    refine ⟨hg.1, hg.2, rfl, rfl, ?_, rfl⟩
+    simp only [List.length_take, List.length_drop]
+    omega
+  next => contradiction
+
+/-- The Johnson branches of the split-share and high-arity prefix decoders check
+different counts. The split prefix has one byte per count and 82 bytes per
+nonce/root pair. IVC has a little-endian u32 count and 42-byte roster records. -/
+def splitJohnsonCount (expected : ZkHemV2.ZkHemV2Profile) (height : UInt8) (wire : List UInt8) :
+    Option Nat := do
+  let count := (← wire[10]?).toNat
+  guard (expected.wireTag < 18 && wire.take 10 == (wire_magic% "QSAGZKS2") ++ [expected.wireTag, height])
+  guard (0 < count && 11 + count * 82 ≤ wire.length)
+  return count
+
+def committeeJohnsonCount (expected : ZkHemV2.ZkHemV2Profile) (wire : List UInt8) : Option Nat := do
+  guard (expected.wireTag < 18 && wire.take 9 == (wire_magic% "QSAGIVC2") ++ [expected.wireTag])
+  let count := littleWord ((wire.drop 9).take 4)
+  guard (0 < count && 13 + count * 42 ≤ wire.length)
+  return count
+
+/-- Header-level checks on the two different collection encodings. Nonempty
+prefixes below stop precisely at the first record boundary. -/
+theorem johnson_collection_prefix_boundaries :
+    let split := (wire_magic% "QSAGZKS2") ++ [17, 16, 1]
+    let committee := (wire_magic% "QSAGIVC2") ++ [17, 1, 0, 0, 0]
+    splitJohnsonCount .turboShakeJohnson400 16 (split ++ List.replicate 82 0) = some 1 ∧
+    splitJohnsonCount .turboShakeJohnson400 16 (split ++ List.replicate 81 0) = none ∧
+    committeeJohnsonCount .turboShakeJohnson400 (committee ++ List.replicate 42 0) = some 1 ∧
+    committeeJohnsonCount .turboShakeJohnson400 (committee ++ List.replicate 41 0) = none ∧
+    committeeJohnsonCount .turboShakeRateHalf400
+      ((wire_magic% "QSAGIVC2") ++ [19, 1, 0, 0, 0] ++ List.replicate 42 0) = none := by decide +kernel
 
 /-- **Three wire-blinding views, each simulated on its own coins.** The conjunction of
     `ZkHemV2.v2_mask_line_view_perfectly_simulated`, `ZkHemV2.v2_fold_scalars_perfectly_simulated`
@@ -778,6 +860,61 @@ def zkHemV2Migration_dataRefines_idealMigrate {D : Type}
   sim_internal _ _ hVis := nomatch hVis
   sim_reject hRel _ := hRel
 
+private instance {F : Type} [DecidableEq F] : DecidableEq (WhirPub F) :=
+  fun ⟨p, a⟩ ⟨q, b⟩ =>
+    if he : p = q ∧ a = b then isTrue (by rcases he with ⟨rfl, rfl⟩; rfl)
+    else isFalse (fun h => he ⟨congrArg WhirPub.poly h, congrArg WhirPub.answers h⟩)
+
+/-- Match the Johnson schedule and the submitted opening to the readout used in the
+Fiat–Shamir experiment. The two Johnson tags select the same schedule. The
+caller still supplies its hash-specific codec and statement encoding. -/
+def johnsonReadoutMatches {D : Type} [DecidableEq D] (expected : ZkHemV2.ZkHemV2Profile) (logCells : Nat)
+    (proof : ZkHemV2MigrationWireProof D)
+    (msgs : List (SuccinctRoundMsg D (WhirPub QuinticGoldilocks)))
+    (openings : List (QuinticGoldilocks × List D)) : Bool :=
+  decide (proof.profile = expected ∧ expected.rateHalf = false ∧ 16 ≤ logCells ∧ logCells ≤ 28 ∧
+    proof.header = ownershipProofHeader expected (UInt8.ofNat logCells) ∧
+    proof.roundMsgs = msgs ∧ proof.openings = openings)
+
+theorem johnsonReadoutMatches_iff {D : Type} [DecidableEq D] (expected : ZkHemV2.ZkHemV2Profile) (logCells : Nat)
+    (proof : ZkHemV2MigrationWireProof D) (msgs openings) :
+    johnsonReadoutMatches expected logCells proof msgs openings = true ↔
+    proof.profile = expected ∧ expected.rateHalf = false ∧ 16 ≤ logCells ∧ logCells ≤ 28 ∧
+      proof.header = ownershipProofHeader expected (UInt8.ofNat logCells) ∧
+      proof.roundMsgs = msgs ∧ proof.openings = openings :=
+  decide_eq_true_iff
+
+/-- Adapt a raw ownership envelope and a body readout to the typed settlement
+gate. The nonce and root come from the prefix. The supplied body decoder sees
+exactly the bytes following that root. -/
+def readOwnershipProof (expected : ZkHemV2.ZkHemV2Profile) (height : UInt8)
+    (decodeBody : List UInt8 → Option
+      (List (SuccinctRoundMsg (List UInt8) (WhirPub QuinticGoldilocks)) ×
+       List (QuinticGoldilocks × List (List UInt8))))
+    (wire : List UInt8) : Option (ZkHemV2MigrationWireProof (List UInt8)) := do
+  let (nonce, root, body) ← readOwnershipCommitment expected height wire
+  let (msgs, openings) ← decodeBody body
+  return ⟨expected, wire.take 19, nonce, root, msgs, openings⟩
+
+theorem readOwnershipProof_binds_root (expected : ZkHemV2.ZkHemV2Profile) (height : UInt8)
+    (decodeBody wire) (proof : ZkHemV2MigrationWireProof (List UInt8))
+    (h : readOwnershipProof expected height decodeBody wire = some proof) :
+    proof.initRoot = (wire.drop 51).take 50 ∧ proof.initRoot.length = 50 ∧
+    decodeBody (wire.drop 101) = some (proof.roundMsgs, proof.openings) := by
+  unfold readOwnershipProof at h
+  cases hp : readOwnershipCommitment expected height wire with
+  | none => simp [hp] at h
+  | some fields =>
+    obtain ⟨nonce, root, body⟩ := fields
+    obtain ⟨_, _, _, hroot, hlen, rfl⟩ := readOwnershipCommitment_fields _ _ _ _ _ _ hp
+    cases hd : decodeBody (wire.drop 101) with
+    | none => simp [hp, hd] at h
+    | some data =>
+      obtain ⟨msgs, openings⟩ := data
+      simp [hp, hd] at h
+      subst proof
+      exact ⟨hroot, hlen, rfl⟩
+
 /-- Concrete succinct WHIR proof verifier for `zkHemV2MigrationMachine` on the deployed `Johnson400`
     schedule `zkHemV2ProdSched logCells` (`16 ≤ logCells ≤ 28`) at true packed round challenge
     width `packedRoundChallengeBits = 2000 + 32 * 267 = 10544` bits, directly wired to
@@ -791,13 +928,30 @@ def succinctWhirMigrationVerify {D : Type} [DecidableEq D] {cardX : Nat}
     (claimOf : ZkHemV2MigrationSubmission D → QuinticGoldilocks)
     (H : Fin cardX → BitVec ZkHemV2Packed.packedRoundChallengeBits)
     (o : Fin cardX)
-    (sub : ZkHemV2MigrationSubmission D) : Bool :=
+    (sub : ZkHemV2MigrationSubmission D) (expected : ZkHemV2.ZkHemV2Profile := .turboShakeJohnson400) : Bool :=
+  johnsonReadoutMatches expected logCells sub.proof (codec.dec o) (aux o) &&
   succinctFsAccept
     (whirOracleIop (ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
       (zkHemV2ProdSched logCells) ZkHemV2Packed.packedRoundChallengeBits)
     (whirSuccinctBridge (ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
       (zkHemV2ProdSched logCells) ZkHemV2Packed.packedRoundChallengeBits dfltRoot)
     M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) H o
+
+/-- Receipt inversion for the WHIR gate. All readout checks apply to the
+submitted proof, prior to the registry update. -/
+theorem settled_johnson_readout {D : Type} [DecidableEq D] {cardX : Nat} (expected : ZkHemV2.ZkHemV2Profile) (logCells : Nat)
+    (M : MerkleSetup D QuinticGoldilocks) (dfltRoot : D)
+    (codec : FsCodec (SuccinctRoundMsg D (WhirPub QuinticGoldilocks))
+      (zkHemV2ProdSched logCells).numRounds cardX) (aux claimOf H o deriveNullifier snapshot)
+    (st st' : ZkHemV2MigrateState) (sub : ZkHemV2MigrationSubmission D) (out)
+    (h : (zkHemV2MigrationMachine
+      (fun s => succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf H o s expected)
+      deriveNullifier snapshot).step st sub = some (st', out)) :
+    sub.proof.profile = expected ∧ expected.rateHalf = false ∧ 16 ≤ logCells ∧ logCells ≤ 28 ∧
+      sub.proof.header = ownershipProofHeader expected (UInt8.ofNat logCells) ∧
+      sub.proof.roundMsgs = codec.dec o ∧ sub.proof.openings = aux o := by
+  have hv := (zkHemV2MigrationMachine_step_eq_some _ _ _ h).1
+  exact (johnsonReadoutMatches_iff _ _ _ _ _).mp (Bool.and_eq_true_iff.mp hv).1
 
 /-- **For a fixed false statement, bound the probability that the WHIR-gated settlement machine
     issues a receipt (`zkHemV2_whir_settlement_false_statement_lt_128`).**
@@ -853,12 +1007,13 @@ theorem zkHemV2_whir_settlement_false_statement_lt_128 {D : Type} [DecidableEq D
           (prefixScale A Q (Nat.le_refl Q) * QVec.stateNormSq A.init),
         Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos ZkHemV2Packed.packedRoundChallengeBits))
           (Nat.mul_pos (prefixScale_pos A Q (Nat.le_refl Q)) A.h_init_pos)⟩
-      (merkle400QromBound Q)) :
+      (merkle400QromBound Q))
+    (expected : ZkHemV2.ZkHemV2Profile := .turboShakeJohnson400) :
     RatBound.lt
       ⟨uniformOracleSum ZkHemV2Packed.packedRoundChallengeBits cardX (fun H =>
           QVec.queryMassOn
             (fun o => ((zkHemV2MigrationMachine
-              (succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf H o)
+              (fun s => succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf H o s expected)
               deriveNullifier snapshot).step st sub).isSome)
             (runQuantumAdv A H)),
         (2 ^ ZkHemV2Packed.packedRoundChallengeBits) ^ cardX *
@@ -866,26 +1021,24 @@ theorem zkHemV2_whir_settlement_false_statement_lt_128 {D : Type} [DecidableEq D
         Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos ZkHemV2Packed.packedRoundChallengeBits))
           (Nat.mul_pos (prefixScale_pos A Q (Nat.le_refl Q)) A.h_init_pos)⟩
       (RatBound.invPow2 128) := by
-  let verify := succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf
+  let verify H o s := succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf H o s expected
   let settled H o := ((zkHemV2MigrationMachine (verify H o) deriveNullifier snapshot).step st sub).isSome
-  have hMass : uniformOracleSum ZkHemV2Packed.packedRoundChallengeBits cardX
-        (fun H => QVec.queryMassOn (settled H) (runQuantumAdv A H)) ≤
-      uniformOracleSum ZkHemV2Packed.packedRoundChallengeBits cardX
-        (fun H => QVec.queryMassOn (fun o => verify H o sub) (runQuantumAdv A H)) := by
-    apply uniformOracleSum_le
-    intro H
-    rw [QVec.queryMassOn_def, QVec.queryMassOn_def]
-    apply qsum_le_qsum
-    intro o
-    cases hs : (zkHemV2MigrationMachine (verify H o) deriveNullifier snapshot).step st sub with
-    | none => simp only [settled, hs, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Nat.zero_le]
-    | some pair =>
-      obtain ⟨st', out⟩ := pair
-      have hv := (zkHemV2MigrationMachine_step_eq_some _ _ _ hs).1
-      simp only [settled, hs, Option.isSome_some, hv, ↓reduceIte, Nat.le_refl]
   have hBudget := ZkHemV2JohnsonCert.zkHemV2_deployed_johnson400_succinct_qrom_soundness_128
     logCells hLo hHi hQ M dfltRoot codec aux (claimOf sub) (fun _ => sub.proof.initRoot)
     tblOf hx hRoots A hMerkle
+  let raw H o := succinctFsAccept
+      (whirOracleIop (ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (zkHemV2ProdSched logCells) ZkHemV2Packed.packedRoundChallengeBits)
+      (whirSuccinctBridge (ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (zkHemV2ProdSched logCells) ZkHemV2Packed.packedRoundChallengeBits dfltRoot)
+      M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) H o
+  have hMass : uniformOracleSum _ _ (fun H => QVec.queryMassOn (settled H) (runQuantumAdv A H)) ≤
+      uniformOracleSum _ _ (fun H => QVec.queryMassOn (raw H) (runQuantumAdv A H)) := by
+    apply coherentReadoutMass_mono
+    intro H o h
+    obtain ⟨⟨st', out⟩, hs⟩ := Option.isSome_iff_exists.mp h
+    have hv := (zkHemV2MigrationMachine_step_eq_some _ _ _ hs).1
+    exact (Bool.and_eq_true_iff.mp hv).2
   exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ hMass) hBudget
 
 /-- **End-to-End Single-Transcript `ZkHemV2` R1CS Straight-Line Extraction + `< 2^{-128}` QROM
@@ -1130,7 +1283,7 @@ def demoSubPallas : ZkHemV2MigrationSubmission Nat :=
     pqCommitment := 0x99#256
     epoch := 1
     exposure := .hidden
-    proof := ⟨.turboShakeJohnson400, 0x77#256, 0, [], []⟩ }
+    proof := ⟨.turboShakeJohnson400, ownershipProofHeader .turboShakeJohnson400 17, 0x77#256, 0, [], []⟩ }
 
 def demoSubSecp : ZkHemV2MigrationSubmission Nat :=
   { demoSubPallas with claim := demoClaimSecp, pqCommitment := 0x66#256 }
@@ -1348,6 +1501,32 @@ theorem realCurveR1csScheme_ownsKey_iff (shapeOf pubInputsOf deriveNullifier)
       cred.curve.cert.publicKeyMatches wit.sk cred.pubKeyCoordX cred.pubKeyCoordY = true ∧
       wit.authorizedDest = claim.pqDestinationPk ∧
       r1csSatisfied (shapeOf cred.curve) (pubInputsOf claim) wit.wires = true := Iff.rfl
+
+/-- info: 'Qsag.ZkHemV2Migration.readOwnershipCommitment_fields' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms readOwnershipCommitment_fields
+/-- info: 'Qsag.ZkHemV2Migration.readOwnershipProof_binds_root' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms readOwnershipProof_binds_root
+/-- info: 'Qsag.ZkHemV2Migration.johnson_collection_prefix_boundaries' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms johnson_collection_prefix_boundaries
+/-- info: 'Qsag.ZkHemV2Migration.singleProofHeader_separates_formats' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms singleProofHeader_separates_formats
+/-- info: 'Qsag.ZkHemV2Migration.settled_johnson_readout' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms settled_johnson_readout
+/-- info: 'Qsag.ZkHemV2Migration.johnsonReadoutMatches_iff' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms johnsonReadoutMatches_iff
+/-- info: 'Qsag.ZkHemV2Migration.zkHemV2_whir_settlement_false_statement_lt_128' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms zkHemV2_whir_settlement_false_statement_lt_128
+/-- info: 'Qsag.ZkHemV2Migration.zkHemV2_r1cs_single_transcript_extract_or_qrom_128_break' depends on axioms: [propext,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms zkHemV2_r1cs_single_transcript_extract_or_qrom_128_break
 
 #export_eqns ZkHemV2ExtractorSound
 
