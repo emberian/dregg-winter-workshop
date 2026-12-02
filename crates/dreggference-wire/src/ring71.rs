@@ -220,75 +220,34 @@ pub struct Ring71Ntt(pub [Fp; NTT71_LEN]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring71Acc(pub [Fp; NTT71_LEN]);
 
+/// Each stage takes lazy residues below 4P. Halving that range before the
+/// butterfly keeps both outputs below 4P, which fits in a native word.
 #[inline(never)]
-fn ntt_128_lazy(a: &mut [u64; CRT71_LO], stages: &[[u64; 64]; 7], stages_shoup: &[[u64; 64]; 7]) {
-    for base in (0..CRT71_LO).step_by(2) {
-        let u = a[base];
-        let v = a[base + 1];
-        a[base] = u + v;
-        a[base + 1] = u + TWO_P - v;
+fn ntt_lazy<const N: usize>(a: &mut [u64; N], stages: &[[u64; 64]; 7], shoup: &[[u64; 64]; 7]) {
+    for pair in a.chunks_exact_mut(2) {
+        let (u, v) = (pair[0], pair[1]);
+        pair[0] = u.wrapping_add(v);
+        pair[1] = u.wrapping_add(TWO_P).wrapping_sub(v);
     }
-    for s in 1..7 {
-        let half = 1usize << s;
-        let step = half << 1;
-        let tw = &stages[s];
-        let tw_sh = &stages_shoup[s];
-        for base in (0..CRT71_LO).step_by(step) {
-            let mut u0 = a[base];
-            let mut v0 = a[base + half];
-            if u0 >= TWO_P {
-                u0 -= TWO_P;
-            }
-            if v0 >= TWO_P {
-                v0 -= TWO_P;
-            }
-            a[base] = u0 + v0;
-            a[base + half] = u0 + TWO_P - v0;
-            for j in 1..half {
-                let mut u = a[base + j];
-                if u >= TWO_P {
-                    u -= TWO_P;
-                }
-                let v = shoup_mul_lazy(a[base + j + half], tw[j], tw_sh[j]);
-                a[base + j] = u + v;
-                a[base + j + half] = u + TWO_P - v;
-            }
-        }
-    }
-}
-
-#[inline(never)]
-fn ntt_16_lazy(a: &mut [u64; CRT71_HI], stages: &[[u64; 64]; 7], stages_shoup: &[[u64; 64]; 7]) {
-    for base in (0..CRT71_HI).step_by(2) {
-        let u = a[base];
-        let v = a[base + 1];
-        a[base] = u + v;
-        a[base + 1] = u + TWO_P - v;
-    }
-    for s in 1..4 {
-        let half = 1usize << s;
-        let step = half << 1;
-        let tw = &stages[s];
-        let tw_sh = &stages_shoup[s];
-        for base in (0..CRT71_HI).step_by(step) {
-            let mut u0 = a[base];
-            let mut v0 = a[base + half];
-            if u0 >= TWO_P {
-                u0 -= TWO_P;
-            }
-            if v0 >= TWO_P {
-                v0 -= TWO_P;
-            }
-            a[base] = u0 + v0;
-            a[base + half] = u0 + TWO_P - v0;
-            for j in 1..half {
-                let mut u = a[base + j];
-                if u >= TWO_P {
-                    u -= TWO_P;
-                }
-                let v = shoup_mul_lazy(a[base + j + half], tw[j], tw_sh[j]);
-                a[base + j] = u + v;
-                a[base + j + half] = u + TWO_P - v;
+    let below_2p = |x: u64| if x >= TWO_P { x - TWO_P } else { x };
+    for stage in 1..N.ilog2() as usize {
+        let half = 1 << stage;
+        for block in a.chunks_exact_mut(2 * half) {
+            let (left, right) = block.split_at_mut(half);
+            let u = below_2p(left[0]);
+            let v = below_2p(right[0]);
+            left[0] = u.wrapping_add(v);
+            right[0] = u.wrapping_add(TWO_P).wrapping_sub(v);
+            for (((x, y), &w), &w_shoup) in left[1..]
+                .iter_mut()
+                .zip(&mut right[1..])
+                .zip(&stages[stage][1..])
+                .zip(&shoup[stage][1..])
+            {
+                let u = below_2p(*x);
+                let v = shoup_mul_lazy(*y, w, w_shoup);
+                *x = u.wrapping_add(v);
+                *y = u.wrapping_add(TWO_P).wrapping_sub(v);
             }
         }
     }
@@ -315,7 +274,7 @@ pub fn crt_forward_into(a: &[Fp; DEG71], out: &mut [Fp; CRT71_LEN]) {
     for i in 0..DEG71 {
         lo[TABLES.bitrev128[i] as usize] = a[i].value();
     }
-    ntt_128_lazy(&mut lo, &TABLES.stages, &TABLES.stages_shoup);
+    ntt_lazy(&mut lo, &TABLES.stages, &TABLES.stages_shoup);
     for i in 0..CRT71_LO {
         out[i] = canon_4p(lo[i]);
     }
@@ -350,7 +309,7 @@ pub fn crt_forward_into(a: &[Fp; DEG71], out: &mut [Fp; CRT71_LEN]) {
             CRT_TABLES.g_pow_shoup[j],
         );
     }
-    ntt_16_lazy(&mut hi, &TABLES.stages, &TABLES.stages_shoup);
+    ntt_lazy(&mut hi, &TABLES.stages, &TABLES.stages_shoup);
     for i in 0..CRT71_HI {
         out[CRT71_LO + i] = canon_4p(hi[i]);
     }
@@ -364,7 +323,7 @@ pub fn crt_reduce_into(v: &[Fp; CRT71_LEN], out: &mut [Fp; DEG71]) {
     for i in 0..CRT71_LO {
         r1[TABLES.bitrev128[i] as usize] = v[i].value();
     }
-    ntt_128_lazy(&mut r1, &TABLES.inv_stages, &TABLES.inv_stages_shoup);
+    ntt_lazy(&mut r1, &TABLES.inv_stages, &TABLES.inv_stages_shoup);
     for slot in &mut r1 {
         *slot = shoup_mul_exact(*slot, CRT_TABLES.inv_lo, CRT_TABLES.inv_lo_shoup);
     }
@@ -373,7 +332,7 @@ pub fn crt_reduce_into(v: &[Fp; CRT71_LEN], out: &mut [Fp; DEG71]) {
     for i in 0..CRT71_HI {
         u_raw[TABLES.bitrev16[i] as usize] = v[CRT71_LO + i].value();
     }
-    ntt_16_lazy(&mut u_raw, &TABLES.inv_stages, &TABLES.inv_stages_shoup);
+    ntt_lazy(&mut u_raw, &TABLES.inv_stages, &TABLES.inv_stages_shoup);
 
     let mut t = [Fp::ZERO; CRT71_HI];
     for j in 0..CRT71_HI {
@@ -489,49 +448,25 @@ impl Ring71Coeff {
     /// Falls back to full CRT multiplication if `chal` has any coefficient with `|c| > 2`.
     #[inline(never)]
     pub fn mul_short_chal(&self, chal: &Self) -> Self {
-        let mut h = [Fp::ZERO; IDX71];
-        for j in 0..DEG71 {
-            let v = centered_fp(chal.0[j]);
-            match v {
+        // Linear convolution first. Each shifted destination is contiguous and
+        // non-wrapping. Fold X^71 = 1 once, then eliminate X^70 with Phi_71.
+        let mut h = [Fp::ZERO; 2 * DEG71 - 1];
+        for (j, &coefficient) in chal.0.iter().enumerate() {
+            let window = &mut h[j..j + DEG71];
+            match centered_fp(coefficient) {
                 0 => continue,
-                1 => {
-                    for i in 0..DEG71 {
-                        let dst = i + j;
-                        let idx = if dst >= IDX71 { dst - IDX71 } else { dst };
-                        h[idx] = h[idx].add_c(self.0[i]);
-                    }
-                }
-                -1 => {
-                    for i in 0..DEG71 {
-                        let dst = i + j;
-                        let idx = if dst >= IDX71 { dst - IDX71 } else { dst };
-                        h[idx] = h[idx].sub_c(self.0[i]);
-                    }
-                }
-                2 => {
-                    for i in 0..DEG71 {
-                        let dst = i + j;
-                        let idx = if dst >= IDX71 { dst - IDX71 } else { dst };
-                        let a2 = self.0[i].add_c(self.0[i]);
-                        h[idx] = h[idx].add_c(a2);
-                    }
-                }
-                -2 => {
-                    for i in 0..DEG71 {
-                        let dst = i + j;
-                        let idx = if dst >= IDX71 { dst - IDX71 } else { dst };
-                        let a2 = self.0[i].add_c(self.0[i]);
-                        h[idx] = h[idx].sub_c(a2);
-                    }
-                }
+                1 => window.iter_mut().zip(&self.0).for_each(|(d, &v)| *d += v),
+                -1 => window.iter_mut().zip(&self.0).for_each(|(d, &v)| *d -= v),
+                2 => window.iter_mut().zip(&self.0).for_each(|(d, &v)| *d += v + v),
+                -2 => window.iter_mut().zip(&self.0).for_each(|(d, &v)| *d -= v + v),
                 _ => return self.mul(chal),
             }
         }
-        let top = h[DEG71];
-        let mut out = [Fp::ZERO; DEG71];
-        for i in 0..DEG71 {
-            out[i] = h[i].sub_c(top);
+        let (low, high) = h.split_at_mut(IDX71);
+        for (d, &v) in low.iter_mut().zip(high.iter()) {
+            *d += v;
         }
+        let out = core::array::from_fn(|i| low[i] - low[DEG71]);
         Self(out)
     }
 
@@ -552,62 +487,57 @@ impl Ring71Coeff {
 
     /// 61-bit little-endian wire encoding (534 bytes, top 2 bits zero).
     #[inline(never)]
-    pub fn to_wire_bytes(&self) -> [u8; RING71_WIRE_BYTES] {
+    pub fn to_wire_bytes(&self) -> [u8; RING71_WIRE_BYTES]{
         let mut out = [0u8; RING71_WIRE_BYTES];
-        let mut acc = 0u128;
+        let mut word = 0u64;
         let mut bits = 0u32;
-        let mut pos = 0usize;
-        for c in &self.0 {
-            acc |= (c.value() as u128) << bits;
+        let mut pos = 0;
+        for &coeff in &self.0 {
+            let v = coeff.value();
+            word |= v << bits;
             bits += 61;
-            while bits >= 64 {
-                out[pos..pos + 8].copy_from_slice(&(acc as u64).to_le_bytes());
+            if bits >= 64 {
+                out[pos..pos + 8].copy_from_slice(&word.to_le_bytes());
                 pos += 8;
-                acc >>= 64;
                 bits -= 64;
+                word = v >> (61 - bits);
             }
         }
-        while bits > 0 {
-            out[pos] = acc as u8;
-            pos += 1;
-            acc >>= 8;
-            bits = bits.saturating_sub(8);
-        }
-        debug_assert_eq!(pos, RING71_WIRE_BYTES);
+        let tail = &mut out[pos..];
+        tail.copy_from_slice(&word.to_le_bytes()[..tail.len()]);
         out
     }
 
-    /// Strict canonical wire decoding; rejects `>= P` or nonzero top pad bits.
+    /// Strict canonical wire decoding with a single 64-bit carry word.
     #[inline(never)]
     pub fn from_wire_bytes(bytes: &[u8; RING71_WIRE_BYTES]) -> Option<Self> {
         if bytes[RING71_WIRE_BYTES - 1] >> 6 != 0 {
             return None;
         }
-        const MASK61: u128 = (1u128 << 61) - 1;
-        let mut out = [Fp::ZERO; DEG71];
-        let mut acc = 0u128;
+        let mut chunks = bytes.chunks_exact(8);
+        let mut word = 0u64;
         let mut bits = 0u32;
-        let mut pos = 0usize;
+        let mut out = [Fp::ZERO; DEG71];
         for slot in &mut out {
-            while bits < 61 {
-                if pos + 8 <= RING71_WIRE_BYTES && bits <= 64 {
-                    let w = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap());
-                    acc |= (w as u128) << bits;
-                    pos += 8;
-                    bits += 64;
+            let v = if bits >= 61 {
+                bits -= 61;
+                let v = word;
+                word >>= 61;
+                v
+            } else {
+                let next = if let Some(chunk) = chunks.next() {
+                    u64::from_le_bytes(chunk.try_into().unwrap())
                 } else {
-                    acc |= (bytes[pos] as u128) << bits;
-                    pos += 1;
-                    bits += 8;
-                }
-            }
-            let v = (acc & MASK61) as u64;
-            *slot = Fp::from_canonical(v)?;
-            acc >>= 61;
-            bits -= 61;
-        }
-        if acc != 0 {
-            return None;
+                    let mut tail = [0u8; 8];
+                    tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+                    u64::from_le_bytes(tail)
+                };
+                let v = word | (next << bits);
+                word = next >> (61 - bits);
+                bits += 3;
+                v
+            };
+            *slot = Fp::from_canonical(v & ((1u64 << 61) - 1))?;
         }
         Some(Self(out))
     }
