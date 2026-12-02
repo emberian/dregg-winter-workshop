@@ -450,11 +450,10 @@ impl CceCert {
                 }
                 farkas_checked = true;
             }
-        } else if let Some(fl) = &self.farkas_lock {
-            if !check_farkas_unsat(&fl.rows, &fl.multipliers) {
-                return Err(CceMediatorError::FarkasRejected);
-            }
-            farkas_checked = true;
+        } else if self.farkas_lock.is_some() {
+            // Never accept a Farkas lock unbound to a verified primal-dual LP certificate over
+            // `build_cce_lp(game, &self.support, &q(0))`.
+            return Err(CceMediatorError::FarkasRejected);
         }
         Ok(CceVerified {
             total_weight,
@@ -599,6 +598,21 @@ impl<G: PayoffGame> CceMediator<G> {
             .collect()
     }
 
+    fn commits_digest(commits: &[Commit]) -> Digest {
+        let mut data = b"dsig-dark-coord/cce-commits/v1".to_vec();
+        data.extend_from_slice(&(commits.len() as u64).to_le_bytes());
+        for c in commits {
+            match c {
+                Commit::Follow => data.push(0),
+                Commit::Fixed(a) => {
+                    data.push(1);
+                    data.extend_from_slice(&a.to_le_bytes());
+                }
+            }
+        }
+        hash_leaf(&data)
+    }
+
     /// Run one actively-secure 3-custodian private draw over a live [`Role<L>`] (`UnixRing`).
     ///
     /// Returns one masked ciphertext `ct_i = a_i ^ pad_i` per player; every `AND` gate in uniform
@@ -615,6 +629,8 @@ impl<G: PayoffGame> CceMediator<G> {
         }
         let cert_words = crate::proof::to_words(&self.cert.digest());
         role.agree(&cert_words)?;
+        let commit_words = crate::proof::to_words(&Self::commits_digest(&commits));
+        role.agree(&commit_words)?;
         let mut pad_shares = Vec::with_capacity(player_pads.len());
         let i = role.index;
         let j = (i + 1) % 3;
@@ -810,6 +826,63 @@ mod tests {
         let mut bad_level = cert.clone();
         bad_level.farkas_lock.as_mut().unwrap().level = -ver.dual_welfare_bound.unwrap();
         assert_eq!(bad_level.verify(&g, &GapBound::Absolute(q(0))), Err(CceMediatorError::FarkasRejected));
+
+        // Unbound Farkas lock with `lp_cert: None` (even trivially UNSAT `0 <= -1`) must be rejected.
+        let mut unbound_farkas = cert.clone();
+        unbound_farkas.lp_cert = None;
+        unbound_farkas.farkas_lock = Some(FarkasDualLock {
+            level: q(-1000),
+            rows: vec![Inequality { coeff: vec![0; support.len()], bound: -1 }],
+            multipliers: vec![1],
+        });
+        assert_eq!(
+            unbound_farkas.verify(&g, &GapBound::Absolute(q(0))),
+            Err(CceMediatorError::FarkasRejected)
+        );
+    }
+
+    #[test]
+    fn dark_cce_role_rejects_mismatched_commits() {
+        let g = make_game(1, GameKind::General, 3, 3);
+        let support = g.all_profiles();
+        let cert = synthesize_cce_cert(&g, &support, &q(0), 12, 10_000).unwrap();
+        let mut rng = XofRng::from_seed([0xDD; 32]);
+        let mut packets_by_party: [Vec<PadPacket>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for _ in 0..g.players() {
+            let (_, pkts) = submit_player_key(&mut rng);
+            for p in 0..3 {
+                packets_by_party[p].push(pkts[p]);
+            }
+        }
+        let (s0_next, s1_prev) = UnixStream::pair().unwrap();
+        let (s1_next, s2_prev) = UnixStream::pair().unwrap();
+        let (s2_next, s0_prev) = UnixStream::pair().unwrap();
+        let handles: Vec<_> = [s0_prev, s1_prev, s2_prev]
+            .into_iter()
+            .zip([s0_next, s1_next, s2_next])
+            .zip(packets_by_party)
+            .enumerate()
+            .map(|(party, ((prev, next), pkts))| {
+                let g_c = g.clone();
+                let cert_c = cert.clone();
+                thread::spawn(move || {
+                    let ring = UnixRing::new(party, prev, next).unwrap();
+                    let mut role = Role::new(party, ring).unwrap();
+                    let mut med = CceMediator::new(g_c, cert_c, &GapBound::Absolute(q(0))).unwrap();
+                    if party == 2 {
+                        med.commit(0, Commit::Fixed(0)).unwrap();
+                        for p in 1..3 {
+                            med.commit(p, Commit::Follow).unwrap();
+                        }
+                    } else {
+                        med.commit_all_follow().unwrap();
+                    }
+                    med.sample_dark_role(&pkts, &mut role)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(results.iter().all(|r| r.is_err()), "mismatched commits must abort all custodians");
     }
 
     #[test]

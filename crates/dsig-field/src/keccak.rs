@@ -265,8 +265,10 @@ pub const DOMAIN_GATE_TABLE: u8 = 0x22;
 pub const DOMAIN_SALTED_LEAF: u8 = 0x23;
 /// Tree-salted, index-tweaked 32-byte Merkle internal node (`TurboSHAKE256(tree_salt || node_idx || L || R)`).
 pub const DOMAIN_SALTED_NODE: u8 = 0x24;
+/// Dedicated pin domain for Lean-emitted compiled `.ir` descriptor images (`Dsig.Emit.irCachePinDomain`).
+pub const DOMAIN_DESCRIPTOR_IR_CACHE: u8 = 0x25;
 /// The registry, for the distinctness test.
-pub const DOMAINS: [u8; 11] = [
+pub const DOMAINS: [u8; 12] = [
     DOMAIN_LEAF,
     DOMAIN_NODE,
     DOMAIN_TRANSCRIPT,
@@ -278,6 +280,7 @@ pub const DOMAINS: [u8; 11] = [
     DOMAIN_GATE_TABLE,
     DOMAIN_SALTED_LEAF,
     DOMAIN_SALTED_NODE,
+    DOMAIN_DESCRIPTOR_IR_CACHE,
 ];
 
 /// A Merkle leaf: `TurboSHAKE256(data, DOMAIN_LEAF, 50)`.

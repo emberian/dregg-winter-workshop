@@ -1715,6 +1715,14 @@ struct TripleFault {
     delta_mac: Ext5,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+enum ExtraTestFault {
+    AdjacentMacCancel { triple_idx: usize, delta: Ext5 },
+    SacrificeW(Ext5),
+    NonCanonicalFp61Bits,
+}
+
 /// One independent custodian holding strictly its own replicated shares `(i, (i+1)%3)` of the
 /// global `Ext5` SPDZ MAC key, pairwise PRG seeds, and all admitted sealed orders.
 #[derive(Clone)]
@@ -1727,6 +1735,8 @@ pub struct Ext5Custodian {
     tape_own_seed: [u8; 32],
     tape_next_seed: [u8; 32],
     triple_fault: Option<TripleFault>,
+    #[cfg(test)]
+    extra_fault: Option<ExtraTestFault>,
 }
 
 impl Ext5Custodian {
@@ -1776,6 +1786,21 @@ impl Ext5Custodian {
             delta_val,
             delta_mac,
         });
+    }
+
+    #[cfg(test)]
+    fn inject_adjacent_mac_cancel_fault(&mut self, triple_idx: usize, delta: Ext5) {
+        self.extra_fault = Some(ExtraTestFault::AdjacentMacCancel { triple_idx, delta });
+    }
+
+    #[cfg(test)]
+    fn inject_sacrifice_w_fault(&mut self, delta: Ext5) {
+        self.extra_fault = Some(ExtraTestFault::SacrificeW(delta));
+    }
+
+    #[cfg(test)]
+    fn inject_non_canonical_fp61_bits(&mut self) {
+        self.extra_fault = Some(ExtraTestFault::NonCanonicalFp61Bits);
     }
 }
 
@@ -1833,6 +1858,8 @@ pub fn setup_ext5_committee(epoch: Epoch, rng: &mut XofRng) -> [Ext5Custodian; 3
             tape_own_seed: tape_seeds[i],
             tape_next_seed: tape_seeds[next],
             triple_fault: None,
+            #[cfg(test)]
+            extra_fault: None,
         }
     })
 }
@@ -1879,30 +1906,41 @@ fn derive_sub_seed(base: &[u8; 32], domain: &[u8], tag: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+fn hash_auth_fp(h: &mut Sha256, w: AuthFpLocal) {
+    h.update(w.val_own.to_bytes());
+    h.update(w.val_next.to_bytes());
+    h.update(w.mac_own.to_bytes());
+    h.update(w.mac_next.to_bytes());
+}
+
 fn compute_ext5_packet_digest(
     epoch: Epoch,
     slot: usize,
     party: usize,
+    qty_bits: &[AuthFpLocal; 16],
+    tick_bits: &[AuthFpLocal; 6],
     qty: AuthFpLocal,
     tick: AuthFpLocal,
     buy_bit: AuthFpLocal,
     cells: &[AuthFpLocal; CELLS],
 ) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"dsig/dark-fba/ext5-packet/v1");
+    h.update(b"dsig/dark-fba/ext5-packet/v2");
     h.update(epoch[0].to_le_bytes());
     h.update(epoch[1].to_le_bytes());
     h.update((slot as u64).to_le_bytes());
     h.update((party as u64).to_le_bytes());
-    for w in [qty, tick, buy_bit] {
-        h.update(w.val_own.to_bytes());
-        h.update(w.val_next.to_bytes());
-        h.update(w.mac_own.to_bytes());
-        h.update(w.mac_next.to_bytes());
+    for &b in qty_bits {
+        hash_auth_fp(&mut h, b);
     }
-    for c in cells {
-        h.update(c.val_own.to_bytes());
-        h.update(c.mac_own.to_bytes());
+    for &b in tick_bits {
+        hash_auth_fp(&mut h, b);
+    }
+    for w in [qty, tick, buy_bit] {
+        hash_auth_fp(&mut h, w);
+    }
+    for &c in cells {
+        hash_auth_fp(&mut h, c);
     }
     h.finalize().into()
 }
@@ -1985,18 +2023,22 @@ pub fn ingest_sealed_order(
     let epoch = custodians[0].epoch;
     let [c0, c1, c2] = cells_by_party;
     for (i, cells) in [c0, c1, c2].into_iter().enumerate() {
+        let qty_bits_i: [AuthFpLocal; 16] = array::from_fn(|b| qty_bits_w[b][i]);
+        let tick_bits_i: [AuthFpLocal; 6] = array::from_fn(|b| tick_bits_w[b][i]);
         let digest = compute_ext5_packet_digest(
             epoch,
             slot,
             i,
+            &qty_bits_i,
+            &tick_bits_i,
             qty_w[i],
             tick_w[i],
             buy_bit_w[i],
             &cells,
         );
         custodians[i].orders.push(Ext5OrderShare {
-            qty_bits: array::from_fn(|b| qty_bits_w[b][i]),
-            tick_bits: array::from_fn(|b| tick_bits_w[b][i]),
+            qty_bits: qty_bits_i,
+            tick_bits: tick_bits_i,
             buy_bit: buy_bit_w[i],
             qty: qty_w[i],
             tick: tick_w[i],
@@ -2009,10 +2051,16 @@ pub fn ingest_sealed_order(
 
 /// Active-malicious 3-custodian `Ext5` (`304`-bit SPDZ MAC) MPC session.
 struct Ext5Session {
+    epoch: Epoch,
+    batch_address: [u8; 32],
+    salt: [u8; 32],
+    session_tag: [u8; 32],
     keys: [Ext5MacKeyLocal; 3],
     unit: AuthWire,
     tapes: [[RandTape; 2]; 3],
     faults: [Option<TripleFault>; 3],
+    #[cfg(test)]
+    extra_faults: [Option<ExtraTestFault>; 3],
     triples: Vec<(AuthWire, AuthWire, AuthWire)>,
     triple_cursor: usize,
     total_triples_generated: usize,
@@ -2024,8 +2072,11 @@ struct Ext5Session {
 
 impl Ext5Session {
     fn new(custodians: &[Ext5Custodian; 3], batch_address: &[u8; 32], salt: &[u8; 32], nonce: &[u8; 32]) -> Self {
+        let epoch = custodians[0].epoch;
         let mut session_tag_h = Sha256::new();
-        session_tag_h.update(b"dsig/dark-fba/ext5-session/v2");
+        session_tag_h.update(b"dsig/dark-fba/ext5-session/v3");
+        session_tag_h.update(epoch[0].to_le_bytes());
+        session_tag_h.update(epoch[1].to_le_bytes());
         session_tag_h.update(nonce);
         session_tag_h.update(batch_address);
         session_tag_h.update(salt);
@@ -2050,10 +2101,16 @@ impl Ext5Session {
             ]
         });
         Self {
+            epoch,
+            batch_address: *batch_address,
+            salt: *salt,
+            session_tag: tag,
             keys: array::from_fn(|i| custodians[i].mac_key),
             unit: array::from_fn(|i| custodians[i].unit),
             tapes,
             faults: array::from_fn(|i| custodians[i].triple_fault),
+            #[cfg(test)]
+            extra_faults: array::from_fn(|i| custodians[i].extra_fault),
             triples: Vec::new(),
             triple_cursor: 0,
             total_triples_generated: 0,
@@ -2183,7 +2240,13 @@ impl Ext5Session {
                 continue;
             }
 
-            let mut fs = Transcript::new(b"dsig/dark-fba/spdz-mac/v1");
+            let mut fs = Transcript::new(b"dsig/dark-fba/spdz-mac/v2");
+            fs.absorb(b"epoch0", &self.epoch[0].to_le_bytes());
+            fs.absorb(b"epoch1", &self.epoch[1].to_le_bytes());
+            fs.absorb(b"batch_address", &self.batch_address);
+            fs.absorb(b"salt", &self.salt);
+            fs.absorb(b"session_tag", &self.session_tag);
+            fs.absorb(b"total_len", &(total_len as u64).to_le_bytes());
             fs.absorb(b"seq", &seq.to_le_bytes());
             fs.absorb(b"coin", &r_coin.to_bytes());
             fs.absorb(b"vals_b3", b3.finalize().as_bytes());
@@ -2314,13 +2377,22 @@ impl Ext5Session {
                 })
             };
             let ma = make_mac(a_own, ra, &self.keys);
-            let mb = make_mac(b_own, rb, &self.keys);
+            #[allow(unused_mut)]
+            let mut mb = make_mac(b_own, rb, &self.keys);
             let mut mc = make_mac(c_own, rc, &self.keys);
             for i in 0..3 {
                 if let Some(f) = self.faults[i]
                     && f.triple_idx == global_k
                 {
                     mc[i] += f.delta_mac;
+                }
+                #[cfg(test)]
+                if let Some(ExtraTestFault::AdjacentMacCancel { triple_idx, delta }) = self.extra_faults[i] {
+                    if global_k == triple_idx {
+                        mc[i] += delta;
+                    } else if global_k == triple_idx + 1 {
+                        mb[i] -= delta;
+                    }
                 }
             }
 
@@ -2370,6 +2442,28 @@ impl Ext5Session {
         });
         for i in 0..3 {
             w_own[i] += rw[i] - rw[(i + 1) % 3];
+            #[cfg(test)]
+            if let Some(ExtraTestFault::SacrificeW(delta)) = self.extra_faults[i] {
+                w_own[i] += delta;
+            }
+        }
+
+        // Verify global replicated MAC key overlap before checking triples.
+        let key_pair_ok: [bool; 3] = array::from_fn(|excluded| {
+            let p1 = (excluded + 1) % 3;
+            let p2 = (excluded + 2) % 3;
+            self.keys[p1].alpha_next == self.keys[p2].alpha_own
+        });
+        let key_passing: Vec<usize> = (0..3).filter(|&e| key_pair_ok[e]).collect();
+        if key_passing.len() == 1 {
+            return Err(DarkFbaError::TamperedCustodian {
+                custodian: key_passing[0],
+                phase: TamperPhase::SpdzMacCheck,
+            });
+        } else if key_passing.len() != 3 {
+            return Err(DarkFbaError::MultiCustodianDeviation {
+                phase: TamperPhase::SpdzMacCheck,
+            });
         }
 
         let chi = self.joint_ext5_coin();
@@ -2394,23 +2488,28 @@ impl Ext5Session {
         });
         let mut comb_val_own = mask_val;
         let mut comb_mac_own = mask_mac;
-        let gamma_b = chi.square();
-        let gamma_c = gamma_b * chi;
+        // Assign strictly disjoint consecutive monomial powers `(chi^{3k+1}, chi^{3k+2}, chi^{3k+3})`
+        // to `(a_k, b_k, c_k)` (with `mask` at `chi^0`), matching `spdz_batch_mac_check_sound`.
+        let gamma_b = chi;
+        let gamma_c = chi.square();
+        let step_mac = gamma_c * chi;
 
+        let mut sac_pow = chi;
         let mut pow = chi;
         for k in 0..count {
-            let d_pub = pow.mul_base(a_sh[k][0] + a_sh[k][1] + a_sh[k][2])
+            let d_pub = sac_pow.mul_base(a_sh[k][0] + a_sh[k][1] + a_sh[k][2])
                 + (u_sh[k][0] + u_sh[k][1] + u_sh[k][2]);
+            let p_b = pow * gamma_b;
+            let p_c = pow * gamma_c;
             for i in 0..3 {
-                check_own[i] += pow.mul_base(c_sh[k][i]) - d_pub.mul_base(b_sh[k][i]);
+                check_own[i] += sac_pow.mul_base(c_sh[k][i]) - d_pub.mul_base(b_sh[k][i]);
                 let (wa, wb, wc) = (&triples[k].0[i], &triples[k].1[i], &triples[k].2[i]);
-                let p_b = pow * gamma_b;
-                let p_c = pow * gamma_c;
                 comb_val_own[i] +=
                     pow.mul_base(wa.val_own) + p_b.mul_base(wb.val_own) + p_c.mul_base(wc.val_own);
                 comb_mac_own[i] += pow * wa.mac_own + p_b * wb.mac_own + p_c * wc.mac_own;
             }
-            pow *= chi;
+            sac_pow *= chi;
+            pow *= step_mac;
         }
 
         let sacrifice_ok = (check_own[0] + check_own[1] + check_own[2]) == Ext5::ZERO;
@@ -2420,9 +2519,6 @@ impl Ext5Session {
         for excluded in 0..3 {
             let p1 = (excluded + 1) % 3;
             let p2 = (excluded + 2) % 3;
-            if self.keys[p1].alpha_next != self.keys[p2].alpha_own {
-                continue;
-            }
             let r_p1 = comb_mac_own[p1] - self.keys[p1].alpha_own * comb_val_pub;
             let r_p2 = comb_mac_own[p2] - self.keys[p2].alpha_own * comb_val_pub;
             let r_ex = comb_mac_own[excluded] - self.keys[p2].alpha_next * comb_val_pub;
@@ -2431,36 +2527,63 @@ impl Ext5Session {
         let mac_ok = mac_pair_ok.iter().all(|&ok| ok);
 
         if !sacrifice_ok || !mac_ok {
-            // Zero-leakage random-triple dispute resolution: opening the random Beaver triples'
-            // pairwise inputs leaks zero bits of any secret order and pinpoints the cheater.
+            // Zero-alpha-leakage random-triple dispute resolution:
+            // 1. Open only the discarded random triple value shares `(a, b, c, r_prod, u, rw, mask_val)`
+            //    (independent of both `alpha` and any secret order) to verify `c_sh` and `w_own`.
+            // 2. Audit each party `i`'s batched MAC share `comb_mac_own[i]` using ONLY the other two
+            //    parties `{prev, j}` with fresh pairwise one-time pads and unopened `r_mac`/`mask_r`
+            //    masks so neither `prev`, `j`, nor `i` ever learns any third share of `alpha`.
             let mut blamed = [false; 3];
-            for k in 0..count {
-                for i in 0..3 {
-                    let j = (i + 1) % 3;
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let mut exp_w = rw[i] - rw[j];
+                for k in 0..count {
                     let exp_c = a_sh[k][i] * (b_sh[k][i] + b_sh[k][j])
                         + a_sh[k][j] * b_sh[k][i]
                         + (r_prod[k][i] - r_prod[k][j]);
                     if c_sh[k][i] != exp_c {
                         blamed[i] = true;
                     }
-                    let exp_mc = self.keys[i].alpha_own.mul_base(exp_c + c_sh[k][j])
-                        + self.keys[i].alpha_next.mul_base(exp_c)
-                        + (r_mac_c[k][i] - r_mac_c[k][j]);
-                    if triples[k].2[i].mac_own != exp_mc {
-                        blamed[i] = true;
-                    }
-                    let exp_ma = self.keys[i].alpha_own.mul_base(a_sh[k][i] + a_sh[k][j])
-                        + self.keys[i].alpha_next.mul_base(a_sh[k][i])
-                        + (r_mac_a[k][i] - r_mac_a[k][j]);
-                    if triples[k].0[i].mac_own != exp_ma {
-                        blamed[i] = true;
-                    }
-                    let exp_mb = self.keys[i].alpha_own.mul_base(b_sh[k][i] + b_sh[k][j])
-                        + self.keys[i].alpha_next.mul_base(b_sh[k][i])
-                        + (r_mac_b[k][i] - r_mac_b[k][j]);
-                    if triples[k].1[i].mac_own != exp_mb {
-                        blamed[i] = true;
-                    }
+                    exp_w += u_sh[k][i].mul_base(b_sh[k][i] + b_sh[k][j])
+                        + u_sh[k][j].mul_base(b_sh[k][i]);
+                }
+                if w_own[i] != exp_w {
+                    blamed[i] = true;
+                }
+            }
+            let dispute_pad: [Ext5; 3] = array::from_fn(|p| {
+                let v = self.tapes[p][0].ext5();
+                let _ = self.tapes[p][1].ext5();
+                v
+            });
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                let prev = (i + 2) % 3;
+                let mut x_i = mask_val[i] + mask_val[j];
+                let mut y_i = mask_val[i];
+                let mut r_i = mask_r[i];
+                let mut r_j = mask_r[j];
+                let mut m_pow = chi;
+                for k in 0..count {
+                    let p_b = m_pow * gamma_b;
+                    let p_c = m_pow * gamma_c;
+                    x_i += m_pow.mul_base(a_sh[k][i] + a_sh[k][j])
+                        + p_b.mul_base(b_sh[k][i] + b_sh[k][j])
+                        + p_c.mul_base(c_sh[k][i] + c_sh[k][j]);
+                    y_i += m_pow.mul_base(a_sh[k][i])
+                        + p_b.mul_base(b_sh[k][i])
+                        + p_c.mul_base(c_sh[k][i]);
+                    r_i += m_pow * r_mac_a[k][i] + p_b * r_mac_b[k][i] + p_c * r_mac_c[k][i];
+                    r_j += m_pow * r_mac_a[k][j] + p_b * r_mac_b[k][j] + p_c * r_mac_c[k][j];
+                    m_pow *= step_mac;
+                }
+                // `prev` computes `u_prev` using only `alpha_next[prev] = alpha_i`, `r_i`, and `dispute_pad[prev]`;
+                // `j` computes `u_j` using only `alpha_own[j] = alpha_j`, `r_j`, and `-dispute_pad[prev]`.
+                // Neither `alpha_i`, `alpha_j`, `r_i`, nor `r_j` is opened, leaking 0 bits of global `alpha`.
+                let u_prev = self.keys[prev].alpha_next * x_i + r_i + dispute_pad[prev];
+                let u_j = self.keys[j].alpha_own * y_i - r_j - dispute_pad[prev];
+                if comb_mac_own[i] != u_prev + u_j {
+                    blamed[i] = true;
                 }
             }
             let accused: Vec<usize> = (0..3).filter(|&i| blamed[i]).collect();
@@ -2468,14 +2591,6 @@ impl Ext5Session {
                 return Err(DarkFbaError::TamperedCustodian {
                     custodian: accused[0],
                     phase: TamperPhase::BeaverTripleSacrifice,
-                });
-            }
-            // Fallback to key-pair check if a custodian corrupted `mac_key` directly.
-            let passing: Vec<usize> = (0..3).filter(|&e| mac_pair_ok[e]).collect();
-            if passing.len() == 1 {
-                return Err(DarkFbaError::TamperedCustodian {
-                    custodian: passing[0],
-                    phase: TamperPhase::SpdzMacCheck,
                 });
             }
             return Err(DarkFbaError::MultiCustodianDeviation {
@@ -2685,13 +2800,23 @@ impl Ext5Session {
             });
         }
 
+        let mut all_bit_owners = Vec::with_capacity(m * 3 * 61);
         for w in xs {
             let mut sum_fp = self.zero_wire();
             let party_bits: [[AuthWire; 61]; 3] = array::from_fn(|owner| {
-                let raw = w[owner].val_own.value();
+                #[allow(unused_mut)]
+                let mut raw = w[owner].val_own.value();
+                #[cfg(test)]
+                if matches!(self.extra_faults[owner], Some(ExtraTestFault::NonCanonicalFp61Bits))
+                    && raw + P < (1u64 << 61)
+                {
+                    // Corrupt custodian submits `x_owner + P < 2^61`: congruent mod P, violates `< P`!
+                    raw += P;
+                }
                 array::from_fn(|j| {
                     let bw = self.auth_owner_bit(owner, (raw >> j) & 1);
                     all_bits.push(bw);
+                    all_bit_owners.push(owner);
                     sum_fp = self.add_wire(sum_fp, self.scale_wire(bw, Fp::new(1u64 << j)));
                     bw
                 })
@@ -2700,13 +2825,81 @@ impl Ext5Session {
             share_bits.push(party_bits);
         }
 
-        // Verify every extracted bit satisfies `b * (1 - b) == 0` AND `sum 2^j b_{i,j} == x`.
+        // Verify every extracted bit satisfies `b * (1 - b) == 0`, every owner's 61-bit integer
+        // satisfies `< P` (for `P = 2^61 - 2^54 + 1`, `v < P` iff `(prod_{j=54..61} b_j) * (sum_{j=0..54} b_j) == 0`
+        // in `Fp61`, zero-leakage because it opens identically to `0` for all canonical shares),
+        // AND `sum_{owner, j} 2^j b_{owner,j} == x`.
         let one_minus: Vec<AuthWire> = all_bits.iter().map(|&b| self.not_bit(b)).collect();
         let bit_errs = self.mul_batch(&all_bits, &one_minus)?;
+
+        let num_shares = m * 3;
+        let mut p54_lhs = Vec::with_capacity(num_shares * 3);
+        let mut p54_rhs = Vec::with_capacity(num_shares * 3);
+        let mut b60_vec = Vec::with_capacity(num_shares);
+        let mut lo_sums = Vec::with_capacity(num_shares);
+        let mut canon_owners = Vec::with_capacity(num_shares);
+        for sb in &share_bits {
+            for owner in 0..3 {
+                let bits = &sb[owner];
+                p54_lhs.push(bits[54]);
+                p54_rhs.push(bits[55]);
+                p54_lhs.push(bits[56]);
+                p54_rhs.push(bits[57]);
+                p54_lhs.push(bits[58]);
+                p54_rhs.push(bits[59]);
+                b60_vec.push(bits[60]);
+                let mut lo = self.zero_wire();
+                for &b in &bits[..54] {
+                    lo = self.add_wire(lo, b);
+                }
+                lo_sums.push(lo);
+                canon_owners.push(owner);
+            }
+        }
+        let pairs = self.mul_batch(&p54_lhs, &p54_rhs)?;
+        let mut q_lhs = Vec::with_capacity(num_shares * 2);
+        let mut q_rhs = Vec::with_capacity(num_shares * 2);
+        for s in 0..num_shares {
+            q_lhs.push(pairs[3 * s]);
+            q_rhs.push(pairs[3 * s + 1]);
+            q_lhs.push(pairs[3 * s + 2]);
+            q_rhs.push(b60_vec[s]);
+        }
+        let quads = self.mul_batch(&q_lhs, &q_rhs)?;
+        let mut top_lhs = Vec::with_capacity(num_shares);
+        let mut top_rhs = Vec::with_capacity(num_shares);
+        for s in 0..num_shares {
+            top_lhs.push(quads[2 * s]);
+            top_rhs.push(quads[2 * s + 1]);
+        }
+        let top_all_ones = self.mul_batch(&top_lhs, &top_rhs)?;
+        let canon_errs = self.mul_batch(&top_all_ones, &lo_sums)?;
+
+        let n_bit_errs = bit_errs.len();
+        let n_canon_errs = canon_errs.len();
         let mut checks = bit_errs;
+        checks.extend(canon_errs);
         checks.extend(recomp_diffs);
         let opened = self.open_batch_and_verify(&checks, TamperPhase::SpdzMacCheck)?;
-        if opened.iter().any(|&v| v != Fp::ZERO) {
+        let mut blamed_owner = [false; 3];
+        for (idx, &v) in opened[..n_bit_errs].iter().enumerate() {
+            if v != Fp::ZERO {
+                blamed_owner[all_bit_owners[idx]] = true;
+            }
+        }
+        for (idx, &v) in opened[n_bit_errs..n_bit_errs + n_canon_errs].iter().enumerate() {
+            if v != Fp::ZERO {
+                blamed_owner[canon_owners[idx]] = true;
+            }
+        }
+        let accused: Vec<usize> = (0..3).filter(|&i| blamed_owner[i]).collect();
+        if accused.len() == 1 {
+            return Err(DarkFbaError::TamperedCustodian {
+                custodian: accused[0],
+                phase: TamperPhase::SpdzMacCheck,
+            });
+        }
+        if !accused.is_empty() || opened[n_bit_errs + n_canon_errs..].iter().any(|&v| v != Fp::ZERO) {
             return Err(DarkFbaError::MultiCustodianDeviation {
                 phase: TamperPhase::SpdzMacCheck,
             });
@@ -4441,6 +4634,69 @@ mod ext5_clearing_tests {
                     phase: TamperPhase::BeaverTripleSacrifice,
                 },
                 "custodian {corrupt} Beaver triple MAC deviation"
+            );
+
+            // 7. Inject a sacrifice `w_own` deviation during Beaver-triple refill.
+            let mut c_w_fault = base.clone();
+            c_w_fault[corrupt].inject_sacrifice_w_fault(delta_ext);
+            assert_eq!(
+                clear_ext5_fba(&c_w_fault, batch_addr, salt).unwrap_err(),
+                DarkFbaError::TamperedCustodian {
+                    custodian: corrupt,
+                    phase: TamperPhase::BeaverTripleSacrifice,
+                },
+                "custodian {corrupt} Beaver sacrifice w_own deviation"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_adjacent_triple_mac_cancellation() {
+        let orders = sample_book(16);
+        let batch_addr = [0x17u8; 32];
+        let salt = [0x29u8; 32];
+        let base = build_committee(&orders, 13);
+        let delta = Ext5([Fp::new(41), Fp::new(7), Fp::new(19), Fp::ONE, Fp::new(3)]);
+        for corrupt in 0..3 {
+            // Inject `(+Delta, -Delta)` on `(triples[k].2[i].mac_own, triples[k+1].1[i].mac_own)`
+            // which previously cancelled identically under overlapping monomial weights `chi^{k+4}`.
+            let mut c = base.clone();
+            c[corrupt].inject_adjacent_mac_cancel_fault(5, delta);
+            assert_eq!(
+                clear_ext5_fba(&c, batch_addr, salt).unwrap_err(),
+                DarkFbaError::TamperedCustodian {
+                    custodian: corrupt,
+                    phase: TamperPhase::BeaverTripleSacrifice,
+                },
+                "custodian {corrupt} adjacent triple (+Delta, -Delta) MAC cancellation"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_canonical_fp61_share_bits() {
+        let orders = sample_book(4);
+        let batch_addr = [0x31u8; 32];
+        let salt = [0x47u8; 32];
+        let base = build_committee(&orders, 19);
+        for corrupt in 0..3 {
+            // Deterministic share vector `[7, 11, 13]` so every custodian has `x_owner + P < 2^61`,
+            // congruent to `x_owner (mod P)` yet violating `< P`.
+            let mut c = base.clone();
+            c[corrupt].inject_non_canonical_fp61_bits();
+            let mut s = Ext5Session::new(&c, &batch_addr, &salt, &[0x55; 32]);
+            let wire = authenticate_replicated_fp(
+                &s.keys,
+                &mut s.tapes,
+                [Fp::new(7), Fp::new(11), Fp::new(13)],
+            );
+            assert_eq!(
+                s.fp61_to_bits_batch(&[wire]).unwrap_err(),
+                DarkFbaError::TamperedCustodian {
+                    custodian: corrupt,
+                    phase: TamperPhase::SpdzMacCheck,
+                },
+                "custodian {corrupt} non-canonical >= P share bit decomposition"
             );
         }
     }

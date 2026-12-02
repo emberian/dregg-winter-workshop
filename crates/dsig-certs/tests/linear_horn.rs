@@ -181,14 +181,18 @@ fn use_after_free_rows_reusing_a_freed_token_are_rejected() {
 }
 
 fn cycle() -> LinearCircuit {
+    const PIN: &str = "ecb243a535ad4f76085e65e6a10ea6922e20d986a0ce7c03940e247adebd1408";
+    let pins = include_str!("kat/horn_linear_cycle.pins");
+    assert!(pins.starts_with(PIN));
     LinearCircuit::load(
         include_bytes!("kat/horn_linear_cycle.dsig.cbor"),
         include_str!("kat/horn_linear_cycle.lprog"),
-        include_str!("kat/horn_linear_cycle.pins"),
+        pins,
     )
     .unwrap()
 }
 
+const WEAK_PIN: &str = "f8babc4923e47febba1df1152593d9667afd0444750c80527293d6aa900055d8";
 const WEAK_CBOR: &[u8] = include_bytes!("kat/horn_linear_cycle_without_births.dsig.cbor");
 const WEAK_PINS: &str = include_str!("kat/horn_linear_cycle_without_births.pins");
 
@@ -197,12 +201,20 @@ const WEAK_PINS: &str = include_str!("kat/horn_linear_cycle_without_births.pins"
 /// are the real one's.
 #[test]
 fn rust_recompilation_matches_lean_and_refuses_the_weakened_descriptor() {
-    for (cbor, manifest) in [
-        (&include_bytes!("kat/horn_linear_heap.dsig.cbor")[..], include_str!("kat/horn_linear_heap.lprog")),
-        (&include_bytes!("kat/horn_linear_cycle.dsig.cbor")[..], include_str!("kat/horn_linear_cycle.lprog")),
+    assert!(WEAK_PINS.starts_with(WEAK_PIN));
+    const HEAP_PIN: &str = "30a47ebd015cdbcaba51d0d26b77df361312661d6584bbcc9dd2c9240237861c";
+    let heap_cbor: &[u8] = include_bytes!("kat/horn_linear_heap.dsig.cbor");
+    const CYCLE_PIN: &str = "ecb243a535ad4f76085e65e6a10ea6922e20d986a0ce7c03940e247adebd1408";
+    let cycle_cbor: &[u8] = include_bytes!("kat/horn_linear_cycle.dsig.cbor");
+    for (cbor, manifest, pin_hex) in [
+        (heap_cbor, include_str!("kat/horn_linear_heap.lprog"), HEAP_PIN),
+        (cycle_cbor, include_str!("kat/horn_linear_cycle.lprog"), CYCLE_PIN),
     ] {
         let p = LinearProgram::from_manifest(manifest).unwrap();
-        assert_eq!(compile_descriptor(&p).unwrap().0, cbor, "Rust and Lean compile the same bytes");
+        let (bytes, pin) = compile_descriptor(&p).unwrap();
+        assert_eq!(bytes, cbor, "Rust and Lean compile the same bytes");
+        let got_hex: String = pin.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(got_hex, pin_hex);
     }
     let e = LinearCircuit::load(WEAK_CBOR, include_str!("kat/horn_linear_cycle_without_births.lprog"), WEAK_PINS)
         .err()

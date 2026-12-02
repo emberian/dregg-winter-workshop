@@ -217,13 +217,12 @@ fn ntt_dif_slice(values: &mut [Fp]) {
     }
 }
 
-/// CPU reference of WHIR `into_fibers(encode(coeffs, log_domain), fold_k)` + 32-byte `SaltedMerkleTree`.
+/// CPU reference of WHIR `into_fibers(encode(coeffs, log_domain), fold_k)` + 50-byte (`400`-bit) `MerkleTree`.
 pub fn whir_lde_commit_words(
     coeffs: &[u64],
     log_domain: usize,
     fold_k: usize,
-    tree_salt: Digest32,
-) -> Result<(Vec<u64>, SaltedMerkleTree), Error> {
+) -> Result<(Vec<u64>, MerkleTree), Error> {
     let (n_domain, log_block) = crate::whir::check_whir_lde_shape(coeffs.len(), log_domain, fold_k)?;
     validate_canonical(coeffs)?;
     let s = log_domain - log_block;
@@ -253,8 +252,8 @@ pub fn whir_lde_commit_words(
             *o = code_br[blk | bit_reverse(st, fold_k)].value();
         }
     });
-    let tree = SaltedMerkleTree::from_leaves(tree_salt, leaves, |j| {
-        salted_leaf_digest(&tree_salt, j as u64, &fibers[j * width..(j + 1) * width])
+    let tree = MerkleTree::from_leaves(leaves, |j| {
+        leaf_digest(&fibers[j * width..(j + 1) * width])
     });
     Ok((fibers, tree))
 }
@@ -405,7 +404,7 @@ mod tests {
         let mut rng = SplitMix64::new(77);
         let coeffs_fp: Vec<Fp> = (0..64).map(|_| rng.fp()).collect();
         let coeffs_w: Vec<u64> = coeffs_fp.iter().map(|f| f.value()).collect();
-        let (fibers, _tree) = whir_lde_commit_words(&coeffs_w, 8, 3, [0x5Au8; 32]).unwrap();
+        let (fibers, _tree) = whir_lde_commit_words(&coeffs_w, 8, 3).unwrap();
         let w = Fp::two_adic_generator(8);
         let zeta = Fp::two_adic_generator(3);
         let coeffs_ext: Vec<Ext5> = coeffs_fp.iter().map(|&c| Ext5::from_base(c)).collect();

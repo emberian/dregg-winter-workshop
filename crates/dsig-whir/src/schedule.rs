@@ -51,8 +51,8 @@ use dsig_field::ext5::EXT_MILLIBITS;
 
 /// A lower bound on `log2 (|E| - 1)`.
 pub const FIELD_BITS: f64 = (EXT_MILLIBITS - 1) as f64 / 1000.0;
-/// Merkle digest length in bits (32-byte tree-salted, index-tweaked TurboSHAKE256).
-pub const DIGEST_BITS: f64 = 256.0;
+/// Merkle digest length in bits (`50`-byte `TurboSHAKE256` Merkle trees).
+pub const DIGEST_BITS: f64 = 400.0;
 /// `log2 320` rounded up.
 pub const QROM_RBR_CONST: f64 = 8.322;
 /// `log2 6380` rounded up.
@@ -75,8 +75,8 @@ pub const DEFAULT_FOLD: usize = 4;
 pub const DEFAULT_GRIND_BITS: usize = 16;
 /// Default security target: QROM bits at `2^64` queries.
 pub const DEFAULT_TARGET_BITS: f64 = 128.0;
-/// Bytes of a Merkle digest (32-byte salted + index-tweaked), salt, tree nonce and extension element on the wire.
-pub const DIGEST_BYTES: usize = 32;
+/// Bytes of a Merkle digest (`50`-byte `400`-bit `TurboSHAKE256`), salt, tree nonce and extension element on the wire.
+pub const DIGEST_BYTES: usize = 50;
 pub const SALT_BYTES: usize = 32;
 pub const EXT_BYTES: usize = 40;
 
@@ -238,29 +238,29 @@ pub fn sum_bits(a: f64, b: f64) -> f64 {
     lo - (1.0 + (lo - hi).exp2()).log2()
 }
 
-/// QROM IOP round-by-round security in bits at `2^log_t` queries for an RBR error of `2^-rbr` over
-/// `k` challenge rounds (`[CDHZ25]` Thms 6.10, 8.3): `2^0.023 * 320 * (t + k + 1)(t + k) * eps_RBR`.
+/// QROM soundness in bits at `2^log_t` queries for an RBR error of `2^-rbr` over `k` challenge
+/// rounds and 400-bit (`50 B`) `TurboSHAKE256` Merkle trees (`[CDHZ25]` Thms 6.10, 8.3, 11.3):
+/// `2^0.023 * (320 * (t + k + 1)(t + k) * eps_RBR + 6380 * t^3 / 2^400)`.
 ///
-/// Merkle commitments use 32-byte (`256`-bit) tree-salted, index-tweaked `TurboSHAKE256`
-/// (`TurboSHAKE256(tree_salt || node_idx || L || R)`), whose QROM multi-target second-preimage
-/// bound is [`qrom_merkle_preimage_bits`] (`256 - 2 log_t = 128.0` bits at `t = 2^64`; classical
-/// ROM collision bound `~126` bits at `t = 2^64`). Unbounded-qRAM BHT collision search on `256`-bit
-/// digests (`t^3 / 2^256`) is reported separately by [`qipm_sponge_collision_bits`].
+/// Includes the full quantum BHT Merkle collision term (`6380 * t^3 / 2^400 <= 2^-195.36` at
+/// `t = 2^64`) directly inside the envelope.
 pub fn qrom_bits(rbr: f64, k: usize, log_t: f64) -> f64 {
     // log2((t + k + 1)(t + k)) <= 2 log_t + (2k + 1) / (t ln 2), the excess far below f64 ulp;
     // it is added anyway as an explicit upper bound.
     let pair = 2.0 * log_t + (2.0 * k as f64 + 1.0) * (-log_t).exp2() * std::f64::consts::LOG2_E;
-    rbr - QROM_RBR_CONST - pair - QROM_ROUND_SLACK
+    let rbr_term = rbr - QROM_RBR_CONST - pair;
+    let merkle_term = DIGEST_BITS - QROM_MERKLE_CONST - 3.0 * log_t;
+    sum_bits(rbr_term, merkle_term) - QROM_ROUND_SLACK
 }
 
-/// Multi-target QROM second-preimage security in bits of 256-bit tree-salted + index-tweaked
-/// Merkle digests at `2^log_t` queries: `t^2 / 2^256` -> `128.0` bits at `t = 2^64`.
+/// Multi-target QROM second-preimage security in bits of 400-bit Merkle digests at `2^log_t`
+/// queries: `t^2 / 2^400` -> `272.0` bits at `t = 2^64`.
 pub fn qrom_merkle_preimage_bits(log_t: f64) -> f64 {
     DIGEST_BITS - 2.0 * log_t
 }
 
 /// Two-way Quantum Invertible Permutation Model (`QIPM`) sponge collision bound in bits (`-log2 p_col`)
-/// for `TurboSHAKE256` with `DIGEST_BITS`-bit output (`d = 256`, `c = 512`, `b = 1600`), from
+/// for `TurboSHAKE256` with `DIGEST_BITS`-bit output (`d = 400`, `c = 512`, `b = 1600`), from
 /// Carolan & Majenz (*Compressed Permutation Oracles Revisited*, `arXiv:2609.28469` /
 /// `ePrint 2026/2135`, Theorem 5.5, Eq. 94, valid for `T <= 2^798`):
 ///
@@ -274,7 +274,7 @@ pub fn qipm_sponge_collision_bits(log_q: f64, verifier_blocks: usize) -> f64 {
     sum_bits(term_digest, sum_bits(term_cap, term_perm))
 }
 
-/// Two-way QIPM sponge preimage bound in bits (`-log2 p_pre`) for `TurboSHAKE256` (`d = 256, c = 512, b = 1600`),
+/// Two-way QIPM sponge preimage bound in bits (`-log2 p_pre`) for `TurboSHAKE256` (`d = 400, c = 512, b = 1600`),
 /// Carolan & Majenz `arXiv:2609.28469` Theorem 5.5, Eq. 95:
 /// `p_pre <= 64 * T^2 / 2^d + 128 * T^3 / 2^512 + 32768 * T^2 / 2^1600` with `T = 2*q + 2*L`.
 pub fn qipm_sponge_preimage_bits(log_q: f64, verifier_blocks: usize) -> f64 {
@@ -285,16 +285,16 @@ pub fn qipm_sponge_preimage_bits(log_q: f64, verifier_blocks: usize) -> f64 {
     sum_bits(term_digest, sum_bits(term_cap, term_perm))
 }
 
-/// Combined QROM RBR + Carolan–Majenz QIPM sponge preimage bound in bits over two-way
-/// `Keccak-p[1600, 12]` queries (`T = 2*q + 2*L`) for tree-salted + index-tweaked digests.
+/// Combined QROM RBR + Carolan–Majenz QIPM sponge collision bound in bits over two-way
+/// `Keccak-p[1600, 12]` queries (`T = 2*q + 2*L`) for 400-bit (`50 B`) digests.
 pub fn qrom_cpo_bits(rbr: f64, k: usize, log_q: f64, verifier_blocks: usize) -> f64 {
     sum_bits(
         qrom_bits(rbr, k, log_q),
-        qipm_sponge_preimage_bits(log_q, verifier_blocks) - QROM_ROUND_SLACK,
+        qipm_sponge_collision_bits(log_q, verifier_blocks) - QROM_ROUND_SLACK,
     )
 }
 
-/// Classical (ROM) bits at `2^log_t` queries: `t eps_RBR + 4 t^2 / 2^256`.
+/// Classical (ROM) bits at `2^log_t` queries: `t eps_RBR + 4 t^2 / 2^400`.
 pub fn classical_bits(rbr: f64, log_t: f64) -> f64 {
     sum_bits(rbr - log_t, DIGEST_BITS - 2.0 - 2.0 * log_t)
 }
@@ -1744,12 +1744,13 @@ mod tests {
     fn envelope_matches_hand_values() {
         assert!(close(sum_bits(10.0, 10.0), 9.0, 1e-12));
         assert_eq!(sum_bits(7.0, f64::INFINITY), 7.0);
-        // 128 + 2*64 + log2(320) + 0.023 = 264.345 bits of RBR security for 128-bit QROM IOP soundness.
+        // 128 + 2*64 + log2(320) + 0.023 = 264.345 bits of RBR security for 128-bit QROM soundness
+        // (with 400-bit Merkle BHT term 6380 * t^3 / 2^400 ~ 2^-195.36 included inside qrom_bits).
         let need = required_rbr_bits(128.0, 60, 64.0);
         assert!(close(need, 264.345, 1e-9), "{need}");
         assert!(close(qrom_bits(264.345, 60, 64.0), 128.0, 1e-9));
-        assert!(close(qrom_merkle_preimage_bits(64.0), 128.0, 1e-9));
-        assert!(close(classical_bits(264.345, 64.0), 126.0, 1e-9));
+        assert!(close(qrom_merkle_preimage_bits(64.0), 272.0, 1e-9));
+        assert!(close(classical_bits(264.345, 64.0), 200.345, 1e-9));
     }
 
     #[test]
@@ -1864,29 +1865,29 @@ mod tests {
         let bb_indiff_bits_at_2_15 = 512.0 / 4.0 - 9.0 * 15.0;
         assert!(bb_indiff_bits_at_2_15 < 0.0);
 
-        // Carolan & Majenz (`arXiv:2609.28469` Theorem 5.5) direct CPO sponge bounds for d = 256 at `q = 2^64`:
-        // `T = 2*(2^64 + 2^15) ~ 2^65`: preimage `64 * T^2 / 2^256 = 2^(6 + 130 - 256) = 2^-120.0`,
-        // collision `32 * T^3 / 2^256 = 2^(5 + 195 - 256) = 2^-56.0`.
+        // Carolan & Majenz (`arXiv:2609.28469` Theorem 5.5) direct CPO sponge bounds for d = 400 at `q = 2^64`:
+        // `T = 2*(2^64 + 2^15) ~ 2^65`: preimage `64 * T^2 / 2^400 = 2^(6 + 130 - 400) = 2^-264.0`,
+        // collision `32 * T^3 / 2^400 = 2^(5 + 195 - 400) = 2^-200.0`.
         let col = qipm_sponge_collision_bits(64.0, 1 << 15);
         let pre = qipm_sponge_preimage_bits(64.0, 1 << 15);
-        assert!(close(col, 56.0, 1e-6), "col={col}");
-        assert!(close(pre, 120.0, 1e-6), "pre={pre}");
+        assert!(close(col, 200.0, 1e-6), "col={col}");
+        assert!(close(pre, 264.0, 1e-6), "pre={pre}");
         let cpo = qrom_cpo_bits(264.345, 60, 64.0, 1 << 15);
-        assert!(cpo > 119.9 && cpo < 120.0, "cpo={cpo}");
+        assert!(close(cpo, 128.0, 1e-6), "cpo={cpo}");
     }
 
     #[test]
     fn optimized_schedules_cut_proof_bytes_at_n20_and_n24() {
         let s20_ud = Schedule::optimized(20, Regime::UniqueDecoding, 128.0, false).unwrap();
-        assert!(s20_ud.proof_bytes_max <= 600 * 1024, "n=20 UD opt={}", s20_ud.proof_bytes_max);
+        assert!(s20_ud.proof_bytes_max <= 700 * 1024, "n=20 UD opt={}", s20_ud.proof_bytes_max);
         assert!(s20_ud.qrom_bits >= 128.0);
 
         let s20_jl = Schedule::optimized(20, Regime::JohnsonLinear, 128.0, false).unwrap();
-        assert!(s20_jl.proof_bytes_max <= 220 * 1024, "n=20 JL opt={}", s20_jl.proof_bytes_max);
+        assert!(s20_jl.proof_bytes_max <= 280 * 1024, "n=20 JL opt={}", s20_jl.proof_bytes_max);
         assert!(s20_jl.qrom_bits >= 128.0);
 
         let s24_jl = Schedule::optimized(24, Regime::JohnsonLinear, 128.0, false).unwrap();
-        assert!(s24_jl.proof_bytes_max <= 380 * 1024, "n=24 JL opt={}", s24_jl.proof_bytes_max);
+        assert!(s24_jl.proof_bytes_max <= 460 * 1024, "n=24 JL opt={}", s24_jl.proof_bytes_max);
         assert!(s24_jl.qrom_bits >= 128.0);
     }
 
