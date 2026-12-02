@@ -631,47 +631,93 @@ pub const FP5_ONE: [u64; 5] = [1, 0, 0, 0, 0];
 pub const FP5_ZERO: [u64; 5] = [0, 0, 0, 0, 0];
 
 #[inline]
-fn verified_fp5([c0, c1, c2, c3, c4]: [u64; 5]) -> qsag_whir_verified::Fp5 {
-    qsag_whir_verified::Fp5 { c0, c1, c2, c3, c4 }
+pub const fn fp5_add(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+    [
+        gl_add(a[0], b[0]),
+        gl_add(a[1], b[1]),
+        gl_add(a[2], b[2]),
+        gl_add(a[3], b[3]),
+        gl_add(a[4], b[4]),
+    ]
 }
 
 #[inline]
-fn fp5_words(x: qsag_whir_verified::Fp5) -> [u64; 5] {
-    [x.c0, x.c1, x.c2, x.c3, x.c4]
+pub const fn fp5_sub(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+    [
+        gl_sub(a[0], b[0]),
+        gl_sub(a[1], b[1]),
+        gl_sub(a[2], b[2]),
+        gl_sub(a[3], b[3]),
+        gl_sub(a[4], b[4]),
+    ]
 }
 
 #[inline]
-pub fn fp5_add(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
-    fp5_words(qsag_whir_verified::fp5_add(
-        verified_fp5(a),
-        verified_fp5(b),
-    ))
+pub const fn fp5_neg(a: [u64; 5]) -> [u64; 5] {
+    [
+        gl_neg(a[0]),
+        gl_neg(a[1]),
+        gl_neg(a[2]),
+        gl_neg(a[3]),
+        gl_neg(a[4]),
+    ]
 }
 
 #[inline]
-pub fn fp5_sub(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
-    fp5_words(qsag_whir_verified::fp5_sub(
-        verified_fp5(a),
-        verified_fp5(b),
-    ))
+pub const fn fp5_scale_base(a: [u64; 5], s: u64) -> [u64; 5] {
+    [
+        gl_mul(a[0], s),
+        gl_mul(a[1], s),
+        gl_mul(a[2], s),
+        gl_mul(a[3], s),
+        gl_mul(a[4], s),
+    ]
 }
 
 #[inline]
-pub fn fp5_neg(a: [u64; 5]) -> [u64; 5] {
-    fp5_words(qsag_whir_verified::fp5_neg(verified_fp5(a)))
+const fn reduce_wide_lo_hi(lo: u128, hi: u128) -> u64 {
+    let x = lo + hi * (GOLDILOCKS_EPSILON as u128);
+    let y = (x as u64) as u128 + (x >> 64) * (GOLDILOCKS_EPSILON as u128);
+    gl_reduce128(y)
 }
 
 #[inline]
-pub fn fp5_scale_base(a: [u64; 5], s: u64) -> [u64; 5] {
-    fp5_words(qsag_whir_verified::fp5_scale(verified_fp5(a), s))
-}
-
-#[inline]
-pub fn fp5_mul(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
-    fp5_words(qsag_whir_verified::fp5_mul(
-        verified_fp5(a),
-        verified_fp5(b),
-    ))
+pub const fn fp5_mul(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+    let a = [
+        gl_reduce_u64(a[0]),
+        gl_reduce_u64(a[1]),
+        gl_reduce_u64(a[2]),
+        gl_reduce_u64(a[3]),
+        gl_reduce_u64(a[4]),
+    ];
+    let b = [
+        gl_reduce_u64(b[0]),
+        gl_reduce_u64(b[1]),
+        gl_reduce_u64(b[2]),
+        gl_reduce_u64(b[3]),
+        gl_reduce_u64(b[4]),
+    ];
+    let mut out = [0u64; 5];
+    let mut k = 0;
+    while k < 5 {
+        let mut lo = 0u128;
+        let mut hi = 0u128;
+        let mut i = 0;
+        while i < 5 {
+            let (j, w) = if i <= k {
+                (k - i, 1u128)
+            } else {
+                (k + 5 - i, 3u128)
+            };
+            let prod = (a[i] as u128) * (b[j] as u128);
+            lo += w * ((prod as u64) as u128);
+            hi += w * (prod >> 64);
+            i += 1;
+        }
+        out[k] = reduce_wide_lo_hi(lo, hi);
+        k += 1;
+    }
+    out
 }
 
 #[inline]

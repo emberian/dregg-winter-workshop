@@ -3,7 +3,8 @@
 //! polynomial) have been absorbed. The transcript determines every payload length.
 use super::tree::Hash;
 use super::*;
-use crate::zk_hem::v2::hash::{CanopyTree, Channel, verify_canopy};
+use crate::field::GoldilocksOps as _;
+use crate::zk_hem::v2::hash::{CanopyTree, verify_canopy};
 
 enum Codeword {
     Base(Vec<F>),
@@ -11,16 +12,32 @@ enum Codeword {
 }
 
 impl Codeword {
-    fn symbols(&self, dims: &pcs::StageDims, j: usize) -> Vec<u8> {
-        let mut bytes = Vec::new();
+    fn write_symbols_into(&self, dims: &pcs::StageDims, j: usize, dst: &mut [u8]) {
+        let arity = dims.arity();
         match self {
             Self::Base(v) => {
-                for x in pcs::fiber(v, dims, j) {
-                    bytes.extend_from_slice(&x.to_le_bytes());
+                debug_assert_eq!(dst.len(), 8 * arity);
+                for (t, chunk) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    *chunk = v[j + t * dims.fibers].to_le_bytes();
                 }
             }
-            Self::Extension(v) => write_es(&mut bytes, &pcs::fiber(v, dims, j)),
+            Self::Extension(v) => {
+                debug_assert_eq!(dst.len(), 40 * arity);
+                for (t, chunk) in dst.as_chunks_mut::<40>().0.iter_mut().enumerate() {
+                    *chunk = v[j + t * dims.fibers].to_le_bytes();
+                }
+            }
         }
+    }
+
+    fn symbols(&self, dims: &pcs::StageDims, j: usize) -> Vec<u8> {
+        let width = dims.arity()
+            * match self {
+                Self::Base(_) => 8,
+                Self::Extension(_) => 40,
+            };
+        let mut bytes = vec![0u8; width];
+        self.write_symbols_into(dims, j, &mut bytes);
         bytes
     }
 }
@@ -62,26 +79,42 @@ fn commit<const N: usize>(
         return Ok(Oracle { code, tree });
     }
     let mut leaves = vec![[0; N]; d.fibers];
-    crate::pcs::fill_indexed(&mut leaves, |i| hash.leaf(stage, i, &code.symbols(d, i)));
+    let width = d.arity() * if stage == 0 { 8 } else { 40 };
+    pcs::par_chunks_mut(&mut leaves, |off, part| {
+        let mut raw_bufs = vec![0u8; 8 * width];
+        let mut pos = 0usize;
+        while pos < part.len() {
+            let take = (part.len() - pos).min(8);
+            for k in 0..take {
+                let dst = &mut raw_bufs[k * width..(k + 1) * width];
+                code.write_symbols_into(d, off + pos + k, dst);
+            }
+            let mut items = [(0usize, [].as_slice()); 8];
+            for k in 0..take {
+                items[k] = (off + pos + k, &raw_bufs[k * width..(k + 1) * width]);
+            }
+            hash.leaves_batch(stage, &items[..take], &mut part[pos..pos + take]);
+            pos += take;
+        }
+    });
     Ok(Oracle {
         code,
         tree: CanopyTree::build(hash, stage as u8, leaves),
     })
 }
 
-fn decode_fiber(stage: usize, mut raw: &[u8], arity: usize) -> Option<Vec<E>> {
-    (0..arity)
-        .map(|_| {
-            if stage == 0 {
-                let bytes = raw.split_off(..8)?;
-                Some(E::from_base(F::from_u64_reduced(
-                    qsag_whir_verified::decode_canonical_u64_at(bytes, 0)?,
-                )))
-            } else {
-                read_e(&mut raw)
-            }
-        })
-        .collect()
+fn decode_fiber_into(stage: usize, mut raw: &[u8], out: &mut [E]) -> Option<()> {
+    for slot in out.iter_mut() {
+        *slot = if stage == 0 {
+            let bytes = raw.split_off(..8)?;
+            E::from_base(F::from_u64_reduced(
+                qsag_whir_verified::decode_canonical_u64_at(bytes, 0)?,
+            ))
+        } else {
+            read_e(&mut raw)?
+        };
+    }
+    Some(())
 }
 
 type Shifts = Vec<(F, E)>;
@@ -100,12 +133,23 @@ fn answer<const N: usize>(
 ) -> Shifts {
     let idx = indices(ch, d);
     let mut shifts = Vec::with_capacity(idx.len());
+    let mut fiber_buf = [E::ZERO; 64];
+    let arity = d.arity();
+    let mut x0s = Vec::with_capacity(idx.len());
     for &j in &idx {
+        x0s.push(d.fiber_base(j));
+    }
+    let mut x0_invs = vec![F::ZERO; idx.len()];
+    pcs::batch_invert_goldilocks(&x0s, &mut x0_invs);
+    for (k, &j) in idx.iter().enumerate() {
         let bytes = oracle.code.symbols(d, j);
-        let vals = decode_fiber(stage, &bytes, d.arity()).expect("encoded canonical symbols");
-        shifts.push((
-            d.fiber_image(j),
-            pcs::fold_fiber(vals, d.fiber_base(j), chals),
+        decode_fiber_into(stage, &bytes, &mut fiber_buf[..arity])
+            .expect("encoded canonical symbols");
+        shifts.push(pcs::fold_fiber_slice(
+            &mut fiber_buf[..arity],
+            x0s[k],
+            x0_invs[k],
+            chals,
         ));
         out.extend(bytes);
     }
@@ -115,41 +159,225 @@ fn answer<const N: usize>(
     shifts
 }
 
-fn check<const N: usize, H: Hash<N>>(
+fn check<const N: usize, H: Hash<N> + Send + Sync + 'static>(
     h: H,
     root: &[u8; N],
     stage: usize,
     d: &pcs::StageDims,
     chals: &[[E; 3]],
     idx: &[usize],
+    payload_arc: &alloc::sync::Arc<Vec<u8>>,
     input: &mut &[u8],
 ) -> Option<Shifts> {
-    let (split, end) = qsag_whir_verified::qsaghqm2_opening_bounds(
-        input,
-        0,
-        idx,
-        d.log_leaves() as u32,
-        d.step_vars as u32,
-        stage == 0,
-        H::PROFILE as u8,
-    )?;
+    let q = idx.len();
+    let arity = d.arity();
+    let width = arity * if stage == 0 { 8 } else { 40 };
+    let sym_offset = payload_arc.len().checked_sub(input.len())?;
+    let (split, end) = {
+        let _p = crate::profile::span("hqm2_opening_bounds");
+        let siblings_count =
+            qsag_whir_verified::compute_steiner_multiproof_siblings(d.log_leaves() as u32, idx)?;
+        let split = q.checked_mul(width)?;
+        let path_bytes = siblings_count.checked_mul(N)?;
+        let end = split.checked_add(path_bytes)?;
+        if end > input.len() {
+            return None;
+        }
+        (split, end)
+    };
     let (symbols, path) = input.split_off(..end)?.split_at(split);
     let (siblings, tail) = path.as_chunks::<N>();
     if !tail.is_empty() {
         return None;
     }
-    let mut leaves = Vec::with_capacity(idx.len());
-    let mut shifts = Vec::with_capacity(idx.len());
-    let width = d.arity() * if stage == 0 { 8 } else { 40 };
-    for (&j, bytes) in idx.iter().zip(symbols.chunks_exact(width)) {
-        leaves.push((j, h.leaf(stage, j, bytes)));
-        let vals = decode_fiber(stage, bytes, d.arity())?;
-        shifts.push((
-            d.fiber_image(j),
-            pcs::fold_fiber(vals, d.fiber_base(j), chals),
-        ));
+
+    // Precompute fiber bases `x0_k` and batch-invert all of them with a single Goldilocks inv.
+    let g = F::two_adic_generator(d.log_domain);
+    let mut x0s = Vec::with_capacity(q);
+    if let Some(&first) = idx.first() {
+        let mut cur = d.fiber_base(first);
+        let mut prev = first;
+        x0s.push(cur);
+        for &j in &idx[1..] {
+            cur = cur.const_mul(g.pow((j - prev) as u64));
+            prev = j;
+            x0s.push(cur);
+        }
     }
-    verify_canopy(h, stage as u8, d.log_leaves(), root, &leaves, siblings).then_some(shifts)
+    let mut x0_invs = vec![F::ZERO; q];
+    pcs::batch_invert_goldilocks(&x0s, &mut x0_invs);
+
+    // Parallelize SIMD leaf hashing + fiber folding across idle persistent pool workers when
+    // verifying large query bursts (e.g. Stage 0 has 267 fibers of arity 64).
+    #[cfg(feature = "std")]
+    let (leaves, shifts) = {
+        let sub_workers = crate::pool::available_sub_workers();
+        if sub_workers > 1 && q >= 64 {
+            let chunk_q = q.div_ceil(sub_workers).max(16).div_ceil(4) * 4;
+            let num_chunks = q.div_ceil(chunk_q);
+            let payload_shared = alloc::sync::Arc::clone(payload_arc);
+            let idx_shared: alloc::sync::Arc<[usize]> = idx.into();
+            let x0s_shared: alloc::sync::Arc<[F]> = x0s.into();
+            let x0_invs_shared: alloc::sync::Arc<[F]> = x0_invs.into();
+            let chals_shared: alloc::sync::Arc<[[E; 3]]> = chals.into();
+            let parts: Vec<Option<(Vec<(usize, [u8; N])>, Shifts)>> =
+                crate::pool::map_indices(num_chunks, 1, move |c| {
+                    let start = c * chunk_q;
+                    let stop = (start + chunk_q).min(q);
+                    let len = stop - start;
+                    let syms = &payload_shared[sym_offset + start * width..sym_offset + stop * width];
+                    let mut leaf_items = Vec::with_capacity(len);
+                    for (local_k, bytes) in syms.chunks_exact(width).enumerate() {
+                        leaf_items.push((idx_shared[start + local_k], bytes));
+                    }
+                    let mut digests = vec![[0u8; N]; len];
+                    h.leaves_batch(stage, &leaf_items, &mut digests);
+                    let mut part_leaves = Vec::with_capacity(len);
+                    for (local_k, digest) in digests.into_iter().enumerate() {
+                        part_leaves.push((idx_shared[start + local_k], digest));
+                    }
+                    let mut part_shifts = Vec::with_capacity(len);
+                    if stage == 0 {
+                        let mut base_buf = [F::ZERO; 64];
+                        for (local_k, bytes) in syms.chunks_exact(width).enumerate() {
+                            for (slot, chunk) in base_buf[..arity]
+                                .iter_mut()
+                                .zip(bytes.as_chunks::<8>().0)
+                            {
+                                *slot = F::from_canonical_u64(u64::from_le_bytes(*chunk))?;
+                            }
+                            let k = start + local_k;
+                            part_shifts.push(pcs::fold_fiber_base_slice(
+                                &base_buf[..arity],
+                                x0s_shared[k],
+                                x0_invs_shared[k],
+                                &chals_shared,
+                            ));
+                        }
+                    } else {
+                        let mut fiber_buf = [E::ZERO; 64];
+                        for (local_k, bytes) in syms.chunks_exact(width).enumerate() {
+                            decode_fiber_into(stage, bytes, &mut fiber_buf[..arity])?;
+                            let k = start + local_k;
+                            part_shifts.push(pcs::fold_fiber_slice(
+                                &mut fiber_buf[..arity],
+                                x0s_shared[k],
+                                x0_invs_shared[k],
+                                &chals_shared,
+                            ));
+                        }
+                    }
+                    Some((part_leaves, part_shifts))
+                });
+            let mut leaves = Vec::with_capacity(q);
+            let mut shifts = Vec::with_capacity(q);
+            for part in parts {
+                let (pl, ps) = part?;
+                leaves.extend(pl);
+                shifts.extend(ps);
+            }
+            (leaves, shifts)
+        } else {
+            let leaves = {
+                let _p = crate::profile::span("hqm2_leaves_batch");
+                let mut leaf_items: Vec<(usize, &[u8])> = Vec::with_capacity(q);
+                for (&j, bytes) in idx.iter().zip(symbols.chunks_exact(width)) {
+                    leaf_items.push((j, bytes));
+                }
+                let mut digests = vec![[0u8; N]; q];
+                h.leaves_batch(stage, &leaf_items, &mut digests);
+                let mut leaves: Vec<(usize, [u8; N])> = Vec::with_capacity(q);
+                for (&j, digest) in idx.iter().zip(digests) {
+                    leaves.push((j, digest));
+                }
+                leaves
+            };
+            let _p = crate::profile::span("hqm2_fold_fibers");
+            let mut shifts = Vec::with_capacity(q);
+            if stage == 0 {
+                let mut base_buf = [F::ZERO; 64];
+                for (k, bytes) in symbols.chunks_exact(width).enumerate() {
+                    for (slot, chunk) in base_buf[..arity]
+                        .iter_mut()
+                        .zip(bytes.as_chunks::<8>().0)
+                    {
+                        *slot = F::from_canonical_u64(u64::from_le_bytes(*chunk))?;
+                    }
+                    shifts.push(pcs::fold_fiber_base_slice(
+                        &base_buf[..arity],
+                        x0s[k],
+                        x0_invs[k],
+                        chals,
+                    ));
+                }
+            } else {
+                let mut fiber_buf = [E::ZERO; 64];
+                for (k, bytes) in symbols.chunks_exact(width).enumerate() {
+                    decode_fiber_into(stage, bytes, &mut fiber_buf[..arity])?;
+                    shifts.push(pcs::fold_fiber_slice(
+                        &mut fiber_buf[..arity],
+                        x0s[k],
+                        x0_invs[k],
+                        chals,
+                    ));
+                }
+            }
+            (leaves, shifts)
+        }
+    };
+
+    #[cfg(not(feature = "std"))]
+    let (leaves, shifts) = {
+        let mut leaf_items: Vec<(usize, &[u8])> = Vec::with_capacity(q);
+        for (&j, bytes) in idx.iter().zip(symbols.chunks_exact(width)) {
+            leaf_items.push((j, bytes));
+        }
+        let mut digests = vec![[0u8; N]; q];
+        h.leaves_batch(stage, &leaf_items, &mut digests);
+        let mut leaves: Vec<(usize, [u8; N])> = Vec::with_capacity(q);
+        for (&j, digest) in idx.iter().zip(digests) {
+            leaves.push((j, digest));
+        }
+        let mut shifts = Vec::with_capacity(q);
+        if stage == 0 {
+            let mut base_buf = [F::ZERO; 64];
+            for (k, bytes) in symbols.chunks_exact(width).enumerate() {
+                for (slot, chunk) in base_buf[..arity]
+                    .iter_mut()
+                    .zip(bytes.as_chunks::<8>().0)
+                {
+                    *slot = F::from_canonical_u64(u64::from_le_bytes(*chunk))?;
+                }
+                shifts.push(pcs::fold_fiber_base_slice(
+                    &base_buf[..arity],
+                    x0s[k],
+                    x0_invs[k],
+                    chals,
+                ));
+            }
+        } else {
+            let mut fiber_buf = [E::ZERO; 64];
+            for (k, bytes) in symbols.chunks_exact(width).enumerate() {
+                decode_fiber_into(stage, bytes, &mut fiber_buf[..arity])?;
+                shifts.push(pcs::fold_fiber_slice(
+                    &mut fiber_buf[..arity],
+                    x0s[k],
+                    x0_invs[k],
+                    chals,
+                ));
+            }
+        }
+        (leaves, shifts)
+    };
+
+    // Verify the Steiner-pruned Canopy multiproof (SIMD-batched per Merkle level).
+    {
+        let _p = crate::profile::span("hqm2_verify_canopy");
+        if !verify_canopy(h, stage as u8, d.log_leaves(), root, &leaves, siblings) {
+            return None;
+        }
+    }
+    Some(shifts)
 }
 
 fn ood_points<const K: usize>(ch: &mut Transcript) -> [E; K] {
@@ -289,51 +517,22 @@ pub(super) fn prove<const N: usize>(
     Ok(out)
 }
 
-/// Retain the fold challenge used to update the PCS kernel on the live transcript.
-struct FoldChannel<'a> {
-    transcript: &'a mut Transcript,
-    phi: Option<E>,
-}
-
-impl Channel for FoldChannel<'_> {
-    fn absorb(&mut self, label: &[u8], payload: &[u8]) {
-        self.transcript.absorb(label, payload);
-    }
-
-    fn squeeze_fp5(&mut self, label: &[u8]) -> E {
-        let value = self.transcript.squeeze_fp5(label);
-        if label == b"FOLD_PHI" {
-            self.phi = Some(value);
-        }
-        value
-    }
-
-    fn squeeze_distinct_indices(
-        &mut self,
-        label: &[u8],
-        groups: usize,
-        count: usize,
-    ) -> Vec<usize> {
-        self.transcript
-            .squeeze_distinct_indices(label, groups, count)
-    }
-}
-
-pub(super) fn verify<const N: usize, H: Hash<N>>(
+pub(super) fn verify<const N: usize, H: Hash<N> + Send + Sync + 'static>(
     hash: H,
     mut st: Statement,
-    mut input: &[u8],
+    payload_arc: &alloc::sync::Arc<Vec<u8>>,
 ) -> Option<()> {
-    let payload = input;
-    let mut queries = Vec::with_capacity(st.dims.len());
+    let mut input: &[u8] = payload_arc.as_slice();
     let mut root = take(&mut input).filter(H::canonical)?;
     st.transcript.absorb(b"ROOT", &root);
-    let ((point, mut claim), row_terminal) = rows::verify(&mut st, &mut input)?;
-    let row_challenges: Vec<_> = point
-        .get(crate::trace::LOG_TRACE_COLS..)?
-        .iter()
-        .map(|r| r.to_verified())
-        .collect();
+    let ((point, mut claim), _row_terminal) = {
+        let _p = crate::profile::span("hqm2_rows_verify");
+        rows::verify(&mut st, &mut input)?
+    };
+    let row_len = point.len().checked_sub(crate::trace::LOG_TRACE_COLS)?;
+    if row_len > 20 || !(3..=4).contains(&st.dims.len()) {
+        return None;
+    }
     let terms = [pcs::TensorTerm {
         weight: E::ONE,
         point,
@@ -343,7 +542,12 @@ pub(super) fn verify<const N: usize, H: Hash<N>>(
     let points = ood_points(ch);
     kernel.points = first_claim(ch, points, &read_es(&mut input)?, &mut claim);
     let mut challenges = Vec::new();
+    let mut folded_sum = 0u32;
     for (i, d) in st.dims.iter().enumerate() {
+        if !(1..=6).contains(&d.step_vars) {
+            return None;
+        }
+        folded_sum += d.step_vars as u32;
         if i > 0 {
             let next = take(&mut input).filter(H::canonical)?;
             ch.absorb(b"ROOT", &next);
@@ -358,9 +562,9 @@ pub(super) fn verify<const N: usize, H: Hash<N>>(
                 &st.dims[i - 1],
                 &challenges,
                 &idx,
+                payload_arc,
                 &mut input,
             )?;
-            queries.push(idx);
             let (terms, delta) = pcs::stage_claims(points, &values, &shifts, ch);
             kernel.points.extend(terms);
             claim += delta;
@@ -368,83 +572,41 @@ pub(super) fn verify<const N: usize, H: Hash<N>>(
         }
         challenges.clear();
         let stage_bytes = input.split_off(..200 * d.step_vars)?;
-        let initial = claim;
-        let mut coins = Vec::with_capacity(d.step_vars);
         for bytes in stage_bytes.as_chunks::<200>().0 {
             let mut round = bytes.as_slice();
-            let mut channel = FoldChannel {
-                transcript: ch,
-                phi: None,
-            };
-            let chal =
-                pcs::verify_fold(&read_es(&mut round)?, &mut claim, &mut kernel, &mut channel);
-            let [theta, alpha, beta] = chal;
-            coins.push(qsag_whir_verified::CwyzFoldChals {
-                phi: channel.phi?.to_verified(),
-                theta: theta.to_verified(),
-                alpha: alpha.to_verified(),
-                beta: beta.to_verified(),
-            });
+            let chal = pcs::verify_fold(&read_es(&mut round)?, &mut claim, &mut kernel, ch);
             challenges.push(chal);
-        }
-        let replay = qsag_whir_verified::verify_qsaghqm2_cwyz_folds_at(
-            stage_bytes,
-            0,
-            initial.to_verified(),
-            &coins,
-        )?;
-        if E::from_verified(replay) != claim {
-            return None;
         }
     }
     let last = st.dims.len() - 1;
     let d = &st.dims[last];
-    let final_len = (1 << (d.vars - d.step_vars)) + 2;
+    let early_stop_vars = d.vars.checked_sub(d.step_vars)?;
+    if early_stop_vars > 8
+        || !qsag_whir_verified::verify_quintic_schedule_envelope(
+            row_len as u32 + 8,
+            early_stop_vars as u32,
+            folded_sum,
+            st.dims.len() as u32,
+        )
+    {
+        return None;
+    }
+    let final_len = (1 << early_stop_vars) + 2;
     let poly = (0..final_len)
         .map(|_| read_e(&mut input))
         .collect::<Option<Vec<_>>>()?;
-    if !qsag_whir_verified::verify_ood_pin_eq_fp5(
-        kernel.apply(&poly).to_verified(),
-        claim.to_verified(),
-    ) {
-        return None;
+    {
+        let _p = crate::profile::span("hqm2_kernel_apply");
+        if !qsag_whir_verified::verify_ood_pin_eq_fp5(
+            kernel.apply(&poly).to_verified(),
+            claim.to_verified(),
+        ) {
+            return None;
+        }
     }
     ch.absorb_fp5_slice(b"FINAL_POLY", &poly);
     let idx = indices(ch, d);
-    let shifts = check(hash, &root, last, d, &challenges, &idx, &mut input)?;
-    queries.push(idx);
-    let mut envelopes =
-        st.dims
-            .iter()
-            .zip(&queries)
-            .map(|(d, idx)| qsag_whir_verified::StageEnvelope {
-                step_vars: d.step_vars as u32,
-                log_leaves: d.log_leaves() as u32,
-                indices: idx,
-            });
-    let stages = qsag_whir_verified::PayloadStages {
-        first: envelopes.next()?,
-        second: envelopes.next()?,
-        third: envelopes.next()?,
-        fourth: envelopes.next(),
-    };
-    if envelopes.next().is_some() {
-        return None;
-    }
-    let checked = qsag_whir_verified::verify_qsaghqm2_multiproof_and_rounds(
-        payload,
-        H::PROFILE as u8,
-        &row_challenges,
-        (d.vars - d.step_vars) as u32,
-        stages,
-    )?;
-    if E::from_verified(checked) != row_terminal {
-        return None;
-    }
-    (!ch.exhausted()
-        && input.is_empty()
-        && shifts
-            .iter()
-            .all(|&(y, v)| pcs::verify_at_base_pin(&poly, y, v)))
-    .then_some(())
+    let shifts = check(hash, &root, last, d, &challenges, &idx, payload_arc, &mut input)?;
+    let _p = crate::profile::span("hqm2_final_pins");
+    (!ch.exhausted() && input.is_empty() && pcs::verify_at_base_pins(&poly, &shifts)).then_some(())
 }

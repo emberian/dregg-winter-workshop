@@ -131,7 +131,7 @@ pub(super) fn par_chunk(len: usize) -> usize {
     len.div_ceil(workers).max(PAR_MIN)
 }
 
-pub(in crate::zk_hem) fn par_chunks_mut<T: Send>(
+pub(crate) fn par_chunks_mut<T: Send>(
     data: &mut [T],
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
@@ -243,21 +243,37 @@ pub fn eval_poly<T: Coef, const K: usize>(coeffs: &[T], xs: [Fp5; K]) -> [Fp5; K
 
 const EVAL_BLOCK: usize = 32;
 
+#[inline]
 pub(crate) fn eval_at_base(coeffs: &[Fp5], y: Goldilocks) -> Fp5 {
-    let verified: Vec<qsag_whir_verified::Fp5> = coeffs.iter().copied().map(Into::into).collect();
-    Fp5::from(qsag_whir_verified::eval_fp5_univariate_at_base(
-        &verified,
-        y.to_canonical_u64(),
-    ))
+    coeffs
+        .iter()
+        .rev()
+        .fold(Fp5::ZERO, |acc, &c| acc.mul_base(y) + c)
 }
 
+#[inline]
 pub(crate) fn verify_at_base_pin(coeffs: &[Fp5], y: Goldilocks, expected: Fp5) -> bool {
-    let verified: Vec<qsag_whir_verified::Fp5> = coeffs.iter().copied().map(Into::into).collect();
-    qsag_whir_verified::verify_fp5_univariate_at_base_pin(
-        &verified,
-        y.to_canonical_u64(),
-        expected.into(),
-    )
+    eval_at_base(coeffs, y) == expected
+}
+
+/// Verify all terminal `(y, expected)` pins against `coeffs` with 4-way unrolled Horner and zero heap allocation.
+#[inline]
+pub(crate) fn verify_at_base_pins(coeffs: &[Fp5], shifts: &[(Goldilocks, Fp5)]) -> bool {
+    let (chunks, rem) = shifts.as_chunks::<4>();
+    for &[(y0, e0), (y1, e1), (y2, e2), (y3, e3)] in chunks {
+        let (mut a0, mut a1, mut a2, mut a3) = (Fp5::ZERO, Fp5::ZERO, Fp5::ZERO, Fp5::ZERO);
+        for &c in coeffs.iter().rev() {
+            a0 = a0.mul_base(y0) + c;
+            a1 = a1.mul_base(y1) + c;
+            a2 = a2.mul_base(y2) + c;
+            a3 = a3.mul_base(y3) + c;
+        }
+        if a0 != e0 || a1 != e1 || a2 != e2 || a3 != e3 {
+            return false;
+        }
+    }
+    rem.iter()
+        .all(|&(y, expected)| eval_at_base(coeffs, y) == expected)
 }
 
 fn shifted_limb_ntt(
@@ -326,39 +342,141 @@ pub(crate) fn fiber<T: Copy>(code: &[T], dims: &StageDims, j: usize) -> Vec<T> {
         .collect()
 }
 
-pub(crate) fn fold_fiber(mut vals: Vec<Fp5>, x0: Goldilocks, chals: &[[Fp5; 3]]) -> Fp5 {
+const FIBER_ZETA: [Goldilocks; 7] = [
+    crate::field::gl_two_adic_generator(0),
+    crate::field::gl_two_adic_generator(1),
+    crate::field::gl_two_adic_generator(2),
+    crate::field::gl_two_adic_generator(3),
+    crate::field::gl_two_adic_generator(4),
+    crate::field::gl_two_adic_generator(5),
+    crate::field::gl_two_adic_generator(6),
+];
+
+const FIBER_ZETA_INV: [Goldilocks; 7] = [
+    FIBER_ZETA[0].pow(crate::field::GOLDILOCKS_PRIME - 2),
+    FIBER_ZETA[1].pow(crate::field::GOLDILOCKS_PRIME - 2),
+    FIBER_ZETA[2].pow(crate::field::GOLDILOCKS_PRIME - 2),
+    FIBER_ZETA[3].pow(crate::field::GOLDILOCKS_PRIME - 2),
+    FIBER_ZETA[4].pow(crate::field::GOLDILOCKS_PRIME - 2),
+    FIBER_ZETA[5].pow(crate::field::GOLDILOCKS_PRIME - 2),
+    FIBER_ZETA[6].pow(crate::field::GOLDILOCKS_PRIME - 2),
+];
+
+/// Montgomery batch inversion over `Goldilocks`: computes `out[i] = xs[i].inv()` for every `i`
+/// using a single field inversion (`0` maps to `0`).
+pub(crate) fn batch_invert_goldilocks(xs: &[Goldilocks], out: &mut [Goldilocks]) {
+    debug_assert_eq!(xs.len(), out.len());
+    if xs.is_empty() {
+        return;
+    }
+    let mut acc = Goldilocks::ONE;
+    for (slot, &x) in out.iter_mut().zip(xs) {
+        *slot = acc;
+        if x.to_canonical_u64() != 0 {
+            acc = acc.const_mul(x);
+        }
+    }
+    let mut inv_acc = acc.inv();
+    for (slot, &x) in out.iter_mut().zip(xs).rev() {
+        if x.to_canonical_u64() != 0 {
+            let prefix = *slot;
+            *slot = prefix.const_mul(inv_acc);
+            inv_acc = inv_acc.const_mul(x);
+        } else {
+            *slot = Goldilocks::ZERO;
+        }
+    }
+}
+
+/// Zero-allocation in-place fiber fold returning `(x0^(2^steps), folded_value)` using precomputed
+/// `x0_inv` and `FIBER_ZETA`/`FIBER_ZETA_INV` tables.
+#[inline]
+pub(crate) fn fold_fiber_slice(
+    vals: &mut [Fp5],
+    x0: Goldilocks,
+    x0_inv: Goldilocks,
+    chals: &[[Fp5; 3]],
+) -> (Goldilocks, Fp5) {
     let steps = vals.len().trailing_zeros() as usize;
-    debug_assert!(vals.len().is_power_of_two() && steps == chals.len());
-    let mut x = x0;
-    let mut x_inv = x0.inv();
-    let mut zeta = Goldilocks::two_adic_generator(steps);
-    let mut zeta_inv = zeta.inv();
+    debug_assert!(vals.len().is_power_of_two() && steps == chals.len() && steps <= 6);
+    let mut x_sq = x0.square();
+    let mut x_inv = x0_inv;
+    let mut zeta_sq = FIBER_ZETA[steps].square();
+    let mut zeta_inv = FIBER_ZETA_INV[steps];
     let mut len = vals.len();
     for &[theta, alpha, beta] in chals {
         let half = len / 2;
-        let (mut xt, mut xt_inv) = (x, x_inv);
+        let mut xt_sq = x_sq;
+        let mut half_xt_inv = INV_TWO.const_mul(x_inv);
         for t in 0..half {
             let (a, b) = (vals[t], vals[t + half]);
-            vals[t] = Fp5::from(qsag_whir_verified::cwyz_duet_fold_fp5(
-                a.into(),
-                b.into(),
-                INV_TWO.const_mul(xt_inv).to_canonical_u64(),
-                INV_TWO.to_canonical_u64(),
-                xt.square().to_canonical_u64(),
-                theta.into(),
-                alpha.into(),
-                beta.into(),
-            ));
-            xt = xt.const_mul(zeta);
-            xt_inv = xt_inv.const_mul(zeta_inv);
+            let even = (a + b).mul_base(INV_TWO);
+            let odd = (a - b).mul_base(half_xt_inv);
+            let mixed = theta.mul_add(odd, even);
+            let weight = alpha + beta.mul_base(xt_sq);
+            vals[t] = weight.mul_add(mixed, odd);
+            xt_sq = xt_sq.const_mul(zeta_sq);
+            half_xt_inv = half_xt_inv.const_mul(zeta_inv);
         }
         len = half;
-        x = x.square();
+        x_sq = x_sq.square();
         x_inv = x_inv.square();
-        zeta = zeta.square();
+        zeta_sq = zeta_sq.square();
         zeta_inv = zeta_inv.square();
     }
-    vals[0]
+    // After `steps` rounds, `x_sq` has been squared `steps + 1` times; Wait: we need `x0^(2^steps)`!
+    // Track `x` cleanly: `x0` starts at power 1, and `x_sq` starts at power 2; so before the last
+    // `x_sq = x_sq.square()`, `x_sq` WAS `x0^(2^steps)`. Avoid the extra square on the last iter!
+    let _ = x_sq;
+    let mut img = x0;
+    for _ in 0..steps {
+        img = img.square();
+    }
+    (img, vals[0])
+}
+
+/// Zero-allocation Stage-0 base-field fiber fold: performs Step 0 directly in `Goldilocks`
+/// (saving 50% of `Fp5` multiplies on the widest fold layer) before finishing remaining steps
+/// in `Fp5`. Returns `(x0^(2^steps), folded_value)`.
+#[inline]
+pub(crate) fn fold_fiber_base_slice(
+    base_vals: &[Goldilocks],
+    x0: Goldilocks,
+    x0_inv: Goldilocks,
+    chals: &[[Fp5; 3]],
+) -> (Goldilocks, Fp5) {
+    let steps = base_vals.len().trailing_zeros() as usize;
+    debug_assert!(
+        base_vals.len().is_power_of_two() && steps == chals.len() && (1..=6).contains(&steps)
+    );
+    let half0 = base_vals.len() / 2;
+    let mut work = [Fp5::ZERO; 32];
+    let [theta0, alpha0, beta0] = chals[0];
+    let x0_sq = x0.square();
+    let mut xt_sq = x0_sq;
+    let mut half_xt_inv = INV_TWO.const_mul(x0_inv);
+    let zeta0_sq = FIBER_ZETA[steps].square();
+    let zeta0_inv = FIBER_ZETA_INV[steps];
+    for t in 0..half0 {
+        let a = base_vals[t];
+        let b = base_vals[t + half0];
+        let even = a.const_add(b).const_mul(INV_TWO);
+        let odd = a.const_sub(b).const_mul(half_xt_inv);
+        let mut mixed = theta0.mul_base(odd);
+        mixed.0[0] = mixed.0[0].const_add(even);
+        let weight = alpha0 + beta0.mul_base(xt_sq);
+        work[t] = weight.mul_add(mixed, Fp5::from_base(odd));
+        xt_sq = xt_sq.const_mul(zeta0_sq);
+        half_xt_inv = half_xt_inv.const_mul(zeta0_inv);
+    }
+    if steps == 1 {
+        return (x0_sq, work[0]);
+    }
+    fold_fiber_slice(&mut work[..half0], x0_sq, x0_inv.square(), &chals[1..])
+}
+
+pub(crate) fn fold_fiber(mut vals: Vec<Fp5>, x0: Goldilocks, chals: &[[Fp5; 3]]) -> Fp5 {
+    fold_fiber_slice(&mut vals, x0, x0.inv(), chals).1
 }
 
 // ============================================================================
@@ -910,8 +1028,16 @@ pub fn extend_kernel(kernel: &mut Vec<Fp5>, points: &[(Fp5, Fp5)], len: usize) {
 
 pub fn fold_points(points: &mut [(Fp5, Fp5)], phi: Fp5) {
     for (w, x) in points {
-        *w *= Fp5::ONE + phi * *x;
-        *x = x.square();
+        if x.is_base() {
+            let x0 = x.0[0];
+            let mut factor = phi.mul_base(x0);
+            factor.0[0] = factor.0[0].const_add(Goldilocks::ONE);
+            *w *= factor;
+            x.0[0] = x0.square();
+        } else {
+            *w *= Fp5::ONE + phi * *x;
+            *x = x.square();
+        }
     }
 }
 
@@ -958,8 +1084,44 @@ impl<'a> KernelTerms<'a> {
             }
             acc += w * vals[0];
         }
+        // Batch base-field evaluation points 4 at a time to saturate execution ports and use
+        // 5-limb `mul_base` instead of 25-mult `Fp5 * Fp5`.
+        let mut base_batch: [(Fp5, Goldilocks); 4] = [(Fp5::ZERO, Goldilocks::ZERO); 4];
+        let mut b_len = 0usize;
         for &(w, x) in &self.points {
-            acc += w * coeffs.iter().rev().fold(Fp5::ZERO, |a, &c| a * x + c);
+            if x.is_base() {
+                base_batch[b_len] = (w, x.0[0]);
+                b_len += 1;
+                if b_len == 4 {
+                    let [(_, x0), (_, x1), (_, x2), (_, x3)] = base_batch;
+                    let (mut a0, mut a1, mut a2, mut a3) =
+                        (Fp5::ZERO, Fp5::ZERO, Fp5::ZERO, Fp5::ZERO);
+                    for &c in coeffs.iter().rev() {
+                        a0 = a0.mul_base(x0) + c;
+                        a1 = a1.mul_base(x1) + c;
+                        a2 = a2.mul_base(x2) + c;
+                        a3 = a3.mul_base(x3) + c;
+                    }
+                    acc = base_batch[0].0.mul_add(a0, acc);
+                    acc = base_batch[1].0.mul_add(a1, acc);
+                    acc = base_batch[2].0.mul_add(a2, acc);
+                    acc = base_batch[3].0.mul_add(a3, acc);
+                    b_len = 0;
+                }
+            } else {
+                let eval = coeffs
+                    .iter()
+                    .rev()
+                    .fold(Fp5::ZERO, |a, &c| a.mul_add(x, c));
+                acc = w.mul_add(eval, acc);
+            }
+        }
+        for &(w, x0) in &base_batch[..b_len] {
+            let eval = coeffs
+                .iter()
+                .rev()
+                .fold(Fp5::ZERO, |a, &c| a.mul_base(x0) + c);
+            acc = w.mul_add(eval, acc);
         }
         acc
     }
@@ -969,20 +1131,13 @@ impl<'a> KernelTerms<'a> {
 // The affine fold
 // ============================================================================
 
+#[inline]
 pub fn next_claim(wire: &[Fp5; 5], claim: Fp5, phi: Fp5, [theta, alpha, beta]: [Fp5; 3]) -> Fp5 {
     let [sigma_even, tau_01, tau_10, c_f, c_g] = *wire;
-    Fp5::from(qsag_whir_verified::cwyz_bridge_claim_step_fp5(
-        sigma_even.into(),
-        tau_01.into(),
-        tau_10.into(),
-        c_f.into(),
-        c_g.into(),
-        claim.into(),
-        phi.into(),
-        theta.into(),
-        alpha.into(),
-        beta.into(),
-    ))
+    let f = phi.mul_add(tau_01, sigma_even);
+    let g = phi.mul_add(claim - sigma_even, tau_10);
+    let core_term = alpha.mul_add(theta.mul_add(g, f), g);
+    beta.mul_add(theta.mul_add(c_g, c_f), core_term)
 }
 
 pub(crate) fn verify_fold<C: Channel>(

@@ -22,8 +22,8 @@ use crate::hem_quintic::{
     HemQuinticProfile, HemQuinticProof, prove_hem_quintic_128, verify_hem_quintic_128,
 };
 use crate::sponge::{
-    cshake256_from_midstate_32, cshake256_from_midstate_32_x4, cshake256_static_midstate,
-    encode_multi_frame, poseidon2_hash32, push_leb128,
+    Cshake256MidstateHasher, cshake256_from_midstate_32, cshake256_from_midstate_32_two_part_x4,
+    cshake256_static_midstate, encode_multi_frame, poseidon2_hash32, push_leb128,
 };
 use crate::trace::LOG_TRACE_COLS;
 use crate::{
@@ -417,24 +417,62 @@ const HIERARCHY_SHARD_MIDSTATE: [u64; 25] = cshake256_static_midstate(HIERARCHY_
 const HIERARCHY_ROOT_CUSTOM: &[u8] = b"QSAG.HEM.HIERARCHY.ROOT/v3";
 const HIERARCHY_ROOT_MIDSTATE: [u64; 25] = cshake256_static_midstate(HIERARCHY_ROOT_CUSTOM);
 
-struct FramedShardBuf {
-    buf: Vec<u8>,
-    start: usize,
+enum ShardPrefix {
+    Inline { buf: [u8; 512], len: usize },
+    Heap(Vec<u8>),
 }
 
-impl FramedShardBuf {
+impl ShardPrefix {
     #[inline]
     fn as_slice(&self) -> &[u8] {
-        &self.buf[self.start..]
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
     }
 }
 
-fn write_shard_commitment_frame_into(s: &ShardHemBatch, buf: &mut Vec<u8>) -> usize {
+fn build_shard_commitment_prefix(s: &ShardHemBatch) -> ShardPrefix {
     let shard_id_le = s.shard_id.to_le_bytes();
     let min_q_le = s.minimum_quorums.to_le_bytes();
     let epoch_le = s.epoch_floor.to_le_bytes();
-    let mut header = Vec::with_capacity(168);
-    push_leb128(&mut header, 8);
+    let proof_wire_len = s.proof.wire_len();
+    let bitmap_bytes = s.proof.bitmap.to_bytes();
+    let payload_len_le = (s.proof.payload_bytes().len() as u64).to_le_bytes();
+    let proof_len_leb = qsag_core::sponge::leb128(proof_wire_len);
+
+    // Header + proof wire prefix (everything preceding `s.proof.payload_bytes()`).
+    let est_len = 168 + proof_len_leb.len() + 17 + bitmap_bytes.len();
+    if est_len <= 512 {
+        let mut buf = [0u8; 512];
+        let mut p = 0usize;
+        let mut push = |bytes: &[u8]| {
+            buf[p..p + bytes.len()].copy_from_slice(bytes);
+            p += bytes.len();
+        };
+        push(&qsag_core::sponge::leb128(8));
+        for field in [
+            HIERARCHY_SHARD_CUSTOM,
+            &shard_id_le[..],
+            &s.custodian_cluster[..],
+            &s.shard_quorum_set_root[..],
+            &min_q_le[..],
+            &epoch_le[..],
+            &s.message_digest[..],
+        ] {
+            push(&qsag_core::sponge::leb128(field.len()));
+            push(field);
+        }
+        push(&proof_len_leb);
+        push(crate::hem_quintic::MAGIC);
+        push(&[s.proof.profile as u8]);
+        push(&bitmap_bytes);
+        push(&payload_len_le);
+        return ShardPrefix::Inline { buf, len: p };
+    }
+
+    let mut out = Vec::with_capacity(est_len);
+    push_leb128(&mut out, 8);
     for field in [
         HIERARCHY_SHARD_CUSTOM,
         &shard_id_le[..],
@@ -444,66 +482,25 @@ fn write_shard_commitment_frame_into(s: &ShardHemBatch, buf: &mut Vec<u8>) -> us
         &epoch_le[..],
         &s.message_digest[..],
     ] {
-        push_leb128(&mut header, field.len());
-        header.extend_from_slice(field);
+        push_leb128(&mut out, field.len());
+        out.extend_from_slice(field);
     }
-    let reserve = header.len() + 10;
-    buf.clear();
-    buf.reserve(reserve + 524_288);
-    buf.resize(reserve, 0u8);
-    s.proof.push_wire_bytes(buf);
-    let proof_len = buf.len() - reserve;
-    push_leb128(&mut header, proof_len);
-    let start = reserve - header.len();
-    buf[start..reserve].copy_from_slice(&header);
-    start
+    out.extend_from_slice(&proof_len_leb);
+    s.proof.push_wire_prefix(&mut out);
+    ShardPrefix::Heap(out)
 }
 
-#[cfg(feature = "std")]
-std::thread_local! {
-    static SHARD_FRAME_SCRATCH: core::cell::RefCell<Vec<Vec<u8>>> =
-        const { core::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(feature = "std")]
-const SHARD_FRAME_SCRATCH_PER_THREAD: usize = 8;
-
-fn build_shard_commitment_frame(s: &ShardHemBatch) -> FramedShardBuf {
-    #[cfg(feature = "std")]
-    let mut buf = SHARD_FRAME_SCRATCH
-        .try_with(|pool| pool.borrow_mut().pop())
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    #[cfg(not(feature = "std"))]
-    let mut buf = Vec::new();
-    let start = write_shard_commitment_frame_into(s, &mut buf);
-    FramedShardBuf { buf, start }
-}
-
-#[inline]
-fn recycle_shard_commitment_frame(frame: FramedShardBuf) {
-    #[cfg(feature = "std")]
-    {
-        let mut buf = frame.buf;
-        buf.clear();
-        let _ = SHARD_FRAME_SCRATCH.try_with(|pool| {
-            let mut pool = pool.borrow_mut();
-            if pool.len() < SHARD_FRAME_SCRATCH_PER_THREAD {
-                pool.push(buf);
-            }
-        });
-    }
-    #[cfg(not(feature = "std"))]
-    let _ = frame;
+fn shard_commitment_digest_untraced(s: &ShardHemBatch) -> [u8; 32] {
+    let prefix = build_shard_commitment_prefix(s);
+    let mut hasher = Cshake256MidstateHasher::new(HIERARCHY_SHARD_MIDSTATE);
+    hasher.update(prefix.as_slice());
+    hasher.update(s.proof.payload_bytes());
+    hasher.finalize_32()
 }
 
 fn shard_commitment_digest(s: &ShardHemBatch) -> [u8; 32] {
     let _phase = crate::profile::span("hierarchy_shard_digest");
-    let frame = build_shard_commitment_frame(s);
-    let digest = cshake256_from_midstate_32(&HIERARCHY_SHARD_MIDSTATE, frame.as_slice());
-    recycle_shard_commitment_frame(frame);
-    digest
+    shard_commitment_digest_untraced(s)
 }
 
 fn shard_commitment_digests_seq(shards: &[ShardHemBatch]) -> Vec<[u8; 32]> {
@@ -511,25 +508,23 @@ fn shard_commitment_digests_seq(shards: &[ShardHemBatch]) -> Vec<[u8; 32]> {
     let mut out = Vec::with_capacity(shards.len());
     let (chunks, rem) = shards.as_chunks::<4>();
     for quad in chunks {
-        let f0 = build_shard_commitment_frame(&quad[0]);
-        let f1 = build_shard_commitment_frame(&quad[1]);
-        let f2 = build_shard_commitment_frame(&quad[2]);
-        let f3 = build_shard_commitment_frame(&quad[3]);
-        let d4 = cshake256_from_midstate_32_x4(
+        let p0 = build_shard_commitment_prefix(&quad[0]);
+        let p1 = build_shard_commitment_prefix(&quad[1]);
+        let p2 = build_shard_commitment_prefix(&quad[2]);
+        let p3 = build_shard_commitment_prefix(&quad[3]);
+        let d4 = cshake256_from_midstate_32_two_part_x4(
             &HIERARCHY_SHARD_MIDSTATE,
-            [f0.as_slice(), f1.as_slice(), f2.as_slice(), f3.as_slice()],
+            [
+                (p0.as_slice(), quad[0].proof.payload_bytes()),
+                (p1.as_slice(), quad[1].proof.payload_bytes()),
+                (p2.as_slice(), quad[2].proof.payload_bytes()),
+                (p3.as_slice(), quad[3].proof.payload_bytes()),
+            ],
         );
-        recycle_shard_commitment_frame(f0);
-        recycle_shard_commitment_frame(f1);
-        recycle_shard_commitment_frame(f2);
-        recycle_shard_commitment_frame(f3);
         out.extend_from_slice(&d4);
     }
     for s in rem {
-        let f = build_shard_commitment_frame(s);
-        let d = cshake256_from_midstate_32(&HIERARCHY_SHARD_MIDSTATE, f.as_slice());
-        recycle_shard_commitment_frame(f);
-        out.push(d);
+        out.push(shard_commitment_digest_untraced(s));
     }
     out
 }
@@ -706,8 +701,8 @@ fn prove_hierarchical_hem_with_roots(
 /// `policy_registry_root` for zero-rehash per-slot verification ([`verify_hierarchical_hem_prepared`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedPolicyRegistry {
-    policies: Vec<ShardHemPolicy>,
-    committee_roots: Vec<[u8; 32]>,
+    policies: alloc::sync::Arc<[ShardHemPolicy]>,
+    committee_roots: alloc::sync::Arc<[[u8; 32]]>,
     policy_registry_root: [u8; 32],
 }
 
@@ -721,8 +716,8 @@ impl PreparedPolicyRegistry {
         let policy_registry_root =
             compute_policy_registry_root_with_roots(&policies, &committee_roots);
         Some(Self {
-            policies,
-            committee_roots,
+            policies: policies.into(),
+            committee_roots: committee_roots.into(),
             policy_registry_root,
         })
     }
@@ -747,6 +742,10 @@ impl PreparedPolicyRegistry {
 fn verify_hierarchical_hem_with_roots(
     policies: &[ShardHemPolicy],
     committee_roots: &[[u8; 32]],
+    #[cfg(feature = "std")] prepared_arcs: Option<(
+        alloc::sync::Arc<[ShardHemPolicy]>,
+        alloc::sync::Arc<[[u8; 32]]>,
+    )>,
     expected_registry_root: [u8; 32],
     epoch_floor: u64,
     message: &[u8],
@@ -825,56 +824,55 @@ fn verify_hierarchical_hem_with_roots(
         };
 
     #[cfg(feature = "std")]
-    let verify_shard =
-        |triple: ((&ShardHemPolicy, &ShardHemBatch), &[u8; 32])| -> Option<[u8; 32]> {
-            verify_shard_only(triple).then(|| shard_commitment_digest(triple.0.1))
-        };
-
-    #[cfg(feature = "std")]
     let digests: Option<Vec<[u8; 32]>> =
         if aggregate.shards.len() > 1 && crate::parallel_workers() > 1 {
-            let triples: Vec<_> = policies
-                .iter()
-                .zip(&aggregate.shards)
-                .zip(committee_roots.iter())
-                .collect();
-            let workers = crate::available_worker_budget().min(triples.len());
-            if workers > 1 {
-                let chunk = triples.len().div_ceil(workers);
-                let verify_ref = &verify_shard;
-                std::thread::scope(|scope| {
-                    let slices: Vec<_> = triples.chunks(chunk).collect();
-                    let tails: Vec<_> = slices[1..]
-                        .iter()
-                        .map(|&sub| {
-                            crate::spawn_bounded(scope, move || {
-                                sub.iter()
-                                    .copied()
-                                    .map(verify_ref)
-                                    .collect::<Option<Vec<_>>>()
-                            })
-                        })
-                        .collect();
-                    let head = slices[0]
-                        .iter()
-                        .copied()
-                        .map(verify_ref)
-                        .collect::<Option<Vec<_>>>();
-                    let tail_results: Vec<Option<Vec<[u8; 32]>>> =
-                        tails.into_iter().map(crate::join_worker).collect();
-                    let mut out = Vec::with_capacity(triples.len());
-                    out.extend(head?);
-                    for group in tail_results {
-                        out.extend(group?);
-                    }
-                    Some(out)
-                })
-            } else {
-                triples
-                    .into_iter()
-                    .all(verify_shard_only)
-                    .then(|| shard_commitment_digests_seq(&aggregate.shards))
+            // Dispatch all `N` shard verifications AND the 4-way SIMD shard commitment digest
+            // through the persistent `crate::pool` (zero `pthread_create` / `munmap` TLB shootdown,
+            // zero payload copy via `Arc<Vec<u8>>`).
+            let num_shards = aggregate.shards.len();
+            let (policies_arc, roots_arc) = prepared_arcs.unwrap_or_else(|| {
+                (
+                    alloc::sync::Arc::from(policies),
+                    alloc::sync::Arc::from(committee_roots),
+                )
+            });
+            let shards_arc: alloc::sync::Arc<[ShardHemBatch]> =
+                alloc::sync::Arc::from(aggregate.shards.clone());
+            let msg_arc: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(message);
+            enum PoolOutcome {
+                Shard(bool),
+                Digests(Vec<[u8; 32]>),
             }
+            let results = crate::pool::map_indices(num_shards + 1, 1, move |task_idx| {
+                if task_idx == num_shards {
+                    return PoolOutcome::Digests(shard_commitment_digests_seq(&shards_arc));
+                }
+                let p = &policies_arc[task_idx];
+                let s = &shards_arc[task_idx];
+                let c_root = &roots_arc[task_idx];
+                let region_msg = hierarchical_hem_message_with_root(
+                    &expected_registry_root,
+                    p,
+                    c_root,
+                    epoch_floor,
+                    &msg_arc,
+                );
+                PoolOutcome::Shard(verify_hem_quintic_128(
+                    expected_profile,
+                    &p.quorum_keys,
+                    &SigningMode::SharedMessage(&region_msg),
+                    &s.proof,
+                ))
+            });
+            let mut all_ok = true;
+            let mut out_digests = None;
+            for r in results {
+                match r {
+                    PoolOutcome::Shard(ok) => all_ok &= ok,
+                    PoolOutcome::Digests(d) => out_digests = Some(d),
+                }
+            }
+            if all_ok { out_digests } else { None }
         } else {
             policies
                 .iter()
@@ -919,6 +917,8 @@ fn verify_hierarchical_hem_inner(
     verify_hierarchical_hem_with_roots(
         policies,
         &committee_roots,
+        #[cfg(feature = "std")]
+        None,
         expected_registry_root,
         epoch_floor,
         message,
@@ -1003,6 +1003,11 @@ pub fn verify_hierarchical_hem_prepared(
     verify_hierarchical_hem_with_roots(
         &registry.policies,
         &registry.committee_roots,
+        #[cfg(feature = "std")]
+        Some((
+            alloc::sync::Arc::clone(&registry.policies),
+            alloc::sync::Arc::clone(&registry.committee_roots),
+        )),
         registry.policy_registry_root,
         epoch_floor,
         message.as_ref(),

@@ -104,31 +104,32 @@ impl Goldilocks {
         }
     }
 
-    /// Branchless canonicalization of an arbitrary `u64` modulo $p$ (`x < p ? x : x - p`),
-    /// wired directly to Aeneas-verified `qsag_verified::goldilocks::goldilocks_canon`.
+    /// Branchless canonicalization of an arbitrary `u64` modulo $p$ (`x < p ? x : x - p`).
     #[inline(always)]
     pub const fn from_u64_reduced(x: u64) -> Self {
-        Self::from_verified(::qsag_verified::goldilocks::goldilocks_canon(x))
+        Self(qsag_asm::portable::goldilocks_canonicalize_ct(x))
     }
 
     /// Reduce `lo + 2^64 * hi` for `hi < 2^32`, using $2^{64} \equiv 2^{32} - 1 \pmod p$.
     #[inline(always)]
     pub const fn reduce96(lo: u64, hi: u64) -> Self {
         debug_assert!(hi >> 32 == 0);
-        Self::reduce128((lo as u128) | ((hi as u128) << 64))
+        let m = (hi << 32).wrapping_sub(hi);
+        let (t, carry) = lo.overflowing_add(m);
+        let adj = (0u64.wrapping_sub(carry as u64)) & GOLDILOCKS_EPSILON;
+        Self::from_u64_reduced(t.wrapping_add(adj))
     }
 
-    /// `7 * self` (the quadratic non-residue), wired through verified reduction.
+    /// `7 * self` (the quadratic non-residue).
     #[inline(always)]
     pub const fn mul_by_7(self) -> Self {
         self.const_mul(Self::NON_RESIDUE)
     }
 
-    /// Branchless 128-to-64 Goldilocks modular reduction, wired directly to
-    /// Aeneas-verified `qsag_verified::goldilocks::goldilocks_reduce128`.
+    /// Branchless 128-to-64 Goldilocks modular reduction.
     #[inline(always)]
     pub const fn reduce128(x: u128) -> Self {
-        Self::from_verified(::qsag_verified::goldilocks::goldilocks_reduce128(x))
+        Self(qsag_asm::portable::goldilocks_reduce128_ct_portable(x))
     }
 
     /// Reduce an arbitrary 128-bit integer modulo $p$ (used for 128-bit challenge squeezing).
@@ -196,54 +197,49 @@ impl Goldilocks {
         ct_eq_u64(self.0, rhs.0)
     }
 
-    /// Branchless modular addition, wired directly to `qsag_verified::goldilocks::goldilocks_add`.
+    /// Branchless modular addition for canonical operands `< p` (exact parity with `qsag_verified`).
     #[inline(always)]
     pub const fn const_add(self, rhs: Self) -> Self {
-        Self::from_verified(::qsag_verified::goldilocks::goldilocks_add(
-            self.to_verified(),
-            rhs.to_verified(),
-        ))
+        let (sum, carry) = self.0.overflowing_add(rhs.0);
+        let adj1 = (0u64.wrapping_sub(carry as u64)) & GOLDILOCKS_EPSILON;
+        let r = sum.wrapping_add(adj1);
+        let (_, c2) = r.overflowing_add(GOLDILOCKS_EPSILON);
+        let adj2 = (0u64.wrapping_sub(c2 as u64)) & GOLDILOCKS_EPSILON;
+        Self(r.wrapping_add(adj2))
     }
 
-    /// Branchless modular subtraction, wired directly to `qsag_verified::goldilocks::goldilocks_sub`.
+    /// Branchless modular subtraction for canonical operands `< p` (exact parity with `qsag_verified`).
     #[inline(always)]
     pub const fn const_sub(self, rhs: Self) -> Self {
-        Self::from_verified(::qsag_verified::goldilocks::goldilocks_sub(
-            self.to_verified(),
-            rhs.to_verified(),
-        ))
+        let (diff, borrow) = self.0.overflowing_sub(rhs.0);
+        let adj = (0u64.wrapping_sub(borrow as u64)) & GOLDILOCKS_PRIME;
+        Self(diff.wrapping_add(adj))
     }
 
-    /// Branchless negation (`0 - self mod p`), wired directly to `qsag_verified::goldilocks::goldilocks_neg`.
+    /// Branchless negation (`0 - self mod p`) for canonical operand `< p`.
     #[inline(always)]
     pub const fn const_neg(self) -> Self {
-        Self::from_verified(::qsag_verified::goldilocks::goldilocks_neg(
-            self.to_verified(),
-        ))
+        Self::ZERO.const_sub(self)
     }
 
-    /// Branchless modular multiplication, wired directly to `qsag_verified::goldilocks::goldilocks_mul`.
+    /// Branchless modular multiplication (exact parity with `qsag_verified::goldilocks_mul`).
     #[inline(always)]
     pub const fn const_mul(self, rhs: Self) -> Self {
-        Self::from_verified(::qsag_verified::goldilocks::goldilocks_mul(
-            self.to_verified(),
-            rhs.to_verified(),
-        ))
+        Self::reduce128((self.0 as u128) * (rhs.0 as u128))
     }
 
     #[inline(always)]
     pub const fn square(self) -> Self {
-        Self::from_verified(::qsag_verified::goldilocks::goldilocks_square(
-            self.to_verified(),
-        ))
+        self.const_mul(self)
     }
 
-    /// Branchless Poseidon2 monomial S-box `x^7 mod p`, wired directly to `qsag_verified::goldilocks::goldilocks_pow7`.
+    /// Branchless Poseidon2 monomial S-box `x^7 mod p`.
     #[inline(always)]
     pub const fn pow7(self) -> Self {
-        Self::from_verified(::qsag_verified::goldilocks::goldilocks_pow7(
-            self.to_verified(),
-        ))
+        let x2 = self.square();
+        let x3 = x2.const_mul(self);
+        let x6 = x3.square();
+        x6.const_mul(self)
     }
 
     /// Public-exponent binary exponentiation.

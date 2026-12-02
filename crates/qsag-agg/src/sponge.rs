@@ -24,8 +24,6 @@ pub use qsag_core::sponge::encode_multi_frame;
 // 2. Full 24-Round `Keccak-f[1600]`, `SHAKE256`, and `cSHAKE256`
 // ============================================================================
 
-use qsag_core::sponge::keccak::keccak_p1600_lanes;
-
 const SHAKE256_RATE: usize = 136;
 
 pub use qsag_core::sponge::keccak::{keccak_f1600, keccak_p1600_12};
@@ -150,74 +148,218 @@ pub fn turboshake256_from_midstate_32(midstate: &[u64; 25], input: &[u8]) -> [u8
 }
 
 #[inline]
-fn turboshake256_from_midstate_32_lanes<const N: usize>(
+fn squeeze_out_from_lanes_4<const OUT: usize>(st: &qsag_asm::KeccakState4x) -> [[u8; OUT]; 4] {
+    const { assert!(OUT <= SHAKE256_RATE) };
+    let mut out = [[0u8; OUT]; 4];
+    let full = OUT / 8;
+    let rem = OUT % 8;
+    for (lane, st_lane) in st.0.iter().enumerate().take(full) {
+        for (dst, &word) in out.iter_mut().zip(st_lane.iter()) {
+            dst[8 * lane..8 * (lane + 1)].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    if rem > 0 {
+        let base = 8 * full;
+        for (dst, &word) in out.iter_mut().zip(st.0[full].iter()) {
+            let lb = word.to_le_bytes();
+            dst[base..base + rem].copy_from_slice(&lb[..rem]);
+        }
+    }
+    out
+}
+
+#[inline]
+fn squeeze_out_from_lanes_8<const OUT: usize>(st: &qsag_asm::KeccakState8x) -> [[u8; OUT]; 8] {
+    const { assert!(OUT <= SHAKE256_RATE) };
+    let mut out = [[0u8; OUT]; 8];
+    let full = OUT / 8;
+    let rem = OUT % 8;
+    for (lane, st_lane) in st.0.iter().enumerate().take(full) {
+        for (dst, &word) in out.iter_mut().zip(st_lane.iter()) {
+            dst[8 * lane..8 * (lane + 1)].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    if rem > 0 {
+        let base = 8 * full;
+        for (dst, &word) in out.iter_mut().zip(st.0[full].iter()) {
+            let lb = word.to_le_bytes();
+            dst[base..base + rem].copy_from_slice(&lb[..rem]);
+        }
+    }
+    out
+}
+
+#[inline]
+fn absorb_final_tail_4(
+    st: &mut qsag_asm::KeccakState4x,
+    inputs: [&[u8]; 4],
+    off: usize,
+    rem: usize,
+    suffix: u8,
+) {
+    let full_words = rem / 8;
+    for (lane, st_lane) in st.0.iter_mut().enumerate().take(full_words) {
+        let b = off + 8 * lane;
+        for (dst, inp) in st_lane.iter_mut().zip(inputs.iter()) {
+            let s = &inp[b..b + 8];
+            *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+        }
+    }
+    let tail_rem = rem % 8;
+    let tail_off = off + 8 * full_words;
+    for (k, inp) in inputs.iter().enumerate() {
+        let mut word = (suffix as u64) << (8 * tail_rem);
+        for i in 0..tail_rem {
+            word |= (inp[tail_off + i] as u64) << (8 * i);
+        }
+        st.0[full_words][k] ^= word;
+        st.0[16][k] ^= 0x8000_0000_0000_0000;
+    }
+}
+
+#[inline]
+fn absorb_final_tail_8(
+    st: &mut qsag_asm::KeccakState8x,
+    inputs: [&[u8]; 8],
+    off: usize,
+    rem: usize,
+    suffix: u8,
+) {
+    let full_words = rem / 8;
+    for (lane, st_lane) in st.0.iter_mut().enumerate().take(full_words) {
+        let b = off + 8 * lane;
+        for (dst, inp) in st_lane.iter_mut().zip(inputs.iter()) {
+            let s = &inp[b..b + 8];
+            *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+        }
+    }
+    let tail_rem = rem % 8;
+    let tail_off = off + 8 * full_words;
+    for (k, inp) in inputs.iter().enumerate() {
+        let mut word = (suffix as u64) << (8 * tail_rem);
+        for i in 0..tail_rem {
+            word |= (inp[tail_off + i] as u64) << (8 * i);
+        }
+        st.0[full_words][k] ^= word;
+        st.0[16][k] ^= 0x8000_0000_0000_0000;
+    }
+}
+
+#[inline]
+fn sponge_from_midstate_x4_generic<const OUT: usize, const TURBO: bool>(
     midstate: &[u64; 25],
-    inputs: [&[u8]; N],
-) -> [[u8; 32]; N] {
+    inputs: [&[u8]; 4],
+) -> [[u8; OUT]; 4] {
+    const { assert!(OUT <= SHAKE256_RATE) };
+    let suffix = if TURBO { TURBOSHAKE_SUFFIX } else { 0x04 };
     let min_len = inputs.iter().map(|s| s.len()).min().unwrap_or(0);
     let same_len = inputs.iter().all(|s| s.len() == min_len);
-    let mut st = [[0u64; N]; 25];
-    for (dst_lane, &ms_val) in st.iter_mut().zip(midstate.iter()) {
-        *dst_lane = [ms_val; N];
+    let mut st = qsag_asm::KeccakState4x([[0u64; 4]; 25]);
+    for (dst_lane, &ms_val) in st.0.iter_mut().zip(midstate.iter()) {
+        *dst_lane = [ms_val; 4];
     }
     let mut off = 0usize;
     while off + SHAKE256_RATE <= min_len {
-        for (lane, st_lane) in st.iter_mut().enumerate().take(17) {
+        for (lane, st_lane) in st.0.iter_mut().enumerate().take(17) {
             let b = off + 8 * lane;
             for (dst, inp) in st_lane.iter_mut().zip(inputs.iter()) {
                 let s = &inp[b..b + 8];
                 *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
             }
         }
-        keccak_p1600_lanes::<_, 12>(&mut st);
+        if TURBO {
+            qsag_asm::keccak_p1600_12_x4(&mut st);
+        } else {
+            qsag_asm::keccak_f1600_x4(&mut st);
+        }
         off += SHAKE256_RATE;
     }
     if !same_len {
-        let mut out = [[0u8; 32]; N];
+        let mut out = [[0u8; OUT]; 4];
         for (k, inp) in inputs.iter().enumerate() {
             let mut lane_state = [0u64; 25];
-            for (lane, st_lane) in st.iter().enumerate() {
+            for (lane, st_lane) in st.0.iter().enumerate() {
                 lane_state[lane] = st_lane[k];
             }
-            let (chunks, rem) = inp[off..].as_chunks::<SHAKE256_RATE>();
-            for blk in chunks {
-                xor_slice_136(&mut lane_state, blk);
-                keccak_p1600_12(&mut lane_state);
-            }
-            let mut block = [0u8; SHAKE256_RATE];
-            block[..rem.len()].copy_from_slice(rem);
-            block[rem.len()] ^= TURBOSHAKE_SUFFIX;
-            block[SHAKE256_RATE - 1] ^= 0x80;
-            xor_slice_136(&mut lane_state, &block);
-            keccak_p1600_12(&mut lane_state);
-            for lane in 0..4 {
-                out[k][8 * lane..8 * (lane + 1)].copy_from_slice(&lane_state[lane].to_le_bytes());
+            if TURBO {
+                turboshake256_from_midstate_into(&lane_state, &inp[off..], &mut out[k]);
+            } else {
+                absorb_and_squeeze_from_state(lane_state, &inp[off..], 0x04, &mut out[k]);
             }
         }
         return out;
     }
-    let rem = min_len - off;
-    let mut blocks = [[0u8; SHAKE256_RATE]; N];
-    for (blk, inp) in blocks.iter_mut().zip(inputs.iter()) {
-        blk[..rem].copy_from_slice(&inp[off..]);
-        blk[rem] ^= TURBOSHAKE_SUFFIX;
-        blk[SHAKE256_RATE - 1] ^= 0x80;
+    absorb_final_tail_4(&mut st, inputs, off, min_len - off, suffix);
+    if TURBO {
+        qsag_asm::keccak_p1600_12_x4(&mut st);
+    } else {
+        qsag_asm::keccak_f1600_x4(&mut st);
     }
-    for (lane, st_lane) in st.iter_mut().enumerate().take(17) {
-        let b = 8 * lane;
-        for (dst, blk) in st_lane.iter_mut().zip(blocks.iter()) {
-            let s = &blk[b..b + 8];
-            *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+    squeeze_out_from_lanes_4::<OUT>(&st)
+}
+
+#[inline]
+fn sponge_from_midstate_x8_generic<const OUT: usize, const TURBO: bool>(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 8],
+) -> [[u8; OUT]; 8] {
+    const { assert!(OUT <= SHAKE256_RATE) };
+    if !qsag_asm::cpuid::probe_capabilities().avx512 {
+        let lo = sponge_from_midstate_x4_generic::<OUT, TURBO>(
+            midstate,
+            [inputs[0], inputs[1], inputs[2], inputs[3]],
+        );
+        let hi = sponge_from_midstate_x4_generic::<OUT, TURBO>(
+            midstate,
+            [inputs[4], inputs[5], inputs[6], inputs[7]],
+        );
+        return [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
+    }
+    let suffix = if TURBO { TURBOSHAKE_SUFFIX } else { 0x04 };
+    let min_len = inputs.iter().map(|s| s.len()).min().unwrap_or(0);
+    let same_len = inputs.iter().all(|s| s.len() == min_len);
+    let mut st = qsag_asm::KeccakState8x([[0u64; 8]; 25]);
+    for (dst_lane, &ms_val) in st.0.iter_mut().zip(midstate.iter()) {
+        *dst_lane = [ms_val; 8];
+    }
+    let mut off = 0usize;
+    while off + SHAKE256_RATE <= min_len {
+        for (lane, st_lane) in st.0.iter_mut().enumerate().take(17) {
+            let b = off + 8 * lane;
+            for (dst, inp) in st_lane.iter_mut().zip(inputs.iter()) {
+                let s = &inp[b..b + 8];
+                *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            }
         }
-    }
-    keccak_p1600_lanes::<_, 12>(&mut st);
-    let mut out = [[0u8; 32]; N];
-    for (lane, st_lane) in st.iter().enumerate().take(4) {
-        for (dst, &word) in out.iter_mut().zip(st_lane.iter()) {
-            dst[8 * lane..8 * (lane + 1)].copy_from_slice(&word.to_le_bytes());
+        if TURBO {
+            qsag_asm::keccak_p1600_12_x8(&mut st);
+        } else {
+            qsag_asm::keccak_f1600_x8(&mut st);
         }
+        off += SHAKE256_RATE;
     }
-    out
+    if !same_len {
+        let mut out = [[0u8; OUT]; 8];
+        for (k, inp) in inputs.iter().enumerate() {
+            let mut lane_state = [0u64; 25];
+            for (lane, st_lane) in st.0.iter().enumerate() {
+                lane_state[lane] = st_lane[k];
+            }
+            if TURBO {
+                turboshake256_from_midstate_into(&lane_state, &inp[off..], &mut out[k]);
+            } else {
+                absorb_and_squeeze_from_state(lane_state, &inp[off..], 0x04, &mut out[k]);
+            }
+        }
+        return out;
+    }
+    absorb_final_tail_8(&mut st, inputs, off, min_len - off, suffix);
+    if TURBO {
+        qsag_asm::keccak_p1600_12_x8(&mut st);
+    } else {
+        qsag_asm::keccak_f1600_x8(&mut st);
+    }
+    squeeze_out_from_lanes_8::<OUT>(&st)
 }
 
 #[inline]
@@ -225,24 +367,7 @@ pub fn turboshake256_from_midstate_32_x4(
     midstate: &[u64; 25],
     inputs: [&[u8]; 4],
 ) -> [[u8; 32]; 4] {
-    #[cfg(any(
-        target_pointer_width = "64",
-        target_feature = "avx2",
-        target_feature = "avx512f"
-    ))]
-    {
-        turboshake256_from_midstate_32_lanes::<4>(midstate, inputs)
-    }
-    #[cfg(not(any(
-        target_pointer_width = "64",
-        target_feature = "avx2",
-        target_feature = "avx512f"
-    )))]
-    {
-        let lo = turboshake256_from_midstate_32_lanes::<2>(midstate, [inputs[0], inputs[1]]);
-        let hi = turboshake256_from_midstate_32_lanes::<2>(midstate, [inputs[2], inputs[3]]);
-        [lo[0], lo[1], hi[0], hi[1]]
-    }
+    sponge_from_midstate_x4_generic::<32, true>(midstate, inputs)
 }
 
 #[inline]
@@ -250,22 +375,27 @@ pub fn turboshake256_from_midstate_32_x8(
     midstate: &[u64; 25],
     inputs: [&[u8]; 8],
 ) -> [[u8; 32]; 8] {
-    #[cfg(target_feature = "avx512f")]
-    {
-        turboshake256_from_midstate_32_lanes::<8>(midstate, inputs)
-    }
-    #[cfg(not(target_feature = "avx512f"))]
-    {
-        let lo = turboshake256_from_midstate_32_x4(
-            midstate,
-            [inputs[0], inputs[1], inputs[2], inputs[3]],
-        );
-        let hi = turboshake256_from_midstate_32_x4(
-            midstate,
-            [inputs[4], inputs[5], inputs[6], inputs[7]],
-        );
-        [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
-    }
+    sponge_from_midstate_x8_generic::<32, true>(midstate, inputs)
+}
+
+/// Evaluate 4 independent 50-byte (`TurboShake400`) digests simultaneously from `midstate`
+/// using runtime-dispatched 4-way SIMD `qsag_asm::keccak_p1600_12_x4`.
+#[inline]
+pub fn turboshake256_from_midstate_50_x4(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 4],
+) -> [[u8; 50]; 4] {
+    sponge_from_midstate_x4_generic::<50, true>(midstate, inputs)
+}
+
+/// Evaluate 8 independent 50-byte (`TurboShake400`) digests simultaneously from `midstate`
+/// using runtime-dispatched `AVX-512` 8-way or 2x 4-way SIMD `keccak_p1600_12`.
+#[inline]
+pub fn turboshake256_from_midstate_50_x8(
+    midstate: &[u64; 25],
+    inputs: [&[u8]; 8],
+) -> [[u8; 50]; 8] {
+    sponge_from_midstate_x8_generic::<50, true>(midstate, inputs)
 }
 
 #[inline]
@@ -273,12 +403,7 @@ pub fn turboshake256_from_midstate_16_x4(
     midstate: &[u64; 25],
     inputs: [&[u8]; 4],
 ) -> [[u8; 16]; 4] {
-    let full = turboshake256_from_midstate_32_x4(midstate, inputs);
-    let mut out = [[0u8; 16]; 4];
-    for (dst, src) in out.iter_mut().zip(full.iter()) {
-        dst.copy_from_slice(&src[..16]);
-    }
-    out
+    sponge_from_midstate_x4_generic::<16, true>(midstate, inputs)
 }
 
 #[inline]
@@ -286,42 +411,37 @@ pub fn turboshake256_from_midstate_16_x8(
     midstate: &[u64; 25],
     inputs: [&[u8]; 8],
 ) -> [[u8; 16]; 8] {
-    let full = turboshake256_from_midstate_32_x8(midstate, inputs);
-    let mut out = [[0u8; 16]; 8];
-    for (dst, src) in out.iter_mut().zip(full.iter()) {
-        dst.copy_from_slice(&src[..16]);
-    }
-    out
+    sponge_from_midstate_x8_generic::<16, true>(midstate, inputs)
 }
 
 #[inline]
-fn turboshake256_pow_lanes<const N: usize>(
+fn turboshake256_pow_u64_x4_inner(
     midstate: &[u64; 25],
     chal: &[u8; 32],
     base_nonce: u64,
-) -> [u64; N] {
-    let mut st = [[0u64; N]; 25];
-    for (dst_lane, &ms_val) in st.iter_mut().zip(midstate.iter()) {
-        *dst_lane = [ms_val; N];
+) -> [u64; 4] {
+    let mut st = qsag_asm::KeccakState4x([[0u64; 4]; 25]);
+    for (dst_lane, &ms_val) in st.0.iter_mut().zip(midstate.iter()) {
+        *dst_lane = [ms_val; 4];
     }
-    for (lane, st_lane) in st.iter_mut().enumerate().take(4) {
+    for (lane, st_lane) in st.0.iter_mut().enumerate().take(4) {
         let s = &chal[8 * lane..8 * (lane + 1)];
         let w = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
         for dst in st_lane.iter_mut() {
             *dst ^= w;
         }
     }
-    for (k, dst) in st[4].iter_mut().enumerate() {
+    for (k, dst) in st.0[4].iter_mut().enumerate() {
         *dst ^= base_nonce.wrapping_add(k as u64);
     }
-    for dst in &mut st[5] {
+    for dst in &mut st.0[5] {
         *dst ^= TURBOSHAKE_SUFFIX as u64;
     }
-    for dst in &mut st[16] {
+    for dst in &mut st.0[16] {
         *dst ^= 0x8000_0000_0000_0000;
     }
-    keccak_p1600_lanes::<_, 12>(&mut st);
-    st[0]
+    qsag_asm::keccak_p1600_12_x4(&mut st);
+    st.0[0]
 }
 
 #[inline]
@@ -330,30 +450,33 @@ pub fn turboshake256_pow_u64_x8(
     chal: &[u8; 32],
     base_nonce: u64,
 ) -> [u64; 8] {
-    #[cfg(target_feature = "avx512f")]
-    {
-        turboshake256_pow_lanes::<8>(midstate, chal, base_nonce)
-    }
-    #[cfg(all(
-        not(target_feature = "avx512f"),
-        any(target_pointer_width = "64", target_feature = "avx2")
-    ))]
-    {
-        let lo = turboshake256_pow_lanes::<4>(midstate, chal, base_nonce);
-        let hi = turboshake256_pow_lanes::<4>(midstate, chal, base_nonce.wrapping_add(4));
+    if qsag_asm::cpuid::probe_capabilities().avx512 {
+        let mut st = qsag_asm::KeccakState8x([[0u64; 8]; 25]);
+        for (dst_lane, &ms_val) in st.0.iter_mut().zip(midstate.iter()) {
+            *dst_lane = [ms_val; 8];
+        }
+        for (lane, st_lane) in st.0.iter_mut().enumerate().take(4) {
+            let s = &chal[8 * lane..8 * (lane + 1)];
+            let w = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            for dst in st_lane.iter_mut() {
+                *dst ^= w;
+            }
+        }
+        for (k, dst) in st.0[4].iter_mut().enumerate() {
+            *dst ^= base_nonce.wrapping_add(k as u64);
+        }
+        for dst in &mut st.0[5] {
+            *dst ^= TURBOSHAKE_SUFFIX as u64;
+        }
+        for dst in &mut st.0[16] {
+            *dst ^= 0x8000_0000_0000_0000;
+        }
+        qsag_asm::keccak_p1600_12_x8(&mut st);
+        st.0[0]
+    } else {
+        let lo = turboshake256_pow_u64_x4_inner(midstate, chal, base_nonce);
+        let hi = turboshake256_pow_u64_x4_inner(midstate, chal, base_nonce.wrapping_add(4));
         [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
-    }
-    #[cfg(not(any(
-        target_pointer_width = "64",
-        target_feature = "avx2",
-        target_feature = "avx512f"
-    )))]
-    {
-        let a = turboshake256_pow_lanes::<2>(midstate, chal, base_nonce);
-        let b = turboshake256_pow_lanes::<2>(midstate, chal, base_nonce.wrapping_add(2));
-        let c = turboshake256_pow_lanes::<2>(midstate, chal, base_nonce.wrapping_add(4));
-        let d = turboshake256_pow_lanes::<2>(midstate, chal, base_nonce.wrapping_add(6));
-        [a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]]
     }
 }
 
@@ -440,8 +563,142 @@ pub fn cshake256_from_midstate_32(midstate: &[u64; 25], input: &[u8]) -> [u8; 32
 /// using 4-way SIMD `qsag_asm::keccak_f1600_x4` (`AVX2` / `SHA3-NEON` / portable).
 #[inline]
 pub fn cshake256_from_midstate_32_x4(midstate: &[u64; 25], inputs: [&[u8]; 4]) -> [[u8; 32]; 4] {
-    let min_len = inputs.iter().map(|s| s.len()).min().unwrap_or(0);
-    let same_len = inputs.iter().all(|s| s.len() == min_len);
+    sponge_from_midstate_x4_generic::<32, false>(midstate, inputs)
+}
+
+/// Evaluate 4 independent 50-byte `cSHAKE256` digests simultaneously from `midstate`
+/// using 4-way SIMD `qsag_asm::keccak_f1600_x4`.
+#[inline]
+pub fn cshake256_from_midstate_50_x4(midstate: &[u64; 25], inputs: [&[u8]; 4]) -> [[u8; 50]; 4] {
+    sponge_from_midstate_x4_generic::<50, false>(midstate, inputs)
+}
+
+/// Evaluate 4 independent 16-byte `cSHAKE256` digests simultaneously from `midstate`.
+#[inline]
+pub fn cshake256_from_midstate_16_x4(midstate: &[u64; 25], inputs: [&[u8]; 4]) -> [[u8; 16]; 4] {
+    sponge_from_midstate_x4_generic::<16, false>(midstate, inputs)
+}
+
+/// Evaluate 8 independent 32-byte `cSHAKE256` digests simultaneously from `midstate`
+/// using 8-way SIMD `qsag_asm::keccak_f1600_x8` (`AVX-512` ZMM / `2x AVX2` / `2x SHA3-NEON` / portable).
+#[inline]
+pub fn cshake256_from_midstate_32_x8(midstate: &[u64; 25], inputs: [&[u8]; 8]) -> [[u8; 32]; 8] {
+    sponge_from_midstate_x8_generic::<32, false>(midstate, inputs)
+}
+
+/// Evaluate 8 independent 50-byte `cSHAKE256` digests simultaneously from `midstate`.
+#[inline]
+pub fn cshake256_from_midstate_50_x8(midstate: &[u64; 25], inputs: [&[u8]; 8]) -> [[u8; 50]; 8] {
+    sponge_from_midstate_x8_generic::<50, false>(midstate, inputs)
+}
+
+/// Evaluate 8 independent 16-byte `cSHAKE256` digests simultaneously from `midstate`.
+#[inline]
+pub fn cshake256_from_midstate_16_x8(midstate: &[u64; 25], inputs: [&[u8]; 8]) -> [[u8; 16]; 8] {
+    sponge_from_midstate_x8_generic::<16, false>(midstate, inputs)
+}
+
+/// Zero-allocation incremental `cSHAKE256` absorber starting from a compile-time `midstate`.
+#[derive(Clone)]
+pub struct Cshake256MidstateHasher {
+    state: [u64; 25],
+    buf: [u8; SHAKE256_RATE],
+    pos: usize,
+}
+
+impl Cshake256MidstateHasher {
+    #[inline]
+    pub const fn new(midstate: [u64; 25]) -> Self {
+        Self {
+            state: midstate,
+            buf: [0u8; SHAKE256_RATE],
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    pub fn update(&mut self, mut input: &[u8]) {
+        if self.pos > 0 {
+            let take = (SHAKE256_RATE - self.pos).min(input.len());
+            self.buf[self.pos..self.pos + take].copy_from_slice(&input[..take]);
+            self.pos += take;
+            input = &input[take..];
+            if self.pos == SHAKE256_RATE {
+                xor_slice_136(&mut self.state, &self.buf);
+                keccak_f1600(&mut self.state);
+                self.pos = 0;
+            }
+        }
+        let (chunks, rem) = input.as_chunks::<SHAKE256_RATE>();
+        for blk in chunks {
+            xor_slice_136(&mut self.state, blk);
+            keccak_f1600(&mut self.state);
+        }
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.pos = rem.len();
+        }
+    }
+
+    #[inline]
+    pub fn finalize_into(mut self, out: &mut [u8]) {
+        assert!(out.len() <= SHAKE256_RATE);
+        self.buf[self.pos..].fill(0);
+        self.buf[self.pos] ^= 0x04;
+        self.buf[SHAKE256_RATE - 1] ^= 0x80;
+        xor_slice_136(&mut self.state, &self.buf);
+        keccak_f1600(&mut self.state);
+        let full = out.len() / 8;
+        let rem = out.len() % 8;
+        for lane in 0..full {
+            out[8 * lane..8 * (lane + 1)].copy_from_slice(&self.state[lane].to_le_bytes());
+        }
+        if rem > 0 {
+            out[8 * full..].copy_from_slice(&self.state[full].to_le_bytes()[..rem]);
+        }
+    }
+
+    #[inline]
+    pub fn finalize_32(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        self.finalize_into(&mut out);
+        out
+    }
+}
+
+/// Evaluate 4 independent `OUT`-byte digests over two-part streams `(head_k || tail_k)`
+/// simultaneously via 4-way SIMD (`keccak_p1600_12_x4` if `TURBO`, else `keccak_f1600_x4`)
+/// with zero heap allocation or concatenation.
+#[inline]
+fn sponge_from_midstate_two_part_x4_generic<const OUT: usize, const TURBO: bool>(
+    midstate: &[u64; 25],
+    streams: [(&[u8], &[u8]); 4],
+) -> [[u8; OUT]; 4] {
+    const { assert!(OUT <= SHAKE256_RATE) };
+    #[inline(always)]
+    fn read_stream_u64(head: &[u8], tail: &[u8], off: usize) -> u64 {
+        let hlen = head.len();
+        if off + 8 <= hlen {
+            let s = &head[off..off + 8];
+            u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+        } else if off >= hlen {
+            let t = off - hlen;
+            let s = &tail[t..t + 8];
+            u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+        } else {
+            let mut b = [0u8; 8];
+            let first = hlen - off;
+            b[..first].copy_from_slice(&head[off..]);
+            b[first..].copy_from_slice(&tail[..8 - first]);
+            u64::from_le_bytes(b)
+        }
+    }
+
+    let suffix = if TURBO { TURBOSHAKE_SUFFIX } else { 0x04 };
+    let lens = streams.map(|(h, t)| h.len() + t.len());
+    let min_len = lens.into_iter().min().unwrap_or(0);
+    let same_len = lens.iter().all(|&l| l == min_len);
+    let max_head = streams.iter().map(|(h, _)| h.len()).max().unwrap_or(0);
 
     let mut st = qsag_asm::KeccakState4x([[0u64; 4]; 25]);
     for (dst_lane, &ms_val) in st.0.iter_mut().zip(midstate.iter()) {
@@ -450,136 +707,272 @@ pub fn cshake256_from_midstate_32_x4(midstate: &[u64; 25], inputs: [&[u8]; 4]) -
 
     let mut off = 0usize;
     while off + SHAKE256_RATE <= min_len {
-        for (lane, st_lane) in st.0.iter_mut().enumerate().take(17) {
-            let b = off + 8 * lane;
-            for (dst, inp) in st_lane.iter_mut().zip(inputs.iter()) {
-                let s = &inp[b..b + 8];
-                *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+        if off >= max_head {
+            let t_offs = streams.map(|(h, _)| off - h.len());
+            for (lane, st_lane) in st.0.iter_mut().enumerate().take(17) {
+                let d = 8 * lane;
+                for ((dst, &(_, tail)), &t_off) in
+                    st_lane.iter_mut().zip(streams.iter()).zip(t_offs.iter())
+                {
+                    let s = &tail[t_off + d..t_off + d + 8];
+                    *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                }
+            }
+        } else {
+            for (lane, st_lane) in st.0.iter_mut().enumerate().take(17) {
+                let b = off + 8 * lane;
+                for (dst, &(head, tail)) in st_lane.iter_mut().zip(streams.iter()) {
+                    *dst ^= read_stream_u64(head, tail, b);
+                }
             }
         }
-        qsag_asm::keccak_f1600_x4(&mut st);
+        if TURBO {
+            qsag_asm::keccak_p1600_12_x4(&mut st);
+        } else {
+            qsag_asm::keccak_f1600_x4(&mut st);
+        }
         off += SHAKE256_RATE;
     }
 
     if !same_len {
-        let mut out = [[0u8; 32]; 4];
-        for (k, inp) in inputs.iter().enumerate() {
+        let mut out = [[0u8; OUT]; 4];
+        for (k, &(head, tail)) in streams.iter().enumerate() {
             let mut lane_state = [0u64; 25];
             for (lane, st_lane) in st.0.iter().enumerate() {
                 lane_state[lane] = st_lane[k];
             }
-            absorb_and_squeeze_from_state(lane_state, &inp[off..], 0x04, &mut out[k]);
+            if TURBO {
+                let mut buf = [0u8; SHAKE256_RATE];
+                let mut pos = 0usize;
+                let mut feed = |mut slice: &[u8]| {
+                    if pos > 0 {
+                        let take = (SHAKE256_RATE - pos).min(slice.len());
+                        buf[pos..pos + take].copy_from_slice(&slice[..take]);
+                        pos += take;
+                        slice = &slice[take..];
+                        if pos == SHAKE256_RATE {
+                            xor_slice_136(&mut lane_state, &buf);
+                            keccak_p1600_12(&mut lane_state);
+                            pos = 0;
+                        }
+                    }
+                    let (chunks, rem) = slice.as_chunks::<SHAKE256_RATE>();
+                    for blk in chunks {
+                        xor_slice_136(&mut lane_state, blk);
+                        keccak_p1600_12(&mut lane_state);
+                    }
+                    if !rem.is_empty() {
+                        buf[..rem.len()].copy_from_slice(rem);
+                        pos = rem.len();
+                    }
+                };
+                if off < head.len() {
+                    feed(&head[off..]);
+                    feed(tail);
+                } else {
+                    feed(&tail[off - head.len()..]);
+                }
+                buf[pos..].fill(0);
+                buf[pos] ^= TURBOSHAKE_SUFFIX;
+                buf[SHAKE256_RATE - 1] ^= 0x80;
+                xor_slice_136(&mut lane_state, &buf);
+                keccak_p1600_12(&mut lane_state);
+                let full = OUT / 8;
+                let rem = OUT % 8;
+                for lane in 0..full {
+                    out[k][8 * lane..8 * (lane + 1)]
+                        .copy_from_slice(&lane_state[lane].to_le_bytes());
+                }
+                if rem > 0 {
+                    out[k][8 * full..].copy_from_slice(&lane_state[full].to_le_bytes()[..rem]);
+                }
+            } else {
+                let mut hasher = Cshake256MidstateHasher::new(lane_state);
+                if off < head.len() {
+                    hasher.update(&head[off..]);
+                    hasher.update(tail);
+                } else {
+                    hasher.update(&tail[off - head.len()..]);
+                }
+                let mut full_out = [0u8; SHAKE256_RATE];
+                hasher.finalize_into(&mut full_out[..OUT]);
+                out[k].copy_from_slice(&full_out[..OUT]);
+            }
         }
         return out;
     }
 
     let rem = min_len - off;
-    let mut blocks = [[0u8; SHAKE256_RATE]; 4];
-    for (blk, inp) in blocks.iter_mut().zip(inputs.iter()) {
-        blk[..rem].copy_from_slice(&inp[off..]);
-        blk[rem] ^= 0x04;
-        blk[SHAKE256_RATE - 1] ^= 0x80;
-    }
-    for (lane, st_lane) in st.0.iter_mut().enumerate().take(17) {
-        let b = 8 * lane;
-        for (dst, blk) in st_lane.iter_mut().zip(blocks.iter()) {
-            let s = &blk[b..b + 8];
-            *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+    let full_words = rem / 8;
+    if off >= max_head {
+        let t_offs = streams.map(|(h, _)| off - h.len());
+        for (lane, st_lane) in st.0.iter_mut().enumerate().take(full_words) {
+            let d = 8 * lane;
+            for ((dst, &(_, tail)), &t_off) in
+                st_lane.iter_mut().zip(streams.iter()).zip(t_offs.iter())
+            {
+                let s = &tail[t_off + d..t_off + d + 8];
+                *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            }
+        }
+    } else {
+        for (lane, st_lane) in st.0.iter_mut().enumerate().take(full_words) {
+            let b = off + 8 * lane;
+            for (dst, &(head, tail)) in st_lane.iter_mut().zip(streams.iter()) {
+                *dst ^= read_stream_u64(head, tail, b);
+            }
         }
     }
-    qsag_asm::keccak_f1600_x4(&mut st);
+    let tail_rem = rem % 8;
+    let tail_off = off + 8 * full_words;
+    for (k, &(head, tail)) in streams.iter().enumerate() {
+        let mut word = (suffix as u64) << (8 * tail_rem);
+        for i in 0..tail_rem {
+            let idx = tail_off + i;
+            let byte = if idx < head.len() {
+                head[idx]
+            } else {
+                tail[idx - head.len()]
+            };
+            word |= (byte as u64) << (8 * i);
+        }
+        st.0[full_words][k] ^= word;
+        st.0[16][k] ^= 0x8000_0000_0000_0000;
+    }
+    if TURBO {
+        qsag_asm::keccak_p1600_12_x4(&mut st);
+    } else {
+        qsag_asm::keccak_f1600_x4(&mut st);
+    }
+    squeeze_out_from_lanes_4::<OUT>(&st)
+}
 
-    let mut out = [[0u8; 32]; 4];
-    for (lane, st_lane) in st.0.iter().enumerate().take(4) {
-        for (dst, &word) in out.iter_mut().zip(st_lane.iter()) {
-            dst[8 * lane..8 * (lane + 1)].copy_from_slice(&word.to_le_bytes());
+/// Evaluate 8 independent 50-byte `TurboSHAKE256` digests over two-part streams `(head_k || tail_k)`
+/// simultaneously via runtime-dispatched `AVX-512` 8-way or 2x 4-way SIMD with zero concatenation.
+#[inline]
+pub fn turboshake256_from_midstate_50_two_part_x8(
+    midstate: &[u64; 25],
+    streams: [(&[u8], &[u8]); 8],
+) -> [[u8; 50]; 8] {
+    if !qsag_asm::cpuid::probe_capabilities().avx512 {
+        let lo = sponge_from_midstate_two_part_x4_generic::<50, true>(
+            midstate,
+            [streams[0], streams[1], streams[2], streams[3]],
+        );
+        let hi = sponge_from_midstate_two_part_x4_generic::<50, true>(
+            midstate,
+            [streams[4], streams[5], streams[6], streams[7]],
+        );
+        return [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
+    }
+    #[inline(always)]
+    fn read_stream_u64(head: &[u8], tail: &[u8], off: usize) -> u64 {
+        let hlen = head.len();
+        if off + 8 <= hlen {
+            let s = &head[off..off + 8];
+            u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+        } else if off >= hlen {
+            let t = off - hlen;
+            let s = &tail[t..t + 8];
+            u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+        } else {
+            let mut b = [0u8; 8];
+            let first = hlen - off;
+            b[..first].copy_from_slice(&head[off..]);
+            b[first..].copy_from_slice(&tail[..8 - first]);
+            u64::from_le_bytes(b)
         }
     }
-    out
-}
-
-/// Evaluate 4 independent 16-byte `cSHAKE256` digests simultaneously from `midstate`.
-#[inline]
-pub fn cshake256_from_midstate_16_x4(midstate: &[u64; 25], inputs: [&[u8]; 4]) -> [[u8; 16]; 4] {
-    let full = cshake256_from_midstate_32_x4(midstate, inputs);
-    let mut out = [[0u8; 16]; 4];
-    for (dst, src) in out.iter_mut().zip(full.iter()) {
-        dst.copy_from_slice(&src[..16]);
+    let lens = streams.map(|(h, t)| h.len() + t.len());
+    let min_len = lens.into_iter().min().unwrap_or(0);
+    let same_len = lens.iter().all(|&l| l == min_len);
+    if !same_len {
+        let lo = sponge_from_midstate_two_part_x4_generic::<50, true>(
+            midstate,
+            [streams[0], streams[1], streams[2], streams[3]],
+        );
+        let hi = sponge_from_midstate_two_part_x4_generic::<50, true>(
+            midstate,
+            [streams[4], streams[5], streams[6], streams[7]],
+        );
+        return [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
     }
-    out
-}
-
-/// Evaluate 8 independent 32-byte `cSHAKE256` digests simultaneously from `midstate`
-/// using 8-way SIMD `qsag_asm::keccak_f1600_x8` (`AVX-512` ZMM / `2x AVX2` / `2x SHA3-NEON` / portable).
-#[inline]
-pub fn cshake256_from_midstate_32_x8(midstate: &[u64; 25], inputs: [&[u8]; 8]) -> [[u8; 32]; 8] {
-    let min_len = inputs.iter().map(|s| s.len()).min().unwrap_or(0);
-    let same_len = inputs.iter().all(|s| s.len() == min_len);
-
+    let max_head = streams.iter().map(|(h, _)| h.len()).max().unwrap_or(0);
     let mut st = qsag_asm::KeccakState8x([[0u64; 8]; 25]);
     for (dst_lane, &ms_val) in st.0.iter_mut().zip(midstate.iter()) {
         *dst_lane = [ms_val; 8];
     }
-
     let mut off = 0usize;
     while off + SHAKE256_RATE <= min_len {
-        for (lane, st_lane) in st.0.iter_mut().enumerate().take(17) {
-            let b = off + 8 * lane;
-            for (dst, inp) in st_lane.iter_mut().zip(inputs.iter()) {
-                let s = &inp[b..b + 8];
-                *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+        if off >= max_head {
+            let t_offs = streams.map(|(h, _)| off - h.len());
+            for (lane, st_lane) in st.0.iter_mut().enumerate().take(17) {
+                let d = 8 * lane;
+                for ((dst, &(_, tail)), &t_off) in
+                    st_lane.iter_mut().zip(streams.iter()).zip(t_offs.iter())
+                {
+                    let s = &tail[t_off + d..t_off + d + 8];
+                    *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+                }
+            }
+        } else {
+            for (lane, st_lane) in st.0.iter_mut().enumerate().take(17) {
+                let b = off + 8 * lane;
+                for (dst, &(head, tail)) in st_lane.iter_mut().zip(streams.iter()) {
+                    *dst ^= read_stream_u64(head, tail, b);
+                }
             }
         }
-        qsag_asm::keccak_f1600_x8(&mut st);
+        qsag_asm::keccak_p1600_12_x8(&mut st);
         off += SHAKE256_RATE;
     }
-
-    if !same_len {
-        let mut out = [[0u8; 32]; 8];
-        for (k, inp) in inputs.iter().enumerate() {
-            let mut lane_state = [0u64; 25];
-            for (lane, st_lane) in st.0.iter().enumerate() {
-                lane_state[lane] = st_lane[k];
-            }
-            absorb_and_squeeze_from_state(lane_state, &inp[off..], 0x04, &mut out[k]);
-        }
-        return out;
-    }
-
     let rem = min_len - off;
-    let mut blocks = [[0u8; SHAKE256_RATE]; 8];
-    for (blk, inp) in blocks.iter_mut().zip(inputs.iter()) {
-        blk[..rem].copy_from_slice(&inp[off..]);
-        blk[rem] ^= 0x04;
-        blk[SHAKE256_RATE - 1] ^= 0x80;
-    }
-    for (lane, st_lane) in st.0.iter_mut().enumerate().take(17) {
-        let b = 8 * lane;
-        for (dst, blk) in st_lane.iter_mut().zip(blocks.iter()) {
-            let s = &blk[b..b + 8];
-            *dst ^= u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+    let full_words = rem / 8;
+    for (lane, st_lane) in st.0.iter_mut().enumerate().take(full_words) {
+        let b = off + 8 * lane;
+        for (dst, &(head, tail)) in st_lane.iter_mut().zip(streams.iter()) {
+            *dst ^= read_stream_u64(head, tail, b);
         }
     }
-    qsag_asm::keccak_f1600_x8(&mut st);
-
-    let mut out = [[0u8; 32]; 8];
-    for (lane, st_lane) in st.0.iter().enumerate().take(4) {
-        for (dst, &word) in out.iter_mut().zip(st_lane.iter()) {
-            dst[8 * lane..8 * (lane + 1)].copy_from_slice(&word.to_le_bytes());
+    let tail_rem = rem % 8;
+    let tail_off = off + 8 * full_words;
+    for (k, &(head, tail)) in streams.iter().enumerate() {
+        let mut word = (TURBOSHAKE_SUFFIX as u64) << (8 * tail_rem);
+        for i in 0..tail_rem {
+            let idx = tail_off + i;
+            let byte = if idx < head.len() {
+                head[idx]
+            } else {
+                tail[idx - head.len()]
+            };
+            word |= (byte as u64) << (8 * i);
         }
+        st.0[full_words][k] ^= word;
+        st.0[16][k] ^= 0x8000_0000_0000_0000;
     }
-    out
+    qsag_asm::keccak_p1600_12_x8(&mut st);
+    squeeze_out_from_lanes_8::<50>(&st)
 }
 
-/// Evaluate 8 independent 16-byte `cSHAKE256` digests simultaneously from `midstate`.
+/// Evaluate 4 independent 50-byte `TurboSHAKE256` digests over two-part streams `(head_k || tail_k)`
+/// simultaneously via 4-way SIMD `keccak_p1600_12_x4` with zero concatenation.
 #[inline]
-pub fn cshake256_from_midstate_16_x8(midstate: &[u64; 25], inputs: [&[u8]; 8]) -> [[u8; 16]; 8] {
-    let full = cshake256_from_midstate_32_x8(midstate, inputs);
-    let mut out = [[0u8; 16]; 8];
-    for (dst, src) in out.iter_mut().zip(full.iter()) {
-        dst.copy_from_slice(&src[..16]);
-    }
-    out
+pub fn turboshake256_from_midstate_50_two_part_x4(
+    midstate: &[u64; 25],
+    streams: [(&[u8], &[u8]); 4],
+) -> [[u8; 50]; 4] {
+    sponge_from_midstate_two_part_x4_generic::<50, true>(midstate, streams)
+}
+
+/// Evaluate 4 independent 32-byte `cSHAKE256` digests over two-part streams `(head_k || tail_k)`
+/// simultaneously via 4-way SIMD `qsag_asm::keccak_f1600_x4` with ZERO heap allocation or
+/// concatenation of `tail_k`.
+#[inline]
+pub fn cshake256_from_midstate_32_two_part_x4(
+    midstate: &[u64; 25],
+    streams: [(&[u8], &[u8]); 4],
+) -> [[u8; 32]; 4] {
+    sponge_from_midstate_two_part_x4_generic::<32, false>(midstate, streams)
 }
 
 /// Register-only 4-way Proof-of-Work `cSHAKE256(POW_CUSTOM, chal || (base_nonce + k))` (`k in 0..4`),
@@ -1264,6 +1657,84 @@ mod internal_matrix_tests {
                 word,
                 turboshake256_pow_u64_single(&TURBOSHAKE_POW_MIDSTATE, &chal, 1_000 + k as u64)
             );
+        }
+    }
+
+    #[test]
+    fn batched_50_byte_and_streaming_two_part_match_scalar_bit_for_bit() {
+        for len in [0usize, 1, 53, 105, 135, 136, 137, 166, 262, 326, 512] {
+            let bufs: [Vec<u8>; 8] = core::array::from_fn(|k| {
+                (0..len)
+                    .map(|i| ((i * 41 + k * 73 + len * 17) & 0xFF) as u8)
+                    .collect()
+            });
+            let t50_x8 = turboshake256_from_midstate_50_x8(
+                &TURBOSHAKE_CANOPY_MIDSTATE,
+                bufs.each_ref().map(Vec::as_slice),
+            );
+            let t50_x4 = turboshake256_from_midstate_50_x4(
+                &TURBOSHAKE_CANOPY_MIDSTATE,
+                [&bufs[0], &bufs[1], &bufs[2], &bufs[3]],
+            );
+            let c50_x8 = cshake256_from_midstate_50_x8(
+                &CANOPY_MIDSTATE,
+                bufs.each_ref().map(Vec::as_slice),
+            );
+            let c50_x4 = cshake256_from_midstate_50_x4(
+                &CANOPY_MIDSTATE,
+                [&bufs[0], &bufs[1], &bufs[2], &bufs[3]],
+            );
+            for k in 0..8 {
+                let mut t_ref = [0u8; 50];
+                turboshake256_from_midstate_into(&TURBOSHAKE_CANOPY_MIDSTATE, &bufs[k], &mut t_ref);
+                assert_eq!(t50_x8[k], t_ref, "turbo50 x8 len={len} k={k}");
+                if k < 4 {
+                    assert_eq!(t50_x4[k], t_ref, "turbo50 x4 len={len} k={k}");
+                }
+                let mut c_ref = [0u8; 50];
+                cshake256_from_midstate_into(&CANOPY_MIDSTATE, &bufs[k], &mut c_ref);
+                assert_eq!(c50_x8[k], c_ref, "cshake50 x8 len={len} k={k}");
+                if k < 4 {
+                    assert_eq!(c50_x4[k], c_ref, "cshake50 x4 len={len} k={k}");
+                }
+            }
+        }
+        // Unequal lengths & arbitrary split points for two-part streaming cSHAKE256 x4
+        for splits in [
+            [(0usize, 0usize), (135, 1), (136, 136), (137, 200)],
+            [(197, 301), (197, 301), (197, 301), (197, 301)],
+            [(181, 412), (185, 408), (191, 402), (181, 520)],
+            [(3, 133), (7, 129), (135, 0), (136, 0)],
+        ] {
+            let heads: [Vec<u8>; 4] = core::array::from_fn(|k| {
+                (0..splits[k].0)
+                    .map(|i| ((i * 29 + k * 61 + 3) & 0xFF) as u8)
+                    .collect()
+            });
+            let tails: [Vec<u8>; 4] = core::array::from_fn(|k| {
+                (0..splits[k].1)
+                    .map(|i| ((i * 67 + k * 19 + 11) & 0xFF) as u8)
+                    .collect()
+            });
+            let got = cshake256_from_midstate_32_two_part_x4(
+                &CANOPY_MIDSTATE,
+                [
+                    (&heads[0], &tails[0]),
+                    (&heads[1], &tails[1]),
+                    (&heads[2], &tails[2]),
+                    (&heads[3], &tails[3]),
+                ],
+            );
+            for k in 0..4 {
+                let mut combined = heads[k].clone();
+                combined.extend_from_slice(&tails[k]);
+                let want = cshake256_from_midstate_32(&CANOPY_MIDSTATE, &combined);
+                assert_eq!(got[k], want, "two_part_x4 mismatch k={k} splits={splits:?}");
+                let mut st = Cshake256MidstateHasher::new(CANOPY_MIDSTATE);
+                st.update(&heads[k]);
+                st.update(&tails[k]);
+                assert_eq!(st.finalize_32(), want, "streamer mismatch k={k}");
+            }
         }
     }
 }
