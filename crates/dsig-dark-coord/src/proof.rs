@@ -11,7 +11,7 @@ use crate::circuit::{Replicated, Shares};
 use crate::committee::{Channels, Physical, Role};
 use crate::poseidon2;
 use crate::{Digest, Error};
-use dsig_field::ext5::dot_base;
+use dsig_field::ext5::{dot_base, limb_kronecker_point};
 use dsig_field::keccak::hash_node;
 use dsig_field::poly::{eq_eval, eq_table, fold, horner};
 use dsig_field::libra::{self, LibraMask, LibraRounds};
@@ -268,16 +268,14 @@ fn bit_ext(val: usize, b: usize) -> Ext5 {
     if (val >> b) & 1 == 1 { Ext5::ONE } else { Ext5::ZERO }
 }
 
-fn libra2_eval_point(n_w: usize, l: usize, k: usize, r: Ext5) -> Vec<Ext5> {
+fn libra2_eval_point(n_w: usize, k: usize, r: Ext5) -> Vec<Ext5> {
     let mut pt = Vec::with_capacity(n_w);
     pt.push(r);
     pt.push(r.square());
     for b in 0..5 {
         pt.push(bit_ext(k, b));
     }
-    for b in 0..3 {
-        pt.push(bit_ext(l, b));
-    }
+    pt.extend_from_slice(&limb_kronecker_point().0);
     pt.resize(n_w, Ext5::ONE);
     pt
 }
@@ -366,7 +364,7 @@ pub struct Proof {
     s11: [Ext5; 5],
     sc2_rounds: Vec<[Ext5; 3]>,
     w_eval: Ext5,
-    g2_evals: Vec<[Ext5; 5]>,
+    g2_evals: Vec<Ext5>,
     whir_bytes: Vec<u8>,
     extra_r0: Vec<ExtraR0>,
 }
@@ -410,10 +408,8 @@ impl Proof {
             }
         }
         put_ext(w, &self.w_eval)?;
-        for row in &self.g2_evals {
-            for e in row {
-                put_ext(w, e)?;
-            }
+        for e in &self.g2_evals {
+            put_ext(w, e)?;
         }
         put_u32(w, self.whir_bytes.len())?;
         w.write_all(&self.whir_bytes)?;
@@ -530,24 +526,23 @@ fn sample_whir_queries(t: &mut Transcript, spec: &RoundSpec) -> Vec<usize> {
 }
 
 fn build_whir_claims(
-    lay: &Layout,
+    n_w: usize,
     r_w: &[Ext5],
     p: &Proof,
     pub_wires: &[(u32, Fp)],
 ) -> Vec<(Vec<Ext5>, Ext5)> {
-    let mut claims = Vec::with_capacity(1 + 10 + 5 * lay.n_w + pub_wires.len());
+    let mut claims = Vec::with_capacity(1 + 10 + n_w + pub_wires.len());
     claims.push((r_w.to_vec(), p.w_eval));
     for l in 0..5 {
-        claims.push((libra2_avg_point(lay.n_w, l, Fp::ZERO), p.s00[l]));
-        claims.push((libra2_avg_point(lay.n_w, l, Fp::ONE), p.s11[l]));
+        claims.push((libra2_avg_point(n_w, l, Fp::ZERO), p.s00[l]));
+        claims.push((libra2_avg_point(n_w, l, Fp::ONE), p.s11[l]));
     }
+    let scale = limb_kronecker_point().1;
     for (k, rk) in r_w.iter().copied().enumerate() {
-        for l in 0..5 {
-            claims.push((libra2_eval_point(lay.n_w, l, k, rk), p.g2_evals[k][l]));
-        }
+        claims.push((libra2_eval_point(n_w, k, rk), scale * p.g2_evals[k]));
     }
     for &(wire_idx, pub_val) in pub_wires {
-        let pt: Vec<Ext5> = (0..lay.n_w).map(|b| bit_ext(wire_idx as usize, b)).collect();
+        let pt: Vec<Ext5> = (0..n_w).map(|b| bit_ext(wire_idx as usize, b)).collect();
         claims.push((pt, Ext5::from_base(pub_val)));
     }
     claims
@@ -636,7 +631,7 @@ pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
         return Err(Error::Shape);
     }
     let sched = whir_schedule(lay.n_w);
-    let mut fs = Transcript::new(b"dark-coord/spartan-whir/v1");
+    let mut fs = Transcript::new(b"dark-coord/spartan-whir/v2");
     fs.absorb_digest(b"statement", &rel.statement());
     fs.absorb(b"whir-desc", &schedule_descriptor(&sched));
     fs.absorb(b"parties", &[p.parties]);
@@ -677,14 +672,8 @@ pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
         r_w.push(rk);
     }
     fs.absorb_ext(b"w_eval", &[p.w_eval]);
-    for row in &p.g2_evals {
-        fs.absorb_ext(b"g2_eval", row);
-    }
-    let g2_at_rw: Ext5 = p
-        .g2_evals
-        .iter()
-        .map(|row| (0..5).map(|l| ext_basis(l) * row[l]).sum::<Ext5>())
-        .sum();
+    fs.absorb_ext(b"g2_evals", &p.g2_evals);
+    let g2_at_rw: Ext5 = p.g2_evals.iter().copied().sum();
     let mut kv = k_vec;
     for &rk in &r_w {
         kv = fold(&kv, rk);
@@ -696,7 +685,7 @@ pub(crate) fn verify(rel: &impl Relation, p: &Proof) -> Result<(), Error> {
     if pub_wires.iter().any(|&(idx, _)| (idx as usize) >= (1usize << lay.n_w)) {
         return Err(Error::Shape);
     }
-    let claims = build_whir_claims(&lay, &r_w, p, &pub_wires);
+    let claims = build_whir_claims(lay.n_w, &r_w, p, &pub_wires);
     verify_collab_whir(&sched, p, &claims, &mut fs)
 }
 
@@ -742,7 +731,7 @@ pub(crate) fn read_checked(
     let w_eval = read_ext(r)?;
     let mut g2_evals = Vec::with_capacity(n2);
     for _ in 0..n2 {
-        g2_evals.push([read_ext(r)?, read_ext(r)?, read_ext(r)?, read_ext(r)?, read_ext(r)?]);
+        g2_evals.push(read_ext(r)?);
     }
     let wlen = read_u32_bounded(r, 4 * 1024 * 1024)?;
     let mut whir_bytes = vec![0u8; wlen];
@@ -1230,7 +1219,7 @@ fn prove_core<L: Channels>(
             }
         }
     };
-    let mut fs = Transcript::new(b"dark-coord/spartan-whir/v1");
+    let mut fs = Transcript::new(b"dark-coord/spartan-whir/v2");
     fs.absorb_digest(b"statement", &statement);
     fs.absorb(b"whir-desc", &schedule_descriptor(&sched));
     fs.absorb(b"parties", &[parties]);
@@ -1572,13 +1561,14 @@ fn finish_inner_and_whir<L: Channels>(
         }
     }
     let build_tail2 = |wc0: Ext5, we: &[Fp]| -> Vec<Ext5> {
-        let mut out = Vec::with_capacity(1 + 5 * lay.n_w);
+        let mut out = Vec::with_capacity(1 + lay.n_w);
         out.push(wc0);
         for (k, &rk) in r_w.iter().enumerate() {
-            for l in 0..5 {
+            let mask = (0..5).map(|l| {
                 let b = lay.libra2_base + (l << 7) + (k << 2);
-                out.push(eval_quad_cell(array::from_fn(|c| we[b + c]), rk));
-            }
+                ext_basis(l) * eval_quad_cell(array::from_fn(|c| we[b + c]), rk)
+            }).sum();
+            out.push(mask);
         }
         out
     };
@@ -1586,16 +1576,14 @@ fn finish_inner_and_whir<L: Channels>(
     let tail2_next = if is_role3 { build_tail2(w_cur_next[0], &w_eff_next) } else { Vec::new() };
     let tail2 = open_rep_exts(&mut mode, tail2_own, tail2_next)?;
     let w_eval = tail2[0];
-    let g2_evals: Vec<[Ext5; 5]> = tail2[1..].chunks_exact(5).map(|c| c.try_into().unwrap()).collect();
+    let g2_evals = tail2[1..].to_vec();
     fs.absorb_ext(b"w_eval", &[w_eval]);
-    for row in &g2_evals {
-        fs.absorb_ext(b"g2_eval", row);
-    }
+    fs.absorb_ext(b"g2_evals", &g2_evals);
     let mut dummy_p = Proof {
         parties, root0, nonces: nonces.clone(), s_g1, sc1_rounds: Vec::new(), v_lro, g1_eval,
-        s00, s11, sc2_rounds: Vec::new(), w_eval, g2_evals: g2_evals.clone(), whir_bytes: Vec::new(), extra_r0: Vec::new(),
+        s00, s11, sc2_rounds: Vec::new(), w_eval, g2_evals, whir_bytes: Vec::new(), extra_r0: Vec::new(),
     };
-    let claims = build_whir_claims(lay, &r_w, &dummy_p, pub_wires);
+    let claims = build_whir_claims(lay.n_w, &r_w, &dummy_p, pub_wires);
     fs.absorb(b"whir/claims", &(claims.len() as u64).to_le_bytes());
     for (z, v) in &claims {
         fs.absorb_ext(b"whir/claim-point", z);
@@ -1852,4 +1840,54 @@ pub(crate) fn streamed_check(
     p.write_to(&mut bytes).map_err(|_| Error::Encoding)?;
     let _ = read_checked(rel, &mut bytes.as_slice(), false)?;
     Ok(bytes.len())
+}
+
+#[cfg(test)]
+#[path = "../../dsig-field/test-support/rank.rs"]
+mod linear_algebra;
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+
+    #[test]
+    fn stage_two_openings_leave_joint_mask_freedom() {
+        let n_w = 11;
+        let mask_base = (1 << n_w) - 1024;
+        let mut rng = XofRng::from_seed([85; 32]);
+        let r: Vec<_> = (0..n_w).map(|_| rng.ext5()).collect();
+        let p = Proof {
+            parties: 1, root0: [0; WHIR_DIGEST_BYTES], nonces: vec![], s_g1: Ext5::ZERO,
+            sc1_rounds: vec![], v_lro: [Ext5::ZERO; 3], g1_eval: Ext5::ZERO,
+            s00: [Ext5::ZERO; 5], s11: [Ext5::ZERO; 5], sc2_rounds: vec![],
+            w_eval: Ext5::ZERO, g2_evals: vec![Ext5::ZERO; n_w], whir_bytes: vec![], extra_r0: vec![],
+        };
+        let claims = build_whir_claims(n_w, &r, &p, &[]);
+        assert_eq!(claims.len(), 11 + n_w);
+
+        // Hold the rest of the tape fixed. Include W(r), all ten corner averages,
+        // and every round opening in a single linear system on the mask bank.
+        let cells: Vec<_> = (0..n_w).flat_map(|k| (0..5).flat_map(move |l|
+            (0..4).map(move |c| mask_base + (l << 7) + (k << 2) + c)
+        )).collect();
+        let mut matrix = Vec::new();
+        let add_point = |matrix: &mut Vec<Vec<Fp>>, point: &[Ext5]| {
+            let eq = eq_table(point);
+            for limb in 0..5 {
+                matrix.push(cells.iter().map(|&i| eq[i].0[limb]).collect());
+            }
+        };
+        for (point, _) in &claims {
+            add_point(&mut matrix, point);
+        }
+        let observed = linear_algebra::rank(matrix.clone(), 0);
+        // Even after conditioning on every opening, the values at 2 and 3 can
+        // vary freely in every round, simultaneously (ten base degrees per round).
+        for k in 0..n_w {
+            for x in [2, 3] {
+                add_point(&mut matrix, &libra2_eval_point(n_w, k, Ext5::from_u64(x)));
+            }
+        }
+        assert_eq!(linear_algebra::rank(matrix, 0), observed + 10 * n_w);
+    }
 }

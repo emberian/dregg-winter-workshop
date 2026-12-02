@@ -227,14 +227,6 @@ pub fn verify(
     proof: &WhirProof,
     transcript: &mut Transcript,
 ) -> Result<(), WhirError> {
-    let log_domains: Vec<usize> = params.schedule.rounds.iter().map(|r| r.log_domain).collect();
-    let folds: Vec<usize> = params.schedule.rounds.iter().map(|r| r.fold_vars).collect();
-    let grind = params.schedule.rounds.first().map_or(0, |r| r.grind_bits);
-    let canonical = crate::schedule::Schedule::from_plan_with_domains(params.schedule.config, log_domains, folds, grind)
-        .map_err(|_| WhirError::Shape)?;
-    if params.schedule != canonical {
-        return Err(WhirError::Shape);
-    }
     bind_statement(params, commitment, claims, transcript)?;
     let nonce = commitment.tree_nonce.as_ref();
     verify_rounds_with_round0(
@@ -250,8 +242,8 @@ pub fn verify(
     )
 }
 
-/// Verify the WHIR protocol rounds after the caller has absorbed the statement/schedule descriptor
-/// and initial commitment root, absorbing `whir/claims` onward.
+/// Verify the WHIR rounds after the caller has absorbed the schedule descriptor, initial
+/// commitment root and evaluation claims.
 ///
 /// `round0_fold` handles round 0's Merkle opening and fiber folding (used by standard single-party
 /// [`verify`] as well as multi-party collaborative WHIR openings).
@@ -291,8 +283,24 @@ fn verify_rounds_with_round0_inner(
     absorb_claims: bool,
     round0_fold: &mut impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
+    let first = s.rounds.first().ok_or(WhirError::Shape)?;
+    if zk != s.config.zk || s.rounds.len() > dsig_field::fp::TWO_ADICITY
+        || s.rounds.iter().any(|r| r.grind_bits != first.grind_bits)
+    {
+        return Err(WhirError::Shape);
+    }
+    let domains = s.rounds.iter().map(|r| r.log_domain).collect();
+    let folds = s.rounds.iter().map(|r| r.fold_vars).collect();
+    let canonical = crate::schedule::Schedule::from_plan_with_domains(s.config, domains, folds, first.grind_bits)
+        .map_err(|_| WhirError::Shape)?;
+    if *s != canonical {
+        return Err(WhirError::Shape);
+    }
+    if claims.is_empty() || claims.len() > MAX_CLAIMS || claims.iter().any(|(z, _)| z.len() != s.config.num_vars) {
+        return Err(WhirError::Claims);
+    }
     let m = s.vars;
-    let grind = s.rounds.first().map_or(0, |r| r.grind_bits);
+    let grind = first.grind_bits;
     let nonces = if grind > 0 { s.rounds.len() } else { 0 };
     if proof.ood.len() != s.ood0
         || proof.rounds.len() != s.rounds.len()
@@ -360,6 +368,9 @@ fn verify_rounds_with_round0_inner(
             } else {
                 folded_values(&fake_params, i, &root, None, &rp.opening, &queries, &r, beta)?
             };
+            if shift.len() != queries.len() {
+                return Err(WhirError::Shape);
+            }
             let gamma = t.challenge_ext();
             let cs = powers_from_one(gamma, omegas.len() + queries.len());
             let offset = r_all.len();
@@ -375,6 +386,9 @@ fn verify_rounds_with_round0_inner(
             let queries = sample_queries(t, spec);
             if i == 0 {
                 let folded = round0_fold(spec, &rp.opening, &queries, &r, beta, &root)?;
+                if folded.len() != queries.len() {
+                    return Err(WhirError::Shape);
+                }
                 for (&q, v) in queries.iter().zip(&folded) {
                     let y = Ext5::from_base(fiber_point(spec.log_domain, spec.fold_vars, q));
                     if horner(&proof.final_poly, y) != *v {
@@ -430,6 +444,24 @@ mod grinding_tests {
 
     fn check(p: &WhirParams, c: &Commitment, claims: &Claims, proof: &WhirProof) -> Result<(), WhirError> {
         verify(p, c, claims, proof, &mut Transcript::new(b"grind"))
+    }
+
+    #[test]
+    fn custom_round_zero_rejects_invalid_schedules_and_claims() {
+        let p = params(0);
+        let (commit, claims, proof) = instance(&p, 63);
+        let check = |s: &crate::schedule::Schedule, zk, claims: &[(Vec<Ext5>, Ext5)]| {
+            super::verify_claims_and_rounds_with_round0(s, zk, commit.root, claims, &proof,
+                &mut Transcript::new(b"check-round-zero"), |_, _, _, _, _, _| panic!("invalid inputs reached round zero"))
+        };
+        let mut wrong = p.schedule.clone();
+        wrong.rounds[1].grind_bits = 1;
+        assert_eq!(check(&wrong, true, &claims), Err(WhirError::Shape));
+        wrong.rounds.clear();
+        assert_eq!(check(&wrong, true, &claims), Err(WhirError::Shape));
+        assert_eq!(check(&p.schedule, false, &claims), Err(WhirError::Shape));
+        assert_eq!(check(&p.schedule, true, &[]), Err(WhirError::Claims));
+        assert_eq!(check(&p.schedule, true, &[(vec![], Ext5::ZERO)]), Err(WhirError::Claims));
     }
 
     #[test]

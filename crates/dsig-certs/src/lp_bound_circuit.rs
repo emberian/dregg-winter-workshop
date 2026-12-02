@@ -44,14 +44,23 @@ pub struct LpBoundWitness {
 /// `Dsig.CertCheckers.LpBoundCertificate` over the integers: `y >= 0`, `y0 >= 1`,
 /// `yᵀA + y0 c = 0` columnwise, `yᵀb + y0 L <= 0`. Rows and vectors are zero past their end.
 pub fn check_lp_bound(s: &LpBoundStatement, w: &LpBoundWitness) -> bool {
-    let rows = s.a.len().max(w.b.len()).max(w.y.len());
     let vars = s.c.len().max(s.a.iter().map(Vec::len).max().unwrap_or(0));
-    let at = |v: &[i128], i: usize| v.get(i).copied().unwrap_or(0);
-    let row = |i: usize| s.a.get(i).map(Vec::as_slice).unwrap_or(&[]);
     w.y.iter().all(|&v| v >= 0)
         && w.y0 >= 1
-        && (0..vars).all(|j| (0..rows).map(|i| at(&w.y, i) * at(row(i), j)).sum::<i128>() + w.y0 * at(&s.c, j) == 0)
-        && (0..rows).map(|i| at(&w.y, i) * at(&w.b, i)).sum::<i128>() + w.y0 * s.claim <= 0
+        && (0..vars).all(|j| {
+            let c = s.c.get(j).copied().unwrap_or(0);
+            let rows = w.y.iter().zip(&s.a).map(|(&y, row)| (y, row.get(j).copied().unwrap_or(0)));
+            checked_combination(w.y0, c, rows) == Some(0)
+        })
+        && bound_sum(s, w).is_some_and(|fb| fb <= 0)
+}
+
+fn checked_combination(y0: i128, c: i128, mut rows: impl Iterator<Item = (i128, i128)>) -> Option<i128> {
+    rows.try_fold(y0.checked_mul(c)?, |acc, (y, a)| acc.checked_add(y.checked_mul(a)?))
+}
+
+fn bound_sum(s: &LpBoundStatement, w: &LpBoundWitness) -> Option<i128> {
+    checked_combination(w.y0, s.claim, w.y.iter().copied().zip(w.b.iter().copied()))
 }
 
 /// A pinned `lp_bound` descriptor and its dimensions.
@@ -110,13 +119,12 @@ impl LpBoundCircuit {
     /// Whether the witness fits the descriptor's ranges (it need not be a valid certificate).
     pub fn witness_fits(&self, s: &LpBoundStatement, w: &LpBoundWitness) -> bool {
         let r = 1i128 << self.range_bits;
-        let fb = self.bound_sum(s, w);
         w.b.len() <= self.rows
             && w.y.len() <= self.rows
             && w.b.iter().all(|&v| self.in_window(v))
             && w.y.iter().all(|&v| (0..r).contains(&v))
             && (1..=r).contains(&w.y0)
-            && -fb < r
+            && bound_sum(s, w).is_some_and(|fb| -r < fb && fb <= 0)
     }
 
     fn padded(v: &[i128], n: usize) -> Vec<i128> {
@@ -129,22 +137,17 @@ impl LpBoundCircuit {
         s.a.get(i).and_then(|r| r.get(j)).copied().unwrap_or(0)
     }
 
-    /// `yᵀb + y0 L`, the value of the `fb` column.
-    fn bound_sum(&self, s: &LpBoundStatement, w: &LpBoundWitness) -> i128 {
-        let b = Self::padded(&w.b, self.rows);
-        let y = Self::padded(&w.y, self.rows);
-        w.y0 * s.claim + b.iter().zip(&y).map(|(b, y)| b * y).sum::<i128>()
-    }
-
-    fn public_columns(&self, s: &LpBoundStatement) -> Vec<(&'static str, String, Vec<Fp>)> {
-        assert!(self.statement_fits(s), "statement fits the descriptor");
+    fn public_columns(&self, s: &LpBoundStatement) -> Option<Vec<(&'static str, String, Vec<Fp>)>> {
+        if !self.statement_fits(s) {
+            return None;
+        }
         let mut cols: Vec<(&'static str, String, Vec<Fp>)> = (0..self.vars)
             .map(|j| ("row", format!("a{j}"), (0..self.rows).map(|i| int_fp(Self::a_entry(s, i, j))).collect()))
             .collect();
         let c = Self::padded(&s.c, self.vars);
         cols.extend((0..self.vars).map(|j| ("bnd", format!("c{j}"), vec![int_fp(c[j]), Fp::ZERO])));
         cols.push(("bnd", "claim".into(), vec![int_fp(s.claim), Fp::ZERO]));
-        cols
+        Some(cols)
     }
 
     /// Fill every committed column from `w` (which need not be a valid certificate). Columns follow
@@ -155,7 +158,7 @@ impl LpBoundCircuit {
         let y = Self::padded(&w.y, self.rows);
         let c = Self::padded(&s.c, self.vars);
         let mut out = Witness::new(&self.desc);
-        for (t, col, v) in self.public_columns(s) {
+        for (t, col, v) in self.public_columns(s).expect("statement fits the descriptor") {
             out.set(t, &col, v).expect("public column");
         }
         let range = 1usize << self.range_bits;
@@ -193,7 +196,9 @@ impl LpBoundCircuit {
             accb += yi * int_fp(b[i]);
             tb_col.push(accb);
         }
-        bump(&mut m_fb, -self.bound_sum(s, w));
+        if let Some(slack) = bound_sum(s, w).and_then(i128::checked_neg) {
+            bump(&mut m_fb, slack);
+        }
         bump(&mut m_y0, w.y0 - 1);
         bump(&mut m_claim, s.claim + half);
         bump(&mut m_claim, half);
@@ -235,7 +240,7 @@ impl LpBoundCircuit {
 
     pub fn verify(&self, s: &LpBoundStatement, proof: &ZkPiopProof) -> Result<(), ZkVerifyError> {
         let mut p = PublicInputs::new(&self.desc);
-        for (t, col, v) in self.public_columns(s) {
+        for (t, col, v) in self.public_columns(s).ok_or(ZkVerifyError::Shape)? {
             p.set(t, &col, v).map_err(ZkVerifyError::PublicInputs)?;
         }
         verify_zk_closed(&p, proof, &mut Transcript::new(PROTOCOL))

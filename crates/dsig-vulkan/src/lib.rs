@@ -11,7 +11,7 @@
 //!   download only the root/cap on commit and gather only deduplicated Octopus siblings on open;
 //! * [`ring`]: batched `Ring71` (`Z_{p61}[X]/Phi_71(X)`) 144-slot CRT forward transforms and
 //!   Akita tier-1 commitments backed by VRAM-cached [`ring::GpuCrs`];
-//! * [`whir`]: batched GPU WHIR Reed–Solomon LDE + 32-byte salted fiber Merkle commitments and
+//! * [`whir`]: batched GPU WHIR Reed–Solomon LDE, 50-byte non-ZK fiber Merkle commitments and
 //!   `Ext5` fiber folding.
 //!
 //! There is no silent CPU fallback: [`Device::open`] returns a typed [`VulkanError`] when no

@@ -170,6 +170,10 @@ pub struct RoundSpec {
 }
 
 impl RoundSpec {
+    pub(crate) fn folded_dim(&self) -> usize {
+        ceil_div_pow2(self.dim, self.fold_vars)
+    }
+
     /// Leaves (folding fibers) of this round's tree.
     pub fn fibers(&self) -> usize {
         1 << (self.log_domain - self.fold_vars)
@@ -1090,7 +1094,15 @@ impl PairSchedule {
         {
             return Err(ScheduleError::Fold);
         }
-        if n_b > config.num_vars {
+        let valid_domain = |d: usize, k: usize| k < d && d <= dsig_field::fp::TWO_ADICITY;
+        let valid_vars = |n: usize| (FINAL_VARS + 1..dsig_field::fp::TWO_ADICITY).contains(&n);
+        if n_b > config.num_vars
+            || !valid_vars(config.num_vars) || !valid_vars(n_b)
+            || !valid_domain(b_d0, b_k0)
+            || a_prefix_domains.iter().zip(&a_prefix_folds).any(|(&d, &k)| !valid_domain(d, k))
+            || g_log_domains.iter().zip(&g_folds).any(|(&d, &k)| !valid_domain(d, k))
+            || rem.is_some_and(|(n, d, k, _)| !valid_vars(n) || !valid_domain(d, k))
+        {
             return Err(ScheduleError::Size);
         }
         let prefix_rounds = a_prefix_folds.len();
@@ -1323,7 +1335,10 @@ impl PairSchedule {
         let qa_bits = a_last.queries as f64 * a_last.per_query_bits + a_last.grind_bits as f64;
         let qb_bits = b0.queries as f64 * b0.per_query_bits + b0.grind_bits as f64;
         let query = sum_bits(qa_bits, qb_bits);
-        let comb = FIELD_BITS - (g0.list * (a_last.queries + b0.queries + g_ood + 1) as f64).log2();
+        // Each missing coefficient of the smaller projection is batched as a zero
+        // claim. Its power follows the OOD and shift claims, with the same gamma.
+        let padding = a_merge_dim.abs_diff(b_merge_dim);
+        let comb = FIELD_BITS - (g0.list * (a_last.queries + b0.queries + g_ood + 1 + padding) as f64).log2();
         terms.push(RbrTerm { round: prefix_rounds - 1, kind: TermKind::Shift, bits: sum_bits(query, comb) });
         // 4. Optional `rem` round-0 terms + merge batching/shift terms.
         let mut g_terms = Schedule::terms(regime, &g_rounds, g_ood, false, total_folds);
@@ -1349,7 +1364,8 @@ impl PairSchedule {
             let qg_bits = g_prev.queries as f64 * g_prev.per_query_bits + g_prev.grind_bits as f64;
             let qr_bits = r0.queries as f64 * r0.per_query_bits + r0.grind_bits as f64;
             let q_merge = sum_bits(qg_bits, qr_bits);
-            let comb_merge = FIELD_BITS - (g_next.list * (g_prev.queries + r0.queries + g_prev.ood_next + 1) as f64).log2();
+            let padding = g_prev.folded_dim().abs_diff(r0.folded_dim());
+            let comb_merge = FIELD_BITS - (g_next.list * (g_prev.queries + r0.queries + g_prev.ood_next + 1 + padding) as f64).log2();
             terms.push(RbrTerm { round: prefix_rounds + mr - 1, kind: TermKind::Shift, bits: sum_bits(q_merge, comb_merge) });
         }
         terms.extend(g_terms.into_iter().map(|t| RbrTerm { round: t.round + prefix_rounds, ..t }));

@@ -34,7 +34,7 @@
 - **Post-quantum signature aggregation & compression (`dsig-agg`, `dsig-compress`)**: byte-exact leanSPHINCS / leanXMSS verification, Keccak-GKR aggregation, and Akita/LaBRADOR lattice wrapping over `Z_p[X]/(X^64 + 1)` and `Φ_71` CRT.
 - **Agent guardrails & certificate checkers (`dsig-certs`, `dsig-zkstripe`)**: Lean-emitted AKIA NFA-absence circuit (used by `keygate`'s `< 30 ms` PQ broker guardrail), LRAT, Farkas, tropical, Datalog/Horn, Kripke/μ-calculus, and dCBOR tree automata.
 - **Tensor hypergraphs (`dsig-hypergraph`)**: open-hypergraph programs (Ternary Bonsai 27B Hadamard layers, LoRA steps) with reverse-mode sumcheck and Shout lookups.
-- **Vulkan GPU compute (`dsig-vulkan`)**: SPIR-V kernels for Keccak trace + GKR χ round, TurboSHAKE256 Merkle trees, Ring64 NTT, and Akita tier-1 commitments (`tests/differential.rs` cross-checks GPU vs CPU).
+- **Vulkan GPU compute (`dsig-vulkan`)**: SPIR-V kernels for Keccak trace + GKR χ round, TurboSHAKE256 Merkle trees, Ring71 NTT, and Akita tier-1 commitments (`tests/differential.rs` cross-checks GPU vs CPU).
 
 ---
 
