@@ -1,3 +1,4 @@
+import Hfhss.Tactics
 import Hfhss.DarkPouw
 import Hfhss.LpnMask
 import Hfhss.WeightRandomizer
@@ -35,6 +36,40 @@ open Hfhss.DarkPouw
 open Hfhss.DarkPouw.LpnMask
 open Hfhss.DarkPouw.Settlement
 open Hfhss.DarkPouw.WeightRandomizer
+
+/-- Numerator of the cumulative projective first moment in `lpn_parameters`.
+At weight one there are `k` projective words. The next weight multiplies the
+current binomial coefficient by `(k-w)/(w+1)` and adds one nonzero symbol. -/
+private def projectivePrefix (k : Nat) : Nat → Nat × Nat
+  | 0 => (0, k)
+  | w + 1 =>
+    let (before, term) := projectivePrefix k w
+    (before + term, term * (k - (w + 1)) * (m31 - 1) / (w + 2))
+
+/-- `lpn_parameters` stops at the first cumulative mass strictly above
+`2^-40`. Compare both sides of that transition over a common denominator. -/
+def crossesDualFloor (k w : Nat) : Bool :=
+  let (before, term) := projectivePrefix k (w - 1)
+  let denominator := m31 ^ 1024
+  decide (before * 2 ^ 40 ≤ denominator ∧ denominator < (before + term) * 2 ^ 40)
+
+/-- Both fixed-support miss probabilities used by the C++ selector, including
+the Prange support of size `LPN_DIM`. Dropping one error fails the dual test. -/
+def meetsLpnProfile (k w errors bits : Nat) : Bool :=
+  dualOk k w errors bits && dualOk k 1024 errors bits && !dualOk k w (errors - 1) bits
+
+set_option maxRecDepth 8192 in
+set_option exponentiation.threshold 2048 in
+theorem deployed_lpn_profile_crossings :
+    [(5120, 913), (6144, 905), (17408, 864)].all (fun (k, w) => crossesDualFloor k w) = true := by
+  decide +kernel
+
+set_option maxRecDepth 8192 in
+theorem deployed_lpn_error_counts :
+    [(5120, 913, 291, 85), (6144, 905, 358, 85), (17408, 864, 1119, 85),
+     (5120, 913, 437, 130), (6144, 905, 539, 130), (17408, 864, 1681, 130)].all
+      (fun (k, w, errors, bits) => meetsLpnProfile k w errors bits) = true := by
+  decide +kernel
 
 /-! ## 1. `GL_r(GF(M31))` Slab Bijection & Marginal Tile Uniformity -/
 
@@ -212,8 +247,7 @@ theorem u7_five_limb_recompose (a : Nat) (ha : a < m31) :
     let l4 := a / 268435456
     l0 ≤ 127 ∧ l1 ≤ 127 ∧ l2 ≤ 127 ∧ l3 ≤ 127 ∧ l4 ≤ 7 ∧
     l0 + 128 * l1 + 16384 * l2 + 2097152 * l3 + 268435456 * l4 = a := by
-  have hm : m31 = 2147483647 := by decide
-  omega
+  hfhss_bound [show m31 = 2147483647 from rfl]
 
 /-- Half-1 register accumulator bounds (`shaders/lpn_pouw.comp`):
     over `128` depths of `u7 ∈ [0, 127]` (`l4 ∈ [0, 7]`) × `trit ∈ {-1, 0, 1}`,
@@ -243,8 +277,7 @@ theorem u8_four_limb_recompose (x : Nat) (hx : x < m31) :
     let b3 := x / 16777216
     b0 ≤ 255 ∧ b1 ≤ 255 ∧ b2 ≤ 255 ∧ b3 ≤ 127 ∧
     b0 + 256 * b1 + 65536 * b2 + 16777216 * b3 = x := by
-  have hm : m31 = 2147483647 := by decide
-  omega
+  hfhss_bound [show m31 = 2147483647 from rfl]
 
 /-- Exact 7-diagonal Mersenne folding of a 4-limb `u8 × u8` product modulo `M31`. -/
 theorem half2_u8_recompose_mod_m31 (x y : Nat) (hx : x < m31) (hy : y < m31) :
@@ -291,21 +324,28 @@ theorem red31_fold_exact (u : Nat) (hu : u < 2 ^ 62) :
 
 /-! ## 4. Winning-Tile + Pair-Coheld Settlement Soundness & End-to-End Exactness -/
 
-/-- Winning-tile sub-tile arithmetic soundness (`verify_lpn_winning_tile`):
-    if `Ap_sub ≡ A_sub + EL_sub * ER_l (mod M31)` and `Bp_sub ≡ W_sub + FL_l * FR_sub (mod M31)`,
-    then the verifier's `Ap_sub * Bp_sub` matches the miner's fused slab output
-    `Ap_sub * W_sub + (Ap_sub * FL_l) * FR_sub (mod M31)`. -/
+/-- For a fixed opened left tile, the right opening suffices for slab reassociation. -/
+theorem slab_product_of_right_opening {s r : Nat}
+    (Ap_sub : Mat Int s r) (W_sub Bp_sub : Mat Int r s)
+    (FL_l : Mat Int r r) (FR_sub : Mat Int r s)
+    (hB : MEq (m31 : Int) Bp_sub (W_sub + FL_l * FR_sub)) :
+    MEq (m31 : Int) (Ap_sub * Bp_sub) (Ap_sub * W_sub + (Ap_sub * FL_l) * FR_sub) := by
+  rw [lpn_pouw_slab_reassoc_mat]
+  exact mEq_mul_right _ Ap_sub hB
+
+/-- Both opened tiles determine the checked product modulo M31. -/
 theorem lpn_pouw_winning_tile_subtile_m31 {s r : Nat}
     (A_sub Ap_sub : Mat Int s r) (W_sub Bp_sub : Mat Int r s)
     (EL_sub : Mat Int s r) (ER_l FL_l : Mat Int r r) (FR_sub : Mat Int r s)
     (hA : MEq (m31 : Int) Ap_sub (A_sub + EL_sub * ER_l))
     (hB : MEq (m31 : Int) Bp_sub (W_sub + FL_l * FR_sub)) :
-    MEq (m31 : Int) (Ap_sub * Bp_sub) (Ap_sub * W_sub + (Ap_sub * FL_l) * FR_sub) := by
-  have _ := hA
+    MEq (m31 : Int) (Ap_sub * Bp_sub)
+      ((A_sub + EL_sub * ER_l) * W_sub + ((A_sub + EL_sub * ER_l) * FL_l) * FR_sub) := by
   intro i j
-  have h1 := mEq_mul_right (m31 : Int) Ap_sub hB i j
-  rw [← lpn_pouw_slab_reassoc_mat Ap_sub W_sub FL_l FR_sub] at h1
-  exact h1
+  have left := mEq_mul_left _ Bp_sub hA i j
+  have right := slab_product_of_right_opening (A_sub + EL_sub * ER_l) W_sub Bp_sub FL_l FR_sub hB i j
+  have cancel (x y z : Int) : (x - y) + (y - z) = x - z := by omega
+  simpa only [cancel] using Int.dvd_add left right
 
 /-- Custodian pair `S_p = {p, (p + 1) % 3}` for `p : Fin 3`. -/
 def pairContains (p c : Fin 3) : Bool :=
@@ -622,9 +662,34 @@ end ParallelWorkAndFees
 
 end Hfhss.DarkPouw.LpnPouw
 
+/-- info: 'Hfhss.DarkPouw.LpnPouw.m31_marginal_tile_uniform' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.DarkPouw.LpnPouw.m31_marginal_tile_uniform
+/-- info: 'Hfhss.DarkPouw.LpnPouw.lpn_pouw_skinny_denoise_m31' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_skinny_denoise_m31
+/-- info: 'Hfhss.DarkPouw.LpnPouw.lpn_pouw_gpu_denoise_m31' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_gpu_denoise_m31
+/-- info: 'Hfhss.DarkPouw.LpnPouw.red31_fold_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.DarkPouw.LpnPouw.red31_fold_exact
+/-- info: 'Hfhss.DarkPouw.LpnPouw.lpn_pouw_e2e_exact' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_e2e_exact
+/-- info: 'Hfhss.DarkPouw.LpnPouw.lpn_pouw_e2e_wrong_output_rare' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
 #print axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_e2e_wrong_output_rare
+
+#audit_hfhss_theorem Hfhss.DarkPouw.LpnPouw.lpn_pouw_winning_tile_subtile_m31
+#audit_hfhss_theorem Hfhss.DarkPouw.LpnPouw.deployed_lpn_profile_crossings
+#audit_hfhss_theorem Hfhss.DarkPouw.LpnPouw.deployed_lpn_error_counts
+/-- info: 'Hfhss.DarkPouw.LpnPouw.lpn_pouw_winning_tile_subtile_m31' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnPouw.lpn_pouw_winning_tile_subtile_m31
+/-- info: 'Hfhss.DarkPouw.LpnPouw.deployed_lpn_profile_crossings' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnPouw.deployed_lpn_profile_crossings
+/-- info: 'Hfhss.DarkPouw.LpnPouw.deployed_lpn_error_counts' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.DarkPouw.LpnPouw.deployed_lpn_error_counts

@@ -1,4 +1,6 @@
 import Hfhss.DarkPouw
+import Hfhss.MaxFreeSoftmax
+import Hfhss.Tactics
 import Hfhss.ThreeCustodianNoise
 import Hfhss.SettlementSoundness
 import Hfhss.TracedMatrixHss
@@ -29,8 +31,7 @@ and `crates/dark-pouw/src/{bonsai_ternary_pouw.rs, private_finetune.rs}`:
      100% of single-prime `p61` probes while failing exact integer equality — proving fallback to `(p61, M61)`
      is mandatory (where 2-probe dual-prime soundness still gives `< 2^-121`).
    - **Activation-window falsifier (`aligned_activation_exceeds_bernstein_mbias_at_q4_k17408`)**:
-     shows that `m_bias = 205,599` (sized via a Bernstein heuristic on `X * W`) is exceeded by worst-case
-     `x_k = 127 * sign(w_k)` (`m = 2,210,816`), requiring an explicit input-norm guard at encryption.
+     shows why the dense `K = 17408, L = 1` Everyday80 chooser moves from four to five planes.
 3. **Exact Mod-`Q` Hint Linearity (`crt_partials_eq_mod_q_hint`) & Lossless `int16 + Outlier` Packing (`pack_i16_lossless`)**.
 -/
 
@@ -142,6 +143,10 @@ def minSecureDLwe : SecurityLevel → Nat → Nat
   | .everyday80, 9 => 2624
   | _, _ => 0
 
+/-- Successful branch of `cmlwe_d_lwe_refusal`, including invalid plane counts. -/
+def dimensionAccepted (sec : SecurityLevel) (planes d : Nat) : Bool :=
+  decide (1 ≤ planes ∧ planes ≤ 9 ∧ minSecureDLwe sec planes ≤ d ∧ d % 16 = 0)
+
 def modulusOfPlanes : Nat → Nat
   | 4 => Q4
   | 5 => Q5
@@ -209,21 +214,26 @@ def std128_k17408_l1  : DeployedRow := ⟨.standard128, 5, 2560, 17408,   1, 13,
 def std128_k5120_l12  : DeployedRow := ⟨.standard128, 5, 2560,  5120,  12, 16,  2942659, 80, 16, 64, 3, true⟩
 def std128_k6144_l12  : DeployedRow := ⟨.standard128, 5, 2560,  6144,  12, 16,  2942659, 80, 16, 64, 3, true⟩
 def std128_k17408_l12 : DeployedRow := ⟨.standard128, 5, 2560, 17408,  12, 16,  2942659, 80, 16, 64, 3, true⟩
+def std128_k5120_l16  : DeployedRow := ⟨.standard128, 5, 2560,  5120,  16, 16,  2942659, 80, 16, 64, 3, true⟩
+def std128_k6144_l16  : DeployedRow := ⟨.standard128, 5, 2560,  6144,  16, 16,  2942659, 80, 16, 64, 3, true⟩
+def std128_k17408_l16 : DeployedRow := ⟨.standard128, 6, 2560, 17408,  16, 17, 35373056, 80, 16, 64, 3, true⟩
 def std128_k5120_l127 : DeployedRow := ⟨.standard128, 6, 2560,  5120, 127, 19, 82580480, 80, 16, 64, 3, true⟩
 def std128_k6144_l127 : DeployedRow := ⟨.standard128, 6, 2560,  6144, 127, 19, 83497988, 80, 16, 64, 3, true⟩
 def std128_k17408_l127 : DeployedRow := ⟨.standard128, 6, 2560, 17408, 127, 20, 41748993, 80, 16, 64, 3, true⟩
 
 /-- Deployed `Everyday80` rows (`K ∈ {5120, 6144, 17408}`, `L ∈ {1, 12, 16, 127}`,
-    `4` planes at `L = 1`, `5` planes at `L ≤ 16`, `6` planes at `L = 127`,
+    Plane count depends on both the width and the group scale, with
     `P < 2^-52` per entry, `P < 2^-36` union over `2^16`, 2-probe single-prime `p61` at 4/5 planes
     and automatic dual-prime `(p61, M61)` fallback at 6 planes). -/
 def ev80_k5120_l1    : DeployedRow := ⟨.everyday80, 4, 1216,  5120,   1, 12,   205599, 52, 16, 36, 2, false⟩
 def ev80_k6144_l1    : DeployedRow := ⟨.everyday80, 4, 1216,  6144,   1, 12,   205599, 52, 16, 36, 2, false⟩
-def ev80_k17408_l1   : DeployedRow := ⟨.everyday80, 4, 1216, 17408,   1, 12,   205599, 52, 16, 36, 2, false⟩
+def ev80_k17408_l1   : DeployedRow := ⟨.everyday80, 5, 1472, 17408,   1, 12,  2210816, 52, 16, 36, 2, false⟩
 def ev80_k5120_l12   : DeployedRow := ⟨.everyday80, 5, 1472,  5120,  12, 15,  5885320, 52, 16, 36, 2, false⟩
 def ev80_k6144_l12   : DeployedRow := ⟨.everyday80, 5, 1472,  6144,  12, 15,  5885320, 52, 16, 36, 2, false⟩
 def ev80_k17408_l12  : DeployedRow := ⟨.everyday80, 5, 1472, 17408,  12, 16,  2942659, 52, 16, 36, 2, false⟩
-def ev80_k17408_l16  : DeployedRow := ⟨.everyday80, 5, 1472, 17408,  16, 16,  2942659, 52, 16, 36, 2, false⟩
+def ev80_k5120_l16   : DeployedRow := ⟨.everyday80, 5, 1472,  5120,  16, 16,  2942659, 52, 16, 36, 2, false⟩
+def ev80_k6144_l16   : DeployedRow := ⟨.everyday80, 5, 1472,  6144,  16, 16,  2942659, 52, 16, 36, 2, false⟩
+def ev80_k17408_l16  : DeployedRow := ⟨.everyday80, 6, 1792, 17408,  16, 16, 35373056, 52, 16, 36, 2, true⟩
 def ev80_k5120_l127  : DeployedRow := ⟨.everyday80, 6, 1792,  5120, 127, 19, 82580480, 52, 16, 36, 2, true⟩
 def ev80_k6144_l127  : DeployedRow := ⟨.everyday80, 6, 1792,  6144, 127, 19, 83497988, 52, 16, 36, 2, true⟩
 def ev80_k17408_l127 : DeployedRow := ⟨.everyday80, 6, 1792, 17408, 127, 19, 83497988, 52, 16, 36, 2, true⟩
@@ -231,14 +241,16 @@ def ev80_k17408_l127 : DeployedRow := ⟨.everyday80, 6, 1792, 17408, 127, 19, 8
 def allStandard128Rows : List DeployedRow :=
   [std128_k5120_l1, std128_k6144_l1, std128_k17408_l1,
    std128_k5120_l12, std128_k6144_l12, std128_k17408_l12,
+   std128_k5120_l16, std128_k6144_l16, std128_k17408_l16,
    std128_k5120_l127, std128_k6144_l127, std128_k17408_l127]
 
 def allEveryday80SinglePrimeRows : List DeployedRow :=
   [ev80_k5120_l1, ev80_k6144_l1, ev80_k17408_l1,
-   ev80_k5120_l12, ev80_k6144_l12, ev80_k17408_l12, ev80_k17408_l16]
+   ev80_k5120_l12, ev80_k6144_l12, ev80_k17408_l12,
+   ev80_k5120_l16, ev80_k6144_l16]
 
 def allEveryday80DualFallbackRows : List DeployedRow :=
-  [ev80_k5120_l127, ev80_k6144_l127, ev80_k17408_l127]
+  [ev80_k17408_l16, ev80_k5120_l127, ev80_k6144_l127, ev80_k17408_l127]
 
 /-- Every deployed `Standard128` row satisfies `DeployedRow.Valid` (LWE dim, rounding window,
     Bernstein `< 2^-80` per entry / `< 2^-64` union, and `(p61, M61)` settlement range). -/
@@ -252,11 +264,25 @@ theorem all_everyday80_single_prime_rows_valid :
     ∀ r ∈ allEveryday80SinglePrimeRows, r.Valid ∧ r.useDualM61 = false ∧ r.settleProbes = 2 := by
   decide
 
-/-- Every deployed `Everyday80` 6-plane (`L = 127`) row satisfies `DeployedRow.Valid` with
+/-- Every deployed `Everyday80` 6-plane row satisfies `DeployedRow.Valid` with
     dual-prime `(p61, M61)` fallback (`2 * totalBound < p61 * M61`, 2 probes each). -/
 theorem all_everyday80_dual_fallback_rows_valid :
     ∀ r ∈ allEveryday80DualFallbackRows, r.Valid ∧ r.useDualM61 = true ∧ r.settleProbes = 2 := by
   decide
+
+/-- Cross-check the dense `choose_params_3pc` table against the integer parts of
+the chooser and the ciphertext-lift branch. The weight-scanning API uses the
+observed norms of each quantized matrix and can select a different row. -/
+theorem dense_chooser_windows_and_probes :
+    let rows := allStandard128Rows ++ allEveryday80SinglePrimeRows ++ allEveryday80DualFallbackRows
+    rows.length = 24 ∧
+    (∀ sec ∈ [SecurityLevel.standard128, .everyday80], ∀ k ∈ [5120, 6144, 17408],
+      ∀ scale ∈ [1, 12, 16, 127], rows.any (fun r => r.sec == sec && r.k == k && r.L == scale)) ∧
+    ∀ r ∈ rows, dimensionAccepted r.sec r.nPlanes r.dLwe = true ∧
+      r.dLwe = minSecureDLwe r.sec r.nPlanes ∧
+      r.mBias = min (127 * r.colL1) (((r.h - r.delta / 2) / r.delta - 1) / 2) ∧
+      14 * r.colL1 ≤ r.mBias ∧
+      r.useDualM61 = !(decide (r.sec = .everyday80 ∧ 2 * r.totalBound < p61)) := by decide
 
 /-! ## 3. Deployed Row -> Exact Joint-Rounding Reduction -/
 
@@ -299,6 +325,21 @@ theorem deployed_row_joint_round_exact (r : DeployedRow) (hv : r.Valid)
     omega
   apply joint_round_exact (r.h : Int) (r.quarter : Int) (r.mBias : Int) m e r_lo bit r_low b hqpos
     (by omega) (by omega) (by omega) hwin hr0 hr1 hbit hl0 hl1 hb
+
+/-- Feed the squared, integer Cauchy–Schwarz guard into the deployed decoder.
+The hypothesis uses the exact norms of this input and weight column. -/
+theorem joint_round_exact_of_squared_norm_guard (r : DeployedRow) (hv : r.Valid)
+    (x w : Fin r.k → Int) (e r_lo bit r_low b : Int)
+    (hGuard : MaxFreeSoftmax.sqn r.k x * MaxFreeSoftmax.sqn r.k w ≤ (r.mBias : Int) * r.mBias)
+    (he : e.natAbs ≤ r.tau) (hr0 : 0 ≤ r_lo) (hr1 : r_lo < (r.h : Int))
+    (hbit : bit = 0 ∨ bit = 1) (hl0 : 0 ≤ r_low) (hl1 : r_low < 2 * (r.quarter : Int))
+    (hb : b = 0 ∨ b = 1) :
+    let m := MaxFreeSoftmax.dotZ r.k x w
+    jointOut (r.h : Int) (r.quarter : Int) (r.mBias : Int) r_lo bit r_low b
+      (offsetPhase (r.quarter : Int) (r.mBias : Int) m e) = m := by
+  have h := Int.le_trans (MaxFreeSoftmax.cauchy_schwarz r.k x w) hGuard
+  obtain ⟨lo, hi⟩ := MaxFreeSoftmax.abs_le_of_sq_le _ _ (Int.natCast_nonneg _) h
+  exact deployed_row_joint_round_exact r hv _ e r_lo bit r_low b he lo hi hr0 hr1 hbit hl0 hl1 hb
 
 /-! ## 4. Single-Prime `p61` & Dual-Prime `(p61, M61)` Freivalds Settlement Threshold Theorems -/
 
@@ -364,18 +405,17 @@ theorem everyday80_single_prime_row_lt_2pow_neg121 {m n : Nat}
   · rw [h0, Nat.zero_mul]; exact hpos
   · exact Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left two_pow_121_lt_p61_sq hc) hcnt
 
-/-- **Dual-prime 2-probe fallback soundness (`Everyday80` 6-plane rows)**:
-    When `2 * totalBound < p61 * m61` and `2` independent probes are checked over BOTH `p61` and `m61`,
-    any forgery passes on at most a `m61^-2 < 2^-121` fraction of `(p61^2 × m61^2)^n` probe tuples. -/
-theorem dual_prime_two_probe_settlement_sound {m l n : Nat}
+/-- C++ checks the same number of columns over both primes in a dual-prime lift. -/
+theorem dual_prime_probe_settlement_sound {m l n : Nat}
+    (s bits : Nat) (hpBits : 2 ^ bits < p61 ^ s) (hmBits : 2 ^ bits < m61 ^ s)
     (H Q zmax l1 : Nat) (Bc : DarkPouw.Mat Int m l) (W : DarkPouw.Mat Int l n) (Yc Z : DarkPouw.Mat Int m n)
     (hB : ∀ i t, (Bc i t).natAbs ≤ H) (hY : ∀ i j, (Yc i j).natAbs ≤ H)
     (hZ : ∀ i j, (Z i j).natAbs ≤ zmax) (hW : ∀ j, sumFinNat l (fun t => (W t j).natAbs) ≤ l1)
     (hT : 2 * (H * l1 + H + Q * zmax) < p61 * m61)
     (hne : ∃ i j, Yc i j + (Q : Int) * Z i j ≠ (Bc * W) i j) :
-    (tupleCount p61 n 2 (allProbes (legAccept p61 Bc W (fun i j => Yc i j + (Q : Int) * Z i j)) 2) *
-     tupleCount m61 n 2 (allProbes (legAccept m61 Bc W (fun i j => Yc i j + (Q : Int) * Z i j)) 2)) * 2 ^ 121
-      < p61 ^ (n * 2) * m61 ^ (n * 2) := by
+    (tupleCount p61 n s (allProbes (legAccept p61 Bc W (fun i j => Yc i j + (Q : Int) * Z i j)) s) *
+     tupleCount m61 n s (allProbes (legAccept m61 Bc W (fun i j => Yc i j + (Q : Int) * Z i j)) s)) * 2 ^ bits
+      < p61 ^ (n * s) * m61 ^ (n * s) := by
   obtain ⟨i0, j0, hij⟩ := hne
   let X : DarkPouw.Mat Int m n := fun i j => Yc i j + (Q : Int) * Z i j
   have hAW : ((Bc * W) i0 j0).natAbs ≤ H * l1 :=
@@ -389,7 +429,7 @@ theorem dual_prime_two_probe_settlement_sound {m l n : Nat}
     have := hY i0 j0; have := Nat.mul_le_mul_left Q (hZ i0 j0); omega
   have hlt : (X i0 j0 - (Bc * W) i0 j0).natAbs < p61 * m61 := by
     have := Int.natAbs_sub_le (X i0 j0) ((Bc * W) i0 j0); omega
-  have hcop : Nat.Coprime p61 m61 := by decide
+  have hcop := p61_m61_coprime
   have hndvd : ¬ ((p61 : Nat) : Int) ∣ X i0 j0 - (Bc * W) i0 j0 ∨
                ¬ ((m61 : Nat) : Int) ∣ X i0 j0 - (Bc * W) i0 j0 := by
     by_cases hp : ((p61 : Nat) : Int) ∣ X i0 j0 - (Bc * W) i0 j0
@@ -401,57 +441,59 @@ theorem dual_prime_two_probe_settlement_sound {m l n : Nat}
       have := Nat.le_of_dvd hpos hboth
       omega
     · exact Or.inl hp
-  have hp_triv : tupleCount p61 n 2 (allProbes (legAccept p61 Bc W X) 2) ≤ p61 ^ (n * 2) :=
-    tupleCount_le_total p61 n 2 (allProbes (legAccept p61 Bc W X) 2)
-  have hm_triv : tupleCount m61 n 2 (allProbes (legAccept m61 Bc W X) 2) ≤ m61 ^ (n * 2) :=
-    tupleCount_le_total m61 n 2 (allProbes (legAccept m61 Bc W X) 2)
-  have hpos : 0 < p61 ^ (n * 2) * m61 ^ (n * 2) :=
+  have hp_triv : tupleCount p61 n s (allProbes (legAccept p61 Bc W X) s) ≤ p61 ^ (n * s) :=
+    tupleCount_le_total p61 n s (allProbes (legAccept p61 Bc W X) s)
+  have hm_triv : tupleCount m61 n s (allProbes (legAccept m61 Bc W X) s) ≤ m61 ^ (n * s) :=
+    tupleCount_le_total m61 n s (allProbes (legAccept m61 Bc W X) s)
+  have hpos : 0 < p61 ^ (n * s) * m61 ^ (n * s) :=
     Nat.mul_pos (Nat.pow_pos (by decide)) (Nat.pow_pos (by decide))
-  rcases Nat.eq_zero_or_pos (tupleCount p61 n 2 (allProbes (legAccept p61 Bc W X) 2) *
-      tupleCount m61 n 2 (allProbes (legAccept m61 Bc W X) 2)) with h0 | hc
+  rcases Nat.eq_zero_or_pos (tupleCount p61 n s (allProbes (legAccept p61 Bc W X) s) *
+      tupleCount m61 n s (allProbes (legAccept m61 Bc W X) s)) with h0 | hc
   · rw [h0, Nat.zero_mul]; exact hpos
   · rcases hndvd with hnp | hnm
-    · have hleg := tupleCount_allProbes_le p61 n _
-        (leg_count_mul_le (by decide) p61_is_prime Bc W X i0 j0 hnp) 2
-      have hmul : (tupleCount p61 n 2 (allProbes (legAccept p61 Bc W X) 2) *
-          tupleCount m61 n 2 (allProbes (legAccept m61 Bc W X) 2)) * p61 ^ 2
-          ≤ p61 ^ (n * 2) * m61 ^ (n * 2) := by
-        have e : (tupleCount p61 n 2 (allProbes (legAccept p61 Bc W X) 2) *
-            tupleCount m61 n 2 (allProbes (legAccept m61 Bc W X) 2)) * p61 ^ 2
-            = (tupleCount p61 n 2 (allProbes (legAccept p61 Bc W X) 2) * p61 ^ 2) *
-              tupleCount m61 n 2 (allProbes (legAccept m61 Bc W X) 2) := by
-          rw [Nat.mul_right_comm]
-        rw [e]; exact Nat.mul_le_mul hleg hm_triv
-      exact Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left two_pow_121_lt_p61_sq hc) hmul
-    · have hleg := tupleCount_allProbes_le m61 n _
-        (leg_count_mul_le (by decide) m61_is_prime Bc W X i0 j0 hnm) 2
-      have hmul : (tupleCount p61 n 2 (allProbes (legAccept p61 Bc W X) 2) *
-          tupleCount m61 n 2 (allProbes (legAccept m61 Bc W X) 2)) * m61 ^ 2
-          ≤ p61 ^ (n * 2) * m61 ^ (n * 2) := by
-        rw [Nat.mul_assoc]; exact Nat.mul_le_mul hp_triv hleg
-      exact Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left two_pow_121_lt_m61_sq hc) hmul
+    · have hleg := leg_k_count_mul_le (by decide) p61_is_prime Bc W X i0 j0 hnp s
+      apply Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left hpBits hc)
+      rw [Nat.mul_right_comm]
+      exact Nat.mul_le_mul hleg hm_triv
+    · have hleg := leg_k_count_mul_le (by decide) m61_is_prime Bc W X i0 j0 hnm s
+      apply Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left hmBits hc)
+      rw [Nat.mul_assoc]
+      exact Nat.mul_le_mul hp_triv hleg
 
-/-- **Standard128 3-probe dual-prime settlement soundness (`≤ m61^-3 < 2^-182`)**:
-    Instantiates `SettlementSoundness.settle_q5_lift_sound` directly on EVERY deployed `Standard128` row. -/
+/-- **Dual-prime 2-probe fallback soundness (`Everyday80` 6-plane rows)**:
+    When `2 * totalBound < p61 * m61` and `2` independent probes are checked over BOTH `p61` and `m61`,
+    any forgery passes on at most a `p61^-2 < 2^-121` fraction of `(p61^2 × m61^2)^n` probe tuples. -/
+theorem dual_prime_two_probe_settlement_sound {m l n : Nat}
+    (H Q zmax l1 : Nat) (Bc : DarkPouw.Mat Int m l) (W : DarkPouw.Mat Int l n) (Yc Z : DarkPouw.Mat Int m n)
+    (hB : ∀ i t, (Bc i t).natAbs ≤ H) (hY : ∀ i j, (Yc i j).natAbs ≤ H)
+    (hZ : ∀ i j, (Z i j).natAbs ≤ zmax) (hW : ∀ j, sumFinNat l (fun t => (W t j).natAbs) ≤ l1)
+    (hT : 2 * (H * l1 + H + Q * zmax) < p61 * m61)
+    (hne : ∃ i j, Yc i j + (Q : Int) * Z i j ≠ (Bc * W) i j) :
+    (tupleCount p61 n 2 (allProbes (legAccept p61 Bc W (fun i j => Yc i j + (Q : Int) * Z i j)) 2) *
+     tupleCount m61 n 2 (allProbes (legAccept m61 Bc W (fun i j => Yc i j + (Q : Int) * Z i j)) 2)) * 2 ^ 121
+      < p61 ^ (n * 2) * m61 ^ (n * 2) :=
+  dual_prime_probe_settlement_sound 2 121 two_pow_121_lt_p61_sq two_pow_121_lt_m61_sq
+    H Q zmax l1 Bc W Yc Z hB hY hZ hW hT hne
+
+/-- **Standard128 3-probe dual-prime settlement soundness (`≤ p61^-3 < 2^-182`)**:
+    The ciphertext-lift verifier samples three columns in each field. -/
 theorem standard128_row_settlement_sound {m n : Nat}
     (r : DeployedRow) (hr : r ∈ allStandard128Rows)
     (Bc : DarkPouw.Mat Int m r.k) (W : DarkPouw.Mat Int r.k n) (Yc Z : DarkPouw.Mat Int m n)
     (hB : ∀ i t, (Bc i t).natAbs ≤ r.h) (hY : ∀ i j, (Yc i j).natAbs ≤ r.h)
     (hZ : ∀ i j, (Z i j).natAbs ≤ r.zMax) (hW : ∀ j, sumFinNat r.k (fun t => (W t j).natAbs) ≤ r.colL1)
     (hne : ∃ i j, Yc i j + (r.q : Int) * Z i j ≠ (Bc * W) i j) :
-    settleAcceptCount Bc W (fun i j => Yc i j + (r.q : Int) * Z i j) * 2 ^ 182
-      < p61 ^ (n * 5) * m61 ^ (n * 3) := by
+    let X := fun i j => Yc i j + (r.q : Int) * Z i j
+    (tupleCount p61 n 3 (allProbes (legAccept p61 Bc W X) 3) *
+     tupleCount m61 n 3 (allProbes (legAccept m61 Bc W X) 3)) * 2 ^ 182
+      < p61 ^ (n * 3) * m61 ^ (n * 3) := by
   have ⟨hval, hdual, _⟩ := all_standard128_rows_valid r hr
   have hT : 2 * (r.h * r.colL1 + r.h + r.q * r.zMax) < p61 * m61 := by
     have h9 := hval.2.2.2.2.2.2.2.2
     rw [hdual] at h9
     simpa [DeployedRow.totalBound, totalBoundOf, DeployedRow.h, DeployedRow.zMax] using h9
-  have hcnt := settle_q5_lift_sound r.h r.q r.zMax r.colL1 Bc W Yc Z hB hY hZ hW hT hne
-  have hpos : 0 < p61 ^ (n * 5) * m61 ^ (n * 3) :=
-    Nat.mul_pos (Nat.pow_pos (by decide)) (Nat.pow_pos (by decide))
-  rcases Nat.eq_zero_or_pos (settleAcceptCount Bc W (fun i j => Yc i j + (r.q : Int) * Z i j)) with h0 | hc
-  · rw [h0, Nat.zero_mul]; exact hpos
-  · exact Nat.lt_of_lt_of_le (Nat.mul_lt_mul_of_pos_left two_pow_182_lt_m61_cube hc) hcnt
+  exact dual_prime_probe_settlement_sound 3 182 (by decide) two_pow_182_lt_m61_cube
+    r.h r.q r.zMax r.colL1 Bc W Yc Z hB hY hZ hW hT hne
 
 /-- **Concrete Falsifier (`overflows_single_prime_p61_at_q6_k17408_l127`)**:
     At `Everyday80` with `6` planes (`Q6 = 175,107,974,924,611`, `K = 17408`, `L = 127`):
@@ -484,19 +526,14 @@ theorem overflows_single_prime_p61_at_q6_k17408_l127 :
         have heq : Yc i j + (Q6 : Int) * Zw i j = (p61 : Int) := by decide
         rw [heq]; exact Int.dvd_refl _)
 
-/-- **Falsifier (`aligned_activation_exceeds_bernstein_mbias_at_q4_k17408`)**:
-    In `choose_params_3pc` / `plan_base_round`, sizing `m_bias` via a Bernstein heuristic on `X * W`
-    yields `m_bias = 205,599` at `Everyday80, Q4, K = 17408, L = 1`, which is strictly smaller than
-    the worst-case aligned dot product `m = 127 * 17408 = 2,210,816`. At `m = 2,210,816` with zero
-    noise and zero dealer pad, `offsetPhase` overflows `H4` and `jointOut` returns the wrong integer!
-    This proves an encryption-side input norm guard (`||X_t||_2 * sqrt(col_l2sq_max) ≤ m_bias` or
-    `l1_m ≤ m_bias`) is required for worst-case activation correctness. -/
+/-- A four-plane envelope at width 17408 would lose the aligned dot product.
+The dense Everyday80 chooser moves this case to five planes. -/
 theorem aligned_activation_exceeds_bernstein_mbias_at_q4_k17408 :
-    ev80_k17408_l1.mBias < 127 * ev80_k17408_l1.colL1 ∧
-    (H4 : Int) ≤ offsetPhase (ev80_k17408_l1.quarter : Int) (ev80_k17408_l1.mBias : Int) 2210816 0 ∧
-    jointOut (H4 : Int) (ev80_k17408_l1.quarter : Int) (ev80_k17408_l1.mBias : Int) 0 0 0 0
-      (offsetPhase (ev80_k17408_l1.quarter : Int) (ev80_k17408_l1.mBias : Int) 2210816 0) ≠ 2210816 := by
-  decide
+    let q4Bias := ((H4 - 4096 / 2) / 4096 - 1) / 2
+    q4Bias < 127 * ev80_k17408_l1.colL1 ∧
+    jointOut (H4 : Int) 1024 (q4Bias : Int) 0 0 0 0
+      (offsetPhase 1024 (q4Bias : Int) 2210816 0) ≠ 2210816 ∧
+    ev80_k17408_l1.nPlanes = 5 ∧ ev80_k17408_l1.mBias = 2210816 := by decide
 
 /-! ## 5. Exact Mod-`Q` Hint Linearity (`crt_partials_eq_mod_q_hint`) -/
 
@@ -725,5 +762,23 @@ theorem pack_i16_dot_lossless (a u : Nat → Int) :
       rw [ite_eq_right_iff.mpr (fun h => absurd h hfit), hc, outlierDot_append]
       simp only [outlierDot, Int.mul_zero, Int.add_zero]
       omega
+
+#audit_hfhss_theorem dense_chooser_windows_and_probes
+/-- info: 'Hfhss.BernsteinAndEveryday80.dense_chooser_windows_and_probes' does not depend on any axioms -/
+#guard_msgs in
+#print axioms dense_chooser_windows_and_probes
+#audit_hfhss_theorem joint_round_exact_of_squared_norm_guard
+#audit_hfhss_theorem dual_prime_probe_settlement_sound
+#audit_hfhss_theorem standard128_row_settlement_sound
+/-- info: 'Hfhss.BernsteinAndEveryday80.joint_round_exact_of_squared_norm_guard' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms joint_round_exact_of_squared_norm_guard
+/-- info: 'Hfhss.BernsteinAndEveryday80.dual_prime_probe_settlement_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms dual_prime_probe_settlement_sound
 
 end Hfhss.BernsteinAndEveryday80

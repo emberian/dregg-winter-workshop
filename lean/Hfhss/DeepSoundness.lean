@@ -1,3 +1,4 @@
+import Hfhss.Tactics
 import Hfhss.Riesel61
 import Hfhss.TracedMatrixHss
 
@@ -30,6 +31,9 @@ zero `Lean.ofReduceBool`, zero custom `axiom` declarations) of:
      constructive finite-field instances `Fp61` (`|E| = p61`), `Fp61Sq = GF(p61)[U]/(U^2 - 3)`
      (`|E| = p61^2 > 2^121`), and `Fp61Ext5 = GF(p61)[X]/(X^5 - X - 5)` (`|E| = p61^5 > 2^304`,
      proved irreducible via Fermat-Lagrange permutation product + Rabin-Bezout certificates).
+   - The projection experiment below checks a fixed witness directly. The Rust epoch verifier
+     instead batches reverse-time adjoint factors and checks a quadratic sumcheck. Its arithmetic
+     uses the five-limb product related to the reducer below.
    - Post-commitment soundness of projected epoch verification across `(S_0..S_T, k_t, u_t, p_t, q_t, y_t)`:
      - Uniform random vector `r ∈ E^d`: soundness error `≤ 1 / |E|` (`< 2^{-304}` over `Fp61Ext5`,
        `< 2^{-121}` over `Fp61Sq`), independent of `d` and `T`.
@@ -3920,6 +3924,119 @@ theorem reduce_p61_u128_and_lazy_guard_bounds :
     change x = (l + h * 18014398509481984 - h) + 2287828610704211969 * h
     omega
   conv => rhs; rw [hx_eq, Nat.add_mul_mod_self_left]
+
+/-- The coefficient view used by the two five-limb loops in `epoch::Ext::times`.
+Coefficients outside the stored range contribute zero. -/
+def epochCoeff (a : Fp61Ext5) : Nat → Nat
+  | 0 => a.c0.val | 1 => a.c1.val | 2 => a.c2.val | 3 => a.c3.val | 4 => a.c4.val
+  | _ => 0
+
+private theorem epochCoeff_lt (a : Fp61Ext5) (i : Nat) : epochCoeff a i < p61 := by
+  match i with
+  | 0 => exact a.c0.isLt
+  | 1 => exact a.c1.isLt
+  | 2 => exact a.c2.isLt
+  | 3 => exact a.c3.isLt
+  | 4 => exact a.c4.isLt
+  | _ + 5 => exact p61_pos
+
+/-- Accumulator `c[k]` after the first `rows` iterations of the outer loop. -/
+def epochDiagonal (a b : Fp61Ext5) (k : Nat) : Nat → Nat
+  | 0 => 0
+  | i + 1 => epochDiagonal a b k i +
+      (if i ≤ k then epochCoeff a i * epochCoeff b (k - i) else 0)
+
+private theorem epochDiagonal_bound (a b : Fp61Ext5) (k n : Nat) :
+    epochDiagonal a b k n ≤ n * (p61 * p61) := by
+  induction n with
+  | zero => exact Nat.le_refl _
+  | succ i ih =>
+    rw [epochDiagonal, Nat.succ_mul]
+    apply Nat.add_le_add ih
+    split
+    · exact Nat.mul_le_mul (Nat.le_of_lt (epochCoeff_lt a i)) (Nat.le_of_lt (epochCoeff_lt b _))
+    · exact Nat.zero_le _
+
+/-- Rust reduces each of the nine accumulators once before folding powers 8
+through 5. Every partial sum fits the `u128` accumulator. -/
+theorem epoch_diagonal_reduce_exact (a b : Fp61Ext5) (k n : Nat) (hn : n ≤ 5) :
+    epochDiagonal a b k n < 2 ^ 128 ∧
+    reduceP61U128 (epochDiagonal a b k n) = epochDiagonal a b k n % p61 := by
+  have bound := Nat.le_trans (epochDiagonal_bound a b k n) (Nat.mul_le_mul_right (p61 * p61) hn)
+  have fits : 5 * (p61 * p61) < 2 ^ 128 := by hfhss_bound [p61_eq_dec]
+  have hlt := Nat.lt_of_le_of_lt bound fits
+  exact ⟨hlt, reduce_p61_u128_and_lazy_guard_bounds.2.2.2 _ hlt⟩
+
+/-- One descending reduction step of `Ext::times` for `X^5 = X + 5`.
+Only the five returned coefficients matter after the final step. -/
+private def epochFoldHigh (r : Nat → Nat) (k i : Nat) : Nat :=
+  if i = k - 4 then (r i + r k) % p61 else
+  if i = k - 5 then (r i + 5 * r k) % p61 else r i
+
+def epochProductCoeff (a b : Fp61Ext5) (i : Fin 5) : Nat :=
+  let r := fun k => reduceP61U128 (epochDiagonal a b k 5)
+  epochFoldHigh (epochFoldHigh (epochFoldHigh (epochFoldHigh r 8) 7) 6) 5 i.val
+
+/-- The nine-accumulator Rust convolution and its descending fold implement the
+same five output coefficients as the multiplication used by the field proofs. -/
+theorem epoch_product_agrees (a b : Fp61Ext5) (i : Fin 5) :
+    epochProductCoeff a b i = epochCoeff (mulFp61Ext5 a b) i.val := by
+  have red (k : Nat) := (epoch_diagonal_reduce_exact a b k 5 (Nat.le_refl _)).2
+  match i with
+  | ⟨0, _⟩ | ⟨1, _⟩ | ⟨2, _⟩ | ⟨3, _⟩ | ⟨4, _⟩ =>
+    simp only [epochProductCoeff, epochFoldHigh, red]
+    simp [epochDiagonal, epochCoeff, mulFp61Ext5,
+      Nat.add_mod_mod, Nat.mod_add_mod, Nat.add_assoc, Nat.add_comm,
+      Nat.add_left_comm] <;> hfhss_bound [p61_eq_dec]
+
+/-- The three evaluations sent by `ProductSum::polynomial` and the verifier's
+subsequent challenge. Each evaluation consists of five canonical p61 limbs. -/
+structure EpochRound where
+  atZero : Fp61Ext5
+  atOne : Fp61Ext5
+  atTwo : Fp61Ext5
+  challenge : Fp61Ext5
+
+/-- `epoch::check_round` interpolates the quadratic at the fresh challenge. -/
+def EpochRound.next (p : EpochRound) : Fp61Ext5 :=
+  let diff := subFp61Ext5 p.atTwo (addFp61Ext5 p.atOne p.atOne)
+  let twice := addFp61Ext5 diff p.atZero
+  let half : Fp61 := ⟨(p61 + 1) / 2, by hfhss_bound [p61_eq_dec]⟩
+  let scale := fp61Field.mul half
+  let second := Fp61Ext5.mk (scale twice.c0) (scale twice.c1) (scale twice.c2)
+    (scale twice.c3) (scale twice.c4)
+  let linear := subFp61Ext5 p.atOne p.atZero
+  let shift := subFp61Ext5 p.challenge oneFp61Ext5
+  addFp61Ext5 p.atZero (mulFp61Ext5 p.challenge (addFp61Ext5 linear (mulFp61Ext5 shift second)))
+
+/-- The round guard, rejection propagation and terminal comparison in
+`adjoint_sumcheck` for a shared sequence of round messages and challenges. -/
+def epochReplay (terminal : Fp61Ext5) : List EpochRound → Fp61Ext5 → Bool
+  | [], claim => decide (claim = terminal)
+  | p :: ps, claim => decide (addFp61Ext5 p.atZero p.atOne = claim) && epochReplay terminal ps p.next
+
+/-- The same transcript can certify at most one initial adjoint claim, including
+the zero-round path when the factor table already has one entry. -/
+theorem epoch_replay_binds_claim (terminal x y : Fp61Ext5) (rounds : List EpochRound)
+    (hx : epochReplay terminal rounds x = true) (hy : epochReplay terminal rounds y = true) : x = y := by
+  cases rounds with
+  | nil => exact (of_decide_eq_true hx).trans (of_decide_eq_true hy).symm
+  | cons p ps =>
+    exact (of_decide_eq_true (Bool.and_eq_true_iff.mp hx).1).symm.trans
+      (of_decide_eq_true (Bool.and_eq_true_iff.mp hy).1)
+
+#audit_hfhss_theorem epoch_replay_binds_claim
+/-- info: 'Hfhss.epoch_replay_binds_claim' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms epoch_replay_binds_claim
+#audit_hfhss_theorem epoch_diagonal_reduce_exact
+#audit_hfhss_theorem epoch_product_agrees
+/-- info: 'Hfhss.epoch_diagonal_reduce_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms epoch_diagonal_reduce_exact
+/-- info: 'Hfhss.epoch_product_agrees' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms epoch_product_agrees
 
 /-- **Theorem 4c (`ovf127_prefold_sound_and_no_wrap`)**:
     Hardware Stage-3 `ovf == 127` pre-fold certificate for `rtl/p61_systolic_pe.v`:

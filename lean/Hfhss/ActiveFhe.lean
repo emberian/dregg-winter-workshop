@@ -1,3 +1,4 @@
+import Hfhss.Tactics
 import Lean
 import Hfhss.AuthenticatedShares
 
@@ -375,6 +376,52 @@ every prime factor `p`, and modulo a prime `p` with `e_j ≢ 0` the accepted key
 def dotInt : List Int → List Int → Int
   | x :: xs, y :: ys => x * y + dotInt xs ys
   | _, _ => 0
+
+/-- One output lane of `coheld5::zq::matmul`. The verifier supplies a
+canonical row of the published partial and one strided column of its key.
+Model the width of the accumulator at every multiply-add. -/
+def coheldDotU128 : List (Fin 771400770593) → List (Fin 771400770593) → Nat → Nat
+  | x :: xs, y :: ys, acc => coheldDotU128 xs ys ((acc + x.val * y.val) % 2 ^ 128)
+  | _, _, acc => acc
+
+private theorem coheldDotU128_exact (xs ys : List (Fin 771400770593)) (acc : Nat)
+    (h : acc + xs.length * (771400770593 * 771400770593) < 2 ^ 128) :
+    (coheldDotU128 xs ys acc : Int) =
+      (acc : Int) + dotInt (xs.map (fun x => (x.val : Int))) (ys.map (fun y => (y.val : Int))) := by
+  induction xs generalizing ys acc with
+  | nil => simp [coheldDotU128, dotInt]
+  | cons x xs ih =>
+    cases ys with
+    | nil => simp [coheldDotU128, dotInt]
+    | cons y ys =>
+      have hxy := Nat.mul_le_mul (Nat.le_of_lt x.isLt) (Nat.le_of_lt y.isLt)
+      rw [List.length_cons, Nat.succ_mul xs.length] at h
+      have next : acc + x.val * y.val + xs.length * (771400770593 * 771400770593) < 2 ^ 128 := by omega
+      have fits : acc + x.val * y.val < 2 ^ 128 := by omega
+      simp only [coheldDotU128, Nat.mod_eq_of_lt fits, ih ys _ next, List.map_cons, dotInt,
+        Int.natCast_add, Int.natCast_mul, Int.add_assoc]
+
+/-- The kernel reduces once at the end. The Rust inner-dimension check
+`inner < 1 << 40` suffices for every one of the eight fingerprint columns. -/
+theorem verify_partial_fingerprint_arithmetic {n : Nat} (hn : n < 2 ^ 40)
+    (row : Fin n → Fin 771400770593) (xi : Fin n → Fin 8 → Fin 771400770593) (j : Fin 8) :
+    let xs := List.ofFn row
+    let ys := List.ofFn (fun i => xi i j)
+    ((coheldDotU128 xs ys 0 % 771400770593 : Nat) : Int) =
+      dotInt (xs.map (fun x => (x.val : Int))) (ys.map (fun y => (y.val : Int))) % 771400770593 := by
+  intro xs ys
+  have bound : 0 + xs.length * (771400770593 * 771400770593) < 2 ^ 128 := by
+    rw [show xs.length = n from List.length_ofFn]
+    omega
+  have heq := coheldDotU128_exact xs ys 0 bound
+  rw [Int.natCast_emod, heq]
+  change (0 + _) % (771400770593 : Int) = _
+  rw [Int.zero_add]
+
+#audit_hfhss_theorem verify_partial_fingerprint_arithmetic
+/-- info: 'Hfhss.ActiveFhe.verify_partial_fingerprint_arithmetic' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms verify_partial_fingerprint_arithmetic
 
 /-- As a function of the `j`-th key coordinate, the integer fingerprint is affine with slope `e_j`. -/
 theorem dotInt_set : ∀ (e ξ : List Int) (j : Nat), j < e.length → j < ξ.length →
