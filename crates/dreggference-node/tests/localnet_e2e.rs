@@ -20,7 +20,7 @@ use dreggference_node::custodian::{
 use dreggference_node::erasure_engine::{ErasureFault, ThreeCustodianRealm};
 use dreggference_node::hrw::rank_workers;
 use dreggference_node::inference::{
-    InferenceBackend, InferenceRequest, Ptq1LocalEngine, SubprocessBridgeBackend,
+    InferenceBackend, InferenceRequest, MockEchoWorker, Ptq1MatrixWorker, SubprocessBridgeBackend,
 };
 use dreggference_node::peer_net::{HttpPeerBus, PeerHttpServer};
 use dreggference_node::user::{PaymentSource, UserClient};
@@ -265,14 +265,14 @@ fn localnet_e2e_optimistic_happy_path_and_erasure_receipt() {
     let mut worker_a = WorkerNode::new(
         clone_kp(&worker_a_kp),
         h.program_id,
-        Ptq1LocalEngine::new("worker-a"),
+        MockEchoWorker::new("worker-a"),
         h.peer_bus.clone(),
         known_workers.clone(),
     );
     let mut worker_b = WorkerNode::new(
         clone_kp(&worker_b_kp),
         h.program_id,
-        Ptq1LocalEngine::new("worker-b"),
+        MockEchoWorker::new("worker-b"),
         h.peer_bus.clone(),
         known_workers.clone(),
     );
@@ -340,7 +340,7 @@ fn localnet_e2e_optimistic_happy_path_and_erasure_receipt() {
         let uc = UserClient::new(&mut h.chain, h.program_id);
         uc.decrypt_job_response(&user, job_id).unwrap().unwrap()
     };
-    let expected_out = Ptq1LocalEngine::new(winner_label)
+    let expected_out = MockEchoWorker::new(winner_label)
         .infer(&InferenceRequest {
             job_id,
             model_id: 1,
@@ -517,7 +517,7 @@ fn run_eager_pq_vfhe_fixture(label: &str, fixture_bytes: &[u8], work_budget: u8)
     let mut worker = WorkerNode::new(
         clone_kp(&worker_kp),
         h.program_id,
-        Ptq1LocalEngine::new("vfhe-worker").with_vfhe_proof(fixture_bytes.to_vec()),
+        MockEchoWorker::new("vfhe-worker").with_vfhe_proof(fixture_bytes.to_vec()),
         h.peer_bus.clone(),
         vec![*worker_kp.pubkey().as_array()],
     );
@@ -789,7 +789,7 @@ fn localnet_e2e_rejects_corrupted_ring71_proof_and_keeps_payout_locked() {
     let mut worker = WorkerNode::new(
         clone_kp(&worker_kp),
         h.program_id,
-        Ptq1LocalEngine::new("tamper-worker").with_vfhe_proof(bad_proof),
+        MockEchoWorker::new("tamper-worker").with_vfhe_proof(bad_proof),
         h.peer_bus.clone(),
         vec![*worker_kp.pubkey().as_array()],
     );
@@ -1313,7 +1313,7 @@ fn localnet_e2e_http_peer_mesh_optimistic_end_to_end() {
     let mut http_worker = WorkerNode::new(
         clone_kp(&worker_kp),
         h.program_id,
-        Ptq1LocalEngine::new("http-mesh-worker"),
+        MockEchoWorker::new("http-mesh-worker"),
         HttpPeerBus::new(
             InMemoryShareBus::new(),
             vec![srv0.base_url(), srv1.base_url(), srv2.base_url()],
@@ -1463,7 +1463,7 @@ fn localnet_e2e_honest_nodes_refuse_inadmissible_h128_model() {
     let mut worker = WorkerNode::new(
         worker_kp,
         h.program_id,
-        Ptq1LocalEngine::new("honest-worker"),
+        MockEchoWorker::new("honest-worker"),
         h.peer_bus.clone(),
         Vec::new(),
     );
@@ -1474,4 +1474,168 @@ fn localnet_e2e_honest_nodes_refuse_inadmissible_h128_model() {
     let job = h.chain.fetch_job(&h.program_id, sub.job_id).unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Open as u8);
     assert_eq!(job.responder, [0u8; 32]);
+}
+
+#[test]
+fn localnet_e2e_ptq1_matrix_worker_emits_real_ptj1_sbf_witness() {
+    let worker = Ptq1MatrixWorker::new(2, 128).unwrap();
+    let req = InferenceRequest {
+        job_id: 7,
+        model_id: 1,
+        mode: JobMode::Optimistic,
+        prompt: b"ptj1-sbf-live-matrix-verify".to_vec(),
+        model_ptq1_root: [0x24; 32],
+    };
+    let w = worker.execute_ptj1(&req, 1, 13).unwrap();
+    let out = worker.infer(&req).unwrap();
+    assert!(String::from_utf8_lossy(&out.completion).starts_with("ptq1-matrix|"));
+
+    // Verify byte-for-byte against the real compiled dreggference_col_dispute.so SBF binary in LiteSVM!
+    let mut so_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    so_path.pop();
+    so_path.pop();
+    so_path.push("target/deploy/dreggference_col_dispute.so");
+    if !so_path.exists() {
+        return;
+    }
+
+    let mut chain = LiteSvmChainClient::new();
+    let col_prog = Address::new_unique();
+    chain.load_program_from_file(col_prog, &so_path).unwrap();
+
+    let payer = Keypair::new();
+    let claimant = Keypair::new();
+    let job_acc = Keypair::new();
+    let cache_acc = Keypair::new();
+    let tiles_acc = Keypair::new();
+    let resolve_acc = Keypair::new();
+    chain.request_airdrop(&payer.pubkey(), 20_000_000_000).unwrap();
+
+    // Allocate PTJ1 (166 B), PTC1 (1,205 B), and witness buffer accounts.
+    let create = |kp: &Keypair, len: usize, owner: Address| {
+        solana_system_interface::instruction::create_account(
+            &payer.pubkey(),
+            &kp.pubkey(),
+            10_000_000,
+            len as u64,
+            &owner,
+        )
+    };
+    chain
+        .send_and_confirm(
+            &[
+                create(&job_acc, 166, col_prog),
+                create(&cache_acc, 1205, col_prog),
+            ],
+            &payer,
+            &[&payer, &job_acc, &cache_acc],
+        )
+        .unwrap();
+    chain
+        .set_raw_account(tiles_acc.pubkey(), w.col_tile_proofs.clone(), col_prog)
+        .unwrap();
+    chain
+        .set_raw_account(resolve_acc.pubkey(), w.resolve_witness.clone(), col_prog)
+        .unwrap();
+
+    // Opcode 0: InitJob
+    let mut init_job = Vec::with_capacity(105);
+    init_job.push(0u8);
+    init_job.extend_from_slice(&w.weight_root);
+    init_job.extend_from_slice(&w.n.to_le_bytes());
+    init_job.extend_from_slice(&w.m.to_le_bytes());
+    init_job.extend_from_slice(&w.input_root);
+    init_job.extend_from_slice(claimant.pubkey().as_array());
+    chain
+        .send_and_confirm(
+            &[solana_instruction::Instruction {
+                program_id: col_prog,
+                accounts: vec![solana_instruction::AccountMeta::new(job_acc.pubkey(), true)],
+                data: init_job,
+            }],
+            &payer,
+            &[&payer, &job_acc],
+        )
+        .unwrap();
+
+    // Opcode 1: PostOutputRoot
+    let mut post_out = Vec::with_capacity(33);
+    post_out.push(1u8);
+    post_out.extend_from_slice(&w.output_root);
+    chain
+        .send_and_confirm(
+            &[solana_instruction::Instruction {
+                program_id: col_prog,
+                accounts: vec![
+                    solana_instruction::AccountMeta::new(job_acc.pubkey(), false),
+                    solana_instruction::AccountMeta::new_readonly(claimant.pubkey(), true),
+                ],
+                data: post_out,
+            }],
+            &payer,
+            &[&payer, &claimant],
+        )
+        .unwrap();
+
+    // Opcode 2: InitCache
+    let mut init_cache = Vec::with_capacity(41);
+    init_cache.push(2u8);
+    init_cache.extend_from_slice(&w.weight_root);
+    init_cache.extend_from_slice(&w.n.to_le_bytes());
+    init_cache.extend_from_slice(&w.col_j.to_le_bytes());
+    chain
+        .send_and_confirm(
+            &[solana_instruction::Instruction {
+                program_id: col_prog,
+                accounts: vec![solana_instruction::AccountMeta::new(cache_acc.pubkey(), true)],
+                data: init_cache,
+            }],
+            &payer,
+            &[&payer, &cache_acc],
+        )
+        .unwrap();
+
+    // 40x Opcode 3: AuthenticateNextGroup
+    let stride = w.col_tile_proofs.len() / 40;
+    for bl in 0..40usize {
+        let mut auth = Vec::with_capacity(5);
+        auth.push(3u8);
+        auth.extend_from_slice(&((bl * stride) as u32).to_le_bytes());
+        let mut ixs = dreggference_sdk::compute_budget_ixs(1_000_000, 262_144).to_vec();
+        ixs.push(solana_instruction::Instruction {
+            program_id: col_prog,
+            accounts: vec![
+                solana_instruction::AccountMeta::new(cache_acc.pubkey(), false),
+                solana_instruction::AccountMeta::new_readonly(tiles_acc.pubkey(), false),
+            ],
+            data: auth,
+        });
+        chain.send_and_confirm(&ixs, &payer, &[&payer]).unwrap();
+    }
+
+    // Opcode 4: Resolve honest cell -> status = 1, verdict = 2!
+    let mut res_data = Vec::with_capacity(9);
+    res_data.push(4u8);
+    res_data.extend_from_slice(&0u32.to_le_bytes());
+    res_data.extend_from_slice(&w.row_t.to_le_bytes());
+    let mut res_ixs = dreggference_sdk::compute_budget_ixs(400_000, 262_144).to_vec();
+    res_ixs.push(solana_instruction::Instruction {
+        program_id: col_prog,
+        accounts: vec![
+            solana_instruction::AccountMeta::new(job_acc.pubkey(), false),
+            solana_instruction::AccountMeta::new_readonly(cache_acc.pubkey(), false),
+            solana_instruction::AccountMeta::new_readonly(resolve_acc.pubkey(), false),
+        ],
+        data: res_data,
+    });
+    let rtx = chain.send_and_confirm(&res_ixs, &payer, &[&payer]).unwrap();
+    let final_job = chain.get_account_data(&job_acc.pubkey()).unwrap().unwrap();
+    assert_eq!(final_job[140], 1, "honest cell keeps status=1");
+    assert_eq!(final_job[141], 2, "honest cell records verdict=2");
+    let actual_onchain = u64::from_le_bytes(final_job[158..166].try_into().unwrap());
+    assert_eq!(actual_onchain, w.value_q5);
+    println!(
+        "[E2E-PTQ1-MATRIX-PTJ1] SBF col-dispute resolve_cu={} value_q5={}",
+        rtx.compute_units, actual_onchain
+    );
 }

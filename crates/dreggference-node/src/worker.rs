@@ -4,7 +4,9 @@
 //!   (`rank(job_id, worker_pk)`) with automatic slot-based failover.
 //! - Verifies all 3 custodians' signed partial decryption shares to recover the prompt.
 //! - Executes confidential inference through a pluggable [`InferenceBackend`]
-//!   (`Ptq1LocalEngine` or `SubprocessBridgeBackend` for `llama-dark-pouw` / `hfhss`).
+//!   (`SubprocessBridgeBackend` for real `llama-dark-pouw` / `hfhss` inference,
+//!   `Ptq1MatrixWorker` for real `K = 5120` `PTQ1_0` matmul + `PTJ1` witness emission,
+//!   or `MockEchoWorker` strictly for CI/localnet protocol testing).
 //! - Encrypts the completion directly to `job.user` (binding `settled_root` in the AEAD AAD)
 //!   and publishes a signed [`WorkerResultPacket`] (or posts `PostResponse` directly when the
 //!   worker is also a bonded committee member).
