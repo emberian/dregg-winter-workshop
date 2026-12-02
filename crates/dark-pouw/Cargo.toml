@@ -88,6 +88,10 @@ path = "src/bin/attention_falsifiers.rs"
 name = "dark_pouw_chain_bench"
 path = "src/bin/dark_pouw_chain_bench.rs"
 
+[[bin]]
+name = "dark_bonsai_private_finetune"
+path = "src/bin/dark_bonsai_private_finetune.rs"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
