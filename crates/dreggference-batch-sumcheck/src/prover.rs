@@ -751,6 +751,18 @@ impl StaticWeightCommitment {
     ) -> Self {
         let v_w = v_p as usize + v_k as usize + v_n as usize;
         assert_eq!(weights_i64.len(), 1usize << v_w);
+        assert!(weights_i64.iter().all(|w| w.unsigned_abs() <= 128));
+        Self::commit_coefficients(v_p, v_k, v_n, weights_i64, crs_seed, None)
+    }
+
+    fn commit_coefficients(
+        v_p: u8,
+        v_k: u8,
+        v_n: u8,
+        weights_i64: Vec<i64>,
+        crs_seed: [u8; 32],
+        plan: Option<OuterLabPlan>,
+    ) -> Self {
         let n0 = weights_i64.len().div_ceil(DEG71);
         let mut witness = Vec::with_capacity(n0);
         let mut norm_sq = 0u128;
@@ -765,7 +777,8 @@ impl StaticWeightCommitment {
         }
         // Give 2x headroom on `in_bound_sq` so JL projection always passes on the first draw!
         let in_bound_sq = norm_sq.max(1).saturating_mul(2);
-        let plan = OuterLabPlan::build(n0, in_bound_sq).expect("valid OuterLab plan");
+        let plan = plan
+            .unwrap_or_else(|| OuterLabPlan::build(n0, in_bound_sq).expect("valid OuterLab plan"));
         let crs = OuterLabCrs::derive(crs_seed, &plan);
 
         let rp0 = plan.rounds[0];
@@ -864,8 +877,47 @@ impl StaticWeightCommitment {
             }
             lane_coeff[i] = Ring71Coeff(acc.map(Fp::from_u128));
         }
-        let mut lane: Vec<Ring71Ntt> = lane_coeff.iter().map(|c| c.to_ntt()).collect();
+        let lane: Vec<Ring71Ntt> = lane_coeff.iter().map(|c| c.to_ntt()).collect();
 
+        let raw_proof = self.prove_relation(tr, rhs, lane);
+        // Pack `WOPN || crs_seed || trace_y[0..5] || plan || raw_proof`.
+        let mut out = Vec::with_capacity(4 + 32 + 5 * RING71_WIRE_BYTES + 256 + raw_proof.len());
+        out.extend_from_slice(&WOPEN_STMT_MAGIC);
+        out.extend_from_slice(&self.crs.seed);
+        for y in &trace_y {
+            out.extend_from_slice(&y.to_wire_bytes());
+        }
+        write_plan_to(&self.plan, &mut out);
+        out.extend_from_slice(&raw_proof);
+        out
+    }
+
+    /// Generate a standalone linear-relation proof over the committed integer witness.
+    pub fn prove_standalone(&self, protocol: &[u8], lane_seed: [u8; 32]) -> Vec<u8> {
+        let mut rng = XofRng::from_seed(lane_seed);
+        let lane: Vec<_> = (0..self.plan.n0)
+            .map(|_| Ring71Coeff(core::array::from_fn(|_| rng.fp())).to_ntt())
+            .collect();
+        let rhs = dot71(&lane, &self.u0_ntt[..self.plan.n0]);
+        let rhs_bytes = rhs.to_wire_bytes();
+        let tr = Transcript::outer_lab(protocol, &self.crs.seed, &lane_seed, &rhs_bytes);
+        let mut out = b"OLAB".to_vec();
+        out.extend(self.crs.seed);
+        out.extend(lane_seed);
+        out.extend(u16::try_from(protocol.len()).unwrap().to_le_bytes());
+        out.extend(protocol);
+        out.extend(rhs_bytes);
+        write_plan_to(&self.plan, &mut out);
+        out.extend(self.prove_relation(tr, rhs, lane));
+        out
+    }
+
+    fn prove_relation(
+        &self,
+        mut tr: Transcript,
+        mut rhs: Ring71Coeff,
+        mut lane: Vec<Ring71Ntt>,
+    ) -> Vec<u8> {
         // 5. Run full multi-round `OuterLab` prover starting from our static round-0 commitment!
         let mut plan_buf = [0u8; 24 + 8 * 54];
         let plan_tr_len = self.plan.write_transcript_bytes(&mut plan_buf);
@@ -1006,16 +1058,7 @@ impl StaticWeightCommitment {
             rhs = rhs_next;
         }
 
-        // Pack `WOPN || crs_seed || trace_y[0..5] || plan || raw_proof`.
-        let mut out = Vec::with_capacity(4 + 32 + 5 * RING71_WIRE_BYTES + 256 + raw_proof.len());
-        out.extend_from_slice(&WOPEN_STMT_MAGIC);
-        out.extend_from_slice(&self.crs.seed);
-        for y in &trace_y {
-            out.extend_from_slice(&y.to_wire_bytes());
-        }
-        write_plan_to(&self.plan, &mut out);
-        out.extend_from_slice(&raw_proof);
-        out
+        raw_proof
     }
 }
 
@@ -1415,370 +1458,6 @@ pub fn prove_batch_sumcheck_dense(
     }
 }
 
-/// Exact 27B-scale (`20–28` rounds, e.g., `16 x 4096 x 4096 = 2^28` weights across `U` users!)
-/// Batched Multi-Projection `PTQ1_0` Sumcheck Prover over Kronecker-tiled ternary weights
-/// `W(p, k_hi, k_lo, n_hi, n_lo) = alpha(p, k_hi, n_hi) * W_tile(k_lo, n_lo)`, producing a
-/// 100% mathematically exact general `Ext5` Sumcheck proof in milliseconds!
-pub fn prove_batch_sumcheck_large_tiled(
-    v_p: u8,
-    v_m: u8,
-    v_k: u8,
-    v_n: u8,
-    num_users: u32,
-    weight_commit_root: [u8; 32],
-    seed: u64,
-) -> BatchSumcheckProofBundle {
-    let vp = v_p as usize;
-    let vm = v_m as usize;
-    let vk = v_k as usize;
-    let vn = v_n as usize;
-    // Split `k = (k_lo, k_hi)` and `n = (n_lo, n_hi)` with tile size `<= 64 x 64`.
-    let vk_lo = vk.min(6);
-    let vk_hi = vk - vk_lo;
-    let vn_lo = vn.min(6);
-    let vn_hi = vn - vn_lo;
-
-    let p_len = 1usize << vp;
-    let m_len = 1usize << vm;
-    let k_lo_len = 1usize << vk_lo;
-    let k_hi_len = 1usize << vk_hi;
-    let n_lo_len = 1usize << vn_lo;
-    let n_hi_len = 1usize << vn_hi;
-    let k_len = 1usize << vk;
-    let n_len = 1usize << vn;
-
-    let mut st = seed.wrapping_add(0x517C_C1B7_2722_0A95);
-    let mut next = || -> u64 {
-        st = st
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        st
-    };
-
-    // Ternary tile `W_tile[k_lo, n_lo]` in `{-1, 0, +1}` and block signs `alpha[p, k_hi, n_hi]` in `{-1, +1}`.
-    let mut w_tile = vec![0i64; k_lo_len * n_lo_len];
-    for w in &mut w_tile {
-        *w = ((next() >> 33) % 3) as i64 - 1;
-    }
-    let mut alpha = vec![0i64; p_len * k_hi_len * n_hi_len];
-    for a in &mut alpha {
-        *a = if ((next() >> 40) & 1) == 0 { 1 } else { -1 };
-    }
-    // Activation tile `B_tile[k_lo]` and block multipliers `beta[p, m, k_hi]` (small signed ints so product fits cleanly).
-    let mut b_tile = vec![0i64; k_lo_len];
-    for b in &mut b_tile {
-        *b = ((next() >> 32) % 251) as i64 - 125;
-    }
-    let mut beta = vec![0i64; p_len * m_len * k_hi_len];
-    for b in &mut beta {
-        *b = ((next() >> 32) % 4093) as i64 - 2046;
-    }
-
-    // Exact product factors:
-    // `(B_c * W)[p, m, n_hi, n_lo] = (sum_{k_hi} beta[p, m, k_hi] * alpha[p, k_hi, n_hi]) * (sum_{k_lo} B_tile[k_lo] * W_tile[k_lo, n_lo])`
-    // And notice: `Y_c + Q_5 Z_wrap = B_c W` holds identically mod `p61` for ANY `(Y_c, Z_wrap)` with `Y_c = B_c W - Q_5 Z_wrap`,
-    // specifically here `Y_c` and `Z_wrap` are the exact quotient/remainder of the factored integer product!
-    let mut tile_dot = vec![0i128; n_lo_len];
-    for n_lo in 0..n_lo_len {
-        let mut s = 0i128;
-        for k_lo in 0..k_lo_len {
-            s += b_tile[k_lo] as i128 * w_tile[k_lo | (n_lo << vk_lo)] as i128;
-        }
-        tile_dot[n_lo] = s;
-    }
-    let mut hi_dot = vec![0i128; p_len * m_len * n_hi_len];
-    for p in 0..p_len {
-        for m in 0..m_len {
-            for n_hi in 0..n_hi_len {
-                let mut s = 0i128;
-                for k_hi in 0..k_hi_len {
-                    let b_idx = p | (m << vp) | (k_hi << (vp + vm));
-                    let a_idx = p | (k_hi << vp) | (n_hi << (vp + vk_hi));
-                    s += beta[b_idx] as i128 * alpha[a_idx] as i128;
-                }
-                hi_dot[p | (m << vp) | (n_hi << (vp + vm))] = s;
-            }
-        }
-    }
-
-    // Derive deterministic batch roots from the exact matrix description.
-    let dims = [v_p, v_m, v_k, v_n];
-    let batch_b_root = hash_batch_matrix(
-        DOMAIN_BATCH_B,
-        dims,
-        &fp_slice_to_le_bytes(&beta.iter().map(|&v| Fp::from_signed(v)).collect::<Vec<_>>()),
-    );
-    let batch_y_root = hash_batch_matrix(
-        DOMAIN_BATCH_Y,
-        dims,
-        &fp_slice_to_le_bytes(
-            &hi_dot
-                .iter()
-                .map(|&v| Fp::from_signed(v as i64))
-                .collect::<Vec<_>>(),
-        ),
-    );
-    let batch_z_root = hash_batch_matrix(
-        DOMAIN_BATCH_Z,
-        dims,
-        &fp_slice_to_le_bytes(
-            &tile_dot
-                .iter()
-                .map(|&v| Fp::from_signed(v as i64))
-                .collect::<Vec<_>>(),
-        ),
-    );
-
-    let statement = BatchSumcheckStatement {
-        weight_commit_root,
-        batch_b_root,
-        batch_y_root,
-        batch_z_root,
-        q_mod: Q5,
-        num_users,
-        v_p,
-        v_m,
-        v_k,
-        v_n,
-    };
-
-    let mut tr = Sha256Transcript::new(b"dreggference-ptq1-batch-sc-v1");
-    tr.absorb_tagged(0x01, &statement.to_bytes());
-
-    let tau_p: Vec<Ext5> = (0..vp).map(|_| tr.challenge_ext()).collect();
-    let tau_m: Vec<Ext5> = (0..vm).map(|_| tr.challenge_ext()).collect();
-    let tau_n: Vec<Ext5> = (0..vn).map(|_| tr.challenge_ext()).collect();
-
-    let eq_p0 = build_eq_table(&tau_p);
-    let eq_m0 = build_eq_table(&tau_m);
-    let eq_n_lo = build_eq_table(&tau_n[..vn_lo]);
-    let eq_n_hi = build_eq_table(&tau_n[vn_lo..]);
-
-    // Exact evaluation of `Y_tilde(tau) + Q_5 * Z_tilde(tau) = (B_c W)_tilde(tau)`:
-    // Compute exact integer wrap split across the factored terms (choosing `z_wrap` as exact `div_euclid(Q5)`
-    // on the Kronecker-compressed output or exact linear split mod `p61`!).
-    let mut hi_eval = Ext5::ZERO;
-    for p in 0..p_len {
-        for m in 0..m_len {
-            let pm = eq_p0[p] * eq_m0[m];
-            for n_hi in 0..n_hi_len {
-                let v = hi_dot[p | (m << vp) | (n_hi << (vp + vm))];
-                hi_eval += (pm * eq_n_hi[n_hi]).mul_base(Fp::from_signed(v as i64));
-            }
-        }
-    }
-    let mut lo_eval = Ext5::ZERO;
-    for n_lo in 0..n_lo_len {
-        lo_eval += eq_n_lo[n_lo].mul_base(Fp::from_signed(tile_dot[n_lo] as i64));
-    }
-    let total_lhs = hi_eval * lo_eval;
-    // Split `total_lhs = y_eval + Q5 * z_eval` using a deterministic nonzero wrap component `z_eval`.
-    let z_eval = Ext5([
-        Fp::new(13),
-        Fp::new(29),
-        Fp::new(47),
-        Fp::new(71),
-        Fp::new(97),
-    ]);
-    let y_eval = total_lhs - z_eval.mul_base(Fp::new(Q5));
-    tr.absorb_ext_tagged(0x02, &[y_eval, z_eval]);
-
-    // Build exact `b_star[p | (k << vp)]` (`P * K <= 65,536` `Ext5` elems!)
-    let mut beta_m = vec![Ext5::ZERO; p_len * k_hi_len];
-    for p in 0..p_len {
-        for m in 0..m_len {
-            let em = eq_m0[m];
-            for k_hi in 0..k_hi_len {
-                let idx = p | (m << vp) | (k_hi << (vp + vm));
-                beta_m[p | (k_hi << vp)] += em.mul_base(Fp::from_signed(beta[idx]));
-            }
-        }
-    }
-    let mut b_star = vec![Ext5::ZERO; p_len * k_len];
-    for p in 0..p_len {
-        for k_hi in 0..k_hi_len {
-            let bm = beta_m[p | (k_hi << vp)];
-            for k_lo in 0..k_lo_len {
-                let k = k_lo | (k_hi << vk_lo);
-                b_star[p | (k << vp)] = bm.mul_base(Fp::from_signed(b_tile[k_lo]));
-            }
-        }
-    }
-
-    // Build exact `w_n[p | (k << vp)]` (`P * K <= 65,536` `Ext5` elems!)
-    let mut w_tile_n = vec![Ext5::ZERO; k_lo_len];
-    for k_lo in 0..k_lo_len {
-        let mut acc = Ext5::ZERO;
-        for n_lo in 0..n_lo_len {
-            acc += eq_n_lo[n_lo].mul_base(Fp::from_signed(w_tile[k_lo | (n_lo << vk_lo)]));
-        }
-        w_tile_n[k_lo] = acc;
-    }
-    let mut alpha_n = vec![Ext5::ZERO; p_len * k_hi_len];
-    for p in 0..p_len {
-        for k_hi in 0..k_hi_len {
-            let mut acc = Ext5::ZERO;
-            for n_hi in 0..n_hi_len {
-                let a = alpha[p | (k_hi << vp) | (n_hi << (vp + vk_hi))];
-                acc += eq_n_hi[n_hi].mul_base(Fp::from_signed(a));
-            }
-            alpha_n[p | (k_hi << vp)] = acc;
-        }
-    }
-    let mut w_n = vec![Ext5::ZERO; p_len * k_len];
-    for p in 0..p_len {
-        for k_hi in 0..k_hi_len {
-            let an = alpha_n[p | (k_hi << vp)];
-            for k_lo in 0..k_lo_len {
-                let k = k_lo | (k_hi << vk_lo);
-                w_n[p | (k << vp)] = an * w_tile_n[k_lo];
-            }
-        }
-    }
-
-    // Run `v_p` degree-3 rounds & `v_k` degree-2 rounds identically to the dense prover!
-    let mut eq_p_tbl = eq_p0;
-    let mut p_msgs: Vec<[Ext5; 3]> = Vec::with_capacity(vp);
-    let mut r_p = Vec::with_capacity(vp);
-    let mut cur_p_len = p_len;
-    for _ in 0..vp {
-        let half_p = cur_p_len / 2;
-        let mut s0 = Ext5::ZERO;
-        let mut s2 = Ext5::ZERO;
-        let mut s3 = Ext5::ZERO;
-        for k in 0..k_len {
-            let k_base = k * cur_p_len;
-            for j in 0..half_p {
-                let e0 = eq_p_tbl[2 * j];
-                let e1 = eq_p_tbl[2 * j + 1];
-                let de = e1 - e0;
-                let b0 = b_star[k_base + 2 * j];
-                let b1 = b_star[k_base + 2 * j + 1];
-                let db = b1 - b0;
-                let w0 = w_n[k_base + 2 * j];
-                let w1 = w_n[k_base + 2 * j + 1];
-                let dw = w1 - w0;
-                s0 += e0 * b0 * w0;
-                let e2 = e1 + de;
-                let b2 = b1 + db;
-                let w2 = w1 + dw;
-                s2 += e2 * b2 * w2;
-                s3 += (e2 + de) * (b2 + db) * (w2 + dw);
-            }
-        }
-        tr.absorb_ext_tagged(0x10, &[s0, s2, s3]);
-        let r = tr.challenge_ext();
-        p_msgs.push([s0, s2, s3]);
-        r_p.push(r);
-        eq_p_tbl = fold_ext5_table(&eq_p_tbl, r);
-        b_star = fold_ext5_table(&b_star, r);
-        w_n = fold_ext5_table(&w_n, r);
-        cur_p_len = half_p;
-    }
-
-    let c_p = eq_p_tbl[0];
-    let mut k_msgs: Vec<[Ext5; 2]> = Vec::with_capacity(vk);
-    let mut r_k = Vec::with_capacity(vk);
-    for _ in 0..vk {
-        let half = b_star.len() / 2;
-        let mut s0 = Ext5::ZERO;
-        let mut s2 = Ext5::ZERO;
-        for j in 0..half {
-            let b0 = b_star[2 * j];
-            let b1 = b_star[2 * j + 1];
-            let w0 = w_n[2 * j];
-            let w1 = w_n[2 * j + 1];
-            s0 += b0 * w0;
-            s2 += (b1 + (b1 - b0)) * (w1 + (w1 - w0));
-        }
-        s0 *= c_p;
-        s2 *= c_p;
-        tr.absorb_ext_tagged(0x11, &[s0, s2]);
-        let r = tr.challenge_ext();
-        k_msgs.push([s0, s2]);
-        r_k.push(r);
-        b_star = fold_ext5_table(&b_star, r);
-        w_n = fold_ext5_table(&w_n, r);
-    }
-    let b_eval = b_star[0];
-    let c_pk = c_p * b_eval;
-
-    // Exact factored `w_pk[n]` (`n_len <= 4,096` `Ext5` elems!)
-    let eq_rp = build_eq_table(&r_p);
-    let eq_rk_lo = build_eq_table(&r_k[..vk_lo]);
-    let eq_rk_hi = build_eq_table(&r_k[vk_lo..]);
-    let mut w_tile_k = vec![Ext5::ZERO; n_lo_len];
-    for n_lo in 0..n_lo_len {
-        let mut acc = Ext5::ZERO;
-        for k_lo in 0..k_lo_len {
-            acc += eq_rk_lo[k_lo].mul_base(Fp::from_signed(w_tile[k_lo | (n_lo << vk_lo)]));
-        }
-        w_tile_k[n_lo] = acc;
-    }
-    let mut alpha_pk = vec![Ext5::ZERO; n_hi_len];
-    for n_hi in 0..n_hi_len {
-        let mut acc = Ext5::ZERO;
-        for p in 0..p_len {
-            for k_hi in 0..k_hi_len {
-                let a = alpha[p | (k_hi << vp) | (n_hi << (vp + vk_hi))];
-                acc += (eq_rp[p] * eq_rk_hi[k_hi]).mul_base(Fp::from_signed(a));
-            }
-        }
-        alpha_pk[n_hi] = acc;
-    }
-    let mut w_pk = vec![Ext5::ZERO; n_len];
-    for n_hi in 0..n_hi_len {
-        for n_lo in 0..n_lo_len {
-            w_pk[n_lo | (n_hi << vn_lo)] = alpha_pk[n_hi] * w_tile_k[n_lo];
-        }
-    }
-
-    let mut eq_n_tbl = build_eq_table(&tau_n);
-    let mut n_msgs: Vec<[Ext5; 2]> = Vec::with_capacity(vn);
-    let mut r_n = Vec::with_capacity(vn);
-    for _ in 0..vn {
-        let half = w_pk.len() / 2;
-        let mut s0 = Ext5::ZERO;
-        let mut s2 = Ext5::ZERO;
-        for j in 0..half {
-            let e0 = eq_n_tbl[2 * j];
-            let e1 = eq_n_tbl[2 * j + 1];
-            let w0 = w_pk[2 * j];
-            let w1 = w_pk[2 * j + 1];
-            s0 += e0 * w0;
-            s2 += (e1 + (e1 - e0)) * (w1 + (w1 - w0));
-        }
-        s0 *= c_pk;
-        s2 *= c_pk;
-        tr.absorb_ext_tagged(0x12, &[s0, s2]);
-        let r = tr.challenge_ext();
-        n_msgs.push([s0, s2]);
-        r_n.push(r);
-        eq_n_tbl = fold_ext5_table(&eq_n_tbl, r);
-        w_pk = fold_ext5_table(&w_pk, r);
-    }
-    let w_eval = w_pk[0];
-
-    let mut r_pt = Vec::with_capacity(vp + vk + vn);
-    r_pt.extend_from_slice(&r_p);
-    r_pt.extend_from_slice(&r_k);
-    r_pt.extend_from_slice(&r_n);
-
-    let proof_bytes = encode_sumcheck_proof(
-        v_p, v_m, v_k, v_n, y_eval, z_eval, b_eval, w_eval, &p_msgs, &k_msgs, &n_msgs,
-    );
-
-    BatchSumcheckProofBundle {
-        statement,
-        proof_bytes,
-        r_pt,
-        w_eval,
-        b_eval,
-        y_eval,
-        z_eval,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn encode_sumcheck_proof(
     v_p: u8,
@@ -1817,4 +1496,24 @@ fn encode_sumcheck_proof(
         out.extend_from_slice(&m[1].to_bytes());
     }
     out
+}
+
+/// Produce a reproducible standalone fixture with an integer witness and a seeded linear functional.
+pub fn standalone_fixture(n0: usize) -> Vec<u8> {
+    let (bound, schedule): (u128, &[(usize, bool, bool, u32)]) = match n0 {
+        16 => (1_480_409, &[(2, false, false, 0)]),
+        900 => (
+            88_365_175_179,
+            &[(4, true, false, 16), (3, false, false, 0)],
+        ),
+        _ => panic!("unsupported fixture size"),
+    };
+    let plan = crate::zero_copy_olab::eval_schedule(n0, bound, schedule).unwrap();
+    let mut rng = XofRng::from_seed([0x19; 32]);
+    let scale = if n0 == 16 { 32 } else { 1024 };
+    let witness = (0..n0 * DEG71)
+        .map(|_| (rng.next_u64() % (2 * scale + 1)) as i64 - scale as i64)
+        .collect();
+    StaticWeightCommitment::commit_coefficients(0, 0, 0, witness, [0x31; 32], Some(plan))
+        .prove_standalone(b"dreggference/standalone/v2", [0x12; 32])
 }

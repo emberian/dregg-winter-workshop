@@ -160,7 +160,7 @@ impl InferenceBackend for SubprocessBridgeBackend {
                 dpw_scheme,
                 dpw_layers,
             } => {
-                cmd.arg("-f")
+                cmd.args(["-ngl", "0"]).arg("-f")
                     .arg("/dev/stdin")
                     .arg("-n")
                     .arg(max_tokens.to_string())

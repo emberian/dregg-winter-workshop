@@ -854,7 +854,7 @@ impl OuterLabVerifyState {
         lane.resize(total_lane, Ring71Coeff::ZERO);
         Ok(Box::new(Self {
             round: 0,
-            transcript: Box::new(Transcript::new(&stmt.protocol)),
+            transcript: Box::new(Transcript::outer_lab(&stmt.protocol, &stmt.crs_seed, &stmt.lane_seed, &stmt.rhs.to_wire_bytes())),
             rhs: Box::new(stmt.rhs),
             lane,
             phase: VerifyPhase::InitLane(Box::new(InitLaneState {
@@ -1048,8 +1048,8 @@ impl OuterLabVerifyState {
         let mut dual_tmp = Box::new(Ring71Coeff::ZERO);
         let mut acc = Box::new([0u128; DEG71]);
 
-        // A budget of two processes one complete 64-quad JL block.
-        let mut quads_left = budget.saturating_mul(32);
+        // A budget of four processes one complete 64-quad JL block.
+        let mut quads_left = budget.saturating_mul(16);
         while quads_left > 0 && st.next_blk < total_blks {
             let blk = st.next_blk;
             let c_start = blk * JL_BLOCK_COEFFS;

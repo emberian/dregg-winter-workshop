@@ -8,7 +8,7 @@ A user escrows SOL or SPL tokens against a registered model. Submission freezes 
 
 The private custody mesh uses three independent plastic-memory engines, each with OS entropy and an authenticated Noise channel to its peers. Public HTTP relays carry signed commitments and votes. A member can answer an erasure challenge independently and protect its bond if another member goes offline. Before signing a response, every member verifies the owner's worker assignment, the public result and the private engine's retirement certificate. A complete receipt or the three independently posted constituents advances the custody root. An unanswered expired job refunds the full escrow. [Security model](docs/SECURITY_MODEL.md)
 
-The PTQ1 worker multiplies masked signed-i40 rows by registered weight tiles. Each custodian recomputes the public product and checks the published values before signing. The owner authenticates the output root and removes the pad product. A challenger can open a case against the agreed matrix without obtaining another signature from the responder. The column court checks 40 tile openings, a row, an output cell and the exact integer dot product. Filing a bonded case pauses settlement and locks all three signers. A matching fraud verdict slashes their bonds once.
+The PTQ1 worker multiplies masked signed-i40 rows by registered weight tiles. Each custodian recomputes the public product and checks the published values before signing. The owner authenticates the output root and computes the pad product to recover the clear output. This costs five matrix products across the worker, the custodians and the owner. A challenger can open a case against the agreed matrix without obtaining another signature from the responder. The column court checks 40 tile openings, a row, an output cell and the exact integer dot product. Filing a bonded case pauses settlement and locks all three signers. A matching fraud verdict slashes their bonds once.
 
 The diagnostic text worker operates on a blinded commitment. The separate owner-side llama frontend accepts a prompt on stdin and requires Dark-PoUW hook settlement. The Ring71/OuterLab fixture verifies a proof primitive. Eager submissions accept zero escrow only. Paid jobs use the optimistic flow.
 
@@ -19,6 +19,7 @@ The diagnostic text worker operates on a blinded commitment. The separate owner-
 | `dreggference-program` | Deployment-authority configuration, bond vaults, weighted assignment, escrow, response and erasure attestations, dispute consumption and refunds |
 | `dreggference-darkfba` | Frozen order book, maximum volume, uniform payment at the first crossing tick, FIFO marginal fills and rent recovery |
 | `dreggference-col-dispute` | PTJ1 matrix statements, reusable PTC1 column caches, signed-i40 versus packed-ternary adjudication and rent recovery |
+| `dreggference-batch-sumcheck` | Independent SBF verifier for dense batched matrix IO and a static Ring71 weight opening. Its separate Cargo workspace isolates the SBF allocator. [Verified dimensions](docs/BATCHED_VFHE_SUMCHECK.md) |
 | `dreggference-wire` and `dreggference-sdk` | Canonical bytes, account layouts, PDAs and transaction builders |
 | `dreggference-node` | Owner, custodian and worker processes, registered-weight execution, private transport and chain clients |
 
@@ -28,6 +29,7 @@ The diagnostic text worker operates on a blinded commitment. The separate owner-
 ./scripts/localnet_validator_smoke.sh
 cargo test -p dreggference-wire --features std
 cargo test -p dreggference-sdk -p dreggference-node
+cargo test --manifest-path crates/dreggference-batch-sumcheck/Cargo.toml
 (cd lean && lake build)
 ```
 

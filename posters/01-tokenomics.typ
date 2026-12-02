@@ -321,7 +321,7 @@
     ])
     v(7pt)
     grid(
-      columns: (1fr, 1fr),
+      columns: (1fr, 1fr, 1fr),
       column-gutter: 8pt,
       row-gutter: 8pt,
       box(inset: (x: 9pt, y: 7pt), radius: 6pt, fill: c-bg, stroke: 0.8pt + c-coral.transparentize(48%),
@@ -343,13 +343,6 @@
           text(font: font-mono, size: 9pt, weight: "bold", fill: c-coral-hi, "ERASURE TIMEOUT")
           v(2pt)
           text(size: 9.4pt, fill: c-dim, [The court debits only members missing their own signed transition receipt at timeout.])
-        }
-      ),
-      box(inset: (x: 9pt, y: 7pt), radius: 6pt, fill: c-bg, stroke: 0.8pt + c-coral.transparentize(48%),
-        {
-          text(font: font-mono, size: 9pt, weight: "bold", fill: c-coral-hi, "DARK FBA BREACH")
-          v(2pt)
-          text(size: 9.4pt, fill: c-dim, [Suboptimal / MEV-underfilled clear rejected by #mono("FBA1", size: 8.6pt, fill: c-ink) Farkas check (`~31k CU` 1-tx).])
         }
       ),
     )

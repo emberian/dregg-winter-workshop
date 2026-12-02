@@ -255,10 +255,11 @@ pub fn decode_ptq1_block_mod_p(blocks: &[u8], q: &[i8], f: &Prime) -> Vec<u8> {
     let mut out = vec![0u8; TILE * TILE];
     for col in 0..TILE {
         let blk = &blocks[col * PTQ1_BLOCK_BYTES..(col + 1) * PTQ1_BLOCK_BYTES];
-        let sc = q[col] as i64;
+        let positive = f.from_i64(q[col] as i64) as u8;
+        let negative = f.sub(0, positive as u32) as u8;
+        let values = [negative, 0, positive];
         for row in 0..TILE {
-            let v = ptq1_0_trit(blk, row) as i64 * sc;
-            out[row * TILE + col] = f.from_i64(v) as u8;
+            out[row * TILE + col] = values[(ptq1_0_trit(blk, row) + 1) as usize];
         }
     }
     out
@@ -554,28 +555,56 @@ fn rank_until(m: &[u8], r: usize, f: &Prime, required: usize) -> usize {
 
 #[inline(never)]
 pub fn kronecker_unfold_rank(block: &[u8], r: usize, f: &Prime) -> usize {
-    rank_until(
-        &unfold_matrix(r, |row, col| block[row * r + col]),
-        16,
-        f,
-        16,
-    )
+    kronecker_ranks(block, r, f).0
 }
 
-fn unfold_matrix(r: usize, mut entry: impl FnMut(usize, usize) -> u8) -> [u8; 256] {
+/// Project all inner coordinates with the same independent challenge vector
+/// shared by the 16 sub-blocks. Accumulation is exact before reduction.
+fn kronecker_ranks(block: &[u8], r: usize, f: &Prime) -> (usize, usize) {
     let sub = r / 4;
-    let mut kmat = [0u8; 16 * 16];
-    for a in 0..4 {
-        for b in 0..4 {
-            let row = 4 * a + b;
-            for c in 0..4 {
-                for d in 0..4 {
-                    kmat[row * 16 + (4 * c + d)] = entry(a * sub + c, b * sub + d);
+    let mut h = TurboShake256::new(ds::LEAF);
+    h.absorb(b"dark-pouw/kron-projection/v1")
+        .absorb_u32(r as u32)
+        .absorb_u32(f.p)
+        .absorb(block);
+    let mut rng = h.reader();
+    let mut halves = vec![[0u32; 256]; 2];
+    for c in 0..sub {
+        for d in 0..sub {
+            let j = c * sub + d;
+            let row: [u32; 16] = core::array::from_fn(|_| rng.next_mod(f.p));
+            for (i, out) in halves[j % 2].chunks_exact_mut(16).enumerate() {
+                let w = u32::from(block[(i / 4 * sub + c) * r + (i % 4 * sub + d)]);
+                if j > 1 && (j & 0x3fff) < 2 {
+                    for x in out.iter_mut() {
+                        *x = f.red(*x);
+                    }
+                }
+                for (x, v) in out.iter_mut().zip(row) {
+                    *x += w * v;
                 }
             }
         }
     }
-    kmat
+    let full = core::array::from_fn::<_, 256, _>(|i| {
+        f.red(f.red(halves[0][i]) + f.red(halves[1][i])) as u8
+    });
+    let rank = rank_mod_p(&full, 16, f);
+    let half = if sub * sub < 32 {
+        rank
+    } else {
+        halves
+            .iter()
+            .map(|h| rank_mod_p(&h.map(|x| f.red(x) as u8), 16, f))
+            .min()
+            .unwrap()
+    };
+    (rank, half)
+}
+
+fn deficient_projection(block: &[u8], r: usize, f: &Prime) -> bool {
+    let (full, supported) = kronecker_ranks(block, r, f);
+    full.min(supported) < KRON_UNFOLD_MIN_RANK
 }
 
 /// Structural admissibility predicate matching `hfhss/crates/dark-pouw/src/weight_binding.rs::block_admissible`:
@@ -588,7 +617,7 @@ pub fn block_admissible(block: &[u8], r: usize, f: &Prime) -> bool {
     }
     // Check cheapest discriminators first (Kronecker 16x16, then off-diag sub-blocks, then full rank):
     // mathematically identical conjunction, much faster rejection of forged zero/Hadamard/diag/perm blocks!
-    if kronecker_unfold_rank(block, r, f) < KRON_UNFOLD_MIN_RANK {
+    if deficient_projection(block, r, f) {
         return false;
     }
     let off_min = off_diag_min_rank(r);
@@ -620,7 +649,7 @@ pub fn check_block_inadmissible_fast(block: &[u8], r: usize, f: &Prime, off_diag
     if r <= 32 {
         return !block_admissible(block, r, f);
     }
-    inadmissible_minor(r, f, off_diag_idx, |row, col| block[row * r + col])
+    inadmissible_minor(block, r, f, off_diag_idx)
 }
 
 /// Evaluate the same two minor checks directly on an authenticated PTQ1 tile.
@@ -629,34 +658,64 @@ pub fn ptq1_inadmissible_minor(blocks: &[u8], q: &[i8], f: &Prime, off_diag_idx:
     if blocks.len() != TILE * PTQ1_BLOCK_BYTES || q.len() != TILE {
         return false;
     }
-    inadmissible_minor(TILE, f, off_diag_idx, |row, col| {
-        let block = &blocks[col * PTQ1_BLOCK_BYTES..(col + 1) * PTQ1_BLOCK_BYTES];
-        f.from_i64(i64::from(ptq1_0_trit(block, row)) * i64::from(q[col])) as u8
-    })
+    let block = decode_ptq1_block_mod_p(blocks, q, f);
+    inadmissible_minor(&block, TILE, f, off_diag_idx)
 }
 
-fn inadmissible_minor(
-    r: usize,
-    f: &Prime,
-    off_diag_idx: u8,
-    mut entry: impl FnMut(usize, usize) -> u8,
-) -> bool {
-    let unfolding = unfold_matrix(r, &mut entry);
-    if rank_until(&unfolding, 16, f, KRON_UNFOLD_MIN_RANK) < KRON_UNFOLD_MIN_RANK {
+// Each distinct normalized row contributes at most one dimension, before or after
+// projection. This exact upper bound avoids expanding the challenge on simple tiles.
+fn few_row_directions(block: &[u8], r: usize, f: &Prime, parity: usize) -> bool {
+    let sub = r / 4;
+    let width = sub * sub / 2;
+    let mut rows = vec![0u8; 16 * width];
+    let mut directions = 0;
+    for i in 0..16 {
+        let (previous, tail) = rows.split_at_mut(directions * width);
+        let row = &mut tail[..width];
+        for c in 0..sub {
+            let start = (i / 4 * sub + c) * r + i % 4 * sub;
+            for (out, &x) in row[c * sub / 2..(c + 1) * sub / 2]
+                .iter_mut()
+                .zip(block[start + parity..start + sub].iter().step_by(2))
+            {
+                *out = x;
+            }
+        }
+        let Some(pivot) = row.iter().copied().find(|x| *x != 0) else {
+            continue;
+        };
+        if pivot != 1 {
+            let inv = f.inv(pivot as u32);
+            for x in row.iter_mut() {
+                *x = f.mul(*x as u32, inv) as u8;
+            }
+        }
+        if !previous.chunks_exact(width).any(|other| other == row) {
+            directions += 1;
+            if directions == KRON_UNFOLD_MIN_RANK {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn inadmissible_minor(block: &[u8], r: usize, f: &Prime, off_diag_idx: u8) -> bool {
+    let sub = r / 4;
+    if r == TILE && (few_row_directions(block, r, f, 0) || few_row_directions(block, r, f, 1)) {
         return true;
     }
-    let sub = r / 4;
     let idx = usize::from(off_diag_idx) % 12;
     let a = idx / 3;
     let b = idx % 3 + usize::from(idx % 3 >= a);
     let mut minor = vec![0u8; sub * sub];
     for (i, row) in minor.chunks_exact_mut(sub).enumerate() {
         for (j, dst) in row.iter_mut().enumerate() {
-            *dst = entry(a * sub + i, b * sub + j);
+            *dst = block[(a * sub + i) * r + b * sub + j];
         }
     }
     let required = off_diag_min_rank(r);
-    rank_until(&minor, sub, f, required) < required
+    rank_until(&minor, sub, f, required) < required || deficient_projection(block, r, f)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1092,4 +1151,46 @@ fn take<'a>(cur: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     let (h, t) = cur.split_at(n);
     *cur = t;
     Some(h)
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn both_supported_ranks_match_direct_field_sums() {
+        let r = 32;
+        let f = Prime::new(PRIMES18[0] as u32);
+        let mut seed = TurboShake256::new(ds::LEAF);
+        seed.absorb(b"projection reference matrix");
+        let mut stream = seed.reader();
+        let block: Vec<_> = (0..r * r).map(|_| stream.next_mod(f.p) as u8).collect();
+        let mut h = TurboShake256::new(ds::LEAF);
+        h.absorb(b"dark-pouw/kron-projection/v1")
+            .absorb_u32(r as u32)
+            .absorb_u32(f.p)
+            .absorb(&block);
+        let mut stream = h.reader();
+        let sub = r / 4;
+        let mut halves = [[0u8; 256]; 2];
+        for coord in 0..sub * sub {
+            let half = &mut halves[coord % 2];
+            for col in 0..16 {
+                let coefficient = stream.next_mod(f.p);
+                for row in 0..16 {
+                    let x = block[(row / 4 * sub + coord / sub) * r + row % 4 * sub + coord % sub];
+                    let cell = &mut half[row * 16 + col];
+                    *cell = ((u32::from(*cell) + u32::from(x) * coefficient) % f.p) as u8;
+                }
+            }
+        }
+        let full: [u8; 256] = core::array::from_fn(|i| {
+            ((u32::from(halves[0][i]) + u32::from(halves[1][i])) % f.p) as u8
+        });
+        let supported = halves.iter().map(|m| rank_mod_p(m, 16, &f)).min().unwrap();
+        assert_eq!(
+            kronecker_ranks(&block, r, &f),
+            (rank_mod_p(&full, 16, &f), supported)
+        );
+    }
 }

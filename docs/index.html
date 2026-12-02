@@ -212,12 +212,12 @@
         </div>
         <div class="kpi">
           <div class="kpi-label">PQ Ring71 + OuterLab Primitive</div>
-          <div class="kpi-val">22 txs · &lt;=1.0M CU</div>
+          <div class="kpi-val">31 txs · &lt;=1.0M CU</div>
           <div class="kpi-sub">Zero BN254 · zero trusted setup · 100% rent reclaimed</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Verified SBF Witness (r1, n0=16)</div>
-          <div class="kpi-val">7,776 B</div>
+          <div class="kpi-val">7,726 B</div>
           <div class="kpi-sub">Compact PIOP/custody/receipt primitive (NOT 64-layer 27B)</div>
         </div>
         <div class="kpi">
@@ -231,21 +231,21 @@
         <div class="card">
           <h2>
             <span>Recorded LiteSVM SBF Trace Visualizer</span>
-            <span class="pill pill-devnet" id="r71-step-badge">Step 0 / 22</span>
+            <span class="pill pill-devnet" id="r71-step-badge">Step 0 / 31</span>
           </h2>
           <p class="subtitle">
             Each bar shows the measured compute units for one compiled SBF verification step over <span class="mono">ring71_outer_lab_r1.bin</span> (SHA-256 <span id="r71-sha" class="mono"></span>). The eager proof fixture cannot authorize a job payout.
           </p>
 
           <div class="verdict verdict-pass" id="r71-verdict">
-            <div class="verdict-title" id="r71-verdict-title">READY · ProofBuffer uploaded (7,776 B), awaiting step #0</div>
-            <div id="r71-verdict-body">Inspect each of the 22 recorded SBF transactions.</div>
+            <div class="verdict-title" id="r71-verdict-title">READY · ProofBuffer uploaded (7,726 B), awaiting step #0</div>
+            <div id="r71-verdict-body">Inspect each of the 31 recorded SBF transactions.</div>
           </div>
 
           <div class="btn-row" style="margin-bottom: 12px;">
             <button type="button" class="btn btn-primary" id="btn-r71-step">Step Forward (+1 tx)</button>
             <button type="button" class="btn" id="btn-r71-phase">Next Phase</button>
-            <button type="button" class="btn btn-good" id="btn-r71-runall">Show All 22 Steps</button>
+            <button type="button" class="btn btn-good" id="btn-r71-runall">Show All 31 Steps</button>
             <button type="button" class="btn" id="btn-r71-reset">Reset</button>
           </div>
 
@@ -304,7 +304,7 @@
                 <tr><th>Program / Workflow</th><th class="num">SBF Size</th><th class="num">Measured CU</th></tr>
               </thead>
               <tbody>
-                <tr><td class="mono">dreggference-program</td><td class="num">566,544 B</td><td class="num">59,068 (DREGG settle) · 305,034 (DPWT) · 22 txs (Ring71 r1)</td></tr>
+                <tr><td class="mono">dreggference-program</td><td class="num">566,544 B</td><td class="num">59,068 (DREGG settle) · 305,034 (DPWT) · 31 txs (Ring71 r1)</td></tr>
                 <tr><td class="mono">dreggference-darkfba</td><td class="num">22,000 B</td><td class="num">24,353 (op 1) / 30,781 (op 2, 256 orders)</td></tr>
                 <tr><td class="mono">dreggference-col-dispute</td><td class="num">34,848 B</td><td class="num">133,573 – 133,576 (Bonsai 4×34,816 K=5120 cell)</td></tr>
               </tbody>

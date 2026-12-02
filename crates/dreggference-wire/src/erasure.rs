@@ -26,8 +26,8 @@ use crate::keccak::TurboShake256;
 /// Domain byte matching `hfhss/crates/dark-pcg-custody/src/turboshake.rs::ds::COMMIT`.
 pub const DS_COMMIT: u8 = 0x23;
 
-/// Domain separation string for the 3-custodian Ed25519 attestation digest, byte-exact with `hfhss`.
-pub const ERASURE_ATTEST_DOMAIN: &[u8] = b"hfhss/plastic-memory/erasure-attest/v3";
+/// Domain separation string for the 3-custodian Ed25519 settlement attestation digest.
+pub const ERASURE_ATTEST_DOMAIN: &[u8] = b"dreggference/erasure-attest/v4";
 
 /// Exact binary wire length of the algebraic core (`16 + 3 * (32 + 4 * 40 + 32) = 688` bytes).
 pub const ERASURE_RECEIPT_CORE_BYTES: usize = 16 + 3 * (32 + 4 * 40 + 32);
@@ -73,8 +73,10 @@ pub fn erasure_core_commit(core_bytes: &[u8]) -> [u8; 32] {
 
 /// Canonical 32-byte attestation digest signed by all 3 custodians over
 /// `(realm, target, prev_commits, commits, erasure_core_commit(core_bytes))`,
-/// matching `hfhss::verifiable_unlearn::erasure_attestation_digest` byte-for-byte.
+/// scoped to the settlement program and job.
 pub fn erasure_attestation_digest(
+    program: &[u8; 32],
+    job_id: u64,
     realm: u64,
     target: u64,
     prev_commits: &[[u8; 32]; 3],
@@ -84,7 +86,7 @@ pub fn erasure_attestation_digest(
     debug_assert_eq!(core_bytes.len(), ERASURE_RECEIPT_CORE_BYTES);
     let core_digest = erasure_core_commit(core_bytes);
     let mut h = TurboShake256::new(DS_COMMIT);
-    h.absorb(ERASURE_ATTEST_DOMAIN)
+    h.absorb(ERASURE_ATTEST_DOMAIN).absorb(program).absorb_u64(job_id)
         .absorb_u64(realm)
         .absorb_u64(target);
     for c in prev_commits {
@@ -227,9 +229,14 @@ impl ErasureReceipt {
     #[inline(never)]
     pub fn verify(
         &self,
+        program: &[u8; 32],
+        job_id: u64,
         expected_custodians: &[[u8; 32]; 3],
         expected_prev_commits: &[[u8; 32]; 3],
     ) -> Result<(), ErasureReject> {
+        if self.realm != job_id || self.target != job_id {
+            return Err(ErasureReject::TranscriptBinding);
+        }
         self.verify_chained(expected_prev_commits)?;
         if expected_custodians.contains(&[0u8; 32])
             || expected_custodians[0] == expected_custodians[1]
@@ -239,7 +246,7 @@ impl ErasureReceipt {
         {
             return Err(ErasureReject::CustodianMismatch);
         }
-        let msg = self.attestation_digest();
+        let msg = self.attestation_digest(program, job_id);
         for (pk, sig) in expected_custodians.iter().zip(&self.signatures) {
             verify_ed25519_strict(pk, &msg, sig).map_err(|bad_sig| {
                 if bad_sig {
@@ -305,6 +312,8 @@ impl ErasureReceipt {
     #[cfg(feature = "std")]
     pub fn attest_with_signing_keys(
         mut self,
+        program: &[u8; 32],
+        job_id: u64,
         prev_commits: [[u8; 32]; 3],
         signing_keys: &[&ed25519_dalek::SigningKey; 3],
     ) -> Self {
@@ -313,7 +322,7 @@ impl ErasureReceipt {
         for i in 0..3 {
             self.custodian_pks[i] = signing_keys[i].verifying_key().to_bytes();
         }
-        let msg = self.attestation_digest();
+        let msg = self.attestation_digest(program, job_id);
         for i in 0..3 {
             self.signatures[i] = signing_keys[i].sign(&msg).to_bytes();
         }
@@ -326,10 +335,10 @@ impl ErasureReceipt {
     }
 
     /// Canonical 32-byte attestation digest signed by all 3 custodians.
-    pub fn attestation_digest(&self) -> [u8; 32] {
+    pub fn attestation_digest(&self, program: &[u8; 32], job_id: u64) -> [u8; 32] {
         let core_bytes = self.to_core_bytes();
         erasure_attestation_digest(
-            self.realm,
+            program, job_id, self.realm,
             self.target,
             &self.prev_commits,
             &self.commits,
@@ -397,11 +406,13 @@ impl ErasureReceipt {
     #[inline(never)]
     pub fn verify_bytes_box(
         b: &[u8],
+        program: &[u8; 32],
+        job_id: u64,
         expected_custodians: &[[u8; 32]; 3],
         expected_prev_commits: &[[u8; 32]; 3],
     ) -> Result<Box<Self>, ErasureReject> {
         let r = Self::from_bytes_box(b)?;
-        r.verify(expected_custodians, expected_prev_commits)?;
+        r.verify(program, job_id, expected_custodians, expected_prev_commits)?;
         Ok(r)
     }
 
@@ -409,9 +420,17 @@ impl ErasureReceipt {
     /// `expected_custodians` and `expected_prev_commits`.
     pub fn verify_bytes(
         b: &[u8],
+        program: &[u8; 32],
+        job_id: u64,
         expected_custodians: &[[u8; 32]; 3],
         expected_prev_commits: &[[u8; 32]; 3],
     ) -> Result<Self, ErasureReject> {
-        Ok(*Self::verify_bytes_box(b, expected_custodians, expected_prev_commits)?)
+        Ok(*Self::verify_bytes_box(
+            b,
+            program,
+            job_id,
+            expected_custodians,
+            expected_prev_commits,
+        )?)
     }
 }

@@ -1,22 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 #
-# Multi-program live `solana-test-validator` smoke test for `dreggference`:
-#   1. Builds all 3 Solana SBF `.so` programs (`dreggference_program.so`,
-#      `dreggference_darkfba.so`, `dreggference_col_dispute.so`) with `cargo-build-sbf`.
-#   2. Boots an isolated local `solana-test-validator` (`http://127.0.0.1:8899`),
-#      recording its PID in `/tmp/dreggference-smoke.pid` and cleaning up
-#      strictly by PID file on exit (never `pkill` / `killall`).
-#   3. Deploys all 3 `.so` programs via real `solana program deploy` over
-#      JSON-RPC and verifies every program with `solana program show`.
-#   4. Runs a live multi-process confidential AI transaction flow through
-#      `dreggference-node` (Token-2022 test `$DREGG` mint, `init-config`,
-#      `register-model`, 3 bonded custodians, 1 HRW worker using `--backend
-#      mock-echo --allow-mock-echo` for CI/localnet protocol smoke, encrypted
-#      `user submit`, decryption, settlement, and live `status` + JSON-RPC
-#      `getProgramAccounts`).
-#
-# Strictly localnet only — refuses any mainnet RPC endpoint.
+# Deploy the four SBF programs to an isolated validator and settle a paid,
+# masked PTQ1 matrix job with three custodians and an erasure challenge.
 
 set -euo pipefail
 
@@ -41,7 +27,7 @@ Options:
   --pid-file <FILE>      Validator PID file (default: private run directory)
   --work-dir <DIR>       Working directory for ephemeral keys and logs (default: fresh directory)
   --skip-build           Skip `cargo-build-sbf` and `cargo build` if binaries already exist
-  --deploy-only          Deploy and verify all 3 SBF programs without running `dreggference-node` E2E
+  --deploy-only          Deploy and verify all 4 SBF programs without running `dreggference-node` E2E
   -h, --help             Show this help
 EOF
 }
@@ -122,13 +108,14 @@ DEPLOY_DIR="${ROOT_DIR}/target/deploy"
 mkdir -p "${DEPLOY_DIR}"
 
 PROGRAMS=(
+    "dreggference-batch-sumcheck:dreggference_batch_sumcheck.so"
     "dreggference-program:dreggference_program.so"
     "dreggference-darkfba:dreggference_darkfba.so"
     "dreggference-col-dispute:dreggference_col_dispute.so"
 )
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-    echo "[smoke] Building all 3 Solana SBF programs with cargo-build-sbf..."
+    echo "[smoke] Building all 4 Solana SBF programs with cargo-build-sbf..."
     for entry in "${PROGRAMS[@]}"; do
         crate="${entry%%:*}"
         echo "[smoke]   -> cargo-build-sbf crates/${crate}/Cargo.toml"
@@ -226,7 +213,7 @@ for attempt in 1 2 3 4 5; do
 done
 
 CORE_PROGRAM_ID=""
-echo "[smoke] Deploying all 3 SBF programs over live JSON-RPC..."
+echo "[smoke] Deploying all 4 SBF programs over live JSON-RPC..."
 for entry in "${PROGRAMS[@]}"; do
     crate="${entry%%:*}"
     so="${entry##*:}"
@@ -327,13 +314,16 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --min-bond 1000000000 \
         --max-bond-cap 100000000000
 
-    MODEL_ROOT_HEX="$(head -c 32 "${ROOT_DIR}/tests/fixtures/winning_tile_ptq1_r128.bin" | od -An -tx1 | tr -d ' \n')"
+    source "${ROOT_DIR}/scripts/bonsai-demo.sh"
+    prepare_demo_matrix
+    MODEL_ROOT_HEX="${MATRIX_ROOT}"
     echo "[smoke] Registering verified PTQ1_0 model #1 (root=${MODEL_ROOT_HEX})..."
 
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" register-model \
         --keypair "${AUTH_KP}" \
         --model-id 1 \
         --merkle-root-hex "${MODEL_ROOT_HEX}" \
+        --dim-m "${MATRIX_ROWS}" --dim-k 5120 --dim-n 128 --dim-r 128 \
         --creator "${TREASURY_PK}" \
         --royalty-bps 0
 
@@ -349,7 +339,7 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     for idx in 0 1 2; do
         kp_var="C${idx}_KP"
         port=$((19100 + idx))
-        "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" custodian --state-dir "${WORK_DIR}/custody-${idx}" \
+        "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" custodian "${MATRIX_ARGS[@]}" --state-dir "${WORK_DIR}/custody-${idx}" \
             --keypair "${!kp_var}" \
             --listen "127.0.0.1:${port}" \
             --peer-urls "${PEER_URLS}" \
@@ -358,8 +348,7 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         echo $! > "${WORK_DIR}/pids/custodian-${idx}.pid"
     done
 
-    # The diagnostic worker receives only the blinded job commitment.
-    WORKER_BACKEND_ARGS=(--backend mock-echo --allow-mock-echo)
+    WORKER_BACKEND_ARGS=(--backend ptq1-matrix "${MATRIX_ARGS[@]}")
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" worker \
         --keypair "${WORKER_KP}" \
         --listen "127.0.0.1:19103" \
@@ -374,7 +363,8 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --keypair "${USER_KP}" \
         --model-id 1 \
         --mode optimistic \
-        --known-worker "$(solana-keygen pubkey "${WORKER_KP}")" --prompt-file /dev/stdin --peer-urls "${PEER_URLS}" --challenge-erasure \
+        --known-worker "$(solana-keygen pubkey "${WORKER_KP}")" --masked-matrix "${MATRIX_WEIGHTS}" "${MATRIX_PUBLIC}" "${WORK_DIR}/output.u64" \
+        --prompt-file "${MATRIX_INPUT}" --peer-urls "${PEER_URLS}" --challenge-erasure \
         --payment-mint "${DREGG_MINT}" \
         --payment-ata "${USER_ATA}" \
         --token-program "${TOKEN_2022_ID}" \
@@ -383,7 +373,8 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --wait \
         --settle \
         --poll-ms 300 \
-        --timeout-secs 90 <<< "Localnet multi-program validator smoke prompt."
+        --timeout-secs 90
+    test "$(wc -c < "${WORK_DIR}/output.u64")" -eq $((MATRIX_ROWS * 128 * 8))
 
     echo "[smoke] Live on-chain protocol status:"
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" status | tee "${WORK_DIR}/logs/final-status.log"
@@ -410,4 +401,4 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
 
 fi
 
-echo "[smoke] ALL 3 PROGRAMS DEPLOYED AND LIVE LOCALNET VALIDATOR SMOKE PASSED!"
+echo "[smoke] ALL 4 PROGRAMS DEPLOYED AND LIVE LOCALNET VALIDATOR SMOKE PASSED!"

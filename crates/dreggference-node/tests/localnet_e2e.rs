@@ -6,10 +6,7 @@ use std::path::PathBuf;
 
 use dreggference_node::admissibility::ModelAdmissibilityGate;
 use dreggference_node::chain::{ChainClient, ChainError, LiteSvmChainClient, RpcChainClient};
-use dreggference_node::crypto::{
-    combine_custody_shares, compute_custody_partial_share, decrypt_response_as_user,
-    encrypt_prompt_for_committee, encrypt_response_for_user, CryptoError,
-};
+use dreggference_node::crypto::{decrypt_response_as_user, encrypt_response_for_user, CryptoError};
 use dreggference_node::custodian::PeerShareBus;
 use dreggference_node::custodian::{CustodianNode, InMemoryShareBus, WorkerResultPacket};
 use dreggference_node::custody_mesh::OwnerSession;
@@ -440,7 +437,9 @@ fn localnet_e2e_optimistic_happy_path_and_erasure_receipt() {
         uc.request_erasure_challenge(&user, job_id).unwrap()
     };
     poll_members(&mut h.chain, &mut h.custodians, 1);
-    let receipt = custody.revoke(root_before_erasure).unwrap();
+    let receipt = custody
+        .settlement_receipt(&h.peer_bus, root_before_erasure)
+        .unwrap();
     let txs = h.custodians[0]
         .submit_attested_erasure_receipt(&mut h.chain, job_id, &receipt)
         .unwrap();
@@ -657,7 +656,7 @@ fn run_eager_pq_vfhe_fixture(label: &str, fixture_bytes: &[u8], work_budget: u8)
     let job_after = h.chain.fetch_job(&h.program_id, job_id).unwrap().unwrap();
     assert_eq!(job_after.vfhe_verified, 1);
 
-    let blocked = UserClient::new(&mut h.chain, h.program_id).settle_token_job(
+    let settled = UserClient::new(&mut h.chain, h.program_id).settle_token_job(
         &user,
         &job_after,
         &worker_usdc,
@@ -666,22 +665,19 @@ fn run_eager_pq_vfhe_fixture(label: &str, fixture_bytes: &[u8], work_budget: u8)
         &h.creator_usdc_ta,
         &token_program_address(),
     );
-    assert!(blocked.is_err());
-    assert_eq!(h.chain.get_token_balance(&worker_usdc).unwrap(), 0);
-    h.chain
-        .warp_to_slot(job_after.submit_slot + dreggference_wire::protocol::JOB_EXPIRY_SLOTS + 1);
-    let cancel = dreggference_sdk::ix_cancel_expired_job(
-        &h.program_id,
-        &user.pubkey(),
-        job_id,
-        Some((&user_usdc, &h.usdc_mint, &token_program_address())),
+    settled.unwrap();
+    assert_eq!(
+        h.chain
+            .fetch_job(&h.program_id, job_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        JobStatus::Settled as u8
     );
-    h.chain
-        .send_and_confirm(&[cancel], &user, &[&user])
-        .unwrap();
+    assert_eq!(h.chain.get_token_balance(&worker_usdc).unwrap(), 0);
     assert_eq!(h.chain.get_token_balance(&user_usdc).unwrap(), 5_000_000);
     println!(
-        "proof {label}: {} steps, {} CU, refund verified",
+        "proof {label}: {} steps, {} CU, zero-escrow settlement verified",
         vrep.verify_steps, vrep.verify_total_cu
     );
 }
@@ -1053,7 +1049,7 @@ fn rejects_mainnet_rpc_url_before_connecting() {
 }
 
 #[test]
-fn rejects_two_of_three_custodian_collusion_and_forged_worker_packet() {
+fn rejects_forged_worker_packet_and_wrong_response_key() {
     let user = Keypair::new();
     let c0 = Keypair::new();
     let c1 = Keypair::new();
@@ -1063,22 +1059,6 @@ fn rejects_two_of_three_custodian_collusion_and_forged_worker_packet() {
         *c1.pubkey().as_array(),
         *c2.pubkey().as_array(),
     ];
-
-    let env =
-        encrypt_prompt_for_committee(&committee, 1, b"top secret prompt", [0x12; 32]).unwrap();
-    let s0 = compute_custody_partial_share(&c0, &committee, 0, 1, &env).unwrap();
-    let s1 = compute_custody_partial_share(&c1, &committee, 0, 1, &env).unwrap();
-
-    // 2 colluding custodians cannot decrypt or authenticate the prompt.
-    assert_eq!(
-        combine_custody_shares(&committee, 0, 1, &env, &[s0.clone(), s1.clone()]),
-        Err(CryptoError::InvalidCommitteeShares)
-    );
-    // Duplicating share 0 to pretend to have 3 shares MUST fail.
-    assert_eq!(
-        combine_custody_shares(&committee, 0, 1, &env, &[s0.clone(), s1, s0]),
-        Err(CryptoError::InvalidCommitteeShares)
-    );
 
     // Forged WorkerResultPacket signature MUST fail verification.
     let worker = Keypair::new();

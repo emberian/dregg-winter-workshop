@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! `Ring71 = Z_{p61}[X] / Phi_71(X)` (`DEG71 = 70`, `RING71_WIRE_BYTES = 534`, 144-slot CRT),
-//! pure `#![no_std]` with compile-time precomputed NTT/CRT tables and stack-safe out-buffer
-//! variants for Solana SBF's 4 KiB stack frame limit.
+//! Zero-alloc `Ring71 = Z_{p61}[X] / Phi_71(X)` (`DEG71 = 70`, `RING71_WIRE_BYTES = 534`,
+//! 144-slot CRT) with external scratch buffers so every function stays well under Solana SBF's
+//! 4 KiB stack frame limit with zero heap allocations.
 
-use alloc::boxed::Box;
-
-use crate::fp::{Fp, P};
+use crate::fp::{mul64_hi, mul64_wide_lt62, Fp, HALF_P, P, TWO_P};
 use crate::keccak::Transcript;
+use alloc::boxed::Box;
 
 /// Degree of `Phi_71 = 1 + X + ... + X^70`.
 pub const DEG71: usize = 70;
@@ -21,33 +20,35 @@ pub const CRT71_LEN: usize = CRT71_LO + CRT71_HI;
 pub const NTT71_LEN: usize = CRT71_LEN;
 /// Canonical bitpacked wire size (`70 * 61 = 4270` bits = 534 bytes, top 2 bits zero).
 pub const RING71_WIRE_BYTES: usize = 534;
+/// Unpacked aligned storage size in bytes (`70 * 8 = 560` bytes).
+pub const RING71_RAW_BYTES: usize = DEG71 * 8;
+/// Unpacked NTT / Acc storage size in bytes (`144 * 8 = 1152` bytes).
+pub const RING71_NTT_BYTES: usize = NTT71_LEN * 8;
 
 pub const CHAL71_T1: usize = 28;
 pub const CHAL71_T2: usize = 9;
 pub const CHAL71_L1: u64 = (CHAL71_T1 + 2 * CHAL71_T2) as u64;
 pub const CHAL71_L2_SQ: u64 = (CHAL71_T1 + 4 * CHAL71_T2) as u64;
 
-const HALF_P: u64 = (P - 1) / 2;
-const TWO_P: u64 = P << 1;
-
 #[inline(always)]
 pub const fn centered_fp(x: Fp) -> i64 {
-    let v = x.value();
-    if v <= HALF_P {
-        v as i64
-    } else {
-        -((P - v) as i64)
-    }
+    x.centered()
 }
 
 #[inline(always)]
 pub const fn fp_from_signed(x: i64) -> Fp {
-    let m = Fp::new(x.unsigned_abs());
-    if x >= 0 {
-        m
-    } else {
-        Fp::ZERO.sub_c(m)
+    Fp::from_signed(x)
+}
+
+/// One balanced base-`2^bits` digit: `(d, (cur - d) >> bits)` with `d in (-2^(bits-1), 2^(bits-1)]`.
+#[inline(always)]
+pub const fn digit_pow2(cur: i64, bits: u32) -> (i64, i64) {
+    let base = 1i64 << bits;
+    let mut rem = cur & (base - 1);
+    if rem > (base >> 1) {
+        rem -= base;
     }
+    (rem, (cur - rem) >> bits)
 }
 
 #[inline(always)]
@@ -79,7 +80,7 @@ const fn shoup_precomp(w: u64) -> u64 {
 
 #[inline(always)]
 const fn shoup_mul_lazy(x: u64, w: u64, w_shoup: u64) -> u64 {
-    let q = ((x as u128 * w_shoup as u128) >> 64) as u64;
+    let q = mul64_hi(x, w_shoup);
     x.wrapping_mul(w).wrapping_sub(q.wrapping_mul(P))
 }
 
@@ -220,8 +221,23 @@ pub struct Ring71Ntt(pub [Fp; NTT71_LEN]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring71Acc(pub [Fp; NTT71_LEN]);
 
-/// Each stage takes lazy residues below 4P. Halving that range before the
-/// butterfly keeps both outputs below 4P, which fits in a native word.
+/// Stack-safe external CRT scratch buffer (1,856 bytes when held in a single outer frame or PDA).
+pub struct CrtScratch {
+    pub lo: [u64; CRT71_LO],
+    pub hi: [u64; CRT71_HI],
+    pub t: [Fp; CRT71_HI],
+    pub h: [Fp; IDX71],
+}
+
+impl CrtScratch {
+    pub const ZERO: Self = Self {
+        lo: [0u64; CRT71_LO],
+        hi: [0u64; CRT71_HI],
+        t: [Fp::ZERO; CRT71_HI],
+        h: [Fp::ZERO; IDX71],
+    };
+}
+
 #[inline(never)]
 fn ntt_lazy<const N: usize>(a: &mut [u64; N], stages: &[[u64; 64]; 7], shoup: &[[u64; 64]; 7]) {
     for pair in a.chunks_exact_mut(2) {
@@ -267,7 +283,7 @@ const fn canon_4p(mut x: u64) -> Fp {
     }
 }
 
-/// Forward 144-slot CRT evaluation writing directly into `out` (stack-safe for SBF).
+/// Forward 144-slot CRT evaluation writing directly into `out` (stack frame < 1.3 KiB).
 #[inline(never)]
 pub fn crt_forward_into(a: &[Fp; DEG71], out: &mut [Fp; CRT71_LEN]) {
     let mut lo = [0u64; CRT71_LO];
@@ -281,17 +297,17 @@ pub fn crt_forward_into(a: &[Fp; DEG71], out: &mut [Fp; CRT71_LEN]) {
 
     let mut hi = [0u64; CRT71_HI];
     let (c1, c2, c3, c4) = (
-        CRT_TABLES.c_pow[1].value() as u128,
-        CRT_TABLES.c_pow[2].value() as u128,
-        CRT_TABLES.c_pow[3].value() as u128,
-        CRT_TABLES.c_pow[4].value() as u128,
+        CRT_TABLES.c_pow[1].value(),
+        CRT_TABLES.c_pow[2].value(),
+        CRT_TABLES.c_pow[3].value(),
+        CRT_TABLES.c_pow[4].value(),
     );
     for j in 0..6 {
-        let acc = a[j].value() as u128
-            + a[16 + j].value() as u128 * c1
-            + a[32 + j].value() as u128 * c2
-            + a[48 + j].value() as u128 * c3
-            + a[64 + j].value() as u128 * c4;
+        let acc = (a[j].value() as u128)
+            .wrapping_add(mul64_wide_lt62(a[16 + j].value(), c1))
+            .wrapping_add(mul64_wide_lt62(a[32 + j].value(), c2))
+            .wrapping_add(mul64_wide_lt62(a[48 + j].value(), c3))
+            .wrapping_add(mul64_wide_lt62(a[64 + j].value(), c4));
         hi[TABLES.bitrev16[j] as usize] = shoup_mul_exact(
             Fp::from_u128(acc).value(),
             CRT_TABLES.g_pow[j],
@@ -299,10 +315,10 @@ pub fn crt_forward_into(a: &[Fp; DEG71], out: &mut [Fp; CRT71_LEN]) {
         );
     }
     for j in 6..CRT71_HI {
-        let acc = a[j].value() as u128
-            + a[16 + j].value() as u128 * c1
-            + a[32 + j].value() as u128 * c2
-            + a[48 + j].value() as u128 * c3;
+        let acc = (a[j].value() as u128)
+            .wrapping_add(mul64_wide_lt62(a[16 + j].value(), c1))
+            .wrapping_add(mul64_wide_lt62(a[32 + j].value(), c2))
+            .wrapping_add(mul64_wide_lt62(a[48 + j].value(), c3));
         hi[TABLES.bitrev16[j] as usize] = shoup_mul_exact(
             Fp::from_u128(acc).value(),
             CRT_TABLES.g_pow[j],
@@ -316,7 +332,7 @@ pub fn crt_forward_into(a: &[Fp; DEG71], out: &mut [Fp; CRT71_LEN]) {
 }
 
 /// Inverse 144-slot CRT + reduction modulo `Phi_71` writing directly into `out`
-/// (zero heap allocations, `< 2 KiB` stack frame for Solana SBF).
+/// (zero heap allocations, `< 2.1 KiB` stack frame).
 #[inline(never)]
 pub fn crt_reduce_into(v: &[Fp; CRT71_LEN], out: &mut [Fp; DEG71]) {
     let mut r1 = [0u64; CRT71_LO];
@@ -338,7 +354,7 @@ pub fn crt_reduce_into(v: &[Fp; CRT71_LEN], out: &mut [Fp; DEG71]) {
     for j in 0..CRT71_HI {
         let mut s = r1[j] as u128;
         for k in 1..8 {
-            s += CRT_TABLES.c_pow[k].value() as u128 * r1[CRT71_HI * k + j] as u128;
+            s = s.wrapping_add(mul64_wide_lt62(CRT_TABLES.c_pow[k].value(), r1[CRT71_HI * k + j]));
         }
         let lhs = Fp::from_canonical(shoup_mul_exact(
             u_raw[j],
@@ -378,31 +394,50 @@ pub fn crt_reduce_into(v: &[Fp; CRT71_LEN], out: &mut [Fp; DEG71]) {
     }
 }
 
+/// Zero-alloc multiplication of two power-basis elements writing into `out` using caller's NTT scratch.
+#[inline(never)]
+pub fn ring_mul_into(
+    lhs: &Ring71Coeff,
+    rhs: &Ring71Coeff,
+    a_ntt: &mut [Fp; NTT71_LEN],
+    b_ntt: &mut [Fp; NTT71_LEN],
+    out: &mut Ring71Coeff,
+) {
+    crt_forward_into(&lhs.0, a_ntt);
+    crt_forward_into(&rhs.0, b_ntt);
+    for s in 0..NTT71_LEN {
+        a_ntt[s] *= b_ntt[s];
+    }
+    crt_reduce_into(a_ntt, &mut out.0);
+}
+
+/// Zero-alloc multiplication `lhs * rhs_ntt` where `rhs_ntt` is already in NTT domain.
+#[inline(never)]
+pub fn ring_mul_ntt_into(
+    lhs: &Ring71Coeff,
+    rhs_ntt: &[Fp; NTT71_LEN],
+    tmp_ntt: &mut [Fp; NTT71_LEN],
+    out: &mut Ring71Coeff,
+) {
+    crt_forward_into(&lhs.0, tmp_ntt);
+    for s in 0..NTT71_LEN {
+        tmp_ntt[s] *= rhs_ntt[s];
+    }
+    crt_reduce_into(tmp_ntt, &mut out.0);
+}
+
 pub fn crt_forward(a: &[Fp; DEG71]) -> [Fp; CRT71_LEN] {
     let mut out = [Fp::ZERO; CRT71_LEN];
     crt_forward_into(a, &mut out);
     out
 }
-
 pub fn crt_reduce(v: &[Fp; CRT71_LEN]) -> Ring71Coeff {
     let mut out = [Fp::ZERO; DEG71];
     crt_reduce_into(v, &mut out);
     Ring71Coeff(out)
 }
-
 impl Ring71Coeff {
-    pub const ZERO: Self = Self([Fp::ZERO; DEG71]);
-
-    pub fn one() -> Self {
-        let mut c = [Fp::ZERO; DEG71];
-        c[0] = Fp::ONE;
-        Self(c)
-    }
-
-    pub fn from_signed(coeffs: &[i64; DEG71]) -> Self {
-        Self(coeffs.map(fp_from_signed))
-    }
-
+    #[inline(never)]
     pub fn add(&self, rhs: &Self) -> Self {
         let mut out = [Fp::ZERO; DEG71];
         for i in 0..DEG71 {
@@ -411,12 +446,7 @@ impl Ring71Coeff {
         Self(out)
     }
 
-    pub fn add_assign(&mut self, rhs: &Self) {
-        for i in 0..DEG71 {
-            self.0[i] += rhs.0[i];
-        }
-    }
-
+    #[inline(never)]
     pub fn sub(&self, rhs: &Self) -> Self {
         let mut out = [Fp::ZERO; DEG71];
         for i in 0..DEG71 {
@@ -425,52 +455,6 @@ impl Ring71Coeff {
         Self(out)
     }
 
-    pub fn scale_fp(&self, s: Fp) -> Self {
-        let mut out = [Fp::ZERO; DEG71];
-        for i in 0..DEG71 {
-            out[i] = self.0[i] * s;
-        }
-        Self(out)
-    }
-
-    pub fn to_ntt_box(&self) -> Box<Ring71Ntt> {
-        let mut out = Box::new(Ring71Ntt::ZERO);
-        crt_forward_into(&self.0, &mut out.0);
-        out
-    }
-
-    pub fn to_ntt(&self) -> Ring71Ntt {
-        Ring71Ntt(crt_forward(&self.0))
-    }
-
-    /// Fast exact multiplication `self * chal (mod Phi_71)` exploiting sparse short challenges
-    /// (`chal` in `C_{28, 9}`: 28 coeffs in `{-1, +1}`, 9 in `{-2, +2}`, zero NTTs, ~16k CU in SBF).
-    /// Falls back to full CRT multiplication if `chal` has any coefficient with `|c| > 2`.
-    #[inline(never)]
-    pub fn mul_short_chal(&self, chal: &Self) -> Self {
-        // Linear convolution first. Each shifted destination is contiguous and
-        // non-wrapping. Fold X^71 = 1 once, then eliminate X^70 with Phi_71.
-        let mut h = [Fp::ZERO; 2 * DEG71 - 1];
-        for (j, &coefficient) in chal.0.iter().enumerate() {
-            let window = &mut h[j..j + DEG71];
-            match centered_fp(coefficient) {
-                0 => continue,
-                1 => window.iter_mut().zip(&self.0).for_each(|(d, &v)| *d += v),
-                -1 => window.iter_mut().zip(&self.0).for_each(|(d, &v)| *d -= v),
-                2 => window.iter_mut().zip(&self.0).for_each(|(d, &v)| *d += v + v),
-                -2 => window.iter_mut().zip(&self.0).for_each(|(d, &v)| *d -= v + v),
-                _ => return self.mul(chal),
-            }
-        }
-        let (low, high) = h.split_at_mut(IDX71);
-        for (d, &v) in low.iter_mut().zip(high.iter()) {
-            *d += v;
-        }
-        let out = core::array::from_fn(|i| low[i] - low[DEG71]);
-        Self(out)
-    }
-
-    /// Multiply two power-basis elements via 144-slot CRT (stack-safe).
     #[inline(never)]
     pub fn mul(&self, rhs: &Self) -> Self {
         let mut a = Box::new([Fp::ZERO; CRT71_LEN]);
@@ -485,10 +469,165 @@ impl Ring71Coeff {
         Self(out)
     }
 
+    #[inline(never)]
+    pub fn to_ntt_box(&self) -> Box<Ring71Ntt> {
+        let mut out = Box::new(Ring71Ntt::ZERO);
+        crt_forward_into(&self.0, &mut out.0);
+        out
+    }
+
+    #[inline(never)]
+    pub fn scale_fp(&self, s: Fp) -> Self {
+        let mut out = [Fp::ZERO; DEG71];
+        for i in 0..DEG71 {
+            out[i] = self.0[i] * s;
+        }
+        Self(out)
+    }
+
+    pub const ZERO: Self = Self([Fp::ZERO; DEG71]);
+
+    pub fn one() -> Self {
+        let mut c = [Fp::ZERO; DEG71];
+        c[0] = Fp::ONE;
+        Self(c)
+    }
+
+    pub fn from_signed(coeffs: &[i64; DEG71]) -> Self {
+        Self(coeffs.map(fp_from_signed))
+    }
+
+    pub fn centered(&self) -> [i64; DEG71] {
+        self.0.map(centered_fp)
+    }
+
+    pub fn add_assign(&mut self, rhs: &Self) {
+        for i in 0..DEG71 {
+            self.0[i] += rhs.0[i];
+        }
+    }
+
+    pub fn sub_into(&self, rhs: &Self, out: &mut Self) {
+        for i in 0..DEG71 {
+            out.0[i] = self.0[i] - rhs.0[i];
+        }
+    }
+
+    pub fn neg_into(&self, out: &mut Self) {
+        for i in 0..DEG71 {
+            out.0[i] = -self.0[i];
+        }
+    }
+
+    pub fn add_scaled_assign(&mut self, rhs: &Self, s: Fp) {
+        for i in 0..DEG71 {
+            self.0[i] += rhs.0[i] * s;
+        }
+    }
+
+    pub fn to_ntt(&self) -> Ring71Ntt {
+        let mut out = [Fp::ZERO; NTT71_LEN];
+        crt_forward_into(&self.0, &mut out);
+        Ring71Ntt(out)
+    }
+
+    /// Fast exact multiplication `self * chal (mod Phi_71)` exploiting sparse short challenges
+    /// (`chal` in `C_{28, 9}`: 28 coeffs in `{-1, +1}`, 9 in `{-2, +2}`, zero NTTs, `< 1.3 KiB` stack).
+    #[inline(never)]
+    pub fn mul_short_chal(&self, chal: &Self) -> Self {
+        let mut out = Self::ZERO;
+        if self.mul_short_chal_into(chal, &mut out) {
+            out
+        } else {
+            self.mul(chal)
+        }
+    }
+
+    #[inline(never)]
+    pub fn mul_short_chal_into(&self, chal: &Self, out: &mut Self) -> bool {
+        let mut h = [Fp::ZERO; 2 * DEG71 - 1];
+        for (j, &coefficient) in chal.0.iter().enumerate() {
+            let window = &mut h[j..j + DEG71];
+            match centered_fp(coefficient) {
+                0 => continue,
+                1 => {
+                    for (d, &v) in window.iter_mut().zip(&self.0) {
+                        *d += v;
+                    }
+                }
+                -1 => {
+                    for (d, &v) in window.iter_mut().zip(&self.0) {
+                        *d -= v;
+                    }
+                }
+                2 => {
+                    for (d, &v) in window.iter_mut().zip(&self.0) {
+                        *d += v + v;
+                    }
+                }
+                -2 => {
+                    for (d, &v) in window.iter_mut().zip(&self.0) {
+                        *d -= v + v;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        let (low, high) = h.split_at_mut(IDX71);
+        for (d, &v) in low.iter_mut().zip(high.iter()) {
+            *d += v;
+        }
+        let top = low[DEG71];
+        for i in 0..DEG71 {
+            out.0[i] = low[i] - top;
+        }
+        true
+    }
+
+    /// Accumulate `self * chal (mod Phi_71)` into `acc` (zero NTTs for sparse short `chal`).
+    #[inline(never)]
+    pub fn add_mul_short_chal_assign(acc: &mut Self, lhs: &Self, chal: &Self) {
+        let mut h = [Fp::ZERO; 2 * DEG71 - 1];
+        for (j, &coefficient) in chal.0.iter().enumerate() {
+            let window = &mut h[j..j + DEG71];
+            match centered_fp(coefficient) {
+                0 => continue,
+                1 => {
+                    for (d, &v) in window.iter_mut().zip(&lhs.0) {
+                        *d += v;
+                    }
+                }
+                -1 => {
+                    for (d, &v) in window.iter_mut().zip(&lhs.0) {
+                        *d -= v;
+                    }
+                }
+                2 => {
+                    for (d, &v) in window.iter_mut().zip(&lhs.0) {
+                        *d += v + v;
+                    }
+                }
+                -2 => {
+                    for (d, &v) in window.iter_mut().zip(&lhs.0) {
+                        *d -= v + v;
+                    }
+                }
+                _ => unreachable!("challenge must lie in C_(28,9)"),
+            }
+        }
+        let (low, high) = h.split_at_mut(IDX71);
+        for (d, &v) in low.iter_mut().zip(high.iter()) {
+            *d += v;
+        }
+        let top = low[DEG71];
+        for i in 0..DEG71 {
+            acc.0[i] += low[i] - top;
+        }
+    }
+
     /// 61-bit little-endian wire encoding (534 bytes, top 2 bits zero).
     #[inline(never)]
-    pub fn to_wire_bytes(&self) -> [u8; RING71_WIRE_BYTES]{
-        let mut out = [0u8; RING71_WIRE_BYTES];
+    pub fn write_wire_bytes(&self, out: &mut [u8; RING71_WIRE_BYTES]) {
         let mut word = 0u64;
         let mut bits = 0u32;
         let mut pos = 0;
@@ -505,20 +644,25 @@ impl Ring71Coeff {
         }
         let tail = &mut out[pos..];
         tail.copy_from_slice(&word.to_le_bytes()[..tail.len()]);
+    }
+
+    #[inline(never)]
+    pub fn to_wire_bytes(&self) -> [u8; RING71_WIRE_BYTES] {
+        let mut out = [0u8; RING71_WIRE_BYTES];
+        self.write_wire_bytes(&mut out);
         out
     }
 
-    /// Strict canonical wire decoding with a single 64-bit carry word.
+    /// Strict canonical wire decoding into `out`.
     #[inline(never)]
-    pub fn from_wire_bytes(bytes: &[u8; RING71_WIRE_BYTES]) -> Option<Self> {
+    pub fn from_wire_bytes_into(bytes: &[u8; RING71_WIRE_BYTES], out: &mut Self) -> bool {
         if bytes[RING71_WIRE_BYTES - 1] >> 6 != 0 {
-            return None;
+            return false;
         }
         let mut chunks = bytes.chunks_exact(8);
         let mut word = 0u64;
         let mut bits = 0u32;
-        let mut out = [Fp::ZERO; DEG71];
-        for slot in &mut out {
+        for slot in &mut out.0 {
             let v = if bits >= 61 {
                 bits -= 61;
                 let v = word;
@@ -537,9 +681,18 @@ impl Ring71Coeff {
                 bits += 3;
                 v
             };
-            *slot = Fp::from_canonical(v & ((1u64 << 61) - 1))?;
+            let Some(fp) = Fp::from_canonical(v & ((1u64 << 61) - 1)) else {
+                return false;
+            };
+            *slot = fp;
         }
-        Some(Self(out))
+        true
+    }
+
+    #[inline(never)]
+    pub fn from_wire_bytes(bytes: &[u8; RING71_WIRE_BYTES]) -> Option<Self> {
+        let mut out = Self::ZERO;
+        Self::from_wire_bytes_into(bytes, &mut out).then_some(out)
     }
 
     /// `Tr_{R / F_p}(self) = 71 c_0 - sum_{k=0..69} c_k`.
@@ -577,22 +730,13 @@ impl Ring71Coeff {
 }
 
 impl Ring71Ntt {
-    pub const ZERO: Self = Self([Fp::ZERO; NTT71_LEN]);
-
-    pub fn add_assign(&mut self, rhs: &Self) {
-        for i in 0..NTT71_LEN {
-            self.0[i] += rhs.0[i];
-        }
-    }
-
+    #[inline(never)]
     pub fn sub_assign(&mut self, rhs: &Self) {
         for i in 0..NTT71_LEN {
             self.0[i] -= rhs.0[i];
         }
     }
-}
 
-impl Ring71Acc {
     pub const ZERO: Self = Self([Fp::ZERO; NTT71_LEN]);
 
     pub fn add_assign(&mut self, rhs: &Self) {
@@ -601,21 +745,83 @@ impl Ring71Acc {
         }
     }
 
-    pub fn add_mul_assign(&mut self, a: &Ring71Ntt, b: &Ring71Ntt) {
+    pub fn sub(&self, rhs: &Self) -> Self {
+        let mut out = [Fp::ZERO; NTT71_LEN];
         for i in 0..NTT71_LEN {
-            self.0[i] += a.0[i] * b.0[i];
+            out[i] = self.0[i] - rhs.0[i];
+        }
+        Self(out)
+    }
+
+    pub fn mul(&self, rhs: &Self) -> Ring71Acc {
+        let mut out = [Fp::ZERO; NTT71_LEN];
+        for i in 0..NTT71_LEN {
+            out[i] = self.0[i] * rhs.0[i];
+        }
+        Ring71Acc(out)
+    }
+
+    pub fn scale_fp(&self, s: Fp) -> Self {
+        let mut out = [Fp::ZERO; NTT71_LEN];
+        for i in 0..NTT71_LEN {
+            out[i] = self.0[i] * s;
+        }
+        Self(out)
+    }
+}
+
+impl Ring71Acc {
+    pub fn add_mul_assign(&mut self, a: &Ring71Ntt, b: &Ring71Ntt) {
+        self.add_mul_words(&a.0, &b.0);
+    }
+
+    pub const ZERO: Self = Self([Fp::ZERO; NTT71_LEN]);
+
+    pub fn add_assign(&mut self, rhs: &Self) {
+        for i in 0..NTT71_LEN {
+            self.0[i] += rhs.0[i];
+        }
+    }
+
+    pub fn add_mul_words(&mut self, a: &[Fp; NTT71_LEN], b: &[Fp; NTT71_LEN]) {
+        for i in 0..NTT71_LEN {
+            self.0[i] += a[i] * b[i];
         }
     }
 
     pub fn reduce(&self) -> Ring71Coeff {
-        crt_reduce(&self.0)
+        let mut out = Ring71Coeff::ZERO;
+        crt_reduce_into(&self.0, &mut out.0);
+        out
     }
 }
 
-/// Sample uniformly from `C_{28, 9}` matching `dsig-v2/crates/dsig-lattice-pcs/src/ring71.rs`.
-pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> Ring71Coeff {
+/// Decompose a `Ring71Coeff` into `out.len()` balanced base-`2^bits` digits.
+pub fn decompose_balanced71_into(elem: &Ring71Coeff, bits: u32, out: &mut [Ring71Coeff]) {
+    for slot in out.iter_mut() {
+        *slot = Ring71Coeff::ZERO;
+    }
+    for (k, &v) in elem.0.iter().enumerate() {
+        let mut cur = centered_fp(v);
+        for d in out.iter_mut() {
+            let (dig, next) = digit_pow2(cur, bits);
+            d.0[k] = fp_from_signed(dig);
+            cur = next;
+        }
+        debug_assert_eq!(cur, 0);
+    }
+}
+
+/// Sample uniformly from `C_{28, 9}` into `out`.
+#[inline(never)]
+pub fn sample_chal71_28_9_into(
+    tr: &mut Transcript,
+    domain: &[u8],
+    label: &[u8],
+    out: &mut Ring71Coeff,
+) {
     tr.absorb(domain, label);
-    let mut coeffs = [0i64; DEG71];
+    let mut coeffs = [0i8; DEG71];
     let mut placed = 0;
     while placed < CHAL71_T1 {
         let pos = tr.challenge_index(7);
@@ -634,17 +840,30 @@ pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> R
         coeffs[pos] = if tr.challenge_index(1) == 0 { 2 } else { -2 };
         placed2 += 1;
     }
-    Ring71Coeff::from_signed(&coeffs)
+    for i in 0..DEG71 {
+        out.0[i] = fp_from_signed(coeffs[i] as i64);
+    }
 }
 
-/// Sample a uniform `Ring71` element matching `ring71.rs::sample_uniform71`.
-pub fn sample_uniform71(tr: &mut Transcript, label: &[u8]) -> Ring71Coeff {
+pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> Ring71Coeff {
+    let mut out = Ring71Coeff::ZERO;
+    sample_chal71_28_9_into(tr, domain, label, &mut out);
+    out
+}
+
+/// Sample a uniform `Ring71` element into `out`.
+#[inline(never)]
+pub fn sample_uniform71_into(tr: &mut Transcript, label: &[u8], out: &mut Ring71Coeff) {
     tr.absorb(b"ring71/uniform", label);
-    let mut c = [Fp::ZERO; DEG71];
-    for slot in &mut c {
+    for slot in &mut out.0 {
         *slot = tr.challenge_fp();
     }
-    Ring71Coeff(c)
+}
+
+pub fn sample_uniform71(tr: &mut Transcript, label: &[u8]) -> Ring71Coeff {
+    let mut out = Ring71Coeff::ZERO;
+    sample_uniform71_into(tr, label, &mut out);
+    out
 }
 
 /// Sample a degree-2 batching element `g[0] + g[1] X + g[2] X^2`.
@@ -656,29 +875,40 @@ pub fn sample_deg2_71(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> [Fp; 
 /// Accumulate `(g[0] + g[1] X + g[2] X^2) * c (mod Phi_71)` into `acc`.
 #[inline(never)]
 pub fn add_mul_deg2_acc(acc: &mut [u128; DEG71], c: &Ring71Coeff, g: &[Fp; 3]) {
-    let g0 = g[0].value() as u128;
-    let g1 = g[1].value() as u128;
-    let g2 = g[2].value() as u128;
+    let g0 = g[0].value();
+    let g1 = g[1].value();
+    let g2 = g[2].value();
     let shift = (Fp::ZERO - g[1] * c.0[DEG71 - 1] - g[2] * c.0[DEG71 - 2]).value() as u128;
-    acc[0] += g0 * c.0[0].value() as u128 + g2 * c.0[DEG71 - 1].value() as u128 + shift;
-    acc[1] += g0 * c.0[1].value() as u128 + g1 * c.0[0].value() as u128 + shift;
+    acc[0] = acc[0]
+        .wrapping_add(mul64_wide_lt62(g0, c.0[0].value()))
+        .wrapping_add(mul64_wide_lt62(g2, c.0[DEG71 - 1].value()))
+        .wrapping_add(shift);
+    acc[1] = acc[1]
+        .wrapping_add(mul64_wide_lt62(g0, c.0[1].value()))
+        .wrapping_add(mul64_wide_lt62(g1, c.0[0].value()))
+        .wrapping_add(shift);
     for k in 2..DEG71 {
-        acc[k] += g0 * c.0[k].value() as u128
-            + g1 * c.0[k - 1].value() as u128
-            + g2 * c.0[k - 2].value() as u128
-            + shift;
+        acc[k] = acc[k]
+            .wrapping_add(mul64_wide_lt62(g0, c.0[k].value()))
+            .wrapping_add(mul64_wide_lt62(g1, c.0[k - 1].value()))
+            .wrapping_add(mul64_wide_lt62(g2, c.0[k - 2].value()))
+            .wrapping_add(shift);
     }
 }
 
 #[inline(never)]
-pub fn mul_deg2_71(c: &Ring71Coeff, g: &[Fp; 3]) -> Ring71Coeff {
+pub fn add_mul_deg2_into(dst: &mut Ring71Coeff, c: &Ring71Coeff, g: &[Fp; 3]) {
     let mut acc = [0u128; DEG71];
     add_mul_deg2_acc(&mut acc, c, g);
-    let mut out = [Fp::ZERO; DEG71];
     for k in 0..DEG71 {
-        out[k] = Fp::from_u128(acc[k]);
+        dst.0[k] += Fp::from_u128(acc[k]);
     }
-    Ring71Coeff(out)
+}
+
+pub fn mul_deg2_71(c: &Ring71Coeff, g: &[Fp; 3]) -> Ring71Coeff {
+    let mut out = Ring71Coeff::ZERO;
+    add_mul_deg2_into(&mut out, c, g);
+    out
 }
 
 /// Canonical-embedding geometry factor for `Phi_71` (`71^(1/70) < 1.0629`).

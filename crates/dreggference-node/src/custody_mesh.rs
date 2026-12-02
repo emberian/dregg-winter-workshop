@@ -353,49 +353,73 @@ pub fn serve_with_head(
     let signing = keypair_to_signing_key(&key);
     let (finished, acknowledged) = std::sync::mpsc::channel();
     thread::spawn(move || {
-        let mut accepted = [false; 4];
-        for client in listener.incoming() {
-            let Ok(mut net) = client else { break };
-            let auth = (|| -> io::Result<_> {
-                net.set_nodelay(true)?;
-                net.set_read_timeout(Some(Duration::from_secs(3)))?;
-                let mut b = [0];
-                net.read_exact(&mut b)?;
-                let from = b[0] as usize;
-                if from <= member || from > OWNER || accepted[from] {
-                    return Err(invalid("unexpected peer"));
-                }
-                let channel = handshake(&mut net, &p, &key, member, from, false)?;
-                net.set_read_timeout(None)?;
-                Ok((from, channel))
-            })();
-            if let Ok((from, channel)) = auth {
-                let path = if from == OWNER {
-                    format!("pm-owner{member}.sock")
-                } else {
-                    format!("pm-peer{member}.sock")
-                };
-                let socket = dir.join(path);
-                accepted[from] = true;
-                let head = head.clone();
-                let job = p.job_id;
-                let finished = finished.clone();
-                thread::spawn(move || -> io::Result<()> {
-                    let unix = retry(|| UnixStream::connect(socket.as_path()))?;
-                    if from == OWNER {
-                        let (outer, inner) = UnixStream::pair()?;
-                        thread::spawn(move || observe_owner(inner, unix, job, head));
-                        let result = tunnel(net, outer, channel, None);
-                        let _ = finished.send(());
-                        result
-                    } else {
-                        tunnel(net, unix, channel, Some(from))
-                    }
-                });
-                if (member + 1..=OWNER).all(|i| accepted[i]) {
-                    break;
-                }
+        let accepted = Arc::new(std::sync::Mutex::new([false; 4]));
+        let slots = &crate::connections::NOISE_HANDSHAKES;
+        let key = Arc::new(key);
+        let p = Arc::new(p);
+        if listener.set_nonblocking(true).is_err() {
+            return;
+        }
+        loop {
+            if (member + 1..=OWNER).all(|i| accepted.lock().unwrap()[i]) {
+                break;
             }
+            let (mut net, peer) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let Some(permit) = slots.acquire(peer.ip(), &net) else {
+                continue;
+            };
+            let (accepted, dir, p, key) = (accepted.clone(), dir.clone(), p.clone(), key.clone());
+            let (head, finished) = (head.clone(), finished.clone());
+            thread::spawn(move || {
+                let auth = (|| -> io::Result<_> {
+                    net.set_nonblocking(false)?;
+                    net.set_nodelay(true)?;
+                    net.set_write_timeout(Some(Duration::from_secs(3)))?;
+                    net.set_read_timeout(Some(Duration::from_secs(3)))?;
+                    let mut b = [0];
+                    net.read_exact(&mut b)?;
+                    let from = b[0] as usize;
+                    if from <= member || from > OWNER || accepted.lock().unwrap()[from] {
+                        return Err(invalid("unexpected peer"));
+                    }
+                    let channel = handshake(&mut net, &p, &key, member, from, false)?;
+                    net.set_read_timeout(None)?;
+                    net.set_write_timeout(None)?;
+                    Ok((from, channel))
+                })();
+                if let Ok((from, channel)) = auth {
+                    let path = if from == OWNER {
+                        format!("pm-owner{member}.sock")
+                    } else {
+                        format!("pm-peer{member}.sock")
+                    };
+                    let socket = dir.join(path);
+                    if std::mem::replace(&mut accepted.lock().unwrap()[from], true) {
+                        return;
+                    }
+                    drop(permit);
+                    let job = p.job_id;
+                    let _ = (|| -> io::Result<()> {
+                        let unix = retry(|| UnixStream::connect(socket.as_path()))?;
+                        if from == OWNER {
+                            let (outer, inner) = UnixStream::pair()?;
+                            thread::spawn(move || observe_owner(inner, unix, job, head));
+                            let result = tunnel(net, outer, channel, None);
+                            let _ = finished.send(());
+                            result
+                        } else {
+                            tunnel(net, unix, channel, Some(from))
+                        }
+                    })();
+                }
+            });
         }
     });
     PlasticCustodian::start_with_key_and_fault(member, directory.path(), signing, Fault::Honest)?
@@ -468,15 +492,47 @@ impl OwnerSession {
             .revoke_episode(self.job.job_id, self.job.job_id)?;
         let receipt = ErasureReceipt::from_bytes(&result.receipt.to_bytes())
             .map_err(|e| invalid(format!("{e:?}")))?;
-        receipt
+        result
+            .receipt
             .verify(&self.job.committee, &heads)
             .map_err(|e| invalid(format!("{e:?}")))?;
         self.prepared = Some(receipt.clone());
         Ok(receipt)
     }
+    pub fn settlement_receipt(
+        &mut self,
+        bus: &impl crate::custodian::PeerShareBus,
+        expected: [u8; 32],
+    ) -> io::Result<ErasureReceipt> {
+        use crate::custodian::PublicShare;
+        let core = self.prepare_retirement()?.to_core_bytes();
+        for notice in bus.load_shares(self.job.job_id).map_err(invalid)? {
+            if let PublicShare::SettlementCertificate(bytes) = notice.value {
+                if let Ok(r) = ErasureReceipt::from_bytes(&bytes) {
+                    if r.to_core_bytes() == core
+                        && r.custodian_pks == self.job.committee
+                        && r.attestation_digest(&self.job.program, self.job.job_id) == expected
+                        && r.signatures.iter().zip(&r.custodian_pks).all(|(sig, pk)| {
+                            dreggference_wire::ed25519_strict::verify_ed25519_strict(
+                                pk, &expected, sig,
+                            )
+                            .is_ok()
+                        })
+                    {
+                        return Ok(r);
+                    }
+                }
+            }
+        }
+        Err(invalid(
+            "missing settlement certificate for the attested retirement",
+        ))
+    }
     pub fn revoke(&mut self, expected: [u8; 32]) -> io::Result<ErasureReceipt> {
         let r = self.prepare_retirement()?;
-        if r.attestation_digest() != expected && settled_commits_root(&r.prev_commits) != expected {
+        if r.attestation_digest(&self.job.program, self.job.job_id) != expected
+            && settled_commits_root(&r.prev_commits) != expected
+        {
             return Err(invalid("retirement certificate differs from commitment"));
         }
         Ok(r)

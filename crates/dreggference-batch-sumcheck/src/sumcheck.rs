@@ -108,14 +108,14 @@ impl Sha256Transcript {
     }
 }
 
-pub const BPSC_STATE_MAGIC: [u8; 4] = *b"BPSC";
+pub const BPSC_STATE_MAGIC: [u8; 4] = *b"BPS2";
 pub const SCPF_PROOF_MAGIC: [u8; 4] = *b"SCPF";
 
 pub const MAX_TAU_P: usize = 8;
 pub const MAX_TAU_M: usize = 16;
 pub const MAX_TAU_N: usize = 16;
 
-// Fixed layout of `BatchSumcheckSession` PDA (`BPSC_STATE_LEN = 3,200` bytes).
+// Fixed layout of `BatchSumcheckSession` account (`BPSC_STATE_LEN = 3,064` bytes).
 pub const SC_OFF_MAGIC: usize = 0; // 4 B
 pub const SC_OFF_VERIFIED: usize = 4; // 1 B
 pub const SC_OFF_IO_VERIFIED: usize = 5; // 1 B
@@ -138,6 +138,9 @@ pub const SC_OFF_TAU_P: usize = 344; // 8 * 40 = 320 B
 pub const SC_OFF_TAU_M: usize = 664; // 16 * 40 = 640 B
 pub const SC_OFF_TAU_N: usize = 1304; // 16 * 40 = 640 B
 pub const SC_OFF_R_PT: usize = 1944; // 28 * 40 = 1120 B (r_p || r_k || r_n)
+/// Reserved header byte set by range-checked IO verification.
+pub const SC_OFF_RANGE_VERSION: usize = 10;
+pub const Z_MAX: u64 = (crate::fp::HALF_P - 1) / crate::fp::Q5 - 1;
 pub const BPSC_STATE_LEN: usize = 3064;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +205,9 @@ impl BatchSumcheckStatement {
         let v_m = bytes[141];
         let v_k = bytes[142];
         let v_n = bytes[143];
-        if v_p as usize > MAX_TAU_P
+        if q_mod != crate::fp::Q5 || num_users == 0 || num_users > 1u32.checked_shl(v_m as u32)?
+            || v_k > 14 // K * 128 * floor(Q5 / 2) fits in the centered field.
+            || v_p as usize > MAX_TAU_P
             || v_m as usize > MAX_TAU_M
             || v_k == 0
             || v_n == 0
@@ -326,6 +331,12 @@ pub fn verify_batch_sumcheck(
 ) -> Result<(), SumcheckError> {
     if state.len() < BPSC_STATE_LEN {
         return Err(SumcheckError::AccountTooSmall);
+    }
+    if state[..4] != [0; 4] {
+        return Err(SumcheckError::CorruptState);
+    }
+    if BatchSumcheckStatement::from_bytes(&stmt.to_bytes()).is_none() {
+        return Err(SumcheckError::InvalidStatement);
     }
     if proof.len() != stmt.expected_proof_len() {
         return Err(SumcheckError::InvalidProof);
@@ -462,6 +473,7 @@ pub fn verify_batch_sumcheck(
     state[SC_OFF_MAGIC..SC_OFF_MAGIC + 4].copy_from_slice(&BPSC_STATE_MAGIC);
     state[SC_OFF_VERIFIED] = 1;
     state[SC_OFF_IO_VERIFIED] = 0;
+    state[SC_OFF_RANGE_VERSION] = 0;
     state[SC_OFF_V_P] = stmt.v_p;
     state[SC_OFF_V_M] = stmt.v_m;
     state[SC_OFF_V_K] = stmt.v_k;
@@ -566,6 +578,21 @@ pub fn verify_staged_io_matrices(sc_state: &mut [u8], io_buf: &[u8]) -> Result<(
     let y_slice = &io_buf[b_bytes..b_bytes + y_bytes];
     let z_slice = &io_buf[b_bytes + y_bytes..];
 
+    if sc_state[SC_OFF_Q_MOD..SC_OFF_Q_MOD + 8] != crate::fp::Q5.to_le_bytes() || v_k > 14 {
+        return Err(SumcheckError::InvalidStatement);
+    }
+    for (matrix, bound, signed) in [
+        (b_slice, crate::fp::Q5 / 2, true),
+        (y_slice, crate::fp::Q5 - 1, false),
+        (z_slice, Z_MAX, true),
+    ] {
+        for word in matrix.chunks_exact(8) {
+            let x = u64::from_le_bytes(word.try_into().unwrap());
+            if x > bound && !(signed && x < crate::fp::P && x >= crate::fp::P - bound) {
+                return Err(SumcheckError::NonCanonicalField);
+            }
+        }
+    }
     if hash_batch_matrix(DOMAIN_BATCH_B, dims, b_slice)
         != sc_state[SC_OFF_BATCH_B_ROOT..SC_OFF_BATCH_B_ROOT + 32]
     {
@@ -638,5 +665,6 @@ pub fn verify_staged_io_matrices(sc_state: &mut [u8], io_buf: &[u8]) -> Result<(
     }
 
     sc_state[SC_OFF_IO_VERIFIED] = 1;
+    sc_state[SC_OFF_RANGE_VERSION] = 1;
     Ok(())
 }

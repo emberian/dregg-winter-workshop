@@ -416,7 +416,7 @@ fn cmd_user_submit(
     let mut payment_mint: Option<Address> = None;
     let mut payment_ata: Option<Address> = None;
     let mut token_program: Option<Address> = None;
-    let mut token_amount: u64 = 1_000_000;
+    let mut token_amount: Option<u64> = None;
     let mut decimals: u8 = 6;
     let mut workers = Vec::new();
     let mut wait = false;
@@ -482,10 +482,7 @@ fn cmd_user_submit(
                 )?)
             }
             "--amount" => {
-                token_amount = p
-                    .take_val("--amount")?
-                    .parse()
-                    .map_err(|e| format!("{e}"))?
+                token_amount = Some(p.take_val("--amount")?.parse().map_err(|e| format!("{e}"))?)
             }
             "--decimals" => {
                 decimals = p
@@ -520,8 +517,8 @@ fn cmd_user_submit(
     if challenge_erasure && mode == JobMode::EagerPqVfhe {
         return Err("erasure challenges require optimistic mode".into());
     }
-    if settle && mode == JobMode::EagerPqVfhe {
-        return Err("eager jobs cannot settle; cancel after expiry to recover escrow".into());
+    if mode == JobMode::EagerPqVfhe && (lamports.unwrap_or(0) != 0 || token_amount.unwrap_or(0) != 0) {
+        return Err("eager proof diagnostics require zero escrow".into());
     }
     wait |= settle || challenge_erasure;
     let prompt = if prompt_file == std::path::Path::new("-") {
@@ -542,7 +539,7 @@ fn cmd_user_submit(
 
     if mode == JobMode::EagerPqVfhe {
         lamports = Some(0);
-        token_amount = 0;
+        token_amount = Some(0);
         println!("Running the unfunded proof diagnostic");
     }
     let payment = if let Some(mint) = payment_mint {
@@ -552,7 +549,7 @@ fn cmd_user_submit(
             user_token_account: ata,
             mint,
             token_program: tp,
-            amount: token_amount,
+            amount: token_amount.unwrap_or(1_000_000),
             decimals,
         }
     } else {
@@ -694,7 +691,7 @@ fn cmd_user_submit(
                 .request_erasure_challenge(&kp, submitted.job_id)
                 .map_err(|e| e.to_string())?;
             let receipt = custody
-                .revoke(resp.settled_root)
+                .settlement_receipt(&bus, resp.settled_root)
                 .map_err(|e| e.to_string())?;
             let relay =
                 CustodianNode::new(kp.insecure_clone(), program_id, InMemoryShareBus::new());
@@ -713,12 +710,16 @@ fn cmd_user_submit(
                 .chain
                 .fetch_config(&program_id)
                 .map_err(|e| e.to_string())?;
+            let started = std::time::Instant::now();
             loop {
                 let job = client
                     .chain
                     .fetch_job(&program_id, submitted.job_id)
                     .map_err(|e| e.to_string())?
                     .ok_or("job disappeared")?;
+                if started.elapsed() > Duration::from_secs(timeout_secs) {
+                    return Err(format!("timed out waiting for job {} to settle", submitted.job_id));
+                }
                 let cur_slot = client.chain.get_slot().map_err(|e| e.to_string())?;
                 let ready = match mode {
                     JobMode::Optimistic => {
@@ -819,7 +820,7 @@ fn cmd_user_submit(
                             .saturating_add(cfg.erasure_window_slots) =>
                 {
                     let receipt = custody
-                        .revoke(job.settled_root)
+                        .settlement_receipt(&bus, job.settled_root)
                         .map_err(|e| e.to_string())?;
                     let relay = CustodianNode::new(
                         kp.insecure_clone(),

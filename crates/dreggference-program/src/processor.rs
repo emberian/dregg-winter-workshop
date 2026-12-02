@@ -46,7 +46,7 @@ pub fn process_instruction(
         ix::INIT_CONFIG | ix::REGISTER_MODEL | ix::INIT_PROOF_BUFFER => Some(3),
         ix::BOND_OPERATOR => Some(8),
         ix::SUBMIT_PROMPT => Some(5),
-        ix::APPEND_PROOF_CHUNK => Some(2),
+        ix::APPEND_PROOF_CHUNK | ix::MIGRATE_ACCOUNT => Some(2),
         ix::VERIFY_RING71_STEP => Some(4),
         _ => None,
     };
@@ -60,6 +60,7 @@ pub fn process_instruction(
     }
 
     match op {
+        ix::MIGRATE_ACCOUNT => migrate_account(program_id, accounts, body),
         ix::INIT_CONFIG => handle_init_config(program_id, accounts, body),
         ix::REGISTER_MODEL => handle_register_model(program_id, accounts, body),
         ix::BOND_OPERATOR => handle_bond_operator(program_id, accounts, body),
@@ -89,6 +90,68 @@ pub fn process_instruction(
         ix::DISPUTE_WINNING_TILE => handle_dispute_winning_tile(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
+}
+
+/// Migrate a pre-upgrade bond or job after its outstanding disputes have drained.
+#[inline(never)]
+fn migrate_account(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    use dreggference_wire::protocol::disc;
+    let [payer, target, _system] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    if !body.is_empty()
+        || !payer.is_signer()
+        || !payer.is_writable()
+        || !target.is_writable()
+        || payer.address() == target.address()
+    {
+        return Err(ProgramError::InvalidArgument);
+    }
+    require_program_owned(target, program)?;
+    let size = target.data_len();
+    let prior_job = PromptJob::LEN - 1;
+    let old = target.try_borrow()?;
+    let tag = old.get(..8).ok_or(ProgramError::InvalidAccountData)?;
+    if tag == disc::OPERATOR || tag == disc::JOB {
+        return Ok(());
+    }
+    let bond = tag == b"DRGOPBD2" && size == OperatorBond::LEN - 32;
+    let job =
+        tag == b"DRGJOB02" && (size == prior_job || size == prior_job + OperatorRegistry::LEN);
+    if !bond && !job {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    drop(old);
+    ensure_account_size(payer, target, size + if bond { 32 } else { 1 })?;
+    {
+        let mut dst = target.try_borrow_mut()?;
+        if bond {
+            dst[..8].copy_from_slice(&disc::OPERATOR);
+            dst.copy_within(8..40, size);
+        } else {
+            dst.copy_within(prior_job..size, prior_job + 1);
+            dst[..8].copy_from_slice(&disc::JOB);
+            dst[prior_job] = if dst[57] == JobStatus::Slashed as u8 {
+                7
+            } else {
+                0
+            };
+        }
+    }
+    if bond {
+        if load_bond(target, program)?.active_challenges != 0 {
+            return Err(err(DreggError::ChallengeAlreadyOpen));
+        }
+    } else {
+        let job = load_job(target, program)?;
+        if job.column_case != [0; 32]
+            || job.status == JobStatus::Challenged as u8
+            || job.status == JobStatus::Responded as u8
+        {
+            return Err(err(DreggError::InvalidJobStatus));
+        }
+    }
+    Ok(())
 }
 
 fn require_program_owned(acc: &AccountView, program_id: &Address) -> ProgramResult {
@@ -469,6 +532,7 @@ fn handle_bond_operator(
             slashed_count: 0,
             active_challenges: 0,
             last_clean_epoch: Clock::get()?.epoch,
+            last_custody_commit: op_pk,
             auto_compound: args.auto_compound,
             active: 0,
             bump: bond_bump,
@@ -505,6 +569,7 @@ fn handle_bond_operator(
     if bond.bonded_amount >= cfg.min_operator_bond
         && (bond.unbonding_amount == 0 || bond.active != 0)
     {
+        if bond.active == 0 { bond.last_clean_epoch = Clock::get()?.epoch; }
         bond.active = 1;
         let mut reg = load_registry(&accounts[2], program_id)?;
         reg.insert(bond.operator, bond.reputation_weight)
@@ -978,7 +1043,8 @@ fn handle_post_response(
     if clock.slot > job.submit_slot.saturating_add(JOB_EXPIRY_SLOTS) || job.prompt_len == 0 {
         return Err(err(DreggError::InvalidJobStatus));
     }
-    let message = response_digest(program_id.as_array(), &job, &args);
+    let heads = custody_heads(&accounts[3..6], program_id, &job)?;
+    let message = response_digest(program_id.as_array(), &job, &args, &heads);
     let instructions = Instructions::try_from(&accounts[6])?;
     let previous = instructions
         .load_current_index()
@@ -1003,8 +1069,17 @@ fn handle_post_response(
         if bond.active == 0 || bond.bonded_amount < cfg.min_operator_bond {
             return Err(err(DreggError::OperatorNotActive));
         }
+        if job.mode == JobMode::Optimistic as u8 && clock.slot < bond.locked_until_slot {
+            return Err(err(DreggError::ChallengeAlreadyOpen));
+        }
         bond.locked_until_slot = bond.locked_until_slot.max(until);
         store_bond(account, &bond)?;
+    }
+    if args.gpu_worker == accounts[2].address().to_bytes()
+        || args.realm != job.job_id
+        || args.target_episode != job.job_id
+    {
+        return Err(err(DreggError::InvalidInstruction));
     }
     job.erasure_realm = args.realm;
     job.erasure_target_episode = args.target_episode;
@@ -1143,7 +1218,7 @@ fn handle_settle_job(
             }
         }
         JobMode::EagerPqVfhe => {
-            return Err(err(DreggError::VfheNotVerified));
+            if job.vfhe_verified != 1 || job.escrow_amount != 0 { return Err(err(DreggError::VfheNotVerified)); }
         }
     }
 
@@ -1456,7 +1531,7 @@ fn handle_append_proof_chunk(
 // An optional 32-byte trailer is appended only when a complete upload freezes.
 // The native hash binds the original transcript commitment and the actual bytes.
 fn frozen_payload_tag(root: &[u8; 32], commitment: &[u8; 32], payload: &[u8]) -> [u8; 32] {
-    solana_sha256_hasher::hashv(&[b"dreggference/frozen-proof/v1", root, commitment, payload])
+    solana_sha256_hasher::hashv(&[b"dreggference/frozen-proof/v2", root, commitment, payload])
         .to_bytes()
 }
 
@@ -1565,11 +1640,6 @@ fn handle_verify_ring71_step(
             return Err(err(DreggError::InvalidJobStatus));
         }
         let bound = match &buf_data[payload_end..] {
-            // Checkpoints created before the trailer was introduced.
-            [] => {
-                st_hdr.buffer_digest
-                    == compute_proof_buffer_digest(job_id, buf_hdr.proof_kind, payload)
-            }
             tag if tag.len() == 32 => {
                 tag == frozen_payload_tag(&job.settled_root, &st_hdr.buffer_digest, payload)
             }
@@ -1787,12 +1857,12 @@ fn handle_post_liveness(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    let [signer, cfg_acc, job_acc, bond_acc] = accounts else {
+    let [signer, cfg_acc, job_acc, bonds @ ..] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
     // Core, three previous heads and this engine's signature fit in one transaction.
     const CORE: usize = dreggference_wire::erasure::ERASURE_RECEIPT_CORE_BYTES;
-    if body.len() != CORE + 96 + 64 {
+    if bonds.len() != 3 || body.len() != CORE + 64 {
         return Err(ProgramError::InvalidInstructionData);
     }
     let mut job = load_job(job_acc, program)?;
@@ -1814,32 +1884,59 @@ fn handle_post_liveness(
     }
     let invalid = || err(DreggError::InvalidErasureReceipt);
     let mut r = ErasureReceipt::from_core_bytes_box(&body[..CORE]).map_err(|_| invalid())?;
-    r.prev_commits =
-        core::array::from_fn(|j| body[CORE + j * 32..CORE + (j + 1) * 32].try_into().unwrap());
-    let digest = r.attestation_digest();
+    let heads = custody_heads(bonds, program, &job)?;
+    r.prev_commits = heads;
+    let digest = r.attestation_digest(program.as_array(), job.job_id);
     if digest != job.settled_root
-        || r.realm != job.erasure_realm
-        || r.target != job.erasure_target_episode
+        || r.realm != job.job_id
+        || r.target != job.job_id
     {
         return Err(invalid());
     }
-    r.verify_chained(&r.prev_commits).map_err(|_| invalid())?;
+    r.verify_chained(&heads).map_err(|_| invalid())?;
     dreggference_wire::ed25519_strict::verify_ed25519_strict(
         &job.committee[i],
         &digest,
-        body[CORE + 96..].try_into().unwrap(),
+        body[CORE..].try_into().unwrap(),
     )
     .map_err(|_| invalid())?;
-    release_challenge(bond_acc, program, &job.committee[i])?;
+    release_challenge(&mut bonds[i], program, &job.committee[i])?;
     job.liveness_commitments[i] = r.commits[i];
     if !job.liveness_commitments.contains(&[0; 32]) {
         // Every engine signed the identical complete transition. There is no final signer to withhold.
+        advance_custody_heads(bonds, program, &job, &r.commits)?;
         job.settled_root = settled_commits_root(&job.liveness_commitments);
         job.erasure_resolved = 1;
         job.status = JobStatus::Responded as u8;
     }
     job.pack(&mut crate::cpi::writable_data(job_acc)?)
         .ok_or(ProgramError::InvalidAccountData)
+}
+
+fn custody_heads(
+    accounts: &[AccountView],
+    program: &Address,
+    job: &PromptJob,
+) -> Result<[[u8; 32]; 3], ProgramError> {
+    let mut heads = [[0; 32]; 3];
+    for i in 0..3 {
+        heads[i] = committee_bond(&accounts[i], program, &job.committee[i])?.last_custody_commit;
+    }
+    Ok(heads)
+}
+
+fn advance_custody_heads(
+    accounts: &mut [AccountView],
+    program: &Address,
+    job: &PromptJob,
+    commits: &[[u8; 32]; 3],
+) -> ProgramResult {
+    for i in 0..3 {
+        let mut bond = committee_bond(&accounts[i], program, &job.committee[i])?;
+        bond.last_custody_commit = commits[i];
+        store_bond(&mut accounts[i], &bond)?;
+    }
+    Ok(())
 }
 
 fn release_challenge(
@@ -1915,10 +2012,13 @@ fn handle_submit_erasure_receipt(
             .map_err(|_| err(DreggError::InvalidErasureReceipt))?
     };
 
-    if receipt.attestation_digest() != job.settled_root {
+    let first = accounts.len() - 4;
+    let heads = custody_heads(&accounts[first..first + 3], program_id, &job)?;
+    let expected_msg = receipt.attestation_digest(program_id.as_array(), job.job_id);
+    if expected_msg != job.settled_root {
         return Err(err(DreggError::InvalidErasureReceipt));
     }
-    if receipt.realm != job.erasure_realm || receipt.target != job.erasure_target_episode {
+    if receipt.realm != job.job_id || receipt.target != job.job_id {
         return Err(err(DreggError::InvalidErasureReceipt));
     }
     // Accept EITHER Solana's native Ed25519SigVerify precompile (`accounts[3] == Instructions` sysvar,
@@ -1926,7 +2026,7 @@ fn handle_submit_erasure_receipt(
     // zero precompile dependency for in-process `LiteSVM::new()`).
     if accounts.len() == 8 {
         receipt
-            .verify_chained(&receipt.prev_commits)
+            .verify_chained(&heads)
             .map_err(|_| err(DreggError::InvalidErasureReceipt))?;
         if job.committee.contains(&[0u8; 32])
             || job.committee[0] == job.committee[1]
@@ -1936,7 +2036,6 @@ fn handle_submit_erasure_receipt(
         {
             return Err(err(DreggError::InvalidErasureReceipt));
         }
-        let expected_msg = receipt.attestation_digest();
         let attested_ok = {
             let ixs_sysvar = Instructions::try_from(&accounts[3])?;
             let cur_idx = ixs_sysvar.load_current_index() as usize;
@@ -1966,11 +2065,16 @@ fn handle_submit_erasure_receipt(
         }
     } else if accounts.len() == 7 {
         receipt
-            .verify(&job.committee, &receipt.prev_commits)
+            .verify(program_id.as_array(), job.job_id, &job.committee, &heads)
             .map_err(|_| err(DreggError::InvalidErasureReceipt))?;
     }
 
-    let first = accounts.len() - 4;
+    advance_custody_heads(
+        &mut accounts[first..first + 3],
+        program_id,
+        &job,
+        &receipt.commits,
+    )?;
     for (i, account) in accounts[first..first + 3].iter_mut().enumerate() {
         if job.liveness_commitments[i] == [0; 32] {
             release_challenge(account, program_id, &job.committee[i])?;
@@ -2153,6 +2257,8 @@ fn handle_slash_erasure_timeout(
         missing = true;
         let bond = 4 + 2 * i;
         release_challenge(&mut accounts[bond], program_id, &job.committee[i])?;
+        if job.slashed_mask & (1 << i) != 0 { continue; }
+        job.slashed_mask |= 1 << i;
         slash_operator_bond_indexed(
             program_id,
             accounts,
@@ -2201,7 +2307,11 @@ fn handle_dispute_winning_tile(
     let submitter_pk = *accounts[0].address().as_array();
     let model = load_model(&accounts[3], program_id)?;
     let mut job = load_job(&accounts[4], program_id)?;
-    if job.job_id != job_id
+    let cfg = load_config(&accounts[1], program_id)?;
+    if Clock::get()?.slot >= job.response_slot.saturating_add(cfg.challenge_window_slots) {
+        return Err(err(DreggError::ChallengeWindowExpired));
+    }
+    if job.column_case != [0; 32] || model.block_admissible_flag != 1 || job.job_id != job_id
         || job.model_id != model.model_id
         || job.status != JobStatus::Responded as u8
     {
@@ -2302,9 +2412,8 @@ fn handle_dispute_winning_tile(
             if job.responder == [0u8; 32] || offender_pk != job.responder {
                 return Err(err(DreggError::Unauthorized));
             }
-            if !job.committee.contains(&offender_pk) {
-                return Err(err(DreggError::NotCommitteeMember));
-            }
+            let i = job.committee.iter().position(|pk| pk == &offender_pk).ok_or(err(DreggError::NotCommitteeMember))?;
+            if job.slashed_mask & (1 << i) != 0 { return Err(err(DreggError::InvalidJobStatus)); }
             if bundle.dims.r != TILE
                 || bundle.dims.k % TILE != 0
                 || bundle.dims.n % TILE != 0
@@ -2340,6 +2449,7 @@ fn handle_dispute_winning_tile(
                 11,
                 &offender_pk,
             )?;
+            job.slashed_mask |= 1 << i;
             job.status = JobStatus::Slashed as u8;
             let mut j_dst = crate::cpi::writable_data(&mut accounts[4])?;
             job.pack(&mut j_dst)
@@ -2404,6 +2514,8 @@ fn handle_col_verdict(
         if job.status == JobStatus::Challenged as u8 && job.liveness_commitments[i] == [0; 32] {
             release_challenge(&mut accounts[bi], program, &job.committee[i])?;
         }
+        if job.slashed_mask & (1 << i) != 0 { continue; }
+        job.slashed_mask |= 1 << i;
         slash_operator_bond_indexed(
             program,
             accounts,

@@ -1,6 +1,6 @@
 # Local end-to-end workflows
 
-Run `./scripts/localnet_validator_smoke.sh` to build and deploy all three programs to a fresh loopback validator. The flow includes Token-2022 escrow, the future-slot assignment, three authenticated custodians, a diagnostic worker, the native signature precompile and settlement. The script prints the work directory containing per-process logs. [Validator smoke](VALIDATOR_SMOKE.md)
+Run `./scripts/localnet_validator_smoke.sh` to build and deploy all four programs to a fresh loopback validator. The flow includes Token-2022 escrow, the future-slot assignment, three authenticated custodians, a masked PTQ1 matrix worker, the native signature precompile and settlement. The script prints the work directory containing per-process logs. [Validator smoke](VALIDATOR_SMOKE.md)
 
 Run `cargo test -p dreggference-node --test localnet_e2e` after building the core SBF binary for the masked-matrix workflow. The owner pads two authentic Bonsai rows before submission. The worker reads the masked rows by CID, authenticates the registered weights, and publishes a 256-cell result. The owner verifies the output root, unmasks every value, and compares it with direct multiplication. The test also checks altered output rejection. Run `cargo test -p dreggference-node --test custody_mesh` for the separate-process refresh and receipt test.
 

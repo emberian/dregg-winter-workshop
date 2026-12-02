@@ -6,8 +6,9 @@ use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 use crate::fp::Ext5;
 use crate::sumcheck::{
     verify_batch_sumcheck, verify_staged_io_matrices, BatchSumcheckStatement, SumcheckError,
-    BPSC_STATE_LEN, BPSC_STATE_MAGIC, SC_OFF_AUTHORITY, SC_OFF_MAGIC, SC_OFF_R_PT, SC_OFF_VERIFIED,
-    SC_OFF_V_K, SC_OFF_V_N, SC_OFF_V_P, SC_OFF_WEIGHT_ROOT, SC_OFF_W_EVAL,
+    BPSC_STATE_LEN, BPSC_STATE_MAGIC, SC_OFF_AUTHORITY, SC_OFF_IO_VERIFIED, SC_OFF_MAGIC,
+    SC_OFF_RANGE_VERSION, SC_OFF_R_PT, SC_OFF_VERIFIED, SC_OFF_V_K, SC_OFF_V_N, SC_OFF_V_P,
+    SC_OFF_WEIGHT_ROOT, SC_OFF_W_EVAL,
 };
 use crate::zero_copy_olab::{
     init_standalone_olab, init_static_weight_opening, proof_buffer_digest, step_zero_copy,
@@ -68,12 +69,20 @@ fn handle_init_buffer(
     let [buf_acc, authority] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    if args.len() != 4 || !authority.is_signer() || !buf_acc.owned_by(program_id) || !buf_acc.is_writable() {
+    if !buf_acc.is_signer()
+        || args.len() != 4
+        || !authority.is_signer()
+        || !buf_acc.owned_by(program_id)
+        || !buf_acc.is_writable()
+    {
         return Err(ProgramError::InvalidInstructionData);
     }
     let total_len = u32::from_le_bytes(args.try_into().unwrap()) as usize;
     let mut data = buf_acc.try_borrow_mut()?;
-    if data.len() < PBUF_HEADER_LEN.saturating_add(total_len) || data[..4] != [0; 4] {
+    if total_len == 0
+        || data.len() < PBUF_HEADER_LEN.saturating_add(total_len)
+        || data[..4] != [0; 4]
+    {
         return Err(ProgramError::InvalidAccountData);
     }
     data[0..4].copy_from_slice(&PBUF_MAGIC);
@@ -154,7 +163,7 @@ fn handle_init_olab_standalone(
     if !args.is_empty()
         || !authority.is_signer()
         || !state_acc.owned_by(program_id)
-        || !state_acc.is_writable()
+        || !state_acc.is_signer() || !state_acc.is_writable()
         || !proof_acc.owned_by(program_id)
     {
         return Err(ProgramError::InvalidInstructionData);
@@ -209,7 +218,7 @@ fn handle_verify_sumcheck(
     match accounts {
         // Inline proof (for compact proofs fitting in a single Solana tx).
         [sc_acc, authority] => {
-            if !authority.is_signer() || !sc_acc.owned_by(program_id) || !sc_acc.is_writable() {
+            if !authority.is_signer() || !sc_acc.owned_by(program_id) || !sc_acc.is_signer() || !sc_acc.is_writable() {
                 return Err(ProgramError::InvalidInstructionData);
             }
             let mut sc_state = sc_acc.try_borrow_mut()?;
@@ -222,7 +231,7 @@ fn handle_verify_sumcheck(
             if !inline_proof.is_empty()
                 || !authority.is_signer()
                 || !sc_acc.owned_by(program_id)
-                || !sc_acc.is_writable()
+                || !sc_acc.is_signer() || !sc_acc.is_writable()
                 || !proof_acc.owned_by(program_id)
             {
                 return Err(ProgramError::InvalidInstructionData);
@@ -271,7 +280,7 @@ fn handle_chain_sumcheck_to_olab(
     if !args.is_empty()
         || !authority.is_signer()
         || !olab_acc.owned_by(program_id)
-        || !olab_acc.is_writable()
+        || !olab_acc.is_signer() || !olab_acc.is_writable()
         || !sc_acc.owned_by(program_id)
         || !proof_acc.owned_by(program_id)
     {
@@ -281,6 +290,8 @@ fn handle_chain_sumcheck_to_olab(
     if sc_data.len() < BPSC_STATE_LEN
         || sc_data[SC_OFF_MAGIC..SC_OFF_MAGIC + 4] != BPSC_STATE_MAGIC
         || sc_data[SC_OFF_VERIFIED] != 1
+        || sc_data[SC_OFF_IO_VERIFIED] != 1
+        || sc_data[SC_OFF_RANGE_VERSION] != 1
     {
         return Err(ProgramError::InvalidAccountData);
     }
@@ -347,7 +358,7 @@ fn handle_close_account(
             &data[8..40]
         } else if magic == ZCLB_STATE_MAGIC && data.len() >= FIXED_HEADER_LEN {
             &data[OFF_AUTHORITY..OFF_AUTHORITY + 32]
-        } else if magic == BPSC_STATE_MAGIC && data.len() >= BPSC_STATE_LEN {
+        } else if (magic == BPSC_STATE_MAGIC || magic == *b"BPSC") && data.len() >= BPSC_STATE_LEN {
             &data[SC_OFF_AUTHORITY..SC_OFF_AUTHORITY + 32]
         } else {
             return Err(ProgramError::InvalidAccountData);

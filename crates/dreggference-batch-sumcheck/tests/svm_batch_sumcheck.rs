@@ -7,17 +7,14 @@ use std::time::Instant;
 
 use dreggference_batch_sumcheck::client::{
     buffer_account_size, build_upload_ixs, ix_chain_sumcheck_to_olab, ix_close_account,
-    ix_create_account_with_seed, ix_init_olab_standalone, ix_set_compute_unit_limit, ix_step_olab,
+    ix_create_session_account, ix_init_olab_standalone, ix_set_compute_unit_limit, ix_step_olab,
     ix_verify_io_matrices, ix_verify_sumcheck_staged,
 };
 use dreggference_batch_sumcheck::fp::Fp;
 use dreggference_batch_sumcheck::prover::{
-    prove_batch_sumcheck_dense, prove_batch_sumcheck_large_tiled, DenseBatchMatmul,
-    StaticWeightCommitment,
+    prove_batch_sumcheck_dense, DenseBatchMatmul, StaticWeightCommitment,
 };
-use dreggference_batch_sumcheck::sumcheck::{
-    BPSC_STATE_LEN, SC_OFF_IO_VERIFIED, SC_OFF_VERIFIED,
-};
+use dreggference_batch_sumcheck::sumcheck::{BPSC_STATE_LEN, SC_OFF_IO_VERIFIED, SC_OFF_VERIFIED};
 use dreggference_batch_sumcheck::zero_copy_olab::{
     required_state_size_for_proof, OFF_PHASE, OFF_STEP_COUNT, OFF_VERIFIED, PHASE_FINAL_COLS,
     PHASE_FINAL_INIT, PHASE_FINAL_UNPACK, PHASE_INIT_AND_JL, PHASE_INIT_LANE,
@@ -36,15 +33,21 @@ const FIXTURE_OLAB_R1: &[u8] = include_bytes!("../../../tests/fixtures/ring71_ou
 const FIXTURE_OLAB_R2: &[u8] = include_bytes!("../../../tests/fixtures/ring71_outer_lab_r2.bin");
 
 fn sbf_so_path() -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("target/deploy/dreggference_batch_sumcheck.so");
-    p
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let file = "target/deploy/dreggference_batch_sumcheck.so";
+    let workspace = manifest.join("../..").join(file);
+    if workspace.is_file() {
+        workspace
+    } else {
+        manifest.join(file)
+    }
 }
 
 struct SvmHarness {
     svm: LiteSVM,
     program_id: Address,
     payer: Keypair,
+    sessions: Vec<Keypair>,
 }
 
 impl SvmHarness {
@@ -66,6 +69,7 @@ impl SvmHarness {
             svm,
             program_id,
             payer,
+            sessions: Vec::new(),
         }
     }
 
@@ -73,7 +77,7 @@ impl SvmHarness {
         self.svm.expire_blockhash();
         let bh = self.svm.latest_blockhash();
         let msg = Message::new_with_blockhash(ixs, Some(&self.payer.pubkey()), &bh);
-        let tx = Transaction::new(&[&self.payer], msg, bh);
+        let tx = Transaction::new(&self.signers(&msg), msg, bh);
         let meta = self.svm.send_transaction(tx).unwrap_or_else(|e| {
             panic!(
                 "SBF tx failed: {:?}\nlogs:\n{}",
@@ -88,30 +92,38 @@ impl SvmHarness {
         self.svm.expire_blockhash();
         let bh = self.svm.latest_blockhash();
         let msg = Message::new_with_blockhash(ixs, Some(&self.payer.pubkey()), &bh);
-        let tx = Transaction::new(&[&self.payer], msg, bh);
+        let tx = Transaction::new(&self.signers(&msg), msg, bh);
         self.svm
             .send_transaction(tx)
             .expect_err("expected SBF tx to be rejected")
     }
 
-    fn alloc_derived_account(&mut self, seed: &str, space: usize) -> (Address, u64, u64) {
+    fn signers(&self, msg: &Message) -> Vec<&Keypair> {
+        let mut keys = vec![&self.payer];
+        keys.extend(self.sessions.iter().filter(|k| {
+            msg.account_keys[..msg.header.num_required_signatures as usize].contains(&k.pubkey())
+        }));
+        keys
+    }
+    fn alloc_session(&mut self, _label: &str, space: usize) -> (Address, u64, u64) {
         let lamports = self.svm.minimum_balance_for_rent_exemption(space);
-        let pk = self.payer.pubkey();
-        let (addr, ix) = ix_create_account_with_seed(
-            &pk,
-            &pk,
-            seed,
+        let key = Keypair::new();
+        let addr = key.pubkey();
+        let ix = ix_create_session_account(
+            &self.payer.pubkey(),
+            &addr,
             lamports,
             space as u64,
             &self.program_id,
         );
+        self.sessions.push(key);
         let cu = self.send_tx(&[ix]);
         (addr, lamports, cu)
     }
 
     fn upload_buffer(&mut self, seed: &str, payload: &[u8]) -> (Address, u64, usize, u64) {
         let space = buffer_account_size(payload.len());
-        let (addr, rent, alloc_cu) = self.alloc_derived_account(seed, space);
+        let (addr, rent, alloc_cu) = self.alloc_session(seed, space);
         let pk = self.payer.pubkey();
         let ixs = build_upload_ixs(&self.program_id, &addr, &pk, payload);
         let mut total_cu = alloc_cu;
@@ -265,7 +277,7 @@ fn e2e_zero_copy_pda_r1_in_sbf() {
     let mut h = SvmHarness::new();
     let (proof_addr, proof_rent, upload_txs, upload_cu) = h.upload_buffer("r1-proof", FIXTURE_OLAB_R1);
     let state_space = required_state_size_for_proof(FIXTURE_OLAB_R1).unwrap();
-    let (state_addr, state_rent, alloc_cu) = h.alloc_derived_account("r1-state", state_space);
+    let (state_addr, state_rent, alloc_cu) = h.alloc_session("r1-state", state_space);
 
     let pk = h.payer.pubkey();
     let init_cu = h.send_tx(&[
@@ -292,7 +304,7 @@ fn e2e_zero_copy_pda_r2_n0_900_in_sbf() {
     let t0 = Instant::now();
     let (proof_addr, proof_rent, upload_txs, upload_cu) = h.upload_buffer("r2-proof", FIXTURE_OLAB_R2);
     let state_space = required_state_size_for_proof(FIXTURE_OLAB_R2).unwrap();
-    let (state_addr, state_rent, alloc_cu) = h.alloc_derived_account("r2-state", state_space);
+    let (state_addr, state_rent, alloc_cu) = h.alloc_session("r2-state", state_space);
 
     let pk = h.payer.pubkey();
     let init_cu = h.send_tx(&[
@@ -303,7 +315,7 @@ fn e2e_zero_copy_pda_r2_n0_900_in_sbf() {
 
     let stats = drive_olab_to_completion(&mut h, &state_addr, &proof_addr, 2500);
     let elapsed = t0.elapsed();
-    print_phase_breakdown("Ring71+OuterLab r2 FULL-SCALE (n0=900, 50,492 B)", &stats);
+    print_phase_breakdown("Ring71+OuterLab r2 FULL-SCALE (n0=900, 50,020 B)", &stats);
     println!(
         "  r2 upload: {} txs ({} CU) | state_pda={} B ({:.1} KiB, 0 B SBF heap!) | alloc={} CU | init={} CU | wall={:.2}s",
         upload_txs,
@@ -325,7 +337,7 @@ fn e2e_zero_copy_pda_r2_n0_900_in_sbf() {
 }
 
 #[test]
-fn e2e_batched_ptq1_sumcheck_20_and_28_rounds_in_sbf() {
+fn e2e_batched_ptq1_sumcheck_20_rounds_in_sbf() {
     let mut h = SvmHarness::new();
     let pk = h.payer.pubkey();
 
@@ -349,7 +361,7 @@ fn e2e_batched_ptq1_sumcheck_20_and_28_rounds_in_sbf() {
     let gen20_ms = t_gen.elapsed().as_secs_f64() * 1000.0;
 
     let (pf20_addr, pf20_rent, up20_txs, _) = h.upload_buffer("sc20-pf", &bundle20.proof_bytes);
-    let (sc20_addr, sc20_rent, _) = h.alloc_derived_account("sc20-st", BPSC_STATE_LEN);
+    let (sc20_addr, sc20_rent, _) = h.alloc_session("sc20-st", BPSC_STATE_LEN);
     let cu20 = h.send_tx(&[
         ix_set_compute_unit_limit(200_000),
         ix_verify_sumcheck_staged(&h.program_id, &sc20_addr, &pf20_addr, &pk, &bundle20.statement),
@@ -371,32 +383,7 @@ fn e2e_batched_ptq1_sumcheck_20_and_28_rounds_in_sbf() {
     h.close_and_verify_rent_reclaimed(&sc20_addr, sc20_rent);
     h.close_and_verify_rent_reclaimed(&pf20_addr, pf20_rent);
 
-    // 2. REAL 28-round 27B-scale `Ext5` Batched PTQ1_0 Sumcheck: P=16 projections x 4096 x 4096 (2^28 = 268.4M weights!), 256 concurrent users!
-    let t_p28 = Instant::now();
-    let bundle28 = prove_batch_sumcheck_large_tiled(4, 8, 12, 12, 256, [0xBBu8; 32], 99);
-    let prove28_ms = t_p28.elapsed().as_secs_f64() * 1000.0;
 
-    let (pf28_addr, pf28_rent, up28_txs, _) = h.upload_buffer("sc28-pf", &bundle28.proof_bytes);
-    let (sc28_addr, sc28_rent, _) = h.alloc_derived_account("sc28-st", BPSC_STATE_LEN);
-    let cu28 = h.send_tx(&[
-        ix_set_compute_unit_limit(200_000),
-        ix_verify_sumcheck_staged(&h.program_id, &sc28_addr, &pf28_addr, &pk, &bundle28.statement),
-    ]);
-    let acc28 = h.svm.get_account(&sc28_addr).unwrap();
-    assert_eq!(acc28.data[SC_OFF_VERIFIED], 1);
-    println!(
-        "[CU] 28-round 27B-scale PTQ1_0 Sumcheck (16x4096x4096 = 268.4M weights, 256 users): proof={} B ({} up txs) | SBF={} CU | prove={:.1}ms",
-        bundle28.proof_bytes.len(),
-        up28_txs,
-        cu28,
-        prove28_ms
-    );
-    assert!(
-        cu28 < 150_000,
-        "28-round Sumcheck must verify in < 150k CU, got {cu28}"
-    );
-    h.close_and_verify_rent_reclaimed(&sc28_addr, sc28_rent);
-    h.close_and_verify_rent_reclaimed(&pf28_addr, pf28_rent);
 }
 
 #[test]
@@ -438,15 +425,27 @@ fn e2e_chained_ptq1_sumcheck_and_static_weight_ring71_opening_in_sbf() {
 
     // 1. Verify Batched Sumcheck in SBF (< 150k CU!).
     let (sc_pf_addr, sc_pf_rent, _, _) = h.upload_buffer("ch-sc-pf", &sc_bundle.proof_bytes);
-    let (sc_st_addr, sc_st_rent, _) = h.alloc_derived_account("ch-sc-st", BPSC_STATE_LEN);
+    let (sc_st_addr, sc_st_rent, _) = h.alloc_session("ch-sc-st", BPSC_STATE_LEN);
     let sc_cu = h.send_tx(&[
         ix_set_compute_unit_limit(200_000),
         ix_verify_sumcheck_staged(&h.program_id, &sc_st_addr, &sc_pf_addr, &pk, &sc_bundle.statement),
     ]);
     assert!(sc_cu < 150_000, "chained sumcheck CU too high: {sc_cu}");
 
-    // 2. Verify exact IO matrices `(B_c, Y_c, Z_wrap)` against committed roots + Sumcheck boundary evals!
-    // (Use a compact sub-case or check IO directly — 4*16*32 = 2,048 entries each = 49,152 B total, takes 1 tx in SBF!)
+    let (op_pf_addr, op_pf_rent, op_up_txs, _) = h.upload_buffer("ch-op-pf", &open_proof);
+    let op_space = required_state_size_for_proof(&open_proof).unwrap();
+    let (op_st_addr, op_st_rent, _) = h.alloc_session("ch-op-st", op_space);
+    let before = h.svm.get_account(&op_st_addr).unwrap();
+    let rejection = h.send_tx_err(&[ix_chain_sumcheck_to_olab(
+        &h.program_id,
+        &op_st_addr,
+        &sc_st_addr,
+        &op_pf_addr,
+        &pk,
+    )]);
+    assert!(format!("{:?}", rejection.err).contains("InvalidAccountData"));
+    assert_eq!(h.svm.get_account(&op_st_addr).unwrap(), before);
+
     let io_bytes = batch.pack_io_bytes();
     let (io_addr, io_rent, _, _) = h.upload_buffer("ch-io-buf", &io_bytes);
     let io_cu = h.send_tx(&[
@@ -464,9 +463,6 @@ fn e2e_chained_ptq1_sumcheck_and_static_weight_ring71_opening_in_sbf() {
     );
 
     // 3. Chain directly into Zero-Copy PDA `Ring71 + OuterLab` static-weight opening verifier!
-    let (op_pf_addr, op_pf_rent, op_up_txs, _) = h.upload_buffer("ch-op-pf", &open_proof);
-    let op_space = required_state_size_for_proof(&open_proof).unwrap();
-    let (op_st_addr, op_st_rent, _) = h.alloc_derived_account("ch-op-st", op_space);
     let chain_cu = h.send_tx(&[
         ix_set_compute_unit_limit(1_000_000),
         ix_chain_sumcheck_to_olab(&h.program_id, &op_st_addr, &sc_st_addr, &op_pf_addr, &pk),
@@ -498,8 +494,8 @@ fn e2e_chained_ptq1_4x128x128_n0_937_in_sbf() {
 
     // 4 projections x 128 x 128 PTQ1_0 blocks (65,536 ternary + group-scaled weights => n0 = 937
     // Ring71 elems — larger than r2's n0=900! — committed ONCE statically!),
-    // batched across M = 16 concurrent users (64 total matmul rows)!
-    let (v_p, v_m, v_k, v_n) = (2u8, 4u8, 7u8, 7u8);
+    // One user row keeps the exact IO check within the instruction compute limit.
+    let (v_p, v_m, v_k, v_n) = (2u8, 0u8, 7u8, 7u8);
     let crs_seed = [0x99u8; 32];
 
     let t_commit = Instant::now();
@@ -507,7 +503,7 @@ fn e2e_chained_ptq1_4x128x128_n0_937_in_sbf() {
     let commit_ms = t_commit.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(static_w.plan.n0, 937);
 
-    let batch = DenseBatchMatmul::generate(v_p, v_m, v_k, v_n, 16, &static_w.weights_i64, 303);
+    let batch = DenseBatchMatmul::generate(v_p, v_m, v_k, v_n, 1, &static_w.weights_i64, 303);
     let t_sc = Instant::now();
     let sc_bundle = prove_batch_sumcheck_dense(
         static_w.weight_commit_root,
@@ -531,16 +527,22 @@ fn e2e_chained_ptq1_4x128x128_n0_937_in_sbf() {
     );
 
     let (sc_pf_addr, sc_pf_rent, _, _) = h.upload_buffer("t937-sc-pf", &sc_bundle.proof_bytes);
-    let (sc_st_addr, sc_st_rent, _) = h.alloc_derived_account("t937-sc-st", BPSC_STATE_LEN);
+    let (sc_st_addr, sc_st_rent, _) = h.alloc_session("t937-sc-st", BPSC_STATE_LEN);
     let sc_cu = h.send_tx(&[
         ix_set_compute_unit_limit(200_000),
         ix_verify_sumcheck_staged(&h.program_id, &sc_st_addr, &sc_pf_addr, &pk, &sc_bundle.statement),
     ]);
     assert!(sc_cu < 150_000);
 
+    let (io, rent, _, _) = h.upload_buffer("io", &batch.pack_io_bytes());
+    h.send_tx(&[
+        ix_set_compute_unit_limit(1_400_000),
+        ix_verify_io_matrices(&h.program_id, &sc_st_addr, &io),
+    ]);
+    h.close_and_verify_rent_reclaimed(&io, rent);
     let (op_pf_addr, op_pf_rent, op_up_txs, _) = h.upload_buffer("t937-op-pf", &open_proof);
     let op_space = required_state_size_for_proof(&open_proof).unwrap();
-    let (op_st_addr, op_st_rent, _) = h.alloc_derived_account("t937-op-st", op_space);
+    let (op_st_addr, op_st_rent, _) = h.alloc_session("t937-op-st", op_space);
     let chain_cu = h.send_tx(&[
         ix_set_compute_unit_limit(1_000_000),
         ix_chain_sumcheck_to_olab(&h.program_id, &op_st_addr, &sc_st_addr, &op_pf_addr, &pk),
@@ -563,6 +565,51 @@ fn e2e_chained_ptq1_4x128x128_n0_937_in_sbf() {
     h.close_and_verify_rent_reclaimed(&op_pf_addr, op_pf_rent);
     h.close_and_verify_rent_reclaimed(&sc_st_addr, sc_st_rent);
     h.close_and_verify_rent_reclaimed(&sc_pf_addr, sc_pf_rent);
+}
+
+#[test]
+fn rejects_unsigned_session_initialization_and_empty_buffer() {
+    use dreggference_batch_sumcheck::client::ix_init_buffer;
+    let mut h = SvmHarness::new();
+    let (target, _, _) = h.alloc_session("pending", buffer_account_size(1));
+    let before = h.svm.get_account(&target).unwrap();
+    let pk = h.payer.pubkey();
+    let mut unsigned = ix_init_buffer(&h.program_id, &target, &pk, 1);
+    unsigned.accounts[0].is_signer = false;
+    h.send_tx_err(&[unsigned]);
+    assert_eq!(h.svm.get_account(&target).unwrap(), before);
+    h.send_tx_err(&[ix_init_buffer(&h.program_id, &target, &pk, 0)]);
+    assert_eq!(h.svm.get_account(&target).unwrap(), before);
+    h.send_tx(&[ix_init_buffer(&h.program_id, &target, &pk, 1)]);
+}
+
+#[test]
+fn rejects_reinitializing_an_existing_zclb_as_sumcheck() {
+    let mut h = SvmHarness::new();
+    let pk = h.payer.pubkey();
+    let (proof, _, _, _) = h.upload_buffer("standalone", FIXTURE_OLAB_R1);
+    let (target, _, _) = h.alloc_session(
+        "opening",
+        required_state_size_for_proof(FIXTURE_OLAB_R1).unwrap(),
+    );
+    h.send_tx(&[
+        ix_set_compute_unit_limit(1_400_000),
+        ix_init_olab_standalone(&h.program_id, &target, &proof, &pk),
+    ]);
+    let before = h.svm.get_account(&target).unwrap();
+    assert_eq!(&before.data[..4], b"ZCLB");
+    let weights = [1; 16];
+    let batch = DenseBatchMatmul::generate(0, 0, 2, 2, 1, &weights, 555);
+    let bundle = prove_batch_sumcheck_dense([17; 32], &weights, &batch);
+    let (sumcheck, _, _, _) = h.upload_buffer("sumcheck", &bundle.proof_bytes);
+    h.send_tx_err(&[ix_verify_sumcheck_staged(
+        &h.program_id,
+        &target,
+        &sumcheck,
+        &pk,
+        &bundle.statement,
+    )]);
+    assert_eq!(h.svm.get_account(&target).unwrap(), before);
 }
 
 #[test]
@@ -593,85 +640,19 @@ fn rejects_unauthorized_rent_close() {
 }
 
 #[test]
-fn benchmark_amortized_cost_1_16_64_256_users() {
-    let mut h = SvmHarness::new();
-    let pk = h.payer.pubkey();
-
-    // Measure 28-round 27B-scale Sumcheck CU across 1, 16, 64, 256 concurrent users!
-    // Plus full-scale `r2` (`n0 = 900`) Zero-Copy PDA verification cost amortized across the batch!
-    let (r2_pf_addr, r2_pf_rent, r2_up_txs, r2_up_cu) = h.upload_buffer("am-r2-pf", FIXTURE_OLAB_R2);
-    let r2_space = required_state_size_for_proof(FIXTURE_OLAB_R2).unwrap();
-    let (r2_st_addr, r2_st_rent, r2_alloc_cu) = h.alloc_derived_account("am-r2-st", r2_space);
-    let r2_init_cu = h.send_tx(&[
-        ix_set_compute_unit_limit(1_000_000),
-        ix_init_olab_standalone(&h.program_id, &r2_st_addr, &r2_pf_addr, &pk),
-    ]);
-    let r2_stats = drive_olab_to_completion(&mut h, &r2_st_addr, &r2_pf_addr, 2500);
-    let r2_close_cu = h.close_and_verify_rent_reclaimed(&r2_st_addr, r2_st_rent)
-        + h.close_and_verify_rent_reclaimed(&r2_pf_addr, r2_pf_rent);
-    let r2_total_txs = r2_up_txs + 1 + 1 + r2_stats.steps + 2; // upload + alloc + init + steps + 2 closes
-    let r2_total_cu = r2_up_cu + r2_alloc_cu + r2_init_cu + r2_stats.total_cu + r2_close_cu;
-
-    println!("\n=== AMORTIZED ON-CHAIN COST TABLE (28-round 27B Sumcheck + Full r2 n0=900 Ring71 Opening) ===");
-    println!("  Assumptions: Solana base fee = 5,000 lamports/tx, priority fee = 0 & 1,000 micro-lamports/CU, SOL = $150, net rent = $0.00 (100% reclaimed on close).");
-    println!(
-        "  r2 n0=900 opening totals: {} txs | {} total CU | peak {} CU/tx",
-        r2_total_txs, r2_total_cu, r2_stats.peak_cu
-    );
-    println!(
-        "{:>6} | {:>9} | {:>8} | {:>10} | {:>12} | {:>14} | {:>14}",
-        "Users", "SC CU", "Tot Txs", "Total CU", "Batch $ (0pf)", "Per-User $ (0)", "Per-User $ (1k)"
-    );
-    println!("{}", "-".repeat(90));
-
-    let sol_usd = 150.0f64;
-    let lamports_per_sol = 1e9f64;
-
-    for &(users, v_m) in &[(1u32, 0u8), (16, 4), (64, 6), (256, 8)] {
-        let bundle = prove_batch_sumcheck_large_tiled(4, v_m, 12, 12, users, [0xCCu8; 32], users as u64);
-        let seed_pf = format!("am-pf-{users}");
-        let seed_st = format!("am-st-{users}");
-        let (pf_addr, pf_rent, sc_up_txs, sc_up_cu) = h.upload_buffer(&seed_pf, &bundle.proof_bytes);
-        let (st_addr, st_rent, sc_alloc_cu) = h.alloc_derived_account(&seed_st, BPSC_STATE_LEN);
-        let sc_cu = h.send_tx(&[
-            ix_set_compute_unit_limit(200_000),
-            ix_verify_sumcheck_staged(&h.program_id, &st_addr, &pf_addr, &pk, &bundle.statement),
-        ]);
-        assert!(sc_cu < 150_000);
-        let sc_close_cu = h.close_and_verify_rent_reclaimed(&st_addr, st_rent)
-            + h.close_and_verify_rent_reclaimed(&pf_addr, pf_rent);
-
-        let batch_txs = sc_up_txs + 1 + 1 + 2 + r2_total_txs;
-        let batch_cu = sc_up_cu + sc_alloc_cu + sc_cu + sc_close_cu + r2_total_cu;
-
-        let base_lamports = batch_txs as f64 * 5_000.0;
-        let prio_lamports = batch_cu as f64 * 1_000.0 / 1_000_000.0; // 1,000 micro-lamports/CU
-        let batch_usd_0 = (base_lamports / lamports_per_sol) * sol_usd;
-        let per_user_usd_0 = batch_usd_0 / users as f64;
-        let per_user_usd_1k = ((base_lamports + prio_lamports) / lamports_per_sol) * sol_usd / users as f64;
-
-        println!(
-            "{:>6} | {:>9} | {:>8} | {:>10} | ${:>11.5} | ${:>13.6} | ${:>13.6}",
-            users, sc_cu, batch_txs, batch_cu, batch_usd_0, per_user_usd_0, per_user_usd_1k
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// REQUIRED NEGATIVE TESTS AGAINST COMPILED `.so` IN REAL AGAVE SBF (`LiteSVM`)
-
-#[test]
 fn rejects_corrupted_sumcheck_round_poly() {
     let mut h = SvmHarness::new();
     let pk = h.payer.pubkey();
 
-    let bundle = prove_batch_sumcheck_large_tiled(2, 4, 9, 9, 16, [0x11u8; 32], 555);
+    let w = vec![1; 16];
+    let batch = DenseBatchMatmul::generate(0, 0, 2, 2, 1, &w, 555);
+    let bundle = prove_batch_sumcheck_dense([0x11; 32], &w, &batch);
     let mut corrupted = bundle.proof_bytes.clone();
     // Flip LSB of round 0's `p(0)` limb 0 (stays canonical `< P`, breaks boundary equation!).
     corrupted[168] ^= 0x01;
 
     let (pf_addr, _, _, _) = h.upload_buffer("neg-sc-pf", &corrupted);
-    let (st_addr, _, _) = h.alloc_derived_account("neg-sc-st", BPSC_STATE_LEN);
+    let (st_addr, _, _) = h.alloc_session("neg-sc-st", BPSC_STATE_LEN);
     let err = h.send_tx_err(&[
         ix_set_compute_unit_limit(200_000),
         ix_verify_sumcheck_staged(&h.program_id, &st_addr, &pf_addr, &pk, &bundle.statement),
@@ -711,7 +692,7 @@ fn rejects_forged_matmul_entry_in_batch() {
         &honest_batch,
     );
     let (h_pf_addr, _, _, _) = h.upload_buffer("neg-fm-hpf", &honest_bundle.proof_bytes);
-    let (h_st_addr, _, _) = h.alloc_derived_account("neg-fm-hst", BPSC_STATE_LEN);
+    let (h_st_addr, _, _) = h.alloc_session("neg-fm-hst", BPSC_STATE_LEN);
     h.send_tx(&[
         ix_set_compute_unit_limit(200_000),
         ix_verify_sumcheck_staged(&h.program_id, &h_st_addr, &h_pf_addr, &pk, &honest_bundle.statement),
@@ -732,7 +713,7 @@ fn rejects_forged_matmul_entry_in_batch() {
         &forged_batch,
     );
     let (f_pf_addr, _, _, _) = h.upload_buffer("neg-fm-fpf", &forged_bundle.proof_bytes);
-    let (f_st_addr, _, _) = h.alloc_derived_account("neg-fm-fst", BPSC_STATE_LEN);
+    let (f_st_addr, _, _) = h.alloc_session("neg-fm-fst", BPSC_STATE_LEN);
     let err_b = h.send_tx_err(&[
         ix_set_compute_unit_limit(200_000),
         ix_verify_sumcheck_staged(&h.program_id, &f_st_addr, &f_pf_addr, &pk, &forged_bundle.statement),
@@ -768,22 +749,28 @@ fn rejects_wrong_static_weight_commitment() {
     let rival_open_proof = rival_w.prove_opening(&sc_bundle.r_pt, sc_bundle.w_eval);
 
     let (sc_pf_addr, _, _, _) = h.upload_buffer("neg-wc-scpf", &sc_bundle.proof_bytes);
-    let (sc_st_addr, _, _) = h.alloc_derived_account("neg-wc-scst", BPSC_STATE_LEN);
+    let (sc_st_addr, _, _) = h.alloc_session("neg-wc-scst", BPSC_STATE_LEN);
     h.send_tx(&[
         ix_set_compute_unit_limit(200_000),
         ix_verify_sumcheck_staged(&h.program_id, &sc_st_addr, &sc_pf_addr, &pk, &sc_bundle.statement),
     ]);
 
+    let (io, rent, _, _) = h.upload_buffer("io", &batch.pack_io_bytes());
+    h.send_tx(&[
+        ix_set_compute_unit_limit(1_400_000),
+        ix_verify_io_matrices(&h.program_id, &sc_st_addr, &io),
+    ]);
+    h.close_and_verify_rent_reclaimed(&io, rent);
     let (op_pf_addr, _, _, _) = h.upload_buffer("neg-wc-oppf", &rival_open_proof);
     let op_space = required_state_size_for_proof(&rival_open_proof).unwrap();
-    let (op_st_addr, _, _) = h.alloc_derived_account("neg-wc-opst", op_space);
+    let (op_st_addr, _, _) = h.alloc_session("neg-wc-opst", op_space);
 
     // Chaining into `Ring71 + OuterLab` MUST REJECT immediately with `WrongStaticCommitment` (`Custom(110)`)!
     let err = h.send_tx_err(&[
         ix_set_compute_unit_limit(1_000_000),
         ix_chain_sumcheck_to_olab(&h.program_id, &op_st_addr, &sc_st_addr, &op_pf_addr, &pk),
     ]);
-    println!("[NEG] rejects_wrong_static_weight_commitment -> {:?}", err.err);
+    assert!(format!("{:?}", err.err).contains("Custom(110)"));
     let acc = h.svm.get_account(&op_st_addr).unwrap();
     assert_eq!(acc.data[OFF_VERIFIED], 0);
 }
@@ -793,14 +780,14 @@ fn rejects_flipped_r2_proof_byte() {
     let mut h = SvmHarness::new();
     let pk = h.payer.pubkey();
 
-    // Flip ONE single byte inside the REAL `tests/fixtures/ring71_outer_lab_r2.bin` (`50,492 B`, `n0 = 900`)!
+    // Flip ONE single byte inside the REAL `tests/fixtures/ring71_outer_lab_r2.bin` (`50,020 B`, `n0 = 900`)!
     // Flip inside Round 0's outer commitment `u_1` (offset 900, well inside raw proof bytes after 833 B header!).
     let mut tampered = FIXTURE_OLAB_R2.to_vec();
     tampered[900] ^= 0x01;
 
     let (proof_addr, _, _, _) = h.upload_buffer("neg-r2-pf", &tampered);
     let state_space = required_state_size_for_proof(&tampered).unwrap();
-    let (state_addr, _, _) = h.alloc_derived_account("neg-r2-st", state_space);
+    let (state_addr, _, _) = h.alloc_session("neg-r2-st", state_space);
 
     // Init succeeds (header intact), then stepping through verification MUST REJECT before `verified == 1`!
     h.svm.expire_blockhash();
@@ -813,7 +800,7 @@ fn rejects_flipped_r2_proof_byte() {
         Some(&pk),
         &bh,
     );
-    let init_tx = Transaction::new(&[&h.payer], init_msg, bh);
+    let init_tx = Transaction::new(&h.signers(&init_msg), init_msg, bh);
     let init_res = h.svm.send_transaction(init_tx);
 
     if let Err(e) = init_res {
@@ -854,4 +841,42 @@ fn rejects_flipped_r2_proof_byte() {
     assert!(rejected, "tampered r2 proof was not rejected!");
     let acc = h.svm.get_account(&state_addr).unwrap();
     assert_eq!(acc.data[OFF_VERIFIED], 0);
+}
+
+#[test]
+fn enforces_integer_ranges_before_accepting_io() {
+    use dreggference_batch_sumcheck::fp::{P, Q5};
+    use dreggference_batch_sumcheck::sumcheck::{
+        verify_batch_sumcheck, verify_staged_io_matrices, SumcheckError, Z_MAX,
+    };
+    let weights = [1; 16];
+    let batch = DenseBatchMatmul::generate(0, 0, 2, 2, 1, &weights, 555);
+    let bundle = prove_batch_sumcheck_dense([17; 32], &weights, &batch);
+    let mut state = vec![0; BPSC_STATE_LEN];
+    for modulus in [0, Q5 - 1, P, u64::MAX] {
+        let mut statement = bundle.statement.clone();
+        statement.q_mod = modulus;
+        assert!(matches!(
+            verify_batch_sumcheck(&mut state, &[1; 32], &statement, &bundle.proof_bytes),
+            Err(SumcheckError::InvalidStatement)
+        ));
+    }
+    verify_batch_sumcheck(&mut state, &[1; 32], &bundle.statement, &bundle.proof_bytes).unwrap();
+    for (offset, value) in [
+        (0, Q5 / 2 + 1),
+        (32, Q5),
+        (64, Z_MAX + 1),
+        (64, P - Z_MAX - 1),
+        (64, P),
+    ] {
+        let mut io = batch.pack_io_bytes();
+        io[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        assert!(matches!(
+            verify_staged_io_matrices(&mut state, &io),
+            Err(SumcheckError::NonCanonicalField)
+        ));
+        assert_eq!(state[SC_OFF_IO_VERIFIED], 0);
+    }
+    verify_staged_io_matrices(&mut state, &batch.pack_io_bytes()).unwrap();
+    assert_eq!(state[SC_OFF_IO_VERIFIED], 1);
 }

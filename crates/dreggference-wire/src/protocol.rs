@@ -71,8 +71,8 @@ pub mod disc {
     pub const CONFIG: [u8; 8] = *b"DRGCONF2";
     pub const REGISTRY: [u8; 8] = *b"DRGREG02";
     pub const MODEL: [u8; 8] = *b"DRGMODL1";
-    pub const OPERATOR: [u8; 8] = *b"DRGOPBD2";
-    pub const JOB: [u8; 8] = *b"DRGJOB02";
+    pub const OPERATOR: [u8; 8] = *b"DRGOPBD3";
+    pub const JOB: [u8; 8] = *b"DRGJOB03";
     pub const PROOF_BUF: [u8; 8] = *b"DRGPBUF1";
     pub const VERIFY_STATE: [u8; 8] = *b"DRGVST01";
 }
@@ -396,14 +396,19 @@ pub const SLOT_HASHES_ID: [u8; 32] = [
 ];
 
 /// One attestation domain per deployed program. Lengths and encoding flags bind inline/CID semantics.
-pub fn response_digest(program: &[u8; 32], job: &PromptJob, args: &PostResponseArgs) -> [u8; 32] {
+pub fn response_digest(
+    program: &[u8; 32],
+    job: &PromptJob,
+    args: &PostResponseArgs,
+    heads: &[[u8; 32]; 3],
+) -> [u8; 32] {
     let payload_hash = |bytes: &[u8]| {
         let mut h = TurboShake256::new(0x35);
         h.absorb(bytes);
         h.digest32()
     };
     let mut h = TurboShake256::new(0x35);
-    h.absorb(b"dreggference/response/v2")
+    h.absorb(b"dreggference/response/v3")
         .absorb(program)
         .absorb_u64(job.job_id)
         .absorb_u64(job.model_id)
@@ -415,6 +420,9 @@ pub fn response_digest(program: &[u8; 32], job: &PromptJob, args: &PostResponseA
         .absorb_u64(args.realm)
         .absorb_u64(args.target_episode)
         .absorb(&args.gpu_worker);
+    for head in heads {
+        h.absorb(head);
+    }
     h.digest32()
 }
 
@@ -710,6 +718,7 @@ pub struct OperatorBond {
     pub slashed_count: u32,
     pub active_challenges: u32,
     pub last_clean_epoch: u64,
+    pub last_custody_commit: [u8; 32],
     pub auto_compound: u8,
     pub active: u8,
     pub bump: u8,
@@ -717,7 +726,7 @@ pub struct OperatorBond {
 }
 
 impl OperatorBond {
-    pub const LEN: usize = 8 + 32 * 2 + 8 * 5 + 16 + 4 + 4 + 4 + 8;
+    pub const LEN: usize = 8 + 32 * 2 + 8 * 5 + 16 + 4 + 4 + 4 + 8 + 32;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -740,6 +749,7 @@ impl OperatorBond {
         dst[o + 2] = self.bump;
         dst[o + 3] = self.vault_bump;
         dst[o + 4..o + 12].copy_from_slice(&self.last_clean_epoch.to_le_bytes());
+        dst[o + 12..o + 44].copy_from_slice(&self.last_custody_commit);
         Some(())
     }
 
@@ -764,6 +774,7 @@ impl OperatorBond {
             bump: src[o + 2],
             vault_bump: src[o + 3],
             last_clean_epoch: u64::from_le_bytes(src[o + 4..o + 12].try_into().ok()?),
+            last_custody_commit: src[o+12..o+44].try_into().ok()?,
         })
     }
 }
@@ -802,6 +813,7 @@ pub struct PromptJob {
     pub column_case: [u8; 32],
     pub column_opener: [u8; 32],
     pub column_deadline: u64,
+    pub slashed_mask: u8,
 }
 
 impl PromptJob {
@@ -824,7 +836,7 @@ impl PromptJob {
         + 1
         + (1 + 2 + MAX_INLINE_PAYLOAD) * 2
         + 2
-        + 72;
+        + 73;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -875,6 +887,7 @@ impl PromptJob {
         write_bytes(dst, &mut o, &self.column_case);
         write_bytes(dst, &mut o, &self.column_opener);
         write_u64(dst, &mut o, self.column_deadline);
+        dst[o] = self.slashed_mask;
         Some(())
     }
 
@@ -913,6 +926,7 @@ impl PromptJob {
             column_case: [0; 32],
             column_opener: [0; 32],
             column_deadline: 0,
+            slashed_mask: 0,
         })
     }
 
@@ -970,6 +984,7 @@ impl PromptJob {
         job.column_case = read_32(src, &mut o);
         job.column_opener = read_32(src, &mut o);
         job.column_deadline = read_u64(src, &mut o);
+        job.slashed_mask = src[o];
         Some(job)
     }
 
@@ -1121,6 +1136,7 @@ pub mod ix {
     pub const OPEN_COLUMN_CASE: u8 = 23;
     pub const RELEASE_COLUMN_CASE: u8 = 24;
     pub const CLOSE_JOB: u8 = 25;
+    pub const MIGRATE_ACCOUNT: u8 = 26;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-// dreggference wallet adapter (adapted from passwap Wallet Standard + legacy adapter):
+// dreggference wallet adapter for Wallet Standard and legacy providers.
 // Discovers Wallet Standard Solana wallets (Talisman, Phantom, Solflare, Backpack, ...)
 // preferring solana:devnet on devnet/localnet, plus legacy window injections (window.talismanSol,
 // window.phantom.solana, window.solflare, window.backpack, window.glow, window.solana), AND
