@@ -1,0 +1,7 @@
+name = "dreggference"
+version = "0.1.0"
+defaultTargets = ["Dreggference"]
+
+[[lean_lib]]
+name = "Dreggference"
+globs = ["Dreggference", "Dreggference.+"]
