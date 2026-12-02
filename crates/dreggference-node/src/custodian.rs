@@ -1,20 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! 3-custodian pool daemon (`CustodianNode`) & zero-central-infrastructure peer exchange
-//! (`PeerShareBus`: `InMemoryShareBus` for in-process / `LiteSVM` + `DirShareBus` for multi-process
-//! localnet & devnet daemons).
-//!
-//! Responsibilities of a bonded `$DREGG` (`XkeTX`) custodian participant:
-//! 1. Watch `Open` `PromptJob` accounts where `job.committee` contains its operator pubkey.
-//! 2. Compute & Ed25519-sign its deterministic partial decryption share ([`CustodyPartialShare`]).
-//! 3. Verify signed worker completion packets ([`WorkerResultPacket`]) and submit `PostResponse`
-//!    on-chain when acting as committee responder (anchoring `settled_commits_root` for
-//!    `Optimistic` jobs and `outer_lab_statement_digest` for `EagerPqVfhe` jobs).
-//! 4. Collaborate with the other 2 custodians on `ChallengeErasure` to sign and stage a full
-//!    `1,072 B` custodian-attested [`ErasureReceipt`] (`ProofBuffer` + `SubmitErasureReceipt` +
-//!    `CloseProofBuffer`) chained to `job.settled_root`.
-//! 5. Watch `Responded` / `Challenged` jobs and automatically dispute corrupt responses
-//!    (`DisputeWinningTile` for inadmissible `PTQ1_0` tiles or `SlashErasureTimeout` for
-//!    non-responsive/corrupt custodians), slashing cheaters `50/50` to challenger & Builder Treasury.
+//! Each assigned node runs a private custody engine, signs agreed response commitments,
+//! and posts individual liveness evidence or relays a complete erasure receipt.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,9 +19,9 @@ use dreggference_wire::pouw::{
     Prime, TileDisputeBundle, TileOpeningKind, PRIMES18, TILE,
 };
 use dreggference_wire::protocol::{
-    disc, JobMode, JobStatus, PostResponseArgs, ProofKind, PromptJob,
+    disc, JobMode, JobStatus, PostResponseArgs, PromptJob, ProofKind,
 };
-use ed25519_dalek::{Signature, Signer as EdSigner, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer as EdSigner, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use solana_address::Address;
 use solana_keypair::Keypair;
@@ -43,18 +29,158 @@ use solana_signer::Signer;
 
 use crate::admissibility::ModelAdmissibilityGate;
 use crate::chain::{ChainClient, TxReceipt};
-use crate::crypto::{
-    compute_custody_partial_share, keypair_to_signing_key, verify_custody_partial_share,
-    CustodyPartialShare, PromptCiphertext,
-};
-use crate::erasure_engine::{ErasureFault, ThreeCustodianRealm};
+use crate::crypto::keypair_to_signing_key;
+use crate::custody_mesh::{serve_with_head, LocalHead, Placement};
 use crate::NodeError;
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 
+/// Public messages from one member. No decryption material is serializable here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicShare {
+    Endpoint(std::net::SocketAddr),
+    /// Authenticated owner relay of a real three-engine retirement certificate.
+    ErasureCertificate(Vec<u8>),
+    WorkerAssignment([u8; 32]),
+    StateHead([u8; 32]),
+    ResponseVote {
+        digest: [u8; 32],
+        signature: Vec<u8>,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustodyNotice {
+    pub program: [u8; 32],
+    pub job_id: u64,
+    pub committee_idx: u8,
+    pub custodian_pk: [u8; 32],
+    pub value: PublicShare,
+    pub signature: Vec<u8>,
+}
+impl CustodyNotice {
+    pub(crate) fn kind(&self) -> u8 {
+        match self.value {
+            PublicShare::Endpoint(_) => 0,
+            PublicShare::ErasureCertificate(_) => 3,
+            PublicShare::WorkerAssignment(_) => 4,
+            PublicShare::StateHead(_) => 1,
+            PublicShare::ResponseVote { .. } => 2,
+        }
+    }
+    fn digest(&self) -> [u8; 32] {
+        let mut h = TurboShake256::new(0x43);
+        h.absorb(b"dreggference/custody-notice/v1")
+            .absorb(&self.program)
+            .absorb_u64(self.job_id)
+            .absorb(&[self.committee_idx, self.kind()])
+            .absorb(&self.custodian_pk);
+        match &self.value {
+            PublicShare::WorkerAssignment(key) => {
+                h.absorb(key);
+            }
+            PublicShare::ErasureCertificate(bytes) => {
+                h.absorb(bytes);
+            }
+            PublicShare::Endpoint(a) => {
+                h.absorb(a.to_string().as_bytes());
+            }
+            PublicShare::StateHead(head) => {
+                h.absorb(head);
+            }
+            PublicShare::ResponseVote { digest, signature } => {
+                h.absorb(digest).absorb(signature);
+            }
+        }
+        h.digest32()
+    }
+    pub fn sign(
+        key: &Keypair,
+        program: [u8; 32],
+        job_id: u64,
+        committee_idx: u8,
+        value: PublicShare,
+    ) -> Self {
+        let mut notice = Self {
+            program,
+            job_id,
+            committee_idx,
+            custodian_pk: key.pubkey().to_bytes(),
+            value,
+            signature: Vec::new(),
+        };
+        notice.signature = key.sign_message(&notice.digest()).as_ref().to_vec();
+        notice
+    }
+    pub fn verify(&self) -> Result<(), NodeError> {
+        if (self.committee_idx == 3)
+            != matches!(
+                self.value,
+                PublicShare::ErasureCertificate(_) | PublicShare::WorkerAssignment(_)
+            )
+            || self.committee_idx > 3
+        {
+            return Err(NodeError::InvalidSignature("invalid member index".into()));
+        }
+        verify_signature(&self.custodian_pk, &self.digest(), &self.signature)?;
+        if let PublicShare::ResponseVote { digest, signature } = &self.value {
+            verify_signature(&self.custodian_pk, digest, signature)?;
+        }
+        Ok(())
+    }
+    pub fn belongs_to(&self, program: &Address, job: &PromptJob) -> bool {
+        self.program == program.to_bytes()
+            && self.job_id == job.job_id
+            && if self.committee_idx == 3 {
+                self.custodian_pk == job.user
+            } else {
+                job.committee.get(usize::from(self.committee_idx)) == Some(&self.custodian_pk)
+            }
+            && self.verify().is_ok()
+    }
+}
+fn verify_signature(pk: &[u8; 32], message: &[u8], sig: &[u8]) -> Result<(), NodeError> {
+    let key =
+        VerifyingKey::from_bytes(pk).map_err(|e| NodeError::InvalidSignature(e.to_string()))?;
+    let signature =
+        Signature::from_slice(sig).map_err(|e| NodeError::InvalidSignature(e.to_string()))?;
+    key.verify_strict(message, &signature)
+        .map_err(|e| NodeError::InvalidSignature(e.to_string()))
+}
+
+/// Public job context obtained locally from the configured chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerJob {
+    pub user: [u8; 32],
+    pub program: [u8; 32],
+    pub job_id: u64,
+    pub model_id: u64,
+    pub input_hash: [u8; 32],
+    pub committee: [[u8; 32]; 3],
+}
+impl PeerJob {
+    pub fn from_job(program: &Address, job: &PromptJob) -> Self {
+        let mut h = TurboShake256::new(0x47);
+        h.absorb(b"dreggference/work-input/v1")
+            .absorb(&job.user)
+            .absorb(&[job.mode, job.prompt_is_cid])
+            .absorb(&job.prompt_data[..usize::from(job.prompt_len)]);
+        Self {
+            program: program.to_bytes(),
+            job_id: job.job_id,
+            model_id: job.model_id,
+            input_hash: h.digest32(),
+            user: job.user,
+            committee: job.committee,
+        }
+    }
+}
 /// Ed25519-signed worker inference output handed off to the assigned custodian committee
 /// so a permissionless GPU worker (holding zero `$DREGG` bond) can have its encrypted completion
 /// posted on-chain by the bonded committee and receive the 70% GPU payout upon settlement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerResultPacket {
+    pub program: [u8; 32],
+    pub input_hash: [u8; 32],
     pub job_id: u64,
     pub model_id: u64,
     pub gpu_worker: [u8; 32],
@@ -64,6 +190,8 @@ pub struct WorkerResultPacket {
 }
 
 fn worker_result_digest(
+    program: &[u8; 32],
+    input_hash: &[u8; 32],
     job_id: u64,
     model_id: u64,
     gpu_worker: &[u8; 32],
@@ -71,7 +199,9 @@ fn worker_result_digest(
     response_payload: &[u8],
 ) -> [u8; 32] {
     let mut h = TurboShake256::new(0x47);
-    h.absorb(b"dreggference/worker-result/v1")
+    h.absorb(b"dreggference/worker-result/v2")
+        .absorb(program)
+        .absorb(input_hash)
         .absorb_u64(job_id)
         .absorb_u64(model_id)
         .absorb(gpu_worker)
@@ -84,13 +214,15 @@ fn worker_result_digest(
 impl WorkerResultPacket {
     pub fn sign(
         worker_kp: &Keypair,
-        job_id: u64,
-        model_id: u64,
+        job: &PeerJob,
         settled_root: [u8; 32],
         response_payload: Vec<u8>,
     ) -> Self {
+        let (job_id, model_id) = (job.job_id, job.model_id);
         let gpu_worker: [u8; 32] = worker_kp.to_bytes()[32..64].try_into().unwrap();
         let digest = worker_result_digest(
+            &job.program,
+            &job.input_hash,
             job_id,
             model_id,
             &gpu_worker,
@@ -99,6 +231,8 @@ impl WorkerResultPacket {
         );
         let sig = keypair_to_signing_key(worker_kp).sign(&digest);
         Self {
+            program: job.program,
+            input_hash: job.input_hash,
             job_id,
             model_id,
             gpu_worker,
@@ -108,6 +242,12 @@ impl WorkerResultPacket {
         }
     }
 
+    pub fn matches(&self, job: &PeerJob) -> bool {
+        self.job_id == job.job_id
+            && self.model_id == job.model_id
+            && self.program == job.program
+            && self.input_hash == job.input_hash
+    }
     pub fn verify(&self) -> Result<(), NodeError> {
         let vk = VerifyingKey::from_bytes(&self.gpu_worker)
             .map_err(|_| NodeError::InvalidSignature("invalid worker pubkey".into()))?;
@@ -118,13 +258,15 @@ impl WorkerResultPacket {
             .map_err(|_| NodeError::InvalidSignature("worker signature length != 64".into()))?;
         let sig = Signature::from_bytes(&sig_bytes);
         let digest = worker_result_digest(
+            &self.program,
+            &self.input_hash,
             self.job_id,
             self.model_id,
             &self.gpu_worker,
             &self.settled_root,
             &self.response_payload,
         );
-        vk.verify(&digest, &sig)
+        vk.verify_strict(&digest, &sig)
             .map_err(|_| NodeError::InvalidSignature("worker result signature mismatch".into()))
     }
 }
@@ -134,6 +276,7 @@ impl WorkerResultPacket {
 /// `1,072 B` custodian-attested [`ErasureReceipt`] without sharing private keys.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErasureAttestationShare {
+    pub program: [u8; 32],
     pub job_id: u64,
     pub realm: u64,
     pub target_episode: u64,
@@ -141,14 +284,16 @@ pub struct ErasureAttestationShare {
     pub custodian_pk: [u8; 32],
     pub attestation_digest: [u8; 32],
     pub signature: Vec<u8>,
+    pub route_signature: Vec<u8>,
 }
 
-/// Off-chain peer exchange bus for signed [`CustodyPartialShare`]s, [`WorkerResultPacket`]s,
+/// Off-chain peer exchange bus for signed [`CustodyNotice`]s, [`WorkerResultPacket`]s,
 /// and [`ErasureAttestationShare`]s. Every artifact carries an Ed25519 signature verified
 /// against on-chain pubkeys, so the bus itself is completely untrusted.
 pub trait PeerShareBus: Send + Sync {
-    fn publish_share(&self, share: &CustodyPartialShare) -> Result<(), NodeError>;
-    fn load_shares(&self, job_id: u64) -> Result<Vec<CustodyPartialShare>, NodeError>;
+    fn observe_job(&self, _job: &PeerJob) {}
+    fn publish_share(&self, share: &CustodyNotice) -> Result<(), NodeError>;
+    fn load_shares(&self, job_id: u64) -> Result<Vec<CustodyNotice>, NodeError>;
     fn publish_worker_result(&self, packet: &WorkerResultPacket) -> Result<(), NodeError>;
     fn load_worker_result(&self, job_id: u64) -> Result<Option<WorkerResultPacket>, NodeError>;
     fn publish_erasure_sig(&self, share: &ErasureAttestationShare) -> Result<(), NodeError>;
@@ -163,9 +308,10 @@ pub struct InMemoryShareBus {
 
 #[derive(Default)]
 struct InMemoryBusState {
-    shares: BTreeMap<(u64, u8), CustodyPartialShare>,
+    jobs: BTreeMap<u64, PeerJob>,
+    shares: BTreeMap<(u64, [u8; 32], u8), CustodyNotice>,
     results: BTreeMap<u64, WorkerResultPacket>,
-    erasure_sigs: BTreeMap<(u64, u8), ErasureAttestationShare>,
+    erasure_sigs: BTreeMap<(u64, [u8; 32]), ErasureAttestationShare>,
 }
 
 impl InMemoryShareBus {
@@ -174,27 +320,99 @@ impl InMemoryShareBus {
     }
 }
 
-impl PeerShareBus for InMemoryShareBus {
-    fn publish_share(&self, share: &CustodyPartialShare) -> Result<(), NodeError> {
-        let mut st = self.inner.lock().unwrap();
-        st.shares.insert((share.job_id, share.committee_idx), share.clone());
+fn insert_once<K: Ord, T: Clone + PartialEq>(
+    map: &mut BTreeMap<K, T>,
+    key: K,
+    packet: &T,
+) -> Result<(), NodeError> {
+    use std::collections::btree_map::Entry;
+    match map.entry(key) {
+        Entry::Vacant(slot) => {
+            slot.insert(packet.clone());
+            Ok(())
+        }
+        Entry::Occupied(slot) if slot.get() == packet => Ok(()),
+        Entry::Occupied(_) => Err(NodeError::ConflictingPacket),
+    }
+}
+
+impl ErasureAttestationShare {
+    pub(crate) fn verify(&self) -> Result<(), NodeError> {
+        verify_signature(
+            &self.custodian_pk,
+            &self.attestation_digest,
+            &self.signature,
+        )?;
+        let mut h = TurboShake256::new(0x43);
+        h.absorb(b"dreggference/erasure-route/v1")
+            .absorb(&self.program)
+            .absorb_u64(self.job_id)
+            .absorb_u64(self.realm)
+            .absorb_u64(self.target_episode)
+            .absorb(&[self.committee_idx])
+            .absorb(&self.attestation_digest);
+        verify_signature(&self.custodian_pk, &h.digest32(), &self.route_signature)
+    }
+}
+
+impl InMemoryShareBus {
+    pub(crate) fn permits(
+        &self,
+        id: u64,
+        check: impl FnOnce(&PeerJob) -> bool,
+    ) -> Result<(), NodeError> {
+        if !self.inner.lock().unwrap().jobs.get(&id).is_some_and(check) {
+            return Err(NodeError::InvalidSignature(
+                "packet does not match an assigned job".into(),
+            ));
+        }
         Ok(())
     }
+}
+impl PeerShareBus for InMemoryShareBus {
+    fn observe_job(&self, job: &PeerJob) {
+        self.inner
+            .lock()
+            .unwrap()
+            .jobs
+            .insert(job.job_id, job.clone());
+    }
+    fn publish_share(&self, share: &CustodyNotice) -> Result<(), NodeError> {
+        let mut st = self.inner.lock().unwrap();
+        share.verify()?;
+        insert_once(
+            &mut st.shares,
+            (share.job_id, share.custodian_pk, share.kind()),
+            share,
+        )
+    }
 
-    fn load_shares(&self, job_id: u64) -> Result<Vec<CustodyPartialShare>, NodeError> {
+    fn load_shares(&self, job_id: u64) -> Result<Vec<CustodyNotice>, NodeError> {
         let st = self.inner.lock().unwrap();
         Ok(st
             .shares
             .iter()
-            .filter(|((jid, _), _)| *jid == job_id)
+            .filter(|(key, _)| key.0 == job_id)
             .map(|(_, s)| s.clone())
             .collect())
     }
 
     fn publish_worker_result(&self, packet: &WorkerResultPacket) -> Result<(), NodeError> {
         let mut st = self.inner.lock().unwrap();
-        st.results.insert(packet.job_id, packet.clone());
-        Ok(())
+        packet.verify()?;
+        let authorized = st.jobs.get(&packet.job_id).is_some_and(|job| {
+            let lease = st.shares.get(&(job.job_id, job.user, 4));
+            packet.matches(job) && lease.is_some_and(|n| {
+                n.program == job.program
+                    && matches!(n.value,PublicShare::WorkerAssignment(pk) if pk==packet.gpu_worker)
+            })
+        });
+        if !authorized {
+            return Err(NodeError::InvalidSignature(
+                "worker lacks the job owner assignment".into(),
+            ));
+        }
+        insert_once(&mut st.results, packet.job_id, packet)
     }
 
     fn load_worker_result(&self, job_id: u64) -> Result<Option<WorkerResultPacket>, NodeError> {
@@ -204,9 +422,12 @@ impl PeerShareBus for InMemoryShareBus {
 
     fn publish_erasure_sig(&self, share: &ErasureAttestationShare) -> Result<(), NodeError> {
         let mut st = self.inner.lock().unwrap();
-        st.erasure_sigs
-            .insert((share.job_id, share.committee_idx), share.clone());
-        Ok(())
+        share.verify()?;
+        insert_once(
+            &mut st.erasure_sigs,
+            (share.job_id, share.custodian_pk),
+            share,
+        )
     }
 
     fn load_erasure_sigs(&self, job_id: u64) -> Result<Vec<ErasureAttestationShare>, NodeError> {
@@ -214,7 +435,7 @@ impl PeerShareBus for InMemoryShareBus {
         Ok(st
             .erasure_sigs
             .iter()
-            .filter(|((jid, _), _)| *jid == job_id)
+            .filter(|(key, _)| key.0 == job_id)
             .map(|(_, s)| s.clone())
             .collect())
     }
@@ -225,83 +446,141 @@ impl PeerShareBus for InMemoryShareBus {
 #[derive(Clone, Debug)]
 pub struct DirShareBus {
     dir: PathBuf,
+    jobs: Arc<Mutex<BTreeMap<u64, PeerJob>>>,
 }
 
 impl DirShareBus {
     pub fn new(dir: impl AsRef<Path>) -> Result<Self, NodeError> {
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            jobs: Default::default(),
+        })
     }
 
     fn write_atomic(&self, filename: &str, bytes: &[u8]) -> Result<(), NodeError> {
         let dst = self.dir.join(filename);
-        let tmp = self.dir.join(format!(".{filename}.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &dst)?;
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_data()?;
+        if let Err(e) = tmp.persist_noclobber(&dst) {
+            if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.error.into());
+            }
+            if std::fs::read(&dst)? != bytes {
+                return Err(NodeError::ConflictingPacket);
+            }
+        }
         Ok(())
     }
 }
 
 impl PeerShareBus for DirShareBus {
-    fn publish_share(&self, share: &CustodyPartialShare) -> Result<(), NodeError> {
+    fn observe_job(&self, job: &PeerJob) {
+        self.jobs.lock().unwrap().insert(job.job_id, job.clone());
+    }
+    fn publish_share(&self, share: &CustodyNotice) -> Result<(), NodeError> {
+        share.verify()?;
         let bytes = serde_json::to_vec_pretty(share)
             .map_err(|e| NodeError::Serialization(e.to_string()))?;
         self.write_atomic(
-            &format!("job_{}_share_{}.json", share.job_id, share.committee_idx),
+            &format!(
+                "job_{}_share_{}_{}.json",
+                share.job_id,
+                bs58::encode(share.custodian_pk).into_string(),
+                share.kind()
+            ),
             &bytes,
         )
     }
 
-    fn load_shares(&self, job_id: u64) -> Result<Vec<CustodyPartialShare>, NodeError> {
+    fn load_shares(&self, job_id: u64) -> Result<Vec<CustodyNotice>, NodeError> {
         let mut out = Vec::new();
-        for idx in 0..3u8 {
-            let p = self.dir.join(format!("job_{job_id}_share_{idx}.json"));
-            if p.exists() {
-                let raw = std::fs::read(&p)?;
-                let s: CustodyPartialShare = serde_json::from_slice(&raw)
-                    .map_err(|e| NodeError::Serialization(e.to_string()))?;
-                out.push(s);
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("job_{job_id}_share_"))
+            {
+                continue;
+            }
+            let packet: CustodyNotice = serde_json::from_slice(&std::fs::read(entry.path())?)
+                .map_err(|e| NodeError::Serialization(e.to_string()))?;
+            if packet.job_id == job_id && packet.verify().is_ok() {
+                out.push(packet);
             }
         }
         Ok(out)
     }
 
     fn publish_worker_result(&self, packet: &WorkerResultPacket) -> Result<(), NodeError> {
+        packet.verify()?;
         let bytes = serde_json::to_vec_pretty(packet)
             .map_err(|e| NodeError::Serialization(e.to_string()))?;
-        self.write_atomic(&format!("job_{}_worker_result.json", packet.job_id), &bytes)
+        self.write_atomic(
+            &format!(
+                "job_{}_worker_{}.json",
+                packet.job_id,
+                bs58::encode(packet.gpu_worker).into_string()
+            ),
+            &bytes,
+        )
     }
 
     fn load_worker_result(&self, job_id: u64) -> Result<Option<WorkerResultPacket>, NodeError> {
-        let p = self.dir.join(format!("job_{job_id}_worker_result.json"));
+        let Some(job) = self.jobs.lock().unwrap().get(&job_id).cloned() else {
+            return Ok(None);
+        };
+        let Some(worker) = assigned_worker(&job, &self.load_shares(job_id)?) else {
+            return Ok(None);
+        };
+        let p = self.dir.join(format!(
+            "job_{job_id}_worker_{}.json",
+            bs58::encode(worker).into_string()
+        ));
         if !p.exists() {
             return Ok(None);
         }
         let raw = std::fs::read(&p)?;
-        let pkt: WorkerResultPacket = serde_json::from_slice(&raw)
-            .map_err(|e| NodeError::Serialization(e.to_string()))?;
-        Ok(Some(pkt))
+        let pkt: WorkerResultPacket =
+            serde_json::from_slice(&raw).map_err(|e| NodeError::Serialization(e.to_string()))?;
+        pkt.verify()?;
+        Ok((pkt.matches(&job) && pkt.gpu_worker == worker).then_some(pkt))
     }
 
     fn publish_erasure_sig(&self, share: &ErasureAttestationShare) -> Result<(), NodeError> {
+        share.verify()?;
         let bytes = serde_json::to_vec_pretty(share)
             .map_err(|e| NodeError::Serialization(e.to_string()))?;
         self.write_atomic(
-            &format!("job_{}_erasure_sig_{}.json", share.job_id, share.committee_idx),
+            &format!(
+                "job_{}_erasure_sig_{}.json",
+                share.job_id,
+                bs58::encode(share.custodian_pk).into_string()
+            ),
             &bytes,
         )
     }
 
     fn load_erasure_sigs(&self, job_id: u64) -> Result<Vec<ErasureAttestationShare>, NodeError> {
         let mut out = Vec::new();
-        for idx in 0..3u8 {
-            let p = self.dir.join(format!("job_{job_id}_erasure_sig_{idx}.json"));
-            if p.exists() {
-                let raw = std::fs::read(&p)?;
-                let s: ErasureAttestationShare = serde_json::from_slice(&raw)
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            if !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("job_{job_id}_erasure_sig_"))
+            {
+                continue;
+            }
+            let packet: ErasureAttestationShare =
+                serde_json::from_slice(&std::fs::read(entry.path())?)
                     .map_err(|e| NodeError::Serialization(e.to_string()))?;
-                out.push(s);
+            if packet.job_id == job_id && packet.verify().is_ok() {
+                out.push(packet);
             }
         }
         Ok(out)
@@ -319,11 +598,169 @@ pub struct CustodianTickReport {
     pub models_rejected: Vec<(u64, u64)>,
 }
 
+fn journal_name(program: &Address, member: &Address, job: u64) -> String {
+    format!("{program}-{member}-{job}.json")
+}
+#[derive(Serialize, Deserialize)]
+struct VoteRecord {
+    certificate: Vec<u8>,
+    digest: [u8; 32],
+}
+struct LocalSession {
+    listener: Option<TcpListener>,
+    endpoint: std::net::SocketAddr,
+    head: LocalHead,
+    certificate: Option<ErasureReceipt>,
+}
+
+pub fn assigned_worker(job: &PeerJob, notices: &[CustodyNotice]) -> Option<[u8; 32]> {
+    notices.iter().find_map(|n| match n.value {
+        PublicShare::WorkerAssignment(worker)
+            if n.program == job.program
+                && n.job_id == job.job_id
+                && n.custodian_pk == job.user
+                && n.verify().is_ok() =>
+        {
+            Some(worker)
+        }
+        _ => None,
+    })
+}
+pub fn assigned_placement(
+    program: &Address,
+    job: &PromptJob,
+    notices: &[CustodyNotice],
+) -> Option<Placement> {
+    let mut endpoints = [None; 3];
+    for n in notices.iter().filter(|n| n.belongs_to(program, job)) {
+        if let PublicShare::Endpoint(addr) = n.value {
+            endpoints[n.committee_idx as usize] = Some(addr);
+        }
+    }
+    let [Some(a), Some(b), Some(c)] = endpoints else {
+        return None;
+    };
+    Some(Placement {
+        program: program.to_bytes(),
+        job_id: job.job_id,
+        committee: job.committee,
+        owner: job.user,
+        endpoints: [a, b, c],
+    })
+}
+fn assigned_heads(
+    program: &Address,
+    job: &PromptJob,
+    notices: &[CustodyNotice],
+) -> Option<[[u8; 32]; 3]> {
+    let mut heads = [None; 3];
+    for n in notices.iter().filter(|n| n.belongs_to(program, job)) {
+        if let PublicShare::StateHead(head) = n.value {
+            heads[n.committee_idx as usize] = Some(head);
+        }
+    }
+    let [Some(a), Some(b), Some(c)] = heads else {
+        return None;
+    };
+    Some([a, b, c])
+}
+/// Reproduce the public commitment diagnostic. Its envelope and contents are public:
+/// only the owner and private custody engines ever handle the sealed prompt key.
+pub(crate) fn diagnostic_envelope(
+    job: &PromptJob,
+    model_root: [u8; 32],
+    context: &PeerJob,
+    worker: &[u8; 32],
+) -> Result<Vec<u8>, NodeError> {
+    use crate::inference::{InferenceBackend, InferenceRequest, MockEchoWorker};
+    if job.prompt_is_cid != 0 || job.prompt_len < 36 || &job.prompt_data[..4] != b"DFC2" {
+        return Err(NodeError::Dispute(
+            "expected sealed prompt commitment".into(),
+        ));
+    }
+    let req = InferenceRequest {
+        job_id: job.job_id,
+        model_id: job.model_id,
+        mode: JobMode::Optimistic,
+        prompt: bs58::encode(&job.prompt_data[4..36])
+            .into_string()
+            .into_bytes(),
+        model_ptq1_root: model_root,
+    };
+    let public = MockEchoWorker::new("public-commitment").infer(&req)?;
+    let mut h = TurboShake256::new(0x47);
+    h.absorb(b"dreggference/public-diagnostic-envelope/v1")
+        .absorb(&context.program)
+        .absorb(&context.input_hash)
+        .absorb_u64(job.job_id)
+        .absorb(worker);
+    Ok(crate::crypto::encrypt_response_for_user(
+        &job.user,
+        job.job_id,
+        job.model_id,
+        &public.completion,
+        h.digest32(),
+    )?
+    .to_bytes())
+}
+
+fn verifies_worker_output(
+    job: &PromptJob,
+    model: &dreggference_wire::protocol::ModelRecord,
+    context: &PeerJob,
+    packet: &WorkerResultPacket,
+    verifier: Option<&(crate::inference::Ptq1MatrixWorker, PathBuf)>,
+) -> bool {
+    if job.prompt_is_cid == 0 {
+        return diagnostic_envelope(job, model.ptq1_merkle_root, context, &packet.gpu_worker)
+            .is_ok_and(|expected| expected == packet.response_payload);
+    }
+    let Some((engine, dir)) = verifier else {
+        return false;
+    };
+    if job.prompt_len != 32
+        || packet.response_payload.len() != 32
+        || engine.m_rows != model.dim_m
+        || engine.n_cols != model.dim_n
+    {
+        return false;
+    }
+    let Ok(prompt) = std::fs::read(dir.join(bs58::encode(&job.prompt_data[..32]).into_string()))
+    else {
+        return false;
+    };
+    let req = crate::inference::InferenceRequest {
+        job_id: job.job_id,
+        model_id: job.model_id,
+        mode: JobMode::Optimistic,
+        prompt,
+        model_ptq1_root: model.ptq1_merkle_root,
+    };
+    let Ok(check) = engine.execute_ptj1(&req, 0, 0) else {
+        return false;
+    };
+    if check.input_root != job.prompt_data[..32]
+        || check.output_root.as_slice() != packet.response_payload
+    {
+        return false;
+    }
+    let Ok(values) = std::fs::read(dir.join(bs58::encode(check.output_root).into_string())) else {
+        return false;
+    };
+    values.into_iter().eq(check
+        .masked_output
+        .iter()
+        .flat_map(|cell| cell.to_le_bytes()))
+}
 /// Bonded `$DREGG` custodian daemon participant.
 pub struct CustodianNode<B: PeerShareBus> {
     pub keypair: Keypair,
     pub program_id: Address,
     pub peer_bus: B,
+    pub custody_ip: IpAddr,
+    pub matrix_verifier: Option<(crate::inference::Ptq1MatrixWorker, PathBuf)>,
+    pub state_dir: Option<PathBuf>,
+    sessions: BTreeMap<u64, LocalSession>,
     /// Pre-response model admissibility gate (refuses unverified / inadmissible models).
     pub admissibility: ModelAdmissibilityGate,
     /// If `true`, this custodian refuses to sign or submit erasure attestations (for adversarial timeout tests).
@@ -336,6 +773,10 @@ impl<B: PeerShareBus> CustodianNode<B> {
             keypair,
             program_id,
             peer_bus,
+            matrix_verifier: None,
+            custody_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            state_dir: None,
+            sessions: BTreeMap::new(),
             admissibility: ModelAdmissibilityGate::strict(),
             simulate_unresponsive_erasure: false,
         }
@@ -349,13 +790,8 @@ impl<B: PeerShareBus> CustodianNode<B> {
         *self.keypair.pubkey().as_array()
     }
 
-    /// Inspect all on-chain `PromptJob`s and execute one tick of custodian duties:
-    /// - Publish signed partial decryption shares for assigned `Open` jobs.
-    /// - Submit `PostResponse` if this custodian is the designated committee responder (`committee[0]`)
-    ///   and a verified [`WorkerResultPacket`] is available on the peer bus.
-    /// - Sign and assemble `1,072 B` custodian-attested [`ErasureReceipt`]s for `Challenged` jobs
-    ///   (uploading into `ProofBuffer` via `build_erasure_receipt_upload_ixs`, calling
-    ///   `SubmitErasureReceipt`, and reclaiming rent via `CloseProofBuffer`).
+    /// Advertise the private custody endpoint, sign the agreed response after local
+    /// ingestion, and post this member's independent liveness receipt when challenged.
     pub fn poll_once<C: ChainClient>(
         &mut self,
         chain: &mut C,
@@ -368,6 +804,11 @@ impl<B: PeerShareBus> CustodianNode<B> {
             let Some(job) = PromptJob::unpack(&acc.data) else {
                 continue;
             };
+            if job.prompt_len == 0 || job.committee == [[0; 32]; 3] {
+                continue;
+            }
+            let context = PeerJob::from_job(&self.program_id, &job);
+            self.peer_bus.observe_job(&context);
             let Some(my_committee_idx) = job.committee.iter().position(|pk| pk == &my_pk) else {
                 continue;
             };
@@ -386,172 +827,217 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         continue;
                     }
 
-                    // 1. Compute and publish our signed partial decryption share if prompt is encrypted inline.
-                    if job.prompt_is_cid == 0 && job.prompt_len > 0 {
-                        let raw = &job.prompt_data[..job.prompt_len as usize];
-                        if let Ok(env) = PromptCiphertext::from_bytes(raw) {
-                            let existing = self.peer_bus.load_shares(job.job_id)?;
-                            let already = existing.iter().any(|s| {
-                                s.custodian_pk == my_pk
-                                    && verify_custody_partial_share(
-                                        s,
-                                        &job.committee,
-                                        job.job_id,
-                                        job.model_id,
-                                        &env,
-                                    )
-                                    .is_ok()
+                    if job.prompt_len == 0 {
+                        continue;
+                    }
+                    let session = match self.sessions.entry(job.job_id) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            let listener = TcpListener::bind((self.custody_ip, 0))?;
+                            let endpoint = listener.local_addr()?;
+                            e.insert(LocalSession {
+                                listener: Some(listener),
+                                endpoint,
+                                head: LocalHead::default(),
+                                certificate: None,
+                            })
+                        }
+                    };
+                    let announce = |value| {
+                        CustodyNotice::sign(
+                            &self.keypair,
+                            self.program_id.to_bytes(),
+                            job.job_id,
+                            my_committee_idx as u8,
+                            value,
+                        )
+                    };
+                    let notices = self.peer_bus.load_shares(job.job_id)?;
+                    if !notices.iter().any(|n| {
+                        n.belongs_to(&self.program_id, &job)
+                            && n.custodian_pk == my_pk
+                            && matches!(n.value, PublicShare::Endpoint(_))
+                    }) {
+                        self.peer_bus
+                            .publish_share(&announce(PublicShare::Endpoint(session.endpoint)))?;
+                        report.shares_published.push(job.job_id);
+                    }
+                    if session.listener.is_some() {
+                        if let Some(layout) = assigned_placement(&self.program_id, &job, &notices) {
+                            let listener = session.listener.take().unwrap();
+                            let key = self.keypair.insecure_clone();
+                            let head = session.head.clone();
+                            std::thread::spawn(move || {
+                                if let Err(error) =
+                                    serve_with_head(layout, my_committee_idx, key, listener, head)
+                                {
+                                    eprintln!("custody session ended: {error}");
+                                }
                             });
-                            if !already {
-                                let share = compute_custody_partial_share(
-                                    &self.keypair,
-                                    &job.committee,
-                                    job.job_id,
-                                    job.model_id,
-                                    &env,
-                                )?;
-                                self.peer_bus.publish_share(&share)?;
-                                report.shares_published.push(job.job_id);
+                        }
+                    }
+                    let Some(head) = *session.head.lock().unwrap() else {
+                        continue;
+                    };
+                    self.peer_bus
+                        .publish_share(&announce(PublicShare::StateHead(head)))?;
+                    let Some(heads) = assigned_heads(&self.program_id, &job, &notices) else {
+                        continue;
+                    };
+                    if heads[my_committee_idx] != head {
+                        continue;
+                    }
+                    let Some(receipt) = notices
+                        .iter()
+                        .filter(|n| n.belongs_to(&self.program_id, &job))
+                        .find_map(|n| match &n.value {
+                            PublicShare::ErasureCertificate(bytes) => {
+                                ErasureReceipt::from_bytes(bytes).ok()
+                            }
+                            _ => None,
+                        })
+                    else {
+                        continue;
+                    };
+                    if receipt.realm != job.job_id
+                        || receipt.target != job.job_id
+                        || receipt.verify(&job.committee, &heads).is_err()
+                    {
+                        continue;
+                    }
+                    session.certificate = Some(receipt.clone());
+                    let Some(pkt) = self.peer_bus.load_worker_result(job.job_id)? else {
+                        continue;
+                    };
+                    if assigned_worker(&context, &notices) != Some(pkt.gpu_worker)
+                        || !pkt.matches(&context)
+                        || pkt.verify().is_err()
+                        || !verifies_worker_output(
+                            &job,
+                            &model,
+                            &context,
+                            &pkt,
+                            self.matrix_verifier.as_ref(),
+                        )
+                    {
+                        continue;
+                    }
+                    let args = PostResponseArgs {
+                        job_id: job.job_id,
+                        gpu_worker: pkt.gpu_worker,
+                        response_is_cid: job.prompt_is_cid,
+                        response_payload: pkt.response_payload,
+                        settled_root: match mode {
+                            JobMode::Optimistic => receipt.attestation_digest(),
+                            JobMode::EagerPqVfhe => pkt.settled_root,
+                        },
+                        realm: job.job_id,
+                        target_episode: job.job_id,
+                    };
+                    let digest = dreggference_wire::protocol::response_digest(
+                        self.program_id.as_array(),
+                        &job,
+                        &args,
+                    );
+                    if let Some(dir) = &self.state_dir {
+                        let journal = DirShareBus::new(dir)?;
+                        let record = serde_json::to_vec(&VoteRecord {
+                            certificate: receipt.to_bytes(),
+                            digest,
+                        })
+                        .map_err(|e| NodeError::Serialization(e.to_string()))?;
+                        journal.write_atomic(
+                            &journal_name(&self.program_id, &self.keypair.pubkey(), job.job_id),
+                            &record,
+                        )?;
+                    }
+                    self.peer_bus
+                        .publish_share(&announce(PublicShare::ResponseVote {
+                            digest,
+                            signature: self.keypair.sign_message(&digest).as_ref().to_vec(),
+                        }))?;
+                    if my_committee_idx != 0 {
+                        continue;
+                    }
+                    let mut votes = [None; 3];
+                    for n in self
+                        .peer_bus
+                        .load_shares(job.job_id)?
+                        .into_iter()
+                        .filter(|n| n.belongs_to(&self.program_id, &job))
+                    {
+                        if let PublicShare::ResponseVote {
+                            digest: d,
+                            signature,
+                        } = n.value
+                        {
+                            if d == digest {
+                                votes[n.committee_idx as usize] = signature.try_into().ok();
                             }
                         }
                     }
-
-                    // 2. If we are lead committee member (`committee[0]`) and worker produced a
-                    //    valid signed `WorkerResultPacket`, post `PostResponse` on-chain!
-                    //    For Optimistic jobs, anchor `settled_root` to the 3-custodian pre-erasure
-                    //    state commitment root `settled_commits_root(prev_commits)` binding both
-                    //    the worker's PTQ1_0 output root and the prompt custody state!
-                    //    For EagerPqVfhe jobs, preserve `pkt.settled_root` (`outer_lab_statement_digest`).
-                    if my_committee_idx == 0 {
-                        if let Some(pkt) = self.peer_bus.load_worker_result(job.job_id)? {
-                            if pkt.job_id == job.job_id
-                                && pkt.model_id == job.model_id
-                                && pkt.verify().is_ok()
-                            {
-                                let onchain_settled_root = match mode {
-                                    JobMode::Optimistic => {
-                                        let prompt_slice = &job.prompt_data[..job.prompt_len as usize];
-                                        let realm = ThreeCustodianRealm::for_job(
-                                            job.job_id,
-                                            &job.committee,
-                                            prompt_slice,
-                                            &pkt.settled_root,
-                                        );
-                                        realm.settled_root()
-                                    }
-                                    JobMode::EagerPqVfhe => pkt.settled_root,
-                                };
-                                let ix = ix_post_response(
-                                    &self.program_id,
-                                    &self.pubkey(),
-                                    &PostResponseArgs {
-                                        job_id: job.job_id,
-                                        gpu_worker: pkt.gpu_worker,
-                                        settled_root: onchain_settled_root,
-                                        response_is_cid: 0,
-                                        response_payload: pkt.response_payload,
-                                    },
-                                );
-                                let receipt = chain.send_and_confirm(
-                                    &[ix],
-                                    &self.keypair,
-                                    &[&self.keypair],
-                                )?;
-                                report.responses_posted.push((job.job_id, receipt));
-                            }
-                        }
+                    if let [Some(a), Some(b), Some(c)] = votes {
+                        let ixs = [
+                            dreggference_sdk::ix_response_attestation(
+                                &self.program_id,
+                                &job,
+                                &args,
+                                &[a, b, c],
+                            ),
+                            ix_post_response(
+                                &self.program_id,
+                                &self.keypair.pubkey(),
+                                &args,
+                                &job.committee,
+                            ),
+                        ];
+                        report.responses_posted.push((
+                            job.job_id,
+                            chain.send_and_confirm(&ixs, &self.keypair, &[&self.keypair])?,
+                        ));
                     }
                 }
-                JobStatus::Challenged => {
-                    if job.erasure_resolved == 0 && !self.simulate_unresponsive_erasure {
-                        if let Some(mut base_receipt) = self.build_erasure_core_for_job(&job)? {
-                            let digest = base_receipt.attestation_digest();
-                            let existing = self.peer_bus.load_erasure_sigs(job.job_id)?;
-                            let already_signed = existing.iter().any(|s| {
-                                s.committee_idx == my_committee_idx as u8
-                                    && s.custodian_pk == my_pk
-                                    && s.attestation_digest == digest
-                            });
-                            if !already_signed {
-                                let sk = keypair_to_signing_key(&self.keypair);
-                                let sig = sk.sign(&digest).to_bytes().to_vec();
-                                self.peer_bus.publish_erasure_sig(&ErasureAttestationShare {
-                                    job_id: job.job_id,
-                                    realm: job.erasure_realm,
-                                    target_episode: job.erasure_target_episode,
-                                    committee_idx: my_committee_idx as u8,
-                                    custodian_pk: my_pk,
-                                    attestation_digest: digest,
-                                    signature: sig,
-                                })?;
-                                report.erasure_sigs_published.push(job.job_id);
-                            }
-
-                            // Targeted custodian assembles all 3 strict Ed25519 attestations,
-                            // stages the 1,072 B receipt into ProofBuffer, verifies on-chain,
-                            // and reclaims rent!
-                            if job.erasure_target_operator == my_pk {
-                                let all_sigs = self.peer_bus.load_erasure_sigs(job.job_id)?;
-                                let mut sig_slots: [Option<[u8; 64]>; 3] = [None, None, None];
-                                for s in &all_sigs {
-                                    let idx = s.committee_idx as usize;
-                                    if idx < 3
-                                        && s.custodian_pk == job.committee[idx]
-                                        && s.attestation_digest == digest
-                                    {
-                                        if let Ok(arr) = s.signature.as_slice().try_into() {
-                                            sig_slots[idx] = Some(arr);
-                                        }
-                                    }
-                                }
-                                if let [Some(s0), Some(s1), Some(s2)] = sig_slots {
-                                    base_receipt.custodian_pks = job.committee;
-                                    base_receipt.signatures = [s0, s1, s2];
-                                    base_receipt
-                                        .verify(&job.committee, &base_receipt.prev_commits)
-                                        .map_err(|e| NodeError::Erasure(format!("{e:?}")))?;
-                                    let txs = self.submit_attested_erasure_receipt(
-                                        chain,
-                                        job.job_id,
-                                        &base_receipt,
-                                    )?;
-                                    report.erasures_answered.push((job.job_id, txs));
-                                }
+                JobStatus::Challenged
+                    if !self.simulate_unresponsive_erasure
+                        && job.erasure_resolved == 0
+                        && job.liveness_commitments[my_committee_idx] == [0; 32] =>
+                {
+                    let mut receipt = self
+                        .sessions
+                        .get(&job.job_id)
+                        .and_then(|s| s.certificate.clone());
+                    if receipt.is_none() {
+                        if let Some(dir) = &self.state_dir {
+                            let path = dir.join(journal_name(
+                                &self.program_id,
+                                &self.keypair.pubkey(),
+                                job.job_id,
+                            ));
+                            if path.exists() {
+                                let record: VoteRecord =
+                                    serde_json::from_slice(&std::fs::read(path)?)
+                                        .map_err(|e| NodeError::Serialization(e.to_string()))?;
+                                receipt = ErasureReceipt::from_bytes(&record.certificate).ok();
                             }
                         }
+                    }
+                    if let Some(r) = receipt.filter(|r| r.attestation_digest() == job.settled_root)
+                    {
+                        let ix = dreggference_sdk::build_post_liveness(
+                            &self.program_id,
+                            &self.keypair.pubkey(),
+                            job.job_id,
+                            &r,
+                            my_committee_idx,
+                        );
+                        chain.send_and_confirm(&ix, &self.keypair, &[&self.keypair])?;
+                        report.erasure_sigs_published.push(job.job_id);
                     }
                 }
                 _ => {}
             }
         }
         Ok(report)
-    }
-
-    /// Reconstruct the anchored pre-erasure custody realm for `job`, execute real 3-custodian
-    /// unlearning on `job.erasure_target_episode`, and return the unattested `ErasureReceipt`
-    /// (`prev_commits` populated and matching `settled_commits_root(&prev_commits) == job.settled_root`).
-    pub fn build_erasure_core_for_job(
-        &self,
-        job: &PromptJob,
-    ) -> Result<Option<ErasureReceipt>, NodeError> {
-        let Some(pkt) = self.peer_bus.load_worker_result(job.job_id)? else {
-            return Ok(None);
-        };
-        let prompt_slice = &job.prompt_data[..job.prompt_len as usize];
-        let mut realm = ThreeCustodianRealm::for_job(
-            job.job_id,
-            &job.committee,
-            prompt_slice,
-            &pkt.settled_root,
-        );
-        if settled_commits_root(&realm.current_commits()) != job.settled_root {
-            return Ok(None);
-        }
-        realm.set_realm_id(job.erasure_realm);
-        let receipt = realm
-            .revoke_episode(job.erasure_target_episode, ErasureFault::Honest)
-            .map_err(|e| NodeError::Erasure(e.to_string()))?;
-        Ok(Some(receipt))
     }
 
     /// Upload a full `1,072 B` custodian-attested [`ErasureReceipt`] into `ProofBuffer`
@@ -570,7 +1056,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
         {
             txs.push(chain.send_and_confirm(&[ix], &self.keypair, &[&self.keypair])?);
         }
-        if chain.supports_ed25519_precompile() {
+        let attempt = if chain.supports_ed25519_precompile() {
             let mut verify_ixs = vec![
                 solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(
                     400_000,
@@ -582,15 +1068,28 @@ impl<B: PeerShareBus> CustodianNode<B> {
                 job_id,
                 receipt,
             ));
-            txs.push(chain.send_and_confirm(&verify_ixs, &self.keypair, &[&self.keypair])?);
+            chain.send_and_confirm(&verify_ixs, &self.keypair, &[&self.keypair])
         } else {
             let mut verify_ixs = compute_budget_ixs(1_400_000, 262_144).to_vec();
             verify_ixs.push(ix_submit_erasure_receipt(
                 &self.program_id,
                 &self.pubkey(),
                 job_id,
+                &receipt.custodian_pks,
             ));
-            txs.push(chain.send_and_confirm(&verify_ixs, &self.keypair, &[&self.keypair])?);
+            chain.send_and_confirm(&verify_ixs, &self.keypair, &[&self.keypair])
+        };
+        match attempt {
+            Ok(tx) => txs.push(tx),
+            Err(error) => {
+                let completed = chain.fetch_job(&self.program_id, job_id)?.is_some_and(|j| {
+                    j.erasure_resolved == 1
+                        && j.settled_root == settled_commits_root(&receipt.commits)
+                });
+                if !completed {
+                    return Err(error.into());
+                }
+            }
         }
         let close_ix = ix_close_proof_buffer(&self.program_id, &self.pubkey(), job_id, false);
         txs.push(chain.send_and_confirm(&[close_ix], &self.keypair, &[&self.keypair])?);
@@ -629,14 +1128,19 @@ impl<B: PeerShareBus> CustodianNode<B> {
                 off_diag_idx,
                 opening,
             } => {
-                let leaf = ptq1_block_leaf_hash(*bl as usize, *bj as usize, &opening.blocks, &opening.q);
+                let leaf =
+                    ptq1_block_leaf_hash(*bl as usize, *bj as usize, &opening.blocks, &opening.q);
                 let idx = (*bl as usize) * (bundle.dims.n / TILE) + (*bj as usize);
                 if !merkle_verify(&model.ptq1_merkle_root, leaf, idx, &opening.path) {
                     return Err(NodeError::Dispute(
                         "block opening does not match registered model Merkle root".into(),
                     ));
                 }
-                let prime = Prime::new(PRIMES18[*prime_idx as usize]);
+                let prime = Prime::new(
+                    *PRIMES18
+                        .get(*prime_idx as usize)
+                        .ok_or_else(|| NodeError::Dispute("invalid prime index".into()))?,
+                );
                 let mat = decode_ptq1_block_mod_p(&opening.blocks, &opening.q, &prime);
                 if !check_block_inadmissible_fast(&mat, TILE, &prime, *off_diag_idx) {
                     return Err(NodeError::Dispute(
@@ -685,17 +1189,15 @@ impl<B: PeerShareBus> CustodianNode<B> {
         &self,
         chain: &mut C,
         job_id: u64,
-        suspect: &Address,
-        realm: u64,
-        target_episode: u64,
     ) -> Result<TxReceipt, NodeError> {
         let ix = ix_challenge_erasure(
             &self.program_id,
             &self.pubkey(),
             job_id,
-            suspect,
-            realm,
-            target_episode,
+            &chain
+                .fetch_job(&self.program_id, job_id)?
+                .ok_or(NodeError::JobNotFound(job_id))?
+                .committee,
         );
         Ok(chain.send_and_confirm(&[ix], &self.keypair, &[&self.keypair])?)
     }
@@ -705,7 +1207,6 @@ impl<B: PeerShareBus> CustodianNode<B> {
         &self,
         chain: &mut C,
         job_id: u64,
-        offender: &Address,
         challenger_dregg_ata: &Address,
         treasury_dregg_ata: &Address,
         dregg_mint: &Address,
@@ -714,7 +1215,10 @@ impl<B: PeerShareBus> CustodianNode<B> {
             &self.program_id,
             &self.pubkey(),
             job_id,
-            offender,
+            &chain
+                .fetch_job(&self.program_id, job_id)?
+                .ok_or(NodeError::JobNotFound(job_id))?
+                .committee,
             challenger_dregg_ata,
             treasury_dregg_ata,
             dregg_mint,

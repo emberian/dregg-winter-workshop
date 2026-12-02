@@ -25,9 +25,9 @@ export PATH="${HOME}/.local/share/solana/install/active_release/bin:${PATH}"
 
 RPC_PORT=8899
 RPC_URL="http://127.0.0.1:${RPC_PORT}"
-LEDGER_DIR="/tmp/dreggference-smoke-ledger"
-VALIDATOR_PID_FILE="/tmp/dreggference-smoke.pid"
-WORK_DIR="/tmp/dreggference-smoke-work"
+LEDGER_DIR=""
+VALIDATOR_PID_FILE=""
+WORK_DIR=""
 SKIP_BUILD=0
 RUN_NODE_E2E=1
 
@@ -37,9 +37,9 @@ Usage: scripts/localnet_validator_smoke.sh [OPTIONS]
 
 Options:
   --rpc-port <PORT>      Local validator RPC port (default: 8899)
-  --ledger <DIR>         Validator ledger directory (default: /tmp/dreggference-smoke-ledger)
-  --pid-file <FILE>      Validator PID file (default: /tmp/dreggference-smoke.pid)
-  --work-dir <DIR>       Working directory for ephemeral keys and logs (default: /tmp/dreggference-smoke-work)
+  --ledger <DIR>         Validator ledger directory (default: fresh directory)
+  --pid-file <FILE>      Validator PID file (default: private run directory)
+  --work-dir <DIR>       Working directory for ephemeral keys and logs (default: fresh directory)
   --skip-build           Skip `cargo-build-sbf` and `cargo build` if binaries already exist
   --deploy-only          Deploy and verify all 3 SBF programs without running `dreggference-node` E2E
   -h, --help             Show this help
@@ -72,8 +72,23 @@ for bin in solana solana-keygen solana-test-validator spl-token cargo-build-sbf 
     fi
 done
 
+if [[ -z "${LEDGER_DIR}" || -z "${WORK_DIR}" || -z "${VALIDATOR_PID_FILE}" ]]; then
+    run_dir="$(mktemp -d "${TMPDIR:-/tmp}/dreggference-validator.XXXXXX")"
+    LEDGER_DIR="${LEDGER_DIR:-${run_dir}/ledger}"
+    WORK_DIR="${WORK_DIR:-${run_dir}/work}"
+    VALIDATOR_PID_FILE="${VALIDATOR_PID_FILE:-${run_dir}/validator.pid}"
+fi
+for dir in "${LEDGER_DIR}" "${WORK_DIR}"; do
+    if [[ -e "${dir}" && -n "$(ls -A "${dir}")" ]]; then
+        echo "Existing run data at ${dir}. Use a fresh directory." >&2
+        exit 1
+    fi
+done
+if [[ -e "${VALIDATOR_PID_FILE}" ]]; then
+    echo "Existing validator PID file at ${VALIDATOR_PID_FILE}. Use a fresh run directory." >&2
+    exit 1
+fi
 mkdir -p "${WORK_DIR}/keys" "${WORK_DIR}/pids" "${WORK_DIR}/logs" "${WORK_DIR}/peer-bus"
-rm -rf "${WORK_DIR}/peer-bus"/* 2>/dev/null || true
 
 stop_pid_file() {
     local pf="$1"
@@ -102,16 +117,6 @@ cleanup() {
     stop_pid_file "${VALIDATOR_PID_FILE}"
 }
 trap cleanup EXIT
-
-# Refuse to clobber a running validator if our PID file still points to a live process.
-if [[ -f "${VALIDATOR_PID_FILE}" ]]; then
-    OLD_PID="$(cat "${VALIDATOR_PID_FILE}" 2>/dev/null || true)"
-    if [[ -n "${OLD_PID}" && "${OLD_PID}" =~ ^[0-9]+$ ]] && kill -0 "${OLD_PID}" 2>/dev/null; then
-        echo "ERROR: Existing validator PID ${OLD_PID} found in ${VALIDATOR_PID_FILE}; stop it first." >&2
-        exit 1
-    fi
-    rm -f "${VALIDATOR_PID_FILE}"
-fi
 
 DEPLOY_DIR="${ROOT_DIR}/target/deploy"
 mkdir -p "${DEPLOY_DIR}"
@@ -172,10 +177,8 @@ solana -C "${SOLANA_CFG}" config set \
     --commitment confirmed >/dev/null
 
 FAUCET_PORT=$((RPC_PORT + 1001))
-echo "[smoke] Booting solana-test-validator --reset --ledger ${LEDGER_DIR} on ${RPC_URL} (faucet=${FAUCET_PORT})..."
-rm -rf "${LEDGER_DIR}"
+echo "[smoke] Booting solana-test-validator --ledger ${LEDGER_DIR} on ${RPC_URL} (faucet=${FAUCET_PORT})..."
 solana-test-validator \
-    --reset \
     --ledger "${LEDGER_DIR}" \
     --rpc-port "${RPC_PORT}" \
     --faucet-port "${FAUCET_PORT}" \
@@ -232,6 +235,8 @@ for entry in "${PROGRAMS[@]}"; do
     pid="$(solana-keygen pubkey "${kp}")"
     if [[ "${crate}" == "dreggference-program" ]]; then
         CORE_PROGRAM_ID="${pid}"
+    elif [[ "${crate}" == "dreggference-col-dispute" ]]; then
+        COURT_PROGRAM_ID="${pid}"
     fi
     echo "[smoke] Deploying ${so} -> ${pid}"
     DEPLOY_OUT="$(solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" \
@@ -315,16 +320,14 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --keypair "${AUTH_KP}" \
         --dregg-mint "${DREGG_MINT}" \
         --treasury "${TREASURY_PK}" \
+        --col-dispute-program "${COURT_PROGRAM_ID}" \
         --challenge-window-slots 8 \
         --erasure-window-slots 20 \
         --unbond-slots 100 \
         --min-bond 1000000000 \
         --max-bond-cap 100000000000
 
-    MODEL_ROOT_HEX="abababababababababababababababababababababababababababababababab"
-    if [[ -f "${ROOT_DIR}/tests/fixtures/winning_tile_ptq1_r128.bin" ]]; then
-        MODEL_ROOT_HEX="$(head -c 32 "${ROOT_DIR}/tests/fixtures/winning_tile_ptq1_r128.bin" | od -An -tx1 | tr -d ' \n')"
-    fi
+    MODEL_ROOT_HEX="$(head -c 32 "${ROOT_DIR}/tests/fixtures/winning_tile_ptq1_r128.bin" | od -An -tx1 | tr -d ' \n')"
     echo "[smoke] Registering verified PTQ1_0 model #1 (root=${MODEL_ROOT_HEX})..."
 
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" register-model \
@@ -346,7 +349,7 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     for idx in 0 1 2; do
         kp_var="C${idx}_KP"
         port=$((19100 + idx))
-        "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" custodian \
+        "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" custodian --state-dir "${WORK_DIR}/custody-${idx}" \
             --keypair "${!kp_var}" \
             --listen "127.0.0.1:${port}" \
             --peer-urls "${PEER_URLS}" \
@@ -355,12 +358,8 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         echo $! > "${WORK_DIR}/pids/custodian-${idx}.pid"
     done
 
-    # CI/localnet smoke uses the explicitly gated non-LLM MockEchoWorker unless
-    # DREGG_LLAMA_BIN + DREGG_LLAMA_MODEL are provided for real llama-dark-pouw inference.
+    # The diagnostic worker receives only the blinded job commitment.
     WORKER_BACKEND_ARGS=(--backend mock-echo --allow-mock-echo)
-    if [[ -n "${DREGG_LLAMA_BIN:-}" && -n "${DREGG_LLAMA_MODEL:-}" ]]; then
-        WORKER_BACKEND_ARGS=(--backend llama-dark-pouw --backend-cmd "${DREGG_LLAMA_BIN}" --model-path "${DREGG_LLAMA_MODEL}")
-    fi
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" worker \
         --keypair "${WORKER_KP}" \
         --listen "127.0.0.1:19103" \
@@ -375,7 +374,7 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --keypair "${USER_KP}" \
         --model-id 1 \
         --mode optimistic \
-        --prompt "Localnet multi-program validator smoke prompt." \
+        --known-worker "$(solana-keygen pubkey "${WORKER_KP}")" --prompt-file /dev/stdin --peer-urls "${PEER_URLS}" --challenge-erasure \
         --payment-mint "${DREGG_MINT}" \
         --payment-ata "${USER_ATA}" \
         --token-program "${TOKEN_2022_ID}" \
@@ -384,10 +383,11 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --wait \
         --settle \
         --poll-ms 300 \
-        --timeout-secs 90
+        --timeout-secs 90 <<< "Localnet multi-program validator smoke prompt."
 
     echo "[smoke] Live on-chain protocol status:"
-    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" status
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" status | tee "${WORK_DIR}/logs/final-status.log"
+    grep -q "status=Some(Settled).*erasure_resolved=1" "${WORK_DIR}/logs/final-status.log"
 
     echo "[smoke] Live JSON-RPC getProgramAccounts check on ${CORE_PROGRAM_ID}:"
     RPC_JSON="$(curl -sS "${RPC_URL}" -H 'Content-Type: application/json' \
@@ -396,8 +396,18 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     echo "[smoke] Confirmed live program-owned PDAs on localhost: ${ACCOUNT_COUNT}"
 
     echo "[smoke] Final \$DREGG balances (1.000000 escrow -> 0.85 worker / 0.15 custodians / 0 treasury):"
-    printf "  worker_ata:   %s\n" "$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${WORKER_ATA}")"
-    printf "  treasury_ata: %s\n" "$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${TREASURY_ATA}")"
+    for label in WORKER TREASURY C0 C1 C2; do
+        account_var="${label}_ATA"
+        amount="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${!account_var}")"
+        case "${label}" in
+            WORKER) expected=0.85 ;;
+            TREASURY) expected=0 ;;
+            *) expected=50000.05 ;;
+        esac
+        python3 -c 'from decimal import Decimal; import sys; assert Decimal(sys.argv[1]) == Decimal(sys.argv[2]), sys.argv[1:]' "${amount}" "${expected}"
+        echo "  ${label}: ${amount}"
+    done
+
 fi
 
 echo "[smoke] ALL 3 PROGRAMS DEPLOYED AND LIVE LOCALNET VALIDATOR SMOKE PASSED!"

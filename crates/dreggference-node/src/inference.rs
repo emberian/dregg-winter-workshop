@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Pluggable worker backends for `dreggference-node`:
-//! 1. [`SubprocessBridgeBackend`] (**primary production/preview backend**, `--backend llama-dark-pouw`
-//!    or `--backend subprocess`): invokes a real `llama-dark-pouw` (`llama-completion`) binary over
-//!    GGUF weights (optionally preloading `libdark-pouw-hook.so`) or any external inference runtime.
-//! 2. [`Ptq1MatrixWorker`] (`--backend ptq1-matrix`): executes real `K = 5120` `PTQ1_0` tiled
-//!    ternary matrix multiplication modulo `Q5 = 771_400_770_593` and emits byte-exact `PTJ1` /
-//!    `PTC1` single-column dispute witnesses compatible with `dreggference-col-dispute`.
-//! 3. [`MockEchoWorker`] (`--backend mock-echo --allow-mock-echo`): deterministic non-LLM
-//!    protocol test harness strictly for CI and localnet wiring tests. NEVER disguised as an LLM.
+//! Owner-side subprocess inference and public masked PTQ1 matrix execution.
+//! The diagnostic echo backend accepts only a salted commitment on the worker path.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -15,9 +8,7 @@ use std::process::{Command, Stdio};
 
 use dreggference_wire::keccak::TurboShake256;
 use dreggference_wire::outer_lab::outer_lab_statement_digest;
-use dreggference_wire::pouw::{
-    node_hash, ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE,
-};
+use dreggference_wire::pouw::{node_hash, ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE};
 use dreggference_wire::protocol::{JobMode, MAX_INLINE_PAYLOAD};
 use sha2::{Digest as Sha2Digest, Sha256};
 use thiserror::Error;
@@ -36,6 +27,8 @@ pub const PTJ1_NODE_DOMAIN: &[u8] = b"dreggference/matrix-node/v1";
 
 #[derive(Debug, Error)]
 pub enum InferenceError {
+    #[error("blind inference hook: {0}")]
+    BlindHook(String),
     #[error("inference backend I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("inference subprocess exited with status {status}: {stderr}")]
@@ -48,7 +41,7 @@ pub enum InferenceError {
     InvalidMatrixDims(String),
 }
 
-/// Request delivered to an [`InferenceBackend`] after 3-custodian threshold prompt decryption.
+/// Request delivered to an [`InferenceBackend`] within its designated trust boundary.
 #[derive(Clone, Debug)]
 pub struct InferenceRequest {
     pub job_id: u64,
@@ -65,10 +58,23 @@ pub struct InferenceOutput {
     pub settled_root: [u8; 32],
     /// Optional `Ring71 + OuterLab` (`OuterLabStatement || raw proof`) bytes when `mode == EagerPqVfhe`.
     pub vfhe_proof_bytes: Option<Vec<u8>>,
+    pub matrix: Option<Ptj1ExecutionWitness>,
 }
 
 pub trait InferenceBackend: Send + Sync {
+    /// Only explicitly supported operations can be dispatched by an untrusted worker.
+    fn public_operation(&self) -> PublicOperation {
+        PublicOperation::OwnerOnly
+    }
+
     fn infer(&self, req: &InferenceRequest) -> Result<InferenceOutput, InferenceError>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PublicOperation {
+    OwnerOnly,
+    Diagnostic,
+    MaskedMatrix,
 }
 
 /// Invocation mode for [`SubprocessBridgeBackend`].
@@ -77,8 +83,8 @@ pub enum SubprocessMode {
     /// Generic stdio bridge: passes prompt bytes on `stdin` and reads completion from `stdout`.
     Stdio,
     /// Native `llama-dark-pouw` (`llama-completion` / `llama-cli`) bridge: passes
-    /// `-m <gguf> -p <prompt> -n <max_tokens> -no-cnv --no-display-prompt --log-disable --no-warmup`
-    /// and optional `libdark-pouw-hook.so` (`DPW_SCHEME`, `DPW_LAYERS`, `DPW_SEED`).
+    /// `-m <gguf> -f /dev/stdin -n <max_tokens> -no-cnv --no-display-prompt --log-disable --no-warmup`
+    /// and an authenticated local hook deployment with verified tile settlements.
     LlamaDarkPouw {
         max_tokens: u32,
         hook_lib: Option<PathBuf>,
@@ -140,6 +146,8 @@ impl InferenceBackend for SubprocessBridgeBackend {
         if let Some(ref model_path) = self.model_path {
             cmd.arg("-m").arg(model_path);
         }
+        let stats_dir = tempfile::tempdir()?;
+        let stats_path = stats_dir.path().join("hook.json");
         let use_stdin = match &self.mode {
             SubprocessMode::Stdio => true,
             SubprocessMode::LlamaDarkPouw {
@@ -148,33 +156,33 @@ impl InferenceBackend for SubprocessBridgeBackend {
                 dpw_scheme,
                 dpw_layers,
             } => {
-                let prompt_str = String::from_utf8_lossy(&req.prompt);
-                cmd.arg("-p")
-                    .arg(prompt_str.as_ref())
+                cmd.arg("-f")
+                    .arg("/dev/stdin")
                     .arg("-n")
                     .arg(max_tokens.to_string())
                     .arg("-no-cnv")
                     .arg("--no-display-prompt")
                     .arg("--log-disable")
                     .arg("--no-warmup");
-                let seed_hex: String = req.model_ptq1_root[..8]
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
-                cmd.env("DPW_SEED", format!("{}:{seed_hex}", req.job_id));
-                if let Some(ref scheme) = dpw_scheme {
-                    cmd.env("DPW_SCHEME", scheme);
+                let hook = hook_lib
+                    .as_ref()
+                    .ok_or_else(|| InferenceError::BlindHook("hook library is required".into()))?;
+                if dpw_layers.as_deref().is_some_and(|s| s != "all") {
+                    return Err(InferenceError::BlindHook(
+                        "all layers must use the hook".into(),
+                    ));
                 }
-                if let Some(ref layers) = dpw_layers {
-                    cmd.env("DPW_LAYERS", layers);
-                }
-                if let Some(ref hook) = hook_lib {
-                    #[cfg(target_os = "macos")]
-                    cmd.env("DYLD_INSERT_LIBRARIES", hook);
-                    #[cfg(not(target_os = "macos"))]
-                    cmd.env("LD_PRELOAD", hook);
-                }
-                false
+                cmd.env("LLAMA_MUL_MAT_HOOK_LIB", hook.canonicalize()?)
+                    .env("DPW_SCHEME", dpw_scheme.as_deref().unwrap_or("lpn"))
+                    .env("DPW_VERIFY_TILES", "1")
+                    .env("DPW_SECURITY", "128")
+                    .env("DPW_PAD", "128")
+                    .env("DPW_COMBINE", "3pc")
+                    .env("DPW_LAYERS", "all")
+                    .env("DPW_HEAD", "1")
+                    .env("DPW_SETTLE", "1")
+                    .env("DPW_STATS", &stats_path);
+                true
             }
         };
         cmd.args(&self.extra_args);
@@ -188,9 +196,15 @@ impl InferenceBackend for SubprocessBridgeBackend {
                 },
             );
         for (k, v) in &self.extra_env {
+            if matches!(self.mode, SubprocessMode::LlamaDarkPouw { .. })
+                && (k.starts_with("DPW_") || k == "LLAMA_MUL_MAT_HOOK_LIB")
+            {
+                return Err(InferenceError::BlindHook("unsafe hook override".into()));
+            }
             cmd.env(k, v);
         }
 
+        cmd.env_remove("DPW_SEED");
         if use_stdin {
             cmd.stdin(Stdio::piped());
         } else {
@@ -212,15 +226,28 @@ impl InferenceBackend for SubprocessBridgeBackend {
             });
         }
 
-        let max_pt = MAX_INLINE_PAYLOAD - RESPONSE_ENVELOPE_OVERHEAD;
-        let mut completion = output.stdout;
-        while completion.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
-            completion.pop();
+        if matches!(self.mode, SubprocessMode::LlamaDarkPouw { .. }) {
+            let stats: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(&stats_path)
+                    .map_err(|e| InferenceError::BlindHook(e.to_string()))?,
+            )
+            .map_err(|e| InferenceError::BlindHook(e.to_string()))?;
+            let calls = stats["calls"].as_u64().unwrap_or(0);
+            if calls == 0
+                || stats["settlements"].as_u64() != Some(calls)
+                || stats["settlement_failures"].as_u64() != Some(0)
+                || stats["route_head"] != true
+                || stats["security_bits"].as_u64() != Some(128)
+                || stats["tile_verifies"].as_u64().unwrap_or(0) == 0
+                || stats["tile_failures"].as_u64() != Some(0)
+            {
+                return Err(InferenceError::BlindHook(
+                    "missing or failed masked matrix settlements".into(),
+                ));
+            }
+            eprintln!("Dark-PoUW verified {calls} masked matrix settlements");
         }
-        if completion.len() > max_pt {
-            completion.truncate(max_pt);
-        }
-
+        let completion = output.stdout;
         // Bind completion + prompt + model root into a deterministic settled_root digest.
         let mut h = TurboShake256::new(0x54);
         h.absorb(b"dreggference/subprocess-settled/v1")
@@ -248,6 +275,7 @@ impl InferenceBackend for SubprocessBridgeBackend {
         };
 
         Ok(InferenceOutput {
+            matrix: None,
             completion,
             settled_root: final_settled_root,
             vfhe_proof_bytes,
@@ -264,6 +292,7 @@ pub struct Ptj1ExecutionWitness {
     pub output_root: [u8; 32],
     pub n: u32,
     pub m: u32,
+    pub masked_output: Vec<u64>,
     pub row_t: u32,
     pub col_j: u32,
     pub value_q5: u64,
@@ -278,6 +307,8 @@ pub struct Ptj1ExecutionWitness {
 /// commitments and single-column dispute witnesses (not a conversational LLM).
 #[derive(Clone, Debug)]
 pub struct Ptq1MatrixWorker {
+    /// PTQ1 tiles in row-major (K tile, output-column tile) order.
+    weight_tiles: Vec<u8>,
     /// Number of output columns `N` (must be a positive multiple of `128`).
     pub n_cols: u32,
     /// Number of input rows `M` (`>= 1`).
@@ -289,6 +320,7 @@ pub struct Ptq1MatrixWorker {
 impl Default for Ptq1MatrixWorker {
     fn default() -> Self {
         Self {
+            weight_tiles: Vec::new(),
             n_cols: PTJ1_GROUP as u32,
             m_rows: 1,
             vfhe_proof_fixture: None,
@@ -304,10 +336,48 @@ impl Ptq1MatrixWorker {
             )));
         }
         Ok(Self {
+            weight_tiles: Vec::new(),
             n_cols,
             m_rows,
             vfhe_proof_fixture: None,
         })
+    }
+
+    pub fn with_weight_tiles(mut self, bytes: Vec<u8>) -> Result<Self, InferenceError> {
+        let expected = PTJ1_GROUPS * (self.n_cols as usize / PTJ1_GROUP) * PTJ1_TILE_BYTES;
+        if bytes.len() != expected {
+            return Err(InferenceError::InvalidMatrixDims(format!(
+                "expected {expected} weight bytes"
+            )));
+        }
+        self.weight_tiles = bytes;
+        Ok(self)
+    }
+
+    fn weight_tree(&self) -> Result<Vec<Vec<[u8; 32]>>, InferenceError> {
+        let tile_cols = self.n_cols as usize / PTJ1_GROUP;
+        let tiles = self.weight_tiles.chunks_exact(PTJ1_TILE_BYTES);
+        if tiles.len() != PTJ1_GROUPS * tile_cols {
+            return Err(InferenceError::InvalidMatrixDims(
+                "registered weight tiles required".into(),
+            ));
+        }
+        let w_leaves: Vec<_> = tiles
+            .enumerate()
+            .map(|(i, tile)| {
+                let (blocks, scales) = tile.split_at(PTJ1_GROUP * PTQ1_BLOCK_BYTES);
+                let q: Vec<_> = scales.iter().map(|&v| v as i8).collect();
+                ptq1_block_leaf_hash(i / tile_cols, i % tile_cols, blocks, &q)
+            })
+            .collect();
+        Ok(build_merkle_tree(&w_leaves, node_hash))
+    }
+
+    pub fn weight_root(&self) -> Result<[u8; 32], InferenceError> {
+        Ok(self
+            .weight_tree()?
+            .last()
+            .expect("nonempty registered tree")[0])
     }
 
     pub fn with_vfhe_proof(mut self, proof_bytes: Vec<u8>) -> Self {
@@ -315,8 +385,8 @@ impl Ptq1MatrixWorker {
         self
     }
 
-    /// Execute `Y = X * W mod Q5` over a `K = 5120` `PTQ1_0` matrix (`M x N`) derived
-    /// deterministically from `(model_id, model_ptq1_root)` and `prompt`, and return a full
+    /// Execute `Y = X * W mod Q5` on caller-supplied masked i40 rows and registered
+    /// weight tiles. Return a full
     /// `PTJ1` / `PTC1` witness for `(row_t, col_j)`.
     pub fn execute_ptj1(
         &self,
@@ -334,65 +404,34 @@ impl Ptq1MatrixWorker {
         let tile_cols = n / PTJ1_GROUP;
         let total_tiles = PTJ1_GROUPS * tile_cols;
 
-        // 1. Synthesize canonical PTQ1_0 tiles (bl in 0..40, bj in 0..tile_cols) and Merkle tree.
-        let mut h_w = TurboShake256::new(0x55);
-        h_w.absorb(b"dreggference/ptq1-matrix-weights/v1")
-            .absorb_u64(req.model_id)
-            .absorb(&req.model_ptq1_root)
-            .absorb_u32(self.n_cols);
-        let mut w_rng = h_w.reader();
-
-        let mut tiles: Vec<Vec<u8>> = Vec::with_capacity(total_tiles);
-        let mut w_leaves: Vec<[u8; 32]> = Vec::with_capacity(total_tiles);
-        for bl in 0..PTJ1_GROUPS {
-            for bj in 0..tile_cols {
-                let mut blocks = vec![0u8; PTJ1_GROUP * PTQ1_BLOCK_BYTES];
-                for b in &mut blocks {
-                    *b = w_rng.next_byte();
-                }
-                let mut scales = vec![1i8; PTJ1_GROUP];
-                for s in &mut scales {
-                    let mag = (w_rng.next_byte() % 15) as i8 + 1;
-                    *s = if w_rng.next_byte() & 1 == 0 { mag } else { -mag };
-                }
-                let leaf = ptq1_block_leaf_hash(bl, bj, &blocks, &scales);
-                let mut tile = Vec::with_capacity(PTJ1_TILE_BYTES);
-                tile.extend_from_slice(&blocks);
-                for &sc in &scales {
-                    tile.push(sc as u8);
-                }
-                tiles.push(tile);
-                w_leaves.push(leaf);
-            }
+        let tiles: Vec<_> = self.weight_tiles.chunks_exact(PTJ1_TILE_BYTES).collect();
+        if tiles.len() != total_tiles {
+            return Err(InferenceError::InvalidMatrixDims(
+                "registered weight tiles required".into(),
+            ));
         }
-        let w_levels = build_merkle_tree(&w_leaves, |l, r| node_hash(l, r));
+        let w_levels = self.weight_tree()?;
         let weight_root = w_levels.last().expect("non-empty")[0];
 
-        // 2. Encode M signed-i40 input rows (5 * K bytes each) from req.prompt and build Bc-i40 tree.
-        let mut h_in = TurboShake256::new(0x56);
-        h_in.absorb(b"dreggference/ptq1-matrix-inputs/v1")
-            .absorb_u64(req.job_id)
-            .absorb(&req.prompt);
-        let mut in_rng = h_in.reader();
-
-        let mut rows_i40: Vec<Vec<u8>> = Vec::with_capacity(m);
-        let mut in_leaves: Vec<[u8; 32]> = Vec::with_capacity(m);
-        for t in 0..m {
-            let mut row = vec![0u8; 5 * PTJ1_K];
-            for chunk in row.chunks_exact_mut(5) {
-                let b0 = in_rng.next_byte();
-                let b1 = in_rng.next_byte();
-                let sign = if in_rng.next_byte() & 1 == 0 { 0u8 } else { 0xFFu8 };
-                chunk[0] = b0;
-                chunk[1] = b1;
-                chunk[2] = sign;
-                chunk[3] = sign;
-                chunk[4] = sign;
-            }
-            let leaf = sha256_parts(&[PTJ1_ROW_DOMAIN, &(t as u32).to_le_bytes(), &row]);
-            in_leaves.push(leaf);
-            rows_i40.push(row);
+        if weight_root != req.model_ptq1_root {
+            return Err(InferenceError::InvalidMatrixDims(
+                "weight root differs from registered model".into(),
+            ));
         }
+        let expected_len = m
+            .checked_mul(5 * PTJ1_K)
+            .ok_or_else(|| InferenceError::InvalidMatrixDims("input size overflow".into()))?;
+        if req.prompt.len() != expected_len {
+            return Err(InferenceError::InvalidMatrixDims(
+                "expected packed masked signed-i40 matrix rows".into(),
+            ));
+        }
+        let rows_i40: Vec<_> = req.prompt.chunks_exact(5 * PTJ1_K).collect();
+        let in_leaves: Vec<_> = rows_i40
+            .iter()
+            .enumerate()
+            .map(|(i, row)| sha256_parts(&[PTJ1_ROW_DOMAIN, &(i as u32).to_le_bytes(), row]))
+            .collect();
         let in_levels = build_merkle_tree(&in_leaves, sha256_matrix_node);
         let input_root = in_levels.last().expect("non-empty")[0];
 
@@ -434,7 +473,8 @@ impl Ptq1MatrixWorker {
         // 4. Emit PTC1 tile proofs for column col_j and PTJ1 resolve witness for (row_t, col_j).
         let target_bj = (col_j as usize) / PTJ1_GROUP;
         let w_depth = w_levels.len() - 1;
-        let mut col_tile_proofs = Vec::with_capacity(PTJ1_GROUPS * (PTJ1_TILE_BYTES + 32 * w_depth));
+        let mut col_tile_proofs =
+            Vec::with_capacity(PTJ1_GROUPS * (PTJ1_TILE_BYTES + 32 * w_depth));
         for bl in 0..PTJ1_GROUPS {
             let idx = bl * tile_cols + target_bj;
             col_tile_proofs.extend_from_slice(&tiles[idx]);
@@ -459,6 +499,7 @@ impl Ptq1MatrixWorker {
             m: self.m_rows,
             row_t,
             col_j,
+            masked_output: out_vals,
             value_q5,
             col_tile_proofs,
             resolve_witness,
@@ -467,6 +508,9 @@ impl Ptq1MatrixWorker {
 }
 
 impl InferenceBackend for Ptq1MatrixWorker {
+    fn public_operation(&self) -> PublicOperation {
+        PublicOperation::MaskedMatrix
+    }
     fn infer(&self, req: &InferenceRequest) -> Result<InferenceOutput, InferenceError> {
         let witness = self.execute_ptj1(req, 0, 0)?;
         let settled_root = node_hash(&witness.weight_root, &witness.output_root);
@@ -514,6 +558,7 @@ impl InferenceBackend for Ptq1MatrixWorker {
         };
 
         Ok(InferenceOutput {
+            matrix: Some(witness),
             completion,
             settled_root: final_settled_root,
             vfhe_proof_bytes,
@@ -558,9 +603,11 @@ impl MockEchoWorker {
 }
 
 impl InferenceBackend for MockEchoWorker {
+    fn public_operation(&self) -> PublicOperation {
+        PublicOperation::Diagnostic
+    }
     fn infer(&self, req: &InferenceRequest) -> Result<InferenceOutput, InferenceError> {
-        let settled_root =
-            Self::synthetic_digest(req.model_id, &req.model_ptq1_root, &req.prompt);
+        let settled_root = Self::synthetic_digest(req.model_id, &req.model_ptq1_root, &req.prompt);
 
         let prompt_preview = String::from_utf8_lossy(&req.prompt);
         let short_prompt: String = prompt_preview.chars().take(120).collect();
@@ -598,6 +645,7 @@ impl InferenceBackend for MockEchoWorker {
         };
 
         Ok(InferenceOutput {
+            matrix: None,
             completion,
             settled_root: final_settled_root,
             vfhe_proof_bytes,
@@ -684,8 +732,52 @@ pub fn ptj1_dot_q5(row_i40: &[u8], column_packed: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
+#[path = "../tests/bonsai_column/mod.rs"]
+mod bonsai_column;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_frontend_uses_stdin_and_rejects_missing_settlements() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bridge");
+        std::fs::write(&bin,b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CHECK_ARGS\"\ncat > \"$CHECK_INPUT\"\nprintf 'unverified'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let hook = dir.path().join("hook");
+        std::fs::write(&hook, b"test").unwrap();
+        let args = dir.path().join("args");
+        let input = dir.path().join("input");
+        let mut backend =
+            SubprocessBridgeBackend::llama_dark_pouw(bin, dir.path().join("model"), 1);
+        backend.mode = SubprocessMode::LlamaDarkPouw {
+            max_tokens: 1,
+            hook_lib: Some(hook),
+            dpw_scheme: None,
+            dpw_layers: None,
+        };
+        backend.extra_env = vec![
+            ("CHECK_ARGS".into(), args.display().to_string()),
+            ("CHECK_INPUT".into(), input.display().to_string()),
+        ];
+        let req = InferenceRequest {
+            job_id: 0,
+            model_id: 0,
+            mode: JobMode::Optimistic,
+            prompt: b"private request bytes".to_vec(),
+            model_ptq1_root: [0; 32],
+        };
+        assert!(matches!(
+            backend.infer(&req),
+            Err(InferenceError::BlindHook(_))
+        ));
+        assert_eq!(std::fs::read(input).unwrap(), req.prompt);
+        let argv = std::fs::read_to_string(args).unwrap();
+        assert!(argv.lines().any(|arg| arg == "/dev/stdin"));
+        assert!(!argv.contains("private request bytes"));
+    }
 
     #[test]
     fn mock_echo_worker_is_deterministic_and_honestly_labeled() {
@@ -713,14 +805,22 @@ mod tests {
 
     #[test]
     fn ptq1_matrix_worker_emits_valid_ptj1_witness_and_detects_tamper() {
-        let worker = Ptq1MatrixWorker::new(2, 128).unwrap();
+        let worker = Ptq1MatrixWorker::new(2, 128)
+            .unwrap()
+            .with_weight_tiles(super::bonsai_column::packed_weights())
+            .unwrap();
         let req = InferenceRequest {
             job_id: 42,
             model_id: 1,
             mode: JobMode::Optimistic,
-            prompt: b"matrix-pouw-input-seed".to_vec(),
-            model_ptq1_root: [0xCD; 32],
+            prompt: include_bytes!("../../dreggference-col-dispute/tests/fixtures/bonsai_rows.i40")
+                [..51200]
+                .to_vec(),
+            model_ptq1_root: super::bonsai_column::ROOT,
         };
+        let mut mismatched = req.clone();
+        mismatched.model_ptq1_root[0] ^= 1;
+        assert!(worker.execute_ptj1(&mismatched, 1, 17).is_err());
         let w = worker.execute_ptj1(&req, 1, 17).unwrap();
         assert_eq!(w.n, 128);
         assert_eq!(w.m, 2);
@@ -808,5 +908,141 @@ mod tests {
         let s = String::from_utf8(out.completion).unwrap();
         assert!(s.starts_with("ptq1-matrix|model=1|job=42|dims=2x5120x128|"));
         assert!(!s.contains("response to:"));
+    }
+}
+
+/// Publish a content-addressed matrix atomically. Concurrent retries must agree byte for byte.
+pub fn store_matrix_blob(
+    dir: &std::path::Path,
+    root: &[u8; 32],
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let dest = dir.join(bs58::encode(root).into_string());
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    if let Err(e) = tmp.persist_noclobber(&dest) {
+        if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e.error);
+        }
+        if std::fs::read(dest)? != bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "matrix object collision",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One-time, full-width additive pad over the exact PTJ1 modulus. The caller
+/// keeps the correction rows private and publishes only the masked matrix.
+pub struct MaskedRows {
+    pub public: Vec<u8>,
+    pub input_root: [u8; 32],
+    private_pad: zeroize::Zeroizing<Vec<u8>>,
+}
+impl MaskedRows {
+    pub fn new(rows: &[u8]) -> Result<Self, InferenceError> {
+        use rand_core::{OsRng, RngCore};
+        if rows.is_empty() || rows.len() % (5 * PTJ1_K) != 0 {
+            return Err(InferenceError::InvalidMatrixDims(
+                "expected complete i40 rows".into(),
+            ));
+        }
+        let mut public = Vec::with_capacity(rows.len());
+        let mut pad = Vec::with_capacity(rows.len());
+        let q = PTJ1_Q5 as u64;
+        let threshold = q.wrapping_neg() % q;
+        let center = |x: i64| if x > PTJ1_Q5 / 2 { x - PTJ1_Q5 } else { x };
+        for chunk in rows.chunks_exact(5) {
+            let r = loop {
+                let sample = OsRng.next_u64();
+                if sample >= threshold {
+                    break (sample % q) as i64;
+                }
+            };
+            let masked = center((signed_i40(chunk) + r).rem_euclid(PTJ1_Q5));
+            public.extend_from_slice(&masked.to_le_bytes()[..5]);
+            pad.extend_from_slice(&center(r).to_le_bytes()[..5]);
+        }
+        let leaves: Vec<_> = public
+            .chunks_exact(5 * PTJ1_K)
+            .enumerate()
+            .map(|(i, row)| sha256_parts(&[PTJ1_ROW_DOMAIN, &(i as u32).to_le_bytes(), row]))
+            .collect();
+        let root = build_merkle_tree(&leaves, sha256_matrix_node)
+            .last()
+            .unwrap()[0];
+        Ok(Self {
+            public,
+            input_root: root,
+            private_pad: zeroize::Zeroizing::new(pad),
+        })
+    }
+    pub fn recover(
+        &self,
+        worker: &Ptq1MatrixWorker,
+        model_root: [u8; 32],
+        output_root: [u8; 32],
+        masked: &[u64],
+    ) -> Result<Vec<u64>, InferenceError> {
+        if masked.iter().any(|v| *v >= PTJ1_Q5 as u64) {
+            return Err(InferenceError::InvalidMatrixDims(
+                "noncanonical masked output".into(),
+            ));
+        }
+        let n = worker.n_cols as usize;
+        if masked.len()
+            != (worker.m_rows as usize)
+                .checked_mul(n)
+                .ok_or_else(|| InferenceError::InvalidMatrixDims("dimensions overflow".into()))?
+        {
+            return Err(InferenceError::InvalidMatrixDims(
+                "output dimensions differ".into(),
+            ));
+        }
+        let leaves: Vec<_> = masked
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                sha256_parts(&[
+                    PTJ1_OUTPUT_DOMAIN,
+                    &((i / n) as u32).to_le_bytes(),
+                    &((i % n) as u32).to_le_bytes(),
+                    &v.to_le_bytes(),
+                ])
+            })
+            .collect();
+        if build_merkle_tree(&leaves, sha256_matrix_node)
+            .last()
+            .unwrap()[0]
+            != output_root
+        {
+            return Err(InferenceError::InvalidMatrixDims(
+                "output root differs from settlement".into(),
+            ));
+        }
+        let correction = worker.execute_ptj1(
+            &InferenceRequest {
+                job_id: 0,
+                model_id: 0,
+                mode: JobMode::Optimistic,
+                prompt: self.private_pad.to_vec(),
+                model_ptq1_root: model_root,
+            },
+            0,
+            0,
+        )?;
+        if masked.len() != correction.masked_output.len() {
+            return Err(InferenceError::InvalidMatrixDims(
+                "output dimensions differ".into(),
+            ));
+        }
+        Ok(masked
+            .iter()
+            .zip(correction.masked_output)
+            .map(|(v, pad)| (v + PTJ1_Q5 as u64 - pad) % PTJ1_Q5 as u64)
+            .collect())
     }
 }

@@ -11,9 +11,9 @@ use dreggference_sdk::{
     ix_append_proof_chunk, ix_bond_operator, ix_challenge_erasure, ix_close_proof_buffer,
     ix_dispute_winning_tile, ix_init_config, ix_post_response, ix_register_model,
     ix_request_unbond, ix_settle_job_sol, ix_settle_job_token, ix_slash_erasure_timeout,
-    ix_submit_erasure_receipt, ix_submit_prompt_sol, ix_submit_prompt_token,
-    ix_verify_ring71_step, ix_withdraw_unbond, job_pda, operator_bond_pda, operator_vault_pda,
-    proof_buffer_pda, token_2022_program_address, token_program_address, verify_state_pda,
+    ix_submit_erasure_receipt, ix_submit_prompt_sol, ix_submit_prompt_token, ix_verify_ring71_step,
+    ix_withdraw_unbond, job_pda, operator_bond_pda, operator_vault_pda, proof_buffer_pda,
+    token_2022_program_address, token_program_address, verify_state_pda,
 };
 use dreggference_wire::erasure::{
     erasure_transcript_tag, settled_commits_root, ErasureReceipt, ERASURE_RECEIPT_BYTES,
@@ -25,9 +25,9 @@ use dreggference_wire::pouw::{
 };
 use dreggference_wire::protocol::{
     compute_reputation_weight, ix as raw_ix, InitConfigArgs, JobMode, JobStatus, OperatorBond,
-    PostResponseArgs, ProofBufferHeader, ProofKind, PromptJob, RegisterModelArgs,
-    SubmitPromptArgs, VerifyStateHeader, DEFAULT_CUSTODIAN_BPS, DEFAULT_GPU_BPS,
-    DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, DREGG_MINT,
+    PostResponseArgs, PromptJob, ProofBufferHeader, ProofKind, RegisterModelArgs, SubmitPromptArgs,
+    VerifyStateHeader, DEFAULT_CUSTODIAN_BPS, DEFAULT_GPU_BPS, DEFAULT_SLASH_BPS,
+    DEFAULT_TREASURY_BPS, DREGG_MINT,
 };
 use ed25519_dalek::SigningKey;
 use litesvm::LiteSVM;
@@ -41,12 +41,15 @@ use solana_program_option::COption;
 use solana_program_pack::Pack;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
-use spl_token_2022_interface::state::{Account as Token2022Account, AccountState, Mint as Token2022Mint};
+use spl_token_2022_interface::state::{
+    Account as Token2022Account, AccountState, Mint as Token2022Mint,
+};
 
 const FIXTURE_OLAB_R1: &[u8] = include_bytes!("../../../tests/fixtures/ring71_outer_lab_r1.bin");
 const FIXTURE_ERASURE: &[u8] = include_bytes!("../../../tests/fixtures/erasure_receipt_688b.bin");
 const FIXTURE_TILE_R16: &[u8] = include_bytes!("../../../tests/fixtures/winning_tile_r16.bin");
-const FIXTURE_TILE_PTQ1: &[u8] = include_bytes!("../../../tests/fixtures/winning_tile_ptq1_r128.bin");
+const FIXTURE_TILE_PTQ1: &[u8] =
+    include_bytes!("../../../tests/fixtures/winning_tile_ptq1_r128.bin");
 const FIXTURE_INADMISSIBLE_H128: &[u8] =
     include_bytes!("../../../tests/fixtures/inadmissible_ptq1_stacked_h_r128.bin");
 
@@ -56,6 +59,7 @@ const USDC_DECIMALS: u8 = 6;
 struct TestEnv {
     svm: LiteSVM,
     program_id: Address,
+    court_id: Address,
     authority: Keypair,
     dregg_mint: Address,
     usdc_mint: Address,
@@ -146,7 +150,11 @@ fn send_tx(svm: &mut LiteSVM, ixs: &[Instruction], payer: &Keypair, signers: &[&
     let msg = Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh);
     let tx = Transaction::new(signers, msg, bh);
     let meta = svm.send_transaction(tx).unwrap_or_else(|e| {
-        panic!("transaction failed: {:?}\nlogs:\n{}", e.err, e.meta.logs.join("\n"));
+        panic!(
+            "transaction failed: {:?}\nlogs:\n{}",
+            e.err,
+            e.meta.logs.join("\n")
+        );
     });
     meta.compute_units_consumed
 }
@@ -171,8 +179,55 @@ fn warp_slot(svm: &mut LiteSVM, slot: u64) {
     svm.set_sysvar::<Clock>(&clock);
 }
 
+fn read_job(env: &TestEnv, id: u64) -> PromptJob {
+    PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, id).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap()
+}
+
+fn send_and_assign(
+    svm: &mut LiteSVM,
+    submit: &[Instruction],
+    payer: &Keypair,
+    signers: &[&Keypair],
+) -> u64 {
+    let cost = send_tx(svm, submit, payer, signers);
+    let ix = submit.last().unwrap();
+    let job = PromptJob::unpack(&svm.get_account(&ix.accounts[4].pubkey).unwrap().data).unwrap();
+    assert_eq!(job.committee, [[0; 32]; 3]);
+    svm.warp_to_slot(job.submit_slot + 3);
+    let assign = dreggference_sdk::ix_assign_committee(&ix.program_id, job.job_id);
+    cost + send_tx(svm, &[assign], payer, signers)
+}
+
+fn attested_response(
+    env: &TestEnv,
+    responder: &Address,
+    args: &PostResponseArgs,
+) -> Vec<Instruction> {
+    let job = read_job(env, args.job_id);
+    let digest =
+        dreggference_wire::protocol::response_digest(env.program_id.as_array(), &job, args);
+    let signatures = job.committee.map(|key| {
+        find_operator_by_pk(&env.operators, &key)
+            .0
+            .sign_message(&digest)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    });
+    vec![
+        dreggference_sdk::ix_response_attestation(&env.program_id, &job, args, &signatures),
+        ix_post_response(&env.program_id, responder, args, &job.committee),
+    ]
+}
+
 fn setup_env() -> TestEnv {
-    let mut svm = LiteSVM::new();
+    let mut svm = dreggference_node::chain::LiteSvmChainClient::new().svm;
     let program_id = Address::new_unique();
     let so_path = sbf_so_path();
     assert!(
@@ -182,7 +237,18 @@ fn setup_env() -> TestEnv {
     );
     svm.add_program_from_file(program_id, &so_path).unwrap();
 
+    let court_id = Address::new_unique();
+    svm.add_program_from_file(
+        court_id,
+        sbf_so_path().with_file_name("dreggference_col_dispute.so"),
+    )
+    .unwrap();
     let authority = Keypair::new();
+    let metadata = dreggference_sdk::program_data_address(&program_id);
+    let mut deployed = svm.get_account(&metadata).unwrap();
+    deployed.data[12] = 1;
+    deployed.data[13..45].copy_from_slice(authority.pubkey().as_ref());
+    svm.set_account(metadata, deployed).unwrap();
     let treasury = Keypair::new();
     svm.airdrop(&authority.pubkey(), 100_000_000_000).unwrap();
     svm.airdrop(&treasury.pubkey(), 10_000_000_000).unwrap();
@@ -224,6 +290,7 @@ fn setup_env() -> TestEnv {
         &program_id,
         &authority.pubkey(),
         &InitConfigArgs {
+            col_dispute_program_id: *court_id.as_array(),
             dregg_mint: DREGG_MINT,
             builder_treasury: *treasury.pubkey().as_array(),
             gpu_bps: DEFAULT_GPU_BPS,
@@ -233,11 +300,16 @@ fn setup_env() -> TestEnv {
             unbond_slots: 1_512_000, // ~7 days at 400ms/slot
             challenge_window_slots: 150,
             erasure_window_slots: 300,
-            max_bond_cap: 100_000_000_000, // 100k $DREGG Sybil cap
+            max_bond_cap: 100_000_000_000,     // 100k $DREGG Sybil cap
             min_operator_bond: 10_000_000_000, // 10k $DREGG min bond
             dregg_decimals: DREGG_DECIMALS,
         },
     );
+    let outsider = Keypair::new();
+    svm.airdrop(&outsider.pubkey(), 100_000_000).unwrap();
+    let mut unauthorized = init_ix.clone();
+    unauthorized.accounts[0].pubkey = outsider.pubkey();
+    send_tx_err(&mut svm, &[unauthorized], &outsider, &[&outsider]);
     let init_cu = send_tx(&mut svm, &[init_ix], &authority, &[&authority]);
     println!("[CU] init_config: {init_cu}");
 
@@ -252,13 +324,8 @@ fn setup_env() -> TestEnv {
             kp.pubkey(),
             500_000_000_000, // 500k $DREGG
         );
-        let usdc_ta = create_token_account(
-            &mut svm,
-            token_program_address(),
-            usdc_mint,
-            kp.pubkey(),
-            0,
-        );
+        let usdc_ta =
+            create_token_account(&mut svm, token_program_address(), usdc_mint, kp.pubkey(), 0);
         let bond_amt = if i == 3 {
             250_000_000_000 // Above 100k Sybil cap!
         } else {
@@ -283,6 +350,7 @@ fn setup_env() -> TestEnv {
     TestEnv {
         svm,
         program_id,
+        court_id,
         authority,
         dregg_mint,
         usdc_mint,
@@ -321,6 +389,37 @@ fn attest_erasure_core_for_committee(
         .attest_with_signing_keys(prev_commits, &[&sk0, &sk1, &sk2])
 }
 
+fn certificate_core(prev: [[u8; 32]; 3], realm: u64, target: u64) -> ErasureReceipt {
+    let mut r = ErasureReceipt::from_core_bytes(FIXTURE_ERASURE).unwrap();
+    r.realm = realm;
+    r.target = target;
+    r.prev_commits = prev;
+    r.transcript_tags =
+        core::array::from_fn(|i| erasure_transcript_tag(i, realm, target, &r.commits, &r.pi));
+    r
+}
+fn member_liveness(
+    env: &TestEnv,
+    member: &Address,
+    job_id: u64,
+    heads: &[[u8; 32]; 3],
+) -> Vec<Instruction> {
+    let job = read_job(env, job_id);
+    let r = certificate_core(*heads, job.erasure_realm, job.erasure_target_episode);
+    let r = attest_erasure_core_for_committee(
+        &r.to_core_bytes(),
+        *heads,
+        &env.operators,
+        &job.committee,
+    );
+    let i = job
+        .committee
+        .iter()
+        .position(|pk| pk == member.as_array())
+        .unwrap();
+    dreggference_sdk::build_post_liveness(&env.program_id, member, job_id, &r, i)
+}
+
 #[test]
 fn e2e_dregg_operator_bonding_sybil_cap_cooldown_and_withdraw() {
     let mut env = setup_env();
@@ -340,6 +439,9 @@ fn e2e_dregg_operator_bonding_sybil_cap_cooldown_and_withdraw() {
     assert_eq!(token_balance(&env.svm, &whale_vault_pda), 250_000_000_000);
 
     // Advance 8 clean epochs -> isqrt(8 + 1) = 3 -> weight = 300k!
+    let mut epoch_clock = env.svm.get_sysvar::<Clock>();
+    epoch_clock.epoch = 8;
+    env.svm.set_sysvar(&epoch_clock);
     let adv_ix = ix_advance_operator_epoch(&env.program_id, &env.authority.pubkey(), &whale_pk, 8);
     let adv_cu = send_tx(&mut env.svm, &[adv_ix], &env.authority, &[&env.authority]);
     println!("[CU] advance_operator_epoch: {adv_cu}");
@@ -358,14 +460,22 @@ fn e2e_dregg_operator_bonding_sybil_cap_cooldown_and_withdraw() {
     // Premature withdrawal MUST fail!
     warp_slot(&mut env.svm, bond.unbond_ready_slot - 1);
     let w_ix = ix_withdraw_unbond(&env.program_id, &whale_pk, whale_dregg_ta, &env.dregg_mint);
-    let _ = send_tx_err(&mut env.svm, std::slice::from_ref(&w_ix), whale_kp, &[whale_kp]);
+    let _ = send_tx_err(
+        &mut env.svm,
+        std::slice::from_ref(&w_ix),
+        whale_kp,
+        &[whale_kp],
+    );
 
     // Warp to exact ready slot -> withdrawal succeeds and returns all 250k $DREGG!
     warp_slot(&mut env.svm, bond.unbond_ready_slot);
     let before = token_balance(&env.svm, whale_dregg_ta);
     let w_cu = send_tx(&mut env.svm, &[w_ix], whale_kp, &[whale_kp]);
     println!("[CU] withdraw_unbond (Token-2022 transfer_checked): {w_cu}");
-    assert_eq!(token_balance(&env.svm, whale_dregg_ta), before + 250_000_000_000);
+    assert_eq!(
+        token_balance(&env.svm, whale_dregg_ta),
+        before + 250_000_000_000
+    );
     assert_eq!(token_balance(&env.svm, &whale_vault_pda), 0);
 }
 
@@ -432,25 +542,35 @@ fn e2e_optimistic_confidential_inference_fee_splits_and_royalty() {
             escrow_amount: 1_000_000, // 1.00 USDC
             payment_decimals: USDC_DECIMALS,
             prompt_is_cid: 0,
-            slot_entropy: [0x11; 32],
+
             prompt_payload: b"encrypted-prompt-ciphertext-bytes".to_vec(),
         },
     );
-    let sub_cu = send_tx(&mut env.svm, &[sub_ix], &user, &[&user]);
+    let sub_cu = {
+        let instructions = (&[sub_ix]).to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
     println!("[CU] submit_prompt (SPL Token escrow + committee): {sub_cu}");
 
-    let job = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+    let job = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     // Committee must be 3 distinct active operators!
     assert_ne!(job.committee[0], job.committee[1]);
     assert_ne!(job.committee[1], job.committee[2]);
     assert_ne!(job.committee[0], job.committee[2]);
 
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job.committee[0]);
-    let post_ix = ix_post_response(
-        &env.program_id,
+    let post_ix = attested_response(
+        &env,
         &m0_kp.pubkey(),
         &PostResponseArgs {
+            realm: 42,
+            target_episode: 7,
             job_id: 0,
             gpu_worker: *gpu.pubkey().as_array(),
             settled_root: [0x77; 32],
@@ -458,7 +578,7 @@ fn e2e_optimistic_confidential_inference_fee_splits_and_royalty() {
             response_payload: b"encrypted-completion-payload".to_vec(),
         },
     );
-    let post_cu = send_tx(&mut env.svm, &[post_ix], m0_kp, &[m0_kp]);
+    let post_cu = send_tx(&mut env.svm, &post_ix, m0_kp, &[m0_kp]);
     println!("[CU] post_response: {post_cu}");
 
     let committee_addrs = [
@@ -486,10 +606,15 @@ fn e2e_optimistic_confidential_inference_fee_splits_and_royalty() {
 
     // Must reject before challenge window expires!
     warp_slot(&mut env.svm, job.submit_slot + 149);
-    let _ = send_tx_err(&mut env.svm, std::slice::from_ref(&settle_ix), &user, &[&user]);
+    let _ = send_tx_err(
+        &mut env.svm,
+        std::slice::from_ref(&settle_ix),
+        &user,
+        &[&user],
+    );
 
     // Warp past challenge window -> exact 5% royalty + 70/15/15 split!
-    warp_slot(&mut env.svm, job.submit_slot + 151);
+    warp_slot(&mut env.svm, job.submit_slot + 154);
     let settle_cu = send_tx(&mut env.svm, &[settle_ix], &user, &[&user]);
     println!("[CU] settle_job (USDC 70/15/15 + Private-LoRA royalty): {settle_cu}");
 
@@ -498,7 +623,10 @@ fn e2e_optimistic_confidential_inference_fee_splits_and_royalty() {
     assert_eq!(token_balance(&env.svm, &creator_usdc), 50_000);
     assert_eq!(token_balance(&env.svm, &env.treasury_usdc_ta), 142_500);
     assert_eq!(token_balance(&env.svm, &gpu_usdc), 665_000);
-    let c_sum: u64 = cust_usdc_tas.iter().map(|ta| token_balance(&env.svm, ta)).sum();
+    let c_sum: u64 = cust_usdc_tas
+        .iter()
+        .map(|ta| token_balance(&env.svm, ta))
+        .sum();
     assert_eq!(c_sum, 142_500);
 
     // --- Part B: $DREGG (XkeTX) Payment: 0% Treasury Surcharge + Auto-Compound! ---
@@ -536,18 +664,28 @@ fn e2e_optimistic_confidential_inference_fee_splits_and_royalty() {
             escrow_amount: 1_000_000,
             payment_decimals: DREGG_DECIMALS,
             prompt_is_cid: 1,
-            slot_entropy: [0x22; 32],
+
             prompt_payload: [0xCC; 32].to_vec(),
         },
     );
-    send_tx(&mut env.svm, &[sub2_ix], &user, &[&user]);
-    let job1 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 1).0).unwrap().data)
-        .unwrap();
+    {
+        let instructions = (&[sub2_ix]).to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job1 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 1).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (m1_kp, _, _) = find_operator_by_pk(&env.operators, &job1.committee[0]);
-    let post2_ix = ix_post_response(
-        &env.program_id,
+    let post2_ix = attested_response(
+        &env,
         &m1_kp.pubkey(),
         &PostResponseArgs {
+            realm: 42,
+            target_episode: 7,
             job_id: 1,
             gpu_worker: *gpu.pubkey().as_array(),
             settled_root: [0x88; 32],
@@ -555,7 +693,7 @@ fn e2e_optimistic_confidential_inference_fee_splits_and_royalty() {
             response_payload: [0xDD; 32].to_vec(),
         },
     );
-    send_tx(&mut env.svm, &[post2_ix], m1_kp, &[m1_kp]);
+    send_tx(&mut env.svm, &post2_ix, m1_kp, &[m1_kp]);
 
     // Check which custodians have auto_compound enabled and pass their vault PDA accordingly!
     let c1_addrs = [
@@ -613,6 +751,24 @@ fn e2e_optimistic_confidential_inference_fee_splits_and_royalty() {
         )
         .unwrap();
         assert_eq!(op0_bond.bonded_amount, op0_vault_before + 47_500);
+    }
+    let close = dreggference_sdk::ix_close_job(
+        &env.program_id,
+        &user.pubkey(),
+        1,
+        Some((&user_dregg, &env.dregg_mint, &token_2022_program_address())),
+    );
+    send_tx(
+        &mut env.svm,
+        &[close],
+        &env.authority,
+        &[&env.authority, &user],
+    );
+    for address in [
+        job_pda(&env.program_id, 1).0,
+        dreggference_sdk::job_escrow_pda(&env.program_id, 1).0,
+    ] {
+        assert!(env.svm.get_balance(&address).unwrap_or(0) == 0);
     }
 }
 
@@ -673,24 +829,34 @@ fn e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf() {
         &SubmitPromptArgs {
             model_id: 2,
             mode: JobMode::EagerPqVfhe as u8,
-            escrow_amount: 1_000_000,
+            escrow_amount: 0,
             payment_decimals: USDC_DECIMALS,
             prompt_is_cid: 0,
-            slot_entropy: [0x33; 32],
+
             prompt_payload: b"eager-pq-vfhe-prompt".to_vec(),
         },
     );
-    send_tx(&mut env.svm, &[sub_ix], &user, &[&user]);
+    {
+        let instructions = (&[sub_ix]).to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
 
-    let job = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+    let job = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let expected_stmt_digest =
         outer_lab_statement_digest(FIXTURE_OLAB_R1).expect("canonical OuterLabStatement digest");
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job.committee[0]);
-    let post_ix = ix_post_response(
-        &env.program_id,
+    let post_ix = attested_response(
+        &env,
         &m0_kp.pubkey(),
         &PostResponseArgs {
+            realm: 42,
+            target_episode: 7,
             job_id: 0,
             gpu_worker: *gpu.pubkey().as_array(),
             settled_root: expected_stmt_digest,
@@ -698,7 +864,7 @@ fn e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf() {
             response_payload: b"eager-pq-vfhe-response".to_vec(),
         },
     );
-    send_tx(&mut env.svm, &[post_ix], m0_kp, &[m0_kp]);
+    send_tx(&mut env.svm, &post_ix, m0_kp, &[m0_kp]);
 
     let c_addrs = [
         Address::new_from_array(job.committee[0]),
@@ -724,7 +890,12 @@ fn e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf() {
     );
 
     // Cannot settle EagerPqVfhe job BEFORE on-chain Ring71 + OuterLab verification!
-    let _ = send_tx_err(&mut env.svm, std::slice::from_ref(&settle_ix), &user, &[&user]);
+    let _ = send_tx_err(
+        &mut env.svm,
+        std::slice::from_ref(&settle_ix),
+        &user,
+        &[&user],
+    );
 
     // Upload the REAL 7,776 B Ring71 + OuterLab proof fixture in <= 960 B chunks!
     let uploader = &user;
@@ -737,10 +908,18 @@ fn e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf() {
     );
     let mut upload_cus = Vec::new();
     for (idx, ix) in upload_ixs.iter().enumerate() {
-        let cu = send_tx(&mut env.svm, std::slice::from_ref(ix), uploader, &[uploader]);
+        let cu = send_tx(
+            &mut env.svm,
+            std::slice::from_ref(ix),
+            uploader,
+            &[uploader],
+        );
         upload_cus.push(cu);
         if idx == 0 {
-            println!("[CU] init_proof_buffer ({} B total): {cu}", FIXTURE_OLAB_R1.len());
+            println!(
+                "[CU] init_proof_buffer ({} B total): {cu}",
+                FIXTURE_OLAB_R1.len()
+            );
         } else if idx == 1 {
             println!("[CU] append_proof_chunk (960 B): {cu}");
         }
@@ -788,16 +967,18 @@ fn e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf() {
         total_verify_cu
     );
 
-    let job_after =
-        PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-            .unwrap();
+    let job_after = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     assert_eq!(job_after.vfhe_verified, 1);
 
-    // Immediately settle WITHOUT waiting for optimistic challenge window!
-    let settle_cu = send_tx(&mut env.svm, &[settle_ix], &user, &[&user]);
-    println!("[CU] settle_job (EagerPqVfhe immediate): {settle_cu}");
-    assert_eq!(token_balance(&env.svm, &gpu_usdc), 700_000);
-    assert_eq!(token_balance(&env.svm, &env.treasury_usdc_ta), 150_000);
+    send_tx_err(&mut env.svm, &[settle_ix], &user, &[&user]);
+    assert_eq!(token_balance(&env.svm, &gpu_usdc), 0);
+    assert_eq!(token_balance(&env.svm, &env.treasury_usdc_ta), 0);
 
     // Close ProofBuffer + VerifyState and verify rent reclamation!
     let bal_before = env.svm.get_account(&uploader.pubkey()).unwrap().lamports;
@@ -805,7 +986,10 @@ fn e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf() {
     let close_cu = send_tx(&mut env.svm, &[close_ix], uploader, &[uploader]);
     println!("[CU] close_proof_buffer (reclaim buffer + state rent): {close_cu}");
     let bal_after = env.svm.get_account(&uploader.pubkey()).unwrap().lamports;
-    assert!(bal_after > bal_before, "expected rent lamports to be reclaimed");
+    assert!(
+        bal_after > bal_before,
+        "expected rent lamports to be reclaimed"
+    );
     assert_eq!(
         env.svm
             .get_account(&proof_buffer_pda(&env.program_id, 0, &uploader.pubkey()).0)
@@ -868,63 +1052,84 @@ fn e2e_erasure_receipt_verification_and_timeout_slashing() {
             escrow_amount: 1_000_000,
             payment_decimals: USDC_DECIMALS,
             prompt_is_cid: 0,
-            slot_entropy: [0x44; 32],
+
             prompt_payload: b"erasure-test-0".to_vec(),
         },
     );
-    send_tx(&mut env.svm, &[sub0], &user, &[&user]);
-    let job0 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+    {
+        let instructions = (&[sub0]).to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job0 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let prev_commits = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
-    let initial_settled_root = settled_commits_root(&prev_commits);
+    let initial_settled_root = certificate_core(prev_commits, 42, 7).attestation_digest();
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job0.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m0_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 0,
                 gpu_worker: *gpu.pubkey().as_array(),
                 settled_root: initial_settled_root,
                 response_is_cid: 0,
                 response_payload: b"resp-0".to_vec(),
             },
-        )],
-        m0_kp,
-        &[m0_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m0_kp, &[m0_kp])
+    };
 
-    let target_op = Address::new_from_array(job0.committee[0]);
     let chal_ix = ix_challenge_erasure(
         &env.program_id,
         &user.pubkey(),
         0,
-        &target_op,
-        42,
-        7,
+        &read_job(&env, 0).committee,
     );
     let chal_cu = send_tx(&mut env.svm, &[chal_ix], &user, &[&user]);
     println!("[CU] challenge_erasure: {chal_cu}");
 
-    let attested =
-        attest_erasure_core_for_committee(FIXTURE_ERASURE, prev_commits, &env.operators, &job0.committee);
+    let attested = attest_erasure_core_for_committee(
+        FIXTURE_ERASURE,
+        prev_commits,
+        &env.operators,
+        &job0.committee,
+    );
     let attested_bytes = attested.to_bytes();
     assert_eq!(attested_bytes.len(), ERASURE_RECEIPT_BYTES);
-    for up_ix in build_erasure_receipt_upload_ixs(&env.program_id, &m0_kp.pubkey(), 0, &attested_bytes) {
+    for up_ix in
+        build_erasure_receipt_upload_ixs(&env.program_id, &m0_kp.pubkey(), 0, &attested_bytes)
+    {
         send_tx(&mut env.svm, &[up_ix], m0_kp, &[m0_kp]);
     }
     let mut sub_rec_ixs = compute_budget_ixs(1_400_000, 262_144).to_vec();
-    sub_rec_ixs.push(ix_submit_erasure_receipt(&env.program_id, &m0_kp.pubkey(), 0));
+    sub_rec_ixs.push(ix_submit_erasure_receipt(
+        &env.program_id,
+        &m0_kp.pubkey(),
+        0,
+        &read_job(&env, 0).committee,
+    ));
     let rec_cu = send_tx(&mut env.svm, &sub_rec_ixs, m0_kp, &[m0_kp]);
     println!("[CU] submit_erasure_receipt (real 1,072 B 3-of-3 Ed25519 + chained hfhss receipt): {rec_cu}");
     assert!(rec_cu <= 1_400_000);
     let close_rec_ix = ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0, false);
     send_tx(&mut env.svm, &[close_rec_ix], m0_kp, &[m0_kp]);
 
-    let job0_after =
-        PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-            .unwrap();
+    let job0_after = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     assert_eq!(job0_after.status, JobStatus::Responded as u8);
     assert_eq!(job0_after.erasure_resolved, 1);
     assert_eq!(
@@ -946,30 +1151,40 @@ fn e2e_erasure_receipt_verification_and_timeout_slashing() {
             escrow_amount: 1_000_000,
             payment_decimals: USDC_DECIMALS,
             prompt_is_cid: 0,
-            slot_entropy: [0x55; 32],
+
             prompt_payload: b"erasure-timeout-test".to_vec(),
         },
     );
-    send_tx(&mut env.svm, &[sub1], &user, &[&user]);
-    let job1 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 1).0).unwrap().data)
-        .unwrap();
+    {
+        let instructions = (&[sub1]).to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job1 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 1).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (m1_kp, _, _) = find_operator_by_pk(&env.operators, &job1.committee[1]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m1_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 1,
                 gpu_worker: *gpu.pubkey().as_array(),
-                settled_root: [0x34; 32],
+                settled_root: certificate_core([[1; 32], [2; 32], [3; 32]], 42, 7)
+                    .attestation_digest(),
                 response_is_cid: 0,
                 response_payload: b"resp-1".to_vec(),
             },
-        )],
-        m1_kp,
-        &[m1_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m1_kp, &[m1_kp])
+    };
 
     let offender = Address::new_from_array(job1.committee[1]);
     let bond_before = OperatorBond::unpack(
@@ -979,35 +1194,46 @@ fn e2e_erasure_receipt_verification_and_timeout_slashing() {
             .data,
     )
     .unwrap();
-    send_tx(
-        &mut env.svm,
-        &[ix_challenge_erasure(
+    {
+        let instructions = (&[ix_challenge_erasure(
             &env.program_id,
             &user.pubkey(),
             1,
-            &offender,
-            99,
-            1,
-        )],
-        &user,
-        &[&user],
-    );
+            &read_job(&env, 1).committee,
+        )])
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, &user, &[&user])
+    };
 
     let slash_ix = ix_slash_erasure_timeout(
         &env.program_id,
         &user.pubkey(),
         1,
-        &offender,
+        &read_job(&env, 1).committee,
         &user_dregg,
         &env.treasury_dregg_ta,
         &env.dregg_mint,
     );
+    for pk in job1
+        .committee
+        .iter()
+        .filter(|pk| *pk != offender.as_array())
+    {
+        let signer = &find_operator_by_pk(&env.operators, pk).0;
+        let live = member_liveness(&env, &signer.pubkey(), 1, &[[1; 32], [2; 32], [3; 32]]);
+        send_tx(&mut env.svm, &live, signer, &[signer]);
+    }
     // Reject before timeout!
     warp_slot(&mut env.svm, job1.submit_slot + 299);
-    let _ = send_tx_err(&mut env.svm, std::slice::from_ref(&slash_ix), &user, &[&user]);
+    let _ = send_tx_err(
+        &mut env.svm,
+        std::slice::from_ref(&slash_ix),
+        &user,
+        &[&user],
+    );
 
     // Warp past erasure window -> 50% of bond slashed (half to challenger, half to treasury)!
-    warp_slot(&mut env.svm, job1.submit_slot + 301);
+    warp_slot(&mut env.svm, job1.submit_slot + 304);
     let slash_cu = send_tx(&mut env.svm, &[slash_ix], &user, &[&user]);
     println!("[CU] slash_erasure_timeout (50/50 Token-2022 slash): {slash_cu}");
 
@@ -1024,7 +1250,10 @@ fn e2e_erasure_receipt_verification_and_timeout_slashing() {
             .data,
     )
     .unwrap();
-    assert_eq!(bond_after.bonded_amount, bond_before.bonded_amount - expected_slash);
+    assert_eq!(
+        bond_after.bonded_amount,
+        bond_before.bonded_amount - expected_slash
+    );
     assert_eq!(bond_after.slashed_count, 1);
     assert_eq!(bond_after.epochs_clean, 0);
     let before = token_balance(&env.svm, &user_usdc);
@@ -1048,7 +1277,9 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
     let user = Keypair::new();
     let challenger = Keypair::new();
     env.svm.airdrop(&user.pubkey(), 20_000_000_000).unwrap();
-    env.svm.airdrop(&challenger.pubkey(), 20_000_000_000).unwrap();
+    env.svm
+        .airdrop(&challenger.pubkey(), 20_000_000_000)
+        .unwrap();
 
     // 1. Register real r=16 model from `winning_tile_r16.bin` and verify valid WinningTileProof on-chain!
     let root16: [u8; 32] = FIXTURE_TILE_R16[..32].try_into().unwrap();
@@ -1080,9 +1311,8 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
         user.pubkey(),
         5_000_000,
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -1095,32 +1325,38 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0x61; 32],
+
                 prompt_payload: b"tile-r16".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job0 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job0 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job0.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m0_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 0,
                 gpu_worker: *m0_kp.pubkey().as_array(),
                 settled_root: [0xA1; 32],
                 response_is_cid: 0,
                 response_payload: b"tile-r16-resp".to_vec(),
             },
-        )],
-        m0_kp,
-        &[m0_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m0_kp, &[m0_kp])
+    };
     for ix in build_proof_upload_ixs(
         &env.program_id,
         &user.pubkey(),
@@ -1140,7 +1376,9 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
         None,
     ));
     let tile_cu = send_tx(&mut env.svm, &dispute_ixs, &user, &[&user]);
-    println!("[CU] dispute_winning_tile (real r=16 WinningTileProof + block_admissible): {tile_cu}");
+    println!(
+        "[CU] dispute_winning_tile (real r=16 WinningTileProof + block_admissible): {tile_cu}"
+    );
 
     // 2. Register PTQ1_0 r=128 model committing Walsh-Hadamard H_128 -> objective fraud slash on-chain!
     let bad_root: [u8; 32] = FIXTURE_INADMISSIBLE_H128[..32].try_into().unwrap();
@@ -1165,9 +1403,8 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
         &env.authority,
         &[&env.authority],
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_sol(
+    {
+        let instructions = (&[ix_submit_prompt_sol(
             &env.program_id,
             &user.pubkey(),
             1,
@@ -1177,33 +1414,39 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0x62; 32],
+
                 prompt_payload: b"tile-h128-fraud".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job1 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 1).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job1 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 1).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (offender_kp, _, _) = find_operator_by_pk(&env.operators, &job1.committee[0]);
     let offender = offender_kp.pubkey();
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &offender,
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 1,
                 gpu_worker: *offender.as_array(),
                 settled_root: [0xB2; 32],
                 response_is_cid: 0,
                 response_payload: b"inadmissible-h128-resp".to_vec(),
             },
-        )],
-        offender_kp,
-        &[offender_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, offender_kp, &[offender_kp])
+    };
     let challenger_dregg = create_token_account(
         &mut env.svm,
         token_2022_program_address(),
@@ -1233,9 +1476,13 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
     println!("[CU] dispute_winning_tile (PTQ1_0 r=128 Walsh-Hadamard H_128 Kronecker fraud slash): {fraud_cu}");
     assert!(fraud_cu < 1_000_000);
     assert!(token_balance(&env.svm, &challenger_dregg) > 0);
-    let job1_after =
-        PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 1).0).unwrap().data)
-            .unwrap();
+    let job1_after = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 1).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     assert_eq!(job1_after.status, JobStatus::Slashed as u8);
     let before = env.svm.get_balance(&user.pubkey()).unwrap();
     let refund = dreggference_sdk::ix_refund_slashed_job(&env.program_id, &user.pubkey(), 1, None);
@@ -1282,9 +1529,8 @@ fn rejects_flipped_ring71_proof_byte() {
         user.pubkey(),
         2_000_000,
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -1294,36 +1540,42 @@ fn rejects_flipped_ring71_proof_byte() {
             &SubmitPromptArgs {
                 model_id: 20,
                 mode: JobMode::EagerPqVfhe as u8,
-                escrow_amount: 1_000_000,
+                escrow_amount: 0,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0x99; 32],
+
                 prompt_payload: b"tampered-ring71".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
 
-    let job0 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+    let job0 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job0.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m0_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 0,
                 gpu_worker: *m0_kp.pubkey().as_array(),
                 settled_root: outer_lab_statement_digest(FIXTURE_OLAB_R1).unwrap(),
                 response_is_cid: 0,
                 response_payload: b"tampered-ring71-resp".to_vec(),
             },
-        )],
-        m0_kp,
-        &[m0_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m0_kp, &[m0_kp])
+    };
 
     // Flip 1 bit in the final Golomb-Rice witness of the real Ring71 + OuterLab proof!
     let mut bad_proof = FIXTURE_OLAB_R1.to_vec();
@@ -1353,9 +1605,17 @@ fn rejects_flipped_ring71_proof_byte() {
             break;
         }
     }
-    assert!(failed, "SBF verifier MUST reject flipped Ring71 proof byte!");
-    let job = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+    assert!(
+        failed,
+        "SBF verifier MUST reject flipped Ring71 proof byte!"
+    );
+    let job = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     assert_eq!(job.vfhe_verified, 0);
 }
 
@@ -1392,9 +1652,8 @@ fn rejects_forged_erasure_receipt() {
         user.pubkey(),
         2_000_000,
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -1407,47 +1666,49 @@ fn rejects_forged_erasure_receipt() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0xAA; 32],
+
                 prompt_payload: b"forged-erasure".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let prev_commits = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m0_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 0,
                 gpu_worker: *gpu.pubkey().as_array(),
-                settled_root: settled_commits_root(&prev_commits),
+                settled_root: certificate_core(prev_commits, 42, 7).attestation_digest(),
                 response_is_cid: 0,
                 response_payload: b"resp".to_vec(),
             },
-        )],
-        m0_kp,
-        &[m0_kp],
-    );
-    let target_op = Address::new_from_array(job.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_challenge_erasure(
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m0_kp, &[m0_kp])
+    };
+    {
+        let instructions = (&[ix_challenge_erasure(
             &env.program_id,
             &user.pubkey(),
             0,
-            &target_op,
-            42,
-            7,
-        )],
-        &user,
-        &[&user],
-    );
+            &read_job(&env, 0).committee,
+        )])
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, &user, &[&user])
+    };
 
     // 1. All-zero 1,072 B forged receipt rejected.
     for up_ix in build_erasure_receipt_upload_ixs(
@@ -1459,19 +1720,33 @@ fn rejects_forged_erasure_receipt() {
         send_tx(&mut env.svm, &[up_ix], m0_kp, &[m0_kp]);
     }
     let mut sub_ixs = compute_budget_ixs(1_400_000, 262_144).to_vec();
-    sub_ixs.push(ix_submit_erasure_receipt(&env.program_id, &m0_kp.pubkey(), 0));
+    sub_ixs.push(ix_submit_erasure_receipt(
+        &env.program_id,
+        &m0_kp.pubkey(),
+        0,
+        &read_job(&env, 0).committee,
+    ));
     let _ = send_tx_err(&mut env.svm, &sub_ixs, m0_kp, &[m0_kp]);
     send_tx(
         &mut env.svm,
-        &[ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0, false)],
+        &[ix_close_proof_buffer(
+            &env.program_id,
+            &m0_kp.pubkey(),
+            0,
+            false,
+        )],
         m0_kp,
         &[m0_kp],
     );
 
     // 2. Single-bit flipped real 1,072 B attested receipt rejected (both core byte & signature byte),
     //    AND passing Instructions sysvar without a matching Ed25519SigVerify precompile ix is ALSO rejected!
-    let valid_attested =
-        attest_erasure_core_for_committee(FIXTURE_ERASURE, prev_commits, &env.operators, &job.committee);
+    let valid_attested = attest_erasure_core_for_committee(
+        FIXTURE_ERASURE,
+        prev_commits,
+        &env.operators,
+        &job.committee,
+    );
     for up_ix in build_erasure_receipt_upload_ixs(
         &env.program_id,
         &m0_kp.pubkey(),
@@ -1480,14 +1755,27 @@ fn rejects_forged_erasure_receipt() {
     ) {
         send_tx(&mut env.svm, &[up_ix], m0_kp, &[m0_kp]);
     }
-    let mut missing_precompile_ix = ix_submit_erasure_receipt(&env.program_id, &m0_kp.pubkey(), 0);
+    let mut missing_precompile_ix = ix_submit_erasure_receipt(
+        &env.program_id,
+        &m0_kp.pubkey(),
+        0,
+        &read_job(&env, 0).committee,
+    );
     missing_precompile_ix
         .accounts
-        .push(AccountMeta::new_readonly(instructions_sysvar_address(), false));
+        .push(AccountMeta::new_readonly(
+            instructions_sysvar_address(),
+            false,
+        ));
     let _ = send_tx_err(&mut env.svm, &[missing_precompile_ix], m0_kp, &[m0_kp]);
     send_tx(
         &mut env.svm,
-        &[ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0, false)],
+        &[ix_close_proof_buffer(
+            &env.program_id,
+            &m0_kp.pubkey(),
+            0,
+            false,
+        )],
         m0_kp,
         &[m0_kp],
     );
@@ -1495,13 +1783,19 @@ fn rejects_forged_erasure_receipt() {
     for flip_idx in [100usize, ERASURE_RECEIPT_BYTES - 5] {
         let mut flipped = valid_attested.to_bytes();
         flipped[flip_idx] ^= 0x01;
-        for up_ix in build_erasure_receipt_upload_ixs(&env.program_id, &m0_kp.pubkey(), 0, &flipped) {
+        for up_ix in build_erasure_receipt_upload_ixs(&env.program_id, &m0_kp.pubkey(), 0, &flipped)
+        {
             send_tx(&mut env.svm, &[up_ix], m0_kp, &[m0_kp]);
         }
         let _ = send_tx_err(&mut env.svm, &sub_ixs, m0_kp, &[m0_kp]);
         send_tx(
             &mut env.svm,
-            &[ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0, false)],
+            &[ix_close_proof_buffer(
+                &env.program_id,
+                &m0_kp.pubkey(),
+                0,
+                false,
+            )],
             m0_kp,
             &[m0_kp],
         );
@@ -1543,9 +1837,8 @@ fn rejects_unbonded_operator() {
         user.pubkey(),
         2_000_000,
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -1558,19 +1851,21 @@ fn rejects_unbonded_operator() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0xBB; 32],
+
                 prompt_payload: b"unbonded-test".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
 
     // Unbonded rogue tries to post_response -> rejected!
-    let rogue_ix = ix_post_response(
-        &env.program_id,
+    let rogue_ix = attested_response(
+        &env,
         &rogue.pubkey(),
         &PostResponseArgs {
+            realm: 42,
+            target_episode: 7,
             job_id: 0,
             gpu_worker: *rogue.pubkey().as_array(),
             settled_root: [0xFF; 32],
@@ -1578,7 +1873,7 @@ fn rejects_unbonded_operator() {
             response_payload: b"fake".to_vec(),
         },
     );
-    let _ = send_tx_err(&mut env.svm, &[rogue_ix], &rogue, &[&rogue]);
+    let _ = send_tx_err(&mut env.svm, &rogue_ix, &rogue, &[&rogue]);
 }
 
 #[test]
@@ -1587,7 +1882,11 @@ fn rejects_premature_unbond_withdrawal() {
     let (op_kp, op_dregg_ta, _) = &env.operators[1];
     send_tx(
         &mut env.svm,
-        &[ix_request_unbond(&env.program_id, &op_kp.pubkey(), 50_000_000_000)],
+        &[ix_request_unbond(
+            &env.program_id,
+            &op_kp.pubkey(),
+            50_000_000_000,
+        )],
         op_kp,
         &[op_kp],
     );
@@ -1599,7 +1898,12 @@ fn rejects_premature_unbond_withdrawal() {
     )
     .unwrap();
     warp_slot(&mut env.svm, bond.unbond_ready_slot - 10);
-    let w_ix = ix_withdraw_unbond(&env.program_id, &op_kp.pubkey(), op_dregg_ta, &env.dregg_mint);
+    let w_ix = ix_withdraw_unbond(
+        &env.program_id,
+        &op_kp.pubkey(),
+        op_dregg_ta,
+        &env.dregg_mint,
+    );
     let _ = send_tx_err(&mut env.svm, &[w_ix], op_kp, &[op_kp]);
 }
 
@@ -1651,9 +1955,8 @@ fn rejects_early_optimistic_settle() {
         creator.pubkey(),
         0,
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -1666,32 +1969,38 @@ fn rejects_early_optimistic_settle() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0xCC; 32],
+
                 prompt_payload: b"early-settle".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m0_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 0,
                 gpu_worker: *gpu.pubkey().as_array(),
                 settled_root: [0x11; 32],
                 response_is_cid: 0,
                 response_payload: b"ok".to_vec(),
             },
-        )],
-        m0_kp,
-        &[m0_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m0_kp, &[m0_kp])
+    };
     let c_addrs = [
         Address::new_from_array(job.committee[0]),
         Address::new_from_array(job.committee[1]),
@@ -1724,7 +2033,9 @@ fn rejects_stacked_h_zero_weight_tile_dispute() {
     let user = Keypair::new();
     let challenger = Keypair::new();
     env.svm.airdrop(&user.pubkey(), 20_000_000_000).unwrap();
-    env.svm.airdrop(&challenger.pubkey(), 20_000_000_000).unwrap();
+    env.svm
+        .airdrop(&challenger.pubkey(), 20_000_000_000)
+        .unwrap();
 
     // 1. Register an HONEST admissible PTQ1_0 r=128 model (`winning_tile_ptq1_r128.bin`).
     let honest_root: [u8; 32] = FIXTURE_TILE_PTQ1[..32].try_into().unwrap();
@@ -1761,9 +2072,8 @@ fn rejects_stacked_h_zero_weight_tile_dispute() {
         user.pubkey(),
         2_000_000,
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -1776,33 +2086,39 @@ fn rejects_stacked_h_zero_weight_tile_dispute() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0xDD; 32],
+
                 prompt_payload: b"false-fraud-attempt".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (offender_kp, _, _) = find_operator_by_pk(&env.operators, &job.committee[0]);
     let offender = offender_kp.pubkey();
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &offender,
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 0,
                 gpu_worker: *offender.as_array(),
                 settled_root: [0x51; 32],
                 response_is_cid: 0,
                 response_payload: b"honest-ptq1-resp".to_vec(),
             },
-        )],
-        offender_kp,
-        &[offender_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, offender_kp, &[offender_kp])
+    };
     let challenger_dregg = create_token_account(
         &mut env.svm,
         token_2022_program_address(),
@@ -1891,9 +2207,8 @@ fn rejects_stacked_h_zero_weight_tile_dispute() {
         &env.authority,
         &[&env.authority],
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             1,
@@ -1906,32 +2221,38 @@ fn rejects_stacked_h_zero_weight_tile_dispute() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0xEE; 32],
+
                 prompt_payload: b"zero-weight-tile".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job1 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 1).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job1 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 1).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (m1_kp, _, _) = find_operator_by_pk(&env.operators, &job1.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m1_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 1,
                 gpu_worker: *m1_kp.pubkey().as_array(),
                 settled_root: [0x52; 32],
                 response_is_cid: 0,
                 response_payload: b"zero-tile-resp".to_vec(),
             },
-        )],
-        m1_kp,
-        &[m1_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m1_kp, &[m1_kp])
+    };
     for ix in build_proof_upload_ixs(
         &env.program_id,
         &user.pubkey(),
@@ -1959,7 +2280,9 @@ fn rejects_dispute_on_open_or_already_slashed_job() {
     let user = Keypair::new();
     let challenger = Keypair::new();
     env.svm.airdrop(&user.pubkey(), 20_000_000_000).unwrap();
-    env.svm.airdrop(&challenger.pubkey(), 20_000_000_000).unwrap();
+    env.svm
+        .airdrop(&challenger.pubkey(), 20_000_000_000)
+        .unwrap();
 
     let bad_root: [u8; 32] = FIXTURE_INADMISSIBLE_H128[..32].try_into().unwrap();
     let bad_bundle_bytes = &FIXTURE_INADMISSIBLE_H128[32..];
@@ -1997,9 +2320,8 @@ fn rejects_dispute_on_open_or_already_slashed_job() {
         challenger.pubkey(),
         0,
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -2012,15 +2334,20 @@ fn rejects_dispute_on_open_or_already_slashed_job() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0x71; 32],
+
                 prompt_payload: b"audit1-framing-guard".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (responder_kp, _, _) = find_operator_by_pk(&env.operators, &job.committee[0]);
     let responder_pk = responder_kp.pubkey();
     let bystander_pk = Address::new_from_array(job.committee[1]);
@@ -2049,22 +2376,23 @@ fn rejects_dispute_on_open_or_already_slashed_job() {
     assert_eq!(token_balance(&env.svm, &challenger_dregg), 0);
 
     // 2. Responder posts response; framing innocent bystander `committee[1]` MUST fail!
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &responder_pk,
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 0,
                 gpu_worker: *responder_pk.as_array(),
                 settled_root: [0x72; 32],
                 response_is_cid: 0,
                 response_payload: b"forged-resp".to_vec(),
             },
-        )],
-        responder_kp,
-        &[responder_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, responder_kp, &[responder_kp])
+    };
     let bystander_before = OperatorBond::unpack(
         &env.svm
             .get_account(&operator_bond_pda(&env.program_id, &bystander_pk).0)
@@ -2082,7 +2410,12 @@ fn rejects_dispute_on_open_or_already_slashed_job() {
         &bystander_pk,
         Some((&challenger_dregg, &env.treasury_dregg_ta, &env.dregg_mint)),
     ));
-    let _ = send_tx_err(&mut env.svm, &bystander_slash_ixs, &challenger, &[&challenger]);
+    let _ = send_tx_err(
+        &mut env.svm,
+        &bystander_slash_ixs,
+        &challenger,
+        &[&challenger],
+    );
     let bystander_after = OperatorBond::unpack(
         &env.svm
             .get_account(&operator_bond_pda(&env.program_id, &bystander_pk).0)
@@ -2099,7 +2432,9 @@ fn rejects_dispute_on_open_or_already_slashed_job() {
         *bl = 99;
     }
     let oob_uploader = Keypair::new();
-    env.svm.airdrop(&oob_uploader.pubkey(), 5_000_000_000).unwrap();
+    env.svm
+        .airdrop(&oob_uploader.pubkey(), 5_000_000_000)
+        .unwrap();
     for ix in build_proof_upload_ixs(
         &env.program_id,
         &oob_uploader.pubkey(),
@@ -2132,13 +2467,25 @@ fn rejects_dispute_on_open_or_already_slashed_job() {
 fn rejects_unbond_slash_evasion() {
     // 1. Verify `init_config` rejects zero slash_bps, zero min_operator_bond, or short unbond_slots!
     {
-        let mut svm = LiteSVM::new();
+        let mut svm = dreggference_node::chain::LiteSvmChainClient::new().svm;
         let pid = Address::new_unique();
         svm.add_program_from_file(pid, sbf_so_path()).unwrap();
         let auth = Keypair::new();
         svm.airdrop(&auth.pubkey(), 10_000_000_000).unwrap();
+        let court = Address::new_unique();
+        svm.add_program_from_file(
+            court,
+            sbf_so_path().with_file_name("dreggference_col_dispute.so"),
+        )
+        .unwrap();
+        let data = dreggference_sdk::program_data_address(&pid);
+        let mut deployment = svm.get_account(&data).unwrap();
+        deployment.data[12] = 1;
+        deployment.data[13..45].copy_from_slice(auth.pubkey().as_ref());
+        svm.set_account(data, deployment).unwrap();
         for bad_args in [
             InitConfigArgs {
+                col_dispute_program_id: court.to_bytes(),
                 dregg_mint: DREGG_MINT,
                 builder_treasury: [0x11; 32],
                 gpu_bps: DEFAULT_GPU_BPS,
@@ -2153,6 +2500,7 @@ fn rejects_unbond_slash_evasion() {
                 dregg_decimals: DREGG_DECIMALS,
             },
             InitConfigArgs {
+                col_dispute_program_id: court.to_bytes(),
                 dregg_mint: DREGG_MINT,
                 builder_treasury: [0x11; 32],
                 gpu_bps: DEFAULT_GPU_BPS,
@@ -2167,6 +2515,7 @@ fn rejects_unbond_slash_evasion() {
                 dregg_decimals: DREGG_DECIMALS,
             },
             InitConfigArgs {
+                col_dispute_program_id: court.to_bytes(),
                 dregg_mint: DREGG_MINT,
                 builder_treasury: [0x11; 32],
                 gpu_bps: DEFAULT_GPU_BPS,
@@ -2224,9 +2573,8 @@ fn rejects_unbond_slash_evasion() {
         user.pubkey(),
         0,
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -2239,15 +2587,20 @@ fn rejects_unbond_slash_evasion() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0x83; 32],
+
                 prompt_payload: b"audit2-unbond-evasion".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     // Pick a 50k-$DREGG non-whale committee member for crisp 50% arithmetic (or read exact initial bond).
     let (evader_kp, evader_dregg_ta, _) = find_operator_by_pk(&env.operators, &job.committee[0]);
     let evader_pk = evader_kp.pubkey();
@@ -2257,19 +2610,26 @@ fn rejects_unbond_slash_evasion() {
         .bonded_amount;
 
     // Bundle `[post_response, request_unbond(initial_bond)]` in the exact same transaction!
-    let post_ix = ix_post_response(
-        &env.program_id,
+    let post_ix = attested_response(
+        &env,
         &evader_pk,
         &PostResponseArgs {
+            realm: 42,
+            target_episode: 7,
             job_id: 0,
             gpu_worker: *evader_pk.as_array(),
-            settled_root: [0x84; 32],
+            settled_root: certificate_core([[1; 32], [2; 32], [3; 32]], 42, 7).attestation_digest(),
             response_is_cid: 0,
             response_payload: b"hit-and-run".to_vec(),
         },
     );
     let unbond_ix = ix_request_unbond(&env.program_id, &evader_pk, initial_bond);
-    send_tx(&mut env.svm, &[post_ix, unbond_ix], evader_kp, &[evader_kp]);
+    send_tx(
+        &mut env.svm,
+        &[post_ix, vec![unbond_ix]].concat(),
+        evader_kp,
+        &[evader_kp],
+    );
 
     let mid_bond = OperatorBond::unpack(&env.svm.get_account(&bond_pda).unwrap().data).unwrap();
     assert_eq!(mid_bond.bonded_amount, 0);
@@ -2277,29 +2637,40 @@ fn rejects_unbond_slash_evasion() {
     assert!(mid_bond.locked_until_slot >= 450);
 
     // Premature withdrawal fails!
-    let w_ix = ix_withdraw_unbond(&env.program_id, &evader_pk, evader_dregg_ta, &env.dregg_mint);
+    let w_ix = ix_withdraw_unbond(
+        &env.program_id,
+        &evader_pk,
+        evader_dregg_ta,
+        &env.dregg_mint,
+    );
     let _ = send_tx_err(&mut env.svm, &[w_ix], evader_kp, &[evader_kp]);
 
     // Prompt owner opens erasure challenge -> operator refuses to answer -> slashed 50% of FULL vault!
-    send_tx(
-        &mut env.svm,
-        &[ix_challenge_erasure(
+    {
+        let instructions = (&[ix_challenge_erasure(
             &env.program_id,
             &user.pubkey(),
             0,
-            &evader_pk,
-            77,
-            3,
-        )],
-        &user,
-        &[&user],
-    );
+            &read_job(&env, 0).committee,
+        )])
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, &user, &[&user])
+    };
+    for pk in job
+        .committee
+        .iter()
+        .filter(|pk| *pk != evader_pk.as_array())
+    {
+        let signer = &find_operator_by_pk(&env.operators, pk).0;
+        let live = member_liveness(&env, &signer.pubkey(), 0, &[[1; 32], [2; 32], [3; 32]]);
+        send_tx(&mut env.svm, &live, signer, &[signer]);
+    }
     warp_slot(&mut env.svm, job.submit_slot + 305);
     let slash_ix = ix_slash_erasure_timeout(
         &env.program_id,
         &user.pubkey(),
         0,
-        &evader_pk,
+        &read_job(&env, 0).committee,
         &user_dregg,
         &env.treasury_dregg_ta,
         &env.dregg_mint,
@@ -2352,9 +2723,8 @@ fn rejects_toctou_buffer_mutation_and_cross_job_replay() {
     );
 
     // 1. Cross-job / wrong-statement replay: job 0 commits a different `settled_root` -> REJECTED!
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -2364,35 +2734,41 @@ fn rejects_toctou_buffer_mutation_and_cross_job_replay() {
             &SubmitPromptArgs {
                 model_id: 33,
                 mode: JobMode::EagerPqVfhe as u8,
-                escrow_amount: 1_000_000,
+                escrow_amount: 0,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0x92; 32],
+
                 prompt_payload: b"wrong-stmt-job".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job0 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job0 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job0.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m0_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 0,
                 gpu_worker: *m0_kp.pubkey().as_array(),
                 settled_root: [0xEE; 32], // Does NOT match FIXTURE_OLAB_R1 statement digest!
                 response_is_cid: 0,
                 response_payload: b"unverified-claim".to_vec(),
             },
-        )],
-        m0_kp,
-        &[m0_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m0_kp, &[m0_kp])
+    };
     for ix in build_proof_upload_ixs(
         &env.program_id,
         &user.pubkey(),
@@ -2407,9 +2783,8 @@ fn rejects_toctou_buffer_mutation_and_cross_job_replay() {
     let _ = send_tx_err(&mut env.svm, &step0_wrong, &user, &[&user]);
 
     // 2. Job 1 with matching `settled_root`: step 0 freezes ProofBuffer & pins `buffer_digest`!
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             1,
@@ -2419,35 +2794,41 @@ fn rejects_toctou_buffer_mutation_and_cross_job_replay() {
             &SubmitPromptArgs {
                 model_id: 33,
                 mode: JobMode::EagerPqVfhe as u8,
-                escrow_amount: 1_000_000,
+                escrow_amount: 0,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0x93; 32],
+
                 prompt_payload: b"toctou-guard-job".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job1 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 1).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job1 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 1).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (m1_kp, _, _) = find_operator_by_pk(&env.operators, &job1.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m1_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 1,
                 gpu_worker: *m1_kp.pubkey().as_array(),
                 settled_root: outer_lab_statement_digest(FIXTURE_OLAB_R1).unwrap(),
                 response_is_cid: 0,
                 response_payload: b"bound-resp".to_vec(),
             },
-        )],
-        m1_kp,
-        &[m1_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m1_kp, &[m1_kp])
+    };
     for ix in build_proof_upload_ixs(
         &env.program_id,
         &user.pubkey(),
@@ -2463,8 +2844,7 @@ fn rejects_toctou_buffer_mutation_and_cross_job_replay() {
     send_tx(&mut env.svm, &step_ixs, &user, &[&user]);
 
     let buf_addr = proof_buffer_pda(&env.program_id, 1, &user.pubkey()).0;
-    let buf_hdr =
-        ProofBufferHeader::unpack(&env.svm.get_account(&buf_addr).unwrap().data).unwrap();
+    let buf_hdr = ProofBufferHeader::unpack(&env.svm.get_account(&buf_addr).unwrap().data).unwrap();
     assert_eq!(buf_hdr.frozen, 1);
 
     let sealed = env.svm.get_account(&buf_addr).unwrap();
@@ -2538,9 +2918,8 @@ fn rejects_unauthenticated_or_unchained_erasure_receipt() {
     );
 
     // Job 0: verify third-party erasure DoS is blocked AND expired challenge window is blocked!
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -2553,50 +2932,74 @@ fn rejects_unauthenticated_or_unchained_erasure_receipt() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0xA5; 32],
+
                 prompt_payload: b"erasure-auth-job0".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job0 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job0 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let prev_commits = [[0x21u8; 32], [0x22u8; 32], [0x23u8; 32]];
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job0.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m0_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 0,
                 gpu_worker: *m0_kp.pubkey().as_array(),
-                settled_root: settled_commits_root(&prev_commits),
+                settled_root: certificate_core(prev_commits, 42, 7).attestation_digest(),
                 response_is_cid: 0,
                 response_payload: b"resp0".to_vec(),
             },
-        )],
-        m0_kp,
-        &[m0_kp],
-    );
-    let target0 = Address::new_from_array(job0.committee[0]);
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m0_kp, &[m0_kp])
+    };
 
     // 1. Third-party `outsider` != `job.user` cannot open an erasure challenge!
-    let outsider_chal = ix_challenge_erasure(&env.program_id, &outsider.pubkey(), 0, &target0, 42, 7);
+    let outsider_chal = ix_challenge_erasure(
+        &env.program_id,
+        &outsider.pubkey(),
+        0,
+        &read_job(&env, 0).committee,
+    );
     let _ = send_tx_err(&mut env.svm, &[outsider_chal], &outsider, &[&outsider]);
 
     // 2. Prompt owner cannot open an erasure challenge AFTER `challenge_window_slots`!
-    let job0_resp =
-        PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 0).0).unwrap().data)
-            .unwrap();
+    let job0_resp = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 0).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     warp_slot(&mut env.svm, job0_resp.response_slot + 150);
-    let late_chal = ix_challenge_erasure(&env.program_id, &user.pubkey(), 0, &target0, 42, 7);
+    let late_chal = ix_challenge_erasure(
+        &env.program_id,
+        &user.pubkey(),
+        0,
+        &read_job(&env, 0).committee,
+    );
     let _ = send_tx_err(&mut env.svm, &[late_chal], &user, &[&user]);
 
     // Rewind within window & open legitimate challenge on Job 0:
     warp_slot(&mut env.svm, job0_resp.response_slot + 10);
-    let ok_chal = ix_challenge_erasure(&env.program_id, &user.pubkey(), 0, &target0, 42, 7);
+    let ok_chal = ix_challenge_erasure(
+        &env.program_id,
+        &user.pubkey(),
+        0,
+        &read_job(&env, 0).committee,
+    );
     send_tx(&mut env.svm, &[ok_chal], &user, &[&user]);
 
     // 3a. Synthetic linear forgery `pi[2][k] = -(pi[0][k] + pi[1][k])` signed by rogue keys -> REJECTED!
@@ -2629,20 +3032,27 @@ fn rejects_unauthenticated_or_unchained_erasure_receipt() {
     };
     assert!(syn_core.verify_algebraic_core_only().is_ok());
     let syn_rogue = syn_core.attest_with_signing_keys(prev_commits, &[&rogue0, &rogue1, &rogue2]);
-    for up_ix in build_erasure_receipt_upload_ixs(
-        &env.program_id,
-        &m0_kp.pubkey(),
-        0,
-        &syn_rogue.to_bytes(),
-    ) {
+    for up_ix in
+        build_erasure_receipt_upload_ixs(&env.program_id, &m0_kp.pubkey(), 0, &syn_rogue.to_bytes())
+    {
         send_tx(&mut env.svm, &[up_ix], m0_kp, &[m0_kp]);
     }
     let mut sub_rec_ixs = compute_budget_ixs(1_400_000, 262_144).to_vec();
-    sub_rec_ixs.push(ix_submit_erasure_receipt(&env.program_id, &m0_kp.pubkey(), 0));
+    sub_rec_ixs.push(ix_submit_erasure_receipt(
+        &env.program_id,
+        &m0_kp.pubkey(),
+        0,
+        &read_job(&env, 0).committee,
+    ));
     let _ = send_tx_err(&mut env.svm, &sub_rec_ixs, m0_kp, &[m0_kp]);
     send_tx(
         &mut env.svm,
-        &[ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0, false)],
+        &[ix_close_proof_buffer(
+            &env.program_id,
+            &m0_kp.pubkey(),
+            0,
+            false,
+        )],
         m0_kp,
         &[m0_kp],
     );
@@ -2666,7 +3076,12 @@ fn rejects_unauthenticated_or_unchained_erasure_receipt() {
     let _ = send_tx_err(&mut env.svm, &sub_rec_ixs, m0_kp, &[m0_kp]);
     send_tx(
         &mut env.svm,
-        &[ix_close_proof_buffer(&env.program_id, &m0_kp.pubkey(), 0, false)],
+        &[ix_close_proof_buffer(
+            &env.program_id,
+            &m0_kp.pubkey(),
+            0,
+            false,
+        )],
         m0_kp,
         &[m0_kp],
     );
@@ -2674,9 +3089,8 @@ fn rejects_unauthenticated_or_unchained_erasure_receipt() {
     // 3c. Stale state replay (`commits[0] == prev_commits[0]` even when anchored & signed by all 3!) -> REJECTED!
     let core_parsed = ErasureReceipt::from_core_bytes(FIXTURE_ERASURE).unwrap();
     let stale_prev = [core_parsed.commits[0], [0x52u8; 32], [0x53u8; 32]];
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_token(
+    {
+        let instructions = (&[ix_submit_prompt_token(
             &env.program_id,
             &user.pubkey(),
             1,
@@ -2689,55 +3103,66 @@ fn rejects_unauthenticated_or_unchained_erasure_receipt() {
                 escrow_amount: 1_000_000,
                 payment_decimals: USDC_DECIMALS,
                 prompt_is_cid: 0,
-                slot_entropy: [0xA6; 32],
+
                 prompt_payload: b"stale-replay-job1".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
-    let job1 = PromptJob::unpack(&env.svm.get_account(&job_pda(&env.program_id, 1).0).unwrap().data)
-        .unwrap();
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
+    let job1 = PromptJob::unpack(
+        &env.svm
+            .get_account(&job_pda(&env.program_id, 1).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
     let (m1_kp, _, _) = find_operator_by_pk(&env.operators, &job1.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m1_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 1,
                 gpu_worker: *m1_kp.pubkey().as_array(),
-                settled_root: settled_commits_root(&stale_prev),
+                settled_root: certificate_core(stale_prev, 42, 7).attestation_digest(),
                 response_is_cid: 0,
                 response_payload: b"resp1".to_vec(),
             },
-        )],
-        m1_kp,
-        &[m1_kp],
-    );
-    let target1 = Address::new_from_array(job1.committee[0]);
-    send_tx(
-        &mut env.svm,
-        &[ix_challenge_erasure(&env.program_id, &user.pubkey(), 1, &target1, 42, 7)],
-        &user,
-        &[&user],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m1_kp, &[m1_kp])
+    };
+    {
+        let instructions = (&[ix_challenge_erasure(
+            &env.program_id,
+            &user.pubkey(),
+            1,
+            &read_job(&env, 1).committee,
+        )])
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, &user, &[&user])
+    };
     let stale_rec = attest_erasure_core_for_committee(
         FIXTURE_ERASURE,
         stale_prev,
         &env.operators,
         &job1.committee,
     );
-    for up_ix in build_erasure_receipt_upload_ixs(
-        &env.program_id,
-        &m1_kp.pubkey(),
-        1,
-        &stale_rec.to_bytes(),
-    ) {
+    for up_ix in
+        build_erasure_receipt_upload_ixs(&env.program_id, &m1_kp.pubkey(), 1, &stale_rec.to_bytes())
+    {
         send_tx(&mut env.svm, &[up_ix], m1_kp, &[m1_kp]);
     }
     let mut sub_rec1 = compute_budget_ixs(1_400_000, 262_144).to_vec();
-    sub_rec1.push(ix_submit_erasure_receipt(&env.program_id, &m1_kp.pubkey(), 1));
+    sub_rec1.push(ix_submit_erasure_receipt(
+        &env.program_id,
+        &m1_kp.pubkey(),
+        1,
+        &read_job(&env, 1).committee,
+    ));
     let _ = send_tx_err(&mut env.svm, &sub_rec1, m1_kp, &[m1_kp]);
 }
 
@@ -2768,9 +3193,8 @@ fn rejects_native_sol_self_aliasing_in_settle_job() {
         &env.authority,
         &[&env.authority],
     );
-    send_tx(
-        &mut env.svm,
-        &[ix_submit_prompt_sol(
+    {
+        let instructions = (&[ix_submit_prompt_sol(
             &env.program_id,
             &user.pubkey(),
             0,
@@ -2780,35 +3204,36 @@ fn rejects_native_sol_self_aliasing_in_settle_job() {
                 escrow_amount: 1_000_000_000,
                 payment_decimals: 9,
                 prompt_is_cid: 0,
-                slot_entropy: [0xB6; 32],
+
                 prompt_payload: b"sol-self-alias-guard".to_vec(),
             },
-        )],
-        &user,
-        &[&user],
-    );
+        )])
+            .to_vec();
+        send_and_assign(&mut env.svm, &instructions, &user, &[&user])
+    };
 
     let job_addr = job_pda(&env.program_id, 0).0;
     let job = PromptJob::unpack(&env.svm.get_account(&job_addr).unwrap().data).unwrap();
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job.committee[0]);
 
     // Malicious responder sets `gpu_worker = job_pda` to attempt lamport self-aliasing at settlement!
-    send_tx(
-        &mut env.svm,
-        &[ix_post_response(
-            &env.program_id,
+    {
+        let instructions = (&attested_response(
+            &env,
             &m0_kp.pubkey(),
             &PostResponseArgs {
+                realm: 42,
+                target_episode: 7,
                 job_id: 0,
                 gpu_worker: *job_addr.as_array(),
                 settled_root: [0xB7; 32],
                 response_is_cid: 0,
                 response_payload: b"self-alias".to_vec(),
             },
-        )],
-        m0_kp,
-        &[m0_kp],
-    );
+        ))
+            .to_vec();
+        send_tx(&mut env.svm, &instructions, m0_kp, &[m0_kp])
+    };
 
     warp_slot(&mut env.svm, job.submit_slot + 200);
     let cfg_bytes = env
@@ -2833,4 +3258,604 @@ fn rejects_native_sol_self_aliasing_in_settle_job() {
         &treasury.pubkey(),
     );
     let _ = send_tx_err(&mut env.svm, &[settle_alias_ix], &user, &[&user]);
+}
+
+fn open_sol_job(env: &mut TestEnv, user: &Keypair) -> PromptJob {
+    let register = ix_register_model(
+        &env.program_id,
+        &env.authority.pubkey(),
+        &RegisterModelArgs {
+            model_id: 9,
+            ptq1_merkle_root: [9; 32],
+            dim_m: 1,
+            dim_k: 5120,
+            dim_n: 128,
+            dim_r: 128,
+            creator_royalty_pubkey: *user.pubkey().as_array(),
+            royalty_bps: 0,
+            block_admissible_flag: 1,
+        },
+    );
+    send_tx(&mut env.svm, &[register], &env.authority, &[&env.authority]);
+    env.svm.airdrop(&user.pubkey(), 1_000_000_000).unwrap();
+    let submit = ix_submit_prompt_sol(
+        &env.program_id,
+        &user.pubkey(),
+        0,
+        &SubmitPromptArgs {
+            model_id: 9,
+            mode: 0,
+            escrow_amount: 1_234_567,
+            payment_decimals: 9,
+            prompt_is_cid: 1,
+            prompt_payload: vec![4; 32],
+        },
+    );
+    send_tx(&mut env.svm, &[submit], user, &[user]);
+    read_job(env, 0)
+}
+
+fn assign(env: &mut TestEnv, user: &Keypair, job: &PromptJob) -> PromptJob {
+    env.svm.warp_to_slot(job.submit_slot + 3);
+    let ix = dreggference_sdk::ix_assign_committee(&env.program_id, job.job_id);
+    send_tx(&mut env.svm, &[ix], user, &[user]);
+    read_job(env, job.job_id)
+}
+
+fn response_args(job: &PromptJob) -> PostResponseArgs {
+    PostResponseArgs {
+        job_id: job.job_id,
+        gpu_worker: job.committee[0],
+        settled_root: certificate_core([[1; 32], [2; 32], [3; 32]], job.job_id, job.job_id)
+            .attestation_digest(),
+        response_is_cid: 1,
+        response_payload: vec![5; 32],
+        realm: job.job_id,
+        target_episode: job.job_id,
+    }
+}
+
+#[test]
+fn funded_eager_submission_is_rejected_before_funds_move() {
+    let mut env = setup_env();
+    let user = Keypair::new();
+    open_sol_job(&mut env, &user);
+    let before = env.svm.get_balance(&user.pubkey()).unwrap();
+    let ix = ix_submit_prompt_sol(
+        &env.program_id,
+        &user.pubkey(),
+        1,
+        &SubmitPromptArgs {
+            model_id: 9,
+            mode: JobMode::EagerPqVfhe as u8,
+            escrow_amount: 123,
+            payment_decimals: 9,
+            prompt_is_cid: 0,
+            prompt_payload: vec![1; 4],
+        },
+    );
+    send_tx_err(
+        &mut env.svm,
+        &[ix],
+        &env.authority,
+        &[&env.authority, &user],
+    );
+    assert_eq!(env.svm.get_balance(&user.pubkey()).unwrap(), before);
+}
+
+#[test]
+fn rejects_grinded_committee_selection() {
+    let mut env = setup_env();
+    let user = Keypair::new();
+    let job = open_sol_job(&mut env, &user);
+    assert_eq!(job.committee, [[0; 32]; 3]);
+    let ix = dreggference_sdk::ix_assign_committee(&env.program_id, 0);
+    send_tx_err(&mut env.svm, std::slice::from_ref(&ix), &user, &[&user]);
+    env.svm.warp_to_slot(job.submit_slot + 3);
+    let mut extra = ix.clone();
+    extra.data.extend_from_slice(&[1; 32]);
+    send_tx_err(&mut env.svm, &[extra], &user, &[&user]);
+    let mut substituted = ix.clone();
+    substituted.accounts[1].pubkey = user.pubkey();
+    send_tx_err(&mut env.svm, &[substituted], &user, &[&user]);
+    send_tx(&mut env.svm, std::slice::from_ref(&ix), &user, &[&user]);
+    let chosen = read_job(&env, 0).committee;
+    send_tx_err(&mut env.svm, &[ix], &user, &[&user]);
+    assert_eq!(read_job(&env, 0).committee, chosen);
+}
+
+#[test]
+fn rejects_single_custodian_post_response() {
+    let mut env = setup_env();
+    let user = Keypair::new();
+    let open = open_sol_job(&mut env, &user);
+    let job = assign(&mut env, &user, &open);
+    let member = &find_operator_by_pk(&env.operators, &job.committee[0]).0;
+    let args = response_args(&job);
+    let pair = attested_response(&env, &member.pubkey(), &args);
+    send_tx_err(&mut env.svm, &pair[1..], member, &[member]);
+    let mut other = args.clone();
+    other.realm += 1;
+    let different = ix_post_response(&env.program_id, &member.pubkey(), &other, &job.committee);
+    send_tx_err(
+        &mut env.svm,
+        &[pair[0].clone(), different],
+        member,
+        &[member],
+    );
+    assert_eq!(read_job(&env, 0).status, JobStatus::Open as u8);
+    send_tx(&mut env.svm, &pair, member, &[member]);
+}
+
+fn challenged_job(env: &mut TestEnv, user: &Keypair) -> PromptJob {
+    let open = open_sol_job(env, user);
+    let job = assign(env, user, &open);
+    let member = &find_operator_by_pk(&env.operators, &job.committee[0]).0;
+    let pair = attested_response(env, &member.pubkey(), &response_args(&job));
+    send_tx(&mut env.svm, &pair, member, &[member]);
+    let ch = ix_challenge_erasure(&env.program_id, &user.pubkey(), 0, &job.committee);
+    send_tx(&mut env.svm, &[ch], user, &[user]);
+    read_job(env, 0)
+}
+
+fn read_member(env: &TestEnv, pk: &[u8; 32]) -> OperatorBond {
+    OperatorBond::unpack(
+        &env.svm
+            .get_account(&operator_bond_pda(&env.program_id, &Address::new_from_array(*pk)).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap()
+}
+
+#[test]
+fn locks_all_three_committee_bonds_during_challenge() {
+    let mut env = setup_env();
+    let user = Keypair::new();
+    let job = challenged_job(&mut env, &user);
+    for pk in &job.committee {
+        let bond = read_member(&env, pk);
+        assert_eq!(bond.active_challenges, 1);
+        assert!(bond.locked_until_slot >= job.erasure_challenge_slot + 300);
+    }
+}
+
+#[test]
+fn honest_custodian_self_exonerates_when_peer_withholds() {
+    let mut env = setup_env();
+    let user = Keypair::new();
+    let job = challenged_job(&mut env, &user);
+    let before = job.committee.map(|pk| read_member(&env, &pk).bonded_amount);
+    for pk in &job.committee[..2] {
+        let member = &find_operator_by_pk(&env.operators, pk).0;
+        let wrong = member_liveness(&env, &member.pubkey(), 0, &[[8; 32]; 3]);
+        send_tx_err(&mut env.svm, &wrong, member, &[member]);
+        let live = member_liveness(&env, &member.pubkey(), 0, &[[1; 32], [2; 32], [3; 32]]);
+        send_tx(&mut env.svm, &live, member, &[member]);
+        send_tx_err(&mut env.svm, &live, member, &[member]);
+    }
+    let bounty = create_token_account(
+        &mut env.svm,
+        token_2022_program_address(),
+        env.dregg_mint,
+        user.pubkey(),
+        0,
+    );
+    env.svm.warp_to_slot(job.erasure_challenge_slot + 300);
+    let timeout = ix_slash_erasure_timeout(
+        &env.program_id,
+        &user.pubkey(),
+        0,
+        &job.committee,
+        &bounty,
+        &env.treasury_dregg_ta,
+        &env.dregg_mint,
+    );
+    send_tx(&mut env.svm, &[timeout], &env.authority, &[&env.authority]);
+    for (i, pk) in job.committee.iter().enumerate() {
+        let bond = read_member(&env, pk);
+        assert_eq!(bond.active_challenges, 0);
+        assert_eq!(
+            bond.bonded_amount,
+            if i == 2 {
+                before[i] - before[i] / 2
+            } else {
+                before[i]
+            }
+        );
+    }
+    assert_eq!(read_job(&env, 0).status, JobStatus::Slashed as u8);
+}
+
+#[test]
+fn empty_bond_timeout_refunds_and_three_individual_signatures_finalize() {
+    for all_answered in [false, true] {
+        let mut env = setup_env();
+        let user = Keypair::new();
+        let job = challenged_job(&mut env, &user);
+        let last = Address::new_from_array(job.committee[2]);
+        if !all_answered {
+            // Another liability on an overlapping job exhausted this operator's vault.
+            let address = operator_bond_pda(&env.program_id, &last).0;
+            let mut account = env.svm.get_account(&address).unwrap();
+            let mut bond = OperatorBond::unpack(&account.data).unwrap();
+            let vault = Address::new_from_array(bond.vault);
+            let mut token = env.svm.get_account(&vault).unwrap();
+            token.data[64..72].copy_from_slice(&0u64.to_le_bytes());
+            env.svm.set_account(vault, token).unwrap();
+            bond.bonded_amount = 0;
+            bond.unbonding_amount = 0;
+            bond.active = 0;
+            bond.reputation_weight = 0;
+            bond.pack(&mut account.data).unwrap();
+            env.svm.set_account(address, account).unwrap();
+        }
+        for pk in job.committee.iter().take(if all_answered { 3 } else { 2 }) {
+            let member = &find_operator_by_pk(&env.operators, pk).0;
+            let ix = member_liveness(
+                &env,
+                &member.pubkey(),
+                job.job_id,
+                &[[1; 32], [2; 32], [3; 32]],
+            );
+            send_tx(&mut env.svm, &ix, member, &[member]);
+        }
+        let bounty = create_token_account(
+            &mut env.svm,
+            token_2022_program_address(),
+            env.dregg_mint,
+            user.pubkey(),
+            0,
+        );
+        env.svm.warp_to_slot(job.erasure_challenge_slot + 300);
+        let timeout = ix_slash_erasure_timeout(
+            &env.program_id,
+            &user.pubkey(),
+            job.job_id,
+            &job.committee,
+            &bounty,
+            &env.treasury_dregg_ta,
+            &env.dregg_mint,
+        );
+        if all_answered {
+            let j = read_job(&env, 0);
+            assert_eq!(j.status, JobStatus::Responded as u8);
+            assert_eq!(j.erasure_resolved, 1);
+            assert_eq!(
+                j.settled_root,
+                settled_commits_root(&certificate_core([[1; 32], [2; 32], [3; 32]], 0, 0).commits)
+            );
+            send_tx_err(&mut env.svm, &[timeout], &env.authority, &[&env.authority]);
+            continue;
+        }
+        send_tx(&mut env.svm, &[timeout], &env.authority, &[&env.authority]);
+        let before = env.svm.get_balance(&user.pubkey()).unwrap();
+        let refund = dreggference_sdk::ix_refund_slashed_job(
+            &env.program_id,
+            &user.pubkey(),
+            job.job_id,
+            None,
+        );
+        send_tx(
+            &mut env.svm,
+            &[refund],
+            &env.authority,
+            &[&env.authority, &user],
+        );
+        assert_eq!(
+            env.svm.get_balance(&user.pubkey()).unwrap() - before,
+            job.escrow_amount
+        );
+        assert_eq!(token_balance(&env.svm, &bounty), 0);
+        assert!(job
+            .committee
+            .iter()
+            .all(|pk| read_member(&env, pk).active_challenges == 0));
+    }
+}
+
+#[test]
+fn expired_open_job_returns_full_principal_once() {
+    let mut env = setup_env();
+    let user = Keypair::new();
+    let job = open_sol_job(&mut env, &user);
+    let cancel = dreggference_sdk::ix_cancel_expired_job(&env.program_id, &user.pubkey(), 0, None);
+    env.svm
+        .warp_to_slot(job.submit_slot + dreggference_wire::protocol::JOB_EXPIRY_SLOTS);
+    send_tx_err(
+        &mut env.svm,
+        std::slice::from_ref(&cancel),
+        &env.authority,
+        &[&env.authority, &user],
+    );
+    env.svm
+        .warp_to_slot(job.submit_slot + dreggference_wire::protocol::JOB_EXPIRY_SLOTS + 1);
+    let before = env.svm.get_balance(&user.pubkey()).unwrap();
+    send_tx(
+        &mut env.svm,
+        std::slice::from_ref(&cancel),
+        &env.authority,
+        &[&env.authority, &user],
+    );
+    assert_eq!(
+        env.svm.get_balance(&user.pubkey()).unwrap() - before,
+        job.escrow_amount
+    );
+    send_tx_err(
+        &mut env.svm,
+        &[cancel],
+        &env.authority,
+        &[&env.authority, &user],
+    );
+    let addr = job_pda(&env.program_id, 0).0;
+    let rent = env.svm.get_balance(&addr).unwrap();
+    let before = env.svm.get_balance(&user.pubkey()).unwrap();
+    let close = dreggference_sdk::ix_close_job(&env.program_id, &user.pubkey(), 0, None);
+    send_tx(
+        &mut env.svm,
+        &[close],
+        &env.authority,
+        &[&env.authority, &user],
+    );
+    assert_eq!(env.svm.get_balance(&user.pubkey()).unwrap() - before, rent);
+    assert_eq!(env.svm.get_balance(&addr).unwrap_or(0), 0);
+}
+
+/// Import all 40 openings in the column court, adjudicate a disputed cell, and
+/// consume the resulting court-owned account in the payment program.
+#[test]
+fn consumes_matching_column_court_verdict_once() {
+    fn hex(s: &str) -> Vec<u8> {
+        s.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+    let mut env = setup_env();
+    let court = env.court_id;
+
+    let user = Keypair::new();
+    env.svm.airdrop(&user.pubkey(), 5_000_000_000).unwrap();
+    let model_root: [u8; 32] =
+        hex("65a1a2f622f67a59390dcce1e8a7c9ea99f8ef1e7983b6af1988aa50ee3c7f3c")
+            .try_into()
+            .unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../dreggference-col-dispute/tests/fixtures/bonsai_matrix.json"
+    ))
+    .unwrap();
+    let input = hex(fixture["input_root"].as_str().unwrap());
+    let output = hex(fixture["forged"]["root"].as_str().unwrap());
+    let register = ix_register_model(
+        &env.program_id,
+        &env.authority.pubkey(),
+        &RegisterModelArgs {
+            model_id: 9,
+            ptq1_merkle_root: model_root,
+            dim_m: 4,
+            dim_k: 5120,
+            dim_n: 34816,
+            dim_r: 128,
+            creator_royalty_pubkey: *user.pubkey().as_array(),
+            royalty_bps: 0,
+            block_admissible_flag: 1,
+        },
+    );
+    send_tx(&mut env.svm, &[register], &env.authority, &[&env.authority]);
+    let submit = ix_submit_prompt_sol(
+        &env.program_id,
+        &user.pubkey(),
+        0,
+        &SubmitPromptArgs {
+            model_id: 9,
+            mode: 0,
+            escrow_amount: 2_000_000,
+            payment_decimals: 9,
+            prompt_is_cid: 1,
+            prompt_payload: input.clone(),
+        },
+    );
+    send_and_assign(&mut env.svm, &[submit], &user, &[&user]);
+    let job = read_job(&env, 0);
+    let member = find_operator_by_pk(&env.operators, &job.committee[0])
+        .0
+        .insecure_clone();
+    let mut args = response_args(&job);
+    args.response_payload = output.clone();
+    let post = attested_response(&env, &member.pubkey(), &args);
+    send_tx(&mut env.svm, &post, &member, &[&member]);
+
+    let case = Keypair::new();
+    let cache = Keypair::new();
+    for (key, len) in [(&case, 198), (&cache, 1205)] {
+        let create = solana_system_interface::instruction::create_account(
+            &user.pubkey(),
+            &key.pubkey(),
+            50_000_000,
+            len,
+            &court,
+        );
+        send_tx(&mut env.svm, &[create], &user, &[&user, key]);
+    }
+    let rw = |key, sign| AccountMeta::new(key, sign);
+    let ro = |key, sign| AccountMeta::new_readonly(key, sign);
+    let ix = |accounts, data| Instruction {
+        program_id: court,
+        accounts,
+        data,
+    };
+    let open_case = dreggference_sdk::ix_open_column_case(
+        &env.program_id,
+        &court,
+        &job,
+        &case.pubkey(),
+        &user.pubkey(),
+    );
+    send_tx(&mut env.svm, &[open_case], &user, &[&user, &case]);
+    let job = read_job(&env, 0);
+    assert!(job
+        .committee
+        .iter()
+        .all(|pk| read_member(&env, pk).active_challenges == 1));
+    env.svm.warp_to_slot(job.column_deadline + 1);
+    let cfg = dreggference_wire::protocol::ProtocolConfig::unpack(
+        &env.svm
+            .get_account(&dreggference_sdk::config_pda(&env.program_id).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
+    let close = ix(
+        vec![
+            rw(case.pubkey(), true),
+            rw(user.pubkey(), false),
+            ro(job_pda(&env.program_id, 0).0, false),
+        ],
+        vec![5],
+    );
+    send_tx_err(
+        &mut env.svm,
+        std::slice::from_ref(&close),
+        &user,
+        &[&user, &case],
+    );
+    let mut abandoned = env.svm.clone();
+    let release = dreggference_sdk::ix_release_column_case(&env.program_id, &job);
+    send_tx(&mut abandoned, &[release], &user, &[&user]);
+    for member in &job.committee {
+        let bond = operator_bond_pda(&env.program_id, &Address::new_from_array(*member)).0;
+        assert_eq!(
+            OperatorBond::unpack(&abandoned.get_account(&bond).unwrap().data)
+                .unwrap()
+                .active_challenges,
+            0
+        );
+    }
+    let settlement = ix_settle_job_sol(
+        &env.program_id,
+        job.model_id,
+        job.job_id,
+        &Address::new_from_array(job.gpu_worker),
+        &job.committee.map(Address::new_from_array),
+        &Address::new_from_array(cfg.builder_treasury),
+        &user.pubkey(),
+    );
+    send_tx_err(&mut env.svm, &[settlement], &user, &[&user]);
+    let data = [
+        &[2][..],
+        &model_root,
+        &34816u32.to_le_bytes(),
+        &30592u32.to_le_bytes(),
+    ]
+    .concat();
+    send_tx(
+        &mut env.svm,
+        &[ix(vec![rw(cache.pubkey(), true)], data)],
+        &user,
+        &[&user, &cache],
+    );
+    let tiles =
+        include_bytes!("../../dreggference-col-dispute/tests/fixtures/bonsai_tiles.bin").to_vec();
+    let mut witness =
+        include_bytes!("../../dreggference-col-dispute/tests/fixtures/bonsai_rows.i40")[..25600]
+            .to_vec();
+    witness.extend(
+        fixture["forged"]["cells"][0]["value"]
+            .as_u64()
+            .unwrap()
+            .to_le_bytes(),
+    );
+    witness.extend(hex(fixture["rows"][0].as_str().unwrap()));
+    witness.extend(hex(fixture["forged"]["cells"][0]["path"].as_str().unwrap()));
+    let [tile_buffer, cell_buffer] = [tiles, witness].map(|data| {
+        let key = Address::new_unique();
+        env.svm
+            .set_account(
+                key,
+                Account {
+                    lamports: 2_000_000_000,
+                    data,
+                    owner: Address::default(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        key
+    });
+    for group in 0..40u32 {
+        let data = [&[3][..], &(group * 4160).to_le_bytes()].concat();
+        let mut verify = compute_budget_ixs(500_000, 32768).to_vec();
+        verify.push(ix(
+            vec![rw(cache.pubkey(), false), ro(tile_buffer, false)],
+            data,
+        ));
+        send_tx(&mut env.svm, &verify, &user, &[&user]);
+    }
+    let bounty = create_token_account(
+        &mut env.svm,
+        token_2022_program_address(),
+        env.dregg_mint,
+        user.pubkey(),
+        0,
+    );
+    let consume = dreggference_sdk::ix_slash_from_col_dispute(
+        &env.program_id,
+        &job,
+        &case.pubkey(),
+        &user.pubkey(),
+        &bounty,
+        &env.treasury_dregg_ta,
+        &env.dregg_mint,
+    );
+    send_tx_err(
+        &mut env.svm,
+        std::slice::from_ref(&consume),
+        &user,
+        &[&user],
+    );
+    send_tx(
+        &mut env.svm,
+        &[ix(
+            vec![
+                rw(case.pubkey(), false),
+                ro(cache.pubkey(), false),
+                ro(cell_buffer, false),
+            ],
+            vec![4, 0, 0, 0, 0, 0, 0, 0, 0],
+        )],
+        &user,
+        &[&user],
+    );
+    let release = dreggference_sdk::ix_release_column_case(&env.program_id, &job);
+    send_tx_err(&mut env.svm, &[release], &user, &[&user]);
+    let judged = env.svm.get_account(&case.pubkey()).unwrap();
+    assert_eq!(judged.data[141], 3);
+    let fake = Address::new_unique();
+    for (owner, other_job) in [(Address::default(), false), (court, true)] {
+        let mut unrelated = judged.clone();
+        unrelated.owner = owner;
+        if other_job {
+            unrelated.data[166] ^= 1;
+        }
+        env.svm.set_account(fake, unrelated).unwrap();
+        let mut wrong = consume.clone();
+        wrong.accounts[11].pubkey = fake;
+        send_tx_err(&mut env.svm, &[wrong], &user, &[&user]);
+    }
+    send_tx(
+        &mut env.svm,
+        std::slice::from_ref(&consume),
+        &user,
+        &[&user],
+    );
+    assert_eq!(read_job(&env, 0).status, JobStatus::Slashed as u8);
+    assert!(job.committee.iter().all(|pk| {
+        let b = read_member(&env, pk);
+        b.active_challenges == 0 && b.slashed_count == 1
+    }));
+    send_tx(&mut env.svm, &[close], &user, &[&user, &case]);
+    assert_eq!(env.svm.get_balance(&case.pubkey()).unwrap_or(0), 0);
+    assert!(token_balance(&env.svm, &bounty) > 0);
+    send_tx_err(&mut env.svm, &[consume], &user, &[&user]);
 }

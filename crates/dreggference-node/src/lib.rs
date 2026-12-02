@@ -6,7 +6,7 @@ pub mod admissibility;
 pub mod chain;
 pub mod crypto;
 pub mod custodian;
-pub mod erasure_engine;
+pub mod custody_mesh;
 pub mod hrw;
 pub mod inference;
 pub mod peer_net;
@@ -17,6 +17,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum NodeError {
+    #[error("conflicting packet for an occupied slot")]
+    ConflictingPacket,
     #[error("chain error: {0}")]
     Chain(#[from] chain::ChainError),
     #[error("crypto error: {0}")]

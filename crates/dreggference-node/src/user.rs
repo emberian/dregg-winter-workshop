@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! User client for `dreggference`:
-//! - Encrypts prompts directly to the active 3-custodian committee pubkeys (`3-of-3` X25519 + TurboSHAKE256 AEAD)
-//! - Submits `SubmitPrompt` (`Optimistic` or `EagerPqVfhe`) with native SOL or SPL / Token-2022 escrow
-//! - Polls for `PostResponse` and decrypts & authenticates the exact completion
-//! - Optionally opens an `ErasureChallenge` (`688 B` `ErasureReceipt`) or settles completed jobs.
+//! Owner-side escrow, prompt encryption, authenticated custody, erasure and settlement.
 
 use std::time::{Duration, Instant};
 
@@ -12,16 +8,14 @@ use dreggference_sdk::{
     ix_submit_prompt_token,
 };
 use dreggference_wire::protocol::{
-    JobMode, JobStatus, PromptJob, SubmitPromptArgs, MAX_INLINE_PAYLOAD, NATIVE_SOL_MINT,
+    JobMode, JobStatus, PromptJob, SubmitPromptArgs, NATIVE_SOL_MINT,
 };
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 
 use crate::chain::{ChainClient, TxReceipt};
-use crate::crypto::{
-    decrypt_response_as_user, derive_ephem_secret, encrypt_prompt_for_committee, ResponseCiphertext,
-};
+use crate::crypto::{decrypt_response_as_user, ResponseCiphertext};
 use crate::NodeError;
 
 /// Payment configuration for `SubmitPrompt`.
@@ -39,12 +33,62 @@ pub enum PaymentSource {
     },
 }
 
-/// Result of submitting an encrypted confidential prompt on-chain.
-#[derive(Clone, Debug)]
+/// The owner retains the ciphertext. Its one-time key moves into private custody.
+pub struct SealedPrompt {
+    pub ciphertext: Vec<u8>,
+    key: Option<zeroize::Zeroizing<[u8; 32]>>,
+}
+
+impl SealedPrompt {
+    fn seal(
+        program: &Address,
+        user: &Address,
+        model: u64,
+        prompt: &[u8],
+    ) -> Result<Self, NodeError> {
+        use chacha20poly1305::{
+            aead::{Aead, Payload},
+            KeyInit, XChaCha20Poly1305,
+        };
+        use rand_core::{OsRng, RngCore};
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        let mut nonce = [0u8; 24];
+        OsRng.fill_bytes(&mut *key);
+        OsRng.fill_bytes(&mut nonce);
+        let aad = [
+            b"dreggference/private-text/v3".as_slice(),
+            program.as_ref(),
+            user.as_ref(),
+            &model.to_le_bytes(),
+        ]
+        .concat();
+        let encrypted = XChaCha20Poly1305::new((&*key).into())
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    aad: &aad,
+                    msg: prompt,
+                },
+            )
+            .map_err(|_| NodeError::Erasure("prompt sealing failed".into()))?;
+        Ok(Self {
+            ciphertext: [nonce.as_slice(), &encrypted].concat(),
+            key: Some(key),
+        })
+    }
+
+    pub fn commitment(&self) -> [u8; 32] {
+        let mut h = dreggference_wire::keccak::TurboShake256::new(0x41);
+        h.absorb(b"dreggference/sealed-prompt/v3")
+            .absorb(&self.ciphertext);
+        h.digest32()
+    }
+}
 pub struct SubmittedPrompt {
     pub job_id: u64,
     pub committee: [[u8; 32]; 3],
     pub receipt: TxReceipt,
+    pub sealed_prompt: Option<SealedPrompt>,
 }
 
 /// Decrypted confidential response recovered by the user.
@@ -68,56 +112,55 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
         Self { chain, program_id }
     }
 
-    /// Encrypt `plaintext_prompt` to the 3 active custodian pubkeys and submit `SubmitPrompt`.
-    ///
-    /// If `explicit_committee` is `None`, the 3 active operators from `OperatorRegistry` are used
-    /// (requires exactly 3 active custodians in the pool when encrypting pre-submission, or callers
-    /// can pass a target 3-custodian committee).
-    #[allow(clippy::too_many_arguments)]
+    /// Escrow a private job, then assign its committee from the future beacon.
     pub fn submit_encrypted_prompt(
         &mut self,
         user: &Keypair,
         model_id: u64,
         mode: JobMode,
         payment: PaymentSource,
-        plaintext_prompt: &[u8],
-        slot_entropy: [u8; 32],
-        explicit_committee: Option<[[u8; 32]; 3]>,
+        prompt: &[u8],
+    ) -> Result<SubmittedPrompt, NodeError> {
+        let sealed = SealedPrompt::seal(&self.program_id, &user.pubkey(), model_id, prompt)?;
+        let mut payload = [b"DFC2".as_slice(), &sealed.commitment()].concat();
+        if payload.len() + sealed.ciphertext.len()
+            <= dreggference_wire::protocol::MAX_INLINE_PAYLOAD
+        {
+            payload.extend_from_slice(&sealed.ciphertext);
+        }
+        let mut submitted = self.submit_input(user, model_id, mode, payment, false, payload)?;
+        submitted.sealed_prompt = Some(sealed);
+        Ok(submitted)
+    }
+    pub fn submit_masked_matrix(
+        &mut self,
+        user: &Keypair,
+        model_id: u64,
+        payment: PaymentSource,
+        rows: &crate::inference::MaskedRows,
+        public_dir: &std::path::Path,
+    ) -> Result<SubmittedPrompt, NodeError> {
+        crate::inference::store_matrix_blob(public_dir, &rows.input_root, &rows.public)?;
+        self.submit_input(
+            user,
+            model_id,
+            JobMode::Optimistic,
+            payment,
+            true,
+            rows.input_root.to_vec(),
+        )
+    }
+    fn submit_input(
+        &mut self,
+        user: &Keypair,
+        model_id: u64,
+        mode: JobMode,
+        payment: PaymentSource,
+        cid: bool,
+        payload: Vec<u8>,
     ) -> Result<SubmittedPrompt, NodeError> {
         let cfg = self.chain.fetch_config(&self.program_id)?;
         let job_id = cfg.next_job_id;
-
-        let target_committee = match explicit_committee {
-            Some(c) => c,
-            None => {
-                let reg = self.chain.fetch_registry(&self.program_id)?;
-                let active = reg.active_slice();
-                if active.len() < 3 {
-                    return Err(NodeError::InsufficientCustodians(active.len()));
-                }
-                [active[0], active[1], active[2]]
-            }
-        };
-
-        let mut salt = Vec::with_capacity(48);
-        salt.extend_from_slice(&job_id.to_le_bytes());
-        salt.extend_from_slice(&model_id.to_le_bytes());
-        salt.extend_from_slice(&slot_entropy);
-        let ephem_secret = derive_ephem_secret(b"dreggference/user-prompt-ephem/v1", user, &salt);
-
-        let envelope = encrypt_prompt_for_committee(
-            &target_committee,
-            model_id,
-            plaintext_prompt,
-            ephem_secret,
-        )?;
-        let payload = envelope.to_bytes();
-        if payload.len() > MAX_INLINE_PAYLOAD {
-            return Err(NodeError::PayloadTooLarge {
-                len: payload.len(),
-                max: MAX_INLINE_PAYLOAD,
-            });
-        }
 
         let (ix, _escrow_amount) = match payment {
             PaymentSource::NativeSol { lamports } => {
@@ -126,9 +169,8 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
                     mode: mode as u8,
                     escrow_amount: lamports,
                     payment_decimals: 9,
-                    prompt_is_cid: 0,
-                    slot_entropy,
-                    prompt_payload: payload,
+                    prompt_is_cid: u8::from(cid),
+                    prompt_payload: payload.clone(),
                 };
                 (
                     ix_submit_prompt_sol(&self.program_id, &user.pubkey(), job_id, &args),
@@ -147,9 +189,8 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
                     mode: mode as u8,
                     escrow_amount: amount,
                     payment_decimals: decimals,
-                    prompt_is_cid: 0,
-                    slot_entropy,
-                    prompt_payload: payload,
+                    prompt_is_cid: u8::from(cid),
+                    prompt_payload: payload.clone(),
                 };
                 (
                     ix_submit_prompt_token(
@@ -172,13 +213,114 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
             .fetch_job(&self.program_id, job_id)?
             .ok_or(NodeError::JobNotFound(job_id))?;
 
+        let beacon_slot = job.submit_slot + dreggference_wire::protocol::COMMITTEE_DELAY_SLOTS;
+        self.chain.wait_for_slot(beacon_slot + 1)?;
+        self.chain.send_and_confirm(
+            &[dreggference_sdk::ix_assign_committee(
+                &self.program_id,
+                job_id,
+            )],
+            user,
+            &[user],
+        )?;
+        let job = self
+            .chain
+            .fetch_job(&self.program_id, job_id)?
+            .ok_or(NodeError::JobNotFound(job_id))?;
         Ok(SubmittedPrompt {
             job_id,
             committee: job.committee,
+            sealed_prompt: None,
             receipt,
         })
     }
 
+    /// Ingest private episode features through the three pinned custody sessions.
+    pub fn ingest_private_episode(
+        &self,
+        user: &Keypair,
+        submitted: &mut SubmittedPrompt,
+        private_input: &[u8],
+        workers: &[[u8; 32]],
+        bus: &dyn crate::custodian::PeerShareBus,
+        timeout: Duration,
+    ) -> Result<crate::custody_mesh::OwnerSession, NodeError> {
+        let job_id = submitted.job_id;
+        let job = self
+            .chain
+            .fetch_job(&self.program_id, job_id)?
+            .ok_or(NodeError::JobNotFound(job_id))?;
+        bus.observe_job(&crate::custodian::PeerJob::from_job(&self.program_id, &job));
+        let (worker, _) = crate::hrw::rank_workers(job_id, workers)
+            .into_iter()
+            .next()
+            .ok_or_else(|| NodeError::Dispute("worker roster required".into()))?;
+        bus.publish_share(&crate::custodian::CustodyNotice::sign(
+            user,
+            self.program_id.to_bytes(),
+            job_id,
+            3,
+            crate::custodian::PublicShare::WorkerAssignment(worker),
+        ))?;
+        let start = Instant::now();
+        let placement = loop {
+            if let Some(p) = crate::custodian::assigned_placement(
+                &self.program_id,
+                &job,
+                &bus.load_shares(job_id)?,
+            ) {
+                break p;
+            }
+            if start.elapsed() > timeout {
+                return Err(NodeError::PollTimeout(job_id));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut session = crate::custody_mesh::OwnerSession::connect(placement, user)?;
+        if let Some(sealed) = &mut submitted.sealed_prompt {
+            if job.prompt_is_cid != 0
+                || job.prompt_len < 36
+                || &job.prompt_data[..4] != b"DFC2"
+                || job.prompt_data[4..36] != sealed.commitment()
+            {
+                return Err(NodeError::Erasure(
+                    "ciphertext differs from the submitted commitment".into(),
+                ));
+            }
+            let key = sealed
+                .key
+                .as_ref()
+                .ok_or_else(|| NodeError::Erasure("prompt key already ingested".into()))?;
+            // The private rank-one update x * e0^T stores every key bit, losslessly.
+            let x = zeroize::Zeroizing::new(std::array::from_fn::<i64, 256, _>(|i| {
+                i64::from((key[i / 8] >> (i % 8)) & 1)
+            }));
+            let mut basis = [0; 256];
+            basis[0] = 1;
+            session.ingest(&x[..], &basis)?;
+            sealed.key.take();
+        } else {
+            // Numeric jobs retain an episode feature vector; their input is masked independently.
+            let mut h = dreggference_wire::keccak::TurboShake256::new(0x42);
+            h.absorb(b"dreggference/private-matrix-episode/v1")
+                .absorb(self.program_id.as_ref())
+                .absorb_u64(job_id)
+                .absorb(private_input);
+            let mut stream = h.reader();
+            let mut vector =
+                || std::array::from_fn::<i64, 256, _>(|_| i64::from(stream.next_byte() % 15) - 7);
+            session.ingest(&vector(), &vector())?;
+        }
+        let receipt = session.prepare_retirement()?;
+        bus.publish_share(&crate::custodian::CustodyNotice::sign(
+            user,
+            self.program_id.to_bytes(),
+            job_id,
+            3,
+            crate::custodian::PublicShare::ErasureCertificate(receipt.to_bytes()),
+        ))?;
+        Ok(session)
+    }
     /// Decrypt and authenticate the on-chain response for `job_id`.
     pub fn decrypt_job_response(
         &self,
@@ -231,17 +373,16 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
         &mut self,
         challenger: &Keypair,
         job_id: u64,
-        target_operator: &Address,
-        realm: u64,
-        target_episode: u64,
     ) -> Result<TxReceipt, NodeError> {
         let ix = ix_challenge_erasure(
             &self.program_id,
             &challenger.pubkey(),
             job_id,
-            target_operator,
-            realm,
-            target_episode,
+            &self
+                .chain
+                .fetch_job(&self.program_id, job_id)?
+                .ok_or(NodeError::JobNotFound(job_id))?
+                .committee,
         );
         Ok(self
             .chain
@@ -307,5 +448,54 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
             token_program,
         );
         Ok(self.chain.send_and_confirm(&[ix], payer, &[payer])?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chacha20poly1305::{
+        aead::{Aead, Payload},
+        KeyInit, XChaCha20Poly1305,
+    };
+    #[test]
+    fn text_ciphertext_authenticates_the_private_prompt_and_context() {
+        let program = Address::new_unique();
+        let user = Address::new_unique();
+        let text = b"private session text";
+        let a = SealedPrompt::seal(&program, &user, 11, text).unwrap();
+        let b = SealedPrompt::seal(&program, &user, 11, text).unwrap();
+        assert_ne!(a.commitment(), b.commitment());
+        let cipher = XChaCha20Poly1305::new((&**a.key.as_ref().unwrap()).into());
+        let aad = [
+            b"dreggference/private-text/v3".as_slice(),
+            program.as_ref(),
+            user.as_ref(),
+            &11u64.to_le_bytes(),
+        ]
+        .concat();
+        let (nonce, body) = a.ciphertext.split_at(24);
+        assert_eq!(
+            cipher
+                .decrypt(
+                    nonce.into(),
+                    Payload {
+                        aad: &aad,
+                        msg: body
+                    }
+                )
+                .unwrap(),
+            text
+        );
+        assert!(cipher
+            .decrypt(
+                nonce.into(),
+                Payload {
+                    aad: b"other",
+                    msg: body
+                }
+            )
+            .is_err());
+        assert!(!a.ciphertext.windows(text.len()).any(|w| w == text));
     }
 }

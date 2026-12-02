@@ -2,10 +2,12 @@
 //! Settlement of a frozen, salted batch of bounded single-good limit orders.
 #![no_std]
 
+use pinocchio::sysvars::{clock::Clock, Sysvar};
 use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 use solana_sha256_hasher::hashv;
+const OBSERVATION_SLOTS: u64 = 1500;
 
-pinocchio::program_entrypoint!(process, 2);
+pinocchio::program_entrypoint!(process, 3);
 pinocchio::nostd_panic_handler!();
 pinocchio::no_allocator!();
 
@@ -121,9 +123,41 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
     if !batch.owned_by(id) || !batch.is_writable() {
         return Err(ProgramError::InvalidAccountOwner);
     }
-    // Initialization requires the state keypair. Its signature also authorizes rent recovery.
+    // Keep the canonical 77-byte batch intact while downstream observers consume it.
+    // An independent 44-byte account records the batch address, state digest and request time.
+    if *tag == 4 {
+        let [ticket] = rest else { return Err(BAD) };
+        if !args.is_empty()
+            || !batch.is_signer()
+            || !ticket.is_signer()
+            || !ticket.is_writable()
+            || !ticket.owned_by(id)
+        {
+            return Err(BAD);
+        }
+        let state = batch.try_borrow()?;
+        let mut data = ticket.try_borrow_mut()?;
+        if state.len() != STATE_SIZE
+            || &state[..4] != MAGIC
+            || data.len() != 44
+            || &data[..4] != [0; 4]
+        {
+            return Err(BAD);
+        }
+        data[..4].copy_from_slice(b"FBC1");
+        data[4..36].copy_from_slice(
+            hashv(&[
+                b"dreggference/fba/close/v1",
+                batch.address().as_ref(),
+                &state,
+            ])
+            .as_ref(),
+        );
+        data[36..44].copy_from_slice(&Clock::get()?.slot.to_le_bytes());
+        return Ok(());
+    }
     if *tag == 3 {
-        let [recipient] = rest else { return Err(BAD) };
+        let (recipient, extra) = rest.split_first_mut().ok_or(BAD)?;
         if !args.is_empty()
             || !batch.is_signer()
             || !recipient.is_writable()
@@ -131,11 +165,45 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
         {
             return Err(BAD);
         }
-        let balance = recipient
-            .lamports()
-            .checked_add(batch.lamports())
-            .ok_or(BAD)?;
-        recipient.set_lamports(balance);
+        let mut refund = batch.lamports();
+        {
+            let state = batch.try_borrow()?;
+            if state.len() == STATE_SIZE && &state[..4] == MAGIC {
+                let [ticket] = extra else { return Err(BAD) };
+                if !ticket.owned_by(id)
+                    || !ticket.is_writable()
+                    || ticket.address() == recipient.address()
+                {
+                    return Err(BAD);
+                }
+                {
+                    let data = ticket.try_borrow()?;
+                    if data.len() != 44
+                        || &data[..4] != b"FBC1"
+                        || &data[4..36]
+                            != hashv(&[
+                                b"dreggference/fba/close/v1",
+                                batch.address().as_ref(),
+                                &state,
+                            ])
+                            .as_ref()
+                        || Clock::get()?.slot
+                            < u64::from_le_bytes(data[36..44].try_into().unwrap())
+                                .saturating_add(OBSERVATION_SLOTS)
+                    {
+                        return Err(BAD);
+                    }
+                }
+                refund = refund.checked_add(ticket.lamports()).ok_or(BAD)?;
+                ticket.close()?;
+            } else if !extra.is_empty()
+                || !(state.len() == 44 && &state[..4] == b"FBC1"
+                    || state.len() == STATE_SIZE && state[..4] == [0; 4])
+            {
+                return Err(BAD);
+            }
+        }
+        recipient.set_lamports(recipient.lamports().checked_add(refund).ok_or(BAD)?);
         return batch.close();
     }
     let signer = batch.is_signer();

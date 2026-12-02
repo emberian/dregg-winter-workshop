@@ -40,6 +40,18 @@ class ColumnDispute(unittest.TestCase):
         assert cls.client.read(cls.cache)[44] == 40
         cls.preparation = cls.client.transactions.copy()
 
+    def test_rent_recovery_requires_state_signature(self):
+        state = Keypair()
+        self.client.allocate(state, 1205, self.client.program)
+        recipient = Keypair().pubkey()
+        self.client.vm.airdrop(recipient, 1_000_000)
+        before = self.client.vm.get_balance(recipient)
+        rent = self.client.vm.get_balance(state.pubkey())
+        self.client.call(bytes([5]), [meta(state.pubkey(), True), meta(recipient, True)], error="InvalidInstructionData")
+        self.client.call(bytes([5]), [meta(state.pubkey(), True, True), meta(recipient, True)], signers=[state])
+        self.assertEqual(self.client.vm.get_balance(recipient), before + rent)
+        self.assertIsNone(self.client.vm.get_account(state.pubkey()))
+
     @classmethod
     def new_cache(cls, model=MODEL):
         a = Keypair()
@@ -55,9 +67,9 @@ class ColumnDispute(unittest.TestCase):
 
     def open_case(self, kind=None, model_root=ROOT):
         a = Keypair()
-        self.client.allocate(a, 166, self.client.program)
+        self.client.allocate(a, 198, self.client.program)
         statement = model_root + struct.pack("<II", N, 4) + bytes.fromhex(MATRIX["input_root"])
-        self.client.call(b"\0" + statement + bytes(self.claimant.pubkey()),
+        self.client.call(b"\0" + statement + bytes(self.claimant.pubkey()) + bytes(self.client.payer.pubkey()),
                          [meta(a.pubkey(), True, True)], signers=[a])
         if kind is not None:
             self.claim(a.pubkey(), kind, self.claimant)
@@ -84,7 +96,7 @@ class ColumnDispute(unittest.TestCase):
         print(f"complete cold honest job txs={len(all_txs)} CU={sum(x[0] for x in all_txs)} "
               f"fees_lamports={sum(x[2] for x in all_txs)}")
         state = self.client.read(case)
-        self.assertEqual(state[140:], struct.pack("<BBIIQQ", 1, 2, 0, J, ACTUAL, ACTUAL))
+        self.assertEqual(state[140:166], struct.pack("<BBIIQQ", 1, 2, 0, J, ACTUAL, ACTUAL))
 
     def test_slashes_single_trit_forged_output(self):
         trit = TILES[28 * (J % 128)] * 3 // 256 - 1
@@ -98,7 +110,7 @@ class ColumnDispute(unittest.TestCase):
         self.assertEqual(self.client.read(case)[140:142], bytes([1, 2]))
         proof = self.client.upload(cell("forged"))
         print("slash dispute CU, bytes", self.resolve(case, proof))
-        self.assertEqual(self.client.read(case)[140:], struct.pack("<BBIIQQ", 2, 3, 0, J, forged, ACTUAL))
+        self.assertEqual(self.client.read(case)[140:166], struct.pack("<BBIIQQ", 2, 3, 0, J, forged, ACTUAL))
         self.resolve(case, proof, error="InvalidAccountData")
 
     def test_rejects_invalid_ptq1_merkle_proof(self):
