@@ -1,6 +1,6 @@
 import Lean
 import Hfhss.ConcreteSecurity.Findings
-import Hfhss.ConcreteSecurity.CheckerTeeth
+import Hfhss.ConcreteSecurity.CheckerControls
 import Hfhss.ConcreteSecurity.SamplerLink
 import Hfhss.ConcreteSecurity.Shipped.Planes1to4
 import Hfhss.ConcreteSecurity.Shipped.Planes5
@@ -10,7 +10,7 @@ import Hfhss.ConcreteSecurity.Shipped.Planes8
 import Hfhss.ConcreteSecurity.Shipped.Planes9
 import Hfhss.ConcreteSecurity.Shipped.Joint
 import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt
-import Hfhss.ConcreteSecurity.Shipped.Teeth
+import Hfhss.ConcreteSecurity.Shipped.Controls
 import Hfhss.ConcreteSecurity.Shipped.Ring
 import Hfhss.ConcreteSecurity.Shipped.Tier1
 import Hfhss.ConcreteSecurity.Shipped.Everyday80
@@ -161,6 +161,12 @@ def describe (type : Expr) : MetaM (List String) := do
       s!"proved: primal uSVP needs beta >= {X} ({dec3 (s * X) 2000} bits) for every sample count",
       s!"proved: dual cost >= {dec3 dn dd} bits for every lattice dimension and beta >= 50",
       s!"proved: hybrid cost >= {dec3 hn hd} bits for every guess count, dimension, beta >= 50 and candidate list"]
+  | (``Hfhss.ConcreteSecurity.RowBoundAtLeast, #[P, C, w, bits]) =>
+    let (_, m) ← modelOf C
+    return [s!"parameters: {← paramsStr P}",
+      s!"per-coordinate secret weights: {← ppExpr (← whnf w)}",
+      s!"model: {m}",
+      s!"proved: a row bound holds whose primal, dual and hybrid thresholds are each >= {← natOf bits} bits"]
   | (``Hfhss.ConcreteSecurity.RowBoundAut, #[P, C, aut, w, X, Td, Th]) =>
     let (s, m) ← modelOf C
     let X ← natOf X
@@ -227,6 +233,10 @@ def entries : List Name := Id.run do
       sh ++ Name.mkSimple r ++ `quantum]
   for r in rows.drop 3 do
     out := out ++ [sh ++ Name.mkSimple r ++ `primalAttained]
+  for r in [`ev80Planes4, `ev80Planes5, `ev80Planes6] do
+    out := out ++ [sh ++ r ++ `quantum257, sh ++ r ++ `classical ++ `atLeast80, sh ++ r ++ `quantum ++ `atLeast80]
+  out := out ++ [sh ++ `ev80Planes5 ++ `quantum257 ++ `atLeast80,
+    sh ++ `ev80Planes4 ++ `quantum257 ++ `thresholds_below80, sh ++ `ev80Planes6 ++ `quantum257 ++ `thresholds_below80]
   let ring := ["tmhssN2304", "tmhssN4608", "tier2RingFhe", "bonsai4Plane",
     "tier1Joint", "tier1OneCorrupt", "tier1TwoCorrupt",
     "singleServerN1024P11", "singleServerN1024P13", "singleServerN2048P21",
@@ -238,7 +248,7 @@ def entries : List Name := Id.run do
   out := out ++ [sh ++ `planes4 ++ `rejects_d1536, sh ++ `planes5 ++ `rejects_d1536,
     sh ++ `planes6 ++ `rejects_d2048, sh ++ `planes7 ++ `rejects_d2560,
     sh ++ `planes8 ++ `rejects_d2560, sh ++ `planes9 ++ `rejects_d3072,
-    sh ++ `ev80Planes4 ++ `rejects_d960, sh ++ `ev80Planes5 ++ `rejects_d1216,
+    sh ++ `ev80Planes4 ++ `rejects_d960, sh ++ `ev80Planes5 ++ `rejects_d1280,
     sh ++ `ev80Planes6 ++ `rejects_d1536, sh ++ `singleServerN1024P13 ++ `rejects_n9216]
   out := out ++ [cs ++ `aroraGe_cap_2560_one_corrupt, cs ++ `aroraGe_cap_2560_two_corrupt,
     cs ++ `aroraGe_cap_2560_joint, cs ++ `aroraGe_cap_everyday80,
@@ -258,6 +268,10 @@ def entries : List Name := Id.run do
       out := out ++ [sh ++ r ++ m ++ `ph, sh ++ r ++ m ++ `ph ++ `check_fails_above,
         sh ++ r ++ m ++ `ph ++ `scan0_tight, sh ++ r ++ m ++ `ph ++ `first_block_attained]
     out := out ++ [sh ++ r ++ `quantum ++ `ph ++ `rate_halved]
+  for r in [`ev80Planes4, `ev80Planes5, `ev80Planes6] do
+    out := out ++ [sh ++ r ++ `quantum257 ++ `ph, sh ++ r ++ `quantum257 ++ `ph ++ `check_fails_above,
+      sh ++ r ++ `quantum257 ++ `ph ++ `scan0_tight, sh ++ r ++ `quantum257 ++ `ph ++ `first_block_attained,
+      sh ++ r ++ `quantum257 ++ `ph ++ `rate_halved]
   return out
 
 elab "#concrete_security_audit" : command => do
@@ -483,24 +497,24 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    proved: hybrid cost >= 80.500 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.ev80Planes5.view
-   parameters: n = 1472, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
    proved: weights [1, 8, 18, 8, 1] and both variances are those of the sum of 2 custodian shares
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.ev80Planes5.classical
-   parameters: n = 1472, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
-   proved: primal uSVP needs beta >= 307 (89.644 bits) for every sample count
-   proved: dual cost >= 89.300 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost >= 87.600 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 326 (95.192 bits) for every sample count
+   proved: dual cost >= 94.900 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 93.100 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.ev80Planes5.quantum
-   parameters: n = 1472, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.265 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
-   proved: primal uSVP needs beta >= 307 (81.355 bits) for every sample count
-   proved: dual cost >= 81.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost >= 78.400 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 326 (86.390 bits) for every sample count
+   proved: dual cost >= 86.100 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 83.200 bits for every guess count, dimension, beta >= 50 and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.ev80Planes6.view
    parameters: n = 1792, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
@@ -631,8 +645,8 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    proved: BKZ-318 with m = 1120 samples satisfies the primal condition
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.ev80Planes5.primalAttained
-   parameters: n = 1472, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
-   proved: BKZ-307 with m = 1408 samples satisfies the primal condition
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   proved: BKZ-326 with m = 1488 samples satisfies the primal condition
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.ev80Planes6.primalAttained
    parameters: n = 1792, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
@@ -654,6 +668,78 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    parameters: n = 2560, q = 771400770593 (2^39 <= q < 2^40), var_s = 1/3, var_e = 1/4
    proved: BKZ-631 with m = 2304 samples satisfies the primal condition
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes4.quantum257
+   parameters: n = 1216, q = 3368562317 (2^31 <= q < 2^32), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: primal uSVP needs beta >= 318 (81.726 bits) for every sample count
+   proved: dual cost >= 81.200 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 78.300 bits for every guess count, dimension, beta >= 50 and candidate list
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes4.classical.atLeast80
+   parameters: n = 1216, q = 3368562317 (2^31 <= q < 2^32), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
+   proved: a row bound holds whose primal, dual and hybrid thresholds are each >= 80 bits
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes4.quantum.atLeast80
+   parameters: n = 1216, q = 3368562317 (2^31 <= q < 2^32), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.265 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: a row bound holds whose primal, dual and hybrid thresholds are each >= 80 bits
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes5.quantum257
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: primal uSVP needs beta >= 326 (83.782 bits) for every sample count
+   proved: dual cost >= 83.500 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 80.900 bits for every guess count, dimension, beta >= 50 and candidate list
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes5.classical.atLeast80
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
+   proved: a row bound holds whose primal, dual and hybrid thresholds are each >= 80 bits
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes5.quantum.atLeast80
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.265 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: a row bound holds whose primal, dual and hybrid thresholds are each >= 80 bits
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes6.quantum257
+   parameters: n = 1792, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: primal uSVP needs beta >= 316 (81.212 bits) for every sample count
+   proved: dual cost >= 80.900 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost >= 78.800 bits for every guess count, dimension, beta >= 50 and candidate list
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes6.classical.atLeast80
+   parameters: n = 1792, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
+   proved: a row bound holds whose primal, dual and hybrid thresholds are each >= 80 bits
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes6.quantum.atLeast80
+   parameters: n = 1792, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.265 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: a row bound holds whose primal, dual and hybrid thresholds are each >= 80 bits
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes5.quantum257.atLeast80
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: a row bound holds whose primal, dual and hybrid thresholds are each >= 80 bits
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.dualCost, Lattice.hybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes4.quantum257.thresholds_below80
+   statement: ¬MeetsBits spikeQuantum257 318 (406, 5) (783, 10) 80
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.ev80Planes6.quantum257.thresholds_below80
+   statement: ¬MeetsBits spikeQuantum257 316 (809, 10) (394, 5) 80
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.tmhssN2304.dist
    parameters: n = 2304, q = 307067158182115810509586432 (2^87 <= q < 2^88), var_s = 2/3, var_e = 1/2
    proved: secret weights [1, 1, 1] and the error weights have the recorded variances
@@ -1006,8 +1092,8 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 80 bits
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
-== Shipped.ev80Planes5.rejects_d1216
-   parameters: n = 1216, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+== Shipped.ev80Planes5.rejects_d1280
+   parameters: n = 1280, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
    proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 80 bits
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
@@ -1031,7 +1117,7 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    statement: sampleCap < aroraGeMonomials 2560 7
    rests on: cost models [aroraGeMonomials]; model assumptions [none]; axioms [propext, Classical.choice, Quot.sound]
 == aroraGe_cap_everyday80
-   statement: sampleCap < aroraGeMonomials 1216 3 ∧ sampleCap < aroraGeMonomials 1216 5 ∧ sampleCap < aroraGeMonomials 1216 7 ∧ sampleCap < aroraGeMonomials 1472 3 ∧ sampleCap < aroraGeMonomials 1472 5 ∧ sampleCap < aroraGeMonomials 1472 7 ∧ sampleCap < aroraGeMonomials 1792 3 ∧ sampleCap < aroraGeMonomials 1792 5 ∧ sampleCap < aroraGeMonomials 1792 7
+   statement: sampleCap < aroraGeMonomials 1216 3 ∧ sampleCap < aroraGeMonomials 1216 5 ∧ sampleCap < aroraGeMonomials 1216 7 ∧ sampleCap < aroraGeMonomials 1536 3 ∧ sampleCap < aroraGeMonomials 1536 5 ∧ sampleCap < aroraGeMonomials 1536 7 ∧ sampleCap < aroraGeMonomials 1792 3 ∧ sampleCap < aroraGeMonomials 1792 5 ∧ sampleCap < aroraGeMonomials 1792 7
    rests on: cost models [aroraGeMonomials]; model assumptions [none]; axioms [propext, Classical.choice, Quot.sound]
 == aroraGe_cap_c127_and_single_server
    statement: c127SampleCap < aroraGeMonomials 4608 3 ∧ c127SampleCap < aroraGeMonomials 9216 3 ∧ pt6JointCap < aroraGeMonomials 18432 3 ∧ pt6JointCap < aroraGeMonomials 36864 3
@@ -1208,36 +1294,36 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    statement: ¬GuessRateOK spikeQuantum Shipped.ev80Planes4.weights 1099511627775
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.ev80Planes5.classical.ph
-   parameters: n = 1472, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list false
-   proved: primal hybrid cost >= 89.000 bits for every guess count, sample count, beta >= 50 solving the reduced instance, and candidate list
+   proved: primal hybrid cost >= 94.600 bits for every guess count, sample count, beta >= 50 solving the reduced instance, and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.primalHybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.ev80Planes5.classical.ph.check_fails_above
-   statement: phBlocksCheck Shipped.ev80Planes5.params spikeClassical 891 10 1099511627775 Shipped.ev80Planes5.classical.ph.blocks = false
+   statement: phBlocksCheck Shipped.ev80Planes5.params spikeClassical 947 10 1099511627775 Shipped.ev80Planes5.classical.ph.blocks = false
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.ev80Planes5.classical.ph.scan0_tight
-   statement: primalExcluded (Shipped.ev80Planes5.params.drop 7) spikeClassical.kannan 305 = false
+   statement: primalExcluded (Shipped.ev80Planes5.params.drop 7) spikeClassical.kannan 324 = false
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.ev80Planes5.classical.ph.first_block_attained
-   parameters: n = 1465, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
-   proved: BKZ-305 with m = 1376 samples satisfies the primal condition
+   parameters: n = 1529, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   proved: BKZ-324 with m = 1456 samples satisfies the primal condition
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.ev80Planes5.quantum.ph
-   parameters: n = 1472, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
    per-coordinate secret weights: [1, 8, 18, 8, 1]
    model: sieve 0.265 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
-   proved: primal hybrid cost >= 80.800 bits for every guess count, sample count, beta >= 50 solving the reduced instance, and candidate list
+   proved: primal hybrid cost >= 85.800 bits for every guess count, sample count, beta >= 50 solving the reduced instance, and candidate list
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.primalHybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.ev80Planes5.quantum.ph.check_fails_above
-   statement: phBlocksCheck Shipped.ev80Planes5.params spikeQuantum 809 10 549755813887 Shipped.ev80Planes5.quantum.ph.blocks = false
+   statement: phBlocksCheck Shipped.ev80Planes5.params spikeQuantum 859 10 549755813887 Shipped.ev80Planes5.quantum.ph.blocks = false
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.ev80Planes5.quantum.ph.scan0_tight
-   statement: primalExcluded (Shipped.ev80Planes5.params.drop 7) spikeQuantum.kannan 305 = false
+   statement: primalExcluded (Shipped.ev80Planes5.params.drop 7) spikeQuantum.kannan 324 = false
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 == Shipped.ev80Planes5.quantum.ph.first_block_attained
-   parameters: n = 1465, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
-   proved: BKZ-305 with m = 1376 samples satisfies the primal condition
+   parameters: n = 1529, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   proved: BKZ-324 with m = 1456 samples satisfies the primal condition
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.ev80Planes5.quantum.ph.rate_halved
    statement: ¬GuessRateOK spikeQuantum Shipped.ev80Planes5.weights 1099511627775
@@ -1276,6 +1362,63 @@ cost model aroraGeMonomials: Arora-Ge linearisation: C(n + D, D) monomials, as m
    rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
 == Shipped.ev80Planes6.quantum.ph.rate_halved
    statement: ¬GuessRateOK spikeQuantum Shipped.ev80Planes6.weights 1099511627775
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.ev80Planes4.quantum257.ph
+   parameters: n = 1216, q = 3368562317 (2^31 <= q < 2^32), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: primal hybrid cost >= 81.200 bits for every guess count, sample count, beta >= 50 solving the reduced instance, and candidate list
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.primalHybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes4.quantum257.ph.check_fails_above
+   statement: phBlocksCheck Shipped.ev80Planes4.params spikeQuantum257 813 10 549755813887 Shipped.ev80Planes4.quantum257.ph.blocks = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.ev80Planes4.quantum257.ph.scan0_tight
+   statement: primalExcluded (Shipped.ev80Planes4.params.drop 7) spikeQuantum257.kannan 316 = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.ev80Planes4.quantum257.ph.first_block_attained
+   parameters: n = 1209, q = 3368562317 (2^31 <= q < 2^32), var_s = 2/3, var_e = 1/2
+   proved: BKZ-316 with m = 1088 samples satisfies the primal condition
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes4.quantum257.ph.rate_halved
+   statement: ¬GuessRateOK spikeQuantum257 Shipped.ev80Planes4.weights 1099511627775
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.ev80Planes5.quantum257.ph
+   parameters: n = 1536, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: primal hybrid cost >= 83.200 bits for every guess count, sample count, beta >= 50 solving the reduced instance, and candidate list
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.primalHybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes5.quantum257.ph.check_fails_above
+   statement: phBlocksCheck Shipped.ev80Planes5.params spikeQuantum257 833 10 549755813887 Shipped.ev80Planes5.quantum257.ph.blocks = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.ev80Planes5.quantum257.ph.scan0_tight
+   statement: primalExcluded (Shipped.ev80Planes5.params.drop 7) spikeQuantum257.kannan 324 = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.ev80Planes5.quantum257.ph.first_block_attained
+   parameters: n = 1529, q = 771400770593 (2^39 <= q < 2^40), var_s = 2/3, var_e = 1/2
+   proved: BKZ-324 with m = 1456 samples satisfies the primal condition
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes5.quantum257.ph.rate_halved
+   statement: ¬GuessRateOK spikeQuantum257 Shipped.ev80Planes5.weights 1099511627775
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.ev80Planes6.quantum257.ph
+   parameters: n = 1792, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
+   per-coordinate secret weights: [1, 8, 18, 8, 1]
+   model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-1), eps constant 2^2, kannan factor false, grover on list true
+   proved: primal hybrid cost >= 80.600 bits for every guess count, sample count, beta >= 50 solving the reduced instance, and candidate list
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds, Lattice.primalHybridCost, GuessList]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes6.quantum257.ph.check_fails_above
+   statement: phBlocksCheck Shipped.ev80Planes6.params spikeQuantum257 807 10 549755813887 Shipped.ev80Planes6.quantum257.ph.blocks = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.ev80Planes6.quantum257.ph.scan0_tight
+   statement: primalExcluded (Shipped.ev80Planes6.params.drop 7) spikeQuantum257.kannan 314 = false
+   rests on: cost models [none]; model assumptions [none]; axioms [none]
+== Shipped.ev80Planes6.quantum257.ph.first_block_attained
+   parameters: n = 1785, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 1/2
+   proved: BKZ-314 with m = 1712 samples satisfies the primal condition
+   rests on: cost models [Lattice.logDelta, Lattice.primalSucceeds]; model assumptions [RealLog]; axioms [propext, Classical.choice, Quot.sound]
+== Shipped.ev80Planes6.quantum257.ph.rate_halved
+   statement: ¬GuessRateOK spikeQuantum257 Shipped.ev80Planes6.weights 1099511627775
    rests on: cost models [none]; model assumptions [none]; axioms [none]
 -/
 #guard_msgs in

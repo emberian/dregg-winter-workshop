@@ -26,34 +26,52 @@ pair seeds, not used by `verifiable_unlearn.rs`) tolerates at most one corrupt c
      `commits`, and ANY `pi[0], pi[1]` by setting `pi[2][k] := -(pi[0][k] + pi[1][k])` for
      `k ∈ {0, 1, 3}` and `pi[2][2] := 1 - (pi[0][2] + pi[1][2])` — proving custodian signatures
      and `prev_commits` chaining are mathematically mandatory.
-3. **Ideal independent additive sharing: 1-of-3 honest deletion Information-Theoretic Unrecoverability & Refresh Necessity**:
-   - Honest physical boundaries: `three_corrupt_snapshots_recover_target` (3-of-3 RAM snapshots
+3. **Ideal independent additive sharing: what refresh hides, what honest deletion hides**:
+   - Physical boundaries: `three_corrupt_snapshots_recover_target` (3-of-3 RAM snapshots
      reconstruct `tgt`), `replicated_cnf_two_corrupt_recovers_target` (unpunctured 2-of-3 CNF
      shares allow 2 colluding parties to reconstruct `tgt`), and `all_three_pre_and_post_determine_target`
      (`recon oldLive - recon postLive = recon t` whenever all 3 pre- and post-revocation shares
-     are observed simultaneously).
-   - `buildTwoCorruptViewR` takes the actual pre-revocation live share vector `oldLive : Fin 3 → R`
-     and computes `postLive i := oldLive i - t i + rho i` (zero syntactic cancellation of `t_h`!):
-     - `no_refresh_leaks_honest_target_share`: proves that at `rho = 0`, `oldLive h - postLive h = t h`
-       deterministically leaks honest custodian `h`'s deleted share `t_h` (and with corrupt shares
-       recovers `tgt = recon t`)!
-     - `uniform_zero_sum_refresh_hides_target_share`: proves via an explicit two-sided bijection on
-       uniform zero-sum refreshes `rho` (`recon rho = 0`, cardinality `p61^2`) that `(oldView, postView)`
-       (including all 3 `oldLive` shares, corrupt target shares, `postLive h`, and `postLive (h + 1)`)
-       is distributionally independent of `t_h` (`finCount (p61 * p61)` identical for all `t1 h, t2 h`)!
-     - `one_honest_custodian_erasure_it_unrecoverable`: proves that when 2 corrupt custodians
-       snapshot only their own pre-revocation shares (without honest custodian `h`'s overwritten
-       `oldLive h`), retargeting `(t h, oldLive h)` leaves the entire 2-corrupt view identical and
-       the posterior on `t h` strictly uniform (`1 / p61`).
+     are observed).
+   - Revocation maps the live share vector `oldLive : Fin 3 → R` to
+     `postLive i := oldLive i - t i + rho i` with a zero-sum refresh `rho`. Two views are modelled:
+     - `TwoCorruptViewR` (`buildTwoCorruptViewR`): everything corrupt custodians `h + 1`, `h + 2`
+       hold (their target shares, pre- and post-revocation live shares, refresh shares), all three
+       refresh shares, and a post-erasure snapshot of honest `h`'s live share. The only quantity it
+       omits is honest `h`'s pre-erasure live share `oldLive h`.
+     - `OneCorruptPrePostViewR` (`buildOneCorruptPrePostViewR`): a SINGLE corrupt custodian `h + 1`
+       (its target share, post-revocation live share and refresh share) who additionally obtained
+       a pre-erasure snapshot of all three live shares and a post-erasure snapshot of honest `h`.
+       Custodian `h + 2` is honest here, so `t (h + 2)`, `rho (h + 2)`, `postLive (h + 2)` are absent.
+   - One corrupt custodian, hiding by refresh:
+     - `no_refresh_leaks_honest_target_share`: at `rho = 0`, `oldLive h - postLive h = t h`.
+     - `uniform_zero_sum_refresh_hides_target_share`: over the `p61^2` zero-sum refreshes, the
+       distribution of the 1-corrupt view is the same for any two target sharings that agree on
+       `t (h + 1)` (`finCount (p61 * p61)` equal for every distinguisher).
+     - `one_corrupt_view_plus_third_post_share_determines_target_sum` (tightness): adding the third
+       post-revocation share `postLive (h + 2)` to the 1-corrupt view determines `recon t`.
+   - Two corrupt custodians, hiding by honest deletion only:
+     - `two_corrupt_view_plus_honest_pre_share_determines_target` (tightness): the 2-corrupt view
+       together with `oldLive h` yields `t h = oldLive h - postLive h + rho h` and `recon t`, for
+       every `rho`. The refresh gives no protection against two corrupt custodians; security rests
+       on honest `h` having overwritten `oldLive h`.
+     - `two_corrupt_full_view_hides_erased_target`: with `oldLive = rest + t` and `t` a 3-of-3
+       sharing of the target whose corrupt shares are `(u1, u2)`, the full 2-corrupt view is the
+       same function of `(rest, rho, u1, u2)` for every target.
+     - `one_honest_custodian_erasure_it_unrecoverable`: the same view is invariant under shifting
+       `t h` and the unobserved `oldLive h` together (`retargetSharing`, `retargetOldLive`).
 4. **Signed & State-Chained `ErasureReceipt` Live-State Unlearning Soundness
    (`receipt_pi3_sum_eq_live_mac_residual`, `signed_chained_erasure_blocks_lazy_and_stale`)**:
-   - Explicitly links the receipt payload `r.pi` (`r.pi · 2` masked live values and `r.pi · 3` SPDZ
+   - Links the receipt payload `r.pi` (`r.pi · 2` masked live values and `r.pi · 3` SPDZ
      MAC check shares) to `ext5StateMacResidual` via `LiveStateMacExecution` (`verifiable_unlearn.rs:1945-1990`):
      `ext5Sum3 (fun i => r.pi i 3) = ext5StateMacResidual K valErr macErr (alpha h)`.
-   - Proves contrapositive rejection of stale `prevCommits`, unauthorized `commits h`, and
-     non-transitioning `commits i = prevCommits i` (zero `P → P` projection!), AND directly bounds
-     the `finCount` of `(D)` (`≤ 1 / p61^5 < 2^-304`) and `(c, D)` (`≤ 2 / p61^5 < 2^-303`) pairs
-     passing `signedChainedErasureVerify` under `LazyRevocation` and `StaleReplay`!
+   - Part (1) lists three rejection conditions. Two of them, `r.prevCommits ≠ expectedPrevCommits`
+     and `∃ i, r.commits i = expectedPrevCommits i`, are definitional consequences of the
+     verifier's own equality checks (`r.prevCommits i = expectedPrevCommits i` and
+     `r.commits i ≠ r.prevCommits i` are conjuncts of `signedChainedErasureVerify`). Only
+     `r.commits h ≠ honestNewCommit` uses the signature-unforgeability hypothesis on honest `h`.
+   - Parts (4) and (5) bound the `finCount` of honest key shares `D` (`≤ 1` of `p61^5`, `< 2^-304`)
+     and of pairs `(c, D)` (`≤ 2 * p61^5` of `(p61^5)^2`) for which a receipt carrying a non-zero
+     live-state discrepancy passes `signedChainedErasureVerify`.
 -/
 
 namespace Hfhss.ErasureHonestModel
@@ -1244,10 +1262,16 @@ section GenericRingErasure
 
 variable {R : Type} [CommRing R]
 
-/-- Complete joint view over any commutative ring `R` parameterized by the ACTUAL pre-revocation
-    live share vector `oldLive : Fin 3 → R`, zero-sum refresh `rho : Fin 3 → R`, and target share
-    vector `t : Fin 3 → R`:
-    `postLive i := oldLive i - t i + rho i` does NOT syntactically cancel `t_h` at `rho = 0`! -/
+/-- View of corrupt custodians `h + 1` and `h + 2` who also obtain a post-erasure snapshot of
+    honest custodian `h`, for pre-revocation live shares `oldLive`, refresh `rho` and target
+    sharing `t` (`buildTwoCorruptViewR`):
+    - `snapTargetC1`, `snapTargetC2`: the corrupt target shares `t (h + 1)`, `t (h + 2)`;
+    - `snapAggC1`, `snapAggC2`: the corrupt pre-revocation live shares `oldLive (h + 1)`, `oldLive (h + 2)`;
+    - `postLive i = oldLive i - t i + rho i` for all three custodians, including honest `h`;
+    - `receiptDelta i = (postLive i - oldLive i) + t i`, which equals `rho i`, for all three custodians.
+    This is everything the two corrupt custodians hold plus honest `h`'s post-erasure state. The
+    one quantity it omits is honest `h`'s pre-erasure live share `oldLive h`
+    (see `two_corrupt_view_plus_honest_pre_share_determines_target`). -/
 structure TwoCorruptViewR (R : Type) where
   snapTargetC1 : R
   snapTargetC2 : R
@@ -1264,21 +1288,32 @@ def buildTwoCorruptViewR (h : Fin 3) (oldLive rho t : Fin 3 → R) : TwoCorruptV
   postLive     := fun i => oldLive i - t i + rho i
   receiptDelta := fun i => ((oldLive i - t i + rho i) - oldLive i) + t i
 
-/-- Pre- and post-revocation view `(oldView, postView)` for an adversary that observes ALL THREE
-    pre-revocation live shares `oldLive`, corrupt target shares `(t (h + 1), t (h + 2))`,
-    honest custodian `h`'s post-revocation share `postLive h`, and corrupt custodian `h + 1`'s
-    post-revocation share `postLive (h + 1)` and receipt delta `receiptDelta (h + 1)`. -/
-structure PrePostSnapshotViewR (R : Type) where
-  oldLive        : Fin 3 → R
-  snapTargetC1   : R
-  snapTargetC2   : R
-  postLiveH      : R
-  postLiveC1     : R
-  receiptDeltaC1 : R
+/-- View of a SINGLE corrupt custodian `h + 1` who additionally obtained a pre-erasure snapshot
+    of all three live shares and a post-erasure snapshot of honest custodian `h`
+    (`buildOneCorruptPrePostViewR`):
+    - `oldLive`: all three pre-revocation live shares;
+    - `snapTargetC1 = t (h + 1)`: the corrupt custodian's target share;
+    - `postLiveH = oldLive h - t h + rho h`: honest `h`'s post-revocation live share;
+    - `postLiveC1 = oldLive (h + 1) - t (h + 1) + rho (h + 1)`: the corrupt custodian's own
+      post-revocation live share;
+    - `rhoC1 = rho (h + 1)`: the corrupt custodian's own refresh share.
+    It contains everything custodian `h + 1` holds. Custodian `h + 2` is honest in this view, so
+    `t (h + 2)`, `rho (h + 2)` and `postLive (h + 2)` are not in it. This is a 1-corrupt view; the
+    view of two corrupt custodians is `TwoCorruptViewR`. -/
+structure OneCorruptPrePostViewR (R : Type) where
+  oldLive      : Fin 3 → R
+  snapTargetC1 : R
+  postLiveH    : R
+  postLiveC1   : R
+  rhoC1        : R
 
-def buildPrePostSnapshotViewR (h : Fin 3) (oldLive rho t : Fin 3 → R) : PrePostSnapshotViewR R :=
-  let v := buildTwoCorruptViewR h oldLive rho t
-  ⟨oldLive, v.snapTargetC1, v.snapTargetC2, v.postLive h, v.postLive (h + 1), v.receiptDelta (h + 1)⟩
+def buildOneCorruptPrePostViewR (h : Fin 3) (oldLive rho t : Fin 3 → R) :
+    OneCorruptPrePostViewR R where
+  oldLive      := oldLive
+  snapTargetC1 := t (h + 1)
+  postLiveH    := oldLive h - t h + rho h
+  postLiveC1   := oldLive (h + 1) - t (h + 1) + rho (h + 1)
+  rhoC1        := rho (h + 1)
 
 /-- Zero-sum refresh vector determined by `(rhoH, rhoC1)` with `rho (h + 2) = -(rhoH + rhoC1)`. -/
 def zeroSumFromPairR (h : Fin 3) (rhoH rhoC1 : R) : Fin 3 → R :=
@@ -1333,17 +1368,17 @@ theorem recon_zeroSumFromPairR (h : Fin 3) (rhoH rhoC1 : R) :
   grind
 
 /-- **Refresh Necessity (`no_refresh_leaks_honest_target_share`)**:
-    Because `postLive i = oldLive i - t i + rho i` does NOT cancel `t_h`, setting `rho = 0`
-    (omitting fresh zero-sum refresh) leaks honest custodian `h`'s erased share deterministically via
-    `oldLive h - postLive h = t h`, and combined with the corrupt pair's shares recovers the entire
-    erased target `(oldLive h - postLive h) + snapTargetC1 + snapTargetC2 = recon t`! -/
+    With `rho = 0`, `postLive i = oldLive i - t i`, so `oldLive i - postLive i = t i` for every
+    custodian. In particular the 1-corrupt view `sv` yields honest `h`'s erased share as
+    `sv.oldLive h - sv.postLiveH = t h`, a second corrupt custodian's share `v.snapTargetC2`
+    completes it to `recon t`, and two sharings that differ at `h` give different `postLive h`. -/
 theorem no_refresh_leaks_honest_target_share (h : Fin 3) (oldLive t : Fin 3 → R) :
     let zeroRho : Fin 3 → R := fun _ => 0
     let v := buildTwoCorruptViewR h oldLive zeroRho t
-    let sv := buildPrePostSnapshotViewR h oldLive zeroRho t
+    let sv := buildOneCorruptPrePostViewR h oldLive zeroRho t
     (∀ i : Fin 3, oldLive i - v.postLive i = t i) ∧
     (sv.oldLive h - sv.postLiveH = t h) ∧
-    ((sv.oldLive h - sv.postLiveH) + sv.snapTargetC1 + sv.snapTargetC2 = recon t) ∧
+    ((sv.oldLive h - sv.postLiveH) + sv.snapTargetC1 + v.snapTargetC2 = recon t) ∧
     (∀ t' : Fin 3 → R, t' h ≠ t h →
       (buildTwoCorruptViewR h oldLive zeroRho t').postLive h ≠ v.postLive h) := by
   intro zeroRho v sv
@@ -1351,10 +1386,10 @@ theorem no_refresh_leaks_honest_target_share (h : Fin 3) (oldLive t : Fin 3 → 
   · intro i
     dsimp only [v, buildTwoCorruptViewR, zeroRho]
     grind
-  · dsimp only [sv, buildPrePostSnapshotViewR, buildTwoCorruptViewR, zeroRho]
+  · dsimp only [sv, buildOneCorruptPrePostViewR, zeroRho]
     grind
   · rw [fin3_sum_perm_ring h]
-    dsimp only [sv, buildPrePostSnapshotViewR, buildTwoCorruptViewR, zeroRho]
+    dsimp only [sv, v, buildOneCorruptPrePostViewR, buildTwoCorruptViewR, zeroRho]
     grind
   · intro t' hne heq
     dsimp only [v, buildTwoCorruptViewR, zeroRho] at heq
@@ -1374,21 +1409,79 @@ theorem all_three_pre_and_post_determine_target (h : Fin 3) (oldLive rho t : Fin
   dsimp only
   grind
 
-/-- Pointwise refresh-bijection invariance of `(oldView, postView)` for fixed `oldLive`:
-    shifting `rhoH ↦ rhoH + (t2 h - t1 h)` (and compensating `rho (h + 2)` to preserve `recon rho = 0`)
-    maps `buildPrePostSnapshotViewR` under `t2` identically onto `buildPrePostSnapshotViewR` under `t1`. -/
-theorem prePostSnapshotViewR_refresh_bijection
+/-- Refresh re-randomization of the 1-corrupt view: if `t1` and `t2` agree on the corrupt share
+    `t (h + 1)`, then shifting honest `h`'s refresh share `rhoH ↦ rhoH + (t2 h - t1 h)` (the
+    compensation lands in the unobserved honest share `rho (h + 2)`, keeping `recon rho = 0`) maps
+    `buildOneCorruptPrePostViewR` under `t2` onto `buildOneCorruptPrePostViewR` under `t1`.
+    `t1 (h + 2)` and `t2 (h + 2)` are unconstrained. -/
+theorem oneCorruptPrePostViewR_refresh_bijection
     (h : Fin 3) (oldLive t1 t2 : Fin 3 → R)
-    (hc1 : t1 (h + 1) = t2 (h + 1)) (hc2 : t1 (h + 2) = t2 (h + 2))
+    (hc1 : t1 (h + 1) = t2 (h + 1))
     (rhoH rhoC1 : R) :
-    buildPrePostSnapshotViewR h oldLive (zeroSumFromPairR h (rhoH + (t2 h - t1 h)) rhoC1) t2 =
-      buildPrePostSnapshotViewR h oldLive (zeroSumFromPairR h rhoH rhoC1) t1 := by
+    buildOneCorruptPrePostViewR h oldLive (zeroSumFromPairR h (rhoH + (t2 h - t1 h)) rhoC1) t2 =
+      buildOneCorruptPrePostViewR h oldLive (zeroSumFromPairR h rhoH rhoC1) t1 := by
   have h1ne := fin3_add1_ne h
-  unfold buildPrePostSnapshotViewR buildTwoCorruptViewR zeroSumFromPairR
-  dsimp only
+  unfold buildOneCorruptPrePostViewR zeroSumFromPairR
   simp only [↓reduceIte, h1ne]
-  rw [← hc1, ← hc2]
-  congr 1 <;> grind
+  rw [← hc1]
+  congr 1
+  grind
+
+/-- **Tightness of the 1-corrupt statement
+    (`one_corrupt_view_plus_third_post_share_determines_target_sum`)**:
+    for every zero-sum refresh, the 1-corrupt view `sv` together with the third post-revocation
+    live share `postLive (h + 2) = oldLive (h + 2) - t (h + 2) + rho (h + 2)` determines the erased
+    target: `recon sv.oldLive - (sv.postLiveH + sv.postLiveC1 + postLive (h + 2)) = recon t`. -/
+theorem one_corrupt_view_plus_third_post_share_determines_target_sum
+    (h : Fin 3) (oldLive rho t : Fin 3 → R) (hρ : recon rho = 0) :
+    let sv := buildOneCorruptPrePostViewR h oldLive rho t
+    recon sv.oldLive -
+        (sv.postLiveH + sv.postLiveC1 + (oldLive (h + 2) - t (h + 2) + rho (h + 2))) =
+      recon t := by
+  intro sv
+  rw [fin3_sum_perm_ring h rho] at hρ
+  rw [fin3_sum_perm_ring h sv.oldLive, fin3_sum_perm_ring h t]
+  dsimp only [sv, buildOneCorruptPrePostViewR]
+  grind
+
+/-- **Refresh does not protect against two corrupt custodians who hold `oldLive h`
+    (`two_corrupt_view_plus_honest_pre_share_determines_target`)**:
+    for EVERY refresh `rho` (zero-sum or not), the 2-corrupt view `v` together with honest `h`'s
+    pre-erasure live share `oldLive h` yields honest `h`'s erased target share as
+    `oldLive h - v.postLive h + v.receiptDelta h = t h`, and with the corrupt target shares the
+    whole erased target `recon t`. Security against two corrupt custodians therefore rests on
+    honest `h` having deleted `oldLive h` before its state is exposed. -/
+theorem two_corrupt_view_plus_honest_pre_share_determines_target
+    (h : Fin 3) (oldLive rho t : Fin 3 → R) :
+    let v := buildTwoCorruptViewR h oldLive rho t
+    (oldLive h - v.postLive h + v.receiptDelta h = t h) ∧
+    ((oldLive h - v.postLive h + v.receiptDelta h) + v.snapTargetC1 + v.snapTargetC2 = recon t) := by
+  intro v
+  refine ⟨?_, ?_⟩
+  · dsimp only [v, buildTwoCorruptViewR]
+    grind
+  · rw [fin3_sum_perm_ring h t]
+    dsimp only [v, buildTwoCorruptViewR]
+    grind
+
+/-- The full 2-corrupt view, when the live shares are `oldLive i = rest i + t i` and `t` is the
+    sharing of `tgt` with corrupt shares `(u1, u2)`, written out: it is a function of
+    `(rest, rho, u1, u2)` only. -/
+theorem twoCorruptViewR_of_dealt_sharing (h : Fin 3) (rest rho : Fin 3 → R) (tgt u1 u2 : R) :
+    buildTwoCorruptViewR h (fun i => rest i + sharingFromCorruptPairR h tgt u1 u2 i) rho
+        (sharingFromCorruptPairR h tgt u1 u2) =
+      { snapTargetC1 := u1
+        snapTargetC2 := u2
+        snapAggC1    := rest (h + 1) + u1
+        snapAggC2    := rest (h + 2) + u2
+        postLive     := fun i => rest i + rho i
+        receiptDelta := rho } := by
+  have h1ne := fin3_add1_ne h
+  have h2ne := fin3_add2_ne h
+  have h21ne := fin3_add2_ne_add1 h
+  unfold buildTwoCorruptViewR sharingFromCorruptPairR
+  simp only [h1ne, h2ne, h21ne, ↓reduceIte]
+  congr 1 <;> funext i <;> grind
 
 theorem generic_one_honest_erasure_algebra
     (h : Fin 3) (oldLive rho : Fin 3 → R) (hρ : recon rho = 0) (tgt tgt' : R) :
@@ -1456,9 +1549,9 @@ section HonestDeletionUnrecoverability
 local instance fp61CommRing : CommRing Fp61 := SilentPcg.toCommRing fp61Field
 
 abbrev TwoCorruptErasureView := TwoCorruptViewR Fp61
-abbrev PrePostSnapshotView := PrePostSnapshotViewR Fp61
+abbrev OneCorruptPrePostView := OneCorruptPrePostViewR Fp61
 abbrev buildTwoCorruptView := @buildTwoCorruptViewR Fp61 fp61CommRing
-abbrev buildPrePostSnapshotView := @buildPrePostSnapshotViewR Fp61 fp61CommRing
+abbrev buildOneCorruptPrePostView := @buildOneCorruptPrePostViewR Fp61 fp61CommRing
 abbrev zeroSumFromPair := @zeroSumFromPairR Fp61 fp61CommRing
 abbrev retargetSharing := @retargetSharingR Fp61 fp61CommRing
 abbrev retargetOldLive := @retargetOldLiveR Fp61 fp61CommRing
@@ -1543,38 +1636,44 @@ private theorem finCount_comp_bijection {N : Nat} (f g : Fin N → Fin N)
   exact Hfhss.DarkPouw.WeightRandomizer.countP_comp_bijection f g hgf hfg
     (List.finRange N) (List.nodup_finRange N) (fun x => List.mem_finRange x) P
 
-/-- **Uniform Fresh Zero-Sum Refresh Hides `t_h` from `(oldView, postView)`
+/-- **Uniform zero-sum refresh hides `t h` from ONE corrupt custodian
     (`uniform_zero_sum_refresh_hides_target_share`)**:
-    With `oldLive : Fin 3 → Fp61` held FIXED (including honest custodian `h`'s pre-revocation live
-    share `oldLive h` exposed in `oldView`!) and `postLive i = oldLive i - t i + rho i`:
-    1. **Without refresh (`rho = 0`)**: `oldLive h - postLive h = t h` deterministically leaks `t h`,
-       distinguishing any `t1 h ≠ t2 h` with 100% certainty;
-    2. **With uniform fresh zero-sum refresh `rho` (`recon rho = 0`, `p61^2` equally likely triples)**:
-       for EVERY two target share vectors `t1, t2` agreeing on `{h + 1, h + 2}` (with arbitrary
-       distinct `t1 h ≠ t2 h`) and EVERY distinguisher `D : PrePostSnapshotView → Bool`, the exact
-       accepting count `finCount (p61 * p61)` of `D (oldView, postView)` is **IDENTICAL** for
-       `t1` and `t2`! -/
+    This is a 1-corrupt statement. The adversary is custodian `h + 1`, who holds its target share
+    `t (h + 1)`, its post-revocation live share and its refresh share `rho (h + 1)`, and who also
+    obtained all three pre-revocation live shares `oldLive` (held FIXED here, including honest
+    `h`'s `oldLive h`) and honest `h`'s post-revocation live share (`OneCorruptPrePostView`). It
+    does not see `t (h + 2)`, `rho (h + 2)` or `postLive (h + 2)`: custodian `h + 2` is honest.
+    1. **Without refresh (`rho = 0`)**: `oldLive h - postLiveH = t h`, and `t1 h ≠ t2 h` gives
+       different `postLiveH`.
+    2. **With a uniform zero-sum refresh** (`recon rho = 0`, indexed by `(rho h, rho (h + 1))`,
+       `p61^2` triples): for any two target sharings `t1`, `t2` with `t1 (h + 1) = t2 (h + 1)` and
+       every distinguisher `D : OneCorruptPrePostView → Bool`, the number of refreshes on which
+       `D` accepts is the same under `t1` and `t2`.
+    Against two corrupt custodians the refresh hides nothing
+    (`two_corrupt_view_plus_honest_pre_share_determines_target`); and this view plus
+    `postLive (h + 2)` determines `recon t`
+    (`one_corrupt_view_plus_third_post_share_determines_target_sum`). -/
 theorem uniform_zero_sum_refresh_hides_target_share
     (h : Fin 3) (oldLive t1 t2 : Fin 3 → Fp61)
-    (hc1 : t1 (h + 1) = t2 (h + 1)) (hc2 : t1 (h + 2) = t2 (h + 2)) :
-    -- (1) Without refresh (`rho = 0`), `oldLive h - postLive h = t h` leaks `t h` deterministically
+    (hc1 : t1 (h + 1) = t2 (h + 1)) :
+    -- (1) Without refresh (`rho = 0`), `oldLive h - postLiveH = t h`
     (let zeroRho : Fin 3 → Fp61 := fun _ => fp61Field.zero
-     fp61Field.sub ((buildPrePostSnapshotView h oldLive zeroRho t1).oldLive h)
-       (buildPrePostSnapshotView h oldLive zeroRho t1).postLiveH = t1 h ∧
+     fp61Field.sub ((buildOneCorruptPrePostView h oldLive zeroRho t1).oldLive h)
+       (buildOneCorruptPrePostView h oldLive zeroRho t1).postLiveH = t1 h ∧
      (t1 h ≠ t2 h →
-       (buildPrePostSnapshotView h oldLive zeroRho t1).postLiveH ≠
-         (buildPrePostSnapshotView h oldLive zeroRho t2).postLiveH)) ∧
-    -- (2) Under uniform zero-sum refresh `rho`, `(oldView, postView)` is distributionally independent of `t h`
+       (buildOneCorruptPrePostView h oldLive zeroRho t1).postLiveH ≠
+         (buildOneCorruptPrePostView h oldLive zeroRho t2).postLiveH)) ∧
+    -- (2) Under a uniform zero-sum refresh the 1-corrupt view has the same distribution for `t1`, `t2`
     ((∀ idx : Fin (p61 * p61),
         let p := decodeFp61Pair idx
         recon (zeroSumFromPair h p.1 p.2) = fp61Field.zero) ∧
-     (∀ D : PrePostSnapshotView → Bool,
+     (∀ D : OneCorruptPrePostView → Bool,
         finCount (p61 * p61) (fun idx =>
           let p := decodeFp61Pair idx
-          D (buildPrePostSnapshotView h oldLive (zeroSumFromPair h p.1 p.2) t1)) =
+          D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t1)) =
         finCount (p61 * p61) (fun idx =>
           let p := decodeFp61Pair idx
-          D (buildPrePostSnapshotView h oldLive (zeroSumFromPair h p.1 p.2) t2)))) := by
+          D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t2)))) := by
   refine ⟨?_, ?_, ?_⟩
   · dsimp only
     have hleak := @no_refresh_leaks_honest_target_share Fp61 fp61CommRing h oldLive t1
@@ -1606,47 +1705,98 @@ theorem uniform_zero_sum_refresh_hides_target_share
       dsimp only [fwd, bwd]
       rw [decode_encode_fp61Pair, hsub_add, encode_decode_fp61Pair]
     have hpt : ∀ idx : Fin (p61 * p61),
-        D (buildPrePostSnapshotView h oldLive (zeroSumFromPair h (decodeFp61Pair idx).1 (decodeFp61Pair idx).2) t1) =
-        D (buildPrePostSnapshotView h oldLive (zeroSumFromPair h (decodeFp61Pair (fwd idx)).1 (decodeFp61Pair (fwd idx)).2) t2) := by
+        D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h (decodeFp61Pair idx).1 (decodeFp61Pair idx).2) t1) =
+        D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h (decodeFp61Pair (fwd idx)).1 (decodeFp61Pair (fwd idx)).2) t2) := by
       intro idx
       dsimp only [fwd]
       rw [decode_encode_fp61Pair]
       congr 1
-      exact (@prePostSnapshotViewR_refresh_bijection Fp61 fp61CommRing h oldLive t1 t2 hc1 hc2
+      exact (@oneCorruptPrePostViewR_refresh_bijection Fp61 fp61CommRing h oldLive t1 t2 hc1
         (decodeFp61Pair idx).1 (decodeFp61Pair idx).2).symm
     calc
       finCount (p61 * p61) (fun idx =>
           let p := decodeFp61Pair idx
-          D (buildPrePostSnapshotView h oldLive (zeroSumFromPair h p.1 p.2) t1))
+          D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t1))
         = finCount (p61 * p61) (fun idx =>
             let p := decodeFp61Pair (fwd idx)
-            D (buildPrePostSnapshotView h oldLive (zeroSumFromPair h p.1 p.2) t2)) := by
+            D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t2)) := by
             congr 1; funext idx; exact hpt idx
       _ = finCount (p61 * p61) (fun idx =>
             let p := decodeFp61Pair idx
-            D (buildPrePostSnapshotView h oldLive (zeroSumFromPair h p.1 p.2) t2)) :=
+            D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t2)) :=
           finCount_comp_bijection fwd bwd hgf hfg (fun idx =>
             let p := decodeFp61Pair idx
-            D (buildPrePostSnapshotView h oldLive (zeroSumFromPair h p.1 p.2) t2))
+            D (buildOneCorruptPrePostView h oldLive (zeroSumFromPair h p.1 p.2) t2))
+
+/-- **Two corrupt custodians: the full view is independent of the erased target once honest `h`
+    has deleted `oldLive h` (`two_corrupt_full_view_hides_erased_target`)**:
+    Honest `h`'s live share before revocation is `oldLive h = rest h + t h`, where `rest` is the sum
+    of the surviving episodes' shares and `t = sharingFromCorruptPair h tgt u1 u2` is the 3-of-3
+    sharing of the erased target with corrupt shares `t (h + 1) = u1`, `t (h + 2) = u2` and honest
+    share `t h = tgt - u1 - u2`. For every `rest`, every refresh `rho` (zero-sum or not) and every
+    two targets `tgt`, `tgt'`:
+    1. for all corrupt shares `(u1, u2)`, the two sharings reconstruct to `tgt` and `tgt'`
+       respectively, and the full 2-corrupt view (`buildTwoCorruptView`: both corrupt custodians'
+       target, pre- and post-revocation live and refresh shares, plus honest `h`'s post-revocation
+       live share and refresh share) is IDENTICAL in the two worlds;
+    2. hence for every distinguisher `D : TwoCorruptErasureView → Bool` the number of `(u1, u2)`
+       in `Fp61^2` on which `D` accepts is the same for `tgt` and `tgt'`.
+    The only place `tgt` enters is `oldLive h`, which is not in the view; if it were, the target
+    would be determined (`two_corrupt_view_plus_honest_pre_share_determines_target`). -/
+theorem two_corrupt_full_view_hides_erased_target
+    (h : Fin 3) (rest rho : Fin 3 → Fp61) (tgt tgt' : Fp61) :
+    (∀ u1 u2 : Fp61,
+      recon (sharingFromCorruptPair h tgt u1 u2) = tgt ∧
+      recon (sharingFromCorruptPair h tgt' u1 u2) = tgt' ∧
+      buildTwoCorruptView h
+          (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt u1 u2 i)) rho
+          (sharingFromCorruptPair h tgt u1 u2) =
+        buildTwoCorruptView h
+          (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt' u1 u2 i)) rho
+          (sharingFromCorruptPair h tgt' u1 u2)) ∧
+    (∀ D : TwoCorruptErasureView → Bool,
+      finCount (p61 * p61) (fun idx =>
+        let p := decodeFp61Pair idx
+        D (buildTwoCorruptView h
+            (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt p.1 p.2 i)) rho
+            (sharingFromCorruptPair h tgt p.1 p.2))) =
+      finCount (p61 * p61) (fun idx =>
+        let p := decodeFp61Pair idx
+        D (buildTwoCorruptView h
+            (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt' p.1 p.2 i)) rho
+            (sharingFromCorruptPair h tgt' p.1 p.2)))) := by
+  have hpt : ∀ u1 u2 : Fp61,
+      buildTwoCorruptView h
+          (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt u1 u2 i)) rho
+          (sharingFromCorruptPair h tgt u1 u2) =
+        buildTwoCorruptView h
+          (fun i => fp61Field.add (rest i) (sharingFromCorruptPair h tgt' u1 u2 i)) rho
+          (sharingFromCorruptPair h tgt' u1 u2) := by
+    intro u1 u2
+    exact (@twoCorruptViewR_of_dealt_sharing Fp61 fp61CommRing h rest rho tgt u1 u2).trans
+      (@twoCorruptViewR_of_dealt_sharing Fp61 fp61CommRing h rest rho tgt' u1 u2).symm
+  refine ⟨fun u1 u2 => ⟨recon_dealt h tgt u1 u2, recon_dealt h tgt' u1 u2, hpt u1 u2⟩, ?_⟩
+  intro D
+  congr 1; funext idx
+  exact congrArg D (hpt (decodeFp61Pair idx).1 (decodeFp61Pair idx).2)
 
 /-- **1-of-3 Honest Deletion Information-Theoretic Unrecoverability
     (`one_honest_custodian_erasure_it_unrecoverable`)**:
-    Under 3-of-3 additive secret sharing over `Fp61` with pre-revocation live shares `oldLive`
-    (so `postLive i = oldLive i - t i + rho i` does NOT cancel `t_h`) and zero-sum refresh
-    `recon rho = 0`, whenever **≥ 1 custodian `h : Fin 3` honestly deletes `t h` and overwrites
-    `oldLive h` with `postLive h`**, for ANY two candidate erased values `tgt, tgt' : Fp61`:
-    1. **Exact post-revocation counterfactual erasure**: `recon postLive = recon oldLive - recon t`;
-    2. **Explicit finite bijection (`retargetSharing`, `retargetOldLive`)**: Shifting BOTH `t h` and
-       honest custodian `h`'s unobserved `oldLive h` by `tgt' - tgt` is an exact two-sided bijection
-       preserving corrupt shares `(oldLive (h + 1), oldLive (h + 2), t (h + 1), t (h + 2))` AND
-       making `buildTwoCorruptView` **POINTWISE IDENTICAL**!
-    3. **Zero mutual information / identical `finCount` view distribution over `Fp61^2`**:
-       For EVERY boolean distinguisher `D : TwoCorruptErasureView → Bool`, the exact accepting count
-       over `(u1, u2) ∈ Fp61^2` under `(oldLive, tgt)` equals the count under
-       `(retargetOldLive h tgt tgt' oldLive, tgt')`!
-    4. **Strict posterior uniformity (`1 / p61`)**: Given ANY fixed corrupt shares `(u1, u2)`,
-       for EVERY candidate `cand ∈ Fp61` there exists a UNIQUE honest share `th ∈ Fp61`
-       (`th = cand - u1 - u2`) satisfying `th + u1 + u2 = cand`. -/
+    3-of-3 additive sharing over `Fp61`, pre-revocation live shares `oldLive`,
+    `postLive i = oldLive i - t i + rho i`, zero-sum refresh `recon rho = 0`. The view is the full
+    2-corrupt view `buildTwoCorruptView`, which does not contain honest `h`'s pre-erasure live share
+    `oldLive h`. For ANY two candidate erased values `tgt, tgt' : Fp61`:
+    1. `recon postLive = recon oldLive - recon t`;
+    2. shifting BOTH `t h` and the unobserved `oldLive h` by `tgt' - tgt` (`retargetSharing`,
+       `retargetOldLive`) is an involutive pair of maps that moves the reconstructed target from
+       `tgt` to `tgt'` and leaves `buildTwoCorruptView` pointwise identical;
+    3. the same for dealt sharings `sharingFromCorruptPair h tgt u1 u2`, and consequently for every
+       distinguisher `D : TwoCorruptErasureView → Bool` the accepting count over `(u1, u2) ∈ Fp61^2`
+       under `(oldLive, tgt)` equals the count under `(retargetOldLive h tgt tgt' oldLive, tgt')`;
+    4. given corrupt shares `(u1, u2)`, every candidate `cand ∈ Fp61` is explained by exactly one
+       honest share `th = cand - u1 - u2`.
+    The two worlds compared differ in `oldLive h`; the statement is about an adversary that never
+    sees it. `two_corrupt_view_plus_honest_pre_share_determines_target` is the converse. -/
 theorem one_honest_custodian_erasure_it_unrecoverable
     (h : Fin 3) (oldLive rho : Fin 3 → Fp61) (hρ : recon rho = fp61Field.zero)
     (tgt tgt' : Fp61) :
@@ -1795,7 +1945,9 @@ private theorem ext5_affine_roots_le_one (a b : Fp61Ext5) (ha : a ≠ zeroFp61Ex
   have htf := congrArg toFinExt5 heq
   rwa [toFinExt5_ofFinExt5, toFinExt5_ofFinExt5] at htf
 
-private theorem ext5_mac_forgery_le_one (K valErr macErr : Fp61Ext5) (hval : valErr ≠ zeroFp61Ext5) :
+/-- For a non-zero value error, at most one honest key share `D` (out of `p61^5`) zeroes the
+    live-state MAC residual `macErr - (K + D) * valErr`. -/
+theorem ext5_mac_forgery_le_one (K valErr macErr : Fp61Ext5) (hval : valErr ≠ zeroFp61Ext5) :
     finCount (p61 ^ 5) (fun i =>
       ext5StateMacResidual K valErr macErr (ofFinExt5 i) == zeroFp61Ext5) ≤ 1 := by
   have hneg_nz : negFp61Ext5 valErr ≠ zeroFp61Ext5 := by
@@ -1919,11 +2071,13 @@ theorem receipt_pi3_sum_eq_live_mac_residual (h : Fin 3)
 /-- **Signed & State-Chained `ErasureReceipt` Blocks `LazyRevocation` & `StaleReplay`
     (`signed_chained_erasure_blocks_lazy_and_stale`)**:
     Over concrete `Fp61Ext5 = GF(p61)[X]/(X^5 - X - 5)` (`fp61Ext5Field.card = p61^5 > 2^304`):
-    1. **Contrapositive Rejection of Stale / Unauthorized / Non-Transitioning Receipts**:
-       When ≥ 1 custodian `h : Fin 3` is honest (under EUF-CMA on `authorizedErasureMessages`),
-       ANY receipt with `r.prevCommits ≠ expectedPrevCommits`, `r.commits h ≠ honestNewCommit`,
-       or `∃ i, r.commits i = expectedPrevCommits i` is deterministically REJECTED
-       (`¬ signedChainedErasureVerify ... r`)!
+    1. **Rejection of stale / unauthorized / non-transitioning receipts**:
+       a receipt with `r.prevCommits ≠ expectedPrevCommits` or with
+       `∃ i, r.commits i = expectedPrevCommits i` is rejected by definition of the verifier (its
+       conjuncts `r.prevCommits i = expectedPrevCommits i` and `r.commits i ≠ r.prevCommits i`);
+       these two need no assumption. A receipt with `r.commits h ≠ honestNewCommit` is rejected
+       under the hypothesis that every message verifying under honest `h`'s key lies in
+       `authorizedErasureMessages` (signature unforgeability for `h`).
     2. **Direct Link from `r.pi` (`signedChainedErasureVerify`) to Live SPDZ MAC Residuals**:
        Whenever `signedChainedErasureVerify ... r` holds on a `LiveStateMacExecution`,
        `ext5StateMacResidual K valErr macErr (alpha h) = 0` is FORCED from `ext5Sum3 (r.pi · 3) = 0`!
@@ -1942,7 +2096,7 @@ theorem receipt_pi3_sum_eq_live_mac_residual (h : Fin 3)
        of `p61^5` challenges `c` passes `ext5Sum3 (r.pi · 0) = 0`, `< 2^-304`)! -/
 theorem signed_chained_erasure_blocks_lazy_and_stale :
     (fp61Ext5Field.card = p61 ^ 5 ∧ 2 ^ 304 < p61 ^ 5) ∧
-    -- (1) Contrapositive rejection of stale prevCommits, wrong honest commit, or non-transitioning state
+    -- (1) Stale prevCommits and non-transitioning state: verifier's own checks. Wrong honest commit: signature hypothesis.
     (∀ {Commit Tag PubKey Sig Digest : Type} [DecidableEq Commit]
        (zeroCommit : Commit) (zeroPubKey : PubKey)
        (tagFn : (Fin 3 → Commit) → Fin 3 → Nat → Nat → (Fin 3 → Commit) → (Fin 3 → Fin 4 → Fp61Ext5) → Tag)
@@ -2228,6 +2382,46 @@ info: 'Hfhss.ErasureHonestModel.receipt_pi3_sum_eq_live_mac_residual' depends on
 #print axioms receipt_pi3_sum_eq_live_mac_residual
 
 /--
+info: 'Hfhss.ErasureHonestModel.oneCorruptPrePostViewR_refresh_bijection' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms oneCorruptPrePostViewR_refresh_bijection
+
+/--
+info: 'Hfhss.ErasureHonestModel.one_corrupt_view_plus_third_post_share_determines_target_sum' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms one_corrupt_view_plus_third_post_share_determines_target_sum
+
+/--
+info: 'Hfhss.ErasureHonestModel.two_corrupt_view_plus_honest_pre_share_determines_target' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms two_corrupt_view_plus_honest_pre_share_determines_target
+
+/-- info: 'Hfhss.ErasureHonestModel.twoCorruptViewR_of_dealt_sharing' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms twoCorruptViewR_of_dealt_sharing
+
+/--
+info: 'Hfhss.ErasureHonestModel.two_corrupt_full_view_hides_erased_target' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms two_corrupt_full_view_hides_erased_target
+
+/-- info: 'Hfhss.ErasureHonestModel.ext5_mac_forgery_le_one' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms ext5_mac_forgery_le_one
+
+/--
 info: 'Hfhss.ErasureHonestModel.signed_chained_erasure_blocks_lazy_and_stale' depends on axioms: [propext,
  Classical.choice,
  Quot.sound]
@@ -2284,6 +2478,10 @@ info: 'Hfhss.ErasureHonestModel.fp61Ext5_epoch_soundness_lt_2_pow_neg304' depend
 
 #audit_hfhss_theorem no_refresh_leaks_honest_target_share
 #audit_hfhss_theorem uniform_zero_sum_refresh_hides_target_share
+#audit_hfhss_theorem oneCorruptPrePostViewR_refresh_bijection
+#audit_hfhss_theorem one_corrupt_view_plus_third_post_share_determines_target_sum
+#audit_hfhss_theorem two_corrupt_view_plus_honest_pre_share_determines_target
+#audit_hfhss_theorem two_corrupt_full_view_hides_erased_target
 #audit_hfhss_theorem one_honest_custodian_erasure_it_unrecoverable
 #audit_hfhss_theorem receipt_pi3_sum_eq_live_mac_residual
 #audit_hfhss_theorem signed_chained_erasure_blocks_lazy_and_stale

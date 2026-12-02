@@ -42,6 +42,7 @@ import Hfhss.Tactics
 import Hfhss.VectorSplineAndOneHot
 import Hfhss.VerifiableDcfSpline
 import Hfhss.VerifiedGates
+import Hfhss.ZeroCustodianRlwe
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -314,10 +315,6 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.native_rns_int4_5planes_and_int8_7planes
 
-/-- info: 'Hfhss.DarkPouw.rect_tile_ratio' depends on axioms: [propext] -/
-#guard_msgs in
-#print axioms Hfhss.DarkPouw.rect_tile_ratio
-
 /-- info: 'Hfhss.DarkPouw.kernel_trick_threshold_r64' does not depend on any axioms -/
 #guard_msgs in
 #print axioms Hfhss.DarkPouw.kernel_trick_threshold_r64
@@ -468,7 +465,7 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.C127OutputSwitch.rejects_c127_unswitched_noise_exceeds_q_out
 
--- ThreeCustodianNoise: worst-case correctness of the 3-custodian joint rounding, and its teeth
+-- ThreeCustodianNoise: worst-case correctness of the 3-custodian joint rounding, and its controls
 /-- info: 'Hfhss.ThreeCustodianNoise.unwrap_exact' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ThreeCustodianNoise.unwrap_exact
@@ -610,7 +607,7 @@ and zero custom `axiom` declarations.
 #guard_msgs in
 #print axioms Hfhss.ActiveFhe.postcheck_depends_on_noise
 
--- ValidationLiftAndRounding: the validation/ share lift and readout rounding, exact windows and teeth
+-- ValidationLiftAndRounding: the validation/ share lift and readout rounding, exact windows and controls
 /-- info: 'Hfhss.ValidationLiftAndRounding.lift_carry_exact' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ValidationLiftAndRounding.lift_carry_exact
@@ -1496,7 +1493,7 @@ info: 'Hfhss.DarkPouw.WeightRandomizer.disjoint_halves_13_edits_rank_le_seven' d
 #guard_msgs in
 #print axioms Hfhss.VerifiableDcfSpline.cyclic_dpf_shifted_lut_identity
 
-/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_bound' does not depend on any axioms -/
+/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_bound
 
@@ -1564,3 +1561,80 @@ info: 'Hfhss.ErasureHonestModel.fp61Ext5_epoch_soundness_lt_2_pow_neg304' depend
 /-- info: 'Hfhss.ErasureHonestModel.fp61Ext5_sumcheck_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ErasureHonestModel.fp61Ext5_sumcheck_sound
+
+-- Zero-custodian constant-term RLWE unmasking (`ZeroCustodianRlwe.lean`)
+/-- info: 'Hfhss.ZeroCustodian.qRlwe_is_prime' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.qRlwe_is_prime
+
+/-- info: 'Hfhss.ZeroCustodian.deltaR_mul_q5' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.deltaR_mul_q5
+
+/-- info: 'Hfhss.ZeroCustodian.mulNegacyclic_const' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.mulNegacyclic_const
+
+/-- info: 'Hfhss.ZeroCustodian.mask_phase_coeff' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.mask_phase_coeff
+
+/-- info: 'Hfhss.ZeroCustodian.evalAt_mulNegacyclic' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.evalAt_mulNegacyclic
+
+/-- info: 'Hfhss.ZeroCustodian.slot_phase' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.slot_phase
+
+/-- info: 'Hfhss.ZeroCustodian.gadget_reconstruct' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.gadget_reconstruct
+
+/-- info: 'Hfhss.ZeroCustodian.gadget_reconstruct_sum' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.gadget_reconstruct_sum
+
+/-- info: 'Hfhss.ZeroCustodian.gadgetDigit_range' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.gadgetDigit_range
+
+/-- info: 'Hfhss.ZeroCustodian.rlwe_decode_within' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.rlwe_decode_within
+
+/-- info: 'Hfhss.ZeroCustodian.zero_custodian_decrypt_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.zero_custodian_decrypt_exact
+
+/-- info: 'Hfhss.ZeroCustodian.std128_mask_budget' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.std128_mask_budget
+
+/-- info: 'Hfhss.ZeroCustodian.ev80_mask_budget' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.ev80_mask_budget
+
+/-- info: 'Hfhss.ZeroCustodian.std128_tau_sq' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.std128_tau_sq
+
+/-- info: 'Hfhss.ZeroCustodian.ev80_tau_sq' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.ev80_tau_sq
+
+/-- info: 'Hfhss.ZeroCustodian.mask_reaction_none_of_reject' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.mask_reaction_none_of_reject
+
+/-- info: 'Hfhss.ZeroCustodian.mask_reaction_of_honest' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.mask_reaction_of_honest
+
+/-- info: 'Hfhss.ZeroCustodian.mask_wrong_answer_accept_count' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.mask_wrong_answer_accept_count
+
+/-- info: 'Hfhss.ZeroCustodian.mask_wrong_answer_three_probes' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.ZeroCustodian.mask_wrong_answer_three_probes

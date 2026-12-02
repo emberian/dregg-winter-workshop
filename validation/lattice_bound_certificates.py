@@ -341,10 +341,14 @@ def rns30_primes(ring_n, count):
 LLAMA_PRIMES = (251, 241, 239, 233, 229, 227, 223, 211, 199)
 # Exact `CMLWE_D_LWE_BY_PLANES` (`Standard128`) and `CMLWE_D_LWE_80_BY_PLANES` (`Everyday80`).
 LLAMA_D = {1: 2560, 2: 2560, 3: 2560, 4: 2560, 5: 2560, 6: 2560, 7: 3072, 8: 3584, 9: 4096}
-EVERYDAY80_D = {4: 1216, 5: 1472, 6: 1792}
+EVERYDAY80_D = {4: 1216, 5: 1536, 6: 1792}
 CMLWE_SHARE = [1, 4, 1]   # P(+-1) = 1/6
 CMLWE_NOISE = [1, 6, 1]   # P(+-1) = 1/8
 MODELS = (("classical", "spikeClassical", Model(584)), ("quantum", "spikeQuantum", Model(530, grover=True)))
+# The `Everyday80` rows are also stated with the quantum sieving exponent 0.257 of `validationQuantum`.
+EVERYDAY80_MODELS = MODELS + (("quantum257", "spikeQuantum257", Model(514, grover=True)),)
+# Rows that must reach `EVERYDAY80_TARGET_BITS` under every model of `EVERYDAY80_MODELS`; generation stops otherwise.
+EVERYDAY80_MUST_MEET = ("ev80Planes5",)
 VIEW = {"joint": 3, "oneCorrupt": 2, "twoCorrupt": 1}
 TARGET_BITS = 128
 EVERYDAY80_TARGET_BITS = 80
@@ -379,7 +383,9 @@ PLANES_FIXED = ("planes1", "planes2", "planes3")
 
 
 def groups():
-    """(file name, [(row name, q, n, view, fixed threshold or None, source note)])."""
+    """(file name, [(row name, q, n, view, fixed threshold or None, source note)]).
+
+    An `Everyday80` row carries two more entries: its cost models and its target in bits."""
     def q(planes):
         return math.prod(LLAMA_PRIMES[:planes])
     # planes 1-3 are proved at a fixed 192 bits (1.5 x the target): their optimal thresholds (300-800 bits)
@@ -395,11 +401,14 @@ def groups():
                                     notes.get(p, f"`min_secure_d_lwe(Standard128, {p})`"))]))
     out.append(("Everyday80", [
         ("ev80Planes4", q(4), EVERYDAY80_D[4], "oneCorrupt", None,
-         "`private_finetune.rs` `Everyday80` (`lq = 1`), `Q4`, `D = 1216`"),
+         f"`private_finetune.rs` `Everyday80` (`lq = 1`), `Q4`, `D = {EVERYDAY80_D[4]}`",
+         EVERYDAY80_MODELS, EVERYDAY80_TARGET_BITS),
         ("ev80Planes5", q(5), EVERYDAY80_D[5], "oneCorrupt", None,
-         "`private_finetune.rs` `Everyday80` (`lq > 1`), `Q5`, `D = 1472`"),
+         f"`private_finetune.rs` `Everyday80` (`lq > 1`), `Q5`, `D = {EVERYDAY80_D[5]}`",
+         EVERYDAY80_MODELS, EVERYDAY80_TARGET_BITS),
         ("ev80Planes6", q(6), EVERYDAY80_D[6], "oneCorrupt", None,
-         "`BernsteinAndEveryday80` `Everyday80` 6-plane rows, `Q6`, `D = 1792`"),
+         f"`BernsteinAndEveryday80` `Everyday80` 6-plane rows, `Q6`, `D = {EVERYDAY80_D[6]}`",
+         EVERYDAY80_MODELS, EVERYDAY80_TARGET_BITS),
     ]))
     out.append(("Joint", [("pt6n2560Joint", q(6), 2560, "joint", None, "`compact_mlwe`, `D_LWE = 2560`, no custodian corrupt"),
                           ("q5n2560Joint", q(5), 2560, "joint", None, "`bonsai_ternary_pouw`, `D_LWE5 = 2560`, no custodian corrupt")]))
@@ -507,8 +516,12 @@ def emit_hybrid_checks(pre, args, plan, out):
     return term
 
 
-def emit_row(name, q, n, view, fixed, note, sink, summary):
-    """`sink(None)`: the row's data; `sink(tag)`: one model's certificate and theorems (separate files)."""
+def emit_row(name, q, n, view, fixed, note, *rest):
+    """`sink(None)`: the row's data; `sink(tag)`: one model's certificate and theorems (separate files).
+
+    `rest` is `(sink, summary)` or `(models, target bits, sink, summary)`."""
+    models, target = rest[:-2] if len(rest) == 4 else (MODELS, None)
+    sink, summary = rest[-2:]
     P, w, k = row_params(q, n, view)
     width = lambda g: 2 if g < 128 else 8
     out = sink(None)
@@ -516,7 +529,7 @@ def emit_row(name, q, n, view, fixed, note, sink, summary):
     out.append(f"def {name}.params : LweParams := {lean_params(P)}")
     out.append(f"def {name}.weights : List Nat := {lean_list(w)}")
     out.append(f"\ntheorem {name}.view : Views.ViewOK {name}.params {name}.weights {k} := by decide")
-    for tag, cname, C in MODELS:
+    for tag, cname, C in models:
         out = sink(tag)
         s = Fr(C.sieve, DEN)
         if fixed is None:
@@ -548,6 +561,20 @@ def emit_row(name, q, n, view, fixed, note, sink, summary):
                    f"{beta_T(C, td)} {beta_T(C, th)} {nr0} {b0} {pre}.blocks\n"
                    f"    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)\n"
                    f"    (by decide +kernel) {pre}.hybPre\n    ({hch})")
+        if target is not None:
+            meets = C.sieve * pb >= DEN * target and td >= target and th >= target
+            need(meets or name not in EVERYDAY80_MUST_MEET,
+                 f"{name} {tag}: primal {float(s * pb):.1f}, dual {float(td):.1f}, hybrid {float(th):.1f} "
+                 f"do not all reach {target} bits")
+            if meets:
+                out.append(f"\n/-- `{name}`, {tag}: the primal, dual and hybrid thresholds are each at least `{target}` bits. -/")
+                out.append(f"theorem {pre}.atLeast{target} : RowBoundAtLeast {name}.params {cname} {name}.weights {target} :=\n"
+                           f"  ⟨_, _, _, {pre}, by decide⟩")
+            else:
+                out.append(f"\n/-- Finding: under `{cname}` the thresholds proved for `{name}` do not all reach `{target}` "
+                           f"bits. This is about the\n    thresholds of the certificate above; it exhibits no attack. -/")
+                out.append(f"theorem {pre}.thresholds_below{target} :\n    ¬ MeetsBits {cname} {pb} "
+                           f"({td.numerator}, {td.denominator}) ({th.numerator}, {th.denominator}) {target} := by decide")
         if fixed is None:
             tn = td + Fr(1, 10)
             btn = beta_T(C, tn)
@@ -565,7 +592,7 @@ def emit_row(name, q, n, view, fixed, note, sink, summary):
                            f"(by decide +kernel) (by decide +kernel)")
         summary.append(dict(row=name, model=tag, q=q, n=n, view=view, primal_beta=pb,
                             primal_bits=float(s * pb), dual_bits=float(td), hybrid_bits=float(th)))
-        print(f"{name:22s} {tag:9s} primal beta >= {pb} ({float(s * pb):.1f} b)  dual >= {float(td):.1f}  "
+        print(f"{name:22s} {tag:10s} primal beta >= {pb} ({float(s * pb):.1f} b)  dual >= {float(td):.1f}  "
               f"hybrid >= {float(th):.1f}  blocks {len(blocks)}  bands {sum(len(b[3]) for b in blocks)}  "
               f"prefilter nr0 = {nr0}, beta0 = {b0}",
               file=sys.stderr, flush=True)
@@ -622,10 +649,10 @@ def ph_cert(P, C, T, w):
     return blocks
 
 
-def emit_primal_hybrid_row(name, q, n, view, out, summary):
+def emit_primal_hybrid_row(name, q, n, view, out, summary, models=MODELS, target=None):
     P, w, k = row_params(q, n, view)
     out.append(f"\n/-! ## `{name}`: primal hybrid -/\n")
-    for tag, cname, C in MODELS:
+    for tag, cname, C in models:
         gb = ph_rate(C, w)
         T, blocks = best(lambda t: ph_cert(P, C, t, w), Fr(400), lo=Fr(50))
         need(T is not None, f"{name} {tag}: no primal-hybrid threshold in [50, 400]")
@@ -639,6 +666,9 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary):
         out.append(f"\n/-- `{name}`, {tag}: the primal hybrid costs at least `{float(T):.1f}` bits for every guess count. -/")
         out.append(f"theorem {pre} : PrimalHybridBound {name}.params {cname} {name}.weights ({T.numerator}, {T.denominator}) :=\n"
                    f"  primalHybridBound_of_ok (by decide) {pre}.ok")
+        if target is not None:
+            need(T >= target or name not in EVERYDAY80_MUST_MEET,
+                 f"{name} {tag}: primal hybrid {float(T):.1f} does not reach {target} bits")
         tn = T + Fr(1, 10)
         need(ph_cert(P, C, tn, w) is None, f"{name} {tag}: certificate still passes above its threshold")
         bad = next((i for i, (g0, X) in enumerate(blocks) if not ph_cost_ok(C, tn, gb, g0, X)), None)
@@ -780,11 +810,11 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, sink, summary
               f"prefilter nr0 = {nr0}, beta0 = {b0}", file=sys.stderr, flush=True)
 
 
-def emit_teeth(out):
+def emit_controls(out):
     """For each plane count with a tight row: the largest dimension d - step*k at which the model itself
     has a primal attack below its security target, as an explicit (m, beta)."""
     C = MODELS[0][2]
-    out.append("\n/-! ## Teeth: a smaller dimension admits an explicit primal attack below the target -/\n")
+    out.append("\n/-! ## Controls: a smaller dimension admits an explicit primal attack below the target -/\n")
     for p in range(4, 10):
         q = math.prod(LLAMA_PRIMES[:p])
         n = LLAMA_D[p]
@@ -801,7 +831,7 @@ def emit_teeth(out):
                    f"`{LLAMA_D[p]}`): BKZ-{pb} with `m = {m}` samples succeeds, {float(Fr(C.sieve, DEN) * pb):.1f} bits. -/")
         out.append(f"theorem planes{p}.rejects_d{n} : PrimalAttackBelow {lean_params(P)} spikeClassical {TARGET_BITS} :=\n"
                    f"  primalAttackBelow_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel) (by decide)\n")
-        print(f"tooth planes{p}: d = {n}, beta = {pb}, m = {m}", file=sys.stderr, flush=True)
+        print(f"control planes{p}: d = {n}, beta = {pb}, m = {m}", file=sys.stderr, flush=True)
 
     for p in (4, 5, 6):
         q = math.prod(LLAMA_PRIMES[:p])
@@ -820,20 +850,20 @@ def emit_teeth(out):
                    f"{float(Fr(C.sieve, DEN) * pb):.1f} bits (< {EVERYDAY80_TARGET_BITS}). -/")
         out.append(f"theorem ev80Planes{p}.rejects_d{n} : PrimalAttackBelow {lean_params(P)} spikeClassical {EVERYDAY80_TARGET_BITS} :=\n"
                    f"  primalAttackBelow_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel) (by decide)\n")
-        print(f"tooth ev80Planes{p}: d = {n}, beta = {pb}, m = {m}", file=sys.stderr, flush=True)
+        print(f"control ev80Planes{p}: d = {n}, beta = {pb}, m = {m}", file=sys.stderr, flush=True)
 
-    # SingleServerProfile tooth: at half ring_n = 512 (N = 9216) with 13 x 30-bit primes, primal drops well below 128b.
+    # SingleServerProfile control: at half ring_n = 512 (N = 9216) with 13 x 30-bit primes, primal drops well below 128b.
     CR = RING_MODELS[0][2]
     q_ss13 = math.prod(rns30_primes(1024, 13))
     P_half = Params(9216, q_ss13, Fr(2, 3), Fr(1, 2))
     pb_half = primal_min_beta(P_half, CR.kannan)
     m_half = witness_m(P_half, CR.kannan, pb_half)
-    need(m_half is not None and CR.sieve * pb_half < DEN * TARGET_BITS, "singleServerN1024P13 half-ring tooth failed")
+    need(m_half is not None and CR.sieve * pb_half < DEN * TARGET_BITS, "singleServerN1024P13 half-ring control failed")
     out.append(f"/-- `SingleServerProfile` 13-prime modulus at half ring `N = 9216` (`ring_n = 512`): "
                f"BKZ-{pb_half} with `m = {m_half}` samples succeeds, {float(Fr(CR.sieve, DEN) * pb_half):.1f} bits (< 128). -/")
     out.append(f"theorem singleServerN1024P13.rejects_n9216 : PrimalAttackBelow {lean_params(P_half)} validationClassical {TARGET_BITS} :=\n"
                f"  primalAttackBelow_of_witness (by decide) {m_half} {pb_half} (by decide) (by decide +kernel) (by decide)\n")
-    print(f"tooth singleServerN1024P13: n = 9216, beta = {pb_half}, m = {m_half}", file=sys.stderr, flush=True)
+    print(f"control singleServerN1024P13: n = 9216, beta = {pb_half}, m = {m_half}", file=sys.stderr, flush=True)
 
 
 HEADER = """import Hfhss.ConcreteSecurity.Rows
@@ -861,7 +891,7 @@ FOOTER = "\nend Hfhss.ConcreteSecurity.Shipped\n"
 def main():
     import os
     ap = argparse.ArgumentParser()
-    ap.add_argument("--group", nargs="*", default=None, help="only these files (e.g. Planes6 Teeth)")
+    ap.add_argument("--group", nargs="*", default=None, help="only these files (e.g. Planes6 Controls)")
     ap.add_argument("--lean-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lean",
                                                        "Hfhss", "ConcreteSecurity", "Shipped"))
     args = ap.parse_args()
@@ -915,17 +945,17 @@ def main():
         for rname, rq, rn in [
             ("planes6", math.prod(LLAMA_PRIMES[:6]), LLAMA_D[6]),
             ("planes5", math.prod(LLAMA_PRIMES[:5]), LLAMA_D[5]),
-            ("ev80Planes4", math.prod(LLAMA_PRIMES[:4]), EVERYDAY80_D[4]),
-            ("ev80Planes5", math.prod(LLAMA_PRIMES[:5]), EVERYDAY80_D[5]),
-            ("ev80Planes6", math.prod(LLAMA_PRIMES[:6]), EVERYDAY80_D[6]),
         ]:
             emit_primal_hybrid_row(rname, rq, rn, "oneCorrupt", out, summary)
+        for p in (4, 5, 6):
+            emit_primal_hybrid_row(f"ev80Planes{p}", math.prod(LLAMA_PRIMES[:p]), EVERYDAY80_D[p], "oneCorrupt", out,
+                                   summary, EVERYDAY80_MODELS, EVERYDAY80_TARGET_BITS)
         with open(os.path.join(args.lean_dir, "PrimalHybridRows.lean"), "w") as fh:
             fh.write("\n".join(out) + "\n" + FOOTER)
-    if args.group is None or "Teeth" in args.group:
-        out = [HEADER.format(title="Teeth for the shipped parameter tables (`ConcreteSecurity/Shipped/Teeth.lean`)")]
-        emit_teeth(out)
-        with open(os.path.join(args.lean_dir, "Teeth.lean"), "w") as fh:
+    if args.group is None or "Controls" in args.group:
+        out = [HEADER.format(title="Controls for the shipped parameter tables (`ConcreteSecurity/Shipped/Controls.lean`)")]
+        emit_controls(out)
+        with open(os.path.join(args.lean_dir, "Controls.lean"), "w") as fh:
             fh.write("\n".join(out) + FOOTER)
 
 

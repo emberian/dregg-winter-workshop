@@ -18,7 +18,7 @@ and `crates/dark-pouw/src/{bonsai_ternary_pouw.rs, private_finetune.rs}`:
    purely via exact integer arithmetic.
 2. **Exact Deployed `Standard128` & `Everyday80` Parameter Rows Fed Into Decryption & Settlement**:
    - `PRIMES = [251, 241, 239, 233, 229, 227]`, `Q4 = 3,368,562,317`, `Q5 = 771,400,770,593`, `Q6 = 175,107,974,924,611`.
-   - `CMLWE_D_LWE_BY_PLANES` (`Standard128`: `2560`) and `CMLWE_D_LWE_80_BY_PLANES` (`Everyday80`: `4: 1216, 5: 1472, 6: 1792`).
+   - `CMLWE_D_LWE_BY_PLANES` (`Standard128`: `2560`) and `CMLWE_D_LWE_80_BY_PLANES` (`Everyday80`: `4: 1216, 5: 1536, 6: 1792`).
    - All `K ∈ {5120, 6144, 17408}` and `L ∈ {1, 12, 16, 127}` rows verified for Bernstein tail (`2^-80` / `2^-64` union
      for `Standard128`, `2^-52` / `2^-36` union for `Everyday80`), exact `ThreeCustodianNoise.jointOut` recovery inside
      `|e| < Δ/4`, and Freivalds settlement soundness.
@@ -136,7 +136,7 @@ def minSecureDLwe : SecurityLevel → Nat → Nat
   | .everyday80, 2 => 640
   | .everyday80, 3 => 960
   | .everyday80, 4 => 1216
-  | .everyday80, 5 => 1472
+  | .everyday80, 5 => 1536
   | .everyday80, 6 => 1792
   | .everyday80, 7 => 2048
   | .everyday80, 8 => 2368
@@ -227,12 +227,12 @@ def std128_k17408_l127 : DeployedRow := ⟨.standard128, 6, 2560, 17408, 127, 20
     and automatic dual-prime `(p61, M61)` fallback at 6 planes). -/
 def ev80_k5120_l1    : DeployedRow := ⟨.everyday80, 4, 1216,  5120,   1, 12,   205599, 52, 16, 36, 2, false⟩
 def ev80_k6144_l1    : DeployedRow := ⟨.everyday80, 4, 1216,  6144,   1, 12,   205599, 52, 16, 36, 2, false⟩
-def ev80_k17408_l1   : DeployedRow := ⟨.everyday80, 5, 1472, 17408,   1, 12,  2210816, 52, 16, 36, 2, false⟩
-def ev80_k5120_l12   : DeployedRow := ⟨.everyday80, 5, 1472,  5120,  12, 15,  5885320, 52, 16, 36, 2, false⟩
-def ev80_k6144_l12   : DeployedRow := ⟨.everyday80, 5, 1472,  6144,  12, 15,  5885320, 52, 16, 36, 2, false⟩
-def ev80_k17408_l12  : DeployedRow := ⟨.everyday80, 5, 1472, 17408,  12, 16,  2942659, 52, 16, 36, 2, false⟩
-def ev80_k5120_l16   : DeployedRow := ⟨.everyday80, 5, 1472,  5120,  16, 16,  2942659, 52, 16, 36, 2, false⟩
-def ev80_k6144_l16   : DeployedRow := ⟨.everyday80, 5, 1472,  6144,  16, 16,  2942659, 52, 16, 36, 2, false⟩
+def ev80_k17408_l1   : DeployedRow := ⟨.everyday80, 5, 1536, 17408,   1, 12,  2210816, 52, 16, 36, 2, false⟩
+def ev80_k5120_l12   : DeployedRow := ⟨.everyday80, 5, 1536,  5120,  12, 15,  5885320, 52, 16, 36, 2, false⟩
+def ev80_k6144_l12   : DeployedRow := ⟨.everyday80, 5, 1536,  6144,  12, 15,  5885320, 52, 16, 36, 2, false⟩
+def ev80_k17408_l12  : DeployedRow := ⟨.everyday80, 5, 1536, 17408,  12, 16,  2942659, 52, 16, 36, 2, false⟩
+def ev80_k5120_l16   : DeployedRow := ⟨.everyday80, 5, 1536,  5120,  16, 16,  2942659, 52, 16, 36, 2, false⟩
+def ev80_k6144_l16   : DeployedRow := ⟨.everyday80, 5, 1536,  6144,  16, 16,  2942659, 52, 16, 36, 2, false⟩
 def ev80_k17408_l16  : DeployedRow := ⟨.everyday80, 6, 1792, 17408,  16, 16, 35373056, 52, 16, 36, 2, true⟩
 def ev80_k5120_l127  : DeployedRow := ⟨.everyday80, 6, 1792,  5120, 127, 19, 82580480, 52, 16, 36, 2, true⟩
 def ev80_k6144_l127  : DeployedRow := ⟨.everyday80, 6, 1792,  6144, 127, 19, 83497988, 52, 16, 36, 2, true⟩

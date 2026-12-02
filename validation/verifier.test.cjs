@@ -38,6 +38,24 @@ test("registered fixture requires every opening and the winning settlement slice
   assert.equal(verifyAll({ ...good, w_col_offset: col + 1 }).ok, false);
 });
 
+test("a vector whose planes are not the registered five primes is rejected", () => {
+  const good = loadVector(fixture);
+  const { PRIMES5 } = require("../docs/verifier.js");
+  assert.deepEqual(good.primes, PRIMES5);
+  for (const primes of [
+    [251, 241, 239, 233, 227],
+    [241, 251, 239, 233, 229],
+    [251, 241, 239, 233],
+    [251, 241, 239, 233, 229, 227],
+    [255, 241, 239, 233, 229],
+    undefined,
+  ]) {
+    const r = verifyAll({ ...good, primes });
+    assert.equal(r.ok, false, String(primes));
+    assert.deepEqual(r.steps.filter(s => !s.ok).map(s => s.id), ["coordinates"], String(primes));
+  }
+});
+
 test("a full 34816-column projection crosses exact accumulation chunks", () => {
   const n = 34816;
   const weights = Int8Array.from({ length: n }, (_, i) => (i % 3 - 1) * 127);

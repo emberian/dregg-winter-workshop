@@ -50,7 +50,7 @@
 //! The output polynomial of the scalar gates is evaluated inside the same MPC (step 6 of [`crate::mask_bind`]):
 //! `[r_low]` from the tied bits, the evaluators' coefficient shares as authenticated inputs, the MAC preprocessor's
 //! Beaver triples. Before that the key dealer dealt the `r_low` shares and 2PC triples unchecked; that construction
-//! is kept as [`FaultInjection::legacy_scalar_output`] for the teeth `scalar_r_low_old_accepts_new_rejects` and
+//! is kept as [`FaultInjection::legacy_scalar_output`] for the controls `scalar_r_low_old_accepts_new_rejects` and
 //! `output_triple_old_accepts_new_rejects`. "Accepted" means the layer function returned `Ok` and
 //! [`SpdzLayerContext::verify_layer_batch`] passed.
 //!
@@ -748,7 +748,7 @@ mod one_hot_tests {
     use crate::dpf::dpf_eval_full;
 
     /// The zero vector (`beta = 0`) has `A(chi)^2 - A(chi^2) = 0` at every `chi`; only `nu (C_0 - 1) = -nu` makes the
-    /// residual non-zero. Tooth: the residual with that term dropped (`nu = 0` in the formula) is zero.
+    /// residual non-zero. Control: the residual with that term dropped (`nu = 0` in the formula) is zero.
     #[test]
     fn zero_vector_caught_only_by_the_nu_term() {
         let (ka, kb) = dpf_gen(BUCKET_BITS, 77, 0, P61, [8; 16], [9; 16]);

@@ -127,7 +127,7 @@ ratios within about 15% are noise. Within that:
 For a miner that does exploit weight structure (the C++ fork's ternary kernel), the randomizer would cost one extra
 dense `r x r x r` product per tile. That port is not done.
 
-## 4. Teeth
+## 4. Controls
 
 - Crate (`weight_binding::tests`, `dark_pouw_suite`):
   - `rejects_edited_rank_field_cheater_wins_old_verifier_loses_new`: the trusted-rank verifier accepts the cheater's own

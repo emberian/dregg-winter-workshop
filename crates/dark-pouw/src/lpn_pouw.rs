@@ -1447,7 +1447,7 @@ impl Drop for LpnVulkanMiner {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Tests (including #falsifier falsifiers)
+// Tests (including falsifiers)
 // ---------------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1563,19 +1563,19 @@ mod tests {
                 "midstate ticket matches standalone single_ticket ({dm:?})"
             );
             assert!(verify_lpn_winning_tile(&h, &d, &pf, dm, u64::MAX, &wtree.record));
-            // #falsifier: flipping 1 entry of m_sub rejects.
+            // Falsifier: flipping 1 entry of m_sub rejects.
             let mut bad_m = pf.clone();
             bad_m.m_sub[0] = add31(bad_m.m_sub[0], 1);
             assert!(!verify_lpn_winning_tile(&h, &d, &bad_m, dm, u64::MAX, &wtree.record));
-            // #falsifier: flipping 1 entry of a_strip rejects.
+            // Falsifier: flipping 1 entry of a_strip rejects.
             let mut bad_a = pf.clone();
             bad_a.a_strip[0] = add31(bad_a.a_strip[0], 1);
             assert!(!verify_lpn_winning_tile(&h, &d, &bad_a, dm, u64::MAX, &wtree.record));
-            // #falsifier: out-of-range m_sub entry (>= M31) rejects.
+            // Falsifier: out-of-range m_sub entry (>= M31) rejects.
             let mut bad_r = pf.clone();
             bad_r.m_sub[5] = M31_U32;
             assert!(!verify_lpn_winning_tile(&h, &d, &bad_r, dm, u64::MAX, &wtree.record));
-            // #falsifier: wrong digest mode rejects.
+            // Falsifier: wrong digest mode rejects.
             let other_dm = if dm == DigestMode::TurboShake256 {
                 DigestMode::NhUniversalTurboShake
             } else {
@@ -1609,7 +1609,7 @@ mod tests {
         assert_eq!(min_off_diag_sub_rank_m31(&h128, r), 32);
         assert_eq!(kronecker_unfold_rank_m31(&h128, r), 1);
         assert!(!block_admissible_m31(&h128, r));
-        // #falsifier: even if someone registers an H_128 PTQ1_0 weight, verify_lpn_winning_tile rejects it!
+        // Falsifier: even if someone registers an H_128 PTQ1_0 weight, verify_lpn_winning_tile rejects it!
         let mut h_i8 = vec![0i8; r * r];
         for row in 0..r {
             for col in 0..r {

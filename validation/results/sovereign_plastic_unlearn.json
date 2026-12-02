@@ -1,7 +1,7 @@
 {
 "bench":"crates/dark-pcg-custody/src/bin/sovereign_plastic_agent_demo.rs",
 "processes":"3 custodian OS processes (UnixStream peer mesh) + 1 owner process",
-"field":"F_p61, p = 2^61 - 2^54 + 1","mac_field":"B61Ext5","pairwise_seed_bytes_per_custodian":64,
+"field":"F_p61, p = 2^61 - 2^54 + 1","mac_field":"B61Ext5","pairwise_seed_bytes_per_custodian":0,
 "memory":{"dk":256,"rank_per_episode":1,"storage_elems_per_episode":512,"eta":"1/262144"},
 "key_derivation_ms":312.6,
 "facts":[

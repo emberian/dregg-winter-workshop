@@ -8,7 +8,7 @@ with `lake env lean`, against the built `.olean`s of its imports). With no FILE 
 every `.lean` file under `Hfhss/ConcreteSecurity`. It prints a Markdown table and exits non-zero when
 any file fails to elaborate or exceeds `--limit-mb` peak resident memory (default 2048).
 
-`--tooth` runs the gate on `scripts/cost_gate_tooth/PlantedBallDecide.lean`, a row closed by `decide`
+`--control` runs the gate on `scripts/cost_gate_control/PlantedBallDecide.lean`, a row closed by `decide`
 over a bounded quantifier, and exits zero only if the gate rejects it.
 
 Peak RSS is read from `/usr/bin/time -v` (Linux) or `/usr/bin/time -l` (macOS)."""
@@ -23,7 +23,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-TOOTH = os.path.join(HERE, "cost_gate_tooth", "PlantedBallDecide.lean")
+CONTROL = os.path.join(HERE, "cost_gate_control", "PlantedBallDecide.lean")
 
 
 def measure(path):
@@ -74,11 +74,11 @@ def main():
     ap.add_argument("files", nargs="*")
     ap.add_argument("--limit-mb", type=int, default=2048)
     ap.add_argument("--json")
-    ap.add_argument("--tooth", action="store_true")
+    ap.add_argument("--control", action="store_true")
     a = ap.parse_args()
-    if a.tooth:
-        rows, bad = gate([os.path.relpath(TOOTH, ROOT)], a.limit_mb)
-        print("\n".join(m for _, m in bad) if bad else "tooth: the planted row passed the gate")
+    if a.control:
+        rows, bad = gate([os.path.relpath(CONTROL, ROOT)], a.limit_mb)
+        print("\n".join(m for _, m in bad) if bad else "control: the planted row passed the gate")
         # the plant must elaborate and be rejected for its measured memory, nothing else
         return 0 if [k for k, _ in bad] == ["over"] else 1
     rows, bad = gate(a.files or files(), a.limit_mb)

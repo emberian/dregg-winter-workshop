@@ -160,7 +160,7 @@ OT pads it completes; it receives nothing, so it learns nothing whatever it does
 - Wrong product or OLE shares used to give keys that pass the one-hot check while the mask is off the point (a
   shifted bucket) or the payload is wrong. Every such correlation now has a shadow and is sacrificed under challenges
   from the `a`-`b` seed (`Fp61`: `<= 2/p61` per batch; `Z_{2^128}`: `<= 2^-(128-R)` for an error that changes the mask
-  mod `2^R`). Teeth in `dpf_dkg3` tests (product, payload OLE, MAC-payload OLE) and in the 3-process layer
+  mod `2^R`). Controls in `dpf_dkg3` tests (product, payload OLE, MAC-payload OLE) and in the 3-process layer
   (`dkg_product`: abort in preprocessing; with `--weaken sacrifice` it runs and `conv_act` is off by `0.70`).
 - Wrong OT pads give pseudorandom correction words, so the keys are not one-hot. The one-hot check rejects them
   (`dkg_pad`), and the abort leaks no input bit because the pad error does not depend on any secret.
@@ -191,7 +191,7 @@ comparison (`h + 1 = 2^60`). It is not used by the verified truncation, whose fl
 
 **qwen35 at the worst-case Delta** (`c804cfa`). Both 3-custodian paths now encrypt and decrypt with
 `JointRoundParams::worstcase_3c(K)`: `Delta = 2^21` (window `+-20,874,497`) for gate/up and `Delta = 2^23`
-(window `+-5,218,624`) for down. Round-trip tests at both widths include the window edges, and the tooth decrypts the
+(window `+-5,218,624`) for down. Round-trip tests at both widths include the window edges, and the control decrypts the
 same ciphertext with `2^20` parameters. Each projection records `msg_abs_max` against `msg_window`.
 - The single-process e2e does not run the message-range proof, which exists only in the 3-process
   `Party::range_check`. With it, a window `|m| <= W` must budget for the proved interval
@@ -234,7 +234,7 @@ adds a serial-vs-parallel test (identical material and traffic) and makes the wo
 every class is rejected by the real checker and accepted by the weakened one, including the three helper classes
 `dkg_product`, `dkg_ole` and `dkg_pad`. The exception is `spline_dealer`, whose deviation never fires in
 dealer-free mode because no dealer generates spline keys there; its counterparts are the `dkg_*` classes. That is
-why the file reports `all_teeth: false`; marking the class not applicable is a change to the suite code (asked of
+why the file reports its overall pass flag as false; marking the class not applicable is a change to the suite code (asked of
 the malicious lane). The Mode B body and decryption-share deviations remain accepted (open gaps of that lane).
 
 **qwen35 at the worst-case Delta** (i9-12900, `qwen35_dark_pouw_e2e*.json`, commit `c804cfa`): the largest
@@ -291,7 +291,7 @@ came from runs whose outputs were not archived and from constructions that no lo
 - **Products and OLEs.** It controls B's shares of every commodity product and OLE. Every such item, shadow included,
   carries its own challenge and weight from the A-B seed, so a nonzero error in `Fp61` passes with probability at
   most `2/p61`. In `Z_{2^128}`, an error below bit `R` passes with probability at most `2^-(128-R)`; errors confined to
-  shadows or high bits change no output. Opposite errors in two shadows no longer cancel (tooth
+  shadows or high bits change no output. Opposite errors in two shadows no longer cancel (control
   `rejects_shadow_errors_cannot_cancel`).
 - **OT pads.** It controls the pads it completes. A pad error either changes the correction word, giving non-one-hot
   keys that the dual-execution or one-hot check rejects, or cancels between the two evaluators and changes nothing

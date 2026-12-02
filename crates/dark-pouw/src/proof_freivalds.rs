@@ -451,8 +451,9 @@ pub struct SettledStatement {
 /// ePrint 2026/3039). Decryption also compares the statement with its own ciphertext and weight hints.
 ///
 /// Fields are private, there is no `Clone`, and the only constructor is crate-private. Crate invariant:
-/// `Settled::issue` is called only by [`settle_integer_gemm`], [`settle_gemm_mod_p61`] and
-/// `bonsai_ternary_pouw::settle_q5_lift`, each after every check passed.
+/// `Settled::issue` is called only by [`settle_integer_gemm`], [`settle_gemm_mod_p61`],
+/// `bonsai_ternary_pouw::settle_q5_lift`, and `zero_custodian_pouw::ClientSettledSketch::settle` (a client-private
+/// check under secret probes, whose token only its own client uses), each after every check passed.
 ///
 /// ```
 /// use dark_pouw::proof_freivalds::{settle_integer_gemm, Settled};
@@ -735,7 +736,7 @@ mod tests {
         assert_ne!(weight_digest_i8(&w, 1, len), d0);
     }
 
-    /// #falsifier H1: the Freivalds probes are functions of `(A, W)`, so a correct `X` settles only for the operands
+    /// Falsifier H1: the Freivalds probes are functions of `(A, W)`, so a correct `X` settles only for the operands
     /// it was computed from. A changed `A` or `W` entry, with `X` held fixed, is rejected, and each one moves the
     /// challenge itself.
     #[test]

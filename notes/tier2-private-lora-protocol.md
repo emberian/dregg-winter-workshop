@@ -42,7 +42,7 @@ The result is exactly `X_q A B` over the integers while `|X_q A B| < t_0 t_1 / 2
 
 **Confidentiality against `S`.** `S` sees RLWE ciphertexts and evaluation keys at dimension `9,216`, largest modulus `Q P` of 162 bits. The core-SVP estimate is 167.6 bits classical (`spikes/c127_ctct_lwe_estimate.py`). This rests on two assumptions:
 - Circular security of the relinearization keys, which encrypt `s_X s_Z` and Galois conjugates of `s` under `s`. This is the standard assumption of every relinearizing scheme.
-- `C` never reveals to `S` whether a decryption succeeded or how it was used. A key holder that reacts to malformed outputs gives `S` a decryption oracle. The reaction-oracle teeth in `lean/Hfhss/DarkPouw.lean` are about this class of attack.
+- `C` never reveals to `S` whether a decryption succeeded or how it was used. A key holder that reacts to malformed outputs gives `S` a decryption oracle. The reaction-oracle controls in `lean/Hfhss/DarkPouw.lean` are about this class of attack.
 
 **No integrity.** `S` can return any ciphertext. In `qwen35_private_lora_generate` a changed output coefficient, a wrong key and a tampered `ct(A)` each change the decrypted result, and the binary notices only because it compares against the plaintext product. A deployed `C` has no plaintext product to compare against. Section 4 describes the check that would close this; it is not built.
 

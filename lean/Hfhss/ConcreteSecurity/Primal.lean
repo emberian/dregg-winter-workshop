@@ -202,7 +202,7 @@ end Field
 
 /-! ## An explicit attack point
 
-The other direction, used for teeth: `primalWitness P kannan m β` certifies that BKZ-`β` with `m`
+The other direction, used for controls: `primalWitness P kannan m β` certifies that BKZ-`β` with `m`
 samples **does** satisfy the ADPS16 condition. After multiplying by `2 · 2β(β-1) · d`, the condition
 reads `B ≤ A` with
 

@@ -13,7 +13,7 @@ import Hfhss.ConcreteSecurity.Rows
 With it every statement of `Hfhss.ConcreteSecurity` quantified over `RealLog` specialises to the
 real logarithm, `π` and `e` (`HfhssReal/Rows.lean`).
 
-Teeth (`rejects_no_realLog_*`): the laws admit no structure with `π` or `e` at either end of its
+Controls (`rejects_no_realLog_*`): the laws admit no structure with `π` or `e` at either end of its
 15-digit window, with `π = 22/7`, with the natural logarithm as `log2`, or with `Real.exp` as
 `exp2`.
 -/
@@ -62,7 +62,7 @@ noncomputable def realLog : RealLog ℝ where
 @[simp] theorem realLog_pi : realLog.pi = Real.pi := rfl
 @[simp] theorem realLog_e : realLog.e = Real.exp 1 := rfl
 
-/-! ## Teeth
+/-! ## Controls
 
 The laws of `RealLog` pin `π` and `e` to within `10^-15`: no structure has either constant at
 either end of its 15-digit window (the first four, values within `10^-15` of the true constants),

@@ -4,14 +4,15 @@
 //!
 //! Measures exact multi-core CPU wall-clock latency, wire sizes, multiplicative depth / RNS limbs consumed,
 //! empirical & worst-case noise headroom bits, and numerical accuracy (`max_abs_err`, `rel_l2_err`,
-//! `cosine_similarity`) across 128-bit classical Core-SVP profiles:
-//!   1. `4`-layer Gated-FFN / Bilinear-SwiGLU stack (`Standard128Fast30`: `n = 1024, N = 18,432`,
-//!      `9,216` packed tokens = `18 x 512`, `d_model = 64, d_ff = 128`, `11 + 2 = 13` 30-bit primes).
-//!   2. `2`-layer Full MOAI Causal-Attention + Gated-FFN Transformer stack (`Standard128Fast30`:
-//!      `n = 1024, N = 18,432`, `d_model = 32, d_head = 16, d_ff = 64, window = 4`).
-//!   3. `2`-layer `IND-CPA^D` 40-bit Noise-Flooded Gated-FFN stack (`Standard128Flooded60`:
-//!      `n = 1024, N = 18,432`, `60`-bit double-limb scale over `10 + 3 = 13` 30-bit primes,
-//!      `d_model = 64, d_ff = 128`, `sigma_flood = 2^20 * err_bound`).
+//! `cosine_similarity`) across the production profiles (`SingleServerProfile::is_production_secure`):
+//!   1. `3`-layer Gated-FFN / Bilinear-SwiGLU stack (`standard128_3layer_ffn`: `n = 1024, N = 18,432`,
+//!      `9,216` packed tokens = `18 x 512`, `d_model = 64, d_ff = 128`, `10 + 1 = 11` 30-bit primes).
+//!   2. `2`-layer Full MOAI Causal-Attention + Gated-FFN Transformer stack (`standard128_2layer_attn_ffn`:
+//!      `n = 2048, N = 36,864`, `18 + 3 = 21` primes, `d_model = 32, d_head = 16, d_ff = 64, window = 4`).
+//!   3. `3`-layer `IND-CPA^D` noise-flooded Gated-FFN stack (`standard128_3layer_flooded60`:
+//!      `n = 2048, N = 36,864`, `60`-bit double-limb scale over `18 + 3 = 21` 30-bit primes,
+//!      `d_model = 64, d_ff = 128`, `stat_sec_bits = 32`). The joint-vector flooding width exceeds the
+//!      60-bit scale, so this suite's accuracy columns measure the flood, not the circuit.
 //!
 //! Usage:
 //!   `cargo run --release --example single_server_fhe_bench [-- --d-model 64 --d-ff 128 --json out.json]`
@@ -20,8 +21,8 @@ use dark_pouw::c127_bootstrap::IndCpaDBoundary;
 use dark_pouw::c127_ctct_lora::DEG_W;
 use dark_pouw::par::num_threads;
 use dark_pouw::single_server_fhe::{
-    run_single_server_multilayer, CausalAttnWeights, GatedFfnWeights, SingleServerProfile, SingleServerReport,
-    TransformerLayerWeights,
+    run_single_server_multilayer, CausalAttnWeights, GatedFfnWeights, ProfilePolicy, SingleServerProfile,
+    SingleServerReport, TransformerLayerWeights,
 };
 use dark_pouw::xof::SeedSource;
 
@@ -52,7 +53,7 @@ fn make_inputs(d_model: usize, seq_cap: usize, pad_lead: usize, seed: u64) -> Ve
 fn print_report(tag: &str, r: &SingleServerReport) {
     println!("=== {tag} ===");
     println!(
-        "  ring_n = {} (N_RLWE = {}, packed_tokens = {}, active_tokens = {}), production_128b = {}",
+        "  ring_n = {} (N_RLWE = {}, packed_tokens = {}, active_tokens = {}), production_secure = {}",
         r.ring_n,
         r.rlwe_dim,
         r.packed_tokens,
@@ -165,30 +166,31 @@ fn main() {
     let json_path = args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).cloned();
     let seeds = SeedSource::OsEntropy;
 
-    // Suite 1: 4-Layer classical benchmark Gated-FFN / Bilinear-SwiGLU Stack (`Standard128Fast30`, 9,216 tokens)
+    // Suite 1: 3-Layer Gated-FFN / Bilinear-SwiGLU Stack (`Fast30`, 9,216 tokens)
     // Residual-normalized Xavier/PTQ weights (`||W||_1 / w_quant <= 1`) prevent Cleartext/FHE variance explosion across depth.
-    let prof_fast = SingleServerProfile::standard128_4layer_ffn();
+    let prof_fast = SingleServerProfile::standard128_3layer_ffn();
     let seq_cap = prof_fast.ring_n() / 2; // 512 tokens x 18 sequences = 9,216 tokens
     let max_i8_ffn = ((96 / d_model.max(1)).clamp(1, 16)) as i8;
-    let layers_4ffn: Vec<TransformerLayerWeights> = (0..4)
+    let layers_3ffn: Vec<TransformerLayerWeights> = (0..3)
         .map(|l| TransformerLayerWeights {
             attn: None,
-            ffn: GatedFfnWeights::deterministic(d_model, d_ff, 96.0, max_i8_ffn, true, format!("bench-4ffn-l{l}").as_bytes()),
+            ffn: GatedFfnWeights::deterministic(d_model, d_ff, 96.0, max_i8_ffn, true, format!("bench-3ffn-l{l}").as_bytes()),
         })
         .collect();
-    let x_4ffn = make_inputs(d_model, seq_cap, 0, 0x1024_0004);
-    let rep_4ffn = run_single_server_multilayer(
+    let x_3ffn = make_inputs(d_model, seq_cap, 0, 0x1024_0004);
+    let rep_3ffn = run_single_server_multilayer(
         prof_fast,
-        &layers_4ffn,
-        &x_4ffn,
+        ProfilePolicy::ProductionOnly,
+        &layers_3ffn,
+        &x_3ffn,
         seq_cap,
         IndCpaDBoundary::OneShotEphemeral,
         &seeds,
     )
-    .expect("Suite 1: 4-layer Gated-FFN failed");
-    print_report("1. 4-Layer Gated-FFN / Bilinear-SwiGLU (Standard128Fast30, OneShotEphemeral, 0-Committee, 0-RTT)", &rep_4ffn);
+    .expect("Suite 1: 3-layer Gated-FFN failed");
+    print_report("1. 3-Layer Gated-FFN / Bilinear-SwiGLU (Fast30 n=1024 10+1, OneShotEphemeral, 0-Committee, 0-RTT)", &rep_3ffn);
 
-    // Suite 2: 2-Layer classical benchmark Full MOAI Causal-Attention + Gated-FFN Transformer Stack
+    // Suite 2: 2-Layer Full MOAI Causal-Attention + Gated-FFN Transformer Stack
     let prof_attn = SingleServerProfile::standard128_2layer_attn_ffn();
     let win = 4usize;
     let max_i8_attn = ((32 / d_attn.max(1)).clamp(1, 8)) as i8;
@@ -213,44 +215,49 @@ fn main() {
             ),
         })
         .collect();
-    let x_2attn = make_inputs(d_attn, seq_cap, win - 1, 0x1024_0002);
+    let seq_cap_attn = prof_attn.ring_n() / 2; // 1,024 tokens x 18 sequences
+    let x_2attn = make_inputs(d_attn, seq_cap_attn, win - 1, 0x1024_0002);
     let rep_2attn = run_single_server_multilayer(
         prof_attn,
+        ProfilePolicy::ProductionOnly,
         &layers_2attn,
         &x_2attn,
-        seq_cap,
+        seq_cap_attn,
         IndCpaDBoundary::OneShotEphemeral,
         &seeds,
     )
     .expect("Suite 2: 2-layer Causal-Attn + Gated-FFN failed");
-    print_report("2. 2-Layer Full Causal-Attention + Gated-FFN (MOAI Rotation-Free Dots, Standard128Fast30)", &rep_2attn);
+    print_report("2. 2-Layer Full Causal-Attention + Gated-FFN (MOAI Rotation-Free Dots, Fast30 n=2048 18+3)", &rep_2attn);
 
-    // Suite 3: 2-Layer classical benchmark 60-bit Double-Limb `IND-CPA^D` Noise-Flooded Stack (`stat_sec_bits = 32`)
-    let prof_flood60 = SingleServerProfile::standard128_2layer_flooded60();
-    let layers_2flood: Vec<TransformerLayerWeights> = (0..2)
+    // Suite 3: 3-Layer 60-bit Double-Limb `IND-CPA^D` Noise-Flooded Stack (`stat_sec_bits = 32`)
+    let prof_flood60 = SingleServerProfile::standard128_3layer_flooded60();
+    let seq_cap_flood = prof_flood60.ring_n() / 2;
+    let x_flood = make_inputs(d_model, seq_cap_flood, 0, 0x2048_0003);
+    let layers_flood: Vec<TransformerLayerWeights> = (0..3)
         .map(|l| TransformerLayerWeights {
             attn: None,
             ffn: GatedFfnWeights::deterministic(d_model, d_ff, 96.0, max_i8_ffn, true, format!("bench-flood60-l{l}").as_bytes()),
         })
         .collect();
-    let rep_2flood = run_single_server_multilayer(
+    let rep_flood = run_single_server_multilayer(
         prof_flood60,
-        &layers_2flood,
-        &x_4ffn,
-        seq_cap,
+        ProfilePolicy::ProductionOnly,
+        &layers_flood,
+        &x_flood,
+        seq_cap_flood,
         IndCpaDBoundary::NoiseFlooding { stat_sec_bits: 32 },
         &seeds,
     )
-    .expect("Suite 3: 2-layer Standard128Flooded60 failed");
-    print_report("3. 2-Layer 60-Bit Double-Limb + 32-Bit Li-Micciancio IND-CPA^D Flooding (Standard128Flooded60)", &rep_2flood);
+    .expect("Suite 3: 3-layer Flooded60 failed");
+    print_report("3. 3-Layer 60-Bit Double-Limb + 32-Bit Li-Micciancio IND-CPA^D Flooding (Flooded60 n=2048 18+3)", &rep_flood);
 
     if let Some(p) = json_path {
         let doc = format!(
             "{{\n  \"cpu_threads\": {},\n  \"runs\": [\n    {},\n    {},\n    {}\n  ]\n}}\n",
             num_threads(),
-            report_to_json("4layer_gated_ffn_fast30", &rep_4ffn),
+            report_to_json("3layer_gated_ffn_fast30", &rep_3ffn),
             report_to_json("2layer_causal_attn_ffn_fast30", &rep_2attn),
-            report_to_json("2layer_gated_ffn_flooded60", &rep_2flood),
+            report_to_json("3layer_gated_ffn_flooded60", &rep_flood),
         );
         std::fs::write(&p, doc).expect("write benchmark json");
         println!("wrote benchmark JSON to {p}");

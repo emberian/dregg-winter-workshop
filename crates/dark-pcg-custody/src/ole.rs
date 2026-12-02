@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Pairwise post-quantum RLWE 1-out-of-2 base OT, forward-ratcheted IKNP OT extension,
+//! Pairwise post-quantum RLWE 1-out-of-2 base OT, forward-ratcheted KOS15 OT extension,
 //! `B61Ext5` COPEe vector authentication, and 3-of-3 `F_p61` Beaver multiplication.
 //!
 //! # Construction
@@ -11,10 +11,27 @@
 //!   `R_q` with symmetric centered difference secrets/errors in `[-65535, 65535]^N` (`q / sigma ~ 2^46`,
 //!   deterministic worst-case decryption noise `< 2^44.1 << P61 / 4 ~ 2^59`). All ephemeral lattice
 //!   witnesses are zeroized immediately after setup.
-//! - **Forward-Secure IKNP OT Extension**: Extends the 128 base OTs to arbitrary-length batches of
+//! - **Forward-Secure OT Extension**: Extends the 128 base OTs to arbitrary-length batches of
 //!   61-bit `F_p61` correlations (`Ext5` COPEe MAC shares, elementwise products, and dot products)
 //!   chunked at `1,024` elements per frame (`< 3 MB`), ratcheting and zeroizing every base OT seed
 //!   after each chunk.
+//! - **KOS15 correlation check** (Keller-Orsini-Scholl, CRYPTO 2015, Fig. 7): every extension
+//!   carries `KOS_CHECK_ROWS = kappa + s = 128 + 64` extra rows whose choice bits are fresh receiver
+//!   randomness. Coefficients `chi_j in GF(2^128)` are the Fiat-Shamir hash of the whole column
+//!   message; the receiver sends `x = sum_j x_j chi_j` and `t = sum_j t_j chi_j`, and the sender
+//!   accepts only if `sum_j q_j chi_j = t + x * delta` over every row of the matrix, the rows it
+//!   later uses included. The sender checks before it hashes a single row, so nothing derived from
+//!   `q` leaves it after a failed check. The extra rows mask `x` and are discarded.
+//!
+//! # What the check does and does not give
+//!
+//! The sender's view never depends on column `k` of the receiver's message when `delta_k = 0`, so
+//! no check can reject a deviation confined to such a column. A receiver that deviates in a set of
+//! columns `S` passes exactly when its guess of `delta` on `S` is right (probability `2^-|S|` for
+//! a fresh guess) and learns those bits; otherwise the check fails. `delta` is fixed for the life
+//! of a realm, so the bound only holds because a failed check is fatal: the caller must destroy
+//! the realm ([`crate::verifiable_unlearn`] does). The KOS15 proof of this leakage bound has a
+//! known gap (Roy, CRYPTO 2022, SoftSpokenOT); no attack on these parameters is known.
 
 use std::io;
 use std::sync::OnceLock;
@@ -138,6 +155,102 @@ const TAG_COPEE_EXT5: u64 = 0x4846_4853_434F_5045;
 const TAG_MUL2_FP61: u64 = 0x4846_4853_4D55_4C32;
 const TAG_DOT2_FP61: u64 = 0x4846_4853_444F_5432;
 const TAG_RATCHET: u64 = 0x4846_4853_5254_4348;
+
+/// Extra rows per extension for the KOS15 check: `kappa + s` with `kappa = 128`, `s = 64`.
+pub const KOS_CHECK_ROWS: usize = 192;
+/// Leading bytes of every receiver-to-sender extension message (bumped with the layout).
+const KOS_FRAME_TAG: [u8; 8] = *b"hfKOS15\x01";
+
+/// The sender's KOS15 correlation check rejected the receiver's extension message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KosCheckFailed {
+    pub iknp_sender_id: usize,
+    pub iknp_receiver_id: usize,
+}
+
+impl std::fmt::Display for KosCheckFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "KOS15 correlation check failed (sender {}, receiver {})",
+            self.iknp_sender_id, self.iknp_receiver_id
+        )
+    }
+}
+
+impl std::error::Error for KosCheckFailed {}
+
+/// The [`KosCheckFailed`] carried by `err`, if that is what it is.
+pub fn kos_check_failure(err: &io::Error) -> Option<KosCheckFailed> {
+    err.get_ref()?.downcast_ref::<KosCheckFailed>().copied()
+}
+
+/// Unreduced sum of carry-less products in `GF(2)[X]`, reduced once at the end.
+/// Bit `i` of a `u128` is the coefficient of `X^i`.
+#[derive(Default)]
+struct Gf128Acc {
+    lo: u128,
+    hi: u128,
+}
+
+impl Gf128Acc {
+    /// Add `secret * public`. Runs in time independent of `secret`.
+    #[inline]
+    fn add_product(&mut self, secret: u128, public: u128) {
+        for i in 0..128 {
+            let mask = 0u128.wrapping_sub((public >> i) & 1);
+            self.lo ^= (secret << i) & mask;
+            self.hi ^= ((secret >> 1) >> (127 - i)) & mask;
+        }
+    }
+
+    /// Reduce modulo `X^128 + X^7 + X^2 + X + 1`.
+    fn reduce(mut self) -> u128 {
+        let hi = self.hi;
+        let over = (hi >> 127) ^ (hi >> 126) ^ (hi >> 121);
+        let out = self.lo ^ hi ^ (hi << 1) ^ (hi << 2) ^ (hi << 7) ^ over ^ (over << 1) ^ (over << 2) ^ (over << 7);
+        self.lo.zeroize();
+        self.hi.zeroize();
+        out
+    }
+}
+
+fn gf128_mul(secret: u128, public: u128) -> u128 {
+    let mut acc = Gf128Acc::default();
+    acc.add_product(secret, public);
+    acc.reduce()
+}
+
+/// Fiat-Shamir stream of KOS15 coefficients, bound to the channel, the extension counter, the row
+/// count and every byte of the receiver's column message.
+fn kos_chi_stream(
+    iknp_sender_id: usize,
+    iknp_receiver_id: usize,
+    seq: u64,
+    rows: usize,
+    cols_bytes: &[u8],
+) -> TurboShake256 {
+    let mut h = TurboShake256::new(ds::CHALLENGE);
+    h.absorb(b"hfhss/kos15-chi/v1")
+        .absorb_u64(iknp_sender_id as u64)
+        .absorb_u64(iknp_receiver_id as u64)
+        .absorb_u64(seq)
+        .absorb_u64(rows as u64)
+        .absorb(cols_bytes);
+    h
+}
+
+#[inline]
+fn next_chi(h: &mut TurboShake256) -> u128 {
+    let mut b = [0u8; 16];
+    h.squeeze(&mut b);
+    u128::from_le_bytes(b)
+}
+
+/// Byte length of the receiver's extension message for `n_elems` field elements.
+fn kos_u_msg_len(n_elems: usize) -> usize {
+    8 + BASE_OTS * (n_elems * FP_BITS + KOS_CHECK_ROWS).div_ceil(64) * 8 + 32
+}
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
@@ -438,6 +551,7 @@ fn base_ot_sender_round2(
             iknp_receiver_id,
             pending_rows: Vec::new(),
             pending_bits: Vec::new(),
+            fault_columns: 0,
         },
         ct_msg,
     ))
@@ -616,7 +730,7 @@ fn meta_word(sender_id: usize, receiver_id: usize, seq: u64) -> u64 {
     ((sender_id as u64) << 56) | ((receiver_id as u64) << 48) | (seq & 0x0000_FFFF_FFFF_FFFF)
 }
 
-/// Persistent (forward-ratcheted) IKNP Sender endpoint (`id` sends correlated values, peer chooses bits).
+/// Persistent (forward-ratcheted) OT-extension Sender endpoint (`id` sends correlated values, peer chooses bits).
 pub struct IknpSender {
     delta: u128,
     seeds: Zeroizing<[[u8; 32]; BASE_OTS]>,
@@ -625,20 +739,35 @@ pub struct IknpSender {
     iknp_receiver_id: usize,
 }
 
-impl Drop for IknpSender {
-    fn drop(&mut self) {
+impl Zeroize for IknpSender {
+    fn zeroize(&mut self) {
         self.delta.zeroize();
+        self.seeds.zeroize();
         self.seq.zeroize();
     }
 }
 
+impl Drop for IknpSender {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl IknpSender {
+    /// Rebuild the `q` rows for `n_elems` elements and run the KOS15 check over all of them.
+    /// Returns only the first `n_elems * FP_BITS` rows; the check rows never leave this function.
     fn expand_rows(&mut self, n_elems: usize, u_msg: &[u8]) -> io::Result<(u64, Zeroizing<Vec<u128>>)> {
         let m_bits = n_elems * FP_BITS;
-        let n_blocks = m_bits.div_ceil(64);
-        if u_msg.len() != BASE_OTS * n_blocks * 8 {
-            return Err(invalid("invalid IKNP u_cols length"));
+        let m_ext = m_bits + KOS_CHECK_ROWS;
+        let n_blocks = m_ext.div_ceil(64);
+        let cols_len = BASE_OTS * n_blocks * 8;
+        if u_msg.len() != 8 + cols_len + 32 || u_msg[..8] != KOS_FRAME_TAG {
+            return Err(invalid("invalid KOS15 extension message framing"));
         }
+        let u_msg = &u_msg[8..];
+        let (cols_bytes, tail) = u_msg.split_at(cols_len);
+        let x = u128::from_le_bytes(tail[..16].try_into().unwrap());
+        let t = u128::from_le_bytes(tail[16..].try_into().unwrap());
         let seq = self.seq;
         self.seq += 1;
         let meta = meta_word(self.iknp_sender_id, self.iknp_receiver_id, seq);
@@ -646,7 +775,7 @@ impl IknpSender {
         let cols: [Zeroizing<Vec<u64>>; BASE_OTS] = std::array::from_fn(|col| {
             let mut g = expand_prg_u64s(&self.seeds[col], self.iknp_sender_id, self.iknp_receiver_id, seq, col, n_blocks);
             if ((self.delta >> col) & 1) == 1 {
-                let u_slice = &u_msg[col * n_blocks * 8..(col + 1) * n_blocks * 8];
+                let u_slice = &cols_bytes[col * n_blocks * 8..(col + 1) * n_blocks * 8];
                 for (w, chunk) in g.iter_mut().zip(u_slice.chunks_exact(8)) {
                     *w ^= u64::from_le_bytes(chunk.try_into().unwrap());
                 }
@@ -656,7 +785,26 @@ impl IknpSender {
             g
         });
 
-        Ok((meta, transpose_columns_to_rows(&cols, m_bits)))
+        let mut rows = transpose_columns_to_rows(&cols, m_ext);
+        let mut chi = kos_chi_stream(self.iknp_sender_id, self.iknp_receiver_id, seq, m_ext, cols_bytes);
+        let mut acc = Gf128Acc::default();
+        for &q_row in rows.iter() {
+            acc.add_product(q_row, next_chi(&mut chi));
+        }
+        let mut q = acc.reduce();
+        let mut expected = t ^ gf128_mul(self.delta, x);
+        let consistent = q == expected;
+        q.zeroize();
+        expected.zeroize();
+        if !consistent {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                KosCheckFailed { iknp_sender_id: self.iknp_sender_id, iknp_receiver_id: self.iknp_receiver_id },
+            ));
+        }
+        rows[m_bits..].zeroize();
+        rows.truncate(m_bits);
+        Ok((meta, rows))
     }
 
     fn copee_send(&mut self, alpha_i: Ext5, n_elems: usize, u_msg: &[u8]) -> io::Result<(Vec<Ext5>, Vec<u8>)> {
@@ -750,7 +898,7 @@ impl IknpSender {
     }
 }
 
-/// Persistent (forward-ratcheted) IKNP Receiver endpoint (`id` chooses bits of its `F_p61` shares).
+/// Persistent (forward-ratcheted) OT-extension Receiver endpoint (`id` chooses bits of its `F_p61` shares).
 pub struct IknpReceiver {
     seeds: Zeroizing<[[[u8; 32]; 2]; BASE_OTS]>,
     seq: u64,
@@ -758,23 +906,41 @@ pub struct IknpReceiver {
     iknp_receiver_id: usize,
     pending_rows: Vec<u128>,
     pending_bits: Vec<u8>,
+    /// Adversarial-test deviation, see [`PeerOleMesh::inject_inconsistent_choice_columns`].
+    fault_columns: u128,
 }
 
-impl Drop for IknpReceiver {
-    fn drop(&mut self) {
+impl Zeroize for IknpReceiver {
+    fn zeroize(&mut self) {
+        self.seeds.zeroize();
         self.seq.zeroize();
         self.pending_rows.zeroize();
         self.pending_bits.zeroize();
     }
 }
 
+impl Drop for IknpReceiver {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
 impl IknpReceiver {
-    fn prepare_choice(&mut self, vals: &[u64]) -> (u64, Vec<u8>) {
+    /// Build the extension message `tag || u columns || x || t` for the bits of `vals`, followed
+    /// by `KOS_CHECK_ROWS` uniformly random choice bits that mask `x`.
+    fn prepare_choice(&mut self, rng: &mut OsEntropy, vals: &[u64]) -> (u64, Vec<u8>) {
         let n_elems = vals.len();
         let m_bits = n_elems * FP_BITS;
-        let n_blocks = m_bits.div_ceil(64);
+        let m_ext = m_bits + KOS_CHECK_ROWS;
+        let n_blocks = m_ext.div_ceil(64);
 
         let mut b_words = Zeroizing::new(vec![0u64; n_blocks]);
+        let mut mask_bits = Zeroizing::new([0u8; KOS_CHECK_ROWS / 8]);
+        rng.fill(&mut *mask_bits);
+        for k in 0..KOS_CHECK_ROWS {
+            let idx = m_bits + k;
+            b_words[idx / 64] |= (((mask_bits[k / 8] >> (k % 8)) & 1) as u64) << (idx % 64);
+        }
         self.pending_bits.zeroize();
         self.pending_bits.resize(m_bits, 0);
         for (l, &val) in vals.iter().enumerate() {
@@ -793,7 +959,9 @@ impl IknpReceiver {
         self.seq += 1;
         let meta = meta_word(self.iknp_sender_id, self.iknp_receiver_id, seq);
 
-        let mut u_msg = Vec::with_capacity(BASE_OTS * n_blocks * 8);
+        let cols_len = BASE_OTS * n_blocks * 8;
+        let mut u_msg = Vec::with_capacity(8 + cols_len + 32);
+        u_msg.extend_from_slice(&KOS_FRAME_TAG);
         let t_cols: [Zeroizing<Vec<u64>>; BASE_OTS] = std::array::from_fn(|col| {
             let t0 = expand_prg_u64s(&self.seeds[col][0], self.iknp_sender_id, self.iknp_receiver_id, seq, col, n_blocks);
             let t1 = expand_prg_u64s(&self.seeds[col][1], self.iknp_sender_id, self.iknp_receiver_id, seq, col, n_blocks);
@@ -806,10 +974,31 @@ impl IknpReceiver {
             t0
         });
 
-        let rows = transpose_columns_to_rows(&t_cols, m_bits);
+        // Test-only deviation: flip row 0 of the selected columns, so the choice bit of that
+        // row is no longer the same in every column. Applied before the coefficients are
+        // derived, as a real cheating receiver would.
+        for col in 0..BASE_OTS {
+            if (self.fault_columns >> col) & 1 == 1 {
+                u_msg[8 + col * n_blocks * 8] ^= 1;
+            }
+        }
+
+        let rows = transpose_columns_to_rows(&t_cols, m_ext);
+        let mut chi = kos_chi_stream(self.iknp_sender_id, self.iknp_receiver_id, seq, m_ext, &u_msg[8..]);
+        let mut acc = Gf128Acc::default();
+        let mut x = 0u128;
+        for (idx, &t_row) in rows.iter().enumerate() {
+            let chi_j = next_chi(&mut chi);
+            acc.add_product(t_row, chi_j);
+            x ^= chi_j & 0u128.wrapping_sub(((b_words[idx / 64] >> (idx % 64)) & 1) as u128);
+        }
+        u_msg.extend_from_slice(&x.to_le_bytes());
+        u_msg.extend_from_slice(&acc.reduce().to_le_bytes());
+        debug_assert_eq!(u_msg.len(), kos_u_msg_len(n_elems));
+
         self.pending_rows.zeroize();
         self.pending_rows.clear();
-        self.pending_rows.extend_from_slice(&rows);
+        self.pending_rows.extend_from_slice(&rows[..m_bits]);
         (meta, u_msg)
     }
 
@@ -895,8 +1084,11 @@ impl IknpReceiver {
     }
 }
 
-/// All 4 directed IKNP endpoints held by one custodian (`id <-> next`, `id <-> prev`).
+/// All 4 directed OT-extension endpoints held by one custodian (`id <-> next`, `id <-> prev`).
 /// Contains zero shared seeds with the third party.
+///
+/// Every method that returns `Err` leaves the endpoints unusable for good: the caller must drop
+/// (and thereby zeroize) the mesh and never extend from it again.
 pub struct PeerOleMesh {
     sender_next: IknpSender,
     sender_prev: IknpSender,
@@ -904,7 +1096,32 @@ pub struct PeerOleMesh {
     recv_prev: IknpReceiver,
 }
 
+impl Zeroize for PeerOleMesh {
+    fn zeroize(&mut self) {
+        self.sender_next.zeroize();
+        self.sender_prev.zeroize();
+        self.recv_next.zeroize();
+        self.recv_prev.zeroize();
+    }
+}
+
 impl PeerOleMesh {
+    /// Local-only adversarial behaviour for tests (never reachable from a wire command): as
+    /// receiver, flip row 0 of every column in `columns` of each extension message.
+    pub fn inject_inconsistent_choice_columns(&mut self, columns: u128) {
+        self.recv_next.fault_columns = columns;
+        self.recv_prev.fault_columns = columns;
+    }
+
+    /// True once every secret of all four endpoints has been wiped.
+    pub fn is_zeroized(&self) -> bool {
+        let sender = |s: &IknpSender| s.delta == 0 && s.seeds.iter().all(|k| *k == [0u8; 32]);
+        let receiver = |r: &IknpReceiver| {
+            r.seeds.iter().all(|k| *k == [[0u8; 32]; 2]) && r.pending_rows.is_empty() && r.pending_bits.is_empty()
+        };
+        sender(&self.sender_next) && sender(&self.sender_prev) && receiver(&self.recv_next) && receiver(&self.recv_prev)
+    }
+
     /// Run post-quantum RLWE 1-out-of-2 base OTs across all 6 directed peer channels.
     pub fn setup(mesh: &mut Mesh, rng: &mut OsEntropy, realm: u64) -> io::Result<Self> {
         let id = mesh.id;
@@ -941,12 +1158,18 @@ impl PeerOleMesh {
 
     /// Authenticate 3-of-3 additive value shares `x_i` under 3-of-3 global MAC key `alpha = sum alpha_j`.
     /// Returns custodian `id`'s additive `B61Ext5` MAC shares `m_i` such that `sum m_j = alpha * sum x_j`.
-    pub fn authenticate_batch(&mut self, mesh: &mut Mesh, alpha_i: Ext5, x_i: &[u64]) -> io::Result<Vec<Ext5>> {
+    pub fn authenticate_batch(
+        &mut self,
+        mesh: &mut Mesh,
+        rng: &mut OsEntropy,
+        alpha_i: Ext5,
+        x_i: &[u64],
+    ) -> io::Result<Vec<Ext5>> {
         let mut macs = Vec::with_capacity(x_i.len());
         for chunk in x_i.chunks(CHUNK_ELEMS) {
             let n = chunk.len();
-            let (meta_next, u_to_next) = self.recv_next.prepare_choice(chunk);
-            let (meta_prev, u_to_prev) = self.recv_prev.prepare_choice(chunk);
+            let (meta_next, u_to_next) = self.recv_next.prepare_choice(rng, chunk);
+            let (meta_prev, u_to_prev) = self.recv_prev.prepare_choice(rng, chunk);
             let (u_from_next, u_from_prev) = mesh.exchange_directed(&u_to_next, &u_to_prev)?;
 
             let (s_next, tau_to_next) = self.sender_next.copee_send(alpha_i, n, &u_from_next)?;
@@ -973,6 +1196,7 @@ impl PeerOleMesh {
     pub fn elem2_shares(
         &mut self,
         mesh: &mut Mesh,
+        rng: &mut OsEntropy,
         x1_i: &[u64],
         x2_i: &[u64],
         y_i: &[u64],
@@ -984,8 +1208,8 @@ impl PeerOleMesh {
 
         for ((c_x1, c_x2), c_y) in x1_i.chunks(CHUNK_ELEMS).zip(x2_i.chunks(CHUNK_ELEMS)).zip(y_i.chunks(CHUNK_ELEMS)) {
             let n = c_y.len();
-            let (meta_next, u_to_next) = self.recv_next.prepare_choice(c_y);
-            let (meta_prev, u_to_prev) = self.recv_prev.prepare_choice(c_y);
+            let (meta_next, u_to_next) = self.recv_next.prepare_choice(rng, c_y);
+            let (meta_prev, u_to_prev) = self.recv_prev.prepare_choice(rng, c_y);
             let (u_from_next, u_from_prev) = mesh.exchange_directed(&u_to_next, &u_to_prev)?;
 
             let (s1_n, s2_n, tau_to_next) = self.sender_next.mul2_send(c_x1, c_x2, &u_from_next)?;
@@ -1015,6 +1239,7 @@ impl PeerOleMesh {
     pub fn dot2_shares(
         &mut self,
         mesh: &mut Mesh,
+        rng: &mut OsEntropy,
         x1_i: &[u64],
         x2_i: &[u64],
         ys_i: &[&[u64]],
@@ -1033,8 +1258,8 @@ impl PeerOleMesh {
                 x1_i.chunks(CHUNK_ELEMS).zip(x2_i.chunks(CHUNK_ELEMS)).zip(y_i.chunks(CHUNK_ELEMS))
             {
                 let n = c_y.len();
-                let (meta_next, u_to_next) = self.recv_next.prepare_choice(c_y);
-                let (meta_prev, u_to_prev) = self.recv_prev.prepare_choice(c_y);
+                let (meta_next, u_to_next) = self.recv_next.prepare_choice(rng, c_y);
+                let (meta_prev, u_to_prev) = self.recv_prev.prepare_choice(rng, c_y);
                 let (u_from_next, u_from_prev) = mesh.exchange_directed(&u_to_next, &u_to_prev)?;
 
                 let (s1_n, s2_n, tau_to_next) = self.sender_next.dot2_send(c_x1, c_x2, &u_from_next)?;
@@ -1195,6 +1420,236 @@ mod tests {
         }
     }
 
+    /// Bit-serial reference multiplication in `GF(2)[X] / (X^128 + X^7 + X^2 + X + 1)`.
+    fn gf128_mul_reference(a: u128, b: u128) -> u128 {
+        let (mut acc, mut cur) = (0u128, a);
+        for i in 0..128 {
+            if (b >> i) & 1 == 1 {
+                acc ^= cur;
+            }
+            let carry = cur >> 127;
+            cur = (cur << 1) ^ (carry * 0x87);
+        }
+        acc
+    }
+
+    fn random_u128(rng: &mut OsEntropy) -> u128 {
+        let mut b = [0u8; 16];
+        rng.fill(&mut b);
+        u128::from_le_bytes(b)
+    }
+
+    #[test]
+    fn gf128_accumulator_matches_bit_serial_reference() {
+        assert_eq!(gf128_mul(1 << 127, 2), 0x87);
+        assert_eq!(gf128_mul(1, 1), 1);
+        let mut rng = OsEntropy::open().unwrap();
+        for _ in 0..2000 {
+            let (a, b, c) = (random_u128(&mut rng), random_u128(&mut rng), random_u128(&mut rng));
+            assert_eq!(gf128_mul(a, b), gf128_mul_reference(a, b));
+            assert_eq!(gf128_mul(a, b), gf128_mul(b, a));
+            assert_eq!(gf128_mul(gf128_mul(a, b), c), gf128_mul(a, gf128_mul(b, c)));
+            let mut acc = Gf128Acc::default();
+            acc.add_product(a, c);
+            acc.add_product(b, c);
+            assert_eq!(acc.reduce(), gf128_mul(a ^ b, c));
+        }
+    }
+
+    /// Directed endpoint pair with base-OT seeds laid out as `PeerOleMesh::setup` leaves them.
+    fn endpoint_pair(rng: &mut OsEntropy, delta: u128) -> (IknpSender, IknpReceiver) {
+        let mut pairs = Zeroizing::new([[[0u8; 32]; 2]; BASE_OTS]);
+        let mut chosen = Zeroizing::new([[0u8; 32]; BASE_OTS]);
+        for k in 0..BASE_OTS {
+            pairs[k] = [rng.seed32(), rng.seed32()];
+            chosen[k] = pairs[k][((delta >> k) & 1) as usize];
+        }
+        (
+            IknpSender { delta, seeds: chosen, seq: 0, iknp_sender_id: 0, iknp_receiver_id: 1 },
+            IknpReceiver {
+                seeds: pairs,
+                seq: 0,
+                iknp_sender_id: 0,
+                iknp_receiver_id: 1,
+                pending_rows: Vec::new(),
+                pending_bits: Vec::new(),
+                fault_columns: 0,
+            },
+        )
+    }
+
+    /// One COPEe extension; `Ok(true)` iff the two outputs are additive shares of `alpha * x`.
+    fn copee_round(
+        rng: &mut OsEntropy,
+        sender: &mut IknpSender,
+        receiver: &mut IknpReceiver,
+        vals: &[u64],
+        tamper: impl FnOnce(&mut Vec<u8>),
+    ) -> io::Result<bool> {
+        let alpha = sample_ext5_os(rng);
+        let (meta, mut u_msg) = receiver.prepare_choice(rng, vals);
+        tamper(&mut u_msg);
+        let (s, tau) = sender.copee_send(alpha, vals.len(), &u_msg)?;
+        let r = receiver.copee_recv(meta, vals.len(), &tau)?;
+        Ok((0..vals.len()).all(|l| s[l].add(r[l]) == alpha.scale(vals[l])))
+    }
+
+    #[test]
+    fn kos_extension_is_correct_and_rejects_malformed_frames() {
+        let mut rng = OsEntropy::open().unwrap();
+        let delta = random_u128(&mut rng);
+        let (mut snd, mut rcv) = endpoint_pair(&mut rng, delta);
+        let vals = sample_fps_os(&mut rng, 3);
+        // Several extensions in a row exercise the seed ratchet under the longer row count.
+        for _ in 0..3 {
+            assert!(copee_round(&mut rng, &mut snd, &mut rcv, &vals, |_| {}).unwrap());
+        }
+        let len = kos_u_msg_len(vals.len());
+        assert_eq!(len, 8 + BASE_OTS * 6 * 8 + 32);
+        let malformed: [Box<dyn FnOnce(&mut Vec<u8>)>; 5] = [
+            Box::new(|u| u[0] ^= 1),
+            Box::new(|u| u.truncate(u.len() - 1)),
+            Box::new(|u| u.push(0)),
+            Box::new(move |u| u[len - 32] ^= 1),
+            Box::new(move |u| u[len - 1] ^= 0x80),
+        ];
+        for (case, tamper) in malformed.into_iter().enumerate() {
+            let (mut snd, mut rcv) = endpoint_pair(&mut rng, delta);
+            let err = copee_round(&mut rng, &mut snd, &mut rcv, &vals, tamper).unwrap_err();
+            // A wrong tag or length is a framing error; a wrong `x` or `t` fails the check itself.
+            assert_eq!(kos_check_failure(&err).is_some(), case >= 3, "case {case}");
+        }
+    }
+
+    #[test]
+    fn rejects_single_column_probe_exactly_when_it_guesses_delta_wrong() {
+        let mut rng = OsEntropy::open().unwrap();
+        let delta = random_u128(&mut rng);
+        let vals = sample_fps_os(&mut rng, 2);
+        let m_ext = vals.len() * FP_BITS + KOS_CHECK_ROWS;
+        let n_blocks = m_ext.div_ceil(64);
+        let (mut aborted_zero_guess, mut aborted_one_guess) = (0u32, 0u32);
+        for k in 0..BASE_OTS {
+            let delta_k = (delta >> k) & 1 == 1;
+
+            // Guess `delta_k = 0`: flip row 0 of column `k` and answer the check honestly.
+            let (mut snd, mut rcv) = endpoint_pair(&mut rng, delta);
+            rcv.fault_columns = 1u128 << k;
+            match copee_round(&mut rng, &mut snd, &mut rcv, &vals, |_| {}) {
+                // A right guess is invisible to the sender: its rows are the honest ones.
+                Ok(correct) => assert!(correct && !delta_k, "column {k}"),
+                Err(e) => {
+                    assert!(kos_check_failure(&e).is_some() && delta_k, "column {k}: {e}");
+                    aborted_zero_guess += 1;
+                }
+            }
+
+            // Guess `delta_k = 1`: same flip, and fold `chi_0 * X^k` into `t`.
+            let (mut snd, mut rcv) = endpoint_pair(&mut rng, delta);
+            rcv.fault_columns = 1u128 << k;
+            let outcome = copee_round(&mut rng, &mut snd, &mut rcv, &vals, |u| {
+                let cols = &u[8..8 + BASE_OTS * n_blocks * 8];
+                let chi_0 = next_chi(&mut kos_chi_stream(0, 1, 0, m_ext, cols));
+                let at = u.len() - 16;
+                let t = u128::from_le_bytes(u[at..].try_into().unwrap()) ^ gf128_mul(1u128 << k, chi_0);
+                u[at..].copy_from_slice(&t.to_le_bytes());
+            });
+            match outcome {
+                Ok(_) => assert!(delta_k, "column {k}"),
+                Err(e) => {
+                    assert!(kos_check_failure(&e).is_some() && !delta_k, "column {k}: {e}");
+                    aborted_one_guess += 1;
+                }
+            }
+        }
+        // Whatever it guesses, a probe of column `k` aborts for exactly one value of `delta_k`.
+        assert_eq!(aborted_zero_guess, delta.count_ones());
+        assert_eq!(aborted_one_guess, delta.count_zeros());
+    }
+
+    #[test]
+    fn rejects_wide_inconsistent_choice_unless_delta_vanishes_on_it() {
+        let mut rng = OsEntropy::open().unwrap();
+        let vals = sample_fps_os(&mut rng, 2);
+        // An honestly answered deviation in the column set `S` passes exactly when `delta` is zero
+        // on all of `S`. For the 28 random deltas that has probability 2^-64 per case; the fixed
+        // sparse deltas show the one event in which it does pass.
+        let mut deltas = vec![u128::MAX, 1u128 << 127, 1, 0x5555_5555_5555_5555_5555_5555_5555_5555];
+        deltas.extend((0..28).map(|_| random_u128(&mut rng)));
+        let mut passed = 0;
+        for (i, delta) in deltas.into_iter().enumerate() {
+            for columns in [u128::MAX >> 64, u128::MAX << 64, u128::MAX >> 1] {
+                let (mut snd, mut rcv) = endpoint_pair(&mut rng, delta);
+                rcv.fault_columns = columns;
+                match copee_round(&mut rng, &mut snd, &mut rcv, &vals, |_| {}) {
+                    Ok(correct) => {
+                        assert!(correct && delta & columns == 0 && i < 4);
+                        passed += 1;
+                    }
+                    Err(e) => assert!(kos_check_failure(&e).is_some() && delta & columns != 0),
+                }
+            }
+        }
+        assert_eq!(passed, 3);
+
+        // Flipping row 0 in ALL columns and accounting for it in `x` is not a deviation: it is
+        // the honest message for the input with bit 0 flipped, and the sender must accept it.
+        let delta = random_u128(&mut rng);
+        let (mut snd, mut rcv) = endpoint_pair(&mut rng, delta);
+        let alpha = sample_ext5_os(&mut rng);
+        rcv.fault_columns = u128::MAX;
+        let (meta, mut u_msg) = rcv.prepare_choice(&mut rng, &vals);
+        let m_ext = vals.len() * FP_BITS + KOS_CHECK_ROWS;
+        let at = u_msg.len() - 32;
+        let chi_0 = next_chi(&mut kos_chi_stream(0, 1, 0, m_ext, &u_msg[8..at]));
+        let x = u128::from_le_bytes(u_msg[at..at + 16].try_into().unwrap()) ^ chi_0;
+        u_msg[at..at + 16].copy_from_slice(&x.to_le_bytes());
+        let (s, tau) = snd.copee_send(alpha, vals.len(), &u_msg).unwrap();
+        rcv.pending_bits[0] ^= 1;
+        let r = rcv.copee_recv(meta, vals.len(), &tau).unwrap();
+        assert_eq!(s[0].add(r[0]), alpha.scale(vals[0] ^ 1));
+        assert_eq!(s[1].add(r[1]), alpha.scale(vals[1]));
+    }
+
+    #[test]
+    fn kos_check_rows_hide_the_choice_bits_in_x() {
+        // With the same inputs and the same PRG columns, `x` still changes from run to run:
+        // it is masked by the fresh choice bits of the check rows.
+        let mut rng = OsEntropy::open().unwrap();
+        let vals = sample_fps_os(&mut rng, 2);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..16 {
+            let (_, mut rcv) = endpoint_pair(&mut rng, 0);
+            let (_, u_msg) = rcv.prepare_choice(&mut rng, &vals);
+            let at = u_msg.len() - 32;
+            seen.insert(u_msg[at..at + 16].to_vec());
+        }
+        assert_eq!(seen.len(), 16);
+    }
+
+    #[test]
+    fn endpoints_zeroize_every_secret() {
+        let mut rng = OsEntropy::open().unwrap();
+        let vals = sample_fps_os(&mut rng, 2);
+        let mut ends: Vec<(IknpSender, IknpReceiver)> =
+            (0..2)
+                .map(|_| {
+                    let delta = random_u128(&mut rng) | 1;
+                    endpoint_pair(&mut rng, delta)
+                })
+                .collect();
+        for (_, rcv) in ends.iter_mut() {
+            let _ = rcv.prepare_choice(&mut rng, &vals);
+        }
+        let (s1, r1) = ends.pop().unwrap();
+        let (s0, r0) = ends.pop().unwrap();
+        let mut mesh = PeerOleMesh { sender_next: s0, sender_prev: s1, recv_next: r0, recv_prev: r1 };
+        assert!(!mesh.is_zeroized());
+        mesh.zeroize();
+        assert!(mesh.is_zeroized());
+        assert_eq!((mesh.sender_next.seq, mesh.recv_prev.seq), (0, 0));
+    }
+
     fn connected_meshes() -> [Mesh; 3] {
         let mut peers: [BTreeMap<usize, (Link, Link)>; 3] = Default::default();
         for i in 0..3 {
@@ -1224,9 +1679,9 @@ mod tests {
                         let x_i = sample_fps_os(&mut rng, len);
                         let x2_i = sample_fps_os(&mut rng, len);
                         let y_i = sample_fps_os(&mut rng, len);
-                        let mac_i = ole.authenticate_batch(&mut mesh, alpha_i, &x_i).unwrap();
-                        let (z1_i, z2_i) = ole.elem2_shares(&mut mesh, &x_i, &x2_i, &y_i).unwrap();
-                        let (d1_i, d2_i) = ole.dot2_shares(&mut mesh, &x_i, &x2_i, &[&y_i]).unwrap();
+                        let mac_i = ole.authenticate_batch(&mut mesh, &mut rng, alpha_i, &x_i).unwrap();
+                        let (z1_i, z2_i) = ole.elem2_shares(&mut mesh, &mut rng, &x_i, &x2_i, &y_i).unwrap();
+                        let (d1_i, d2_i) = ole.dot2_shares(&mut mesh, &mut rng, &x_i, &x2_i, &[&y_i]).unwrap();
                         (alpha_i, x_i, x2_i, y_i, mac_i, z1_i, z2_i, d1_i[0], d2_i[0])
                     })
                 })

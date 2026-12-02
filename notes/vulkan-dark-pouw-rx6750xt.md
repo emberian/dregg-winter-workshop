@@ -41,7 +41,7 @@ Ticket modes:
   sub-tile count, for two primes, both transcript modes and both ticket modes.
 - On the GPU the benchmark compares every plane with `mine_plane_fused` and exits non-zero on any difference.
   All runs below matched on every plane.
-- Teeth: a flipped weight trit changes `C'` in exactly its output column and re-hashes those sub-tiles; NH tickets
+- Controls: a flipped weight trit changes `C'` in exactly its output column and re-hashes those sub-tiles; NH tickets
   change with the sub-tile, the tile index and the header, and differ from full-mode tickets; an NH winning-tile
   proof fails under full mode, with a changed sub-tile byte, and with a changed strip byte.
 

@@ -342,11 +342,11 @@ mod tests {
         assert_eq!(settle_calls(), before);
     }
 
-    /// #falsifier (b1): Dropping an unfinished `Epoch` mid-flight (e.g., on an intermediate range abort or early return)
+    /// Falsifier (b1): Dropping an unfinished `Epoch` mid-flight (e.g., on an intermediate range abort or early return)
     /// automatically retires every `LpnSettleKey` recorded in it via `Drop`, preventing a 1-bit abort oracle from
     /// reusing the keys.
     #[test]
-    fn early_drop_retires_all_recorded_keys_tooth() {
+    fn early_drop_retires_all_recorded_keys() {
         let s = setup(4);
         let t_tok = 1;
         let x: Vec<i8> = (0..t_tok * 256).map(|i| ((i * 19) % 255) as i8).collect();
@@ -381,10 +381,10 @@ mod tests {
         );
     }
 
-    /// #falsifier (b2): `EpochSealedShares` keeps outputs strictly secret-shared inside MPC before `Epoch::finish`;
+    /// Falsifier (b2): `EpochSealedShares` keeps outputs strictly secret-shared inside MPC before `Epoch::finish`;
     /// a valid `EpochReceipt` from a different epoch (even with identical `id`) is rejected by `release`.
     #[test]
-    fn sealed_shares_require_matching_finished_receipt_tooth() {
+    fn sealed_shares_require_matching_finished_receipt() {
         let s = setup(2);
         let (ep_a, sealed_a) = run(&s, 1, None);
         let (ep_b, sealed_b) = run(&s, 1, None);
@@ -401,11 +401,11 @@ mod tests {
         assert!(p0_matches <= 2, "single party share leaked {p0_matches} entries");
     }
 
-    /// #falsifier (a-epoch): Miner + 1 corrupt custodian forge `Y` of layer 1 in the nullspace of all `2 * LPN_PROBES`
+    /// Falsifier (a-epoch): Miner + 1 corrupt custodian forge `Y` of layer 1 in the nullspace of all `2 * LPN_PROBES`
     /// probes known to `corrupt`. The honest pair's residuals remain nonzero, so `Epoch::finish` rejects and retires
     /// every key, while `finish_without_fold` accepts the forged output.
     #[test]
-    fn miner_plus_corrupt_custodian_cannot_forge_epoch_tooth() {
+    fn rejects_epoch_forgery_by_miner_plus_corrupt_custodian() {
         let inv31 = |a: u64| -> u64 {
             let (mut r, mut b, mut e) = (1u64, a, P31 - 2);
             while e > 0 {

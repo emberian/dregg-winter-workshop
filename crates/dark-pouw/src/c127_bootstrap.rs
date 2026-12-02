@@ -1172,7 +1172,7 @@ mod tests {
         let max_flood_err_lvl4 = safe_flood_lvl4.iter().zip(&m).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
         assert!(max_flood_err_lvl4 < 1e-6, "88-bit flooded max_err = {max_flood_err_lvl4}");
 
-        // 4. P1-5 Negative Falsifier: A malicious server evaluates a noisy rescaling step (raising true noise
+        // 4. A malicious server evaluates a noisy rescaling step (raising true noise
         //    to `~ 2^12`) and then LIES by overwriting `ct_mal.err_bound = 0.0` (attempting to trick
         //    `QuantizedGrid` into accepting a fine grid `step = 1e-9` and trick `NoiseFlooding` into using
         //    `sigma_flood = 2^20 * 1` instead of `2^20 * B_circuit`!).

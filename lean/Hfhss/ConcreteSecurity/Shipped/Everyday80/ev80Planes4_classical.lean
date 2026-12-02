@@ -157,6 +157,10 @@ theorem ev80Planes4.classical :
       ev80Planes4.classical.hyb6 (hybridChunkOK_append (a := ev80Planes4.classical.blocks7) (b := ev80Planes4.classical.blocks8)
       ev80Planes4.classical.hyb7 ev80Planes4.classical.hyb8)))))))))
 
+/-- `ev80Planes4`, classical: the primal, dual and hybrid thresholds are each at least `80` bits. -/
+theorem ev80Planes4.classical.atLeast80 : RowBoundAtLeast ev80Planes4.params spikeClassical ev80Planes4.weights 80 :=
+  ⟨_, _, _, ev80Planes4.classical, by decide⟩
+
 /-- The dual check does not pass at `92.3` bits. -/
 theorem ev80Planes4.classical.dual_check_fails_above :
     allFrom (dualOK ev80Planes4.params spikeClassical 1216 923 10) 50 (317 - 50) = false :=

@@ -46,5 +46,5 @@ fn a_non_boolean_solution_opens_the_scheme_without_booleanity_points() {
     let p = Params::insecure_toy();
     let mut ct = vec![];
     encrypt_without_booleanity(&s, &p, b"x = 2", &mut ct, &mut ChaCha20Rng::seed_from_u64(31)).unwrap();
-    assert!(matches!(attack(&ct, true), Outcome::Message(ref m) if m == b"x = 2"), "the ablated scheme should open: the test has no teeth otherwise");
+    assert!(matches!(attack(&ct, true), Outcome::Message(ref m) if m == b"x = 2"), "the ablated scheme should open: the test cannot fail otherwise");
 }

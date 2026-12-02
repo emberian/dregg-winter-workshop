@@ -36,14 +36,16 @@ import concrete_lattice_estimator as val  # noqa: E402
 from lattice_bound_certificates import PLANES_FIXED, PLANES_LOW_BITS  # noqa: E402
 
 LEAN_DIR = os.path.join(HERE, "..", "lean", "Hfhss", "ConcreteSecurity", "Shipped")
-SIEVE = {"spikeClassical": 0.292, "spikeQuantum": 0.265}
+SIEVE = {"spikeClassical": 0.292, "spikeQuantum": 0.265, "spikeQuantum257": 0.257}
 GAP = {"primal_beta": 2, "dual": 0.45, "hybrid_classical": 3.5, "hybrid_quantum": 7.5}
 SLACK = 0.06  # estimator float noise and its 0.1-bit reporting
 RING_COEFF = {"validationClassical": val.CLASSICAL, "validationQuantum": val.QUANTUM}
 RING_GAP = {"primal_beta": 2, "dual": 0.4, "hybrid_classical": 5.2, "hybrid_quantum": 8.2}
-# Every shipped row and model: 16 plain-LWE rows and 13 ring rows, two cost models each.
-EXPECTED_PAIRS = 58
-EXPECTED_PH = 10
+# Every shipped row and model: 16 plain-LWE rows and 13 ring rows, two cost models each, and the three
+# `Everyday80` rows once more under `spikeQuantum257`.
+EXPECTED_PAIRS = 61
+EXPECTED_PH = 13
+TAGS = r"(classical|quantum257|quantum)"
 
 
 def lean_files():
@@ -58,7 +60,7 @@ def lean_rows():
             params[m.group(1)] = tuple(int(x) for x in m.groups()[1:])
         for m in re.finditer(r"theorem (\w+)\.view : Views\.ViewOK \1\.params \1\.weights (\d+)", text):
             views[m.group(1)] = int(m.group(2))
-        for m in re.finditer(r"theorem (\w+)\.(classical|quantum) :\s+RowBound \1\.params (\w+) \1\.weights (\d+) "
+        for m in re.finditer(r"theorem (\w+)\." + TAGS + r" :\s+RowBound \1\.params (\w+) \1\.weights (\d+) "
                              r"\((\d+), (\d+)\) \((\d+), (\d+)\)", text):
             row, tag, model, x, dn, dd, hn, hd = m.groups()
             rows.append(dict(row=row, tag=tag, model=model, primal_beta=int(x),
@@ -116,14 +118,14 @@ def primal_hybrid_bounds(rows):
     """Compare the ten certified guessing bounds against the estimator's BKZ grid."""
     path = os.path.join(LEAN_DIR, "PrimalHybridRows.lean")
     text = open(path).read()
-    statements = re.findall(r"theorem (\w+)\.(classical|quantum)\.ph : PrimalHybridBound \1\.params (\w+) \1\.weights \((\d+), (\d+)\)", text)
+    statements = re.findall(r"theorem (\w+)\." + TAGS + r"\.ph : PrimalHybridBound \1\.params (\w+) \1\.weights \((\d+), (\d+)\)", text)
     if len(statements) != EXPECTED_PH:
         raise ValueError(f"expected {EXPECTED_PH} PrimalHybridBound statements, found {len(statements)}")
     out = []
     for name, tag, model, num, den in statements:
         row = next(r for r in rows if r["row"] == name and r["tag"] == tag)
         pmf, ss, se = est.view(row["honest"])
-        rate = -math.log2(max(pmf.values())) / (2 if tag == "quantum" else 1)
+        rate = -math.log2(max(pmf.values())) / (1 if tag == "classical" else 2)
         best, guess = math.inf, 0
         while guess < row["n"] and guess * rate < best:
             beta = est.primal_usvp(row["n"] - guess, row["q"], est.SAMPLE_CAP_DEFAULT, ss, se)["beta"]
@@ -171,6 +173,26 @@ def certified_rust_profiles(rows, bad):
                         primal_beta=matches[0]["primal_beta"] if matches else None,
                         certified=bool(matches)))
 
+    # Each `private_finetune.rs` security figure is the Lean lower bound of its row, to the 0.1 bit it is printed at.
+    ph_text = open(os.path.join(LEAN_DIR, "PrimalHybridRows.lean")).read()
+    ph_bits = {(n, t): int(a) / int(b) for n, t, _, a, b in re.findall(
+        r"theorem (\w+)\." + TAGS + r"\.ph : PrimalHybridBound \1\.params (\w+) \1\.weights \((\d+), (\d+)\)", ph_text)}
+    for (prof, body), rec in zip(re.findall(
+            r"\(Self::(Standard128|Everyday80), (?:1|_)\) => BaseSecurityParams \{(.*?)\n            \}", base, re.S), out):
+        if not rec["certified"]:
+            continue
+        for tag, field in (("classical", "core_svp_classical_bits"), ("quantum", "core_svp_quantum_bits")):
+            lean = next(r for r in rows if r["row"] == rec["lean_row"] and r["tag"] == tag)
+            bound = min([SIEVE[lean["model"]] * lean["primal_beta"], lean["dual"], lean["hybrid"]]
+                        + ([ph_bits[(rec["lean_row"], tag)]] if (rec["lean_row"], tag) in ph_bits else []))
+            stated = float(re.search(field + r": ([0-9.]+)", body).group(1))
+            rec[field] = dict(rust=stated, lean_lower_bound=bound)
+            if stated > bound + 1e-9 or bound - stated >= 0.1:
+                bad.append(f"private_finetune::{prof} ({rec['lean_row']}): {field} = {stated} is not the Lean bound {bound}")
+        beta = int(re.search(r"bkz_beta: (\d+)", body).group(1))
+        if beta != rec["primal_beta"]:
+            bad.append(f"private_finetune::{prof} ({rec['lean_row']}): bkz_beta = {beta}, Lean proves {rec['primal_beta']}")
+
     # Everyday80 6-plane (`Q6`, `d_lwe = 1792`)
     q6 = 251 * 241 * 239 * 233 * 229 * 227
     m_ev6 = [r for r in by_nq.get((1792, q6), []) if r.get("honest") == 2]
@@ -204,12 +226,12 @@ def certified_rust_profiles(rows, bad):
 
     # SingleServerProfile constructors & production cap
     single = source("single_server_fhe.rs")
-    ss_ctors = re.findall(r"pub fn (standard128_\w+)\(\) -> Self \{\s+Self::(Standard128\w+) \{ ([^}]+) \}", single)
-    if len(ss_ctors) != 4:
-        raise ValueError(f"expected four single-server constructors, found {len(ss_ctors)}")
+    ss_ctors = re.findall(r"pub fn (standard128_\w+)\(\) -> Self \{\s+Self::(Fast30|Flooded60) \{ ([^}]+) \}", single)
+    if len(ss_ctors) != 3 or len(re.findall(r"pub fn standard128_\w+\(\) -> Self", single)) != 3:
+        raise ValueError(f"expected three single-server constructors, found {len(ss_ctors)}")
     for name, _, body in ss_ctors:
         params = {k: int(v) for k, v in re.findall(r"(\w+): (\d+)", body)}
-        ring_n = params.get("ring_n", 1024)
+        ring_n = params["ring_n"]
         ps = rns30_primes(ring_n, params["l_data"] + params["l_special"])
         matches = by_nq.get((18 * ring_n, math.prod(ps)), [])
         if not matches:
@@ -219,15 +241,19 @@ def certified_rust_profiles(rows, bad):
                         primal_beta=matches[0]["primal_beta"] if matches else None,
                         certified=bool(matches)))
 
-    # Also check the `is_production_secure()` 11-prime cap at ring_n = 1024
-    ps11 = rns30_primes(1024, 11)
-    m11 = by_nq.get((18 * 1024, math.prod(ps11)), [])
-    if not m11:
-        bad.append("SingleServerProfile::is_production_secure (ring_n=1024, 11 primes): missing Lean RowBoundAut certificate")
-    out.append(dict(profile="single_server_production_cap_n1024_p11", n=18 * 1024, primes=ps11,
-                    lean_row=m11[0]["row"] if m11 else None,
-                    primal_beta=m11[0]["primal_beta"] if m11 else None,
-                    certified=bool(m11)))
+    # Also check the `is_production_secure()` caps: 11 primes at ring_n = 1024, 21 at ring_n = 2048
+    caps = {int(n): int(c) for n, c in re.findall(r"pub const MAX_PRODUCTION_PRIMES_N(\d+): usize = (\d+);", single)}
+    if caps != {1024: 11, 2048: 21}:
+        raise ValueError(f"unexpected single-server production caps {caps}")
+    for ring_n, cap in caps.items():
+        ps = rns30_primes(ring_n, cap)
+        m = by_nq.get((18 * ring_n, math.prod(ps)), [])
+        if not m:
+            bad.append(f"SingleServerProfile::is_production_secure (ring_n={ring_n}, {cap} primes): missing Lean RowBoundAut certificate")
+        out.append(dict(profile=f"single_server_production_cap_n{ring_n}_p{cap}", n=18 * ring_n, primes=ps,
+                        lean_row=m[0]["row"] if m else None,
+                        primal_beta=m[0]["primal_beta"] if m else None,
+                        certified=bool(m)))
     return out
 
 
@@ -243,10 +269,15 @@ def main():
         o = oracle(r["n"], r["q"], r["honest"])
         if not (abs(o["sigma_s"] ** 2 - r["var_s"]) < 1e-12 and abs(o["sigma_e"] ** 2 - r["var_e"]) < 1e-12):
             sys.exit(f"{r['row']}: the estimator's variances differ from the Lean row's")
-        quantum = r["tag"] == "quantum"
+        quantum = r["tag"] != "classical"
         py_beta = o["primal"]["beta"]
         py_dual = o["dual"]["quantum" if quantum else "classical"]
         py_hyb = (o["hybrid_q"] if quantum else o["hybrid"])["bits"]
+        if SIEVE[r["model"]] not in (0.292, 0.265):
+            # The estimator's quantum line is 0.265 beta; restate it at this model's exponent.
+            py_dual = o["dual"]["classical"] - (0.292 - SIEVE[r["model"]]) * o["dual"]["beta"]
+            py_hyb = est.dual_hybrid(r["n"], r["q"], est.SAMPLE_CAP_DEFAULT, o["pmf"], o["sigma_s"], o["sigma_e"],
+                                     quantum=True, quantum_sieve=SIEVE[r["model"]])["bits"]
         gap_h = GAP["hybrid_quantum" if quantum else "hybrid_classical"]
         fixed = r["row"] in PLANES_FIXED
         if fixed and not (r["dual"] == r["hybrid"] == float(PLANES_LOW_BITS)):
@@ -262,11 +293,16 @@ def main():
                 bad.append(f"{r['row']}.{r['tag']}: Lean {name} bound exceeds the Python estimate")
             if not gap:
                 bad.append(f"{r['row']}.{r['tag']}: {name} gap between Python ({py_hyb if name=='hybrid' else py_dual if name=='dual' else py_beta}) and Lean ({r[name if name!='primal' else 'primal_beta']}) is larger than recorded")
-        print(f"{r['row']:22s} {r['tag']:9s} | {r['primal_beta']:8d} {py_beta:8d} | {r['dual']:8.1f} {py_dual:8.1f} | "
+        print(f"{r['row']:22s} {r['tag']:10s} | {r['primal_beta']:8d} {py_beta:8d} | {r['dual']:8.1f} {py_dual:8.1f} | "
               f"{r['hybrid']:8.1f} {py_hyb:8.1f}")
-        out.append(dict(row=r["row"], model=r["tag"], n=r["n"], log2_q=math.log2(r["q"]), honest_shares=r["honest"],
-                        lean=dict(primal_beta=r["primal_beta"], dual_bits=r["dual"], hybrid_bits=r["hybrid"]),
-                        python=dict(primal_beta=py_beta, dual_bits=py_dual, hybrid_bits=py_hyb),
+        s = SIEVE[r["model"]]
+        out.append(dict(row=r["row"], model=r["tag"], cost_model=r["model"], sieve_exponent=s,
+                        n=r["n"], log2_q=math.log2(r["q"]), honest_shares=r["honest"],
+                        lean=dict(primal_beta=r["primal_beta"], primal_bits=round(s * r["primal_beta"], 3),
+                                  dual_bits=r["dual"], hybrid_bits=r["hybrid"],
+                                  min_bits=min(s * r["primal_beta"], r["dual"], r["hybrid"])),
+                        python=dict(primal_beta=py_beta, primal_bits=round(s * py_beta, 3), dual_bits=py_dual,
+                                    hybrid_bits=py_hyb, min_bits=min(s * py_beta, py_dual, py_hyb)),
                         stated_at_fixed_threshold=not tight))
     for r in [r for r in lean_ring_rows() if args.row is None or r["row"] in args.row]:
         o = ring_oracle(r)

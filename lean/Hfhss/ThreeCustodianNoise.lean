@@ -107,7 +107,7 @@ theorem lowstep_exact (half r b x_low : Int) (hh : 0 < half) (hr0 : 0 ≤ r) (hr
       have h2 : (x_low + r - half) % half = x_low + r - half := Int.emod_eq_of_lt (by omega) (by omega)
       simp only [h1, h2, ite_true]; omega
 
-/-- **#falsifier** for the step-2 side condition: with the top bit of `x_low` set, a valid pad
+/-- **Counterexample** for the step-2 side condition: with the top bit of `x_low` set, a valid pad
     (`r = half - 1`, `b = 0`) returns `x_low - Δ`, so the output is off by one message unit. -/
 theorem rejects_lowstep_top_bit_set :
     lowOut (2 ^ 19) (2 ^ 19 - 1) 0 (2 ^ 19 + 1) = (2 ^ 19 + 1) - 2 ^ 20 := by decide
@@ -215,14 +215,14 @@ theorem pt6_3c_worstcase_correct (l : List (Int × Int)) (hlen : l.length ≤ 68
   exact worstcase_correct hPt6 (2 ^ 18) 40000000 3 127 688 (by decide) (by decide) l hlen hb m (by omega)
     (by rw [hh]; omega) r_lo bit r b hr0 hr1 hbit hl0 (by omega) hbb
 
-/-- **#falsifier**: one step past the bound, `K = 689` violates the side condition `3 · 127 · K < Δ/4`. -/
+/-- **Counterexample**: one step past the bound, `K = 689` violates the side condition `3 · 127 · K < Δ/4`. -/
 theorem rejects_pt6_3c_side_condition_k689 : ¬ (3 * 127 * 689 < (2 : Nat) ^ 18) := by decide
 
-/-- **#falsifier**: the side condition fails at both qwen35 widths the code runs with `Δ = 2^20`. -/
+/-- **Counterexample**: the side condition fails at both qwen35 widths the code runs with `Δ = 2^20`. -/
 theorem rejects_pt6_3c_side_condition_qwen35 :
     ¬ (3 * 127 * 1024 < (2 : Nat) ^ 18) ∧ ¬ (3 * 127 * 3584 < (2 : Nat) ^ 18) := by decide
 
-/-- **#falsifier**: a concrete length-689 noise vector (`e_k = -3`, `w_k = 127`, admissible for three custodians)
+/-- **Counterexample**: a concrete length-689 noise vector (`e_k = -3`, `w_k = 127`, admissible for three custodians)
     leaves the exactness window: the low part of `X` has its top bit set, and with the all-zero dealer pad
     the rounding of message `0` returns `-1`. `rejects_pt6_3c_qwen35_counterexamples` pads it with zero terms to the
     qwen35 widths `K = 1024` and `K = 3584`. -/
@@ -246,7 +246,7 @@ theorem noiseSum_append (l l' : List (Int × Int)) : noiseSum (l ++ l') = noiseS
   | nil => simp [noiseSum]
   | cons p t ih => simp only [List.cons_append, noiseSum, ih]; grind
 
-/-- **#falsifier** at the widths the qwen35 path runs: for `K = 1024` and `K = 3584` there is an admissible noise vector
+/-- **Counterexample** at the widths the qwen35 path runs: for `K = 1024` and `K = 3584` there is an admissible noise vector
     of exactly that length (the length-689 vector of `rejects_pt6_3c_k689_counterexample` padded with zero terms) for
     which the all-zero dealer pad rounds message `0` to `-1` at `Delta = 2^20`. -/
 theorem rejects_pt6_3c_qwen35_counterexamples :
@@ -294,7 +294,7 @@ theorem pt6_3c_worstcase_delta23 (l : List (Int × Int)) (hlen : l.length ≤ 55
   exact worstcase_correct hPt6 (2 ^ 21) 5218624 3 127 5504 (by decide) (by decide) l hlen hb m (by omega)
     (by rw [hh]; omega) r_lo bit r b hr0 hr1 hbit hl0 (by omega) hbb
 
-/-- **#falsifier**: the two raised-`Δ` widths are tight: `K = 1377` and `K = 5505` violate their side conditions,
+/-- **Counterexample**: the two raised-`Δ` widths are tight: `K = 1377` and `K = 5505` violate their side conditions,
     and the centred windows cannot grow by one (`Δ (msg_max + 1 + bias) + Δ/2 > h`). -/
 theorem rejects_raised_delta_tight :
     ¬ (3 * 127 * 1377 < (2 : Nat) ^ 19) ∧ ¬ (3 * 127 * 5505 < (2 : Nat) ^ 21) ∧

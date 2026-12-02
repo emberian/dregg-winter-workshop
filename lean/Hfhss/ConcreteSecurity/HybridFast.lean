@@ -421,7 +421,7 @@ theorem hybridChunkOK_of_from {P : LweParams} {C : CostModel} {credit : Int} {Tn
   rw [hpre, hfull]; rfl
 
 /-! Rejection by a piece: a chunk the per-block check rejects, or a block list whose adjacency fails,
-makes `hybridOK` itself false. Teeth use these to evaluate only the piece that fails. -/
+makes `hybridOK` itself false. Controls use these to evaluate only the piece that fails. -/
 
 theorem hybridOK_all {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
     {βT nr0 β0 : Nat} {blocks : List Block} (h : hybridOK P C credit Tnum Tden w βT nr0 β0 blocks = true) :

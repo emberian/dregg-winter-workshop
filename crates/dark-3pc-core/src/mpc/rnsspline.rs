@@ -3097,9 +3097,9 @@ mod tests {
     /// Out-of-window inputs abort instead of silently wrapping (`g_guard = 0` and `w - g_wrap = 0` in `batch_zero2`,
     /// 0 extra rounds): covers both regular tables (`F > 0`, bottom guard `-2^F`, top guard `K * 2^F`, ring wrap
     /// `valid + 2^(R+1)`, large positive/negative wrap) and one-tick tables (`F = 0`, `-1`, `K`, `2 K + 7`).
-    /// With `--weaken range` (`weaken_range: true`), wrapped inputs silently return the wrapped table value (`#falsifier`).
+    /// With `--weaken range` (`weaken_range: true`), wrapped inputs silently return the wrapped table value (falsifier).
     #[test]
-    fn spline_v2_aborts_on_out_of_window_inputs_tooth() {
+    fn spline_v2_rejects_out_of_window_inputs() {
         let tab = steep_table(); // [-4, 4), K = 64, F = 16, R = 22, R_dpf = 23, tick = 2^-19
         let spec = Spec::one(tab.clone(), 19, 32);
         let xmin = spec.xmin_ticks(); // -4 * 2^19
@@ -3117,7 +3117,7 @@ mod tests {
         ];
         let real = run("oow-real", Cfg::default(), &spec, &out_of_window);
         assert!(real.iter().all(|o| *o == Outcome::Abort), "real checker must abort every out-of-window input: {real:?}");
-        // Tooth: with `weaken_range = true`, the exact-wrap input `X_STEEP + 2^R_dpf` silently accepts and returns
+        // Falsifier: with `weaken_range = true`, the exact-wrap input `X_STEEP + 2^R_dpf` silently accepts and returns
         // the wrapped table value for `X_STEEP`!
         let weak_wrap = run("oow-weak-wrap", Cfg { weaken_range: true, ..Default::default() }, &spec, &[vec![X_STEEP + wrap]]);
         let Outcome::Out { y, mac_ok, .. } = &weak_wrap[0] else { panic!("weakened checker should accept wrapped input: {weak_wrap:?}") };

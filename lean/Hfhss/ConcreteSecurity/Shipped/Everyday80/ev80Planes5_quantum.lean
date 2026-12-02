@@ -19,123 +19,137 @@ open Hfhss.ConcreteSecurity
 
 
 def ev80Planes5.quantum.blocks0 : List Block :=
-  [mkBlock ev80Planes5.weights 0 1471 273 [],
-   mkBlock ev80Planes5.weights 2 1469 273 [],
-   mkBlock ev80Planes5.weights 4 1467 273 [],
-   mkBlock ev80Planes5.weights 6 1465 273 [],
-   mkBlock ev80Planes5.weights 8 1463 273 [],
-   mkBlock ev80Planes5.weights 10 1461 273 [],
-   mkBlock ev80Planes5.weights 12 1459 273 [],
-   mkBlock ev80Planes5.weights 14 1457 273 [],
-   mkBlock ev80Planes5.weights 16 1455 273 [],
-   mkBlock ev80Planes5.weights 18 1453 273 [],
-   mkBlock ev80Planes5.weights 20 1451 273 [],
-   mkBlock ev80Planes5.weights 22 1449 273 [],
-   mkBlock ev80Planes5.weights 24 1447 273 [],
-   mkBlock ev80Planes5.weights 26 1445 273 [],
-   mkBlock ev80Planes5.weights 28 1443 273 []]
+  [mkBlock ev80Planes5.weights 0 1535 289 [],
+   mkBlock ev80Planes5.weights 2 1533 289 [],
+   mkBlock ev80Planes5.weights 4 1531 289 [],
+   mkBlock ev80Planes5.weights 6 1529 289 [],
+   mkBlock ev80Planes5.weights 8 1527 289 [],
+   mkBlock ev80Planes5.weights 10 1525 289 [],
+   mkBlock ev80Planes5.weights 12 1523 289 [],
+   mkBlock ev80Planes5.weights 14 1521 289 [],
+   mkBlock ev80Planes5.weights 16 1519 289 [],
+   mkBlock ev80Planes5.weights 18 1517 289 [],
+   mkBlock ev80Planes5.weights 20 1515 289 [],
+   mkBlock ev80Planes5.weights 22 1513 289 [],
+   mkBlock ev80Planes5.weights 24 1511 289 [],
+   mkBlock ev80Planes5.weights 26 1509 289 []]
 
 def ev80Planes5.quantum.blocks1 : List Block :=
-  [mkBlock ev80Planes5.weights 30 1441 273 [],
-   mkBlock ev80Planes5.weights 32 1439 273 [],
-   mkBlock ev80Planes5.weights 34 1437 273 [],
-   mkBlock ev80Planes5.weights 36 1435 273 [52],
-   mkBlock ev80Planes5.weights 38 1433 273 [54],
-   mkBlock ev80Planes5.weights 40 1431 273 [57],
-   mkBlock ev80Planes5.weights 42 1429 273 [60],
-   mkBlock ev80Planes5.weights 44 1427 273 [63],
-   mkBlock ev80Planes5.weights 46 1425 273 [65],
-   mkBlock ev80Planes5.weights 48 1423 273 [68],
-   mkBlock ev80Planes5.weights 50 1421 273 [71],
-   mkBlock ev80Planes5.weights 52 1419 273 [73],
-   mkBlock ev80Planes5.weights 54 1417 273 [76],
-   mkBlock ev80Planes5.weights 56 1415 273 [79],
-   mkBlock ev80Planes5.weights 58 1413 273 [82, 83]]
+  [mkBlock ev80Planes5.weights 28 1507 289 [],
+   mkBlock ev80Planes5.weights 30 1505 289 [],
+   mkBlock ev80Planes5.weights 32 1503 289 [],
+   mkBlock ev80Planes5.weights 34 1501 289 [],
+   mkBlock ev80Planes5.weights 36 1499 289 [],
+   mkBlock ev80Planes5.weights 38 1497 289 [54],
+   mkBlock ev80Planes5.weights 40 1495 289 [58],
+   mkBlock ev80Planes5.weights 42 1493 289 [60],
+   mkBlock ev80Planes5.weights 44 1491 289 [63],
+   mkBlock ev80Planes5.weights 46 1489 289 [66],
+   mkBlock ev80Planes5.weights 48 1487 289 [68],
+   mkBlock ev80Planes5.weights 50 1485 289 [71],
+   mkBlock ev80Planes5.weights 52 1483 289 [74],
+   mkBlock ev80Planes5.weights 54 1481 289 [77]]
 
 def ev80Planes5.quantum.blocks2 : List Block :=
-  [mkBlock ev80Planes5.weights 60 1411 273 [84, 87],
-   mkBlock ev80Planes5.weights 62 1409 273 [87, 89],
-   mkBlock ev80Planes5.weights 64 1407 273 [90, 92],
-   mkBlock ev80Planes5.weights 66 1405 273 [92, 96],
-   mkBlock ev80Planes5.weights 68 1403 273 [95, 99],
-   mkBlock ev80Planes5.weights 70 1401 273 [98, 100],
-   mkBlock ev80Planes5.weights 72 1399 273 [100, 104],
-   mkBlock ev80Planes5.weights 74 1397 273 [103, 106],
-   mkBlock ev80Planes5.weights 76 1395 273 [106, 108],
-   mkBlock ev80Planes5.weights 78 1393 273 [109],
-   mkBlock ev80Planes5.weights 80 1391 273 [111, 112],
-   mkBlock ev80Planes5.weights 82 1389 273 [114],
-   mkBlock ev80Planes5.weights 84 1387 273 [117],
-   mkBlock ev80Planes5.weights 86 1385 273 [119]]
+  [mkBlock ev80Planes5.weights 56 1479 289 [79],
+   mkBlock ev80Planes5.weights 58 1477 289 [82],
+   mkBlock ev80Planes5.weights 60 1475 289 [85],
+   mkBlock ev80Planes5.weights 62 1473 289 [87],
+   mkBlock ev80Planes5.weights 64 1471 289 [90],
+   mkBlock ev80Planes5.weights 66 1469 289 [93, 96],
+   mkBlock ev80Planes5.weights 68 1467 289 [95, 99],
+   mkBlock ev80Planes5.weights 70 1465 289 [98, 100],
+   mkBlock ev80Planes5.weights 72 1463 289 [101, 104],
+   mkBlock ev80Planes5.weights 74 1461 289 [104, 106],
+   mkBlock ev80Planes5.weights 76 1459 289 [106, 108],
+   mkBlock ev80Planes5.weights 78 1457 289 [109, 111],
+   mkBlock ev80Planes5.weights 80 1455 289 [112]]
 
 def ev80Planes5.quantum.blocks3 : List Block :=
-  [mkBlock ev80Planes5.weights 88 1383 273 [122],
-   mkBlock ev80Planes5.weights 90 1381 273 [125],
-   mkBlock ev80Planes5.weights 92 1379 273 [128],
-   mkBlock ev80Planes5.weights 94 1377 273 [130],
-   mkBlock ev80Planes5.weights 96 1375 273 [133],
-   mkBlock ev80Planes5.weights 98 1373 273 [136],
-   mkBlock ev80Planes5.weights 100 1371 273 [138],
-   mkBlock ev80Planes5.weights 102 1369 273 [141],
-   mkBlock ev80Planes5.weights 104 1367 273 [144],
-   mkBlock ev80Planes5.weights 106 1365 273 [146],
-   mkBlock ev80Planes5.weights 108 1364 273 [149]]
+  [mkBlock ev80Planes5.weights 82 1453 289 [114, 116],
+   mkBlock ev80Planes5.weights 84 1451 289 [117],
+   mkBlock ev80Planes5.weights 86 1449 289 [120],
+   mkBlock ev80Planes5.weights 88 1447 289 [123],
+   mkBlock ev80Planes5.weights 90 1445 289 [125],
+   mkBlock ev80Planes5.weights 92 1443 289 [128],
+   mkBlock ev80Planes5.weights 94 1441 289 [131],
+   mkBlock ev80Planes5.weights 96 1439 289 [133],
+   mkBlock ev80Planes5.weights 98 1437 289 [136],
+   mkBlock ev80Planes5.weights 100 1435 289 [139],
+   mkBlock ev80Planes5.weights 102 1433 289 [141],
+   mkBlock ev80Planes5.weights 104 1431 289 [144],
+   mkBlock ev80Planes5.weights 106 1429 289 [147]]
 
-def ev80Planes5.quantum.blocks4.b : Block :=
-  mkBlock ev80Planes5.weights 109 0 50 [32, 35, 41, 45, 51, 55, 61, 65, 71, 75, 81, 85, 91, 95, 101, 105, 111, 115, 121, 125, 131, 135, 141, 145, 151, 157]
+def ev80Planes5.quantum.blocks4 : List Block :=
+  [mkBlock ev80Planes5.weights 108 1427 289 [150],
+   mkBlock ev80Planes5.weights 110 1425 289 [152],
+   mkBlock ev80Planes5.weights 112 1423 289 [155],
+   mkBlock ev80Planes5.weights 114 1421 289 [158]]
 
-def ev80Planes5.quantum.blocks4 : List Block := [ev80Planes5.quantum.blocks4.b]
+def ev80Planes5.quantum.blocks5.b : Block :=
+  mkBlock ev80Planes5.weights 116 0 50 [33, 36, 42, 46, 53, 56, 62, 66, 73, 76, 82, 86, 93, 96, 102, 106, 113, 116, 122, 126, 133, 136, 142, 146, 153, 156, 162, 168]
+
+def ev80Planes5.quantum.blocks5 : List Block := [ev80Planes5.quantum.blocks5.b]
 
 def ev80Planes5.quantum.blocks : List Block :=
-  ev80Planes5.quantum.blocks0 ++ (ev80Planes5.quantum.blocks1 ++ (ev80Planes5.quantum.blocks2 ++ (ev80Planes5.quantum.blocks3 ++ (ev80Planes5.quantum.blocks4))))
+  ev80Planes5.quantum.blocks0 ++ (ev80Planes5.quantum.blocks1 ++ (ev80Planes5.quantum.blocks2 ++ (ev80Planes5.quantum.blocks3 ++ (ev80Planes5.quantum.blocks4 ++ (ev80Planes5.quantum.blocks5)))))
 
 theorem ev80Planes5.quantum.hyb0 :
-    hybridChunkOK ev80Planes5.params spikeQuantum 0 392 5 ev80Planes5.weights 296 1364 273 ev80Planes5.quantum.blocks0 = true :=
-  hybridChunkOK_of_from (s := 273) (by decide +kernel)
+    hybridChunkOK ev80Planes5.params spikeQuantum 0 416 5 ev80Planes5.weights 314 1421 289 ev80Planes5.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 289) (by decide +kernel)
 
 theorem ev80Planes5.quantum.hyb1 :
-    hybridChunkOK ev80Planes5.params spikeQuantum 0 392 5 ev80Planes5.weights 296 1364 273 ev80Planes5.quantum.blocks1 = true :=
-  hybridChunkOK_of_from (s := 273) (by decide +kernel)
+    hybridChunkOK ev80Planes5.params spikeQuantum 0 416 5 ev80Planes5.weights 314 1421 289 ev80Planes5.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 289) (by decide +kernel)
 
 theorem ev80Planes5.quantum.hyb2 :
-    hybridChunkOK ev80Planes5.params spikeQuantum 0 392 5 ev80Planes5.weights 296 1364 273 ev80Planes5.quantum.blocks2 = true :=
-  hybridChunkOK_of_from (s := 273) (by decide +kernel)
+    hybridChunkOK ev80Planes5.params spikeQuantum 0 416 5 ev80Planes5.weights 314 1421 289 ev80Planes5.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 289) (by decide +kernel)
 
 theorem ev80Planes5.quantum.hyb3 :
-    hybridChunkOK ev80Planes5.params spikeQuantum 0 392 5 ev80Planes5.weights 296 1364 273 ev80Planes5.quantum.blocks3 = true :=
-  hybridChunkOK_of_from (s := 273) (by decide +kernel)
-
-theorem ev80Planes5.quantum.hyb4.s0 :
-    blockSliceOK ev80Planes5.params spikeQuantum 0 392 5 ev80Planes5.weights ev80Planes5.quantum.blocks4.b 50 123 = true := by decide +kernel
-
-theorem ev80Planes5.quantum.hyb4.s1 :
-    blockSliceOK ev80Planes5.params spikeQuantum 0 392 5 ev80Planes5.weights ev80Planes5.quantum.blocks4.b 173 123 = true := by decide +kernel
+    hybridChunkOK ev80Planes5.params spikeQuantum 0 416 5 ev80Planes5.weights 314 1421 289 ev80Planes5.quantum.blocks3 = true :=
+  hybridChunkOK_of_from (s := 289) (by decide +kernel)
 
 theorem ev80Planes5.quantum.hyb4 :
-    hybridChunkOK ev80Planes5.params spikeQuantum 0 392 5 ev80Planes5.weights 296 1364 273 ev80Planes5.quantum.blocks4 = true :=
+    hybridChunkOK ev80Planes5.params spikeQuantum 0 416 5 ev80Planes5.weights 314 1421 289 ev80Planes5.quantum.blocks4 = true :=
+  hybridChunkOK_of_from (s := 289) (by decide +kernel)
+
+theorem ev80Planes5.quantum.hyb5.s0 :
+    blockSliceOK ev80Planes5.params spikeQuantum 0 416 5 ev80Planes5.weights ev80Planes5.quantum.blocks5.b 50 132 = true := by decide +kernel
+
+theorem ev80Planes5.quantum.hyb5.s1 :
+    blockSliceOK ev80Planes5.params spikeQuantum 0 416 5 ev80Planes5.weights ev80Planes5.quantum.blocks5.b 182 132 = true := by decide +kernel
+
+theorem ev80Planes5.quantum.hyb5 :
+    hybridChunkOK ev80Planes5.params spikeQuantum 0 416 5 ev80Planes5.weights 314 1421 289 ev80Planes5.quantum.blocks5 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
-    (blockSliceOK_join (s' := 173) (k₂ := 123) (k := 246)
-      ev80Planes5.quantum.hyb4.s0 ev80Planes5.quantum.hyb4.s1 rfl rfl))
+    (blockSliceOK_join (s' := 182) (k₂ := 132) (k := 264)
+      ev80Planes5.quantum.hyb5.s0 ev80Planes5.quantum.hyb5.s1 rfl rfl))
 
 theorem ev80Planes5.quantum.hybPre :
-    hybridPreOK ev80Planes5.params spikeQuantum 392 5 ev80Planes5.weights 296 1364 273 ev80Planes5.quantum.blocks = true := by decide +kernel
+    hybridPreOK ev80Planes5.params spikeQuantum 416 5 ev80Planes5.weights 314 1421 289 ev80Planes5.quantum.blocks = true := by decide +kernel
 
-/-- `ev80Planes5`, quantum: primal `β ≥ 307` (81.4 bits), dual `≥ 81.0`, hybrid `≥ 78.4` bits. -/
+/-- `ev80Planes5`, quantum: primal `β ≥ 326` (86.4 bits), dual `≥ 86.1`, hybrid `≥ 83.2` bits. -/
 theorem ev80Planes5.quantum :
-    RowBound ev80Planes5.params spikeQuantum ev80Planes5.weights 307 (81, 1) (392, 5) :=
-  @rowBound_of_fast_parts ev80Planes5.params spikeQuantum ev80Planes5.weights 307 (81, 1) (392, 5) 306 296 1364 273 ev80Planes5.quantum.blocks
+    RowBound ev80Planes5.params spikeQuantum ev80Planes5.weights 326 (861, 10) (416, 5) :=
+  @rowBound_of_fast_parts ev80Planes5.params spikeQuantum ev80Planes5.weights 326 (861, 10) (416, 5) 325 314 1421 289 ev80Planes5.quantum.blocks
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
     (by decide +kernel) ev80Planes5.quantum.hybPre
-    ((hybridChunkOK_append (a := ev80Planes5.quantum.blocks0) (b := ev80Planes5.quantum.blocks1 ++ (ev80Planes5.quantum.blocks2 ++ (ev80Planes5.quantum.blocks3 ++ (ev80Planes5.quantum.blocks4))))
-      ev80Planes5.quantum.hyb0 (hybridChunkOK_append (a := ev80Planes5.quantum.blocks1) (b := ev80Planes5.quantum.blocks2 ++ (ev80Planes5.quantum.blocks3 ++ (ev80Planes5.quantum.blocks4)))
-      ev80Planes5.quantum.hyb1 (hybridChunkOK_append (a := ev80Planes5.quantum.blocks2) (b := ev80Planes5.quantum.blocks3 ++ (ev80Planes5.quantum.blocks4))
-      ev80Planes5.quantum.hyb2 (hybridChunkOK_append (a := ev80Planes5.quantum.blocks3) (b := ev80Planes5.quantum.blocks4)
-      ev80Planes5.quantum.hyb3 ev80Planes5.quantum.hyb4)))))
+    ((hybridChunkOK_append (a := ev80Planes5.quantum.blocks0) (b := ev80Planes5.quantum.blocks1 ++ (ev80Planes5.quantum.blocks2 ++ (ev80Planes5.quantum.blocks3 ++ (ev80Planes5.quantum.blocks4 ++ (ev80Planes5.quantum.blocks5)))))
+      ev80Planes5.quantum.hyb0 (hybridChunkOK_append (a := ev80Planes5.quantum.blocks1) (b := ev80Planes5.quantum.blocks2 ++ (ev80Planes5.quantum.blocks3 ++ (ev80Planes5.quantum.blocks4 ++ (ev80Planes5.quantum.blocks5))))
+      ev80Planes5.quantum.hyb1 (hybridChunkOK_append (a := ev80Planes5.quantum.blocks2) (b := ev80Planes5.quantum.blocks3 ++ (ev80Planes5.quantum.blocks4 ++ (ev80Planes5.quantum.blocks5)))
+      ev80Planes5.quantum.hyb2 (hybridChunkOK_append (a := ev80Planes5.quantum.blocks3) (b := ev80Planes5.quantum.blocks4 ++ (ev80Planes5.quantum.blocks5))
+      ev80Planes5.quantum.hyb3 (hybridChunkOK_append (a := ev80Planes5.quantum.blocks4) (b := ev80Planes5.quantum.blocks5)
+      ev80Planes5.quantum.hyb4 ev80Planes5.quantum.hyb5))))))
 
-/-- The dual check does not pass at `81.1` bits. -/
+/-- `ev80Planes5`, quantum: the primal, dual and hybrid thresholds are each at least `80` bits. -/
+theorem ev80Planes5.quantum.atLeast80 : RowBoundAtLeast ev80Planes5.params spikeQuantum ev80Planes5.weights 80 :=
+  ⟨_, _, _, ev80Planes5.quantum, by decide⟩
+
+/-- The dual check does not pass at `86.2` bits. -/
 theorem ev80Planes5.quantum.dual_check_fails_above :
-    allFrom (dualOK ev80Planes5.params spikeQuantum 1472 811 10) 50 (307 - 50) = false :=
-  (dualScanFast_eq ev80Planes5.params spikeQuantum 1472 811 10 50 (307 - 50)).symm ▸
-    (by decide +kernel : dualScanFast ev80Planes5.params spikeQuantum 1472 811 10 50 (307 - 50) = false)
+    allFrom (dualOK ev80Planes5.params spikeQuantum 1536 431 5) 50 (326 - 50) = false :=
+  (dualScanFast_eq ev80Planes5.params spikeQuantum 1536 431 5 50 (326 - 50)).symm ▸
+    (by decide +kernel : dualScanFast ev80Planes5.params spikeQuantum 1536 431 5 50 (326 - 50) = false)
 
 end Hfhss.ConcreteSecurity.Shipped

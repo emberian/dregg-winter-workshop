@@ -185,61 +185,117 @@ theorem ev80Planes4.quantum.ph.first_block_attained :
 /-- Under Grover the certificate may not use the classical guessing rate `1099511627775`. -/
 theorem ev80Planes4.quantum.ph.rate_halved :
     ¬ GuessRateOK spikeQuantum ev80Planes4.weights (1099511627775) := by decide +kernel
+def ev80Planes4.quantum257.ph.blocks : List (Nat × Nat) := [(0, 316), (8, 313), (16, 310), (24, 307), (32, 304), (40, 301), (48, 298), (56, 295), (64, 292), (72, 289), (80, 286), (88, 284), (96, 281), (104, 278), (112, 275), (120, 272), (128, 269), (136, 266), (144, 264), (152, 261), (160, 260), (163, 0)]
+
+theorem ev80Planes4.quantum257.ph.ok :
+    PrimalHybridOK ev80Planes4.params spikeQuantum257 406 5 ev80Planes4.weights (549755813887)
+      ev80Planes4.quantum257.ph.blocks :=
+  primalHybridOK_of_fast (Xmax := 316) (by decide) (by decide) (by decide)
+    (by decide +kernel) (by decide) (by decide +kernel) rfl (by decide +kernel)
+
+/-- `ev80Planes4`, quantum257: the primal hybrid costs at least `81.2` bits for every guess count. -/
+theorem ev80Planes4.quantum257.ph : PrimalHybridBound ev80Planes4.params spikeQuantum257 ev80Planes4.weights (406, 5) :=
+  primalHybridBound_of_ok (by decide) ev80Planes4.quantum257.ph.ok
+
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+theorem ev80Planes4.quantum257.ph.check_fails_above :
+    phBlocksCheck ev80Planes4.params spikeQuantum257 813 10 (549755813887) ev80Planes4.quantum257.ph.blocks = false := by decide +kernel
+
+/-- The primal test does not exclude BKZ-`316` at dimension `n - 7`: the scan of the first block stops where it must. -/
+theorem ev80Planes4.quantum257.ph.scan0_tight :
+    primalExcluded (ev80Planes4.params.drop 7) spikeQuantum257.kannan 316 = false := by decide +kernel
+
+/-- The first block's bound is attained: at dimension `n - 7`, BKZ-`316` with `m = 1088` samples satisfies the primal condition. -/
+theorem ev80Planes4.quantum257.ph.first_block_attained :
+    PrimalAttainedAt (ev80Planes4.params.drop 7) spikeQuantum257 1088 316 :=
+  primalAttainedAt_of_witness (by decide) 1088 316 (by decide) (by decide +kernel)
+
+/-- Under Grover the certificate may not use the classical guessing rate `1099511627775`. -/
+theorem ev80Planes4.quantum257.ph.rate_halved :
+    ¬ GuessRateOK spikeQuantum257 ev80Planes4.weights (1099511627775) := by decide +kernel
 
 /-! ## `ev80Planes5`: primal hybrid -/
 
-def ev80Planes5.classical.ph.blocks : List (Nat × Nat) := [(0, 305), (8, 303), (16, 301), (24, 298), (32, 296), (40, 293), (48, 291), (56, 289), (64, 286), (72, 284), (80, 282), (88, 281), (90, 0)]
+def ev80Planes5.classical.ph.blocks : List (Nat × Nat) := [(0, 324), (8, 322), (16, 320), (24, 317), (32, 315), (40, 312), (48, 310), (56, 308), (64, 305), (72, 303), (80, 301), (88, 298), (95, 0)]
 
 theorem ev80Planes5.classical.ph.ok :
-    PrimalHybridOK ev80Planes5.params spikeClassical 89 1 ev80Planes5.weights (1099511627775)
+    PrimalHybridOK ev80Planes5.params spikeClassical 473 5 ev80Planes5.weights (1099511627775)
       ev80Planes5.classical.ph.blocks :=
-  primalHybridOK_of_fast (Xmax := 305) (by decide) (by decide) (by decide)
+  primalHybridOK_of_fast (Xmax := 324) (by decide) (by decide) (by decide)
     (by decide +kernel) (by decide) (by decide +kernel) rfl (by decide +kernel)
 
-/-- `ev80Planes5`, classical: the primal hybrid costs at least `89.0` bits for every guess count. -/
-theorem ev80Planes5.classical.ph : PrimalHybridBound ev80Planes5.params spikeClassical ev80Planes5.weights (89, 1) :=
+/-- `ev80Planes5`, classical: the primal hybrid costs at least `94.6` bits for every guess count. -/
+theorem ev80Planes5.classical.ph : PrimalHybridBound ev80Planes5.params spikeClassical ev80Planes5.weights (473, 5) :=
   primalHybridBound_of_ok (by decide) ev80Planes5.classical.ph.ok
 
 /-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
 theorem ev80Planes5.classical.ph.check_fails_above :
-    phBlocksCheck ev80Planes5.params spikeClassical 891 10 (1099511627775) ev80Planes5.classical.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes5.params spikeClassical 947 10 (1099511627775) ev80Planes5.classical.ph.blocks = false := by decide +kernel
 
-/-- The primal test does not exclude BKZ-`305` at dimension `n - 7`: the scan of the first block stops where it must. -/
+/-- The primal test does not exclude BKZ-`324` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes5.classical.ph.scan0_tight :
-    primalExcluded (ev80Planes5.params.drop 7) spikeClassical.kannan 305 = false := by decide +kernel
+    primalExcluded (ev80Planes5.params.drop 7) spikeClassical.kannan 324 = false := by decide +kernel
 
-/-- The first block's bound is attained: at dimension `n - 7`, BKZ-`305` with `m = 1376` samples satisfies the primal condition. -/
+/-- The first block's bound is attained: at dimension `n - 7`, BKZ-`324` with `m = 1456` samples satisfies the primal condition. -/
 theorem ev80Planes5.classical.ph.first_block_attained :
-    PrimalAttainedAt (ev80Planes5.params.drop 7) spikeClassical 1376 305 :=
-  primalAttainedAt_of_witness (by decide) 1376 305 (by decide) (by decide +kernel)
-def ev80Planes5.quantum.ph.blocks : List (Nat × Nat) := [(0, 305), (8, 303), (16, 301), (24, 298), (32, 296), (40, 293), (48, 291), (56, 289), (64, 286), (72, 284), (80, 282), (88, 279), (96, 277), (104, 275), (112, 272), (120, 270), (128, 268), (136, 265), (144, 263), (152, 261), (160, 260), (162, 0)]
+    PrimalAttainedAt (ev80Planes5.params.drop 7) spikeClassical 1456 324 :=
+  primalAttainedAt_of_witness (by decide) 1456 324 (by decide) (by decide +kernel)
+def ev80Planes5.quantum.ph.blocks : List (Nat × Nat) := [(0, 324), (8, 322), (16, 320), (24, 317), (32, 315), (40, 312), (48, 310), (56, 308), (64, 305), (72, 303), (80, 301), (88, 298), (96, 296), (104, 293), (112, 291), (120, 289), (128, 286), (136, 284), (144, 282), (152, 279), (160, 277), (168, 276), (172, 0)]
 
 theorem ev80Planes5.quantum.ph.ok :
-    PrimalHybridOK ev80Planes5.params spikeQuantum 404 5 ev80Planes5.weights (549755813887)
+    PrimalHybridOK ev80Planes5.params spikeQuantum 429 5 ev80Planes5.weights (549755813887)
       ev80Planes5.quantum.ph.blocks :=
-  primalHybridOK_of_fast (Xmax := 305) (by decide) (by decide) (by decide)
+  primalHybridOK_of_fast (Xmax := 324) (by decide) (by decide) (by decide)
     (by decide +kernel) (by decide) (by decide +kernel) rfl (by decide +kernel)
 
-/-- `ev80Planes5`, quantum: the primal hybrid costs at least `80.8` bits for every guess count. -/
-theorem ev80Planes5.quantum.ph : PrimalHybridBound ev80Planes5.params spikeQuantum ev80Planes5.weights (404, 5) :=
+/-- `ev80Planes5`, quantum: the primal hybrid costs at least `85.8` bits for every guess count. -/
+theorem ev80Planes5.quantum.ph : PrimalHybridBound ev80Planes5.params spikeQuantum ev80Planes5.weights (429, 5) :=
   primalHybridBound_of_ok (by decide) ev80Planes5.quantum.ph.ok
 
 /-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
 theorem ev80Planes5.quantum.ph.check_fails_above :
-    phBlocksCheck ev80Planes5.params spikeQuantum 809 10 (549755813887) ev80Planes5.quantum.ph.blocks = false := by decide +kernel
+    phBlocksCheck ev80Planes5.params spikeQuantum 859 10 (549755813887) ev80Planes5.quantum.ph.blocks = false := by decide +kernel
 
-/-- The primal test does not exclude BKZ-`305` at dimension `n - 7`: the scan of the first block stops where it must. -/
+/-- The primal test does not exclude BKZ-`324` at dimension `n - 7`: the scan of the first block stops where it must. -/
 theorem ev80Planes5.quantum.ph.scan0_tight :
-    primalExcluded (ev80Planes5.params.drop 7) spikeQuantum.kannan 305 = false := by decide +kernel
+    primalExcluded (ev80Planes5.params.drop 7) spikeQuantum.kannan 324 = false := by decide +kernel
 
-/-- The first block's bound is attained: at dimension `n - 7`, BKZ-`305` with `m = 1376` samples satisfies the primal condition. -/
+/-- The first block's bound is attained: at dimension `n - 7`, BKZ-`324` with `m = 1456` samples satisfies the primal condition. -/
 theorem ev80Planes5.quantum.ph.first_block_attained :
-    PrimalAttainedAt (ev80Planes5.params.drop 7) spikeQuantum 1376 305 :=
-  primalAttainedAt_of_witness (by decide) 1376 305 (by decide) (by decide +kernel)
+    PrimalAttainedAt (ev80Planes5.params.drop 7) spikeQuantum 1456 324 :=
+  primalAttainedAt_of_witness (by decide) 1456 324 (by decide) (by decide +kernel)
 
 /-- Under Grover the certificate may not use the classical guessing rate `1099511627775`. -/
 theorem ev80Planes5.quantum.ph.rate_halved :
     ¬ GuessRateOK spikeQuantum ev80Planes5.weights (1099511627775) := by decide +kernel
+def ev80Planes5.quantum257.ph.blocks : List (Nat × Nat) := [(0, 324), (8, 322), (16, 320), (24, 317), (32, 315), (40, 312), (48, 310), (56, 308), (64, 305), (72, 303), (80, 301), (88, 298), (96, 296), (104, 293), (112, 291), (120, 289), (128, 286), (136, 284), (144, 282), (152, 279), (160, 277), (167, 0)]
+
+theorem ev80Planes5.quantum257.ph.ok :
+    PrimalHybridOK ev80Planes5.params spikeQuantum257 416 5 ev80Planes5.weights (549755813887)
+      ev80Planes5.quantum257.ph.blocks :=
+  primalHybridOK_of_fast (Xmax := 324) (by decide) (by decide) (by decide)
+    (by decide +kernel) (by decide) (by decide +kernel) rfl (by decide +kernel)
+
+/-- `ev80Planes5`, quantum257: the primal hybrid costs at least `83.2` bits for every guess count. -/
+theorem ev80Planes5.quantum257.ph : PrimalHybridBound ev80Planes5.params spikeQuantum257 ev80Planes5.weights (416, 5) :=
+  primalHybridBound_of_ok (by decide) ev80Planes5.quantum257.ph.ok
+
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+theorem ev80Planes5.quantum257.ph.check_fails_above :
+    phBlocksCheck ev80Planes5.params spikeQuantum257 833 10 (549755813887) ev80Planes5.quantum257.ph.blocks = false := by decide +kernel
+
+/-- The primal test does not exclude BKZ-`324` at dimension `n - 7`: the scan of the first block stops where it must. -/
+theorem ev80Planes5.quantum257.ph.scan0_tight :
+    primalExcluded (ev80Planes5.params.drop 7) spikeQuantum257.kannan 324 = false := by decide +kernel
+
+/-- The first block's bound is attained: at dimension `n - 7`, BKZ-`324` with `m = 1456` samples satisfies the primal condition. -/
+theorem ev80Planes5.quantum257.ph.first_block_attained :
+    PrimalAttainedAt (ev80Planes5.params.drop 7) spikeQuantum257 1456 324 :=
+  primalAttainedAt_of_witness (by decide) 1456 324 (by decide) (by decide +kernel)
+
+/-- Under Grover the certificate may not use the classical guessing rate `1099511627775`. -/
+theorem ev80Planes5.quantum257.ph.rate_halved :
+    ¬ GuessRateOK spikeQuantum257 ev80Planes5.weights (1099511627775) := by decide +kernel
 
 /-! ## `ev80Planes6`: primal hybrid -/
 
@@ -295,5 +351,33 @@ theorem ev80Planes6.quantum.ph.first_block_attained :
 /-- Under Grover the certificate may not use the classical guessing rate `1099511627775`. -/
 theorem ev80Planes6.quantum.ph.rate_halved :
     ¬ GuessRateOK spikeQuantum ev80Planes6.weights (1099511627775) := by decide +kernel
+def ev80Planes6.quantum257.ph.blocks : List (Nat × Nat) := [(0, 314), (8, 312), (16, 310), (24, 308), (32, 306), (40, 304), (48, 302), (56, 300), (64, 298), (72, 296), (80, 294), (88, 292), (96, 290), (104, 288), (112, 286), (120, 284), (128, 282), (136, 280), (144, 278), (152, 276), (160, 276), (162, 0)]
+
+theorem ev80Planes6.quantum257.ph.ok :
+    PrimalHybridOK ev80Planes6.params spikeQuantum257 403 5 ev80Planes6.weights (549755813887)
+      ev80Planes6.quantum257.ph.blocks :=
+  primalHybridOK_of_fast (Xmax := 314) (by decide) (by decide) (by decide)
+    (by decide +kernel) (by decide) (by decide +kernel) rfl (by decide +kernel)
+
+/-- `ev80Planes6`, quantum257: the primal hybrid costs at least `80.6` bits for every guess count. -/
+theorem ev80Planes6.quantum257.ph : PrimalHybridBound ev80Planes6.params spikeQuantum257 ev80Planes6.weights (403, 5) :=
+  primalHybridBound_of_ok (by decide) ev80Planes6.quantum257.ph.ok
+
+/-- One notch above, the block checker rejects the same certificate (block `g₀ = 0` falls short); it evaluates only up to that block. -/
+theorem ev80Planes6.quantum257.ph.check_fails_above :
+    phBlocksCheck ev80Planes6.params spikeQuantum257 807 10 (549755813887) ev80Planes6.quantum257.ph.blocks = false := by decide +kernel
+
+/-- The primal test does not exclude BKZ-`314` at dimension `n - 7`: the scan of the first block stops where it must. -/
+theorem ev80Planes6.quantum257.ph.scan0_tight :
+    primalExcluded (ev80Planes6.params.drop 7) spikeQuantum257.kannan 314 = false := by decide +kernel
+
+/-- The first block's bound is attained: at dimension `n - 7`, BKZ-`314` with `m = 1712` samples satisfies the primal condition. -/
+theorem ev80Planes6.quantum257.ph.first_block_attained :
+    PrimalAttainedAt (ev80Planes6.params.drop 7) spikeQuantum257 1712 314 :=
+  primalAttainedAt_of_witness (by decide) 1712 314 (by decide) (by decide +kernel)
+
+/-- Under Grover the certificate may not use the classical guessing rate `1099511627775`. -/
+theorem ev80Planes6.quantum257.ph.rate_halved :
+    ¬ GuessRateOK spikeQuantum257 ev80Planes6.weights (1099511627775) := by decide +kernel
 
 end Hfhss.ConcreteSecurity.Shipped

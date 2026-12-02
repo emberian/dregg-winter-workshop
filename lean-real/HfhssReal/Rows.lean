@@ -12,8 +12,8 @@ import Hfhss.ConcreteSecurity.Shipped.SingleServer
 import Hfhss.ConcreteSecurity.Shipped.C127Lora
 import Hfhss.ConcreteSecurity.Shipped.TwoCorrupt
 import Hfhss.ConcreteSecurity.Shipped.PrimalHybridRows
-import Hfhss.ConcreteSecurity.Shipped.Teeth
-import Hfhss.ConcreteSecurity.CheckerTeeth
+import Hfhss.ConcreteSecurity.Shipped.Controls
+import Hfhss.ConcreteSecurity.CheckerControls
 import HfhssReal.RealLog
 
 /-!
@@ -101,13 +101,31 @@ theorem ev80Planes4.classical.real : RowBoundReal ev80Planes4.params spikeClassi
 
 theorem ev80Planes4.quantum.real : RowBoundReal ev80Planes4.params spikeQuantum ev80Planes4.weights 318 (837, 10) (161, 2) := RowBound.real ev80Planes4.quantum
 
-theorem ev80Planes5.classical.real : RowBoundReal ev80Planes5.params spikeClassical ev80Planes5.weights 307 (893, 10) (438, 5) := RowBound.real ev80Planes5.classical
+theorem ev80Planes5.classical.real : RowBoundReal ev80Planes5.params spikeClassical ev80Planes5.weights 326 (949, 10) (931, 10) := RowBound.real ev80Planes5.classical
 
-theorem ev80Planes5.quantum.real : RowBoundReal ev80Planes5.params spikeQuantum ev80Planes5.weights 307 (81, 1) (392, 5) := RowBound.real ev80Planes5.quantum
+theorem ev80Planes5.quantum.real : RowBoundReal ev80Planes5.params spikeQuantum ev80Planes5.weights 326 (861, 10) (416, 5) := RowBound.real ev80Planes5.quantum
 
 theorem ev80Planes6.classical.real : RowBoundReal ev80Planes6.params spikeClassical ev80Planes6.weights 316 (919, 10) (181, 2) := RowBound.real ev80Planes6.classical
 
 theorem ev80Planes6.quantum.real : RowBoundReal ev80Planes6.params spikeQuantum ev80Planes6.weights 316 (417, 5) (81, 1) := RowBound.real ev80Planes6.quantum
+
+theorem ev80Planes4.quantum257.real : RowBoundReal ev80Planes4.params spikeQuantum257 ev80Planes4.weights 318 (406, 5) (783, 10) := RowBound.real ev80Planes4.quantum257
+
+theorem ev80Planes5.quantum257.real : RowBoundReal ev80Planes5.params spikeQuantum257 ev80Planes5.weights 326 (167, 2) (809, 10) := RowBound.real ev80Planes5.quantum257
+
+theorem ev80Planes6.quantum257.real : RowBoundReal ev80Planes6.params spikeQuantum257 ev80Planes6.weights 316 (809, 10) (394, 5) := RowBound.real ev80Planes6.quantum257
+
+/-- `ev80Planes5` over `ℝ`: under each of the three cost models the primal, dual and hybrid thresholds
+    are at least `80` bits. -/
+theorem ev80Planes5.atLeast80_real :
+    (RowBoundReal ev80Planes5.params spikeClassical ev80Planes5.weights 326 (949, 10) (931, 10) ∧
+      MeetsBits spikeClassical 326 (949, 10) (931, 10) 80) ∧
+    (RowBoundReal ev80Planes5.params spikeQuantum ev80Planes5.weights 326 (861, 10) (416, 5) ∧
+      MeetsBits spikeQuantum 326 (861, 10) (416, 5) 80) ∧
+    (RowBoundReal ev80Planes5.params spikeQuantum257 ev80Planes5.weights 326 (167, 2) (809, 10) ∧
+      MeetsBits spikeQuantum257 326 (167, 2) (809, 10) 80) :=
+  ⟨⟨ev80Planes5.classical.real, by decide⟩, ⟨ev80Planes5.quantum.real, by decide⟩,
+    ⟨ev80Planes5.quantum257.real, by decide⟩⟩
 
 theorem pt6n2560Joint.classical.real : RowBoundReal pt6n2560Joint.params spikeClassical pt6n2560Joint.weights 527 (1533, 10) (756, 5) := RowBound.real pt6n2560Joint.classical
 
@@ -225,13 +243,19 @@ theorem ev80Planes4.classical.ph.real : PrimalHybridBoundReal ev80Planes4.params
 
 theorem ev80Planes4.quantum.ph.real : PrimalHybridBoundReal ev80Planes4.params spikeQuantum ev80Planes4.weights (837, 10) := PrimalHybridBound.real ev80Planes4.quantum.ph
 
-theorem ev80Planes5.classical.ph.real : PrimalHybridBoundReal ev80Planes5.params spikeClassical ev80Planes5.weights (89, 1) := PrimalHybridBound.real ev80Planes5.classical.ph
+theorem ev80Planes5.classical.ph.real : PrimalHybridBoundReal ev80Planes5.params spikeClassical ev80Planes5.weights (473, 5) := PrimalHybridBound.real ev80Planes5.classical.ph
 
-theorem ev80Planes5.quantum.ph.real : PrimalHybridBoundReal ev80Planes5.params spikeQuantum ev80Planes5.weights (404, 5) := PrimalHybridBound.real ev80Planes5.quantum.ph
+theorem ev80Planes5.quantum.ph.real : PrimalHybridBoundReal ev80Planes5.params spikeQuantum ev80Planes5.weights (429, 5) := PrimalHybridBound.real ev80Planes5.quantum.ph
 
 theorem ev80Planes6.classical.ph.real : PrimalHybridBoundReal ev80Planes6.params spikeClassical ev80Planes6.weights (458, 5) := PrimalHybridBound.real ev80Planes6.classical.ph
 
 theorem ev80Planes6.quantum.ph.real : PrimalHybridBoundReal ev80Planes6.params spikeQuantum ev80Planes6.weights (416, 5) := PrimalHybridBound.real ev80Planes6.quantum.ph
+
+theorem ev80Planes4.quantum257.ph.real : PrimalHybridBoundReal ev80Planes4.params spikeQuantum257 ev80Planes4.weights (406, 5) := PrimalHybridBound.real ev80Planes4.quantum257.ph
+
+theorem ev80Planes5.quantum257.ph.real : PrimalHybridBoundReal ev80Planes5.params spikeQuantum257 ev80Planes5.weights (416, 5) := PrimalHybridBound.real ev80Planes5.quantum257.ph
+
+theorem ev80Planes6.quantum257.ph.real : PrimalHybridBoundReal ev80Planes6.params spikeQuantum257 ev80Planes6.weights (403, 5) := PrimalHybridBound.real ev80Planes6.quantum257.ph
 
 theorem c127Lora30N256.primalAttained.real : Lattice.primalSucceeds realLog c127Lora30N256.params validationClassical 4560 328 :=
   PrimalAttainedAt.real c127Lora30N256.primalAttained
@@ -245,7 +269,7 @@ theorem c127Lora54N512.primalAttained.real : Lattice.primalSucceeds realLog c127
 theorem ev80Planes4.primalAttained.real : Lattice.primalSucceeds realLog ev80Planes4.params spikeClassical 1120 318 :=
   PrimalAttainedAt.real ev80Planes4.primalAttained
 
-theorem ev80Planes5.primalAttained.real : Lattice.primalSucceeds realLog ev80Planes5.params spikeClassical 1408 307 :=
+theorem ev80Planes5.primalAttained.real : Lattice.primalSucceeds realLog ev80Planes5.params spikeClassical 1488 326 :=
   PrimalAttainedAt.real ev80Planes5.primalAttained
 
 theorem ev80Planes6.primalAttained.real : Lattice.primalSucceeds realLog ev80Planes6.params spikeClassical 1680 316 :=
@@ -329,10 +353,10 @@ theorem ev80Planes4.classical.ph.first_block_attained.real : Lattice.primalSucce
 theorem ev80Planes4.quantum.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes4.params.drop 7) spikeQuantum 1088 316 :=
   PrimalAttainedAt.real ev80Planes4.quantum.ph.first_block_attained
 
-theorem ev80Planes5.classical.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes5.params.drop 7) spikeClassical 1376 305 :=
+theorem ev80Planes5.classical.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes5.params.drop 7) spikeClassical 1456 324 :=
   PrimalAttainedAt.real ev80Planes5.classical.ph.first_block_attained
 
-theorem ev80Planes5.quantum.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes5.params.drop 7) spikeQuantum 1376 305 :=
+theorem ev80Planes5.quantum.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes5.params.drop 7) spikeQuantum 1456 324 :=
   PrimalAttainedAt.real ev80Planes5.quantum.ph.first_block_attained
 
 theorem ev80Planes6.classical.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes6.params.drop 7) spikeClassical 1712 314 :=
@@ -340,6 +364,15 @@ theorem ev80Planes6.classical.ph.first_block_attained.real : Lattice.primalSucce
 
 theorem ev80Planes6.quantum.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes6.params.drop 7) spikeQuantum 1712 314 :=
   PrimalAttainedAt.real ev80Planes6.quantum.ph.first_block_attained
+
+theorem ev80Planes4.quantum257.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes4.params.drop 7) spikeQuantum257 1088 316 :=
+  PrimalAttainedAt.real ev80Planes4.quantum257.ph.first_block_attained
+
+theorem ev80Planes5.quantum257.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes5.params.drop 7) spikeQuantum257 1456 324 :=
+  PrimalAttainedAt.real ev80Planes5.quantum257.ph.first_block_attained
+
+theorem ev80Planes6.quantum257.ph.first_block_attained.real : Lattice.primalSucceeds realLog (ev80Planes6.params.drop 7) spikeQuantum257 1712 314 :=
+  PrimalAttainedAt.real ev80Planes6.quantum257.ph.first_block_attained
 
 theorem tmhssN2304.primalAttackBelow128.real : PrimalAttackBelowReal tmhssN2304.params validationClassical 128 :=
   PrimalAttackBelow.real tmhssN2304.primalAttackBelow128
@@ -365,8 +398,8 @@ theorem planes9.rejects_d3072.real : PrimalAttackBelowReal ⟨3072, 163963175328
 theorem ev80Planes4.rejects_d960.real : PrimalAttackBelowReal ⟨960, 3368562317, 2, 3, 1, 2⟩ spikeClassical 80 :=
   PrimalAttackBelow.real ev80Planes4.rejects_d960
 
-theorem ev80Planes5.rejects_d1216.real : PrimalAttackBelowReal ⟨1216, 771400770593, 2, 3, 1, 2⟩ spikeClassical 80 :=
-  PrimalAttackBelow.real ev80Planes5.rejects_d1216
+theorem ev80Planes5.rejects_d1280.real : PrimalAttackBelowReal ⟨1280, 771400770593, 2, 3, 1, 2⟩ spikeClassical 80 :=
+  PrimalAttackBelow.real ev80Planes5.rejects_d1280
 
 theorem ev80Planes6.rejects_d1536.real : PrimalAttackBelowReal ⟨1536, 175107974924611, 2, 3, 1, 2⟩ spikeClassical 80 :=
   PrimalAttackBelow.real ev80Planes6.rejects_d1536

@@ -45,7 +45,7 @@
 //! - `P` also deals the one-hot check tuples (`(x, x^2)`, vector gates `(x, x^2, y, x y)`), so the one-hot
 //!   residual is the exact one `scalar_one_hot_sound` and `one_hot_sketch_soundness` count.
 //! - Scalar gates: step 6 replaced the earlier output, where `c` dealt the `r_low` shares and the 2PC Beaver triples
-//!   unchecked (kept as [`FaultInjection::legacy_scalar_output`] for the teeth
+//!   unchecked (kept as [`FaultInjection::legacy_scalar_output`] for the controls
 //!   `scalar_r_low_old_accepts_new_rejects` and `output_triple_old_accepts_new_rejects`). The vector gate has no
 //!   triples and its payload is bound by step 5.
 //! - "Accepted" means the layer function returned `Ok` and [`SpdzLayerContext::verify_layer_batch`] passed. The
