@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+#
+# Multi-program live `solana-test-validator` smoke test for `dreggference`:
+#   1. Builds all 4 Solana SBF `.so` programs (`dreggference_program.so`,
+#      `dreggference_agent_vault.so`, `dreggference_darkfba.so`,
+#      `dreggference_col_dispute.so`) with `cargo-build-sbf`.
+#   2. Boots an isolated local `solana-test-validator` (`http://127.0.0.1:8899`),
+#      recording its PID in `/tmp/dreggference-smoke.pid` and cleaning up
+#      strictly by PID file on exit (never `pkill` / `killall`).
+#   3. Deploys all 4 `.so` programs via real `solana program deploy` over
+#      JSON-RPC and verifies every program with `solana program show`.
+#   4. Runs a live multi-process confidential AI transaction flow through
+#      `dreggference-node` (Token-2022 test `$DREGG` mint, `init-config`,
+#      `register-model`, 3 bonded custodians, 1 HRW worker, encrypted `user submit`,
+#      decryption, settlement, and live `status` + JSON-RPC `getProgramAccounts`).
+#
+# Strictly localnet only — refuses any mainnet RPC endpoint.
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PATH="${HOME}/.local/share/solana/install/active_release/bin:${PATH}"
+
+RPC_PORT=8899
+RPC_URL="http://127.0.0.1:${RPC_PORT}"
+LEDGER_DIR="/tmp/dreggference-smoke-ledger"
+VALIDATOR_PID_FILE="/tmp/dreggference-smoke.pid"
+WORK_DIR="/tmp/dreggference-smoke-work"
+SKIP_BUILD=0
+RUN_NODE_E2E=1
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/localnet_validator_smoke.sh [OPTIONS]
+
+Options:
+  --rpc-port <PORT>      Local validator RPC port (default: 8899)
+  --ledger <DIR>         Validator ledger directory (default: /tmp/dreggference-smoke-ledger)
+  --pid-file <FILE>      Validator PID file (default: /tmp/dreggference-smoke.pid)
+  --work-dir <DIR>       Working directory for ephemeral keys and logs (default: /tmp/dreggference-smoke-work)
+  --skip-build           Skip `cargo-build-sbf` and `cargo build` if binaries already exist
+  --deploy-only          Deploy and verify all 4 SBF programs without running `dreggference-node` E2E
+  -h, --help             Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --rpc-port) RPC_PORT="$2"; RPC_URL="http://127.0.0.1:${RPC_PORT}"; shift 2 ;;
+        --ledger) LEDGER_DIR="$2"; shift 2 ;;
+        --pid-file) VALIDATOR_PID_FILE="$2"; shift 2 ;;
+        --work-dir) WORK_DIR="$2"; shift 2 ;;
+        --skip-build) SKIP_BUILD=1; shift ;;
+        --deploy-only) RUN_NODE_E2E=0; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1" >&2; usage; exit 2 ;;
+    esac
+done
+
+RPC_LOWER="$(printf '%s' "${RPC_URL}" | tr '[:upper:]' '[:lower:]')"
+if [[ "${RPC_LOWER}" == *mainnet* ]]; then
+    echo "ERROR: Refusing to target mainnet RPC URL: ${RPC_URL}" >&2
+    exit 1
+fi
+
+for bin in solana solana-keygen solana-test-validator spl-token cargo-build-sbf cargo curl; do
+    if ! command -v "${bin}" >/dev/null 2>&1; then
+        echo "ERROR: Required tool '${bin}' not found in PATH." >&2
+        exit 1
+    fi
+done
+
+mkdir -p "${WORK_DIR}/keys" "${WORK_DIR}/pids" "${WORK_DIR}/logs" "${WORK_DIR}/peer-bus"
+rm -rf "${WORK_DIR}/peer-bus"/* 2>/dev/null || true
+
+stop_pid_file() {
+    local pf="$1"
+    [[ -f "${pf}" ]] || return 0
+    local pid
+    pid="$(cat "${pf}" 2>/dev/null || true)"
+    if [[ -n "${pid}" && "${pid}" =~ ^[0-9]+$ ]] && kill -0 "${pid}" 2>/dev/null; then
+        kill "${pid}" 2>/dev/null || true
+        for _ in $(seq 1 25); do
+            kill -0 "${pid}" 2>/dev/null || break
+            sleep 0.2
+        done
+        if kill -0 "${pid}" 2>/dev/null; then
+            kill -9 "${pid}" 2>/dev/null || true
+        fi
+    fi
+    rm -f "${pf}"
+}
+
+cleanup() {
+    # Stop child daemons before validator, strictly by their PID files.
+    stop_pid_file "${WORK_DIR}/pids/worker.pid"
+    for idx in 0 1 2; do
+        stop_pid_file "${WORK_DIR}/pids/custodian-${idx}.pid"
+    done
+    stop_pid_file "${VALIDATOR_PID_FILE}"
+}
+trap cleanup EXIT
+
+# Refuse to clobber a running validator if our PID file still points to a live process.
+if [[ -f "${VALIDATOR_PID_FILE}" ]]; then
+    OLD_PID="$(cat "${VALIDATOR_PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "${OLD_PID}" && "${OLD_PID}" =~ ^[0-9]+$ ]] && kill -0 "${OLD_PID}" 2>/dev/null; then
+        echo "ERROR: Existing validator PID ${OLD_PID} found in ${VALIDATOR_PID_FILE}; stop it first." >&2
+        exit 1
+    fi
+    rm -f "${VALIDATOR_PID_FILE}"
+fi
+
+DEPLOY_DIR="${ROOT_DIR}/target/deploy"
+mkdir -p "${DEPLOY_DIR}"
+
+PROGRAMS=(
+    "dreggference-program:dreggference_program.so"
+    "dreggference-agent-vault:dreggference_agent_vault.so"
+    "dreggference-darkfba:dreggference_darkfba.so"
+    "dreggference-col-dispute:dreggference_col_dispute.so"
+)
+
+if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+    echo "[smoke] Building all 4 Solana SBF programs with cargo-build-sbf..."
+    for entry in "${PROGRAMS[@]}"; do
+        crate="${entry%%:*}"
+        echo "[smoke]   -> cargo-build-sbf crates/${crate}/Cargo.toml"
+        (cd "${ROOT_DIR}" && cargo-build-sbf \
+            --manifest-path "crates/${crate}/Cargo.toml" \
+            --sbf-out-dir "${DEPLOY_DIR}")
+    done
+    if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
+        echo "[smoke] Building dreggference-node binary..."
+        (cd "${ROOT_DIR}" && cargo build --release -p dreggference-node --bin dreggference-node)
+    fi
+fi
+
+for entry in "${PROGRAMS[@]}"; do
+    so="${entry##*:}"
+    if [[ ! -f "${DEPLOY_DIR}/${so}" ]]; then
+        echo "ERROR: Missing compiled SBF binary: ${DEPLOY_DIR}/${so}" >&2
+        exit 1
+    fi
+done
+
+echo "[smoke] Compiled SBF Binary Inventory:"
+for entry in "${PROGRAMS[@]}"; do
+    so="${entry##*:}"
+    path="${DEPLOY_DIR}/${so}"
+    sz="$(wc -c < "${path}" | tr -d ' ')"
+    sha="$(shasum -a 256 "${path}" | awk '{print $1}')"
+    printf "  %-30s  %8s B  sha256=%s\n" "${so}" "${sz}" "${sha}"
+done
+
+# Generate fresh localnet keypairs for this smoke run
+gen_kp() {
+    local dst="$1"
+    rm -f "${dst}"
+    solana-keygen new --no-bip39-passphrase --silent --outfile "${dst}"
+}
+
+AUTH_KP="${WORK_DIR}/keys/authority.json"
+gen_kp "${AUTH_KP}"
+AUTH_PK="$(solana-keygen pubkey "${AUTH_KP}")"
+
+SOLANA_CFG="${WORK_DIR}/solana-cli-config.yml"
+solana -C "${SOLANA_CFG}" config set \
+    --url "${RPC_URL}" \
+    --keypair "${AUTH_KP}" \
+    --commitment confirmed >/dev/null
+
+echo "[smoke] Booting solana-test-validator --reset --ledger ${LEDGER_DIR} on ${RPC_URL}..."
+rm -rf "${LEDGER_DIR}"
+solana-test-validator \
+    --reset \
+    --ledger "${LEDGER_DIR}" \
+    --rpc-port "${RPC_PORT}" \
+    --quiet >"${WORK_DIR}/logs/validator.log" 2>&1 &
+VAL_PID=$!
+echo "${VAL_PID}" > "${VALIDATOR_PID_FILE}"
+echo "[smoke] Validator PID=${VAL_PID} recorded in ${VALIDATOR_PID_FILE}"
+
+READY=0
+for _ in $(seq 1 80); do
+    if ! kill -0 "${VAL_PID}" 2>/dev/null; then
+        echo "ERROR: solana-test-validator exited prematurely. Tail of log:" >&2
+        tail -n 30 "${WORK_DIR}/logs/validator.log" >&2 || true
+        exit 1
+    fi
+    SLOT_RAW="$(solana -C "${SOLANA_CFG}" --url "${RPC_URL}" slot 2>/dev/null || true)"
+    if [[ "${SLOT_RAW}" =~ ^[0-9]+$ && "${SLOT_RAW}" -ge 2 ]]; then
+        READY=1
+        break
+    fi
+    sleep 0.5
+done
+if [[ "${READY}" -ne 1 ]]; then
+    echo "ERROR: Timed out waiting for solana-test-validator on ${RPC_URL}" >&2
+    exit 1
+fi
+
+GENESIS_HASH="$(solana -C "${SOLANA_CFG}" --url "${RPC_URL}" genesis-hash)"
+if [[ "${GENESIS_HASH}" == "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d" ]]; then
+    echo "ERROR: Refusing to run against Solana Mainnet-Beta genesis hash!" >&2
+    exit 1
+fi
+echo "[smoke] Validator ready | rpc=${RPC_URL} | slot=${SLOT_RAW} | genesis=${GENESIS_HASH}"
+
+echo "[smoke] Airdropping 100 SOL to localnet authority ${AUTH_PK}..."
+for attempt in 1 2 3 4 5; do
+    if solana -C "${SOLANA_CFG}" --url "${RPC_URL}" airdrop 100 "${AUTH_PK}" --commitment confirmed >/dev/null 2>&1; then
+        break
+    fi
+    if [[ "${attempt}" -eq 5 ]]; then
+        echo "ERROR: Localnet airdrop failed after 5 attempts" >&2
+        exit 1
+    fi
+    sleep 1
+done
+
+CORE_PROGRAM_ID=""
+echo "[smoke] Deploying all 4 SBF programs over live JSON-RPC..."
+for entry in "${PROGRAMS[@]}"; do
+    crate="${entry%%:*}"
+    so="${entry##*:}"
+    kp="${WORK_DIR}/keys/${crate}-program.json"
+    gen_kp "${kp}"
+    pid="$(solana-keygen pubkey "${kp}")"
+    if [[ "${crate}" == "dreggference-program" ]]; then
+        CORE_PROGRAM_ID="${pid}"
+    fi
+    echo "[smoke] Deploying ${so} -> ${pid}"
+    DEPLOY_OUT="$(solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" \
+        program deploy "${DEPLOY_DIR}/${so}" \
+        --program-id "${kp}" \
+        --commitment confirmed 2>&1)"
+    echo "${DEPLOY_OUT}"
+    echo "[smoke] Verifying via 'solana program show ${pid}':"
+    solana -C "${SOLANA_CFG}" --url "${RPC_URL}" program show "${pid}"
+done
+
+if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
+    NODE_BIN="${ROOT_DIR}/target/release/dreggference-node"
+    if [[ ! -x "${NODE_BIN}" ]]; then
+        NODE_BIN="${ROOT_DIR}/target/debug/dreggference-node"
+    fi
+    if [[ ! -x "${NODE_BIN}" ]]; then
+        echo "ERROR: dreggference-node binary not found; re-run without --skip-build" >&2
+        exit 1
+    fi
+
+    echo "[smoke] Running live multi-process dreggference-node confidential AI flow against ${CORE_PROGRAM_ID}..."
+    TREASURY_KP="${WORK_DIR}/keys/treasury.json"
+    USER_KP="${WORK_DIR}/keys/user.json"
+    WORKER_KP="${WORK_DIR}/keys/worker.json"
+    MINT_KP="${WORK_DIR}/keys/dregg-mint.json"
+    C0_KP="${WORK_DIR}/keys/custodian-0.json"
+    C1_KP="${WORK_DIR}/keys/custodian-1.json"
+    C2_KP="${WORK_DIR}/keys/custodian-2.json"
+    for kp in "${TREASURY_KP}" "${USER_KP}" "${WORKER_KP}" "${MINT_KP}" "${C0_KP}" "${C1_KP}" "${C2_KP}"; do
+        gen_kp "${kp}"
+    done
+
+    fund_kp() {
+        local kp="$1"
+        local sol="$2"
+        local pk
+        pk="$(solana-keygen pubkey "${kp}")"
+        solana -C "${SOLANA_CFG}" --url "${RPC_URL}" -k "${AUTH_KP}" transfer "${pk}" "${sol}" \
+            --allow-unfunded-recipient --commitment confirmed >/dev/null
+    }
+    fund_kp "${TREASURY_KP}" 1
+    fund_kp "${USER_KP}" 5
+    fund_kp "${WORKER_KP}" 5
+    fund_kp "${C0_KP}" 2
+    fund_kp "${C1_KP}" 2
+    fund_kp "${C2_KP}" 2
+
+    TOKEN_2022_ID="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+    TREASURY_PK="$(solana-keygen pubkey "${TREASURY_KP}")"
+    spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --fee-payer "${AUTH_KP}" --program-id "${TOKEN_2022_ID}" \
+        create-token --decimals 6 "${MINT_KP}" >/dev/null
+    DREGG_MINT="$(solana-keygen pubkey "${MINT_KP}")"
+    echo "[smoke] Test Token-2022 \$DREGG mint: ${DREGG_MINT}"
+
+    mint_ata() {
+        local owner_kp="$1"
+        local tokens="$2"
+        local owner_pk
+        owner_pk="$(solana-keygen pubkey "${owner_kp}")"
+        spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --fee-payer "${AUTH_KP}" --program-id "${TOKEN_2022_ID}" \
+            create-account "${DREGG_MINT}" --owner "${owner_pk}" >/dev/null
+        local ata
+        ata="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" \
+            address --verbose --token "${DREGG_MINT}" --owner "${owner_pk}" | awk '/Associated token address:/{print $4}')"
+        if [[ "${tokens}" -gt 0 ]]; then
+            spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --fee-payer "${AUTH_KP}" --program-id "${TOKEN_2022_ID}" \
+                mint "${DREGG_MINT}" "${tokens}" "${ata}" --mint-authority "${AUTH_KP}" >/dev/null
+        fi
+        echo "${ata}"
+    }
+
+    TREASURY_ATA="$(mint_ata "${TREASURY_KP}" 0)"
+    USER_ATA="$(mint_ata "${USER_KP}" 1000)"
+    WORKER_ATA="$(mint_ata "${WORKER_KP}" 0)"
+    C0_ATA="$(mint_ata "${C0_KP}" 100000)"
+    C1_ATA="$(mint_ata "${C1_KP}" 100000)"
+    C2_ATA="$(mint_ata "${C2_KP}" 100000)"
+
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" init-config \
+        --keypair "${AUTH_KP}" \
+        --dregg-mint "${DREGG_MINT}" \
+        --treasury "${TREASURY_PK}" \
+        --challenge-window-slots 8 \
+        --erasure-window-slots 20 \
+        --unbond-slots 100 \
+        --min-bond 1000000000 \
+        --max-bond-cap 100000000000
+
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" register-model \
+        --keypair "${AUTH_KP}" \
+        --model-id 1 \
+        --creator "${TREASURY_PK}" \
+        --royalty-bps 0
+
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" bond \
+        --keypair "${C0_KP}" --dregg-mint "${DREGG_MINT}" --operator-ata "${C0_ATA}" --amount 50000000000
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" bond \
+        --keypair "${C1_KP}" --dregg-mint "${DREGG_MINT}" --operator-ata "${C1_ATA}" --amount 50000000000
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" bond \
+        --keypair "${C2_KP}" --dregg-mint "${DREGG_MINT}" --operator-ata "${C2_ATA}" --amount 50000000000
+
+    for idx in 0 1 2; do
+        kp_var="C${idx}_KP"
+        "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" custodian \
+            --keypair "${!kp_var}" \
+            --peer-dir "${WORK_DIR}/peer-bus" \
+            --poll-ms 300 >"${WORK_DIR}/logs/custodian-${idx}.log" 2>&1 &
+        echo $! > "${WORK_DIR}/pids/custodian-${idx}.pid"
+    done
+
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" worker \
+        --keypair "${WORKER_KP}" \
+        --peer-dir "${WORK_DIR}/peer-bus" \
+        --backend ptq1 \
+        --poll-ms 300 >"${WORK_DIR}/logs/worker.log" 2>&1 &
+    echo $! > "${WORK_DIR}/pids/worker.pid"
+
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" user submit \
+        --keypair "${USER_KP}" \
+        --model-id 1 \
+        --mode optimistic \
+        --prompt "Localnet multi-program validator smoke prompt." \
+        --payment-mint "${DREGG_MINT}" \
+        --payment-ata "${USER_ATA}" \
+        --token-program "${TOKEN_2022_ID}" \
+        --amount 1000000 \
+        --decimals 6 \
+        --wait \
+        --settle \
+        --poll-ms 300 \
+        --timeout-secs 90
+
+    echo "[smoke] Live on-chain protocol status:"
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" status
+
+    echo "[smoke] Live JSON-RPC getProgramAccounts check on ${CORE_PROGRAM_ID}:"
+    RPC_JSON="$(curl -sS "${RPC_URL}" -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getProgramAccounts\",\"params\":[\"${CORE_PROGRAM_ID}\",{\"encoding\":\"base64\",\"commitment\":\"confirmed\"}]}")"
+    ACCOUNT_COUNT="$(printf '%s' "${RPC_JSON}" | grep -o '"pubkey"' | wc -l | tr -d ' ')"
+    echo "[smoke] Confirmed live program-owned PDAs on localhost: ${ACCOUNT_COUNT}"
+
+    echo "[smoke] Final \$DREGG balances (1.000000 escrow -> 0.85 worker / 0.15 custodians / 0 treasury):"
+    printf "  worker_ata:   %s\n" "$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${WORKER_ATA}")"
+    printf "  treasury_ata: %s\n" "$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TOKEN_2022_ID}" balance --address "${TREASURY_ATA}")"
+fi
+
+echo "[smoke] ALL 4 PROGRAMS DEPLOYED AND LIVE LOCALNET VALIDATOR SMOKE PASSED!"
