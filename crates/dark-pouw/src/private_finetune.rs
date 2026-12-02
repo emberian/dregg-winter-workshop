@@ -1624,16 +1624,19 @@ impl Rns30LoraInstance {
     }
 }
 
-fn max_k_per_c127_key(n: usize, r: usize, n_slices: usize) -> usize {
-    let max_rvecs = (1usize << 24) / (DEG_W * n);
-    let max_k1 = max_rvecs.saturating_sub(r * n_slices + 32) / 2;
+fn max_k_per_c127_key(n: usize, l_digits: usize, r: usize, n_slices: usize) -> usize {
+    let rl = DEG_W * n;
+    let eval_rows = ((2 * n + TRACE_STEPS.len()) * rl * l_digits) as u64;
+    let rem_rows = crate::c127_ctct_lora::C127_SAMPLE_CAP.saturating_sub(eval_rows);
+    let max_rvecs = (rem_rows / rl as u64) as usize;
+    let max_k1 = max_rvecs.saturating_sub(r * n_slices + 8) / 2;
     max_k1.max(1) * DEG_W
 }
 
 /// Evaluate exact encrypted LoRA `X * A * B` (`T x K -> r -> N_out`) on the 30-bit `uint32` `C127` RNS engine
 /// (GPU-accelerated via `GpuFhe`'s 30-bit `gemm_i8_32` when Vulkan is available, else exact Karatsuba DGEMM CPU),
 /// automatically slicing `N_out` across `ceil(N_out / (18 n))` output slices and splitting `K` across fresh-key
-/// blocks when needed to obey `C127_SAMPLE_CAP = 2^24`.
+/// blocks when needed to obey `C127_SAMPLE_CAP = 2^25`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_fhe30_lora(
     profile: SecurityProfile,
@@ -1652,7 +1655,7 @@ pub fn run_fhe30_lora(
     let n = fhe_p.ring_n;
     let max_out = DEG_W * n;
     let n_slices = n_out.div_ceil(max_out);
-    let max_k_blk = max_k_per_c127_key(n, r, n_slices);
+    let max_k_blk = max_k_per_c127_key(n, 3, r, n_slices);
     let n_kblocks = k_in.div_ceil(max_k_blk);
     let k_step = k_in.div_ceil(n_kblocks);
 
@@ -1796,7 +1799,7 @@ pub fn run_fhe54_lora_gpu(
     let n = N_SECURE;
     let max_out = DEG_W * n;
     let n_slices = n_out.div_ceil(max_out);
-    let max_k_blk = max_k_per_c127_key(n, r, n_slices);
+    let max_k_blk = max_k_per_c127_key(n, 2, r, n_slices);
     let n_kblocks = k_in.div_ceil(max_k_blk);
     let k_step = k_in.div_ceil(n_kblocks);
     let ring = C127Ring::new(n);

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Minimal zero-dependency Vulkan 1.2 compute runner loaded with `dlopen("libvulkan.so.1")`.
 //!
-//! One instance, one device (a discrete GPU with a compute queue and `shaderInt64`, unless `DPW_VK_DEVICE`
-//! selects an index), and any number of compute pipelines, each with `n` storage-buffer bindings and a
+//! One instance, one device (a discrete GPU, falling back to an integrated GPU when no discrete GPU is
+//! present, with a compute queue and `shaderInt64`, unless `DPW_VK_DEVICE` selects an index), and any number
+//! of compute pipelines, each with `n` storage-buffer bindings and a
 //! push-constant block. [`VkCompute::new`] builds a device with one pipeline (index 0) driven by
 //! [`VkCompute::bind`] / [`VkCompute::dispatch`]; [`VkCompute::open`] builds a bare device, and
 //! [`VkCompute::add_pipeline`] / [`VkCompute::run`] drive several kernels over shared buffers.
@@ -821,6 +822,30 @@ fn format_device_summary(entries: &[(usize, &str, u32)]) -> String {
         .join(", ")
 }
 
+/// Picks the physical device index: honors an explicit `DPW_VK_DEVICE` override, otherwise prefers a
+/// discrete GPU and cleanly falls back to an integrated GPU (e.g. an APU) before refusing software-only devices.
+fn select_device_index(device_types: &[u32], forced: Option<usize>, summary: &str) -> Result<usize, String> {
+    if let Some(i) = forced {
+        if i >= device_types.len() {
+            return Err(format!(
+                "DPW_VK_DEVICE={i} out of range (discovered {} device(s): {summary}); set DPW_VK_DEVICE=<idx>",
+                device_types.len()
+            ));
+        }
+        return Ok(i);
+    }
+    device_types
+        .iter()
+        .position(|&t| t == DEVICE_TYPE_DISCRETE_GPU)
+        .or_else(|| device_types.iter().position(|&t| t == DEVICE_TYPE_INTEGRATED_GPU))
+        .ok_or_else(|| {
+            format!(
+                "no discrete or integrated GPU found (discovered {} device(s): {summary}); set DPW_VK_DEVICE=<idx> to select one",
+                device_types.len()
+            )
+        })
+}
+
 fn enumerate_device_infos(gipa: FnGetInstanceProcAddr, instance: Handle) -> Result<Vec<VkDeviceInfo>, String> {
     let enum_pd: FnEnumeratePhysicalDevices = unsafe { inst_fn(gipa, instance, b"vkEnumeratePhysicalDevices\0")? };
     let get_props: FnGetPhysicalDeviceProperties = unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceProperties\0")? };
@@ -1049,30 +1074,12 @@ impl VkCompute {
                 .collect();
             format_device_summary(&entries)
         };
-        let forced = std::env::var("DPW_VK_DEVICE").ok().map(|s| s.parse::<usize>().map_err(|e| format!("DPW_VK_DEVICE: {e}")));
-        let idx = match forced {
-            Some(r) => {
-                let i = r?;
-                if i >= pds.len() {
-                    return Err(format!(
-                        "DPW_VK_DEVICE={i} out of range (discovered {} device(s): {}); set DPW_VK_DEVICE=<idx>",
-                        pds.len(),
-                        summary()
-                    ));
-                }
-                i
-            }
-            None => props
-                .iter()
-                .position(|p| p.device_type == DEVICE_TYPE_DISCRETE_GPU)
-                .ok_or_else(|| {
-                    format!(
-                        "no discrete GPU found (discovered {} device(s): {}); set DPW_VK_DEVICE=<idx> to select one",
-                        pds.len(),
-                        summary()
-                    )
-                })?,
-        };
+        let forced = std::env::var("DPW_VK_DEVICE")
+            .ok()
+            .map(|s| s.parse::<usize>().map_err(|e| format!("DPW_VK_DEVICE: {e}")))
+            .transpose()?;
+        let device_types: Vec<u32> = props.iter().map(|p| p.device_type).collect();
+        let idx = select_device_index(&device_types, forced, &summary())?;
         let pd = pds[idx];
         let pr = &props[idx];
         let device_name = names[idx].clone();
@@ -1827,6 +1834,13 @@ impl VkCompute {
         Ok(())
     }
 
+    /// Submits and waits for whatever the open batch has recorded, keeping the batch open so callers can
+    /// bound per-submission execution time (preventing GPU watchdog resets on large multi-block workloads)
+    /// while preserving cumulative [`BatchTimes`] accounting.
+    pub fn flush_batch(&mut self) -> Result<(), String> {
+        self.flush()
+    }
+
     /// Submits and waits for whatever the open batch has recorded (no-op outside a batch or when nothing is
     /// recorded); the batch stays open.
     fn flush(&mut self) -> Result<(), String> {
@@ -1986,5 +2000,30 @@ mod tests {
         assert_eq!(summary, "[0] GPU Alpha (discrete), [1] Software Rasterizer (cpu)");
         assert_eq!(format_device_summary(&[]), "none");
         assert_eq!(api_version_tuple(VK_API_VERSION_1_3), (1, 3, 0));
+    }
+
+    #[test]
+    fn device_selection_prefers_discrete_falls_back_to_integrated_and_honors_override() {
+        // Discrete GPU preferred even when an integrated GPU appears earlier.
+        assert_eq!(
+            select_device_index(&[DEVICE_TYPE_INTEGRATED_GPU, DEVICE_TYPE_DISCRETE_GPU], None, "sum").unwrap(),
+            1
+        );
+        // Integrated GPU (e.g. APU) cleanly selected when no discrete GPU is present, skipping CPU rasterizers.
+        assert_eq!(
+            select_device_index(&[DEVICE_TYPE_CPU, DEVICE_TYPE_INTEGRATED_GPU], None, "sum").unwrap(),
+            1
+        );
+        assert_eq!(
+            select_device_index(&[DEVICE_TYPE_INTEGRATED_GPU], None, "sum").unwrap(),
+            0
+        );
+        // Software CPU-only devices are not auto-selected unless explicitly overridden.
+        let err = select_device_index(&[DEVICE_TYPE_CPU], None, "[0] llvmpipe (cpu)").unwrap_err();
+        assert!(err.contains("no discrete or integrated GPU found"), "{err}");
+        // Explicit DPW_VK_DEVICE override selects any valid index and rejects out-of-range indices.
+        assert_eq!(select_device_index(&[DEVICE_TYPE_CPU, DEVICE_TYPE_INTEGRATED_GPU], Some(0), "sum").unwrap(), 0);
+        let oob = select_device_index(&[DEVICE_TYPE_INTEGRATED_GPU], Some(2), "[0] APU (integrated)").unwrap_err();
+        assert!(oob.contains("DPW_VK_DEVICE=2 out of range"), "{oob}");
     }
 }
