@@ -23,7 +23,7 @@ impl DegreeCap {
             branch: usize::from(a > b),
             first: a.min(b),
             gamma,
-            scale: gamma.pow(ordinary as u64),
+            scale: gamma.pow((ordinary + 1) as u64),
             before_merge: None,
         })
     }
@@ -119,6 +119,31 @@ mod tests {
     use super::*;
     use dsig_field::poly::mle_eval;
     use dsig_field::rng::XofRng;
+
+    #[test]
+    fn ordinary_claims_and_padding_use_consecutive_disjoint_powers() {
+        let template = crate::schedule::Schedule::shipped(12, false).unwrap().rounds[0];
+        let round = |dim| RoundSpec { dim, fold_vars: 0, ..template };
+        let gamma = Ext5::from_u64(2);
+        for (left, right) in [(3, 8), (8, 3)] {
+            for ordinary in [1, 4, 9] {
+                let cap = DegreeCap::new(round(left), round(right), gamma, ordinary).unwrap();
+                let mut w = [Ext5::ZERO; 16];
+                cap.add_weights(&mut w);
+                let mut weights = crate::sumcheck::powers_from_one(gamma, ordinary);
+                for i in 3..8 {
+                    // Evaluate the batching functional on one forbidden monomial.
+                    weights.push((0..8).filter(|x| x & i == i).map(|x| w[2 * x + cap.branch]).sum());
+                }
+                for (i, &weight) in weights.iter().enumerate() {
+                    assert_eq!(weight, gamma.pow((i + 1) as u64));
+                    assert!(!weights[..i].contains(&weight));
+                }
+                let last_error = Ext5::from_u64(7);
+                assert_ne!(weights[ordinary - 1] * last_error - weights[ordinary] * last_error, Ext5::ZERO);
+            }
+        }
+    }
 
     #[test]
     fn both_projection_caps_match_the_monomial_tail() {

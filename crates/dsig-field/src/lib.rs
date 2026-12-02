@@ -17,6 +17,7 @@ pub mod merkle;
 pub mod opcount;
 pub mod par;
 pub mod poly;
+pub mod poseidon2;
 pub mod rng;
 pub mod sumcheck;
 pub mod transcript;

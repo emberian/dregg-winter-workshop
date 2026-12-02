@@ -1,4 +1,4 @@
-//! Multi-instance `Ring71` folding with short `C_{28, 9}` challenges and Johnson–Lindenstrauss
+//! Experimental multi-instance `Ring71` folding with short `C_{28, 9}` challenges and Johnson–Lindenstrauss
 //! `l_2`-norm control before calling [`crate::outer_lab`].
 //!
 //! Combines two recent lattice-folding techniques natively over the field ring
@@ -10,14 +10,12 @@
 //!    `|C_{28, 9}| = 2^130.33`). Because `c_0 = 1` leaves instance `0` unscaled, sequential
 //!    accumulation grows the accumulator norm strictly **additively** (`+ 46 B_in` per step)
 //!    rather than multiplicatively (`46^T`).
-//! 2. **Slack-free pre-fold JL `l_2`-norm control (`ePrint 2026/721` + `[BS23]` Lemma 2.2)**:
+//! 2. **Pre-fold JL `l_2`-norm checks (`ePrint 2026/721` + `[BS23]` Lemma 2.2)**:
 //!    Before folding, each input witness `w_i` is projected with a shared `256 x (70 n)` ternary
 //!    JL matrix `Pi` (`p_i = Pi cf(w_i)`), checked directly over the integers (`||p_i||_2^2 <= 256 B_i^2`),
 //!    and bound to `w_i` via `JL_COPIES = 3` trace identities `Tr(v_{i,t}) = <beta_t, p_i>` folded
-//!    into `l_i` with degree-2 `gamma_t in S_3` (`|S_3| = p61^3 > 2^182`). By the modular JL lemma,
-//!    every input witness extracts with `||w_i||_2 <= ceil(16 B_i / sqrt(30))` **without** any
-//!    `(c - c')^-1` challenge-difference slack, so the Module-SIS residual against `A` has lift
-//!    norm at most `B_ext + (1 + (K - 1) * 46) * U_in` (`Dsig.Crypto.Ring71Fold.multi_fold_residual_bound`).
+//!    into `l_i` with degree-2 `gamma_t in S_3` (`|S_3| = p61^3 > 2^182`). Given short openings for every input commitment and the folded opening, the residual
+//!    norm is at most `B_ext + (1 + (K - 1) * 46) * U_in` (`Dsig.Crypto.Ring71Fold.multi_fold_residual_bound`). Extraction of those individual short openings remains open.
 //! 3. **Exact field-ring folding into ONE `OuterLab` proof**:
 //!    - [`FoldMode::SharedLane`]: `K` instances share `l`, folding linearly with **0** cross terms
 //!      (Schwartz–Zippel error `<= 1 / |C_{28, 9}| = 2^-130.33`).
@@ -130,7 +128,7 @@ pub const fn fold_honest_bound_sq(k: usize, witness_len: usize, in_bound_sq: u12
     in_bound_sq.checked_mul(factor)
 }
 
-/// Exact extracted Module-SIS squared lift norm `beta_fold^2` for folding `K` JL-controlled
+/// Conditional Module-SIS squared lift norm `beta_fold^2` for folding `K` JL-controlled
 /// instances (`Dsig.Crypto.Ring71Fold.multi_fold_residual_bound`):
 /// `(B_ext + (1 + (K - 1) * 46) * U_in)^2`
 /// where `U_in = ceil(sqrt(ceil(256 * in_bound_sq / 30)))` and
@@ -171,7 +169,7 @@ pub struct FoldPlan {
     pub in_bound_sq: u128,
     /// Honest squared `l_2` bound `B_fold^2` passed into `OuterLab` for `w_fold`.
     pub fold_bound_sq: u128,
-    /// Extracted Module-SIS squared lift norm `beta_fold^2` for commitment matrix `A`.
+    /// Conditional Module-SIS squared lift norm `beta_fold^2` for commitment matrix `A`.
     pub beta_fold_sq: u128,
     /// Ajtai commitment rank `rank_A` meeting `delta_0(beta_fold_sq, rank_A) <= 1.0045`.
     pub commit_rank: usize,

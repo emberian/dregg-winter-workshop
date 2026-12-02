@@ -63,17 +63,40 @@ pub(crate) fn absorb_open_header(
     tr.absorb_ext(b"akita71/point", point);
 }
 
+/// A public multilinear weight function. Its transcript encoding must determine every weight.
+/// Structured forms may encode their defining parameters and evaluate without expanding a table.
+pub trait LinearForm {
+    fn num_weights(&self) -> usize;
+    fn absorb(&self, tr: &mut Transcript);
+    fn weights(&self) -> Vec<Ext5>;
+    fn weight_at(&self, z: &[Ext5]) -> Ext5;
+}
+
+impl LinearForm for [Ext5] {
+    fn num_weights(&self) -> usize { self.len() }
+    fn absorb(&self, tr: &mut Transcript) { tr.absorb_ext(b"akita71/dense-weights", self); }
+    fn weights(&self) -> Vec<Ext5> { self.to_vec() }
+    fn weight_at(&self, z: &[Ext5]) -> Ext5 { dsig_field::poly::mle_eval(self, z) }
+}
+
 /// Binds the public parameters, column kind, and commitment for a linear-form opening.
 pub(crate) fn absorb_linear_header(
     tr: &mut Transcript,
     params: &AkitaParams,
     kind: ColumnKind,
     root: &AkitaCommitment,
+    form: &(impl LinearForm + ?Sized),
+    mask: Option<BridgeMaskClaim<'_>>,
 ) {
     tr.absorb(b"akita71/params", &params.transcript_descriptor());
     tr.absorb(b"akita71/kind", &[kind.tag()]);
     tr.absorb(b"akita71/root", &root.to_wire_bytes());
-    tr.absorb(b"akita71/linear-form", &[]);
+    tr.absorb(b"akita71/linear-form/v2", &[]);
+    form.absorb(tr);
+    if let Some(mask) = mask {
+        tr.absorb_ext(b"akita71/mask-weights", mask.eta_powers);
+        tr.absorb_ext(b"akita71/mask-value", &[mask.mask_eval]);
+    }
 }
 
 /// Opening-sumcheck coefficients, drawn after the evaluation and weight claims are absorbed.
@@ -123,11 +146,11 @@ pub fn prove_open(
 pub fn prove_open_linear(
     params: &AkitaParams,
     state: &AkitaProverState,
-    weights: Vec<Ext5>,
+    form: &(impl LinearForm + ?Sized),
     tr: &mut Transcript,
 ) -> (Ext5, AkitaProof) {
     assert_eq!(params.shape.mask_counts, 0);
-    prove_open_linear_with_mask(params, state, weights, None, tr)
+    prove_open_linear_with_mask(params, state, form, None, tr)
 }
 
 /// Open a public linear form together with an optional blinded bridge mask evaluation claim
@@ -135,14 +158,16 @@ pub fn prove_open_linear(
 pub fn prove_open_linear_with_mask(
     params: &AkitaParams,
     state: &AkitaProverState,
-    weights: Vec<Ext5>,
+    form: &(impl LinearForm + ?Sized),
     mask_claim: Option<BridgeMaskClaim<'_>>,
     tr: &mut Transcript,
 ) -> (Ext5, AkitaProof) {
-    assert_eq!(weights.len(), params.shape.num_scalars());
+    assert_eq!(form.num_weights(), params.shape.num_scalars());
     assert!(params.shape.supports(state.kind));
     assert_eq!(mask_claim.is_some(), params.shape.mask_counts > 0);
-    absorb_linear_header(tr, params, state.kind, &state.root);
+    assert!(mask_claim.is_none_or(|m| m.eta_powers.len() == params.shape.mask_counts));
+    absorb_linear_header(tr, params, state.kind, &state.root, form, mask_claim);
+    let weights = form.weights();
     let v_claim = par::fold_range(
         weights.len(),
         4096,

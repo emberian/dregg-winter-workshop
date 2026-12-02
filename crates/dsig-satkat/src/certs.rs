@@ -103,7 +103,7 @@ fn fixture_pinned(d: &'static PiopDescriptor, pin: &str, pins: &str) -> &'static
 
 const AWS_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/aws_access_key.dsig.cbor");
 /// The pin `dsig-certs/tests/regex.rs` loads `aws_access_key` under.
-const AWS_PIN: &str = "e86ad86f2757fbe6332c44e5d411895c116c814f6dac3618afdcce74d168a8ab";
+const AWS_PIN: &str = "f5f65a28762bc0af408801eed41d9d23c5810dae5e625698be9e1d13f678585c";
 
 fn aws_circuit() -> (NfaAbsenceCircuit, ByteClasses) {
     let (nfa, classes) = compile_search("AKIA[A-Z0-9]{16}").expect("regex");

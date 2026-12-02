@@ -1,4 +1,5 @@
 {
+  "scope": "Historical kernel measurements. Ring64 timings predate the Ring71 implementation.",
   "device": "AMD Radeon RX 6750 XT",
   "device_type": "discrete_gpu",
   "api_version": "1.4.313",

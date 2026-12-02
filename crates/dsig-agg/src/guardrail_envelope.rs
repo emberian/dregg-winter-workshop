@@ -14,7 +14,7 @@
 //!
 //! **Turn.** For a tool call the provider names a risk score and a cost. The agent answers with
 //! a [`TurnProof`]: an honest-verifier zero-knowledge proof ([`dsig_piop::prove_zk`]) of the
-//! Lean-emitted `guardrail_turn` descriptor, stating that some leaf under a public root opens to a
+//! Lean-emitted `guardrail_turn_ext5` descriptor, stating that some leaf under a public root opens to a
 //! state whose successor (a) has both risk averages
 //! `ewma' = ((2^16 - alpha) * ewma + alpha * score) >> 16` below their thresholds, (b) has
 //! `spend_total + cost <= spend_cap`, (c) holds the requested capability bit, (d) has an epoch
@@ -42,14 +42,14 @@ use std::sync::OnceLock;
 use dsig_dark_coord::{POSEIDON2_SBOXES, poseidon2_permute, poseidon2_permute_traced};
 use dsig_field::keccak::keccak256;
 use dsig_field::rng::XofRng;
-use dsig_field::{Fp, Transcript};
+use dsig_field::{Ext5, Fp, Transcript};
 use dsig_piop::{PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, prove_zk, verify_zk_closed};
 
 use crate::sphincs::SecretKey;
 use crate::xmss::{self, XMSS_LEAVES, XmssKey, XmssPublicKey, XmssSignature};
 
-pub const TURN_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_turn.dsig.cbor");
-const TURN_PIN: &str = "2944558460a846d7b442315884a6f4a48f8ffd52fc865756f608ed316e0e8d26";
+pub const TURN_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_turn_ext5.dsig.cbor");
+const TURN_PIN: &str = "e895dbc3dbabb90d3c02dc020034398a8e74d7ad345d3d9775c11e49d7a30ae1";
 
 pub const GENESIS_CBOR: &[u8] = include_bytes!("../descriptors/guardrail_genesis.dsig.cbor");
 const GENESIS_PIN: &str = "de54307ccd9286b3cf6736ac1a2941ccb2f76eb256509ee32e5a9773c5082adf";
@@ -260,14 +260,17 @@ impl AgentState {
         nullifier_at(&self.slash_secret_base, self.epoch)
     }
 
-    fn slope(&self) -> [Fp; 4] {
-        hash12(keyed_input(DOM_SLOPE, self.epoch, &self.slash_secret_base))
+    fn slope(&self) -> Ext5 {
+        let mut state = [Fp::ZERO; 16];
+        state[..12].copy_from_slice(&keyed_input(DOM_SLOPE, self.epoch, &self.slash_secret_base));
+        poseidon2_permute(&mut state);
+        Ext5(core::array::from_fn(|i| state[i]))
     }
 
-    /// The slash tag of a use with call challenge `x`: `base + slope * x`, limb by limb.
-    pub fn slash_tag(&self, x: Fp) -> [Fp; 4] {
-        let slope = self.slope();
-        core::array::from_fn(|j| self.slash_secret_base[j] + slope[j] * x)
+    /// One point on the slash line over the full extension field.
+    pub fn slash_tag(&self, x: Ext5) -> Ext5 {
+        let [a, b, c, d] = self.slash_secret_base;
+        Ext5([a, b, c, d, Fp::ZERO]) + self.slope() * x
     }
 
     pub fn deposit_key(&self) -> Digest4 {
@@ -319,12 +322,13 @@ pub fn tier_of(policy: &Policy, ewma_fast_q16: u32) -> u8 {
 
 /// The secret behind two slash tags of one state: the intercept of the line through
 /// `(x1, tag1)` and `(x2, tag2)`. `None` when the challenges coincide.
-pub fn extract_slash_secret(x1: Fp, tag1: &[Fp; 4], x2: Fp, tag2: &[Fp; 4]) -> Option<SlashSecret> {
+pub fn extract_slash_secret(x1: Ext5, tag1: &Ext5, x2: Ext5, tag2: &Ext5) -> Option<SlashSecret> {
     if x1 == x2 {
         return None;
     }
     let inv = (x2 - x1).inverse();
-    Some(core::array::from_fn(|j| (tag1[j] * x2 - tag2[j] * x1) * inv))
+    let [a, b, c, d, pad] = ((*tag1 * x2 - *tag2 * x1) * inv).0;
+    (pad == Fp::ZERO).then_some([a, b, c, d])
 }
 
 /// Authentication path of an accumulator leaf.
@@ -493,7 +497,7 @@ pub struct TurnPublic {
     pub root: Digest4,
     pub nullifier: Digest4,
     pub next_commitment: Digest4,
-    pub slash_tag: [Fp; 4],
+    pub slash_tag: Ext5,
     pub tier: u8,
     pub terms: CallTerms,
 }
@@ -539,8 +543,8 @@ pub fn call_challenge(
     nullifier: &Digest4,
     next_commitment: &Digest4,
     terms: &CallTerms,
-) -> Fp {
-    let mut t = Transcript::new(b"dsig-agg/guardrail/call/v1");
+) -> Ext5 {
+    let mut t = Transcript::new(b"dsig-agg/guardrail/call/v2");
     t.absorb(b"context", context);
     t.absorb_fp(b"root", root);
     t.absorb_fp(b"nullifier", nullifier);
@@ -548,8 +552,12 @@ pub fn call_challenge(
     t.absorb(b"score", &terms.score_q16.to_le_bytes());
     t.absorb(b"cost", &terms.cost.to_le_bytes());
     t.absorb(b"tool", &[terms.tool]);
-    let x = t.challenge_fp();
-    if x == Fp::ZERO { Fp::ONE } else { x }
+    loop {
+        let x = t.challenge_ext();
+        if x != Ext5::ZERO {
+            return x;
+        }
+    }
 }
 
 fn proof_transcript(label: &'static [u8], context: &[u8]) -> Transcript {
@@ -566,32 +574,7 @@ fn indexed(prefix: &str, i: usize) -> String {
     s
 }
 
-/// Names of the S-box columns in application order.
-fn sbox_columns() -> &'static [String] {
-    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        let mut out = Vec::with_capacity(POSEIDON2_SBOXES);
-        let full = |tag: &str, out: &mut Vec<String>| {
-            for r in 0..4 {
-                for i in 0..16 {
-                    let mut s = String::from(tag);
-                    s.push_str(&r.to_string());
-                    s.push('_');
-                    s.push_str(&i.to_string());
-                    out.push(s);
-                }
-            }
-        };
-        full("f", &mut out);
-        for r in 0..22 {
-            let mut s = String::from("p");
-            s.push_str(&r.to_string());
-            out.push(s);
-        }
-        full("g", &mut out);
-        out
-    })
-}
+use dsig_field::poseidon2::sbox_columns;
 
 /// One row of the permutation table.
 #[derive(Clone, Copy, Default)]
@@ -656,16 +639,18 @@ impl Row<'_, '_> {
 fn set_turn_public<'d>(
     policy: &Policy,
     public: &TurnPublic,
-    x: Fp,
+    x: Ext5,
     mut put: impl FnMut(&str, Fp) -> Result<(), WitnessError> + 'd,
 ) -> Result<(), WitnessError> {
     for j in 0..4 {
         put(&indexed("nul", j), public.nullifier[j])?;
         put(&indexed("cnew", j), public.next_commitment[j])?;
         put(&indexed("root", j), public.root[j])?;
-        put(&indexed("tag", j), public.slash_tag[j])?;
     }
-    put("x", x)?;
+    for j in 0..5 {
+        put(&indexed("tag", j), public.slash_tag.0[j])?;
+        put(&indexed("x", j), x.0[j])?;
+    }
     put("score", Fp::new(u64::from(public.terms.score_q16)))?;
     put("cost", Fp::new(public.terms.cost))?;
     put("alpha_f", Fp::new(u64::from(policy.alpha_fast)))?;
@@ -690,7 +675,7 @@ pub fn turn_witness(
     next: &AgentState,
     path: &MerklePath,
     public: &TurnPublic,
-    x: Fp,
+    x: Ext5,
 ) -> Result<Witness<'static>, WitnessError> {
     let mut witness = Witness::new(turn_descriptor());
     set_turn_public(policy, public, x, |c, v| witness.set("turn", c, vec![v; 2]))?;
@@ -707,7 +692,7 @@ pub fn turn_witness(
     row.put("ef_n", Fp::new(u64::from(next.ewma_fast_q16)))?;
     row.put("es_n", Fp::new(u64::from(next.ewma_slow_q16)))?;
     row.limbs("cold", &commitment)?;
-    row.limbs("slope", &state.slope())?;
+    row.limbs("slope", &state.slope().0)?;
 
     let terms = &public.terms;
     let (_, fast_rem) = ewma_step(policy.alpha_fast, state.ewma_fast_q16, terms.score_q16);
@@ -772,7 +757,7 @@ pub fn prove_turn(
         terms: *terms,
     };
     let witness = turn_witness(policy, state, &next, path, &public, x).map_err(ProveError::Witness)?;
-    let mut t = proof_transcript(b"dsig-agg/guardrail/turn/v1", context);
+    let mut t = proof_transcript(b"dsig-agg/guardrail/turn/v2", context);
     let (proof, _) = prove_zk(&witness, rng, &mut t).map_err(ProveError::Witness)?;
     Ok((TurnProof { public, proof }, next))
 }
@@ -791,7 +776,7 @@ pub fn verify_turn(policy: &Policy, turn: &TurnProof, context: &[u8]) -> Result<
     let mut inputs = PublicInputs::new(turn_descriptor());
     set_turn_public(policy, public, x, |c, v| inputs.set("turn", c, vec![v; 2]))
         .expect("the turn descriptor has every public column");
-    let mut t = proof_transcript(b"dsig-agg/guardrail/turn/v1", context);
+    let mut t = proof_transcript(b"dsig-agg/guardrail/turn/v2", context);
     verify_zk_closed(&inputs, &turn.proof, &mut t).map_err(VerifyError::Proof)
 }
 
@@ -874,6 +859,8 @@ pub enum Reject {
     UnknownRoot,
     /// The same turn was submitted again.
     Replay,
+    /// Two verified points with the same nullifier gave an invalid secret encoding.
+    InconsistentSlashTags,
     /// The state was already used for a different call; its deposit is slashed.
     DoubleSpend(SlashEvidence),
     /// The nullifier belongs to a secret that was slashed.
@@ -889,8 +876,8 @@ pub struct Receipt {
 }
 
 struct Spend {
-    x: Fp,
-    tag: [Fp; 4],
+    x: Ext5,
+    tag: Ext5,
 }
 
 /// The provider: policy, accumulator, notary, nullifier set and deposits.
@@ -1025,9 +1012,11 @@ impl Provider {
         verify_turn(&self.policy, turn, context).map_err(Reject::Verify)?;
         let x = call_challenge(context, &public.root, &public.nullifier, &public.next_commitment, &public.terms);
         if let Some(first) = self.spent.get(&public.nullifier) {
-            let Some(secret) = extract_slash_secret(first.x, &first.tag, x, &public.slash_tag) else {
+            if first.x == x {
                 return Err(Reject::Replay);
-            };
+            }
+            let secret = extract_slash_secret(first.x, &first.tag, x, &public.slash_tag)
+                .ok_or(Reject::InconsistentSlashTags)?;
             return Err(Reject::DoubleSpend(self.slash(public.nullifier, secret)));
         }
         if self.revoked.contains(&public.nullifier) {
@@ -1076,7 +1065,7 @@ mod tests {
             root: acc.root(),
             nullifier: state.nullifier(),
             next_commitment: next.commitment(),
-            slash_tag: [Fp::ZERO; 4],
+            slash_tag: Ext5::ZERO,
             tier: tier_of(&policy, next.ewma_fast_q16),
             terms,
         };
@@ -1089,11 +1078,11 @@ mod tests {
         f.public.next_commitment = f.next.commitment();
         let p = &f.public;
         let x = call_challenge(CONTEXT, &p.root, &p.nullifier, &p.next_commitment, &p.terms);
-        if f.public.slash_tag == [Fp::ZERO; 4] {
+        if f.public.slash_tag == Ext5::ZERO {
             f.public.slash_tag = f.state.slash_tag(x);
         }
         let witness = turn_witness(&f.policy, &f.state, &f.next, &f.path, &f.public, x).unwrap();
-        let mut t = proof_transcript(b"dsig-agg/guardrail/turn/v1", CONTEXT);
+        let mut t = proof_transcript(b"dsig-agg/guardrail/turn/v2", CONTEXT);
         let (proof, _) = prove_zk(&witness, &mut f.rng, &mut t).unwrap();
         verify_turn(&f.policy, &TurnProof { public: f.public, proof }, CONTEXT).is_ok()
     }
@@ -1222,7 +1211,7 @@ mod tests {
         let mut f = fixture();
         let mut other = f.state.clone();
         other.slash_secret_base[1] += Fp::ONE;
-        f.public.slash_tag = other.slash_tag(Fp::new(3));
+        f.public.slash_tag = other.slash_tag(Ext5::from_u64(3));
         assert!(!accepted(f));
     }
 
@@ -1252,13 +1241,15 @@ mod tests {
     fn two_tags_give_the_secret_and_one_does_not_determine_it() {
         let mut rng = XofRng::from_seed([7; 32]);
         let state = AgentState::genesis(1, &mut rng);
-        let (x1, x2) = (Fp::new(11), Fp::new(29));
+        let x1 = rng.ext5();
+        let mut x2 = x1;
+        x2.0[4] += Fp::ONE;
         let (t1, t2) = (state.slash_tag(x1), state.slash_tag(x2));
         assert_eq!(extract_slash_secret(x1, &t1, x2, &t2), Some(state.slash_secret_base));
         assert_eq!(extract_slash_secret(x1, &t1, x1, &t1), None);
         // One point lies on a line through every candidate intercept.
-        let other: SlashSecret = core::array::from_fn(|_| rng.fp());
-        let slope: [Fp; 4] = core::array::from_fn(|j| (t1[j] - other[j]) * x1.inverse());
-        assert!((0..4).all(|j| other[j] + slope[j] * x1 == t1[j]));
+        let other = Ext5([rng.fp(), rng.fp(), rng.fp(), rng.fp(), Fp::ZERO]);
+        let slope = (t1 - other) * x1.inverse();
+        assert_eq!(other + slope * x1, t1);
     }
 }

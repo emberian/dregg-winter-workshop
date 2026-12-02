@@ -12,7 +12,7 @@ use crate::fold_rel::{
 use crate::outer_lab::{absorb_round0_commit, verify_after_round0_jl, verify_round0_jl};
 use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
 use crate::prover::{
-    AkitaProof, absorb_linear_header, absorb_open_header, sample_opening_terms,
+    AkitaProof, LinearForm, absorb_linear_header, absorb_open_header, sample_opening_terms,
     sample_row_fold_chals,
 };
 use crate::ring71::{sample_deg2_71, sample_uniform71};
@@ -66,21 +66,21 @@ pub fn verify_open(
 pub fn verify_open_linear(
     params: &AkitaParams,
     root: &AkitaCommitment,
-    weight_at: impl FnOnce(&[Ext5]) -> Ext5,
+    form: &(impl LinearForm + ?Sized),
     v_claim: Ext5,
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
     proof: &AkitaProof,
     tr: &mut Transcript,
 ) -> Result<(), AkitaVerifyError> {
-    if params.shape.mask_counts != 0 {
+    if form.num_weights() != params.shape.num_scalars() || params.shape.mask_counts != 0 {
         return Err(AkitaVerifyError::Shape);
     }
     verify_open_with(
         params,
         root,
-        |tr| absorb_linear_header(tr, params, expected_kind, root),
-        weight_at,
+        |tr| absorb_linear_header(tr, params, expected_kind, root, form, None),
+        |z| form.weight_at(z),
         v_claim,
         expected_kind,
         max_weight,
@@ -95,7 +95,7 @@ pub fn verify_open_linear(
 pub fn verify_open_linear_with_mask(
     params: &AkitaParams,
     root: &AkitaCommitment,
-    weight_at: impl FnOnce(&[Ext5]) -> Ext5,
+    form: &(impl LinearForm + ?Sized),
     v_claim: Ext5,
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
@@ -103,7 +103,7 @@ pub fn verify_open_linear_with_mask(
     proof: &AkitaProof,
     tr: &mut Transcript,
 ) -> Result<(), AkitaVerifyError> {
-    if mask_claim.is_some() != (params.shape.mask_counts > 0) {
+    if form.num_weights() != params.shape.num_scalars() || mask_claim.is_some() != (params.shape.mask_counts > 0) {
         return Err(AkitaVerifyError::Shape);
     }
     if let Some(mc) = mask_claim {
@@ -114,8 +114,8 @@ pub fn verify_open_linear_with_mask(
     verify_open_with(
         params,
         root,
-        |tr| absorb_linear_header(tr, params, expected_kind, root),
-        weight_at,
+        |tr| absorb_linear_header(tr, params, expected_kind, root, form, mask_claim),
+        |z| form.weight_at(z),
         v_claim,
         expected_kind,
         max_weight,
