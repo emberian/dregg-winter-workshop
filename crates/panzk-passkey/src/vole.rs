@@ -1,34 +1,27 @@
 //! The passkey's binary half as one XOR-AND instance, for VOLE-in-the-head (`panzk-voleith`).
 //!
-//! The spine proves the passkey with the glue's gate table, three SHA-256 calls, the
-//! clientDataJSON automaton, P-256 and a Twist RAM, all on one committed bit table, and it is not
-//! zero-knowledge. Here everything but P-256 is one circuit of AND rows with XOR operands
-//! (`panzk_xorand::Circuit`), which VOLE-in-the-head proves in zero knowledge:
+//! Everything outside P-256 is compiled into one XOR-AND circuit over `GF(2)` (`panzk_xorand::Circuit`),
+//! proved in zero knowledge by VOLE-in-the-head:
 //!
-//! * the glue's gate table lowered to XOR-AND rows (`panzk-passkey-emit xorand`,
-//!   `GatesXorAnd.lower`, sound by `binary_compile_sound_xorand`);
-//! * one SHA-256 compression circuit per block of the three hashed messages (`sha256_xorand_sound`);
-//! * the automaton on the clientDataJSON's bytes (`cdjCircuit`, sound by `cdjCircuit_sound`).
+//! * the glue program lowered to XOR-AND rows (`glue_gen::generate_lowered_glue`);
+//! * SHA-256 compression circuits for the three hashed messages (skipping full public prefix blocks
+//!   of `clientDataJSON` whose chaining state is fixed by the statement);
+//! * the reachability-pruned `clientDataJSON` automaton suffix circuit after the public
+//!   `stmt.prefix()` (`glue_gen::build_cdj_xorand_after_prefix`), with `GF(2)` constant propagation
+//!   over unconditionally fixed public inputs (`glue_gen::simplify_circuit_with_fixed`).
 //!
-//! **Memory.** There is no RAM argument. The glue is oblivious: the schedule
-//! (`panzk-passkey-emit schedule`) fixes the cell of every event, and each request's address is
-//! pinned to its cell by a claim. So the memory is routed statically: the builder replays the
-//! schedule over XOR forms, each cell holding the forms of the last write to it (the secret
-//! input words, a store's value word, a call's output words, or zero). A load's response, and
-//! every byte a call reads, is claimed equal to its cell's form at that event. The pins on the
-//! request addresses are what make this replacement for Twist sound.
+//! **Memory.** The glue is oblivious: the schedule fixes the cell of every event, and claims pin
+//! each request's address to its cell. Replaying the schedule over XOR forms routes every load and
+//! coprocessor byte statically with zero RAM overhead.
 //!
-//! **What is not here.** P-256. The ECDSA call reads the COSE_Key and the digest `e` from memory
-//! like the other calls; the builder pins the 13 constant bytes of the ES256 template (so the
-//! key decodes, `es256Key_iff`) and exposes the 768 bits of `x`, `y` and `e` as forms
-//! ([`VoleSystem::shared`]) for the MAC link to the prime-field proof of the signature. Until
-//! that link is built, an accepted instance says nothing about the signature: it is a step
-//! towards a zero-knowledge passkey proof, not one.
+//! **Interface to P-256.** The 13 constant bytes of the ES256 `COSE_Key` template are pinned, and
+//! the 768 shared interface bits `(qx, qy, e)` are exposed as linear forms for the 3-repetition
+//! `GF(2^128)` MAC link (`crate::mac`, `crate::zk_passkey`).
 
-use std::io::Read;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
-use dsig_realcrypto::sha256::{H0, compress, pad};
+use dsig_realcrypto::sha256::{H0, compress, pad, sha256 as native_sha256};
 use panzk_xorand::{Circuit, Lin, sha256, sha256_block_wire, sha256_hin_wire, sha256_inputs_words};
 
 use crate::cdj_xorand;
@@ -45,29 +38,19 @@ pub const SHARED_NUMBER_BITS: usize = 256;
 /// Bits of the MAC masks: secret input wires no row reads, which only the MAC link uses.
 pub const MASK_BITS: usize = crate::mac::MASK_BITS;
 
-fn unzip(gz: &[u8], pin: &str) -> String {
-    let mut text = String::new();
-    flate2::read::GzDecoder::new(gz).read_to_string(&mut text).expect("a gzip artifact");
-    let want: [u8; 32] = core::array::from_fn(|i| u8::from_str_radix(&pin.trim()[2 * i..2 * i + 2], 16).expect("a hex pin"));
-    assert_eq!(dsig_realcrypto::sha256::sha256(text.as_bytes()), want, "a lowered glue artifact does not match its pin");
-    text
-}
-
-/// The glue's gate table lowered to XOR-AND rows, for a shape that has one.
+/// The compact lowered XOR-AND glue circuit for any valid `(cdj_len, prefix_len)` with
+/// `1 <= prefix_len < cdj_len <= 256`.
 pub fn lowered_glue(cdj_len: usize, prefix_len: usize) -> Option<&'static Circuit> {
-    static G132: OnceLock<Circuit> = OnceLock::new();
-    static G241: OnceLock<Circuit> = OnceLock::new();
-    match (cdj_len, prefix_len) {
-        (132, 131) => Some(G132.get_or_init(|| {
-            Circuit::parse(&unzip(include_bytes!("../artifacts/glue_132_131.xorand.gz"), include_str!("../artifacts/glue_132_131.xorand.pin")))
-                .expect("the lowered glue")
-        })),
-        (241, 131) => Some(G241.get_or_init(|| {
-            Circuit::parse(&unzip(include_bytes!("../artifacts/glue_241_131.xorand.gz"), include_str!("../artifacts/glue_241_131.xorand.pin")))
-                .expect("the lowered glue")
-        })),
-        _ => None,
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), &'static Circuit>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().expect("lowered glue cache");
+    if let Some(&c) = guard.get(&(cdj_len, prefix_len)) {
+        return Some(c);
     }
+    let built = crate::glue_gen::generate_lowered_glue(cdj_len, prefix_len).ok()?;
+    let leaked: &'static Circuit = Box::leak(Box::new(built));
+    guard.insert((cdj_len, prefix_len), leaked);
+    Some(leaked)
 }
 
 fn wire(i: usize) -> Lin {
@@ -102,11 +85,15 @@ type Word = Vec<Lin>;
 /// The three hashed messages: `(call, length)`.
 const HASHED: [(usize, usize); 3] = [(CALL_SHA_CDJ, 0), (CALL_SHA_MSG, MSG_LEN), (CALL_SHA_KEY, KEY_LEN)];
 
-/// The binary half for one shape.
+/// The binary half for one statement shape, public prefix, and RP ID hash.
 pub struct VoleSystem {
     sched: Schedule,
+    prefix: Vec<u8>,
+    rp_id_hash: [u8; 32],
+    cdj_skip_blocks: usize,
+    cdj_init_h: [u32; 8],
     prog: &'static Circuit,
-    cdj: &'static Circuit,
+    cdj: Circuit,
     circuit: Circuit,
     /// First wire of each part of the merged circuit's inputs.
     mem0: usize,
@@ -115,32 +102,46 @@ pub struct VoleSystem {
     /// The MAC mask's input wires.
     b0: usize,
     inputs: usize,
-    /// First block of each hashed message, and its block count.
+    /// First active block of each hashed message, and its active block count.
     blocks: [(usize, usize); 3],
 }
 
 impl VoleSystem {
-    /// The binary half for `stmt`'s shape, if its artifacts were emitted.
+    /// Build the compact zero-knowledge binary half for `stmt`.
     pub fn new(stmt: &Statement) -> Result<Self, PasskeyError> {
         let art = |s: &str| PasskeyError::Artifact(s.into());
-        let prefix_len = stmt.prefix().len();
+        let prefix = stmt.prefix();
+        let prefix_len = prefix.len();
+        let rp_id_hash = native_sha256(&stmt.rp_id);
         let (schedule, _) = crate::artifacts::glue(stmt.cdj_len, prefix_len).ok_or_else(|| art("no glue program for this shape"))?;
-        let sched = Schedule::parse(schedule).map_err(PasskeyError::Artifact)?;
+        let sched = Schedule::parse(&schedule).map_err(PasskeyError::Artifact)?;
         let prog = lowered_glue(stmt.cdj_len, prefix_len).ok_or_else(|| art("no lowered glue for this shape"))?;
-        let cdj = cdj_xorand::circuit(stmt.cdj_len).ok_or_else(|| art("no automaton circuit for this length"))?;
+        let cdj = crate::glue_gen::build_cdj_xorand_after_prefix(crate::artifacts::cdj_dfa(), &prefix, stmt.cdj_len)
+            .map_err(PasskeyError::Artifact)?;
         let sh = sched.shape;
         if prog.inputs() != 64 * (sh.nvars + 2) {
             return Err(art("the lowered glue's inputs are not the program's state"));
         }
+
+        // Precompute full public prefix blocks of `SHA-256(clientDataJSON)`.
+        let cdj_skip_blocks = prefix_len / 64;
+        let mut cdj_init_h = H0;
+        for blk_idx in 0..cdj_skip_blocks {
+            let block: [u8; 64] = prefix[64 * blk_idx..64 * (blk_idx + 1)].try_into().unwrap();
+            compress(&mut cdj_init_h, &block);
+        }
+
         let sha = sha256();
         let lens = [sh.cdj_len, MSG_LEN, KEY_LEN];
         let mut blocks = [(0, 0); 3];
         let mut nb = 0;
         for (k, &len) in lens.iter().enumerate() {
-            let n = pad(&vec![0u8; len]).len();
-            blocks[k] = (nb, n);
-            nb += n;
+            let total_n = pad(&vec![0u8; len]).len();
+            let active_n = if k == 0 { total_n - cdj_skip_blocks } else { total_n };
+            blocks[k] = (nb, active_n);
+            nb += active_n;
         }
+
         let p_in = prog.inputs();
         let mem0 = p_in;
         let s0 = mem0 + 64 * sh.input_cells;
@@ -166,8 +167,113 @@ impl VoleSystem {
         for r in cdj.rows() {
             row(dw(r.out as usize), remap(&r.a, dw), remap(&r.b, dw), remap(&r.c, dw));
         }
-        let circuit = Circuit::parse(text.trim_end()).map_err(|e| PasskeyError::Artifact(format!("{e:?}")))?;
-        Ok(Self { sched, prog, cdj, circuit, mem0, s0, d0, b0, inputs, blocks })
+        let raw_circuit = Circuit::parse(text.trim_end()).map_err(|e| PasskeyError::Artifact(format!("{e:?}")))?;
+
+        let mut sys = Self {
+            sched,
+            prefix,
+            rp_id_hash,
+            cdj_skip_blocks,
+            cdj_init_h,
+            prog,
+            cdj,
+            circuit: raw_circuit,
+            mem0,
+            s0,
+            d0,
+            b0,
+            inputs,
+            blocks,
+        };
+        let inv_fixed = sys.invariant_fixed();
+        sys.circuit = crate::glue_gen::simplify_circuit_with_fixed(&sys.circuit, &inv_fixed);
+        Ok(sys)
+    }
+
+    /// Input wires that are unconditionally fixed for every statement matching this system's
+    /// `(shape, prefix, rp_id_hash)`: SHA-256 initial states, SHA-256 padding bytes, public
+    /// `prefix` tail bytes, `rpIdHash` bytes in `msg` block 0, `COSE_CONSTANTS` in `key` block 0,
+    /// and constant glue inputs (`v_r`, `v_p`, `ok_in = 1`, zero non-load variables).
+    fn invariant_fixed(&self) -> Vec<(u32, bool)> {
+        let sh = self.sched.shape;
+        let mut fixed = Vec::new();
+        let fix_word = |fixed: &mut Vec<(u32, bool)>, at: usize, v: u64| {
+            (0..64).for_each(|i| fixed.push(((at + i) as u32, (v >> i) & 1 == 1)))
+        };
+
+        // Glue inputs independent of `(base, key_commitment, stored_sign_count, require_uv)`.
+        let r_words = le_words(&self.rp_id_hash, 4);
+        let p_words = le_words(&self.prefix, sh.pw);
+        for (i, &val) in r_words.iter().enumerate() {
+            fix_word(&mut fixed, 64 * (self.sched.vars.rp_id_hash + i), val);
+        }
+        for (i, &val) in p_words.iter().enumerate() {
+            fix_word(&mut fixed, 64 * (self.sched.vars.prefix + i), val);
+        }
+        fix_word(&mut fixed, 64 * (sh.nvars + 1), 1);
+
+        // Public bytes of `mem0`: `authData[0..32]` (`rpIdHash`), `clientDataJSON[0..prefix_len]`
+        // (`self.prefix`), and the 13 ES256 `COSE_CONSTANTS` bytes in `cose_key`.
+        for (d, &byte) in self.rp_id_hash.iter().enumerate() {
+            for j in 0..8 {
+                fixed.push(((self.mem0 + 8 * d + j) as u32, (byte >> j) & 1 == 1));
+            }
+        }
+        let cdj_mem_base = self.mem0 + 64 * 5;
+        for (d, &byte) in self.prefix.iter().enumerate() {
+            for j in 0..8 {
+                fixed.push(((cdj_mem_base + 8 * d + j) as u32, (byte >> j) & 1 == 1));
+            }
+        }
+        let key_mem_base = self.mem0 + 64 * (5 + sh.cdj_cells);
+        for &(off, byte) in &COSE_CONSTANTS {
+            for j in 0..8 {
+                fixed.push(((key_mem_base + 8 * off + j) as u32, (byte >> j) & 1 == 1));
+            }
+        }
+
+        // SHA-256 fixed IVs, public bytes, and padding bytes.
+        for (k, &(f, base_len)) in HASHED.iter().enumerate() {
+            let len = if f == CALL_SHA_CDJ { sh.cdj_len } else { base_len };
+            let padded: Vec<u8> = pad(&vec![0u8; len]).concat();
+            let (b0, n) = self.blocks[k];
+            let skip = if f == CALL_SHA_CDJ { self.cdj_skip_blocks } else { 0 };
+            let init_h = if f == CALL_SHA_CDJ { self.cdj_init_h } else { H0 };
+            for b in 0..n {
+                for t in 0..16 {
+                    for j in 0..32 {
+                        let p = self.sw(b0 + b, sha256_block_wire(t, j));
+                        let d = 64 * (skip + b) + 4 * t + 3 - j / 8;
+                        if let Some(byte) = self.fixed_sha_byte(f, len, &padded, d) {
+                            fixed.push((p as u32, (byte >> (j % 8)) & 1 == 1));
+                        }
+                    }
+                }
+                if b == 0 {
+                    for i in 0..8 {
+                        for j in 0..32 {
+                            let hin = self.sw(b0, sha256_hin_wire(i, j));
+                            fixed.push((hin as u32, (init_h[i] >> j) & 1 == 1));
+                        }
+                    }
+                }
+            }
+        }
+        fixed
+    }
+
+    /// Returns the public constant byte at message offset `d` of hash call `f`, if unconditionally
+    /// fixed by `(shape, prefix, rp_id_hash)` or SHA-256 padding / ES256 COSE constants.
+    fn fixed_sha_byte(&self, f: usize, len: usize, padded: &[u8], d: usize) -> Option<u8> {
+        if d >= len {
+            return Some(padded[d]);
+        }
+        match f {
+            CALL_SHA_CDJ if d < self.prefix.len() => Some(self.prefix[d]),
+            CALL_SHA_MSG if d < 32 => Some(self.rp_id_hash[d]),
+            CALL_SHA_KEY => COSE_CONSTANTS.iter().find(|&&(off, _)| off == d).map(|&(_, b)| b),
+            _ => None,
+        }
     }
 
     pub fn circuit(&self) -> &Circuit {
@@ -187,20 +293,24 @@ impl VoleSystem {
         1 << self.log_cells()
     }
 
-    /// The statement checks the glue theorem's hypotheses need, as the spine verifier makes them.
+    /// The statement checks the glue theorem's hypotheses need, plus consistency with this
+    /// system's baked public prefix and RP ID hash.
     pub fn check_statement(&self, stmt: &Statement) -> Result<(), PasskeyError> {
         let sh = self.sched.shape;
         let bad = |s: &str| Err(PasskeyError::Rejected { coprocessor: "statement", reason: s.into() });
         if stmt.cdj_len != sh.cdj_len {
             return bad("the clientDataJSON length is not the program's");
         }
-        if stmt.prefix().len() != sh.prefix_len {
-            return bad("the challenge and origin do not give the program's prefix length");
+        let pfx = stmt.prefix();
+        if pfx.len() != sh.prefix_len || pfx != self.prefix {
+            return bad("the challenge and origin do not match this system's prefix");
+        }
+        if native_sha256(&stmt.rp_id) != self.rp_id_hash {
+            return bad("the RP ID does not match this system's RP ID hash");
         }
         if sh.prefix_len >= sh.cdj_len {
             return bad("the clientDataJSON is not longer than the prefix");
         }
-        // `glue_sound`'s `hlens`: SHA-256 is defined on messages below 2^61 bytes.
         if stmt.rp_id.len() as u128 >= 1 << 61 || sh.cdj_len as u128 >= 1 << 61 {
             return bad("the RP ID or the clientDataJSON is too long for SHA-256");
         }
@@ -247,7 +357,6 @@ impl VoleSystem {
             .map(|word| {
                 (0..64)
                     .map(|bit| {
-                        // Digest byte `d` (big-endian words) is byte `d % 8` of word `d / 8`.
                         let d = 8 * word + bit / 8;
                         let (i, j) = (d / 4, 8 * (3 - d % 4) + bit % 8);
                         remap(&sha.outputs()[32 * i + j], |w| self.sw(last, w))
@@ -274,7 +383,6 @@ impl VoleSystem {
                 Event::Write { f, cell, word, .. } => {
                     mem[cell] = match f {
                         CALL_SHA_CDJ | CALL_SHA_MSG | CALL_SHA_KEY => self.digest_words(f)[word].clone(),
-                        // P-256 and the automaton write 1 when they accept.
                         _ => (0..64).map(|b| konst(b == 0)).collect(),
                     }
                 }
@@ -294,8 +402,11 @@ impl VoleSystem {
         let sh = self.sched.shape;
         let mut fixed = Vec::new();
         let mut claims = Vec::new();
-        let fix_word = |fixed: &mut Vec<(u32, bool)>, at: usize, v: u64| (0..64).for_each(|i| fixed.push(((at + i) as u32, (v >> i) & 1 == 1)));
+        let fix_word = |fixed: &mut Vec<(u32, bool)>, at: usize, v: u64| {
+            (0..64).for_each(|i| fixed.push(((at + i) as u32, (v >> i) & 1 == 1)))
+        };
         let (loads, reads) = self.replay();
+
         // The program's input state.
         let public = public_words(&self.sched, stmt);
         for word in 0..self.io() {
@@ -310,33 +421,68 @@ impl VoleSystem {
                 fix_word(&mut fixed, 64 * word, 0);
             }
         }
+
+        // Public bytes of `mem0` (`rpIdHash`, `self.prefix`, ES256 `COSE_CONSTANTS`), matching
+        // `invariant_fixed` so `VoleSystem::instance` strictly extends `invariant_fixed`.
+        for (d, &byte) in self.rp_id_hash.iter().enumerate() {
+            for j in 0..8 {
+                fixed.push(((self.mem0 + 8 * d + j) as u32, (byte >> j) & 1 == 1));
+            }
+        }
+        let cdj_mem_base = self.mem0 + 64 * 5;
+        for (d, &byte) in self.prefix.iter().enumerate() {
+            for j in 0..8 {
+                fixed.push(((cdj_mem_base + 8 * d + j) as u32, (byte >> j) & 1 == 1));
+            }
+        }
+        let key_mem_base = self.mem0 + 64 * (5 + sh.cdj_cells);
+        for &(off, byte) in &COSE_CONSTANTS {
+            for j in 0..8 {
+                fixed.push(((key_mem_base + 8 * off + j) as u32, (byte >> j) & 1 == 1));
+            }
+        }
+
         // The program's output state: result 0, ok 1.
         for b in 0..64 {
             claims.push((self.out_bit(self.sched.vars.result, b), false));
             claims.push((self.out_bit(sh.nvars + 1, b), b == 0));
         }
+
         // Every request holds its event's address.
         let lc = self.log_cells();
         for e in &self.sched.events {
             let addr = (stmt.base & !((1u64 << (3 + lc)) - 1)) | ((e.cell() as u64) << 3);
             (0..64).for_each(|b| claims.push((self.out_bit(e.request(), b), (addr >> b) & 1 == 1)));
         }
-        // SHA-256: each block's message words are the bytes the call reads or the padding; the
-        // first block starts at H0, the others at the previous block's output.
+
+        // Explicitly bind the skipped public prefix blocks of `CALL_SHA_CDJ` to `self.prefix`.
+        for d in 0..(64 * self.cdj_skip_blocks) {
+            let byte = self.prefix[d];
+            for j in 0..8 {
+                claims.push((Self::read_bit(&reads[CALL_SHA_CDJ], d, j).clone(), (byte >> j) & 1 == 1));
+            }
+        }
+
+        // Active SHA-256 blocks.
         let sha = sha256();
-        for (k, &(f, len)) in HASHED.iter().enumerate() {
-            let len = if f == CALL_SHA_CDJ { sh.cdj_len } else { len };
+        for (k, &(f, base_len)) in HASHED.iter().enumerate() {
+            let len = if f == CALL_SHA_CDJ { sh.cdj_len } else { base_len };
             let padded: Vec<u8> = pad(&vec![0u8; len]).concat();
             let (b0, n) = self.blocks[k];
+            let skip = if f == CALL_SHA_CDJ { self.cdj_skip_blocks } else { 0 };
+            let init_h = if f == CALL_SHA_CDJ { self.cdj_init_h } else { H0 };
             for b in 0..n {
                 for t in 0..16 {
                     for j in 0..32 {
                         let p = self.sw(b0 + b, sha256_block_wire(t, j));
-                        let d = 64 * b + 4 * t + 3 - j / 8;
-                        if d < len {
-                            claims.push(eq(&wire(p), Self::read_bit(&reads[f], d, j % 8)));
+                        let d = 64 * (skip + b) + 4 * t + 3 - j / 8;
+                        if let Some(byte) = self.fixed_sha_byte(f, len, &padded, d) {
+                            fixed.push((p as u32, (byte >> (j % 8)) & 1 == 1));
+                            if d < len {
+                                claims.push(eq(&wire(p), Self::read_bit(&reads[f], d, j % 8)));
+                            }
                         } else {
-                            fixed.push((p as u32, (padded[d] >> (j % 8)) & 1 == 1));
+                            claims.push(eq(&wire(p), Self::read_bit(&reads[f], d, j % 8)));
                         }
                     }
                 }
@@ -344,7 +490,7 @@ impl VoleSystem {
                     for j in 0..32 {
                         let hin = self.sw(b0 + b, sha256_hin_wire(i, j));
                         if b == 0 {
-                            fixed.push((hin as u32, (H0[i] >> j) & 1 == 1));
+                            fixed.push((hin as u32, (init_h[i] >> j) & 1 == 1));
                         } else {
                             claims.push(eq(&wire(hin), &remap(&sha.outputs()[32 * i + j], |w| self.sw(b0 + b - 1, w))));
                         }
@@ -352,13 +498,24 @@ impl VoleSystem {
                 }
             }
         }
-        // The automaton reads the clientDataJSON and accepts.
-        for d in 0..sh.cdj_len {
+
+        // The automaton reads `prefix || suffix` and accepts.
+        for d in 0..sh.prefix_len {
+            let byte = self.prefix[d];
             for j in 0..8 {
-                claims.push(eq(&wire(self.d0 + 8 * d + j), Self::read_bit(&reads[CALL_JSON], d, j)));
+                claims.push((Self::read_bit(&reads[CALL_JSON], d, j).clone(), (byte >> j) & 1 == 1));
+            }
+        }
+        for d in sh.prefix_len..sh.cdj_len {
+            for j in 0..8 {
+                claims.push(eq(
+                    &wire(self.d0 + 8 * (d - sh.prefix_len) + j),
+                    Self::read_bit(&reads[CALL_JSON], d, j),
+                ));
             }
         }
         claims.push((remap(&self.cdj.outputs()[0], |w| self.dw(w)), true));
+
         // P-256 reads a COSE_Key that decodes as ES256 (`es256Key_iff`), then `e`.
         for (off, byte) in COSE_CONSTANTS {
             for j in 0..8 {
@@ -408,7 +565,7 @@ impl VoleSystem {
                     mem[cell] = match f {
                         CALL_SHA_CDJ | CALL_SHA_MSG | CALL_SHA_KEY => {
                             let bytes = &reads[f][..lens[f]];
-                            le_words(&dsig_realcrypto::sha256::sha256(bytes), 4)[word]
+                            le_words(&native_sha256(bytes), 4)[word]
                         }
                         _ => 1,
                     }
@@ -428,14 +585,12 @@ impl VoleSystem {
         (0..MASK_BITS).map(|i| wire(self.b0 + i)).collect()
     }
 
-    /// The honest assignment for `a` with a zero MAC mask. It satisfies the instance exactly when
-    /// the glue accepts, the automaton accepts and the COSE_Key has the ES256 template.
+    /// The honest assignment for `a` with a zero MAC mask.
     pub fn witness(&self, stmt: &Statement, a: &Assertion) -> Result<Vec<bool>, PasskeyError> {
         self.witness_masked(stmt, a, [0; crate::mac::REPS])
     }
 
-    /// [`VoleSystem::witness`] with the MAC masks `b` (bit `i` of `b[r]` on mask wire `128 r + i`);
-    /// a prover that links draws them uniformly.
+    /// [`VoleSystem::witness`] with the MAC masks `b` (bit `i` of `b[r]` on mask wire `128 r + i`).
     pub fn witness_masked(&self, stmt: &Statement, a: &Assertion, b: [u128; crate::mac::REPS]) -> Result<Vec<bool>, PasskeyError> {
         let sh = self.sched.shape;
         if a.auth_data.len() != AUTH_DATA_LEN || a.cose_key.len() != COSE_KEY_LEN || a.client_data_json.len() != sh.cdj_len {
@@ -459,14 +614,15 @@ impl VoleSystem {
         pin.extend((0..64 * sh.input_cells).map(|i| (words[i / 64] >> (i % 64)) & 1 == 1));
         let lens = [sh.cdj_len, MSG_LEN, KEY_LEN];
         for (k, &(f, _)) in HASHED.iter().enumerate() {
-            let mut h = H0;
-            for blk in pad(&reads[f][..lens[k]]) {
+            let skip = if f == CALL_SHA_CDJ { self.cdj_skip_blocks } else { 0 };
+            let mut h = if f == CALL_SHA_CDJ { self.cdj_init_h } else { H0 };
+            for blk in pad(&reads[f][..lens[k]]).into_iter().skip(skip) {
                 let m: [u32; 16] = core::array::from_fn(|t| u32::from_be_bytes(blk[4 * t..4 * t + 4].try_into().unwrap()));
                 pin.extend(sha256_inputs_words(&h, &m));
                 compress(&mut h, &blk);
             }
         }
-        pin.extend(cdj_xorand::inputs(&reads[CALL_JSON][..sh.cdj_len]));
+        pin.extend(cdj_xorand::inputs(&reads[CALL_JSON][sh.prefix_len..sh.cdj_len]));
         pin.extend((0..MASK_BITS).map(|i| (b[i / 128] >> (i % 128)) & 1 == 1));
         debug_assert_eq!(pin.len(), self.inputs);
         Ok(self.circuit.eval(&pin))
@@ -493,8 +649,7 @@ impl VoleSystem {
     }
 
     /// The binary half proved by VOLE-in-the-head with its side of the MAC link, with the other
-    /// proof's output `ext` known up front: [`VoleSystem::commit_linked`] then
-    /// [`VoleLinked::finish`]. Returns the proof and the MACs.
+    /// proof's output `ext` known up front.
     pub fn prove_linked(
         &self,
         stmt: &Statement,
@@ -527,6 +682,49 @@ impl VoleSystem {
             crate::mac::all_forms(&a, &shared, &self.mask()).into_iter().enumerate().map(|(i, f)| (f, (m[i / 128] >> (i % 128)) & 1 == 1)).collect();
         panzk_voleith::verify_linked(&inst, params, proof, ext, &late).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })
     }
+
+    /// Recompute the 400-bit commitment digest of a linked VOLE proof (`panzk_voleith::linked_commitment`).
+    pub fn linked_commitment(
+        &self,
+        stmt: &Statement,
+        params: &panzk_voleith::Params,
+        proof: &panzk_voleith::Proof,
+    ) -> Result<panzk_voleith::ro::Digest, PasskeyError> {
+        self.check_statement(stmt)?;
+        params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
+        let (fixed, claims, _) = self.instance(stmt);
+        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
+        panzk_voleith::linked_commitment(&inst, params, proof)
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })
+    }
+
+    /// Verify a linked VOLE proof whose MAC challenges were derived directly from the joint
+    /// external challenge bytes `mac_link`.
+    pub fn verify_linked_with_mac_link(
+        &self,
+        stmt: &Statement,
+        params: &panzk_voleith::Params,
+        proof: &panzk_voleith::Proof,
+        mac_link: &[u8],
+        m: &[u128; crate::mac::REPS],
+    ) -> Result<(), PasskeyError> {
+        self.check_statement(stmt)?;
+        params.check_linked(128 * crate::mac::REPS).map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
+        let (fixed, claims, shared) = self.instance(stmt);
+        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
+        let a = crate::mac::challenges(mac_link);
+        let late: Vec<(Lin, bool)> =
+            crate::mac::all_forms(&a, &shared, &self.mask()).into_iter().enumerate().map(|(i, f)| (f, (m[i / 128] >> (i % 128)) & 1 == 1)).collect();
+        panzk_voleith::verify_linked(&inst, params, proof, mac_link, &late)
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })
+    }
+
+    /// The VOLE shape for `stmt` (for proof byte-length accounting).
+    pub fn shape(&self, stmt: &Statement, params: &panzk_voleith::Params) -> Result<panzk_voleith::Shape, PasskeyError> {
+        let (fixed, claims, _) = self.instance(stmt);
+        let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
+        panzk_voleith::Shape::new(&inst, params).map_err(|e| PasskeyError::Prove(format!("{e:?}")))
+    }
 }
 
 /// A linked proof of the binary half between its two steps.
@@ -543,15 +741,35 @@ impl VoleLinked<'_> {
         self.prover.commitment()
     }
 
-    /// Finish with the P-256 proof's output `ext`: the link challenge (this proof's messages and
-    /// `ext`) gives the MAC challenges (`crate::mac`), and the bits of every MAC
-    /// `m_r = sum a_{r,j} X_j + b_r` are late claims on the shared bits and the masks. Returns the
-    /// proof and the MACs.
+    /// Finish with the P-256 proof's output `ext`.
     pub fn finish(self, ext: &[u8]) -> Result<(panzk_voleith::Proof, [u128; crate::mac::REPS]), PasskeyError> {
         let VoleLinked { prover, w, shared, mask } = self;
         let (proof, late) = prover
             .finish(ext, |ch| {
                 let a = crate::mac::challenges(&ch[..]);
+                crate::mac::all_forms(&a, &shared, &mask)
+                    .into_iter()
+                    .map(|f| {
+                        let v = f.eval(&w);
+                        (f, v)
+                    })
+                    .collect()
+            })
+            .map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+        let mut m = [0u128; crate::mac::REPS];
+        for (i, (_, v)) in late.iter().enumerate() {
+            m[i / 128] |= (*v as u128) << (i % 128);
+        }
+        Ok((proof, m))
+    }
+
+    /// Finish using the joint Phase-2 challenge bytes `mac_link` drawn by the P-256 hiding WHIR
+    /// proof after absorbing [`VoleLinked::commitment`].
+    pub fn finish_with_mac_link(self, mac_link: &[u8]) -> Result<(panzk_voleith::Proof, [u128; crate::mac::REPS]), PasskeyError> {
+        let VoleLinked { prover, w, shared, mask } = self;
+        let a = crate::mac::challenges(mac_link);
+        let (proof, late) = prover
+            .finish(mac_link, |_| {
                 crate::mac::all_forms(&a, &shared, &mask)
                     .into_iter()
                     .map(|f| {

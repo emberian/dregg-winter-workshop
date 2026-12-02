@@ -7,8 +7,9 @@
 //! `artifacts/cdj_LEN.xorand.gz` is `panzk-passkey-dfa-emit cdj-xorand LEN`, gzip-compressed; its
 //! `.pin` is the SHA-256 of the uncompressed text, checked at load.
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use panzk_xorand::Circuit;
 
@@ -20,13 +21,27 @@ fn load(gz: &[u8], pin: &str) -> Circuit {
     Circuit::parse(&text).expect("an XOR-AND circuit")
 }
 
-/// The circuit for a clientDataJSON of `len` bytes, if one was emitted.
+/// The automaton XOR-AND circuit for any valid `clientDataJSON` length `1 <= len <= 256`.
+/// Uses the pre-emitted pinned artifacts for 132 and 241 bytes and derives any other length
+/// directly from the Lean-pinned `cdj_dfa.dsig.cbor` transition table.
 pub fn circuit(len: usize) -> Option<&'static Circuit> {
     static C132: OnceLock<Circuit> = OnceLock::new();
     static C241: OnceLock<Circuit> = OnceLock::new();
+    static DYNAMIC: OnceLock<Mutex<HashMap<usize, &'static Circuit>>> = OnceLock::new();
     match len {
         132 => Some(C132.get_or_init(|| load(include_bytes!("../artifacts/cdj_132.xorand.gz"), include_str!("../artifacts/cdj_132.xorand.pin")))),
         241 => Some(C241.get_or_init(|| load(include_bytes!("../artifacts/cdj_241.xorand.gz"), include_str!("../artifacts/cdj_241.xorand.pin")))),
+        1..=crate::glue_gen::MAX_CDJ_LEN => {
+            let cache = DYNAMIC.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut guard = cache.lock().expect("cdj circuit cache");
+            if let Some(&c) = guard.get(&len) {
+                return Some(c);
+            }
+            let built = crate::glue_gen::build_cdj_xorand(crate::artifacts::cdj_dfa(), len).ok()?;
+            let leaked: &'static Circuit = Box::leak(Box::new(built));
+            guard.insert(len, leaked);
+            Some(leaked)
+        }
         _ => None,
     }
 }
