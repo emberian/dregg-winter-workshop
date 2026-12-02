@@ -2984,7 +2984,7 @@ impl NetworkedExt2Custodian {
         u_local: &[u64],
         quarter_offset: bool,
     ) -> Result<Vec<u64>, ThresholdDecryptError> {
-        const ROUND_CHUNK: usize = 4096;
+        const ROUND_CHUNK: usize = 8192;
         let mut out = Vec::with_capacity(u_local.len());
         let me = self.id;
         let (nx, pv) = ((me + 1) % 3, (me + 2) % 3);
@@ -3172,6 +3172,7 @@ pub fn networked_round_phase_shares_3pc(
     quarter_offset: bool,
     session_nonce: &Digest,
 ) -> Result<Vec<[u64; 3]>, ThresholdDecryptError> {
+    const MIN_GROUP_LEN: usize = 8192;
     let len = u_shares[0].len();
     if u_shares[1].len() != len || u_shares[2].len() != len {
         return Err(ThresholdDecryptError::DimensionMismatch);
@@ -3179,25 +3180,68 @@ pub fn networked_round_phase_shares_3pc(
     if len == 0 {
         return Ok(Vec::new());
     }
-    let (meshes, _clients) = ThresholdMesh::local_three()?;
-    let results: [Result<Vec<u64>, ThresholdDecryptError>; 3] = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(3);
-        for (id, mut mesh) in meshes.into_iter().enumerate() {
-            let my_u = u_shares[id];
-            handles.push(scope.spawn(move || -> Result<Vec<u64>, ThresholdDecryptError> {
-                let pair_seeds = mesh.establish_pair_seeds()?;
-                let mut custodian = NetworkedExt2Custodian::new_ephemeral_mesh(id, mesh, pair_seeds, session_nonce)?;
-                custodian.round_additive_shares(params, my_u, quarter_offset)
-            }));
+    let max_groups = (crate::par::num_threads() / 3).clamp(1, 8);
+    let n_groups = if len <= MIN_GROUP_LEN {
+        1
+    } else {
+        max_groups.min(len.div_ceil(MIN_GROUP_LEN))
+    };
+    let slice_len = len.div_ceil(n_groups);
+    let mut group_meshes = Vec::with_capacity(n_groups);
+    let mut group_clients = Vec::with_capacity(n_groups);
+    for g in 0..n_groups {
+        let start = g * slice_len;
+        if start >= len {
+            break;
         }
-        let mut it = handles.into_iter().map(|h| {
-            h.join().unwrap_or_else(|_| Err(ThresholdDecryptError::Transport("custodian thread panicked".into())))
-        });
-        [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]
+        let end = (start + slice_len).min(len);
+        let group_nonce = if n_groups == 1 {
+            *session_nonce
+        } else {
+            let mut h = Ts::new(ds::NOISE);
+            h.absorb(session_nonce)
+                .absorb(b"net3pc/group")
+                .absorb_u64(g as u64)
+                .absorb_u64(n_groups as u64);
+            h.digest()
+        };
+        let (meshes, clients) = ThresholdMesh::local_three()?;
+        group_meshes.push((start, end, group_nonce, meshes));
+        group_clients.push(clients);
+    }
+    let group_results: Vec<[Result<Vec<u64>, ThresholdDecryptError>; 3]> = std::thread::scope(|scope| {
+        let mut group_handles = Vec::with_capacity(group_meshes.len());
+        for (start, end, group_nonce, meshes) in group_meshes {
+            let mut handles = Vec::with_capacity(3);
+            for (id, mut mesh) in meshes.into_iter().enumerate() {
+                let my_u = &u_shares[id][start..end];
+                handles.push(scope.spawn(move || -> Result<Vec<u64>, ThresholdDecryptError> {
+                    let pair_seeds = mesh.establish_pair_seeds()?;
+                    let mut custodian = NetworkedExt2Custodian::new_ephemeral_mesh(id, mesh, pair_seeds, &group_nonce)?;
+                    custodian.round_additive_shares(params, my_u, quarter_offset)
+                }));
+            }
+            group_handles.push(handles);
+        }
+        group_handles
+            .into_iter()
+            .map(|handles| {
+                let mut it = handles.into_iter().map(|h| {
+                    h.join().unwrap_or_else(|_| Err(ThresholdDecryptError::Transport("custodian thread panicked".into())))
+                });
+                [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]
+            })
+            .collect()
     });
-    let [r0, r1, r2] = results;
-    let (s0, s1, s2) = (r0?, r1?, r2?);
-    Ok((0..len).map(|i| [s0[i], s1[i], s2[i]]).collect())
+    drop(group_clients);
+    let mut out = Vec::with_capacity(len);
+    for [r0, r1, r2] in group_results {
+        let (s0, s1, s2) = (r0?, r1?, r2?);
+        for i in 0..s0.len() {
+            out.push([s0[i], s1[i], s2[i]]);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
