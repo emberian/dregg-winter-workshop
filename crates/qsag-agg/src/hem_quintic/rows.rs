@@ -223,29 +223,55 @@ pub(super) fn prove(
     Some(col_claim(&mut st.transcript, cols, rx))
 }
 
+const ROW_INTERP_WEIGHTS: [F; 9] = [
+    F::from_u64_reduced(877_958_875_724_369_725),
+    F::from_u64_reduced(11_423_073_063_619_626_521),
+    F::from_u64_reduced(6_136_104_450_867_767_979),
+    F::from_u64_reduced(6_174_535_167_679_048_363),
+    F::from_u64_reduced(6_116_889_092_462_127_787),
+    F::from_u64_reduced(6_174_535_167_679_048_363),
+    F::from_u64_reduced(6_136_104_450_867_767_979),
+    F::from_u64_reduced(11_423_073_063_619_626_521),
+    F::from_u64_reduced(877_958_875_724_369_725),
+];
+
+#[inline]
+fn verify_row_round_fast(bytes: &[u8; 360], claim: E, challenge: E) -> Option<E> {
+    let mut round = bytes.as_slice();
+    let mut first = E::ZERO;
+    let mut sum = E::ZERO;
+    let mut product = E::ONE;
+    for (i, &weight) in ROW_INTERP_WEIGHTS.iter().enumerate() {
+        let value = read_e(&mut round)?;
+        if i == 0 {
+            first = value;
+        } else if i == 1 && (first + value) != claim {
+            return None;
+        }
+        let factor = challenge - E::from_u64(i as u64);
+        sum = sum * factor + product * value.mul_base(weight);
+        product *= factor;
+    }
+    Some(sum)
+}
+
 pub(super) fn verify(st: &mut Statement, input: &mut &[u8]) -> Option<((Vec<E>, E), E)> {
     let (tau, gamma) = challenges(st);
     let c = &st.circuit;
     let weights = RowWeights::new(&c.unique_ops, gamma);
-    if weights.count() + INACTIVE_PINNED_COLS > 1 << 20 {
+    if weights.count() + INACTIVE_PINNED_COLS > 1 << 20 || tau.len() > 20 {
         return None;
     }
     let inactive_weights = build_inactive_weights(gamma, weights.count());
-    let mut challenges = [const { qsag_whir_verified::fp5_zero() }; 20];
-    let challenges = challenges.get_mut(..tau.len())?;
-    let round_bytes = input.split_off(..360 * challenges.len())?;
+    let round_bytes = input.split_off(..360 * tau.len())?;
     let mut rx = Vec::with_capacity(tau.len());
-    for (slot, bytes) in challenges.iter_mut().zip(round_bytes.as_chunks::<360>().0) {
+    let mut claim = E::ZERO;
+    for bytes in round_bytes.as_chunks::<360>().0 {
         st.transcript.absorb(b"ROW_VALUES", bytes);
         let r = st.transcript.squeeze_fp5(b"ROW_POINT");
-        *slot = r.to_verified();
+        claim = verify_row_round_fast(bytes, claim, r)?;
         rx.push(r);
     }
-    let claim = E::from_verified(qsag_whir_verified::verify_qsaghqm2_row_rounds_at(
-        round_bytes,
-        0,
-        challenges,
-    )?);
     let cols = read_es::<NUM_TRACE_COLS>(input)?;
     let mut row = vec![E::ZERO; SELECTORS + c.unique_ops.len()];
     row[..NUM_TRACE_COLS].copy_from_slice(&cols);

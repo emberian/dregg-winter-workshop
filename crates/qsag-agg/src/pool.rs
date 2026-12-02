@@ -132,6 +132,8 @@ where
     }
 }
 
+static ACTIVE_POOL_TICKETS: AtomicUsize = AtomicUsize::new(0);
+
 /// Evaluate `f(0), .., f(count - 1)` in index order, `chunk` indices per work item, sharing the
 /// work between the calling thread and idle pool workers. A panic in `f` is re-raised here.
 pub(crate) fn map_indices<T, F>(count: usize, chunk: usize, f: F) -> Vec<T>
@@ -143,7 +145,9 @@ where
     if count == 0 || max_workers <= 1 {
         return (0..count).map(f).collect();
     }
-    let outer_lanes = crate::active_scoped_workers().saturating_add(1);
+    let outer_lanes = crate::active_scoped_workers()
+        .saturating_add(ACTIVE_POOL_TICKETS.load(Ordering::Relaxed))
+        .saturating_add(1);
     let target_workers = (max_workers / outer_lanes).max(1);
     if target_workers <= 1 {
         return (0..count).map(f).collect();
@@ -177,6 +181,14 @@ where
         finished: Condvar::new(),
     });
     let tickets = (num_chunks - 1).min(active_pool_threads);
+    struct TicketGuard(usize);
+    impl Drop for TicketGuard {
+        fn drop(&mut self) {
+            ACTIVE_POOL_TICKETS.fetch_sub(self.0, Ordering::Release);
+        }
+    }
+    ACTIVE_POOL_TICKETS.fetch_add(tickets, Ordering::Acquire);
+    let _ticket_guard = TicketGuard(tickets);
     {
         let mut queue = lock(&pool.queue);
         for _ in 0..tickets {
@@ -210,6 +222,18 @@ where
         }
     }
     out
+}
+
+/// Hint for inner callers on how many pool workers are currently available for a sub-burst.
+pub(crate) fn available_sub_workers() -> usize {
+    let max_workers = crate::parallel_workers();
+    if max_workers <= 1 {
+        return 1;
+    }
+    let outer_lanes = crate::active_scoped_workers()
+        .saturating_add(ACTIVE_POOL_TICKETS.load(Ordering::Relaxed))
+        .saturating_add(1);
+    (max_workers / outer_lanes).max(1)
 }
 
 #[cfg(test)]

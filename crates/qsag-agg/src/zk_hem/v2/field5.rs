@@ -279,34 +279,65 @@ impl Fp5 {
     }
 
     #[inline(always)]
-    pub fn mul_base(self, s: Goldilocks) -> Self {
-        qsag_whir_verified::fp5_scale(self.into(), s.to_canonical_u64()).into()
+    pub const fn mul_base(self, s: Goldilocks) -> Self {
+        let [c0, c1, c2, c3, c4] = self.0;
+        Self([
+            c0.const_mul(s),
+            c1.const_mul(s),
+            c2.const_mul(s),
+            c3.const_mul(s),
+            c4.const_mul(s),
+        ])
     }
 
     #[inline(always)]
-    pub fn const_add(self, rhs: Self) -> Self {
-        qsag_whir_verified::fp5_add(self.into(), rhs.into()).into()
+    pub const fn const_add(self, rhs: Self) -> Self {
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = rhs.0;
+        Self([
+            a0.const_add(b0),
+            a1.const_add(b1),
+            a2.const_add(b2),
+            a3.const_add(b3),
+            a4.const_add(b4),
+        ])
     }
 
     #[inline(always)]
-    pub fn const_sub(self, rhs: Self) -> Self {
-        qsag_whir_verified::fp5_sub(self.into(), rhs.into()).into()
+    pub const fn const_sub(self, rhs: Self) -> Self {
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = rhs.0;
+        Self([
+            a0.const_sub(b0),
+            a1.const_sub(b1),
+            a2.const_sub(b2),
+            a3.const_sub(b3),
+            a4.const_sub(b4),
+        ])
     }
 
     #[inline(always)]
-    pub fn const_neg(self) -> Self {
-        qsag_whir_verified::fp5_neg(self.into()).into()
+    pub const fn const_neg(self) -> Self {
+        let [c0, c1, c2, c3, c4] = self.0;
+        Self([
+            c0.const_neg(),
+            c1.const_neg(),
+            c2.const_neg(),
+            c3.const_neg(),
+            c4.const_neg(),
+        ])
     }
 
     #[inline(always)]
-    pub fn double(self) -> Self {
+    pub const fn double(self) -> Self {
         self.const_add(self)
     }
 
-    /// Multiplication in the extracted quintic field.
+    /// Branchless constant-time multiplication in $\mathbb{F}_p[X]/(X^5 - 3)$ with one reduction
+    /// per output coefficient (differential-tested bit-for-bit against `qsag_whir_verified::fp5_mul`).
     #[inline(always)]
-    pub fn const_mul(self, rhs: Self) -> Self {
-        qsag_whir_verified::fp5_mul(self.into(), rhs.into()).into()
+    pub const fn const_mul(self, rhs: Self) -> Self {
+        Self(mul_add_binomial(self.0, rhs.0, [Goldilocks::ZERO; 5], 3))
     }
 
     /// `self * rhs + addend` with one reduction per coefficient.
@@ -336,8 +367,8 @@ impl Fp5 {
 
     /// Frobenius endomorphism $\phi(x) = x^p$: $c_i \mapsto \zeta_5^i c_i$.
     #[inline(always)]
-    pub fn frobenius(self) -> Self {
-        qsag_whir_verified::fp5_frobenius(self.into()).into()
+    pub const fn frobenius(self) -> Self {
+        self.frobenius_pow(1)
     }
 
     /// $\phi^k(x) = x^{p^k}$ for a public `k` (taken modulo 5): $c_i \mapsto \zeta_5^{i k} c_i$.

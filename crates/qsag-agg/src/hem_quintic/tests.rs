@@ -79,7 +79,7 @@ fn exercise(scheme: AggSigProfile, profile: HemQuinticProfile, n: usize) {
         proof.payload.len() - 1,
     ]) {
         let mut bad = proof.clone();
-        bad.payload[offset] ^= 1;
+        alloc::sync::Arc::make_mut(&mut bad.payload)[offset] ^= 1;
         assert!(
             !verify_hem_quintic_128(profile, &pks, &mode, &bad),
             "mutation at {offset}"
@@ -88,22 +88,24 @@ fn exercise(scheme: AggSigProfile, profile: HemQuinticProfile, n: usize) {
     let columns = digest + 360 * st.circuit.log_rows();
     for offset in [digest + 352, columns + 40 * (NUM_TRACE_COLS - 1) + 32] {
         let mut bad = proof.clone();
-        bad.payload[offset..offset + 8].copy_from_slice(&GOLDILOCKS_PRIME.to_le_bytes());
+        alloc::sync::Arc::make_mut(&mut bad.payload)[offset..offset + 8]
+            .copy_from_slice(&GOLDILOCKS_PRIME.to_le_bytes());
         assert!(!verify_hem_quintic_128(profile, &pks, &mode, &bad));
     }
     let mut bad = proof.clone();
-    bad.payload[digest] ^= 1;
+    alloc::sync::Arc::make_mut(&mut bad.payload)[digest] ^= 1;
     assert!(!verify_hem_quintic_128(profile, &pks, &mode, &bad));
     if profile == HemQuinticProfile::Poseidon2Gl24 {
         let mut bad = proof.clone();
         let last = bad.payload.len() - 8;
-        bad.payload[last..].copy_from_slice(&GOLDILOCKS_PRIME.to_le_bytes());
+        alloc::sync::Arc::make_mut(&mut bad.payload)[last..]
+            .copy_from_slice(&GOLDILOCKS_PRIME.to_le_bytes());
         assert!(!verify_hem_quintic_128(profile, &pks, &mode, &bad));
     }
     let mut bad = proof.clone();
-    bad.payload.push(0);
+    alloc::sync::Arc::make_mut(&mut bad.payload).push(0);
     assert!(!verify_hem_quintic_128(profile, &pks, &mode, &bad));
-    bad.payload.truncate(proof.payload.len() - 1);
+    alloc::sync::Arc::make_mut(&mut bad.payload).truncate(proof.payload.len() - 1);
     assert!(!verify_hem_quintic_128(profile, &pks, &mode, &bad));
 }
 
@@ -303,7 +305,7 @@ fn tooth_inactive_slot_noncanonical_witness_rejected_by_prover_and_verifier() {
     let honest_proof = HemQuinticProof {
         profile: HemQuinticProfile::TurboShake400,
         bitmap: bitmap.clone(),
-        payload: honest_payload,
+        payload: alloc::sync::Arc::new(honest_payload),
     };
     assert!(verify_hem_quintic_128(
         HemQuinticProfile::TurboShake400,

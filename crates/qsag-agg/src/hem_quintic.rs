@@ -126,7 +126,7 @@ pub enum Error {
 pub struct HemQuinticProof {
     pub profile: HemQuinticProfile,
     pub bitmap: SignerBitmap,
-    payload: Vec<u8>,
+    payload: alloc::sync::Arc<Vec<u8>>,
 }
 
 impl HemQuinticProof {
@@ -135,11 +135,31 @@ impl HemQuinticProof {
         self.bitmap.count_ones()
     }
 
-    pub(crate) fn push_wire_bytes(&self, out: &mut Vec<u8>) {
+    #[inline]
+    pub(crate) fn payload_bytes(&self) -> &[u8] {
+        &self.payload
+    }
+
+    #[inline]
+    pub(crate) fn push_wire_prefix(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(MAGIC);
         out.push(self.profile as u8);
         out.extend_from_slice(&self.bitmap.to_bytes());
         out.extend_from_slice(&(self.payload.len() as u64).to_le_bytes());
+    }
+
+    #[inline]
+    pub(crate) fn wire_prefix_len(&self) -> usize {
+        8 + 1 + 4 + (self.bitmap.num_validators() as usize).div_ceil(8) + 8
+    }
+
+    #[inline]
+    pub(crate) fn wire_len(&self) -> usize {
+        self.wire_prefix_len() + self.payload.len()
+    }
+
+    pub(crate) fn push_wire_bytes(&self, out: &mut Vec<u8>) {
+        self.push_wire_prefix(out);
         out.extend_from_slice(&self.payload);
     }
 
@@ -172,7 +192,7 @@ impl HemQuinticProof {
         Some(Self {
             profile,
             bitmap,
-            payload: input.to_vec(),
+            payload: alloc::sync::Arc::new(input.to_vec()),
         })
     }
 }
@@ -358,7 +378,7 @@ fn prove_inner(
     Ok(HemQuinticProof {
         profile,
         bitmap: bitmap.clone(),
-        payload,
+        payload: alloc::sync::Arc::new(payload),
     })
 }
 
@@ -373,7 +393,10 @@ pub fn verify_hem_quintic_128(
     if proof.profile != expected_profile {
         return false;
     }
-    let Ok(st) = statement(expected_profile, pks, &proof.bitmap, mode) else {
+    let Ok(st) = ({
+        let _p = crate::profile::span("hqm2_statement");
+        statement(expected_profile, pks, &proof.bitmap, mode)
+    }) else {
         return false;
     };
     match expected_profile {
