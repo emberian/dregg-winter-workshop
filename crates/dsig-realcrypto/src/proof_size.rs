@@ -106,6 +106,11 @@ pub fn breakdown(label: &str, proof: &ZkPiopProof) -> String {
             (whir_lines(&mut lines, "batch WHIR", batch), psi.as_ref().map_or(0, |p| whir_lines(&mut lines, "psi WHIR", p)))
         }
         WhirOpenings::Pair(pp) => (pair_lines(&mut lines, pp), 0),
+        WhirOpenings::Ring71Tail(tp) => {
+            let n = tp.to_packed_bytes().len();
+            let _ = writeln!(lines, "  WHIR-R0 + Ring71 tail: {n} B");
+            (n, 0)
+        }
     };
     let rest = total.checked_sub(batch + psi + zc + ic + cc).expect("the counted parts exceed the proof's encoding");
     let pct = |x: usize| 100.0 * x as f64 / total as f64;
