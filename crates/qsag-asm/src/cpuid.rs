@@ -2,6 +2,7 @@
 //! `getauxval(AT_HWCAP)` on `aarch64-unknown-linux-*`, `sysctlbyname` on `aarch64-apple-*`,
 //! and `MSR DIT, #1` hardware constant-time activation on `FEAT_DIT`-capable `aarch64`).
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// Selected constant-time execution tier for `qsag-asm` kernels.
@@ -77,7 +78,9 @@ impl CpuCapabilities {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static CACHED_BACKEND: AtomicU8 = AtomicU8::new(0);
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 static CACHED_CAPS: AtomicU32 = AtomicU32::new(0);
 
 const CAP_INITIALIZED: u32 = 1 << 31;
@@ -176,13 +179,22 @@ const fn empty_caps() -> CpuCapabilities {
 
 /// Probe detailed hardware capabilities once and serve subsequent queries from a single relaxed
 /// `AtomicU32` load (`0` repeated `cpuid` serialization / KVM VM-exits).
+/// On non-`x86_64`/`aarch64` targets (e.g. Solana SBF, WASM, RISC-V), returns `empty_caps()` with
+/// zero `.bss` statics so strict SBF ELF loaders accept the binary directly.
 #[inline]
 pub fn probe_capabilities() -> CpuCapabilities {
-    let fast = CACHED_CAPS.load(Ordering::Relaxed);
-    if (fast & CAP_INITIALIZED) != 0 {
-        return decode_caps(fast);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let fast = CACHED_CAPS.load(Ordering::Relaxed);
+        if (fast & CAP_INITIALIZED) != 0 {
+            return decode_caps(fast);
+        }
+        probe_capabilities_slow()
     }
-    probe_capabilities_slow()
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        empty_caps()
+    }
 }
 
 /// Fast internal register-only capability bitmask query (`0` stack `sret` materialization).
@@ -203,6 +215,7 @@ fn probe_capabilities_bits_slow() -> u32 {
     encode_caps(probe_capabilities_slow())
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[cold]
 fn probe_capabilities_slow() -> CpuCapabilities {
     // Miri interprets portable Rust and cannot execute CPUID or hardware kernels.
@@ -296,7 +309,7 @@ fn probe_x86_64() -> CpuCapabilities {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[cfg(all(feature = "std", target_arch = "aarch64", target_os = "linux"))]
 fn probe_aarch64() -> CpuCapabilities {
     // Linux `arch/arm64/include/uapi/asm/hwcap.h`:
     const AT_HWCAP: usize = 16;
@@ -323,7 +336,7 @@ fn probe_aarch64() -> CpuCapabilities {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+#[cfg(all(feature = "std", target_arch = "aarch64", target_vendor = "apple"))]
 fn apple_sysctl_flag(nul_terminated_name: &[u8]) -> bool {
     debug_assert_eq!(nul_terminated_name.last().copied(), Some(0));
     unsafe extern "C" {
@@ -351,7 +364,7 @@ fn apple_sysctl_flag(nul_terminated_name: &[u8]) -> bool {
     rc == 0 && val != 0
 }
 
-#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+#[cfg(all(feature = "std", target_arch = "aarch64", target_vendor = "apple"))]
 fn probe_aarch64() -> CpuCapabilities {
     // Query runtime Darwin `hw.optional.*` sysctls so pre-v8.4 Apple cores (A11-A13 without
     // `FEAT_DIT` / A11 without `FEAT_SHA3`) NEVER execute `msr dit, #1` (`SIGILL`).
@@ -384,7 +397,10 @@ fn probe_aarch64() -> CpuCapabilities {
 
 #[cfg(all(
     target_arch = "aarch64",
-    not(any(target_os = "linux", target_vendor = "apple"))
+    any(
+        not(feature = "std"),
+        not(any(target_os = "linux", target_vendor = "apple"))
+    )
 ))]
 fn probe_aarch64() -> CpuCapabilities {
     CpuCapabilities {
@@ -400,19 +416,27 @@ fn probe_aarch64() -> CpuCapabilities {
 /// Detect and cache the highest verified constant-time SIMD backend supported by the host CPU.
 #[inline]
 pub fn detect_backend() -> SimdBackend {
-    let cached = CACHED_BACKEND.load(Ordering::Relaxed);
-    match cached {
-        1 => return SimdBackend::Portable,
-        2 => return SimdBackend::X86Avx2Pclmul,
-        3 => return SimdBackend::X86Avx2GfniVpclmul,
-        4 => return SimdBackend::Aarch64NeonSha3Pmull,
-        5 => return SimdBackend::X86Avx512GfniVpclmul,
-        _ => {}
-    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let cached = CACHED_BACKEND.load(Ordering::Relaxed);
+        match cached {
+            1 => return SimdBackend::Portable,
+            2 => return SimdBackend::X86Avx2Pclmul,
+            3 => return SimdBackend::X86Avx2GfniVpclmul,
+            4 => return SimdBackend::Aarch64NeonSha3Pmull,
+            5 => return SimdBackend::X86Avx512GfniVpclmul,
+            _ => {}
+        }
 
-    let selected = backend_for_capabilities(probe_capabilities());
-    CACHED_BACKEND.store(selected as u8, Ordering::Relaxed);
-    selected
+        let selected = backend_for_capabilities(probe_capabilities());
+        CACHED_BACKEND.store(selected as u8, Ordering::Relaxed);
+        selected
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (CAP_INITIALIZED, decode_caps, encode_caps, backend_for_capabilities);
+        SimdBackend::Portable
+    }
 }
 
 fn backend_for_capabilities(caps: CpuCapabilities) -> SimdBackend {

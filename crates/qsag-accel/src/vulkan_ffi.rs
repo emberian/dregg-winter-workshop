@@ -3029,8 +3029,8 @@ impl RawVulkanEngine {
             required
                 .checked_next_power_of_two()
                 .unwrap_or(required)
-                .min(self.max_storage_range)
-                .max(required)
+                .min(self.max_storage_range & !7)
+                .max((required + 7) & !7)
                 .max(MIN_BUFFER_ALLOC_BYTES)
         };
         Ok(Some(target))
@@ -3235,8 +3235,9 @@ impl RawVulkanEngine {
                 VK_ACCESS_TRANSFER_WRITE_BIT,
             );
             for &(buffer, bytes) in ranges {
-                if bytes != 0 {
-                    (self.fns.cmd_fill_buffer)(self.cmd_buf, buffer, 0, bytes, 0);
+                let aligned = bytes & !3;
+                if aligned != 0 {
+                    (self.fns.cmd_fill_buffer)(self.cmd_buf, buffer, 0, aligned, 0);
                 }
             }
         }
@@ -4975,6 +4976,9 @@ impl RawVulkanEngine {
         use crate::AccelError;
         use crate::vulkan::FusedOp;
 
+        if vram_needs_bytes.iter().any(|&n| (n & 7) != 0) {
+            return Err(AccelError::LengthOverflow.into());
+        }
         let needs = vram_needs_bytes.map(|n| n.max(8));
         for &n in &needs {
             self.check_storage_bytes(n as usize, 1)?;

@@ -337,7 +337,7 @@ pub fn prove_high_arity_tree(
         .filter(|&n| core::alloc::Layout::array::<F>(n).is_ok())
         .ok_or(InvalidBatch)?;
     let mut table = SecretBuffer::new(vec![F::ZERO; cells]);
-    let mut bases = Vec::with_capacity(witnesses.len());
+    let mut bases = SecretBuffer::new(Vec::with_capacity(witnesses.len()));
     for (block, (s, w)) in table.chunks_exact_mut(width).zip(witnesses) {
         let mut cs = ConstraintSystem::witness_only();
         populate(&mut cs, &s, &w);
@@ -386,7 +386,7 @@ pub fn prove_high_arity_tree(
         &tau,
         &protocol::eq_table(&t),
         shape.num_sbox,
-        bases,
+        bases.into_inner(),
         |co| ch.round(b"ROW", co),
     );
     if protocol::eq_eval(&tau, &rx).is_zero() {
@@ -455,7 +455,7 @@ fn verify(stmt: &IvcSubtreeStatement, p: &HighArityProof) -> Option<()> {
     let mut ch = start(p.profile, &shape, stmt, &p.roster, &p.nonce, &p.root);
     let t = ch.point(b"INSTANCE_POINT", g.instances);
     let tau = ch.point(b"ROW_POINT", shape.log_rows);
-    let (rx, claim) = fold::check_rounds(&mut ch, b"ROW", &p.row, E::ZERO)?;
+    let (rx, claim) = fold::check_rounds(&mut ch, b"ROW", shape.log_rows, 8, &p.row, E::ZERO)?;
     let u = p.fold.check(
         &mut ch,
         &t,
@@ -465,7 +465,7 @@ fn verify(stmt: &IvcSubtreeStatement, p: &HighArityProof) -> Option<()> {
     )?;
     let prefix = public_prefix(stmt, &p.roster, &protocol::eq_table(&u));
     let col = column(&mut ch, &shape, &g, &rx, prefix, p.fold.abc);
-    let (y, end) = fold::check_rounds(&mut ch, b"COLUMN", &p.col, col.claim)?;
+    let (y, end) = fold::check_rounds(&mut ch, b"COLUMN", g.columns, 2, &p.col, col.claim)?;
     let m = protocol::eq_table(&y)
         .into_iter()
         .zip(col.matrix)

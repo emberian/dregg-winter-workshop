@@ -8,6 +8,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod frontier;
+pub mod streaming;
 pub mod u384;
 
 pub use frontier::{
@@ -15,6 +16,13 @@ pub use frontier::{
     FrontierFtsPublicKey, FrontierFtsSignature, FrontierFtsSigningKey, FrontierVerifyInput,
     FtsEpochWal, RotatedEpochVerifyInput, RotatedEpochVote, verify_frontier_fts,
     verify_frontier_fts_batch, verify_rotated_epoch_votes_batch,
+};
+pub use streaming::{
+    COMPACT1122_CURSOR_BYTES, COMPACT1122_PK_BYTES, COMPACT1122_SIG_BYTES, COMPACT1122_VOTE_BYTES,
+    Compact1122VerifyCursor, MAX_FRONTIER_LEN, ProfileCardinalities, profile_cardinalities,
+    rank_streaming, unrank_streaming, verify_compact1122_wire, verify_compact1122_wire_sbf,
+    verify_frontier_fts_streaming, verify_frontier_fts_wire,
+    verify_rotated_epoch_vote_compact1122_wire,
 };
 pub use u384::U384;
 
