@@ -454,69 +454,64 @@ info: realLog: log2 = Real.logb 2, exp2 x = 2 ^ x, pi = Real.pi, e = Real.exp 1
    proved: hybrid cost >= 114.800 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
 == tier1Joint.classical.real
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 3/4, |Aut| = 2304
-   per-coordinate secret weights: [1, 21, 150, 385, 150, 21, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/1, var_e = 2/1, |Aut| = 2304
+   per-coordinate secret weights: [1, 3, 6, 7, 6, 3, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list false
-   proved: primal uSVP needs beta >= 453 (132.276 bits) for every sample count
-   proved: dual cost >= 131.900 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 129.200 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 473 (138.116 bits) for every sample count
+   proved: dual cost >= 137.800 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 136.000 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
 == tier1Joint.primalAttained.real
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 3/4
-   proved: BKZ-453 with m = 2096 samples satisfies the primal condition
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/1, var_e = 2/1
+   proved: BKZ-473 with m = 2160 samples satisfies the primal condition
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
 == tier1Joint.quantum.real
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 3/4, |Aut| = 2304
-   per-coordinate secret weights: [1, 21, 150, 385, 150, 21, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/1, var_e = 2/1, |Aut| = 2304
+   per-coordinate secret weights: [1, 3, 6, 7, 6, 3, 1]
    model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list true
-   proved: primal uSVP needs beta >= 453 (116.421 bits) for every sample count
-   proved: dual cost >= 116.100 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 111.700 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 473 (121.561 bits) for every sample count
+   proved: dual cost >= 121.300 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 118.900 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
 == tier1OneCorrupt.classical.real
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/9, var_e = 1/2, |Aut| = 2304
-   per-coordinate secret weights: [1, 14, 51, 14, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/3, var_e = 4/3, |Aut| = 2304
+   per-coordinate secret weights: [1, 2, 3, 2, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list false
-   proved: primal uSVP needs beta >= 445 (129.940 bits) for every sample count
-   proved: dual cost >= 129.900 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 126.100 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 465 (135.780 bits) for every sample count
+   proved: dual cost >= 135.400 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 133.400 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
 == tier1OneCorrupt.primalAttained.real
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/9, var_e = 1/2
-   proved: BKZ-445 with m = 2144 samples satisfies the primal condition
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/3, var_e = 4/3
+   proved: BKZ-465 with m = 2144 samples satisfies the primal condition
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
 == tier1OneCorrupt.quantum.real
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/9, var_e = 1/2, |Aut| = 2304
-   per-coordinate secret weights: [1, 14, 51, 14, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 4/3, var_e = 4/3, |Aut| = 2304
+   per-coordinate secret weights: [1, 2, 3, 2, 1]
    model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list true
-   proved: primal uSVP needs beta >= 445 (114.365 bits) for every sample count
-   proved: dual cost >= 114.300 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 107.600 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 465 (119.505 bits) for every sample count
+   proved: dual cost >= 119.200 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 116.600 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
 == tier1TwoCorrupt.classical.real
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/9, var_e = 1/4, |Aut| = 2304
-   per-coordinate secret weights: [1, 7, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 2/3, |Aut| = 2304
+   per-coordinate secret weights: [1, 1, 1]
    model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list false
-   proved: primal uSVP needs beta >= 433 (126.436 bits) for every sample count
-   proved: dual cost >= 126.100 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 118.800 bits for every guess count, dimension, beta >= 50 and candidate list
-   at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
-== tier1TwoCorrupt.primalAttackBelow128.real
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/9, var_e = 1/4
-   model: sieve 0.292 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list false
-   proved: some (m, beta >= 50) satisfies the primal condition with sieving cost below 128 bits
+   proved: primal uSVP needs beta >= 452 (131.984 bits) for every sample count
+   proved: dual cost >= 131.600 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 129.000 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
 == tier1TwoCorrupt.primalAttained.real
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/9, var_e = 1/4
-   proved: BKZ-433 with m = 2032 samples satisfies the primal condition
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 2/3
+   proved: BKZ-452 with m = 2096 samples satisfies the primal condition
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
 == tier1TwoCorrupt.quantum.real
-   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/9, var_e = 1/4, |Aut| = 2304
-   per-coordinate secret weights: [1, 7, 1]
+   parameters: n = 2304, q = 175107974924611 (2^47 <= q < 2^48), var_s = 2/3, var_e = 2/3, |Aut| = 2304
+   per-coordinate secret weights: [1, 1, 1]
    model: sieve 0.257 beta, vectors 0.2075 beta, dual length delta^(d-0), eps constant 2^0, kannan factor true, grover on list true
-   proved: primal uSVP needs beta >= 433 (111.281 bits) for every sample count
-   proved: dual cost >= 111.000 bits for every lattice dimension and beta >= 50
-   proved: hybrid cost (orbit credit) >= 98.400 bits for every guess count, dimension, beta >= 50 and candidate list
+   proved: primal uSVP needs beta >= 452 (116.164 bits) for every sample count
+   proved: dual cost >= 115.900 bits for every lattice dimension and beta >= 50
+   proved: hybrid cost (orbit credit) >= 112.000 bits for every guess count, dimension, beta >= 50 and candidate list
    at realLog (Real.logb 2, Real.rpow, Real.pi, Real.exp 1); quantifies over RealLog: no; axioms [propext, Classical.choice, Quot.sound]
 == tier2RingFhe.classical.real
    parameters: n = 4608, q = 2287828610704211969 (2^60 <= q < 2^61), var_s = 2/3, var_e = 21/2, |Aut| = 4608

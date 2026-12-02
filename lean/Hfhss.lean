@@ -36,3 +36,8 @@ import Hfhss.GdnChunk
 import Hfhss.GdnForest
 import Hfhss.PcgSacrifice
 import Hfhss.RnsBconvBytes
+import Hfhss.ReceiverRerandomisation
+import Hfhss.BernsteinAndEveryday80
+import Hfhss.C127Rescale30
+import Hfhss.C127LeveledChain30
+import Hfhss.TwoPlane3pcSound

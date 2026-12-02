@@ -196,29 +196,26 @@ theorem planes8.tooth_d2560.real : PrimalAttackBelowReal ⟨2560, 82393555441277
 theorem planes9.tooth_d3072.real : PrimalAttackBelowReal ⟨3072, 1639631753281416555217, 2, 3, 1, 2⟩ spikeClassical 128 :=
   PrimalAttackBelow.real planes9.tooth_d3072
 
-theorem tier1Joint.classical.real : RowBoundAutReal tier1Joint.params validationClassical 2304 tier1Joint.weights 453 (1319, 10) (646, 5) := RowBoundAut.real tier1Joint.classical
+theorem tier1Joint.classical.real : RowBoundAutReal tier1Joint.params validationClassical 2304 tier1Joint.weights 473 (689, 5) (136, 1) := RowBoundAut.real tier1Joint.classical
 
-theorem tier1Joint.quantum.real : RowBoundAutReal tier1Joint.params validationQuantum 2304 tier1Joint.weights 453 (1161, 10) (1117, 10) := RowBoundAut.real tier1Joint.quantum
+theorem tier1Joint.quantum.real : RowBoundAutReal tier1Joint.params validationQuantum 2304 tier1Joint.weights 473 (1213, 10) (1189, 10) := RowBoundAut.real tier1Joint.quantum
 
-theorem tier1OneCorrupt.classical.real : RowBoundAutReal tier1OneCorrupt.params validationClassical 2304 tier1OneCorrupt.weights 445 (1299, 10) (1261, 10) := RowBoundAut.real tier1OneCorrupt.classical
+theorem tier1OneCorrupt.classical.real : RowBoundAutReal tier1OneCorrupt.params validationClassical 2304 tier1OneCorrupt.weights 465 (677, 5) (667, 5) := RowBoundAut.real tier1OneCorrupt.classical
 
-theorem tier1OneCorrupt.quantum.real : RowBoundAutReal tier1OneCorrupt.params validationQuantum 2304 tier1OneCorrupt.weights 445 (1143, 10) (538, 5) := RowBoundAut.real tier1OneCorrupt.quantum
+theorem tier1OneCorrupt.quantum.real : RowBoundAutReal tier1OneCorrupt.params validationQuantum 2304 tier1OneCorrupt.weights 465 (596, 5) (583, 5) := RowBoundAut.real tier1OneCorrupt.quantum
 
-theorem tier1TwoCorrupt.classical.real : RowBoundAutReal tier1TwoCorrupt.params validationClassical 2304 tier1TwoCorrupt.weights 433 (1261, 10) (594, 5) := RowBoundAut.real tier1TwoCorrupt.classical
+theorem tier1TwoCorrupt.classical.real : RowBoundAutReal tier1TwoCorrupt.params validationClassical 2304 tier1TwoCorrupt.weights 452 (658, 5) (129, 1) := RowBoundAut.real tier1TwoCorrupt.classical
 
-theorem tier1TwoCorrupt.quantum.real : RowBoundAutReal tier1TwoCorrupt.params validationQuantum 2304 tier1TwoCorrupt.weights 433 (111, 1) (492, 5) := RowBoundAut.real tier1TwoCorrupt.quantum
+theorem tier1TwoCorrupt.quantum.real : RowBoundAutReal tier1TwoCorrupt.params validationQuantum 2304 tier1TwoCorrupt.weights 452 (1159, 10) (112, 1) := RowBoundAut.real tier1TwoCorrupt.quantum
 
-theorem tier1Joint.primalAttained.real : Lattice.primalSucceeds realLog tier1Joint.params validationClassical 2096 453 :=
+theorem tier1Joint.primalAttained.real : Lattice.primalSucceeds realLog tier1Joint.params validationClassical 2160 473 :=
   PrimalAttainedAt.real tier1Joint.primalAttained
 
-theorem tier1OneCorrupt.primalAttained.real : Lattice.primalSucceeds realLog tier1OneCorrupt.params validationClassical 2144 445 :=
+theorem tier1OneCorrupt.primalAttained.real : Lattice.primalSucceeds realLog tier1OneCorrupt.params validationClassical 2144 465 :=
   PrimalAttainedAt.real tier1OneCorrupt.primalAttained
 
-theorem tier1TwoCorrupt.primalAttained.real : Lattice.primalSucceeds realLog tier1TwoCorrupt.params validationClassical 2032 433 :=
+theorem tier1TwoCorrupt.primalAttained.real : Lattice.primalSucceeds realLog tier1TwoCorrupt.params validationClassical 2096 452 :=
   PrimalAttainedAt.real tier1TwoCorrupt.primalAttained
-
-theorem tier1TwoCorrupt.primalAttackBelow128.real : PrimalAttackBelowReal tier1TwoCorrupt.params validationClassical 128 :=
-  PrimalAttackBelow.real tier1TwoCorrupt.primalAttackBelow128
 
 theorem pt6n2560TwoCorrupt.classical.real : RowBoundReal pt6n2560TwoCorrupt.params spikeClassical pt6n2560TwoCorrupt.weights 504 (293, 2) (1427, 10) := RowBound.real pt6n2560TwoCorrupt.classical
 
