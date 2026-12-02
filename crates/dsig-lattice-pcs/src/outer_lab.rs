@@ -23,6 +23,9 @@
 //!    most `B_z_proven + sqrt(1 + (r - 1) * 113^2) * 16 B_in / sqrt(30)`, and every rank (`rank_a`,
 //!    `rank_o`) is sized via [`sis_rank_ring71`] so `delta_0 <= 1.0045`.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use dsig_field::fp::{Fp, P};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
@@ -42,191 +45,9 @@ use crate::jl::{
 /// Ring commitment: `rank` elements of `Ring71Coeff` (canonical on the wire).
 pub type Ring71Commit = Vec<Ring71Coeff>;
 
-// ---------------------------------------------------------------------------------------------
-// Canonical Golomb-Rice + flat fallback codec for final l_2 witnesses.
-
-#[inline(always)]
-fn zigzag_encode(v: i64) -> Option<u64> {
-    if v.unsigned_abs() >= (1u64 << 62) {
-        return None;
-    }
-    Some(((v << 1) ^ (v >> 63)) as u64)
-}
-
-#[inline(always)]
-fn zigzag_decode(u: u64) -> i64 {
-    ((u >> 1) as i64) ^ (-((u & 1) as i64))
-}
-
-fn best_gr_k(us: &[u64]) -> (u8, usize) {
-    let mut best_k = 0u8;
-    let mut best_bits = usize::MAX;
-    for k in 0u8..=61 {
-        let mut total_bits = 0usize;
-        let mut overflow = false;
-        for &u in us {
-            let q = u >> k;
-            let add = usize::try_from(q).ok().and_then(|qv| qv.checked_add(k as usize + 1));
-            match add.and_then(|a| total_bits.checked_add(a)) {
-                Some(v) if v < best_bits => total_bits = v,
-                _ => {
-                    overflow = true;
-                    break;
-                }
-            }
-        }
-        if !overflow && total_bits < best_bits {
-            best_bits = total_bits;
-            best_k = k;
-        }
-    }
-    (best_k, 1 + best_bits.div_ceil(8))
-}
-
-fn encode_gr_with_k(us: &[u64], k: u8) -> Vec<u8> {
-    let mask = if k == 0 { 0 } else { (1u64 << k) - 1 };
-    let mut out = vec![k];
-    let (mut acc, mut n) = (0u128, 0u32);
-    let flush = |out: &mut Vec<u8>, acc: &mut u128, n: &mut u32| {
-        while *n >= 8 {
-            out.push(*acc as u8);
-            *acc >>= 8;
-            *n -= 8;
-        }
-    };
-    for &u in us {
-        if k > 0 {
-            acc |= ((u & mask) as u128) << n;
-            n += k as u32;
-            flush(&mut out, &mut acc, &mut n);
-        }
-        let mut q = u >> k;
-        while q >= 64 {
-            // 64 zero bits
-            n += 64;
-            flush(&mut out, &mut acc, &mut n);
-            q -= 64;
-        }
-        n += q as u32;
-        flush(&mut out, &mut acc, &mut n);
-        // Stop bit `1`
-        acc |= 1u128 << n;
-        n += 1;
-        flush(&mut out, &mut acc, &mut n);
-    }
-    if n > 0 {
-        out.push(acc as u8);
-    }
-    out
-}
-
-/// Canonical compact encoding of an `l_2`-bounded signed coefficient vector.
-/// Chooses the strictly shorter of optimal Golomb-Rice (mode `0..=61`) and flat `pack_wide`
-/// (mode `0x80`), breaking ties in favor of Golomb-Rice.
-pub fn pack_l2_witness(z: &[i64]) -> Option<Vec<u8>> {
-    let mut us = Vec::with_capacity(z.len());
-    for &v in z {
-        us.push(zigzag_encode(v)?);
-    }
-    let (k, gr_len) = best_gr_k(&us);
-    let flat = pack_wide(z)?;
-    if flat.len() + 1 < gr_len {
-        let mut out = Vec::with_capacity(1 + flat.len());
-        out.push(0x80);
-        out.extend_from_slice(&flat);
-        Some(out)
-    } else {
-        let gr = encode_gr_with_k(&us, k);
-        debug_assert_eq!(gr.len(), gr_len);
-        Some(gr)
-    }
-}
-
-/// Canonical inverse of [`pack_l2_witness`]. Rejects truncated inputs, trailing bytes, nonzero
-/// padding bits, out-of-range values, and non-minimal encodings.
-pub fn unpack_l2_witness(bytes: &[u8], count: usize) -> Option<Vec<i64>> {
-    let (&mode, body) = bytes.split_first()?;
-    if mode == 0x80 {
-        let vals = unpack_wide(body, count)?;
-        // Verify flat really was strictly shorter than Golomb-Rice.
-        let mut us = Vec::with_capacity(count);
-        for &v in &vals {
-            us.push(zigzag_encode(v)?);
-        }
-        let (_, gr_len) = best_gr_k(&us);
-        return (body.len() + 1 < gr_len).then_some(vals);
-    }
-    if mode > 61 {
-        return None;
-    }
-    let k = mode as u32;
-    let mask = if k == 0 { 0 } else { (1u128 << k) - 1 };
-    // Each codeword needs k remainder bits and at least one unary stop bit.
-    if count.checked_mul(k as usize + 1)?.div_ceil(8) > body.len() {
-        return None;
-    }
-    let max_q = (1u64 << (63 - k)) - 1;
-    let mut us = Vec::with_capacity(count);
-    let mut src = body.iter();
-    let (mut acc, mut n) = (0u128, 0u32);
-    for _ in 0..count {
-        let rem = if k > 0 {
-            while n < k {
-                acc |= (*src.next()? as u128) << n;
-                n += 8;
-            }
-            let r = (acc & mask) as u64;
-            acc >>= k;
-            n -= k;
-            r
-        } else {
-            0
-        };
-        let mut q = 0u64;
-        loop {
-            if n == 0 {
-                acc = *src.next()? as u128;
-                n = 8;
-            }
-            if acc == 0 {
-                q = q.checked_add(n as u64)?;
-                if q > max_q {
-                    return None;
-                }
-                n = 0;
-            } else {
-                let tz = acc.trailing_zeros();
-                q = q.checked_add(tz as u64)?;
-                if q > max_q {
-                    return None;
-                }
-                acc >>= tz + 1;
-                n -= tz + 1;
-                break;
-            }
-        }
-        let u = (q << k) | rem;
-        let v = zigzag_decode(u);
-        if v.unsigned_abs() >= (1u64 << 62) {
-            return None;
-        }
-        us.push(u);
-    }
-    if acc != 0 || src.next().is_some() {
-        return None;
-    }
-    // Enforce canonical optimality: `k` must be optimal and no worse than flat.
-    let (opt_k, gr_len) = best_gr_k(&us);
-    if opt_k != mode || bytes.len() != gr_len {
-        return None;
-    }
-    let vals: Vec<i64> = us.into_iter().map(zigzag_decode).collect();
-    let flat_len = pack_wide(&vals)?.len();
-    if flat_len + 1 < gr_len {
-        return None;
-    }
-    Some(vals)
-}
+// The canonical Golomb-Rice + flat fallback codec for final l_2 witnesses lives in
+// [`crate::golomb_rice`] (zero-alloc decode side); re-exported here for compatibility.
+pub use crate::golomb_rice::{pack_l2_witness, unpack_l2_witness};
 
 // ---------------------------------------------------------------------------------------------
 // Plan and exact Module-SIS rank accounting.
@@ -1676,44 +1497,6 @@ mod tests {
     }
 
     #[test]
-    fn witness_decoders_reject_counts_inconsistent_with_the_payload() {
-        for bytes in [&[0u8][..], &[61, 0], &[0x80, 2]] {
-            assert!(unpack_l2_witness(bytes, usize::MAX).is_none());
-        }
-        assert_eq!(unpack_l2_witness(&[0], 0), Some(vec![]));
-    }
-
-    #[test]
-    fn golomb_rice_codec_roundtrips_and_rejects_malformed() {
-        let mut rng = SplitMix64::new(42);
-        for bound in [0i64, 1, 7, 1000, 1 << 20, 1 << 40] {
-            let z: Vec<i64> = (0..700)
-                .map(|_| {
-                    if bound == 0 {
-                        0
-                    } else {
-                        (rng.next_u64() % (2 * bound as u64 + 1)) as i64 - bound
-                    }
-                })
-                .collect();
-            let b = pack_l2_witness(&z).unwrap();
-            assert_eq!(unpack_l2_witness(&b, z.len()).unwrap(), z);
-            assert!(unpack_l2_witness(&b[..b.len() - 1], z.len()).is_none());
-            let mut extra = b.clone();
-            extra.push(0);
-            assert!(unpack_l2_witness(&extra, z.len()).is_none());
-        }
-        // Reject non-optimal k.
-        let z = vec![0i64, 1, -1, 2, -2, 0, 1, -1];
-        let b = pack_l2_witness(&z).unwrap();
-        assert_eq!(unpack_l2_witness(&b, z.len()).unwrap(), z);
-        let us: Vec<u64> = z.iter().map(|&v| zigzag_encode(v).unwrap()).collect();
-        let bad_k = if b[0] == 10 { 11 } else { 10 };
-        let non_opt = encode_gr_with_k(&us, bad_k);
-        assert!(unpack_l2_witness(&non_opt, z.len()).is_none());
-    }
-
-    #[test]
     fn outer_lab_completeness_wire_delta0_and_rejections() {
         for (n0, coeff_bound) in [(16usize, 64i64), (400, 64), (2575, 64)] {
             let mut rng = SplitMix64::new(100 + n0 as u64);
@@ -1782,72 +1565,6 @@ mod tests {
                 Err(TailError::FinalL2Bound)
             );
         }
-    }
-
-    #[test]
-    fn golomb_rice_codec_boundary_unary_tiebreak_and_rejections() {
-        // 1. Exercise `q >= 64` unary loop (many zeros + sparse large outliers forces small k with q >> 64).
-        let mut sparse = vec![0i64; 512];
-        sparse[17] = 1000;
-        sparse[300] = -2048;
-        sparse[511] = 16_384;
-        let enc_sparse = pack_l2_witness(&sparse).unwrap();
-        assert!(enc_sparse[0] <= 10, "expected small k exercising q >= 64 unary loop, got k={}", enc_sparse[0]);
-        assert_eq!(unpack_l2_witness(&enc_sparse, sparse.len()).unwrap(), sparse);
-
-        // 2. Zigzag boundary: `±((1 << 62) - 1)` is the exact largest encodable magnitude.
-        let max_valid = (1i64 << 62) - 1;
-        let boundary = vec![max_valid, -max_valid, 0, 1, -1];
-        let enc_bnd = pack_l2_witness(&boundary).unwrap();
-        assert_eq!(unpack_l2_witness(&enc_bnd, boundary.len()).unwrap(), boundary);
-
-        // 3. Out-of-range values `i64::MIN` and `±(1 << 62)` must be rejected on encode AND forged decode.
-        for bad_val in [i64::MIN, -(1i64 << 62), 1i64 << 62, i64::MAX] {
-            assert!(pack_l2_witness(&[bad_val]).is_none(), "pack accepted {bad_val}");
-        }
-        // Forge mode 0x80 carrying `-(1 << 62)` (which `pack_wide` accepts at width 64, but `unpack_l2_witness` must reject).
-        let raw_wide = pack_wide(&[-(1i64 << 62)]).unwrap();
-        let mut forged_80 = vec![0x80];
-        forged_80.extend_from_slice(&raw_wide);
-        assert!(unpack_l2_witness(&forged_80, 1).is_none());
-
-        // Forge GR stream carrying `u = (1 << 63) - 1` (zigzag decodes to `-(1 << 62)`).
-        let forged_gr = encode_gr_with_k(&[(1u64 << 63) - 1], 61);
-        assert!(unpack_l2_witness(&forged_gr, 1).is_none());
-
-        // 4. Nonzero trailing padding bits must be rejected.
-        let one_zero = pack_l2_witness(&[0i64]).unwrap();
-        assert_eq!(one_zero, vec![0x00, 0x01]);
-        assert!(unpack_l2_witness(&[0x00, 0x03], 1).is_none());
-        assert!(unpack_l2_witness(&[0x00, 0x81], 1).is_none());
-
-        // 5. Mode `0x80` tie-break: when `flat.len() + 1 == gr_len`, GR is canonical and `0x80` is rejected.
-        let tie_vec = vec![max_valid];
-        let tie_us = vec![zigzag_encode(max_valid).unwrap()];
-        let (opt_k, gr_len) = best_gr_k(&tie_us);
-        let flat_tie = pack_wide(&tie_vec).unwrap();
-        assert_eq!(flat_tie.len() + 1, gr_len, "expected exact length tie");
-        let tie_enc = pack_l2_witness(&tie_vec).unwrap();
-        assert_eq!(tie_enc[0], opt_k);
-        assert_eq!(unpack_l2_witness(&tie_enc, 1).unwrap(), tie_vec);
-        let mut tie_80 = vec![0x80];
-        tie_80.extend_from_slice(&flat_tie);
-        assert!(unpack_l2_witness(&tie_80, 1).is_none());
-
-        // 6. When flat is strictly shorter (`flat.len() + 1 < gr_len`), mode `0x80` is canonical and GR is rejected.
-        let mut rng = SplitMix64::new(909);
-        let wide_vec: Vec<i64> = (0..128)
-            .map(|_| ((rng.next_u64() & ((1u64 << 62) - 1)) as i64) * if rng.next_u64() & 1 == 0 { 1 } else { -1 })
-            .collect();
-        let wide_us: Vec<u64> = wide_vec.iter().map(|&v| zigzag_encode(v).unwrap()).collect();
-        let (wk, wgr_len) = best_gr_k(&wide_us);
-        let wflat = pack_wide(&wide_vec).unwrap();
-        assert!(wflat.len() + 1 < wgr_len);
-        let wide_enc = pack_l2_witness(&wide_vec).unwrap();
-        assert_eq!(wide_enc[0], 0x80);
-        assert_eq!(unpack_l2_witness(&wide_enc, wide_vec.len()).unwrap(), wide_vec);
-        let non_canon_gr = encode_gr_with_k(&wide_us, wk);
-        assert!(unpack_l2_witness(&non_canon_gr, wide_vec.len()).is_none());
     }
 
     #[test]

@@ -12,7 +12,6 @@
 
 use core::fmt;
 use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
-use std::sync::OnceLock;
 
 use crate::fp::Fp;
 #[cfg(test)]
@@ -44,7 +43,7 @@ impl Ext5 {
     }
 
     #[inline(always)]
-    pub fn from_u64(c: u64) -> Self {
+    pub const fn from_u64(c: u64) -> Self {
         Self::from_base(Fp::new(c))
     }
 
@@ -53,21 +52,57 @@ impl Ext5 {
         self.0[1..].iter().all(|c| *c == Fp::ZERO).then_some(self.0[0])
     }
 
+    /// Limb-wise sum, usable in `const` contexts (the `Add` impl delegates here).
     #[inline(always)]
-    pub fn mul_base(self, s: Fp) -> Self {
-        Self(self.0.map(|c| c * s))
+    pub const fn add_raw(self, rhs: Self) -> Self {
+        Self([
+            self.0[0].add_c(rhs.0[0]),
+            self.0[1].add_c(rhs.0[1]),
+            self.0[2].add_c(rhs.0[2]),
+            self.0[3].add_c(rhs.0[3]),
+            self.0[4].add_c(rhs.0[4]),
+        ])
+    }
+
+    /// Limb-wise difference, usable in `const` contexts (the `Sub` impl delegates here).
+    #[inline(always)]
+    pub const fn sub_raw(self, rhs: Self) -> Self {
+        Self([
+            self.0[0].sub_c(rhs.0[0]),
+            self.0[1].sub_c(rhs.0[1]),
+            self.0[2].sub_c(rhs.0[2]),
+            self.0[3].sub_c(rhs.0[3]),
+            self.0[4].sub_c(rhs.0[4]),
+        ])
+    }
+
+    /// The full product, usable in `const` contexts (the `Mul` impl delegates here).
+    #[inline(always)]
+    pub const fn mul_raw(self, rhs: Self) -> Self {
+        Self(from_u128_arr(mul_unreduced(&self.0, &rhs.0)))
     }
 
     #[inline(always)]
-    pub fn square(self) -> Self {
-        self * self
+    pub const fn mul_base(self, s: Fp) -> Self {
+        Self([
+            self.0[0].mul_c(s),
+            self.0[1].mul_c(s),
+            self.0[2].mul_c(s),
+            self.0[3].mul_c(s),
+            self.0[4].mul_c(s),
+        ])
     }
 
-    pub fn pow(self, mut e: u64) -> Self {
+    #[inline(always)]
+    pub const fn square(self) -> Self {
+        self.mul_raw(self)
+    }
+
+    pub const fn pow(self, mut e: u64) -> Self {
         let (mut base, mut acc) = (self, Self::ONE);
         while e > 0 {
             if e & 1 == 1 {
-                acc *= base;
+                acc = acc.mul_raw(base);
             }
             base = base.square();
             e >>= 1;
@@ -76,34 +111,39 @@ impl Ext5 {
     }
 
     /// `self^(p^k)`.
-    pub fn frobenius(self, k: usize) -> Self {
-        let m = &frobenius_matrices()[k % 5];
+    pub const fn frobenius(self, k: usize) -> Self {
+        let m = &FROBENIUS_TABLE[k % 5];
         let mut out = [0u128; 5];
-        for (i, ci) in self.0.iter().enumerate() {
-            for (o, mij) in out.iter_mut().zip(&m[i]) {
-                *o += ci.value() as u128 * mij.value() as u128;
+        let mut i = 0;
+        while i < 5 {
+            let ci = self.0[i].value() as u128;
+            let mut o = 0;
+            while o < 5 {
+                out[o] += ci * m[i][o].value() as u128;
+                o += 1;
             }
+            i += 1;
         }
-        Self(out.map(Fp::from_u128))
+        Self(from_u128_arr(out))
     }
 
     /// The norm `N(a) = a * a^p * ... * a^(p^4)`, an element of `F_p`.
-    pub fn norm(self) -> Fp {
+    pub const fn norm(self) -> Fp {
         let conj = self.conjugate_product();
-        (self * conj).0[0]
+        (self.mul_raw(conj)).0[0]
     }
 
     /// `a^(p + p^2 + p^3 + p^4)`.
-    fn conjugate_product(self) -> Self {
+    const fn conjugate_product(self) -> Self {
         let a1 = self.frobenius(1);
-        let a12 = a1 * a1.frobenius(1);
-        a12 * a12.frobenius(2)
+        let a12 = a1.mul_raw(a1.frobenius(1));
+        a12.mul_raw(a12.frobenius(2))
     }
 
     /// `self^-1`, with `0^-1 = 0`.
-    pub fn inverse(self) -> Self {
+    pub const fn inverse(self) -> Self {
         let conj = self.conjugate_product();
-        let n = (self * conj).0[0];
+        let n = (self.mul_raw(conj)).0[0];
         conj.mul_base(n.inverse())
     }
 
@@ -125,30 +165,58 @@ impl Ext5 {
     }
 }
 
-/// Five `u128` accumulators of `a * b` before reduction, each `< 49 p^2 < 2^128`.
+/// Reduce five `u128` limbs to canonical `Fp`.
 #[inline(always)]
-fn mul_unreduced(a: &[Fp; 5], b: &[Fp; 5]) -> [u128; 5] {
-    let a = a.map(|x| x.value());
-    let b = b.map(|x| x.value());
-    let m = |x: u64, y: u64| x as u128 * y as u128;
-    let d = [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2]), m(a[3], b[3]), m(a[4], b[4])];
-    let k = |i: usize, j: usize| m(a[i] + a[j], b[i] + b[j]) - d[i] - d[j];
-    let c0 = d[0];
-    let c1 = k(0, 1);
-    let c2 = k(0, 2) + d[1];
-    let c3 = k(0, 3) + k(1, 2);
-    let c4 = k(0, 4) + k(1, 3) + d[2];
-    let c5 = k(1, 4) + k(2, 3);
-    let c6 = k(2, 4) + d[3];
-    let c7 = k(3, 4);
-    let c8 = d[4];
-    let five = |z: u128| (z << 2) + z;
-    [c0 + five(c5), c1 + c5 + five(c6), c2 + c6 + five(c7), c3 + c7 + five(c8), c4 + c8]
+const fn from_u128_arr(x: [u128; 5]) -> [Fp; 5] {
+    [
+        Fp::from_u128(x[0]),
+        Fp::from_u128(x[1]),
+        Fp::from_u128(x[2]),
+        Fp::from_u128(x[3]),
+        Fp::from_u128(x[4]),
+    ]
 }
 
-/// `frobenius_matrices()[k][i]` is `X^(i p^k)` in the power basis.
-fn frobenius_matrices() -> &'static [[[Fp; 5]; 5]; 5] {
-    static TABLE: [[[Fp; 5]; 5]; 5] = [
+/// Five `u128` accumulators of `a * b` before reduction, each `< 49 p^2 < 2^128`.
+#[inline(always)]
+const fn mul_unreduced(a: &[Fp; 5], b: &[Fp; 5]) -> [u128; 5] {
+    let a = [a[0].value(), a[1].value(), a[2].value(), a[3].value(), a[4].value()];
+    let b = [b[0].value(), b[1].value(), b[2].value(), b[3].value(), b[4].value()];
+    let d0 = a[0] as u128 * b[0] as u128;
+    let d1 = a[1] as u128 * b[1] as u128;
+    let d2 = a[2] as u128 * b[2] as u128;
+    let d3 = a[3] as u128 * b[3] as u128;
+    let d4 = a[4] as u128 * b[4] as u128;
+    let k01 = (a[0] + a[1]) as u128 * (b[0] + b[1]) as u128 - d0 - d1;
+    let k02 = (a[0] + a[2]) as u128 * (b[0] + b[2]) as u128 - d0 - d2;
+    let k03 = (a[0] + a[3]) as u128 * (b[0] + b[3]) as u128 - d0 - d3;
+    let k04 = (a[0] + a[4]) as u128 * (b[0] + b[4]) as u128 - d0 - d4;
+    let k12 = (a[1] + a[2]) as u128 * (b[1] + b[2]) as u128 - d1 - d2;
+    let k13 = (a[1] + a[3]) as u128 * (b[1] + b[3]) as u128 - d1 - d3;
+    let k14 = (a[1] + a[4]) as u128 * (b[1] + b[4]) as u128 - d1 - d4;
+    let k23 = (a[2] + a[3]) as u128 * (b[2] + b[3]) as u128 - d2 - d3;
+    let k24 = (a[2] + a[4]) as u128 * (b[2] + b[4]) as u128 - d2 - d4;
+    let k34 = (a[3] + a[4]) as u128 * (b[3] + b[4]) as u128 - d3 - d4;
+    let c0 = d0;
+    let c1 = k01;
+    let c2 = k02 + d1;
+    let c3 = k03 + k12;
+    let c4 = k04 + k13 + d2;
+    let c5 = k14 + k23;
+    let c6 = k24 + d3;
+    let c7 = k34;
+    let c8 = d4;
+    [
+        c0 + (c5 << 2) + c5,
+        c1 + c5 + (c6 << 2) + c6,
+        c2 + c6 + (c7 << 2) + c7,
+        c3 + c7 + (c8 << 2) + c8,
+        c4 + c8,
+    ]
+}
+
+/// `FROBENIUS_TABLE[k][i]` is `X^(i p^k)` in the power basis.
+const FROBENIUS_TABLE: [[[Fp; 5]; 5]; 5] = [
         [
             [Fp::new(1), Fp::new(0), Fp::new(0), Fp::new(0), Fp::new(0)],
             [Fp::new(0), Fp::new(1), Fp::new(0), Fp::new(0), Fp::new(0)],
@@ -280,21 +348,13 @@ fn frobenius_matrices() -> &'static [[[Fp; 5]; 5]; 5] {
                 Fp::new(1922583971157836779),
             ],
         ],
-    ];
-    &TABLE
-}
+];
 
 impl Add for Ext5 {
     type Output = Self;
     #[inline(always)]
     fn add(self, rhs: Self) -> Self {
-        Self([
-            self.0[0] + rhs.0[0],
-            self.0[1] + rhs.0[1],
-            self.0[2] + rhs.0[2],
-            self.0[3] + rhs.0[3],
-            self.0[4] + rhs.0[4],
-        ])
+        self.add_raw(rhs)
     }
 }
 
@@ -302,13 +362,7 @@ impl Sub for Ext5 {
     type Output = Self;
     #[inline(always)]
     fn sub(self, rhs: Self) -> Self {
-        Self([
-            self.0[0] - rhs.0[0],
-            self.0[1] - rhs.0[1],
-            self.0[2] - rhs.0[2],
-            self.0[3] - rhs.0[3],
-            self.0[4] - rhs.0[4],
-        ])
+        self.sub_raw(rhs)
     }
 }
 
@@ -316,7 +370,7 @@ impl Mul for Ext5 {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
-        Self(mul_unreduced(&self.0, &rhs.0).map(Fp::from_u128))
+        self.mul_raw(rhs)
     }
 }
 
@@ -393,6 +447,17 @@ impl core::iter::Product for Ext5 {
     }
 }
 
+/// The [`limb_kronecker_point`] value, computed at compile time (the arithmetic above is all
+/// `const`): `z = (X/(1+X), X^2/(1+X^2), X^4/(1+X^4))` and `c = 1/((1+X)(1+X^2)(1+X^4))`.
+const LIMB_KRON: ([Ext5; 3], Ext5) = {
+    let x1 = Ext5([Fp::ZERO, Fp::ONE, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
+    let x2 = x1.square();
+    let x4 = x2.square();
+    let (d0, d1, d2) = (Ext5::ONE.add_raw(x1), Ext5::ONE.add_raw(x2), Ext5::ONE.add_raw(x4));
+    let z = [x1.mul_raw(d0.inverse()), x2.mul_raw(d1.inverse()), x4.mul_raw(d2.inverse())];
+    (z, d0.mul_raw(d1).mul_raw(d2).inverse())
+};
+
 /// Point `z in E^3` and scale `c in E` with `eq(z, l) = c * X^l` for every `l in 0..8`, where
 /// `l` is read little-endian as the 3 column-selector bits of a stack of base-field columns.
 ///
@@ -403,15 +468,7 @@ impl core::iter::Product for Ext5 {
 /// `M~(u, z) = c * sum_l X^l L_l~(u) = c * L~(u)`: one multilinear claim on the stack opens the
 /// `E` value `L~(u)` and nothing else.
 pub fn limb_kronecker_point() -> &'static ([Ext5; 3], Ext5) {
-    static KRON: OnceLock<([Ext5; 3], Ext5)> = OnceLock::new();
-    KRON.get_or_init(|| {
-        let x1 = Ext5([Fp::ZERO, Fp::ONE, Fp::ZERO, Fp::ZERO, Fp::ZERO]);
-        let x2 = x1.square();
-        let x4 = x2.square();
-        let (d0, d1, d2) = (Ext5::ONE + x1, Ext5::ONE + x2, Ext5::ONE + x4);
-        let z = [x1 * d0.inverse(), x2 * d1.inverse(), x4 * d2.inverse()];
-        (z, (d0 * d1 * d2).inverse())
-    })
+    &LIMB_KRON
 }
 
 /// `sum a_i b_i` over `E`.

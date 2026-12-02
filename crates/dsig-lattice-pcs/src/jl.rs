@@ -2,6 +2,9 @@
 //! and canonical wide signed bit-packing shared by [`crate::outer_lab`], [`crate::fold_ring71`],
 //! [`crate::prover`], and [`crate::verifier`].
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use dsig_field::fp::Fp;
 use dsig_field::keccak::{DOMAIN_RNG, State, keccak_p12_batch};
 use dsig_field::par;
@@ -14,7 +17,10 @@ pub const JL_ROWS: usize = 256;
 /// passes all of them with probability `p^-JL_COPIES < 2^-182`.
 pub const JL_COPIES: usize = 3;
 /// Widest signed field of a projection or an `l_2`-checked final coefficient on the wire.
-pub const WIDE_MAX_BITS: u32 = 64;
+/// The canonical wide signed bit-packing itself lives in [`crate::golomb_rice`]; re-exported
+/// here so existing `crate::jl` paths keep working.
+pub use crate::golomb_rice::{WIDE_MAX_BITS, final_width};
+pub(crate) use crate::golomb_rice::{pack_wide, unpack_wide};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TailError {
@@ -50,66 +56,6 @@ pub fn ceil_sqrt(x: u128) -> u128 {
 /// projection passed `||p||^2 <= 256 b_sq`.
 pub fn jl_proven_sq(b_sq: u128) -> Option<u128> {
     Some(b_sq.checked_mul(256)?.div_ceil(30))
-}
-
-/// Signed field width a witness is packed at: `bitlen(max |z|) + 1` (at least `2`).
-pub const fn final_width(max_abs: u64) -> u32 {
-    let len = 64 - max_abs.leading_zeros();
-    (if len == 0 { 1 } else { len }) + 1
-}
-
-/// Wide signed packing (up to 64-bit two's complement fields), prefixed with its minimal bit width.
-pub(crate) fn pack_wide(z: &[i64]) -> Option<Vec<u8>> {
-    let max_abs = z.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
-    let width = final_width(max_abs);
-    if width > WIDE_MAX_BITS {
-        return None;
-    }
-    let mask = (1u128 << width) - 1;
-    let mut out = vec![width as u8];
-    let (mut acc, mut n) = (0u128, 0u32);
-    for &v in z {
-        acc |= ((v as i128 as u128) & mask) << n;
-        n += width;
-        while n >= 8 {
-            out.push(acc as u8);
-            acc >>= 8;
-            n -= 8;
-        }
-    }
-    if n > 0 {
-        out.push(acc as u8);
-    }
-    Some(out)
-}
-
-/// Inverse of [`pack_wide`]: `None` on a wrong length, a nonzero pad bit, a width outside
-/// `2..=WIDE_MAX_BITS`, or a width other than the minimal one for the decoded values.
-pub(crate) fn unpack_wide(bytes: &[u8], count: usize) -> Option<Vec<i64>> {
-    let (&width, body) = bytes.split_first()?;
-    let width = width as u32;
-    if !(2..=WIDE_MAX_BITS).contains(&width) || body.len() != count.checked_mul(width as usize)?.div_ceil(8) {
-        return None;
-    }
-    let mask = (1u128 << width) - 1;
-    let shift = 128 - width;
-    let mut out = Vec::with_capacity(count);
-    let mut src = body.iter();
-    let (mut acc, mut n) = (0u128, 0u32);
-    for _ in 0..count {
-        while n < width {
-            acc |= (*src.next()? as u128) << n;
-            n += 8;
-        }
-        out.push((((acc & mask) << shift) as i128 >> shift) as i64);
-        acc >>= width;
-        n -= width;
-    }
-    if acc != 0 || src.next().is_some() {
-        return None;
-    }
-    let max_abs = out.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
-    (final_width(max_abs) == width).then_some(out)
 }
 
 pub(crate) fn norm_sq_i128(p: &[i128]) -> u128 {
@@ -302,7 +248,16 @@ impl JlMatrix {
         let grain = (n_blocks / (par::threads() * 8)).max(1);
         if nb == JL_COPIES {
             #[cfg(target_arch = "x86_64")]
-            let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+            let use_avx2 = {
+                #[cfg(feature = "std")]
+                {
+                    std::arch::is_x86_feature_detected!("avx2")
+                }
+                #[cfg(not(feature = "std"))]
+                {
+                    cfg!(target_feature = "avx2")
+                }
+            };
 
             let sgn = |code: usize, v: Fp| match code {
                 0 => v,

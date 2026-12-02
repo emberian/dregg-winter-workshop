@@ -6,11 +6,16 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = []
-vulkan = ["dep:dsig-vulkan"]
+default = ["std"]
+# Thread-pool parallelism and OS services on top of `alloc`.
+std = ["alloc", "dsig-field/std"]
+# Heap-allocated prover/verifier surfaces (`OuterLab`, CRS, proofs). Without it only the
+# zero-allocator `ring71` core and the Golomb-Rice codec compile, for Solana SBF programs.
+alloc = ["dsig-field/alloc"]
+vulkan = ["std", "dep:dsig-vulkan"]
 
 [dependencies]
-dsig-field = { path = "../dsig-field" }
+dsig-field = { path = "../dsig-field", default-features = false }
 dsig-vulkan = { path = "../dsig-vulkan", optional = true }
 
 [dev-dependencies]

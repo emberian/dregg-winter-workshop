@@ -5,6 +5,8 @@
 //! [`sis_rank_ring71`] so that EVERY matrix satisfies `delta_0 <= 1.0045` (`>= 128`-bit Module-SIS
 //! security) and `beta_2 < p61 / 2` over `Z_{p61}[X] / Phi_71(X)`.
 
+use alloc::vec::Vec;
+
 use dsig_field::fp::P;
 use dsig_field::par;
 use dsig_field::rng::XofRng;

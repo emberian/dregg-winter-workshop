@@ -2,6 +2,9 @@
 //! exact Hamming-weight (`sum w^2`) and range zerocheck (`b(1 - b) = 0` or `w(w - 1)(w + 1) = 0`)
 //! into a single evaluation claim `f(z*) = sumcheck_final`.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::par;

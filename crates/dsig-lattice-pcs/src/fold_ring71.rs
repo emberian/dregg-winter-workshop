@@ -28,6 +28,9 @@
 //!    batched with one uniform `alpha in GF(p61^70)` (`< 2^-4200`) and handed to a single
 //!    [`crate::outer_lab::prove_outer_lab`] / [`crate::outer_lab::verify_outer_lab`] invocation.
 
+use alloc::vec::Vec;
+
+#[cfg(feature = "std")]
 use std::time::Instant;
 
 use dsig_field::fp::{Fp, P};
@@ -888,6 +891,7 @@ pub struct FoldCompressionReport {
 
 /// Benchmark multi-instance `Ring71` folding + ONE `OuterLab` proof against `K` independent
 /// `OuterLab` proofs on real random short witnesses of length `witness_len`.
+#[cfg(feature = "std")]
 pub fn benchmark_fold_vs_separate(
     num_instances: usize,
     witness_len: usize,

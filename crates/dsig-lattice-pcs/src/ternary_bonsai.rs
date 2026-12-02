@@ -23,6 +23,9 @@
 //!    vs `7` byte-primes for `INT8` at `K = 17,408`) and `C_{127}^{(7)}` `TM-HSS` zero-mul local
 //!    share arithmetic across all 48 Gated-DeltaNet layers.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::par;
@@ -494,6 +497,7 @@ pub struct TmHssBonsaiReport {
 
 /// Compute exact `Tier-1 Dark-PoUW` plane & noise budgets comparing `INT8` (`|W| <= 127`) against
 /// `Ternary Bonsai 2.5 27B` (`W in {-1, 0, +1}`, `|W| <= 1`, active density `rho = 2/3`).
+#[cfg(feature = "std")]
 pub fn compute_tier1_bonsai_vs_int8_budgets() -> Vec<Tier1ModeBudget> {
     let build_row = |label: &'static str, k: usize, w_max: u64, w_rms_sq: f64| -> Tier1ModeBudget {
         let act_max = 127u64;

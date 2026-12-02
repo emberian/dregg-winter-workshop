@@ -6,6 +6,10 @@
 //! carries, level by level from the leaves up and left to right within a level, only the siblings
 //! the verifier cannot recompute from an already-opened partner.
 
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 use crate::field::Field;
 use crate::keccak::{
     DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, DOMAIN_SALTED_LEAF, Digest, Digest32, Sponge, hash_node, hash_nodes_batch,

@@ -6,6 +6,10 @@
 //! Variables bind little-endian (variable `0` first, folding adjacent pairs `(v[2j], v[2j+1])`).
 
 use crate::field::{Field, FromXof};
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 use crate::par;
 use crate::poly::{eq_table, fold, interpolate_at};
 use crate::transcript::Transcript;

@@ -19,6 +19,9 @@
 //! ([`commit_slices_tiled_int16`], [`commit_slices_tiled_int8`]) bound peak RAM to `< 20 MiB`
 //! regardless of `cols`. Their outputs agree bit for bit with the NTT used by `commit_fp`.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use dsig_field::fp::{Fp, P};
 use dsig_field::par;
 
@@ -38,12 +41,42 @@ pub const A16_PLANES: usize = 4;
 pub const S16_MAX_ABS: i64 = 1 << 10;
 /// `k`-pairs accumulated in `i32` before flushing to `i64`: each pair adds at most
 /// `2 * 2^15 * 2^10 = 2^26`, so `24` pairs stay below `2^30.6 < 2^31`.
+/// Used only by the `x86_64`/`aarch64` kernels.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const PAIR_FLUSH: usize = 24;
 
 /// Default column tile width (in `Ring71` elements) for streaming [`commit_slices_tiled_int16`].
 const TILE_COLS_16: usize = 32;
 /// Default column tile width (in `Ring71` elements) for streaming [`commit_slices_tiled_int8`].
 const TILE_COLS_8: usize = 16;
+
+/// AVX-512 VNNI availability: runtime probe under `std`, compile-time `target_feature`s without.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx512vnni() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_x86_feature_detected!("avx512vnni") && std::arch::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(all(target_feature = "avx512vnni", target_feature = "avx512f"))
+    }
+}
+
+/// AVX-VNNI availability: runtime probe under `std`, compile-time `target_feature`s without.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avxvnni() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_x86_feature_detected!("avxvnni") && std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(all(target_feature = "avxvnni", target_feature = "avx2"))
+    }
+}
 
 /// SIMD kernels, in the order [`Kernel::best`] prefers them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,15 +92,9 @@ impl Kernel {
         match self {
             Kernel::Scalar => true,
             #[cfg(target_arch = "x86_64")]
-            Kernel::Avx512Vnni => {
-                std::arch::is_x86_feature_detected!("avx512vnni")
-                    && std::arch::is_x86_feature_detected!("avx512f")
-            }
+            Kernel::Avx512Vnni => has_avx512vnni(),
             #[cfg(target_arch = "x86_64")]
-            Kernel::AvxVnni => {
-                std::arch::is_x86_feature_detected!("avxvnni")
-                    && std::arch::is_x86_feature_detected!("avx2")
-            }
+            Kernel::AvxVnni => has_avxvnni(),
             #[cfg(target_arch = "aarch64")]
             Kernel::Neon => true,
             #[cfg(not(target_arch = "x86_64"))]
@@ -533,6 +560,7 @@ fn gemm16_scalar(a: &[i16], m_rows: usize, kp: usize, b: &[i16], n_cols: usize, 
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
+    use alloc::vec::Vec;
     use core::arch::x86_64::*;
 
     use super::{PAIR_FLUSH, QUAD_FLUSH};
@@ -759,6 +787,7 @@ mod x86 {
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64 {
+    use alloc::vec::Vec;
     use core::arch::aarch64::*;
 
     use super::{PAIR_FLUSH, QUAD_FLUSH};
@@ -774,7 +803,11 @@ mod aarch64 {
         m0: usize,
         out: &mut [i64],
     ) {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
+        #[cfg(feature = "std")]
+        let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
+        #[cfg(not(feature = "std"))]
+        let dotprod = cfg!(target_feature = "dotprod");
+        if dotprod {
             unsafe { gemm8_dotprod(a, m_rows, kq, b, n_cols, m0, out) }
         } else {
             super::gemm8_scalar(a, m_rows, kq, b, n_cols, m0, out)

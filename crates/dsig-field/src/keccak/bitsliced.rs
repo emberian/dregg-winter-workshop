@@ -5,9 +5,11 @@
 //! the share-wise permutation of the threshold signer, where a word is one bit of the state
 //! across 64 parallel instances and every linear step is a word permutation or XOR.
 
-use std::sync::OnceLock;
-
 use super::{PI_SRC, RHO, State};
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 
 /// Bits of a `Keccak-f[1600]` state.
 pub const STATE_BITS: usize = 1600;
@@ -27,33 +29,41 @@ pub struct Maps {
     pub prev2: [u16; STATE_BITS],
 }
 
-pub fn maps() -> &'static Maps {
-    static MAPS: OnceLock<Maps> = OnceLock::new();
-    MAPS.get_or_init(|| {
-        let mut m = Maps {
-            rho_pi_src: [0; STATE_BITS],
-            next1: [0; STATE_BITS],
-            next2: [0; STATE_BITS],
-            prev1: [0; STATE_BITS],
-            prev2: [0; STATE_BITS],
-        };
-        for y in 0..5 {
-            for x in 0..5 {
-                let lane = x + 5 * y;
-                let src = PI_SRC[lane];
-                let rot = RHO[src] as usize;
-                for z in 0..64 {
-                    let j = 64 * lane + z;
-                    m.rho_pi_src[j] = (64 * src + (z + 64 - rot) % 64) as u16;
-                    m.next1[j] = (64 * ((x + 1) % 5 + 5 * y) + z) as u16;
-                    m.next2[j] = (64 * ((x + 2) % 5 + 5 * y) + z) as u16;
-                    m.prev1[j] = (64 * ((x + 4) % 5 + 5 * y) + z) as u16;
-                    m.prev2[j] = (64 * ((x + 3) % 5 + 5 * y) + z) as u16;
-                }
+/// The [`maps`] value, computed at compile time.
+const MAPS: Maps = {
+    let mut m = Maps {
+        rho_pi_src: [0; STATE_BITS],
+        next1: [0; STATE_BITS],
+        next2: [0; STATE_BITS],
+        prev1: [0; STATE_BITS],
+        prev2: [0; STATE_BITS],
+    };
+    let mut y = 0;
+    while y < 5 {
+        let mut x = 0;
+        while x < 5 {
+            let lane = x + 5 * y;
+            let src = PI_SRC[lane];
+            let rot = RHO[src] as usize;
+            let mut z = 0;
+            while z < 64 {
+                let j = 64 * lane + z;
+                m.rho_pi_src[j] = (64 * src + (z + 64 - rot) % 64) as u16;
+                m.next1[j] = (64 * ((x + 1) % 5 + 5 * y) + z) as u16;
+                m.next2[j] = (64 * ((x + 2) % 5 + 5 * y) + z) as u16;
+                m.prev1[j] = (64 * ((x + 4) % 5 + 5 * y) + z) as u16;
+                m.prev2[j] = (64 * ((x + 3) % 5 + 5 * y) + z) as u16;
+                z += 1;
             }
+            x += 1;
         }
-        m
-    })
+        y += 1;
+    }
+    m
+};
+
+pub fn maps() -> &'static Maps {
+    &MAPS
 }
 
 /// `pi(rho(theta(a)))`, the linear part of a round.
@@ -133,6 +143,7 @@ pub fn pack(states: &[State]) -> Block {
 }
 
 /// The first `count` states of a block.
+#[cfg(feature = "alloc")]
 pub fn unpack(blk: &Block, count: usize) -> Vec<State> {
     assert!(count <= 64);
     let mut out = vec![[0u64; 25]; count];

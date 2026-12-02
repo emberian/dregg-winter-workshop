@@ -6,6 +6,9 @@
 //!   `[-1023, 1024]` and commit via the SIMD `int16` Ajtai GEMM ([`crate::ajtai_int8`]) by default,
 //!   matching the reference CRT/NTT path bit for bit.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use dsig_field::fp::Fp;
 use dsig_field::par;
 use dsig_field::rng::XofRng;

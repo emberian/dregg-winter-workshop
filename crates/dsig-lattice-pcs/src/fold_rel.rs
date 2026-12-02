@@ -12,6 +12,9 @@
 //! merged JL + trace equations `<l_tr[t], W_1> = tr_rings[t]`) are batched into ONE `Ring71`
 //! linear form using powers of one uniform `alpha in Ring71 = GF(p61^70)`.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::par;

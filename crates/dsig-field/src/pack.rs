@@ -9,6 +9,8 @@
 
 use crate::ext5::Ext5;
 use crate::fp::Fp;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 
 /// Exact bit width of a canonical [`Fp`] element (`ceil(log2(P)) = 61`).
 pub const FP_BITS: u32 = 61;
@@ -16,6 +18,7 @@ pub const FP_BITS: u32 = 61;
 pub const EXT5_BITS: u32 = 5 * FP_BITS;
 
 /// Append-only canonical bitstream writer.
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug, Default)]
 pub struct BitWriter {
     bytes: Vec<u8>,
@@ -23,6 +26,7 @@ pub struct BitWriter {
     bits: u32,
 }
 
+#[cfg(feature = "alloc")]
 impl BitWriter {
     pub fn new() -> Self {
         Self::default()
@@ -179,11 +183,13 @@ impl<'a> BitReader<'a> {
         ]))
     }
 
+    #[cfg(feature = "alloc")]
     pub fn take_fps(&mut self) -> Option<Vec<Fp>> {
         let n = self.take_count(u64::from(FP_BITS))?;
         (0..n).map(|_| self.take_fp()).collect()
     }
 
+    #[cfg(feature = "alloc")]
     pub fn take_exts(&mut self) -> Option<Vec<Ext5>> {
         let n = self.take_count(u64::from(EXT5_BITS))?;
         (0..n).map(|_| self.take_ext()).collect()
