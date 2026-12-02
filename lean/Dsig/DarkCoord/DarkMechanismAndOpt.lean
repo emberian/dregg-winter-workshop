@@ -10,10 +10,12 @@ optimization verification layer built on `Dsig.Piop.Ir`:
    - `GuardedHole` and `GuardedHolePort` bind frozen capability shapes and salted payload openings
      to full-width `WideAnchor` commitments (`shapeAnchor`, `valueCommit`) and declared public
      leakage manifests (`LeakView`), with executable verifiers `checkFillPort` and `checkConsumePort`.
-   - Layer-1 ideal-oracle theorems (`port_join_ideal`, `composePort_ideal`, `consume_confined_once_ideal`)
-     prove unconditional agreement and replay rejection, while Layer-2 computable `Type`-valued
-     extractors (`extractPortJoin`, `extractComposePort`, `classifyConsumeReplay`) return explicit
-     `ConcreteCollision` pairs in `Type` rather than classical `Prop`-disjuncts.
+   - Layer-1 collision-free-trace theorems (`port_join_ideal`, `composePort_ideal`,
+     `consume_confined_once_ideal`) prove unconditional agreement and replay rejection under an
+     explicit observed-transcript no-collision hypothesis (`¬ HasHashCollision`), while Layer-2
+     computable `Type`-valued extractors (`extractPortJoin`, `extractComposePort`,
+     `classifyConsumeReplay`) return explicit `ConcreteCollision` pairs in `Type` rather than
+     classical `Prop`-disjuncts.
 2. **Wash-Invariant Scoring, Solvency Peak Bounds, and Carathéodory No-Dutch-Book Hulls**:
    - `scoreV2Q_wash_invariant` (`tooth_scoreV1_wash_inflates`), `P_SOLV_01`, and `hull_no_dutch_book`.
 3. **Succinct $O(m \cdot (N + m))$ Nested Dual-Face `lexMin` Clearing (`LexMinFaceCert`)**:
@@ -110,25 +112,39 @@ def extractPortJoin {Y : Type} [DecidableEq Y]
   else
     .freezeCollision ⟨h, h', hh, l.1.trans r.1.symm⟩
 
-/-- **Layer-1 Ideal Port Join (`port_join_ideal`)**:
-    Against ideal / binding `freeze` and `commit` tables, two openings of `port` agree identically
-    on `(h, v, y)` with zero collision disjunct. -/
+/-- Explicit hash-collision event on a finite observed transcript `trace : List α`:
+two distinct observed inputs in `trace` collide under `H`. Replaces provably-`False` global
+injectivity hypotheses for compressing commitment maps `→ WideAnchor`. -/
+def HasHashCollision {α β : Type} (H : α → β) (trace : List α) : Prop :=
+  ∃ a ∈ trace, ∃ b ∈ trace, a ≠ b ∧ H a = H b
+
+/-- **Layer-1 No-Collision Port Join (`port_join_ideal`)**:
+    Whenever neither `freeze` nor `commit` exhibits a collision on the observed opening pair
+    `[h, h']` / `[(h, v, s, y), (h', v', t, z)]`, two openings of `port` agree identically on
+    `(h, v, y)` with zero collision disjunct. -/
 theorem port_join_ideal {Y : Type} [DecidableEq Y]
     {freeze : GuardedHole → WideAnchor}
     {commit : PortCommitInput Y → WideAnchor}
-    (hFreezeInj : ∀ a b, freeze a = freeze b → a = b)
-    (hCommitValInj : ∀ a b, commit a = commit b → a.2.2.2 = b.2.2.2)
     {port : GuardedHolePort}
     {h h' : GuardedHole} {v v' : LeakView} {s t : Nat} {y z : Y}
+    (hNoFreezeColl : ¬ HasHashCollision freeze [h, h'])
+    (hNoCommitColl : ¬ HasHashCollision commit [(h, v, s, y), (h', v', t, z)])
     (l : OpensPort freeze commit port h v s y)
     (r : OpensPort freeze commit port h' v' t z) :
     h = h' ∧ v = v' ∧ y = z := by
-  match extractPortJoin l r with
-  | .matched hh hv hy => exact ⟨hh, hv, hy⟩
-  | .freezeCollision col => exact False.elim (col.ne (hFreezeInj col.fst col.snd col.eq_digest))
-  | .commitCollision col =>
-    have hyEq : y = z := hCommitValInj (h, v, s, y) (h', v', t, z) (l.2.2.trans r.2.2.symm)
-    exact ⟨hFreezeInj h h' (l.1.trans r.1.symm), l.2.1.trans r.2.1.symm, hyEq⟩
+  by_cases hh : h = h'
+  · by_cases hy : y = z
+    · exact ⟨hh, l.2.1.trans r.2.1.symm, hy⟩
+    · exfalso
+      apply hNoCommitColl
+      refine ⟨(h, v, s, y), List.mem_cons_self, (h', v', t, z),
+        List.mem_cons_of_mem _ List.mem_cons_self, ?_, l.2.2.trans r.2.2.symm⟩
+      intro hEq
+      exact hy (congrArg (fun p => p.2.2.2) hEq)
+  · exfalso
+    apply hNoFreezeColl
+    exact ⟨h, List.mem_cons_self, h', List.mem_cons_of_mem _ List.mem_cons_self,
+      hh, l.1.trans r.1.symm⟩
 
 /-- `Type`-valued two-leg port composition outcome. -/
 inductive ComposePortOutcome {Y : Type}
@@ -164,22 +180,22 @@ def extractComposePort {Y : Type} [DecidableEq Y]
   | .freezeCollision col => .freezeCollision col
   | .commitCollision col => .commitCollision col
 
-/-- **Layer-1 Ideal Two-Leg Port Composition (`composePort_ideal`)**. -/
+/-- **Layer-1 No-Collision Two-Leg Port Composition (`composePort_ideal`)**. -/
 theorem composePort_ideal {Y : Type} [DecidableEq Y]
     {freeze : GuardedHole → WideAnchor}
     {commit : PortCommitInput Y → WideAnchor}
-    (hFreezeInj : ∀ a b, freeze a = freeze b → a = b)
-    (hCommitValInj : ∀ a b, commit a = commit b → a.2.2.2 = b.2.2.2)
     (expectedShapeAnchor : WideAnchor)
     (port : GuardedHolePort)
     (hAnchor : port.shapeAnchor = expectedShapeAnchor)
     (F G : GuardedHole → Y → Prop)
     {h h' : GuardedHole} {v v' : LeakView} {s t : Nat} {y z : Y}
+    (hNoFreezeColl : ¬ HasHashCollision freeze [h, h'])
+    (hNoCommitColl : ¬ HasHashCollision commit [(h, v, s, y), (h', v', t, z)])
     (left : OpensPort freeze commit port h v s y)
     (right : OpensPort freeze commit port h' v' t z)
     (fl : F h y) (gr : G h' z) :
     freeze h = expectedShapeAnchor ∧ h = h' ∧ y = z ∧ F h y ∧ G h y := by
-  obtain ⟨rfl, _, rfl⟩ := port_join_ideal hFreezeInj hCommitValInj left right
+  obtain ⟨rfl, _, rfl⟩ := port_join_ideal hNoFreezeColl hNoCommitColl left right
   exact ⟨left.1.trans hAnchor, rfl, rfl, fl, gr⟩
 
 /-- Executable late-fill checker enforcing shape-anchor binding, declared `LeakView` projection,
@@ -284,18 +300,27 @@ def classifyConsumeReplay {Y : Type} {vm : PortInterpreter Y}
         (consume_footprint_confined ok).1.1.trans
           (consume_footprint_confined hReplay).1.1.symm⟩
 
-/-- **Layer-1 Ideal One-Shot Replay Rejection (`consume_confined_once_ideal`)**. -/
+/-- **Layer-1 No-Collision One-Shot Replay Rejection (`consume_confined_once_ideal`)**. -/
 theorem consume_confined_once_ideal {Y : Type} {vm : PortInterpreter Y}
-    (hFreezeInj : ∀ a b, vm.freeze a = vm.freeze b → a = b)
     {expectedShapeAnchor expectedPreRoot : WideAnchor}
     {port : GuardedHolePort} {h h' : GuardedHole}
+    (hNoFreezeColl : ¬ HasHashCollision vm.freeze [h, h'])
     {sender now salt : Nat} {value : Y} {before after : List Nat} {writes : List (Nat × Nat)}
     (ok : checkConsumePort vm expectedShapeAnchor expectedPreRoot port h sender now salt value before after writes = true)
     (sender' time' salt' : Nat) (value' : Y) (next : List Nat) (effects : List (Nat × Nat)) :
     checkConsumePort vm expectedShapeAnchor expectedPreRoot port h' sender' time' salt' value' after next effects = false := by
-  match classifyConsumeReplay ok h' sender' time' salt' value' next effects with
-  | .inl ⟨hFalse⟩ => exact hFalse
-  | .inr col => exact False.elim (col.ne (hFreezeInj col.fst col.snd col.eq_digest))
+  cases hReplay : checkConsumePort vm expectedShapeAnchor expectedPreRoot port h' sender' time' salt' value' after next effects with
+  | false => rfl
+  | true =>
+    exfalso
+    by_cases hh : h = h'
+    · obtain ⟨_, _, _, hAfter⟩ := consume_footprint_confined ok
+      rw [← hh, hAfter] at hReplay
+      simp only [checkConsumePort, checkFillPort, Bool.and_eq_true, decide_eq_true_eq] at hReplay
+      exact hReplay.1.1.1.2.1.2 List.mem_cons_self
+    · apply hNoFreezeColl
+      exact ⟨h, List.mem_cons_self, h', List.mem_cons_of_mem _ List.mem_cons_self, hh,
+        (consume_footprint_confined ok).1.1.trans (consume_footprint_confined hReplay).1.1.symm⟩
 
 #tooth tooth_spliced_or_leaky_port_rejected :
     let h : GuardedHole := {

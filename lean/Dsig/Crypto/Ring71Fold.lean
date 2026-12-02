@@ -2,11 +2,12 @@ import Dsig.Crypto.OuterLabSound
 import Dsig.Tactics
 
 /-!
-# `Dsig.Crypto.Ring71Fold` — Multi-Instance `Ring71` Folding, Cyclo Additive Norm Growth & JL `l_2` Extraction Soundness
+# `Dsig.Crypto.Ring71Fold` — Multi-Instance `Ring71` Folding, Cyclo Additive Norm Growth & Conditional Residual Norm Bounds
 
-Mechanizes `crates/dsig-lattice-pcs/src/fold_ring71.rs` over `Ring71 = Z_{p61}[X] / Phi_71(X) = K m71`,
-combining Cyclo-style asymmetric `c_0 = 1` folding (`ePrint 2026/359`) with pre-fold Johnson–Lindenstrauss
-`l_2`-norm control (`ePrint 2026/721` + `[BS23]` Lemma 2.2) before invoking `OuterLab`:
+Mechanizes the algebraic folding identities, Schwartz–Zippel soundness, and conditional witness
+norm-control bounds of `crates/dsig-lattice-pcs/src/fold_ring71.rs` over
+`Ring71 = Z_{p61}[X] / Phi_71(X) = K m71`, combining Cyclo-style asymmetric `c_0 = 1` folding
+(`ePrint 2026/359`) with pre-fold Johnson–Lindenstrauss `l_2`-norm checks before invoking `OuterLab`:
 
 1. **Shared-Lane (`FoldMode::SharedLane`) Linear Folding (`sharedLane_fold_sz_28_9_sound`)**:
    Proves the exact linear residual identity for `K` instances sharing lane `l` with `c_0 = 1, c_1..c_{K-1} ∈ C_{28, 9}`
@@ -23,17 +24,33 @@ combining Cyclo-style asymmetric `c_0 = 1` folding (`ePrint 2026/359`) with pre-
 4. **Pre-Fold Per-Instance 3-Copy JL Norm-Control Binding (`fold_jl_3copy_instance_sound`)**:
    Proves that forging an instance's JL projection `p_i ≠ Pi w_i (mod p61)` or its trace element
    `v_{i,t} ≠ <l_{JL,t}, w_i>` succeeds with probability at most `1 / p61^3 < 2^-182`.
-5. **Slack-Free Multi-Instance Extraction Residual (`multi_fold_residual_bound`) & Cyclo Additive Growth (`cyclo_additive_norm_growth`)**:
-   - Proves over `Z[X] / (X^71 - 1)` lifts (using `C_{28, 9}`'s proved `||c||_1 = 46`) that the Module-SIS
-     kernel residual `z - (w_0 + Σ_{b=1}^{K-1} c_b w_b)` has lift squared norm at most
-     `multiFoldSisBoundSq K inBoundSq foldBoundSq = (B_ext + (1 + (K - 1) * 46) * U_in)^2` with ZERO
-     `(c - c')^-1` challenge-difference slack.
-   - Proves Cyclo's sequential additive norm bound: after `T` steps `w_{s+1} = w_s + c_s w_in` (`c_s ∈ C_{28, 9}`),
-     `||w_T||_2 ≤ B_0 + T * 46 * B_in` (linear in `T`, vs exponential `46^T`).
+5. **Conditional Witness-Residual Norm Control (`multi_fold_residual_bound`), Cyclo Additive Growth
+   (`cyclo_additive_norm_growth`), and Explicit Ajtai Extraction Boundary**:
+   - **What IS proved**: GIVEN pre-existing short integer lifts `w_0, ..., w_{K-1}` (bounded by
+     `jlProvenSq inBoundSq`) and a short folded lift `z` (bounded by `jlProvenSq foldBoundSq`),
+     Young's convolution inequality + Minkowski's triangle inequality over `Z[X] / (X^71 - 1)`
+     (using `||c_b||_1 = 46` for `c_b ∈ C_{28, 9}`) prove that the residual
+     `e := z - (w_0 + Σ_{b=1}^{K-1} c_b w_b)` satisfies
+     `sqVec n 71 e ≤ multiFoldSisBoundSq K inBoundSq foldBoundSq = (B_ext + (1 + (K - 1) * 46) * U_in)^2`.
+     Likewise, after `T` sequential asymmetric folds `w_{s+1} = w_s + c_s w_in`,
+     `||w_T||_2 ≤ B_0 + T * 46 * B_in` (additive in `T`, vs multiplicative `46^T`).
+   - **Explicit Extraction Boundary vs. Cyclo (`ePrint 2026/359`) / LatticeFold (`ePrint 2024/257`)**:
+     This module does **NOT** prove knowledge-sound extraction of short integer witnesses
+     `w_0, ..., w_{K-1}` from unextracted Ajtai commitments `t_0, ..., t_{K-1}`! Rewinding `K`
+     accepting transcripts over `C_{28, 9} ⊆ GF(p61^70)` and inverting the `K × K` challenge matrix
+     over `GF(p61^70)` recovers only mod-`p61` vectors (to which modular JL over `Z` does not apply
+     without an a priori short lift), while clearing denominators over `Z[X]/(X^71 - 1)` multiplies
+     by `det(C) ~ 46^K` which already exceeds `p61` at `K = 12` (`p61 < 46^12`) and whose squared
+     blowup exceeds `maxBetaSq71` at `K = 12` and `K = 16` (`rewinding_det_exceeds_p61_barrier`),
+     destroying Module-SIS binding. Full unextracted Ajtai
+     knowledge soundness requires an additional decomposition / small-invertible-difference relaxed
+     opening layer (as in LatticeFold / LatticeFold+ / Cyclo) or an external witness extractor
+     supplying bounded lifts `w_0..w_{K-1}` prior to folding.
 6. **Deployed `K = 2, 4, 8, 16` Folding Plans (`deployed_fold_plans_verified`) & Falsifiers**:
-   Kernel-checks `delta_0 ≤ 1.0045` (`>= 128`-bit Module-SIS) and no-wraparound `< (p61/2)^2` on the exact
-   plans matching `fold_ring71.rs` at `n = 256` (`K = 2, 4, 8, 16`) and `n = 1024` (`K = 16`), plus
-   descriptive falsifiers and `#guard_msgs in #audit_iacr_theorems`.
+   Kernel-checks `delta_0 ≤ 1.0045` (`>= 128`-bit Module-SIS) and no-wraparound `< (p61/2)^2` on the
+   conditional pre-extracted residual bound `multiFoldSisBoundSq` matching `fold_ring71.rs` at
+   `n = 256` (`K = 2, 4, 8, 16`) and `n = 1024` (`K = 16`), plus descriptive falsifiers,
+   `rewinding_det_exceeds_p61_barrier`, and `#guard_msgs in #audit_iacr_theorems`.
 -/
 
 namespace Dsig.Crypto.Ring71Fold
@@ -582,7 +599,7 @@ theorem fold_jl_3copy_instance_sound (m : Nat) (pMod piUMod : List Fp61)
    p61_cube_gt_2_182,
    deg2_gamma_batch_sound errRest errTrace htr S hS⟩
 
-/-! ## 5. Exact Multi-Instance Extraction Norm Bound & Cyclo Additive Norm Growth -/
+/-! ## 5. Conditional Witness-Residual Norm Control, Cyclo Additive Growth & Extraction Boundary -/
 
 section NormBounds
 
@@ -639,12 +656,15 @@ private theorem sqVec_conv_le_sq (n : Nat) (c : Nat → Int) (L V : Int) (hL : 0
     Int.mul_le_mul hle hle hnn (Int.mul_nonneg hL hV)
   exact Int.le_trans hm hsq
 
-/-- **Slack-free multi-instance extraction residual norm bound (`fold_ring71.rs::multi_fold_sis_bound_sq`).**
-Given `K ≥ 1` JL-bounded input witnesses `w_0, ..., w_{K-1}` (`sqVec n 71 (w b) ≤ jlProvenSq inBoundSq`),
-an extracted folded witness `z` (`sqVec n 71 z ≤ jlProvenSq foldBoundSq`), and folding challenges
-`c_0 = 1`, `c_1, ..., c_{K-1} ∈ C_{28, 9}` (`||c_b||_1 = 46`), the Module-SIS commitment kernel
-residual `e := z - (w_0 + Σ_{b=1}^{K-1} c_b * w_b)` satisfies
-`sqVec n 71 e ≤ multiFoldSisBoundSq K inBoundSq foldBoundSq` with ZERO `(c - c')^-1` slack. -/
+/-- **Conditional multi-instance residual norm bound (`fold_ring71.rs::multi_fold_sis_bound_sq`).**
+**Scope & Extraction Boundary**: This theorem assumes pre-existing short integer lifts
+`w_0, ..., w_{K-1}` (`hw : ∀ b < k, sqVec n 71 (w b) ≤ jlProvenSq inBoundSq`) and a short folded
+lift `z` (`hz : sqVec n 71 z ≤ jlProvenSq foldBoundSq`), with folding challenges `c_0 = 1` and
+`c_1, ..., c_{K-1} ∈ C_{28, 9}` (`||c_b||_1 = 46`). Under those explicit pre-extraction norm
+hypotheses, Young's inequality + Minkowski's triangle inequality over `Z[X]/(X^71 - 1)` yield
+`sqVec n 71 (z - (w_0 + Σ_{b=1}^{K-1} c_b * w_b)) ≤ multiFoldSisBoundSq k inBoundSq foldBoundSq`.
+This does NOT construct an Ajtai extractor for unextracted commitments (see
+`rewinding_det_exceeds_p61_barrier` below). -/
 theorem multi_fold_residual_bound (n k : Nat) (hk : 1 ≤ k) (inBoundSq foldBoundSq : Nat)
     (cRaw : Nat → List Int)
     (hc0 : ∀ i, i < 71 → (if i = 0 then (1 : Int) else 0) = lift71 (cRaw 0) i)
@@ -817,8 +837,10 @@ def deployedFold_n256_k16 : FoldPlanSpec := mkFoldPlanSpec 16 256 4
 def deployedFold_n1024_k16 : FoldPlanSpec := mkFoldPlanSpec 16 1024 4
 
 /-- **All five deployed `Ring71` multi-instance folding plans (`K = 2, 4, 8, 16` at `n = 256`
-and `K = 16` at `n = 1024`) pass exact extraction norm, no-wraparound, and `delta_0 ≤ 1.0045`
-(`>= 128`-bit Module-SIS) verification in the Lean kernel.** -/
+and `K = 16` at `n = 1024`) pass conditional pre-extracted residual norm, no-wraparound, and
+`delta_0 ≤ 1.0045` (`>= 128`-bit Module-SIS) verification in the Lean kernel.**
+(Applies conditionally to pre-extracted short witnesses satisfying `multi_fold_residual_bound`;
+not an unextracted Ajtai knowledge-extraction proof.) -/
 theorem deployed_fold_plans_verified :
     foldPlanSoundnessCheck deployedFold_n256_k2 = true ∧
     foldPlanSoundnessCheck deployedFold_n256_k4 = true ∧
@@ -854,22 +876,40 @@ theorem cyclo_additive_strictly_below_multiplicative :
     cycloSequentialBound 1 1 8 = 369 ∧ cycloSequentialBound 1 1 8 * 10 ^ 10 < 46 ^ 8 := by
   decide
 
+/-- **Extraction-Boundary Barrier (`rewinding_det_exceeds_p61_barrier`)**:
+Why `multi_fold_residual_bound` does NOT yield a slack-free Ajtai extractor from unextracted
+commitments via naive `K`-transcript rewinding over `C_{28, 9}` (`||c||_1 = 46`):
+1. Clearing denominators via Cramer's rule over `Z[X]/(X^71 - 1)` incurs determinant/adjugate norm
+   growth up to `46^K`, which already exceeds the modulus `p61 = 2^61 - 2^54 + 1` at `K = 12`
+   (`p61 < 46^12`), and its squared norm blowup `(46^K)^2` exceeds the no-wraparound Module-SIS
+   ceiling `maxBetaSq71 = (p61 / 2)^2` at both `K = 12` and deployed `K = 16`
+   (`maxBetaSq71 < (46^16)^2`).
+2. Inverting the `K × K` challenge matrix over `GF(p61^70)` instead produces arbitrary mod-`p61`
+   vectors to which modular JL over `Z` cannot be applied without an independent short lift.
+Genuine unextracted Ajtai extraction therefore requires either a LatticeFold/Cyclo-style
+decomposition + small-invertible-difference relaxed opening layer, or an external witness
+extractor supplying short lifts `w_0..w_{K-1}` prior to folding. -/
+theorem rewinding_det_exceeds_p61_barrier :
+    p61 < 46 ^ 12 ∧ maxBetaSq71 < (46 ^ 12) ^ 2 ∧ maxBetaSq71 < (46 ^ 16) ^ 2 := by
+  decide +kernel
+
 end DeployedFoldPlans
 
 /-! ## 7. Compile-Time IACR Axiom & Vacuity Audit -/
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_linear_identity | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_sz_28_9_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.hetero_fold_poly_identity | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.hetero_fold_multivar_28_9_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.batchFoldedRelation_dot_sub_rhs | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.batchFoldedRelation_rlc_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.fold_jl_3copy_instance_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.multi_fold_residual_bound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.cyclo_additive_norm_growth | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.deployed_fold_plans_verified | axioms: [propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.insufficient_fold_sis_rank_rejected | axioms: [propext] | vacuity: clean | named_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_linear_identity | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_sz_28_9_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.hetero_fold_poly_identity | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.hetero_fold_multivar_28_9_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.batchFoldedRelation_dot_sub_rhs | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.batchFoldedRelation_rlc_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.fold_jl_3copy_instance_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.multi_fold_residual_bound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.cyclo_additive_norm_growth | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.deployed_fold_plans_verified | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.insufficient_fold_sis_rank_rejected | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.rewinding_det_exceeds_p61_barrier | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [
@@ -883,7 +923,8 @@ info: [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_linear_identity |
   multi_fold_residual_bound,
   cyclo_additive_norm_growth,
   deployed_fold_plans_verified,
-  insufficient_fold_sis_rank_rejected
+  insufficient_fold_sis_rank_rejected,
+  rewinding_det_exceeds_p61_barrier
 ]
 
 end Dsig.Crypto.Ring71Fold

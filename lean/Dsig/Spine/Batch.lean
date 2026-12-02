@@ -1556,12 +1556,14 @@ theorem infeasible_binPcs_qrom128_from_60 (bitVars queries : Nat) (h60 : 60 ≤ 
   exact Frac.not_le_of_lt (of_decide_eq_true qrom_floor_check) (Frac.le_trans henvFloor hle)
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_qrom128_sound | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_classical128_sound | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.infeasible_binPcs_qrom128_from_60 | axioms: [Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.Spine.binPcs_opening_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 9 | pred_hyps: [Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.Claim.Holds, param:merkleCollision]
+[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_qrom128_sound | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_classical128_sound | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.infeasible_binPcs_qrom128_from_60 | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 -/
 #guard_msgs in
 #audit_iacr_theorems [
+  binPcs_opening_sound,
   deployed_binPcs_qrom128_sound,
   deployed_binPcs_classical128_sound,
   infeasible_binPcs_qrom128_from_60

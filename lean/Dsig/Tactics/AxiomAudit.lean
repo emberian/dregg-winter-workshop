@@ -20,7 +20,10 @@ theorem declaration in Lean's compiled environment and hard-fails if:
      (`fun ... h => h`, `fun ... h => h.1`, `True.intro`).
 
 Passing theorems emit a deterministic single-line certificate (pinnable via `#guard_msgs`)
-reporting exact sorted axioms and any named literature hypotheses (`**Named hypothesis`).
+reporting exact sorted axioms, the total count of `Prop`-typed premises (`prop_hyps`), and EVERY
+non-core `Prop`-valued predicate constant or abstract `Prop`/predicate parameter appearing anywhere
+inside those premises (`pred_hyps`, inspected directly in `MetaM` without any docstring substring
+magic).
 -/
 
 namespace Dsig.Tactics.AxiomAudit
@@ -29,6 +32,14 @@ open Lean Meta Elab Command
 
 /-- The only axioms permitted in IACR / AFP-grade kernel-checked theorems. -/
 def standardAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
+
+/-- Core logical, equality, order, divisibility, and membership predicates that represent standard
+    mathematical relations rather than custom domain/literature assumptions. Everything else in a
+    `Prop`-typed premise (including docstring-free custom predicates, predicates hidden under
+    `∀`/`∃`/`¬`/`∧`/`∨`/`↔`, and free `Prop`/predicate variables) is reported in `pred_hyps`. -/
+def corePropPrimitives : List Name :=
+  [ ``Eq, ``Ne, ``HEq, ``LE.le, ``LT.lt, ``GE.ge, ``GT.gt,
+    ``Membership.mem, ``Dvd.dvd, ``List.Nodup, ``True, ``False ]
 
 /-- Recursively split a `Prop` expression on `And` into its atomic conjuncts. -/
 private partial def splitConj (e : Expr) : MetaM (List Expr) := do
@@ -39,11 +50,47 @@ private partial def splitConj (e : Expr) : MetaM (List Expr) := do
     return lhs ++ rhs
   return [e]
 
-/-- Detect named literature hypotheses marked with `**Named hypothesis` in their docstring. -/
-private def isNamedHypothesis (ty : Expr) : MetaM Bool := do
-  let .const n _ := ty.getAppFn | return false
-  let some doc ← findDocString? (← getEnv) n | return false
-  return (doc.splitOn "**Named hypothesis").length > 1
+/-- Recursively inspect a `Prop`-typed premise in `MetaM` (descending under `∀`, `∃`, `let`,
+    `∧`, `∨`, `¬`, `↔`) and collect every non-core `Prop` predicate constant and every abstract
+    `Prop`/predicate free variable (no docstring substring lookup!). -/
+private partial def collectPropPredicates (e : Expr) : MetaM (Array String) := do
+  let e := e.consumeMData
+  match e with
+  | .forallE n dom body bi =>
+    withLocalDecl n bi dom fun fvar => do
+      let mut acc : Array String := #[]
+      if ← isProp dom then
+        acc := acc ++ (← collectPropPredicates dom)
+      acc := acc ++ (← collectPropPredicates (body.instantiate1 fvar))
+      return acc
+  | .letE n ty val body _ =>
+    withLetDecl n ty val fun fvar =>
+      collectPropPredicates (body.instantiate1 fvar)
+  | _ =>
+    let fn := e.getAppFn.consumeMData
+    let args := e.getAppArgs
+    if (fn.isConstOf ``And || fn.isConstOf ``Or || fn.isConstOf ``Iff) && args.size == 2 then
+      return (← collectPropPredicates args[0]!) ++ (← collectPropPredicates args[1]!)
+    else if fn.isConstOf ``Not && args.size == 1 then
+      return ← collectPropPredicates args[0]!
+    else if fn.isConstOf ``Exists && args.size == 2 then
+      lambdaTelescope args[1]! fun _ body => collectPropPredicates body
+    else if fn.isConst then
+      let cName := fn.constName!
+      if corePropPrimitives.contains cName then
+        return #[]
+      else
+        return #[toString (privateToUserName cName)]
+    else if fn.isFVar then
+      let ldecl ← fn.fvarId!.getDecl
+      return #[s!"param:{ldecl.userName}"]
+    else
+      return #[]
+
+/-- Deduplicate and sort a list of strings deterministically. -/
+private def sortDedup (xs : Array String) : List String :=
+  let sorted := xs.qsort (· < ·) |>.toList
+  sorted.eraseDups
 
 /-- Check whether `e` is literally one of `propFVars` or a chain of `And.left`/`And.right`
     projections on one of `propFVars`. -/
@@ -74,20 +121,22 @@ private def checkProofTermNotTrivial (declName : Name) (val : Expr) : MetaM Unit
       throwError "[IACR-AUDIT FAIL] {declName}: vacuous proof body directly returns a hypothesis or `True.intro`"
 
 /-- Check whether a theorem's type is vacuous (`True`, `False → _`, `P → P`, `A ∧ P → P`, etc.)
-    and collect any named paper hypotheses. -/
-private def checkTypeVacuityAndHyps (declName : Name) (ty : Expr) : MetaM (List Name) :=
+    and collect the total count of `Prop` premises plus all non-core `Prop` predicates / abstract
+    `Prop` parameters appearing inside any `Prop` premise. -/
+private def checkTypeVacuityAndHyps (declName : Name) (ty : Expr) : MetaM (Nat × List String) :=
   withTransparency .reducible do
   forallTelescope ty fun xs concl => do
     let conclWhnf ← whnfR concl
     if ← isDefEq conclWhnf (mkConst ``True) then
       throwError "[IACR-AUDIT FAIL] {declName}: vacuous conclusion is `True`"
     let mut premAtoms : Array Expr := #[]
-    let mut namedHyps : Array Name := #[]
+    let mut propCount : Nat := 0
+    let mut predHyps : Array String := #[]
     for x in xs do
       let xTy ← inferType x
       if ← isProp xTy then
-        if ← isNamedHypothesis xTy then
-          namedHyps := namedHyps.push xTy.getAppFn.constName!
+        propCount := propCount + 1
+        predHyps := predHyps ++ (← collectPropPredicates xTy)
         for atom in ← splitConj xTy do
           if ← isDefEq atom (mkConst ``False) then
             throwError "[IACR-AUDIT FAIL] {declName}: vacuous premise contains `False`"
@@ -111,9 +160,9 @@ private def checkTypeVacuityAndHyps (declName : Name) (ty : Expr) : MetaM (List 
           break
       if allMatched then
         throwError "[IACR-AUDIT FAIL] {declName}: vacuous conjunctive theorem (every conjunct of `{concl}` already appears in premises)"
-    return namedHyps.toList
+    return (propCount, sortDedup predHyps)
 
-/-- Run full IACR kernel + axiom + vacuity audit on declaration `name`. -/
+/-- Run full IACR kernel + axiom + vacuity + `Prop`-hypothesis audit on declaration `name`. -/
 def auditTheorem (name : Name) : MetaM String := do
   let disp := privateToUserName name
   let info ← getConstInfo name
@@ -128,14 +177,14 @@ def auditTheorem (name : Name) : MetaM String := do
   unless bad.isEmpty do
     throwError "[IACR-AUDIT FAIL] {disp}: depends on non-standard axioms {bad}"
   checkProofTermNotTrivial disp thmVal.value
-  let named ← checkTypeVacuityAndHyps disp thmVal.type
+  let (propCount, preds) ← checkTypeVacuityAndHyps disp thmVal.type
   let axSorted := (axioms.map toString).toArray.qsort (· < ·) |>.toList
   let axStr := if axSorted.isEmpty then "none" else ", ".intercalate axSorted
-  let namedStr := if named.isEmpty then "none" else ", ".intercalate (named.map toString)
-  return s!"[IACR-AUDIT PASS] {disp} | axioms: [{axStr}] | vacuity: clean | named_hyps: [{namedStr}]"
+  let predStr := if preds.isEmpty then "none" else ", ".intercalate preds
+  return s!"[IACR-AUDIT PASS] {disp} | axioms: [{axStr}] | vacuity: clean | prop_hyps: {propCount} | pred_hyps: [{predStr}]"
 
 /-- Audit a single theorem for zero `sorryAx`, zero `Lean.ofReduceBool`, standard axioms only,
-    and non-vacuity (`P → P` rejection). -/
+    non-vacuity (`P → P` rejection), and full `Prop`-hypothesis visibility. -/
 elab "#audit_iacr_theorem " id:ident : command => do
   let name ← liftCoreM <| realizeGlobalConstNoOverloadWithInfo id
   let msg ← liftTermElabM <| auditTheorem name
@@ -150,15 +199,27 @@ elab "#audit_iacr_theorems " "[" ids:ident,* "]" : command => do
     lines := lines.push msg
   logInfo ("\n".intercalate lines.toList)
 
-/-! ## Self-tests: genuine theorem passes; vacuous / `False` / `True` / `sorry` / `native_decide` fail -/
+/-! ## Self-tests: genuine theorem passes; vacuous / `False` / `True` / `sorry` / `native_decide` fail;
+    docstring-free and quantified `Prop` predicates are reported unconditionally -/
 
 section SelfTests
 
 private theorem sample_nonvacuous_add_comm (a b : Nat) : a + b = b + a := Nat.add_comm a b
 
-/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_nonvacuous_add_comm | axioms: [none] | vacuity: clean | named_hyps: [none] -/
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_nonvacuous_add_comm | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none] -/
 #guard_msgs in
 #audit_iacr_theorem sample_nonvacuous_add_comm
+
+private def UndocumentedExternalRel (n : Nat) : Prop := n = 7
+
+private theorem sample_undocumented_quantified_hyp (n : Nat) (Q : Prop)
+    (hrel : ∀ _ : Unit, UndocumentedExternalRel n) (_hQ : ¬ Q) : n + 1 = 8 := by
+  have h : n = 7 := hrel ()
+  rw [h]
+
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_undocumented_quantified_hyp | axioms: [none] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Tactics.AxiomAudit.UndocumentedExternalRel, param:Q] -/
+#guard_msgs in
+#audit_iacr_theorem sample_undocumented_quantified_hyp
 
 private theorem vacuous_p_to_p (P : Prop) (h : P) : P := h
 

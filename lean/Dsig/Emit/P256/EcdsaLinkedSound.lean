@@ -1101,10 +1101,10 @@ theorem p256EcdsaALinked_sound (pub w : TableAssignment)
 /-! ## 6. Compile-Time IACR Axiom & Vacuity Audit -/
 
 /--
-info: [IACR-AUDIT PASS] Dsig.Emit.P256.linkSatEval_of_linked | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Emit.P256.ecdsaSat_of_linked | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Emit.P256.iface_limbs_eq | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Emit.P256.p256EcdsaALinked_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | named_hyps: [none]
+info: [IACR-AUDIT PASS] Dsig.Emit.P256.linkSatEval_of_linked | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.SatEval]
+[IACR-AUDIT PASS] Dsig.Emit.P256.ecdsaSat_of_linked | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.SatEval]
+[IACR-AUDIT PASS] Dsig.Emit.P256.iface_limbs_eq | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.SatEval]
+[IACR-AUDIT PASS] Dsig.Emit.P256.p256EcdsaALinked_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Ir.SatEval]
 -/
 #guard_msgs in
 #audit_iacr_theorems [
