@@ -13,9 +13,10 @@ use dsig_field::sumcheck::{
 };
 use dsig_field::{Ext5, Fp, Transcript, memstat, poly};
 use dsig_whir::merkle::DIGEST_BYTES;
-use dsig_whir::pair::PairProof;
 use dsig_whir::proof::NONCE_BYTES;
 use dsig_whir::{Commitment as WhirCommitment, WhirError, column_vars};
+
+use super::ring71_tail::{self, Ring71TailPlan, Ring71TailProof};
 
 use crate::ir::{ColumnKind, FlatLin, PiopDescriptor, Table};
 use crate::oracle::KeccakObligation;
@@ -27,11 +28,10 @@ use super::{
     Phase2Opening, Phase2Values, PiopHalf, PsiGroups, SplitBatchLayout, SumTable, WhirOpenings,
     WhirPlan, ZkClaims, ZkCommitted, ZkVerifyError, batch_inverse, draw_phase2_challenge,
     eval_channel_weights, eval_line, group_fraction, libra_claim, record_libra, replay_masked_sumcheck,
-    whir_plan_with,
 };
 
-/// Magic prefix identifying the 61-bit packed unified linked proof format (`"ZKU1"`).
-pub(super) const UNIFIED_MAGIC: u32 = 0x5A4B_5531;
+/// Magic prefix identifying the 61-bit packed unified linked proof format with `Ring71` tail (`"ZKU2"`).
+pub(super) const UNIFIED_MAGIC: u32 = 0x5A4B_5532;
 
 /// Bus terms per committed blinded inverse on `desc.supports_unified_linked()`: `13` keeps
 /// every unified sumcheck round degree `<= 15 = d_zk` while fitting `(4+1)` `psi` limbs in `2^17`.
@@ -39,9 +39,6 @@ pub(crate) const LINKED_PSI_GROUP: usize = 13;
 
 /// Total rounds of the unified sumcheck (`n_max = 10` row variables + `z_0, z_1`).
 pub(super) const UNIFIED_ROUNDS: usize = 12;
-
-/// PoW grinding bits on the linked staggered WHIR opening (`SIMD Keccak` across worker pool).
-const LINKED_WHIR_GRIND: usize = 24;
 
 /// Group-index variables for `ec`'s `22 <= 32 = 2^5` `psi` groups.
 const EC_GROUP_VARS: usize = 5;
@@ -301,12 +298,10 @@ pub(super) fn linked_plan_bundle(
     let psi_lay = linked_psi_layout(desc, plan, &groups);
     let late_lay = linked_late_layout(desc);
     let (layout, col_block) = linked_batch_layout(desc, UNIFIED_ROUNDS);
-    let wp = whir_plan_with(
-        layout.hi.vars,
-        Some(late_lay.vars),
-        Some(psi_lay.vars),
-        |na, nb, rem| dsig_whir::pair::PairParams::staggered_with_grinding(na, nb, rem, LINKED_WHIR_GRIND),
-    )?;
+    assert_eq!(layout.hi.vars, 20);
+    assert_eq!(psi_lay.vars, 17);
+    assert_eq!(late_lay.vars, 13);
+    let wp = WhirPlan::Ring71Tail(Ring71TailPlan::linked());
     Ok((groups, psi_lay, layout, col_block, wp))
 }
 
@@ -1609,19 +1604,17 @@ pub(super) fn zk_finish_linked(
     let (late_claims_vec, late_anchor) = super::late_claims(&late.layout, col_claims.late);
     assert!(late_anchor.is_none());
 
-    let WhirPlan::Pair { params: pp, swapped } = &whir_plan else { unreachable!("linked uses Pair") };
-    assert!(!swapped);
+    let WhirPlan::Ring71Tail(tail_plan) = &whir_plan else { unreachable!("linked uses Ring71Tail") };
     let mut branch = t.clone();
     branch.absorb(super::LABEL_OPEN_PAIR_PHASE2, &[]);
-    let pair_proof = dsig_whir::pair::open_pair_with_rem(
-        pp,
-        batch_state,
-        psi_state,
-        [&batch_claims, &psi_whir_claims],
-        Some((late.state, late_claims_vec.as_slice())),
+    let tail_proof = ring71_tail::open_ring71_tail(
+        tail_plan,
+        [batch_state, psi_state, late.state],
+        [&batch_claims, &psi_whir_claims, late_claims_vec.as_slice()],
+        rng,
         &mut branch,
     )
-    .expect("WHIR pair open");
+    .expect("Ring71Tail open");
     memstat::phase("zk/whir-open");
 
     let proof = super::ZkPiopProof {
@@ -1633,7 +1626,7 @@ pub(super) fn zk_finish_linked(
         channel_check: None,
         anchor_eval: None,
         batch_rem_anchor: None,
-        whir: WhirOpenings::Pair(pair_proof),
+        whir: WhirOpenings::Ring71Tail(tail_proof),
         phase2: Some(Phase2Opening { commit: late.commit, anchor_eval: None, proof: None }),
         unified: Some(UnifiedLinkedProof {
             sumcheck,
@@ -1951,7 +1944,7 @@ pub(super) fn verify_zk_piop_linked<'d>(
 
 /// Serialize a unified linked [`super::ZkPiopProof`] using canonical 61-bit packing.
 pub(super) fn to_unified_bytes(proof: &super::ZkPiopProof, u: &UnifiedLinkedProof) -> Vec<u8> {
-    let WhirOpenings::Pair(pp) = &proof.whir else { panic!("unified linked proof uses WhirOpenings::Pair") };
+    let WhirOpenings::Ring71Tail(tp) = &proof.whir else { panic!("unified linked proof uses WhirOpenings::Ring71Tail") };
     let psi_comm = proof.psi_commit.as_ref().expect("psi_commit");
     let p2_comm = &proof.phase2.as_ref().expect("phase2").commit;
 
@@ -2004,7 +1997,7 @@ pub(super) fn to_unified_bytes(proof: &super::ZkPiopProof, u: &UnifiedLinkedProo
     put_prod(&mut w, &u.fk_collapse.outer);
     put_inner(&mut w, &u.fk_collapse.inner);
 
-    let whir_packed = pp.to_packed_bytes();
+    let whir_packed = tp.to_packed_bytes();
     w.put_u32(whir_packed.len());
     w.put_aligned_bytes(&whir_packed);
     w.finish()
@@ -2080,7 +2073,7 @@ pub(super) fn from_unified_bytes(bytes_after_magic: &[u8]) -> Result<super::ZkPi
     let whir_slice = r.take_aligned_bytes(whir_len).ok_or_else(enc_err)?;
     r.finish().ok_or_else(enc_err)?;
 
-    let pair_proof = PairProof::from_packed_bytes(whir_slice).map_err(ZkVerifyError::Whir)?;
+    let tail_proof = Ring71TailProof::from_packed_bytes(whir_slice).map_err(ZkVerifyError::Whir)?;
     Ok(super::ZkPiopProof {
         batch_commit,
         batch_rem_commit: None,
@@ -2090,7 +2083,7 @@ pub(super) fn from_unified_bytes(bytes_after_magic: &[u8]) -> Result<super::ZkPi
         channel_check: None,
         anchor_eval: None,
         batch_rem_anchor: None,
-        whir: WhirOpenings::Pair(pair_proof),
+        whir: WhirOpenings::Ring71Tail(tail_proof),
         phase2: Some(Phase2Opening { commit: p2_commit, anchor_eval: None, proof: None }),
         unified: Some(UnifiedLinkedProof {
             sumcheck,

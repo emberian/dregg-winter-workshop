@@ -25,6 +25,7 @@ pub mod params;
 pub mod plans;
 pub mod proof;
 pub mod prover;
+pub mod round0;
 pub mod schedule;
 pub mod stack;
 pub mod sumcheck;
