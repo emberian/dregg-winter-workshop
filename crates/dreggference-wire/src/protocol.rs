@@ -7,6 +7,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::keccak::TurboShake256;
+pub use crate::outer_lab::outer_lab_statement_digest;
 
 /// Default `$DREGG` Token-2022 mint: `XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`.
 pub const DREGG_MINT: [u8; 32] = [
@@ -28,6 +29,18 @@ pub const TOKEN_PROGRAM_ID: [u8; 32] = [
 
 /// Native SOL sentinel payment mint (`[0u8; 32]`).
 pub const NATIVE_SOL_MINT: [u8; 32] = [0u8; 32];
+
+/// Solana native Ed25519 precompile ID: `Ed25519SigVerify111111111111111111111111111`.
+pub const ED25519_PROGRAM_ID: [u8; 32] = [
+    3, 125, 70, 214, 124, 147, 251, 190, 18, 249, 66, 143, 131, 141, 64, 255, 5, 112, 116, 73, 39,
+    244, 138, 100, 252, 202, 112, 68, 128, 0, 0, 0,
+];
+
+/// Solana Instructions sysvar ID: `Sysvar1nstructions1111111111111111111111111`.
+pub const INSTRUCTIONS_SYSVAR_ID: [u8; 32] = [
+    6, 167, 213, 23, 24, 123, 209, 102, 53, 218, 212, 4, 85, 253, 194, 192, 193, 36, 198, 143, 33,
+    86, 117, 165, 219, 186, 203, 95, 8, 0, 0, 0,
+];
 
 pub const DEFAULT_GPU_BPS: u16 = 7_000;
 pub const DEFAULT_CUSTODIAN_BPS: u16 = 1_500;
@@ -96,6 +109,8 @@ pub enum DreggError {
     TileDisputeFailed = 26,
     ArithmeticOverflow = 27,
     MintMismatch = 28,
+    ProofBufferFrozen = 29,
+    ChallengeWindowExpired = 30,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +158,7 @@ impl JobStatus {
 pub enum ProofKind {
     Ring71OuterLab = 0,
     WinningTileDispute = 1,
+    ErasureReceipt = 2,
 }
 
 impl ProofKind {
@@ -150,6 +166,7 @@ impl ProofKind {
         match v {
             0 => Some(Self::Ring71OuterLab),
             1 => Some(Self::WinningTileDispute),
+            2 => Some(Self::ErasureReceipt),
             _ => None,
         }
     }
@@ -250,6 +267,157 @@ pub fn select_committee(
     ])
 }
 
+/// Canonical 32-byte digest over a `ProofBuffer` payload, binding `(job_id, proof_kind, payload)`
+/// across multi-transaction `VerifyRing71Step` calls (`TurboSHAKE256(0x32, "dreggference/proof-buf/v1" || ...)`).
+pub fn compute_proof_buffer_digest(job_id: u64, proof_kind: u8, payload: &[u8]) -> [u8; 32] {
+    let mut h = TurboShake256::new(0x32);
+    h.absorb(b"dreggference/proof-buf/v1")
+        .absorb_u64(job_id)
+        .absorb(&[proof_kind])
+        .absorb_u64(payload.len() as u64)
+        .absorb(payload);
+    h.digest32()
+}
+
+/// Encode self-contained `Ed25519SigVerify` precompile instruction data (`364 B`) verifying all 3
+/// custodian Ed25519 signatures over `msg`.
+pub fn build_ed25519_batch3_ix_data(
+    custodians: &[[u8; 32]; 3],
+    msg: &[u8; 32],
+    signatures: &[[u8; 64]; 3],
+) -> Vec<u8> {
+    const HEADER_END: u16 = 2 + 3 * 14; // 44
+    const MSG_OFF: u16 = HEADER_END; // 44..76
+    const PKS_OFF: u16 = MSG_OFF + 32; // 76..172
+    const SIGS_OFF: u16 = PKS_OFF + 96; // 172..364
+
+    let mut out = Vec::with_capacity(364);
+    out.push(3u8);
+    out.push(0u8);
+    for i in 0..3u16 {
+        let sig_off = SIGS_OFF + 64 * i;
+        let pk_off = PKS_OFF + 32 * i;
+        out.extend_from_slice(&sig_off.to_le_bytes());
+        out.extend_from_slice(&u16::MAX.to_le_bytes());
+        out.extend_from_slice(&pk_off.to_le_bytes());
+        out.extend_from_slice(&u16::MAX.to_le_bytes());
+        out.extend_from_slice(&MSG_OFF.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&u16::MAX.to_le_bytes());
+    }
+    out.extend_from_slice(msg);
+    for pk in custodians {
+        out.extend_from_slice(pk);
+    }
+    for sig in signatures {
+        out.extend_from_slice(sig);
+    }
+    debug_assert_eq!(out.len(), 364);
+    out
+}
+
+/// Verify that an introspected `Ed25519SigVerify` instruction's data proves all 3 custodian
+/// signatures `(expected_custodians[i], expected_msg, expected_signatures[i])` with canonical `S < L`.
+pub fn verify_ed25519_batch3_ix_data(
+    ed_data: &[u8],
+    expected_custodians: &[[u8; 32]; 3],
+    expected_msg: &[u8; 32],
+    expected_signatures: &[[u8; 64]; 3],
+) -> bool {
+    if ed_data.len() < 2 + 3 * 14 || ed_data[0] < 3 {
+        return false;
+    }
+    for i in 0..3 {
+        let s_bytes: &[u8; 32] = expected_signatures[i][32..64].try_into().unwrap();
+        if !crate::ed25519_strict::scalar_is_canonical(s_bytes) {
+            return false;
+        }
+        let base = 2 + 14 * i;
+        let sig_off = u16::from_le_bytes(ed_data[base..base + 2].try_into().unwrap()) as usize;
+        let sig_ix = u16::from_le_bytes(ed_data[base + 2..base + 4].try_into().unwrap());
+        let pk_off = u16::from_le_bytes(ed_data[base + 4..base + 6].try_into().unwrap()) as usize;
+        let pk_ix = u16::from_le_bytes(ed_data[base + 6..base + 8].try_into().unwrap());
+        let msg_off = u16::from_le_bytes(ed_data[base + 8..base + 10].try_into().unwrap()) as usize;
+        let msg_len =
+            u16::from_le_bytes(ed_data[base + 10..base + 12].try_into().unwrap()) as usize;
+        let msg_ix = u16::from_le_bytes(ed_data[base + 12..base + 14].try_into().unwrap());
+
+        if sig_ix != u16::MAX || pk_ix != u16::MAX || msg_ix != u16::MAX || msg_len != 32 {
+            return false;
+        }
+        let Some(sig_slice) = ed_data.get(sig_off..sig_off.saturating_add(64)) else {
+            return false;
+        };
+        let Some(pk_slice) = ed_data.get(pk_off..pk_off.saturating_add(32)) else {
+            return false;
+        };
+        let Some(msg_slice) = ed_data.get(msg_off..msg_off.saturating_add(32)) else {
+            return false;
+        };
+        if sig_slice != &expected_signatures[i][..]
+            || pk_slice != &expected_custodians[i][..]
+            || msg_slice != &expected_msg[..]
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rolling on-chain entropy mixer folding `Clock` fields, actor pubkey, domain tag, and state bytes
+/// into `ProtocolConfig::entropy_pool` across `init_config`, `bond_operator`, `request_unbond`,
+/// `submit_prompt`, and `post_response`.
+pub fn mix_entropy_pool(
+    prev_pool: &[u8; 32],
+    tag: &[u8],
+    slot: u64,
+    epoch: u64,
+    unix_timestamp: i64,
+    actor: &[u8; 32],
+    extra: &[u8],
+) -> [u8; 32] {
+    let mut h = TurboShake256::new(0x34);
+    h.absorb(b"dreggference/entropy-pool/v1")
+        .absorb(prev_pool)
+        .absorb_u64(tag.len() as u64)
+        .absorb(tag)
+        .absorb_u64(slot)
+        .absorb_u64(epoch)
+        .absorb_u64(unix_timestamp as u64)
+        .absorb(actor)
+        .absorb_u64(extra.len() as u64)
+        .absorb(extra);
+    h.digest32()
+}
+
+/// Derive unpredictable committee-selection entropy from `ProtocolConfig::entropy_pool`, `Clock`,
+/// `ModelRecord::ptq1_merkle_root`, `user_pk`, `job_id`, and caller `user_entropy`.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_committee_entropy(
+    entropy_pool: &[u8; 32],
+    authority: &[u8; 32],
+    model_root: &[u8; 32],
+    user_pk: &[u8; 32],
+    job_id: u64,
+    slot: u64,
+    epoch: u64,
+    unix_timestamp: i64,
+    user_entropy: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = TurboShake256::new(0x35);
+    h.absorb(b"dreggference/committee-seed/v1")
+        .absorb(entropy_pool)
+        .absorb(authority)
+        .absorb(model_root)
+        .absorb(user_pk)
+        .absorb_u64(job_id)
+        .absorb_u64(slot)
+        .absorb_u64(epoch)
+        .absorb_u64(unix_timestamp as u64)
+        .absorb(user_entropy);
+    h.digest32()
+}
+
 // -----------------------------------------------------------------------------------------------
 // Fixed-size On-Chain Account Structs (zero-bloat deterministic little-endian codecs)
 // -----------------------------------------------------------------------------------------------
@@ -259,6 +427,7 @@ pub struct ProtocolConfig {
     pub authority: [u8; 32],
     pub dregg_mint: [u8; 32],
     pub builder_treasury: [u8; 32],
+    pub entropy_pool: [u8; 32],
     pub gpu_bps: u16,
     pub custodian_bps: u16,
     pub treasury_bps: u16,
@@ -275,7 +444,7 @@ pub struct ProtocolConfig {
 }
 
 impl ProtocolConfig {
-    pub const LEN: usize = 8 + 32 * 3 + 2 * 4 + 8 * 6 + 4 + 2;
+    pub const LEN: usize = 8 + 32 * 4 + 2 * 4 + 8 * 6 + 4 + 2;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -286,6 +455,7 @@ impl ProtocolConfig {
         write_bytes(dst, &mut o, &self.authority);
         write_bytes(dst, &mut o, &self.dregg_mint);
         write_bytes(dst, &mut o, &self.builder_treasury);
+        write_bytes(dst, &mut o, &self.entropy_pool);
         write_u16(dst, &mut o, self.gpu_bps);
         write_u16(dst, &mut o, self.custodian_bps);
         write_u16(dst, &mut o, self.treasury_bps);
@@ -311,6 +481,7 @@ impl ProtocolConfig {
             authority: read_32(src, &mut o),
             dregg_mint: read_32(src, &mut o),
             builder_treasury: read_32(src, &mut o),
+            entropy_pool: read_32(src, &mut o),
             gpu_bps: read_u16(src, &mut o),
             custodian_bps: read_u16(src, &mut o),
             treasury_bps: read_u16(src, &mut o),
@@ -504,6 +675,7 @@ pub struct OperatorBond {
     pub bonded_amount: u64,
     pub unbonding_amount: u64,
     pub unbond_ready_slot: u64,
+    pub locked_until_slot: u64,
     pub epochs_clean: u64,
     pub reputation_weight: u128,
     pub slashed_count: u32,
@@ -514,7 +686,7 @@ pub struct OperatorBond {
 }
 
 impl OperatorBond {
-    pub const LEN: usize = 8 + 32 * 2 + 8 * 4 + 16 + 4 + 4;
+    pub const LEN: usize = 8 + 32 * 2 + 8 * 5 + 16 + 4 + 4;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -527,6 +699,7 @@ impl OperatorBond {
         write_u64(dst, &mut o, self.bonded_amount);
         write_u64(dst, &mut o, self.unbonding_amount);
         write_u64(dst, &mut o, self.unbond_ready_slot);
+        write_u64(dst, &mut o, self.locked_until_slot);
         write_u64(dst, &mut o, self.epochs_clean);
         write_u128(dst, &mut o, self.reputation_weight);
         write_u32(dst, &mut o, self.slashed_count);
@@ -548,6 +721,7 @@ impl OperatorBond {
             bonded_amount: read_u64(src, &mut o),
             unbonding_amount: read_u64(src, &mut o),
             unbond_ready_slot: read_u64(src, &mut o),
+            locked_until_slot: read_u64(src, &mut o),
             epochs_clean: read_u64(src, &mut o),
             reputation_weight: read_u128(src, &mut o),
             slashed_count: read_u32(src, &mut o),
@@ -570,6 +744,7 @@ pub struct PromptJob {
     pub payment_decimals: u8,
     pub escrow_amount: u64,
     pub committee: [[u8; 32]; 3],
+    pub responder: [u8; 32],
     pub gpu_worker: [u8; 32],
     pub submit_slot: u64,
     pub response_slot: u64,
@@ -601,7 +776,7 @@ impl PromptJob {
         + 1
         + 8
         + 32 * 3
-        + 32
+        + 32 * 2
         + 8 * 2
         + 32
         + 1
@@ -630,6 +805,7 @@ impl PromptJob {
         for c in &self.committee {
             write_bytes(dst, &mut o, c);
         }
+        write_bytes(dst, &mut o, &self.responder);
         write_bytes(dst, &mut o, &self.gpu_worker);
         write_u64(dst, &mut o, self.submit_slot);
         write_u64(dst, &mut o, self.response_slot);
@@ -668,6 +844,7 @@ impl PromptJob {
             payment_decimals: 0,
             escrow_amount: 0,
             committee: [[0; 32]; 3],
+            responder: [0; 32],
             gpu_worker: [0; 32],
             submit_slot: 0,
             response_slot: 0,
@@ -712,6 +889,7 @@ impl PromptJob {
             read_32(src, &mut o),
             read_32(src, &mut o),
         ];
+        job.responder = read_32(src, &mut o);
         job.gpu_worker = read_32(src, &mut o);
         job.submit_slot = read_u64(src, &mut o);
         job.response_slot = read_u64(src, &mut o);
@@ -756,10 +934,11 @@ pub struct ProofBufferHeader {
     pub total_len: u32,
     pub written_len: u32,
     pub bump: u8,
+    pub frozen: u8,
 }
 
 impl ProofBufferHeader {
-    pub const HEADER_LEN: usize = 8 + 8 + 32 + 1 + 4 + 4 + 1;
+    pub const HEADER_LEN: usize = 8 + 8 + 32 + 1 + 4 + 4 + 1 + 1;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::HEADER_LEN {
@@ -774,6 +953,7 @@ impl ProofBufferHeader {
         write_u32(dst, &mut o, self.total_len);
         write_u32(dst, &mut o, self.written_len);
         dst[o] = self.bump;
+        dst[o + 1] = self.frozen;
         Some(())
     }
 
@@ -789,6 +969,7 @@ impl ProofBufferHeader {
         let total_len = read_u32(src, &mut o);
         let written_len = read_u32(src, &mut o);
         let bump = src[o];
+        let frozen = src[o + 1];
         Some(Self {
             job_id,
             uploader,
@@ -796,11 +977,12 @@ impl ProofBufferHeader {
             total_len,
             written_len,
             bump,
+            frozen,
         })
     }
 }
 
-/// Header of `VerifyState` PDA (`HEADER_LEN = 54` bytes), followed by `state_len` serialized bytes.
+/// Header of `VerifyState` PDA (`HEADER_LEN = 86` bytes), followed by `state_len` serialized bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifyStateHeader {
     pub job_id: u64,
@@ -808,10 +990,11 @@ pub struct VerifyStateHeader {
     pub verified: u8,
     pub state_len: u32,
     pub bump: u8,
+    pub buffer_digest: [u8; 32],
 }
 
 impl VerifyStateHeader {
-    pub const HEADER_LEN: usize = 8 + 8 + 32 + 1 + 4 + 1;
+    pub const HEADER_LEN: usize = 8 + 8 + 32 + 1 + 4 + 1 + 32;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::HEADER_LEN {
@@ -825,6 +1008,8 @@ impl VerifyStateHeader {
         o += 1;
         write_u32(dst, &mut o, self.state_len);
         dst[o] = self.bump;
+        o += 1;
+        write_bytes(dst, &mut o, &self.buffer_digest);
         Some(())
     }
 
@@ -839,12 +1024,15 @@ impl VerifyStateHeader {
         o += 1;
         let state_len = read_u32(src, &mut o);
         let bump = src[o];
+        o += 1;
+        let buffer_digest = read_32(src, &mut o);
         Some(Self {
             job_id,
             uploader,
             verified,
             state_len,
             bump,
+            buffer_digest,
         })
     }
 }

@@ -2,6 +2,7 @@
 //! `dreggference` Solana SBF program (zero Anchor bloat, built on `pinocchio`).
 
 #![no_std]
+#![allow(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
 
 extern crate alloc;
 
