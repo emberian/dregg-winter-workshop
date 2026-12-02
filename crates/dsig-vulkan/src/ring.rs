@@ -186,7 +186,8 @@ impl Device {
         let err = self.buffer(8)?;
         let out_len = (crs.m_rows * crs.kappa_1 * CRT71_LEN * 8) as u64;
         let obuf = self.buffer(out_len)?;
-        let groups_per_row = crs.kappa_1.div_ceil(4);
+        // akita_ajtai.comp: 2 ranks per workgroup, one workgroup per 64-slot CRT chunk (3 per rank group).
+        let groups_per_row = crs.kappa_1.div_ceil(2);
         let steps = [
             Step::Upload(&ebuf, in_bytes),
             Step::Upload(&err, &ERR_FLAG_INIT),
@@ -206,7 +207,7 @@ impl Device {
                     crate::to_u32(crs.kappa_1, "kappa_1")?,
                     crate::to_u32(groups_per_row, "groups_per_row")?,
                 ],
-                crate::to_u32(crs.m_rows * groups_per_row, "ajtai workgroups")?,
+                crate::to_u32(crs.m_rows * groups_per_row * 3, "ajtai workgroups")?,
             ),
             Step::TimerStop,
             Step::Download(&err, 0, 8),
