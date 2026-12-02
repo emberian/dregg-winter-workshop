@@ -1,60 +1,69 @@
-# Measured Solana SBF Compute Unit Benchmarks (`[Measured: SBF VM]`)
+# Solana SBF compute-unit benchmarks
 
-All figures below were measured by compiling `crates/dreggference-program` with `cargo-build-sbf 4.0.0` (`platform-tools v1.53`, `rustc 1.89.0`, `pinocchio 0.12.0`, **zero stack frame warnings**, `.so` binary size **`444,712 B` / `434 KiB`**) and executing real end-to-end transactions inside the Agave SBF VM (`litesvm 0.18.3`) against real Token-2022 (`$DREGG` at `XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`), SPL Token, and real `dsig-v2` / `hfhss` cryptographic proof fixtures (`cargo test --release -p dreggference-sdk --test svm_e2e -- --nocapture --test-threads=1`).
+The 7,776-byte R1 fixture completes in **22 verification transactions and 15,283,114 CU**. The authenticated rank-128 PTQ1 dispute costs **299,821 CU** in one transaction. Both measurements include program account validation and the transaction's compute-budget instructions.
 
-## Per-Instruction Measured Compute Units
+## Before and after
 
-| Instruction | Context / Fixture | Measured CU | Txs |
-| --- | --- | ---: | ---: |
-| `init_config` | Creates `ProtocolConfig` + `OperatorRegistry` PDAs | `7,396 – 11,896` | 1 |
-| `register_model` | Registers `ModelRecord` PDA (`ptq1_merkle_root`, dims, Private-LoRA royalty) | `4,890` | 1 |
-| `bond_operator` | First bond: creates `OperatorBond` + Token-2022 vault PDA + `InitializeAccount3` + `TransferChecked` | `14,247 – 20,247` | 1 |
-| `advance_operator_epoch` | Updates `epochs_clean` and Sybil-capped `reputation_weight` | `575` | 1 |
-| `request_unbond` | Locks `unbond_slots` cooldown & removes from active registry if below min bond | `3,078` | 1 |
-| `withdraw_unbond` | Post-cooldown Token-2022 `TransferChecked` CPI back to operator | `3,646` | 1 |
-| `submit_prompt` | SPL Token escrow PDA + `InitializeAccount3` + `TransferChecked` + `TurboSHAKE256` 3-operator committee | `18,746` | 1 |
-| `post_response` | Verifies active bonded committee signer & records encrypted completion + `settled_root` | `1,252` | 1 |
-| `settle_job` (USDC) | `70%` GPU / `15%` 3-custodian split / `15%` Treasury + `5%` Private-LoRA creator royalty | `12,487` | 1 |
-| `settle_job` (`$DREGG`) | **`0%` Treasury surcharge** (`85%` GPU / `15%` custodians) + custodian vault auto-compound | `19,425` | 1 |
-| `settle_job` (`EagerPqVfhe`) | Immediate settlement upon `job.vfhe_verified == 1` | `11,191` | 1 |
-| `init_proof_buffer` | Creates `ProofBuffer` PDA for `7,776 B` real `Ring71 + OuterLab` bundle | `6,122` | 1 |
-| `append_proof_chunk` | Appends `<= 960 B` chunk into `ProofBuffer` PDA (auto-resizes up to `+10 KiB`) | `338` / chunk | 9 |
-| `verify_ring71_step` (`budget = 2`) | Full stateful `Ring71 + OuterLab` verifier (`ring71_outer_lab_r1.bin`, `n0 = 16`, `delta_0 <= 1.0045`) | `350,054 – 915,031` / step (`23,154,369` total) | 34 |
-| `close_proof_buffer` | Closes `ProofBuffer` + `VerifyState` PDAs and reclaims 100% of temporary rent | `591` | 1 |
-| `challenge_erasure` | Opens erasure challenge on an assigned committee operator | `813` | 1 |
-| `submit_erasure_receipt` | Strict on-chain verification of real `688 B` `hfhss` `ErasureReceipt` (`55e916c`) | `110,658` | 1 |
-| `slash_erasure_timeout` | Post-timeout `50%` challenger bounty / `50%` Treasury Token-2022 `$DREGG` slash | `7,837` | 1 |
-| `dispute_winning_tile` (`r = 16`) | Full `WinningTileProof` + `WeightOpening` (`TurboSHAKE256` Merkle + `16x16` ticket + `GL_16` noise + `block_admissible`) | `1,080,651` | 1 |
-| `dispute_winning_tile` (`PTQ1_0 r = 128` fraud) | Merkle-verified `128x128` `PTQ1_0` Walsh-Hadamard `H_128` block -> Kronecker `16x16` rank `1 < 12` -> `50/50` `$DREGG` slash | `1,137,270` | 1 |
+| Operation | Before CU | After CU | Change | Transactions |
+|---|---:|---:|---:|---:|
+| R1 verification, total | 23,154,369 | 15,283,114 | -34.0% | 34 → 22 |
+| R1 verification, largest step | 915,031 | 970,564 | +6.1% | 1 → 1 |
+| Winning tile, registered r = 16 | 1,080,651 | 893,363 | -17.3% | 1 → 1 |
+| Inadmissible PTQ1 block, r = 128 | 1,137,270 | 299,821 | -73.6% | 1 → 1 |
 
-## Stateful `Ring71 + OuterLab` Phase Breakdown (`ring71_outer_lab_r1.bin`, `budget = 2`)
+The complete eager fixture uses **36 transactions**, down from **48**. Both counts include prompt, response, buffer creation, nine appends, settlement and close. The 12 saved transactions all come from verification. The largest measured verifier step has 429,436 CU of headroom under the 1.4M test limit. The rank-128 result covers the authenticated Kronecker rank failure in the shipped fixture. Other minors and full-rank openings take different paths.
 
-Every single transaction executes strictly below `1.0M CU` (well inside Solana's `1.4M CU/tx` cap) using a `256 KiB` heap frame (`ComputeBudgetInstruction::request_heap_frame(262_144)`):
+## R1 verifier phases
 
-| Step Indices | Verifier Phase | Measured CU Range | Steps |
-| --- | --- | ---: | ---: |
-| `#0 – #1` | `InitLane` (`XofRng` lane expansion, 8 rings/step) | `350,054 – 353,146` | 2 |
-| `#2` | `InitAndJl` (`olab/plan`, `olab/t-rnd`, `JlMatrix` seed, `||p||_2^2 <= 256 B^2`) | `359,635` | 1 |
-| `#3 – #5` | `JlBeta` (3 copies `Tr(v_t) == <beta_t, p>`, non-interleaved `olab/jl-tr`, `gammas`) | `371,614 – 612,297` | 3 |
-| `#6 – #23` | `JlCombine` (`9` JL blocks x `2` steps/block = `32` `keccak_p12` quads/step + `coeff_dual`) | `439,289 – 915,031` | 18 |
-| `#24` | `FinalInit` (`olab/h-rnd`, `C_{28, 9}` fold challenges, zero-NTT `eval_folded_rhs` + `expected_t`) | `716,379` | 1 |
-| `#25` | `FinalUnpack` (canonical Golomb-Rice `unpack_l2_witness` + `||z||_2^2 <= out_bound_sq`) | `470,885` | 1 |
-| `#26 – #33` | `FinalCols` (`8` columns, `1` col/step + final `144`-slot CRT reductions & equality checks) | `640,279 – 892,749` | 8 |
-| **Total** | **End-to-end `Ring71 + OuterLab` verification -> `job.vfhe_verified = 1`** | **`max = 915,031 CU` / `total = 23,154,369 CU`** | **34** |
+| Phase | Before steps | Before CU per step | After steps | After CU per step | After total CU |
+|---|---:|---:|---:|---:|---:|
+| InitLane | 2 | 350,054–353,146 | 2 | 276,701–664,335 | 941,036 |
+| InitAndJl | 1 | 359,635 | 1 | 329,365 | 329,365 |
+| JlBeta | 3 | 371,614–612,297 | 3 | 302,892–522,473 | 1,133,649 |
+| JlCombine | 18 | 439,289–915,031 | 9 | 622,594–970,564 | 8,296,743 |
+| FinalInit | 1 | 716,379 | 1 | 440,590 | 440,590 |
+| FinalUnpack | 1 | 470,885 | 1 | 430,154 | 430,154 |
+| FinalCols | 8 | 640,279–892,749 | 5 | 475,953–863,318 | 3,711,577 |
 
-## SOL & USD Transaction Cost Estimates
+Step zero pays for the canonical TurboSHAKE digest and a 32-byte SHA-256 tag on the frozen upload. A resume authenticates the payload, recorded digest and accepted statement root using the SHA-256 syscall. Older checkpoints without the trailer retain the original digest check. JL combines one block per transaction. Final columns run in groups of 2, 2, 2, 1 and 1 so the inverse CRTs have a separate final step.
 
-Assumptions:
-- Standard Solana base fee: `5,000 lamports` (`0.000005 SOL`) per single-signer transaction.
-- Temporary PDA rent (`ProofBuffer` + `VerifyState`) is **100% reclaimed** via `close_proof_buffer` (`591 CU`).
-- Illustrative SOL price: `$150 / SOL` (linearly scalable to any SOL price). Priority-fee column adds `10,000 micro-lamports / CU` (`0.00001 lamports / CU`) on compute-heavy workflows.
+The field implementation reduces a 128-bit product using native-word arithmetic. The CRT reuses butterfly code for the two transform sizes, and the sparse multiplier avoids a full transform for short challenges. JL uses tables for signed row pairs and reads sponge output in words. A specialized first Keccak round increased the measured total in a separate trial, so the round permutation remains unchanged. The PTQ1 path hashes the full opening before reading the coefficients needed for a rank check, then stops elimination once a rank decision is available.
 
-| Workflow | Total Txs | Total CU | Base Fee (SOL) | Base Fee (@ `$150/SOL`) | With `10k uLamport/CU` Priority Fee (@ `$150/SOL`) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **Optimistic Confidential Inference (2-tx prompt+response)** | 2 | `19,998` | `0.000010 SOL` | `$0.0015` | `$0.0015` |
-| **Optimistic Full Lifecycle (`submit` + `post` + `settle` USDC)** | 3 | `32,485` | `0.000015 SOL` | `$0.0023` | `$0.0023` |
-| **Optimistic Full Lifecycle (`$DREGG` 0% surcharge + auto-compound)** | 3 | `39,423` | `0.000015 SOL` | `$0.0023` | `$0.0023` |
-| **Eager PQ vFHE (`Ring71 + OuterLab` upload + 34-step verify + close + job)** | 48 | `23,195,513` | `0.000240 SOL` | `$0.0360` | `$0.0708` |
-| **Erasure Receipt Verification (`688 B` `hfhss` receipt)** | 1 | `110,658` | `0.000005 SOL` | `$0.0008` | `$0.0009` |
-| **Erasure Timeout Slash (`50/50` `$DREGG` bond slash)** | 1 | `7,837` | `0.000005 SOL` | `$0.0008` | `$0.0008` |
-| **`PTQ1_0` `H_128` Inadmissible Block Fraud Slash (`50/50`)** | 6 | `1,143,926` | `0.000030 SOL` | `$0.0045` | `$0.0062` |
+## Other instruction costs
+
+| Instruction or workflow | Measured CU | Measurement |
+|---|---:|---|
+| Initialize protocol | 22,442–29,942 | Across the 16 SDK tests |
+| First operator bond | 32,415–47,415 | Token-2022 vault creation and deposit |
+| Register model | 8,066 | One model |
+| Advance operator epoch | 15,856 | One operator |
+| Request unbond | 34,504 | One operator |
+| Withdraw unbond | 19,157 | Token-2022 |
+| Submit prompt | 43,227 | SPL escrow and committee selection |
+| Post response | 25,436 | One responder bond |
+| Settle USDC | 35,603 | 70/15/15 and creator royalty |
+| Settle DREGG | 42,436 | Auto-compound and treasury exemption |
+| Settle eager job | 35,637 | After proof verification |
+| Initialize proof buffer | 12,566 | 7,776-byte R1 fixture |
+| Append proof chunk | 1,942 | First 960-byte append |
+| Complete proof upload | 30,044 | One init and nine appends |
+| Close proof and checkpoint | 18,714 | Both temporary accounts |
+| Open erasure challenge | 4,133 | Assigned committee member |
+| Submit attested receipt | 303,033 | 1,072 bytes, direct strict Ed25519 in LiteSVM |
+| Slash after erasure timeout | 25,253 | 50/50 Token-2022 payouts |
+| Submit attested receipt via native precompile | 199,788 | Separate loopback validator, 726-byte signed transaction |
+
+The full local job workflow measured 206,338 CU for native receipt verification in a separate run with different accounts. [Localnet workflow measurements](LOCALNET_E2E.md)
+
+The original 688-byte core cost 110,658 CU. The current 1,072-byte receipt adds the prior commitments, three committee keys and three strict signatures. Direct verification and native precompile verification produced byte-identical job accounts in the local comparison.
+
+## Reproduce
+
+Baseline source was `28c1273`. Optimized source was `0cbb81f`. The 50,492-byte, n0 = 900 R2 fixture passed on the host. The R2 lane state exceeds the 256 KiB SBF heap. R1 is the on-chain verifier profile in this table. Both builds used `cargo-build-sbf 4.0.0`, platform-tools v1.53 and Rust 1.89.0. Both program builds emitted zero stack-frame warnings. The optimized program is 540,816 bytes, SHA-256 `3e5d70cb8b6ecc2bfd49da33d9dd0978fd0f3db2d55dbce9c3162d61e2168615`. The eager transactions request a 256 KiB heap and use work budget 2. LiteSVM 0.18.3 executes the compiled SBF with the SPL Token and Token-2022 programs. Fresh signer addresses change the canonical PDA bump search cost across runs.
+
+```sh
+cargo-build-sbf --manifest-path crates/dreggference-program/Cargo.toml
+cargo test --release -p dreggference-sdk --test svm_e2e -- --nocapture --test-threads=1
+```
+
+The native precompile measurement used a private loopback Agave 4.0.2 validator initialized with the challenged job, its fully uploaded buffer and the submitter from the direct receipt test. It executed the SDK's batch Ed25519 instruction followed by receipt submission. All other figures in the after column come from the SDK LiteSVM run. See the [independent security review](INDEPENDENT_SECURITY_REVIEW.md) for the meaning of an accepted proof and the remaining settlement assumptions.

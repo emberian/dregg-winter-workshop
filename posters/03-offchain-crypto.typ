@@ -168,7 +168,7 @@
   "LAYER 2",
   "3-Custodian $DREGG Layer",
   "HONEST-MAJORITY / 1-OF-3",
-  [Thin-client hints, active-malicious `Ext2`/`Ext5` 3PC, UC MPC rounding & attested `ErasureReceipt`.],
+  [Thin-client hints, active-malicious `Ext2`/`Ext5` 3PC, smudging-free MPC rounding & attested `ErasureReceipt`.],
   accent: c-amber,
 )
 
@@ -197,14 +197,14 @@
 // L2 Stage 2 (y: 414..612pt, h = 198pt)
 #card(
   x: 554pt, y: 414pt, w: 492pt, h: 198pt,
-  title: "UC MPC-Rounded Decryption & ErasureReceipt",
+  title: "Smudging-Free MPC-Rounded Decrypt & Erasure",
   tag: "1,072 B ATTESTED",
   accent: c-emerald,
   bg: c-emerald-bg,
   pad-y: 9pt,
   crypto-body({
-    bullet-item(accent: c-emerald, lead: [Smudging-Free UC MPC-Rounded Decryption:])[
-      Strips lattice noise #strong[inside MPC] via divisible-modulus carry-extracted rounding before opening — defeating `BKS`/`2026/485` `1/4`-rate wrap failures & remainder half-space leaks without giant smudging.
+    bullet-item(accent: c-emerald, lead: [Smudging-Free MPC-Rounded Decryption:])[
+      Strips lattice noise #strong[inside MPC] via divisible-modulus carry-extracted rounding before opening — defeating `BKS`/`2026/485` `1/4`-rate wrap failures & remainder half-space leaks without giant smudging (in-process reference in `hfhss`; networked `Ext2` runtime separate).
     ]
     v(4pt)
     bullet-item(accent: c-amber, lead: [`1,072 B` Chained 3-Custodian `ErasureReceipt`:])[
@@ -291,7 +291,7 @@
     ]
     v(4pt)
     bullet-item(accent: c-cyan, lead: [Ephemeral Session Keys & `RowLedger` Caps:])[
-      Mandatory per-session key rotation, hard per-key sample caps (`<= 2^24`), and pre-decrypt `settle_gemm_mod_p61` / `OuterLab` checks prevent adaptive oracle reuse.
+      Mandatory per-session key rotation, hard per-key sample caps (`<= 2^24`), and pre-decrypt `settle_gemm_mod_p61` checks prevent adaptive oracle reuse.
     ]
   })
 )

@@ -105,7 +105,7 @@
     ), height: 22pt)
     v(8pt)
     text(size: 9.9pt, fill: c-dim, [
-      Exact #mono("u64", size: 9.4pt, fill: c-emerald-hi) conservation (#mono("sum(payouts) == escrow", size: 9.4pt, fill: c-emerald-hi)). Releases after challenge window clears or Eager PQ vFHE passes.
+      Exact #mono("u64", size: 9.4pt, fill: c-emerald-hi) conservation (#mono("sum(payouts) == escrow", size: 9.4pt, fill: c-emerald-hi)). Releases after challenge window clears or stateful #mono("Ring71 + OuterLab", size: 9.2pt, fill: c-violet-hi) check passes.
     ])
   }
 )
@@ -198,7 +198,7 @@
   pad-y: 9pt,
   {
     text(size: 10.5pt, fill: c-body, [
-      Holds mod-#mono("Q", size: 9.8pt, fill: c-amber-hi) hints (#mono("U_p = S_p W", size: 9.6pt, fill: c-amber-hi)), runs active-malicious #mono("Ext2/Ext5", size: 9.6pt, fill: c-amber-hi) 3PC & UC MPC-rounded decryption, and attests #mono("1,072 B", size: 9.6pt, fill: c-amber-hi) #mono("ErasureReceipt", size: 9.6pt, fill: c-amber-hi)s.
+      Holds mod-#mono("Q", size: 9.8pt, fill: c-amber-hi) hints (#mono("U_p = S_p W", size: 9.6pt, fill: c-amber-hi)), runs active-malicious #mono("Ext2/Ext5", size: 9.6pt, fill: c-amber-hi) 3PC & smudging-free MPC-rounded decryption, and attests #mono("1,072 B", size: 9.6pt, fill: c-amber-hi) #mono("ErasureReceipt", size: 9.6pt, fill: c-amber-hi)s.
     ])
     v(6pt)
     box(
@@ -349,7 +349,7 @@
         {
           text(font: font-mono, size: 9pt, weight: "bold", fill: c-coral-hi, "DARK FBA BREACH")
           v(2pt)
-          text(size: 9.4pt, fill: c-dim, [Suboptimal / MEV-underfilled clear rejected by #mono("FBA1", size: 8.6pt, fill: c-ink) Farkas check.])
+          text(size: 9.4pt, fill: c-dim, [Suboptimal / MEV-underfilled clear rejected by #mono("FBA1", size: 8.6pt, fill: c-ink) Farkas check (`~31k CU` 1-tx).])
         }
       ),
     )

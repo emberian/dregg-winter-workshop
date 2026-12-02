@@ -1,6 +1,6 @@
 #import "_theme.typ": *
 
-#show: poster-setup.with(title: "dreggference — On-Chain Solana Flows (Zero Central Infra)")
+#show: poster-setup.with(title: "dreggference — On-Chain Solana SBF Flows (3 Live Programs, Zero Central Infra)")
 
 #poster-backdrop(glow-left: c-violet, glow-right: c-cyan)
 
@@ -42,23 +42,23 @@
       clip: true,
       {
         place(top + left, rect(width: 4pt, height: h, fill: accent))
-        pad(left: 13pt, right: 10pt, top: 10pt, bottom: 9pt, {
+        pad(left: 13pt, right: 10pt, top: 11pt, bottom: 10pt, {
           badge(code, accent: accent, size: 8.5pt)
           v(6pt)
-          text(size: 11.8pt, weight: "bold", fill: c-ink, title)
-          v(4pt)
-          text(size: 9.1pt, fill: c-dim, desc)
-          v(6pt)
+          text(size: 12pt, weight: "bold", fill: c-ink, title)
+          v(5pt)
+          text(size: 9.2pt, fill: c-dim, desc)
+          v(8pt)
           stack(
             dir: ttb,
-            spacing: 3pt,
+            spacing: 4pt,
             ..progs.map(p =>
               box(
-                inset: (x: 5pt, y: 2pt),
-                radius: 3.5pt,
+                inset: (x: 6pt, y: 2.5pt),
+                radius: 4pt,
                 fill: c-bg.transparentize(15%),
                 stroke: 0.6pt + accent.transparentize(55%),
-                text(font: font-mono, size: 7.7pt, fill: accent.lighten(28%), p),
+                text(font: font-mono, size: 7.8pt, fill: accent.lighten(28%), p),
               )
             )
           )
@@ -75,13 +75,13 @@
   poster-num: "02 / 03",
   accent: c-violet,
   pills: (
-    badge("ZERO CENTRAL INFRA", accent: c-emerald),
+    badge("3 LIVE SBF PROGRAMS", accent: c-emerald),
     badge("PINOCCHIO SOLANA SBF", accent: c-violet),
     badge("ZERO HARDWARE TEEs", accent: c-cyan),
     badge("LEAN 4 MECHANIZED", accent: c-amber),
   ),
-  title: [On-Chain Solana Flows — Zero Central Infrastructure],
-  subtitle: [Four permissionless Solana SBF capabilities: Confidential AI, Sealed Dark FBA, AI Agent Risk-Polytope Vaults, and Post-Quantum Custody.],
+  title: [On-Chain Solana SBF Flows — Zero Central Infrastructure],
+  subtitle: [Three live-deployed Solana SBF flows: Confidential AI + PTJ1 Slashing, MEV-Immune Sealed Dark FBA, and On-Chain PQ Ring71 + OuterLab Primitive.],
   right-box: box(
     width: 470pt, height: 90pt,
     radius: 10pt,
@@ -96,7 +96,7 @@
         row-gutter: 6pt,
         column-gutter: 8pt,
         stack(dir: ltr, spacing: 6pt, pad(top: 2pt, circle(radius: 3.5pt, fill: c-cyan)), text(size: 9.4pt, fill: c-body, [#strong[Cyan:] Client & Off-Chain Crypto])),
-        stack(dir: ltr, spacing: 6pt, pad(top: 2pt, circle(radius: 3.5pt, fill: c-amber)), text(size: 9.4pt, fill: c-body, [#strong[Amber:] \$DREGG Custodians & PQ])),
+        stack(dir: ltr, spacing: 6pt, pad(top: 2pt, circle(radius: 3.5pt, fill: c-amber)), text(size: 9.4pt, fill: c-body, [#strong[Amber:] \$DREGG Custodians & MPC])),
         stack(dir: ltr, spacing: 6pt, pad(top: 2pt, circle(radius: 3.5pt, fill: c-violet)), text(size: 9.4pt, fill: c-body, [#strong[Violet:] On-Chain Solana SBF])),
         stack(dir: ltr, spacing: 6pt, pad(top: 2pt, circle(radius: 3.5pt, fill: c-emerald)), text(size: 9.4pt, fill: c-body, [#strong[Emerald / Coral:] Invariants / Slash])),
       )
@@ -123,272 +123,226 @@
     )
   )
 }
-#zone-hdr(40pt, 166pt, "CAPABILITY LANE", c-dim)
-#zone-hdr(222pt, 238pt, "1 · CLIENT / EDGE / AGENT", c-cyan)
+#zone-hdr(40pt, 166pt, "LIVE SBF LANE", c-dim)
+#zone-hdr(222pt, 238pt, "1 · CLIENT / TRADER / PROVER", c-cyan)
 #zone-hdr(484pt, 272pt, "2 · OFF-CHAIN CRYPTO & 3 CUSTODIANS", c-amber)
 #zone-hdr(780pt, 348pt, "3 · ON-CHAIN SOLANA SBF VERIFICATION", c-violet)
 #zone-hdr(1152pt, 398pt, "4 · SETTLEMENT, SLASH & HONEST BOUNDARY", c-emerald)
 
 // ===========================================================================
-// SWIMLANE A: CONFIDENTIAL AI BULLETIN BOARD (y: 170..380pt, h = 210pt)
+// SWIMLANE A: CONFIDENTIAL AI + PTJ1 SLASHING (y: 172..392pt, h = 220pt)
 // ===========================================================================
-#lane-bg(x: 214pt, y: 170pt, w: 1346pt, h: 210pt, accent: c-cyan)
+#lane-bg(x: 214pt, y: 172pt, w: 1346pt, h: 220pt, accent: c-cyan)
 #lane-rail(
-  170pt, 210pt,
-  "FLOW A",
-  "Confidential AI Bulletin Board",
-  [Optimistic (\~2–3 txs, pennies/req) OR Eager PQ vFHE (`Ring71 + OuterLab`).],
+  172pt, 220pt,
+  "FLOW A · REAL TODAY",
+  "Confidential AI & PTJ1 Slashing",
+  [Live on Bonsai-27B: optimistic \$DREGG bonds, single-column `PTQ1_0` court & `1,072 B` erasure.],
   ("dreggference-program", "dreggference-col-dispute"),
   accent: c-cyan,
 )
 
-// Row A1: Happy Path (y: 180..288pt, h = 108pt)
-#step-box(222pt, 180pt, 238pt, 108pt, "Wallet → SubmitPrompt", accent: c-cyan, tag: "PAD 128/256/512 B", {
-  text(size: 9.6pt, fill: c-body, [
-    #strong[Talisman / Wallet Standard] encrypts prompt (#mono("X25519 + TurboSHAKE256", size: 8.3pt, fill: c-cyan-hi)) with fixed-bucket padding, locking escrow into #mono("PromptJob", size: 8.5pt, fill: c-ink) PDA.
+// Row A1: Happy Path (y: 182..298pt, h = 116pt)
+#step-box(222pt, 182pt, 238pt, 116pt, "Wallet → SubmitPrompt", accent: c-cyan, tag: "PAD 128/256/512 B", {
+  text(size: 9.7pt, fill: c-body, [
+    #strong[Talisman / Wallet Standard] encrypts prompt (#mono("X25519 + TurboSHAKE256", size: 8.3pt, fill: c-cyan-hi)) with fixed-bucket padding, locking escrow into #mono("PromptJob", size: 8.5pt, fill: c-ink) PDA (rejecting fee/hook/delegate mints).
   ])
 })
 
-#step-box(484pt, 180pt, 272pt, 108pt, "0-Trust GPU + 3 Custodians", accent: c-amber, tag: "POST_RESPONSE", {
-  text(size: 9.6pt, fill: c-body, [
-    Permissionless GPU mines encrypted matmuls (#mono("Dark-PoUW / M31 LPN", size: 8.5pt, fill: c-cyan-hi)); 3 #mono("$DREGG", size: 8.6pt, fill: c-amber-hi) custodians verify #strong[before decrypt] (#mono("Settled", size: 8.5pt, fill: c-amber-hi) / #mono("Ext2", size: 8.5pt, fill: c-amber-hi) 3PC) & post #mono("settled_root", size: 8.5pt, fill: c-ink).
+#step-box(484pt, 182pt, 272pt, 116pt, "0-Trust GPU + 3 Custodians", accent: c-amber, tag: "POST_RESPONSE", {
+  text(size: 9.7pt, fill: c-body, [
+    Permissionless GPU runs #mono("llama-dark-pouw", size: 8.5pt, fill: c-cyan-hi) (#mono("PTQ1_0", size: 8.5pt, fill: c-cyan-hi) / #mono("M31 LPN", size: 8.5pt, fill: c-cyan-hi)); 3 #mono("$DREGG", size: 8.6pt, fill: c-amber-hi) custodians verify #strong[before decrypt] (#mono("Settled", size: 8.5pt, fill: c-amber-hi) / #mono("Ext2", size: 8.5pt, fill: c-amber-hi)) & post #mono("settled_root", size: 8.5pt, fill: c-ink).
   ])
 })
 
-#step-box(780pt, 180pt, 348pt, 108pt, "Dual Verification Gate (SBF)", accent: c-violet, tag: "2 MODES", {
-  grid(
-    columns: (1fr, 1fr),
-    column-gutter: 7pt,
-    box(width: 100%, height: 61pt, inset: (x: 7pt, y: 6pt), radius: 5pt, fill: c-bg, stroke: 0.8pt + c-cyan.transparentize(45%), {
-      text(font: font-mono, size: 8.3pt, weight: "bold", fill: c-cyan-hi, "OPTIMISTIC (DEFAULT)")
-      v(2.5pt)
-      text(size: 8.7pt, fill: c-dim, [Challenge window backed by locked \$DREGG bonds (\~2–3 txs total).])
-    }),
-    box(width: 100%, height: 61pt, inset: (x: 7pt, y: 6pt), radius: 5pt, fill: c-bg, stroke: 0.8pt + c-violet.transparentize(45%), {
-      text(font: font-mono, size: 8.3pt, weight: "bold", fill: c-violet-hi, "EAGER PQ vFHE")
-      v(2.5pt)
-      text(size: 8.7pt, fill: c-dim, [Chunked `ProofBuffer` + stateful `Ring71 + OuterLab` (100% rent reclaimed).])
-    }),
-  )
+#step-box(780pt, 182pt, 348pt, 116pt, "Optimistic Window & Erasure Court", accent: c-violet, tag: "2–3 TXS · ~32.5k CU", {
+  text(size: 9.7pt, fill: c-body, [
+    Responder's locked #mono("$DREGG", size: 8.6pt, fill: c-amber-hi) bond underwrites the challenge window. If challenged by the job user, all 3 custodians post a #mono("1,072 B", size: 8.6pt, fill: c-violet-hi) strict #mono("Ed25519SigVerify", size: 8.4pt, fill: c-violet-hi) #mono("ErasureReceipt", size: 8.5pt, fill: c-ink) (#mono("~206k CU", size: 8.4pt, fill: c-ink), strict point & torsion checks).
+  ])
 })
 
-#step-box(1152pt, 180pt, 398pt, 108pt, "SettleJob Auto-Split & Payout", accent: c-emerald, bg: c-emerald-bg, tag: "70/15/15 · 85/15/0", {
-  text(size: 9.6pt, fill: c-body, [
-    Releases escrow atomically (#strong[70%] GPU / #strong[15%] Custodians / #strong[15%] Treasury, or #strong[0%] surcharge in #mono("$DREGG", size: 8.6pt, fill: c-amber-hi) with opt-in custodian auto-compound).
+#step-box(1152pt, 182pt, 398pt, 116pt, "SettleJob Auto-Split & Payout", accent: c-emerald, bg: c-emerald-bg, tag: "70/15/15 · 85/15/0", {
+  text(size: 9.7pt, fill: c-body, [
+    Exact #mono("u64", size: 8.6pt, fill: c-emerald-hi) escrow conservation: #strong[70%] GPU / #strong[15%] Custodians / #strong[15%] Treasury (or #strong[85/15/0] in #mono("$DREGG", size: 8.6pt, fill: c-amber-hi) with opt-in auto-compound).
   ])
   v(4pt)
-  text(size: 9pt, fill: c-emerald-hi, [#strong[Zero trusted setup, zero BN254, zero TEEs.]])
+  text(size: 9.1pt, fill: c-emerald-hi, [#strong[Real today on 27B ternary models — zero TEEs, zero BN254.]])
 })
 
-// Row A2: Objective Dispute / Erasure Slash Branch (y: 302..370pt, h = 68pt)
-#step-box(222pt, 302pt, 906pt, 68pt, "Objective Challenge & Erasure Branch (Any Challenger / Job User During Window)", accent: c-coral, bg: c-coral-bg, tag: "DISPUTE PATH", {
+// Row A2: Objective Dispute / Erasure Slash Branch (y: 308..382pt, h = 74pt)
+#step-box(222pt, 308pt, 906pt, 74pt, "Objective On-Chain Fraud Courts (Zero Governance · Permissionless Challenge)", accent: c-coral, bg: c-coral-bg, tag: "PTJ1 · DPWT · ERASURE", {
   grid(
-    columns: (1fr, 1fr, 1fr),
-    column-gutter: 8pt,
-    text(size: 9.1pt, fill: c-body, [#mono("PTJ1", size: 8.5pt, fill: c-coral-hi) #strong[Single-Col Dispute:] Authenticates 1 `PTQ1_0` col & checks `dot(row, col) mod Q5`.]),
-    text(size: 9.1pt, fill: c-body, [#mono("DPWT", size: 8.5pt, fill: c-coral-hi) #strong[Inadmissible Block:] Rejects shortcut low-rank `128x128` tiles (e.g., `H_128`).]),
-    text(size: 9.1pt, fill: c-body, [#mono("1,072 B", size: 8.5pt, fill: c-coral-hi) #strong[ErasureReceipt:] 3-of-3 Ed25519 unlearning; #emph[honest 1-of-3 RAM boundary].]),
+    columns: (1.12fr, 0.96fr, 0.92fr),
+    column-gutter: 9pt,
+    text(size: 9.2pt, fill: c-body, [#mono("PTJ1", size: 8.5pt, fill: c-coral-hi) #strong[Single-Col Slash (`~133k CU`):] Checks `dot(row, col) mod Q5` against real #mono("4x34816", size: 8.4pt, fill: c-ink) Bonsai Merkle roots (`1,160 B` cache).]),
+    text(size: 9.2pt, fill: c-body, [#mono("DPWT", size: 8.5pt, fill: c-coral-hi) #strong[Inadmissible Block (`~295k CU`):] Rejects low-rank shortcut `128x128` tiles (e.g., `H_128`).]),
+    text(size: 9.2pt, fill: c-body, [#mono("1,072 B", size: 8.5pt, fill: c-coral-hi) #strong[Erasure Timeout:] Slashes lazy/missing unlearning; #emph[honest 1-of-3 RAM boundary].]),
   )
 })
 
-#step-box(1152pt, 302pt, 398pt, 68pt, "50 / 50 $DREGG Bond Slash", accent: c-coral, bg: c-coral-bg, tag: "NO GOVERNANCE", {
-  text(size: 9.3pt, fill: c-body, [
-    Proven fault or erasure timeout slashes #mono("bonded + unbonding", size: 8.4pt, fill: c-ink) \$DREGG → #strong[50%] Challenger / #strong[50%] Treasury; resets #mono("epochs_clean = 0", size: 8.4pt, fill: c-coral-hi).
+#step-box(1152pt, 308pt, 398pt, 74pt, "50 / 50 Slash + Escrow Refund", accent: c-coral, bg: c-coral-bg, tag: "REFUND_SLASHED_JOB", {
+  text(size: 9.4pt, fill: c-body, [
+    Slashes #mono("bonded + unbonding", size: 8.4pt, fill: c-ink) \$DREGG → #strong[50%] Challenger / #strong[50%] Treasury, resets #mono("epochs_clean = 0", size: 8.4pt, fill: c-coral-hi), and #mono("op 17", size: 8.4pt, fill: c-ink) refunds job user's escrow.
   ])
 })
 
 // Arrows for Flow A
-#arrow-h(461pt, 482pt, 234pt, c-cyan)
-#arrow-h(757pt, 778pt, 234pt, c-amber)
-#arrow-h(1129pt, 1150pt, 234pt, c-emerald)
-#arrow-v(954pt, 289pt, 301pt, c-coral, sz: 5.8pt)
-#arrow-h(1129pt, 1150pt, 336pt, c-coral)
+#arrow-h(461pt, 482pt, 240pt, c-cyan)
+#arrow-h(757pt, 778pt, 240pt, c-amber)
+#arrow-h(1129pt, 1150pt, 240pt, c-emerald)
+#arrow-v(954pt, 299pt, 307pt, c-coral, sz: 5.5pt)
+#arrow-h(1129pt, 1150pt, 345pt, c-coral)
 
 // ===========================================================================
-// SWIMLANE B: SEALED DARK FREQUENT BATCH AUCTIONS (y: 392..524pt, h = 132pt)
+// SWIMLANE B: MEV-IMMUNE SEALED-BID DARK FBA (y: 406..576pt, h = 170pt)
 // ===========================================================================
-#lane-bg(x: 214pt, y: 392pt, w: 1346pt, h: 132pt, accent: c-violet)
+#lane-bg(x: 214pt, y: 406pt, w: 1346pt, h: 170pt, accent: c-violet)
 #lane-rail(
-  392pt, 132pt,
-  "FLOW B",
-  "Sealed Dark FBA Auctions",
-  [Uniform-price batch auctions (`256–2,000` orders) with 1-tx Farkas optimality.],
-  ("dreggference-darkfba",),
+  406pt, 170pt,
+  "FLOW B · DARK FBA",
+  "MEV-Immune Sealed-Bid FBA",
+  [Sealed across 3 custodians before clearing; 1-tx Farkas optimality (`~31k CU`) at settlement.],
+  ("dreggference-darkfba", "18 KiB · zero-alloc SBF"),
   accent: c-violet,
 )
 
-#step-box(222pt, 402pt, 238pt, 112pt, "Sealed Limit Orders", accent: c-cyan, tag: "OPCODE 0 FREEZE", {
-  text(size: 9.5pt, fill: c-body, [
-    Traders secret-share limit orders (`tick 0..63`, `qty`, `side`) across 3 custodians. Order prices & sizes stay sealed until `opcode 0` freezes #mono("book_root", size: 8.5pt, fill: c-ink) on-chain.
+#step-box(222pt, 416pt, 238pt, 150pt, "Sealed Limit Orders", accent: c-cyan, tag: "OPCODE 0 FREEZE", {
+  text(size: 9.8pt, fill: c-body, [
+    Traders secret-share limit orders (`tick 0..63`, `qty`, `side`) across 3 #mono("$DREGG", size: 8.6pt, fill: c-amber-hi)-bonded custodians. Prices & sizes remain sealed until #mono("opcode 0", size: 8.5pt, fill: c-ink) freezes #mono("book_root", size: 8.5pt, fill: c-ink) on-chain — #strong[eliminating pre-trade front-running & sandwiching].
   ])
 })
 
-#step-box(484pt, 402pt, 272pt, 112pt, "3 Custodians (Ext5 3PC)", accent: c-amber, tag: "304-BIT SPDZ MAC", {
-  text(size: 9.5pt, fill: c-body, [
-    3 #mono("$DREGG", size: 8.5pt, fill: c-amber-hi)-bonded custodians clear #strong[256–2,000] orders in active-malicious #mono("B61Ext5", size: 8.5pt, fill: c-amber-hi) MPC with full multi-level partial fills; any single cheater aborts cleanly.
+#step-box(484pt, 416pt, 272pt, 150pt, "3 Custodians (Ext5 3PC MPC)", accent: c-amber, tag: "304-BIT SPDZ MAC", {
+  text(size: 9.8pt, fill: c-body, [
+    3 custodians clear #strong[256–2,000] orders off-chain inside active-malicious #mono("B61Ext5", size: 8.6pt, fill: c-amber-hi) (#mono("304", size: 8.6pt, fill: c-amber-hi)-bit SPDZ MAC) MPC with full multi-level partial fills. Any single deviating custodian triggers deterministic abort.
   ])
 })
 
-#step-box(780pt, 402pt, 348pt, 112pt, "1-Tx Farkas Optimality (FBA1)", accent: c-violet, tag: "SINGLE SOLANA TX", {
-  text(size: 9.5pt, fill: c-body, [
-    #mono("opcode 2", size: 8.5pt, fill: c-violet-hi) settles up to #strong[256 orders in 1 single tx] (`<= 1,232 B` MTU; `opcode 1` staged to `2,000`). A 1-byte Farkas LP dual #mono("d*", size: 8.7pt, fill: c-violet-hi) proves #strong[zero duality gap] (rejecting MEV underfills, balance/limit errors & slot jumps).
+#step-box(780pt, 416pt, 348pt, 150pt, "1-Tx Farkas Optimality (FBA1)", accent: c-violet, tag: "~31k CU · 1,014 B TX", {
+  text(size: 9.8pt, fill: c-body, [
+    #mono("opcode 2", size: 8.6pt, fill: c-violet-hi) settles #strong[256 orders in 1 single Solana tx] (`31,178 CU`, `1,014 B <= 1,232 B` MTU; `opcode 1` staged up to `2,000` orders in `171,993 CU`). A 1-byte Farkas LP dual #mono("d*", size: 8.8pt, fill: c-violet-hi) certifies #strong[zero duality gap] — rejecting MEV underfills, limit breaches & slot jumps.
   ])
 })
 
-#step-box(1152pt, 402pt, 398pt, 112pt, "Uniform Fills & Honest Boundary", accent: c-emerald, bg: c-lane, tag: "POST-CLEAR REVEAL", {
-  text(size: 9.4pt, fill: c-body, [
-    #strong[0-of-3 trust on optimality:] Once `book_root` freezes, even 3-of-3 colluding custodians cannot settle a suboptimal price or MEV underfill.
+#step-box(1152pt, 416pt, 398pt, 150pt, "Anonymized Tape & Honest Boundary", accent: c-emerald, bg: c-lane, tag: "POST-CLEAR TAPE", {
+  text(size: 9.7pt, fill: c-body, [
+    #strong[0-of-3 trust on optimality:] Once `book_root` freezes, even 3-of-3 colluding custodians cannot settle a suboptimal price or MEV underfill (`DarkFbaFarkas.lean`).
   ])
-  v(4pt)
-  text(size: 9.0pt, fill: c-coral-hi, [
-    #strong[Honest boundary:] MEV-immune #emph[before] clearing; anonymized `3 B` book (zero pubkeys) is revealed on-chain at settlement (permanent hiding needs ZK).
+  v(6pt)
+  text(size: 9.4pt, fill: c-coral-hi, [
+    #strong[Honest post-clear boundary:] At settlement, the anonymized `3 B` order tape (#strong[zero trader pubkeys]) is published on-chain to verify Farkas in `31k CU`. Permanent hiding of unfilled orders after settlement requires wrapping Farkas in a ZK proof.
   ])
 })
 
-#arrow-h(461pt, 482pt, 458pt, c-cyan)
-#arrow-h(757pt, 778pt, 458pt, c-amber)
-#arrow-h(1129pt, 1150pt, 458pt, c-violet)
+#arrow-h(461pt, 482pt, 491pt, c-cyan)
+#arrow-h(757pt, 778pt, 491pt, c-amber)
+#arrow-h(1129pt, 1150pt, 491pt, c-violet)
 
 // ===========================================================================
-// SWIMLANE C: AI AGENT RISK-POLYTOPE VAULTS (y: 536..668pt, h = 132pt)
+// SWIMLANE C: ON-CHAIN PQ RING71 + OUTERLAB VERIFIER PRIMITIVE (y: 590..760pt, h = 170pt)
 // ===========================================================================
-#lane-bg(x: 214pt, y: 536pt, w: 1346pt, h: 132pt, accent: c-emerald)
+#lane-bg(x: 214pt, y: 590pt, w: 1346pt, h: 170pt, accent: c-amber)
 #lane-rail(
-  536pt, 132pt,
-  "FLOW C",
-  "AI Agent Risk-Polytope Vaults",
-  [Hard on-chain risk envelope even if LLM is 100% prompt-injected.],
-  ("dreggference-agent-vault",),
-  accent: c-emerald,
-)
-
-#step-box(222pt, 546pt, 238pt, 112pt, "Sandboxed LLM Agent", accent: c-coral, tag: "ZERO KEYS / MEMOS", {
-  text(size: 9.5pt, fill: c-body, [
-    Even under #strong[100% prompt injection], the agent holds #strong[zero signing keys] and cannot emit free-text memos or arbitrary CPIs — only closed typed #mono("dCBOR", size: 8.5pt, fill: c-ink) actions.
-  ])
-})
-
-#step-box(484pt, 546pt, 272pt, 112pt, "keygate Broker", accent: c-cyan, tag: "DCBORTREEAUT", {
-  text(size: 9.5pt, fill: c-body, [
-    Non-possession broker validates closed #mono("DcborTreeAut", size: 8.4pt, fill: c-cyan-hi) grammar (`SwapPinned`, `RebalancePolytope`, `EmergencyPause`), computes post-trade state `x'` & Farkas slack witness, and signs tx.
-  ])
-})
-
-#step-box(780pt, 546pt, 348pt, 112pt, "On-Chain SBF Risk-Polytope Guard", accent: c-violet, tag: "A x' <= b", {
-  text(size: 9.5pt, fill: c-body, [
-    Enforces owner-only #mono("UpdatePolicy", size: 8.5pt, fill: c-ink), #strong[pinned pool registry], exact `u128` ceil slippage floor, #strong[ratcheted HWM cumulative drawdown], and convex polytope #mono("A x' <= b", size: 8.7pt, fill: c-emerald-hi) + Farkas dual slack.
-  ])
-})
-
-#step-box(1152pt, 546pt, 398pt, 112pt, "Policy-Guard Invariants & Scope", accent: c-emerald, bg: c-lane, tag: "POLICY-GUARD PDA", {
-  text(size: 9.4pt, fill: c-body, [
-    Deterministic SBF abort on any unpinned pool, slippage violation, velocity/drawdown breach, or polytope escape.
-  ])
-  v(4pt)
-  text(size: 9.0pt, fill: c-amber-hi, [
-    #strong[Honest scope:] Policy-guard PDA over tracked balances in this preview; live SPL/DEX swap CPIs & on-chain Pyth/Switchboard oracle feeds are next-stage wiring.
-  ])
-})
-
-#arrow-h(461pt, 482pt, 602pt, c-coral)
-#arrow-h(757pt, 778pt, 602pt, c-cyan)
-#arrow-h(1129pt, 1150pt, 602pt, c-violet)
-
-// ===========================================================================
-// SWIMLANE D: POST-QUANTUM THRESHOLD CUSTODY (y: 680..804pt, h = 124pt)
-// ===========================================================================
-#lane-bg(x: 214pt, y: 680pt, w: 1346pt, h: 124pt, accent: c-amber)
-#lane-rail(
-  680pt, 124pt,
-  "FLOW D",
-  "PQ Threshold Custody (qsag)",
-  [Reusable PQ multisigs & Ed25519 → PQ treasury migration.],
-  ("qsag · Compact1122",),
+  590pt, 170pt,
+  "FLOW C · PQ PRIMITIVE",
+  "Ring71 + OuterLab Verifier",
+  [Stateful PQ lattice verifier for compact `dsig-v2` proofs (`r1`, `n0 = 16`, `22` txs).],
+  ("dreggference-program", "zero BN254 · 100% rent back"),
   accent: c-amber,
 )
 
-#step-box(222pt, 690pt, 238pt, 104pt, "Ed25519 → PQ Migration", accent: c-cyan, tag: "QSAGZKH2", {
-  text(size: 9.5pt, fill: c-body, [
-    Legacy Solana owner proves RFC 8032 seed knowledge via #mono("QSAGZKH2", size: 8.5pt, fill: c-cyan-hi) bound to `(genesis, program, vault)`, migrating authority to a PQ committee.
+#step-box(222pt, 600pt, 238pt, 150pt, "Compact dsig-v2 Witness", accent: c-cyan, tag: "R1 · N0 = 16 · 7,776 B", {
+  text(size: 9.8pt, fill: c-body, [
+    Off-chain #mono("dsig-v2", size: 8.6pt, fill: c-cyan-hi) compiles compact PIOP / custody / receipt relations into a post-quantum #mono("Ring71 + OuterLab", size: 8.6pt, fill: c-cyan-hi) proof (#mono("delta_0 <= 1.0045", size: 8.5pt, fill: c-ink), 144-slot CRT over #mono("Z_{p61}[X]/Phi_71", size: 8.4pt, fill: c-ink), zero trusted setup).
   ])
 })
 
-#step-box(484pt, 690pt, 272pt, 104pt, "BeltLatch + Compact1122", accent: c-amber, tag: "REUSABLE MULTISIG", {
-  text(size: 9.5pt, fill: c-body, [
-    Combines Shamir threshold #mono("JortsPoseidon2", size: 8.4pt, fill: c-amber-hi) with #mono("BeltLatch", size: 8.5pt, fill: c-amber-hi) one-use leaf burning and #mono("Compact1122", size: 8.5pt, fill: c-amber-hi) dual spend authorization.
+#step-box(484pt, 600pt, 272pt, 150pt, "Chunked ProofBuffer Upload", accent: c-amber, tag: "<= 960 B / CHUNK", {
+  text(size: 9.8pt, fill: c-body, [
+    #mono("InitProofBuffer", size: 8.5pt, fill: c-ink) + #mono("AppendProofChunk", size: 8.5pt, fill: c-ink) stream the `7,776 B` bundle in `10` MTU-safe txs. Step #0 sets #mono("frozen = 1", size: 8.5pt, fill: c-amber-hi) and pins #mono("buffer_digest", size: 8.5pt, fill: c-amber-hi) inside #mono("VerifyState", size: 8.5pt, fill: c-ink) (`AUDIT-3` anti-TOCTOU).
   ])
 })
 
-#step-box(780pt, 690pt, 348pt, 104pt, "MTU-Safe Packet Staging", accent: c-violet, tag: "<= 1,232 B MTU", {
-  text(size: 9.5pt, fill: c-body, [
-    Dual PQ spend payloads (\~5.5 KiB total) chunk cleanly into Solana MTU-compliant packets (`6` staged packets) for Builder Treasury & vault-owner signing.
+#step-box(780pt, 600pt, 348pt, 150pt, "Stateful SBF Lattice Stepper", accent: c-violet, tag: "22 TXS · <= 1.0M CU", {
+  text(size: 9.8pt, fill: c-body, [
+    #mono("VerifyRing71Step", size: 8.6pt, fill: c-violet-hi) runs `22` checkpointed Agave SBF txs (`960k` CU peak, `15.05M` CU total, `256 KiB` heap, zero BN254): `InitLane` → `JlBeta` → `JlCombine` → `FinalInit` → `FinalUnpack` → `FinalCols` (`OuterLabState.lean` proved equivalent to monolithic).
   ])
 })
 
-#step-box(1152pt, 690pt, 398pt, 104pt, "Quantum-Safe Custody & Boundary", accent: c-amber, bg: c-lane, tag: "HONEST SBF BOUND", {
-  text(size: 9.3pt, fill: c-body, [
-    Hardens treasuries & vault owners against CRQC Ed25519 breaks. #text(fill: c-coral-hi)[#strong[Boundary:] Compact1122 prebuilt tables exceed Solana's `256 KiB` heap cap; streaming account-backed SBF verification is actively in progress.]
+#step-box(1152pt, 600pt, 398pt, 150pt, "Rent Reclaim & Explicit Future Scope", accent: c-amber, bg: c-lane, tag: "NOT 64-LAYER 27B", {
+  text(size: 9.7pt, fill: c-body, [
+    #mono("CloseProofBuffer", size: 8.5pt, fill: c-emerald-hi) closes both PDAs atomically, reclaiming #strong[100% of temporary rent] (`~0.158 SOL`) and unlocking immediate settlement.
+  ])
+  v(6pt)
+  text(size: 9.4pt, fill: c-coral-hi, [
+    #strong[Honest scope:] Currently verified on `r1` (`n0 = 16`) in SBF (`r2` `n0 = 900` needs heap streaming). #strong[Does NOT prove 64 layers of a 27B transformer in one shot] — full 64-layer folding into `OuterLab` is explicit future work.
   ])
 })
 
-#arrow-h(461pt, 482pt, 742pt, c-cyan)
-#arrow-h(757pt, 778pt, 742pt, c-amber)
-#arrow-h(1129pt, 1150pt, 742pt, c-violet)
+#arrow-h(461pt, 482pt, 675pt, c-cyan)
+#arrow-h(757pt, 778pt, 675pt, c-amber)
+#arrow-h(1129pt, 1150pt, 675pt, c-violet)
 
 // ===========================================================================
-// BOTTOM STRIP: BALLPARK MODELED PERFORMANCE ENVELOPE (y: 822..948pt)
+// BOTTOM STRIP: MEASURED LIVE SBF ENVELOPE + COMPANION REPOS (y: 776..948pt)
 // ===========================================================================
 #card(
-  x: 40pt, y: 822pt, w: 1520pt, h: 126pt,
-  title: "Ballpark Modeled On-Chain Performance Envelope",
-  tag: "MODELED / BALLPARK — CONSTRUCTIONS ACTIVELY IMPROVING",
+  x: 40pt, y: 776pt, w: 1520pt, h: 172pt,
+  title: "Measured Live SBF Envelope (3 Deployed Programs) & Companion Repositories",
+  tag: "LOCALNET / DEVNET MEASURED — CONSTRUCTIONS ACTIVELY IMPROVING",
   accent: c-violet,
   bg: c-lane,
   pad-y: 9pt,
   {
     grid(
-      columns: (1fr, 1fr, 1fr, 1fr, 1fr),
-      column-gutter: 10pt,
-      box(width: 100%, height: 68pt, inset: (x: 10pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-cyan.transparentize(45%), {
-        text(font: font-mono, size: 8.6pt, weight: "bold", fill: c-cyan-hi, "OPTIMISTIC PROMPT SETTLE")
+      columns: (1fr, 1fr, 1fr, 1fr),
+      column-gutter: 11pt,
+      box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-cyan.transparentize(45%), {
+        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-cyan-hi, "OPTIMISTIC AI + ERASURE")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [\~2–3 txs · tens of k CU])
+        text(size: 13pt, weight: "bold", fill: c-ink, [\~32.5k CU · \~206k Erasure])
         v(2pt)
-        text(size: 8.8pt, fill: c-dim, [\~pennies/request (ballpark modeled)])
+        text(size: 8.9pt, fill: c-dim, [3-tx settle + 1,072 B strict 3x Ed25519 receipt])
       }),
-      box(width: 100%, height: 68pt, inset: (x: 10pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-violet.transparentize(45%), {
-        text(font: font-mono, size: 8.6pt, weight: "bold", fill: c-violet-hi, "256-ORDER DARK FBA CLEAR")
+      box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-coral.transparentize(45%), {
+        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-coral-hi, "PTJ1 & DPWT SLASHING")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [1 single tx · tens of k CU])
+        text(size: 13pt, weight: "bold", fill: c-ink, [\~133k PTJ1 · \~295k DPWT])
         v(2pt)
-        text(size: 8.8pt, fill: c-dim, [<= 1,232 B MTU · staged up to 2,000 orders])
+        text(size: 8.9pt, fill: c-dim, [Real 4x34,816 Bonsai col court + H_128 block court])
       }),
-      box(width: 100%, height: 68pt, inset: (x: 10pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-coral.transparentize(45%), {
-        text(font: font-mono, size: 8.6pt, weight: "bold", fill: c-coral-hi, "SINGLE-COL PTQ1_0 DISPUTE")
+      box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-violet.transparentize(45%), {
+        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-violet-hi, "256-ORDER DARK FBA CLEAR")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [\~100–250k CU / cell])
+        text(size: 13pt, weight: "bold", fill: c-ink, [1 single tx · 31,178 CU])
         v(2pt)
-        text(size: 8.8pt, fill: c-dim, [Exact `dot(row, col) mod Q5` resolution])
+        text(size: 8.9pt, fill: c-dim, [1,014 B <= 1,232 B MTU · staged to 2,000 (172k CU)])
       }),
-      box(width: 100%, height: 68pt, inset: (x: 10pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-emerald.transparentize(45%), {
-        text(font: font-mono, size: 8.6pt, weight: "bold", fill: c-emerald-hi, "AGENT VAULT POLYTOPE")
+      box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-amber.transparentize(45%), {
+        text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-amber-hi, "PQ RING71 + OUTERLAB (R1)")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [\~15–35k CU / action])
+        text(size: 13pt, weight: "bold", fill: c-ink, [22 txs · 960k CU peak])
         v(2pt)
-        text(size: 8.8pt, fill: c-dim, [`A x' <= b` + Farkas slack + HWM ratchet])
+        text(size: 8.9pt, fill: c-dim, [n0 = 16 primitive · zero BN254 · 100% rent back])
       }),
-      box(width: 100%, height: 68pt, inset: (x: 10pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-amber.transparentize(45%), {
-        text(font: font-mono, size: 8.6pt, weight: "bold", fill: c-amber-hi, "EAGER PQ vFHE STEPPER")
-        v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [<= 1.0M CU / step])
-        v(2pt)
-        text(size: 8.8pt, fill: c-dim, [`Ring71 + OuterLab` · 100% rent reclaimed])
-      }),
+    )
+    v(8pt)
+    box(
+      width: 100%,
+      inset: (x: 11pt, y: 6.5pt),
+      radius: 6pt,
+      fill: c-bg,
+      stroke: 0.8pt + c-border-h,
+      text(size: 9.3pt, fill: c-dim, [
+        #strong[#text(fill: c-ink)[Companion Repos (Off-Chain / Separate Deployment):]]
+        #mono("qsag", size: 8.8pt, fill: c-amber-hi) — PQ threshold treasury custody (`QSAGZKH2` + `BeltLatch` + `Compact1122`, off-chain quorum & MTU packet staging while streaming SBF verifier matures) ·
+        #mono("keygate", size: 8.8pt, fill: c-emerald-hi) — process-isolated non-possession credential & Solana signing broker (`DcborTreeAut`, pinned pool allowlists, spend/velocity/drawdown caps, `< 30 ms` PQ guardrails).
+      ])
     )
   }
 )
 
 #colophon(
-  "dreggference · Poster 02/03: On-Chain Solana Flows (Zero Central Infra) · Source: posters/02-onchain-flows.typ",
-  "Dual-Licensed Apache-2.0 / MIT · Localnet & Devnet Research Preview · Modeled Envelopes Actively Improving"
+  "dreggference · Poster 02/03: On-Chain Solana SBF Flows (3 Live Programs) · Source: posters/02-onchain-flows.typ",
+  "Dual-Licensed Apache-2.0 / MIT · Localnet & Devnet Research Preview · Zero Central Infrastructure"
 )

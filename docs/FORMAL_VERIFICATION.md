@@ -2,7 +2,7 @@
 
 This document summarizes the Lean 4 (`v4.36.0`) formal verification suite in `lean/` and the
 cryptanalytic / Solana SBF security audit of the on-chain verifiers and custody programs in
-`crates/dreggference-{wire,program,col-dispute,darkfba,agent-vault}`.
+`crates/dreggference-{wire,program,col-dispute,darkfba}`.
 
 ## 1. Mechanization Summary (`lean/`)
 
@@ -86,7 +86,7 @@ selection, and the `1,072 B` 3-custodian attested `ErasureReceipt`:
 ## 3. Live Solana SBF Cryptanalytic Audit & Remediations
 
 Audited `dreggference-wire`, `dreggference-program`, `dreggference-sdk`, `dreggference-col-dispute`,
-`dreggference-darkfba`, and `dreggference-agent-vault`. Six concrete protocol/SBF vulnerabilities
+and `dreggference-darkfba`. Six concrete protocol/SBF vulnerabilities
 plus the standalone `ErasureReceipt` authentication gap were identified and remediated:
 
 1. **`[AUDIT-1]` Innocent-Operator Framing & Double-Slash Loop in `handle_dispute_winning_tile` (`dreggference-program/src/processor.rs`)**:
@@ -116,11 +116,11 @@ integration or exploit-rejection test across `crates/dreggference-sdk/tests/svm_
 
 | On-Chain Verifier / Invariant | SBF Verification / Rejection Test | Measured SBF Cost |
 |---|---|---|
-| `Ring71 + OuterLab` stateful verifier (`OuterLabState.lean`) | `e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf`, `rejects_toctou_buffer_mutation_and_cross_job_replay`, `rejects_flipped_ring71_proof_byte` | `34` steps, `1,163,089` max CU/step (`30,984,093` total CU) |
-| `PTQ1_0` single-column inner-product court (`ColDispute.lean`) | Real Bonsai `K = 5120`, `Q5` 40-tile authentication & fraud slash (`dreggference-col-dispute`) | `239,176` CU (`313 B` resolve tx, `1,205 B` `PTC1` cache) |
-| Sealed `Dark FBA` Farkas clearing (`DarkFbaFarkas.lean`) | `256`-order & `2,000`-order `FBA1` settlement (`dreggference-darkfba`) | `23,401` CU (`256` orders) / `161,238` CU (`2,000` orders) |
+| `Ring71 + OuterLab` stateful verifier primitive (`OuterLabState.lean`, `r1` `n0 = 16`) | `e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf`, `rejects_toctou_buffer_mutation_and_cross_job_replay`, `rejects_flipped_ring71_proof_byte` | `22` steps (`960,064` max CU/step, `15.05M` total CU on `0cbb81f`; `34` steps pre-batching) |
+| `PTQ1_0` single-column inner-product court (`ColDispute.lean`) | Real Bonsai `K = 5120`, `Q5` 40-tile authentication & fraud slash (`dreggference-col-dispute`) | `133,564–133,567` CU (`277 B` resolve tx, `1,205 B` `PTC1` cache) |
+| Sealed `Dark FBA` Farkas clearing (`DarkFbaFarkas.lean`) | `256`-order & `2,000`-order `FBA1` settlement (`dreggference-darkfba`) | `31,178` CU (`256` single-tx) / `24,999` (`256` buffered) / `171,993` CU (`2,000` staged) |
 | `$DREGG` (`XkeTX`) bond lock & single-slash isolation (`VaultInvariants.lean`) | `rejects_unbond_slash_evasion`, `rejects_dispute_on_open_or_already_slashed_job`, `rejects_native_sol_self_aliasing_in_settle_job` | `< 45,000` CU per vault/slash instruction |
-| `1,072 B` 3-custodian signed & chained `ErasureReceipt` (`VaultInvariants.lean`) | `e2e_erasure_receipt_verification_and_timeout_slashing`, `rejects_unauthenticated_or_unchained_erasure_receipt` | `300,358` CU standalone SBF (`sol_curve_multiscalar_mul`) |
+| `1,072 B` 3-custodian signed & chained `ErasureReceipt` (`VaultInvariants.lean`) | `e2e_erasure_receipt_verification_and_timeout_slashing`, `rejects_unauthenticated_or_unchained_erasure_receipt` | `206,338` CU (precompile + strict point/torsion checks) / `300,358` CU standalone SBF |
 
 ---
 
