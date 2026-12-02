@@ -330,4 +330,58 @@ noncomputable def holBase : DBase where
       rw [holAt?_other _ _ _ hb, holAt?_other _ _ _ hb]
       exact stdDBase.coh V V' O O' hO hO' σ n T hinst hall
 
+/-! ## Non-instance fallback behavior of `holConst` -/
+
+/-- Whenever a base constant occurs at a type `T` where `holAt?` returns `none` (i.e. NOT an
+instance of its standard HOL shape), `holConst` explicitly falls back to `stdConst` (an arbitrary
+chosen element of `semTy V.1 O T` for non-`=` constants). -/
+theorem holConst_fallback_of_none (V : NeVar) (O : OpInterp)
+    (hO : ∀ n p As, (∀ A, A ∈ As → Nonempty A) → Nonempty (O n p As))
+    {n : OTName} {T : HolType}
+    (h : holAt? V.1 O (semTy_nonempty V.1 O V.2 hO) n T = none) :
+    holConst V O hO n T = stdConst V O hO n .undef T := by
+  unfold holConst
+  rw [h]
+
+/-! ## Standard base-constant interpretation (`StdBase`) -/
+
+/-- A model reads the HOL base constants (`T`, `F`, `~`, `/\`, `\/`, `==>`, `!`, `?`, `@`)
+standardly, at their standard types. -/
+structure StdBase (N : Model) : Prop where
+  sT : HEq (N.const tName .undef (boolAt 0)) True
+  sF : HEq (N.const fName .undef (boolAt 0)) False
+  sNot : HEq (N.const notName .undef (arrowAt 0 (boolAt 0) (boolAt 0))) Not
+  sAnd : HEq (N.const andName .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0)))) And
+  sOr : HEq (N.const orName .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0)))) Or
+  sImp : HEq (N.const impName .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))))
+    (fun a b : Prop => a → b)
+  sAll : ∀ α, HEq (N.const allName .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) (boolAt 0)))
+    (fun P : semTy N.var N.op α → Prop => ∀ x, P x)
+  sEx : ∀ α, HEq (N.const exName .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) (boolAt 0)))
+    (fun P : semTy N.var N.op α → Prop => ∃ x, P x)
+  sSel : ∀ α, ∃ inst : Nonempty (semTy N.var N.op α),
+    HEq (N.const selName .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) α))
+      (fun P => @Classical.epsilon _ inst P)
+
+/-- The standard readings, with the constants' names written out. -/
+theorem StdBase.lit {N : Model} (h : StdBase N) :
+    (N.const ⟨["HOL4", "bool", "T"]⟩ .undef (boolAt 0) : Prop) = True ∧
+    (N.const ⟨["HOL4", "bool", "F"]⟩ .undef (boolAt 0) : Prop) = False ∧
+    (N.const ⟨["HOL4", "bool", "~"]⟩ .undef (arrowAt 0 (boolAt 0) (boolAt 0)) : Prop → Prop) = Not ∧
+    (N.const ⟨["HOL4", "bool", "/\\"]⟩ .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) :
+      Prop → Prop → Prop) = And ∧
+    (N.const ⟨["HOL4", "bool", "\\/"]⟩ .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) :
+      Prop → Prop → Prop) = Or ∧
+    (N.const ⟨["HOL4", "min", "==>"]⟩ .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) :
+      Prop → Prop → Prop) = (fun a b => a → b) ∧
+    (∀ α, (N.const ⟨["HOL4", "bool", "!"]⟩ .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) (boolAt 0)) :
+      (semTy N.var N.op α → Prop) → Prop) = fun P => ∀ x, P x) ∧
+    (∀ α, (N.const ⟨["HOL4", "bool", "?"]⟩ .undef (arrowAt 0 (arrowAt 0 α (boolAt 0)) (boolAt 0)) :
+      (semTy N.var N.op α → Prop) → Prop) = fun P => ∃ x, P x) ∧
+    (∀ α i j k, (N.const ⟨["="]⟩ .undef (arrowAt i α (arrowAt j α (boolAt k))) :
+      semTy N.var N.op α → semTy N.var N.op α → Prop) = fun x y => x = y) :=
+  ⟨eq_of_heq h.sT, eq_of_heq h.sF, eq_of_heq h.sNot, eq_of_heq h.sAnd, eq_of_heq h.sOr,
+    eq_of_heq h.sImp, fun α => eq_of_heq (h.sAll α), fun α => eq_of_heq (h.sEx α),
+    fun α i j k => N.eqStd α i j k⟩
+
 end PanZk.HolMeta
