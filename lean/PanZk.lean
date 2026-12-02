@@ -83,3 +83,12 @@ import PanZk.Compile.ProcCheck
 import PanZk.Compile.TwistRam
 import PanZk.Compile.CallInline
 import PanZk.Compile.Subword
+import PanZk.HolMeta.LinkFastSem
+import PanZk.HolMeta.PanSemPort
+import PanZk.Zkvm.BinExtVole
+import PanZk.Zkvm.VoleQsRbr
+import PanZk.Zkvm.AppGlue
+import PanZk.Zkvm.CodecGlue
+import PanZk.Passkey.MacLink
+import PanZk.Passkey.DfaXorAndSound
+import PanZk.Passkey.ZkPasskeySound

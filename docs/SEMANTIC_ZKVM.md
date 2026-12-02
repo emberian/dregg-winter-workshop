@@ -92,16 +92,49 @@ needed here, "a public column that agrees with the statement on the pinned bits 
 `∃` the rest", is not yet a theorem; the compiler lane has it as a requested extension.
 **Open** (owner: `panzk-vcompiler`).
 
-### 1.4 `@witness` hints
+### 1.4 `@witness` hints, `pub`/`sec` app-glue, and typed coprocessor FFI
 
-`@witness x := f(...)` asks the prover for a value the circuit does not compute. In the IR it
-is a `sec` input together with a *proof obligation*, a predicate the program must check; the
-hint function is prover-side only and has no semantics. There is no surface syntax for it yet.
-What exists is its one systematic use: a response variable of section 5 is a hint whose
-obligation ("this is what the memory holds at that address") is discharged by a coprocessor
-instead of by the program, and `run_sound` is the theorem that this is enough. A hint with no
-obligation would be an unconstrained `sec` input, and `tooth_weak_handler_accepts_a_wrong_load`
-is what goes wrong.
+`lean/PanZk/Zkvm/AppGlue.lean`, `lean/PanZk/Zkvm/CodecGlue.lean`, `crates/panzk-zkvm/src/app_glue.rs`,
+`crates/panzk-zkvm/examples/zk_jwt_or_cose_glue.rs`, `crates/panzk-zkvm/tests/app_glue.rs`. **New.**
+
+Pancake is the programmable application logic and glue around verified coprocessors and zero-copy
+parsers — not a re-implementation of SHA or AEAD in Pancake loops.
+
+* **Surface AST & verified lowering (`AppGlue.lean`):**
+  - `Qual` (`pub` / `sec`), `VarDecl`, and zero-copy `SliceDecl` separate public statement inputs
+    from secret registers and memory slices.
+  - Angelic `@witness` blocks (`GlueStmt.witness dstVar guard`) allocate an unconstrained
+    prover-filled register immediately guarded by a Pancake assertion accumulated into `resultVar`.
+    `AppGlue.angelic_witness_sound` proves that any accepting externalized run (`ok = true`,
+    `resultVar = 0`, handlers accepting) implies the existence of an angelic witness assignment
+    `w_angelic : Nat → Word` satisfying every asserted predicate (`assertZero`, `assertEq`,
+    `assertLt`, `witness` guards) and every typed coprocessor call. The negative falsifier
+    `unguarded_angelic_witness_allows_forged_value` proves that omitting the guard admits forged
+    witness values.
+  - Typed coprocessor FFI (`CoprocKind`: `@sha256`, `@blake3`, `@chacha20_poly1305`, `@dfa`)
+    exposes 1-line FFI calls over shared memory slices with Lean-checked call IDs, word counts, and
+    XOR-AND wire-offset formulas (`sha256MsgWireOffset`, `blake3MsgWireOffset`,
+    `chacha20PtWireOffset`) matching `crates/panzk-xorand`.
+* **Reusable zero-copy dCBOR/COSE & JWT slice decoders (`CodecGlue.lean`, `app_glue.rs`):**
+  - `coseGlueProg` (`cose_slice_glue_sound`) decodes a secret 77-byte ES256 `COSE_Key` || 32-byte
+    blind in-place using 3 masked word assertions (`0` nonlinear glue rows!) composed with 1-line
+    `@sha256` or `@blake3` FFI, lifting via `Cose.es256Key_iff` to `es256Key cose = some (beNat qx, beNat y)`.
+  - `jwtGlueProg` (`jwt_claims_slice_glue_sound`) locates a public `M`-word claim substring inside a
+    secret `N`-word (`8 N`-byte) zero-copy JWT payload using an angelic `@witness` word offset
+    guarded by `wIdx < N - M + 1` and a branchless constant-time mux, composed with 1-line `@blake3`
+    or `@sha256` FFI on the exact same slice. Negative falsifiers (`cose_tampered_alg_rejected`,
+    `jwt_out_of_range_witness_offset_rejected`, and `tests/app_glue.rs`) confirm that tampered
+    headers, claims, digests, tags, or out-of-range offsets are rejected.
+* **Measured sub-second zero-knowledge app-glue (`examples/zk_jwt_or_cose_glue.rs`):**
+  Compiled to a single unified XOR-AND circuit and proved in zero knowledge under `panzk-voleith`
+  `Params::qrom_s()` (**128.66-bit post-quantum QROM ZK**, release build on x86-64 Linux):
+
+| Zero-copy app-glue workload (`qrom-s`, 128.66 QROM bits) | Total rows (glue + coproc) | Compile | Prove | Verify | Proof size |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JWT claims slice (`128 B`, `@witness` offset + `@blake3`) | 26,401 (3,873 + 22,528) | 133.2 ms | 184.5 ms | 197.8 ms | 86.37 KB |
+| dCBOR/COSE_Key ES256 (`109 B`, `@blake3`) | 22,528 (0 + 22,528) | 57.7 ms | 134.9 ms | 155.2 ms | 75.19 KB |
+| dCBOR/COSE_Key ES256 (`109 B`, `@sha256`) | 46,592 (0 + 46,592) | 64.0 ms | 246.8 ms | 204.8 ms | 141.35 KB |
+| ChaCha20-Poly1305 AEAD (`32 B` AAD + `64 B` PT, 1-line FFI) | 224,044 (0 + 224,044) | 319.7 ms | 978.2 ms | 810.9 ms | 624.32 KB |
 
 ## 2. The commitment spine
 
@@ -701,7 +734,7 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 
 | # | Link | Where | State |
 | --- | --- | --- | --- |
-| 1 | HOL4 `panSem` is what the Lean port computes | `lean/PanZk/HolMeta`, `lean/PanZk/OpenTheory` (`checkText_sound`) | in progress, `panzk-kernel3`; today the port is checked against HOL4 `EVAL` vectors |
+| 1 | HOL4 `panSem` is what the Lean port computes | `lean/PanZk/HolMeta` (`checkText_tdModel_sat`, `selectAx_sat_of_eps`, `linkFastSem_bool_consistent`, `pan_evaluate_port_nonvacuous`), `lean/PanZk/OpenTheory` | linker exports `InstSigTm` signature-instance invariant + `Consistent` + `StdBase` port non-vacuity (`PanSemPort.lean`); full HOL4 `panSem` article check in progress |
 | 2 | panLang → crepLang | `lean/PanZk/Pancake/CompileProof` (`pc_compile_correct`) | in progress, `panzk-pan2crep` |
 | 3 | crepLang `Crep.evaluate` ↔ unrolled `mexec` (including per-loop tight bounds & `Region.theta`) | `mexec_sound`, `mexec_complete_tight`, `recognized_sound_with`, `lowerPanToRegion_while_is_theta` | proved |
 | 3a | Parameterized entries, acyclic internal calls, subword loads/stores (`LoadByte`/`StoreByte`/`Load32`/`Store32`) | `pan_params_sound_strong`, `pan_inline_sound`, `subword_sound`, `subword_twist_sound` | proved |
@@ -709,7 +742,8 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 | 3c | Compiler Twist-RAM `O(1)` event ports (eliminating `O(ncells^2)` mux trees) | `TwistRam.twistRam_sound`, `twistRam_binary_sound`, `twistRam_complete` | proved |
 | 4 | a program without calls, as steps, is `mexec` of one statement | `execAll_eq_mexec` | proved (this lane) |
 | 5 | a `call` step is a crepLang `ExtCall` | — | open: the port's FFI oracle is fixed, not a parameter |
-| 6 | externalized run + handlers ⟹ source run | `run_sound`, `slice_sound` | proved (this lane) |
+| 6 | externalized run + handlers ⟹ source run | `run_sound`, `slice_sound`, `AppGlue.angelic_witness_sound`, `CodecGlue.cose_slice_glue_sound`, `CodecGlue.jwt_claims_slice_glue_sound` | proved |
+| 6a | VOLEitH Quicksilver RBR soundness on concrete `BinExt320` (`hemb`, `hadd`, `hsmul`, `huniv` discharged via `voleHashExt`) | `BinExtVole`, `VoleQsRbr.delta_round_binExt320`, `chi_round_binExt320`, `kos_line_voleHash`, `kos_round_voleHash_qromS` | proved |
 | 7 | handlers read responses and requests from the initial and final state | `PanZk.Passkey.passkey_run_eq_runF` | open for the slice (section 5); proved for the passkey program (`docs/PASSKEY.md`, P7), by `run_eq_runF`, which applies to any program meeting its two conditions |
 | 8 | load with ghost variables = plain load | — | open (section 5) |
 | 9 | `mexec` of the externalized statement ⟸ the binary gate table is satisfied | `binary_compile_sound`, `binary_region_sound` | proved (this lane); for the `F_p` descriptor `compile_sound`, fully public column |

@@ -14,3 +14,4 @@ dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "45c12b76
 dsig-spine = { git = "https://github.com/emberian/dsig-v2", rev = "45c12b76917d9603942d64242655ea5d74982956" }
 dsig-twist = { git = "https://github.com/emberian/dsig-v2", rev = "45c12b76917d9603942d64242655ea5d74982956" }
 panzk-xorand = { path = "../panzk-xorand" }
+panzk-voleith = { path = "../panzk-voleith" }
