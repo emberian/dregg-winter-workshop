@@ -146,7 +146,7 @@ target/release/bonsai27b_dark_pouw_e2e --t 40,512 --unstacked-at 40 --threads 16
 
 Tests:
 - `cargo test --release --lib bonsai_ternary_pouw` (dark-pouw), covering CRT and FWHT, exact 3-custodian
-  decryption, the settlement teeth, the sample cap and fresh batches.
+  decryption, the settlement controls, the sample cap and fresh batches.
 - `cargo test --release --lib -- spline64 batch4 x4_tests` (dark-nonlin).
 - `keccak_x4::tests` (dark-pouw, x86 only).
 

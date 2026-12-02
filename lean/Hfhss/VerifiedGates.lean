@@ -23,7 +23,7 @@ Models `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/vgates.rs`.
 
 namespace Hfhss
 
-elab "#falsifier_vg " id:ident : command => do
+elab "#counterexample_vg " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
   Hfhss.checkFalsifier id declName
 
@@ -238,17 +238,17 @@ theorem rejects_range_tuple_sacrifice :
 
 end VerifiedGates
 
-#falsifier_vg VerifiedGates.floor_sub_carry
-#falsifier_vg VerifiedGates.opening_unwrap
-#falsifier_vg VerifiedGates.trunc_lin_exact
-#falsifier_vg VerifiedGates.range_check_sound
-#falsifier_vg VerifiedGates.range_out_of_domain_hi
-#falsifier_vg VerifiedGates.range_out_of_domain_lo
-#falsifier_vg VerifiedGates.carry_classes
-#falsifier_vg FinFieldSpec.root_poly_zero
-#falsifier_vg VerifiedGates.cube_expansion
-#falsifier_vg VerifiedGates.power_sacrifice_eq
-#falsifier_vg VerifiedGates.rejects_range_tuple_sacrifice
+#counterexample_vg VerifiedGates.floor_sub_carry
+#counterexample_vg VerifiedGates.opening_unwrap
+#counterexample_vg VerifiedGates.trunc_lin_exact
+#counterexample_vg VerifiedGates.range_check_sound
+#counterexample_vg VerifiedGates.range_out_of_domain_hi
+#counterexample_vg VerifiedGates.range_out_of_domain_lo
+#counterexample_vg VerifiedGates.carry_classes
+#counterexample_vg FinFieldSpec.root_poly_zero
+#counterexample_vg VerifiedGates.cube_expansion
+#counterexample_vg VerifiedGates.power_sacrifice_eq
+#counterexample_vg VerifiedGates.rejects_range_tuple_sacrifice
 
 end Hfhss
 

@@ -397,7 +397,7 @@ mod tests {
 
     /// End to end at `K = 3584` under `JointRoundParams::worstcase_3c` (`Delta = 2^23`): 3-custodian encryption,
     /// the exact product settled, hints, and the distributed decryption return every message, including both
-    /// window edges. Tooth: the same ciphertext decrypted with the `Delta = 2^20` parameters does not.
+    /// window edges. Control: the same ciphertext decrypted with the `Delta = 2^20` parameters does not.
     #[test]
     fn worstcase_delta_round_trip_at_k3584() {
         use crate::proof_freivalds::settle_integer_gemm;

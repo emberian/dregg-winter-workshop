@@ -1,7 +1,7 @@
 import Hfhss.ConcreteSecurity.Shipped.Planes6
 
 /-!
-# Teeth for the checkers themselves (`ConcreteSecurity/CheckerTeeth.lean`)
+# Controls for the checkers themselves (`ConcreteSecurity/CheckerControls.lean`)
 
 Each soundness theorem of this directory has the form "if the checker accepts, the bound holds". A
 checker that accepted everything would make those theorems worthless without making them false, so
@@ -18,7 +18,7 @@ each checker gets an input it must reject.
 * `rejects_hybrid_needs_every_block`: without one middle block, the pairwise adjacency of blocks rejects it.
 * `rejects_primal_rejects_at_bound`: the primal test does not exclude the block size the row attains.
 
-The parameter-level teeth (a smaller dimension admits an explicit attack) are in `Shipped/Teeth.lean`,
+The parameter-level controls (a smaller dimension admits an explicit attack) are in `Shipped/Controls.lean`,
 and the dual check is shown to fail one notch above its threshold in every `Shipped` row file.
 -/
 

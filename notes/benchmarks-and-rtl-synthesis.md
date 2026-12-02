@@ -4,7 +4,7 @@ This report documents the empirical silicon synthesis, cycle-accurate Verilator 
 
 Tags (as in the README): *measured* = a number in a result file under `validation/results/`, named at the table; *reported* = a local run whose output is not archived; *modeled* = output of a cost model; *external* = a number from outside this repository. Status of the review gates: [`gate-closure-audit.md`](./gate-closure-audit.md).
 
-Where each part stands: Part 1 (RTL) is *measured*: the Verilator, Yosys, fanout and guard-tooth logs are archived in `validation/results/`. Parts 2 and 3 (the `benches/` crate) are *reported*: `bench_hfhss` prints its tables and no output file is archived. Target: `bench_hfhss` writes a JSON result file into `validation/results/`, and the next run of these kernels is compared against the figures below as our own earlier version.
+Where each part stands: Part 1 (RTL) is *measured*: the Verilator, Yosys, fanout and guard-mutant logs are archived in `validation/results/`. Parts 2 and 3 (the `benches/` crate) are *reported*: `bench_hfhss` prints its tables and no output file is archived. Target: `bench_hfhss` writes a JSON result file into `validation/results/`, and the next run of these kernels is compared against the figures below as our own earlier version.
 
 Source artifacts:
 - **Synthesizable RTL & Verification (`rtl/`)**:

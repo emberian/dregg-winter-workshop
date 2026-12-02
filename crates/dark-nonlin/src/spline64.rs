@@ -318,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn cubic64_3pc_matches_silu_spdz_verifies_and_teeth() {
+    fn cubic64_3pc_matches_silu_spdz_verifies_and_rejects_tampering() {
         let t = SplineTable64Cubic::silu();
         let sup = t.sup_error(silu);
         let xs: Vec<f64> = (0..301).map(|i| -7.9 + 15.6 * (i as f64) / 300.0).collect();

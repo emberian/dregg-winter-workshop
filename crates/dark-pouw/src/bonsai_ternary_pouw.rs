@@ -1110,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn mlwe5_encrypt_mine_settle_decrypt_e2e_and_settlement_teeth() {
+    fn mlwe5_encrypt_mine_settle_decrypt_e2e_and_settlement_rejects_tampering() {
         let (k, n, t_tok) = (256usize, 256usize, 5usize);
         let w = toy_weight(k, n, 6, 7);
         let seeds = SeedSource::FixedForBenchmark(b"mlwe5-test");
@@ -1141,7 +1141,7 @@ mod tests {
             }
         }
 
-        // Teeth: a single wrong plane entry, a shifted lift, or an out-of-range `Z` all fail settlement.
+        // Controls: a single wrong plane entry, a shifted lift, or an out-of-range `Z` all fail settlement.
         let b_c = ct.centered();
         let root = [9u8; 32];
         let y5 = out.settled.value();
@@ -1182,7 +1182,7 @@ mod tests {
             .collect()
     }
 
-    /// #falsifier H1: the same `(Y5, Z)` settles for `(B_c, W)` and is rejected once one entry of `B_c` or `W` changes;
+    /// Falsifier H1: the same `(Y5, Z)` settles for `(B_c, W)` and is rejected once one entry of `B_c` or `W` changes;
     /// both changes move the Freivalds challenge itself.
     #[test]
     fn rejects_q5_settlement_challenge_binds_operands() {
@@ -1225,7 +1225,7 @@ mod tests {
         assert_eq!(settle_q5_lift(&b_c, &w_stale, &y5, &z, t_tok, &ctx).map(|t| *t.statement()), Some(st));
     }
 
-    /// #falsifier H2: a settlement token decrypts only the ciphertext and weight it settled. A token for another
+    /// Falsifier H2: a settlement token decrypts only the ciphertext and weight it settled. A token for another
     /// ciphertext, for a true statement about a different `B_c` with the same `Y5`, for a different weight, or for
     /// a different row count is refused before any custodian work.
     #[test]

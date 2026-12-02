@@ -1432,10 +1432,10 @@ mod tests {
     }
 
     /// MAC-carrying payload: the keys equal the dealer's keys for payload `(beta, k beta)` with `k = k_A + k_B`.
-    /// Tooth: a helper that corrupts B's share of one `k beta` cross term is rejected by the sacrifice; with the
+    /// Control: a helper that corrupts B's share of one `k beta` cross term is rejected by the sacrifice; with the
     /// sacrifice off the keys still pass the one-hot test but the second payload half is no longer `k beta`.
     #[test]
-    fn mac_payload_keys_and_tooth() {
+    fn mac_payload_keys_and_rejects_corrupted_cross_term() {
         use crate::aes_ggm::vdpf_gen;
         let g = AesGgm::new();
         for &base_sh in &SHAPES[..3] {
@@ -1517,7 +1517,7 @@ mod tests {
 
     /// Serial and parallel generation agree byte for byte (keys, mask shares, `u`, MAC base, every role's
     /// traffic), for the verified-spline shape the 3-process preprocessing uses, with the sacrifice on; and the result
-    /// is a correct correlation (the dealer's keys for the same mask and payload). Tooth: another own seed for A gives
+    /// is a correct correlation (the dealer's keys for the same mask and payload). Control: another own seed for A gives
     /// different material, so the equality is not vacuous.
     #[test]
     fn parallel_and_serial_preprocessing_agree() {
@@ -1554,9 +1554,9 @@ mod tests {
                 assert_eq!((&pa[gi].key, &pb[gi].key), (&k0, &k1));
                 assert_eq!(fp61_add(pa[gi].u_mac_base, pb[gi].u_mac_base), fp61_mul(k, fp61_add(pa[gi].u_fp, pb[gi].u_fp)));
             }
-            // Tooth: another own seed for A gives other material, so the equality above is not vacuous.
+            // Control: another own seed for A gives other material, so the equality above is not vacuous.
             let (oa, _, _) = run_local(sh, 11, n, LocalSeeds { a: seeds(71).a, ..sd });
-            assert!(!same_shares(&oa, &pa), "tooth: a different own seed must change the material");
+            assert!(!same_shares(&oa, &pa), "control: a different own seed must change the material");
             // The evaluator pair seed also hides the tree prefix from the helper.
             let (ca, _, _) = run_local(sh, 11, n, LocalSeeds { ab: seeds(71).ab, ..sd });
             assert!(!same_shares(&ca, &pa));
@@ -1688,7 +1688,7 @@ mod tests {
         assert_eq!((oa.err(), ob.err()), (Some(DkgAbort::CandidateMismatch), Some(DkgAbort::CandidateMismatch)));
     }
 
-    /// Tooth for the sacrifice: a helper that adds 1 to B's `Z_{2^128}` share of one mask-bit product (gate 2, the
+    /// Control for the sacrifice: a helper that adds 1 to B's `Z_{2^128}` share of one mask-bit product (gate 2, the
     /// lowest point bit) is rejected by both evaluators. With the sacrifice off the run completes and the keys pass
     /// the one-hot test, but the mask is two buckets away from the keys' point: the dealer's keys for the mask the
     /// evaluators hold differ from theirs, so the gate evaluates the wrong bucket.
@@ -1716,7 +1716,7 @@ mod tests {
         }
     }
 
-    /// Tooth for the sacrifice on OLEs: a helper that corrupts B's share of the payload cross term `l_A l_B` of gate 1
+    /// Control for the sacrifice on OLEs: a helper that corrupts B's share of the payload cross term `l_A l_B` of gate 1
     /// is rejected. With the sacrifice off, the keys stay one-hot but the `r_low^2` payload is wrong.
     #[test]
     fn rejects_helper_payload_ole_error_caught_by_sacrifice() {

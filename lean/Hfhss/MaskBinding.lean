@@ -26,7 +26,7 @@ them to `S`, and computes `W` from them. The evaluators check `∑_i ω^i u_i = 
    `mask_bound_payload` is the vector counterpart for a payload component: either it is `(S mod 2^F)^m`, or it
    has an entry off `α` that the `μ` term catches as in item 5.
 7. Over `Fp61`: `omega4096 = 3^((p61 - 1) / 4096)` (`OMEGA_4096`), `omegaK k = omega4096^(2^(12-k))`
-   primitive of order `2^k` (`omegaK_primitive`); concrete teeth at `K = 4`.
+   primitive of order `2^k` (`omegaK_primitive`); concrete controls at `K = 4`.
 
 What is not modelled: why `S mod 2^R` is the mask the honest evaluators used (the wire zero-checks, the bit-checked
 carries and the assumption that `x_c` is fixed; see the module docs of `mask_bind.rs`).
@@ -633,7 +633,7 @@ theorem mask_bound_payload (n : Nat) (hn : n + 1 ≤ 12) (F : Nat) (hR : F + (n 
       rw [length_polyAdd]; unfold polyScale; rw [List.length_map]; omega
     exact vector_support_sound fp61Field _ α hαlt _ hlen i hiα hq ν
 
-/-- **#falsifier (square check)**: without `b_i ∈ {0, 1}` the decomposition is not unique. With `F = 1`, `k = 1`,
+/-- **Counterexample (square check)**: without `b_i ∈ {0, 1}` the decomposition is not unique. With `F = 1`, `k = 1`,
     `(b_0, b_1) = (2, 0)` and `(0, 1)` both sum to `2` (wrap bits `0`), but their top bits are `0` and `1`. -/
 theorem rejects_nonbit_breaks_uniqueness :
     natSum (fun i => if i = 0 then 2 else 0) 4 = natSum (fun i => if i = 1 then 1 else 0) 4 ∧
@@ -647,7 +647,7 @@ theorem omegaK_two : omegaK 2 = ⟨2250837852622143842, by decide⟩ := by
   rw [fp61_pow_val omega4096 _ (by decide)]
   decide
 
-/-- **#falsifier (shifted `α`)**: `K = 4`, `r_top = 3`, honest index `1`. The key dealer's `e_2` is a unit vector:
+/-- **Counterexample (shifted `α`)**: `K = 4`, `r_top = 3`, honest index `1`. The key dealer's `e_2` is a unit vector:
     its one-hot residual is zero at every challenge pair, so the one-hot check accepts it; its binding residual is
     non-zero. The honest `e_1` has binding residual zero. -/
 theorem rejects_shifted_alpha_passes_one_hot_fails_binding :
@@ -656,7 +656,7 @@ theorem rejects_shifted_alpha_passes_one_hot_fails_binding :
     bindResidual fp61Field (oneHot fp61Field 4 1 fp61Field.one) (omegaK 2) 4 3 fp61Field.one = fp61Field.zero := by
   refine ⟨fun χ ν => scalar_one_hot_complete fp61Field 4 2 (by decide) χ ν, ?_, ?_⟩ <;> rw [omegaK_two] <;> decide
 
-/-- **#falsifier (payload)**: right index (`1` for `r_top = 3`), payload `5 e_1` where `r_low^m = 6` was dealt:
+/-- **Counterexample (payload)**: right index (`1` for `r_top = 3`), payload `5 e_1` where `r_low^m = 6` was dealt:
     rejected; `6 e_1` accepted. -/
 theorem rejects_vector_payload_wrong_power :
     bindResidual fp61Field (oneHot fp61Field 4 1 ⟨5, by decide⟩) (omegaK 2) 4 3 ⟨6, by decide⟩ ≠ fp61Field.zero ∧

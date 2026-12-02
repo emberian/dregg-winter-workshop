@@ -1,26 +1,34 @@
 import Hfhss.Tactics
 import Hfhss.Riesel61
+import Hfhss.AuthenticatedShares
+import Hfhss.ErasureHonestModel
 
 /-!
 # Verifiable 3-Custodian `DPF`/`DCF` Splines & `B61Ext5` SPDZ MAC Soundness
 
 Standalone mechanization of:
 1. Exact 1-corruption modular mask bijection `(x + r) mod M` on `Fin M`, together with
-   non-vacuity falsifiers `#falsifier rejects_dealer_seeing_hatx_leaks_x` and
-   `#falsifier rejects_colluding_evaluators_unmask` establishing the exact 1-corrupt-custodian bound.
+   non-vacuity falsifiers `#counterexample rejects_dealer_seeing_hatx_leaks_x` and
+   `#counterexample rejects_colluding_evaluators_unmask` establishing the exact 1-corrupt-custodian bound.
 2. Exact cyclic `DPF`-shifted LUT evaluation identity
    `∑_{i : Fin K} dpf(i) * T[(i + hat_x) mod K] = T[x]` over any `LawfulCommRing`.
-3. Quintic extension `B61Ext5` SPDZ linear MAC preimage uniqueness and exact forgery probability
-   bound `RatProb 1 / p61^5 < 1 / 2^304`.
+3. SPDZ MAC check over the quintic extension field `Fp61Ext5 = GF(p61)[X]/(X^5 - X - 5)`
+   (`ErasureHonestModel.fp61Ext5Field`, `p61^5` elements). With MAC key `K + D`, where the
+   adversary knows `K` and the honest share `D` is uniform, an additive error `valErr` on the
+   opened value and `macErr` on the MAC shares passes the check iff
+   `macErr - (K + D) * valErr = 0`. For `valErr ≠ 0` at most one `D` of `p61^5` accepts
+   (`b61Ext5_spdz_mac_forgery_bound`, probability `≤ 1 / p61^5 < 1 / 2^304`); every `D` is hit by
+   some `macErr` (`b61Ext5_spdz_mac_forgery_attained`); a MAC-only error is rejected by every key
+   (`b61Ext5_spdz_mac_only_error_rejected`).
 -/
 
 namespace Hfhss.VerifiableDcfSpline
 
-/-- Elaboration-time `#falsifier` audit gate: verifies a falsifier/counterexample theorem exists,
+/-- Elaboration-time `#counterexample` audit gate: verifies a falsifier/counterexample theorem exists,
     is non-trivial (not `True` or reflexive `a = a`), and depends ONLY on standard Lean kernel
     axioms (`propext`, `Quot.sound`, `Classical.choice`) transitively (rejecting transitive
     `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, and custom axioms). -/
-elab "#falsifier " id:ident : command => do
+elab "#counterexample " id:ident : command => do
   let declName ← Lean.Elab.Command.liftCoreM (Lean.Elab.realizeGlobalConstNoOverloadWithInfo id)
   Hfhss.checkFalsifier id declName
 
@@ -121,7 +129,7 @@ theorem rejects_dealer_seeing_hatx_leaks_x (M : Nat) [NeZero M] (x0 x1 r : Fin M
   rw [heq] at h0
   exact hne (h0.symm.trans h1)
 
-#falsifier rejects_dealer_seeing_hatx_leaks_x
+#counterexample rejects_dealer_seeing_hatx_leaks_x
 
 /-- Falsifier 2: if both Evaluators `EvalA` and `EvalB` collude (combining `(rA, rB)` or `-r`
     from DPF keys with `hat_x`), they unmask `x = (xc + xA + xB) mod M`. -/
@@ -147,7 +155,7 @@ theorem rejects_colluding_evaluators_unmask (M : Nat) [NeZero M]
     have hsum : (M - r.val) + (x.val + r.val) = x.val + M := by omega
     rw [hsum, Nat.add_mod_right, Nat.mod_eq_of_lt hx]
 
-#falsifier rejects_colluding_evaluators_unmask
+#counterexample rejects_colluding_evaluators_unmask
 
 /-! ## 2. Exact Cyclic `DPF`-Shifted LUT Identity over Any `LawfulCommRing` -/
 
@@ -280,93 +288,64 @@ theorem cyclic_dpf_shifted_lut_identity {R : Type u} [inst : LawfulCommRing R]
     rw [hsum, Nat.add_mod_right, Nat.mod_eq_of_lt hx]
   rw [hidx]
 
-/-! ## 3. `B61Ext5` SPDZ Linear MAC Forgery Bound (`RatProb 1 / p61^5 < 1 / 2^304`) -/
+/-! ## 3. SPDZ MAC forgery over `Fp61Ext5` (`≤ 1 / p61^5 < 1 / 2^304`) -/
+
+section Ext5Mac
+
+open Hfhss.ErasureHonestModel
 
 set_option exponentiation.threshold 512
 
-/-- Exact rational probability `num / den` (`den > 0`) with cross-multiplied comparison. -/
-structure RatProb where
-  num : Nat
-  den : Nat
-  den_pos : 0 < den
-deriving DecidableEq, Repr
+/-- Acceptance predicate of the SPDZ MAC check as a function of the honest key share
+    `D = ofFinExt5 i`: the residual `ext5StateMacResidual K valErr macErr D
+    = macErr - (K + D) * valErr` vanishes. -/
+def b61Ext5MacAccepts (K valErr macErr : Fp61Ext5) : Fin (p61 ^ 5) → Bool :=
+  fun i => ext5StateMacResidual K valErr macErr (ofFinExt5 i) == zeroFp61Ext5
 
-def RatProb.div (n d : Nat) (hd : 0 < d) : RatProb := ⟨n, d, hd⟩
+/-- **SPDZ MAC forgery bound over `Fp61Ext5`.** The MAC key is `K + D`: `K` is the sum of the
+    corrupt parties' key shares, `D` the honest share, uniform over the `p61^5` field elements and
+    indexed by `ofFinExt5`. The adversary fixes, independently of `D`, an additive error
+    `valErr ≠ 0` on the opened value and any additive error `macErr` on the MAC shares. The check
+    accepts iff `macErr - (K + D) * valErr = 0`. Then
+    1. at most one `D` accepts;
+    2. the acceptance probability over uniform `D` is `≤ 1 / p61^5`;
+    3. it is `< 1 / 2^304`. -/
+theorem b61Ext5_spdz_mac_forgery_bound (K valErr macErr : Fp61Ext5)
+    (hval : valErr ≠ fp61Ext5Field.zero) :
+    finCount (p61 ^ 5) (b61Ext5MacAccepts K valErr macErr) ≤ 1 ∧
+    RatProb.le (finUniformProb (p61 ^ 5) (Nat.pow_pos p61_pos) (b61Ext5MacAccepts K valErr macErr))
+      ⟨1, p61 ^ 5, Nat.pow_pos p61_pos⟩ ∧
+    RatProb.lt (finUniformProb (p61 ^ 5) (Nat.pow_pos p61_pos) (b61Ext5MacAccepts K valErr macErr))
+      ⟨1, 2 ^ 304, Nat.two_pow_pos 304⟩ := by
+  have hle1 : finCount (p61 ^ 5) (b61Ext5MacAccepts K valErr macErr) ≤ 1 :=
+    ext5_mac_forgery_le_one K valErr macErr hval
+  have hgt : 2 ^ 304 < p61 ^ 5 := p61_pow5_gt_2_pow_304.1
+  have hpos : 0 < p61 ^ 5 := Nat.pow_pos p61_pos
+  refine ⟨hle1, ?_, ?_⟩
+  · unfold finUniformProb RatProb.le
+    dsimp only
+    exact Nat.mul_le_mul_right (p61 ^ 5) hle1
+  · unfold finUniformProb RatProb.lt
+    dsimp only
+    have hmul : finCount (p61 ^ 5) (b61Ext5MacAccepts K valErr macErr) * 2 ^ 304 ≤ 1 * 2 ^ 304 :=
+      Nat.mul_le_mul_right (2 ^ 304) hle1
+    omega
 
-def RatProb.lt (p q : RatProb) : Prop := p.num * q.den < q.num * p.den
+/-- **The bound is attained.** For every known key part `K`, value error `valErr` and honest key
+    share `D`, the MAC error `macErr = (K + D) * valErr` passes the check at that `D`: an adversary
+    that guesses `D` forges, so for `valErr ≠ 0` exactly the guessed key accepts. -/
+theorem b61Ext5_spdz_mac_forgery_attained (K valErr D : Fp61Ext5) :
+    ext5StateMacResidual K valErr (mulFp61Ext5 (addFp61Ext5 K D) valErr) D = fp61Ext5Field.zero :=
+  FinFieldSpec.forgery_with_known_key fp61Ext5Field K valErr D
 
-theorem one_lt_p61 : 1 < p61 := by
-  have hp : p61 = 2287828610704211969 := rfl
-  omega
+/-- **MAC-only error.** With the opened value unchanged (`valErr = 0`) and a non-zero MAC error,
+    the residual is `macErr ≠ 0` for every honest key share `D`: no key accepts. -/
+theorem b61Ext5_spdz_mac_only_error_rejected (K macErr D : Fp61Ext5)
+    (hmac : macErr ≠ fp61Ext5Field.zero) :
+    ext5StateMacResidual K fp61Ext5Field.zero macErr D ≠ fp61Ext5Field.zero :=
+  FinFieldSpec.mac_only_error_rejected fp61Ext5Field K macErr D hmac
 
-theorem p61_pow5_pos : 0 < p61 ^ 5 := by
-  have hp : p61 = 2287828610704211969 := rfl
-  rw [hp]; decide
-
-theorem two_pow_304_lt_p61_pow5 : 2 ^ 304 < p61 ^ 5 := by
-  have hp : p61 = 2287828610704211969 := rfl
-  rw [hp]; decide
-
-abbrev Fp61 := Fin p61
-abbrev B61Ext5Key := Fp61 × Fp61 × Fp61 × Fp61 × Fp61
-
-def fp61One : Fp61 := ⟨1, one_lt_p61⟩
-
-def fp61Mul (a b : Fp61) : Fp61 :=
-  ⟨(a.val * b.val) % p61, Nat.mod_lt _ p61_pos⟩
-
-theorem fp61Mul_assoc (a b c : Fp61) :
-    fp61Mul (fp61Mul a b) c = fp61Mul a (fp61Mul b c) := by
-  apply Fin.ext
-  dsimp [fp61Mul]
-  calc
-    ((a.val * b.val) % p61 * c.val) % p61
-      = ((a.val * b.val) % p61 * (c.val % p61)) % p61 := by rw [Nat.mod_eq_of_lt c.isLt]
-    _ = ((a.val * b.val) * c.val) % p61 := by rw [← Nat.mul_mod]
-    _ = (a.val * (b.val * c.val)) % p61 := by rw [Nat.mul_assoc]
-    _ = ((a.val % p61) * ((b.val * c.val) % p61)) % p61 := by rw [Nat.mul_mod]
-    _ = (a.val * ((b.val * c.val) % p61)) % p61 := by rw [Nat.mod_eq_of_lt a.isLt]
-
-theorem fp61Mul_one_right (a : Fp61) : fp61Mul a fp61One = a := by
-  apply Fin.ext; dsimp [fp61Mul, fp61One]; rw [Nat.mul_one, Nat.mod_eq_of_lt a.isLt]
-
-def b61Ext5Scale (delta : Fp61) (k : B61Ext5Key) : B61Ext5Key :=
-  (fp61Mul k.1 delta, fp61Mul k.2.1 delta, fp61Mul k.2.2.1 delta,
-   fp61Mul k.2.2.2.1 delta, fp61Mul k.2.2.2.2 delta)
-
-/-- For any invertible non-zero tamper scalar `delta` in `Fp61` and any forged residual guess
-    `tau : B61Ext5Key`, there exists a UNIQUE MAC key `alpha : B61Ext5Key` (`1` out of `p61^5`)
-    satisfying `alpha * delta = tau`. -/
-theorem b61Ext5_spdz_mac_unique_forging_key
-    (delta delta_inv : Fp61) (hinv : fp61Mul delta delta_inv = fp61One)
-    (tau : B61Ext5Key) :
-    ∃ alpha : B61Ext5Key,
-      b61Ext5Scale delta alpha = tau ∧
-      ∀ alpha' : B61Ext5Key, b61Ext5Scale delta alpha' = tau → alpha' = alpha := by
-  have hinv_comm : fp61Mul delta_inv delta = fp61One := by
-    apply Fin.ext; dsimp [fp61Mul] at hinv ⊢
-    rw [Nat.mul_comm]; exact congrArg Fin.val hinv
-  refine ⟨b61Ext5Scale delta_inv tau, ?_, ?_⟩
-  · dsimp [b61Ext5Scale]
-    simp only [fp61Mul_assoc, hinv_comm, fp61Mul_one_right]
-  · intro alpha' halpha'
-    rw [← halpha']
-    dsimp [b61Ext5Scale]
-    simp only [fp61Mul_assoc, hinv, fp61Mul_one_right]
-
-def b61Ext5MacForgeryProb : RatProb :=
-  RatProb.div 1 (p61 ^ 5) p61_pow5_pos
-
-def twoPowNeg304Prob : RatProb :=
-  RatProb.div 1 (2 ^ 304) (by decide)
-
-theorem b61Ext5_spdz_mac_forgery_bound :
-    b61Ext5MacForgeryProb.num = 1 ∧
-    b61Ext5MacForgeryProb.den = p61 ^ 5 ∧
-    RatProb.lt b61Ext5MacForgeryProb twoPowNeg304Prob := by
-  refine ⟨rfl, rfl, ?_⟩
-  dsimp [RatProb.lt, b61Ext5MacForgeryProb, twoPowNeg304Prob, RatProb.div]
-  simpa only [Nat.one_mul] using two_pow_304_lt_p61_pow5
+end Ext5Mac
 
 /-- info: 'Hfhss.VerifiableDcfSpline.mask_bijection_unique' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -384,12 +363,24 @@ theorem b61Ext5_spdz_mac_forgery_bound :
 #guard_msgs in
 #print axioms cyclic_dpf_shifted_lut_identity
 
-/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_unique_forging_key' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in
-#print axioms b61Ext5_spdz_mac_unique_forging_key
-
-/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_bound' does not depend on any axioms -/
+/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_bound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms b61Ext5_spdz_mac_forgery_bound
+
+/-- info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_forgery_attained' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms b61Ext5_spdz_mac_forgery_attained
+
+/--
+info: 'Hfhss.VerifiableDcfSpline.b61Ext5_spdz_mac_only_error_rejected' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms b61Ext5_spdz_mac_only_error_rejected
+
+#audit_hfhss_theorem b61Ext5_spdz_mac_forgery_bound
+#audit_hfhss_theorem b61Ext5_spdz_mac_forgery_attained
+#audit_hfhss_theorem b61Ext5_spdz_mac_only_error_rejected
 
 end Hfhss.VerifiableDcfSpline

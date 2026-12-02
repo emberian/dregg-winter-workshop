@@ -19,6 +19,9 @@ use std::process::{Child, Command, Stdio};
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_dark_custodiand");
 const ROWS: usize = 6;
+/// Bound on a session that aborts inside the rounding protocol. The custodians' link timeout is 60 s.
+#[cfg(feature = "fault-injection")]
+const ABORT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
 
 struct Cluster {
     dir: PathBuf,
@@ -264,16 +267,24 @@ fn default_daemon_refuses_diagnostic_deviations() {
 fn corrupt_custodian_aborts_before_any_plaintext_is_released() {
     let dealer = Dealer::new(5120, 384, 0x5120_0385);
     let batch = dealer.encrypt(ROWS, 21, [3; 32], [1; 32]);
-    for (case, (corrupt, spec)) in [(1, "hint:5:1"), (2, "m61:0:3"), (0, "beaver:1:9"), (1, "final:2:1")].into_iter().enumerate() {
+    let cases = [
+        (1, "hint:5:1"), (2, "m61:0:3"), (0, "beaver:1:9"), (1, "final:2:1"),
+        // `inv2` in a carry-extraction mask bit vector, a dealer MAC shift on `B`, a forged `sigma`.
+        (0, "inv2:2:1"), (1, "inv2:1:1"), (2, "inv2:2:0"), (2, "bmac:0:5"), (1, "sigma:1:5"),
+    ];
+    for (case, (corrupt, spec)) in cases.into_iter().enumerate() {
         let mut cluster = Cluster::provision(&format!("mac{case}"), &dealer);
         let tamper: [&str; 2] = ["--tamper", spec];
         cluster.start(std::array::from_fn(|id| if id == corrupt { &tamper[..] } else { &[][..] }));
         let client = cluster.client();
+        let started = std::time::Instant::now();
         let outcome = client.decrypt(&batch.job, &batch.product);
         assert!(
             matches!(outcome, Err(Error::MacCheckFailed { .. } | Error::SacrificeCheckFailed { .. })),
             "{spec} at custodian {corrupt}: {outcome:?}"
         );
+        // No custodian waits out a link timeout on a peer that already stopped.
+        assert!(started.elapsed() < ABORT_BOUND, "{spec}: abort took {:?}", started.elapsed());
         // The rows are spent and the key stays locked: an abort after reservation needs new pair keys.
         assert_eq!(cluster.charged(), [ROWS as u64; 3]);
         assert!((0..3).all(|id| cluster.journal(id).join("in-flight").exists()));

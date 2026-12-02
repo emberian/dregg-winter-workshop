@@ -272,7 +272,7 @@ mod tests {
         }
     }
 
-    /// Tooth: one wrong `Z_{2^128}` product share (value 3, bit 7) is rejected by both evaluators; with the
+    /// Control: one wrong `Z_{2^128}` product share (value 3, bit 7) is rejected by both evaluators; with the
     /// sacrifice off, that bit's arithmetic share no longer reconstructs to a bit.
     #[test]
     fn rejects_helper_product_error_caught() {

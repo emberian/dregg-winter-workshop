@@ -4057,6 +4057,58 @@ mod rns30_gpu_tests {
         println!("{json}");
     }
 
+    /// `GpuFhe::new` falls back to a Vulkan 1.2 device when `shaderIntegerDotProduct` is unavailable, and
+    /// Vulkan 1.2 accepts SPIR-V up to 1.5.
+    #[test]
+    fn embedded_spirv_modules_are_at_most_version_1_5() {
+        use super::*;
+        let embedded: [(&str, &[u8]); 26] = [
+            ("ntt", SPV_NTT),
+            ("ntt_from", SPV_NTT_FROM),
+            ("ntt_md", SPV_NTT_MD),
+            ("slot", SPV_SLOT),
+            ("slot_conv", SPV_SLOT_CONV),
+            ("pointwise", SPV_POINTWISE),
+            ("ks_ip", SPV_KS_IP),
+            ("ks_ntt", SPV_KS_NTT),
+            ("bconv", SPV_BCONV),
+            ("bconv_i8", SPV_BCONV_I8),
+            ("xof_a", SPV_XOF_A),
+            ("gather", SPV_GATHER),
+            ("gemm", SPV_GEMM),
+            ("gemm_i8", SPV_GEMM_I8),
+            ("gemm_pt", SPV_GEMM_PT),
+            ("extract", SPV_EXTRACT),
+            ("ks_ip_r", SPV_KS_IP_R),
+            ("out_switch", SPV_OUT_SWITCH),
+            ("bsgs", SPV_BSGS),
+            ("ntt32", SPV_NTT32),
+            ("slot32", SPV_SLOT32),
+            ("gemm_pt32", SPV_GEMM_PT32),
+            ("gemm_i8_32", SPV_GEMM_I8_32),
+            ("bconv32", SPV_BCONV32),
+            ("ks32", SPV_KS32),
+            ("xof_a32", SPV_XOF_A32),
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("shaders/fhe");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "spv"))
+            .map(|p| p.file_stem().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        on_disk.sort();
+        let mut names: Vec<String> = embedded.iter().map(|(n, _)| n.to_string()).collect();
+        names.sort();
+        assert_eq!(names, on_disk, "every checked-in module is embedded and listed here");
+        for (name, bytes) in embedded {
+            assert_eq!(std::fs::read(dir.join(format!("{name}.spv"))).unwrap(), bytes, "{name}: name matches its constant");
+            let words = spv_words(bytes);
+            assert_eq!(words[0], 0x0723_0203, "{name}: SPIR-V magic");
+            assert!(words[1] <= 0x0001_0500, "{name}: SPIR-V version word {:#010x} exceeds 1.5", words[1]);
+        }
+    }
+
     #[test]
     fn mont32_and_tables32_match_mont64_and_reject_non_rns30_chains() {
         use super::{from_mont32, mont32_params, tables32, to_mont32, table_block, TAB_SLOT_FWD, TAB_SLOT_INV, TAB_TW};

@@ -1,4 +1,5 @@
 {
+  "correction_2026_12_02": "security_tables are Python point estimates, and the 5-plane row at d_lwe = 1472 is superseded: its Lean-certified quantum lower bound was 78.4 bits. The profile now ships d_lwe = 1536 (Lean: >= 93.1 classical, >= 83.2 quantum at 0.265, >= 80.9 quantum at 0.257); the latency and cache measurements below were taken at d_lwe = 1472.",
   "what": "Everyday 80-bit security tables, tightened llama-dark-pouw Vulkan/Metal benchmarks, and hybrid open-base + encrypted private-LoRA Bonsai-27B results",
   "security_tables": {
     "compact_mlwe_everyday_80_one_corrupt_m_2p16": [

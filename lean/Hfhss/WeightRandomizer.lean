@@ -290,7 +290,7 @@ theorem perm_total_offdiag_nnz_le_128 (π : Fin 128 → Fin 128) :
   calc ((List.finRange 128).map _).sum ≤ (List.finRange 128).length := hle _ _ (fun i _ => hpair_row i)
     _ = 128 := hlen
 
-/-- **#falsifier (low-rank shift `D + u v^T`)**: on any off-diagonal sub-block (`row` and `col` disjoint,
+/-- **Counterexample (low-rank shift `D + u v^T`)**: on any off-diagonal sub-block (`row` and `col` disjoint,
     `a ≠ b`), a diagonal matrix contributes `0`, so `D + u v^T` equals the rank-`≤ 1` outer product
     `u_row * v_col` (rejected by the off-diagonal rank `≥ 24` check). -/
 theorem rejects_diag_plus_rank1_offdiag [Semiring R] (d u v : Fin 128 → R) (a b : Fin 4) (hab : a ≠ b)
@@ -307,7 +307,7 @@ theorem rejects_diag_plus_rank1_offdiag [Semiring R] (d u v : Fin 128 → R) (a 
   simp only [hne, ite_false]
   rw [Semiring.add_comm, Semiring.add_zero]
 
-/-- **#falsifier (Kronecker / Walsh-Hadamard `A_4 ⊗ B_32`)**: the `16 × 16` Kronecker unfolding of any
+/-- **Counterexample (Kronecker / Walsh-Hadamard `A_4 ⊗ B_32`)**: the `16 × 16` Kronecker unfolding of any
     block `W[32 a + c, 32 b + d] = A[a, b] * B[c, d]` factors identically as the rank-`≤ 1` outer
     product `vec(A) * vec(B)^T` (rejected by the Kronecker unfolding rank `≥ 12` check). -/
 theorem rejects_kronecker_unfolding_rank_one [Semiring R] (A : Fin 4 → Fin 4 → R) (B : Fin 32 → Fin 32 → R)

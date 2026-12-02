@@ -142,7 +142,7 @@ theorem signed_u7_i8_fits_i32_until_fold (steps : Nat) (h : steps ≤ 132104) :
   have h1 : steps * (127 * 128) ≤ 132104 * (127 * 128) := Nat.mul_le_mul_right _ h
   exact Nat.lt_of_le_of_lt h1 (by decide)
 
-/-- Tightness tooth: `132,105` steps can reach `2^31` and saturate signed `int32`. -/
+/-- Tightness control: `132,105` steps can reach `2^31` and saturate signed `int32`. -/
 theorem signed_u7_i8_fold_bound_tight : ¬ (132105 * (127 * 128) < 2 ^ 31) := by decide
 
 end Hfhss.C127Rescale30

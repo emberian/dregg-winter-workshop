@@ -2963,12 +2963,12 @@ mod tests {
         }
     }
 
-    /// #falsifier (zero global Delta leak): over 3 sequential steps reusing the same global MAC key `Delta` in both
+    /// Falsifier (zero global Delta leak): over 3 sequential steps reusing the same global MAC key `Delta` in both
     /// `Fp61` and `Zm`, `send_output_macs_r` NEVER transmits any `Delta_i`, `Delta`, or raw MAC share to the client,
     /// authenticates honest outputs on every step, and rejects forged output shares, forged `MAC2` seeds/openings,
     /// and internal MAC corruptions.
     #[test]
-    fn multi_step_output_macs_never_leak_delta_tooth() {
+    fn multi_step_output_macs_never_leak_delta() {
         let out = three("no-delta-leak", |_| {}, |p| {
             let dk_p = p.dk;
             let dk_q = p.dk_q;
@@ -3054,7 +3054,7 @@ mod tests {
         assert!(bad_mac.iter().any(|x| x.0.is_none()), "corrupted internal MAC must abort in send_output_macs_r");
     }
 
-    /// #falsifier (RHOS client input masking): honest `recv_masked_input_r` authenticates client input with zero
+    /// Falsifier (RHOS client input masking): honest `recv_masked_input_r` authenticates client input with zero
     /// unauthenticated shares held by any custodian; `input_auth` aborts custodian MAC check; `input_rho` is caught
     /// before the client sends any masked inputs.
     #[test]

@@ -15,576 +15,840 @@
   {
    "row": "ev80Planes4",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 1216,
    "log2_q": 31.649485842815764,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 318,
+    "primal_bits": 92.856,
     "dual_bits": 92.2,
-    "hybrid_bits": 90.2
+    "hybrid_bits": 90.2,
+    "min_bits": 90.2
    },
    "python": {
     "primal_beta": 318,
+    "primal_bits": 92.856,
     "dual_bits": 92.27199999999999,
-    "hybrid_bits": 91.72914095136412
+    "hybrid_bits": 91.72914095136412,
+    "min_bits": 91.72914095136412
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "ev80Planes4",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 1216,
    "log2_q": 31.649485842815764,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 318,
+    "primal_bits": 84.27,
     "dual_bits": 83.7,
-    "hybrid_bits": 80.5
+    "hybrid_bits": 80.5,
+    "min_bits": 80.5
    },
    "python": {
     "primal_beta": 318,
+    "primal_bits": 84.27,
     "dual_bits": 83.74000000000001,
-    "hybrid_bits": 82.78664103699052
+    "hybrid_bits": 82.78664103699052,
+    "min_bits": 82.78664103699052
+   },
+   "stated_at_fixed_threshold": false
+  },
+  {
+   "row": "ev80Planes4",
+   "model": "quantum257",
+   "cost_model": "spikeQuantum257",
+   "sieve_exponent": 0.257,
+   "n": 1216,
+   "log2_q": 31.649485842815764,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 318,
+    "primal_bits": 81.726,
+    "dual_bits": 81.2,
+    "hybrid_bits": 78.3,
+    "min_bits": 78.3
+   },
+   "python": {
+    "primal_beta": 318,
+    "primal_bits": 81.726,
+    "dual_bits": 81.212,
+    "hybrid_bits": 80.47444628032716,
+    "min_bits": 80.47444628032716
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "ev80Planes5",
    "model": "classical",
-   "n": 1472,
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
+   "n": 1536,
    "log2_q": 39.48868963091271,
    "honest_shares": 2,
    "lean": {
-    "primal_beta": 307,
-    "dual_bits": 89.3,
-    "hybrid_bits": 87.6
+    "primal_beta": 326,
+    "primal_bits": 95.192,
+    "dual_bits": 94.9,
+    "hybrid_bits": 93.1,
+    "min_bits": 93.1
    },
    "python": {
-    "primal_beta": 307,
-    "dual_bits": 89.35199999999999,
-    "hybrid_bits": 88.78097962983901
+    "primal_beta": 327,
+    "primal_bits": 95.484,
+    "dual_bits": 95.192,
+    "hybrid_bits": 94.17331155939716,
+    "min_bits": 94.17331155939716
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "ev80Planes5",
    "model": "quantum",
-   "n": 1472,
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
+   "n": 1536,
    "log2_q": 39.48868963091271,
    "honest_shares": 2,
    "lean": {
-    "primal_beta": 307,
-    "dual_bits": 81.0,
-    "hybrid_bits": 78.4
+    "primal_beta": 326,
+    "primal_bits": 86.39,
+    "dual_bits": 86.1,
+    "hybrid_bits": 83.2,
+    "min_bits": 83.2
    },
    "python": {
-    "primal_beta": 307,
-    "dual_bits": 81.09,
-    "hybrid_bits": 80.248893145915
+    "primal_beta": 327,
+    "primal_bits": 86.655,
+    "dual_bits": 86.39,
+    "hybrid_bits": 85.25119699835385,
+    "min_bits": 85.25119699835385
+   },
+   "stated_at_fixed_threshold": false
+  },
+  {
+   "row": "ev80Planes5",
+   "model": "quantum257",
+   "cost_model": "spikeQuantum257",
+   "sieve_exponent": 0.257,
+   "n": 1536,
+   "log2_q": 39.48868963091271,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 326,
+    "primal_bits": 83.782,
+    "dual_bits": 83.5,
+    "hybrid_bits": 80.9,
+    "min_bits": 80.9
+   },
+   "python": {
+    "primal_beta": 327,
+    "primal_bits": 84.039,
+    "dual_bits": 83.782,
+    "hybrid_bits": 82.8447859851609,
+    "min_bits": 82.8447859851609
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "ev80Planes6",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 1792,
    "log2_q": 47.315238118203624,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 316,
+    "primal_bits": 92.272,
     "dual_bits": 91.9,
-    "hybrid_bits": 90.5
+    "hybrid_bits": 90.5,
+    "min_bits": 90.5
    },
    "python": {
     "primal_beta": 316,
+    "primal_bits": 92.272,
     "dual_bits": 92.27199999999999,
-    "hybrid_bits": 91.6981339925255
+    "hybrid_bits": 91.6981339925255,
+    "min_bits": 91.6981339925255
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "ev80Planes6",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 1792,
    "log2_q": 47.315238118203624,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 316,
+    "primal_bits": 83.74,
     "dual_bits": 83.4,
-    "hybrid_bits": 81.0
+    "hybrid_bits": 81.0,
+    "min_bits": 81.0
    },
    "python": {
     "primal_beta": 316,
+    "primal_bits": 83.74,
     "dual_bits": 83.74000000000001,
-    "hybrid_bits": 82.75212353321773
+    "hybrid_bits": 82.75212353321773,
+    "min_bits": 82.75212353321773
+   },
+   "stated_at_fixed_threshold": false
+  },
+  {
+   "row": "ev80Planes6",
+   "model": "quantum257",
+   "cost_model": "spikeQuantum257",
+   "sieve_exponent": 0.257,
+   "n": 1792,
+   "log2_q": 47.315238118203624,
+   "honest_shares": 2,
+   "lean": {
+    "primal_beta": 316,
+    "primal_bits": 81.212,
+    "dual_bits": 80.9,
+    "hybrid_bits": 78.8,
+    "min_bits": 78.8
+   },
+   "python": {
+    "primal_beta": 316,
+    "primal_bits": 81.212,
+    "dual_bits": 81.212,
+    "hybrid_bits": 80.39555325422903,
+    "min_bits": 80.39555325422903
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "pt6n2560Joint",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 2560,
    "log2_q": 47.315238118203624,
    "honest_shares": 3,
    "lean": {
     "primal_beta": 527,
+    "primal_bits": 153.884,
     "dual_bits": 153.3,
-    "hybrid_bits": 151.2
+    "hybrid_bits": 151.2,
+    "min_bits": 151.2
    },
    "python": {
     "primal_beta": 527,
+    "primal_bits": 153.884,
     "dual_bits": 153.59199999999998,
-    "hybrid_bits": 152.28803429739023
+    "hybrid_bits": 152.28803429739023,
+    "min_bits": 152.28803429739023
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "pt6n2560Joint",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 2560,
    "log2_q": 47.315238118203624,
    "honest_shares": 3,
    "lean": {
     "primal_beta": 527,
+    "primal_bits": 139.655,
     "dual_bits": 139.1,
-    "hybrid_bits": 135.7
+    "hybrid_bits": 135.7,
+    "min_bits": 135.7
    },
    "python": {
     "primal_beta": 527,
+    "primal_bits": 139.655,
     "dual_bits": 139.39000000000001,
-    "hybrid_bits": 137.59058316912805
+    "hybrid_bits": 137.59058316912805,
+    "min_bits": 137.59058316912805
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "q5n2560Joint",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 2560,
    "log2_q": 39.48868963091271,
    "honest_shares": 3,
    "lean": {
     "primal_beta": 664,
+    "primal_bits": 193.888,
     "dual_bits": 193.3,
-    "hybrid_bits": 190.0
+    "hybrid_bits": 190.0,
+    "min_bits": 190.0
    },
    "python": {
     "primal_beta": 664,
+    "primal_bits": 193.888,
     "dual_bits": 193.304,
-    "hybrid_bits": 191.56490687400063
+    "hybrid_bits": 191.56490687400063,
+    "min_bits": 191.56490687400063
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "q5n2560Joint",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 2560,
    "log2_q": 39.48868963091271,
    "honest_shares": 3,
    "lean": {
     "primal_beta": 664,
+    "primal_bits": 175.96,
     "dual_bits": 175.4,
-    "hybrid_bits": 170.1
+    "hybrid_bits": 170.1,
+    "min_bits": 170.1
    },
    "python": {
     "primal_beta": 664,
+    "primal_bits": 175.96,
     "dual_bits": 175.43,
-    "hybrid_bits": 172.67818902484694
+    "hybrid_bits": 172.67818902484694,
+    "min_bits": 172.67818902484694
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes1",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 2560,
    "log2_q": 7.971543553950772,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 658,
+    "primal_bits": 192.136,
     "dual_bits": 192.0,
-    "hybrid_bits": 192.0
+    "hybrid_bits": 192.0,
+    "min_bits": 192.0
    },
    "python": {
     "primal_beta": 3031,
+    "primal_bits": 885.052,
     "dual_bits": 877.1679999999999,
-    "hybrid_bits": 828.8495961069175
+    "hybrid_bits": 828.8495961069175,
+    "min_bits": 828.8495961069175
    },
    "stated_at_fixed_threshold": true
   },
   {
    "row": "planes1",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 2560,
    "log2_q": 7.971543553950772,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 725,
+    "primal_bits": 192.125,
     "dual_bits": 192.0,
-    "hybrid_bits": 192.0
+    "hybrid_bits": 192.0,
+    "min_bits": 192.0
    },
    "python": {
     "primal_beta": 3031,
+    "primal_bits": 803.215,
     "dual_bits": 796.0600000000001,
-    "hybrid_bits": 706.9761067690861
+    "hybrid_bits": 706.9761067690861,
+    "min_bits": 706.9761067690861
    },
    "stated_at_fixed_threshold": true
   },
   {
    "row": "planes2",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 2560,
    "log2_q": 15.884432890180733,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 658,
+    "primal_bits": 192.136,
     "dual_bits": 192.0,
-    "hybrid_bits": 192.0
+    "hybrid_bits": 192.0,
+    "min_bits": 192.0
    },
    "python": {
     "primal_beta": 1765,
+    "primal_bits": 515.38,
     "dual_bits": 512.168,
-    "hybrid_bits": 495.1728615684747
+    "hybrid_bits": 495.1728615684747,
+    "min_bits": 495.1728615684747
    },
    "stated_at_fixed_threshold": true
   },
   {
    "row": "planes2",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 2560,
    "log2_q": 15.884432890180733,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 725,
+    "primal_bits": 192.125,
     "dual_bits": 192.0,
-    "hybrid_bits": 192.0
+    "hybrid_bits": 192.0,
+    "min_bits": 192.0
    },
    "python": {
     "primal_beta": 1765,
+    "primal_bits": 467.725,
     "dual_bits": 464.81,
-    "hybrid_bits": 432.5676971397151
+    "hybrid_bits": 432.5676971397151,
+    "min_bits": 432.5676971397151
    },
    "stated_at_fixed_threshold": true
   },
   {
    "row": "planes3",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 2560,
    "log2_q": 23.78529969816148,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 658,
+    "primal_bits": 192.136,
     "dual_bits": 192.0,
-    "hybrid_bits": 192.0
+    "hybrid_bits": 192.0,
+    "min_bits": 192.0
    },
    "python": {
     "primal_beta": 1175,
+    "primal_bits": 343.1,
     "dual_bits": 341.64,
-    "hybrid_bits": 333.9274693179416
+    "hybrid_bits": 333.9274693179416,
+    "min_bits": 333.9274693179416
    },
    "stated_at_fixed_threshold": true
   },
   {
    "row": "planes3",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 2560,
    "log2_q": 23.78529969816148,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 725,
+    "primal_bits": 192.125,
     "dual_bits": 192.0,
-    "hybrid_bits": 192.0
+    "hybrid_bits": 192.0,
+    "min_bits": 192.0
    },
    "python": {
     "primal_beta": 1175,
+    "primal_bits": 311.375,
     "dual_bits": 310.05,
-    "hybrid_bits": 296.03170018526623
+    "hybrid_bits": 296.03170018526623,
+    "min_bits": 296.03170018526623
    },
    "stated_at_fixed_threshold": true
   },
   {
    "row": "planes4",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 2560,
    "log2_q": 31.649485842815764,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 851,
+    "primal_bits": 248.492,
     "dual_bits": 247.6,
-    "hybrid_bits": 241.7
+    "hybrid_bits": 241.7,
+    "min_bits": 241.7
    },
    "python": {
     "primal_beta": 851,
+    "primal_bits": 248.492,
     "dual_bits": 247.61599999999999,
-    "hybrid_bits": 243.86858196437524
+    "hybrid_bits": 243.86858196437524,
+    "min_bits": 243.86858196437524
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes4",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 2560,
    "log2_q": 31.649485842815764,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 851,
+    "primal_bits": 225.515,
     "dual_bits": 224.7,
-    "hybrid_bits": 212.7
+    "hybrid_bits": 212.7,
+    "min_bits": 212.7
    },
    "python": {
     "primal_beta": 851,
+    "primal_bits": 225.515,
     "dual_bits": 224.72,
-    "hybrid_bits": 217.99961009193362
+    "hybrid_bits": 217.99961009193362,
+    "min_bits": 217.99961009193362
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes5",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 2560,
    "log2_q": 39.48868963091271,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 652,
+    "primal_bits": 190.384,
     "dual_bits": 189.8,
-    "hybrid_bits": 186.0
+    "hybrid_bits": 186.0,
+    "min_bits": 186.0
    },
    "python": {
     "primal_beta": 652,
+    "primal_bits": 190.384,
     "dual_bits": 189.79999999999998,
-    "hybrid_bits": 187.57440777486278
+    "hybrid_bits": 187.57440777486278,
+    "min_bits": 187.57440777486278
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes5",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 2560,
    "log2_q": 39.48868963091271,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 652,
+    "primal_bits": 172.78,
     "dual_bits": 172.2,
-    "hybrid_bits": 164.8
+    "hybrid_bits": 164.8,
+    "min_bits": 164.8
    },
    "python": {
     "primal_beta": 652,
+    "primal_bits": 172.78,
     "dual_bits": 172.25,
-    "hybrid_bits": 168.56471951661712
+    "hybrid_bits": 168.56471951661712,
+    "min_bits": 168.56471951661712
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes6",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 2560,
    "log2_q": 47.315238118203624,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 518,
+    "primal_bits": 151.256,
     "dual_bits": 150.6,
-    "hybrid_bits": 148.3
+    "hybrid_bits": 148.3,
+    "min_bits": 148.3
    },
    "python": {
     "primal_beta": 518,
+    "primal_bits": 151.256,
     "dual_bits": 150.672,
-    "hybrid_bits": 149.5482901108424
+    "hybrid_bits": 149.5482901108424,
+    "min_bits": 149.5482901108424
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes6",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 2560,
    "log2_q": 47.315238118203624,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 518,
+    "primal_bits": 137.27,
     "dual_bits": 136.7,
-    "hybrid_bits": 132.2
+    "hybrid_bits": 132.2,
+    "min_bits": 132.2
    },
    "python": {
     "primal_beta": 518,
+    "primal_bits": 137.27,
     "dual_bits": 136.74,
-    "hybrid_bits": 134.83560167193298
+    "hybrid_bits": 134.83560167193298,
+    "min_bits": 134.83560167193298
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes7",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 3072,
    "log2_q": 55.11613801812393,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 543,
+    "primal_bits": 158.556,
     "dual_bits": 157.9,
-    "hybrid_bits": 155.9
+    "hybrid_bits": 155.9,
+    "min_bits": 155.9
    },
    "python": {
     "primal_beta": 543,
+    "primal_bits": 158.556,
     "dual_bits": 158.26399999999998,
-    "hybrid_bits": 157.017681180229
+    "hybrid_bits": 157.017681180229,
+    "min_bits": 157.017681180229
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes7",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 3072,
    "log2_q": 55.11613801812393,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 543,
+    "primal_bits": 143.895,
     "dual_bits": 143.3,
-    "hybrid_bits": 139.1
+    "hybrid_bits": 139.1,
+    "min_bits": 139.1
    },
    "python": {
     "primal_beta": 543,
+    "primal_bits": 143.895,
     "dual_bits": 143.63,
-    "hybrid_bits": 141.60010553320527
+    "hybrid_bits": 141.60010553320527,
+    "min_bits": 141.60010553320527
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes8",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 3584,
    "log2_q": 62.83723720683111,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 563,
+    "primal_bits": 164.396,
     "dual_bits": 163.8,
-    "hybrid_bits": 161.7
+    "hybrid_bits": 161.7,
+    "min_bits": 161.7
    },
    "python": {
     "primal_beta": 563,
+    "primal_bits": 164.396,
     "dual_bits": 164.10399999999998,
-    "hybrid_bits": 162.94769636326143
+    "hybrid_bits": 162.94769636326143,
+    "min_bits": 162.94769636326143
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes8",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 3584,
    "log2_q": 62.83723720683111,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 563,
+    "primal_bits": 149.195,
     "dual_bits": 148.6,
-    "hybrid_bits": 144.6
+    "hybrid_bits": 144.6,
+    "min_bits": 144.6
    },
    "python": {
     "primal_beta": 563,
+    "primal_bits": 149.195,
     "dual_bits": 148.93,
-    "hybrid_bits": 146.9894912916975
+    "hybrid_bits": 146.9894912916975,
+    "min_bits": 146.9894912916975
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes9",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 4096,
    "log2_q": 70.47386182737476,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 580,
+    "primal_bits": 169.36,
     "dual_bits": 168.7,
-    "hybrid_bits": 167.0
+    "hybrid_bits": 167.0,
+    "min_bits": 167.0
    },
    "python": {
     "primal_beta": 580,
+    "primal_bits": 169.36,
     "dual_bits": 168.77599999999998,
-    "hybrid_bits": 167.8638104815399
+    "hybrid_bits": 167.8638104815399,
+    "min_bits": 167.8638104815399
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "planes9",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 4096,
    "log2_q": 70.47386182737476,
    "honest_shares": 2,
    "lean": {
     "primal_beta": 580,
+    "primal_bits": 153.7,
     "dual_bits": 153.1,
-    "hybrid_bits": 149.4
+    "hybrid_bits": 149.4,
+    "min_bits": 149.4
    },
    "python": {
     "primal_beta": 580,
+    "primal_bits": 153.7,
     "dual_bits": 153.17000000000002,
-    "hybrid_bits": 151.6417250525016
+    "hybrid_bits": 151.6417250525016,
+    "min_bits": 151.6417250525016
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "pt6n2560TwoCorrupt",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 2560,
    "log2_q": 47.315238118203624,
    "honest_shares": 1,
    "lean": {
     "primal_beta": 504,
+    "primal_bits": 147.168,
     "dual_bits": 146.5,
-    "hybrid_bits": 142.7
+    "hybrid_bits": 142.7,
+    "min_bits": 142.7
    },
    "python": {
     "primal_beta": 504,
+    "primal_bits": 147.168,
     "dual_bits": 146.584,
-    "hybrid_bits": 144.90528946278533
+    "hybrid_bits": 144.90528946278533,
+    "min_bits": 144.90528946278533
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "pt6n2560TwoCorrupt",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 2560,
    "log2_q": 47.315238118203624,
    "honest_shares": 1,
    "lean": {
     "primal_beta": 504,
+    "primal_bits": 133.56,
     "dual_bits": 133.0,
-    "hybrid_bits": 124.5
+    "hybrid_bits": 124.5,
+    "min_bits": 124.5
    },
    "python": {
     "primal_beta": 504,
+    "primal_bits": 133.56,
     "dual_bits": 133.03,
-    "hybrid_bits": 129.32176060629234
+    "hybrid_bits": 129.32176060629234,
+    "min_bits": 129.32176060629234
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "q5n2560TwoCorrupt",
    "model": "classical",
+   "cost_model": "spikeClassical",
+   "sieve_exponent": 0.292,
    "n": 2560,
    "log2_q": 39.48868963091271,
    "honest_shares": 1,
    "lean": {
     "primal_beta": 631,
+    "primal_bits": 184.252,
     "dual_bits": 183.6,
-    "hybrid_bits": 177.8
+    "hybrid_bits": 177.8,
+    "min_bits": 177.8
    },
    "python": {
     "primal_beta": 631,
+    "primal_bits": 184.252,
     "dual_bits": 183.95999999999998,
-    "hybrid_bits": 180.73003716372523
+    "hybrid_bits": 180.73003716372523,
+    "min_bits": 180.73003716372523
    },
    "stated_at_fixed_threshold": false
   },
   {
    "row": "q5n2560TwoCorrupt",
    "model": "quantum",
+   "cost_model": "spikeQuantum",
+   "sieve_exponent": 0.265,
    "n": 2560,
    "log2_q": 39.48868963091271,
    "honest_shares": 1,
    "lean": {
     "primal_beta": 631,
+    "primal_bits": 167.215,
     "dual_bits": 166.6,
-    "hybrid_bits": 153.9
+    "hybrid_bits": 153.9,
+    "min_bits": 153.9
    },
    "python": {
     "primal_beta": 631,
+    "primal_bits": 167.215,
     "dual_bits": 166.95000000000002,
-    "hybrid_bits": 160.2456762294577
+    "hybrid_bits": 160.2456762294577,
+    "min_bits": 160.2456762294577
    },
    "stated_at_fixed_threshold": false
   },
@@ -1095,16 +1359,28 @@
    "python_bits": 84.27000000000001
   },
   {
+   "row": "ev80Planes4",
+   "model": "quantum257",
+   "lean_bits": 81.2,
+   "python_bits": 81.726
+  },
+  {
    "row": "ev80Planes5",
    "model": "classical",
-   "lean_bits": 89.0,
-   "python_bits": 89.64399999999999
+   "lean_bits": 94.6,
+   "python_bits": 95.484
   },
   {
    "row": "ev80Planes5",
    "model": "quantum",
-   "lean_bits": 80.8,
-   "python_bits": 81.355
+   "lean_bits": 85.8,
+   "python_bits": 86.655
+  },
+  {
+   "row": "ev80Planes5",
+   "model": "quantum257",
+   "lean_bits": 83.2,
+   "python_bits": 84.039
   },
   {
    "row": "ev80Planes6",
@@ -1117,6 +1393,12 @@
    "model": "quantum",
    "lean_bits": 83.2,
    "python_bits": 83.74000000000001
+  },
+  {
+   "row": "ev80Planes6",
+   "model": "quantum257",
+   "lean_bits": 80.6,
+   "python_bits": 81.212
   }
  ],
  "certified_profiles": [
@@ -1131,7 +1413,15 @@
    ],
    "lean_row": "planes4",
    "primal_beta": 851,
-   "certified": true
+   "certified": true,
+   "core_svp_classical_bits": {
+    "rust": 241.7,
+    "lean_lower_bound": 241.7
+   },
+   "core_svp_quantum_bits": {
+    "rust": 212.7,
+    "lean_lower_bound": 212.7
+   }
   },
   {
    "profile": "private_finetune::Standard128_planes5",
@@ -1145,7 +1435,15 @@
    ],
    "lean_row": "planes5",
    "primal_beta": 652,
-   "certified": true
+   "certified": true,
+   "core_svp_classical_bits": {
+    "rust": 186.0,
+    "lean_lower_bound": 186.0
+   },
+   "core_svp_quantum_bits": {
+    "rust": 164.8,
+    "lean_lower_bound": 164.8
+   }
   },
   {
    "profile": "private_finetune::Everyday80_planes4",
@@ -1158,11 +1456,19 @@
    ],
    "lean_row": "ev80Planes4",
    "primal_beta": 318,
-   "certified": true
+   "certified": true,
+   "core_svp_classical_bits": {
+    "rust": 90.2,
+    "lean_lower_bound": 90.2
+   },
+   "core_svp_quantum_bits": {
+    "rust": 80.5,
+    "lean_lower_bound": 80.5
+   }
   },
   {
    "profile": "private_finetune::Everyday80_planes5",
-   "n": 1472,
+   "n": 1536,
    "primes": [
     251,
     241,
@@ -1171,8 +1477,16 @@
     229
    ],
    "lean_row": "ev80Planes5",
-   "primal_beta": 307,
-   "certified": true
+   "primal_beta": 326,
+   "certified": true,
+   "core_svp_classical_bits": {
+    "rust": 93.1,
+    "lean_lower_bound": 93.1
+   },
+   "core_svp_quantum_bits": {
+    "rust": 83.2,
+    "lean_lower_bound": 83.2
+   }
   },
   {
    "profile": "Everyday80_planes6",
@@ -1228,7 +1542,7 @@
    "certified": true
   },
   {
-   "profile": "standard128_4layer_ffn",
+   "profile": "standard128_3layer_ffn",
    "n": 18432,
    "primes": [
     1072896001,
@@ -1241,60 +1555,44 @@
     1058850817,
     1058070529,
     1054949377,
+    1053908993
+   ],
+   "lean_row": "singleServerN1024P11",
+   "primal_beta": 564,
+   "certified": true
+  },
+  {
+   "profile": "standard128_3layer_flooded60",
+   "n": 36864,
+   "primes": [
+    1072115713,
+    1070555137,
+    1063272449,
+    1058070529,
+    1054949377,
     1053908993,
     1050787841,
-    1048707073
+    1048707073,
+    1047146497,
+    1045585921,
+    1039863809,
+    1031540737,
+    1017495553,
+    1014374401,
+    1013334017,
+    1006571521,
+    1003450369,
+    1000329217,
+    994086913,
+    983162881,
+    972759041
    ],
-   "lean_row": "singleServerN1024P13",
-   "primal_beta": 447,
+   "lean_row": "singleServerN2048P21",
+   "primal_beta": 605,
    "certified": true
   },
   {
    "profile": "standard128_2layer_attn_ffn",
-   "n": 18432,
-   "primes": [
-    1072896001,
-    1072115713,
-    1070555137,
-    1067173889,
-    1063272449,
-    1062492161,
-    1060411393,
-    1058850817,
-    1058070529,
-    1054949377,
-    1053908993,
-    1050787841,
-    1048707073
-   ],
-   "lean_row": "singleServerN1024P13",
-   "primal_beta": 447,
-   "certified": true
-  },
-  {
-   "profile": "standard128_2layer_flooded60",
-   "n": 18432,
-   "primes": [
-    1072896001,
-    1072115713,
-    1070555137,
-    1067173889,
-    1063272449,
-    1062492161,
-    1060411393,
-    1058850817,
-    1058070529,
-    1054949377,
-    1053908993,
-    1050787841,
-    1048707073
-   ],
-   "lean_row": "singleServerN1024P13",
-   "primal_beta": 447,
-   "certified": true
-  },
-  {
-   "profile": "standard128_4layer_flooded60",
    "n": 36864,
    "primes": [
     1072115713,
@@ -1341,6 +1639,36 @@
    ],
    "lean_row": "singleServerN1024P11",
    "primal_beta": 564,
+   "certified": true
+  },
+  {
+   "profile": "single_server_production_cap_n2048_p21",
+   "n": 36864,
+   "primes": [
+    1072115713,
+    1070555137,
+    1063272449,
+    1058070529,
+    1054949377,
+    1053908993,
+    1050787841,
+    1048707073,
+    1047146497,
+    1045585921,
+    1039863809,
+    1031540737,
+    1017495553,
+    1014374401,
+    1013334017,
+    1006571521,
+    1003450369,
+    1000329217,
+    994086913,
+    983162881,
+    972759041
+   ],
+   "lean_row": "singleServerN2048P21",
+   "primal_beta": 605,
    "certified": true
   }
  ],

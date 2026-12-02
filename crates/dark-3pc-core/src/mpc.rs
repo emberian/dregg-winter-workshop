@@ -248,10 +248,10 @@ pub struct Party {
     pub spline_bound: u64,
     /// Counter of masked hand-overs of a dealer's input shares ([`Party::next_hand`]), advanced by every custodian.
     hand: u64,
-    /// Test only: the old raw hand-over in `open_masked` (the dealer's share in the clear), for the privacy tooth.
+    /// Test only: the old raw hand-over in `open_masked` (the dealer's share in the clear), for the privacy falsifier.
     #[cfg(test)]
     pub raw_handover: bool,
-    /// Test only: the old opening check, without the opened values in the stream (for the equivocation tooth).
+    /// Test only: the old opening check, without the opened values in the stream (for the equivocation falsifier).
     #[cfg(test)]
     pub no_open_echo: bool,
     /// Test only: per `open_masked` this custodian evaluated, its own share of `x` plus `d`'s message to it.

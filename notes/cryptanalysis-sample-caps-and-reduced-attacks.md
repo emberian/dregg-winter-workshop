@@ -47,7 +47,7 @@ After:
 | Tier-1 single key, cap `2^24` | 11 | `2^231` | ordered dual hybrid `2^130.0` |
 | compact-MLWE `n = 2560` one corrupt, cap `2^16` | 315 | `2^3385` | ordered dual hybrid `2^149.9` |
 
-Teeth: `connector_refuses_the_call_that_crosses_the_row_cap`,
+Controls: `connector_refuses_the_call_that_crosses_the_row_cap`,
 `row_cap_is_below_the_arora_ge_and_xl_thresholds` (custody.rs), `pt6_encryptions_stop_at_the_key_row_cap`
 (single key, joint key, share used as a single key), `pt6_caps_are_below_the_arora_ge_and_xl_thresholds`.
 

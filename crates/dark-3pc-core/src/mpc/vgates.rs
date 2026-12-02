@@ -36,9 +36,9 @@
 //! `c in {0, 1}` (`trunc_lin_exact` in `lean/Hfhss/VerifiedGates.lean`). The floors are dealt separately from `u`, so
 //! the old construction runs every truncation under dealers `d` and `d + 1` and checks `delta^3 = delta` on the
 //! difference. That check has a selective failure: a corrupt first dealer adds 1 to both floors, and the check then
-//! aborts exactly when `(c_1, c_2) = (0, 1)`, which depends on the discarded low bits of `x` (tooth
-//! `selective_failure_tooth`: abort rate about `1/4` for low part `2^(s-1)`, `0` for low part `0`). It is kept,
-//! behind `--trunc-dual`, as the construction that tooth compares against.
+//! aborts exactly when `(c_1, c_2) = (0, 1)`, which depends on the discarded low bits of `x` (test
+//! `falsifier_selective_failure`: abort rate about `1/4` for low part `2^(s-1)`, `0` for low part `0`). It is kept,
+//! behind `--trunc-dual`, as the construction that falsifier compares against.
 //!
 //! ## Bit-dealt spline ([`Party::spline_x`], the default; not under `--dealer-free`)
 //! One run, no comparison. The key dealer `d` deals the 61 bits of its mask `u` (as above, one dealing with the
@@ -77,7 +77,7 @@
 //! deviation in any opening is caught by its MAC check whatever the values are. A corrupt key dealer's remaining
 //! freedom is its mask: the output is `p_b(o)` or `p_(b+1)(o - 2^F)` (the bucket of the input, or the next one
 //! extrapolated, by the borrow of `hat`'s low part against `r_low`), within `dmax` of each other, plus the forced
-//! one-tick wrap above. Honest outputs are exactly one of the two table evaluations (tooth `spline_selective_failure_tooth`).
+//! one-tick wrap above. Honest outputs are exactly one of the two table evaluations (test `falsifier_spline_selective_failure`).
 //! **Precondition: inputs in the table's validated window `[x_min, x_min + width - h)`** (the window `sup_error`
 //! covers). An input in the top bucket can borrow into bucket `K`, which wraps to bucket 0, and a corrupt dealer can
 //! force that borrow (`r_low = 2^F - 1`): there the output is not a table value, without an abort (the old tolerance
@@ -88,7 +88,7 @@
 //! Every spline runs under two dealers. Each run evaluates bucket `b` or `b + 1` of the input (depending on its own
 //! mask), so `|y_1 - y_2|` is range-checked against the table's adjacent-bucket discrepancy `dmax`
 //! ([`adjacent_discrepancy`]). **This check has a selective failure**: a corrupt dealer whose key point is one bucket
-//! off is accepted where the function is flat and rejected where it is steep (tooth `spline_selective_failure_tooth`:
+//! off is accepted where the function is flat and rejected where it is steep (test `falsifier_spline_selective_failure`:
 //! abort rate `0` against `1`). Under `--dealer-free` (keys from the distributed generation, no key dealer to bind)
 //! splines still use it.
 //!
@@ -339,7 +339,7 @@ impl Party {
             if primary && self.fire("floor_bias") {
                 // Both floors + 1 with consistent MACs: `delta = c_1 - c_2 - 1`, so the carry check aborts exactly when
                 // `(c_1, c_2) = (0, 1)`, which depends on the discarded low bits of `x` (the selective failure that
-                // `trunc_x` removes; tooth `selective_failure_tooth`).
+                // `trunc_x` removes; test `falsifier_selective_failure`).
                 fl[0] = fp61_add(fl[0], 1);
                 fh[0] = fp61_add(fh[0], 1);
             }
@@ -900,7 +900,7 @@ impl Party {
                     let (r_top, r_low) = ((r >> fbits) as usize, r & ((1u64 << fbits) - 1));
                     let mut alpha = (kb - r_top) & (kb - 1);
                     if point && i == 0 {
-                        // The point one bucket off (selective-failure tooth of the old dual check).
+                        // The point one bucket off (selective-failure falsifier of the old dual check).
                         alpha = (alpha + 1) & (kb - 1);
                     }
                     let mut beta = vec![1u64; 2 * l];
@@ -1351,7 +1351,7 @@ impl Party {
     }
 }
 
-/// Statistical tooth for the selective failure: three custodians in threads over a temp-dir mesh run hundreds of
+/// Statistical falsifier for the selective failure: three custodians in threads over a temp-dir mesh run hundreds of
 /// single-element truncations under a dealer deviation and record, per input, how often the run aborts.
 #[cfg(test)]
 mod tests {
@@ -1412,14 +1412,14 @@ mod tests {
                 prev(info);
             }
         }));
-        let dir = std::env::temp_dir().join(format!("vg-tooth-{}-{tag}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vg-stat-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
         let client = std::thread::spawn(move || (0..3).map(|_| Link::new(listener.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
         let seed = |i: usize, j: usize| -> [u8; 32] {
             let mut h = [0u8; 32];
-            turboshake128(format!("vg-tooth/{tag}/{}/{}", i.min(j), i.max(j)).as_bytes(), 0x1F, &mut h);
+            turboshake128(format!("vg-stat/{tag}/{}/{}", i.min(j), i.max(j)).as_bytes(), 0x1F, &mut h);
             h
         };
         let parties: Vec<_> = (0..3)
@@ -1510,7 +1510,7 @@ mod tests {
         let mut rows = Vec::new();
         for dual in [false, true] {
             let tag = if dual { "cost-dual" } else { "cost-bits" };
-            let dir = std::env::temp_dir().join(format!("vg-tooth-{}-{tag}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("vg-stat-{}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
@@ -1561,16 +1561,16 @@ mod tests {
         }
     }
 
-    /// Privacy tooth for the dealer's share hand-over in `open_masked`: for an input pair-held by the dealer and `a` (the
+    /// Privacy falsifier for the dealer's share hand-over in `open_masked`: for an input pair-held by the dealer and `a` (the
     /// previous call's output), the old raw hand-over lets `a` read the input off its own share plus the dealer's
     /// message; the padded one does not. The run is a bit-dealt truncation with dealer 0, so `a = 1`.
     #[test]
-    fn handover_privacy_tooth() {
+    fn falsifier_raw_handover_privacy() {
         const X: i64 = 123_456_789;
         let mut seen = Vec::new();
         for raw in [true, false] {
             let tag = if raw { "hand-raw" } else { "hand-pad" };
-            let dir = std::env::temp_dir().join(format!("vg-tooth-{}-{tag}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("vg-stat-{}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
@@ -1607,7 +1607,7 @@ mod tests {
             assert_eq!(v.len(), 4, "two openings evaluated by custodian 1");
             let reads_x = v[0][0] == x || v[1][0] == x;
             let reads_bits = bitlike(&v[2]) || bitlike(&v[3]);
-            eprintln!("handover tooth ({}): custodian 1 reads x: {reads_x}, reads the 61 mask bits: {reads_bits}", if raw { "raw" } else { "padded" });
+            eprintln!("handover falsifier ({}): custodian 1 reads x: {reads_x}, reads the 61 mask bits: {reads_bits}", if raw { "raw" } else { "padded" });
             assert_eq!(reads_x, raw, "the input read off the dealer's share");
             assert_eq!(reads_bits, raw, "the mask bits read off the tuple dealer's share");
         }
@@ -1662,25 +1662,25 @@ mod tests {
     /// which the output's range check turns into an abort that depends on `x`. With the opened values in the stream the
     /// equivocation aborts for every input.
     #[test]
-    fn equivocation_tooth() {
+    fn falsifier_opening_equivocation() {
         let xs = [255i64 + 1000 * 256, 254 + 1000 * 256];
         let cfg = |no_echo: bool| Cfg { dual: false, range: true, bits: true, tamper: Some(("om_equivocate", 0)), vb: VB, s: S, half: false, spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo };
         let old = run_trials("equiv-old", cfg(true), &xs, N / 6);
         let new = run_trials("equiv-new", cfg(false), &xs, N / 6);
-        eprintln!("equivocation tooth: old check abort rate low byte 255 {:.3}, 254 {:.3}; new {:.3}, {:.3}", rate(&old[0]), rate(&old[1]), rate(&new[0]), rate(&new[1]));
+        eprintln!("equivocation falsifier: old check abort rate low byte 255 {:.3}, 254 {:.3}; new {:.3}, {:.3}", rate(&old[0]), rate(&old[1]), rate(&new[0]), rate(&new[1]));
         assert_eq!((rate(&old[0]), rate(&old[1])), (1.0, 0.0), "old opening check: the abort depends on x");
         assert_eq!((rate(&new[0]), rate(&new[1])), (1.0, 1.0), "opened values in the stream: the equivocation always aborts");
     }
 
     /// The spline dual check's selective failure and its absence in the bit-dealt spline.
     #[test]
-    fn spline_selective_failure_tooth() {
+    fn falsifier_spline_selective_failure() {
         // Flat (`f = 0` around it) and steep inputs, in ticks of 2^-19, with arbitrary low bits.
         let (x_flat, x_steep) = (-(2i64 << 19) + 12_345, (2i64 << 19) + 12_345);
         let xs = [x_flat, x_steep];
         let sp = |dual: bool, tamper: Option<(&'static str, usize)>, bits: bool| Cfg { dual: false, range: true, bits, tamper, vb: 0, s: 0, half: false, spline: true, spline_dual: dual, weaken_bind: false, weaken_mac: false, no_echo: false };
         let report = |name: &str, r: &[Vec<Option<i64>>]| {
-            eprintln!("spline tooth {name}: abort rate flat {:.3}, steep {:.3} ({} trials each)", rate(&r[0]), rate(&r[1]), r[0].len());
+            eprintln!("spline falsifier {name}: abort rate flat {:.3}, steep {:.3} ({} trials each)", rate(&r[0]), rate(&r[1]), r[0].len());
         };
         // Old dual construction, point one bucket off: inside the tolerance where f is flat, outside where it is steep.
         let old = run_trials("sp-old-point", sp(true, Some(("spline_point", 1)), true), &xs, N / 3);
@@ -1695,7 +1695,7 @@ mod tests {
             let cand = spline_candidates(x);
             let hits = hon[k].iter().flatten().filter(|&&y| fp_from_i128(y as i128) == cand[0]).count();
             assert!(hon[k].iter().flatten().all(|&y| cand.contains(&fp_from_i128(y as i128))), "spline output not a table value (x = {x})");
-            eprintln!("spline tooth new honest x = {x}: 0 aborts, bucket b {hits}/{}, bucket b + 1 the rest", hon[k].len());
+            eprintln!("spline falsifier new honest x = {x}: 0 aborts, bucket b {hits}/{}, bucket b + 1 the rest", hon[k].len());
         }
         // New construction under the analogous dealer deviations: the same abort rate for both inputs.
         for class in ["spline_point", "spline_payload", "spline_mac", "spline_blend", "spline_nonbit"] {
@@ -1748,7 +1748,7 @@ mod tests {
                 continue;
             }
             let tag = if dual { "spcost-dual" } else { "spcost-bits" };
-            let dir = std::env::temp_dir().join(format!("vg-tooth-{}-{tag}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("vg-stat-{}-{tag}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let listener = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
@@ -1787,10 +1787,10 @@ mod tests {
     }
 
     #[test]
-    fn selective_failure_tooth() {
+    fn falsifier_selective_failure() {
         let xs = [X_HALF, X_ZERO];
         let report = |name: &str, r: &[Vec<Option<i64>>]| {
-            eprintln!("tooth {name}: abort rate L=2^(s-1) {:.3}, L=0 {:.3} ({} trials each)", rate(&r[0]), rate(&r[1]), r[0].len());
+            eprintln!("falsifier {name}: abort rate L=2^(s-1) {:.3}, L=0 {:.3} ({} trials each)", rate(&r[0]), rate(&r[1]), r[0].len());
         };
         // Old construction, first dealer adds 1 to both floors: the abort depends on the secret's low bits.
         let old = run_trials("old-floor-bias", Cfg { dual: true, range: false, bits: true, tamper: Some(("floor_bias", 0)), vb: VB, s: S, half: false , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs, 4 * N);
@@ -1808,7 +1808,7 @@ mod tests {
         }
         let e_half = errs(&hon[0], X_HALF);
         let ones = e_half.iter().filter(|&&e| e == 1).count() as f64 / N as f64;
-        eprintln!("tooth new honest: 0 aborts over {} runs; P[e = 1] at L=2^(s-1) {ones:.3}, at L=0 {:.3}", xs_h.len() * N, errs(&hon[1], X_ZERO).iter().filter(|&&e| e == 1).count() as f64 / N as f64);
+        eprintln!("falsifier new honest: 0 aborts over {} runs; P[e = 1] at L=2^(s-1) {ones:.3}, at L=0 {:.3}", xs_h.len() * N, errs(&hon[1], X_ZERO).iter().filter(|&&e| e == 1).count() as f64 / N as f64);
         assert!((0.35..0.65).contains(&ones), "carry not randomised by the mask");
         // Rounding (`half`): the error is relative to `floor((x + 2^(S-1)) / 2^S)`.
         let honr = run_trials("new-honest-half", Cfg { dual: false, range: true, bits: true, tamper: None, vb: VB, s: S, half: true , spline: false, spline_dual: false, weaken_bind: false, weaken_mac: false, no_echo: false }, &xs_h, N);
@@ -1860,7 +1860,7 @@ mod tests {
                     let want = if class == "bit_lowzero" { -((rr == 0) as i64) } else { (rr >= 2) as i64 };
                     assert_eq!(rate(&r[k]), 0.0, "{class}: a valid mask aborted (x = {x}, half {half})");
                     let e = errs(&r[k], a);
-                    eprintln!("tooth new {class}, half {half}, x = {x}: 0 aborts, every error {want}: {}", e.iter().all(|&v| v == want));
+                    eprintln!("falsifier new {class}, half {half}, x = {x}: 0 aborts, every error {want}: {}", e.iter().all(|&v| v == want));
                     assert!(e.iter().all(|&v| v == want), "{class}: expected error {want} on every run (x = {x}, half {half}): {e:?}");
                     assert!(in_range(want, a));
                 }
@@ -1873,7 +1873,7 @@ mod tests {
             assert_eq!(rate(&weak[k]), 0.0);
             let e = errs(&weak[k], x);
             let shifted = e.iter().filter(|&&e| e == TAMPER_DELTA as i64 || e == TAMPER_DELTA as i64 + 1).count();
-            eprintln!("tooth new bit_dealer, bit check off, x = {x}: {shifted}/{N} outputs off by TAMPER_DELTA (+carry)");
+            eprintln!("falsifier new bit_dealer, bit check off, x = {x}: {shifted}/{N} outputs off by TAMPER_DELTA (+carry)");
             assert!(shifted > N * 9 / 10);
         }
     }
