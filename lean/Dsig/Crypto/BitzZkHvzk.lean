@@ -1,5 +1,6 @@
 import Dsig.Crypto.BitzZkBridge
 import Dsig.Crypto.BitzMaskedRound
+import Dsig.Crypto.PadsInterpolation
 
 /-!
 # `Dsig.Crypto.BitzZkHvzk`
@@ -36,14 +37,18 @@ The proof has two steps.
   Boolean test of the round message alone (`t ↦ D (t, fullView (ref t) ω)`), so the round's bound
   holds for each `ω` and sums over `Ω`.
 
-Model and named hypotheses (none discharged here):
+Model and hypotheses:
 * interactive, the verifier's coins after the round fixed (`C`, with inverses `I`), with the
   good-coin conditions `GoodCoins` and the spanning conditions `Spans` of the two blinding points.
   Over random verifier coins their failure is the bad event, and it adds its probability to the
   bound; that averaging is not stated here;
 * ideal commitments: neither the salted Merkle roots and authentication paths nor Fiat–Shamir are
   modelled (as in `ZkBaseFold`);
-* `hLemma44 : RightInverse S Ainv`, \[Dia25, Lemma 4.4\], and `hAinv`: its pads have `κ` entries;
+* `hLemma44 : RightInverse S Ainv`, \[Dia25, Lemma 4.4\], and `hAinv`: its pads have `κ` entries —
+  discharged for the concrete Lin–Chung–Han novel-basis affine domain by `bridge_hvzk_novel` (and on
+  `BinExt320` by `bridge_hvzk_binExt`);
+* `gkr_zk_uniform_mask_count_eq`: standalone finite-mask distributional counting theorem (`lsum_bij`)
+  for multi-layer `BitzZkGkrCompose.fullGkrView`;
 * the honest-prover couplings of `bridge_zk_composition` (`Honest` for both GKRs at the outputs the
   round message fixes, `LeafHonest`, the opening's query value), for the prover's states `st b e`
   and for the simulator's states `ref t`;
@@ -708,6 +713,204 @@ theorem exists_post_round_space (C : BitzZkBridge.Coins F) (S : ZkBaseFold.Shape
       b, (mem_enum1 _ _ hFs _ _).2 hc.b, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, rfl⟩
 
 end Exists
+
+/-! ## Concrete novel-basis instantiation of `bridge_hvzk` and standalone GKR mask counting -/
+
+section NovelAndGkrCounting
+
+open Dsig.Crypto.PadsInterpolation (subspacePt novelBasis affinePt novelBaseFold_right_inverse
+  binExtStdBasis binExt320_two_eq_zero binExtNovelBaseFold_right_inverse)
+open Dsig.Crypto.BitzZkGkrCompose (fullGkrView gkr_zk_full_simulator_bijection)
+
+/-- **`bridge_hvzk` with Lemma 4.4 (`hLemma44`) and pad windowing (`hAinv`) discharged** from the
+concrete Lin–Chung–Han novel basis on the affine evaluation domain. -/
+theorem bridge_hvzk_novel {F : Type} [Field F]
+    (C : BitzZkBridge.Coins F) (I : Inverses F)
+    (h2 : (2 : F) = 0) (U : GoodCoins C I)
+    (hspanD : Spans C.blD) (hspanM : Spans C.blM)
+    (S : ZkBaseFold.Shape F) (β : Nat → F) (l d0 : Nat) (qIdx : Nat → Nat)
+    (hl : l ≤ d0) (hκ : S.κ ≤ 2 ^ l) (hq : S.q ≤ S.κ)
+    (hinj : ∀ u v, u < 2 ^ (d0 + 1) → v < 2 ^ (d0 + 1) → subspacePt β u = subspacePt β v → u = v)
+    (hqIdx : ∀ i, i < S.q → qIdx i < 2 ^ d0)
+    (hqDist : ∀ i j, i < S.q → j < S.q → i ≠ j → qIdx i ≠ qIdx j)
+    (hSH : ∀ j i, j < S.κ → i < S.q → S.H j i = novelBasis β (2 ^ l + j) (affinePt β d0 (qIdx i)))
+    {St : Type} (M : Model F St) (hw : Windowed C M S) (hleaf : LeafHonest C M)
+    (outH outC : List Int → F) (openVal : List Int → PreView C → F)
+    (Ω : List (Rand F × ZkBaseFold.Coins F)) (hΩn : Ω.Nodup) (hΩ : ∀ ω, ω ∈ Ω ↔ Supported C S ω)
+    (p l1 l2 s : Nat) (hp : p ≤ 2 ^ 61) (Mr : List (List Nat)) (hM : ∀ row ∈ Mr, ∀ r ∈ row, r ≤ p)
+    (ref : List Int → St)
+    (hrefH : ∀ t, Honest C.hat (outH t) C.Lh (M.wh (ref t)))
+    (hrefC : ∀ t, Honest C.corr (outC t) C.Lc (M.wc (ref t)))
+    (hrefO : ∀ t ρ, ZkBaseFold.query S (M.pack (ref t) ρ) = openVal t (preView C M (ref t) ρ)) :
+    ∀ (mu : List Int) (st : List Int → List Int → St),
+    (∀ x ∈ mu, 0 ≤ x ∧ x ≤ ((p * 2 ^ l1 : Nat) : Int)) → mu.length ≤ 2 ^ (l2 + 3) →
+    (∀ b e, b.length = mu.length → e.length = Mr.length → (∀ z ∈ b, 0 ≤ z) → (∀ z ∈ e, 0 ≤ z) →
+      Honest C.hat (outH (realView p Mr mu b e)) C.Lh (M.wh (st b e)) ∧
+      Honest C.corr (outC (realView p Mr mu b e)) C.Lc (M.wc (st b e)) ∧
+      ∀ ρ, ZkBaseFold.query S (M.pack (st b e) ρ) =
+        openVal (realView p Mr mu b e) (preView C M (st b e) ρ)) →
+    ∀ D : Option (List Int × (PreView C × ZkBaseFold.View F)) → Bool,
+    let kb := 61 + l1 + s
+    let ke := 64 + l1 + l2 + s
+    let Kb := List.replicate mu.length (2 ^ kb)
+    let Ke := List.replicate Mr.length (2 ^ ke)
+    let total := (2 ^ kb) ^ mu.length * (2 ^ ke) ^ Mr.length
+    let post := fun (x : St) (ω : Rand F × ZkBaseFold.Coins F) => fullView C M S x ω.1 ω.2
+    let real := realCount p Mr mu Kb Ke st Ω post D
+    let sim := simCount p Mr (statement p Mr mu) Kb Ke ref Ω post D
+    real * 2 ^ s ≤ sim * 2 ^ s + Ω.length * ((mu.length + Mr.length) * total) ∧
+    sim * 2 ^ s ≤ real * 2 ^ s + Ω.length * ((mu.length + Mr.length) * total) := by
+  obtain ⟨Ainv, hLemma44, hAinv⟩ :=
+    novelBaseFold_right_inverse S β l d0 qIdx hl hκ hq hinj hqIdx hqDist hSH
+  exact bridge_hvzk C I h2 U hspanD hspanM S Ainv hLemma44 hAinv M hw hleaf outH outC openVal
+    Ω hΩn hΩ p l1 l2 s hp Mr hM ref hrefH hrefC hrefO
+
+/-- Concrete `BinExt320` instantiation of `bridge_hvzk_novel` with `binExtStdBasis` (`d0 < 64`). -/
+theorem bridge_hvzk_binExt
+    (C : BitzZkBridge.Coins Dsig.BinField.BinExt320)
+    (I : Inverses Dsig.BinField.BinExt320)
+    (U : GoodCoins C I) (hspanD : Spans C.blD) (hspanM : Spans C.blM)
+    (S : ZkBaseFold.Shape Dsig.BinField.BinExt320) (l d0 : Nat) (qIdx : Nat → Nat)
+    (hl : l ≤ d0) (hd0 : d0 < 64) (hκ : S.κ ≤ 2 ^ l) (hq : S.q ≤ S.κ)
+    (hqIdx : ∀ i, i < S.q → qIdx i < 2 ^ d0)
+    (hqDist : ∀ i j, i < S.q → j < S.q → i ≠ j → qIdx i ≠ qIdx j)
+    (hSH : ∀ j i, j < S.κ → i < S.q →
+      S.H j i = novelBasis binExtStdBasis (2 ^ l + j) (affinePt binExtStdBasis d0 (qIdx i)))
+    {St : Type} (M : Model Dsig.BinField.BinExt320 St) (hw : Windowed C M S) (hleaf : LeafHonest C M)
+    (outH outC : List Int → Dsig.BinField.BinExt320)
+    (openVal : List Int → PreView C → Dsig.BinField.BinExt320)
+    (Ω : List (Rand Dsig.BinField.BinExt320 × ZkBaseFold.Coins Dsig.BinField.BinExt320))
+    (hΩn : Ω.Nodup) (hΩ : ∀ ω, ω ∈ Ω ↔ Supported C S ω)
+    (p l1 l2 s : Nat) (hp : p ≤ 2 ^ 61) (Mr : List (List Nat)) (hM : ∀ row ∈ Mr, ∀ r ∈ row, r ≤ p)
+    (ref : List Int → St)
+    (hrefH : ∀ t, Honest C.hat (outH t) C.Lh (M.wh (ref t)))
+    (hrefC : ∀ t, Honest C.corr (outC t) C.Lc (M.wc (ref t)))
+    (hrefO : ∀ t ρ, ZkBaseFold.query S (M.pack (ref t) ρ) = openVal t (preView C M (ref t) ρ)) :
+    ∀ (mu : List Int) (st : List Int → List Int → St),
+    (∀ x ∈ mu, 0 ≤ x ∧ x ≤ ((p * 2 ^ l1 : Nat) : Int)) → mu.length ≤ 2 ^ (l2 + 3) →
+    (∀ b e, b.length = mu.length → e.length = Mr.length → (∀ z ∈ b, 0 ≤ z) → (∀ z ∈ e, 0 ≤ z) →
+      Honest C.hat (outH (realView p Mr mu b e)) C.Lh (M.wh (st b e)) ∧
+      Honest C.corr (outC (realView p Mr mu b e)) C.Lc (M.wc (st b e)) ∧
+      ∀ ρ, ZkBaseFold.query S (M.pack (st b e) ρ) =
+        openVal (realView p Mr mu b e) (preView C M (st b e) ρ)) →
+    ∀ D : Option (List Int × (PreView C × ZkBaseFold.View Dsig.BinField.BinExt320)) → Bool,
+    let kb := 61 + l1 + s
+    let ke := 64 + l1 + l2 + s
+    let Kb := List.replicate mu.length (2 ^ kb)
+    let Ke := List.replicate Mr.length (2 ^ ke)
+    let total := (2 ^ kb) ^ mu.length * (2 ^ ke) ^ Mr.length
+    let post := fun (x : St) (ω : Rand Dsig.BinField.BinExt320 × ZkBaseFold.Coins Dsig.BinField.BinExt320) =>
+      fullView C M S x ω.1 ω.2
+    let real := realCount p Mr mu Kb Ke st Ω post D
+    let sim := simCount p Mr (statement p Mr mu) Kb Ke ref Ω post D
+    real * 2 ^ s ≤ sim * 2 ^ s + Ω.length * ((mu.length + Mr.length) * total) ∧
+    sim * 2 ^ s ≤ real * 2 ^ s + Ω.length * ((mu.length + Mr.length) * total) :=
+  bridge_hvzk_novel C I binExt320_two_eq_zero U hspanD hspanM S binExtStdBasis l d0 qIdx
+    hl hκ hq (Dsig.Crypto.PadsInterpolation.subspacePt_binExtStdBasis_inj hd0)
+    hqIdx hqDist hSH M hw hleaf outH outC openVal Ω hΩn hΩ p l1 l2 s hp Mr hM ref hrefH hrefC hrefO
+
+/-- Support of an `L`-layer `BitzZkGkrCompose` joint mask `(R, G)`. -/
+structure GkrMaskSupported {F : Type} [CommRing F]
+    (c : BitzZkGkrCompose.Coins F) (L : Nat)
+    (μ : (Nat → F × F × F) × (Nat → Nat → Nat → F)) : Prop where
+  R : ∀ m, L ≤ m → μ.1 m = (0, 0, 0)
+  G : ∀ m k coeff, ¬ (m < L ∧ k < c.n m ∧ coeff ≤ c.deg m k) → μ.2 m k coeff = 0
+
+/-- Windowing of an `L`-layer `BitzZkGkrCompose` witness (satisfied by `gpWitness_windowed`). -/
+structure GkrWitnessWindowed {F : Type} [CommRing F]
+    (c : BitzZkGkrCompose.Coins F) (L : Nat)
+    (w : BitzZkGkrCompose.Witness F) : Prop where
+  V0 : ∀ m, L ≤ m → w.V0 m = 0
+  V1 : ∀ m, L ≤ m → w.V1 m = 0
+  W : ∀ R m k coeff, ¬ (m < L ∧ k < c.n m ∧ coeff ≤ c.deg m k) → w.W R m k coeff = 0
+
+/-- For any finite `F`, a duplicate-free list enumerates `GkrMaskSupported c L`. -/
+theorem exists_gkr_mask_space {F : Type} [CommRing F]
+    (c : BitzZkGkrCompose.Coins F) (L : Nat) (Fs : List F) (hFs : ∀ a, a ∈ Fs) :
+    ∃ Ωgkr : List ((Nat → F × F × F) × (Nat → Nat → Nat → F)),
+      Ωgkr.Nodup ∧ ∀ μ, μ ∈ Ωgkr ↔ GkrMaskSupported c L μ := by
+  let F3 : List (F × F × F) := Fs.flatMap fun a => Fs.flatMap fun b => Fs.map fun d => (a, b, d)
+  have hF3 : ∀ t, t ∈ F3 := fun t => by
+    simp only [F3, List.mem_flatMap, List.mem_map]
+    exact ⟨t.1, hFs _, t.2.1, hFs _, t.2.2, hFs _, rfl⟩
+  let Ω0 : List ((Nat → F × F × F) × (Nat → Nat → Nat → F)) :=
+    (enum1 (0, 0, 0) F3 L).flatMap fun R =>
+    (enum3 0 Fs L c.n c.deg).map fun G => (R, G)
+  obtain ⟨Ωgkr, hn, hm⟩ := exists_nodup_same_mem Ω0
+  refine ⟨Ωgkr, hn, fun μ => ?_⟩
+  rw [hm]
+  obtain ⟨R, G⟩ := μ
+  simp only [Ω0, List.mem_flatMap, List.mem_map, Prod.mk.injEq]
+  constructor
+  · rintro ⟨R', hR, G', hG, rfl, rfl⟩
+    exact ⟨(mem_enum1 _ _ hF3 _ _).1 hR, (mem_enum3 _ _ hFs _ _ _ _).1 hG⟩
+  · rintro ⟨hR, hG⟩
+    exact ⟨R, (mem_enum1 _ _ hF3 _ _).2 hR, G, (mem_enum3 _ _ hFs _ _ _ _).2 hG, rfl, rfl⟩
+
+/-- **Standalone finite-mask distributional counting theorem for multi-layer `BitzZkGkrCompose`.**
+Over any duplicate-free list `Ωgkr` enumerating the supported joint masks `(R, G)`, two windowed
+honest witnesses for the same output claim induce identical acceptance counts for every Boolean
+test `T` on `fullGkrView` (all `L` mask triples, all `L` sumcheck transcripts, and `ZkLeafClaim`). -/
+theorem gkr_zk_uniform_mask_count_eq {F : Type} [CommRing F]
+    (h2 : (2 : F) = 0) (L : Nat) (hL : 0 < L) (c : BitzZkGkrCompose.Coins F) (out : F)
+    (kinv sinv rhoInv : Nat → F) (pinv : Nat → Nat → F)
+    (hk : ∀ m, m < L → c.κ m * kinv m = 1) (hs : ∀ m, m < L → (c.xw m - c.yw m) * sinv m = 1)
+    (hrho : ∀ m, m < L → c.rho m * rhoInv m = 1) (hdeg : ∀ m k, 1 ≤ c.deg m k)
+    (hpinv : ∀ m k, m < L → k < c.n m → pre (c.r m) k * pinv m k = 1)
+    (w w' : BitzZkGkrCompose.Witness F)
+    (hw : Honest c out L w) (hw' : Honest c out L w')
+    (hww : GkrWitnessWindowed c L w) (hww' : GkrWitnessWindowed c L w')
+    (Ωgkr : List ((Nat → F × F × F) × (Nat → Nat → Nat → F)))
+    (hΩn : Ωgkr.Nodup) (hΩ : ∀ μ, μ ∈ Ωgkr ↔ GkrMaskSupported c L μ)
+    (T : (((Fin L → F × F × F) × ((m : Fin L) → Transcript F (c.n m))) × F) → Bool) :
+    lsum Ωgkr (fun μ => (T (fullGkrView c L w μ.1 μ.2)).toNat) =
+      lsum Ωgkr (fun μ => (T (fullGkrView c L w' μ.1 μ.2)).toNat) := by
+  let g : ((Nat → F × F × F) × (Nat → Nat → Nat → F)) →
+      ((Nat → F × F × F) × (Nat → Nat → Nat → F)) :=
+    fun μ => (shiftR c kinv sinv w w' μ.1, shiftG c kinv sinv rhoInv pinv w w' μ.1 μ.2)
+  let g' : ((Nat → F × F × F) × (Nat → Nat → Nat → F)) →
+      ((Nat → F × F × F) × (Nat → Nat → Nat → F)) :=
+    fun μ => (shiftR c kinv sinv w' w μ.1, shiftG c kinv sinv rhoInv pinv w' w μ.1 μ.2)
+  have hbij1 := gkr_zk_full_simulator_bijection h2 L hL c out kinv sinv rhoInv pinv
+    hk hs hrho hdeg hpinv w w' hw hw'
+  have hbij2 := gkr_zk_full_simulator_bijection h2 L hL c out kinv sinv rhoInv pinv
+    hk hs hrho hdeg hpinv w' w hw' hw
+  have hsupp : ∀ (u u' : BitzZkGkrCompose.Witness F),
+      GkrWitnessWindowed c L u → GkrWitnessWindowed c L u' →
+      ∀ μ, GkrMaskSupported c L μ →
+        GkrMaskSupported c L (shiftR c kinv sinv u u' μ.1, shiftG c kinv sinv rhoInv pinv u u' μ.1 μ.2) := by
+    intro u u' hu hu' μ hμ
+    refine ⟨fun m hm => ?_, fun m k coeff hkc => ?_⟩
+    · simp only [shiftR, layerShift, hμ.R m hm, hu.V0 m hm, hu.V1 m hm, hu'.V0 m hm, hu'.V1 m hm]
+      refine Prod.ext ?_ (Prod.ext ?_ ?_) <;> simp only <;> grind
+    · simp only [shiftG, addMask]
+      rw [hμ.G m k coeff hkc]
+      by_cases hm : m < L
+      · rw [delta_window _ _ _ _ _ _ _ (hdeg m)
+          (fun k' c' h => hu.W μ.1 m k' c' (fun h' => h ⟨h'.2.1, h'.2.2⟩))
+          (fun k' c' h => hu'.W _ m k' c' (fun h' => h ⟨h'.2.1, h'.2.2⟩)) k coeff
+          (fun h => hkc ⟨hm, h⟩)]
+        grind
+      · rw [delta_agree _ _ _ _ _ _ _ (fun k' c' => by
+          rw [hu.W μ.1 m k' c' (fun h => hm h.1), hu'.W _ m k' c' (fun h => hm h.1)]) k coeff]
+        grind
+  have hg : ∀ μ ∈ Ωgkr, g μ ∈ Ωgkr := fun μ hμ =>
+    (hΩ _).2 (hsupp w w' hww hww' μ ((hΩ μ).1 hμ))
+  have hg' : ∀ μ ∈ Ωgkr, g' μ ∈ Ωgkr := fun μ hμ =>
+    (hΩ _).2 (hsupp w' w hww' hww μ ((hΩ μ).1 hμ))
+  have hl : ∀ μ ∈ Ωgkr, g' (g μ) = μ := fun μ _ => by
+    obtain ⟨h1, h2'⟩ := hbij1.2 μ.1 μ.2
+    exact Prod.ext h1 h2'
+  have hr : ∀ μ ∈ Ωgkr, g (g' μ) = μ := fun μ _ => by
+    obtain ⟨h1, h2'⟩ := hbij2.2 μ.1 μ.2
+    exact Prod.ext h1 h2'
+  calc lsum Ωgkr (fun μ => (T (fullGkrView c L w μ.1 μ.2)).toNat)
+      = lsum Ωgkr (fun μ => (T (fullGkrView c L w' (g μ).1 (g μ).2)).toNat) :=
+        lsum_congr Ωgkr fun μ _ => by rw [hbij1.1 μ.1 μ.2]
+    _ = lsum Ωgkr (fun μ => (T (fullGkrView c L w' μ.1 μ.2)).toNat) :=
+        lsum_bij Ωgkr hΩn g g' hg hg' hl hr (fun μ => (T (fullGkrView c L w' μ.1 μ.2)).toNat)
+
+end NovelAndGkrCounting
 
 /-! ## Teeth -/
 

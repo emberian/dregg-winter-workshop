@@ -30,11 +30,12 @@
 //! **Lean.** `Dsig.Crypto.ZkSpine.spine_simulator` composes the masked sumchecks' simulators
 //! (`Dsig.Crypto.ZkSumcheckChar2`), a joint flip of the random bits and the two openings'
 //! (`Dsig.Crypto.ZkBaseFold`) into one coin bijection for a whole spine proof. That is honest-verifier
-//! zero knowledge in the interactive model with ideal commitments and fixed coins. It holds under
-//! hypotheses listed there:
-//! - that the run-time checks above give its `JointSpans` (not mechanised);
-//! - Diamond's Lemma 4.4;
-//! - each coprocessor's completeness.
+//! zero knowledge in the interactive model with ideal commitments and fixed coins:
+//! - `Dsig.Crypto.ZkSpine.jointSpans_of_checked_regions` derives `JointSpans` from the run-time
+//!   region and table-blinding checks above;
+//! - `Dsig.Crypto.PadsInterpolation.novelBaseFold_right_inverse` discharges Diamond's Lemma 4.4
+//!   for the Lin–Chung–Han novel basis on the affine domain (`spine_simulator_of_checked_novel`);
+//! - each coprocessor's completeness supplies the round-polynomial consistency hypothesis.
 //!
 //! The salted Merkle layer and Fiat–Shamir are not modelled.
 
@@ -212,6 +213,7 @@ fn eq_joint_spans_gf320(points: &[&[BinExt]]) -> bool {
 /// A segment-blinded claim's condition.
 pub fn segment_blinding_holds(point: &[BinExt], coord: usize, span: &core::ops::Range<usize>) -> bool {
     coord < point.len()
+        && span.start <= span.end
         && span.end <= point.len()
         && !span.contains(&coord)
         && point[coord] != BinExt::ZERO
@@ -245,10 +247,18 @@ pub fn table_blinding_holds(points: &[&[BinExt]], rho: &[BinExt]) -> bool {
 
 /// The blinding region a segment-blinded claim reads, as a sub-cube: every coordinate outside
 /// the span is fixed (the blinding coordinate to `1`, the others to the claim point's value there,
-/// which must be a bit). `None` for a table-blinded claim; `Err` if a fixed coordinate is not a bit.
+/// which must be a bit). `None` for a table-blinded claim; `Err` if the blinding coordinate or
+/// span is out of bounds, empty/inverted, or overlapping, or if a fixed coordinate is not a bit.
 pub fn region(c: &ZkClaim) -> Result<Option<Vec<(usize, bool)>>, ()> {
     match &c.blind {
         Blinding::Segment { coord, span } => {
+            if !(*coord < c.point.len()
+                && span.start < span.end
+                && span.end <= c.point.len()
+                && !span.contains(coord))
+            {
+                return Err(());
+            }
             let mut fixed = vec![(*coord, true)];
             for (i, &x) in c.point.iter().enumerate() {
                 if span.contains(&i) || i == *coord {
@@ -293,8 +303,9 @@ fn overlap(a: &[(usize, bool)], b: &[(usize, bool)]) -> bool {
 /// the table-blinded claims, the random bits can then be solved in order: each group's region for
 /// its own claims, then the blinding half for the lanes and table-blinded claims (which weigh the
 /// segment regions only through values already fixed). That is the joint condition
-/// `Dsig.Crypto.ZkSpine.JointSpans` assumes. The argument is not mechanised, and the check is
-/// stricter than it needs (an acyclic pattern of one claim weighing another's region would also do).
+/// `Dsig.Crypto.ZkSpine.JointSpans`, mechanised by `Dsig.Crypto.ZkSpine.jointSpans_of_checked_regions`
+/// (the check here is stricter than needed: an acyclic pattern of one claim weighing another's
+/// region would also suffice).
 /// A coprocessor that reveals further linear views of a region's bits besides its claims (Twist's
 /// `v` reads the increment column's) must check their joint rank itself.
 fn check_regions<E>(earlier: &[ZkClaim], claims: &[ZkClaim]) -> Result<(), ZkSpineError<E>> {
@@ -326,7 +337,7 @@ fn check_regions<E>(earlier: &[ZkClaim], claims: &[ZkClaim]) -> Result<(), ZkSpi
 /// Claims on one region, given by their points on the region's span: the stacked `eq` vectors
 /// have `GF(2)`-rank `320 t`.
 pub fn group_blinding_holds(points: &[Vec<BinExt>]) -> bool {
-    if points.len() == 1 {
+    if points.is_empty() {
         return true;
     }
     let slices: Vec<&[BinExt]> = points.iter().map(Vec::as_slice).collect();
@@ -810,5 +821,40 @@ mod tests {
         let (ra, rb) = (region(&a).unwrap().unwrap(), region(&b).unwrap().unwrap());
         assert!(!overlap(&ra, &rb), "the regions are disjoint");
         assert_eq!(check_regions::<()>(&[a], &[b]), Err(ZkSpineError::BlindingReused));
+    }
+
+    /// Inverted, empty, out-of-bounds, and `coord`-overlapping spans return `false` / `Err`
+    /// cleanly without panicking or aliasing distinct spans to the same region key.
+    #[test]
+    fn malformed_or_overlapping_segment_spans_are_refused() {
+        let mut rng = XofRng::from_seed([9; 32]);
+        let mut p: Vec<BinExt> = (0..10).map(|_| ext(&mut rng)).collect();
+        p.push(BinExt::basis(4));
+        p.push(BinExt::ZERO);
+        assert!(segment_blinding_holds(&p, 10, &(0..10)));
+        assert!(!segment_blinding_holds(&p, 10, &(6..3)), "inverted span must return false");
+        assert!(!segment_blinding_holds(&p, 10, &(4..4)), "empty span must return false");
+        assert!(!segment_blinding_holds(&p, 5, &(0..10)), "coord inside span must return false");
+
+        let inverted = claim(pt(&[BinExt::basis(5)]), 9, 6..3);
+        let empty = claim(pt(&[BinExt::basis(5)]), 9, 4..4);
+        let oob_span = claim(pt(&[BinExt::basis(5)]), 9, 0..20);
+        let oob_coord = claim(pt(&[BinExt::basis(5)]), 20, 0..9);
+        let coord_in_span = claim(pt(&[BinExt::basis(5)]), 5, 0..6);
+        for bad in [inverted, empty, oob_span, oob_coord, coord_in_span] {
+            assert_eq!(region(&bad), Err(()));
+            assert_eq!(check_regions::<()>(&[], &[bad]), Err(ZkSpineError::Blinding));
+        }
+    }
+
+    /// `group_blinding_holds` enforces full `GF(2)`-rank `320 * t` even for a single claim (`t = 1`).
+    #[test]
+    fn single_claim_group_blinding_requires_full_rank() {
+        assert!(group_blinding_holds(&[]));
+        assert!(!group_blinding_holds(&[vec![BinExt::ZERO; 9]]), "all-zero point has rank 1");
+        assert!(!group_blinding_holds(&[vec![BinExt::basis(3); 9]]), "repeated basis element has rank < 320");
+        let mut rng = XofRng::from_seed([11; 32]);
+        let full_rank: Vec<BinExt> = (0..9).map(|_| ext(&mut rng)).collect();
+        assert!(group_blinding_holds(&[full_rank]));
     }
 }

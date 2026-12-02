@@ -36,9 +36,9 @@ after `G` (simulated by running them honestly on `G`). The message `t` may be in
 which the encoding and the query are both linear; `zk_pcs.rs` takes hypercube values and folds
 its Möbius transform into the basis values `B`, `H`.
 
-The right inverse `Ainv` is [Dia25, Lemma 4.4] and is a hypothesis here: for the novel basis on
-the affine domain it is a diagonal of nonzero subspace-polynomial values times an evaluation
-matrix of a degree-triangular basis at distinct points; that construction is not mechanised.
+The right inverse `Ainv` is [Dia25, Lemma 4.4] and is a hypothesis here; `Dsig.Crypto.PadsInterpolation`
+constructs and proves it (together with `WindowedRightInverse`, zeroing pad indices `j ≥ κ`) for the
+concrete Lin–Chung–Han novel basis on the affine domain, and instantiates it on `BinExt320`.
 
 Teeth: `tooth_no_pads_reveals_message` (without pads, `κ = 0`, the opened symbol of the committed
 codeword is a function of the message, so two messages with the same claim are told apart) and
@@ -160,6 +160,30 @@ theorem query_sub (t₁ t₂ : Nat → F) : query S (fun j => t₁ j - t₂ j) =
 pads `Ainv v` open to `v`. This is [Dia25, Lemma 4.4]. -/
 def RightInverse (Ainv : (Nat → F) → Nat → F) : Prop :=
   ∀ (v : Nat → F) (i : Nat), i < S.q → high S (Ainv v) i = v i
+
+/-- Truncate a pad assignment to the `κ` pad slots (`0` for `j ≥ κ`). -/
+def windowPads (κ : Nat) (Ainv : (Nat → F) → Nat → F) : (Nat → F) → Nat → F :=
+  fun v j => if j < κ then Ainv v j else 0
+
+theorem windowPads_zero_of_le (κ : Nat) (Ainv : (Nat → F) → Nat → F) (v : Nat → F) (j : Nat)
+    (hj : κ ≤ j) : windowPads κ Ainv v j = 0 := by
+  have : ¬ j < κ := by omega
+  simp [windowPads, this]
+
+theorem rightInverse_windowPads (Ainv : (Nat → F) → Nat → F) (hA : RightInverse S Ainv) :
+    RightInverse S (windowPads S.κ Ainv) := by
+  intro v i hi
+  rw [← hA v i hi]
+  unfold high windowPads
+  exact psum_congr _ _ _ fun j hj => by simp [hj]
+
+/-- A right inverse whose output pads are supported on `j < κ`. -/
+def WindowedRightInverse (Ainv : (Nat → F) → Nat → F) : Prop :=
+  RightInverse S Ainv ∧ ∀ v j, S.κ ≤ j → Ainv v j = 0
+
+theorem windowedRightInverse_windowPads (Ainv : (Nat → F) → Nat → F) (hA : RightInverse S Ainv) :
+    WindowedRightInverse S (windowPads S.κ Ainv) :=
+  ⟨rightInverse_windowPads S Ainv hA, windowPads_zero_of_le S.κ Ainv⟩
 
 /-- The randomness translation of the simulator, for messages `t₁ ↦ t₂`. -/
 def phi (Ainv : (Nat → F) → Nat → F) (α : F) (t₁ t₂ : Nat → F) (c : Coins F) : Coins F :=

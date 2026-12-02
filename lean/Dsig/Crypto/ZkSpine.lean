@@ -54,17 +54,22 @@ bijection (`spineCoinsInv_spineCoins`, `spineCoins_spineCoinsInv`) is elementary
 characteristic-2 shift twice, `phi` and `phiInv`); it would hold for a wrong shift too. Under
 uniform random bits, masks and coins the two views are identically distributed.
 
-## Hypotheses that remain
+## Discharged and remaining hypotheses
 
-* `JointSpans`: the random bits' linear forms (claims and lanes together) reach every target.
-  `zk.rs`'s run-time checks are meant to give it: each segment-blinded claim has rank 320 on
-  its own region (`segment_blinding_holds`), weighs no other claim's region and nothing of the
-  blinding half (`check_regions`), and the lanes and table-blinded claims have full joint rank
-  on the blinding half (`table_blinding_holds`), so the random bits can be solved region by
-  region and then on the blinding half. Before `check_regions` had its support and top-coordinate
-  rules the checks did not imply `JointSpans` (a segment claim could read the lanes' bits). The
-  implication from the checks to `JointSpans` is argued in `zk.rs`, not mechanised.
-* `RightInverse` for both BaseFold shapes: [Dia25, Lemma 4.4].
+* `JointSpans` — **mechanised** by `jointSpans_of_checked_regions` (`CheckedBlinding`): each
+  segment-blinded group has full joint `eq` span on its own data-half region
+  (`segment_blinding_holds` / `group_blinding_holds`), weighs no other group's region and nothing
+  of the blinding half (`check_regions`), and the lanes and table-blinded claims have full joint
+  span on the blinding half (`table_blinding_holds`). The random bits are solved in three
+  block-triangular stages: segment regions `0 .. G - 1`, blinding-half lanes `1 .. U - 1`, and
+  blinding-half lane `0` (absorbing lane `0` together with all table-blinded claims).
+  `segment_claim_weighing_blinding_half_breaks_joint_spans` and
+  `segment_claim_weighing_other_region_breaks_joint_spans` prove that dropping either non-interference
+  rule of `check_regions` breaks `JointSpans`.
+* `RightInverse` for both BaseFold shapes ([Dia25, Lemma 4.4]) — **mechanised** for the concrete
+  Lin–Chung–Han novel basis on the affine domain by
+  `Dsig.Crypto.PadsInterpolation.novelBaseFold_right_inverse`, composed with
+  `jointSpans_of_checked_regions` in `spine_simulator_of_checked_novel`.
 * `hcons`: each coprocessor's honest round polynomials are consistent with a claim and a final
   value that are functions of the revealed claims and lanes (the coprocessor's completeness).
   The view has no other slot: every value a coprocessor's proof carries besides its sumcheck
@@ -666,6 +671,448 @@ theorem spine_simulator_of_triangular_pads (h2 : (2 : F) = 0)
 
 end Triangular
 
+/-! ## `JointSpans` from `check_regions`, `segment_blinding_holds`, and `table_blinding_holds` -/
+
+section CheckedRegions
+
+variable {F : Type} [CommRing F]
+
+/-- What the run-time blinding checks of `crates/dsig-spine/src/zk.rs` establish on `P : Pub F`:
+* the table has `P.Yw = Y + Y` words (data half `< Y`, blinding half `Y .. 2Y - 1`) and `0 < P.U`
+  lanes (`U = 64`);
+* claims `i < P.nc` are partitioned by `claimGroup` into segment-blinded groups `some g` (`g < G`)
+  and table-blinded claims `none`;
+* each group `g < G` owns a region `inReg g` inside the data half's random positions, pairwise
+  disjoint across groups (`check_regions`);
+* every segment-blinded claim in group `g` gives zero weight to every other group's region and to
+  the blinding half (`check_regions`: `!overlap(&support, q)` and `r.contains(&(n - 1, false))`),
+  factors on `inReg g` as `wSeg i * eqSeg i y u` with invertible `wSeg i` (`point[coord] ≠ 0`), and
+  group `g`'s `eqSeg` forms jointly span `F` per claim (`segment_blinding_holds` /
+  `group_blinding_holds`);
+* the entire blinding half is random, lane weights on the blinding half are `zb * eRho y` with
+  invertible `zb` and `eRho` spanning `F` (`zk_bitpcs::blinding_spans(rho)`), and on lane `0` each
+  table-blinded claim has weight `γ i * eTab i y` with invertible `γ i` (`z[n-1] ≠ 0` and
+  `eq(z_lo, 0) ≠ 0`) such that `(eRho, eTab)` jointly span `F` and all table-blinded claims
+  (`table_blinding_holds`). -/
+structure CheckedBlinding (P : Pub F) where
+  Y : Nat
+  hYw : P.Yw = Y + Y
+  hU : 0 < P.U
+  G : Nat
+  claimGroup : Nat → Option Nat
+  hGroupBound : ∀ i g, i < P.nc → claimGroup i = some g → g < G
+  inReg : Nat → Nat → Nat → Bool
+  hRegData : ∀ g y u, g < G → inReg g y u = true → y < Y ∧ u < P.U ∧ P.isRand y u = true
+  hRegDisj : ∀ g g' y u, g < G → g' < G → g ≠ g' → inReg g y u = true → inReg g' y u = false
+  hOtherZero : ∀ i g g' y u, i < P.nc → claimGroup i = some g → g' < G → g' ≠ g →
+    inReg g' y u = true → P.Wc i y u = 0
+  hBlindZero : ∀ i g y u, i < P.nc → claimGroup i = some g → y < Y → u < P.U →
+    P.Wc i (Y + y) u = 0
+  wSeg : Nat → F
+  wSegInv : Nat → F
+  eqSeg : Nat → Nat → Nat → F
+  hwSeg : ∀ i g, i < P.nc → claimGroup i = some g → wSegInv i * wSeg i = 1
+  hWcSeg : ∀ i g y u, i < P.nc → claimGroup i = some g → inReg g y u = true →
+    P.Wc i y u = wSeg i * eqSeg i y u
+  hGroupEqSpan : ∀ g, g < G → ∀ target : Nat → F, ∃ cg : Nat → Nat → Bool,
+    (∀ y u, cg y u = true → inReg g y u = true) ∧
+    ∀ i, i < P.nc → claimGroup i = some g →
+      psum Y (fun y => lin P.U (eqSeg i y) (cg y)) = target i
+  hRandBlind : ∀ y u, y < Y → u < P.U → P.isRand (Y + y) u = true
+  zb : F
+  zbInv : F
+  eRho : Nat → F
+  hzb : zbInv * zb = 1
+  heBlind : ∀ y, y < Y → P.e (Y + y) = zb * eRho y
+  heRhoSpan : ∀ v : F, ∃ b : Nat → Bool, lin Y eRho b = v
+  γ : Nat → F
+  γInv : Nat → F
+  eTab : Nat → Nat → F
+  hγ : ∀ i, i < P.nc → claimGroup i = none → γInv i * γ i = 1
+  hWcTab0 : ∀ i y, i < P.nc → claimGroup i = none → y < Y →
+    P.Wc i (Y + y) 0 = γ i * eTab i y
+  hTabJointSpan : ∀ (vLane0 : F) (vTab : Nat → F), ∃ b0 : Nat → Bool,
+    lin Y eRho b0 = vLane0 ∧
+    ∀ i, i < P.nc → claimGroup i = none → lin Y (eTab i) b0 = vTab i
+
+theorem lin_zero_of_false (n : Nat) (w : Nat → F) (b : Nat → Bool)
+    (hb : ∀ u, u < n → b u = false) : lin n w b = 0 := by
+  unfold lin
+  rw [psum_congr n _ (fun _ => 0) fun u hu => by simp [hb u hu]]
+  exact psum_zero n
+
+theorem claimVal_zero_of_zero_on_true (P : Pub F) (c : Nat → Nat → Bool) (i : Nat)
+    (hz : ∀ y u, y < P.Yw → u < P.U → c y u = true → P.Wc i y u = 0) :
+    claimVal P c i = 0 := by
+  unfold claimVal
+  rw [psum_congr P.Yw _ (fun _ => 0) fun y hy => ?_, psum_zero P.Yw]
+  unfold lin
+  rw [psum_congr P.U _ (fun _ => 0) fun u hu => ?_, psum_zero P.U]
+  by_cases h : c y u = true
+  · simp [h, hz y u hy hu h]
+  · simp [h]
+
+/-- Per-group scaling (`segment_blinding_holds` + `group_blinding_holds`): invertible
+`point[coord]` weights `wSeg i` plus joint `eq` surjectivity on `inReg g` yield full group
+surjectivity for `claimVal` supported on `inReg g`. -/
+theorem group_surjective_of_scaled_eq {P : Pub F} (CB : CheckedBlinding P) {g : Nat} (hg : g < CB.G)
+    (target : Nat → F) :
+    ∃ cg : Nat → Nat → Bool,
+      (∀ y u, cg y u = true → CB.inReg g y u = true) ∧
+      ∀ i, i < P.nc → CB.claimGroup i = some g → claimVal P cg i = target i := by
+  obtain ⟨cg, hsup, heq⟩ := CB.hGroupEqSpan g hg (fun i => CB.wSegInv i * target i)
+  refine ⟨cg, hsup, fun i hi hgi => ?_⟩
+  unfold claimVal
+  rw [CB.hYw, psum_append]
+  have hhi : psum CB.Y (fun y => lin P.U (P.Wc i (CB.Y + y)) (cg (CB.Y + y))) = 0 := by
+    rw [psum_congr CB.Y _ (fun _ => 0) fun y _ => ?_, psum_zero CB.Y]
+    refine lin_zero_of_false P.U _ _ fun u _ => ?_
+    cases h : cg (CB.Y + y) u
+    · rfl
+    · have := (CB.hRegData g (CB.Y + y) u hg (hsup _ _ h)).1
+      omega
+  have hlo : psum CB.Y (fun y => lin P.U (P.Wc i y) (cg y)) =
+      CB.wSeg i * psum CB.Y (fun y => lin P.U (CB.eqSeg i y) (cg y)) := by
+    rw [← psum_mul_left]
+    refine psum_congr CB.Y _ _ fun y _ => ?_
+    unfold lin
+    rw [← psum_mul_left]
+    refine psum_congr P.U _ _ fun u _ => ?_
+    by_cases h : cg y u = true
+    · simp only [h, ↓reduceIte, CB.hWcSeg i g y u hi hgi (hsup y u h)]
+    · simp only [h, Bool.false_eq_true, ↓reduceIte]; grind
+  rw [hhi, hlo, heq i hi hgi]
+  have hw := CB.hwSeg i g hi hgi
+  grind
+
+/-- Combine per-group flips `0 .. k - 1` by pointwise `XOR`. -/
+def xorGroups : Nat → (Nat → Nat → Nat → Bool) → Nat → Nat → Bool
+  | 0, _ => fun _ _ => false
+  | k + 1, f => xorT (xorGroups k f) (f k)
+
+theorem xorGroups_true : ∀ (k : Nat) (f : Nat → Nat → Nat → Bool) (y u : Nat),
+    xorGroups k f y u = true → ∃ g, g < k ∧ f g y u = true
+  | 0, _, _, _, h => by simp [xorGroups] at h
+  | k + 1, f, y, u, h => by
+      simp only [xorGroups, xorT] at h
+      by_cases hfk : f k y u = true
+      · exact ⟨k, by omega, hfk⟩
+      · simp only [Bool.not_eq_true] at hfk
+        rw [hfk, Bool.xor_false] at h
+        obtain ⟨g, hg, hfg⟩ := xorGroups_true k f y u h
+        exact ⟨g, by omega, hfg⟩
+
+theorem claimVal_xorGroups (P : Pub F) (h2 : (2 : F) = 0) (f : Nat → Nat → Nat → Bool) (i : Nat) :
+    ∀ k : Nat, claimVal P (xorGroups k f) i = psum k (fun g => claimVal P (f g) i)
+  | 0 => by
+      simp only [xorGroups, psum]
+      exact claimVal_zero_of_zero_on_true P _ i fun _ _ _ _ h => by simp at h
+  | k + 1 => by
+      simp only [xorGroups, psum]
+      rw [claimVal_xor P h2, claimVal_xorGroups P h2 f i k]
+
+/-- **Block-triangular blinding solver (`JointSpans` from `CheckedBlinding`).**
+In characteristic 2, the run-time region and table-blinding checks imply `JointSpans P`. -/
+theorem jointSpans_of_checked_regions {P : Pub F} (h2 : (2 : F) = 0) (CB : CheckedBlinding P) :
+    JointSpans P := by
+  intro tc tl
+  -- Stage 1: solve every segment-blinded group `g < CB.G` on its own data-half region.
+  have hexSeg : ∀ g : Nat, ∃ cg : Nat → Nat → Bool,
+      g < CB.G → (∀ y u, cg y u = true → CB.inReg g y u = true) ∧
+        ∀ i, i < P.nc → CB.claimGroup i = some g → claimVal P cg i = tc i := by
+    intro g
+    by_cases hg : g < CB.G
+    · obtain ⟨cg, h1, h2'⟩ := group_surjective_of_scaled_eq CB hg tc
+      exact ⟨cg, fun _ => ⟨h1, h2'⟩⟩
+    · exact ⟨fun _ _ => false, fun h => absurd h hg⟩
+  let cg : Nat → Nat → Nat → Bool := fun g => Classical.choose (hexSeg g)
+  have hcg : ∀ g, g < CB.G → (∀ y u, cg g y u = true → CB.inReg g y u = true) ∧
+      ∀ i, i < P.nc → CB.claimGroup i = some g → claimVal P (cg g) i = tc i :=
+    fun g hg => Classical.choose_spec (hexSeg g) hg
+  let cSeg : Nat → Nat → Bool := xorGroups CB.G cg
+  have hcSeg_rand : ∀ y u, cSeg y u = true → P.isRand y u = true := by
+    intro y u h
+    obtain ⟨g, hg, hgyu⟩ := xorGroups_true CB.G cg y u h
+    exact (CB.hRegData g y u hg ((hcg g hg).1 y u hgyu)).2.2
+  have hcSeg_claims : ∀ i g, i < P.nc → CB.claimGroup i = some g → claimVal P cSeg i = tc i := by
+    intro i g hi hgi
+    have hg : g < CB.G := CB.hGroupBound i g hi hgi
+    rw [claimVal_xorGroups P h2 cg i CB.G]
+    have hsingle : psum CB.G (fun g' => claimVal P (cg g') i) =
+        psum CB.G (fun g' => if g' = g then tc i else 0) := by
+      refine psum_congr CB.G _ _ fun g' hg' => ?_
+      by_cases heq : g' = g
+      · subst heq
+        simp only [↓reduceIte]
+        exact (hcg g' hg').2 i hi hgi
+      · simp only [heq, ↓reduceIte]
+        refine claimVal_zero_of_zero_on_true P (cg g') i fun y u _ _ htrue => ?_
+        exact CB.hOtherZero i g g' y u hi hgi hg' heq ((hcg g' hg').1 y u htrue)
+    rw [hsingle]
+    have := Dsig.Crypto.ZkSumcheckChar2.psum_single CB.G g (fun _ => tc i)
+    simpa [hg] using this
+  -- Stage 2: solve lanes `1 .. P.U - 1` on their blinding-half bits.
+  let bHi : Nat → Nat → Bool := fun u =>
+    Classical.choose (CB.heRhoSpan (CB.zbInv * (tl u - laneOf P.Yw P.e cSeg u)))
+  have hbHi : ∀ u, lin CB.Y CB.eRho (bHi u) = CB.zbInv * (tl u - laneOf P.Yw P.e cSeg u) :=
+    fun u => Classical.choose_spec (CB.heRhoSpan _)
+  let cHi : Nat → Nat → Bool := fun y u =>
+    decide (CB.Y ≤ y ∧ y < CB.Y + CB.Y ∧ 1 ≤ u ∧ u < P.U) && bHi u (y - CB.Y)
+  have hcHi_rand : ∀ y u, cHi y u = true → P.isRand y u = true := by
+    intro y u h
+    simp only [cHi, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨hy1, hy2, _, hu2⟩, _⟩ := h
+    have hr := CB.hRandBlind (y - CB.Y) u (by omega) hu2
+    rwa [show CB.Y + (y - CB.Y) = y by omega] at hr
+  have hcHi_seg : ∀ i g, i < P.nc → CB.claimGroup i = some g → claimVal P cHi i = 0 := by
+    intro i g hi hgi
+    refine claimVal_zero_of_zero_on_true P cHi i fun y u _ hu htrue => ?_
+    simp only [cHi, Bool.and_eq_true, decide_eq_true_eq] at htrue
+    obtain ⟨⟨hy1, hy2, _, _⟩, _⟩ := htrue
+    have hz := CB.hBlindZero i g (y - CB.Y) u hi hgi (by omega) hu
+    rwa [show CB.Y + (y - CB.Y) = y by omega] at hz
+  have hcHi_lane : ∀ u, 1 ≤ u → u < P.U → laneOf P.Yw P.e cHi u = tl u - laneOf P.Yw P.e cSeg u := by
+    intro u hu1 hu2
+    have hsplit : laneOf P.Yw P.e cHi u =
+        psum CB.Y (fun y => if cHi y u = true then P.e y else 0) +
+        psum CB.Y (fun y => if cHi (CB.Y + y) u = true then P.e (CB.Y + y) else 0) := by
+      unfold laneOf lin; rw [CB.hYw, psum_append]
+    have hlo : psum CB.Y (fun y => if cHi y u = true then P.e y else 0) = 0 := by
+      rw [psum_congr CB.Y _ (fun _ => 0) fun y hy => ?_, psum_zero CB.Y]
+      have : cHi y u = false := by simp [cHi]; omega
+      simp [this]
+    have hhi : psum CB.Y (fun y => if cHi (CB.Y + y) u = true then P.e (CB.Y + y) else 0) =
+        CB.zb * lin CB.Y CB.eRho (bHi u) := by
+      unfold lin
+      rw [← psum_mul_left]
+      refine psum_congr CB.Y _ _ fun y hy => ?_
+      have hc : cHi (CB.Y + y) u = bHi u y := by
+        have hcond : CB.Y ≤ CB.Y + y ∧ CB.Y + y < CB.Y + CB.Y ∧ 1 ≤ u ∧ u < P.U :=
+          ⟨by omega, by omega, hu1, hu2⟩
+        simp [cHi, hcond, Nat.add_sub_cancel_left]
+      rw [hc, CB.heBlind y hy]
+      by_cases hb : bHi u y = true <;> simp [hb] <;> grind
+    rw [hsplit, hlo, hhi, hbHi u]
+    calc 0 + CB.zb * (CB.zbInv * (tl u - laneOf P.Yw P.e cSeg u))
+        = (CB.zbInv * CB.zb) * (tl u - laneOf P.Yw P.e cSeg u) := by grind
+      _ = tl u - laneOf P.Yw P.e cSeg u := by rw [CB.hzb]; grind
+  let cPre : Nat → Nat → Bool := xorT cSeg cHi
+  -- Stage 3: solve lane `0` and all table-blinded claims jointly on lane `0` of the blinding half.
+  obtain ⟨b0, hb0_lane, hb0_tab⟩ := CB.hTabJointSpan
+    (CB.zbInv * (tl 0 - laneOf P.Yw P.e cPre 0))
+    (fun i => CB.γInv i * (tc i - claimVal P cPre i))
+  let c0 : Nat → Nat → Bool := fun y u =>
+    decide (CB.Y ≤ y ∧ y < CB.Y + CB.Y ∧ u = 0) && b0 (y - CB.Y)
+  have hc0_rand : ∀ y u, c0 y u = true → P.isRand y u = true := by
+    intro y u h
+    simp only [c0, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨⟨hy1, hy2, rfl⟩, _⟩ := h
+    have hr := CB.hRandBlind (y - CB.Y) 0 (by omega) CB.hU
+    rwa [show CB.Y + (y - CB.Y) = y by omega] at hr
+  have hc0_seg : ∀ i g, i < P.nc → CB.claimGroup i = some g → claimVal P c0 i = 0 := by
+    intro i g hi hgi
+    refine claimVal_zero_of_zero_on_true P c0 i fun y u _ hu htrue => ?_
+    simp only [c0, Bool.and_eq_true, decide_eq_true_eq] at htrue
+    obtain ⟨⟨hy1, hy2, _⟩, _⟩ := htrue
+    have hz := CB.hBlindZero i g (y - CB.Y) u hi hgi (by omega) hu
+    rwa [show CB.Y + (y - CB.Y) = y by omega] at hz
+  have hc0_tab : ∀ i, i < P.nc → CB.claimGroup i = none →
+      claimVal P c0 i = tc i - claimVal P cPre i := by
+    intro i hi hnone
+    have hsplit : claimVal P c0 i =
+        psum CB.Y (fun y => lin P.U (P.Wc i y) (c0 y)) +
+        psum CB.Y (fun y => lin P.U (P.Wc i (CB.Y + y)) (c0 (CB.Y + y))) := by
+      unfold claimVal; rw [CB.hYw, psum_append]
+    have hlo : psum CB.Y (fun y => lin P.U (P.Wc i y) (c0 y)) = 0 := by
+      rw [psum_congr CB.Y _ (fun _ => 0) fun y hy => ?_, psum_zero CB.Y]
+      refine lin_zero_of_false P.U _ _ fun u _ => ?_
+      simp [c0]; omega
+    have hhi : psum CB.Y (fun y => lin P.U (P.Wc i (CB.Y + y)) (c0 (CB.Y + y))) =
+        CB.γ i * lin CB.Y (CB.eTab i) b0 := by
+      unfold lin
+      rw [← psum_mul_left]
+      refine psum_congr CB.Y _ _ fun y hy => ?_
+      have hsingle : psum P.U (fun u => if c0 (CB.Y + y) u = true then P.Wc i (CB.Y + y) u else 0) =
+          psum P.U (fun u => if u = 0 then (if b0 y = true then P.Wc i (CB.Y + y) 0 else 0) else 0) := by
+        refine psum_congr P.U _ _ fun u _ => ?_
+        by_cases hu0 : u = 0
+        · subst hu0
+          have hcond : CB.Y ≤ CB.Y + y ∧ CB.Y + y < CB.Y + CB.Y ∧ (0 : Nat) = 0 :=
+            ⟨by omega, by omega, rfl⟩
+          simp [c0, hcond, Nat.add_sub_cancel_left]
+        · simp [c0, hu0]
+      rw [hsingle]
+      have hp := Dsig.Crypto.ZkSumcheckChar2.psum_single P.U 0
+        (fun _ => if b0 y = true then P.Wc i (CB.Y + y) 0 else 0)
+      have hU0 := CB.hU
+      simp only [hU0, ↓reduceIte] at hp
+      rw [hp, CB.hWcTab0 i y hi hnone hy]
+      by_cases hb : b0 y = true <;> simp [hb] <;> grind
+    rw [hsplit, hlo, hhi, hb0_tab i hi hnone]
+    calc 0 + CB.γ i * (CB.γInv i * (tc i - claimVal P cPre i))
+        = (CB.γInv i * CB.γ i) * (tc i - claimVal P cPre i) := by grind
+      _ = tc i - claimVal P cPre i := by rw [CB.hγ i hi hnone]; grind
+  have hc0_lane_hi : ∀ u, 1 ≤ u → laneOf P.Yw P.e c0 u = 0 := by
+    intro u hu1
+    refine lin_zero_of_false P.Yw P.e (fun y => c0 y u) fun y _ => ?_
+    simp [c0]; omega
+  have hc0_lane0 : laneOf P.Yw P.e c0 0 = tl 0 - laneOf P.Yw P.e cPre 0 := by
+    have hsplit : laneOf P.Yw P.e c0 0 =
+        psum CB.Y (fun y => if c0 y 0 = true then P.e y else 0) +
+        psum CB.Y (fun y => if c0 (CB.Y + y) 0 = true then P.e (CB.Y + y) else 0) := by
+      unfold laneOf lin; rw [CB.hYw, psum_append]
+    have hlo : psum CB.Y (fun y => if c0 y 0 = true then P.e y else 0) = 0 := by
+      rw [psum_congr CB.Y _ (fun _ => 0) fun y hy => ?_, psum_zero CB.Y]
+      have : c0 y 0 = false := by simp [c0]; omega
+      simp [this]
+    have hhi : psum CB.Y (fun y => if c0 (CB.Y + y) 0 = true then P.e (CB.Y + y) else 0) =
+        CB.zb * lin CB.Y CB.eRho b0 := by
+      unfold lin
+      rw [← psum_mul_left]
+      refine psum_congr CB.Y _ _ fun y hy => ?_
+      have hc : c0 (CB.Y + y) 0 = b0 y := by
+        have hcond : CB.Y ≤ CB.Y + y ∧ CB.Y + y < CB.Y + CB.Y ∧ (0 : Nat) = 0 :=
+          ⟨by omega, by omega, rfl⟩
+        simp [c0, hcond, Nat.add_sub_cancel_left]
+      rw [hc, CB.heBlind y hy]
+      by_cases hb : b0 y = true <;> simp [hb] <;> grind
+    rw [hsplit, hlo, hhi, hb0_lane]
+    calc 0 + CB.zb * (CB.zbInv * (tl 0 - laneOf P.Yw P.e cPre 0))
+        = (CB.zbInv * CB.zb) * (tl 0 - laneOf P.Yw P.e cPre 0) := by grind
+      _ = tl 0 - laneOf P.Yw P.e cPre 0 := by rw [CB.hzb]; grind
+  -- Assemble `c = xorT cPre c0`.
+  refine ⟨xorT cPre c0, fun y u h => ?_, fun i hi => ?_, fun u hu => ?_⟩
+  · simp only [xorT, cPre] at h
+    by_cases h0 : c0 y u = true
+    · exact hc0_rand y u h0
+    · simp only [Bool.not_eq_true] at h0
+      rw [h0, Bool.xor_false] at h
+      by_cases hh : cHi y u = true
+      · exact hcHi_rand y u hh
+      · simp only [Bool.not_eq_true] at hh
+        rw [hh, Bool.xor_false] at h
+        exact hcSeg_rand y u h
+  · rw [claimVal_xor P h2]
+    cases hgrp : CB.claimGroup i with
+    | some g =>
+        have hpre : claimVal P cPre i = tc i := by
+          show claimVal P (xorT cSeg cHi) i = tc i
+          rw [claimVal_xor P h2, hcSeg_claims i g hi hgrp, hcHi_seg i g hi hgrp]
+          grind
+        rw [hpre, hc0_seg i g hi hgrp]
+        grind
+    | none =>
+        rw [hc0_tab i hi hgrp]
+        grind
+  · rw [laneOf_xor h2]
+    by_cases hu0 : u = 0
+    · subst hu0
+      rw [hc0_lane0]
+      grind
+    · have hu1 : 1 ≤ u := by omega
+      have hpre : laneOf P.Yw P.e cPre u = tl u := by
+        show laneOf P.Yw P.e (xorT cSeg cHi) u = tl u
+        rw [laneOf_xor h2, hcHi_lane u hu1 hu]
+        grind
+      rw [hpre, hc0_lane_hi u hu1]
+      grind
+
+/-- `spine_simulator` with `JointSpans` discharged from `CheckedBlinding`. -/
+theorem spine_simulator_checked (P : Pub F)
+    (Wsc : Nat → (Nat → Nat → Bool) → Nat → Nat → F)
+    (bankMsg : (Nat → Nat → Nat → F) → Nat → F)
+    (rhoInv : Nat → F) (pinv : Nat → Nat → F)
+    (AinvT AinvM : (Nat → F) → Nat → F)
+    (h2 : (2 : F) = 0) (CB : CheckedBlinding P)
+    (hadd : ∀ k a b, P.coord k (a + b) = P.coord k a + P.coord k b)
+    (hm : P.ST.m = P.Yw) (hT : ∀ y, P.ST.T y = phiMap P.coord P.αr P.K (P.e y))
+    (hAT : RightInverse P.ST AinvT) (hAM : RightInverse P.SM AinvM)
+    (hrho : ∀ j, j < P.J → P.rho j * rhoInv j = 1)
+    (hpinv : ∀ j, j < P.J → ∀ k, k < P.n j → pre (P.r j) k * pinv j k = 1)
+    (hdeg : ∀ j k, 1 ≤ P.deg j k)
+    (Rel : (Nat → Nat → Bool) → Prop) (cl fin : Nat → (Nat → F) → (Nat → F) → F)
+    (hcons : ∀ j, j < P.J → ∀ tb, Rel tb →
+      Consistent (P.n j) (P.deg j) (P.r j) (Wsc j tb)
+        (cl j (claimVec P tb) (laneVec P tb)) (fin j (claimVec P tb) (laneVec P tb)))
+    (hbankQ : ∀ G G' : Nat → Nat → Nat → F,
+      (∀ j, j < P.J → maskSum (P.n j) (P.deg j) (G j) = maskSum (P.n j) (P.deg j) (G' j) ∧
+        ∀ k, k < P.n j → ev (P.deg j k) (G j k) (P.r j k) = ev (P.deg j k) (G' j k) (P.r j k)) →
+      query P.SM (bankMsg G) = query P.SM (bankMsg G'))
+    (d d' : Nat → Nat → Bool) (hd : ∀ R, Rel (merge P d R)) (hd' : ∀ R, Rel (merge P d' R))
+    (c : SCoins F) :
+    let hspan := jointSpans_of_checked_regions h2 CB
+    view P Wsc bankMsg d c =
+        view P Wsc bankMsg d' (spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c) ∧
+      spineCoinsInv P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d'
+        (spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c) = c ∧
+      ∀ c' : SCoins F, spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d'
+        (spineCoinsInv P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c') = c' :=
+  spine_simulator P Wsc bankMsg rhoInv pinv AinvT AinvM h2 hadd hm hT hAT hAM
+    (jointSpans_of_checked_regions h2 CB) hrho hpinv hdeg Rel cl fin hcons hbankQ d d' hd hd' c
+
+end CheckedRegions
+
+/-! ## Spine simulator with both `CheckedBlinding` and novel-basis Lemma 4.4 discharged -/
+
+section CheckedNovel
+
+open Dsig.Crypto.PadsInterpolation (subspacePt novelBasis affinePt novelBaseFold_right_inverse)
+
+variable {F : Type} [Field F]
+
+/-- **`spine_simulator` with both `JointSpans` and both BaseFold `RightInverse`s discharged**:
+`CheckedBlinding` gives `JointSpans P`, and `novelBaseFold_right_inverse` gives `κ`-windowed right
+inverses `AinvT` and `AinvM` on the concrete Lin–Chung–Han novel-basis affine domains. -/
+theorem spine_simulator_of_checked_novel (P : Pub F) (h2 : (2 : F) = 0)
+    (CB : CheckedBlinding P)
+    (Wsc : Nat → (Nat → Nat → Bool) → Nat → Nat → F)
+    (bankMsg : (Nat → Nat → Nat → F) → Nat → F) (rhoInv : Nat → F) (pinv : Nat → Nat → F)
+    (βT βM : Nat → F) (lT d0T lM d0M : Nat) (qIdxT qIdxM : Nat → Nat)
+    (hlT : lT ≤ d0T) (hκT : P.ST.κ ≤ 2 ^ lT) (hqT : P.ST.q ≤ P.ST.κ)
+    (hinjT : ∀ u v, u < 2 ^ (d0T + 1) → v < 2 ^ (d0T + 1) → subspacePt βT u = subspacePt βT v → u = v)
+    (hqIdxT : ∀ i, i < P.ST.q → qIdxT i < 2 ^ d0T)
+    (hqDistT : ∀ i j, i < P.ST.q → j < P.ST.q → i ≠ j → qIdxT i ≠ qIdxT j)
+    (hHT : ∀ j i, j < P.ST.κ → i < P.ST.q →
+      P.ST.H j i = novelBasis βT (2 ^ lT + j) (affinePt βT d0T (qIdxT i)))
+    (hlM : lM ≤ d0M) (hκM : P.SM.κ ≤ 2 ^ lM) (hqM : P.SM.q ≤ P.SM.κ)
+    (hinjM : ∀ u v, u < 2 ^ (d0M + 1) → v < 2 ^ (d0M + 1) → subspacePt βM u = subspacePt βM v → u = v)
+    (hqIdxM : ∀ i, i < P.SM.q → qIdxM i < 2 ^ d0M)
+    (hqDistM : ∀ i j, i < P.SM.q → j < P.SM.q → i ≠ j → qIdxM i ≠ qIdxM j)
+    (hHM : ∀ j i, j < P.SM.κ → i < P.SM.q →
+      P.SM.H j i = novelBasis βM (2 ^ lM + j) (affinePt βM d0M (qIdxM i)))
+    (hadd : ∀ k a b, P.coord k (a + b) = P.coord k a + P.coord k b)
+    (hm : P.ST.m = P.Yw) (hT : ∀ y, P.ST.T y = phiMap P.coord P.αr P.K (P.e y))
+    (hrho : ∀ j, j < P.J → P.rho j * rhoInv j = 1)
+    (hpinv : ∀ j, j < P.J → ∀ k, k < P.n j → pre (P.r j) k * pinv j k = 1)
+    (hdeg : ∀ j k, 1 ≤ P.deg j k)
+    (Rel : (Nat → Nat → Bool) → Prop) (cl fin : Nat → (Nat → F) → (Nat → F) → F)
+    (hcons : ∀ j, j < P.J → ∀ tb, Rel tb →
+      Consistent (P.n j) (P.deg j) (P.r j) (Wsc j tb)
+        (cl j (claimVec P tb) (laneVec P tb)) (fin j (claimVec P tb) (laneVec P tb)))
+    (hbankQ : ∀ G G' : Nat → Nat → Nat → F,
+      (∀ j, j < P.J → maskSum (P.n j) (P.deg j) (G j) = maskSum (P.n j) (P.deg j) (G' j) ∧
+        ∀ k, k < P.n j → ev (P.deg j k) (G j k) (P.r j k) = ev (P.deg j k) (G' j k) (P.r j k)) →
+      query P.SM (bankMsg G) = query P.SM (bankMsg G'))
+    (d d' : Nat → Nat → Bool) (hd : ∀ R, Rel (merge P d R)) (hd' : ∀ R, Rel (merge P d' R)) :
+    let hspan := jointSpans_of_checked_regions h2 CB
+    ∃ AinvT AinvM : (Nat → F) → Nat → F,
+      (∀ v j, P.ST.κ ≤ j → AinvT v j = 0) ∧
+      (∀ v j, P.SM.κ ≤ j → AinvM v j = 0) ∧
+      ∀ c : SCoins F,
+        view P Wsc bankMsg d c =
+            view P Wsc bankMsg d' (spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c) ∧
+          spineCoinsInv P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d'
+            (spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c) = c ∧
+          ∀ c' : SCoins F, spineCoins P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d'
+            (spineCoinsInv P Wsc bankMsg rhoInv pinv AinvT AinvM hspan d d' c') = c' := by
+  intro hspan
+  obtain ⟨AinvT, hAT, hwT⟩ := novelBaseFold_right_inverse P.ST βT lT d0T qIdxT hlT hκT hqT hinjT hqIdxT hqDistT hHT
+  obtain ⟨AinvM, hAM, hwM⟩ := novelBaseFold_right_inverse P.SM βM lM d0M qIdxM hlM hκM hqM hinjM hqIdxM hqDistM hHM
+  exact ⟨AinvT, AinvM, hwT, hwM, fun c => spine_simulator P Wsc bankMsg rhoInv pinv AinvT AinvM h2
+    hadd hm hT hAT hAM hspan hrho hpinv hdeg Rel cl fin hcons hbankQ d d' hd hd' c⟩
+
+end CheckedNovel
+
 /-! ## Without `JointSpans` the parts' flips do not compose -/
 
 /-- One word, one lane, one claim. Bit `(0, 0)` is random; bit `(1, 0)` is data. The lane reads
@@ -702,5 +1149,89 @@ theorem views_differ_when_a_claim_and_a_lane_share_their_only_random_bit (R R' :
         laneVec sharedPub (merge sharedPub (fun _ _ => false) R') 0) := by
   cases h : R 0 0 <;> cases h' : R' 0 0 <;>
     simp [claimVec, laneVec, claimVal, laneOf, lin, merge, sharedPub, psum, h, h']
+
+/-- **Why `check_regions` must forbid segment claims from weighing the blinding half.**
+For any field `F`, any `Y`-word basis `e0` spanning `F`, and any `zb` with both `zb` and `1 + zb`
+nonzero: let group `0` own the data-half region `y < Y, u = 0` with segment claim `0` spanning `F`
+there (`Wc 0 y 0 = (1 + zb) * e0 y`), while lane `0` has `halfWeights` `(1 + zb) e0 ‖ zb e0`
+(spanning `F` on the blinding half). Every condition of `CheckedBlinding` holds except `hBlindZero`:
+claim `0` also weighs the blinding half with `zb * e0 y`. Then `claimVal P c 0 = laneOf P.Yw P.e c 0`
+for every table `c`, so `JointSpans P` fails (`(tc 0 = 1, tl 0 = 0)` is unreachable). -/
+theorem segment_claim_weighing_blinding_half_breaks_joint_spans {F : Type} [Field F]
+    (Y : Nat) (e0 : Nat → F) (zb : F) :
+    let P : Pub F := {
+      Yw := Y + Y
+      U := 1
+      K := 0
+      e := fun y => if y < Y then (1 + zb) * e0 y else zb * e0 (y - Y)
+      β := fun _ => 1
+      coord := fun _ _ => 0
+      αr := 0
+      nc := 1
+      Wc := fun _ y u => if u = 0 then (if y < Y then (1 + zb) * e0 y else zb * e0 (y - Y)) else 0
+      isRand := fun y u => decide (y < Y + Y ∧ u = 0)
+      J := 0
+      n := fun _ => 0
+      deg := fun _ _ => 1
+      r := fun _ _ => 0
+      rho := fun _ => 1
+      ST := ⟨0, 0, 0, fun _ _ => 0, fun _ _ => 0, fun _ => 0⟩
+      αT := 0
+      SM := ⟨0, 0, 0, fun _ _ => 0, fun _ _ => 0, fun _ => 0⟩
+      αM := 0
+    }
+    ¬ JointSpans P := by
+  intro P hspan
+  obtain ⟨c, _, hc, hl⟩ := hspan (fun _ => 1) (fun _ => 0)
+  have h1 := hc 0 (by dsimp [P]; omega)
+  have h0 := hl 0 (by dsimp [P]; omega)
+  have heq : claimVal P c 0 = laneOf P.Yw P.e c 0 := by
+    unfold claimVal laneOf lin
+    refine psum_congr P.Yw _ _ fun y _ => ?_
+    simp [P, psum]
+    grind
+  rw [heq, h0] at h1
+  exact Field.zero_ne_one h1
+
+/-- **Why `check_regions` must forbid a segment claim from weighing another group's region.**
+Let `Y = M + M` (`Yw = Y + Y`), with disjoint data-half regions `R_0 = [0, M) × {0}` and
+`R_1 = [M, 2M) × {0}`, neither claim weighing the blinding half, and each claim spanning `F` on its
+own region via `e0`. If claim `0` also weighs `R_1` with `e0` and claim `1` also weighs `R_0` with
+`e0` (violating `hOtherZero`), then `claimVal P c 0 = claimVal P c 1` for every table `c`, so
+`JointSpans P` fails (`(tc 0 = 1, tc 1 = 0)` is unreachable). -/
+theorem segment_claim_weighing_other_region_breaks_joint_spans {F : Type} [Field F]
+    (M : Nat) (e0 : Nat → F) :
+    let Y := M + M
+    let wData : Nat → F := fun y => if y < M then e0 y else if y < Y then e0 (y - M) else 0
+    let P : Pub F := {
+      Yw := Y + Y
+      U := 1
+      K := 0
+      e := fun y => if y < Y then 0 else if y < Y + M then e0 (y - Y) else 0
+      β := fun _ => 1
+      coord := fun _ _ => 0
+      αr := 0
+      nc := 2
+      Wc := fun _ y u => if u = 0 ∧ y < Y then wData y else 0
+      isRand := fun y u => decide (y < Y + Y ∧ u = 0)
+      J := 0
+      n := fun _ => 0
+      deg := fun _ _ => 1
+      r := fun _ _ => 0
+      rho := fun _ => 1
+      ST := ⟨0, 0, 0, fun _ _ => 0, fun _ _ => 0, fun _ => 0⟩
+      αT := 0
+      SM := ⟨0, 0, 0, fun _ _ => 0, fun _ _ => 0, fun _ => 0⟩
+      αM := 0
+    }
+    ¬ JointSpans P := by
+  intro Y wData P hspan
+  obtain ⟨c, _, hc, _⟩ := hspan (fun i => if i = 0 then 1 else 0) (fun _ => 0)
+  have h0 := hc 0 (by dsimp [P]; omega)
+  have h1 := hc 1 (by dsimp [P]; omega)
+  simp only [↓reduceIte, show ¬ (1 : Nat) = 0 by decide] at h0 h1
+  have heq : claimVal P c 0 = claimVal P c 1 := rfl
+  rw [h0, h1] at heq
+  exact Field.zero_ne_one heq.symm
 
 end Dsig.Crypto.ZkSpine
