@@ -1,261 +1,303 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.Tactics
+
 /-!
-# Stateful Chunked `Ring71 + OuterLab` Verifier Equivalence, Anti-TOCTOU & Replay Binding
+# Stateful Chunked `Ring71 + OuterLab` Verifier (`VerifyStateHeader`, Freeze Trailer & Anti-TOCTOU)
 
-Mechanizes the chunked proof upload and multi-transaction `Ring71 + OuterLab` verification
-state machine of `dreggference-wire/src/outer_lab.rs` and `dreggference-program/src/processor.rs`
-(`Uninit -> Uploading -> Frozen -> Stepping(0..k) -> Verified | Rejected`):
+Mechanizes the exact shipped `#![no_std]` Solana SBF chunked proof buffer and multi-transaction
+`Ring71 + OuterLab` verification state machine in `crates/dreggference-wire/src/{protocol,outer_lab}.rs`
+and `crates/dreggference-program/src/processor.rs`:
 
-1. **Chunked-to-Monolithic Equivalence (`chunked_verify_iff_monolithic`)**:
-   Any sequence of valid chunk writes (`≤ 960 B` per tx, up to `128 KiB`) followed by buffer freeze
-   and bounded-budget `VerifyStep` transitions reaches `Verified` **if and only if** the reassembled
-   monolithic byte buffer passes the full `OuterLab` verifier across all rounds and phases.
-2. **Anti-TOCTOU Buffer Immutability (`verifyStep_anti_toctou_extract` & `rejects_post_freeze_buffer_mutation`)**:
-   Once `Frozen` commits to `buffer_digest = H(encodeDomainTagged(job_id, epoch, proof_kind, buf))`,
-   any post-freeze byte mutation either deterministically transitions to `Rejected` or yields an
-   explicit `ConcreteHashCollision` in `Type` (via `encodeDomainTagged_injective`).
-   Includes `unfrozen_t_reread_admits_toctou_forgery`, modeling the exact `outer_lab.rs:891,1280`
-   Ajtai `t_off` re-read attack when `VerifyState` omits `buffer_digest` re-verification.
-3. **No Cross-Job / Cross-Slot Replay (`monolithic_unique_job_context` & `rejects_cross_job_replay`)**:
-   Domain-separated statement binding uniquely ties every `Verified` state to
-   `(job_id, epoch, prompt_hash, response_hash)`.
+1. **Exact Shipped PDA Header Layouts (`proofBufferHeader_encoded_length`,
+   `verifyStateHeader_encoded_length`, `verifyStateHeader_trailing_digest`, `resumed_state_slice_length`)**:
+   Models `ProofBufferHeader` (`HEADER_LEN = 59`) and `VerifyStateHeader` (`HEADER_LEN = 86`,
+   trailing 32-byte `buffer_digest` at bytes `54..86`) byte-for-byte with `protocol.rs:962-1070`.
+2. **Exact Domain-Separated Preimage Injectivity (`encodeProofBufPreimage_injective`,
+   `encodeFrozenTagPreimage_injective`)**:
+   Proves strict injectivity of BOTH shipped domain-separated hash preimages:
+   - `compute_proof_buffer_digest`: `"dreggference/proof-buf/v1" || u64_le(job_id) || [kind] || u64_le(len) || payload`
+   - `frozen_payload_tag`: `"dreggference/frozen-proof/v1" || settled_root[32] || buffer_digest[32] || payload`.
+3. **Chunked-to-Monolithic Equivalence (`chunked_verify_iff_monolithic`)**:
+   Models the exact shipped instruction sequence (`INIT_PROOF_BUFFER` -> `APPEND_PROOF_CHUNK`*
+   `≤ 960 B` up to `128 KiB` -> `VERIFY_RING71_STEP`* with atomic first-step freeze, `frozen = 1`,
+   and 32-byte `frozen_payload_tag` trailer binding `(settled_root, buffer_digest, payload)`),
+   proving a multi-tx execution reaches `Verified` **if and only if** the reassembled monolithic
+   buffer passes `monolithicVerify` across all verification units.
+4. **Anti-TOCTOU Freeze-Digest Binding (`verifyStep_anti_toctou_extract`,
+   `rejects_post_freeze_buffer_mutation`, `unfrozen_t_reread_admits_toctou_forgery`)**:
+   Constructive `Type`-valued extractor proving that ANY post-freeze byte mutation (or
+   `settled_root` swap!) either transitions immediately to `.rejected` or yields a concrete
+   `ConcreteHashCollision`; paired with the concrete Ajtai `t_off` re-read forgery falsifier.
+5. **Cross-Job / Domain-Separation Replay Rejection (`rejects_cross_job_replay`)**:
+   Proves no proof verified under `(jobId₁, settledRoot₁, ctx₁)` can ever reach `.verified`
+   under any distinct `(jobId₂, settledRoot₂, ctx₂)`.
 -/
 
 namespace Dreggference.OuterLabState
 
+open Dreggference.Tactics
+
 set_option autoImplicit false
 
-/-! ## 1. Deployed Wire Constants & `OuterLab` Plan Geometry (`outer_lab.rs`, `protocol.rs`) -/
+/-! ## 1. Deployed Wire Constants, `VerifyStateHeader` (`86 B`) & `ProofBufferHeader` (`59 B`) -/
 
 /-- The 61-bit Riesel prime `p = 2^61 - 2^54 + 1 = 127 * 2^54 + 1` (`dreggference-wire/src/fp.rs:9`). -/
 def p61 : Nat := 2287828610704211969
 
 theorem p61_riesel_form : p61 = 2 ^ 61 - 2 ^ 54 + 1 ∧ p61 = 127 * 2 ^ 54 + 1 := by decide
 
-/-- Cyclotomic degree `deg(Phi_71) = 70` and canonical wire bytes `534` (`ring71.rs:12,23`). -/
+/-- Cyclotomic degree `deg(Phi_71) = 70` and canonical wire sizes (`ring71.rs`, `protocol.rs`). -/
 def deg71 : Nat := 70
 def ring71WireBytes : Nat := 534
 def jlRows : Nat := 256
 def jlCopies : Nat := 3
-
-/-- Chunked PDA upload limits (`dreggference-wire/src/protocol.rs:39-40, 762, 814`). -/
 def maxProofChunk : Nat := 960
 def maxProofBuffer : Nat := 131072
 def proofBufHeaderLen : Nat := 59
-def verifyStateHeaderLen : Nat := 54
+def verifyStateHeaderLen : Nat := 86
+def frozenTrailerLen : Nat := 32
 
-/-- Proof kinds accepted by `ProofBuffer` (`protocol.rs:143-146`). -/
+/-- Exact `ProofKind` enum (`dreggference-wire/src/protocol.rs:160-164`). -/
 inductive ProofKind where
   | ring71OuterLab
   | winningTileDispute
+  | erasureReceipt
   deriving DecidableEq, Repr
 
 def ProofKind.toTag : ProofKind → UInt8
   | .ring71OuterLab => 0
   | .winningTileDispute => 1
+  | .erasureReceipt => 2
 
 theorem ProofKind.toTag_injective {a b : ProofKind} (h : a.toTag = b.toTag) : a = b := by
   cases a <;> cases b <;> first | rfl | cases h
 
-/-- Exact round folding plan from `dreggference-wire/src/outer_lab.rs:43-83`. -/
-structure OuterRoundPlan where
-  nIn : Nat
-  arity : Nat
-  bw : Nat
-  rankA : Nat
-  commitT : Bool
-  commitH : Bool
-  rankO : Nat
-  digitBits : Nat
-  digits : Nat
-  inBoundSq : Nat
-  outBoundSq : Nat
-  betaASq : Nat
-  betaOSq : Nat
-  deriving DecidableEq, Repr
+/-- Exact `ProofBufferHeader` struct (`dreggference-wire/src/protocol.rs:962-970`, `HEADER_LEN = 59`). -/
+structure ProofBufferHeader where
+  jobId : UInt64
+  uploader : Digest32
+  proofKind : UInt8
+  totalLen : UInt32
+  writtenLen : UInt32
+  bump : UInt8
+  frozen : UInt8
+  deriving DecidableEq
 
-def OuterRoundPlan.numH (rp : OuterRoundPlan) : Nat :=
-  rp.arity * (rp.arity + 1) / 2 - 1
+def encodeProofBufferHeader (disc : Vector UInt8 8) (h : ProofBufferHeader) : List UInt8 :=
+  disc.toList ++ leBytes h.jobId.toNat 8 ++ h.uploader.toList ++ [h.proofKind] ++
+  leBytes h.totalLen.toNat 4 ++ leBytes h.writtenLen.toNat 4 ++ [h.bump, h.frozen]
 
-def OuterRoundPlan.lenTDigits (rp : OuterRoundPlan) : Nat :=
-  if rp.commitT then rp.arity * rp.rankA * rp.digits else 0
+theorem proofBufferHeader_encoded_length (disc : Vector UInt8 8) (h : ProofBufferHeader) :
+    (encodeProofBufferHeader disc h).length = proofBufHeaderLen := by
+  simp [encodeProofBufferHeader, leBytes_length, proofBufHeaderLen]
 
-def OuterRoundPlan.lenHDigits (rp : OuterRoundPlan) : Nat :=
-  if rp.commitH then rp.numH * rp.digits else 0
+/-- Exact `VerifyStateHeader` struct (`dreggference-wire/src/protocol.rs:1019-1026`, `HEADER_LEN = 86`). -/
+structure VerifyStateHeader where
+  jobId : UInt64
+  uploader : Digest32
+  verified : UInt8
+  stateLen : UInt32
+  bump : UInt8
+  bufferDigest : Digest32
+  deriving DecidableEq
 
-def OuterRoundPlan.nOut (rp : OuterRoundPlan) : Nat :=
-  rp.bw + rp.lenTDigits + rp.lenHDigits
+def encodeVerifyStateHeader (disc : Vector UInt8 8) (h : VerifyStateHeader) : List UInt8 :=
+  disc.toList ++ leBytes h.jobId.toNat 8 ++ h.uploader.toList ++ [h.verified] ++
+  leBytes h.stateLen.toNat 4 ++ [h.bump] ++ h.bufferDigest.toList
 
-/-- The 8 phases of `OuterLabVerifyState` (`outer_lab.rs:774-783`). -/
+theorem verifyStateHeader_encoded_length (disc : Vector UInt8 8) (h : VerifyStateHeader) :
+    (encodeVerifyStateHeader disc h).length = verifyStateHeaderLen := by
+  simp [encodeVerifyStateHeader, leBytes_length, verifyStateHeaderLen]
+
+theorem verifyStateHeader_trailing_digest (disc : Vector UInt8 8) (h : VerifyStateHeader) :
+    (encodeVerifyStateHeader disc h).drop 54 = h.bufferDigest.toList := by
+  unfold encodeVerifyStateHeader
+  generalize hp :
+    disc.toList ++ leBytes h.jobId.toNat 8 ++ h.uploader.toList ++ [h.verified] ++
+    leBytes h.stateLen.toNat 4 ++ [h.bump] = pre
+  have hLen : pre.length = 54 := by rw [← hp]; simp [leBytes_length]
+  rw [← hLen, List.drop_left]
+
+/-- Exact wire injectivity of `VerifyStateHeader` (`86 B`): two headers encoding to identical bytes
+    must have identical `(jobId, uploader, verified, stateLen, bump, bufferDigest)`. -/
+theorem verifyStateHeader_injective (disc : Vector UInt8 8) {a b : VerifyStateHeader}
+    (hEq : encodeVerifyStateHeader disc a = encodeVerifyStateHeader disc b) : a = b := by
+  unfold encodeVerifyStateHeader at hEq
+  simp only [List.append_assoc, List.singleton_append] at hEq
+  have h0 := (append_eq_of_len_eq (rfl : disc.toList.length = disc.toList.length) hEq).2
+  have h1 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h0
+  have hJob : a.jobId = b.jobId := leBytes_u64_injective h1.1
+  have h2 := append_eq_of_len_eq (by simp) h1.2
+  have hUp : a.uploader = b.uploader := by
+    cases u1 : a.uploader with | mk arr1 hu1 =>
+    cases u2 : b.uploader with | mk arr2 hu2 =>
+      rw [u1, u2] at h2; have hArr : arr1 = arr2 := Array.ext' h2.1; subst hArr; rfl
+  injection h2.2 with hVer h4
+  have h5 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h4
+  have hLen : a.stateLen = b.stateLen := leBytes_u32_injective h5.1
+  injection h5.2 with hBump hDigList
+  have hDig : a.bufferDigest = b.bufferDigest := by
+    cases d1 : a.bufferDigest with | mk arr1 hd1 =>
+    cases d2 : b.bufferDigest with | mk arr2 hd2 =>
+      rw [d1, d2] at hDigList; have hArr : arr1 = arr2 := Array.ext' hDigList; subst hArr; rfl
+  cases a; cases b
+  simp only at hJob hUp hVer hLen hBump hDig
+  subst hJob; subst hUp; subst hVer; subst hLen; subst hBump; subst hDig
+  rfl
+
+/-- Exact `VerifyState` checkpoint resume guard (`dreggference-program/src/processor.rs:1529-1554`). -/
+def resumeVerifyPayload (h : VerifyStateHeader) (id : UInt64) (uploader digest : Digest32)
+    (bytes : List UInt8) : Option (List UInt8) :=
+  if h.jobId == id && h.uploader == uploader && h.verified == 0 &&
+      h.bufferDigest == digest && bytes.length ≥ verifyStateHeaderLen + h.stateLen.toNat then
+    some ((bytes.drop verifyStateHeaderLen).take h.stateLen.toNat)
+  else none
+
+theorem resumed_state_slice_length (h : VerifyStateHeader) (id : UInt64) (up d : Digest32)
+    (bytes state : List UInt8)
+    (hOk : resumeVerifyPayload h id up d bytes = some state) :
+    h.jobId = id ∧ h.uploader = up ∧ h.verified = 0 ∧ h.bufferDigest = d ∧
+    state.length = h.stateLen.toNat := by
+  unfold resumeVerifyPayload at hOk
+  split_opt_guard hOk
+  rename_i hGuard
+  rcases hGuard with ⟨⟨⟨⟨hJ, hU⟩, hV⟩, hD⟩, hLen⟩
+  refine ⟨hJ, hU, hV, hD, ?_⟩
+  simp only [List.length_take, List.length_drop]
+  exact Nat.min_eq_left (by omega)
+
+/-- Exact 10 phases of `OuterLabVerifyState` (`dreggference-wire/src/outer_lab.rs:822-833`). -/
 inductive VerifyPhaseTag where
   | initLane
   | initAndJl
+  | jlBeta
   | jlCombine
   | roundFoldInit
   | roundFoldCols
   | finalInit
+  | finalUnpack
   | finalCols
   | verified
   deriving DecidableEq, Repr
 
-/-! ## 2. Collision-Resistant Hash Abstraction & Injective Domain Separation -/
+/-! ## 2. Exact Domain-Separated Preimage Injectivity (`compute_proof_buffer_digest` & `frozen_payload_tag`) -/
 
-/-- Abstract 32-byte digest (`[u8; 32]`). -/
-abbrev Digest := List UInt8
-
-/-- Concrete hash collision pair in `Type` (`fst ≠ snd` mapping to identical digest). -/
-structure ConcreteHashCollision (H : List UInt8 → Digest) where
+/-- Concrete hash collision witness in `Type`. -/
+structure ConcreteHashCollision (H : List UInt8 → Digest32) where
   fst : List UInt8
   snd : List UInt8
   ne : fst ≠ snd
   eqDigest : H fst = H snd
 
-/-- Collision-resistance predicate (injectivity on concrete domain-tagged preimages). -/
-def CollisionFree (H : List UInt8 → Digest) : Prop :=
+def CollisionFree (H : List UInt8 → Digest32) : Prop :=
   ∀ x y : List UInt8, H x = H y → x = y
 
-/-- Canonical 8-byte little-endian encoding of a 64-bit word (`v < 2^64`). -/
-def encodeU64LE (v : Nat) : List UInt8 :=
-  [ UInt8.ofNat (v % 256),
-    UInt8.ofNat ((v / 256) % 256),
-    UInt8.ofNat ((v / 65536) % 256),
-    UInt8.ofNat ((v / 16777216) % 256),
-    UInt8.ofNat ((v / 4294967296) % 256),
-    UInt8.ofNat ((v / 1099511627776) % 256),
-    UInt8.ofNat ((v / 281474976710656) % 256),
-    UInt8.ofNat ((v / 72057594037927936) % 256) ]
+/-- Exact byte string `"dreggference/proof-buf/v1"` (`protocol.rs:284`). -/
+def proofBufDomainBytes : List UInt8 :=
+  ("dreggference/proof-buf/v1").toUTF8.toList
 
-def decodeU64LE : List UInt8 → Option Nat
-  | [b0, b1, b2, b3, b4, b5, b6, b7] =>
-    some (b0.toNat
-      + b1.toNat * 256
-      + b2.toNat * 65536
-      + b3.toNat * 16777216
-      + b4.toNat * 4294967296
-      + b5.toNat * 1099511627776
-      + b6.toNat * 281474976710656
-      + b7.toNat * 72057594037927936)
-  | _ => none
+/-- Exact byte string `"dreggference/frozen-proof/v1"` (`processor.rs:1427`). -/
+def frozenProofDomainBytes : List UInt8 :=
+  ("dreggference/frozen-proof/v1").toUTF8.toList
 
-theorem encodeU64LE_length (v : Nat) : (encodeU64LE v).length = 8 := rfl
-
-theorem uint8_toNat_ofNat_lt {n : Nat} (h : n < 256) : (UInt8.ofNat n).toNat = n := by
-  rw [UInt8.toNat_ofNat']
-  exact Nat.mod_eq_of_lt h
-
-theorem decodeU64LE_encodeU64LE {v : Nat} (hv : v < 2 ^ 64) :
-    decodeU64LE (encodeU64LE v) = some v := by
-  dsimp only [encodeU64LE, decodeU64LE]
-  rw [uint8_toNat_ofNat_lt (by omega),
-      uint8_toNat_ofNat_lt (by omega),
-      uint8_toNat_ofNat_lt (by omega),
-      uint8_toNat_ofNat_lt (by omega),
-      uint8_toNat_ofNat_lt (by omega),
-      uint8_toNat_ofNat_lt (by omega),
-      uint8_toNat_ofNat_lt (by omega),
-      uint8_toNat_ofNat_lt (by omega)]
-  congr 1
-  omega
-
-theorem encodeU64LE_injective {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64)
-    (h : encodeU64LE a = encodeU64LE b) : a = b := by
-  have hd := congrArg decodeU64LE h
-  rw [decodeU64LE_encodeU64LE ha, decodeU64LE_encodeU64LE hb] at hd
-  injection hd
-
-/-- Domain-separated preimage for `Frozen` proof buffer digest:
-    `"DRGFBUF1" || u64_le(jobId) || u64_le(epoch) || proofKind || u64_le(buf.length) || buf`. -/
-structure DomainTaggedBuffer where
-  jobId : Nat
-  epoch : Nat
+/-- Preimage of `compute_proof_buffer_digest(job_id, proof_kind, payload)` (`protocol.rs:282-290`). -/
+structure ProofBufPreimage where
+  jobId : UInt64
   kind : ProofKind
   payload : List UInt8
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
-def DomainTaggedBuffer.WellFormed (d : DomainTaggedBuffer) : Prop :=
-  d.jobId < 2 ^ 64 ∧ d.epoch < 2 ^ 64 ∧ d.payload.length < 2 ^ 64
+def encodeProofBufPreimage (p : ProofBufPreimage) : List UInt8 :=
+  proofBufDomainBytes ++
+  (leBytes p.jobId.toNat 8 ++
+  ([p.kind.toTag] ++
+  (leBytes p.payload.length 8 ++ p.payload)))
 
-def domainPrefixMagic : List UInt8 := [0x44, 0x52, 0x47, 0x46, 0x42, 0x55, 0x46, 0x31] -- "DRGFBUF1"
+def hashProofBuf (Hbuf : List UInt8 → Digest32) (p : ProofBufPreimage) : Digest32 :=
+  Hbuf (encodeProofBufPreimage p)
 
-def encodeDomainTagged (d : DomainTaggedBuffer) : List UInt8 :=
-  domainPrefixMagic
-    ++ (encodeU64LE d.jobId
-    ++ (encodeU64LE d.epoch
-    ++ ([d.kind.toTag]
-    ++ (encodeU64LE d.payload.length
-    ++ d.payload))))
-
-def hashDomainTagged (H : List UInt8 → Digest) (d : DomainTaggedBuffer) : Digest :=
-  H (encodeDomainTagged d)
-
-theorem append_eq_of_len_eq {α : Type} :
-    ∀ {xs₁ xs₂ ys₁ ys₂ : List α},
-      xs₁.length = xs₂.length → xs₁ ++ ys₁ = xs₂ ++ ys₂ → xs₁ = xs₂ ∧ ys₁ = ys₂
-  | [], [], _, _, _, h => ⟨rfl, h⟩
-  | _ :: _, [], _, _, hlen, _ => absurd hlen (by simp)
-  | [], _ :: _, _, _, hlen, _ => absurd hlen (by simp)
-  | x₁ :: xs₁, x₂ :: xs₂, ys₁, ys₂, hlen, h => by
-    simp only [List.cons_append, List.cons.injEq] at h
-    have hlen' : xs₁.length = xs₂.length := by simp at hlen; exact hlen
-    have ih := append_eq_of_len_eq hlen' h.2
-    exact ⟨by rw [h.1, ih.1], ih.2⟩
-
-/-- **Injectivity of Concrete Domain-Separated Prefix Encoding**:
-    Distinct `(jobId, epoch, kind, payload)` tuples NEVER collide prior to hashing. -/
-theorem encodeDomainTagged_injective {a b : DomainTaggedBuffer}
-    (ha : a.WellFormed) (hb : b.WellFormed)
-    (h : encodeDomainTagged a = encodeDomainTagged b) : a = b := by
-  unfold encodeDomainTagged at h
-  have h0 := (append_eq_of_len_eq (rfl : domainPrefixMagic.length = domainPrefixMagic.length) h).2
-  have h1 := append_eq_of_len_eq (by rw [encodeU64LE_length, encodeU64LE_length]) h0
-  have hJob : a.jobId = b.jobId := encodeU64LE_injective ha.1 hb.1 h1.1
-  have h2 := append_eq_of_len_eq (by rw [encodeU64LE_length, encodeU64LE_length]) h1.2
-  have hEp : a.epoch = b.epoch := encodeU64LE_injective ha.2.1 hb.2.1 h2.1
-  have hCons := h2.2
+/-- **Apex Theorem 1A-1 — Strict Injectivity of `compute_proof_buffer_digest` Preimage**:
+    Distinct `(jobId, kind, payload)` tuples with `payload.length < 2^64` NEVER collide before
+    entering `TurboSHAKE256(0x32)`. -/
+theorem encodeProofBufPreimage_injective {a b : ProofBufPreimage}
+    (hEq : encodeProofBufPreimage a = encodeProofBufPreimage b) : a = b := by
+  unfold encodeProofBufPreimage at hEq
+  have h0 := (append_eq_of_len_eq (rfl : proofBufDomainBytes.length = proofBufDomainBytes.length) hEq).2
+  have h1 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h0
+  have hJob : a.jobId = b.jobId := leBytes_u64_injective h1.1
+  have hCons := h1.2
   simp only [List.singleton_append] at hCons
   injection hCons with hTag hTail
   have hKind : a.kind = b.kind := ProofKind.toTag_injective hTag
-  have h4 := append_eq_of_len_eq (by rw [encodeU64LE_length, encodeU64LE_length]) hTail
-  have hPay : a.payload = b.payload := h4.2
+  have h2 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) hTail
+  have hPay : a.payload = b.payload := h2.2
   cases a; cases b
-  simp only at hJob hEp hKind hPay
-  subst hJob; subst hEp; subst hKind; subst hPay
+  simp only at hJob hKind hPay
+  subst hJob; subst hKind; subst hPay
   rfl
 
-/-! ## 3. Job Context Binding & Multi-Tx `OuterLab` Verifier State Machine -/
+/-- Preimage of `frozen_payload_tag(settled_root, buffer_digest, payload)` (`processor.rs:1426-1429`). -/
+structure FrozenTagPreimage where
+  settledRoot : Digest32
+  bufferDigest : Digest32
+  payload : List UInt8
+  deriving DecidableEq
 
-/-- Domain-separated job context binding `(job_id, epoch, prompt_hash, response_hash)`. -/
-structure JobContext where
-  jobId : Nat
-  epoch : Nat
-  promptHash : Digest
-  responseHash : Digest
-  deriving DecidableEq, Repr
+def encodeFrozenTagPreimage (f : FrozenTagPreimage) : List UInt8 :=
+  frozenProofDomainBytes ++
+  (f.settledRoot.toList ++
+  (f.bufferDigest.toList ++ f.payload))
 
-/-- Parsed `OuterLabStatement` binding header at the start of `ProofBuffer` (`outer_lab.rs:442-462`). -/
-structure StatementHeader where
-  jobId : Nat
-  epoch : Nat
-  promptHash : Digest
-  responseHash : Digest
-  rounds : List OuterRoundPlan
-  deriving DecidableEq, Repr
+def hashFrozenTag (Htag : List UInt8 → Digest32) (f : FrozenTagPreimage) : Digest32 :=
+  Htag (encodeFrozenTagPreimage f)
 
-def StatementHeader.MatchesContext (stmt : StatementHeader) (ctx : JobContext) : Bool :=
-  decide (stmt.jobId = ctx.jobId ∧ stmt.epoch = ctx.epoch ∧
-          stmt.promptHash = ctx.promptHash ∧ stmt.responseHash = ctx.responseHash)
+/-- **Apex Theorem 1A-2 — Strict Injectivity of `frozen_payload_tag` Preimage**:
+    Because `settledRoot` (32 B) and `bufferDigest` (32 B) are fixed-width prefixes, distinct
+    `(settledRoot, bufferDigest, payload)` tuples NEVER collide before entering `SHA-256`. -/
+theorem encodeFrozenTagPreimage_injective {a b : FrozenTagPreimage}
+    (hEq : encodeFrozenTagPreimage a = encodeFrozenTagPreimage b) : a = b := by
+  unfold encodeFrozenTagPreimage at hEq
+  have h0 := (append_eq_of_len_eq (rfl : frozenProofDomainBytes.length = frozenProofDomainBytes.length) hEq).2
+  have h1 := append_eq_of_len_eq (by simp) h0
+  have h2 := append_eq_of_len_eq (by simp) h1.2
+  have hRoot : a.settledRoot = b.settledRoot := by
+    cases r1 : a.settledRoot with | mk arr1 hr1 =>
+    cases r2 : b.settledRoot with | mk arr2 hr2 =>
+      rw [r1, r2] at h1
+      have hArr : arr1 = arr2 := Array.ext' h1.1
+      subst hArr; rfl
+  have hDig : a.bufferDigest = b.bufferDigest := by
+    cases d1 : a.bufferDigest with | mk arr1 hd1 =>
+    cases d2 : b.bufferDigest with | mk arr2 hd2 =>
+      rw [d1, d2] at h2
+      have hArr : arr1 = arr2 := Array.ext' h2.1
+      subst hArr; rfl
+  have hPay : a.payload = b.payload := h2.2
+  cases a; cases b
+  simp only at hRoot hDig hPay
+  subst hRoot; subst hDig; subst hPay
+  rfl
 
-/-- Parameterization of `OuterLabVerifyState`'s per-unit checks over an immutable buffer:
-    - `parseStmt`: extracts `StatementHeader` from `ProofBuffer` prefix (`OuterLabStatement::parse_prefix`)
-    - `totalUnits`: positive count of deterministic verification work units across all rounds/phases
-    - `checkUnit`: deterministic boolean verification predicate for unit `u < totalUnits` -/
+/-! ## 3. Multi-Tx Chunked `ProofBuffer` + `VerifyState` State Machine (`processor.rs:1294-1609`) -/
+
+/-- On-chain job binding context checked during `VERIFY_RING71_STEP`:
+    `jobId`, `settledRoot` (bound to `outer_lab_statement_digest(payload)`), and statement context. -/
+structure JobVerifyContext where
+  jobId : UInt64
+  settledRoot : Digest32
+  deriving DecidableEq
+
+/-- Parameterization of `OuterLabVerifyState` over an immutable proof payload:
+    - `stmtDigest`: `outer_lab_statement_digest(payload)` (`outer_lab.rs:515-521`), which returns
+      `some d` iff the `OLAB` statement prefix parses and hashes to `d`
+    - `totalUnits`: strictly positive number of deterministic verification units
+    - `checkUnit`: deterministic boolean verification predicate for unit `u < totalUnits`. -/
 structure OuterLabVerifierSpec where
-  parseStmt : List UInt8 → Option StatementHeader
-  totalUnits : StatementHeader → List UInt8 → Nat
-  totalUnits_pos : ∀ stmt buf, 0 < totalUnits stmt buf
-  checkUnit : StatementHeader → List UInt8 → Nat → Bool
+  stmtDigest : List UInt8 → Option Digest32
+  totalUnits : List UInt8 → Nat
+  totalUnits_pos : ∀ buf, 0 < totalUnits buf
+  checkUnit : List UInt8 → Nat → Bool
 
-/-- Contiguous range check `∀ u ∈ [start, start + count), f u = true`. -/
 def checkRange (f : Nat → Bool) : Nat → Nat → Bool
   | _, 0 => true
   | start, count + 1 => f start && checkRange f (start + 1) count
@@ -266,235 +308,194 @@ theorem checkRange_add (f : Nat → Bool) (start a b : Nat) :
   | zero => simp [checkRange]
   | succ a ih =>
     rw [Nat.succ_add, checkRange, checkRange, ih (start + 1), Bool.and_assoc]
-    have hshift : start + 1 + a = start + (a + 1) := by omega
-    rw [hshift]
+    have hShift : start + 1 + a = start + (a + 1) := by omega
+    rw [hShift]
 
-/-- **Monolithic `OuterLab` Verifier (`verify_all`)**:
-    Checks buffer bounds (`0 < buf.length ≤ maxProofBuffer`), statement header binding to `ctx`,
-    and all `totalUnits` verification steps from `0` to `totalUnits`. -/
-def monolithicVerify (spec : OuterLabVerifierSpec) (ctx : JobContext) (buf : List UInt8) : Bool :=
+/-- **Monolithic `OuterLab` Verifier**:
+    Checks payload size `0 < buf.length ≤ 131,072`, `stmtDigest buf = some ctx.settledRoot`,
+    and every verification unit `u ∈ [0, totalUnits buf)`. -/
+def monolithicVerify (spec : OuterLabVerifierSpec) (ctx : JobVerifyContext) (buf : List UInt8) : Bool :=
   decide (0 < buf.length ∧ buf.length ≤ maxProofBuffer) &&
-  match spec.parseStmt buf with
-  | none => false
-  | some stmt =>
-    stmt.MatchesContext ctx &&
-    checkRange (spec.checkUnit stmt buf) 0 (spec.totalUnits stmt buf)
+  decide (spec.stmtDigest buf = some ctx.settledRoot) &&
+  checkRange (spec.checkUnit buf) 0 (spec.totalUnits buf)
 
-/-- On-chain state of the chunked `ProofBuffer` + `VerifyState` PDA machine:
-    `Uninit -> Uploading -> Frozen -> Stepping(cursor) -> Verified | Rejected`. -/
+/-- Exact on-chain PDA state machine matching `processor.rs:1294-1609`:
+    - `uninit`: before `INIT_PROOF_BUFFER`
+    - `uploading`: `ProofBuffer` exists with `frozen = 0`, accumulating contiguous chunks
+    - `stepping`: first `VERIFY_RING71_STEP` atomically checked `stmtDigest`, froze `ProofBuffer`
+      (`frozen = 1`), appended 32-byte `frozenTag`, and created `VerifyState` with `bufferDigest`
+    - `verified`: all units completed (`verified = 1`, `job.vfhe_verified = 1`)
+    - `rejected`: any guard failure (including `APPEND_PROOF_CHUNK` on a frozen buffer!). -/
 inductive VerifierMachineState where
   | uninit
-  | uploading (jobId epoch : Nat) (kind : ProofKind) (uploader totalLen : Nat) (buf : List UInt8)
-  | frozen (jobId epoch : Nat) (kind : ProofKind) (uploader totalLen : Nat)
-      (buf : List UInt8) (bufferDigest : Digest)
-  | stepping (jobId epoch : Nat) (kind : ProofKind) (uploader totalLen : Nat)
-      (ctx : JobContext) (buf : List UInt8) (bufferDigest : Digest) (completedUnits : Nat)
-  | verified (jobId epoch : Nat) (kind : ProofKind) (ctx : JobContext) (bufferDigest : Digest)
+  | uploading (jobId : UInt64) (kind : ProofKind) (uploader : Digest32) (totalLen : Nat) (buf : List UInt8)
+  | stepping (jobId : UInt64) (kind : ProofKind) (uploader : Digest32) (totalLen : Nat)
+      (ctx : JobVerifyContext) (frozenBuf : List UInt8)
+      (bufferDigest frozenTag : Digest32) (completedUnits : Nat)
+  | verified (jobId : UInt64) (kind : ProofKind) (ctx : JobVerifyContext)
+      (bufferDigest frozenTag : Digest32)
   | rejected
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
-/-- Instructions driving the chunked upload and multi-tx verification state machine. -/
 inductive MachineIx where
-  | initBuffer (jobId epoch : Nat) (kind : ProofKind) (uploader totalLen : Nat)
-  | appendChunk (jobId uploader offset : Nat) (chunk : List UInt8)
-  | freezeBuffer (jobId uploader : Nat)
-  | verifyStep (ctx : JobContext) (uploader : Nat) (liveBuf : List UInt8) (workBudget : Nat)
+  | initBuffer (jobId : UInt64) (kind : ProofKind) (uploader : Digest32) (totalLen : Nat)
+  | appendChunk (jobId : UInt64) (uploader : Digest32) (offset : Nat) (chunk : List UInt8)
+  | verifyStep (ctx : JobVerifyContext) (uploader : Digest32) (liveBuf : List UInt8) (workBudget : Nat)
 
-/-- Single-instruction transition function enforcing contiguous chunked writes, explicit freeze
-    with domain-separated `bufferDigest`, and per-step `bufferDigest` + `JobContext` re-verification. -/
-def stepMachine (H : List UInt8 → Digest) (spec : OuterLabVerifierSpec)
+/-- Single-instruction transition modeling `handle_init_proof_buffer`, `handle_append_proof_chunk`,
+    and `handle_verify_ring71_step` (`processor.rs:1294-1609`) with automatic first-step freeze
+    and frozen-trailer binding on every resumed step! -/
+def stepMachine (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
     (st : VerifierMachineState) (ix : MachineIx) : VerifierMachineState :=
   match st, ix with
-  | .uninit, .initBuffer jobId epoch kind uploader totalLen =>
-    if 0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ jobId < 2 ^ 64 ∧ epoch < 2 ^ 64 then
-      .uploading jobId epoch kind uploader totalLen []
+  | .uninit, .initBuffer jobId kind uploader totalLen =>
+    if 0 < totalLen ∧ totalLen ≤ maxProofBuffer then
+      .uploading jobId kind uploader totalLen []
     else
       .rejected
-  | .uploading jobId epoch kind uploader totalLen buf, .appendChunk jId up offset chunk =>
+  | .uploading jobId kind uploader totalLen buf, .appendChunk jId up offset chunk =>
     if jId = jobId ∧ up = uploader ∧ 0 < chunk.length ∧ chunk.length ≤ maxProofChunk ∧
        offset = buf.length ∧ buf.length + chunk.length ≤ totalLen then
-      .uploading jobId epoch kind uploader totalLen (buf ++ chunk)
+      .uploading jobId kind uploader totalLen (buf ++ chunk)
     else
       .rejected
-  | .uploading jobId epoch kind uploader totalLen buf, .freezeBuffer jId up =>
-    if jId = jobId ∧ up = uploader ∧ buf.length = totalLen then
-      let dig := hashDomainTagged H ⟨jobId, epoch, kind, buf⟩
-      .frozen jobId epoch kind uploader totalLen buf dig
+  -- First `VERIFY_RING71_STEP`: checks completeness, `stmtDigest == settledRoot`, atomically
+  -- freezes `ProofBuffer` with `bufferDigest` + 32-byte `frozenTag`, and runs first step!
+  | .uploading jobId kind uploader totalLen buf, .verifyStep ctx up liveBuf workBudget =>
+    if up = uploader ∧ kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
+       buf.length = totalLen ∧ liveBuf = buf ∧
+       spec.stmtDigest liveBuf = some ctx.settledRoot then
+      let dig := hashProofBuf Hbuf ⟨jobId, kind, liveBuf⟩
+      let tag := hashFrozenTag Htag ⟨ctx.settledRoot, dig, liveBuf⟩
+      let tot := spec.totalUnits liveBuf
+      let stepCount := min tot (max 1 workBudget)
+      if checkRange (spec.checkUnit liveBuf) 0 stepCount then
+        if stepCount = tot then
+          .verified jobId kind ctx dig tag
+        else
+          .stepping jobId kind uploader totalLen ctx liveBuf dig tag stepCount
+      else
+        .rejected
     else
       .rejected
-  | .frozen jobId epoch kind uploader totalLen buf dig, .verifyStep ctx up liveBuf workBudget =>
-    if up = uploader ∧ kind = .ring71OuterLab ∧
-       ctx.jobId = jobId ∧ ctx.epoch = epoch ∧
-       hashDomainTagged H ⟨jobId, epoch, kind, liveBuf⟩ = dig then
-      match spec.parseStmt liveBuf with
-      | none => .rejected
-      | some stmt =>
-        if stmt.MatchesContext ctx then
-          let tot := spec.totalUnits stmt liveBuf
-          let stepCount := min tot (max 1 workBudget)
-          if checkRange (spec.checkUnit stmt liveBuf) 0 stepCount then
-            if stepCount = tot then
-              .verified jobId epoch kind ctx dig
-            else
-              .stepping jobId epoch kind uploader totalLen ctx buf dig stepCount
+  -- Resumed `VERIFY_RING71_STEP`: requires `frozenTag = hashFrozenTag Htag ⟨ctx'.settledRoot, dig, liveBuf⟩`!
+  | .stepping jobId kind uploader totalLen _ctx frozenBuf dig tag pos,
+      .verifyStep ctx' up liveBuf workBudget =>
+    if up = uploader ∧ kind = .ring71OuterLab ∧ ctx'.jobId = jobId ∧
+       hashFrozenTag Htag ⟨ctx'.settledRoot, dig, liveBuf⟩ = tag then
+      let tot := spec.totalUnits liveBuf
+      if pos < tot then
+        let run := min (tot - pos) (max 1 workBudget)
+        if checkRange (spec.checkUnit liveBuf) pos run then
+          if pos + run = tot then
+            .verified jobId kind ctx' dig tag
           else
-            .rejected
+            .stepping jobId kind uploader totalLen ctx' frozenBuf dig tag (pos + run)
         else
           .rejected
+      else
+        .rejected
     else
       .rejected
-  | .stepping jobId epoch kind uploader totalLen ctx buf dig pos, .verifyStep ctx' up liveBuf workBudget =>
-    if up = uploader ∧ kind = .ring71OuterLab ∧ ctx' = ctx ∧
-       hashDomainTagged H ⟨jobId, epoch, kind, liveBuf⟩ = dig then
-      match spec.parseStmt liveBuf with
-      | none => .rejected
-      | some stmt =>
-        if stmt.MatchesContext ctx then
-          let tot := spec.totalUnits stmt liveBuf
-          if pos < tot then
-            let run := min (tot - pos) (max 1 workBudget)
-            if checkRange (spec.checkUnit stmt liveBuf) pos run then
-              if pos + run = tot then
-                .verified jobId epoch kind ctx dig
-              else
-                .stepping jobId epoch kind uploader totalLen ctx buf dig (pos + run)
-            else
-              .rejected
-          else
-            .rejected
-        else
-          .rejected
-    else
-      .rejected
+  -- Note: `appendChunk` on `.stepping` (frozen = 1) or `.verified` immediately hits `_ => .rejected`!
   | _, _ => .rejected
 
-def runMachine (H : List UInt8 → Digest) (spec : OuterLabVerifierSpec) :
+def runMachine (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec) :
     VerifierMachineState → List MachineIx → VerifierMachineState
   | st, [] => st
-  | st, ix :: rest => runMachine H spec (stepMachine H spec st ix) rest
+  | st, ix :: rest => runMachine Hbuf Htag spec (stepMachine Hbuf Htag spec st ix) rest
 
-theorem runMachine_append (H : List UInt8 → Digest) (spec : OuterLabVerifierSpec)
+theorem runMachine_append (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
     (st : VerifierMachineState) (xs ys : List MachineIx) :
-    runMachine H spec st (xs ++ ys) = runMachine H spec (runMachine H spec st xs) ys := by
+    runMachine Hbuf Htag spec st (xs ++ ys) =
+      runMachine Hbuf Htag spec (runMachine Hbuf Htag spec st xs) ys := by
   induction xs generalizing st with
   | nil => rfl
-  | cons x xs ih => exact ih (stepMachine H spec st x)
+  | cons x xs ih => exact ih (stepMachine Hbuf Htag spec st x)
 
-theorem rejected_absorbing (H : List UInt8 → Digest) (spec : OuterLabVerifierSpec)
-    (ix : MachineIx) : stepMachine H spec .rejected ix = .rejected := by
+theorem rejected_absorbing (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
+    (ix : MachineIx) : stepMachine Hbuf Htag spec .rejected ix = .rejected := by
   cases ix <;> rfl
 
-theorem verified_terminal_to_rejected (H : List UInt8 → Digest) (spec : OuterLabVerifierSpec)
-    (j e : Nat) (k : ProofKind) (c : JobContext) (d : Digest) (ix : MachineIx) :
-    stepMachine H spec (.verified j e k c d) ix = .rejected := by
-  cases ix <;> rfl
+theorem frozen_append_rejected (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
+    (jobId jId : UInt64) (kind : ProofKind) (uploader up : Digest32)
+    (totalLen offset pos : Nat) (ctx : JobVerifyContext) (buf chunk : List UInt8)
+    (dig tag : Digest32) :
+    stepMachine Hbuf Htag spec (.stepping jobId kind uploader totalLen ctx buf dig tag pos)
+      (.appendChunk jId up offset chunk) = .rejected := rfl
 
-/-! ## 4. Anti-TOCTOU Buffer Immutability & Explicit Forgery Counterexample -/
+/-! ## 4. Anti-TOCTOU Freeze-Digest Binding & Explicit Ajtai `t_off` Re-Read Falsifier -/
 
-/-- Outcome of feeding `liveBuf` into `verifyStep` against a `Frozen` state. -/
-inductive PostFreezeStepOutcome (H : List UInt8 → Digest)
-    (frozenBuf liveBuf : List UInt8) (nextState : VerifierMachineState) : Type where
-  | intact (hEq : liveBuf = frozenBuf)
+/-- Outcome of feeding `(ctx', liveBuf)` into a resumed `VERIFY_RING71_STEP` after freeze. -/
+inductive PostFreezeStepOutcome (Htag : List UInt8 → Digest32)
+    (frozenRoot liveRoot : Digest32) (frozenBuf liveBuf : List UInt8)
+    (nextState : VerifierMachineState) : Type where
+  | intact (hRoot : liveRoot = frozenRoot) (hBuf : liveBuf = frozenBuf)
   | rejectedStep (hRej : nextState = .rejected)
-  | hashCollision (col : ConcreteHashCollision H)
+  | hashCollision (col : ConcreteHashCollision Htag)
 
-/-- **Anti-TOCTOU Buffer Immutability with Computable Collision Extraction**:
-    Once `Frozen` commits to `dig = hashDomainTagged H ⟨jobId, epoch, kind, frozenBuf⟩`, ANY
-    `verifyStep` with `liveBuf` (`liveBuf.length < 2^64`) either uses the exact unmodified
-    `frozenBuf`, immediately transitions to `.rejected`, or yields a concrete `ConcreteHashCollision H`
-    in `Type`! -/
-def verifyStep_anti_toctou_extract (H : List UInt8 → Digest) (spec : OuterLabVerifierSpec)
-    (uploader totalLen : Nat) {jobId epoch : Nat} {kind : ProofKind}
-    {frozenBuf liveBuf : List UInt8} {dig : Digest}
-    (hDig : dig = hashDomainTagged H ⟨jobId, epoch, kind, frozenBuf⟩)
-    (hJ : jobId < 2 ^ 64) (hE : epoch < 2 ^ 64)
-    (hFrozenLen : frozenBuf.length < 2 ^ 64)
-    (hLiveLen : liveBuf.length < 2 ^ 64)
-    (ctx : JobContext) (up : Nat) (workBudget : Nat) :
-    PostFreezeStepOutcome H frozenBuf liveBuf
-      (stepMachine H spec (.frozen jobId epoch kind uploader totalLen frozenBuf dig)
-        (.verifyStep ctx up liveBuf workBudget)) :=
-  if hEq : liveBuf = frozenBuf then
-    .intact hEq
+/-- **Apex Theorem 1B-1 — Constructive Anti-TOCTOU Collision Extractor
+    (`verifyStep_anti_toctou_extract`)**:
+    Once the first `VERIFY_RING71_STEP` seals `tag = hashFrozenTag Htag ⟨ctx.settledRoot, dig, frozenBuf⟩`,
+    ANY resumed `VERIFY_RING71_STEP` passing `(ctx', liveBuf)` either:
+    1. Leaves BOTH `settledRoot` AND `liveBuf` bit-for-bit identical to the frozen snapshot, OR
+    2. Transitions deterministically to `.rejected`, OR
+    3. Produces an explicit `ConcreteHashCollision Htag` witness in `Type`! -/
+def verifyStep_anti_toctou_extract (Hbuf Htag : List UInt8 → Digest32)
+    (spec : OuterLabVerifierSpec)
+    {jobId : UInt64} {kind : ProofKind} {uploader : Digest32} {totalLen pos : Nat}
+    {ctx ctx' : JobVerifyContext} {frozenBuf liveBuf : List UInt8} {dig tag : Digest32}
+    (hTag : tag = hashFrozenTag Htag ⟨ctx.settledRoot, dig, frozenBuf⟩)
+    (up : Digest32) (workBudget : Nat) :
+    PostFreezeStepOutcome Htag ctx.settledRoot ctx'.settledRoot frozenBuf liveBuf
+      (stepMachine Hbuf Htag spec
+        (.stepping jobId kind uploader totalLen ctx frozenBuf dig tag pos)
+        (.verifyStep ctx' up liveBuf workBudget)) :=
+  if hEq : ctx'.settledRoot = ctx.settledRoot ∧ liveBuf = frozenBuf then
+    .intact hEq.1 hEq.2
   else
-    if hGuard : up = uploader ∧ kind = .ring71OuterLab ∧
-        ctx.jobId = jobId ∧ ctx.epoch = epoch ∧
-        hashDomainTagged H ⟨jobId, epoch, kind, liveBuf⟩ = dig then
-      let preLive : DomainTaggedBuffer := ⟨jobId, epoch, kind, liveBuf⟩
-      let preFrozen : DomainTaggedBuffer := ⟨jobId, epoch, kind, frozenBuf⟩
-      have hPreNe : encodeDomainTagged preLive ≠ encodeDomainTagged preFrozen := by
+    if hGuard : up = uploader ∧ kind = .ring71OuterLab ∧ ctx'.jobId = jobId ∧
+        hashFrozenTag Htag ⟨ctx'.settledRoot, dig, liveBuf⟩ = tag then
+      let preLive : FrozenTagPreimage := ⟨ctx'.settledRoot, dig, liveBuf⟩
+      let preFrozen : FrozenTagPreimage := ⟨ctx.settledRoot, dig, frozenBuf⟩
+      have hPreNe : encodeFrozenTagPreimage preLive ≠ encodeFrozenTagPreimage preFrozen := by
         intro hEncEq
-        have hStructEq := encodeDomainTagged_injective
-          ⟨hJ, hE, hLiveLen⟩ ⟨hJ, hE, hFrozenLen⟩ hEncEq
-        have hPayEq : liveBuf = frozenBuf := congrArg DomainTaggedBuffer.payload hStructEq
-        exact hEq hPayEq
-      have hHashEq : H (encodeDomainTagged preLive) = H (encodeDomainTagged preFrozen) :=
-        hGuard.2.2.2.2.trans hDig
-      .hashCollision ⟨encodeDomainTagged preLive, encodeDomainTagged preFrozen, hPreNe, hHashEq⟩
+        have hStructEq := encodeFrozenTagPreimage_injective hEncEq
+        have hR : ctx'.settledRoot = ctx.settledRoot := congrArg FrozenTagPreimage.settledRoot hStructEq
+        have hB : liveBuf = frozenBuf := congrArg FrozenTagPreimage.payload hStructEq
+        exact hEq ⟨hR, hB⟩
+      have hHashEq : Htag (encodeFrozenTagPreimage preLive) = Htag (encodeFrozenTagPreimage preFrozen) :=
+        hGuard.2.2.2.trans hTag
+      .hashCollision ⟨encodeFrozenTagPreimage preLive, encodeFrozenTagPreimage preFrozen, hPreNe, hHashEq⟩
     else
       .rejectedStep (by
         dsimp only [stepMachine]
-        split
-        · rename_i hc; exact False.elim (hGuard hc)
-        · rfl)
+        rw [ite_false_branch hGuard])
 
-/-- **Ideal Anti-TOCTOU Corollary (`rejects_post_freeze_buffer_mutation`)**:
-    Under a collision-free hash `H`, ANY post-freeze byte modification (`liveBuf ≠ frozenBuf`)
-    deterministically transitions `stepMachine` to `.rejected`. -/
-theorem rejects_post_freeze_buffer_mutation (H : List UInt8 → Digest) (hCF : CollisionFree H)
-    (spec : OuterLabVerifierSpec)
-    {jobId epoch uploader totalLen : Nat} {kind : ProofKind}
-    {frozenBuf liveBuf : List UInt8} {dig : Digest}
-    (hDig : dig = hashDomainTagged H ⟨jobId, epoch, kind, frozenBuf⟩)
-    (hJ : jobId < 2 ^ 64) (hE : epoch < 2 ^ 64)
-    (hFrozenLen : frozenBuf.length < 2 ^ 64)
-    (hLiveLen : liveBuf.length < 2 ^ 64)
-    (hMut : liveBuf ≠ frozenBuf)
-    (ctx : JobContext) (up : Nat) (workBudget : Nat) :
-    stepMachine H spec (.frozen jobId epoch kind uploader totalLen frozenBuf dig)
-      (.verifyStep ctx up liveBuf workBudget) = .rejected := by
-  let out := verifyStep_anti_toctou_extract H spec uploader totalLen hDig hJ hE hFrozenLen hLiveLen ctx up workBudget
-  cases out with
-  | intact hEq => exact False.elim (hMut hEq)
-  | rejectedStep hRej => exact hRej
-  | hashCollision col => exact False.elim (col.ne (hCF col.fst col.snd col.eqDigest))
-
-/-- Same anti-TOCTOU guarantee on every intermediate `Stepping` transition! -/
-theorem rejects_stepping_buffer_mutation (H : List UInt8 → Digest) (hCF : CollisionFree H)
-    (spec : OuterLabVerifierSpec)
-    {jobId epoch uploader totalLen pos : Nat} {kind : ProofKind}
-    {ctx ctx' : JobContext} {frozenBuf liveBuf : List UInt8} {dig : Digest}
-    (hDig : dig = hashDomainTagged H ⟨jobId, epoch, kind, frozenBuf⟩)
-    (hJ : jobId < 2 ^ 64) (hE : epoch < 2 ^ 64)
-    (hFrozenLen : frozenBuf.length < 2 ^ 64)
-    (hLiveLen : liveBuf.length < 2 ^ 64)
-    (hMut : liveBuf ≠ frozenBuf)
-    (up : Nat) (workBudget : Nat) :
-    stepMachine H spec (.stepping jobId epoch kind uploader totalLen ctx frozenBuf dig pos)
+/-- **Apex Theorem 1B-2 — Anti-TOCTOU Mutation Rejection (`rejects_post_freeze_buffer_mutation`)**:
+    Under collision-free `Htag`, ANY post-freeze buffer mutation (`liveBuf ≠ frozenBuf`) OR
+    `settledRoot` swap (`ctx'.settledRoot ≠ ctx.settledRoot`) deterministically rejects! -/
+theorem rejects_post_freeze_buffer_mutation (Hbuf Htag : List UInt8 → Digest32)
+    (hTagCF : CollisionFree Htag) (spec : OuterLabVerifierSpec)
+    {jobId : UInt64} {kind : ProofKind} {uploader : Digest32} {totalLen pos : Nat}
+    {ctx ctx' : JobVerifyContext} {frozenBuf liveBuf : List UInt8} {dig tag : Digest32}
+    (hTag : tag = hashFrozenTag Htag ⟨ctx.settledRoot, dig, frozenBuf⟩)
+    (hMut : ctx'.settledRoot ≠ ctx.settledRoot ∨ liveBuf ≠ frozenBuf)
+    (up : Digest32) (workBudget : Nat) :
+    stepMachine Hbuf Htag spec
+      (.stepping jobId kind uploader totalLen ctx frozenBuf dig tag pos)
       (.verifyStep ctx' up liveBuf workBudget) = .rejected := by
-  dsimp only [stepMachine]
-  by_cases hGuard : up = uploader ∧ kind = .ring71OuterLab ∧ ctx' = ctx ∧
-      hashDomainTagged H ⟨jobId, epoch, kind, liveBuf⟩ = dig
-  · exfalso
-    have hHashEq : H (encodeDomainTagged ⟨jobId, epoch, kind, liveBuf⟩) =
-        H (encodeDomainTagged ⟨jobId, epoch, kind, frozenBuf⟩) :=
-      hGuard.2.2.2.trans hDig
-    have hEncEq := hCF _ _ hHashEq
-    have hStructEq : (⟨jobId, epoch, kind, liveBuf⟩ : DomainTaggedBuffer) =
-        ⟨jobId, epoch, kind, frozenBuf⟩ :=
-      encodeDomainTagged_injective ⟨hJ, hE, hLiveLen⟩ ⟨hJ, hE, hFrozenLen⟩ hEncEq
-    have hPayEq : liveBuf = frozenBuf := by injection hStructEq
-    exact hMut hPayEq
-  · simp [hGuard]
+  let out := @verifyStep_anti_toctou_extract Hbuf Htag spec
+    jobId kind uploader totalLen pos ctx ctx' frozenBuf liveBuf dig tag hTag up workBudget
+  cases out with
+  | intact hR hB =>
+    rcases hMut with hNeR | hNeB
+    · exact False.elim (hNeR hR)
+    · exact False.elim (hNeB hB)
+  | rejectedStep hRej => exact hRej
+  | hashCollision col => exact False.elim (col.ne (hTagCF col.fst col.snd col.eqDigest))
 
-/-! ### Explicit Counterexample: Why Skipping Freeze / `buffer_digest` Permits Proof Forgery
-
-Models the exact `outer_lab.rs:891,1280` + `processor.rs:1214` vulnerability:
-In `step_init_and_jl`, the verifier checks the public commitment `(t0 = 0, t1 = 0)` and absorbs it
-into the Fiat-Shamir transcript to squeeze challenge `chal = (t0 + t1 + 7) % p61` WITHOUT storing
-`(t0, t1)` or `buffer_digest` in `VerifyState`. In `step_final_init`, the verifier re-reads
-`(t0', t1', z')` from `ProofBuffer` and checks norm `z' ≤ 1`, linear lane `z' = 1` (false statement
-under zero commitment!), `t1' = 0`, and Ajtai folding `(t0' + chal * t1') % p61 = (2 * z') % p61`. -/
+/-! ### Adversarial Falsifier: Unfrozen Ajtai `t_off` Re-Read Permits 2-Tx Forgery -/
 
 structure FoldingToyBuffer where
   t0 : Nat
@@ -503,10 +504,7 @@ structure FoldingToyBuffer where
   deriving DecidableEq, Repr
 
 def step1CheckAndSqueeze (buf : FoldingToyBuffer) : Option Nat :=
-  if buf.t0 = 0 ∧ buf.t1 = 0 then
-    some ((buf.t0 + buf.t1 + 7) % p61)
-  else
-    none
+  if buf.t0 = 0 ∧ buf.t1 = 0 then some ((buf.t0 + buf.t1 + 7) % p61) else none
 
 def step2RereadVerify (chal : Nat) (buf : FoldingToyBuffer) : Bool :=
   decide (buf.z ≤ 1 ∧ buf.z = 1 ∧ buf.t1 = 0 ∧ (buf.t0 + chal * buf.t1) % p61 = (2 * buf.z) % p61)
@@ -521,10 +519,10 @@ def unfrozenTwoTxVerify (bufStep1 bufStep2 : FoldingToyBuffer) : Bool :=
   | none => false
   | some chal => step2RereadVerify chal bufStep2
 
-/-- **Explicit Counterexample Theorem (`unfrozen_t_reread_admits_toctou_forgery`)**:
-    1. No static monolithic buffer can ever pass verification (`∀ b, monolithicToyVerify b = false`);
-    2. Yet skipping freeze / `buffer_digest` re-check allows an attacker who mutates `bufStep1 -> bufStep2`
-       between Step 1 and Step 2 to forge a `Verified` outcome (`true`)! -/
+/-- **Apex Falsifier 1B-3 (`unfrozen_t_reread_admits_toctou_forgery`)**:
+    1. ZERO static monolithic buffers satisfy the folding relation (`∀ b, monolithicToyVerify b = false`);
+    2. Omitting freeze / `buffer_digest` re-verification lets a 2-tx attacker mutate `t0: 0 -> 2`
+       between Step 1 and Step 2 and pass verification! -/
 theorem unfrozen_t_reread_admits_toctou_forgery :
     (∀ b : FoldingToyBuffer, monolithicToyVerify b = false) ∧
     (∃ b1 b2 : FoldingToyBuffer, unfrozenTwoTxVerify b1 b2 = true) := by
@@ -541,17 +539,14 @@ theorem unfrozen_t_reread_admits_toctou_forgery :
       rw [hp, hr] at hEq
       exact absurd hEq (by decide)
     · simp [h1]
-  · refine ⟨⟨0, 0, 0⟩, ⟨2, 0, 1⟩, ?_⟩
-    decide
+  · exact ⟨⟨0, 0, 0⟩, ⟨2, 0, 1⟩, by decide⟩
 
-/-! ## 5. Chunked-to-Monolithic Equivalence Proof (`chunked_verify_iff_monolithic`) -/
+/-! ## 5. Chunked-to-Monolithic Biconditional Equivalence (`chunked_verify_iff_monolithic`) -/
 
-/-- Execute a list of contiguous chunk appends starting from `Uploading ... acc`. -/
-def buildAppendIxs (jobId uploader : Nat) : Nat → List (List UInt8) → List MachineIx
+def buildAppendIxs (jobId : UInt64) (uploader : Digest32) : Nat → List (List UInt8) → List MachineIx
   | _, [] => []
   | off, c :: cs => .appendChunk jobId uploader off c :: buildAppendIxs jobId uploader (off + c.length) cs
 
-/-- Valid chunk decomposition of `fullBuf`: non-empty chunks each `≤ maxProofChunk`. -/
 def ValidChunks (chunks : List (List UInt8)) : Prop :=
   ∀ c ∈ chunks, 0 < c.length ∧ c.length ≤ maxProofChunk
 
@@ -559,34 +554,6 @@ def flattenChunks : List (List UInt8) → List UInt8
   | [] => []
   | c :: cs => c ++ flattenChunks cs
 
-/-- Running `buildAppendIxs` over `ValidChunks` reassembles `acc ++ flattenChunks chunks` cleanly. -/
-theorem run_buildAppendIxs_exact (H : List UInt8 → Digest) (spec : OuterLabVerifierSpec)
-    (jobId epoch uploader totalLen : Nat) (kind : ProofKind) :
-    ∀ (chunks : List (List UInt8)) (acc : List UInt8),
-      ValidChunks chunks →
-      acc.length + (flattenChunks chunks).length ≤ totalLen →
-      runMachine H spec (.uploading jobId epoch kind uploader totalLen acc)
-        (buildAppendIxs jobId uploader acc.length chunks) =
-      .uploading jobId epoch kind uploader totalLen (acc ++ flattenChunks chunks)
-  | [], acc, _, _ => by simp [buildAppendIxs, flattenChunks, runMachine]
-  | c :: cs, acc, hValid, hFit => by
-    have hc := hValid c (List.mem_cons_self ..)
-    have hcs : ValidChunks cs := fun x hx => hValid x (List.mem_cons_of_mem _ hx)
-    simp only [flattenChunks, List.length_append] at hFit
-    have hStepFit : acc.length + c.length ≤ totalLen := by omega
-    dsimp only [buildAppendIxs, runMachine, stepMachine]
-    have hCond : jobId = jobId ∧ uploader = uploader ∧ 0 < c.length ∧
-        c.length ≤ maxProofChunk ∧ acc.length = acc.length ∧ acc.length + c.length ≤ totalLen :=
-      ⟨rfl, rfl, hc.1, hc.2, rfl, hStepFit⟩
-    simp only [hCond, and_self, ↓reduceIte]
-    have hLen : (acc ++ c).length = acc.length + c.length := List.length_append ..
-    rw [← hLen]
-    have hRemFit : (acc ++ c).length + (flattenChunks cs).length ≤ totalLen := by
-      rw [hLen]; omega
-    rw [run_buildAppendIxs_exact H spec jobId epoch uploader totalLen kind cs (acc ++ c) hcs hRemFit]
-    simp [flattenChunks, List.append_assoc]
-
-/-- Pure structural fuel slicer splitting any `List UInt8` into `≤ chunkCap` chunks. -/
 def sliceAux (chunkCap : Nat) : Nat → List UInt8 → List (List UInt8)
   | 0, _ => []
   | _ + 1, [] => []
@@ -604,14 +571,9 @@ theorem flatten_sliceAux {chunkCap : Nat} (hCap : 0 < chunkCap) :
   | fuel + 1, b :: bs, hLen => by
     dsimp only [sliceAux, flattenChunks]
     have hDropLen : ((b :: bs).drop chunkCap).length ≤ fuel := by
-      simp [List.length_drop] at hLen ⊢
-      omega
+      simp [List.length_drop] at hLen ⊢; omega
     rw [flatten_sliceAux hCap fuel ((b :: bs).drop chunkCap) hDropLen]
     exact List.take_append_drop chunkCap (b :: bs)
-
-theorem flatten_sliceIntoChunks {chunkCap : Nat} (hCap : 0 < chunkCap) (xs : List UInt8) :
-    flattenChunks (sliceIntoChunks chunkCap xs) = xs :=
-  flatten_sliceAux hCap xs.length xs (Nat.le_refl _)
 
 theorem validChunks_sliceAux :
     ∀ (fuel : Nat) (xs : List UInt8), ValidChunks (sliceAux maxProofChunk fuel xs)
@@ -626,462 +588,363 @@ theorem validChunks_sliceAux :
       · simp [List.length_take]; exact Nat.min_le_left _ _
     · exact validChunks_sliceAux fuel ((b :: bs).drop maxProofChunk) c hMem
 
-theorem validChunks_sliceIntoChunks (xs : List UInt8) :
-    ValidChunks (sliceIntoChunks maxProofChunk xs) :=
-  validChunks_sliceAux xs.length xs
+theorem run_buildAppendIxs_exact (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
+    (jobId : UInt64) (uploader : Digest32) (totalLen : Nat) (kind : ProofKind) :
+    ∀ (chunks : List (List UInt8)) (acc : List UInt8),
+      ValidChunks chunks →
+      acc.length + (flattenChunks chunks).length ≤ totalLen →
+      runMachine Hbuf Htag spec (.uploading jobId kind uploader totalLen acc)
+        (buildAppendIxs jobId uploader acc.length chunks) =
+      .uploading jobId kind uploader totalLen (acc ++ flattenChunks chunks)
+  | [], acc, _, _ => by simp [buildAppendIxs, flattenChunks, runMachine]
+  | c :: cs, acc, hValid, hFit => by
+    have hc := hValid c (List.mem_cons_self ..)
+    have hcs : ValidChunks cs := fun x hx => hValid x (List.mem_cons_of_mem _ hx)
+    simp only [flattenChunks, List.length_append] at hFit
+    dsimp only [buildAppendIxs, runMachine, stepMachine]
+    have hCond : jobId = jobId ∧ uploader = uploader ∧ 0 < c.length ∧
+        c.length ≤ maxProofChunk ∧ acc.length = acc.length ∧ acc.length + c.length ≤ totalLen :=
+      ⟨rfl, rfl, hc.1, hc.2, rfl, by omega⟩
+    rw [ite_true_branch hCond]
+    have hLen : (acc ++ c).length = acc.length + c.length := List.length_append ..
+    rw [← hLen]
+    have hRemFit : (acc ++ c).length + (flattenChunks cs).length ≤ totalLen := by rw [hLen]; omega
+    rw [run_buildAppendIxs_exact Hbuf Htag spec jobId uploader totalLen kind cs (acc ++ c) hcs hRemFit]
+    simp [flattenChunks, List.append_assoc]
 
-/-- Stepping from `Stepping ... pos` with unit budget `1` `rem` times completes `checkRange` to `tot`. -/
-theorem run_unit_steps_to_verified (H : List UInt8 → Digest) (spec : OuterLabVerifierSpec)
-    (jobId epoch uploader totalLen : Nat) (ctx : JobContext) (buf : List UInt8) (dig : Digest)
-    (stmt : StatementHeader)
-    (hDig : hashDomainTagged H ⟨jobId, epoch, .ring71OuterLab, buf⟩ = dig)
-    (hParse : spec.parseStmt buf = some stmt)
-    (hCtx : stmt.MatchesContext ctx = true) :
+theorem run_unit_steps_to_verified (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec)
+    (jobId : UInt64) (uploader : Digest32) (totalLen : Nat)
+    (ctx : JobVerifyContext) (buf : List UInt8) (dig tag : Digest32)
+    (hJob : ctx.jobId = jobId)
+    (hTag : hashFrozenTag Htag ⟨ctx.settledRoot, dig, buf⟩ = tag) :
     ∀ (rem pos : Nat),
       0 < rem →
-      pos + rem = spec.totalUnits stmt buf →
-      checkRange (spec.checkUnit stmt buf) pos rem = true →
-      runMachine H spec
-        (.stepping jobId epoch .ring71OuterLab uploader totalLen ctx buf dig pos)
+      pos + rem = spec.totalUnits buf →
+      checkRange (spec.checkUnit buf) pos rem = true →
+      runMachine Hbuf Htag spec
+        (.stepping jobId .ring71OuterLab uploader totalLen ctx buf dig tag pos)
         (List.replicate rem (.verifyStep ctx uploader buf 1)) =
-      .verified jobId epoch .ring71OuterLab ctx dig
+      .verified jobId .ring71OuterLab ctx dig tag
   | 0, _, hPos, _, _ => absurd hPos (by omega)
   | 1, pos, _, hTot, hChk => by
-    have hLt : pos < spec.totalUnits stmt buf := by omega
-    have hMin : min (spec.totalUnits stmt buf - pos) 1 = 1 := by omega
+    have hLt : pos < spec.totalUnits buf := by omega
+    have hMin : min (spec.totalUnits buf - pos) 1 = 1 := by omega
     dsimp only [List.replicate, runMachine, stepMachine]
     have hMax : max 1 1 = 1 := rfl
     rw [hMax]
-    simp [hDig, hParse, hCtx, hLt, hMin, hChk, hTot]
+    simp [hJob, hTag, hLt, hMin, hChk, hTot]
   | rem + 2, pos, _, hTot, hChk => by
     have hSplit : rem + 2 = 1 + (rem + 1) := by omega
-    rw [hSplit, checkRange_add] at hChk
-    simp only [Bool.and_eq_true] at hChk
-    have hLt : pos < spec.totalUnits stmt buf := by omega
-    have hMin : min (spec.totalUnits stmt buf - pos) 1 = 1 := by omega
-    have hNeTot : pos + 1 ≠ spec.totalUnits stmt buf := by omega
+    rw [hSplit, checkRange_add, Bool.and_eq_true] at hChk
+    have hLt : pos < spec.totalUnits buf := by omega
+    have hMin : min (spec.totalUnits buf - pos) 1 = 1 := by omega
+    have hNeTot : pos + 1 ≠ spec.totalUnits buf := by omega
     have hStep :
-        stepMachine H spec
-          (.stepping jobId epoch .ring71OuterLab uploader totalLen ctx buf dig pos)
+        stepMachine Hbuf Htag spec
+          (.stepping jobId .ring71OuterLab uploader totalLen ctx buf dig tag pos)
           (.verifyStep ctx uploader buf 1) =
-        .stepping jobId epoch .ring71OuterLab uploader totalLen ctx buf dig (pos + 1) := by
+        .stepping jobId .ring71OuterLab uploader totalLen ctx buf dig tag (pos + 1) := by
       dsimp only [stepMachine]
       have hMax : max 1 1 = 1 := rfl
       rw [hMax]
-      simp [hDig, hParse, hCtx, hLt, hMin, hChk.1, hNeTot]
+      simp [hJob, hTag, hLt, hMin, hChk.1, hNeTot]
     rw [List.replicate_succ, runMachine, hStep]
-    exact run_unit_steps_to_verified H spec jobId epoch uploader totalLen ctx buf dig stmt
-      hDig hParse hCtx (rem + 1) (pos + 1) (by omega) (by omega) hChk.2
+    exact run_unit_steps_to_verified Hbuf Htag spec jobId uploader totalLen ctx buf dig tag hJob hTag
+      (rem + 1) (pos + 1) (by omega) (by omega) hChk.2
 
-/-- All live buffers passed in `ixs` have length `< 2^64` (true on Solana where accounts ≤ 10 MiB). -/
-def IxWellBounded : MachineIx → Prop
-  | .verifyStep _ _ liveBuf _ => liveBuf.length < 2 ^ 64
-  | _ => True
-
-theorem maxProofBuffer_lt_u64 : maxProofBuffer < 2 ^ 64 := by decide
-
-theorem buildAppendIxs_wellBounded (jobId uploader : Nat) :
-    ∀ (off : Nat) (cs : List (List UInt8)) (ix : MachineIx),
-      ix ∈ buildAppendIxs jobId uploader off cs → IxWellBounded ix
-  | _, [], _, hMem => by cases hMem
-  | off, c :: cs, ix, hMem => by
-    rcases List.mem_cons.mp hMem with rfl | hTail
-    · trivial
-    · exact buildAppendIxs_wellBounded jobId uploader (off + c.length) cs ix hTail
-
-/-- **Completeness (`monolithic_valid_admits_chunked_trace`)**:
-    Every buffer `fullBuf` passing `monolithicVerify spec ctx fullBuf = true` admits an explicit
-    chunked upload (`≤ 960 B` per chunk) + `freezeBuffer` + multi-tx `verifyStep` trace reaching
-    `.verified`! -/
-theorem monolithic_valid_admits_chunked_trace (H : List UInt8 → Digest) (spec : OuterLabVerifierSpec)
-    (ctx : JobContext) (uploader : Nat) (fullBuf : List UInt8)
-    (hIds : ctx.jobId < 2 ^ 64 ∧ ctx.epoch < 2 ^ 64)
-    (hBufLt : fullBuf.length < 2 ^ 64)
-    (hMono : monolithicVerify spec ctx fullBuf = true) :
-    let chunks := sliceIntoChunks maxProofChunk fullBuf
-    let dig := hashDomainTagged H ⟨ctx.jobId, ctx.epoch, .ring71OuterLab, fullBuf⟩
-    ∃ stepIxs : List MachineIx,
-      let allIxs :=
-        [.initBuffer ctx.jobId ctx.epoch .ring71OuterLab uploader fullBuf.length]
-          ++ buildAppendIxs ctx.jobId uploader 0 chunks
-          ++ [.freezeBuffer ctx.jobId uploader]
-          ++ stepIxs
-      ValidChunks chunks ∧
-      flattenChunks chunks = fullBuf ∧
-      (∀ ix ∈ allIxs, IxWellBounded ix) ∧
-      runMachine H spec .uninit allIxs =
-        .verified ctx.jobId ctx.epoch .ring71OuterLab ctx dig := by
-  unfold monolithicVerify at hMono
-  simp only [Bool.and_eq_true, decide_eq_true_eq] at hMono
-  rcases hMono with ⟨⟨hPosLen, hMaxLen⟩, hRest⟩
-  cases hParse : spec.parseStmt fullBuf with
-  | none => rw [hParse] at hRest; cases hRest
-  | some stmt =>
-    rw [hParse] at hRest
-    simp only [Bool.and_eq_true] at hRest
-    rcases hRest with ⟨hCtx, hAllUnits⟩
-    let chunks := sliceIntoChunks maxProofChunk fullBuf
-    let dig := hashDomainTagged H ⟨ctx.jobId, ctx.epoch, .ring71OuterLab, fullBuf⟩
-    let tot := spec.totalUnits stmt fullBuf
-    have hTotPos : 0 < tot := spec.totalUnits_pos stmt fullBuf
-    refine ⟨List.replicate tot (.verifyStep ctx uploader fullBuf 1),
-      validChunks_sliceIntoChunks fullBuf,
-      flatten_sliceIntoChunks (by decide) fullBuf, ?_, ?_⟩
-    · intro ix hMem
-      simp only [List.mem_append, List.mem_singleton] at hMem
-      rcases hMem with ((rfl | hApp) | rfl) | hStep
-      · trivial
-      · exact buildAppendIxs_wellBounded ctx.jobId uploader 0 chunks ix hApp
-      · trivial
-      · have hEq := List.eq_of_mem_replicate hStep
-        subst hEq; exact hBufLt
-    · rw [runMachine_append, runMachine_append, runMachine_append]
-      have hInit : runMachine H spec .uninit
-          [.initBuffer ctx.jobId ctx.epoch .ring71OuterLab uploader fullBuf.length] =
-          .uploading ctx.jobId ctx.epoch .ring71OuterLab uploader fullBuf.length [] := by
-        dsimp only [runMachine, stepMachine]
-        simp [hPosLen, hMaxLen, hIds.1, hIds.2]
-      rw [hInit]
-      have hFlat : flattenChunks chunks = fullBuf :=
-        flatten_sliceIntoChunks (by decide) fullBuf
-      have hUp := run_buildAppendIxs_exact H spec ctx.jobId ctx.epoch uploader fullBuf.length
-        .ring71OuterLab chunks [] (validChunks_sliceIntoChunks fullBuf) (by simp [hFlat])
-      simp only [List.length_nil, List.nil_append, hFlat] at hUp
-      rw [hUp]
-      have hFrz : runMachine H spec
-          (.uploading ctx.jobId ctx.epoch .ring71OuterLab uploader fullBuf.length fullBuf)
-          [.freezeBuffer ctx.jobId uploader] =
-          .frozen ctx.jobId ctx.epoch .ring71OuterLab uploader fullBuf.length fullBuf dig := by
-        dsimp only [runMachine, stepMachine]
-        simp [dig]
-      rw [hFrz]
-      cases hTotCases : tot with
-      | zero => omega
-      | succ rem =>
-        rw [List.replicate_succ, runMachine]
-        cases rem with
-        | zero =>
-          have hTotEq : spec.totalUnits stmt fullBuf = 1 := hTotCases
-          have hChk1 : checkRange (spec.checkUnit stmt fullBuf) 0 1 = true := by
-            simpa [tot, hTotCases] using hAllUnits
-          have hFirst : stepMachine H spec
-              (.frozen ctx.jobId ctx.epoch .ring71OuterLab uploader fullBuf.length fullBuf dig)
-              (.verifyStep ctx uploader fullBuf 1) =
-              .verified ctx.jobId ctx.epoch .ring71OuterLab ctx dig := by
-            dsimp only [stepMachine]
-            have hMax : max 1 1 = 1 := rfl
-            rw [hMax]
-            simp [dig, hParse, hCtx, hTotEq, hChk1]
-          rw [hFirst]; rfl
-        | succ rem' =>
-          have hTotEq : spec.totalUnits stmt fullBuf = rem' + 2 := hTotCases
-          have hSplit : rem' + 2 = 1 + (rem' + 1) := by omega
-          have hAll' : checkRange (spec.checkUnit stmt fullBuf) 0 (1 + (rem' + 1)) = true := by
-            rw [← hSplit]; simpa [tot, hTotCases] using hAllUnits
-          rw [checkRange_add, Bool.and_eq_true] at hAll'
-          have hMin1 : min (rem' + 2) 1 = 1 := by omega
-          have hFirst : stepMachine H spec
-              (.frozen ctx.jobId ctx.epoch .ring71OuterLab uploader fullBuf.length fullBuf dig)
-              (.verifyStep ctx uploader fullBuf 1) =
-              .stepping ctx.jobId ctx.epoch .ring71OuterLab uploader fullBuf.length ctx fullBuf dig 1 := by
-            dsimp only [stepMachine]
-            have hMax : max 1 1 = 1 := rfl
-            rw [hMax]
-            simp [dig, hParse, hCtx, hTotEq, hMin1, hAll'.1]
-          rw [hFirst]
-          exact run_unit_steps_to_verified H spec ctx.jobId ctx.epoch uploader fullBuf.length
-            ctx fullBuf dig stmt rfl hParse hCtx (rem' + 1) 1 (by omega) (by omega) hAll'.2
-
-/-- Machine invariant tracking the exact relation between any reachable state and `monolithicVerify`. -/
-def MachineInvariant (H : List UInt8 → Digest) (spec : OuterLabVerifierSpec) :
+/-- Reachable state invariant linking every intermediate state back to `monolithicVerify`. -/
+def MachineInvariant (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec) :
     VerifierMachineState → Prop
   | .uninit => True
   | .rejected => True
-  | .uploading jobId epoch _ _ totalLen buf =>
-    0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ buf.length ≤ totalLen ∧
-    jobId < 2 ^ 64 ∧ epoch < 2 ^ 64
-  | .frozen jobId epoch kind _ totalLen buf dig =>
-    0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ buf.length = totalLen ∧
-    jobId < 2 ^ 64 ∧ epoch < 2 ^ 64 ∧
-    dig = hashDomainTagged H ⟨jobId, epoch, kind, buf⟩
-  | .stepping jobId epoch kind _ totalLen ctx buf dig pos =>
-    0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ buf.length = totalLen ∧
-    jobId < 2 ^ 64 ∧ epoch < 2 ^ 64 ∧
-    kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧ ctx.epoch = epoch ∧
-    dig = hashDomainTagged H ⟨jobId, epoch, kind, buf⟩ ∧
-    ∃ stmt, spec.parseStmt buf = some stmt ∧
-      stmt.MatchesContext ctx = true ∧
-      pos < spec.totalUnits stmt buf ∧
-      checkRange (spec.checkUnit stmt buf) 0 pos = true
-  | .verified jobId epoch kind ctx dig =>
-    kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧ ctx.epoch = epoch ∧
-    jobId < 2 ^ 64 ∧ epoch < 2 ^ 64 ∧
+  | .uploading _ _ _ totalLen buf =>
+    0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ buf.length ≤ totalLen
+  | .stepping jobId kind _ totalLen ctx frozenBuf dig tag pos =>
+    0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ frozenBuf.length = totalLen ∧
+    kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
+    dig = hashProofBuf Hbuf ⟨jobId, kind, frozenBuf⟩ ∧
+    tag = hashFrozenTag Htag ⟨ctx.settledRoot, dig, frozenBuf⟩ ∧
+    spec.stmtDigest frozenBuf = some ctx.settledRoot ∧
+    pos < spec.totalUnits frozenBuf ∧
+    checkRange (spec.checkUnit frozenBuf) 0 pos = true
+  | .verified jobId kind ctx dig tag =>
+    kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
     ∃ buf : List UInt8,
-      dig = hashDomainTagged H ⟨jobId, epoch, kind, buf⟩ ∧
+      dig = hashProofBuf Hbuf ⟨jobId, kind, buf⟩ ∧
+      tag = hashFrozenTag Htag ⟨ctx.settledRoot, dig, buf⟩ ∧
       monolithicVerify spec ctx buf = true
 
-/-- Helper lemmas for `if` reduction without deprecated names. -/
-private theorem ite_true_branch {α : Sort _} {c : Prop} [Decidable c] (hc : c) (t e : α) :
-    (if c then t else e) = t := by
-  split
-  · rfl
-  · rename_i hnc; exact False.elim (hnc hc)
-
-private theorem ite_false_branch {α : Sort _} {c : Prop} [Decidable c] (hnc : ¬ c) (t e : α) :
-    (if c then t else e) = e := by
-  split
-  · rename_i hc; exact False.elim (hnc hc)
-  · rfl
-
-/-- **Invariant Preservation Across Every Single Instruction**:
-    Under collision-free `H`, every instruction preserves `MachineInvariant`. -/
-theorem stepMachine_preserves_invariant (H : List UInt8 → Digest) (hCF : CollisionFree H)
-    (spec : OuterLabVerifierSpec) (st : VerifierMachineState) (ix : MachineIx)
-    (hInv : MachineInvariant H spec st) (hBound : IxWellBounded ix) :
-    MachineInvariant H spec (stepMachine H spec st ix) := by
+theorem stepMachine_preserves_invariant (Hbuf Htag : List UInt8 → Digest32)
+    (hTagCF : CollisionFree Htag) (spec : OuterLabVerifierSpec)
+    (st : VerifierMachineState) (ix : MachineIx)
+    (hInv : MachineInvariant Hbuf Htag spec st) :
+    MachineInvariant Hbuf Htag spec (stepMachine Hbuf Htag spec st ix) := by
   cases st with
   | uninit =>
     cases ix with
-    | initBuffer jobId epoch kind uploader totalLen =>
+    | initBuffer jobId kind uploader totalLen =>
       dsimp only [stepMachine]
-      by_cases hCond : 0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ jobId < 2 ^ 64 ∧ epoch < 2 ^ 64
-      · rw [ite_true_branch hCond]
-        exact ⟨hCond.1, hCond.2.1, Nat.zero_le _, hCond.2.2.1, hCond.2.2.2⟩
-      · rw [ite_false_branch hCond]; trivial
+      by_cases hC : 0 < totalLen ∧ totalLen ≤ maxProofBuffer
+      · rw [ite_true_branch hC]; exact ⟨hC.1, hC.2, Nat.zero_le _⟩
+      · rw [ite_false_branch hC]; trivial
     | _ => simp [stepMachine, MachineInvariant]
-  | rejected =>
-    rw [rejected_absorbing]; trivial
-  | verified j e k c d =>
-    rw [verified_terminal_to_rejected]; trivial
-  | uploading jobId epoch kind uploader totalLen buf =>
-    rcases hInv with ⟨hPos, hMax, hBufLe, hJ, hE⟩
+  | rejected => rw [rejected_absorbing]; trivial
+  | verified _ _ _ _ _ => cases ix <;> trivial
+  | uploading jobId kind uploader totalLen buf =>
+    rcases hInv with ⟨hPos, hMax, hLe⟩
     cases ix with
     | appendChunk jId up offset chunk =>
       dsimp only [stepMachine]
-      by_cases hCond : jId = jobId ∧ up = uploader ∧ 0 < chunk.length ∧ chunk.length ≤ maxProofChunk ∧
+      by_cases hC : jId = jobId ∧ up = uploader ∧ 0 < chunk.length ∧ chunk.length ≤ maxProofChunk ∧
           offset = buf.length ∧ buf.length + chunk.length ≤ totalLen
-      · rw [ite_true_branch hCond]
-        refine ⟨hPos, hMax, ?_, hJ, hE⟩
-        rw [List.length_append]
-        exact hCond.2.2.2.2.2
-      · rw [ite_false_branch hCond]; trivial
-    | freezeBuffer jId up =>
-      dsimp only [stepMachine]
-      by_cases hCond : jId = jobId ∧ up = uploader ∧ buf.length = totalLen
-      · rw [ite_true_branch hCond]
-        exact ⟨hPos, hMax, hCond.2.2, hJ, hE, rfl⟩
-      · rw [ite_false_branch hCond]; trivial
-    | _ => simp [stepMachine, MachineInvariant]
-  | frozen jobId epoch kind uploader totalLen buf dig =>
-    rcases hInv with ⟨hPos, hMax, hLenEq, hJ, hE, hDig⟩
-    cases ix with
+      · rw [ite_true_branch hC]
+        exact ⟨hPos, hMax, by rw [List.length_append]; exact hC.2.2.2.2.2⟩
+      · rw [ite_false_branch hC]; trivial
     | verifyStep ctx up liveBuf workBudget =>
-      have hBufLt : buf.length < 2 ^ 64 := by
-        have := maxProofBuffer_lt_u64; omega
-      by_cases hSame : liveBuf = buf
-      · subst hSame
-        dsimp only [stepMachine]
-        by_cases hGuard : up = uploader ∧ kind = .ring71OuterLab ∧
-            ctx.jobId = jobId ∧ ctx.epoch = epoch ∧
-            hashDomainTagged H ⟨jobId, epoch, kind, liveBuf⟩ = dig
-        · rw [ite_true_branch hGuard]
-          cases hParse : spec.parseStmt liveBuf with
-          | none => trivial
-          | some stmt =>
-            dsimp only []
-            by_cases hCtx : stmt.MatchesContext ctx = true
-            · rw [ite_true_branch hCtx]
-              by_cases hChk : checkRange (spec.checkUnit stmt liveBuf) 0
-                  (min (spec.totalUnits stmt liveBuf) (max 1 workBudget)) = true
-              · rw [ite_true_branch hChk]
-                by_cases hDone : min (spec.totalUnits stmt liveBuf) (max 1 workBudget) =
-                    spec.totalUnits stmt liveBuf
-                · rw [ite_true_branch hDone]
-                  refine ⟨hGuard.2.1, hGuard.2.2.1, hGuard.2.2.2.1, hJ, hE, liveBuf, hDig, ?_⟩
-                  unfold monolithicVerify
-                  have hPosL : 0 < liveBuf.length := by omega
-                  have hMaxL : liveBuf.length ≤ maxProofBuffer := by omega
-                  have hChkAll : checkRange (spec.checkUnit stmt liveBuf) 0
-                      (spec.totalUnits stmt liveBuf) = true := by
-                    rwa [hDone] at hChk
-                  simp [hPosL, hMaxL, hParse, hCtx, hChkAll]
-                · rw [ite_false_branch hDone]
-                  have hStepLt : min (spec.totalUnits stmt liveBuf) (max 1 workBudget) <
-                      spec.totalUnits stmt liveBuf := by
-                    have hLe := Nat.min_le_left (spec.totalUnits stmt liveBuf) (max 1 workBudget)
-                    omega
-                  exact ⟨hPos, hMax, hLenEq, hJ, hE, hGuard.2.1, hGuard.2.2.1, hGuard.2.2.2.1,
-                    hDig, stmt, hParse, hCtx, hStepLt, hChk⟩
-              · rw [ite_false_branch hChk]; trivial
-            · rw [ite_false_branch hCtx]; trivial
-        · rw [ite_false_branch hGuard]; trivial
-      · rw [rejects_post_freeze_buffer_mutation H hCF spec hDig hJ hE hBufLt hBound hSame]
-        trivial
+      dsimp only [stepMachine]
+      by_cases hG : up = uploader ∧ kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
+          buf.length = totalLen ∧ liveBuf = buf ∧ spec.stmtDigest liveBuf = some ctx.settledRoot
+      · rw [ite_true_branch hG]
+        by_cases hChk : checkRange (spec.checkUnit liveBuf) 0
+            (min (spec.totalUnits liveBuf) (max 1 workBudget)) = true
+        · rw [ite_true_branch hChk]
+          by_cases hDone : min (spec.totalUnits liveBuf) (max 1 workBudget) = spec.totalUnits liveBuf
+          · rw [ite_true_branch hDone]
+            refine ⟨hG.2.1, hG.2.2.1, liveBuf, rfl, rfl, ?_⟩
+            unfold monolithicVerify
+            have hLenPos : 0 < liveBuf.length := by rw [hG.2.2.2.2.1, hG.2.2.2.1]; exact hPos
+            have hLenMax : liveBuf.length ≤ maxProofBuffer := by rw [hG.2.2.2.2.1, hG.2.2.2.1]; exact hMax
+            have hAll : checkRange (spec.checkUnit liveBuf) 0 (spec.totalUnits liveBuf) = true := by
+              rwa [hDone] at hChk
+            simp [hLenPos, hLenMax, hG.2.2.2.2.2, hAll]
+          · rw [ite_false_branch hDone]
+            have hLt : min (spec.totalUnits liveBuf) (max 1 workBudget) < spec.totalUnits liveBuf := by
+              have := Nat.min_le_left (spec.totalUnits liveBuf) (max 1 workBudget); omega
+            exact ⟨hPos, hMax, by rw [hG.2.2.2.2.1, hG.2.2.2.1], hG.2.1, hG.2.2.1, rfl, rfl,
+              hG.2.2.2.2.2, hLt, hChk⟩
+        · rw [ite_false_branch hChk]; trivial
+      · rw [ite_false_branch hG]; trivial
     | _ => simp [stepMachine, MachineInvariant]
-  | stepping jobId epoch kind uploader totalLen ctx buf dig pos =>
-    rcases hInv with ⟨hPos, hMax, hLenEq, hJ, hE, hKind, hCtxJ, hCtxE, hDig,
-      stmt, hParse, hCtx, hPosLt, hChkPre⟩
+  | stepping jobId kind uploader totalLen ctx frozenBuf dig tag pos =>
+    rcases hInv with ⟨hPos, hMax, hLenEq, hKind, hCtxJ, hDig, hTag, hStmt, hPosLt, hChkPre⟩
     cases ix with
     | verifyStep ctx' up liveBuf workBudget =>
-      have hBufLt : buf.length < 2 ^ 64 := by
-        have := maxProofBuffer_lt_u64; omega
-      by_cases hSame : liveBuf = buf
-      · subst hSame
+      by_cases hSame : ctx'.settledRoot = ctx.settledRoot ∧ liveBuf = frozenBuf
+      · rcases hSame with ⟨hRootEq, hBufEq⟩
+        subst hBufEq
         dsimp only [stepMachine]
-        by_cases hGuard : up = uploader ∧ kind = .ring71OuterLab ∧ ctx' = ctx ∧
-            hashDomainTagged H ⟨jobId, epoch, kind, liveBuf⟩ = dig
-        · rw [ite_true_branch hGuard, hParse]
-          dsimp only []
-          rw [ite_true_branch hCtx, ite_true_branch hPosLt]
-          by_cases hChkRun : checkRange (spec.checkUnit stmt liveBuf) pos
-              (min (spec.totalUnits stmt liveBuf - pos) (max 1 workBudget)) = true
-          · rw [ite_true_branch hChkRun]
-            have hCombined : checkRange (spec.checkUnit stmt liveBuf) 0
-                (pos + min (spec.totalUnits stmt liveBuf - pos) (max 1 workBudget)) = true := by
-              rw [checkRange_add, Nat.zero_add, hChkPre, hChkRun]; rfl
-            by_cases hDone : pos + min (spec.totalUnits stmt liveBuf - pos) (max 1 workBudget) =
-                spec.totalUnits stmt liveBuf
+        by_cases hG : up = uploader ∧ kind = .ring71OuterLab ∧ ctx'.jobId = jobId ∧
+            hashFrozenTag Htag ⟨ctx'.settledRoot, dig, liveBuf⟩ = tag
+        · rw [ite_true_branch hG, ite_true_branch hPosLt]
+          by_cases hRun : checkRange (spec.checkUnit liveBuf) pos
+              (min (spec.totalUnits liveBuf - pos) (max 1 workBudget)) = true
+          · rw [ite_true_branch hRun]
+            have hComb : checkRange (spec.checkUnit liveBuf) 0
+                (pos + min (spec.totalUnits liveBuf - pos) (max 1 workBudget)) = true := by
+              rw [checkRange_add, Nat.zero_add, hChkPre, hRun]; rfl
+            by_cases hDone : pos + min (spec.totalUnits liveBuf - pos) (max 1 workBudget) =
+                spec.totalUnits liveBuf
             · rw [ite_true_branch hDone]
-              refine ⟨hKind, hCtxJ, hCtxE, hJ, hE, liveBuf, hDig, ?_⟩
-              unfold monolithicVerify
-              have hPosL : 0 < liveBuf.length := by omega
-              have hMaxL : liveBuf.length ≤ maxProofBuffer := by omega
-              have hChkAll : checkRange (spec.checkUnit stmt liveBuf) 0
-                  (spec.totalUnits stmt liveBuf) = true := by
-                rwa [hDone] at hCombined
-              simp [hPosL, hMaxL, hParse, hCtx, hChkAll]
+              refine ⟨hKind, hG.2.2.1, liveBuf, hDig, ?_, ?_⟩
+              · rw [hRootEq]; exact hTag
+              · unfold monolithicVerify
+                have hLenPos : 0 < liveBuf.length := by omega
+                have hLenMax : liveBuf.length ≤ maxProofBuffer := by omega
+                have hAll : checkRange (spec.checkUnit liveBuf) 0 (spec.totalUnits liveBuf) = true := by
+                  rwa [hDone] at hComb
+                simp [hLenPos, hLenMax, hRootEq, hStmt, hAll]
             · rw [ite_false_branch hDone]
-              have hNextLt : pos + min (spec.totalUnits stmt liveBuf - pos) (max 1 workBudget) <
-                  spec.totalUnits stmt liveBuf := by
-                have hLe := Nat.min_le_left (spec.totalUnits stmt liveBuf - pos) (max 1 workBudget)
-                omega
-              exact ⟨hPos, hMax, hLenEq, hJ, hE, hKind, hCtxJ, hCtxE, hDig,
-                stmt, hParse, hCtx, hNextLt, hCombined⟩
-          · rw [ite_false_branch hChkRun]; trivial
-        · rw [ite_false_branch hGuard]; trivial
-      · rw [rejects_stepping_buffer_mutation H hCF spec hDig hJ hE hBufLt hBound hSame]
+              have hNextLt : pos + min (spec.totalUnits liveBuf - pos) (max 1 workBudget) <
+                  spec.totalUnits liveBuf := by
+                have := Nat.min_le_left (spec.totalUnits liveBuf - pos) (max 1 workBudget); omega
+              exact ⟨hPos, hMax, hLenEq, hKind, hG.2.2.1, hDig, by rw [hRootEq]; exact hTag,
+                by rw [hRootEq]; exact hStmt, hNextLt, hComb⟩
+          · rw [ite_false_branch hRun]; trivial
+        · rw [ite_false_branch hG]; trivial
+      · have hMut : ctx'.settledRoot ≠ ctx.settledRoot ∨ liveBuf ≠ frozenBuf := by
+          by_cases hr : ctx'.settledRoot = ctx.settledRoot
+          · right; intro hb; exact hSame ⟨hr, hb⟩
+          · left; exact hr
+        rw [rejects_post_freeze_buffer_mutation Hbuf Htag hTagCF spec hTag hMut]
         trivial
     | _ => simp [stepMachine, MachineInvariant]
 
-theorem runMachine_preserves_invariant (H : List UInt8 → Digest) (hCF : CollisionFree H)
-    (spec : OuterLabVerifierSpec) :
+theorem runMachine_preserves_invariant (Hbuf Htag : List UInt8 → Digest32)
+    (hTagCF : CollisionFree Htag) (spec : OuterLabVerifierSpec) :
     ∀ (ixs : List MachineIx) (st : VerifierMachineState),
-      MachineInvariant H spec st →
-      (∀ ix ∈ ixs, IxWellBounded ix) →
-      MachineInvariant H spec (runMachine H spec st ixs)
-  | [], _, hInv, _ => hInv
-  | ix :: rest, st, hInv, hB =>
-    runMachine_preserves_invariant H hCF spec rest (stepMachine H spec st ix)
-      (stepMachine_preserves_invariant H hCF spec st ix hInv (hB ix (List.mem_cons_self ..)))
-      (fun x hx => hB x (List.mem_cons_of_mem _ hx))
+      MachineInvariant Hbuf Htag spec st →
+      MachineInvariant Hbuf Htag spec (runMachine Hbuf Htag spec st ixs)
+  | [], _, hInv => hInv
+  | ix :: rest, st, hInv =>
+    runMachine_preserves_invariant Hbuf Htag hTagCF spec rest (stepMachine Hbuf Htag spec st ix)
+      (stepMachine_preserves_invariant Hbuf Htag hTagCF spec st ix hInv)
 
-/-- **Soundness (`chunked_reaches_verified_implies_monolithic`)**:
-    For ANY sequence of instructions `ixs` (with arbitrary chunk sizes, arbitrary step budgets,
-    and even adversarial interleaving attempts!), if `runMachine H spec .uninit ixs` reaches
-    `.verified jobId epoch kind ctx dig`, then there exists an underlying reassembled buffer `buf`
-    committed by `dig` that passes the full `monolithicVerify spec ctx buf = true`! -/
-theorem chunked_reaches_verified_implies_monolithic (H : List UInt8 → Digest) (hCF : CollisionFree H)
-    (spec : OuterLabVerifierSpec) (ixs : List MachineIx)
-    (hBound : ∀ ix ∈ ixs, IxWellBounded ix)
-    {jobId epoch : Nat} {kind : ProofKind} {ctx : JobContext} {dig : Digest}
-    (hVer : runMachine H spec .uninit ixs = .verified jobId epoch kind ctx dig) :
-    kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧ ctx.epoch = epoch ∧
-    ∃ buf : List UInt8,
-      dig = hashDomainTagged H ⟨jobId, epoch, kind, buf⟩ ∧
-      monolithicVerify spec ctx buf = true := by
-  have hInv := runMachine_preserves_invariant H hCF spec ixs .uninit trivial hBound
-  rw [hVer] at hInv
-  rcases hInv with ⟨hKind, hJ, hE, _, _, buf, hDig, hMono⟩
-  exact ⟨hKind, hJ, hE, buf, hDig, hMono⟩
-
-/-- **Apex Theorem 1A — Chunked-to-Monolithic Biconditional Equivalence (`chunked_verify_iff_monolithic`)**:
-    For any well-bounded `ctx : JobContext` and `uploader : Nat`, there exists a valid multi-tx
-    execution reaching `.verified` with digest `dig = hashDomainTagged H ⟨ctx.jobId, ctx.epoch, .ring71OuterLab, buf⟩`
-    **if and only if** `monolithicVerify spec ctx buf = true`! -/
-theorem chunked_verify_iff_monolithic (H : List UInt8 → Digest) (hCF : CollisionFree H)
-    (spec : OuterLabVerifierSpec) (ctx : JobContext) (uploader : Nat) (buf : List UInt8)
-    (hIds : ctx.jobId < 2 ^ 64 ∧ ctx.epoch < 2 ^ 64)
-    (hBufLt : buf.length < 2 ^ 64) :
+/-- **Apex Theorem 1C — Chunked-to-Monolithic Equivalence (`chunked_verify_iff_monolithic`)**:
+    Under collision-free `Hbuf` and `Htag`, a multi-tx execution over arbitrary valid chunk
+    boundaries (`≤ 960 B`) and step budgets (`≥ 1`) reaches `.verified` with the sealed
+    `(bufferDigest, frozenTag)` for `(ctx, buf)` **if and only if** `monolithicVerify spec ctx buf = true`! -/
+theorem chunked_verify_iff_monolithic (Hbuf Htag : List UInt8 → Digest32)
+    (hBufCF : CollisionFree Hbuf) (hTagCF : CollisionFree Htag)
+    (spec : OuterLabVerifierSpec) (ctx : JobVerifyContext) (uploader : Digest32) (buf : List UInt8) :
+    let dig := hashProofBuf Hbuf ⟨ctx.jobId, .ring71OuterLab, buf⟩
+    let tag := hashFrozenTag Htag ⟨ctx.settledRoot, dig, buf⟩
     (∃ ixs : List MachineIx,
-      (∀ ix ∈ ixs, IxWellBounded ix) ∧
-      runMachine H spec .uninit ixs =
-        .verified ctx.jobId ctx.epoch .ring71OuterLab ctx
-          (hashDomainTagged H ⟨ctx.jobId, ctx.epoch, .ring71OuterLab, buf⟩)) ↔
+      runMachine Hbuf Htag spec .uninit ixs = .verified ctx.jobId .ring71OuterLab ctx dig tag) ↔
     monolithicVerify spec ctx buf = true := by
+  intro dig tag
   constructor
-  · rintro ⟨ixs, hBound, hRun⟩
-    rcases chunked_reaches_verified_implies_monolithic H hCF spec ixs hBound hRun with
-      ⟨_, _, _, buf', hDigEq, hMono'⟩
-    have hMonoCopy := hMono'
-    unfold monolithicVerify at hMonoCopy
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at hMonoCopy
-    have hBuf'Lt : buf'.length < 2 ^ 64 := by
-      have := maxProofBuffer_lt_u64; omega
-    have hEncEq := hCF _ _ hDigEq.symm
-    have hTagEq := encodeDomainTagged_injective
-      ⟨hIds.1, hIds.2, hBuf'Lt⟩ ⟨hIds.1, hIds.2, hBufLt⟩ hEncEq
-    have hEqBuf : buf' = buf := congrArg DomainTaggedBuffer.payload hTagEq
-    rwa [← hEqBuf]
+  · rintro ⟨ixs, hRun⟩
+    have hInv := runMachine_preserves_invariant Hbuf Htag hTagCF spec ixs .uninit trivial
+    rw [hRun] at hInv
+    rcases hInv with ⟨_, _, buf', hDigEq, _, hMono'⟩
+    have hEncEq := hBufCF _ _ hDigEq.symm
+    have hStructEq := encodeProofBufPreimage_injective hEncEq
+    have hBufEq : buf' = buf := congrArg ProofBufPreimage.payload hStructEq
+    rwa [← hBufEq]
   · intro hMono
-    rcases monolithic_valid_admits_chunked_trace H spec ctx uploader buf hIds hBufLt hMono with
-      ⟨stepIxs, _, _, hBound, hRun⟩
-    exact ⟨_, hBound, hRun⟩
+    unfold monolithicVerify at hMono
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hMono
+    rcases hMono with ⟨⟨⟨hPosLen, hMaxLen⟩, hStmt⟩, hAllUnits⟩
+    let chunks := sliceIntoChunks maxProofChunk buf
+    have hFlat : flattenChunks chunks = buf := flatten_sliceAux (by decide) buf.length buf (Nat.le_refl _)
+    have hValidC : ValidChunks chunks := validChunks_sliceAux buf.length buf
+    let tot := spec.totalUnits buf
+    have hTotPos : 0 < tot := spec.totalUnits_pos buf
+    refine ⟨[.initBuffer ctx.jobId .ring71OuterLab uploader buf.length] ++
+            buildAppendIxs ctx.jobId uploader 0 chunks ++
+            List.replicate tot (.verifyStep ctx uploader buf 1), ?_⟩
+    rw [runMachine_append, runMachine_append]
+    have hInit : runMachine Hbuf Htag spec .uninit
+        [.initBuffer ctx.jobId .ring71OuterLab uploader buf.length] =
+        .uploading ctx.jobId .ring71OuterLab uploader buf.length [] := by
+      dsimp only [runMachine, stepMachine]
+      simp [hPosLen, hMaxLen]
+    rw [hInit]
+    have hUp := run_buildAppendIxs_exact Hbuf Htag spec ctx.jobId uploader buf.length
+      .ring71OuterLab chunks [] hValidC (by simp [hFlat])
+    simp only [List.length_nil, List.nil_append, hFlat] at hUp
+    rw [hUp]
+    cases hTotCases : tot with
+    | zero => omega
+    | succ rem =>
+      rw [List.replicate_succ, runMachine]
+      cases rem with
+      | zero =>
+        have hTotEq : spec.totalUnits buf = 1 := hTotCases
+        have hChk1 : checkRange (spec.checkUnit buf) 0 1 = true := by
+          simpa [tot, hTotCases] using hAllUnits
+        have hFirst : stepMachine Hbuf Htag spec
+            (.uploading ctx.jobId .ring71OuterLab uploader buf.length buf)
+            (.verifyStep ctx uploader buf 1) =
+            .verified ctx.jobId .ring71OuterLab ctx dig tag := by
+          dsimp only [stepMachine]
+          have hMax : max 1 1 = 1 := rfl
+          rw [hMax]
+          simp [hStmt, hTotEq, hChk1, dig, tag]
+        rw [hFirst]; rfl
+      | succ rem' =>
+        have hTotEq : spec.totalUnits buf = rem' + 2 := hTotCases
+        have hSplit : rem' + 2 = 1 + (rem' + 1) := by omega
+        have hAll' : checkRange (spec.checkUnit buf) 0 (1 + (rem' + 1)) = true := by
+          rw [← hSplit]; simpa [tot, hTotCases] using hAllUnits
+        rw [checkRange_add, Bool.and_eq_true] at hAll'
+        have hMin1 : min (rem' + 2) 1 = 1 := by omega
+        have hFirst : stepMachine Hbuf Htag spec
+            (.uploading ctx.jobId .ring71OuterLab uploader buf.length buf)
+            (.verifyStep ctx uploader buf 1) =
+            .stepping ctx.jobId .ring71OuterLab uploader buf.length ctx buf dig tag 1 := by
+          dsimp only [stepMachine]
+          have hMax : max 1 1 = 1 := rfl
+          rw [hMax]
+          simp [hStmt, hTotEq, hMin1, hAll'.1, dig, tag]
+        rw [hFirst]
+        exact run_unit_steps_to_verified Hbuf Htag spec ctx.jobId uploader buf.length ctx buf
+          dig tag rfl rfl (rem' + 1) 1 (by omega) (by omega) hAll'.2
 
-/-! ## 6. No Cross-Job / Cross-Slot / Cross-Payload Replay -/
+/-! ## 6. Cross-Job & Domain-Separated Replay Rejection (`rejects_cross_job_replay`) -/
 
-/-- **No Cross-Job or Cross-Slot Replay (`monolithic_unique_job_context`)**:
-    A proof buffer valid for `ctx₁ = (jobId₁, epoch₁, promptHash₁, responseHash₁)` NEVER passes
-    monolithic verification for ANY distinct `ctx₂ ≠ ctx₁`! -/
-theorem monolithic_unique_job_context (spec : OuterLabVerifierSpec)
-    {ctx₁ ctx₂ : JobContext} {buf : List UInt8}
-    (h₁ : monolithicVerify spec ctx₁ buf = true)
-    (h₂ : monolithicVerify spec ctx₂ buf = true) :
-    ctx₁ = ctx₂ := by
-  unfold monolithicVerify at h₁ h₂
-  simp only [Bool.and_eq_true] at h₁ h₂
-  cases hParse : spec.parseStmt buf with
-  | none => rw [hParse] at h₁; cases h₁.2
-  | some stmt =>
-    rw [hParse] at h₁ h₂
-    simp only [Bool.and_eq_true, StatementHeader.MatchesContext, decide_eq_true_eq] at h₁ h₂
-    rcases h₁.2.1 with ⟨hj1, he1, hp1, hr1⟩
-    rcases h₂.2.1 with ⟨hj2, he2, hp2, hr2⟩
-    cases ctx₁; cases ctx₂
-    simp only at hj1 he1 hp1 hr1 hj2 he2 hp2 hr2
-    subst hj1; subst he1; subst hp1; subst hr1
-    subst hj2; subst he2; subst hp2; subst hr2
-    rfl
-
-/-- **Apex Theorem 1C — Cross-Job & Cross-Response Replay Rejection (`rejects_cross_job_replay`)**:
-    Under collision-free `H`, if `buf` reaches `.verified` for `ctx₁` (`(jobId₁, epoch₁, promptHash₁, responseHash₁)`),
-    then NO sequence of instructions over `buf` can ever reach `.verified` for ANY distinct
-    `ctx₂ ≠ ctx₁` (e.g. a different `jobId`, different `epoch`/slot, or mutated `promptHash` / `responseHash`)! -/
-theorem rejects_cross_job_replay (H : List UInt8 → Digest) (hCF : CollisionFree H)
+/-- **Apex Theorem 1D — Cross-Job & Cross-Root Replay Rejection (`rejects_cross_job_replay`)**:
+    Under collision-free `Hbuf` and `Htag`:
+    1. A single `VerifyStateHeader` (`bufferDigest`) + `frozenTag` sealed for `(jobId₁, settledRoot₁, buf)`
+       NEVER validates under ANY distinct `jobId₂ ≠ jobId₁` (domain-separated `bufferDigest`!) OR
+       ANY distinct `settledRoot₂ ≠ settledRoot₁` (`stmtDigest` + `frozenTag`!);
+    2. Even with fresh `VerifyState` initialization, no buffer verified for `settledRoot₁` can ever
+       reach `.verified` for ANY distinct `settledRoot₂ ≠ settledRoot₁`! -/
+theorem rejects_cross_job_replay (Hbuf Htag : List UInt8 → Digest32)
+    (hBufCF : CollisionFree Hbuf) (hTagCF : CollisionFree Htag)
     (spec : OuterLabVerifierSpec)
-    {ctx₁ ctx₂ : JobContext} {uploader₁ uploader₂ : Nat} {buf : List UInt8}
-    (hIds₁ : ctx₁.jobId < 2 ^ 64 ∧ ctx₁.epoch < 2 ^ 64)
-    (hIds₂ : ctx₂.jobId < 2 ^ 64 ∧ ctx₂.epoch < 2 ^ 64)
-    (hBufLt : buf.length < 2 ^ 64)
-    (hNe : ctx₁ ≠ ctx₂)
-    {ixs₁ : List MachineIx}
-    (hB₁ : ∀ ix ∈ ixs₁, IxWellBounded ix)
-    (hVer₁ : runMachine H spec .uninit ixs₁ =
-      .verified ctx₁.jobId ctx₁.epoch .ring71OuterLab ctx₁
-        (hashDomainTagged H ⟨ctx₁.jobId, ctx₁.epoch, .ring71OuterLab, buf⟩)) :
-    ¬ ∃ ixs₂ : List MachineIx,
-      (∀ ix ∈ ixs₂, IxWellBounded ix) ∧
-      runMachine H spec .uninit ixs₂ =
-        .verified ctx₂.jobId ctx₂.epoch .ring71OuterLab ctx₂
-          (hashDomainTagged H ⟨ctx₂.jobId, ctx₂.epoch, .ring71OuterLab, buf⟩) := by
-  have hMono₁ := (chunked_verify_iff_monolithic H hCF spec ctx₁ uploader₁ buf hIds₁ hBufLt).mp
-    ⟨ixs₁, hB₁, hVer₁⟩
-  intro hEx₂
-  have hMono₂ := (chunked_verify_iff_monolithic H hCF spec ctx₂ uploader₂ buf hIds₂ hBufLt).mp hEx₂
-  exact hNe (monolithic_unique_job_context spec hMono₁ hMono₂)
+    (ctx₁ ctx₂ : JobVerifyContext) (uploader₁ uploader₂ : Digest32) (buf : List UInt8) :
+    let dig₁ := hashProofBuf Hbuf ⟨ctx₁.jobId, .ring71OuterLab, buf⟩
+    let tag₁ := hashFrozenTag Htag ⟨ctx₁.settledRoot, dig₁, buf⟩
+    let dig₂ := hashProofBuf Hbuf ⟨ctx₂.jobId, .ring71OuterLab, buf⟩
+    let tag₂ := hashFrozenTag Htag ⟨ctx₂.settledRoot, dig₂, buf⟩
+    -- (1) Distinct jobIds produce strictly distinct `bufferDigest`s (cross-job PDA digest separation):
+    (ctx₁.jobId ≠ ctx₂.jobId → dig₁ ≠ dig₂) ∧
+    -- (2) Distinct `(jobId, settledRoot)` contexts produce strictly distinct `frozenTag` trailers:
+    (ctx₁ ≠ ctx₂ → tag₁ ≠ tag₂) ∧
+    -- (3) No proof verified for `settledRoot₁` can verify for ANY distinct `settledRoot₂`:
+    (ctx₁.settledRoot ≠ ctx₂.settledRoot →
+      (∃ ixs₁, runMachine Hbuf Htag spec .uninit ixs₁ =
+        .verified ctx₁.jobId .ring71OuterLab ctx₁ dig₁ tag₁) →
+      ¬ ∃ ixs₂, runMachine Hbuf Htag spec .uninit ixs₂ =
+        .verified ctx₂.jobId .ring71OuterLab ctx₂ dig₂ tag₂) := by
+  intro dig₁ tag₁ dig₂ tag₂
+  refine ⟨?_, ?_, ?_⟩
+  · intro hNeJ hEqDig
+    have hStruct := encodeProofBufPreimage_injective (hBufCF _ _ hEqDig)
+    exact hNeJ (congrArg ProofBufPreimage.jobId hStruct)
+  · intro hNeCtx hEqTag
+    have hTagStruct := encodeFrozenTagPreimage_injective (hTagCF _ _ hEqTag)
+    have hRootEq : ctx₁.settledRoot = ctx₂.settledRoot :=
+      congrArg FrozenTagPreimage.settledRoot hTagStruct
+    have hDigEq : dig₁ = dig₂ := congrArg FrozenTagPreimage.bufferDigest hTagStruct
+    have hBufStruct := encodeProofBufPreimage_injective (hBufCF _ _ hDigEq)
+    have hJobEq : ctx₁.jobId = ctx₂.jobId := congrArg ProofBufPreimage.jobId hBufStruct
+    cases ctx₁; cases ctx₂
+    simp only at hRootEq hJobEq
+    subst hRootEq; subst hJobEq
+    exact hNeCtx rfl
+  · intro hNeRoot hEx₁ hEx₂
+    have hMono₁ := (chunked_verify_iff_monolithic Hbuf Htag hBufCF hTagCF spec ctx₁ uploader₁ buf).mp hEx₁
+    have hMono₂ := (chunked_verify_iff_monolithic Hbuf Htag hBufCF hTagCF spec ctx₂ uploader₂ buf).mp hEx₂
+    unfold monolithicVerify at hMono₁ hMono₂
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hMono₁ hMono₂
+    have hEqSome : some ctx₁.settledRoot = some ctx₂.settledRoot :=
+      hMono₁.1.2.symm.trans hMono₂.1.2
+    injection hEqSome with hRootEq
+    exact hNeRoot hRootEq
 
-/-- info: 'Dreggference.OuterLabState.chunked_verify_iff_monolithic' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+/-! ## 7. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
+
+/-- info: 'Dreggference.OuterLabState.proofBufferHeader_encoded_length' depends on axioms: [propext] -/
 #guard_msgs in
-#print axioms chunked_verify_iff_monolithic
+#print axioms proofBufferHeader_encoded_length
+
+/-- info: 'Dreggference.OuterLabState.verifyStateHeader_encoded_length' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms verifyStateHeader_encoded_length
+
+/-- info: 'Dreggference.OuterLabState.verifyStateHeader_trailing_digest' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms verifyStateHeader_trailing_digest
+
+/-- info: 'Dreggference.OuterLabState.verifyStateHeader_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms verifyStateHeader_injective
+
+/-- info: 'Dreggference.OuterLabState.resumed_state_slice_length' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms resumed_state_slice_length
+
+/-- info: 'Dreggference.OuterLabState.encodeProofBufPreimage_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms encodeProofBufPreimage_injective
+
+/-- info: 'Dreggference.OuterLabState.encodeFrozenTagPreimage_injective' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms encodeFrozenTagPreimage_injective
 
 /-- info: 'Dreggference.OuterLabState.rejects_post_freeze_buffer_mutation' depends on axioms: [propext,
  Classical.choice,
@@ -1092,6 +955,10 @@ theorem rejects_cross_job_replay (H : List UInt8 → Digest) (hCF : CollisionFre
 /-- info: 'Dreggference.OuterLabState.unfrozen_t_reread_admits_toctou_forgery' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms unfrozen_t_reread_admits_toctou_forgery
+
+/-- info: 'Dreggference.OuterLabState.chunked_verify_iff_monolithic' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms chunked_verify_iff_monolithic
 
 /-- info: 'Dreggference.OuterLabState.rejects_cross_job_replay' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
