@@ -15,7 +15,7 @@
 //!
 //! * Secret-bearing slots (`BdozGf2128BatchDot`) and audited `try_new()` / `try_new_audited()`
 //!   constructors require the full evidence in [`VulkanDeviceInfo::secret_slot_audit`].
-//!   [`VulkanSpirvBackend::try_new_portability`] enables public-data kernels on Wave32 portability
+//!   [`VulkanSpirvBackend::try_new_portability`] enables public-data kernels on Vulkan portability
 //!   drivers (such as Apple Silicon `libMoltenVK.dylib`) while keeping `BdozGf2128BatchDot` and
 //!   audited V5 receipts gated behind `secret_slots_audited`.
 //! * GPU execution is strict by default: fallible/pinned methods return errors and legacy
@@ -88,6 +88,8 @@ pub enum VulkanError {
     NoDiscreteGpuFound,
     /// Hardware GPU does not advertise `VkPhysicalDeviceFeatures::shaderInt64`.
     MissingShaderInt64,
+    /// QSAG_VK_DEVICE must name a numeric index from the system loader.
+    InvalidDeviceIndex,
     /// Physical device exposes no compute-capable queue family.
     NoComputeQueueFamily,
     /// Physical device exposes no memory heap matching required buffer property flags.
@@ -127,6 +129,7 @@ impl core::fmt::Display for VulkanError {
             Self::NoDiscreteGpuFound => {
                 f.write_str("no compatible hardware Vulkan GPU physical device found")
             }
+            Self::InvalidDeviceIndex => f.write_str("QSAG_VK_DEVICE must be a listed device index"),
             Self::MissingShaderInt64 => {
                 f.write_str("hardware Vulkan GPU does not support `shaderInt64`")
             }
@@ -168,7 +171,7 @@ pub struct PipelineTelemetry {
 }
 
 impl PipelineTelemetry {
-    /// The pipeline gate every kernel passes before the engine exists: the driver must
+    /// To qualify for secret inputs and audited receipts, the driver must
     /// report zero private scratch memory and zero spilled registers. A statistic the driver
     /// did not report (`None`) is a failure, never an implicit zero, so a driver without
     /// `VK_KHR_pipeline_executable_properties` (every field `None`) cannot pass.
@@ -199,6 +202,8 @@ pub struct VulkanDeviceInfo {
     pub(crate) name_bytes: [u8; 256],
     pub(crate) name_len: usize,
     pub max_compute_shared_memory_size: u32,
+    /// Physical-device default; executable-specific evidence is recorded in `pipelines`.
+    pub default_compute_subgroup_size: Option<u32>,
     pub wave32_required: bool,
     pub pipelines: [PipelineTelemetry; KernelSlot::COUNT],
     pub vendor_id: u32,
@@ -238,7 +243,7 @@ impl VulkanDeviceInfo {
     }
 
     /// True iff every compute pipeline reports `subgroup_size == Some(32)` (Wave32 /
-    /// Apple GPU 32-lane SIMD-group width), which our subgroup-shuffle shaders assume.
+    /// Apple GPU 32-lane SIMD-group width).
     pub fn wave32_subgroup_confirmed(&self) -> bool {
         self.pipelines
             .iter()
@@ -252,6 +257,9 @@ impl VulkanDeviceInfo {
     ///
     /// These are compiler reports, not a constant-time or physical side-channel proof.
     pub fn secret_slot_audit(&self) -> Result<(), VulkanError> {
+        if self.device_type == 4 {
+            return Err(VulkanError::PipelineAuditFailed("software device"));
+        }
         if !self.wave32_required {
             return Err(VulkanError::PipelineAuditFailed(
                 "subgroup size 32 was not required at pipeline creation",
@@ -335,6 +343,10 @@ impl core::fmt::Debug for VulkanDeviceInfo {
             .field("driver_version", &self.driver_version)
             .field("api_version", &self.api_version)
             .field("device_type", &self.device_type)
+            .field(
+                "default_compute_subgroup_size",
+                &self.default_compute_subgroup_size,
+            )
             .field("max_push_constants_size", &self.max_push_constants_size)
             .field("max_storage_buffer_range", &self.max_storage_buffer_range)
             .field(
@@ -408,8 +420,8 @@ pub struct VulkanSpirvBackend {
         target_pointer_width = "64"
     ))]
     secret_slots_audited: bool,
-    /// Set only by [`Self::try_new_portability`] when Wave32 subgroup width is confirmed on a
-    /// portability driver (e.g. macOS Apple Silicon `libMoltenVK.dylib`). Never unlocks
+    /// Set only by [`Self::try_new_portability`] when public shaders meet the device limits.
+    /// This flag alone never unlocks
     /// `BdozGf2128BatchDot` or audited V5 prover receipts.
     #[cfg(all(
         feature = "std",
@@ -487,7 +499,7 @@ const fn secret_slot_gate(audited: bool, slot: KernelSlot) -> Result<(), AccelEr
 }
 
 /// Gate for public-data slots: requires either full `secret_slots_audited` or explicit
-/// Wave32-confirmed `portability_public_enabled` (`try_new_portability`).
+/// `portability_public_enabled` (`try_new_portability`).
 #[cfg(all(
     feature = "std",
     any(target_os = "linux", target_os = "macos"),
@@ -535,7 +547,7 @@ fn gpu_or_explicit_cpu_fallback<S: ?Sized>(
 }
 
 impl VulkanSpirvBackend {
-    /// Runtime library search paths probed on macOS (`libvulkan.1.dylib` loader and `libMoltenVK.dylib`).
+    /// Default Homebrew candidates. An explicit absolute `VULKAN_SDK` is tried first.
     pub const fn macos_library_search_paths() -> [&'static str; 2] {
         [
             "/opt/homebrew/lib/libvulkan.1.dylib",
@@ -578,15 +590,20 @@ impl VulkanSpirvBackend {
         }
     }
 
-    /// Discover a hardware Vulkan or `VK_KHR_portability_subset` GPU (such as Apple Silicon
-    /// unified-memory GPUs via `libMoltenVK.dylib`) with `shaderInt64` and confirmed 32-lane
-    /// subgroup width (`subgroupSize == 32`).
-    ///
-    /// If the driver also reports full zero-scratch / zero-spill `VK_KHR_pipeline_executable_properties`
-    /// telemetry (e.g. Linux Mesa RADV), `secret_slots_audited()` is `true` and all kernels and
-    /// audited V5 receipts are enabled. On portability drivers without executable statistics
-    /// (such as `libMoltenVK`), public-data kernels execute natively on GPU while secret-bearing
-    /// `BdozGf2128BatchDot` and audited V5 receipts remain strictly gated closed.
+    /// List system-loader device names in `QSAG_VK_DEVICE` index order, including CPU ICDs.
+    #[cfg(all(
+        feature = "std",
+        any(target_os = "linux", target_os = "macos"),
+        target_pointer_width = "64"
+    ))]
+    pub fn list_gpus() -> Result<std::vec::Vec<std::string::String>, VulkanError> {
+        RawVulkanEngine::list_gpus()
+    }
+
+    /// Open a device for public inputs. The shaders synchronize whole workgroups and
+    /// have no subgroup-width requirement. Explicit device selection uses the numeric
+    /// index from `list_gpus`. CPU ICDs also require `QSAG_VK_ALLOW_SOFTWARE=1`.
+    /// Secret dispatch and keyed receipts still require the full per-pipeline audit.
     pub fn try_new_portability() -> Result<Self, VulkanError> {
         #[cfg(all(
             feature = "std",
@@ -595,11 +612,6 @@ impl VulkanSpirvBackend {
         ))]
         {
             let (engine, info) = RawVulkanEngine::try_new_portability()?;
-            if !info.wave32_subgroup_confirmed() {
-                return Err(VulkanError::PipelineAuditFailed(
-                    "portability backend requires confirmed subgroup size 32",
-                ));
-            }
             let secret_slots_audited = info.secret_slot_audit().is_ok();
             let pins = canonical_spirv_pins();
             Ok(Self {
@@ -2101,6 +2113,7 @@ mod tests {
             name_bytes: [0; 256],
             name_len: 0,
             max_compute_shared_memory_size: 65536,
+            default_compute_subgroup_size: Some(32),
             wave32_required: true,
             pipelines: [PipelineTelemetry {
                 subgroup_size: Some(32),
@@ -2123,6 +2136,9 @@ mod tests {
     #[test]
     fn secret_slot_audit_requires_wave32_zero_scratch_and_no_spills_on_every_pipeline() {
         let good = audited_device_info();
+        let mut software = good;
+        software.device_type = 4;
+        assert!(software.secret_slot_audit().is_err());
         assert_eq!(good.secret_slot_audit(), Ok(()));
 
         // Both spill counters must explicitly report zero.
@@ -2580,8 +2596,8 @@ mod tests {
 pub(crate) mod fp5;
 #[cfg(feature = "std")]
 pub use fp5::{
-    CanopyProfile, CodewordCanopy, RowEvaluations, Stage0CodewordCanopy, VulkanFp5Session,
-    WhirChallenges,
+    CanopyProfile, CodewordCanopy, PublicVulkanFp5Session, RowEvaluations, Stage0CodewordCanopy,
+    VulkanFp5Session, WhirChallenges,
 };
 #[cfg(all(
     feature = "std",
