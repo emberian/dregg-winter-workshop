@@ -1,3 +1,4 @@
+import Dsig.Compiler.RegionDescriptor.WordOps
 import PanZk.Compile.Dsig
 import PanZk.Compile.CrepSem
 
@@ -41,6 +42,10 @@ def embedExp : PExp → Crep.Exp
   | .bin .xor a b => .Op .Xor [embedExp a, embedExp b]
   | .bin (.shl k) a _ => .Shift .Lsl (embedExp a) k
   | .bin (.lsr k) a _ => .Shift .Lsr (embedExp a) k
+  | .bin (.asr k) a _ => .Shift .Asr (embedExp a) k
+  | .bin .notLower a b => .Cmp .NotLower (embedExp a) (embedExp b)
+  -- crepLang has no unsigned division or remainder expression.
+  | .bin .div _ _ | .bin .rem _ _ => .Op .Sub []
   | .bin .ltu a b => .Cmp .Lower (embedExp a) (embedExp b)
   | .bin .eq a b => .Cmp .Equal (embedExp a) (embedExp b)
   | .bin .ne a b => .Cmp .NotEqual (embedExp a) (embedExp b)
@@ -55,7 +60,8 @@ def embedStmt : PStmt → Crep.Prog
 
 /-- Shift amounts crepLang accepts. -/
 def opOk : BOp → Prop
-  | .shl k | .lsr k => k < 64
+  | .shl k | .lsr k | .asr k => k < 64
+  | .div | .rem => False
   | _ => True
 
 /-- Memory-free expressions over the variables below `nv`, with word constants. -/
@@ -176,6 +182,17 @@ theorem evalBin_sim (cs : CrepState) (op : BOp) (a b : PExp) (va vb : Nat)
     have h : va / 2 ^ k < 2 ^ 64 := Nat.lt_of_le_of_lt (Nat.div_le_self _ _) ha'
     simp only [BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, W64, Nat.shiftRight_eq_div_pow,
       Nat.mod_eq_of_lt ha', Nat.mod_eq_of_lt h]
+  | div | rem => exact hop.elim
+  | notLower =>
+    simp [embedExp, Crep.eval, ea, eb, wordCmp, boolWord, evalBOp, W64,
+      Nat.mod_eq_of_lt ha', Nat.mod_eq_of_lt hb', Nat.not_lt]
+    split <;> rfl
+  | asr k =>
+    have hk : k < 64 := hop
+    have hk' : (k != 0 && decide (k ≥ 64)) = false := by simp; omega
+    simp only [embedExp, Crep.eval, ea, Option.bind_eq_bind, Option.bind_some, wordShift,
+      hk', Bool.false_eq_true, ↓reduceIte, Option.some.injEq, WordLab.Word.injEq]
+    exact (Dsig.Compiler.RegionDescriptor.evalBOp_word (.asr k) va vb ha hb).symm
   | ltu =>
     simp only [embedExp, Crep.eval, ea, eb, Option.bind_eq_bind, Option.bind_some, wordCmp, boolWord,
       evalBOp, BitVec.toNat_ofNat, W64, Nat.mod_eq_of_lt ha', Nat.mod_eq_of_lt hb',

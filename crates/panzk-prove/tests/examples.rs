@@ -6,7 +6,7 @@ use dsig_field::fp::P;
 use dsig_piop::ir::ColumnKind;
 use dsig_piop::{DescriptorError, WitnessError, ZkVerifyError};
 use panzk_prove::{
-    Cell, Column, Columns, ColumnsError, FIXED_COLUMNS, Ports, RANGE_ROWS, RANGE_TABLE,
+    Cell, Column, Columns, ColumnsError, Ports, RANGE_ROWS, RANGE_TABLE,
     fixed_value, load, parse_columns, parse_pin, parse_ports, prove, public_inputs, verify,
     witness,
 };
@@ -333,23 +333,17 @@ fn the_files_leave_out_exactly_the_fixed_columns() {
             };
         let public = names(&mut c.public.iter().map(|x| (&x.table, &x.column)), "w");
         let dense = names(&mut c.committed.iter().map(|x| (&x.table, &x.column)), "w");
-        let sparse = names(
-            &mut c.sparse.iter().map(|x| (&x.table, &x.column)),
-            RANGE_TABLE,
-        );
         assert_eq!(public.len(), c.public.len(), "{}", e.name);
         assert_eq!(dense.len(), c.committed.len(), "{}", e.name);
-        assert_eq!(sparse.len(), c.sparse.len(), "{}", e.name);
         assert_eq!(public, of_kind(ColumnKind::Public, "w"), "{}", e.name);
         assert_eq!(dense, of_kind(ColumnKind::Committed, "w"), "{}", e.name);
-        let fixed: BTreeSet<String> = FIXED_COLUMNS.iter().map(|s| s.to_string()).collect();
-        assert!(sparse.is_disjoint(&fixed), "{}", e.name);
-        assert_eq!(
-            sparse.union(&fixed).cloned().collect::<BTreeSet<_>>(),
-            of_kind(ColumnKind::Committed, RANGE_TABLE),
-            "{}",
-            e.name
-        );
+        let mut count = 0;
+        for table in ["r", "n"] {
+            let sparse = names(&mut c.sparse.iter().map(|x| (&x.table, &x.column)), table);
+            count += sparse.len();
+            assert_eq!(sparse, of_kind(ColumnKind::Committed, table), "{}", e.name);
+        }
+        assert_eq!(count, c.sparse.len());
     }
 }
 
@@ -360,10 +354,10 @@ fn the_fixed_columns_are_the_bits_of_the_row() {
     for column in ["b16", "b01", "a0", "mo0", "v", ""] {
         assert_eq!(fixed_value(column, 5), None, "{column}");
     }
-    let e = &examples()[0];
-    let pin = parse_pin(e.pin).unwrap();
-    let desc = load(e.cbor, &pin).unwrap();
-    let w = witness(&desc, &columns(e)).unwrap();
+    let pin = parse_pin(include_str!("fixtures/legacy_while.pin")).unwrap();
+    let desc = load(include_bytes!("fixtures/legacy_while.dsig.cbor"), &pin).unwrap();
+    let columns = parse_columns(include_str!("fixtures/legacy_while.wit")).unwrap();
+    let w = witness(&desc, &columns).unwrap();
     for k in 0..16 {
         let col = w.get(RANGE_TABLE, &format!("b{k}")).expect("rebuilt");
         assert_eq!(col.len(), RANGE_ROWS);
@@ -390,11 +384,11 @@ fn incomplete_files_and_bad_headers_are_refused() {
     let pin = parse_pin(e.pin).unwrap();
     let desc = load(e.cbor, &pin).unwrap();
     let mut c = columns(e);
-    c.sparse.retain(|col| col.column != "mo0");
+    c.sparse.retain(|col| col.column != "mo0l");
     assert!(matches!(
         witness(&desc, &c),
         Err(ColumnsError::Witness(WitnessError::Missing { table, column }))
-            if table == RANGE_TABLE && column == "mo0"
+            if table == RANGE_TABLE && column == "mo0l"
     ));
     let mut c = columns(e);
     c.committed.retain(|col| col.column != "o0");
@@ -439,37 +433,37 @@ fn incomplete_files_and_bad_headers_are_refused() {
 #[test]
 fn malformed_sparse_lines_are_refused() {
     let e = &examples()[0];
-    let without_mo0: String = e
+    let without_mo0l: String = e
         .wit
         .lines()
-        .filter(|l| !l.starts_with("committed r mo0 "))
+        .filter(|l| !l.starts_with("committed r mo0l "))
         .map(|l| format!("{l}\n"))
         .collect();
-    assert!(parse_columns(&without_mo0).is_ok());
+    assert!(parse_columns(&without_mo0l).is_ok());
     for (line, why) in [
-        ("committed r mo0 sparse 3:0", "is 0"),
-        ("committed r mo0 sparse 3:1 3:2", "strictly increasing"),
-        ("committed r mo0 sparse 4:1 3:2", "strictly increasing"),
-        ("committed r mo0 sparse 3", "<row>:<value>"),
-        ("committed r mo0 sparse 3:x", "invalid digit"),
+        ("committed r mo0l sparse 3:0", "is 0"),
+        ("committed r mo0l sparse 3:1 3:2", "strictly increasing"),
+        ("committed r mo0l sparse 4:1 3:2", "strictly increasing"),
+        ("committed r mo0l sparse 3", "<row>:<value>"),
+        ("committed r mo0l sparse 3:x", "invalid digit"),
         (
-            "committed r mo0 sparse 1:1\ncommitted r mo0 sparse 2:1",
+            "committed r mo0l sparse 1:1\ncommitted r mo0l sparse 2:1",
             "two lines",
         ),
     ] {
-        let text = format!("{without_mo0}{line}\n");
+        let text = format!("{without_mo0l}{line}\n");
         let err = parse_columns(&text).expect_err(line);
         assert!(err.contains(why), "{line}: {err}");
     }
-    let text = format!("{}committed r mo0 sparse 1:1\n", e.wit);
+    let text = format!("{}committed r mo0l sparse 1:1\n", e.wit);
     assert!(parse_columns(&text).unwrap_err().contains("two lines"));
     let mut c = columns(e);
-    let mo0 = c
+    let mo0l = c
         .sparse
         .iter_mut()
-        .find(|col| col.column == "mo0")
-        .expect("r.mo0");
-    mo0.entries.push((RANGE_ROWS, 1));
+        .find(|col| col.column == "mo0l")
+        .expect("r.mo0l");
+    mo0l.entries.push((RANGE_ROWS, 1));
     let pin = parse_pin(e.pin).unwrap();
     let desc = load(e.cbor, &pin).unwrap();
     assert!(matches!(
@@ -478,22 +472,22 @@ fn malformed_sparse_lines_are_refused() {
     ));
 }
 
-/// One sparse multiplicity of `r` is changed: the count of row `0` of the range column `mo0`.
+/// One sparse multiplicity of `r` is changed: the count of row `0` of the range column `mo0l`.
 #[test]
 fn a_tampered_multiplicity_is_rejected() {
     for e in examples() {
         let c = columns(&e);
         let mut tampered = c.clone();
-        let mo0 = tampered
+        let mo0l = tampered
             .sparse
             .iter_mut()
-            .find(|col| col.column == "mo0")
-            .expect("r.mo0");
-        assert_eq!(mo0.entries[0].0, 0, "{}", e.name);
-        mo0.entries[0].1 += 1;
+            .find(|col| col.column == "mo0l")
+            .expect("r.mo0l");
+        assert_eq!(mo0l.entries[0].0, 0, "{}", e.name);
+        mo0l.entries[0].1 += 1;
         assert!(
             run(&e, &tampered, &c.public).is_err(),
-            "{}: r.mo0 row 0",
+            "{}: r.mo0l row 0",
             e.name
         );
     }

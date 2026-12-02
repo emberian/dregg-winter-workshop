@@ -50,7 +50,7 @@ def statementOf (L : Layout) (p : FStmt) (sIn sOut : MSt) : TableAssignment :=
 theorem expOk_constsOk {k : Nat} : ∀ e : PureExp k, Sim.expOk e → e.constsOk
   | .const _, h => h
   | .var _, _ => trivial
-  | .bin _ a b, h => ⟨expOk_constsOk a h.2.1, expOk_constsOk b h.2.2⟩
+  | .bin op a b, h => ⟨by cases op <;> simp_all [Sim.expOk, Sim.opOk, BOp.IsWord], expOk_constsOk a h.2.1, expOk_constsOk b h.2.2⟩
 
 theorem stmtOk_constsOk {k : Nat} : ∀ st : PureStmt k, Sim.stmtOk st → st.constsOk
   | .assign _ e, h => expOk_constsOk e h

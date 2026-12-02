@@ -17,8 +17,8 @@ For every `crep-eval` and `pan-eval` vector in the files that `buildArtifact` or
 * `OUTDIR/<name>.pin`: its pin, in hex;
 * `OUTDIR/<name>.wit`: `witnessText`, a header line with the row, gate and port counts, then the
   public columns of `statementOf` (`panStatement`) and the committed columns of the honest
-  witness, one column per line: table `w` dense, table `r` sparse, and no line for the columns of
-  `r` the row index fixes (`rFixedColumns`), which the loader rebuilds (`fileWitness_eq`);
+  witness, one column per line. Table `w` is dense and the lookup multiplicities in `r` and `n`
+  are sparse (`fileWitness_eq`);
 * `OUTDIR/<name>.ports`: `portsText`, for every input and output port word, the table, column
   and rows that hold its 64 bits in the public column (`PanZk.Compile.PortMap`).
 
