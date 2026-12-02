@@ -1,0 +1,6 @@
+/target
+target/
+test-ledger/
+*.so
+*.keypair.json
+.DS_Store
