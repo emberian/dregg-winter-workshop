@@ -5,6 +5,7 @@ members = [
     "crates/dreggference-program",
     "crates/dreggference-sdk",
     "crates/dreggference-agent-vault",
+    "crates/dreggference-node",
 ]
 
 [workspace.package]
