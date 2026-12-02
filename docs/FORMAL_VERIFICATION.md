@@ -106,7 +106,21 @@ plus the standalone `ErasureReceipt` authentication gap were identified and reme
    - *Remediation*: Upgraded to the byte-exact `1,072 B` custodian-attested `ErasureReceipt` (`688 B` algebraic core + `96 B` `prev_commits` anchored to `job.settled_root` + `96 B` committee Ed25519 pubkeys + `192 B` strict Ed25519 signatures over `"hfhss/plastic-memory/erasure-attest/v3"`), and restricted `challenge_erasure` to `job.user` within `response_slot + challenge_window_slots`.
 6. **`[AUDIT-6]` Native-SOL Self-Aliasing & Checked Offset Arithmetic (`cpi.rs`, `dreggference-col-dispute`, `dreggference-darkfba`)**:
    - *Finding*: `transfer_pda_lamports_indexed` checked slice index inequality rather than `Address` inequality (`gpu_worker == job_pda` could trigger `UnbalancedInstruction`), and raw `offset + ...` additions risked `overflow-checks` panics on malformed `u32::MAX` offsets.
-   - *Remediation*: Reject aliased `Address` pairs in `transfer_pda_lamports_indexed` and use `.checked_add(...)` / `.checked_next_power_of_two()` across `dreggference-col-dispute` and `dreggference-darkfba`.
+   - *Remediation*: Reject aliased `Address` pairs in `transfer_pda_lamports` / `transfer_pda_lamports_indexed` and use `.checked_add(...)` / `.checked_next_power_of_two()` across `dreggference-col-dispute` and `dreggference-darkfba`.
+
+### 3.1 Live Agave SBF (`LiteSVM`) Exploit-Rejection & Compute-Unit Alignment
+
+Every mechanized security invariant and falsifier in `lean/` is paired with an executable Agave SBF
+integration or exploit-rejection test across `crates/dreggference-sdk/tests/svm_e2e.rs`,
+`crates/dreggference-col-dispute`, and `crates/dreggference-darkfba`:
+
+| On-Chain Verifier / Invariant | SBF Verification / Rejection Test | Measured SBF Cost |
+|---|---|---|
+| `Ring71 + OuterLab` stateful verifier (`OuterLabState.lean`) | `e2e_eager_pq_vfhe_real_ring71_outer_lab_proof_in_sbf`, `rejects_toctou_buffer_mutation_and_cross_job_replay`, `rejects_flipped_ring71_proof_byte` | `34` steps, `1,163,089` max CU/step (`30,984,093` total CU) |
+| `PTQ1_0` single-column inner-product court (`ColDispute.lean`) | Real Bonsai `K = 5120`, `Q5` 40-tile authentication & fraud slash (`dreggference-col-dispute`) | `239,176` CU (`313 B` resolve tx, `1,205 B` `PTC1` cache) |
+| Sealed `Dark FBA` Farkas clearing (`DarkFbaFarkas.lean`) | `256`-order & `2,000`-order `FBA1` settlement (`dreggference-darkfba`) | `23,401` CU (`256` orders) / `161,238` CU (`2,000` orders) |
+| `$DREGG` (`XkeTX`) bond lock & single-slash isolation (`VaultInvariants.lean`) | `rejects_unbond_slash_evasion`, `rejects_dispute_on_open_or_already_slashed_job`, `rejects_native_sol_self_aliasing_in_settle_job` | `< 45,000` CU per vault/slash instruction |
+| `1,072 B` 3-custodian signed & chained `ErasureReceipt` (`VaultInvariants.lean`) | `e2e_erasure_receipt_verification_and_timeout_slashing`, `rejects_unauthenticated_or_unchained_erasure_receipt` | `300,358` CU standalone SBF (`sol_curve_multiscalar_mul`) |
 
 ---
 
