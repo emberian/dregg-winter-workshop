@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Settlement of a frozen, salted batch of bounded single-good limit orders.
+#![no_std]
+
+use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
+use solana_sha256_hasher::hashv;
+
+pinocchio::program_entrypoint!(process, 2);
+pinocchio::nostd_panic_handler!();
+pinocchio::no_allocator!();
+
+pub const STATE_SIZE: usize = 77;
+pub const MAX_ORDERS: usize = 2000;
+pub const BOOK_DOMAIN: &[u8] = b"dreggference/fba/book/v1";
+pub const FILL_DOMAIN: &[u8] = b"dreggference/fba/fills/v1";
+const EMPTY: u8 = 64;
+const MAGIC: &[u8] = b"FBA1";
+const BAD: ProgramError = ProgramError::InvalidInstructionData;
+const PRICE: ProgramError = ProgramError::Custom(2);
+const BALANCE: ProgramError = ProgramError::Custom(3);
+const LIMIT: ProgramError = ProgramError::Custom(4);
+const SLACK: ProgramError = ProgramError::Custom(5);
+
+/// The submitted payment tick is the first maximum-volume tick. The dual is the
+/// first tick where cumulative asks cover strictly better bids. They can differ.
+fn verify(orders: &[u8], fills: &[u8], price: u8, dual: u8) -> Result<u32, ProgramError> {
+    if price > EMPTY || dual >= EMPTY {
+        return Err(PRICE);
+    }
+
+    let mut bids = [0u32; 64];
+    let mut asks = [0u32; 64];
+    let mut demand = 0u32;
+    let mut filled = [0u32; 2];
+    let mut marginal_closed = [false; 2];
+    for (order, lots) in orders.chunks_exact(3).zip(fills.chunks_exact(2)) {
+        let quantity = u16::from_le_bytes([order[0], order[1]]);
+        let flags = order[2];
+        let tick = flags & 63;
+        let side = (flags >> 6) as usize;
+        let fill = u16::from_le_bytes([lots[0], lots[1]]);
+        if side > 1 || (quantity == 0 && flags != 0) || fill > quantity {
+            return Err(BAD);
+        }
+        let buy = side == 1;
+        if buy {
+            bids[tick as usize] += u32::from(quantity);
+            demand += u32::from(quantity);
+        } else {
+            asks[tick as usize] += u32::from(quantity);
+        }
+        filled[side] += u32::from(fill);
+        if fill != 0 && (price == EMPTY || (buy && tick < price) || (!buy && tick > price)) {
+            return Err(LIMIT);
+        }
+        // For the surplus LP, positive reduced surplus forces fill = quantity,
+        // negative forces zero, and zero permits a partial fill.
+        if tick == dual {
+            if marginal_closed[side] && fill != 0 {
+                return Err(ProgramError::Custom(6));
+            }
+            marginal_closed[side] |= fill < quantity;
+        } else if fill != if (tick > dual) == buy { quantity } else { 0 } {
+            return Err(SLACK);
+        }
+    }
+    if filled[0] != filled[1] {
+        return Err(BALANCE);
+    }
+
+    let mut supply = 0u32;
+    let mut best_volume = 0u32;
+    let mut first_best = EMPTY;
+    let mut first_cross = EMPTY;
+    for t in 0..64 {
+        supply += asks[t];
+        let vol = supply.min(demand);
+        if vol > best_volume {
+            best_volume = vol;
+            first_best = t as u8;
+        }
+        demand -= bids[t];
+        if first_cross == EMPTY && supply >= demand {
+            first_cross = t as u8;
+        }
+    }
+    if first_best != price || first_cross != dual || best_volume != filled[0] {
+        return Err(PRICE);
+    }
+    Ok(best_volume)
+}
+
+fn settle(
+    state: &mut [u8],
+    address: &Address,
+    book: &[u8],
+    price: u8,
+    dual: u8,
+    fills: &[u8],
+) -> ProgramResult {
+    if hashv(&[BOOK_DOMAIN, address.as_ref(), &state[4..6], book]).as_ref() != &state[6..38] {
+        return Err(ProgramError::Custom(1));
+    }
+    let volume = verify(&book[32..], fills, price, dual)?;
+    state[38] = 1;
+    state[39] = price;
+    state[40] = dual;
+    state[41..45].copy_from_slice(&volume.to_le_bytes());
+    let root = hashv(&[
+        FILL_DOMAIN,
+        address.as_ref(),
+        &state[6..38],
+        &state[39..45],
+        fills,
+    ]);
+    state[45..77].copy_from_slice(root.as_ref());
+    Ok(())
+}
+
+fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let (tag, args) = data.split_first().ok_or(BAD)?;
+    let (batch, rest) = accounts
+        .split_first_mut()
+        .ok_or(ProgramError::NotEnoughAccountKeys)?;
+    if !batch.owned_by(id) || !batch.is_writable() {
+        return Err(ProgramError::InvalidAccountOwner);
+    }
+    let signer = batch.is_signer();
+    let address = batch.address().clone();
+    let mut state = batch.try_borrow_mut()?;
+    if state.len() != STATE_SIZE {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    match (tag, rest) {
+        (0, []) if args.len() == 34 && signer => {
+            let n = u16::from_le_bytes([args[0], args[1]]) as usize;
+            if &state[..4] != [0; 4] || !(1..=MAX_ORDERS).contains(&n) {
+                return Err(BAD);
+            }
+            state[..4].copy_from_slice(MAGIC);
+            state[4..38].copy_from_slice(args);
+            Ok(())
+        }
+        (1, [witness]) if args.len() >= 6 => {
+            if &state[..4] != MAGIC || state[38] != 0 {
+                return Err(ProgramError::InvalidAccountData);
+            }
+            let n = u16::from_le_bytes([state[4], state[5]]) as usize;
+            let offset = u32::from_le_bytes(args[..4].try_into().unwrap()) as usize;
+            let data = witness.try_borrow()?;
+            let book_end = offset.checked_add(32 + 3 * n).ok_or(BAD)?;
+            let book = data.get(offset..book_end).ok_or(BAD)?;
+            // Inline fills for small certificates, or staged directly after the opened book.
+            let fills = if args.len() == 6 {
+                data.get(book_end..book_end.checked_add(2 * n).ok_or(BAD)?)
+                    .ok_or(BAD)?
+            } else if args.len() == 6 + 2 * n {
+                &args[6..]
+            } else {
+                return Err(BAD);
+            };
+            settle(&mut state, &address, book, args[4], args[5], fills)
+        }
+        (2, []) if args.len() >= 42 => {
+            if &state[..4] != MAGIC || state[38] != 0 {
+                return Err(ProgramError::InvalidAccountData);
+            }
+            let n = u16::from_le_bytes([state[4], state[5]]) as usize;
+            let book = &args[10..];
+            if n > 256 || book.len() != 32 + 3 * n {
+                return Err(BAD);
+            }
+            let mut fills = [0u8; 512];
+            let fills = &mut fills[..2 * n];
+            let dual = args[1];
+            // At the dual, marginal lots on each side go to the earliest slots.
+            // Thus two totals encode every partial or zero fill in a 256-order book.
+            let mut remaining = [
+                u32::from_le_bytes(args[2..6].try_into().unwrap()),
+                u32::from_le_bytes(args[6..10].try_into().unwrap()),
+            ];
+            for (row, out) in book[32..].chunks_exact(3).zip(fills.chunks_exact_mut(2)) {
+                let qty = u16::from_le_bytes([row[0], row[1]]);
+                let tick = row[2] & 63;
+                let buy = row[2] & 64 != 0;
+                let fill = if tick == dual {
+                    let left = &mut remaining[buy as usize];
+                    let take = (*left).min(u32::from(qty));
+                    *left -= take;
+                    take as u16
+                } else if (tick > dual) == buy {
+                    qty
+                } else {
+                    0
+                };
+                out.copy_from_slice(&fill.to_le_bytes());
+            }
+            if remaining != [0, 0] {
+                return Err(BALANCE);
+            }
+            settle(&mut state, &address, book, args[0], dual, fills)
+        }
+        _ => Err(BAD),
+    }
+}
