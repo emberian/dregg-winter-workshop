@@ -354,13 +354,26 @@ pub fn ix_post_response(
     }
 }
 
+pub fn ix_migrate_account(program: &Address, payer: &Address, target: &Address) -> Instruction {
+    Instruction {
+        program_id: *program,
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(*target, false),
+            AccountMeta::new_readonly(system_program::ID, false),
+        ],
+        data: vec![ix::MIGRATE_ACCOUNT],
+    }
+}
+
 pub fn ix_response_attestation(
     program: &Address,
     job: &dreggference_wire::protocol::PromptJob,
     args: &PostResponseArgs,
+    heads: &[[u8; 32]; 3],
     signatures: &[[u8; 64]; 3],
 ) -> Instruction {
-    let digest = dreggference_wire::protocol::response_digest(program.as_array(), job, args);
+    let digest = dreggference_wire::protocol::response_digest(program.as_array(), job, args, heads);
     Instruction {
         program_id: ed25519_program_address(),
         accounts: Vec::new(),
@@ -649,9 +662,6 @@ pub fn build_post_liveness(
 ) -> Vec<Instruction> {
     let mut data = vec![ix::POST_LIVENESS];
     data.extend(receipt.to_core_bytes());
-    for head in &receipt.prev_commits {
-        data.extend_from_slice(head);
-    }
     data.extend_from_slice(&receipt.signatures[member_index]);
     vec![
         solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(450_000),
@@ -661,8 +671,7 @@ pub fn build_post_liveness(
                 AccountMeta::new_readonly(*member, true),
                 AccountMeta::new_readonly(config_pda(program).0, false),
                 AccountMeta::new(job_pda(program, job_id).0, false),
-                AccountMeta::new(operator_bond_pda(program, member).0, false),
-            ],
+            ].into_iter().chain(committee_bonds(program, &receipt.custodian_pks)).collect(),
             data,
         },
     ]
@@ -688,8 +697,12 @@ pub fn build_erasure_receipt_upload_ixs(
 
 /// Build the Solana native `Ed25519SigVerify` precompile instruction (`364 B`, `0` accounts)
 /// verifying all 3 custodian Ed25519 signatures over `receipt.attestation_digest()`.
-pub fn ix_ed25519_erasure_attestation(receipt: &ErasureReceipt) -> Instruction {
-    let msg = receipt.attestation_digest();
+pub fn ix_ed25519_erasure_attestation(
+    program: &Address,
+    job_id: u64,
+    receipt: &ErasureReceipt,
+) -> Instruction {
+    let msg = receipt.attestation_digest(program.as_array(), job_id);
     Instruction {
         program_id: ed25519_program_address(),
         accounts: Vec::new(),
@@ -737,7 +750,10 @@ pub fn build_submit_erasure_receipt_precompile_ixs(
         3,
         AccountMeta::new_readonly(instructions_sysvar_address(), false),
     );
-    [ix_ed25519_erasure_attestation(receipt), submit_ix]
+    [
+        ix_ed25519_erasure_attestation(program_id, job_id, receipt),
+        submit_ix,
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]

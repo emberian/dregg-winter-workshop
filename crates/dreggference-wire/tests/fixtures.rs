@@ -90,10 +90,15 @@ fn verifies_real_erasure_receipt_and_rejects_any_byte_flip() {
 
     assert_eq!(FIXTURE_ERASURE.len(), ERASURE_RECEIPT_CORE_BYTES);
     assert_eq!(ERASURE_RECEIPT_BYTES, 1_072);
-    let core = *ErasureReceipt::verify_algebraic_core_bytes(FIXTURE_ERASURE)
+    let mut core = *ErasureReceipt::verify_algebraic_core_bytes(FIXTURE_ERASURE)
         .expect("valid real erasure receipt core");
     assert_eq!(core.realm, 42);
     assert_eq!(core.target, 7);
+    core.target = core.realm;
+    core.transcript_tags = core::array::from_fn(|i| {
+        dreggference_wire::erasure::erasure_transcript_tag(i, 42, 42, &core.commits, &core.pi)
+    });
+    let program = [0x43; 32];
 
     let prev_commits = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
     let sk0 = SigningKey::from_bytes(&[0xA1u8; 32]);
@@ -106,15 +111,23 @@ fn verifies_real_erasure_receipt_and_rejects_any_byte_flip() {
     ];
     let attested = core
         .clone()
-        .attest_with_signing_keys(prev_commits, &[&sk0, &sk1, &sk2]);
+        .attest_with_signing_keys(&program, 42, prev_commits, &[&sk0, &sk1, &sk2]);
     let attested_bytes = attested.to_bytes();
     assert_eq!(attested_bytes.len(), ERASURE_RECEIPT_BYTES);
 
-    let verified = ErasureReceipt::verify_bytes(&attested_bytes, &committee, &prev_commits)
+    let verified = ErasureReceipt::verify_bytes(&attested_bytes, &program, 42, &committee, &prev_commits)
         .expect("valid 1,072 B custodian-attested erasure receipt");
     assert_eq!(
-        verified.attestation_digest(),
-        erasure_attestation_digest(42, 7, &prev_commits, &core.commits, FIXTURE_ERASURE)
+        verified.attestation_digest(&program, 42),
+        erasure_attestation_digest(
+            &program,
+            42,
+            42,
+            42,
+            &prev_commits,
+            &core.commits,
+            &core.to_core_bytes()
+        )
     );
     assert_ne!(
         settled_commits_root(&prev_commits),
@@ -148,28 +161,28 @@ fn verifies_real_erasure_receipt_and_rejects_any_byte_flip() {
         let mut bad = attested_bytes.clone();
         bad[idx] ^= 0x01;
         assert!(
-            ErasureReceipt::verify_bytes(&bad, &committee, &prev_commits).is_err(),
+            ErasureReceipt::verify_bytes(&bad, &program, 42, &committee, &prev_commits).is_err(),
             "erasure verifier accepted bit flip at byte {idx}"
         );
     }
     // Stale replay where prev_commits[0] == commits[0] must fail with PrevCommitMismatch!
     let mut stale_prev = prev_commits;
     stale_prev[0] = core.commits[0];
-    let stale = core.attest_with_signing_keys(stale_prev, &[&sk0, &sk1, &sk2]);
+    let stale = core.attest_with_signing_keys(&program, 42, stale_prev, &[&sk0, &sk1, &sk2]);
     assert_eq!(
-        stale.verify(&committee, &stale_prev),
+        stale.verify(&program, 42, &committee, &stale_prev),
         Err(ErasureReject::PrevCommitMismatch)
     );
     // Wrong committee must fail with CustodianMismatch!
     let mut wrong_committee = committee;
     wrong_committee[2] = [0x99u8; 32];
     assert_eq!(
-        attested.verify(&wrong_committee, &prev_commits),
+        attested.verify(&program, 42, &wrong_committee, &prev_commits),
         Err(ErasureReject::CustodianMismatch)
     );
     // All-zero receipt must fail.
     assert_eq!(
-        ErasureReceipt::verify_bytes(&[0u8; ERASURE_RECEIPT_BYTES], &committee, &prev_commits),
+        ErasureReceipt::verify_bytes(&[0u8; ERASURE_RECEIPT_BYTES], &program, 42, &committee, &prev_commits),
         Err(ErasureReject::TranscriptBinding)
     );
 

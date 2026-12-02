@@ -40,6 +40,7 @@ pub enum PublicShare {
     Endpoint(std::net::SocketAddr),
     /// Authenticated owner relay of a real three-engine retirement certificate.
     ErasureCertificate(Vec<u8>),
+    SettlementCertificate(Vec<u8>),
     WorkerAssignment([u8; 32]),
     StateHead([u8; 32]),
     ResponseVote {
@@ -62,11 +63,19 @@ impl CustodyNotice {
         match self.value {
             PublicShare::Endpoint(_) => 0,
             PublicShare::ErasureCertificate(_) => 3,
+            PublicShare::SettlementCertificate(_) => 5,
             PublicShare::WorkerAssignment(_) => 4,
             PublicShare::StateHead(_) => 1,
             PublicShare::ResponseVote { .. } => 2,
         }
     }
+    pub(crate) fn tracks_rolling_heads(&self) -> bool {
+        matches!(
+            self.value,
+            PublicShare::SettlementCertificate(_) | PublicShare::ResponseVote { .. }
+        )
+    }
+
     fn digest(&self) -> [u8; 32] {
         let mut h = TurboShake256::new(0x43);
         h.absorb(b"dreggference/custody-notice/v1")
@@ -78,7 +87,7 @@ impl CustodyNotice {
             PublicShare::WorkerAssignment(key) => {
                 h.absorb(key);
             }
-            PublicShare::ErasureCertificate(bytes) => {
+            PublicShare::ErasureCertificate(bytes) | PublicShare::SettlementCertificate(bytes) => {
                 h.absorb(bytes);
             }
             PublicShare::Endpoint(a) => {
@@ -343,6 +352,14 @@ impl ErasureAttestationShare {
             &self.attestation_digest,
             &self.signature,
         )?;
+        verify_signature(
+            &self.custodian_pk,
+            &self.route_digest(),
+            &self.route_signature,
+        )
+    }
+
+    fn route_digest(&self) -> [u8; 32] {
         let mut h = TurboShake256::new(0x43);
         h.absorb(b"dreggference/erasure-route/v1")
             .absorb(&self.program)
@@ -351,7 +368,7 @@ impl ErasureAttestationShare {
             .absorb_u64(self.target_episode)
             .absorb(&[self.committee_idx])
             .absorb(&self.attestation_digest);
-        verify_signature(&self.custodian_pk, &h.digest32(), &self.route_signature)
+        h.digest32()
     }
 }
 
@@ -380,11 +397,13 @@ impl PeerShareBus for InMemoryShareBus {
     fn publish_share(&self, share: &CustodyNotice) -> Result<(), NodeError> {
         let mut st = self.inner.lock().unwrap();
         share.verify()?;
-        insert_once(
-            &mut st.shares,
-            (share.job_id, share.custodian_pk, share.kind()),
-            share,
-        )
+        let key = (share.job_id, share.custodian_pk, share.kind());
+        if share.tracks_rolling_heads() {
+            st.shares.insert(key, share.clone());
+            Ok(())
+        } else {
+            insert_once(&mut st.shares, key, share)
+        }
     }
 
     fn load_shares(&self, job_id: u64) -> Result<Vec<CustodyNotice>, NodeError> {
@@ -423,11 +442,9 @@ impl PeerShareBus for InMemoryShareBus {
     fn publish_erasure_sig(&self, share: &ErasureAttestationShare) -> Result<(), NodeError> {
         let mut st = self.inner.lock().unwrap();
         share.verify()?;
-        insert_once(
-            &mut st.erasure_sigs,
-            (share.job_id, share.custodian_pk),
-            share,
-        )
+        st.erasure_sigs
+            .insert((share.job_id, share.custodian_pk), share.clone());
+        Ok(())
     }
 
     fn load_erasure_sigs(&self, job_id: u64) -> Result<Vec<ErasureAttestationShare>, NodeError> {
@@ -487,10 +504,11 @@ impl PeerShareBus for DirShareBus {
             .map_err(|e| NodeError::Serialization(e.to_string()))?;
         self.write_atomic(
             &format!(
-                "job_{}_share_{}_{}.json",
+                "job_{}_share_{}_{}{}.json",
                 share.job_id,
                 bs58::encode(share.custodian_pk).into_string(),
-                share.kind()
+                share.kind(),
+                if share.tracks_rolling_heads() { bs58::encode(share.digest()).into_string() } else { String::new() }
             ),
             &bytes,
         )
@@ -557,9 +575,10 @@ impl PeerShareBus for DirShareBus {
             .map_err(|e| NodeError::Serialization(e.to_string()))?;
         self.write_atomic(
             &format!(
-                "job_{}_erasure_sig_{}.json",
+                "job_{}_erasure_sig_{}_{}.json",
                 share.job_id,
-                bs58::encode(share.custodian_pk).into_string()
+                bs58::encode(share.custodian_pk).into_string(),
+                bs58::encode(share.attestation_digest).into_string()
             ),
             &bytes,
         )
@@ -598,8 +617,11 @@ pub struct CustodianTickReport {
     pub models_rejected: Vec<(u64, u64)>,
 }
 
-fn journal_name(program: &Address, member: &Address, job: u64) -> String {
-    format!("{program}-{member}-{job}.json")
+fn journal_name(program: &Address, member: &Address, job: u64, root: &[u8; 32]) -> String {
+    format!(
+        "{program}-{member}-{job}-{}.json",
+        bs58::encode(root).into_string()
+    )
 }
 #[derive(Serialize, Deserialize)]
 struct VoteRecord {
@@ -800,7 +822,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
         let my_pk = self.pubkey_bytes();
         let accounts = chain.get_program_accounts(&self.program_id, &disc::JOB)?;
 
-        for acc in accounts {
+        'jobs: for acc in accounts {
             let Some(job) = PromptJob::unpack(&acc.data) else {
                 continue;
             };
@@ -897,7 +919,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                     if heads[my_committee_idx] != head {
                         continue;
                     }
-                    let Some(receipt) = notices
+                    let Some(mut receipt) = notices
                         .iter()
                         .filter(|n| n.belongs_to(&self.program_id, &job))
                         .find_map(|n| match &n.value {
@@ -911,10 +933,40 @@ impl<B: PeerShareBus> CustodianNode<B> {
                     };
                     if receipt.realm != job.job_id
                         || receipt.target != job.job_id
-                        || receipt.verify(&job.committee, &heads).is_err()
+                        || !dark_pcg_custody::verifiable_unlearn::ErasureReceipt::from_bytes(&receipt.to_bytes())
+                            .is_some_and(|engine| engine.verify(&job.committee, &heads).is_ok())
                     {
                         continue;
                     }
+                    // The engines authenticate this job's ingest and retirement. Each operator
+                    // additionally signs the same transition against the current settlement heads.
+                    let slot = chain.get_slot()?;
+                    for (i, pk) in job.committee.iter().enumerate() {
+                        let bond = chain.fetch_operator_bond(&self.program_id, &Address::new_from_array(*pk))?;
+                        if mode == JobMode::Optimistic && slot < bond.locked_until_slot { continue 'jobs; }
+                        receipt.prev_commits[i] = bond.last_custody_commit;
+                    }
+                    let digest = receipt.attestation_digest(self.program_id.as_array(), job.job_id);
+                    let mut vote = ErasureAttestationShare {
+                        program: self.program_id.to_bytes(), job_id: job.job_id, realm: receipt.realm,
+                        target_episode: receipt.target, committee_idx: my_committee_idx as u8,
+                        custodian_pk: my_pk, attestation_digest: digest,
+                        signature: self.keypair.sign_message(&digest).as_ref().to_vec(),
+                        route_signature: Vec::new(),
+                    };
+                    vote.route_signature = self.keypair.sign_message(&vote.route_digest()).as_ref().to_vec();
+                    self.peer_bus.publish_erasure_sig(&vote)?;
+                    let mut signed = [false; 3];
+                    for vote in self.peer_bus.load_erasure_sigs(job.job_id)? {
+                        let i = usize::from(vote.committee_idx);
+                        if job.committee.get(i) == Some(&vote.custodian_pk) && vote.program == self.program_id.to_bytes()
+                            && vote.job_id == job.job_id && vote.attestation_digest == digest && vote.verify().is_ok() {
+                            receipt.signatures[i].copy_from_slice(&vote.signature);
+                            signed[i] = true;
+                        }
+                    }
+                    if !signed.iter().all(|s| *s) { continue; }
+                    self.peer_bus.publish_share(&announce(PublicShare::SettlementCertificate(receipt.to_bytes())))?;
                     session.certificate = Some(receipt.clone());
                     let Some(pkt) = self.peer_bus.load_worker_result(job.job_id)? else {
                         continue;
@@ -938,7 +990,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         response_is_cid: job.prompt_is_cid,
                         response_payload: pkt.response_payload,
                         settled_root: match mode {
-                            JobMode::Optimistic => receipt.attestation_digest(),
+                            JobMode::Optimistic => receipt.attestation_digest(self.program_id.as_array(), job.job_id),
                             JobMode::EagerPqVfhe => pkt.settled_root,
                         },
                         realm: job.job_id,
@@ -948,16 +1000,25 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         self.program_id.as_array(),
                         &job,
                         &args,
+                        &receipt.prev_commits,
                     );
                     if let Some(dir) = &self.state_dir {
                         let journal = DirShareBus::new(dir)?;
+                        // Pin the result and engine transition before signing. A changed
+                        // rolling parent can renew the signature over this same result.
+                        let mut intent = args.clone();
+                        if mode == JobMode::Optimistic {
+                            intent.settled_root = dreggference_wire::erasure::erasure_core_commit(&receipt.to_core_bytes());
+                        }
+                        let invariant = dreggference_wire::protocol::response_digest(self.program_id.as_array(), &job, &intent, &[[0; 32]; 3]);
+                        journal.write_atomic(&format!("{}-{}-{}.intent", self.program_id, self.keypair.pubkey(), job.job_id), &invariant)?;
                         let record = serde_json::to_vec(&VoteRecord {
                             certificate: receipt.to_bytes(),
                             digest,
                         })
                         .map_err(|e| NodeError::Serialization(e.to_string()))?;
                         journal.write_atomic(
-                            &journal_name(&self.program_id, &self.keypair.pubkey(), job.job_id),
+                            &journal_name(&self.program_id, &self.keypair.pubkey(), job.job_id, &args.settled_root),
                             &record,
                         )?;
                     }
@@ -992,6 +1053,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                                 &self.program_id,
                                 &job,
                                 &args,
+                                &receipt.prev_commits,
                                 &[a, b, c],
                             ),
                             ix_post_response(
@@ -1015,13 +1077,14 @@ impl<B: PeerShareBus> CustodianNode<B> {
                     let mut receipt = self
                         .sessions
                         .get(&job.job_id)
-                        .and_then(|s| s.certificate.clone());
+                        .and_then(|s| s.certificate.clone()).filter(|r| r.attestation_digest(self.program_id.as_array(), job.job_id) == job.settled_root);
                     if receipt.is_none() {
                         if let Some(dir) = &self.state_dir {
                             let path = dir.join(journal_name(
                                 &self.program_id,
                                 &self.keypair.pubkey(),
                                 job.job_id,
+                                &job.settled_root,
                             ));
                             if path.exists() {
                                 let record: VoteRecord =
@@ -1031,7 +1094,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                             }
                         }
                     }
-                    if let Some(r) = receipt.filter(|r| r.attestation_digest() == job.settled_root)
+                    if let Some(r) = receipt.filter(|r| r.attestation_digest(self.program_id.as_array(), job.job_id) == job.settled_root)
                     {
                         let ix = dreggference_sdk::build_post_liveness(
                             &self.program_id,

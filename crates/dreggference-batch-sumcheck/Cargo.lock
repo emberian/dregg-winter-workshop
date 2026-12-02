@@ -917,6 +917,7 @@ dependencies = [
 name = "dreggference-batch-sumcheck"
 version = "0.1.0"
 dependencies = [
+ "dreggference-wire",
  "litesvm",
  "pinocchio",
  "solana-account",
@@ -929,6 +930,14 @@ dependencies = [
  "solana-signer",
  "solana-system-interface",
  "solana-transaction",
+]
+
+[[package]]
+name = "dreggference-wire"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
+ "solana-define-syscall 5.4.0",
 ]
 
 [[package]]

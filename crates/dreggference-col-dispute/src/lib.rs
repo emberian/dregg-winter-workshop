@@ -230,11 +230,11 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
                     return Err(BAD);
                 }
                 let job = source.try_borrow()?;
-                // The versioned payment job stores (case, opener, deadline) in its final 72 bytes.
+                // The case key precedes the opener, deadline and slash mask.
                 if !job.is_empty()
-                    && (job.get(..8) != Some(b"DRGJOB02")
-                        || job.len() < 72
-                        || &job[job.len() - 72..job.len() - 40] == state.address().as_ref())
+                    && (!matches!(job.get(..8), Some(b"DRGJOB02" | b"DRGJOB03"))
+                        || job.len() < 1741
+                        || &job[1669..1701] == state.address().as_ref())
                 {
                     return Err(BAD);
                 }

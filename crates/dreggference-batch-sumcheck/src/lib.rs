@@ -5,10 +5,8 @@
 #![cfg_attr(target_os = "solana", no_std)]
 #![allow(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
 
-pub mod fp;
-pub mod keccak;
+pub use dreggference_wire::{fp, keccak, ring71};
 pub mod processor;
-pub mod ring71;
 pub mod sumcheck;
 pub mod zero_copy_olab;
 

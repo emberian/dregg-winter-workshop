@@ -17,122 +17,138 @@ window.DREGG_FIXTURES = {
   },
   "erasure": {
   "p61": "2287828610704211969",
-  "settled_root": "b5dedbde05e909ab38931567af064df046b29f301927b1f03734ecc3651f7745",
-  "bytes_base64": "AAAAAAAAAAAAAAAAAAAAAPDlU4/KbFPbKiZKVFfmB2ujReNzhX1+0tTHqHAuLf4F3JIL5JG68RJAGyGrIJRBDsuOkIN+u9gd8IA0W3FoMArHXdPqXIgLFXFHKMnCIz4GQmecmhcRaxu8ZTWj3S1OBqHcLpHmYDYeBlPOhafMigDpmtCNgXAKFk0spij9NfQTRaHt/fjQgwU5eUOJB9rJCY7ysVVGOx4bytHqRAoQMwxbpnEHHtsNHNYvF4k9KjkaJAWs16mB1BIs6OWu6SWlEfXRB6ts7Hy42syvktFc7zCDK6H0wgp11oh8CBb7k5VCfoktCDmPYb11BD6hViw25CbKuDARmBgflUGuRX2k2bW5upZ+w8beColJ1qmxMy8F4ZC8P6lp+BdkNu44aFzCF473w7dhAeoKIpgRR2vk4xbfh8yZLDllFOKyrXlP/VAVriyHQVwsNxJS5zN4xu3MHRg22Ldxi5QIbl129Yx0cRhARrD+mgSAH5u8J96FpPEBTggAiJ4Rvg3zUrEkhMW3CSZBqbCyQL0FR2JLxOxpggbFJu5einjZD2wFXFyizuoGSwn7EgJe+XIwkc5QhMAVTnfOXnR+5ZbqGsDIXfsIFAMnl+NnN3383rPUodLtp5M/sCgM/GOsKK3EpquvDP4FTmyyXZ2qfu8BOJsIqy04TwxW4LI82NquCa5I3WsmO40drapoXUF2ih9uIMbv0fedAuEQl8u7ta8PY+cc49LUIASz9kktvXISD6nF/QGSRWgBL3ovPr7p/BkxGF3f863YGACsXHHAPLsHjUbdeRNW5gIUkURcTDMlAkTbY5ZxKtUJgRjlRy/ktB3lbZ2y1WvEHhnUZcnLBdIcaRK+9HMLMAccoyO1IP/H3DsoSPb7atnCLrgGCXFySSEic7q2b2y6T1Gxq7pgFU/P1bhJ4pC/CEC86oPNvrnBnoMiDbajTVIuWuAaQcKOWtEsrdTMmrLnhcge92P8YCLKu1lpZV56U4E4W/PJfvCLIaBZs+cs+/dOi75g4ZE3qYKYC/WMFgtpfCtrioW+KUXiPuEakSXMcpCVaeNj4dUGsVHECwVddy2PgjX6a/48pBMt9WmRwdu3GZPYycEsVVfc8tfloiM+6DuIrl7sXUbHOVXyl6ZfIWNBpI8dVCv7/U/JZb2T3tqfcXTrWRobaqR/PQhO2Jz+TdTqnjQaH0uLyzgjbnNkesmWHYMlT3YZr5bgsQOKegc+TUiiUY7wYD/bBnWns3pBCgfQ2m9XZ5qe+RXLKXp+OBZzT1fljoYYw75Lb5dFnDp77BQ6zvZzs5IxUOqvDQ5ZT9QNbkTgNqB0IgbPjVMgwnkNe1Wujbg8gHO0t2diSwN5rQFkjUb/GrtML+S2RU5sbth2/Ul5WR8oTQxv9n5/e3YsdqcfMT5Zm+fF7vLDwF4zAA==",
+  "settled_root": "c9376ca3f439e3d215237c0a6fde47f5b0575e944fcb61eeb6f6147630054c2e",
+  "bytes_base64": "AAAAAAAAAAAAAAAAAAAAALqf07c0jHjofZeRt2qRQomdtPOhvOzYw36leraJwNZKSsO9CQ+ryhA6laM+uBv1Bd4g/YiVD4cOn2y6z4NenQFQ9BKsuLZfDDnKo6GzWf4Syb8vSn51oQx5ZUtYISuMHB9IXhYt5qcZ2Yd9iiAbVQMSyC1/AQpCE+GGjqbEwHkQwBH4BO2pbBo2C2GiJgViGmy9aXvLdz4TsUvAv4RedgioXW+rkm33Dx3GS97BddgacX6w71ubfwjZnQdmtkt8FMaDBsHuwc15AJpB/16n2XqRhdUkniWJGuR0pLHL1CaGdA9OUr6cSwOULhs6QM/WetzpJoXdO24xnOKynVRJnvGkKTqrAHdPE9YfqEgQ+IEfXl5BQjgY4BnVzhXiL3dPC1OwyJ6TDvcYebf7N0mAWQHKTRcH7vKQCo6dN6CU3AMZ7w8zjyxUWQOGPZmo7JdKFIWGexJI1+sNdXGwbn8uFA3+/GdIKem8Bt0kSSNlCeYHvts4tOiqFQWXHf+rimCNERl/vDV0LjEcpIc4tVhuqwYWSF//kkqaHI1QiWBbqbUJGzQV+5OjoWRzZEb/XBaOFj4lhTobTwQxEXBuNBMlPrHLTCg/brWkxLD/Txio0W3N5y0LYOUYOgHxnL1/98T/BBQTCEvw3WUb8kq0eDfsCBrGgME0MtgYF43EL05MKtMSX1sktbM6KRpPfmAmAyZoC27yuK6Tl40I+/x8B0r47wnzp25apsW+AqI66czyTCAIjUxqHpqaVxy5YiLmoniBBjimlb2iC+USvKorBqyc4xmEyR7iCi/AGLmWQJTwQLwFQSPUHvljVxNBsnts5Rv8HXs58BARGmYamxFvOe4KjgEIBy6+vtrtm7dv7AdRNoW2pjHvJG5bBaVm/5fYY5tRfRKjhg321sbh0HBajO8f+s4noOlAjbZiPZ756ovcZvzIp4fB6Rp5//0Qcqj7ksv1CmkH9BWQ2LJxvay6CdUVTZpwuENgC8Jntfsvi43HRQZi/I/7gHsQ51Ehd4orsmnn4BKjhg321sbh0HBajO8f+s4noOlAjbZiPZ756ovcZvzIp4fB6Rp5//0Qcqj7ksv1CmkH9BWQ2LJxvay6CdUVTZpwuENgC8Jntfsvi43HRQZi/I/7gHsQ51Ehd4orsmnn4H+xApWax3PNLI4mhaiDhAJSbkIdPOKIfTBXS15QS61EIx7yzFWPpsElRRe8Pnp+kUx/LKHcoSYVMT1qq8vUqATDYOirwWJy7PEqQ+63Jc5WnIzwGVVX4f3giri8xhTkzd5wgG0gRJkXk6AJY2j0BRsCvxbc2IeZKvQUAW8bqn0KESDtXZlxbW4V0qyVoHj4Vv4knCXn7VvKLvKvpeNe3HCPcwY6r0XHs3nMFgxgiZdpY6nfmj1ITcwu0G4rWfyaAQ==",
   "committee": [
-    "2b6b8a85be2945e23ee11a9125cc72909569e363e1d506b151c40b055d772d8f",
-    "8235fa6bfe3ca4132df56991c1dbb71993d8c9c12c5557dcf2d7e5a2233ee83b",
-    "88ae5eec5d46c73955f297a65f216341a48f1d542bfbfd4fc965bd93deda9f71"
+    "12a3860df6d6c6e1d0705a8cef1fface27a0e9408db6623d9ef9ea8bdc66fcc8",
+    "a787c1e91a79fffd1072a8fb92cbf50a6907f41590d8b271bdacba09d5154d9a",
+    "70b843600bc267b5fb2f8b8dc7450662fc8ffb807b10e75121778a2bb269e7e0"
   ],
   "realm": 0,
-  "target": 0
+  "target": 0,
+  "program": "8796de34d4309f6bf8240b13770581bf076d42f4781e8c18fee142449a768727",
+  "job_id": 0,
+  "previous_heads": [
+    "12a3860df6d6c6e1d0705a8cef1fface27a0e9408db6623d9ef9ea8bdc66fcc8",
+    "a787c1e91a79fffd1072a8fb92cbf50a6907f41590d8b271bdacba09d5154d9a",
+    "70b843600bc267b5fb2f8b8dc7450662fc8ffb807b10e75121778a2bb269e7e0"
+  ]
 },
   "ring71":{
   "filename": "ring71_outer_lab_r1.bin",
-  "size_bytes": 7776,
-  "sha256": "a4836519f6a29d1c97669a786495412d667d82b56fff28e4f6fd678b08ddd97b",
+  "size_bytes": 7726,
+  "sha256": "9af54b4f61ddd62183e6b2492a8a510351d1d433f6affaa096c4a87858a8cad6",
   "n0": 16,
   "delta0": "<= 1.0045",
-  "total_steps": 22,
-  "max_step_cu": 966125,
-  "total_verify_cu": 15185490,
+  "total_steps": 31,
+  "max_step_cu": 895111,
+  "total_verify_cu": 20813804,
   "upload_chunks": 9,
-  "close_cu": 21715,
+  "close_cu": 15714,
   "phases": [
     {
       "name": "InitLane",
+      "desc": "XofRng lane expansion (8 rings/step) + ProofBuffer freeze & buffer_digest commit",
       "steps": [
         0,
         1
       ],
-      "cu_min": 272262,
-      "cu_max": 659896,
-      "desc": "XofRng lane expansion (8 rings/step) + ProofBuffer freeze & buffer_digest commit"
+      "cu_min": 267707,
+      "cu_max": 690153
     },
     {
       "name": "InitAndJl",
+      "desc": "olab/plan, olab/t-rnd, JlMatrix seed, l2 norm bound ||p||_2^2 <= 256 B^2",
       "steps": [
         2,
         2
       ],
-      "cu_min": 324926,
-      "cu_max": 324926,
-      "desc": "olab/plan, olab/t-rnd, JlMatrix seed, l2 norm bound ||p||_2^2 <= 256 B^2"
+      "cu_min": 317324,
+      "cu_max": 317324
     },
     {
       "name": "JlBeta",
+      "desc": "3 copies Tr(v_t) == <beta_t, p>, non-interleaved olab/jl-tr & gammas",
       "steps": [
         3,
         5
       ],
-      "cu_min": 298453,
-      "cu_max": 518034,
-      "desc": "3 copies Tr(v_t) == <beta_t, p>, non-interleaved olab/jl-tr & gammas"
+      "cu_min": 296912,
+      "cu_max": 484428
     },
     {
       "name": "JlCombine",
+      "desc": "One JL block per transaction.",
       "steps": [
         6,
-        14
+        23
       ],
-      "cu_min": 618155,
-      "cu_max": 966125,
-      "desc": "One JL block per transaction."
+      "cu_min": 393783,
+      "cu_max": 895111
     },
     {
       "name": "FinalInit",
+      "desc": "olab/h-rnd, C_{28,9} fold challenges, zero-NTT eval_folded_rhs & expected_t",
       "steps": [
-        15,
-        15
+        24,
+        24
       ],
-      "cu_min": 436151,
-      "cu_max": 436151,
-      "desc": "olab/h-rnd, C_{28,9} fold challenges, zero-NTT eval_folded_rhs & expected_t"
+      "cu_min": 429128,
+      "cu_max": 429128
     },
     {
       "name": "FinalUnpack",
+      "desc": "Canonical Golomb-Rice unpack_l2_witness + ||z||_2^2 <= out_bound_sq",
       "steps": [
-        16,
-        16
+        25,
+        25
       ],
-      "cu_min": 425715,
-      "cu_max": 425715,
-      "desc": "Canonical Golomb-Rice unpack_l2_witness + ||z||_2^2 <= out_bound_sq"
+      "cu_min": 421171,
+      "cu_max": 421171
     },
     {
       "name": "FinalCols",
+      "desc": "CRT reductions and final equality checks.",
       "steps": [
-        17,
-        21
+        26,
+        30
       ],
-      "cu_min": 471514,
-      "cu_max": 858879,
-      "desc": "CRT reductions and final equality checks."
+      "cu_min": 422996,
+      "cu_max": 779519
     }
   ],
   "step_cu": [
-    659896,
-    272262,
-    324926,
-    303845,
-    298453,
-    518034,
-    882963,
-    966125,
-    965769,
-    965460,
-    965111,
-    964750,
-    964429,
-    964030,
-    618155,
-    436151,
-    425715,
-    858879,
-    840022,
-    840211,
-    471514,
-    678790
+    690153,
+    267707,
+    317324,
+    302305,
+    296912,
+    484428,
+    792314,
+    843223,
+    798010,
+    895111,
+    796215,
+    894706,
+    795841,
+    894353,
+    795548,
+    894082,
+    795186,
+    893705,
+    794859,
+    893375,
+    794515,
+    893019,
+    393783,
+    431623,
+    429128,
+    421171,
+    779519,
+    760859,
+    767022,
+    422996,
+    584812
   ]
 }
 };

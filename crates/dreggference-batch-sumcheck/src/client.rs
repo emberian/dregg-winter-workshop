@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Host-side Solana instruction builders and deterministic `CreateAccountWithSeed` helpers
+//! Host-side Solana instruction builders and signed session allocation
 //! for `dreggference-batch-sumcheck`.
 
 use solana_address::Address;
@@ -17,23 +17,15 @@ use crate::sumcheck::BatchSumcheckStatement;
 /// Maximum raw chunk payload per `IX_APPEND_CHUNK` transaction (fits cleanly inside Solana's `1,232 B` tx MTU!).
 pub const MAX_CHUNK_BYTES: usize = 960;
 
-/// Compute deterministic `CreateAccountWithSeed` address (supports up to `10 MiB` in ONE tx!).
-pub fn derived_session_address(base: &Address, seed: &str, program_id: &Address) -> Address {
-    Address::create_with_seed(base, seed, program_id).expect("valid seed <= 32 bytes")
-}
-
-/// Allocate a deterministic derived account of up to `10 MiB` in a single top-level tx!
-pub fn ix_create_account_with_seed(
+/// Allocate a session keypair account. Its key must also sign initialization.
+pub fn ix_create_session_account(
     payer: &Address,
-    base: &Address,
-    seed: &str,
+    session: &Address,
     lamports: u64,
     space: u64,
     program_id: &Address,
-) -> (Address, Instruction) {
-    let addr = derived_session_address(base, seed, program_id);
-    let ix = system_ix::create_account_with_seed(payer, &addr, base, seed, lamports, space, program_id);
-    (addr, ix)
+) -> Instruction {
+    system_ix::create_account(payer, session, lamports, space, program_id)
 }
 
 /// Set compute unit limit (note: zero heap request needed — program uses `0 B` heap!).
@@ -53,7 +45,7 @@ pub fn ix_init_buffer(
     Instruction {
         program_id: *program_id,
         accounts: vec![
-            AccountMeta::new(*buffer, false),
+            AccountMeta::new(*buffer, true),
             AccountMeta::new_readonly(*authority, true),
         ],
         data,
@@ -123,7 +115,7 @@ pub fn ix_init_olab_standalone(
     Instruction {
         program_id: *program_id,
         accounts: vec![
-            AccountMeta::new(*state, false),
+            AccountMeta::new(*state, true),
             AccountMeta::new_readonly(*proof_buf, false),
             AccountMeta::new_readonly(*authority, true),
         ],
@@ -160,7 +152,7 @@ pub fn ix_verify_sumcheck_staged(
     Instruction {
         program_id: *program_id,
         accounts: vec![
-            AccountMeta::new(*sc_state, false),
+            AccountMeta::new(*sc_state, true),
             AccountMeta::new_readonly(*proof_buf, false),
             AccountMeta::new_readonly(*authority, true),
         ],
@@ -182,7 +174,7 @@ pub fn ix_verify_sumcheck_inline(
     Instruction {
         program_id: *program_id,
         accounts: vec![
-            AccountMeta::new(*sc_state, false),
+            AccountMeta::new(*sc_state, true),
             AccountMeta::new_readonly(*authority, true),
         ],
         data,
@@ -214,7 +206,7 @@ pub fn ix_chain_sumcheck_to_olab(
     Instruction {
         program_id: *program_id,
         accounts: vec![
-            AccountMeta::new(*olab_state, false),
+            AccountMeta::new(*olab_state, true),
             AccountMeta::new_readonly(*sc_state, false),
             AccountMeta::new_readonly(*proof_buf, false),
             AccountMeta::new_readonly(*authority, true),

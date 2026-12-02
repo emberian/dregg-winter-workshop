@@ -249,6 +249,7 @@ pub fn token_transfer_checked(
     if !is_valid_token_program(token_program.address()) || !mint.owned_by(token_program.address()) {
         return Err(ProgramError::IncorrectProgramId);
     }
+    validate_transfer_mint(&mint.try_borrow()?, decimals)?;
     if amount == 0 {
         return Ok(());
     }
@@ -259,7 +260,6 @@ pub fn token_transfer_checked(
     {
         return Err(err(DreggError::InvalidAccountData));
     }
-    validate_transfer_mint(&mint.try_borrow()?, decimals)?;
     let mut data = [0u8; 10];
     data[0] = 12; // TransferChecked
     data[1..9].copy_from_slice(&amount.to_le_bytes());
