@@ -283,7 +283,7 @@ fn rejects_erasure_receipt_zeros_and_every_byte_flip() {
 }
 
 #[test]
-fn invalid_returned_attestation_preserves_the_owner_chain_head() {
+fn damaged_attestation_preserves_the_head_and_retry_recovers_the_signed_transition() {
     use dark_pcg_custody::wire::Link;
     use std::os::unix::net::UnixStream;
 
@@ -303,6 +303,21 @@ fn invalid_returned_attestation_preserves_the_owner_chain_head() {
     assert!(m.owner.revoke_episode(55, 1).is_err());
     assert_eq!(m.owner.realm_state_commits(55), prior);
     m.owner.links[0] = relay.join().unwrap();
+    let receipt = m.owner.revoke_episode(55, 1).unwrap().receipt;
+    receipt.verify(&m.owner.custodian_pks(), &prior.unwrap()).unwrap();
+    assert_eq!(m.owner.realm_state_commits(55), Some(receipt.commits));
+    // A duplicate cannot advance or roll back an already acknowledged transition.
+    assert!(m.owner.revoke_episode(55, 1).is_err());
+    assert_eq!(m.owner.realm_state_commits(55), Some(receipt.commits));
+
+    let ep = episodes();
+    let payload = IngestPayload::honest(&ep.x[&2], &ep.t[&2]);
+    m.owner.ingest(55, 2, &payload).unwrap().verdict.unwrap();
+    let head = m.owner.realm_state_commits(55).unwrap();
+    assert!(m.owner.revoke_episode(55, 1).is_err());
+    assert_eq!(m.owner.realm_state_commits(55), Some(head));
+    let second = m.owner.revoke_episode(55, 2).unwrap().receipt;
+    second.verify(&m.owner.custodian_pks(), &head).unwrap();
     m.close();
 }
 

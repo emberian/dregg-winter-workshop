@@ -266,6 +266,9 @@ struct Realm {
     table: BTreeMap<u64, Rank1Episode>,
     pending: HashMap<u64, PendingIngest>,
     pending_query: Option<(u64, AuthShare)>,
+    // The last successful state transition can be acknowledged again on a live link.
+    // Keep only the public signed response, never an erased episode or its shares.
+    last_revoke: Option<(u64, Vec<u8>)>,
 }
 
 impl Realm {
@@ -1125,6 +1128,7 @@ impl PlasticCustodian {
             table: BTreeMap::new(),
             pending: HashMap::new(),
             pending_query: None,
+            last_revoke: None,
         };
         let init_commit = commit(&rm.state_bytes());
         self.realms.insert(realm, rm);
@@ -1271,6 +1275,7 @@ impl PlasticCustodian {
         if reject.is_none() {
             rm.agg_u.add_assign(&u_claim);
             rm.agg_v.add_assign(&v_claim);
+            rm.last_revoke = None;
             rm.table.insert(eid, Rank1Episode { u: u_claim, v: v_claim });
         }
         let state_commit = commit(&rm.state_bytes());
@@ -1739,8 +1744,14 @@ impl PlasticCustodian {
 
     fn revoke(&mut self, r: &mut R) -> io::Result<Vec<u8>> {
         let (realm, target) = (r.u64(), r.u64());
-        if !self.realm(realm)?.table.contains_key(&target) {
-            return Err(invalid("unknown episode"));
+        let rm = self.realm(realm)?;
+        if let Some((last_target, response)) = &rm.last_revoke {
+            if *last_target == target {
+                return Ok(response.clone());
+            }
+        }
+        if !rm.table.contains_key(&target) {
+            return Ok(vec![0]);
         }
         // Snapshot and commit-reveal pre-revocation state commitments before mutating shares.
         let prev_c_i = commit(&self.realm(realm)?.state_bytes());
@@ -1897,8 +1908,7 @@ impl PlasticCustodian {
             rm.table = table_old;
             rm.table.insert(target, tgt);
         }
-        self.realms.insert(realm, rm);
-        Ok(W::default()
+        let response = W::default()
             .u8(ok as u8)
             .bytes(&prev_c_i)
             .bytes(&c_i)
@@ -1909,7 +1919,12 @@ impl PlasticCustodian {
             .bytes(&tag_i)
             .bytes(&pk_i)
             .bytes(&sig_i)
-            .0)
+            .0;
+        if ok {
+            rm.last_revoke = Some((target, response.clone()));
+        }
+        self.realms.insert(realm, rm);
+        Ok(response)
     }
 }
 
@@ -2181,6 +2196,7 @@ impl PlasticOwner {
         let mut signatures = [[0u8; 64]; 3];
         for (i, rep) in r.iter().enumerate() {
             let (&status, mut fields) = rep.split_first().ok_or_else(|| invalid("missing revoke status"))?;
+            if status == 0 && fields.is_empty() { return Err(invalid("unknown episode")); }
             if status > 1 { return Err(invalid("invalid revoke status")); }
             custodian_ok[i] = status == 1;
             prev_commits[i] = revoke_field(&mut fields)?;
