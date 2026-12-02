@@ -902,6 +902,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "panzk-zktls"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
+ "dsig-spine",
+ "panzk-voleith",
+ "panzk-xorand",
+ "panzk-zkvm",
+]
+
+[[package]]
 name = "panzk-zkvm"
 version = "0.1.0"
 dependencies = [

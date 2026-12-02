@@ -1,6 +1,7 @@
 import PanZk.Passkey.Final
 import PanZk.Passkey.ClientDataXorAnd
 import PanZk.Passkey.MacLink
+import PanZk.Passkey.JointWhirP256
 import PanZk.Zkvm.GatesXorAnd
 import PanZk.Zkvm.VoleQsRbr
 
@@ -42,6 +43,10 @@ open PanZk.Pancake PanZk.Compile PanZk.Zkvm PanZk.Zkvm.XorAnd PanZk.Zkvm.GatesXo
 open PanZk.Zkvm.BinaryCircuit PanZk.Zkvm.VoleQs PanZk.Zkvm.VoleQsRbr PanZk.Zkvm.BinExtVole
 open PanZk.Passkey PanZk.Passkey.DfaXorAnd PanZk.Passkey.ClientDataDfa PanZk.Passkey.ClientDataXorAnd
 open PanZk.Passkey.MacLink
+open PanZk.Passkey.JointWhirP256
+open Dsig.Piop (CommRingOps LawfulIntegralDomain)
+open Dsig.ConcreteSecurity (Frac)
+open Dsig.ConcreteSecurity.Whir (budget qromEnvelope logQueryBudget targetBits)
 open Dsig.Automata (FinDfa finDfaAccepts finDfaRunFrom)
 open Dsig.Compiler.RegionDescriptor
 open Dsig.Emit.P256 (ecdsaP256Verify)
@@ -632,5 +637,301 @@ theorem zk_passkey_mac_hvzk {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.Is
   refine ⟨(mac_reps_hiding MacLink.REPS A X1 X2 hA).2.2.2, fun ms hms => ?_⟩
   exact ⟨mac_reps_hiding_count univMac hndMac hallMac MacLink.REPS A X1 ms hA hms,
     mac_reps_hiding_count univMac hndMac hallMac MacLink.REPS A X2 ms hA hms⟩
+
+/-! ## 8. Composed Joint 3-Commitment Staggered P-256 + VOLE + MAC-Link RBR & QROM-128 Soundness -/
+
+open Classical in
+/-- **Composed `ZkPasskeySystem` joint 3-commitment staggered RBR & QROM-128 soundness
+(`zk_passkey_joint_staggered_rbr_sound`).**
+
+Unifies `zk_passkey_rbr_sound_qromS` (binary VOLE-in-the-head over `BinExt320` + 3-repetition
+`GF(2^128)` interface MAC link at `qromS`, `B = 265`) with `three_commit_staggered_stack_sound`
+and kernel-certified `staggeredTripleCheck sched = true` (`JointWhirP256`):
+
+Whenever `¬ Relation st` and `staggeredTripleCheck sched = true`:
+1. **Certified 3-commitment staggered WHIR schedule (`sched`):** variable alignment holds across
+   both merges (`sched.varsA - sched.r0A.fold = sched.varsB - sched.r0B.fold` and
+   `sched.gVarsAfterPre = sched.varsRem - sched.r0Rem.fold`), every WHIR RBR term is bounded by
+   `budget (staggeredTripleKBound sched) ≤ 2^-264`, and the `[CDHZ25]` QROM envelope at `2^64`
+   quantum random-oracle queries is `≤ 2^-128`;
+2. **VOLE Round-1 KOS consistency:** bounded by `2^-265` (`qromS.B`);
+3. **Exhaustive 3-way soundness dichotomy:** either
+   - **(a) Binary VOLE fails:** Rounds 2 (`χ`) and 3 (`Δ` with PoW grinding) each accept on at
+     most fraction `2^-265`, OR
+   - **(b) 768-bit interface MAC link fails (`X_vole ≠ X_fp`):** across 3 independent `GF(2^128)`
+     repetitions, at most `|Fmac|^{15}` of `|Fmac|^{18}` challenge tuples accept (`≤ 2^-384 ≤ 2^-265`), OR
+   - **(c) 3-commitment staggered WHIR merge fails (`valA ≠ sigA ∨ valB ≠ sigB ∨ valRem ≠ sigRem`):**
+     across `Sext.length * Sext.length` merge challenge pairs `(ξ_1, ξ_2) ∈ challengePairs Sext`,
+     at most `2 * Sext.length` pairs satisfy the two-stage stacked claim (`≤ 2 / |Sext|`). -/
+theorem zk_passkey_joint_staggered_rbr_sound
+    {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.IsCharP Fmac 2] [DecidableEq Fmac]
+    {Fext : Type} [LawfulIntegralDomain Fext] [DecidableEq Fext]
+    (sched : StaggeredTripleSchedule) (hsched : staggeredTripleCheck sched = true)
+    (Sext : List Fext) (hSext : Sext.Nodup) (hSextPos : 0 < Sext.length)
+    (valA sigA valB sigB valRem sigRem : Fext)
+    (univMac : List Fmac) (hndMac : univMac.Nodup) (hcardMac : univMac.length = 2 ^ 128)
+    (pack128 : (Nat → Bool) → Fmac)
+    (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
+    (st : Statement) (hno : ¬ Relation st)
+    (C : XorAnd.Circuit) (hord : Ordered C.inputs C.rows) (claims : List (Lin × Bool))
+    (q0 : BinExt320 → Nat → BinExt320) (v0 : Nat → BinExt320) (w0 : Nat → Bool)
+    (qstar : BinExt320 → BinExt320) (vstar ustar : BinExt320)
+    (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
+    (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
+    (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
+    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
+      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+    (hfpOrStack : PrimeHalfHolds qxFp qyFp eFp r s ∨ (valA ≠ sigA ∨ valB ≠ sigB ∨ valRem ≠ sigRem))
+    (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
+    -- 1. Certified 3-commitment staggered WHIR alignment, RBR ≤ 2^-264, and QROM ≤ 2^-128
+    (sched.varsA - sched.r0A.fold = sched.varsB - sched.r0B.fold ∧
+     sched.gVarsAfterPre = sched.varsRem - sched.r0Rem.fold ∧
+     (∀ t ∈ staggeredTripleTerms sched, t ≤ budget (staggeredTripleKBound sched)) ∧
+     budget (staggeredTripleKBound sched) ≤ Frac.twoNeg 264 ∧
+     qromEnvelope logQueryBudget (staggeredTripleChallengeRounds sched)
+       (budget (staggeredTripleKBound sched)) ≤ Frac.twoNeg targetBits) ∧
+    -- 2. VOLE Round-1 KOS consistency over `BinExt320`
+    (∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
+      S.length ≤ 2 ^ qromS.nΔ →
+      (∀ a ∈ S, ∀ i, 320 * (blocks + qromS.r) ≤ i → a.2 i = 0) →
+      ((voleHashKeys blocks qromS.r).filter fun α =>
+        decide (Bad (voleHashExt blocks qromS.r α) S)).length * 2 ^ qromS.B ≤
+        (voleHashKeys blocks qromS.r).length) ∧
+    -- 3. Exhaustive 3-way dichotomy: VOLE fails ∨ MAC link fails ∨ 3-commitment WHIR merge fails
+    ((∃ j,
+        (∀ χ : Nat → BinExt320,
+          (BinExt320.elems.filter fun x =>
+            decide (bsum (upd χ j x) (fun c => bit (c.defect (bits C.rows w0))) 0
+              (constraints C claims) = 0)).length * 2 ^ qromS.B ≤ BinExt320.elems.length) ∧
+        (∀ (χ : Nat → BinExt320) (at' bt : BinExt320),
+          bsum χ (fun c => bit (c.defect (bits C.rows w0))) 0 (constraints C claims) ≠ 0 →
+          ((List.range (2 ^ (qromS.nΔ + qromS.w))).filter fun c => grindOk qromS c &&
+            decide (Accepts (keys (embBinExt320 c) C.rows (q0 (embBinExt320 c)))
+              (qstar (embBinExt320 c)) (embBinExt320 c) χ (constraints C claims) at' bt)).length *
+            2 ^ qromS.B ≤ 2 ^ (qromS.nΔ + qromS.w))) ∨
+     (((prodN (prodN univMac MacLink.BLOCKS) 3).filter fun A =>
+        decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
+          macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length ≤
+        univMac.length ^ (3 * 5) ∧
+      ((prodN (prodN univMac MacLink.BLOCKS) 3).filter fun A =>
+        decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
+          macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length *
+        2 ^ qromS.B ≤ (prodN (prodN univMac MacLink.BLOCKS) 3).length) ∨
+     ((challengePairs Sext).length = Sext.length * Sext.length ∧
+      ((challengePairs Sext).filter fun p =>
+        decide (CommRingOps.add (CommRingOps.add valA (CommRingOps.mul p.1 valB))
+                  (CommRingOps.mul p.2 valRem) =
+                CommRingOps.add (CommRingOps.add sigA (CommRingOps.mul p.1 sigB))
+                  (CommRingOps.mul p.2 sigRem))).length ≤ 2 * Sext.length ∧
+      Frac.ofDiv
+        ((challengePairs Sext).filter fun p =>
+          decide (CommRingOps.add (CommRingOps.add valA (CommRingOps.mul p.1 valB))
+                    (CommRingOps.mul p.2 valRem) =
+                  CommRingOps.add (CommRingOps.add sigA (CommRingOps.mul p.1 sigB))
+                    (CommRingOps.mul p.2 sigRem))).length
+        (challengePairs Sext).length ≤ ⟨2, Sext.length, hSextPos⟩)) := by
+  have hwhir := staggeredTripleCheck_sound hsched
+  rcases hfpOrStack with hfp | hstack
+  · obtain ⟨hkos, hdic⟩ := zk_passkey_rbr_sound_qromS univMac hndMac hcardMac pack128 hpack
+      st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
+      qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfp bsVole bsFp hbV hbF
+    refine ⟨hwhir, hkos, ?_⟩
+    rcases hdic with hvole | hmac
+    · exact Or.inl hvole
+    · exact Or.inr (Or.inl hmac)
+  · have hvok := deployedQromS.ok_vole deployedQromS_ok
+    have hfb := deployedQromS.ok_fieldBits deployedQromS_ok
+    have hkos : ∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
+        S.length ≤ 2 ^ qromS.nΔ →
+        (∀ a ∈ S, ∀ i, 320 * (blocks + qromS.r) ≤ i → a.2 i = 0) →
+        ((voleHashKeys blocks qromS.r).filter fun α =>
+          decide (Bad (voleHashExt blocks qromS.r α) S)).length * 2 ^ qromS.B ≤
+          (voleHashKeys blocks qromS.r).length :=
+      fun blocks S hS hsupp => kos_round_voleHash qromS hvok hfb blocks S hS hsupp
+    have hst := three_commit_staggered_stack_sound Sext hSext hSextPos
+      valA sigA valB sigB valRem sigRem hstack
+    exact ⟨hwhir, hkos, Or.inr (Or.inr hst)⟩
+
+open Classical in
+/-- Concrete instantiation of `zk_passkey_joint_staggered_rbr_sound` at the deployed
+`p256LinkedCompressedSchedule` (`(20, 18, 13, grind=16)` 3-round `G`, `EvalCollapse` + 1-bit
+blinding, certified by `p256LinkedCompressedSchedule_ok`). -/
+theorem zk_passkey_compressed_staggered_rbr_sound
+    {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.IsCharP Fmac 2] [DecidableEq Fmac]
+    {Fext : Type} [LawfulIntegralDomain Fext] [DecidableEq Fext]
+    (Sext : List Fext) (hSext : Sext.Nodup) (hSextPos : 0 < Sext.length)
+    (valA sigA valB sigB valRem sigRem : Fext)
+    (univMac : List Fmac) (hndMac : univMac.Nodup) (hcardMac : univMac.length = 2 ^ 128)
+    (pack128 : (Nat → Bool) → Fmac)
+    (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
+    (st : Statement) (hno : ¬ Relation st)
+    (C : XorAnd.Circuit) (hord : Ordered C.inputs C.rows) (claims : List (Lin × Bool))
+    (q0 : BinExt320 → Nat → BinExt320) (v0 : Nat → BinExt320) (w0 : Nat → Bool)
+    (qstar : BinExt320 → BinExt320) (vstar ustar : BinExt320)
+    (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
+    (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
+    (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
+    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
+      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+    (hfpOrStack : PrimeHalfHolds qxFp qyFp eFp r s ∨ (valA ≠ sigA ∨ valB ≠ sigB ∨ valRem ≠ sigRem))
+    (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
+    (p256LinkedCompressedSchedule.varsA - p256LinkedCompressedSchedule.r0A.fold =
+       p256LinkedCompressedSchedule.varsB - p256LinkedCompressedSchedule.r0B.fold ∧
+     p256LinkedCompressedSchedule.gVarsAfterPre =
+       p256LinkedCompressedSchedule.varsRem - p256LinkedCompressedSchedule.r0Rem.fold ∧
+     (∀ t ∈ staggeredTripleTerms p256LinkedCompressedSchedule,
+       t ≤ budget (staggeredTripleKBound p256LinkedCompressedSchedule)) ∧
+     budget (staggeredTripleKBound p256LinkedCompressedSchedule) ≤ Frac.twoNeg 264 ∧
+     qromEnvelope logQueryBudget (staggeredTripleChallengeRounds p256LinkedCompressedSchedule)
+       (budget (staggeredTripleKBound p256LinkedCompressedSchedule)) ≤ Frac.twoNeg targetBits) ∧
+    (∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
+      S.length ≤ 2 ^ qromS.nΔ →
+      (∀ a ∈ S, ∀ i, 320 * (blocks + qromS.r) ≤ i → a.2 i = 0) →
+      ((voleHashKeys blocks qromS.r).filter fun α =>
+        decide (Bad (voleHashExt blocks qromS.r α) S)).length * 2 ^ qromS.B ≤
+        (voleHashKeys blocks qromS.r).length) ∧
+    ((∃ j,
+        (∀ χ : Nat → BinExt320,
+          (BinExt320.elems.filter fun x =>
+            decide (bsum (upd χ j x) (fun c => bit (c.defect (bits C.rows w0))) 0
+              (constraints C claims) = 0)).length * 2 ^ qromS.B ≤ BinExt320.elems.length) ∧
+        (∀ (χ : Nat → BinExt320) (at' bt : BinExt320),
+          bsum χ (fun c => bit (c.defect (bits C.rows w0))) 0 (constraints C claims) ≠ 0 →
+          ((List.range (2 ^ (qromS.nΔ + qromS.w))).filter fun c => grindOk qromS c &&
+            decide (Accepts (keys (embBinExt320 c) C.rows (q0 (embBinExt320 c)))
+              (qstar (embBinExt320 c)) (embBinExt320 c) χ (constraints C claims) at' bt)).length *
+            2 ^ qromS.B ≤ 2 ^ (qromS.nΔ + qromS.w))) ∨
+     (((prodN (prodN univMac MacLink.BLOCKS) 3).filter fun A =>
+        decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
+          macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length ≤
+        univMac.length ^ (3 * 5) ∧
+      ((prodN (prodN univMac MacLink.BLOCKS) 3).filter fun A =>
+        decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
+          macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length *
+        2 ^ qromS.B ≤ (prodN (prodN univMac MacLink.BLOCKS) 3).length) ∨
+     ((challengePairs Sext).length = Sext.length * Sext.length ∧
+      ((challengePairs Sext).filter fun p =>
+        decide (CommRingOps.add (CommRingOps.add valA (CommRingOps.mul p.1 valB))
+                  (CommRingOps.mul p.2 valRem) =
+                CommRingOps.add (CommRingOps.add sigA (CommRingOps.mul p.1 sigB))
+                  (CommRingOps.mul p.2 sigRem))).length ≤ 2 * Sext.length ∧
+      Frac.ofDiv
+        ((challengePairs Sext).filter fun p =>
+          decide (CommRingOps.add (CommRingOps.add valA (CommRingOps.mul p.1 valB))
+                    (CommRingOps.mul p.2 valRem) =
+                  CommRingOps.add (CommRingOps.add sigA (CommRingOps.mul p.1 sigB))
+                    (CommRingOps.mul p.2 sigRem))).length
+        (challengePairs Sext).length ≤ ⟨2, Sext.length, hSextPos⟩)) :=
+  zk_passkey_joint_staggered_rbr_sound p256LinkedCompressedSchedule p256LinkedCompressedSchedule_ok
+    Sext hSext hSextPos valA sigA valB sigB valRem sigRem univMac hndMac hcardMac pack128 hpack
+    st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
+    qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfpOrStack bsVole bsFp hbV hbF
+
+open Classical in
+/-- Concrete instantiation of `zk_passkey_joint_staggered_rbr_sound` at the deployed `3752663`
+`p256LinkedJointSchedule_3752663` (`(21, 19, 14, grind=16)` 4-round `G`, certified by
+`p256LinkedJointSchedule_3752663_ok`). -/
+theorem zk_passkey_joint_3752663_rbr_sound
+    {Fmac : Type} [Lean.Grind.Field Fmac] [Lean.Grind.IsCharP Fmac 2] [DecidableEq Fmac]
+    {Fext : Type} [LawfulIntegralDomain Fext] [DecidableEq Fext]
+    (Sext : List Fext) (hSext : Sext.Nodup) (hSextPos : 0 < Sext.length)
+    (valA sigA valB sigB valRem sigRem : Fext)
+    (univMac : List Fmac) (hndMac : univMac.Nodup) (hcardMac : univMac.length = 2 ^ 128)
+    (pack128 : (Nat → Bool) → Fmac)
+    (hpack : ∀ f g : Nat → Bool, pack128 f = pack128 g → ∀ k < 128, f k = g k)
+    (st : Statement) (hno : ¬ Relation st)
+    (C : XorAnd.Circuit) (hord : Ordered C.inputs C.rows) (claims : List (Lin × Bool))
+    (q0 : BinExt320 → Nat → BinExt320) (v0 : Nat → BinExt320) (w0 : Nat → Bool)
+    (qstar : BinExt320 → BinExt320) (vstar ustar : BinExt320)
+    (hcorr : ∀ Δ j, j ∉ derivedOuts C.rows → Corr (q0 Δ) v0 w0 Δ j)
+    (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ)
+    (sh : Shape) (base : Pancake.Word) (mem : List Pancake.Word) (resp : List Pancake.Word) (k : Nat)
+    (wGlue wDfa : Nat → Bool) (qxVole qyVole eVole qxFp qyFp eFp : List UInt8) (r s : Nat)
+    (hbinExtract : Sat C (bits C.rows w0) → (∀ cl ∈ claims, cl.1.val (bits C.rows w0) = cl.2) →
+      BinaryHalfHolds sh st base mem resp k wGlue wDfa qxVole qyVole eVole)
+    (hfpOrStack : PrimeHalfHolds qxFp qyFp eFp r s ∨ (valA ≠ sigA ∨ valB ≠ sigB ∨ valRem ≠ sigRem))
+    (bsVole bsFp : List Fmac) (hbV : bsVole.length = 3) (hbF : bsFp.length = 3) :
+    (p256LinkedJointSchedule_3752663.varsA - p256LinkedJointSchedule_3752663.r0A.fold =
+       p256LinkedJointSchedule_3752663.varsB - p256LinkedJointSchedule_3752663.r0B.fold ∧
+     p256LinkedJointSchedule_3752663.gVarsAfterPre =
+       p256LinkedJointSchedule_3752663.varsRem - p256LinkedJointSchedule_3752663.r0Rem.fold ∧
+     (∀ t ∈ staggeredTripleTerms p256LinkedJointSchedule_3752663,
+       t ≤ budget (staggeredTripleKBound p256LinkedJointSchedule_3752663)) ∧
+     budget (staggeredTripleKBound p256LinkedJointSchedule_3752663) ≤ Frac.twoNeg 264 ∧
+     qromEnvelope logQueryBudget (staggeredTripleChallengeRounds p256LinkedJointSchedule_3752663)
+       (budget (staggeredTripleKBound p256LinkedJointSchedule_3752663)) ≤ Frac.twoNeg targetBits) ∧
+    (∀ (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320))),
+      S.length ≤ 2 ^ qromS.nΔ →
+      (∀ a ∈ S, ∀ i, 320 * (blocks + qromS.r) ≤ i → a.2 i = 0) →
+      ((voleHashKeys blocks qromS.r).filter fun α =>
+        decide (Bad (voleHashExt blocks qromS.r α) S)).length * 2 ^ qromS.B ≤
+        (voleHashKeys blocks qromS.r).length) ∧
+    ((∃ j,
+        (∀ χ : Nat → BinExt320,
+          (BinExt320.elems.filter fun x =>
+            decide (bsum (upd χ j x) (fun c => bit (c.defect (bits C.rows w0))) 0
+              (constraints C claims) = 0)).length * 2 ^ qromS.B ≤ BinExt320.elems.length) ∧
+        (∀ (χ : Nat → BinExt320) (at' bt : BinExt320),
+          bsum χ (fun c => bit (c.defect (bits C.rows w0))) 0 (constraints C claims) ≠ 0 →
+          ((List.range (2 ^ (qromS.nΔ + qromS.w))).filter fun c => grindOk qromS c &&
+            decide (Accepts (keys (embBinExt320 c) C.rows (q0 (embBinExt320 c)))
+              (qstar (embBinExt320 c)) (embBinExt320 c) χ (constraints C claims) at' bt)).length *
+            2 ^ qromS.B ≤ 2 ^ (qromS.nΔ + qromS.w))) ∨
+     (((prodN (prodN univMac MacLink.BLOCKS) 3).filter fun A =>
+        decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
+          macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length ≤
+        univMac.length ^ (3 * 5) ∧
+      ((prodN (prodN univMac MacLink.BLOCKS) 3).filter fun A =>
+        decide (macTuple A (blocksOf768 pack128 (interfaceBits qxVole qyVole eVole)) bsVole =
+          macTuple A (blocksOf768 pack128 (interfaceBits qxFp qyFp eFp)) bsFp)).length *
+        2 ^ qromS.B ≤ (prodN (prodN univMac MacLink.BLOCKS) 3).length) ∨
+     ((challengePairs Sext).length = Sext.length * Sext.length ∧
+      ((challengePairs Sext).filter fun p =>
+        decide (CommRingOps.add (CommRingOps.add valA (CommRingOps.mul p.1 valB))
+                  (CommRingOps.mul p.2 valRem) =
+                CommRingOps.add (CommRingOps.add sigA (CommRingOps.mul p.1 sigB))
+                  (CommRingOps.mul p.2 sigRem))).length ≤ 2 * Sext.length ∧
+      Frac.ofDiv
+        ((challengePairs Sext).filter fun p =>
+          decide (CommRingOps.add (CommRingOps.add valA (CommRingOps.mul p.1 valB))
+                    (CommRingOps.mul p.2 valRem) =
+                  CommRingOps.add (CommRingOps.add sigA (CommRingOps.mul p.1 sigB))
+                    (CommRingOps.mul p.2 sigRem))).length
+        (challengePairs Sext).length ≤ ⟨2, Sext.length, hSextPos⟩)) :=
+  zk_passkey_joint_staggered_rbr_sound p256LinkedJointSchedule_3752663 p256LinkedJointSchedule_3752663_ok
+    Sext hSext hSextPos valA sigA valB sigB valRem sigRem univMac hndMac hcardMac pack128 hpack
+    st hno C hord claims q0 v0 w0 qstar vstar ustar hcorr hstar sh base mem resp k wGlue wDfa
+    qxVole qyVole eVole qxFp qyFp eFp r s hbinExtract hfpOrStack bsVole bsFp hbV hbF
+
+/-! ## 9. Axiom Verification Pins -/
+
+/-- info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms zk_passkey_sound
+
+/-- info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_rbr_sound_qromS' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms zk_passkey_rbr_sound_qromS
+
+/--
+info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_joint_staggered_rbr_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms zk_passkey_joint_staggered_rbr_sound
+
+/--
+info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_joint_3752663_rbr_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms zk_passkey_joint_3752663_rbr_sound
+
+/--
+info: 'PanZk.Passkey.ZkPasskeySound.zk_passkey_compressed_staggered_rbr_sound' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in #print axioms zk_passkey_compressed_staggered_rbr_sound
 
 end PanZk.Passkey.ZkPasskeySound

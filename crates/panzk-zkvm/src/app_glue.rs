@@ -18,7 +18,6 @@
 //!   composed with `@sha256`, `@blake3`, and `@chacha20_poly1305`.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use dsig_realcrypto::sha256::{H0 as SHA256_H0, compress as sha256_compress, pad as sha256_pad};
@@ -36,7 +35,7 @@ use panzk_xorand::chacha20::{
     chacha20_plaintext_wire, chacha20_poly1305_encrypt, chacha20_xor_block, clamp_poly1305_r,
     poly1305_step, poly1305_step_inputs, poly1305_step_ref,
 };
-use panzk_xorand::{Circuit, Lin, sha256, sha256_hin_wire, sha256_inputs_words};
+use panzk_xorand::{Circuit, Lin, Row, sha256, sha256_hin_wire, sha256_inputs_words};
 
 // ---------------------------------------------------------------------------
 // Lean-checked coprocessor wire-offset constants (`PanZk.Zkvm.AppGlue`)
@@ -452,13 +451,6 @@ fn remap_lin(l: &Lin, f: impl Fn(usize) -> usize) -> Lin {
     Lin { c: l.c, ws: l.ws.iter().map(|&w| f(w as usize) as u32).collect() }
 }
 
-fn render_lin(buf: &mut String, l: &Lin) {
-    buf.push(if l.c { '1' } else { '0' });
-    for &w in &l.ws {
-        let _ = write!(buf, " {w}");
-    }
-}
-
 /// Internal builder that accumulates ordered XOR-AND rows (using temporary virtual indices `>= inputs`
 /// during lowering and then remapping cleanly into a single canonical ordered `Circuit`).
 struct XorAndAssembler {
@@ -702,20 +694,18 @@ impl XorAndAssembler {
                 w
             }
         };
-        let mut text = String::with_capacity(64 + self.rows.len() * 48);
-        let _ = writeln!(text, "xorand inputs {inputs} rows {} outputs 0", self.rows.len());
-        for (idx, a, b, c) in &self.rows {
-            let out = inputs + idx;
-            let _ = write!(text, "{out} | ");
-            render_lin(&mut text, &remap_lin(a, resolve_wire));
-            text.push_str(" | ");
-            render_lin(&mut text, &remap_lin(b, resolve_wire));
-            text.push_str(" | ");
-            render_lin(&mut text, &remap_lin(c, resolve_wire));
-            text.push('\n');
-        }
-        let circuit = Circuit::parse(text.trim_end())
-            .map_err(|e| AppGlueError::InvalidProgram(format!("circuit parse error: {e:?}")))?;
+        let rows: Vec<Row> = self
+            .rows
+            .into_iter()
+            .map(|(idx, a, b, c)| Row {
+                out: (inputs + idx) as u32,
+                a: remap_lin(&a, resolve_wire),
+                b: remap_lin(&b, resolve_wire),
+                c: remap_lin(&c, resolve_wire),
+            })
+            .collect();
+        let circuit = Circuit::from_rows(inputs, rows, Vec::new())
+            .map_err(|e| AppGlueError::InvalidProgram(format!("circuit construction error: {e:?}")))?;
         let claims = self
             .claims
             .into_iter()
@@ -861,21 +851,54 @@ fn lower_exp(asm: &mut XorAndAssembler, env: &[WordForm], expr: &GlueExp) -> Wor
     }
 }
 
-fn eval_exp_u64(env: &[u64], expr: &GlueExp) -> u64 {
+fn collect_exp_reads(expr: &GlueExp, num_vars: usize, out: &mut Vec<VarId>) -> Result<(), AppGlueError> {
+    match expr {
+        GlueExp::Const(_) => Ok(()),
+        GlueExp::Var(id) => {
+            if id.0 >= num_vars {
+                return Err(AppGlueError::InvalidProgram(format!("VarId({}) out of bounds", id.0)));
+            }
+            out.push(*id);
+            Ok(())
+        }
+        GlueExp::Add(a, b)
+        | GlueExp::Sub(a, b)
+        | GlueExp::Mul(a, b)
+        | GlueExp::Xor(a, b)
+        | GlueExp::And(a, b)
+        | GlueExp::Or(a, b)
+        | GlueExp::Eq(a, b)
+        | GlueExp::Lt(a, b)
+        | GlueExp::Slt(a, b) => {
+            collect_exp_reads(a, num_vars, out)?;
+            collect_exp_reads(b, num_vars, out)
+        }
+        GlueExp::Shr(a, shift) | GlueExp::Shl(a, shift) => {
+            if *shift >= 64 {
+                return Err(AppGlueError::InvalidProgram(format!("shift {shift} must be < 64")));
+            }
+            collect_exp_reads(a, num_vars, out)
+        }
+    }
+}
+
+fn eval_exp_u64(var_vals: &[u64], expr: &GlueExp) -> u64 {
     match expr {
         GlueExp::Const(v) => *v,
-        GlueExp::Var(id) => env[id.0],
-        GlueExp::Add(a, b) => eval_exp_u64(env, a).wrapping_add(eval_exp_u64(env, b)),
-        GlueExp::Sub(a, b) => eval_exp_u64(env, a).wrapping_sub(eval_exp_u64(env, b)),
-        GlueExp::Mul(a, b) => eval_exp_u64(env, a).wrapping_mul(eval_exp_u64(env, b)),
-        GlueExp::Xor(a, b) => eval_exp_u64(env, a) ^ eval_exp_u64(env, b),
-        GlueExp::And(a, b) => eval_exp_u64(env, a) & eval_exp_u64(env, b),
-        GlueExp::Or(a, b) => eval_exp_u64(env, a) | eval_exp_u64(env, b),
-        GlueExp::Shr(a, shift) => eval_exp_u64(env, a) >> shift,
-        GlueExp::Shl(a, shift) => eval_exp_u64(env, a) << shift,
-        GlueExp::Eq(a, b) => u64::from(eval_exp_u64(env, a) == eval_exp_u64(env, b)),
-        GlueExp::Lt(a, b) => u64::from(eval_exp_u64(env, a) < eval_exp_u64(env, b)),
-        GlueExp::Slt(a, b) => u64::from((eval_exp_u64(env, a) as i64) < (eval_exp_u64(env, b) as i64)),
+        GlueExp::Var(id) => var_vals[id.0],
+        GlueExp::Add(a, b) => eval_exp_u64(var_vals, a).wrapping_add(eval_exp_u64(var_vals, b)),
+        GlueExp::Sub(a, b) => eval_exp_u64(var_vals, a).wrapping_sub(eval_exp_u64(var_vals, b)),
+        GlueExp::Mul(a, b) => eval_exp_u64(var_vals, a).wrapping_mul(eval_exp_u64(var_vals, b)),
+        GlueExp::Xor(a, b) => eval_exp_u64(var_vals, a) ^ eval_exp_u64(var_vals, b),
+        GlueExp::And(a, b) => eval_exp_u64(var_vals, a) & eval_exp_u64(var_vals, b),
+        GlueExp::Or(a, b) => eval_exp_u64(var_vals, a) | eval_exp_u64(var_vals, b),
+        GlueExp::Shr(a, shift) => eval_exp_u64(var_vals, a) >> shift,
+        GlueExp::Shl(a, shift) => eval_exp_u64(var_vals, a) << shift,
+        GlueExp::Eq(a, b) => u64::from(eval_exp_u64(var_vals, a) == eval_exp_u64(var_vals, b)),
+        GlueExp::Lt(a, b) => u64::from(eval_exp_u64(var_vals, a) < eval_exp_u64(var_vals, b)),
+        GlueExp::Slt(a, b) => {
+            u64::from((eval_exp_u64(var_vals, a) as i64) < (eval_exp_u64(var_vals, b) as i64))
+        }
     }
 }
 
@@ -886,24 +909,165 @@ impl GlueProgram {
         let mut asm = XorAndAssembler::new();
         let mut var_input_bases = HashMap::new();
         let mut slice_input_bases = HashMap::new();
+        let num_vars = self.vars.len();
+        let num_slices = self.slices.len();
 
-        // Allocate input wires for every declared initial register (`pub`, `sec`, `@witness`).
-        // Scratch registers written by `Load` / `Assign` / `MuxSelect` are overwritten symbolically,
-        // so only registers that are read before assignment (or declared `pub`/`@witness`) need inputs.
-        let mut env: Vec<WordForm> = Vec::with_capacity(self.vars.len());
-        let mut written_before_use: Vec<bool> = vec![false; self.vars.len()];
-        for stmt in &self.body {
-            match stmt {
-                GlueStmt::Load { dst, .. }
-                | GlueStmt::Assign { dst, .. }
-                | GlueStmt::MuxSelect { dst, .. } => {
-                    written_before_use[dst.0] = true;
-                }
-                _ => {}
+        for (idx, decl) in self.vars.iter().enumerate() {
+            if decl.id.0 != idx {
+                return Err(AppGlueError::InvalidProgram("non-contiguous VarDecl id".into()));
             }
         }
+        for (idx, sdecl) in self.slices.iter().enumerate() {
+            if sdecl.id.0 != idx {
+                return Err(AppGlueError::InvalidProgram("non-contiguous SliceDecl id".into()));
+            }
+        }
+
+        // Flow-sensitive program-order read-before-write analysis across variables and slice words.
+        let mut var_written = vec![false; num_vars];
+        let mut var_read_before_write = vec![false; num_vars];
+        let mut slice_word_written: Vec<Vec<bool>> = self.slices.iter().map(|s| vec![false; s.words]).collect();
+        let mut slice_word_read_before_write: Vec<Vec<bool>> =
+            self.slices.iter().map(|s| vec![false; s.words]).collect();
+
+        let check_var = |id: VarId| -> Result<(), AppGlueError> {
+            if id.0 >= num_vars {
+                Err(AppGlueError::InvalidProgram(format!("VarId({}) out of bounds", id.0)))
+            } else {
+                Ok(())
+            }
+        };
+        let check_slice_word = |slice: SliceId, word_offset: usize| -> Result<(), AppGlueError> {
+            if slice.0 >= num_slices {
+                return Err(AppGlueError::InvalidProgram(format!("SliceId({}) out of bounds", slice.0)));
+            }
+            if word_offset >= self.slices[slice.0].words {
+                return Err(AppGlueError::InvalidProgram(format!(
+                    "word_offset {word_offset} out of bounds for slice {}",
+                    self.slices[slice.0].name
+                )));
+            }
+            Ok(())
+        };
+
+        let mut reads_buf = Vec::new();
+        for stmt in &self.body {
+            reads_buf.clear();
+            match stmt {
+                GlueStmt::Assign { dst, expr } => {
+                    check_var(*dst)?;
+                    collect_exp_reads(expr, num_vars, &mut reads_buf)?;
+                    for &v in &reads_buf {
+                        if !var_written[v.0] {
+                            var_read_before_write[v.0] = true;
+                        }
+                    }
+                    var_written[dst.0] = true;
+                }
+                GlueStmt::Load { dst, slice, word_offset } => {
+                    check_var(*dst)?;
+                    check_slice_word(*slice, *word_offset)?;
+                    if !slice_word_written[slice.0][*word_offset] {
+                        slice_word_read_before_write[slice.0][*word_offset] = true;
+                    }
+                    var_written[dst.0] = true;
+                }
+                GlueStmt::Store { slice, word_offset, expr } => {
+                    check_slice_word(*slice, *word_offset)?;
+                    collect_exp_reads(expr, num_vars, &mut reads_buf)?;
+                    for &v in &reads_buf {
+                        if !var_written[v.0] {
+                            var_read_before_write[v.0] = true;
+                        }
+                    }
+                    slice_word_written[slice.0][*word_offset] = true;
+                }
+                GlueStmt::AssertZero(expr) => {
+                    collect_exp_reads(expr, num_vars, &mut reads_buf)?;
+                    for &v in &reads_buf {
+                        if !var_written[v.0] {
+                            var_read_before_write[v.0] = true;
+                        }
+                    }
+                }
+                GlueStmt::AssertEq(a, b) | GlueStmt::AssertLt(a, b) => {
+                    collect_exp_reads(a, num_vars, &mut reads_buf)?;
+                    collect_exp_reads(b, num_vars, &mut reads_buf)?;
+                    for &v in &reads_buf {
+                        if !var_written[v.0] {
+                            var_read_before_write[v.0] = true;
+                        }
+                    }
+                }
+                GlueStmt::Witness { dst, guard } => {
+                    check_var(*dst)?;
+                    collect_exp_reads(guard, num_vars, &mut reads_buf)?;
+                    for &v in &reads_buf {
+                        if v != *dst && !var_written[v.0] {
+                            var_read_before_write[v.0] = true;
+                        }
+                    }
+                    var_written[dst.0] = true;
+                }
+                GlueStmt::MuxSelect { dst, idx_var, src_vars, count } => {
+                    check_var(*dst)?;
+                    check_var(*idx_var)?;
+                    if *count == 0 || *count > src_vars.len() {
+                        return Err(AppGlueError::InvalidProgram(format!(
+                            "MuxSelect count {} invalid for {} candidates",
+                            count,
+                            src_vars.len()
+                        )));
+                    }
+                    if !var_written[idx_var.0] {
+                        var_read_before_write[idx_var.0] = true;
+                    }
+                    for &src_v in src_vars.iter().take(*count) {
+                        check_var(src_v)?;
+                        if !var_written[src_v.0] {
+                            var_read_before_write[src_v.0] = true;
+                        }
+                    }
+                    var_written[dst.0] = true;
+                }
+                GlueStmt::Ffi { kind, in_slice, out_slice } => {
+                    if in_slice.0 >= num_slices || out_slice.0 >= num_slices {
+                        return Err(AppGlueError::InvalidProgram("FFI SliceId out of bounds".into()));
+                    }
+                    if self.slices[in_slice.0].words != kind.in_words() {
+                        return Err(AppGlueError::InvalidProgram(format!(
+                            "FFI input slice {} expects {} words, got {}",
+                            self.slices[in_slice.0].name,
+                            kind.in_words(),
+                            self.slices[in_slice.0].words
+                        )));
+                    }
+                    if self.slices[out_slice.0].words != kind.out_words() {
+                        return Err(AppGlueError::InvalidProgram(format!(
+                            "FFI output slice {} expects {} words, got {}",
+                            self.slices[out_slice.0].name,
+                            kind.out_words(),
+                            self.slices[out_slice.0].words
+                        )));
+                    }
+                    for w in 0..kind.in_words() {
+                        if !slice_word_written[in_slice.0][w] {
+                            slice_word_read_before_write[in_slice.0][w] = true;
+                        }
+                    }
+                    for w in 0..kind.out_words() {
+                        slice_word_written[out_slice.0][w] = true;
+                    }
+                }
+            }
+        }
+
+        // Allocate input wires for registers that are `pub`, `@witness`, or read before first write.
+        let mut env: Vec<WordForm> = Vec::with_capacity(num_vars);
         for decl in &self.vars {
-            if decl.qual == Qual::Pub || decl.is_witness || !written_before_use[decl.id.0] {
+            let needs_input =
+                decl.qual == Qual::Pub || decl.is_witness || var_read_before_write[decl.id.0];
+            if needs_input {
                 let (base, wf) = asm.alloc_word_input();
                 var_input_bases.insert(decl.id, base);
                 env.push(wf);
@@ -912,33 +1076,13 @@ impl GlueProgram {
             }
         }
 
-        // Allocate input wires for every zero-copy input memory slice (pure scratch slices written
-        // exclusively by `Store` or `Ffi` before any read need zero input wires!).
-        let mut slice_read_before_write: Vec<bool> = vec![false; self.slices.len()];
-        let mut slice_word_written: Vec<Vec<bool>> =
-            self.slices.iter().map(|s| vec![false; s.words]).collect();
-        for stmt in &self.body {
-            match stmt {
-                GlueStmt::Load { slice, word_offset, .. } => {
-                    if !slice_word_written[slice.0][*word_offset] {
-                        slice_read_before_write[slice.0] = true;
-                    }
-                }
-                GlueStmt::Store { slice, word_offset, .. } => {
-                    slice_word_written[slice.0][*word_offset] = true;
-                }
-                GlueStmt::Ffi { in_slice, out_slice, .. } => {
-                    if slice_word_written[in_slice.0].iter().any(|&w| !w) {
-                        slice_read_before_write[in_slice.0] = true;
-                    }
-                    slice_word_written[out_slice.0].fill(true);
-                }
-                _ => {}
-            }
-        }
-        let mut mem_slices: Vec<Vec<WordForm>> = Vec::with_capacity(self.slices.len());
+        // Allocate input wires for slices that are `pub` or have at least one word read before
+        // write; pure scratch / FFI-output slices allocate zero input wires.
+        let mut mem_slices: Vec<Vec<WordForm>> = Vec::with_capacity(num_slices);
         for sdecl in &self.slices {
-            if sdecl.qual == Qual::Pub || slice_read_before_write[sdecl.id.0] {
+            let needs_input = sdecl.qual == Qual::Pub
+                || slice_word_read_before_write[sdecl.id.0].iter().any(|&b| b);
+            if needs_input {
                 let base = asm.alloc_inputs(64 * sdecl.words);
                 slice_input_bases.insert(sdecl.id, base);
                 let words = (0..sdecl.words)
@@ -950,19 +1094,42 @@ impl GlueProgram {
             }
         }
 
+        let is_bound_var = |id: VarId| self.vars[id.0].qual == Qual::Pub || self.vars[id.0].is_witness;
+
         let mut ffis = Vec::new();
         let mut coproc_rows = 0usize;
 
         for stmt in &self.body {
             match stmt {
                 GlueStmt::Assign { dst, expr } => {
-                    env[dst.0] = lower_exp(&mut asm, &env, expr);
+                    let rhs = lower_exp(&mut asm, &env, expr);
+                    if is_bound_var(*dst) {
+                        for k in 0..64 {
+                            asm.claims.push(eq_claim(&env[dst.0][k], &rhs[k]));
+                        }
+                    } else {
+                        env[dst.0] = rhs;
+                    }
                 }
                 GlueStmt::Load { dst, slice, word_offset } => {
-                    env[dst.0] = mem_slices[slice.0][*word_offset].clone();
+                    let rhs = mem_slices[slice.0][*word_offset].clone();
+                    if is_bound_var(*dst) {
+                        for k in 0..64 {
+                            asm.claims.push(eq_claim(&env[dst.0][k], &rhs[k]));
+                        }
+                    } else {
+                        env[dst.0] = rhs;
+                    }
                 }
                 GlueStmt::Store { slice, word_offset, expr } => {
-                    mem_slices[slice.0][*word_offset] = lower_exp(&mut asm, &env, expr);
+                    let rhs = lower_exp(&mut asm, &env, expr);
+                    if self.slices[slice.0].qual == Qual::Pub {
+                        for k in 0..64 {
+                            asm.claims.push(eq_claim(&mem_slices[slice.0][*word_offset][k], &rhs[k]));
+                        }
+                    } else {
+                        mem_slices[slice.0][*word_offset] = rhs;
+                    }
                 }
                 GlueStmt::AssertZero(expr) => {
                     let fe = lower_exp(&mut asm, &env, expr);
@@ -991,6 +1158,8 @@ impl GlueProgram {
                 }
                 GlueStmt::MuxSelect { dst, idx_var, src_vars, count } => {
                     let idx_w = env[idx_var.0].clone();
+                    let in_bounds = asm.lt_bit(&idx_w, &const_word64(*count as u64));
+                    asm.claims.push((in_bounds, true));
                     let mut acc = const_word64(0);
                     for (i, &src_v) in src_vars.iter().take(*count).enumerate() {
                         let hit = asm.eq_bit(&idx_w, &const_word64(i as u64));
@@ -1000,7 +1169,13 @@ impl GlueProgram {
                             acc[k] = acc[k].xor(&masked);
                         }
                     }
-                    env[dst.0] = acc;
+                    if is_bound_var(*dst) {
+                        for k in 0..64 {
+                            asm.claims.push(eq_claim(&env[dst.0][k], &acc[k]));
+                        }
+                    } else {
+                        env[dst.0] = acc;
+                    }
                 }
                 GlueStmt::Ffi { kind, in_slice, out_slice } => {
                     let before_rows = asm.rows.len();
@@ -1054,8 +1229,8 @@ impl GlueProgram {
                                     })
                                 })
                                 .collect();
-                            if slice_input_bases.contains_key(out_slice) {
-                                // `out_slice` is public/preallocated: link via linear claims!
+                            if self.slices[out_slice.0].qual == Qual::Pub {
+                                // `out_slice` is public: link via linear claims!
                                 for w in 0..4 {
                                     for k in 0..64 {
                                         asm.claims.push(eq_claim(&mem_slices[out_slice.0][w][k], &digest_words[w][k]));
@@ -1126,7 +1301,7 @@ impl GlueProgram {
                             let digest_words: Vec<WordForm> = (0..4)
                                 .map(|w| core::array::from_fn(|k| last_out[64 * w + k].clone()))
                                 .collect();
-                            if slice_input_bases.contains_key(out_slice) {
+                            if self.slices[out_slice.0].qual == Qual::Pub {
                                 for w in 0..4 {
                                     for k in 0..64 {
                                         asm.claims.push(eq_claim(&mem_slices[out_slice.0][w][k], &digest_words[w][k]));
@@ -1281,7 +1456,7 @@ impl GlueProgram {
                             for w in 0..2 {
                                 out_words.push(core::array::from_fn(|k| last_poly[130 + 64 * w + k].clone()));
                             }
-                            if slice_input_bases.contains_key(out_slice) {
+                            if self.slices[out_slice.0].qual == Qual::Pub {
                                 for w in 0..out_words.len() {
                                     for k in 0..64 {
                                         asm.claims.push(eq_claim(&mem_slices[out_slice.0][w][k], &out_words[w][k]));
@@ -1309,7 +1484,7 @@ impl GlueProgram {
                             }
                             let mut flag_w = const_word64(0);
                             flag_w[0] = outs[0].clone();
-                            if slice_input_bases.contains_key(out_slice) {
+                            if self.slices[out_slice.0].qual == Qual::Pub {
                                 for k in 0..64 {
                                     asm.claims.push(eq_claim(&mem_slices[out_slice.0][0][k], &flag_w[k]));
                                 }
@@ -1364,6 +1539,21 @@ impl CompiledGlue {
         self.stats
     }
 
+    /// Input wire offset of `id` in [`Self::circuit`], if allocated as an input register.
+    pub fn var_input_base(&self, id: VarId) -> Option<usize> {
+        self.var_input_bases.get(&id).copied()
+    }
+
+    /// Input wire offset of `id` in [`Self::circuit`], if allocated as an input memory slice.
+    pub fn slice_input_base(&self, id: SliceId) -> Option<usize> {
+        self.slice_input_bases.get(&id).copied()
+    }
+
+    /// Static assertion claims of the compiled program (independent of runtime public values).
+    pub fn static_claims(&self) -> &[(Lin, bool)] {
+        &self.static_claims
+    }
+
     /// Build the [`panzk_voleith::Instance`] for `pub_inputs` (fixing all `pub` vars/slices and
     /// coprocessor constants).
     pub fn instance<'a>(&'a self, pub_inputs: &GluePublicInputs) -> Result<Instance<'a>, AppGlueError> {
@@ -1414,7 +1604,7 @@ impl CompiledGlue {
             }
         };
 
-        // Populate input registers (and mirror in `var_vals` for live program-order FFI execution).
+        // Populate input registers and maintain live register values for program-order simulation.
         let mut var_vals: Vec<u64> = vec![0u64; self.program.vars.len()];
         for decl in &self.program.vars {
             if let Some(&base) = self.var_input_bases.get(&decl.id) {
@@ -1433,7 +1623,7 @@ impl CompiledGlue {
             }
         }
 
-        // Populate initial memory slices (and keep a live copy for coprocessor input generation).
+        // Populate initial memory slices (and keep a live copy for program-order Store & FFI evaluation).
         let mut slice_vals: Vec<Vec<u64>> = vec![Vec::new(); self.program.slices.len()];
         for sdecl in &self.program.slices {
             if let Some(&base) = self.slice_input_bases.get(&sdecl.id) {
@@ -1464,25 +1654,48 @@ impl CompiledGlue {
             }
         }
 
-        // Execute program statements in order so dynamically stored slices (`Store`) and chained
-        // coprocessor outputs (`Ffi`) populate every coprocessor's input wires accurately!
+        let is_bound_var = |id: VarId| {
+            self.program.vars[id.0].qual == Qual::Pub || self.program.vars[id.0].is_witness
+        };
+
+        // Execute `self.program.body` in program order so `Assign`, `Load`, `Store`, `MuxSelect`,
+        // and `Ffi` propagate computed slice/register witnesses accurately into coprocessors.
         let mut ffi_idx = 0usize;
         for stmt in &self.program.body {
             match stmt {
                 GlueStmt::Assign { dst, expr } => {
-                    var_vals[dst.0] = eval_exp_u64(&var_vals, expr);
+                    let val = eval_exp_u64(&var_vals, expr);
+                    if !is_bound_var(*dst) {
+                        var_vals[dst.0] = val;
+                    }
                 }
                 GlueStmt::Load { dst, slice, word_offset } => {
-                    var_vals[dst.0] = slice_vals[slice.0][*word_offset];
+                    let val = slice_vals[slice.0][*word_offset];
+                    if !is_bound_var(*dst) {
+                        var_vals[dst.0] = val;
+                    }
                 }
                 GlueStmt::Store { slice, word_offset, expr } => {
-                    slice_vals[slice.0][*word_offset] = eval_exp_u64(&var_vals, expr);
+                    let val = eval_exp_u64(&var_vals, expr);
+                    if self.program.slices[slice.0].qual != Qual::Pub {
+                        slice_vals[slice.0][*word_offset] = val;
+                    }
                 }
+                GlueStmt::AssertZero(_)
+                | GlueStmt::AssertEq(_, _)
+                | GlueStmt::AssertLt(_, _)
+                | GlueStmt::Witness { .. } => {}
                 GlueStmt::MuxSelect { dst, idx_var, src_vars, count } => {
-                    let idx = var_vals[idx_var.0] as usize;
-                    var_vals[dst.0] = if idx < *count { var_vals[src_vars[idx].0] } else { 0 };
+                    let idx = var_vals[idx_var.0];
+                    let val = if (idx as usize) < *count {
+                        var_vals[src_vars[idx as usize].0]
+                    } else {
+                        0
+                    };
+                    if !is_bound_var(*dst) {
+                        var_vals[dst.0] = val;
+                    }
                 }
-                GlueStmt::AssertZero(_) | GlueStmt::AssertEq(_, _) | GlueStmt::AssertLt(_, _) | GlueStmt::Witness { .. } => {}
                 GlueStmt::Ffi { .. } => {
                     let ffi = &self.ffis[ffi_idx];
                     ffi_idx += 1;
@@ -1491,8 +1704,9 @@ impl CompiledGlue {
                             let bytes = words_to_bytes(&slice_vals[in_slice.0], *in_bytes);
                             let mut h = SHA256_H0;
                             for (blk, &base) in sha256_pad(&bytes).iter().zip(block_in_bases) {
-                                let m: [u32; 16] =
-                                    core::array::from_fn(|t| u32::from_be_bytes(blk[4 * t..4 * t + 4].try_into().unwrap()));
+                                let m: [u32; 16] = core::array::from_fn(|t| {
+                                    u32::from_be_bytes(blk[4 * t..4 * t + 4].try_into().unwrap())
+                                });
                                 let bits = sha256_inputs_words(&h, &m);
                                 pin[base..base + 768].copy_from_slice(&bits);
                                 sha256_compress(&mut h, blk);
@@ -1501,7 +1715,7 @@ impl CompiledGlue {
                             for (i, &w) in h.iter().enumerate() {
                                 digest[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
                             }
-                            if !self.slice_input_bases.contains_key(out_slice) {
+                            if self.program.slices[out_slice.0].qual != Qual::Pub {
                                 slice_vals[out_slice.0] = bytes_to_words(&digest, 4);
                             }
                         }
@@ -1510,10 +1724,16 @@ impl CompiledGlue {
                             let (calls, digest) = blake3_hash_trace(&bytes);
                             debug_assert_eq!(calls.len(), block_in_bases.len());
                             for (call, &base) in calls.iter().zip(block_in_bases) {
-                                let bits = blake3_inputs(&call.cv, &call.block_words, call.counter, call.block_len, call.flags);
+                                let bits = blake3_inputs(
+                                    &call.cv,
+                                    &call.block_words,
+                                    call.counter,
+                                    call.block_len,
+                                    call.flags,
+                                );
                                 pin[base..base + BLAKE3_INPUT_BITS].copy_from_slice(&bits);
                             }
-                            if !self.slice_input_bases.contains_key(out_slice) {
+                            if self.program.slices[out_slice.0].qual != Qual::Pub {
                                 slice_vals[out_slice.0] = bytes_to_words(&digest, 4);
                             }
                         }
@@ -1536,7 +1756,8 @@ impl CompiledGlue {
                             let r_raw: [u8; 16] = otk_full[..16].try_into().unwrap();
                             let s_key: [u8; 16] = otk_full[16..32].try_into().unwrap();
                             let bits0 = chacha20_inputs(&key, 0, &nonce, &[0u8; 64]);
-                            pin[chacha_in_bases[0]..chacha_in_bases[0] + CHACHA20_INPUT_BITS].copy_from_slice(&bits0);
+                            pin[chacha_in_bases[0]..chacha_in_bases[0] + CHACHA20_INPUT_BITS]
+                                .copy_from_slice(&bits0);
                             for (idx, &base) in chacha_in_bases[1..].iter().enumerate() {
                                 let mut blk = [0u8; 64];
                                 let start = 64 * idx;
@@ -1558,7 +1779,7 @@ impl CompiledGlue {
                                 pin[base..base + POLY1305_INPUT_BITS].copy_from_slice(&bits);
                                 acc = poly1305_step_ref(acc, r_clamped, u128::from_le_bytes(blk), true);
                             }
-                            if !self.slice_input_bases.contains_key(out_slice) {
+                            if self.program.slices[out_slice.0].qual != Qual::Pub {
                                 let mut out_w = bytes_to_words(&ct, pt_bytes.div_ceil(8));
                                 out_w.extend(bytes_to_words(&tag, 2));
                                 slice_vals[out_slice.0] = out_w;
@@ -1573,7 +1794,7 @@ impl CompiledGlue {
                                 }
                             }
                             pin[*in_base..*in_base + 8 * *len].copy_from_slice(&dfa_in);
-                            if !self.slice_input_bases.contains_key(out_slice) {
+                            if self.program.slices[out_slice.0].qual != Qual::Pub {
                                 let w = circuit.eval(&dfa_in);
                                 let acc = circuit.output_bits(&w)[0] as u64;
                                 slice_vals[out_slice.0] = vec![acc];
@@ -1865,16 +2086,22 @@ impl ChaCha20Poly1305Glue {
         let aead_in_slice = b.sec_slice("aead_in", 4 + 2 + aad_words + pt_words);
         let aead_out_slice = b.sec_slice("aead_out", pt_words + 2);
 
-        // Bind public nonce (96 bits) and AAD bytes inside the zero-copy AEAD input slice.
+        // Bind public nonce (96 bits, canonical zero upper 32 bits) and AAD bytes inside the
+        // zero-copy AEAD input slice (canonical zero padding on trailing bytes when `aad_bytes % 8 != 0`).
         let n0 = b.load_word(aead_in_slice, 4, "n0");
         let n1 = b.load_word(aead_in_slice, 5, "n1");
         b.assert_eq(GlueExp::var(n0), GlueExp::var(nonce_vars[0]));
-        b.assert_eq(
-            GlueExp::and(GlueExp::var(n1), GlueExp::konst(0xFFFF_FFFF)),
-            GlueExp::and(GlueExp::var(nonce_vars[1]), GlueExp::konst(0xFFFF_FFFF)),
-        );
+        b.assert_masked_eq(nonce_vars[1], 32, 0xFFFF_FFFF, 0);
+        b.assert_masked_eq(n1, 32, 0xFFFF_FFFF, 0);
+        b.assert_eq(GlueExp::var(n1), GlueExp::var(nonce_vars[1]));
+        let aad_rem = aad_bytes % 8;
         for (i, &av) in aad_vars.iter().enumerate() {
             let aw = b.load_word(aead_in_slice, 6 + i, format!("in_aad_{i}"));
+            if i + 1 == aad_words && aad_rem != 0 {
+                let pad_mask = (1u64 << (64 - 8 * aad_rem)) - 1;
+                b.assert_masked_eq(av, 8 * aad_rem, pad_mask, 0);
+                b.assert_masked_eq(aw, 8 * aad_rem, pad_mask, 0);
+            }
             b.assert_eq(GlueExp::var(aw), GlueExp::var(av));
         }
 
