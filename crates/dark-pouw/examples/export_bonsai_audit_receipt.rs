@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Emit a real `K = 5120` Bonsai-27B `BonsaiAuditReceipt` (`DPWT`, `688 B` / `1,072 B`
-//! `ErasureReceipt`, `1,160 B` `SingleColumnPtq1Proof`, and `< 64 KiB` `Ring71 + OuterLab`
-//! `OLAB` proof buffer) and optionally dump the binary artifacts to an output directory
-//! for cross-verification with `dreggference-wire` and `dreggference-col-dispute`.
+//! `ErasureReceipt`, and `PTJ1` / `PTC1` `1,160 B` `SingleColumnPtq1Proof`) and optionally
+//! dump the binary artifacts to an output directory for cross-verification with
+//! `dreggference-wire` and `dreggference-col-dispute`.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -14,7 +14,7 @@ use dark_pouw::bonsai_ternary_pouw::{
 };
 use dark_pouw::pouw::{DigestMode, Dims, Header, Job, TranscriptMode};
 use dark_pouw::pouw_receipt::{
-    encode_bc_row_i40, settled_statement_digest, BonsaiAuditReceipt, MAX_OUTER_LAB_RECEIPT_BYTES,
+    AuditVerifyExpectation, BonsaiAuditReceipt, COL_DISPUTE_JOB_SIZE,
 };
 use dark_pouw::proof_freivalds::prove_winning_tile;
 use dark_pouw::vulkan_miner::{mine_plane_ptq1_cpu, prepare_plane, Ptq1Weight, TILE};
@@ -115,6 +115,7 @@ fn main() {
             crt.reconstruct_centered(&res)
         })
         .collect();
+    let y5_mod_q5: Vec<u64> = y5.iter().map(|&v| v.rem_euclid(Q5 as i64) as u64).collect();
     let z_wrap = lift_quotient(&bc, t_tok, &iw, &y5);
     let settled = settle_q5_lift(&bc, &iw, &y5, &z_wrap, t_tok, &header.root).expect("Q5 lift settles");
     let settled_statement = *settled.statement();
@@ -166,34 +167,54 @@ fn main() {
         [0x34u8; 32],
         [0x56u8; 32],
         &erasure_receipt,
+        &bc,
+        &y5_mod_q5,
+        t_tok,
         dispute_col_j,
         dispute_row_t,
-        &bc_row,
     )
     .expect("build BonsaiAuditReceipt");
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let tv = Instant::now();
-    let settled_digest = settled_statement_digest(&settled_statement);
+    let exp = AuditVerifyExpectation {
+        expected_statement: receipt.statement.clone(),
+        expected_tile_header: header,
+        expected_pow_target: u64::MAX,
+        expected_row_tree_root: receipt.single_column_proof.row_tree_root,
+        expected_output_tree_root: receipt.single_column_proof.output_tree_root,
+        expected_row_t: dispute_row_t,
+        expected_col_j: dispute_col_j as u32,
+        expected_custodians: custodians,
+        expected_prev_commits: prev_commits,
+    };
     receipt
-        .verify(&ptree.record.root, &settled_digest, &custodians, &prev_commits, &bc_row)
+        .verify(&exp, &bc_row)
         .expect("verify BonsaiAuditReceipt");
     let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
 
+    let scp = &receipt.single_column_proof;
+    let claimant = [0xA5u8; 32];
     println!("BonsaiAuditReceipt (K={k}, N={n}, M={m}) verified OK:");
     println!("  model_ptq1_root         = {}", hex(&receipt.statement.model_ptq1_root));
     println!("  statement_digest        = {}", hex(&receipt.statement.transcript_digest()));
     println!("  dpwt_bundle_bytes       = {} B", receipt.tile_dispute_bundle_bytes.len());
     println!("  erasure_core_bytes      = {} B", receipt.erasure_core_bytes.len());
     println!("  erasure_attested_bytes  = {} B", receipt.erasure_attested_bytes.len());
-    println!("  single_col_k5120_bytes  = {} B ({:.2} KiB)", receipt.single_column_proof.column_data_bytes().len(), receipt.single_column_proof.column_data_bytes().len() as f64 / 1024.0);
-    println!("  col_dispute_cache_bytes = {} B", receipt.single_column_proof.to_col_dispute_cache_bytes().len());
-    #[cfg(feature = "outer_lab_receipt")]
     println!(
-        "  outer_lab_olab_bytes    = {} B ({:.2} KiB < {} B limit)",
-        receipt.outer_lab_proof_buffer.len(),
-        receipt.outer_lab_proof_buffer.len() as f64 / 1024.0,
-        MAX_OUTER_LAB_RECEIPT_BYTES
+        "  ptj1_job_account_bytes  = {} B (ix0={} B, ix1={} B)",
+        COL_DISPUTE_JOB_SIZE,
+        scp.to_col_dispute_job_ix0_args(&claimant).unwrap().len(),
+        scp.to_col_dispute_claim_ix1_instruction().unwrap().len() - 1
+    );
+    println!(
+        "  single_col_k5120_bytes  = {} B ({:.2} KiB)",
+        scp.column_data_bytes().len(),
+        scp.column_data_bytes().len() as f64 / 1024.0
+    );
+    println!(
+        "  col_dispute_cache_bytes = {} B",
+        scp.to_col_dispute_cache_bytes().unwrap().len()
     );
     println!("  build_ms = {build_ms:.1} ms, verify_ms = {verify_ms:.1} ms");
 
@@ -203,16 +224,13 @@ fn main() {
         std::fs::write(dir.join("dpwt_bundle.bin"), &receipt.tile_dispute_bundle_bytes).unwrap();
         std::fs::write(dir.join("erasure_core_688.bin"), &receipt.erasure_core_bytes).unwrap();
         std::fs::write(dir.join("erasure_attested_1072.bin"), &receipt.erasure_attested_bytes).unwrap();
-        std::fs::write(dir.join("col_cache_ptc1.bin"), receipt.single_column_proof.to_col_dispute_cache_bytes()).unwrap();
-        std::fs::write(dir.join("col_row_i40.bin"), encode_bc_row_i40(&bc_row).unwrap()).unwrap();
-        std::fs::write(
-            dir.join("col_claimed_dot.bin"),
-            receipt.single_column_proof.claimed_dot_mod_q5.to_le_bytes(),
-        )
-        .unwrap();
-        std::fs::write(dir.join("col_tile0_witness.bin"), receipt.single_column_proof.tile_witness_bytes(0).unwrap()).unwrap();
-        #[cfg(feature = "outer_lab_receipt")]
-        std::fs::write(dir.join("outer_lab_olab.bin"), &receipt.outer_lab_proof_buffer).unwrap();
+        std::fs::write(dir.join("ptj1_ix0.bin"), scp.to_col_dispute_job_ix0_instruction(&claimant).unwrap()).unwrap();
+        std::fs::write(dir.join("ptj1_ix1.bin"), scp.to_col_dispute_claim_ix1_instruction().unwrap()).unwrap();
+        std::fs::write(dir.join("ptc1_ix2.bin"), scp.to_col_dispute_cache_ix2_instruction().unwrap()).unwrap();
+        std::fs::write(dir.join("ptc1_cache_1205.bin"), scp.to_col_dispute_cache_bytes().unwrap()).unwrap();
+        std::fs::write(dir.join("ptc1_tiles.bin"), scp.all_tile_witness_bytes().unwrap()).unwrap();
+        std::fs::write(dir.join("ptj1_resolve_witness.bin"), scp.to_col_dispute_resolve_witness(&bc_row).unwrap()).unwrap();
+        std::fs::write(dir.join("ptj1_job_166.bin"), scp.to_col_dispute_job_account_bytes(&claimant, Some(scp.claimed_dot_mod_q5)).unwrap()).unwrap();
         println!("Wrote binary cross-check artifacts to {}", dir.display());
     }
 }
