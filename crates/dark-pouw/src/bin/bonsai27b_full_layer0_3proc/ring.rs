@@ -1,19 +1,202 @@
 //! Rings of the authenticated wires: [`Fp61`] (one plane, the wires of [`Au`]) and [`Zm`] `= F_p61 x F_m61`, the
 //! two-plane ring of the wrap-free truncation over `M = p61 * m61` ([`super::rnsgates`]).
 //!
-//! An element of [`Zm`] is the pair of its residues; every protocol message of a [`Zm`] primitive carries the two planes
-//! of each element next to each other (16 bytes per element), so a two-plane primitive takes exactly the rounds of its
-//! one-plane original ([`super::ringmpc`]). The MAC key is an element of the same ring: plane `p` uses `Delta_i`, plane
-//! `q` the separate key parts `Delta'_i` (`rnsgates::plane_q_key_part`), so a forgery has to guess the missing key part
-//! in each plane independently.
+//! An element of [`Zm`] is the pair of its residues; every protocol message of a two-plane primitive carries the two
+//! planes of each element next to each other (16 bytes per element), so a two-plane primitive takes exactly the rounds
+//! of its one-plane original ([`super::ringmpc`]). Because `Z_{p61} x Z_{m61}` has single-plane zero divisors
+//! `(0, delta_q)` and `(delta_p, 0)`, scalar per-plane keys `(Delta_p, Delta_q)` only give `~2^-61` active soundness
+//! against single-limb deviations; [`ZmExt2`] upgrades MAC authentication to `Ext2(p61) x Ext2(m61)`
+//! (`>= 121.97`-bit active security against all nonzero deviations while keeping base-ring wire payloads at `16 B/elem`).
 //!
 //! Linear maps act plane by plane, each with its own field arithmetic ([`Plane`]): [`Aw::lin`] takes the map once
 //! instantiated for `p61` and once for `m61` and applies each to its plane. At [`Fp61`] only the first is used, so a
 //! generic primitive or linear helper at `R = Fp61` computes exactly what today's `Fp61` code computes.
 
-use super::rnsgates::Au2;
+use super::rnsgates::{Au2, Au2Ext};
 use super::*;
 use dark_nonlin::rns_trunc::{m61_add, m61_from_i128, m61_mul, m61_reduce128, m61_sub, M61};
+
+/// Quadratic extension-field arithmetic for `Ext2(p61) x Ext2(m61)` SPDZ MACs (`>= 121.97`-bit active security):
+/// - `Ext2(p61) = F_p61[u] / (u^2 - 3)` (`P61 = 2^61 - 2^54 + 1`, `3^((P61-1)/2) == P61 - 1`, `|Ext2(p61)| = p61^2 > 2^121.97`),
+/// - `Ext2(m61) = F_m61[i] / (i^2 + 1)` (`M61 = 2^61 - 1 == 3 mod 4`, `(-1)^((M61-1)/2) == M61 - 1`, `|Ext2(m61)| = m61^2 ~ 2^122`).
+///
+/// Every wire value remains a 16-byte base-ring element `(v_p, v_q) in F_p61 x F_m61`, while its MAC share
+/// `M(x) = Delta * x` lives in `Ext2(p61) x Ext2(m61)` stored as `(m0, m1) = ((m_p0, m_q0), (m_p1, m_q1))`.
+/// Any single-limb zero-divisor corruption `(0, delta_m)` or `(delta_p, 0)` must forge BOTH extension coordinates
+/// simultaneously, giving forgery probability `<= max(p61^-2, m61^-2) < 2^-121.97`.
+pub mod ext2 {
+    use super::*;
+    use dark_nonlin::field61::fp61_pow;
+
+    /// Quadratic non-residue mod `p61 = 2^61 - 2^54 + 1` (`p61 == 2 mod 3`, `p61 == 1 mod 4` => `(3|p61) = -1`).
+    pub const P61_NONRES: u64 = 3;
+
+    /// Element `a0 + a1 * u` in `GF(p61)[u] / (u^2 - 3)`.
+    pub type Ext2P = (u64, u64);
+    /// Element `b0 + b1 * i` in `GF(m61)[i] / (i^2 + 1)`.
+    pub type Ext2Q = (u64, u64);
+    /// Product-ring `Ext2(p61) x Ext2(m61)` MAC tag stored as `(real_zm, imag_zm) = ((m_p0, m_q0), (m_p1, m_q1))`.
+    pub type ZmExt2Mac = ((u64, u64), (u64, u64));
+
+    #[inline]
+    pub fn m61_pow(mut base: u64, mut exp: u64) -> u64 {
+        let mut acc = 1u64;
+        while exp > 0 {
+            if exp & 1 == 1 {
+                acc = m61_mul(acc, base);
+            }
+            base = m61_mul(base, base);
+            exp >>= 1;
+        }
+        acc
+    }
+
+    #[inline]
+    pub fn p61_add(a: Ext2P, b: Ext2P) -> Ext2P {
+        (fp61_add(a.0, b.0), fp61_add(a.1, b.1))
+    }
+    #[inline]
+    pub fn p61_sub(a: Ext2P, b: Ext2P) -> Ext2P {
+        (fp61_sub(a.0, b.0), fp61_sub(a.1, b.1))
+    }
+    #[inline]
+    pub fn p61_neg(a: Ext2P) -> Ext2P {
+        (fp61_sub(0, a.0), fp61_sub(0, a.1))
+    }
+    #[inline]
+    pub fn p61_mul(a: Ext2P, b: Ext2P) -> Ext2P {
+        // (a0 + a1 u)(b0 + b1 u) = (a0 b0 + 3 a1 b1) + (a0 b1 + a1 b0) u
+        let r0 = fp61_add(fp61_mul(a.0, b.0), fp61_mul(P61_NONRES, fp61_mul(a.1, b.1)));
+        let r1 = fp61_add(fp61_mul(a.0, b.1), fp61_mul(a.1, b.0));
+        (r0, r1)
+    }
+    #[inline]
+    pub fn p61_scale(s: u64, a: Ext2P) -> Ext2P {
+        (fp61_mul(s, a.0), fp61_mul(s, a.1))
+    }
+    pub fn p61_inv(a: Ext2P) -> Option<Ext2P> {
+        // norm = a0^2 - 3 a1^2; nonzero iff (a0, a1) != (0, 0) since 3 is non-residue mod p61.
+        let norm = fp61_sub(fp61_mul(a.0, a.0), fp61_mul(P61_NONRES, fp61_mul(a.1, a.1)));
+        if norm == 0 {
+            return None;
+        }
+        let inv = fp61_pow(norm, P61 - 2);
+        Some((fp61_mul(a.0, inv), fp61_mul(fp61_sub(0, a.1), inv)))
+    }
+    #[inline]
+    pub fn p61_rand(s: &mut Stream) -> Ext2P {
+        (s.fp(), s.fp())
+    }
+
+    #[inline]
+    pub fn m61_e2_add(a: Ext2Q, b: Ext2Q) -> Ext2Q {
+        (m61_add(a.0, b.0), m61_add(a.1, b.1))
+    }
+    #[inline]
+    pub fn m61_e2_sub(a: Ext2Q, b: Ext2Q) -> Ext2Q {
+        (m61_sub(a.0, b.0), m61_sub(a.1, b.1))
+    }
+    #[inline]
+    pub fn m61_e2_neg(a: Ext2Q) -> Ext2Q {
+        (m61_sub(0, a.0), m61_sub(0, a.1))
+    }
+    #[inline]
+    pub fn m61_e2_mul(a: Ext2Q, b: Ext2Q) -> Ext2Q {
+        // (a0 + a1 i)(b0 + b1 i) = (a0 b0 - a1 b1) + (a0 b1 + a1 b0) i
+        let r0 = m61_sub(m61_mul(a.0, b.0), m61_mul(a.1, b.1));
+        let r1 = m61_add(m61_mul(a.0, b.1), m61_mul(a.1, b.0));
+        (r0, r1)
+    }
+    #[inline]
+    pub fn m61_e2_scale(s: u64, a: Ext2Q) -> Ext2Q {
+        (m61_mul(s, a.0), m61_mul(s, a.1))
+    }
+    pub fn m61_e2_inv(a: Ext2Q) -> Option<Ext2Q> {
+        // norm = a0^2 + a1^2; nonzero iff (a0, a1) != (0, 0) since -1 is non-residue mod m61.
+        let norm = m61_add(m61_mul(a.0, a.0), m61_mul(a.1, a.1));
+        if norm == 0 {
+            return None;
+        }
+        let inv = m61_pow(norm, M61 - 2);
+        Some((m61_mul(a.0, inv), m61_mul(m61_sub(0, a.1), inv)))
+    }
+    #[inline]
+    pub fn m61_e2_rand(s: &mut Stream) -> Ext2Q {
+        (m61_reduce128(s.u128()), m61_reduce128(s.u128()))
+    }
+
+    #[inline]
+    pub fn zm_ext2_zero() -> ZmExt2Mac {
+        ((0, 0), (0, 0))
+    }
+    #[inline]
+    pub fn zm_ext2_add(a: ZmExt2Mac, b: ZmExt2Mac) -> ZmExt2Mac {
+        (Zm::add(a.0, b.0), Zm::add(a.1, b.1))
+    }
+    #[inline]
+    pub fn zm_ext2_sub(a: ZmExt2Mac, b: ZmExt2Mac) -> ZmExt2Mac {
+        (Zm::sub(a.0, b.0), Zm::sub(a.1, b.1))
+    }
+    #[inline]
+    pub fn zm_ext2_neg(a: ZmExt2Mac) -> ZmExt2Mac {
+        (Zm::neg(a.0), Zm::neg(a.1))
+    }
+    /// Base-ring scalar `x = (x_p, x_q) in Zm` acting on `Ext2(p61) x Ext2(m61)` MAC `m = (m0, m1)`.
+    #[inline]
+    pub fn zm_ext2_scale(x: (u64, u64), m: ZmExt2Mac) -> ZmExt2Mac {
+        (Zm::mul(x, m.0), Zm::mul(x, m.1))
+    }
+    /// Full product in `Ext2(p61) x Ext2(m61)` (used for `Ext2` batching weights in `batch_mac_check_ext2`).
+    #[inline]
+    pub fn zm_ext2_mul(a: ZmExt2Mac, b: ZmExt2Mac) -> ZmExt2Mac {
+        let rp = p61_mul((a.0 .0, a.1 .0), (b.0 .0, b.1 .0));
+        let rq = m61_e2_mul((a.0 .1, a.1 .1), (b.0 .1, b.1 .1));
+        ((rp.0, rq.0), (rp.1, rq.1))
+    }
+    #[inline]
+    pub fn zm_ext2_rand(s: &mut Stream) -> ZmExt2Mac {
+        let m0 = Zm::rand(s);
+        let m1 = Zm::rand(s);
+        (m0, m1)
+    }
+    pub fn zm_ext2_enc(v: &[ZmExt2Mac]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 * v.len());
+        for &((p0, q0), (p1, q1)) in v {
+            out.extend_from_slice(&p0.to_le_bytes());
+            out.extend_from_slice(&q0.to_le_bytes());
+            out.extend_from_slice(&p1.to_le_bytes());
+            out.extend_from_slice(&q1.to_le_bytes());
+        }
+        out
+    }
+    pub fn zm_ext2_dec(b: &[u8]) -> Vec<ZmExt2Mac> {
+        assert_eq!(b.len() % 32, 0, "malformed Ext2 MAC message: {} bytes", b.len());
+        b.chunks_exact(32)
+            .enumerate()
+            .map(|(i, c)| {
+                let p0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+                let q0 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+                let p1 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+                let q1 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+                if p0 >= P61 || q0 >= M61 || p1 >= P61 || q1 >= M61 {
+                    panic!("malformed Ext2 MAC message: element {i} = (({p0}, {q0}), ({p1}, {q1})) is not reduced");
+                }
+                ((p0, q0), (p1, q1))
+            })
+            .collect()
+    }
+    pub fn zm_ext2_words(v: &[ZmExt2Mac], out: &mut Vec<u64>) {
+        out.reserve(4 * v.len());
+        for &((p0, q0), (p1, q1)) in v {
+            out.push(p0);
+            out.push(q0);
+            out.push(p1);
+            out.push(q1);
+        }
+    }
+}
+
+pub use ext2::ZmExt2Mac;
 
 /// Ring arithmetic and the uniform sampler both holders of a stream draw identically.
 pub trait Arith: Sized + 'static {
@@ -408,6 +591,439 @@ impl Aw<Zm> {
     }
 }
 
+/// `Z_M = F_p61 x F_m61` with `Ext2(p61) x Ext2(m61)` SPDZ MAC authentication (`>= 121.97`-bit active security
+/// against single-plane zero-divisor deviations `(0, delta_m)` and `(delta_p, 0)`). Base-ring wire payloads remain
+/// `16 B/elem` (identical to [`Zm`]).
+pub struct ZmExt2;
+
+impl Arith for ZmExt2 {
+    type E = (u64, u64);
+    type Acc = (u128, u128);
+    const NAME: &'static str = "zm_ext2";
+    #[inline]
+    fn add(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+        Zm::add(a, b)
+    }
+    #[inline]
+    fn sub(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+        Zm::sub(a, b)
+    }
+    #[inline]
+    fn mul(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+        Zm::mul(a, b)
+    }
+    fn from_i128(v: i128) -> (u64, u64) {
+        Zm::from_i128(v)
+    }
+    #[inline]
+    fn rand(s: &mut Stream) -> (u64, u64) {
+        Zm::rand(s)
+    }
+    #[inline]
+    fn acc(acc: (u128, u128), a: (u64, u64), b: (u64, u64)) -> (u128, u128) {
+        Zm::acc(acc, a, b)
+    }
+    #[inline]
+    fn fold(acc: (u128, u128)) -> (u64, u64) {
+        Zm::fold(acc)
+    }
+}
+
+/// Authenticated additive share over `Zm = F_p61 x F_m61` with `Ext2(p61) x Ext2(m61)` MACs:
+/// `v` holds 16-byte base-ring shares `(v_p, v_q)`, and `m` holds `Ext2` MAC shares `((m_p0, m_q0), (m_p1, m_q1))`.
+#[derive(Clone, Debug, Default)]
+pub struct AwExt2 {
+    pub v: Vec<(u64, u64)>,
+    pub m: Vec<ZmExt2Mac>,
+}
+
+impl AwExt2 {
+    pub fn zeros(n: usize) -> Self {
+        Self { v: vec![(0, 0); n], m: vec![ext2::zm_ext2_zero(); n] }
+    }
+    pub fn len(&self) -> usize {
+        debug_assert_eq!(self.v.len(), self.m.len());
+        self.v.len()
+    }
+    pub fn range(&self, r: std::ops::Range<usize>) -> Self {
+        Self { v: self.v[r.clone()].to_vec(), m: self.m[r].to_vec() }
+    }
+    pub fn gather(&self, idx: &[usize]) -> Self {
+        Self { v: idx.iter().map(|&i| self.v[i]).collect(), m: idx.iter().map(|&i| self.m[i]).collect() }
+    }
+    pub fn add(&self, o: &Self) -> Self {
+        Self {
+            v: Zm::vadd(&self.v, &o.v),
+            m: self.m.iter().zip(&o.m).map(|(&a, &b)| ext2::zm_ext2_add(a, b)).collect(),
+        }
+    }
+    pub fn sub(&self, o: &Self) -> Self {
+        Self {
+            v: Zm::vsub(&self.v, &o.v),
+            m: self.m.iter().zip(&o.m).map(|(&a, &b)| ext2::zm_ext2_sub(a, b)).collect(),
+        }
+    }
+    pub fn neg(&self) -> Self {
+        Self {
+            v: Zm::vneg(&self.v),
+            m: self.m.iter().map(|&a| ext2::zm_ext2_neg(a)).collect(),
+        }
+    }
+    pub fn extend(&mut self, o: &Self) {
+        self.v.extend_from_slice(&o.v);
+        self.m.extend_from_slice(&o.m);
+    }
+    pub fn is_zero(&self) -> bool {
+        self.v.iter().all(|&x| x == (0, 0)) && self.m.iter().all(|&m| m == ext2::zm_ext2_zero())
+    }
+    pub fn scale(&self, c: (u64, u64)) -> Self {
+        Self {
+            v: self.v.iter().map(|&x| Zm::mul(x, c)).collect(),
+            m: self.m.iter().map(|&m| ext2::zm_ext2_scale(c, m)).collect(),
+        }
+    }
+    pub fn lin(&self, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> Self {
+        let v = Zm::lin(&self.v, &fp, &fq);
+        let (m0, m1): (Vec<(u64, u64)>, Vec<(u64, u64)>) = self.m.iter().copied().unzip();
+        let y0 = Zm::lin(&m0, &fp, &fq);
+        let y1 = Zm::lin(&m1, &fp, &fq);
+        Self { v, m: y0.into_iter().zip(y1).collect() }
+    }
+    pub fn to_au2_ext(&self) -> Au2Ext {
+        let n = self.v.len();
+        let (mut pv, mut qv, mut pm0, mut qm0, mut pm1, mut qm1) =
+            (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for (&(vp, vq), &((mp0, mq0), (mp1, mq1))) in self.v.iter().zip(&self.m) {
+            pv.push(vp);
+            qv.push(vq);
+            pm0.push(mp0);
+            qm0.push(mq0);
+            pm1.push(mp1);
+            qm1.push(mq1);
+        }
+        Au2Ext { p: Au { v: pv, m: pm0 }, q: Au { v: qv, m: qm0 }, p_m1: pm1, q_m1: qm1 }
+    }
+}
+
+impl From<&Au2Ext> for AwExt2 {
+    fn from(a: &Au2Ext) -> Self {
+        let n = a.len();
+        let mut v = Vec::with_capacity(n);
+        let mut m = Vec::with_capacity(n);
+        for i in 0..n {
+            v.push((a.p.v[i], a.q.v[i]));
+            m.push(((a.p.m[i], a.q.m[i]), (a.p_m1[i], a.q_m1[i])));
+        }
+        Self { v, m }
+    }
+}
+
+/// Authenticated ring interface unifying single-field `Fp61`, legacy `Zm`, and `Ext2(p61) x Ext2(m61)` [`ZmExt2`]:
+/// wire values live in `Self::E` (`BYTES`), while MAC shares live in `Self::Mac` (`MAC_BYTES`) with base-ring scalar
+/// action [`AuthRing::mac_scale`]. Every protocol primitive in [`super::ringmpc`] is written once against `AuthRing`.
+pub trait AuthRing: Arith {
+    const BYTES: usize;
+    const MAC_BYTES: usize;
+    const IS_TWO_PLANE: bool;
+    type Mac: Copy + Default + PartialEq + std::fmt::Debug + Send + Sync + 'static;
+    type Wire: Clone + Default + std::fmt::Debug + Send + Sync;
+
+    fn wire_new(v: Vec<Self::E>, m: Vec<Self::Mac>) -> Self::Wire;
+    fn wire_zeros(n: usize) -> Self::Wire;
+    fn wire_len(w: &Self::Wire) -> usize;
+    fn wire_v(w: &Self::Wire) -> &[Self::E];
+    fn wire_m(w: &Self::Wire) -> &[Self::Mac];
+    fn wire_v_mut(w: &mut Self::Wire) -> &mut Vec<Self::E>;
+    fn wire_m_mut(w: &mut Self::Wire) -> &mut Vec<Self::Mac>;
+    fn wire_range(w: &Self::Wire, r: std::ops::Range<usize>) -> Self::Wire;
+    fn wire_gather(w: &Self::Wire, idx: &[usize]) -> Self::Wire;
+    fn wire_add(a: &Self::Wire, b: &Self::Wire) -> Self::Wire;
+    fn wire_sub(a: &Self::Wire, b: &Self::Wire) -> Self::Wire;
+    fn wire_neg(a: &Self::Wire) -> Self::Wire;
+    fn wire_extend(a: &mut Self::Wire, b: &Self::Wire);
+    fn wire_is_zero(a: &Self::Wire) -> bool;
+    fn wire_lin(a: &Self::Wire, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> Self::Wire;
+
+    fn enc(v: &[Self::E]) -> Vec<u8>;
+    fn dec(b: &[u8]) -> Vec<Self::E>;
+    fn words(v: &[Self::E], out: &mut Vec<u64>);
+
+    fn mac_zero() -> Self::Mac {
+        Self::Mac::default()
+    }
+    fn mac_add(a: Self::Mac, b: Self::Mac) -> Self::Mac;
+    fn mac_sub(a: Self::Mac, b: Self::Mac) -> Self::Mac;
+    fn mac_neg(a: Self::Mac) -> Self::Mac;
+    fn mac_scale(scalar: Self::E, mac: Self::Mac) -> Self::Mac;
+    fn mac_vadd(a: &[Self::Mac], b: &[Self::Mac]) -> Vec<Self::Mac> {
+        a.iter().zip(b).map(|(&x, &y)| Self::mac_add(x, y)).collect()
+    }
+    fn mac_vsub(a: &[Self::Mac], b: &[Self::Mac]) -> Vec<Self::Mac> {
+        a.iter().zip(b).map(|(&x, &y)| Self::mac_sub(x, y)).collect()
+    }
+    fn mac_enc(v: &[Self::Mac]) -> Vec<u8>;
+    fn mac_dec(b: &[u8]) -> Vec<Self::Mac>;
+    fn mac_rands(s: &mut Stream, n: usize) -> Vec<Self::Mac>;
+    fn mac_words(v: &[Self::Mac], out: &mut Vec<u64>);
+    fn key_mac(p: &Party, i: usize) -> Self::Mac;
+
+    fn trunc_w(p: &mut Party, x: &Self::Wire, vb: u32, s: u32, dealer: Option<usize>) -> Self::Wire;
+    fn open_trunc_w(p: &mut Party, d: usize, w: &Self::Wire, tclass: &str) -> Vec<Self::E>;
+    fn pair_held_w(p: &mut Party, x: &Self::Wire, d: usize) -> Self::Wire;
+    fn ternary_gemm_w(codes: &linear::Codes, q: &[i128], n: usize, k: usize, x: &Self::Wire, t: usize) -> Self::Wire;
+    fn matmul_fast_w(x: &[Self::E], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::E>;
+    fn mac_matmul_right(x: &[Self::E], my: &[Self::Mac], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac>;
+    fn mac_matmul_left(mx: &[Self::Mac], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac>;
+    fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, id: usize, pair: &[[u8; 32]; 3], len: usize) -> (Vec<Self::E>, Vec<Self::E>);
+}
+
+impl<R: Ring> AuthRing for R {
+    const BYTES: usize = <R as Ring>::BYTES;
+    const MAC_BYTES: usize = <R as Ring>::BYTES;
+    const IS_TWO_PLANE: bool = <R as Ring>::BYTES == 16;
+    type Mac = R::E;
+    type Wire = Aw<R>;
+
+    fn wire_new(v: Vec<Self::E>, m: Vec<Self::Mac>) -> Aw<R> {
+        Aw { v, m }
+    }
+    fn wire_zeros(n: usize) -> Aw<R> {
+        Aw::zeros(n)
+    }
+    fn wire_len(w: &Aw<R>) -> usize {
+        w.len()
+    }
+    fn wire_v(w: &Aw<R>) -> &[Self::E] {
+        &w.v
+    }
+    fn wire_m(w: &Aw<R>) -> &[Self::Mac] {
+        &w.m
+    }
+    fn wire_v_mut(w: &mut Aw<R>) -> &mut Vec<Self::E> {
+        &mut w.v
+    }
+    fn wire_m_mut(w: &mut Aw<R>) -> &mut Vec<Self::Mac> {
+        &mut w.m
+    }
+    fn wire_range(w: &Aw<R>, r: std::ops::Range<usize>) -> Aw<R> {
+        w.range(r)
+    }
+    fn wire_gather(w: &Aw<R>, idx: &[usize]) -> Aw<R> {
+        w.gather(idx)
+    }
+    fn wire_add(a: &Aw<R>, b: &Aw<R>) -> Aw<R> {
+        a.add(b)
+    }
+    fn wire_sub(a: &Aw<R>, b: &Aw<R>) -> Aw<R> {
+        a.sub(b)
+    }
+    fn wire_neg(a: &Aw<R>) -> Aw<R> {
+        a.neg()
+    }
+    fn wire_extend(a: &mut Aw<R>, b: &Aw<R>) {
+        a.extend(b);
+    }
+    fn wire_is_zero(a: &Aw<R>) -> bool {
+        a.is_zero()
+    }
+    fn wire_lin(a: &Aw<R>, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> Aw<R> {
+        a.lin(fp, fq)
+    }
+    fn enc(v: &[Self::E]) -> Vec<u8> {
+        <R as Ring>::enc(v)
+    }
+    fn dec(b: &[u8]) -> Vec<Self::E> {
+        <R as Ring>::dec(b)
+    }
+    fn words(v: &[Self::E], out: &mut Vec<u64>) {
+        <R as Ring>::words(v, out)
+    }
+    #[inline]
+    fn mac_add(a: Self::Mac, b: Self::Mac) -> Self::Mac {
+        R::add(a, b)
+    }
+    #[inline]
+    fn mac_sub(a: Self::Mac, b: Self::Mac) -> Self::Mac {
+        R::sub(a, b)
+    }
+    #[inline]
+    fn mac_neg(a: Self::Mac) -> Self::Mac {
+        R::neg(a)
+    }
+    #[inline]
+    fn mac_scale(scalar: Self::E, mac: Self::Mac) -> Self::Mac {
+        R::mul(scalar, mac)
+    }
+    fn mac_enc(v: &[Self::Mac]) -> Vec<u8> {
+        <R as Ring>::enc(v)
+    }
+    fn mac_dec(b: &[u8]) -> Vec<Self::Mac> {
+        <R as Ring>::dec(b)
+    }
+    fn mac_rands(s: &mut Stream, n: usize) -> Vec<Self::Mac> {
+        R::rands(s, n)
+    }
+    fn mac_words(v: &[Self::Mac], out: &mut Vec<u64>) {
+        <R as Ring>::words(v, out)
+    }
+    fn key_mac(p: &Party, i: usize) -> Self::Mac {
+        <R as Ring>::key_part(p, i)
+    }
+    fn trunc_w(p: &mut Party, x: &Aw<R>, vb: u32, s: u32, dealer: Option<usize>) -> Aw<R> {
+        <R as Ring>::trunc(p, x, vb, s, dealer)
+    }
+    fn open_trunc_w(p: &mut Party, d: usize, w: &Aw<R>, tclass: &str) -> Vec<Self::E> {
+        <R as Ring>::open_trunc(p, d, w, tclass)
+    }
+    fn pair_held_w(p: &mut Party, x: &Aw<R>, d: usize) -> Aw<R> {
+        <R as Ring>::pair_held(p, x, d)
+    }
+    fn ternary_gemm_w(codes: &linear::Codes, q: &[i128], n: usize, k: usize, x: &Aw<R>, t: usize) -> Aw<R> {
+        <R as Ring>::ternary_gemm(codes, q, n, k, x, t)
+    }
+    fn matmul_fast_w(x: &[Self::E], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::E> {
+        <R as Ring>::matmul_fast(x, y, m, k, n, ytrans)
+    }
+    fn mac_matmul_right(x: &[Self::E], my: &[Self::Mac], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac> {
+        <R as Ring>::matmul_fast(x, my, m, k, n, ytrans)
+    }
+    fn mac_matmul_left(mx: &[Self::Mac], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::Mac> {
+        <R as Ring>::matmul_fast(mx, y, m, k, n, ytrans)
+    }
+    fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, id: usize, pair: &[[u8; 32]; 3], len: usize) -> (Vec<Self::E>, Vec<Self::E>) {
+        <R as Ring>::pcg_take(pcg, id, pair, len)
+    }
+}
+
+impl AuthRing for ZmExt2 {
+    const BYTES: usize = 16;
+    const MAC_BYTES: usize = 32;
+    const IS_TWO_PLANE: bool = true;
+    type Mac = ZmExt2Mac;
+    type Wire = AwExt2;
+
+    fn wire_new(v: Vec<(u64, u64)>, m: Vec<ZmExt2Mac>) -> AwExt2 {
+        AwExt2 { v, m }
+    }
+    fn wire_zeros(n: usize) -> AwExt2 {
+        AwExt2::zeros(n)
+    }
+    fn wire_len(w: &AwExt2) -> usize {
+        w.len()
+    }
+    fn wire_v(w: &AwExt2) -> &[(u64, u64)] {
+        &w.v
+    }
+    fn wire_m(w: &AwExt2) -> &[ZmExt2Mac] {
+        &w.m
+    }
+    fn wire_v_mut(w: &mut AwExt2) -> &mut Vec<(u64, u64)> {
+        &mut w.v
+    }
+    fn wire_m_mut(w: &mut AwExt2) -> &mut Vec<ZmExt2Mac> {
+        &mut w.m
+    }
+    fn wire_range(w: &AwExt2, r: std::ops::Range<usize>) -> AwExt2 {
+        w.range(r)
+    }
+    fn wire_gather(w: &AwExt2, idx: &[usize]) -> AwExt2 {
+        w.gather(idx)
+    }
+    fn wire_add(a: &AwExt2, b: &AwExt2) -> AwExt2 {
+        a.add(b)
+    }
+    fn wire_sub(a: &AwExt2, b: &AwExt2) -> AwExt2 {
+        a.sub(b)
+    }
+    fn wire_neg(a: &AwExt2) -> AwExt2 {
+        a.neg()
+    }
+    fn wire_extend(a: &mut AwExt2, b: &AwExt2) {
+        a.extend(b);
+    }
+    fn wire_is_zero(a: &AwExt2) -> bool {
+        a.is_zero()
+    }
+    fn wire_lin(a: &AwExt2, fp: impl Fn(&[u64]) -> Vec<u64>, fq: impl Fn(&[u64]) -> Vec<u64>) -> AwExt2 {
+        a.lin(fp, fq)
+    }
+    fn enc(v: &[(u64, u64)]) -> Vec<u8> {
+        <Zm as Ring>::enc(v)
+    }
+    fn dec(b: &[u8]) -> Vec<(u64, u64)> {
+        <Zm as Ring>::dec(b)
+    }
+    fn words(v: &[(u64, u64)], out: &mut Vec<u64>) {
+        <Zm as Ring>::words(v, out)
+    }
+    #[inline]
+    fn mac_add(a: ZmExt2Mac, b: ZmExt2Mac) -> ZmExt2Mac {
+        ext2::zm_ext2_add(a, b)
+    }
+    #[inline]
+    fn mac_sub(a: ZmExt2Mac, b: ZmExt2Mac) -> ZmExt2Mac {
+        ext2::zm_ext2_sub(a, b)
+    }
+    #[inline]
+    fn mac_neg(a: ZmExt2Mac) -> ZmExt2Mac {
+        ext2::zm_ext2_neg(a)
+    }
+    #[inline]
+    fn mac_scale(scalar: (u64, u64), mac: ZmExt2Mac) -> ZmExt2Mac {
+        ext2::zm_ext2_scale(scalar, mac)
+    }
+    fn mac_enc(v: &[ZmExt2Mac]) -> Vec<u8> {
+        ext2::zm_ext2_enc(v)
+    }
+    fn mac_dec(b: &[u8]) -> Vec<ZmExt2Mac> {
+        ext2::zm_ext2_dec(b)
+    }
+    fn mac_rands(s: &mut Stream, n: usize) -> Vec<ZmExt2Mac> {
+        (0..n).map(|_| ext2::zm_ext2_rand(s)).collect()
+    }
+    fn mac_words(v: &[ZmExt2Mac], out: &mut Vec<u64>) {
+        ext2::zm_ext2_words(v, out)
+    }
+    fn key_mac(p: &Party, i: usize) -> ZmExt2Mac {
+        assert_ne!(i, p.id, "custodian {} does not hold Delta_{i}", p.id);
+        ((p.dk[i], p.dk_q[i]), (p.dk1[i], p.dk1_q[i]))
+    }
+    fn trunc_w(p: &mut Party, x: &AwExt2, vb: u32, s: u32, dealer: Option<usize>) -> AwExt2 {
+        (&p.trunc_rns_ext2(&x.to_au2_ext(), vb, s, dealer)).into()
+    }
+    fn open_trunc_w(p: &mut Party, d: usize, w: &AwExt2, tclass: &str) -> Vec<(u64, u64)> {
+        let (z, mz) = p.open_any_a::<ZmExt2>(d, w, tclass);
+        if p.id != d {
+            p.record_a::<ZmExt2>(d, &z, &mz);
+        }
+        z
+    }
+    fn pair_held_w(p: &mut Party, x: &AwExt2, d: usize) -> AwExt2 {
+        p.to_pair_a::<ZmExt2>(x, d)
+    }
+    fn ternary_gemm_w(codes: &linear::Codes, q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize) -> AwExt2 {
+        linear::gemm_zm_ext2_aw(codes, q, n, k, x, t)
+    }
+    fn matmul_fast_w(x: &[(u64, u64)], y: &[(u64, u64)], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<(u64, u64)> {
+        <Zm as Ring>::matmul_fast(x, y, m, k, n, ytrans)
+    }
+    fn mac_matmul_right(x: &[(u64, u64)], my: &[ZmExt2Mac], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<ZmExt2Mac> {
+        let (my0, my1): (Vec<(u64, u64)>, Vec<(u64, u64)>) = my.iter().copied().unzip();
+        let r0 = <Zm as Ring>::matmul_fast(x, &my0, m, k, n, ytrans);
+        let r1 = <Zm as Ring>::matmul_fast(x, &my1, m, k, n, ytrans);
+        r0.into_iter().zip(r1).collect()
+    }
+    fn mac_matmul_left(mx: &[ZmExt2Mac], y: &[(u64, u64)], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<ZmExt2Mac> {
+        let (mx0, mx1): (Vec<(u64, u64)>, Vec<(u64, u64)>) = mx.iter().copied().unzip();
+        let r0 = <Zm as Ring>::matmul_fast(&mx0, y, m, k, n, ytrans);
+        let r1 = <Zm as Ring>::matmul_fast(&mx1, y, m, k, n, ytrans);
+        r0.into_iter().zip(r1).collect()
+    }
+    fn pcg_take_w(pcg: &mut super::pcgcorr::Pcg, id: usize, pair: &[[u8; 32]; 3], len: usize) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+        <Zm as Ring>::pcg_take(pcg, id, pair, len)
+    }
+}
+
 /// Plane-generic linear helpers of the Mode A block (`layer.rs`), each the same arithmetic as its `Fp61` original at
 /// `F = Fp61`.
 pub mod linear {
@@ -764,6 +1380,103 @@ pub mod linear {
         Aw { v: yv, m: ym }
     }
 
+    /// Single-unpack 6-stream ternary GEMM over `ZmExt2` from borrowed packed words (zero clone of weight storage).
+    pub fn gemm_zm_ext2_packed(words: &[u32], q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize) -> AwExt2 {
+        assert_eq!(16 * words.len(), n * k);
+        gemm_zm_ext2_with(q, n, k, x, t, |j, row| unpack_packed_row(words, j, k, row))
+    }
+
+    /// Single-unpack 6-stream ternary GEMM over `ZmExt2`: unpacks each 2-bit `Codes` row ONCE and accumulates
+    /// `(v.p, v.q, m0.p, m0.q, m1.p, m1.q)` in one `par_map` pass using three 21-bit `i32` limbs per 61-bit element.
+    pub fn gemm_zm_ext2_aw(codes: &Codes, q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize) -> AwExt2 {
+        assert_eq!(codes.len(k), n * k);
+        gemm_zm_ext2_with(q, n, k, x, t, |j, row| codes.row(j, k, row))
+    }
+
+    fn gemm_zm_ext2_with(q: &[i128], n: usize, k: usize, x: &AwExt2, t: usize, row_fn: impl Fn(usize, &mut [i8]) + Sync) -> AwExt2 {
+        let g = k / GROUP;
+        assert_eq!(x.len(), t * k);
+        let qp: Vec<u64> = q.iter().map(|&v| Fp61::from_i128(v)).collect();
+        let qq: Vec<u64> = q.iter().map(|&v| Fm61::from_i128(v)).collect();
+        let mut limbs = vec![0i32; t * 18 * k];
+        const M21: u64 = (1u64 << 21) - 1;
+        for r in 0..t {
+            let base = r * 18 * k;
+            for c in 0..k {
+                let (vp, vq) = x.v[r * k + c];
+                let ((mp0, mq0), (mp1, mq1)) = x.m[r * k + c];
+                for (s, &v) in [vp, vq, mp0, mq0, mp1, mq1].iter().enumerate() {
+                    let sb = base + s * 3 * k;
+                    limbs[sb + c] = (v & M21) as i32;
+                    limbs[sb + k + c] = ((v >> 21) & M21) as i32;
+                    limbs[sb + 2 * k + c] = (v >> 42) as i32;
+                }
+            }
+        }
+        const NB: usize = 32;
+        let blocks = par_map(n.div_ceil(NB), |cb| {
+            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
+            let nb = n1 - n0;
+            let mut out_v = vec![(0u64, 0u64); t * nb];
+            let mut out_m = vec![ext2::zm_ext2_zero(); t * nb];
+            let mut row_i8 = vec![0i8; k];
+            let mut row = vec![0i32; k];
+            for j in n0..n1 {
+                row_fn(j, &mut row_i8);
+                for c in 0..k {
+                    row[c] = row_i8[c] as i32;
+                }
+                let qpr = &qp[j * g..(j + 1) * g];
+                let qqr = &qq[j * g..(j + 1) * g];
+                for r in 0..t {
+                    let base = r * 18 * k;
+                    let (mut avp, mut avq, mut amp0, mut amq0, mut amp1, mut amq1) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+                    for gi in 0..g {
+                        let go = gi * GROUP;
+                        let cs = &row[go..go + GROUP];
+                        let mut p = [0i128; 6];
+                        for s in 0..6 {
+                            let sb = base + s * 3 * k + go;
+                            let l0 = &limbs[sb..sb + GROUP];
+                            let l1 = &limbs[sb + k..sb + k + GROUP];
+                            let l2 = &limbs[sb + 2 * k..sb + 2 * k + GROUP];
+                            let (mut s0, mut s1, mut s2) = (0i32, 0i32, 0i32);
+                            for c in 0..GROUP {
+                                let w = cs[c];
+                                s0 += w * l0[c];
+                                s1 += w * l1[c];
+                                s2 += w * l2[c];
+                            }
+                            p[s] = (s0 as i128) + ((s1 as i128) << 21) + ((s2 as i128) << 42);
+                        }
+                        let (gp, gq) = (qpr[gi], qqr[gi]);
+                        avp = Fp61::add(avp, Fp61::mul(Fp61::from_i128(p[0]), gp));
+                        avq = Fm61::add(avq, Fm61::mul(Fm61::from_i128(p[1]), gq));
+                        amp0 = Fp61::add(amp0, Fp61::mul(Fp61::from_i128(p[2]), gp));
+                        amq0 = Fm61::add(amq0, Fm61::mul(Fm61::from_i128(p[3]), gq));
+                        amp1 = Fp61::add(amp1, Fp61::mul(Fp61::from_i128(p[4]), gp));
+                        amq1 = Fm61::add(amq1, Fm61::mul(Fm61::from_i128(p[5]), gq));
+                    }
+                    let idx = r * nb + (j - n0);
+                    out_v[idx] = (avp, avq);
+                    out_m[idx] = ((amp0, amq0), (amp1, amq1));
+                }
+            }
+            (out_v, out_m)
+        });
+        let mut yv = vec![(0u64, 0u64); t * n];
+        let mut ym = vec![ext2::zm_ext2_zero(); t * n];
+        for (cb, (bv, bm)) in blocks.into_iter().enumerate() {
+            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
+            let nb = n1 - n0;
+            for r in 0..t {
+                yv[r * n + n0..r * n + n1].copy_from_slice(&bv[r * nb..(r + 1) * nb]);
+                ym[r * n + n0..r * n + n1].copy_from_slice(&bm[r * nb..(r + 1) * nb]);
+            }
+        }
+        AwExt2 { v: yv, m: ym }
+    }
+
     /// Multithreaded cache-blocked matrix multiplication over prime plane `F`: `X (m x k) * Y` (`k x n`, or `n x k`
     /// when `ytrans` is set). Uses `k`-partitioning on small-output GEMVs (such as `T = 1` LoRA), 4-row unrolled IKJ
     /// tiles for row-major `Y`, and 4x4 register-blocked tiles for transposed `Y`.
@@ -1022,6 +1735,62 @@ mod tests {
             let got = Zm::matmul_fast(&x, &y, m, k, n, ytrans);
             let exp = naive(&x, &y, m, k, n, ytrans);
             assert_eq!(got, exp, "shape ({m}, {k}, {n}, ytrans={ytrans})");
+        }
+    }
+
+    #[test]
+    fn ext2_field_axioms_wire_width_and_ternary_gemm() {
+        use dark_nonlin::field61::fp61_pow;
+        // Euler criteria: 3 is a quadratic non-residue mod p61, and -1 is a quadratic non-residue mod m61.
+        assert_eq!(fp61_pow(ext2::P61_NONRES, (P61 - 1) / 2), P61 - 1, "3 must be QNR mod p61");
+        assert_eq!(ext2::m61_pow(M61 - 1, (M61 - 1) / 2), M61 - 1, "-1 must be QNR mod m61");
+        // Security level: |Ext2(p61)| = p61^2 > 2^121.97 and |Ext2(m61)| = m61^2 > 2^121.99.
+        assert!((P61 as f64).log2() * 2.0 > 121.97);
+        assert!((M61 as f64).log2() * 2.0 > 121.99);
+        // Base-ring wire payload width stays 16 B/elem (identical to Zm), while MAC tags are 32 B/elem.
+        assert_eq!(<ZmExt2 as AuthRing>::BYTES, 16);
+        assert_eq!(<ZmExt2 as AuthRing>::BYTES, <Zm as Ring>::BYTES);
+        assert_eq!(<ZmExt2 as AuthRing>::MAC_BYTES, 32);
+
+        let mut st = Stream::new(&[0x77; 32], "ring/ext2-field-test", 0);
+        assert_eq!(ext2::p61_inv((0, 0)), None);
+        assert_eq!(ext2::m61_e2_inv((0, 0)), None);
+        for _ in 0..64 {
+            let a = ext2::p61_rand(&mut st);
+            if a != (0, 0) {
+                let inv = ext2::p61_inv(a).expect("nonzero Ext2(p61) element must be invertible");
+                assert_eq!(ext2::p61_mul(a, inv), (1, 0));
+            }
+            let b = ext2::m61_e2_rand(&mut st);
+            if b != (0, 0) {
+                let inv = ext2::m61_e2_inv(b).expect("nonzero Ext2(m61) element must be invertible");
+                assert_eq!(ext2::m61_e2_mul(b, inv), (1, 0));
+            }
+            // Associativity and distributivity on product ring Ext2(p61) x Ext2(m61)
+            let x = ext2::zm_ext2_rand(&mut st);
+            let y = ext2::zm_ext2_rand(&mut st);
+            let z = ext2::zm_ext2_rand(&mut st);
+            assert_eq!(
+                ext2::zm_ext2_mul(x, ext2::zm_ext2_add(y, z)),
+                ext2::zm_ext2_add(ext2::zm_ext2_mul(x, y), ext2::zm_ext2_mul(x, z))
+            );
+            assert_eq!(ext2::zm_ext2_mul(ext2::zm_ext2_mul(x, y), z), ext2::zm_ext2_mul(x, ext2::zm_ext2_mul(y, z)));
+        }
+
+        // Single-unpack 6-stream ternary GEMM over ZmExt2 matches plane-wise AwExt2::lin.
+        let (n, k, t) = (37usize, 256usize, 3usize);
+        let g = k / dark_pouw::bonsai_ternary_pouw::GROUP;
+        let raw_codes: Vec<i8> = (0..n * k).map(|_| (st.below(3) as i8) - 1).collect();
+        let q: Vec<i128> = (0..n * g).map(|_| st.below(1 << 20) as i128 - (1 << 19)).collect();
+        let x = AwExt2 {
+            v: Zm::rands(&mut st, t * k),
+            m: (0..t * k).map(|_| ext2::zm_ext2_rand(&mut st)).collect(),
+        };
+        for codes in [linear::Codes::I8(raw_codes.clone()), linear::Codes::pack(&raw_codes)] {
+            let fast = ZmExt2::ternary_gemm_w(&codes, &q, n, k, &x, t);
+            let slow = x.lin(|v| linear::gemm::<Fp61>(&codes, &q, n, k, v, t), |v| linear::gemm::<Fm61>(&codes, &q, n, k, v, t));
+            assert_eq!(fast.v, slow.v);
+            assert_eq!(fast.m, slow.m);
         }
     }
 }

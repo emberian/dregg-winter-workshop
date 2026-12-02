@@ -63,6 +63,39 @@ impl Au2 {
     }
 }
 
+/// Two-plane authenticated wire with `Ext2(p61) x Ext2(m61)` MACs (`>= 121.97`-bit active security against
+/// single-plane zero-divisor deviations `(0, delta_m)` and `(delta_p, 0)`):
+/// - `p.v`, `q.v` are base-ring shares in `F_p61 x F_m61` (`16 B/elem` on the wire),
+/// - `(p.m, p_m1)` is the `Ext2(p61) = F_p61[u]/(u^2 - 3)` MAC share `Delta_p * v_p`,
+/// - `(q.m, q_m1)` is the `Ext2(m61) = F_m61[i]/(i^2 + 1)` MAC share `Delta_q * v_q`.
+#[derive(Clone, Debug, Default)]
+pub struct Au2Ext {
+    pub p: Au,
+    pub q: Au,
+    pub p_m1: Vec<u64>,
+    pub q_m1: Vec<u64>,
+}
+
+impl Au2Ext {
+    pub fn zeros(n: usize) -> Self {
+        Self { p: Au::zeros(n), q: Au::zeros(n), p_m1: vec![0; n], q_m1: vec![0; n] }
+    }
+    pub fn len(&self) -> usize {
+        debug_assert_eq!(self.p.len(), self.q.len());
+        debug_assert_eq!(self.p.len(), self.p_m1.len());
+        debug_assert_eq!(self.p.len(), self.q_m1.len());
+        self.p.len()
+    }
+    pub fn add(&self, o: &Au2Ext) -> Self {
+        Self {
+            p: self.p.add(&o.p),
+            q: Au { v: qadd(&self.q.v, &o.q.v), m: qadd(&self.q.m, &o.q.m) },
+            p_m1: vadd(&self.p_m1, &o.p_m1),
+            q_m1: qadd(&self.q_m1, &o.q_m1),
+        }
+    }
+}
+
 /// Abort on a received word that is not a reduced element of its plane: an honest sender only sends reduced words,
 /// and an unreduced one would take the receiver's field arithmetic outside its exact domain.
 fn check_words(v: &[u64], bound: u64, what: &str) {
@@ -94,12 +127,102 @@ fn qrand(s: &mut Stream, n: usize) -> Vec<u64> {
     (0..n).map(|_| m61_reduce128(s.u128())).collect()
 }
 
-/// Plane-`q` key part `Delta'_i`, drawn from the pair seed of the two custodians other than `i`.
+/// Plane-`q` real key part `Delta_{i,q,0}`, drawn from the pair seed of the two custodians other than `i`.
 pub(super) fn plane_q_key_part(pair: &[[u8; 32]; 3], id: usize, i: usize) -> u64 {
     m61_reduce128(Stream::new(&pair[3 - i - id], "mac/delta/m61", i as u64).u128())
 }
 
+/// Plane-`p` imaginary `Ext2(p61)` `u`-limb key part `Delta_{i,p,1}`, drawn from the pair seed of the two custodians other than `i`.
+pub(super) fn plane_p_key1_part(pair: &[[u8; 32]; 3], id: usize, i: usize) -> u64 {
+    Stream::new(&pair[3 - i - id], "mac/delta1/p61", i as u64).fp()
+}
+
+/// Plane-`q` imaginary `Ext2(m61)` `i`-limb key part `Delta_{i,q,1}`, drawn from the pair seed of the two custodians other than `i`.
+pub(super) fn plane_q_key1_part(pair: &[[u8; 32]; 3], id: usize, i: usize) -> u64 {
+    m61_reduce128(Stream::new(&pair[3 - i - id], "mac/delta1/m61", i as u64).u128())
+}
+
 impl Party {
+    /// This custodian's half of plane `p`'s imaginary `Ext2(p61)` pair key for dealer `d`.
+    pub(super) fn kp1(&self, d: usize) -> u64 {
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        if self.id == a {
+            fp61_add(self.dk1[d], self.dk1[b])
+        } else {
+            assert_eq!(self.id, b);
+            self.dk1[a]
+        }
+    }
+
+    /// This custodian's half of plane `q`'s imaginary `Ext2(m61)` pair key for dealer `d`.
+    pub(super) fn kp1_q(&self, d: usize) -> u64 {
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        if self.id == a {
+            m61_add(self.dk1_q[d], self.dk1_q[b])
+        } else {
+            assert_eq!(self.id, b);
+            self.dk1_q[a]
+        }
+    }
+
+    /// Record an `Ext2(p61)` opening `w` with both real (`m0`) and imaginary (`m1`) MAC shares (`Pr[forge] <= p61^-2 < 2^-121.97`).
+    pub(super) fn record_p_ext2(&mut self, d: usize, w: &[u64], m0: &[u64], m1: &[u64]) {
+        assert_eq!(w.len(), m0.len());
+        assert_eq!(w.len(), m1.len());
+        self.mac_checked += w.len() as u64;
+        if !self.checks.mac {
+            return;
+        }
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let other = if self.id == a { b } else { a };
+        let (k0, k1) = (self.kp(d), self.kp1(d));
+        let neg = self.id == b;
+        let s = &mut self.sig[other];
+        s.reserve(3 * w.len());
+        for ((&x, &r0), &r1) in w.iter().zip(m0).zip(m1) {
+            let v0 = fp61_sub(r0, fp61_mul(k0, x));
+            let v1 = fp61_sub(r1, fp61_mul(k1, x));
+            s.push(if neg { fp61_sub(0, v0) } else { v0 });
+            s.push(if neg { fp61_sub(0, v1) } else { v1 });
+        }
+        #[cfg(test)]
+        let echo = !self.no_open_echo;
+        #[cfg(not(test))]
+        let echo = true;
+        if echo {
+            s.extend_from_slice(w);
+        }
+    }
+
+    /// Record an `Ext2(m61)` opening `w` with both real (`m0`) and imaginary (`m1`) MAC shares (`Pr[forge] <= m61^-2 < 2^-122`).
+    pub(super) fn record_q_ext2(&mut self, d: usize, w: &[u64], m0: &[u64], m1: &[u64]) {
+        assert_eq!(w.len(), m0.len());
+        assert_eq!(w.len(), m1.len());
+        self.mac_checked += w.len() as u64;
+        if !self.checks.mac {
+            return;
+        }
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let other = if self.id == a { b } else { a };
+        let (k0, k1) = (self.kp_q(d), self.kp1_q(d));
+        let neg = self.id == b;
+        let s = &mut self.sig[other];
+        s.reserve(3 * w.len());
+        for ((&x, &r0), &r1) in w.iter().zip(m0).zip(m1) {
+            let v0 = m61_sub(r0, m61_mul(k0, x));
+            let v1 = m61_sub(r1, m61_mul(k1, x));
+            s.push(if neg { m61_sub(0, v0) } else { v0 });
+            s.push(if neg { m61_sub(0, v1) } else { v1 });
+        }
+        #[cfg(test)]
+        let echo = !self.no_open_echo;
+        #[cfg(not(test))]
+        let echo = true;
+        if echo {
+            s.extend_from_slice(w);
+        }
+    }
+
     /// This custodian's half of plane `q`'s pair key for dealer `d` (as [`Party::kp`]).
     pub(super) fn kp_q(&self, d: usize) -> u64 {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
@@ -822,6 +945,464 @@ impl Party {
             self.record_test_f::<FQ>(d, &[sq]);
         }
         Au2 { p: zp, q: zq }
+    }
+}
+
+/// One plane's `Ext2` power tuples: shares of `alpha^j`, `alpha'^j` (`j = 1..K`) and both MAC limbs `(m0, m1)`.
+struct PowersExt2 {
+    pw: Vec<Vec<u64>>,
+    pw2: Vec<Vec<u64>>,
+    mpw0: Vec<Vec<u64>>,
+    mpw1: Vec<Vec<u64>>,
+    mpw2_0: Vec<Vec<u64>>,
+    mpw2_1: Vec<Vec<u64>>,
+}
+
+impl Party {
+    pub(super) fn dkf1<F: Fld>(&self, i: usize) -> u64 {
+        if F::TAG == "p" { self.dk1[i] } else { self.dk1_q[i] }
+    }
+
+    pub(super) fn kpf1<F: Fld>(&self, d: usize) -> u64 {
+        if F::TAG == "p" { self.kp1(d) } else { self.kp1_q(d) }
+    }
+
+    pub(super) fn record_test_f_ext2<F: Fld>(&mut self, d: usize, m0: &[u64], m1: &[u64]) {
+        assert_eq!(m0.len(), m1.len());
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let other = if self.id == a { b } else { a };
+        let neg = self.id == b;
+        let s = &mut self.sig[other];
+        s.reserve(2 * m0.len());
+        for (&r0, &r1) in m0.iter().zip(m1) {
+            s.push(if neg { F::sub(0, r0) } else { r0 });
+            s.push(if neg { F::sub(0, r1) } else { r1 });
+        }
+    }
+
+    /// `Ext2(p61) x Ext2(m61)` authenticated shares of integers `vals` known to pair `{i, j}` (0 rounds, 0 bytes).
+    pub(super) fn pair_value_ext2(&self, i: usize, j: usize, vals: &[i128]) -> Au2Ext {
+        let (i, j) = (i.min(j), i.max(j));
+        let k = 3 - i - j;
+        let n = vals.len();
+        let me = self.id;
+        if me == k {
+            return Au2Ext::zeros(n);
+        }
+        let (vp, vq): (Vec<u64>, Vec<u64>) = vals.iter().map(|&v| (fp_from_i128(v), m61_from_i128(v))).unzip();
+        let (cp0, cq0, cp1, cq1) = if me == i {
+            (
+                fp61_add(self.dk[j], self.dk[k]),
+                m61_add(self.dk_q[j], self.dk_q[k]),
+                fp61_add(self.dk1[j], self.dk1[k]),
+                m61_add(self.dk1_q[j], self.dk1_q[k]),
+            )
+        } else {
+            (self.dk[i], self.dk_q[i], self.dk1[i], self.dk1_q[i])
+        };
+        let p_m0 = vp.iter().map(|&v| fp61_mul(cp0, v)).collect();
+        let p_m1 = vp.iter().map(|&v| fp61_mul(cp1, v)).collect();
+        let q_m0 = vq.iter().map(|&v| m61_mul(cq0, v)).collect();
+        let q_m1 = vq.iter().map(|&v| m61_mul(cq1, v)).collect();
+        let p = Au { m: p_m0, v: if me == i { vp } else { vec![0; n] } };
+        let q = Au { m: q_m0, v: if me == i { vq } else { vec![0; n] } };
+        Au2Ext { p, q, p_m1, q_m1 }
+    }
+
+    /// `x + c` for a public integer vector `c` known to `d`'s evaluators only, under `Ext2(p61) x Ext2(m61)` MACs.
+    pub(super) fn add_pair_public_ext2(&self, d: usize, x: &Au2Ext, c: &[i128]) -> Au2Ext {
+        let (a, _b) = ((d + 1) % 3, (d + 2) % 3);
+        if self.id == d {
+            return x.clone();
+        }
+        let lead = self.id == a;
+        let (kp0, kq0, kp1, kq1) = (self.kp(d), self.kp_q(d), self.kp1(d), self.kp1_q(d));
+        let mut y = x.clone();
+        for (i, &ci) in c.iter().enumerate() {
+            let (cp, cq) = (fp_from_i128(ci), m61_from_i128(ci));
+            if lead {
+                y.p.v[i] = fp61_add(y.p.v[i], cp);
+                y.q.v[i] = m61_add(y.q.v[i], cq);
+            }
+            y.p.m[i] = fp61_add(y.p.m[i], fp61_mul(kp0, cp));
+            y.q.m[i] = m61_add(y.q.m[i], m61_mul(kq0, cq));
+            y.p_m1[i] = fp61_add(y.p_m1[i], fp61_mul(kp1, cp));
+            y.q_m1[i] = m61_add(y.q_m1[i], m61_mul(kq1, cq));
+        }
+        y
+    }
+
+    /// `x + c` for a public integer `c` known to every custodian, under `Ext2(p61) x Ext2(m61)` MACs.
+    pub fn add_const2_ext2(&self, x: &Au2Ext, c: i128) -> Au2Ext {
+        let (cp, cq) = (fp_from_i128(c), m61_from_i128(c));
+        let p = self.add_const(&x.p, cp);
+        let nx = (self.id + 1) % 3;
+        let kq0 = m61_mul(self.dk_q[nx], cq);
+        let kp1 = fp61_mul(self.dk1[nx], cp);
+        let kq1 = m61_mul(self.dk1_q[nx], cq);
+        let q = Au {
+            v: x.q.v.iter().map(|&v| if self.id == 0 { m61_add(v, cq) } else { v }).collect(),
+            m: x.q.m.iter().map(|&m| m61_add(m, kq0)).collect(),
+        };
+        let p_m1 = x.p_m1.iter().map(|&m| fp61_add(m, kp1)).collect();
+        let q_m1 = x.q_m1.iter().map(|&m| m61_add(m, kq1)).collect();
+        Au2Ext { p, q, p_m1, q_m1 }
+    }
+
+    /// Opening of `x` (`Au2Ext`) in both planes between `d`'s evaluators in one round (`a <-> b` halves remain
+    /// `16 B/elem` base-ring values; `d -> a` folds padded `Ext2` MAC shares).
+    #[allow(clippy::type_complexity)]
+    pub(super) fn open2_ext2(&mut self, d: usize, x: &Au2Ext) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        let (zp, mzp0, mzp1, zq, mzq0, mzq1, _) = self.open2_ex_ext2(d, x, &[], &[]);
+        (zp, mzp0, mzp1, zq, mzq0, mzq1)
+    }
+
+    /// [`Party::open2_ext2`] with extra words riding in the same round.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn open2_ex_ext2(
+        &mut self,
+        d: usize,
+        x: &Au2Ext,
+        extra: &[u64],
+        extra_planes: &[(usize, u64)],
+    ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        let n = x.len();
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let me = self.id;
+        let hc = self.next_hand();
+        if me == d {
+            let pad = |j: usize| {
+                let mut s = Stream::new(&self.pair[j], "om2e/k", hc);
+                let kp = s.fps(n);
+                (kp, qrand(&mut s, n))
+            };
+            let ((kap, kaq), (kbp, kbq)) = (pad(a), pad(b));
+            let mut kap_s = Stream::new(&self.pair[b], "om2e/kappa", hc);
+            let (kpm0, kqm0, kpm1, kqm1) = (kap_s.fps(n), qrand(&mut kap_s, n), kap_s.fps(n), qrand(&mut kap_s, n));
+            let mut to_a = vsub(&x.p.v, &kbp);
+            to_a.extend(qsub(&x.q.v, &kbq));
+            to_a.extend(vsub(&x.p.m, &kpm0));
+            to_a.extend(qsub(&x.q.m, &kqm0));
+            to_a.extend(vsub(&x.p_m1, &kpm1));
+            to_a.extend(qsub(&x.q_m1, &kqm1));
+            let mut to_b = vsub(&x.p.v, &kap);
+            to_b.extend(qsub(&x.q.v, &kaq));
+            if self.fire("rns_equivocate") {
+                to_b[0] = fp61_add(to_b[0], 1);
+                to_a[2 * n] = fp61_add(to_a[2 * n], self.dk[a]);
+                to_a[4 * n] = fp61_add(to_a[4 * n], self.dk1[a]);
+            }
+            self.net.exchange(vec![(a, enc_u64(&to_a)), (b, enc_u64(&to_b))], &[], Traffic::Online);
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+        let lead = me == a;
+        let other = if lead { b } else { a };
+        let mut ks = Stream::new(&self.pair[d], "om2e/k", hc);
+        let (kp, kq) = (ks.fps(n), qrand(&mut ks, n));
+        let mut mp = x.p.v.clone();
+        let mut mq = x.q.v.clone();
+        if lead && self.fire("rns_open") {
+            mp[0] = fp61_add(mp[0], TAMPER_DELTA);
+        }
+        if lead && self.fire("rns_open_q") {
+            mq[0] = m61_add(mq[0], TAMPER_DELTA);
+        }
+        let mut send = vadd(&mp, &kp);
+        send.extend(qadd(&mq, &kq));
+        send.extend_from_slice(extra);
+        let r = self.net.exchange(vec![(other, enc_u64(&send))], &[d, other], Traffic::Online);
+        let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
+        if lead {
+            check_layout(&fd, &[(n, P61), (n, M61), (n, P61), (n, M61), (n, P61), (n, M61)], "open2_ext2 hand-over");
+        } else {
+            check_layout(&fd, &[(n, P61), (n, M61)], "open2_ext2 hand-over");
+        }
+        assert_eq!(th.len(), 2 * n + extra.len(), "malformed open2_ext2 opening half: length {}", th.len());
+        check_layout(&th[..2 * n], &[(n, P61), (n, M61)], "open2_ext2 opening half");
+        let ex = th[2 * n..].to_vec();
+        check_layout(&ex, extra_planes, "open2_ext2 extra");
+        let zp: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(mp[i], th[i]), fd[i])).collect();
+        let zq: Vec<u64> = (0..n).map(|i| m61_add(m61_add(mq[i], th[n + i]), fd[n + i])).collect();
+        let (mzp0, mzq0, mzp1, mzq1) = if lead {
+            (
+                vadd(&x.p.m, &fd[2 * n..3 * n]),
+                qadd(&x.q.m, &fd[3 * n..4 * n]),
+                vadd(&x.p_m1, &fd[4 * n..5 * n]),
+                qadd(&x.q_m1, &fd[5 * n..6 * n]),
+            )
+        } else {
+            let mut s = Stream::new(&self.pair[d], "om2e/kappa", hc);
+            let (kpm0, kqm0, kpm1, kqm1) = (s.fps(n), qrand(&mut s, n), s.fps(n), qrand(&mut s, n));
+            (vadd(&x.p.m, &kpm0), qadd(&x.q.m, &kqm0), vadd(&x.p_m1, &kpm1), qadd(&x.q_m1, &kqm1))
+        };
+        (zp, mzp0, mzp1, zq, mzq0, mzq1, ex)
+    }
+
+    /// Wrap-free truncation over `Zm` with `Ext2(p61) x Ext2(m61)` MAC authentication (`>= 121.97`-bit active security).
+    pub fn trunc_rns_ext2(&mut self, x: &Au2Ext, vb: u32, s: u32, dealer: Option<usize>) -> Au2Ext {
+        let prm = RnsTruncParams::deployed(vb, s);
+        prm.validate().unwrap_or_else(|e| panic!("{e}"));
+        assert!(vb <= 58, "trunc_rns_ext2: vb {vb}");
+        let n = x.len();
+        let (c, d, _a, _b) = self.begin(dealer);
+        let me = self.id;
+        let mut rsum = Au2Ext::zeros(n);
+        let mut qsum = Au2Ext::zeros(n);
+        for (i, j) in [(0usize, 1usize), (1, 2), (0, 2)] {
+            let masks: Vec<PairMask> = if me == i || me == j {
+                let peer = if me == i { j } else { i };
+                let mut st = Stream::new(&self.pair[peer], "rns/mask", c);
+                (0..n).map(|_| pair_mask(st.u128(), &prm)).collect()
+            } else {
+                vec![PairMask { r: 0, q: 0 }; n]
+            };
+            let mut rs: Vec<i128> = masks.iter().map(|m| m.r).collect();
+            if (me == i && self.fire("rns_pair_mask")) || (me == j && self.fire("rns_pair_mac")) {
+                rs[0] += (TAMPER_DELTA as i128) << s;
+            }
+            let qs: Vec<i128> = masks.iter().map(|m| m.q).collect();
+            rsum = rsum.add(&self.pair_value_ext2(i, j, &rs));
+            qsum = qsum.add(&self.pair_value_ext2(i, j, &qs));
+        }
+        let xhat = x.add(&rsum);
+        let (zp, mzp0, mzp1, zq, mzq0, mzq1) = self.open2_ext2(d, &xhat);
+        self.rns_truncated += n as u64;
+        self.rns_stat_dist += n as f64 * 2f64.powi(prm.privacy_log2());
+        let negq = Au2Ext {
+            p: Au { v: vsub(&vec![0; n], &qsum.p.v), m: vsub(&vec![0; n], &qsum.p.m) },
+            q: Au { v: qsub(&vec![0; n], &qsum.q.v), m: qsub(&vec![0; n], &qsum.q.m) },
+            p_m1: vsub(&vec![0; n], &qsum.p_m1),
+            q_m1: qsub(&vec![0; n], &qsum.q_m1),
+        };
+        if me == d {
+            return negq;
+        }
+        self.record_p_ext2(d, &zp, &mzp0, &mzp1);
+        self.record_q_ext2(d, &zq, &mzq0, &mzq1);
+        let pinv = p61_inv_mod_m61();
+        let cpub: Vec<i128> = (0..n).map(|i| output_public(crt_centered(zp[i], zq[i], pinv), s)).collect();
+        self.add_pair_public_ext2(d, &negq, &cpub)
+    }
+
+    fn deal_powers_ext2<F: Fld>(&self, a: usize, b: usize, c: u64, n: usize, kk: usize, bad: bool, off: &mut Vec<u64>) {
+        let mut sa = self.ps(a, &format!("pc2e/a/{}", F::TAG), c);
+        let mut sb = self.ps(b, &format!("pc2e/b/{}", F::TAG), c);
+        let (al_a, al2_a) = (F::rands(&mut sa, n), F::rands(&mut sa, n));
+        let (al_b, al2_b) = (F::rands(&mut sb, n), F::rands(&mut sb, n));
+        let (al, al2) = (F::vadd(&al_a, &al_b), F::vadd(&al2_a, &al2_b));
+        let mut pw = vec![al.clone()];
+        let mut pw2 = vec![al2.clone()];
+        for j in 1..kk {
+            pw.push((0..n).map(|i| F::mul(pw[j - 1][i], al[i])).collect());
+            pw2.push((0..n).map(|i| F::mul(pw2[j - 1][i], al2[i])).collect());
+        }
+        if bad {
+            pw[1][0] = F::add(pw[1][0], TAMPER_DELTA);
+        }
+        for j in 1..kk {
+            off.extend(F::vsub(&pw[j], &F::rands(&mut sa, n)));
+        }
+        for j in 1..kk {
+            off.extend(F::vsub(&pw2[j], &F::rands(&mut sa, n)));
+        }
+        let mut mu = self.ps(a, &format!("pc2e/mac/{}", F::TAG), c);
+        let kd0 = F::add(self.dkf::<F>(a), self.dkf::<F>(b));
+        let kd1 = F::add(self.dkf1::<F>(a), self.dkf1::<F>(b));
+        for v in pw.iter().chain(pw2.iter()) {
+            let u0 = F::rands(&mut mu, n);
+            off.extend(v.iter().zip(&u0).map(|(&x, &u)| F::sub(F::mul(kd0, x), u)));
+            let u1 = F::rands(&mut mu, n);
+            off.extend(v.iter().zip(&u1).map(|(&x, &u)| F::sub(F::mul(kd1, x), u)));
+        }
+    }
+
+    fn recv_powers_ext2<F: Fld>(&self, d: usize, c: u64, n: usize, kk: usize, msg: &[u64], pos: &mut usize) -> PowersExt2 {
+        let lead = self.id == (d + 1) % 3;
+        let mut s = self.ps(d, &format!("pc2e/{}/{}", if lead { "a" } else { "b" }, F::TAG), c);
+        let (al, al2) = (F::rands(&mut s, n), F::rands(&mut s, n));
+        let (mut pw, mut pw2) = (vec![al], vec![al2]);
+        let take = |pos: &mut usize| {
+            let v = msg[*pos..*pos + n].to_vec();
+            *pos += n;
+            v
+        };
+        let (bases0, bases1): (Vec<Vec<u64>>, Vec<Vec<u64>>) = if lead {
+            for _ in 1..kk {
+                pw.push(F::rands(&mut s, n));
+            }
+            for _ in 1..kk {
+                pw2.push(F::rands(&mut s, n));
+            }
+            let mut mu = self.ps(d, &format!("pc2e/mac/{}", F::TAG), c);
+            let mut b0 = Vec::with_capacity(2 * kk);
+            let mut b1 = Vec::with_capacity(2 * kk);
+            for _ in 0..2 * kk {
+                b0.push(F::rands(&mut mu, n));
+                b1.push(F::rands(&mut mu, n));
+            }
+            (b0, b1)
+        } else {
+            for _ in 1..kk {
+                pw.push(take(pos));
+            }
+            for _ in 1..kk {
+                pw2.push(take(pos));
+            }
+            let mut b0 = Vec::with_capacity(2 * kk);
+            let mut b1 = Vec::with_capacity(2 * kk);
+            for _ in 0..2 * kk {
+                b0.push(take(pos));
+                b1.push(take(pos));
+            }
+            (b0, b1)
+        };
+        let (kd0, kd1) = (self.dkf::<F>(d), self.dkf1::<F>(d));
+        let mac = |base: &[u64], sh: &[u64], kd: u64| -> Vec<u64> { base.iter().zip(sh).map(|(&u, &v)| F::add(u, F::mul(kd, v))).collect() };
+        let mpw0 = (0..kk).map(|j| mac(&bases0[j], &pw[j], kd0)).collect();
+        let mpw1 = (0..kk).map(|j| mac(&bases1[j], &pw[j], kd1)).collect();
+        let mpw2_0 = (0..kk).map(|j| mac(&bases0[kk + j], &pw2[j], kd0)).collect();
+        let mpw2_1 = (0..kk).map(|j| mac(&bases1[kk + j], &pw2[j], kd1)).collect();
+        PowersExt2 { pw, pw2, mpw0, mpw1, mpw2_0, mpw2_1 }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn poly_plane_ext2<F: Fld>(
+        &self,
+        d: usize,
+        coef: &[u64],
+        e: &[u64],
+        rho: &[u64],
+        t: u64,
+        pw: &PowersExt2,
+    ) -> (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) {
+        let n = e.len();
+        let kk = coef.len() - 1;
+        let (k0, k1) = (self.kpf::<F>(d), self.kpf1::<F>(d));
+        let pm = |i: usize, idx: usize, k: u64, m: &[Vec<u64>]| -> u64 { if i == 0 { k } else { m[i - 1][idx] } };
+        let (mut zm0, mut zm1) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        let (mut sac0, mut sac1) = (Vec::with_capacity(n * (kk - 1)), Vec::with_capacity(n * (kk - 1)));
+        for idx in 0..n {
+            let ep: Vec<u64> = (0..=kk).map(|j| F::pow(e[idx], j)).collect();
+            let (mut a0, mut a1) = (0u64, 0u64);
+            for (j, &cj) in coef.iter().enumerate() {
+                for i in 0..=j {
+                    let w = F::mul(cj, F::mul(F::from_i128(binom(j, i) as i128), ep[j - i]));
+                    a0 = F::add(a0, F::mul(w, pm(i, idx, k0, &pw.mpw0)));
+                    a1 = F::add(a1, F::mul(w, pm(i, idx, k1, &pw.mpw1)));
+                }
+            }
+            zm0.push(a0);
+            zm1.push(a1);
+            let rp: Vec<u64> = (0..=kk).map(|j| F::pow(rho[idx], j)).collect();
+            for j in 2..=kk {
+                let tj = F::pow(t, j);
+                let mut m0 = F::mul(tj, pw.mpw0[j - 1][idx]);
+                let mut m1 = F::mul(tj, pw.mpw1[j - 1][idx]);
+                for i in 0..=j {
+                    let w = F::mul(F::from_i128(binom(j, i) as i128), rp[j - i]);
+                    m0 = F::sub(m0, F::mul(w, pm(i, idx, k0, &pw.mpw2_0)));
+                    m1 = F::sub(m1, F::mul(w, pm(i, idx, k1, &pw.mpw2_1)));
+                }
+                sac0.push(m0);
+                sac1.push(m1);
+            }
+        }
+        (zm0, zm1, sac0, sac1)
+    }
+
+    /// `prod_r (x - r) = 0` in both planes over `Au2Ext` (`Ext2(p61) x Ext2(m61)` MACs).
+    pub(super) fn poly_check2_ext2(&mut self, x: &Au2Ext, roots: &[i64], dealer: usize, tclass: &str, test: bool) {
+        let n = x.len();
+        if self.dealer_free {
+            assert!(roots.len() >= 2, "poly_check2_ext2: degree {}", roots.len());
+            let mut fs: Vec<ring::AwExt2> = roots
+                .iter()
+                .map(|&r| (&self.add_const2_ext2(x, -(r as i128))).into())
+                .collect();
+            while fs.len() > 1 {
+                let pairs = fs.len() / 2;
+                let (mut l, mut r) = (ring::AwExt2::default(), ring::AwExt2::default());
+                for k in 0..pairs {
+                    l.extend(&fs[2 * k]);
+                    r.extend(&fs[2 * k + 1]);
+                }
+                let ident: Vec<u32> = (0..(pairs * n) as u32).collect();
+                let prod = self.mul_map_a::<ring::ZmExt2>(&l, &r, &ident);
+                let rest = if fs.len() % 2 == 1 { fs.pop() } else { None };
+                fs = (0..pairs).map(|k| prod.range(k * n..(k + 1) * n)).collect();
+                if let Some(f) = rest {
+                    fs.push(f);
+                }
+            }
+            if test {
+                self.zero_test2_ext2(&fs[0].to_au2_ext());
+            }
+            return;
+        }
+        let ci = root_poly_int(roots);
+        let kk = ci.len() - 1;
+        assert!(kk >= 2);
+        let (c, d, a, b) = self.begin(Some(dealer));
+        let me = self.id;
+        if me == d {
+            let bad = self.fire(tclass);
+            let mut off = Vec::with_capacity(2 * (6 * kk - 2) * n);
+            self.deal_powers_ext2::<FP>(a, b, c, n, kk, bad, &mut off);
+            self.deal_powers_ext2::<FQ>(a, b, c, n, kk, false, &mut off);
+            self.dealt_elements.fetch_add((4 * kk * n) as u64, std::sync::atomic::Ordering::Relaxed);
+            self.net.exchange(vec![(b, enc_u64(&off))], &[], Traffic::Offline);
+            self.open2_ex_ext2(d, x, &[], &[]);
+            return;
+        }
+        let lead = me == a;
+        let other = if lead { b } else { a };
+        let msg = if lead { Vec::new() } else { dec_u64(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap()) };
+        if !lead {
+            let per = (6 * kk - 2) * n;
+            check_layout(&msg, &[(per, P61), (per, M61)], "power tuples ext2");
+        }
+        let mut pos = 0;
+        let pp = self.recv_powers_ext2::<FP>(d, c, n, kk, &msg, &mut pos);
+        let pq = self.recv_powers_ext2::<FQ>(d, c, n, kk, &msg, &mut pos);
+        assert_eq!(pos, msg.len());
+        let mut coin = Stream::new(&self.pair[other], "pc2e/coin", c);
+        let (tp, tq) = (FP::rand(&mut coin), FQ::rand(&mut coin));
+        let xma = Au2Ext {
+            p: Au { v: FP::vsub(&x.p.v, &pp.pw[0]), m: FP::vsub(&x.p.m, &pp.mpw0[0]) },
+            q: Au { v: FQ::vsub(&x.q.v, &pq.pw[0]), m: FQ::vsub(&x.q.m, &pq.mpw0[0]) },
+            p_m1: FP::vsub(&x.p_m1, &pp.mpw1[0]),
+            q_m1: FQ::vsub(&x.q_m1, &pq.mpw1[0]),
+        };
+        let rho_p: Vec<u64> = (0..n).map(|i| FP::sub(FP::mul(tp, pp.pw[0][i]), pp.pw2[0][i])).collect();
+        let rho_q: Vec<u64> = (0..n).map(|i| FQ::sub(FQ::mul(tq, pq.pw[0][i]), pq.pw2[0][i])).collect();
+        let mut extra = rho_p.clone();
+        extra.extend_from_slice(&rho_q);
+        let (ep, mep0, mep1, eq, meq0, meq1, ex) = self.open2_ex_ext2(d, &xma, &extra, &[(n, P61), (n, M61)]);
+        self.record_p_ext2(d, &ep, &mep0, &mep1);
+        self.record_q_ext2(d, &eq, &meq0, &meq1);
+        let rho_p = FP::vadd(&rho_p, &ex[..n]);
+        let rho_q = FQ::vadd(&rho_q, &ex[n..]);
+        let (zp0, zp1, sp0, sp1) = self.poly_plane_ext2::<FP>(d, &ci.iter().map(|&v| FP::from_i128(v)).collect::<Vec<_>>(), &ep, &rho_p, tp, &pp);
+        let (zq0, zq1, sq0, sq1) = self.poly_plane_ext2::<FQ>(d, &ci.iter().map(|&v| FQ::from_i128(v)).collect::<Vec<_>>(), &eq, &rho_q, tq, &pq);
+        if self.checks.sacrifice {
+            self.record_test_f_ext2::<FP>(d, &sp0, &sp1);
+            self.record_test_f_ext2::<FQ>(d, &sq0, &sq1);
+            self.sacrificed += (sp0.len() + sq0.len()) as u64;
+        }
+        if test {
+            self.record_test_f_ext2::<FP>(d, &zp0, &zp1);
+            self.record_test_f_ext2::<FQ>(d, &zq0, &zq1);
+        }
+    }
+
+    /// `w in [0, 2^k)` with slack over `Au2Ext` (`Ext2(p61) x Ext2(m61)` MACs).
+    pub fn range_check_rns_ext2(&mut self, w: &Au2Ext, k: u32) {
+        assert!((3..=56).contains(&k), "range_check_rns_ext2: k = {k}");
+        let d1 = (self.call % 3) as usize;
+        let w1 = self.add_const2_ext2(w, 1i128 << k);
+        let y = self.trunc_rns_ext2(&w1, (k + 2).min(58), k, Some(d1));
+        self.poly_check2_ext2(&y, &[0, 1, 2, 3], (d1 + 2) % 3, "range_tuple2", true);
+        self.range_checked += w.len() as u64;
     }
 }
 

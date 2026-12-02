@@ -191,10 +191,14 @@ pub struct Party {
     pair: [[u8; 32]; 3],
     own: [u8; 32],
     call: u64,
-    /// `Delta_i` for `i != id` (entry `id` is unused and zero).
+    /// `Delta_{i,p,0}` for `i != id` (real limb of `Ext2(p61)`, entry `id` is unused and zero).
     dk: [u64; 3],
-    /// Plane-`q` (`m61 = 2^61 - 1`) key parts `Delta'_i` for `i != id`, for two-plane wires ([`rnsgates`]).
+    /// Plane-`q` (`m61 = 2^61 - 1`) real key parts `Delta_{i,q,0}` for `i != id`, for two-plane wires ([`rnsgates`]).
     dk_q: [u64; 3],
+    /// Imaginary `u`-limb key parts `Delta_{i,p,1}` of `Ext2(p61) = F_p61[u]/(u^2 - 3)` for `i != id`.
+    dk1: [u64; 3],
+    /// Imaginary `i`-limb key parts `Delta_{i,q,1}` of `Ext2(m61) = F_m61[i]/(i^2 + 1)` for `i != id`.
+    dk1_q: [u64; 3],
     /// Per-peer MAC-check stream for the pair `{id, j}`.
     sig: [Vec<u64>; 3],
     flushes: u64,
@@ -293,6 +297,8 @@ impl Party {
             }
         }
         let dk_q = std::array::from_fn(|i| if i == id { 0 } else { rnsgates::plane_q_key_part(&pair, id, i) });
+        let dk1 = std::array::from_fn(|i| if i == id { 0 } else { rnsgates::plane_p_key1_part(&pair, id, i) });
+        let dk1_q = std::array::from_fn(|i| if i == id { 0 } else { rnsgates::plane_q_key1_part(&pair, id, i) });
         Self {
             id,
             net,
@@ -301,6 +307,8 @@ impl Party {
             call: 0,
             dk,
             dk_q,
+            dk1,
+            dk1_q,
             sig: [Vec::new(), Vec::new(), Vec::new()],
             flushes: 0,
             checks: Checks { mac: true, sacrifice: true, dual: true, bits: true, bind: true, range: true, freivalds: true, fingerprint: true, settle: true, msg: true, digest_labels: true, pcg_verify: true, rss_mask: true, pcg_order: true },
@@ -315,7 +323,6 @@ impl Party {
             dealer_free: false,
             pre_spline: std::collections::VecDeque::new(),
             pcg: None,
-            // Explicit opt-in only (inherited by the custodian processes from the client's environment).
             dkg_ms: 0.0,
             tamper: None,
             tamper_fired: false,

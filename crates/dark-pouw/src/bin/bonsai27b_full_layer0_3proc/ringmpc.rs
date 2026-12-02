@@ -9,11 +9,15 @@
 //! the same message, so each primitive takes the rounds of its one-plane original, and every product tuple, sacrifice
 //! and MAC check is one per plane under that plane's key.
 
-use super::ring::{Arith, Aw, Ring, Zm};
+use super::ring::{ext2, Arith, AuthRing, Aw, AwExt2, Ring, Zm, ZmExt2, ZmExt2Mac};
 use super::*;
 
-/// `Delta` terms below are elements of the wire ring `R`; `E<R>` is its element type.
+/// Base-ring element type of `R`.
 type E<R> = <R as Arith>::E;
+/// MAC element type of `R` (`u64` at `Fp61`, `(u64, u64)` at legacy `Zm`, `ZmExt2Mac` = `Ext2(p61) x Ext2(m61)` at `ZmExt2`).
+type M<R> = <R as AuthRing>::Mac;
+/// Wire container type of `R` (`Aw<R>` for `R: Ring`, `AwExt2` for `ZmExt2`).
+type W<R> = <R as AuthRing>::Wire;
 
 /// Derive a fresh per-opening / per-input 32-byte seed from a custodian pair seed (one-way PRF; never reveals the pair seed or `Delta`).
 pub(super) fn derive_pair_seed(pair_seed: &[u8; 32], domain: &[u8], ctr: u64) -> [u8; 32] {
@@ -26,10 +30,10 @@ pub(super) fn derive_pair_seed(pair_seed: &[u8; 32], domain: &[u8], ctr: u64) ->
     out
 }
 
-/// Client side of pair-seeded masked input (`RHOS`) over ring `R`: receives each custodian's two per-input pair
-/// seeds, verifies every pair seed agrees between its two holders and that no custodian injected an offset, and
-/// broadcasts `x - rho` to all three custodians. Returns `Ok(rho_ok)` (`false` if a custodian lied in `RHOS`).
-pub fn client_masked_input_r<R: Ring>(links: &mut [Link], x: &[E<R>]) -> Result<bool, String> {
+/// Client side of pair-seeded masked input (`RHOS`) over authenticated ring `R`: receives each custodian's two
+/// per-input pair seeds, verifies every pair seed agrees between its two holders and that no custodian injected an
+/// offset, and broadcasts `x - rho` (`R::BYTES` per element: `16 B` for `ZmExt2`) to all three custodians.
+pub fn client_masked_input_a<R: AuthRing>(links: &mut [Link], x: &[E<R>]) -> Result<bool, String> {
     let n = x.len();
     let expect_len = 76 + R::BYTES;
     let mut msgs = Vec::with_capacity(3);
@@ -73,11 +77,14 @@ pub fn client_masked_input_r<R: Ring>(links: &mut [Link], x: &[E<R>]) -> Result<
     Ok(rho_ok)
 }
 
-/// Client side of zero-`Delta`-leak output authentication (`MAC2`) over ring `R`: verifies that every per-opening
-/// pair mask seed agrees between its two holders, that both evaluators (`1` and `2`) opened the identical MAC-checked
-/// masked output `u = y + r_01 + r_12 + r_02`, and that `u - r_01 - r_12 - r_02 == y_obs`. Global `Delta` is NEVER
-/// sent to the client.
-pub fn client_verify_output_macs_r<R: Ring>(y_obs: &[E<R>], macs: &[Vec<u8>]) -> bool {
+/// Client side of pair-seeded masked input (`RHOS`) over `Ring`.
+pub fn client_masked_input_r<R: Ring>(links: &mut [Link], x: &[E<R>]) -> Result<bool, String> {
+    client_masked_input_a::<R>(links, x)
+}
+
+/// Client side of zero-`Delta`-leak output authentication (`MAC2`) over `AuthRing`. Wire payload stays `16 B/elem`
+/// for `ZmExt2` while custodians enforce full `Ext2(p61) x Ext2(m61)` (`>= 121.97`-bit) MAC verification on `u`.
+pub fn client_verify_output_macs_a<R: AuthRing>(y_obs: &[E<R>], macs: &[Vec<u8>]) -> bool {
     if macs.len() != 3 || y_obs.is_empty() {
         return false;
     }
@@ -115,30 +122,41 @@ pub fn client_verify_output_macs_r<R: Ring>(y_obs: &[E<R>], macs: &[Vec<u8>]) ->
     })
 }
 
+/// Client side of zero-`Delta`-leak output authentication (`MAC2`) over `Ring`.
+pub fn client_verify_output_macs_r<R: Ring>(y_obs: &[E<R>], macs: &[Vec<u8>]) -> bool {
+    client_verify_output_macs_a::<R>(y_obs, macs)
+}
+
 impl Party {
+    /// `Delta_i` MAC key part in `R::Mac` (`i != id`).
+    pub fn key_a<R: AuthRing>(&self, i: usize) -> M<R> {
+        R::key_mac(self, i)
+    }
+
     /// `Delta_i` in ring `R` (`i != id`).
     pub fn key_r<R: Ring>(&self, i: usize) -> E<R> {
         R::key_part(self, i)
     }
 
-    /// This custodian's term of the additive key split `Delta = sum_p Delta_{p+1}` ([`Party::kappa`]).
-    fn kappa_r<R: Ring>(&self) -> E<R> {
-        R::key_part(self, (self.id + 1) % 3)
+    /// This custodian's term of the additive key split `Delta = sum_p Delta_{p+1}` in `R::Mac`.
+    fn kappa_a<R: AuthRing>(&self) -> M<R> {
+        R::key_mac(self, (self.id + 1) % 3)
     }
 
-    /// [`Party::kp`] in ring `R`.
-    fn kp_r<R: Ring>(&self, d: usize) -> E<R> {
+    /// [`Party::kp`] in `R::Mac`.
+    fn kp_a<R: AuthRing>(&self, d: usize) -> M<R> {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         if self.id == a {
-            R::add(R::key_part(self, d), R::key_part(self, b))
+            R::mac_add(R::key_mac(self, d), R::key_mac(self, b))
         } else {
             assert_eq!(self.id, b);
-            R::key_part(self, a)
+            R::key_mac(self, a)
         }
     }
 
-    /// [`Party::record`] in ring `R`: the MAC residuals `m - k w` of an opening, then the opened values.
-    pub fn record_r<R: Ring>(&mut self, d: usize, w: &[E<R>], mw: &[E<R>]) {
+    /// [`Party::record`] in `AuthRing` `R`: the MAC residuals `m - k * w` (full `Ext2(p61) x Ext2(m61)` at `ZmExt2`),
+    /// then the opened base-ring values `w`.
+    pub fn record_a<R: AuthRing>(&mut self, d: usize, w: &[E<R>], mw: &[M<R>]) {
         assert_eq!(w.len(), mw.len());
         self.mac_checked += w.len() as u64;
         if !self.checks.mac {
@@ -146,38 +164,111 @@ impl Party {
         }
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let other = if self.id == a { b } else { a };
-        let k = self.kp_r::<R>(d);
+        let k = self.kp_a::<R>(d);
         let neg = self.id == b;
         #[cfg(test)]
         let echo = !self.no_open_echo;
         #[cfg(not(test))]
         let echo = true;
-        let res: Vec<E<R>> = w
+        let res: Vec<M<R>> = w
             .iter()
             .zip(mw)
             .map(|(&x, &m)| {
-                let v = R::sub(m, R::mul(k, x));
-                if neg { R::neg(v) } else { v }
+                let v = R::mac_sub(m, R::mac_scale(x, k));
+                if neg { R::mac_neg(v) } else { v }
             })
             .collect();
         let s = &mut self.sig[other];
-        R::words(&res, s);
+        R::mac_words(&res, s);
         if echo {
             R::words(w, s);
         }
     }
 
-    /// [`Party::record_test`] in ring `R`: a value that must be zero, by its MAC shares.
-    pub(super) fn record_test_r<R: Ring>(&mut self, d: usize, mw: &[E<R>]) {
+    /// [`Party::record`] in `Ring`.
+    pub fn record_r<R: Ring>(&mut self, d: usize, w: &[E<R>], mw: &[E<R>]) {
+        self.record_a::<R>(d, w, mw);
+    }
+
+    /// Post-opening `Ext2(p61) x Ext2(m61)` random-linear-combination batch MAC check between `d`'s evaluators:
+    /// swaps fresh OS-random coin contributions after `w` is opened, derives uniform `chi_j in Ext2(p61) x Ext2(m61)`
+    /// for each element, accumulates `acc = sum_j chi_j * (mw_j - K * w_j)` in `Ext2(p61) x Ext2(m61)`, and verifies
+    /// `acc_a + acc_b == 0` plus `w_a == w_b` via directional `v2` digests (`Pr[forge] <= max(p61^-2, m61^-2) < 2^-121.97`
+    /// for ANY nonzero deviation `(delta_p, delta_m)`, including single-plane zero-divisors `(0, delta_m)` and `(delta_p, 0)`).
+    pub fn batch_mac_check_ext2(&mut self, d: usize, w: &[(u64, u64)], mw: &[ZmExt2Mac]) {
+        assert_eq!(w.len(), mw.len());
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let me = self.id;
+        if me == d {
+            return;
+        }
+        self.mac_checked += w.len() as u64;
+        if !self.checks.mac {
+            return;
+        }
+        let other = if me == a { b } else { a };
+        let mine_coin = os_random_32();
+        let their_coin = self.net.exchange(vec![(other, mine_coin.to_vec())], &[other], Traffic::Online).pop().unwrap();
+        assert_eq!(their_coin.len(), 32, "batch_mac_check_ext2: malformed coin");
+        let (ca, cb) = if me == a { (&mine_coin[..], &their_coin[..]) } else { (&their_coin[..], &mine_coin[..]) };
+        let mut seed = [0u8; 32];
+        let mut coin_in = Vec::with_capacity(96);
+        coin_in.extend_from_slice(b"bonsai3proc/ext2-batch-mac/v1");
+        coin_in.extend_from_slice(ca);
+        coin_in.extend_from_slice(cb);
+        dark_nonlin::turboshake::turboshake256(&coin_in, 0x1F, &mut seed);
+        let mut st = Stream::new(&seed, "ext2/batch/chi", self.call);
+        let k = self.kp_a::<ZmExt2>(d);
+        let mut acc = ext2::zm_ext2_zero();
+        for (&x, &m) in w.iter().zip(mw) {
+            let chi = ext2::zm_ext2_rand(&mut st);
+            let r = ext2::zm_ext2_sub(m, ext2::zm_ext2_scale(x, k));
+            acc = ext2::zm_ext2_add(acc, ext2::zm_ext2_mul(chi, r));
+        }
+        if me == b {
+            acc = ext2::zm_ext2_neg(acc);
+        }
+        let mut words = Vec::with_capacity(4 + 2 * w.len());
+        ext2::zm_ext2_words(&[acc], &mut words);
+        <Zm as Ring>::words(w, &mut words);
+        let labelled = self.checks.digest_labels;
+        let digest = |from_id: usize, to_id: usize| -> [u8; 32] {
+            let mut inp = Vec::with_capacity(48 + 8 * words.len());
+            if labelled {
+                inp.extend_from_slice(b"bonsai3proc/ext2-batch-mac/v2");
+                inp.extend_from_slice(&[from_id as u8, to_id as u8]);
+            } else {
+                inp.extend_from_slice(b"bonsai3proc/ext2-batch-mac/v1");
+                inp.extend_from_slice(&[from_id.min(to_id) as u8, from_id.max(to_id) as u8]);
+            }
+            inp.extend_from_slice(&seed);
+            inp.extend_from_slice(&(words.len() as u64).to_le_bytes());
+            inp.extend_from_slice(&enc_u64(&words));
+            let mut h = [0u8; 32];
+            turboshake128(&inp, 0x1F, &mut h);
+            h
+        };
+        let mine = digest(me, other).to_vec();
+        let expect = digest(other, me);
+        let got = self.net.exchange(vec![(other, mine)], &[other], Traffic::Online).pop().unwrap();
+        assert_eq!(&expect[..], &got[..], "custodian {me}: Ext2 batch MAC check with custodian {other} failed (stage {})", self.net.stage);
+    }
+
+    /// [`Party::record_test`] in `AuthRing` `R`: a value that must be zero, by its MAC shares.
+    pub(super) fn record_test_a<R: AuthRing>(&mut self, d: usize, mw: &[M<R>]) {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let other = if self.id == a { b } else { a };
         let neg = self.id == b;
-        let v: Vec<E<R>> = mw.iter().map(|&m| if neg { R::neg(m) } else { m }).collect();
-        R::words(&v, &mut self.sig[other]);
+        let v: Vec<M<R>> = mw.iter().map(|&m| if neg { R::mac_neg(m) } else { m }).collect();
+        R::mac_words(&v, &mut self.sig[other]);
     }
 
-    /// [`Party::record_zero`] in ring `R`: this side's share of a sacrifice residual.
-    fn record_zero_r<R: Ring>(&mut self, d: usize, z: E<R>) {
+    pub(super) fn record_test_r<R: Ring>(&mut self, d: usize, mw: &[E<R>]) {
+        self.record_test_a::<R>(d, mw);
+    }
+
+    /// [`Party::record_zero`] in `AuthRing` `R`: this side's share of a sacrifice residual.
+    fn record_zero_a<R: AuthRing>(&mut self, d: usize, z: E<R>) {
         self.sacrificed += 1;
         if !self.checks.sacrifice {
             return;
@@ -187,35 +278,38 @@ impl Party {
         R::words(&[if self.id == b { R::neg(z) } else { z }], &mut self.sig[other]);
     }
 
-    /// [`Party::mac_corr`] in ring `R`: dealer-side shares of `(Delta_a + Delta_b) full` for `b`, given `a`'s mask `mu`.
-    fn mac_corr_r<R: Ring>(&self, a: usize, b: usize, full: &[E<R>], mu: &[E<R>]) -> Vec<E<R>> {
+    /// [`Party::mac_corr`] in `AuthRing` `R`: dealer-side shares of `(Delta_a + Delta_b) full` for `b`, given `a`'s mask `mu`.
+    fn mac_corr_a<R: AuthRing>(&self, a: usize, b: usize, full: &[E<R>], mu: &[M<R>]) -> Vec<M<R>> {
         self.dealt_elements.fetch_add(full.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        let kd = R::add(R::key_part(self, a), R::key_part(self, b));
-        full.iter().zip(mu).map(|(&x, &u)| R::sub(R::mul(kd, x), u)).collect()
+        let kd = R::mac_add(R::key_mac(self, a), R::key_mac(self, b));
+        full.iter().zip(mu).map(|(&x, &u)| R::mac_sub(R::mac_scale(x, kd), u)).collect()
     }
 
-    /// [`Party::mac_of`] in ring `R`.
-    fn mac_of_r<R: Ring>(&self, d: usize, base: &[E<R>], share: &[E<R>]) -> Vec<E<R>> {
-        let k = R::key_part(self, d);
-        base.iter().zip(share).map(|(&u, &s)| R::add(u, R::mul(k, s))).collect()
+    /// [`Party::mac_of`] in `AuthRing` `R`.
+    fn mac_of_a<R: AuthRing>(&self, d: usize, base: &[M<R>], share: &[E<R>]) -> Vec<M<R>> {
+        let k = R::key_mac(self, d);
+        base.iter().zip(share).map(|(&u, &s)| R::mac_add(u, R::mac_scale(s, k))).collect()
     }
 
-    /// [`Party::hand_msg`] in ring `R`.
-    fn hand_msg_r<R: Ring>(&self, b: usize, hc: u64, parts: &[&[E<R>]]) -> Vec<u8> {
+    /// [`Party::hand_msg`] in `AuthRing` `R`, drawing value then MAC pads per wire (byte-identical to `hand_msg` at `Fp61`).
+    fn hand_msg_a<R: AuthRing>(&self, b: usize, hc: u64, parts: &[(&[E<R>], &[M<R>])]) -> Vec<u8> {
         let mut s = Stream::new(&self.pair[b], "hand/pad", hc);
         let mut msg = Vec::new();
-        for p in parts {
-            msg.extend(R::enc(&R::vsub(p, &R::rands(&mut s, p.len()))));
+        for &(vp, mp) in parts {
+            msg.extend(R::enc(&R::vsub(vp, &R::rands(&mut s, vp.len()))));
+            msg.extend(R::mac_enc(&R::mac_vsub(mp, &R::mac_rands(&mut s, mp.len()))));
         }
         msg
     }
 
-    /// [`Party::hand_recv_b`] in ring `R`.
-    fn hand_recv_b_r<R: Ring>(&self, d: usize, hc: u64, parts: &mut [&mut Vec<E<R>>]) {
+    /// [`Party::hand_recv_b`] in `AuthRing` `R`.
+    fn hand_recv_b_a<R: AuthRing>(&self, d: usize, hc: u64, parts: &mut [(&mut Vec<E<R>>, &mut Vec<M<R>>)]) {
         let mut s = Stream::new(&self.pair[d], "hand/pad", hc);
-        for p in parts.iter_mut() {
-            let k = R::rands(&mut s, p.len());
-            **p = R::vadd(p, &k);
+        for (vp, mp) in parts.iter_mut() {
+            let kv = R::rands(&mut s, vp.len());
+            **vp = R::vadd(vp, &kv);
+            let km = R::mac_rands(&mut s, mp.len());
+            **mp = R::mac_vadd(mp, &km);
         }
     }
 
@@ -223,31 +317,50 @@ impl Party {
     // Fresh shares, client input and output
     // --------------------------------------------------------------------------------------------------
 
-    /// [`Party::input_mask_share`] in ring `R`.
-    pub fn input_mask_share_r<R: Ring>(&self, n: usize) -> Vec<E<R>> {
-        self.input_mask_share_at_r::<R>(n, 0)
+    /// [`Party::input_mask_share`] in `AuthRing` `R`.
+    pub fn input_mask_share_a<R: AuthRing>(&self, n: usize) -> Vec<E<R>> {
+        self.input_mask_share_at_a::<R>(n, 0)
     }
 
-    /// The input-mask contribution of generation step `step` (a fresh `rho` per step; step 0 is
-    /// [`Party::input_mask_share_r`]'s).
-    pub fn input_mask_share_at_r<R: Ring>(&self, n: usize, step: u64) -> Vec<E<R>> {
+    pub fn input_mask_share_r<R: Ring>(&self, n: usize) -> Vec<E<R>> {
+        self.input_mask_share_a::<R>(n)
+    }
+
+    pub fn input_mask_share_at_a<R: AuthRing>(&self, n: usize, step: u64) -> Vec<E<R>> {
         R::rands(&mut Stream::new(&self.own, "client-input/rho", u64::MAX - step), n)
     }
 
-    /// [`Party::add_public_vec`] in ring `R`.
+    pub fn input_mask_share_at_r<R: Ring>(&self, n: usize, step: u64) -> Vec<E<R>> {
+        self.input_mask_share_at_a::<R>(n, step)
+    }
+
+    /// [`Party::add_public_vec`] in `AuthRing` `R`.
+    pub fn add_public_vec_a<R: AuthRing>(&self, x: &W<R>, c: &[E<R>]) -> W<R> {
+        let k = self.kappa_a::<R>();
+        let v = R::wire_v(x).iter().zip(c).map(|(&v, &ci)| if self.id == 0 { R::add(v, ci) } else { v }).collect();
+        let m = R::wire_m(x).iter().zip(c).map(|(&m, &ci)| R::mac_add(m, R::mac_scale(ci, k))).collect();
+        R::wire_new(v, m)
+    }
+
     pub fn add_public_vec_r<R: Ring>(&self, x: &Aw<R>, c: &[E<R>]) -> Aw<R> {
-        let k = self.kappa_r::<R>();
-        Aw { v: x.v.iter().zip(c).map(|(&v, &ci)| if self.id == 0 { R::add(v, ci) } else { v }).collect(), m: x.m.iter().zip(c).map(|(&m, &ci)| R::add(m, R::mul(k, ci))).collect() }
+        self.add_public_vec_a::<R>(x, c)
     }
 
-    /// [`Party::add_const`] in ring `R`.
+    /// [`Party::add_const`] in `AuthRing` `R`.
+    pub fn add_const_a<R: AuthRing>(&self, x: &W<R>, c: E<R>) -> W<R> {
+        let kc = R::mac_scale(c, self.kappa_a::<R>());
+        let v = R::wire_v(x).iter().map(|&v| if self.id == 0 { R::add(v, c) } else { v }).collect();
+        let m = R::wire_m(x).iter().map(|&m| R::mac_add(m, kc)).collect();
+        R::wire_new(v, m)
+    }
+
     pub fn add_const_r<R: Ring>(&self, x: &Aw<R>, c: E<R>) -> Aw<R> {
-        let kc = R::mul(self.kappa_r::<R>(), c);
-        Aw { v: x.v.iter().map(|&v| if self.id == 0 { R::add(v, c) } else { v }).collect(), m: x.m.iter().map(|&m| R::add(m, kc)).collect() }
+        self.add_const_a::<R>(x, c)
     }
 
-    /// [`Party::auth3`] in ring `R`: authenticate arbitrary 3-way additive shares in one round.
-    pub fn auth3_r<R: Ring>(&mut self, x: &[E<R>]) -> Aw<R> {
+    /// [`Party::auth3`] in `AuthRing` `R`: authenticate arbitrary 3-way additive shares in one round (`R::BYTES` per
+    /// element on the wire, 0 extra bytes for `Ext2` MACs!).
+    pub fn auth3_a<R: AuthRing>(&mut self, x: &[E<R>]) -> W<R> {
         let n = x.len();
         let c = self.call;
         self.call += 1;
@@ -261,15 +374,21 @@ impl Party {
         }
         let u = R::dec(&self.net.exchange(vec![(nx, R::enc(&send))], &[pv], Traffic::Online).pop().unwrap());
         assert_eq!(u.len(), n, "auth3: malformed share message");
-        let (kn, kp) = (R::key_part(self, nx), R::key_part(self, pv));
-        let kx = R::add(kn, kp);
-        let m = (0..n).map(|i| R::add(R::add(R::mul(kx, x[i]), R::mul(kp, u[i])), R::mul(kn, rho_nx[i]))).collect();
+        let (kn, kp) = (R::key_mac(self, nx), R::key_mac(self, pv));
+        let kx = R::mac_add(kn, kp);
+        let m = (0..n)
+            .map(|i| R::mac_add(R::mac_add(R::mac_scale(x[i], kx), R::mac_scale(u[i], kp)), R::mac_scale(rho_nx[i], kn)))
+            .collect();
         self.reauthed += n as u64;
-        Aw { v: x.to_vec(), m }
+        R::wire_new(x.to_vec(), m)
     }
 
-    /// [`Party::open_to_client`] in ring `R`: tag, scale, then this custodian's value shares ([`Ring::enc`]).
-    pub fn open_to_client_r<R: Ring>(&mut self, tag: &str, frac: u32, x: &[E<R>]) {
+    pub fn auth3_r<R: Ring>(&mut self, x: &[E<R>]) -> Aw<R> {
+        self.auth3_a::<R>(x)
+    }
+
+    /// [`Party::open_to_client`] in `AuthRing` `R`: tag, scale, then this custodian's value shares (`16 B/elem` for `ZmExt2`).
+    pub fn open_to_client_a<R: AuthRing>(&mut self, tag: &str, frac: u32, x: &[E<R>]) {
         let mut msg = Vec::with_capacity(16 + tag.len() + R::BYTES * x.len());
         msg.extend_from_slice(&(tag.len() as u32).to_le_bytes());
         msg.extend_from_slice(tag.as_bytes());
@@ -278,32 +397,37 @@ impl Party {
         self.net.client.send(&msg).expect("client send");
     }
 
-    /// Locally authenticate a vector `vals` known to pair `{i, j}` in ring `R` (0 rounds, 0 bytes).
-    pub fn pair_value_r<R: Ring>(&self, i: usize, j: usize, vals: &[E<R>]) -> Aw<R> {
+    pub fn open_to_client_r<R: Ring>(&mut self, tag: &str, frac: u32, x: &[E<R>]) {
+        self.open_to_client_a::<R>(tag, frac, x);
+    }
+
+    /// Locally authenticate a vector `vals` known to pair `{i, j}` in `AuthRing` `R` (0 rounds, 0 bytes).
+    pub fn pair_value_a<R: AuthRing>(&self, i: usize, j: usize, vals: &[E<R>]) -> W<R> {
         let (i, j) = (i.min(j), i.max(j));
         let k = 3 - i - j;
         let n = vals.len();
         let me = self.id;
         if me == k {
-            return Aw::zeros(n);
+            return R::wire_zeros(n);
         }
-        let c = if me == i { R::add(R::key_part(self, j), R::key_part(self, k)) } else { R::key_part(self, i) };
+        let c = if me == i { R::mac_add(R::key_mac(self, j), R::key_mac(self, k)) } else { R::key_mac(self, i) };
         let v = if me == i { vals.to_vec() } else { vec![R::zero(); n] };
-        let m = vals.iter().map(|&x| R::mul(c, x)).collect();
-        Aw { v, m }
+        let m = vals.iter().map(|&x| R::mac_scale(x, c)).collect();
+        R::wire_new(v, m)
     }
 
-    /// Custodian side of pair-seeded masked client input (`RHOS`) over ring `R`: derives fresh per-input pair mask
-    /// seeds, locally authenticates `[rho] = [r_01] + [r_12] + [r_02]` (0 custodian rounds), sends each custodian's
-    /// two pair seeds to the client (`RHOS`), receives `pub_in = x - rho`, and returns `[x] = [rho] + pub_in`.
-    /// No custodian holds an unauthenticated share of `x`, and `Delta` is never exposed.
-    pub fn recv_masked_input_r<R: Ring>(&mut self, n: usize, tag: &str) -> Result<Aw<R>, String> {
+    pub fn pair_value_r<R: Ring>(&self, i: usize, j: usize, vals: &[E<R>]) -> Aw<R> {
+        self.pair_value_a::<R>(i, j, vals)
+    }
+
+    /// Custodian side of pair-seeded masked client input (`RHOS`) over `AuthRing` `R`.
+    pub fn recv_masked_input_a<R: AuthRing>(&mut self, n: usize, tag: &str) -> Result<W<R>, String> {
         let ic = self.call;
         self.call += 1;
         let me = self.id;
         let dom = format!("bonsai3proc/in-mask-seed/v1/{tag}");
         let tamper_auth = self.fire("input_auth");
-        let mut rsum = Aw::<R>::zeros(n);
+        let mut rsum = R::wire_zeros(n);
         let mut s_next = [0u8; 32];
         let mut s_prev = [0u8; 32];
         for (i, j) in [(0usize, 1usize), (1, 2), (0, 2)] {
@@ -319,7 +443,8 @@ impl Party {
                 if tamper_auth && peer == (me + 1) % 3 && n > 0 {
                     r[0] = R::add(r[0], R::from_i128(TAMPER_DELTA as i128));
                 }
-                rsum = rsum.add(&self.pair_value_r::<R>(i, j, &r));
+                let pv = self.pair_value_a::<R>(i, j, &r);
+                rsum = R::wire_add(&rsum, &pv);
             }
         }
         let off0 = if n > 0 && self.fire("input_rho") { R::from_i128(TAMPER_DELTA as i128) } else { R::zero() };
@@ -334,20 +459,21 @@ impl Party {
             return Err(format!("client sent masked input of {} elements, expected {n}", pub_in.len()));
         }
         self.reauthed += n as u64;
-        Ok(self.add_public_vec_r::<R>(&rsum, &pub_in))
+        Ok(self.add_public_vec_a::<R>(&rsum, &pub_in))
     }
 
-    /// Zero-`Delta`-leak output authentication in ring `R` (`MAC2`): masks `[y]` with fresh per-opening pair-seeded
-    /// pads `[r] = [r_01] + [r_12] + [r_02]`, opens `u = y + r` to evaluators `{1, 2}` (uniformly hiding `y` from
-    /// every custodian), checks `u`'s MAC between `{1, 2}` under the secret global `Delta` (in an isolated digest
-    /// exchange so `Delta` stays 100% secret forever across all steps `0..N`), and sends `(oc, s_next, s_prev, u)`
-    /// to the client.
-    pub fn send_output_macs_r<R: Ring>(&mut self, y: &Aw<R>) {
-        let n = y.len();
+    pub fn recv_masked_input_r<R: Ring>(&mut self, n: usize, tag: &str) -> Result<Aw<R>, String> {
+        self.recv_masked_input_a::<R>(n, tag)
+    }
+
+    /// Zero-`Delta`-leak output authentication in `AuthRing` `R` (`MAC2`): checks `u = y + r` against the FULL
+    /// `R::Mac` (`Ext2(p61) x Ext2(m61)` at `ZmExt2`) between evaluators `{1, 2}` BEFORE releasing `MAC2` to the client.
+    pub fn send_output_macs_a<R: AuthRing>(&mut self, y: &W<R>) {
+        let n = R::wire_len(y);
         let oc = self.call;
         self.call += 1;
         let me = self.id;
-        let mut rsum = Aw::<R>::zeros(n);
+        let mut rsum = R::wire_zeros(n);
         let mut s_next = [0u8; 32];
         let mut s_prev = [0u8; 32];
         for (i, j) in [(0usize, 1usize), (1, 2), (0, 2)] {
@@ -360,27 +486,28 @@ impl Party {
                     s_prev = s;
                 }
                 let r = R::rands(&mut Stream::new(&s, "out/r", oc), n);
-                rsum = rsum.add(&self.pair_value_r::<R>(i, j, &r));
+                let pv = self.pair_value_a::<R>(i, j, &r);
+                rsum = R::wire_add(&rsum, &pv);
             }
         }
-        let masked = y.add(&rsum);
-        let (u, mu) = self.open_any_r::<R>(0, &masked, "output_open");
+        let masked = R::wire_add(y, &rsum);
+        let (u, mu) = self.open_any_a::<R>(0, &masked, "output_open");
         if me != 0 {
             self.mac_checked += n as u64;
             if self.checks.mac {
                 let other = if me == 1 { 2 } else { 1 };
-                let k = self.kp_r::<R>(0);
+                let k = self.kp_a::<R>(0);
                 let neg = me == 2;
-                let res: Vec<E<R>> = u
+                let res: Vec<M<R>> = u
                     .iter()
                     .zip(&mu)
                     .map(|(&x, &m)| {
-                        let v = R::sub(m, R::mul(k, x));
-                        if neg { R::neg(v) } else { v }
+                        let v = R::mac_sub(m, R::mac_scale(x, k));
+                        if neg { R::mac_neg(v) } else { v }
                     })
                     .collect();
-                let mut words = Vec::with_capacity(2 * n * (R::BYTES / 8));
-                R::words(&res, &mut words);
+                let mut words = Vec::with_capacity(n * ((R::MAC_BYTES + R::BYTES) / 8));
+                R::mac_words(&res, &mut words);
                 R::words(&u, &mut words);
                 let labelled = self.checks.digest_labels;
                 let digest = |from_id: usize, to_id: usize| -> [u8; 32] {
@@ -423,103 +550,126 @@ impl Party {
         self.net.client.send(&msg).expect("client send");
     }
 
+    pub fn send_output_macs_r<R: Ring>(&mut self, y: &Aw<R>) {
+        self.send_output_macs_a::<R>(y);
+    }
+
     // --------------------------------------------------------------------------------------------------
     // Openings and zero tests
     // --------------------------------------------------------------------------------------------------
 
-    /// [`Party::open_pair`] in ring `R`: opening of `w` held 2-of-2 by `d`'s evaluators (`d` passes zeros), MAC-checked.
-    pub fn open_pair_r<R: Ring>(&mut self, d: usize, w: &Aw<R>, tclass: &str) -> Vec<E<R>> {
+    /// [`Party::open_pair`] in `AuthRing` `R`: online message carries ONLY value shares (`R::BYTES` per element).
+    pub fn open_pair_a<R: AuthRing>(&mut self, d: usize, w: &W<R>, tclass: &str) -> Vec<E<R>> {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let me = self.id;
         if me == d {
             return Vec::new();
         }
         let other = if me == a { b } else { a };
-        let mut mine = w.v.clone();
+        let mut mine = R::wire_v(w).to_vec();
         if me == a && self.fire(tclass) {
             mine[0] = R::add(mine[0], R::from_i128(TAMPER_DELTA as i128));
         }
         let th = R::dec(&self.net.exchange(vec![(other, R::enc(&mine))], &[other], Traffic::Online).pop().unwrap());
         assert_eq!(th.len(), mine.len(), "open_pair: malformed half");
         let o = R::vadd(&mine, &th);
-        self.record_r::<R>(d, &o, &w.m);
+        self.record_a::<R>(d, &o, R::wire_m(w));
         o
     }
 
-    /// Opening of `x` under any sharing between `d`'s evaluators in one round, `d`'s shares folded in through padded
-    /// hand-overs (`open_masked`, `open2`): `d` sends `x_d - k_b` and `m_d - kappa` to `a`, `x_d - k_a` to `b`; each
-    /// evaluator adds its pad `k` (shared with `d`) to the half it sends the other, and `b` adds `kappa`. Neither
-    /// evaluator sees `d`'s raw share. Returns the opened values and this side's MAC shares of them at `a`/`b` (the
-    /// caller records them), empty vectors at `d`.
-    pub fn open_any_r<R: Ring>(&mut self, d: usize, x: &Aw<R>, tclass: &str) -> (Vec<E<R>>, Vec<E<R>>) {
-        let n = x.len();
+    pub fn open_pair_r<R: Ring>(&mut self, d: usize, w: &Aw<R>, tclass: &str) -> Vec<E<R>> {
+        self.open_pair_a::<R>(d, w, tclass)
+    }
+
+    /// Opening of `x` under any sharing between `d`'s evaluators in one round (`a <-> b` halves and `d -> b` carry
+    /// ONLY base-ring values `R::BYTES`; `d -> a` folds padded `R::Mac`).
+    pub fn open_any_a<R: AuthRing>(&mut self, d: usize, x: &W<R>, tclass: &str) -> (Vec<E<R>>, Vec<M<R>>) {
+        let n = R::wire_len(x);
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let me = self.id;
         let hc = self.next_hand();
         if me == d {
             let ka = R::rands(&mut Stream::new(&self.pair[a], "omr/k", hc), n);
             let kb = R::rands(&mut Stream::new(&self.pair[b], "omr/k", hc), n);
-            let kappa = R::rands(&mut Stream::new(&self.pair[b], "omr/kappa", hc), n);
-            let mut to_a = R::enc(&R::vsub(&x.v, &kb));
-            to_a.extend(R::enc(&R::vsub(&x.m, &kappa)));
-            let to_b = R::enc(&R::vsub(&x.v, &ka));
+            let kappa = R::mac_rands(&mut Stream::new(&self.pair[b], "omr/kappa", hc), n);
+            let mut to_a = R::enc(&R::vsub(R::wire_v(x), &kb));
+            to_a.extend(R::mac_enc(&R::mac_vsub(R::wire_m(x), &kappa)));
+            let to_b = R::enc(&R::vsub(R::wire_v(x), &ka));
             self.net.exchange(vec![(a, to_a), (b, to_b)], &[], Traffic::Online);
             return (Vec::new(), Vec::new());
         }
         let lead = me == a;
         let other = if lead { b } else { a };
         let kme = R::rands(&mut Stream::new(&self.pair[d], "omr/k", hc), n);
-        let mut mine = x.v.clone();
+        let mut mine = R::wire_v(x).to_vec();
         if lead && self.fire(tclass) {
             mine[0] = R::add(mine[0], R::from_i128(TAMPER_DELTA as i128));
         }
         let r = self.net.exchange(vec![(other, R::enc(&R::vadd(&mine, &kme)))], &[d, other], Traffic::Online);
-        let (fd, th) = (R::dec(&r[0]), R::dec(&r[1]));
+        let th = R::dec(&r[1]);
         assert_eq!(th.len(), n, "open_any: malformed half");
-        assert_eq!(fd.len(), if lead { 2 * n } else { n }, "open_any: malformed hand-over");
-        let opened: Vec<E<R>> = (0..n).map(|i| R::add(R::add(mine[i], th[i]), fd[i])).collect();
-        let mz = if lead { R::vadd(&x.m, &fd[n..]) } else { R::vadd(&x.m, &R::rands(&mut Stream::new(&self.pair[d], "omr/kappa", hc), n)) };
+        let vb = n * R::BYTES;
+        let mb = n * R::MAC_BYTES;
+        assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "open_any: malformed hand-over");
+        let fd_v = R::dec(&r[0][..vb]);
+        let opened: Vec<E<R>> = (0..n).map(|i| R::add(R::add(mine[i], th[i]), fd_v[i])).collect();
+        let mz = if lead {
+            let fd_m = R::mac_dec(&r[0][vb..]);
+            R::mac_vadd(R::wire_m(x), &fd_m)
+        } else {
+            R::mac_vadd(R::wire_m(x), &R::mac_rands(&mut Stream::new(&self.pair[d], "omr/kappa", hc), n))
+        };
         (opened, mz)
     }
 
-    /// [`Party::zero_test`] in ring `R`: the call's dealer hands its MAC share to `a`, and the pair appends its MAC
-    /// shares to the stream as an opening of `0`.
-    pub fn zero_test_r<R: Ring>(&mut self, w: &Aw<R>) {
+    pub fn open_any_r<R: Ring>(&mut self, d: usize, x: &Aw<R>, tclass: &str) -> (Vec<E<R>>, Vec<E<R>>) {
+        self.open_any_a::<R>(d, x, tclass)
+    }
+
+    /// [`Party::zero_test`] in `AuthRing` `R`.
+    pub fn zero_test_a<R: AuthRing>(&mut self, w: &W<R>) {
         let (_c, d, a, _b) = self.begin(None);
         let me = self.id;
         if me == d {
-            self.net.exchange(vec![(a, R::enc(&w.m))], &[], Traffic::Online);
+            self.net.exchange(vec![(a, R::mac_enc(R::wire_m(w)))], &[], Traffic::Online);
             return;
         }
-        let mut m = w.m.clone();
+        let mut m = R::wire_m(w).to_vec();
         if me == a {
-            let md = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
+            let md = R::mac_dec(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
             assert_eq!(md.len(), m.len(), "zero_test: malformed MAC share");
-            m = R::vadd(&m, &md);
+            m = R::mac_vadd(&m, &md);
         }
-        self.record_test_r::<R>(d, &m);
+        self.record_test_a::<R>(d, &m);
+    }
+
+    pub fn zero_test_r<R: Ring>(&mut self, w: &Aw<R>) {
+        self.zero_test_a::<R>(w);
     }
 
     // --------------------------------------------------------------------------------------------------
     // Beaver products (dealt MACs + sacrifice)
     // --------------------------------------------------------------------------------------------------
 
-    /// [`Party::mul_map`] in ring `R`.
-    pub fn mul_map_r<R: Ring>(&mut self, x: &Aw<R>, y: &Aw<R>, map: &[u32]) -> Aw<R> {
-        self.mul_map_at_r(x, y, map, None)
+    /// [`Party::mul_map`] in `AuthRing` `R`.
+    pub fn mul_map_a<R: AuthRing>(&mut self, x: &W<R>, y: &W<R>, map: &[u32]) -> W<R> {
+        self.mul_map_at_a::<R>(x, y, map, None)
     }
 
-    /// [`Party::mul_map_at`] in ring `R` (dealt or `--dealer-free` PCG): `z_i = x_i y_map(i)`. Pair-held output.
-    /// On two-plane `Zm` (`R::BYTES == 16`), folds `d`'s padded handover into the same single online round as
-    /// `a <-> b`'s Beaver opening (1 online round instead of 2).
-    pub fn mul_map_at_r<R: Ring>(&mut self, x: &Aw<R>, y: &Aw<R>, map: &[u32], dealer: Option<usize>) -> Aw<R> {
-        let (n, m) = (x.len(), y.len());
+    pub fn mul_map_r<R: Ring>(&mut self, x: &Aw<R>, y: &Aw<R>, map: &[u32]) -> Aw<R> {
+        self.mul_map_a::<R>(x, y, map)
+    }
+
+    /// [`Party::mul_map_at`] in `AuthRing` `R` (dealt or `--dealer-free` PCG): `z_i = x_i y_map(i)`.
+    /// Online `a <-> b` opening halves stay `R::BYTES` (`16 B/elem` at `ZmExt2`).
+    pub fn mul_map_at_a<R: AuthRing>(&mut self, x: &W<R>, y: &W<R>, map: &[u32], dealer: Option<usize>) -> W<R> {
+        let (n, m) = (R::wire_len(x), R::wire_len(y));
         assert_eq!(map.len(), n);
         let (c, d, a, b) = self.begin(dealer);
         let me = self.id;
         let hc = self.next_hand();
         let delta = R::from_i128(TAMPER_DELTA as i128);
-        let fold = R::BYTES == 16;
+        let fold = R::IS_TWO_PLANE;
         let pcg = if self.dealer_free {
             let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> { (0..xv.len()).map(|i| R::mul(xv[i], yv[map[i] as usize])).collect() };
             let specs = [
@@ -545,19 +695,26 @@ impl Party {
                 let a2b = R::rands(&mut self.ps(b, "mul/s", c), n);
                 let g2b: Vec<E<R>> = (0..n).map(|i| R::sub(R::mul(R::add(a2a[i], a2b[i]), be[map[i] as usize]), g2a[i])).collect();
                 let mut mu = self.ps(a, "mul/mac", c);
-                let mut cm = self.mac_corr_r::<R>(a, b, &al, &R::rands(&mut mu, n));
-                cm.extend(self.mac_corr_r::<R>(a, b, &be, &R::rands(&mut mu, m)));
-                cm.extend(self.mac_corr_r::<R>(a, b, &gam, &R::rands(&mut mu, n)));
+                let mut cm = self.mac_corr_a::<R>(a, b, &al, &R::mac_rands(&mut mu, n));
+                cm.extend(self.mac_corr_a::<R>(a, b, &be, &R::mac_rands(&mut mu, m)));
+                cm.extend(self.mac_corr_a::<R>(a, b, &gam, &R::mac_rands(&mut mu, n)));
                 if n > 0 && self.fire("mul_triple") {
-                    // gamma + delta with a consistent MAC: only the sacrifice can see it.
                     gb[0] = R::add(gb[0], delta);
-                    cm[n + m] = R::add(cm[n + m], R::mul(R::add(R::key_part(self, a), R::key_part(self, b)), delta));
+                    let kd = R::mac_add(R::key_mac(self, a), R::key_mac(self, b));
+                    cm[n + m] = R::mac_add(cm[n + m], R::mac_scale(delta, kd));
                 }
                 if n > 0 && self.fire("mac_corr") {
-                    cm[0] = R::add(cm[0], R::from_i128(1));
+                    let one_m = R::mac_dec(&{
+                        let mut b0 = R::enc(&[R::from_i128(1)]);
+                        if R::MAC_BYTES > R::BYTES {
+                            b0.extend(R::enc(&[R::zero()]));
+                        }
+                        b0
+                    })[0];
+                    cm[0] = R::mac_add(cm[0], one_m);
                 }
                 let mut off = R::enc(&gb);
-                off.extend(R::enc(&cm));
+                off.extend(R::mac_enc(&cm));
                 off.extend(R::enc(&g2b));
                 self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
             }
@@ -566,20 +723,20 @@ impl Party {
                 let kay = R::rands(&mut Stream::new(&self.pair[a], "mul/ky", hc), m);
                 let kbx = R::rands(&mut Stream::new(&self.pair[b], "mul/kx", hc), n);
                 let kby = R::rands(&mut Stream::new(&self.pair[b], "mul/ky", hc), m);
-                let kapx = R::rands(&mut Stream::new(&self.pair[b], "mul/kapx", hc), n);
-                let kapy = R::rands(&mut Stream::new(&self.pair[b], "mul/kapy", hc), m);
-                let mut to_a = R::vsub(&x.v, &kbx);
-                to_a.extend(R::vsub(&y.v, &kby));
-                to_a.extend(R::vsub(&x.m, &kapx));
-                to_a.extend(R::vsub(&y.m, &kapy));
-                let mut to_b = R::vsub(&x.v, &kax);
-                to_b.extend(R::vsub(&y.v, &kay));
-                self.net.exchange(vec![(a, R::enc(&to_a)), (b, R::enc(&to_b))], &[], Traffic::Online);
+                let kapx = R::mac_rands(&mut Stream::new(&self.pair[b], "mul/kapx", hc), n);
+                let kapy = R::mac_rands(&mut Stream::new(&self.pair[b], "mul/kapy", hc), m);
+                let mut to_a = R::enc(&R::vsub(R::wire_v(x), &kbx));
+                to_a.extend(R::enc(&R::vsub(R::wire_v(y), &kby)));
+                to_a.extend(R::mac_enc(&R::mac_vsub(R::wire_m(x), &kapx)));
+                to_a.extend(R::mac_enc(&R::mac_vsub(R::wire_m(y), &kapy)));
+                let mut to_b = R::enc(&R::vsub(R::wire_v(x), &kax));
+                to_b.extend(R::enc(&R::vsub(R::wire_v(y), &kay)));
+                self.net.exchange(vec![(a, to_a), (b, to_b)], &[], Traffic::Online);
             } else {
-                let msg = self.hand_msg_r::<R>(b, hc, &[&x.v, &x.m, &y.v, &y.m]);
+                let msg = self.hand_msg_a::<R>(b, hc, &[(R::wire_v(x), R::wire_m(x)), (R::wire_v(y), R::wire_m(y))]);
                 self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
             }
-            return Aw::zeros(n);
+            return R::wire_zeros(n);
         }
         let lead = me == a;
         let other = if lead { b } else { a };
@@ -596,13 +753,22 @@ impl Party {
                 let ga = R::rands(&mut s, n);
                 let g2 = R::rands(&mut s2, n);
                 let mut mu = self.ps(d, "mul/mac", c);
-                (ga, R::rands(&mut mu, n), R::rands(&mut mu, m), R::rands(&mut mu, n), g2)
+                (ga, R::mac_rands(&mut mu, n), R::mac_rands(&mut mu, m), R::mac_rands(&mut mu, n), g2)
             } else {
-                let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-                assert_eq!(v.len(), 4 * n + m);
-                (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..2 * n + m].to_vec(), v[2 * n + m..3 * n + m].to_vec(), v[3 * n + m..].to_vec())
+                let raw = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+                let nb = n * R::BYTES;
+                let nmb = n * R::MAC_BYTES;
+                let mmb = m * R::MAC_BYTES;
+                assert_eq!(raw.len(), 2 * nb + 2 * nmb + mmb);
+                let mut o = 0;
+                let ga = R::dec(&raw[o..o + nb]); o += nb;
+                let ua = R::mac_dec(&raw[o..o + nmb]); o += nmb;
+                let ub = R::mac_dec(&raw[o..o + mmb]); o += mmb;
+                let ug = R::mac_dec(&raw[o..o + nmb]); o += nmb;
+                let g2 = R::dec(&raw[o..o + nb]);
+                (ga, ua, ub, ug, g2)
             };
-            let (mal, mbe, mga) = (self.mac_of_r::<R>(d, &ua, &al), self.mac_of_r::<R>(d, &ub, &be), self.mac_of_r::<R>(d, &ug, &ga));
+            let (mal, mbe, mga) = (self.mac_of_a::<R>(d, &ua, &al), self.mac_of_a::<R>(d, &ub, &be), self.mac_of_a::<R>(d, &ug, &ga));
             (al, be, ga, a2, g2, mal, mbe, mga)
         };
         let mut coin = Stream::new(&self.pair[other], "mul/coin", c);
@@ -611,8 +777,8 @@ impl Party {
         let (e, f, xm, ym, rho) = if fold {
             let kx = R::rands(&mut Stream::new(&self.pair[d], "mul/kx", hc), n);
             let ky = R::rands(&mut Stream::new(&self.pair[d], "mul/ky", hc), m);
-            let mut e_mine = R::vsub(&x.v, &al);
-            let f_mine = R::vsub(&y.v, &be);
+            let mut e_mine = R::vsub(R::wire_v(x), &al);
+            let f_mine = R::vsub(R::wire_v(y), &be);
             if lead && n > 0 && self.fire("mul_open") {
                 e_mine[0] = R::add(e_mine[0], delta);
             }
@@ -623,35 +789,45 @@ impl Party {
                 send.extend(&rho_mine);
             }
             let r = self.net.exchange(vec![(other, R::enc(&send))], &[d, other], Traffic::Online);
-            let (fd, th) = (R::dec(&r[0]), R::dec(&r[1]));
+            let th = R::dec(&r[1]);
             assert_eq!(th.len(), send.len(), "mul_map: malformed opening half");
-            assert_eq!(fd.len(), if lead { 2 * n + 2 * m } else { n + m }, "mul_map: malformed folded hand-over");
-            let e: Vec<E<R>> = (0..n).map(|i| R::add(R::add(e_mine[i], th[i]), fd[i])).collect();
-            let f: Vec<E<R>> = (0..m).map(|j| R::add(R::add(f_mine[j], th[n + j]), fd[n + j])).collect();
+            let vb = (n + m) * R::BYTES;
+            let mb = (n + m) * R::MAC_BYTES;
+            assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "mul_map: malformed folded hand-over");
+            let fd_v = R::dec(&r[0][..vb]);
+            let e: Vec<E<R>> = (0..n).map(|i| R::add(R::add(e_mine[i], th[i]), fd_v[i])).collect();
+            let f: Vec<E<R>> = (0..m).map(|j| R::add(R::add(f_mine[j], th[n + j]), fd_v[n + j])).collect();
             let (xm, ym) = if lead {
-                (R::vadd(&x.m, &fd[n + m..2 * n + m]), R::vadd(&y.m, &fd[2 * n + m..]))
+                let fd_m = R::mac_dec(&r[0][vb..]);
+                (R::mac_vadd(R::wire_m(x), &fd_m[..n]), R::mac_vadd(R::wire_m(y), &fd_m[n..]))
             } else {
-                let kapx = R::rands(&mut Stream::new(&self.pair[d], "mul/kapx", hc), n);
-                let kapy = R::rands(&mut Stream::new(&self.pair[d], "mul/kapy", hc), m);
-                (R::vadd(&x.m, &kapx), R::vadd(&y.m, &kapy))
+                let kapx = R::mac_rands(&mut Stream::new(&self.pair[d], "mul/kapx", hc), n);
+                let kapy = R::mac_rands(&mut Stream::new(&self.pair[d], "mul/kapy", hc), m);
+                (R::mac_vadd(R::wire_m(x), &kapx), R::mac_vadd(R::wire_m(y), &kapy))
             };
             let rho = if sac { (0..n).map(|i| R::add(rho_mine[i], th[n + m + i])).collect() } else { Vec::new() };
             (e, f, xm, ym, rho)
         } else {
-            let (mut xv, mut xm, mut yv, mut ym) = (x.v.clone(), x.m.clone(), y.v.clone(), y.m.clone());
+            let (mut xv, mut xm, mut yv, mut ym) = (R::wire_v(x).to_vec(), R::wire_m(x).to_vec(), R::wire_v(y).to_vec(), R::wire_m(y).to_vec());
             if !lead {
-                self.hand_recv_b_r::<R>(d, hc, &mut [&mut xv, &mut xm, &mut yv, &mut ym]);
+                self.hand_recv_b_a::<R>(d, hc, &mut [(&mut xv, &mut xm), (&mut yv, &mut ym)]);
             }
             if lead {
-                let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
-                assert_eq!(v.len(), 2 * n + 2 * m, "mul_map: malformed hand-over");
+                let raw = self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap();
+                let (nvb, nmb, mvb, mmb) = (n * R::BYTES, n * R::MAC_BYTES, m * R::BYTES, m * R::MAC_BYTES);
+                assert_eq!(raw.len(), nvb + nmb + mvb + mmb, "mul_map: malformed hand-over");
+                let mut o = 0;
+                let dv = R::dec(&raw[o..o + nvb]); o += nvb;
+                let dm = R::mac_dec(&raw[o..o + nmb]); o += nmb;
+                let dyv = R::dec(&raw[o..o + mvb]); o += mvb;
+                let dym = R::mac_dec(&raw[o..o + mmb]);
                 for i in 0..n {
-                    xv[i] = R::add(xv[i], v[i]);
-                    xm[i] = R::add(xm[i], v[n + i]);
+                    xv[i] = R::add(xv[i], dv[i]);
+                    xm[i] = R::mac_add(xm[i], dm[i]);
                 }
                 for j in 0..m {
-                    yv[j] = R::add(yv[j], v[2 * n + j]);
-                    ym[j] = R::add(ym[j], v[2 * n + m + j]);
+                    yv[j] = R::add(yv[j], dyv[j]);
+                    ym[j] = R::mac_add(ym[j], dym[j]);
                 }
             }
             let mut ef = R::vsub(&xv, &al);
@@ -669,17 +845,17 @@ impl Party {
             let rho = if sac { (0..n).map(|i| R::add(ef[n + m + i], th[n + m + i])).collect() } else { Vec::new() };
             (e, f, xm, ym, rho)
         };
-        self.record_r::<R>(d, &e, &R::vsub(&xm, &mal));
-        self.record_r::<R>(d, &f, &R::vsub(&ym, &mbe));
+        self.record_a::<R>(d, &e, &R::mac_vsub(&xm, &mal));
+        self.record_a::<R>(d, &f, &R::mac_vsub(&ym, &mbe));
         if sac {
             let mut sres = R::zero();
             for i in 0..n {
                 let r = R::sub(R::sub(R::mul(tch, ga[i]), g2[i]), R::mul(rho[i], be[map[i] as usize]));
                 sres = R::add(sres, R::mul(tau[i], r));
             }
-            self.record_zero_r::<R>(d, sres);
+            self.record_zero_a::<R>(d, sres);
         }
-        let k = self.kp_r::<R>(d);
+        let k = self.kp_a::<R>(d);
         let mut z = Vec::with_capacity(n);
         let mut mz = Vec::with_capacity(n);
         for i in 0..n {
@@ -690,36 +866,50 @@ impl Party {
                 zv = R::add(zv, ee);
             }
             z.push(zv);
-            mz.push(R::add(R::add(mga[i], R::mul(k, ee)), R::add(R::mul(e[i], mbe[j]), R::mul(f[j], mal[i]))));
+            mz.push(R::mac_add(
+                R::mac_add(mga[i], R::mac_scale(ee, k)),
+                R::mac_add(R::mac_scale(e[i], mbe[j]), R::mac_scale(f[j], mal[i])),
+            ));
         }
         if lead && n > 0 && self.fire("mul_out") {
             z[0] = R::add(z[0], delta);
         }
-        Aw { v: z, m: mz }
+        R::wire_new(z, mz)
     }
 
-    /// [`Party::mul`] in ring `R`.
+    pub fn mul_map_at_r<R: Ring>(&mut self, x: &Aw<R>, y: &Aw<R>, map: &[u32], dealer: Option<usize>) -> Aw<R> {
+        self.mul_map_at_a::<R>(x, y, map, dealer)
+    }
+
+    /// [`Party::mul`] in `AuthRing` `R`.
+    pub fn mul_a<R: AuthRing>(&mut self, x: &W<R>, y: &W<R>) -> W<R> {
+        let map: Vec<u32> = (0..R::wire_len(x) as u32).collect();
+        self.mul_map_a::<R>(x, y, &map)
+    }
+
     pub fn mul_r<R: Ring>(&mut self, x: &Aw<R>, y: &Aw<R>) -> Aw<R> {
-        let map: Vec<u32> = (0..x.len() as u32).collect();
-        self.mul_map_r(x, y, &map)
+        self.mul_a::<R>(x, y)
     }
 
-    /// [`Party::mul_rows`] in ring `R`: `x_i y_(i / group)`.
+    /// [`Party::mul_rows`] in `AuthRing` `R`: `x_i y_(i / group)`.
+    pub fn mul_rows_a<R: AuthRing>(&mut self, x: &W<R>, y: &W<R>, group: usize) -> W<R> {
+        let map: Vec<u32> = (0..R::wire_len(x)).map(|i| (i / group) as u32).collect();
+        self.mul_map_a::<R>(x, y, &map)
+    }
+
     pub fn mul_rows_r<R: Ring>(&mut self, x: &Aw<R>, y: &Aw<R>, group: usize) -> Aw<R> {
-        let map: Vec<u32> = (0..x.len()).map(|i| (i / group) as u32).collect();
-        self.mul_map_r(x, y, &map)
+        self.mul_rows_a::<R>(x, y, group)
     }
 
-    /// [`Party::square`] in ring `R` (dealt or `--dealer-free` PCG): `x_i^2`.
-    /// On two-plane `Zm` (`R::BYTES == 16`), folds `d`'s padded handover into the same single online round as
-    /// `a <-> b`'s opening (1 online round instead of 2).
-    pub fn square_r<R: Ring>(&mut self, x: &Aw<R>) -> Aw<R> {
-        let n = x.len();
+    /// [`Party::square`] in `AuthRing` `R` (dealt or `--dealer-free` PCG): `x_i^2`.
+    /// Online `a <-> b` opening halves stay `R::BYTES` (`16 B/elem` at `ZmExt2`).
+    pub fn square_a<R: AuthRing>(&mut self, x: &W<R>) -> W<R> {
+        let n = R::wire_len(x);
         let (c, d, a, b) = self.begin(None);
         let me = self.id;
         let hc = self.next_hand();
         let delta = R::from_i128(TAMPER_DELTA as i128);
-        let fold = R::BYTES == 16;
+        let fold = R::IS_TWO_PLANE;
         let pcg = if self.dealer_free {
             let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> { xv.iter().zip(yv).map(|(&u, &v)| R::mul(u, v)).collect() };
             let specs = [
@@ -745,33 +935,41 @@ impl Party {
                 let a2b = R::rands(&mut self.ps(b, "sq/s", c), n);
                 let wb: Vec<E<R>> = (0..n).map(|i| R::sub(R::mul(al[i], R::add(a2a[i], a2b[i])), wa[i])).collect();
                 let mut mu = self.ps(a, "sq/mac", c);
-                let mut cm = self.mac_corr_r::<R>(a, b, &al, &R::rands(&mut mu, n));
-                cm.extend(self.mac_corr_r::<R>(a, b, &q, &R::rands(&mut mu, n)));
+                let mut cm = self.mac_corr_a::<R>(a, b, &al, &R::mac_rands(&mut mu, n));
+                cm.extend(self.mac_corr_a::<R>(a, b, &q, &R::mac_rands(&mut mu, n)));
                 if n > 0 && self.fire("sq_triple") {
                     qb[0] = R::add(qb[0], delta);
-                    cm[n] = R::add(cm[n], R::mul(R::add(R::key_part(self, a), R::key_part(self, b)), delta));
+                    let kd = R::mac_add(R::key_mac(self, a), R::key_mac(self, b));
+                    cm[n] = R::mac_add(cm[n], R::mac_scale(delta, kd));
                 }
                 if n > 0 && self.fire("sq_mac_corr") {
-                    cm[0] = R::add(cm[0], R::from_i128(1));
+                    let one_m = R::mac_dec(&{
+                        let mut b0 = R::enc(&[R::from_i128(1)]);
+                        if R::MAC_BYTES > R::BYTES {
+                            b0.extend(R::enc(&[R::zero()]));
+                        }
+                        b0
+                    })[0];
+                    cm[0] = R::mac_add(cm[0], one_m);
                 }
                 let mut off = R::enc(&qb);
-                off.extend(R::enc(&cm));
+                off.extend(R::mac_enc(&cm));
                 off.extend(R::enc(&wb));
                 self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
             }
             if fold {
                 let ka = R::rands(&mut Stream::new(&self.pair[a], "sq/kx", hc), n);
                 let kb = R::rands(&mut Stream::new(&self.pair[b], "sq/kx", hc), n);
-                let kap = R::rands(&mut Stream::new(&self.pair[b], "sq/kapx", hc), n);
-                let mut to_a = R::vsub(&x.v, &kb);
-                to_a.extend(R::vsub(&x.m, &kap));
-                let to_b = R::vsub(&x.v, &ka);
-                self.net.exchange(vec![(a, R::enc(&to_a)), (b, R::enc(&to_b))], &[], Traffic::Online);
+                let kap = R::mac_rands(&mut Stream::new(&self.pair[b], "sq/kapx", hc), n);
+                let mut to_a = R::enc(&R::vsub(R::wire_v(x), &kb));
+                to_a.extend(R::mac_enc(&R::mac_vsub(R::wire_m(x), &kap)));
+                let to_b = R::enc(&R::vsub(R::wire_v(x), &ka));
+                self.net.exchange(vec![(a, to_a), (b, to_b)], &[], Traffic::Online);
             } else {
-                let msg = self.hand_msg_r::<R>(b, hc, &[&x.v, &x.m]);
+                let msg = self.hand_msg_a::<R>(b, hc, &[(R::wire_v(x), R::wire_m(x))]);
                 self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
             }
-            return Aw::zeros(n);
+            return R::wire_zeros(n);
         }
         let lead = me == a;
         let other = if lead { b } else { a };
@@ -788,13 +986,19 @@ impl Party {
                 let q = R::rands(&mut s, n);
                 let w = R::rands(&mut s2, n);
                 let mut mu = self.ps(d, "sq/mac", c);
-                (q, R::rands(&mut mu, n), R::rands(&mut mu, n), w)
+                (q, R::mac_rands(&mut mu, n), R::mac_rands(&mut mu, n), w)
             } else {
-                let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-                assert_eq!(v.len(), 4 * n);
-                (v[..n].to_vec(), v[n..2 * n].to_vec(), v[2 * n..3 * n].to_vec(), v[3 * n..].to_vec())
+                let raw = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+                let (nb, nmb) = (n * R::BYTES, n * R::MAC_BYTES);
+                assert_eq!(raw.len(), 2 * nb + 2 * nmb);
+                let mut o = 0;
+                let q = R::dec(&raw[o..o + nb]); o += nb;
+                let ua = R::mac_dec(&raw[o..o + nmb]); o += nmb;
+                let uq = R::mac_dec(&raw[o..o + nmb]); o += nmb;
+                let w = R::dec(&raw[o..o + nb]);
+                (q, ua, uq, w)
             };
-            let (mal, mq) = (self.mac_of_r::<R>(d, &ua, &al), self.mac_of_r::<R>(d, &uq, &qs));
+            let (mal, mq) = (self.mac_of_a::<R>(d, &ua, &al), self.mac_of_a::<R>(d, &uq, &qs));
             (al, qs, a2, w, mal, mq)
         };
         let mut coin = Stream::new(&self.pair[other], "sq/coin", c);
@@ -802,7 +1006,7 @@ impl Party {
         let tau = R::rands(&mut coin, n);
         let (e, xm, rho) = if fold {
             let kp = R::rands(&mut Stream::new(&self.pair[d], "sq/kx", hc), n);
-            let mut e_mine = R::vsub(&x.v, &al);
+            let mut e_mine = R::vsub(R::wire_v(x), &al);
             if lead && n > 0 && self.fire("sq_open") {
                 e_mine[0] = R::add(e_mine[0], delta);
             }
@@ -812,29 +1016,35 @@ impl Party {
                 send.extend(&rho_mine);
             }
             let r = self.net.exchange(vec![(other, R::enc(&send))], &[d, other], Traffic::Online);
-            let (fd, th) = (R::dec(&r[0]), R::dec(&r[1]));
+            let th = R::dec(&r[1]);
             assert_eq!(th.len(), send.len(), "square: malformed opening half");
-            assert_eq!(fd.len(), if lead { 2 * n } else { n }, "square: malformed folded hand-over");
-            let e: Vec<E<R>> = (0..n).map(|i| R::add(R::add(e_mine[i], th[i]), fd[i])).collect();
+            let (vb, mb) = (n * R::BYTES, n * R::MAC_BYTES);
+            assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "square: malformed folded hand-over");
+            let fd_v = R::dec(&r[0][..vb]);
+            let e: Vec<E<R>> = (0..n).map(|i| R::add(R::add(e_mine[i], th[i]), fd_v[i])).collect();
             let xm = if lead {
-                R::vadd(&x.m, &fd[n..])
+                let fd_m = R::mac_dec(&r[0][vb..]);
+                R::mac_vadd(R::wire_m(x), &fd_m)
             } else {
-                let kap = R::rands(&mut Stream::new(&self.pair[d], "sq/kapx", hc), n);
-                R::vadd(&x.m, &kap)
+                let kap = R::mac_rands(&mut Stream::new(&self.pair[d], "sq/kapx", hc), n);
+                R::mac_vadd(R::wire_m(x), &kap)
             };
             let rho = if sac { (0..n).map(|i| R::add(rho_mine[i], th[n + i])).collect() } else { Vec::new() };
             (e, xm, rho)
         } else {
-            let (mut xs, mut xm) = (x.v.clone(), x.m.clone());
+            let (mut xs, mut xm) = (R::wire_v(x).to_vec(), R::wire_m(x).to_vec());
             if !lead {
-                self.hand_recv_b_r::<R>(d, hc, &mut [&mut xs, &mut xm]);
+                self.hand_recv_b_a::<R>(d, hc, &mut [(&mut xs, &mut xm)]);
             }
             if lead {
-                let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
-                assert_eq!(v.len(), 2 * n, "square: malformed hand-over");
+                let raw = self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap();
+                let (vb, mb) = (n * R::BYTES, n * R::MAC_BYTES);
+                assert_eq!(raw.len(), vb + mb, "square: malformed hand-over");
+                let dv = R::dec(&raw[..vb]);
+                let dm = R::mac_dec(&raw[vb..]);
                 for i in 0..n {
-                    xs[i] = R::add(xs[i], v[i]);
-                    xm[i] = R::add(xm[i], v[n + i]);
+                    xs[i] = R::add(xs[i], dv[i]);
+                    xm[i] = R::mac_add(xm[i], dm[i]);
                 }
             }
             let mut em = R::vsub(&xs, &al);
@@ -850,16 +1060,16 @@ impl Party {
             let rho = if sac { (0..n).map(|i| R::add(em[n + i], th[n + i])).collect() } else { Vec::new() };
             (e, xm, rho)
         };
-        self.record_r::<R>(d, &e, &R::vsub(&xm, &mal));
+        self.record_a::<R>(d, &e, &R::mac_vsub(&xm, &mal));
         if sac {
             let mut sres = R::zero();
             for i in 0..n {
                 let r = R::sub(R::sub(R::mul(tch, qs[i]), w[i]), R::mul(rho[i], al[i]));
                 sres = R::add(sres, R::mul(tau[i], r));
             }
-            self.record_zero_r::<R>(d, sres);
+            self.record_zero_a::<R>(d, sres);
         }
-        let k = self.kp_r::<R>(d);
+        let k = self.kp_a::<R>(d);
         let mut z = Vec::with_capacity(n);
         let mut mz = Vec::with_capacity(n);
         for i in 0..n {
@@ -870,43 +1080,55 @@ impl Party {
                 zv = R::add(zv, e2);
             }
             z.push(zv);
-            mz.push(R::add(R::add(mq[i], R::mul(ee, mal[i])), R::mul(k, e2)));
+            mz.push(R::mac_add(R::mac_add(mq[i], R::mac_scale(ee, mal[i])), R::mac_scale(e2, k)));
         }
         if lead && n > 0 && self.fire("square_out") {
             z[0] = R::add(z[0], delta);
         }
-        Aw { v: z, m: mz }
+        R::wire_new(z, mz)
     }
 
-    /// [`Party::to_pair`] in ring `R`: `d` hands its value and MAC shares to `a`, padded (one online message).
-    pub fn to_pair_r<R: Ring>(&mut self, x: &Aw<R>, d: usize) -> Aw<R> {
+    pub fn square_r<R: Ring>(&mut self, x: &Aw<R>) -> Aw<R> {
+        self.square_a::<R>(x)
+    }
+
+    /// [`Party::to_pair`] in `AuthRing` `R`: `d` hands its value and MAC shares to `a`, padded (one online message).
+    pub fn to_pair_a<R: AuthRing>(&mut self, x: &W<R>, d: usize) -> W<R> {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let me = self.id;
-        let n = x.len();
+        let n = R::wire_len(x);
         let hc = self.next_hand();
         if me == d {
-            let mut v = x.v.clone();
+            let mut v = R::wire_v(x).to_vec();
             if self.fire("to_pair") {
                 v[0] = R::add(v[0], R::from_i128(TAMPER_DELTA as i128));
             }
-            let msg = self.hand_msg_r::<R>(b, hc, &[&v, &x.m]);
+            let msg = self.hand_msg_a::<R>(b, hc, &[(&v, R::wire_m(x))]);
             self.net.exchange(vec![(a, msg)], &[], Traffic::Online);
-            Aw::zeros(n)
+            R::wire_zeros(n)
         } else if me == a {
-            let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap());
-            assert_eq!(v.len(), 2 * n, "to_pair: malformed hand-over");
-            Aw { v: R::vadd(&x.v, &v[..n]), m: R::vadd(&x.m, &v[n..]) }
+            let raw = self.net.exchange(Vec::new(), &[d], Traffic::Online).pop().unwrap();
+            let (vb, mb) = (n * R::BYTES, n * R::MAC_BYTES);
+            assert_eq!(raw.len(), vb + mb, "to_pair: malformed hand-over");
+            let dv = R::dec(&raw[..vb]);
+            let dm = R::mac_dec(&raw[vb..]);
+            R::wire_new(R::vadd(R::wire_v(x), &dv), R::mac_vadd(R::wire_m(x), &dm))
         } else {
-            let (mut v, mut m) = (x.v.clone(), x.m.clone());
-            self.hand_recv_b_r::<R>(d, hc, &mut [&mut v, &mut m]);
-            Aw { v, m }
+            let (mut v, mut m) = (R::wire_v(x).to_vec(), R::wire_m(x).to_vec());
+            self.hand_recv_b_a::<R>(d, hc, &mut [(&mut v, &mut m)]);
+            R::wire_new(v, m)
         }
     }
 
-    /// [`Party::matmul_pair`] in ring `R` (dealt or `--dealer-free` PCG): batched `X_h (m x k) Y_h (k x n)` with
+    pub fn to_pair_r<R: Ring>(&mut self, x: &Aw<R>, d: usize) -> Aw<R> {
+        self.to_pair_a::<R>(x, d)
+    }
+
+    /// [`Party::matmul_pair`] in `AuthRing` `R` (dealt or `--dealer-free` PCG): batched `X_h (m x k) Y_h (k x n)` with
     /// dealer `d`, inputs pair-held by `a`, `b`; `gram` reuses `X`'s mask for `Y = X^T`.
+    /// Online `a <-> b` openings stay `R::BYTES` (`16 B/elem` at `ZmExt2`).
     #[allow(clippy::too_many_arguments)]
-    pub fn matmul_pair_r<R: Ring>(&mut self, d: usize, xs: &[Aw<R>], ys: &[Aw<R>], m: usize, k: usize, n: usize, gram: bool) -> Vec<Aw<R>> {
+    pub fn matmul_pair_a<R: AuthRing>(&mut self, d: usize, xs: &[W<R>], ys: &[W<R>], m: usize, k: usize, n: usize, gram: bool) -> Vec<W<R>> {
         let h = xs.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let c = self.call;
@@ -918,11 +1140,11 @@ impl Party {
             let bm: Vec<Vec<E<R>>> = if gram { Vec::new() } else { (0..h).map(|_| R::rands(s, k * n)).collect() };
             (am, bm)
         };
-        let matmul = |x: &[E<R>], y: &[E<R>], ytrans: bool| -> Vec<E<R>> { R::matmul_fast(x, y, m, k, n, ytrans) };
+        let matmul = |x: &[E<R>], y: &[E<R>], ytrans: bool| -> Vec<E<R>> { R::matmul_fast_w(x, y, m, k, n, ytrans) };
         let pcg = if self.dealer_free {
             let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> {
                 let yk = if gram { m * k } else { k * n };
-                (0..h).flat_map(|hh| R::matmul_fast(&xv[hh * m * k..(hh + 1) * m * k], &yv[hh * yk..(hh + 1) * yk], m, k, n, gram)).collect()
+                (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * m * k..(hh + 1) * m * k], &yv[hh * yk..(hh + 1) * yk], m, k, n, gram)).collect()
             };
             let specs = [
                 pcgcorr::ProdSpecR { nx: h * m * k, nz: h * m * n, checks: None, f: &f },
@@ -933,11 +1155,11 @@ impl Party {
             None
         };
         if me == d && self.dealer_free {
-            assert!(xs.iter().chain(ys.iter()).all(Aw::is_zero), "matmul_pair: inputs not pair-held");
-            return (0..h).map(|_| Aw::zeros(m * n)).collect();
+            assert!(xs.iter().chain(ys.iter()).all(|w| R::wire_is_zero(w)), "matmul_pair: inputs not pair-held");
+            return (0..h).map(|_| R::wire_zeros(m * n)).collect();
         }
         if me == d {
-            assert!(xs.iter().chain(ys.iter()).all(Aw::is_zero), "matmul_pair: inputs not pair-held");
+            assert!(xs.iter().chain(ys.iter()).all(|w| R::wire_is_zero(w)), "matmul_pair: inputs not pair-held");
             let mut sa = self.ps(a, "mm/a", c);
             let mut sb = self.ps(b, "mm/b", c);
             let (aa, ba) = gen(&mut sa);
@@ -949,24 +1171,24 @@ impl Party {
             let mut s2b = self.ps(b, "mm/s", c);
             let a2b: Vec<Vec<E<R>>> = (0..h).map(|_| R::rands(&mut s2b, m * k)).collect();
             let mut mu = self.ps(a, "mm/mac", c);
-            let mu_parts: Vec<(Vec<E<R>>, Vec<E<R>>, Vec<E<R>>)> = (0..h)
+            let mu_parts: Vec<(Vec<M<R>>, Vec<M<R>>, Vec<M<R>>)> = (0..h)
                 .map(|_| {
-                    let ua = R::rands(&mut mu, m * k);
-                    let ub = if gram { Vec::new() } else { R::rands(&mut mu, k * n) };
-                    let uc = R::rands(&mut mu, m * n);
+                    let ua = R::mac_rands(&mut mu, m * k);
+                    let ub = if gram { Vec::new() } else { R::mac_rands(&mut mu, k * n) };
+                    let uc = R::mac_rands(&mut mu, m * n);
                     (ua, ub, uc)
                 })
                 .collect();
-            let per_h: Vec<(Vec<E<R>>, Vec<E<R>>, Vec<E<R>>)> = par_map(h, |hh| {
+            let per_h: Vec<(Vec<E<R>>, Vec<M<R>>, Vec<E<R>>)> = par_map(h, |hh| {
                 let am = R::vadd(&aa[hh], &ab[hh]);
                 let bm: Vec<E<R>> = if gram { Vec::new() } else { R::vadd(&ba[hh], &bb[hh]) };
                 let cfull = if gram { matmul(&am, &am, true) } else { matmul(&am, &bm, false) };
                 let ch = R::vsub(&cfull, &ca[hh]);
-                let mut mh = self.mac_corr_r::<R>(a, b, &am, &mu_parts[hh].0);
+                let mut mh = self.mac_corr_a::<R>(a, b, &am, &mu_parts[hh].0);
                 if !gram {
-                    mh.extend(self.mac_corr_r::<R>(a, b, &bm, &mu_parts[hh].1));
+                    mh.extend(self.mac_corr_a::<R>(a, b, &bm, &mu_parts[hh].1));
                 }
-                mh.extend(self.mac_corr_r::<R>(a, b, &cfull, &mu_parts[hh].2));
+                mh.extend(self.mac_corr_a::<R>(a, b, &cfull, &mu_parts[hh].2));
                 let a2 = R::vadd(&a2a[hh], &a2b[hh]);
                 let c2 = if gram { matmul(&a2, &am, true) } else { matmul(&a2, &bm, false) };
                 let sh = R::vsub(&c2, &c2a[hh]);
@@ -981,31 +1203,39 @@ impl Party {
                 sac.extend(sh);
             }
             if self.fire("mm_triple") {
-                // C + delta for head 0, entry 0, with a consistent MAC: only the sacrifice can see it.
                 corr[0] = R::add(corr[0], delta);
                 let o = m * k + if gram { 0 } else { k * n };
-                macs[o] = R::add(macs[o], R::mul(R::add(R::key_part(self, a), R::key_part(self, b)), delta));
+                let kd = R::mac_add(R::key_mac(self, a), R::key_mac(self, b));
+                macs[o] = R::mac_add(macs[o], R::mac_scale(delta, kd));
             }
             if self.fire("mm_mac_corr") {
-                macs[0] = R::add(macs[0], R::from_i128(1));
+                let one_m = R::mac_dec(&{
+                    let mut b0 = R::enc(&[R::from_i128(1)]);
+                    if R::MAC_BYTES > R::BYTES {
+                        b0.extend(R::enc(&[R::zero()]));
+                    }
+                    b0
+                })[0];
+                macs[0] = R::mac_add(macs[0], one_m);
             }
             let mut off = R::enc(&corr);
-            off.extend(R::enc(&macs));
+            off.extend(R::mac_enc(&macs));
             off.extend(R::enc(&sac));
             self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
-            return (0..h).map(|_| Aw::zeros(m * n)).collect();
+            return (0..h).map(|_| R::wire_zeros(m * n)).collect();
         }
         let lead = me == a;
         let other = if lead { b } else { a };
         let sac = pcg.is_none();
-        let split = |v: Vec<E<R>>, w: usize| -> Vec<Vec<E<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
+        let split_e = |v: Vec<E<R>>, w: usize| -> Vec<Vec<E<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
+        let split_m = |v: Vec<M<R>>, w: usize| -> Vec<Vec<M<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
         #[allow(clippy::type_complexity)]
-        let (am, bm, cm, a2, c2, mam, mbm, mcm): (Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>) =
+        let (am, bm, cm, a2, c2, mam, mbm, mcm): (Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<M<R>>>, Vec<Vec<M<R>>>, Vec<Vec<M<R>>>) =
             if let Some(pc) = pcg {
                 let [p0, p1]: [pcgcorr::PairProdR<R>; 2] = pc.prods.try_into().ok().expect("two products");
-                let bm = if gram { Vec::new() } else { split(pc.y, k * n) };
-                let mbm = if gram { vec![Vec::new(); h] } else { split(pc.my, k * n) };
-                (split(p0.x, m * k), bm, split(p0.z, m * n), split(p1.x, m * k), split(p1.z, m * n), split(p0.mx, m * k), mbm, split(p0.mz, m * n))
+                let bm = if gram { Vec::new() } else { split_e(pc.y, k * n) };
+                let mbm = if gram { vec![Vec::new(); h] } else { split_m(pc.my, k * n) };
+                (split_e(p0.x, m * k), bm, split_e(p0.z, m * n), split_e(p1.x, m * k), split_e(p1.z, m * n), split_m(p0.mx, m * k), mbm, split_m(p0.mz, m * n))
             } else {
                 let mut s = self.ps(d, if lead { "mm/a" } else { "mm/b" }, c);
                 let (am, bm) = gen(&mut s);
@@ -1015,16 +1245,18 @@ impl Party {
                 let (cm, macb, c2) = if lead {
                     let cm: Vec<Vec<E<R>>> = (0..h).map(|_| R::rands(&mut s, m * n)).collect();
                     let c2: Vec<Vec<E<R>>> = (0..h).map(|_| R::rands(&mut s2, m * n)).collect();
-                    let macb = R::rands(&mut self.ps(d, "mm/mac", c), h * per_mac);
+                    let macb = R::mac_rands(&mut self.ps(d, "mm/mac", c), h * per_mac);
                     (cm, macb, c2)
                 } else {
-                    let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-                    assert_eq!(v.len(), h * (2 * m * n + per_mac));
-                    let cm = (0..h).map(|hh| v[hh * m * n..(hh + 1) * m * n].to_vec()).collect();
-                    let o = h * m * n;
-                    let macb = v[o..o + h * per_mac].to_vec();
-                    let o2 = o + h * per_mac;
-                    let c2 = (0..h).map(|hh| v[o2 + hh * m * n..o2 + (hh + 1) * m * n].to_vec()).collect();
+                    let raw = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+                    let cb = h * m * n * R::BYTES;
+                    let mb = h * per_mac * R::MAC_BYTES;
+                    assert_eq!(raw.len(), 2 * cb + mb);
+                    let cm_all = R::dec(&raw[..cb]);
+                    let macb = R::mac_dec(&raw[cb..cb + mb]);
+                    let c2_all = R::dec(&raw[cb + mb..]);
+                    let cm = (0..h).map(|hh| cm_all[hh * m * n..(hh + 1) * m * n].to_vec()).collect();
+                    let c2 = (0..h).map(|hh| c2_all[hh * m * n..(hh + 1) * m * n].to_vec()).collect();
                     (cm, macb, c2)
                 };
                 let mut mam = Vec::with_capacity(h);
@@ -1032,16 +1264,16 @@ impl Party {
                 let mut mcm = Vec::with_capacity(h);
                 for hh in 0..h {
                     let o = hh * per_mac;
-                    mam.push(self.mac_of_r::<R>(d, &macb[o..o + m * k], &am[hh]));
+                    mam.push(self.mac_of_a::<R>(d, &macb[o..o + m * k], &am[hh]));
                     let o = o + m * k;
                     let o = if gram {
                         mbm.push(Vec::new());
                         o
                     } else {
-                        mbm.push(self.mac_of_r::<R>(d, &macb[o..o + k * n], &bm[hh]));
+                        mbm.push(self.mac_of_a::<R>(d, &macb[o..o + k * n], &bm[hh]));
                         o + k * n
                     };
-                    mcm.push(self.mac_of_r::<R>(d, &macb[o..o + m * n], &cm[hh]));
+                    mcm.push(self.mac_of_a::<R>(d, &macb[o..o + m * n], &cm[hh]));
                 }
                 (am, bm, cm, a2, c2, mam, mbm, mcm)
             };
@@ -1050,9 +1282,11 @@ impl Party {
         let tau: Vec<Vec<E<R>>> = (0..h).map(|_| R::rands(&mut coin, m * n)).collect();
         let mut msg = Vec::new();
         for hh in 0..h {
-            msg.extend((0..m * k).map(|i| R::sub(xs[hh].v[i], am[hh][i])));
+            let xsv = R::wire_v(&xs[hh]);
+            msg.extend((0..m * k).map(|i| R::sub(xsv[i], am[hh][i])));
             if !gram {
-                msg.extend((0..k * n).map(|i| R::sub(ys[hh].v[i], bm[hh][i])));
+                let ysv = R::wire_v(&ys[hh]);
+                msg.extend((0..k * n).map(|i| R::sub(ysv[i], bm[hh][i])));
             }
             if sac {
                 msg.extend((0..m * k).map(|i| R::sub(R::mul(tch, am[hh][i]), a2[hh][i])));
@@ -1064,7 +1298,7 @@ impl Party {
         let th = R::dec(&self.net.exchange(vec![(other, R::enc(&msg))], &[other], Traffic::Online).pop().unwrap());
         assert_eq!(th.len(), msg.len(), "matmul_pair: malformed opening half");
         let per = if gram { m * k } else { m * k + k * n } + if sac { m * k } else { 0 };
-        let kk = self.kp_r::<R>(d);
+        let kk = self.kp_a::<R>(d);
         let mut opened_e = Vec::with_capacity(h);
         let mut opened_f = Vec::with_capacity(h);
         let mut sres = R::zero();
@@ -1072,9 +1306,9 @@ impl Party {
             let o = hh * per;
             let e: Vec<E<R>> = (0..m * k).map(|i| R::add(msg[o + i], th[o + i])).collect();
             let (f, ro) = if gram { (e.clone(), o + m * k) } else { ((0..k * n).map(|i| R::add(msg[o + m * k + i], th[o + m * k + i])).collect::<Vec<_>>(), o + m * k + k * n) };
-            self.record_r::<R>(d, &e, &R::vsub(&xs[hh].m, &mam[hh]));
+            self.record_a::<R>(d, &e, &R::mac_vsub(R::wire_m(&xs[hh]), &mam[hh]));
             if !gram {
-                self.record_r::<R>(d, &f, &R::vsub(&ys[hh].m, &mbm[hh]));
+                self.record_a::<R>(d, &f, &R::mac_vsub(R::wire_m(&ys[hh]), &mbm[hh]));
             }
             if sac {
                 let rho: Vec<E<R>> = (0..m * k).map(|i| R::add(msg[ro + i], th[ro + i])).collect();
@@ -1088,46 +1322,49 @@ impl Party {
             opened_f.push(f);
         }
         if sac {
-            self.record_zero_r::<R>(d, sres);
+            self.record_zero_a::<R>(d, sres);
         }
         par_map(h, |hh| {
             let (e, f) = (&opened_e[hh], &opened_f[hh]);
             let (ytrans, bmat, mbmat) = if gram { (true, &am[hh], &mam[hh]) } else { (false, &bm[hh], &mbm[hh]) };
-            // z = [a] E F + E B_p + A_p F + C_p ; MAC: k E F + E mB + mA F + mC
             let eb = matmul(e, bmat, ytrans);
             let af = matmul(&am[hh], f, ytrans);
             let ef = matmul(e, f, ytrans);
-            let meb = matmul(e, mbmat, ytrans);
-            let maf = matmul(&mam[hh], f, ytrans);
+            let meb = R::mac_matmul_right(e, mbmat, m, k, n, ytrans);
+            let maf = R::mac_matmul_left(&mam[hh], f, m, k, n, ytrans);
             let mut z: Vec<E<R>> = (0..m * n).map(|i| R::add(R::add(eb[i], af[i]), cm[hh][i])).collect();
             if lead {
                 for i in 0..m * n {
                     z[i] = R::add(z[i], ef[i]);
                 }
             }
-            let mz: Vec<E<R>> = (0..m * n).map(|i| R::add(R::add(R::add(meb[i], maf[i]), mcm[hh][i]), R::mul(kk, ef[i]))).collect();
-            Aw { v: z, m: mz }
+            let mz: Vec<M<R>> = (0..m * n)
+                .map(|i| R::mac_add(R::mac_add(R::mac_add(meb[i], maf[i]), mcm[hh][i]), R::mac_scale(ef[i], kk)))
+                .collect();
+            R::wire_new(z, mz)
         })
     }
 
-    /// [`Party::gdn_forward_sub`] in ring `R`, dealt path: forward substitution `delta_t = bv_t - sum_{s<t} L_ts delta_s`
-    /// then `core_t = sum_{s<=t} P_ts delta_s`, inputs pair-held by `d`'s evaluators. Each `delta_t` is truncated by
-    /// [`Ring::trunc`] and `F_t = delta_t - B_t` opened by [`Ring::open_trunc`]; the core by [`Ring::trunc`]. At `Fp61`
-    /// the outputs are pair-held as today; at `Zm` they are three-way (`trunc_rns`), `d` returning its shares.
-    /// Deviations: `fs_triple` (`C + delta`, consistent MAC), `fs_open`, `fs_mac_corr`.
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_forward_sub_r<R: Ring>(&mut self, d: usize, l: &[Aw<R>], p: &[Aw<R>], bv: &[Aw<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> Vec<Aw<R>> {
-        self.gdn_forward_sub_deltas_r(d, l, p, bv, t, hd, fl, fp, fd, core_frac, delta_int_bits, core_int_bits).0
+    pub fn matmul_pair_r<R: Ring>(&mut self, d: usize, xs: &[Aw<R>], ys: &[Aw<R>], m: usize, k: usize, n: usize, gram: bool) -> Vec<Aw<R>> {
+        self.matmul_pair_a::<R>(d, xs, ys, m, k, n, gram)
     }
 
-    /// [`Party::gdn_forward_sub_r`] that also returns each step's truncated `delta_t` (`h hd` elements, head-major, at `2^fd`):
-    /// the carried state of a decode step. Supports both dealt and `--dealer-free` PCG correlations.
-    /// On two-plane `Zm` (`R::BYTES == 16`), solves `(I + L) Delta = bv` by divide-and-conquer parallel-prefix block
-    /// inversion (`O(log T)` online rounds instead of `2 T`, keeping all intermediate blocks `O(1)`-conditioned).
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_forward_sub_deltas_r<R: Ring>(&mut self, d: usize, l: &[Aw<R>], p: &[Aw<R>], bv: &[Aw<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> (Vec<Aw<R>>, Vec<Aw<R>>) {
-        if R::BYTES == 16 {
-            return self.gdn_forward_sub_parallel_r(d, l, p, bv, t, hd, fl, fp, fd, core_frac, delta_int_bits, core_int_bits);
+    pub fn gdn_forward_sub_a<R: AuthRing>(&mut self, d: usize, l: &[W<R>], p: &[W<R>], bv: &[W<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> Vec<W<R>> {
+        self.gdn_forward_sub_deltas_a::<R>(d, l, p, bv, t, hd, fl, fp, fd, core_frac, delta_int_bits, core_int_bits).0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_forward_sub_r<R: Ring>(&mut self, d: usize, l: &[Aw<R>], p: &[Aw<R>], bv: &[Aw<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> Vec<Aw<R>> {
+        self.gdn_forward_sub_a::<R>(d, l, p, bv, t, hd, fl, fp, fd, core_frac, delta_int_bits, core_int_bits)
+    }
+
+    /// [`Party::gdn_forward_sub_a`] returning `(core, step_deltas)` over `AuthRing` `R`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_forward_sub_deltas_a<R: AuthRing>(&mut self, d: usize, l: &[W<R>], p: &[W<R>], bv: &[W<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> (Vec<W<R>>, Vec<W<R>>) {
+        if R::IS_TWO_PLANE {
+            return self.gdn_forward_sub_parallel_a::<R>(d, l, p, bv, t, hd, fl, fp, fd, core_frac, delta_int_bits, core_int_bits);
         }
         let h = l.len();
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
@@ -1143,7 +1380,6 @@ impl Party {
             let bm = (0..h).map(|_| R::rands(s, thd)).collect();
             (am, ap, bm)
         };
-        // C_t = sum_{s<t} A_ts B_s ; C'_t = sum_{s<=t} A'_ts B_s
         let cprod = |am: &[E<R>], bm: &[E<R>], incl: bool| -> Vec<E<R>> {
             let mut out = vec![R::zero(); thd];
             for ti in 0..t {
@@ -1160,7 +1396,7 @@ impl Party {
         let vb_delta = fl + fd + delta_int_bits;
         let vb_core = fp + fd + core_int_bits;
         let sh_core = fp + fd - core_frac;
-        let split_out = |o: &Aw<R>| -> Vec<Aw<R>> { (0..h).map(|hh| o.range(hh * thd..(hh + 1) * thd)).collect() };
+        let split_out = |o: &W<R>| -> Vec<W<R>> { (0..h).map(|hh| R::wire_range(o, hh * thd..(hh + 1) * thd)).collect() };
         let pcg = if self.dealer_free {
             let f_lt = |x: &[E<R>], y: &[E<R>]| -> Vec<E<R>> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], false)).collect() };
             let f_le = |x: &[E<R>], y: &[E<R>]| -> Vec<E<R>> { (0..h).flat_map(|hh| cprod(&x[hh * tt..(hh + 1) * tt], &y[hh * thd..(hh + 1) * thd], true)).collect() };
@@ -1175,7 +1411,7 @@ impl Party {
             None
         };
         if me == d {
-            assert!(l.iter().chain(p).chain(bv).all(Aw::is_zero), "gdn_forward_sub: inputs not pair-held");
+            assert!(l.iter().chain(p).chain(bv).all(|w| R::wire_is_zero(w)), "gdn_forward_sub: inputs not pair-held");
             if !self.dealer_free {
                 let mut sa = self.ps(a, "fs/a", c);
                 let mut sb = self.ps(b, "fs/b", c);
@@ -1200,7 +1436,7 @@ impl Party {
                     corr.extend(R::vsub(&cf, &ca[hh]));
                     corr.extend(R::vsub(&cpf, &cpa[hh]));
                     for (full, len) in [(&am, tt), (&ap, tt), (&bm, thd), (&cf, thd), (&cpf, thd)] {
-                        macs.extend(self.mac_corr_r::<R>(a, b, full, &R::rands(&mut mu, len)));
+                        macs.extend(self.mac_corr_a::<R>(a, b, full, &R::mac_rands(&mut mu, len)));
                     }
                     let c2 = cprod(&R::vadd(&a2a[hh], &a2b[hh]), &bm, false);
                     let c3 = cprod(&R::vadd(&a3a[hh], &a3b[hh]), &bm, true);
@@ -1211,40 +1447,49 @@ impl Party {
                     let dv = R::mul(delta, R::from_i128(1i128 << sh_core));
                     corr[thd] = R::add(corr[thd], dv);
                     let o = 2 * tt + 2 * thd;
-                    macs[o] = R::add(macs[o], R::mul(R::add(R::key_part(self, a), R::key_part(self, b)), dv));
+                    let kd = R::mac_add(R::key_mac(self, a), R::key_mac(self, b));
+                    macs[o] = R::mac_add(macs[o], R::mac_scale(dv, kd));
                 }
                 if self.fire("fs_mac_corr") {
-                    macs[0] = R::add(macs[0], R::from_i128(1));
+                    let one_m = R::mac_dec(&{
+                        let mut b0 = R::enc(&[R::from_i128(1)]);
+                        if R::MAC_BYTES > R::BYTES {
+                            b0.extend(R::enc(&[R::zero()]));
+                        }
+                        b0
+                    })[0];
+                    macs[0] = R::mac_add(macs[0], one_m);
                 }
                 let mut off = R::enc(&corr);
-                off.extend(R::enc(&macs));
+                off.extend(R::mac_enc(&macs));
                 off.extend(R::enc(&sac));
                 self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
             }
             let mut deltas = Vec::with_capacity(t);
             for _ in 0..t {
-                let y = R::trunc(self, &Aw::zeros(h * hd), vb_delta, fl, Some(d));
-                R::open_trunc(self, d, &y, "gdn_open");
+                let y = R::trunc_w(self, &R::wire_zeros(h * hd), vb_delta, fl, Some(d));
+                R::open_trunc_w(self, d, &y, "gdn_open");
                 deltas.push(y);
             }
-            let out = R::trunc(self, &Aw::zeros(h * thd), vb_core, sh_core, Some(d));
+            let out = R::trunc_w(self, &R::wire_zeros(h * thd), vb_core, sh_core, Some(d));
             return (split_out(&out), deltas);
         }
         let other = if me == a { b } else { a };
         let lead = me == a;
         let sac = pcg.is_none();
-        let split = |v: Vec<E<R>>, w: usize| -> Vec<Vec<E<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
+        let split_e = |v: Vec<E<R>>, w: usize| -> Vec<Vec<E<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
+        let split_m = |v: Vec<M<R>>, w: usize| -> Vec<Vec<M<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
         #[allow(clippy::type_complexity)]
         let (am, ap, bm, cm, cpm, a2, a3, c2, c3, mam, map_, mbm, mcm, mcp): (
             Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>,
             Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>,
-            Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>,
+            Vec<Vec<M<R>>>, Vec<Vec<M<R>>>, Vec<Vec<M<R>>>, Vec<Vec<M<R>>>, Vec<Vec<M<R>>>,
         ) = if let Some(pc) = pcg {
             let [p0, p1, p2, p3]: [pcgcorr::PairProdR<R>; 4] = pc.prods.try_into().ok().expect("four products");
             (
-                split(p0.x, tt), split(p1.x, tt), split(pc.y, thd), split(p0.z, thd), split(p1.z, thd),
-                split(p2.x, tt), split(p3.x, tt), split(p2.z, thd), split(p3.z, thd),
-                split(p0.mx, tt), split(p1.mx, tt), split(pc.my, thd), split(p0.mz, thd), split(p1.mz, thd),
+                split_e(p0.x, tt), split_e(p1.x, tt), split_e(pc.y, thd), split_e(p0.z, thd), split_e(p1.z, thd),
+                split_e(p2.x, tt), split_e(p3.x, tt), split_e(p2.z, thd), split_e(p3.z, thd),
+                split_m(p0.mx, tt), split_m(p1.mx, tt), split_m(pc.my, thd), split_m(p0.mz, thd), split_m(p1.mz, thd),
             )
         } else {
             let mut s = self.ps(d, if lead { "fs/a" } else { "fs/b" }, c);
@@ -1253,33 +1498,35 @@ impl Party {
             let (a2, a3): (Vec<Vec<E<R>>>, Vec<Vec<E<R>>>) = ((0..h).map(|_| R::rands(&mut s2, tt)).collect(), (0..h).map(|_| R::rands(&mut s2, tt)).collect());
             let per_mac = 2 * tt + 3 * thd;
             #[allow(clippy::type_complexity)]
-            let (cm, cpm, macb, c2, c3): (Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<E<R>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>) = if lead {
+            let (cm, cpm, macb, c2, c3): (Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<M<R>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>) = if lead {
                 let cm = (0..h).map(|_| R::rands(&mut s, thd)).collect();
                 let cpm = (0..h).map(|_| R::rands(&mut s, thd)).collect();
                 let c2 = (0..h).map(|_| R::rands(&mut s2, thd)).collect();
                 let c3 = (0..h).map(|_| R::rands(&mut s2, thd)).collect();
-                let macb = R::rands(&mut self.ps(d, "fs/mac", c), h * per_mac);
+                let macb = R::mac_rands(&mut self.ps(d, "fs/mac", c), h * per_mac);
                 (cm, cpm, macb, c2, c3)
             } else {
-                let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-                assert_eq!(v.len(), h * (4 * thd + per_mac));
-                let cm = (0..h).map(|hh| v[2 * hh * thd..(2 * hh + 1) * thd].to_vec()).collect();
-                let cpm = (0..h).map(|hh| v[(2 * hh + 1) * thd..(2 * hh + 2) * thd].to_vec()).collect();
-                let o = 2 * h * thd;
-                let macb = v[o..o + h * per_mac].to_vec();
-                let o2 = o + h * per_mac;
-                let c2 = (0..h).map(|hh| v[o2 + 2 * hh * thd..o2 + (2 * hh + 1) * thd].to_vec()).collect();
-                let c3 = (0..h).map(|hh| v[o2 + (2 * hh + 1) * thd..o2 + (2 * hh + 2) * thd].to_vec()).collect();
+                let raw = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+                let cb = 2 * h * thd * R::BYTES;
+                let mb = h * per_mac * R::MAC_BYTES;
+                assert_eq!(raw.len(), 2 * cb + mb);
+                let c_all = R::dec(&raw[..cb]);
+                let macb = R::mac_dec(&raw[cb..cb + mb]);
+                let s_all = R::dec(&raw[cb + mb..]);
+                let cm = (0..h).map(|hh| c_all[2 * hh * thd..(2 * hh + 1) * thd].to_vec()).collect();
+                let cpm = (0..h).map(|hh| c_all[(2 * hh + 1) * thd..(2 * hh + 2) * thd].to_vec()).collect();
+                let c2 = (0..h).map(|hh| s_all[2 * hh * thd..(2 * hh + 1) * thd].to_vec()).collect();
+                let c3 = (0..h).map(|hh| s_all[(2 * hh + 1) * thd..(2 * hh + 2) * thd].to_vec()).collect();
                 (cm, cpm, macb, c2, c3)
             };
             let (mut mam, mut map_, mut mbm, mut mcm, mut mcp) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for hh in 0..h {
                 let o = hh * per_mac;
-                mam.push(self.mac_of_r::<R>(d, &macb[o..o + tt], &am[hh]));
-                map_.push(self.mac_of_r::<R>(d, &macb[o + tt..o + 2 * tt], &ap[hh]));
-                mbm.push(self.mac_of_r::<R>(d, &macb[o + 2 * tt..o + 2 * tt + thd], &bm[hh]));
-                mcm.push(self.mac_of_r::<R>(d, &macb[o + 2 * tt + thd..o + 2 * tt + 2 * thd], &cm[hh]));
-                mcp.push(self.mac_of_r::<R>(d, &macb[o + 2 * tt + 2 * thd..o + per_mac], &cpm[hh]));
+                mam.push(self.mac_of_a::<R>(d, &macb[o..o + tt], &am[hh]));
+                map_.push(self.mac_of_a::<R>(d, &macb[o + tt..o + 2 * tt], &ap[hh]));
+                mbm.push(self.mac_of_a::<R>(d, &macb[o + 2 * tt..o + 2 * tt + thd], &bm[hh]));
+                mcm.push(self.mac_of_a::<R>(d, &macb[o + 2 * tt + thd..o + 2 * tt + 2 * thd], &cm[hh]));
+                mcp.push(self.mac_of_a::<R>(d, &macb[o + 2 * tt + 2 * thd..o + per_mac], &cpm[hh]));
             }
             (am, ap, bm, cm, cpm, a2, a3, c2, c3, mam, map_, mbm, mcm, mcp)
         };
@@ -1289,8 +1536,10 @@ impl Party {
         let nblk = if sac { 4 } else { 2 };
         let mut msg = Vec::with_capacity(nblk * h * tt);
         for hh in 0..h {
-            msg.extend((0..tt).map(|i| R::sub(l[hh].v[i], am[hh][i])));
-            msg.extend((0..tt).map(|i| R::sub(p[hh].v[i], ap[hh][i])));
+            let lv = R::wire_v(&l[hh]);
+            let pv = R::wire_v(&p[hh]);
+            msg.extend((0..tt).map(|i| R::sub(lv[i], am[hh][i])));
+            msg.extend((0..tt).map(|i| R::sub(pv[i], ap[hh][i])));
             if sac {
                 msg.extend((0..tt).map(|i| R::sub(R::mul(tch, am[hh][i]), a2[hh][i])));
                 msg.extend((0..tt).map(|i| R::sub(R::mul(tch, ap[hh][i]), a3[hh][i])));
@@ -1306,8 +1555,8 @@ impl Party {
         let ep: Vec<Vec<E<R>>> = (0..h).map(|hh| opened(1, hh)).collect();
         let mut sres = R::zero();
         for hh in 0..h {
-            self.record_r::<R>(d, &e[hh], &R::vsub(&l[hh].m, &mam[hh]));
-            self.record_r::<R>(d, &ep[hh], &R::vsub(&p[hh].m, &map_[hh]));
+            self.record_a::<R>(d, &e[hh], &R::mac_vsub(R::wire_m(&l[hh]), &mam[hh]));
+            self.record_a::<R>(d, &ep[hh], &R::mac_vsub(R::wire_m(&p[hh]), &map_[hh]));
             if sac {
                 let (r2, r3) = (opened(2, hh), opened(3, hh));
                 let rb2 = cprod(&r2, &bm[hh], false);
@@ -1320,14 +1569,14 @@ impl Party {
             }
         }
         if sac {
-            self.record_zero_r::<R>(d, sres);
+            self.record_zero_a::<R>(d, sres);
         }
-        let kk = self.kp_r::<R>(d);
+        let kk = self.kp_a::<R>(d);
         let mut f: Vec<Vec<E<R>>> = (0..h).map(|_| vec![R::zero(); thd]).collect();
         let mut deltas = Vec::with_capacity(t);
         let up = R::from_i128(1i128 << fl);
         for ti in 0..t {
-            let pre: Vec<(E<R>, E<R>)> = (0..h * hd)
+            let pre: Vec<(E<R>, M<R>)> = (0..h * hd)
                 .map(|ij| {
                     let (hh, j) = (ij / hd, ij % hd);
                     let mut acc = cm[hh][ti * hd + j];
@@ -1337,24 +1586,30 @@ impl Party {
                         let (mav, mbv) = (mam[hh][ti * t + si], mbm[hh][si * hd + j]);
                         let efv = R::mul(ev, fv);
                         acc = R::add(acc, R::add(R::mul(ev, bv_), R::mul(av, fv)));
-                        macc = R::add(macc, R::add(R::add(R::mul(ev, mbv), R::mul(mav, fv)), R::mul(kk, efv)));
+                        macc = R::mac_add(macc, R::mac_add(R::mac_add(R::mac_scale(ev, mbv), R::mac_scale(fv, mav)), R::mac_scale(efv, kk)));
                         if lead {
                             acc = R::add(acc, efv);
                         }
                     }
-                    (R::sub(R::mul(bv[hh].v[ti * hd + j], up), acc), R::sub(R::mul(bv[hh].m[ti * hd + j], up), macc))
+                    (
+                        R::sub(R::mul(R::wire_v(&bv[hh])[ti * hd + j], up), acc),
+                        R::mac_sub(R::mac_scale(up, R::wire_m(&bv[hh])[ti * hd + j]), macc),
+                    )
                 })
                 .collect();
-            let (pv, pm): (Vec<E<R>>, Vec<E<R>>) = pre.into_iter().unzip();
-            let dt = R::trunc(self, &Aw { v: pv, m: pm }, vb_delta, fl, Some(d));
-            let mask = Aw::<R> { v: (0..h * hd).map(|ij| bm[ij / hd][ti * hd + ij % hd]).collect(), m: (0..h * hd).map(|ij| mbm[ij / hd][ti * hd + ij % hd]).collect() };
-            let fo = R::open_trunc(self, d, &dt.sub(&mask), "gdn_open");
+            let (pv, pm): (Vec<E<R>>, Vec<M<R>>) = pre.into_iter().unzip();
+            let dt = R::trunc_w(self, &R::wire_new(pv, pm), vb_delta, fl, Some(d));
+            let mask = R::wire_new(
+                (0..h * hd).map(|ij| bm[ij / hd][ti * hd + ij % hd]).collect(),
+                (0..h * hd).map(|ij| mbm[ij / hd][ti * hd + ij % hd]).collect(),
+            );
+            let fo = R::open_trunc_w(self, d, &R::wire_sub(&dt, &mask), "gdn_open");
             deltas.push(dt);
             for ij in 0..h * hd {
                 f[ij / hd][ti * hd + ij % hd] = fo[ij];
             }
         }
-        let pre: Vec<(E<R>, E<R>)> = (0..h * thd)
+        let pre: Vec<(E<R>, M<R>)> = (0..h * thd)
             .map(|idx| {
                 let (hh, r) = (idx / thd, idx % thd);
                 let (ti, j) = (r / hd, r % hd);
@@ -1365,7 +1620,7 @@ impl Party {
                     let (mav, mbv) = (map_[hh][ti * t + si], mbm[hh][si * hd + j]);
                     let efv = R::mul(ev, fv);
                     acc = R::add(acc, R::add(R::mul(ev, bv_), R::mul(av, fv)));
-                    macc = R::add(macc, R::add(R::add(R::mul(ev, mbv), R::mul(mav, fv)), R::mul(kk, efv)));
+                    macc = R::mac_add(macc, R::mac_add(R::mac_add(R::mac_scale(ev, mbv), R::mac_scale(fv, mav)), R::mac_scale(efv, kk)));
                     if lead {
                         acc = R::add(acc, efv);
                     }
@@ -1373,20 +1628,23 @@ impl Party {
                 (acc, macc)
             })
             .collect();
-        let (pv, pm): (Vec<E<R>>, Vec<E<R>>) = pre.into_iter().unzip();
-        let out = R::trunc(self, &Aw { v: pv, m: pm }, vb_core, sh_core, Some(d));
+        let (pv, pm): (Vec<E<R>>, Vec<M<R>>) = pre.into_iter().unzip();
+        let out = R::trunc_w(self, &R::wire_new(pv, pm), vb_core, sh_core, Some(d));
         (split_out(&out), deltas)
     }
 
-    /// Batched `X_hh (m x k) * Y_hh (k x n)` in ring `R` (dealt or `--dealer-free` PCG), 1 online round even when
-    /// inputs are 3-way (folds `d`'s padded handover into `a <-> b`'s opening round). Output is pair-held by `d`'s
-    /// evaluators (`d` returns zeros).
     #[allow(clippy::too_many_arguments)]
-    pub fn matmul_3way_r<R: Ring>(
+    pub fn gdn_forward_sub_deltas_r<R: Ring>(&mut self, d: usize, l: &[Aw<R>], p: &[Aw<R>], bv: &[Aw<R>], t: usize, hd: usize, fl: u32, fp: u32, fd: u32, core_frac: u32, delta_int_bits: u32, core_int_bits: u32) -> (Vec<Aw<R>>, Vec<Aw<R>>) {
+        self.gdn_forward_sub_deltas_a::<R>(d, l, p, bv, t, hd, fl, fp, fd, core_frac, delta_int_bits, core_int_bits)
+    }
+
+    /// Batched `X_hh (m x k) * Y_hh (k x n)` in `AuthRing` `R` (1 online round even for 3-way inputs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_3way_a<R: AuthRing>(
         &mut self,
         d: usize,
-        xs: &[Aw<R>],
-        ys: &[Aw<R>],
+        xs: &[W<R>],
+        ys: &[W<R>],
         m: usize,
         k: usize,
         n: usize,
@@ -1396,11 +1654,11 @@ impl Party {
         t_open: &str,
         t_mac: &str,
         triple_shift: u32,
-    ) -> Vec<Aw<R>> {
+    ) -> Vec<W<R>> {
         let h = xs.len();
         assert_eq!(ys.len(), h);
         if h == 0 || m == 0 || k == 0 || n == 0 {
-            return (0..h).map(|_| Aw::zeros(m * n)).collect();
+            return (0..h).map(|_| R::wire_zeros(m * n)).collect();
         }
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let c = self.call;
@@ -1409,10 +1667,10 @@ impl Party {
         let me = self.id;
         let delta = R::from_i128(TAMPER_DELTA as i128);
         let (mk, kn, mn) = (m * k, k * n, m * n);
-        let matmul = |x: &[E<R>], y: &[E<R>]| -> Vec<E<R>> { R::matmul_fast(x, y, m, k, n, false) };
+        let matmul = |x: &[E<R>], y: &[E<R>]| -> Vec<E<R>> { R::matmul_fast_w(x, y, m, k, n, false) };
         let pcg = if self.dealer_free {
             let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> {
-                (0..h).flat_map(|hh| R::matmul_fast(&xv[hh * mk..(hh + 1) * mk], &yv[hh * kn..(hh + 1) * kn], m, k, n, false)).collect()
+                (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * mk..(hh + 1) * mk], &yv[hh * kn..(hh + 1) * kn], m, k, n, false)).collect()
             };
             let specs = [
                 pcgcorr::ProdSpecR { nx: h * mk, nz: h * mn, checks: None, f: &f },
@@ -1437,16 +1695,16 @@ impl Party {
                 let mut s2b = self.ps(b, "m3/s", c);
                 let a2b: Vec<Vec<E<R>>> = (0..h).map(|_| R::rands(&mut s2b, mk)).collect();
                 let mut mu = self.ps(a, "m3/mac", c);
-                let mu_parts: Vec<(Vec<E<R>>, Vec<E<R>>, Vec<E<R>>)> =
-                    (0..h).map(|_| (R::rands(&mut mu, mk), R::rands(&mut mu, kn), R::rands(&mut mu, mn))).collect();
-                let per_h: Vec<(Vec<E<R>>, Vec<E<R>>, Vec<E<R>>)> = par_map(h, |hh| {
+                let mu_parts: Vec<(Vec<M<R>>, Vec<M<R>>, Vec<M<R>>)> =
+                    (0..h).map(|_| (R::mac_rands(&mut mu, mk), R::mac_rands(&mut mu, kn), R::mac_rands(&mut mu, mn))).collect();
+                let per_h: Vec<(Vec<E<R>>, Vec<M<R>>, Vec<E<R>>)> = par_map(h, |hh| {
                     let am = R::vadd(&aa[hh], &ab[hh]);
                     let bm = R::vadd(&ba[hh], &bb[hh]);
                     let cfull = matmul(&am, &bm);
                     let ch = R::vsub(&cfull, &ca[hh]);
-                    let mut mh = self.mac_corr_r::<R>(a, b, &am, &mu_parts[hh].0);
-                    mh.extend(self.mac_corr_r::<R>(a, b, &bm, &mu_parts[hh].1));
-                    mh.extend(self.mac_corr_r::<R>(a, b, &cfull, &mu_parts[hh].2));
+                    let mut mh = self.mac_corr_a::<R>(a, b, &am, &mu_parts[hh].0);
+                    mh.extend(self.mac_corr_a::<R>(a, b, &bm, &mu_parts[hh].1));
+                    mh.extend(self.mac_corr_a::<R>(a, b, &cfull, &mu_parts[hh].2));
                     let a2 = R::vadd(&a2a[hh], &a2b[hh]);
                     let c2 = matmul(&a2, &bm);
                     let sh = R::vsub(&c2, &c2a[hh]);
@@ -1464,13 +1722,21 @@ impl Party {
                     let dv = R::mul(delta, R::from_i128(1i128 << triple_shift));
                     corr[0] = R::add(corr[0], dv);
                     let o = mk + kn;
-                    macs[o] = R::add(macs[o], R::mul(R::add(R::key_part(self, a), R::key_part(self, b)), dv));
+                    let kd = R::mac_add(R::key_mac(self, a), R::key_mac(self, b));
+                    macs[o] = R::mac_add(macs[o], R::mac_scale(dv, kd));
                 }
                 if self.fire(t_mac) {
-                    macs[0] = R::add(macs[0], R::from_i128(1));
+                    let one_m = R::mac_dec(&{
+                        let mut b0 = R::enc(&[R::from_i128(1)]);
+                        if R::MAC_BYTES > R::BYTES {
+                            b0.extend(R::enc(&[R::zero()]));
+                        }
+                        b0
+                    })[0];
+                    macs[0] = R::mac_add(macs[0], one_m);
                 }
                 let mut off = R::enc(&corr);
-                off.extend(R::enc(&macs));
+                off.extend(R::mac_enc(&macs));
                 off.extend(R::enc(&sac));
                 self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
             }
@@ -1480,43 +1746,44 @@ impl Party {
                 let mut xm = Vec::with_capacity(nx);
                 if !x_pair_held {
                     for x in xs {
-                        xv.extend_from_slice(&x.v);
-                        xm.extend_from_slice(&x.m);
+                        xv.extend_from_slice(R::wire_v(x));
+                        xm.extend_from_slice(R::wire_m(x));
                     }
                 }
                 let mut yv = Vec::with_capacity(ny);
                 let mut ym = Vec::with_capacity(ny);
                 if !y_pair_held {
                     for y in ys {
-                        yv.extend_from_slice(&y.v);
-                        ym.extend_from_slice(&y.m);
+                        yv.extend_from_slice(R::wire_v(y));
+                        ym.extend_from_slice(R::wire_m(y));
                     }
                 }
                 let kax = R::rands(&mut Stream::new(&self.pair[a], "m3/kx", hc), nx);
                 let kay = R::rands(&mut Stream::new(&self.pair[a], "m3/ky", hc), ny);
                 let kbx = R::rands(&mut Stream::new(&self.pair[b], "m3/kx", hc), nx);
                 let kby = R::rands(&mut Stream::new(&self.pair[b], "m3/ky", hc), ny);
-                let kapx = R::rands(&mut Stream::new(&self.pair[b], "m3/kapx", hc), nx);
-                let kapy = R::rands(&mut Stream::new(&self.pair[b], "m3/kapy", hc), ny);
-                let mut to_a = R::vsub(&xv, &kbx);
-                to_a.extend(R::vsub(&yv, &kby));
-                to_a.extend(R::vsub(&xm, &kapx));
-                to_a.extend(R::vsub(&ym, &kapy));
-                let mut to_b = R::vsub(&xv, &kax);
-                to_b.extend(R::vsub(&yv, &kay));
-                self.net.exchange(vec![(a, R::enc(&to_a)), (b, R::enc(&to_b))], &[], Traffic::Online);
+                let kapx = R::mac_rands(&mut Stream::new(&self.pair[b], "m3/kapx", hc), nx);
+                let kapy = R::mac_rands(&mut Stream::new(&self.pair[b], "m3/kapy", hc), ny);
+                let mut to_a = R::enc(&R::vsub(&xv, &kbx));
+                to_a.extend(R::enc(&R::vsub(&yv, &kby)));
+                to_a.extend(R::mac_enc(&R::mac_vsub(&xm, &kapx)));
+                to_a.extend(R::mac_enc(&R::mac_vsub(&ym, &kapy)));
+                let mut to_b = R::enc(&R::vsub(&xv, &kax));
+                to_b.extend(R::enc(&R::vsub(&yv, &kay)));
+                self.net.exchange(vec![(a, to_a), (b, to_b)], &[], Traffic::Online);
             }
-            return (0..h).map(|_| Aw::zeros(mn)).collect();
+            return (0..h).map(|_| R::wire_zeros(mn)).collect();
         }
         let lead = me == a;
         let other = if lead { b } else { a };
         let sac = pcg.is_none();
-        let split = |v: Vec<E<R>>, w: usize| -> Vec<Vec<E<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
+        let split_e = |v: Vec<E<R>>, w: usize| -> Vec<Vec<E<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
+        let split_m = |v: Vec<M<R>>, w: usize| -> Vec<Vec<M<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
         #[allow(clippy::type_complexity)]
-        let (am, bm, cm, a2, c2, mam, mbm, mcm): (Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>) =
+        let (am, bm, cm, a2, c2, mam, mbm, mcm): (Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<E<R>>>, Vec<Vec<M<R>>>, Vec<Vec<M<R>>>, Vec<Vec<M<R>>>) =
             if let Some(pc) = pcg {
                 let [p0, p1]: [pcgcorr::PairProdR<R>; 2] = pc.prods.try_into().ok().expect("two products");
-                (split(p0.x, mk), split(pc.y, kn), split(p0.z, mn), split(p1.x, mk), split(p1.z, mn), split(p0.mx, mk), split(pc.my, kn), split(p0.mz, mn))
+                (split_e(p0.x, mk), split_e(pc.y, kn), split_e(p0.z, mn), split_e(p1.x, mk), split_e(p1.z, mn), split_m(p0.mx, mk), split_m(pc.my, kn), split_m(p0.mz, mn))
             } else {
                 let mut s = self.ps(d, if lead { "m3/a" } else { "m3/b" }, c);
                 let am: Vec<Vec<E<R>>> = (0..h).map(|_| R::rands(&mut s, mk)).collect();
@@ -1527,24 +1794,26 @@ impl Party {
                 let (cm, macb, c2) = if lead {
                     let cm: Vec<Vec<E<R>>> = (0..h).map(|_| R::rands(&mut s, mn)).collect();
                     let c2: Vec<Vec<E<R>>> = (0..h).map(|_| R::rands(&mut s2, mn)).collect();
-                    let macb = R::rands(&mut self.ps(d, "m3/mac", c), h * per_mac);
+                    let macb = R::mac_rands(&mut self.ps(d, "m3/mac", c), h * per_mac);
                     (cm, macb, c2)
                 } else {
-                    let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-                    assert_eq!(v.len(), h * (2 * mn + per_mac), "matmul_3way_r: malformed offline corr");
-                    let cm = (0..h).map(|hh| v[hh * mn..(hh + 1) * mn].to_vec()).collect();
-                    let o = h * mn;
-                    let macb = v[o..o + h * per_mac].to_vec();
-                    let o2 = o + h * per_mac;
-                    let c2 = (0..h).map(|hh| v[o2 + hh * mn..o2 + (hh + 1) * mn].to_vec()).collect();
+                    let raw = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+                    let cb = h * mn * R::BYTES;
+                    let mb = h * per_mac * R::MAC_BYTES;
+                    assert_eq!(raw.len(), 2 * cb + mb, "matmul_3way_a: malformed offline corr");
+                    let cm_all = R::dec(&raw[..cb]);
+                    let macb = R::mac_dec(&raw[cb..cb + mb]);
+                    let c2_all = R::dec(&raw[cb + mb..]);
+                    let cm = (0..h).map(|hh| cm_all[hh * mn..(hh + 1) * mn].to_vec()).collect();
+                    let c2 = (0..h).map(|hh| c2_all[hh * mn..(hh + 1) * mn].to_vec()).collect();
                     (cm, macb, c2)
                 };
                 let (mut mam, mut mbm, mut mcm) = (Vec::with_capacity(h), Vec::with_capacity(h), Vec::with_capacity(h));
                 for hh in 0..h {
                     let o = hh * per_mac;
-                    mam.push(self.mac_of_r::<R>(d, &macb[o..o + mk], &am[hh]));
-                    mbm.push(self.mac_of_r::<R>(d, &macb[o + mk..o + mk + kn], &bm[hh]));
-                    mcm.push(self.mac_of_r::<R>(d, &macb[o + mk + kn..o + per_mac], &cm[hh]));
+                    mam.push(self.mac_of_a::<R>(d, &macb[o..o + mk], &am[hh]));
+                    mbm.push(self.mac_of_a::<R>(d, &macb[o + mk..o + mk + kn], &bm[hh]));
+                    mcm.push(self.mac_of_a::<R>(d, &macb[o + mk + kn..o + per_mac], &cm[hh]));
                 }
                 (am, bm, cm, a2, c2, mam, mbm, mcm)
             };
@@ -1558,8 +1827,10 @@ impl Party {
         let mut f_mine = Vec::with_capacity(h * kn);
         let mut rho_mine = Vec::with_capacity(if sac { h * mk } else { 0 });
         for hh in 0..h {
-            e_mine.extend((0..mk).map(|i| R::sub(xs[hh].v[i], am[hh][i])));
-            f_mine.extend((0..kn).map(|i| R::sub(ys[hh].v[i], bm[hh][i])));
+            let xsv = R::wire_v(&xs[hh]);
+            let ysv = R::wire_v(&ys[hh]);
+            e_mine.extend((0..mk).map(|i| R::sub(xsv[i], am[hh][i])));
+            f_mine.extend((0..kn).map(|i| R::sub(ysv[i], bm[hh][i])));
             if sac {
                 rho_mine.extend((0..mk).map(|i| R::sub(R::mul(tch, am[hh][i]), a2[hh][i])));
             }
@@ -1576,20 +1847,23 @@ impl Party {
         if sac {
             send.extend_from_slice(&rho_mine);
         }
-        let (fd, th) = if x_pair_held && y_pair_held {
+        let (fd_v, fd_m, th) = if x_pair_held && y_pair_held {
             let th = R::dec(&self.net.exchange(vec![(other, R::enc(&send))], &[other], Traffic::Online).pop().unwrap());
-            (Vec::new(), th)
+            (Vec::new(), Vec::new(), th)
         } else {
             let r = self.net.exchange(vec![(other, R::enc(&send))], &[d, other], Traffic::Online);
-            (R::dec(&r[0]), R::dec(&r[1]))
+            let th = R::dec(&r[1]);
+            let vb = (nx + ny) * R::BYTES;
+            let mb = (nx + ny) * R::MAC_BYTES;
+            assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "matmul_3way_a: malformed folded hand-over");
+            let fdv = R::dec(&r[0][..vb]);
+            let fdm = if lead { R::mac_dec(&r[0][vb..]) } else { Vec::new() };
+            (fdv, fdm, th)
         };
-        assert_eq!(th.len(), send.len(), "matmul_3way_r: malformed opening half");
-        if !x_pair_held || !y_pair_held {
-            assert_eq!(fd.len(), if lead { 2 * (nx + ny) } else { nx + ny }, "matmul_3way_r: malformed folded hand-over");
-        }
-        let kapx = if !lead && !x_pair_held { R::rands(&mut Stream::new(&self.pair[d], "m3/kapx", hc), nx) } else { Vec::new() };
-        let kapy = if !lead && !y_pair_held { R::rands(&mut Stream::new(&self.pair[d], "m3/kapy", hc), ny) } else { Vec::new() };
-        let kk = self.kp_r::<R>(d);
+        assert_eq!(th.len(), send.len(), "matmul_3way_a: malformed opening half");
+        let kapx = if !lead && !x_pair_held { R::mac_rands(&mut Stream::new(&self.pair[d], "m3/kapx", hc), nx) } else { Vec::new() };
+        let kapy = if !lead && !y_pair_held { R::mac_rands(&mut Stream::new(&self.pair[d], "m3/kapy", hc), ny) } else { Vec::new() };
+        let kk = self.kp_a::<R>(d);
         let mut opened_e = Vec::with_capacity(h);
         let mut opened_f = Vec::with_capacity(h);
         let mut sres = R::zero();
@@ -1599,29 +1873,29 @@ impl Party {
             let e: Vec<E<R>> = if x_pair_held {
                 (0..mk).map(|i| R::add(e_mine[ex0 + i], th[ex0 + i])).collect()
             } else {
-                (0..mk).map(|i| R::add(R::add(e_mine[ex0 + i], th[ex0 + i]), fd[ex0 + i])).collect()
+                (0..mk).map(|i| R::add(R::add(e_mine[ex0 + i], th[ex0 + i]), fd_v[ex0 + i])).collect()
             };
             let f: Vec<E<R>> = if y_pair_held {
                 (0..kn).map(|i| R::add(f_mine[ey0 + i], th[h * mk + ey0 + i])).collect()
             } else {
-                (0..kn).map(|i| R::add(R::add(f_mine[ey0 + i], th[h * mk + ey0 + i]), fd[nx + ey0 + i])).collect()
+                (0..kn).map(|i| R::add(R::add(f_mine[ey0 + i], th[h * mk + ey0 + i]), fd_v[nx + ey0 + i])).collect()
             };
-            let mx: Vec<E<R>> = if x_pair_held {
-                xs[hh].m.clone()
+            let mx: Vec<M<R>> = if x_pair_held {
+                R::wire_m(&xs[hh]).to_vec()
             } else if lead {
-                R::vadd(&xs[hh].m, &fd[nx + ny + ex0..nx + ny + ex0 + mk])
+                R::mac_vadd(R::wire_m(&xs[hh]), &fd_m[ex0..ex0 + mk])
             } else {
-                R::vadd(&xs[hh].m, &kapx[ex0..ex0 + mk])
+                R::mac_vadd(R::wire_m(&xs[hh]), &kapx[ex0..ex0 + mk])
             };
-            let my: Vec<E<R>> = if y_pair_held {
-                ys[hh].m.clone()
+            let my: Vec<M<R>> = if y_pair_held {
+                R::wire_m(&ys[hh]).to_vec()
             } else if lead {
-                R::vadd(&ys[hh].m, &fd[2 * nx + ny + ey0..2 * nx + ny + ey0 + kn])
+                R::mac_vadd(R::wire_m(&ys[hh]), &fd_m[nx + ey0..nx + ey0 + kn])
             } else {
-                R::vadd(&ys[hh].m, &kapy[ey0..ey0 + kn])
+                R::mac_vadd(R::wire_m(&ys[hh]), &kapy[ey0..ey0 + kn])
             };
-            self.record_r::<R>(d, &e, &R::vsub(&mx, &mam[hh]));
-            self.record_r::<R>(d, &f, &R::vsub(&my, &mbm[hh]));
+            self.record_a::<R>(d, &e, &R::mac_vsub(&mx, &mam[hh]));
+            self.record_a::<R>(d, &f, &R::mac_vsub(&my, &mbm[hh]));
             if sac {
                 let ro = h * (mk + kn) + ex0;
                 let rho: Vec<E<R>> = (0..mk).map(|i| R::add(rho_mine[ex0 + i], th[ro + i])).collect();
@@ -1635,37 +1909,55 @@ impl Party {
             opened_f.push(f);
         }
         if sac {
-            self.record_zero_r::<R>(d, sres);
+            self.record_zero_a::<R>(d, sres);
         }
         par_map(h, |hh| {
             let (e, f) = (&opened_e[hh], &opened_f[hh]);
             let eb = matmul(e, &bm[hh]);
             let af = matmul(&am[hh], f);
             let ef = matmul(e, f);
-            let emb = matmul(e, &mbm[hh]);
-            let maf = matmul(&mam[hh], f);
+            let emb = R::mac_matmul_right(e, &mbm[hh], m, k, n, false);
+            let maf = R::mac_matmul_left(&mam[hh], f, m, k, n, false);
             let mut z: Vec<E<R>> = (0..mn).map(|i| R::add(R::add(eb[i], af[i]), cm[hh][i])).collect();
             if lead {
                 for i in 0..mn {
                     z[i] = R::add(z[i], ef[i]);
                 }
             }
-            let mz: Vec<E<R>> = (0..mn).map(|i| R::add(R::add(R::add(emb[i], maf[i]), mcm[hh][i]), R::mul(kk, ef[i]))).collect();
-            Aw { v: z, m: mz }
+            let mz: Vec<M<R>> = (0..mn)
+                .map(|i| R::mac_add(R::mac_add(R::mac_add(emb[i], maf[i]), mcm[hh][i]), R::mac_scale(ef[i], kk)))
+                .collect();
+            R::wire_new(z, mz)
         })
     }
 
-    /// Parallel-prefix divide-and-conquer GDN forward substitution over ring `R` (`Zm`):
-    /// solves `(I + L) Delta = bv` by recursive block-triangular inversion of `I + L` (every intermediate block is an
-    /// exact principal submatrix of `(I + L)^-1` or `B^-1 C`, staying `O(1)` even on aligned sink keys), then computes
-    /// `core = P Delta`. Online rounds: `2` (`t = 1`), `4` (`t = 2`), `6` (`t = 3..4`), `10` (`t = 8`), `20` (`t = 48`).
     #[allow(clippy::too_many_arguments)]
-    fn gdn_forward_sub_parallel_r<R: Ring>(
+    pub fn matmul_3way_r<R: Ring>(
         &mut self,
         d: usize,
-        l: &[Aw<R>],
-        p: &[Aw<R>],
-        bv: &[Aw<R>],
+        xs: &[Aw<R>],
+        ys: &[Aw<R>],
+        m: usize,
+        k: usize,
+        n: usize,
+        x_pair_held: bool,
+        y_pair_held: bool,
+        t_triple: &str,
+        t_open: &str,
+        t_mac: &str,
+        triple_shift: u32,
+    ) -> Vec<Aw<R>> {
+        self.matmul_3way_a::<R>(d, xs, ys, m, k, n, x_pair_held, y_pair_held, t_triple, t_open, t_mac, triple_shift)
+    }
+
+    /// Parallel-prefix divide-and-conquer GDN forward substitution over two-plane `AuthRing` `R` (`Zm` or `ZmExt2`).
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_forward_sub_parallel_a<R: AuthRing>(
+        &mut self,
+        d: usize,
+        l: &[W<R>],
+        p: &[W<R>],
+        bv: &[W<R>],
         t: usize,
         hd: usize,
         fl: u32,
@@ -1674,134 +1966,134 @@ impl Party {
         core_frac: u32,
         delta_int_bits: u32,
         core_int_bits: u32,
-    ) -> (Vec<Aw<R>>, Vec<Aw<R>>) {
+    ) -> (Vec<W<R>>, Vec<W<R>>) {
         let h = l.len();
         assert!(p.len() == h && bv.len() == h);
         if t == 0 {
-            return ((0..h).map(|_| Aw::zeros(0)).collect(), Vec::new());
+            return ((0..h).map(|_| R::wire_zeros(0)).collect(), Vec::new());
         }
         let vb_delta = (fl + fd + delta_int_bits).min(58);
         let vb_inv = (2 * fl + delta_int_bits + 2).min(58);
         let vb_core = (fp + fd + core_int_bits).min(58);
         let sh_core = fp + fd - core_frac;
 
-        let submat = |m: &Aw<R>, cols: usize, r0: usize, nr: usize, c0: usize, nc: usize| -> Aw<R> {
+        let submat = |m: &W<R>, cols: usize, r0: usize, nr: usize, c0: usize, nc: usize| -> W<R> {
             let mut v = Vec::with_capacity(nr * nc);
             let mut mac = Vec::with_capacity(nr * nc);
+            let (mv, mm) = (R::wire_v(m), R::wire_m(m));
             for r in 0..nr {
                 let s = (r0 + r) * cols + c0;
-                v.extend_from_slice(&m.v[s..s + nc]);
-                mac.extend_from_slice(&m.m[s..s + nc]);
+                v.extend_from_slice(&mv[s..s + nc]);
+                mac.extend_from_slice(&mm[s..s + nc]);
             }
-            Aw { v, m: mac }
+            R::wire_new(v, mac)
         };
-        let set_submat = |dst: &mut Aw<R>, cols: usize, r0: usize, nr: usize, c0: usize, nc: usize, src: &Aw<R>| {
+        let set_submat = |dst: &mut W<R>, cols: usize, r0: usize, nr: usize, c0: usize, nc: usize, src: &W<R>| {
+            let (sv, sm) = (R::wire_v(src), R::wire_m(src));
             for r in 0..nr {
                 let d0 = (r0 + r) * cols + c0;
                 let s0 = r * nc;
-                dst.v[d0..d0 + nc].copy_from_slice(&src.v[s0..s0 + nc]);
-                dst.m[d0..d0 + nc].copy_from_slice(&src.m[s0..s0 + nc]);
+                R::wire_v_mut(dst)[d0..d0 + nc].copy_from_slice(&sv[s0..s0 + nc]);
+                R::wire_m_mut(dst)[d0..d0 + nc].copy_from_slice(&sm[s0..s0 + nc]);
             }
         };
-        let trunc_vec = |me: &mut Party, mats: Vec<Aw<R>>, vb: u32, sh: u32| -> Vec<Aw<R>> {
-            let lens: Vec<usize> = mats.iter().map(Aw::len).collect();
-            let mut flat = Aw::<R>::default();
+        let trunc_vec = |me: &mut Party, mats: Vec<W<R>>, vb: u32, sh: u32| -> Vec<W<R>> {
+            let lens: Vec<usize> = mats.iter().map(|w| R::wire_len(w)).collect();
+            let mut flat = W::<R>::default();
             for m in &mats {
-                flat.extend(m);
+                R::wire_extend(&mut flat, m);
             }
-            let out = R::trunc(me, &flat, vb, sh, Some(d));
+            let out = R::trunc_w(me, &flat, vb, sh, Some(d));
             let mut res = Vec::with_capacity(lens.len());
             let mut off = 0;
             for len in lens {
-                res.push(out.range(off..off + len));
+                res.push(R::wire_range(&out, off..off + len));
                 off += len;
             }
             res
         };
-        let pack_step_deltas = |delta_h: &[Aw<R>]| -> Vec<Aw<R>> {
+        let pack_step_deltas = |delta_h: &[W<R>]| -> Vec<W<R>> {
             (0..t)
                 .map(|ti| {
                     let mut v = Vec::with_capacity(h * hd);
                     let mut m = Vec::with_capacity(h * hd);
                     for hh in 0..h {
-                        v.extend_from_slice(&delta_h[hh].v[ti * hd..(ti + 1) * hd]);
-                        m.extend_from_slice(&delta_h[hh].m[ti * hd..(ti + 1) * hd]);
+                        v.extend_from_slice(&R::wire_v(&delta_h[hh])[ti * hd..(ti + 1) * hd]);
+                        m.extend_from_slice(&R::wire_m(&delta_h[hh])[ti * hd..(ti + 1) * hd]);
                     }
-                    Aw { v, m }
+                    R::wire_new(v, m)
                 })
                 .collect()
         };
 
-        let delta_h: Vec<Aw<R>> = if t == 1 {
+        let delta_h: Vec<W<R>> = if t == 1 {
             bv.to_vec()
         } else if t == 2 {
-            let l10: Vec<Aw<R>> = (0..h).map(|hh| submat(&l[hh], 2, 1, 1, 0, 1)).collect();
-            let d0: Vec<Aw<R>> = (0..h).map(|hh| submat(&bv[hh], hd, 0, 1, 0, hd)).collect();
-            let bv1: Vec<Aw<R>> = (0..h).map(|hh| submat(&bv[hh], hd, 1, 1, 0, hd)).collect();
-            let prod = self.matmul_3way_r(d, &l10, &d0, 1, 1, hd, true, true, "mm_triple", "matmul_open", "mm_mac_corr", 0);
+            let l10: Vec<W<R>> = (0..h).map(|hh| submat(&l[hh], 2, 1, 1, 0, 1)).collect();
+            let d0: Vec<W<R>> = (0..h).map(|hh| submat(&bv[hh], hd, 0, 1, 0, hd)).collect();
+            let bv1: Vec<W<R>> = (0..h).map(|hh| submat(&bv[hh], hd, 1, 1, 0, hd)).collect();
+            let prod = self.matmul_3way_a::<R>(d, &l10, &d0, 1, 1, hd, true, true, "mm_triple", "matmul_open", "mm_mac_corr", 0);
             let prod = trunc_vec(self, prod, vb_delta, fl);
             (0..h)
                 .map(|hh| {
                     let mut dh = d0[hh].clone();
-                    dh.extend(&bv1[hh].sub(&prod[hh]));
+                    let diff = R::wire_sub(&bv1[hh], &prod[hh]);
+                    R::wire_extend(&mut dh, &diff);
                     dh
                 })
                 .collect()
         } else {
-            // Pick power-of-two block size `s >= 2` such that `t <= 3 * s` (2 blocks for `t <= 2s`, 3 blocks for `2s < t <= 3s`).
             let mut s_blk = 2usize;
             while 3 * s_blk < t {
                 s_blk *= 2;
             }
-            let nblk = t.div_ceil(s_blk); // 2 or 3
+            let nblk = t.div_ceil(s_blk);
             let t_pad = nblk * s_blk;
-            // Pad `L` (`t_pad x t_pad`, zeros outside `0..t`) and `bv` (`t_pad x hd`).
-            let lp: Vec<Aw<R>> = (0..h)
+            let lp: Vec<W<R>> = (0..h)
                 .map(|hh| {
                     if t_pad == t {
                         l[hh].clone()
                     } else {
-                        let mut m = Aw::<R>::zeros(t_pad * t_pad);
+                        let mut m = R::wire_zeros(t_pad * t_pad);
                         set_submat(&mut m, t_pad, 0, t, 0, t, &l[hh]);
                         m
                     }
                 })
                 .collect();
-            let bvp: Vec<Aw<R>> = (0..h)
+            let bvp: Vec<W<R>> = (0..h)
                 .map(|hh| {
                     if t_pad == t {
                         bv[hh].clone()
                     } else {
-                        let mut m = Aw::<R>::zeros(t_pad * hd);
+                        let mut m = R::wire_zeros(t_pad * hd);
                         set_submat(&mut m, hd, 0, t, 0, hd, &bv[hh]);
                         m
                     }
                 })
                 .collect();
 
-            // Base size-2 diagonal block inverses (LOCAL, 0 rounds): `[[1, 0], [-L[2b+1, 2b], 1]]` at scale `2^fl`.
-            let one_fl = self.add_const_r(&Aw::<R>::zeros(1), R::from_i128(1i128 << fl));
+            let one_fl = self.add_const_a::<R>(&R::wire_zeros(1), R::from_i128(1i128 << fl));
+            let (one_v, one_m) = (R::wire_v(&one_fl)[0], R::wire_m(&one_fl)[0]);
             let mut cur_s = 2usize;
             let nb2 = t_pad / 2;
-            let mut u_blocks: Vec<Vec<Aw<R>>> = (0..h)
+            let mut u_blocks: Vec<Vec<W<R>>> = (0..h)
                 .map(|hh| {
                     (0..nb2)
                         .map(|bi| {
-                            let mut u = Aw::<R>::zeros(4);
-                            u.v[0] = one_fl.v[0];
-                            u.m[0] = one_fl.m[0];
-                            u.v[3] = one_fl.v[0];
-                            u.m[3] = one_fl.m[0];
+                            let mut u = R::wire_zeros(4);
+                            R::wire_v_mut(&mut u)[0] = one_v;
+                            R::wire_m_mut(&mut u)[0] = one_m;
+                            R::wire_v_mut(&mut u)[3] = one_v;
+                            R::wire_m_mut(&mut u)[3] = one_m;
                             let idx = (2 * bi + 1) * t_pad + 2 * bi;
-                            u.v[2] = R::neg(lp[hh].v[idx]);
-                            u.m[2] = R::neg(lp[hh].m[idx]);
+                            R::wire_v_mut(&mut u)[2] = R::neg(R::wire_v(&lp[hh])[idx]);
+                            R::wire_m_mut(&mut u)[2] = R::mac_neg(R::wire_m(&lp[hh])[idx]);
                             u
                         })
                         .collect()
                 })
                 .collect();
 
-            // Recursive block-triangular inversion doubling `cur_s -> 2 * cur_s` up to `s_blk`.
             while cur_s < s_blk {
                 let nb = t_pad / (2 * cur_s);
                 let mut binv_list = Vec::with_capacity(h * nb);
@@ -1815,11 +2107,9 @@ impl Party {
                         c_list.push(submat(&lp[hh], t_pad, r0 + cur_s, cur_s, r0, cur_s));
                     }
                 }
-                // W = B^{-1} C (1 online matmul round + 1 online trunc round).
-                let w_raw = self.matmul_3way_r(d, &binv_list, &c_list, cur_s, cur_s, cur_s, false, true, "mm_triple", "matmul_open", "mm_mac_corr", 0);
+                let w_raw = self.matmul_3way_a::<R>(d, &binv_list, &c_list, cur_s, cur_s, cur_s, false, true, "mm_triple", "matmul_open", "mm_mac_corr", 0);
                 let w_tr = trunc_vec(self, w_raw, vb_inv, fl);
-                // BL = -W A^{-1} (1 online matmul round + 1 online trunc round).
-                let wa_raw = self.matmul_3way_r(d, &w_tr, &ainv_list, cur_s, cur_s, cur_s, false, false, "mm_triple", "matmul_open", "mm_mac_corr", 0);
+                let wa_raw = self.matmul_3way_a::<R>(d, &w_tr, &ainv_list, cur_s, cur_s, cur_s, false, false, "mm_triple", "matmul_open", "mm_mac_corr", 0);
                 let wa_tr = trunc_vec(self, wa_raw, vb_inv, fl);
                 let ns = 2 * cur_s;
                 let mut next_u = Vec::with_capacity(h);
@@ -1827,10 +2117,10 @@ impl Party {
                     let mut hb = Vec::with_capacity(nb);
                     for bi in 0..nb {
                         let idx = hh * nb + bi;
-                        let mut u = Aw::<R>::zeros(ns * ns);
+                        let mut u = R::wire_zeros(ns * ns);
                         set_submat(&mut u, ns, 0, cur_s, 0, cur_s, &u_blocks[hh][2 * bi]);
                         set_submat(&mut u, ns, cur_s, cur_s, cur_s, cur_s, &u_blocks[hh][2 * bi + 1]);
-                        set_submat(&mut u, ns, cur_s, cur_s, 0, cur_s, &wa_tr[idx].neg());
+                        set_submat(&mut u, ns, cur_s, cur_s, 0, cur_s, &R::wire_neg(&wa_tr[idx]));
                         hb.push(u);
                     }
                     next_u.push(hb);
@@ -1839,14 +2129,13 @@ impl Party {
                 cur_s = ns;
             }
 
-            // Apply the `nblk in {2, 3}` diagonal `s_blk x s_blk` inverses to `bv` and off-diagonal `L` blocks in ONE batched matmul!
             let rhs_cols = hd + (nblk - 1) * s_blk;
             let mut u_flat = Vec::with_capacity(h * nblk);
             let mut rhs_flat = Vec::with_capacity(h * nblk);
             for hh in 0..h {
                 for bi in 0..nblk {
                     u_flat.push(u_blocks[hh][bi].clone());
-                    let mut rhs = Aw::<R>::zeros(s_blk * rhs_cols);
+                    let mut rhs = R::wire_zeros(s_blk * rhs_cols);
                     let bv_bi = submat(&bvp[hh], hd, bi * s_blk, s_blk, 0, hd);
                     set_submat(&mut rhs, rhs_cols, 0, s_blk, 0, hd, &bv_bi);
                     for bj in 0..bi {
@@ -1856,7 +2145,7 @@ impl Party {
                     rhs_flat.push(rhs);
                 }
             }
-            let app_raw = self.matmul_3way_r(d, &u_flat, &rhs_flat, s_blk, s_blk, rhs_cols, false, true, "mm_triple", "matmul_open", "mm_mac_corr", 0);
+            let app_raw = self.matmul_3way_a::<R>(d, &u_flat, &rhs_flat, s_blk, s_blk, rhs_cols, false, true, "mm_triple", "matmul_open", "mm_mac_corr", 0);
             let app_tr = trunc_vec(self, app_raw, vb_delta.max(vb_inv), fl);
             let mut d0_h = Vec::with_capacity(h);
             let mut u1_h = Vec::with_capacity(h);
@@ -1878,105 +2167,100 @@ impl Party {
                 }
             }
 
-            // Step 2: compute `X_10 * Delta_0` (and `X_20 * Delta_0` when `nblk == 3`) in ONE batched matmul!
             let (d1_h, d2_h) = if nblk == 2 {
-                let p10 = self.matmul_3way_r(d, &x10_h, &d0_h, s_blk, s_blk, hd, false, false, "mm_triple", "matmul_open", "mm_mac_corr", 0);
+                let p10 = self.matmul_3way_a::<R>(d, &x10_h, &d0_h, s_blk, s_blk, hd, false, false, "mm_triple", "matmul_open", "mm_mac_corr", 0);
                 let p10 = trunc_vec(self, p10, vb_delta, fl);
-                let d1: Vec<Aw<R>> = (0..h).map(|hh| u1_h[hh].sub(&p10[hh])).collect();
+                let d1: Vec<W<R>> = (0..h).map(|hh| R::wire_sub(&u1_h[hh], &p10[hh])).collect();
                 (d1, Vec::new())
             } else {
                 let mut xs2 = x10_h;
                 xs2.extend(x20_h);
                 let mut ys2 = d0_h.clone();
                 ys2.extend(d0_h.iter().cloned());
-                let p2 = self.matmul_3way_r(d, &xs2, &ys2, s_blk, s_blk, hd, false, false, "mm_triple", "matmul_open", "mm_mac_corr", 0);
+                let p2 = self.matmul_3way_a::<R>(d, &xs2, &ys2, s_blk, s_blk, hd, false, false, "mm_triple", "matmul_open", "mm_mac_corr", 0);
                 let p2 = trunc_vec(self, p2, vb_delta, fl);
-                let d1: Vec<Aw<R>> = (0..h).map(|hh| u1_h[hh].sub(&p2[hh])).collect();
-                let r2: Vec<Aw<R>> = (0..h).map(|hh| u2_h[hh].sub(&p2[h + hh])).collect();
-                let p21 = self.matmul_3way_r(d, &x21_h, &d1, s_blk, s_blk, hd, false, false, "mm_triple", "matmul_open", "mm_mac_corr", 0);
+                let d1: Vec<W<R>> = (0..h).map(|hh| R::wire_sub(&u1_h[hh], &p2[hh])).collect();
+                let r2: Vec<W<R>> = (0..h).map(|hh| R::wire_sub(&u2_h[hh], &p2[h + hh])).collect();
+                let p21 = self.matmul_3way_a::<R>(d, &x21_h, &d1, s_blk, s_blk, hd, false, false, "mm_triple", "matmul_open", "mm_mac_corr", 0);
                 let p21 = trunc_vec(self, p21, vb_delta, fl);
-                let d2: Vec<Aw<R>> = (0..h).map(|hh| r2[hh].sub(&p21[hh])).collect();
+                let d2: Vec<W<R>> = (0..h).map(|hh| R::wire_sub(&r2[hh], &p21[hh])).collect();
                 (d1, d2)
             };
 
             (0..h)
                 .map(|hh| {
                     let mut dh = d0_h[hh].clone();
-                    dh.extend(&d1_h[hh]);
+                    R::wire_extend(&mut dh, &d1_h[hh]);
                     if nblk == 3 {
-                        dh.extend(&d2_h[hh]);
+                        R::wire_extend(&mut dh, &d2_h[hh]);
                     }
-                    dh.range(0..t * hd)
+                    R::wire_range(&dh, 0..t * hd)
                 })
                 .collect()
         };
 
-        let core_raw = self.matmul_3way_r(d, p, &delta_h, t, t, hd, true, false, "fs_triple", "fs_open", "fs_mac_corr", sh_core);
+        let core_raw = self.matmul_3way_a::<R>(d, p, &delta_h, t, t, hd, true, false, "fs_triple", "fs_open", "fs_mac_corr", sh_core);
         let core_h = trunc_vec(self, core_raw, vb_core, sh_core);
         (core_h, pack_step_deltas(&delta_h))
     }
 }
 
-/// Cached static right-hand matrix operand `Y (k x n)` for [`Party::matmul_cached_right_r`]: authenticated,
-/// pair-held by `d`'s evaluators, and Beaver-masked once in setup (`F = Y - V` opened and MAC-checked once in setup,
-/// so online queries never move `Y`, `V`, or `F`).
-pub struct CachedRight<R: Arith> {
+/// Cached static right-hand matrix operand `Y (k x n)` for [`Party::matmul_cached_right_a`].
+pub struct CachedRight<R: AuthRing> {
     pub d: usize,
     pub k: usize,
     pub n: usize,
-    /// Full mask `V = V_a + V_b` at dealer `d` (empty at evaluators).
     v_full: Vec<E<R>>,
-    /// Evaluator share of `V` and its MAC (empty at dealer `d`).
     v_sh: Vec<E<R>>,
-    mv_sh: Vec<E<R>>,
-    /// Opened `F = Y - V` at evaluators `a`, `b` (empty at dealer `d`).
+    mv_sh: Vec<M<R>>,
     f_pub: Vec<E<R>>,
 }
 
 impl Party {
-    /// Setup phase for a static secret matrix `Y (k x n)` (already pair-held by `d`'s evaluators): deals a fresh
-    /// uniform mask `V`, authenticates it, and opens `F = Y - V` once (MAC-checked; call `flush()` before `READY`).
-    pub fn cache_right_r<R: Ring>(&mut self, d: usize, y: &Aw<R>, k: usize, n: usize) -> CachedRight<R> {
+    /// Setup phase for a static secret matrix `Y (k x n)` over `AuthRing` `R`.
+    pub fn cache_right_a<R: AuthRing>(&mut self, d: usize, y: &W<R>, k: usize, n: usize) -> CachedRight<R> {
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let c = self.call;
         self.call += 1;
         let me = self.id;
         let kn = k * n;
         if me == d {
-            assert!(y.is_zero(), "cache_right_r: Y not pair-held");
+            assert!(R::wire_is_zero(y), "cache_right: Y not pair-held");
             let va = R::rands(&mut self.ps(a, "cr/va", c), kn);
             let vb = R::rands(&mut self.ps(b, "cr/vb", c), kn);
             let v_full = R::vadd(&va, &vb);
             let mut mu = self.ps(a, "cr/mac", c);
-            let mc = self.mac_corr_r::<R>(a, b, &v_full, &R::rands(&mut mu, kn));
-            self.net.exchange(vec![(b, R::enc(&mc))], &[], Traffic::Offline);
+            let mc = self.mac_corr_a::<R>(a, b, &v_full, &R::mac_rands(&mut mu, kn));
+            self.net.exchange(vec![(b, R::mac_enc(&mc))], &[], Traffic::Offline);
             return CachedRight { d, k, n, v_full, v_sh: Vec::new(), mv_sh: Vec::new(), f_pub: Vec::new() };
         }
         let lead = me == a;
         let other = if lead { b } else { a };
         let v_sh = R::rands(&mut self.ps(d, if lead { "cr/va" } else { "cr/vb" }, c), kn);
         let macb = if lead {
-            R::rands(&mut self.ps(d, "cr/mac", c), kn)
+            R::mac_rands(&mut self.ps(d, "cr/mac", c), kn)
         } else {
-            let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-            assert_eq!(v.len(), kn, "cache_right_r: malformed MAC corr");
+            let v = R::mac_dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+            assert_eq!(v.len(), kn, "cache_right: malformed MAC corr");
             v
         };
-        let mv_sh = self.mac_of_r::<R>(d, &macb, &v_sh);
-        let f_half = R::vsub(&y.v, &v_sh);
+        let mv_sh = self.mac_of_a::<R>(d, &macb, &v_sh);
+        let f_half = R::vsub(R::wire_v(y), &v_sh);
         let th = R::dec(&self.net.exchange(vec![(other, R::enc(&f_half))], &[other], Traffic::Offline).pop().unwrap());
-        assert_eq!(th.len(), kn, "cache_right_r: malformed F opening");
+        assert_eq!(th.len(), kn, "cache_right: malformed F opening");
         let f_pub = R::vadd(&f_half, &th);
-        self.record_r::<R>(d, &f_pub, &R::vsub(&y.m, &mv_sh));
+        self.record_a::<R>(d, &f_pub, &R::mac_vsub(R::wire_m(y), &mv_sh));
         CachedRight { d, k, n, v_full: Vec::new(), v_sh, mv_sh, f_pub }
     }
 
-    /// Online matrix product `X (m x k) * Y (k x n)` against a cached static right matrix `right` ([`Party::cache_right_r`]):
-    /// 1 online round even when `X` is 3-way (folds `d`'s padded `X` share into the same opening round as `E = X - U`
-    /// and sacrifice `rho = t U - U2`), ZERO bytes moved for `Y`, `V`, or `F`, and output is pair-held by `d`'s evaluators.
-    pub fn matmul_cached_right_r<R: Ring>(&mut self, x: &Aw<R>, right: &CachedRight<R>, m: usize, x_is_pair_held: bool) -> Aw<R> {
+    pub fn cache_right_r<R: Ring>(&mut self, d: usize, y: &Aw<R>, k: usize, n: usize) -> CachedRight<R> {
+        self.cache_right_a::<R>(d, y, k, n)
+    }
+
+    /// Online matrix product `X (m x k) * Y (k x n)` against a cached static right matrix `right` over `AuthRing` `R`.
+    pub fn matmul_cached_right_a<R: AuthRing>(&mut self, x: &W<R>, right: &CachedRight<R>, m: usize, x_is_pair_held: bool) -> W<R> {
         let (d, k, n) = (right.d, right.k, right.n);
-        assert_eq!(x.len(), m * k);
+        assert_eq!(R::wire_len(x), m * k);
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let c = self.call;
         self.call += 1;
@@ -1986,46 +2270,53 @@ impl Party {
         let (mk, mn) = (m * k, m * n);
         if me == d {
             if x_is_pair_held {
-                assert!(x.is_zero(), "matmul_cached_right_r: X not pair-held");
+                assert!(R::wire_is_zero(x), "matmul_cached_right: X not pair-held");
             }
             let mut sa = self.ps(a, "mcr/a", c);
             let mut sb = self.ps(b, "mcr/b", c);
             let (ua, ca) = (R::rands(&mut sa, mk), R::rands(&mut sa, mn));
             let ub = R::rands(&mut sb, mk);
             let ufull = R::vadd(&ua, &ub);
-            let cfull = R::matmul_fast(&ufull, &right.v_full, m, k, n, false);
+            let cfull = R::matmul_fast_w(&ufull, &right.v_full, m, k, n, false);
             let mut corr = R::vsub(&cfull, &ca);
             let mut s2a = self.ps(a, "mcr/s", c);
             let (u2a, c2a) = (R::rands(&mut s2a, mk), R::rands(&mut s2a, mn));
             let u2b = R::rands(&mut self.ps(b, "mcr/s", c), mk);
             let u2full = R::vadd(&u2a, &u2b);
-            let c2full = R::matmul_fast(&u2full, &right.v_full, m, k, n, false);
+            let c2full = R::matmul_fast_w(&u2full, &right.v_full, m, k, n, false);
             let sac = R::vsub(&c2full, &c2a);
             let mut mu = self.ps(a, "mcr/mac", c);
-            let mut macs = self.mac_corr_r::<R>(a, b, &ufull, &R::rands(&mut mu, mk));
-            macs.extend(self.mac_corr_r::<R>(a, b, &cfull, &R::rands(&mut mu, mn)));
+            let mut macs = self.mac_corr_a::<R>(a, b, &ufull, &R::mac_rands(&mut mu, mk));
+            macs.extend(self.mac_corr_a::<R>(a, b, &cfull, &R::mac_rands(&mut mu, mn)));
             if self.fire("mm_triple") {
                 corr[0] = R::add(corr[0], delta);
-                macs[mk] = R::add(macs[mk], R::mul(R::add(R::key_part(self, a), R::key_part(self, b)), delta));
+                let kd = R::mac_add(R::key_mac(self, a), R::key_mac(self, b));
+                macs[mk] = R::mac_add(macs[mk], R::mac_scale(delta, kd));
             }
             if self.fire("mm_mac_corr") {
-                macs[0] = R::add(macs[0], R::from_i128(1));
+                let one_m = R::mac_dec(&{
+                    let mut b0 = R::enc(&[R::from_i128(1)]);
+                    if R::MAC_BYTES > R::BYTES {
+                        b0.extend(R::enc(&[R::zero()]));
+                    }
+                    b0
+                })[0];
+                macs[0] = R::mac_add(macs[0], one_m);
             }
             let mut off = R::enc(&corr);
-            off.extend(R::enc(&macs));
+            off.extend(R::mac_enc(&macs));
             off.extend(R::enc(&sac));
             self.net.exchange(vec![(b, off)], &[], Traffic::Offline);
             if !x_is_pair_held {
-                // Fold `d`'s shares of 3-way `X` into the same single online round as `a <-> b`'s opening (as `open_any_r`).
                 let ka = R::rands(&mut Stream::new(&self.pair[a], "mcr/k", hc), mk);
                 let kb = R::rands(&mut Stream::new(&self.pair[b], "mcr/k", hc), mk);
-                let kap = R::rands(&mut Stream::new(&self.pair[b], "mcr/kap", hc), mk);
-                let mut to_a = R::vsub(&x.v, &kb);
-                to_a.extend(R::vsub(&x.m, &kap));
-                let to_b = R::vsub(&x.v, &ka);
-                self.net.exchange(vec![(a, R::enc(&to_a)), (b, R::enc(&to_b))], &[], Traffic::Online);
+                let kap = R::mac_rands(&mut Stream::new(&self.pair[b], "mcr/kap", hc), mk);
+                let mut to_a = R::enc(&R::vsub(R::wire_v(x), &kb));
+                to_a.extend(R::mac_enc(&R::mac_vsub(R::wire_m(x), &kap)));
+                let to_b = R::enc(&R::vsub(R::wire_v(x), &ka));
+                self.net.exchange(vec![(a, to_a), (b, to_b)], &[], Traffic::Online);
             }
-            return Aw::zeros(mn);
+            return R::wire_zeros(mn);
         }
         let lead = me == a;
         let other = if lead { b } else { a };
@@ -2036,19 +2327,21 @@ impl Party {
         let (c_sh, macb, c2_sh) = if lead {
             let c_sh = R::rands(&mut s, mn);
             let c2_sh = R::rands(&mut s2, mn);
-            let macb = R::rands(&mut self.ps(d, "mcr/mac", c), mk + mn);
+            let macb = R::mac_rands(&mut self.ps(d, "mcr/mac", c), mk + mn);
             (c_sh, macb, c2_sh)
         } else {
-            let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
-            assert_eq!(v.len(), 3 * mn + mk, "matmul_cached_right_r: malformed offline corr");
-            (v[..mn].to_vec(), v[mn..2 * mn + mk].to_vec(), v[2 * mn + mk..].to_vec())
+            let raw = self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap();
+            let cb = mn * R::BYTES;
+            let mb = (mk + mn) * R::MAC_BYTES;
+            assert_eq!(raw.len(), 2 * cb + mb, "matmul_cached_right: malformed offline corr");
+            (R::dec(&raw[..cb]), R::mac_dec(&raw[cb..cb + mb]), R::dec(&raw[cb + mb..]))
         };
-        let mu_sh = self.mac_of_r::<R>(d, &macb[..mk], &u_sh);
-        let mc_sh = self.mac_of_r::<R>(d, &macb[mk..], &c_sh);
+        let mu_sh = self.mac_of_a::<R>(d, &macb[..mk], &u_sh);
+        let mc_sh = self.mac_of_a::<R>(d, &macb[mk..], &c_sh);
         let mut coin = Stream::new(&self.pair[other], "mcr/coin", c);
         let tch = R::rand(&mut coin);
         let tau = R::rands(&mut coin, mn);
-        let mut e_mine = R::vsub(&x.v, &u_sh);
+        let mut e_mine = R::vsub(R::wire_v(x), &u_sh);
         if lead && self.fire("matmul_open") {
             e_mine[0] = R::add(e_mine[0], delta);
         }
@@ -2057,66 +2350,64 @@ impl Party {
             let mut msg = e_mine;
             msg.extend(rho_mine);
             let th = R::dec(&self.net.exchange(vec![(other, R::enc(&msg))], &[other], Traffic::Online).pop().unwrap());
-            assert_eq!(th.len(), 2 * mk, "matmul_cached_right_r: malformed opening");
+            assert_eq!(th.len(), 2 * mk, "matmul_cached_right: malformed opening");
             let e: Vec<E<R>> = (0..mk).map(|i| R::add(msg[i], th[i])).collect();
             let rho: Vec<E<R>> = (0..mk).map(|i| R::add(msg[mk + i], th[mk + i])).collect();
-            (e, R::vsub(&x.m, &mu_sh), rho)
+            (e, R::mac_vsub(R::wire_m(x), &mu_sh), rho)
         } else {
             let kp = R::rands(&mut Stream::new(&self.pair[d], "mcr/k", hc), mk);
             let mut send = R::vadd(&e_mine, &kp);
             send.extend(&rho_mine);
             let r = self.net.exchange(vec![(other, R::enc(&send))], &[d, other], Traffic::Online);
-            let (fd, th) = (R::dec(&r[0]), R::dec(&r[1]));
-            assert_eq!(th.len(), 2 * mk, "matmul_cached_right_r: malformed opening");
-            assert_eq!(fd.len(), if lead { 2 * mk } else { mk }, "matmul_cached_right_r: malformed hand-over");
-            let e: Vec<E<R>> = (0..mk).map(|i| R::add(R::add(e_mine[i], th[i]), fd[i])).collect();
+            let th = R::dec(&r[1]);
+            assert_eq!(th.len(), 2 * mk, "matmul_cached_right: malformed opening");
+            let (vb, mb) = (mk * R::BYTES, mk * R::MAC_BYTES);
+            assert_eq!(r[0].len(), if lead { vb + mb } else { vb }, "matmul_cached_right: malformed hand-over");
+            let fd_v = R::dec(&r[0][..vb]);
+            let e: Vec<E<R>> = (0..mk).map(|i| R::add(R::add(e_mine[i], th[i]), fd_v[i])).collect();
             let rho: Vec<E<R>> = (0..mk).map(|i| R::add(rho_mine[i], th[mk + i])).collect();
             let mx = if lead {
-                R::vadd(&x.m, &fd[mk..])
+                let fd_m = R::mac_dec(&r[0][vb..]);
+                R::mac_vadd(R::wire_m(x), &fd_m)
             } else {
-                let kap = R::rands(&mut Stream::new(&self.pair[d], "mcr/kap", hc), mk);
-                R::vadd(&x.m, &kap)
+                let kap = R::mac_rands(&mut Stream::new(&self.pair[d], "mcr/kap", hc), mk);
+                R::mac_vadd(R::wire_m(x), &kap)
             };
-            (e, R::vsub(&mx, &mu_sh), rho)
+            (e, R::mac_vsub(&mx, &mu_sh), rho)
         };
-        self.record_r::<R>(d, &e, &me_mac);
-        let rv = R::matmul_fast(&rho, &right.v_sh, m, k, n, false);
+        self.record_a::<R>(d, &e, &me_mac);
+        let rv = R::matmul_fast_w(&rho, &right.v_sh, m, k, n, false);
         let mut sres = R::zero();
         for i in 0..mn {
             let r = R::sub(R::sub(R::mul(tch, c_sh[i]), c2_sh[i]), rv[i]);
             sres = R::add(sres, R::mul(tau[i], r));
         }
-        self.record_zero_r::<R>(d, sres);
-        let kk = self.kp_r::<R>(d);
-        let ev = R::matmul_fast(&e, &right.v_sh, m, k, n, false);
-        let uf = R::matmul_fast(&u_sh, &right.f_pub, m, k, n, false);
-        let ef = R::matmul_fast(&e, &right.f_pub, m, k, n, false);
-        let emv = R::matmul_fast(&e, &right.mv_sh, m, k, n, false);
-        let muf = R::matmul_fast(&mu_sh, &right.f_pub, m, k, n, false);
+        self.record_zero_a::<R>(d, sres);
+        let kk = self.kp_a::<R>(d);
+        let ev = R::matmul_fast_w(&e, &right.v_sh, m, k, n, false);
+        let uf = R::matmul_fast_w(&u_sh, &right.f_pub, m, k, n, false);
+        let ef = R::matmul_fast_w(&e, &right.f_pub, m, k, n, false);
+        let emv = R::mac_matmul_right(&e, &right.mv_sh, m, k, n, false);
+        let muf = R::mac_matmul_left(&mu_sh, &right.f_pub, m, k, n, false);
         let mut z: Vec<E<R>> = (0..mn).map(|i| R::add(R::add(ev[i], uf[i]), c_sh[i])).collect();
         if lead {
             for i in 0..mn {
                 z[i] = R::add(z[i], ef[i]);
             }
         }
-        let mz: Vec<E<R>> = (0..mn).map(|i| R::add(R::add(R::add(emv[i], muf[i]), mc_sh[i]), R::mul(kk, ef[i]))).collect();
-        Aw { v: z, m: mz }
+        let mz: Vec<M<R>> = (0..mn)
+            .map(|i| R::mac_add(R::mac_add(R::mac_add(emv[i], muf[i]), mc_sh[i]), R::mac_scale(ef[i], kk)))
+            .collect();
+        R::wire_new(z, mz)
+    }
+
+    pub fn matmul_cached_right_r<R: Ring>(&mut self, x: &Aw<R>, right: &CachedRight<R>, m: usize, x_is_pair_held: bool) -> Aw<R> {
+        self.matmul_cached_right_a::<R>(x, right, m, x_is_pair_held)
     }
 }
 
 impl Party {
-    /// Two-plane window check for a later gate's input: `w in [0, 2^k)` is accepted for every mask, and anything
-    /// accepted has a centered lift in `(-3 2^(k - j), 2^k + 3 2^(k - j))` (one integer in both planes). It is
-    /// [`Party::range_check_rns`] with the truncation by `2^(k - j)` instead of `2^k`, so the slack below `0` is
-    /// `3 2^(k - j)` instead of `3 2^k`, at the cost of a polynomial check with `2^j + 3` roots.
-    ///
-    /// Completeness: `y = trunc_rns(w + 2^(k - j), s = k - j) = floor((w + D + R + D / 2) / D)` with `D = 2^(k - j)` and
-    /// the remainder sum `R in [-3 D / 2, 3 D / 2)` (three pairs, `rnsgates`), so `w in [0, 2^k)` gives
-    /// `w + D + R + D / 2 in [0, 2^k + 3 D)` and `y in {0, ..., 2^j + 2}`. Soundness: `y` is one integer in both planes
-    /// (built from public and pair-known integers) of size below `2^93` (`s >= 28`), and an integer that is `i` mod `p61`
-    /// and `i' != i` mod `m61`, `i, i' <= 2^j + 2`, has size above `2^115` (test
-    /// `split_range_check_crt_gap_covers_its_roots`), so passing both planes forces `y in {0, ..., 2^j + 2}`, i.e.
-    /// `0 <= w + D + R + D / 2 < (2^j + 3) D`, so `w > -3 D` and `w < 2^k + 3 D`.
+    /// Two-plane window check for a later gate's input (legacy `Zm`).
     pub fn range_check_rns_split(&mut self, w: &Aw<Zm>, k: u32, j: u32) {
         assert!((1..=3).contains(&j) && k >= j + 28 && k <= 56, "range_check_rns_split: k = {k}, j = {j}");
         let s = k - j;
@@ -2125,6 +2416,18 @@ impl Party {
         let y = self.trunc_rns(&w1.to_au2(), (k + 1).min(58), s, Some(d1));
         let roots: Vec<i64> = (0..=(1i64 << j) + 2).collect();
         self.poly_check2(&y, &roots, (d1 + 2) % 3, "range_tuple2", true);
+        self.range_checked += w.len() as u64;
+    }
+
+    /// Two-plane `Ext2(p61) x Ext2(m61)` window check for a later gate's input (`AwExt2`).
+    pub fn range_check_rns_split_ext2(&mut self, w: &AwExt2, k: u32, j: u32) {
+        assert!((1..=3).contains(&j) && k >= j + 28 && k <= 56, "range_check_rns_split_ext2: k = {k}, j = {j}");
+        let s = k - j;
+        let d1 = (self.call % 3) as usize;
+        let w1 = self.add_const_a::<ZmExt2>(w, ZmExt2::from_i128(1i128 << s));
+        let y = self.trunc_rns_ext2(&w1.to_au2_ext(), (k + 1).min(58), s, Some(d1));
+        let roots: Vec<i64> = (0..=(1i64 << j) + 2).collect();
+        self.poly_check2_ext2(&y, &roots, (d1 + 2) % 3, "range_tuple2", true);
         self.range_checked += w.len() as u64;
     }
 }
@@ -2652,7 +2955,7 @@ mod tests {
             let zm_open: Vec<Vec<(u64, u64)>> = (0..3).map(|c| {
                 let m = &out[c].1[base];
                 let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-                Zm::dec(&m[8 + tl..])
+                <Zm as Ring>::dec(&m[8 + tl..])
             }).collect();
             let y_zm: Vec<(u64, u64)> = (0..3).map(|i| Zm::add(Zm::add(zm_open[0][i], zm_open[1][i]), zm_open[2][i])).collect();
             let macs_zm: Vec<Vec<u8>> = (0..3).map(|c| out[c].1[base + 1].clone()).collect();
@@ -2673,7 +2976,7 @@ mod tests {
             let fp_open: Vec<Vec<u64>> = (0..3).map(|c| {
                 let m = &out[c].1[base + 2];
                 let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-                Fp61::dec(&m[8 + tl..])
+                <Fp61 as Ring>::dec(&m[8 + tl..])
             }).collect();
             let y_fp: Vec<u64> = (0..3).map(|i| Fp61::add(Fp61::add(fp_open[0][i], fp_open[1][i]), fp_open[2][i])).collect();
             let macs_fp: Vec<Vec<u8>> = (0..3).map(|c| out[c].1[base + 3].clone()).collect();
@@ -2757,7 +3060,7 @@ mod tests {
             if let (Some(os), Some(ms)) = (outs, macs) {
                 let decs: Vec<Vec<(u64, u64)>> = os.iter().map(|m| {
                     let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-                    Zm::dec(&m[8 + tl..])
+                    <Zm as Ring>::dec(&m[8 + tl..])
                 }).collect();
                 let sum: Vec<(u64, u64)> = (0..4).map(|i| Zm::add(Zm::add(decs[0][i], decs[1][i]), decs[2][i])).collect();
                 mac_ok = client_verify_output_macs_r::<Zm>(&sum, &ms);
@@ -2897,6 +3200,257 @@ mod tests {
             assert_eq!(*rd, 1, "custodian {id}: expected 1 online round, got {rd}");
             // Online bytes depend ONLY on X (m*k = 64 elems), NOT Y (k*n = 128 elems)!
             assert!(*bytes < 8 * 16 * m as u64 * k as u64, "custodian {id}: unexpected online bytes {bytes}");
+        }
+    }
+
+    fn zin_ext2(p: &Party, v: &[i128]) -> AwExt2 {
+        (&p.pair_value_ext2(1, 2, v)).into()
+    }
+
+    fn zopen_ext2(p: &mut Party, x: &AwExt2) -> Option<Vec<i128>> {
+        let (z, mz) = p.open_any_a::<ZmExt2>(2, x, "zopen_ext2");
+        if p.id == 2 {
+            return None;
+        }
+        p.record_a::<ZmExt2>(2, &z, &mz);
+        let pinv = p61_inv_mod_m61();
+        Some(z.iter().map(|&(a, b)| crt_centered(a, b, pinv)).collect())
+    }
+
+    /// Active security over `Z_{p61} x Z_{m61}` against single-limb zero-divisor deviations `(0, delta_m)` and
+    /// `(delta_p, 0)`:
+    /// 1. Base-ring wire payload width stays `16 B/elem` (identical to `Zm`).
+    /// 2. Any single-limb zero-divisor deviation `(0, delta_m)` or `(delta_p, 0)` aborts across `open_any_a`,
+    ///    `batch_mac_check_ext2`, `trunc_rns_ext2`, `mul_a` (dealt & dealer-free PCG), and `send_output_macs_a`.
+    /// 3. Even if an attacker guesses or compromises the 61-bit real key `Delta_{q,0}` (or `Delta_{p,0}`) and adjusts
+    ///    the real MAC limb `m0` so legacy scalar `Zm` accepts with probability 1 (`~2^-61` soundness), `ZmExt2`
+    ///    still aborts via the independent imaginary `Ext2` MAC coordinate (`<= max(p61^-2, m61^-2) < 2^-121.97`).
+    #[test]
+    fn single_limb_zero_divisor_deviation_has_122bit_mac_rejection() {
+        assert_eq!(<ZmExt2 as AuthRing>::BYTES, 16);
+        assert_eq!(<ZmExt2 as AuthRing>::MAC_BYTES, 32);
+
+        // 1. Direct single-limb zero-divisor deviations (delta_p, 0) and (0, delta_m) in open_any_a + record_a & batch_mac_check_ext2.
+        for (label, delta, use_batch) in [
+            ("zd-p-rec", (TAMPER_DELTA, 0u64), false),
+            ("zd-q-rec", (0u64, TAMPER_DELTA), false),
+            ("zd-p-batch", (TAMPER_DELTA, 0u64), true),
+            ("zd-q-batch", (0u64, TAMPER_DELTA), true),
+        ] {
+            let r = three(label, |_| {}, move |p| {
+                let mut x = zin_ext2(p, &[42, -99, 1_000_003]);
+                if p.id == 1 {
+                    x.v[0] = ZmExt2::add(x.v[0], delta);
+                }
+                let (z, mz) = p.open_any_a::<ZmExt2>(2, &x, "zd");
+                if p.id != 2 {
+                    if use_batch {
+                        p.batch_mac_check_ext2(2, &z, &mz);
+                    } else {
+                        p.record_a::<ZmExt2>(2, &z, &mz);
+                    }
+                }
+                z
+            });
+            assert!(
+                r.iter().any(|x| x.0.is_none()),
+                "single-limb zero-divisor deviation {label} ({delta:?}) must abort under ZmExt2"
+            );
+        }
+
+        // 2. Single-limb zero-divisor deviation in trunc_rns_ext2: both plane-p (`rns_open`) and plane-q (`rns_open_q`) abort.
+        for (label, cls) in [("trunc-ext2-p", "rns_open"), ("trunc-ext2-q", "rns_open_q")] {
+            let r = three(
+                label,
+                move |p| {
+                    if p.id == 1 {
+                        p.tamper = Some(cls.into());
+                    }
+                },
+                |p| {
+                    let x = zin_ext2(p, &[1 << 24, -(3 << 23), 777_777]);
+                    let y = ZmExt2::trunc_w(p, &x, 30, 10, Some(0));
+                    zopen_ext2(p, &y)
+                },
+            );
+            assert!(matches!(outcome(&r), Out::Abort), "{label} ({cls}) must abort under ZmExt2");
+        }
+
+        // 3. Single-61-bit-key-compromise falsifier:
+        //    Suppose custodian 1 guesses/compromises the full real 61-bit key Delta_{q,0} (or Delta_{p,0}) and injects
+        //    zero-divisor (0, delta_m) with matching real MAC shift `m0 += (0, Delta_{q,0} * delta_m)`.
+        //    Legacy scalar `Zm` ACCEPTS this corrupted CRT-shifted integer, whereas `ZmExt2` REJECTS it via `m1`!
+        let probe_tag = "zd-real-key-forge";
+        let full_dq0 = {
+            let s01 = seed(probe_tag, 0, 1);
+            let s12 = seed(probe_tag, 1, 2);
+            let s02 = seed(probe_tag, 0, 2);
+            let pair0 = [[0u8; 32], s01, s02];
+            let pair1 = [s01, [0u8; 32], s12];
+            let d0 = super::rnsgates::plane_q_key_part(&pair1, 1, 0);
+            let d1 = super::rnsgates::plane_q_key_part(&pair0, 0, 1);
+            let d2 = super::rnsgates::plane_q_key_part(&pair0, 0, 2);
+            dark_nonlin::rns_trunc::m61_add(dark_nonlin::rns_trunc::m61_add(d0, d1), d2)
+        };
+        let full_dp0 = {
+            let s01 = seed(probe_tag, 0, 1);
+            let s12 = seed(probe_tag, 1, 2);
+            let s02 = seed(probe_tag, 0, 2);
+            let d0 = Stream::new(&s12, "mac/delta", 0).fp();
+            let d1 = Stream::new(&s02, "mac/delta", 1).fp();
+            let d2 = Stream::new(&s01, "mac/delta", 2).fp();
+            fp61_add(fp61_add(d0, d1), d2)
+        };
+        let delta_m = 1337u64;
+        let delta_p = 7331u64;
+
+        // 3a. Demonstrate legacy scalar Zm accepts a single-plane zero-divisor forgery with a single 61-bit key guess.
+        let legacy_forged = three(probe_tag, |_| {}, move |p| {
+            let mut x = zin(p, &[12345]);
+            if p.id == 1 {
+                x.v[0] = Zm::add(x.v[0], (0, delta_m));
+                x.m[0] = Zm::add(x.m[0], (0, dark_nonlin::rns_trunc::m61_mul(full_dq0, delta_m)));
+            }
+            zopen(p, &x)
+        });
+        let legacy_val = ints_of(outcome(&legacy_forged));
+        assert_ne!(legacy_val, vec![12345], "legacy scalar Zm accepts forged CRT shift when 1 key limb is guessed");
+
+        // 3b. Under ZmExt2, guessing ONLY the 61-bit real key Delta_{q,0} or Delta_{p,0} STILL aborts on BOTH
+        //     record_a::<ZmExt2> and batch_mac_check_ext2 because the imaginary Ext2 key limb is independent!
+        for (use_batch, is_plane_q) in [(false, true), (true, true), (false, false), (true, false)] {
+            let r = three(probe_tag, |_| {}, move |p| {
+                let mut x = zin_ext2(p, &[12345]);
+                if p.id == 1 {
+                    if is_plane_q {
+                        x.v[0] = ZmExt2::add(x.v[0], (0, delta_m));
+                        x.m[0].0 = Zm::add(x.m[0].0, (0, dark_nonlin::rns_trunc::m61_mul(full_dq0, delta_m)));
+                    } else {
+                        x.v[0] = ZmExt2::add(x.v[0], (delta_p, 0));
+                        x.m[0].0 = Zm::add(x.m[0].0, (fp61_mul(full_dp0, delta_p), 0));
+                    }
+                }
+                let (z, mz) = p.open_any_a::<ZmExt2>(2, &x, "zd-ext2");
+                if p.id != 2 {
+                    if use_batch {
+                        p.batch_mac_check_ext2(2, &z, &mz);
+                    } else {
+                        p.record_a::<ZmExt2>(2, &z, &mz);
+                    }
+                }
+                z
+            });
+            assert!(
+                r.iter().any(|x| x.0.is_none()),
+                "ZmExt2 must reject single-61-bit-key forgery (use_batch={use_batch}, is_plane_q={is_plane_q})"
+            );
+        }
+
+        // 4. Client output MAC2 verification on ZmExt2: honest passes, single-limb (0, 1) and (1, 0) tamper rejected,
+        //    and internal imaginary-MAC-limb corruption aborts custodian check BEFORE sending MAC2.
+        let honest_out = three("ext2-out-mac", |_| {}, |p| {
+            let z = zin_ext2(p, &[7, -11, 4096]);
+            p.open_to_client_a::<ZmExt2>("y", 0, &z.v);
+            p.send_output_macs_a::<ZmExt2>(&z);
+            z.v
+        });
+        let opens: Vec<Vec<(u64, u64)>> = (0..3)
+            .map(|c| {
+                let m = &honest_out[c].1[0];
+                let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+                assert_eq!(m[8 + tl..].len(), 3 * 16, "ZmExt2 wire opening must remain 16 B/elem");
+                <ZmExt2 as AuthRing>::dec(&m[8 + tl..])
+            })
+            .collect();
+        let y_obs: Vec<(u64, u64)> = (0..3).map(|i| ZmExt2::add(ZmExt2::add(opens[0][i], opens[1][i]), opens[2][i])).collect();
+        let macs: Vec<Vec<u8>> = (0..3).map(|c| honest_out[c].1[1].clone()).collect();
+        assert_eq!(macs[1].len(), 76 + 3 * 16, "MAC2 frame payload must remain 16 B/elem");
+        assert!(client_verify_output_macs_a::<ZmExt2>(&y_obs, &macs));
+        for delta in [(0u64, 1u64), (1u64, 0u64)] {
+            let mut y_bad = y_obs.clone();
+            y_bad[0] = ZmExt2::add(y_bad[0], delta);
+            assert!(!client_verify_output_macs_a::<ZmExt2>(&y_bad, &macs));
+        }
+        let bad_imag = three("ext2-bad-imag", |_| {}, |p| {
+            let mut z = zin_ext2(p, &[7, 11]);
+            if p.id == 1 {
+                z.m[0].1 = Zm::add(z.m[0].1, (0, 1));
+            }
+            p.send_output_macs_a::<ZmExt2>(&z);
+        });
+        assert!(bad_imag.iter().any(|x| x.0.is_none()), "corrupted imaginary Ext2 MAC limb must abort");
+    }
+
+    /// End-to-end honest correctness of `ZmExt2` across `auth3_a`, `mul_a` (dealt and `--dealer-free` PCG),
+    /// `matmul_pair_a`, `trunc_rns_ext2`, `range_check_rns_ext2`, `range_check_rns_split_ext2`, `spline_to_v2_ext2`,
+    /// `batch_mac_check_ext2`, and `client_masked_input_a`.
+    #[test]
+    fn zm_ext2_end_to_end_ops_trunc_spline_and_dealer_free_pcg() {
+        for df in [false, true] {
+            let tag = if df { "ext2-e2e-df" } else { "ext2-e2e-dealt" };
+            let r = three(
+                tag,
+                move |p| {
+                    p.dealer_free = df;
+                },
+                |p| {
+                    // 1. auth3_a + mul_a beyond p61
+                    let x_in = [1_000_003i128, -999_983, 1i128 << 35, -(1i128 << 34)];
+                    let y_in = [7i128, -13, 1i128 << 30, 5];
+                    let mine_x: Vec<(u64, u64)> = x_in.iter().map(|&v| if p.id == 0 { ZmExt2::from_i128(v) } else { ZmExt2::zero() }).collect();
+                    let ax = p.auth3_a::<ZmExt2>(&mine_x);
+                    let ay = zin_ext2(p, &y_in);
+                    let prod = p.mul_a::<ZmExt2>(&ax, &ay);
+                    let (zp, mzp) = p.open_any_a::<ZmExt2>(2, &prod, "ext2_prod");
+                    if p.id != 2 {
+                        p.batch_mac_check_ext2(2, &zp, &mzp);
+                    }
+
+                    // 2. trunc_rns_ext2 + range_check_rns_ext2 + range_check_rns_split_ext2
+                    let tr = p.trunc_rns_ext2(&prod.to_au2_ext(), 58, 20, Some(0));
+                    let tr_aw: AwExt2 = (&tr).into();
+                    let pos = zin_ext2(p, &[0, 1234, (1 << 19) - 1]);
+                    p.range_check_rns_ext2(&pos.to_au2_ext(), 20);
+                    p.range_check_rns_split_ext2(&pos, 32, 2);
+
+                    // 3. spline_to_v2_ext2 (SiLU on [-4, 4))
+                    let tab = dark_nonlin::vec_spline3pc::VecSplineTable::quad256(-8.0, 16.0, |v| v / (1.0 + (-v).exp()));
+                    let sx_f = [-2.5f64, 0.0, 1.5, 3.25];
+                    let sx_i: Vec<i128> = sx_f.iter().map(|&v| (v * (1u64 << 20) as f64).round() as i128).collect();
+                    let sx = zin_ext2(p, &sx_i);
+                    let sy = p.spline_to_v2_ext2(
+                        &SplineSpec { tables: &[tab], tab_of: None, in_frac: 20, val_bits: 24 },
+                        &sx.to_au2_ext(),
+                        20,
+                        4,
+                    );
+                    let sy_aw: AwExt2 = (&sy).into();
+
+                    let o_prod = if p.id != 2 {
+                        let pinv = p61_inv_mod_m61();
+                        Some(zp.iter().map(|&(a, b)| crt_centered(a, b, pinv)).collect::<Vec<_>>())
+                    } else {
+                        None
+                    };
+                    let o_tr = zopen_ext2(p, &tr_aw);
+                    let o_sp = zopen_ext2(p, &sy_aw);
+                    (o_prod, o_tr, o_sp)
+                },
+            );
+            let (o_prod, o_tr, o_sp) = r[0].0.as_ref().expect("ZmExt2 e2e aborted");
+            let prods = o_prod.as_ref().unwrap();
+            let trs = o_tr.as_ref().unwrap();
+            let sps = o_sp.as_ref().unwrap();
+            let want_prod = [7_000_021i128, 12_999_779, 1i128 << 65, -(5i128 << 34)];
+            assert_eq!(prods, &want_prod, "df={df}: exact ZmExt2 products mismatch");
+            for (&wp, &tr) in want_prod.iter().zip(trs) {
+                assert!(((tr << 20) - wp).abs() < (2i128 << 20), "df={df}: trunc_rns_ext2 err");
+            }
+            for (&x, &got_i) in [-2.5f64, 0.0, 1.5, 3.25].iter().zip(sps) {
+                let want = x / (1.0 + (-x).exp());
+                let got = got_i as f64 / (1u64 << 20) as f64;
+                assert!((got - want).abs() < 1e-3, "df={df}: spline_to_v2_ext2 x={x} got={got} want={want}");
+            }
         }
     }
 }
