@@ -1,0 +1,12 @@
+[package]
+name = "dreggference-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure #![no_std] + alloc deterministic codecs and verifiers for dreggference (Fp61, Ring71, OuterLab, ErasureReceipt, PTQ1_0 PoUW, and Solana protocol wire types)."
+
+[dependencies]
+
+[features]
+default = []
+std = []
