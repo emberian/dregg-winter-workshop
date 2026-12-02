@@ -124,9 +124,13 @@ impl BinPcsParams {
         let per_query_bits = -(1.0 - proximity_radius(log_inv_rate)).log2();
         let challenge_rounds = 4 + 2 * word_vars + num_trees;
         let mca_bits = BIN_FIELD_BITS - (word_vars + log_inv_rate) as f64;
+        let q_max = ((mca_bits + 64.0) / per_query_bits).ceil() as usize;
 
         let queries = match target {
             BinTarget::Qrom128 => {
+                if qrom_bits_at(sum_bits(q_max as f64 * per_query_bits, mca_bits), challenge_rounds) < 128.0 {
+                    return Err(BinPcsError::Size);
+                }
                 let mut q = 1usize;
                 while qrom_bits_at(sum_bits(q as f64 * per_query_bits, mca_bits), challenge_rounds) < 128.0 {
                     q += 1;
@@ -134,6 +138,9 @@ impl BinPcsParams {
                 q
             }
             BinTarget::Classical128 => {
+                if classical_bits_at(sum_bits(q_max as f64 * per_query_bits, mca_bits)) < 128.0 {
+                    return Err(BinPcsError::Size);
+                }
                 let mut q = 1usize;
                 while classical_bits_at(sum_bits(q as f64 * per_query_bits, mca_bits)) < 128.0 {
                     q += 1;
@@ -1226,5 +1233,34 @@ mod tests {
                 assert!(verify(&params, &comm, &claims, &p, &mut BinTranscript::new(b"pcs-test")).is_err());
             }
         }
+    }
+
+    /// When `d0 = word_vars + log_inv_rate >= 56`, `[BCIKS20]` correlated-agreement bits
+    /// `320 - d0 <= 264` cannot reach 128-bit QROM soundness at `t = 2^64` queries regardless of
+    /// `queries`; `BinPcsParams::new` must reject immediately with `BinPcsError::Size` rather than
+    /// spinning forever, and the feasible deployed schedules (`13..=59` for QROM, `13..=64` for
+    /// classical) match the query counts certified in `Dsig.Spine.Batch`.
+    #[test]
+    fn infeasible_mca_domain_returns_size_error_and_deployed_queries_match_lean() {
+        for bit_vars in 13..=59 {
+            let p = BinPcsParams::qrom_128(bit_vars).unwrap();
+            let expected = match bit_vars {
+                13..=55 => 390,
+                56..=58 => 391,
+                59 => 392,
+                _ => unreachable!(),
+            };
+            assert_eq!(p.queries, expected, "qrom_128({bit_vars})");
+            assert!(p.qrom_bits >= 128.0);
+        }
+        for bit_vars in 60..=66 {
+            assert_eq!(BinPcsParams::qrom_128(bit_vars), Err(BinPcsError::Size), "qrom_128({bit_vars})");
+        }
+        for bit_vars in 13..=64 {
+            let p = BinPcsParams::classical_128(bit_vars).unwrap();
+            assert_eq!(p.queries, 284, "classical_128({bit_vars})");
+            assert!(p.classical_bits >= 128.0);
+        }
+        assert_eq!(BinPcsParams::classical_128(65), Err(BinPcsError::Size));
     }
 }
