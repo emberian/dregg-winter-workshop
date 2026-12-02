@@ -19,23 +19,23 @@ open Hfhss.ConcreteSecurity
 
 
 def planes1.classical.blocks0 : List Block :=
-  [mkBlock planes1.weights 0 2033 658 [],
-   mkBlock planes1.weights 16 2017 658 [],
-   mkBlock planes1.weights 32 2001 658 [],
-   mkBlock planes1.weights 48 1985 658 [],
-   mkBlock planes1.weights 64 1969 658 [],
-   mkBlock planes1.weights 80 1953 658 [],
-   mkBlock planes1.weights 96 1937 658 [],
-   mkBlock planes1.weights 112 1921 658 [],
-   mkBlock planes1.weights 128 1905 658 [],
-   mkBlock planes1.weights 144 1889 658 [],
-   mkBlock planes1.weights 160 1873 658 [],
-   mkBlock planes1.weights 176 1857 658 [],
-   mkBlock planes1.weights 192 1841 658 [],
-   mkBlock planes1.weights 208 1825 658 [],
-   mkBlock planes1.weights 224 1809 658 [],
-   mkBlock planes1.weights 240 1793 658 [],
-   mkBlock planes1.weights 256 1789 658 []]
+  [mkBlock planes1.weights 0 2545 658 [],
+   mkBlock planes1.weights 16 2529 658 [],
+   mkBlock planes1.weights 32 2513 658 [],
+   mkBlock planes1.weights 48 2497 658 [],
+   mkBlock planes1.weights 64 2481 658 [],
+   mkBlock planes1.weights 80 2465 658 [],
+   mkBlock planes1.weights 96 2449 658 [],
+   mkBlock planes1.weights 112 2433 658 [],
+   mkBlock planes1.weights 128 2417 658 [],
+   mkBlock planes1.weights 144 2401 658 [],
+   mkBlock planes1.weights 160 2385 658 [],
+   mkBlock planes1.weights 176 2369 658 [],
+   mkBlock planes1.weights 192 2353 658 [],
+   mkBlock planes1.weights 208 2337 658 [],
+   mkBlock planes1.weights 224 2321 658 [],
+   mkBlock planes1.weights 240 2305 658 [],
+   mkBlock planes1.weights 256 2301 658 []]
 
 def planes1.classical.blocks1.b : Block :=
   mkBlock planes1.weights 260 0 50 [36, 48, 97, 195]
@@ -46,7 +46,8 @@ def planes1.classical.blocks : List Block :=
   planes1.classical.blocks0 ++ (planes1.classical.blocks1)
 
 theorem planes1.classical.hyb0 :
-    hybridChunkOK planes1.params spikeClassical 0 192 1 planes1.weights 658 1789 658 planes1.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK planes1.params spikeClassical 0 192 1 planes1.weights 658 2301 658 planes1.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 658) (by decide +kernel)
 
 theorem planes1.classical.hyb1.s0 :
     blockSliceOK planes1.params spikeClassical 0 192 1 planes1.weights planes1.classical.blocks1.b 50 304 = true := by decide +kernel
@@ -55,21 +56,21 @@ theorem planes1.classical.hyb1.s1 :
     blockSliceOK planes1.params spikeClassical 0 192 1 planes1.weights planes1.classical.blocks1.b 354 304 = true := by decide +kernel
 
 theorem planes1.classical.hyb1 :
-    hybridChunkOK planes1.params spikeClassical 0 192 1 planes1.weights 658 1789 658 planes1.classical.blocks1 = true :=
+    hybridChunkOK planes1.params spikeClassical 0 192 1 planes1.weights 658 2301 658 planes1.classical.blocks1 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
     (blockSliceOK_join (s' := 354) (k₂ := 304) (k := 608)
       planes1.classical.hyb1.s0 planes1.classical.hyb1.s1 rfl rfl))
 
 theorem planes1.classical.hybPre :
-    hybridPreOK planes1.params spikeClassical 192 1 planes1.weights 658 1789 658 planes1.classical.blocks = true := by decide +kernel
+    hybridPreOK planes1.params spikeClassical 192 1 planes1.weights 658 2301 658 planes1.classical.blocks = true := by decide +kernel
 
 /-- `planes1`, classical: primal `β ≥ 658` (192.1 bits), dual `≥ 192.0`, hybrid `≥ 192.0` bits. -/
 theorem planes1.classical :
     RowBound planes1.params spikeClassical planes1.weights 658 (192, 1) (192, 1) :=
-  rowBound_of_parts (βd := 658) (βh := 658) (nr0 := 1789) (β0 := 658)
-    (blocks := planes1.classical.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact planes1.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := planes1.classical.blocks0) (b := planes1.classical.blocks1)
+  @rowBound_of_fast_parts planes1.params spikeClassical planes1.weights 658 (192, 1) (192, 1) 658 658 2301 658 planes1.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) planes1.classical.hybPre
+    ((hybridChunkOK_append (a := planes1.classical.blocks0) (b := planes1.classical.blocks1)
       planes1.classical.hyb0 planes1.classical.hyb1))
 
 end Hfhss.ConcreteSecurity.Shipped

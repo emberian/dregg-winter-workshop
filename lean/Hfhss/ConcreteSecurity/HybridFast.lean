@@ -120,6 +120,49 @@ def ivWA (lpi le : Iv) (β : Nat) : Iv :=
 theorem ivWA_eq (β : Nat) : ivWA ivLogPi ivLogE β = ivW β := by
   simp only [ivWA, forceIv_eq]; rfl
 
+/-- `primalA2` from forced parameter logarithms. -/
+def primalA2A (a : Atoms) (n : Nat) (kannan : Bool) : Iv :=
+  let r := ((a.lq).smul (2 * (n + 1))).sub (((a.lE).sub a.ls).smul n)
+  if kannan then r.sub a.lE else r
+
+theorem primalA2A_eq (P : LweParams) (kannan : Bool) :
+    primalA2A (atomsOf P) P.n kannan = primalA2 P kannan := rfl
+
+def primalExcludedOneA (a : Atoms) (lpi le a2 : Iv) (β : Nat) : Bool :=
+  forceIv (Iv.log2 β) fun lb =>
+  forceIv ((lpi.add lb).add ((((lb.sub (Iv.const 1)).sub lpi).sub le).smul β)) fun wβ =>
+  forceIv ((wβ.smul 2).add (((((a.lq).smul 2).sub a.lE).sub lb).smul (β - 1))) fun yβ =>
+    decide (0 < wβ.lo) && decide (0 < a2.lo) &&
+      (decide (yβ.hi ≤ 0) ||
+        decide ((β : Int) * yβ.hi * yβ.hi < 4 * ((β : Int) - 1) * a2.lo * wβ.lo))
+
+theorem primalExcludedOneA_eq (P : LweParams) (kannan : Bool) (β : Nat) :
+    primalExcludedOneA (atomsOf P) ivLogPi ivLogE (primalA2 P kannan) β = primalExcluded P kannan β := by
+  simp only [primalExcludedOneA, forceIv_eq]; rfl
+
+def allFromForce (f : Nat → Bool) : Nat → Nat → Bool
+  | _, 0 => true
+  | s, k + 1 => forceNat s fun s' => f s' && allFromForce f (s' + 1) k
+
+theorem allFromForce_eq (f : Nat → Bool) : ∀ (s k : Nat), allFromForce f s k = allFrom f s k
+  | _, 0 => rfl
+  | s, k + 1 => by simp [allFromForce, allFrom, forceNat_eq, allFromForce_eq f (s + 1) k]
+
+/-- `allFrom (primalExcluded P kannan) s k` with parameter and constant logarithms forced once. -/
+def primalScanFast (P : LweParams) (kannan : Bool) (s k : Nat) : Bool :=
+  forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi => forceIv ivLogE fun le =>
+    forceIv (primalA2A a P.n kannan) fun a2 =>
+      allFromForce (primalExcludedOneA a lpi le a2) s k
+
+theorem allFrom_congr {f g : Nat → Bool} (h : ∀ x, f x = g x) : ∀ (s k : Nat), allFrom f s k = allFrom g s k
+  | _, 0 => rfl
+  | s, k + 1 => by rw [allFrom, allFrom, h s, allFrom_congr h (s + 1) k]
+
+theorem primalScanFast_eq (P : LweParams) (kannan : Bool) (s k : Nat) :
+    primalScanFast P kannan s k = allFrom (primalExcluded P kannan) s k := by
+  simp only [primalScanFast, forceAtoms_eq, forceIv_eq, primalA2A_eq, allFromForce_eq]
+  exact allFrom_congr (primalExcludedOneA_eq P kannan) s k
+
 def wTableA (lpi le : Iv) : Nat → Nat → List Iv
   | _, 0 => []
   | s, k + 1 => ivWA lpi le s :: wTableA lpi le (s + 1) k
@@ -136,6 +179,17 @@ def dualOKA (C : CostModel) (Tnum Tden β : Nat) (adv : Int) : Bool :=
 
 theorem dualOKA_eq (P : LweParams) (C : CostModel) (nr Tnum Tden β : Nat) :
     dualOKA C Tnum Tden β (advLo P C nr β) = dualOK P C nr Tnum Tden β := rfl
+
+/-- `allFrom (dualOK P C nr Tnum Tden) s k` with shared logarithms forced once. -/
+def dualScanFast (P : LweParams) (C : CostModel) (nr Tnum Tden s k : Nat) : Bool :=
+  forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi => forceIv ivLogE fun le =>
+    allTab (fun β wβ => forceInt (advLoA C nr β a wβ) fun adv => dualOKA C Tnum Tden β adv)
+      s (wTableA lpi le s k)
+
+theorem dualScanFast_eq (P : LweParams) (C : CostModel) (nr Tnum Tden s k : Nat) :
+    dualScanFast P C nr Tnum Tden s k = allFrom (dualOK P C nr Tnum Tden) s k := by
+  simp only [dualScanFast, forceAtoms_eq, forceIv_eq, wTableA_eq, allTab_wTable, forceInt_eq,
+    advLoA_eq, dualOKA_eq]
 
 def blockOKFast (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (nr0 β0 : Nat) (a : Atoms)
     (wtab : List Iv) (b : Block) : Bool :=
@@ -318,6 +372,53 @@ theorem hybridChunkOK_singleton {P : LweParams} {C : CostModel} {credit : Int} {
     {w : List Nat} {βT nr0 β0 : Nat} {b : Block} (h : blockOK P C credit Tnum Tden w βT nr0 β0 b = true) :
     hybridChunkOK P C credit Tnum Tden w βT nr0 β0 [b] = true := by
   rw [hybridChunkOK_eq, List.all_cons, List.all_nil, h]; rfl
+
+theorem allFrom_true_of_lt (g : Nat → Bool) (lim : Nat) : ∀ (st k : Nat), st + k ≤ lim →
+    allFrom (fun β => decide (β < lim) || g β) st k = true
+  | _, 0, _ => rfl
+  | st, k + 1, h => by
+    have hlt : decide (st < lim) = true := decide_eq_true (by omega)
+    simp [allFrom, hlt, allFrom_true_of_lt g lim (st + 1) k (by omega)]
+
+def blockOKFromFast (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (nr0 β0 s : Nat)
+    (a : Atoms) (wtab : List Iv) (b : Block) : Bool :=
+  decide (s ≤ b.βlo) &&
+    (decide (b.βlo ≤ 50) || (decide (nr0 ≤ b.nrmin) && decide (b.βlo ≤ β0))) &&
+    forcePairs (b.bands.map fun x => (x.1, rhoLo w b.ga x.1 x.2)) fun ρs =>
+      allTab (fun β wβ => decide (β < b.βlo) ||
+        forceInt (advLoA C b.nrmin β a wβ) fun adv => bandsOKρ C credit Tnum Tden adv β 0 ρs) s wtab
+
+/-- `hybridChunkOK` evaluating `wTableA` only on `[s, βT)` when every block in `bs` has `s ≤ b.βlo`. -/
+def hybridChunkFromOK (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat)
+    (βT nr0 β0 s : Nat) (bs : List Block) : Bool :=
+  decide (50 ≤ s) && decide (s ≤ βT) &&
+    forceInt credit fun credit => forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi =>
+      forceIv ivLogE fun le => forceIvList (wTableA lpi le s (βT - s)) fun wtab =>
+        bs.all (blockOKFromFast C credit Tnum Tden w nr0 β0 s a wtab)
+
+theorem hybridChunkOK_of_from {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
+    {βT nr0 β0 s : Nat} {bs : List Block}
+    (h : hybridChunkFromOK P C credit Tnum Tden w βT nr0 β0 s bs = true) :
+    hybridChunkOK P C credit Tnum Tden w βT nr0 β0 bs = true := by
+  simp only [hybridChunkFromOK, forceInt_eq, forceAtoms_eq, forceIv_eq, forceIvList_eq, wTableA_eq,
+    Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨hs50, hsT⟩, hall⟩ := h
+  rw [hybridChunkOK_eq, List.all_eq_true]
+  intro b hb
+  have hb' := List.all_eq_true.mp hall b hb
+  simp only [blockOKFromFast, forcePairs_eq, allTab_wTable, forceInt_eq, advLoA_eq, bandsOKρ_eq,
+    Bool.and_eq_true] at hb'
+  obtain ⟨⟨hsb, hpre⟩, htail⟩ := hb'
+  have hsb' : s ≤ b.βlo := of_decide_eq_true hsb
+  have hhead : allFrom (fun β => decide (β < b.βlo) ||
+      bandsOK C credit Tnum Tden w b.ga (advLo P C b.nrmin β) β 0 b.bands) 50 (s - 50) = true :=
+    allFrom_true_of_lt _ b.βlo 50 (s - 50) (by omega)
+  have h50s : 50 + (s - 50) = s := by omega
+  have hlen : (s - 50) + (βT - s) = βT - 50 := by omega
+  have hfull := allFrom_append hhead (by rwa [h50s])
+  rw [hlen] at hfull
+  unfold blockOK
+  rw [hpre, hfull]; rfl
 
 /-! Rejection by a piece: a chunk the per-block check rejects, or a block list whose adjacency fails,
 makes `hybridOK` itself false. Teeth use these to evaluate only the piece that fails. -/

@@ -18,7 +18,7 @@ namespace Hfhss.ConcreteSecurity.Shipped
 open Hfhss.ConcreteSecurity
 
 
-/-! ## `planes8`: `min_secure_d_lwe(8)`
+/-! ## `planes8`: `min_secure_d_lwe(Standard128, 8)`
 
 `q = 8239355544127721383`, `n = 3584`, oneCorrupt view (2 honest shares). -/
 

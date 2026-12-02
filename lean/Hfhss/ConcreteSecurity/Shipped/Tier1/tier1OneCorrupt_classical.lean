@@ -107,25 +107,32 @@ def tier1OneCorrupt.classical.blocks : List Block :=
   tier1OneCorrupt.classical.blocks0 ++ (tier1OneCorrupt.classical.blocks1 ++ (tier1OneCorrupt.classical.blocks2 ++ (tier1OneCorrupt.classical.blocks3 ++ (tier1OneCorrupt.classical.blocks4 ++ (tier1OneCorrupt.classical.blocks5 ++ (tier1OneCorrupt.classical.blocks6 ++ (tier1OneCorrupt.classical.blocks7)))))))
 
 theorem tier1OneCorrupt.classical.hyb0 :
-    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 424) (by decide +kernel)
 
 theorem tier1OneCorrupt.classical.hyb1 :
-    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 424) (by decide +kernel)
 
 theorem tier1OneCorrupt.classical.hyb2 :
-    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 424) (by decide +kernel)
 
 theorem tier1OneCorrupt.classical.hyb3 :
-    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 424) (by decide +kernel)
 
 theorem tier1OneCorrupt.classical.hyb4 :
-    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 424) (by decide +kernel)
 
 theorem tier1OneCorrupt.classical.hyb5 :
-    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 424) (by decide +kernel)
 
 theorem tier1OneCorrupt.classical.hyb6 :
-    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks6 = true := by decide +kernel
+    hybridChunkOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights 457 2162 424 tier1OneCorrupt.classical.blocks6 = true :=
+  hybridChunkOK_of_from (s := 424) (by decide +kernel)
 
 theorem tier1OneCorrupt.classical.hyb7.s0 :
     blockSliceOK tier1OneCorrupt.params validationClassical (log2Hi 2304) 667 5 tier1OneCorrupt.weights tier1OneCorrupt.classical.blocks7.b 50 203 = true := by decide +kernel
@@ -145,10 +152,10 @@ theorem tier1OneCorrupt.classical.hybPre :
 /-- `tier1OneCorrupt`, classical: primal `β ≥ 465` (135.8 bits), dual `≥ 135.4`, hybrid `≥ 133.4` bits. -/
 theorem tier1OneCorrupt.classical :
     RowBoundAut tier1OneCorrupt.params validationClassical 2304 tier1OneCorrupt.weights 465 (677, 5) (667, 5) :=
-  rowBoundAut_of_parts (βd := 464) (βh := 457) (nr0 := 2162) (β0 := 424)
-    (blocks := tier1OneCorrupt.classical.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tier1OneCorrupt.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := tier1OneCorrupt.classical.blocks0) (b := tier1OneCorrupt.classical.blocks1 ++ (tier1OneCorrupt.classical.blocks2 ++ (tier1OneCorrupt.classical.blocks3 ++ (tier1OneCorrupt.classical.blocks4 ++ (tier1OneCorrupt.classical.blocks5 ++ (tier1OneCorrupt.classical.blocks6 ++ (tier1OneCorrupt.classical.blocks7)))))))
+  @rowBoundAut_of_fast_parts tier1OneCorrupt.params validationClassical 2304 tier1OneCorrupt.weights 465 (677, 5) (667, 5) 464 457 2162 424 tier1OneCorrupt.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tier1OneCorrupt.classical.hybPre
+    ((hybridChunkOK_append (a := tier1OneCorrupt.classical.blocks0) (b := tier1OneCorrupt.classical.blocks1 ++ (tier1OneCorrupt.classical.blocks2 ++ (tier1OneCorrupt.classical.blocks3 ++ (tier1OneCorrupt.classical.blocks4 ++ (tier1OneCorrupt.classical.blocks5 ++ (tier1OneCorrupt.classical.blocks6 ++ (tier1OneCorrupt.classical.blocks7)))))))
       tier1OneCorrupt.classical.hyb0 (hybridChunkOK_append (a := tier1OneCorrupt.classical.blocks1) (b := tier1OneCorrupt.classical.blocks2 ++ (tier1OneCorrupt.classical.blocks3 ++ (tier1OneCorrupt.classical.blocks4 ++ (tier1OneCorrupt.classical.blocks5 ++ (tier1OneCorrupt.classical.blocks6 ++ (tier1OneCorrupt.classical.blocks7))))))
       tier1OneCorrupt.classical.hyb1 (hybridChunkOK_append (a := tier1OneCorrupt.classical.blocks2) (b := tier1OneCorrupt.classical.blocks3 ++ (tier1OneCorrupt.classical.blocks4 ++ (tier1OneCorrupt.classical.blocks5 ++ (tier1OneCorrupt.classical.blocks6 ++ (tier1OneCorrupt.classical.blocks7)))))
       tier1OneCorrupt.classical.hyb2 (hybridChunkOK_append (a := tier1OneCorrupt.classical.blocks3) (b := tier1OneCorrupt.classical.blocks4 ++ (tier1OneCorrupt.classical.blocks5 ++ (tier1OneCorrupt.classical.blocks6 ++ (tier1OneCorrupt.classical.blocks7))))
@@ -159,6 +166,6 @@ theorem tier1OneCorrupt.classical :
 
 /-- The primal block size `465` is attained with `m = 2144` samples. -/
 theorem tier1OneCorrupt.primalAttained : PrimalAttainedAt tier1OneCorrupt.params validationClassical 2144 465 :=
-  primalAttainedAt_of_witness (by decide) 2144 465 (by decide) (by decide +kernel)
+  @primalAttainedAt_of_witness tier1OneCorrupt.params validationClassical (by decide +kernel) 2144 465 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

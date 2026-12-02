@@ -148,58 +148,76 @@ def pt6n2560TwoCorrupt.classical.blocks : List Block :=
   pt6n2560TwoCorrupt.classical.blocks0 ++ (pt6n2560TwoCorrupt.classical.blocks1 ++ (pt6n2560TwoCorrupt.classical.blocks2 ++ (pt6n2560TwoCorrupt.classical.blocks3 ++ (pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8 ++ (pt6n2560TwoCorrupt.classical.blocks9 ++ (pt6n2560TwoCorrupt.classical.blocks10 ++ (pt6n2560TwoCorrupt.classical.blocks11 ++ (pt6n2560TwoCorrupt.classical.blocks12 ++ (pt6n2560TwoCorrupt.classical.blocks13 ++ (pt6n2560TwoCorrupt.classical.blocks14 ++ (pt6n2560TwoCorrupt.classical.blocks15 ++ (pt6n2560TwoCorrupt.classical.blocks16 ++ (pt6n2560TwoCorrupt.classical.blocks17 ++ (pt6n2560TwoCorrupt.classical.blocks18))))))))))))))))))
 
 theorem pt6n2560TwoCorrupt.classical.hyb0 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb1 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb2 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb3 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb4 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb5 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb6 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks6 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks6 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb7 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks7 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks7 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb8 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks8 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks8 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb9 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks9 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks9 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb10 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks10 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks10 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb11 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks11 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks11 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb12 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks12 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks12 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb13 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks13 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks13 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb14 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks14 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks14 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb15 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks15 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks15 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb16 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks16 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks16 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb17 :
-    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks17 = true := by decide +kernel
+    hybridChunkOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights 489 2267 422 pt6n2560TwoCorrupt.classical.blocks17 = true :=
+  hybridChunkOK_of_from (s := 422) (by decide +kernel)
 
 theorem pt6n2560TwoCorrupt.classical.hyb18.s0 :
     blockSliceOK pt6n2560TwoCorrupt.params spikeClassical 0 1427 10 pt6n2560TwoCorrupt.weights pt6n2560TwoCorrupt.classical.blocks18.b 50 219 = true := by decide +kernel
@@ -219,10 +237,10 @@ theorem pt6n2560TwoCorrupt.classical.hybPre :
 /-- `pt6n2560TwoCorrupt`, classical: primal `β ≥ 504` (147.2 bits), dual `≥ 146.5`, hybrid `≥ 142.7` bits. -/
 theorem pt6n2560TwoCorrupt.classical :
     RowBound pt6n2560TwoCorrupt.params spikeClassical pt6n2560TwoCorrupt.weights 504 (293, 2) (1427, 10) :=
-  rowBound_of_parts (βd := 502) (βh := 489) (nr0 := 2267) (β0 := 422)
-    (blocks := pt6n2560TwoCorrupt.classical.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact pt6n2560TwoCorrupt.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks0) (b := pt6n2560TwoCorrupt.classical.blocks1 ++ (pt6n2560TwoCorrupt.classical.blocks2 ++ (pt6n2560TwoCorrupt.classical.blocks3 ++ (pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8 ++ (pt6n2560TwoCorrupt.classical.blocks9 ++ (pt6n2560TwoCorrupt.classical.blocks10 ++ (pt6n2560TwoCorrupt.classical.blocks11 ++ (pt6n2560TwoCorrupt.classical.blocks12 ++ (pt6n2560TwoCorrupt.classical.blocks13 ++ (pt6n2560TwoCorrupt.classical.blocks14 ++ (pt6n2560TwoCorrupt.classical.blocks15 ++ (pt6n2560TwoCorrupt.classical.blocks16 ++ (pt6n2560TwoCorrupt.classical.blocks17 ++ (pt6n2560TwoCorrupt.classical.blocks18))))))))))))))))))
+  @rowBound_of_fast_parts pt6n2560TwoCorrupt.params spikeClassical pt6n2560TwoCorrupt.weights 504 (293, 2) (1427, 10) 502 489 2267 422 pt6n2560TwoCorrupt.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) pt6n2560TwoCorrupt.classical.hybPre
+    ((hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks0) (b := pt6n2560TwoCorrupt.classical.blocks1 ++ (pt6n2560TwoCorrupt.classical.blocks2 ++ (pt6n2560TwoCorrupt.classical.blocks3 ++ (pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8 ++ (pt6n2560TwoCorrupt.classical.blocks9 ++ (pt6n2560TwoCorrupt.classical.blocks10 ++ (pt6n2560TwoCorrupt.classical.blocks11 ++ (pt6n2560TwoCorrupt.classical.blocks12 ++ (pt6n2560TwoCorrupt.classical.blocks13 ++ (pt6n2560TwoCorrupt.classical.blocks14 ++ (pt6n2560TwoCorrupt.classical.blocks15 ++ (pt6n2560TwoCorrupt.classical.blocks16 ++ (pt6n2560TwoCorrupt.classical.blocks17 ++ (pt6n2560TwoCorrupt.classical.blocks18))))))))))))))))))
       pt6n2560TwoCorrupt.classical.hyb0 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks1) (b := pt6n2560TwoCorrupt.classical.blocks2 ++ (pt6n2560TwoCorrupt.classical.blocks3 ++ (pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8 ++ (pt6n2560TwoCorrupt.classical.blocks9 ++ (pt6n2560TwoCorrupt.classical.blocks10 ++ (pt6n2560TwoCorrupt.classical.blocks11 ++ (pt6n2560TwoCorrupt.classical.blocks12 ++ (pt6n2560TwoCorrupt.classical.blocks13 ++ (pt6n2560TwoCorrupt.classical.blocks14 ++ (pt6n2560TwoCorrupt.classical.blocks15 ++ (pt6n2560TwoCorrupt.classical.blocks16 ++ (pt6n2560TwoCorrupt.classical.blocks17 ++ (pt6n2560TwoCorrupt.classical.blocks18)))))))))))))))))
       pt6n2560TwoCorrupt.classical.hyb1 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks2) (b := pt6n2560TwoCorrupt.classical.blocks3 ++ (pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8 ++ (pt6n2560TwoCorrupt.classical.blocks9 ++ (pt6n2560TwoCorrupt.classical.blocks10 ++ (pt6n2560TwoCorrupt.classical.blocks11 ++ (pt6n2560TwoCorrupt.classical.blocks12 ++ (pt6n2560TwoCorrupt.classical.blocks13 ++ (pt6n2560TwoCorrupt.classical.blocks14 ++ (pt6n2560TwoCorrupt.classical.blocks15 ++ (pt6n2560TwoCorrupt.classical.blocks16 ++ (pt6n2560TwoCorrupt.classical.blocks17 ++ (pt6n2560TwoCorrupt.classical.blocks18))))))))))))))))
       pt6n2560TwoCorrupt.classical.hyb2 (hybridChunkOK_append (a := pt6n2560TwoCorrupt.classical.blocks3) (b := pt6n2560TwoCorrupt.classical.blocks4 ++ (pt6n2560TwoCorrupt.classical.blocks5 ++ (pt6n2560TwoCorrupt.classical.blocks6 ++ (pt6n2560TwoCorrupt.classical.blocks7 ++ (pt6n2560TwoCorrupt.classical.blocks8 ++ (pt6n2560TwoCorrupt.classical.blocks9 ++ (pt6n2560TwoCorrupt.classical.blocks10 ++ (pt6n2560TwoCorrupt.classical.blocks11 ++ (pt6n2560TwoCorrupt.classical.blocks12 ++ (pt6n2560TwoCorrupt.classical.blocks13 ++ (pt6n2560TwoCorrupt.classical.blocks14 ++ (pt6n2560TwoCorrupt.classical.blocks15 ++ (pt6n2560TwoCorrupt.classical.blocks16 ++ (pt6n2560TwoCorrupt.classical.blocks17 ++ (pt6n2560TwoCorrupt.classical.blocks18)))))))))))))))
@@ -244,10 +262,12 @@ theorem pt6n2560TwoCorrupt.classical :
 
 /-- The dual check does not pass at `146.6` bits. -/
 theorem pt6n2560TwoCorrupt.classical.dual_check_fails_above :
-    allFrom (dualOK pt6n2560TwoCorrupt.params spikeClassical 2560 733 5) 50 (503 - 50) = false := by decide +kernel
+    allFrom (dualOK pt6n2560TwoCorrupt.params spikeClassical 2560 733 5) 50 (503 - 50) = false :=
+  (dualScanFast_eq pt6n2560TwoCorrupt.params spikeClassical 2560 733 5 50 (503 - 50)).symm ▸
+    (by decide +kernel : dualScanFast pt6n2560TwoCorrupt.params spikeClassical 2560 733 5 50 (503 - 50) = false)
 
 /-- The primal block size `504` is attained with `m = 2288` samples. -/
 theorem pt6n2560TwoCorrupt.primalAttained : PrimalAttainedAt pt6n2560TwoCorrupt.params spikeClassical 2288 504 :=
-  primalAttainedAt_of_witness (by decide) 2288 504 (by decide) (by decide +kernel)
+  @primalAttainedAt_of_witness pt6n2560TwoCorrupt.params spikeClassical (by decide +kernel) 2288 504 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

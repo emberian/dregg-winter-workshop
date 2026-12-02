@@ -4,11 +4,15 @@ import Hfhss.WeightRandomizer
 /-!
 # Honest Cryptographic Security Model of `ErasureReceipt` (`ErasureHonestModel.lean`)
 
-The implemented `CustodianPcg` tolerates at most one corrupt custodian. Its two honest
-custodians share a seed unavailable to the corrupt party. Two pre-erasure snapshots
-contain all three pair seeds, including all MAC key material and episode masks.
-The independent additive-sharing and hidden-uniform-key experiments below have
-stronger hypotheses. Their two-corrupt privacy and forgery bounds apply only in those experiments.
+`crates/dark-pcg-custody/src/verifiable_unlearn.rs` implements the 3-of-3 additive secret-sharing
+and independent hidden-key model mechanized below: episode factors `(U_e, V_e)` are split into
+genuine 3-of-3 OS-entropy shares delivered privately per custodian, each custodian holds an
+independent OS-entropy MAC key share `alpha_i : Fp61Ext5` authenticated via pairwise post-quantum
+RLWE + forward-ratcheted IKNP COPEe (`crates/dark-pcg-custody/src/ole.rs`, zero pair seeds), and
+revocation applies an interactive 3-party OS-entropy zero-sum refresh `rho_0 + rho_1 + rho_2 = 0`
+before overwriting pre-erasure shares. Standalone `silent_pcg.rs::CustodianPcg` (2-of-3 replicated
+pair seeds, not used by `verifiable_unlearn.rs`) tolerates at most one corrupt custodian, matching
+`replicated_cnf_two_corrupt_recovers_target` below.
 
 1. **Constructive `FinFieldSpec Fp61Ext5` (`fp61Ext5Field`, `|Ext5| = p61^5 > 2^304`)**:
    - Proves `mulFp61Ext5_assoc` and builds an explicit 5-step polynomial Euclidean GCD inverter

@@ -19,271 +19,452 @@ open Hfhss.ConcreteSecurity
 
 
 def planes4.classical.blocks0 : List Block :=
-  [mkBlock planes4.weights 0 2047 533 [],
-   mkBlock planes4.weights 2 2045 533 [],
-   mkBlock planes4.weights 4 2043 533 [],
-   mkBlock planes4.weights 6 2041 533 []]
+  [mkBlock planes4.weights 0 2559 705 [],
+   mkBlock planes4.weights 2 2557 705 []]
 
 def planes4.classical.blocks1 : List Block :=
-  [mkBlock planes4.weights 8 2039 533 [],
-   mkBlock planes4.weights 10 2037 533 [],
-   mkBlock planes4.weights 12 2035 533 [],
-   mkBlock planes4.weights 14 2033 533 []]
+  [mkBlock planes4.weights 4 2555 705 [],
+   mkBlock planes4.weights 6 2553 705 []]
 
 def planes4.classical.blocks2 : List Block :=
-  [mkBlock planes4.weights 16 2031 533 [],
-   mkBlock planes4.weights 18 2029 533 [],
-   mkBlock planes4.weights 20 2027 533 [],
-   mkBlock planes4.weights 22 2025 533 []]
+  [mkBlock planes4.weights 8 2551 705 [],
+   mkBlock planes4.weights 10 2549 705 []]
 
 def planes4.classical.blocks3 : List Block :=
-  [mkBlock planes4.weights 24 2023 533 [],
-   mkBlock planes4.weights 26 2021 533 [],
-   mkBlock planes4.weights 28 2019 533 [],
-   mkBlock planes4.weights 30 2017 533 []]
+  [mkBlock planes4.weights 12 2547 705 [],
+   mkBlock planes4.weights 14 2545 705 []]
 
 def planes4.classical.blocks4 : List Block :=
-  [mkBlock planes4.weights 32 2015 533 [],
-   mkBlock planes4.weights 34 2013 533 [],
-   mkBlock planes4.weights 36 2011 533 [],
-   mkBlock planes4.weights 38 2009 533 []]
+  [mkBlock planes4.weights 16 2543 705 [],
+   mkBlock planes4.weights 18 2541 705 []]
 
 def planes4.classical.blocks5 : List Block :=
-  [mkBlock planes4.weights 40 2007 533 [57],
-   mkBlock planes4.weights 42 2005 533 [60],
-   mkBlock planes4.weights 44 2003 533 [62]]
+  [mkBlock planes4.weights 20 2539 705 [],
+   mkBlock planes4.weights 22 2537 705 []]
 
 def planes4.classical.blocks6 : List Block :=
-  [mkBlock planes4.weights 46 2001 533 [65],
-   mkBlock planes4.weights 48 1999 533 [68],
-   mkBlock planes4.weights 50 1997 533 [70]]
+  [mkBlock planes4.weights 24 2535 705 [],
+   mkBlock planes4.weights 26 2533 705 []]
 
 def planes4.classical.blocks7 : List Block :=
-  [mkBlock planes4.weights 52 1995 533 [73],
-   mkBlock planes4.weights 54 1993 533 [75],
-   mkBlock planes4.weights 56 1991 533 [78]]
+  [mkBlock planes4.weights 28 2531 705 [],
+   mkBlock planes4.weights 30 2529 705 []]
 
 def planes4.classical.blocks8 : List Block :=
-  [mkBlock planes4.weights 58 1989 533 [81],
-   mkBlock planes4.weights 60 1987 533 [83],
-   mkBlock planes4.weights 62 1985 533 [86]]
+  [mkBlock planes4.weights 32 2527 705 [],
+   mkBlock planes4.weights 34 2525 705 []]
 
 def planes4.classical.blocks9 : List Block :=
-  [mkBlock planes4.weights 64 1983 533 [88],
-   mkBlock planes4.weights 66 1981 533 [91],
-   mkBlock planes4.weights 68 1979 533 [93]]
+  [mkBlock planes4.weights 36 2523 705 [],
+   mkBlock planes4.weights 38 2521 705 []]
 
 def planes4.classical.blocks10 : List Block :=
-  [mkBlock planes4.weights 70 1977 533 [96],
-   mkBlock planes4.weights 72 1975 533 [98],
-   mkBlock planes4.weights 74 1973 533 [101]]
+  [mkBlock planes4.weights 40 2519 705 [],
+   mkBlock planes4.weights 42 2517 705 []]
 
 def planes4.classical.blocks11 : List Block :=
-  [mkBlock planes4.weights 76 1971 533 [104],
-   mkBlock planes4.weights 78 1969 533 [106],
-   mkBlock planes4.weights 80 1967 533 [109]]
+  [mkBlock planes4.weights 44 2515 705 [],
+   mkBlock planes4.weights 46 2513 705 []]
 
 def planes4.classical.blocks12 : List Block :=
-  [mkBlock planes4.weights 82 1965 533 [111],
-   mkBlock planes4.weights 84 1963 533 [114],
-   mkBlock planes4.weights 86 1961 533 [117]]
+  [mkBlock planes4.weights 48 2511 705 [],
+   mkBlock planes4.weights 50 2509 705 [73]]
 
 def planes4.classical.blocks13 : List Block :=
-  [mkBlock planes4.weights 88 1959 533 [119],
-   mkBlock planes4.weights 90 1957 533 [121],
-   mkBlock planes4.weights 92 1955 533 [124]]
+  [mkBlock planes4.weights 52 2507 705 [75, 76],
+   mkBlock planes4.weights 54 2505 705 [78, 79]]
 
 def planes4.classical.blocks14 : List Block :=
-  [mkBlock planes4.weights 94 1953 533 [126],
-   mkBlock planes4.weights 96 1951 533 [129],
-   mkBlock planes4.weights 98 1949 533 [132]]
+  [mkBlock planes4.weights 56 2503 705 [80, 82],
+   mkBlock planes4.weights 58 2501 705 [83, 85]]
 
 def planes4.classical.blocks15 : List Block :=
-  [mkBlock planes4.weights 100 1947 533 [134],
-   mkBlock planes4.weights 102 1945 533 [137],
-   mkBlock planes4.weights 104 1943 533 [139]]
+  [mkBlock planes4.weights 60 2499 705 [86, 88],
+   mkBlock planes4.weights 62 2497 705 [88, 91]]
 
 def planes4.classical.blocks16 : List Block :=
-  [mkBlock planes4.weights 106 1941 533 [142],
-   mkBlock planes4.weights 108 1939 533 [145],
-   mkBlock planes4.weights 110 1937 533 [147]]
+  [mkBlock planes4.weights 64 2495 705 [90, 94],
+   mkBlock planes4.weights 66 2493 705 [93, 97]]
 
 def planes4.classical.blocks17 : List Block :=
-  [mkBlock planes4.weights 112 1935 533 [150],
-   mkBlock planes4.weights 114 1933 533 [152],
-   mkBlock planes4.weights 116 1931 533 [155]]
+  [mkBlock planes4.weights 68 2491 705 [95, 99],
+   mkBlock planes4.weights 70 2489 705 [98, 102]]
 
 def planes4.classical.blocks18 : List Block :=
-  [mkBlock planes4.weights 118 1929 533 [157],
-   mkBlock planes4.weights 120 1927 533 [160],
-   mkBlock planes4.weights 122 1925 533 [162]]
+  [mkBlock planes4.weights 72 2487 705 [101, 105],
+   mkBlock planes4.weights 74 2485 705 [103, 107]]
 
 def planes4.classical.blocks19 : List Block :=
-  [mkBlock planes4.weights 124 1923 533 [165],
-   mkBlock planes4.weights 126 1921 533 [168],
-   mkBlock planes4.weights 128 1913 533 [168]]
+  [mkBlock planes4.weights 76 2483 705 [106, 112],
+   mkBlock planes4.weights 78 2481 705 [108, 115]]
 
 def planes4.classical.blocks20 : List Block :=
-  [mkBlock planes4.weights 136 1905 533 [179],
-   mkBlock planes4.weights 144 1897 533 [184],
-   mkBlock planes4.weights 152 1889 533 [184]]
+  [mkBlock planes4.weights 80 2479 705 [111, 116],
+   mkBlock planes4.weights 82 2477 705 [113, 121]]
 
 def planes4.classical.blocks21 : List Block :=
-  [mkBlock planes4.weights 160 1881 533 [184],
-   mkBlock planes4.weights 168 1873 533 [184],
-   mkBlock planes4.weights 176 1865 533 [184]]
+  [mkBlock planes4.weights 84 2475 705 [116, 122],
+   mkBlock planes4.weights 86 2473 705 [118, 127]]
 
 def planes4.classical.blocks22 : List Block :=
-  [mkBlock planes4.weights 184 1857 533 [184],
-   mkBlock planes4.weights 192 1849 533 [184],
-   mkBlock planes4.weights 200 1841 533 [184]]
+  [mkBlock planes4.weights 88 2471 705 [121, 129],
+   mkBlock planes4.weights 90 2469 705 [123, 132]]
 
 def planes4.classical.blocks23 : List Block :=
-  [mkBlock planes4.weights 208 1833 533 [184],
-   mkBlock planes4.weights 216 1825 533 [184],
-   mkBlock planes4.weights 224 1817 533 [184]]
+  [mkBlock planes4.weights 92 2467 705 [126, 136],
+   mkBlock planes4.weights 94 2465 705 [128, 139]]
 
 def planes4.classical.blocks24 : List Block :=
-  [mkBlock planes4.weights 232 1809 533 [184],
-   mkBlock planes4.weights 240 1803 533 [184]]
+  [mkBlock planes4.weights 96 2463 705 [131, 140],
+   mkBlock planes4.weights 98 2461 705 [134, 135]]
 
-def planes4.classical.blocks25.b : Block :=
-  mkBlock planes4.weights 246 0 50 [36, 46, 93, 184]
+def planes4.classical.blocks25 : List Block :=
+  [mkBlock planes4.weights 100 2459 705 [136, 137],
+   mkBlock planes4.weights 102 2457 705 [139]]
 
-def planes4.classical.blocks25 : List Block := [planes4.classical.blocks25.b]
+def planes4.classical.blocks26 : List Block :=
+  [mkBlock planes4.weights 104 2455 705 [141],
+   mkBlock planes4.weights 106 2453 705 [143]]
+
+def planes4.classical.blocks27 : List Block :=
+  [mkBlock planes4.weights 108 2451 705 [146],
+   mkBlock planes4.weights 110 2449 705 [149]]
+
+def planes4.classical.blocks28 : List Block :=
+  [mkBlock planes4.weights 112 2447 705 [151],
+   mkBlock planes4.weights 114 2445 705 [154]]
+
+def planes4.classical.blocks29 : List Block :=
+  [mkBlock planes4.weights 116 2443 705 [156],
+   mkBlock planes4.weights 118 2441 705 [159]]
+
+def planes4.classical.blocks30 : List Block :=
+  [mkBlock planes4.weights 120 2439 705 [162],
+   mkBlock planes4.weights 122 2437 705 [164]]
+
+def planes4.classical.blocks31 : List Block :=
+  [mkBlock planes4.weights 124 2435 705 [167],
+   mkBlock planes4.weights 126 2433 705 [169]]
+
+def planes4.classical.blocks32 : List Block :=
+  [mkBlock planes4.weights 128 2425 705 [170],
+   mkBlock planes4.weights 136 2417 705 [180]]
+
+def planes4.classical.blocks33 : List Block :=
+  [mkBlock planes4.weights 144 2409 705 [190],
+   mkBlock planes4.weights 152 2401 705 [201]]
+
+def planes4.classical.blocks34 : List Block :=
+  [mkBlock planes4.weights 160 2393 705 [211],
+   mkBlock planes4.weights 168 2385 705 [221]]
+
+def planes4.classical.blocks35 : List Block :=
+  [mkBlock planes4.weights 176 2377 705 [231],
+   mkBlock planes4.weights 184 2369 705 [242]]
+
+def planes4.classical.blocks36 : List Block :=
+  [mkBlock planes4.weights 192 2361 705 [244],
+   mkBlock planes4.weights 200 2353 705 [244]]
+
+def planes4.classical.blocks37 : List Block :=
+  [mkBlock planes4.weights 208 2345 705 [244],
+   mkBlock planes4.weights 216 2337 705 [244]]
+
+def planes4.classical.blocks38 : List Block :=
+  [mkBlock planes4.weights 224 2329 705 [244],
+   mkBlock planes4.weights 232 2321 705 [244]]
+
+def planes4.classical.blocks39 : List Block :=
+  [mkBlock planes4.weights 240 2313 705 [244],
+   mkBlock planes4.weights 248 2305 705 [244]]
+
+def planes4.classical.blocks40 : List Block :=
+  [mkBlock planes4.weights 256 2297 705 [244],
+   mkBlock planes4.weights 264 2289 705 [244]]
+
+def planes4.classical.blocks41 : List Block :=
+  [mkBlock planes4.weights 272 2281 705 [244],
+   mkBlock planes4.weights 280 2273 705 [244]]
+
+def planes4.classical.blocks42 : List Block :=
+  [mkBlock planes4.weights 288 2265 705 [244],
+   mkBlock planes4.weights 296 2257 705 [244]]
+
+def planes4.classical.blocks43 : List Block :=
+  [mkBlock planes4.weights 304 2249 705 [244],
+   mkBlock planes4.weights 312 2241 705 [244]]
+
+def planes4.classical.blocks44 : List Block :=
+  [mkBlock planes4.weights 320 2236 705 [244]]
+
+def planes4.classical.blocks45.b : Block :=
+  mkBlock planes4.weights 325 0 50 [35, 61, 127, 244]
+
+def planes4.classical.blocks45 : List Block := [planes4.classical.blocks45.b]
 
 def planes4.classical.blocks : List Block :=
-  planes4.classical.blocks0 ++ (planes4.classical.blocks1 ++ (planes4.classical.blocks2 ++ (planes4.classical.blocks3 ++ (planes4.classical.blocks4 ++ (planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))))))))))))))))))))
+  planes4.classical.blocks0 ++ (planes4.classical.blocks1 ++ (planes4.classical.blocks2 ++ (planes4.classical.blocks3 ++ (planes4.classical.blocks4 ++ (planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))))))))))))))))))))
 
 theorem planes4.classical.hyb0 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb1 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb2 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb3 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb4 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb5 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb6 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks6 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks6 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb7 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks7 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks7 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb8 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks8 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks8 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb9 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks9 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks9 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb10 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks10 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks10 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb11 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks11 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks11 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb12 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks12 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks12 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb13 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks13 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks13 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb14 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks14 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks14 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb15 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks15 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks15 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb16 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks16 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks16 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb17 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks17 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks17 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb18 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks18 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks18 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb19 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks19 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks19 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb20 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks20 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks20 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb21 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks21 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks21 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb22 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks22 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks22 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb23 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks23 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks23 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb24 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks24 = true := by decide +kernel
-
-theorem planes4.classical.hyb25.s0 :
-    blockSliceOK planes4.params spikeClassical 0 908 5 planes4.weights planes4.classical.blocks25.b 50 286 = true := by decide +kernel
-
-theorem planes4.classical.hyb25.s1 :
-    blockSliceOK planes4.params spikeClassical 0 908 5 planes4.weights planes4.classical.blocks25.b 336 286 = true := by decide +kernel
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks24 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
 
 theorem planes4.classical.hyb25 :
-    hybridChunkOK planes4.params spikeClassical 0 908 5 planes4.weights 622 1803 533 planes4.classical.blocks25 = true :=
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks25 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb26 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks26 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb27 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks27 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb28 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks28 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb29 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks29 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb30 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks30 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb31 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks31 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb32 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks32 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb33 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks33 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb34 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks34 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb35 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks35 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb36 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks36 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb37 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks37 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb38 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks38 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb39 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks39 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb40 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks40 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb41 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks41 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb42 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks42 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb43 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks43 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb44 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks44 = true :=
+  hybridChunkOK_of_from (s := 705) (by decide +kernel)
+
+theorem planes4.classical.hyb45.s0 :
+    blockSliceOK planes4.params spikeClassical 0 2417 10 planes4.weights planes4.classical.blocks45.b 50 259 = true := by decide +kernel
+
+theorem planes4.classical.hyb45.s1 :
+    blockSliceOK planes4.params spikeClassical 0 2417 10 planes4.weights planes4.classical.blocks45.b 309 259 = true := by decide +kernel
+
+theorem planes4.classical.hyb45.s2 :
+    blockSliceOK planes4.params spikeClassical 0 2417 10 planes4.weights planes4.classical.blocks45.b 568 260 = true := by decide +kernel
+
+theorem planes4.classical.hyb45 :
+    hybridChunkOK planes4.params spikeClassical 0 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks45 = true :=
   hybridChunkOK_singleton (blockOK_of_slice (by decide)
-    (blockSliceOK_join (s' := 336) (k₂ := 286) (k := 572)
-      planes4.classical.hyb25.s0 planes4.classical.hyb25.s1 rfl rfl))
+    (blockSliceOK_join (s' := 309) (k₂ := 519) (k := 778)
+      planes4.classical.hyb45.s0 (blockSliceOK_join (s' := 568) (k₂ := 260) (k := 519)
+      planes4.classical.hyb45.s1 planes4.classical.hyb45.s2 rfl rfl) rfl rfl))
 
 theorem planes4.classical.hybPre :
-    hybridPreOK planes4.params spikeClassical 908 5 planes4.weights 622 1803 533 planes4.classical.blocks = true := by decide +kernel
+    hybridPreOK planes4.params spikeClassical 2417 10 planes4.weights 828 2236 705 planes4.classical.blocks = true := by decide +kernel
 
-/-- `planes4`, classical: primal `β ≥ 640` (186.9 bits), dual `≥ 186.0`, hybrid `≥ 181.6` bits. -/
+/-- `planes4`, classical: primal `β ≥ 851` (248.5 bits), dual `≥ 247.6`, hybrid `≥ 241.7` bits. -/
 theorem planes4.classical :
-    RowBound planes4.params spikeClassical planes4.weights 640 (186, 1) (908, 5) :=
-  rowBound_of_parts (βd := 637) (βh := 622) (nr0 := 1803) (β0 := 533)
-    (blocks := planes4.classical.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact planes4.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := planes4.classical.blocks0) (b := planes4.classical.blocks1 ++ (planes4.classical.blocks2 ++ (planes4.classical.blocks3 ++ (planes4.classical.blocks4 ++ (planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))))))))))))))))))))
-      planes4.classical.hyb0 (hybridChunkOK_append (a := planes4.classical.blocks1) (b := planes4.classical.blocks2 ++ (planes4.classical.blocks3 ++ (planes4.classical.blocks4 ++ (planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))))))))))))))))))))))
-      planes4.classical.hyb1 (hybridChunkOK_append (a := planes4.classical.blocks2) (b := planes4.classical.blocks3 ++ (planes4.classical.blocks4 ++ (planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))))))))))))))))))
-      planes4.classical.hyb2 (hybridChunkOK_append (a := planes4.classical.blocks3) (b := planes4.classical.blocks4 ++ (planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))))))))))))))))))))
-      planes4.classical.hyb3 (hybridChunkOK_append (a := planes4.classical.blocks4) (b := planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))))))))))))))))
-      planes4.classical.hyb4 (hybridChunkOK_append (a := planes4.classical.blocks5) (b := planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))))))))))))))))))
-      planes4.classical.hyb5 (hybridChunkOK_append (a := planes4.classical.blocks6) (b := planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))))))))))))))
-      planes4.classical.hyb6 (hybridChunkOK_append (a := planes4.classical.blocks7) (b := planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))))))))))))))))
-      planes4.classical.hyb7 (hybridChunkOK_append (a := planes4.classical.blocks8) (b := planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))))))))))))
-      planes4.classical.hyb8 (hybridChunkOK_append (a := planes4.classical.blocks9) (b := planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))))))))))))))
-      planes4.classical.hyb9 (hybridChunkOK_append (a := planes4.classical.blocks10) (b := planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))))))))))
-      planes4.classical.hyb10 (hybridChunkOK_append (a := planes4.classical.blocks11) (b := planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))))))))))))
-      planes4.classical.hyb11 (hybridChunkOK_append (a := planes4.classical.blocks12) (b := planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))))))))
-      planes4.classical.hyb12 (hybridChunkOK_append (a := planes4.classical.blocks13) (b := planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))))))))))
-      planes4.classical.hyb13 (hybridChunkOK_append (a := planes4.classical.blocks14) (b := planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))))))
-      planes4.classical.hyb14 (hybridChunkOK_append (a := planes4.classical.blocks15) (b := planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))))))))
-      planes4.classical.hyb15 (hybridChunkOK_append (a := planes4.classical.blocks16) (b := planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))))
-      planes4.classical.hyb16 (hybridChunkOK_append (a := planes4.classical.blocks17) (b := planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))))))
-      planes4.classical.hyb17 (hybridChunkOK_append (a := planes4.classical.blocks18) (b := planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))))
-      planes4.classical.hyb18 (hybridChunkOK_append (a := planes4.classical.blocks19) (b := planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))))
-      planes4.classical.hyb19 (hybridChunkOK_append (a := planes4.classical.blocks20) (b := planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))))
-      planes4.classical.hyb20 (hybridChunkOK_append (a := planes4.classical.blocks21) (b := planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25))))
-      planes4.classical.hyb21 (hybridChunkOK_append (a := planes4.classical.blocks22) (b := planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25)))
-      planes4.classical.hyb22 (hybridChunkOK_append (a := planes4.classical.blocks23) (b := planes4.classical.blocks24 ++ (planes4.classical.blocks25))
-      planes4.classical.hyb23 (hybridChunkOK_append (a := planes4.classical.blocks24) (b := planes4.classical.blocks25)
-      planes4.classical.hyb24 planes4.classical.hyb25))))))))))))))))))))))))))
+    RowBound planes4.params spikeClassical planes4.weights 851 (1238, 5) (2417, 10) :=
+  @rowBound_of_fast_parts planes4.params spikeClassical planes4.weights 851 (1238, 5) (2417, 10) 848 828 2236 705 planes4.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) planes4.classical.hybPre
+    ((hybridChunkOK_append (a := planes4.classical.blocks0) (b := planes4.classical.blocks1 ++ (planes4.classical.blocks2 ++ (planes4.classical.blocks3 ++ (planes4.classical.blocks4 ++ (planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb0 (hybridChunkOK_append (a := planes4.classical.blocks1) (b := planes4.classical.blocks2 ++ (planes4.classical.blocks3 ++ (planes4.classical.blocks4 ++ (planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb1 (hybridChunkOK_append (a := planes4.classical.blocks2) (b := planes4.classical.blocks3 ++ (planes4.classical.blocks4 ++ (planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb2 (hybridChunkOK_append (a := planes4.classical.blocks3) (b := planes4.classical.blocks4 ++ (planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb3 (hybridChunkOK_append (a := planes4.classical.blocks4) (b := planes4.classical.blocks5 ++ (planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb4 (hybridChunkOK_append (a := planes4.classical.blocks5) (b := planes4.classical.blocks6 ++ (planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb5 (hybridChunkOK_append (a := planes4.classical.blocks6) (b := planes4.classical.blocks7 ++ (planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb6 (hybridChunkOK_append (a := planes4.classical.blocks7) (b := planes4.classical.blocks8 ++ (planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb7 (hybridChunkOK_append (a := planes4.classical.blocks8) (b := planes4.classical.blocks9 ++ (planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb8 (hybridChunkOK_append (a := planes4.classical.blocks9) (b := planes4.classical.blocks10 ++ (planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb9 (hybridChunkOK_append (a := planes4.classical.blocks10) (b := planes4.classical.blocks11 ++ (planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb10 (hybridChunkOK_append (a := planes4.classical.blocks11) (b := planes4.classical.blocks12 ++ (planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))))))))))))
+      planes4.classical.hyb11 (hybridChunkOK_append (a := planes4.classical.blocks12) (b := planes4.classical.blocks13 ++ (planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))))))))
+      planes4.classical.hyb12 (hybridChunkOK_append (a := planes4.classical.blocks13) (b := planes4.classical.blocks14 ++ (planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))))))))))
+      planes4.classical.hyb13 (hybridChunkOK_append (a := planes4.classical.blocks14) (b := planes4.classical.blocks15 ++ (planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))))))
+      planes4.classical.hyb14 (hybridChunkOK_append (a := planes4.classical.blocks15) (b := planes4.classical.blocks16 ++ (planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))))))))
+      planes4.classical.hyb15 (hybridChunkOK_append (a := planes4.classical.blocks16) (b := planes4.classical.blocks17 ++ (planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))))
+      planes4.classical.hyb16 (hybridChunkOK_append (a := planes4.classical.blocks17) (b := planes4.classical.blocks18 ++ (planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))))))
+      planes4.classical.hyb17 (hybridChunkOK_append (a := planes4.classical.blocks18) (b := planes4.classical.blocks19 ++ (planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))))
+      planes4.classical.hyb18 (hybridChunkOK_append (a := planes4.classical.blocks19) (b := planes4.classical.blocks20 ++ (planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))))
+      planes4.classical.hyb19 (hybridChunkOK_append (a := planes4.classical.blocks20) (b := planes4.classical.blocks21 ++ (planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))))
+      planes4.classical.hyb20 (hybridChunkOK_append (a := planes4.classical.blocks21) (b := planes4.classical.blocks22 ++ (planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))))
+      planes4.classical.hyb21 (hybridChunkOK_append (a := planes4.classical.blocks22) (b := planes4.classical.blocks23 ++ (planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))))
+      planes4.classical.hyb22 (hybridChunkOK_append (a := planes4.classical.blocks23) (b := planes4.classical.blocks24 ++ (planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))))
+      planes4.classical.hyb23 (hybridChunkOK_append (a := planes4.classical.blocks24) (b := planes4.classical.blocks25 ++ (planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))))
+      planes4.classical.hyb24 (hybridChunkOK_append (a := planes4.classical.blocks25) (b := planes4.classical.blocks26 ++ (planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))))
+      planes4.classical.hyb25 (hybridChunkOK_append (a := planes4.classical.blocks26) (b := planes4.classical.blocks27 ++ (planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))))
+      planes4.classical.hyb26 (hybridChunkOK_append (a := planes4.classical.blocks27) (b := planes4.classical.blocks28 ++ (planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))))
+      planes4.classical.hyb27 (hybridChunkOK_append (a := planes4.classical.blocks28) (b := planes4.classical.blocks29 ++ (planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))))
+      planes4.classical.hyb28 (hybridChunkOK_append (a := planes4.classical.blocks29) (b := planes4.classical.blocks30 ++ (planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))))
+      planes4.classical.hyb29 (hybridChunkOK_append (a := planes4.classical.blocks30) (b := planes4.classical.blocks31 ++ (planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))))
+      planes4.classical.hyb30 (hybridChunkOK_append (a := planes4.classical.blocks31) (b := planes4.classical.blocks32 ++ (planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))))
+      planes4.classical.hyb31 (hybridChunkOK_append (a := planes4.classical.blocks32) (b := planes4.classical.blocks33 ++ (planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))))
+      planes4.classical.hyb32 (hybridChunkOK_append (a := planes4.classical.blocks33) (b := planes4.classical.blocks34 ++ (planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))))
+      planes4.classical.hyb33 (hybridChunkOK_append (a := planes4.classical.blocks34) (b := planes4.classical.blocks35 ++ (planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))))
+      planes4.classical.hyb34 (hybridChunkOK_append (a := planes4.classical.blocks35) (b := planes4.classical.blocks36 ++ (planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))))
+      planes4.classical.hyb35 (hybridChunkOK_append (a := planes4.classical.blocks36) (b := planes4.classical.blocks37 ++ (planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))))
+      planes4.classical.hyb36 (hybridChunkOK_append (a := planes4.classical.blocks37) (b := planes4.classical.blocks38 ++ (planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))))
+      planes4.classical.hyb37 (hybridChunkOK_append (a := planes4.classical.blocks38) (b := planes4.classical.blocks39 ++ (planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))))
+      planes4.classical.hyb38 (hybridChunkOK_append (a := planes4.classical.blocks39) (b := planes4.classical.blocks40 ++ (planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))))
+      planes4.classical.hyb39 (hybridChunkOK_append (a := planes4.classical.blocks40) (b := planes4.classical.blocks41 ++ (planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))))
+      planes4.classical.hyb40 (hybridChunkOK_append (a := planes4.classical.blocks41) (b := planes4.classical.blocks42 ++ (planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45))))
+      planes4.classical.hyb41 (hybridChunkOK_append (a := planes4.classical.blocks42) (b := planes4.classical.blocks43 ++ (planes4.classical.blocks44 ++ (planes4.classical.blocks45)))
+      planes4.classical.hyb42 (hybridChunkOK_append (a := planes4.classical.blocks43) (b := planes4.classical.blocks44 ++ (planes4.classical.blocks45))
+      planes4.classical.hyb43 (hybridChunkOK_append (a := planes4.classical.blocks44) (b := planes4.classical.blocks45)
+      planes4.classical.hyb44 planes4.classical.hyb45))))))))))))))))))))))))))))))))))))))))))))))
 
-/-- The dual check does not pass at `186.1` bits. -/
+/-- The dual check does not pass at `247.7` bits. -/
 theorem planes4.classical.dual_check_fails_above :
-    allFrom (dualOK planes4.params spikeClassical 2048 1861 10) 50 (638 - 50) = false := by decide +kernel
+    allFrom (dualOK planes4.params spikeClassical 2560 2477 10) 50 (849 - 50) = false :=
+  (dualScanFast_eq planes4.params spikeClassical 2560 2477 10 50 (849 - 50)).symm ▸
+    (by decide +kernel : dualScanFast planes4.params spikeClassical 2560 2477 10 50 (849 - 50) = false)
 
-/-- The primal block size `640` is attained with `m = 1872` samples. -/
-theorem planes4.primalAttained : PrimalAttainedAt planes4.params spikeClassical 1872 640 :=
-  primalAttainedAt_of_witness (by decide) 1872 640 (by decide) (by decide +kernel)
+/-- The primal block size `851` is attained with `m = 2352` samples. -/
+theorem planes4.primalAttained : PrimalAttainedAt planes4.params spikeClassical 2352 851 :=
+  @primalAttainedAt_of_witness planes4.params spikeClassical (by decide +kernel) 2352 851 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

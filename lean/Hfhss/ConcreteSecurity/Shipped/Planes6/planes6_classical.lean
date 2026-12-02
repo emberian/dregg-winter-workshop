@@ -123,37 +123,48 @@ def planes6.classical.blocks : List Block :=
   planes6.classical.blocks0 ++ (planes6.classical.blocks1 ++ (planes6.classical.blocks2 ++ (planes6.classical.blocks3 ++ (planes6.classical.blocks4 ++ (planes6.classical.blocks5 ++ (planes6.classical.blocks6 ++ (planes6.classical.blocks7 ++ (planes6.classical.blocks8 ++ (planes6.classical.blocks9 ++ (planes6.classical.blocks10 ++ (planes6.classical.blocks11)))))))))))
 
 theorem planes6.classical.hyb0 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks0 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks0 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb1 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks1 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks1 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb2 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks2 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks2 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb3 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks3 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks3 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb4 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks4 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks4 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb5 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks5 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks5 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb6 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks6 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks6 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb7 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks7 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks7 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb8 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks8 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks8 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb9 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks9 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks9 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb10 :
-    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks10 = true := by decide +kernel
+    hybridChunkOK planes6.params spikeClassical 0 1483 10 planes6.weights 508 2359 460 planes6.classical.blocks10 = true :=
+  hybridChunkOK_of_from (s := 460) (by decide +kernel)
 
 theorem planes6.classical.hyb11.s0 :
     blockSliceOK planes6.params spikeClassical 0 1483 10 planes6.weights planes6.classical.blocks11.b 50 229 = true := by decide +kernel
@@ -173,10 +184,10 @@ theorem planes6.classical.hybPre :
 /-- `planes6`, classical: primal `β ≥ 518` (151.3 bits), dual `≥ 150.6`, hybrid `≥ 148.3` bits. -/
 theorem planes6.classical :
     RowBound planes6.params spikeClassical planes6.weights 518 (753, 5) (1483, 10) :=
-  rowBound_of_parts (βd := 516) (βh := 508) (nr0 := 2359) (β0 := 460)
-    (blocks := planes6.classical.blocks) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact planes6.classical.hybPre)
-    (by exact (hybridChunkOK_append (a := planes6.classical.blocks0) (b := planes6.classical.blocks1 ++ (planes6.classical.blocks2 ++ (planes6.classical.blocks3 ++ (planes6.classical.blocks4 ++ (planes6.classical.blocks5 ++ (planes6.classical.blocks6 ++ (planes6.classical.blocks7 ++ (planes6.classical.blocks8 ++ (planes6.classical.blocks9 ++ (planes6.classical.blocks10 ++ (planes6.classical.blocks11)))))))))))
+  @rowBound_of_fast_parts planes6.params spikeClassical planes6.weights 518 (753, 5) (1483, 10) 516 508 2359 460 planes6.classical.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) planes6.classical.hybPre
+    ((hybridChunkOK_append (a := planes6.classical.blocks0) (b := planes6.classical.blocks1 ++ (planes6.classical.blocks2 ++ (planes6.classical.blocks3 ++ (planes6.classical.blocks4 ++ (planes6.classical.blocks5 ++ (planes6.classical.blocks6 ++ (planes6.classical.blocks7 ++ (planes6.classical.blocks8 ++ (planes6.classical.blocks9 ++ (planes6.classical.blocks10 ++ (planes6.classical.blocks11)))))))))))
       planes6.classical.hyb0 (hybridChunkOK_append (a := planes6.classical.blocks1) (b := planes6.classical.blocks2 ++ (planes6.classical.blocks3 ++ (planes6.classical.blocks4 ++ (planes6.classical.blocks5 ++ (planes6.classical.blocks6 ++ (planes6.classical.blocks7 ++ (planes6.classical.blocks8 ++ (planes6.classical.blocks9 ++ (planes6.classical.blocks10 ++ (planes6.classical.blocks11))))))))))
       planes6.classical.hyb1 (hybridChunkOK_append (a := planes6.classical.blocks2) (b := planes6.classical.blocks3 ++ (planes6.classical.blocks4 ++ (planes6.classical.blocks5 ++ (planes6.classical.blocks6 ++ (planes6.classical.blocks7 ++ (planes6.classical.blocks8 ++ (planes6.classical.blocks9 ++ (planes6.classical.blocks10 ++ (planes6.classical.blocks11)))))))))
       planes6.classical.hyb2 (hybridChunkOK_append (a := planes6.classical.blocks3) (b := planes6.classical.blocks4 ++ (planes6.classical.blocks5 ++ (planes6.classical.blocks6 ++ (planes6.classical.blocks7 ++ (planes6.classical.blocks8 ++ (planes6.classical.blocks9 ++ (planes6.classical.blocks10 ++ (planes6.classical.blocks11))))))))
@@ -191,10 +202,12 @@ theorem planes6.classical :
 
 /-- The dual check does not pass at `150.7` bits. -/
 theorem planes6.classical.dual_check_fails_above :
-    allFrom (dualOK planes6.params spikeClassical 2560 1507 10) 50 (517 - 50) = false := by decide +kernel
+    allFrom (dualOK planes6.params spikeClassical 2560 1507 10) 50 (517 - 50) = false :=
+  (dualScanFast_eq planes6.params spikeClassical 2560 1507 10 50 (517 - 50)).symm ▸
+    (by decide +kernel : dualScanFast planes6.params spikeClassical 2560 1507 10 50 (517 - 50) = false)
 
 /-- The primal block size `518` is attained with `m = 2352` samples. -/
 theorem planes6.primalAttained : PrimalAttainedAt planes6.params spikeClassical 2352 518 :=
-  primalAttainedAt_of_witness (by decide) 2352 518 (by decide) (by decide +kernel)
+  @primalAttainedAt_of_witness planes6.params spikeClassical (by decide +kernel) 2352 518 (by decide +kernel) (by decide +kernel)
 
 end Hfhss.ConcreteSecurity.Shipped

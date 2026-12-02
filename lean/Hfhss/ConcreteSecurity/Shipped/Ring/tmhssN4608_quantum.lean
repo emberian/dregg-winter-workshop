@@ -106,16 +106,20 @@ def tmhssN4608.quantum.blocks : List Block :=
   tmhssN4608.quantum.blocks0 ++ (tmhssN4608.quantum.blocks1 ++ (tmhssN4608.quantum.blocks2 ++ (tmhssN4608.quantum.blocks3 ++ (tmhssN4608.quantum.blocks4))))
 
 theorem tmhssN4608.quantum.hyb0 :
-    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks0 = true := by decide +kernel
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks0 = true :=
+  hybridChunkOK_of_from (s := 478) (by decide +kernel)
 
 theorem tmhssN4608.quantum.hyb1 :
-    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks1 = true := by decide +kernel
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks1 = true :=
+  hybridChunkOK_of_from (s := 478) (by decide +kernel)
 
 theorem tmhssN4608.quantum.hyb2 :
-    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks2 = true := by decide +kernel
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks2 = true :=
+  hybridChunkOK_of_from (s := 478) (by decide +kernel)
 
 theorem tmhssN4608.quantum.hyb3 :
-    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks3 = true := by decide +kernel
+    hybridChunkOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights 496 4427 478 tmhssN4608.quantum.blocks3 = true :=
+  hybridChunkOK_of_from (s := 478) (by decide +kernel)
 
 theorem tmhssN4608.quantum.hyb4.s0 :
     blockSliceOK tmhssN4608.params validationQuantum (log2Hi 4608) 637 5 tmhssN4608.weights tmhssN4608.quantum.blocks4.b 50 89 = true := by decide +kernel
@@ -147,10 +151,10 @@ theorem tmhssN4608.quantum.hybPre :
 /-- `tmhssN4608`, quantum: primal `β ≥ 506` (130.0 bits), dual `≥ 130.0`, hybrid `≥ 127.4` bits. -/
 theorem tmhssN4608.quantum :
     RowBoundAut tmhssN4608.params validationQuantum 4608 tmhssN4608.weights 506 (130, 1) (637, 5) :=
-  rowBoundAut_of_parts (βd := 506) (βh := 496) (nr0 := 4427) (β0 := 478)
-    (blocks := tmhssN4608.quantum.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)
-    (by decide +kernel) (by exact tmhssN4608.quantum.hybPre)
-    (by exact (hybridChunkOK_append (a := tmhssN4608.quantum.blocks0) (b := tmhssN4608.quantum.blocks1 ++ (tmhssN4608.quantum.blocks2 ++ (tmhssN4608.quantum.blocks3 ++ (tmhssN4608.quantum.blocks4))))
+  @rowBoundAut_of_fast_parts tmhssN4608.params validationQuantum 4608 tmhssN4608.weights 506 (130, 1) (637, 5) 506 496 4427 478 tmhssN4608.quantum.blocks
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) tmhssN4608.quantum.hybPre
+    ((hybridChunkOK_append (a := tmhssN4608.quantum.blocks0) (b := tmhssN4608.quantum.blocks1 ++ (tmhssN4608.quantum.blocks2 ++ (tmhssN4608.quantum.blocks3 ++ (tmhssN4608.quantum.blocks4))))
       tmhssN4608.quantum.hyb0 (hybridChunkOK_append (a := tmhssN4608.quantum.blocks1) (b := tmhssN4608.quantum.blocks2 ++ (tmhssN4608.quantum.blocks3 ++ (tmhssN4608.quantum.blocks4)))
       tmhssN4608.quantum.hyb1 (hybridChunkOK_append (a := tmhssN4608.quantum.blocks2) (b := tmhssN4608.quantum.blocks3 ++ (tmhssN4608.quantum.blocks4))
       tmhssN4608.quantum.hyb2 (hybridChunkOK_append (a := tmhssN4608.quantum.blocks3) (b := tmhssN4608.quantum.blocks4)

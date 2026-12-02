@@ -1,7 +1,7 @@
 import Hfhss.ConcreteSecurity.Shipped.Joint.pt6n2560Joint_classical
 import Hfhss.ConcreteSecurity.Shipped.Joint.pt6n2560Joint_quantum
-import Hfhss.ConcreteSecurity.Shipped.Joint.q5n2048Joint_classical
-import Hfhss.ConcreteSecurity.Shipped.Joint.q5n2048Joint_quantum
+import Hfhss.ConcreteSecurity.Shipped.Joint.q5n2560Joint_classical
+import Hfhss.ConcreteSecurity.Shipped.Joint.q5n2560Joint_quantum
 
 /-!
 # Shipped lattice rows: `Joint` (`ConcreteSecurity/Shipped/Joint.lean`)

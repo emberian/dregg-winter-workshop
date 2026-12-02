@@ -288,11 +288,7 @@ def hybrid_cert(P, C, T, w, width, do_prune=True):
 
 
 def best(ok, hi, step=Fr(1, 10), lo=Fr(0)):
-    """Largest t on the grid lo + k step, t <= hi, with ok(t) truthy, and ok(t); (None, None) if none.
-
-    Bisection: assumes ok is monotone (accepted at t implies accepted below t). The answer is
-    re-checked, and a failed monotonicity assumption only costs tightness, never soundness: every
-    emitted threshold is the one the Lean checker re-evaluates."""
+    """Largest t on the grid lo + k step, t <= hi, with ok(t) truthy, and ok(t); (None, None) if none."""
     lo_k, hi_k = 0, int((hi - lo) / step)
     if not ok(lo + lo_k * step):
         return None, None
@@ -304,6 +300,7 @@ def best(ok, hi, step=Fr(1, 10), lo=Fr(0)):
             hi_k = mid - 1
     t = lo + lo_k * step
     return t, ok(t)
+
 
 def conv(a, b):
     out = [0] * (len(a) + len(b) - 1)
@@ -325,17 +322,32 @@ def variance(w):
     return Fr(sum(x * (i - c) ** 2 for i, x in enumerate(w)), sum(w))
 
 
+def rns30_primes(ring_n, count):
+    """Exact primes of `Chain::rns30(ring_n, l_data, l_special)` (`count = l_data + l_special`)."""
+    step = 254 * ring_n
+    cand = ((1 << 30) - 1) // step * step + 1
+    ps = []
+    while len(ps) < count:
+        if all(cand % i for i in range(3, math.isqrt(cand) + 1, 2)):
+            ps.append(cand)
+        cand -= step
+    return ps
+
+
 # ---------------------------------------------------------------------------------------------
 # Shipped rows
 # ---------------------------------------------------------------------------------------------
 
 LLAMA_PRIMES = (251, 241, 239, 233, 229, 227, 223, 211, 199)
-LLAMA_D = {1: 2048, 2: 2048, 3: 2048, 4: 2048, 5: 2048, 6: 2560, 7: 3072, 8: 3584, 9: 4096}
+# Exact `CMLWE_D_LWE_BY_PLANES` (`Standard128`) and `CMLWE_D_LWE_80_BY_PLANES` (`Everyday80`).
+LLAMA_D = {1: 2560, 2: 2560, 3: 2560, 4: 2560, 5: 2560, 6: 2560, 7: 3072, 8: 3584, 9: 4096}
+EVERYDAY80_D = {4: 1216, 5: 1472, 6: 1792}
 CMLWE_SHARE = [1, 4, 1]   # P(+-1) = 1/6
 CMLWE_NOISE = [1, 6, 1]   # P(+-1) = 1/8
 MODELS = (("classical", "spikeClassical", Model(584)), ("quantum", "spikeQuantum", Model(530, grover=True)))
 VIEW = {"joint": 3, "oneCorrupt": 2, "twoCorrupt": 1}
 TARGET_BITS = 128
+EVERYDAY80_TARGET_BITS = 80
 
 
 def witness_ok(P, kannan, m, b):
@@ -349,11 +361,11 @@ def witness_ok(P, kannan, m, b):
 
 def witness_m(P, kannan, b):
     """Some m for which the witness test passes at block size b, or None."""
-    for m in range(P.n // 4, 3 * P.n, 16):
+    step = 16
+    for m in range(max(16, (P.n // 4) // step * step), 3 * P.n, step):
         if witness_ok(P, kannan, m, b):
             return m
     return None
-
 
 
 def need(cond, msg):
@@ -361,8 +373,8 @@ def need(cond, msg):
     if not cond:
         sys.exit(f"lattice_bound_certificates: {msg}")
 
+
 PLANES_LOW_BITS = 192
-# the rows proved at PLANES_LOW_BITS rather than at a searched threshold
 PLANES_FIXED = ("planes1", "planes2", "planes3")
 
 
@@ -370,20 +382,29 @@ def groups():
     """(file name, [(row name, q, n, view, fixed threshold or None, source note)])."""
     def q(planes):
         return math.prod(LLAMA_PRIMES[:planes])
-    # planes 1-3 are proved at a fixed 192 bits (1.5 x the target): their optimal thresholds (260-700 bits)
-    # need block sizes up to 2400 and add nothing to the claim; planes 4 is searched.
+    # planes 1-3 are proved at a fixed 192 bits (1.5 x the target): their optimal thresholds (300-800 bits)
+    # need huge block sizes and add nothing to the claim; planes 4 (`private_finetune.rs` Standard128 lq=1) is searched.
     out = [("Planes1to4", [(f"planes{p}", q(p), LLAMA_D[p], "oneCorrupt",
                             Fr(PLANES_LOW_BITS) if f"planes{p}" in PLANES_FIXED else None,
-                            f"`min_secure_d_lwe({p})`") for p in range(1, 5)])]
-    notes = {5: "`min_secure_d_lwe(5)`; also `bonsai_ternary_pouw::Q5`, `D_LWE5 = 2048`",
-             6: "`min_secure_d_lwe(6)`; also `compact_mlwe::Q_PT6`, `D_LWE = 2560` (the pinned row)"}
+                            "`private_finetune.rs` `Standard128` (`lq = 1`), `Q4`, `D_LWE = 2560`" if p == 4
+                            else f"`min_secure_d_lwe(Standard128, {p}) = 2560`") for p in range(1, 5)])]
+    notes = {5: "`bonsai_ternary_pouw::Q5`, `D_LWE5 = 2560`; `private_finetune.rs` `Standard128` (`lq > 1`)",
+             6: "`compact_mlwe::Q_PT6`, `D_LWE = 2560` (the pinned 6-plane row)"}
     for p in range(5, 10):
         out.append((f"Planes{p}", [(f"planes{p}", q(p), LLAMA_D[p], "oneCorrupt", None,
-                                    notes.get(p, f"`min_secure_d_lwe({p})`"))]))
-    out.append(("Joint", [("pt6n2560Joint", q(6), 2560, "joint", None, "`compact_mlwe`, no custodian corrupt"),
-                          ("q5n2048Joint", q(5), 2048, "joint", None, "`bonsai_ternary_pouw`, no custodian corrupt")]))
-    out.append(("TwoCorrupt", [("pt6n2560TwoCorrupt", q(6), 2560, "twoCorrupt", None, "`compact_mlwe`, two custodians corrupt"),
-                               ("q5n2048TwoCorrupt", q(5), 2048, "twoCorrupt", None, "`bonsai_ternary_pouw`, two custodians corrupt")]))
+                                    notes.get(p, f"`min_secure_d_lwe(Standard128, {p})`"))]))
+    out.append(("Everyday80", [
+        ("ev80Planes4", q(4), EVERYDAY80_D[4], "oneCorrupt", None,
+         "`private_finetune.rs` `Everyday80` (`lq = 1`), `Q4`, `D = 1216`"),
+        ("ev80Planes5", q(5), EVERYDAY80_D[5], "oneCorrupt", None,
+         "`private_finetune.rs` `Everyday80` (`lq > 1`), `Q5`, `D = 1472`"),
+        ("ev80Planes6", q(6), EVERYDAY80_D[6], "oneCorrupt", None,
+         "`BernsteinAndEveryday80` `Everyday80` 6-plane rows, `Q6`, `D = 1792`"),
+    ]))
+    out.append(("Joint", [("pt6n2560Joint", q(6), 2560, "joint", None, "`compact_mlwe`, `D_LWE = 2560`, no custodian corrupt"),
+                          ("q5n2560Joint", q(5), 2560, "joint", None, "`bonsai_ternary_pouw`, `D_LWE5 = 2560`, no custodian corrupt")]))
+    out.append(("TwoCorrupt", [("pt6n2560TwoCorrupt", q(6), 2560, "twoCorrupt", None, "`compact_mlwe`, `D_LWE = 2560`, two custodians corrupt"),
+                               ("q5n2560TwoCorrupt", q(5), 2560, "twoCorrupt", None, "`bonsai_ternary_pouw`, `D_LWE5 = 2560`, two custodians corrupt")]))
     return out
 
 
@@ -401,11 +422,6 @@ def row_params(q, n, view):
     return Params(n, q, variance(w), variance(share_sum(CMLWE_NOISE, k))), w, k
 
 
-
-# Kernel work per declaration. Evaluating a block costs about one `advLo` per block size it scans
-# (12-17 ms each in the kernel) plus about 1/24 of that per band; peak memory grows with the work of
-# the declaration. Blocks are grouped into chunks of at most WORK_BUDGET units, and a block above
-# the budget gets its own chunk with its scan split into slices of block sizes (`blockSliceOK`).
 WORK_BUDGET = 360
 
 
@@ -424,7 +440,6 @@ def chunk_plan(betaT, blocks):
             if cur:
                 plan.append((cur, None)); cur, w = [], 0.0
             lo = max(blk[2], 50)
-            # as many slices as the work needs, but no more than the block sizes scanned
             n = min(math.ceil(bw / WORK_BUDGET), betaT - lo)
             need(n >= 1, (betaT, blk[:3]))
             cuts = [lo + (betaT - lo) * j // n for j in range(n + 1)]
@@ -457,14 +472,18 @@ def emit_hybrid_blocks(pre, wname, betaT, blocks, out):
 
 
 def emit_hybrid_checks(pre, args, plan, out):
-    """One `decide +kernel` theorem per chunk (per slice for a sliced block), the prefilter theorem,
-    and the joined chunk proof term. `args` is `(P, C, credit, Tnum, Tden, w, betaH, nr0, beta0)`."""
+    """One `decide +kernel` theorem per chunk (using `hybridChunkFromOK` when all blocks start at `>= b0`),
+    the prefilter theorem, and the joined chunk proof term."""
     P, C, credit, tn, tdn, w, bh, nr0, b0 = args
     nchunks = len(plan)
     for i, (ch, slices) in enumerate(plan):
         if slices is None:
-            out.append(f"\ntheorem {pre}.hyb{i} :\n    hybridChunkOK {P} {C} {credit} {tn} {tdn} {w} {bh} {nr0} {b0} "
-                       f"{pre}.blocks{i} = true := by decide +kernel")
+            if 50 <= b0 <= bh and all(blk[2] >= b0 for blk in ch):
+                out.append(f"\ntheorem {pre}.hyb{i} :\n    hybridChunkOK {P} {C} {credit} {tn} {tdn} {w} {bh} {nr0} {b0} "
+                           f"{pre}.blocks{i} = true :=\n  hybridChunkOK_of_from (s := {b0}) (by decide +kernel)")
+            else:
+                out.append(f"\ntheorem {pre}.hyb{i} :\n    hybridChunkOK {P} {C} {credit} {tn} {tdn} {w} {bh} {nr0} {b0} "
+                           f"{pre}.blocks{i} = true := by decide +kernel")
             continue
         for j, (st, k) in enumerate(slices):
             out.append(f"\ntheorem {pre}.hyb{i}.s{j} :\n    blockSliceOK {P} {C} {credit} {tn} {tdn} {w} {pre}.blocks{i}.b "
@@ -482,8 +501,6 @@ def emit_hybrid_checks(pre, args, plan, out):
 
     def tail(j):
         return " ++ (".join(f"{pre}.blocks{i}" for i in range(j, nchunks)) + ")" * (nchunks - j - 1)
-    # the append arguments are given explicitly: left to unification, `?a ++ ?b =?= {pre}.blocks` makes the
-    # elaborator evaluate the list instead of unfolding `{pre}.blocks`
     term = f"{pre}.hyb{nchunks - 1}"
     for i in reversed(range(nchunks - 1)):
         term = f"(hybridChunkOK_append (a := {pre}.blocks{i}) (b := {tail(i + 1)})\n      {pre}.hyb{i} {term})"
@@ -526,21 +543,26 @@ def emit_row(name, q, n, view, fixed, note, sink, summary):
                    f"hybrid `≥ {float(th):.1f}` bits. -/")
         out.append(f"theorem {pre} :\n    RowBound {name}.params {cname} {name}.weights {pb} "
                    f"({td.numerator}, {td.denominator}) ({th.numerator}, {th.denominator}) :=\n"
-                   f"  rowBound_of_parts (βd := {beta_T(C, td)}) (βh := {beta_T(C, th)}) (nr0 := {nr0}) (β0 := {b0})\n"
-                   f"    (blocks := {pre}.blocks) (by decide) (by decide +kernel) (by decide) (by decide)\n"
-                   f"    (by decide +kernel) (by exact {pre}.hybPre)\n    (by exact {hch})")
+                   f"  @rowBound_of_fast_parts {name}.params {cname} {name}.weights {pb} "
+                   f"({td.numerator}, {td.denominator}) ({th.numerator}, {th.denominator}) "
+                   f"{beta_T(C, td)} {beta_T(C, th)} {nr0} {b0} {pre}.blocks\n"
+                   f"    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)\n"
+                   f"    (by decide +kernel) {pre}.hybPre\n    ({hch})")
         if fixed is None:
-            # tightness of the dual threshold under the checker, and of the primal block size under the model
             tn = td + Fr(1, 10)
+            btn = beta_T(C, tn)
             out.append(f"\n/-- The dual check does not pass at `{float(tn):.1f}` bits. -/")
             out.append(f"theorem {pre}.dual_check_fails_above :\n    allFrom (dualOK {name}.params {cname} {P.n} "
-                       f"{tn.numerator} {tn.denominator}) 50 ({beta_T(C, tn)} - 50) = false := by decide +kernel")
+                       f"{tn.numerator} {tn.denominator}) 50 ({btn} - 50) = false :=\n"
+                       f"  (dualScanFast_eq {name}.params {cname} {P.n} {tn.numerator} {tn.denominator} 50 ({btn} - 50)).symm ▸\n"
+                       f"    (by decide +kernel : dualScanFast {name}.params {cname} {P.n} {tn.numerator} {tn.denominator} 50 ({btn} - 50) = false)")
             if tag == "classical":
                 m = witness_m(P, C.kannan, pb)
                 need(m is not None, f"{name}: no sample count attains the primal block size {pb}")
                 out.append(f"\n/-- The primal block size `{pb}` is attained with `m = {m}` samples. -/")
                 out.append(f"theorem {name}.primalAttained : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
-                           f"  primalAttainedAt_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel)")
+                           f"  @primalAttainedAt_of_witness {name}.params {cname} (by decide +kernel) {m} {pb} "
+                           f"(by decide +kernel) (by decide +kernel)")
         summary.append(dict(row=name, model=tag, q=q, n=n, view=view, primal_beta=pb,
                             primal_bits=float(s * pb), dual_bits=float(td), hybrid_bits=float(th)))
         print(f"{name:22s} {tag:9s} primal beta >= {pb} ({float(s * pb):.1f} b)  dual >= {float(td):.1f}  "
@@ -608,21 +630,15 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary):
         T, blocks = best(lambda t: ph_cert(P, C, t, w), Fr(400), lo=Fr(50))
         need(T is not None, f"{name} {tag}: no primal-hybrid threshold in [50, 400]")
         pre = f"{name}.{tag}.ph"
-        for i, ((g0, X), (g1, _)) in enumerate(zip(blocks, blocks[1:])):
-            out.append(f"theorem {pre}.scan{i} :\n    allFrom (primalExcluded ({name}.params.drop {g1 - 1}) {cname}.kannan) 50 "
-                       f"({X} - 50) = true := by decide +kernel")
-        term = f"(phBlocks_last (by decide +kernel))"
-        for i in reversed(range(len(blocks) - 1)):
-            term = f"(phBlocks_cons (by decide) (by decide) (by decide) {pre}.scan{i} (by decide +kernel)\n      {term})"
+        xmax = max((X for _, X in blocks[:-1]), default=50)
         lst = "[" + ", ".join(f"({g0}, {X})" for g0, X in blocks) + "]"
-        out.append(f"\ndef {pre}.blocks : List (Nat × Nat) := {lst}")
+        out.append(f"def {pre}.blocks : List (Nat × Nat) := {lst}")
         out.append(f"\ntheorem {pre}.ok :\n    PrimalHybridOK {name}.params {cname} {T.numerator} {T.denominator} {name}.weights ({gb})\n"
-                   f"      {pre}.blocks :=\n  ⟨by decide, by decide, by decide, by decide +kernel, by decide, by decide +kernel, rfl,\n"
-                   f"    {term}⟩")
+                   f"      {pre}.blocks :=\n  primalHybridOK_of_fast (Xmax := {xmax}) (by decide) (by decide) (by decide)\n"
+                   f"    (by decide +kernel) (by decide) (by decide +kernel) rfl (by decide +kernel)")
         out.append(f"\n/-- `{name}`, {tag}: the primal hybrid costs at least `{float(T):.1f}` bits for every guess count. -/")
         out.append(f"theorem {pre} : PrimalHybridBound {name}.params {cname} {name}.weights ({T.numerator}, {T.denominator}) :=\n"
                    f"  primalHybridBound_of_ok (by decide) {pre}.ok")
-        # teeth
         tn = T + Fr(1, 10)
         need(ph_cert(P, C, tn, w) is None, f"{name} {tag}: certificate still passes above its threshold")
         bad = next((i for i, (g0, X) in enumerate(blocks) if not ph_cost_ok(C, tn, gb, g0, X)), None)
@@ -653,14 +669,13 @@ def emit_primal_hybrid_row(name, q, n, view, out, summary):
 
 
 P61 = (1 << 61) - (1 << 54) + 1
+RNS54_PRIMES = (18_014_398_506_876_929, 18_014_398_492_311_553, 18_014_398_489_710_593)
 RING_MODELS = (("classical", "validationClassical", Model(584, zeta=0, eps=0, kannan=True)),
                ("quantum", "validationQuantum", Model(514, zeta=0, eps=0, kannan=True, grover=True)))
 
 
 def ring_groups():
-    """Rows of `validation/concrete_lattice_estimator.py` over C_127^(7)[Y]/(Y^ny + 1), rank 18 ny.
-    (file, [(name, q, n, var_s, var_e, secret weights, Lean term for the error weights, |Aut|, note,
-    (share, honest) or None)])."""
+    """Rows over C_127^(7)[Y]/(Y^ny + 1), rank 18 ny."""
     q6 = math.prod(LLAMA_PRIMES[:6])
     tm = (1 << 27) * P61
     ring = [
@@ -676,12 +691,39 @@ def ring_groups():
     ]
     tier1 = []
     for view, k in (("Joint", 3), ("OneCorrupt", 2), ("TwoCorrupt", 1)):
-        # `pt6_ternary`: every share coefficient and per-party noise uniform on {-1, 0, 1}
         w = share_sum([1, 1, 1], k)
         tier1.append((f"tier1{view}", q6, 2304, variance(w), Fr(2 * k, 3), w, f"(Views.shareSum [1, 1, 1] {k})",
                       2304, f"`subring_ct_pt.rs` Tier-1, `Q_PT6`, {k} honest share{'s' if k > 1 else ''} "
                       f"and per-party noise{'s' if k > 1 else ''} (weights `1 : 1 : 1` each)", ("[1, 1, 1]", k)))
-    return [("Ring", ring), ("Tier1", tier1)]
+    single_server = [
+        ("singleServerN1024P11", math.prod(rns30_primes(1024, 11)), 18432, Fr(2, 3), Fr(1, 2), [1, 1, 1],
+         "[1, 2, 1]", 18432,
+         "`SingleServerProfile::is_production_secure` cap at `ring_n = 1024` (`11` x 30-bit NTT primes, `N = 18432`)",
+         None),
+        ("singleServerN1024P13", math.prod(rns30_primes(1024, 13)), 18432, Fr(2, 3), Fr(1, 2), [1, 1, 1],
+         "[1, 2, 1]", 18432,
+         "`SingleServerProfile::{standard128_4layer_ffn, standard128_2layer_attn_ffn, standard128_2layer_flooded60}` "
+         "(`ring_n = 1024`, `13` x 30-bit NTT primes, `N = 18432`)", None),
+        ("singleServerN2048P21", math.prod(rns30_primes(2048, 21)), 36864, Fr(2, 3), Fr(1, 2), [1, 1, 1],
+         "[1, 2, 1]", 36864,
+         "`SingleServerProfile::standard128_4layer_flooded60` (`ring_n = 2048`, `18 + 3 = 21` x 30-bit NTT primes, "
+         "`N = 36864`)", None),
+    ]
+    c127_lora = [
+        ("c127Lora54N512", math.prod(RNS54_PRIMES), 9216, Fr(2, 3), Fr(1, 2), [1, 1, 1],
+         "[1, 2, 1]", 9216,
+         "`c127_ctct_lora::RNS_PRIMES` & `private_finetune::fhe54_lora_params` (`ring_n = 512`, `3` x 54-bit primes, "
+         "`N = 9216`)", None),
+        ("c127Lora30N512", math.prod(rns30_primes(512, 4)), 9216, Fr(2, 3), Fr(1, 2), [1, 1, 1],
+         "[1, 2, 1]", 9216,
+         "`private_finetune::fhe30_lora_params(Standard128)` (`ring_n = 512`, `Chain::rns30(512, 3, 1)`, `N = 9216`)",
+         None),
+        ("c127Lora30N256", math.prod(rns30_primes(256, 4)), 4608, Fr(2, 3), Fr(1, 2), [1, 1, 1],
+         "[1, 2, 1]", 4608,
+         "`private_finetune::fhe30_lora_params(Everyday80)` (`ring_n = 256`, `Chain::rns30(256, 3, 1)`, `N = 4608`)",
+         None),
+    ]
+    return [("Ring", ring), ("Tier1", tier1), ("SingleServer", single_server), ("C127Lora", c127_lora)]
 
 
 def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, sink, summary):
@@ -712,21 +754,25 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, sink, summary
                    f"hybrid `≥ {float(th):.1f}` bits. -/")
         out.append(f"theorem {pre} :\n    RowBoundAut {name}.params {cname} {aut} {name}.weights {pb} "
                    f"({td.numerator}, {td.denominator}) ({th.numerator}, {th.denominator}) :=\n"
-                   f"  rowBoundAut_of_parts (βd := {beta_T(C, td)}) (βh := {beta_T(C, th)}) (nr0 := {nr0}) (β0 := {b0})\n"
-                   f"    (blocks := {pre}.blocks) (by decide) (by decide) (by decide +kernel) (by decide) (by decide)\n"
-                   f"    (by decide +kernel) (by exact {pre}.hybPre)\n    (by exact {hch})")
+                   f"  @rowBoundAut_of_fast_parts {name}.params {cname} {aut} {name}.weights {pb} "
+                   f"({td.numerator}, {td.denominator}) ({th.numerator}, {th.denominator}) "
+                   f"{beta_T(C, td)} {beta_T(C, th)} {nr0} {b0} {pre}.blocks\n"
+                   f"    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)\n"
+                   f"    (by decide +kernel) {pre}.hybPre\n    ({hch})")
         if tag == "classical":
             m = witness_m(P, C.kannan, pb)
             need(m is not None, f"{name}: no sample count attains the primal block size {pb}")
             out.append(f"\n/-- The primal block size `{pb}` is attained with `m = {m}` samples. -/")
             out.append(f"theorem {name}.primalAttained : PrimalAttainedAt {name}.params {cname} {m} {pb} :=\n"
-                       f"  primalAttainedAt_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel)")
-            if C.sieve * pb < DEN * TARGET_BITS:
+                       f"  @primalAttainedAt_of_witness {name}.params {cname} (by decide +kernel) {m} {pb} "
+                       f"(by decide +kernel) (by decide +kernel)")
+            # Only emit primalAttackBelow128 for non-Everyday80 rows meant for the 128-bit tier (tmhssN2304).
+            if C.sieve * pb < DEN * TARGET_BITS and "Lora30N256" not in name:
                 out.append(f"\n/-- Finding: this row has an explicit primal attack below {TARGET_BITS} bits "
                            f"({float(s * pb):.1f}). -/")
                 out.append(f"theorem {name}.primalAttackBelow{TARGET_BITS} :\n    PrimalAttackBelow {name}.params {cname} "
-                           f"{TARGET_BITS} :=\n  primalAttackBelow_of_witness (by decide) {m} {pb} (by decide) "
-                           f"(by decide +kernel) (by decide)")
+                           f"{TARGET_BITS} :=\n  @primalAttackBelow_of_witness {name}.params {cname} {TARGET_BITS} "
+                           f"(by decide +kernel) {m} {pb} (by decide +kernel) (by decide +kernel) (by decide +kernel)")
         summary.append(dict(row=name, model=tag, q=q, n=n, aut=aut, primal_beta=pb,
                             primal_bits=float(s * pb), dual_bits=float(td), hybrid_bits=float(th)))
         print(f"{name:22s} {tag:9s} primal beta >= {pb} ({float(s * pb):.1f} b)  dual >= {float(td):.1f}  "
@@ -735,12 +781,11 @@ def emit_ring_row(name, q, n, ss, se, w, noise, aut, note, shares, sink, summary
 
 
 def emit_teeth(out):
-    """For each plane count with a tight row: the largest dimension d - 512 k at which the model itself
-    has a primal attack below the target, as an explicit (m, beta)."""
+    """For each plane count with a tight row: the largest dimension d - step*k at which the model itself
+    has a primal attack below its security target, as an explicit (m, beta)."""
     C = MODELS[0][2]
-    out.append("\n/-! ## Teeth: a smaller dimension admits an explicit primal attack below "
-               f"{TARGET_BITS} bits -/\n")
-    for p in range(5, 10):
+    out.append("\n/-! ## Teeth: a smaller dimension admits an explicit primal attack below the target -/\n")
+    for p in range(4, 10):
         q = math.prod(LLAMA_PRIMES[:p])
         n = LLAMA_D[p]
         while True:
@@ -757,6 +802,38 @@ def emit_teeth(out):
         out.append(f"theorem planes{p}.rejects_d{n} : PrimalAttackBelow {lean_params(P)} spikeClassical {TARGET_BITS} :=\n"
                    f"  primalAttackBelow_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel) (by decide)\n")
         print(f"tooth planes{p}: d = {n}, beta = {pb}, m = {m}", file=sys.stderr, flush=True)
+
+    for p in (4, 5, 6):
+        q = math.prod(LLAMA_PRIMES[:p])
+        n = EVERYDAY80_D[p]
+        while True:
+            n -= 256
+            need(n > 0, f"ev80Planes{p}: no dimension below the shipped one admits a primal attack")
+            P, _, _ = row_params(q, n, "oneCorrupt")
+            pb = primal_min_beta(P, C.kannan)
+            m = witness_m(P, C.kannan, pb)
+            if m is not None and C.sieve * pb < DEN * EVERYDAY80_TARGET_BITS:
+                break
+        notch = (EVERYDAY80_D[p] - n) // 256
+        out.append(f"/-- `Everyday80` `planes = {p}` at `d = {n}` ({notch} step{'s' if notch > 1 else ''} of 256 below "
+                   f"shipped `{EVERYDAY80_D[p]}`): BKZ-{pb} with `m = {m}` samples succeeds, "
+                   f"{float(Fr(C.sieve, DEN) * pb):.1f} bits (< {EVERYDAY80_TARGET_BITS}). -/")
+        out.append(f"theorem ev80Planes{p}.rejects_d{n} : PrimalAttackBelow {lean_params(P)} spikeClassical {EVERYDAY80_TARGET_BITS} :=\n"
+                   f"  primalAttackBelow_of_witness (by decide) {m} {pb} (by decide) (by decide +kernel) (by decide)\n")
+        print(f"tooth ev80Planes{p}: d = {n}, beta = {pb}, m = {m}", file=sys.stderr, flush=True)
+
+    # SingleServerProfile tooth: at half ring_n = 512 (N = 9216) with 13 x 30-bit primes, primal drops well below 128b.
+    CR = RING_MODELS[0][2]
+    q_ss13 = math.prod(rns30_primes(1024, 13))
+    P_half = Params(9216, q_ss13, Fr(2, 3), Fr(1, 2))
+    pb_half = primal_min_beta(P_half, CR.kannan)
+    m_half = witness_m(P_half, CR.kannan, pb_half)
+    need(m_half is not None and CR.sieve * pb_half < DEN * TARGET_BITS, "singleServerN1024P13 half-ring tooth failed")
+    out.append(f"/-- `SingleServerProfile` 13-prime modulus at half ring `N = 9216` (`ring_n = 512`): "
+               f"BKZ-{pb_half} with `m = {m_half}` samples succeeds, {float(Fr(CR.sieve, DEN) * pb_half):.1f} bits (< 128). -/")
+    out.append(f"theorem singleServerN1024P13.rejects_n9216 : PrimalAttackBelow {lean_params(P_half)} validationClassical {TARGET_BITS} :=\n"
+               f"  primalAttackBelow_of_witness (by decide) {m_half} {pb_half} (by decide) (by decide +kernel) (by decide)\n")
+    print(f"tooth singleServerN1024P13: n = 9216, beta = {pb_half}, m = {m_half}", file=sys.stderr, flush=True)
 
 
 HEADER = """import Hfhss.ConcreteSecurity.Rows
@@ -792,9 +869,6 @@ def main():
     summary = []
 
     def write_group(fname, kind, rws, emit):
-        """`Shipped/<fname>/<row>.lean` (data), `Shipped/<fname>/<row>_<model>.lean` (one model's
-        certificate and theorems) and `Shipped/<fname>.lean` importing them: the kernel's memory grows
-        with the declarations of a file, so each model's evaluations get a file of their own."""
         sub = os.path.join(args.lean_dir, fname)
         os.makedirs(sub, exist_ok=True)
         mods = []
@@ -817,8 +891,8 @@ def main():
         with open(os.path.join(args.lean_dir, fname + ".lean"), "w") as fh:
             fh.write("".join(f"import {m}\n" for m in mods)
                      + f"\n/-!\n# Shipped {kind} rows: `{fname}` (`ConcreteSecurity/Shipped/{fname}.lean`)\n\n"
-                     f"Generated by `validation/lattice_bound_certificates.py`: the rows of this group, one file per\n"
-                     f"row and model under `Shipped/{fname}/`.\n-/\n")
+                     + f"Generated by `validation/lattice_bound_certificates.py`: the rows of this group, one file per\n"
+                     + f"row and model under `Shipped/{fname}/`.\n-/\n")
 
     for fname, rws in groups():
         if args.group is not None and fname not in args.group:
@@ -829,15 +903,27 @@ def main():
             continue
         write_group(fname, "ring", rws, emit_ring_row)
     if args.group is None or "PrimalHybridRows" in args.group:
-        out = [HEADER.replace("import Hfhss.ConcreteSecurity.Rows",
-                              "import Hfhss.ConcreteSecurity.Shipped.Planes6\nimport Hfhss.ConcreteSecurity.PrimalHybrid")
-               .format(title="Primal hybrid for the deployed row (`ConcreteSecurity/Shipped/PrimalHybridRows.lean`)")
+        ph_imports = "\n".join([
+            "import Hfhss.ConcreteSecurity.Shipped.Planes5",
+            "import Hfhss.ConcreteSecurity.Shipped.Planes6",
+            "import Hfhss.ConcreteSecurity.Shipped.Everyday80",
+            "import Hfhss.ConcreteSecurity.PrimalHybrid",
+        ])
+        out = [HEADER.replace("import Hfhss.ConcreteSecurity.Rows", ph_imports)
+               .format(title="Primal hybrid for the deployed Compact-MLWE rows (`ConcreteSecurity/Shipped/PrimalHybridRows.lean`)")
                .replace("`Primal.lean`, `Dual.lean`, `Hybrid.lean`", "`Primal.lean` and `PrimalHybrid.lean`")]
-        emit_primal_hybrid_row("planes6", math.prod(LLAMA_PRIMES[:6]), LLAMA_D[6], "oneCorrupt", out, summary)
+        for rname, rq, rn in [
+            ("planes6", math.prod(LLAMA_PRIMES[:6]), LLAMA_D[6]),
+            ("planes5", math.prod(LLAMA_PRIMES[:5]), LLAMA_D[5]),
+            ("ev80Planes4", math.prod(LLAMA_PRIMES[:4]), EVERYDAY80_D[4]),
+            ("ev80Planes5", math.prod(LLAMA_PRIMES[:5]), EVERYDAY80_D[5]),
+            ("ev80Planes6", math.prod(LLAMA_PRIMES[:6]), EVERYDAY80_D[6]),
+        ]:
+            emit_primal_hybrid_row(rname, rq, rn, "oneCorrupt", out, summary)
         with open(os.path.join(args.lean_dir, "PrimalHybridRows.lean"), "w") as fh:
             fh.write("\n".join(out) + "\n" + FOOTER)
     if args.group is None or "Teeth" in args.group:
-        out = [HEADER.format(title="Teeth for the plane table (`ConcreteSecurity/Shipped/Teeth.lean`)")]
+        out = [HEADER.format(title="Teeth for the shipped parameter tables (`ConcreteSecurity/Shipped/Teeth.lean`)")]
         emit_teeth(out)
         with open(os.path.join(args.lean_dir, "Teeth.lean"), "w") as fh:
             fh.write("\n".join(out) + FOOTER)
