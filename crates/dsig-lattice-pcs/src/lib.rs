@@ -10,6 +10,7 @@
 pub mod ajtai_int8;
 pub mod commit;
 pub mod fold_rel;
+pub mod fold_ring71;
 pub mod lab;
 pub mod outer_lab;
 pub mod params;

@@ -1,21 +1,30 @@
 /-
-# `Dsig.Piop.PiopZkSoundMain` — end-to-end soundness of `verifyZk` against `Dsig.Ir.Sat`
+# `Dsig.Piop.PiopZkSoundMain` — end-to-end soundness of `verifyZk` against `Dsig.Ir.SatEval`
 
 Completes the hiding-mode soundness proof started in `Dsig.Piop.PiopZkSound` for arbitrary inverse
-grouping `K`:
+grouping `K` and arbitrary validated `evalChecks` (lifting `d.evalChecks = []`):
 
 1. `Term F` multiplication (`mulTerms`) and term representations of `groupDen` and `groupFrac`.
 2. Inverse-check soundness (`zk_inv_sound`): off `(G_ti - 1) + m + (1 + m · d_zk)` of `|S|`,
    every group of table `ti` satisfies `D_j(x) · psi_j(x, 0, 0) = 1` on every row `x < 2^n`.
-3. Channel-check soundness (`zk_channel_sound`): replicated tables `repHat`, `mle_repHat`,
-   `cubeSum_repHat`, and `Dsig.Piop.ZkGroup.{grouped_dens_ne_zero, grouped_row_sum}` reduce the
-   channel sum-check (when every table's inverse check holds on the slice) to `Σ_b lambda^b ·
-   Σ_{rows of b} num / den = 0`, bounding an unbalanced bus by `(B - 1) + (1 + (nMax + 2) d_zk)`.
+3. Combined channel-check soundness (`zk_channel_sound` and `zk_channel_eval_sound`): replicated
+   tables `repHat`, `mle_repHat`, `cubeSum_repHat`, `repEvalWeight`, `chanAllTerms`, and
+   `Dsig.Piop.ZkEvalChecks.sum_evalTables_eq_checkSum` reduce the combined bus + eval channel
+   sum-check to `B(lam) + Σ_{ci < E} eps^(ci + 1) · E_{ci}(rho) = 0`, bounding an unbalanced bus
+   by `(B - 1) + E_active + (1 + (nMax + 2) d_zk)` and a failing eval check `c` by
+   `evalCheckDegree d c + E + (1 + (nMax + 2) d_zk)`.
 4. Placement inside `verifyZk` (`ZAdv`, `numChallengesZk`, `RunGoodZk`), the main theorems
-   `piop_zk_sound` and `piop_zk_extract`, and the second-phase theorem `piop_zk_sound_phase2`.
+   `piop_zk_sound` and `piop_zk_extract` against `SatEval`, and the second-phase theorems
+   `piop_zk_sound_phase2` and `piop_zk_extract_phase2` against `SatEvalAt`.
+
+Model scope: `Dsig.Piop.ZkVerifier` and this soundness proof model the `n + 2` blinded-column
+shape `C^(x, z_0, z_1)` (matching `zk.rs` directly for all tables with `log_rows ≥ 3`; tables
+with `log_rows ≤ 2` additionally pad blinding coordinates in Rust to `m = max(n + 2, 5)` for
+multi-opening hiding).
 -/
 import Dsig.Piop.PiopZkSound
 import Dsig.Piop.PiopZkGroup
+import Dsig.Piop.PiopZkEvalChecks
 import Dsig.Piop.PiopSoundSat
 import Dsig.Piop.PiopSoundEval
 import Dsig.Piop.PiopSoundPhase2
@@ -24,7 +33,7 @@ import Dsig.Tactics.FieldAlg
 namespace Dsig.Piop.ZkSound
 
 open Dsig.Ir Dsig.Piop.Twist Dsig.Piop.Verifier Dsig.Piop.ZkVerifier Dsig.Piop.ZkGroup
-  CommRingOps LawfulCommRing LawfulIntegralDomain
+  Dsig.Piop.ZkEvalChecks CommRingOps LawfulCommRing LawfulIntegralDomain
 
 set_option autoImplicit false
 set_option linter.unusedSectionVars false
@@ -1672,145 +1681,479 @@ theorem chanTables_true (lp : List F) (alpha : F) (bp ptb : List F) (hpt : ptb.l
       rw [← groupsOf_flatten K (termsOf d ti)]
       exact List.mem_flatten.mpr ⟨g, hgm, hbk⟩)
 
-theorem chanZGood_masked (hev : d.evalChecks = []) (hne : (gkrTables d).isEmpty = false)
-    (alpha : F) (bp : List F) (slot0 : Nat) (pre0 : List F) (k0 : Nat) (more : List F)
-    (lam rho : F) (ptb : List F) (hpt : ptb.length = nMax d + 2)
-    (h : ChanZGood ι limb d pub Chat Gc Psi P K alpha bp slot0 pre0 k0 more
-      (lam :: rho :: ptb) = true) :
+theorem lt_of_mem_evalTables {ti : Nat} (h : ti ∈ evalTables d) : ti < d.tables.length := by
+  simp only [evalTables, List.mem_filter, List.mem_range] at h
+  exact h.1
+
+/-- Replicated zero-extended eval weight table of `(ti, ct)` over `nMax d + 2` variables. -/
+def repEvalWeight (ti : Nat) (rho : F) (cw : List F) (ct : Nat × EmitEvalTerm) : Nat → F :=
+  repHat (zkTable d ti).logRows (nMax d)
+    (sliceExt (zkTable d ti).logRows (evalWeight ι pub d rho cw ct))
+
+theorem mle_repEvalWeight (ti : Nat) (hle : (zkTable d ti).logRows ≤ nMax d) (rho : F)
+    (cw : List F) (ct : Nat × EmitEvalTerm) (ptb : List F) (hpt : ptb.length = nMax d + 2) :
+    mle (repEvalWeight ι d pub ti rho cw ct) ptb
+      = mul (mle (evalWeight ι pub d rho cw ct) (ptb.take (zkTable d ti).logRows))
+          (sliceMask (nMax d) ptb) := by
+  unfold repEvalWeight
+  rw [mle_repHat _ _ hle _ ptb hpt]
+  obtain ⟨xs, z0, z1, rfl, hxs⟩ := split_two ptb (nMax d) hpt
+  have htake : (xs ++ [z0, z1]).take (zkTable d ti).logRows = xs.take (zkTable d ti).logRows := by
+    rw [List.take_append_of_le_length (by omega)]
+  have hdrop : ((xs ++ [z0, z1]).drop (nMax d)).take 2 = [z0, z1] := by
+    rw [← hxs, List.drop_left]; rfl
+  have hxt_len : (xs.take (zkTable d ti).logRows).length = (zkTable d ti).logRows := by
+    rw [List.length_take, hxs]; exact Nat.min_eq_left hle
+  rw [htake, hdrop, mle_sliceExt _ _ _ z0 z1 hxt_len, sliceMask_split _ xs z0 z1 hxs, mul_comm]
+
+/-- The eval-check summand of the channel check over `nMax d + 2` variables. -/
+def chanEvalTerms (rho : F) (cw : List F) : List (Term F) :=
+  prependF (Factor.full (sliceTab (nMax d)))
+    ((evalTables d).flatMap (fun ti =>
+      let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
+      (evalTermsOf d ti).flatMap (fun ct =>
+        scaleT invRep
+          (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
+            (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))))
+
+/-- The full summand of the channel check (bus terms + eval-check terms) over `nMax d + 2` variables. -/
+def chanAllTerms (lp : List F) (alpha : F) (bp : List F) (rho : F) (cw : List F) : List (Term F) :=
+  chanTerms ι limb d pub Chat Psi K lp alpha bp ++ chanEvalTerms ι d pub Chat rho cw
+
+theorem chanEvalTerms_valid (rho : F) (cw : List F) :
+    TermsValid (chanEvalTerms ι d pub Chat rho cw) := by
+  apply prependF_valid _ (Factor.full_valid _)
+  apply termsValid_flatMap; intro ti _
+  apply termsValid_flatMap; intro ct _
+  apply termsValid_scaleT
+  exact prependF_valid _ (Factor.full_valid _) (exprTerms_valid ι _ _)
+
+theorem chanEvalTerms_deg (heva : EvalAdmissible d) (rho : F) (cw : List F) :
+    ∀ t ∈ chanEvalTerms ι d pub Chat rho cw, ∀ i, termDeg t i ≤ chanDeg d K := by
+  have hfold_ge : ∀ (l : List Nat), 1 ≤ l.foldr max 1 := by
+    intro l; induction l with
+    | nil => exact Nat.le_refl 1
+    | cons x l ih => simp only [List.foldr_cons]; omega
+  have hchan3 : 3 ≤ chanDeg d K := by
+    unfold chanDeg
+    have := hfold_ge ((gkrTables d).map (maxGroup d K))
+    omega
+  have h1 : ∀ t ∈ (evalTables d).flatMap (fun ti =>
+        let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
+        (evalTermsOf d ti).flatMap (fun ct =>
+          scaleT invRep
+            (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
+              (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))),
+      ∀ i, termDeg t i ≤ 2 := by
+    apply deg_flatMap; intro ti _
+    apply deg_flatMap; intro ct hct
+    apply scaleT_deg
+    have haff := heva.evalTerm_affine hct
+    intro t ht i
+    have h2 := prependF_deg (Factor.full (repEvalWeight ι d pub ti rho cw ct))
+      (fun t' ht' j => Nat.le_trans (exprTerms_deg ι _ _ t' ht' j) haff) t ht i
+    omega
+  have h2 := prependF_deg (Factor.full (sliceTab (nMax d))) h1
+  intro t ht i
+  have := h2 t ht i
+  omega
+
+theorem chanAllTerms_valid (lp : List F) (alpha : F) (bp : List F) (rho : F) (cw : List F)
+    (haff : ∀ ti ∈ gkrTables d, ∀ bk ∈ termsOf d ti, TermAffine (termAt d bk)) :
+    TermsValid (chanAllTerms ι limb d pub Chat Psi K lp alpha bp rho cw) :=
+  termsValid_append (chanTerms_valid ι limb d pub Chat Psi K lp alpha bp haff)
+    (chanEvalTerms_valid ι d pub Chat rho cw)
+
+theorem chanAllTerms_deg (heva : EvalAdmissible d) (lp : List F) (alpha : F) (bp : List F)
+    (rho : F) (cw : List F)
+    (haff : ∀ ti ∈ gkrTables d, ∀ bk ∈ termsOf d ti, TermAffine (termAt d bk)) :
+    ∀ t ∈ chanAllTerms ι limb d pub Chat Psi K lp alpha bp rho cw, ∀ i, termDeg t i ≤ chanDeg d K := by
+  intro t ht i
+  rcases List.mem_append.mp ht with ht | ht
+  · exact chanTerms_deg ι limb d pub Chat Psi K lp alpha bp haff t ht i
+  · exact chanEvalTerms_deg ι d pub Chat K heva rho cw t ht i
+
+/-- The hypercube sum of `chanEvalTerms` equals `Σ_{ci < E} cw[ci] · evalCheckAt c_ci rho`. -/
+theorem cubeSum_chanEvalTerms (hι : FpHom ι) (ha : Admissible d) (heva : EvalAdmissible d)
+    (rho : F) (cw : List F) :
+    cubeSum (chanEvalTerms ι d pub Chat rho cw) (nMax d + 2)
+      = sumTo (fun ci => mul (cw.getD ci zero)
+          (evalCheckAt ι d pub Chat (d.evalChecks.getD ci ⟨"", []⟩) rho)) d.evalChecks.length := by
+  have hnmax_le : nMax d ≤ 24 := by
+    unfold nMax
+    cases hd : d.tables with
+    | nil => simp
+    | cons _ _ =>
+      simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
+      rw [← hd]
+      exact foldr_max_le (·.logRows) 24 d.tables (fun t ht => (ha.rows t ht).2)
+  have hswap : ∀ {α : Type} (l : List α) (f : α → Nat → F) (M : Nat),
+      sumTo (fun j => Dsig.Piop.ZkVerifier.sumF (l.map (fun a => f a j))) M
+      = Dsig.Piop.ZkVerifier.sumF (l.map (fun a => sumTo (f a) M)) := by
+    intro α l f M
+    induction l with
+    | nil => exact sumTo_eq_zero M (fun _ _ => rfl)
+    | cons a l ih =>
+      show sumTo (fun j => add (f a j) (Dsig.Piop.ZkVerifier.sumF (l.map (fun a => f a j)))) M
+        = add (sumTo (f a) M) (Dsig.Piop.ZkVerifier.sumF (l.map (fun a => sumTo (f a) M)))
+      rw [sumTo_add, ih]
+  have hti_sum : ∀ ti ∈ evalTables d,
+      sumTo (fun j => mul (sliceTab (nMax d) j)
+        (evalTerms ((evalTermsOf d ti).flatMap (fun ct =>
+          scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows)))
+            (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
+              (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))) j)) (2 ^ (nMax d + 2))
+      = Dsig.Piop.Verifier.sumF ((evalTermsOf d ti).map (fun ct =>
+          sumTo (fun x => mul (evalWeight ι pub d rho cw ct x)
+            (evalF ι (rowEnv ι d pub Chat [] ti x) ct.2.poly.value)) (2 ^ (zkTable d ti).logRows))) := by
+    intro ti hti
+    have hti_lt : ti < d.tables.length := lt_of_mem_evalTables d hti
+    have hle : (zkTable d ti).logRows ≤ nMax d := logRows_le_nMax d ti hti_lt
+    let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
+    let rowVal : Nat → F := fun r =>
+      Dsig.Piop.ZkVerifier.sumF ((evalTermsOf d ti).map (fun ct =>
+        mul invRep (mul (sliceExt (zkTable d ti).logRows (evalWeight ι pub d rho cw ct) r)
+          (evalF ι (fun nm => zkHat ι d pub Chat ti nm r) ct.2.poly.value))))
+    have hcongr : ∀ j, j < 2 ^ (nMax d + 2) →
+        mul (sliceTab (nMax d) j)
+          (evalTerms ((evalTermsOf d ti).flatMap (fun ct =>
+            scaleT invRep (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
+              (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))) j)
+        = mul (sliceTab (nMax d) j)
+            (rowVal (j % 2 ^ (zkTable d ti).logRows + 2 ^ (zkTable d ti).logRows * (j / 2 ^ nMax d))) := by
+      intro j _
+      congr 1
+      rw [evalTerms_flatMap]
+      congr 1
+      apply List.map_congr_left
+      intro ct _
+      rw [evalTerms_scaleT, evalTerms_prependF, evalTerms_exprTerms]
+      rfl
+    rw [sumTo_congr _ hcongr, cubeSum_slice_rep ι hι _ _ hle rowVal, ← sumTo_mul_left]
+    have hpull : ∀ x, x < 2 ^ (zkTable d ti).logRows →
+        mul (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows)) (rowVal x)
+        = Dsig.Piop.ZkVerifier.sumF ((evalTermsOf d ti).map (fun ct =>
+            mul (evalWeight ι pub d rho cw ct x)
+              (evalF ι (rowEnv ι d pub Chat [] ti x) ct.2.poly.value))) := by
+      intro x hx
+      have hdist : ∀ l : List (Nat × EmitEvalTerm),
+          Dsig.Piop.ZkVerifier.sumF (l.map (fun ct =>
+            mul invRep (mul (sliceExt (zkTable d ti).logRows (evalWeight ι pub d rho cw ct) x)
+              (evalF ι (fun nm => zkHat ι d pub Chat ti nm x) ct.2.poly.value))))
+          = mul invRep (Dsig.Piop.ZkVerifier.sumF (l.map (fun ct =>
+              mul (evalWeight ι pub d rho cw ct x)
+                (evalF ι (rowEnv ι d pub Chat [] ti x) ct.2.poly.value)))) := by
+        intro l; induction l with
+        | nil => exact (mul_zero _).symm
+        | cons ct l ihl =>
+          show add (mul invRep _) (Dsig.Piop.ZkVerifier.sumF _)
+            = mul invRep (add _ (Dsig.Piop.ZkVerifier.sumF _))
+          rw [ihl, left_distrib]
+          congr 2
+          have hse : sliceExt (zkTable d ti).logRows (evalWeight ι pub d rho cw ct) x
+              = evalWeight ι pub d rho cw ct x := ite_eq_left hx
+          rw [hse, evalF_congr ι _ _ ct.2.poly.value (fun nm _ => zkHat_eq_colTab ι d pub Chat ti nm x hx)]
+          rfl
+      unfold rowVal
+      rw [hdist, ← mul_assoc, LawfulField.mul_inv_cancel _ (two_pow_ne_zero ι hι _ (by omega)), one_mul]
+    rw [sumTo_congr _ hpull, hswap]
+    rfl
+  unfold cubeSum chanEvalTerms
+  have hdist_slice : ∀ j, evalTerms (prependF (Factor.full (sliceTab (nMax d)))
+        ((evalTables d).flatMap (fun ti =>
+          let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
+          (evalTermsOf d ti).flatMap (fun ct =>
+            scaleT invRep (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
+              (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))))) j
+      = Dsig.Piop.ZkVerifier.sumF ((evalTables d).map (fun ti =>
+          mul (sliceTab (nMax d) j)
+            (evalTerms ((evalTermsOf d ti).flatMap (fun ct =>
+              scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows)))
+                (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
+                  (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))) j))) := by
+    intro j
+    rw [evalTerms_prependF, evalTerms_flatMap]
+    dsimp only [Factor.full]
+    generalize evalTables d = ets
+    induction ets with
+    | nil => exact mul_zero _
+    | cons ti ets ih =>
+      show mul (sliceTab (nMax d) j) (add _ (Dsig.Piop.ZkVerifier.sumF (ets.map _)))
+        = add (mul (sliceTab (nMax d) j) _) (Dsig.Piop.ZkVerifier.sumF (ets.map _))
+      rw [left_distrib, ih]
+  rw [sumTo_congr _ (fun j _ => hdist_slice j), hswap]
+  have hmap_eq : ((evalTables d).map (fun ti =>
+        sumTo (fun j => mul (sliceTab (nMax d) j)
+          (evalTerms ((evalTermsOf d ti).flatMap (fun ct =>
+            scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows)))
+              (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
+                (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))) j)) (2 ^ (nMax d + 2))))
+      = (evalTables d).map (fun ti =>
+          Dsig.Piop.Verifier.sumF ((evalTermsOf d ti).map (fun ct =>
+            sumTo (fun x => mul (evalWeight ι pub d rho cw ct x)
+              (evalF ι (rowEnv ι d pub Chat [] ti x) ct.2.poly.value)) (2 ^ (zkTable d ti).logRows)))) :=
+    List.map_congr_left hti_sum
+  rw [hmap_eq]
+  exact sum_evalTables_eq_checkSum ι hι d pub Chat heva rho cw
+
+theorem chanEvalTables_no_libra_psi (rho : F) (cw ptb : List F) :
+    ∀ (tis : List Nat) (s0 s1 : ISt F) (t0 : F) (cl0 : ZClaims F),
+      chanEvalTables ι (zInteractive P) d pub rho cw ptb tis s0 = .ok ((t0, cl0), s1) →
+      cl0.libra = [] ∧ cl0.psi = []
+  | [], _, _, _, _, h => by cases h; exact ⟨rfl, rfl⟩
+  | ti :: tis, s0, s1, t0, cl0, h => by
+    unfold chanEvalTables at h
+    obtain ⟨⟨⟨_, c1⟩, s1'⟩, hc1, h⟩ := bind_ok h
+    obtain ⟨⟨⟨_, c2⟩, s2'⟩, hc2, h⟩ := bind_ok h
+    cases h
+    unfold chanEvalTable at hc1
+    obtain ⟨⟨_, _⟩, _, hc1⟩ := bind_ok hc1
+    obtain ⟨_, _, hc1⟩ := bind_ok hc1
+    cases hc1
+    obtain ⟨hl, hp⟩ := chanEvalTables_no_libra_psi rho cw ptb tis _ _ _ _ hc2
+    exact ⟨by simp [ZClaims.app, hl], by simp [ZClaims.app, hp]⟩
+
+theorem chanEvalTables_true (rho : F) (cw ptb : List F) (hpt : ptb.length = nMax d + 2) :
+    ∀ (tis : List Nat) (s s' : ISt F) (tot : F) (cls : ZClaims F),
+      (∀ ti ∈ tis, ti < d.tables.length) →
+      chanEvalTables ι (zInteractive P) d pub rho cw ptb tis s = .ok ((tot, cls), s') →
+      ZkClaimsOk ι limb d pub Chat Gc Psi cls →
+      tot = Dsig.Piop.ZkVerifier.sumF (tis.map (fun ti =>
+        let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
+        Dsig.Piop.ZkVerifier.sumF ((evalTermsOf d ti).map (fun ct =>
+          mul invRep (mul (mle (repEvalWeight ι d pub ti rho cw ct) ptb)
+            (evalF ι (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb) ct.2.poly.value))))))
+  | [], s, s', tot, cls, _, h, _ => by cases h; rfl
+  | ti :: tis, s, s', tot, cls, hlt, h, hcl => by
+    unfold chanEvalTables at h
+    obtain ⟨⟨⟨a, ca⟩, s1⟩, h1, h⟩ := bind_ok h
+    obtain ⟨⟨⟨b, cb⟩, s2⟩, h2, h⟩ := bind_ok h
+    cases h
+    have hca : ZkClaimsOk ι limb d pub Chat Gc Psi ca :=
+      ⟨fun c hc => hcl.1 c (List.mem_append_left _ hc),
+       fun c hc => hcl.2.1 c (List.mem_append_left _ hc),
+       fun c hc => hcl.2.2 c (List.mem_append_left _ hc)⟩
+    have hcb : ZkClaimsOk ι limb d pub Chat Gc Psi cb :=
+      ⟨fun c hc => hcl.1 c (List.mem_append_right _ hc),
+       fun c hc => hcl.2.1 c (List.mem_append_right _ hc),
+       fun c hc => hcl.2.2 c (List.mem_append_right _ hc)⟩
+    have ih := chanEvalTables_true rho cw ptb hpt tis s1 s' b cb
+      (fun t ht => hlt t (List.mem_cons_of_mem _ ht)) h2 hcb
+    show add a b = add _ _
+    rw [ih]
+    congr 1
+    unfold chanEvalTable at h1
+    obtain ⟨⟨⟨value, c1⟩, s1a⟩, hr1, h1⟩ := bind_ok h1
+    obtain ⟨s1b, hc0, h1⟩ := bind_ok h1
+    cases h1
+    have hti_lt : ti < d.tables.length := hlt ti List.mem_cons_self
+    have hle : (zkTable d ti).logRows ≤ nMax d := logRows_le_nMax d ti hti_lt
+    let sub' := ptb.take (zkTable d ti).logRows ++ (ptb.drop (nMax d)).take 2
+    have hsub_len : sub'.length = (zkTable d ti).logRows + 2 := by
+      simp only [sub', List.length_append, List.length_take, List.length_drop, hpt]; omega
+    obtain ⟨xs, z0, z1, hsub_eq, hxs⟩ := split_two sub' (zkTable d ti).logRows hsub_len
+    congr 1
+    apply List.map_congr_left
+    intro ct hct
+    rw [mle_repEvalWeight ι d pub ti hle rho cw ct ptb hpt]
+    have heval : evalF ι (envOf (zkTable d ti) value) ct.2.poly.value
+        = evalF ι (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb) ct.2.poly.value := by
+      apply evalF_congr
+      intro nm hnm
+      show value (colIdx _ nm) = mle (repHat _ _ (zkHat ι d pub Chat ti nm)) ptb
+      rw [mle_repHat _ _ hle _ ptb hpt]
+      change value (colIdx _ nm) = mle (hatTab ι d pub Chat ti (colIdx _ nm)) sub'
+      rw [hsub_eq]
+      rw [show ptb.take (zkTable d ti).logRows ++ (ptb.drop (nMax d)).take 2 = xs ++ [z0, z1] from hsub_eq] at hr1
+      apply (readZ_true ι d pub Chat P ti _ xs z0 z1 hxs _ _ _ value c1 hr1 hca.1 _ _).1
+      by_cases hcol : colIdx (zkTable d ti) nm < (zkTable d ti).columns.length
+      · left
+        simp only [refsOf, List.mem_filter, List.mem_range, hcol, true_and,
+          List.contains_iff_mem, List.mem_map]
+        exact ⟨nm, List.mem_flatMap.mpr ⟨ct, hct, hnm⟩, rfl⟩
+      · right; omega
+    rw [heval]
+    field_alg
+
+/-- Post-challenge body of `channelZ`: runs `maskedSc`, `chanTables`, `chanEvalTables`, and the
+final check on `u ++ more`, returning `true` iff it accepts with every claim holding on `(Chat, Gc, Psi)`. -/
+def ChanBodyGood (lp : List F) (alpha : F) (bp : List F) (rho : F) (cw : List F)
+    (slot0 : Nat) (pre1 : List F) (k0 : Nat) (more u : List F) : Bool :=
+  let run : Except ZErr (ZClaims F × ISt F) := do
+    let s ← (zInteractive P).count ⟨pre1, u ++ more, k0⟩ ((gkrTables d).length + (evalTables d).length)
+    let (((ptb, f), lc), s) ← maskedSc ι (zInteractive P) (nMax d + 2) (chanDeg d K) slot0 s
+    let ((totB, clsB), s) ← chanTables ι limb (zInteractive P) d pub K lp alpha bp ptb
+      (groupOffsets d K (gkrTables d) 0) s
+    let ((totE, clsE), s) ← chanEvalTables ι (zInteractive P) d pub rho cw ptb (evalTables d) s
+    if f = mul (sliceMask (nMax d) ptb) (add totB totE) then
+      .ok (⟨clsB.cols ++ clsE.cols, lc, clsB.psi ++ clsE.psi⟩, s)
+    else .error .channel
+  match run with
+  | .ok (cls, _) => decide (ZkClaimsOk ι limb d pub Chat Gc Psi cls)
+  | .error _ => false
+
+theorem chanBodyGood_masked (lp : List F) (alpha : F) (bp : List F) (rho : F) (cw : List F)
+    (slot0 : Nat) (pre1 : List F) (k0 : Nat) (more : List F)
+    (rm : F) (ptb : List F) (hpt : ptb.length = nMax d + 2)
+    (h : ChanBodyGood ι limb d pub Chat Gc Psi P K lp alpha bp rho cw slot0 pre1 k0 more
+      (rm :: ptb) = true) :
     MaskedGood (node ι) (dzkOf (chanDeg d K))
-      (chanTerms ι limb d pub Chat Psi K (powers lam (buses d).length) alpha bp)
+      (chanAllTerms ι limb d pub Chat Psi K lp alpha bp rho cw)
       (zkMasks ι limb Gc slot0 (nMax d + 2) (ellOf (chanDeg d K)))
-      ((P (pre0 ++ [lam]) k0).getD 0 zero)
-      (fun rho q => P (pre0 ++ [lam] ++ [rho] ++ q) (k0 + 1 + q.length)) (rho :: ptb) = true := by
+      ((P pre1 k0).getD 0 zero)
+      (fun rm q => P (pre1 ++ [rm] ++ q) (k0 + 1 + q.length)) (rm :: ptb) = true := by
   have hD : 0 < dzkOf (chanDeg d K) := by
     have h1 := (dzkOf_spec (chanDeg d K)).1
     have h2 : 2 ≤ chanDeg d K := Nat.le_add_right 2 _
     omega
-  have hevt : evalTables d = [] := evalTables_nil d hev
-  unfold ChanZGood channelZ at h
-  simp only [hne, Bool.false_eq_true, ite_false, hevt, List.isEmpty_nil, ite_true,
-    List.cons_append, List.append_assoc, zInteractive_draw, zInteractive_count, bind, Except.bind] at h
+  unfold ChanBodyGood at h
+  simp only [List.cons_append, zInteractive_count, bind, Except.bind] at h
   unfold maskedSc at h
   simp only [zInteractive_count, zInteractive_recv, bind, Except.bind] at h
-  by_cases h1 : (P (pre0 ++ [lam]) k0).length = 1
+  by_cases h1 : (P pre1 k0).length = 1
   · rw [ite_eq_left h1] at h
     simp only [zInteractive_draw] at h
-    have hsc := scZ_interactive ι P _ hD (pre0 ++ [lam] ++ [rho]) more (k0 + 1) ptb []
-      (mul rho ((P (pre0 ++ [lam]) k0).getD 0 zero))
+    have hsc := scZ_interactive ι P _ hD (pre1 ++ [rm]) more (k0 + 1) ptb []
+      (mul rm ((P pre1 k0).getD 0 zero))
     simp only [List.append_nil, List.length_nil, Nat.add_zero] at hsc
     rw [← hpt, hsc] at h
     unfold MaskedGood
     simp only [List.getD_cons_zero, List.drop_succ_cons, List.drop_zero]
-    cases hrun : scRunRust (node ι) (fun q => P (pre0 ++ [lam] ++ [rho] ++ q) (k0 + 1 + q.length))
-        (fun _ => dzkOf (chanDeg d K)) [] (mul rho ((P (pre0 ++ [lam]) k0).getD 0 zero)) ptb with
+    cases hrun : scRunRust (node ι) (fun q => P (pre1 ++ [rm] ++ q) (k0 + 1 + q.length))
+        (fun _ => dzkOf (chanDeg d K)) [] (mul rm ((P pre1 k0).getD 0 zero)) ptb with
     | none => rw [hrun] at h; simp at h
     | some c =>
       rw [hrun] at h
       simp only at h
-      by_cases h2 : (P (pre0 ++ [lam] ++ [rho] ++ ptb) (k0 + 1 + ptb.length)).length = ptb.length
+      by_cases h2 : (P (pre1 ++ [rm] ++ ptb) (k0 + 1 + ptb.length)).length = ptb.length
       · rw [ite_eq_left h2] at h
         simp only [List.nil_append] at h
-        generalize hct : chanTables ι limb (zInteractive P) d pub K (powers lam (buses d).length)
+        generalize hct : chanTables ι limb (zInteractive P) d pub K lp
           alpha bp ptb (groupOffsets d K (gkrTables d) 0) _ = ct at h
         rcases ct with e | ⟨⟨totB, clsB⟩, s'⟩
         · simp at h
-        · simp only [chanEvalTables, ZClaims.empty, List.append_nil, add_zero] at h
-          generalize hge : P (pre0 ++ [lam] ++ [rho] ++ ptb) (k0 + 1 + ptb.length) = ge at h h2
-          by_cases hchk : sub c (mul rho (Dsig.Piop.ZkVerifier.sumF ge))
-              = mul (sliceMask (nMax d) ptb) totB
-          · rw [ite_eq_left hchk] at h
-            have hcl : ZkClaimsOk ι limb d pub Chat Gc Psi ⟨clsB.cols, _, clsB.psi⟩ := of_decide_eq_true h
-            apply decide_eq_true
-            have hmask : maskVal (zkMasks ι limb Gc slot0 (nMax d + 2) (ellOf (chanDeg d K))) 0 ptb
-                = Dsig.Piop.ZkVerifier.sumF ge := by
-              unfold zkMasks
-              rw [List.range_eq_range', maskVal_range', list_eq_range_getD ge, h2, hpt,
-                ← List.range_eq_range']
+        · simp only at h
+          generalize hce : chanEvalTables ι (zInteractive P) d pub rho cw ptb (evalTables d) s' = ce at h
+          rcases ce with e | ⟨⟨totE, clsE⟩, s''⟩
+          · simp at h
+          · simp only at h
+            generalize hge : P (pre1 ++ [rm] ++ ptb) (k0 + 1 + ptb.length) = ge at h h2
+            by_cases hchk : sub c (mul rm (Dsig.Piop.ZkVerifier.sumF ge))
+                = mul (sliceMask (nMax d) ptb) (add totB totE)
+            · rw [ite_eq_left hchk] at h
+              have hcl : ZkClaimsOk ι limb d pub Chat Gc Psi ⟨clsB.cols ++ clsE.cols, _, clsB.psi ++ clsE.psi⟩ :=
+                of_decide_eq_true h
+              apply decide_eq_true
+              have hmask : maskVal (zkMasks ι limb Gc slot0 (nMax d + 2) (ellOf (chanDeg d K))) 0 ptb
+                  = Dsig.Piop.ZkVerifier.sumF ge := by
+                unfold zkMasks
+                rw [List.range_eq_range', maskVal_range', list_eq_range_getD ge, h2, hpt,
+                  ← List.range_eq_range']
+                congr 1
+                apply List.map_congr_left
+                intro i hi
+                rw [List.mem_range] at hi
+                have hmem := hcl.2.1 ⟨slot0 + i, ellOf (chanDeg d K), ptb.getD i zero, ge.getD i zero⟩ (by
+                  show _ ∈ List.map _ _
+                  rw [zipIdx_zip_map ptb ge h2.symm (fun r g i =>
+                    (⟨slot0 + i, ellOf (chanDeg d K), r, g⟩ : LibraClaim F))]
+                  exact List.mem_map.mpr ⟨i, List.mem_range.mpr (by omega), rfl⟩)
+                have hmem' : ge.getD i zero
+                    = libraEval ι limb Gc (slot0 + i) (ellOf (chanDeg d K)) (ptb.getD i zero) := hmem
+                rw [hmem', libraEval_eq]
+              obtain ⟨xs, z0, z1, rfl, hxs⟩ := split_two ptb (nMax d) hpt
+              have hmem_go : ∀ (ts : List Nat) (o : Nat) (p : Nat × Nat),
+                  p ∈ groupOffsets d K ts o → p.1 ∈ ts := by
+                intro ts; induction ts with
+                | nil => intro _ _ h; cases h
+                | cons ti ts ih =>
+                  intro o p h
+                  rcases List.mem_cons.mp h with rfl | h
+                  · exact List.mem_cons_self
+                  · exact List.mem_cons_of_mem _ (ih _ _ h)
+              have hnol : ∀ (tts : List (Nat × Nat)) (s0 s1 : ISt F) (t0 : F) (cl0 : ZClaims F),
+                  chanTables ι limb (zInteractive P) d pub K lp alpha bp
+                    (xs ++ [z0, z1]) tts s0 = .ok ((t0, cl0), s1) → cl0.libra = [] := by
+                intro tts; induction tts with
+                | nil => intro _ _ _ _ heq; cases heq; rfl
+                | cons tt tts iht =>
+                  intro s0 s1 t0 cl0 heq
+                  unfold chanTables at heq
+                  obtain ⟨⟨⟨_, c1⟩, s1'⟩, hc1, heq⟩ := bind_ok heq
+                  obtain ⟨⟨⟨_, c2⟩, s2'⟩, hc2, heq⟩ := bind_ok heq
+                  cases heq
+                  unfold chanTable at hc1
+                  obtain ⟨⟨_, _⟩, _, hc1⟩ := bind_ok hc1
+                  obtain ⟨⟨_, _⟩, _, hc1⟩ := bind_ok hc1
+                  cases hc1
+                  simp [ZClaims.app, iht _ _ _ _ hc2]
+              have hclsB_ok : ZkClaimsOk ι limb d pub Chat Gc Psi clsB :=
+                ⟨(fun cl hcm => hcl.1 cl (List.mem_append_left _ hcm)),
+                 (fun cl hclm => by rw [hnol _ _ _ _ _ hct] at hclm; cases hclm),
+                 (fun cl hcm => hcl.2.2 cl (List.mem_append_left _ hcm))⟩
+              have hclsE_ok : ZkClaimsOk ι limb d pub Chat Gc Psi clsE :=
+                ⟨(fun cl hcm => hcl.1 cl (List.mem_append_right _ hcm)),
+                 (fun cl hclm => by rw [(chanEvalTables_no_libra_psi ι d pub P rho cw _ _ _ _ _ _ hce).1] at hclm; cases hclm),
+                 (fun cl hcm => hcl.2.2 cl (List.mem_append_right _ hcm))⟩
+              have htotB := chanTables_true ι limb d pub Chat Gc Psi P K lp
+                alpha bp (xs ++ [z0, z1]) hpt _ _ _ totB clsB
+                (fun p hp => lt_of_mem_gkrTables d (hmem_go (gkrTables d) 0 p hp)) hct hclsB_ok
+              have htotE := chanEvalTables_true ι limb d pub Chat Gc Psi P rho cw (xs ++ [z0, z1]) hpt
+                (evalTables d) s' s'' totE clsE (fun ti hti => lt_of_mem_evalTables d hti) hce hclsE_ok
+              rw [hmask, hchk, left_distrib, htotB, htotE]
+              unfold chanAllTerms
+              rw [evalMle_append]
               congr 1
-              apply List.map_congr_left
-              intro i hi
-              rw [List.mem_range] at hi
-              have hmem := hcl.2.1 ⟨slot0 + i, ellOf (chanDeg d K), ptb.getD i zero, ge.getD i zero⟩ (by
-                show _ ∈ List.map _ _
-                rw [zipIdx_zip_map ptb ge h2.symm (fun r g i =>
-                  (⟨slot0 + i, ellOf (chanDeg d K), r, g⟩ : LibraClaim F))]
-                exact List.mem_map.mpr ⟨i, List.mem_range.mpr (by omega), rfl⟩)
-              have hmem' : ge.getD i zero
-                  = libraEval ι limb Gc (slot0 + i) (ellOf (chanDeg d K)) (ptb.getD i zero) := hmem
-              rw [hmem', libraEval_eq]
-            obtain ⟨xs, z0, z1, rfl, hxs⟩ := split_two ptb (nMax d) hpt
-            have hmem_go : ∀ (ts : List Nat) (o : Nat) (p : Nat × Nat),
-                p ∈ groupOffsets d K ts o → p.1 ∈ ts := by
-              intro ts; induction ts with
-              | nil => intro _ _ h; cases h
-              | cons ti ts ih =>
-                intro o p h
-                rcases List.mem_cons.mp h with rfl | h
-                · exact List.mem_cons_self
-                · exact List.mem_cons_of_mem _ (ih _ _ h)
-            have hclsB_ok : ZkClaimsOk ι limb d pub Chat Gc Psi clsB :=
-              ⟨hcl.1, fun cl hclm => (by
-                  exfalso
-                  have hnol : ∀ (tts : List (Nat × Nat)) (s0 s1 : ISt F) (t0 : F) (cl0 : ZClaims F),
-                      chanTables ι limb (zInteractive P) d pub K (powers lam (buses d).length) alpha bp
-                        (xs ++ [z0, z1]) tts s0 = .ok ((t0, cl0), s1) → cl0.libra = [] := by
-                    intro tts; induction tts with
-                    | nil => intro _ _ _ _ heq; cases heq; rfl
-                    | cons tt tts iht =>
-                      intro s0 s1 t0 cl0 heq
-                      unfold chanTables at heq
-                      obtain ⟨⟨⟨_, c1⟩, s1'⟩, hc1, heq⟩ := bind_ok heq
-                      obtain ⟨⟨⟨_, c2⟩, s2'⟩, hc2, heq⟩ := bind_ok heq
-                      cases heq
-                      unfold chanTable at hc1
-                      obtain ⟨⟨_, _⟩, _, hc1⟩ := bind_ok hc1
-                      obtain ⟨⟨_, _⟩, _, hc1⟩ := bind_ok hc1
-                      cases hc1
-                      simp [ZClaims.app, iht _ _ _ _ hc2]
-                  rw [hnol _ _ _ _ _ hct] at hclm; cases hclm),
-                hcl.2.2⟩
-            have htot := chanTables_true ι limb d pub Chat Gc Psi P K (powers lam (buses d).length)
-              alpha bp (xs ++ [z0, z1]) hpt _ _ _ totB clsB
-              (fun p hp => lt_of_mem_gkrTables d (hmem_go (gkrTables d) 0 p hp)) hct hclsB_ok
-            rw [hmask, hchk, htot]
-            unfold chanTerms
-            rw [evalMle_prependF]
-            dsimp only [Factor.full]
-            rw [mle_sliceTab _ xs z0 z1 hxs, sliceMask_split _ xs z0 z1 hxs,
-              evalMle_flatMap]
-            congr 1
-            congr 1
-            apply List.map_congr_left
-            intro ⟨ti, group0⟩ _
-            rw [evalMle_flatMap]
-            congr 1
-            apply List.map_congr_left
-            intro ⟨g, j⟩ _
-            rw [evalMle_scaleT, evalMle_prependF]
-            dsimp only [Factor.full]
-            have hgf := congrArg Prod.fst
-              (evalMle_groupFracTerms ι d (repZkHat ι d pub Chat ti) (powers lam (buses d).length) alpha bp g (xs ++ [z0, z1]))
-            dsimp only at hgf
-            rw [hgf, mul_comm (mle (repPsiTab ι limb d Psi ti (group0 + j)) (xs ++ [z0, z1])), mul_assoc]
-          · rw [ite_eq_right hchk] at h; simp at h
+              · unfold chanTerms
+                rw [evalMle_prependF]
+                dsimp only [Factor.full]
+                rw [mle_sliceTab _ xs z0 z1 hxs, sliceMask_split _ xs z0 z1 hxs, evalMle_flatMap]
+                congr 1; congr 1
+                apply List.map_congr_left
+                intro ⟨ti, group0⟩ _
+                rw [evalMle_flatMap]
+                congr 1
+                apply List.map_congr_left
+                intro ⟨g, j⟩ _
+                rw [evalMle_scaleT, evalMle_prependF]
+                dsimp only [Factor.full]
+                have hgf := congrArg Prod.fst
+                  (evalMle_groupFracTerms ι d (repZkHat ι d pub Chat ti) lp alpha bp g (xs ++ [z0, z1]))
+                dsimp only at hgf
+                rw [hgf, mul_comm (mle (repPsiTab ι limb d Psi ti (group0 + j)) (xs ++ [z0, z1])), mul_assoc]
+              · unfold chanEvalTerms
+                rw [evalMle_prependF]
+                dsimp only [Factor.full]
+                rw [mle_sliceTab _ xs z0 z1 hxs, sliceMask_split _ xs z0 z1 hxs, evalMle_flatMap]
+                congr 1; congr 1
+                apply List.map_congr_left
+                intro ti _
+                rw [evalMle_flatMap]
+                congr 1
+                apply List.map_congr_left
+                intro ct _
+                rw [evalMle_scaleT, evalMle_prependF, evalMle_exprTerms]
+            · rw [ite_eq_right hchk] at h; simp at h
       · rw [ite_eq_right h2] at h; simp at h
   · rw [ite_eq_right h1] at h; simp at h
 
-/-- **Masked channel-check soundness.** When every table's inverse check holds on the slice
-(`SliceInvOk`) while bus `bi` violates `BalEvent` at `(alpha, beta)`, `ChanZGood` holds on at
-most `(B - 1) + (1 + (nMax + 2) · d_zk)` of `|S|`. -/
-theorem zk_channel_sound (hι : FpHom ι) (ha : Admissible d) (hev : d.evalChecks = [])
+/-- **Masked channel-check soundness (bus clause, with arbitrary `evalChecks`).** When every
+table's inverse check holds on the slice (`SliceInvOk`) while bus `bi` violates `BalEvent` at
+`(alpha, beta)`, `ChanZGood` holds on at most
+`(B - 1) + (if evalTables = [] then 0 else E) + (1 + (nMax + 2) · d_zk)` of `|S|`. -/
+theorem zk_channel_sound (hι : FpHom ι) (ha : Admissible d) (heva : EvalAdmissible d)
     (hne : (gkrTables d).isEmpty = false)
     (S : List F) (hS : S.Nodup) (alpha beta : F) (slot0 : Nat) (pre0 : List F) (k0 : Nat)
     (more : List F) (hdeg : dzkOf (chanDeg d K) + 1 ≤ p61)
     (hinv : SliceInvOk ι limb d pub Chat Psi K alpha (powers beta (maxArity d)))
     (bi : Nat) (hbi : bi < (buses d).length)
     (hnotbal : ¬ BalEvent (busRows ι d pub Chat [] bi) alpha beta) :
-    ((tuples S (1 + (1 + (nMax d + 2)))).filter
+    ((tuples S (1 + (if (evalTables d).isEmpty then 0 else 2) + (1 + (nMax d + 2)))).filter
         (ChanZGood ι limb d pub Chat Gc Psi P K alpha (powers beta (maxArity d)) slot0 pre0 k0 more)).length
       * S.length
-      ≤ ((buses d).length - 1 + (1 + (nMax d + 2) * dzkOf (chanDeg d K)))
-        * S.length ^ (1 + (1 + (nMax d + 2))) := by
+      ≤ ((buses d).length - 1 + (if (evalTables d).isEmpty then 0 else d.evalChecks.length)
+          + (1 + (nMax d + 2) * dzkOf (chanDeg d K)))
+        * S.length ^ (1 + (if (evalTables d).isEmpty then 0 else 2) + (1 + (nMax d + 2))) := by
   let bp := powers beta (maxArity d)
   let m := nMax d + 2
   let D := dzkOf (chanDeg d K)
@@ -1818,7 +2161,6 @@ theorem zk_channel_sound (hι : FpHom ι) (ha : Admissible d) (hev : d.evalCheck
   let cs : List F := (List.range B).map (fun b =>
     Dsig.Piop.Verifier.sumF ((busRows ι d pub Chat [] b).map (fun r =>
       mul r.1 (LawfulField.inv (sub alpha (comp r.2 beta))))))
-  -- Every row of bus `bi` has nonzero denominator by `SliceInvOk` and `ZkGroup.grouped_dens_ne_zero`.
   have hmem_go_of : ∀ (ts : List Nat) (o ti : Nat), ti ∈ ts →
       ∃ g0, (ti, g0) ∈ groupOffsets d K ts o := by
     intro ts; induction ts with
@@ -1867,7 +2209,6 @@ theorem zk_channel_sound (hι : FpHom ι) (ha : Admissible d) (hev : d.evalCheck
     rw [tupleSum_powers _ _ _ _ (tuple_le_maxArity d bi k hbi hk)]
     show sub alpha _ = zero
     rw [heq, sub_self]
-  -- Hence bus `bi`'s fraction sum is nonzero!
   have hbi_nz : Dsig.Piop.Verifier.sumF ((busRows ι d pub Chat [] bi).map (fun r =>
       mul r.1 (LawfulField.inv (sub alpha (comp r.2 beta))))) ≠ zero :=
     fun hsum => hnotbal ⟨hnopole, hsum⟩
@@ -1878,38 +2219,278 @@ theorem zk_channel_sound (hι : FpHom ι) (ha : Admissible d) (hev : d.evalCheck
     exact schwartzZippel_roots_le_deg (B - 1) ⟨cs⟩ S hS
       (by show cs.length ≤ B - 1 + 1; simp only [cs, List.length_map, List.length_range]; omega)
       ⟨_, List.mem_map.mpr ⟨bi, List.mem_range.mpr hbi, rfl⟩, hbi_nz⟩
-  exact count_compose S 1 (1 + m) (B - 1) (1 + m * D) A1
-    (ChanZGood ι limb d pub Chat Gc Psi P K alpha bp slot0 pre0 k0 more) hA1 (fun p hp hAp => by
+  have hspec := dzkOf_spec (chanDeg d K)
+  have haff : ∀ ti ∈ gkrTables d, ∀ bk ∈ termsOf d ti, TermAffine (termAt d bk) :=
+    fun _ _ bk _ => ha.termAffine bk
+  cases hevt : (evalTables d).isEmpty
+  · -- Case 1: evalTables d is nonempty (`rho` and `eps` drawn after `lam`).
+    simp only [Bool.false_eq_true, ite_false]
+    have hN : 1 + 2 + (1 + m) = (1 + 2) + (1 + m) := rfl
+    rw [hN]
+    let B2 : List F → Bool := fun u =>
+      let lam := u.getD 0 zero
+      let rho := u.getD 1 zero
+      let eps := u.getD 2 zero
+      let B0 := UniPoly.evalCoeffs cs lam
+      let Es := (List.range d.evalChecks.length).map (fun ci =>
+        evalCheckAt ι d pub Chat (d.evalChecks.getD ci ⟨"", []⟩) rho)
+      A1 (u.take 1) || decide (UniPoly.evalCoeffs (B0 :: Es) eps = zero)
+    have hB2 : ((tuples S (1 + 2)).filter B2).length * S.length
+        ≤ ((B - 1) + d.evalChecks.length) * S.length ^ (1 + 2) := by
+      refine count_compose S 1 2 (B - 1) d.evalChecks.length A1 B2 hA1 (fun p hp hAp => ?_)
       obtain ⟨lam, τ, rfl, hτ⟩ := tuples_cons_of_mem S 0 p hp
-      simp only [tuples, List.mem_singleton] at hτ
-      subst hτ
-      have hF : cubeSum (chanTerms ι limb d pub Chat Psi K (powers lam B) alpha bp) m ≠ zero := by
-        rw [cubeSum_chanTerms_of_sliceInvOk ι limb d pub Chat Psi K hι ha lam alpha beta hinv]
+      simp only [tuples, List.mem_singleton] at hτ; subst hτ
+      have hB0_nz : UniPoly.evalCoeffs cs lam ≠ zero := by
+        intro h0; have : A1 [lam] = true := decide_eq_true h0; rw [hAp] at this; cases this
+      have hcongr : (tuples S 2).filter (fun s => B2 ([lam] ++ s))
+          = (tuples S 2).filter (fun s =>
+              let rho := s.getD 0 zero
+              let eps := s.getD 1 zero
+              let Es := (List.range d.evalChecks.length).map (fun ci =>
+                evalCheckAt ι d pub Chat (d.evalChecks.getD ci ⟨"", []⟩) rho)
+              decide (UniPoly.evalCoeffs (UniPoly.evalCoeffs cs lam :: Es) eps = zero)) := by
+        apply List.filter_congr; intro s _
+        show (A1 [lam] || _) = _
+        rw [hAp]; simp
+      rw [hcongr]
+      have hmid := count_middle S 1 1 0 d.evalChecks.length
+        (fun s =>
+          let rho := s.getD 0 zero
+          let eps := s.getD 1 zero
+          let Es := (List.range d.evalChecks.length).map (fun ci =>
+            evalCheckAt ι d pub Chat (d.evalChecks.getD ci ⟨"", []⟩) rho)
+          decide (UniPoly.evalCoeffs (UniPoly.evalCoeffs cs lam :: Es) eps = zero))
+        (fun x _ y =>
+          let rho := x.getD 0 zero
+          let eps := y.getD 0 zero
+          let Es := (List.range d.evalChecks.length).map (fun ci =>
+            evalCheckAt ι d pub Chat (d.evalChecks.getD ci ⟨"", []⟩) rho)
+          decide (UniPoly.evalCoeffs (UniPoly.evalCoeffs cs lam :: Es) eps = zero))
+        (fun x y z hx hy hz hg => by
+          have hxl := tuples_length S 1 x hx
+          have hyl := tuples_length S 1 y hy
+          obtain ⟨rho, r0, rfl, hr0⟩ := tuples_cons_of_mem S 0 x hx
+          obtain ⟨eps, e0, rfl, he0⟩ := tuples_cons_of_mem S 0 y hy
+          simp only [tuples, List.mem_singleton] at hr0 he0; subst hr0 he0
+          simpa using hg)
+        (fun x _ => by
+          rw [tuples_one_filter, Nat.pow_one]
+          apply Nat.mul_le_mul_right
+          let Es := (List.range d.evalChecks.length).map (fun ci =>
+            evalCheckAt ι d pub Chat (d.evalChecks.getD ci ⟨"", []⟩) (x.getD 0 zero))
+          exact schwartzZippel_roots_le_deg d.evalChecks.length ⟨UniPoly.evalCoeffs cs lam :: Es⟩ S hS
+            (by simp [Es]) ⟨UniPoly.evalCoeffs cs lam, List.mem_cons_self, hB0_nz⟩)
+      simpa using hmid
+    exact count_compose S (1 + 2) (1 + m) ((B - 1) + d.evalChecks.length) (1 + m * D) B2
+      (ChanZGood ι limb d pub Chat Gc Psi P K alpha bp slot0 pre0 k0 more) hB2 (fun p hp hBp => by
+        obtain ⟨lam, rest1, rfl, hrest1⟩ := tuples_cons_of_mem S 2 p hp
+        obtain ⟨rho, rest2, rfl, hrest2⟩ := tuples_cons_of_mem S 1 rest1 hrest1
+        obtain ⟨eps, rest3, rfl, hrest3⟩ := tuples_cons_of_mem S 0 rest2 hrest2
+        simp only [tuples, List.mem_singleton] at hrest3; subst hrest3
+        let cw := (powers eps (d.evalChecks.length + 1)).drop 1
+        have hF : cubeSum (chanAllTerms ι limb d pub Chat Psi K (powers lam B) alpha bp rho cw) m ≠ zero := by
+          unfold chanAllTerms
+          rw [Wide.cubeSum_append,
+            cubeSum_chanTerms_of_sliceInvOk ι limb d pub Chat Psi K hι ha lam alpha beta hinv,
+            cubeSum_chanEvalTerms ι d pub Chat hι ha heva rho cw]
+          let Es := (List.range d.evalChecks.length).map (fun ci =>
+            evalCheckAt ι d pub Chat (d.evalChecks.getD ci ⟨"", []⟩) rho)
+          have heq : sumTo (fun ci => mul (cw.getD ci zero)
+                (evalCheckAt ι d pub Chat (d.evalChecks.getD ci ⟨"", []⟩) rho)) d.evalChecks.length
+              = sumTo (fun ci => mul (((powers eps (Es.length + 1)).drop 1).getD ci zero)
+                  (Es.getD ci zero)) Es.length := by
+            have hlen : Es.length = d.evalChecks.length := by simp [Es]
+            rw [hlen]
+            apply sumTo_congr; intro ci hci
+            have hget : Es.getD ci zero = evalCheckAt ι d pub Chat (d.evalChecks.getD ci ⟨"", []⟩) rho := by
+              rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by simp [Es]; exact hci)]
+              simp [Es]
+            rw [hget]
+          rw [heq, evalCoeffs_cons_evalChecks]
+          intro h0
+          have : B2 [lam, rho, eps] = true := by
+            show (A1 [lam] || decide (UniPoly.evalCoeffs (UniPoly.evalCoeffs cs lam :: Es) eps = zero)) = true
+            rw [h0]; simp
+          rw [hBp] at this; cases this
+        have hsc := masked_sumcheck_sound S hS (node ι) hι.map_zero hι.map_one m D
+          (nodesDistinct_of_emb ι hι.toNodeEmb _ hdeg)
+          (chanAllTerms ι limb d pub Chat Psi K (powers lam B) alpha bp rho cw)
+          (chanAllTerms_valid ι limb d pub Chat Psi K (powers lam B) alpha bp rho cw haff)
+          (fun t ht i => Nat.le_trans (chanAllTerms_deg ι limb d pub Chat Psi K heva (powers lam B) alpha bp rho cw haff t ht i) hspec.1)
+          (zkMasks ι limb Gc slot0 m (ellOf (chanDeg d K))) (by simp [zkMasks])
+          (fun q hq => by
+            simp only [zkMasks, List.mem_map] at hq
+            obtain ⟨i, _, rfl⟩ := hq
+            have := libraPoly_length ι limb Gc (slot0 + i) (ellOf (chanDeg d K))
+            omega)
+          ((P (pre0 ++ [lam, rho, eps]) k0).getD 0 zero)
+          (fun rm q => P (pre0 ++ [lam, rho, eps] ++ [rm] ++ q) (k0 + 1 + q.length)) hF
+        refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ ?_)) hsc
+        intro u hu hgood
+        obtain ⟨rm, ptb, rfl, hptb⟩ := tuples_cons_of_mem S m u (by rwa [Nat.add_comm] at hu)
+        have hptl : ptb.length = m := tuples_length S m ptb hptb
+        apply chanBodyGood_masked ι limb d pub Chat Gc Psi P K (powers lam B) alpha bp rho cw
+          slot0 (pre0 ++ [lam, rho, eps]) k0 more rm ptb hptl
+        unfold ChanZGood channelZ at hgood
+        simp only [hne, hevt, Bool.false_eq_true, ite_false, List.cons_append, List.append_assoc,
+          zInteractive_draw, bind, Except.bind] at hgood
+        simpa only [ChanBodyGood, bind, Except.bind, List.append_assoc, List.cons_append, List.nil_append] using hgood)
+  · -- Case 2: evalTables d is empty (no `rho`, `eps` drawn).
+    simp only [ite_true, Nat.add_zero]
+    have hevt_nil : evalTables d = [] := List.isEmpty_iff.mp hevt
+    exact count_compose S 1 (1 + m) (B - 1) (1 + m * D) A1
+      (ChanZGood ι limb d pub Chat Gc Psi P K alpha bp slot0 pre0 k0 more) hA1 (fun p hp hAp => by
+        obtain ⟨lam, τ, rfl, hτ⟩ := tuples_cons_of_mem S 0 p hp
+        simp only [tuples, List.mem_singleton] at hτ; subst hτ
+        have hF : cubeSum (chanAllTerms ι limb d pub Chat Psi K (powers lam B) alpha bp zero []) m ≠ zero := by
+          unfold chanAllTerms chanEvalTerms
+          rw [hevt_nil]
+          simp only [List.flatMap_nil, prependF, List.map_nil, List.append_nil]
+          rw [cubeSum_chanTerms_of_sliceInvOk ι limb d pub Chat Psi K hι ha lam alpha beta hinv]
+          intro h0
+          have : A1 [lam] = true := decide_eq_true h0
+          rw [hAp] at this; cases this
+        have hsc := masked_sumcheck_sound S hS (node ι) hι.map_zero hι.map_one m D
+          (nodesDistinct_of_emb ι hι.toNodeEmb _ hdeg)
+          (chanAllTerms ι limb d pub Chat Psi K (powers lam B) alpha bp zero [])
+          (chanAllTerms_valid ι limb d pub Chat Psi K (powers lam B) alpha bp zero [] haff)
+          (fun t ht i => Nat.le_trans (chanAllTerms_deg ι limb d pub Chat Psi K heva (powers lam B) alpha bp zero [] haff t ht i) hspec.1)
+          (zkMasks ι limb Gc slot0 m (ellOf (chanDeg d K))) (by simp [zkMasks])
+          (fun q hq => by
+            simp only [zkMasks, List.mem_map] at hq
+            obtain ⟨i, _, rfl⟩ := hq
+            have := libraPoly_length ι limb Gc (slot0 + i) (ellOf (chanDeg d K))
+            omega)
+          ((P (pre0 ++ [lam]) k0).getD 0 zero)
+          (fun rm q => P (pre0 ++ [lam] ++ [rm] ++ q) (k0 + 1 + q.length)) hF
+        refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ ?_)) hsc
+        intro u hu hgood
+        obtain ⟨rm, ptb, rfl, hptb⟩ := tuples_cons_of_mem S m u (by rwa [Nat.add_comm] at hu)
+        have hptl : ptb.length = m := tuples_length S m ptb hptb
+        apply chanBodyGood_masked ι limb d pub Chat Gc Psi P K (powers lam B) alpha bp zero []
+          slot0 (pre0 ++ [lam]) k0 more rm ptb hptl
+        unfold ChanZGood channelZ at hgood
+        simp only [hne, hevt, Bool.false_eq_true, ite_false, ite_true, List.cons_append,
+          List.append_assoc, zInteractive_draw, bind, Except.bind] at hgood
+        simpa only [ChanBodyGood, bind, Except.bind, List.append_assoc, List.cons_append, List.nil_append] using hgood)
+
+/-- Eval-check tail of `channelZ` starting right before drawing `(rho, eps)`: draws `rho` and `eps`,
+then runs `ChanBodyGood` on the remaining challenges. -/
+def ChanEvalZGood (lp : List F) (alpha : F) (bp : List F) (slot0 : Nat) (pre1 : List F) (k0 : Nat)
+    (more u : List F) : Bool :=
+  match u with
+  | rho :: eps :: rest =>
+    ChanBodyGood ι limb d pub Chat Gc Psi P K lp alpha bp rho
+      ((powers eps (d.evalChecks.length + 1)).drop 1) slot0 (pre1 ++ [rho, eps]) k0 more rest
+  | _ => false
+
+/-- **Masked channel-check soundness (eval-check clause).** For ANY fixed bus weights `lp` (even
+without `SliceInvOk`!), if eval check `ci < d.evalChecks.length` fails `evalCheckSat`, then on the
+`2 + (1 + (nMax + 2))` challenges `(rho, eps, rm, ptb)`, `ChanEvalZGood` holds on at most
+`evalCheckDegree d c + d.evalChecks.length + (1 + (nMax + 2) · d_zk)` of `|S|`. -/
+theorem zk_channel_eval_sound (hι : FpHom ι) (ha : Admissible d) (heva : EvalAdmissible d)
+    (S : List F) (hS : S.Nodup) (lp : List F) (alpha : F) (bp : List F)
+    (slot0 : Nat) (pre1 : List F) (k0 : Nat) (more : List F)
+    (hdeg : dzkOf (chanDeg d K) + 1 ≤ p61)
+    (ci : Nat) (hci : ci < d.evalChecks.length)
+    (hnot : ¬ evalCheckSat d pub Chat d.evalChecks[ci]) :
+    ((tuples S (2 + (1 + (nMax d + 2)))).filter
+        (ChanEvalZGood ι limb d pub Chat Gc Psi P K lp alpha bp slot0 pre1 k0 more)).length
+      * S.length
+      ≤ (evalCheckDegree d d.evalChecks[ci] + d.evalChecks.length
+          + (1 + (nMax d + 2) * dzkOf (chanDeg d K)))
+        * S.length ^ (2 + (1 + (nMax d + 2))) := by
+  let m := nMax d + 2
+  let D := dzkOf (chanDeg d K)
+  let c := d.evalChecks[ci]
+  let B0 := cubeSum (chanTerms ι limb d pub Chat Psi K lp alpha bp) m
+  have hcmem : c ∈ d.evalChecks := List.getElem_mem hci
+  -- Step 1 (`rho`): `evalCheckAt c rho = 0` holds for at most `evalCheckDegree d c` values of `rho`.
+  let A1 : List F → Bool := fun u => decide (evalCheckAt ι d pub Chat c (u.getD 0 zero) = zero)
+  have hA1 : ((tuples S 1).filter A1).length * S.length ≤ evalCheckDegree d c * S.length ^ 1 := by
+    rw [tuples_one_filter, Nat.pow_one]
+    apply Nat.mul_le_mul_right
+    exact evalCheckAt_roots_le ι hι d pub Chat heva hcmem hnot S hS
+  -- Step 2 (`eps`): off `A1`, `B0 + Σ eps^(j+1) E_j(rho)` has nonzero `(ci+1)`-th coeff `E_ci(rho)`.
+  let B2 : List F → Bool := fun u =>
+    let rho := u.getD 0 zero
+    let eps := u.getD 1 zero
+    let Es := (List.range d.evalChecks.length).map (fun j =>
+      evalCheckAt ι d pub Chat (d.evalChecks.getD j ⟨"", []⟩) rho)
+    A1 (u.take 1) || decide (UniPoly.evalCoeffs (B0 :: Es) eps = zero)
+  have hB2 : ((tuples S (1 + 1)).filter B2).length * S.length
+      ≤ (evalCheckDegree d c + d.evalChecks.length) * S.length ^ (1 + 1) := by
+    refine count_compose S 1 1 (evalCheckDegree d c) d.evalChecks.length A1 B2 hA1 (fun p hp hAp => ?_)
+    obtain ⟨rho, τ, rfl, hτ⟩ := tuples_cons_of_mem S 0 p hp
+    simp only [tuples, List.mem_singleton] at hτ; subst hτ
+    have hEc_nz : evalCheckAt ι d pub Chat c rho ≠ zero := by
+      intro h0; have : A1 [rho] = true := decide_eq_true h0; rw [hAp] at this; cases this
+    let Es := (List.range d.evalChecks.length).map (fun j =>
+      evalCheckAt ι d pub Chat (d.evalChecks.getD j ⟨"", []⟩) rho)
+    have hcongr : (tuples S 1).filter (fun s => B2 ([rho] ++ s))
+        = (tuples S 1).filter (fun s => decide (UniPoly.evalCoeffs (B0 :: Es) (s.getD 0 zero) = zero)) := by
+      apply List.filter_congr; intro s _
+      show (A1 [rho] || _) = _
+      rw [hAp]; simp [Es]
+    rw [hcongr, tuples_one_filter, Nat.pow_one]
+    apply Nat.mul_le_mul_right
+    have hmem_Es : evalCheckAt ι d pub Chat c rho ∈ B0 :: Es := by
+      apply List.mem_cons_of_mem
+      refine List.mem_map.mpr ⟨ci, List.mem_range.mpr hci, ?_⟩
+      simp [c, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hci]
+    exact schwartzZippel_roots_le_deg d.evalChecks.length ⟨B0 :: Es⟩ S hS (by simp [Es])
+      ⟨evalCheckAt ι d pub Chat c rho, hmem_Es, hEc_nz⟩
+  -- Step 3 (`rm :: ptb`): off `B2`, `cubeSum (chanAllTerms ...) ≠ 0`, so `masked_sumcheck_sound` applies!
+  have hspec := dzkOf_spec (chanDeg d K)
+  have haff : ∀ ti ∈ gkrTables d, ∀ bk ∈ termsOf d ti, TermAffine (termAt d bk) :=
+    fun _ _ bk _ => ha.termAffine bk
+  exact count_compose S 2 (1 + m) (evalCheckDegree d c + d.evalChecks.length) (1 + m * D) B2
+    (ChanEvalZGood ι limb d pub Chat Gc Psi P K lp alpha bp slot0 pre1 k0 more) hB2 (fun p hp hBp => by
+      obtain ⟨rho, rest1, rfl, hrest1⟩ := tuples_cons_of_mem S 1 p hp
+      obtain ⟨eps, rest2, rfl, hrest2⟩ := tuples_cons_of_mem S 0 rest1 hrest1
+      simp only [tuples, List.mem_singleton] at hrest2; subst hrest2
+      let cw := (powers eps (d.evalChecks.length + 1)).drop 1
+      have hF : cubeSum (chanAllTerms ι limb d pub Chat Psi K lp alpha bp rho cw) m ≠ zero := by
+        unfold chanAllTerms
+        rw [Wide.cubeSum_append, cubeSum_chanEvalTerms ι d pub Chat hι ha heva rho cw]
+        let Es := (List.range d.evalChecks.length).map (fun j =>
+          evalCheckAt ι d pub Chat (d.evalChecks.getD j ⟨"", []⟩) rho)
+        have heq : sumTo (fun j => mul (cw.getD j zero)
+              (evalCheckAt ι d pub Chat (d.evalChecks.getD j ⟨"", []⟩) rho)) d.evalChecks.length
+            = sumTo (fun j => mul (((powers eps (Es.length + 1)).drop 1).getD j zero)
+                (Es.getD j zero)) Es.length := by
+          have hlen : Es.length = d.evalChecks.length := by simp [Es]
+          rw [hlen]
+          apply sumTo_congr; intro j hj
+          have hget : Es.getD j zero = evalCheckAt ι d pub Chat (d.evalChecks.getD j ⟨"", []⟩) rho := by
+            rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by simp [Es]; exact hj)]
+            simp [Es]
+          rw [hget]
+        rw [heq, evalCoeffs_cons_evalChecks]
         intro h0
-        have : A1 [lam] = true := decide_eq_true h0
-        rw [hAp] at this; cases this
-      have hspec := dzkOf_spec (chanDeg d K)
-      have haff : ∀ ti ∈ gkrTables d, ∀ bk ∈ termsOf d ti, TermAffine (termAt d bk) :=
-        fun _ _ bk _ => ha.termAffine bk
+        have : B2 [rho, eps] = true := by
+          show (A1 [rho] || decide (UniPoly.evalCoeffs (B0 :: Es) eps = zero)) = true
+          rw [h0]; simp
+        rw [hBp] at this; cases this
       have hsc := masked_sumcheck_sound S hS (node ι) hι.map_zero hι.map_one m D
         (nodesDistinct_of_emb ι hι.toNodeEmb _ hdeg)
-        (chanTerms ι limb d pub Chat Psi K (powers lam B) alpha bp)
-        (chanTerms_valid ι limb d pub Chat Psi K (powers lam B) alpha bp haff)
-        (fun t ht i => Nat.le_trans (chanTerms_deg ι limb d pub Chat Psi K (powers lam B) alpha bp haff t ht i) hspec.1)
+        (chanAllTerms ι limb d pub Chat Psi K lp alpha bp rho cw)
+        (chanAllTerms_valid ι limb d pub Chat Psi K lp alpha bp rho cw haff)
+        (fun t ht i => Nat.le_trans (chanAllTerms_deg ι limb d pub Chat Psi K heva lp alpha bp rho cw haff t ht i) hspec.1)
         (zkMasks ι limb Gc slot0 m (ellOf (chanDeg d K))) (by simp [zkMasks])
         (fun q hq => by
           simp only [zkMasks, List.mem_map] at hq
           obtain ⟨i, _, rfl⟩ := hq
           have := libraPoly_length ι limb Gc (slot0 + i) (ellOf (chanDeg d K))
           omega)
-        ((P (pre0 ++ [lam]) k0).getD 0 zero)
-        (fun rho q => P (pre0 ++ [lam] ++ [rho] ++ q) (k0 + 1 + q.length)) hF
+        ((P (pre1 ++ [rho, eps]) k0).getD 0 zero)
+        (fun rm q => P (pre1 ++ [rho, eps] ++ [rm] ++ q) (k0 + 1 + q.length)) hF
       refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ ?_)) hsc
       intro u hu hgood
-      obtain ⟨rho, ptb, rfl, hptb⟩ := tuples_cons_of_mem S m u (by rwa [Nat.add_comm] at hu)
+      obtain ⟨rm, ptb, rfl, hptb⟩ := tuples_cons_of_mem S m u (by rwa [Nat.add_comm] at hu)
       have hptl : ptb.length = m := tuples_length S m ptb hptb
-      exact chanZGood_masked ι limb d pub Chat Gc Psi P K hev hne alpha bp slot0 pre0 k0 more
-        lam rho ptb hptl (by rw [List.cons_append] at hgood; exact hgood))
+      exact chanBodyGood_masked ι limb d pub Chat Gc Psi P K lp alpha bp rho cw
+        slot0 (pre1 ++ [rho, eps]) k0 more rm ptb hptl hgood)
 
 end ZkChannel
 
@@ -2065,10 +2646,16 @@ theorem mapZ_mid {α : Type} (f : α → ISt F → Except ZErr (ZClaims F × ISt
     exact ⟨t1, t2, ox, adv_eq (adv_trans (hf z s s1 a h1) hadv) (by simp) (by simp), hx,
       fun ho => hsub (zkClaimsOk_app_right ι limb d pub Chat Gc Psi ho)⟩
 
-/-- Total challenges of `verifyZk` (no eval checks, no second phase). -/
+/-- Total challenges of `channelZ` (buses and/or eval checks). -/
+def chanCZ (d : CanonicalDescriptor) : Nat :=
+  if (gkrTables d).isEmpty && (evalTables d).isEmpty then 0
+  else (if (gkrTables d).isEmpty then 0 else 1)
+     + (if (evalTables d).isEmpty then 0 else 2)
+     + (1 + (nMax d + 2))
+
+/-- Total challenges of `verifyZk` (no second phase), covering gates, buses, and eval checks. -/
 def numChallengesZk : Nat :=
-  2 + ((zcTables d).map (zcCZ d)).sum + ((gkrTables d).map (zcCZ d)).sum
-    + (if (gkrTables d).isEmpty then 0 else 1 + (1 + (nMax d + 2)))
+  2 + ((zcTables d).map (zcCZ d)).sum + ((gkrTables d).map (zcCZ d)).sum + chanCZ d
 
 /-- `verifyZk` on `zInteractive P` accepts and every output claim holds on `(Chat, Gc, Psi)`. -/
 def RunGoodZk (u : List F) : Bool :=
@@ -2092,7 +2679,7 @@ theorem groupOffsets_length : ∀ (ts : List Nat) (o : Nat), (groupOffsets d K t
   | [], _ => rfl
   | _ :: ts, o => by simp [groupOffsets, groupOffsets_length ts]
 
-theorem verifyZk_gate_sound (hι : NodeEmb ι) (hev : d.evalChecks = []) (hp2 : d.secondPhase = none)
+theorem verifyZk_gate_sound (hι : NodeEmb ι) (hp2 : d.secondPhase = none)
     (S : List F) (hS : S.Nodup) (ti : Nat) (hti : ti ∈ zcTables d)
     (hdeg : dzkOf (zkRaw d ti) + 1 ≤ p61)
     (hbad : ∃ g ∈ gatesOf d ti, ∃ x, x < 2 ^ (zkTable d ti).logRows ∧
@@ -2132,8 +2719,7 @@ theorem verifyZk_gate_sound (hι : NodeEmb ι) (hev : d.evalChecks = []) (hp2 : 
     have hcl := of_decide_eq_true hg
     have hblob : ∀ s l, (zInteractive P).blob s l = .ok s := fun _ _ => rfl
     unfold verifyZk at hv
-    simp only [phase2Z, hp2, evalTables_nil d hev, List.isEmpty_nil, Bool.and_true, hblob,
-      bind, Except.bind] at hv
+    simp only [phase2Z, hp2, hblob, bind, Except.bind] at hv
     obtain ⟨⟨alpha, s1⟩, h1, hv⟩ := bind_ok hv
     obtain ⟨⟨beta, s2⟩, h2, hv⟩ := bind_ok hv
     have hv' : (do
@@ -2141,21 +2727,22 @@ theorem verifyZk_gate_sound (hι : NodeEmb ι) (hev : d.evalChecks = []) (hp2 : 
         let (ic, s) ← mapZ (fun (p : (Nat × Nat) × (Nat × Nat)) s =>
           invZ ι limb (zInteractive P) d pub K alpha (powers beta (maxArity d)) p.1.1 p.1.2 p.2.2 s)
           ((offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)) s
-        if (gkrTables d).isEmpty then pure (zc.app ic)
+        if ((gkrTables d).isEmpty && (evalTables d).isEmpty) then pure (zc.app ic)
         else do
           let (cc, _) ← channelZ ι limb (zInteractive P) d pub K alpha (powers beta (maxArity d)) (zcRounds d + invRounds d) s
           pure ((zc.app ic).app cc)) = .ok cls := by
       cases hgkr : (gkrTables d).isEmpty <;>
-        simpa only [hgkr, Bool.false_eq_true, ite_true, ite_false, pure, Except.pure, bind, Except.bind] using hv
+        simpa only [hgkr, Bool.false_eq_true, Bool.false_and, Bool.true_and, ite_true, ite_false,
+          pure, Except.pure, bind, Except.bind] using hv
     obtain ⟨⟨zc, s3⟩, h3, hv'⟩ := bind_ok hv'
     obtain ⟨⟨ic, s4⟩, h4, hv'⟩ := bind_ok hv'
     have hzc_ok : ZkClaimsOk ι limb d pub Chat Gc Psi zc := by
-      cases hgkr : (gkrTables d).isEmpty
-      · simp only [hgkr, Bool.false_eq_true, ite_false] at hv'
+      cases hch : ((gkrTables d).isEmpty && (evalTables d).isEmpty)
+      · simp only [hch, Bool.false_eq_true, ite_false] at hv'
         obtain ⟨⟨cc, _⟩, _, hv'⟩ := bind_ok hv'; cases hv'
         exact zkClaimsOk_app_left ι limb d pub Chat Gc Psi
           (zkClaimsOk_app_left ι limb d pub Chat Gc Psi hcl)
-      · simp only [hgkr, ite_true] at hv'; cases hv'
+      · simp only [hch, ite_true] at hv'; cases hv'
         exact zkClaimsOk_app_left ι limb d pub Chat Gc Psi hcl
     rw [hz] at h3
     obtain ⟨t1, t2, ox, hadv, hti_run, hsub⟩ := mapZ_mid ι limb d pub Chat Gc Psi
@@ -2179,7 +2766,7 @@ theorem verifyZk_gate_sound (hι : NodeEmb ι) (hev : d.evalChecks = []) (hp2 : 
     exact zk_zerocheck_sound ι limb d pub Chat Gc Psi P ti hι S hS slot0 x k0 z hdeg hbad
 
 /-- Placement of table `ti`'s inverse check inside `verifyZk`. -/
-theorem verifyZk_inv_sound (hι : NodeEmb ι) (hev : d.evalChecks = []) (hp2 : d.secondPhase = none)
+theorem verifyZk_inv_sound (hι : NodeEmb ι) (hp2 : d.secondPhase = none)
     (S : List F) (hS : S.Nodup) (l1 l2 : List ((Nat × Nat) × (Nat × Nat)))
     (ti slot0 group0 : Nat)
     (hzip : (offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)
@@ -2243,8 +2830,7 @@ theorem verifyZk_inv_sound (hι : NodeEmb ι) (hev : d.evalChecks = []) (hp2 : d
     have hcl := of_decide_eq_true hrun
     have hblob : ∀ s l, (zInteractive P).blob s l = .ok s := fun _ _ => rfl
     unfold verifyZk at hv
-    simp only [phase2Z, hp2, evalTables_nil d hev, List.isEmpty_nil, Bool.and_true, hblob,
-      bind, Except.bind] at hv
+    simp only [phase2Z, hp2, hblob, bind, Except.bind] at hv
     obtain ⟨⟨alpha, s1⟩, ha1, hv⟩ := bind_ok hv
     obtain ⟨⟨beta, s2⟩, ha2, hv⟩ := bind_ok hv
     have hv' : (do
@@ -2252,21 +2838,22 @@ theorem verifyZk_inv_sound (hι : NodeEmb ι) (hev : d.evalChecks = []) (hp2 : d
         let (ic, s) ← mapZ (fun (p : (Nat × Nat) × (Nat × Nat)) s =>
           invZ ι limb (zInteractive P) d pub K alpha (powers beta (maxArity d)) p.1.1 p.1.2 p.2.2 s)
           ((offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)) s
-        if (gkrTables d).isEmpty then pure (zc.app ic)
+        if ((gkrTables d).isEmpty && (evalTables d).isEmpty) then pure (zc.app ic)
         else do
           let (cc, _) ← channelZ ι limb (zInteractive P) d pub K alpha (powers beta (maxArity d)) (zcRounds d + invRounds d) s
           pure ((zc.app ic).app cc)) = .ok cls := by
       cases hgkr : (gkrTables d).isEmpty <;>
-        simpa only [hgkr, Bool.false_eq_true, ite_true, ite_false, pure, Except.pure, bind, Except.bind] using hv
+        simpa only [hgkr, Bool.false_eq_true, Bool.false_and, Bool.true_and, ite_true, ite_false,
+          pure, Except.pure, bind, Except.bind] using hv
     obtain ⟨⟨zc, s3⟩, h3, hv'⟩ := bind_ok hv'
     obtain ⟨⟨ic, s4⟩, h4, hv'⟩ := bind_ok hv'
     have hic_ok : ZkClaimsOk ι limb d pub Chat Gc Psi ic := by
-      cases hgkr : (gkrTables d).isEmpty
-      · simp only [hgkr, Bool.false_eq_true, ite_false] at hv'
+      cases hch : ((gkrTables d).isEmpty && (evalTables d).isEmpty)
+      · simp only [hch, Bool.false_eq_true, ite_false] at hv'
         obtain ⟨⟨cc, _⟩, _, hv'⟩ := bind_ok hv'; cases hv'
         exact zkClaimsOk_app_right ι limb d pub Chat Gc Psi
           (zkClaimsOk_app_left ι limb d pub Chat Gc Psi hcl)
-      · simp only [hgkr, ite_true] at hv'; cases hv'
+      · simp only [hch, ite_true] at hv'; cases hv'
         exact zkClaimsOk_app_right ι limb d pub Chat Gc Psi hcl
     have hzc_adv := mapZ_adv (fun (p : Nat × Nat) s => zcZ ι (zInteractive P) d pub p.1 p.2 s)
       (fun p => zcCZ d p.1) (fun p => zcMZ d p.1)
@@ -2327,24 +2914,25 @@ theorem verifyZk_inv_sound (hι : NodeEmb ι) (hev : d.evalChecks = []) (hp2 : d
         simp only [Bool.and_eq_true, decide_eq_true_eq] at h; exact hb h.1)]
       simp
 
-/-- Placement of the channel check inside `verifyZk`. -/
-theorem verifyZk_channel_sound (hι : FpHom ι) (ha : Admissible d)
-    (hev : d.evalChecks = []) (hp2 : d.secondPhase = none) (hne : (gkrTables d).isEmpty = false)
+/-- Placement of the channel check (bus clause) inside `verifyZk`, with arbitrary `evalChecks`. -/
+theorem verifyZk_channel_sound (hι : FpHom ι) (ha : Admissible d) (heva : EvalAdmissible d)
+    (hp2 : d.secondPhase = none) (hne : (gkrTables d).isEmpty = false)
     (S : List F) (hS : S.Nodup) (hdeg : dzkOf (chanDeg d K) + 1 ≤ p61)
     (bi : Nat) (hbi : bi < (buses d).length) :
     ((tuples S (numChallengesZk d)).filter (fun u =>
         RunGoodZk ι limb d pub Chat Gc Psi P K u &&
         decide (SliceInvOk ι limb d pub Chat Psi K (u.getD 0 zero) (powers (u.getD 1 zero) (maxArity d))) &&
         decide (¬ BalEvent (busRows ι d pub Chat [] bi) (u.getD 0 zero) (u.getD 1 zero)))).length * S.length
-      ≤ ((buses d).length - 1 + (1 + (nMax d + 2) * dzkOf (chanDeg d K)))
+      ≤ ((buses d).length - 1 + (if (evalTables d).isEmpty then 0 else d.evalChecks.length)
+          + (1 + (nMax d + 2) * dzkOf (chanDeg d K)))
         * S.length ^ numChallengesZk d := by
   let off := 2 + ((zcTables d).map (zcCZ d)).sum + ((gkrTables d).map (zcCZ d)).sum
   let k0 := ((zcTables d).map (zcMZ d)).sum + ((gkrTables d).map (invMZ d)).sum
-  have hN : numChallengesZk d = off + (1 + (1 + (nMax d + 2))) + 0 := by
-    unfold numChallengesZk off; rw [hne]; simp
+  have hN : numChallengesZk d = off + (1 + (if (evalTables d).isEmpty then 0 else 2) + (1 + (nMax d + 2))) + 0 := by
+    unfold numChallengesZk chanCZ off; rw [hne]; simp
   have ho2 : 2 ≤ off := by unfold off; omega
   rw [hN]
-  apply count_middle S off (1 + (1 + (nMax d + 2))) 0 _ _
+  apply count_middle S off (1 + (if (evalTables d).isEmpty then 0 else 2) + (1 + (nMax d + 2))) 0 _ _
     (fun x z y =>
       decide (SliceInvOk ι limb d pub Chat Psi K (x.getD 0 zero) (powers (x.getD 1 zero) (maxArity d))) &&
       decide (¬ BalEvent (busRows ι d pub Chat [] bi) (x.getD 0 zero) (x.getD 1 zero)) &&
@@ -2367,8 +2955,8 @@ theorem verifyZk_channel_sound (hι : FpHom ι) (ha : Admissible d)
     have hcl := of_decide_eq_true hrun
     have hblob : ∀ s l, (zInteractive P).blob s l = .ok s := fun _ _ => rfl
     unfold verifyZk at hv
-    simp only [phase2Z, hp2, evalTables_nil d hev, List.isEmpty_nil, Bool.and_true, hne,
-      Bool.false_eq_true, ite_false, hblob, bind, Except.bind] at hv
+    simp only [phase2Z, hp2, hne, Bool.false_and, Bool.false_eq_true, ite_false, hblob,
+      bind, Except.bind] at hv
     obtain ⟨⟨alpha, s1⟩, ha1, hv⟩ := bind_ok hv
     obtain ⟨⟨beta, s2⟩, ha2, hv⟩ := bind_ok hv
     obtain ⟨⟨zc, s3⟩, h3, hv⟩ := bind_ok hv
@@ -2439,11 +3027,177 @@ theorem verifyZk_channel_sound (hι : FpHom ι) (ha : Admissible d)
         ¬ BalEvent (busRows ι d pub Chat [] bi) (x.getD 0 zero) (x.getD 1 zero)
     · refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ (fun y _ h => by
         simp only [Bool.and_eq_true] at h; exact h.2)))
-        (zk_channel_sound ι limb d pub Chat Gc Psi P K hι ha hev hne S hS (x.getD 0 zero)
+        (zk_channel_sound ι limb d pub Chat Gc Psi P K hι ha heva hne S hS (x.getD 0 zero)
           (x.getD 1 zero) (zcRounds d + invRounds d) x k0 z hdeg hcond.1 bi hbi hcond.2)
     · rw [List.filter_eq_nil_iff.mpr (fun y _ h => by
         simp only [Bool.and_eq_true, decide_eq_true_eq] at h; exact hcond h.1)]
       simp
+
+/-- Placement of a failing eval check (`ci < d.evalChecks.length`) inside `verifyZk`. Works
+whether `gkrTables d` is empty or nonempty, without requiring `SliceInvOk`. -/
+theorem verifyZk_eval_sound (hι : FpHom ι) (ha : Admissible d) (heva : EvalAdmissible d)
+    (hp2 : d.secondPhase = none) (S : List F) (hS : S.Nodup)
+    (hdeg : dzkOf (chanDeg d K) + 1 ≤ p61)
+    (ci : Nat) (hci : ci < d.evalChecks.length)
+    (hnot : ¬ evalCheckSat d pub Chat d.evalChecks[ci]) :
+    ((tuples S (numChallengesZk d)).filter (RunGoodZk ι limb d pub Chat Gc Psi P K)).length * S.length
+      ≤ (evalCheckDegree d d.evalChecks[ci] + d.evalChecks.length
+          + (1 + (nMax d + 2) * dzkOf (chanDeg d K)))
+        * S.length ^ numChallengesZk d := by
+  have hevt : (evalTables d).isEmpty = false := heva.evalTables_nonempty (List.getElem_mem hci)
+  let baseOff := 2 + ((zcTables d).map (zcCZ d)).sum + ((gkrTables d).map (zcCZ d)).sum
+  let off := baseOff + (if (gkrTables d).isEmpty then 0 else 1)
+  let k0 := ((zcTables d).map (zcMZ d)).sum + ((gkrTables d).map (invMZ d)).sum
+  have hN : numChallengesZk d = off + (2 + (1 + (nMax d + 2))) + 0 := by
+    unfold numChallengesZk chanCZ off baseOff
+    rw [hevt, Bool.and_false]
+    simp only [Bool.false_eq_true, ite_false, Nat.add_zero]
+    omega
+  have ho2 : 2 ≤ off := by unfold off baseOff; omega
+  let lpOf : List F → List F := fun x =>
+    if (gkrTables d).isEmpty then [] else powers (x.getD baseOff zero) (buses d).length
+  rw [hN]
+  apply count_middle S off (2 + (1 + (nMax d + 2))) 0 _ _
+    (fun x z y =>
+      ChanEvalZGood ι limb d pub Chat Gc Psi P K (lpOf x) (x.getD 0 zero)
+        (powers (x.getD 1 zero) (maxArity d)) (zcRounds d + invRounds d) x k0 z y)
+  · intro x y z hx hy _ hg
+    have hxl := tuples_length S _ x hx
+    have hyl := tuples_length S _ y hy
+    unfold RunGoodZk at hg
+    generalize hv : verifyZk ι limb (zInteractive P) d pub K (fun _ => pub) ⟨[], x ++ y ++ z, 0⟩ = v at hg
+    rcases v with _ | cls
+    · cases hg
+    have hcl := of_decide_eq_true hg
+    have hblob : ∀ s l, (zInteractive P).blob s l = .ok s := fun _ _ => rfl
+    unfold verifyZk at hv
+    simp only [phase2Z, hp2, hevt, Bool.and_false, Bool.false_eq_true, ite_false, hblob,
+      bind, Except.bind] at hv
+    obtain ⟨⟨alpha, s1⟩, ha1, hv⟩ := bind_ok hv
+    obtain ⟨⟨beta, s2⟩, ha2, hv⟩ := bind_ok hv
+    have hv' : (do
+        let (zc, s) ← mapZ (fun (p : Nat × Nat) s => zcZ ι (zInteractive P) d pub p.1 p.2 s) (offsets d (zcTables d) 0) s2
+        let (ic, s) ← mapZ (fun (p : (Nat × Nat) × (Nat × Nat)) s =>
+          invZ ι limb (zInteractive P) d pub K alpha (powers beta (maxArity d)) p.1.1 p.1.2 p.2.2 s)
+          ((offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)) s
+        let (cc, _) ← channelZ ι limb (zInteractive P) d pub K alpha (powers beta (maxArity d)) (zcRounds d + invRounds d) s
+        pure ((zc.app ic).app cc)) = .ok cls := by
+      cases hgkr : (gkrTables d).isEmpty <;>
+        simpa only [hgkr, Bool.false_eq_true, ite_true, ite_false, pure, Except.pure, bind, Except.bind] using hv
+    obtain ⟨⟨zc, s3⟩, h3, hv'⟩ := bind_ok hv'
+    obtain ⟨⟨ic, s4⟩, h4, hv'⟩ := bind_ok hv'
+    obtain ⟨⟨cc, s5⟩, h5, hv'⟩ := bind_ok hv'
+    cases hv'
+    have hcc_ok := zkClaimsOk_app_right ι limb d pub Chat Gc Psi hcl
+    have hzc_adv := mapZ_adv (fun (p : Nat × Nat) s => zcZ ι (zInteractive P) d pub p.1 p.2 s)
+      (fun p => zcCZ d p.1) (fun p => zcMZ d p.1)
+      (fun p _ _ _ h => zcZ_adv ι d pub P p.1 p.2 h) _ _ _ _ h3
+    have hic_adv := mapZ_adv (fun (p : (Nat × Nat) × (Nat × Nat)) s =>
+        invZ ι limb (zInteractive P) d pub K alpha (powers beta (maxArity d)) p.1.1 p.1.2 p.2.2 s)
+      (fun p => zcCZ d p.1.1) (fun p => invMZ d p.1.1)
+      (fun p _ _ _ h => invZ_adv ι limb d pub P K _ _ p.1.1 p.1.2 p.2.2 h) _ _ _ _ h4
+    obtain ⟨hd1, hhead1⟩ := zDraw_adv P ha1
+    obtain ⟨hd2, hhead2⟩ := zDraw_adv P ha2
+    have hall := adv_trans (adv_trans (adv_trans hd1 hd2) hzc_adv) hic_adv
+    obtain ⟨_, rfl⟩ := hd1
+    obtain ⟨_, rfl⟩ := hd2
+    have h0 : (x ++ y ++ z).getD 0 zero = x.getD 0 zero := by
+      rw [List.append_assoc, getD_append_left' x _ 0 zero (by omega)]
+    have h1 : (x ++ y ++ z).getD 1 zero = x.getD 1 zero := by
+      rw [List.append_assoc, getD_append_left' x _ 1 zero (by omega)]
+    have hxa : x.getD 0 zero = alpha := by
+      rw [← h0]; cases hxy : x ++ y ++ z with
+      | nil => rw [hxy] at hhead1; simp at hhead1
+      | cons a rest => rw [hxy] at hhead1; simp at hhead1; simp [hhead1]
+    have hxb : x.getD 1 zero = beta := by
+      rw [← h1]; cases hxy : x ++ y ++ z with
+      | nil => rw [hxy] at hhead1; simp at hhead1
+      | cons a rest =>
+        rw [hxy] at hhead1 hhead2
+        cases rest with
+        | nil => simp at hhead2
+        | cons b rest => simp at hhead2; simp [hhead2]
+    rw [hxa, hxb]
+    obtain ⟨_, rfl⟩ := hall
+    simp only [List.nil_append, Nat.zero_add] at h5
+    have hzip_fst : ∀ {α β : Type} (xs : List α) (ys : List β), xs.length = ys.length →
+        (xs.zip ys).map Prod.fst = xs := by
+      intro α β xs; induction xs with
+      | nil => intro ys h; cases ys <;> simp at h ⊢
+      | cons x xs ih => intro ys h; cases ys with | nil => simp at h | cons y ys => simp [ih ys (by simpa using h)]
+    have hlen_z : (offsets d (gkrTables d) (zcRounds d)).length = (groupOffsets d K (gkrTables d) 0).length := by
+      rw [offsets_length, groupOffsets_length]
+    have hzc_c : ((offsets d (zcTables d) 0).map (fun p => zcCZ d p.1)).sum = ((zcTables d).map (zcCZ d)).sum := by
+      show ((offsets d (zcTables d) 0).map ((zcCZ d) ∘ Prod.fst)).sum = _
+      rw [← List.map_map, offsets_fst]
+    have hzc_m : ((offsets d (zcTables d) 0).map (fun p => zcMZ d p.1)).sum = ((zcTables d).map (zcMZ d)).sum := by
+      show ((offsets d (zcTables d) 0).map ((zcMZ d) ∘ Prod.fst)).sum = _
+      rw [← List.map_map, offsets_fst]
+    have hic_c : (((offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)).map
+        (fun p => zcCZ d p.1.1)).sum = ((gkrTables d).map (zcCZ d)).sum := by
+      rw [show (fun p : (Nat × Nat) × (Nat × Nat) => zcCZ d p.1.1) = ((zcCZ d) ∘ Prod.fst) ∘ Prod.fst from rfl,
+        ← List.map_map, hzip_fst _ _ hlen_z, ← List.map_map, offsets_fst]
+    have hic_m : (((offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)).map
+        (fun p => invMZ d p.1.1)).sum = ((gkrTables d).map (invMZ d)).sum := by
+      rw [show (fun p : (Nat × Nat) × (Nat × Nat) => invMZ d p.1.1) = ((invMZ d) ∘ Prod.fst) ∘ Prod.fst from rfl,
+        ← List.map_map, hzip_fst _ _ hlen_z, ← List.map_map, offsets_fst]
+    have hbase_eq : 1 + 1 + ((offsets d (zcTables d) 0).map (fun p => zcCZ d p.1)).sum
+        + (((offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)).map
+            (fun p => zcCZ d p.1.1)).sum = baseOff := by rw [hzc_c, hic_c]
+    have hk_eq : ((offsets d (zcTables d) 0).map (fun p => zcMZ d p.1)).sum
+        + (((offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)).map
+            (fun p => invMZ d p.1.1)).sum = k0 := by rw [hzc_m, hic_m]
+    rw [hbase_eq, hk_eq] at h5
+    obtain ⟨rho, rest1, rfl, hrest1⟩ := tuples_cons_of_mem S (1 + (1 + (nMax d + 2))) y
+      (by rwa [show 2 + (1 + (nMax d + 2)) = (1 + (1 + (nMax d + 2))) + 1 by omega] at hy)
+    obtain ⟨eps, rest2, rfl, hrest2⟩ := tuples_cons_of_mem S (1 + (nMax d + 2)) rest1
+      (by rwa [show 1 + (1 + (nMax d + 2)) = (1 + (nMax d + 2)) + 1 by omega] at hrest1)
+    unfold channelZ at h5
+    cases hgkr : (gkrTables d).isEmpty
+    · -- `gkrTables` nonempty: `x` has length `baseOff + 1`, its last element is `lam`.
+      have hxl_eq : x.length = baseOff + 1 := by unfold off at hxl; rw [hgkr] at hxl; simpa using hxl
+      have hxsplit : x = x.take baseOff ++ [x.getD baseOff zero] := by
+        have hlt : baseOff < x.length := by omega
+        have h1' : x = x.take baseOff ++ x.drop baseOff := (List.take_append_drop baseOff x).symm
+        have h2' : x.drop baseOff = [x[baseOff]] := by
+          apply List.ext_getElem (by simp; omega)
+          intro i hi1 hi2
+          simp only [List.length_cons, List.length_nil] at hi2
+          obtain rfl : i = 0 := by omega
+          simp [List.getElem_drop]
+        have hget : x.getD baseOff zero = x[baseOff] := by
+          rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt]; rfl
+        rw [hget, ← h2']
+        exact h1'
+      have htake_b : (x ++ (rho :: eps :: rest2) ++ z).take baseOff = x.take baseOff := by
+        rw [List.append_assoc, List.take_append_of_le_length (by omega)]
+      have hdrop_b : (x ++ (rho :: eps :: rest2) ++ z).drop baseOff =
+          x.getD baseOff zero :: rho :: eps :: (rest2 ++ z) := by
+        conv => lhs; rw [hxsplit]
+        rw [List.append_assoc, List.append_assoc, List.drop_append_of_le_length (by simp; omega)]
+        simp [hxl_eq]
+      rw [htake_b, hdrop_b] at h5
+      simp only [hgkr, hevt, Bool.false_eq_true, ite_false, zInteractive_draw, bind, Except.bind] at h5
+      have hx_app : x.take baseOff ++ [x.getD baseOff zero] = x := hxsplit.symm
+      rw [hx_app] at h5
+      unfold ChanEvalZGood ChanBodyGood
+      simp only [lpOf, hgkr, Bool.false_eq_true, ite_false, bind, Except.bind]
+      simp only [List.append_assoc, List.cons_append, List.nil_append] at h5 ⊢
+      rw [h5]
+      exact decide_eq_true hcc_ok
+    · -- `gkrTables` empty: `x` has length `baseOff`, `lpOf x = []`.
+      have hxl_eq : x.length = baseOff := by unfold off at hxl; rw [hgkr] at hxl; simpa using hxl
+      rw [← hxl_eq, List.append_assoc, List.take_left, List.drop_left] at h5
+      simp only [hgkr, hevt, Bool.false_eq_true, ite_true, ite_false, List.cons_append,
+        zInteractive_draw, List.append_assoc, List.nil_append, bind, Except.bind] at h5
+      unfold ChanEvalZGood ChanBodyGood
+      simp only [lpOf, hgkr, ite_true, bind, Except.bind]
+      rw [h5]
+      exact decide_eq_true hcc_ok
+  · intro x z
+    exact zk_channel_eval_sound ι limb d pub Chat Gc Psi P K hι ha heva S hS (lpOf x)
+      (x.getD 0 zero) (powers (x.getD 1 zero) (maxArity d)) (zcRounds d + invRounds d)
+      x k0 z hdeg ci hci hnot
 
 /-- Per-table masked zerocheck error numerator. -/
 def zkGateErr (ti : Nat) : Nat :=
@@ -2453,9 +3207,16 @@ def zkGateErr (ti : Nat) : Nat :=
 def zkInvErr (ti : Nat) : Nat :=
   (groupsAt d K ti).length - 1 + mOf d ti + (1 + mOf d ti * dzkOf (3 + maxGroup d K ti))
 
-/-- Channel-check error numerator. -/
+/-- Channel-check error numerator (bus clause, accounting for eval-check `eps` polynomial if present). -/
 def zkChanErr : Nat :=
-  (buses d).length - 1 + (1 + (nMax d + 2) * dzkOf (chanDeg d K))
+  (buses d).length - 1
+    + (if (evalTables d).isEmpty then 0 else d.evalChecks.length)
+    + (1 + (nMax d + 2) * dzkOf (chanDeg d K))
+
+/-- Per-eval-check error numerator (`rho` degree + `eps` count + masked channel sum-check). -/
+def zkEvalErr (ci : Nat) : Nat :=
+  evalCheckDegree d (d.evalChecks.getD ci ⟨"", []⟩) + d.evalChecks.length
+    + (1 + (nMax d + 2) * dzkOf (chanDeg d K))
 
 /-- Per-bus row count `Σ_terms 2^n`. -/
 def zkBusN (bi : Nat) : Nat :=
@@ -2467,11 +3228,12 @@ def zkBusErr (bi : Nat) : Nat :=
   ((gkrTables d).map (zkInvErr d K)).sum + zkChanErr d K
     + (zkBusN d bi * ((termAt d (bi, 0)).tuple.length - 1) + (zkBusN d bi - 1))
 
-/-- **The error numerator of `piop_zk_sound`**: the larger of the worst masked zerocheck and the
-worst bus clause. -/
+/-- **The error numerator of `piop_zk_sound`**: the largest of the worst masked zerocheck, the
+worst bus clause, and the worst eval-check clause. -/
 def zkErr : Nat :=
-  max (((zcTables d).map (zkGateErr d)).foldr max 0)
-    (((List.range (buses d).length).map (zkBusErr d K)).foldr max 0)
+  max (max (((zcTables d).map (zkGateErr d)).foldr max 0)
+        (((List.range (buses d).length).map (zkBusErr d K)).foldr max 0))
+      (((List.range d.evalChecks.length).map (zkEvalErr d K)).foldr max 0)
 
 theorem dzkOf_mono {a b : Nat} (h : a ≤ b) : dzkOf a ≤ dzkOf b := by
   obtain ⟨ka, hka⟩ := Nat.isPowerOfTwo_nextPowerOfTwo (a + 1)
@@ -2512,9 +3274,9 @@ theorem chanDeg_le : chanDeg d K ≤ 3 + max K 1 := by
   have := hfold (gkrTables d) (fun ti _ => maxGroup_le d K ti)
   omega
 
-/-- A bus clause of `piop_zk_sound`. -/
-theorem zk_bus_le_zkErr (hι : FpHom ι) (ha : Admissible d)
-    (hev : d.evalChecks = []) (hp2 : d.secondPhase = none)
+/-- A bus clause of `piop_zk_sound` (with arbitrary validated `evalChecks`). -/
+theorem zk_bus_le_zkErr (hι : FpHom ι) (ha : Admissible d) (heva : EvalAdmissible d)
+    (hp2 : d.secondPhase = none)
     (hK : dzkOf (3 + max K 1) + 1 ≤ p61) (S : List F) (hS : S.Nodup) (bi : Nat)
     (hbi : bi < (buses d).length) (hpos : 0 < ((buses d).getD bi []).length) (A : Nat)
     (hA : ∀ r ∈ busRows ι d pub Chat [] bi, r.2.length = A)
@@ -2629,7 +3391,7 @@ theorem zk_bus_le_zkErr (hι : FpHom ι) (ha : Admissible d)
     have hdeg_ti : dzkOf (3 + maxGroup d K ((gkrTables d).getD i 0)) + 1 ≤ p61 := by
       have := dzkOf_mono (Nat.add_le_add_left (maxGroup_le d K ((gkrTables d).getD i 0)) 3)
       omega
-    have hres := verifyZk_inv_sound ι limb d pub Chat Gc Psi P K hι.toNodeEmb hev hp2 S hS
+    have hres := verifyZk_inv_sound ι limb d pub Chat Gc Psi P K hι.toNodeEmb hp2 S hS
       (Z.take i) (Z.drop (i + 1)) ((gkrTables d).getD i 0) slot0 group0 hsplitZ
       (fun bk _ => ha.termAffine bk) hdeg_ti
     refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ (fun u _ hu => by
@@ -2639,7 +3401,7 @@ theorem zk_bus_le_zkErr (hι : FpHom ι) (ha : Admissible d)
     Nat.le_trans (Nat.add_le_add_right (dzkOf_mono (chanDeg_le d K)) 1) hK
   have hchan_bound : (T.filter (fun u => (G u && !(!InvOk u)) && !Bal u)).length * S.length
       ≤ zkChanErr d K * S.length ^ numChallengesZk d := by
-    have hsub := verifyZk_channel_sound ι limb d pub Chat Gc Psi P K hι ha hev hp2 hne S hS hchan_deg bi hbi
+    have hsub := verifyZk_channel_sound ι limb d pub Chat Gc Psi P K hι ha heva hp2 hne S hS hchan_deg bi hbi
     refine Nat.le_trans (Nat.mul_le_mul_right _ (length_filter_mono _ _ _ (fun u _ hu => ?_))) hsub
     simp only [Bool.and_eq_true, Bool.not_eq_true', Bool.not_eq_false', InvOk, Bal,
       decide_eq_true_eq, decide_eq_false_iff_not] at hu ⊢
@@ -2668,70 +3430,92 @@ theorem zk_bus_le_zkErr (hι : FpHom ι) (ha : Admissible d)
     omega
   refine Nat.le_trans hcomb (Nat.mul_le_mul_right _ ?_)
   exact Nat.le_trans (le_foldr_max' (zkBusErr d K) (List.mem_range.mpr hbi) _ (Nat.le_refl _))
-    (Nat.le_max_right _ _)
+    (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_left _ _))
 
-/-- **Soundness of the hiding-mode PIOP verifier (`verifyZk`) against `Dsig.Ir.Sat`.**
-For any validated descriptor (without eval checks or second phase), any ring embedding `ι`,
-any inverse group size `K` with `dzkOf (3 + max K 1) + 1 ≤ p61`, and any committed oracles
-`(Chat, Gc, Psi)`: if the `z = 0` slice of `Chat` does not satisfy `d`, then for any prover `P`
-the runs of `verifyZk` on `numChallengesZk d` challenges from `S` that accept with every WHIR
-claim holding on `(Chat, Gc, Psi)` number at most `zkErr d K` in `|S|`. -/
+/-- **Soundness of the hiding-mode PIOP verifier (`verifyZk`) against `Dsig.Ir.SatEval`.**
+For ANY validated descriptor (`validateDescriptor d = .ok ()`, `validateEvalChecks d = .ok ()`,
+without a second phase — including flagship descriptors with `evalChecks` such as `mldsa65_residue`,
+`p256_link_r3`, and `p256_ecdsa_a_linked`), any ring embedding `ι`, any inverse group size `K` with
+`dzkOf (3 + max K 1) + 1 ≤ p61`, and any committed oracles `(Chat, Gc, Psi)`: if the `z = 0` slice
+of `Chat` does not satisfy `SatEval d pub Chat`, then for any prover `P` the runs of `verifyZk` on
+`numChallengesZk d` challenges from `S` that accept with every WHIR claim holding on `(Chat, Gc, Psi)`
+number at most `zkErr d K` in `|S|`. -/
 theorem piop_zk_sound (hι : FpHom ι) (hval : validateDescriptor d = .ok ())
-    (hev : d.evalChecks = []) (hp2 : d.secondPhase = none)
-    (hK : dzkOf (3 + max K 1) + 1 ≤ p61) (S : List F) (hS : S.Nodup) (hnot : ¬ Sat d pub Chat) :
+    (hvalEv : validateEvalChecks d = .ok ()) (hp2 : d.secondPhase = none)
+    (hK : dzkOf (3 + max K 1) + 1 ≤ p61) (S : List F) (hS : S.Nodup) (hnot : ¬ SatEval d pub Chat) :
     ((tuples S (numChallengesZk d)).filter (RunGoodZk ι limb d pub Chat Gc Psi P K)).length * S.length
       ≤ zkErr d K * S.length ^ numChallengesZk d := by
   have ha := admissible_of_validate d hval
-  by_cases hg : ∀ g ∈ d.polyGates, polyGateSat d pub Chat g = true
-  · have hb : (∃ j, ∃ hj : j < d.logupPulls.length, logupPullSat d pub Chat d.logupPulls[j] = false) ∨
-        (∃ j, ∃ hj : j < d.linmemBuses.length, linmemBusSat d pub Chat d.linmemBuses[j] = false) ∨
-        (∃ j, ∃ hj : j < d.beforeBounds.length, beforeBoundSat d pub Chat d.beforeBounds[j] = false) := by
-      refine Classical.byContradiction (fun hn => hnot ⟨hg, ?_, ?_, ?_⟩)
-      · intro p hp; obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hp
-        exact Classical.byContradiction (fun h => hn (Or.inl ⟨j, hj, by simpa using h⟩))
-      · intro b hb; obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hb
-        exact Classical.byContradiction (fun h => hn (Or.inr (Or.inl ⟨j, hj, by simpa using h⟩)))
-      · intro bb hbb; obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hbb
-        exact Classical.byContradiction (fun h => hn (Or.inr (Or.inr ⟨j, hj, by simpa using h⟩)))
-    rcases hb with ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩ | ⟨j, hj, hsat⟩
-    · obtain ⟨A, hA, t, ht, hW⟩ := logup_hyps ι d pub Chat hι ha hg j hj hsat
-      exact zk_bus_le_zkErr ι limb d pub Chat Gc Psi P K hι ha hev hp2 hK S hS j
-        (by rw [buses_length]; omega) (by rw [buses_getD_left d j hj]; simp [pullTerms]) A hA t ht hW
-    · obtain ⟨A, hA, t, ht, hW⟩ := linmem_hyps ι d pub Chat hι ha hg j hj hsat
-      obtain ⟨_, first, rest, hterms, _⟩ := ha.linmem _ (List.getElem_mem hj)
-      exact zk_bus_le_zkErr ι limb d pub Chat Gc Psi P K hι ha hev hp2 hK S hS _
-        (by rw [buses_length]; omega) (by rw [buses_getD_mid d j hj, List.length_map, hterms]; simp) A hA t ht hW
-    · obtain ⟨hA, t, ht, hW⟩ := before_hyps ι d pub Chat hι ha hg j hj hsat
-      exact zk_bus_le_zkErr ι limb d pub Chat Gc Psi P K hι ha hev hp2 hK S hS _
-        (by rw [buses_length]; omega) (by rw [buses_getD_right d j hj]; simp) _ hA t ht hW
-  · obtain ⟨g, hgm, hgf⟩ : ∃ g ∈ d.polyGates, polyGateSat d pub Chat g = false := by
-      refine Classical.byContradiction (fun hn => hg (fun g hgm => ?_))
-      exact Classical.byContradiction (fun h => hn ⟨g, hgm, by simpa using h⟩)
-    have hdeg_g : dzkOf (zkRaw d (tableIdx d g.table)) + 1 ≤ p61 := by
-      have hmax : ((gatesOf d (tableIdx d g.table)).map (fun g => exprDegree g.expr)).foldr max 0 ≤ 8 :=
-        foldr_max_le _ 8 _ (fun g' hg' => (ha.gates g' (List.mem_filter.mp hg').1).2)
-      have hle : dzkOf (zkRaw d (tableIdx d g.table)) ≤ dzkOf 10 :=
-        dzkOf_mono (by unfold zkRaw; omega)
-      have hp : dzkOf 10 + 1 ≤ p61 := by decide +kernel
-      omega
-    have h := verifyZk_gate_sound ι limb d pub Chat Gc Psi P K hι.toNodeEmb hev hp2 S hS _
-      (tableIdx_mem_zcTables d g hgm (ha.gates g hgm).1) hdeg_g
-      (zk_hbad_of_not_polyGateSat ι d pub Chat hι g hgm (ha.gates g hgm).1 hgf)
+  have heva := evalAdmissible_of_validate d hvalEv
+  by_cases hsat : Sat d pub Chat
+  · -- `Sat` holds, so some eval check `ci` fails `evalCheckSat`!
+    have hex : ∃ ci, ∃ hci : ci < d.evalChecks.length, ¬ evalCheckSat d pub Chat d.evalChecks[ci] := by
+      refine Classical.byContradiction (fun hn => hnot ⟨hsat, fun c hc => ?_⟩)
+      obtain ⟨ci, hci, rfl⟩ := List.mem_iff_getElem.mp hc
+      exact Classical.byContradiction (fun h => hn ⟨ci, hci, h⟩)
+    obtain ⟨ci, hci, hnotc⟩ := hex
+    have hchan_deg : dzkOf (chanDeg d K) + 1 ≤ p61 :=
+      Nat.le_trans (Nat.add_le_add_right (dzkOf_mono (chanDeg_le d K)) 1) hK
+    have h := verifyZk_eval_sound ι limb d pub Chat Gc Psi P K hι ha heva hp2 S hS hchan_deg ci hci hnotc
     refine Nat.le_trans h (Nat.mul_le_mul_right _ ?_)
-    exact Nat.le_trans (le_foldr_max' (zkGateErr d)
-      (tableIdx_mem_zcTables d g hgm (ha.gates g hgm).1) _ (Nat.le_refl _)) (Nat.le_max_left _ _)
+    have hget : d.evalChecks.getD ci ⟨"", []⟩ = d.evalChecks[ci] := by
+      simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hci]
+    have hle_ev : evalCheckDegree d d.evalChecks[ci] + d.evalChecks.length
+        + (1 + (nMax d + 2) * dzkOf (chanDeg d K)) ≤ zkEvalErr d K ci := by
+      unfold zkEvalErr; rw [hget]; exact Nat.le_refl _
+    exact Nat.le_trans (le_foldr_max' (zkEvalErr d K) (List.mem_range.mpr hci) _ hle_ev)
+      (Nat.le_max_right _ _)
+  · by_cases hg : ∀ g ∈ d.polyGates, polyGateSat d pub Chat g = true
+    · have hb : (∃ j, ∃ hj : j < d.logupPulls.length, logupPullSat d pub Chat d.logupPulls[j] = false) ∨
+          (∃ j, ∃ hj : j < d.linmemBuses.length, linmemBusSat d pub Chat d.linmemBuses[j] = false) ∨
+          (∃ j, ∃ hj : j < d.beforeBounds.length, beforeBoundSat d pub Chat d.beforeBounds[j] = false) := by
+        refine Classical.byContradiction (fun hn => hsat ⟨hg, ?_, ?_, ?_⟩)
+        · intro p hp; obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hp
+          exact Classical.byContradiction (fun h => hn (Or.inl ⟨j, hj, by simpa using h⟩))
+        · intro b hb; obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hb
+          exact Classical.byContradiction (fun h => hn (Or.inr (Or.inl ⟨j, hj, by simpa using h⟩)))
+        · intro bb hbb; obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hbb
+          exact Classical.byContradiction (fun h => hn (Or.inr (Or.inr ⟨j, hj, by simpa using h⟩)))
+      rcases hb with ⟨j, hj, hsat'⟩ | ⟨j, hj, hsat'⟩ | ⟨j, hj, hsat'⟩
+      · obtain ⟨A, hA, t, ht, hW⟩ := logup_hyps ι d pub Chat hι ha hg j hj hsat'
+        exact zk_bus_le_zkErr ι limb d pub Chat Gc Psi P K hι ha heva hp2 hK S hS j
+          (by rw [buses_length]; omega) (by rw [buses_getD_left d j hj]; simp [pullTerms]) A hA t ht hW
+      · obtain ⟨A, hA, t, ht, hW⟩ := linmem_hyps ι d pub Chat hι ha hg j hj hsat'
+        obtain ⟨_, first, rest, hterms, _⟩ := ha.linmem _ (List.getElem_mem hj)
+        exact zk_bus_le_zkErr ι limb d pub Chat Gc Psi P K hι ha heva hp2 hK S hS _
+          (by rw [buses_length]; omega) (by rw [buses_getD_mid d j hj, List.length_map, hterms]; simp) A hA t ht hW
+      · obtain ⟨hA, t, ht, hW⟩ := before_hyps ι d pub Chat hι ha hg j hj hsat'
+        exact zk_bus_le_zkErr ι limb d pub Chat Gc Psi P K hι ha heva hp2 hK S hS _
+          (by rw [buses_length]; omega) (by rw [buses_getD_right d j hj]; simp) _ hA t ht hW
+    · obtain ⟨g, hgm, hgf⟩ : ∃ g ∈ d.polyGates, polyGateSat d pub Chat g = false := by
+        refine Classical.byContradiction (fun hn => hg (fun g hgm => ?_))
+        exact Classical.byContradiction (fun h => hn ⟨g, hgm, by simpa using h⟩)
+      have hdeg_g : dzkOf (zkRaw d (tableIdx d g.table)) + 1 ≤ p61 := by
+        have hmax : ((gatesOf d (tableIdx d g.table)).map (fun g => exprDegree g.expr)).foldr max 0 ≤ 8 :=
+          foldr_max_le _ 8 _ (fun g' hg' => (ha.gates g' (List.mem_filter.mp hg').1).2)
+        have hle : dzkOf (zkRaw d (tableIdx d g.table)) ≤ dzkOf 10 :=
+          dzkOf_mono (by unfold zkRaw; omega)
+        have hp : dzkOf 10 + 1 ≤ p61 := by decide +kernel
+        omega
+      have h := verifyZk_gate_sound ι limb d pub Chat Gc Psi P K hι.toNodeEmb hp2 S hS _
+        (tableIdx_mem_zcTables d g hgm (ha.gates g hgm).1) hdeg_g
+        (zk_hbad_of_not_polyGateSat ι d pub Chat hι g hgm (ha.gates g hgm).1 hgf)
+      refine Nat.le_trans h (Nat.mul_le_mul_right _ ?_)
+      exact Nat.le_trans (le_foldr_max' (zkGateErr d)
+        (tableIdx_mem_zcTables d g hgm (ha.gates g hgm).1) _ (Nat.le_refl _))
+        (Nat.le_trans (Nat.le_max_left _ _) (Nat.le_max_left _ _))
 
 /-- **The knowledge form of `piop_zk_sound`.** If more than a `zkErr d K / |S|` fraction of runs
 of `verifyZk` accept with every claim holding on `(Chat, Gc, Psi)`, then `Chat`'s `z = 0` slice
-satisfies `d`. -/
+satisfies `SatEval d pub Chat` (all gates, all buses, and all `evalChecks`). -/
 theorem piop_zk_extract (hι : FpHom ι) (hval : validateDescriptor d = .ok ())
-    (hev : d.evalChecks = []) (hp2 : d.secondPhase = none)
+    (hvalEv : validateEvalChecks d = .ok ()) (hp2 : d.secondPhase = none)
     (hK : dzkOf (3 + max K 1) + 1 ≤ p61) (S : List F) (hS : S.Nodup)
     (hmany : zkErr d K * S.length ^ numChallengesZk d
       < ((tuples S (numChallengesZk d)).filter (RunGoodZk ι limb d pub Chat Gc Psi P K)).length * S.length) :
-    Sat d pub Chat :=
+    SatEval d pub Chat :=
   Classical.byContradiction (fun h => Nat.not_le.mpr hmany
-    (piop_zk_sound ι limb d pub Chat Gc Psi P K hι hval hev hp2 hK S hS h))
+    (piop_zk_sound ι limb d pub Chat Gc Psi P K hι hval hvalEv hp2 hK S hS h))
 
 end ZkMain
 
@@ -3167,22 +3951,31 @@ theorem verifyZk_some_phase2_eq (sp : SecondPhase) (hsp : d.secondPhase = some s
           rw [hce0]
           simp only [Bool.true_and, ite_true]
 
-/-- **Soundness of a two-phase hiding-mode run against `SatAt`.** For a validated descriptor
-with a second phase (`d.secondPhase = some sp`, `d.evalChecks = []`), fixed first-phase committed
-columns `C1`, second-phase columns `C2 c`, masks `Gc c`, and inverse limbs `Psi c` depending
-arbitrarily on the challenge `c`: the runs of `verifyZk` on `1 + numChallengesZk d` challenges from
-`S` that accept with every claim holding on `(phaseMerge d C1 (C2 c), Gc c, Psi c)` number at most
-`zkErr d K / |S| + #{c ∈ S | SatAt d pub pub2 C1 C2 c} / |S|`. -/
+private theorem satEval_with_phase2 (pub' C' : TableAssignment) :
+    SatEval { d with secondPhase := none } pub' C' ↔ SatEval d pub' C' := by
+  unfold SatEval
+  constructor
+  · rintro ⟨hs, hev⟩; exact ⟨(sat_with_phase2 d pub' C').mp hs, hev⟩
+  · rintro ⟨hs, hev⟩; exact ⟨(sat_with_phase2 d pub' C').mpr hs, hev⟩
+
+/-- **Soundness of a two-phase hiding-mode run against `SatEvalAt`.** For ANY validated descriptor
+with a second phase (`d.secondPhase = some sp`, `validateEvalChecks d = .ok ()` — including
+`p256_ecdsa_a_linked` and `p256_link_r3`), fixed first-phase committed columns `C1`, second-phase
+columns `C2 c`, masks `Gc c`, and inverse limbs `Psi c` depending arbitrarily on the challenge `c`:
+the runs of `verifyZk` on `1 + numChallengesZk d` challenges from `S` that accept with every claim
+holding on `(phaseMerge d C1 (C2 c), Gc c, Psi c)` number at most
+`zkErr d K / |S| + #{c ∈ S | SatEvalAt d pub pub2 C1 C2 c} / |S|`. -/
 theorem piop_zk_sound_phase2 (hι : FpHom ι) (hval : validateDescriptor d = .ok ())
-    (hev : d.evalChecks = []) (sp : SecondPhase) (hsp : d.secondPhase = some sp)
+    (hvalEv : validateEvalChecks d = .ok ()) (sp : SecondPhase) (hsp : d.secondPhase = some sp)
     (hK : dzkOf (3 + max K 1) + 1 ≤ p61) (S : List F) (hS : S.Nodup) :
     ((tuples S (numChallengesZk d + 1)).filter
         (RunGoodZk2 ι limb d pub C1 pub2 C2 Gc Psi P K)).length * S.length
       ≤ zkErr d K * S.length ^ (numChallengesZk d + 1)
-        + (S.filter (fun c => decide (SatAt d pub pub2 C1 C2 c))).length
+        + (S.filter (fun c => checkSatEvalBool d (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c)))).length
           * S.length ^ (numChallengesZk d + 1) := by
   let d0 : CanonicalDescriptor := { d with secondPhase := none }
   have hval0 : validateDescriptor d0 = .ok () := hval
+  have hvalEv0 : validateEvalChecks d0 = .ok () := hvalEv
   have hsplit : ((tuples S (numChallengesZk d + 1)).filter
         (RunGoodZk2 ι limb d pub C1 pub2 C2 Gc Psi P K)).length
       = (S.map (fun c => ((tuples S (numChallengesZk d0)).filter
@@ -3208,42 +4001,87 @@ theorem piop_zk_sound_phase2 (hι : FpHom ι) (hval : validateDescriptor d = .ok
       ((tuples S (numChallengesZk d0)).filter
           (RunGoodZk ι limb d0 (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c)) (Gc c) (Psi c)
             (fun pre k => P (c :: pre) k) K)).length * S.length
-        ≤ if decide (SatAt d pub pub2 C1 C2 c) then S.length ^ (numChallengesZk d0 + 1)
+        ≤ if checkSatEvalBool d (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c)) then S.length ^ (numChallengesZk d0 + 1)
           else zkErr d0 K * S.length ^ numChallengesZk d0 := by
     intro c _
-    by_cases hsat : SatAt d pub pub2 C1 C2 c
-    · rw [ite_eq_left (decide_eq_true hsat), Nat.pow_succ]
-      exact Nat.mul_le_mul_right _ (filter_tuples_le S _ (numChallengesZk d0))
-    · rw [ite_eq_right (by simpa using hsat)]
-      have hnsat : ¬ Sat d0 (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c)) :=
-        fun h => hsat ((sat_with_phase2 d _ _).mp h)
+    cases hsatb : checkSatEvalBool d (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c))
+    · simp only [Bool.false_eq_true, ite_false]
+      have hnsat : ¬ SatEval d0 (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c)) := by
+        intro h
+        have h1 : SatEval d (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c)) :=
+          (satEval_with_phase2 d _ _).mp h
+        have h2 := (checkSatEvalBool_iff hvalEv _ _).mpr h1
+        rw [hsatb] at h2; cases h2
       exact piop_zk_sound ι limb d0 (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c))
-        (Gc c) (Psi c) (fun pre k => P (c :: pre) k) K hι hval0 hev rfl hK S hS hnsat
+        (Gc c) (Psi c) (fun pre k => P (c :: pre) k) K hι hval0 hvalEv0 rfl hK S hS hnsat
+    · simp only [ite_true, Nat.pow_succ]
+      exact Nat.mul_le_mul_right _ (filter_tuples_le S _ (numChallengesZk d0))
   rw [hsplit, sum_map_mul_right]
-  refine Nat.le_trans (sum_le_split S _ (fun c => decide (SatAt d pub pub2 C1 C2 c)) _ _ hbound) ?_
+  refine Nat.le_trans (sum_le_split S _ (fun c => checkSatEvalBool d (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c))) _ _ hbound) ?_
   refine Nat.le_of_eq ?_
   show S.length * (zkErr d K * S.length ^ numChallengesZk d)
-      + (S.filter (fun c => decide (SatAt d pub pub2 C1 C2 c))).length * S.length ^ (numChallengesZk d + 1)
+      + (S.filter (fun c => checkSatEvalBool d (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c)))).length * S.length ^ (numChallengesZk d + 1)
     = zkErr d K * S.length ^ (numChallengesZk d + 1)
-      + (S.filter (fun c => decide (SatAt d pub pub2 C1 C2 c))).length * S.length ^ (numChallengesZk d + 1)
+      + (S.filter (fun c => checkSatEvalBool d (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c)))).length * S.length ^ (numChallengesZk d + 1)
   rw [Nat.pow_succ]
   ac_rfl
 
 /-- **The knowledge form of `piop_zk_sound_phase2`.** If accepting runs exceed
 `(zkErr d K + M) / |S|`, then strictly more than `M` challenges `c ∈ S` extend `C1` to a
-satisfying assignment `SatAt d pub pub2 C1 C2 c`. -/
+satisfying `SatEvalAt d pub pub2 C1 C2 c` assignment (including all `evalChecks`). -/
 theorem piop_zk_extract_phase2 (hι : FpHom ι) (hval : validateDescriptor d = .ok ())
-    (hev : d.evalChecks = []) (sp : SecondPhase) (hsp : d.secondPhase = some sp)
+    (hvalEv : validateEvalChecks d = .ok ()) (sp : SecondPhase) (hsp : d.secondPhase = some sp)
     (hK : dzkOf (3 + max K 1) + 1 ≤ p61) (S : List F) (hS : S.Nodup) (M : Nat)
     (hmany : (zkErr d K + M) * S.length ^ (numChallengesZk d + 1)
       < ((tuples S (numChallengesZk d + 1)).filter
           (RunGoodZk2 ι limb d pub C1 pub2 C2 Gc Psi P K)).length * S.length) :
-    M < (S.filter (fun c => decide (SatAt d pub pub2 C1 C2 c))).length := by
-  have h := piop_zk_sound_phase2 ι limb d pub C1 pub2 C2 Gc Psi P K hι hval hev sp hsp hK S hS
+    M < (S.filter (fun c => checkSatEvalBool d (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c)))).length := by
+  have h := piop_zk_sound_phase2 ι limb d pub C1 pub2 C2 Gc Psi P K hι hval hvalEv sp hsp hK S hS
   refine Nat.lt_of_not_le (fun hle => Nat.not_le.mpr hmany (Nat.le_trans h ?_))
   rw [Nat.add_mul]
   exact Nat.add_le_add_left (Nat.mul_le_mul_right _ hle) _
 
+/-- **Existential extraction form of `piop_zk_extract_phase2`.** If accepting runs exceed
+`zkErr d K / |S|`, there exists a challenge `c ∈ S` at which `SatEvalAt d pub pub2 C1 C2 c` holds. -/
+theorem piop_zk_extract_phase2_exists (hι : FpHom ι) (hval : validateDescriptor d = .ok ())
+    (hvalEv : validateEvalChecks d = .ok ()) (sp : SecondPhase) (hsp : d.secondPhase = some sp)
+    (hK : dzkOf (3 + max K 1) + 1 ≤ p61) (S : List F) (hS : S.Nodup)
+    (hmany : zkErr d K * S.length ^ (numChallengesZk d + 1)
+      < ((tuples S (numChallengesZk d + 1)).filter
+          (RunGoodZk2 ι limb d pub C1 pub2 C2 Gc Psi P K)).length * S.length) :
+    ∃ c ∈ S, SatEvalAt d pub pub2 C1 C2 c := by
+  have hpos := piop_zk_extract_phase2 ι limb d pub C1 pub2 C2 Gc Psi P K hι hval hvalEv sp hsp hK S hS 0
+    (by simpa using hmany)
+  cases hf : S.filter (fun c => checkSatEvalBool d (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c))) with
+  | nil => rw [hf] at hpos; simp at hpos
+  | cons c rest =>
+    have hmem : c ∈ S.filter (fun c => checkSatEvalBool d (phaseMerge d pub (pub2 c)) (phaseMerge d C1 (C2 c))) := by
+      rw [hf]; exact List.mem_cons_self
+    obtain ⟨hcS, hcb⟩ := List.mem_filter.mp hmem
+    exact ⟨c, hcS, (checkSatEvalBool_phase2_iff hvalEv pub C1 pub2 C2 c).mp hcb⟩
+
 end ZkPhase2
+
+/-! ## 6. Axiom audit -/
+
+/-- info: 'Dsig.Piop.ZkSound.piop_zk_sound' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms piop_zk_sound
+
+/-- info: 'Dsig.Piop.ZkSound.piop_zk_extract' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms piop_zk_extract
+
+/-- info: 'Dsig.Piop.ZkSound.piop_zk_sound_phase2' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms piop_zk_sound_phase2
+
+/-- info: 'Dsig.Piop.ZkSound.piop_zk_extract_phase2' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms piop_zk_extract_phase2
+
+/-- info: 'Dsig.Piop.ZkSound.piop_zk_extract_phase2_exists' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms piop_zk_extract_phase2_exists
 
 end Dsig.Piop.ZkSound
