@@ -68,6 +68,12 @@ use crate::oracle::KeccakObligation;
 use crate::protocol::{self, Schedule};
 use crate::witness::{Phase2Public, PublicInputs, Witness, WitnessError};
 
+mod unified;
+pub(crate) use unified::LINKED_PSI_GROUP;
+pub use unified::{
+    EcCollapseProof, FkCollapseProof, InnerProdProof, ProdCollapseProof, UnifiedLinkedProof,
+};
+
 const MIN_WHIR_VARS: usize = 10;
 const MIN_BLINDED_ROW_VARS: usize = 3;
 
@@ -307,6 +313,8 @@ pub struct ZkPiopProof {
     /// second-phase committed column. Serialized after everything else, so a proof without it
     /// has the bytes it had before second phases existed.
     pub phase2: Option<Phase2Opening>,
+    /// Unified single-sumcheck + collapsed-evaluation payload when `supports_unified_linked`.
+    pub unified: Option<UnifiedLinkedProof>,
 }
 
 /// The commitment to the second-phase committed columns (absorbed after the second-phase
@@ -400,11 +408,15 @@ impl ZkPiopProof {
     pub fn whir_bytes(&self) -> (usize, usize) {
         match &self.whir {
             WhirOpenings::Separate { batch, psi } => (batch.to_bytes().len(), psi.as_ref().map_or(0, |w| w.to_bytes().len())),
+            WhirOpenings::Pair(pp) if self.unified.is_some() => (pp.to_packed_bytes().len(), 0),
             WhirOpenings::Pair(pp) => (pp.to_bytes().len(), 0),
         }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
+        if let Some(u) = &self.unified {
+            return unified::to_unified_bytes(self, u);
+        }
         let mut out = Vec::new();
         let put_u32 = |out: &mut Vec<u8>, x: usize| out.extend_from_slice(&(x as u32).to_le_bytes());
         let put_exts = |out: &mut Vec<u8>, xs: &[Ext5]| {
@@ -532,6 +544,9 @@ impl ZkPiopProof {
     /// non-canonical field limbs, flag bytes other than `0`/`1`, and lengths that exceed the
     /// remaining input. Shape against a descriptor is checked by [`verify_zk`], not here.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ZkVerifyError> {
+        if bytes.len() >= 4 && bytes[..4] == unified::UNIFIED_MAGIC.to_le_bytes() {
+            return unified::from_unified_bytes(&bytes[4..]);
+        }
         let mut r = ProofReader(bytes);
         let batch_commit = r.commitment()?;
         let psi_commit = if r.flag()? { Some(r.commitment()?) } else { None };
@@ -597,6 +612,7 @@ impl ZkPiopProof {
             batch_rem_anchor,
             whir,
             phase2,
+            unified: None,
         })
     }
 }
@@ -1737,7 +1753,12 @@ fn commit_late(
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<Option<Late>, WitnessError> {
-    let Some(layout) = late_layout(desc) else { return Ok(None) };
+    let layout_opt = if desc.supports_unified_linked() {
+        Some(unified::linked_late_layout(desc))
+    } else {
+        late_layout(desc)
+    };
+    let Some(layout) = layout_opt else { return Ok(None) };
     let mut stack = vec![Fp::ZERO; 1 << layout.vars];
     for (ti, bs) in blocks.late.iter().enumerate() {
         let rows = desc.tables()[ti].rows();
@@ -1781,7 +1802,11 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     memstat::phase("zk/before-prove");
 
     // Count total sumcheck rounds across all phases to size `LibraPool`.
-    let total_sc_rounds = total_sc_rounds(desc, &plan);
+    let total_sc_rounds = if desc.supports_unified_linked() {
+        unified::UNIFIED_ROUNDS
+    } else {
+        total_sc_rounds(desc, &plan)
+    };
 
     // 1. One batched table holds every first-phase committed column `C_hat` and the Libra masks,
     // one block each ([`BatchLayout`]). A committed column's block holds its raw
@@ -1790,11 +1815,22 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     // [`ColumnHats`]. The blinding is drawn table by table and column by column, then the Libra
     // masks, then the commitment's own. Second-phase committed columns are committed after the
     // second-phase challenge ([`commit_late`]).
-    let groups = PsiGroups::new(&plan, k);
-    let psi_lay = psi_layout(desc, &plan, &groups);
-    let (layout, col_block, whir_plan) =
-        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars), desc.supports_joint_phase2_opening())
-            .map_err(|vars| WitnessError::NoSchedule { vars })?;
+    let (groups, psi_lay, layout, col_block, whir_plan) = if desc.supports_unified_linked() {
+        let (g, pl, lay, cb, wp) =
+            unified::linked_plan_bundle(desc, &plan).map_err(|vars| WitnessError::NoSchedule { vars })?;
+        (g, Some(pl), lay, cb, wp)
+    } else {
+        let g = PsiGroups::new(&plan, k);
+        let pl = psi_layout(desc, &plan, &g);
+        let (lay, cb, wp) = SplitBatchLayout::for_descriptor_with_plan(
+            desc,
+            total_sc_rounds,
+            pl.as_ref().map(|l| l.vars),
+            desc.supports_joint_phase2_opening(),
+        )
+        .map_err(|vars| WitnessError::NoSchedule { vars })?;
+        (g, pl, lay, cb, wp)
+    };
     let mut batch = vec![Fp::ZERO; 1 << layout.hi.vars];
     let mut batch_rem = layout.rem.as_ref().map(|r| vec![Fp::ZERO; 1 << r.vars]);
     for (ti, blocks) in col_block.iter().enumerate() {
@@ -1887,6 +1923,15 @@ fn zk_finish(
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
+    if committed.desc.supports_unified_linked() {
+        return unified::zk_finish_linked(
+            committed,
+            late.expect("unified linked descriptor has second phase"),
+            raw_cols,
+            rng,
+            t,
+        );
+    }
     let ZkCommitted {
         desc,
         plan,
@@ -2378,6 +2423,7 @@ fn zk_finish(
         batch_rem_anchor,
         whir,
         phase2,
+        unified: None,
     };
     if memstat::ENABLED {
         // The digest pins the proof bytes under a seeded `rng`, so a memory refactor that keeps
@@ -2471,6 +2517,7 @@ struct PiopHalf {
     psi_params: Option<WhirParams>,
     col_claims: ColClaims,
     libra_whir_claims: Vec<(Vec<Ext5>, Ext5)>,
+    extra_batch_claims: Vec<(Vec<Ext5>, Ext5)>,
     psi_whir_claims: Vec<(usize, Vec<Ext5>, Ext5)>,
     late_layout: Option<BatchLayout>,
 }
@@ -2482,13 +2529,17 @@ fn verify_zk<'d>(
     phase2: Option<(&[u8], Phase2Values<'_, 'd>)>,
     t: &mut Transcript,
 ) -> Result<Vec<KeccakObligation>, ZkVerifyError> {
-    let PiopHalf { claims: _, layout, whir_plan, psi_params, col_claims, libra_whir_claims, psi_whir_claims, late_layout } =
+    let PiopHalf { claims: _, layout, whir_plan, psi_params, col_claims, libra_whir_claims, extra_batch_claims, psi_whir_claims, late_layout } =
         verify_zk_piop(public, proof, k, phase2, t)?;
     let batch_params = whir_plan.batch();
     let ColClaims { batch: per_column_claims, late: late_per_block } = col_claims;
 
     // 5. Verify the batched opening(s), the `psi` opening and the second-phase opening.
-    let (mut batch_claims, hi_anchor, mut rem_claims, rem_anchor) = batched_claims(&layout, per_column_claims, libra_whir_claims);
+    let (mut batch_claims, mut hi_anchor, mut rem_claims, rem_anchor) = batched_claims(&layout, per_column_claims, libra_whir_claims);
+    if !extra_batch_claims.is_empty() {
+        hi_anchor = None;
+        batch_claims.extend(extra_batch_claims);
+    }
     match (hi_anchor, proof.anchor_eval) {
         (None, None) => {}
         (Some((z, _)), Some(v)) => {
@@ -2609,6 +2660,12 @@ fn verify_zk_piop<'d>(
     let desc = public.descriptor();
     if desc.second_phase().is_some() != phase2.is_some() {
         return Err(ZkVerifyError::SecondPhase);
+    }
+    if desc.supports_unified_linked() {
+        return unified::verify_zk_piop_linked(public, proof, phase2.expect("checked"), t);
+    }
+    if proof.unified.is_some() {
+        return Err(ZkVerifyError::Shape);
     }
     let plan = Schedule::new(desc);
     let joint_late = desc.supports_joint_phase2_opening();
@@ -2900,6 +2957,7 @@ fn verify_zk_piop<'d>(
         psi_params,
         col_claims: per_column_claims,
         libra_whir_claims,
+        extra_batch_claims: Vec::new(),
         psi_whir_claims,
         late_layout: late_lay,
     })

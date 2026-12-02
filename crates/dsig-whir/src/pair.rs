@@ -273,6 +273,166 @@ impl PairProof {
             pow_nonces,
         })
     }
+
+    /// Canonical 61-bit [`Fp`] / 305-bit [`Ext5`] packed encoding of [`PairProof`].
+    pub fn to_packed_bytes(&self) -> Vec<u8> {
+        use dsig_field::pack::BitWriter;
+        let put_sc = |w: &mut BitWriter, msgs: &[[Ext5; 2]]| {
+            w.put_u32(msgs.len());
+            for &[a, b] in msgs {
+                w.put_ext(a);
+                w.put_ext(b);
+            }
+        };
+        let put_open = |w: &mut BitWriter, o: &Opening| {
+            w.put_fps(&o.base);
+            w.put_exts(&o.ext);
+            w.put_u32(o.salts.len());
+            w.put_u32(o.siblings.len());
+            if !o.salts.is_empty() || !o.siblings.is_empty() {
+                w.put_aligned_bytes(&[]);
+                for s in &o.salts {
+                    w.put_aligned_bytes(s);
+                }
+                for s in &o.siblings {
+                    w.put_aligned_bytes(s);
+                }
+            }
+        };
+        let put_round = |w: &mut BitWriter, r: &RoundProof| {
+            put_sc(w, &r.sumcheck);
+            w.put_flag(r.mask_claim.is_some());
+            if let Some(m) = r.mask_claim {
+                w.put_ext(m);
+            }
+            w.put_flag(r.next_root.is_some());
+            if let Some(d) = &r.next_root {
+                w.put_aligned_bytes(d);
+            }
+            w.put_exts(&r.next_ood);
+            put_open(w, &r.opening);
+        };
+
+        let mut w = BitWriter::new();
+        for x in 0..2 {
+            w.put_exts(&self.ood[x]);
+            put_sc(&mut w, &self.sumcheck0[x]);
+            w.put_flag(self.mask0[x].is_some());
+            if let Some(m) = self.mask0[x] {
+                w.put_ext(m);
+            }
+            put_open(&mut w, &self.opening0[x]);
+        }
+        w.put_u32(self.prefix_rounds.len());
+        for r in &self.prefix_rounds {
+            put_round(&mut w, r);
+        }
+        w.put_flag(self.rem_opening.is_some());
+        if let Some(rm) = &self.rem_opening {
+            w.put_exts(&rm.ood);
+            put_sc(&mut w, &rm.sumcheck0);
+            w.put_flag(rm.mask0.is_some());
+            if let Some(m) = rm.mask0 {
+                w.put_ext(m);
+            }
+            put_open(&mut w, &rm.opening0);
+        }
+        w.put_aligned_bytes(&self.g_root);
+        w.put_exts(&self.g_ood);
+        w.put_u32(self.rounds.len());
+        for r in &self.rounds {
+            put_round(&mut w, r);
+        }
+        w.put_exts(&self.final_poly);
+        w.put_u32(self.pow_nonces.len());
+        for &n in &self.pow_nonces {
+            w.put_u64(n);
+        }
+        w.finish()
+    }
+
+    /// Strict canonical decoder inverse to [`PairProof::to_packed_bytes`].
+    pub fn from_packed_bytes(bytes: &[u8]) -> Result<Self, WhirError> {
+        use dsig_field::pack::{BitReader, EXT5_BITS};
+        use crate::proof::SALT_BYTES;
+        let read_sc = |r: &mut BitReader<'_>| -> Option<Vec<[Ext5; 2]>> {
+            let n = r.take_count(2 * u64::from(EXT5_BITS))?;
+            (0..n).map(|_| Some([r.take_ext()?, r.take_ext()?])).collect()
+        };
+        let read_open = |r: &mut BitReader<'_>| -> Option<Opening> {
+            let base = r.take_fps()?;
+            let ext = r.take_exts()?;
+            let n_salts = r.take_count((SALT_BYTES * 8) as u64)?;
+            let n_sibs = r.take_count((DIGEST_BYTES * 8) as u64)?;
+            let mut salts = Vec::with_capacity(n_salts);
+            let mut siblings = Vec::with_capacity(n_sibs);
+            if n_salts > 0 || n_sibs > 0 {
+                r.align_zero()?;
+                for _ in 0..n_salts {
+                    salts.push(r.take_aligned_array::<SALT_BYTES>()?);
+                }
+                for _ in 0..n_sibs {
+                    siblings.push(r.take_aligned_array::<DIGEST_BYTES>()?);
+                }
+            }
+            Some(Opening { base, ext, salts, siblings })
+        };
+        let read_round = |r: &mut BitReader<'_>| -> Option<RoundProof> {
+            let sumcheck = read_sc(r)?;
+            let mask_claim = if r.take_flag()? { Some(r.take_ext()?) } else { None };
+            let next_root = if r.take_flag()? { Some(r.take_aligned_array::<DIGEST_BYTES>()?) } else { None };
+            let next_ood = r.take_exts()?;
+            let opening = read_open(r)?;
+            Some(RoundProof { sumcheck, mask_claim, next_root, next_ood, opening })
+        };
+
+        let mut r = BitReader::new(bytes);
+        let parse = (|| -> Option<Self> {
+            let mut ood: [Vec<Ext5>; 2] = Default::default();
+            let mut sumcheck0: [Vec<[Ext5; 2]>; 2] = Default::default();
+            let mut mask0 = [None, None];
+            let mut opening0: [Opening; 2] = Default::default();
+            for x in 0..2 {
+                ood[x] = r.take_exts()?;
+                sumcheck0[x] = read_sc(&mut r)?;
+                mask0[x] = if r.take_flag()? { Some(r.take_ext()?) } else { None };
+                opening0[x] = read_open(&mut r)?;
+            }
+            let n_pre = r.take_count(8)?;
+            let prefix_rounds = (0..n_pre).map(|_| read_round(&mut r)).collect::<Option<Vec<_>>>()?;
+            let rem_opening = if r.take_flag()? {
+                let r_ood = r.take_exts()?;
+                let r_sc = read_sc(&mut r)?;
+                let r_mask = if r.take_flag()? { Some(r.take_ext()?) } else { None };
+                let r_open = read_open(&mut r)?;
+                Some(RemOpening { ood: r_ood, sumcheck0: r_sc, mask0: r_mask, opening0: r_open })
+            } else {
+                None
+            };
+            let g_root = r.take_aligned_array::<DIGEST_BYTES>()?;
+            let g_ood = r.take_exts()?;
+            let n = r.take_count(8)?;
+            let rounds = (0..n).map(|_| read_round(&mut r)).collect::<Option<Vec<_>>>()?;
+            let final_poly = r.take_exts()?;
+            let n_pow = r.take_count(64)?;
+            let pow_nonces = (0..n_pow).map(|_| r.take_u64()).collect::<Option<Vec<_>>>()?;
+            r.finish()?;
+            Some(Self {
+                ood,
+                sumcheck0,
+                mask0,
+                prefix_rounds,
+                rem_opening,
+                g_root,
+                g_ood,
+                opening0,
+                rounds,
+                final_poly,
+                pow_nonces,
+            })
+        })();
+        parse.ok_or(WhirError::Encoding)
+    }
 }
 
 fn bind_pair_full(
