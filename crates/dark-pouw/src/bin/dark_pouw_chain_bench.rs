@@ -232,6 +232,51 @@ fn lowrank_ptq1_weight(k: usize, n: usize) -> Ptq1Weight {
     Ptq1Weight::from_int_weight(&w, k, n).unwrap()
 }
 
+/// Pool for the chain simulation, with the honest key `[0xA0; 32]` and the attacker key `[0xEE; 32]` bonded.
+/// The honest side settles every posted job while the attacker submits forged blocks. With the default HRW
+/// primary window the attacker would be the primary for about half the jobs, so the honest submit fails
+/// `NotPrimaryMinerInWindow` and the attacks stop at the window check instead of reaching the consensus and
+/// settlement gates they exercise. The window is therefore off here, as in the pool's settlement tests; HRW
+/// sharding has its own test (`hrw_assigns_disjoint_jobs_across_miners_with_failover`).
+fn chain_pool(chain_state: ChainState) -> BountyPool {
+    let mut pool = BountyPool::new(chain_state, 1_000, 500, 100).with_primary_window(0);
+    for key in [[0xA0; 32], [0xEE; 32]] {
+        pool.credit(key, 5_000);
+        pool.deposit_bond(key, 2_000).unwrap();
+    }
+    pool
+}
+
+/// Most passes [`first_winning_pass`] takes before giving up on a job.
+const MAX_PASSES_PER_JOB: u64 = 64;
+
+/// Bounty blocks are 1-pass (`eta == 0`): each `(height, job_id, miner_pk)` gets exactly one deterministic pass,
+/// so a key whose pass finds no winning ticket cannot retry the job. Simulate the network instead: bonded keys
+/// `tag` #0, #1, #2, ... (key #0 is `[tag; 32]`, later keys are funded and bonded on first use) each take one
+/// pass until one wins. Returns the number of passes taken and the winning pass.
+fn first_winning_pass<T>(
+    pool: &mut BountyPool,
+    job_id: u64,
+    tag: u8,
+    mut mine: impl FnMut(&BlockTemplate) -> Result<Option<T>, String>,
+) -> Result<(u64, T), String> {
+    for i in 0..MAX_PASSES_PER_JOB {
+        let mut key = [tag; 32];
+        if i > 0 {
+            key[..8].copy_from_slice(&i.to_le_bytes());
+        }
+        if pool.bond(&key) == 0 {
+            pool.credit(key, 5_000);
+            pool.deposit_bond(key, 2_000).map_err(|e| format!("bond pass key {i}: {e:?}"))?;
+        }
+        let tmpl = pool.template_for_job(job_id, key).map_err(|e| format!("template job {job_id}: {e:?}"))?;
+        if let Some(found) = mine(&tmpl)? {
+            return Ok((i + 1, found));
+        }
+    }
+    Err(format!("no winning ticket for job {job_id} in {MAX_PASSES_PER_JOB} one-pass attempts"))
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--list-gpus") {
@@ -966,16 +1011,10 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
     let init_target = target_eq.saturating_mul(4);
     let asert = AsertParams::new(200, 1_000, 1, u64::MAX);
     let chain_state = ChainState::new(init_target, 0, asert);
-    let mut pool = BountyPool::new(chain_state, 1_000, 500, 100);
-
+    let mut pool = chain_pool(chain_state);
     let client = [0xC0; 32];
-    let miner_id = [0xA0; 32];
     let attacker_id = [0xEE; 32];
     pool.credit(client, 1_000_000);
-    pool.credit(miner_id, 5_000);
-    pool.credit(attacker_id, 5_000);
-    pool.deposit_bond(miner_id, 2_000).unwrap();
-    pool.deposit_bond(attacker_id, 2_000).unwrap();
 
     let mut sim_time_ms = 0u64;
     let mut block_rows = Vec::new();
@@ -1042,38 +1081,46 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
             // Advance deterministic block timestamp: simulated wall delta scales with actual nonces found (base 100 ms/nonce -> 2 nonces = 200 ms target spacing).
             // Mine first to know actual nonces found (in a real node timestamp is stamped per attempt; we stamp `sim_time_ms + 100` for genesis or `sim_time_ms + dt` below).
             let ts_stamp = if h == 0 { 0 } else { sim_time_ms + 100 };
-            let tmpl = pool.template_for_job(jid, miner_id).unwrap();
-            let mined = if use_gpu {
-                mine_block_lpn_gpu_one_pass(vk_lpn.as_mut().unwrap(), &tmpl, ts_stamp, &lpn_job, &cwtree, DigestMode::NhUniversalTurboShake)?.ok_or("no winning ticket on the assigned pass")?
+            let (passes, mined) = if use_gpu {
+                first_winning_pass(&mut pool, jid, 0xA0, |t| {
+                    mine_block_lpn_gpu_one_pass(vk_lpn.as_mut().unwrap(), t, ts_stamp, &lpn_job, &cwtree, DigestMode::NhUniversalTurboShake)
+                })?
             } else {
-                mine_block_lpn_cpu_one_pass(&tmpl, ts_stamp, &lpn_job, &cptq, &cw.w, &cwtree, DigestMode::NhUniversalTurboShake).ok_or("no winning ticket on the assigned pass")?
+                first_winning_pass(&mut pool, jid, 0xA0, |t| {
+                    Ok(mine_block_lpn_cpu_one_pass(t, ts_stamp, &lpn_job, &cptq, &cw.w, &cwtree, DigestMode::NhUniversalTurboShake))
+                })?
             };
-            // Update realistic simulated wall-clock elapsed based on actual work (`nonces_tried * 100 ms`), stamping it on a child-compatible check:
+            // Update realistic simulated wall-clock elapsed based on actual work (`passes * 100 ms`), stamping it on a child-compatible check:
             // Note: the seed is timestamp-independent.
             if h > 0 {
-                sim_time_ms = ts_stamp + (mined.nonces_tried.saturating_sub(1)) * 100;
+                sim_time_ms = ts_stamp + (passes - 1) * 100;
             }
 
             // Inject live adversarial attacks on heights 2 (forged Y) and 10 (tampered winning tile)!
             if h == 2 {
-                let atk_tmpl = pool.template_for_job(jid, attacker_id).unwrap();
-                let atk_mined = if use_gpu {
-                    mine_block_lpn_gpu_one_pass(vk_lpn.as_mut().unwrap(), &atk_tmpl, ts_stamp, &lpn_job, &cwtree, DigestMode::NhUniversalTurboShake)?.ok_or("no winning ticket on the assigned pass")?
+                let (_, atk_mined) = if use_gpu {
+                    first_winning_pass(&mut pool, jid, 0xEE, |t| {
+                        mine_block_lpn_gpu_one_pass(vk_lpn.as_mut().unwrap(), t, ts_stamp, &lpn_job, &cwtree, DigestMode::NhUniversalTurboShake)
+                    })?
                 } else {
-                    mine_block_lpn_cpu_one_pass(&atk_tmpl, ts_stamp, &lpn_job, &cptq, &cw.w, &cwtree, DigestMode::NhUniversalTurboShake).ok_or("no winning ticket on the assigned pass")?
+                    first_winning_pass(&mut pool, jid, 0xEE, |t| {
+                        Ok(mine_block_lpn_cpu_one_pass(t, ts_stamp, &lpn_job, &cptq, &cw.w, &cwtree, DigestMode::NhUniversalTurboShake))
+                    })?
                 };
                 let atk_skey = LpnSettleKey::generate(&lpn_hint_c, &seeds);
                 let mut forged_y = atk_mined.y_denoised.clone();
                 forged_y[0] = add31(forged_y[0], 1);
                 let res = pool.submit_and_settle_lpn(jid, &atk_mined.block, &atk_skey, [&msgs[0], &msgs[1], &msgs[2]], forged_y);
-                assert!(matches!(res, Err(PoolError::SettlementRejected { slashed: 100, .. })));
+                assert!(matches!(res, Err(PoolError::SettlementRejected { slashed: 100, .. })), "h={h}: {:?}", res.as_ref().err());
                 attacked_slashed += 1;
             } else if h == 10 {
+                // The attacker retags the honest block with its own template: a bare coinbase swap stops at
+                // `TxRootMismatch` (the seed binds the miner key) and never reaches the slashing gate.
                 let mut bad_blk = mined.block.clone();
-                bad_blk.template.coinbase = attacker_id;
+                bad_blk.template = pool.template_for_job(jid, attacker_id).unwrap();
                 bad_blk.proof.m_sub[0] = add31(bad_blk.proof.m_sub[0], 1);
                 let res = pool.submit_and_settle_lpn(jid, &bad_blk, &lpn_skey, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised.clone());
-                assert!(matches!(res, Err(PoolError::InvalidBlock { slashed: 100 })));
+                assert!(matches!(res, Err(PoolError::InvalidBlock { slashed: 100 })), "h={h}: {:?}", res.as_ref().err());
                 attacked_slashed += 1;
             }
 
@@ -1090,7 +1137,7 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
             total_blocks_wall_ms += wall_ms;
             eprintln!(
                 "[chain] h={h:2} LPN-PoUW job={jid:2} target={:#018x} nonces={:2} mine={:.2}ms den={:.2}ms next_target={:#018x} slashes={}",
-                target_before, mined.nonces_tried, mined.mine_ms, mined.denoise_ms, receipt.next_target, pool.slash_events
+                target_before, passes, mined.mine_ms, mined.denoise_ms, receipt.next_target, pool.slash_events
             );
             block_rows.push(format!(
                 "{{\"height\":{h},\"scheme\":\"LPN-PoUW\",\"job_id\":{jid},\"timestamp_ms\":{ts_stamp},\
@@ -1098,7 +1145,7 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
 \"mine_ms\":{:.3},\"denoise_ms\":{:.3},\"wall_ms\":{wall_ms:.3},\"bounty_paid\":{},\"subsidy_paid\":{},\
 \"next_target\":\"{:#018x}\",\"exact_output\":true,\"slash_events\":{},\"conservation_ok\":true}}",
                 target_before as f64 / target_eq as f64,
-                mined.nonces_tried,
+                passes,
                 mined.mine_ms,
                 mined.denoise_ms,
                 receipt.bounty_paid,
@@ -1131,34 +1178,36 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
                 .unwrap();
             assert_eq!(pool.select_best_job().unwrap().job_id, jid);
             let ts_stamp = sim_time_ms + 100;
-            let tmpl = pool.template_for_job(jid, miner_id).unwrap();
-
-            let (blk5, den5, nonces5, mine5_ms, den5_ms) = if use_gpu {
-                let m = mine_block_gpu_one_pass(vk_mlwe.as_mut().unwrap(), &tmpl, ts_stamp, &job5, &cwtree, DigestMode::NhUniversalTurboShake, t_chain)?.ok_or("no winning ticket on the assigned pass")?;
-                (m.block, m.denoised_planes, m.nonces_tried, m.gpu_mine_ms, m.gpu_denoise_ms)
+            let (nonces5, (blk5, den5, mine5_ms, den5_ms)) = if use_gpu {
+                first_winning_pass(&mut pool, jid, 0xA0, |t| {
+                    Ok(mine_block_gpu_one_pass(vk_mlwe.as_mut().unwrap(), t, ts_stamp, &job5, &cwtree, DigestMode::NhUniversalTurboShake, t_chain)?
+                        .map(|m| (m.block, m.denoised_planes, m.gpu_mine_ms, m.gpu_denoise_ms)))
+                })?
             } else {
                 // CPU fallback
-                let t0 = Instant::now();
-                let eta = 0u64;
-                let hh = tmpl.header(eta, job5.root());
-                let res = par_map(5, |t| mine_plane_honest_reassoc(&job5, &hh, t, TranscriptMode::ProductTile, DigestMode::NhUniversalTurboShake, tmpl.target, true));
-                let mut best = (u64::MAX, 0usize, (0u16, 0u16, 0u16, 0u8, 0u8));
-                let mut wins = 0u64;
-                let mut cps = Vec::with_capacity(5);
-                for (t, (cp, st, _)) in res.into_iter().enumerate() {
-                    wins += st.winners;
-                    if st.best < best.0 { best = (st.best, t, st.best_at); }
-                    cps.push(cp);
-                }
-                if wins == 0 { return Err("no winning ticket on the assigned pass".into()); }
-                let mine_ms = t0.elapsed().as_secs_f64() * 1e3;
-                let td = Instant::now();
-                let den = par_map(5, |t| denoise_plane_honest(&job5, &hh, t, cps[t].clone())[..t_chain * cn].to_vec());
-                let dms = td.elapsed().as_secs_f64() * 1e3;
-                let pf = prove_winning_tile(&job5, &hh, best.1, best.2.0 as usize, best.2.1 as usize, best.2.2 as usize, best.2.3 as usize, best.2.4 as usize);
-                let opening = cwtree.open(&pf);
-                let blk = Ptq1Block { template: tmpl, timestamp_ms: ts_stamp, eta, root: job5.root(), proof: pf, opening };
-                (blk, den, 1u64, mine_ms, dms)
+                first_winning_pass(&mut pool, jid, 0xA0, |tmpl| {
+                    let t0 = Instant::now();
+                    let eta = 0u64;
+                    let hh = tmpl.header(eta, job5.root());
+                    let res = par_map(5, |t| mine_plane_honest_reassoc(&job5, &hh, t, TranscriptMode::ProductTile, DigestMode::NhUniversalTurboShake, tmpl.target, true));
+                    let mut best = (u64::MAX, 0usize, (0u16, 0u16, 0u16, 0u8, 0u8));
+                    let mut wins = 0u64;
+                    let mut cps = Vec::with_capacity(5);
+                    for (t, (cp, st, _)) in res.into_iter().enumerate() {
+                        wins += st.winners;
+                        if st.best < best.0 { best = (st.best, t, st.best_at); }
+                        cps.push(cp);
+                    }
+                    if wins == 0 { return Ok(None); }
+                    let mine_ms = t0.elapsed().as_secs_f64() * 1e3;
+                    let td = Instant::now();
+                    let den = par_map(5, |t| denoise_plane_honest(&job5, &hh, t, cps[t].clone())[..t_chain * cn].to_vec());
+                    let dms = td.elapsed().as_secs_f64() * 1e3;
+                    let pf = prove_winning_tile(&job5, &hh, best.1, best.2.0 as usize, best.2.1 as usize, best.2.2 as usize, best.2.3 as usize, best.2.4 as usize);
+                    let opening = cwtree.open(&pf);
+                    let blk = Ptq1Block { template: *tmpl, timestamp_ms: ts_stamp, eta, root: job5.root(), proof: pf, opening };
+                    Ok(Some((blk, den, mine_ms, dms)))
+                })?
             };
             sim_time_ms = ts_stamp + (nonces5.saturating_sub(1)) * 100;
 
@@ -1170,7 +1219,9 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
                 let atk_tmpl = pool.template_for_job(jid, attacker_id).unwrap();
                 let mut bad_blk = blk5.clone();
                 if use_gpu {
-                    let am = mine_block_gpu_one_pass(vk_mlwe.as_mut().unwrap(), &atk_tmpl, ts_stamp, &job5, &cwtree, DigestMode::NhUniversalTurboShake, 0)?.ok_or("no winning ticket on the assigned pass")?;
+                    let (_, am) = first_winning_pass(&mut pool, jid, 0xEE, |t| {
+                        mine_block_gpu_one_pass(vk_mlwe.as_mut().unwrap(), t, ts_stamp, &job5, &cwtree, DigestMode::NhUniversalTurboShake, 0)
+                    })?;
                     bad_blk = am.block;
                 } else {
                     bad_blk.template = atk_tmpl;
@@ -1178,14 +1229,13 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
                 let mut forged_y5 = y5.clone();
                 forged_y5[0] += 1;
                 let res = pool.submit_and_settle_mlwe5(jid, &bad_blk, &bc, &cw, &forged_y5, &z5);
-                assert!(matches!(res, Err(PoolError::SettlementRejected { slashed: 100, .. }) | Err(PoolError::InvalidBlock { slashed: 100 })));
+                assert!(matches!(res, Err(PoolError::SettlementRejected { slashed: 100, .. }) | Err(PoolError::InvalidBlock { slashed: 100 })), "h={h}: {:?}", res.as_ref().err());
                 attacked_slashed += 1;
             } else if h == 15 {
                 let mut loose_blk = blk5.clone();
-                loose_blk.template.coinbase = attacker_id;
-                loose_blk.template.target = u64::MAX; // self-chosen loose target!
+                loose_blk.template = BlockTemplate { target: u64::MAX, ..pool.template_for_job(jid, attacker_id).unwrap() }; // self-chosen loose target!
                 let res = pool.submit_and_settle_mlwe5(jid, &loose_blk, &bc, &cw, &y5, &z5);
-                assert!(matches!(res, Err(PoolError::InvalidBlock { slashed: 100 })));
+                assert!(matches!(res, Err(PoolError::InvalidBlock { slashed: 100 })), "h={h}: {:?}", res.as_ref().err());
                 attacked_slashed += 1;
             }
 
@@ -1266,4 +1316,58 @@ LPN c_eff_kern={c_eff_lpn_kern:.4} c_eff_tot={c_eff_lpn_tot:.4} (hon={lpn_hk:.2}
         println!("{json}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The chain simulation's LPN path end to end on a small weight: jobs are posted into `chain_pool`, mined
+    /// through `first_winning_pass` and settled. At the equilibrium target a single pass loses about 60 % of the
+    /// time, so some jobs need a second key; every job must still settle with `eta == 0` and the honest key
+    /// must never be refused by the primary window.
+    #[test]
+    fn chain_pool_settles_one_pass_lpn_blocks_from_the_first_winning_key() {
+        let (k, n, t_tok) = (256usize, 128usize, 16usize);
+        let iw = Arc::new(synthetic_ternary_weight("chain_pool_test", k, n, 10, b"chain-pool-test"));
+        let ptq = Ptq1Weight::from_int_weight(&iw.w, k, n).unwrap();
+        let wtree = Ptq1WeightTree::commit(&ptq);
+        let seeds = SeedSource::FixedForBenchmark(b"chain-pool-test");
+        let pubm = LpnPublic::generate(LpnParams { k, n1: 32, t: 24 }, &seeds.draw(b"L"));
+        let hint = LpnWeightHint::precompute(&pubm, iw.clone()).unwrap();
+        let custs: [LpnCustodian; 3] = std::array::from_fn(|p| LpnCustodian::new(p, &seeds));
+        let dims = Dims { m: 16, k, n, r: TILE };
+        let target_eq = u64::MAX / (2 * dims.transcript_subtiles() as u64);
+        let mut pool = chain_pool(ChainState::new(target_eq, 0, AsertParams::new(200, 1_000, 1, u64::MAX)));
+        let client = [0xC0; 32];
+        pool.credit(client, 1_000_000);
+
+        let (mut sim_time_ms, mut retried) = (0u64, 0usize);
+        for h in 0..8u64 {
+            let x = make_activations(t_tok, k, 15, 0x5000 + h);
+            let shared = share_input(&x, &seeds);
+            let msgs: Vec<_> = (0..3)
+                .map(|c| custs[c].offline(&pubm, &hint, t_tok).unwrap().mask(&shared.call, &shared.shares[c]).0)
+                .collect();
+            let job = LpnJob::commit_from_msgs([&msgs[0], &msgs[1], &msgs[2]], t_tok, &wtree.record).unwrap();
+            let kind = BountyKind::LpnM31Ptq1 { weight: wtree.record.clone(), dims, t_tok, dm: DigestMode::TurboShake256 };
+            let jid = pool.post_job(client, kind, 500, h + 10, job.a_root()).unwrap();
+            let ts = if h == 0 { 0 } else { sim_time_ms + 100 };
+            let (passes, mined) = first_winning_pass(&mut pool, jid, 0xA0, |t| {
+                Ok(mine_block_lpn_cpu_one_pass(t, ts, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256))
+            })
+            .unwrap();
+            assert_eq!(mined.block.eta, 0);
+            let skey = LpnSettleKey::generate(&hint, &seeds);
+            pool.submit_and_settle_lpn(jid, &mined.block, &skey, [&msgs[0], &msgs[1], &msgs[2]], mined.y_denoised)
+                .unwrap_or_else(|e| panic!("h={h} passes={passes}: {e:?}"));
+            assert!(pool.conservation_holds());
+            retried += usize::from(passes > 1);
+            if h > 0 {
+                sim_time_ms = ts + (passes - 1) * 100;
+            }
+        }
+        assert_eq!(pool.settled_count, 8);
+        assert!(retried > 0, "no job needed a second pass, so the retry path went untested");
+    }
 }
