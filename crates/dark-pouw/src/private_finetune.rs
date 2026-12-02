@@ -103,6 +103,7 @@ pub const PRIMES4: [u32; 4] = [251, 241, 239, 233];
 pub const Q4: u64 = 251 * 241 * 239 * 233; // 3,368,562,317 (~2^31.649)
 pub const PRIMES5_ALL: [u32; 5] = [251, 241, 239, 233, 229];
 pub const Q5_ALL: u64 = 251 * 241 * 239 * 233 * 229; // 771,400,770,593 (~2^39.489)
+pub const Q6_ALL: u64 = 251 * 241 * 239 * 233 * 229 * 227; // 175,107,974,924,611 (~2^47.316)
 
 /// Three 15-bit plaintext primes `== 1 mod 127` for 30-bit RNS `C127` LoRA (`prod = 2^44.53 >> 2^40.06`
 /// worst-case INT8 `|X A B|` at `K = 17408, r = 32`, keeping stage-2 noise `<= 2^81.5 < Q_3 / 2 = 2^88.9`).
@@ -332,9 +333,59 @@ fn bernstein_log2(var: f64, b: f64, tau: f64) -> f64 {
     1.0 - (tau * tau) / (2.0 * (var.max(1e-12) + b.max(0.0) * tau / 3.0) * std::f64::consts::LN_2)
 }
 
-/// Choose exact `JointRoundParams` for `(params, w)` under the profile's Bernstein tail budget.
-pub fn plan_base_round(params: &BaseSecurityParams, w: &IntWeight, entries: usize) -> Result<JointRoundParams, String> {
-    let target_log2 = params.bernstein_tail_log2;
+/// Deterministic rounding and activation-norm plan for `(params, w)`.
+/// Bernstein's inequality is applied strictly to i.i.d. zero-mean LWE noise `E W`; the message bound
+/// `m_bias` and input norm guards `(col_l2_max, col_l1_max, x_l2_max)` are exact and deterministic.
+#[derive(Clone, Copy, Debug)]
+pub struct BaseRoundPlan {
+    pub jr: JointRoundParams,
+    pub col_l2_max: f64,
+    pub col_l1_max: u64,
+    pub x_l2_max: f64,
+}
+
+impl BaseRoundPlan {
+    /// True iff `|row . W_j| <= jr.m_bias` is guaranteed deterministically for every column `W_j`
+    /// via Holder (`||row||_inf * col_l1_max <= m_bias`) or Cauchy-Schwarz (`||row||_2 * col_l2_max <= m_bias`).
+    pub fn is_row_admissible(&self, row: &[i8]) -> bool {
+        let mut l2sq = 0u64;
+        let mut linf = 0u64;
+        for &v in row {
+            let av = (v as i64).unsigned_abs();
+            if av > 127 {
+                return false;
+            }
+            linf = linf.max(av);
+            l2sq += av * av;
+        }
+        if (linf as u128) * (self.col_l1_max as u128) <= self.jr.m_bias as u128 {
+            return true;
+        }
+        (l2sq as f64).sqrt() * self.col_l2_max <= (self.jr.m_bias as f64) * (1.0 - 1e-12)
+    }
+
+    /// Quantize/scale a row into the deterministic Cauchy-Schwarz ball if its raw L2 norm exceeds `x_l2_max`.
+    pub fn project_row_admissible(&self, row: &[i8]) -> Vec<i8> {
+        if self.is_row_admissible(row) {
+            return row.to_vec();
+        }
+        let l2 = (row.iter().map(|&v| (v as i64 * v as i64) as u64).sum::<u64>() as f64).sqrt();
+        let scale = (self.x_l2_max * 0.98) / l2.max(1.0);
+        row.iter().map(|&v| ((v as f64 * scale).trunc() as i8).clamp(-127, 127)).collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum BaseEncryptError {
+    SampleCap(SampleCapExceeded),
+    ActivationNormExceeded { row: usize, row_l2: f64, x_l2_max: f64, m_bias: u64 },
+}
+
+/// Choose exact `BaseRoundPlan` for `(params, w)` under the profile's noise Bernstein union-bound budget.
+pub fn plan_base_round(params: &BaseSecurityParams, w: &IntWeight, entries: usize) -> Result<BaseRoundPlan, String> {
+    let union_lim = if params.profile == SecurityProfile::Everyday80 { -36.0 } else { -64.0 };
+    let log2_union = (entries.max(1) as f64).log2();
+    let target_log2 = params.bernstein_tail_log2.min(union_lim - log2_union);
     let var_e = 0.75 * (w.col_l2sq_max.max(1) as f64);
     let b_e = 3.0 * (w.wmax.max(1) as f64);
     let wc_e = 3.0 * (w.col_l1_max.max(1) as f64);
@@ -350,21 +401,19 @@ pub fn plan_base_round(params: &BaseSecurityParams, w: &IntWeight, entries: usiz
     let h = (params.q - 1) / 2;
     let window = (h.saturating_sub(delta / 2)) / delta;
     let max_sym = if window >= 2 { (window - 1) / 2 } else { 0 };
-    let var_m = 127.0 * 127.0 * (w.col_l2sq_max.max(1) as f64);
-    let b_m = 127.0 * (w.wmax.max(1) as f64);
-    let t_ln = std::f64::consts::LN_2 * (1.0 - target_log2);
-    let half_bm = b_m * t_ln / 3.0;
-    let bern_m = half_bm + (half_bm * half_bm + 2.0 * var_m * t_ln).sqrt();
-    let l1_m = 127.0 * (w.col_l1_max.max(1) as f64);
-    let m_need = bern_m.min(l1_m).ceil().max(1.0) as u64;
-    if max_sym < m_need {
+    let col_l2_max = (w.col_l2sq_max.max(1) as f64).sqrt();
+    let col_l1_max = w.col_l1_max.max(1);
+    let l1_m = 127u64.saturating_mul(col_l1_max);
+    let m_bias = l1_m.min(max_sym);
+    if m_bias == 0 || (m_bias as f64) < col_l2_max {
         return Err(format!(
-            "modulus Q={} ({} planes) cannot fit message bound {} with delta=2^{} (max_sym={}, entries={})",
-            params.q, params.n_planes, m_need, db, max_sym, entries
+            "modulus Q={} ({} planes) leaves insufficient deterministic message window with delta=2^{} (max_sym={}, col_l2_max={:.2}, entries={})",
+            params.q, params.n_planes, db, max_sym, col_l2_max, entries
         ));
     }
-    let m_bias = (l1_m.ceil() as u64).min(max_sym);
-    Ok(JointRoundParams::new(params.q, db, m_bias))
+    let jr = JointRoundParams::new(params.q, db, m_bias);
+    let x_l2_max = m_bias as f64 / col_l2_max;
+    Ok(BaseRoundPlan { jr, col_l2_max, col_l1_max, x_l2_max })
 }
 
 fn expand_a_flex(seed_a: &Digest, batch: u64, t_tok: usize, d_lwe: usize, q: u64) -> Vec<u64> {
@@ -419,16 +468,29 @@ impl FlexBaseKey {
         &self,
         x_i8: &[i8],
         t_tok: usize,
-        jr: &JointRoundParams,
+        plan: &BaseRoundPlan,
         seeds: &SeedSource,
-    ) -> Result<FlexBaseCt, SampleCapExceeded> {
+    ) -> Result<FlexBaseCt, BaseEncryptError> {
+        let jr = &plan.jr;
         assert_eq!(x_i8.len(), t_tok * self.k);
         assert_eq!(jr.q, self.params.q);
+        for row in 0..t_tok {
+            let rslice = &x_i8[row * self.k..(row + 1) * self.k];
+            if !plan.is_row_admissible(rslice) {
+                let row_l2 = (rslice.iter().map(|&v| (v as i64 * v as i64) as u64).sum::<u64>() as f64).sqrt();
+                return Err(BaseEncryptError::ActivationNormExceeded {
+                    row,
+                    row_l2,
+                    x_l2_max: plan.x_l2_max,
+                    m_bias: jr.m_bias,
+                });
+            }
+        }
         let req = t_tok as u64;
         let cap = self.params.sample_cap;
         self.rows_used
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(req).filter(|&n| n <= cap))
-            .map_err(|used| SampleCapExceeded { requested_rows: req, rows_used: used, cap })?;
+            .map_err(|used| BaseEncryptError::SampleCap(SampleCapExceeded { requested_rows: req, rows_used: used, cap }))?;
 
         let q = self.params.q;
         let bq = Barrett::new(q);
@@ -771,7 +833,7 @@ pub fn run_base_dark_pouw(
     mut vk_miner: Option<&mut VulkanMiner>,
     x_i8: &[i8],
     t_tok: usize,
-    jr: &JointRoundParams,
+    plan: &BaseRoundPlan,
     seeds: &SeedSource,
     tamper_miner: bool,
 ) -> Result<(Vec<[u64; 3]>, BaseRunTiming), String> {
@@ -780,7 +842,7 @@ pub fn run_base_dark_pouw(
     let crt = FlexCrt::new(&params);
 
     let t0 = Instant::now();
-    let ct = key.encrypt_3custodian(x_i8, t_tok, jr, seeds).map_err(|e| format!("sample cap: {e:?}"))?;
+    let ct = key.encrypt_3custodian(x_i8, t_tok, plan, seeds).map_err(|e| format!("encrypt: {e:?}"))?;
     let encrypt_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let t0 = Instant::now();
@@ -873,7 +935,7 @@ pub fn run_base_dark_pouw(
         .ok_or_else(|| "base pre-decrypt ciphertext settlement rejected tampered output".to_string())?;
     let settle_ms = ts.elapsed().as_secs_f64() * 1e3;
 
-    let (shares, custodian_decrypt_ms, joint_round_ms) = decrypt_base_settled_3pc(&ct, hints, &settled, jr, seeds)?;
+    let (shares, custodian_decrypt_ms, joint_round_ms) = decrypt_base_settled_3pc(&ct, hints, &settled, &plan.jr, seeds)?;
     let timing = BaseRunTiming {
         encrypt_ms,
         commit_ms,
@@ -2205,5 +2267,103 @@ mod tests {
         let (got, _) = run_base_lpn(Arc::clone(&w), &x, t_tok, &seeds, false).expect("honest LPN base");
         assert_eq!(got, want_base);
         assert!(run_base_lpn(w, &x, t_tok, &seeds, true).is_err(), "#tooth: tampered LPN base must reject");
+    }
+
+    #[test]
+    fn rejects_single_prime_p61_overflow_witness_at_q6_k17408_l127() {
+        // Exact witness from mechanized cryptanalysis at Everyday80, Q_6, K = 17408, L = 127:
+        // Y_c = 42_918_314_169_254 <= H_6 = 87_553_987_462_305, Z_wrap = 13_065 <= z_max = 1_105_409,
+        // and Y_c + Q_6 * Z_wrap = P61 == 0 mod P61 (passes single-prime P61 probes 100% of the time),
+        // while B_c * W = 0 != P61 over Z. Dual-prime use_m61 fallback must catch it 100% of the time.
+        let k = 17_408usize;
+        let n = 1usize;
+        let w = IntWeight {
+            name: "q6_witness".into(),
+            k,
+            n,
+            lq: 127,
+            w: vec![127i8; k * n],
+            col_scale: vec![1.0f32; n],
+            col_l1_max: (k * 127) as u64,
+            col_l2sq_max: (k * 127 * 127) as u64,
+            wmax: 127,
+            scale_rel_err_rms: 0.0,
+        };
+        let params = BaseSecurityParams {
+            profile: SecurityProfile::Everyday80,
+            n_planes: 6,
+            primes: PRIMES5_ALL,
+            q: Q6_ALL,
+            d_lwe: 1792,
+            sample_cap: 1 << 16,
+            bernstein_tail_log2: -52.0,
+            settle_probes: 2,
+            settle_dual_m61: false, // dynamic 2 * total_bound >= P61 check must force use_m61 = true
+            core_svp_classical_bits: 91.7,
+            core_svp_quantum_bits: 82.8,
+            bkz_beta: 316,
+            arora_ge_samples_log2: 47.1,
+        };
+        let b_c = vec![0i64; k];
+        let y_c = vec![42_918_314_169_254i64];
+        let z_wrap = vec![13_065i32];
+        assert_eq!(y_c[0] as u128 + (Q6_ALL as u128) * (z_wrap[0] as u128), P61 as u128);
+        let ctx = [0x42u8; 32];
+        assert!(
+            settle_base_ct(&b_c, &w, &y_c, &z_wrap, 1, &params, &ctx).is_none(),
+            "use_m61 fallback must reject the exact Q_6 single-prime P61 overflow forgery"
+        );
+        // Honest zero output must be accepted with dual_m61 = true.
+        let ok = settle_base_ct(&b_c, &w, &[0i64], &[0i32], 1, &params, &ctx)
+            .expect("honest zero output must settle");
+        assert!(ok.dual_m61, "Q_6 K=17408 L=127 must activate M61 fallback");
+    }
+
+    #[test]
+    fn rejects_aligned_activation_exceeding_deterministic_bound() {
+        // At Everyday80, Q_4, K = 17408, L = 1: aligned activation x_k = 127 * sign(w_k) yields
+        // m = 2,210,816 >> m_bias = 205,599 and would silently wrap joint_round without the norm guard.
+        let k = 17_408usize;
+        let n = 1usize;
+        let w = IntWeight {
+            name: "q4_aligned".into(),
+            k,
+            n,
+            lq: 1,
+            w: vec![1i8; k * n],
+            col_scale: vec![1.0f32; n],
+            col_l1_max: k as u64,
+            col_l2sq_max: k as u64,
+            wmax: 1,
+            scale_rel_err_rms: 0.0,
+        };
+        let params = SecurityProfile::Everyday80.base_params(1);
+        let plan = plan_base_round(&params, &w, 65_536).expect("plan");
+        let seeds = SeedSource::FixedForBenchmark(b"aligned-act-guard");
+        let key = FlexBaseKey::keygen_3custodian(k, params, &seeds);
+        let x_aligned = vec![127i8; k];
+        assert!(!plan.is_row_admissible(&x_aligned));
+        assert!(matches!(
+            key.encrypt_3custodian(&x_aligned, 1, &plan, &seeds),
+            Err(BaseEncryptError::ActivationNormExceeded { .. })
+        ));
+        let x_safe = plan.project_row_admissible(&x_aligned);
+        assert!(plan.is_row_admissible(&x_safe));
+        assert!(key.encrypt_3custodian(&x_safe, 1, &plan, &seeds).is_ok());
+    }
+
+    #[test]
+    fn tightens_bernstein_union_bound_for_large_entries() {
+        let w = synthetic_weight(5120, 128, 1, 999);
+        let params = SecurityProfile::Everyday80.base_params(1);
+        let small = plan_base_round(&params, &w, 65_536).expect("small entries");
+        // Large entries (2^30) tightens target_log2 = -36 - 30 = -66 < -52, stepping delta_bits up from 11 to 12.
+        let huge = plan_base_round(&params, &w, 1usize << 30).expect("huge entries");
+        assert!(
+            huge.jr.delta_bits > small.jr.delta_bits,
+            "union bound must tighten delta_bits for large entries ({} vs {})",
+            huge.jr.delta_bits,
+            small.jr.delta_bits
+        );
     }
 }
