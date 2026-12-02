@@ -9,13 +9,47 @@
 //! exact terms, the calculator's from its `f64` bits; Lean's may be one sixteenth higher
 //! (`assert_matches`).
 
+use dsig_whir::merkle;
 use dsig_whir::pair::PairParams;
 use dsig_whir::plans::{PAIR_PLANS, PLANS};
-use dsig_whir::schedule::{PairSchedule, DEFAULT_FOLD, DEFAULT_TARGET_BITS};
+use dsig_whir::schedule::{
+    classical_bits, qipm_sponge_collision_bits, qrom_bits, qrom_cpo_bits, PairSchedule,
+    DEFAULT_FOLD, DEFAULT_TARGET_BITS, DIGEST_BITS, DIGEST_BYTES, LOG_QUERY_BUDGET,
+    QROM_MERKLE_CONST,
+};
 use dsig_whir::{Config, Regime, Schedule};
 
 const LEAN: &str = include_str!("../../../lean/Dsig/ConcreteSecurity/WhirShipped.lean");
 const LEAN_JOINT_P256: &str = include_str!("../../../lean/Dsig/Crypto/JointP256Opening.lean");
+
+/// Extract lines starting with `prefix` strictly from `/-- ... -/` docblocks immediately followed
+/// by `#guard_msgs in`, ensuring only Lean kernel-verified `#eval` output is accepted.
+fn guard_msgs_lines<'a>(src: &'a str, prefix: &str) -> Vec<&'a str> {
+    let lines: Vec<&'a str> = src.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "/--" {
+            let start = i + 1;
+            let mut end = start;
+            while end < lines.len() && lines[end].trim() != "-/" {
+                end += 1;
+            }
+            if end + 1 < lines.len() && lines[end + 1].trim() == "#guard_msgs in" {
+                for &raw in &lines[start..end] {
+                    let l = raw.trim().trim_start_matches("info: ");
+                    if l.starts_with(prefix) {
+                        out.push(l);
+                    }
+                }
+            }
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
 
 fn regime_name(r: Regime) -> &'static str {
     match r {
@@ -157,10 +191,9 @@ fn field<'a>(l: &'a str, key: &str) -> &'a str {
 
 /// The sizes `n` of the pinned lines of a plan, sorted (a duplicated or missing size shows).
 fn pinned_sizes(plan: &str) -> Vec<usize> {
-    let mut ns: Vec<usize> = LEAN
-        .lines()
-        .map(|l| l.trim().trim_start_matches("info: "))
-        .filter(|l| l.starts_with("whir regime=") && field(l, "plan") == plan)
+    let mut ns: Vec<usize> = guard_msgs_lines(LEAN, "whir regime=")
+        .into_iter()
+        .filter(|l| field(l, "plan") == plan)
         .map(|l| field(l, "n").parse().unwrap())
         .collect();
     ns.sort_unstable();
@@ -169,11 +202,9 @@ fn pinned_sizes(plan: &str) -> Vec<usize> {
 
 /// Recompute every pinned line whose plan satisfies `want` and require the same line.
 fn compare_lines(want: impl Fn(&str) -> bool) -> usize {
-    // The first line of a `#guard_msgs` docstring carries its `info: ` tag.
-    let lines: Vec<&str> = LEAN
-        .lines()
-        .map(|l| l.trim().trim_start_matches("info: "))
-        .filter(|l| l.starts_with("whir regime=") && want(field(l, "plan")))
+    let lines: Vec<&str> = guard_msgs_lines(LEAN, "whir regime=")
+        .into_iter()
+        .filter(|l| want(field(l, "plan")))
         .collect();
     for l in &lines {
         let regime = match field(l, "regime") {
@@ -195,10 +226,9 @@ fn compare_lines(want: impl Fn(&str) -> bool) -> usize {
 #[test]
 fn lean_shipped_and_regime_lines_match_the_calculator() {
     assert_eq!(compare_lines(|plan| plan == "shipped"), PLANS.len());
-    let mut pinned: Vec<(usize, bool)> = LEAN
-        .lines()
-        .map(|l| l.trim().trim_start_matches("info: "))
-        .filter(|l| l.starts_with("whir regime=") && field(l, "plan") == "shipped")
+    let mut pinned: Vec<(usize, bool)> = guard_msgs_lines(LEAN, "whir regime=")
+        .into_iter()
+        .filter(|l| field(l, "plan") == "shipped")
         .map(|l| (field(l, "n").parse().unwrap(), field(l, "zk") == "1"))
         .collect();
     pinned.sort_unstable();
@@ -212,11 +242,7 @@ fn lean_shipped_and_regime_lines_match_the_calculator() {
 /// Every shipped pair (`PairParams::shipped`, `dsig-piop`'s hiding openings) is pinned.
 #[test]
 fn lean_pair_lines_match_the_calculator() {
-    let lines: Vec<&str> = LEAN
-        .lines()
-        .map(|l| l.trim().trim_start_matches("info: "))
-        .filter(|l| l.starts_with("whir-pair "))
-        .collect();
+    let lines = guard_msgs_lines(LEAN, "whir-pair ");
     for l in &lines {
         let n: usize = field(l, "n").parse().unwrap();
         let p = PairParams::shipped(n).unwrap_or_else(|e| panic!("no pair for {l}: {e:?}"));
@@ -233,11 +259,7 @@ fn lean_pair_lines_match_the_calculator() {
 /// match the exact parameters proved `≥ 128b` QROM-sound in `Dsig/Crypto/JointP256Opening.lean`.
 #[test]
 fn lean_staggered_p256_lines_match_the_calculator() {
-    let lines: Vec<&str> = LEAN_JOINT_P256
-        .lines()
-        .map(|l| l.trim().trim_start_matches("info: "))
-        .filter(|l| l.starts_with("whir-staggered "))
-        .collect();
+    let lines = guard_msgs_lines(LEAN_JOINT_P256, "whir-staggered ");
     assert_eq!(lines.len(), 2, "expected both linked P-256 staggered schedules pinned in Lean");
     for l in &lines {
         let name = field(l, "name");
@@ -251,6 +273,64 @@ fn lean_staggered_p256_lines_match_the_calculator() {
     let mut names: Vec<&str> = lines.iter().map(|l| field(l, "name")).collect();
     names.sort_unstable();
     assert_eq!(names, vec!["p256_linked_joint", "p256_linked_legacy"]);
+}
+
+/// Programmatic security-envelope verification: all shipped single, pair, and staggered P-256
+/// schedules use 400-bit (`50 B`) Merkle digests and meet `>= 128b` QROM (with `[CDHZ25]` BHT
+/// Merkle collision charged), `>= 128b` QIPM sponge-collision CPO, and `>= 200b` classical ROM.
+#[test]
+fn shipped_and_staggered_schedules_meet_400bit_merkle_qrom_and_rom_bounds() {
+    assert_eq!(merkle::DIGEST_BYTES, 50);
+    assert_eq!(DIGEST_BYTES, 50);
+    assert_eq!(DIGEST_BITS, 400.0);
+
+    let merkle_bht_bits = DIGEST_BITS - QROM_MERKLE_CONST - 3.0 * LOG_QUERY_BUDGET;
+    assert!(merkle_bht_bits >= 195.0, "400-bit Merkle BHT term dropped to {merkle_bht_bits}");
+    let merkle_256_bht_bits = 256.0 - QROM_MERKLE_CONST - 3.0 * LOG_QUERY_BUDGET;
+    assert!(
+        merkle_256_bht_bits < 56.0,
+        "256-bit Merkle BHT collision bound must remain < 56 bits at 2^64 queries"
+    );
+    assert!(
+        qipm_sponge_collision_bits(LOG_QUERY_BUDGET, 100_000) >= 195.0,
+        "400-bit QIPM sponge collision security must exceed 195 bits"
+    );
+
+    for p in PLANS {
+        let s = Schedule::shipped(p.num_vars, p.zk).expect("shipped plan builds");
+        let qb = qrom_bits(s.rbr_bits, s.challenge_rounds, LOG_QUERY_BUDGET);
+        let cb = classical_bits(s.rbr_bits, LOG_QUERY_BUDGET);
+        let cpo = qrom_cpo_bits(s.rbr_bits, s.challenge_rounds, LOG_QUERY_BUDGET, 100_000);
+        assert!(s.rbr_bits >= 264.0, "n={} zk={} rbr={}", p.num_vars, p.zk, s.rbr_bits);
+        assert!(qb >= 128.0, "n={} zk={} qrom={qb}", p.num_vars, p.zk);
+        assert!(cb >= 200.0, "n={} zk={} rom={cb}", p.num_vars, p.zk);
+        assert!(cpo >= 128.0, "n={} zk={} cpo={cpo}", p.num_vars, p.zk);
+    }
+    for p in PAIR_PLANS {
+        let pair = PairParams::shipped(p.num_vars).expect("pair plan builds");
+        let s = &pair.schedule;
+        let qb = qrom_bits(s.rbr_bits, s.challenge_rounds, LOG_QUERY_BUDGET);
+        let cb = classical_bits(s.rbr_bits, LOG_QUERY_BUDGET);
+        let cpo = qrom_cpo_bits(s.rbr_bits, s.challenge_rounds, LOG_QUERY_BUDGET, 100_000);
+        assert!(s.rbr_bits >= 264.0, "pair n={} rbr={}", p.num_vars, s.rbr_bits);
+        assert!(qb >= 128.0, "pair n={} qrom={qb}", p.num_vars);
+        assert!(cb >= 200.0, "pair n={} rom={cb}", p.num_vars);
+        assert!(cpo >= 128.0, "pair n={} cpo={cpo}", p.num_vars);
+    }
+    for (name, na, nb, nrem) in [
+        ("p256_linked_joint", 21, 19, Some(14)),
+        ("p256_linked_legacy", 20, 20, Some(18)),
+    ] {
+        let pair = PairParams::staggered(na, nb, nrem).expect("staggered plan builds");
+        let s = &pair.schedule;
+        let qb = qrom_bits(s.rbr_bits, s.challenge_rounds, LOG_QUERY_BUDGET);
+        let cb = classical_bits(s.rbr_bits, LOG_QUERY_BUDGET);
+        let cpo = qrom_cpo_bits(s.rbr_bits, s.challenge_rounds, LOG_QUERY_BUDGET, 100_000);
+        assert!(s.rbr_bits >= 264.0, "{name} rbr={}", s.rbr_bits);
+        assert!(qb >= 128.0, "{name} qrom={qb}");
+        assert!(cb >= 200.0, "{name} rom={cb}");
+        assert!(cpo >= 128.0, "{name} cpo={cpo}");
+    }
 }
 
 /// The `Schedule::optimized` search takes minutes without optimisation.

@@ -10,14 +10,14 @@ the 0.5% gap and the solver margin; in (c) it is the CCE margin δ. An exact-ver
 (zero slack, as in (a)) needs the solver to land exactly. In fixed point, in few iterations, it
 doesn't.
 
-Two corrections came from the Grok and Devin reviews, and the note now reflects both. (b) was
+Two corrections came from external code reviews, and the note now reflects both. (b) was
 first reported as a kill of PDHG. A fair margin, ergodic checks and PDLP on a de-noised matrix
 reversed that to "needs PDLP in fixed point". Several numbers were also overstated; see the
 commit history.
 
 ## (a) Entropic Sinkhorn, round to a vertex, lock with Farkas: KILL as stated
 
-Source: `ideas/raw/gemini-2-0551-exact-simulation-fallacy.md` §4. The claim: "8 fast Sinkhorn /
+Source: external proposal on approximate-solver certificates (§4). The claim: "8 fast Sinkhorn /
 Chambolle–Pock matrix-vector steps" on `int16`/`field61` get within rounding distance of the
 optimum, which is then rounded to the exact vertex and locked by a Farkas duality-gap check.
 
@@ -120,7 +120,7 @@ iteration count over all weights and restart settings.
 
 The solver's margin decides what can certify. If the tightened LP's optimum is already more than
 0.5% above the true one, only iterates that leave the tightened set can pass. A fixed 1% margin
-did that on 4 of 7 seeds (Grok review), which was unfair to PDHG. Each cell below therefore takes
+did that on 4 of 7 seeds (caught in review), which was unfair to PDHG. Each cell below therefore takes
 the **best margin per seed** from {0.1%, 0.2%, 0.3%, 0.5%, 1%}. This is an oracle choice in
 PDHG's favour, since the right margin depends on private data. Weights {1, 3, 10, 30, 100} and
 both restart settings are swept; a second sweep over weights {100, 300, 1000} found nothing
@@ -246,7 +246,7 @@ column selection per pivot. This is an estimate, not a measurement.
 
 ## (c) Dark coarse correlated equilibrium mediator: PROMOTE, narrowed
 
-Source: `ideas/raw/gemini-7-0702-fresh-ideas.md` §3. CCE is linear in the joint distribution μ.
+Source: external proposal on CCE mediation (§3). CCE is linear in the joint distribution μ.
 The idea is to compute a welfare-maximizing μ in 3PC from secret-shared utility tables, lock
 incentive compatibility with `farkas_circuit.rs`, sample one joint action, and tell each party only
 its own `a_i`. Its falsifier: a 10-satellite, 20-action game, solved and certified in < 15 ms.

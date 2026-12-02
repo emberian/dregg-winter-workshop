@@ -1,8 +1,8 @@
 //! Multilinear WHIR (Arnon, Chiesa, Fenzi, Yogev, ePrint 2024/1586) over `F_p`,
 //! `p = 2^61 - 2^54 + 1`, with challenges in `E = F_p[X]/(X^5 - X - 5)`: a polynomial
-//! commitment to base-field hypercube tables, opened at points of `E^n`, rate `1/2` at the
-//! start, TurboSHAKE256 Merkle trees with 400-bit digests, no proof-of-work grinding, and
-//! honest-verifier zero knowledge on by default ([`zk`]).
+//! commitment to base-field hypercube tables, opened at points of `E^n`, TurboSHAKE256 Merkle
+//! trees with 400-bit (`50 B`) digests, 16-bit proof-of-work query grinding on shipped plans,
+//! and honest-verifier zero knowledge on by default ([`zk`]).
 //!
 //! ```text
 //! let params = WhirParams::new(n, true)?;                    // schedule from the calculator

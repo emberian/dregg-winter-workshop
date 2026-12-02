@@ -7,6 +7,7 @@ mod loader;
 use core::ops::{Add, Mul, Neg, Sub};
 use dsig_field::{Ext5, Fp, poly};
 
+pub use cache::IR_CACHE_PIN_DOMAIN;
 pub use loader::{DCBOR_PIN_DOMAIN, DescriptorError, canonical_dcbor_without};
 
 /// A loaded, validated descriptor.
@@ -73,6 +74,24 @@ impl PiopDescriptor {
     /// Whether column `column` of table `table` is a second-phase column.
     pub fn is_second_phase(&self, table: usize, column: usize) -> bool {
         self.tables.get(table).and_then(|t| t.columns.get(column)).is_some_and(|c| c.second)
+    }
+
+    /// Whether the descriptor has both a multi-term bus schedule and committed second-phase
+    /// columns, enabling a 3-commitment staggered WHIR opening (`batch`, `psi`, `late`).
+    /// Derived purely from schema structure — never inspects the descriptor pin.
+    pub fn supports_joint_phase2_opening(&self) -> bool {
+        let total_bus_terms: usize = self.buses.iter().map(|b| b.terms.len()).sum();
+        let has_late_committed = self.second.is_some()
+            && self.tables.iter().any(|t| {
+                t.columns.iter().any(|c| c.kind == ColumnKind::Committed && c.second)
+            });
+        has_late_committed && total_bus_terms >= 8
+    }
+
+    /// Default LogUp inverse group size `k` for `psi` tables derived purely from schema structure
+    /// (`8` when [`Self::supports_joint_phase2_opening`] holds, otherwise `4`).
+    pub fn default_psi_group_size(&self) -> usize {
+        if self.supports_joint_phase2_opening() { 8 } else { 4 }
     }
 }
 

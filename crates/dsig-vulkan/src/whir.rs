@@ -4,11 +4,11 @@
 
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::{Fp, TWO_ADICITY};
-use dsig_field::keccak::Digest32;
+use dsig_field::keccak::Digest;
 
 use crate::merkle::{
-    DIGEST32_STRIDE_BYTES, GpuSaltedMerkleTree, append_salted_merkle_dispatches, octopus_sibling_nodes,
-    unpack_digests32,
+    DIGEST_STRIDE_BYTES, GpuMerkleTree, append_merkle_dispatches, octopus_sibling_nodes,
+    unpack_digests,
 };
 use crate::{Buffer, Device, ERR_FLAG_INIT, Error, Kernel, Step, check_err_flag, copy_bytes_to_words, words_as_bytes};
 
@@ -77,13 +77,13 @@ fn pack_fold_params(log_domain: usize, fold_k: usize, r: &[Ext5]) -> Vec<u64> {
     out
 }
 
-/// A VRAM-resident WHIR Reed–Solomon fiber codeword paired with its 32-byte tree-salted,
-/// index-tweaked VRAM-resident Merkle tree.
+/// A VRAM-resident WHIR Reed–Solomon fiber codeword paired with its 50-byte (`400`-bit)
+/// VRAM-resident `TurboSHAKE256` Merkle tree.
 pub struct GpuWhirOracle {
     /// Contiguous fiber evaluations (`2^log_domain` `Fp` or `Ext5` cells) resident in VRAM.
     pub fibers: Buffer,
-    /// Heap-ordered 32-byte salted `TurboSHAKE256` Merkle tree over the `2^(log_domain - fold_k)` fibers.
-    pub tree: GpuSaltedMerkleTree,
+    /// Heap-ordered 50-byte (`400`-bit) `TurboSHAKE256` Merkle tree over the `2^(log_domain - fold_k)` fibers.
+    pub tree: GpuMerkleTree,
     pub log_domain: usize,
     pub fold_k: usize,
     pub is_ext: bool,
@@ -91,13 +91,8 @@ pub struct GpuWhirOracle {
 
 impl GpuWhirOracle {
     #[inline]
-    pub fn root(&self) -> Digest32 {
+    pub fn root(&self) -> Digest {
         self.tree.root()
-    }
-
-    #[inline]
-    pub fn salt(&self) -> Digest32 {
-        self.tree.salt()
     }
 
     #[inline]
@@ -107,7 +102,7 @@ impl GpuWhirOracle {
 
     /// Open `indices` (sorted, strictly increasing) from a base-field (`Fp`) WHIR oracle in a
     /// single PCIe gather submission, returning `(opened_fiber_cells, deduplicated_siblings)`.
-    pub fn open_fp(&self, dev: &Device, indices: &[usize]) -> Result<(Vec<Fp>, Vec<Digest32>), Error> {
+    pub fn open_fp(&self, dev: &Device, indices: &[usize]) -> Result<(Vec<Fp>, Vec<Digest>), Error> {
         if self.is_ext {
             return Err(Error::Shape("oracle holds Ext5 fibers; use open_ext5".into()));
         }
@@ -118,15 +113,15 @@ impl GpuWhirOracle {
         let fiber_bytes = (width * 8) as u64;
         let fiber_offsets: Vec<u64> = indices.iter().map(|&j| (j as u64) * fiber_bytes).collect();
         let sib_nodes = octopus_sibling_nodes(self.tree.leaves, indices);
-        let sib_offsets: Vec<u64> = sib_nodes.iter().map(|&n| (n * DIGEST32_STRIDE_BYTES) as u64).collect();
+        let sib_offsets: Vec<u64> = sib_nodes.iter().map(|&n| (n * DIGEST_STRIDE_BYTES) as u64).collect();
         let steps = [
             Step::DownloadGather(&self.fibers, &fiber_offsets, fiber_bytes),
-            Step::DownloadGather(&self.tree.buffer, &sib_offsets, DIGEST32_STRIDE_BYTES as u64),
+            Step::DownloadGather(&self.tree.buffer, &sib_offsets, DIGEST_STRIDE_BYTES as u64),
         ];
         dev.run_with(&steps, |slices| {
             let words = copy_bytes_to_words(slices[0]);
             let fps = words.into_iter().map(|w| Fp::from_canonical(w).expect("device fiber word is canonical")).collect();
-            let sibs = unpack_digests32(slices[1]);
+            let sibs = unpack_digests(slices[1]);
             (fps, sibs)
         })
     }
@@ -192,15 +187,14 @@ pub(crate) fn append_whir_lde_dispatches<'a>(
 
 impl Device {
     /// Compute the WHIR Reed–Solomon LDE of `coeffs` over `2^log_domain` points, permute into
-    /// contiguous `2^fold_k`-point fibers, and build the 32-byte tree-salted, index-tweaked
-    /// `TurboSHAKE256` Merkle tree **entirely in VRAM** in a single submission (downloading only
-    /// the 8-byte validation flag and the Merkle upper cap), bit-identical to `dsig-whir`.
+    /// contiguous `2^fold_k`-point fibers, and build the 50-byte (`400`-bit) `TurboSHAKE256`
+    /// Merkle tree **entirely in VRAM** in a single submission (downloading only the 8-byte
+    /// validation flag and the Merkle upper cap), bit-identical to `dsig-whir`.
     pub fn whir_lde_commit_words(
         &self,
         coeffs: &[u64],
         log_domain: usize,
         fold_k: usize,
-        tree_salt: Digest32,
     ) -> Result<GpuWhirOracle, Error> {
         let (n_domain, log_block) = check_whir_lde_shape(coeffs.len(), log_domain, fold_k)?;
         let leaves = 1usize << (log_domain - fold_k);
@@ -210,30 +204,29 @@ impl Device {
         let work = self.buffer((n_domain * 8) as u64)?;
         let fibers = self.buffer((n_domain * 8) as u64)?;
         let err = self.buffer(8)?;
-        let node_bytes = (2 * leaves * DIGEST32_STRIDE_BYTES) as u64;
+        let node_bytes = (2 * leaves * DIGEST_STRIDE_BYTES) as u64;
         let nodes = self.buffer(node_bytes)?;
         let cap_count = (2 * leaves).min(CAP_NODES);
-        let cap_bytes = (cap_count * DIGEST32_STRIDE_BYTES) as u64;
+        let cap_bytes = (cap_count * DIGEST_STRIDE_BYTES) as u64;
 
         let mut steps = vec![
             Step::Upload(&cbuf, in_bytes),
             Step::Upload(&err, &ERR_FLAG_INIT),
-            Step::Upload(&nodes, &tree_salt),
             Step::TimerStart,
         ];
         append_whir_lde_dispatches(&mut steps, &cbuf, &work, &fibers, &err, coeffs.len(), log_domain, log_block, fold_k)?;
-        append_salted_merkle_dispatches(&mut steps, &fibers, &nodes, leaves, leaf_words)?;
+        append_merkle_dispatches(&mut steps, &fibers, &nodes, leaves, leaf_words)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&err, 0, 8));
         steps.push(Step::Download(&nodes, 0, cap_bytes));
 
-        let cap = self.run_with(&steps, |slices| -> Result<Vec<Digest32>, Error> {
+        let cap = self.run_with(&steps, |slices| -> Result<Vec<Digest>, Error> {
             check_err_flag(slices[0])?;
-            Ok(unpack_digests32(slices[1]))
+            Ok(unpack_digests(slices[1]))
         })??;
         drop(steps);
         let root = cap[1];
-        let tree = GpuSaltedMerkleTree { buffer: nodes, leaves, salt: tree_salt, root, cap };
+        let tree = GpuMerkleTree { buffer: nodes, leaves, root, cap };
         Ok(GpuWhirOracle { fibers, tree, log_domain, fold_k, is_ext: false })
     }
 
@@ -243,14 +236,13 @@ impl Device {
         coeffs: &[Fp],
         log_domain: usize,
         fold_k: usize,
-        tree_salt: Digest32,
     ) -> Result<GpuWhirOracle, Error> {
-        self.with_fp_words(coeffs, |words| self.whir_lde_commit_words(words, log_domain, fold_k, tree_salt))
+        self.with_fp_words(coeffs, |words| self.whir_lde_commit_words(words, log_domain, fold_k))
     }
 
     /// GPU-accelerated round-0 commitment for a shipped non-ZK [`dsig_whir::WhirParams`], matching
     /// [`dsig_whir::commit`] bit-for-bit (`Commitment.root`) while keeping the fiber codeword and
-    /// 32-byte salted Merkle tree resident in VRAM.
+    /// 50-byte (`400`-bit) Merkle tree resident in VRAM.
     pub fn commit_whir_round0(
         &self,
         params: &dsig_whir::WhirParams,
@@ -266,8 +258,7 @@ impl Device {
         let mut coeffs = evals.to_vec();
         dsig_whir::domain::mobius(&mut coeffs);
         let r0 = params.schedule.rounds[0];
-        let tree_salt = dsig_whir::merkle::derive_salt0(&params.descriptor());
-        let oracle = self.whir_lde_commit_fp(&coeffs, r0.log_domain, r0.fold_vars, tree_salt)?;
+        let oracle = self.whir_lde_commit_fp(&coeffs, r0.log_domain, r0.fold_vars)?;
         let commitment = dsig_whir::Commitment { root: oracle.root(), tree_nonce: None };
         Ok((commitment, oracle))
     }

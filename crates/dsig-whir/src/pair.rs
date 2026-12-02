@@ -9,7 +9,7 @@
 //! `m_merge` variables. Secondary commitment `B` (`n_b <= n_a`) runs round 0 down to the same
 //! `m_merge` variables. The verifier draws `xi`; the running claim becomes `sigma_A + xi sigma_B`
 //! against `w_G(b, x) = (1 - b) w_A(x) + b xi w_B(x)`. The prover commits the stacked oracle
-//! `G(b, x) = (1 - b) f_A(x) + b g_B(x)` under a transcript-derived 32-byte tree salt, answers
+//! `G(b, x) = (1 - b) f_A(x) + b g_B(x)` using 50-byte (`400`-bit) `TurboSHAKE256` Merkle trees, answers
 //! `G`'s out-of-domain samples, and opens `A`'s last prefix tree and `B`'s round-0 tree under a
 //! single PoW-ground query squeeze.
 //!
@@ -28,7 +28,7 @@ use dsig_field::sumcheck::quadratic_message;
 use dsig_field::{Ext5, Fp, Transcript};
 
 use crate::domain::{bit_reverse, fiber_point, pow_point};
-use crate::merkle::{DIGEST_BYTES, Digest, derive_salt0};
+use crate::merkle::{DIGEST_BYTES, Digest};
 use crate::params::WhirParams;
 use crate::proof::{
     Commitment, Opening, Reader, RoundProof, WhirError, Writer, read_opening, read_round,
@@ -404,10 +404,9 @@ pub fn open_pair_with_rem(
     for p in 0..ps.prefix_rounds - 1 {
         let cur = ps.single.rounds[p];
         let next = ps.single.rounds[p + 1];
-        let next_salt = t.challenge_bytes32();
-        let nstream = Streamed::new(next_salt, a_coef.clone(), next.log_domain, next.fold_vars);
+        let nstream = Streamed::new(a_coef.clone(), next.log_domain, next.fold_vars);
         let root = nstream.tree.root();
-        t.absorb_digest32(b"whir/root", &root);
+        t.absorb_digest(b"whir/root", &root);
         let omegas = t.challenge_exts(cur.ood_next);
         let next_ood: Vec<Ext5> = omegas.iter().map(|x| horner(&a_coef, *x)).collect();
         t.absorb_ext(b"whir/ood", &next_ood);
@@ -485,10 +484,9 @@ pub fn open_pair_with_rem(
     // 3. Commit stacked oracle `G`, open `A`'s last prefix tree and `B`'s round-0 tree.
     let gs = &ps.g_rounds;
     let g0 = gs[0];
-    let g_salt = t.challenge_bytes32();
-    let mut streamed = Streamed::new(g_salt, coef.clone(), g0.log_domain, g0.fold_vars);
+    let mut streamed = Streamed::new(coef.clone(), g0.log_domain, g0.fold_vars);
     let g_root = streamed.tree.root();
-    t.absorb_digest32(b"whir/root", &g_root);
+    t.absorb_digest(b"whir/root", &g_root);
     let omegas = t.challenge_exts(ps.g_ood);
     let g_ood: Vec<Ext5> = omegas.iter().map(|x| horner(&coef, *x)).collect();
     t.absorb_ext(b"whir/ood", &g_ood);
@@ -517,8 +515,7 @@ pub fn open_pair_with_rem(
     let opening0_b = Oracle::Initial(&sb).open(&q_b);
 
     let shift_a = if ps.prefix_rounds == 1 {
-        let salt_a = sa.commitment.tree_nonce.unwrap_or_else(|| derive_salt0(&a_params.descriptor()));
-        folded_values(&a_params, 0, &salt_a, &sa.commitment.root, &opening0_a, &q_a, &a_r_last, a_beta_last)?
+        folded_values(&a_params, 0, &sa.commitment.root, sa.commitment.tree_nonce.as_ref(), &opening0_a, &q_a, &a_r_last, a_beta_last)?
     } else {
         let st_a = a_streamed.as_ref().unwrap();
         let open_ref = &prefix_proofs[ps.prefix_rounds - 2].opening;
@@ -526,16 +523,15 @@ pub fn open_pair_with_rem(
             a_last,
             ps.prefix_rounds - 1,
             false,
-            &st_a.tree.salt(),
             &st_a.tree.root(),
+            None,
             open_ref,
             &q_a,
             &a_r_last,
             None,
         )?
     };
-    let salt_b = sb.commitment.tree_nonce.unwrap_or_else(|| derive_salt0(&b_params.descriptor()));
-    let mut shift_b = folded_values(&b_params, 0, &salt_b, &sb.commitment.root, &opening0_b, &q_b, &rb.r, rb.beta)?;
+    let mut shift_b = folded_values(&b_params, 0, &sb.commitment.root, sb.commitment.tree_nonce.as_ref(), &opening0_b, &q_b, &rb.r, rb.beta)?;
     if weak() {
         shift_b.clear();
     }
@@ -597,10 +593,9 @@ pub fn open_pair_with_rem(
                 w = new_w;
                 sigma = new_sigma;
 
-                let next_salt = t.challenge_bytes32();
-                let nstream = Streamed::new(next_salt, coef.clone(), next.log_domain, next.fold_vars);
+                let nstream = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
                 let root = nstream.tree.root();
-                t.absorb_digest32(b"whir/root", &root);
+                t.absorb_digest(b"whir/root", &root);
                 rp.next_root = Some(root);
                 let omegas = t.challenge_exts(spec.ood_next);
                 rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
@@ -620,15 +615,14 @@ pub fn open_pair_with_rem(
                     *spec,
                     round_idx - 1,
                     false,
-                    &streamed.tree.salt(),
                     &streamed.tree.root(),
+                    None,
                     &rp.opening,
                     &q_g,
                     &r_round,
                     None,
                 )?;
-                let salt_r = s_rem.commitment.tree_nonce.unwrap_or_else(|| derive_salt0(&r_params.descriptor()));
-                let shift_r = folded_values(r_params, 0, &salt_r, &s_rem.commitment.root, &open_r, &q_r, &r_rem.r, r_rem.beta)?;
+                let shift_r = folded_values(r_params, 0, &s_rem.commitment.root, s_rem.commitment.tree_nonce.as_ref(), &open_r, &q_r, &r_rem.r, r_rem.beta)?;
 
                 let gamma = t.challenge_ext();
                 let cs = powers_from_one(gamma, omegas.len() + shift_g.len() + shift_r.len());
@@ -658,10 +652,9 @@ pub fn open_pair_with_rem(
                 });
                 streamed = nstream;
             } else {
-                let next_salt = t.challenge_bytes32();
-                let nstream = Streamed::new(next_salt, coef.clone(), next.log_domain, next.fold_vars);
+                let nstream = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
                 let root = nstream.tree.root();
-                t.absorb_digest32(b"whir/root", &root);
+                t.absorb_digest(b"whir/root", &root);
                 rp.next_root = Some(root);
                 let omegas = t.challenge_exts(spec.ood_next);
                 rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
@@ -830,7 +823,7 @@ pub fn verify_pair_with_rem(
     )?;
     let mut a_r_last = a_r_all.clone();
     let mut a_root = commitments[0].root;
-    let mut a_salt = commitments[0].tree_nonce.unwrap_or_else(|| derive_salt0(&a_params.descriptor()));
+    let a_nonce = commitments[0].tree_nonce.as_ref();
     let mut round_idx = 0usize;
 
     for (p, rp) in proof.prefix_rounds.iter().enumerate() {
@@ -843,9 +836,8 @@ pub fn verify_pair_with_rem(
         {
             return Err(WhirError::Shape);
         }
-        let next_salt = t.challenge_bytes32();
         let next_root = rp.next_root.expect("checked");
-        t.absorb_digest32(b"whir/root", &next_root);
+        t.absorb_digest(b"whir/root", &next_root);
         let omegas = t.challenge_exts(cur.ood_next);
         t.absorb_ext(b"whir/ood", &rp.next_ood);
         check_grinding(t, &cur, proof.pow_nonces.get(round_idx).copied(), round_idx)?;
@@ -853,9 +845,9 @@ pub fn verify_pair_with_rem(
         let queries = sample_queries(t, &cur);
         let open_cur = if p == 0 { &proof.opening0[0] } else { &proof.prefix_rounds[p - 1].opening };
         let shift = if p == 0 {
-            folded_values(&a_params, 0, &a_salt, &a_root, open_cur, &queries, &a_r_last, a_beta_last)?
+            folded_values(&a_params, 0, &a_root, a_nonce, open_cur, &queries, &a_r_last, a_beta_last)?
         } else {
-            folded_values_at(cur, p, false, &a_salt, &a_root, open_cur, &queries, &a_r_last, None)?
+            folded_values_at(cur, p, false, &a_root, None, open_cur, &queries, &a_r_last, None)?
         };
         let gamma = t.challenge_ext();
         let cs = powers_from_one(gamma, omegas.len() + queries.len());
@@ -866,7 +858,6 @@ pub fn verify_pair_with_rem(
             a_terms.push(Term { coef: *c, offset, point: pow_point(y, ps.single.vars - offset) });
         }
         a_root = next_root;
-        a_salt = next_salt;
 
         let mut r_next = Vec::with_capacity(next.fold_vars);
         for msg in &rp.sumcheck {
@@ -915,8 +906,7 @@ pub fn verify_pair_with_rem(
 
     // 3. Verify `G` root/OOD and merge openings of `A` and `B`.
     let mut cur_vars = (ps.single.vars - a_pre_folds) + 1;
-    let mut tree_salt = t.challenge_bytes32();
-    t.absorb_digest32(b"whir/root", &proof.g_root);
+    t.absorb_digest(b"whir/root", &proof.g_root);
     let omegas = t.challenge_exts(ps.g_ood);
     t.absorb_ext(b"whir/ood", &proof.g_ood);
 
@@ -930,22 +920,21 @@ pub fn verify_pair_with_rem(
     let q_b = if shared_queries { q_a.clone() } else { sample_queries(t, &b0) };
 
     let shift_a = if ps.prefix_rounds == 1 {
-        folded_values(&a_params, 0, &a_salt, &a_root, &proof.opening0[0], &q_a, &a_r_last, a_beta_last)?
+        folded_values(&a_params, 0, &a_root, a_nonce, &proof.opening0[0], &q_a, &a_r_last, a_beta_last)?
     } else {
         folded_values_at(
             a_last,
             merge_round_label,
             false,
-            &a_salt,
             &a_root,
+            None,
             &proof.prefix_rounds[ps.prefix_rounds - 2].opening,
             &q_a,
             &a_r_last,
             None,
         )?
     };
-    let salt_b = commitments[1].tree_nonce.unwrap_or_else(|| derive_salt0(&b_params.descriptor()));
-    let mut shift_b = folded_values(&b_params, 0, &salt_b, &commitments[1].root, &proof.opening0[1], &q_b, &b_r, b_beta)?;
+    let mut shift_b = folded_values(&b_params, 0, &commitments[1].root, commitments[1].tree_nonce.as_ref(), &proof.opening0[1], &q_b, &b_r, b_beta)?;
     if weak() {
         shift_b.clear();
     }
@@ -1035,9 +1024,8 @@ pub fn verify_pair_with_rem(
                 cur_vars = (cur_vars - folded_len) + 1;
                 r_all.clear();
 
-                let next_salt = t.challenge_bytes32();
                 let next_root = rp.next_root.expect("shape checked");
-                t.absorb_digest32(b"whir/root", &next_root);
+                t.absorb_digest(b"whir/root", &next_root);
                 let omegas = t.challenge_exts(spec.ood_next);
                 t.absorb_ext(b"whir/ood", &rp.next_ood);
                 check_grinding(t, spec, proof.pow_nonces.get(round_idx).copied(), round_idx)?;
@@ -1047,9 +1035,8 @@ pub fn verify_pair_with_rem(
                 let rem0 = r_params.schedule.rounds[0];
                 let q_g = sample_queries(t, spec);
                 let q_r = sample_queries(t, &rem0);
-                let shift_g = folded_values_at(*spec, cur_label, false, &tree_salt, &root, &rp.opening, &q_g, &r, None)?;
-                let salt_r = rc.tree_nonce.unwrap_or_else(|| derive_salt0(&r_params.descriptor()));
-                let shift_r = folded_values(r_params, 0, &salt_r, &rc.root, &rm_open.opening0, &q_r, &rem_r, rem_beta)?;
+                let shift_g = folded_values_at(*spec, cur_label, false, &root, None, &rp.opening, &q_g, &r, None)?;
+                let shift_r = folded_values(r_params, 0, &rc.root, rc.tree_nonce.as_ref(), &rm_open.opening0, &q_r, &rem_r, rem_beta)?;
 
                 let gamma = t.challenge_ext();
                 let cs = powers_from_one(gamma, omegas.len() + shift_g.len() + shift_r.len());
@@ -1074,18 +1061,16 @@ pub fn verify_pair_with_rem(
                     terms.push(Term { coef: c, offset: 0, point });
                 }
                 root = next_root;
-                tree_salt = next_salt;
             } else {
-                let next_salt = t.challenge_bytes32();
                 let next_root = rp.next_root.expect("shape checked");
-                t.absorb_digest32(b"whir/root", &next_root);
+                t.absorb_digest(b"whir/root", &next_root);
                 let omegas = t.challenge_exts(spec.ood_next);
                 t.absorb_ext(b"whir/ood", &rp.next_ood);
                 check_grinding(t, spec, proof.pow_nonces.get(round_idx).copied(), round_idx)?;
                 let cur_label = round_idx;
                 round_idx += 1;
                 let queries = sample_queries(t, spec);
-                let shift = folded_values_at(*spec, cur_label, false, &tree_salt, &root, &rp.opening, &queries, &r, None)?;
+                let shift = folded_values_at(*spec, cur_label, false, &root, None, &rp.opening, &queries, &r, None)?;
                 let gamma = t.challenge_ext();
                 let cs = powers_from_one(gamma, omegas.len() + queries.len());
                 let offset = r_all.len();
@@ -1095,13 +1080,12 @@ pub fn verify_pair_with_rem(
                     terms.push(Term { coef: *c, offset, point: pow_point(y, cur_vars - offset) });
                 }
                 root = next_root;
-                tree_salt = next_salt;
             }
         } else {
             t.absorb_ext(b"whir/final", &proof.final_poly);
             check_grinding(t, spec, proof.pow_nonces.get(round_idx).copied(), round_idx)?;
             let queries = sample_queries(t, spec);
-            verify_compressed_final(*spec, round_idx, &tree_salt, &root, &rp.opening, &queries, &r, &proof.final_poly)?;
+            verify_compressed_final(*spec, round_idx, &root, &rp.opening, &queries, &r, &proof.final_poly)?;
         }
     }
     if final_weighted_sum(&terms, &r_all, &proof.final_poly, ps.final_vars) != sigma {

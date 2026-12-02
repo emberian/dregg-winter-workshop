@@ -1,33 +1,21 @@
-//! Compact images of validated descriptors. Only registered (source pin, image pin) pairs
-//! may bypass schema validation. The original dCBOR pin remains the protocol identifier.
-//! The codec is private so constructing an IR still requires authenticated bytes.
+//! Compact compiled images of Lean-emitted, validated descriptors (`PIOPIR\x01`).
+//!
+//! Each `.ir` image is emitted and `--check`-verified by `lake exe dsig-emit` (`Dsig.Emit.IrCache`)
+//! and pinned under its own dedicated TurboSHAKE256 domain byte [`IR_CACHE_PIN_DOMAIN`] (`0x25`,
+//! distinct from [`DCBOR_PIN_DOMAIN`] = `0x21`). The original dCBOR pin remains the protocol
+//! identifier and is verified inside the image header. The codec is private so constructing an IR
+//! always requires caller-supplied authenticated bytes and pins.
 
 use super::*;
 use dsig_field::keccak::turboshake256;
 
+/// TurboSHAKE256 domain byte of a compiled `.ir` descriptor image pin:
+/// `cache_pin = TurboSHAKE256(bytes, 0x25, 32)` (`Dsig.Emit.irCachePinDomain`).
+pub const IR_CACHE_PIN_DOMAIN: u8 = dsig_field::keccak::DOMAIN_DESCRIPTOR_IR_CACHE;
+
 const MAGIC: &[u8] = b"PIOPIR\x01";
-const LINKED: [u8; 32] = [
-    0x91, 0xbc, 0x87, 0xe8, 0xb1, 0xa5, 0x36, 0xed, 0x75, 0x39, 0xf1, 0x50, 0x17, 0x91, 0xc0, 0x13,
-    0x6d, 0xb2, 0xeb, 0x30, 0x35, 0x5e, 0xf8, 0x21, 0xb9, 0x16, 0xa6, 0xf0, 0x68, 0x4a, 0x37, 0xa8,
-];
-const SHARED: [u8; 32] = [
-    0xe2, 0xfa, 0xc2, 0x91, 0x4e, 0x48, 0xa6, 0x19, 0xe2, 0x22, 0x83, 0x66, 0xae, 0xb4, 0x24, 0x9e,
-    0x1b, 0xb9, 0x97, 0xd8, 0x9b, 0xc9, 0x3d, 0xc9, 0xe9, 0x9f, 0x92, 0x54, 0xee, 0x1b, 0x52, 0xb0,
-];
-const LINKED_IMAGE: [u8; 32] = [
-    0x95, 0xc4, 0x09, 0x97, 0x99, 0xf1, 0x6c, 0x8e, 0x7b, 0x97, 0xf9, 0x7d, 0x1e, 0x3d, 0x73, 0x83,
-    0x5b, 0xcf, 0xa6, 0x06, 0x6a, 0xad, 0xa2, 0x6f, 0x57, 0x7e, 0xb6, 0x40, 0xdb, 0x34, 0x69, 0xb2,
-];
-const SHARED_IMAGE: [u8; 32] = [
-    0x5f, 0x0a, 0x2b, 0x80, 0x40, 0x1c, 0x86, 0x13, 0xd4, 0xf1, 0xc5, 0x0a, 0x58, 0x12, 0x12, 0x92,
-    0x92, 0x39, 0x87, 0xd9, 0x27, 0x55, 0xf4, 0x55, 0x2b, 0x50, 0x40, 0xc4, 0x46, 0xcd, 0xa6, 0x47,
-];
 
 impl PiopDescriptor {
-    pub(crate) fn is_p256_linked(&self) -> bool {
-        self.pin == LINKED
-    }
-
     /// Compile a previously validated descriptor to its portable cache representation.
     pub fn cache_bytes(&self) -> Vec<u8> {
         let mut out = MAGIC.to_vec();
@@ -42,30 +30,28 @@ impl PiopDescriptor {
         out
     }
 
-    /// Load a registered, byte-pinned compiled image of the given dCBOR descriptor.
-    pub fn from_pinned_cache(bytes: &[u8], pin: &[u8; 32]) -> Result<Self, DescriptorError> {
-        let expected = if *pin == LINKED {
-            LINKED_IMAGE
-        } else if *pin == SHARED {
-            SHARED_IMAGE
-        } else {
-            return Err(DescriptorError::PinMismatch);
-        };
+    /// Load a Lean-emitted, byte-pinned compiled image of a dCBOR descriptor, checking the
+    /// dedicated `0x25` cache pin before decoding and binding the embedded `0x21` dCBOR pin.
+    pub fn from_pinned_cache(
+        bytes: &[u8],
+        dcbor_pin: &[u8; 32],
+        cache_pin: &[u8; 32],
+    ) -> Result<Self, DescriptorError> {
         if bytes.len() > super::loader::MAX_BYTES {
             return Err(DescriptorError::TooLarge);
         }
         let mut digest = [0; 32];
-        turboshake256(bytes, DCBOR_PIN_DOMAIN, &mut digest);
-        if digest != expected {
+        turboshake256(bytes, IR_CACHE_PIN_DOMAIN, &mut digest);
+        if digest.iter().zip(cache_pin).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
             return Err(DescriptorError::PinMismatch);
         }
-        // All sizes, tags and indices below are covered by the registered image digest.
+        // All sizes, tags and indices below are covered by the authenticated `0x25` image digest.
         let mut data = bytes
             .strip_prefix(MAGIC)
-            .and_then(|s| s.strip_prefix(pin.as_slice()))
+            .and_then(|s| s.strip_prefix(dcbor_pin.as_slice()))
             .ok_or(DescriptorError::PinMismatch)?;
         let desc = Self {
-            pin: *pin,
+            pin: *dcbor_pin,
             tables: read(&mut data),
             gates: read(&mut data),
             buses: read(&mut data),
@@ -74,7 +60,9 @@ impl PiopDescriptor {
             evals: read(&mut data),
             second: read(&mut data),
         };
-        assert!(data.is_empty(), "compiled IR schema mismatch");
+        if !data.is_empty() {
+            return Err(DescriptorError::NonCanonical);
+        }
         Ok(desc)
     }
 }

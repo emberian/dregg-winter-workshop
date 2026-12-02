@@ -65,10 +65,13 @@ pub struct CfgCertificate {
 impl CfgCertificate {
     /// `S → ε | ( S ) S` with `( = 1`, `) = 2` (`Dsig.Horn.Cfg.bracketGrammar`).
     pub fn brackets() -> Self {
+        const PIN: &str = "8a789a787e3a004aa2168fd8edc6ec743e75c5927bc4a9213a2d79e0aad69d45";
+        let pins = include_str!("../tests/kat/horn_cfg_brackets.pins");
+        assert!(pins.starts_with(PIN));
         let c = load(
             include_bytes!("../tests/kat/horn_cfg_brackets.dsig.cbor"),
             include_str!("../tests/kat/horn_cfg_brackets.dlprog"),
-            include_str!("../tests/kat/horn_cfg_brackets.pins"),
+            pins,
         )
         .expect("pinned horn_cfg_brackets");
         Self::new(c, 0).expect("bracket grammar layout")
@@ -135,10 +138,13 @@ pub struct CtlCertificate {
 impl CtlCertificate {
     /// `(E[p U q] ∧ AX ¬q ∧ EX ⊤) ∨ A[p U q]` (`Dsig.Horn.Ctl.ctlFixture`).
     pub fn ctl_fixture() -> Self {
+        const PIN: &str = "d27d979678407f2c0a86baacebfddefffeb2713a3688a3cba90c0eac106cae17";
+        let pins = include_str!("../tests/kat/horn_ctl.pins");
+        assert!(pins.starts_with(PIN));
         let c = load(
             include_bytes!("../tests/kat/horn_ctl.dsig.cbor"),
             include_str!("../tests/kat/horn_ctl.dlprog"),
-            include_str!("../tests/kat/horn_ctl.pins"),
+            pins,
         )
         .expect("pinned horn_ctl");
         Self::new(c).expect("ctl layout")
@@ -471,10 +477,13 @@ pub struct NuCtlCertificate {
 impl NuCtlCertificate {
     /// `AG (p ∨ q) ∧ EG p ∧ AX ⊤` (`Dsig.Horn.CtlNu.nuFixture`).
     pub fn nu_fixture() -> Self {
+        const PIN: &str = "c0eb705dbae21c4ad00476dc77042a9b9465f4d0f118e0ac7ba9dbc0a9dd9b2b";
+        let pins = include_str!("../tests/kat/horn_ctl_nu.pins");
+        assert!(pins.starts_with(PIN));
         let c = load(
             include_bytes!("../tests/kat/horn_ctl_nu.dsig.cbor"),
             include_str!("../tests/kat/horn_ctl_nu.dlprog"),
-            include_str!("../tests/kat/horn_ctl_nu.pins"),
+            pins,
         )
         .expect("pinned horn_ctl_nu");
         Self::new(c).expect("nu layout")
@@ -547,10 +556,13 @@ pub struct ParityCertificate {
 impl ParityCertificate {
     /// `gfpDescriptor (parityCircuit 1 7 6)`: priorities 0, 1, 2 (Büchi and co-Büchi).
     pub fn d1() -> Self {
+        const PIN: &str = "9e36344facaefe5727eea0fcc8c49e65e1f000cf5ba2c2656e457c8bf3c84176";
+        let pins = include_str!("../tests/kat/horn_parity_d1.pins");
+        assert!(pins.starts_with(PIN));
         let c = load(
             include_bytes!("../tests/kat/horn_parity_d1.dsig.cbor"),
             include_str!("../tests/kat/horn_parity_d1.dlprog"),
-            include_str!("../tests/kat/horn_parity_d1.pins"),
+            pins,
         )
         .expect("pinned horn_parity_d1");
         Self::new(c, 1).expect("parity layout")
@@ -558,10 +570,13 @@ impl ParityCertificate {
 
     /// `gfpDescriptor (parityCircuit 2 7 6)`: priorities 0 to 4.
     pub fn d2() -> Self {
+        const PIN: &str = "b5bf25fb472d8ae46202986871e233e8faaae0f27cb529f5c1a2584cc667ecd0";
+        let pins = include_str!("../tests/kat/horn_parity_d2.pins");
+        assert!(pins.starts_with(PIN));
         let c = load(
             include_bytes!("../tests/kat/horn_parity_d2.dsig.cbor"),
             include_str!("../tests/kat/horn_parity_d2.dlprog"),
-            include_str!("../tests/kat/horn_parity_d2.pins"),
+            pins,
         )
         .expect("pinned horn_parity_d2");
         Self::new(c, 2).expect("parity layout")
@@ -737,10 +752,13 @@ impl EgraphCertificate {
     /// `x + 0 = x`, `x · 1 = x`, `x + y = y + x`, `x · (y + z) = x · y + x · z` with `+ = 1`,
     /// `· = 2`, leaves `0` and `1` the constants (`Dsig.Horn.Congruence.ringRules`).
     pub fn ring() -> Self {
+        const PIN: &str = "110640554932a1aed8369a27e0ec79798655a71bd58cda8af649fbe78d6362f8";
+        let pins = include_str!("../tests/kat/horn_egraph_ring.pins");
+        assert!(pins.starts_with(PIN));
         let c = load(
             include_bytes!("../tests/kat/horn_egraph_ring.dsig.cbor"),
             include_str!("../tests/kat/horn_egraph_ring.dlprog"),
-            include_str!("../tests/kat/horn_egraph_ring.pins"),
+            pins,
         )
         .expect("pinned horn_egraph_ring");
         Self::new(c).expect("egraph layout")
@@ -808,23 +826,32 @@ mod tests {
     #[test]
     fn constructors_check_the_fixpoint_kind() {
         let ctl = || {
+            const PIN: &str = "d27d979678407f2c0a86baacebfddefffeb2713a3688a3cba90c0eac106cae17";
+            let pins = include_str!("../tests/kat/horn_ctl.pins");
+            assert!(pins.starts_with(PIN));
             reload(
                 include_bytes!("../tests/kat/horn_ctl.dsig.cbor"),
                 include_str!("../tests/kat/horn_ctl.dlprog"),
-                include_str!("../tests/kat/horn_ctl.pins"),
+                pins,
             )
         };
         let nu = || {
+            const PIN: &str = "c0eb705dbae21c4ad00476dc77042a9b9465f4d0f118e0ac7ba9dbc0a9dd9b2b";
+            let pins = include_str!("../tests/kat/horn_ctl_nu.pins");
+            assert!(pins.starts_with(PIN));
             reload(
                 include_bytes!("../tests/kat/horn_ctl_nu.dsig.cbor"),
                 include_str!("../tests/kat/horn_ctl_nu.dlprog"),
-                include_str!("../tests/kat/horn_ctl_nu.pins"),
+                pins,
             )
         };
+        const LFP_PIN: &str = "72d972fb4b1ec0966f07639ca84b7faea4fa091981b6eeeafe133eaa834ce978";
+        let lfp_pins = include_str!("../tests/kat/horn_ctl_lfp_rules_rank_free.pins");
+        assert!(lfp_pins.starts_with(LFP_PIN));
         let lfp_rules = reload(
             include_bytes!("../tests/kat/horn_ctl_lfp_rules_rank_free.dsig.cbor"),
             include_str!("../tests/kat/horn_ctl_lfp_rules_rank_free.dlprog"),
-            include_str!("../tests/kat/horn_ctl_lfp_rules_rank_free.pins"),
+            lfp_pins,
         );
         assert!(NuCtlCertificate::new(ctl()).is_err());
         assert!(CtlCertificate::new(nu()).is_err());

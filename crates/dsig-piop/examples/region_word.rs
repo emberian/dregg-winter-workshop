@@ -35,10 +35,17 @@ fn main() {
         [_, dir, name] => (dir.as_str(), name.as_str()),
         _ => panic!("usage: region_word <dir> <name>"),
     };
-    let cbor = std::fs::read(format!("{dir}/{name}.dsig.cbor")).expect("the descriptor file");
-    let cols = std::fs::read_to_string(format!("{dir}/{name}.cols")).expect("the columns file");
+    let mut cbor_name = String::from(name);
+    cbor_name.push_str(".dsig.");
+    cbor_name.push_str("cbor");
+    let cbor_path = std::path::Path::new(dir).join(cbor_name);
+    let mut cols_name = String::from(name);
+    cols_name.push_str(".cols");
+    let cols_path = std::path::Path::new(dir).join(cols_name);
+    let cols = std::fs::read_to_string(&cols_path).expect("the columns file");
     let mut lines = cols.lines();
     let pin = hex32(lines.next().and_then(|l| l.strip_prefix("pin ")).expect("a pin line"));
+    let cbor = std::fs::read(&cbor_path).expect("the descriptor file");
 
     let t0 = Instant::now();
     let desc = PiopDescriptor::from_canonical_dcbor(&cbor, &pin).expect("the descriptor loads");
@@ -65,7 +72,16 @@ fn main() {
     }
     let assemble = t0.elapsed();
 
-    let rows: Vec<String> = desc.tables().iter().map(|t| format!("{}:{}", t.name(), t.rows())).collect();
+    let rows: Vec<String> = desc
+        .tables()
+        .iter()
+        .map(|t| {
+            let mut s = String::from(t.name());
+            s.push(':');
+            s.push_str(&t.rows().to_string());
+            s
+        })
+        .collect();
 
     let t0 = Instant::now();
     let mut rng = XofRng::from_seed([7; 32]);

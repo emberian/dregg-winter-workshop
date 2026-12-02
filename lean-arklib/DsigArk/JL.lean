@@ -294,7 +294,7 @@ theorem shippedJL_rom_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ
   have h := shippedJL_rom _ (arkModel_DKT26 rbr qrom rom) hW hG hR
   rwa [arkModel_rom] at h
 
-/-- **The shipped Johnson-linear pair openings** (`n = 8..27`), for ArkLib's Reed-Solomon codes:
+/-- **The shipped Johnson-linear pair openings** (`n = 8..28`), for ArkLib's Reed-Solomon codes:
 `rbrPair ≤ 2^-264` under the pair analyses `PairRbrTerms_AsAnalysed` and
 `PairProofOfWork_RbrTerms_AsAnalysed` alone. -/
 theorem shippedPairsJL_rbr_ark (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
