@@ -302,74 +302,74 @@
   ];
   const rotl64 = (x, n) => (((x << n) & U64_MASK) | (x >> (64n - n))) & U64_MASK;
 
+  // Keccak-p[1600, 12] with a Number (32-bit lane-pair) core: same permutation as
+  // the BigInt formulation, an order of magnitude faster in the settlement hot path.
+  // Each 64-bit lane is a [lo, hi] uint32 pair; rho offsets never hit 0 or 32.
+  const RHO_LANE = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14];
+  const RC12_PAIRS = RC12.map((rc) => [Number(rc & 0xffffffffn), Number((rc >> 32n) & 0xffffffffn)]);
+
   function keccakP12(a) {
-    for (let r = 0; r < 12; r++) {
-      const c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
-      const c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
-      const c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
-      const c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
-      const c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
-      const d0 = c4 ^ rotl64(c1, 1n);
-      const d1 = c0 ^ rotl64(c2, 1n);
-      const d2 = c1 ^ rotl64(c3, 1n);
-      const d3 = c2 ^ rotl64(c4, 1n);
-      const d4 = c3 ^ rotl64(c0, 1n);
-
-      const b00 = a[0] ^ d0;
-      const b01 = rotl64(a[6] ^ d1, 44n);
-      const b02 = rotl64(a[12] ^ d2, 43n);
-      const b03 = rotl64(a[18] ^ d3, 21n);
-      const b04 = rotl64(a[24] ^ d4, 14n);
-      const b05 = rotl64(a[3] ^ d3, 28n);
-      const b06 = rotl64(a[9] ^ d4, 20n);
-      const b07 = rotl64(a[10] ^ d0, 3n);
-      const b08 = rotl64(a[16] ^ d1, 45n);
-      const b09 = rotl64(a[22] ^ d2, 61n);
-      const b10 = rotl64(a[1] ^ d1, 1n);
-      const b11 = rotl64(a[7] ^ d2, 6n);
-      const b12 = rotl64(a[13] ^ d3, 25n);
-      const b13 = rotl64(a[19] ^ d4, 8n);
-      const b14 = rotl64(a[20] ^ d0, 18n);
-      const b15 = rotl64(a[4] ^ d4, 27n);
-      const b16 = rotl64(a[5] ^ d0, 36n);
-      const b17 = rotl64(a[11] ^ d1, 10n);
-      const b18 = rotl64(a[17] ^ d2, 15n);
-      const b19 = rotl64(a[23] ^ d3, 56n);
-      const b20 = rotl64(a[2] ^ d2, 62n);
-      const b21 = rotl64(a[8] ^ d3, 55n);
-      const b22 = rotl64(a[14] ^ d4, 39n);
-      const b23 = rotl64(a[15] ^ d0, 41n);
-      const b24 = rotl64(a[21] ^ d1, 2n);
-
-      a[0] = b00 ^ ((~b01 & U64_MASK) & b02) ^ RC12[r];
-      a[1] = b01 ^ ((~b02 & U64_MASK) & b03);
-      a[2] = b02 ^ ((~b03 & U64_MASK) & b04);
-      a[3] = b03 ^ ((~b04 & U64_MASK) & b00);
-      a[4] = b04 ^ ((~b00 & U64_MASK) & b01);
-
-      a[5] = b05 ^ ((~b06 & U64_MASK) & b07);
-      a[6] = b06 ^ ((~b07 & U64_MASK) & b08);
-      a[7] = b07 ^ ((~b08 & U64_MASK) & b09);
-      a[8] = b08 ^ ((~b09 & U64_MASK) & b05);
-      a[9] = b09 ^ ((~b05 & U64_MASK) & b06);
-
-      a[10] = b10 ^ ((~b11 & U64_MASK) & b12);
-      a[11] = b11 ^ ((~b12 & U64_MASK) & b13);
-      a[12] = b12 ^ ((~b13 & U64_MASK) & b14);
-      a[13] = b13 ^ ((~b14 & U64_MASK) & b10);
-      a[14] = b14 ^ ((~b10 & U64_MASK) & b11);
-
-      a[15] = b15 ^ ((~b16 & U64_MASK) & b17);
-      a[16] = b16 ^ ((~b17 & U64_MASK) & b18);
-      a[17] = b17 ^ ((~b18 & U64_MASK) & b19);
-      a[18] = b18 ^ ((~b19 & U64_MASK) & b15);
-      a[19] = b19 ^ ((~b15 & U64_MASK) & b16);
-
-      a[20] = b20 ^ ((~b21 & U64_MASK) & b22);
-      a[21] = b21 ^ ((~b22 & U64_MASK) & b23);
-      a[22] = b22 ^ ((~b23 & U64_MASK) & b24);
-      a[23] = b23 ^ ((~b24 & U64_MASK) & b20);
-      a[24] = b24 ^ ((~b20 & U64_MASK) & b21);
+    const xl = new Array(25), xh = new Array(25);
+    for (let i = 0; i < 25; i++) {
+      xl[i] = Number(a[i] & 0xffffffffn);
+      xh[i] = Number((a[i] >> 32n) & 0xffffffffn);
+    }
+    const bl = new Array(25), bh = new Array(25);
+    const cl = new Array(5), ch = new Array(5);
+    for (let round = 0; round < 12; round++) {
+      // theta
+      for (let x = 0; x < 5; x++) {
+        cl[x] = xl[x] ^ xl[x + 5] ^ xl[x + 10] ^ xl[x + 15] ^ xl[x + 20];
+        ch[x] = xh[x] ^ xh[x + 5] ^ xh[x + 10] ^ xh[x + 15] ^ xh[x + 20];
+      }
+      for (let x = 0; x < 5; x++) {
+        const pm = (x + 4) % 5, nx = (x + 1) % 5;
+        // d = c[pm] ^ rotl(c[nx], 1)
+        const dl = (cl[pm] ^ ((cl[nx] << 1) | (ch[nx] >>> 31))) >>> 0;
+        const dh = (ch[pm] ^ ((ch[nx] << 1) | (cl[nx] >>> 31))) >>> 0;
+        for (let y = 0; y < 25; y += 5) {
+          xl[x + y] = (xl[x + y] ^ dl) >>> 0;
+          xh[x + y] = (xh[x + y] ^ dh) >>> 0;
+        }
+      }
+      // rho + pi: b[y + 5*((2x+3y)%5)] = rotl(a[x+5y], r)
+      for (let x = 0; x < 5; x++) {
+        for (let y = 0; y < 5; y++) {
+          const src = x + 5 * y;
+          const r = RHO_LANE[src];
+          const dst = y + 5 * ((2 * x + 3 * y) % 5);
+          let lo = xl[src], hi = xh[src];
+          if (r >= 32) {
+            const t = lo; lo = hi; hi = t;
+            const rr = r - 32;
+            if (rr > 0) {
+              const nlo = ((lo << rr) | (hi >>> (32 - rr))) >>> 0;
+              hi = ((hi << rr) | (lo >>> (32 - rr))) >>> 0;
+              lo = nlo;
+            }
+          } else if (r > 0) {
+            const nlo = ((lo << r) | (hi >>> (32 - r))) >>> 0;
+            hi = ((hi << r) | (lo >>> (32 - r))) >>> 0;
+            lo = nlo;
+          }
+          bl[dst] = lo;
+          bh[dst] = hi;
+        }
+      }
+      // chi
+      for (let y = 0; y < 25; y += 5) {
+        for (let x = 0; x < 5; x++) {
+          const i0 = y + x, i1 = y + ((x + 1) % 5), i2 = y + ((x + 2) % 5);
+          xl[i0] = (bl[i0] ^ ((~bl[i1] >>> 0) & bl[i2])) >>> 0;
+          xh[i0] = (bh[i0] ^ ((~bh[i1] >>> 0) & bh[i2])) >>> 0;
+        }
+      }
+      // iota
+      xl[0] = (xl[0] ^ RC12_PAIRS[round][0]) >>> 0;
+      xh[0] = (xh[0] ^ RC12_PAIRS[round][1]) >>> 0;
+    }
+    for (let i = 0; i < 25; i++) {
+      a[i] = BigInt(xl[i]) | (BigInt(xh[i]) << 32n);
     }
   }
 
@@ -835,6 +835,891 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Incremental TurboSHAKE256 hasher + rejection-sampled field streams.
+  // Bit-exact port of hfhss crates/dark-pouw/src/xof.rs (Ts / FieldStream):
+  // every absorb order, the domain byte at `pos`, the 0x80 pad at RATE-1 and the
+  // squeeze order match, so browser-side derivations equal the Rust ones.
+  // ---------------------------------------------------------------------------
+  class TsHash {
+    constructor(domain) {
+      this.st = new Array(25).fill(0n);
+      this.pos = 0;
+      this.domain = domain;
+    }
+    absorb(bytes) {
+      for (let i = 0; i < bytes.length; i++) {
+        this.st[this.pos >> 3] ^= BigInt(bytes[i]) << BigInt((this.pos & 7) * 8);
+        this.pos++;
+        if (this.pos === TS_RATE) {
+          keccakP12(this.st);
+          this.pos = 0;
+        }
+      }
+      return this;
+    }
+    absorbU32(x) { return this.absorb(u32LE(x)); }
+    absorbU64(x) { return this.absorb(u64LE(x)); }
+    finalize() {
+      this.st[this.pos >> 3] ^= BigInt(this.domain) << BigInt((this.pos & 7) * 8);
+      this.st[(TS_RATE - 1) >> 3] ^= 0x80n << BigInt(((TS_RATE - 1) & 7) * 8);
+      keccakP12(this.st);
+      this.pos = TS_RATE; // frozen
+      return this.st;
+    }
+    digest() {
+      const st = this.finalize();
+      const out = new Uint8Array(32);
+      for (let i = 0; i < 32; i++) out[i] = Number((st[i >> 3] >> BigInt((i & 7) * 8)) & 0xffn);
+      return out;
+    }
+    reader() {
+      const st = Array.from(this.finalize());
+      return new FieldStream(st);
+    }
+  }
+
+  class FieldStream {
+    constructor(st) {
+      this.st = st;
+      this.buf = new Uint8Array(TS_RATE);
+      for (let i = 0; i < TS_RATE; i++) this.buf[i] = Number((st[i >> 3] >> BigInt((i & 7) * 8)) & 0xffn);
+      this.pos = 0;
+    }
+    nextByte() {
+      if (this.pos === TS_RATE) {
+        keccakP12(this.st);
+        for (let i = 0; i < TS_RATE; i++) this.buf[i] = Number((this.st[i >> 3] >> BigInt((i & 7) * 8)) & 0xffn);
+        this.pos = 0;
+      }
+      return this.buf[this.pos++];
+    }
+    nextMod(p) {
+      for (;;) {
+        const b = this.nextByte();
+        if (b < p) return b;
+      }
+    }
+    nextU64() {
+      let v = 0n;
+      for (let i = 0; i < 8; i++) v |= BigInt(this.nextByte()) << BigInt(i * 8);
+      return v;
+    }
+    nextBelow(q) {
+      // Rust: mask = q.checked_next_power_of_two() - 1 (bit-tight rejection, same stream draws).
+      const bits = BigInt(q.toString(2).length);
+      const mask = (q & (q - 1n)) === 0n ? q - 1n : (1n << bits) - 1n;
+      for (;;) {
+        const x = this.nextU64() & mask;
+        if (x < q) return x;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Zero-Custodian Dark-PoUW (browser port of hfhss crates/dark-pouw/src/
+  // zero_custodian_pouw.rs + the q5-lift / mask settlements of proof_freivalds.rs
+  // and bonsai_ternary_pouw.rs). One client, one untrusted miner, no committee:
+  // the mask ciphertexts are constant-term RLWE over R_q = Z_q[X]/(X^n+1), both
+  // settlement checks run on public values BEFORE sk_RLWE is read (the
+  // verify-before-decrypt order that answers ePrint 2026/3039 selective-failure
+  // adversaries), and only then is X*W recovered exactly.
+  // ---------------------------------------------------------------------------
+  const ZC = {};
+  ZC.Q5 = 251n * 241n * 239n * 233n * 229n; // 771,400,770,593 (~2^39.489)
+  ZC.H5 = (ZC.Q5 - 1n) / 2n;
+  ZC.RLWE_COFACTOR = 333n;
+  ZC.Q_RLWE = 1n + 8192n * ZC.RLWE_COFACTOR * ZC.Q5; // 61-bit NTT prime, = 1 mod 8192 and mod Q5
+  ZC.DELTA_RLWE = (ZC.Q_RLWE - 1n) / ZC.Q5; // = 8192*333 = 2,727,936; DELTA_RLWE*Q5 = Q_RLWE-1
+  ZC.GADGET_T = 5; // signed base-2^8 digits of a centered Q5 residue
+  ZC.RLWE_ERR_BITS = 13;
+  ZC.SESSION_COLUMN_CAP = 1n << 24n;
+  ZC.FAIL_LOG2_MAX = -64.0;
+  ZC.P61 = (1n << 61n) - (1n << 54n) + 1n; // Goldilocks prime (hfhss field61)
+  ZC.M61 = (1n << 61n) - 1n; // Mersenne prime, the dual white-box leg
+  ZC.MASK_PROBES = 3;
+
+  const mq = (a, b) => (a * b) % ZC.Q_RLWE;
+  const addq = (a, b) => { const s = a + b; return s >= ZC.Q_RLWE ? s - ZC.Q_RLWE : s; };
+  const subq = (a, b) => (a >= b ? a - b : a + ZC.Q_RLWE - b);
+  const resQ = (v) => (v >= 0n ? v % ZC.Q_RLWE : ZC.Q_RLWE - ((-v) % ZC.Q_RLWE));
+  const centerQ5 = (v) => (v > ZC.H5 ? v - ZC.Q5 : v); // v in [0, Q5)
+  const modQ5 = (v) => ((v % ZC.Q5) + ZC.Q5) % ZC.Q5;
+  const smallRes = (a, p) => ((a % p) + p) % p; // |a| < p
+  const resP = (x, p) => ((x % p) + p) % p; // any |x| (BigInt)
+
+  // Negacyclic NTT of Z_q[X]/(X^n+1) with the same root and slot order as Rust:
+  // psi = the first g^(exp) of g = 2,3,... whose order is exactly 2n; slot i is
+  // the value at psi^(2*bitrev(i)+1). Butterflies are the Rust ones, plain BigInt.
+  class NegacyclicNtt {
+    constructor(n) {
+      if (n < 2 || (n & (n - 1)) !== 0) throw new Error("ring degree must be a power of two");
+      const exp = (ZC.Q_RLWE - 1n) / BigInt(2 * n);
+      const powQ = (b, e) => { let r = 1n; b %= ZC.Q_RLWE; while (e > 0n) { if (e & 1n) r = mq(r, b); b = mq(b, b); e >>= 1n; } return r; };
+      let psi = null;
+      for (let g = 2n; g < 1000n; g++) {
+        const cand = powQ(g, exp);
+        if (powQ(cand, BigInt(n)) === ZC.Q_RLWE - 1n) { psi = cand; break; }
+      }
+      if (psi === null) throw new Error("no 2n-th root found");
+      const psiInv = powQ(psi, ZC.Q_RLWE - 2n);
+      const bits = Math.log2(n);
+      const bitrev = (i) => { let r = 0; for (let b = 0; b < bits; b++) r = (r << 1) | ((i >> b) & 1); return r; };
+      const table = (root) => {
+        const pows = new Array(n).fill(1n);
+        for (let i = 1; i < n; i++) pows[i] = mq(pows[i - 1], root);
+        const rev = new Array(n);
+        for (let i = 0; i < n; i++) rev[i] = pows[bitrev(i)];
+        return rev;
+      };
+      this.n = n;
+      this.psiRev = table(psi);
+      this.psiInvRev = table(psiInv);
+      this.nInv = powQ(BigInt(n), ZC.Q_RLWE - 2n);
+    }
+    forward(a) {
+      const n = this.n;
+      let t = n, m = 1;
+      while (m < n) {
+        t >>= 1;
+        for (let i = 0; i < m; i++) {
+          const w = this.psiRev[m + i];
+          const base = 2 * i * t;
+          for (let k = 0; k < t; k++) {
+            const v = mq(a[base + t + k], w);
+            const x = a[base + k];
+            a[base + k] = addq(x, v);
+            a[base + t + k] = subq(x, v);
+          }
+        }
+        m <<= 1;
+      }
+    }
+    inverse(a) {
+      const n = this.n;
+      let t = 1, m = n;
+      while (m > 1) {
+        const h = m >> 1;
+        for (let i = 0; i < h; i++) {
+          const w = this.psiInvRev[h + i];
+          const base = 2 * i * t;
+          for (let k = 0; k < t; k++) {
+            const u = a[base + k], v = a[base + t + k];
+            a[base + k] = addq(u, v);
+            a[base + t + k] = mq(subq(u, v), w);
+          }
+        }
+        t <<= 1;
+        m = h;
+      }
+      for (let i = 0; i < n; i++) a[i] = mq(a[i], this.nInv);
+    }
+  }
+
+  // The five signed base-2^8 digits of |v| <= H5: v = sum_k digit[k]*2^(8k), each in [-128,127].
+  function zcSignedDigits(v) {
+    let rem = v;
+    const out = new Array(ZC.GADGET_T).fill(0);
+    for (let k = 0; k < ZC.GADGET_T; k++) {
+      out[k] = Number(BigInt.asIntN(8, rem & 0xffn));
+      rem = (rem - BigInt(out[k])) >> 8n;
+    }
+    return out;
+  }
+
+  function zcAbsorbParams(h, params) {
+    h.absorbU64(BigInt(params.d)).absorbU64(BigInt(params.ringN)).absorbU64(BigInt(ZC.GADGET_T));
+    h.absorbU64(ZC.Q_RLWE).absorbU64(ZC.Q5).absorbU32(ZC.RLWE_ERR_BITS).absorb(new Uint8Array([params.production ? 1 : 0]));
+  }
+
+  // Public A in Z_{Q5}^{d x k}, row-major (expand_lwe_a).
+  function zcExpandLweA(seed, layer, d, k) {
+    const a = new Array(d * k).fill(0n);
+    for (let row = 0; row < d; row++) {
+      const h = new TsHash(0x15);
+      h.absorb(seed).absorb(asciiBytes("dark-pouw/zc/lwe-a/v1"));
+      h.absorbU64(BigInt(layer)).absorbU64(BigInt(d)).absorbU64(BigInt(k)).absorbU64(BigInt(row));
+      const st = h.reader();
+      for (let j = 0; j < k; j++) a[row * k + j] = st.nextBelow(ZC.Q5);
+    }
+    return a;
+  }
+
+  // Public a^ component of ciphertext (m, r) directly in the NTT domain (expand_rlwe_a).
+  function zcExpandRlweA(seed, params, m, r, out) {
+    const h = new TsHash(0x15);
+    h.absorb(seed).absorb(asciiBytes("dark-pouw/zc/rlwe-a/v1"));
+    zcAbsorbParams(h, params);
+    h.absorbU64(BigInt(m)).absorbU64(BigInt(r));
+    const st = h.reader();
+    for (let i = 0; i < params.ringN; i++) out[i] = st.nextBelow(ZC.Q_RLWE);
+  }
+
+  // Tree digests of settlement operands (proof_freivalds.rs): entries < 2^16 per
+  // leaf, 512-entry pack writes 8 LE bytes at `width`-byte stride (spill overwritten).
+  const OPERAND_LEAF_ENTRIES = 1 << 16;
+  const OPERAND_PACK = 512;
+  function operandWidth(absMax) {
+    // Rust: bits = 64 - abs_max.leading_zeros() + 1 (= significant bits + 1).
+    const bits = (absMax <= 0n ? 0 : absMax.toString(2).length) + 1;
+    return Math.min(8, Math.max(1, Math.ceil(bits / 8)));
+  }
+  function leSigned(v, len) {
+    let x = v >= 0n ? v : (1n << BigInt(len * 8)) + v;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) { out[i] = Number(x & 0xffn); x >>= 8n; }
+    return out;
+  }
+  // Digests are pure functions of their (immutable-during-a-session) operands:
+  // memoize per array identity so a repeated settlement does not re-hash unchanged weights.
+  const DIGEST_MEMO = new WeakMap();
+  // Number->BigInt conversion memo (the same weight arrays settle once per response).
+  const WORDS_MEMO = new WeakMap();
+  function bigIntWords(arr) {
+    if (typeof arr[0] === "bigint") return arr;
+    let cached = WORDS_MEMO.get(arr);
+    if (!cached) { cached = arr.map(BigInt); WORDS_MEMO.set(arr, cached); }
+    return cached;
+  }
+  function operandDigest(tag, words, rows, cols, width) {
+    const memoKey = words;
+    let memo = DIGEST_MEMO.get(memoKey);
+    if (!memo) { memo = new Map(); DIGEST_MEMO.set(memoKey, memo); }
+    const ck = tag + ":" + rows + ":" + cols + ":" + width;
+    if (memo.has(ck)) return memo.get(ck);
+    const leaves = [];
+    const leafCount = Math.ceil(words.length / OPERAND_LEAF_ENTRIES);
+    for (let li = 0; li < leafCount; li++) {
+      const chunk = words.slice(li * OPERAND_LEAF_ENTRIES, Math.min((li + 1) * OPERAND_LEAF_ENTRIES, words.length));
+      const h = new TsHash(0x14);
+      h.absorb(asciiBytes("dark-pouw/operand-leaf/v1")).absorb(new Uint8Array([tag])).absorbU64(BigInt(li));
+      const buf = new Uint8Array(chunk.length * width + 8);
+      for (let i = 0; i < chunk.length; i++) buf.set(leSigned(chunk[i], 8), i * width);
+      h.absorb(buf.subarray(0, chunk.length * width));
+      leaves.push(h.digest());
+    }
+    const h = new TsHash(0x14);
+    h.absorb(asciiBytes("dark-pouv/operand/v1")).absorb(new Uint8Array([tag, width])).absorbU64(BigInt(rows)).absorbU64(BigInt(cols));
+    for (const dg of leaves) h.absorb(dg);
+    const out = h.digest();
+    memo.set(ck, out);
+    return out;
+  }
+  function signedOperandDigest(a, rows, cols, absMax) {
+    return operandDigest(0x41 /* 'A' */, bigIntWords(a), rows, cols, operandWidth(absMax));
+  }
+  function weightDigestI8(wNum, rows, cols) {
+    return operandDigest(0x57 /* 'W' */, bigIntWords(wNum), rows, cols, 1);
+  }
+
+  // Exact integer A*W over Z for centered BigInt |a| <= H5 and int weights, then
+  // the centered split prod = y + Q5*z (q5_product).
+  function exactIntGemm(a, wNum, rows, k, n) {
+    const w = bigIntWords(wNum);
+    const out = new Array(rows * n).fill(0n);
+    for (let i = 0; i < rows; i++) {
+      for (let kk = 0; kk < k; kk++) {
+        const av = a[i * k + kk];
+        if (av === 0n) continue;
+        const off = kk * n;
+        for (let j = 0; j < n; j++) out[i * n + j] += av * w[off + j];
+      }
+    }
+    return out;
+  }
+  function colL1MaxOf(w, k, n) {
+    const l1 = new Array(n).fill(0n);
+    for (let kk = 0; kk < k; kk++) for (let j = 0; j < n; j++) l1[j] += BigInt(Math.abs(w[kk * n + j]));
+    return l1.reduce((m, v) => (v > m ? v : m), 0n);
+  }
+  function q5Product(leftC, rows, w, k, n) {
+    const prod = exactIntGemm(leftC, w, rows, k, n);
+    const y5 = new Array(prod.length).fill(0n);
+    const z = new Array(prod.length).fill(0n);
+    for (let i = 0; i < prod.length; i++) {
+      y5[i] = centerQ5(modQ5(prod[i]));
+      z[i] = (prod[i] - y5[i]) / ZC.Q5;
+    }
+    return { y5, z };
+  }
+
+  function absorbU64Matrix(h, vals) {
+    const buf = new Uint8Array(512 * 8);
+    for (let off = 0; off < vals.length; off += 512) {
+      const chunk = Math.min(512, vals.length - off);
+      for (let i = 0; i < chunk; i++) {
+        let x = vals[off + i];
+        const base = i * 8;
+        for (let b = 0; b < 8; b++) { buf[base + b] = Number(x & 0xffn); x >>= 8n; }
+      }
+      h.absorb(buf.subarray(0, chunk * 8));
+    }
+  }
+
+  // Public Q5-lift settlement of B_c*W = Y5 + Q5*Z over Z: hard range checks, then
+  // dual white-box Freivalds over p61 (one B61Ext5 = 5 base probes) AND M61
+  // (three GF(M61) probes), all Fiat-Shamir hashed from the statement and all of
+  // (Y5, Z). Returns the settled statement on success (settle_q5_lift).
+  function settleQ5Lift(bC, w, k, n, y5, z, rows, context) {
+    if (bC.length !== rows * k || y5.length !== rows * n || z.length !== rows * n || w.length !== k * n) return null;
+    if (w.some((v) => v === -128) || bC.some((v) => v > ZC.H5 || v < -ZC.H5) || y5.some((v) => v > ZC.H5 || v < -ZC.H5)) return null;
+    const l1 = colL1MaxOf(w, k, n);
+    const zMax = (ZC.H5 * (l1 + 1n)) / ZC.Q5 + 1n;
+    if (z.some((v) => (v < 0n ? -v : v) > zMax)) return null;
+    const totalBound = ZC.H5 * l1 + ZC.H5 + ZC.Q5 * zMax;
+    if (totalBound * 2n >= ZC.P61 * ZC.M61) return null;
+    const aDigest = signedOperandDigest(bC, rows, k, ZC.H5);
+    const wDigest = weightDigestI8(w, k, n);
+    const h = new TsHash(0x14);
+    h.absorb(asciiBytes("dark-pouw/q5-lift-settlement/v2")).absorb(context).absorb(aDigest).absorb(wDigest);
+    h.absorbU64(BigInt(rows)).absorbU64(BigInt(k)).absorbU64(BigInt(n)).absorbU64(ZC.Q5).absorbU64(zMax);
+    {
+      const buf = new Uint8Array(512 * 12);
+      for (let off = 0; off < y5.length; off += 512) {
+        const cnt = Math.min(512, y5.length - off);
+        for (let i = 0; i < cnt; i++) {
+          buf.set(leSigned(y5[off + i], 8), i * 12);
+          buf.set(leSigned(z[off + i], 4), i * 12 + 8);
+        }
+        h.absorb(buf.subarray(0, cnt * 12));
+      }
+    }
+    const rd = h.reader();
+    const vP = [], vM = [];
+    for (let j = 0; j < n; j++) vP.push([rd.nextBelow(ZC.P61), rd.nextBelow(ZC.P61), rd.nextBelow(ZC.P61), rd.nextBelow(ZC.P61), rd.nextBelow(ZC.P61)]);
+    for (let j = 0; j < n; j++) vM.push([rd.nextBelow(ZC.M61), rd.nextBelow(ZC.M61), rd.nextBelow(ZC.M61)]);
+    // W*v legs (Ext5 legs are coordinatewise: only add and scale_base are used).
+    // Products accumulate unreduced (|sum| stays far below BigInt precision, the same
+    // lazy-limb strategy as proof_freivalds.rs) and reduce once per output.
+    const wvP = new Array(k), wvM = new Array(k);
+    for (let kk = 0; kk < k; kk++) {
+      const p = [0n, 0n, 0n, 0n, 0n], m = [0n, 0n, 0n, 0n];
+      for (let j = 0; j < n; j++) {
+        const wj = BigInt(w[kk * n + j]);
+        if (wj === 0n) continue;
+        const vp = vP[j], vm = vM[j];
+        p[0] += wj * vp[0]; p[1] += wj * vp[1]; p[2] += wj * vp[2]; p[3] += wj * vp[3]; p[4] += wj * vp[4];
+        m[0] += wj * vm[0]; m[1] += wj * vm[1]; m[2] += wj * vm[2];
+      }
+      for (let l = 0; l < 5; l++) p[l] = resP(p[l], ZC.P61);
+      for (let l = 0; l < 3; l++) m[l] = resP(m[l], ZC.M61);
+      wvP[kk] = p; wvM[kk] = m;
+    }
+    for (let t = 0; t < rows; t++) {
+      const lhsP = [0n, 0n, 0n, 0n, 0n], rhsP = [0n, 0n, 0n, 0n, 0n];
+      const lhsM = [0n, 0n, 0n], rhsM = [0n, 0n, 0n];
+      for (let kk = 0; kk < k; kk++) {
+        const b = bC[t * k + kk];
+        if (b === 0n) continue;
+        const wp = wvP[kk], wm = wvM[kk];
+        lhsP[0] += b * wp[0]; lhsP[1] += b * wp[1]; lhsP[2] += b * wp[2]; lhsP[3] += b * wp[3]; lhsP[4] += b * wp[4];
+        lhsM[0] += b * wm[0]; lhsM[1] += b * wm[1]; lhsM[2] += b * wm[2];
+      }
+      for (let j = 0; j < n; j++) {
+        const x = y5[t * n + j] + ZC.Q5 * z[t * n + j];
+        if (x === 0n) continue;
+        const vp = vP[j], vm = vM[j];
+        rhsP[0] += x * vp[0]; rhsP[1] += x * vp[1]; rhsP[2] += x * vp[2]; rhsP[3] += x * vp[3]; rhsP[4] += x * vp[4];
+        rhsM[0] += x * vm[0]; rhsM[1] += x * vm[1]; rhsM[2] += x * vm[2];
+      }
+      // Centered left operand: reduce the signed accumulations to residues.
+      for (let l = 0; l < 5; l++) { lhsP[l] = resP(lhsP[l], ZC.P61); rhsP[l] = resP(rhsP[l], ZC.P61); }
+      for (let l = 0; l < 3; l++) { lhsM[l] = resP(lhsM[l], ZC.M61); rhsM[l] = resP(rhsM[l], ZC.M61); }
+      if (lhsP.some((v, l) => v !== rhsP[l]) || lhsM.some((v, l) => v !== rhsM[l])) return null;
+    }
+    return { relation: "Q5Lift", m: rows, k, n, aAbsMax: ZC.H5, aDigest, wDigest, context, value: y5 };
+  }
+
+  // Digest of one uploaded ciphertext polynomial / one row (ct_leaf_digest, ct_row_digest).
+  function zcCtLeafDigest(m, r, poly) {
+    const h = new TsHash(0x14);
+    h.absorb(asciiBytes("dark-pouw/zc/ct-leaf/v1")).absorbU64(BigInt(m)).absorbU64(BigInt(r));
+    absorbU64Matrix(h, poly);
+    return h.digest();
+  }
+  function zcUploadRowDigest(params, m, row) {
+    const n = params.ringN;
+    const leaves = [];
+    for (let r = 0; r < params.ctPerRow; r++) leaves.push(zcCtLeafDigest(m, r, row.slice(r * n, (r + 1) * n)));
+    const h = new TsHash(0x14);
+    h.absorb(asciiBytes("dark-pouw/zc/ct-row/v1")).absorbU64(BigInt(m)).absorbU64(BigInt(leaves.length));
+    for (const dg of leaves) h.absorb(dg);
+    return h.digest();
+  }
+
+  // Hint (ZcHintNtt): the settled H = A*W mod Q5 as digit polynomials in the NTT
+  // domain, laid out [block j][r = d*5 + k][slot i].
+  function zcSetupContext(seed, layer, params, k, nCols) {
+    const h = new TsHash(0x14);
+    h.absorb(asciiBytes("dark-pouw/zc/setup/v1")).absorb(seed).absorbU64(BigInt(layer));
+    zcAbsorbParams(h, params);
+    h.absorbU64(BigInt(k)).absorbU64(BigInt(nCols));
+    return h.digest();
+  }
+
+  function zcSetup(params, seed, layer, w, k, nCols) {
+    const ntt = new NegacyclicNtt(params.ringN);
+    const n = params.ringN, d = params.d;
+    const aC = zcExpandLweA(seed, layer, d, k).map(centerQ5);
+    const { y5: hC, z } = q5Product(aC, d, w, k, nCols); // H = A*W mod Q5 (centered) + lift
+    const settled = settleQ5Lift(aC, w, k, nCols, hC, z, d, zcSetupContext(seed, layer, params, k, nCols));
+    if (!settled) throw new Error("setup settlement failed");
+    const blocks = Math.ceil(nCols / n);
+    const rowLen = params.ctPerRow * n;
+    const data = new Array(blocks * rowLen).fill(0n);
+    for (let idx = 0; idx < blocks * d; idx++) {
+      const j = Math.floor(idx / d), dd = idx % d;
+      const cols = Math.min(nCols - j * n, n);
+      const base = idx * ZC.GADGET_T * n;
+      for (let u = 0; u < cols; u++) {
+        const digits = zcSignedDigits(hC[dd * nCols + j * n + u]);
+        for (let kk = 0; kk < ZC.GADGET_T; kk++) data[base + kk * n + u] = resQ(BigInt(digits[kk]));
+      }
+      for (let kk = 0; kk < ZC.GADGET_T; kk++) {
+        const poly = data.slice(base + kk * n, base + (kk + 1) * n);
+        ntt.forward(poly);
+        for (let i = 0; i < n; i++) data[base + kk * n + i] = poly[i];
+      }
+    }
+    const wDigest = weightDigestI8(w, k, nCols);
+    const hd = new TsHash(0x14);
+    hd.absorb(asciiBytes("dark-pouw/zc/hint/v1")).absorb(seed).absorbU64(BigInt(layer));
+    zcAbsorbParams(hd, params);
+    hd.absorbU64(BigInt(k)).absorbU64(BigInt(nCols)).absorb(wDigest).absorb(signedOperandDigest(hC, d, nCols, ZC.H5));
+    return { params, seed, layer, k, nCols, data, blocks, ntt, digest: hd.digest(), wDigest, hintC: hC };
+  }
+
+  // Layer record (ZcLayerParams::derive): smallest Delta whose quarter holds both
+  // the LWE noise tail (Bernstein) and the mask error bound.
+  function lweNoiseTailLog2(l2sq, wmax, tau) {
+    const v = 0.5 * Number(l2sq);
+    return 1.0 - (tau * tau) / (2.0 * (v + wmax * tau / 3.0)) / Math.LN2;
+  }
+  function zcMaskErrorBound(params, entries) {
+    const l2 = params.ctPerRow * params.ringN * (128 * 128);
+    const bits = 1.0 - ZC.FAIL_LOG2_MAX + Math.log2(Math.max(1, entries));
+    const tau = (1 << ZC.RLWE_ERR_BITS) * Math.sqrt(2.0 * l2 * Math.LN2 * bits);
+    const rho = BigInt(Math.ceil(tau)) + BigInt(params.d) + 2n;
+    return rho / ZC.DELTA_RLWE + 1n;
+  }
+  function zcDeriveLayerParams(hint, w, k, nCols, maxRows) {
+    const n = nCols;
+    const l1 = new Array(n).fill(0n), l2 = new Array(n).fill(0n);
+    let wmax = 0;
+    for (let kk = 0; kk < k; kk++) {
+      for (let j = 0; j < n; j++) {
+        const a = BigInt(Math.abs(w[kk * n + j]));
+        l1[j] += a; l2[j] += a * a;
+        if (a > wmax) wmax = Number(a);
+      }
+    }
+    const colL1 = l1.reduce((m, v) => (v > m ? v : m), 0n);
+    const colL2sq = l2.reduce((m, v) => (v > m ? v : m), 0n);
+    const entries = maxRows * nCols;
+    const eps = zcMaskErrorBound(hint.params, entries);
+    for (let deltaBits = 4; deltaBits <= 36; deltaBits++) {
+      const delta = 1n << BigInt(deltaBits);
+      const tail = lweNoiseTailLog2(colL2sq, wmax, Number(delta / 4n - 1n)) + Math.log2(entries);
+      if (tail <= ZC.FAIL_LOG2_MAX && eps <= delta / 4n) {
+        const msgAbsMax = (ZC.H5 - delta / 2n) / delta - 1n;
+        if (msgAbsMax < 1n) return null;
+        const layerParams = {
+          params: hint.params, seed: hint.seed, layer: hint.layer, k, nCols: n,
+          deltaBits, msgAbsMax, colL1Max: colL1, colL2sqMax: colL2sq, maxRows,
+          wDigest: hint.wDigest, hintDigest: hint.digest, delta,
+        };
+        let h = new TsHash(0x14);
+        h.absorb(asciiBytes("dark-pouv/zc/layer/v1")).absorb(hint.seed).absorbU64(BigInt(hint.layer));
+        zcAbsorbParams(h, hint.params);
+        h.absorbU64(BigInt(k)).absorbU64(BigInt(n)).absorbU32(deltaBits).absorbU64(msgAbsMax);
+        h.absorbU64(colL1).absorbU64(colL2sq).absorbU64(BigInt(maxRows));
+        h.absorb(hint.wDigest).absorb(hint.digest);
+        layerParams.digest = h.digest();
+        layerParams.queryContext = (rows) => {
+          let q = new TsHash(0x14);
+          q.absorb(asciiBytes("dark-pouv/zc/query/v1")).absorb(layerParams.digest).absorbU64(BigInt(rows));
+          return q.digest();
+        };
+        layerParams.xAbsMax = colL1 === 0n ? 127n : (msgAbsMax / colL1 > 127n ? 127n : msgAbsMax / colL1);
+        return layerParams;
+      }
+    }
+    return null;
+  }
+
+  // Public mask settlement (settle_mask): for every row m, both components of the
+  // output ciphertext are the slotwise products of the public a^ (from the seed)
+  // and of the uploaded b^ rows (bound by their digests) against the settled
+  // hint. Three probes v in Z_q^blocks are Fiat-Shamir hashed from the statement
+  // and all of (a', b*): a wrong slot of a wrong row survives one probe with
+  // probability 1/q (~2^-61), three probes => q^-3 < 2^-182 per slot.
+  function zcSettleMask(hint, rows, bHatDigests, bHatRowFn, aPrime, bStar, context, cache) {
+    const p = hint.params;
+    const n = p.ringN, blocks = hint.blocks, ctPerRow = p.ctPerRow;
+    if (rows === 0 || bHatDigests.length !== rows || aPrime.length !== rows * blocks * n || bStar.length !== rows * blocks * n) return null;
+    if (aPrime.some((x) => x >= ZC.Q_RLWE) || bStar.some((x) => x >= ZC.Q_RLWE)) return null;
+    const h = new TsHash(0x14);
+    h.absorb(asciiBytes("dark-pouw/zc/mask-settlement/v1")).absorb(context).absorb(hint.seed).absorb(hint.digest);
+    zcAbsorbParams(h, p);
+    h.absorbU64(BigInt(rows)).absorbU64(BigInt(blocks));
+    for (const dg of bHatDigests) h.absorb(dg);
+    absorbU64Matrix(h, aPrime);
+    absorbU64Matrix(h, bStar);
+    const rd = h.reader();
+    const v = [];
+    for (let i = 0; i < ZC.MASK_PROBES * blocks; i++) v.push(rd.nextBelow(ZC.Q_RLWE));
+    const rowLen = ctPerRow * n;
+    const cacheHit = cache && cache.probes === v;
+
+    // The uploaded rows must hash to the stated digests — the upload is fixed for the
+    // whole session (ZcSession::new precomputes its row digests), so verify once per cache.
+    if (!cache || cache.digestOk !== true) {
+      const probe = new Array(n).fill(0n);
+      for (let m = 0; m < rows; m++) {
+        const leaves = [];
+        for (let r = 0; r < ctPerRow; r++) {
+          bHatRowFn(m, r, probe);
+          if (probe.some((x) => x >= ZC.Q_RLWE)) return null;
+          leaves.push(zcCtLeafDigest(m, r, probe));
+        }
+        const hh = new TsHash(0x14);
+        hh.absorb(asciiBytes("dark-pouw/zc/ct-row/v1")).absorbU64(BigInt(m)).absorbU64(BigInt(leaves.length));
+        for (const dg of leaves) hh.absorb(dg);
+        if (!bytesEq(hh.digest(), bHatDigests[m])) return null;
+      }
+      if (cache) cache.digestOk = true;
+    }
+
+    // hv[l][r][i] = sum_j H^[j][r][i] * v[l][j] and lhs[.][m][l][i] = sum_r ct[r][i]*hv[l][r][i]:
+    // functions of (hint, probes, public a^, session upload) — none of the response.
+    let hv, lhs;
+    if (cacheHit) {
+      hv = cache.hv;
+      lhs = cache.lhs;
+    } else {
+      // Lazy limbs: accumulate raw products (< 2^127 for demo shapes) and reduce once.
+      hv = new Array(ZC.MASK_PROBES * ctPerRow * n).fill(0n);
+      for (let l = 0; l < ZC.MASK_PROBES; l++) {
+        const dstBase = l * ctPerRow * n;
+        for (let j = 0; j < blocks; j++) {
+          const vj = v[l * blocks + j];
+          const hBase = j * rowLen;
+          for (let idx = 0; idx < rowLen; idx++) hv[dstBase + idx] += hint.data[hBase + idx] * vj;
+        }
+        for (let idx = 0; idx < rowLen; idx++) hv[dstBase + idx] %= ZC.Q_RLWE;
+      }
+      // The public a^ polynomials are seed-derived (response-independent): expand once per session.
+      let aPolys = cache && cache.aPolys;
+      if (!aPolys) {
+        aPolys = new Array(rows * ctPerRow);
+        for (let m = 0; m < rows; m++) {
+          for (let r = 0; r < ctPerRow; r++) {
+            const poly = new Array(n).fill(0n);
+            zcExpandRlweA(hint.seed, p, m, r, poly);
+            aPolys[m * ctPerRow + r] = poly;
+          }
+        }
+        if (cache) cache.aPolys = aPolys;
+      }
+      lhs = new Array(2 * rows * ZC.MASK_PROBES * n).fill(0n);
+      const poly = new Array(n).fill(0n);
+      for (let m = 0; m < rows; m++) {
+        for (let comp = 0; comp < 2; comp++) {
+          for (let r = 0; r < ctPerRow; r++) {
+            if (comp === 0) {
+              const ap = aPolys[m * ctPerRow + r];
+              for (let i = 0; i < n; i++) poly[i] = ap[i];
+            } else {
+              bHatRowFn(m, r, poly);
+            }
+            for (let l = 0; l < ZC.MASK_PROBES; l++) {
+              const base = ((m * 2 + comp) * ZC.MASK_PROBES + l) * n;
+              const hvBase = l * ctPerRow * n + r * n;
+              for (let i = 0; i < n; i++) lhs[base + i] += poly[i] * hv[hvBase + i];
+            }
+          }
+        }
+      }
+      for (let i = 0; i < lhs.length; i++) lhs[i] %= ZC.Q_RLWE;
+      if (cache) { cache.probes = v; cache.hv = hv; cache.lhs = lhs; }
+    }
+
+    // rhs and equality: sum_j out[m][j][i] * v[l][j] == lhs, for a' AND b*.
+    for (let m = 0; m < rows; m++) {
+      for (let comp = 0; comp < 2; comp++) {
+        const out = comp === 0 ? aPrime : bStar;
+        for (let l = 0; l < ZC.MASK_PROBES; l++) {
+          const base = ((m * 2 + comp) * ZC.MASK_PROBES + l) * n;
+          const vl = v.slice(l * blocks, l * blocks + blocks);
+          for (let i = 0; i < n; i++) {
+            let rhs = 0n;
+            for (let j = 0; j < blocks; j++) rhs += out[(m * blocks + j) * n + i] * vl[j];
+            if (rhs % ZC.Q_RLWE !== lhs[base + i]) return null;
+          }
+        }
+      }
+    }
+    return { aPrime, bStar, params: p, seed: hint.seed, hintDigest: hint.digest, rows, bHatDigests, context };
+  }
+
+  // One client session: secret S (rows x d ternary), an independent RLWE key, and
+  // the row digests of its upload. verify_and_decrypt runs BOTH settlements on
+  // public values before decrypt() reads sk — tracked by skDecryptions.
+  function zcNewSession(params, seed, rows, entropyBase32) {
+    const ntt = new NegacyclicNtt(params.ringN);
+    let kh = new TsHash(0x17);
+    kh.absorbU64(BigInt(entropyBase32.length)).absorb(entropyBase32).absorb(asciiBytes("dark-pouw/zc/session"));
+    const key = kh.digest();
+    const stream = (label) => {
+      let h = new TsHash(0x15);
+      h.absorb(key).absorb(asciiBytes(label));
+      return h.reader();
+    };
+    let st = stream("dark-pouw/zc/s/v1");
+    const s = new Array(rows * params.d).fill(0);
+    for (let i = 0; i < s.length; i++) s[i] = st.nextMod(3) - 1;
+    st = stream("dark-pouw/zc/rlwe-sk/v1");
+    const skHat = new Array(params.ringN).fill(0n);
+    for (let i = 0; i < params.ringN; i++) skHat[i] = resQ(BigInt(st.nextMod(3) - 1));
+    ntt.forward(skHat);
+    const session = {
+      params, seed, rows, key, s, skHat, ntt,
+      usedLayers: new Set(), columnsUsed: 0n,
+      skDecryptions: 0,
+      uploadRow(m) {
+        const n = params.ringN;
+        const row = new Array(params.ctPerRow * n).fill(0n);
+        for (let r = 0; r < params.ctPerRow; r++) {
+          const poly = row.slice(r * n, (r + 1) * n);
+          session.uploadPoly(m, r, poly);
+          row.splice(r * n, n, ...poly);
+        }
+        return row;
+      },
+      uploadPoly(m, r, out) {
+        const n = params.ringN;
+        const dIdx = Math.floor(r / ZC.GADGET_T), k = r % ZC.GADGET_T;
+        let h = new TsHash(0x12);
+        h.absorb(key).absorb(asciiBytes("dark-pouw/zc/rlwe-e/v1")).absorbU64(BigInt(m)).absorbU64(BigInt(r));
+        const stE = h.reader();
+        const half = 1n << BigInt(ZC.RLWE_ERR_BITS);
+        const e = new Array(n).fill(0n);
+        for (let i = 0; i < n; i++) {
+          const bits = BigInt(stE.nextByte()) | (BigInt(stE.nextByte()) << 8n);
+          e[i] = resQ((bits & 0x3fffn) - half + (bits >> 15n));
+        }
+        ntt.forward(e);
+        zcExpandRlweA(seed, params, m, r, out);
+        const msg = mq(mq(ZC.DELTA_RLWE, 1n << BigInt(8 * k)), resQ(BigInt(s[m * params.d + dIdx])));
+        for (let i = 0; i < n; i++) out[i] = addq(addq(mq(out[i], skHat[i]), e[i]), msg);
+      },
+      // X-INDEPENDENT pre-generation (delay-tolerant pipeline): the whole additive pad
+      // (-S*A + E mod Q5 per row) and the RLWE upload CT_S never touch the activation X.
+      // precomputePad() runs while the client waits on arbitrary WAN/Tor/mixnet delays;
+      // applyPad() then finishes the online query as pure integer adds (<0.1 ms).
+      precomputePad(lp) {
+        const paramsEq = lp.params.d === params.d && lp.params.ringN === params.ringN
+          && lp.params.production === params.production;
+        if (!paramsEq || !bytesEq(lp.seed, seed)) return { err: "Params" };
+        if (rows > lp.maxRows) return { err: "Shape" };
+        if (session.usedLayers.has(lp.layer)) return { err: "LayerReused" };
+        if (session.columnsUsed + BigInt(lp.k) > ZC.SESSION_COLUMN_CAP) return { err: "SampleCap" };
+        session.usedLayers.add(lp.layer);
+        session.columnsUsed += BigInt(lp.k);
+        const d = params.d, k = lp.k;
+        const a = zcExpandLweA(seed, lp.layer, d, k);
+        const b0 = new Array(rows * k).fill(0n);
+        for (let m = 0; m < rows; m++) {
+          const acc = new Array(k).fill(0n);
+          for (let dd = 0; dd < d; dd++) {
+            const sv = s[m * d + dd];
+            if (sv === 0) continue;
+            for (let j = 0; j < k; j++) acc[j] -= BigInt(sv) * a[dd * k + j];
+          }
+          let h = new TsHash(0x12);
+          h.absorb(key).absorb(asciiBytes("dark-pouw/zc/lwe-e/v1")).absorbU64(BigInt(lp.layer)).absorbU64(BigInt(m));
+          const stN = h.reader();
+          for (let j = 0; j < k; j++) {
+            const r4 = stN.nextMod(4);
+            const e = r4 === 0 ? 1n : r4 === 1 ? -1n : 0n;
+            b0[m * k + j] = modQ5(acc[j] + e);
+          }
+        }
+        return { layer: lp.layer, k, b0 };
+      },
+      // Online critical path: B = pad + Delta * X mod Q5 — one integer add per entry.
+      applyPad(pad, lp, x) {
+        if (!pad || pad.layer !== lp.layer || pad.k !== lp.k) return { err: "Params" };
+        const k = lp.k;
+        if (x.length !== rows * k) return { err: "Shape" };
+        const window = lp.msgAbsMax;
+        for (let m = 0; m < rows; m++) {
+          let sup = 0n, l2sq = 0n;
+          for (let j = 0; j < k; j++) {
+            const v = BigInt(x[m * k + j]);
+            const a = v < 0n ? -v : v;
+            if (a > sup) sup = a;
+            l2sq += v * v;
+          }
+          if (sup * lp.colL1Max > window && l2sq * lp.colL2sqMax > window * window) return { err: "MessageRange" };
+        }
+        const b = new Array(rows * k);
+        for (let i = 0; i < b.length; i++) b[i] = modQ5(pad.b0[i] + lp.delta * BigInt(x[i]));
+        return { query: { layer: lp.layer, rows, k, b }, pending: { layerDigest: lp.digest, rows, bC: b.map(centerQ5) } };
+      },
+      // Query: B = -S*A + E + Delta*X mod Q5 (ZcSession::encrypt) = precomputePad + applyPad.
+      encrypt(lp, x) {
+        const pad = session.precomputePad(lp);
+        if (pad.err) return pad;
+        return session.applyPad(pad, lp, x);
+      },
+      // White-box verify BEFORE decrypt (ZcSession::verify_and_decrypt).
+      verifyAndDecrypt(pending, lp, hint, w, aPrime, resp, cache) {
+        if (!bytesEq(hint.digest, lp.hintDigest) || !bytesEq(hint.wDigest, lp.wDigest)
+          || !bytesEq(pending.layerDigest, lp.digest) || pending.rows !== rows) return { reject: "Params" };
+        const ctx = lp.queryContext(rows);
+        const y = settleQ5Lift(pending.bC, w, lp.k, lp.nCols, resp.y5, resp.z, rows, ctx);
+        if (!y) return { reject: "Product", stage: "settle_q5_lift (dual p61 x M61 Freivalds)" };
+        const mask = zcSettleMask(hint, rows, session.uploadDigests, (m, r, out) => {
+          const row = session.upload[m];
+          const n2 = params.ringN;
+          for (let i = 0; i < n2; i++) out[i] = row[r * n2 + i];
+        }, aPrime, resp.bStar, ctx, cache);
+        if (!mask) return { reject: "Mask", stage: "settle_mask (3 x Z_q probes)" };
+        return session.decrypt(pending, lp, y, mask);
+      },
+      // Decrypt a settled answer: X*W exactly. Every binding is compared before the RLWE key is read.
+      decrypt(pending, lp, y, mask) {
+        const n = params.ringN, nCols = lp.nCols;
+        const blocks = Math.ceil(nCols / n);
+        const ctx = lp.queryContext(rows);
+        const ys = y;
+        const paramsEq = lp.params.d === params.d && lp.params.ringN === params.ringN
+          && lp.params.production === params.production && lp.params.ctPerRow === params.ctPerRow;
+        const productBound = ys.relation === "Q5Lift"
+          && ys.m === rows && ys.k === lp.k && ys.n === nCols && ys.aAbsMax === ZC.H5
+          && bytesEq(ys.wDigest, lp.wDigest)
+          && bytesEq(ys.context, ctx)
+          && bytesEq(pending.layerDigest, lp.digest)
+          && bytesEq(ys.aDigest, signedOperandDigest(pending.bC, rows, lp.k, ZC.H5));
+        const maskBound = paramsEq
+          && bytesEq(mask.seed, seed)
+          && bytesEq(mask.hintDigest, lp.hintDigest)
+          && mask.rows === rows
+          && mask.bHatDigests.every((dg, i) => bytesEq(dg, session.uploadDigests[i]))
+          && bytesEq(mask.context, ctx);
+        if (!productBound || !maskBound || !paramsEq || !bytesEq(lp.seed, seed)) return { reject: "Binding" };
+        session.skDecryptions++;
+        const y5 = ys.value;
+        const out = new Array(rows * nCols).fill(0n);
+        const delta = lp.delta, halfQ = ZC.Q_RLWE / 2n;
+        const phase = new Array(n).fill(0n);
+        for (let idx = 0; idx < rows * blocks; idx++) {
+          const m = Math.floor(idx / blocks), j = idx % blocks;
+          for (let i = 0; i < n; i++) {
+            phase[i] = subq(mask.bStar[idx * n + i], mq(mask.aPrime[idx * n + i], skHat[i]));
+          }
+          ntt.inverse(phase);
+          const cols = Math.min(nCols - j * n, n);
+          for (let u = 0; u < cols; u++) {
+            const ph = phase[u];
+            const neg = ph > halfQ;
+            const mag = neg ? ZC.Q_RLWE - ph : ph;
+            const vv = ((mag + ZC.DELTA_RLWE / 2n) / ZC.DELTA_RLWE) % ZC.Q5;
+            const sh = neg && vv !== 0n ? ZC.Q5 - vv : vv;
+            const col = j * n + u;
+            const noisy = centerQ5(modQ5(y5[m * nCols + col] + sh));
+            const num = noisy + delta / 2n;
+            out[m * nCols + col] = (num - ((num % delta) + delta) % delta) / delta;
+          }
+        }
+        return { value: out };
+      },
+    };
+    session.upload = [];
+    session.uploadDigests = [];
+    for (let m = 0; m < rows; m++) {
+      const row = session.uploadRow(m);
+      session.upload.push(row);
+      session.uploadDigests.push(zcUploadRowDigest(params, m, row));
+    }
+    return session;
+  }
+
+  // The miner's whole mask evaluation for one uploaded row (ZcHintNtt::eval_row):
+  // out[j][i] = sum_r ct[r][i] * H^[j][r][i] slotwise over Z_q.
+  function zcEvalRow(hint, ctRow) {
+    const n = hint.params.ringN;
+    const rowLen = hint.params.ctPerRow * n;
+    if (ctRow.length !== rowLen) throw new Error("ciphertext row length mismatch");
+    const out = new Array(hint.blocks * n).fill(0n);
+    for (let j = 0; j < hint.blocks; j++) {
+      const hBase = j * rowLen;
+      for (let r = 0; r < hint.params.ctPerRow; r++) {
+        for (let i = 0; i < n; i++) {
+          out[j * n + i] = addq(out[j * n + i], mq(ctRow[r * n + i], hint.data[hBase + r * n + i]));
+        }
+      }
+    }
+    return out;
+  }
+
+  // The miner's answer (ZcServerLayer::respond): Y = B*W mod Q5 with its lift,
+  // plus b* = eval(upload) for every row, plus the public a' = eval(a^).
+  function zcRespond(hint, w, lp, query, upload) {
+    const { y5, z } = q5Product(query.b.map(centerQ5), query.rows, w, lp.k, lp.nCols);
+    const ringN = lp.params.ringN;
+    const rowLen = lp.params.ctPerRow * ringN;
+    const bStar = [], aPrime = [];
+    for (let m = 0; m < query.rows; m++) {
+      bStar.push(...zcEvalRow(hint, upload.slice(m * rowLen, (m + 1) * rowLen)));
+      const aRow = new Array(rowLen).fill(0n);
+      for (let r = 0; r < lp.params.ctPerRow; r++) {
+        const poly = new Array(ringN).fill(0n);
+        zcExpandRlweA(lp.seed, lp.params, m, r, poly);
+        for (let i = 0; i < ringN; i++) aRow[r * ringN + i] = poly[i];
+      }
+      aPrime.push(...zcEvalRow(hint, aRow));
+    }
+    return { y5, z, bStar, aPrime };
+  }
+
+  // ZcParams (zero_custodian_pouw.rs): dims + derived wire-size formulas.
+  // Production profiles are standard128() = {d: 2560, ringN: 4096} and
+  // everyday80() = {d: 1536, ringN: 2048}; smaller shapes are insecure demos.
+  ZC.params = (d, ringN, production) => {
+    const p = {
+      d, ringN, production: !!production,
+      ctPerRow: d * ZC.GADGET_T,
+      blocks: (nCols) => Math.ceil(nCols / ringN),
+      uploadBytesPerRow: Math.ceil((d * ZC.GADGET_T * ringN * 61) / 8),
+      maskBytesPerRow: (nCols) => Math.ceil((Math.ceil(nCols / ringN) * ringN * 61) / 8),
+    };
+    return p;
+  };
+  ZC.TsHash = TsHash;
+  ZC._keccakP12 = keccakP12; // exposed for parity tests
+  ZC._ctLeafDigest = zcCtLeafDigest;
+  ZC.FieldStream = FieldStream;
+  ZC.NegacyclicNtt = NegacyclicNtt;
+  ZC.signedDigits = zcSignedDigits;
+  ZC.expandLweA = zcExpandLweA;
+  ZC.expandRlweA = zcExpandRlweA;
+  ZC.signedOperandDigest = signedOperandDigest;
+  ZC.weightDigestI8 = weightDigestI8;
+  ZC.exactIntGemm = exactIntGemm;
+  ZC.q5Product = q5Product;
+  ZC.settleQ5Lift = settleQ5Lift;
+  ZC.setup = zcSetup;
+  ZC.deriveLayerParams = zcDeriveLayerParams;
+  ZC.settleMask = zcSettleMask;
+  ZC.newSession = zcNewSession;
+  ZC.evalRow = zcEvalRow;
+  ZC.respond = zcRespond;
+  ZC.uploadRowDigest = zcUploadRowDigest;
+  ZC.centerQ5 = centerQ5;
+  ZC.absorbU64Matrix = absorbU64Matrix;
+
+  // ---------------------------------------------------------------------------
   // Solana PDA Derivation & Legacy Transaction Builder (Zero External SDK!)
   // ---------------------------------------------------------------------------
   const PDA_MARKER = asciiBytes("ProgramDerivedAddress");
@@ -1006,5 +1891,6 @@
     padToFixedBucket, unpadFromFixedBucket,
     findProgramAddress, buildUnsignedLegacyTx, buildSubmitPromptSolIx, buildChallengeErasureIx,
     ENVELOPE_OVERHEAD, PAD_HEADER_LEN,
+    zc: ZC,
   };
 })(typeof self !== "undefined" ? self : globalThis);
