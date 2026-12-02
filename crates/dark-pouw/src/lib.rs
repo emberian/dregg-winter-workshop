@@ -19,6 +19,8 @@
 //!   - A zero-custodian mode for open weights: public hint `A * W`, an ephemeral client secret encrypted as
 //!     constant-term RLWE messages, and two public settlements checked before the client decrypts
 //!     (`zero_custodian_pouw`).
+//!   - Two or three bilinear GLU blocks per client round trip on one server, certified exact over the integers
+//!     (`c127_glu_leapfrog`).
 
 pub mod barrett;
 pub mod bonsai_ternary_pouw;
@@ -26,6 +28,7 @@ pub mod bounty_pool;
 pub mod c127_bootstrap;
 pub mod c127_coeff_gemm;
 pub mod c127_ctct_lora;
+pub mod c127_glu_leapfrog;
 pub mod c127_gpu;
 pub mod rns_bconv;
 pub mod c127_cyclic_algebra;
