@@ -26,15 +26,20 @@ Licensed under `MIT OR Apache-2.0`.
   `slice_sound`). One program, a message parser with a SHA-256 call, is built, and the Rust
   prover proves and verifies its runs. The theorem from an accepting verifier to its semantics is open
   (`SEMANTIC_ZKVM.md` §7, §9).
-- **A passkey verifier** (`crates/panzk-passkey`, [`docs/PASSKEY.md`](docs/PASSKEY.md)). It
-  proves `Relation st` (`lean/PanZk/Passkey/Relation.lean`): an assertion passing the WebAuthn
-  L3 §7.2 checks that file keeps, signed by the key behind a public commitment. The glue is a
-  Pancake program. SHA-256, P-256 ECDSA and a clientDataJSON automaton are coprocessors.
-  `passkey_sound` (`Chain.lean`) concludes `Relation st` when the passkey's handlers (SHA-256,
-  P-256, the automaton) accept, the externalized run ends normally with result 0, and the
-  statement passes the shape and base checks the prover's statement check enforces. That the handlers accept follows from the coprocessors and wiring
-  is tested, not proved, and the proof-system links are open (`PASSKEY.md` §3, P6 and P8). It is
-  **not zero-knowledge yet**: it uses the plain spine commitment and non-hiding provers.
+- **A zero-knowledge passkey verifier** (`crates/panzk-passkey`, [`docs/PASSKEY.md`](docs/PASSKEY.md)).
+  It proves `Relation st` (`lean/PanZk/Passkey/Relation.lean`): an assertion passing the WebAuthn
+  L3 §7.2 checks that file keeps, signed by the key behind a public commitment, for any valid
+  WebAuthn origin and `1 <= prefix_len < cdj_len <= 256`. `ZkPasskeySystem` composes a
+  prefix-folded VOLE-in-the-head binary half (lowered Pancake glue, SHA-256, and reachability-pruned
+  `clientDataJSON` DFA) with `p256_ecdsa_a_linked` (hiding WHIR P-256 ECDSA + 3-repetition
+  `GF(2^128)` Frigo–shelat MAC link over only the 768 interface bits `(qx, qy, e)`). Under
+  `qrom-s` on a 32-core EPYC (`valid`, 132 B `clientDataJSON`), the proof is `1,278–1,281 KB` total
+  (`323 KB` VOLE half + `~955 KB` hiding WHIR P-256 + `48 B` MACs; `1,113 KB` under `faest-128s`),
+  proves in `9.6 s` warm (`~63 s` first cold prove with one-time table init), verifies in `510 ms`,
+  peaks at `907 MiB` RSS, and gives the ECDSA twin-signature distinguisher advantage `0`
+  (`tests/hiding.rs`). `passkey_sound` (`Chain.lean`) concludes `Relation st` from accepting
+  handlers and normal termination; the handler-wiring link P6, the Lean hiding-mode eval-check
+  model, and the proof-system links P8 remain open (`PASSKEY.md` §§3, 6).
 - **SHA-256 over `GF(2)`** (`crates/panzk-xorand`). The compression is 23,296 AND rows with XOR
   operands, emitted from Lean. `sha256_xorand_sound` proves that satisfying rows compute the
   FIPS 180-4 compression function. In the
