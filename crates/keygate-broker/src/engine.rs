@@ -114,12 +114,14 @@ pub enum StreamOutcome {
     },
 }
 
-#[derive(Default)]
 pub struct BrokerOptions {
     /// Use this audit log instead of opening `<state>/audit.log`.
     pub audit: Option<AuditLog>,
-    /// Verifier for `Caveat::GuardrailPolicy` caveats. When `None`, any token
-    /// carrying a `GuardrailPolicy` caveat fails closed with `Code::Denied`.
+    /// Verifier for `Caveat::GuardrailPolicy` caveats. Defaults to
+    /// [`crate::guardrail::PqGuardrailVerifier`] so tokens carrying a
+    /// `GuardrailPolicy` caveat work out of the box; when explicitly set to
+    /// `None`, any token carrying a `GuardrailPolicy` caveat fails closed with
+    /// `Code::Denied`.
     pub guardrail_verifier: Option<Arc<dyn crate::guardrail::GuardrailVerifier>>,
     /// Storage fault injection for the ticket journal (tests only).
     #[doc(hidden)]
@@ -127,6 +129,17 @@ pub struct BrokerOptions {
     /// Storage fault injection for the audit log (tests only).
     #[doc(hidden)]
     pub audit_faults: Option<Arc<AuditFaults>>,
+}
+
+impl Default for BrokerOptions {
+    fn default() -> Self {
+        BrokerOptions {
+            audit: None,
+            guardrail_verifier: Some(Arc::new(crate::guardrail::PqGuardrailVerifier::new())),
+            journal_faults: None,
+            audit_faults: None,
+        }
+    }
 }
 
 struct Inner {
@@ -938,15 +951,28 @@ impl Broker {
         token: &str,
         caller: Caller,
     ) -> Result<usize, Refusal> {
+        self.preauthorize_for_transport(ns, row, token, caller)
+            .map(|(max_body, _)| max_body)
+    }
+
+    pub(crate) fn preauthorize_for_transport(
+        &self,
+        ns: Namespace,
+        row: &str,
+        token: &str,
+        caller: Caller,
+    ) -> Result<(usize, bool), Refusal> {
         let now = self.now()?;
         let verified = self.verify_token(token, caller)?;
         let upstream = self.inner.vault.upstream(ns, row)?;
         verified
             .admit_route(ns, row, now)
             .map_err(|e| Refusal::new(Code::Denied, e.to_string()))?;
-        Ok(upstream
+        let max_body = upstream
             .max_request_bytes
-            .min(verified.max_request_bytes().unwrap_or(usize::MAX)))
+            .min(verified.max_request_bytes().unwrap_or(usize::MAX));
+        let has_guardrail = !verified.guardrail_policies().is_empty();
+        Ok((max_body, has_guardrail))
     }
 
     /// Largest request body any row accepts.
@@ -2709,7 +2735,10 @@ stream_paths = ["/events"]
         let broker_none = Broker::open(
             dir_none.path(),
             Config::parse(&cfg_text).unwrap(),
-            BrokerOptions::default(),
+            BrokerOptions {
+                guardrail_verifier: None,
+                ..BrokerOptions::default()
+            },
         )
         .unwrap();
         broker_none
