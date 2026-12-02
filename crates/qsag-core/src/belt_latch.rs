@@ -58,7 +58,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use qsag_verified::BeltLatchKernel;
 
-use crate::sponge::keccak::{Cshake256Xof, cshake256_32, cshake256_32_multi_frame};
+use crate::sponge::keccak::{Cshake256Xof, cshake256_32_multi_frame};
 use crate::wipe::{ct_eq_bytes32, wipe_bytes32};
 
 /// Largest permitted forward jump in sequential wallet mode.
@@ -111,6 +111,23 @@ pub struct BeltLatchState {
 }
 
 const STATE_MAGIC: &[u8; 8] = b"QSAGBLT1";
+const TAG_WAL_STATE: &[u8] = b"QSAG.BELT.LATCH.WAL/v1";
+const WAL_STATE_MIDSTATE: [u64; 25] =
+    crate::sponge::keccak::cshake256_static_midstate(TAG_WAL_STATE);
+
+/// Minimum serialized byte length of a [`BeltLatchState`] (`QSAGBLT1`, `next_epoch`, `0`, 32-byte tag).
+pub const BELT_LATCH_MIN_STATE_BYTES: usize = 8 + 8 + 1 + 32;
+/// Maximum serialized byte length of a [`BeltLatchState`] (`125 + MAX_TARGET_SUM_DIGITS = 253` bytes).
+pub const BELT_LATCH_MAX_STATE_BYTES: usize = 8 + 8 + 1 + 8 + 32 + 32 + 4 + MAX_TARGET_SUM_DIGITS + 32;
+
+#[inline]
+fn wal_state_tag(body: &[u8]) -> [u8; 32] {
+    let mut xof = Cshake256Xof::from_static_midstate(WAL_STATE_MIDSTATE);
+    xof.absorb(body);
+    let mut out = [0u8; 32];
+    xof.squeeze(&mut out);
+    out
+}
 
 impl BeltLatchState {
     /// Canonical encoding with a trailing integrity digest.
@@ -129,18 +146,18 @@ impl BeltLatchState {
                 out.extend_from_slice(&rec.target_sum_digits);
             }
         }
-        let tag = cshake256_32(b"QSAG.BELT.LATCH.WAL/v1", &out);
+        let tag = wal_state_tag(&out);
         out.extend_from_slice(&tag);
         out
     }
 
     /// Strict decoder: any truncation, trailing byte or digest mismatch is `None`.
     pub fn from_bytes(raw: &[u8]) -> Option<Self> {
-        if raw.len() < STATE_MAGIC.len() + 8 + 1 + 32 {
+        if raw.len() < BELT_LATCH_MIN_STATE_BYTES {
             return None;
         }
         let (body, tag) = raw.split_at(raw.len() - 32);
-        let want = cshake256_32(b"QSAG.BELT.LATCH.WAL/v1", body);
+        let want = wal_state_tag(body);
         if !ct_eq_bytes32(&want, tag.try_into().ok()?) || &body[..8] != STATE_MAGIC {
             return None;
         }
@@ -174,6 +191,178 @@ impl BeltLatchState {
             next_epoch,
             in_flight,
         })
+    }
+}
+
+/// Zero-heap `#![no_std]` fixed-buffer `BeltLatch` state codec and consensus-slot binder
+/// (`0 B` heap, `< 600 B` stack frame) backed by the Aeneas-extracted [`BeltLatchKernel`] and
+/// wire-identical to [`BeltLatchState`] (`QSAGBLT1` + `QSAG.BELT.LATCH.WAL/v1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeltLatchFixedState {
+    pub next_epoch: u64,
+    pub has_in_flight: bool,
+    pub record: qsag_verified::BeltLatchKernelRecord,
+}
+
+impl Default for BeltLatchFixedState {
+    fn default() -> Self {
+        Self::new_empty()
+    }
+}
+
+impl BeltLatchFixedState {
+    pub const fn new_empty() -> Self {
+        Self {
+            next_epoch: 0,
+            has_in_flight: false,
+            record: qsag_verified::BeltLatchKernelRecord {
+                epoch: 0,
+                msg_digest: [0; 32],
+                retry_salt: [0; 32],
+                digits: qsag_verified::BeltLatchDigits {
+                    len: 0,
+                    row0: [0; 32],
+                    row1: [0; 32],
+                    row2: [0; 32],
+                    row3: [0; 32],
+                },
+            },
+        }
+    }
+
+    /// Encode into `out` (`out.len() >= BELT_LATCH_MAX_STATE_BYTES`), returning the exact byte count
+    /// (`49..=253`), byte-for-byte identical to [`BeltLatchState::to_bytes`].
+    pub fn encode_into(&self, out: &mut [u8]) -> Option<usize> {
+        let digits_len = self.record.digits.len as usize;
+        if digits_len > MAX_TARGET_SUM_DIGITS {
+            return None;
+        }
+        let body_len = if self.has_in_flight {
+            17 + 76 + digits_len
+        } else {
+            17
+        };
+        let total_len = body_len + 32;
+        if out.len() < total_len {
+            return None;
+        }
+        out[0..8].copy_from_slice(STATE_MAGIC);
+        out[8..16].copy_from_slice(&self.next_epoch.to_be_bytes());
+        if !self.has_in_flight {
+            out[16] = 0;
+        } else {
+            out[16] = 1;
+            out[17..25].copy_from_slice(&self.record.epoch.to_be_bytes());
+            out[25..57].copy_from_slice(&self.record.msg_digest);
+            out[57..89].copy_from_slice(&self.record.retry_salt);
+            out[89..93].copy_from_slice(&(digits_len as u32).to_be_bytes());
+            let mut flat = [0u8; MAX_TARGET_SUM_DIGITS];
+            flat[0..32].copy_from_slice(&self.record.digits.row0);
+            flat[32..64].copy_from_slice(&self.record.digits.row1);
+            flat[64..96].copy_from_slice(&self.record.digits.row2);
+            flat[96..128].copy_from_slice(&self.record.digits.row3);
+            out[93..93 + digits_len].copy_from_slice(&flat[..digits_len]);
+        }
+        let tag = wal_state_tag(&out[..body_len]);
+        out[body_len..total_len].copy_from_slice(&tag);
+        Some(total_len)
+    }
+
+    /// Strictly decode and verify a `QSAGBLT1` state slice with zero heap allocation.
+    pub fn decode_exact(raw: &[u8]) -> Option<Self> {
+        if raw.len() < BELT_LATCH_MIN_STATE_BYTES || raw.len() > BELT_LATCH_MAX_STATE_BYTES {
+            return None;
+        }
+        let (body, tag_slice) = raw.split_at(raw.len() - 32);
+        let want = wal_state_tag(body);
+        if !ct_eq_bytes32(&want, tag_slice.try_into().ok()?) || &body[..8] != STATE_MAGIC {
+            return None;
+        }
+        let next_epoch = u64::from_be_bytes(body[8..16].try_into().ok()?);
+        let rest = &body[17..];
+        match body[16] {
+            0 if rest.is_empty() => Some(Self {
+                next_epoch,
+                has_in_flight: false,
+                record: Self::new_empty().record,
+            }),
+            1 if rest.len() >= 76 => {
+                let epoch = u64::from_be_bytes(rest[..8].try_into().ok()?);
+                if epoch >= next_epoch {
+                    return None;
+                }
+                let msg_digest: [u8; 32] = rest[8..40].try_into().ok()?;
+                let retry_salt: [u8; 32] = rest[40..72].try_into().ok()?;
+                let len = u32::from_be_bytes(rest[72..76].try_into().ok()?) as usize;
+                if len > MAX_TARGET_SUM_DIGITS || rest.len() != 76 + len {
+                    return None;
+                }
+                Some(Self {
+                    next_epoch,
+                    has_in_flight: true,
+                    record: qsag_verified::BeltLatchKernelRecord {
+                        epoch,
+                        msg_digest,
+                        retry_salt,
+                        digits: kernel_digits(&rest[76..]),
+                    },
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Execute the verified [`BeltLatchKernel`] consensus-slot reservation in `0 B` heap:
+    /// burns any skipped indices below `slot`, rejects any replay or consumed leaf (`slot < next_epoch`
+    /// including the in-flight slot), and advances `next_epoch = slot + 1`.
+    pub fn bind_consensus_slot(
+        &mut self,
+        capacity_log2: usize,
+        slot: u64,
+        msg_digest: &[u8; 32],
+        retry_salt: &[u8; 32],
+        target_sum_digits: &[u8],
+    ) -> Result<u64, BeltLatchError> {
+        if capacity_log2 == 0 || capacity_log2 > 62 {
+            return Err(BeltLatchError::InvalidCapacity);
+        }
+        if target_sum_digits.len() > MAX_TARGET_SUM_DIGITS {
+            return Err(BeltLatchError::DigitsTooLong);
+        }
+        let capacity = 1u64 << capacity_log2;
+        if slot >= capacity {
+            return Err(BeltLatchError::Exhausted);
+        }
+        if self.has_in_flight && self.record.epoch == slot {
+            return if ct_eq_bytes32(&self.record.msg_digest, msg_digest) {
+                Err(BeltLatchError::EpochConsumed)
+            } else {
+                Err(BeltLatchError::EpochAlreadyBound)
+            };
+        }
+        if slot < self.next_epoch {
+            return Err(BeltLatchError::EpochConsumed);
+        }
+        let jump_next = slot.max(self.next_epoch);
+        let kernel = if jump_next == 0 && !self.has_in_flight {
+            BeltLatchKernel::new_empty(capacity).map_err(kernel_error)?
+        } else {
+            BeltLatchKernel::recover(capacity, jump_next, self.has_in_flight, self.record)
+                .map_err(kernel_error)?
+        };
+        let digits = kernel_digits(target_sum_digits);
+        let (committed, outcome) = kernel.bind(qsag_verified::BeltLatchBindRequest {
+            epoch: slot,
+            msg_digest: *msg_digest,
+            retry_salt: *retry_salt,
+            digits,
+            persist_ok: true,
+        });
+        outcome.map_err(kernel_error)?;
+        self.next_epoch = committed.next_epoch();
+        self.has_in_flight = committed.has_in_flight();
+        self.record = committed.in_flight();
+        Ok(slot)
     }
 }
 
@@ -1068,6 +1257,9 @@ impl<W: DurableWal> BeltLatch<W> {
         target_sum_digits: &[u8],
     ) -> Result<u64, BeltLatchError> {
         self.ensure_usable()?;
+        if self.indexing_mode != BeltIndexingMode::SlotIndexed {
+            return Err(BeltLatchError::EpochJumpTooLarge);
+        }
         if target_sum_digits.len() > MAX_TARGET_SUM_DIGITS {
             return Err(BeltLatchError::DigitsTooLong);
         }
@@ -1220,16 +1412,6 @@ impl<W: DurableWal> BeltLatch<W> {
         let prev_next_epoch = kernel.next_epoch();
         let prev_has_in_flight = kernel.has_in_flight();
         let prev_in_flight = kernel.in_flight();
-        let kernel = if self.indexing_mode == BeltIndexingMode::SlotIndexed
-            && !kernel.is_wal_poisoned()
-            && epoch > prev_next_epoch
-            && epoch < prev_capacity
-        {
-            BeltLatchKernel::recover(prev_capacity, epoch, prev_has_in_flight, prev_in_flight)
-                .map_err(kernel_error)?
-        } else {
-            kernel
-        };
         let next = replay.is_none().then(|| BeltLatchState {
             next_epoch: epoch + 1,
             in_flight: Some(BeltLatchRecord {
@@ -1243,8 +1425,32 @@ impl<W: DurableWal> BeltLatch<W> {
             Some(state) => self.wal.sync_persist(state),
             None => Ok(()),
         };
+        // Only advance the kernel's pre-bind floor for `SlotIndexed` jumps AFTER `sync_persist`
+        // succeeds so a failed persist leaves `kernel.next_epoch() == prev_next_epoch` intact.
+        let slot_jump = self.indexing_mode == BeltIndexingMode::SlotIndexed
+            && !kernel.is_wal_poisoned()
+            && epoch > prev_next_epoch
+            && epoch < prev_capacity;
+        let (kernel, req_epoch) = if slot_jump {
+            if persisted.is_ok() {
+                (
+                    BeltLatchKernel::recover(
+                        prev_capacity,
+                        epoch,
+                        prev_has_in_flight,
+                        prev_in_flight,
+                    )
+                    .map_err(kernel_error)?,
+                    epoch,
+                )
+            } else {
+                (kernel, prev_next_epoch)
+            }
+        } else {
+            (kernel, epoch)
+        };
         let (kernel, outcome) = kernel.bind(qsag_verified::BeltLatchBindRequest {
-            epoch,
+            epoch: req_epoch,
             msg_digest: *msg_digest,
             retry_salt: *retry_salt,
             digits: kernel_digits(target_sum_digits),

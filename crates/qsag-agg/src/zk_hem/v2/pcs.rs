@@ -248,7 +248,7 @@ pub(crate) fn eval_at_base(coeffs: &[Fp5], y: Goldilocks) -> Fp5 {
     coeffs
         .iter()
         .rev()
-        .fold(Fp5::ZERO, |acc, &c| acc.mul_base(y) + c)
+        .fold(Fp5::ZERO, |acc, &c| acc.mul_base_add(y, c))
 }
 
 #[inline]
@@ -263,10 +263,10 @@ pub(crate) fn verify_at_base_pins(coeffs: &[Fp5], shifts: &[(Goldilocks, Fp5)]) 
     for &[(y0, e0), (y1, e1), (y2, e2), (y3, e3)] in chunks {
         let (mut a0, mut a1, mut a2, mut a3) = (Fp5::ZERO, Fp5::ZERO, Fp5::ZERO, Fp5::ZERO);
         for &c in coeffs.iter().rev() {
-            a0 = a0.mul_base(y0) + c;
-            a1 = a1.mul_base(y1) + c;
-            a2 = a2.mul_base(y2) + c;
-            a3 = a3.mul_base(y3) + c;
+            a0 = a0.mul_base_add(y0, c);
+            a1 = a1.mul_base_add(y1, c);
+            a2 = a2.mul_base_add(y2, c);
+            a3 = a3.mul_base_add(y3, c);
         }
         if a0 != e0 || a1 != e1 || a2 != e2 || a3 != e3 {
             return false;
@@ -452,6 +452,8 @@ pub(crate) fn fold_fiber_base_slice(
     let half0 = base_vals.len() / 2;
     let mut work = [Fp5::ZERO; 32];
     let [theta0, alpha0, beta0] = chals[0];
+    let c_odd = theta0.mul_add(alpha0, Fp5::ONE);
+    let c_odd_xt2 = beta0 * theta0;
     let x0_sq = x0.square();
     let mut xt_sq = x0_sq;
     let mut half_xt_inv = INV_TWO.const_mul(x0_inv);
@@ -462,10 +464,9 @@ pub(crate) fn fold_fiber_base_slice(
         let b = base_vals[t + half0];
         let even = a.const_add(b).const_mul(INV_TWO);
         let odd = a.const_sub(b).const_mul(half_xt_inv);
-        let mut mixed = theta0.mul_base(odd);
-        mixed.0[0] = mixed.0[0].const_add(even);
-        let weight = alpha0 + beta0.mul_base(xt_sq);
-        work[t] = weight.mul_add(mixed, Fp5::from_base(odd));
+        let even_xt2 = even.const_mul(xt_sq);
+        let odd_xt2 = odd.const_mul(xt_sq);
+        work[t] = Fp5::linear4_base(alpha0, even, beta0, even_xt2, c_odd, odd, c_odd_xt2, odd_xt2);
         xt_sq = xt_sq.const_mul(zeta0_sq);
         half_xt_inv = half_xt_inv.const_mul(zeta0_inv);
     }
@@ -1053,41 +1054,43 @@ impl<'a> KernelTerms<'a> {
         let mut acc = Fp5::ZERO;
         for &(w, point) in &self.tensor {
             let rest = point.get(self.consumed..).unwrap_or(&[]);
-            let mut vals = coeffs[..1 << rest.len()].to_vec();
-            for &r in rest {
-                vals = vals
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|p| p[0] + r * p[1])
-                    .collect();
+            if rest.is_empty() {
+                if let Some(&c0) = coeffs.first() {
+                    acc = w.mul_add(c0, acc);
+                }
+                continue;
             }
-            acc += w * vals[0];
+            if rest.len() <= 8 {
+                let mut len = 1usize << rest.len();
+                let mut buf = [Fp5::ZERO; 256];
+                buf[..len].copy_from_slice(&coeffs[..len]);
+                for &r in rest {
+                    let half = len / 2;
+                    for i in 0..half {
+                        buf[i] = r.mul_add(buf[2 * i + 1], buf[2 * i]);
+                    }
+                    len = half;
+                }
+                acc = w.mul_add(buf[0], acc);
+            } else {
+                let mut vals = coeffs[..1 << rest.len()].to_vec();
+                for &r in rest {
+                    vals = vals
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|p| r.mul_add(p[1], p[0]))
+                        .collect();
+                }
+                acc = w.mul_add(vals[0], acc);
+            }
         }
-        // Batch base-field evaluation points 4 at a time to saturate execution ports and use
-        // 5-limb `mul_base` instead of 25-mult `Fp5 * Fp5`.
-        let mut base_batch: [(Fp5, Goldilocks); 4] = [(Fp5::ZERO, Goldilocks::ZERO); 4];
-        let mut b_len = 0usize;
+        // Coalesce base-field evaluation points colliding in the folded coset `(y, sum w)`,
+        // then evaluate unique points 4-wide using single-reduction `mul_base_add`.
+        let mut base_pts: Vec<(u64, Fp5)> = Vec::with_capacity(self.points.len());
         for &(w, x) in &self.points {
             if x.is_base() {
-                base_batch[b_len] = (w, x.0[0]);
-                b_len += 1;
-                if b_len == 4 {
-                    let [(_, x0), (_, x1), (_, x2), (_, x3)] = base_batch;
-                    let (mut a0, mut a1, mut a2, mut a3) =
-                        (Fp5::ZERO, Fp5::ZERO, Fp5::ZERO, Fp5::ZERO);
-                    for &c in coeffs.iter().rev() {
-                        a0 = a0.mul_base(x0) + c;
-                        a1 = a1.mul_base(x1) + c;
-                        a2 = a2.mul_base(x2) + c;
-                        a3 = a3.mul_base(x3) + c;
-                    }
-                    acc = base_batch[0].0.mul_add(a0, acc);
-                    acc = base_batch[1].0.mul_add(a1, acc);
-                    acc = base_batch[2].0.mul_add(a2, acc);
-                    acc = base_batch[3].0.mul_add(a3, acc);
-                    b_len = 0;
-                }
+                base_pts.push((x.0[0].to_canonical_u64(), w));
             } else {
                 let eval = coeffs
                     .iter()
@@ -1096,11 +1099,44 @@ impl<'a> KernelTerms<'a> {
                 acc = w.mul_add(eval, acc);
             }
         }
-        for &(w, x0) in &base_batch[..b_len] {
+        base_pts.sort_unstable_by_key(|&(y, _)| y);
+        let mut unique_len = 0usize;
+        for i in 0..base_pts.len() {
+            let (y, w) = base_pts[i];
+            if unique_len > 0 && base_pts[unique_len - 1].0 == y {
+                base_pts[unique_len - 1].1 += w;
+            } else {
+                base_pts[unique_len] = (y, w);
+                unique_len += 1;
+            }
+        }
+        let unique = &base_pts[..unique_len];
+        let (chunks, rem) = unique.as_chunks::<4>();
+        for &[(y0, w0), (y1, w1), (y2, w2), (y3, w3)] in chunks {
+            let (x0, x1, x2, x3) = (
+                Goldilocks::from_u64_reduced(y0),
+                Goldilocks::from_u64_reduced(y1),
+                Goldilocks::from_u64_reduced(y2),
+                Goldilocks::from_u64_reduced(y3),
+            );
+            let (mut a0, mut a1, mut a2, mut a3) = (Fp5::ZERO, Fp5::ZERO, Fp5::ZERO, Fp5::ZERO);
+            for &c in coeffs.iter().rev() {
+                a0 = a0.mul_base_add(x0, c);
+                a1 = a1.mul_base_add(x1, c);
+                a2 = a2.mul_base_add(x2, c);
+                a3 = a3.mul_base_add(x3, c);
+            }
+            acc = w0.mul_add(a0, acc);
+            acc = w1.mul_add(a1, acc);
+            acc = w2.mul_add(a2, acc);
+            acc = w3.mul_add(a3, acc);
+        }
+        for &(y, w) in rem {
+            let x0 = Goldilocks::from_u64_reduced(y);
             let eval = coeffs
                 .iter()
                 .rev()
-                .fold(Fp5::ZERO, |a, &c| a.mul_base(x0) + c);
+                .fold(Fp5::ZERO, |a, &c| a.mul_base_add(x0, c));
             acc = w.mul_add(eval, acc);
         }
         acc
@@ -2214,9 +2250,10 @@ fn verify_inner<C: Channel>(
     ) else {
         return false;
     };
-    values
-        .iter()
-        .all(|&(y, v)| verify_at_base_pin(final_coeffs, y, v))
+    ch.ok()
+        && values
+            .iter()
+            .all(|&(y, v)| verify_at_base_pin(final_coeffs, y, v))
 }
 
 #[cfg(test)]

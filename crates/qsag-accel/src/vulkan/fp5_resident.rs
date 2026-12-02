@@ -77,8 +77,9 @@ trait Exchange {
 ))]
 struct Logged<'a, 'b> {
     resident: &'a mut crate::vulkan_ffi::Resident<'b>,
-    session: &'a PublicVulkanFp5Session<'a>,
-    hash: Option<Sha256Hasher>,
+    session: &'a VulkanFp5Session<'a>,
+    input_hash: Option<Sha256Hasher>,
+    output_hash: Option<Sha256Hasher>,
     primary: KernelSlot,
 }
 #[cfg(all(
@@ -92,7 +93,7 @@ impl Exchange for Logged<'_, '_> {
         steps: &[ResidentStep],
         outputs: &mut [(Region, &mut [u64])],
     ) -> Result<(), VulkanError> {
-        if let Some(h) = &mut self.hash {
+        if let Some(h) = &mut self.input_hash {
             let coord = |h: &mut Sha256Hasher, r: Region, len: usize| {
                 h.update(&[r.buffer as u8]);
                 h.update(&(r.word as u64).to_le_bytes());
@@ -140,10 +141,12 @@ impl Exchange for Logged<'_, '_> {
             }
         }
         self.resident.exchange(inputs, steps, outputs)?;
-        if let Some(h) = &mut self.hash {
+        if let Some(oh) = &mut self.output_hash {
+            oh.update(&(outputs.len() as u64).to_le_bytes());
             for (_, words) in outputs {
+                oh.update(&(words.len() as u64).to_le_bytes());
                 for w in words.iter() {
-                    h.update(&w.to_le_bytes());
+                    oh.update(&w.to_le_bytes());
                 }
             }
         }
@@ -151,11 +154,12 @@ impl Exchange for Logged<'_, '_> {
     }
 }
 
-impl PublicVulkanFp5Session<'_> {
+impl VulkanFp5Session<'_> {
     fn resident(
         &self,
         primary: KernelSlot,
         lengths: [usize; 3],
+        extra_out_words: usize,
         out: &mut [u64],
         run: impl FnOnce(&mut dyn Exchange, &mut [u64]) -> Result<(), VulkanError>,
     ) -> Result<(), VulkanError> {
@@ -164,6 +168,7 @@ impl PublicVulkanFp5Session<'_> {
             target_pointer_width = "64"
         ))]
         {
+            super::secret_slot_gate(self.backend.secret_slots_audited, primary)?;
             let mut engine = self
                 .backend
                 .engine
@@ -171,29 +176,68 @@ impl PublicVulkanFp5Session<'_> {
                 .map_err(|_| VulkanError::WorkspacePoisoned)?;
             let result = engine
                 .with_resident(lengths, &self.backend.gpu_submissions, |resident| {
-                    let hash = self.log.as_ref().map(|_| {
-                        let mut h = Sha256Hasher::new();
-                        h.update(b"QSAG.FP5.RESIDENT.V1");
-                        for n in lengths {
-                            h.update(&(n as u64).to_le_bytes());
+                    let (input_hash, output_hash) = match &self.log {
+                        Some(_) => {
+                            let mut ih = Sha256Hasher::new();
+                            ih.update(b"QSAG.FP5.RESIDENT.V1");
+                            for n in lengths {
+                                ih.update(&(n as u64).to_le_bytes());
+                            }
+                            let mut oh = Sha256Hasher::new();
+                            oh.update(b"QSAG.FP5.VULKAN.RESULT.V1");
+                            (Some(ih), Some(oh))
                         }
-                        h
-                    });
+                        None => (None, None),
+                    };
                     let mut job = Logged {
                         session: self,
                         resident,
                         primary,
-                        hash,
+                        input_hash,
+                        output_hash,
                     };
                     run(&mut job, out)?;
-                    Ok(job.hash.map(|h| h.finalize()))
+                    Ok(job.input_hash.zip(job.output_hash).map(|(ih, oh)| {
+                        (ih.finalize(), oh.finalize())
+                    }))
                 })
-                .and_then(|trace| {
-                    if let Some(trace) = trace {
-                        let words = core::array::from_fn::<_, 4, _>(|i| {
-                            u64::from_le_bytes(trace.as_chunks::<8>().0[i])
-                        });
-                        self.record(primary, [&words, &[], &[]], 0, out, &[])?;
+                .and_then(|digests| {
+                    if let (Some((in_dig, out_dig)), Some(log)) = (digests, &self.log) {
+                        let elements = out
+                            .len()
+                            .checked_add(extra_out_words)
+                            .ok_or(AccelError::LengthOverflow)?;
+                        let descriptor = match primary {
+                            KernelSlot::Fp5CosetLde => {
+                                crate::BatchJobDescriptor::Fp5CosetLde { elements }
+                            }
+                            KernelSlot::Fp5SumcheckReduce => {
+                                crate::BatchJobDescriptor::Fp5SumcheckReduce { elements }
+                            }
+                            KernelSlot::Fp5WhirFold => {
+                                crate::BatchJobDescriptor::Fp5WhirFold { elements }
+                            }
+                            KernelSlot::Poseidon2Gl24Merkle => {
+                                crate::BatchJobDescriptor::Poseidon2Gl24Merkle { elements }
+                            }
+                            KernelSlot::TurboShake400Canopy => {
+                                crate::BatchJobDescriptor::TurboShake400Canopy { elements }
+                            }
+                            _ => unreachable!(),
+                        };
+                        let receipt = crate::ExecutionReceipt::compute_audited(
+                            log.key,
+                            &self.backend.kernel_pin(primary),
+                            descriptor,
+                            log.anchor,
+                            in_dig,
+                            out_dig,
+                            self.backend.hardware_audit_digest(),
+                        )?;
+                        log.entries
+                            .lock()
+                            .map_err(|_| VulkanError::WorkspacePoisoned)?
+                            .push(receipt);
                     }
                     Ok(())
                 });
@@ -204,7 +248,7 @@ impl PublicVulkanFp5Session<'_> {
             target_pointer_width = "64"
         )))]
         {
-            let _ = (primary, lengths, out, run);
+            let _ = (primary, lengths, extra_out_words, out, run);
             Err(VulkanError::UnsupportedPlatform)
         }
     }
@@ -259,6 +303,7 @@ impl PublicVulkanFp5Session<'_> {
         self.resident(
             KernelSlot::Fp5SumcheckReduce,
             [t.words().len(), w.len() * 5, n.div_ceil(256) as usize * 5],
+            0,
             &mut result,
             |job, out| {
                 job.run(
@@ -337,6 +382,7 @@ impl PublicVulkanFp5Session<'_> {
         let result = self.resident(
             KernelSlot::Fp5WhirFold,
             [n0 * 5, n0 / 2 * 5, param_words],
+            0,
             out.as_flattened_mut(),
             |job, out| {
                 job.run(
@@ -376,6 +422,7 @@ impl PublicVulkanFp5Session<'_> {
         self.resident(
             KernelSlot::Fp5SumcheckReduce,
             [len * 5, len * 5, scratch + len * 5],
+            0,
             &mut result,
             |job, out| {
                 let mut n = n;
@@ -439,7 +486,7 @@ pub struct RowEvaluations {
     pub boundary_sbox: [[u64; 5]; 8],
     pub boundary_mul: [[u64; 5]; 3],
 }
-impl PublicVulkanFp5Session<'_> {
+impl VulkanFp5Session<'_> {
     /// Evaluate and contract three gate tables and their equality weights in VRAM.
     /// The challenge callback runs on the host with the workspace held exclusively.
     pub fn row_sumcheck(
@@ -487,6 +534,7 @@ impl PublicVulkanFp5Session<'_> {
         self.resident(
             KernelSlot::Fp5SumcheckReduce,
             [15 * len / 2, 15 * len / 2, zeros + 110],
+            0,
             result.as_flattened_mut(),
             |job, out| {
                 let zero_buf = [0u64; 110];
@@ -571,7 +619,7 @@ pub trait WhirChallenges {
     fn mix(&mut self, products: [[u64; 5]; 2]) -> [[u64; 5]; 3];
 }
 
-impl PublicVulkanFp5Session<'_> {
+impl VulkanFp5Session<'_> {
     /// Fold monomial coefficients and their dual kernel. Interior tables stay
     /// resident until the last challenge. Each round exchanges five products.
     /// The transcript callbacks run on the host with the workspace held exclusively.
@@ -596,9 +644,11 @@ impl PublicVulkanFp5Session<'_> {
         let capacity = n.max(3) * 5;
         let saved = 20 + 15 * n.div_ceil(512);
         // The receipt binds every download, including the second output.
+        let dual_words = dual.len() * 5;
         self.resident(
             KernelSlot::Fp5WhirFold,
             [capacity, capacity, saved + capacity],
+            dual_words,
             out.as_flattened_mut(),
             |job, out| {
                 let mut m = n;
@@ -625,7 +675,9 @@ impl PublicVulkanFp5Session<'_> {
                     let half = m.div_ceil(2);
                     let next = half + 1;
                     let base = i == 0 && t.is_base();
-                    let phi = ch.phi(products).ok_or(VulkanError::FoldChallengeRejected)?;
+                    let maybe_phi = ch.phi(products);
+                    qsag_asm::volatile_fill(&mut products, [0; 5]);
+                    let phi = maybe_phi.ok_or(VulkanError::FoldChallengeRejected)?;
                     let p_words = m * if base { 1 } else { 5 };
                     let mut steps = vec![
                         ResidentStep::Copy(at(0, 0), at(2, saved), p_words),
@@ -641,6 +693,7 @@ impl PublicVulkanFp5Session<'_> {
                         &mut [(at(2, 20), b.as_flattened_mut())],
                     )?;
                     let c = ch.mix(b);
+                    qsag_asm::volatile_fill(&mut b, [0; 5]);
                     let mut steps = vec![
                         ResidentStep::Copy(at(1, 0), at(2, saved), next * 5),
                         fold(count(next)?, count(m)?, base, 3, 0),

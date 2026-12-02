@@ -7,7 +7,6 @@
 //! with a tag byte and has a length fixed by the tag and the public geometry; a transcript
 //! input is a sequence of length-prefixed fields.
 
-use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -699,23 +698,44 @@ impl Transcript {
         assert!(num_groups.is_power_of_two());
         let target = count.min(num_groups);
         let groups_u64 = num_groups as u64;
-        let mut set = BTreeSet::new();
-        while set.len() < target {
-            let mut raw = vec![0u8; 8 * (target - set.len())];
-            if !self.squeeze_into(b"SQUEEZE_IDX", label, 0, &mut raw) {
-                return (0..target).collect();
+        let mut out = Vec::with_capacity(target.saturating_add(16));
+        let mut stack_raw = [0u8; 512];
+        while out.len() < target {
+            let need_bytes = 8 * (target - out.len());
+            if need_bytes <= stack_raw.len() {
+                let buf = &mut stack_raw[..need_bytes];
+                buf.fill(0);
+                if !self.squeeze_into(b"SQUEEZE_IDX", label, 0, buf) {
+                    return (0..target).collect();
+                }
+                self.counter += 1;
+                for word in buf.as_chunks::<8>().0 {
+                    let idx = qsag_whir_verified::canonical_query_group_idx(
+                        u64::from_le_bytes(*word),
+                        groups_u64,
+                    )
+                    .expect("power-of-two num_groups is non-zero") as usize;
+                    out.push(idx);
+                }
+            } else {
+                let mut heap_raw = vec![0u8; need_bytes];
+                if !self.squeeze_into(b"SQUEEZE_IDX", label, 0, &mut heap_raw) {
+                    return (0..target).collect();
+                }
+                self.counter += 1;
+                for word in heap_raw.as_chunks::<8>().0 {
+                    let idx = qsag_whir_verified::canonical_query_group_idx(
+                        u64::from_le_bytes(*word),
+                        groups_u64,
+                    )
+                    .expect("power-of-two num_groups is non-zero") as usize;
+                    out.push(idx);
+                }
             }
-            self.counter += 1;
-            for word in raw.as_chunks::<8>().0 {
-                let idx = qsag_whir_verified::canonical_query_group_idx(
-                    u64::from_le_bytes(*word),
-                    groups_u64,
-                )
-                .expect("power-of-two num_groups is non-zero") as usize;
-                set.insert(idx);
-            }
+            out.sort_unstable();
+            out.dedup();
         }
-        set.into_iter().collect()
+        out
     }
 
     /// The chain value.
@@ -753,6 +773,10 @@ pub trait Channel {
             }
         }
     }
+
+    fn ok(&self) -> bool {
+        true
+    }
 }
 
 impl Channel for Transcript {
@@ -771,6 +795,10 @@ impl Channel for Transcript {
         count: usize,
     ) -> Vec<usize> {
         Transcript::squeeze_distinct_indices(self, label, num_groups, count)
+    }
+
+    fn ok(&self) -> bool {
+        !self.exhausted()
     }
 }
 

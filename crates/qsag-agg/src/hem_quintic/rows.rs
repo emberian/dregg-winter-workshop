@@ -32,7 +32,8 @@ impl TraceField for E {
 }
 
 // The two Goldilocks-linear maps act independently on each power-basis coordinate.
-fn linear_layer(st: &mut [E; 12], layer: fn(&mut [F; 12])) {
+#[inline(always)]
+fn linear_layer(st: &mut [E; 12], layer: impl Fn(&mut [F; 12])) {
     for i in 0..5 {
         let mut limbs = st.map(|x| x.0[i]);
         layer(&mut limbs);
@@ -238,19 +239,22 @@ const ROW_INTERP_WEIGHTS: [F; 9] = [
 #[inline]
 fn verify_row_round_fast(bytes: &[u8; 360], claim: E, challenge: E) -> Option<E> {
     let mut round = bytes.as_slice();
-    let mut first = E::ZERO;
-    let mut sum = E::ZERO;
-    let mut product = E::ONE;
-    for (i, &weight) in ROW_INTERP_WEIGHTS.iter().enumerate() {
+    let first = read_e(&mut round)?;
+    let second = read_e(&mut round)?;
+    if first + second != claim {
+        return None;
+    }
+    let f0 = challenge;
+    let f1 = challenge - E::ONE;
+    let mut sum = f1.mul_add(first.mul_base(ROW_INTERP_WEIGHTS[0]), f0 * second.mul_base(ROW_INTERP_WEIGHTS[1]));
+    let mut product = f0 * f1;
+    for (i, &weight) in ROW_INTERP_WEIGHTS.iter().enumerate().skip(2) {
         let value = read_e(&mut round)?;
-        if i == 0 {
-            first = value;
-        } else if i == 1 && (first + value) != claim {
-            return None;
-        }
         let factor = challenge - E::from_u64(i as u64);
-        sum = sum * factor + product * value.mul_base(weight);
-        product *= factor;
+        sum = factor.mul_add(sum, product * value.mul_base(weight));
+        if i + 1 < ROW_INTERP_WEIGHTS.len() {
+            product *= factor;
+        }
     }
     Some(sum)
 }

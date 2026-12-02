@@ -30,19 +30,19 @@ pub const fn gl_is_canonical(raw: u64) -> bool {
 /// Branchless canonicalization of any `u64` into $[0, p - 1]$.
 #[inline]
 pub const fn gl_reduce_u64(x: u64) -> u64 {
-    verified::goldilocks_canon(x).0
+    qsag_asm::portable::goldilocks_canonicalize_ct(x)
 }
 
 /// Branchless modular addition, canonical for every `u64` input pair.
 #[inline]
 pub const fn gl_add(a: u64, b: u64) -> u64 {
-    verified::goldilocks_add(Goldilocks(a), Goldilocks(b)).0
+    qsag_asm::portable::goldilocks_add_ct_portable(a, b)
 }
 
 /// Branchless modular subtraction, canonical for every `u64` input pair.
 #[inline]
 pub const fn gl_sub(a: u64, b: u64) -> u64 {
-    verified::goldilocks_sub(Goldilocks(a), Goldilocks(b)).0
+    qsag_asm::portable::goldilocks_sub_ct_portable(a, b)
 }
 
 /// Branchless negation `0 - a mod p`.
@@ -54,19 +54,19 @@ pub const fn gl_neg(a: u64) -> u64 {
 /// Branchless 128-to-64 Goldilocks reduction for arbitrary `u128`.
 #[inline]
 pub const fn gl_reduce128(x: u128) -> u64 {
-    verified::goldilocks_reduce128(x).0
+    qsag_asm::portable::goldilocks_reduce128_ct_portable(x)
 }
 
 /// Branchless modular multiplication `a * b mod p`, canonical for every `u64` input pair.
 #[inline]
 pub const fn gl_mul(a: u64, b: u64) -> u64 {
-    verified::goldilocks_mul(Goldilocks(a), Goldilocks(b)).0
+    qsag_asm::portable::goldilocks_mul_ct_portable(a, b)
 }
 
 /// Branchless squaring `a^2 mod p`.
 #[inline]
 pub const fn gl_sq(a: u64) -> u64 {
-    verified::goldilocks_square(Goldilocks(a)).0
+    qsag_asm::portable::goldilocks_mul_ct_portable(a, a)
 }
 
 /// Fermat inversion with zero mapped to zero.

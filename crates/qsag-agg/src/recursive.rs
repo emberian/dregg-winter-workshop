@@ -523,7 +523,28 @@ fn shard_commitment_digests_seq(shards: &[ShardHemBatch]) -> Vec<[u8; 32]> {
         );
         out.extend_from_slice(&d4);
     }
-    for s in rem {
+    if rem.len() >= 2 {
+        let p0 = build_shard_commitment_prefix(&rem[0]);
+        let p1 = build_shard_commitment_prefix(&rem[1]);
+        let p2 = rem
+            .get(2)
+            .map(build_shard_commitment_prefix)
+            .unwrap_or_else(|| build_shard_commitment_prefix(&rem[1]));
+        let pay2 = rem
+            .get(2)
+            .map(|s| s.proof.payload_bytes())
+            .unwrap_or_else(|| rem[1].proof.payload_bytes());
+        let d4 = cshake256_from_midstate_32_two_part_x4(
+            &HIERARCHY_SHARD_MIDSTATE,
+            [
+                (p0.as_slice(), rem[0].proof.payload_bytes()),
+                (p1.as_slice(), rem[1].proof.payload_bytes()),
+                (p2.as_slice(), pay2),
+                (p2.as_slice(), pay2),
+            ],
+        );
+        out.extend_from_slice(&d4[..rem.len()]);
+    } else if let Some(s) = rem.first() {
         out.push(shard_commitment_digest_untraced(s));
     }
     out

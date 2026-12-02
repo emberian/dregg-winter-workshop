@@ -59,6 +59,8 @@ impl Interleaved {
         nonce: [u8; 32],
         salt: [u8; 32],
     ) -> Option<Self> {
+        let mask = SecretBuffer::new(mask);
+        let salt = SecretBuffer::new(salt);
         let dims = stage_dims(log, schedule)?;
         let d = &dims[0];
         let width = table.len().checked_shr(log as u32)?;
@@ -100,10 +102,10 @@ impl Interleaved {
         Some(Self {
             hasher,
             dims,
-            salt: SecretBuffer::new(salt),
+            salt,
             coefficients,
             codes,
-            mask: SecretBuffer::new(mask),
+            mask,
             mask_code,
             tree: MerkleTree::build(hasher, 0, hashes),
         })

@@ -59,8 +59,8 @@ use crate::preprocessing::{
 use crate::sponge::keccak::cshake256_32;
 use crate::sponge::poseidon2::{
     POSEIDON2_CONST_IV, POSEIDON2_HALF_EXTERNAL_ROUNDS, POSEIDON2_INIT_STATE,
-    POSEIDON2_INTERNAL_ROUNDS, bytes_to_limbs56, poseidon2_const_at, poseidon2_hash32,
-    poseidon2_pad, poseidon2_perm12,
+    POSEIDON2_INTERNAL_ROUNDS, bytes_to_limbs56, poseidon2_const_at, poseidon2_pad,
+    poseidon2_perm12,
 };
 use crate::tsw_baggy::{
     AdrsKind, EpochLatchError, ForsTreeOpening, HashAdrs, LayerXmssSig, Poseidon2Suite,

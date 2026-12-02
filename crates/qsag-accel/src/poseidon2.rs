@@ -5,7 +5,7 @@ use crate::AccelError;
 use crate::ct::ct_zeroize_u64s;
 #[cfg(test)]
 use crate::goldilocks::gl_neg;
-use crate::goldilocks::{GOLDILOCKS_PRIME, gl_add, gl_mul, gl_reduce_u64, gl_reduce128};
+use crate::goldilocks::{GOLDILOCKS_PRIME, gl_add, gl_mul, gl_reduce_u64};
 
 /// Domain IV `"POS2_GL1"` (`0x504F_5332_5F47_4C31`), matching `lean/Qsag/Oracle/Poseidon2.lean`.
 pub const POSEIDON2_CONST_IV: u64 = 0x504F_5332_5F47_4C31;
@@ -81,12 +81,31 @@ pub const fn poseidon2_const_at(tag: u64, round: u64, word: u64) -> u64 {
 
 #[inline]
 pub const fn poseidon2_sbox7(x: u64) -> u64 {
-    qsag_verified::goldilocks_pow7(qsag_verified::Goldilocks(x)).0
+    qsag_asm::portable::goldilocks_pow7_ct_portable(x)
+}
+
+/// Canonicalize `x = lo + 2^64 * hi` modulo Goldilocks `p` when `hi < 2^31` (`(hi << 32) - hi < 2^63 < p`).
+#[inline(always)]
+const fn gl_reduce_u95(x: u128) -> u64 {
+    let lo = x as u64;
+    let hi = (x >> 64) as u64;
+    debug_assert!(hi < (1u64 << 31));
+    let mid = (hi << 32).wrapping_sub(hi);
+    gl_add(gl_reduce_u64(lo), mid)
+}
+
+#[inline(always)]
+const fn gl_shl_const<const SHIFT: u32>(x: u64) -> u64 {
+    const { assert!(SHIFT >= 1 && SHIFT <= 23) };
+    let lo = x << SHIFT;
+    let hi = x >> (64 - SHIFT);
+    let mid = (hi << 32).wrapping_sub(hi);
+    gl_add(gl_reduce_u64(lo), mid)
 }
 
 /// Apply the external matrix M4 ⊗ (I + J) in the protocol's word order.
-/// Even at width 24 each positive row sums to at most 49, so we can do
-/// the entire linear layer in u128 and reduce just once per output word.
+/// Even at width 24 each positive row sums to at most 49, so `hi < 49 < 2^31`
+/// and we reduce once per output word via [`gl_reduce_u95`].
 #[inline]
 fn external_matrix<const WIDTH: usize, const COLS: usize>(state: &mut [u64; WIDTH]) {
     const {
@@ -96,15 +115,19 @@ fn external_matrix<const WIDTH: usize, const COLS: usize>(state: &mut [u64; WIDT
     let mut row_sums = [0u128; 4];
     for (col, column) in columns.iter_mut().enumerate() {
         let input: [u128; 4] = core::array::from_fn(|row| state[row * COLS + col] as u128);
-        let sum = input.iter().sum::<u128>();
-        for row in 0..4 {
-            column[row] = sum + input[row] + 2 * input[(row + 1) % 4];
-            row_sums[row] += column[row];
-        }
+        let sum = input[0] + input[1] + input[2] + input[3];
+        column[0] = sum + input[0] + 2 * input[1];
+        column[1] = sum + input[1] + 2 * input[2];
+        column[2] = sum + input[2] + 2 * input[3];
+        column[3] = sum + input[3] + 2 * input[0];
+        row_sums[0] += column[0];
+        row_sums[1] += column[1];
+        row_sums[2] += column[2];
+        row_sums[3] += column[3];
     }
     for (row, lanes) in state.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
         for (word, column) in lanes.iter_mut().zip(&columns) {
-            *word = gl_reduce128(column[row] + row_sums[row]);
+            *word = gl_reduce_u95(column[row] + row_sums[row]);
         }
     }
 }
@@ -113,10 +136,15 @@ fn external_matrix<const WIDTH: usize, const COLS: usize>(state: &mut [u64; WIDT
 /// The negative diagonal uses 2p - x, valid for every u64 representative.
 #[inline]
 fn internal_matrix<const WIDTH: usize>(state: &mut [u64; WIDTH], shift: u32) {
-    let sum: u128 = state.iter().map(|&x| x as u128).sum();
-    state[0] = gl_reduce128(sum + ((2 * GOLDILOCKS_PRIME as u128 - state[0] as u128) << shift));
-    for (i, word) in state[1..].iter_mut().enumerate() {
-        *word = gl_reduce128(sum + ((*word as u128) << i));
+    let mut sum = 0u128;
+    for &x in state.iter() {
+        sum += x as u128;
+    }
+    let s = gl_reduce_u95(sum);
+    state[0] = gl_reduce_u95((s as u128) + ((2 * GOLDILOCKS_PRIME as u128 - state[0] as u128) << shift));
+    state[1] = gl_add(s, gl_reduce_u64(state[1]));
+    for (i, word) in state[2..].iter_mut().enumerate() {
+        *word = gl_add(s, gl_shl_small(*word, (i + 1) as u32));
     }
 }
 
@@ -124,27 +152,52 @@ pub fn poseidon2_apply_me(st: &mut [u64; 12]) {
     external_matrix::<12, 3>(st);
 }
 
+#[inline]
 pub fn poseidon2_apply_mi(st: &mut [u64; 12]) {
-    internal_matrix(st, 6);
+    let sum = (st[0] as u128)
+        + (st[1] as u128)
+        + (st[2] as u128)
+        + (st[3] as u128)
+        + (st[4] as u128)
+        + (st[5] as u128)
+        + (st[6] as u128)
+        + (st[7] as u128)
+        + (st[8] as u128)
+        + (st[9] as u128)
+        + (st[10] as u128)
+        + (st[11] as u128);
+    let s = gl_reduce_u95(sum);
+    st[0] = gl_reduce_u95((s as u128) + ((2 * GOLDILOCKS_PRIME as u128 - st[0] as u128) << 6));
+    st[1] = gl_add(s, gl_reduce_u64(st[1]));
+    st[2] = gl_add(s, gl_shl_const::<1>(st[2]));
+    st[3] = gl_add(s, gl_shl_const::<2>(st[3]));
+    st[4] = gl_add(s, gl_shl_const::<3>(st[4]));
+    st[5] = gl_add(s, gl_shl_const::<4>(st[5]));
+    st[6] = gl_add(s, gl_shl_const::<5>(st[6]));
+    st[7] = gl_add(s, gl_shl_const::<6>(st[7]));
+    st[8] = gl_add(s, gl_shl_const::<7>(st[8]));
+    st[9] = gl_add(s, gl_shl_const::<8>(st[9]));
+    st[10] = gl_add(s, gl_shl_const::<9>(st[10]));
+    st[11] = gl_add(s, gl_shl_const::<10>(st[11]));
 }
 
 /// Canonical Width-12 Goldilocks `Poseidon2` permutation (`poseidon2_perm12`), matching
 /// `lean/Qsag/Oracle/Poseidon2.lean` bit-for-bit.
 pub fn poseidon2_perm12(st: &mut [u64; 12]) {
     poseidon2_apply_me(st);
-    for r in 0..POSEIDON2_HALF_EXTERNAL_ROUNDS {
-        for (lane, x) in st.iter_mut().enumerate() {
-            *x = poseidon2_sbox7(gl_add(*x, poseidon2_const_at(0, r, lane as u64)));
+    for rc_row in &EXT0 {
+        for (x, &rc) in st.iter_mut().zip(rc_row) {
+            *x = poseidon2_sbox7(gl_add(*x, rc));
         }
         poseidon2_apply_me(st);
     }
-    for r in 0..POSEIDON2_INTERNAL_ROUNDS {
-        st[0] = poseidon2_sbox7(gl_add(st[0], poseidon2_const_at(1, r, 0)));
+    for &[rc0] in &INT {
+        st[0] = poseidon2_sbox7(gl_add(st[0], rc0));
         poseidon2_apply_mi(st);
     }
-    for r in 0..POSEIDON2_HALF_EXTERNAL_ROUNDS {
-        for (lane, x) in st.iter_mut().enumerate() {
-            *x = poseidon2_sbox7(gl_add(*x, poseidon2_const_at(2, r, lane as u64)));
+    for rc_row in &EXT2 {
+        for (x, &rc) in st.iter_mut().zip(rc_row) {
+            *x = poseidon2_sbox7(gl_add(*x, rc));
         }
         poseidon2_apply_me(st);
     }

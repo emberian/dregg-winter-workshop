@@ -29,12 +29,17 @@ impl Channel {
 pub(super) fn check_rounds(
     ch: &mut Channel,
     label: &[u8],
+    expected_rounds: usize,
+    degree: usize,
     rounds: &[Vec<E>],
     mut value: E,
 ) -> Option<(Vec<E>, E)> {
+    if rounds.len() != expected_rounds {
+        return None;
+    }
     let mut point = Vec::with_capacity(rounds.len());
     for co in rounds {
-        if co[0] + eval_poly(co, E::ONE) != value {
+        if co.len() != degree + 1 || co[0] + eval_poly(co, E::ONE) != value {
             return None;
         }
         let r = ch.round(label, co);
@@ -177,27 +182,29 @@ impl Fold {
         if row_factor.is_zero() {
             return None;
         }
-        let (r, end) = check_rounds(ch, b"PRODUCT", &self.product, row_claim * row_factor.inv())?;
+        let n = t.len();
+        let (r, end) =
+            check_rounds(ch, b"PRODUCT", n, 3, &self.product, row_claim * row_factor.inv())?;
         if end != eq_eval(t, &r) * gate(s, self.at_product) {
             return None;
         }
         ch.bind(b"PRODUCT_VALUES", &self.at_product);
         let lambda = ch.tr.squeeze_fp5(b"POWER_BATCH");
         let [ar, br, cr, p4, p3] = self.at_product;
-        let (v, end) = check_rounds(ch, b"POWERS", &self.powers, p4 + lambda * p3)?;
+        let (v, end) = check_rounds(ch, b"POWERS", n, 3, &self.powers, p4 + lambda * p3)?;
         let [dv, av] = self.at_powers;
         if end != eq_eval(&r, &v) * dv * (dv + lambda * av) {
             return None;
         }
         ch.bind(b"POWER_VALUES", &self.at_powers);
-        let (w, end) = check_rounds(ch, b"SQUARE", &self.square, dv)?;
+        let (w, end) = check_rounds(ch, b"SQUARE", n, 3, &self.square, dv)?;
         if end != eq_eval(&v, &w) * self.at_square.square() {
             return None;
         }
         ch.bind(b"SQUARE_VALUE", &[self.at_square]);
         let beta = weights(ch.tr.squeeze_fp5(b"REDUCE_BATCH"));
         let initial = ar + beta[1] * br + beta[2] * cr + beta[3] * av + beta[4] * self.at_square;
-        let (u, end) = check_rounds(ch, b"REDUCE", &self.reduce, initial)?;
+        let (u, end) = check_rounds(ch, b"REDUCE", n, 2, &self.reduce, initial)?;
         let [a, b, c] = self.abc;
         let er = eq_eval(&u, &r);
         let ea = er + beta[3] * eq_eval(&u, &v) + beta[4] * eq_eval(&u, &w);

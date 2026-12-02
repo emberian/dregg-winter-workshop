@@ -254,6 +254,10 @@ impl ZkHemV2Proof {
 
 impl ZkHemV2SplitProof {
     pub fn to_bytes(&self) -> Vec<u8> {
+        assert!(
+            (1..=pcs::MAX_STAGE0_SHARES).contains(&self.roots.len())
+                && self.tree_nonces.len() == self.roots.len()
+        );
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC_SPLIT);
         out.push(self.profile.wire_tag());

@@ -66,34 +66,56 @@
 //! Memory is one index entry per binding (two ordered maps keyed by 32-byte digests);
 //! records stay on disk and are re-authenticated when read.
 
+#[cfg(feature = "std")]
 use qsag_accel::ct::{RedactedSecret, ct_eq_bytes, ct_zeroize_bytes};
 use qsag_accel::keccak::cshake256_framed_32;
 use qsag_addr::QsagAddress;
+#[cfg(feature = "std")]
 use qsag_asm::durable::{
     ChainHead, CounterOrder, HWM_PAGE_BYTES, HWM_SLOT_BYTES, TwoSlotHwm, file_dev_ino,
     no_follow_options, sync_parent_dir, write_at_exact,
 };
-use qsag_core::{ExternalMonotoneAnchor, LedgerCheckpoint};
+#[cfg(feature = "std")]
+use qsag_core::ExternalMonotoneAnchor;
+use qsag_core::LedgerCheckpoint;
+#[cfg(feature = "std")]
 use std::boxed::Box;
+#[cfg(feature = "std")]
 use std::collections::BTreeMap;
+#[cfg(feature = "std")]
 use std::fs::{self, File, TryLockError};
+#[cfg(feature = "std")]
 use std::io;
+#[cfg(feature = "std")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "std")]
 use std::vec;
 
+#[cfg(feature = "std")]
 const MAGIC: &[u8; 8] = b"QSNULRG1";
+#[cfg(feature = "std")]
 const LOG_NAME: &str = "registry.log";
+#[cfg(feature = "std")]
 const TMP_NAME: &str = "registry.log.new";
+#[cfg(feature = "std")]
 const PAGE_LEN: usize = HWM_PAGE_BYTES as usize;
+#[cfg(feature = "std")]
 const GENESIS_PREFIX_LEN: usize = 72;
+#[cfg(feature = "std")]
 const HWM_FIRST_PAGE: u32 = 1;
+#[cfg(feature = "std")]
 const SLOT_A_OFFSET: usize = PAGE_LEN;
+#[cfg(feature = "std")]
 const SLOT_B_OFFSET: usize = 2 * PAGE_LEN;
+#[cfg(feature = "std")]
 const HEADER_LEN: usize = 3 * PAGE_LEN;
 const BODY_LEN: usize = 144;
+#[cfg(feature = "std")]
 const RECORD_LEN: usize = BODY_LEN + 32;
 /// Records authenticated per read while opening.
+#[cfg(feature = "std")]
 const OPEN_BATCH_RECORDS: usize = 512;
+#[cfg(feature = "std")]
 const _: () = assert!(GENESIS_PREFIX_LEN <= PAGE_LEN && HWM_SLOT_BYTES <= PAGE_LEN);
 
 const KIND_ENROLL: u8 = 1;
@@ -158,6 +180,7 @@ impl MigrationBinding {
         )
     }
 
+    #[cfg(feature = "std")]
     fn encode(&self, kind: u8) -> [u8; BODY_LEN] {
         let mut body = [0; BODY_LEN];
         body[0] = kind;
@@ -170,6 +193,7 @@ impl MigrationBinding {
         body
     }
 
+    #[cfg(feature = "std")]
     fn decode(body: &[u8]) -> Option<(u8, Self)> {
         if body.len() != BODY_LEN || body[2..8] != [0; 6] {
             return None;
@@ -225,6 +249,10 @@ pub struct Receipt {
     /// storage for [`NullifierRegistry::open_at_least`].
     pub checkpoint: LedgerCheckpoint,
 }
+
+#[cfg(feature = "std")]
+mod fs_store {
+    use super::*;
 
 #[derive(Debug)]
 pub enum RegistryError {
@@ -1625,3 +1653,6 @@ mod tests {
         ));
     }
 }
+}
+#[cfg(feature = "std")]
+pub use fs_store::*;

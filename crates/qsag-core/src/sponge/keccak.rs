@@ -272,11 +272,50 @@ impl Cshake256Xof {
             if let Some(state) = cached_customization_midstate(customization) {
                 xof.state = state;
             } else {
-                let prefix = cshake256_customization_prefix(customization);
-                xof.absorb(&prefix);
+                // Stream `bytepad(encode_string("") || encode_string(customization), 136)`
+                // directly on the stack with zero heap allocation.
+                let mut hdr = [0u8; 16];
+                hdr[0] = 1;
+                hdr[1] = SHAKE256_RATE_BYTES as u8;
+                hdr[2] = 1;
+                hdr[3] = 0;
+                let bit_len = (customization.len() as u128) * 8;
+                let mut be = [0u8; 16];
+                let mut n_bytes = 0usize;
+                let mut tmp = bit_len;
+                while tmp > 0 {
+                    be[n_bytes] = (tmp & 0xFF) as u8;
+                    tmp >>= 8;
+                    n_bytes += 1;
+                }
+                hdr[4] = n_bytes as u8;
+                for i in 0..n_bytes {
+                    hdr[5 + i] = be[n_bytes - 1 - i];
+                }
+                let hdr_len = 5 + n_bytes;
+                xof.absorb(&hdr[..hdr_len]);
+                xof.absorb(customization);
+                let rem = (hdr_len + (customization.len() % SHAKE256_RATE_BYTES)) % SHAKE256_RATE_BYTES;
+                if rem != 0 {
+                    let zeros = [0u8; SHAKE256_RATE_BYTES];
+                    xof.absorb(&zeros[..(SHAKE256_RATE_BYTES - rem)]);
+                }
             }
         }
         xof
+    }
+
+    /// Initialize from a precomputed static customization midstate (`suffix = 0x04`).
+    #[inline]
+    pub const fn from_static_midstate(state: [u64; 25]) -> Self {
+        Self {
+            state,
+            buf: [0u8; SHAKE256_RATE_BYTES],
+            buf_len: 0,
+            suffix: 0x04,
+            squeezing: false,
+            squeeze_offset: 0,
+        }
     }
 
     /// Initialize uncustomized NIST FIPS 202 `SHAKE256` (`suffix = 0x1F`).
@@ -652,11 +691,24 @@ pub fn encode_list_field(xs: &[u8]) -> Vec<u8> {
 /// Self-delimiting multi-field byte frame `leb128(fields.len()) || encode_list_field(f0) || ...`,
 /// matching `Qsag.encodeMultiFrame` (proved unconditionally injective in `Keccak.lean`).
 pub fn encode_multi_frame(fields: &[&[u8]]) -> Vec<u8> {
-    let total: usize = 5 + fields.iter().map(|f| 5 + f.len()).sum::<usize>();
+    #[inline]
+    fn push_leb128_stack(out: &mut Vec<u8>, mut n: usize) {
+        loop {
+            if n < 128 {
+                out.push(n as u8);
+                break;
+            }
+            out.push(0x80 | ((n & 0x7F) as u8));
+            n >>= 7;
+        }
+    }
+    let total: usize = fields
+        .iter()
+        .fold(10usize, |acc, f| acc.saturating_add(10).saturating_add(f.len()));
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&leb128(fields.len()));
+    push_leb128_stack(&mut out, fields.len());
     for f in fields {
-        out.extend_from_slice(&leb128(f.len()));
+        push_leb128_stack(&mut out, f.len());
         out.extend_from_slice(f);
     }
     out

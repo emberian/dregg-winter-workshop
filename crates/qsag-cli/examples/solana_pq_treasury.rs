@@ -1,18 +1,21 @@
 //! Offline Ed25519 migration and staged threshold treasury spends.
 use qsag_accel::sha2::sha256_tagged;
 use qsag_agg::zk_hem::v2::params::Profile;
-use qsag_core::belt_latch::{BeltLatch, BeltLatchError, FsBeltWal};
+use qsag_core::belt_latch::{
+    BELT_LATCH_MAX_STATE_BYTES, BeltLatch, BeltLatchError, FsBeltWal,
+};
 use qsag_fts::{
-    FrontierDpTable, FrontierFtsProfile, FrontierFtsPublicKey, FrontierFtsSignature,
-    FrontierFtsSigningKey, FsWalFtsEpochLatch, verify_frontier_fts,
+    COMPACT1122_CURSOR_BYTES, COMPACT1122_SIG_BYTES, FrontierDpTable, FrontierFtsProfile,
+    FrontierFtsSigningKey, FsWalFtsEpochLatch, verify_compact1122_wire,
+    verify_compact1122_wire_sbf,
 };
 use qsag_migrate::hem::relations::{
     Credential, KeySource, Lock, OwnershipError, OwnershipProof, OwnershipStatement,
     OwnershipWitness, prove_ownership, verify_ownership,
 };
 use qsag_quorum::hem_quorum::{
-    HEM_JORTS_SIG_BYTES, HemDynamicShamirQuorum, HemJortsPublicKey, HemJortsSignature,
-    HemQuorumError, verify_hem_jorts_signature,
+    HEM_JORTS_PK_BYTES, HEM_JORTS_SIG_BYTES, HemDynamicShamirQuorum, HemJortsPublicKey,
+    HemQuorumError, verify_hem_jorts_signature_wire,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -135,53 +138,68 @@ impl Treasury {
         recipient: &[u8; 32],
         amount: u64,
         leaf: u32,
-        key: &FrontierFtsPublicKey,
+        pk_seed: &[u8; 32],
+        pk_root: &[u8; 32],
     ) -> [u8; 32] {
-        let mut frame = self.domain.to_vec();
-        frame.extend(self.vault);
-        frame.extend(self.committee.to_bytes());
-        frame.extend(recipient);
-        frame.extend(amount.to_le_bytes());
-        frame.extend(leaf.to_le_bytes());
-        frame.extend(key.pk_seed);
-        frame.extend(&key.root);
+        let mut frame = [0u8; 32 + 32 + HEM_JORTS_PK_BYTES + 32 + 8 + 4 + 32 + 32];
+        frame[0..32].copy_from_slice(&self.domain);
+        frame[32..64].copy_from_slice(&self.vault);
+        frame[64..64 + HEM_JORTS_PK_BYTES].copy_from_slice(&self.committee.to_bytes());
+        let mut p = 64 + HEM_JORTS_PK_BYTES;
+        frame[p..p + 32].copy_from_slice(recipient);
+        p += 32;
+        frame[p..p + 8].copy_from_slice(&amount.to_le_bytes());
+        p += 8;
+        frame[p..p + 4].copy_from_slice(&leaf.to_le_bytes());
+        p += 4;
+        frame[p..p + 32].copy_from_slice(pk_seed);
+        p += 32;
+        frame[p..p + 32].copy_from_slice(pk_root);
         sha256_tagged(b"Solana treasury spend v1", &frame)
     }
 
-    /// Both authorizations cover the same transfer. Commit the debit and replay
-    /// counter together after checking the canonically decoded signatures.
-    fn execute(
-        &mut self,
-        recipient: &[u8; 32],
-        bytes: &[u8],
-        table: &FrontierDpTable,
-    ) -> Result<(), &'static str> {
+    /// Both authorizations cover the same transfer. Verification runs in `0 B` heap (`no_std`
+    /// wire slices) before committing the debit and monotonic leaf replay counter together.
+    fn execute(&mut self, recipient: &[u8; 32], bytes: &[u8]) -> Result<(), &'static str> {
         if bytes.len() != SPEND_BYTES {
             return Err("spend length");
         }
         let amount = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-        let key = FrontierFtsPublicKey {
-            profile: COMPACT,
-            pk_seed: bytes[8..40].try_into().unwrap(),
-            root: bytes[40..72].to_vec(),
-        };
-        let approval = HemJortsSignature::from_bytes_canonical(&bytes[72..APPROVAL_END])
-            .ok_or("committee encoding")?;
-        let leaf = approval.stateful_leaf_idx;
+        let pk_seed: &[u8; 32] = bytes[8..40].try_into().unwrap();
+        let pk_root: &[u8; 32] = bytes[40..72].try_into().unwrap();
+        let approval_bytes: &[u8; HEM_JORTS_SIG_BYTES] =
+            bytes[72..APPROVAL_END].try_into().unwrap();
+        let compact_bytes: &[u8; COMPACT1122_SIG_BYTES] =
+            bytes[APPROVAL_END..].try_into().unwrap();
+
+        let leaf = u32::from_le_bytes(approval_bytes[32..36].try_into().unwrap());
+        if (leaf as usize) >= qsag_quorum::hem_quorum::HEM_JORTS_MAX_LEAVES {
+            return Err("committee encoding");
+        }
         if leaf < self.next_leaf {
             return Err("unexpected leaf");
         }
-        let digest = self.spend_digest(recipient, amount, leaf, &key);
+        let digest = self.spend_digest(recipient, amount, leaf, pk_seed, pk_root);
+        let committee_bytes = self.committee.to_bytes();
+
         let start = Instant::now();
-        if !verify_hem_jorts_signature(&self.committee, &digest, &approval) {
+        let Some(verified_leaf) =
+            verify_hem_jorts_signature_wire(&committee_bytes, &digest, approval_bytes)
+        else {
             return Err("committee signature");
-        }
+        };
+        debug_assert_eq!(verified_leaf, leaf);
         let jorts_us = start.elapsed().as_micros();
+
         let start = Instant::now();
-        let signature = FrontierFtsSignature::from_bytes(COMPACT, &bytes[APPROVAL_END..])
-            .map_err(|_| "compact encoding")?;
-        verify_frontier_fts(&key, table, &digest, &signature).map_err(|_| "compact signature")?;
+        verify_compact1122_wire(pk_seed, pk_root, &digest, compact_bytes)
+            .map_err(|_| "compact signature")?;
         let compact_us = start.elapsed().as_micros();
+        let start_sbf = Instant::now();
+        verify_compact1122_wire_sbf(pk_seed, pk_root, &digest, compact_bytes)
+            .map_err(|_| "compact signature")?;
+        let compact_sbf_us = start_sbf.elapsed().as_micros();
+
         if *recipient == self.vault {
             return Err("self transfer");
         }
@@ -198,10 +216,12 @@ impl Treasury {
             .ok_or("insufficient balance")?;
         self.next_leaf = leaf.checked_add(1).ok_or("exhausted")?;
         self.lamports = balance;
+        // Map keys already present in `credits` update in place (`0 B` allocation); reserve
+        // `credits` outside the cryptographic verifier path above.
         self.credits.insert(*recipient, credit);
         println!(
-            "Leaf {} debited {amount} lamports, balance {balance}. Verification: Jorts {jorts_us} µs, Compact1122 {compact_us} µs",
-            approval.stateful_leaf_idx
+            "Leaf {} debited {amount} lamports, balance {balance}. Verification (0 B heap): Jorts {jorts_us} µs, Compact1122 SIMD {compact_us} µs (scalar SBF {compact_sbf_us} µs)",
+            verified_leaf
         );
         Ok(())
     }
@@ -232,7 +252,8 @@ fn authorize(
     )
     .unwrap();
     let mut key = key.attach_wal(Box::new(wal)).unwrap();
-    let digest = treasury.spend_digest(recipient, amount, index, &key.pk);
+    let pk_root: &[u8; 32] = key.pk.root.as_slice().try_into().unwrap();
+    let digest = treasury.spend_digest(recipient, amount, index, &key.pk.pk_seed, pk_root);
     let (t, n) = quorum.threshold_and_size();
     let signers: Vec<_> = (0..t).map(|i| (i + index as usize) % n).collect();
     let ackers: Vec<_> = (0..n).collect();
@@ -424,19 +445,19 @@ fn run(t: usize, n: usize, table: &FrontierDpTable) {
         let writer = PacketWriter::new(&dir.0, vault, recipient, program);
         let mut spend = writer.transport(&envelope);
         assert_eq!(
-            treasury.execute(&random(), &spend, table),
+            treasury.execute(&random(), &spend),
             Err("committee signature")
         );
         *spend.last_mut().unwrap() ^= 1;
         assert_eq!(
-            treasury.execute(&recipient, &spend, table),
+            treasury.execute(&recipient, &spend),
             Err("compact signature")
         );
         *spend.last_mut().unwrap() ^= 1;
-        treasury.execute(&recipient, &spend, table).unwrap();
+        treasury.execute(&recipient, &spend).unwrap();
         assert_eq!(treasury.credits[&recipient], amount);
         assert_eq!(
-            treasury.execute(&recipient, &spend, table),
+            treasury.execute(&recipient, &spend),
             Err("unexpected leaf")
         );
     }
@@ -444,20 +465,20 @@ fn run(t: usize, n: usize, table: &FrontierDpTable) {
 }
 
 fn main() {
-    let table = FrontierDpTable::build(COMPACT);
-    let p = table.params;
-    let entries = (p.frontier_len + 1) * (p.tree_height + 1 + p.target_sum + 1);
+    let signer_table = FrontierDpTable::build(COMPACT);
     println!(
-        "Compact1122 verification tables: {} B of U384 entries",
-        entries * size_of::<qsag_fts::U384>()
+        "Compact1122 streaming SBF verifier: 0 B heap, {} B resumable cursor, {} B BeltLatch state",
+        COMPACT1122_CURSOR_BYTES, BELT_LATCH_MAX_STATE_BYTES
     );
-    run(2, 3, &table);
-    run(3, 4, &table);
+    run(2, 3, &signer_table);
+    run(3, 4, &signer_table);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qsag_core::belt_latch::BeltLatchFixedState;
+    use qsag_fts::Compact1122VerifyCursor;
 
     #[test]
     fn rejects_out_of_order_and_premature_final_chunks() {
@@ -512,10 +533,10 @@ mod tests {
 
     #[test]
     fn rejects_reused_leaf_index() {
-        with_spend(|mut treasury, bytes, recipient, table| {
-            treasury.execute(&recipient, &bytes, table).unwrap();
+        with_spend(|mut treasury, bytes, recipient, _table| {
+            treasury.execute(&recipient, &bytes).unwrap();
             assert_eq!(
-                treasury.execute(&recipient, &bytes, table),
+                treasury.execute(&recipient, &bytes),
                 Err("unexpected leaf")
             );
             assert_eq!(treasury.lamports, 83);
@@ -524,13 +545,101 @@ mod tests {
 
     #[test]
     fn rejects_corrupted_compact1122_sig() {
-        with_spend(|mut treasury, mut bytes, recipient, table| {
+        with_spend(|mut treasury, mut bytes, recipient, _table| {
             *bytes.last_mut().unwrap() ^= 1;
             assert_eq!(
-                treasury.execute(&recipient, &bytes, table),
+                treasury.execute(&recipient, &bytes),
                 Err("compact signature")
             );
             assert_eq!((treasury.next_leaf, treasury.lamports), (0, 100));
+        });
+    }
+
+    #[test]
+    fn rejects_wrong_quorum_root() {
+        with_spend(|mut treasury, bytes, recipient, _table| {
+            let other = HemDynamicShamirQuorum::stage(random(), 2, 3, 1).unwrap();
+            treasury.committee = other.public_key();
+            assert_eq!(
+                treasury.execute(&recipient, &bytes),
+                Err("committee signature")
+            );
+            assert_eq!((treasury.next_leaf, treasury.lamports), (0, 100));
+        });
+    }
+
+    #[test]
+    fn streaming_cursor_and_fixed_belt_latch_match_wire_verification() {
+        with_spend(|treasury, bytes, recipient, _table| {
+            let amount = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let pk_seed: &[u8; 32] = bytes[8..40].try_into().unwrap();
+            let pk_root: &[u8; 32] = bytes[40..72].try_into().unwrap();
+            let approval_bytes: &[u8; HEM_JORTS_SIG_BYTES] =
+                bytes[72..APPROVAL_END].try_into().unwrap();
+            let compact_bytes: &[u8; COMPACT1122_SIG_BYTES] =
+                bytes[APPROVAL_END..].try_into().unwrap();
+            let leaf = u32::from_le_bytes(approval_bytes[32..36].try_into().unwrap());
+            let digest = treasury.spend_digest(&recipient, amount, leaf, pk_seed, pk_root);
+
+            assert_eq!(
+                verify_hem_jorts_signature_wire(
+                    &treasury.committee.to_bytes(),
+                    &digest,
+                    approval_bytes
+                ),
+                Some(leaf)
+            );
+            verify_compact1122_wire_sbf(pk_seed, pk_root, &digest, compact_bytes).unwrap();
+
+            let mut cursor =
+                Compact1122VerifyCursor::init(pk_seed, pk_root, &digest, compact_bytes).unwrap();
+            while !cursor
+                .step(pk_seed, pk_root, &digest, compact_bytes, 400)
+                .unwrap()
+            {
+                let raw = cursor.to_bytes();
+                cursor = Compact1122VerifyCursor::from_bytes(&raw).unwrap();
+            }
+            let mut wrong_digest = digest;
+            wrong_digest[0] ^= 1;
+            assert!(
+                cursor
+                    .step(pk_seed, pk_root, &wrong_digest, compact_bytes, 400)
+                    .is_err()
+            );
+
+            let pk_bytes = treasury.committee.to_bytes();
+            let mut j_cur =
+                qsag_core::poseidon2_mpc::HemJortsVerifyCursor::init(
+                    &pk_bytes,
+                    &digest,
+                    approval_bytes,
+                )
+                .unwrap();
+            assert_eq!(j_cur.step(&pk_bytes, &digest, approval_bytes, 2), Some(None));
+            assert_eq!(
+                j_cur.step(&pk_bytes, &digest, approval_bytes, usize::MAX),
+                Some(Some(leaf))
+            );
+            assert_eq!(
+                j_cur.step(&pk_bytes, &wrong_digest, approval_bytes, 1),
+                None
+            );
+
+            let mut fixed_latch = BeltLatchFixedState::new_empty();
+            let mut latch_buf = [0u8; BELT_LATCH_MAX_STATE_BYTES];
+            assert_eq!(
+                fixed_latch
+                    .bind_consensus_slot(6, leaf.into(), &digest, &[0xAB; 32], &[])
+                    .unwrap(),
+                u64::from(leaf)
+            );
+            let encoded_len = fixed_latch.encode_into(&mut latch_buf).unwrap();
+            let mut decoded = BeltLatchFixedState::decode_exact(&latch_buf[..encoded_len]).unwrap();
+            assert_eq!(
+                decoded.bind_consensus_slot(6, leaf.into(), &digest, &[0xAB; 32], &[]),
+                Err(BeltLatchError::EpochConsumed)
+            );
         });
     }
 }

@@ -152,7 +152,11 @@ where
     if target_workers <= 1 {
         return (0..count).map(f).collect();
     }
-    let chunk = chunk.max(1).max(count.div_ceil(target_workers));
+    let chunk = if count <= target_workers.saturating_mul(2) {
+        chunk.max(1)
+    } else {
+        chunk.max(1).max(count.div_ceil(target_workers))
+    };
     let num_chunks = count.div_ceil(chunk);
     if num_chunks <= 1 {
         return (0..count).map(f).collect();

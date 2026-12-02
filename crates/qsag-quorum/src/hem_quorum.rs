@@ -44,10 +44,11 @@ use qsag_core::poseidon2_mpc::{
     verify_reshared_hem_jorts_key_mpc,
 };
 pub use qsag_core::poseidon2_mpc::{
-    HEM_JORTS_MAX_LEAVES, HEM_JORTS_PK_BYTES, HEM_JORTS_SIG_BYTES, HEM_JORTS_XMSS_HEIGHT,
-    HEM_WOTS_BASE_W, HEM_WOTS_CHAINS, HEM_WOTS_MAX_STEP, HEM_WOTS_TARGET_SUM, HemDigest4,
-    HemDigest5, HemJortsCachedTree, HemJortsPublicKey, HemJortsSignature,
-    verify_hem_jorts_signature,
+    HEM_JORTS_CURSOR_BYTES, HEM_JORTS_MAX_LEAVES, HEM_JORTS_PK_BYTES, HEM_JORTS_SIG_BYTES,
+    HEM_JORTS_XMSS_HEIGHT, HEM_WOTS_BASE_W, HEM_WOTS_CHAINS, HEM_WOTS_MAX_STEP,
+    HEM_WOTS_TARGET_SUM, HemDigest4, HemDigest5, HemJortsCachedTree, HemJortsPublicKey,
+    HemJortsSignature, HemJortsVerifyCursor, verify_hem_jorts_signature,
+    verify_hem_jorts_signature_wire,
 };
 use qsag_core::preprocessing::{
     OtMesh, PartyPrivateRng, commit_and_open_spdz_goldilocks_batch_quorum,

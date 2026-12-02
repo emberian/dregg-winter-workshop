@@ -9,7 +9,6 @@
 pub mod collab;
 pub mod curve;
 pub mod hash;
-#[cfg(feature = "std")]
 pub mod registry;
 pub mod relations;
 pub mod zcash;

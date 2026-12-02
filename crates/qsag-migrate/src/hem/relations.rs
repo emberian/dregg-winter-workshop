@@ -71,7 +71,7 @@
 //! | `Secp256k1Key` | 1 | the key, big-endian |
 //! | `Bip32`, seed root | 2 | first 32 bytes of `SHA512((key ^ ipad) || seed)`, the inner digest of the master HMAC |
 //! | `Ed25519Seed`, `Slip10` | 3 | the RFC 8032 seed of the leaf |
-//! | `Bip32Ed25519` | 5 | the leaf's `k_R` |
+//! | `Bip32Ed25519` | 5 | the root chain code |
 //! | `Bls12381Key` | 6 | the key, big-endian |
 //! | `Bip32`, extended-key root | 7 | the root chain code |
 //!
@@ -1021,7 +1021,7 @@ fn evaluate(lock: Lock, source: &KeySource, witness: &OwnershipWitness) -> Optio
             };
             (public_key != identity).then(|| Evaluated {
                 credential: Credential::Ed25519Key(public_key),
-                nullifier_secret: leaf.0[32..64].try_into().expect("32 bytes"),
+                nullifier_secret: secret[64..96].try_into().expect("96-byte extended key"),
             })
         }
     }
@@ -1188,7 +1188,6 @@ impl OwnershipStatement {
     }
 
     /// The exposure mode the registry records for this statement.
-    #[cfg(feature = "std")]
     pub fn exposure(&self) -> super::registry::KeyExposure {
         if self.key_is_revealed() {
             super::registry::KeyExposure::Revealed
@@ -1198,7 +1197,6 @@ impl OwnershipStatement {
     }
 
     /// The binding a verified statement asks the registry to record.
-    #[cfg(feature = "std")]
     pub fn binding(&self) -> super::registry::MigrationBinding {
         super::registry::MigrationBinding {
             nullifier: self.nullifier,
@@ -1610,12 +1608,13 @@ fn credential_gadget(
         }
         KeySource::Bip32Ed25519 { path } => {
             let bits = alloc_bits(cs, witness.secret);
+            let root_chain = bits[512..].to_vec();
             let (mut kl, mut kr, mut chain) = (
                 bits[..256].to_vec(),
                 bits[256..512].to_vec(),
-                bits[512..].to_vec(),
+                root_chain.clone(),
             );
-            for &index in path {
+            for (step_idx, &index) in path.iter().enumerate() {
                 let mut data = if index >= HARDENED {
                     let mut data = const_bits(&[0]);
                     data.extend(kl.iter().chain(&kr).cloned());
@@ -1636,10 +1635,12 @@ fn credential_gadget(
                 eight_zl.extend_from_slice(&z[..224]);
                 eight_zl.resize(256, Lc::zero());
                 kl = add_wide(cs, &kl, &eight_zl);
-                kr = add_wide(cs, &kr, &z[256..]);
+                if path[step_idx + 1..].iter().any(|&next| next >= HARDENED) {
+                    kr = add_wide(cs, &kr, &z[256..]);
+                }
                 chain = c[256..].to_vec();
             }
-            (ed25519_fixed_base_mul(cs, &kl).encoding_bits(), kr)
+            (ed25519_fixed_base_mul(cs, &kl).encoding_bits(), root_chain)
         }
     }
 }
@@ -2139,14 +2140,22 @@ impl BatchStatement {
     }
 
     /// Whether the lock is a secp256k1 lock without a witness of its own, the batch holds
-    /// 1 to [`MAX_BATCH_ENTRIES`] entries and no path exceeds [`MAX_PATH_DEPTH`].
+    /// 1 to [`MAX_BATCH_ENTRIES`] distinct entries, every `Bip32Root::ExtendedKey` entry
+    /// proves at least one child step (`prefix.len() + tail.len() >= 1`), and no path
+    /// exceeds [`MAX_PATH_DEPTH`].
     pub fn is_well_formed(&self) -> bool {
         self.lock.curve() == Curve::Secp256k1
             && self.lock != Lock::TaprootScriptTree
             && (1..=MAX_BATCH_ENTRIES).contains(&self.entries.len())
-            && self.entries.iter().all(|e| {
-                self.prefix.len() + e.tail.len() <= MAX_PATH_DEPTH
+            && self.entries.iter().enumerate().all(|(idx, e)| {
+                let total_depth = self.prefix.len() + e.tail.len();
+                total_depth <= MAX_PATH_DEPTH
+                    && (self.root != Bip32Root::ExtendedKey || total_depth >= 1)
                     && self.lock.credential(e.credential.value()) == Some(e.credential)
+                    && self.entries[..idx].iter().all(|prev| {
+                        prev.tail != e.tail
+                            && prev.credential.identifier() != e.credential.identifier()
+                    })
             })
     }
 
@@ -2306,7 +2315,6 @@ impl BatchStatement {
     }
 
     /// The bindings a verified batch asks the registry to record, one per entry.
-    #[cfg(feature = "std")]
     pub fn bindings(&self) -> Vec<super::registry::MigrationBinding> {
         (0..self.entries.len())
             .filter_map(|i| self.statement(i))
@@ -4625,5 +4633,94 @@ mod tests {
             4 * child,
             ((4 * child) as f64).log2()
         );
+    }
+
+    #[test]
+    fn batch_rejects_depth_zero_extended_key_and_duplicate_entries() {
+        let node = bip32_master(&seed(32)).unwrap();
+        let witness = OwnershipWitness::extended_key(&node);
+
+        // Depth-0 ExtendedKey (`prefix = []`, `tail = []`) never invokes HMAC-SHA512 on the
+        // chain code and must be rejected on both `derive` and `is_well_formed`.
+        assert!(
+            BatchStatement::derive(
+                Lock::P2pkh,
+                Bip32Root::ExtendedKey,
+                &[],
+                &[(Vec::new(), [0x11; 32])],
+                &witness,
+                [0x22; 32],
+                0,
+            )
+            .is_none()
+        );
+
+        let valid = BatchStatement::derive(
+            Lock::P2pkh,
+            Bip32Root::ExtendedKey,
+            &[],
+            &[(vec![0], [0x11; 32]), (vec![1], [0x33; 32])],
+            &witness,
+            [0x22; 32],
+            0,
+        )
+        .expect("depth-1 extended-key batch is well-formed");
+        assert!(valid.is_well_formed());
+        assert_eq!(valid.bindings().len(), 2);
+
+        let mut forged_depth0 = valid.clone();
+        forged_depth0.entries.truncate(1);
+        forged_depth0.entries[0].tail.clear();
+        assert!(!forged_depth0.is_well_formed());
+        assert!(BatchStatement::from_bytes(&forged_depth0.to_bytes()).is_none());
+
+        // Duplicate tails / duplicate credentials within a single batch must also be rejected.
+        assert!(
+            BatchStatement::derive(
+                Lock::P2pkh,
+                Bip32Root::ExtendedKey,
+                &[0],
+                &[(vec![7], [0x11; 32]), (vec![7], [0x44; 32])],
+                &witness,
+                [0x22; 32],
+                0,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn bip32_ed25519_soft_path_pins_unique_nullifier_independent_of_unconstrained_kr() {
+        let mut ext_a = [0u8; 96];
+        ext_a[0] = 8;
+        ext_a[31] = 0x40;
+        ext_a[32..64].fill(0xAA);
+        ext_a[64..96].fill(0x5C);
+
+        let mut ext_b = ext_a;
+        ext_b[32..64].fill(0xBB);
+
+        let source = KeySource::Bip32Ed25519 { path: vec![0, 1] };
+        let wit_a = OwnershipWitness::ed25519_extended_key(&Ed25519ExtendedKey(ext_a));
+        let wit_b = OwnershipWitness::ed25519_extended_key(&Ed25519ExtendedKey(ext_b));
+
+        let st_a = OwnershipStatement::derive(
+            Lock::Ed25519,
+            source.clone(),
+            &wit_a,
+            [0x77; 32],
+            [0x88; 32],
+            0,
+        )
+        .unwrap();
+        let st_b =
+            OwnershipStatement::derive(Lock::Ed25519, source, &wit_b, [0x77; 32], [0x88; 32], 0)
+                .unwrap();
+
+        assert_eq!(st_a.credential, st_b.credential);
+        assert_eq!(st_a.nullifier, st_b.nullifier);
+
+        let (shape, assignment) = synthesize_ownership(&st_a, &wit_a).unwrap();
+        assert!(shape.is_satisfied(&assignment));
     }
 }

@@ -33,8 +33,9 @@ pub const TAG_LEAF: &[u8] = b"QSAG.FTS.LEAF.V1";
 pub const TAG_MERGE: &[u8] = b"QSAG.FTS.MERGE.V1";
 pub const TAG_CHAIN: &[u8] = b"QSAG.FTS.CHAIN.V1";
 pub const TAG_RAND: &[u8] = b"QSAG.FTS.RAND.V1";
-const TAG_MSG_PRE: &[u8] = b"QSAG.FTS.MSG256.V1";
-const TAG_HMSG: &[u8] = b"QSAG.FTS.HMSG.V1";
+pub(crate) const TAG_MSG_PRE: &[u8] = b"QSAG.FTS.MSG256.V1";
+pub(crate) const TAG_HMSG: &[u8] = b"QSAG.FTS.HMSG.V1";
+pub(crate) const TAG_EPOCH_VOTE: &[u8] = b"QSAG.FTS.EPOCH.VOTE.V1";
 
 /// Parameter profiles for `FrontierSumFts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -698,7 +699,7 @@ impl EpochKeyLink {
     fn message(&self, chain_id: &[u8; 32], vote_digest: &[u8; 32]) -> [u8; 32] {
         let mut digest = [0; 32];
         cshake256_framed_xof(
-            b"QSAG.FTS.EPOCH.VOTE.V1",
+            TAG_EPOCH_VOTE,
             &[
                 chain_id,
                 &self.epoch.to_be_bytes(),
@@ -1416,6 +1417,21 @@ pub fn verify_frontier_fts(
     }
 
     let (frontier, offsets) = dp.unrank(target_rank)?;
+
+    if n == 32
+        && let Ok(pk_root) = <&[u8; 32]>::try_from(pk.root.as_slice())
+    {
+        return crate::streaming::verify_chains_dispatch_32(
+            &pid,
+            &pk.pk_seed,
+            pk_root,
+            p.tree_height,
+            w,
+            &frontier,
+            &offsets,
+            &sig.chain_values,
+        );
+    }
 
     // Advance every frontier node `v_i` from `a_i` to `w - 1`, then fold sibling pairs `(2u, 2u+1)` up to `root`.
     let mut stack: Vec<(u32, [u8; 32])> = Vec::with_capacity(p.frontier_len);

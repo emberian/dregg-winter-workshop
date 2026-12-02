@@ -7,7 +7,7 @@ rust-version.workspace = true
 description = "Zero-knowledge ownership migration proofs (`zk-Hem v2`), threshold collaborative prover (`collab`), Zcash NU7 (`ZIP-2005`/`2007`, Orchard, Sapling), and durable nullifier registry"
 
 [features]
-default = ["std"]
+default = []
 testing-ephemeral = []
 std = [
     "qsag-core/std",
