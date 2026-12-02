@@ -297,12 +297,12 @@ WHIR negative check: envelope slack one unit lower
   axioms: none
 WHIR: the hypotheses are jointly consistent
   theorem: Dsig.ConcreteSecurity.Whir.hypotheses_consistent
-  proved: BCIKS20_Thm1_4_UniqueDecoding Unmodelled.concrete ∧ BCIKS20_Thm1_5_Johnson Unmodelled.concrete ∧ DKT26_Thm5_12_JohnsonLinear_Preprint Unmodelled.concrete ∧ ACFY24_Thm5_2_RbrTerms Unmodelled.concrete ∧ ProofOfWork_RbrTerms_AsAnalysed Unmodelled.concrete ∧ CDHZ25_QromEnvelope Unmodelled.concrete ∧ RomEnvelope_AsStated Unmodelled.concrete
+  proved: BCIKS20_Thm1_4_UniqueDecoding Unmodelled.consistencyWitness ∧ BCIKS20_Thm1_5_Johnson Unmodelled.consistencyWitness ∧ DKT26_Thm5_12_JohnsonLinear_Preprint Unmodelled.consistencyWitness ∧ ACFY24_Thm5_2_RbrTerms Unmodelled.consistencyWitness ∧ ProofOfWork_RbrTerms_AsAnalysed Unmodelled.consistencyWitness ∧ CDHZ25_QromEnvelope Unmodelled.consistencyWitness ∧ RomEnvelope_AsStated Unmodelled.consistencyWitness
   named hypotheses: none
   axioms: Classical.choice, Quot.sound, propext
 WHIR pairs: the pair hypotheses are satisfiable
   theorem: Dsig.ConcreteSecurity.Whir.pair_hypotheses_consistent
-  proved: PairRbrTerms_AsAnalysed Unmodelled.concrete concretePairFloorRbr ∧ PairProofOfWork_RbrTerms_AsAnalysed Unmodelled.concrete concretePairFloorRbr ∧ PairQromEnvelope concretePairFloorRbr concretePairFloorQrom
+  proved: PairRbrTerms_AsAnalysed Unmodelled.consistencyWitness toyPairFloorRbr ∧ PairProofOfWork_RbrTerms_AsAnalysed Unmodelled.consistencyWitness toyPairFloorRbr ∧ PairQromEnvelope toyPairFloorRbr toyPairFloorQrom
   named hypotheses: none
   axioms: propext
 -/

@@ -414,13 +414,13 @@ private def dropGate (d : CanonicalDescriptor) (n : String) : CanonicalDescripto
   { d with polyGates := d.polyGates.filter (fun g => g.name != n) }
 
 def wotsMerkleWiringMutants : List (String × CanonicalDescriptor) :=
-  [("wots_merkle_wiring_tooth_no_digest_copy",
+  [("wots_merkle_wiring_no_digest_copy",
       { wotsMerkleWiringDescriptor with linmemBuses := [spongeCopyBus] }),
-   ("wots_merkle_wiring_tooth_no_sponge_copy",
+   ("wots_merkle_wiring_no_sponge_copy",
       { wotsMerkleWiringDescriptor with linmemBuses := [digestCopyBus] }),
-   ("wots_merkle_wiring_tooth_no_root_bit", dropGate wotsMerkleWiringDescriptor "root_bit"),
-   ("wots_merkle_wiring_tooth_no_sponge_xor", dropGate wotsMerkleWiringDescriptor "sponge_xor"),
-   ("wots_merkle_wiring_tooth_no_block_bool", dropGate wotsMerkleWiringDescriptor "kin_block_bool")]
+   ("wots_merkle_wiring_no_root_bit", dropGate wotsMerkleWiringDescriptor "root_bit"),
+   ("wots_merkle_wiring_no_sponge_xor", dropGate wotsMerkleWiringDescriptor "sponge_xor"),
+   ("wots_merkle_wiring_no_block_bool", dropGate wotsMerkleWiringDescriptor "kin_block_bool")]
 
 theorem wotsMerkleWiringMutants_valid :
     wotsMerkleWiringMutants.all (fun (_, d) =>

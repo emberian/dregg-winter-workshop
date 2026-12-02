@@ -120,6 +120,7 @@ import Dsig.Attacks.PaperAttacksAndDefenses
 import Dsig.Ir.LogUpBridge
 import Dsig.Ir.IntReflect
 import Dsig.Ir.UnifiedSatAndDcbor
+import Dsig.Ir.ValidateFast
 import Dsig.Emit.Dcbor
 import Dsig.Emit.Pass
 import Dsig.Emit.DcborEmit
@@ -226,6 +227,7 @@ import Dsig.Automata.BuchiAndAfa
 import Dsig.Automata.RmfePacking
 import Dsig.Logic.TuAndSos
 import Dsig.Crypto.OuterLabSound
+import Dsig.Crypto.Ring71Crt
 import Dsig.Crypto.Ring71Fold
 import Dsig.DarkCoord.CceSound
 import Dsig.DarkCoord.CollabProverPrivacy
