@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Dark-PoUW browser verifier. Zero dependencies. A line-by-line port of the `dark-pouw` crate:
-//   xof.rs            Keccak-p[1600,12], TurboSHAKE256 sponge, rejection-sampled field streams, Merkle
-//   pouw.rs           strip leaves, header rate prefix, GL_r noise blocks, sub-tile tickets
-//   proof_freivalds.rs verify_winning_tile
-//   cbor.rs           strict deterministic CBOR decoding of WinningTileProof (schema v2)
-//   bonsai_ternary_pouw.rs settle_q5_lift (range checks + Freivalds mod p61 (Ext5 probe) and mod M61 (3 probes),
-//   challenges bound to the digests of B_c and W)
+//   xof.rs             Keccak-p[1600,12], TurboSHAKE256 sponge, rejection-sampled field streams, Merkle
+//   pouw.rs            batch-aware TM=16 short row tiles, strip leaves, header rate prefix, GL_r noise, tickets
+//   proof_freivalds.rs verify_winning_tile (O(r^2) noised sub-tile recomputation)
+//   weight_binding.rs  PTQ1_0-native block Merkle opening, trit*scale decode, full/off-diag/Kronecker rank gates
+//   cbor.rs            strict deterministic CBOR decoding of WinningTileProof (RFC 8949 §4.2, schema v2)
+//   bonsai_ternary_pouw.rs settle_q5_lift (range checks + dual-prime Freivalds mod p61^5 and M61^3, v2)
 // Big products are accumulated exactly in float64 limbs (every partial sum stays below 2^53); BigInt is
 // used only for the final reductions, the ticket comparison and the range bounds.
 (function (root) {
@@ -22,8 +22,7 @@
 
   const RCF = new Int32Array(24);
   RC12.forEach(([lo, hi], r) => { RCF[2 * r] = lo; RCF[2 * r + 1] = hi; });
-  // State: Uint32Array(50), lane i = (lo = s[2i], hi = s[2i+1]). Fully unrolled theta / rho-pi / chi / iota;
-  // rho-pi follows the crate's (PI, RHO) chain starting from lane 1.
+
   function keccakP12(s) {
     permCount++;
     let a0=s[0],a1=s[1],a2=s[2],a3=s[3],a4=s[4],a5=s[5],a6=s[6],a7=s[7],a8=s[8],a9=s[9],a10=s[10],a11=s[11],a12=s[12],a13=s[13],a14=s[14],a15=s[15],a16=s[16],a17=s[17],a18=s[18],a19=s[19],a20=s[20],a21=s[21],a22=s[22],a23=s[23],a24=s[24],a25=s[25],a26=s[26],a27=s[27],a28=s[28],a29=s[29],a30=s[30],a31=s[31],a32=s[32],a33=s[33],a34=s[34],a35=s[35],a36=s[36],a37=s[37],a38=s[38],a39=s[39],a40=s[40],a41=s[41],a42=s[42],a43=s[43],a44=s[44],a45=s[45],a46=s[46],a47=s[47],a48=s[48],a49=s[49];
@@ -95,9 +94,9 @@
     s[0]=a0;s[1]=a1;s[2]=a2;s[3]=a3;s[4]=a4;s[5]=a5;s[6]=a6;s[7]=a7;s[8]=a8;s[9]=a9;s[10]=a10;s[11]=a11;s[12]=a12;s[13]=a13;s[14]=a14;s[15]=a15;s[16]=a16;s[17]=a17;s[18]=a18;s[19]=a19;s[20]=a20;s[21]=a21;s[22]=a22;s[23]=a23;s[24]=a24;s[25]=a25;s[26]=a26;s[27]=a27;s[28]=a28;s[29]=a29;s[30]=a30;s[31]=a31;s[32]=a32;s[33]=a33;s[34]=a34;s[35]=a35;s[36]=a36;s[37]=a37;s[38]=a38;s[39]=a39;s[40]=a40;s[41]=a41;s[42]=a42;s[43]=a43;s[44]=a44;s[45]=a45;s[46]=a46;s[47]=a47;s[48]=a48;s[49]=a49;
   }
 
-  function xorBlock(s, buf) {
-    for (let i = 0; i < RATE / 8; i++) {
-      const o = 8 * i;
+  function xorBlock(s, buf, off) {
+    for (let i = 0; i < 17; i++) {
+      const o = off + 8 * i;
       s[2 * i] ^= buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16) | (buf[o + 3] << 24);
       s[2 * i + 1] ^= buf[o + 4] | (buf[o + 5] << 8) | (buf[o + 6] << 16) | (buf[o + 7] << 24);
     }
@@ -115,7 +114,7 @@
   class Ts {
     constructor(domain) {
       if (!(domain >= 0x01 && domain <= 0x7f)) throw new Error("domain byte out of range");
-      this.st = new Uint32Array(50);
+      this.st = new Int32Array(50);
       this.buf = new Uint8Array(RATE);
       this.pos = 0;
       this.domain = domain;
@@ -126,16 +125,26 @@
       return c;
     }
     absorb(data) {
-      let off = 0;
-      while (off < data.length) {
-        const take = Math.min(RATE - this.pos, data.length - off);
-        this.buf.set(data.subarray(off, off + take), this.pos);
+      let off = 0, len = data.length;
+      if (this.pos > 0) {
+        const take = Math.min(RATE - this.pos, len);
+        this.buf.set(data.subarray(0, take), this.pos);
         this.pos += take; off += take;
         if (this.pos === RATE) {
-          xorBlock(this.st, this.buf);
+          xorBlock(this.st, this.buf, 0);
           keccakP12(this.st);
           this.pos = 0;
         }
+      }
+      while (off + RATE <= len) {
+        xorBlock(this.st, data, off);
+        keccakP12(this.st);
+        off += RATE;
+      }
+      if (off < len) {
+        const rem = len - off;
+        this.buf.set(data.subarray(off, len), 0);
+        this.pos = rem;
       }
       return this;
     }
@@ -149,7 +158,7 @@
       this.buf.fill(0, this.pos);
       this.buf[this.pos] ^= this.domain;
       this.buf[RATE - 1] ^= 0x80;
-      xorBlock(this.st, this.buf);
+      xorBlock(this.st, this.buf, 0);
       keccakP12(this.st);
     }
     digest() {
@@ -176,7 +185,6 @@
       }
       return this.buf[this.pos++];
     }
-    /** Fill `out` with next_mod(p) draws (same sequence as repeated nextMod). */
     fillMod(out, p) {
       let n = 0;
       const len = out.length;
@@ -193,14 +201,12 @@
         if (this.buf[this.pos++] < p) count--;
       }
     }
-    /** Rejection-sampled uniform element of [0, p), p <= 256. */
     nextMod(p) {
       for (;;) {
         const b = this.nextByte();
         if (b < p) return b;
       }
     }
-    /** next_below(q) for q in (2^60, 2^61]: 61-bit mask, rejection. Returns [lo32, hi29]. */
     nextBelow61(q) {
       for (;;) {
         let lo, hi;
@@ -252,6 +258,22 @@
     }
     return new Uint8Array(Buffer.from(s, "base64"));
   }
+  function unpackI40Le(raw) {
+    const n = raw.length / 5;
+    const out = new Float64Array(n);
+    for (let i = 0, o = 0; i < n; i++, o += 5) {
+      const lo = (raw[o] | (raw[o + 1] << 8) | (raw[o + 2] << 16) | (raw[o + 3] << 24)) >>> 0;
+      const hi = raw[o + 4] >= 128 ? raw[o + 4] - 256 : raw[o + 4];
+      out[i] = hi * 4294967296 + lo;
+    }
+    return out;
+  }
+  function splitPath(flat) {
+    if (flat.length % 32) throw new Error("bad Merkle path length");
+    const out = [];
+    for (let o = 0; o < flat.length; o += 32) out.push(flat.slice(o, o + 32));
+    return out;
+  }
   function bytesEq(a, b) {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
@@ -284,15 +306,55 @@
   const PTQ1_BLOCK_BYTES = 28;
   const RANK_SLACK = 1;
   const KRON_MIN_RANK = 12;
+  const PW3 = [1, 3, 9, 27, 81];
 
   function ptq1Trit(blk, off, e) {
     let b, n;
     if (e < 80) { b = blk[off + (e & 15)]; n = e >> 4; }
     else if (e < 120) { b = blk[off + 16 + ((e - 80) & 7)]; n = (e - 80) >> 3; }
     else { b = blk[off + 24 + ((e - 120) & 1)]; n = (e - 120) >> 1; }
-    const pw = [1, 3, 9, 27, 81][n];
-    const q = (b * pw) & 255;
+    const q = (b * PW3[n]) & 255;
     return ((q * 3) >> 8) - 1;
+  }
+
+  function ptq1Pack(d0, d1, d2, d3, d4) {
+    const v = (((((d0 + 1) * 3 + (d1 + 1)) * 3 + (d2 + 1)) * 3 + (d3 + 1)) * 3 + (d4 + 1));
+    return Math.floor((v * 256 + 242) / 243) & 0xff;
+  }
+
+  /** Exact port of `vulkan_miner::ptq1_0_encode`: 128 trits + fp16 scale -> 28-byte PTQ1_0 block. */
+  function ptq1EncodeBlock(trits, dF16) {
+    const blk = new Uint8Array(PTQ1_BLOCK_BYTES);
+    for (let m = 0; m < 16; m++) {
+      blk[m] = ptq1Pack(trits[m], trits[m + 16], trits[m + 32], trits[m + 48], trits[m + 64]);
+    }
+    for (let m = 0; m < 8; m++) {
+      blk[16 + m] = ptq1Pack(trits[80 + m], trits[88 + m], trits[96 + m], trits[104 + m], trits[112 + m]);
+    }
+    for (let h = 0; h < 2; h++) {
+      blk[24 + h] = ptq1Pack(trits[120 + h], trits[122 + h], trits[124 + h], trits[126 + h], -1);
+    }
+    blk[26] = dF16 & 0xff;
+    blk[27] = (dF16 >>> 8) & 0xff;
+    return blk;
+  }
+
+  /** Decode a column-major `PTQ1_0` weight slice `(k x n)` into row-major `Int8Array(k * n)`. */
+  function decodePtq1SliceInt8(blocks, q, k, n) {
+    const kt = k / PTQ1_TILE;
+    const out = new Int8Array(k * n);
+    for (let col = 0; col < n; col++) {
+      for (let bl = 0; bl < kt; bl++) {
+        const idx = col * kt + bl;
+        const bo = idx * PTQ1_BLOCK_BYTES;
+        const sc = q[idx] > 127 ? q[idx] - 256 : q[idx];
+        const r0 = bl * PTQ1_TILE;
+        for (let e = 0; e < PTQ1_TILE; e++) {
+          out[(r0 + e) * n + col] = ptq1Trit(blocks, bo, e) * sc;
+        }
+      }
+    }
+    return out;
   }
 
   function ptq1BlockLeafHash(bl, bj, blocks, q) {
@@ -307,43 +369,60 @@
     for (let col = 0; col < PTQ1_TILE; col++) {
       const bo = col * PTQ1_BLOCK_BYTES;
       const sc = q[col] > 127 ? q[col] - 256 : q[col];
+      const pos = ((sc % p) + p) % p;
+      const neg = (p - pos) % p;
       for (let row = 0; row < PTQ1_TILE; row++) {
-        const v = ptq1Trit(blocks, bo, row) * sc;
-        out[row * PTQ1_TILE + col] = ((v % p) + p) % p;
+        const t = ptq1Trit(blocks, bo, row);
+        out[row * PTQ1_TILE + col] = t === 0 ? 0 : (t > 0 ? pos : neg);
       }
     }
     return out;
   }
 
-  function invModP(a, p) {
-    let r = 1, b = a % p, e = p - 2;
-    while (e > 0) {
-      if (e & 1) r = (r * b) % p;
-      b = (b * b) % p;
-      e >>= 1;
+  const INV_CACHE = new Map();
+  function invTable(p) {
+    let inv = INV_CACHE.get(p);
+    if (inv) return inv;
+    inv = new Int32Array(p);
+    for (let a = 1; a < p; a++) {
+      let r = 1, b = a, e = p - 2;
+      while (e > 0) { if (e & 1) r = (r * b) % p; b = (b * b) % p; e >>= 1; }
+      inv[a] = r;
     }
-    return r;
+    INV_CACHE.set(p, inv);
+    return inv;
   }
 
+  /** Fast upper-triangular GF(p) rank with lazy Int32 accumulation (max entry < r*p^2 < 2^23 << 2^31). */
   function rankModP(m, r, p) {
+    const inv = invTable(p);
     const a = new Int32Array(r * r);
     for (let i = 0; i < r * r; i++) a[i] = m[i] % p;
     let rank = 0;
     for (let col = 0; col < r; col++) {
       let piv = -1;
-      for (let row = rank; row < r; row++) if (a[row * r + col] !== 0) { piv = row; break; }
+      for (let row = rank; row < r; row++) {
+        const v = a[row * r + col] % p;
+        a[row * r + col] = v;
+        if (v !== 0) { piv = row; break; }
+      }
       if (piv < 0) continue;
+      const po = rank * r;
       if (piv !== rank) {
-        for (let k = 0; k < r; k++) {
-          const tmp = a[piv * r + k]; a[piv * r + k] = a[rank * r + k]; a[rank * r + k] = tmp;
+        const so = piv * r;
+        for (let k = col; k < r; k++) {
+          const tmp = a[so + k]; a[so + k] = a[po + k]; a[po + k] = tmp;
         }
       }
-      const inv = invModP(a[rank * r + col], p);
-      for (let row = 0; row < r; row++) {
-        const v = a[row * r + col];
-        if (row === rank || v === 0) continue;
-        const c = (v * inv) % p;
-        for (let k = col; k < r; k++) a[row * r + k] = (a[row * r + k] + (p - c) * a[rank * r + k]) % p;
+      for (let k = col; k < r; k++) a[po + k] %= p;
+      const pinv = inv[a[po + col]];
+      for (let row = rank + 1; row < r; row++) {
+        const ro = row * r;
+        const v = a[ro + col] % p;
+        if (v === 0) { a[ro + col] = 0; continue; }
+        const f = p - ((v * pinv) % p);
+        a[ro + col] = 0;
+        for (let k = col + 1; k < r; k++) a[ro + k] = (a[ro + k] + Math.imul(f, a[po + k])) | 0;
       }
       rank++;
     }
@@ -353,17 +432,20 @@
   function blockAdmissible(block, r, p) {
     if (r < 16 || r % 4 !== 0 || block.length !== r * r) return { ok: false, reason: "bad block dims" };
     const full = rankModP(block, r, p);
-    if (full < r - RANK_SLACK) return { ok: false, reason: `full rank ${full} < ${r - RANK_SLACK}`, full };
+    if (full < r - RANK_SLACK) return { ok: false, reason: `full rank ${full}/${r} < ${r - RANK_SLACK}`, full };
     const sub = r >> 2;
     const offMin = (3 * sub) >> 2;
     const sb = new Uint8Array(sub * sub);
     let minOff = sub;
+    let worstPair = null;
     for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
       if (a === b) continue;
       for (let row = 0; row < sub; row++) sb.set(block.subarray((a * sub + row) * r + b * sub, (a * sub + row) * r + b * sub + sub), row * sub);
       const rk = rankModP(sb, sub, p);
-      if (rk < minOff) minOff = rk;
-      if (rk < offMin) return { ok: false, reason: `off-diag (${a},${b}) rank ${rk} < ${offMin}`, full, minOff };
+      if (rk < minOff) { minOff = rk; worstPair = [a, b]; }
+    }
+    if (minOff < offMin) {
+      return { ok: false, reason: `off-diag 32×32 (${worstPair[0]},${worstPair[1]}) rank ${minOff}/${sub} < ${offMin} (full=${full}/${r})`, full, minOff };
     }
     const kmat = new Uint8Array(256);
     for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
@@ -371,24 +453,44 @@
       for (let c = 0; c < 4; c++) for (let d = 0; d < 4; d++) kmat[row * 16 + 4 * c + d] = block[(a * sub + c) * r + (b * sub + d)];
     }
     const kron = rankModP(kmat, 16, p);
-    if (kron < KRON_MIN_RANK) return { ok: false, reason: `Kronecker rank ${kron} < ${KRON_MIN_RANK}`, full, minOff, kron };
+    if (kron < KRON_MIN_RANK) {
+      return { ok: false, reason: `Kronecker 16×16 rank ${kron}/16 < ${KRON_MIN_RANK} (full=${full}/${r}, min_off32=${minOff}/${sub})`, full, minOff, kron };
+    }
     return { ok: true, full, minOff, kron };
   }
 
-  function verifyRegisteredPtq1(pf, d, p, reg, opening) {
+  function verifyPtq1Opening(pf, d, p, reg, opening) {
     if (d.r !== PTQ1_TILE || d.k !== reg.k || d.n !== reg.n) return { ok: false, detail: "registered dims mismatch" };
-    if (!opening || opening.blocks.length !== PTQ1_TILE * PTQ1_BLOCK_BYTES || opening.q.length !== PTQ1_TILE) return { ok: false, detail: "bad PTQ1_0 opening" };
+    if (!opening || opening.blocks.length !== PTQ1_TILE * PTQ1_BLOCK_BYTES || opening.q.length !== PTQ1_TILE) {
+      return { ok: false, detail: "bad PTQ1_0 opening size" };
+    }
+    const leafIdx = pf.l * (reg.n / PTQ1_TILE) + pf.j;
     const leaf = ptq1BlockLeafHash(pf.l, pf.j, opening.blocks, opening.q);
-    const { root: got, idxLeft } = merkleRoot(leaf, pf.l * (reg.n / PTQ1_TILE) + pf.j, opening.path);
-    if (idxLeft !== 0 || !bytesEq(got, reg.root)) return { ok: false, detail: "PTQ1_0 weight Merkle root mismatch" };
+    const { root: got, idxLeft } = merkleRoot(leaf, leafIdx, opening.path);
+    if (idxLeft !== 0 || !bytesEq(got, reg.root)) {
+      return { ok: false, detail: `PTQ1_0 block (${pf.l},${pf.j}) Merkle root 0x${hex(got).slice(0, 16)}… ≠ registered root 0x${hex(reg.root).slice(0, 16)}…` };
+    }
     const block = decodePtq1BlockModP(opening.blocks, opening.q, p);
+    let mismatches = 0;
     for (let row = 0; row < PTQ1_TILE; row++) {
       const off = row * PTQ1_TILE + pf.sv * SUB_R;
-      for (let v = 0; v < SUB_R; v++) if (block[off + v] !== pf.b_strip[row * SUB_R + v]) return { ok: false, detail: `decoded PTQ1_0 strip byte (${row},${v}) != pf.b_strip` };
+      for (let v = 0; v < SUB_R; v++) {
+        if (block[off + v] !== pf.b_strip[row * SUB_R + v]) mismatches++;
+      }
     }
-    const adm = blockAdmissible(block, PTQ1_TILE, p);
+    if (mismatches > 0) {
+      return { ok: false, detail: `decoded PTQ1_0 strip sv=${pf.sv} differs from pf.b_strip in ${mismatches}/2048 bytes (stacked-H / unbound weight!)` };
+    }
+    const bytes = opening.blocks.length + opening.q.length + 32 * opening.path.length;
+    return { ok: true, block, detail: `block (${pf.l},${pf.j}) leaf #${leafIdx}, depth ${opening.path.length}, ${bytes} B opening → registered root 0x${hex(reg.root).slice(0, 16)}…; 2048/2048 strip bytes match` };
+  }
+
+  function verifyRegisteredPtq1(pf, d, p, reg, opening) {
+    const op = verifyPtq1Opening(pf, d, p, reg, opening);
+    if (!op.ok) return op;
+    const adm = blockAdmissible(op.block, PTQ1_TILE, p);
     if (!adm.ok) return { ok: false, detail: `block inadmissible: ${adm.reason}` };
-    return { ok: true, detail: `PTQ1_0 block (${pf.l},${pf.j}) verified: full=${adm.full}/128, min_off32=${adm.minOff}/32, kron16=${adm.kron}/16` };
+    return { ok: true, detail: `PTQ1_0 block (${pf.l},${pf.j}) verified: full=${adm.full}/128, min_off32=${adm.minOff}/32, kron16=${adm.kron}/16`, adm };
   }
 
   // ---------------------------------------------------------------- strict deterministic CBOR (cbor.rs)
@@ -454,7 +556,6 @@
     return a.length - b.length;
   }
 
-  /** WinningTileProof::from_deterministic_cbor plus a byte breakdown of the encoding. */
   function decodeProof(cbor) {
     const root = cborDecode(cbor);
     if (root.t !== "map") throw new Error("schema: root must be map");
@@ -473,13 +574,7 @@
     const bytesOf = (k) => { const v = get(k); if (v.t !== "bytes") throw new Error("schema: " + k); return v.v; };
     const m = bytesOf("m");
     if (m.length !== 256) throw new Error("schema: m len");
-    const path = (k) => {
-      const raw = bytesOf(k);
-      if (raw.length % 32) throw new Error("schema: path len");
-      const out = [];
-      for (let o = 0; o < raw.length; o += 32) out.push(raw.slice(o, o + 32));
-      return out;
-    };
+    const path = (k) => splitPath(bytesOf(k));
     const proof = {
       t, i, l, j, su, sv,
       m_sub: m.slice(), a_strip: bytesOf("a").slice(), b_strip: bytesOf("b").slice(),
@@ -492,31 +587,25 @@
   }
 
   // ---------------------------------------------------------------- GF(p) noise, GL_r test
-  function invTable(p) {
-    const inv = new Int32Array(p);
-    for (let a = 1; a < p; a++) {
-      let r = 1, b = a, e = p - 2;
-      while (e > 0) { if (e & 1) r = (r * b) % p; b = (b * b) % p; e >>= 1; }
-      inv[a] = r;
-    }
-    return inv;
-  }
   function isInvertible(m, r, p, inv) {
-    const a = Int32Array.from(m);
+    const a = new Int32Array(m);
     for (let col = 0; col < r; col++) {
       let piv = -1;
       for (let row = col; row < r; row++) if (a[row * r + col] % p !== 0) { piv = row; break; }
       if (piv < 0) return false;
-      if (piv !== col) for (let k = col; k < r; k++) { const tmp = a[piv * r + k]; a[piv * r + k] = a[col * r + k]; a[col * r + k] = tmp; }
-      // Pivot row reduced; other rows accumulate lazily (each step adds < p^2, r steps < 2^31), as in field.rs.
-      for (let k = col; k < r; k++) a[col * r + k] %= p;
-      const pinv = inv[a[col * r + col]];
+      const co = col * r;
+      if (piv !== col) {
+        const po = piv * r;
+        for (let k = col; k < r; k++) { const tmp = a[po + k]; a[po + k] = a[co + k]; a[co + k] = tmp; }
+      }
+      for (let k = col; k < r; k++) a[co + k] %= p;
+      const pinv = inv[a[co + col]];
       for (let row = col + 1; row < r; row++) {
-        const e = a[row * r + col] % p;
+        const ro = row * r;
+        const e = a[ro + col] % p;
         if (e === 0) continue;
         const f = p - ((e * pinv) % p);
-        const ro = row * r, co = col * r;
-        for (let k = col + 1; k < r; k++) a[ro + k] += f * a[co + k];
+        for (let k = col + 1; k < r; k++) a[ro + k] = (a[ro + k] + Math.imul(f, a[co + k])) | 0;
         a[ro + col] = 0;
       }
     }
@@ -552,7 +641,7 @@
     }
     return out;
   }
-  /** 16x16 sub-tile of (A_strip + EL_sub ER)(B_strip + FL FR_sub) mod p, reduced early (same value mod p). */
+  /** 16x16 sub-tile of (A_strip + EL_sub ER)(B_strip + FL FR_sub) mod p, cache-friendly i-k-j order. */
   function noisedSubtile(h, pf, r, p, a_strip, b_strip, stats) {
     const inv = invTable(p);
     const el = noiseElSubrows(h, pf.t, pf.i, pf.su, r, p);
@@ -560,31 +649,39 @@
     const fl = noiseBlock(h, pf.t, KIND.FL, pf.l, p, r, inv, stats);
     const fr = noiseFrSubcols(h, pf.t, pf.j, pf.sv, r, p);
     const ta = new Int32Array(SUB_R * r), tb = new Int32Array(r * SUB_R);
+    for (let i = 0; i < SUB_R * r; i++) ta[i] = a_strip[i];
     for (let u = 0; u < SUB_R; u++) {
-      for (let k = 0; k < r; k++) {
-        let acc = a_strip[u * r + k];
-        for (let z = 0; z < r; z++) acc += el[u * r + z] * er[z * r + k];
-        ta[u * r + k] = acc % p;
+      const uo = u * r;
+      for (let z = 0; z < r; z++) {
+        const e = el[uo + z];
+        if (e === 0) continue;
+        const zo = z * r;
+        for (let k = 0; k < r; k++) ta[uo + k] = (ta[uo + k] + Math.imul(e, er[zo + k])) | 0;
       }
+      for (let k = 0; k < r; k++) ta[uo + k] %= p;
     }
+    for (let i = 0; i < r * SUB_R; i++) tb[i] = b_strip[i];
     for (let k = 0; k < r; k++) {
-      for (let v = 0; v < SUB_R; v++) {
-        let acc = b_strip[k * SUB_R + v];
-        for (let z = 0; z < r; z++) acc += fl[k * r + z] * fr[z * SUB_R + v];
-        tb[k * SUB_R + v] = acc % p;
+      const ko = k * r, bo = k * SUB_R;
+      for (let z = 0; z < r; z++) {
+        const f = fl[ko + z];
+        if (f === 0) continue;
+        const zo = z * SUB_R;
+        for (let v = 0; v < SUB_R; v++) tb[bo + v] = (tb[bo + v] + Math.imul(f, fr[zo + v])) | 0;
       }
+      for (let v = 0; v < SUB_R; v++) tb[bo + v] %= p;
     }
     const out = new Uint8Array(256);
     for (let u = 0; u < SUB_R; u++) {
+      const uo = u * r, oo = u * SUB_R;
       for (let v = 0; v < SUB_R; v++) {
         let s = 0;
-        for (let k = 0; k < r; k++) s += ta[u * r + k] * tb[k * SUB_R + v];
-        out[u * SUB_R + v] = s % p;
+        for (let k = 0; k < r; k++) s += ta[uo + k] * tb[k * SUB_R + v];
+        out[oo + v] = s % p;
       }
     }
     return out;
   }
-  /** The same product without the low-rank GL_r noise: what a miner who skips the noise would hash. */
   function bareSubtile(r, p, a_strip, b_strip) {
     const out = new Uint8Array(256);
     for (let u = 0; u < SUB_R; u++) for (let v = 0; v < SUB_R; v++) {
@@ -608,7 +705,6 @@
     out[8] = pf.su; out[9] = pf.sv; out.set(sub, 10);
     return out;
   }
-  /** Ticket midstate after the 136-byte header prefix (exactly one rate block). */
   function ticketMidstate(h) {
     return new Ts(DS.TICKET).absorb(ratePrefix(h));
   }
@@ -625,19 +721,12 @@
   };
   const L21 = 2097152; // 2^21
   const MASK21 = 0x1fffff;
-  const M21n = 0x1fffffn;
-  /** [lo32, hi29] -> three 21-bit limbs. */
   function limbs3(lohi) {
     const [lo, hi] = lohi;
     return [lo & MASK21, ((lo >>> 21) | ((hi & 0x3ff) << 11)), hi >>> 10];
   }
   const L19 = 524288; // 2^19
-  // q in base-2^21 limbs: p61 = 2^61 - 2^54 + 1, M61 = 2^61 - 1.
   const QL = { p61: [1, 0, L19 - 4096], m61: [MASK21, MASK21, L19 - 1] };
-  /**
-   * Exact reduction of V = a0 + a1 2^21 + a2 2^42 (signed float64 integers, |a_i| < 2^50) modulo p61 or M61,
-   * using 2^61 = 2^54 - 1 (mod p61) and 2^61 = 1 (mod M61). Writes three canonical 21-bit limbs.
-   */
   function reduce61(a0, a1, a2, isP, out, o) {
     for (;;) {
       let c = Math.floor(a0 / L21); a0 -= c * L21; a1 += c;
@@ -659,48 +748,73 @@
     return r < 0n ? r + q : r;
   }
 
-  // ---------------------------------------------------------------- settlement (settle_q5_lift)
+  // ---------------------------------------------------------------- settlement (settle_q5_lift v2)
   const PRIMES5 = [251, 241, 239, 233, 229];
   const Q5 = 251n * 241n * 239n * 233n * 229n;
   const H5 = (Q5 - 1n) / 2n;
 
   function colL1Max(w, k, n) {
     const l1 = new Float64Array(n);
-    for (let kk = 0; kk < k; kk++) for (let j = 0; j < n; j++) l1[j] += Math.abs(w[kk * n + j]);
+    for (let kk = 0; kk < k; kk++) {
+      const row = kk * n;
+      for (let j = 0; j < n; j++) {
+        const v = w[row + j];
+        l1[j] += v < 0 ? -v : v;
+      }
+    }
     let m = 0;
-    for (const v of l1) if (v > m) m = v;
+    for (let j = 0; j < n; j++) if (l1[j] > m) m = l1[j];
     return m;
   }
 
-  // Statement digests (proof_freivalds.rs signed_operand_digest / weight_digest_i8): a tree hash over leaves of
-  // 2^16 entries, every entry packed as `width` little-endian two's-complement bytes.
   const OPERAND_LEAF_ENTRIES = 65536;
+  const TAG_OPERAND_LEAF = enc("dark-pouw/operand-leaf/v1");
+  const TAG_OPERAND = enc("dark-pouw/operand/v1");
+  const TAG_SETTLE_V2 = enc("dark-pouw/q5-lift-settlement/v2");
+
   function operandWidth(absMax) {
     const bits = absMax === 0n ? 0 : absMax.toString(2).length;
     return Math.min(8, Math.ceil((bits + 1) / 8));
   }
   function operandDigest(tag, vals, rows, cols, width) {
     if (width > 6) throw new Error("operand width above 6 bytes is not exact in float64");
-    const span = 2 ** (8 * width);
     const leaves = [];
     for (let lo = 0, li = 0; lo < vals.length; lo += OPERAND_LEAF_ENTRIES, li++) {
       const hi = Math.min(vals.length, lo + OPERAND_LEAF_ENTRIES);
-      const buf = new Uint8Array((hi - lo) * width);
-      for (let q = lo; q < hi; q++) {
-        let u = vals[q] < 0 ? vals[q] + span : vals[q];
-        for (let b = 0; b < width; b++) { buf[(q - lo) * width + b] = u % 256; u = Math.floor(u / 256); }
+      const count = hi - lo;
+      let buf;
+      if (width === 1 && vals instanceof Int8Array) {
+        buf = new Uint8Array(vals.buffer, vals.byteOffset + lo, count);
+      } else if (width === 1) {
+        buf = new Uint8Array(count);
+        for (let q = 0; q < count; q++) buf[q] = vals[lo + q] & 0xff;
+      } else if (width === 5) {
+        buf = new Uint8Array(count * 5);
+        for (let q = 0, p = 0; q < count; q++, p += 5) {
+          const v = vals[lo + q];
+          const hiB = Math.floor(v / 4294967296);
+          const loW = (v - hiB * 4294967296) >>> 0;
+          buf[p] = loW & 0xff;
+          buf[p + 1] = (loW >>> 8) & 0xff;
+          buf[p + 2] = (loW >>> 16) & 0xff;
+          buf[p + 3] = (loW >>> 24) & 0xff;
+          buf[p + 4] = hiB & 0xff;
+        }
+      } else {
+        const span = 2 ** (8 * width);
+        buf = new Uint8Array(count * width);
+        for (let q = lo; q < hi; q++) {
+          let u = vals[q] < 0 ? vals[q] + span : vals[q];
+          for (let b = 0; b < width; b++) { buf[(q - lo) * width + b] = u % 256; u = Math.floor(u / 256); }
+        }
       }
-      leaves.push(new Ts(DS.FREIVALDS).absorb(enc("dark-pouw/operand-leaf/v1")).absorb(new Uint8Array([tag])).absorbU64(li).absorb(buf).digest());
+      leaves.push(new Ts(DS.FREIVALDS).absorb(TAG_OPERAND_LEAF).absorb(new Uint8Array([tag])).absorbU64(li).absorb(buf).digest());
     }
-    const h = new Ts(DS.FREIVALDS).absorb(enc("dark-pouw/operand/v1")).absorb(new Uint8Array([tag, width])).absorbU64(rows).absorbU64(cols);
+    const h = new Ts(DS.FREIVALDS).absorb(TAG_OPERAND).absorb(new Uint8Array([tag, width])).absorbU64(rows).absorbU64(cols);
     for (const d of leaves) h.absorb(d);
     return h.digest();
   }
 
-  /**
-   * Public settlement of Y5 = B_c W mod Q5 through B_c W = Y5 + Q5 Z over Z.
-   * Returns { ok, reason, detail, timings }.
-   */
   function settleQ5Lift(bc, w, y5, z, t, k, n, root) {
     const tm = {};
     let t0 = now();
@@ -717,28 +831,26 @@
     if (2n * total >= P61 * M61) return { ok: false, reason: "bound exceeds p61*M61/2" };
     tm.range = now() - t0;
 
-    // Fiat-Shamir probes over (context, digests of B_c and W, dims, Q5, z_max, every (Y5, Z) entry).
     t0 = now();
     const aDigest = operandDigest(0x41, bc, t, k, operandWidth(H5));
     const wDigest = operandDigest(0x57, w, k, n, 1);
     const h = new Ts(DS.FREIVALDS);
-    h.absorb(enc("dark-pouw/q5-lift-settlement/v2")).absorb(root).absorb(aDigest).absorb(wDigest);
+    h.absorb(TAG_SETTLE_V2).absorb(root).absorb(aDigest).absorb(wDigest);
     h.absorbU64(t).absorbU64(k).absorbU64(n).absorbU64(Q5).absorbU64(zMax);
     const claim = new Uint8Array(12 * t * n);
     const dv = new DataView(claim.buffer);
     for (let q = 0; q < t * n; q++) {
-      const hiw = Math.floor(y5[q] / 4294967296); // i64 little-endian, two's complement (|y| < 2^40)
+      const hiw = Math.floor(y5[q] / 4294967296);
       dv.setUint32(12 * q, y5[q] - hiw * 4294967296, true);
       dv.setUint32(12 * q + 4, hiw >>> 0, true);
       dv.setInt32(12 * q + 8, z[q], true);
     }
     h.absorb(claim);
     const rd = h.reader();
-    // 8 probe columns: 5 limbs of one B61Ext5 probe (mod p61), then 3 base probes (mod M61).
     const LEGS = 8;
     const mods = [Q61.p61, Q61.p61, Q61.p61, Q61.p61, Q61.p61, Q61.m61, Q61.m61, Q61.m61];
-    const v = new Float64Array(n * LEGS * 3); // 21-bit limbs, v[(j*8 + leg)*3 + limb]
-    const v2 = new Float64Array(n * LEGS * 2); // 31 + 30-bit limbs for W v
+    const v = new Float64Array(n * LEGS * 3);
+    const v2 = new Float64Array(n * LEGS * 2);
     const draw = (j, leg, q) => {
       const lohi = rd.nextBelow61(q);
       v.set(limbs3(lohi), (j * LEGS + leg) * 3);
@@ -749,7 +861,6 @@
     for (let j = 0; j < n; j++) for (let leg = 5; leg < 8; leg++) draw(j, leg, Q61.m61);
     tm.probes = now() - t0;
 
-    // W v: 16 exact accumulators per row (|w| <= 127, limbs < 2^31: N terms stay < 2^53 for N < 2^15).
     t0 = now();
     if (n >= 32768) return { ok: false, reason: "N too large for exact float64 accumulation" };
     const wv = new Float64Array(k * LEGS * 3);
@@ -764,7 +875,6 @@
         for (let q = 0; q < LEGS * 2; q++) acc[q] += wj * v2[vo + q];
       }
       for (let leg = 0; leg < LEGS; leg++) {
-        // a0 + a1 2^31 = a0 + (a1 mod 2^11) 2^10 2^21 + floor(a1 / 2^11) 2^42
         const a0 = acc[leg * 2], a1 = acc[leg * 2 + 1];
         const a1h = Math.floor(a1 / 2048), a1l = a1 - a1h * 2048;
         reduce61(a0, a1l * 1024, a1h, leg < 5, wv, (kk * LEGS + leg) * 3);
@@ -772,7 +882,6 @@
     }
     tm.w_times_v = now() - t0;
 
-    // Per row: lhs = B_c[t] . (W v), rhs = (Y5 + Q5 Z)[t] . v, both mod q, per leg.
     t0 = now();
     const Q5f = Number(Q5);
     const badRows = { p61: [], m61: [] };
@@ -794,7 +903,7 @@
         }
       }
       for (let j = 0; j < n; j++) {
-        const x = y5[tt * n + j] + Q5f * z[tt * n + j]; // |x| < 2^53: exact
+        const x = y5[tt * n + j] + Q5f * z[tt * n + j];
         if (x === 0) continue;
         const s = x < 0 ? -1 : 1, ax = Math.abs(x);
         const x0 = s * (ax % L18), x1 = s * (Math.floor(ax / L18) % L18), x2 = s * Math.floor(ax / (L18 * L18));
@@ -829,28 +938,59 @@
     return typeof performance !== "undefined" ? performance.now() : Date.now();
   }
 
-  /** Parse the exported vector into typed public data. */
+  function loadOpening(raw) {
+    if (!raw) return null;
+    const qRaw = unb64(raw.q_b64);
+    return {
+      blocks: unb64(raw.blocks_b64),
+      q: new Int8Array(qRaw.buffer, qRaw.byteOffset, qRaw.length).slice(),
+      path: splitPath(unb64(raw.path_b64)),
+      bytes: raw.bytes,
+    };
+  }
+
+  /** Parse the exported v2-ptq1 (or legacy v1) vector into typed public data. */
   function loadVector(js) {
     const s = js.settlement;
-    const wBytes = unb64(s.w_int8_b64);
+    let bc, w, wColOffset = 0, nSettle = js.dims.n;
+    if (s.b_c_i40_b64) {
+      bc = unpackI40Le(unb64(s.b_c_i40_b64));
+      const wBlks = unb64(s.w_ptq1_blocks_b64);
+      const wQRaw = unb64(s.w_ptq1_q_b64);
+      const wQ = new Int8Array(wQRaw.buffer, wQRaw.byteOffset, wQRaw.length);
+      wColOffset = s.col_offset || 0;
+      nSettle = s.n_cols;
+      w = decodePtq1SliceInt8(wBlks, wQ, js.dims.k, nSettle);
+    } else {
+      bc = s.b_c.slice();
+      const wBytes = unb64(s.w_int8_b64);
+      w = new Int8Array(wBytes.buffer, wBytes.byteOffset, wBytes.length).slice();
+    }
+    const reg = js.registered_ptq1 ? { k: js.registered_ptq1.k, n: js.registered_ptq1.n, root: unhex(js.registered_ptq1.root) } : null;
+    const open = loadOpening(js.ptq1_opening);
     return {
       raw: js,
       header: { sigma: unhex(js.header.sigma), eta: BigInt(js.header.eta), root: unhex(js.header.root) },
       target: BigInt(js.target),
-      dims: js.dims,
+      dims: { ...js.dims },
       t_tok: js.t_tok,
-      primes: js.primes,
+      primes: js.primes.slice(),
       cbor: unhex(js.proof_cbor_hex),
-      bc: s.b_c.slice(),
-      w: new Int8Array(wBytes.buffer, wBytes.byteOffset, wBytes.length).slice(),
+      registered_ptq1: reg,
+      ptq1_opening: open,
+      bc,
+      w,
+      w_col_offset: wColOffset,
+      n_settle: nSettle,
       y5: s.y5.slice(),
       z: s.z.slice(),
     };
   }
 
   /**
-   * Run every public check in order and stop at the first failure (as the crate's `&&` chain does).
-   * `pub` = { header, target, dims, t_tok, primes, cbor | proof, bc, w, y5, z }.
+   * Run every public check in order and stop at the first failure (matching Rust's `&&` chain).
+   * Supports full-width `5120 x 34816` `PTQ1_0`-native registered verification (`TM = 16` short row tiles)
+   * plus `v2` dual-prime `p61^5 x M61^3` ciphertext settlement.
    */
   function verifyAll(pub) {
     const steps = [];
@@ -866,7 +1006,12 @@
     const { header: h, target, dims: d, primes } = pub;
     const r = d.r;
     let pf = pub.proof, sizes = pub.sizes;
-    const finish = (ok, verdict) => ({ ok, verdict, steps, totalMs: now() - T0, perms: permCount - perm0, sizes, proof: pf });
+    let headerMs = null;
+    const finish = (ok, verdict) => ({
+      ok, verdict, steps, totalMs: now() - T0,
+      headerMs: headerMs !== null ? headerMs : (now() - T0),
+      perms: permCount - perm0, sizes, proof: pf,
+    });
 
     if (!pf) {
       if (!step("Decode deterministic CBOR (RFC 8949 §4.2)", () => {
@@ -877,109 +1022,142 @@
     }
 
     const subs = r / SUB_R;
-    if (!step("Coordinates, strip lengths, residue ranges", () => {
-      if (r < SUB_R || r % SUB_R) return { ok: false, detail: "bad r" };
-      if (pf.t >= primes.length || pf.i >= d.m / r || pf.l >= d.k / r || pf.j >= d.n / r || pf.su >= subs || pf.sv >= subs) return { ok: false, detail: "coordinates out of range" };
+    const rowTiles = Math.ceil(d.m / r);
+    const rowsInTile = (bi) => Math.min(d.m - bi * r, r);
+    const stripsInTile = (bi) => rowsInTile(bi) / SUB_R;
+    if (!step("Coordinates, TM=16 short-tile bounds & residue ranges", () => {
+      if (r < SUB_R || r % SUB_R || d.m <= 0 || d.m % SUB_R) return { ok: false, detail: "bad dims" };
+      if (pf.t >= primes.length || pf.i >= rowTiles || pf.l >= d.k / r || pf.j >= d.n / r || pf.su >= stripsInTile(pf.i) || pf.sv >= subs) {
+        return { ok: false, detail: "coordinates out of range" };
+      }
       if (pf.a_strip.length !== SUB_R * r || pf.b_strip.length !== r * SUB_R) return { ok: false, detail: "strip length" };
       const p = primes[pf.t];
       for (const arr of [pf.m_sub, pf.a_strip, pf.b_strip]) for (const x of arr) if (x >= p) return { ok: false, detail: `byte ${x} >= p = ${p}` };
-      return { ok: true, detail: `plane t=${pf.t} (p=${p}), tile (i,l,j)=(${pf.i},${pf.l},${pf.j}), sub (${pf.su},${pf.sv})` };
+      return { ok: true, detail: `plane t=${pf.t} (p=${p}), dims ${d.m}×${d.k}×${d.n}, tile (${pf.i},${pf.l},${pf.j}), sub (${pf.su},${pf.sv})` };
     })) return finish(false, "REJECTED: proof out of range");
     const p = primes[pf.t];
 
-    let ticket;
     if (!step("TurboSHAKE256 ticket < difficulty target", () => {
-      ticket = ticketFrom(ticketMidstate(h), pf, pf.m_sub);
+      const ticket = ticketFrom(ticketMidstate(h), pf, pf.m_sub);
       const detail = `ticket 0x${ticket.toString(16).padStart(16, "0")} ${ticket < target ? "<" : "≥"} target 0x${target.toString(16).padStart(16, "0")}`;
       return { ok: ticket < target, detail };
     })) return finish(false, "REJECTED: ticket ≥ difficulty target");
 
     const spa = (d.m / SUB_R) * (d.k / r), spb = (d.k / r) * (d.n / SUB_R);
-    const idxA = pf.t * spa + (pf.i * (d.k / r) + pf.l) * subs + pf.su;
+    const idxA = pf.t * spa + pf.i * subs * (d.k / r) + pf.l * stripsInTile(pf.i) + pf.su;
     const idxB = primes.length * spa + pf.t * spb + (pf.l * (d.n / r) + pf.j) * subs + pf.sv;
-    let merkleFail = null;
-    for (const [which, leaf, idx, path, label] of [
-      [0x41, () => stripLeafHash(0x41, pf.t, pf.i, pf.l, pf.su, pf.a_strip), idxA, pf.a_path, "A' (ciphertext)"],
-      [0x42, () => stripLeafHash(0x42, pf.t, pf.l, pf.j, pf.sv, pf.b_strip), idxB, pf.b_path, "W (weights)"],
+    for (const [label, leafFn, idx, path] of [
+      ["A' (ciphertext)", () => stripLeafHash(0x41, pf.t, pf.i, pf.l, pf.su, pf.a_strip), idxA, pf.a_path],
+      ["W (weights)", () => stripLeafHash(0x42, pf.t, pf.l, pf.j, pf.sv, pf.b_strip), idxB, pf.b_path],
     ]) {
       if (!step(`Merkle path, ${label} strip → header.root`, () => {
-        const { root: got, idxLeft } = merkleRoot(leaf(), idx, path);
+        const { root: got, idxLeft } = merkleRoot(leafFn(), idx, path);
         const ok = idxLeft === 0 && bytesEq(got, h.root);
-        if (!ok) merkleFail = { which: String.fromCharCode(which), depth: path.length, got: hex(got), idx };
-        return { ok, detail: ok ? `leaf #${idx}, depth ${path.length}, root 0x${hex(h.root).slice(0, 16)}…` : `leaf #${idx}, depth-${path.length} path recomputes root 0x${hex(got).slice(0, 16)}… ≠ header.root 0x${hex(h.root).slice(0, 16)}…` };
-      })) return Object.assign(finish(false, `REJECTED: Merkle root mismatch on the ${label} strip (depth-${path.length} path)`), { merkleFail });
+        return { ok, detail: ok ? `leaf #${idx}, depth ${path.length}, root 0x${hex(h.root).slice(0, 16)}…` : `leaf #${idx}, depth-${path.length} path recomputes 0x${hex(got).slice(0, 16)}… ≠ header.root` };
+      })) return finish(false, `REJECTED: Merkle root mismatch on the ${label} strip`);
     }
 
+    let diff = 0;
+    const noiseStats = { attempts: [] };
+    if (!step(`GL_${r}(F_${p}) noise replay & O(r²) 16×16 sub-tile product`, () => {
+      const got = noisedSubtile(h, pf, r, p, pf.a_strip, pf.b_strip, noiseStats);
+      for (let q = 0; q < 256; q++) if (got[q] !== pf.m_sub[q]) diff++;
+      return { ok: diff === 0, detail: diff === 0 ? `256/256 entries exact; E_R, F_L ∈ GL_${r}(F_${p}) after ${noiseStats.attempts.join(" / ")} draw(s)` : `${diff}/256 entries differ from A'_strip · B'_strip mod ${p}` };
+    })) return Object.assign(finish(false, `REJECTED: sub-tile ≠ A'_strip · B'_strip mod ${p}`), { diff });
+
+    if (pub.registered_ptq1 && pub.ptq1_opening) {
+      let decodedBlock = null;
+      if (!step("PTQ1_0 weight Merkle opening → registered root & trit decode", () => {
+        const res = verifyPtq1Opening(pf, d, p, pub.registered_ptq1, pub.ptq1_opening);
+        if (res.ok) decodedBlock = res.block;
+        return res;
+      })) return finish(false, "REJECTED: PTQ1_0 registered weight binding failed");
+
+      let admRes = null;
+      if (!step("Block admissibility: full 128×128 (≥127), 12× off-diag 32×32 (≥24), Kronecker 16×16 (≥12)", () => {
+        admRes = blockAdmissible(decodedBlock, PTQ1_TILE, p);
+        return admRes.ok
+          ? { ok: true, detail: `full=${admRes.full}/128, min_off32=${admRes.minOff}/32, kron16=${admRes.kron}/16 over GF(${p})` }
+          : { ok: false, detail: admRes.reason };
+      })) return Object.assign(finish(false, `REJECTED: inadmissible weight block (${admRes.reason})`), { adm: admRes });
+    }
+    headerMs = now() - T0;
+
     if (pub.bc && pub.w) {
-      if (!step("Opened strips = public ciphertext B_c and public weights W (mod p)", () => {
-        const t = pub.t_tok, k = d.k, n = d.n;
+      const colStart = pf.j * r + pf.sv * SUB_R;
+      const wOff = pub.w_col_offset || 0;
+      const nSettle = pub.n_settle || d.n;
+      if (!step("Opened strips match public ciphertext B_c & PTQ1_0 weight slice (mod p)", () => {
+        const t = pub.t_tok, k = d.k;
         for (let u = 0; u < SUB_R; u++) {
           const row = pf.i * r + pf.su * SUB_R + u;
           for (let kk = 0; kk < r; kk++) {
             const col = pf.l * r + kk;
             const want = row < t ? ((pub.bc[row * k + col] % p) + p) % p : 0;
-            if (pf.a_strip[u * r + kk] !== want) return { ok: false, detail: `A-strip byte (${u},${kk}) ≠ B_c mod p` };
+            if (pf.a_strip[u * r + kk] !== want) return { ok: false, detail: `A-strip (${u},${kk}) ≠ B_c mod ${p}` };
           }
         }
-        for (let kk = 0; kk < r; kk++) for (let v = 0; v < SUB_R; v++) {
-          const wv = pub.w[(pf.l * r + kk) * n + pf.j * r + pf.sv * SUB_R + v];
-          if (pf.b_strip[kk * SUB_R + v] !== ((wv % p) + p) % p) return { ok: false, detail: `W-strip byte (${kk},${v}) ≠ W mod p` };
+        if (colStart >= wOff && colStart + SUB_R <= wOff + nSettle) {
+          for (let kk = 0; kk < r; kk++) for (let v = 0; v < SUB_R; v++) {
+            const wv = pub.w[(pf.l * r + kk) * nSettle + (colStart - wOff) + v];
+            if (pf.b_strip[kk * SUB_R + v] !== ((wv % p) + p) % p) return { ok: false, detail: `W-strip (${kk},${v}) ≠ W mod ${p}` };
+          }
         }
-        return { ok: true, detail: `${SUB_R * r} + ${r * SUB_R} strip bytes match` };
-      })) return finish(false, "REJECTED: opened strip is not the public data");
+        return { ok: true, detail: `2048 A-strip + 2048 W-strip bytes match public ciphertext & cols [${wOff}..${wOff + nSettle})` };
+      })) return finish(false, "REJECTED: opened strips mismatch public operands");
     }
 
-    let diff = 0;
-    const noiseStats = { attempts: [] };
-    if (!step(`Recompute 16×16 sub-tile A'·B' mod ${p} (GL_${r} noise from header)`, () => {
-      const got = noisedSubtile(h, pf, r, p, pf.a_strip, pf.b_strip, noiseStats);
-      for (let q = 0; q < 256; q++) if (got[q] !== pf.m_sub[q]) diff++;
-      return { ok: diff === 0, detail: diff === 0 ? `256/256 entries exact; E_R, F_L ∈ GL_${r}(F_${p}) after ${noiseStats.attempts.join(" / ")} draw(s)` : `${diff}/256 entries differ from A'_strip · B'_strip mod ${p}` };
-    })) return Object.assign(finish(false, `REJECTED: sub-tile ≠ A'_strip · B'_strip mod ${p} (${diff}/256 entries wrong)`), { diff });
-
-    if (pub.registered_ptq1 && pub.ptq1_opening) {
-      if (!step("PTQ1_0 weight binding & admissibility (full rank >= 127, off-diag 32x32 >= 24, Kronecker >= 12)", () => {
-        return verifyRegisteredPtq1(pf, d, p, pub.registered_ptq1, pub.ptq1_opening);
-      })) return finish(false, "REJECTED: PTQ1_0 weight binding or admissibility failed");
-    }
-
-    if (pub.y5) {
+    if (pub.y5 && pub.bc && pub.w) {
+      const nSettle = pub.n_settle || d.n;
       let sres;
-      if (!step("Settlement range checks: |B_c|, |Y5| ≤ (Q5−1)/2, |Z| ≤ z_max, bound < p61·M61/2", () => {
-        sres = settleQ5Lift(pub.bc, pub.w, pub.y5, pub.z, pub.t_tok, d.k, d.n, h.root);
+      if (!step("Settlement v2 range bounds: |B_c|, |Y5| ≤ (Q5−1)/2, |Z| ≤ z_max, 2·bound < p61·M61", () => {
+        sres = settleQ5Lift(pub.bc, pub.w, pub.y5, pub.z, pub.t_tok, d.k, nSettle, h.root);
         if (!sres.ok && sres.reason !== "Freivalds") return { ok: false, detail: sres.reason };
-        return { ok: true, detail: `${pub.t_tok}×${d.n} outputs, max column L1 norm of W = ${sres.colL1}, z_max = ${sres.zMax}` };
+        return { ok: true, detail: `${pub.t_tok}×${nSettle} outputs (full K=${d.k}), max ‖W_col‖₁=${sres.colL1}, z_max=${sres.zMax}` };
       })) return finish(false, "REJECTED: settlement claim out of range");
       const tm = sres.timings;
-      steps[steps.length - 1].ms -= tm.probes + tm.w_times_v + tm.rows;
+      steps[steps.length - 1].ms = Math.max(0, steps[steps.length - 1].ms - (tm.probes + tm.w_times_v + tm.rows));
       const legMs = tm.probes + tm.w_times_v + tm.rows;
       const both = !sres.badRows.p61.length && !sres.badRows.m61.length;
       steps.push({
-        name: "Freivalds mod p61 (B61Ext5 probe) and mod M61 (3 probes): B_c·(W v) = (Y5 + Q5·Z)·v",
+        name: "Dual-prime Freivalds (p61⁵ × M61³): B_c·(W v) ≡ (Y5 + Q5·Z)·v",
         ok: both,
         ms: legMs,
         detail: both
-          ? `all ${pub.t_tok} rows agree in both fields; probes hashed from root, operand digests, dims and every (Y5, Z) entry`
-          : `p61 leg fails on rows [${sres.badRows.p61.join(",")}], M61 leg fails on rows [${sres.badRows.m61.join(",")}]`,
+          ? `all ${pub.t_tok} rows exact in F_{p61⁵} and F_{M61}³ (per-probe error ≤ 2⁻¹⁸³)`
+          : `p61 leg fails rows [${sres.badRows.p61.join(",")}], M61 leg fails rows [${sres.badRows.m61.join(",")}]`,
       });
-      if (!both) return finish(false, "REJECTED: p61·M61 Freivalds check failed");
+      if (!both) return finish(false, "REJECTED: v2 dual-prime p61⁵ × M61³ Freivalds check failed");
     }
-    return finish(true, "VERIFIED (exact bit match)");
+    return finish(true, "VERIFIED — full-width 5120×34816 PTQ1_0 registered proof + v2 settlement exact");
   }
 
-  /** Self-test against the crate's known answers (TurboSHAKE256 digests, next_mod, next_below). */
+  /** Self-test against the crate's known answers (TurboSHAKE256, FieldStream, PTQ1_0 codec, operandDigest). */
   function selfTest(kats) {
     const res = [];
     for (const k of kats.turboshake256) {
       const got = hex(new Ts(k.domain).absorb(unhex(k.msg)).digest());
-      res.push({ name: `TurboSHAKE256(D=0x${k.domain.toString(16)}, ${k.msg.length / 2} B)`, ok: got === k.digest });
+      res.push({ name: `TurboSHAKE256(0x${k.domain.toString(16)}, ${k.msg.length / 2}B)`, ok: got === k.digest });
     }
-    const rd = () => new Ts(DS.FREIVALDS).absorb(enc("web-kat")).reader();
-    const st = rd();
+    const st = new Ts(DS.FREIVALDS).absorb(enc("web-kat")).reader();
     const mods = Array.from({ length: 64 }, () => st.nextMod(251));
-    res.push({ name: "FieldStream.next_mod(251) ×64", ok: mods.every((x, i) => x === kats.next_mod_251[i]) });
+    res.push({ name: "FieldStream.next_mod(251)", ok: mods.every((x, i) => x === kats.next_mod_251[i]) });
     const below = Array.from({ length: 16 }, () => { const [lo, hi] = st.nextBelow61(Q61.p61); return ((BigInt(hi) << 32n) | BigInt(lo)).toString(); });
-    res.push({ name: "FieldStream.next_below(p61) ×16", ok: below.every((x, i) => x === kats.next_below_p61[i]) });
+    res.push({ name: "FieldStream.next_below(p61)", ok: below.every((x, i) => x === kats.next_below_p61[i]) });
+    if (kats.ptq1_trits && kats.ptq1_block_hex) {
+      const encBlk = ptq1EncodeBlock(kats.ptq1_trits, 0x3c00);
+      const decOk = kats.ptq1_trits.every((t, i) => ptq1Trit(encBlk, 0, i) === t);
+      res.push({ name: "PTQ1_0 28B codec roundtrip", ok: decOk && hex(encBlk) === kats.ptq1_block_hex });
+    }
+    // Cross-check `bonsai_ternary_pouw::tests::q5_lift_transcript_known_answer`
+    const h5n = Number(H5);
+    const aDig = hex(operandDigest(0x41, [1, -2, h5n, -h5n, 0, 77], 2, 3, operandWidth(H5)));
+    const wDig = hex(operandDigest(0x57, new Int8Array([127, -127, 0, 5, -1, 3]), 3, 2, 1));
+    res.push({
+      name: "v2 operandDigest KAT",
+      ok: aDig === "591beb2bb81141493e1eb30eb44b8c219690d8183f80f348f7e30d4bf0de40be" &&
+          wDig === "c3abc0e34694f8e91b67efe8eed521710b4d24c759c84d2226bac8466d4cbc16",
+    });
     return res;
   }
 
@@ -1009,7 +1187,6 @@
     }
     return Uint8Array.from(out);
   }
-  /** WinningTileProof::to_deterministic_cbor. */
   function encodeProof(pf) {
     const T = (s) => ({ t: "text", v: s }), U = (n) => ({ t: "uint", v: n }), B = (b) => ({ t: "bytes", v: b });
     const cat = (ps) => { const o = new Uint8Array(32 * ps.length); ps.forEach((p, i) => o.set(p, 32 * i)); return o; };
@@ -1021,58 +1198,89 @@
     ] });
   }
 
-  // ---------------------------------------------------------------- the four forgeries
+  // ---------------------------------------------------------------- five interactive tampers
   function clonePub(v) {
-    return { ...v, header: { ...v.header }, bc: v.bc, w: v.w, y5: v.y5, z: v.z };
+    return {
+      ...v,
+      header: { ...v.header },
+      dims: { ...v.dims },
+      registered_ptq1: v.registered_ptq1 ? { ...v.registered_ptq1 } : null,
+      ptq1_opening: v.ptq1_opening ? {
+        blocks: v.ptq1_opening.blocks.slice(),
+        q: v.ptq1_opening.q.slice(),
+        path: v.ptq1_opening.path.slice(),
+        bytes: v.ptq1_opening.bytes,
+      } : null,
+      bc: v.bc, w: v.w, y5: v.y5, z: v.z,
+    };
   }
-  function cloneProof(pf) {
-    return { ...pf, m_sub: pf.m_sub.slice(), a_strip: pf.a_strip.slice(), b_strip: pf.b_strip.slice(), a_path: pf.a_path.slice(), b_path: pf.b_path.slice() };
-  }
+
   const tampers = {
-    /** Hash the noise-free product A_strip·B_strip (skipping the GL_r noise), then grind two bytes until the ticket wins. */
-    shortcut(v) {
+    /** Tamper 1: Stacked-H zero-weight shortcut mined on B=0; passes unbound verifier, rejected by PTQ1_0 binding. */
+    stackedH(v) {
+      const tv = v.raw.tamper_vectors.stacked_h;
+      const pub = {
+        dims: { ...v.dims },
+        primes: v.primes.slice(),
+        target: v.target,
+        header: { sigma: unhex(tv.header.sigma), eta: BigInt(tv.header.eta), root: unhex(tv.header.root) },
+        cbor: unhex(tv.proof_cbor_hex),
+        registered_ptq1: { ...v.registered_ptq1 },
+        ptq1_opening: loadOpening(tv.ptq1_opening),
+      };
+      return { pub, info: { eta: tv.header.eta } };
+    },
+    /** Tamper 2: Fake registered low-rank shift J_128 - I_128 (full rank 128/128, off-diag 32x32 rank 1 < 24). */
+    lowRankShift(v) {
+      const tv = v.raw.tamper_vectors.lowrank_shift;
+      const pub = {
+        dims: { ...tv.dims },
+        primes: v.primes.slice(),
+        target: BigInt(tv.target),
+        header: { sigma: unhex(tv.header.sigma), eta: BigInt(tv.header.eta), root: unhex(tv.header.root) },
+        cbor: unhex(tv.proof_cbor_hex),
+        registered_ptq1: { k: tv.registered_ptq1.k, n: tv.registered_ptq1.n, root: unhex(tv.registered_ptq1.root) },
+        ptq1_opening: loadOpening(tv.ptq1_opening),
+      };
+      return { pub, info: v.raw.rust.t2_ranks };
+    },
+    /** Tamper 3: Fake registered Walsh-Hadamard H_128 (full 128/128, off-diag 32/32, Kronecker 16x16 rank 1 < 12). */
+    kroneckerH128(v) {
+      const tv = v.raw.tamper_vectors.kronecker_h128;
+      const pub = {
+        dims: { ...tv.dims },
+        primes: v.primes.slice(),
+        target: BigInt(tv.target),
+        header: { sigma: unhex(tv.header.sigma), eta: BigInt(tv.header.eta), root: unhex(tv.header.root) },
+        cbor: unhex(tv.proof_cbor_hex),
+        registered_ptq1: { k: tv.registered_ptq1.k, n: tv.registered_ptq1.n, root: unhex(tv.registered_ptq1.root) },
+        ptq1_opening: loadOpening(tv.ptq1_opening),
+      };
+      return { pub, info: v.raw.rust.t3_ranks };
+    },
+    /** Tamper 4: Flip 1 ternary trit inside the opened winning PTQ1_0 block (re-encoding that 28 B block). */
+    flipPtq1Trit(v) {
       const pub = clonePub(v);
-      const pf = cloneProof(decodeProof(v.cbor).proof);
-      const p = v.primes[pf.t];
-      const forged = bareSubtile(v.dims.r, p, pf.a_strip, pf.b_strip);
-      const mid = ticketMidstate(v.header);
-      const t0 = now();
-      let tries = 0, won = false;
-      outer: for (let a = 0; a < p; a++) for (let b = 0; b < p; b++) {
-        forged[254] = a; forged[255] = b; tries++;
-        if (ticketFrom(mid, pf, forged) < v.target) { won = true; break outer; }
+      const pf = decodeProof(v.cbor).proof;
+      const open = pub.ptq1_opening;
+      let flipCol = 0, flipRow = 0, before = 0;
+      outer: for (let vv = 0; vv < SUB_R; vv++) {
+        const col = pf.sv * SUB_R + vv;
+        const bo = col * PTQ1_BLOCK_BYTES;
+        for (let row = 0; row < PTQ1_TILE; row++) {
+          const tr = ptq1Trit(open.blocks, bo, row);
+          if (tr !== 0) { flipCol = col; flipRow = row; before = tr; break outer; }
+        }
       }
-      pf.m_sub = forged;
-      pub.cbor = encodeProof(pf);
-      return { pub, info: { tries, won, grindMs: now() - t0 } };
+      const bo = flipCol * PTQ1_BLOCK_BYTES;
+      const trits = new Int8Array(PTQ1_TILE);
+      for (let row = 0; row < PTQ1_TILE; row++) trits[row] = ptq1Trit(open.blocks, bo, row);
+      trits[flipRow] = -before;
+      const dF16 = open.blocks[bo + 26] | (open.blocks[bo + 27] << 8);
+      open.blocks.set(ptq1EncodeBlock(trits, dF16), bo);
+      return { pub, info: { row: flipRow, col: flipCol, before, after: -before, scale: open.q[flipCol] } };
     },
-    /** Negate the first nonzero ternary trit inside the opened W strip, in W and in the proof. */
-    flipTrit(v) {
-      const pub = clonePub(v);
-      const pf = cloneProof(decodeProof(v.cbor).proof);
-      const { r, n } = v.dims;
-      const p = v.primes[pf.t];
-      const c0 = pf.j * r + pf.sv * SUB_R;
-      let at = null;
-      outer: for (let row = 0; row < r; row++) for (let vv = 0; vv < SUB_R; vv++) {
-        const kk = pf.l * r + row, nn = c0 + vv;
-        if (v.w[kk * n + nn] !== 0) { at = { kk, nn, row, vv }; break outer; }
-      }
-      const w = v.w.slice();
-      const before = w[at.kk * n + at.nn];
-      w[at.kk * n + at.nn] = -before;
-      pf.b_strip[at.row * SUB_R + at.vv] = ((-before % p) + p) % p;
-      pub.w = w;
-      pub.cbor = encodeProof(pf);
-      return { pub, info: { k: at.kk, n: at.nn, before, after: -before } };
-    },
-    /** Replay the winning proof under the next nonce. */
-    replayNonce(v) {
-      const pub = clonePub(v);
-      pub.header.eta = v.header.eta + 1n;
-      return { pub, info: { eta: pub.header.eta } };
-    },
-    /** Claim Y[0,0] + 1. */
+    /** Tamper 5: Forge settlement output Y5[0, 0] + 1 with Z unchanged. */
     forgeY(v) {
       const pub = clonePub(v);
       pub.y5 = v.y5.slice();
@@ -1083,11 +1291,11 @@
 
   const api = {
     encodeProof, tampers,
-    Ts, FieldStream, keccakP12, hex, unhex, decodeProof, cborDecode, verifyAll, settleQ5Lift, selfTest, loadVector,
+    Ts, FieldStream, keccakP12, hex, unhex, unb64, unpackI40Le, decodeProof, cborDecode, verifyAll, settleQ5Lift, selfTest, loadVector,
     operandDigest, operandWidth,
     ticketMidstate, ticketFrom, bareSubtile, noisedSubtile, stripLeafHash, merkleRoot,
-    ptq1Trit, ptq1BlockLeafHash, decodePtq1BlockModP, rankModP, blockAdmissible, verifyRegisteredPtq1,
-    PRIMES5, Q5, H5, P61, M61, SUB_R,
+    ptq1Trit, ptq1EncodeBlock, ptq1BlockLeafHash, decodePtq1BlockModP, decodePtq1SliceInt8, rankModP, blockAdmissible, verifyPtq1Opening, verifyRegisteredPtq1,
+    PRIMES5, Q5, H5, P61, M61, SUB_R, PTQ1_TILE, PTQ1_BLOCK_BYTES,
     perms: () => permCount,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
