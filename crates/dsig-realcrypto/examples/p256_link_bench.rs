@@ -36,7 +36,7 @@ fn main() {
             c.verify(external, &macs, &proof).expect("the honest link verifies");
             let t_verify = t0.elapsed();
             let (wb, wp) = proof.whir_bytes();
-            let w2 = proof.phase2.as_ref().map_or(0, |p| p.proof.to_bytes().len());
+            let w2 = proof.phase2.as_ref().and_then(|p| p.proof.as_ref()).map_or(0, |w| w.to_bytes().len());
             let total = proof.to_bytes().len();
             println!(
                 "p256_link reps {reps} run {run}: committed cells {} (second phase {}), second-phase public cells {}, prove {:.4} s verify {:.4} s proof {total} B (whir batch {wb} B, psi {wp} B, phase2 {w2} B)",

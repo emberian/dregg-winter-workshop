@@ -247,7 +247,8 @@ pub struct Phase2Opening {
     pub commit: WhirCommitment,
     /// The first blinding cell of the first block, sent only when there is no other claim.
     pub anchor_eval: Option<Ext5>,
-    pub proof: WhirProof,
+    /// Absent when the three-commitment opening authenticates this commitment and its claims.
+    pub proof: Option<WhirProof>,
 }
 
 /// The WHIR openings of the batch and `psi` commitments ([`whir_plan`] decides which form a
@@ -263,7 +264,9 @@ pub enum WhirOpenings {
 /// How a descriptor's commitments are made and opened: a single staggered-folding WHIR tree
 /// ([`WhirPlan::Pair`]) whenever `psi` exists (equal or unequal sizes, plus optional split-batch
 /// remainder), and a single shipped schedule ([`WhirPlan::Separate`]) when there are no buses.
-/// Prover and verifier both derive it from the descriptor.
+/// In the linked P-256 layout the third commitment holds the second-phase columns. Every
+/// claim on those columns is authenticated at the same position in the joint opening.
+/// Prover and verifier both derive the schedule from the descriptor.
 enum WhirPlan {
     Separate { batch: WhirParams, psi: Option<WhirParams> },
     Pair { params: PairParams, swapped: bool },
@@ -307,7 +310,7 @@ impl WhirPlan {
             WhirPlan::Pair { params, swapped: true } => params.b_single(),
         }
     }
-    fn batch_rem(&self) -> Option<WhirParams> {
+    fn third(&self) -> Option<WhirParams> {
         match self {
             WhirPlan::Separate { .. } => None,
             WhirPlan::Pair { params, .. } => params.rem_single(),
@@ -358,6 +361,20 @@ impl ZkPiopProof {
             let b = p.to_bytes();
             put_u32(out, b.len());
             out.extend_from_slice(&b);
+        };
+
+        let put_phase2 = |out: &mut Vec<u8>, p2: &Phase2Opening| {
+            put_comm(out, &p2.commit);
+            out.push(u8::from(p2.anchor_eval.is_some()));
+            if let Some(v) = p2.anchor_eval {
+                out.extend_from_slice(&v.to_bytes());
+            }
+            if let Some(w) = &p2.proof {
+                put_whir(out, w);
+            } else {
+                // A standalone WHIR proof always has a nonempty encoding.
+                put_u32(out, 0);
+            }
         };
 
         put_comm(&mut out, &self.batch_commit);
@@ -432,28 +449,12 @@ impl ZkPiopProof {
             match &self.phase2 {
                 Some(p2) => {
                     out.push(1);
-                    put_comm(&mut out, &p2.commit);
-                    match &p2.anchor_eval {
-                        Some(v) => {
-                            out.push(1);
-                            out.extend_from_slice(&v.to_bytes());
-                        }
-                        None => out.push(0),
-                    }
-                    put_whir(&mut out, &p2.proof);
+                    put_phase2(&mut out, p2);
                 }
                 None => out.push(0),
             }
         } else if let Some(p2) = &self.phase2 {
-            put_comm(&mut out, &p2.commit);
-            match &p2.anchor_eval {
-                Some(v) => {
-                    out.push(1);
-                    out.extend_from_slice(&v.to_bytes());
-                }
-                None => out.push(0),
-            }
-            put_whir(&mut out, &p2.proof);
+            put_phase2(&mut out, p2);
         }
         out
     }
@@ -505,17 +506,13 @@ impl ZkPiopProof {
             let rc = r.commitment()?;
             let ra = if r.flag()? { Some(r.ext()?) } else { None };
             let p2 = if r.flag()? {
-                let commit = r.commitment()?;
-                let anchor_eval = if r.flag()? { Some(r.ext()?) } else { None };
-                Some(Phase2Opening { commit, anchor_eval, proof: r.whir()? })
+                Some(r.phase2()?)
             } else {
                 None
             };
             (Some(rc), ra, p2)
         } else {
-            let commit = r.commitment()?;
-            let anchor_eval = if r.flag()? { Some(r.ext()?) } else { None };
-            (None, None, Some(Phase2Opening { commit, anchor_eval, proof: r.whir()? }))
+            (None, None, Some(r.phase2()?))
         };
         if !r.0.is_empty() {
             return Err(ZkVerifyError::Whir(WhirError::Encoding));
@@ -596,6 +593,14 @@ impl<'a> ProofReader<'a> {
 
     fn commitment(&mut self) -> Result<WhirCommitment, ZkVerifyError> {
         WhirCommitment::from_bytes(self.blob()?).map_err(ZkVerifyError::Whir)
+    }
+
+    fn phase2(&mut self) -> Result<Phase2Opening, ZkVerifyError> {
+        let commit = self.commitment()?;
+        let anchor_eval = if self.flag()? { Some(self.ext()?) } else { None };
+        let blob = self.blob()?;
+        let proof = if blob.is_empty() { None } else { Some(WhirProof::from_bytes(blob).map_err(ZkVerifyError::Whir)?) };
+        Ok(Phase2Opening { commit, anchor_eval, proof })
     }
 
     fn whir(&mut self) -> Result<WhirProof, ZkVerifyError> {
@@ -774,8 +779,15 @@ impl SplitBatchLayout {
         desc: &crate::ir::PiopDescriptor,
         total_sc_rounds: usize,
         psi_vars: Option<usize>,
+        joint_late: bool,
     ) -> Result<(Self, Vec<Vec<Option<usize>>>, WhirPlan), usize> {
         let (widths, col_block) = first_phase_block_widths(desc, total_sc_rounds);
+        if joint_late {
+            let layout = Self::new(&widths, false);
+            let late = late_layout(desc).expect("linked descriptor has a second phase");
+            let plan = whir_plan(layout.hi.vars, Some(late.vars), psi_vars)?;
+            return Ok((layout, col_block, plan));
+        }
         let split = Self::new(&widths, psi_vars.is_some());
         if let Some(ref rem) = split.rem {
             if let Ok(wp) = whir_plan(split.hi.vars, Some(rem.vars), psi_vars) {
@@ -819,12 +831,12 @@ impl SplitBatchLayout {
 pub const PSI_GROUP_SIZES: [usize; 3] = [4, 2, 1];
 
 /// How many bus terms of one table share one committed blinded inverse ([`PsiGroups`]) in
-/// [`prove_zk`], [`commit_zk`] and the `verify_zk_*` entry points on `desc`: always `4`
-/// (`PSI_GROUP_SIZES[0]`), because staggered single-tree WHIR ([`whir_plan`]) folds unequal
+/// [`prove_zk`], [`commit_zk`] and the `verify_zk_*` entry points on `desc`: eight for linked P-256, otherwise four
+/// (`PSI_GROUP_SIZES[0]`). The staggered single-tree WHIR ([`whir_plan`]) folds unequal
 /// `batch` and `psi` commitments into one combined oracle without needing to bloat `psi` down to
 /// `k = 1` just to match the batch size.
-pub fn psi_group_size(_desc: &crate::ir::PiopDescriptor) -> usize {
-    PSI_GROUP_SIZES[0]
+pub fn psi_group_size(desc: &crate::ir::PiopDescriptor) -> usize {
+    if desc.is_p256_linked() { 8 } else { PSI_GROUP_SIZES[0] }
 }
 
 /// The rounds of every masked sum-check (zerochecks, inverse checks, the channel check): the
@@ -1590,13 +1602,13 @@ impl<'d> ZkPhase2<'d> {
         if let Some((before, external)) = self.rewind {
             // The weakened order: the second-phase commitment is absorbed before the challenge.
             *t = before;
-            let late = commit_late(desc, &c.blocks, raw_cols, rng, t)?;
+            let late = commit_late(desc, &c.blocks, &c.whir_plan, raw_cols, rng, t)?;
             draw_phase2_challenge(&external, t);
             protocol::absorb_second_public(desc, raw_cols, t);
             return zk_finish(c, late, raw_cols, rng, t);
         }
         protocol::absorb_second_public(desc, raw_cols, t);
-        let late = commit_late(desc, &c.blocks, raw_cols, rng, t)?;
+        let late = commit_late(desc, &c.blocks, &c.whir_plan, raw_cols, rng, t)?;
         zk_finish(c, late, raw_cols, rng, t)
     }
 }
@@ -1634,6 +1646,7 @@ fn draw_phase2_challenge(external: &[u8], t: &mut Transcript) -> Ext5 {
 pub(crate) const LABEL_PHASE2_EXTERNAL: &[u8] = b"dsig-piop/zk/phase2-external";
 pub(crate) const LABEL_PHASE2_COMMIT: &[u8] = b"dsig-piop/zk/phase2-commit";
 const LABEL_PHASE2_ANCHOR: &[u8] = b"dsig-piop/zk/phase2-anchor-eval";
+const LABEL_OPEN_PAIR_PHASE2: &[u8] = b"dsig-piop/zk/open-pair-phase2";
 const LABEL_OPEN_PHASE2: &[u8] = b"dsig-piop/zk/open-phase2";
 
 /// The second-phase commitment, made after the challenge.
@@ -1651,6 +1664,7 @@ struct Late {
 fn commit_late(
     desc: &crate::ir::PiopDescriptor,
     blocks: &Blocks,
+    plan: &WhirPlan,
     raw_cols: &[Vec<Vec<Fp>>],
     rng: &mut XofRng,
     t: &mut Transcript,
@@ -1669,7 +1683,11 @@ fn commit_late(
             }
         }
     }
-    let params = WhirParams::new(layout.vars, true).map_err(|_| WitnessError::NoSchedule { vars: layout.vars })?;
+    let params = if desc.is_p256_linked() {
+        plan.third().expect("linked phase-two commitment parameters")
+    } else {
+        WhirParams::new(layout.vars, true).map_err(|_| WitnessError::NoSchedule { vars: layout.vars })?
+    };
     #[cfg(test)]
     let tampered = teeth::TAMPER_LATE_BLOCK.get().map(|b| {
         let mut copy = stack.clone();
@@ -1707,7 +1725,7 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     let groups = PsiGroups::new(&plan, k);
     let psi_lay = psi_layout(desc, &plan, &groups);
     let (layout, col_block, whir_plan) =
-        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars))
+        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars), desc.is_p256_linked())
             .map_err(|vars| WitnessError::NoSchedule { vars })?;
     let mut batch = vec![Fp::ZERO; 1 << layout.hi.vars];
     let mut batch_rem = layout.rem.as_ref().map(|r| vec![Fp::ZERO; 1 << r.vars]);
@@ -1759,7 +1777,7 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     let (batch_commit, batch_state) = dsig_whir::commit(&batch_params, committed, rng);
     t.absorb(b"dsig-piop/zk/batch-commit", &batch_commit.to_bytes());
     let (batch_rem_commit, batch_rem_state) = if let Some(ref rem_vec) = batch_rem {
-        let rem_params = whir_plan.batch_rem().expect("split batch has rem params");
+        let rem_params = whir_plan.third().expect("split batch has rem params");
         #[cfg(test)]
         let rem_committed: &[Fp] = tampered_rem.as_deref().unwrap_or(rem_vec);
         #[cfg(not(test))]
@@ -2197,7 +2215,7 @@ fn zk_finish(
         v
     });
     drop(hats);
-    let late_open = late.map(|l| {
+    let mut late_open = late.map(|l| {
         let (mut lclaims, anchor) = late_claims(&l.layout, claims.late);
         let anchor_eval = anchor.map(|(z, cell)| {
             let v = Ext5::from_base(l.stack[cell]);
@@ -2210,12 +2228,22 @@ fn zk_finish(
     drop(batch);
     drop(batch_rem);
     drop(psi_stack);
+    let mut joint_phase2 = None;
     let (psi_commit, whir) = match (&whir_plan, psi_bundle) {
         (WhirPlan::Pair { params: pp, swapped }, Some((comm, _, state))) => {
             let mut branch = t.clone();
-            branch.absorb(b"dsig-piop/zk/open-pair", &[]);
+            let joint_claims;
+            let rem_open = if desc.is_p256_linked() {
+                branch.absorb(LABEL_OPEN_PAIR_PHASE2, &[]);
+                let (commit, _, state, claims, anchor_eval) = late_open.take().expect("linked phase two");
+                joint_claims = claims;
+                joint_phase2 = Some(Phase2Opening { commit, anchor_eval, proof: None });
+                Some((state, joint_claims.as_slice()))
+            } else {
+                branch.absorb(b"dsig-piop/zk/open-pair", &[]);
+                batch_rem_state.map(|rs| (rs, rem_claims.as_slice()))
+            };
             let pclaims = psi_claims(psi_whir_claims);
-            let rem_open = batch_rem_state.map(|rs| (rs, rem_claims.as_slice()));
             let proof = if !swapped {
                 dsig_whir::pair::open_pair_with_rem(pp, batch_state, state, [&batch_claims, &pclaims], rem_open, &mut branch)
             } else {
@@ -2250,8 +2278,8 @@ fn zk_finish(
         let mut branch = t.clone();
         branch.absorb(LABEL_OPEN_PHASE2, &[]);
         let proof = dsig_whir::open(&params, state, &claims, &mut branch).expect("WHIR open");
-        Phase2Opening { commit, anchor_eval, proof }
-    });
+        Phase2Opening { commit, anchor_eval, proof: Some(proof) }
+    }).or(joint_phase2);
     memstat::phase("zk/whir-open");
 
     let proof = ZkPiopProof {
@@ -2404,7 +2432,7 @@ fn verify_zk<'d>(
                 }
                 _ => return Err(ZkVerifyError::Shape),
             }
-            Some((WhirParams::new(lay.vars, true).map_err(|_| ZkVerifyError::Shape)?, p2, claims))
+            Some((lay.vars, p2, claims))
         }
         _ => return Err(ZkVerifyError::Shape),
     };
@@ -2412,9 +2440,14 @@ fn verify_zk<'d>(
         (WhirPlan::Pair { params: pp, swapped }, WhirOpenings::Pair(wp)) => {
             let comm = proof.psi_commit.as_ref().ok_or(ZkVerifyError::Shape)?;
             let pclaims = psi_claims(psi_whir_claims);
-            let rem_ver = proof.batch_rem_commit.as_ref().map(|rc| (rc, rem_claims.as_slice()));
             let mut branch = t.clone();
-            branch.absorb(b"dsig-piop/zk/open-pair", &[]);
+            let rem_ver = if let Some((_, p2, claims)) = &late && p2.proof.is_none() {
+                branch.absorb(LABEL_OPEN_PAIR_PHASE2, &[]);
+                Some((&p2.commit, claims.as_slice()))
+            } else {
+                branch.absorb(b"dsig-piop/zk/open-pair", &[]);
+                proof.batch_rem_commit.as_ref().map(|rc| (rc, rem_claims.as_slice()))
+            };
             if !swapped {
                 dsig_whir::pair::verify_pair_with_rem(pp, [&proof.batch_commit, comm], [&batch_claims, &pclaims], rem_ver, wp, &mut branch)
             } else {
@@ -2442,10 +2475,11 @@ fn verify_zk<'d>(
         }
         _ => return Err(ZkVerifyError::Shape),
     }
-    if let Some((params, p2, claims)) = late {
+    if let Some((vars, p2, claims)) = late && let Some(opening) = &p2.proof {
+        let params = WhirParams::new(vars, true).map_err(|_| ZkVerifyError::Shape)?;
         let mut branch = t.clone();
         branch.absorb(LABEL_OPEN_PHASE2, &[]);
-        dsig_whir::verify(&params, &p2.commit, &claims, &p2.proof, &mut branch).map_err(ZkVerifyError::Whir)?;
+        dsig_whir::verify(&params, &p2.commit, &claims, opening, &mut branch).map_err(ZkVerifyError::Whir)?;
     }
 
     Ok(crate::oracle::Claims::new(public.descriptor()).keccak)
@@ -2490,6 +2524,14 @@ fn verify_zk_piop<'d>(
         return Err(ZkVerifyError::SecondPhase);
     }
     let plan = Schedule::new(desc);
+    // The original linked format split the first batch and opened phase two separately.
+    // Each format has a fixed verifier-selected group size and commitment layout.
+    let legacy_linked = desc.is_p256_linked() && proof.batch_rem_commit.is_some();
+    let k = if legacy_linked { PSI_GROUP_SIZES[0] } else { k };
+    let joint_late = desc.is_p256_linked() && !legacy_linked;
+    if proof.phase2.as_ref().is_some_and(|p| p.proof.is_none()) != joint_late {
+        return Err(ZkVerifyError::Shape);
+    }
     let groups = PsiGroups::new(&plan, k);
     protocol::bind_statement(desc, public.columns(), &[], t);
     let late_lay = late_layout(desc);
@@ -2508,7 +2550,7 @@ fn verify_zk_piop<'d>(
     let total_sc_rounds = total_sc_rounds(desc, &plan);
     let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
     let (layout, col_block, whir_plan) =
-        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars))
+        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars), joint_late)
             .map_err(|_| ZkVerifyError::Shape)?;
     if proof.batch_rem_commit.is_some() != layout.rem.is_some() {
         return Err(ZkVerifyError::Shape);
