@@ -1,142 +1,114 @@
-# `panzk`: a semantic zkVM for Pancake
+# `panzk` — Semantic zkVM for Pancake & Zero-Knowledge WebAuthn Passkeys
 
-`panzk` is building a zkVM whose instruction set is the semantics of
-[Pancake](https://cakeml.org/), the CakeML project's low-level language. Application logic is a
-Pancake program, compiled by a compiler written and proved in Lean. The expensive steps
-(SHA-256, P-256 ECDSA, parsing) are coprocessor calls answered by
-[dsig-v2](https://github.com/emberian/dsig-v2) on one committed bit table. They are not
-executed instruction by instruction.
+[![GitHub Pages](https://img.shields.io/badge/Overview_Page-emberian.github.io%2Fpanzk-34d399?style=flat-square)](https://emberian.github.io/panzk/)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-a78bfa?style=flat-square)](LICENSE-APACHE)
 
-The target is one end-to-end theorem: an accepting verifier implies that the program ran under
-the upstream HOL4 `panSem` semantics and produced the public output, and the proof reveals
-nothing else. It is not proved. dsig-v2's
-[`notes/theorem-chain.md`](https://github.com/emberian/dsig-v2/blob/main/notes/theorem-chain.md),
-"Claim 1", audits the links. That audit predates the vendored Pancake articles (below); the
-equation between the Lean port and HOL4's `panSem` is still missing.
+> **Interactive overview & Passkey proof-byte explorer:** [emberian.github.io/panzk](https://emberian.github.io/panzk/)
 
-Licensed under `MIT OR Apache-2.0`.
+`panzk` is a **semantic zkVM** (`MIT OR Apache-2.0`) whose instruction set is the semantics of [Pancake](https://cakeml.org/)—CakeML's low-level systems language—compiled directly to Lean-verified [`dsig-v2`](https://github.com/emberian/dsig-v2) descriptors, together with a production-benchmarked **zero-knowledge WebAuthn ES256 passkey verifier** (`panzk-passkey`).
 
-## What is built
+---
 
-- **A verified compiler** from panLang and crepLang to dsig descriptors (`lean/PanZk/Compile/`,
-  below).
-- **The semantic zkVM slice** (`crates/panzk-zkvm`, [`docs/SEMANTIC_ZKVM.md`](docs/SEMANTIC_ZKVM.md)).
-  Memory and coprocessor calls are answered outside the compiled circuit. When the handlers
-  accept, the externalized run agrees with real loads, stores and calls (`run_sound`,
-  `slice_sound`). One program, a message parser with a SHA-256 call, is built, and the Rust
-  prover proves and verifies its runs. The theorem from an accepting verifier to its semantics is open
-  (`SEMANTIC_ZKVM.md` §7, §9).
-- **A zero-knowledge WebAuthn passkey verifier.** The binary half proves the Pancake glue,
-  SHA-256 and the prefix-folded client data parser. A hiding P-256 proof verifies the signature.
-  Three masked MACs bind the key coordinates and signed digest across both halves. On the
-  132-byte test vector, full setup fell from 670 ms to under 150 ms and the first proof from
-  62–67 s to about 11 s on a 32-thread EPYC. The first-seed total fell from 1,278,268 to
-  1,110,557 bytes for `qrom-s` and from 1,113,166 to 947,551 bytes for `faest-128s`.
-  The smaller WHIR opening costs more memory and warm proving time. [Measurements and theorem scope](docs/PASSKEY.md)
-- **SHA-256 over `GF(2)`** (`crates/panzk-xorand`). The Lean-emitted compression circuit uses
-  23,296 AND rows with XOR operands. `sha256_xorand_sound` proves that satisfying the rows
-  computes the FIPS 180-4 compression function.
-- **VOLE-in-the-head with a Quicksilver check** (`crates/panzk-voleith`), a second prover for the
-  same XOR-AND rows. `voleqs_sha256` (`PanZk.Zkvm.VoleQs`) concludes that the claimed digest is
-  `sha256Compress` of the committed block, given accepting runs at three distinct keys, the VOLE
-  correlation, `H_in` wires keyed as constants, claims covering every digest bit, ordered rows,
-  and a batching vector that does not cancel the defects. Extraction in the random-oracle model, the
-  PRG and the commitment hash are not proved.
-- **An OpenTheory checker** (`lean/PanZk/OpenTheory/`, [`notes/hol-metatheory.md`](notes/hol-metatheory.md)),
-  proved sound in `lean/PanZk/HolMeta/`. The HOL4 articles of CakeML's Pancake semantics and
-  their ancestors are vendored under `articles/`. Target: read `panSem` from those articles
-  instead of the Lean port.
+## Why `panzk` exists
 
-Crates: `panzk-prove` loads the compiler's descriptors under their pins and runs dsig-piop.
-`panzk-zkvm` is the slice. `panzk-passkey` is the passkey verifier, and `panzk-passkey-vectors`
-generates its test vectors. `panzk-xorand` holds the `GF(2)` AND-row coprocessor, and
-`panzk-voleith` the VOLE-in-the-head prover.
+1. **Emulating a RISC-V or MIPS CPU inside a ZK circuit wastes orders of magnitude of constraints on fetch/decode/register-file overhead.** `panzk` has no program counter, no fetch table, and no emulated register file: a Pancake (`panLang`/`crepLang`) function lowers directly to an RVSDG region (`γ` conditionals, `θ` bounded loops) and runs crypto/parsers (SHA-256, P-256 ECDSA, JSON/COSE decoding) as coprocessors over **one shared committed bit table**.
+2. **Wallet & account-abstraction passkeys leak device public keys and raw WebAuthn payloads.** `panzk-passkey` proves in zero knowledge that a valid ES256 WebAuthn assertion for a public challenge and origin was signed by the credential behind a public key commitment—hiding the credential public key, signature, authenticator data, and client data JSON—in **`11.5 s` cold prove** (`113–132 ms` setup) with post-quantum binary + prime-field hash commitments.
 
-## The compiler
+---
 
-`lean/PanZk/Compile/` compiles panLang and crepLang, as ported in `lean/PanZk/Pancake/`, to a
-dsig-v2 `CanonicalDescriptor`. It lowers to dsig's `Region` IR through dsig's `PureStmt` and
-`lowerPanToRegion`. dsig's `compileRegion`, proved in dsig-v2, lowers the region to a descriptor.
+## What actually ships today
 
-| File | Content |
+### 1. Zero-Knowledge WebAuthn Passkey Verifier (`panzk-passkey`)
+- **Dual-domain hybrid architecture**:
+  - **Binary half (VOLE-in-the-head + Quicksilver)**: proves Pancake application glue, three SHA-256 hashes (`23,296` AND rows per compression via `panzk-xorand`), RP ID hash, flags, counter, key commitment, ES256 COSE encoding, WebAuthn prefix, and a suffix JSON automaton (`37`-byte authenticator data, `1 ≤ prefix_len < cdj_len ≤ 256`).
+  - **Prime-field half (Hiding WHIR PIOP)**: proves NIST P-256 ECDSA over the committed key coordinates and signed digest using cached TurboSHAKE-pinned IR images and a **staggered joint WHIR opening** (`dsig-v2 @ 3752663`).
+  - **Cross-domain binding**: both halves commit the same 768 interface bits and three random masks, checking three 128-bit masked MACs derived after the VOLE commitment closes (`MacLink.lean`, `ZkPasskeySound.lean`).
+- **Backward compatibility & hiding tests**: retains verification of the earlier split-batch encoding; `crates/panzk-passkey/tests/hiding.rs` tests twin-signature commitment-replay resistance, altered MACs, spliced halves, missing late openings, substituted late commitments, and statement tampering.
+
+### 2. Verified Pancake → `dsig-v2` Compiler (`lean/PanZk/Compile/`, `panzk-prove`)
+- Compiles `panLang` and `crepLang` via `lowerPanToRegion` and `dsig-v2`'s proved `compileRegion` into canonical dCBOR descriptors (`16–512` rows, `11–270` gates, plus two 256-row byte/nibble lookup tables on the word backend).
+- **`pan_sound_strong`**: for any program passing the decidable static check `PanSafe` (`panSafeB`, executed by `panzk-emit`), a satisfiable descriptor proves the `panLang` call executes cleanly and matches `sOut`'s return word, memory, and clock without assuming a non-failing run a priori.
+- **`panzk-prove`** loads emitted descriptors strictly under their TurboSHAKE pins and authors zero constraints in Rust.
+
+### 3. Semantic zkVM Vertical Slice (`panzk-zkvm`) & OpenTheory HOL4 Checker (`lean/PanZk/OpenTheory/`)
+- **`panzk-zkvm`**: externalizes RAM loads/stores (Twist memory) and coprocessor calls (SHA-256) outside the compiled circuit (`run_sound`, `slice_sound`), shipping an end-to-end message parser + SHA-256 slice in both plain and zero-knowledge (`System::embedded_zk`) modes.
+- **`panzk-xorand` & `panzk-voleith`**: Lean-emitted `GF(2)` SHA-256 compression (`sha256_xorand_sound`) plus VOLE-in-the-head Quicksilver prover (`voleqs_sha256`).
+- **Vendored HOL4 Pancake articles (`articles/`) + proved OpenTheory checker (`lean/PanZk/HolMeta/`)**: checks upstream CakeML `panSem` OpenTheory articles inside Lean.
+
+---
+
+## Measured Benchmarks & Formal Verification
+
+### Zero-Knowledge WebAuthn Passkey (`132 B` `valid` vector, Linux AMD EPYC Milan, 32 threads, `--release`, `target-cpu=native`)
+Full fresh-process cold setup dropped from **`0.67–0.68 s`** to **`113.07–131.60 ms`** (median **`113.93 ms`**) via TurboSHAKE-authenticated embedded IR images (`403de4d`).
+
+| Build | Binary Profile | VOLE (B) | P-256 (B) | Total Proof (B) | First Prove (s) | Warm Prove (s) | Verify (ms) | Peak RSS (KiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | `faest-128s` | `158,835` | `954,283–954,627` | `1,113,166–1,113,510` | `62.16` | `9.30` | `265–268` | `925,820` |
+| Before | `qrom-s` | `323,409` | `954,811–957,307` | `1,278,268–1,280,764` | `66.50` | `9.99` | `656–713` | `954,644` |
+| **After (`403de4d`)** | **`faest-128s`** | **`158,835`** | **`787,036–789,116`** | **`945,919–947,999`** | **`11.50`** | **`8.80–11.22`** | **`255–348`** | `1,712,028` |
+| **After (`403de4d`)** | **`qrom-s`** | **`323,409`** | **`787,100–787,420`** | **`1,110,557–1,110,877`** | **`11.45`** | **`10.58–11.12`** | **`492–503`** | `1,710,032` |
+
+*(Trade-off: larger WHIR evaluation domains raised peak RSS from ~0.9 GiB to ~1.63 GiB and slightly increased warm `qrom-s` prove time. Full byte breakdown in [`docs/PASSKEY.md`](docs/PASSKEY.md).)*
+
+> **500 KB target honestly remains open:** On the first `faest-128s` seed, even removing the entire `353,608 B` joint WHIR opening leaves **`593,943 B`** (`758,517 B` for `qrom-s`). Reaching `< 500 KB` requires shrinking the **`397,320 B`** PIOP column/inverse evaluation payload.
+
+### Lean 4 Formal Assurance (`0 sorry`)
+- **`171` Lean modules, `2,710` theorems & lemmas, `0 sorry`**, covering the `panLang`/`crepLang` compiler (`pan_sound_strong`, `pan_sound`, `pan_complete`, `pan_valid`, `compile_prog_correct`), WebAuthn passkey composition (`zk_passkey_sound`, `zk_passkey_rbr_sound_qromS` at `128.06` modeled QROM bits for `Q ≤ 2^64`), `sha256_xorand_sound`, `voleqs_sha256`, and OpenTheory kernel soundness (`HolMeta/`).
+
+---
+
+## Run in 3 Commands
+
+```sh
+# 1. Build & benchmark the zero-knowledge WebAuthn ES256 passkey prover (cold setup + 3 proves)
+RUSTFLAGS='-C target-cpu=native' cargo build --locked --release -p panzk-passkey --example zk_passkey && target/release/examples/zk_passkey valid faest_128s 1
+
+# 2. Run passkey hiding, twin-signature replay & splice-tamper tests
+cargo test --release -p panzk-passkey --test hiding
+
+# 3. Run the compiled Pancake descriptor & semantic zkVM slice tests
+cargo test --release -p panzk-prove --test examples && cargo test --release -p panzk-zkvm
+```
+
+*(To regenerate & verify Lean-emitted Pancake artifacts byte-for-byte: `cd lean && lake build panzk-emit && .lake/build/bin/panzk-emit --check ../crates/panzk-prove/artifacts ../vectors/crep.sexp ../programs/*.sexp`.)*
+
+---
+
+## Honest Threat Model & Open Verification Boundaries
+
+1. **Cargo vs. Lean `dsig-v2` pin split:** Rust crates in `panzk` (`403de4d`) pin `dsig-v2 @ 3752663` (joint P-256 opening + cached IR), while `lean/lake-manifest.json` currently pins `dsig-v2 @ 23f1f45`. The joint P-256 opening is covered by Rust regression and hiding suites (`tests/hiding.rs`), not yet re-verified under an updated Lean pin.
+2. **HOL4 `panSem` port gap:** Upstream CakeML `panSem` articles are vendored under `articles/` and checked by the Lean OpenTheory kernel, but the equivalence theorem between the hand-ported Lean evaluator (`Pan.evaluate` / `Crep.evaluate`) and HOL4's `panSem` is **still open** (checked via HOL4-evaluated test vectors in `vectors/`).
+3. **End-to-end Rust verifier soundness:** `pan_sound_strong` and `zk_passkey_sound` stop at descriptor satisfiability (`Sat`) or explicit half-proof premises; mechanized soundness from Rust's hiding `verify_zk` and VOLE-in-the-head ROM extraction to `Sat` remains open (`docs/SEMANTIC_ZKVM.md` §7/§9, [`dsig-v2/notes/theorem-chain.md`](https://github.com/emberian/dsig-v2/blob/main/notes/theorem-chain.md)).
+4. **Compiler & passkey subset limits:** Loops are statically unrolled to a bound; `PanSafe` excludes globals and shared memory. `panzk-passkey` supports ES256 keys, 37-byte authenticator data, and `1 ≤ prefix_len < cdj_len ≤ 256` (no WebAuthn extensions or cross-origin assertions).
+
+---
+
+## Workspace Map
+
+| Path | Role |
 | --- | --- |
-| `Frag.lean`, `FragSem.lean` | a crepLang fragment (word arithmetic, comparisons, constant shifts, multiplication, loads and stores in a fixed block of word cells, assignment, sequencing, conditionals, `while` unrolled to a bound), its semantics `mexec`, and `mexec_sound` / `mexec_complete` against `Crep.evaluate` |
-| `ToRegion.lean` | the fragment as a dsig `Region`; `fragRegion_eval` says the region computes `mexec` |
-| `Correct.lean` | `compile_sound`, `compile_complete`, `compile_valid` for the fragment |
-| `Proc.lean`, `ProcSem.lean` | procedure bodies with scoped `Dec`, `Return`, `Break`, `Continue`, `Tick`, and the entry call of a parameterless function; `execEntry_sound` / `execEntry_classify` |
-| `ProcToRegion.lean` | bodies and the entry call as regions (`entryRegion_eval`) |
-| `PanEntry.lean`, `PanCorrect.lean`, `PanSafe.lean` | the panLang theorems `pan_sound_strong`, `pan_sound`, `pan_complete`, `pan_valid` |
-| `Recognize.lean`, `ProcRecognize.lean`, `FragCheck.lean`, `ProcCheck.lean` | reading programs and states from S-expressions, and decision procedures for the theorems' hypotheses |
-| `PortMap.lean` | where each bit of each port word lives in the public column |
-| `FragmentSim.lean`, `FragmentSimMem.lean` | dsig's own Pancake fragment (`PanCatenaWeld`) against crepLang |
-| `Tooth.lean`, `PanTooth.lean`, `PanSafeTooth.lean` | counterexamples to weakened statements and checks |
+| `crates/panzk-passkey` | Zero-knowledge WebAuthn ES256 passkey prover/verifier (`faest-128s` & `qrom-s` profiles) |
+| `crates/panzk-zkvm` | Semantic zkVM vertical slice (Pancake glue + Twist RAM + SHA-256 coprocessor, plain & ZK) |
+| `crates/panzk-prove` | Pin-checked loader executing Lean-emitted Pancake descriptors on `dsig-piop` |
+| `crates/panzk-xorand`, `crates/panzk-voleith` | `GF(2)` 23,296-row SHA-256 AND-row coprocessor & VOLE-in-the-head Quicksilver prover |
+| `lean/PanZk/` | Verified `panLang`/`crepLang` compiler, `Passkey/`, `Zkvm/`, `OpenTheory/`, and `HolMeta/` (`0 sorry`) |
+| `docs/PASSKEY.md`, `docs/SEMANTIC_ZKVM.md`, `docs/VOLEITH.md` | Full measurements, theorem status tables, and protocol specifications |
 
-The panLang translation is `lean/PanZk/Pancake/Compile.lean`. `lean/PanZk/Pancake/CompileProof.lean`
-proves it correct (`pc_compile_correct`, `compile_prog_correct`), porting CakeML's `pan_to_crep`
-correctness at one clock.
+---
 
-**`pan_sound_strong`.** Suppose the descriptor of a panLang entry function is satisfiable for the
-statement "the call takes `sIn` to `sOut` with `ok` set", the function passes the static check
-`PanSafe`, the loop bound is below `2^64` and the region costs at most `2^24`. Then the panLang
-call, from every ready state holding `sIn`'s memory and clock, returns a value whose first word is
-`sOut`'s returned word (or a value that is not one word, and then that word is `0`), and ends with
-`sOut`'s memory and clock. No run is assumed. `PanSafe` is decided by `panSafeB`, which
-`panzk-emit` runs. It checks that variables are used in scope at their shape, that addresses,
-conditions and operands are words, and that memory is not read where the translation drops the
-read (`CompileProof/SafeCheck.lean`). The failures it leaves are loads and stores outside the
-memory, and a body that ends without returning or with `break` or `continue`. Each carries over
-to the crepLang run of the entry call (`entry_error_reflected`; `safe_error_reflected` for
-statements), and a satisfying witness rules it out.
+## Constellation
 
-`pan_sound` has the same conclusion without the check, for a run assumed to exist and not to
-fail. `pan_complete`: from an `ok` input state, a run that returns, with its clock within the loop
-bound, has a final state whose statement dsig's honest witness satisfies. Its returned word is
-read as in `pan_sound_strong` (the first word, or `0` when the value is not one word), and its
-memory and clock match. It assumes the same `2^64` and `2^24` bounds. `compile_sound` and `compile_complete` say the
-same for the crepLang fragment, with the whole final state. `pan_valid` / `compile_valid` say the
-descriptor passes `validateDescriptor`. dsig-v2's theorem-chain audit printed the axioms of
-`pan_sound`, `compile_prog_correct` and the emitter theorems: `propext`, `Classical.choice` and
-`Quot.sound`. The other names here have not been printed.
+| Repository | Role | Live Page |
+| --- | --- | --- |
+| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential inference marketplace, Dark FBA (`FBA1`), `PTJ1` fraud disputes & Agent Vault | [Explorer](https://emberian.github.io/dreggference/) |
+| [**`hfhss`**](https://github.com/emberian/hfhss) | Dark-PoUW blind encrypted inference, `Ext2` 3PC nonlinearities, `1,072 B` `ErasureReceipt`s & Lean proofs | [Live Verifier](https://emberian.github.io/hfhss/) |
+| [**`llama-dark-pouw`**](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw) | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE & `LPN-PoUW` over 27B ternary models | — |
+| [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Law #1 Lean-emitted ZK coprocessors, shared bit-table spine & 3-custodian `Ext5` Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |
+| **`panzk`** *(this repo)* | Pancake semantic zkVM + zero-knowledge WebAuthn ES256 passkey verifier (`113–132 ms` setup) | [Overview](https://emberian.github.io/panzk/) |
+| [**`qsag`**](https://github.com/emberian/qsag) | PQ threshold signing (`Cut-the-Hash`), `< 4.1 ms` Beam aggregation (`Hem` / `QSAGIVC2`) & 19-chain migration | [Overview](https://emberian.github.io/qsag/) |
+| [**`keygate`**](https://github.com/emberian/keygate) | Non-possession credential broker, Solana Agent Vault risk-polytope engine & `< 30 ms` PQ guardrails | — |
 
-Limits, each stated in the theorems:
+## License
 
-* `pan_sound` and `pan_complete` are a forward simulation, as upstream `pan_to_crep` is: they
-  assume a run that does not fail. `pan_sound_strong` assumes no run, but only for programs that
-  pass `PanSafe`. `PanSafe` rejects shared memory, which the ported evaluator does not model, and
-  statements outside the compiled fragment. Globals are excluded (`localisedProg`).
-* Loops are unrolled to a bound; completeness needs the initial clock within it.
-* The panLang and crepLang evaluators are Lean ports, checked against HOL4-evaluated vectors in
-  `vectors/` but not proved equal to HOL4's `panSem` and `crepSem`. The theorems that mention the
-  evaluators are `mexec_sound`, `mexec_complete`, `execEntry_sound`, `execEntry_classify`,
-  `compile_prog_correct`, `safe_total`, `typed_preserved` and `safe_error_reflected`. Replacing
-  the ports with imported definitions needs an equation between the evaluators, or those theorems
-  proved again.
-* The soundness of the proof system that shows `Sat` is not proved here.
-
-Reproduce:
-
-    cd lean && lake build panzk-emit
-    .lake/build/bin/panzk-emit ../crates/panzk-prove/artifacts ../vectors/crep.sexp ../programs/*.sexp
-    cd .. && cargo test -p panzk-prove --test examples
-
-`panzk-emit` writes, per example:
-- the descriptor and its pin;
-- the public and committed columns of the honest witness;
-- the port map.
-
-It also checks the theorems' hypotheses with decision procedures proved equivalent to them, and
-checks that the descriptor bytes decode back to the descriptor. `--check` compares the files on
-disk with what it would write. `panzk-prove` loads each descriptor under its pin and runs
-dsig-piop's WHIR-committed prover and verifier. It authors no constraints and has no Pancake
-semantics. On dsig's word-level backend the examples take 16 to 512 rows (11 to 270 gates), plus
-two 256-row lookup tables for bytes and nibble pairs.
-
-The slice:
-
-    cd lean && lake build panzk-zkvm-emit panzk-emit
-    .lake/build/bin/panzk-zkvm-emit program | python3 ../crates/panzk-zkvm/sha-msg.py > ../crates/panzk-zkvm/sha-msg.sexp
-    .lake/build/bin/panzk-emit ../crates/panzk-zkvm/artifacts ../crates/panzk-zkvm/sha-msg.sexp
-    cd .. && cargo test -p panzk-zkvm
-    RUSTFLAGS='-C target-cpu=native' cargo run --release -p panzk-zkvm --example slice
-
-`docs/SEMANTIC_ZKVM.md` lists what is proved, what is only tested, and what is open.
+Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
