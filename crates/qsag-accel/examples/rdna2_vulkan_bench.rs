@@ -37,6 +37,21 @@ fn main() {
         s
     }
 
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        target_pointer_width = "64"
+    ))]
+    if std::env::args().nth(1).as_deref() == Some("--list-gpus") {
+        for (index, name) in VulkanSpirvBackend::list_gpus()
+            .expect("enumerate Vulkan adapters")
+            .iter()
+            .enumerate()
+        {
+            println!("{index}  {name}");
+        }
+        return;
+    }
+
     let gpu_raw = match VulkanSpirvBackend::try_new_audited() {
         Ok(b) => b,
         Err(err) => {

@@ -1,5 +1,5 @@
 //! Minimal zero-dependency Linux/macOS 64-bit Vulkan 1.2+ dynamic loader (`dlopen`)
-//! and RAII compute engine targeting discrete RDNA2/SPIR-V and Wave32 portability GPUs with `shaderInt64`.
+//! and RAII compute engine for SPIR-V devices with `shaderInt64`.
 //!
 //! All `unsafe` FFI calls in `qsag-accel` are strictly isolated inside this single module.
 //!
@@ -87,6 +87,7 @@ const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
 const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
 const VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: u32 = 3;
+const VK_PHYSICAL_DEVICE_TYPE_CPU: u32 = 4;
 
 const VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR: u32 = 0x0000_0001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1_000_094_000;
@@ -896,10 +897,10 @@ pub(crate) struct RawVulkanEngine {
     queue: VkQueue,
     mem_props: VkPhysicalDeviceMemoryProperties,
     wave32: bool,
-    core_subgroup_size: Option<u32>,
     require_exec_telemetry: bool,
     executable_fns: Option<(GetExecutables, GetStatistics)>,
     telemetry: [crate::vulkan::PipelineTelemetry; KernelSlot::COUNT],
+    fence_timeout_ns: u64,
     max_wg_x: u32,
     max_storage_range: u64,
     exec_state: EngineExecState,
@@ -1086,36 +1087,15 @@ impl RawVulkanEngine {
     fn try_new_with_policy(
         require_exec_telemetry: bool,
     ) -> Result<(Self, VulkanDeviceInfo), VulkanError> {
-        if cfg!(target_endian = "big") {
-            return Err(VulkanError::UnsupportedPlatform);
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            // Homebrew prefixes are user-writable; loading code from them requires opt-in.
-            if std::env::var_os("QSAG_ALLOW_USER_VULKAN_LOADER").is_none() {
-                return Err(VulkanError::LibraryLoadFailed);
-            }
-            // A loader with no usable ICD falls through to the next candidate; the error
-            // reported is that of the last library that loaded at all.
-            let mut last_err = VulkanError::LibraryLoadFailed;
-            for cand in MACOS_VULKAN_LIB_CANDIDATES {
-                let lib_handle = unsafe { dlopen(cand.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-                if lib_handle.is_null() {
-                    continue;
-                }
-                match unsafe {
-                    Self::try_open_with_loaded_lib(lib_handle, true, require_exec_telemetry)
-                } {
-                    Ok(ok) => return Ok(ok),
-                    Err(e) => last_err = e,
-                }
-            }
-            Err(last_err)
-        }
-
+        let selector = std::env::var_os("QSAG_VK_DEVICE")
+            .map(|s| {
+                s.to_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or(VulkanError::InvalidDeviceIndex)
+            })
+            .transpose()?;
         #[cfg(not(target_os = "macos"))]
-        {
+        let radv_err = {
             // Determine whether an explicit Vulkan ICD environment override is active.
             // On dual-ICD Linux AMD hosts (`amdvlk64.so` + Mesa `libvulkan_radeon.so`), AMDVLK's
             // `/etc/vulkan/implicit_layer.d/amd_icd64.json` (`VK_LAYER_AMD_switchable_graphics_64`)
@@ -1129,7 +1109,7 @@ impl RawVulkanEngine {
                 Some(v) => v.to_string_lossy().contains("radeon_icd"),
             };
             let mut radv_err: Option<VulkanError> = None;
-            if allow_direct_radv {
+            if selector.is_none() && allow_direct_radv {
                 match unsafe { Self::try_new_with_radv_icd(require_exec_telemetry) } {
                     Some(Ok((eng, info))) => return Ok((eng, info)),
                     Some(Err(VulkanError::NoDiscreteGpuFound)) | None => {}
@@ -1137,6 +1117,114 @@ impl RawVulkanEngine {
                 }
             }
 
+            radv_err
+        };
+        let result = Self::with_system_instance(|lib, gipa, instance, destroy| unsafe {
+            Self::init_with_instance(
+                lib,
+                &mut null_mut(),
+                gipa,
+                instance,
+                destroy,
+                require_exec_telemetry,
+                selector,
+            )
+        });
+        #[cfg(not(target_os = "macos"))]
+        if result.is_err()
+            && let Some(err) = radv_err
+        {
+            return Err(err);
+        }
+        result
+    }
+
+    pub(crate) fn list_gpus() -> Result<std::vec::Vec<std::string::String>, VulkanError> {
+        Self::with_system_instance(|_, gipa, instance, _| unsafe {
+            let instance = *instance;
+            let devices = Self::physical_devices(gipa, instance)?;
+            let get: PfnVkGetPhysicalDeviceProperties = load_inst_fn(
+                gipa,
+                instance,
+                c"vkGetPhysicalDeviceProperties",
+                "vkGetPhysicalDeviceProperties",
+            )?;
+            Ok(devices
+                .into_iter()
+                .map(|device| {
+                    let mut props: VkPhysicalDevicePropertiesRaw = core::mem::zeroed();
+                    get(device, &mut props);
+                    let name = props
+                        .device_name
+                        .split(|&b| b == 0)
+                        .next()
+                        .unwrap_or_default();
+                    std::format!(
+                        "{} ({:04x}:{:04x}, type {})",
+                        std::string::String::from_utf8_lossy(name),
+                        props.vendor_id,
+                        props.device_id,
+                        props.device_type
+                    )
+                })
+                .collect())
+        })
+    }
+
+    fn with_system_instance<T>(
+        run: impl Fn(
+            &mut *mut c_void,
+            PfnVkGetInstanceProcAddr,
+            &mut VkInstance,
+            PfnVkDestroyInstance,
+        ) -> Result<T, VulkanError>,
+    ) -> Result<T, VulkanError> {
+        if cfg!(target_endian = "big") {
+            return Err(VulkanError::UnsupportedPlatform);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // Homebrew prefixes are user-writable; loading code from them requires opt-in.
+            if std::env::var_os("QSAG_ALLOW_USER_VULKAN_LOADER").is_none() {
+                return Err(VulkanError::LibraryLoadFailed);
+            }
+            // A loader with no usable ICD falls through to the next candidate; the error
+            // reported is that of the last library that loaded at all.
+            let mut last_err = VulkanError::LibraryLoadFailed;
+            let sdk = std::env::var_os("VULKAN_SDK")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .and_then(|p| {
+                    std::ffi::CString::new(
+                        p.join("lib/libvulkan.1.dylib")
+                            .as_os_str()
+                            .as_encoded_bytes(),
+                    )
+                    .ok()
+                });
+            for cand in sdk
+                .as_deref()
+                .into_iter()
+                .chain(MACOS_VULKAN_LIB_CANDIDATES)
+            {
+                let lib_handle = unsafe { dlopen(cand.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+                if lib_handle.is_null() {
+                    continue;
+                }
+                match unsafe { Self::with_loaded_lib(lib_handle, true, &run) } {
+                    Ok(ok) => return Ok(ok),
+                    Err(e @ (VulkanError::LibraryLoadFailed | VulkanError::NoDiscreteGpuFound)) => {
+                        last_err = e
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(last_err)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
             let linux_loader_paths = [
                 c"/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
                 c"/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
@@ -1157,30 +1245,24 @@ impl RawVulkanEngine {
                 lib_handle = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
             }
             if lib_handle.is_null() {
-                if let Some(e) = radv_err {
-                    return Err(e);
-                }
                 return Err(VulkanError::LibraryLoadFailed);
             }
-
-            let default_res = unsafe {
-                Self::try_open_with_loaded_lib(lib_handle, false, require_exec_telemetry)
-            };
-            if default_res.is_err()
-                && let Some(e) = radv_err
-            {
-                return Err(e);
-            }
-            default_res
+            unsafe { Self::with_loaded_lib(lib_handle, false, run) }
         }
     }
 
-    /// Consumes `lib_handle` (storing it inside `RawVulkanEngine` on `Ok`, or `dlclose`ing on `Err`).
-    unsafe fn try_open_with_loaded_lib(
-        lib_handle: *mut c_void,
+    /// The callback may transfer the library and instance into the engine by taking
+    /// their handles. Enumeration leaves both here for destruction.
+    unsafe fn with_loaded_lib<T>(
+        mut lib_handle: *mut c_void,
         enable_portability: bool,
-        require_exec_telemetry: bool,
-    ) -> Result<(Self, VulkanDeviceInfo), VulkanError> {
+        run: impl Fn(
+            &mut *mut c_void,
+            PfnVkGetInstanceProcAddr,
+            &mut VkInstance,
+            PfnVkDestroyInstance,
+        ) -> Result<T, VulkanError>,
+    ) -> Result<T, VulkanError> {
         let gipa_raw = unsafe { dlsym(lib_handle, c"vkGetInstanceProcAddr".as_ptr()) };
         if gipa_raw.is_null() {
             unsafe {
@@ -1254,22 +1336,7 @@ impl RawVulkanEngine {
             // leaves its library loaded.
             let destroy_instance: PfnVkDestroyInstance =
                 unsafe { load_inst_fn(gipa, instance, c"vkDestroyInstance", "vkDestroyInstance") }?;
-            let mut lib_slot = null_mut();
-            let mut radv_slot = null_mut();
-            let res = unsafe {
-                Self::init_with_instance(
-                    &mut lib_slot,
-                    &mut radv_slot,
-                    gipa,
-                    &mut instance,
-                    destroy_instance,
-                    require_exec_telemetry,
-                )
-            };
-            if let Ok((mut eng, info)) = res {
-                eng.lib_handle = lib_handle;
-                return Ok((eng, info));
-            }
+            let res = run(&mut lib_handle, gipa, &mut instance, destroy_instance);
             unsafe {
                 if !instance.is_null() {
                     destroy_instance(instance, null());
@@ -1285,8 +1352,10 @@ impl RawVulkanEngine {
             })
         };
 
-        unsafe {
-            let _ = dlclose(lib_handle);
+        if !lib_handle.is_null() {
+            unsafe {
+                let _ = dlclose(lib_handle);
+            }
         }
         default_res
     }
@@ -1416,6 +1485,7 @@ impl RawVulkanEngine {
                 &mut instance,
                 destroy_instance,
                 require_exec_telemetry,
+                None,
             )
         } {
             Ok((mut eng, info)) => {
@@ -1436,15 +1506,10 @@ impl RawVulkanEngine {
         }
     }
 
-    unsafe fn init_with_instance(
-        lib_handle: &mut *mut c_void,
-        radv_lib_handle: &mut *mut c_void,
+    unsafe fn physical_devices(
         gipa: PfnVkGetInstanceProcAddr,
-        instance_slot: &mut VkInstance,
-        destroy_instance: PfnVkDestroyInstance,
-        require_exec_telemetry: bool,
-    ) -> Result<(Self, VulkanDeviceInfo), VulkanError> {
-        let instance = *instance_slot;
+        instance: VkInstance,
+    ) -> Result<std::vec::Vec<VkPhysicalDevice>, VulkanError> {
         let enum_devs: PfnVkEnumeratePhysicalDevices = unsafe {
             load_inst_fn(
                 gipa,
@@ -1453,6 +1518,51 @@ impl RawVulkanEngine {
                 "vkEnumeratePhysicalDevices",
             )?
         };
+        const VK_INCOMPLETE: i32 = 5;
+        let mut phys_devs = std::vec::Vec::new();
+        let mut enumerated = false;
+        for _ in 0..4 {
+            let mut dev_count = 0u32;
+            let enum_rc = unsafe { enum_devs(instance, &mut dev_count, null_mut()) };
+            if enum_rc == -3 || enum_rc == -9 {
+                return Err(VulkanError::NoDiscreteGpuFound);
+            }
+            check_vk("vkEnumeratePhysicalDevices(count)", enum_rc)?;
+            if dev_count == 0 {
+                return Err(VulkanError::NoDiscreteGpuFound);
+            }
+            phys_devs.clear();
+            phys_devs.resize(dev_count as usize, null_mut());
+            let list_rc = unsafe { enum_devs(instance, &mut dev_count, phys_devs.as_mut_ptr()) };
+            if list_rc == VK_INCOMPLETE {
+                continue;
+            }
+            check_vk("vkEnumeratePhysicalDevices(list)", list_rc)?;
+            phys_devs.truncate(dev_count as usize);
+            enumerated = true;
+            break;
+        }
+        if !enumerated || phys_devs.is_empty() {
+            return Err(VulkanError::NoDiscreteGpuFound);
+        }
+
+        Ok(phys_devs)
+    }
+
+    unsafe fn init_with_instance(
+        lib_handle: &mut *mut c_void,
+        radv_lib_handle: &mut *mut c_void,
+        gipa: PfnVkGetInstanceProcAddr,
+        instance_slot: &mut VkInstance,
+        destroy_instance: PfnVkDestroyInstance,
+        require_exec_telemetry: bool,
+        selector: Option<usize>,
+    ) -> Result<(Self, VulkanDeviceInfo), VulkanError> {
+        let instance = *instance_slot;
+        let phys_devs = unsafe { Self::physical_devices(gipa, instance)? };
+        if selector.is_some_and(|i| i >= phys_devs.len()) {
+            return Err(VulkanError::InvalidDeviceIndex);
+        }
         let get_props: PfnVkGetPhysicalDeviceProperties = unsafe {
             load_inst_fn(
                 gipa,
@@ -1496,34 +1606,6 @@ impl RawVulkanEngine {
             )?
         };
 
-        const VK_INCOMPLETE: i32 = 5;
-        let mut phys_devs = std::vec::Vec::new();
-        let mut enumerated = false;
-        for _ in 0..4 {
-            let mut dev_count = 0u32;
-            let enum_rc = unsafe { enum_devs(instance, &mut dev_count, null_mut()) };
-            if enum_rc == -3 || enum_rc == -9 {
-                return Err(VulkanError::NoDiscreteGpuFound);
-            }
-            check_vk("vkEnumeratePhysicalDevices(count)", enum_rc)?;
-            if dev_count == 0 {
-                return Err(VulkanError::NoDiscreteGpuFound);
-            }
-            phys_devs.clear();
-            phys_devs.resize(dev_count as usize, null_mut());
-            let list_rc = unsafe { enum_devs(instance, &mut dev_count, phys_devs.as_mut_ptr()) };
-            if list_rc == VK_INCOMPLETE {
-                continue;
-            }
-            check_vk("vkEnumeratePhysicalDevices(list)", list_rc)?;
-            phys_devs.truncate(dev_count as usize);
-            enumerated = true;
-            break;
-        }
-        if !enumerated || phys_devs.is_empty() {
-            return Err(VulkanError::NoDiscreteGpuFound);
-        }
-
         let enumerate_extensions: unsafe extern "C" fn(
             VkPhysicalDevice,
             *const c_char,
@@ -1556,9 +1638,8 @@ impl RawVulkanEngine {
             .ok()
         };
 
-        // Select hardware GPU (`DISCRETE_GPU` preferred over `INTEGRATED_GPU`; software/CPU ICDs
-        // such as `llvmpipe` are strictly rejected), preferring Wave32 + executable-telemetry
-        // capable drivers (e.g. Mesa RADV over AMDVLK).
+        // Prefer devices with audit support, then discrete GPUs. CPU ICDs require
+        // an explicit selection and software opt-in on the public constructor.
         type DevRank = (bool, bool, bool, bool, u32);
         let mut chosen: Option<(
             VkPhysicalDevice,
@@ -1567,7 +1648,14 @@ impl RawVulkanEngine {
             DevRank,
         )> = None;
         let mut saw_hw_gpu_without_int64 = false;
-        for &pd in &phys_devs {
+        let allow_cpu = !require_exec_telemetry
+            && selector.is_some()
+            && std::env::var_os("QSAG_VK_ALLOW_SOFTWARE").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+        for (index, &pd) in phys_devs.iter().enumerate() {
+            if selector.is_some_and(|i| i != index) {
+                continue;
+            }
             if pd.is_null() {
                 continue;
             }
@@ -1581,7 +1669,7 @@ impl RawVulkanEngine {
             }
             let is_hw_gpu =
                 is_accepted_gpu_device_type(props.device_type, cfg!(target_os = "macos"));
-            if is_hw_gpu {
+            if is_hw_gpu || (allow_cpu && props.device_type == VK_PHYSICAL_DEVICE_TYPE_CPU) {
                 if feats.flags[FEATURE_SHADER_INT64_INDEX] == 0 {
                     saw_hw_gpu_without_int64 = true;
                     continue;
@@ -1787,7 +1875,10 @@ impl RawVulkanEngine {
         let core_subgroup_size = (core_sg.subgroup_size > 0
             && (core_sg.supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0)
             .then_some(core_sg.subgroup_size);
-        let wave32 = has_subgroup
+        // Public jobs retain the native width on Wave64/SIMD16 drivers. Audited
+        // jobs must explicitly require Wave32 even when it is the device default.
+        let wave32 = (require_exec_telemetry || core_subgroup_size == Some(32))
+            && has_subgroup
             && subgroup.enabled != 0
             && sg_props.min <= 32
             && sg_props.max >= 32
@@ -1925,6 +2016,7 @@ impl RawVulkanEngine {
             VulkanDeviceInfo::sanitize_device_name(&props.device_name[..name_len]);
         let mut dev_info = VulkanDeviceInfo {
             max_compute_shared_memory_size: props.read_limits_u32(512 - 296),
+            default_compute_subgroup_size: core_subgroup_size,
             wave32_required: wave32,
             pipelines: [crate::vulkan::PipelineTelemetry::default(); KernelSlot::COUNT],
             name_bytes,
@@ -1949,10 +2041,15 @@ impl RawVulkanEngine {
             queue,
             mem_props,
             wave32,
-            core_subgroup_size,
             require_exec_telemetry,
             executable_fns: None,
             telemetry: [crate::vulkan::PipelineTelemetry::default(); KernelSlot::COUNT],
+            // Software ICDs can JIT a compute kernel on its first submission.
+            fence_timeout_ns: if props.device_type == VK_PHYSICAL_DEVICE_TYPE_CPU {
+                60_000_000_000
+            } else {
+                5_000_000_000
+            },
             max_wg_x: props.max_compute_work_group_count_x(),
             max_storage_range: props.max_storage_buffer_range() as u64,
             exec_state: EngineExecState::Ready,
@@ -2201,7 +2298,7 @@ impl RawVulkanEngine {
     unsafe fn query_pipeline_telemetry(
         &self,
         pipeline: VkPipeline,
-    ) -> Result<(u32, crate::vulkan::PipelineTelemetry), VulkanError> {
+    ) -> Result<crate::vulkan::PipelineTelemetry, VulkanError> {
         let Some((get_properties, get_statistics)) = self.executable_fns else {
             return Err(VulkanError::PipelineAuditFailed(
                 "executable telemetry unavailable",
@@ -2273,7 +2370,7 @@ impl RawVulkanEngine {
             spilled_vgprs,
             spilled_sgprs,
         };
-        Ok((subgroup_size, tel))
+        Ok(tel)
     }
 
     unsafe fn collect_telemetry(
@@ -2281,34 +2378,23 @@ impl RawVulkanEngine {
         slot: KernelSlot,
         pipeline: VkPipeline,
     ) -> Result<(), VulkanError> {
-        if !self.require_exec_telemetry && self.executable_fns.is_none() {
-            let sg = if self.wave32 {
-                32
-            } else {
-                self.core_subgroup_size.unwrap_or(0)
-            };
-            if sg != 32 {
+        let tel = match unsafe { self.query_pipeline_telemetry(pipeline) } {
+            Ok(tel) => tel,
+            Err(VulkanError::PipelineAuditFailed(_)) if !self.require_exec_telemetry => {
+                crate::vulkan::PipelineTelemetry::default()
+            }
+            Err(err) => return Err(err),
+        };
+        if self.require_exec_telemetry {
+            if !self.wave32 || tel.subgroup_size != Some(32) {
                 return Err(VulkanError::UnexpectedSubgroupSize {
                     slot,
                     required: 32,
-                    reported: sg,
+                    reported: tel.subgroup_size.unwrap_or(0),
                 });
             }
-            self.telemetry[slot.index()] = crate::vulkan::PipelineTelemetry {
-                subgroup_size: Some(32),
-                ..Default::default()
-            };
-            return Ok(());
+            tel.audit()?;
         }
-        let (subgroup_size, tel) = unsafe { self.query_pipeline_telemetry(pipeline)? };
-        if !self.wave32 || subgroup_size != 32 {
-            return Err(VulkanError::UnexpectedSubgroupSize {
-                slot,
-                required: 32,
-                reported: subgroup_size,
-            });
-        }
-        tel.audit()?;
         self.telemetry[slot.index()] = tel;
         Ok(())
     }
@@ -3225,7 +3311,13 @@ impl RawVulkanEngine {
         let wait_rc = match self.injected_rc(FaultPoint::FenceWait) {
             Some(rc) => rc,
             None => unsafe {
-                (self.fns.wait_for_fences)(self.device, 1, &self.fence, VK_TRUE, 5_000_000_000)
+                (self.fns.wait_for_fences)(
+                    self.device,
+                    1,
+                    &self.fence,
+                    VK_TRUE,
+                    self.fence_timeout_ns,
+                )
             },
         };
         if wait_rc != VK_SUCCESS {

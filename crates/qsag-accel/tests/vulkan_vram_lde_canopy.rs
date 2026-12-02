@@ -45,6 +45,100 @@ fn sample_midstate(rng: &mut u64) -> [u64; 25] {
     core::array::from_fn(|_| splitmix64(rng))
 }
 
+/// Horner evaluation and the HemGl24 fiber encoding independently check every
+/// output limb, including the unused heap slot zero.
+fn check_public_coset<const L: usize>(
+    backend: &VulkanSpirvBackend,
+    coeffs: &[[u64; L]],
+    n: usize,
+    arity: usize,
+) {
+    use qsag_accel::goldilocks::{gl_add, gl_mul, goldilocks_primitive_root};
+    use qsag_accel::poseidon2::{poseidon2_gl24_compress_merkle, poseidon2_gl24_hash56};
+
+    let stage = u8::from(L == 5);
+    let mut x = 7;
+    let omega = goldilocks_primitive_root(n.trailing_zeros()).unwrap();
+    let code: Vec<[u64; L]> = (0..n)
+        .map(|_| {
+            let symbol = core::array::from_fn(|i| {
+                coeffs
+                    .iter()
+                    .rev()
+                    .fold(0, |sum, c| gl_add(gl_mul(sum, x), c[i]))
+            });
+            x = gl_mul(x, omega);
+            symbol
+        })
+        .collect();
+    let fibers = n / arity;
+    let domain = u64::from_le_bytes(*b"HQM2TREE");
+    let mut heap = vec![[0; 7]; 2 * fibers];
+    for i in 0..fibers {
+        let mut frame = b"QSAG.HEM.QUINTIC.TREE/v2".to_vec();
+        frame.extend([0, stage]);
+        frame.extend((i as u32).to_le_bytes());
+        for symbol in code.iter().skip(i).step_by(fibers) {
+            for limb in symbol {
+                frame.extend(limb.to_le_bytes());
+            }
+        }
+        let bytes = poseidon2_gl24_hash56(domain, &frame);
+        heap[fibers + i] = core::array::from_fn(|j| {
+            u64::from_le_bytes(bytes[8 * j..8 * j + 8].try_into().unwrap())
+        });
+    }
+    for i in (1..fibers).rev() {
+        heap[i] =
+            poseidon2_gl24_compress_merkle(&heap[2 * i], &heap[2 * i + 1], &[domain, i as u64]);
+    }
+    let before = backend.gpu_submission_count();
+    let (actual_code, actual_heap) = backend
+        .public_fp5_session()
+        .coset_lde_and_canopy(coeffs, n, 7, CanopyProfile::HemGl24, stage, arity)
+        .unwrap();
+    assert_eq!(backend.gpu_submission_count(), before + 1);
+    assert_eq!(actual_code, code);
+    assert_eq!(actual_heap, heap);
+}
+
+#[test]
+#[ignore = "requires a Vulkan compute device with shaderInt64"]
+fn public_vram_lde_canopy_matches_cpu() {
+    let backend = VulkanSpirvBackend::try_new_portability().expect("public Vulkan compute");
+    let info = backend.device_info();
+    eprintln!(
+        "{}: default compute subgroup {:?}, audited {}",
+        info.device_name(),
+        info.default_compute_subgroup_size,
+        backend.secret_slots_audited()
+    );
+    if !backend.secret_slots_audited() {
+        assert!(backend.fp5_session().is_err());
+        let before = backend.gpu_submission_count();
+        assert!(
+            backend
+                .public_fp5_session()
+                .canopy(
+                    CanopyProfile::ZkExtension {
+                        midstate: &[0; 25],
+                        turbo: true
+                    },
+                    1,
+                    1,
+                    &[[0; 5]]
+                )
+                .is_err()
+        );
+        assert_eq!(backend.gpu_submission_count(), before);
+    }
+    let mut rng = 0x5150_CAFE;
+    check_public_coset::<1>(&backend, &[], 1, 1);
+    check_public_coset(&backend, &sample_base(&mut rng, 33), 512, 8);
+    check_public_coset(&backend, &sample_ext(&mut rng, 33), 512, 8);
+    assert_eq!(backend.cpu_fallback_count(), 0);
+}
+
 #[test]
 #[ignore = "requires an audited Vulkan GPU"]
 fn vram_resident_coset_lde_and_canopy_parity_and_single_submission() {

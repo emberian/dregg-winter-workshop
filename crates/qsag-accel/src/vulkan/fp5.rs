@@ -87,27 +87,43 @@ struct ReceiptLog<'a> {
     entries: std::sync::Mutex<Vec<ExecutionReceipt>>,
 }
 
-/// `(codeword, canopy_heap)` returned by [`VulkanFp5Session::coset_lde_and_canopy`].
+/// `(codeword, canopy_heap)` returned by [`PublicVulkanFp5Session::coset_lde_and_canopy`].
 pub type CodewordCanopy<const L: usize> = (Vec<[u64; L]>, Vec<[u64; 7]>);
 
 /// `(z_code, r_code, canopy_heap)` returned by [`VulkanFp5Session::coset_lde_stage0_and_canopy`].
 pub type Stage0CodewordCanopy = (Vec<[u64; 1]>, Vec<[u64; 5]>, Vec<[u64; 7]>);
 
-/// Uses the backend's persistent staging and device-local allocations. A session
-/// can optionally authenticate each completed job with a host attestation key.
-pub struct VulkanFp5Session<'a> {
+/// Compute operations for public inputs using persistent device-local allocations.
+pub struct PublicVulkanFp5Session<'a> {
     log: Option<ReceiptLog<'a>>,
     backend: &'a VulkanSpirvBackend,
 }
 
+/// An audited session can also process private witnesses and authenticate completed jobs.
+/// Only the audited constructor can promote public compute operations to this type.
+pub struct VulkanFp5Session<'a>(PublicVulkanFp5Session<'a>);
+
+impl<'a> core::ops::Deref for VulkanFp5Session<'a> {
+    type Target = PublicVulkanFp5Session<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl VulkanSpirvBackend {
+    /// Begin a session for coefficients, codewords and transcripts that are already public.
+    pub fn public_fp5_session(&self) -> PublicVulkanFp5Session<'_> {
+        PublicVulkanFp5Session {
+            backend: self,
+            log: None,
+        }
+    }
+
     /// Begin a quintic session after checking the loaded pipelines’ hardware telemetry.
     pub fn fp5_session(&self) -> Result<VulkanFp5Session<'_>, VulkanError> {
         self.device_info().secret_slot_audit()?;
-        Ok(VulkanFp5Session {
-            backend: self,
-            log: None,
-        })
+        Ok(VulkanFp5Session(self.public_fp5_session()))
     }
 }
 
@@ -118,7 +134,7 @@ fn count(n: usize) -> Result<u32, VulkanError> {
 impl<'a> VulkanFp5Session<'a> {
     /// Authenticate each successful job with this key and transcript anchor.
     pub fn with_receipts(mut self, key: &'a BackendAttestationKey, anchor: [u8; 32]) -> Self {
-        self.log = Some(ReceiptLog {
+        self.0.log = Some(ReceiptLog {
             key,
             anchor,
             entries: Default::default(),
@@ -128,11 +144,13 @@ impl<'a> VulkanFp5Session<'a> {
 
     /// Drain the job receipts accumulated since the previous call.
     pub fn take_receipts(&mut self) -> Vec<ExecutionReceipt> {
-        self.log.as_mut().map_or_else(Vec::new, |log| {
+        self.0.log.as_mut().map_or_else(Vec::new, |log| {
             core::mem::take(log.entries.get_mut().unwrap_or_else(|p| p.into_inner()))
         })
     }
+}
 
+impl PublicVulkanFp5Session<'_> {
     #[cfg(all(
         any(target_os = "linux", target_os = "macos"),
         target_pointer_width = "64"
@@ -697,7 +715,9 @@ impl<'a> VulkanFp5Session<'a> {
         result?;
         Ok((code, nodes))
     }
+}
 
+impl VulkanFp5Session<'_> {
     /// Evaluate Stage-0 base coefficients (`z_code`, length `n`) and folded quintic mask
     /// coefficients (`r_code`, length `n / arity`) and build the zk-Hem v2 Stage-0 Canopy heap
     /// in a single VRAM-resident submission (zero PCIe round-trip for either codeword).
@@ -839,7 +859,9 @@ impl<'a> VulkanFp5Session<'a> {
         result?;
         Ok((z_code, r_code, nodes))
     }
+}
 
+impl PublicVulkanFp5Session<'_> {
     fn canopy_setup<const L: usize>(
         &self,
         profile: CanopyProfile<'_>,
@@ -854,6 +876,9 @@ impl<'a> VulkanFp5Session<'a> {
             || arity > code_len
         {
             return Err(AccelError::LengthOverflow.into());
+        }
+        if !matches!(profile, CanopyProfile::HemTurbo(_) | CanopyProfile::HemGl24) {
+            self.backend.device_info().secret_slot_audit()?;
         }
         let n = code_len / arity;
         self.extent(n, 14)?;

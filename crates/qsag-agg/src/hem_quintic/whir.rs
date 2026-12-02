@@ -433,7 +433,7 @@ pub(super) fn prove<const N: usize>(
     hash: impl Hash<N>,
     mut st: Statement,
     rows: Vec<[F; NUM_TRACE_COLS]>,
-    #[cfg(feature = "vulkan")] gpu: Option<&qsag_accel::vulkan::VulkanFp5Session<'_>>,
+    #[cfg(feature = "vulkan")] gpu: Option<&qsag_accel::vulkan::PublicVulkanFp5Session<'_>>,
 ) -> Result<Vec<u8>, Error> {
     let coeffs = crate::pcs::hypercube_to_monomial_coeffs(rows.as_flattened());
     let d0 = st.dims[0];

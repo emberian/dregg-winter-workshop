@@ -544,10 +544,10 @@ fn tooth_lean_cross_kat_v2_quintic_gl24_turbo400_golden_anchors() {
 
 #[test]
 #[cfg(feature = "vulkan")]
-#[ignore = "requires an audited Vulkan device"]
+#[ignore = "requires a Vulkan compute device with shaderInt64"]
 fn vulkan_wire_parity_hqm2() {
-    let backend = qsag_accel::VulkanSpirvBackend::try_new_audited().unwrap();
-    let session = backend.fp5_session().unwrap();
+    let backend = qsag_accel::VulkanSpirvBackend::try_new_portability().unwrap();
+    let session = backend.public_fp5_session();
     let msg = b"quintic GPU parity";
     let mode = SigningMode::SharedMessage(msg);
     for n in [1, 8] {
