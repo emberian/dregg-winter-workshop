@@ -378,6 +378,11 @@ impl PublicVulkanFp5Session<'_> {
             target_pointer_width = "64"
         ))]
         {
+            super::public_slot_gate(
+                self.backend.secret_slots_audited,
+                self.backend.portability_public_enabled,
+                primary,
+            )?;
             self.backend
                 .engine
                 .lock()
@@ -414,6 +419,11 @@ impl PublicVulkanFp5Session<'_> {
             target_pointer_width = "64"
         ))]
         {
+            super::public_slot_gate(
+                self.backend.secret_slots_audited,
+                self.backend.portability_public_enabled,
+                slot,
+            )?;
             self.backend
                 .engine
                 .lock()
@@ -521,7 +531,9 @@ impl PublicVulkanFp5Session<'_> {
         )?;
         Ok(out)
     }
+}
 
+impl VulkanFp5Session<'_> {
     /// Evaluate the quadratic product sumcheck round at 0, 1, and 2.
     pub fn sumcheck_round<const L: usize>(
         &self,
@@ -531,7 +543,7 @@ impl PublicVulkanFp5Session<'_> {
         if !matches!(L, 1 | 5) || z.len() != m.len() || z.is_empty() || !z.len().is_multiple_of(2) {
             return Err(AccelError::LengthOverflow.into());
         }
-        self.extent(z.len(), 5)?;
+        self.0.extent(z.len(), 5)?;
         let n = count(z.len() / 2)?;
         let groups = n.div_ceil(256);
         let pass = ComputePass::Dispatch {
@@ -547,7 +559,7 @@ impl PublicVulkanFp5Session<'_> {
             base_scale: 1,
         };
         let mut result = [[0; 5]; 3];
-        self.job(
+        self.0.job(
             KernelSlot::Fp5SumcheckReduce,
             [z.as_flattened(), m.as_flattened(), &[]],
             2,
@@ -569,12 +581,14 @@ impl PublicVulkanFp5Session<'_> {
             .checked_shr(count(challenges.len())?)
             .ok_or(AccelError::LengthOverflow)?;
         crate::fp5_batch::whir_shape(code.len(), shift, challenges.len(), n)?;
-        self.extent(code.len(), 5)?;
+        self.0.extent(code.len(), 5)?;
         let mut out = vec![[0; 5]; n];
         self.whir_stage_fold_fp5(Fp5Table::Extension(code), shift, challenges, &mut out)?;
         Ok(out)
     }
+}
 
+impl PublicVulkanFp5Session<'_> {
     /// Build the full heap (top at index 1) in one submission. A 400-bit digest
     /// occupies seven little-endian words with zero padding in the last word.
     pub fn canopy<const L: usize>(
@@ -620,28 +634,52 @@ impl PublicVulkanFp5Session<'_> {
         }
         let (fibers, slot, mut meta, canopy_passes) =
             self.canopy_setup::<L>(profile, stage, arity, n)?;
-        let coeffs_words = coeffs
-            .len()
-            .checked_mul(L)
-            .ok_or(AccelError::LengthOverflow)?;
-        let code_words = n.checked_mul(L).ok_or(AccelError::LengthOverflow)?;
-        let heap_words = fibers.checked_mul(14).ok_or(AccelError::LengthOverflow)?;
-        let need_a_words = code_words.max(1);
-        let need_b_words = (if L == 5 { code_words } else { 0 }).max(heap_words).max(1);
-        let need_c_words = coeffs_words.max(meta.len()).max(1);
-        self.extent(need_a_words, 1)?;
-        self.extent(need_b_words, 1)?;
-        self.extent(need_c_words, 1)?;
+        let prep = (|| -> Result<_, VulkanError> {
+            let coeffs_words = coeffs
+                .len()
+                .checked_mul(L)
+                .ok_or(AccelError::LengthOverflow)?;
+            let code_words = n.checked_mul(L).ok_or(AccelError::LengthOverflow)?;
+            let heap_words = fibers.checked_mul(14).ok_or(AccelError::LengthOverflow)?;
+            let need_a_words = code_words.max(1);
+            let need_b_words = (if L == 5 { code_words } else { 0 }).max(heap_words).max(1);
+            let need_c_words = coeffs_words.max(meta.len()).max(1);
+            self.extent(need_a_words, 1)?;
+            self.extent(need_b_words, 1)?;
+            self.extent(need_c_words, 1)?;
 
-        let coeffs_bytes = (coeffs_words as u64)
-            .checked_mul(8)
-            .ok_or(AccelError::LengthOverflow)?;
-        let meta_bytes = (meta.len() as u64)
-            .checked_mul(8)
-            .ok_or(AccelError::LengthOverflow)?;
-        let code_bytes = (code_words as u64)
-            .checked_mul(8)
-            .ok_or(AccelError::LengthOverflow)?;
+            let coeffs_bytes = (coeffs_words as u64)
+                .checked_mul(8)
+                .ok_or(AccelError::LengthOverflow)?;
+            let meta_bytes = (meta.len() as u64)
+                .checked_mul(8)
+                .ok_or(AccelError::LengthOverflow)?;
+            let code_bytes = (code_words as u64)
+                .checked_mul(8)
+                .ok_or(AccelError::LengthOverflow)?;
+            Ok((
+                need_a_words,
+                need_b_words,
+                need_c_words,
+                coeffs_bytes,
+                meta_bytes,
+                code_bytes,
+            ))
+        })();
+        let (
+            need_a_words,
+            need_b_words,
+            need_c_words,
+            coeffs_bytes,
+            meta_bytes,
+            code_bytes,
+        ) = match prep {
+            Ok(v) => v,
+            Err(e) => {
+                qsag_asm::volatile_fill(&mut meta, 0);
+                return Err(e);
+            }
+        };
 
         let mut ops = Vec::with_capacity(3 * L + canopy_passes.len() + 4);
         if coeffs_bytes != 0 {
@@ -772,11 +810,6 @@ impl VulkanFp5Session<'_> {
         let hdr_bytes = 33u64 * 8;
         let r_code_bytes = (r_code_words as u64) * 8;
 
-        let mut hdr = [0u64; 33];
-        hdr[..25].copy_from_slice(midstate);
-        hdr[25..29].copy_from_slice(&salt_seed);
-        hdr[29..33].copy_from_slice(&nonce);
-
         let mut ops = Vec::with_capacity(24 + canopy_passes.len());
         // 1. Compute `r_code` (`L = 5`, length `fibers`) into `buf_b[0..5*fibers]`.
         if r_coeff_bytes != 0 {
@@ -798,6 +831,11 @@ impl VulkanFp5Session<'_> {
             });
         }
         push_lde_fused_ops::<1>(z_coeffs.len(), n, z_shift, false, &mut ops)?;
+
+        let mut hdr = [0u64; 33];
+        hdr[..25].copy_from_slice(midstate);
+        hdr[25..29].copy_from_slice(&salt_seed);
+        hdr[29..33].copy_from_slice(&nonce);
         // 3. Assemble `buf_c = midstate[25] || salt_seed[4] || nonce[4] || r_code[5*fibers]` in VRAM.
         ops.push(FusedOp::Upload {
             staging_off: r_coeff_bytes + z_coeff_bytes,
@@ -888,7 +926,7 @@ impl PublicVulkanFp5Session<'_> {
             CanopyProfile::IvcStage0 { .. } | CanopyProfile::IvcExtension
         );
         let gl = ivc || matches!(profile, CanopyProfile::HemGl24);
-        let (slot, meta, mode, tag, turbo) = match profile {
+        let (slot, mut meta, mode, tag, turbo) = match profile {
             CanopyProfile::IvcStage0 {
                 nonce,
                 salts,
@@ -941,7 +979,13 @@ impl PublicVulkanFp5Session<'_> {
             }
             _ => return Err(AccelError::LengthOverflow.into()),
         };
-        let passes = canopy_level_passes(gl, ivc, turbo, tag, mode, stage, arity, n, L == 1)?;
+        let passes = match canopy_level_passes(gl, ivc, turbo, tag, mode, stage, arity, n, L == 1) {
+            Ok(p) => p,
+            Err(e) => {
+                qsag_asm::volatile_fill(&mut meta, 0);
+                return Err(e);
+            }
+        };
         Ok((n, slot, meta, passes))
     }
 }

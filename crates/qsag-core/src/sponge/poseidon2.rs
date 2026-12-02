@@ -128,6 +128,75 @@ pub fn poseidon2_hash32(msg: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Zero-heap streaming `poseidon2_hash32(&encode_multi_frame(fields))` (`0 B` heap, `< 160 B` stack),
+/// bit-for-bit identical to [`poseidon2_hash32`] over [`crate::sponge::keccak::encode_multi_frame`].
+pub fn poseidon2_hash32_multi_frame(fields: &[&[u8]]) -> [u8; 32] {
+    struct DelimitedPacker {
+        sponge: qsag_accel::poseidon2::Poseidon2Sponge,
+        word: u64,
+        len: u8,
+    }
+    impl DelimitedPacker {
+        #[inline]
+        fn push_bytes(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.word = (self.word << 8) | (b as u64);
+                self.len += 1;
+                if self.len == 7 {
+                    self.sponge.absorb_limb(self.word);
+                    self.word = 0;
+                    self.len = 0;
+                }
+            }
+        }
+        #[inline]
+        fn push_leb128(&mut self, mut n: usize) {
+            let mut buf = [0u8; 10];
+            let mut count = 0usize;
+            loop {
+                if n < 128 {
+                    buf[count] = n as u8;
+                    count += 1;
+                    break;
+                }
+                buf[count] = 0x80 | ((n & 0x7F) as u8);
+                count += 1;
+                n >>= 7;
+            }
+            self.push_bytes(&buf[..count]);
+        }
+        #[inline]
+        fn finalize_32(mut self) -> [u8; 32] {
+            self.word = (self.word << 8) | 1;
+            self.len += 1;
+            if self.len < 7 {
+                self.word <<= 8 * (7 - self.len);
+            }
+            self.sponge.absorb_limb(self.word);
+            self.word = 0;
+            let mut words = self.sponge.finalize_digest4();
+            let mut out = [0u8; 32];
+            for (bytes, w) in out.as_chunks_mut::<8>().0.iter_mut().zip(&words) {
+                *bytes = w.to_be_bytes();
+            }
+            qsag_asm::volatile_fill(&mut words, 0);
+            out
+        }
+    }
+
+    let mut packer = DelimitedPacker {
+        sponge: qsag_accel::poseidon2::Poseidon2Sponge::new_with_domain(32),
+        word: 0,
+        len: 0,
+    };
+    packer.push_leb128(fields.len());
+    for f in fields {
+        packer.push_leb128(f.len());
+        packer.push_bytes(f);
+    }
+    packer.finalize_32()
+}
+
 /// Absorb the domain, input length and field words into an explicit capacity.
 pub fn poseidon2_sponge_hash_limbs(
     domain_tag: u64,

@@ -1203,7 +1203,42 @@ pub const fn goldilocks_reduce128_ct_portable(x: u128) -> u64 {
 /// Branchless Goldilocks modular multiplication `(a * b) mod p` exact for ALL `(a, b) in [0, u64::MAX]^2`.
 #[inline]
 pub const fn goldilocks_mul_ct_portable(a: u64, b: u64) -> u64 {
-    goldilocks_reduce128_ct_portable((a as u128) * (b as u128))
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        goldilocks_reduce128_ct_portable((a as u128) * (b as u128))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        // Pure 64-bit half-limb widening product `(lo, hi)` avoiding software 128x128 `__multi3`
+        // calls on targets without 64x64->128 `mulh` (such as Solana SBF).
+        let a_lo = a & 0xFFFF_FFFF;
+        let a_hi = a >> 32;
+        let b_lo = b & 0xFFFF_FFFF;
+        let b_hi = b >> 32;
+
+        let p0 = a_lo * b_lo;
+        let p1 = a_lo * b_hi;
+        let p2 = a_hi * b_lo;
+        let p3 = a_hi * b_hi;
+
+        let mid1 = (p0 >> 32) + (p1 & 0xFFFF_FFFF) + (p2 & 0xFFFF_FFFF);
+        let lo = (p0 & 0xFFFF_FFFF) | (mid1 << 32);
+        let hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid1 >> 32);
+
+        let x1 = hi & GOLDILOCKS_EPSILON;
+        let x2 = hi >> 32;
+
+        let (t1, b1) = lo.overflowing_sub(x2);
+        let adj1 = (0u64.wrapping_sub(b1 as u64)) & GOLDILOCKS_EPSILON;
+        let u1 = t1.wrapping_sub(adj1);
+
+        let m = (x1 << 32).wrapping_sub(x1);
+        let (t2, c2) = u1.overflowing_add(m);
+        let adj2 = (0u64.wrapping_sub(c2 as u64)) & GOLDILOCKS_EPSILON;
+        let u2 = t2.wrapping_add(adj2);
+
+        goldilocks_canonicalize_ct(u2)
+    }
 }
 
 /// Runtime multiplication with opaque correction masks. Keep the const evaluator

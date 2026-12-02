@@ -225,9 +225,10 @@ impl RawVulkanEngine {
 
 impl Resident<'_> {
     fn bounds(&self, r: Region, len: usize) -> Result<(), VulkanError> {
-        if r.word
-            .checked_add(len)
-            .is_none_or(|n| n > self.lengths[r.buffer])
+        if r.buffer >= 3
+            || r.word
+                .checked_add(len)
+                .is_none_or(|n| n > self.lengths[r.buffer])
         {
             return Err(AccelError::LengthOverflow.into());
         }
@@ -255,11 +256,24 @@ impl Resident<'_> {
                 }
             }
         }
-        let upload: usize = inputs.iter().map(|(_, s)| s.len()).sum();
-        let download: usize = outputs.iter().map(|(_, s)| s.len()).sum();
+        let mut upload = 0usize;
+        for (_, s) in inputs {
+            upload = upload.checked_add(s.len()).ok_or(AccelError::LengthOverflow)?;
+        }
+        let mut download = 0usize;
+        for (_, s) in outputs.iter() {
+            download = download
+                .checked_add(s.len())
+                .ok_or(AccelError::LengthOverflow)?;
+        }
+        let staging_bytes = upload
+            .max(download)
+            .max(1)
+            .checked_mul(8)
+            .ok_or(AccelError::LengthOverflow)? as u64;
         let engine = &mut *self.engine;
         unsafe {
-            engine.reserve_job_staging((upload.max(download).max(1) * 8) as u64)?;
+            engine.reserve_job_staging(staging_bytes)?;
             engine.begin_cmd()?;
             let command = engine.cmd_buf;
             let copy_buffer = engine.fns.cmd_copy_buffer;

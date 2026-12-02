@@ -34,9 +34,25 @@ The writer uses a three-byte instruction header (append/final flag and 16-bit of
 
 ## Verification cost
 
-In one x86-64 AMD EPYC Milan release run, the four transfers took **12,927–20,546 µs** each to decode and verify Compact1122, and **1,757–2,967 µs** each to verify the decoded Jorts approval. The binary prints the timings for each run. The Compact1122 timer uses a prebuilt table. CPU time and Solana compute units are different measurements.
+The `solana_pq_treasury` verifier path runs in **`0` bytes of heap** via `verify_hem_jorts_signature_wire`, `verify_compact1122_wire` (and single-lane `verify_compact1122_wire_sbf`), and `BeltLatchFixedState` (`49..=253` bytes in `QSAGBLT1` wire format). In `FrontierDpTable::build(Compact1122)`, `2,714,880` of the `2,730,000` heap bytes (`99.45%`) stored dense polynomial coefficients `dec_counts[k][u] = [x^u](1 + x + ... + x^{95})^k` and `15,120` bytes stored `sub_counts[t][ell]`. `qsag-fts::streaming` replaces `dec_counts` with exact 17-term Euler inclusion-exclusion in 4-limb `U256` updated by a 32-bit half-limb downward recurrence, moves the `t < 8` `Compact1122` subtree counts (`< 2^48`) into `2,240` bytes of `.rodata`, and pre-absorbs the 136-byte rate-aligned `TAG_CHAIN` and `TAG_MERGE` prefixes to cut `Compact1122` `Keccak-f[1600]` calls from `14,070` to **`4,722`** (`2.98x`). `crates/qsag-fts/tests/zero_heap_streaming.rs` enforces `(0 allocations, 0 B peak heap)` under a counting `#[global_allocator]`.
 
-The Compact1122 verifier builds with `cargo check -p qsag-fts --no-default-features`. A size-optimized x86-64 Linux `no_std` probe that decodes a public key and signature, builds the table and calls `verify_frontier_fts` had 12,333 bytes of ELF `.text` and 212 bytes of `.rodata` with LTO and section garbage collection. Its allocator used libc. The two table vectors alone hold **2,730,000 bytes** of `U384` entries. This exceeds Solana's 262,144-byte maximum SBF heap frame. Packet staging solves transport. On-chain execution also requires a different table storage strategy and a measured SBF compute budget. [Solana compute budget](https://solana.com/docs/core/fees/compute-budget)
+In an x86-64 AMD EPYC Milan `--release` run with zero verifier heap allocation, the four transfers took **`1,543–5,506 µs`** each in `verify_compact1122_wire` (`3,041–10,792 µs` in scalar `verify_compact1122_wire_sbf`, versus `12,927–20,546 µs` previously with the `2,730,000`-byte prebuilt table) and **`940–3,073 µs`** each in `verify_hem_jorts_signature_wire`.
+
+Both verifiers build with `cargo check --workspace --no-default-features`. Size-optimized x86-64 Linux `#![no_std]` probes (`opt-level = "z"`, LTO, `--gc-sections`, linked against an undefined-symbol `GlobalAlloc` trap proving zero reachable heap allocations) measured:
+
+| Freestanding `#![no_std]` target (`0 B` heap, `0 B` `.bss`) | `.text` (B) | `.rodata` (B) |
+| --- | ---: | ---: |
+| `verify_compact1122_wire_sbf` standalone | **9,782** | **2,864** |
+| `verify_hem_jorts_signature_wire` + `verify_compact1122_wire_sbf` + `BeltLatchFixedState` | **29,846** | **4,024** |
+
+Eliminating the `2,730,000`-byte table removes Solana's `262,144`-byte SBF heap obstacle (`0 B` heap, `< 1.8 KiB` stack per frame inside the `4,096`-byte SBF frame limit). On unmodified Agave SBF (`sbf-solana-solana` with `pinocchio::no_allocator!()` executed in `LiteSVM`), pure BPF lacks hardware 64×64→128 multiplication, a Poseidon2 syscall, and customizable-padding `Keccak-f[1600]` (`sol_keccak256` hardcodes `0x01` SHA-3 padding rather than `0x04` `cSHAKE256`). One width-12 `poseidon2_perm12` costs **`57,501 CU`**, so neither signature fits inside a single `1,400,000 CU` transaction without runtime syscalls. Instead, resumable cursors (`HemJortsVerifyCursor`, `272` bytes; `Compact1122VerifyCursor`, `628` bytes) partition verification across bounded transactions inside a program-owned staging account (such as a PDA; cursors carry an unkeyed SHA-256 `session_bind` over `(pk, msg, sig)` checked on every step and must never be deserialized from untrusted instruction bytes):
+
+| On-chain SBF stage (`LiteSVM`, `0 B` heap) | State (B) | `init` (CU) | Steps | Per-step CU (`min–max`) | Total CU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `HemJortsVerifyCursor` + `BeltLatchFixedState` (`2` chain pairs/step) | 272 + 253 | 958,859 | 33 | 784,986–1,311,490 | **34,699,831** |
+| `Compact1122VerifyCursor` (budget `32` units/step) | 628 | 385,024 | 154 | 494,233–1,138,436 | **93,555,411** |
+
+Every `init` and `step` instruction executes under Solana's `1,400,000 CU` per-transaction limit, and `BeltLatchFixedState` deterministically rejects replayed leaves on-chain (`BeltLatchError::EpochConsumed`). Collapsing verification into a single transaction requires runtime syscalls for width-12 Goldilocks Poseidon2 and `Keccak-f[1600]` / `cSHAKE256`. [Solana compute budget](https://solana.com/docs/core/fees/compute-budget)
 
 ## Public Vulkan kernels
 

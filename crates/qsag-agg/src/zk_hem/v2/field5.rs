@@ -290,6 +290,48 @@ impl Fp5 {
         ])
     }
 
+    /// `self * s + addend` with a single modular reduction per limb.
+    #[inline(always)]
+    pub const fn mul_base_add(self, s: Goldilocks, addend: Self) -> Self {
+        let [c0, c1, c2, c3, c4] = self.0;
+        let [a0, a1, a2, a3, a4] = addend.0;
+        let z = WideAcc::ZERO;
+        Self([
+            z.add_elem(a0).add_mul(c0, s, 1).reduce(),
+            z.add_elem(a1).add_mul(c1, s, 1).reduce(),
+            z.add_elem(a2).add_mul(c2, s, 1).reduce(),
+            z.add_elem(a3).add_mul(c3, s, 1).reduce(),
+            z.add_elem(a4).add_mul(c4, s, 1).reduce(),
+        ])
+    }
+
+    /// Four-term base-scalar linear combination `c0*s0 + c1*s1 + c2*s2 + c3*s3` reduced once per limb.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn linear4_base(
+        c0: Self,
+        s0: Goldilocks,
+        c1: Self,
+        s1: Goldilocks,
+        c2: Self,
+        s2: Goldilocks,
+        c3: Self,
+        s3: Goldilocks,
+    ) -> Self {
+        let mut out = [Goldilocks::ZERO; 5];
+        let mut k = 0;
+        while k < 5 {
+            out[k] = WideAcc::ZERO
+                .add_mul(c0.0[k], s0, 1)
+                .add_mul(c1.0[k], s1, 1)
+                .add_mul(c2.0[k], s2, 1)
+                .add_mul(c3.0[k], s3, 1)
+                .reduce();
+            k += 1;
+        }
+        Self(out)
+    }
+
     #[inline(always)]
     pub const fn const_add(self, rhs: Self) -> Self {
         let [a0, a1, a2, a3, a4] = self.0;

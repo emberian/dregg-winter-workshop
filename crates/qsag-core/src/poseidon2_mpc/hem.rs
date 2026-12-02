@@ -533,12 +533,15 @@ pub fn hem_merkle_auth_path(
 }
 
 /// Compute collision-free 5-limb 56-bit message representative `mu`, matching
-/// `qsag_agg::sig::compute_message_mu` bit-for-bit.
+/// `qsag_agg::sig::compute_message_mu` bit-for-bit with zero heap allocation.
 #[inline]
 pub fn hem_compute_message_mu(pk: &HemJortsPublicKey, msg: &[u8]) -> ([u8; 32], HemDigest5) {
     let pk_bytes = pk.to_bytes();
-    let framed = crate::sponge::keccak::encode_multi_frame(&[b"QSAG.MU/v2", &pk_bytes, msg]);
-    let h = poseidon2_hash32(&framed);
+    let h = crate::sponge::poseidon2::poseidon2_hash32_multi_frame(&[
+        b"QSAG.MU/v2",
+        &pk_bytes,
+        msg,
+    ]);
     (h, hem_bytes32_to_limbs56(&h))
 }
 
@@ -670,7 +673,8 @@ pub fn hem_grind_stateful_tsw_digits(
 }
 
 /// Standalone reference verifier matching `qsag_agg::verify_individual_signature`
-/// (`AggSigProfile::JortsPoseidon2`) bit-for-bit.
+/// (`AggSigProfile::JortsPoseidon2`) bit-for-bit, streaming endpoint pairs directly into the
+/// `HEM_DOMAIN_WOTS_PK` sponge (`0 B` heap, `< 512 B` stack frame).
 pub fn verify_hem_jorts_signature(
     pk: &HemJortsPublicKey,
     msg: &[u8],
@@ -693,15 +697,41 @@ pub fn verify_hem_jorts_signature(
     if sum != HEM_WOTS_TARGET_SUM {
         return false;
     }
-    let mut endpoints = [[Goldilocks::ZERO; 4]; HEM_WOTS_CHAINS];
-    for r in 0..HEM_WOTS_CHAINS {
-        let mut cur = sig.wots_chains[r];
-        for step in (digits[r] as u32)..(HEM_WOTS_MAX_STEP as u32) {
-            cur = hem_wots_step_hash_injective(pk.pk_seed, cur, 0, 0, kp_idx, r as u32, step);
+    let mut pk_sponge = [
+        pk.pk_seed[0],
+        pk.pk_seed[1],
+        pk.pk_seed[2],
+        pk.pk_seed[3],
+        Goldilocks::from_u64_reduced(kp_idx as u64),
+        Goldilocks::ZERO,
+        Goldilocks::ZERO,
+        Goldilocks::from_u64_reduced(HEM_WOTS_CHAINS as u64),
+        Goldilocks::from_u64_reduced(HEM_DOMAIN_WOTS_PK),
+        Goldilocks::ZERO,
+        Goldilocks::ZERO,
+        Goldilocks::from_u64_reduced(POSEIDON2_CONST_IV),
+    ];
+    poseidon2_perm12(&mut pk_sponge);
+    for pair_idx in 0..(HEM_WOTS_CHAINS / 2) {
+        let r0 = 2 * pair_idx;
+        let r1 = r0 + 1;
+        let mut e0 = sig.wots_chains[r0];
+        for step in (digits[r0] as u32)..(HEM_WOTS_MAX_STEP as u32) {
+            e0 = hem_wots_step_hash_injective(pk.pk_seed, e0, 0, 0, kp_idx, r0 as u32, step);
         }
-        endpoints[r] = cur;
+        let mut e1 = sig.wots_chains[r1];
+        for step in (digits[r1] as u32)..(HEM_WOTS_MAX_STEP as u32) {
+            e1 = hem_wots_step_hash_injective(pk.pk_seed, e1, 0, 0, kp_idx, r1 as u32, step);
+        }
+        for i in 0..4 {
+            pk_sponge[i] += e0[i];
+            pk_sponge[4 + i] += e1[i];
+        }
+        poseidon2_perm12(&mut pk_sponge);
     }
-    let mut node = hem_compress_wots_endpoints_sponge(pk.pk_seed, 0, 0, kp_idx, &endpoints);
+    pk_sponge[0] += Goldilocks::ONE;
+    poseidon2_perm12(&mut pk_sponge);
+    let mut node = [pk_sponge[0], pk_sponge[1], pk_sponge[2], pk_sponge[3]];
     let mut idx = kp_idx;
     for (lvl, &sib) in sig
         .merkle_path
@@ -718,6 +748,491 @@ pub fn verify_hem_jorts_signature(
         idx = parent_idx;
     }
     node == pk.pk_root
+}
+
+/// Zero-heap, SBF-stack-safe (`< 600 B` stack frame, `0 B` heap, `275` `poseidon2_perm12` calls)
+/// canonical wire verifier for a 65-byte [`HemJortsPublicKey`] and 4,328-byte [`HemJortsSignature`].
+///
+/// Returns `Some(stateful_leaf_idx)` iff `pk_bytes` and `sig_bytes` are canonically encoded (`< p`
+/// per limb, `stateful_leaf_idx < 64`) and cryptographically valid for `msg`; returns `None` otherwise.
+pub fn verify_hem_jorts_signature_wire(
+    pk_bytes: &[u8; HEM_JORTS_PK_BYTES],
+    msg: &[u8],
+    sig_bytes: &[u8; HEM_JORTS_SIG_BYTES],
+) -> Option<u32> {
+    use qsag_accel::goldilocks::{GOLDILOCKS_PRIME, gl_add, gl_reduce_u64};
+    use qsag_accel::poseidon2::{gl_shl_small, poseidon2_perm12 as perm12_u64};
+
+    #[inline(always)]
+    fn decode_words4_canonical(bytes: &[u8]) -> Option<[u64; 4]> {
+        let mut out = [0u64; 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let off = 8 * i;
+            let v = u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]);
+            if v >= GOLDILOCKS_PRIME {
+                return None;
+            }
+            *slot = v;
+        }
+        Some(out)
+    }
+
+    #[inline(always)]
+    fn wots_step_public(seed: [u64; 4], cur: [u64; 4], addr_limb: u64) -> [u64; 4] {
+        const DOM_STEP: u64 = gl_reduce_u64(HEM_DOMAIN_WOTS_STEP);
+        let mut st = [
+            cur[0], cur[1], cur[2], cur[3], seed[0], seed[1], seed[2], seed[3], DOM_STEP,
+            addr_limb, 0, 0,
+        ];
+        perm12_u64(&mut st);
+        [
+            gl_add(
+                gl_add(st[0], cur[0]),
+                gl_add(gl_shl_small(seed[0], 1), gl_shl_small(DOM_STEP, 2)),
+            ),
+            gl_add(
+                gl_add(st[1], cur[1]),
+                gl_add(gl_shl_small(seed[1], 1), gl_shl_small(addr_limb, 2)),
+            ),
+            gl_add(gl_add(st[2], cur[2]), gl_shl_small(seed[2], 1)),
+            gl_add(gl_add(st[3], cur[3]), gl_shl_small(seed[3], 1)),
+        ]
+    }
+
+    #[inline(always)]
+    fn merkle_node_public(
+        seed: [u64; 4],
+        level: u32,
+        node_idx: u32,
+        left: [u64; 4],
+        right: [u64; 4],
+    ) -> [u64; 4] {
+        const DOM_MRKL: u64 = gl_reduce_u64(HEM_DOMAIN_MERKLE_NODE);
+        const IV: u64 = gl_reduce_u64(POSEIDON2_CONST_IV);
+        let meta0 = ((level as u64) << 32) | (node_idx as u64);
+        let mut st = [
+            seed[0], seed[1], seed[2], seed[3], left[0], left[1], left[2], left[3], DOM_MRKL,
+            meta0, 0, 0,
+        ];
+        perm12_u64(&mut st);
+        st[0] = gl_add(st[0], right[0]);
+        st[1] = gl_add(st[1], right[1]);
+        st[2] = gl_add(st[2], right[2]);
+        st[3] = gl_add(st[3], right[3]);
+        st[4] = gl_add(st[4], 1);
+        st[5] = gl_add(st[5], IV);
+        perm12_u64(&mut st);
+        [st[0], st[1], st[2], st[3]]
+    }
+
+    let pk = HemJortsPublicKey::from_bytes_canonical(pk_bytes)?;
+    let r_rand_raw: &[u8; 32] = sig_bytes[0..32].try_into().ok()?;
+    let r_rand = hem_digest4_from_bytes_canonical(r_rand_raw)?;
+    let kp_idx = u32::from_le_bytes([sig_bytes[32], sig_bytes[33], sig_bytes[34], sig_bytes[35]]);
+    if (kp_idx as usize) >= HEM_JORTS_MAX_LEAVES {
+        return None;
+    }
+    let tsw_ctr = u32::from_le_bytes([sig_bytes[36], sig_bytes[37], sig_bytes[38], sig_bytes[39]]);
+
+    let chains_bytes = &sig_bytes[40..40 + HEM_WOTS_CHAINS * 32];
+    let path_bytes = &sig_bytes[40 + HEM_WOTS_CHAINS * 32..];
+    for chunk in chains_bytes.chunks_exact(32).chain(path_bytes.chunks_exact(32)) {
+        decode_words4_canonical(chunk)?;
+    }
+
+    let (_, mu) = hem_compute_message_mu(&pk, msg);
+    let hmsg = hem_compute_hmsg_stateful(pk.pk_seed, pk.pk_root, r_rand, mu, kp_idx, tsw_ctr);
+    let digits = hem_extract_wots_digits_checked(&hmsg)?;
+    let sum: usize = digits.iter().map(|&d| d as usize).sum();
+    if sum != HEM_WOTS_TARGET_SUM {
+        return None;
+    }
+
+    let seed_w = pk.pk_seed.map(Goldilocks::to_canonical_u64);
+    let root_w = pk.pk_root.map(Goldilocks::to_canonical_u64);
+    let mut pk_sponge = [
+        seed_w[0],
+        seed_w[1],
+        seed_w[2],
+        seed_w[3],
+        kp_idx as u64,
+        0,
+        0,
+        HEM_WOTS_CHAINS as u64,
+        gl_reduce_u64(HEM_DOMAIN_WOTS_PK),
+        0,
+        0,
+        gl_reduce_u64(POSEIDON2_CONST_IV),
+    ];
+    perm12_u64(&mut pk_sponge);
+    let kp_base = (kp_idx as u64) << 16;
+    for pair_idx in 0..(HEM_WOTS_CHAINS / 2) {
+        let r0 = 2 * pair_idx;
+        let r1 = r0 + 1;
+        let mut e0 = decode_words4_canonical(&chains_bytes[r0 * 32..(r0 + 1) * 32])?;
+        for step in (digits[r0] as u32)..(HEM_WOTS_MAX_STEP as u32) {
+            e0 = wots_step_public(seed_w, e0, kp_base | ((r0 as u64) << 4) | (step as u64));
+        }
+        let mut e1 = decode_words4_canonical(&chains_bytes[r1 * 32..(r1 + 1) * 32])?;
+        for step in (digits[r1] as u32)..(HEM_WOTS_MAX_STEP as u32) {
+            e1 = wots_step_public(seed_w, e1, kp_base | ((r1 as u64) << 4) | (step as u64));
+        }
+        for i in 0..4 {
+            pk_sponge[i] = gl_add(pk_sponge[i], e0[i]);
+            pk_sponge[4 + i] = gl_add(pk_sponge[4 + i], e1[i]);
+        }
+        perm12_u64(&mut pk_sponge);
+    }
+    pk_sponge[0] = gl_add(pk_sponge[0], 1);
+    perm12_u64(&mut pk_sponge);
+    let mut node = [pk_sponge[0], pk_sponge[1], pk_sponge[2], pk_sponge[3]];
+    let mut idx = kp_idx;
+    for (lvl, chunk) in path_bytes.chunks_exact(32).enumerate() {
+        let sib = decode_words4_canonical(chunk)?;
+        let parent_idx = idx >> 1;
+        node = if (idx & 1) == 0 {
+            merkle_node_public(seed_w, (lvl + 1) as u32, parent_idx, node, sib)
+        } else {
+            merkle_node_public(seed_w, (lvl + 1) as u32, parent_idx, sib, node)
+        };
+        idx = parent_idx;
+    }
+    (node == root_w).then_some(kp_idx)
+}
+
+/// Serialized byte length of [`HemJortsVerifyCursor`] (`272` bytes).
+pub const HEM_JORTS_CURSOR_BYTES: usize = 272;
+const JORTS_CURSOR_MAGIC: &[u8; 8] = b"QSJRTCUR";
+
+/// Resumable, cryptographically context-bound `HemJortsPoseidon2` verification cursor (`272 B`
+/// serialized, `0 B` heap, `< 600 B` stack per call) for compute-budgeted Solana SBF execution
+/// (`< 1.4M CU` per instruction without hardware 64×64→128 multiplication).
+///
+/// # Trust Boundary
+/// `HemJortsVerifyCursor` carries an unkeyed SHA-256 `session_bind` rather than a secret MAC.
+/// On-chain callers **must** store serialized cursor bytes exclusively inside a program-owned
+/// account (e.g. a Solana PDA owned by the verifying program) and never deserialize a cursor from
+/// untrusted instruction data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HemJortsVerifyCursor {
+    session_bind: [u8; 32],
+    pk_sponge: [u64; 12],
+    digits: [u8; HEM_WOTS_CHAINS],
+    kp_idx: u32,
+    next_pair: u8,
+    completed: bool,
+}
+
+impl HemJortsVerifyCursor {
+    fn compute_session_bind(
+        pk_bytes: &[u8; HEM_JORTS_PK_BYTES],
+        msg: &[u8],
+        sig_bytes: &[u8; HEM_JORTS_SIG_BYTES],
+    ) -> [u8; 32] {
+        let mut h = qsag_accel::sha2::Sha256Hasher::new();
+        h.update(JORTS_CURSOR_MAGIC);
+        h.update(pk_bytes);
+        h.update(&(msg.len() as u64).to_le_bytes());
+        h.update(msg);
+        h.update(sig_bytes);
+        h.finalize()
+    }
+
+    #[inline(always)]
+    fn decode_words4_canonical(bytes: &[u8]) -> Option<[u64; 4]> {
+        let mut out = [0u64; 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let off = 8 * i;
+            let v = u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]);
+            if v >= qsag_accel::goldilocks::GOLDILOCKS_PRIME {
+                return None;
+            }
+            *slot = v;
+        }
+        Some(out)
+    }
+
+    /// Validate canonical wire encoding, `H_msg_stateful`, and constant digit sum (`192`), and
+    /// initialize the width-12 `HEM_DOMAIN_WOTS_PK` endpoint sponge (`0 B` heap).
+    #[inline(never)]
+    pub fn init(
+        pk_bytes: &[u8; HEM_JORTS_PK_BYTES],
+        msg: &[u8],
+        sig_bytes: &[u8; HEM_JORTS_SIG_BYTES],
+    ) -> Option<Self> {
+        use qsag_accel::goldilocks::gl_reduce_u64;
+        use qsag_accel::poseidon2::poseidon2_perm12 as perm12_u64;
+
+        let pk = HemJortsPublicKey::from_bytes_canonical(pk_bytes)?;
+        let r_rand_raw: &[u8; 32] = sig_bytes[0..32].try_into().ok()?;
+        let r_rand = hem_digest4_from_bytes_canonical(r_rand_raw)?;
+        let kp_idx = u32::from_le_bytes([sig_bytes[32], sig_bytes[33], sig_bytes[34], sig_bytes[35]]);
+        if (kp_idx as usize) >= HEM_JORTS_MAX_LEAVES {
+            return None;
+        }
+        let tsw_ctr = u32::from_le_bytes([sig_bytes[36], sig_bytes[37], sig_bytes[38], sig_bytes[39]]);
+        for chunk in sig_bytes[40..].chunks_exact(32) {
+            Self::decode_words4_canonical(chunk)?;
+        }
+
+        let (_, mu) = hem_compute_message_mu(&pk, msg);
+        let hmsg = hem_compute_hmsg_stateful(pk.pk_seed, pk.pk_root, r_rand, mu, kp_idx, tsw_ctr);
+        let digits = hem_extract_wots_digits_checked(&hmsg)?;
+        let sum: usize = digits.iter().map(|&d| d as usize).sum();
+        if sum != HEM_WOTS_TARGET_SUM {
+            return None;
+        }
+
+        let seed_w = pk.pk_seed.map(Goldilocks::to_canonical_u64);
+        let mut pk_sponge = [
+            seed_w[0],
+            seed_w[1],
+            seed_w[2],
+            seed_w[3],
+            kp_idx as u64,
+            0,
+            0,
+            HEM_WOTS_CHAINS as u64,
+            gl_reduce_u64(HEM_DOMAIN_WOTS_PK),
+            0,
+            0,
+            gl_reduce_u64(POSEIDON2_CONST_IV),
+        ];
+        perm12_u64(&mut pk_sponge);
+
+        Some(Self {
+            session_bind: Self::compute_session_bind(pk_bytes, msg, sig_bytes),
+            pk_sponge,
+            digits,
+            kp_idx,
+            next_pair: 0,
+            completed: false,
+        })
+    }
+
+    /// Advance up to `max_pairs` `WOTS+C` chain pairs (`0..64`) and finalize the height-6 XMSS
+    /// Merkle path on completion. Returns `Some(Some(leaf_idx))` when verified, `Some(None)` while
+    /// in progress, or `None` on any tampering or verification failure.
+    #[inline(never)]
+    pub fn step(
+        &mut self,
+        pk_bytes: &[u8; HEM_JORTS_PK_BYTES],
+        msg: &[u8],
+        sig_bytes: &[u8; HEM_JORTS_SIG_BYTES],
+        max_pairs: usize,
+    ) -> Option<Option<u32>> {
+        use qsag_accel::goldilocks::{gl_add, gl_reduce_u64};
+        use qsag_accel::poseidon2::{gl_shl_small, poseidon2_perm12 as perm12_u64};
+
+        let expected_bind = Self::compute_session_bind(pk_bytes, msg, sig_bytes);
+        if !crate::wipe::ct_eq_bytes32(&self.session_bind, &expected_bind) {
+            return None;
+        }
+        if self.completed {
+            return Some(Some(self.kp_idx));
+        }
+        if max_pairs == 0 {
+            return Some(None);
+        }
+        let pk = HemJortsPublicKey::from_bytes_canonical(pk_bytes)?;
+        let seed_w = pk.pk_seed.map(Goldilocks::to_canonical_u64);
+        let root_w = pk.pk_root.map(Goldilocks::to_canonical_u64);
+        let chains_bytes = &sig_bytes[40..40 + HEM_WOTS_CHAINS * 32];
+        let path_bytes = &sig_bytes[40 + HEM_WOTS_CHAINS * 32..];
+        let kp_base = (self.kp_idx as u64) << 16;
+        const DOM_STEP: u64 = gl_reduce_u64(HEM_DOMAIN_WOTS_STEP);
+
+        let start_pair = self.next_pair as usize;
+        let end_pair = start_pair.saturating_add(max_pairs).min(HEM_WOTS_CHAINS / 2);
+        while (self.next_pair as usize) < end_pair {
+            let pair_idx = self.next_pair as usize;
+            let r0 = 2 * pair_idx;
+            let r1 = r0 + 1;
+            let mut e0 = Self::decode_words4_canonical(&chains_bytes[r0 * 32..(r0 + 1) * 32])?;
+            for step in (self.digits[r0] as u32)..(HEM_WOTS_MAX_STEP as u32) {
+                let addr = kp_base | ((r0 as u64) << 4) | (step as u64);
+                let mut st = [
+                    e0[0], e0[1], e0[2], e0[3], seed_w[0], seed_w[1], seed_w[2], seed_w[3],
+                    DOM_STEP, addr, 0, 0,
+                ];
+                perm12_u64(&mut st);
+                e0 = [
+                    gl_add(
+                        gl_add(st[0], e0[0]),
+                        gl_add(gl_shl_small(seed_w[0], 1), gl_shl_small(DOM_STEP, 2)),
+                    ),
+                    gl_add(
+                        gl_add(st[1], e0[1]),
+                        gl_add(gl_shl_small(seed_w[1], 1), gl_shl_small(addr, 2)),
+                    ),
+                    gl_add(gl_add(st[2], e0[2]), gl_shl_small(seed_w[2], 1)),
+                    gl_add(gl_add(st[3], e0[3]), gl_shl_small(seed_w[3], 1)),
+                ];
+            }
+            let mut e1 = Self::decode_words4_canonical(&chains_bytes[r1 * 32..(r1 + 1) * 32])?;
+            for step in (self.digits[r1] as u32)..(HEM_WOTS_MAX_STEP as u32) {
+                let addr = kp_base | ((r1 as u64) << 4) | (step as u64);
+                let mut st = [
+                    e1[0], e1[1], e1[2], e1[3], seed_w[0], seed_w[1], seed_w[2], seed_w[3],
+                    DOM_STEP, addr, 0, 0,
+                ];
+                perm12_u64(&mut st);
+                e1 = [
+                    gl_add(
+                        gl_add(st[0], e1[0]),
+                        gl_add(gl_shl_small(seed_w[0], 1), gl_shl_small(DOM_STEP, 2)),
+                    ),
+                    gl_add(
+                        gl_add(st[1], e1[1]),
+                        gl_add(gl_shl_small(seed_w[1], 1), gl_shl_small(addr, 2)),
+                    ),
+                    gl_add(gl_add(st[2], e1[2]), gl_shl_small(seed_w[2], 1)),
+                    gl_add(gl_add(st[3], e1[3]), gl_shl_small(seed_w[3], 1)),
+                ];
+            }
+            for i in 0..4 {
+                self.pk_sponge[i] = gl_add(self.pk_sponge[i], e0[i]);
+                self.pk_sponge[4 + i] = gl_add(self.pk_sponge[4 + i], e1[i]);
+            }
+            perm12_u64(&mut self.pk_sponge);
+            self.next_pair += 1;
+        }
+
+        if (self.next_pair as usize) < (HEM_WOTS_CHAINS / 2) {
+            return Some(None);
+        }
+        // When stepping in bounded SBF slices (`max_pairs < 32`), defer the 13-permutation
+        // leaf-squeeze + 6-level XMSS Merkle path to the final slice so per-tx CUs stay bounded.
+        if start_pair < (HEM_WOTS_CHAINS / 2) && max_pairs < (HEM_WOTS_CHAINS / 2) {
+            return Some(None);
+        }
+
+        self.pk_sponge[0] = gl_add(self.pk_sponge[0], 1);
+        perm12_u64(&mut self.pk_sponge);
+        let mut node = [
+            self.pk_sponge[0],
+            self.pk_sponge[1],
+            self.pk_sponge[2],
+            self.pk_sponge[3],
+        ];
+        let mut idx = self.kp_idx;
+        const DOM_MRKL: u64 = gl_reduce_u64(HEM_DOMAIN_MERKLE_NODE);
+        const IV: u64 = gl_reduce_u64(POSEIDON2_CONST_IV);
+        for (lvl, chunk) in path_bytes.chunks_exact(32).enumerate() {
+            let sib = Self::decode_words4_canonical(chunk)?;
+            let parent_idx = idx >> 1;
+            let (left, right) = if (idx & 1) == 0 {
+                (node, sib)
+            } else {
+                (sib, node)
+            };
+            let meta0 = (((lvl + 1) as u64) << 32) | (parent_idx as u64);
+            let mut st = [
+                seed_w[0], seed_w[1], seed_w[2], seed_w[3], left[0], left[1], left[2], left[3],
+                DOM_MRKL, meta0, 0, 0,
+            ];
+            perm12_u64(&mut st);
+            st[0] = gl_add(st[0], right[0]);
+            st[1] = gl_add(st[1], right[1]);
+            st[2] = gl_add(st[2], right[2]);
+            st[3] = gl_add(st[3], right[3]);
+            st[4] = gl_add(st[4], 1);
+            st[5] = gl_add(st[5], IV);
+            perm12_u64(&mut st);
+            node = [st[0], st[1], st[2], st[3]];
+            idx = parent_idx;
+        }
+        if node != root_w {
+            return None;
+        }
+        self.completed = true;
+        Some(Some(self.kp_idx))
+    }
+
+    pub fn to_bytes(&self) -> [u8; HEM_JORTS_CURSOR_BYTES] {
+        let mut out = [0u8; HEM_JORTS_CURSOR_BYTES];
+        out[0..8].copy_from_slice(JORTS_CURSOR_MAGIC);
+        out[8..40].copy_from_slice(&self.session_bind);
+        for (i, &w) in self.pk_sponge.iter().enumerate() {
+            out[40 + 8 * i..40 + 8 * (i + 1)].copy_from_slice(&w.to_le_bytes());
+        }
+        out[136..264].copy_from_slice(&self.digits);
+        out[264..268].copy_from_slice(&self.kp_idx.to_le_bytes());
+        out[268] = self.next_pair;
+        out[269] = u8::from(self.completed);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8; HEM_JORTS_CURSOR_BYTES]) -> Option<Self> {
+        if &bytes[0..8] != JORTS_CURSOR_MAGIC || bytes[270] != 0 || bytes[271] != 0 {
+            return None;
+        }
+        let mut session_bind = [0u8; 32];
+        session_bind.copy_from_slice(&bytes[8..40]);
+        let mut pk_sponge = [0u64; 12];
+        for (i, slot) in pk_sponge.iter_mut().enumerate() {
+            let off = 40 + 8 * i;
+            let v = u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]);
+            if v >= qsag_accel::goldilocks::GOLDILOCKS_PRIME {
+                return None;
+            }
+            *slot = v;
+        }
+        let mut digits = [0u8; HEM_WOTS_CHAINS];
+        digits.copy_from_slice(&bytes[136..264]);
+        let sum: usize = digits.iter().map(|&d| d as usize).sum();
+        if digits.iter().any(|&d| d >= HEM_WOTS_BASE_W as u8) || sum != HEM_WOTS_TARGET_SUM {
+            return None;
+        }
+        let kp_idx = u32::from_le_bytes([bytes[264], bytes[265], bytes[266], bytes[267]]);
+        let next_pair = bytes[268];
+        let completed = match bytes[269] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        if (kp_idx as usize) >= HEM_JORTS_MAX_LEAVES
+            || next_pair as usize > HEM_WOTS_CHAINS / 2
+            || (completed && next_pair as usize != HEM_WOTS_CHAINS / 2)
+        {
+            return None;
+        }
+        Some(Self {
+            session_bind,
+            pk_sponge,
+            digits,
+            kp_idx,
+            next_pair,
+            completed,
+        })
+    }
 }
 
 /// Exact preprocessing budget `(num_pow7, num_beaver, num_a2b)` for distributed `HemJortsPoseidon2`

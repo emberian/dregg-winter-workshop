@@ -9,8 +9,7 @@ use alloc::vec::Vec;
 
 use crate::field::{Goldilocks, GoldilocksOps as _};
 use crate::sponge::{
-    POSEIDON2_CONST_IV, cshake256_32, encode_multi_frame, poseidon2_compress12_ff,
-    poseidon2_hash32, poseidon2_perm12,
+    POSEIDON2_CONST_IV, cshake256_32, encode_multi_frame, poseidon2_compress12_ff, poseidon2_perm12,
 };
 use qsag_core::poseidon2_mpc::{HemJortsPublicKey, HemJortsSignature};
 use qsag_core::tsw_baggy::{EpochLatchError, MonotonicEpochLatch, StatefulEpochLatch as _};
@@ -561,26 +560,16 @@ impl TryFrom<ValidatorSignature> for HemJortsSignature {
 // ============================================================================
 
 /// Compute collision-free 5-limb 56-bit message representative
-/// $\mu = \text{bytes32\_to\_limbs56}(H_{\text{pre}}(\text{pk\_bytes}, \text{msg}))$ (`[P1-02]`).
+/// $\mu = \text{bytes32\_to\_limbs56}(H_{\text{pre}}(\text{pk\_bytes}, \text{msg}))$ (`[P1-02]`)
+/// with zero heap allocation for every message length.
 #[inline]
 pub fn compute_message_mu(pk: &ValidatorPublicKey, msg: &[u8]) -> ([u8; 32], Digest5) {
     let pk_bytes = pk.to_bytes();
-    if msg.len() < 128 {
-        // Zero-allocation stack fast-path matching `encode_multi_frame(&[b"QSAG.MU/v2", &pk_bytes, msg])`:
-        let mut buf = [0u8; 207];
-        buf[0] = 3;
-        buf[1] = 10;
-        buf[2..12].copy_from_slice(b"QSAG.MU/v2");
-        buf[12] = 65;
-        buf[13..78].copy_from_slice(&pk_bytes);
-        buf[78] = msg.len() as u8;
-        let end = 79 + msg.len();
-        buf[79..end].copy_from_slice(msg);
-        let h = poseidon2_hash32(&buf[..end]);
-        return (h, bytes32_to_limbs56(&h));
-    }
-    let framed = encode_multi_frame(&[b"QSAG.MU/v2", &pk_bytes, msg]);
-    let h = poseidon2_hash32(&framed);
+    let h = qsag_core::sponge::poseidon2::poseidon2_hash32_multi_frame(&[
+        b"QSAG.MU/v2",
+        &pk_bytes,
+        msg,
+    ]);
     (h, bytes32_to_limbs56(&h))
 }
 

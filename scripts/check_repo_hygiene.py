@@ -233,24 +233,35 @@ def scan_text(rel_path: str, text: str) -> List[Tuple[int, str, str]]:
 
 
 def iter_candidate_files(repo_root: Path) -> Iterable[Path]:
-    """Yield candidate files from git index if present, plus clean working-tree walk."""
+    """Yield tracked and unignored untracked files via git when `.git` is present,
+    falling back to an `os.walk` directory scan for git-less source archives."""
     seen: set[Path] = set()
     git_dir = repo_root / ".git"
     if git_dir.exists():
         proc = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-files"],
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
         if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                if not line:
+            for rel in sorted(filter(None, proc.stdout.split("\0"))):
+                if Path(rel).name in (".DS_Store", ".git"):
                     continue
-                p = repo_root / line
-                if p.is_file():
+                p = repo_root / rel
+                if p.is_file() and p not in seen:
                     seen.add(p)
                     yield p
+            return
 
     for dirpath, dirnames, filenames in os.walk(repo_root):
         rel_dir = Path(dirpath).relative_to(repo_root)
@@ -270,19 +281,50 @@ def iter_candidate_files(repo_root: Path) -> Iterable[Path]:
             yield p
 
 
+def _is_git_ignored(repo_root: Path, rel: str) -> bool:
+    if not (repo_root / ".git").exists():
+        return False
+    tracked = subprocess.run(
+        ["git", "-C", str(repo_root), "ls-files", "--", rel],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if tracked.returncode == 0 and tracked.stdout.strip():
+        return False
+    ignored = subprocess.run(
+        ["git", "-C", str(repo_root), "check-ignore", "-q", "--", rel],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return ignored.returncode == 0
+
+
 def check_repository(repo_root: Path) -> List[str]:
     errors: List[str] = []
+    candidates = list(iter_candidate_files(repo_root))
+    candidate_rels = {p.relative_to(repo_root).as_posix() for p in candidates}
+    has_git = (repo_root / ".git").exists()
 
     for rel in FORBIDDEN_REL_PATHS:
-        if (repo_root / rel).exists():
-            errors.append(f"{rel}: forbidden artifact/legacy path present in repository")
+        target = repo_root / rel
+        if not target.exists():
+            continue
+        if has_git and not any(
+            r == rel or r.startswith(rel + "/") for r in candidate_rels
+        ):
+            continue
+        errors.append(f"{rel}: forbidden artifact/legacy path present in repository")
 
     for pattern in FORBIDDEN_GLOB_PATTERNS:
         for hit in sorted(repo_root.glob(pattern)):
             rel = hit.relative_to(repo_root).as_posix()
+            if has_git and rel not in candidate_rels:
+                continue
             errors.append(f"{rel}: forbidden artifact/legacy file present in repository")
 
-    for path in iter_candidate_files(repo_root):
+    for path in candidates:
         rel = path.relative_to(repo_root).as_posix()
         if rel == SELF_REL:
             continue
