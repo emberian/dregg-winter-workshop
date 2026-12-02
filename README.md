@@ -3,7 +3,7 @@
 [![Live Devnet Explorer](https://img.shields.io/badge/Live_Explorer-emberian.github.io%2Fdreggference-38bdf8?style=flat-square)](https://emberian.github.io/dreggference/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-34d399?style=flat-square)](LICENSE-APACHE)
 
-> **Interactive Devnet Explorer, Browser Wallet Workbench & In-Browser Cryptographic Verifier:** [emberian.github.io/dreggference](https://emberian.github.io/dreggference/) · **Security Model:** [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) · **Dark FBA Guide:** [`docs/DARK_FBA_GUIDE.md`](docs/DARK_FBA_GUIDE.md) · **Formal Verification:** [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md)
+> **Interactive Devnet Explorer, Browser Wallet Workbench & In-Browser Cryptographic Verifier:** [emberian.github.io/dreggference](https://emberian.github.io/dreggference/) · **Contracts Guide:** [`docs/CONTRACTS_INTEGRATION_GUIDE.md`](docs/CONTRACTS_INTEGRATION_GUIDE.md) · **Dark FBA Guide:** [`docs/DARK_FBA_GUIDE.md`](docs/DARK_FBA_GUIDE.md) · **Security Model:** [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) · **Formal Verification:** [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md) · **Validator Smoke:** [`docs/VALIDATOR_SMOKE.md`](docs/VALIDATOR_SMOKE.md)
 
 `dreggference` is a zero-Anchor Pinocchio Solana SBF protocol suite (`MIT OR Apache-2.0`) providing four on-chain cryptographic settlement and policy primitives—backed by Lean 4 (`0 sorry`) formal proofs, real compiled Solana `.so` LiteSVM benchmarks, and a 100% client-side browser explorer & wallet workbench:
 
@@ -68,7 +68,7 @@ cargo-build-sbf --manifest-path crates/dreggference-darkfba/Cargo.toml && cargo-
 cd lean && lake build
 ```
 
-*(For full localnet multi-program validator smoke tests, see [`scripts/localnet_validator_smoke.sh`](scripts/localnet_validator_smoke.sh) and [`docs/LOCALNET_E2E.md`](docs/LOCALNET_E2E.md).)*
+*(For the live 4-program `solana-test-validator` deployment & multi-process HTTP/TCP peer-mesh smoke test, run `./scripts/localnet_validator_smoke.sh` — full recorded Program IDs, binary SHA-256s, and confirmed transaction signatures in [`docs/VALIDATOR_SMOKE.md`](docs/VALIDATOR_SMOKE.md), plus [`docs/DEVNET_PREVIEW.md`](docs/DEVNET_PREVIEW.md) and [`docs/LOCALNET_E2E.md`](docs/LOCALNET_E2E.md).)*
 
 ---
 
@@ -98,7 +98,7 @@ Read [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) in full before integrati
 | `crates/dreggference-wire` | `#![no_std]` + `alloc` | `Fp61`, `B61Ext5`, `Ring71`, `TurboSHAKE256`, `OuterLabVerifyState`, `ErasureReceipt`, `WinningTileProof` |
 | `crates/dreggference-sdk`, `crates/dreggference-node` | Host Rust / Tokio | Typed PDA builders, LiteSVM E2E tests, 3-custodian & worker node (`DirShareBus` & HTTP `PeerHttpServer`) |
 | `lean/Dreggference/` | Lean 4.36 (`0 sorry`) | Formal proofs of `OuterLabState`, `ColDispute`, `DarkFbaFarkas`, and `VaultInvariants` |
-| `docs/`, `web/` | Static HTML/JS + MD | GitHub Pages Devnet explorer + wallet workbench, security model, Dark FBA & integration guides |
+| `docs/`, `web/` | Static HTML/JS + MD | GitHub Pages Devnet explorer + wallet workbench, security model, Dark FBA, integration & validator smoke guides |
 
 ---
 
