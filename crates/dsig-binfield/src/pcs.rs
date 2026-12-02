@@ -395,10 +395,12 @@ impl BinPcsProof {
             Some(BinExt::from_bytes(take(BIN_EXT_BYTES, at)?.try_into().ok()?))
         };
 
-        let k_claims = u32_le(&mut at)?;
-        if k_claims > 1024 {
-            return None;
-        }
+        // Every vector must fit both its protocol limit and its remaining wire footprint.
+        let count = |at: &mut usize, limit: usize, item_bytes: usize| {
+            let n = u32_le(at)?;
+            (n <= limit && n <= (bytes.len() - *at) / item_bytes).then_some(n)
+        };
+        let k_claims = count(&mut at, 1024, 64 * BIN_EXT_BYTES)?;
         let mut lane_evals = Vec::with_capacity(k_claims);
         for _ in 0..k_claims {
             let mut s = [BinExt::ZERO; 64];
@@ -407,65 +409,41 @@ impl BinPcsProof {
             }
             lane_evals.push(s);
         }
-        let n_ring = u32_le(&mut at)?;
-        if n_ring > 64 {
-            return None;
-        }
+        let n_ring = count(&mut at, 64, 2 * BIN_EXT_BYTES)?;
         let mut ring_sumcheck = Vec::with_capacity(n_ring);
         for _ in 0..n_ring {
             ring_sumcheck.push([ext(&mut at)?, ext(&mut at)?]);
         }
         let p_eval = ext(&mut at)?;
-        let n_fold = u32_le(&mut at)?;
-        if n_fold > 64 {
-            return None;
-        }
+        let n_fold = count(&mut at, 64, 2 * BIN_EXT_BYTES)?;
         let mut fold_sumcheck = Vec::with_capacity(n_fold);
         for _ in 0..n_fold {
             fold_sumcheck.push([ext(&mut at)?, ext(&mut at)?]);
         }
-        let n_roots = u32_le(&mut at)?;
-        if n_roots > 64 {
-            return None;
-        }
+        let n_roots = count(&mut at, 64, 50)?;
         let mut inner_roots = Vec::with_capacity(n_roots);
         for _ in 0..n_roots {
             inner_roots.push(take(50, &mut at)?.try_into().ok()?);
         }
-        let n_final = u32_le(&mut at)?;
-        if n_final > 4096 {
-            return None;
-        }
+        let n_final = count(&mut at, 4096, BIN_EXT_BYTES)?;
         let mut final_coeffs = Vec::with_capacity(n_final);
         for _ in 0..n_final {
             final_coeffs.push(ext(&mut at)?);
         }
-        let n_open = u32_le(&mut at)?;
-        if n_open > 64 {
-            return None;
-        }
+        let n_open = count(&mut at, 64, 3 * 4)?;
         let mut openings = Vec::with_capacity(n_open);
         for _ in 0..n_open {
-            let nb = u32_le(&mut at)?;
-            if nb > (1 << 20) {
-                return None;
-            }
+            let nb = count(&mut at, 1 << 20, 8)?;
             let mut base_fibers = Vec::with_capacity(nb);
             for _ in 0..nb {
                 base_fibers.push(GF2_64::from_bytes(take(8, &mut at)?.try_into().ok()?));
             }
-            let ne = u32_le(&mut at)?;
-            if ne > (1 << 20) {
-                return None;
-            }
+            let ne = count(&mut at, 1 << 20, BIN_EXT_BYTES)?;
             let mut ext_fibers = Vec::with_capacity(ne);
             for _ in 0..ne {
                 ext_fibers.push(ext(&mut at)?);
             }
-            let ns = u32_le(&mut at)?;
-            if ns > (1 << 20) {
-                return None;
-            }
+            let ns = count(&mut at, 1 << 20, 50)?;
             let mut siblings = Vec::with_capacity(ns);
             for _ in 0..ns {
                 siblings.push(take(50, &mut at)?.try_into().ok()?);

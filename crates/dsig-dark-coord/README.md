@@ -4,6 +4,8 @@
 outcome publicly. It is built on `dsig-field` (`p61 = 2^61 - 2^54 + 1`, `Ext5`), `dsig-whir`
 and the Lean-emitted circuits loaded by `tape_loader`.
 
+`evaluate_role` is the distributed clearing path. The separate `clear_ext5_fba` entry point keeps all three views in one process, checks Ext5 MAC and sacrifice residuals, and emits a Solana-compatible Farkas certificate. The simulator reports the phase of an integrity failure.
+
 ## What is built
 
 1. **Actively-secure collaborative 3-custodian Spartan + Libra + WHIR prover (`src/proof.rs`, `src/committee.rs`).** The custodians

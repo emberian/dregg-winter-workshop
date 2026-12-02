@@ -304,7 +304,6 @@ const ENGINE_TEST_FIXTURES: &[(&str, &str)] = &[
 /// `(file, type)` pairs.
 const VALUE_TYPES: &[(&str, &str, &str)] = &[
     ("dsig-field/src/dcbor.rs", "Cbor", "dCBOR codec value: maps and arrays of values"),
-    ("dsig-piop/src/dcbor.rs", "Cbor", "dCBOR codec value: maps and arrays of values"),
 ];
 
 /// Law #1 violations not yet moved to Lean: Rust files that author a relation, with the number

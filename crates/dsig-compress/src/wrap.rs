@@ -364,7 +364,7 @@ pub fn prove_wrapped_with_rng<X, E: From<WrapError>>(
     let (bridge, form) = prove_bridge_with_masks(&stacked, &point, params.bridge_l1, &state.mask_raw, t)
         .map_err(|e| WrapError::from(e).into())?;
     let mc = BridgeMaskClaim { eta_powers: &form.eta_powers, mask_eval: form.mask_eval };
-    let (value, opening) = prove_open_linear_with_mask(&params.akita, &state, form.weights(), Some(mc), t.inner_mut());
+    let (value, opening) = prove_open_linear_with_mask(&params.akita, &state, &form, Some(mc), t.inner_mut());
     debug_assert_eq!(value, form.value);
     Ok((outputs, WrappedProof { root: state.root, gkr, batch, bridge, opening }, x))
 }
@@ -393,7 +393,7 @@ pub fn verify_wrapped<E: From<WrapError>>(
     verify_open_linear_with_mask(
         &params.akita,
         &proof.root,
-        |z| form.weight_at(z),
+        &form,
         form.value,
         ColumnKind::Bit,
         None,

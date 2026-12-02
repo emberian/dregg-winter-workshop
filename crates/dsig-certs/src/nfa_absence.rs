@@ -30,119 +30,11 @@ pub type WordSalt = [Fp; 4];
 
 // --- Width-16 Poseidon2 over Fp61 (matches `Dsig.Emit.Guardrail.permuteNat` bit-for-bit) ---
 
-const P2_WIDTH: usize = 16;
-const P2_RATE: usize = 12;
-const P2_RF_HALF: usize = 4;
-const P2_RP: usize = 22;
-const P2_SBOXES: usize = 2 * P2_RF_HALF * P2_WIDTH + P2_RP;
-
-struct RoundConsts {
-    ext_init: [[Fp; P2_WIDTH]; P2_RF_HALF],
-    internal: [Fp; P2_RP],
-    ext_term: [[Fp; P2_WIDTH]; P2_RF_HALF],
-}
-
-fn p2_consts() -> &'static RoundConsts {
-    static RC: OnceLock<RoundConsts> = OnceLock::new();
-    RC.get_or_init(|| {
-        let mut rng = XofRng::from_seed(*b"dsig-dark-coord/poseidon2-rc-v2!");
-        RoundConsts {
-            ext_init: core::array::from_fn(|_| core::array::from_fn(|_| rng.fp())),
-            internal: core::array::from_fn(|_| rng.fp()),
-            ext_term: core::array::from_fn(|_| core::array::from_fn(|_| rng.fp())),
-        }
-    })
-}
-
-#[inline]
-fn mds4(x: &mut [Fp; 4]) {
-    let t0 = x[0] + x[1];
-    let t1 = x[2] + x[3];
-    let t2 = x[1] + x[1] + t1;
-    let t3 = x[3] + x[3] + t0;
-    let t4 = t1 + t1;
-    let t4 = t4 + t4 + t3;
-    let t5 = t0 + t0;
-    let t5 = t5 + t5 + t2;
-    let t6 = t3 + t5;
-    let t7 = t2 + t4;
-    x[0] = t6;
-    x[1] = t5;
-    x[2] = t7;
-    x[3] = t4;
-}
-
-fn mat_external(s: &mut [Fp; P2_WIDTH]) {
-    for chunk in s.chunks_exact_mut(4) {
-        let mut b = [chunk[0], chunk[1], chunk[2], chunk[3]];
-        mds4(&mut b);
-        chunk.copy_from_slice(&b);
-    }
-    let sums: [Fp; 4] = core::array::from_fn(|j| s[j] + s[4 + j] + s[8 + j] + s[12 + j]);
-    for i in 0..P2_WIDTH {
-        s[i] += sums[i % 4];
-    }
-}
-
-fn mat_internal(s: &mut [Fp; P2_WIDTH]) {
-    let sum: Fp = s.iter().copied().sum();
-    s[0] = sum - s[0] - s[0];
-    for (i, slot) in s.iter_mut().enumerate().skip(1) {
-        *slot = sum + *slot * Fp::new(1u64 << (i - 1));
-    }
-}
-
-/// Width-16 `Poseidon2` permutation matching `Dsig.Emit.Guardrail.permuteNat`.
-pub fn poseidon2_permute(s: &mut [Fp; P2_WIDTH]) {
-    let rc = p2_consts();
-    mat_external(s);
-    for r in 0..P2_RF_HALF {
-        for i in 0..P2_WIDTH {
-            let x = s[i] + rc.ext_init[r][i];
-            s[i] = x * x * x;
-        }
-        mat_external(s);
-    }
-    for r in 0..P2_RP {
-        let x = s[0] + rc.internal[r];
-        s[0] = x * x * x;
-        mat_internal(s);
-    }
-    for r in 0..P2_RF_HALF {
-        for i in 0..P2_WIDTH {
-            let x = s[i] + rc.ext_term[r][i];
-            s[i] = x * x * x;
-        }
-        mat_external(s);
-    }
-}
-
-fn poseidon2_permute_traced(s: &mut [Fp; P2_WIDTH], sboxes: &mut Vec<Fp>) {
-    let rc = p2_consts();
-    mat_external(s);
-    for r in 0..P2_RF_HALF {
-        for i in 0..P2_WIDTH {
-            let x = s[i] + rc.ext_init[r][i];
-            s[i] = x * x * x;
-            sboxes.push(s[i]);
-        }
-        mat_external(s);
-    }
-    for r in 0..P2_RP {
-        let x = s[0] + rc.internal[r];
-        s[0] = x * x * x;
-        sboxes.push(s[0]);
-        mat_internal(s);
-    }
-    for r in 0..P2_RF_HALF {
-        for i in 0..P2_WIDTH {
-            let x = s[i] + rc.ext_term[r][i];
-            s[i] = x * x * x;
-            sboxes.push(s[i]);
-        }
-        mat_external(s);
-    }
-}
+pub use dsig_field::poseidon2::permute_fp as poseidon2_permute;
+use dsig_field::poseidon2::{
+    permute_fp_traced as poseidon2_permute_traced, sbox_columns, RATE as P2_RATE,
+    SBOXES as P2_SBOXES, WIDTH as P2_WIDTH,
+};
 
 /// 12-to-4 compression matching `Dsig.Emit.Certs.poseidon2Compress`.
 pub fn poseidon2_compress(ins: &[Fp; P2_RATE]) -> WordCommitment {
@@ -150,27 +42,6 @@ pub fn poseidon2_compress(ins: &[Fp; P2_RATE]) -> WordCommitment {
     s[..P2_RATE].copy_from_slice(ins);
     poseidon2_permute(&mut s);
     [s[0], s[1], s[2], s[3]]
-}
-
-fn sbox_columns() -> &'static [String] {
-    static COLS: OnceLock<Vec<String>> = OnceLock::new();
-    COLS.get_or_init(|| {
-        let mut names = Vec::with_capacity(P2_SBOXES);
-        for r in 0..P2_RF_HALF {
-            for i in 0..P2_WIDTH {
-                names.push(format!("f{r}_{i}"));
-            }
-        }
-        for r in 0..P2_RP {
-            names.push(format!("p{r}"));
-        }
-        for r in 0..P2_RF_HALF {
-            for i in 0..P2_WIDTH {
-                names.push(format!("g{r}_{i}"));
-            }
-        }
-        names
-    })
 }
 
 /// Mirrors `Dsig.Emit.Certs.nfaChunkWidth`.

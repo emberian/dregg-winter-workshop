@@ -322,6 +322,21 @@ fn fill_bin_eq_scaled(r_lo: &[BinExt], scale: BinExt, out: &mut [BinExt]) {
     }
 }
 
+impl dsig_lattice_pcs::prover::LinearForm for BridgeClaim {
+    fn num_weights(&self) -> usize {
+        1usize.checked_shl((self.r_u.len() + self.rho_squares.len()) as u32).unwrap_or(0)
+    }
+
+    fn absorb(&self, tr: &mut dsig_field::Transcript) {
+        tr.absorb_field(b"dsig-compress/weight-point", &self.r_u);
+        tr.absorb_ext(b"dsig-compress/weight-eta", &self.eta);
+        tr.absorb_ext(b"dsig-compress/weight-rho", &self.rho_squares);
+    }
+
+    fn weights(&self) -> Vec<Ext5> { self.weights() }
+    fn weight_at(&self, z: &[Ext5]) -> Ext5 { self.weight_at(z) }
+}
+
 impl BridgeClaim {
     /// `rho^v` for every slice `v`.
     fn slice_weights(&self) -> Vec<Ext5> {

@@ -343,5 +343,5 @@ runs in Rust and is not verified: the theorem is about the NFA that was compiled
   not compiled through `policy`; it keeps its own descriptor.
 * **LRAT**, **register automata**: Lean checkers exist (`Dsig.CertCheckers.checkLratUnsat`,
   `Dsig.Automata.checkRegAutRun`) but no descriptor generator or soundness-through-`Sat` theorem.
-* **ATL/tropical, parity**: in progress in another lane. `compileTropicalDualDescriptor` is
+* **ATL/tropical and parity.** `compileTropicalDualDescriptor` is
   emitted and loaded by pin but has no `Sat` soundness theorem yet.

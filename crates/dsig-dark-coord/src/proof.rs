@@ -3,8 +3,8 @@
 //! collaborative `dsig-whir`).
 //!
 //! Replaces the `0.713 GB .. 11.38 GB` ZKBoo gate-tape dump with a succinct proof while preserving
-//! 1-of-3 passive custodian share confidentiality over `Role<L>` (`UnixRing`) and public Rung-5
-//! integrity.
+//! 1-of-3 passive custodian share confidentiality over `Role<L>` (`UnixRing`) and public
+//! proof verification.
 
 use crate::active::Checked;
 use crate::circuit::{Replicated, Shares};

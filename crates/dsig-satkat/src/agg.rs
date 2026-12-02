@@ -44,10 +44,18 @@ pub fn entries() -> Vec<Entry> {
         Entry {
             name: "guardrail_turn",
             path: "crates/dsig-agg/descriptors/guardrail_turn.dsig.cbor",
+            cbor: LEGACY_TURN,
+            heavy: false,
+            descriptor: legacy_turn,
+            cases: || turn_cases_for(true),
+        },
+        Entry {
+            name: "guardrail_turn_ext5",
+            path: "crates/dsig-agg/descriptors/guardrail_turn_ext5.dsig.cbor",
             cbor: ge::TURN_CBOR,
             heavy: false,
             descriptor: ge::turn_descriptor,
-            cases: turn_cases,
+            cases: ext5_cases,
         },
         Entry {
             name: "wots_merkle_wiring",
@@ -153,7 +161,7 @@ fn fixture() -> Turn {
         root: acc.root(),
         nullifier: state.nullifier(),
         next_commitment: next.commitment(),
-        slash_tag: [Fp::ZERO; 4],
+        slash_tag: dsig_field::Ext5::ZERO,
         tier: tier_of(&policy, next.ewma_fast_q16),
         terms,
     };
@@ -166,9 +174,21 @@ fn fixture() -> Turn {
     }
 }
 
+const LEGACY_TURN: &[u8] = include_bytes!("../../dsig-agg/descriptors/guardrail_turn.dsig.cbor");
+
+const LEGACY_TURN_PIN: &str = "2944558460a846d7b442315884a6f4a48f8ffd52fc865756f608ed316e0e8d26";
+
+fn legacy_turn() -> &'static PiopDescriptor {
+    static D: OnceLock<PiopDescriptor> = OnceLock::new();
+    D.get_or_init(|| {
+        let pin = pin(LEGACY_TURN_PIN);
+        PiopDescriptor::from_canonical_dcbor(LEGACY_TURN, &pin).expect("legacy turn descriptor")
+    })
+}
+
 /// The unchecked prover's assignment for the fixture after `f`, with the public values a
 /// verifier recomputes (as the module's `accepted` test helper does).
-fn turn_case(name: &'static str, breaks: Breaks, f: impl FnOnce(&mut Turn)) -> Case {
+fn turn_case(legacy: bool, name: &'static str, breaks: Breaks, f: impl FnOnce(&mut Turn)) -> Case {
     let mut t = fixture();
     f(&mut t);
     t.public.next_commitment = t.next.commitment();
@@ -177,46 +197,83 @@ fn turn_case(name: &'static str, breaks: Breaks, f: impl FnOnce(&mut Turn)) -> C
     t.public.slash_tag = t.state.slash_tag(x);
     let w = ge::turn_witness(&t.policy, &t.state, &t.next, &t.path, &t.public, x)
         .expect("turn witness");
-    Case {
-        name,
-        breaks,
-        cols: Cols::from_witness(&w),
-    }
+    let cols = if legacy {
+        // Reproduce the archived scalar descriptor's conformance vectors.
+        let mut tr = dsig_field::Transcript::new(b"dsig-agg/guardrail/call/v1");
+        tr.absorb(b"context", CONTEXT);
+        tr.absorb_fp(b"root", &t.public.root);
+        tr.absorb_fp(b"nullifier", &t.public.nullifier);
+        tr.absorb_fp(b"next", &t.public.next_commitment);
+        tr.absorb(b"score", &t.public.terms.score_q16.to_le_bytes());
+        tr.absorb(b"cost", &t.public.terms.cost.to_le_bytes());
+        tr.absorb(b"tool", &[t.public.terms.tool]);
+        let x = tr.challenge_fp();
+        let x = if x == Fp::ZERO { Fp::ONE } else { x };
+        let tag = t.state.slash_tag(dsig_field::Ext5::from_base(x));
+        let desc = legacy_turn();
+        let mut old = dsig_piop::Witness::new(desc);
+        for table in desc.tables() {
+            for col in table.columns().iter().filter(|c| c.kind() != dsig_piop::ir::ColumnKind::Preprocessed) {
+                let value = if table.name() == "turn" && col.name() == "x" {
+                    vec![x; 2]
+                } else if let Some(j) = col.name().strip_prefix("tag_") {
+                    vec![tag.0[j.parse::<usize>().expect("tag limb")]; 2]
+                } else {
+                    w.get(table.name(), col.name()).unwrap().to_vec()
+                };
+                old.set(table.name(), col.name(), value).unwrap();
+            }
+        }
+        Cols::from_witness(&old)
+    } else {
+        Cols::from_witness(&w)
+    };
+    Case { name, breaks, cols }
 }
 
-fn turn_cases() -> Vec<Case> {
+fn ext5_cases() -> Vec<Case> {
+    let mut cases = turn_cases_for(false);
+    let honest = &cases.last().expect("honest case").cols;
+    let changed = mutate(honest, "high_tag", Breaks::Constraint("gate:slash_line_4"), |c| {
+        c.column_mut("turn", "tag_4")[0] += Fp::ONE;
+    });
+    cases.push(changed);
+    cases
+}
+
+fn turn_cases_for(legacy: bool) -> Vec<Case> {
     vec![
         // 300 + 150 = 450 over a cap of 449.
-        turn_case(
+        turn_case(legacy,
             "overspend",
             Breaks::Constraint("gate:spend_below_cap"),
             |t| t.policy.spend_cap = 449,
         ),
         // The successor's fast average one below the update.
-        turn_case(
+        turn_case(legacy,
             "shaved_average",
             Breaks::Constraint("gate:ewma_f_update"),
             |t| t.next.ewma_fast_q16 -= 1,
         ),
         // Tool 1 is outside the mask 0b0101.
-        turn_case(
+        turn_case(legacy,
             "missing_capability",
             Breaks::Constraint("gate:cap_tool"),
             |t| t.public.terms.tool = 1,
         ),
         // The state's own path under a root it does not lead to.
-        turn_case(
+        turn_case(legacy,
             "outside_accumulator",
             Breaks::Constraint("linmem:merkle_chain"),
             |t| t.public.root[0] += Fp::ONE,
         ),
         // The successor carries a different slash secret.
-        turn_case(
+        turn_case(legacy,
             "swapped_secret",
             Breaks::Constraint("linmem:hash_io"),
             |t| t.next.slash_secret_base[0] += Fp::ONE,
         ),
-        turn_case("honest", Breaks::Nothing, |_| ()),
+        turn_case(legacy, "honest", Breaks::Nothing, |_| ()),
     ]
 }
 
@@ -285,7 +342,7 @@ fn wots_cases(desc: &'static PiopDescriptor, dropped: Option<&str>) -> Vec<Case>
             .find(|&p| pred(p))
             .expect("a permutation of that kind")
     };
-    // `tooth_a_forged_digest_copy_..`: one copied bit of the first chain step that copies a
+    // One copied bit of the first chain step that copies a
     // digest, flipped, its permutation recomputed; `block` follows the row's own gate.
     let copy_row = (2 * BITS..trace.len() * BITS)
         .find(|&r| kin(&honest, "copy", r) == 1)
@@ -299,7 +356,7 @@ fn wots_cases(desc: &'static PiopDescriptor, dropped: Option<&str>) -> Vec<Case>
     let p = perm_of(&|p| sponge(p) && p + 1 < trace.len() && sponge(p + 1));
     let mut continued = trace.clone();
     continued[p] = [0x5a5a_5a5a_5a5a_5a5a; 25];
-    // `tooth_a_forged_root_..`: the expected root with one bit flipped.
+    // The expected root with one bit flipped.
     let mut rooted = calls.clone();
     rooted
         .last_mut()
@@ -408,59 +465,59 @@ fn pin(hex: &str) -> [u8; 32] {
 
 // The Lean-emitted mutants and their pins (as `dsig-agg`'s wiring tests load them).
 const NO_ROOT_BIT: &[u8] = include_bytes!(
-    "../../dsig-agg/tests/descriptors/wots_merkle_wiring_tooth_no_root_bit.dsig.cbor"
+    "../../dsig-agg/tests/descriptors/wots_merkle_wiring_no_root_bit.dsig.cbor"
 );
 const NO_ROOT_BIT_PIN: &str = "734fffaa92a05056199d17adabe27bf3aa243ca6838aaa9ed555b3d6cf8f2015";
 const NO_SPONGE_COPY: &[u8] = include_bytes!(
-    "../../dsig-agg/tests/descriptors/wots_merkle_wiring_tooth_no_sponge_copy.dsig.cbor"
+    "../../dsig-agg/tests/descriptors/wots_merkle_wiring_no_sponge_copy.dsig.cbor"
 );
 const NO_SPONGE_COPY_PIN: &str = "f8322d241072eaae3f080f2d204d1013c286244f3dca6e04eba3812fbd139a09";
 const NO_DIGEST_COPY: &[u8] = include_bytes!(
-    "../../dsig-agg/tests/descriptors/wots_merkle_wiring_tooth_no_digest_copy.dsig.cbor"
+    "../../dsig-agg/tests/descriptors/wots_merkle_wiring_no_digest_copy.dsig.cbor"
 );
 const NO_DIGEST_COPY_PIN: &str = "ba03f91f552eba0b3392cdb205335b3e5618428df3935253036148399fe7e553";
 const NO_SPONGE_XOR: &[u8] = include_bytes!(
-    "../../dsig-agg/tests/descriptors/wots_merkle_wiring_tooth_no_sponge_xor.dsig.cbor"
+    "../../dsig-agg/tests/descriptors/wots_merkle_wiring_no_sponge_xor.dsig.cbor"
 );
 const NO_SPONGE_XOR_PIN: &str = "42f595045e3ca6062ef73a9366d8ce2a3d75e71928d2c67d6e8a46abd05d4495";
 const NO_BLOCK_BOOL: &[u8] = include_bytes!(
-    "../../dsig-agg/tests/descriptors/wots_merkle_wiring_tooth_no_block_bool.dsig.cbor"
+    "../../dsig-agg/tests/descriptors/wots_merkle_wiring_no_block_bool.dsig.cbor"
 );
 const NO_BLOCK_BOOL_PIN: &str = "4eb457ae9a6eee9a2e9bc0625aac986e4a1f64750aee068aabdb801b8be185ad";
 
 /// The mutants of `wotsMerkleWiringMutants`, each with the constraint it drops.
 const MUTANTS: [Mutant; 5] = [
     mutant!(
-        "wots_merkle_wiring_tooth_no_root_bit",
-        "crates/dsig-agg/tests/descriptors/wots_merkle_wiring_tooth_no_root_bit.dsig.cbor",
+        "wots_merkle_wiring_no_root_bit",
+        "crates/dsig-agg/tests/descriptors/wots_merkle_wiring_no_root_bit.dsig.cbor",
         NO_ROOT_BIT,
         NO_ROOT_BIT_PIN,
         "gate:root_bit"
     ),
     mutant!(
-        "wots_merkle_wiring_tooth_no_sponge_copy",
-        "crates/dsig-agg/tests/descriptors/wots_merkle_wiring_tooth_no_sponge_copy.dsig.cbor",
+        "wots_merkle_wiring_no_sponge_copy",
+        "crates/dsig-agg/tests/descriptors/wots_merkle_wiring_no_sponge_copy.dsig.cbor",
         NO_SPONGE_COPY,
         NO_SPONGE_COPY_PIN,
         "linmem:sponge_copy"
     ),
     mutant!(
-        "wots_merkle_wiring_tooth_no_digest_copy",
-        "crates/dsig-agg/tests/descriptors/wots_merkle_wiring_tooth_no_digest_copy.dsig.cbor",
+        "wots_merkle_wiring_no_digest_copy",
+        "crates/dsig-agg/tests/descriptors/wots_merkle_wiring_no_digest_copy.dsig.cbor",
         NO_DIGEST_COPY,
         NO_DIGEST_COPY_PIN,
         "linmem:digest_copy"
     ),
     mutant!(
-        "wots_merkle_wiring_tooth_no_sponge_xor",
-        "crates/dsig-agg/tests/descriptors/wots_merkle_wiring_tooth_no_sponge_xor.dsig.cbor",
+        "wots_merkle_wiring_no_sponge_xor",
+        "crates/dsig-agg/tests/descriptors/wots_merkle_wiring_no_sponge_xor.dsig.cbor",
         NO_SPONGE_XOR,
         NO_SPONGE_XOR_PIN,
         "gate:sponge_xor"
     ),
     mutant!(
-        "wots_merkle_wiring_tooth_no_block_bool",
-        "crates/dsig-agg/tests/descriptors/wots_merkle_wiring_tooth_no_block_bool.dsig.cbor",
+        "wots_merkle_wiring_no_block_bool",
+        "crates/dsig-agg/tests/descriptors/wots_merkle_wiring_no_block_bool.dsig.cbor",
         NO_BLOCK_BOOL,
         NO_BLOCK_BOOL_PIN,
         "gate:kin_block_bool"

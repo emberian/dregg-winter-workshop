@@ -125,14 +125,14 @@ fn a_single_use_leaves_the_deposit_and_the_secret_alone() {
     assert!(!provider.deposit(&state.deposit_key()).unwrap().slashed);
     let public = &proof.public;
     for limb in 0..4 {
-        assert_ne!(public.slash_tag[limb], state.slash_secret_base[limb]);
+        assert_ne!(public.slash_tag.0[limb], state.slash_secret_base[limb]);
         assert!(!public.nullifier.contains(&state.slash_secret_base[limb]));
     }
 }
 
 /// The hash outputs and tag limbs a turn publishes.
 fn view_elements(public: &TurnPublic) -> Vec<Fp> {
-    [public.nullifier, public.next_commitment, public.slash_tag].concat()
+    [public.nullifier.as_slice(), &public.next_commitment, &public.slash_tag.0].concat()
 }
 
 /// Every field element an agent keeps private in a state.
@@ -455,7 +455,7 @@ fn tampered_turns_are_rejected() {
     assert!(rejected(&mutated(&|t| t.public.next_commitment[0] += Fp::ONE), b"ctx", &policy));
     assert!(rejected(&mutated(&|t| t.public.nullifier[2] += Fp::ONE), b"ctx", &policy));
     assert!(rejected(&mutated(&|t| t.public.root[1] += Fp::ONE), b"ctx", &policy));
-    assert!(rejected(&mutated(&|t| t.public.slash_tag[3] += Fp::ONE), b"ctx", &policy));
+    assert!(rejected(&mutated(&|t| t.public.slash_tag.0[4] += Fp::ONE), b"ctx", &policy));
     assert!(rejected(&mutated(&|t| t.public.tier ^= 1), b"ctx", &policy));
     assert!(rejected(&mutated(&|t| t.public.terms.score_q16 -= 1), b"ctx", &policy));
     assert!(rejected(&mutated(&|t| t.public.terms.cost -= 1), b"ctx", &policy));

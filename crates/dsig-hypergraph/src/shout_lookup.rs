@@ -150,6 +150,15 @@ fn bind_statement(p: &ShoutParams, table: &[Fp], values: &[Fp], commitment: &Com
     t.absorb(b"shout/commitment", &commitment.to_bytes());
 }
 
+fn bind_joint_statement(
+    p: &ShoutParams, table: &[Fp], commitment: &Commitment, r: &[Ext5],
+    beta: Ext5, value: Ext5, t: &mut Transcript,
+) {
+    bind_statement(p, table, &[], commitment, t);
+    t.absorb_ext(b"shout/joint-query/v2", r);
+    t.absorb_ext(b"shout/joint-claim", &[beta, value]);
+}
+
 /// The `3d` WHIR claims, in a fixed order.
 fn claims(p: &ShoutParams, read: (&[Ext5], &[Ext5], &[Ext5]), boolean: (&[Ext5], &[Ext5]), r_h: &[Ext5]) -> Vec<(Vec<Ext5>, Ext5)> {
     let (rho, r_cycle, read_evals) = read;
@@ -452,7 +461,7 @@ pub fn commit_indicators(
 
 /// Prove the joint Shout read relation `<eq(r_query, .), T_beta[a]> = claim_beta` for
 /// `T_beta(k) = table[k] + beta_addr * Fp(k)` without revealing individual read values or addresses.
-pub fn prove_joint_eval(
+pub(crate) fn prove_joint_eval(
     p: &ShoutParams,
     table: &[Fp],
     commitment: Commitment,
@@ -506,6 +515,8 @@ pub fn prove_joint_eval(
         .enumerate()
         .map(|(addr, &tv)| Ext5::from_base(tv) + beta_addr.mul_base(Fp::new(addr as u64)))
         .collect();
+    let value = f_table.iter().zip(&t_ext).map(|(&a, &b)| a * b).sum();
+    bind_joint_statement(p, table, &commitment, r_query, beta_addr, value, t);
     let (address_rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![f_table, t_ext], None);
     let f = finals[0];
     t.absorb_ext(b"shout/f", &[f]);
@@ -539,7 +550,7 @@ pub fn prove_joint_eval(
 ///
 /// Note that the multilinear extension of `k = sum_{bit=0}^{log_k - 1} 2^bit * k_bit` at `rho`
 /// evaluates in `O(log K)` time to `sum_{bit} 2^bit * rho[bit]`!
-pub fn verify_joint_eval(
+pub(crate) fn verify_joint_eval(
     p: &ShoutParams,
     table: &[Fp],
     r_query: &[Ext5],
@@ -556,6 +567,7 @@ pub fn verify_joint_eval(
         return Err(ShoutError::Shape);
     }
     let params = p.whir()?;
+    bind_joint_statement(p, table, &proof.commitment, r_query, beta_addr, claim_beta, t);
     let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, claim_beta, &proof.address_rounds, p.log_k(), 2).ok_or(ShoutError::Shape)?;
     let id_mle: Ext5 = rho
         .iter()
@@ -594,6 +606,35 @@ pub fn verify_joint_eval(
 mod tests {
     use super::*;
     use dsig_field::rng::SplitMix64;
+
+    #[test]
+    fn joint_read_binds_table_query_weight_and_claim() {
+        let p = ShoutParams { d: 2, log_b: 2, log_n: 5 };
+        let mut rng = SplitMix64::new(19);
+        let table: Vec<_> = (0..16).map(|_| rng.fp()).collect();
+        let addresses: Vec<_> = (0..32).map(|_| (rng.next_u64() % 16) as u32).collect();
+        let query: Vec<_> = (0..p.log_n).map(|_| rng.ext5()).collect();
+        let beta = rng.ext5();
+        let reads: Vec<_> = addresses.iter().map(|&a| {
+            Ext5::from_base(table[a as usize]) + beta.mul_base(Fp::new(u64::from(a)))
+        }).collect();
+        let claim = dsig_field::poly::mle_eval(&reads, &query);
+        let transcript = || Transcript::new(b"joint-read-test");
+        let (commitment, state, columns) = commit_indicators(&p, &addresses, &mut XofRng::from_seed([5; 32])).unwrap();
+        let proof = prove_joint_eval(&p, &table, commitment, state, &columns, &query, beta, &mut transcript()).unwrap();
+        let check = |table: &[Fp], query: &[Ext5], beta, claim| {
+            verify_joint_eval(&p, table, query, beta, claim, &proof, &mut transcript())
+        };
+        assert_eq!(check(&table, &query, beta, claim), Ok(()));
+        assert!(check(&table, &query, beta, claim + Ext5::ONE).is_err());
+        assert!(check(&table, &query, beta + Ext5::ONE, claim).is_err());
+        let mut changed_query = query.clone();
+        changed_query[0] += Ext5::ONE;
+        assert!(check(&table, &changed_query, beta, claim).is_err());
+        let mut changed_table = table.clone();
+        changed_table[0] += Fp::ONE;
+        assert!(check(&changed_table, &query, beta, claim).is_err());
+    }
 
     #[test]
     fn the_cycle_check_stops_a_rescaled_address_claim() {
