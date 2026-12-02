@@ -15,7 +15,7 @@ use dreggference_node::custodian::{
     WorkerResultPacket,
 };
 use dreggference_node::inference::{
-    InferenceBackend, Ptq1LocalEngine, SubprocessBridgeBackend, SubprocessMode,
+    InferenceBackend, MockEchoWorker, Ptq1MatrixWorker, SubprocessBridgeBackend, SubprocessMode,
 };
 use dreggference_node::peer_net::{HttpPeerBus, PeerHttpServer};
 use dreggference_node::user::{PaymentSource, UserClient};
@@ -51,7 +51,10 @@ SUBCOMMANDS:
   user submit            Encrypt prompt to 3-custodian committee, submit PromptJob, optionally wait/decrypt/settle
   user decrypt           Fetch and decrypt the completion of an existing PromptJob
   custodian              Run bonded 3-custodian pool daemon (partial decryption, PostResponse, ErasureReceipt)
-  worker                 Run permissionless GPU/CPU pool worker daemon (HRW sharding, inference, EagerPqVfhe proofs)
+  worker                 Run permissionless GPU/CPU pool worker daemon
+                         Primary backend: --backend llama-dark-pouw --backend-cmd <llama-completion> --model-path <model.gguf>
+                         Matrix witness mode: --backend ptq1-matrix
+                         CI/localnet test harness: --backend mock-echo --allow-mock-echo
   status                 Inspect live ProtocolConfig, active custodians, and PromptJobs
 "#
     );
@@ -755,8 +758,9 @@ fn cmd_custodian(
 }
 
 enum AnyBackend {
-    Ptq1(Ptq1LocalEngine),
     Subprocess(SubprocessBridgeBackend),
+    Ptq1Matrix(Ptq1MatrixWorker),
+    MockEcho(MockEchoWorker),
 }
 
 impl InferenceBackend for AnyBackend {
@@ -766,8 +770,9 @@ impl InferenceBackend for AnyBackend {
     ) -> Result<dreggference_node::inference::InferenceOutput, dreggference_node::inference::InferenceError>
     {
         match self {
-            AnyBackend::Ptq1(e) => e.infer(req),
             AnyBackend::Subprocess(e) => e.infer(req),
+            AnyBackend::Ptq1Matrix(e) => e.infer(req),
+            AnyBackend::MockEcho(e) => e.infer(req),
         }
     }
 }
@@ -785,7 +790,10 @@ fn cmd_worker(
     let mut allow_any_flag = false;
     let mut known_workers: Vec<[u8; 32]> = Vec::new();
     let mut failover_slots: u64 = 12;
-    let mut backend_kind = "ptq1".to_string();
+    let mut backend_kind = "llama-dark-pouw".to_string();
+    let mut allow_mock_echo = false;
+    let mut matrix_rows: u32 = 1;
+    let mut matrix_cols: u32 = 128;
     let mut backend_cmd: Option<PathBuf> = None;
     let mut model_path: Option<PathBuf> = None;
     let mut max_tokens: u32 = 96;
@@ -819,6 +827,9 @@ fn cmd_worker(
             }
             "--failover-slots" => failover_slots = p.take_val("--failover-slots")?.parse().map_err(|e| format!("{e}"))?,
             "--backend" => backend_kind = p.take_val("--backend")?,
+            "--allow-mock-echo" => allow_mock_echo = true,
+            "--matrix-rows" => matrix_rows = p.take_val("--matrix-rows")?.parse().map_err(|e| format!("{e}"))?,
+            "--matrix-cols" => matrix_cols = p.take_val("--matrix-cols")?.parse().map_err(|e| format!("{e}"))?,
             "--backend-cmd" => backend_cmd = Some(PathBuf::from(p.take_val("--backend-cmd")?)),
             "--model-path" => model_path = Some(PathBuf::from(p.take_val("--model-path")?)),
             "--max-tokens" => max_tokens = p.take_val("--max-tokens")?.parse().map_err(|e| format!("{e}"))?,
@@ -858,25 +869,15 @@ fn cmd_worker(
     };
 
     let backend = match backend_kind.as_str() {
-        "ptq1" => {
-            let mut eng = Ptq1LocalEngine::new("dregg-ptq1-worker");
-            if let Some(ref pf_path) = vfhe_proof_path {
-                let bytes = std::fs::read(pf_path)
-                    .map_err(|e| format!("read --vfhe-proof {}: {e}", pf_path.display()))?;
-                eng = eng.with_vfhe_proof(bytes);
-            }
-            AnyBackend::Ptq1(eng)
-        }
-        "subprocess" => {
-            let cmd = backend_cmd.ok_or("missing --backend-cmd for --backend subprocess")?;
-            let mut sub = SubprocessBridgeBackend::new(cmd);
-            sub.model_path = model_path;
-            sub.vfhe_proof_path = vfhe_proof_path;
-            AnyBackend::Subprocess(sub)
-        }
         "llama-dark-pouw" => {
-            let cmd = backend_cmd.ok_or("missing --backend-cmd (path to llama-completion) for --backend llama-dark-pouw")?;
-            let model = model_path.ok_or("missing --model-path (<model.gguf>) for --backend llama-dark-pouw")?;
+            let cmd = backend_cmd.ok_or(
+                "missing --backend-cmd (path to llama-completion) for primary --backend llama-dark-pouw \
+                 (for CI/localnet protocol testing without an LLM, pass --backend mock-echo --allow-mock-echo, \
+                 or --backend ptq1-matrix for real K=5120 PTQ1_0 matmul + PTJ1 witnesses)",
+            )?;
+            let model = model_path.ok_or(
+                "missing --model-path (<model.gguf>) for primary --backend llama-dark-pouw",
+            )?;
             let mut sub = SubprocessBridgeBackend::llama_dark_pouw(cmd, model, max_tokens);
             sub.mode = SubprocessMode::LlamaDarkPouw {
                 max_tokens,
@@ -887,7 +888,51 @@ fn cmd_worker(
             sub.vfhe_proof_path = vfhe_proof_path;
             AnyBackend::Subprocess(sub)
         }
-        other => return Err(format!("unknown --backend '{other}' (ptq1|subprocess|llama-dark-pouw)")),
+        "subprocess" => {
+            let cmd = backend_cmd.ok_or("missing --backend-cmd for --backend subprocess")?;
+            let mut sub = SubprocessBridgeBackend::new(cmd);
+            sub.model_path = model_path;
+            sub.vfhe_proof_path = vfhe_proof_path;
+            AnyBackend::Subprocess(sub)
+        }
+        "ptq1-matrix" => {
+            let mut eng = Ptq1MatrixWorker::new(matrix_rows, matrix_cols)
+                .map_err(|e| e.to_string())?;
+            if let Some(ref pf_path) = vfhe_proof_path {
+                let bytes = std::fs::read(pf_path)
+                    .map_err(|e| format!("read --vfhe-proof {}: {e}", pf_path.display()))?;
+                eng = eng.with_vfhe_proof(bytes);
+            }
+            AnyBackend::Ptq1Matrix(eng)
+        }
+        "mock-echo" => {
+            if !allow_mock_echo {
+                return Err(
+                    "--backend mock-echo is a non-LLM CI/localnet protocol test harness and requires explicit --allow-mock-echo"
+                        .to_string(),
+                );
+            }
+            let mut eng = MockEchoWorker::new("dregg-mock-echo");
+            if let Some(ref pf_path) = vfhe_proof_path {
+                let bytes = std::fs::read(pf_path)
+                    .map_err(|e| format!("read --vfhe-proof {}: {e}", pf_path.display()))?;
+                eng = eng.with_vfhe_proof(bytes);
+            }
+            AnyBackend::MockEcho(eng)
+        }
+        "ptq1" => {
+            return Err(
+                "--backend ptq1 was removed; use --backend llama-dark-pouw (real LLM), \
+                 --backend ptq1-matrix (real K=5120 PTQ1_0 matmul + PTJ1 witness), \
+                 or --backend mock-echo --allow-mock-echo (CI/localnet test harness)"
+                    .to_string(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "unknown --backend '{other}' (llama-dark-pouw|subprocess|ptq1-matrix|mock-echo)"
+            ))
+        }
     };
 
     let mut worker = WorkerNode::new(kp, program_id, backend, bus, known_workers);

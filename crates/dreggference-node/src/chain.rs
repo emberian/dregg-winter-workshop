@@ -281,6 +281,27 @@ impl LiteSvmChainClient {
         next
     }
 
+    pub fn set_raw_account(
+        &mut self,
+        address: Address,
+        data: Vec<u8>,
+        owner: Address,
+    ) -> Result<(), ChainError> {
+        let lamports = self.svm.minimum_balance_for_rent_exemption(data.len()).max(1);
+        let acc = Account {
+            lamports,
+            data,
+            owner,
+            executable: false,
+            rent_epoch: 0,
+        };
+        self.svm
+            .set_account(address, acc)
+            .map_err(|e| ChainError::Rpc(format!("set_raw_account: {e:?}")))?;
+        self.indexed_accounts.insert(address);
+        Ok(())
+    }
+
     pub fn create_mint(
         &mut self,
         mint_addr: Address,

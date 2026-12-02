@@ -571,12 +571,17 @@ impl<B: PeerShareBus> CustodianNode<B> {
             txs.push(chain.send_and_confirm(&[ix], &self.keypair, &[&self.keypair])?);
         }
         if chain.supports_ed25519_precompile() {
-            let verify_ixs = build_submit_erasure_receipt_precompile_ixs(
+            let mut verify_ixs = vec![
+                solana_compute_budget_interface::ComputeBudgetInstruction::set_compute_unit_limit(
+                    400_000,
+                ),
+            ];
+            verify_ixs.extend(build_submit_erasure_receipt_precompile_ixs(
                 &self.program_id,
                 &self.pubkey(),
                 job_id,
                 receipt,
-            );
+            ));
             txs.push(chain.send_and_confirm(&verify_ixs, &self.keypair, &[&self.keypair])?);
         } else {
             let mut verify_ixs = compute_budget_ixs(1_400_000, 262_144).to_vec();
