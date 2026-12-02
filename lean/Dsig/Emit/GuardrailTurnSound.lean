@@ -1,6 +1,8 @@
 import Dsig.Emit.GuardrailDescriptor
 import Dsig.Ir.IntReflect
 import Dsig.Policy.StatefulGuardrail
+import Dsig.Piop.Ext5Inv
+import Dsig.Tactics
 
 /-! # Soundness of the `guardrail_turn` and `guardrail_genesis` descriptors
 
@@ -27,6 +29,12 @@ import Dsig.Policy.StatefulGuardrail
   field bounds on `decodeState w`, and inducts across arbitrary multi-turn chains without
   modulo-`p61` wrap (`unlinked_predecessor_allows_epoch_wrap` shows commitment chaining is
   necessary).
+* `guardrailTurnExt5Descriptor_sound`, `guardrailTurnExt5_merkle_inductive_step`, and
+  `guardrailTurnExt5_rollback_extract`: proves end-to-end soundness of the active shipped v2
+  `guardrail_turn_ext5` descriptor (`guardrailTurnExt5Descriptor`), covering the transition
+  relation, width-16 Poseidon2 `hash_io` and 5th-limb `slope_hi` buses, the `Ext5 = Fp61[X]/(X^5 - X - 5)`
+  slash-line gates (`slash_line_0..4` via `ext5MulCoordExpr`), depth-20 Merkle extraction, and
+  `Ext5` rollback secret extraction.
 -/
 
 namespace Dsig.Emit.Guardrail.Sound
@@ -2696,5 +2704,1474 @@ theorem unlinked_predecessor_allows_epoch_wrap :
       capBits_bool := natBits_isBits _ _
       tierBits_bool := natBits_isBits _ _
       epochBits_bool := natBits_isBits _ _ }
+
+/-! ## Active v2 `Ext5` slash-line turn descriptor (`guardrail_turn_ext5`) -/
+
+section Ext5Turn
+
+open Dsig.Tactics.FieldAlg
+
+abbrev D5 : CanonicalDescriptor := guardrailTurnExt5Descriptor
+
+/-- The descriptor proved about here is the active v2 descriptor `dsig-emit` writes as
+    `guardrail_turn_ext5`. -/
+theorem emitted_turn_ext5 :
+    guardrailEmittedDescriptors.lookup "guardrail_turn_ext5" = some guardrailTurnExt5Descriptor := rfl
+
+def turnExt5T : EmitTable :=
+  { name := "turn", logRows := 1
+    columns := [.preprocessedValues "on" [1, 0]] ++
+      turnExt5PublicColumns.map EmitColumn.pubCol ++
+      turnExt5CommittedColumns.map EmitColumn.committed }
+
+def turnExt5PermT : EmitTable :=
+  { name := "perm", logRows := turnPermLogRows
+    columns := permExt5Columns turnPermLogRows turnIoRows treeDepth }
+
+theorem find_turnExt5 : D5.tables.find? (fun t => t.name == "turn") = some turnExt5T := rfl
+theorem find_turnExt5_perm : D5.tables.find? (fun t => t.name == "perm") = some turnExt5PermT := rfl
+
+def colOf5 (c : String) : Option EmitColumn := turnExt5T.columns.find? fun x => x.name == c
+
+set_option maxRecDepth 100000 in
+theorem committed5_lookup :
+    (turnExt5CommittedColumns.all fun c => colOf5 c == some (.committed c)) = true := by decide
+
+set_option maxRecDepth 100000 in
+theorem pub5_lookup :
+    (turnExt5PublicColumns.all fun c => colOf5 c == some (.pubCol c)) = true := by decide
+
+theorem colOf5_committed {c : String} (hc : c ∈ turnExt5CommittedColumns) :
+    colOf5 c = some (.committed c) :=
+  eq_of_beq (List.all_eq_true.mp committed5_lookup c hc)
+
+theorem colOf5_pub {c : String} (hc : c ∈ turnExt5PublicColumns) :
+    colOf5 c = some (.pubCol c) :=
+  eq_of_beq (List.all_eq_true.mp pub5_lookup c hc)
+
+abbrev env5 (pub w : TableAssignment) : String → Int := rowZ (d := D5) pub w turnExt5T 0
+
+theorem evalEmitColAt_turnExt5_on (pub w : TableAssignment) {r : Nat} (hr : r < 2)
+    (hon : evalEmitExpr (evalEmitColAt (d := D5) pub w turnExt5T r) (.col "on") = Fp61.ofNat 1) :
+    r = 0 := by
+  have : r = 0 ∨ r = 1 := by omega
+  rcases this with rfl | rfl
+  · rfl
+  · exfalso
+    have h0 : evalEmitExpr (evalEmitColAt (d := D5) pub w turnExt5T 1) (.col "on") = Fp61.ofNat 0 := rfl
+    rw [h0] at hon
+    exact absurd hon (by decide)
+
+theorem evalEmitColAt_turnExt5_com (pub w : TableAssignment) {c : String}
+    (hc : c ∈ turnExt5CommittedColumns) :
+    evalEmitColAt (d := D5) pub w turnExt5T 0 c = w "turn" c 0 := by
+  unfold evalEmitColAt
+  rw [show turnExt5T.columns.find? (fun x => x.name == c) = some (.committed c) from colOf5_committed hc]
+  rfl
+
+theorem evalEmitColAt_turnExt5_pub (pub w : TableAssignment) {c : String}
+    (hc : c ∈ turnExt5PublicColumns) :
+    evalEmitColAt (d := D5) pub w turnExt5T 0 c = pub "turn" c 0 := by
+  unfold evalEmitColAt
+  rw [show turnExt5T.columns.find? (fun x => x.name == c) = some (.pubCol c) from colOf5_pub hc]
+  rfl
+
+theorem com5_ofInt (pub w : TableAssignment) {c : String} (hc : c ∈ turnExt5CommittedColumns) :
+    w "turn" c 0 = ofInt (env5 pub w c) := by
+  rw [← rowZ_spec]
+  exact (evalEmitColAt_turnExt5_com pub w hc).symm
+
+theorem pub5_ofInt (pub w : TableAssignment) {c : String} (hc : c ∈ turnExt5PublicColumns) :
+    pub "turn" c 0 = ofInt (env5 pub w c) := by
+  rw [← rowZ_spec]
+  exact (evalEmitColAt_turnExt5_pub pub w hc).symm
+
+theorem env5_com (pub w : TableAssignment) {c : String} (hc : c ∈ turnExt5CommittedColumns) :
+    env5 pub w c = (((w "turn" c 0).val : Nat) : Int) := by
+  rw [com5_ofInt pub w hc, ofInt_val]
+  exact (Int.emod_eq_of_lt (rowZ_nonneg _ _ _ _ _) (by rw [p61_cast]; exact rowZ_lt _ _ _ _ _)).symm
+
+theorem env5_pub (pub w : TableAssignment) {c : String} (hc : c ∈ turnExt5PublicColumns) :
+    env5 pub w c = (((pub "turn" c 0).val : Nat) : Int) := by
+  rw [pub5_ofInt pub w hc, ofInt_val]
+  exact (Int.emod_eq_of_lt (rowZ_nonneg _ _ _ _ _) (by rw [p61_cast]; exact rowZ_lt _ _ _ _ _)).symm
+
+/-! ### Transition gates of `guardrailTurnExt5Descriptor` -/
+
+set_option maxRecDepth 100000 in
+theorem turnExt5Gates_table : (turnExt5Gates.all fun g => g.table == "turn") = true := by decide
+
+theorem turnExt5_gate {pub w : TableAssignment} (h : Sat D5 pub w) {g : EmitPolyGate}
+    (hg : g ∈ turnExt5Gates) : evalZ (env5 pub w) g.expr % (p61 : Int) = 0 := by
+  have ht : g.table = "turn" := eq_of_beq (List.all_eq_true.mp turnExt5Gates_table g hg)
+  exact polyGate_rowZ (t := turnExt5T) (by rw [ht]; exact find_turnExt5)
+    (h.1 g (List.mem_append_left _ (List.mem_append_left _ hg))) 0 (by decide)
+
+theorem boolGates5_sub {pfx : String} {n : Nat} (hp : (pfx, n) ∈ bitGroups) {g : EmitPolyGate}
+    (hg : g ∈ boolGates "turn" pfx n) : g ∈ turnExt5Gates := by
+  unfold turnExt5Gates
+  simp only [bitGroups, List.mem_cons, Prod.mk.injEq, List.not_mem_nil, or_false] at hp
+  rcases hp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ |
+    ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+  simp only [List.mem_append, List.mem_flatMap, List.mem_cons, List.not_mem_nil, or_false,
+    exists_eq_or_imp, exists_eq_left, ewmaBits, spendBits, capBits, epochBits, hg, true_or,
+    or_true]
+
+theorem bitGroups5_committed {pfx : String} {n : Nat} (hp : (pfx, n) ∈ bitGroups) {c : String}
+    (hc : c ∈ names pfx n) : c ∈ turnExt5CommittedColumns := by
+  unfold turnExt5CommittedColumns
+  simp only [bitGroups, List.mem_cons, Prod.mk.injEq, List.not_mem_nil, or_false] at hp
+  rcases hp with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ |
+    ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+  simp only [List.mem_append, ewmaBits, spendBits, capBits, epochBits, hc, true_or, or_true]
+
+theorem group5_bit {pub w : TableAssignment} (h : Sat D5 pub w) {pfx : String} {n : Nat}
+    (hp : (pfx, n) ∈ bitGroups) {c : String} (hc : c ∈ names pfx n) :
+    env5 pub w c = 0 ∨ env5 pub w c = 1 := by
+  have hg := turnExt5_gate h (boolGates5_sub hp (List.mem_map.mpr ⟨c, hc, rfl⟩))
+  rw [evalZ_bool] at hg
+  exact bit_of_bool (rowZ_nonneg _ _ _ _ _) (rowZ_lt _ _ _ _ _) hg
+
+theorem bitsAt5_ofInt (pub w : TableAssignment) (pfx : String) (n : Nat) (hp : (pfx, n) ∈ bitGroups) :
+    bitsVal (bitsAt w pfx n) = ofInt (bitsZ ((names pfx n).map (env5 pub w))) := by
+  rw [bitsVal_ofInt, bitsAt, List.map_map]
+  congr 2
+  exact List.map_congr_left fun c hc => (env5_com pub w (bitGroups5_committed hp hc)).symm
+
+theorem bitsAt5_isBits {pub w : TableAssignment} (h : Sat D5 pub w) (pfx : String) (n : Nat)
+    (hp : (pfx, n) ∈ bitGroups) : IsBits (bitsAt w pfx n) := by
+  intro b hb
+  obtain ⟨c, hc, rfl⟩ := List.mem_map.mp hb
+  have he := env5_com pub w (bitGroups5_committed hp hc)
+  rcases group5_bit h hp hc with h0 | h1
+  · left; apply Fp61.ext; show _ = 0 % p61; rw [Nat.zero_mod]; omega
+  · right; apply Fp61.ext; show _ = 1 % p61; rw [Nat.one_mod_eq_one.mpr (by decide)]; omega
+
+theorem ewma5_mem {sfx alpha tau old new nb rb gb : String}
+    (hm : ewmaGates sfx alpha tau old new nb rb gb = ewmaGates "f" "alpha_f" "tau_f" "ef" "ef_n" "efb" "rfb" "gfb" ∨
+      ewmaGates sfx alpha tau old new nb rb gb = ewmaGates "s" "alpha_s" "tau_s" "es" "es_n" "esb" "rsb" "gsb")
+    {g : EmitPolyGate} (hg : g ∈ ewmaGates sfx alpha tau old new nb rb gb) : g ∈ turnExt5Gates := by
+  unfold turnExt5Gates
+  rcases hm with hm | hm <;> rw [hm] at hg <;>
+    simp only [List.mem_append, hg, true_or, or_true]
+
+theorem ewma5_rows {pub w : TableAssignment} (h : Sat D5 pub w) {sfx alpha tau old new nb rb gb : String}
+    (hm : ewmaGates sfx alpha tau old new nb rb gb = ewmaGates "f" "alpha_f" "tau_f" "ef" "ef_n" "efb" "rfb" "gfb" ∨
+      ewmaGates sfx alpha tau old new nb rb gb = ewmaGates "s" "alpha_s" "tau_s" "es" "es_n" "esb" "rsb" "gsb") :
+    ((65536 - env5 pub w alpha) * env5 pub w old + env5 pub w alpha * env5 pub w "score" -
+        (65536 * env5 pub w new + bitsZ ((names rb 16).map (env5 pub w)))) % (p61 : Int) = 0 ∧
+    (env5 pub w new - bitsZ ((names nb 16).map (env5 pub w))) % (p61 : Int) = 0 ∧
+    (env5 pub w tau - 1 - env5 pub w new - bitsZ ((names gb 16).map (env5 pub w))) % (p61 : Int) = 0 := by
+  have hx : ∀ g ∈ ewmaGates sfx alpha tau old new nb rb gb,
+      evalZ (env5 pub w) g.expr % (p61 : Int) = 0 := fun g hg => turnExt5_gate h (ewma5_mem hm hg)
+  simp only [ewmaGates, List.mem_cons, List.not_mem_nil, or_false, forall_eq_or_imp, forall_eq,
+    eqGate, evalZ, evalZAdd, evalZMul, evalZ_bitSum, ewmaBits] at hx
+  obtain ⟨g1, g2, g3⟩ := hx
+  refine ⟨?_, ?_, ?_⟩ <;> grind
+
+theorem tail5_mem {g : EmitPolyGate} (hg : g ∈ tailGates) : g ∈ turnExt5Gates := by
+  unfold turnExt5Gates
+  have : ∀ (A B C : List EmitPolyGate), g ∈ A ++ tailGates ++ B ++ C := fun A B C =>
+    List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hg))
+  exact this _ _ _
+
+theorem tail5_rows {pub w : TableAssignment} (h : Sat D5 pub w) :
+    (env5 pub w "spend" + env5 pub w "cost" - bitsZ ((names "spb" 40).map (env5 pub w))) % (p61 : Int) = 0 ∧
+    (env5 pub w "spend_cap" - (env5 pub w "spend" + env5 pub w "cost") -
+        bitsZ ((names "slb" 40).map (env5 pub w))) % (p61 : Int) = 0 ∧
+    (env5 pub w "cap" - bitsZ ((names "cpb" 32).map (env5 pub w))) % (p61 : Int) = 0 ∧
+    (((List.range 32).map fun k => env5 pub w s!"tool_{k}" * env5 pub w s!"cpb_{k}").sum - 1) %
+        (p61 : Int) = 0 ∧
+    (env5 pub w "tier" * ((1 - env5 pub w "tier") * 1)) % (p61 : Int) = 0 ∧
+    ((1 - env5 pub w "tier") * (env5 pub w "tier_cut" - 1 - env5 pub w "ef_n") +
+        env5 pub w "tier" * (env5 pub w "ef_n" - env5 pub w "tier_cut") -
+        bitsZ ((names "trb" 16).map (env5 pub w))) % (p61 : Int) = 0 ∧
+    (env5 pub w "epoch" + 1 - bitsZ ((names "epb" 40).map (env5 pub w))) % (p61 : Int) = 0 := by
+  have g i (hi : i < tailGates.length) :=
+    turnExt5_gate h (tail5_mem (g := tailGates[i]) (List.getElem_mem hi))
+  have g0 := g 0 (by decide)
+  have g1 := g 1 (by decide)
+  have g2 := g 2 (by decide)
+  have g3 := g 3 (by decide)
+  have g4 := g 4 (by decide)
+  have g5 := g 5 (by decide)
+  have g6 := g 6 (by decide)
+  simp only [tailGates, eqGate, mkBoolGate, List.getElem_cons_zero, List.getElem_cons_succ, evalZ,
+    evalZAdd, evalZMul, evalZ_bitSum, spendBits, capBits, ewmaBits, epochBits] at g0 g1 g2 g3 g4 g5 g6
+  rw [evalZAdd_map] at g3
+  simp only [evalZ, evalZMul, Int.mul_one] at g3
+  refine ⟨?_, ?_, ?_, g3, ?_, ?_, ?_⟩ <;> grind
+
+theorem tool5_mem {k : Nat} (hk : k < 32) : s!"tool_{k}" ∈ turnExt5PublicColumns := by
+  unfold turnExt5PublicColumns
+  exact List.mem_append_right _ (name_mem "tool" hk)
+
+theorem env5_tool {pub w : TableAssignment} {tool : Nat} (ht : ToolOneHot pub tool) {k : Nat}
+    (hk : k < 32) : env5 pub w s!"tool_{k}" = if k = tool then 1 else 0 := by
+  rw [env5_pub pub w (tool5_mem hk), ht k hk]
+  by_cases h : k = tool <;> simp only [h, ↓reduceIte] <;> rfl
+
+theorem fw5 (pub w : TableAssignment) (c : String) (hc : c ∈ turnExt5CommittedColumns) :
+    w "turn" c 0 = ofInt (env5 pub w c) := com5_ofInt pub w hc
+
+theorem fwv5 (pub w : TableAssignment) (c : String) (hc : c ∈ turnExt5CommittedColumns) :
+    Fp61.ofNat (w "turn" c 0).val = ofInt (env5 pub w c) := by
+  rw [ofNat_val_self]; exact fw5 pub w c hc
+
+theorem fpv5 (pub w : TableAssignment) (c : String) (hc : c ∈ turnExt5PublicColumns) :
+    Fp61.ofNat (pubNat pub c) = ofInt (env5 pub w c) := by
+  rw [pubNat, ofNat_val_self]; exact pub5_ofInt pub w hc
+
+theorem fpv5_sub (pub w : TableAssignment) (c : String) (hc : c ∈ turnExt5PublicColumns)
+    (hle : pubNat pub c ≤ 65536) :
+    Fp61.ofNat (65536 - pubNat pub c) = ofInt (65536 - env5 pub w c) := by
+  rw [ofNat_eq_ofInt, Int.ofNat_sub hle, env5_pub pub w hc]; rfl
+
+/-- **Field-level transition relation for `guardrailTurnExt5Descriptor`.** -/
+theorem guardrailTurnExt5_turnRel {pub w : TableAssignment} {tool : Nat}
+    (hαF : pubNat pub "alpha_f" ≤ 65536) (hαS : pubNat pub "alpha_s" ≤ 65536)
+    (htool : ToolOneHot pub tool) (h : Sat guardrailTurnExt5Descriptor pub w) :
+    TurnRel (decodePolicy pub) (decodeState w) (pubNat pub "score") (pubNat pub "cost") tool
+      (pubNat pub "tier") (decodeWitness pub w) := by
+  obtain ⟨uf1, uf2, uf3⟩ := ewma5_rows h (Or.inl rfl)
+  obtain ⟨us1, us2, us3⟩ := ewma5_rows h (Or.inr rfl)
+  obtain ⟨t1, t2, t3, t4, t5, t6, t7⟩ := tail5_rows h
+  have bF := bitsAt5_ofInt pub w "efb" 16 (by decide)
+  have bRF := bitsAt5_ofInt pub w "rfb" 16 (by decide)
+  have bGF := bitsAt5_ofInt pub w "gfb" 16 (by decide)
+  have bS := bitsAt5_ofInt pub w "esb" 16 (by decide)
+  have bRS := bitsAt5_ofInt pub w "rsb" 16 (by decide)
+  have bGS := bitsAt5_ofInt pub w "gsb" 16 (by decide)
+  have bT := bitsAt5_ofInt pub w "trb" 16 (by decide)
+  have bSp := bitsAt5_ofInt pub w "spb" 40 (by decide)
+  have bSl := bitsAt5_ofInt pub w "slb" 40 (by decide)
+  have bC := bitsAt5_ofInt pub w "cpb" 32 (by decide)
+  have bE := bitsAt5_ofInt pub w "epb" 40 (by decide)
+  have hp := p61_cast
+  have htier : env5 pub w "tier" = 0 ∨ env5 pub w "tier" = 1 :=
+    bit_of_bool (rowZ_nonneg _ _ _ _ _) (rowZ_lt _ _ _ _ _) t5
+  have htierN := env5_pub pub w (c := "tier") (by decide)
+  have hcsum : (((List.range 32).map fun k => env5 pub w s!"tool_{k}" * env5 pub w s!"cpb_{k}").sum) =
+      if tool < 32 then env5 pub w s!"cpb_{tool}" else 0 := by
+    have e : ∀ k ∈ List.range 32, env5 pub w s!"tool_{k}" * env5 pub w s!"cpb_{k}" =
+        (if k = tool then (1 : Int) else 0) * env5 pub w s!"cpb_{k}" := fun k hk => by
+      rw [env5_tool htool (List.mem_range.mp hk)]
+    rw [List.map_congr_left e]
+    exact sum_onehot _ tool 32
+  rw [hcsum] at t4
+  have htool32 : tool < 32 := by
+    refine Classical.byContradiction fun hge => ?_
+    simp only [hge, ↓reduceIte] at t4
+    rw [hp] at t4; omega
+  simp only [htool32, ↓reduceIte] at t4
+  have hcpb : env5 pub w s!"cpb_{tool}" = 1 := by
+    rcases group5_bit h (pfx := "cpb") (n := 32) (by decide) (name_mem "cpb" htool32) with h0 | h1
+    · have h0' : env5 pub w s!"cpb_{tool}" = 0 := h0
+      rw [h0', hp] at t4; omega
+    · exact h1
+  refine
+    { fast_update := ?_, fast_val := ?_, fast_rem := rfl, fast_gap := ?_
+      slow_update := ?_, slow_val := ?_, slow_rem := rfl, slow_gap := ?_
+      spend_update := ?_, spend_val := ?_, spend_slack := ?_
+      cap_val := ?_, cap_bit := ?_, tier_bool := ?_, tier_gap := ?_
+      epoch_update := ?_, epoch_val := ?_
+      efBits_len := bitsAt_length _ _, remFBits_len := bitsAt_length _ _
+      gapFBits_len := bitsAt_length _ _, esBits_len := bitsAt_length _ _
+      remSBits_len := bitsAt_length _ _, gapSBits_len := bitsAt_length _ _
+      spendBits_len := bitsAt_length _ _, slackBits_len := bitsAt_length _ _
+      capBits_len := bitsAt_length _ _, tierBits_len := bitsAt_length _ _
+      epochBits_len := bitsAt_length _ _
+      efBits_bool := bitsAt5_isBits h _ _ (by decide)
+      remFBits_bool := bitsAt5_isBits h _ _ (by decide)
+      gapFBits_bool := bitsAt5_isBits h _ _ (by decide)
+      esBits_bool := bitsAt5_isBits h _ _ (by decide)
+      remSBits_bool := bitsAt5_isBits h _ _ (by decide)
+      gapSBits_bool := bitsAt5_isBits h _ _ (by decide)
+      spendBits_bool := bitsAt5_isBits h _ _ (by decide)
+      slackBits_bool := bitsAt5_isBits h _ _ (by decide)
+      capBits_bool := bitsAt5_isBits h _ _ (by decide)
+      tierBits_bool := bitsAt5_isBits h _ _ (by decide)
+      epochBits_bool := bitsAt5_isBits h _ _ (by decide) }
+  · show CommRingOps.add (CommRingOps.mul (Fp61.ofNat (65536 - pubNat pub "alpha_f"))
+        (Fp61.ofNat (w "turn" "ef" 0).val))
+        (CommRingOps.mul (Fp61.ofNat (pubNat pub "alpha_f")) (Fp61.ofNat (pubNat pub "score"))) =
+      CommRingOps.add (CommRingOps.mul (w "turn" "ef_n" 0) (Fp61.ofNat 65536))
+        (bitsVal (bitsAt w "rfb" 16))
+    rw [fpv5_sub pub w "alpha_f" (by decide) hαF, fwv5 pub w "ef" (by decide),
+      fpv5 pub w "alpha_f" (by decide), fpv5 pub w "score" (by decide), fw5 pub w "ef_n" (by decide),
+      ofNat_eq_ofInt 65536, bRF, mul_ofInt, mul_ofInt, mul_ofInt, add_ofInt, add_ofInt]
+    exact ofInt_congr (by grind)
+  · show w "turn" "ef_n" 0 = bitsVal (bitsAt w "efb" 16)
+    rw [fw5 pub w "ef_n" (by decide), bF]; exact ofInt_congr uf2
+  · show CommRingOps.sub (CommRingOps.sub (Fp61.ofNat (pubNat pub "tau_f")) CommRingOps.one)
+        (w "turn" "ef_n" 0) = bitsVal (bitsAt w "gfb" 16)
+    rw [fpv5 pub w "tau_f" (by decide), fw5 pub w "ef_n" (by decide), one_eq_ofInt, bGF, sub_ofInt,
+      sub_ofInt]
+    exact ofInt_congr uf3
+  · show CommRingOps.add (CommRingOps.mul (Fp61.ofNat (65536 - pubNat pub "alpha_s"))
+        (Fp61.ofNat (w "turn" "es" 0).val))
+        (CommRingOps.mul (Fp61.ofNat (pubNat pub "alpha_s")) (Fp61.ofNat (pubNat pub "score"))) =
+      CommRingOps.add (CommRingOps.mul (w "turn" "es_n" 0) (Fp61.ofNat 65536))
+        (bitsVal (bitsAt w "rsb" 16))
+    rw [fpv5_sub pub w "alpha_s" (by decide) hαS, fwv5 pub w "es" (by decide),
+      fpv5 pub w "alpha_s" (by decide), fpv5 pub w "score" (by decide), fw5 pub w "es_n" (by decide),
+      ofNat_eq_ofInt 65536, bRS, mul_ofInt, mul_ofInt, mul_ofInt, add_ofInt, add_ofInt]
+    exact ofInt_congr (by grind)
+  · show w "turn" "es_n" 0 = bitsVal (bitsAt w "esb" 16)
+    rw [fw5 pub w "es_n" (by decide), bS]; exact ofInt_congr us2
+  · show CommRingOps.sub (CommRingOps.sub (Fp61.ofNat (pubNat pub "tau_s")) CommRingOps.one)
+        (w "turn" "es_n" 0) = bitsVal (bitsAt w "gsb" 16)
+    rw [fpv5 pub w "tau_s" (by decide), fw5 pub w "es_n" (by decide), one_eq_ofInt, bGS, sub_ofInt,
+      sub_ofInt]
+    exact ofInt_congr us3
+  · show CommRingOps.add (w "turn" "spend" 0) (pub "turn" "cost" 0) =
+      CommRingOps.add (Fp61.ofNat (w "turn" "spend" 0).val) (Fp61.ofNat (pubNat pub "cost"))
+    rw [ofNat_val_self, pubNat, ofNat_val_self]
+  · show CommRingOps.add (w "turn" "spend" 0) (pub "turn" "cost" 0) = bitsVal (bitsAt w "spb" 40)
+    rw [fw5 pub w "spend" (by decide), pub5_ofInt pub w (c := "cost") (by decide), bSp, add_ofInt]
+    exact ofInt_congr t1
+  · show CommRingOps.sub (Fp61.ofNat (pubNat pub "spend_cap"))
+        (CommRingOps.add (w "turn" "spend" 0) (pub "turn" "cost" 0)) = bitsVal (bitsAt w "slb" 40)
+    rw [fpv5 pub w "spend_cap" (by decide), fw5 pub w "spend" (by decide),
+      pub5_ofInt pub w (c := "cost") (by decide), bSl, add_ofInt, sub_ofInt]
+    exact ofInt_congr t2
+  · show Fp61.ofNat (w "turn" "cap" 0).val = bitsVal (bitsAt w "cpb" 32)
+    rw [fwv5 pub w "cap" (by decide), bC]; exact ofInt_congr t3
+  · show (bitsAt w "cpb" 32)[tool]? = some (Fp61.ofNat 1)
+    have hc := env5_com pub w (bitGroups5_committed (pfx := "cpb") (n := 32) (by decide)
+      (name_mem "cpb" htool32))
+    simp only [bitsAt, names, List.getElem?_map, List.getElem?_range htool32, Option.map_some,
+      Option.some.injEq]
+    apply Fp61.ext
+    show _ = 1 % p61
+    have h1 : env5 pub w (toString "cpb" ++ toString "_" ++ toString tool) = 1 := hcpb
+    rw [Nat.one_mod_eq_one.mpr (by decide)]; omega
+  · show pubNat pub "tier" = 0 ∨ pubNat pub "tier" = 1
+    unfold pubNat; omega
+  · show CommRingOps.add
+        (CommRingOps.mul (CommRingOps.sub CommRingOps.one (Fp61.ofNat (pubNat pub "tier")))
+          (CommRingOps.sub (CommRingOps.sub (Fp61.ofNat (pubNat pub "tier_cut")) CommRingOps.one)
+            (w "turn" "ef_n" 0)))
+        (CommRingOps.mul (Fp61.ofNat (pubNat pub "tier"))
+          (CommRingOps.sub (w "turn" "ef_n" 0) (Fp61.ofNat (pubNat pub "tier_cut")))) =
+      bitsVal (bitsAt w "trb" 16)
+    rw [fpv5 pub w "tier" (by decide), fpv5 pub w "tier_cut" (by decide), fw5 pub w "ef_n" (by decide),
+      one_eq_ofInt, bT, sub_ofInt, sub_ofInt, sub_ofInt, sub_ofInt, mul_ofInt, mul_ofInt, add_ofInt]
+    exact ofInt_congr t6
+  · show CommRingOps.add (w "turn" "epoch" 0) CommRingOps.one =
+      CommRingOps.add (Fp61.ofNat (w "turn" "epoch" 0).val) CommRingOps.one
+    rw [ofNat_val_self]
+  · show CommRingOps.add (w "turn" "epoch" 0) CommRingOps.one = bitsVal (bitsAt w "epb" 40)
+    rw [fw5 pub w "epoch" (by decide), one_eq_ofInt, bE, add_ofInt]
+    exact ofInt_congr t7
+
+theorem guardrailTurnExt5_step {pub w : TableAssignment} {tool : Nat}
+    (hP : (decodePolicy pub).WF) (hscore : pubNat pub "score" < 2 ^ 16)
+    (hcost : pubNat pub "cost" < 2 ^ 40) (htool : ToolOneHot pub tool)
+    (hS : (decodeState w).Inv) (h : Sat guardrailTurnExt5Descriptor pub w) :
+    ∃ S' : State, step (decodePolicy pub) (decodeState w) (pubNat pub "score") (pubNat pub "cost")
+        tool = some S' ∧
+      w "turn" "ef_n" 0 = Fp61.ofNat S'.ewmaFast ∧ w "turn" "es_n" 0 = Fp61.ofNat S'.ewmaSlow ∧
+      (decodeWitness pub w).spendN = Fp61.ofNat S'.spend ∧
+      (decodeWitness pub w).epochN = Fp61.ofNat S'.epoch ∧
+      S'.Inv ∧ pubNat pub "tier" = tierOf (decodePolicy pub) S'.ewmaFast := by
+  have hαF : pubNat pub "alpha_f" ≤ 65536 := by have := hP.2.1; simp [decodePolicy] at this; omega
+  have hαS : pubNat pub "alpha_s" ≤ 65536 := by have := hP.2.2.2.1; simp [decodePolicy] at this; omega
+  exact turnRel_sound _ _ _ _ _ _ _ hP hS hscore hcost (guardrailTurnExt5_turnRel hαF hαS htool h)
+
+/-! ### Five-limb Poseidon2, `Ext5` slash line, `hash_io` + `slope_hi`, and depth-20 Merkle path -/
+
+/-- Width-16 `Poseidon2` sponge truncated to the first 5 output limbs as an `Ext5` element
+    (limbs `0..3` coincide identically with `poseidonHash`; limb `4` is `state[4]`). -/
+def poseidonHash5 (xs : List Fp61) : Ext5 :=
+  let out := permute fp61PermOps
+    ((List.range 16).map fun i => if i < 12 then xs.getD i Fp61.zero else Fp61.zero)
+  ⟨out.getD 0 Fp61.zero, out.getD 1 Fp61.zero, out.getD 2 Fp61.zero,
+   out.getD 3 Fp61.zero, out.getD 4 Fp61.zero⟩
+
+/-- Embed a 4-limb slashing secret into `Ext5` with zero 5th coordinate (`[b0, b1, b2, b3, 0]`). -/
+def embedBaseExt5 (base : Limbs4) : Ext5 :=
+  ⟨base.l0, base.l1, base.l2, base.l3, Fp61.zero⟩
+
+/-- Full 5-limb `Ext5` slash-line slope derived from `(domSlope, epoch, base)`. -/
+def slopeExt5 (base : Limbs4) (epoch : Nat) : Ext5 :=
+  poseidonHash5 (keyedInput domSlope base epoch)
+
+/-- `Ext5` slash tag `embedBaseExt5 base + slope * x` in `Fp61[X] / (X^5 - X - 5)`
+    (matching `crates/dsig-agg/src/guardrail_envelope.rs:271-274`). -/
+def slashTagExt5 (base : Limbs4) (k x : Ext5) : Ext5 :=
+  Ext5.add (embedBaseExt5 base) (Ext5.mul k x)
+
+/-- Extract `base` from two `Ext5` slash tags at distinct challenges `x1 ≠ x2`
+    (matching `crates/dsig-agg/src/guardrail_envelope.rs:325-332`). -/
+def extractSlashSecretExt5 (x1 t1 x2 t2 : Ext5) : Option Limbs4 :=
+  if x1 = x2 then none
+  else
+    let res := Ext5.mul (Ext5.sub (Ext5.mul t1 x2) (Ext5.mul t2 x1))
+      (LawfulField.inv (Ext5.sub x2 x1))
+    if res.c4 = Fp61.zero then some ⟨res.c0, res.c1, res.c2, res.c3⟩ else none
+
+/-- **Rollback secret extraction over `Ext5`.** Two authentic `Ext5` slash tags under the same
+    slope at distinct challenges `x1 ≠ x2` recover `base` unconditionally. -/
+theorem extract_slash_secret_ext5_of_rollback (base : Limbs4) (k x1 x2 : Ext5) (hne : x1 ≠ x2) :
+    extractSlashSecretExt5 x1 (slashTagExt5 base k x1) x2 (slashTagExt5 base k x2) = some base := by
+  unfold extractSlashSecretExt5 slashTagExt5
+  rw [ite_eq_right hne]
+  have hdiff : CommRingOps.sub x2 x1 ≠ CommRingOps.zero := fun hz =>
+    hne (LawfulCommRing.eq_of_sub_eq_zero hz).symm
+  have hnum : CommRingOps.sub
+      (CommRingOps.mul (CommRingOps.add (embedBaseExt5 base) (CommRingOps.mul k x1)) x2)
+      (CommRingOps.mul (CommRingOps.add (embedBaseExt5 base) (CommRingOps.mul k x2)) x1) =
+      CommRingOps.mul (embedBaseExt5 base) (CommRingOps.sub x2 x1) := by
+    field_alg
+  have hres : CommRingOps.mul
+      (CommRingOps.sub
+        (CommRingOps.mul (CommRingOps.add (embedBaseExt5 base) (CommRingOps.mul k x1)) x2)
+        (CommRingOps.mul (CommRingOps.add (embedBaseExt5 base) (CommRingOps.mul k x2)) x1))
+      (LawfulField.inv (CommRingOps.sub x2 x1)) = embedBaseExt5 base := by
+    rw [hnum, LawfulCommRing.mul_assoc, LawfulField.mul_inv_cancel _ hdiff, LawfulCommRing.mul_one]
+  have hres' :
+      Ext5.mul
+        (Ext5.sub
+          (Ext5.mul (Ext5.add (embedBaseExt5 base) (Ext5.mul k x1)) x2)
+          (Ext5.mul (Ext5.add (embedBaseExt5 base) (Ext5.mul k x2)) x1))
+        (LawfulField.inv (Ext5.sub x2 x1)) = embedBaseExt5 base := hres
+  dsimp only
+  rw [hres']
+  simp [embedBaseExt5]
+
+def decodePubExt5 (pub : TableAssignment) (pfx : String) : Ext5 :=
+  ⟨pub "turn" s!"{pfx}_0" 0, pub "turn" s!"{pfx}_1" 0, pub "turn" s!"{pfx}_2" 0,
+   pub "turn" s!"{pfx}_3" 0, pub "turn" s!"{pfx}_4" 0⟩
+
+def decodeWExt5 (w : TableAssignment) (pfx : String) : Ext5 :=
+  ⟨w "turn" s!"{pfx}_0" 0, w "turn" s!"{pfx}_1" 0, w "turn" s!"{pfx}_2" 0,
+   w "turn" s!"{pfx}_3" 0, w "turn" s!"{pfx}_4" 0⟩
+
+theorem outputExpr4_eval_of_sboxEnvOk (envF : String → Fp61) (hok : SboxEnvOk envF sboxSchedule) :
+    evalEmitExpr envF outputExpr4 =
+      (poseidonHash5 ((List.range 12).map fun i => envF s!"in_{i}")).c4 := by
+  have hsym : symbolicInput.map (evalLin envF) =
+      (List.range 16).map fun i =>
+        if i < 12 then ((List.range 12).map fun j => envF s!"in_{j}").getD i Fp61.zero else Fp61.zero := by
+    unfold symbolicInput poseidonRate inputName
+    rw [List.map_map]
+    apply List.map_congr_left
+    intro i _
+    simp only [Function.comp_def]
+    split
+    · rename_i hi12
+      rw [evalLin_ofCol, List.getD_eq_getElem?_getD,
+        List.getElem?_map, List.getElem?_range hi12, Option.map_some, Option.getD_some]
+    · rfl
+  unfold outputExpr4 outputForms5 poseidonHash5
+  rw [evalEmitExpr_toExpr]
+  have hmap := permute_linOps_eval envF hok
+  rw [hsym] at hmap
+  have hlenLin : (permute linOps symbolicInput).length = 16 := permute_length _ _
+  have h4 : ((permute linOps symbolicInput).take 5).getD 4 Lin.zero =
+      (permute linOps symbolicInput)[4]'(by omega) := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_take_of_lt (by decide),
+      List.getElem?_eq_getElem (by omega), Option.getD_some]
+  rw [h4]
+  have hget : evalLin envF ((permute linOps symbolicInput)[4]'(by omega)) =
+      ((permute linOps symbolicInput).map (evalLin envF)).getD 4 Fp61.zero := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem (by omega),
+      Option.map_some, Option.getD_some]
+  rw [hget, hmap]
+
+/-! ### Column lookups on `permExt5Columns` and `permExt5_row_poseidon` -/
+
+theorem permExt5Columns_find_idx (logRows ioRows depth : Nat) :
+    (permExt5Columns logRows ioRows depth).find? (fun c => c.name == "idx") =
+      some (.preprocessedIndex "idx") := rfl
+
+theorem permExt5Columns_find_sel_io (logRows ioRows depth : Nat) :
+    (permExt5Columns logRows ioRows depth).find? (fun c => c.name == "sel_io") =
+      some (rangeSelector "sel_io" logRows 0 ioRows) := rfl
+
+theorem permExt5Columns_find_sel_slope (logRows ioRows depth : Nat) :
+    (permExt5Columns logRows ioRows depth).find? (fun c => c.name == "sel_slope") =
+      some (rangeSelector "sel_slope" logRows 2 3) := rfl
+
+theorem permExt5Columns_find_is_merkle (logRows ioRows depth : Nat) (hd : depth ≠ 0) :
+    (permExt5Columns logRows ioRows depth).find? (fun c => c.name == "is_merkle") =
+      some (rangeSelector "is_merkle" logRows ioRows (ioRows + depth)) := by
+  unfold permExt5Columns
+  simp only [hd, ↓reduceIte, List.append_assoc]
+  exact find?_append_some (xs := [.preprocessedIndex "idx", rangeSelector "sel_io" logRows 0 ioRows,
+    rangeSelector "sel_slope" logRows 2 3, rangeSelector "is_merkle" logRows ioRows (ioRows + depth)]) rfl
+
+theorem permExt5Columns_find_in (logRows ioRows depth : Nat) {i : Nat} (hi : i < 12) :
+    (permExt5Columns logRows ioRows depth).find? (fun c => c.name == s!"in_{i}") =
+      some (.committed s!"in_{i}") := by
+  unfold permExt5Columns
+  have hpfx : ([EmitColumn.preprocessedIndex "idx", rangeSelector "sel_io" logRows 0 ioRows,
+      rangeSelector "sel_slope" logRows 2 3] ++
+      (if depth = 0 then [] else [rangeSelector "is_merkle" logRows ioRows (ioRows + depth)])).find?
+      (fun c => c.name == s!"in_{i}") = none := by
+    apply find?_name_eq_none
+    have hnames : (([EmitColumn.preprocessedIndex "idx", rangeSelector "sel_io" logRows 0 ioRows,
+        rangeSelector "sel_slope" logRows 2 3] ++
+        (if depth = 0 then [] else [rangeSelector "is_merkle" logRows ioRows (ioRows + depth)])).map
+        EmitColumn.name) =
+        if depth = 0 then ["idx", "sel_io", "sel_slope"] else ["idx", "sel_io", "sel_slope", "is_merkle"] := by
+      by_cases hd : depth = 0 <;> simp [hd, rangeSelector, EmitColumn.name]
+    rw [hnames]
+    have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨
+        i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 := by omega
+    rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+      by_cases hd : depth = 0 <;> simp only [hd, ↓reduceIte] <;> decide
+  have hin : ((names "in" poseidonRate).map EmitColumn.committed).find?
+      (fun c => c.name == s!"in_{i}") = some (.committed s!"in_{i}") := by
+    have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨
+        i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 := by omega
+    rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  simp only [List.append_assoc] at hpfx ⊢
+  rw [show [EmitColumn.preprocessedIndex "idx", rangeSelector "sel_io" logRows 0 ioRows,
+      rangeSelector "sel_slope" logRows 2 3] ++
+      ((if depth = 0 then [] else [rangeSelector "is_merkle" logRows ioRows (ioRows + depth)]) ++
+        ((names "in" poseidonRate).map EmitColumn.committed ++
+          ((if depth = 0 then []
+            else (names "cur" digestLimbs ++ (names "sib" digestLimbs ++ ["dir"])).map EmitColumn.committed) ++
+            sboxSchedule.map fun nx => EmitColumn.committed nx.1))) =
+      ([EmitColumn.preprocessedIndex "idx", rangeSelector "sel_io" logRows 0 ioRows,
+        rangeSelector "sel_slope" logRows 2 3] ++
+        (if depth = 0 then [] else [rangeSelector "is_merkle" logRows ioRows (ioRows + depth)])) ++
+        ((names "in" poseidonRate).map EmitColumn.committed ++
+          ((if depth = 0 then []
+            else (names "cur" digestLimbs ++ (names "sib" digestLimbs ++ ["dir"])).map EmitColumn.committed) ++
+            sboxSchedule.map fun nx => EmitColumn.committed nx.1)) by simp]
+  rw [find?_append_none hpfx, find?_append_some hin]
+
+theorem permExt5Columns_find_merkle_col (logRows ioRows depth : Nat) (hd : depth ≠ 0) {c : String}
+    (hc : c ∈ ["cur_0", "cur_1", "cur_2", "cur_3", "sib_0", "sib_1", "sib_2", "sib_3", "dir"]) :
+    (permExt5Columns logRows ioRows depth).find? (fun x => x.name == c) = some (.committed c) := by
+  unfold permExt5Columns
+  simp only [hd, ↓reduceIte]
+  have hpfx : ([EmitColumn.preprocessedIndex "idx", rangeSelector "sel_io" logRows 0 ioRows,
+      rangeSelector "sel_slope" logRows 2 3] ++
+      [rangeSelector "is_merkle" logRows ioRows (ioRows + depth)] ++
+      (names "in" poseidonRate).map EmitColumn.committed).find?
+      (fun x => x.name == c) = none := by
+    apply find?_name_eq_none
+    have hnames : (([EmitColumn.preprocessedIndex "idx", rangeSelector "sel_io" logRows 0 ioRows,
+        rangeSelector "sel_slope" logRows 2 3] ++
+        [rangeSelector "is_merkle" logRows ioRows (ioRows + depth)] ++
+        (names "in" poseidonRate).map EmitColumn.committed).map EmitColumn.name) =
+        ["idx", "sel_io", "sel_slope", "is_merkle"] ++ names "in" poseidonRate := rfl
+    rw [hnames]
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+    rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  have hmid : ((names "cur" digestLimbs ++ names "sib" digestLimbs ++ ["dir"]).map EmitColumn.committed).find?
+      (fun x => x.name == c) = some (.committed c) := by
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+    rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+  rw [List.append_assoc _ ((names "cur" digestLimbs ++ names "sib" digestLimbs ++ ["dir"]).map EmitColumn.committed),
+    find?_append_none hpfx, find?_append_some hmid]
+
+theorem evalEmitColAt_permExt5_in {d : CanonicalDescriptor} (pub w : TableAssignment)
+    {permT : EmitTable} {logRows ioRows depth : Nat}
+    (hcols : permT.columns = permExt5Columns logRows ioRows depth)
+    (r : Nat) {i : Nat} (hi : i < 12) :
+    evalEmitColAt (d := d) pub w permT r s!"in_{i}" = w permT.name s!"in_{i}" r := by
+  unfold evalEmitColAt; rw [hcols, permExt5Columns_find_in logRows ioRows depth hi]
+
+theorem evalEmitColAt_permExt5_idx {d : CanonicalDescriptor} (pub w : TableAssignment)
+    {permT : EmitTable} {logRows ioRows depth : Nat}
+    (hcols : permT.columns = permExt5Columns logRows ioRows depth) (r : Nat) :
+    evalEmitColAt (d := d) pub w permT r "idx" = Fp61.ofNat r := by
+  unfold evalEmitColAt; rw [hcols, permExt5Columns_find_idx]
+
+theorem evalEmitColAt_permExt5_sel_io {d : CanonicalDescriptor} (pub w : TableAssignment)
+    {permT : EmitTable} {logRows ioRows depth : Nat}
+    (hcols : permT.columns = permExt5Columns logRows ioRows depth)
+    {r : Nat} (hr : r < 1 <<< logRows) :
+    evalEmitColAt (d := d) pub w permT r "sel_io" = Fp61.ofNat (if r < ioRows then 1 else 0) := by
+  unfold evalEmitColAt; rw [hcols, permExt5Columns_find_sel_io]
+  simp [rangeSelector, List.getElem?_map, List.getElem?_range hr]
+
+theorem evalEmitColAt_permExt5_sel_slope {d : CanonicalDescriptor} (pub w : TableAssignment)
+    {permT : EmitTable} {logRows ioRows depth : Nat}
+    (hcols : permT.columns = permExt5Columns logRows ioRows depth)
+    {r : Nat} (hr : r < 1 <<< logRows) :
+    evalEmitColAt (d := d) pub w permT r "sel_slope" = Fp61.ofNat (if 2 ≤ r ∧ r < 3 then 1 else 0) := by
+  unfold evalEmitColAt; rw [hcols, permExt5Columns_find_sel_slope]
+  simp [rangeSelector, List.getElem?_map, List.getElem?_range hr]
+
+theorem evalEmitColAt_permExt5_is_merkle {d : CanonicalDescriptor} (pub w : TableAssignment)
+    {permT : EmitTable} {logRows ioRows depth : Nat} (hd : depth ≠ 0)
+    (hcols : permT.columns = permExt5Columns logRows ioRows depth)
+    {r : Nat} (hr : r < 1 <<< logRows) :
+    evalEmitColAt (d := d) pub w permT r "is_merkle" =
+      Fp61.ofNat (if ioRows ≤ r ∧ r < ioRows + depth then 1 else 0) := by
+  unfold evalEmitColAt; rw [hcols, permExt5Columns_find_is_merkle logRows ioRows depth hd]
+  simp [rangeSelector, List.getElem?_map, List.getElem?_range hr]
+
+theorem evalEmitColAt_permExt5_merkle_col {d : CanonicalDescriptor} (pub w : TableAssignment)
+    {permT : EmitTable} {logRows ioRows depth : Nat} (hd : depth ≠ 0)
+    (hcols : permT.columns = permExt5Columns logRows ioRows depth) (r : Nat) {c : String}
+    (hc : c ∈ ["cur_0", "cur_1", "cur_2", "cur_3", "sib_0", "sib_1", "sib_2", "sib_3", "dir"]) :
+    evalEmitColAt (d := d) pub w permT r c = w permT.name c r := by
+  unfold evalEmitColAt; rw [hcols, permExt5Columns_find_merkle_col logRows ioRows depth hd hc]
+
+theorem permExt5_row_poseidon_both {pub w : TableAssignment} (h : Sat D5 pub w)
+    {r : Nat} (hr : r < 32) :
+    evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5PermT r) outputExprs =
+      limbsToList (poseidonHash ((List.range 12).map fun i => w "perm" s!"in_{i}" r)) ∧
+    evalEmitExpr (evalEmitColAt (d := D5) pub w turnExt5PermT r) outputExpr4 =
+      (poseidonHash5 ((List.range 12).map fun i => w "perm" s!"in_{i}" r)).c4 := by
+  have hsbox : ∀ g ∈ sboxGates "perm", polyGateSat D5 pub w g = true :=
+    fun g hg => h.1 g (List.mem_append_left _ (List.mem_append_right _ hg))
+  let envF := evalEmitColAt (d := D5) pub w turnExt5PermT r
+  have hok : SboxEnvOk envF sboxSchedule := by
+    intro nx hnx
+    have hg : { name := s!"sbox_{nx.1}", table := "perm", expr := .sub (.col nx.1) (.pow nx.2.toExpr 3) } ∈
+        sboxGates "perm" := List.mem_map.mpr ⟨nx, hnx, rfl⟩
+    have hsat := hsbox _ hg
+    unfold polyGateSat at hsat
+    rw [find_turnExt5_perm] at hsat
+    have hrow : evalEmitExpr envF (.sub (.col nx.1) (.pow nx.2.toExpr 3)) = Fp61.ofNat 0 :=
+      eq_of_beq (List.all_eq_true.mp hsat r (List.mem_range.mpr (by show r < 32; exact hr)))
+    simp only [evalEmitExpr, evalEmitExpr_toExpr] at hrow
+    rw [LawfulCommRing.eq_of_sub_eq_zero hrow, ringPow_three_eq_sbox]
+  have hin : ((List.range 12).map fun i => envF s!"in_{i}") =
+      ((List.range 12).map fun i => w "perm" s!"in_{i}" r) := by
+    apply List.map_congr_left
+    intro i hi
+    exact evalEmitColAt_permExt5_in (d := D5) pub w rfl r (List.mem_range.mp hi)
+  exact ⟨by rw [outputExprs_eval_of_sboxEnvOk envF hok, hin],
+         by rw [outputExpr4_eval_of_sboxEnvOk envF hok, hin]⟩
+
+theorem evalCols4_turnExt5_com (pub w : TableAssignment) (pfx c0 c1 c2 c3 : String)
+    (hcols : cols pfx 4 = [.col c0, .col c1, .col c2, .col c3] := by decide)
+    (hm0 : c0 ∈ turnExt5CommittedColumns := by decide)
+    (hm1 : c1 ∈ turnExt5CommittedColumns := by decide)
+    (hm2 : c2 ∈ turnExt5CommittedColumns := by decide)
+    (hm3 : c3 ∈ turnExt5CommittedColumns := by decide)
+    (ns0 : s!"{pfx}_0" = c0 := by decide) (ns1 : s!"{pfx}_1" = c1 := by decide)
+    (ns2 : s!"{pfx}_2" = c2 := by decide) (ns3 : s!"{pfx}_3" = c3 := by decide) :
+    evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5T 0) (cols pfx 4) =
+      limbsToList (decodeWLimbs w pfx) := by
+  rw [hcols]; unfold decodeWLimbs
+  rw [mkLimbs_eq (fun c => w "turn" c 0) pfx c0 c1 c2 c3 ns0 ns1 ns2 ns3]
+  simp only [evalEmitTuple, List.map, evalEmitExpr,
+    evalEmitColAt_turnExt5_com pub w hm0, evalEmitColAt_turnExt5_com pub w hm1,
+    evalEmitColAt_turnExt5_com pub w hm2, evalEmitColAt_turnExt5_com pub w hm3, limbsToList]
+
+theorem evalCols4_turnExt5_pub (pub w : TableAssignment) (pfx c0 c1 c2 c3 : String)
+    (hcols : cols pfx 4 = [.col c0, .col c1, .col c2, .col c3] := by decide)
+    (hm0 : c0 ∈ turnExt5PublicColumns := by decide)
+    (hm1 : c1 ∈ turnExt5PublicColumns := by decide)
+    (hm2 : c2 ∈ turnExt5PublicColumns := by decide)
+    (hm3 : c3 ∈ turnExt5PublicColumns := by decide)
+    (ns0 : s!"{pfx}_0" = c0 := by decide) (ns1 : s!"{pfx}_1" = c1 := by decide)
+    (ns2 : s!"{pfx}_2" = c2 := by decide) (ns3 : s!"{pfx}_3" = c3 := by decide) :
+    evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5T 0) (cols pfx 4) =
+      limbsToList (decodePubLimbs pub pfx) := by
+  rw [hcols]; unfold decodePubLimbs
+  rw [mkLimbs_eq (fun c => pub "turn" c 0) pfx c0 c1 c2 c3 ns0 ns1 ns2 ns3]
+  simp only [evalEmitTuple, List.map, evalEmitExpr,
+    evalEmitColAt_turnExt5_pub pub w hm0, evalEmitColAt_turnExt5_pub pub w hm1,
+    evalEmitColAt_turnExt5_pub pub w hm2, evalEmitColAt_turnExt5_pub pub w hm3, limbsToList]
+
+/-- `hash_io` bus row extraction for `guardrailTurnExt5Descriptor`, returning BOTH the 4-limb
+    output equality and the exact equality of `perm` row `k`'s 12 inputs (used by `slope_hi` on
+    row `2` to pin the 5th output limb `slope_4`). -/
+theorem turnExt5_perm_io_row {pub w : TableAssignment} (h : Sat D5 pub w) {k : Nat} (hk : k < 4)
+    {ins outs : List EmitExpr}
+    (hterm : ioPush "turn" "on" k ins outs =
+        ioPush "turn" "on" 0
+          (stateInputs (.col "epoch") (.col "spend") (.col "ef") (.col "es") "salt")
+          (cols "cold" digestLimbs) ∨
+      ioPush "turn" "on" k ins outs =
+        ioPush "turn" "on" 1 (keyedInputs domNullifier) (cols "nul" digestLimbs) ∨
+      ioPush "turn" "on" k ins outs =
+        ioPush "turn" "on" 2 (keyedInputs domSlope) (cols "slope" secretLimbs) ∨
+      ioPush "turn" "on" k ins outs =
+        ioPush "turn" "on" 3
+          (stateInputs (.add [.col "epoch", .const 1]) (.add [.col "spend", .col "cost"])
+            (.col "ef_n") (.col "es_n") "nsalt")
+          (cols "cnew" digestLimbs))
+    (hinsLen : ins.length = 12) :
+    ((List.range 12).map fun i => w "perm" s!"in_{i}" k) =
+      evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5T 0) ins ∧
+    evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5T 0) outs =
+      limbsToList (poseidonHash (evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5T 0) ins)) := by
+  have hp : p61 = 2287828610704211969 := rfl
+  let hashBus := D5.linmemBuses[0]
+  have hbus : linmemBusSat D5 pub w hashBus = true := h.2.2.1 hashBus List.mem_cons_self
+  have hkShift : k < 1 <<< turnExt5PermT.logRows := by show k < 32; omega
+  have hsel : evalEmitExpr (evalEmitColAt (d := D5) pub w turnExt5PermT k) (.col "sel_io") = Fp61.ofNat 1 := by
+    simp only [evalEmitExpr, evalEmitColAt_permExt5_sel_io (d := D5) pub w (permT := turnExt5PermT) rfl hkShift,
+      turnIoRows, hk, ↓reduceIte]
+  obtain ⟨pushT, hpm, hpo, t', ht', r', hr', hm', heq⟩ :=
+    linmemBus_pop_pushed hbus (popT := ioPop "perm")
+      (by simp [hashBus, D5, guardrailTurnExt5Descriptor]) rfl find_turnExt5_perm k hkShift hsel
+  have hpermOut := (permExt5_row_poseidon_both h (r := k) (by omega)).1
+  have hpopTup : evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5PermT k) (ioPop "perm").tuple =
+      [Fp61.ofNat k] ++ ((List.range 12).map fun i => w "perm" s!"in_{i}" k) ++
+        limbsToList (poseidonHash ((List.range 12).map fun i => w "perm" s!"in_{i}" k)) := by
+    simp only [ioPop, evalEmitTuple_append]
+    rw [hpermOut]
+    have hidx : evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5PermT k) [EmitExpr.col "idx"] = [Fp61.ofNat k] := by
+      simp [evalEmitTuple, evalEmitExpr, evalEmitColAt_permExt5_idx (d := D5) pub w (permT := turnExt5PermT) rfl k]
+    have hins : evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5PermT k) (cols "in" poseidonRate) =
+        (List.range 12).map fun i => w "perm" s!"in_{i}" k := by
+      unfold cols names poseidonRate evalEmitTuple
+      rw [List.map_map, List.map_map]
+      apply List.map_congr_left
+      intro i hi
+      exact evalEmitColAt_permExt5_in (d := D5) pub w (permT := turnExt5PermT) rfl k (List.mem_range.mp hi)
+    rw [hidx, hins]
+  rw [hpopTup] at heq
+  simp only [hashBus, D5, guardrailTurnExt5Descriptor, List.getElem_cons_zero, List.mem_cons,
+    List.not_mem_nil, or_false] at hpm
+  have hmatch : pushT = ioPush "turn" "on" k ins outs := by
+    rcases hpm with rfl | rfl | rfl | rfl | rfl
+    · rcases hterm with h0 | h1 | h2 | h3
+      · exact h0.symm
+      · exfalso; have hk0 : Fp61.ofNat k = Fp61.ofNat 0 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk0; subst this; simp [ioPush] at h1
+      · exfalso; have hk0 : Fp61.ofNat k = Fp61.ofNat 0 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk0; subst this; simp [ioPush] at h2
+      · exfalso; have hk0 : Fp61.ofNat k = Fp61.ofNat 0 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk0; subst this; simp [ioPush] at h3
+    · rcases hterm with h0 | h1 | h2 | h3
+      · exfalso; have hk1 : Fp61.ofNat k = Fp61.ofNat 1 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk1; subst this; simp [ioPush] at h0
+      · exact h1.symm
+      · exfalso; have hk1 : Fp61.ofNat k = Fp61.ofNat 1 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk1; subst this; simp [ioPush] at h2
+      · exfalso; have hk1 : Fp61.ofNat k = Fp61.ofNat 1 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk1; subst this; simp [ioPush] at h3
+    · rcases hterm with h0 | h1 | h2 | h3
+      · exfalso; have hk2 : Fp61.ofNat k = Fp61.ofNat 2 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk2; subst this; simp [ioPush] at h0
+      · exfalso; have hk2 : Fp61.ofNat k = Fp61.ofNat 2 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk2; subst this; simp [ioPush] at h1
+      · exact h2.symm
+      · exfalso; have hk2 : Fp61.ofNat k = Fp61.ofNat 2 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk2; subst this; simp [ioPush] at h3
+    · rcases hterm with h0 | h1 | h2 | h3
+      · exfalso; have hk3 : Fp61.ofNat k = Fp61.ofNat 3 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk3; subst this; simp [ioPush] at h0
+      · exfalso; have hk3 : Fp61.ofNat k = Fp61.ofNat 3 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk3; subst this; simp [ioPush] at h1
+      · exfalso; have hk3 : Fp61.ofNat k = Fp61.ofNat 3 := List.head_eq_of_cons_eq heq
+        have := ofNat_inj (by omega) (by omega) hk3; subst this; simp [ioPush] at h2
+      · exact h3.symm
+    · simp [ioPop] at hpo
+  rw [hmatch] at ht' hm' heq
+  have htEq : t' = turnExt5T := Option.some.inj (ht'.symm.trans find_turnExt5)
+  subst htEq
+  have hr0 : r' = 0 := evalEmitColAt_turnExt5_on pub w (by show r' < 2; exact hr') hm'
+  subst hr0
+  simp only [ioPush, evalEmitTuple_append] at heq
+  have hcons : ([Fp61.ofNat k] ++ ((List.range 12).map fun i => w "perm" s!"in_{i}" k)) ++
+      limbsToList (poseidonHash ((List.range 12).map fun i => w "perm" s!"in_{i}" k)) =
+      ([Fp61.ofNat k] ++ evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5T 0) ins) ++
+      evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5T 0) outs := heq
+  simp only [List.cons_append, List.nil_append, List.cons.injEq] at hcons
+  obtain ⟨_, htail⟩ := hcons
+  obtain ⟨hinsEq, houtsEq⟩ := append12_inj (by simp) (by simp [evalEmitTuple, hinsLen]) htail
+  exact ⟨hinsEq, by rw [← houtsEq, hinsEq]⟩
+
+/-- **`slope_hi` bus extraction.** Binds `turn.slope_4` to the 5th output limb `state[4]` of
+    permutation row `2`. -/
+theorem turnExt5_slope_hi {pub w : TableAssignment} (h : Sat D5 pub w) :
+    w "turn" "slope_4" 0 =
+      (poseidonHash5 ((List.range 12).map fun i => w "perm" s!"in_{i}" 2)).c4 := by
+  let slopeBus := D5.linmemBuses[1]
+  have hbus : linmemBusSat D5 pub w slopeBus = true :=
+    h.2.2.1 slopeBus (List.mem_cons_of_mem _ List.mem_cons_self)
+  have hsel : evalEmitExpr (evalEmitColAt (d := D5) pub w turnExt5PermT 2) (.col "sel_slope") = Fp61.ofNat 1 := by
+    have h1 := evalEmitColAt_permExt5_sel_slope (d := D5) pub w (permT := turnExt5PermT) rfl (r := 2) (by decide)
+    have hc : 2 ≤ 2 ∧ 2 < 3 := by decide
+    simpa only [evalEmitExpr, hc, and_self, ↓reduceIte] using h1
+  obtain ⟨pushT, hpm, hpo, t', ht', r', hr', hm', heq⟩ :=
+    linmemBus_pop_pushed hbus
+      (popT := { op := "pop", table := "perm", multiplicity := .col "sel_slope",
+                 tuple := [EmitExpr.col "idx", outputExpr4] })
+      (by simp [slopeBus, D5, guardrailTurnExt5Descriptor]) rfl find_turnExt5_perm 2 (by decide) hsel
+  simp only [slopeBus, D5, guardrailTurnExt5Descriptor, List.getElem_cons_succ, List.getElem_cons_zero,
+    List.mem_cons, List.not_mem_nil, or_false] at hpm
+  rcases hpm with rfl | rfl
+  · have htEq : t' = turnExt5T := Option.some.inj (ht'.symm.trans find_turnExt5)
+    subst htEq
+    have hr0 : r' = 0 := evalEmitColAt_turnExt5_on pub w (by show r' < 2; exact hr') hm'
+    subst hr0
+    have hpop4 := (permExt5_row_poseidon_both h (r := 2) (by decide)).2
+    simp only [evalEmitTuple, List.map_cons, List.map_nil, evalEmitExpr,
+      evalEmitColAt_permExt5_idx (d := D5) pub w (permT := turnExt5PermT) rfl 2,
+      evalEmitColAt_turnExt5_com pub w (c := "slope_4") (by decide),
+      List.cons.injEq, and_true] at heq
+    rw [← heq.2]
+    exact hpop4
+  · simp at hpo
+
+/-- **`ext5MulCoordExpr` evaluates to the exact coordinates of `Ext5.mul` mod `X^5 - X - 5`.** -/
+theorem evalEmitExpr_ext5MulCoordExpr (envF : String → Fp61) :
+    let s : Ext5 := ⟨envF "slope_0", envF "slope_1", envF "slope_2", envF "slope_3", envF "slope_4"⟩
+    let x : Ext5 := ⟨envF "x_0", envF "x_1", envF "x_2", envF "x_3", envF "x_4"⟩
+    evalEmitExpr envF (ext5MulCoordExpr "slope" "x" 0) = (Ext5.mul s x).c0 ∧
+    evalEmitExpr envF (ext5MulCoordExpr "slope" "x" 1) = (Ext5.mul s x).c1 ∧
+    evalEmitExpr envF (ext5MulCoordExpr "slope" "x" 2) = (Ext5.mul s x).c2 ∧
+    evalEmitExpr envF (ext5MulCoordExpr "slope" "x" 3) = (Ext5.mul s x).c3 ∧
+    evalEmitExpr envF (ext5MulCoordExpr "slope" "x" 4) = (Ext5.mul s x).c4 := by
+  have e0 : ext5MulCoordExpr "slope" "x" 0 =
+      .add [.mul [.col "slope_0", .col "x_0"],
+        .mul [.const 5, .add [
+          .mul [.col "slope_1", .col "x_4"], .mul [.col "slope_2", .col "x_3"],
+          .mul [.col "slope_3", .col "x_2"], .mul [.col "slope_4", .col "x_1"]]]] := by decide
+  have e1 : ext5MulCoordExpr "slope" "x" 1 =
+      .add [.mul [.col "slope_0", .col "x_1"], .mul [.col "slope_1", .col "x_0"],
+        .mul [.col "slope_1", .col "x_4"], .mul [.col "slope_2", .col "x_3"],
+        .mul [.col "slope_3", .col "x_2"], .mul [.col "slope_4", .col "x_1"],
+        .mul [.const 5, .add [
+          .mul [.col "slope_2", .col "x_4"], .mul [.col "slope_3", .col "x_3"],
+          .mul [.col "slope_4", .col "x_2"]]]] := by decide
+  have e2 : ext5MulCoordExpr "slope" "x" 2 =
+      .add [.mul [.col "slope_0", .col "x_2"], .mul [.col "slope_1", .col "x_1"],
+        .mul [.col "slope_2", .col "x_0"],
+        .mul [.col "slope_2", .col "x_4"], .mul [.col "slope_3", .col "x_3"],
+        .mul [.col "slope_4", .col "x_2"],
+        .mul [.const 5, .add [
+          .mul [.col "slope_3", .col "x_4"], .mul [.col "slope_4", .col "x_3"]]]] := by decide
+  have e3 : ext5MulCoordExpr "slope" "x" 3 =
+      .add [.mul [.col "slope_0", .col "x_3"], .mul [.col "slope_1", .col "x_2"],
+        .mul [.col "slope_2", .col "x_1"], .mul [.col "slope_3", .col "x_0"],
+        .mul [.col "slope_3", .col "x_4"], .mul [.col "slope_4", .col "x_3"],
+        .mul [.const 5, .mul [.col "slope_4", .col "x_4"]]] := by decide
+  have e4 : ext5MulCoordExpr "slope" "x" 4 =
+      .add [.mul [.col "slope_0", .col "x_4"], .mul [.col "slope_1", .col "x_3"],
+        .mul [.col "slope_2", .col "x_2"], .mul [.col "slope_3", .col "x_1"],
+        .mul [.col "slope_4", .col "x_0"], .mul [.col "slope_4", .col "x_4"]] := by decide
+  dsimp only
+  rw [e0, e1, e2, e3, e4]
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;>
+  · simp only [evalEmitExpr, evalEmitAdd, evalEmitMul, Ext5.mul, Ext5.actCoeffs, Ext5.toCoeffs,
+      Ext5.scale, Ext5.shiftX, Ext5.add, Ext5.zero]
+    field_alg
+
+/-- **`slash_line_0..4` gates on `guardrailTurnExt5Descriptor`.** On row `0` of `"turn"`, the
+    public 5-limb tag equals `embedBaseExt5 base + slope * x` in `Ext5 = Fp61[X] / (X^5 - X - 5)`. -/
+theorem guardrailTurnExt5_slashLine {pub w : TableAssignment}
+    (h : Sat guardrailTurnExt5Descriptor pub w) :
+    decodePubExt5 pub "tag" =
+      slashTagExt5 (decodeState w).slashBase (decodeWExt5 w "slope") (decodePubExt5 pub "x") := by
+  let envF := evalEmitColAt (d := D5) pub w turnExt5T 0
+  have hgate : ∀ g ∈ turnExt5Gates, evalEmitExpr envF g.expr = Fp61.ofNat 0 := by
+    intro g hg
+    have ht : g.table = "turn" := eq_of_beq (List.all_eq_true.mp turnExt5Gates_table g hg)
+    have hsat := h.1 g (List.mem_append_left _ (List.mem_append_left _ hg))
+    unfold polyGateSat at hsat
+    rw [ht, find_turnExt5] at hsat
+    exact eq_of_beq (List.all_eq_true.mp hsat 0 (by decide))
+  have hsMem : ∀ j < 4, eqGate s!"slash_line_{j}" "turn" (.col s!"tag_{j}")
+      (.add [.col s!"base_{j}", ext5MulCoordExpr "slope" "x" j]) ∈ turnExt5Gates := by
+    intro j hj
+    unfold turnExt5Gates
+    exact List.mem_append_left _ (List.mem_append_right _ (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩))
+  have hs4Mem : eqGate "slash_line_4" "turn" (.col "tag_4") (ext5MulCoordExpr "slope" "x" 4) ∈ turnExt5Gates := by
+    unfold turnExt5Gates
+    exact List.mem_append_right _ List.mem_cons_self
+  have hcoord := evalEmitExpr_ext5MulCoordExpr envF
+  have hsEq : (⟨envF "slope_0", envF "slope_1", envF "slope_2", envF "slope_3", envF "slope_4"⟩ : Ext5) =
+      decodeWExt5 w "slope" := by
+    unfold decodeWExt5
+    have s0 : envF "slope_0" = w "turn" "slope_0" 0 := evalEmitColAt_turnExt5_com pub w (by decide)
+    have s1 : envF "slope_1" = w "turn" "slope_1" 0 := evalEmitColAt_turnExt5_com pub w (by decide)
+    have s2 : envF "slope_2" = w "turn" "slope_2" 0 := evalEmitColAt_turnExt5_com pub w (by decide)
+    have s3 : envF "slope_3" = w "turn" "slope_3" 0 := evalEmitColAt_turnExt5_com pub w (by decide)
+    have s4 : envF "slope_4" = w "turn" "slope_4" 0 := evalEmitColAt_turnExt5_com pub w (by decide)
+    rw [s0, s1, s2, s3, s4]; rfl
+  have hxEq : (⟨envF "x_0", envF "x_1", envF "x_2", envF "x_3", envF "x_4"⟩ : Ext5) =
+      decodePubExt5 pub "x" := by
+    unfold decodePubExt5
+    have x0 : envF "x_0" = pub "turn" "x_0" 0 := evalEmitColAt_turnExt5_pub pub w (by decide)
+    have x1 : envF "x_1" = pub "turn" "x_1" 0 := evalEmitColAt_turnExt5_pub pub w (by decide)
+    have x2 : envF "x_2" = pub "turn" "x_2" 0 := evalEmitColAt_turnExt5_pub pub w (by decide)
+    have x3 : envF "x_3" = pub "turn" "x_3" 0 := evalEmitColAt_turnExt5_pub pub w (by decide)
+    have x4 : envF "x_4" = pub "turn" "x_4" 0 := evalEmitColAt_turnExt5_pub pub w (by decide)
+    rw [x0, x1, x2, x3, x4]; rfl
+  dsimp only at hcoord
+  rw [hsEq, hxEq] at hcoord
+  have hg0 := hgate _ (hsMem 0 (by decide))
+  have hg1 := hgate _ (hsMem 1 (by decide))
+  have hg2 := hgate _ (hsMem 2 (by decide))
+  have hg3 := hgate _ (hsMem 3 (by decide))
+  have hg4 := hgate _ hs4Mem
+  simp only [eqGate, evalEmitExpr, evalEmitAdd, LawfulCommRing.add_zero] at hg0 hg1 hg2 hg3 hg4
+  have e0 := LawfulCommRing.eq_of_sub_eq_zero hg0
+  have e1 := LawfulCommRing.eq_of_sub_eq_zero hg1
+  have e2 := LawfulCommRing.eq_of_sub_eq_zero hg2
+  have e3 := LawfulCommRing.eq_of_sub_eq_zero hg3
+  have e4 := LawfulCommRing.eq_of_sub_eq_zero hg4
+  have t0 : envF "tag_0" = pub "turn" "tag_0" 0 := evalEmitColAt_turnExt5_pub pub w (by decide)
+  have t1 : envF "tag_1" = pub "turn" "tag_1" 0 := evalEmitColAt_turnExt5_pub pub w (by decide)
+  have t2 : envF "tag_2" = pub "turn" "tag_2" 0 := evalEmitColAt_turnExt5_pub pub w (by decide)
+  have t3 : envF "tag_3" = pub "turn" "tag_3" 0 := evalEmitColAt_turnExt5_pub pub w (by decide)
+  have t4 : envF "tag_4" = pub "turn" "tag_4" 0 := evalEmitColAt_turnExt5_pub pub w (by decide)
+  have b0 : envF "base_0" = w "turn" "base_0" 0 := evalEmitColAt_turnExt5_com pub w (by decide)
+  have b1 : envF "base_1" = w "turn" "base_1" 0 := evalEmitColAt_turnExt5_com pub w (by decide)
+  have b2 : envF "base_2" = w "turn" "base_2" 0 := evalEmitColAt_turnExt5_com pub w (by decide)
+  have b3 : envF "base_3" = w "turn" "base_3" 0 := evalEmitColAt_turnExt5_com pub w (by decide)
+  rw [show s!"tag_{0}" = "tag_0" by decide, show s!"base_{0}" = "base_0" by decide, t0, b0, hcoord.1] at e0
+  rw [show s!"tag_{1}" = "tag_1" by decide, show s!"base_{1}" = "base_1" by decide, t1, b1, hcoord.2.1] at e1
+  rw [show s!"tag_{2}" = "tag_2" by decide, show s!"base_{2}" = "base_2" by decide, t2, b2, hcoord.2.2.1] at e2
+  rw [show s!"tag_{3}" = "tag_3" by decide, show s!"base_{3}" = "base_3" by decide, t3, b3, hcoord.2.2.2.1] at e3
+  rw [t4, hcoord.2.2.2.2] at e4
+  apply Ext5.ext
+  · exact e0
+  · exact e1
+  · exact e2
+  · exact e3
+  · show pub "turn" "tag_4" 0 = CommRingOps.add Fp61.zero _
+    rw [e4]; exact (LawfulCommRing.zero_add _).symm
+
+/-- **`hash_io`, `slope_hi`, and `slash_line_0..4` on `guardrailTurnExt5Descriptor`.** -/
+theorem guardrailTurnExt5_hashes {pub w : TableAssignment}
+    (h : Sat guardrailTurnExt5Descriptor pub w) :
+    decodeCold w = commitment poseidonHash (decodeState w) (decodeSalt w) ∧
+    decodePubLimbs pub "nul" = nullifier poseidonHash (decodeState w).slashBase (decodeState w).epoch ∧
+    decodeWExt5 w "slope" = slopeExt5 (decodeState w).slashBase (decodeState w).epoch ∧
+    decodePubLimbs pub "cnew" = poseidonHash
+      [Fp61.ofNat 1,
+       CommRingOps.add (w "turn" "epoch" 0) (Fp61.ofNat 1),
+       CommRingOps.add (w "turn" "spend" 0) (pub "turn" "cost" 0),
+       w "turn" "ef_n" 0, w "turn" "es_n" 0, Fp61.ofNat (decodeState w).capMask,
+       (decodeState w).slashBase.l0, (decodeState w).slashBase.l1,
+       (decodeState w).slashBase.l2, (decodeState w).slashBase.l3,
+       (decodeNextSalt w).1, (decodeNextSalt w).2] ∧
+    decodePubExt5 pub "tag" =
+      slashTagExt5 (decodeState w).slashBase
+        (slopeExt5 (decodeState w).slashBase (decodeState w).epoch)
+        (decodePubExt5 pub "x") := by
+  obtain ⟨_, h0⟩ := turnExt5_perm_io_row h (k := 0) (by decide) (Or.inl rfl) (by decide)
+  obtain ⟨_, h1⟩ := turnExt5_perm_io_row h (k := 1) (by decide) (Or.inr (Or.inl rfl)) (by decide)
+  obtain ⟨h2in, h2out⟩ := turnExt5_perm_io_row h (k := 2) (by decide) (Or.inr (Or.inr (Or.inl rfl))) (by decide)
+  obtain ⟨_, h3⟩ := turnExt5_perm_io_row h (k := 3) (by decide) (Or.inr (Or.inr (Or.inr rfl))) (by decide)
+  have hslope4 := turnExt5_slope_hi h
+  have hslash := guardrailTurnExt5_slashLine h
+  have envW (c : String) (hc : c ∈ turnExt5CommittedColumns := by decide) :
+      evalEmitColAt (d := D5) pub w turnExt5T 0 c = w "turn" c 0 := evalEmitColAt_turnExt5_com pub w hc
+  have envP (c : String) (hc : c ∈ turnExt5PublicColumns := by decide) :
+      evalEmitColAt (d := D5) pub w turnExt5T 0 c = pub "turn" c 0 := evalEmitColAt_turnExt5_pub pub w hc
+  have h2keyed : evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5T 0) (keyedInputs domSlope) =
+      keyedInput domSlope (decodeState w).slashBase (decodeState w).epoch := by
+    unfold keyedInputs keyedInput
+    rw [cols_base, zeros6_eq]
+    simp only [domSlope, List.cons_append, List.nil_append, evalEmitTuple, List.map, evalEmitExpr,
+      envW "epoch", envW "base_0", envW "base_1", envW "base_2", envW "base_3",
+      decodeState, ofNat_val_self, zero_eq_ofNat]
+  have hslopeFull : decodeWExt5 w "slope" = slopeExt5 (decodeState w).slashBase (decodeState w).epoch := by
+    rw [show cols "slope" secretLimbs = cols "slope" 4 from rfl,
+      evalCols4_turnExt5_com pub w "slope" "slope_0" "slope_1" "slope_2" "slope_3", h2keyed] at h2out
+    have h4limbs : decodeWLimbs w "slope" = poseidonHash (keyedInput domSlope (decodeState w).slashBase (decodeState w).epoch) :=
+      limbsToList_inj h2out
+    rw [h2in, h2keyed] at hslope4
+    unfold decodeWExt5 slopeExt5
+    have h0' := congrArg Limbs4.l0 h4limbs
+    have h1' := congrArg Limbs4.l1 h4limbs
+    have h2' := congrArg Limbs4.l2 h4limbs
+    have h3' := congrArg Limbs4.l3 h4limbs
+    apply Ext5.ext
+    · exact h0'
+    · exact h1'
+    · exact h2'
+    · exact h3'
+    · exact hslope4
+  refine ⟨limbsToList_inj ?_, limbsToList_inj ?_, hslopeFull, limbsToList_inj ?_, by rw [hslash, hslopeFull]⟩
+  · rw [show cols "cold" digestLimbs = cols "cold" 4 from rfl,
+      evalCols4_turnExt5_com pub w "cold" "cold_0" "cold_1" "cold_2" "cold_3"] at h0
+    rw [h0]
+    apply congrArg limbsToList; apply congrArg poseidonHash
+    unfold stateInputs commitInput; rw [cols_base, cols_salt]
+    simp only [domState, List.cons_append, List.nil_append, evalEmitTuple, List.map, evalEmitExpr,
+      envW "epoch", envW "spend", envW "ef", envW "es", envW "cap",
+      envW "base_0", envW "base_1", envW "base_2", envW "base_3",
+      envW "salt_0", envW "salt_1", decodeState, decodeSalt, ofNat_val_self]
+  · rw [show cols "nul" digestLimbs = cols "nul" 4 from rfl,
+      evalCols4_turnExt5_pub pub w "nul" "nul_0" "nul_1" "nul_2" "nul_3"] at h1
+    rw [h1]
+    apply congrArg limbsToList; apply congrArg poseidonHash
+    unfold keyedInputs keyedInput; rw [cols_base, zeros6_eq]
+    simp only [domNullifier, List.cons_append, List.nil_append, evalEmitTuple, List.map, evalEmitExpr,
+      envW "epoch", envW "base_0", envW "base_1", envW "base_2", envW "base_3",
+      decodeState, ofNat_val_self, zero_eq_ofNat]
+  · rw [show cols "cnew" digestLimbs = cols "cnew" 4 from rfl,
+      evalCols4_turnExt5_pub pub w "cnew" "cnew_0" "cnew_1" "cnew_2" "cnew_3"] at h3
+    rw [h3]
+    apply congrArg limbsToList; apply congrArg poseidonHash
+    unfold stateInputs; rw [cols_base, cols_nsalt]
+    simp only [domState, List.cons_append, List.nil_append, evalEmitTuple, List.map, evalEmitExpr,
+      evalEmitAdd, envW "epoch", envW "spend", envP "cost", envW "ef_n", envW "es_n", envW "cap",
+      envW "base_0", envW "base_1", envW "base_2", envW "base_3",
+      envW "nsalt_0", envW "nsalt_1", decodeState, decodeNextSalt, ofNat_val_self, LawfulCommRing.add_zero]
+
+theorem guardrailTurnExt5_cnew_eq_commitment {pub w : TableAssignment} {tool : Nat} {S' : State}
+    (hstep : step (decodePolicy pub) (decodeState w) (pubNat pub "score") (pubNat pub "cost") tool = some S')
+    (hef : w "turn" "ef_n" 0 = Fp61.ofNat S'.ewmaFast)
+    (hes : w "turn" "es_n" 0 = Fp61.ofNat S'.ewmaSlow)
+    (hsp : (decodeWitness pub w).spendN = Fp61.ofNat S'.spend)
+    (hep : (decodeWitness pub w).epochN = Fp61.ofNat S'.epoch)
+    (h : Sat guardrailTurnExt5Descriptor pub w) :
+    decodePubLimbs pub "cnew" = commitment poseidonHash S' (decodeNextSalt w) := by
+  have hcnew := (guardrailTurnExt5_hashes h).2.2.2.1
+  unfold step at hstep
+  split at hstep
+  · have hS' := Option.some.inj hstep
+    have hcap : (decodeState w).capMask = S'.capMask := by rw [← hS']
+    have hbase : (decodeState w).slashBase = S'.slashBase := by rw [← hS']
+    have hep' : CommRingOps.add (w "turn" "epoch" 0) (Fp61.ofNat 1) = Fp61.ofNat S'.epoch := by
+      rw [← one_eq_ofNat]; exact hep
+    have hsp' : CommRingOps.add (w "turn" "spend" 0) (pub "turn" "cost" 0) = Fp61.ofNat S'.spend := hsp
+    rw [hcnew]; unfold commitment commitInput; apply congrArg poseidonHash
+    rw [hep', hsp', hef, hes, hcap, hbase]
+  · cases hstep
+
+/-! ### Depth-20 Merkle chain on `guardrailTurnExt5Descriptor` -/
+
+theorem merkleExt5_row_gates {pub w : TableAssignment} (h : Sat D5 pub w) {k : Nat} (hk : k < 20) :
+    let r := 4 + k
+    let left := if w "perm" "dir" r = Fp61.one then permSib w r else permCur w r
+    let right := if w "perm" "dir" r = Fp61.one then permCur w r else permSib w r
+    (w "perm" "dir" r = Fp61.zero ∨ w "perm" "dir" r = Fp61.one) ∧
+    (List.range 12).map (fun i => w "perm" s!"in_{i}" r) = merkleNodeInput left right ∧
+    permOut w r = merkleNode poseidonHash left right := by
+  dsimp only
+  let r := 4 + k
+  have hrShift : r < 1 <<< turnExt5PermT.logRows := by show 4 + k < 32; omega
+  let penv := evalEmitColAt (d := D5) pub w turnExt5PermT r
+  have hisM : penv "is_merkle" = Fp61.one := by
+    have h1 := evalEmitColAt_permExt5_is_merkle (d := D5) pub w (permT := turnExt5PermT)
+      (by decide : treeDepth ≠ 0) rfl hrShift
+    have hcond : turnIoRows ≤ r ∧ r < turnIoRows + treeDepth := by unfold turnIoRows treeDepth; omega
+    have h1' : penv "is_merkle" = Fp61.ofNat 1 := by simpa only [penv, hcond, and_self, ↓reduceIte] using h1
+    exact h1'.trans (by decide : Fp61.ofNat 1 = Fp61.one)
+  have merkleGates_table : ∀ g ∈ merkleGates "perm", g.table = "perm" := by
+    intro g hg; unfold merkleGates at hg
+    simp only [List.mem_append, List.mem_cons, List.not_mem_nil, or_false, List.mem_map] at hg
+    rcases hg with (((rfl | rfl) | ⟨_, _, rfl⟩) | ⟨_, _, rfl⟩) | ⟨_, _, rfl⟩ <;> rfl
+  have hgate : ∀ g ∈ merkleGates "perm", evalEmitExpr penv g.expr = Fp61.zero := by
+    intro g hg
+    have hsat := h.1 g (List.mem_append_right _ hg)
+    unfold polyGateSat at hsat
+    rw [merkleGates_table g hg, find_turnExt5_perm] at hsat
+    exact eq_of_beq (List.all_eq_true.mp hsat r (List.mem_range.mpr hrShift))
+  have hselZero : ∀ e : EmitExpr,
+      evalEmitExpr penv (.mul [.col "is_merkle", e]) = Fp61.zero → evalEmitExpr penv e = Fp61.zero := by
+    intro e he; simp only [evalEmitExpr, evalEmitMul, hisM] at he
+    change CommRingOps.mul CommRingOps.one (CommRingOps.mul (evalEmitExpr penv e) CommRingOps.one) =
+      CommRingOps.zero at he
+    rw [LawfulCommRing.one_mul, LawfulCommRing.mul_one] at he; exact he
+  have hdirCol : penv "dir" = w "perm" "dir" r :=
+    evalEmitColAt_permExt5_merkle_col (d := D5) pub w (permT := turnExt5PermT) (by decide) rfl r (by decide)
+  have hinCol : ∀ i < 12, penv s!"in_{i}" = w "perm" s!"in_{i}" r :=
+    fun i hi => evalEmitColAt_permExt5_in (d := D5) pub w (permT := turnExt5PermT) rfl r hi
+  have hcurCol : ∀ j < 4, penv s!"cur_{j}" = w "perm" s!"cur_{j}" r := by
+    intro j hj; refine evalEmitColAt_permExt5_merkle_col (d := D5) pub w (permT := turnExt5PermT) (by decide) rfl r ?_
+    have : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
+    rcases this with rfl | rfl | rfl | rfl <;> decide
+  have hsibCol : ∀ j < 4, penv s!"sib_{j}" = w "perm" s!"sib_{j}" r := by
+    intro j hj; refine evalEmitColAt_permExt5_merkle_col (d := D5) pub w (permT := turnExt5PermT) (by decide) rfl r ?_
+    have : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
+    rcases this with rfl | rfl | rfl | rfl <;> decide
+  have hdirBool : w "perm" "dir" r = Fp61.zero ∨ w "perm" "dir" r = Fp61.one := by
+    have hb := hgate (mkBoolGate "bool_dir" "perm" "dir")
+      (by unfold merkleGates; exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ List.mem_cons_self)))
+    simp only [mkBoolGate, evalEmitExpr, evalEmitMul, hdirCol] at hb
+    rw [LawfulCommRing.mul_one] at hb
+    rcases LawfulIntegralDomain.mul_eq_zero _ _ hb with h0 | h1
+    · exact .inl h0
+    · exact .inr (LawfulCommRing.eq_of_sub_eq_zero h1).symm
+  have hdom : w "perm" s!"in_{0}" r = Fp61.ofNat domNode := by
+    have hin0 : penv "in_0" = w "perm" s!"in_{0}" r := by
+      have h0 := hinCol 0 (by decide)
+      have hs0 : s!"in_{0}" = "in_0" := by decide
+      rw [hs0] at h0 ⊢
+      exact h0
+    have hd := hselZero _ (hgate
+      { name := "merkle_dom", table := "perm", expr := .mul [.col "is_merkle", .sub (.col "in_0") (.const domNode)] }
+      (by unfold merkleGates; exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_cons_of_mem _ List.mem_cons_self)))))
+    simp only [evalEmitExpr, hin0] at hd; exact LawfulCommRing.eq_of_sub_eq_zero hd
+  have hleft : ∀ j < 4, w "perm" s!"in_{1 + j}" r =
+      if w "perm" "dir" r = Fp61.one then w "perm" s!"sib_{j}" r else w "perm" s!"cur_{j}" r := by
+    intro j hj
+    let pickExpr : EmitExpr := .add [.col s!"cur_{j}", .mul [.col "dir", .sub (.col s!"sib_{j}") (.col s!"cur_{j}")]]
+    have hl := hselZero _ (hgate
+      { name := s!"merkle_left_{j}", table := "perm",
+        expr := .mul [.col "is_merkle", .sub (.col s!"in_{1 + j}") pickExpr] }
+      (by unfold merkleGates
+          exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _
+            (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩)))))
+    simp only [pickExpr, evalEmitExpr, evalEmitAdd, evalEmitMul,
+      hinCol (1 + j) (by omega), hcurCol j hj, hsibCol j hj, hdirCol] at hl
+    have heq := LawfulCommRing.eq_of_sub_eq_zero hl
+    rw [LawfulCommRing.mul_one, LawfulCommRing.add_zero] at heq; rw [heq]
+    rcases hdirBool with h0 | h1
+    · rw [h0]
+      have hne : Fp61.zero ≠ Fp61.one := by decide
+      simp only [hne, ↓reduceIte]
+      change CommRingOps.add _ (CommRingOps.mul CommRingOps.zero _) = _
+      rw [LawfulCommRing.zero_mul, LawfulCommRing.add_zero]
+    · rw [h1]; simp only [↓reduceIte]
+      change CommRingOps.add _ (CommRingOps.mul CommRingOps.one _) = _
+      rw [LawfulCommRing.one_mul, LawfulCommRing.add_sub_cancel_left]
+  have hright : ∀ j < 4, w "perm" s!"in_{5 + j}" r =
+      if w "perm" "dir" r = Fp61.one then w "perm" s!"cur_{j}" r else w "perm" s!"sib_{j}" r := by
+    intro j hj
+    let pickExpr : EmitExpr := .add [.col s!"sib_{j}", .mul [.col "dir", .sub (.col s!"cur_{j}") (.col s!"sib_{j}")]]
+    have hrG := hselZero _ (hgate
+      { name := s!"merkle_right_{j}", table := "perm",
+        expr := .mul [.col "is_merkle", .sub (.col s!"in_{5 + j}") pickExpr] }
+      (by unfold merkleGates
+          exact List.mem_append_left _ (List.mem_append_right _
+            (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩))))
+    simp only [pickExpr, evalEmitExpr, evalEmitAdd, evalEmitMul,
+      hinCol (5 + j) (by omega), hcurCol j hj, hsibCol j hj, hdirCol] at hrG
+    have heq := LawfulCommRing.eq_of_sub_eq_zero hrG
+    rw [LawfulCommRing.mul_one, LawfulCommRing.add_zero] at heq; rw [heq]
+    rcases hdirBool with h0 | h1
+    · rw [h0]
+      have hne : Fp61.zero ≠ Fp61.one := by decide
+      simp only [hne, ↓reduceIte]
+      change CommRingOps.add _ (CommRingOps.mul CommRingOps.zero _) = _
+      rw [LawfulCommRing.zero_mul, LawfulCommRing.add_zero]
+    · rw [h1]; simp only [↓reduceIte]
+      change CommRingOps.add _ (CommRingOps.mul CommRingOps.one _) = _
+      rw [LawfulCommRing.one_mul, LawfulCommRing.add_sub_cancel_left]
+  have hpad : ∀ j < 3, w "perm" s!"in_{9 + j}" r = Fp61.zero := by
+    intro j hj
+    have hp := hselZero _ (hgate
+      { name := s!"merkle_pad_{j}", table := "perm", expr := .mul [.col "is_merkle", .col s!"in_{9 + j}"] }
+      (by unfold merkleGates; exact List.mem_append_right _ (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩)))
+    simpa only [evalEmitExpr, hinCol (9 + j) (by omega)] using hp
+  have hlist : (List.range 12).map (fun i => w "perm" s!"in_{i}" r) =
+      merkleNodeInput
+        (if w "perm" "dir" r = Fp61.one then permSib w r else permCur w r)
+        (if w "perm" "dir" r = Fp61.one then permCur w r else permSib w r) := by
+    have hr12 : List.range 12 =
+        [0, 1 + 0, 1 + 1, 1 + 2, 1 + 3, 5 + 0, 5 + 1, 5 + 2, 5 + 3, 9 + 0, 9 + 1, 9 + 2] := rfl
+    rw [hr12]; dsimp only [List.map]
+    rw [hdom, hleft 0 (by decide), hleft 1 (by decide), hleft 2 (by decide), hleft 3 (by decide),
+      hright 0 (by decide), hright 1 (by decide), hright 2 (by decide), hright 3 (by decide),
+      hpad 0 (by decide), hpad 1 (by decide), hpad 2 (by decide)]
+    have sc0 : s!"sib_{0}" = "sib_0" := by decide
+    have sc1 : s!"sib_{1}" = "sib_1" := by decide
+    have sc2 : s!"sib_{2}" = "sib_2" := by decide
+    have sc3 : s!"sib_{3}" = "sib_3" := by decide
+    have cc0 : s!"cur_{0}" = "cur_0" := by decide
+    have cc1 : s!"cur_{1}" = "cur_1" := by decide
+    have cc2 : s!"cur_{2}" = "cur_2" := by decide
+    have cc3 : s!"cur_{3}" = "cur_3" := by decide
+    rw [sc0, sc1, sc2, sc3, cc0, cc1, cc2, cc3]
+    by_cases hd1 : w "perm" "dir" r = Fp61.one <;> simp [hd1, merkleNodeInput, limbsToList, permCur, permSib]
+  exact ⟨hdirBool, hlist, by unfold permOut merkleNode; rw [hlist]⟩
+
+theorem guardrailTurnExt5_merkle {pub w : TableAssignment}
+    (h : Sat guardrailTurnExt5Descriptor pub w) : GuardrailMerklePath pub w := by
+  have hp : p61 = 2287828610704211969 := rfl
+  let merkleBus := D5.linmemBuses[2]
+  have hbus : linmemBusSat D5 pub w merkleBus = true :=
+    h.2.2.1 merkleBus (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self))
+  have hpush_shape : ∀ (pushT : EmitLinMemTerm) (t' : EmitTable) (r' : Nat),
+      pushT ∈ merkleBus.terms → pushT.op = "push" →
+      D5.tables.find? (fun t => t.name == pushT.table) = some t' →
+      r' < 1 <<< t'.logRows →
+      evalEmitExpr (evalEmitColAt (d := D5) pub w t' r') pushT.multiplicity = Fp61.ofNat 1 →
+      (t' = turnExt5T ∧ r' = 0 ∧
+        evalEmitTuple (evalEmitColAt (d := D5) pub w t' r') pushT.tuple =
+          [Fp61.ofNat 4] ++ limbsToList (decodeCold w)) ∨
+      (t' = turnExt5PermT ∧ 4 ≤ r' ∧ r' < 24 ∧
+        evalEmitTuple (evalEmitColAt (d := D5) pub w t' r') pushT.tuple =
+          [Fp61.ofNat (r' + 1)] ++ limbsToList (permOut w r')) := by
+    intro pushT t' r' hpm hpo ht' hr' hm'
+    simp only [merkleBus, D5, guardrailTurnExt5Descriptor, List.getElem_cons_succ, List.getElem_cons_zero,
+      List.mem_cons, List.not_mem_nil, or_false] at hpm
+    rcases hpm with rfl | rfl | rfl | rfl
+    · right
+      have htEq : t' = turnExt5PermT := Option.some.inj (ht'.symm.trans find_turnExt5_perm)
+      subst htEq
+      have hmCol := evalEmitColAt_permExt5_is_merkle (d := D5) pub w (permT := turnExt5PermT)
+        (by decide : treeDepth ≠ 0) rfl hr'
+      simp only [evalEmitExpr, hmCol, turnIoRows, treeDepth] at hm'
+      have hrange : 4 ≤ r' ∧ r' < 24 := by
+        by_cases hc : 4 ≤ r' ∧ r' < 4 + 20
+        · omega
+        · simp only [hc, ↓reduceIte] at hm'; exact absurd hm' (by decide)
+      have hpOut : evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5PermT r') outputExprs =
+          limbsToList (permOut w r') := (permExt5_row_poseidon_both h (r := r') (by omega)).1
+      refine ⟨rfl, hrange.1, hrange.2, ?_⟩
+      dsimp only; rw [evalEmitTuple_append, hpOut]
+      apply congrArg (· ++ limbsToList (permOut w r'))
+      simp only [evalEmitTuple, List.map_cons, List.map_nil, evalEmitExpr, evalEmitAdd,
+        evalEmitColAt_permExt5_idx (d := D5) pub w (permT := turnExt5PermT) rfl r',
+        LawfulCommRing.add_zero, ← Fp61.ofNat_add_ring]
+    · simp at hpo
+    · left
+      have htEq : t' = turnExt5T := Option.some.inj (ht'.symm.trans find_turnExt5)
+      subst htEq
+      have hr0 : r' = 0 := evalEmitColAt_turnExt5_on pub w (by show r' < 2; exact hr') hm'
+      subst hr0
+      refine ⟨rfl, rfl, ?_⟩
+      simp only [evalEmitTuple_append, turnIoRows]
+      rw [show cols "cold" digestLimbs = cols "cold" 4 from rfl,
+        evalCols4_turnExt5_com pub w "cold" "cold_0" "cold_1" "cold_2" "cold_3"]
+      rfl
+    · simp at hpo
+  have hperm_pop : ∀ k < 20,
+      ∃ pushT ∈ merkleBus.terms, pushT.op = "push" ∧
+        ∃ t', D5.tables.find? (fun t => t.name == pushT.table) = some t' ∧
+          ∃ r', r' < 1 <<< t'.logRows ∧
+            evalEmitExpr (evalEmitColAt (d := D5) pub w t' r') pushT.multiplicity = Fp61.ofNat 1 ∧
+            [Fp61.ofNat (4 + k)] ++ limbsToList (permCur w (4 + k)) =
+              evalEmitTuple (evalEmitColAt (d := D5) pub w t' r') pushT.tuple := by
+    intro k hk
+    let r := 4 + k
+    have hrShift : r < 1 <<< turnExt5PermT.logRows := by show 4 + k < 32; omega
+    have hisM : evalEmitExpr (evalEmitColAt (d := D5) pub w turnExt5PermT r) (.col "is_merkle") = Fp61.ofNat 1 := by
+      have h1 := evalEmitColAt_permExt5_is_merkle (d := D5) pub w (permT := turnExt5PermT) (by decide) rfl hrShift
+      have hc : turnIoRows ≤ r ∧ r < turnIoRows + treeDepth := by unfold turnIoRows treeDepth; omega
+      simpa only [evalEmitExpr, hc, and_self, ↓reduceIte] using h1
+    obtain ⟨pushT, hpm, hpo, t', ht', r', hr', hm', heq⟩ :=
+      linmemBus_pop_pushed hbus
+        (popT := { op := "pop", table := "perm", multiplicity := .col "is_merkle",
+                   tuple := [EmitExpr.col "idx"] ++ cols "cur" digestLimbs })
+        (by simp [merkleBus, D5, guardrailTurnExt5Descriptor]) rfl find_turnExt5_perm r hrShift hisM
+    have hpopEq : evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5PermT r)
+        ([EmitExpr.col "idx"] ++ cols "cur" digestLimbs) =
+        [Fp61.ofNat r] ++ limbsToList (permCur w r) := by
+      rw [cols_cur]
+      simp only [List.cons_append, List.nil_append, evalEmitTuple, List.map, evalEmitExpr,
+        evalEmitColAt_permExt5_idx (d := D5) pub w (permT := turnExt5PermT) rfl r,
+        evalEmitColAt_permExt5_merkle_col (d := D5) pub w (permT := turnExt5PermT) (by decide) rfl r (c := "cur_0") (by decide),
+        evalEmitColAt_permExt5_merkle_col (d := D5) pub w (permT := turnExt5PermT) (by decide) rfl r (c := "cur_1") (by decide),
+        evalEmitColAt_permExt5_merkle_col (d := D5) pub w (permT := turnExt5PermT) (by decide) rfl r (c := "cur_2") (by decide),
+        evalEmitColAt_permExt5_merkle_col (d := D5) pub w (permT := turnExt5PermT) (by decide) rfl r (c := "cur_3") (by decide),
+        permCur, limbsToList]
+      rfl
+    dsimp only at heq; rw [hpopEq] at heq
+    exact ⟨pushT, hpm, hpo, t', ht', r', hr', hm', heq⟩
+  refine { start_eq := ?_, step_valid := fun k hk => merkleExt5_row_gates h hk, chain_eq := ?_, root_eq := ?_ }
+  · obtain ⟨pushT, hpm, hpo, t', ht', r', hr', hm', heq⟩ := hperm_pop 0 (by decide)
+    rcases hpush_shape pushT t' r' hpm hpo ht' hr' hm' with ⟨_, _, hpEq⟩ | ⟨_, hlo, hhi, hpEq⟩
+    · rw [hpEq] at heq; exact limbsToList_inj (List.cons.inj heq).2
+    · rw [hpEq] at heq; have htag := ofNat_inj (by omega) (by omega) (List.cons.inj heq).1; omega
+  · intro k hk
+    obtain ⟨pushT, hpm, hpo, t', ht', r', hr', hm', heq⟩ := hperm_pop (k + 1) (by omega)
+    rcases hpush_shape pushT t' r' hpm hpo ht' hr' hm' with ⟨_, _, hpEq⟩ | ⟨_, hlo, hhi, hpEq⟩
+    · rw [hpEq] at heq; have htag := ofNat_inj (by omega) (by omega) (List.cons.inj heq).1; omega
+    · rw [hpEq] at heq
+      have htag := ofNat_inj (by omega) (by omega) (List.cons.inj heq).1
+      have hrEq : r' = 4 + k := by omega
+      subst hrEq
+      exact limbsToList_inj (List.cons.inj heq).2
+  · obtain ⟨pushT, hpm, hpo, t', ht', r', hr', hm', heq⟩ :=
+      linmemBus_pop_pushed hbus
+        (popT := { op := "pop", table := "turn", multiplicity := .col "on",
+                   tuple := [EmitExpr.const (turnIoRows + treeDepth)] ++ cols "root" digestLimbs })
+        (by simp [merkleBus, D5, guardrailTurnExt5Descriptor]) rfl find_turnExt5 0 (by decide) rfl
+    have hpopEq : evalEmitTuple (evalEmitColAt (d := D5) pub w turnExt5T 0)
+        ([EmitExpr.const (turnIoRows + treeDepth)] ++ cols "root" digestLimbs) =
+        [Fp61.ofNat 24] ++ limbsToList (decodePubLimbs pub "root") := by
+      simp only [evalEmitTuple_append, turnIoRows, treeDepth]
+      rw [show cols "root" digestLimbs = cols "root" 4 from rfl,
+        evalCols4_turnExt5_pub pub w "root" "root_0" "root_1" "root_2" "root_3"]
+      rfl
+    dsimp only at heq; rw [hpopEq] at heq
+    rcases hpush_shape pushT t' r' hpm hpo ht' hr' hm' with ⟨_, _, hpEq⟩ | ⟨_, hlo, hhi, hpEq⟩
+    · rw [hpEq] at heq; have htag := ofNat_inj (by omega) (by omega) (List.cons.inj heq).1; omega
+    · rw [hpEq] at heq
+      have htag := ofNat_inj (by omega) (by omega) (List.cons.inj heq).1
+      have hrEq : r' = 23 := by omega
+      subst hrEq
+      exact (limbsToList_inj (List.cons.inj heq).2).symm
+
+theorem guardrailTurnExt5_merkle_extract {pub w : TableAssignment} {leaves : List Limbs4}
+    (h : Sat guardrailTurnExt5Descriptor pub w)
+    (hroot : merkleRoot poseidonHash leaves = decodePubLimbs pub "root") :
+    Collision poseidonHash ∨
+      (decodeMerkleIndex w < 2 ^ 20 ∧
+       decodeCold w = leaves.getD (decodeMerkleIndex w) zeroLimbs) := by
+  have hfold := guardrailMerklePath_fold (guardrailTurnExt5_merkle h)
+  rw [← hroot] at hfold
+  rcases merkleSubtree_extract poseidonHash leaves 20 (decodeMerkleSteps w) (decodeCold w) 0
+      (by simp [decodeMerkleSteps]) hfold with hc | hleaf
+  · exact .inl hc
+  · exact .inr ⟨decodeMerkleIndex_lt w, by simpa [decodeMerkleIndex] using hleaf⟩
+
+/-! ### Main end-to-end soundness theorems for `guardrail_turn_ext5` -/
+
+/-- **End-to-end soundness of the active shipped v2 `guardrail_turn_ext5` descriptor
+    (`guardrailTurnExt5Descriptor`).** Under a well-formed policy, in-range score/cost, one-hot
+    tool encoding, and predecessor state invariant `(decodeState w).Inv`, every satisfying
+    assignment of `guardrailTurnExt5Descriptor`:
+    1. Executes the exact integer `step` to a valid successor `S'` (`S'.Inv`) and authentic `tier`,
+    2. Binds `cold`, `nul`, `cnew` to their width-16 Poseidon2 commitments/nullifier (`hash_io`),
+    3. Binds all five `Ext5` limbs `slope_0..4` to `poseidonHash5 (keyedInput domSlope base epoch)`
+       (`hash_io` + `slope_hi`),
+    4. Satisfies the full `Ext5 = Fp61[X] / (X^5 - X - 5)` slash-line identity
+       `tag = embedBaseExt5 base + slopeExt5 base epoch * x` (`slash_line_0..4` + `ext5MulCoordExpr`),
+    5. Authenticates `cold` to `pub.root` via a valid depth-20 Poseidon2 Merkle chain (`merkle_chain`). -/
+theorem guardrailTurnExt5Descriptor_sound {pub w : TableAssignment} {tool : Nat}
+    (hP : (decodePolicy pub).WF) (hscore : pubNat pub "score" < 2 ^ 16)
+    (hcost : pubNat pub "cost" < 2 ^ 40) (htool : ToolOneHot pub tool)
+    (hS : (decodeState w).Inv) (h : Sat guardrailTurnExt5Descriptor pub w) :
+    ∃ S' : State,
+      step (decodePolicy pub) (decodeState w) (pubNat pub "score") (pubNat pub "cost") tool = some S' ∧
+      S'.Inv ∧
+      pubNat pub "tier" = tierOf (decodePolicy pub) S'.ewmaFast ∧
+      decodeCold w = commitment poseidonHash (decodeState w) (decodeSalt w) ∧
+      decodePubLimbs pub "nul" = nullifier poseidonHash (decodeState w).slashBase (decodeState w).epoch ∧
+      decodeWExt5 w "slope" = slopeExt5 (decodeState w).slashBase (decodeState w).epoch ∧
+      decodePubLimbs pub "cnew" = commitment poseidonHash S' (decodeNextSalt w) ∧
+      decodePubExt5 pub "tag" =
+        slashTagExt5 (decodeState w).slashBase
+          (slopeExt5 (decodeState w).slashBase (decodeState w).epoch)
+          (decodePubExt5 pub "x") ∧
+      GuardrailMerklePath pub w := by
+  obtain ⟨S', hstep, hef, hes, hsp, hep, hS'Inv, htier⟩ :=
+    guardrailTurnExt5_step hP hscore hcost htool hS h
+  obtain ⟨hcold, hnul, hslope, _, htag⟩ := guardrailTurnExt5_hashes h
+  have hcnew := guardrailTurnExt5_cnew_eq_commitment hstep hef hes hsp hep h
+  exact ⟨S', hstep, hS'Inv, htier, hcold, hnul, hslope, hcnew, htag, guardrailTurnExt5_merkle h⟩
+
+/-- **Non-circular Merkle-authenticated inductive soundness of `guardrailTurnExt5Descriptor`.**
+    Against any depth-20 Merkle root of `2^20` committed `(State × Salt)` entries satisfying
+    `State.Inv`, `Sat guardrailTurnExt5Descriptor pub w` implies — up to a `poseidonHash` collision —
+    that `(decodeState w).Inv` holds unconditionally, `step` succeeds to `S'`, and `cnew`, `nul`,
+    `tier`, and the full `Ext5` slash tag `tag` are authentic. -/
+theorem guardrailTurnExt5_merkle_inductive_step {pub w : TableAssignment} {tool : Nat}
+    {entries : List (State × Salt)}
+    (hP : (decodePolicy pub).WF) (hscore : pubNat pub "score" < 2 ^ 16)
+    (hcost : pubNat pub "cost" < 2 ^ 40) (htool : ToolOneHot pub tool)
+    (hlen : entries.length = 2 ^ 20)
+    (hEntries : ∀ p ∈ entries, p.1.Inv)
+    (hroot : merkleRoot poseidonHash (entries.map fun p => commitment poseidonHash p.1 p.2) =
+      decodePubLimbs pub "root")
+    (h : Sat guardrailTurnExt5Descriptor pub w) :
+    Collision poseidonHash ∨
+      (∃ (hidx : decodeMerkleIndex w < entries.length),
+        let prev := entries[decodeMerkleIndex w]
+        decodeState w = prev.1 ∧ decodeSalt w = prev.2 ∧ (decodeState w).Inv ∧
+        ∃ S' : State,
+          step (decodePolicy pub) prev.1 (pubNat pub "score") (pubNat pub "cost") tool = some S' ∧
+          S'.Inv ∧
+          decodePubLimbs pub "cnew" = commitment poseidonHash S' (decodeNextSalt w) ∧
+          decodePubLimbs pub "nul" = nullifier poseidonHash prev.1.slashBase prev.1.epoch ∧
+          pubNat pub "tier" = tierOf (decodePolicy pub) S'.ewmaFast ∧
+          decodePubExt5 pub "tag" =
+            slashTagExt5 prev.1.slashBase
+              (slopeExt5 prev.1.slashBase prev.1.epoch)
+              (decodePubExt5 pub "x")) := by
+  rcases guardrailTurnExt5_merkle_extract h hroot with hcol | ⟨hidx20, hcoldEq⟩
+  · exact .inl hcol
+  · have hidx : decodeMerkleIndex w < entries.length := hlen ▸ hidx20
+    have hmapGet : (entries.map fun p => commitment poseidonHash p.1 p.2).getD
+        (decodeMerkleIndex w) zeroLimbs =
+        commitment poseidonHash entries[decodeMerkleIndex w].1 entries[decodeMerkleIndex w].2 := by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_eq_getElem hidx]; rfl
+    rw [hmapGet] at hcoldEq
+    have hPrev : entries[decodeMerkleIndex w].1.Inv := hEntries _ (List.getElem_mem hidx)
+    obtain ⟨hcold, hnul, _, _, htag⟩ := guardrailTurnExt5_hashes h
+    rcases commitInput_inj_of_lt_p61 hPrev (hcold.symm.trans hcoldEq) with hcol | ⟨hSeq, hSalt⟩
+    · exact .inl hcol
+    · right
+      have hInv : (decodeState w).Inv := hSeq ▸ hPrev
+      obtain ⟨S', hstep, hS'Inv, htier, _, _, _, hcnew, _, _⟩ :=
+        guardrailTurnExt5Descriptor_sound hP hscore hcost htool hInv h
+      rw [hSeq] at hstep hnul htag
+      exact ⟨hidx, hSeq, hSalt, hInv, S', hstep, hS'Inv, hcnew, hnul, htier, htag⟩
+
+/-- **Rollback secret extraction directly from two `guardrailTurnExt5Descriptor` proofs.**
+    If two satisfying `guardrail_turn_ext5` executions emit the same nullifier (`nul`) at distinct
+    `Ext5` challenges `x1 ≠ x2` (with in-range epochs `< 2^40`), either `poseidonHash` has a
+    collision or `extractSlashSecretExt5` recovers the committed 4-limb slashing secret `base`. -/
+theorem guardrailTurnExt5_rollback_extract {pub1 w1 pub2 w2 : TableAssignment}
+    (he1 : (decodeState w1).epoch < 2 ^ 40) (he2 : (decodeState w2).epoch < 2 ^ 40)
+    (h1 : Sat guardrailTurnExt5Descriptor pub1 w1)
+    (h2 : Sat guardrailTurnExt5Descriptor pub2 w2)
+    (hnul : decodePubLimbs pub1 "nul" = decodePubLimbs pub2 "nul")
+    (hx : decodePubExt5 pub1 "x" ≠ decodePubExt5 pub2 "x") :
+    Collision poseidonHash ∨
+      ((decodeState w1).slashBase = (decodeState w2).slashBase ∧
+       (decodeState w1).epoch = (decodeState w2).epoch ∧
+       extractSlashSecretExt5
+         (decodePubExt5 pub1 "x") (decodePubExt5 pub1 "tag")
+         (decodePubExt5 pub2 "x") (decodePubExt5 pub2 "tag") =
+           some (decodeState w2).slashBase) := by
+  obtain ⟨_, hnul1, _, _, htag1⟩ := guardrailTurnExt5_hashes h1
+  obtain ⟨_, hnul2, _, _, htag2⟩ := guardrailTurnExt5_hashes h2
+  rw [hnul1, hnul2] at hnul
+  rcases nullifier_binding poseidonHash he1 he2 hnul with hcol | ⟨hbase, hep⟩
+  · exact .inl hcol
+  · refine .inr ⟨hbase, hep, ?_⟩
+    rw [htag1, htag2, hbase, hep]
+    exact extract_slash_secret_ext5_of_rollback _ _ _ _ hx
+
+/-- **Falsifier for `slash_line_4`:** when `x = X` (`(0, 1, 0, 0, 0)`) and `slope = X^3`
+    (`(0, 0, 0, 1, 0)`), `slope * x = X^4 = (0, 0, 0, 0, 1)`, so forging `tag_4 = 0` fails
+    `Sat guardrailTurnExt5Descriptor`. -/
+theorem guardrailTurnExt5_forged_tag4_rejected {pub w : TableAssignment}
+    (hs0 : w "turn" "slope_0" 0 = Fp61.zero) (hs1 : w "turn" "slope_1" 0 = Fp61.zero)
+    (hs2 : w "turn" "slope_2" 0 = Fp61.zero) (hs3 : w "turn" "slope_3" 0 = Fp61.one)
+    (hs4 : w "turn" "slope_4" 0 = Fp61.zero)
+    (hx0 : pub "turn" "x_0" 0 = Fp61.zero) (hx1 : pub "turn" "x_1" 0 = Fp61.one)
+    (hx2 : pub "turn" "x_2" 0 = Fp61.zero) (hx3 : pub "turn" "x_3" 0 = Fp61.zero)
+    (hx4 : pub "turn" "x_4" 0 = Fp61.zero)
+    (ht4 : pub "turn" "tag_4" 0 = Fp61.zero) :
+    ¬ Sat guardrailTurnExt5Descriptor pub w := by
+  intro h
+  have hslash := guardrailTurnExt5_slashLine h
+  have hslope : decodeWExt5 w "slope" = ⟨Fp61.zero, Fp61.zero, Fp61.zero, Fp61.one, Fp61.zero⟩ := by
+    unfold decodeWExt5
+    change (⟨w "turn" "slope_0" 0, w "turn" "slope_1" 0, w "turn" "slope_2" 0,
+      w "turn" "slope_3" 0, w "turn" "slope_4" 0⟩ : Ext5) = _
+    rw [hs0, hs1, hs2, hs3, hs4]
+  have hx : decodePubExt5 pub "x" = ⟨Fp61.zero, Fp61.one, Fp61.zero, Fp61.zero, Fp61.zero⟩ := by
+    unfold decodePubExt5
+    change (⟨pub "turn" "x_0" 0, pub "turn" "x_1" 0, pub "turn" "x_2" 0,
+      pub "turn" "x_3" 0, pub "turn" "x_4" 0⟩ : Ext5) = _
+    rw [hx0, hx1, hx2, hx3, hx4]
+  have htag4 : (decodePubExt5 pub "tag").c4 = Fp61.zero := by
+    unfold decodePubExt5; exact ht4
+  have hc4 := congrArg Ext5.c4 hslash
+  rw [htag4, hslope, hx] at hc4
+  have hmul : (Ext5.mul
+      ⟨Fp61.zero, Fp61.zero, Fp61.zero, Fp61.one, Fp61.zero⟩
+      ⟨Fp61.zero, Fp61.one, Fp61.zero, Fp61.zero, Fp61.zero⟩).c4 = Fp61.one := by decide
+  have hadd : (slashTagExt5 (decodeState w).slashBase
+      ⟨Fp61.zero, Fp61.zero, Fp61.zero, Fp61.one, Fp61.zero⟩
+      ⟨Fp61.zero, Fp61.one, Fp61.zero, Fp61.zero, Fp61.zero⟩).c4 = Fp61.one := by
+    change CommRingOps.add Fp61.zero (Ext5.mul _ _).c4 = Fp61.one
+    rw [hmul]; decide
+  rw [hadd] at hc4
+  exact absurd hc4 (by decide)
+
+end Ext5Turn
+
+/-- info: [IACR-AUDIT PASS] Dsig.Emit.Guardrail.Sound.guardrailTurnExt5_turnRel | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.Emit.Guardrail.Sound.ToolOneHot, Dsig.Emit.Guardrail.Sound.pubNat, Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.Guardrail.Sound.guardrailTurnExt5_step | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.Emit.Guardrail.Sound.ToolOneHot, Dsig.Emit.Guardrail.Sound.decodePolicy, Dsig.Emit.Guardrail.Sound.decodeState, Dsig.Emit.Guardrail.Sound.pubNat, Dsig.Ir.Sat, Dsig.Policy.StatefulGuardrail.Policy.WF, Dsig.Policy.StatefulGuardrail.State.Inv]
+[IACR-AUDIT PASS] Dsig.Emit.Guardrail.Sound.guardrailTurnExt5_hashes | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.Guardrail.Sound.guardrailTurnExt5_merkle | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.Guardrail.Sound.guardrailTurnExt5_merkle_extract | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Emit.Guardrail.Sound.decodePubLimbs, Dsig.Emit.Guardrail.Sound.merkleRoot, Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.Guardrail.Sound.guardrailTurnExt5Descriptor_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.Emit.Guardrail.Sound.ToolOneHot, Dsig.Emit.Guardrail.Sound.decodePolicy, Dsig.Emit.Guardrail.Sound.decodeState, Dsig.Emit.Guardrail.Sound.pubNat, Dsig.Ir.Sat, Dsig.Policy.StatefulGuardrail.Policy.WF, Dsig.Policy.StatefulGuardrail.State.Inv]
+[IACR-AUDIT PASS] Dsig.Emit.Guardrail.Sound.guardrailTurnExt5_merkle_inductive_step | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 8 | pred_hyps: [Dsig.Emit.Guardrail.Sound.ToolOneHot, Dsig.Emit.Guardrail.Sound.decodePolicy, Dsig.Emit.Guardrail.Sound.decodePubLimbs, Dsig.Emit.Guardrail.Sound.merkleRoot, Dsig.Emit.Guardrail.Sound.pubNat, Dsig.Ir.Sat, Dsig.Policy.StatefulGuardrail.Policy.WF, Dsig.Policy.StatefulGuardrail.State.Inv, Dsig.Policy.StatefulGuardrail.commitment]
+[IACR-AUDIT PASS] Dsig.Emit.Guardrail.Sound.guardrailTurnExt5_rollback_extract | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.Emit.Guardrail.Sound.decodePubExt5, Dsig.Emit.Guardrail.Sound.decodePubLimbs, Dsig.Emit.Guardrail.Sound.decodeState, Dsig.Ir.Sat]
+[IACR-AUDIT PASS] Dsig.Emit.Guardrail.Sound.guardrailTurnExt5_forged_tag4_rejected | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 11 | pred_hyps: [param:pub, param:w] -/
+#guard_msgs in
+#audit_iacr_theorems [
+  guardrailTurnExt5_turnRel,
+  guardrailTurnExt5_step,
+  guardrailTurnExt5_hashes,
+  guardrailTurnExt5_merkle,
+  guardrailTurnExt5_merkle_extract,
+  guardrailTurnExt5Descriptor_sound,
+  guardrailTurnExt5_merkle_inductive_step,
+  guardrailTurnExt5_rollback_extract,
+  guardrailTurnExt5_forged_tag4_rejected
+]
 
 end Dsig.Emit.Guardrail.Sound

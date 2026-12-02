@@ -57,7 +57,10 @@ def decFast : Nat → Dec
       if maj = 0 then some (.uint n, r)
       else if maj = 1 then some (.nint n, r)
       else if maj = 2 then (if shorterThan r n then none else some (.bytes (r.take n), r.drop n))
-      else if maj = 3 then (if shorterThan r n then none else some (.text (r.take n), r.drop n))
+      else if maj = 3 then
+        (if shorterThan r n then none
+         else if isValidUtf8 (r.take n) then some (.text (r.take n), r.drop n)
+         else none)
       else if maj = 4 then (decL (decFast f) n r).map fun (xs, r') => (.array xs, r')
       else if maj = 5 then (decM (decFast f) n none r).map fun (kvs, r') => (.map kvs, r')
       else none

@@ -123,6 +123,59 @@ def decM (d : Dec) : Nat → Option (List UInt8) → List UInt8 → Option (List
           | some (kvs, r3) => some ((k, v) :: kvs, r3)
       else none
 
+/-- RFC 3629 UTF-8 byte sequence validator (pure Lean so it reduces in the kernel for `WF`/`decide`).
+    Rejects overlong encodings, UTF-16 surrogates (`U+D800..U+DFFF`), codepoints above `U+10FFFF`,
+    and truncated or stray continuation bytes, matching Rust `core::str::from_utf8`. -/
+def isValidUtf8 : List UInt8 → Bool
+  | [] => true
+  | b0 :: r =>
+    let n0 := b0.toNat
+    if n0 ≤ 0x7F then isValidUtf8 r
+    else if 0xC2 ≤ n0 && n0 ≤ 0xDF then
+      match r with
+      | b1 :: r' => (0x80 ≤ b1.toNat && b1.toNat ≤ 0xBF) && isValidUtf8 r'
+      | _ => false
+    else if n0 == 0xE0 then
+      match r with
+      | b1 :: b2 :: r' =>
+        (0xA0 ≤ b1.toNat && b1.toNat ≤ 0xBF) &&
+        (0x80 ≤ b2.toNat && b2.toNat ≤ 0xBF) && isValidUtf8 r'
+      | _ => false
+    else if (0xE1 ≤ n0 && n0 ≤ 0xEC) || (0xEE ≤ n0 && n0 ≤ 0xEF) then
+      match r with
+      | b1 :: b2 :: r' =>
+        (0x80 ≤ b1.toNat && b1.toNat ≤ 0xBF) &&
+        (0x80 ≤ b2.toNat && b2.toNat ≤ 0xBF) && isValidUtf8 r'
+      | _ => false
+    else if n0 == 0xED then
+      match r with
+      | b1 :: b2 :: r' =>
+        (0x80 ≤ b1.toNat && b1.toNat ≤ 0x9F) &&
+        (0x80 ≤ b2.toNat && b2.toNat ≤ 0xBF) && isValidUtf8 r'
+      | _ => false
+    else if n0 == 0xF0 then
+      match r with
+      | b1 :: b2 :: b3 :: r' =>
+        (0x90 ≤ b1.toNat && b1.toNat ≤ 0xBF) &&
+        (0x80 ≤ b2.toNat && b2.toNat ≤ 0xBF) &&
+        (0x80 ≤ b3.toNat && b3.toNat ≤ 0xBF) && isValidUtf8 r'
+      | _ => false
+    else if 0xF1 ≤ n0 && n0 ≤ 0xF3 then
+      match r with
+      | b1 :: b2 :: b3 :: r' =>
+        (0x80 ≤ b1.toNat && b1.toNat ≤ 0xBF) &&
+        (0x80 ≤ b2.toNat && b2.toNat ≤ 0xBF) &&
+        (0x80 ≤ b3.toNat && b3.toNat ≤ 0xBF) && isValidUtf8 r'
+      | _ => false
+    else if n0 == 0xF4 then
+      match r with
+      | b1 :: b2 :: b3 :: r' =>
+        (0x80 ≤ b1.toNat && b1.toNat ≤ 0x8F) &&
+        (0x80 ≤ b2.toNat && b2.toNat ≤ 0xBF) &&
+        (0x80 ≤ b3.toNat && b3.toNat ≤ 0xBF) && isValidUtf8 r'
+      | _ => false
+    else false
+
 /-- Fuel bounds nesting depth only; `decode` supplies the input length. -/
 def dec : Nat → Dec
   | 0, _ => none
@@ -133,7 +186,10 @@ def dec : Nat → Dec
       if maj = 0 then some (.uint n, r)
       else if maj = 1 then some (.nint n, r)
       else if maj = 2 then (if r.length < n then none else some (.bytes (r.take n), r.drop n))
-      else if maj = 3 then (if r.length < n then none else some (.text (r.take n), r.drop n))
+      else if maj = 3 then
+        (if r.length < n then none
+         else if isValidUtf8 (r.take n) then some (.text (r.take n), r.drop n)
+         else none)
       else if maj = 4 then (decL (dec f) n r).map fun (xs, r') => (.array xs, r')
       else if maj = 5 then (decM (dec f) n none r).map fun (kvs, r') => (.map kvs, r')
       else none
@@ -148,7 +204,8 @@ def decode (bs : List UInt8) : Option Cbor :=
 mutual
 def WF : Cbor → Bool
   | .uint n | .nint n => n < 2 ^ 64
-  | .bytes b | .text b => b.length < 2 ^ 64
+  | .bytes b => b.length < 2 ^ 64
+  | .text b => b.length < 2 ^ 64 && isValidUtf8 b
   | .array xs => xs.length < 2 ^ 64 && WFL xs
   | .map kvs => kvs.length < 2 ^ 64 && WFM none kvs
 def WFL : List Cbor → Bool
@@ -180,6 +237,12 @@ end
 #guard enc (.array [.uint 1, .array [.uint 2, .uint 3]]) == [0x82, 0x01, 0x82, 0x02, 0x03]
 #guard enc (.map [(.text [0x61], .uint 1), (.text [0x62], .array [.uint 2, .uint 3])])
         == [0xa2, 0x61, 0x61, 0x01, 0x61, 0x62, 0x82, 0x02, 0x03]
+
+#guard (decode [0x61, 0xff]).isNone
+#guard match decode [0x62, 0xc3, 0xa9] with | some (.text [0xc3, 0xa9]) => true | _ => false
+#guard (decode [0x63, 0xed, 0xa0, 0x80]).isNone
+#guard (decode [0x62, 0xc0, 0xaf]).isNone
+#guard match decode [0x41, 0xff] with | some (.bytes [0xff]) => true | _ => false
 
 /-- `#tooth` (`tooth_dcbor_rejects_noncanonical_encodings`):
     Non-minimal integer heads, unsorted map keys, duplicate map keys, indefinite-length items,
@@ -479,9 +542,12 @@ theorem dec_good : ∀ f, Good (dec f) := by
         split at h
         · cases h
         · rename_i hl
-          simp only [Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h
-          have hlen : (r0.take n).length = n := by simp [List.length_take]; omega
-          simp [enc, WF, hlen, hn, List.append_assoc]
+          split at h
+          · rename_i hutf
+            simp only [Option.some.injEq, Prod.mk.injEq] at h; obtain ⟨rfl, rfl⟩ := h
+            have hlen : (r0.take n).length = n := by simp [List.length_take]; omega
+            simp [enc, WF, hlen, hn, hutf, List.append_assoc]
+          · cases h
       split at h
       · rename_i e; subst e
         cases hL : decL (dec f) n r0 with
@@ -562,11 +628,11 @@ theorem dec_compl : ∀ f, Compl (dec f) f := by
       simp only [enc, List.append_assoc, dec, hh, hl, Nat.reduceEqDiff, ↓reduceIte,
         List.take_left' rfl, List.drop_left' rfl]
     | text b =>
-      simp only [WF, decide_eq_true_eq] at hw
-      have hh := decHead_head 3 b.length (b ++ r) (by omega) hw
+      simp only [WF, Bool.and_eq_true, decide_eq_true_eq] at hw
+      have hh := decHead_head 3 b.length (b ++ r) (by omega) hw.1
       have hl : ¬ (b ++ r).length < b.length := by rw [List.length_append]; omega
       simp only [enc, List.append_assoc, dec, hh, hl, Nat.reduceEqDiff, ↓reduceIte,
-        List.take_left' rfl, List.drop_left' rfl]
+        List.take_left' rfl, List.drop_left' rfl, hw.2]
     | array xs =>
       simp only [WF, Bool.and_eq_true, decide_eq_true_eq] at hw
       simp only [depth] at hdp

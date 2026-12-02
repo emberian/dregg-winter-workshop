@@ -151,9 +151,9 @@ theorem ud_of_BCIKS20_Thm4_1 (hBC : BCIKS20_Thm4_1) (rbr : Schedule → Frac) (q
     BCIKS20_Thm1_4_UniqueDecoding (rsModel rbr qrom rom) :=
   ⟨fun d rho _ h1 => rsList_ud d rho h1, fun d k rho _ h1 hk => rsMca_ud hBC d k rho h1 hk⟩
 
-/-- **Unique-decoding schedules, round-by-round.** For the 46 unique-decoding schedules, under
-`BCIKS20_Thm4_1` and the WHIR round-by-round claim for Reed-Solomon codes over `E`, the
-round-by-round soundness error is at most `2^-264`. -/
+/-- **Unique-decoding schedules, round-by-round.** For the 7 unique-decoding schedules in
+`shippedUD`, under `BCIKS20_Thm4_1` and the WHIR round-by-round claim for Reed-Solomon codes over
+`E`, the round-by-round soundness error is at most `2^-264`. -/
 theorem shippedUD_rbr_rs (hBC : BCIKS20_Thm4_1) (rbr : Schedule → Frac) (qrom rom : Schedule → ℕ → Frac)
     (hW : ACFY24_Thm5_2_RbrTerms (rsModel rbr qrom rom))
     (hG : ProofOfWork_RbrTerms_AsAnalysed (rsModel rbr qrom rom)) :

@@ -1,6 +1,7 @@
 import Dsig.Piop.TwistMleAlgebra
 import Dsig.Piop.BatchedOpening
 import Dsig.Piop.PiopZkSoundMain
+import Dsig.Piop.Ext5Inv
 import Dsig.Emit.P256.EcdsaLinkedSound
 import Dsig.Ir.ValidateFast
 import Dsig.ConcreteSecurity.Whir
@@ -25,20 +26,27 @@ Mechanizes the joint three-commitment linked P-256 opening (`crates/dsig-piop/sr
    * `unconstrained_third_commit_forges_claim`: concrete falsifier showing that dropping the third
      commitment's `b = 1` shift constraints lets a forged Phase-2 claim pass for every `ξ_rem`.
 
-2. **Joint Phase-2 Extraction & True End-to-End Composition on `p256_ecdsa_a_linked`**:
+2. **Concrete 3-Layout Packing, Instantiated `ThreeLayoutBinding` & End-to-End Extraction on `p256_ecdsa_a_linked`**:
    * `joint_three_layout_claims_sound`: lifts `BatchedOpening.batch_claim_sound` across all three
      block layouts `(L_batch, L_psi, L_late)` simultaneously.
    * `p256EcdsaDescriptorALinked_valid` & `p256EcdsaDescriptorALinked_evalChecks_valid`: kernel-checked
      discharge of `validateDescriptor` and `validateEvalChecks` on `p256EcdsaDescriptorALinked`.
-   * `joint_p256_linked_end_to_end_sound`: genuinely composes `joint_three_layout_claims_sound`
-     (lifting batched 3-commitment runs `RunGoodZk2Staggered` on `(B_batch, B_psi, B_late c)` to
-     cut-table PIOP claims `RunGoodZk2`), `PiopZkSoundMain.piop_zk_extract_phase2_exists` (with
-     discharged `validateDescriptor`/`validateEvalChecks` on all 5 `evalChecks`), and
-     `EcdsaLinkedSound.p256EcdsaALinked_sound`, extracting a Phase-2 challenge `c ∈ S` whose merged
-     witness satisfies FIPS 186-5 P-256 ECDSA verification and all three `GF(2^128)` MAC equations
-     on the identical committed `(qx, qy, e)` interface bits.
+   * `p256LinkedBatchLayout` (`vars = 21`), `p256LinkedPsiLayout` (`vars = 19`),
+     `p256LinkedLateLayout` (`vars = 14`): exact concrete `BatchedOpening.Layout`s for
+     `p256EcdsaDescriptorALinked` at `K = 8`, matching `p256LinkedJointSchedule`'s `(na, nb, nrem) = (21, 19, 14)`
+     with kernel-proved alignment and fit, plus `mle_libraBank_kronecker` proving the `Ext5`
+     Kronecker limb-bank opening (`crates/dsig-field/src/ext5.rs:405-415`) even for arbitrary
+     untrusted cells in padded limbs `5..7`.
+   * `verifyZk_claims_wf` & `p256Linked_threeLayoutBinding`: **constructively instantiates
+     `ThreeLayoutBinding` for `p256EcdsaDescriptorALinked`** (zero uninstantiated `hBind`!).
+   * `joint_p256_linked_end_to_end_sound`: takes only the three committed base-field polynomials
+     `(B_batch, B_psi, B_late)` (no abstract `hBind`), instantiates `ThreeLayoutBinding`, composes
+     `joint_three_layout_claims_sound`, `PiopZkSoundMain.piop_zk_extract_phase2_exists`, and
+     `EcdsaLinkedSound.p256EcdsaALinked_sound`, extracting a Phase-2 challenge `c ∈ S` whose cut
+     witness satisfies `SatEval`, FIPS 186-5 P-256 ECDSA verification, and all three `GF(2^128)`
+     MAC equations on the identical committed `(qx, qy, e)` interface bits.
 
-3. **Concrete 128-bit QROM Security of Deployed Staggered Schedules (`schedule.rs:1068-1428`)**:
+3. **Concrete 128-bit QROM Security of Deployed Staggered Schedules (`schedule.rs:1068-1428`) & Unified 3-Section Composition (`joint_p256_linked_composed_sound`)**:
    * Models `StaggeredPairSchedule` equation-for-equation against `PairSchedule::staggered` in
      `crates/dsig-whir/src/schedule.rs`, including the exact zero-coefficient-tail padding
      `abs(foldedLeftDim - foldedRightDim)` batched into both merge shift combination factors.
@@ -381,22 +389,555 @@ theorem p256EcdsaDescriptorALinked_evalChecks_valid :
     validateEvalChecks p256EcdsaDescriptorALinked = .ok () :=
   except_eq_ok_of_isOk (by decide +kernel)
 
-/-- Explicit 3-layout WHIR-to-PIOP binding contract (transparently reported as a `Prop` predicate
-    in `#audit_iacr_theorems`): the routed claim lists `(clBatch, clPsi, clLate)` satisfy the block
-    widths of `(L_batch, L_psi, L_late)`, and whenever every routed claim holds on its cut sub-table
-    `(cut L_batch B_batch, cut L_psi B_psi, cut L_late (B_late c))`, the unbatched PIOP claim bundle
-    `ZkClaimsOk` holds on `(phaseMerge pub (pub2 c), phaseMerge C1 (C2 c), Gc c, Psi c)`. -/
+/-- Maximum `ell` of any Libra mask slot emitted by `verifyZk` on descriptor `d` with grouping `K`. -/
+def maxLibraEll (d : CanonicalDescriptor) (K : Nat) : Nat :=
+  let zcEll := ((zcTables d).map fun ti =>
+    ellOf (((gatesOf d ti).map fun g => exprDegree g.expr).foldr max 0 + 2)).foldr max 0
+  let invEll := ((gkrTables d).map fun ti => ellOf (3 + maxGroup d K ti)).foldr max 0
+  let chEll := if (gkrTables d).isEmpty && (evalTables d).isEmpty then 0 else ellOf (chanDeg d K)
+  max zcEll (max invEll chEll)
+
+/-- Global inverse-group table lookup: which `(ti, mOf d ti)` owns global group `g`. -/
+def psiGroupInfo (d : CanonicalDescriptor) (K : Nat) (g : Nat) : Option (Nat × Nat) :=
+  ((groupOffsets d K (gkrTables d) 0).find? fun (ti, g0) =>
+    decide (g0 ≤ g ∧ g < g0 + (groupsAt d K ti).length)).map fun (ti, _) => (ti, mOf d ti)
+
+/-- Well-formedness invariant satisfied by every `ZClaims` returned by `verifyZk` on a validated
+    descriptor `d` with grouping `K` (proved constructively in `verifyZk_claims_wf`). -/
+def ZClaimsWF {F : Type} (d : CanonicalDescriptor) (K : Nat) (cls : ZClaims F) : Prop :=
+  (∀ cl ∈ cls.cols,
+    cl.table < d.tables.length ∧
+    (∃ nm, (d.tables.getD cl.table ⟨"", 0, []⟩).columns[cl.column]? = some (.committed nm)) ∧
+    cl.point.length = mOf d cl.table) ∧
+  (∀ cl ∈ cls.libra,
+    cl.slot < zcRounds d + invRounds d + (nMax d + 2) ∧
+    cl.ell ≤ maxLibraEll d K) ∧
+  (∀ cl ∈ cls.psi,
+    cl.limb < 5 ∧
+    ∃ ti, psiGroupInfo d K cl.group = some (ti, cl.point.length))
+
+/-! ### Verifier claim well-formedness (`verifyZk_claims_wf`) -/
+
+private theorem except_bind_ok {ε α β : Type} {x : Except ε α} {f : α → Except ε β} {b : β}
+    (h : (x >>= f) = .ok b) : ∃ a, x = .ok a ∧ f a = .ok b := by
+  cases x with
+  | error e => cases h
+  | ok a => exact ⟨a, rfl, h⟩
+
+private theorem scZ_point_length {F : Type} [LawfulField F] [DecidableEq F]
+    {ι : Fp61 → F} {σ : Type} {ch : ZChan F σ} {deg : Nat} :
+    ∀ (n : Nat) (c : F) (pref : List F) (s : σ) (pt : List F) (red : F) (s' : σ),
+      scZ ι ch deg n c pref s = .ok ((pt, red), s') → pt.length = pref.length + n
+  | 0, _, pref, _, pt, _, _, h => by
+    simp only [scZ, Except.ok.injEq, Prod.mk.injEq] at h
+    obtain ⟨⟨rfl, _⟩, _⟩ := h; simp
+  | n + 1, c, pref, s, pt, red, s', h => by
+    unfold scZ at h
+    obtain ⟨⟨msg, s1⟩, _, h⟩ := except_bind_ok h
+    obtain ⟨⟨r, s2⟩, _, h⟩ := except_bind_ok h
+    have ih := scZ_point_length n (nodeNextRust (node ι) c msg r) (pref ++ [r]) s2 pt red s' h
+    simp only [List.length_append, List.length_singleton] at ih
+    omega
+
+private theorem maskedSc_wf {F : Type} [LawfulField F] [DecidableEq F]
+    {ι : Fp61 → F} {σ : Type} {ch : ZChan F σ} {rounds rawDeg slot0 : Nat} {s s' : σ}
+    {pt : List F} {f : F} {lc : List (LibraClaim F)}
+    (h : maskedSc ι ch rounds rawDeg slot0 s = .ok (((pt, f), lc), s')) :
+    pt.length = rounds ∧ ∀ cl ∈ lc, slot0 ≤ cl.slot ∧ cl.slot < slot0 + rounds ∧ cl.ell = ellOf rawDeg := by
+  unfold maskedSc at h
+  obtain ⟨s1, _, h⟩ := except_bind_ok h
+  obtain ⟨⟨ms, s2⟩, _, h⟩ := except_bind_ok h
+  obtain ⟨⟨rho, s3⟩, _, h⟩ := except_bind_ok h
+  obtain ⟨⟨⟨pt0, red⟩, s4⟩, h4, h⟩ := except_bind_ok h
+  obtain ⟨⟨ge, s5⟩, _, h⟩ := except_bind_ok h
+  simp only [Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨⟨⟨rfl, _⟩, rfl⟩, _⟩ := h
+  have hpt := scZ_point_length rounds _ [] s3 pt0 red s4 h4
+  simp only [List.length_nil, Nat.zero_add] at hpt
+  refine ⟨hpt, fun cl hcl => ?_⟩
+  simp only [List.mem_map] at hcl
+  obtain ⟨⟨⟨r, g⟩, i⟩, hmem, rfl⟩ := hcl
+  have hi := List.mem_zipIdx hmem
+  have hlt : i < (pt0.zip ge).length := by omega
+  have hlt' : i < rounds := by
+    rw [List.length_zip, hpt] at hlt
+    exact Nat.lt_of_lt_of_le hlt (Nat.min_le_left _ _)
+  dsimp only
+  exact ⟨by omega, by omega, rfl⟩
+
+private theorem readZ_wf {F : Type} [LawfulField F] [DecidableEq F]
+    {ι : Fp61 → F} {σ : Type} {ch : ZChan F σ} {d : CanonicalDescriptor} {pub : TableAssignment}
+    {ti : Nat} {refs : List Nat} {pt : List F} {label : List UInt8} {s s' : σ}
+    {val : Nat → F} {cls : List (ColClaim F)}
+    (h : readZ ι ch d pub ti refs pt label s = .ok ((val, cls), s')) :
+    ∀ cl ∈ cls, cl.table = ti ∧ cl.point = pt ∧
+      ∃ nm, (d.tables.getD ti ⟨"", 0, []⟩).columns[cl.column]? = some (.committed nm) := by
+  unfold readZ at h
+  obtain ⟨⟨vals, s1⟩, _, h⟩ := except_bind_ok h
+  simp only [Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨⟨_, rfl⟩, _⟩ := h
+  intro cl hcl
+  simp only [List.mem_map, List.mem_filter] at hcl
+  obtain ⟨c, ⟨_, hsent⟩, rfl⟩ := hcl
+  refine ⟨rfl, rfl, ?_⟩
+  unfold isSent at hsent
+  cases hc : (d.tables.getD ti ⟨"", 0, []⟩).columns[c]? with
+  | none => rw [hc] at hsent; cases hsent
+  | some col =>
+    rw [hc] at hsent
+    cases col with
+    | committed nm => exact ⟨nm, rfl⟩
+    | pubCol _ => simp at hsent
+    | preprocessedIndex _ => simp at hsent
+    | preprocessedValues _ _ => simp at hsent
+
+private theorem readPsi_wf {F : Type} [LawfulField F] [DecidableEq F]
+    {limb : Nat → F} {σ : Type} {ch : ZChan F σ} {G group0 : Nat} {pt : List F}
+    {label : List UInt8} {s s' : σ} {comb : List F} {cls : List (PsiClaim F)}
+    (h : readPsi limb ch G group0 pt label s = .ok ((comb, cls), s')) :
+    ∀ cl ∈ cls, group0 ≤ cl.group ∧ cl.group < group0 + G ∧ cl.limb < 5 ∧ cl.point = pt := by
+  unfold readPsi at h
+  obtain ⟨⟨pe, s1⟩, _, h⟩ := except_bind_ok h
+  simp only [Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨⟨_, rfl⟩, _⟩ := h
+  intro cl hcl
+  simp only [List.mem_flatMap, List.mem_map, List.mem_range] at hcl
+  obtain ⟨k, hk, ⟨l, hl, rfl⟩⟩ := hcl
+  dsimp only
+  exact ⟨by omega, by omega, hl, rfl⟩
+
+private theorem drawN_ok {F : Type} {σ : Type} {ch : ZChan F σ} :
+    ∀ (n : Nat) (s : σ) (xs : List F) (s' : σ), drawN ch n s = .ok (xs, s') → xs.length = n
+  | 0, _, xs, _, h => by simp only [drawN, Except.ok.injEq, Prod.mk.injEq] at h; rw [← h.1]; rfl
+  | n + 1, s, xs, s', h => by
+    unfold drawN at h
+    obtain ⟨⟨r, s1⟩, _, h⟩ := except_bind_ok h
+    obtain ⟨⟨rs, s2⟩, h2, h⟩ := except_bind_ok h
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    rw [← h.1, List.length_cons, drawN_ok n s1 rs s2 h2]
+
+private theorem mem_offsets_bound (d : CanonicalDescriptor) :
+    ∀ (ts : List Nat) (o : Nat) (ti slot0 : Nat),
+      (ti, slot0) ∈ offsets d ts o → ti ∈ ts ∧ o ≤ slot0 ∧ slot0 + mOf d ti ≤ o + (ts.map (mOf d)).sum
+  | [], _, _, _, h => by cases h
+  | t :: ts, o, ti, slot0, h => by
+    simp only [offsets, List.mem_cons, Prod.mk.injEq, List.map_cons, List.sum_cons] at h ⊢
+    rcases h with ⟨rfl, rfl⟩ | h
+    · exact ⟨.inl rfl, Nat.le_refl _, by omega⟩
+    · obtain ⟨hm, hlo, hhi⟩ := mem_offsets_bound d ts (o + mOf d t) ti slot0 h
+      exact ⟨.inr hm, by omega, by omega⟩
+
+private theorem mem_groupOffsets_in_gkr (d : CanonicalDescriptor) (K : Nat) :
+    ∀ (ts : List Nat) (o : Nat) (ti g0 : Nat),
+      (ti, g0) ∈ groupOffsets d K ts o → ti ∈ ts
+  | [], _, _, _, h => by cases h
+  | t :: ts, o, ti, g0, h => by
+    simp only [groupOffsets, List.mem_cons, Prod.mk.injEq] at h ⊢
+    rcases h with ⟨rfl, _⟩ | h
+    · exact .inl rfl
+    · exact .inr (mem_groupOffsets_in_gkr d K ts _ ti g0 h)
+
+private theorem groupOffsets_find_unique (d : CanonicalDescriptor) (K : Nat) :
+    ∀ (ts : List Nat) (o : Nat) (ti g0 g : Nat),
+      (ti, g0) ∈ groupOffsets d K ts o → g0 ≤ g → g < g0 + (groupsAt d K ti).length →
+      (groupOffsets d K ts o).find? (fun p => decide (p.2 ≤ g ∧ g < p.2 + (groupsAt d K p.1).length)) =
+        some (ti, g0)
+  | [], _, _, _, _, h, _, _ => by cases h
+  | t :: ts, o, ti, g0, g, hmem, hlo, hhi => by
+    have hrest : ∀ (p : Nat × Nat), p ∈ groupOffsets d K ts (o + (groupsAt d K t).length) →
+        o + (groupsAt d K t).length ≤ p.2 := by
+      have aux : ∀ (us : List Nat) (o' : Nat) (p : Nat × Nat), p ∈ groupOffsets d K us o' → o' ≤ p.2 := by
+        intro us; induction us with
+        | nil => intro _ _ hp; cases hp
+        | cons u us ih =>
+          intro o' p hp
+          simp only [groupOffsets, List.mem_cons] at hp
+          rcases hp with rfl | hp
+          · exact Nat.le_refl _
+          · exact Nat.le_trans (Nat.le_add_right _ _) (ih _ _ hp)
+      exact aux ts (o + (groupsAt d K t).length)
+    simp only [groupOffsets, List.mem_cons, Prod.mk.injEq] at hmem
+    rcases hmem with ⟨rfl, rfl⟩ | hmem
+    · have htrue : decide (g0 ≤ g ∧ g < g0 + (groupsAt d K ti).length) = true :=
+        decide_eq_true ⟨hlo, hhi⟩
+      simp only [groupOffsets, List.find?_cons, htrue]
+    · have hge := hrest (ti, g0) hmem
+      have hfalse : decide (o ≤ g ∧ g < o + (groupsAt d K t).length) = false :=
+        decide_eq_false (by omega)
+      simp only [groupOffsets, List.find?_cons, hfalse]
+      exact groupOffsets_find_unique d K ts (o + (groupsAt d K t).length) ti g0 g hmem hlo hhi
+
+private theorem psiGroupInfo_of_mem (d : CanonicalDescriptor) (K : Nat) {ti g0 g : Nat}
+    (hmem : (ti, g0) ∈ groupOffsets d K (gkrTables d) 0)
+    (hlo : g0 ≤ g) (hhi : g < g0 + (groupsAt d K ti).length) :
+    psiGroupInfo d K g = some (ti, mOf d ti) := by
+  unfold psiGroupInfo
+  rw [groupOffsets_find_unique d K (gkrTables d) 0 ti g0 g hmem hlo hhi]
+  rfl
+
+private theorem foldr_max_ge {α : Type} (f : α → Nat) :
+    ∀ (l : List α) (a : α), a ∈ l → f a ≤ (l.map f).foldr max 0
+  | [], _, h => by cases h
+  | x :: xs, a, h => by
+    simp only [List.mem_cons] at h
+    simp only [List.map_cons, List.foldr_cons]
+    rcases h with rfl | h
+    · exact Nat.le_max_left _ _
+    · exact Nat.le_trans (foldr_max_ge f xs a h) (Nat.le_max_right _ _)
+
+private theorem logRows_le_nMax (d : CanonicalDescriptor) {ti : Nat} (hti : ti < d.tables.length) :
+    (d.tables.getD ti ⟨"", 0, []⟩).logRows ≤ nMax d := by
+  unfold nMax
+  have hne : d.tables.isEmpty = false := by
+    cases ht : d.tables with
+    | nil => rw [ht] at hti; simp at hti
+    | cons _ _ => rfl
+  rw [hne]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  have hmem : d.tables.getD ti ⟨"", 0, []⟩ ∈ d.tables := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hti, Option.getD_some]
+    exact List.getElem_mem hti
+  exact Nat.le_trans (foldr_max_ge (·.logRows) d.tables _ hmem) (Nat.le_max_left _ _)
+
+private theorem rOf_le_nMax (d : CanonicalDescriptor) {ti : Nat} (hti : ti < d.tables.length) :
+    rOf d ti ≤ nMax d := by
+  have h1 := logRows_le_nMax d hti
+  have h2 : minBlindedRowVars ≤ nMax d := by unfold nMax; exact Nat.le_max_right _ _
+  unfold rOf rowVars
+  omega
+
+private theorem zcTables_lt (d : CanonicalDescriptor) {ti : Nat} (h : ti ∈ zcTables d) :
+    ti < d.tables.length := by
+  unfold zcTables at h
+  simp only [List.mem_filter, List.mem_range] at h
+  exact h.1
+
+private theorem gkrTables_lt (d : CanonicalDescriptor) {ti : Nat} (h : ti ∈ gkrTables d) :
+    ti < d.tables.length := by
+  unfold gkrTables at h
+  simp only [List.mem_filter, List.mem_range] at h
+  exact h.1
+
+private theorem evalTables_lt (d : CanonicalDescriptor) {ti : Nat} (h : ti ∈ evalTables d) :
+    ti < d.tables.length := by
+  unfold evalTables at h
+  simp only [List.mem_filter, List.mem_range] at h
+  exact h.1
+
+private theorem mapZ_wf {α F σ : Type} (P : ZClaims F → Prop)
+    (hemp : P .empty) (happ : ∀ a b, P a → P b → P (a.app b))
+    (f : α → σ → Except ZErr (ZClaims F × σ)) :
+    ∀ (xs : List α) (s s' : σ) (cls : ZClaims F),
+      (∀ x ∈ xs, ∀ s0 cls0 s1, f x s0 = .ok (cls0, s1) → P cls0) →
+      mapZ f xs s = .ok (cls, s') → P cls
+  | [], _, _, _, _, h => by
+    simp only [mapZ, Except.ok.injEq, Prod.mk.injEq] at h
+    rw [← h.1]; exact hemp
+  | x :: xs, s, s', cls, hf, h => by
+    unfold mapZ at h
+    obtain ⟨⟨a, s1⟩, h1, h⟩ := except_bind_ok h
+    obtain ⟨⟨b, s2⟩, h2, h⟩ := except_bind_ok h
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    rw [← h.1]
+    exact happ a b (hf x List.mem_cons_self s a s1 h1)
+      (mapZ_wf P hemp happ f xs s1 s2 b (fun y hy => hf y (List.mem_cons_of_mem _ hy)) h2)
+
+private theorem ZClaimsWF_empty {F : Type} (d : CanonicalDescriptor) (K : Nat) :
+    ZClaimsWF (F := F) d K .empty :=
+  ⟨fun _ h => False.elim (List.not_mem_nil h),
+   fun _ h => False.elim (List.not_mem_nil h),
+   fun _ h => False.elim (List.not_mem_nil h)⟩
+
+private theorem ZClaimsWF_app {F : Type} {d : CanonicalDescriptor} {K : Nat} {a b : ZClaims F}
+    (ha : ZClaimsWF d K a) (hb : ZClaimsWF d K b) : ZClaimsWF d K (a.app b) := by
+  refine ⟨fun cl hcl => ?_, fun cl hcl => ?_, fun cl hcl => ?_⟩
+  · rcases List.mem_append.mp hcl with h | h; exact ha.1 cl h; exact hb.1 cl h
+  · rcases List.mem_append.mp hcl with h | h; exact ha.2.1 cl h; exact hb.2.1 cl h
+  · rcases List.mem_append.mp hcl with h | h; exact ha.2.2 cl h; exact hb.2.2 cl h
+
+private theorem chanTables_wf {F σ : Type} [LawfulField F] [DecidableEq F]
+    {ι : Fp61 → F} {limb : Nat → F} {ch : ZChan F σ}
+    {d : CanonicalDescriptor} {pub : TableAssignment} {K : Nat} {lp : List F} {alpha : F}
+    {bp ptb : List F} (hptb : ptb.length = nMax d + 2) :
+    ∀ (tts : List (Nat × Nat)) (s s' : σ) (tot : F) (cls : ZClaims F),
+      (∀ tt ∈ tts, tt ∈ groupOffsets d K (gkrTables d) 0) →
+      chanTables ι limb ch d pub K lp alpha bp ptb tts s = .ok ((tot, cls), s') →
+      ZClaimsWF d K cls
+  | [], _, _, _, _, _, h => by
+    simp only [chanTables, Except.ok.injEq, Prod.mk.injEq] at h
+    rw [← h.1.2]; exact ZClaimsWF_empty d K
+  | (ti, g0) :: tts, s, s', tot, cls, hmem, h => by
+    unfold chanTables at h
+    obtain ⟨⟨⟨a, ca⟩, s1⟩, h1, h⟩ := except_bind_ok h
+    obtain ⟨⟨⟨b, cb⟩, s2⟩, h2, h⟩ := except_bind_ok h
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    rw [← h.1.2]
+    refine ZClaimsWF_app ?_ (chanTables_wf hptb tts s1 s2 b cb
+      (fun x hx => hmem x (List.mem_cons_of_mem _ hx)) h2)
+    have htiMem : (ti, g0) ∈ groupOffsets d K (gkrTables d) 0 := hmem _ List.mem_cons_self
+    have htiLt : ti < d.tables.length := gkrTables_lt d (mem_groupOffsets_in_gkr d K _ 0 ti g0 htiMem)
+    have hrLe := rOf_le_nMax d htiLt
+    unfold chanTable at h1
+    obtain ⟨⟨⟨val, clsC⟩, s1'⟩, hr1, h1⟩ := except_bind_ok h1
+    obtain ⟨⟨⟨psi, pcl⟩, s2'⟩, hr2, h1⟩ := except_bind_ok h1
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h1
+    rw [← h1.1.2]
+    have hsubLen : (ptb.take (rOf d ti) ++ (ptb.drop (nMax d)).take 2).length = mOf d ti := by
+      simp only [List.length_append, List.length_take, List.length_drop, hptb, mOf]
+      omega
+    refine ⟨fun cl hcl => ?_, fun _ h => False.elim (List.not_mem_nil h), fun cl hcl => ?_⟩
+    · obtain ⟨rfl, hpt, hcom⟩ := readZ_wf hr1 cl hcl
+      exact ⟨htiLt, hcom, by rw [hpt]; exact hsubLen⟩
+    · obtain ⟨hlo, hhi, hlimb, hpt⟩ := readPsi_wf hr2 cl hcl
+      exact ⟨hlimb, ti, by rw [hpt, hsubLen]; exact psiGroupInfo_of_mem d K htiMem hlo hhi⟩
+
+private theorem chanEvalTables_wf {F σ : Type} [LawfulField F] [DecidableEq F]
+    {ι : Fp61 → F} {ch : ZChan F σ}
+    {d : CanonicalDescriptor} {pub : TableAssignment} {K : Nat} {rho : F} {cw ptb : List F}
+    (hptb : ptb.length = nMax d + 2) :
+    ∀ (tis : List Nat) (s s' : σ) (tot : F) (cls : ZClaims F),
+      (∀ ti ∈ tis, ti ∈ evalTables d) →
+      chanEvalTables ι ch d pub rho cw ptb tis s = .ok ((tot, cls), s') →
+      ZClaimsWF d K cls
+  | [], _, _, _, _, _, h => by
+    simp only [chanEvalTables, Except.ok.injEq, Prod.mk.injEq] at h
+    rw [← h.1.2]; exact ZClaimsWF_empty d K
+  | ti :: tis, s, s', tot, cls, hmem, h => by
+    unfold chanEvalTables at h
+    obtain ⟨⟨⟨a, ca⟩, s1⟩, h1, h⟩ := except_bind_ok h
+    obtain ⟨⟨⟨b, cb⟩, s2⟩, h2, h⟩ := except_bind_ok h
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h
+    rw [← h.1.2]
+    refine ZClaimsWF_app ?_ (chanEvalTables_wf hptb tis s1 s2 b cb
+      (fun x hx => hmem x (List.mem_cons_of_mem _ hx)) h2)
+    have htiLt : ti < d.tables.length := evalTables_lt d (hmem _ List.mem_cons_self)
+    have hrLe := rOf_le_nMax d htiLt
+    unfold chanEvalTable at h1
+    obtain ⟨⟨⟨val, clsC⟩, s1'⟩, hr1, h1⟩ := except_bind_ok h1
+    obtain ⟨s2', _, h1⟩ := except_bind_ok h1
+    simp only [Except.ok.injEq, Prod.mk.injEq] at h1
+    rw [← h1.1.2]
+    have hsubLen : (ptb.take (rOf d ti) ++ (ptb.drop (nMax d)).take 2).length = mOf d ti := by
+      simp only [List.length_append, List.length_take, List.length_drop, hptb, mOf]
+      omega
+    refine ⟨fun cl hcl => ?_, fun _ h => False.elim (List.not_mem_nil h), fun _ h => False.elim (List.not_mem_nil h)⟩
+    obtain ⟨rfl, hpt, hcom⟩ := readZ_wf hr1 cl hcl
+    exact ⟨htiLt, hcom, by rw [hpt]; exact hsubLen⟩
+
+/-- **Every accepted `verifyZk` transcript produces well-formed claims (`ZClaimsWF d K cls`)** whose
+    column points match `mOf d cl.table`, whose Libra slots lie in `[0, zcRounds + invRounds + nMax + 2)`
+    with `ell ≤ maxLibraEll d K`, and whose `psi` limb indices lie in `[0, 5)` with points matching
+    their table's `mOf`. -/
+theorem verifyZk_claims_wf {F σ : Type} [LawfulField F] [DecidableEq F]
+    {ι : Fp61 → F} {limb : Nat → F} {ch : ZChan F σ}
+    {d : CanonicalDescriptor} {pub : TableAssignment} {K : Nat} {pub2 : F → TableAssignment}
+    {s : σ} {cls : ZClaims F}
+    (h : verifyZk ι limb ch d pub K pub2 s = .ok cls) :
+    ZClaimsWF d K cls := by
+  unfold verifyZk at h
+  obtain ⟨s1, _, h⟩ := except_bind_ok h
+  obtain ⟨⟨pubC, s2⟩, _, h⟩ := except_bind_ok h
+  obtain ⟨⟨alpha, s3⟩, _, h⟩ := except_bind_ok h
+  obtain ⟨⟨beta, s4⟩, _, h⟩ := except_bind_ok h
+  dsimp only at h
+  have ⟨s5, h⟩ : ∃ s5,
+      (do
+        let (zc, s) ← mapZ (fun (x : Nat × Nat) s => zcZ ι ch d pubC x.1 x.2 s) (offsets d (zcTables d) 0) s5
+        let (ic, s) ← mapZ (fun (x : (Nat × Nat) × (Nat × Nat)) s =>
+          invZ ι limb ch d pubC K alpha (powers beta (maxArity d)) x.1.1 x.1.2 x.2.2 s)
+          ((offsets d (gkrTables d) (zcRounds d)).zip (groupOffsets d K (gkrTables d) 0)) s
+        if (gkrTables d).isEmpty && (evalTables d).isEmpty then .ok (zc.app ic)
+        else do
+          let (cc, _) ← channelZ ι limb ch d pubC K alpha (powers beta (maxArity d)) (zcRounds d + invRounds d) s
+          .ok ((zc.app ic).app cc)) = .ok cls := by
+    split at h
+    · obtain ⟨s5, _, h'⟩ := except_bind_ok h; exact ⟨s5, h'⟩
+    · obtain ⟨s5, _, h'⟩ := except_bind_ok h; exact ⟨s5, h'⟩
+  obtain ⟨⟨zc, s6⟩, h6, h⟩ := except_bind_ok h
+  dsimp only at h
+  obtain ⟨⟨ic, s7⟩, h7, h⟩ := except_bind_ok h
+  dsimp only at h
+  have hzc : ZClaimsWF d K zc := by
+    refine mapZ_wf (ZClaimsWF d K) (ZClaimsWF_empty d K) (fun _ _ => ZClaimsWF_app) _ _ s5 s6 zc ?_ h6
+    intro ⟨ti, slot0⟩ hmem s0 cls0 s1' hzc1
+    obtain ⟨htiMem, _, hslotHi⟩ := mem_offsets_bound d (zcTables d) 0 ti slot0 hmem
+    have htiLt := zcTables_lt d htiMem
+    unfold zcZ at hzc1
+    dsimp only at hzc1
+    obtain ⟨⟨g, q1⟩, _, hzc1⟩ := except_bind_ok hzc1
+    dsimp only at hzc1
+    obtain ⟨⟨tau, q2⟩, _, hzc1⟩ := except_bind_ok hzc1
+    dsimp only at hzc1
+    obtain ⟨⟨⟨⟨pt, f⟩, lc⟩, q3⟩, hd3, hzc1⟩ := except_bind_ok hzc1
+    dsimp only at hzc1
+    obtain ⟨⟨⟨val, clsC⟩, q4⟩, hd4, hzc1⟩ := except_bind_ok hzc1
+    dsimp only at hzc1
+    split at hzc1
+    · simp only [Except.ok.injEq, Prod.mk.injEq] at hzc1
+      rw [← hzc1.1]
+      obtain ⟨hptLen, hlc⟩ := maskedSc_wf hd3
+      refine ⟨fun cl hcl => ?_, fun cl hcl => ?_, fun _ h => False.elim (List.not_mem_nil h)⟩
+      · obtain ⟨rfl, hpt, hcom⟩ := readZ_wf hd4 cl hcl
+        exact ⟨htiLt, hcom, by rw [hpt]; exact hptLen⟩
+      · obtain ⟨_, hlt, hell⟩ := hlc cl hcl
+        have hzcR : slot0 + mOf d ti ≤ zcRounds d := by unfold zcRounds; omega
+        have hellLe : ellOf (((gatesOf d ti).map fun g => exprDegree g.expr).foldr max 0 + 2) ≤ maxLibraEll d K := by
+          unfold maxLibraEll
+          exact Nat.le_trans
+            (foldr_max_ge (fun t => ellOf (((gatesOf d t).map fun g => exprDegree g.expr).foldr max 0 + 2))
+              (zcTables d) ti htiMem)
+            (Nat.le_max_left _ _)
+        exact ⟨by omega, by rw [hell]; exact hellLe⟩
+    · cases hzc1
+  have hic : ZClaimsWF d K ic := by
+    refine mapZ_wf (ZClaimsWF d K) (ZClaimsWF_empty d K) (fun _ _ => ZClaimsWF_app) _ _ s6 s7 ic ?_ h7
+    intro ⟨⟨ti, slot0⟩, ⟨ti', g0⟩⟩ hmem s0 cls0 s1' hinv1
+    have htiEq : ti = ti' := by
+      have aux : ∀ (ts : List Nat) (o1 o2 : Nat) (x : (Nat × Nat) × (Nat × Nat)),
+          x ∈ (offsets d ts o1).zip (groupOffsets d K ts o2) → x.1.1 = x.2.1 := by
+        intro ts; induction ts with
+        | nil => intro _ _ _ hx; cases hx
+        | cons t ts ih =>
+          intro o1 o2 x hx
+          simp only [offsets, groupOffsets, List.zip_cons_cons, List.mem_cons] at hx
+          rcases hx with rfl | hx
+          · rfl
+          · exact ih _ _ _ hx
+      exact aux (gkrTables d) (zcRounds d) 0 _ hmem
+    subst htiEq
+    have hmem1 : (ti, slot0) ∈ offsets d (gkrTables d) (zcRounds d) := (List.of_mem_zip hmem).1
+    have hmem2 : (ti, g0) ∈ groupOffsets d K (gkrTables d) 0 := (List.of_mem_zip hmem).2
+    obtain ⟨htiMem, _, hslotHi⟩ := mem_offsets_bound d (gkrTables d) (zcRounds d) ti slot0 hmem1
+    have htiLt := gkrTables_lt d htiMem
+    unfold invZ at hinv1
+    dsimp only at hinv1
+    obtain ⟨⟨io, q1⟩, _, hinv1⟩ := except_bind_ok hinv1
+    dsimp only at hinv1
+    obtain ⟨⟨tau, q2⟩, _, hinv1⟩ := except_bind_ok hinv1
+    dsimp only at hinv1
+    obtain ⟨⟨⟨⟨pt, f⟩, lc⟩, q3⟩, hd3, hinv1⟩ := except_bind_ok hinv1
+    dsimp only at hinv1
+    obtain ⟨⟨⟨val, clsC⟩, q4⟩, hd4, hinv1⟩ := except_bind_ok hinv1
+    dsimp only at hinv1
+    obtain ⟨⟨⟨psi, pcl⟩, q5⟩, hd5, hinv1⟩ := except_bind_ok hinv1
+    dsimp only at hinv1
+    split at hinv1
+    · simp only [Except.ok.injEq, Prod.mk.injEq] at hinv1
+      rw [← hinv1.1]
+      obtain ⟨hptLen, hlc⟩ := maskedSc_wf hd3
+      refine ⟨fun cl hcl => ?_, fun cl hcl => ?_, fun cl hcl => ?_⟩
+      · obtain ⟨rfl, hpt, hcom⟩ := readZ_wf hd4 cl hcl
+        exact ⟨htiLt, hcom, by rw [hpt]; exact hptLen⟩
+      · obtain ⟨_, hlt, hell⟩ := hlc cl hcl
+        have hinvR : slot0 + mOf d ti ≤ zcRounds d + invRounds d := by unfold invRounds; exact hslotHi
+        have hellLe : ellOf (3 + maxGroup d K ti) ≤ maxLibraEll d K := by
+          unfold maxLibraEll
+          exact Nat.le_trans
+            (foldr_max_ge (fun t => ellOf (3 + maxGroup d K t)) (gkrTables d) ti htiMem)
+            (Nat.le_trans (Nat.le_max_left _ _) (Nat.le_max_right _ _))
+        exact ⟨by omega, by rw [hell]; exact hellLe⟩
+      · obtain ⟨hlo, hhi, hlimb, hpt⟩ := readPsi_wf hd5 cl hcl
+        exact ⟨hlimb, ti, by rw [hpt, hptLen]; exact psiGroupInfo_of_mem d K hmem2 hlo hhi⟩
+    · cases hinv1
+  by_cases hem : ((gkrTables d).isEmpty && (evalTables d).isEmpty) = true
+  · rw [ite_eq_left hem] at h
+    simp only [Except.ok.injEq] at h
+    rw [← h]
+    exact ZClaimsWF_app hzc hic
+  · rw [ite_eq_right hem] at h
+    obtain ⟨⟨cc, s8⟩, h8, h⟩ := except_bind_ok h
+    simp only [Except.ok.injEq] at h
+    rw [← h]
+    refine ZClaimsWF_app (ZClaimsWF_app hzc hic) ?_
+    unfold channelZ at h8
+    have hchBody : ∀ (lp : List F) (rho : F) (cw : List F) (q2 : σ),
+        (do
+          let s ← ch.count q2 ((gkrTables d).length + (evalTables d).length)
+          let (((ptb, f), lc), s) ← maskedSc ι ch (nMax d + 2) (chanDeg d K) (zcRounds d + invRounds d) s
+          let ((totB, clsB), s) ← chanTables ι limb ch d pubC K lp alpha (powers beta (maxArity d)) ptb
+            (groupOffsets d K (gkrTables d) 0) s
+          let ((totE, clsE), s) ← chanEvalTables ι ch d pubC rho cw ptb (evalTables d) s
+          if f = add totB totE then
+            Except.ok ((⟨clsB.cols ++ clsE.cols, lc, clsB.psi ++ clsE.psi⟩ : ZClaims F), s)
+          else Except.error ZErr.channel) = Except.ok (cc, s8) →
+        ZClaimsWF d K cc := by
+      intro lp rho cw q2 hb
+      obtain ⟨q3, _, hb⟩ := except_bind_ok hb
+      dsimp only at hb
+      obtain ⟨⟨⟨⟨ptb, f⟩, lc⟩, q4⟩, hc4, hb⟩ := except_bind_ok hb
+      dsimp only at hb
+      obtain ⟨⟨⟨totB, clsB⟩, q5⟩, hc5, hb⟩ := except_bind_ok hb
+      dsimp only at hb
+      obtain ⟨⟨⟨totE, clsE⟩, q6⟩, hc6, hb⟩ := except_bind_ok hb
+      dsimp only at hb
+      split at hb
+      · simp only [Except.ok.injEq, Prod.mk.injEq] at hb
+        rw [← hb.1]
+        obtain ⟨hptb, hlc⟩ := maskedSc_wf hc4
+        have hB := chanTables_wf hptb _ q4 q5 totB clsB (fun _ hx => hx) hc5
+        have hE := chanEvalTables_wf (K := K) hptb _ q5 q6 totE clsE (fun _ hx => hx) hc6
+        have hchEll : ellOf (chanDeg d K) ≤ maxLibraEll d K := by
+          unfold maxLibraEll
+          rw [ite_eq_right hem]
+          exact Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)
+        refine ⟨fun cl hcl => ?_, fun cl hcl => ?_, fun cl hcl => ?_⟩
+        · rcases List.mem_append.mp hcl with h' | h'; exact hB.1 cl h'; exact hE.1 cl h'
+        · obtain ⟨_, hlt, hell⟩ := hlc cl hcl
+          exact ⟨hlt, by rw [hell]; exact hchEll⟩
+        · rcases List.mem_append.mp hcl with h' | h'; exact hB.2.2 cl h'; exact hE.2.2 cl h'
+      · cases hb
+    have hchStep2 : ∀ (lp : List F) (q1 : σ),
+        (do
+          let ((rho, cw), s) ← if (evalTables d).isEmpty then Except.ok ((zero, []), q1) else do
+            let (rho, s) ← ch.draw q1
+            let (eps, s) ← ch.draw s
+            Except.ok ((rho, (powers eps (d.evalChecks.length + 1)).drop 1), s)
+          let s ← ch.count s ((gkrTables d).length + (evalTables d).length)
+          let (((ptb, f), lc), s) ← maskedSc ι ch (nMax d + 2) (chanDeg d K) (zcRounds d + invRounds d) s
+          let ((totB, clsB), s) ← chanTables ι limb ch d pubC K lp alpha (powers beta (maxArity d)) ptb
+            (groupOffsets d K (gkrTables d) 0) s
+          let ((totE, clsE), s) ← chanEvalTables ι ch d pubC rho cw ptb (evalTables d) s
+          if f = add totB totE then
+            Except.ok ((⟨clsB.cols ++ clsE.cols, lc, clsB.psi ++ clsE.psi⟩ : ZClaims F), s)
+          else Except.error ZErr.channel) = Except.ok (cc, s8) →
+        ZClaimsWF d K cc := by
+      intro lp q1 hb
+      dsimp only at hb
+      split at hb
+      · obtain ⟨⟨⟨rho, cw⟩, q2⟩, _, hb⟩ := except_bind_ok hb
+        exact hchBody lp rho cw q2 hb
+      · obtain ⟨⟨rho, s1'⟩, _, hb⟩ := except_bind_ok hb
+        dsimp only at hb
+        obtain ⟨⟨eps, s2'⟩, _, hb⟩ := except_bind_ok hb
+        dsimp only at hb
+        obtain ⟨⟨⟨rho', cw'⟩, q2⟩, _, hb⟩ := except_bind_ok hb
+        exact hchBody lp rho' cw' q2 hb
+    dsimp only at h8
+    split at h8
+    · obtain ⟨⟨lp, q1⟩, _, h8⟩ := except_bind_ok h8
+      exact hchStep2 lp q1 h8
+    · obtain ⟨⟨lam, s1'⟩, _, h8⟩ := except_bind_ok h8
+      dsimp only at h8
+      obtain ⟨⟨lp, q1⟩, _, h8⟩ := except_bind_ok h8
+      exact hchStep2 lp q1 h8
+
+/-- Three-layout WHIR-to-PIOP binding contract on well-formed verifier claim bundles
+    (`ZClaimsWF d K cls`, discharged constructively by `verifyZk_claims_wf`): every routed claim
+    matches its block width in `(L_batch, L_psi, L_late)`, and whenever every routed claim holds on
+    its cut sub-table `(cut L_batch B_batch, cut L_psi B_psi, cut L_late (B_late c))`, the unbatched
+    PIOP claim bundle `ZkClaimsOk` holds on `(phaseMerge pub (pub2 c), phaseMerge C1 (C2 c), Gc c, Psi c)`.
+    Instantiated constructively for `p256EcdsaDescriptorALinked` in `p256Linked_threeLayoutBinding`! -/
 def ThreeLayoutBinding {F : Type} [LawfulField F]
-    (ι : Fp61 → F) (limb : Nat → F) (d : CanonicalDescriptor)
+    (ι : Fp61 → F) (limb : Nat → F) (d : CanonicalDescriptor) (K : Nat)
     (pub C1 : TableAssignment) (pub2 C2 : F → TableAssignment)
     (Gc Psi : F → Nat → Nat → Nat → Fp61)
     (L_batch L_psi L_late : Dsig.Piop.Batch.Layout)
     (B_batch B_psi : Nat → F) (B_late : F → Nat → F)
     (clBatch clPsi clLate : F → ZClaims F → List (Dsig.Piop.Batch.Claim F)) : Prop :=
-  (∀ c cls, ∀ cl ∈ clBatch c cls, cl.point.length = L_batch.width cl.table) ∧
-  (∀ c cls, ∀ cl ∈ clPsi c cls, cl.point.length = L_psi.width cl.table) ∧
-  (∀ c cls, ∀ cl ∈ clLate c cls, cl.point.length = L_late.width cl.table) ∧
-  (∀ c cls,
+  (∀ c cls, ZClaimsWF d K cls → ∀ cl ∈ clBatch c cls, cl.point.length = L_batch.width cl.table) ∧
+  (∀ c cls, ZClaimsWF d K cls → ∀ cl ∈ clPsi c cls, cl.point.length = L_psi.width cl.table) ∧
+  (∀ c cls, ZClaimsWF d K cls → ∀ cl ∈ clLate c cls, cl.point.length = L_late.width cl.table) ∧
+  (∀ c cls, ZClaimsWF d K cls →
     (∀ cl ∈ clBatch c cls, mle (cut L_batch B_batch cl.table) cl.point = cl.value) →
     (∀ cl ∈ clPsi c cls, mle (cut L_psi B_psi cl.table) cl.point = cl.value) →
     (∀ cl ∈ clLate c cls, mle (cut L_late (B_late c) cl.table) cl.point = cl.value) →
@@ -434,7 +975,7 @@ private theorem length_filter_le_of_imp {α : Type} (p q : α → Bool)
       omega
 
 /-- Lifting a 3-commitment staggered batched run to an unbatched `RunGoodZk2` run via
-    `joint_three_layout_claims_sound`. -/
+    `verifyZk_claims_wf` and `joint_three_layout_claims_sound`. -/
 theorem runGoodZk2Staggered_implies_runGoodZk2 {F : Type} [LawfulField F] [DecidableEq F]
     (ι : Fp61 → F) (limb : Nat → F) (d : CanonicalDescriptor)
     (pub C1 : TableAssignment) (pub2 C2 : F → TableAssignment)
@@ -442,7 +983,7 @@ theorem runGoodZk2Staggered_implies_runGoodZk2 {F : Type} [LawfulField F] [Decid
     (L_batch L_psi L_late : Dsig.Piop.Batch.Layout)
     (B_batch B_psi : Nat → F) (B_late : F → Nat → F)
     (clBatch clPsi clLate : F → ZClaims F → List (Dsig.Piop.Batch.Claim F))
-    (hBind : ThreeLayoutBinding ι limb d pub C1 pub2 C2 Gc Psi L_batch L_psi L_late
+    (hBind : ThreeLayoutBinding ι limb d K pub C1 pub2 C2 Gc Psi L_batch L_psi L_late
       B_batch B_psi B_late clBatch clPsi clLate)
     (v : List F)
     (hGood : RunGoodZk2Staggered ι limb d pub pub2 P K L_batch L_psi L_late
@@ -456,39 +997,864 @@ theorem runGoodZk2Staggered_implies_runGoodZk2 {F : Type} [LawfulField F] [Decid
     cases hv : verifyZk ι limb (zInteractive P) d pub K pub2 ⟨[], c :: u, 0⟩ with
     | error _ => simp [hv] at hGood
     | ok cls =>
+      have hwf : ZClaimsWF d K cls := verifyZk_claims_wf hv
       simp only [hv, Bool.and_eq_true, decide_eq_true_eq] at hGood ⊢
       obtain ⟨⟨haB, haP⟩, haL⟩ := hGood
       obtain ⟨hCutB, hCutP, hCutL⟩ :=
         joint_three_layout_claims_sound L_batch L_psi L_late B_batch B_psi (B_late c)
           (clBatch c cls) (clPsi c cls) (clLate c cls)
-          (hBind.1 c cls) (hBind.2.1 c cls) (hBind.2.2.1 c cls) haB haP haL
-      exact hBind.2.2.2 c cls hCutB hCutP hCutL
+          (hBind.1 c cls hwf) (hBind.2.1 c cls hwf) (hBind.2.2.1 c cls hwf) haB haP haL
+      exact hBind.2.2.2 c cls hwf hCutB hCutP hCutL
+
+/-! ### Concrete `Ext5` Kronecker Libra opening & instantiated `ThreeLayoutBinding` for `p256EcdsaDescriptorALinked` -/
+
+/-- Canonical base-field embedding `Fp61 → Ext5` (`x ↦ (x, 0, 0, 0, 0)`). -/
+def ext5OfFp (x : Fp61) : Ext5 :=
+  ⟨x, CommRingOps.zero, CommRingOps.zero, CommRingOps.zero, CommRingOps.zero⟩
+
+/-- Standard monomial basis `l ↦ X^l` of `Ext5 = Fp61[X] / (X^5 - X - 5)`. -/
+def ext5Basis (l : Nat) : Ext5 := ringPow Ext5.genX l
+
+theorem ext5OfFp_hom : FpHom ext5OfFp where
+  map_zero := rfl
+  map_one := rfl
+  inj _ _ h := congrArg Ext5.c0 h
+  map_zero' := rfl
+  map_one' := rfl
+  map_add a b := by
+    apply Ext5.ext
+    · rfl
+    · exact (LawfulCommRing.add_zero CommRingOps.zero).symm
+    · exact (LawfulCommRing.add_zero CommRingOps.zero).symm
+    · exact (LawfulCommRing.add_zero CommRingOps.zero).symm
+    · exact (LawfulCommRing.add_zero CommRingOps.zero).symm
+  map_mul a b := by
+    show ext5OfFp (CommRingOps.mul a b) = Ext5.mul (ext5OfFp a) (ext5OfFp b)
+    apply Ext5.ext <;>
+    · simp only [ext5OfFp, Ext5.mul, Ext5.actCoeffs, Ext5.toCoeffs, Ext5.scale, Ext5.shiftX, Ext5.add,
+        Ext5.zero]
+      field_alg
+  map_neg a := by
+    have hz : (CommRingOps.zero : Fp61) = CommRingOps.neg CommRingOps.zero := by field_alg
+    apply Ext5.ext
+    · rfl
+    · exact hz
+    · exact hz
+    · exact hz
+    · exact hz
+  map_sub a b := by
+    have hz : (CommRingOps.zero : Fp61) = CommRingOps.add CommRingOps.zero (CommRingOps.neg CommRingOps.zero) := by
+      field_alg
+    apply Ext5.ext
+    · exact LawfulCommRing.sub_eq_add_neg a b
+    · exact hz
+    · exact hz
+    · exact hz
+    · exact hz
+
+/-- Exact mirror of `crates/dsig-field/src/ext5.rs:405-415` (`limb_kronecker_point`):
+    `d_0 = 1 + X`, `d_1 = 1 + X^2`, `d_2 = 1 + X^4`, `z_b = X^(2^b) · d_b⁻¹`, `c = (d_0 d_1 d_2)⁻¹`. -/
+def ext5KronD0 : Ext5 := Ext5.add Ext5.one Ext5.genX
+def ext5KronD1 : Ext5 := Ext5.add Ext5.one (Ext5.mul Ext5.genX Ext5.genX)
+def ext5KronD2 : Ext5 := Ext5.add Ext5.one (Ext5.mul (Ext5.mul Ext5.genX Ext5.genX) (Ext5.mul Ext5.genX Ext5.genX))
+def ext5KronZ0 : Ext5 := Ext5.mul Ext5.genX (LawfulField.inv ext5KronD0)
+def ext5KronZ1 : Ext5 := Ext5.mul (Ext5.mul Ext5.genX Ext5.genX) (LawfulField.inv ext5KronD1)
+def ext5KronZ2 : Ext5 := Ext5.mul (Ext5.mul (Ext5.mul Ext5.genX Ext5.genX) (Ext5.mul Ext5.genX Ext5.genX)) (LawfulField.inv ext5KronD2)
+def ext5KronPoint : List Ext5 := [ext5KronZ0, ext5KronZ1, ext5KronZ2]
+def ext5KronScale : Ext5 := LawfulField.inv (Ext5.mul (Ext5.mul ext5KronD0 ext5KronD1) ext5KronD2)
+
+private theorem ext5KronD0_ne_zero : ext5KronD0 ≠ Ext5.zero := by decide
+private theorem ext5KronD1_ne_zero : ext5KronD1 ≠ Ext5.zero := by decide
+private theorem ext5KronD2_ne_zero : ext5KronD2 ≠ Ext5.zero := by decide
+
+theorem ext5KronScale_ne_zero : ext5KronScale ≠ Ext5.zero := by
+  have h01 : Ext5.mul ext5KronD0 ext5KronD1 ≠ Ext5.zero := fun h =>
+    (LawfulIntegralDomain.mul_eq_zero ext5KronD0 ext5KronD1 h).elim ext5KronD0_ne_zero ext5KronD1_ne_zero
+  have h012 : Ext5.mul (Ext5.mul ext5KronD0 ext5KronD1) ext5KronD2 ≠ Ext5.zero := fun h =>
+    (LawfulIntegralDomain.mul_eq_zero _ ext5KronD2 h).elim h01 ext5KronD2_ne_zero
+  intro hz
+  have hc := LawfulField.mul_inv_cancel (Ext5.mul (Ext5.mul ext5KronD0 ext5KronD1) ext5KronD2) h012
+  change Ext5.mul (Ext5.mul (Ext5.mul ext5KronD0 ext5KronD1) ext5KronD2) ext5KronScale = Ext5.one at hc
+  rw [hz] at hc
+  have h0 : Ext5.zero = Ext5.one := by
+    have hm := LawfulCommRing.mul_zero (Ext5.mul (Ext5.mul ext5KronD0 ext5KronD1) ext5KronD2)
+    exact hm.symm.trans hc
+  exact LawfulIntegralDomain.zero_ne_one h0
+
+/-- Fold all 8 base-field limb slices `l ∈ 0..7` of a Libra mask bank into 5 canonical `Ext5`
+    limbs via `X^5 = 5 + X`, `X^6 = 5X + X^2`, `X^7 = 5X^2 + X^3` — sound even when an untrusted
+    commitment places arbitrary nonzero values in padded limbs `5, 6, 7`. -/
+def extractGcFromBank (bank : Nat → Fp61) (slot l u : Nat) : Fp61 :=
+  let cell (k : Nat) : Fp61 := bank (u + 16 * slot + 2048 * k)
+  match l with
+  | 0 => CommRingOps.add (cell 0) (CommRingOps.mul (Fp61.ofNat 5) (cell 5))
+  | 1 => CommRingOps.add (cell 1) (CommRingOps.add (cell 5) (CommRingOps.mul (Fp61.ofNat 5) (cell 6)))
+  | 2 => CommRingOps.add (cell 2) (CommRingOps.add (cell 6) (CommRingOps.mul (Fp61.ofNat 5) (cell 7)))
+  | 3 => CommRingOps.add (cell 3) (cell 7)
+  | 4 => cell 4
+  | _ => Fp61.zero
+
+private theorem ext5_x5 : ringPow Ext5.genX 5 = Ext5.add (ext5OfFp (Fp61.ofNat 5)) (ext5Basis 1) := by decide
+private theorem ext5_x6 : ringPow Ext5.genX 6 = Ext5.add (Ext5.mul (ext5OfFp (Fp61.ofNat 5)) (ext5Basis 1)) (ext5Basis 2) := by decide
+private theorem ext5_x7 : ringPow Ext5.genX 7 = Ext5.add (Ext5.mul (ext5OfFp (Fp61.ofNat 5)) (ext5Basis 2)) (ext5Basis 3) := by decide
+
+private theorem mle_three_expand {R : Type} [LawfulCommRing R] (f : Nat → R) (z0 z1 z2 : R) :
+    mle f [z0, z1, z2] =
+      add (mul (mul (sub one z0) (sub one z1)) (add (mul (sub one z2) (f 0)) (mul z2 (f 4))))
+      (add (mul (mul z0 (sub one z1)) (add (mul (sub one z2) (f 1)) (mul z2 (f 5))))
+      (add (mul (mul (sub one z0) z1) (add (mul (sub one z2) (f 2)) (mul z2 (f 6))))
+           (mul (mul z0 z1) (add (mul (sub one z2) (f 3)) (mul z2 (f 7)))))) := by
+  show foldLow (foldLow (foldLow f z0) z1) z2 0 = _
+  simp only [foldLow]
+  field_alg
+
+private theorem ext5_one_sub_kronZ (x d : Ext5) (hd : d = add one x) (hne : d ≠ zero) :
+    sub one (mul x (LawfulField.inv d)) = LawfulField.inv d := by
+  have hmul : mul d (LawfulField.inv d) = one := LawfulField.mul_inv_cancel d hne
+  have h1 : add (LawfulField.inv d) (mul x (LawfulField.inv d)) = one := by
+    calc add (LawfulField.inv d) (mul x (LawfulField.inv d))
+        = mul (add one x) (LawfulField.inv d) := by field_alg
+      _ = mul d (LawfulField.inv d) := by rw [← hd]
+      _ = one := hmul
+  rw [← h1]; field_alg
+
+private theorem ext5_inv_mul_inv {a b : Ext5} (ha : a ≠ zero) (hb : b ≠ zero) :
+    mul (LawfulField.inv a) (LawfulField.inv b) = LawfulField.inv (mul a b) := by
+  have hab : mul a b ≠ zero := fun h =>
+    (LawfulIntegralDomain.mul_eq_zero a b h).elim ha hb
+  apply LawfulIntegralDomain.mul_left_cancel hab
+  rw [LawfulField.mul_inv_cancel _ hab]
+  have h1 : mul (mul a b) (mul (LawfulField.inv a) (LawfulField.inv b)) =
+      mul (mul a (LawfulField.inv a)) (mul b (LawfulField.inv b)) := by field_alg
+  rw [h1, LawfulField.mul_inv_cancel a ha, LawfulField.mul_inv_cancel b hb]
+  field_alg
+
+private theorem kron_combine_alg {R : Type} [LawfulCommRing R]
+    (i0 i1 i2 x1 x2 x4 c f0 f1 f2 f3 f4 f5 f6 f7 : R)
+    (hc : mul (mul i0 i1) i2 = c) :
+    add (mul (mul i0 i1) (add (mul i2 f0) (mul (mul x4 i2) f4)))
+      (add (mul (mul (mul x1 i0) i1) (add (mul i2 f1) (mul (mul x4 i2) f5)))
+      (add (mul (mul i0 (mul x2 i1)) (add (mul i2 f2) (mul (mul x4 i2) f6)))
+           (mul (mul (mul x1 i0) (mul x2 i1)) (add (mul i2 f3) (mul (mul x4 i2) f7))))) =
+    mul c
+      (add (mul one f0)
+      (add (mul x1 f1)
+      (add (mul x2 f2)
+      (add (mul (mul x1 x2) f3)
+      (add (mul x4 f4)
+      (add (mul (mul x1 x4) f5)
+      (add (mul (mul x2 x4) f6)
+           (mul (mul (mul x1 x2) x4) f7)))))))) := by
+  subst hc
+  field_alg
+
+private theorem mle_ext5KronPoint (f : Nat → Ext5) :
+    mle f ext5KronPoint =
+      mul ext5KronScale
+        (add (mul (ext5Basis 0) (f 0))
+        (add (mul (ext5Basis 1) (f 1))
+        (add (mul (ext5Basis 2) (f 2))
+        (add (mul (ext5Basis 3) (f 3))
+        (add (mul (ext5Basis 4) (f 4))
+        (add (mul (ringPow Ext5.genX 5) (f 5))
+        (add (mul (ringPow Ext5.genX 6) (f 6))
+             (mul (ringPow Ext5.genX 7) (f 7))))))))) := by
+  have h01 : mul ext5KronD0 ext5KronD1 ≠ zero := fun h =>
+    (LawfulIntegralDomain.mul_eq_zero _ _ h).elim ext5KronD0_ne_zero ext5KronD1_ne_zero
+  have hs0 : sub one ext5KronZ0 = LawfulField.inv ext5KronD0 :=
+    ext5_one_sub_kronZ Ext5.genX ext5KronD0 rfl ext5KronD0_ne_zero
+  have hs1 : sub one ext5KronZ1 = LawfulField.inv ext5KronD1 :=
+    ext5_one_sub_kronZ (mul Ext5.genX Ext5.genX) ext5KronD1 rfl ext5KronD1_ne_zero
+  have hs2 : sub one ext5KronZ2 = LawfulField.inv ext5KronD2 :=
+    ext5_one_sub_kronZ (mul (mul Ext5.genX Ext5.genX) (mul Ext5.genX Ext5.genX)) ext5KronD2 rfl ext5KronD2_ne_zero
+  have hc : mul (mul (LawfulField.inv ext5KronD0) (LawfulField.inv ext5KronD1)) (LawfulField.inv ext5KronD2) =
+      ext5KronScale := by
+    rw [ext5_inv_mul_inv ext5KronD0_ne_zero ext5KronD1_ne_zero, ext5_inv_mul_inv h01 ext5KronD2_ne_zero]
+    rfl
+  have hx0 : ext5Basis 0 = one := rfl
+  have hx1 : ext5Basis 1 = Ext5.genX := by decide
+  have hx2 : ext5Basis 2 = mul Ext5.genX Ext5.genX := by decide
+  have hx3 : ext5Basis 3 = mul Ext5.genX (mul Ext5.genX Ext5.genX) := by decide
+  have hx4 : ext5Basis 4 = mul (mul Ext5.genX Ext5.genX) (mul Ext5.genX Ext5.genX) := by decide
+  have hx5 : ringPow Ext5.genX 5 = mul Ext5.genX (mul (mul Ext5.genX Ext5.genX) (mul Ext5.genX Ext5.genX)) := by decide
+  have hx6 : ringPow Ext5.genX 6 = mul (mul Ext5.genX Ext5.genX) (mul (mul Ext5.genX Ext5.genX) (mul Ext5.genX Ext5.genX)) := by decide
+  have hx7 : ringPow Ext5.genX 7 = mul (mul Ext5.genX (mul Ext5.genX Ext5.genX)) (mul (mul Ext5.genX Ext5.genX) (mul Ext5.genX Ext5.genX)) := by decide
+  unfold ext5KronPoint
+  rw [mle_three_expand, hs0, hs1, hs2, hx0, hx1, hx2, hx3, hx4, hx5, hx6, hx7]
+  exact kron_combine_alg
+    (LawfulField.inv ext5KronD0) (LawfulField.inv ext5KronD1) (LawfulField.inv ext5KronD2)
+    Ext5.genX (mul Ext5.genX Ext5.genX) (mul (mul Ext5.genX Ext5.genX) (mul Ext5.genX Ext5.genX))
+    ext5KronScale (f 0) (f 1) (f 2) (f 3) (f 4) (f 5) (f 6) (f 7) hc
+
+private theorem powerPoint_len {F : Type} [LawfulField F] (y : F) :
+    ∀ ell : Nat, (powerPoint y ell).length = ell
+  | 0 => rfl
+  | ell + 1 => by simp [powerPoint, powerPoint_len (mul y y) ell]
+
+/-- **Kronecker Libra bank opening identity (`crates/dsig-field/src/ext5.rs:405-415`, `libra.rs:290-296`).**
+    For ANY base-field bank `bank : Nat → Fp61` (even an untrusted commitment with arbitrary
+    entries in padded limbs `5..7`), evaluating `ext5OfFp ∘ bank` at the 14-variable Kronecker
+    opening point `(powerPoint r ell ++ zeros, toBits 7 slot, ext5KronPoint)` equals
+    `ext5KronScale · libraEval ext5OfFp ext5Basis (extractGcFromBank bank) slot ell r`. -/
+theorem mle_libraBank_kronecker (bank : Nat → Fp61) (slot ell : Nat) (hslot : slot < 128)
+    (hell : ell ≤ 4) (r : Ext5) :
+    mle (fun i => ext5OfFp (bank i))
+      ((powerPoint r ell ++ List.replicate (4 - ell) Ext5.zero) ++
+        (toBits 7 slot).map bitVal ++ ext5KronPoint) =
+      Ext5.mul ext5KronScale
+        (libraEval ext5OfFp ext5Basis (extractGcFromBank bank) slot ell r) := by
+  let uPt := powerPoint r ell ++ List.replicate (4 - ell) Ext5.zero
+  have huLen : uPt.length = 4 := by
+    simp only [uPt, List.length_append, powerPoint_len, List.length_replicate]; omega
+  let sBits := (toBits 7 slot).map (bitVal (R := Ext5))
+  have hsLen : sBits.length = 7 := by simp [sBits, toBits_length]
+  have h11 : (uPt ++ sBits).length = 11 := by simp [huLen, hsLen]
+  rw [mle_append (uPt ++ sBits) ext5KronPoint]
+  have hslice : (fun hi => mle (fun lo => ext5OfFp (bank (lo + 2 ^ (uPt ++ sBits).length * hi))) (uPt ++ sBits)) =
+      fun k => mle (fun u => ext5OfFp (bank (u + 16 * slot + 2048 * k))) uPt := by
+    funext k
+    rw [h11]
+    show mle (fun lo => ext5OfFp (bank (lo + 2 ^ 11 * k))) (uPt ++ (toBits 7 slot).map bitVal) = _
+    rw [mle_block (fun lo => ext5OfFp (bank (lo + 2 ^ 11 * k))) uPt (toBits 7 slot),
+      bitIndex_toBits 7 slot hslot, huLen]
+    unfold block
+    apply mle_congr
+    intro u _
+    dsimp only
+    have hidx : 2 ^ 4 * slot + u + 2 ^ 11 * k = u + 16 * slot + 2048 * k := by omega
+    rw [hidx]
+  rw [hslice, mle_ext5KronPoint]
+  congr 1
+  let sv (k : Nat) : Ext5 := mle (fun u => ext5OfFp (bank (u + 16 * slot + 2048 * k))) uPt
+  have h5 : ∀ k, mul (ext5OfFp (Fp61.ofNat 5)) (sv k) =
+      mle (fun u => ext5OfFp (CommRingOps.mul (Fp61.ofNat 5) (bank (u + 16 * slot + 2048 * k)))) uPt := by
+    intro k
+    rw [← mle_scale (ext5OfFp (Fp61.ofNat 5)) _ uPt]
+    apply mle_congr; intro u _; exact (ext5OfFp_hom.map_mul _ _).symm
+  have hadd : ∀ (f g : Nat → Fp61),
+      add (mle (fun u => ext5OfFp (f u)) uPt) (mle (fun u => ext5OfFp (g u)) uPt) =
+        mle (fun u => ext5OfFp (CommRingOps.add (f u) (g u))) uPt := by
+    intro f g
+    rw [← mle_add uPt]
+    apply mle_congr; intro u _; exact (ext5OfFp_hom.map_add _ _).symm
+  have hc0 : mle (fun u => ext5OfFp (extractGcFromBank bank slot 0 u)) uPt =
+      add (sv 0) (mul (ext5OfFp (Fp61.ofNat 5)) (sv 5)) := by
+    rw [h5 5, hadd]; rfl
+  have hc1 : mle (fun u => ext5OfFp (extractGcFromBank bank slot 1 u)) uPt =
+      add (sv 1) (add (sv 5) (mul (ext5OfFp (Fp61.ofNat 5)) (sv 6))) := by
+    rw [h5 6, hadd, hadd]; rfl
+  have hc2 : mle (fun u => ext5OfFp (extractGcFromBank bank slot 2 u)) uPt =
+      add (sv 2) (add (sv 6) (mul (ext5OfFp (Fp61.ofNat 5)) (sv 7))) := by
+    rw [h5 7, hadd, hadd]; rfl
+  have hc3 : mle (fun u => ext5OfFp (extractGcFromBank bank slot 3 u)) uPt =
+      add (sv 3) (sv 7) := by
+    rw [hadd]; rfl
+  have hc4 : mle (fun u => ext5OfFp (extractGcFromBank bank slot 4 u)) uPt = sv 4 := rfl
+  unfold libraEval Dsig.Piop.ZkVerifier.sumF
+  simp only [show List.range 5 = [0, 1, 2, 3, 4] from rfl, List.map_cons, List.map_nil,
+    List.foldr_cons, List.foldr_nil]
+  change _ = add (mul (ext5Basis 0) (mle (fun u => ext5OfFp (extractGcFromBank bank slot 0 u)) uPt))
+    (add (mul (ext5Basis 1) (mle (fun u => ext5OfFp (extractGcFromBank bank slot 1 u)) uPt))
+    (add (mul (ext5Basis 2) (mle (fun u => ext5OfFp (extractGcFromBank bank slot 2 u)) uPt))
+    (add (mul (ext5Basis 3) (mle (fun u => ext5OfFp (extractGcFromBank bank slot 3 u)) uPt))
+    (add (mul (ext5Basis 4) (mle (fun u => ext5OfFp (extractGcFromBank bank slot 4 u)) uPt)) zero))))
+  rw [hc0, hc1, hc2, hc3, hc4, ext5_x5, ext5_x6, ext5_x7]
+  have hb0 : ext5Basis 0 = one := rfl
+  rw [hb0]
+  field_alg
+
+/-- Concrete block layout `L_batch` (`vars = 21`) for `p256EcdsaDescriptorALinked`:
+    - Block `0`: 14-var Libra mask bank (`[0, 16384)`),
+    - Blocks `1..3`: `link` phase-1 committed columns `x, b, limb` (`w = 12`, `[16384, 28672)`),
+    - Blocks `4..588`: `ec` columns (`w = 11`, `[28672, 1226752)`),
+    - Block `589`: `rng.m` (`w = 10`, `[1226752, 1227776)`),
+    - Blocks `590..4232`: `fin` columns (`w = 3`, `[1227776, 1256920)`),
+    - Blocks `4233..7072`: `key` columns (`w = 3`, `[1256920, 1279640)`).
+    Total packed cells `1,279,640 ≤ 2^21 = 2,097,152`, matching `p256LinkedJointSchedule.na = 21`. -/
+def p256LinkedBatchLayout : Dsig.Piop.Batch.Layout where
+  vars := 21
+  width t :=
+    if t = 0 then 14
+    else if t < 4 then 12
+    else if t < 589 then 11
+    else if t = 589 then 10
+    else if t < 7073 then 5
+    else 0
+  offset t :=
+    if t = 0 then 0
+    else if t < 4 then 16384 + 4096 * (t - 1)
+    else if t < 589 then 28672 + 2048 * (t - 4)
+    else if t = 589 then 1226752
+    else if t < 7073 then 1227776 + 32 * (t - 590)
+    else 0
+  aligned t := by
+    split
+    · exact Nat.dvd_zero _
+    · split
+      · refine ⟨4 + (t - 1), ?_⟩; omega
+      · split
+        · refine ⟨14 + (t - 4), ?_⟩; omega
+        · split
+          · refine ⟨1198, ?_⟩; decide
+          · split
+            · refine ⟨38368 + (t - 590), ?_⟩; omega
+            · exact Nat.dvd_zero _
+  fits t := by
+    split
+    · decide
+    · split
+      · omega
+      · split
+        · omega
+        · split
+          · decide
+          · split
+            · omega
+            · decide
+
+/-- Concrete block layout `L_psi` (`vars = 19`) for `p256EcdsaDescriptorALinked` at `K = 8`
+    (40 groups × 5 limbs = 200 blocks packed largest-first: 5 of `w = 12`, 180 of `w = 11`,
+    5 of `w = 10`, 10 of `w = 5`; total `394,560 ≤ 2^19 = 524,288`, matching `nb = 19`). -/
+def p256LinkedPsiLayout : Dsig.Piop.Batch.Layout where
+  vars := 19
+  width t :=
+    if t < 5 then 12
+    else if t < 185 then 11
+    else if t < 190 then 10
+    else if t < 200 then 5
+    else 0
+  offset t :=
+    if t < 5 then 4096 * t
+    else if t < 185 then 20480 + 2048 * (t - 5)
+    else if t < 190 then 389120 + 1024 * (t - 185)
+    else if t < 200 then 394240 + 32 * (t - 190)
+    else 0
+  aligned t := by
+    split
+    · refine ⟨t, ?_⟩; omega
+    · split
+      · refine ⟨10 + (t - 5), ?_⟩; omega
+      · split
+        · refine ⟨380 + (t - 185), ?_⟩; omega
+        · split
+          · refine ⟨12320 + (t - 190), ?_⟩; omega
+          · exact Nat.dvd_zero _
+  fits t := by
+    split
+    · omega
+    · split
+      · omega
+      · split
+        · omega
+        · split
+          · omega
+          · decide
+
+/-- Concrete block layout `L_late` (`vars = 14`) for `p256EcdsaDescriptorALinked`'s 3 second-phase
+    committed columns (`link.t` `w = 12`, `link.q` `w = 12`, `link_rng.mult` `w = 11`; total
+    `10,240 ≤ 2^14 = 16,384`, matching `p256LinkedJointSchedule.nrem = 14`). -/
+def p256LinkedLateLayout : Dsig.Piop.Batch.Layout where
+  vars := 14
+  width t :=
+    if t < 2 then 12
+    else if t = 2 then 11
+    else 0
+  offset t :=
+    if t = 0 then 0
+    else if t = 1 then 4096
+    else if t = 2 then 8192
+    else 0
+  aligned t := by
+    rcases t with _ | _ | _ | t
+    · exact Nat.dvd_zero _
+    · exact ⟨1, by decide⟩
+    · exact ⟨4, by decide⟩
+    · exact Nat.dvd_zero _
+  fits t := by
+    rcases t with _ | _ | _ | t
+    · decide
+    · decide
+    · decide
+    · simp [show ¬ (t + 1 + 1 + 1 < 2) by omega]
+
+/-- Route a phase-1 committed column `(ti, ci)` of `p256EcdsaDescriptorALinked` to its block in
+    `p256LinkedBatchLayout`. -/
+def p256BatchBlock (ti ci : Nat) : Nat :=
+  match ti with
+  | 0 => 4 + ci
+  | 1 => 590 + ci
+  | 2 => 4233 + ci
+  | 3 => 589
+  | 4 => 1 + ci
+  | _ => 0
+
+/-- Route a `(group, limb)` pair of `p256EcdsaDescriptorALinked` (`K = 8`) to its block in
+    `p256LinkedPsiLayout`. -/
+def p256PsiBlock (g l : Nat) : Nat :=
+  if g = 38 then l
+  else if g < 35 then 5 + 5 * g + l
+  else if g = 39 then 180 + l
+  else if g = 37 then 185 + l
+  else if g = 35 then 190 + l
+  else if g = 36 then 195 + l
+  else 0
+
+/-- Route a second-phase committed column `(ti, ci)` of `p256EcdsaDescriptorALinked` to its block
+    in `p256LinkedLateLayout` (`none` for first-phase columns). -/
+def p256LateBlock? (ti ci : Nat) : Option Nat :=
+  if ti = 4 ∧ ci = 3 then some 0
+  else if ti = 4 ∧ ci = 4 then some 1
+  else if ti = 5 ∧ ci = 1 then some 2
+  else none
+
+/-- First-phase witness extracted directly by cutting `B_batch` through `p256LinkedBatchLayout`. -/
+def extractP256C1 (B_batch : Nat → Fp61) : TableAssignment := fun tn cn j =>
+  match columnPos p256EcdsaDescriptorALinked tn cn with
+  | some (ti, ci) => cut p256LinkedBatchLayout B_batch (p256BatchBlock ti ci) j
+  | none => Fp61.zero
+
+/-- Second-phase witness extracted directly by cutting `B_late c` through `p256LinkedLateLayout`. -/
+def extractP256C2 (B_late : Ext5 → Nat → Fp61) (c : Ext5) : TableAssignment := fun tn cn j =>
+  if tn = "link" ∧ cn = "t" then cut p256LinkedLateLayout (B_late c) 0 j
+  else if tn = "link" ∧ cn = "q" then cut p256LinkedLateLayout (B_late c) 1 j
+  else if tn = "link_rng" ∧ cn = "mult" then cut p256LinkedLateLayout (B_late c) 2 j
+  else Fp61.zero
+
+/-- Libra mask bank extracted directly from block `0` of `B_batch` (folding limbs `5..7` mod `X^5 - X - 5`). -/
+def extractP256Gc (B_batch : Nat → Fp61) : Nat → Nat → Nat → Fp61 :=
+  extractGcFromBank (cut p256LinkedBatchLayout B_batch 0)
+
+/-- Inverse-limb tables extracted directly by cutting `B_psi` through `p256LinkedPsiLayout`. -/
+def extractP256Psi (B_psi : Nat → Fp61) (g l j : Nat) : Fp61 :=
+  cut p256LinkedPsiLayout B_psi (p256PsiBlock g l) j
+
+/-- Concrete batched claims routed to `B_batch` (phase-1 committed columns + Kronecker Libra claims). -/
+def p256LinkedBatchClaims (cls : ZClaims Ext5) : List (Dsig.Piop.Batch.Claim Ext5) :=
+  (cls.cols.filterMap fun cl =>
+    if (p256LateBlock? cl.table cl.column).isSome then none
+    else some ⟨p256BatchBlock cl.table cl.column, cl.point, cl.value⟩) ++
+  cls.libra.map fun cl =>
+    ⟨0,
+     (powerPoint cl.r cl.ell ++ List.replicate (4 - cl.ell) Ext5.zero) ++
+       (toBits 7 cl.slot).map bitVal ++ ext5KronPoint,
+     Ext5.mul ext5KronScale cl.value⟩
+
+/-- Concrete batched claims routed to `B_psi` (`K = 8`). -/
+def p256LinkedPsiClaims (cls : ZClaims Ext5) : List (Dsig.Piop.Batch.Claim Ext5) :=
+  cls.psi.map fun cl => ⟨p256PsiBlock cl.group cl.limb, cl.point, cl.value⟩
+
+/-- Concrete batched claims routed to `B_late c`. -/
+def p256LinkedLateClaims (cls : ZClaims Ext5) : List (Dsig.Piop.Batch.Claim Ext5) :=
+  cls.cols.filterMap fun cl =>
+    (p256LateBlock? cl.table cl.column).map fun b => ⟨b, cl.point, cl.value⟩
+
+/-! ### Discharging concrete metadata of `p256EcdsaDescriptorALinked` -/
+
+private theorem p256_tables_len : p256EcdsaDescriptorALinked.tables.length = 6 := by decide
+private theorem p256_zcRounds : zcRounds p256EcdsaDescriptorALinked = 33 := by decide +kernel
+private theorem p256_invRounds : invRounds p256EcdsaDescriptorALinked = 54 := by decide +kernel
+private theorem p256_nMax : nMax p256EcdsaDescriptorALinked = 10 := by decide +kernel
+private theorem p256_maxLibraEll : maxLibraEll p256EcdsaDescriptorALinked 8 = 4 := by decide +kernel
+
+private theorem p256_table_meta :
+    (p256EcdsaDescriptorALinked.tables.getD 0 ⟨"", 0, []⟩).name = "ec" ∧
+    (p256EcdsaDescriptorALinked.tables.getD 0 ⟨"", 0, []⟩).logRows = 9 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 0 ⟨"", 0, []⟩).columns.length = 585 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 1 ⟨"", 0, []⟩).name = "fin" ∧
+    (p256EcdsaDescriptorALinked.tables.getD 1 ⟨"", 0, []⟩).logRows = 1 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 1 ⟨"", 0, []⟩).columns.length = 3643 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 2 ⟨"", 0, []⟩).name = "key" ∧
+    (p256EcdsaDescriptorALinked.tables.getD 2 ⟨"", 0, []⟩).logRows = 1 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 2 ⟨"", 0, []⟩).columns.length = 2840 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 3 ⟨"", 0, []⟩).name = "rng" ∧
+    (p256EcdsaDescriptorALinked.tables.getD 3 ⟨"", 0, []⟩).logRows = 8 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 3 ⟨"", 0, []⟩).columns.length = 2 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 4 ⟨"", 0, []⟩).name = "link" ∧
+    (p256EcdsaDescriptorALinked.tables.getD 4 ⟨"", 0, []⟩).logRows = 10 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 4 ⟨"", 0, []⟩).columns.length = 23 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 5 ⟨"", 0, []⟩).name = "link_rng" ∧
+    (p256EcdsaDescriptorALinked.tables.getD 5 ⟨"", 0, []⟩).logRows = 9 ∧
+    (p256EcdsaDescriptorALinked.tables.getD 5 ⟨"", 0, []⟩).columns.length = 2 := by
+  decide +kernel
+
+private theorem p256_psi_groups :
+    groupOffsets p256EcdsaDescriptorALinked 8 (gkrTables p256EcdsaDescriptorALinked) 0 =
+      [(0, 0), (1, 35), (2, 36), (3, 37), (4, 38), (5, 39)] ∧
+    (groupsAt p256EcdsaDescriptorALinked 8 0).length = 35 ∧
+    (groupsAt p256EcdsaDescriptorALinked 8 1).length = 1 ∧
+    (groupsAt p256EcdsaDescriptorALinked 8 2).length = 1 ∧
+    (groupsAt p256EcdsaDescriptorALinked 8 3).length = 1 ∧
+    (groupsAt p256EcdsaDescriptorALinked 8 4).length = 1 ∧
+    (groupsAt p256EcdsaDescriptorALinked 8 5).length = 1 := by
+  decide +kernel
+
+private theorem findIdx?_eq_some_of_nodup {α : Type} (f : α → String) :
+    ∀ (l : List α), (l.map f).Nodup → ∀ (i : Nat) (x : α),
+      l[i]? = some x → l.findIdx? (fun y => f y == f x) = some i
+  | [], _, _, _, h => by cases h
+  | a :: l, hnd, 0, x, h => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at h
+    subst h
+    simp [List.findIdx?_cons]
+  | a :: l, hnd, i + 1, x, h => by
+    rw [List.map_cons, List.nodup_cons] at hnd
+    simp only [List.getElem?_cons_succ] at h
+    have hmem : f x ∈ l.map f := List.mem_map_of_mem (List.mem_of_getElem? h)
+    have hne : (f a == f x) = false := beq_eq_false_iff_ne.mpr fun he => hnd.1 (he ▸ hmem)
+    rw [List.findIdx?_cons, hne]
+    simp [findIdx?_eq_some_of_nodup f l hnd.2 i x h]
+
+private theorem columnPos_of_validate {d : CanonicalDescriptor} (hval : validateDescriptor d = .ok ())
+    {ti ci : Nat} {col : EmitColumn} (hti : ti < d.tables.length)
+    (hcol : (d.tables.getD ti ⟨"", 0, []⟩).columns[ci]? = some col) :
+    columnPos d (d.tables.getD ti ⟨"", 0, []⟩).name col.name = some (ti, ci) := by
+  obtain ⟨hTNd, hCNd⟩ := names_of_validate d hval
+  have htGet : d.tables[ti]? = some (d.tables.getD ti ⟨"", 0, []⟩) := by
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hti]; rfl
+  have htMem : d.tables.getD ti ⟨"", 0, []⟩ ∈ d.tables := List.mem_of_getElem? htGet
+  have hTiFind := findIdx?_eq_some_of_nodup EmitTable.name d.tables hTNd ti _ htGet
+  have hCiFind := findIdx?_eq_some_of_nodup EmitColumn.name _ (hCNd _ htMem) ci col hcol
+  unfold columnPos
+  change (do
+    let ti' ← d.tables.findIdx? (·.name == (d.tables.getD ti ⟨"", 0, []⟩).name)
+    let t ← d.tables[ti']?
+    let ci' ← t.columns.findIdx? (·.name == col.name)
+    pure (ti', ci')) = some (ti, ci)
+  simp only [bind, Option.bind, hTiFind, htGet, hCiFind, pure]
+
+private theorem p256_link_cols :
+    (p256EcdsaDescriptorALinked.tables.getD 4 ⟨"", 0, []⟩).columns[3]? = some (.committed "t") ∧
+    (p256EcdsaDescriptorALinked.tables.getD 4 ⟨"", 0, []⟩).columns[4]? = some (.committed "q") ∧
+    (p256EcdsaDescriptorALinked.tables.getD 5 ⟨"", 0, []⟩).columns[1]? = some (.committed "mult") ∧
+    (∀ c, c < 23 → ∀ nm, (p256EcdsaDescriptorALinked.tables.getD 4 ⟨"", 0, []⟩).columns[c]? = some (.committed nm) →
+      c = 0 ∨ c = 1 ∨ c = 2 ∨ c = 3 ∨ c = 4) ∧
+    (∀ c, c < 2 → ∀ nm, (p256EcdsaDescriptorALinked.tables.getD 3 ⟨"", 0, []⟩).columns[c]? = some (.committed nm) →
+      c = 1) ∧
+    (∀ c, c < 2 → ∀ nm, (p256EcdsaDescriptorALinked.tables.getD 5 ⟨"", 0, []⟩).columns[c]? = some (.committed nm) →
+      c = 1) := by
+  refine ⟨by decide, by decide, by decide, ?_, ?_, ?_⟩
+  · intro c hc nm hcol
+    have hchk : ((List.range 23).all fun i =>
+        !(isCommittedCol ((p256EcdsaDescriptorALinked.tables.getD 4 ⟨"", 0, []⟩).columns.getD i (.pubCol ""))) ||
+        i < 5) = true := by decide
+    have h := List.all_eq_true.mp hchk c (List.mem_range.mpr hc)
+    rw [List.getD_eq_getElem?_getD, hcol, Option.getD_some] at h
+    simp only [isCommittedCol, Bool.not_true, Bool.false_or, decide_eq_true_eq] at h
+    omega
+  · intro c hc nm hcol
+    have : c = 0 ∨ c = 1 := by omega
+    rcases this with rfl | rfl
+    · have h0 : (p256EcdsaDescriptorALinked.tables.getD 3 ⟨"", 0, []⟩).columns[0]? = some (.preprocessedIndex "v") := by decide
+      rw [h0] at hcol; cases hcol
+    · rfl
+  · intro c hc nm hcol
+    have : c = 0 ∨ c = 1 := by omega
+    rcases this with rfl | rfl
+    · have h0 : (p256EcdsaDescriptorALinked.tables.getD 5 ⟨"", 0, []⟩).columns[0]? = some (.preprocessedIndex "v") := by decide
+      rw [h0] at hcol; cases hcol
+    · rfl
+
+private theorem p256_isSecondPhase_iff {ti ci : Nat} {nm : String}
+    (hti : ti < 6)
+    (hcol : (p256EcdsaDescriptorALinked.tables.getD ti ⟨"", 0, []⟩).columns[ci]? = some (.committed nm)) :
+    isSecondPhase p256EcdsaDescriptorALinked
+      (p256EcdsaDescriptorALinked.tables.getD ti ⟨"", 0, []⟩).name nm =
+      (p256LateBlock? ti ci).isSome := by
+  have hm := p256_table_meta
+  have hlc := p256_link_cols
+  have hciLt : ci < (p256EcdsaDescriptorALinked.tables.getD ti ⟨"", 0, []⟩).columns.length :=
+    (List.getElem?_eq_some_iff.mp hcol).1
+  have : ti = 0 ∨ ti = 1 ∨ ti = 2 ∨ ti = 3 ∨ ti = 4 ∨ ti = 5 := by omega
+  rcases this with rfl | rfl | rfl | rfl | rfl | rfl
+  · rw [hm.1]; rfl
+  · rw [hm.2.2.2.1]; rfl
+  · rw [hm.2.2.2.2.2.2.1]; rfl
+  · rw [hm.2.2.2.2.2.2.2.2.2.1]; rfl
+  · rw [hm.2.2.2.2.2.2.2.2.2.2.2.2.1]
+    rcases hlc.2.2.2.1 ci (by omega) nm hcol with rfl | rfl | rfl | rfl | rfl
+    · have hx : (p256EcdsaDescriptorALinked.tables.getD 4 ⟨"", 0, []⟩).columns[0]? = some (.committed "x") := by decide
+      rw [hx] at hcol; injection hcol with hcol; injection hcol with hnm; subst hnm; decide
+    · have hb : (p256EcdsaDescriptorALinked.tables.getD 4 ⟨"", 0, []⟩).columns[1]? = some (.committed "b") := by decide
+      rw [hb] at hcol; injection hcol with hcol; injection hcol with hnm; subst hnm; decide
+    · have hl : (p256EcdsaDescriptorALinked.tables.getD 4 ⟨"", 0, []⟩).columns[2]? = some (.committed "limb") := by decide
+      rw [hl] at hcol; injection hcol with hcol; injection hcol with hnm; subst hnm; decide
+    · rw [hlc.1] at hcol; injection hcol with hcol; injection hcol with hnm; subst hnm; decide
+    · rw [hlc.2.1] at hcol; injection hcol with hcol; injection hcol with hnm; subst hnm; decide
+  · rw [hm.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1]
+    have hci1 : ci = 1 := hlc.2.2.2.2.2 ci (by omega) nm hcol
+    subst hci1
+    rw [hlc.2.2.1] at hcol; injection hcol with hcol; injection hcol with hnm; subst hnm; decide
+
+/-- **Constructive instantiation of `ThreeLayoutBinding` for `p256EcdsaDescriptorALinked` (`K = 8`).**
+    Discharges all three block-width invariants and the cut-to-`ZkClaimsOk` extraction across
+    `p256LinkedBatchLayout` (`vars = 21`), `p256LinkedPsiLayout` (`vars = 19`), and
+    `p256LinkedLateLayout` (`vars = 14`), with ZERO uninstantiated binding hypotheses. -/
+theorem p256Linked_threeLayoutBinding
+    (pub : TableAssignment) (pub2 : Ext5 → TableAssignment)
+    (B_batch B_psi : Nat → Fp61) (B_late : Ext5 → Nat → Fp61) :
+    ThreeLayoutBinding ext5OfFp ext5Basis p256EcdsaDescriptorALinked 8
+      pub (extractP256C1 B_batch) pub2 (extractP256C2 B_late)
+      (fun _ => extractP256Gc B_batch) (fun _ => extractP256Psi B_psi)
+      p256LinkedBatchLayout p256LinkedPsiLayout p256LinkedLateLayout
+      (fun i => ext5OfFp (B_batch i)) (fun i => ext5OfFp (B_psi i))
+      (fun c i => ext5OfFp (B_late c i))
+      (fun _ => p256LinkedBatchClaims) (fun _ => p256LinkedPsiClaims) (fun _ => p256LinkedLateClaims) := by
+  have hm := p256_table_meta
+  have hlc := p256_link_cols
+  have hpg := p256_psi_groups
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · -- 1. `p256LinkedBatchClaims` point widths match `p256LinkedBatchLayout.width`
+    intro _ cls hwf cl hcl
+    simp only [p256LinkedBatchClaims, List.mem_append, List.mem_filterMap, List.mem_map] at hcl
+    rcases hcl with ⟨c0, hc0, hmap⟩ | ⟨l0, hl0, rfl⟩
+    · split at hmap
+      · cases hmap
+      · rename_i hnotLate
+        simp only [Option.some.injEq] at hmap
+        subst hmap
+        obtain ⟨hti, ⟨nm, hcol⟩, hlen⟩ := hwf.1 c0 hc0
+        rw [p256_tables_len] at hti
+        have hciLt : c0.column < (p256EcdsaDescriptorALinked.tables.getD c0.table ⟨"", 0, []⟩).columns.length :=
+          (List.getElem?_eq_some_iff.mp hcol).1
+        rw [hlen]
+        unfold mOf rOf rowVars minBlindedRowVars p256LinkedBatchLayout p256BatchBlock
+        have : c0.table = 0 ∨ c0.table = 1 ∨ c0.table = 2 ∨ c0.table = 3 ∨ c0.table = 4 ∨ c0.table = 5 := by omega
+        rcases this with h0 | h1 | h2 | h3 | h4 | h5
+        · rw [h0] at hciLt ⊢; dsimp only; rw [hm.2.1]; simp [show ¬ (4 + c0.column < 4) by omega, show 4 + c0.column < 589 by omega]
+        · rw [h1] at hciLt ⊢; dsimp only; rw [hm.2.2.2.2.1]; simp [show ¬ (590 + c0.column < 4) by omega,
+            show ¬ (590 + c0.column < 589) by omega, show 590 + c0.column ≠ 589 by omega, show 590 + c0.column < 7073 by omega]
+        · rw [h2] at hciLt ⊢; dsimp only; rw [hm.2.2.2.2.2.2.2.1]; simp [show ¬ (4233 + c0.column < 4) by omega,
+            show ¬ (4233 + c0.column < 589) by omega, show 4233 + c0.column ≠ 589 by omega, show 4233 + c0.column < 7073 by omega]
+        · rw [h3]; dsimp only; rw [hm.2.2.2.2.2.2.2.2.2.2.1]; simp
+        · rw [h4] at hciLt hcol hnotLate ⊢
+          dsimp only; rw [hm.2.2.2.2.2.2.2.2.2.2.2.2.2.1]
+          rcases hlc.2.2.2.1 c0.column (by omega) nm hcol with hc | hc | hc | hc | hc
+          · rw [hc]; decide
+          · rw [hc]; decide
+          · rw [hc]; decide
+          · rw [hc] at hnotLate; simp [p256LateBlock?] at hnotLate
+          · rw [hc] at hnotLate; simp [p256LateBlock?] at hnotLate
+        · rw [h5] at hciLt hcol hnotLate
+          have hc1 := hlc.2.2.2.2.2 c0.column (by omega) nm hcol
+          rw [hc1] at hnotLate; simp [p256LateBlock?] at hnotLate
+    · obtain ⟨_, hell⟩ := hwf.2.1 l0 hl0
+      rw [p256_maxLibraEll] at hell
+      show ((powerPoint l0.r l0.ell ++ List.replicate (4 - l0.ell) Ext5.zero) ++
+        (toBits 7 l0.slot).map bitVal ++ ext5KronPoint).length = 14
+      simp only [List.length_append, powerPoint_len, List.length_replicate, List.length_map,
+        toBits_length, ext5KronPoint, List.length_cons, List.length_nil]
+      omega
+  · -- 2. `p256LinkedPsiClaims` point widths match `p256LinkedPsiLayout.width`
+    intro _ cls hwf cl hcl
+    simp only [p256LinkedPsiClaims, List.mem_map] at hcl
+    obtain ⟨p0, hp0, rfl⟩ := hcl
+    obtain ⟨hlimb, ti, hinfo⟩ := hwf.2.2 p0 hp0
+    unfold psiGroupInfo at hinfo
+    rw [hpg.1] at hinfo
+    simp only [List.find?_cons, hpg.2.1, hpg.2.2.1, hpg.2.2.2.1, hpg.2.2.2.2.1, hpg.2.2.2.2.2.1,
+      hpg.2.2.2.2.2.2, List.find?_nil] at hinfo
+    by_cases hg35 : p0.group < 35
+    · have hcond : decide (0 ≤ p0.group ∧ p0.group < 0 + 35) = true := decide_eq_true (by omega)
+      rw [hcond] at hinfo
+      simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hinfo
+      obtain ⟨_, hlen⟩ := hinfo
+      rw [← hlen]
+      show mOf p256EcdsaDescriptorALinked 0 = p256LinkedPsiLayout.width (p256PsiBlock p0.group p0.limb)
+      unfold mOf rOf rowVars minBlindedRowVars p256LinkedPsiLayout p256PsiBlock
+      rw [hm.2.1]
+      simp [show p0.group ≠ 38 by omega, hg35, show ¬ (5 + 5 * p0.group + p0.limb < 5) by omega,
+        show 5 + 5 * p0.group + p0.limb < 185 by omega]
+    · have hcond0 : decide (0 ≤ p0.group ∧ p0.group < 0 + 35) = false := decide_eq_false (by omega)
+      rw [hcond0] at hinfo
+      by_cases hg35e : p0.group = 35
+      · have hcond1 : decide (35 ≤ p0.group ∧ p0.group < 35 + 1) = true := decide_eq_true (by omega)
+        rw [hcond1] at hinfo
+        simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hinfo
+        obtain ⟨_, hlen⟩ := hinfo; rw [← hlen, hg35e]
+        unfold mOf rOf rowVars minBlindedRowVars p256LinkedPsiLayout p256PsiBlock; rw [hm.2.2.2.2.1]
+        simp [show ¬ (190 + p0.limb < 5) by omega, show ¬ (190 + p0.limb < 185) by omega,
+          show ¬ (190 + p0.limb < 190) by omega, show 190 + p0.limb < 200 by omega]
+      · have hcond1 : decide (35 ≤ p0.group ∧ p0.group < 35 + 1) = false := decide_eq_false (by omega)
+        rw [hcond1] at hinfo
+        by_cases hg36 : p0.group = 36
+        · have hcond2 : decide (36 ≤ p0.group ∧ p0.group < 36 + 1) = true := decide_eq_true (by omega)
+          rw [hcond2] at hinfo
+          simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hinfo
+          obtain ⟨_, hlen⟩ := hinfo; rw [← hlen, hg36]
+          unfold mOf rOf rowVars minBlindedRowVars p256LinkedPsiLayout p256PsiBlock; rw [hm.2.2.2.2.2.2.2.1]
+          simp [show ¬ (195 + p0.limb < 5) by omega, show ¬ (195 + p0.limb < 185) by omega,
+            show ¬ (195 + p0.limb < 190) by omega, show 195 + p0.limb < 200 by omega]
+        · have hcond2 : decide (36 ≤ p0.group ∧ p0.group < 36 + 1) = false := decide_eq_false (by omega)
+          rw [hcond2] at hinfo
+          by_cases hg37 : p0.group = 37
+          · have hcond3 : decide (37 ≤ p0.group ∧ p0.group < 37 + 1) = true := decide_eq_true (by omega)
+            rw [hcond3] at hinfo
+            simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hinfo
+            obtain ⟨_, hlen⟩ := hinfo; rw [← hlen, hg37]
+            unfold mOf rOf rowVars minBlindedRowVars p256LinkedPsiLayout p256PsiBlock; rw [hm.2.2.2.2.2.2.2.2.2.2.1]
+            simp [show ¬ (185 + p0.limb < 5) by omega, show ¬ (185 + p0.limb < 185) by omega,
+              show 185 + p0.limb < 190 by omega]
+          · have hcond3 : decide (37 ≤ p0.group ∧ p0.group < 37 + 1) = false := decide_eq_false (by omega)
+            rw [hcond3] at hinfo
+            by_cases hg38 : p0.group = 38
+            · have hcond4 : decide (38 ≤ p0.group ∧ p0.group < 38 + 1) = true := decide_eq_true (by omega)
+              rw [hcond4] at hinfo
+              simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hinfo
+              obtain ⟨_, hlen⟩ := hinfo; rw [← hlen, hg38]
+              unfold mOf rOf rowVars minBlindedRowVars p256LinkedPsiLayout p256PsiBlock; rw [hm.2.2.2.2.2.2.2.2.2.2.2.2.2.1]
+              simp [hlimb]
+            · have hcond4 : decide (38 ≤ p0.group ∧ p0.group < 38 + 1) = false := decide_eq_false (by omega)
+              rw [hcond4] at hinfo
+              by_cases hg39 : p0.group = 39
+              · have hcond5 : decide (39 ≤ p0.group ∧ p0.group < 39 + 1) = true := decide_eq_true (by omega)
+                rw [hcond5] at hinfo
+                simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hinfo
+                obtain ⟨_, hlen⟩ := hinfo; rw [← hlen, hg39]
+                unfold mOf rOf rowVars minBlindedRowVars p256LinkedPsiLayout p256PsiBlock; rw [hm.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1]
+                simp [show ¬ (180 + p0.limb < 5) by omega, show 180 + p0.limb < 185 by omega]
+              · have hcond5 : decide (39 ≤ p0.group ∧ p0.group < 39 + 1) = false := decide_eq_false (by omega)
+                rw [hcond5] at hinfo
+                cases hinfo
+  · -- 3. `p256LinkedLateClaims` point widths match `p256LinkedLateLayout.width`
+    intro _ cls hwf cl hcl
+    simp only [p256LinkedLateClaims, List.mem_filterMap] at hcl
+    obtain ⟨c0, hc0, hmap⟩ := hcl
+    obtain ⟨_, _, hlen⟩ := hwf.1 c0 hc0
+    unfold p256LateBlock? at hmap
+    split at hmap
+    · rename_i h43; simp only [Option.map_some, Option.some.injEq] at hmap; subst hmap
+      rw [hlen, h43.1]; unfold mOf rOf rowVars minBlindedRowVars p256LinkedLateLayout; rw [hm.2.2.2.2.2.2.2.2.2.2.2.2.2.1]; dsimp only; decide
+    · split at hmap
+      · rename_i h44; simp only [Option.map_some, Option.some.injEq] at hmap; subst hmap
+        rw [hlen, h44.1]; unfold mOf rOf rowVars minBlindedRowVars p256LinkedLateLayout; rw [hm.2.2.2.2.2.2.2.2.2.2.2.2.2.1]; dsimp only; decide
+      · split at hmap
+        · rename_i h51; simp only [Option.map_some, Option.some.injEq] at hmap; subst hmap
+          rw [hlen, h51.1]; unfold mOf rOf rowVars minBlindedRowVars p256LinkedLateLayout; rw [hm.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1]; dsimp only; decide
+        · cases hmap
+  · -- 4. Cut-table openings imply `ZkClaimsOk` on extracted `(C1, C2 c, Gc, Psi)`
+    intro c cls hwf hB hP hL
+    refine ⟨?_, ?_, ?_⟩
+    · -- Committed column claims (`cls.cols`)
+      intro cl hcl
+      obtain ⟨hti, ⟨nm, hcol⟩, _⟩ := hwf.1 cl hcl
+      have hti6 : cl.table < 6 := by rwa [p256_tables_len] at hti
+      have hsp := p256_isSecondPhase_iff hti6 hcol
+      unfold hatTab
+      dsimp only
+      rw [hcol]
+      dsimp only
+      cases hlate : p256LateBlock? cl.table cl.column with
+      | none =>
+        have hmemB : ⟨p256BatchBlock cl.table cl.column, cl.point, cl.value⟩ ∈ p256LinkedBatchClaims cls := by
+          apply List.mem_append_left
+          exact List.mem_filterMap.mpr ⟨cl, hcl, by simp [hlate]⟩
+        have hval := hB _ hmemB
+        rw [hlate] at hsp
+        have hfirst : phaseMerge p256EcdsaDescriptorALinked (extractP256C1 B_batch) (extractP256C2 B_late c)
+            (p256EcdsaDescriptorALinked.tables.getD cl.table ⟨"", 0, []⟩).name nm =
+            extractP256C1 B_batch (p256EcdsaDescriptorALinked.tables.getD cl.table ⟨"", 0, []⟩).name nm :=
+          phaseMerge_first _ _ _ (by simpa using hsp)
+        rw [hfirst]
+        have hpos := columnPos_of_validate p256EcdsaDescriptorALinked_valid hti hcol
+        have hfun : (fun j => ext5OfFp (extractP256C1 B_batch
+            (p256EcdsaDescriptorALinked.tables.getD cl.table ⟨"", 0, []⟩).name nm j)) =
+            cut p256LinkedBatchLayout (fun i => ext5OfFp (B_batch i)) (p256BatchBlock cl.table cl.column) := by
+          funext j
+          unfold extractP256C1
+          change ext5OfFp (match columnPos p256EcdsaDescriptorALinked
+            (p256EcdsaDescriptorALinked.tables.getD cl.table ⟨"", 0, []⟩).name (EmitColumn.committed nm).name with
+            | some (ti, ci) => cut p256LinkedBatchLayout B_batch (p256BatchBlock ti ci) j
+            | none => Fp61.zero) = _
+          rw [hpos]
+          rfl
+        rw [hfun]
+        exact hval.symm
+      | some b =>
+        have hmemL : ⟨b, cl.point, cl.value⟩ ∈ p256LinkedLateClaims cls :=
+          List.mem_filterMap.mpr ⟨cl, hcl, by simp [hlate]⟩
+        have hval := hL _ hmemL
+        rw [hlate] at hsp
+        have hsec : phaseMerge p256EcdsaDescriptorALinked (extractP256C1 B_batch) (extractP256C2 B_late c)
+            (p256EcdsaDescriptorALinked.tables.getD cl.table ⟨"", 0, []⟩).name nm =
+            extractP256C2 B_late c (p256EcdsaDescriptorALinked.tables.getD cl.table ⟨"", 0, []⟩).name nm :=
+          phaseMerge_second _ _ _ (by simpa using hsp)
+        rw [hsec]
+        unfold p256LateBlock? at hlate
+        split at hlate
+        · rename_i h43
+          obtain ⟨ht4, hc3⟩ := h43
+          simp only [Option.some.injEq] at hlate; subst hlate
+          rw [ht4, hc3] at hcol
+          rw [hlc.1] at hcol; injection hcol with hcol; injection hcol with hnm; subst hnm
+          rw [ht4, hm.2.2.2.2.2.2.2.2.2.2.2.2.1]
+          exact hval.symm
+        · split at hlate
+          · rename_i h44
+            obtain ⟨ht4, hc4⟩ := h44
+            simp only [Option.some.injEq] at hlate; subst hlate
+            rw [ht4, hc4] at hcol
+            rw [hlc.2.1] at hcol; injection hcol with hcol; injection hcol with hnm; subst hnm
+            rw [ht4, hm.2.2.2.2.2.2.2.2.2.2.2.2.1]
+            exact hval.symm
+          · split at hlate
+            · rename_i h51
+              obtain ⟨ht5, hc1⟩ := h51
+              simp only [Option.some.injEq] at hlate; subst hlate
+              rw [ht5, hc1] at hcol
+              rw [hlc.2.2.1] at hcol; injection hcol with hcol; injection hcol with hnm; subst hnm
+              rw [ht5, hm.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1]
+              exact hval.symm
+            · cases hlate
+    · -- Libra mask claims (`cls.libra`) via Kronecker limb-bank opening
+      intro cl hcl
+      obtain ⟨hslot, hell⟩ := hwf.2.1 cl hcl
+      rw [p256_zcRounds, p256_invRounds, p256_nMax] at hslot
+      rw [p256_maxLibraEll] at hell
+      have hmemB : ⟨0,
+          (powerPoint cl.r cl.ell ++ List.replicate (4 - cl.ell) Ext5.zero) ++
+            (toBits 7 cl.slot).map bitVal ++ ext5KronPoint,
+          Ext5.mul ext5KronScale cl.value⟩ ∈ p256LinkedBatchClaims cls := by
+        apply List.mem_append_right
+        exact List.mem_map.mpr ⟨cl, hcl, rfl⟩
+      have hval := hB _ hmemB
+      have hcut : cut p256LinkedBatchLayout (fun i => ext5OfFp (B_batch i)) 0 =
+          fun i => ext5OfFp (cut p256LinkedBatchLayout B_batch 0 i) := rfl
+      rw [hcut, mle_libraBank_kronecker (cut p256LinkedBatchLayout B_batch 0) cl.slot cl.ell
+        (by omega) hell cl.r] at hval
+      exact (LawfulIntegralDomain.mul_left_cancel ext5KronScale_ne_zero hval).symm
+    · -- Inverse limb claims (`cls.psi`)
+      intro cl hcl
+      have hmemP : ⟨p256PsiBlock cl.group cl.limb, cl.point, cl.value⟩ ∈ p256LinkedPsiClaims cls :=
+        List.mem_map.mpr ⟨cl, hcl, rfl⟩
+      exact (hP _ hmemP).symm
 
 /-- **True end-to-end composed soundness of hiding-mode Phase-2 `p256_ecdsa_a_linked` (including all
-    5 `evalChecks`).** Genuinely composes:
-    1. `joint_three_layout_claims_sound` (via `runGoodZk2Staggered_implies_runGoodZk2`, lifting
-       batched 3-commitment runs on `(B_batch, B_psi, B_late c)` to cut sub-tables),
+    5 `evalChecks`, with concretely instantiated `ThreeLayoutBinding` and ZERO uninstantiated `hBind`).**
+    Genuinely composes:
+    1. `p256Linked_threeLayoutBinding` + `joint_three_layout_claims_sound` (via
+       `runGoodZk2Staggered_implies_runGoodZk2`, lifting batched 3-commitment openings on
+       `(B_batch, B_psi, B_late c)` through concrete `(21, 19, 14)`-variable layouts to `ZkClaimsOk`),
     2. `PiopZkSoundMain.piop_zk_extract_phase2_exists` with **kernel-discharged**
        `p256EcdsaDescriptorALinked_valid` and `p256EcdsaDescriptorALinked_evalChecks_valid`, and
     3. `EcdsaLinkedSound.p256EcdsaALinked_sound`,
-    extracting a Phase-2 challenge `c ∈ S` whose merged witness `w := phaseMerge _ C1 (C2 c)`
-    satisfies `SatEval`, FIPS 186-5 P-256 ECDSA verification, and all three `GF(2^128)` MAC
-    equations on the identical hidden `(qx, qy, e)` interface bits. -/
-theorem joint_p256_linked_end_to_end_sound {F : Type} [LawfulField F] [DecidableEq F]
-    (ι : Fp61 → F) (limb : Nat → F) (hι : FpHom ι)
-    (pub C1 : TableAssignment) (pub2 C2 : F → TableAssignment)
-    (Gc Psi : F → Nat → Nat → Nat → Fp61) (P : List F → Nat → List F) (K : Nat)
-    (L_batch L_psi L_late : Dsig.Piop.Batch.Layout)
-    (B_batch B_psi : Nat → F) (B_late : F → Nat → F)
-    (clBatch clPsi clLate : F → ZClaims F → List (Dsig.Piop.Batch.Claim F))
-    (hBind : ThreeLayoutBinding ι limb p256EcdsaDescriptorALinked pub C1 pub2 C2 Gc Psi
-      L_batch L_psi L_late B_batch B_psi B_late clBatch clPsi clLate)
-    (hK : dzkOf (3 + max K 1) + 1 ≤ p61) (S : List F) (hS : S.Nodup)
-    (hmany : zkErr p256EcdsaDescriptorALinked K * S.length ^ (numChallengesZk p256EcdsaDescriptorALinked + 1)
+    extracting a Phase-2 challenge `c ∈ S` whose cut witness
+    `w := phaseMerge _ (extractP256C1 B_batch) (extractP256C2 B_late c)` satisfies `SatEval`,
+    FIPS 186-5 P-256 ECDSA verification, and all three `GF(2^128)` MAC equations on the identical
+    hidden `(qx, qy, e)` interface bits. -/
+theorem joint_p256_linked_end_to_end_sound
+    (pub : TableAssignment) (pub2 : Ext5 → TableAssignment)
+    (P : List Ext5 → Nat → List Ext5)
+    (B_batch B_psi : Nat → Fp61) (B_late : Ext5 → Nat → Fp61)
+    (S : List Ext5) (hS : S.Nodup)
+    (hmany : zkErr p256EcdsaDescriptorALinked 8 * S.length ^ (numChallengesZk p256EcdsaDescriptorALinked + 1)
       < ((tuples S (numChallengesZk p256EcdsaDescriptorALinked + 1)).filter
-          (RunGoodZk2Staggered ι limb p256EcdsaDescriptorALinked pub pub2 P K
-            L_batch L_psi L_late B_batch B_psi B_late clBatch clPsi clLate)).length * S.length)
-    (A : F → Nat → Nat → Nat) (M : F → Nat → Nat)
+          (RunGoodZk2Staggered ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub pub2 P 8
+            p256LinkedBatchLayout p256LinkedPsiLayout p256LinkedLateLayout
+            (fun i => ext5OfFp (B_batch i)) (fun i => ext5OfFp (B_psi i))
+            (fun c i => ext5OfFp (B_late c i))
+            (fun _ => p256LinkedBatchClaims) (fun _ => p256LinkedPsiClaims)
+            (fun _ => p256LinkedLateClaims))).length * S.length)
+    (A : Ext5 → Nat → Nat → Nat) (M : Ext5 → Nat → Nat)
     (hA : ∀ c ∈ S, ∀ r, r < 3 → ∀ j, j < 6 → A c r j < 2 ^ 128 ∧
       ∀ i, i < 128 → phaseMerge p256EcdsaDescriptorALinked pub (pub2 c) "link" (Link.aCol r) (128 * j + i) =
         Fp61.ofNat ((A c r j).testBit i).toNat)
@@ -497,7 +1863,7 @@ theorem joint_p256_linked_end_to_end_sound {F : Type} [LawfulField F] [Decidable
         Fp61.ofNat ((M c r).testBit i).toNat) :
     ∃ c ∈ S,
       let pubC := phaseMerge p256EcdsaDescriptorALinked pub (pub2 c)
-      let w := phaseMerge p256EcdsaDescriptorALinked C1 (C2 c)
+      let w := phaseMerge p256EcdsaDescriptorALinked (extractP256C1 B_batch) (extractP256C2 B_late c)
       SatEval p256EcdsaDescriptorALinked pubC w ∧
       linkedQx w < 2 ^ 256 ∧
       linkedQy w < 2 ^ 256 ∧
@@ -510,28 +1876,47 @@ theorem joint_p256_linked_end_to_end_sound {F : Type} [LawfulField F] [Decidable
       Link.limbBlock w 0 + 2 ^ 128 * Link.limbBlock w 1 = linkedQx w ∧
       Link.limbBlock w 2 + 2 ^ 128 * Link.limbBlock w 3 = linkedQy w ∧
       Link.limbBlock w 4 + 2 ^ 128 * Link.limbBlock w 5 = linkedE w := by
+  have hBind := p256Linked_threeLayoutBinding pub pub2 B_batch B_psi B_late
   have hleRuns :
       ((tuples S (numChallengesZk p256EcdsaDescriptorALinked + 1)).filter
-        (RunGoodZk2Staggered ι limb p256EcdsaDescriptorALinked pub pub2 P K
-          L_batch L_psi L_late B_batch B_psi B_late clBatch clPsi clLate)).length ≤
+        (RunGoodZk2Staggered ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub pub2 P 8
+          p256LinkedBatchLayout p256LinkedPsiLayout p256LinkedLateLayout
+          (fun i => ext5OfFp (B_batch i)) (fun i => ext5OfFp (B_psi i))
+          (fun c i => ext5OfFp (B_late c i))
+          (fun _ => p256LinkedBatchClaims) (fun _ => p256LinkedPsiClaims)
+          (fun _ => p256LinkedLateClaims))).length ≤
       ((tuples S (numChallengesZk p256EcdsaDescriptorALinked + 1)).filter
-        (RunGoodZk2 ι limb p256EcdsaDescriptorALinked pub C1 pub2 C2 Gc Psi P K)).length :=
+        (RunGoodZk2 ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub
+          (extractP256C1 B_batch) pub2 (extractP256C2 B_late)
+          (fun _ => extractP256Gc B_batch) (fun _ => extractP256Psi B_psi) P 8)).length :=
     length_filter_le_of_imp _ _
-      (runGoodZk2Staggered_implies_runGoodZk2 ι limb p256EcdsaDescriptorALinked pub C1 pub2 C2
-        Gc Psi P K L_batch L_psi L_late B_batch B_psi B_late clBatch clPsi clLate hBind) _
+      (runGoodZk2Staggered_implies_runGoodZk2 ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub
+        (extractP256C1 B_batch) pub2 (extractP256C2 B_late)
+        (fun _ => extractP256Gc B_batch) (fun _ => extractP256Psi B_psi) P 8
+        p256LinkedBatchLayout p256LinkedPsiLayout p256LinkedLateLayout
+        (fun i => ext5OfFp (B_batch i)) (fun i => ext5OfFp (B_psi i))
+        (fun c i => ext5OfFp (B_late c i))
+        (fun _ => p256LinkedBatchClaims) (fun _ => p256LinkedPsiClaims)
+        (fun _ => p256LinkedLateClaims) hBind) _
   have hmanyUnbatched :
-      zkErr p256EcdsaDescriptorALinked K * S.length ^ (numChallengesZk p256EcdsaDescriptorALinked + 1)
+      zkErr p256EcdsaDescriptorALinked 8 * S.length ^ (numChallengesZk p256EcdsaDescriptorALinked + 1)
       < ((tuples S (numChallengesZk p256EcdsaDescriptorALinked + 1)).filter
-          (RunGoodZk2 ι limb p256EcdsaDescriptorALinked pub C1 pub2 C2 Gc Psi P K)).length * S.length :=
+          (RunGoodZk2 ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub
+            (extractP256C1 B_batch) pub2 (extractP256C2 B_late)
+            (fun _ => extractP256Gc B_batch) (fun _ => extractP256Psi B_psi) P 8)).length * S.length :=
     Nat.lt_of_lt_of_le hmany (Nat.mul_le_mul_right S.length hleRuns)
   have hsp : p256EcdsaDescriptorALinked.secondPhase = some (ecdsaLinkedSecondPhase 3) := rfl
+  have hK : dzkOf (3 + max 8 1) + 1 ≤ p61 := by unfold dzkOf ellOf p61; decide +kernel
   obtain ⟨c, hcS, hsatEval⟩ :=
-    piop_zk_extract_phase2_exists ι limb p256EcdsaDescriptorALinked pub C1 pub2 C2 Gc Psi P K
-      hι p256EcdsaDescriptorALinked_valid p256EcdsaDescriptorALinked_evalChecks_valid
+    piop_zk_extract_phase2_exists ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub
+      (extractP256C1 B_batch) pub2 (extractP256C2 B_late)
+      (fun _ => extractP256Gc B_batch) (fun _ => extractP256Psi B_psi) P 8
+      ext5OfFp_hom p256EcdsaDescriptorALinked_valid p256EcdsaDescriptorALinked_evalChecks_valid
       (ecdsaLinkedSecondPhase 3) hsp hK S hS hmanyUnbatched
   exact ⟨c, hcS, hsatEval,
     p256EcdsaALinked_sound (phaseMerge p256EcdsaDescriptorALinked pub (pub2 c))
-      (phaseMerge p256EcdsaDescriptorALinked C1 (C2 c)) hsatEval (A c) (M c) (hA c hcS) (hM c hcS)⟩
+      (phaseMerge p256EcdsaDescriptorALinked (extractP256C1 B_batch) (extractP256C2 B_late c))
+      hsatEval (A c) (M c) (hA c hcS) (hM c hcS)⟩
 
 end ModeAndExtraction
 
@@ -1023,25 +2408,125 @@ whir-staggered name=p256_linked_legacy regime=JL na=20 nb=20 nrem=18 zk=1 ooda=2
 
 end StaggeredWhir
 
-/-! ## 6. Compile-Time IACR Axiom & Vacuity Audit -/
+/-! ## 6. Unified 3-Section Composition (`p256_ecdsa_a_linked` Joint 3-Commitment Opening) -/
+
+section FullComposition
+
+/-- The three concrete packed layouts for `p256EcdsaDescriptorALinked` (`K = 8`) match the deployed
+    staggered 3-commitment WHIR schedule dimensions `(na, nb, nrem) = (21, 19, 14)` identically,
+    and select the pure joint-late opening mode (`linkedModeCheck true false true = some .jointPhase2Late`). -/
+theorem p256Linked_layouts_match_schedule :
+    p256LinkedBatchLayout.vars = p256LinkedJointSchedule.na ∧
+    p256LinkedPsiLayout.vars = p256LinkedJointSchedule.nb ∧
+    p256LinkedLateLayout.vars = p256LinkedJointSchedule.nrem ∧
+    linkedModeCheck true false true = some .jointPhase2Late :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- **Unified 3-section composed soundness of the deployed `352 KB` joint 3-commitment linked P-256
+    opening (`p256_ecdsa_a_linked`).** Simultaneously ties together all three sections of this module
+    with zero uninstantiated `ThreeLayoutBinding` hypotheses:
+    * **Mode & Geometry**: `linkedModeCheck true false true = some .jointPhase2Late` and the three
+      concrete layouts `(p256LinkedBatchLayout, p256LinkedPsiLayout, p256LinkedLateLayout)` match
+      `p256LinkedJointSchedule`'s `(na, nb, nrem) = (21, 19, 14)` identically.
+    * **Section 1 (2-Stage Stacking Soundness)**: for any three opening evaluations where any one
+      misses its target (`valA ≠ sigA ∨ valB ≠ sigB ∨ valC ≠ sigC`), at most `2 / |S|` of stacking
+      challenge pairs `(ξ, ξ_rem) ∈ S × S` satisfy the combined 3-commitment claim.
+    * **Section 2 (Instantiated 3-Layout Extraction & P-256 + MAC Soundness)**: extracts a Phase-2
+      challenge `c ∈ S` whose cut witness `(extractP256C1 B_batch, extractP256C2 B_late c)` satisfies
+      `SatEval`, FIPS 186-5 P-256 ECDSA verification, and all three `GF(2^128)` MAC equations on the
+      identical hidden `(qx, qy, e)` interface bits (via `p256Linked_threeLayoutBinding`, no abstract
+      `hBind`).
+    * **Section 3 (Concrete 128-bit QROM / 200-bit ROM / 264-bit RBR WHIR Schedule)**: certifies
+      `p256LinkedJointSchedule` under explicit `[DKT26]` + `StaggeredProofOfWork` +
+      `StaggeredQromEnvelope` + `StaggeredRomEnvelope`. -/
+theorem joint_p256_linked_composed_sound
+    (U : Unmodelled) (rbrStag : StaggeredPairSchedule → Frac)
+    (qromStag romStag : StaggeredPairSchedule → Nat → Frac)
+    (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U)
+    (hG : StaggeredProofOfWork_RbrTerms_AsAnalysed U rbrStag)
+    (hQ : StaggeredQromEnvelope rbrStag qromStag)
+    (hR : StaggeredRomEnvelope rbrStag romStag)
+    (pub : TableAssignment) (pub2 : Ext5 → TableAssignment)
+    (P : List Ext5 → Nat → List Ext5)
+    (B_batch B_psi : Nat → Fp61) (B_late : Ext5 → Nat → Fp61)
+    (S : List Ext5) (hS : S.Nodup) (hSpos : 0 < S.length)
+    (hmany : zkErr p256EcdsaDescriptorALinked 8 * S.length ^ (numChallengesZk p256EcdsaDescriptorALinked + 1)
+      < ((tuples S (numChallengesZk p256EcdsaDescriptorALinked + 1)).filter
+          (RunGoodZk2Staggered ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub pub2 P 8
+            p256LinkedBatchLayout p256LinkedPsiLayout p256LinkedLateLayout
+            (fun i => ext5OfFp (B_batch i)) (fun i => ext5OfFp (B_psi i))
+            (fun c i => ext5OfFp (B_late c i))
+            (fun _ => p256LinkedBatchClaims) (fun _ => p256LinkedPsiClaims)
+            (fun _ => p256LinkedLateClaims))).length * S.length)
+    (A : Ext5 → Nat → Nat → Nat) (M : Ext5 → Nat → Nat)
+    (hA : ∀ c ∈ S, ∀ r, r < 3 → ∀ j, j < 6 → A c r j < 2 ^ 128 ∧
+      ∀ i, i < 128 → phaseMerge p256EcdsaDescriptorALinked pub (pub2 c) "link" (Link.aCol r) (128 * j + i) =
+        Fp61.ofNat ((A c r j).testBit i).toNat)
+    (hM : ∀ c ∈ S, ∀ r, r < 3 → M c r < 2 ^ 128 ∧
+      ∀ i, i < 128 → phaseMerge p256EcdsaDescriptorALinked pub (pub2 c) "link" "m" (128 * r + i) =
+        Fp61.ofNat ((M c r).testBit i).toNat) :
+    (p256LinkedBatchLayout.vars = p256LinkedJointSchedule.na ∧
+     p256LinkedPsiLayout.vars = p256LinkedJointSchedule.nb ∧
+     p256LinkedLateLayout.vars = p256LinkedJointSchedule.nrem ∧
+     linkedModeCheck true false true = some .jointPhase2Late) ∧
+    (∀ (valA sigA valB sigB valC sigC : Ext5),
+      valA ≠ sigA ∨ valB ≠ sigB ∨ valC ≠ sigC →
+      let bad := (pairsOf S S).filter fun p =>
+        decide (add (add valA (mul p.1 valB)) (mul p.2 valC) =
+          add (add sigA (mul p.1 sigB)) (mul p.2 sigC))
+      Frac.ofDiv bad.length (pairsOf S S).length ≤ ⟨2, S.length, hSpos⟩) ∧
+    (∃ c ∈ S,
+      let pubC := phaseMerge p256EcdsaDescriptorALinked pub (pub2 c)
+      let w := phaseMerge p256EcdsaDescriptorALinked (extractP256C1 B_batch) (extractP256C2 B_late c)
+      SatEval p256EcdsaDescriptorALinked pubC w ∧
+      linkedQx w < 2 ^ 256 ∧
+      linkedQy w < 2 ^ 256 ∧
+      linkedE w < 2 ^ 256 ∧
+      ecdsaP256Verify (linkedQx w, linkedQy w) (linkedE w)
+        (p256EcdsaCfgAShared.sigR (linkedPubOf pubC w) w)
+        (p256EcdsaCfgAShared.sigS (linkedPubOf pubC w) w) = true ∧
+      (∀ r, r < 3 → ∀ i, i < 128 → (w "link" "b" (128 * r + i)).val ≤ 1) ∧
+      (∀ r, r < 3 → M c r = Link.mac (A c r) (Link.limbBlock w) (Link.maskOf w r)) ∧
+      Link.limbBlock w 0 + 2 ^ 128 * Link.limbBlock w 1 = linkedQx w ∧
+      Link.limbBlock w 2 + 2 ^ 128 * Link.limbBlock w 3 = linkedQy w ∧
+      Link.limbBlock w 4 + 2 ^ 128 * Link.limbBlock w 5 = linkedE w) ∧
+    (rbrStag p256LinkedJointSchedule ≤ Frac.twoNeg 264 ∧
+     qromStag p256LinkedJointSchedule logQueryBudget ≤ Frac.twoNeg targetBits ∧
+     romStag p256LinkedJointSchedule logQueryBudget ≤ Frac.twoNeg 200) :=
+  ⟨p256Linked_layouts_match_schedule,
+   fun valA sigA valB sigB valC sigC hbad =>
+     three_commit_joint_stack_sound valA sigA valB sigB valC sigC hbad S hS hSpos,
+   joint_p256_linked_end_to_end_sound pub pub2 P B_batch B_psi B_late S hS hmany A M hA hM,
+   ⟨p256LinkedJoint_rbr U rbrStag hP hG,
+    p256LinkedJoint_qrom128 U rbrStag qromStag hP hG hQ,
+    p256LinkedJoint_rom200 U rbrStag romStag hP hG hR⟩⟩
+
+end FullComposition
+
+/-! ## 7. Compile-Time IACR Axiom & Vacuity Audit -/
 
 /--
 info: [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.mle_stackPoly | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.innerProd_stack | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.stack_batch_bad_le_one | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.three_commit_joint_stack_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_three_layout_claims_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_three_layout_claims_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.Piop.Batch.batchPoint, Dsig.Piop.Twist.mle, struct:Dsig.Piop.Batch.Layout]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256EcdsaDescriptorALinked_valid | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256EcdsaDescriptorALinked_evalChecks_valid | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.runGoodZk2Staggered_implies_runGoodZk2 | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Crypto.JointP256Opening.ThreeLayoutBinding]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_p256_linked_end_to_end_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 7 | pred_hyps: [Dsig.Crypto.JointP256Opening.ThreeLayoutBinding, Dsig.Piop.Verifier.FpHom]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.verifyZk_claims_wf | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Piop.ZkVerifier.verifyZk, struct:Dsig.Piop.ZkVerifier.ZChan]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.mle_libraBank_kronecker | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256Linked_threeLayoutBinding | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.runGoodZk2Staggered_implies_runGoodZk2 | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Crypto.JointP256Opening.RunGoodZk2Staggered, Dsig.Crypto.JointP256Opening.ThreeLayoutBinding, struct:Dsig.Piop.Batch.Layout]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_p256_linked_end_to_end_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.Crypto.JointP256Opening.RunGoodZk2Staggered, Dsig.Crypto.JointP256Opening.ext5OfFp, Dsig.Emit.P256.Link.aCol, Dsig.Ir.phaseMerge, Dsig.Piop.Twist.tuples, Dsig.Piop.ZkSound.numChallengesZk, Dsig.Piop.ZkSound.zkErr, param:A, param:B_batch, param:B_late, param:B_psi, param:M, param:pub2]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256Linked_layouts_match_schedule | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_p256_linked_composed_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 9 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.RunGoodZk2Staggered, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, Dsig.Crypto.JointP256Opening.StaggeredQromEnvelope, Dsig.Crypto.JointP256Opening.StaggeredRomEnvelope, Dsig.Crypto.JointP256Opening.ext5OfFp, Dsig.Emit.P256.Link.aCol, Dsig.Ir.phaseMerge, Dsig.Piop.Twist.tuples, Dsig.Piop.ZkSound.numChallengesZk, Dsig.Piop.ZkSound.zkErr, param:A, param:B_batch, param:B_late, param:B_psi, param:M, param:pub2, struct:Dsig.ConcreteSecurity.Whir.Unmodelled]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.staggered_hypotheses_consistent | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_checked | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_rbr | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_qrom128 | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, Dsig.Crypto.JointP256Opening.StaggeredQromEnvelope]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_rom200 | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, Dsig.Crypto.JointP256Opening.StaggeredRomEnvelope]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedLegacy_rbr | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedLegacy_qrom128 | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, Dsig.Crypto.JointP256Opening.StaggeredQromEnvelope]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_rbr | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, struct:Dsig.ConcreteSecurity.Whir.Unmodelled]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_qrom128 | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, Dsig.Crypto.JointP256Opening.StaggeredQromEnvelope, struct:Dsig.ConcreteSecurity.Whir.Unmodelled]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_rom200 | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, Dsig.Crypto.JointP256Opening.StaggeredRomEnvelope, struct:Dsig.ConcreteSecurity.Whir.Unmodelled]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedLegacy_rbr | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, struct:Dsig.ConcreteSecurity.Whir.Unmodelled]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedLegacy_qrom128 | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, Dsig.Crypto.JointP256Opening.StaggeredQromEnvelope, struct:Dsig.ConcreteSecurity.Whir.Unmodelled]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_rem_and_G_queries_tight | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 -/
 #guard_msgs in
@@ -1053,8 +2538,13 @@ info: [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.mle_stackPoly | axioms: [Cl
   joint_three_layout_claims_sound,
   p256EcdsaDescriptorALinked_valid,
   p256EcdsaDescriptorALinked_evalChecks_valid,
+  verifyZk_claims_wf,
+  mle_libraBank_kronecker,
+  p256Linked_threeLayoutBinding,
   runGoodZk2Staggered_implies_runGoodZk2,
   joint_p256_linked_end_to_end_sound,
+  p256Linked_layouts_match_schedule,
+  joint_p256_linked_composed_sound,
   staggered_hypotheses_consistent,
   p256LinkedJoint_checked,
   p256LinkedJoint_rbr,

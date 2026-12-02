@@ -4,10 +4,10 @@ import Dsig.Emit.FarkasSound
 
 `compileLpBoundDescriptor_certificate`: a satisfying assignment of
 `compileLpBoundDescriptor logRows vars logRange` commits, in its `y` and `y0` columns, a
-`Dsig.CertCheckers.LpBoundCertificate` for the system `lpRows` (public `a{j}`, committed `b`), the
+`Dsig.CertCheckers.LpBoundCertificate` for the system `lpRows` (public `a{j}`, public `b`), the
 public objective `c{j}` and the public claim `L` (column `claim`). From it:
 
-* `compileLpBoundDescriptor_sound`: every rational `x` with `A x ≤ b`, for the committed `b`, has
+* `compileLpBoundDescriptor_sound`: every rational `x` with `A x ≤ b`, for the public `b`, has
   `L ≤ c · x`;
 * `compileLpBoundDescriptor_objective_bounded`: for every right-hand side, `c · x` is bounded
   below on the solutions, by the committed dual point.
@@ -93,7 +93,7 @@ abbrev D : CanonicalDescriptor := compileLpBoundDescriptor logRows vars logRange
 def rowTable : EmitTable :=
   { name := "row"
     logRows := logRows
-    columns := [.preprocessedIndex "i", .committed "b", .committed "y", .committed "sb",
+    columns := [.preprocessedIndex "i", .pubCol "b", .committed "y", .committed "sb",
       .committed "tb"] ++ (List.range vars).map (fun j => .pubCol s!"a{j}") ++
       (List.range vars).map (fun j => .committed s!"s{j}") ++
       (List.range vars).map (fun j => .committed s!"t{j}") }
@@ -114,7 +114,7 @@ theorem find_bnd : (D logRows vars logRange).tables.find? (fun t => t.name == "b
 end Tables
 
 theorem row_heads (logRows vars : Nat) :
-    ∀ x ∈ (rowTable logRows vars).columns, HeadOK ['a'] ['b', 'y', 's', 't'] x := by
+    ∀ x ∈ (rowTable logRows vars).columns, HeadOK ['a', 'b'] ['y', 's', 't'] x := by
   intro x hx
   simp only [rowTable, List.mem_append, List.mem_cons, List.mem_map, List.mem_range,
     List.not_mem_nil, or_false] at hx
@@ -164,8 +164,8 @@ private theorem bndP {s : String} (hm : EmitColumn.pubCol s ∈ (bndTable logRow
     (r : Nat) : envB logRows vars logRange pub w r s = pub "bnd" s r :=
   evalCol_pub (bnd_heads logRows vars) hm r
 
-theorem env_b (r : Nat) : envR logRows vars logRange pub w r "b" = w "row" "b" r :=
-  rowC pub w (by simp [rowTable]) r
+theorem env_b (r : Nat) : envR logRows vars logRange pub w r "b" = pub "row" "b" r :=
+  evalCol_pub (row_heads logRows vars) (by simp [rowTable]) r
 theorem env_y (r : Nat) : envR logRows vars logRange pub w r "y" = w "row" "y" r :=
   rowC pub w (by simp [rowTable]) r
 theorem env_sb (r : Nat) : envR logRows vars logRange pub w r "sb" = w "row" "sb" r :=
@@ -225,7 +225,7 @@ theorem acc_gate (h : Sat (D logRows vars logRange) pub w) {j : Nat} (hj : j < v
   exact eq_of_sub hz
 
 theorem accb_gate (h : Sat (D logRows vars logRange) pub w) {r : Nat} (hr : r < 1 <<< logRows) :
-    w "row" "tb" r = CommRingOps.add (w "row" "sb" r) (CommRingOps.mul (w "row" "y" r) (w "row" "b" r)) := by
+    w "row" "tb" r = CommRingOps.add (w "row" "sb" r) (CommRingOps.mul (w "row" "y" r) (pub "row" "b" r)) := by
   have hg := h.1 _ (List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _
     List.mem_cons_self)))
   unfold polyGateSat at hg
@@ -462,22 +462,22 @@ theorem prefix_cong (h : Sat (D logRows vars logRange) pub w) (hc : Chain logRow
 
 theorem prefixb_cong (h : Sat (D logRows vars logRange) pub w) (hc : Chain logRows vars w) :
     ∀ n, n < 1 <<< logRows → Cong (w "row" "sb" n).val ((w "bnd" "ob" 0).val +
-      ((List.range n).map fun i => ((w "row" "y" i).val : Int) * (w "row" "b" i).val).sum)
+      ((List.range n).map fun i => ((w "row" "y" i).val : Int) * (pub "row" "b" i).val).sum)
   | 0, _ => by rw [hc.start.2]; exact ⟨0, by simp⟩
   | n + 1, hn => by
     rw [(hc.step n hn).2, accb_gate h (by omega), range_succ_sum, ← Int.add_assoc]
     refine cong_trans (cong_add_val _ _) (cong_add (prefixb_cong h hc n (by omega)) ?_)
-    exact cong_mul_val (w "row" "y" n) (w "row" "b" n)
+    exact cong_mul_val (w "row" "y" n) (pub "row" "b" n)
 
 end Rows
 
 /-! ### The theorems -/
 
 /-- The constraint rows an assignment carries: row `i` is `Σ_j a{j}[i] x_j ≤ b[i]` with `a{j}`
-public and `b` the **committed** column, every entry read in the symmetric window. -/
-def lpRows (logRows vars : Nat) (pub w : TableAssignment) : List Inequality :=
+public and `b` both public, every entry read in the symmetric window. -/
+def lpRows (logRows vars : Nat) (pub : TableAssignment) : List Inequality :=
   (List.range (1 <<< logRows)).map fun i =>
-    ⟨(List.range vars).map fun j => readInt (pub "row" s!"a{j}" i), readInt (w "row" "b" i)⟩
+    ⟨(List.range vars).map fun j => readInt (pub "row" s!"a{j}" i), readInt (pub "row" "b" i)⟩
 
 /-- The public objective `c`, read from row `0` of `bnd`. -/
 def lpObjective (vars : Nat) (pub : TableAssignment) : List Int :=
@@ -486,25 +486,25 @@ def lpObjective (vars : Nat) (pub : TableAssignment) : List Int :=
 /-- The public claim `L`, read from row `0` of `bnd`. -/
 def lpClaim (pub : TableAssignment) : Int := readInt (pub "bnd" "claim" 0)
 
-private theorem lpRows_length (logRows vars : Nat) (pub w : TableAssignment) :
-    (lpRows logRows vars pub w).length = 1 <<< logRows := by
+private theorem lpRows_length (logRows vars : Nat) (pub : TableAssignment) :
+    (lpRows logRows vars pub).length = 1 <<< logRows := by
   simp [lpRows]
 
-private theorem lpRows_rowAt {logRows vars : Nat} {pub w : TableAssignment} {i : Nat}
+private theorem lpRows_rowAt {logRows vars : Nat} {pub : TableAssignment} {i : Nat}
     (hi : i < 1 <<< logRows) :
-    rowAt (lpRows logRows vars pub w) i =
-      ⟨(List.range vars).map fun j => readInt (pub "row" s!"a{j}" i), readInt (w "row" "b" i)⟩ := by
+    rowAt (lpRows logRows vars pub) i =
+      ⟨(List.range vars).map fun j => readInt (pub "row" s!"a{j}" i), readInt (pub "row" "b" i)⟩ := by
   unfold rowAt lpRows
   rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hi]
   rfl
 
 /-- **The certificate.** A satisfying assignment of `compileLpBoundDescriptor logRows vars
 logRange` commits, in its `y` column and in `y0` (row `0` of `bnd`), a lower-bound certificate for
-the public objective and claim over the rows `A x ≤ b` with the committed `b`. -/
+the public objective and claim over the rows `A x ≤ b` with the public `b`. -/
 theorem compileLpBoundDescriptor_certificate {logRows vars logRange : Nat} (hR : 1 ≤ logRange)
     (hR24 : logRange ≤ 24) (hsz : logRows + 2 * logRange ≤ 60) (pub w : TableAssignment)
     (h : Sat (compileLpBoundDescriptor logRows vars logRange) pub w) :
-    LpBoundCertificate (lpRows logRows vars pub w) (lpObjective vars pub) (lpClaim pub)
+    LpBoundCertificate (lpRows logRows vars pub) (lpObjective vars pub) (lpClaim pub)
       (fun i => ((w "row" "y" i).val : Int)) ((w "bnd" "y0" 0).val : Int) := by
   have hc := chain h (by omega)
   let T := 1 <<< logRows
@@ -519,7 +519,7 @@ theorem compileLpBoundDescriptor_certificate {logRows vars logRange : Nat} (hR :
   let Y (i : Nat) : Int := (w "row" "y" i).val
   let Y0 : Int := (w "bnd" "y0" 0).val
   let A (i j : Nat) : Int := readInt (pub "row" s!"a{j}" i)
-  let B (i : Nat) : Int := readInt (w "row" "b" i)
+  let B (i : Nat) : Int := readInt (pub "row" "b" i)
   let C (j : Nat) : Int := readInt (pub "bnd" s!"c{j}" 0)
   let Lc : Int := readInt (pub "bnd" "claim" 0)
   have hY : ∀ i < T, 0 ≤ Y i ∧ (Y i).natAbs < 1 <<< logRange := fun i hi =>
@@ -545,7 +545,7 @@ theorem compileLpBoundDescriptor_certificate {logRows vars logRange : Nat} (hR :
       (find_row logRows vars logRange) (show logRows ≤ 60 by omega)
       (List.mem_append_left _ (List.mem_append_left _ (List.mem_cons_of_mem _ List.mem_cons_self))) hi
     rw [show evalEmitColAt (d := D logRows vars logRange) pub w (rowTable logRows vars) i "b" =
-      w "row" "b" i from env_b pub w i] at hcg
+      pub "row" "b" i from env_b pub w i] at hcg
     exact hread hg hcg
   have hC : ∀ j < vars, (C j).natAbs ≤ half := by
     intro j hj
@@ -608,34 +608,34 @@ theorem compileLpBoundDescriptor_certificate {logRows vars logRange : Nat} (hR :
     obtain ⟨g, hg, hfb⟩ := fb_gap h hsz
     have hlast := prefixb_cong h hc (T - 1) (by omega)
     have hacc := accb_gate h (show T - 1 < T by omega)
-    have e1 := cong_add_val (w "row" "sb" (T - 1)) (CommRingOps.mul (w "row" "y" (T - 1)) (w "row" "b" (T - 1)))
+    have e1 := cong_add_val (w "row" "sb" (T - 1)) (CommRingOps.mul (w "row" "y" (T - 1)) (pub "row" "b" (T - 1)))
     rw [← hacc, hc.finish.2] at e1
-    have e2 := cong_mul_val (w "row" "y" (T - 1)) (w "row" "b" (T - 1))
+    have e2 := cong_mul_val (w "row" "y" (T - 1)) (pub "row" "b" (T - 1))
     have e3 := cong_trans e1 (cong_add hlast e2)
     rw [Int.add_assoc, ← range_succ_sum, show T - 1 + 1 = T by omega] at e3
     have ho : Cong (w "bnd" "ob" 0).val (Y0 * Lc) := by
       rw [objb_gate h]
       exact cong_trans (cong_mul_val _ _) (cong_mul (cong_refl _) (cong_symm (cong_readInt _)))
     have h1 := cong_trans (cong_trans (cong_symm hfb) e3) (cong_add ho (cong_sum (L := List.range T)
-      fun i _ => cong_mul (cong_refl (Y i)) (cong_symm (cong_readInt (w "row" "b" i)))))
-    have hb : (((List.range T).map fun i => Y i * readInt (w "row" "b" i)).sum).natAbs ≤ 2 ^ 59 :=
+      fun i _ => cong_mul (cong_refl (Y i)) (cong_symm (cong_readInt (pub "row" "b" i)))))
+    have hb : (((List.range T).map fun i => Y i * readInt (pub "row" "b" i)).sum).natAbs ≤ 2 ^ 59 :=
       hterm B hB
     have ha := hobj Lc hL
-    have hs : (Y0 * Lc + ((List.range T).map fun i => Y i * readInt (w "row" "b" i)).sum).natAbs ≤
+    have hs : (Y0 * Lc + ((List.range T).map fun i => Y i * readInt (pub "row" "b" i)).sum).natAbs ≤
         2 ^ 48 + 2 ^ 59 := by
-      have := Int.natAbs_add_le (Y0 * Lc) ((List.range T).map fun i => Y i * readInt (w "row" "b" i)).sum
+      have := Int.natAbs_add_le (Y0 * Lc) ((List.range T).map fun i => Y i * readInt (pub "row" "b" i)).sum
       omega
     have hga : (-(g : Int)).natAbs ≤ g := by
       rw [Int.natAbs_neg, Int.natAbs_natCast]; exact Nat.le_refl _
     have := eq_of_cong_small h1 (natAbs_sub_lt hga hs (by have := p61_big; omega))
-    show Y0 * Lc + ((List.range T).map fun i => Y i * readInt (w "row" "b" i)).sum ≤ 0
+    show Y0 * Lc + ((List.range T).map fun i => Y i * readInt (pub "row" "b" i)).sum ≤ 0
     omega
   refine ⟨fun i hi => (hY i (by rwa [lpRows_length] at hi)).1, by have := hY0.1; omega, fun j => ?_, ?_⟩
   · unfold colCombination
     rw [lpRows_length]
     by_cases hj : j < vars
     · have hsum : ((List.range (1 <<< logRows)).map fun i => Y i *
-          (rowAt (lpRows logRows vars pub w) i).coeff.getD j 0).sum =
+          (rowAt (lpRows logRows vars pub) i).coeff.getD j 0).sum =
           ((List.range T).map fun i => Y i * A i j).sum :=
         congrArg List.sum (List.map_congr_left fun i hi => by
           rw [lpRows_rowAt (List.mem_range.mp hi), getD_range_map]; simp [hj]; rfl)
@@ -644,7 +644,7 @@ theorem compileLpBoundDescriptor_certificate {logRows vars logRange : Nat} (hR :
       rw [hsum, hcj, Int.add_comm]
       exact hcol j hj
     · have hz : ((List.range (1 <<< logRows)).map fun i => Y i *
-          (rowAt (lpRows logRows vars pub w) i).coeff.getD j 0).sum = 0 :=
+          (rowAt (lpRows logRows vars pub) i).coeff.getD j 0).sum = 0 :=
         sum_zero fun i hi => by
           rw [lpRows_rowAt (List.mem_range.mp hi), getD_range_map]; simp [hj]
       have hcj : (lpObjective vars pub).getD j 0 = 0 := by
@@ -654,7 +654,7 @@ theorem compileLpBoundDescriptor_certificate {logRows vars logRange : Nat} (hR :
   · unfold boundCombination
     rw [lpRows_length]
     have hsum : ((List.range (1 <<< logRows)).map fun i => Y i *
-        (rowAt (lpRows logRows vars pub w) i).bound).sum = ((List.range T).map fun i => Y i * B i).sum :=
+        (rowAt (lpRows logRows vars pub) i).bound).sum = ((List.range T).map fun i => Y i * B i).sum :=
       congrArg List.sum (List.map_congr_left fun i hi => by rw [lpRows_rowAt (List.mem_range.mp hi)])
     show _ + Y0 * Lc ≤ 0
     rw [hsum, Int.add_comm]
@@ -662,12 +662,12 @@ theorem compileLpBoundDescriptor_certificate {logRows vars logRange : Nat} (hR :
 
 /-- **Soundness.** For a satisfying assignment of `compileLpBoundDescriptor logRows vars
 logRange`, every rational `x` with `Σ_j a{j}[i] x_j ≤ b[i]` for all rows `i`, where `b` is the
-committed column, has objective value at least the public claim `L`. -/
+public column, has objective value at least the public claim `L`. -/
 theorem compileLpBoundDescriptor_sound {logRows vars logRange : Nat} (hR : 1 ≤ logRange)
     (hR24 : logRange ≤ 24) (hsz : logRows + 2 * logRange ≤ 60) (pub w : TableAssignment)
     (h : Sat (compileLpBoundDescriptor logRows vars logRange) pub w) (x : List Rat)
     (hx : ∀ i < 1 <<< logRows,
-      dotRat ((List.range vars).map fun j => readInt (pub "row" s!"a{j}" i)) x ≤ (readInt (w "row" "b" i) : Rat)) :
+      dotRat ((List.range vars).map fun j => readInt (pub "row" s!"a{j}" i)) x ≤ (readInt (pub "row" "b" i) : Rat)) :
     (readInt (pub "bnd" "claim" 0) : Rat) ≤ dotRat ((List.range vars).map fun j => readInt (pub "bnd" s!"c{j}" 0)) x :=
   (compileLpBoundDescriptor_certificate hR hR24 hsz pub w h).lower_bound_rat x fun r hr => by
     obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hr
@@ -690,7 +690,7 @@ theorem compileLpBoundDescriptor_objective_bounded {logRows vars logRange : Nat}
 /-- The emitted instance `lp_bound_r16_v3` is covered. -/
 theorem lpBoundR16V3_sound (pub w : TableAssignment) (h : Sat lpBoundR16V3Descriptor pub w) (x : List Rat)
     (hx : ∀ i < 1 <<< 4,
-      dotRat ((List.range 3).map fun j => readInt (pub "row" s!"a{j}" i)) x ≤ (readInt (w "row" "b" i) : Rat)) :
+      dotRat ((List.range 3).map fun j => readInt (pub "row" s!"a{j}" i)) x ≤ (readInt (pub "row" "b" i) : Rat)) :
     (readInt (pub "bnd" "claim" 0) : Rat) ≤ dotRat ((List.range 3).map fun j => readInt (pub "bnd" s!"c{j}" 0)) x :=
   compileLpBoundDescriptor_sound (by decide) (by decide) (by decide) pub w h x hx
 

@@ -1104,7 +1104,7 @@ theorem p256EcdsaALinked_sound (pub w : TableAssignment)
 info: [IACR-AUDIT PASS] Dsig.Emit.P256.linkSatEval_of_linked | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.SatEval]
 [IACR-AUDIT PASS] Dsig.Emit.P256.ecdsaSat_of_linked | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.SatEval]
 [IACR-AUDIT PASS] Dsig.Emit.P256.iface_limbs_eq | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Ir.SatEval]
-[IACR-AUDIT PASS] Dsig.Emit.P256.p256EcdsaALinked_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Ir.SatEval]
+[IACR-AUDIT PASS] Dsig.Emit.P256.p256EcdsaALinked_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Emit.P256.Link.aCol, Dsig.Ir.SatEval, param:A, param:M, param:pub]
 -/
 #guard_msgs in
 #audit_iacr_theorems [

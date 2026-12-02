@@ -2000,21 +2000,21 @@ info: 'Dsig.DarkCoord.DarkFbaSound.fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero' 
 #print axioms fp61_three_share_reduction_exact
 
 /--
-info: [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.checkDarkFbaCert_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.fba_complementary_slackness_strong_duality | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.DarkCoord.DarkFbaSound.ComplementarySlackness]
+info: [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.checkDarkFbaCert_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.DarkCoord.DarkFbaSound.checkDarkFbaCert]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.fba_complementary_slackness_strong_duality | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.DarkCoord.DarkFbaSound.ComplementarySlackness, Dsig.DarkCoord.DarkFbaSound.buyFilled, Dsig.DarkCoord.DarkFbaSound.sellFilled]
 [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.fba_farkas_refutes_strictly_better_surplus | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.spdz_mac_forgery_bound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.spdz_batch_mac_check_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.spdz_batch_mac_check_single_nonzero_zero_roots | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.beaver_triple_sacrifice_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.ext5_integrity_honest_passes | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.single_key_share_tamper_aborts | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.single_wire_share_tamper_aborts | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.replicated_pair_identifies_corrupt_custodian | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.replicated_overlap_tamper_accuses_corrupt | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.single_key_tamper_unattributable_when_batch_sum_zero | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.ext5_integrity_honest_passes | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.DarkCoord.DarkFbaSound.honestShare, param:α]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.single_key_share_tamper_aborts | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.DarkCoord.DarkFbaSound.honestKey, Dsig.DarkCoord.DarkFbaSound.nextParty, param:key', param:α]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.single_wire_share_tamper_aborts | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.DarkCoord.DarkFbaSound.honestShare, Dsig.DarkCoord.DarkFbaSound.nextParty, param:m, param:v, param:w]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.replicated_pair_identifies_corrupt_custodian | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.DarkCoord.DarkFbaSound.honestKey, Dsig.DarkCoord.DarkFbaSound.honestShare, Dsig.DarkCoord.DarkFbaSound.identifyCorrupt, Dsig.DarkCoord.DarkFbaSound.pairCheckReplicated, param:key', param:α]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.replicated_overlap_tamper_accuses_corrupt | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.DarkCoord.DarkFbaSound.batchValEval, Dsig.DarkCoord.DarkFbaSound.honestKey, Dsig.DarkCoord.DarkFbaSound.honestShare, Dsig.DarkCoord.DarkFbaSound.nextParty, param:key', param:α]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.single_key_tamper_unattributable_when_batch_sum_zero | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [param:α]
 [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.spdz_triple_batch_mac_check_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.fp61_lt_iff_top_all_ones_mul_lo_sum_eq_zero | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [param:b]
 [IACR-AUDIT PASS] Dsig.DarkCoord.DarkFbaSound.fp61_three_share_reduction_exact | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [none]
 -/
 #guard_msgs in

@@ -725,12 +725,12 @@ def InvZGood (alpha : F) (bp : List F) (slot0 : Nat) (pre0 : List F) (k0 : Nat)
 
 theorem invZGood_masked (alpha : F) (bp : List F) (slot0 : Nat) (pre0 : List F) (k0 : Nat)
     (more : List F) (io : F) (tau : List F) (rho : F) (rs : List F)
-    (htau : tau.length = (zkTable d ti).logRows + 2) (hrs : rs.length = (zkTable d ti).logRows + 2)
+    (htau : tau.length = mOf d ti) (hrs : rs.length = mOf d ti)
     (h : InvZGood ι limb d pub Chat Gc Psi P K ti group0 alpha bp slot0 pre0 k0 more
       (io :: (tau ++ rho :: rs)) = true) :
     MaskedGood (node ι) (dzkOf (3 + maxGroup d K ti))
       (invTerms ι limb d pub Chat Psi K ti group0 alpha bp tau (powers io (groupsAt d K ti).length))
-      (zkMasks ι limb Gc slot0 ((zkTable d ti).logRows + 2) (ellOf (3 + maxGroup d K ti)))
+      (zkMasks ι limb Gc slot0 (mOf d ti) (ellOf (3 + maxGroup d K ti)))
       ((P (pre0 ++ [io] ++ tau) k0).getD 0 zero)
       (fun rho q => P (pre0 ++ [io] ++ tau ++ [rho] ++ q) (k0 + 1 + q.length)) (rho :: rs) = true := by
   have hD : 0 < dzkOf (3 + maxGroup d K ti) := by
@@ -776,7 +776,7 @@ theorem invZGood_masked (alpha : F) (bp : List F) (slot0 : Nat) (pre0 : List F) 
             · rw [ite_eq_left hchk] at h
               have hcl : ZkClaimsOk ι limb d pub Chat Gc Psi _ := of_decide_eq_true h
               apply decide_eq_true
-              have hmask : maskVal (zkMasks ι limb Gc slot0 ((zkTable d ti).logRows + 2)
+              have hmask : maskVal (zkMasks ι limb Gc slot0 (mOf d ti)
                   (ellOf (3 + maxGroup d K ti))) 0 rs = Dsig.Piop.ZkVerifier.sumF ge := by
                 unfold zkMasks
                 rw [List.range_eq_range', maskVal_range', list_eq_range_getD ge, h2, hrs,
@@ -793,10 +793,9 @@ theorem invZGood_masked (alpha : F) (bp : List F) (slot0 : Nat) (pre0 : List F) 
                 have hmem' : ge.getD i zero
                     = libraEval ι limb Gc (slot0 + i) (ellOf (3 + maxGroup d K ti)) (rs.getD i zero) := hmem
                 rw [hmem', libraEval_eq]
-              obtain ⟨xs, z0, z1, rfl, hxs⟩ := split_two rs _ hrs
+              have hle : (zkTable d ti).logRows ≤ rs.length := by rw [hrs]; exact logRows_le_mOf d ti
               rw [hmask, hchk, evalMle_invTerms ι limb d pub Chat Psi K ti group0 alpha bp tau _ _ (by rw [htau, hrs])]
-              rw [mle_sliceTab _ xs z0 z1 hxs, sliceMask_split _ xs z0 z1 hxs,
-                mul_comm (eqPt tau _) (mul (sub one z0) (sub one z1))]
+              rw [mle_sliceTab_gen _ rs hle, mul_comm (eqPt tau rs) (sliceMask (zkTable d ti).logRows rs)]
               congr 1
               congr 1
               apply List.map_congr_left
@@ -813,7 +812,7 @@ theorem invZGood_masked (alpha : F) (bp : List F) (slot0 : Nat) (pre0 : List F) 
               have hfl : ∀ (l : List (Nat × Nat)) (acc : F), (∀ bk ∈ l, bk ∈ termsOf d ti) →
                   l.foldl (fun a bk => mul a (leaf ι (termAt d bk) alpha bp (envOf (zkTable d ti) value)).2) acc
                   = l.foldl (fun a bk => mul a (leaf ι (termAt d bk) alpha bp
-                      (fun nm => mle (zkHat ι d pub Chat ti nm) (xs ++ [z0, z1]))).2) acc := by
+                      (fun nm => mle (zkHat ι d pub Chat ti nm) rs)).2) acc := by
                 intro l
                 induction l with
                 | nil => intro _ _; rfl
@@ -821,11 +820,11 @@ theorem invZGood_masked (alpha : F) (bp : List F) (slot0 : Nat) (pre0 : List F) 
                   intro acc hl
                   rw [List.foldl_cons, List.foldl_cons]
                   have heq : leaf ι (termAt d bk) alpha bp (envOf (zkTable d ti) value)
-                      = leaf ι (termAt d bk) alpha bp (fun nm => mle (zkHat ι d pub Chat ti nm) (xs ++ [z0, z1])) := by
+                      = leaf ι (termAt d bk) alpha bp (fun nm => mle (zkHat ι d pub Chat ti nm) rs) := by
                     apply leaf_congr
                     intro nm hnm
                     show value (colIdx _ nm) = _
-                    apply (readZ_true ι d pub Chat P ti _ xs z0 z1 hxs _ _ _ value cls hre hcl.1 _ _).1
+                    apply (readZ_true ι d pub Chat P ti _ rs hle _ _ _ value cls hre hcl.1 _ _).1
                     by_cases hlt : colIdx (zkTable d ti) nm < (zkTable d ti).columns.length
                     · left
                       simp only [refsOf, List.mem_filter, List.mem_range, hlt, true_and,
@@ -842,7 +841,7 @@ theorem invZGood_masked (alpha : F) (bp : List F) (slot0 : Nat) (pre0 : List F) 
   · rw [ite_eq_right h1] at h; simp at h
 
 /-- **Masked inverse-check soundness.** If some group `j` of table `ti` violates
-`D_j(x) · psi_j(x, 0, 0) = 1` on some row `x < 2^n`, then `InvZGood` holds on at most
+`D_j(x) · psi_j(x, 0, …, 0) = 1` on some row `x < 2^n`, then `InvZGood` holds on at most
 `(G_ti - 1) + m + (1 + m · d_zk)` of `|S|`. -/
 theorem zk_inv_sound (hι : NodeEmb ι) (S : List F) (hS : S.Nodup) (alpha : F) (bp : List F)
     (slot0 : Nat) (pre0 : List F) (k0 : Nat) (more : List F)
@@ -851,18 +850,19 @@ theorem zk_inv_sound (hι : NodeEmb ι) (S : List F) (hS : S.Nodup) (alpha : F) 
     (hbad : ∃ j, ∃ hj : j < (groupsAt d K ti).length, ∃ x, x < 2 ^ (zkTable d ti).logRows ∧
       mul (groupDen ι d alpha bp (fun nm => zkHat ι d pub Chat ti nm x) ((groupsAt d K ti)[j]))
         (psiTab ι limb Psi (group0 + j) x) ≠ one) :
-    ((tuples S (1 + ((zkTable d ti).logRows + 2) + (1 + ((zkTable d ti).logRows + 2)))).filter
+    ((tuples S (1 + mOf d ti + (1 + mOf d ti))).filter
         (InvZGood ι limb d pub Chat Gc Psi P K ti group0 alpha bp slot0 pre0 k0 more)).length * S.length
-      ≤ ((groupsAt d K ti).length - 1 + ((zkTable d ti).logRows + 2)
-          + (1 + ((zkTable d ti).logRows + 2) * dzkOf (3 + maxGroup d K ti)))
-        * S.length ^ (1 + ((zkTable d ti).logRows + 2) + (1 + ((zkTable d ti).logRows + 2))) := by
+      ≤ ((groupsAt d K ti).length - 1 + mOf d ti
+          + (1 + mOf d ti * dzkOf (3 + maxGroup d K ti)))
+        * S.length ^ (1 + mOf d ti + (1 + mOf d ti)) := by
   obtain ⟨j0, hj0, x0, hx0, hne⟩ := hbad
   have hslice : sliceTab (F := F) (zkTable d ti).logRows x0 = one := by
     show (if x0 < 2 ^ (zkTable d ti).logRows then (one : F) else zero) = one
     rw [ite_eq_left hx0]
-  generalize hn : (zkTable d ti).logRows + 2 = m at hx0 ⊢
+  have hle : (zkTable d ti).logRows ≤ mOf d ti := logRows_le_mOf d ti
+  generalize hn : mOf d ti = m at hle ⊢
   have hx0m : x0 < 2 ^ m := by
-    have : 2 ^ (zkTable d ti).logRows ≤ 2 ^ m := Nat.pow_le_pow_right (by decide) (by omega)
+    have : 2 ^ (zkTable d ti).logRows ≤ 2 ^ m := Nat.pow_le_pow_right (by decide) hle
     omega
   let gs := groupsAt d K ti
   let G := gs.length
@@ -1100,20 +1100,66 @@ theorem cubeSum_slice_rep (hι : FpHom ι) (n_t n_max : Nat) (hle : n_t ≤ n_ma
   simp only [← hpow]
   exact heq.trans (sumTo_const_two_pow ι hι _ _)
 
+theorem cubeSum_repSliceTab (hι : FpHom ι) (n_t r_t n_max : Nat)
+    (hnr : n_t ≤ r_t) (hrn : r_t ≤ n_max) (g : Nat → F) :
+    sumTo (fun j => mul (repHat r_t n_max (sliceTab n_t) j)
+      (g (j % 2 ^ r_t + 2 ^ r_t * (j / 2 ^ n_max)))) (2 ^ (n_max + 2))
+    = mul (ringPow (ι (Fp61.ofNat 2)) (n_max - r_t)) (sumTo g (2 ^ n_t)) := by
+  have hpow_le : 2 ^ n_t ≤ 2 ^ r_t := Nat.pow_le_pow_right (by decide) hnr
+  have hcongr : ∀ j, j < 2 ^ (n_max + 2) →
+      mul (repHat r_t n_max (sliceTab n_t) j) (g (j % 2 ^ r_t + 2 ^ r_t * (j / 2 ^ n_max)))
+      = mul (sliceTab n_max j)
+          ((fun r => mul (sliceTab n_t r) (g r)) (j % 2 ^ r_t + 2 ^ r_t * (j / 2 ^ n_max))) := by
+    intro j _
+    by_cases hj : j < 2 ^ n_max
+    · have hst : sliceTab (F := F) n_max j = one := by
+        show (if j < 2 ^ n_max then (one : F) else zero) = one; rw [ite_eq_left hj]
+      rw [hst, one_mul]; rfl
+    · have hst : sliceTab (F := F) n_max j = zero := by
+        show (if j < 2 ^ n_max then (one : F) else zero) = zero; rw [ite_eq_right hj]
+      have hdiv : 1 ≤ j / 2 ^ n_max := Nat.div_pos (by omega) (Nat.two_pow_pos n_max)
+      have hge : ¬ (j % 2 ^ r_t + 2 ^ r_t * (j / 2 ^ n_max) < 2 ^ n_t) := by
+        have : 2 ^ r_t ≤ 2 ^ r_t * (j / 2 ^ n_max) := Nat.le_mul_of_pos_right _ (by omega)
+        omega
+      have hrep : repHat r_t n_max (sliceTab (F := F) n_t) j = zero := by
+        show (if j % 2 ^ r_t + 2 ^ r_t * (j / 2 ^ n_max) < 2 ^ n_t then (one : F) else zero) = zero
+        rw [ite_eq_right hge]
+      rw [hst, hrep, zero_mul, zero_mul]
+  rw [sumTo_congr _ hcongr,
+    cubeSum_slice_rep ι hι r_t n_max hrn (fun r => mul (sliceTab n_t r) (g r))]
+  congr 1
+  have hsp : 2 ^ r_t = 2 ^ n_t + (2 ^ r_t - 2 ^ n_t) := by omega
+  rw [hsp, sumTo_add_len]
+  have h1 : sumTo (fun r => mul (sliceTab n_t r) (g r)) (2 ^ n_t) = sumTo g (2 ^ n_t) := by
+    apply sumTo_congr; intro r hr
+    have hst : sliceTab (F := F) n_t r = one := by
+      show (if r < 2 ^ n_t then (one : F) else zero) = one; rw [ite_eq_left hr]
+    rw [hst, one_mul]
+  have h2 : sumTo (fun r => mul (sliceTab n_t (2 ^ n_t + r)) (g (2 ^ n_t + r))) (2 ^ r_t - 2 ^ n_t) = zero := by
+    apply sumTo_eq_zero; intro r _
+    have hst : sliceTab (F := F) n_t (2 ^ n_t + r) = zero := by
+      show (if 2 ^ n_t + r < 2 ^ n_t then (one : F) else zero) = zero; rw [ite_eq_right (by omega)]
+    rw [hst, zero_mul]
+  rw [h1, h2, add_zero]
+
+/-- Replicated slice selector of table `ti` over `nMax d + 2` variables. -/
+def repSliceTab (ti : Nat) : Nat → F :=
+  repHat (rOf d ti) (nMax d) (sliceTab (zkTable d ti).logRows)
+
 /-- Replicated column table of table `ti` over `nMax d + 2` variables. -/
 def repZkHat (ti : Nat) : String → Nat → F :=
-  fun nm => repHat (zkTable d ti).logRows (nMax d) (zkHat ι d pub Chat ti nm)
+  fun nm => repHat (rOf d ti) (nMax d) (zkHat ι d pub Chat ti nm)
 
 /-- Replicated combined `psi` table of group `g` on table `ti`. -/
 def repPsiTab (ti g : Nat) : Nat → F :=
-  repHat (zkTable d ti).logRows (nMax d) (psiTab ι limb Psi g)
+  repHat (rOf d ti) (nMax d) (psiTab ι limb Psi g)
 
 /-- The summand of the channel check (`evalChecks = []`) over `nMax d + 2` variables. -/
 def chanTerms (lp : List F) (alpha : F) (bp : List F) : List (Term F) :=
-  prependF (Factor.full (sliceTab (nMax d)))
-    ((groupOffsets d K (gkrTables d) 0).flatMap (fun (ti, group0) =>
-      let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
-      (groupsAt d K ti).zipIdx.flatMap (fun (g, j) =>
+  (groupOffsets d K (gkrTables d) 0).flatMap (fun (ti, group0) =>
+    let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti))
+    prependF (Factor.full (repSliceTab d ti))
+      ((groupsAt d K ti).zipIdx.flatMap (fun (g, j) =>
         scaleT invRep
           (prependF (Factor.full (repPsiTab ι limb d Psi ti (group0 + j)))
             (groupFracTerms ι d (repZkHat ι d pub Chat ti) lp alpha bp g).1))))
@@ -1130,10 +1176,10 @@ theorem chanTerms_valid (lp : List F) (alpha : F) (bp : List F)
       rcases List.mem_cons.mp h with rfl | h
       · exact List.mem_cons_self
       · exact List.mem_cons_of_mem _ (ih _ _ h)
-  apply prependF_valid _ (Factor.full_valid _)
   apply termsValid_flatMap
   intro ⟨ti, group0⟩ hgo
   have hti : ti ∈ gkrTables d := hmem_go (gkrTables d) 0 _ hgo
+  apply prependF_valid _ (Factor.full_valid _)
   apply termsValid_flatMap
   intro ⟨g, j⟩ hgj
   have hgm : g ∈ groupsAt d K ti := mem_of_mem_zipIdx hgj
@@ -1159,16 +1205,14 @@ theorem chanTerms_deg (lp : List F) (alpha : F) (bp : List F)
     intro l; induction l with
     | nil => intro _ _ h; exact h
     | cons x l ih => intro a b h; simp only [List.foldr_cons]; have := ih a b h; omega
-  have h1 : ∀ t ∈ (groupOffsets d K (gkrTables d) 0).flatMap (fun (ti, group0) =>
-      let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
-      (groupsAt d K ti).zipIdx.flatMap (fun (g, j) =>
-        scaleT invRep
-          (prependF (Factor.full (repPsiTab ι limb d Psi ti (group0 + j)))
-            (groupFracTerms ι d (repZkHat ι d pub Chat ti) lp alpha bp g).1))),
+  apply deg_flatMap
+  intro ⟨ti, group0⟩ hgo
+  have hti : ti ∈ gkrTables d := hmem_go (gkrTables d) 0 _ hgo
+  have h1 : ∀ t ∈ (groupsAt d K ti).zipIdx.flatMap (fun (g, j) =>
+      scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti)))
+        (prependF (Factor.full (repPsiTab ι limb d Psi ti (group0 + j)))
+          (groupFracTerms ι d (repZkHat ι d pub Chat ti) lp alpha bp g).1)),
       ∀ i, termDeg t i ≤ 1 + ((gkrTables d).map (maxGroup d K)).foldr max 1 := by
-    apply deg_flatMap
-    intro ⟨ti, group0⟩ hgo
-    have hti : ti ∈ gkrTables d := hmem_go (gkrTables d) 0 _ hgo
     apply deg_flatMap
     intro ⟨g, j⟩ hgj
     have hgm : g ∈ groupsAt d K ti := mem_of_mem_zipIdx hgj
@@ -1183,7 +1227,7 @@ theorem chanTerms_deg (lp : List F) (alpha : F) (bp : List F)
     have := prependF_deg (Factor.full (repPsiTab ι limb d Psi ti (group0 + j)))
       (groupFracTerms_valid_deg ι d _ lp alpha bp g hgaff).2 t ht i
     omega
-  have h2 := prependF_deg (Factor.full (sliceTab (nMax d))) h1
+  have h2 := prependF_deg (Factor.full (repSliceTab d ti)) h1
   intro t ht i
   have := h2 t ht i
   unfold chanDeg; omega
@@ -1196,7 +1240,14 @@ theorem logRows_le_nMax (ti : Nat) (hti : ti < d.tables.length) :
   | cons _ _ =>
     simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
     rw [← hd]
-    exact le_foldr_max (·.logRows) d.tables _ (getD_mem_tables d hti)
+    exact Nat.le_trans (le_foldr_max (·.logRows) d.tables _ (getD_mem_tables d hti)) (Nat.le_max_left _ _)
+
+theorem rOf_le_nMax (ti : Nat) (hti : ti < d.tables.length) :
+    rOf d ti ≤ nMax d := by
+  have h1 := logRows_le_nMax d ti hti
+  have h2 : minBlindedRowVars ≤ nMax d := by unfold nMax; exact Nat.le_max_right _ _
+  unfold rOf rowVars zkTable at *
+  omega
 
 /-- All inverse checks hold on the `z = 0` slice of every GKR table. -/
 def SliceInvOk (alpha : F) (bp : List F) : Prop :=
@@ -1273,20 +1324,21 @@ theorem cubeSum_chanTerms_of_sliceInvOk (hι : FpHom ι) (ha : Admissible d)
     | nil => intro _; rfl
     | cons ti ts ih => intro o; simp [groupOffsets, ih]
   have hnmax_le : nMax d ≤ 24 := by
-    unfold nMax
+    unfold nMax minBlindedRowVars
     cases hd : d.tables with
     | nil => simp
     | cons _ _ =>
       simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
       rw [← hd]
-      exact foldr_max_le (·.logRows) 24 d.tables (fun t ht => (ha.rows t ht).2)
-  -- Step 1: swap `cubeSum` inside `flatMap` over `groupOffsets` and apply `cubeSum_slice_rep`.
+      have := foldr_max_le (·.logRows) 24 d.tables (fun t ht => (ha.rows t ht).2)
+      omega
+  -- Step 1: swap `cubeSum` inside `flatMap` over `groupOffsets` and apply `cubeSum_repSliceTab`.
   have hterm_sum : ∀ p ∈ groupOffsets d K (gkrTables d) 0,
-      sumTo (fun j => mul (sliceTab (nMax d) j)
-        (evalTerms ((groupsAt d K p.1).zipIdx.flatMap (fun (g, jg) =>
-          scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d p.1).logRows)))
+      sumTo (fun j => evalTerms (prependF (Factor.full (repSliceTab d p.1))
+        ((groupsAt d K p.1).zipIdx.flatMap (fun (g, jg) =>
+          scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d p.1)))
             (prependF (Factor.full (repPsiTab ι limb d Psi p.1 (p.2 + jg)))
-              (groupFracTerms ι d (repZkHat ι d pub Chat p.1) lp alpha bp g).1))) j))
+              (groupFracTerms ι d (repZkHat ι d pub Chat p.1) lp alpha bp g).1)))) j)
         (2 ^ (nMax d + 2))
       = sumTo (fun x => Dsig.Piop.ZkVerifier.sumF ((termsOf d p.1).map (fun bk =>
           mul (mul (lp.getD bk.1 zero) (leaf ι (termAt d bk) alpha bp (rowEnv ι d pub Chat [] p.1 x)).1)
@@ -1295,20 +1347,23 @@ theorem cubeSum_chanTerms_of_sliceInvOk (hι : FpHom ι) (ha : Admissible d)
     intro ⟨ti, group0⟩ hgo
     have hti : ti ∈ gkrTables d := hmem_go (gkrTables d) 0 _ hgo
     have hti_lt : ti < d.tables.length := lt_of_mem_gkrTables d hti
-    have hle : (zkTable d ti).logRows ≤ nMax d := logRows_le_nMax d ti hti_lt
-    let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
+    have hnr : (zkTable d ti).logRows ≤ rOf d ti := logRows_le_rOf d ti
+    have hrn : rOf d ti ≤ nMax d := rOf_le_nMax d ti hti_lt
+    let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti))
     let rowVal : Nat → F := fun r =>
       Dsig.Piop.ZkVerifier.sumF ((groupsAt d K ti).zipIdx.map (fun (g, jg) =>
         mul invRep (mul (psiTab ι limb Psi (group0 + jg) r)
           (groupFrac ι d lp alpha bp (fun nm => zkHat ι d pub Chat ti nm r) g).1)))
     have hcongr : ∀ j, j < 2 ^ (nMax d + 2) →
-        mul (sliceTab (nMax d) j)
-          (evalTerms ((groupsAt d K ti).zipIdx.flatMap (fun (g, jg) =>
+        evalTerms (prependF (Factor.full (repSliceTab d ti))
+          ((groupsAt d K ti).zipIdx.flatMap (fun (g, jg) =>
             scaleT invRep (prependF (Factor.full (repPsiTab ι limb d Psi ti (group0 + jg)))
-              (groupFracTerms ι d (repZkHat ι d pub Chat ti) lp alpha bp g).1))) j)
-        = mul (sliceTab (nMax d) j)
-            (rowVal (j % 2 ^ (zkTable d ti).logRows + 2 ^ (zkTable d ti).logRows * (j / 2 ^ nMax d))) := by
+              (groupFracTerms ι d (repZkHat ι d pub Chat ti) lp alpha bp g).1)))) j
+        = mul (repHat (rOf d ti) (nMax d) (sliceTab (zkTable d ti).logRows) j)
+            (rowVal (j % 2 ^ rOf d ti + 2 ^ rOf d ti * (j / 2 ^ nMax d))) := by
       intro j _
+      rw [evalTerms_prependF]
+      dsimp only [Factor.full, repSliceTab]
       congr 1
       rw [evalTerms_flatMap]
       congr 1
@@ -1321,11 +1376,11 @@ theorem cubeSum_chanTerms_of_sliceInvOk (hι : FpHom ι) (ha : Admissible d)
       dsimp only at hgf
       rw [hgf]
       rfl
-    rw [sumTo_congr _ hcongr, cubeSum_slice_rep ι hι _ _ hle rowVal]
+    rw [sumTo_congr _ hcongr, cubeSum_repSliceTab ι hι _ _ _ hnr hrn rowVal]
     rw [← sumTo_mul_left]
     apply sumTo_congr
     intro x hx
-    -- Pull `invRep` out of `sumF` and cancel `2^(nMax - n_t) * invRep = 1`.
+    -- Pull `invRep` out of `sumF` and cancel `2^(nMax - r_t) * invRep = 1`.
     have hpull : ∀ l : List (List (Nat × Nat) × Nat),
         Dsig.Piop.ZkVerifier.sumF (l.map (fun (g, jg) =>
           mul invRep (mul (psiTab ι limb Psi (group0 + jg) x)
@@ -1342,7 +1397,7 @@ theorem cubeSum_chanTerms_of_sliceInvOk (hι : FpHom ι) (ha : Admissible d)
           = mul invRep (add (mul _ (psiTab ι limb Psi (group0 + gj.2) x))
             (Dsig.Piop.ZkVerifier.sumF (l.map _)))
         rw [ih, left_distrib, mul_comm (psiTab ι limb Psi (group0 + gj.2) x)]
-    show mul (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows)) (rowVal x) = _
+    show mul (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti)) (rowVal x) = _
     unfold rowVal
     rw [hpull, ← mul_assoc, LawfulField.mul_inv_cancel _ (two_pow_ne_zero ι hι _ (by omega)), one_mul]
     -- Apply `ZkGroup.grouped_row_sum` on row `x`!
@@ -1377,29 +1432,6 @@ theorem cubeSum_chanTerms_of_sliceInvOk (hι : FpHom ι) (ha : Admissible d)
     rw [hcongr_leaf]
   -- Step 2: sum over `groupOffsets` = sum over `gkrTables`, regroup by `bi < (buses d).length`.
   unfold cubeSum chanTerms
-  have hev : ∀ j, evalTerms (prependF (Factor.full (sliceTab (nMax d)))
-        ((groupOffsets d K (gkrTables d) 0).flatMap (fun (ti, group0) =>
-          let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
-          (groupsAt d K ti).zipIdx.flatMap (fun (g, jg) =>
-            scaleT invRep (prependF (Factor.full (repPsiTab ι limb d Psi ti (group0 + jg)))
-              (groupFracTerms ι d (repZkHat ι d pub Chat ti) lp alpha bp g).1))))) j
-      = Dsig.Piop.ZkVerifier.sumF ((groupOffsets d K (gkrTables d) 0).map (fun (ti, group0) =>
-          mul (sliceTab (nMax d) j)
-            (evalTerms ((groupsAt d K ti).zipIdx.flatMap (fun (g, jg) =>
-              scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows)))
-                (prependF (Factor.full (repPsiTab ι limb d Psi ti (group0 + jg)))
-                  (groupFracTerms ι d (repZkHat ι d pub Chat ti) lp alpha bp g).1))) j))) := by
-    intro j
-    rw [evalTerms_prependF, evalTerms_flatMap]
-    dsimp only [Factor.full]
-    generalize groupOffsets d K (gkrTables d) 0 = gos
-    induction gos with
-    | nil => exact mul_zero _
-    | cons p gos ih =>
-      show mul (sliceTab (nMax d) j) (add _ (Dsig.Piop.ZkVerifier.sumF (gos.map _)))
-        = add (mul (sliceTab (nMax d) j) _) (Dsig.Piop.ZkVerifier.sumF (gos.map _))
-      rw [left_distrib, ih]
-  rw [sumTo_congr _ (fun j _ => hev j)]
   have hswap : ∀ {α : Type} (l : List α) (f : α → Nat → F) (M : Nat),
       sumTo (fun j => Dsig.Piop.ZkVerifier.sumF (l.map (fun a => f a j))) M
       = Dsig.Piop.ZkVerifier.sumF (l.map (fun a => sumTo (f a) M)) := by
@@ -1410,13 +1442,13 @@ theorem cubeSum_chanTerms_of_sliceInvOk (hι : FpHom ι) (ha : Admissible d)
       show sumTo (fun j => add (f a j) (Dsig.Piop.ZkVerifier.sumF (l.map (fun a => f a j)))) M
         = add (sumTo (f a) M) (Dsig.Piop.ZkVerifier.sumF (l.map (fun a => sumTo (f a) M)))
       rw [sumTo_add, ih]
-  rw [hswap]
+  rw [sumTo_congr _ (fun j _ => by rw [evalTerms_flatMap]), hswap]
   have h1 : Dsig.Piop.ZkVerifier.sumF ((groupOffsets d K (gkrTables d) 0).map (fun p =>
-        sumTo (fun j => mul (sliceTab (nMax d) j)
-          (evalTerms ((groupsAt d K p.1).zipIdx.flatMap (fun (g, jg) =>
-            scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d p.1).logRows)))
+        sumTo (fun j => evalTerms (prependF (Factor.full (repSliceTab d p.1))
+          ((groupsAt d K p.1).zipIdx.flatMap (fun (g, jg) =>
+            scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d p.1)))
               (prependF (Factor.full (repPsiTab ι limb d Psi p.1 (p.2 + jg)))
-                (groupFracTerms ι d (repZkHat ι d pub Chat p.1) lp alpha bp g).1))) j)) (2 ^ (nMax d + 2))))
+                (groupFracTerms ι d (repZkHat ι d pub Chat p.1) lp alpha bp g).1)))) j) (2 ^ (nMax d + 2))))
       = Dsig.Piop.ZkVerifier.sumF ((gkrTables d).map (fun ti =>
           Dsig.Piop.ZkVerifier.sumF ((termsOf d ti).map (fun bk =>
             mul (lp.getD bk.1 zero) (sumTo (fun x =>
@@ -1424,11 +1456,11 @@ theorem cubeSum_chanTerms_of_sliceInvOk (hι : FpHom ι) (ha : Admissible d)
                 (LawfulField.inv (leaf ι (termAt d bk) alpha bp (rowEnv ι d pub Chat [] ti x)).2))
               (2 ^ (zkTable d ti).logRows)))))) := by
     have hleft : (groupOffsets d K (gkrTables d) 0).map (fun p =>
-          sumTo (fun j => mul (sliceTab (nMax d) j)
-            (evalTerms ((groupsAt d K p.1).zipIdx.flatMap (fun (g, jg) =>
-              scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d p.1).logRows)))
+          sumTo (fun j => evalTerms (prependF (Factor.full (repSliceTab d p.1))
+            ((groupsAt d K p.1).zipIdx.flatMap (fun (g, jg) =>
+              scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d p.1)))
                 (prependF (Factor.full (repPsiTab ι limb d Psi p.1 (p.2 + jg)))
-                  (groupFracTerms ι d (repZkHat ι d pub Chat p.1) lp alpha bp g).1))) j)) (2 ^ (nMax d + 2)))
+                  (groupFracTerms ι d (repZkHat ι d pub Chat p.1) lp alpha bp g).1)))) j) (2 ^ (nMax d + 2)))
         = (groupOffsets d K (gkrTables d) 0).map (fun p =>
             Dsig.Piop.ZkVerifier.sumF ((termsOf d p.1).map (fun bk =>
               mul (lp.getD bk.1 zero) (sumTo (fun x =>
@@ -1600,10 +1632,11 @@ theorem chanTables_true (lp : List F) (alpha : F) (bp ptb : List F) (hpt : ptb.l
       chanTables ι limb (zInteractive P) d pub K lp alpha bp ptb tts s = .ok ((tot, cls), s') →
       ZkClaimsOk ι limb d pub Chat Gc Psi cls →
       tot = Dsig.Piop.ZkVerifier.sumF (tts.map (fun (ti, group0) =>
-        let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
-        Dsig.Piop.ZkVerifier.sumF ((groupsAt d K ti).zipIdx.map (fun (g, j) =>
-          mul (mul invRep (groupFrac ι d lp alpha bp (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb) g).1)
-            (mle (repPsiTab ι limb d Psi ti (group0 + j)) ptb)))))
+        let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti))
+        mul (mle (repSliceTab d ti) ptb)
+          (Dsig.Piop.ZkVerifier.sumF ((groupsAt d K ti).zipIdx.map (fun (g, j) =>
+            mul (mul invRep (groupFrac ι d lp alpha bp (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb) g).1)
+              (mle (repPsiTab ι limb d Psi ti (group0 + j)) ptb))))))
   | [], s, s', tot, cls, _, h, _ => by cases h; rfl
   | (ti, group0) :: tts, s, s', tot, cls, hlt, h, hcl => by
     unfold chanTables at h
@@ -1628,11 +1661,29 @@ theorem chanTables_true (lp : List F) (alpha : F) (bp ptb : List F) (hpt : ptb.l
     obtain ⟨⟨⟨psi, p1⟩, s1b⟩, hr2, h1⟩ := bind_ok h1
     cases h1
     have hti_lt : ti < d.tables.length := hlt (ti, group0) List.mem_cons_self
-    have hle : (zkTable d ti).logRows ≤ nMax d := logRows_le_nMax d ti hti_lt
-    let sub' := ptb.take (zkTable d ti).logRows ++ (ptb.drop (nMax d)).take 2
-    have hsub_len : sub'.length = (zkTable d ti).logRows + 2 := by
-      simp only [sub', List.length_append, List.length_take, List.length_drop, hpt]; omega
-    obtain ⟨xs, z0, z1, hsub_eq, hxs⟩ := split_two sub' (zkTable d ti).logRows hsub_len
+    have hrn : rOf d ti ≤ nMax d := rOf_le_nMax d ti hti_lt
+    have hnr : (zkTable d ti).logRows ≤ rOf d ti := logRows_le_rOf d ti
+    let sub' := ptb.take (rOf d ti) ++ (ptb.drop (nMax d)).take 2
+    have hsub_len : sub'.length = mOf d ti := by
+      simp only [sub', mOf, List.length_append, List.length_take, List.length_drop, hpt]; omega
+    have hsub_ge : (zkTable d ti).logRows ≤ sub'.length := by
+      rw [hsub_len]; exact logRows_le_mOf d ti
+    have hmask : mle (repSliceTab (F := F) d ti) ptb = sliceMask (zkTable d ti).logRows sub' := by
+      unfold repSliceTab
+      rw [mle_repHat _ _ hrn _ ptb hpt, mle_sliceTab_gen _ sub' hsub_ge]
+    dsimp only
+    rw [hmask]
+    have hpullM : ∀ {α : Type} (m : F) (l : List α) (f : α → F),
+        Dsig.Piop.ZkVerifier.sumF (l.map (fun x => mul m (f x))) =
+          mul m (Dsig.Piop.ZkVerifier.sumF (l.map f)) := by
+      intro α m l f
+      induction l with
+      | nil => exact (mul_zero _).symm
+      | cons x l ih =>
+        show add (mul m (f x)) (Dsig.Piop.ZkVerifier.sumF (l.map _)) =
+          mul m (add (f x) (Dsig.Piop.ZkVerifier.sumF (l.map f)))
+        rw [ih, left_distrib]
+    rw [← hpullM]
     congr 1
     apply List.map_congr_left
     intro ⟨g, j⟩ hgj
@@ -1640,46 +1691,46 @@ theorem chanTables_true (lp : List F) (alpha : F) (bp ptb : List F) (hpt : ptb.l
     have hjlt : j < (groupsAt d K ti).length := by have := List.mem_zipIdx hgj; omega
     have hgm : g ∈ groupsAt d K ti := mem_of_mem_zipIdx hgj
     have hps := (readPsi_true ι limb Psi P _ group0 _ _ _ _ psi p1 hr2 hca.2.2 j hjlt).1
-    rw [hps, show repPsiTab ι limb d Psi ti (group0 + j) = repHat (zkTable d ti).logRows (nMax d)
-        (psiTab ι limb Psi (group0 + j)) from rfl, mle_repHat _ _ hle _ ptb hpt]
-    congr 1
-    congr 1
-    congr 1
-    unfold groupFrac
-    have hfl : ∀ (l : List (Nat × Nat)) (nd : F × F), (∀ bk ∈ l, bk ∈ termsOf d ti) →
-        l.foldl (fun (nd : F × F) bk =>
-          let (n, den) := leaf ι (termAt d bk) alpha bp (envOf (zkTable d ti) value)
-          (add (mul nd.1 den) (mul (mul (lp.getD bk.1 zero) n) nd.2), mul nd.2 den)) nd
-        = l.foldl (fun (nd : F × F) bk =>
-          let (n, den) := leaf ι (termAt d bk) alpha bp (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb)
-          (add (mul nd.1 den) (mul (mul (lp.getD bk.1 zero) n) nd.2), mul nd.2 den)) nd := by
-      intro l
-      induction l with
-      | nil => intro _ _; rfl
-      | cons bk l ihl =>
-        intro nd hl
-        rw [List.foldl_cons, List.foldl_cons]
-        have heq : leaf ι (termAt d bk) alpha bp (envOf (zkTable d ti) value)
-            = leaf ι (termAt d bk) alpha bp (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb) := by
-          apply leaf_congr
-          intro nm hnm
-          show value (colIdx _ nm) = mle (repHat _ _ (zkHat ι d pub Chat ti nm)) ptb
-          rw [mle_repHat _ _ hle _ ptb hpt]
-          change value (colIdx _ nm) = mle (hatTab ι d pub Chat ti (colIdx _ nm)) sub'
-          rw [hsub_eq]
-          rw [show ptb.take (zkTable d ti).logRows ++ (ptb.drop (nMax d)).take 2 = xs ++ [z0, z1] from hsub_eq] at hr1
-          apply (readZ_true ι d pub Chat P ti _ xs z0 z1 hxs _ _ _ value c1 hr1 hca.1 _ _).1
-          by_cases hcol : colIdx (zkTable d ti) nm < (zkTable d ti).columns.length
-          · left
-            simp only [refsOf, List.mem_filter, List.mem_range, hcol, true_and,
-              List.contains_iff_mem, List.mem_map]
-            exact ⟨nm, List.mem_flatMap.mpr ⟨bk, hl bk List.mem_cons_self, hnm⟩, rfl⟩
-          · right; omega
-        rw [heq]
-        exact ihl _ (fun x hx => hl x (List.mem_cons_of_mem _ hx))
-    exact hfl g (zero, one) (fun bk hbk => by
-      rw [← groupsOf_flatten K (termsOf d ti)]
-      exact List.mem_flatten.mpr ⟨g, hgm, hbk⟩)
+    rw [hps, show repPsiTab ι limb d Psi ti (group0 + j) = repHat (rOf d ti) (nMax d)
+        (psiTab ι limb Psi (group0 + j)) from rfl, mle_repHat _ _ hrn _ ptb hpt]
+    have hgfEq : (groupFrac ι d lp alpha bp (envOf (zkTable d ti) value) g).1 =
+        (groupFrac ι d lp alpha bp (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb) g).1 := by
+      congr 1
+      unfold groupFrac
+      have hfl : ∀ (l : List (Nat × Nat)) (nd : F × F), (∀ bk ∈ l, bk ∈ termsOf d ti) →
+          l.foldl (fun (nd : F × F) bk =>
+            let (n, den) := leaf ι (termAt d bk) alpha bp (envOf (zkTable d ti) value)
+            (add (mul nd.1 den) (mul (mul (lp.getD bk.1 zero) n) nd.2), mul nd.2 den)) nd
+          = l.foldl (fun (nd : F × F) bk =>
+            let (n, den) := leaf ι (termAt d bk) alpha bp (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb)
+            (add (mul nd.1 den) (mul (mul (lp.getD bk.1 zero) n) nd.2), mul nd.2 den)) nd := by
+        intro l
+        induction l with
+        | nil => intro _ _; rfl
+        | cons bk l ihl =>
+          intro nd hl
+          rw [List.foldl_cons, List.foldl_cons]
+          have heq : leaf ι (termAt d bk) alpha bp (envOf (zkTable d ti) value)
+              = leaf ι (termAt d bk) alpha bp (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb) := by
+            apply leaf_congr
+            intro nm hnm
+            show value (colIdx _ nm) = mle (repHat _ _ (zkHat ι d pub Chat ti nm)) ptb
+            rw [mle_repHat _ _ hrn _ ptb hpt]
+            change value (colIdx _ nm) = mle (hatTab ι d pub Chat ti (colIdx _ nm)) sub'
+            apply (readZ_true ι d pub Chat P ti _ sub' hsub_ge _ _ _ value c1 hr1 hca.1 _ _).1
+            by_cases hcol : colIdx (zkTable d ti) nm < (zkTable d ti).columns.length
+            · left
+              simp only [refsOf, List.mem_filter, List.mem_range, hcol, true_and,
+                List.contains_iff_mem, List.mem_map]
+              exact ⟨nm, List.mem_flatMap.mpr ⟨bk, hl bk List.mem_cons_self, hnm⟩, rfl⟩
+            · right; omega
+          rw [heq]
+          exact ihl _ (fun x hx => hl x (List.mem_cons_of_mem _ hx))
+      exact hfl g (zero, one) (fun bk hbk => by
+        rw [← groupsOf_flatten K (termsOf d ti)]
+        exact List.mem_flatten.mpr ⟨g, hgm, hbk⟩)
+    rw [hgfEq]
+    field_alg
 
 theorem lt_of_mem_evalTables {ti : Nat} (h : ti ∈ evalTables d) : ti < d.tables.length := by
   simp only [evalTables, List.mem_filter, List.mem_range] at h
@@ -1687,31 +1738,30 @@ theorem lt_of_mem_evalTables {ti : Nat} (h : ti ∈ evalTables d) : ti < d.table
 
 /-- Replicated zero-extended eval weight table of `(ti, ct)` over `nMax d + 2` variables. -/
 def repEvalWeight (ti : Nat) (rho : F) (cw : List F) (ct : Nat × EmitEvalTerm) : Nat → F :=
-  repHat (zkTable d ti).logRows (nMax d)
+  repHat (rOf d ti) (nMax d)
     (sliceExt (zkTable d ti).logRows (evalWeight ι pub d rho cw ct))
 
-theorem mle_repEvalWeight (ti : Nat) (hle : (zkTable d ti).logRows ≤ nMax d) (rho : F)
+theorem mle_repEvalWeight (ti : Nat) (hle : rOf d ti ≤ nMax d) (rho : F)
     (cw : List F) (ct : Nat × EmitEvalTerm) (ptb : List F) (hpt : ptb.length = nMax d + 2) :
     mle (repEvalWeight ι d pub ti rho cw ct) ptb
       = mul (mle (evalWeight ι pub d rho cw ct) (ptb.take (zkTable d ti).logRows))
-          (sliceMask (nMax d) ptb) := by
+          (sliceMask (zkTable d ti).logRows (ptb.take (rOf d ti) ++ (ptb.drop (nMax d)).take 2)) := by
   unfold repEvalWeight
-  rw [mle_repHat _ _ hle _ ptb hpt]
-  obtain ⟨xs, z0, z1, rfl, hxs⟩ := split_two ptb (nMax d) hpt
-  have htake : (xs ++ [z0, z1]).take (zkTable d ti).logRows = xs.take (zkTable d ti).logRows := by
-    rw [List.take_append_of_le_length (by omega)]
-  have hdrop : ((xs ++ [z0, z1]).drop (nMax d)).take 2 = [z0, z1] := by
-    rw [← hxs, List.drop_left]; rfl
-  have hxt_len : (xs.take (zkTable d ti).logRows).length = (zkTable d ti).logRows := by
-    rw [List.length_take, hxs]; exact Nat.min_eq_left hle
-  rw [htake, hdrop, mle_sliceExt _ _ _ z0 z1 hxt_len, sliceMask_split _ xs z0 z1 hxs, mul_comm]
+  have hnr : (zkTable d ti).logRows ≤ rOf d ti := logRows_le_rOf d ti
+  have hsub_ge : (zkTable d ti).logRows ≤ (ptb.take (rOf d ti) ++ (ptb.drop (nMax d)).take 2).length := by
+    simp only [List.length_append, List.length_take, List.length_drop, hpt]; omega
+  have htake : (ptb.take (rOf d ti) ++ (ptb.drop (nMax d)).take 2).take (zkTable d ti).logRows
+      = ptb.take (zkTable d ti).logRows := by
+    rw [List.take_append_of_le_length (by simp only [List.length_take, hpt]; omega),
+      List.take_take, Nat.min_eq_left hnr]
+  rw [mle_repHat _ _ hle _ ptb hpt, mle_sliceExt_gen _ _ _ hsub_ge, htake, mul_comm]
 
 /-- The eval-check summand of the channel check over `nMax d + 2` variables. -/
 def chanEvalTerms (rho : F) (cw : List F) : List (Term F) :=
-  prependF (Factor.full (sliceTab (nMax d)))
-    ((evalTables d).flatMap (fun ti =>
-      let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
-      (evalTermsOf d ti).flatMap (fun ct =>
+  (evalTables d).flatMap (fun ti =>
+    let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti))
+    prependF (Factor.full (repSliceTab d ti))
+      ((evalTermsOf d ti).flatMap (fun ct =>
         scaleT invRep
           (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
             (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))))
@@ -1722,8 +1772,8 @@ def chanAllTerms (lp : List F) (alpha : F) (bp : List F) (rho : F) (cw : List F)
 
 theorem chanEvalTerms_valid (rho : F) (cw : List F) :
     TermsValid (chanEvalTerms ι d pub Chat rho cw) := by
-  apply prependF_valid _ (Factor.full_valid _)
   apply termsValid_flatMap; intro ti _
+  apply prependF_valid _ (Factor.full_valid _)
   apply termsValid_flatMap; intro ct _
   apply termsValid_scaleT
   exact prependF_valid _ (Factor.full_valid _) (exprTerms_valid ι _ _)
@@ -1738,14 +1788,12 @@ theorem chanEvalTerms_deg (heva : EvalAdmissible d) (rho : F) (cw : List F) :
     unfold chanDeg
     have := hfold_ge ((gkrTables d).map (maxGroup d K))
     omega
-  have h1 : ∀ t ∈ (evalTables d).flatMap (fun ti =>
-        let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
-        (evalTermsOf d ti).flatMap (fun ct =>
-          scaleT invRep
-            (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
-              (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))),
+  apply deg_flatMap; intro ti _
+  have h1 : ∀ t ∈ (evalTermsOf d ti).flatMap (fun ct =>
+        scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti)))
+          (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
+            (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value))),
       ∀ i, termDeg t i ≤ 2 := by
-    apply deg_flatMap; intro ti _
     apply deg_flatMap; intro ct hct
     apply scaleT_deg
     have haff := heva.evalTerm_affine hct
@@ -1753,7 +1801,7 @@ theorem chanEvalTerms_deg (heva : EvalAdmissible d) (rho : F) (cw : List F) :
     have h2 := prependF_deg (Factor.full (repEvalWeight ι d pub ti rho cw ct))
       (fun t' ht' j => Nat.le_trans (exprTerms_deg ι _ _ t' ht' j) haff) t ht i
     omega
-  have h2 := prependF_deg (Factor.full (sliceTab (nMax d))) h1
+  have h2 := prependF_deg (Factor.full (repSliceTab d ti)) h1
   intro t ht i
   have := h2 t ht i
   omega
@@ -1780,13 +1828,14 @@ theorem cubeSum_chanEvalTerms (hι : FpHom ι) (ha : Admissible d) (heva : EvalA
       = sumTo (fun ci => mul (cw.getD ci zero)
           (evalCheckAt ι d pub Chat (d.evalChecks.getD ci ⟨"", []⟩) rho)) d.evalChecks.length := by
   have hnmax_le : nMax d ≤ 24 := by
-    unfold nMax
+    unfold nMax minBlindedRowVars
     cases hd : d.tables with
     | nil => simp
     | cons _ _ =>
       simp only [List.isEmpty_cons, Bool.false_eq_true, ite_false]
       rw [← hd]
-      exact foldr_max_le (·.logRows) 24 d.tables (fun t ht => (ha.rows t ht).2)
+      have := foldr_max_le (·.logRows) 24 d.tables (fun t ht => (ha.rows t ht).2)
+      omega
   have hswap : ∀ {α : Type} (l : List α) (f : α → Nat → F) (M : Nat),
       sumTo (fun j => Dsig.Piop.ZkVerifier.sumF (l.map (fun a => f a j))) M
       = Dsig.Piop.ZkVerifier.sumF (l.map (fun a => sumTo (f a) M)) := by
@@ -1798,30 +1847,33 @@ theorem cubeSum_chanEvalTerms (hι : FpHom ι) (ha : Admissible d) (heva : EvalA
         = add (sumTo (f a) M) (Dsig.Piop.ZkVerifier.sumF (l.map (fun a => sumTo (f a) M)))
       rw [sumTo_add, ih]
   have hti_sum : ∀ ti ∈ evalTables d,
-      sumTo (fun j => mul (sliceTab (nMax d) j)
-        (evalTerms ((evalTermsOf d ti).flatMap (fun ct =>
-          scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows)))
+      sumTo (fun j => evalTerms (prependF (Factor.full (repSliceTab d ti))
+        ((evalTermsOf d ti).flatMap (fun ct =>
+          scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti)))
             (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
-              (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))) j)) (2 ^ (nMax d + 2))
+              (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value))))) j) (2 ^ (nMax d + 2))
       = Dsig.Piop.Verifier.sumF ((evalTermsOf d ti).map (fun ct =>
           sumTo (fun x => mul (evalWeight ι pub d rho cw ct x)
             (evalF ι (rowEnv ι d pub Chat [] ti x) ct.2.poly.value)) (2 ^ (zkTable d ti).logRows))) := by
     intro ti hti
     have hti_lt : ti < d.tables.length := lt_of_mem_evalTables d hti
-    have hle : (zkTable d ti).logRows ≤ nMax d := logRows_le_nMax d ti hti_lt
-    let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
+    have hnr : (zkTable d ti).logRows ≤ rOf d ti := logRows_le_rOf d ti
+    have hrn : rOf d ti ≤ nMax d := rOf_le_nMax d ti hti_lt
+    let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti))
     let rowVal : Nat → F := fun r =>
       Dsig.Piop.ZkVerifier.sumF ((evalTermsOf d ti).map (fun ct =>
         mul invRep (mul (sliceExt (zkTable d ti).logRows (evalWeight ι pub d rho cw ct) r)
           (evalF ι (fun nm => zkHat ι d pub Chat ti nm r) ct.2.poly.value))))
     have hcongr : ∀ j, j < 2 ^ (nMax d + 2) →
-        mul (sliceTab (nMax d) j)
-          (evalTerms ((evalTermsOf d ti).flatMap (fun ct =>
+        evalTerms (prependF (Factor.full (repSliceTab d ti))
+          ((evalTermsOf d ti).flatMap (fun ct =>
             scaleT invRep (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
-              (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))) j)
-        = mul (sliceTab (nMax d) j)
-            (rowVal (j % 2 ^ (zkTable d ti).logRows + 2 ^ (zkTable d ti).logRows * (j / 2 ^ nMax d))) := by
+              (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value))))) j
+        = mul (repHat (rOf d ti) (nMax d) (sliceTab (zkTable d ti).logRows) j)
+            (rowVal (j % 2 ^ rOf d ti + 2 ^ rOf d ti * (j / 2 ^ nMax d))) := by
       intro j _
+      rw [evalTerms_prependF]
+      dsimp only [Factor.full, repSliceTab]
       congr 1
       rw [evalTerms_flatMap]
       congr 1
@@ -1829,9 +1881,9 @@ theorem cubeSum_chanEvalTerms (hι : FpHom ι) (ha : Admissible d) (heva : EvalA
       intro ct _
       rw [evalTerms_scaleT, evalTerms_prependF, evalTerms_exprTerms]
       rfl
-    rw [sumTo_congr _ hcongr, cubeSum_slice_rep ι hι _ _ hle rowVal, ← sumTo_mul_left]
+    rw [sumTo_congr _ hcongr, cubeSum_repSliceTab ι hι _ _ _ hnr hrn rowVal, ← sumTo_mul_left]
     have hpull : ∀ x, x < 2 ^ (zkTable d ti).logRows →
-        mul (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows)) (rowVal x)
+        mul (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti)) (rowVal x)
         = Dsig.Piop.ZkVerifier.sumF ((evalTermsOf d ti).map (fun ct =>
             mul (evalWeight ι pub d rho cw ct x)
               (evalF ι (rowEnv ι d pub Chat [] ti x) ct.2.poly.value))) := by
@@ -1859,35 +1911,13 @@ theorem cubeSum_chanEvalTerms (hι : FpHom ι) (ha : Admissible d) (heva : EvalA
     rw [sumTo_congr _ hpull, hswap]
     rfl
   unfold cubeSum chanEvalTerms
-  have hdist_slice : ∀ j, evalTerms (prependF (Factor.full (sliceTab (nMax d)))
-        ((evalTables d).flatMap (fun ti =>
-          let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
-          (evalTermsOf d ti).flatMap (fun ct =>
-            scaleT invRep (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
-              (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))))) j
-      = Dsig.Piop.ZkVerifier.sumF ((evalTables d).map (fun ti =>
-          mul (sliceTab (nMax d) j)
-            (evalTerms ((evalTermsOf d ti).flatMap (fun ct =>
-              scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows)))
-                (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
-                  (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))) j))) := by
-    intro j
-    rw [evalTerms_prependF, evalTerms_flatMap]
-    dsimp only [Factor.full]
-    generalize evalTables d = ets
-    induction ets with
-    | nil => exact mul_zero _
-    | cons ti ets ih =>
-      show mul (sliceTab (nMax d) j) (add _ (Dsig.Piop.ZkVerifier.sumF (ets.map _)))
-        = add (mul (sliceTab (nMax d) j) _) (Dsig.Piop.ZkVerifier.sumF (ets.map _))
-      rw [left_distrib, ih]
-  rw [sumTo_congr _ (fun j _ => hdist_slice j), hswap]
+  rw [sumTo_congr _ (fun j _ => by rw [evalTerms_flatMap]), hswap]
   have hmap_eq : ((evalTables d).map (fun ti =>
-        sumTo (fun j => mul (sliceTab (nMax d) j)
-          (evalTerms ((evalTermsOf d ti).flatMap (fun ct =>
-            scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows)))
+        sumTo (fun j => evalTerms (prependF (Factor.full (repSliceTab d ti))
+          ((evalTermsOf d ti).flatMap (fun ct =>
+            scaleT (LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti)))
               (prependF (Factor.full (repEvalWeight ι d pub ti rho cw ct))
-                (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value)))) j)) (2 ^ (nMax d + 2))))
+                (exprTerms ι (repZkHat ι d pub Chat ti) ct.2.poly.value))))) j) (2 ^ (nMax d + 2))))
       = (evalTables d).map (fun ti =>
           Dsig.Piop.Verifier.sumF ((evalTermsOf d ti).map (fun ct =>
             sumTo (fun x => mul (evalWeight ι pub d rho cw ct x)
@@ -1919,10 +1949,11 @@ theorem chanEvalTables_true (rho : F) (cw ptb : List F) (hpt : ptb.length = nMax
       chanEvalTables ι (zInteractive P) d pub rho cw ptb tis s = .ok ((tot, cls), s') →
       ZkClaimsOk ι limb d pub Chat Gc Psi cls →
       tot = Dsig.Piop.ZkVerifier.sumF (tis.map (fun ti =>
-        let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - (zkTable d ti).logRows))
-        Dsig.Piop.ZkVerifier.sumF ((evalTermsOf d ti).map (fun ct =>
-          mul invRep (mul (mle (repEvalWeight ι d pub ti rho cw ct) ptb)
-            (evalF ι (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb) ct.2.poly.value))))))
+        let invRep := LawfulField.inv (ringPow (ι (Fp61.ofNat 2)) (nMax d - rOf d ti))
+        mul (mle (repSliceTab d ti) ptb)
+          (Dsig.Piop.ZkVerifier.sumF ((evalTermsOf d ti).map (fun ct =>
+            mul invRep (mul (mle (repEvalWeight ι d pub ti rho cw ct) ptb)
+              (evalF ι (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb) ct.2.poly.value)))))))
   | [], s, s', tot, cls, _, h, _ => by cases h; rfl
   | ti :: tis, s, s', tot, cls, hlt, h, hcl => by
     unfold chanEvalTables at h
@@ -1947,25 +1978,40 @@ theorem chanEvalTables_true (rho : F) (cw ptb : List F) (hpt : ptb.length = nMax
     obtain ⟨s1b, hc0, h1⟩ := bind_ok h1
     cases h1
     have hti_lt : ti < d.tables.length := hlt ti List.mem_cons_self
-    have hle : (zkTable d ti).logRows ≤ nMax d := logRows_le_nMax d ti hti_lt
-    let sub' := ptb.take (zkTable d ti).logRows ++ (ptb.drop (nMax d)).take 2
-    have hsub_len : sub'.length = (zkTable d ti).logRows + 2 := by
-      simp only [sub', List.length_append, List.length_take, List.length_drop, hpt]; omega
-    obtain ⟨xs, z0, z1, hsub_eq, hxs⟩ := split_two sub' (zkTable d ti).logRows hsub_len
+    have hrn : rOf d ti ≤ nMax d := rOf_le_nMax d ti hti_lt
+    let sub' := ptb.take (rOf d ti) ++ (ptb.drop (nMax d)).take 2
+    have hsub_len : sub'.length = mOf d ti := by
+      simp only [sub', mOf, List.length_append, List.length_take, List.length_drop, hpt]; omega
+    have hsub_ge : (zkTable d ti).logRows ≤ sub'.length := by
+      rw [hsub_len]; exact logRows_le_mOf d ti
+    have hmask : mle (repSliceTab (F := F) d ti) ptb = sliceMask (zkTable d ti).logRows sub' := by
+      unfold repSliceTab
+      rw [mle_repHat _ _ hrn _ ptb hpt, mle_sliceTab_gen _ sub' hsub_ge]
+    dsimp only
+    rw [hmask]
+    have hpullM : ∀ {α : Type} (m : F) (l : List α) (f : α → F),
+        Dsig.Piop.ZkVerifier.sumF (l.map (fun x => mul m (f x))) =
+          mul m (Dsig.Piop.ZkVerifier.sumF (l.map f)) := by
+      intro α m l f
+      induction l with
+      | nil => exact (mul_zero _).symm
+      | cons x l ih =>
+        show add (mul m (f x)) (Dsig.Piop.ZkVerifier.sumF (l.map _)) =
+          mul m (add (f x) (Dsig.Piop.ZkVerifier.sumF (l.map f)))
+        rw [ih, left_distrib]
+    rw [← hpullM]
     congr 1
     apply List.map_congr_left
     intro ct hct
-    rw [mle_repEvalWeight ι d pub ti hle rho cw ct ptb hpt]
+    rw [mle_repEvalWeight ι d pub ti hrn rho cw ct ptb hpt]
     have heval : evalF ι (envOf (zkTable d ti) value) ct.2.poly.value
         = evalF ι (fun nm => mle (repZkHat ι d pub Chat ti nm) ptb) ct.2.poly.value := by
       apply evalF_congr
       intro nm hnm
       show value (colIdx _ nm) = mle (repHat _ _ (zkHat ι d pub Chat ti nm)) ptb
-      rw [mle_repHat _ _ hle _ ptb hpt]
+      rw [mle_repHat _ _ hrn _ ptb hpt]
       change value (colIdx _ nm) = mle (hatTab ι d pub Chat ti (colIdx _ nm)) sub'
-      rw [hsub_eq]
-      rw [show ptb.take (zkTable d ti).logRows ++ (ptb.drop (nMax d)).take 2 = xs ++ [z0, z1] from hsub_eq] at hr1
-      apply (readZ_true ι d pub Chat P ti _ xs z0 z1 hxs _ _ _ value c1 hr1 hca.1 _ _).1
+      apply (readZ_true ι d pub Chat P ti _ sub' hsub_ge _ _ _ value c1 hr1 hca.1 _ _).1
       by_cases hcol : colIdx (zkTable d ti) nm < (zkTable d ti).columns.length
       · left
         simp only [refsOf, List.mem_filter, List.mem_range, hcol, true_and,
@@ -1985,7 +2031,7 @@ def ChanBodyGood (lp : List F) (alpha : F) (bp : List F) (rho : F) (cw : List F)
     let ((totB, clsB), s) ← chanTables ι limb (zInteractive P) d pub K lp alpha bp ptb
       (groupOffsets d K (gkrTables d) 0) s
     let ((totE, clsE), s) ← chanEvalTables ι (zInteractive P) d pub rho cw ptb (evalTables d) s
-    if f = mul (sliceMask (nMax d) ptb) (add totB totE) then
+    if f = add totB totE then
       .ok (⟨clsB.cols ++ clsE.cols, lc, clsB.psi ++ clsE.psi⟩, s)
     else .error .channel
   match run with
@@ -2038,8 +2084,7 @@ theorem chanBodyGood_masked (lp : List F) (alpha : F) (bp : List F) (rho : F) (c
           · simp at h
           · simp only at h
             generalize hge : P (pre1 ++ [rm] ++ ptb) (k0 + 1 + ptb.length) = ge at h h2
-            by_cases hchk : sub c (mul rm (Dsig.Piop.ZkVerifier.sumF ge))
-                = mul (sliceMask (nMax d) ptb) (add totB totE)
+            by_cases hchk : sub c (mul rm (Dsig.Piop.ZkVerifier.sumF ge)) = add totB totE
             · rw [ite_eq_left hchk] at h
               have hcl : ZkClaimsOk ι limb d pub Chat Gc Psi ⟨clsB.cols ++ clsE.cols, _, clsB.psi ++ clsE.psi⟩ :=
                 of_decide_eq_true h
@@ -2061,7 +2106,6 @@ theorem chanBodyGood_masked (lp : List F) (alpha : F) (bp : List F) (rho : F) (c
                 have hmem' : ge.getD i zero
                     = libraEval ι limb Gc (slot0 + i) (ellOf (chanDeg d K)) (ptb.getD i zero) := hmem
                 rw [hmem', libraEval_eq]
-              obtain ⟨xs, z0, z1, rfl, hxs⟩ := split_two ptb (nMax d) hpt
               have hmem_go : ∀ (ts : List Nat) (o : Nat) (p : Nat × Nat),
                   p ∈ groupOffsets d K ts o → p.1 ∈ ts := by
                 intro ts; induction ts with
@@ -2073,7 +2117,7 @@ theorem chanBodyGood_masked (lp : List F) (alpha : F) (bp : List F) (rho : F) (c
                   · exact List.mem_cons_of_mem _ (ih _ _ h)
               have hnol : ∀ (tts : List (Nat × Nat)) (s0 s1 : ISt F) (t0 : F) (cl0 : ZClaims F),
                   chanTables ι limb (zInteractive P) d pub K lp alpha bp
-                    (xs ++ [z0, z1]) tts s0 = .ok ((t0, cl0), s1) → cl0.libra = [] := by
+                    ptb tts s0 = .ok ((t0, cl0), s1) → cl0.libra = [] := by
                 intro tts; induction tts with
                 | nil => intro _ _ _ _ heq; cases heq; rfl
                 | cons tt tts iht =>
@@ -2096,40 +2140,38 @@ theorem chanBodyGood_masked (lp : List F) (alpha : F) (bp : List F) (rho : F) (c
                  (fun cl hclm => by rw [(chanEvalTables_no_libra_psi ι d pub P rho cw _ _ _ _ _ _ hce).1] at hclm; cases hclm),
                  (fun cl hcm => hcl.2.2 cl (List.mem_append_right _ hcm))⟩
               have htotB := chanTables_true ι limb d pub Chat Gc Psi P K lp
-                alpha bp (xs ++ [z0, z1]) hpt _ _ _ totB clsB
+                alpha bp ptb hpt _ _ _ totB clsB
                 (fun p hp => lt_of_mem_gkrTables d (hmem_go (gkrTables d) 0 p hp)) hct hclsB_ok
-              have htotE := chanEvalTables_true ι limb d pub Chat Gc Psi P rho cw (xs ++ [z0, z1]) hpt
+              have htotE := chanEvalTables_true ι limb d pub Chat Gc Psi P rho cw ptb hpt
                 (evalTables d) s' s'' totE clsE (fun ti hti => lt_of_mem_evalTables d hti) hce hclsE_ok
-              rw [hmask, hchk, left_distrib, htotB, htotE]
+              rw [hmask, hchk, htotB, htotE]
               unfold chanAllTerms
               rw [evalMle_append]
               congr 1
               · unfold chanTerms
-                rw [evalMle_prependF]
-                dsimp only [Factor.full]
-                rw [mle_sliceTab _ xs z0 z1 hxs, sliceMask_split _ xs z0 z1 hxs, evalMle_flatMap]
-                congr 1; congr 1
-                apply List.map_congr_left
-                intro ⟨ti, group0⟩ _
                 rw [evalMle_flatMap]
                 congr 1
+                apply List.map_congr_left
+                intro ⟨ti, group0⟩ _
+                rw [evalMle_prependF, evalMle_flatMap]
+                dsimp only [Factor.full]
+                congr 1; congr 1
                 apply List.map_congr_left
                 intro ⟨g, j⟩ _
                 rw [evalMle_scaleT, evalMle_prependF]
                 dsimp only [Factor.full]
                 have hgf := congrArg Prod.fst
-                  (evalMle_groupFracTerms ι d (repZkHat ι d pub Chat ti) lp alpha bp g (xs ++ [z0, z1]))
+                  (evalMle_groupFracTerms ι d (repZkHat ι d pub Chat ti) lp alpha bp g ptb)
                 dsimp only at hgf
-                rw [hgf, mul_comm (mle (repPsiTab ι limb d Psi ti (group0 + j)) (xs ++ [z0, z1])), mul_assoc]
+                rw [hgf, mul_comm (mle (repPsiTab ι limb d Psi ti (group0 + j)) ptb), mul_assoc]
               · unfold chanEvalTerms
-                rw [evalMle_prependF]
-                dsimp only [Factor.full]
-                rw [mle_sliceTab _ xs z0 z1 hxs, sliceMask_split _ xs z0 z1 hxs, evalMle_flatMap]
-                congr 1; congr 1
-                apply List.map_congr_left
-                intro ti _
                 rw [evalMle_flatMap]
                 congr 1
+                apply List.map_congr_left
+                intro ti _
+                rw [evalMle_prependF, evalMle_flatMap]
+                dsimp only [Factor.full]
+                congr 1; congr 1
                 apply List.map_congr_left
                 intro ct _
                 rw [evalMle_scaleT, evalMle_prependF, evalMle_exprTerms]
@@ -2685,8 +2727,8 @@ theorem verifyZk_gate_sound (hι : NodeEmb ι) (hp2 : d.secondPhase = none)
     (hbad : ∃ g ∈ gatesOf d ti, ∃ x, x < 2 ^ (zkTable d ti).logRows ∧
       evalF ι (fun nm => zkHat ι d pub Chat ti nm x) g.expr ≠ zero) :
     ((tuples S (numChallengesZk d)).filter (RunGoodZk ι limb d pub Chat Gc Psi P K)).length * S.length
-      ≤ ((gatesOf d ti).length - 1 + ((zkTable d ti).logRows + 2)
-          + (1 + ((zkTable d ti).logRows + 2) * dzkOf (zkRaw d ti)))
+      ≤ ((gatesOf d ti).length - 1 + mOf d ti
+          + (1 + mOf d ti * dzkOf (zkRaw d ti)))
         * S.length ^ numChallengesZk d := by
   have hmem : ∃ o, (ti, o) ∈ offsets d (zcTables d) 0 := by
     have : ti ∈ (offsets d (zcTables d) 0).map Prod.fst := by rw [offsets_fst]; exact hti
@@ -2779,8 +2821,8 @@ theorem verifyZk_inv_sound (hι : NodeEmb ι) (hp2 : d.secondPhase = none)
           mul (groupDen ι d (u.getD 0 zero) (powers (u.getD 1 zero) (maxArity d))
               (fun nm => zkHat ι d pub Chat ti nm x) ((groupsAt d K ti)[j]))
             (psiTab ι limb Psi (group0 + j) x) ≠ one))).length * S.length
-      ≤ ((groupsAt d K ti).length - 1 + ((zkTable d ti).logRows + 2)
-          + (1 + ((zkTable d ti).logRows + 2) * dzkOf (3 + maxGroup d K ti)))
+      ≤ ((groupsAt d K ti).length - 1 + mOf d ti
+          + (1 + mOf d ti * dzkOf (3 + maxGroup d K ti)))
         * S.length ^ numChallengesZk d := by
   let off := 2 + ((zcTables d).map (zcCZ d)).sum + (l1.map (fun p => zcCZ d p.1.1)).sum
   let k0 := ((zcTables d).map (zcMZ d)).sum + (l1.map (fun p => invMZ d p.1.1)).sum
@@ -3693,14 +3735,14 @@ private theorem sim_channelZ {σ₁ σ₂ : Type} {ch1 : ZChan F σ₁} {ch2 : Z
         maskedSc ι ch2 (nMax d' + 2) (chanDeg d' K) slot0 s3 >>= fun ⟨⟨⟨ptb, f⟩, lc⟩, s4⟩ =>
         chanTables ι limb ch2 d' pub' K lp alpha bp ptb (groupOffsets d' K (gkrTables d') 0) s4 >>= fun ⟨⟨totB, clsB⟩, s5⟩ =>
         chanEvalTables ι ch2 d' pub' rho cw ptb (evalTables d') s5 >>= fun ⟨⟨totE, clsE⟩, s6⟩ =>
-        if f = mul (sliceMask (nMax d') ptb) (add totB totE) then
+        if f = add totB totE then
           .ok (ZClaims.mk (clsB.cols ++ clsE.cols) lc (clsB.psi ++ clsE.psi), s6)
         else .error .channel)
       = (ch1.count s2 ((gkrTables d').length + (evalTables d').length) >>= fun s3 =>
         maskedSc ι ch1 (nMax d' + 2) (chanDeg d' K) slot0 s3 >>= fun ⟨⟨⟨ptb, f⟩, lc⟩, s4⟩ =>
         chanTables ι limb ch1 d' pub' K lp alpha bp ptb (groupOffsets d' K (gkrTables d') 0) s4 >>= fun ⟨⟨totB, clsB⟩, s5⟩ =>
         chanEvalTables ι ch1 d' pub' rho cw ptb (evalTables d') s5 >>= fun ⟨⟨totE, clsE⟩, s6⟩ =>
-        if f = mul (sliceMask (nMax d') ptb) (add totB totE) then
+        if f = add totB totE then
           .ok (ZClaims.mk (clsB.cols ++ clsE.cols) lc (clsB.psi ++ clsE.psi), s6)
         else .error .channel).map (fun p => (p.1, sh p.2)) := by
     intro lp rho cw s2
