@@ -1,0 +1,1176 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Pure `#![no_std]` deterministic binary codecs, account layouts, instruction payloads, fee split
+//! math, Sybil-capped reputation weight, and committee selection shared between
+//! `dreggference-program` (SBF) and `dreggference-sdk` (host client).
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use crate::keccak::TurboShake256;
+
+/// Default `$DREGG` Token-2022 mint: `XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`.
+pub const DREGG_MINT: [u8; 32] = [
+    7, 224, 198, 86, 99, 248, 162, 101, 28, 210, 73, 223, 73, 52, 44, 141, 213, 255, 157, 148,
+    111, 27, 33, 47, 61, 196, 132, 152, 10, 247, 152, 15,
+];
+
+/// Token-2022 Program ID: `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`.
+pub const TOKEN_2022_PROGRAM_ID: [u8; 32] = [
+    6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77,
+    131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
+];
+
+/// Legacy SPL Token Program ID: `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`.
+pub const TOKEN_PROGRAM_ID: [u8; 32] = [
+    6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133, 237,
+    95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
+];
+
+/// Native SOL sentinel payment mint (`[0u8; 32]`).
+pub const NATIVE_SOL_MINT: [u8; 32] = [0u8; 32];
+
+pub const DEFAULT_GPU_BPS: u16 = 7_000;
+pub const DEFAULT_CUSTODIAN_BPS: u16 = 1_500;
+pub const DEFAULT_TREASURY_BPS: u16 = 1_500;
+pub const DEFAULT_SLASH_BPS: u16 = 5_000;
+pub const BPS_DENOM: u64 = 10_000;
+
+pub const MAX_INLINE_PAYLOAD: usize = 600;
+pub const MAX_PROOF_CHUNK: usize = 960;
+pub const MAX_PROOF_BUFFER: usize = 131_072; // 128 KiB hard cap
+pub const MAX_ACTIVE_OPERATORS: usize = 64;
+
+/// PDA seeds.
+pub mod seeds {
+    pub const CONFIG: &[u8] = b"config";
+    pub const REGISTRY: &[u8] = b"registry";
+    pub const MODEL: &[u8] = b"model";
+    pub const OPERATOR: &[u8] = b"operator";
+    pub const OPERATOR_VAULT: &[u8] = b"operator_vault";
+    pub const JOB: &[u8] = b"job";
+    pub const JOB_ESCROW: &[u8] = b"job_escrow";
+    pub const PROOF_BUF: &[u8] = b"proof_buf";
+    pub const VERIFY_STATE: &[u8] = b"verify_state";
+}
+
+/// Account discriminators (8-byte magic headers).
+pub mod disc {
+    pub const CONFIG: [u8; 8] = *b"DRGCONF1";
+    pub const REGISTRY: [u8; 8] = *b"DRGREG01";
+    pub const MODEL: [u8; 8] = *b"DRGMODL1";
+    pub const OPERATOR: [u8; 8] = *b"DRGOPBD1";
+    pub const JOB: [u8; 8] = *b"DRGJOB01";
+    pub const PROOF_BUF: [u8; 8] = *b"DRGPBUF1";
+    pub const VERIFY_STATE: [u8; 8] = *b"DRGVST01";
+}
+
+/// Custom Solana program error codes (`ProgramError::Custom(code)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DreggError {
+    InvalidInstruction = 1,
+    InvalidAccountData = 2,
+    InvalidPda = 3,
+    Unauthorized = 4,
+    AlreadyInitialized = 5,
+    InvalidBpsConfig = 6,
+    InsufficientBond = 7,
+    OperatorNotActive = 8,
+    RegistryFull = 9,
+    InsufficientOperators = 10,
+    UnbondAlreadyPending = 11,
+    NoPendingUnbond = 12,
+    UnbondCooldownActive = 13,
+    InvalidPayloadLength = 14,
+    InvalidJobStatus = 15,
+    NotCommitteeMember = 16,
+    ChallengeWindowActive = 17,
+    VfheNotVerified = 18,
+    ChallengeAlreadyOpen = 19,
+    NoActiveChallenge = 20,
+    ErasureWindowNotExpired = 21,
+    InvalidErasureReceipt = 22,
+    ProofBufferOverflow = 23,
+    ProofBufferIncomplete = 24,
+    Ring71VerifyFailed = 25,
+    TileDisputeFailed = 26,
+    ArithmeticOverflow = 27,
+    MintMismatch = 28,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum JobMode {
+    Optimistic = 0,
+    EagerPqVfhe = 1,
+}
+
+impl JobMode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Optimistic),
+            1 => Some(Self::EagerPqVfhe),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum JobStatus {
+    Open = 0,
+    Responded = 1,
+    Settled = 2,
+    Challenged = 3,
+    Slashed = 4,
+}
+
+impl JobStatus {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Open),
+            1 => Some(Self::Responded),
+            2 => Some(Self::Settled),
+            3 => Some(Self::Challenged),
+            4 => Some(Self::Slashed),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ProofKind {
+    Ring71OuterLab = 0,
+    WinningTileDispute = 1,
+}
+
+impl ProofKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Ring71OuterLab),
+            1 => Some(Self::WinningTileDispute),
+            _ => None,
+        }
+    }
+}
+
+/// Sybil-capped reputation weight: `min(bond, max_bond_cap) * isqrt(epochs_clean + 1)`.
+#[inline]
+pub const fn compute_reputation_weight(bond: u64, max_bond_cap: u64, epochs_clean: u64) -> u128 {
+    let capped = if bond < max_bond_cap {
+        bond
+    } else {
+        max_bond_cap
+    };
+    let factor = epochs_clean.saturating_add(1).isqrt();
+    (capped as u128) * (factor as u128)
+}
+
+/// Exact settlement payout split with conservation (`sum == total_amount`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettlementSplit {
+    pub creator_royalty: u64,
+    pub gpu_payout: u64,
+    pub custodian_payouts: [u64; 3],
+    pub treasury_payout: u64,
+}
+
+pub fn compute_settlement_split(
+    total_amount: u64,
+    is_dregg_payment: bool,
+    custodian_bps: u16,
+    treasury_bps: u16,
+    royalty_bps: u16,
+) -> Option<SettlementSplit> {
+    let creator_royalty =
+        ((total_amount as u128) * (royalty_bps as u128) / (BPS_DENOM as u128)) as u64;
+    let net = total_amount.checked_sub(creator_royalty)?;
+    let treasury_payout = if is_dregg_payment {
+        0u64
+    } else {
+        ((net as u128) * (treasury_bps as u128) / (BPS_DENOM as u128)) as u64
+    };
+    let custodian_total = ((net as u128) * (custodian_bps as u128) / (BPS_DENOM as u128)) as u64;
+    let gpu_payout = net
+        .checked_sub(treasury_payout)?
+        .checked_sub(custodian_total)?;
+    let each = custodian_total / 3;
+    let rem = custodian_total % 3;
+    let custodian_payouts = [each + rem, each, each];
+    Some(SettlementSplit {
+        creator_royalty,
+        gpu_payout,
+        custodian_payouts,
+        treasury_payout,
+    })
+}
+
+/// Deterministic 3-distinct-operator committee selection from `operators` using
+/// `TurboSHAKE256("dreggference/committee/v1" || slot || slot_entropy || job_id)`.
+pub fn select_committee(
+    operators: &[[u8; 32]],
+    slot: u64,
+    slot_entropy: &[u8; 32],
+    job_id: u64,
+) -> Option<[[u8; 32]; 3]> {
+    let n = operators.len();
+    if n < 3 {
+        return None;
+    }
+    let mut h = TurboShake256::new(0x31);
+    h.absorb(b"dreggference/committee/v1")
+        .absorb_u64(slot)
+        .absorb(slot_entropy)
+        .absorb_u64(job_id);
+    let mut st = h.reader();
+    let mut chosen = [usize::MAX; 3];
+    let mut count = 0usize;
+    while count < 3 {
+        let mut raw = [0u8; 8];
+        for b in &mut raw {
+            *b = st.next_byte();
+        }
+        let idx = (u64::from_le_bytes(raw) as usize) % n;
+        if chosen[..count].contains(&idx) {
+            continue;
+        }
+        // Also guard against duplicate pubkeys in registry.
+        let pk = operators[idx];
+        if chosen[..count].iter().any(|&c| operators[c] == pk) {
+            continue;
+        }
+        chosen[count] = idx;
+        count += 1;
+    }
+    Some([
+        operators[chosen[0]],
+        operators[chosen[1]],
+        operators[chosen[2]],
+    ])
+}
+
+// -----------------------------------------------------------------------------------------------
+// Fixed-size On-Chain Account Structs (zero-bloat deterministic little-endian codecs)
+// -----------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtocolConfig {
+    pub authority: [u8; 32],
+    pub dregg_mint: [u8; 32],
+    pub builder_treasury: [u8; 32],
+    pub gpu_bps: u16,
+    pub custodian_bps: u16,
+    pub treasury_bps: u16,
+    pub slash_bps: u16,
+    pub unbond_slots: u64,
+    pub challenge_window_slots: u64,
+    pub erasure_window_slots: u64,
+    pub max_bond_cap: u64,
+    pub min_operator_bond: u64,
+    pub next_job_id: u64,
+    pub active_operator_count: u32,
+    pub dregg_decimals: u8,
+    pub bump: u8,
+}
+
+impl ProtocolConfig {
+    pub const LEN: usize = 8 + 32 * 3 + 2 * 4 + 8 * 6 + 4 + 2;
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        if dst.len() < Self::LEN {
+            return None;
+        }
+        let mut o = 0;
+        write_bytes(dst, &mut o, &disc::CONFIG);
+        write_bytes(dst, &mut o, &self.authority);
+        write_bytes(dst, &mut o, &self.dregg_mint);
+        write_bytes(dst, &mut o, &self.builder_treasury);
+        write_u16(dst, &mut o, self.gpu_bps);
+        write_u16(dst, &mut o, self.custodian_bps);
+        write_u16(dst, &mut o, self.treasury_bps);
+        write_u16(dst, &mut o, self.slash_bps);
+        write_u64(dst, &mut o, self.unbond_slots);
+        write_u64(dst, &mut o, self.challenge_window_slots);
+        write_u64(dst, &mut o, self.erasure_window_slots);
+        write_u64(dst, &mut o, self.max_bond_cap);
+        write_u64(dst, &mut o, self.min_operator_bond);
+        write_u64(dst, &mut o, self.next_job_id);
+        write_u32(dst, &mut o, self.active_operator_count);
+        dst[o] = self.dregg_decimals;
+        dst[o + 1] = self.bump;
+        Some(())
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        if src.len() < Self::LEN || src[..8] != disc::CONFIG {
+            return None;
+        }
+        let mut o = 8;
+        Some(Self {
+            authority: read_32(src, &mut o),
+            dregg_mint: read_32(src, &mut o),
+            builder_treasury: read_32(src, &mut o),
+            gpu_bps: read_u16(src, &mut o),
+            custodian_bps: read_u16(src, &mut o),
+            treasury_bps: read_u16(src, &mut o),
+            slash_bps: read_u16(src, &mut o),
+            unbond_slots: read_u64(src, &mut o),
+            challenge_window_slots: read_u64(src, &mut o),
+            erasure_window_slots: read_u64(src, &mut o),
+            max_bond_cap: read_u64(src, &mut o),
+            min_operator_bond: read_u64(src, &mut o),
+            next_job_id: read_u64(src, &mut o),
+            active_operator_count: read_u32(src, &mut o),
+            dregg_decimals: src[o],
+            bump: src[o + 1],
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorRegistry {
+    pub count: u32,
+    pub bump: u8,
+    pub operators: [[u8; 32]; MAX_ACTIVE_OPERATORS],
+}
+
+impl OperatorRegistry {
+    pub const LEN: usize = 8 + 4 + 1 + 32 * MAX_ACTIVE_OPERATORS;
+
+    pub fn empty(bump: u8) -> Self {
+        Self {
+            count: 0,
+            bump,
+            operators: [[0u8; 32]; MAX_ACTIVE_OPERATORS],
+        }
+    }
+
+    pub fn active_slice(&self) -> &[[u8; 32]] {
+        let n = (self.count as usize).min(MAX_ACTIVE_OPERATORS);
+        &self.operators[..n]
+    }
+
+    pub fn insert(&mut self, pk: [u8; 32]) -> Result<(), DreggError> {
+        let n = self.count as usize;
+        if self.operators[..n].contains(&pk) {
+            return Ok(());
+        }
+        if n >= MAX_ACTIVE_OPERATORS {
+            return Err(DreggError::RegistryFull);
+        }
+        self.operators[n] = pk;
+        self.count += 1;
+        Ok(())
+    }
+
+    pub fn remove(&mut self, pk: &[u8; 32]) {
+        let n = self.count as usize;
+        if let Some(pos) = self.operators[..n].iter().position(|x| x == pk) {
+            self.operators[pos] = self.operators[n - 1];
+            self.operators[n - 1] = [0u8; 32];
+            self.count -= 1;
+        }
+    }
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        if dst.len() < Self::LEN {
+            return None;
+        }
+        let mut o = 0;
+        write_bytes(dst, &mut o, &disc::REGISTRY);
+        write_u32(dst, &mut o, self.count);
+        dst[o] = self.bump;
+        o += 1;
+        for op in &self.operators {
+            write_bytes(dst, &mut o, op);
+        }
+        Some(())
+    }
+
+    #[inline(never)]
+    pub fn unpack_box(src: &[u8]) -> Option<Box<Self>> {
+        if src.len() < Self::LEN || src[..8] != disc::REGISTRY {
+            return None;
+        }
+        let mut o = 8;
+        let count = read_u32(src, &mut o);
+        let bump = src[o];
+        o += 1;
+        if count as usize > MAX_ACTIVE_OPERATORS {
+            return None;
+        }
+        let mut reg = Box::new(Self {
+            count,
+            bump,
+            operators: [[0u8; 32]; MAX_ACTIVE_OPERATORS],
+        });
+        for op in &mut reg.operators {
+            *op = read_32(src, &mut o);
+        }
+        Some(reg)
+    }
+
+    #[inline(never)]
+    pub fn empty_box(bump: u8) -> Box<Self> {
+        Box::new(Self {
+            count: 0,
+            bump,
+            operators: [[0u8; 32]; MAX_ACTIVE_OPERATORS],
+        })
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        Some(*Self::unpack_box(src)?)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRecord {
+    pub model_id: u64,
+    pub registrar: [u8; 32],
+    pub ptq1_merkle_root: [u8; 32],
+    pub dim_m: u32,
+    pub dim_k: u32,
+    pub dim_n: u32,
+    pub dim_r: u32,
+    pub block_admissible_flag: u8,
+    pub creator_royalty_pubkey: [u8; 32],
+    pub royalty_bps: u16,
+    pub bump: u8,
+}
+
+impl ModelRecord {
+    pub const LEN: usize = 8 + 8 + 32 * 3 + 4 * 4 + 1 + 2 + 1;
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        if dst.len() < Self::LEN {
+            return None;
+        }
+        let mut o = 0;
+        write_bytes(dst, &mut o, &disc::MODEL);
+        write_u64(dst, &mut o, self.model_id);
+        write_bytes(dst, &mut o, &self.registrar);
+        write_bytes(dst, &mut o, &self.ptq1_merkle_root);
+        write_u32(dst, &mut o, self.dim_m);
+        write_u32(dst, &mut o, self.dim_k);
+        write_u32(dst, &mut o, self.dim_n);
+        write_u32(dst, &mut o, self.dim_r);
+        dst[o] = self.block_admissible_flag;
+        o += 1;
+        write_bytes(dst, &mut o, &self.creator_royalty_pubkey);
+        write_u16(dst, &mut o, self.royalty_bps);
+        dst[o] = self.bump;
+        Some(())
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        if src.len() < Self::LEN || src[..8] != disc::MODEL {
+            return None;
+        }
+        let mut o = 8;
+        let model_id = read_u64(src, &mut o);
+        let registrar = read_32(src, &mut o);
+        let ptq1_merkle_root = read_32(src, &mut o);
+        let dim_m = read_u32(src, &mut o);
+        let dim_k = read_u32(src, &mut o);
+        let dim_n = read_u32(src, &mut o);
+        let dim_r = read_u32(src, &mut o);
+        let block_admissible_flag = src[o];
+        o += 1;
+        let creator_royalty_pubkey = read_32(src, &mut o);
+        let royalty_bps = read_u16(src, &mut o);
+        let bump = src[o];
+        Some(Self {
+            model_id,
+            registrar,
+            ptq1_merkle_root,
+            dim_m,
+            dim_k,
+            dim_n,
+            dim_r,
+            block_admissible_flag,
+            creator_royalty_pubkey,
+            royalty_bps,
+            bump,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorBond {
+    pub operator: [u8; 32],
+    pub vault: [u8; 32],
+    pub bonded_amount: u64,
+    pub unbonding_amount: u64,
+    pub unbond_ready_slot: u64,
+    pub epochs_clean: u64,
+    pub reputation_weight: u128,
+    pub slashed_count: u32,
+    pub auto_compound: u8,
+    pub active: u8,
+    pub bump: u8,
+    pub vault_bump: u8,
+}
+
+impl OperatorBond {
+    pub const LEN: usize = 8 + 32 * 2 + 8 * 4 + 16 + 4 + 4;
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        if dst.len() < Self::LEN {
+            return None;
+        }
+        let mut o = 0;
+        write_bytes(dst, &mut o, &disc::OPERATOR);
+        write_bytes(dst, &mut o, &self.operator);
+        write_bytes(dst, &mut o, &self.vault);
+        write_u64(dst, &mut o, self.bonded_amount);
+        write_u64(dst, &mut o, self.unbonding_amount);
+        write_u64(dst, &mut o, self.unbond_ready_slot);
+        write_u64(dst, &mut o, self.epochs_clean);
+        write_u128(dst, &mut o, self.reputation_weight);
+        write_u32(dst, &mut o, self.slashed_count);
+        dst[o] = self.auto_compound;
+        dst[o + 1] = self.active;
+        dst[o + 2] = self.bump;
+        dst[o + 3] = self.vault_bump;
+        Some(())
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        if src.len() < Self::LEN || src[..8] != disc::OPERATOR {
+            return None;
+        }
+        let mut o = 8;
+        Some(Self {
+            operator: read_32(src, &mut o),
+            vault: read_32(src, &mut o),
+            bonded_amount: read_u64(src, &mut o),
+            unbonding_amount: read_u64(src, &mut o),
+            unbond_ready_slot: read_u64(src, &mut o),
+            epochs_clean: read_u64(src, &mut o),
+            reputation_weight: read_u128(src, &mut o),
+            slashed_count: read_u32(src, &mut o),
+            auto_compound: src[o],
+            active: src[o + 1],
+            bump: src[o + 2],
+            vault_bump: src[o + 3],
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptJob {
+    pub job_id: u64,
+    pub user: [u8; 32],
+    pub model_id: u64,
+    pub mode: u8,
+    pub status: u8,
+    pub payment_mint: [u8; 32],
+    pub payment_decimals: u8,
+    pub escrow_amount: u64,
+    pub committee: [[u8; 32]; 3],
+    pub gpu_worker: [u8; 32],
+    pub submit_slot: u64,
+    pub response_slot: u64,
+    pub settled_root: [u8; 32],
+    pub vfhe_verified: u8,
+    pub erasure_challenger: [u8; 32],
+    pub erasure_target_operator: [u8; 32],
+    pub erasure_challenge_slot: u64,
+    pub erasure_realm: u64,
+    pub erasure_target_episode: u64,
+    pub erasure_resolved: u8,
+    pub prompt_is_cid: u8,
+    pub prompt_len: u16,
+    pub prompt_data: [u8; MAX_INLINE_PAYLOAD],
+    pub response_is_cid: u8,
+    pub response_len: u16,
+    pub response_data: [u8; MAX_INLINE_PAYLOAD],
+    pub bump: u8,
+    pub escrow_bump: u8,
+}
+
+impl PromptJob {
+    pub const LEN: usize = 8
+        + 8
+        + 32
+        + 8
+        + 2
+        + 32
+        + 1
+        + 8
+        + 32 * 3
+        + 32
+        + 8 * 2
+        + 32
+        + 1
+        + 32 * 2
+        + 8 * 3
+        + 1
+        + (1 + 2 + MAX_INLINE_PAYLOAD) * 2
+        + 2;
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        if dst.len() < Self::LEN {
+            return None;
+        }
+        let mut o = 0;
+        write_bytes(dst, &mut o, &disc::JOB);
+        write_u64(dst, &mut o, self.job_id);
+        write_bytes(dst, &mut o, &self.user);
+        write_u64(dst, &mut o, self.model_id);
+        dst[o] = self.mode;
+        dst[o + 1] = self.status;
+        o += 2;
+        write_bytes(dst, &mut o, &self.payment_mint);
+        dst[o] = self.payment_decimals;
+        o += 1;
+        write_u64(dst, &mut o, self.escrow_amount);
+        for c in &self.committee {
+            write_bytes(dst, &mut o, c);
+        }
+        write_bytes(dst, &mut o, &self.gpu_worker);
+        write_u64(dst, &mut o, self.submit_slot);
+        write_u64(dst, &mut o, self.response_slot);
+        write_bytes(dst, &mut o, &self.settled_root);
+        dst[o] = self.vfhe_verified;
+        o += 1;
+        write_bytes(dst, &mut o, &self.erasure_challenger);
+        write_bytes(dst, &mut o, &self.erasure_target_operator);
+        write_u64(dst, &mut o, self.erasure_challenge_slot);
+        write_u64(dst, &mut o, self.erasure_realm);
+        write_u64(dst, &mut o, self.erasure_target_episode);
+        dst[o] = self.erasure_resolved;
+        o += 1;
+        dst[o] = self.prompt_is_cid;
+        o += 1;
+        write_u16(dst, &mut o, self.prompt_len);
+        write_bytes(dst, &mut o, &self.prompt_data);
+        dst[o] = self.response_is_cid;
+        o += 1;
+        write_u16(dst, &mut o, self.response_len);
+        write_bytes(dst, &mut o, &self.response_data);
+        dst[o] = self.bump;
+        dst[o + 1] = self.escrow_bump;
+        Some(())
+    }
+
+    #[inline(never)]
+    pub fn empty_box() -> Box<Self> {
+        Box::new(Self {
+            job_id: 0,
+            user: [0; 32],
+            model_id: 0,
+            mode: 0,
+            status: 0,
+            payment_mint: [0; 32],
+            payment_decimals: 0,
+            escrow_amount: 0,
+            committee: [[0; 32]; 3],
+            gpu_worker: [0; 32],
+            submit_slot: 0,
+            response_slot: 0,
+            settled_root: [0; 32],
+            vfhe_verified: 0,
+            erasure_challenger: [0; 32],
+            erasure_target_operator: [0; 32],
+            erasure_challenge_slot: 0,
+            erasure_realm: 0,
+            erasure_target_episode: 0,
+            erasure_resolved: 0,
+            prompt_is_cid: 0,
+            prompt_len: 0,
+            prompt_data: [0; MAX_INLINE_PAYLOAD],
+            response_is_cid: 0,
+            response_len: 0,
+            response_data: [0; MAX_INLINE_PAYLOAD],
+            bump: 0,
+            escrow_bump: 0,
+        })
+    }
+
+    #[inline(never)]
+    pub fn unpack_box(src: &[u8]) -> Option<Box<Self>> {
+        if src.len() < Self::LEN || src[..8] != disc::JOB {
+            return None;
+        }
+        let mut o = 8;
+        let mut job = Self::empty_box();
+        job.job_id = read_u64(src, &mut o);
+        job.user = read_32(src, &mut o);
+        job.model_id = read_u64(src, &mut o);
+        job.mode = src[o];
+        job.status = src[o + 1];
+        o += 2;
+        job.payment_mint = read_32(src, &mut o);
+        job.payment_decimals = src[o];
+        o += 1;
+        job.escrow_amount = read_u64(src, &mut o);
+        job.committee = [
+            read_32(src, &mut o),
+            read_32(src, &mut o),
+            read_32(src, &mut o),
+        ];
+        job.gpu_worker = read_32(src, &mut o);
+        job.submit_slot = read_u64(src, &mut o);
+        job.response_slot = read_u64(src, &mut o);
+        job.settled_root = read_32(src, &mut o);
+        job.vfhe_verified = src[o];
+        o += 1;
+        job.erasure_challenger = read_32(src, &mut o);
+        job.erasure_target_operator = read_32(src, &mut o);
+        job.erasure_challenge_slot = read_u64(src, &mut o);
+        job.erasure_realm = read_u64(src, &mut o);
+        job.erasure_target_episode = read_u64(src, &mut o);
+        job.erasure_resolved = src[o];
+        o += 1;
+        job.prompt_is_cid = src[o];
+        o += 1;
+        job.prompt_len = read_u16(src, &mut o);
+        job.prompt_data
+            .copy_from_slice(&src[o..o + MAX_INLINE_PAYLOAD]);
+        o += MAX_INLINE_PAYLOAD;
+        job.response_is_cid = src[o];
+        o += 1;
+        job.response_len = read_u16(src, &mut o);
+        job.response_data
+            .copy_from_slice(&src[o..o + MAX_INLINE_PAYLOAD]);
+        o += MAX_INLINE_PAYLOAD;
+        job.bump = src[o];
+        job.escrow_bump = src[o + 1];
+        Some(job)
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        Some(*Self::unpack_box(src)?)
+    }
+}
+
+/// Header of a `ProofBuffer` PDA (`HEADER_LEN = 59` bytes), followed immediately by `total_len` bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofBufferHeader {
+    pub job_id: u64,
+    pub uploader: [u8; 32],
+    pub proof_kind: u8,
+    pub total_len: u32,
+    pub written_len: u32,
+    pub bump: u8,
+}
+
+impl ProofBufferHeader {
+    pub const HEADER_LEN: usize = 8 + 8 + 32 + 1 + 4 + 4 + 1;
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        if dst.len() < Self::HEADER_LEN {
+            return None;
+        }
+        let mut o = 0;
+        write_bytes(dst, &mut o, &disc::PROOF_BUF);
+        write_u64(dst, &mut o, self.job_id);
+        write_bytes(dst, &mut o, &self.uploader);
+        dst[o] = self.proof_kind;
+        o += 1;
+        write_u32(dst, &mut o, self.total_len);
+        write_u32(dst, &mut o, self.written_len);
+        dst[o] = self.bump;
+        Some(())
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        if src.len() < Self::HEADER_LEN || src[..8] != disc::PROOF_BUF {
+            return None;
+        }
+        let mut o = 8;
+        let job_id = read_u64(src, &mut o);
+        let uploader = read_32(src, &mut o);
+        let proof_kind = src[o];
+        o += 1;
+        let total_len = read_u32(src, &mut o);
+        let written_len = read_u32(src, &mut o);
+        let bump = src[o];
+        Some(Self {
+            job_id,
+            uploader,
+            proof_kind,
+            total_len,
+            written_len,
+            bump,
+        })
+    }
+}
+
+/// Header of `VerifyState` PDA (`HEADER_LEN = 54` bytes), followed by `state_len` serialized bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyStateHeader {
+    pub job_id: u64,
+    pub uploader: [u8; 32],
+    pub verified: u8,
+    pub state_len: u32,
+    pub bump: u8,
+}
+
+impl VerifyStateHeader {
+    pub const HEADER_LEN: usize = 8 + 8 + 32 + 1 + 4 + 1;
+
+    pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
+        if dst.len() < Self::HEADER_LEN {
+            return None;
+        }
+        let mut o = 0;
+        write_bytes(dst, &mut o, &disc::VERIFY_STATE);
+        write_u64(dst, &mut o, self.job_id);
+        write_bytes(dst, &mut o, &self.uploader);
+        dst[o] = self.verified;
+        o += 1;
+        write_u32(dst, &mut o, self.state_len);
+        dst[o] = self.bump;
+        Some(())
+    }
+
+    pub fn unpack(src: &[u8]) -> Option<Self> {
+        if src.len() < Self::HEADER_LEN || src[..8] != disc::VERIFY_STATE {
+            return None;
+        }
+        let mut o = 8;
+        let job_id = read_u64(src, &mut o);
+        let uploader = read_32(src, &mut o);
+        let verified = src[o];
+        o += 1;
+        let state_len = read_u32(src, &mut o);
+        let bump = src[o];
+        Some(Self {
+            job_id,
+            uploader,
+            verified,
+            state_len,
+            bump,
+        })
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// Instruction Opcodes & Wire Payloads
+// -----------------------------------------------------------------------------------------------
+
+pub mod ix {
+    pub const INIT_CONFIG: u8 = 0;
+    pub const REGISTER_MODEL: u8 = 1;
+    pub const BOND_OPERATOR: u8 = 2;
+    pub const REQUEST_UNBOND: u8 = 3;
+    pub const WITHDRAW_UNBOND: u8 = 4;
+    pub const ADVANCE_OPERATOR_EPOCH: u8 = 5;
+    pub const SUBMIT_PROMPT: u8 = 6;
+    pub const POST_RESPONSE: u8 = 7;
+    pub const SETTLE_JOB: u8 = 8;
+    pub const INIT_PROOF_BUFFER: u8 = 9;
+    pub const APPEND_PROOF_CHUNK: u8 = 10;
+    pub const VERIFY_RING71_STEP: u8 = 11;
+    pub const CLOSE_PROOF_BUFFER: u8 = 12;
+    pub const CHALLENGE_ERASURE: u8 = 13;
+    pub const SUBMIT_ERASURE_RECEIPT: u8 = 14;
+    pub const SLASH_ERASURE_TIMEOUT: u8 = 15;
+    pub const DISPUTE_WINNING_TILE: u8 = 16;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitConfigArgs {
+    pub dregg_mint: [u8; 32],
+    pub builder_treasury: [u8; 32],
+    pub gpu_bps: u16,
+    pub custodian_bps: u16,
+    pub treasury_bps: u16,
+    pub slash_bps: u16,
+    pub unbond_slots: u64,
+    pub challenge_window_slots: u64,
+    pub erasure_window_slots: u64,
+    pub max_bond_cap: u64,
+    pub min_operator_bond: u64,
+    pub dregg_decimals: u8,
+}
+
+impl InitConfigArgs {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 64 + 8 + 40 + 1);
+        out.push(ix::INIT_CONFIG);
+        out.extend_from_slice(&self.dregg_mint);
+        out.extend_from_slice(&self.builder_treasury);
+        out.extend_from_slice(&self.gpu_bps.to_le_bytes());
+        out.extend_from_slice(&self.custodian_bps.to_le_bytes());
+        out.extend_from_slice(&self.treasury_bps.to_le_bytes());
+        out.extend_from_slice(&self.slash_bps.to_le_bytes());
+        out.extend_from_slice(&self.unbond_slots.to_le_bytes());
+        out.extend_from_slice(&self.challenge_window_slots.to_le_bytes());
+        out.extend_from_slice(&self.erasure_window_slots.to_le_bytes());
+        out.extend_from_slice(&self.max_bond_cap.to_le_bytes());
+        out.extend_from_slice(&self.min_operator_bond.to_le_bytes());
+        out.push(self.dregg_decimals);
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != 64 + 8 + 40 + 1 {
+            return None;
+        }
+        let mut o = 0;
+        Some(Self {
+            dregg_mint: read_32(body, &mut o),
+            builder_treasury: read_32(body, &mut o),
+            gpu_bps: read_u16(body, &mut o),
+            custodian_bps: read_u16(body, &mut o),
+            treasury_bps: read_u16(body, &mut o),
+            slash_bps: read_u16(body, &mut o),
+            unbond_slots: read_u64(body, &mut o),
+            challenge_window_slots: read_u64(body, &mut o),
+            erasure_window_slots: read_u64(body, &mut o),
+            max_bond_cap: read_u64(body, &mut o),
+            min_operator_bond: read_u64(body, &mut o),
+            dregg_decimals: body[o],
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterModelArgs {
+    pub model_id: u64,
+    pub ptq1_merkle_root: [u8; 32],
+    pub dim_m: u32,
+    pub dim_k: u32,
+    pub dim_n: u32,
+    pub dim_r: u32,
+    pub block_admissible_flag: u8,
+    pub creator_royalty_pubkey: [u8; 32],
+    pub royalty_bps: u16,
+}
+
+impl RegisterModelArgs {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 8 + 32 + 16 + 1 + 32 + 2);
+        out.push(ix::REGISTER_MODEL);
+        out.extend_from_slice(&self.model_id.to_le_bytes());
+        out.extend_from_slice(&self.ptq1_merkle_root);
+        out.extend_from_slice(&self.dim_m.to_le_bytes());
+        out.extend_from_slice(&self.dim_k.to_le_bytes());
+        out.extend_from_slice(&self.dim_n.to_le_bytes());
+        out.extend_from_slice(&self.dim_r.to_le_bytes());
+        out.push(self.block_admissible_flag);
+        out.extend_from_slice(&self.creator_royalty_pubkey);
+        out.extend_from_slice(&self.royalty_bps.to_le_bytes());
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != 8 + 32 + 16 + 1 + 32 + 2 {
+            return None;
+        }
+        let mut o = 0;
+        let model_id = read_u64(body, &mut o);
+        let ptq1_merkle_root = read_32(body, &mut o);
+        let dim_m = read_u32(body, &mut o);
+        let dim_k = read_u32(body, &mut o);
+        let dim_n = read_u32(body, &mut o);
+        let dim_r = read_u32(body, &mut o);
+        let block_admissible_flag = body[o];
+        o += 1;
+        let creator_royalty_pubkey = read_32(body, &mut o);
+        let royalty_bps = read_u16(body, &mut o);
+        Some(Self {
+            model_id,
+            ptq1_merkle_root,
+            dim_m,
+            dim_k,
+            dim_n,
+            dim_r,
+            block_admissible_flag,
+            creator_royalty_pubkey,
+            royalty_bps,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BondOperatorArgs {
+    pub amount: u64,
+    pub auto_compound: u8,
+}
+
+impl BondOperatorArgs {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(10);
+        out.push(ix::BOND_OPERATOR);
+        out.extend_from_slice(&self.amount.to_le_bytes());
+        out.push(self.auto_compound);
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() != 9 {
+            return None;
+        }
+        let mut o = 0;
+        Some(Self {
+            amount: read_u64(body, &mut o),
+            auto_compound: body[o],
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitPromptArgs {
+    pub model_id: u64,
+    pub mode: u8,
+    pub escrow_amount: u64,
+    pub payment_decimals: u8,
+    pub prompt_is_cid: u8,
+    pub slot_entropy: [u8; 32],
+    pub prompt_payload: Vec<u8>,
+}
+
+impl SubmitPromptArgs {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 8 + 1 + 8 + 1 + 1 + 32 + 2 + self.prompt_payload.len());
+        out.push(ix::SUBMIT_PROMPT);
+        out.extend_from_slice(&self.model_id.to_le_bytes());
+        out.push(self.mode);
+        out.extend_from_slice(&self.escrow_amount.to_le_bytes());
+        out.push(self.payment_decimals);
+        out.push(self.prompt_is_cid);
+        out.extend_from_slice(&self.slot_entropy);
+        out.extend_from_slice(&(self.prompt_payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.prompt_payload);
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() < 8 + 1 + 8 + 1 + 1 + 32 + 2 {
+            return None;
+        }
+        let mut o = 0;
+        let model_id = read_u64(body, &mut o);
+        let mode = body[o];
+        o += 1;
+        let escrow_amount = read_u64(body, &mut o);
+        let payment_decimals = body[o];
+        o += 1;
+        let prompt_is_cid = body[o];
+        o += 1;
+        let slot_entropy = read_32(body, &mut o);
+        let len = read_u16(body, &mut o) as usize;
+        if body.len() != o + len || len > MAX_INLINE_PAYLOAD {
+            return None;
+        }
+        if prompt_is_cid != 0 && len != 32 {
+            return None;
+        }
+        Some(Self {
+            model_id,
+            mode,
+            escrow_amount,
+            payment_decimals,
+            prompt_is_cid,
+            slot_entropy,
+            prompt_payload: body[o..o + len].to_vec(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostResponseArgs {
+    pub job_id: u64,
+    pub gpu_worker: [u8; 32],
+    pub settled_root: [u8; 32],
+    pub response_is_cid: u8,
+    pub response_payload: Vec<u8>,
+}
+
+impl PostResponseArgs {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + 8 + 64 + 1 + 2 + self.response_payload.len());
+        out.push(ix::POST_RESPONSE);
+        out.extend_from_slice(&self.job_id.to_le_bytes());
+        out.extend_from_slice(&self.gpu_worker);
+        out.extend_from_slice(&self.settled_root);
+        out.push(self.response_is_cid);
+        out.extend_from_slice(&(self.response_payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.response_payload);
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        if body.len() < 8 + 64 + 1 + 2 {
+            return None;
+        }
+        let mut o = 0;
+        let job_id = read_u64(body, &mut o);
+        let gpu_worker = read_32(body, &mut o);
+        let settled_root = read_32(body, &mut o);
+        let response_is_cid = body[o];
+        o += 1;
+        let len = read_u16(body, &mut o) as usize;
+        if body.len() != o + len || len > MAX_INLINE_PAYLOAD {
+            return None;
+        }
+        if response_is_cid != 0 && len != 32 {
+            return None;
+        }
+        Some(Self {
+            job_id,
+            gpu_worker,
+            settled_root,
+            response_is_cid,
+            response_payload: body[o..o + len].to_vec(),
+        })
+    }
+}
+
+fn write_bytes(dst: &mut [u8], o: &mut usize, src: &[u8]) {
+    dst[*o..*o + src.len()].copy_from_slice(src);
+    *o += src.len();
+}
+
+fn write_u16(dst: &mut [u8], o: &mut usize, v: u16) {
+    write_bytes(dst, o, &v.to_le_bytes());
+}
+
+fn write_u32(dst: &mut [u8], o: &mut usize, v: u32) {
+    write_bytes(dst, o, &v.to_le_bytes());
+}
+
+fn write_u64(dst: &mut [u8], o: &mut usize, v: u64) {
+    write_bytes(dst, o, &v.to_le_bytes());
+}
+
+fn write_u128(dst: &mut [u8], o: &mut usize, v: u128) {
+    write_bytes(dst, o, &v.to_le_bytes());
+}
+
+fn read_32(src: &[u8], o: &mut usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&src[*o..*o + 32]);
+    *o += 32;
+    out
+}
+
+fn read_u16(src: &[u8], o: &mut usize) -> u16 {
+    let v = u16::from_le_bytes(src[*o..*o + 2].try_into().unwrap());
+    *o += 2;
+    v
+}
+
+fn read_u32(src: &[u8], o: &mut usize) -> u32 {
+    let v = u32::from_le_bytes(src[*o..*o + 4].try_into().unwrap());
+    *o += 4;
+    v
+}
+
+fn read_u64(src: &[u8], o: &mut usize) -> u64 {
+    let v = u64::from_le_bytes(src[*o..*o + 8].try_into().unwrap());
+    *o += 8;
+    v
+}
+
+fn read_u128(src: &[u8], o: &mut usize) -> u128 {
+    let v = u128::from_le_bytes(src[*o..*o + 16].try_into().unwrap());
+    *o += 16;
+    v
+}
