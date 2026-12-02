@@ -80,13 +80,15 @@ use dsig_binfield::BinTranscript;
 use dsig_binfield::tower::Wiedemann8;
 use dsig_field::keccak::{DOMAIN_RNG, State, keccak256, permutations, turboshake256};
 use dsig_field::rng::XofRng;
-use dsig_keccak_gkr::BatchCommitProof;
+use dsig_keccak_gkr::{BatchCommitProof, ZkBatchCommitProof};
 
 use crate::sphincs::hash::{Adrs, KeccakTrace, PREFIX_LEN, WOTS_HASH, WOTS_PK, WOTS_PRF, prf, th_digests};
 use crate::sphincs::scheme::ExpandedKey;
 use crate::sphincs::wots::{OtsKey, chain};
 use crate::sphincs::{CHAIN_LEN, Digest, N, SecretKey, VERIFY_PERMUTATIONS, W};
-use crate::symphony_tick::{TickError, prove_wired_calls, verify_wired_calls};
+use crate::symphony_tick::{
+    TickError, ZkWiringProof, prove_wired_calls, prove_zk_wired_calls, verify_wired_calls, verify_zk_wired_calls,
+};
 use crate::wiring::{Call, Seg, WiringProof, total_permutations};
 use crate::xmss::XMSS_VERIFY_PERMUTATIONS;
 
@@ -766,6 +768,64 @@ pub fn verify_quasi_tick(committee: &QuasiCommittee, statement: &Statement, proo
     Ok(())
 }
 
+/// Hiding Libra-masked QUASI committee tick proof (hiding `Keccak-GKR` + Libra-masked wiring).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkQuasiTickProof {
+    pub signers: Vec<u32>,
+    pub batch: ZkBatchCommitProof,
+    pub wiring: ZkWiringProof,
+}
+
+impl ZkQuasiTickProof {
+    pub fn byte_len(&self) -> usize {
+        4 * self.signers.len() + self.batch.byte_len() + self.wiring.byte_len()
+    }
+}
+
+/// Verify the attestation natively, trace its permutations, and fold them in hiding Libra-masked mode.
+pub fn prove_zk_quasi_tick(
+    committee: &QuasiCommittee,
+    statement: &Statement,
+    attestation: &QuasiAttestation,
+    rng: &mut XofRng,
+) -> Result<ZkQuasiTickProof, QuasiTickError> {
+    check_signers(committee, &attestation.signers())?;
+    let mut inputs = Vec::new();
+    for s in &attestation.shares {
+        verify_share_traced(committee, statement, s, &mut inputs)?;
+    }
+    prove_zk_quasi_tick_traced(committee, statement, &attestation.signers(), &inputs, rng)
+}
+
+/// [`prove_zk_quasi_tick`] from explicit traced inputs.
+pub fn prove_zk_quasi_tick_traced(
+    committee: &QuasiCommittee,
+    statement: &Statement,
+    signers: &[u32],
+    inputs: &[State],
+    rng: &mut XofRng,
+) -> Result<ZkQuasiTickProof, QuasiTickError> {
+    let calls = quorum_calls(committee, statement, signers)?;
+    let instances = tick_instances(total_permutations(&calls));
+    if inputs.len() > instances {
+        return Err(QuasiTickError::Inputs { got: inputs.len(), instances });
+    }
+    let mut padded = inputs.to_vec();
+    padded.resize(instances, [0u64; 25]);
+    let mut t = tick_transcript(committee, statement, signers);
+    let (batch, wiring) = prove_zk_wired_calls(&calls, &padded, rng, &mut t)?;
+    Ok(ZkQuasiTickProof { signers: signers.to_vec(), batch, wiring })
+}
+
+/// Verify a hiding Libra-masked [`ZkQuasiTickProof`].
+pub fn verify_zk_quasi_tick(committee: &QuasiCommittee, statement: &Statement, proof: &ZkQuasiTickProof) -> Result<(), QuasiTickError> {
+    let calls = quorum_calls(committee, statement, &proof.signers)?;
+    let instances = tick_instances(total_permutations(&calls));
+    let mut t = tick_transcript(committee, statement, &proof.signers);
+    verify_zk_wired_calls(&calls, instances, &proof.batch, &proof.wiring, &mut t)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1089,5 +1149,23 @@ mod tests {
         // Every pair is a valid permutation, so the GKR accepts; the wiring sumcheck rejects.
         let forged = prove_quasi_tick_traced(&c, &m, &signers, &trace).unwrap();
         assert!(matches!(verify_quasi_tick(&c, &m, &forged), Err(QuasiTickError::Tick(TickError::Wiring(_)))));
+    }
+
+    #[test]
+    fn zk_quasi_tick_round_trip_hides_and_rejects_tamper() {
+        let params = QuasiParams::randomized(1, 8, &[0x12; 32], 3).unwrap();
+        let c = committee(params, 5);
+        let m = statement(11);
+        let att = combine(&c, &m, (0..3u32).map(|p| signer(&c, p, 5).sign(&m)).collect()).unwrap();
+        let p1 = prove_zk_quasi_tick(&c, &m, &att, &mut XofRng::from_seed([0x10; 32])).unwrap();
+        let p2 = prove_zk_quasi_tick(&c, &m, &att, &mut XofRng::from_seed([0x20; 32])).unwrap();
+        verify_zk_quasi_tick(&c, &m, &p1).unwrap();
+        verify_zk_quasi_tick(&c, &m, &p2).unwrap();
+        assert_ne!(p1.batch.table_commitment, p2.batch.table_commitment);
+        assert_ne!(p1.batch.mask_commitment, p2.batch.mask_commitment);
+        assert!(verify_zk_quasi_tick(&c, &statement(12), &p1).is_err());
+        let mut bad = p1;
+        bad.wiring.table_eval_masked += BinExt::ONE;
+        assert!(verify_zk_quasi_tick(&c, &m, &bad).is_err());
     }
 }

@@ -1,25 +1,36 @@
-//! The call-tree receipt: per-hop transcript segments under salted commitments, the three proofs,
-//! and the notary's XMSS signature over the header. Encoded as canonical dCBOR arrays.
+//! The call-tree receipt: per-hop transcript segments under salted commitments, two HVZK proofs
+//! (Hop 1 JSON and Hop 3 exfiltration; Hop 2 is 100%-public and verified deterministically), and
+//! the transcript signer's XMSS signature over the header. Encoded as canonical dCBOR arrays.
 //!
-//! A segment is either public (its bytes and salt are in the receipt) or private (only its length
-//! and leaf digest are). Each leaf is `TurboSHAKE256("dsig-zkstripe/segment/v1" | hop | role |
-//! index | len | bytes | salt)` with a fresh 32-byte salt, so a private leaf hides its bytes;
-//! each hop's segments are the leaves of a Merkle tree whose root the header signs.
+//! A segment is either:
+//! * **Public**: its raw bytes and 32-byte salt are in the receipt; its leaf is
+//!   `TurboSHAKE256("dsig-zkstripe/segment/v1" | hop | role | index | len | bytes | salt)`.
+//! * **Private**: its length and 4-limb (`244`-bit) hiding width-16 `Poseidon2` commitment
+//!   ([`crate::commit::WordCommitment`]) are in the receipt; its leaf is
+//!   `TurboSHAKE256("dsig-zkstripe/private-segment/v2" | hop | role | index | len | commitment)`.
+//!
+//! Each hop's segments are the leaves of a Merkle tree whose root the XMSS header signs. Because
+//! the XMSS signature covers the transcript header (including every private `WordCommitment`) and
+//! NOT the proofs, the transcript signing authority and the receipt prover are cleanly separated:
+//! an untrusted prover holding a genuine broker-signed transcript cannot substitute secret or PII
+//! bytes because both Hop 1 and Hop 3 prove the exact signed `WordCommitment`s in-circuit.
 
 use dsig_agg::sphincs::{N, V};
 use dsig_agg::xmss::{XMSS_HEIGHT, XmssPublicKey, XmssSignature};
+use dsig_field::Fp;
+use dsig_field::fp::P as FP_MODULUS;
 use dsig_field::keccak::{Digest, turboshake256};
 use dsig_field::merkle::MerkleTree;
 use dsig_piop::dcbor::{self, Cbor};
 
 use crate::ZKSTRIPE_DOMAIN;
+use crate::commit::WordCommitment;
 
-pub const RECEIPT_VERSION: u64 = 1;
-/// Largest receipt a verifier reads. Honest receipts are about 6 MB: each of the three HVZK
-/// proofs carries one `dsig-whir` opening per committed table plus its Libra and inverse-column
-/// openings, each 0.2 to 1 MB at the 128-bit QROM schedule `WhirParams::new` selects.
-pub const MAX_RECEIPT_BYTES: usize = 16 << 20;
-/// Where the outbound template carries the credential the notary injects.
+pub const RECEIPT_VERSION: u64 = 2;
+/// Largest receipt a verifier reads. Honest receipts carry two HVZK proofs (Hop 1 JSON and
+/// Hop 3 exfil — Hop 2 is 100%-public and has zero ZK proof bytes).
+pub const MAX_RECEIPT_BYTES: usize = 8 << 20;
+/// Where the outbound template carries the credential slot.
 pub const CREDENTIAL_SLOT: &[u8] = b"{{cap}}";
 
 /// `role` of a segment: request bytes, response head (status line and headers), response body.
@@ -33,7 +44,7 @@ pub enum Role {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Segment {
     Public { role: Role, bytes: Vec<u8>, salt: [u8; 32] },
-    Private { role: Role, len: usize, leaf: Digest },
+    Private { role: Role, len: usize, commitment: WordCommitment },
 }
 
 impl Segment {
@@ -55,7 +66,7 @@ impl Segment {
     }
 }
 
-/// The leaf digest of segment `index` of hop `hop`.
+/// The leaf digest of a public segment `index` of hop `hop`.
 pub fn leaf_digest(hop: u8, role: Role, index: usize, bytes: &[u8], salt: &[u8; 32]) -> Digest {
     let mut input = b"dsig-zkstripe/segment/v1".to_vec();
     input.push(hop);
@@ -64,6 +75,22 @@ pub fn leaf_digest(hop: u8, role: Role, index: usize, bytes: &[u8], salt: &[u8; 
     input.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     input.extend_from_slice(bytes);
     input.extend_from_slice(salt);
+    let mut out = [0u8; 50];
+    turboshake256(&input, ZKSTRIPE_DOMAIN, &mut out);
+    out
+}
+
+/// The leaf digest of a private segment `index` of hop `hop`, committing to its length and
+/// in-circuit hiding `Poseidon2` [`WordCommitment`].
+pub fn private_leaf_digest(hop: u8, role: Role, index: usize, len: usize, commitment: &WordCommitment) -> Digest {
+    let mut input = b"dsig-zkstripe/private-segment/v2".to_vec();
+    input.push(hop);
+    input.push(role as u8);
+    input.extend_from_slice(&(index as u32).to_le_bytes());
+    input.extend_from_slice(&(len as u32).to_le_bytes());
+    for limb in commitment {
+        input.extend_from_slice(&limb.value().to_le_bytes());
+    }
     let mut out = [0u8; 50];
     turboshake256(&input, ZKSTRIPE_DOMAIN, &mut out);
     out
@@ -82,7 +109,7 @@ impl HopTranscript {
             .enumerate()
             .map(|(i, s)| match s {
                 Segment::Public { role, bytes, salt } => leaf_digest(hop, *role, i, bytes, salt),
-                Segment::Private { leaf, .. } => *leaf,
+                Segment::Private { role, len, commitment } => private_leaf_digest(hop, *role, i, *len, commitment),
             })
             .collect();
         let mut pad = [0u8; 50];
@@ -119,41 +146,46 @@ impl HopTranscript {
     }
 }
 
+/// Canonical 32-byte transcript header message signed by the transcript signer's XMSS key.
+pub fn transcript_header_message(
+    call_id: &[u8; 16],
+    signer_pk: &XmssPublicKey,
+    pins: &[[u8; 32]; 3],
+    policy_manifest: &[u8; 32],
+    hops: &[HopTranscript; 3],
+) -> [u8; 32] {
+    let mut input = b"dsig-zkstripe/receipt-header/v2".to_vec();
+    input.extend_from_slice(&RECEIPT_VERSION.to_le_bytes());
+    input.extend_from_slice(call_id);
+    input.extend_from_slice(&signer_pk.to_bytes());
+    pins.iter().for_each(|p| input.extend_from_slice(p));
+    input.extend_from_slice(policy_manifest);
+    for (h, hop) in hops.iter().enumerate() {
+        input.extend_from_slice(&hop.root(h as u8));
+    }
+    let mut out = [0u8; 32];
+    turboshake256(&input, ZKSTRIPE_DOMAIN, &mut out);
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub call_id: [u8; 16],
-    pub notary_pk: XmssPublicKey,
-    /// `json`, `policy`, `exfil` descriptor pins the proofs were made against.
+    pub signer_pk: XmssPublicKey,
+    /// `json`, `policy`, `exfil` descriptor pins the receipt was built against.
     pub pins: [[u8; 32]; 3],
     pub policy_manifest: [u8; 32],
     pub hops: [HopTranscript; 3],
-    /// [`dsig_piop::ZkPiopProof::to_bytes`] of the `json`, `policy` and `exfil` proofs.
-    pub proofs: [Vec<u8>; 3],
+    /// [`dsig_piop::ZkPiopProof::to_bytes`] of the Hop-1 (`json`) and Hop-3 (`exfil`) proofs.
+    /// Hop 2 has zero private segments and is verified deterministically without a ZK proof.
+    pub proofs: [Vec<u8>; 2],
     pub signature: XmssSignature,
 }
 
 impl Receipt {
-    /// The 32-byte message the notary signs.
+    /// The 32-byte transcript header message signed by `signer_pk`.
     pub fn header_message(&self) -> [u8; 32] {
-        let mut input = b"dsig-zkstripe/receipt-header/v1".to_vec();
-        input.extend_from_slice(&RECEIPT_VERSION.to_le_bytes());
-        input.extend_from_slice(&self.call_id);
-        input.extend_from_slice(&self.notary_pk.to_bytes());
-        self.pins.iter().for_each(|p| input.extend_from_slice(p));
-        input.extend_from_slice(&self.policy_manifest);
-        for (h, hop) in self.hops.iter().enumerate() {
-            input.extend_from_slice(&hop.root(h as u8));
-        }
-        for p in &self.proofs {
-            let mut d = [0u8; 32];
-            let mut pi = b"dsig-zkstripe/proof/v1".to_vec();
-            pi.extend_from_slice(p);
-            turboshake256(&pi, ZKSTRIPE_DOMAIN, &mut d);
-            input.extend_from_slice(&d);
-        }
-        let mut out = [0u8; 32];
-        turboshake256(&input, ZKSTRIPE_DOMAIN, &mut out);
-        out
+        transcript_header_message(&self.call_id, &self.signer_pk, &self.pins, &self.policy_manifest, &self.hops)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -161,13 +193,18 @@ impl Receipt {
         let u = |x: u64| Cbor::Uint(x);
         let seg = |s: &Segment| match s {
             Segment::Public { role, bytes, salt } => Cbor::Array(vec![u(0), u(*role as u64), b(bytes), b(salt)]),
-            Segment::Private { role, len, leaf } => Cbor::Array(vec![u(1), u(*role as u64), u(*len as u64), b(leaf)]),
+            Segment::Private { role, len, commitment } => Cbor::Array(vec![
+                u(1),
+                u(*role as u64),
+                u(*len as u64),
+                Cbor::Array(commitment.iter().map(|c| u(c.value())).collect()),
+            ]),
         };
         let sig = &self.signature;
         let v = Cbor::Array(vec![
             u(RECEIPT_VERSION),
             b(&self.call_id),
-            Cbor::Array(vec![b(&self.notary_pk.pk_seed), b(&self.notary_pk.root), u(self.notary_pk.tree)]),
+            Cbor::Array(vec![b(&self.signer_pk.pk_seed), b(&self.signer_pk.root), u(self.signer_pk.tree)]),
             Cbor::Array(self.pins.iter().map(|p| b(p)).collect()),
             b(&self.policy_manifest),
             Cbor::Array(self.hops.iter().map(|h| Cbor::Array(h.segments.iter().map(seg).collect())).collect()),
@@ -201,7 +238,7 @@ impl Receipt {
         }
         let call_id = fixed_bytes::<16>(&call_id)?;
         let [seed, root, tree] = <[Cbor; 3]>::try_from(array(pk)?).ok()?;
-        let notary_pk = XmssPublicKey { pk_seed: fixed_bytes::<N>(&seed)?, root: fixed_bytes::<N>(&root)?, tree: uint(&tree)? };
+        let signer_pk = XmssPublicKey { pk_seed: fixed_bytes::<N>(&seed)?, root: fixed_bytes::<N>(&root)?, tree: uint(&tree)? };
         let pins: [Cbor; 3] = array(pins)?.try_into().ok()?;
         let pins = [fixed_bytes::<32>(&pins[0])?, fixed_bytes::<32>(&pins[1])?, fixed_bytes::<32>(&pins[2])?];
         let policy_manifest = fixed_bytes::<32>(&manifest)?;
@@ -219,15 +256,27 @@ impl Receipt {
                 };
                 segments.push(match uint(&kind)? {
                     0 => Segment::Public { role, bytes: bytes_of(&a)?.to_vec(), salt: fixed_bytes::<32>(&b)? },
-                    1 => Segment::Private { role, len: usize::try_from(uint(&a)?).ok()?, leaf: fixed_bytes::<50>(&b)? },
+                    1 => {
+                        let len = usize::try_from(uint(&a)?).ok()?;
+                        let limbs: [Cbor; 4] = array(b)?.try_into().ok()?;
+                        let mut commitment = [Fp::ZERO; 4];
+                        for (dst, limb) in commitment.iter_mut().zip(&limbs) {
+                            let val = uint(limb)?;
+                            if val >= FP_MODULUS {
+                                return None;
+                            }
+                            *dst = Fp::new(val);
+                        }
+                        Segment::Private { role, len, commitment }
+                    }
                     _ => return None,
                 });
             }
             parsed.push(HopTranscript { segments });
         }
         let hops: [HopTranscript; 3] = parsed.try_into().ok()?;
-        let proofs: [Cbor; 3] = array(proofs)?.try_into().ok()?;
-        let proofs = [bytes_of(&proofs[0])?.to_vec(), bytes_of(&proofs[1])?.to_vec(), bytes_of(&proofs[2])?.to_vec()];
+        let proofs: [Cbor; 2] = array(proofs)?.try_into().ok()?;
+        let proofs = [bytes_of(&proofs[0])?.to_vec(), bytes_of(&proofs[1])?.to_vec()];
         let [leaf, counter, wots, path] = <[Cbor; 4]>::try_from(array(sig)?).ok()?;
         let (wots, path) = (bytes_of(&wots)?, bytes_of(&path)?);
         if wots.len() != V * N || path.len() != XMSS_HEIGHT * N {
@@ -239,7 +288,7 @@ impl Receipt {
             wots: core::array::from_fn(|i| wots[i * N..(i + 1) * N].try_into().unwrap()),
             path: core::array::from_fn(|i| path[i * N..(i + 1) * N].try_into().unwrap()),
         };
-        Some(Self { call_id, notary_pk, pins, policy_manifest, hops, proofs, signature })
+        Some(Self { call_id, signer_pk, pins, policy_manifest, hops, proofs, signature })
     }
 }
 

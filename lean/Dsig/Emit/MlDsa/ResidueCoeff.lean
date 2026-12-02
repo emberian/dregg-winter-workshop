@@ -252,11 +252,11 @@ theorem pt_ex : ptTable.columns.find? (fun x => x.name == "ex") =
       if t < hLive then 2304 * (t / 256) + t % 256 else 0)) := rfl
 
 theorem sb_lastb : sbTable.columns.find? (fun x => x.name == "lastb") =
-    some (.preprocessedValues "lastb" ((List.range kRowsN).map fun r =>
+    some (.preprocessedValues "lastb" ((List.range sbRowsN).map fun r =>
       b2n (sbLive - 256 ≤ r && r < sbLive))) := rfl
 
 theorem sb_xc : sbTable.columns.find? (fun x => x.name == "xc") =
-    some (.preprocessedValues "xc" ((List.range kRowsN).map fun r => r % 256)) := rfl
+    some (.preprocessedValues "xc" ((List.range sbRowsN).map fun r => r % 256)) := rfl
 
 theorem h_live : hTable.columns.find? (fun x => x.name == "live") =
     some (.preprocessedValues "live" ((List.range 2048).map fun t => b2n (t < hLive))) := rfl

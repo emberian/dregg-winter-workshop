@@ -3,11 +3,11 @@
 
 use std::time::Instant;
 
-use dsig_field::keccak::{PI_SRC, RC, RHO, State};
+use dsig_field::keccak::{PI_SRC, RC, RHO, State, keccak_f};
 use dsig_field::rng::XofRng;
 use dsig_piop::ZkVerifyError;
 use dsig_realcrypto::hex;
-use dsig_realcrypto::mldsa65::{BETA, GAMMA1, K, N, OMEGA, PK_BYTES, SIG_BYTES, format_message, verify_trace};
+use dsig_realcrypto::mldsa65::{BETA, GAMMA1, K, N, OMEGA, PK_BYTES, SIG_BYTES, TAU, format_message, verify_trace};
 use dsig_realcrypto::mldsa65_circuit::*;
 use dsig_realcrypto::pinned::Pinned;
 
@@ -74,10 +74,14 @@ fn honest_kats_satisfy_the_descriptor() {
     for (i, k) in kats().iter().enumerate() {
         let tr = verify_trace(&k.pk, &k.m_prime, &k.sig).expect("decodes");
         let st = Statement::for_message(&k.pk, &k.m_prime).expect("public key");
-        let a = c.assign(&st, &Choices::honest(&tr));
+        let ch = Choices::honest(&tr);
+        let mut expected_k8 = ch.kout[7];
+        keccak_f(&mut expected_k8);
+        assert_eq!(ch.kout[8], expected_k8, "KAT {i}: kout[8] = keccak_f(kout[7])");
+        let a = c.assign(&st, &ch);
         assert!(a.closes, "KAT {i}: every derived equation closes");
         assert_eq!(c.violations(&a), Vec::<String>::new(), "KAT {i}");
-        assert!(a.keccak_holds(), "KAT {i}: kout is Keccak-f of kin");
+        assert!(a.keccak_holds(), "KAT {i}: kout is Keccak-f of kin (all 9 permutations)");
         assert_eq!((a.c, &a.w_approx, &a.w1), (tr.c, &tr.w_approx, &tr.w1), "KAT {i}: the circuit's c, w'_approx and w1 are the reference ones");
     }
 }
@@ -207,12 +211,114 @@ fn tooth_flipped_w1_bit_rejected() {
 fn tooth_rejected_sample_in_ball_byte_claimed_accepted() {
     // The first byte the FIPS loop rejects is accepted instead; `c`, `w'_approx` and `w1` follow.
     let (st, mut ch) = instance(0);
-    let bytes = candidate_bytes(&ch.kout[7]);
+    let bytes = candidate_bytes(&ch.kout[7], &ch.kout[8]);
     let fips = fips_accepts(&bytes);
     let accepted_before = |t: usize| fips[..t].iter().filter(|&&a| a).count();
     let t = (0..bytes.len()).find(|&t| !fips[t] && accepted_before(t) < 49).expect("a rejected candidate");
     ch.accepts[t] = true;
     tooth(&st, &ch, &["st/st_le", "bus/kf_wout"], 5, zerocheck("st"));
+}
+
+/// Reference FIPS 204 Algorithm 29 `SampleInBall` directly over a 2-block squeeze `(kout7, kout8)`.
+fn reference_sample_in_ball_2block(kout7: &State, kout8: &State) -> [i32; N] {
+    let signs = kout7[0];
+    let bytes = candidate_bytes(kout7, kout8);
+    let mut c = [0i32; N];
+    let mut pos = 0usize;
+    for i in (N - TAU)..N {
+        while bytes[pos] as usize > i {
+            pos += 1;
+        }
+        let j = bytes[pos] as usize;
+        pos += 1;
+        c[i] = c[j];
+        c[j] = if (signs >> (i + TAU - N)) & 1 == 1 { -1 } else { 1 };
+    }
+    c
+}
+
+#[test]
+fn sample_in_ball_second_block_wiring_and_rejection() {
+    let c = MlDsaCircuit::get();
+    let (st, mut ch) = instance(0);
+
+    // Construct `kout[7]` with all 128 block-0 candidate bytes equal to 255 (`> cur` for every
+    // `cur` in `207..255`), so ZERO bytes are accepted from block 0 and all 49 accepted bytes
+    // come from squeeze block 1 (`kout[8] = keccak_f(kout[7])`).
+    let mut k7: State = [0u64; 25];
+    k7[0] = 0x1234_5678_9abc_def0; // nontrivial sign bits
+    for lane in &mut k7[1..17] {
+        *lane = u64::MAX; // bytes 8..136 are all 255
+    }
+    let mut k8 = k7;
+    keccak_f(&mut k8);
+    ch.kout[7] = k7;
+    ch.kout[8] = k8;
+    let bytes = candidate_bytes(&ch.kout[7], &ch.kout[8]);
+    let fips = fips_accepts(&bytes);
+    assert!(fips[..128].iter().all(|&a| !a), "block 0 accepts zero bytes");
+    assert_eq!(fips[128..].iter().filter(|&&a| a).count(), TAU, "all 49 accepted bytes come from block 1");
+    ch.accepts = fips;
+
+    let a = c.assign(&st, &ch);
+    assert!(a.closes, "2-block SampleInBall assignment closes");
+    assert_eq!(a.c, reference_sample_in_ball_2block(&k7, &k8), "circuit challenge matches FIPS Algorithm 29 over block 1");
+    // Only `bus/kf_wout` fails (because `kout[7]` is synthetic and `w1` changed); every `st`,
+    // `sp`, `sb`, `h`, `m`, and `kin[8] = kout[7] -> kout[8]` constraint holds.
+    assert_eq!(c.violations(&a), ["bus/kf_wout"]);
+
+    // Verify `kin[8]` equals `kout[7]` and `kout[8]` equals `keccak_f(kin[8])`.
+    let (kin, kout) = (a.fill("kin"), a.fill("kout"));
+    let mut kin8: State = [0; 25];
+    let mut kout8_read: State = [0; 25];
+    for i in 0..1600 {
+        kin8[i / 64] |= kin.u("bit", 2048 * 8 + i) << (i % 64);
+        kout8_read[i / 64] |= kout.u("bit", 2048 * 8 + i) << (i % 64);
+    }
+    assert_eq!(kin8, k7, "kin[8] copies kout[7]");
+    let mut expected_k8 = kin8;
+    keccak_f(&mut expected_k8);
+    assert_eq!(kout8_read, expected_k8, "kout[8] = keccak_f(kin[8])");
+
+    // Claiming a rejected block-2 candidate byte as accepted is caught by `st/st_le`.
+    let accepted_before = |t: usize| fips[..t].iter().filter(|&&a| a).count();
+    let bad_t = (128..bytes.len())
+        .find(|&t| !fips[t] && accepted_before(t) < TAU)
+        .expect("a rejected candidate in block 1");
+    let mut bad_ch = ch.clone();
+    bad_ch.accepts[bad_t] = true;
+    let bad_a = c.assign(&st, &bad_ch);
+    assert_eq!(c.violations(&bad_a), ["st/st_le", "bus/kf_wout"]);
+
+    // Also test a split trace: 8 bytes accepted at the end of block 0 (`t = 120..128`) and the
+    // remaining 41 bytes accepted in block 1 (`t >= 128`), exercising the block boundary.
+    let mut k7_split = k7;
+    k7_split[16] = 0x0706_0504_0302_0100; // bytes 128..136 of block 0 are 0..7 (all <= 207)
+    let mut k8_split = k7_split;
+    keccak_f(&mut k8_split);
+    ch.kout[7] = k7_split;
+    ch.kout[8] = k8_split;
+    let split_fips = fips_accepts(&candidate_bytes(&k7_split, &k8_split));
+    assert_eq!(split_fips[..128].iter().filter(|&&a| a).count(), 8);
+    assert_eq!(split_fips[128..].iter().filter(|&&a| a).count(), TAU - 8);
+    ch.accepts = split_fips;
+    let a_split = c.assign(&st, &ch);
+    assert!(a_split.closes);
+    assert_eq!(a_split.c, reference_sample_in_ball_2block(&k7_split, &k8_split));
+    assert_eq!(c.violations(&a_split), ["bus/kf_wout"]);
+}
+
+#[test]
+fn tooth_tampered_kout8_rejected_by_keccak_tables() {
+    // Flipping a bit in `kout[8]` (squeeze block 1) is refused by `bus/kf_wout` even on a
+    // 1-block KAT where no block-1 byte is accepted.
+    let c = MlDsaCircuit::get();
+    let (st, mut ch) = instance(0);
+    ch.kout[8][0] ^= 1;
+    let a = c.assign(&st, &ch);
+    assert!(a.closes);
+    assert!(!a.keccak_holds(), "kout[8] is not Keccak-f of kin[8]");
+    assert_eq!(c.violations(&a), ["bus/kf_wout"]);
 }
 
 #[test]

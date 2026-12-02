@@ -137,11 +137,11 @@ impl Pinned {
             ),
             Pinned::MlDsa65Verify => (
                 include_bytes!("../descriptors/mldsa65_verify.dsig.cbor"),
-                "bcf66c3337b36d0a86454abbee9980c7daf850d9d745b47f06700911e4f7ad2e",
+                "115ade03a2396916e6b151a71e2f010affa32b1fbf7d6beb46526adc0875091a",
             ),
             Pinned::MlDsa65Residue => (
                 include_bytes!("../descriptors/mldsa65_residue.dsig.cbor"),
-                "4927e12a2cda20a3b81e3c61bc3c08c26440695d3c1d958cd2870e443ee197c7",
+                "246957bf75b3e9ac32d47435e45fc9d1a784c756be853fc83fa0562914a3bb22",
             ),
             Pinned::P256Link1 => (
                 include_bytes!("../descriptors/p256_link_r1.dsig.cbor"),

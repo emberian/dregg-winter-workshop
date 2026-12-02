@@ -30,9 +30,9 @@ fn kat_pk() -> Vec<u8> {
 /// are taken and `c` is fixed by the forger's constant.
 fn forged_choices(ctilde_seed: u8) -> Choices {
     let mut kout: [State; PERMS] = [[0u64; 25]; PERMS];
-    // `c_tilde` is the first 48 bytes of the last absorb's output: pick it freely.
-    kout[PERMS - 2] = core::array::from_fn(|i| 0x0101_0101_0101_0101u64.wrapping_mul(ctilde_seed as u64 + i as u64));
-    let accepts = fips_accepts(&candidate_bytes(&kout[PERMS - 1]));
+    // `c_tilde` is the first 48 bytes of the last absorb's output (`p = 6`): pick it freely.
+    kout[6] = core::array::from_fn(|i| 0x0101_0101_0101_0101u64.wrapping_mul(ctilde_seed as u64 + i as u64));
+    let accepts = fips_accepts(&candidate_bytes(&kout[7], &kout[8]));
     Choices { z: vec![[0i32; N]; L], h: vec![[false; N]; K], kout, accepts }
 }
 
@@ -62,15 +62,15 @@ fn rejects_forged_signature_on_unsigned_message() {
     let kin = a.fill("kin");
     let mut kin6: State = [0u64; 25];
     for i in 0..1600 {
-        kin6[i / 64] |= kin.u("bit", 2048 * (PERMS - 2) + i) << (i % 64);
+        kin6[i / 64] |= kin.u("bit", 2048 * 6 + i) << (i % 64);
     }
     keccak_f(&mut kin6);
-    for (reading, ctilde) in [("kout[6]", ctilde_of(&ch.kout[PERMS - 2])), ("ctildeOf", ctilde_of(&kin6))] {
+    for (reading, ctilde) in [("kout[6]", ctilde_of(&ch.kout[6])), ("ctildeOf", ctilde_of(&kin6))] {
         let sig = Signature { c_tilde: ctilde, z: ch.z.clone(), h: ch.h.clone() }.to_bytes();
         assert!(!verify_internal(&pk, &m_prime, &sig), "FIPS 204 rejects the forged signature ({reading})");
         assert!(!verify(&pk, msg, ctx, &sig), "{reading}");
     }
-    assert_ne!(ctilde_of(&kin6), ctilde_of(&ch.kout[PERMS - 2]), "the two readings differ without hkeccak");
+    assert_ne!(ctilde_of(&kin6), ctilde_of(&ch.kout[6]), "the two readings differ without hkeccak");
 
     let proof = c.prove_assignment(&a, &mut XofRng::from_seed([0x5a; 32]));
     assert_eq!(

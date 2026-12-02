@@ -436,10 +436,13 @@ fn kth20_cases() -> Vec<Case> {
         unlinked.cur[i].remove(21);
         unlinked.nxt[i].remove(21);
     }
+    let salt = [Fp::new(1), Fp::new(2), Fp::new(3), Fp::new(4)];
+    let comm_absent = c.commit_word(&absent, &salt);
+    let comm_present = c.commit_word(&present, &salt);
     vec![
-        Case::honest(Cols::from_witness(&c.witness(&c.trace(&absent).expect("absent word")))),
-        case("erased_accept_state", Breaks::Constraint("gate:close_21"), c.witness(&forged)),
-        case("unlinked_chain", Breaks::Constraint("linmem:nfa_run"), c.witness(&unlinked)),
+        Case::honest(Cols::from_witness(&c.witness(&c.trace(&absent).expect("absent word"), &salt, &comm_absent))),
+        case("erased_accept_state", Breaks::Constraint("gate:close_21"), c.witness(&forged, &salt, &comm_present)),
+        case("unlinked_chain", Breaks::Constraint("linmem:nfa_run"), c.witness(&unlinked, &salt, &comm_present)),
     ]
 }
 
@@ -476,11 +479,15 @@ fn akia_cases() -> Vec<Case> {
         letterless.cur[i] = letterless.nxt[i - 1].clone();
         letterless.nxt[i] = if letterless.sym[i] == a.alphabet() { letterless.cur[i].clone() } else { a.step_set(&letterless.cur[i], letterless.sym[i]) };
     }
+    let salt = [Fp::new(11), Fp::new(12), Fp::new(13), Fp::new(14)];
+    let comm_clean = c.commit_word(&clean, &salt);
+    let comm_wl = c.commit_word(&wl, &salt);
+    let comm_w = c.commit_word(&w, &salt);
     vec![
-        Case::honest(Cols::from_witness(&c.witness(&c.trace(&clean).expect("clean")))),
-        case("dropped_accept_state", Breaks::Constraint("gate:close_8"), c.witness(&dropped)),
-        case("restarted_chain", Breaks::Constraint("linmem:nfa_run"), c.witness(&restart)),
-        case("letterless_row", Breaks::Constraint("gate:onehot"), c.witness(&letterless)),
+        Case::honest(Cols::from_witness(&c.witness(&c.trace(&clean).expect("clean"), &salt, &comm_clean))),
+        case("dropped_accept_state", Breaks::Constraint("gate:close_8"), c.witness(&dropped, &salt, &comm_wl)),
+        case("restarted_chain", Breaks::Constraint("linmem:nfa_run"), c.witness(&restart, &salt, &comm_wl)),
+        case("letterless_row", Breaks::Constraint("gate:onehot"), c.witness(&letterless, &salt, &comm_w)),
     ]
 }
 
@@ -508,10 +515,13 @@ fn aws_cases() -> Vec<Case> {
         unlinked.cur[i].remove(acc);
         unlinked.nxt[i].remove(acc);
     }
+    let salt = [Fp::new(21), Fp::new(22), Fp::new(23), Fp::new(24)];
+    let comm_clean = c.commit_word(&clean, &salt);
+    let comm_w = c.commit_word(&w, &salt);
     vec![
-        Case::honest(Cols::from_witness(&c.witness(&c.trace(&clean).expect("no access key")))),
-        case("hidden_leak", Breaks::Constraint("gate:close_20"), c.witness(&hidden)),
-        case("unlinked_chain", Breaks::Constraint("linmem:nfa_run"), c.witness(&unlinked)),
+        Case::honest(Cols::from_witness(&c.witness(&c.trace(&clean).expect("no access key"), &salt, &comm_clean))),
+        case("hidden_leak", Breaks::Constraint("gate:close_20"), c.witness(&hidden, &salt, &comm_w)),
+        case("unlinked_chain", Breaks::Constraint("linmem:nfa_run"), c.witness(&unlinked, &salt, &comm_w)),
     ]
 }
 

@@ -25,7 +25,12 @@ mod proof;
 mod prover;
 mod sumcheck;
 mod verifier;
+pub mod zk;
 
+pub use dsig_binfield::zk_bitpcs::{ZkBitCommitment, ZkBitError, ZkBitParams, ZkBitProof};
+pub use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery};
+pub use dsig_binfield::zk_pcs::{ZkCommitment, ZkPcsParams, ZkPcsProof};
+pub use dsig_binfield::zk_sumcheck::{Char2Mask, MaskQueries, ZkSumcheckProof};
 pub use dsig_binfield::{BinCommitment, BinExt, BinPcsError, BinPcsParams, BinPcsProof, BinTarget, BinTranscript, GF2_64};
 pub use dsig_field::keccak::State;
 pub use layout::{ROW_VARS, ROWS, STATE_BITS, Variant, WORDS_PER_STATE, boundary_words, stacked_boundary_words};
@@ -34,6 +39,11 @@ pub use sumcheck::FirstLaneRound;
 pub use prover::{BatchCommitProof, BoundaryStates, prove, prove_committed, prove_committed_with};
 pub use verifier::{
     Boundary, BoundaryClaim, GkrError, verify, verify_committed, verify_committed_with, verify_committed_with_target,
+};
+pub use zk::{
+    ZkBatchCommitProof, ZkExtraClaim, ZkKeccakLayerLayout, ZkKeccakLayerMasks, ZkKeccakLayerProof, ZkKeccakLayout,
+    ZkKeccakMasks, ZkKeccakObligations, ZkKeccakProof, prove_zk, prove_zk_committed, prove_zk_committed_with,
+    verify_zk, verify_zk_committed, verify_zk_committed_with, zk_keccak_layout, zk_main_degrees, zk_wiring_degrees,
 };
 
 #[cfg(test)]

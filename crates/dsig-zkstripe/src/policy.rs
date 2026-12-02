@@ -1,17 +1,17 @@
-//! Hop 2: the organisation's refund policy, a canonical dCBOR manifest
+//! Hop 2: the organisation's refund policy, a 100%-public canonical dCBOR manifest
 //! `{"v": 1, "cap": <uint < 2^24>, "kinds": ["refund" | "webhook", ...], "same_customer": 1}`,
-//! accepted by the `zkstripe_policy` hedge automaton (`zkPolicyAut`).
+//! accepted by the Lean-emitted `zkstripe_policy` hedge automaton (`zkPolicyAut`).
 //!
-//! The manifest is public (pinned by digest in [`crate::TrustedPins`]); its tree is linearized
-//! into the public `cbor_step` columns exactly as `linearizeCborFrom` does, and the proof is the
-//! witnessed run of `compileCborTreeAutDescriptor`, which `zkstripePolicy_sat_iff` equates with
-//! `acceptsCbor zkPolicyAut`. A manifest with a non-canonical encoding (an integer in a longer
-//! head than needed, unsorted keys) never decodes.
+//! Because Hop 2 has zero private segments, the receipt carries NO ZK proof for Hop 2. The
+//! verifier checks the pinned manifest digest, decodes canonical RFC 8949 §4.2 dCBOR, runs
+//! [`PolicyRun::honest`] directly against the pinned Lean-emitted `aut_delta` table (equivalent
+//! to `acceptsCbor zkPolicyAut` by `zkstripePolicy_sat_iff`), and extracts the [`Manifest`] via
+//! [`read_manifest`].
 
 use dsig_field::Fp;
 use dsig_field::keccak::turboshake256;
 use dsig_piop::dcbor::{self, Cbor};
-use dsig_piop::{PiopDescriptor, PublicInputs, Witness, WitnessError};
+use dsig_piop::{PiopDescriptor, Witness, WitnessError};
 
 use crate::{ZKSTRIPE_DOMAIN, fixed};
 
@@ -142,7 +142,8 @@ fn transition_rows(desc: &PiopDescriptor) -> Vec<[u64; 6]> {
     (0..cols[0].len()).map(|k| core::array::from_fn(|c| cols[c][k])).collect()
 }
 
-/// The automaton run (`evalStepOps`): per step its arguments, its output and the transition row used.
+/// The deterministic automaton run (`evalStepOps`): per step its arguments, its output, and the
+/// transition row used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PolicyRun {
     pub steps: Vec<Step>,
@@ -178,6 +179,7 @@ impl PolicyRun {
         Ok(run)
     }
 
+    /// Descriptor witness representation (used by cross-language `dsig-satkat` verification).
     pub fn witness<'d>(&self, desc: &'d PiopDescriptor) -> Result<Witness<'d>, WitnessError> {
         let mut w = Witness::new(desc);
         set_public(&self.steps, |t, c, v| w.set(t, c, v))?;
@@ -217,17 +219,6 @@ fn set_public(
     set("cbor_step", "has3", col(&|_, s| flag(s.in3)))?;
     set("cbor_step", "src3", col(&|_, s| src(s.in3)))?;
     Ok(())
-}
-
-/// The verifier's public inputs for a manifest.
-pub fn public_inputs<'d>(desc: &'d PiopDescriptor, manifest: &Cbor) -> Result<PublicInputs<'d>, Hop2Error> {
-    let steps = linearize(manifest);
-    if steps.len() > STEP_ROWS {
-        return Err(Hop2Error::TooManySteps { steps: steps.len() });
-    }
-    let mut p = PublicInputs::new(desc);
-    set_public(&steps, |t, c, v| p.set(t, c, v)).map_err(Hop2Error::Witness)?;
-    Ok(p)
 }
 
 /// Decode a manifest, refusing anything that is not canonical dCBOR.

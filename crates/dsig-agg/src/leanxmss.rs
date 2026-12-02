@@ -28,10 +28,13 @@
 
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTarget, BinTranscript};
 use dsig_field::keccak::{Digest as Root, State, permutations};
-use dsig_keccak_gkr::BatchCommitProof;
+use dsig_field::rng::XofRng;
+use dsig_keccak_gkr::{BatchCommitProof, ZkBatchCommitProof};
 
 use crate::sphincs::hash::{Hasher, KeccakTrace, truncate};
-use crate::symphony_tick::{TickError, prove_wired_calls_at, verify_wired_calls_at};
+use crate::symphony_tick::{
+    TickError, ZkWiringProof, prove_wired_calls_at, prove_zk_wired_calls, verify_wired_calls_at, verify_zk_wired_calls,
+};
 use crate::wiring::{self, Call, Seg, WiringProof};
 
 /// `n`: bytes of a hash value.
@@ -574,4 +577,52 @@ pub fn verify_aggregate_at(stmt: &AggregateStatement, proof: &AggregateProof, ta
     let calls = stmt.calls(&proof.hints)?;
     let mut t = stmt.transcript(&proof.hints);
     Ok(verify_wired_calls_at(&calls, stmt.padded_permutations(), target, &proof.batch, &proof.wiring, &mut t)?)
+}
+
+/// Hiding Libra-masked leanXMSS aggregate proof (hiding `Keccak-GKR` + Libra-masked wiring over
+/// hiding `ZkBitPcs` and `MaskBank` `ZkPcs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkAggregateProof {
+    pub hints: Vec<Hint>,
+    pub batch: ZkBatchCommitProof,
+    pub wiring: ZkWiringProof,
+}
+
+impl ZkAggregateProof {
+    pub fn byte_len(&self) -> usize {
+        Hint::BYTES * self.hints.len() + self.batch.byte_len() + self.wiring.byte_len()
+    }
+}
+
+/// Prove a leanXMSS aggregate statement with hiding Libra-masked `Keccak-GKR` and wiring.
+pub fn prove_zk_aggregate(
+    stmt: &AggregateStatement,
+    signatures: &[Signature],
+    rng: &mut XofRng,
+) -> Result<ZkAggregateProof, AggregateError> {
+    let (hints, inputs) = trace_aggregate(stmt, signatures)?;
+    prove_zk_aggregate_traced(stmt, hints, &inputs, rng)
+}
+
+/// [`prove_zk_aggregate`] from pre-traced inputs and hints.
+pub fn prove_zk_aggregate_traced(
+    stmt: &AggregateStatement,
+    hints: Vec<Hint>,
+    inputs: &[State],
+    rng: &mut XofRng,
+) -> Result<ZkAggregateProof, AggregateError> {
+    if inputs.len() != stmt.padded_permutations() {
+        return Err(AggregateError::Shape);
+    }
+    let calls = stmt.calls(&hints)?;
+    let mut t = stmt.transcript(&hints);
+    let (batch, wiring) = prove_zk_wired_calls(&calls, inputs, rng, &mut t)?;
+    Ok(ZkAggregateProof { hints, batch, wiring })
+}
+
+/// Verify a hiding Libra-masked [`ZkAggregateProof`].
+pub fn verify_zk_aggregate(stmt: &AggregateStatement, proof: &ZkAggregateProof) -> Result<(), AggregateError> {
+    let calls = stmt.calls(&proof.hints)?;
+    let mut t = stmt.transcript(&proof.hints);
+    Ok(verify_zk_wired_calls(&calls, stmt.padded_permutations(), &proof.batch, &proof.wiring, &mut t)?)
 }

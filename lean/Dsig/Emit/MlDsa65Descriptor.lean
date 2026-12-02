@@ -21,10 +21,12 @@ the verifier outside the circuit.
     `NTT(w_r)[j] + NTT(c)[j] · NTT(t1_r 2^d)[j]`, `i = 6` asserts their difference is `0 mod q`.
 * `h` (`2^11` rows, row `256 r + j`): `w = w'_approx,r[j]` in canonical form, its `Decompose`,
   the hint bit, `UseHint`, and the running hint weight, at most `omega` on the last row.
-* `kin`, `kout` (`2^14` rows, row `2048 p + i` is bit `i` of the state before / after Keccak
+* `kin`, `kout` (`2^15` rows, row `2048 p + i` is bit `i` of the state before / after Keccak
   permutation `p`): permutations `0..6` absorb `mu || w1Encode(w1)`, permutation `7` is
-  `SampleInBall`'s `H(c_tilde)`, whose input is the first 384 output bits of permutation `6`.
-* `st` (`2^7` rows): the candidate bytes of `SampleInBall`, with the rejection loop: `cur` is the
+  `SampleInBall`'s `H(c_tilde)` block 0 (whose input is the first 384 output bits of permutation `6`
+  plus padding), and permutation `8` is `SampleInBall`'s squeeze block 1 (`kin[8] = kout[7]`).
+* `st` (`2^9` rows): the 264 candidate bytes of `SampleInBall` across two SHAKE256 blocks (rows
+  `0..263`), followed by done padding rows (`264..511`), with the rejection loop: `cur` is the
   index `i` being filled, a byte is accepted iff `byte ≤ cur ≤ 255`.
 * `sp` (`2^6` rows): step `i` (filling index `207 + i`): the accepted byte `j`, the sign bit, and
   the value `c[j]` read before the step.
@@ -211,8 +213,8 @@ def hPulls : List EmitLogUpPull :=
 
 /-! ## `kin`, `kout`: the sponge wiring -/
 
-def kLog : Nat := 14
-def kRowsN : Nat := 16384
+def kLog : Nat := 15
+def kRowsN : Nat := 32768
 def msgBits : Nat := 512 + 4 * hLive
 
 #guard msgBits == 6656 && msgBits == 6 * 1088 + 128
@@ -224,11 +226,14 @@ def kinConst (p i : Nat) : Option Nat :=
     let n := 1088 * p + i
     if n < msgBits then none
     else some (b2n (n < msgBits + 5 || i == 1087))
-  else if i < 384 then some 0
-  else some (b2n (i < 389 || i == 1087))
+  else if p == 7 then
+    if i < 384 then some 0
+    else some (b2n (i < 389 || i == 1087))
+  else some 0
 
 /-- Rows whose state bit is `prev XOR blk`, `prev` being a bit of an earlier output. -/
-def kinXor (p i : Nat) : Bool := i < 1600 && ((1 ≤ p && p < 7) || (p == 7 && i < 384))
+def kinXor (p i : Nat) : Bool :=
+  i < 1600 && ((1 ≤ p && p < 7) || (p == 7 && i < 384) || p == 8)
 
 def kinTable : EmitTable :=
   { name := "kin", logRows := kLog
@@ -237,7 +242,7 @@ def kinTable : EmitTable :=
        pre kRowsN "sx" fun r => b2n (kinXor (r / 2048) (r % 2048)),
        pre kRowsN "pa" fun r =>
          if kinXor (r / 2048) (r % 2048) then
-           (if r / 2048 == 7 then 6 * 2048 else 2048 * (r / 2048 - 1)) + r % 2048
+           2048 * (r / 2048 - 1) + r % 2048
          else 0,
        pre kRowsN "isc" fun r => b2n (kinConst (r / 2048) (r % 2048)).isSome,
        pre kRowsN "cv" fun r => (kinConst (r / 2048) (r % 2048)).getD 0,
@@ -283,18 +288,24 @@ def stBytes := names "b" 8
 def stDl := names "dl" 9
 def stDd := names "dd" 6
 
-/-- Row of `kout` holding bit `n` of `H(c_tilde)`. -/
-def sibOutRow (n : Nat) : Nat := 7 * 2048 + n
+def stLog : Nat := 9
+def stRowsN : Nat := 512
+def stLive : Nat := 264
+
+/-- Row of `kout` holding bit `n` of `H(c_tilde)` (first two SHAKE256 rate blocks, `n < 2176`). -/
+def sibOutRow (n : Nat) : Nat :=
+  if n < 1088 then 7 * 2048 + n else 8 * 2048 + (n - 1088)
 
 def stTable : EmitTable :=
-  { name := "st", logRows := 7
+  { name := "st", logRows := stLog
     columns := (stBytes ++ stDl ++ stDd ++ ["le", "dn", "acc", "cur", "nxt", "itag", "mst", "mch"]).map
         .committed ++
       [.preprocessedIndex "i",
-       pre 128 "first" fun t => b2n (t == 0),
-       pre 128 "nf" fun t => b2n (1 ≤ t),
-       pre 128 "last" fun t => b2n (t == 127)] ++
-      (List.range 8).map fun b => pre 128 s!"ba{b}" fun t => sibOutRow (64 + 8 * t + b) }
+       pre stRowsN "first" fun t => b2n (t == 0),
+       pre stRowsN "nf" fun t => b2n (1 ≤ t),
+       pre stRowsN "last" fun t => b2n (t == stLive - 1)] ++
+      (List.range 8).map fun b =>
+        pre stRowsN s!"ba{b}" fun t => if t < stLive then sibOutRow (64 + 8 * t + b) else 0 }
 
 def g_st_first : EmitPolyGate :=
   gate "st_first" "st" (.mul [c "first", .sub (c "cur") (k (256 - tau))])
@@ -369,6 +380,7 @@ def spPulls : List EmitLogUpPull :=
    p_sp_sign,
    p_sp_read]
 
+def sbRowsN : Nat := 16384
 def sbLive : Nat := 256 * tau
 
 def sbTable : EmitTable :=
@@ -376,16 +388,16 @@ def sbTable : EmitTable :=
     columns := ["pl", "mi", "plp", "mip", "e", "inv", "j", "s", "rvp", "rvm", "mrv", "mnx"].map
         .committed ++
       [.preprocessedIndex "i",
-       pre kRowsN "live" fun r => b2n (r < sbLive),
-       pre kRowsN "dsel" fun r => b2n (r < sbLive && r % 256 == 256 - tau + r / 256),
-       pre kRowsN "xc" fun r => r % 256,
-       pre kRowsN "blk" fun r => if r < sbLive then r / 256 else 0,
-       pre kRowsN "nfb" fun r => b2n (256 ≤ r && r < sbLive),
-       pre kRowsN "fb" fun r => b2n (r < 256),
-       pre kRowsN "lastb" fun r => b2n (sbLive - 256 ≤ r && r < sbLive),
-       pre kRowsN "pa" fun r => if 256 ≤ r && r < sbLive then r - 256 else 0,
-       pre kRowsN "mpa" fun r => cplAddr (r % 256),
-       pre kRowsN "mma" fun r => cmiAddr (r % 256)] }
+       pre sbRowsN "live" fun r => b2n (r < sbLive),
+       pre sbRowsN "dsel" fun r => b2n (r < sbLive && r % 256 == 256 - tau + r / 256),
+       pre sbRowsN "xc" fun r => r % 256,
+       pre sbRowsN "blk" fun r => if r < sbLive then r / 256 else 0,
+       pre sbRowsN "nfb" fun r => b2n (256 ≤ r && r < sbLive),
+       pre sbRowsN "fb" fun r => b2n (r < 256),
+       pre sbRowsN "lastb" fun r => b2n (sbLive - 256 ≤ r && r < sbLive),
+       pre sbRowsN "pa" fun r => if 256 ≤ r && r < sbLive then r - 256 else 0,
+       pre sbRowsN "mpa" fun r => cplAddr (r % 256),
+       pre sbRowsN "mma" fun r => cmiAddr (r % 256)] }
 
 /-- `e · new + (1 - e) · (dsel · rv + (1 - dsel) · old)`: Algorithm 29 steps 10 and 11 at position
     `x`, with `e = [x = j]` and `dsel = [x = i]`. -/
