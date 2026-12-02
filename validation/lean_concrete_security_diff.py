@@ -115,6 +115,62 @@ def oracle(n, q, honest):
     return _ORACLE[key]
 
 
+def primal_hybrid_bounds(rows):
+    """Compare the two certified guessing bounds against the estimator's BKZ grid."""
+    path = os.path.join(LEAN_DIR, "PrimalHybridRows.lean")
+    text = open(path).read()
+    statements = re.findall(r"theorem (\w+)\.(classical|quantum)\.ph : PrimalHybridBound \1\.params (\w+) \1\.weights \((\d+), (\d+)\)", text)
+    if len(statements) != 2:
+        raise ValueError("expected two PrimalHybridBound statements")
+    out = []
+    for name, tag, model, num, den in statements:
+        row = next(r for r in rows if r["row"] == name and r["tag"] == tag)
+        pmf, ss, se = est.view(row["honest"])
+        rate = -math.log2(max(pmf.values())) / (2 if tag == "quantum" else 1)
+        best, guess = math.inf, 0
+        while guess < row["n"] and guess * rate < best:
+            beta = est.primal_usvp(row["n"] - guess, row["q"], est.SAMPLE_CAP_DEFAULT, ss, se)["beta"]
+            best = min(best, guess * rate + SIEVE[model] * beta)
+            guess += 1
+        bound = int(num) / int(den)
+        out.append(dict(row=name, model=tag, lean_bits=bound, python_bits=best))
+    return out
+
+
+def profile_estimates():
+    """Parameter checks for shipped profiles without a matching lattice-bound theorem."""
+    root = os.path.dirname(HERE)
+    def source(file):
+        return open(os.path.join(root, "crates", "dark-pouw", "src", file)).read()
+    out = []
+    base = source("private_finetune.rs")
+    for body in re.findall(r"\(Self::Everyday80, (?:1|_)\) => BaseSecurityParams \{(.*?)\n            \}", base, re.S):
+        def entry(field):
+            return int(re.search(rf"{field}: (\d+)", body).group(1))
+        primes = (251, 241, 239, 233, 229)[:entry("n_planes")]
+        cap = 1 << int(re.search(r"sample_cap: 1 << (\d+)", body).group(1))
+        # Two independent honest shares in the one-corrupt view.
+        result = est.estimate(entry("d_lwe"), math.prod(primes), cap, 2)
+        out.append(dict(profile="Everyday80", n=entry("d_lwe"), primes=list(primes),
+                        primal_beta=result["primal"]["beta"], certified=False))
+    single = source("single_server_fhe.rs")
+    for name, kind, body in re.findall(r"pub fn (standard128_\w+)\(\) -> Self \{\s+Self::(Standard128\w+) \{ ([^}]+) \}", single):
+        params = {k: int(v) for k, v in re.findall(r"(\w+): (\d+)", body)}
+        n = params.get("ring_n", 1024)
+        step = 254 * n
+        candidate = ((1 << 30) - 1) // step * step + 1
+        primes = []
+        while len(primes) < params["l_data"] + params["l_special"]:
+            if all(candidate % i for i in range(3, math.isqrt(candidate) + 1, 2)):
+                primes.append(candidate)
+            candidate -= step
+        beta = val.primal_usvp(18*n, math.log(math.prod(primes)), math.sqrt(2/3), math.sqrt(1/2), False)["beta_gsa"]
+        out.append(dict(profile=name, n=18*n, primes=primes, primal_beta=beta, certified=False))
+    if len(out) != 6:
+        raise ValueError("expected two Everyday80 plane profiles and four single-server constructors")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--row", nargs="+", default=None)
@@ -180,8 +236,14 @@ def main():
     if not rows:
         bad.append("no row/model pair checked")
     if args.row is None:
+        ph = primal_hybrid_bounds(rows)
+        for record in ph:
+            gap = record["python_bits"] - record["lean_bits"]
+            if not -SLACK <= gap <= 2:
+                bad.append(f"{record['row']}.{record['model']}: primal hybrid gap {gap}")
+        profiles = profile_estimates()
         with open(os.path.join(HERE, "results", "lean_concrete_security_diff.json"), "w") as fh:
-            json.dump(dict(gap_limits=GAP, ring_gap_limits=RING_GAP, rows=out, failures=bad), fh, indent=1)
+            json.dump(dict(gap_limits=GAP, ring_gap_limits=RING_GAP, rows=out, primal_hybrid=ph, estimated_profiles=profiles, failures=bad), fh, indent=1)
             fh.write("\n")
     for b in bad:
         print("FAIL", b)

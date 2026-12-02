@@ -33,7 +33,7 @@ Tags on figures: `[Measured]` points to archived result files in `validation/res
 ### 3. Tier-2 Hybrid Private LoRA (`C127^(7)` 30-Bit Matrix-FHE) & Solana SBF Audit Bridge
 - **Hybrid Open-Base Dark-PoUW + Encrypted Private LoRA (`crates/dark-pouw/src/{c127_ctct_lora,private_finetune}.rs`):** Public `PTQ1_0` weights handle `99.2%` of FLOPs while creator LoRA adapters `(A, B)` stay encrypted under 30-bit `C127^(7)` Matrix-FHE (`15.04 TOP/s` sustained int8 `gemm_pt32` on RX 6750 XT AMDVLK, `27.3×` over 24T CPU, `0 B` scratch spills; deviceless Google `libtpu` AOT shows `0 B` HBM spills on `v5e`/`v6e` — compiler AOT, not physical TPU wall-clock) or cached Beaver multiplication with three in-process roles using two-plane extension MACs, fresh calls and authenticated output shares. The separate three-process runner evaluated both rank-32 adapter shapes at four rows. Its outputs matched the integer reference in every coordinate, with online times of 238.7 ms (gate) and 230.0 ms (down). [Three-process adapter measurements](validation/results/cached_lora_ext2_3proc.json)
 - **Honest Solana SBF Dispute & Erasure Bridge (`crates/dark-pouw/src/pouw_receipt.rs`, `crates/dark-pcg-custody/src/verifiable_unlearn.rs`):**
-  - `BonsaiAuditReceipt` bundles **directly verified Solana SBF artifacts** with **zero synthetic OLAB/SNARK wrapper theater**: `DPWT` winning-tile proof, **`PTJ1` / `PTC1`** single-column dispute (`166 B` job, `104 B` ix-0, `32 B` ix-1, `1,205 B` `PTC1` cache holding the 40-tile `1,160 B` `K=5120` opening — verified `166/166 B` and `1,205/1,205 B` live against compiled `dreggference_col_dispute.so` in LiteSVM), verifier-owned `AuditVerifyExpectation` binding all 8 commitments, and **`1,072 B`** 3-custodian strict Ed25519-attested `prev_commits`-chained `ErasureReceipt`.
+  - `BonsaiAuditReceipt` bundles **directly verified Solana SBF artifacts** with **zero synthetic OLAB/SNARK wrapper theater**: `DPWT` winning-tile proof, **`PTJ1` / `PTC1`** single-column dispute (`198 B` job, `136 B` ix-0, `32 B` ix-1, `1,205 B` `PTC1` cache holding the 40-tile `1,160 B` `K=5120` opening — verified `198/198 B` and `1,205/1,205 B` live against compiled `dreggference_col_dispute.so` in LiteSVM), verifier-owned `AuditVerifyExpectation` binding all 8 commitments, and **`1,072 B`** 3-custodian strict Ed25519-attested `prev_commits`-chained `ErasureReceipt`.
 
 ---
 
@@ -48,7 +48,7 @@ Tags on figures: `[Measured]` points to archived result files in `validation/res
 | **64-layer Bonsai Ext2, three custodian processes** | 4 threads per custodian | 1/1 greedy token matched | MAC passed on the returned token |
 | **Layer-0 48-tok low-round 3PC / Dark Attention `8k`** | 32-core EPYC Milan | **`64.8 s`** (`179` rds) / **`8.19 s`** (`109` rds) | `cos = 0.9999992` / `max_err = 6.08e-6` |
 | **30-bit `C127^(7)` `gemm_pt32` (`5120×5120×9216`)** | RX 6750 XT AMDVLK | **`160.66 ms` (`15.04 TOP/s`)** | `0 B` spills · `1,477,158/1,477,158` words exact |
-| **Solana SBF `PTJ1`/`PTC1` + `1,072 B` `ErasureReceipt`** | LiteSVM cross-check | `166/166 B` `PTJ1` · `1,205/1,205 B` `PTC1` | `133,567 CU` dispute · `183,271 CU` precompile erasure |
+| **Solana SBF `PTJ1`/`PTC1` + `1,072 B` `ErasureReceipt`** | LiteSVM cross-check | `198/198 B` `PTJ1` · `1,205/1,205 B` `PTC1` | `132,252 CU` dispute · `183,271 CU` precompile erasure |
 
 ### Lean 4.36.0 Formal Assurance (`0 sorry`) & Cryptanalytic Falsifiers
 - The Lean 4 kernel checks the base library and Mathlib companion. `AuditAxioms.lean` imports the base modules and pins selected theorem dependencies with `#guard_msgs`.
@@ -94,7 +94,7 @@ Read [`docs/SECURITY_MODEL.md`](docs/SECURITY_MODEL.md) in full before citing an
 | --- | --- |
 | `crates/dark-pouw/` | `Dark-PoUW` Compact-MLWE, `M31` `LPN-PoUW`, `threshold_decrypt` (`ePrint 2025/1781`), `pouw_receipt` (`PTJ1`/`PTC1`), `C127^(7)` Private LoRA, Vulkan datapath, two-plane `ringmpc`, Bonsai runner and `dark_custodiand` |
 | `crates/dark-nonlin/` | DPF/DCF, shifted splines, RNS truncation primitives and the extension-field SPDZ reference |
-| `crates/dark-pcg-custody/` | Silent sparse Ring-LPN/GGM PCG & `verifiable_unlearn` (`1,072 B` attested `ErasureReceipt`) |
+| `crates/dark-pcg-custody/` | TurboSHAKE256 stream expansion and GGM puncturing & `verifiable_unlearn` (`1,072 B` attested `ErasureReceipt`) |
 | `crates/dark-fhe-active/` | Actively secure threshold Matrix-LWE harness |
 | `crates/dark-ram/`, `crates/witness-enc/` | Private memory access and witness encryption experiments |
 | `lean/`, `lean-real/` | Lean 4 base modules, axiom audit and Mathlib companion |

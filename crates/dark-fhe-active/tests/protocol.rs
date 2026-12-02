@@ -78,6 +78,7 @@ fn batch(cs: &mut [Custodian; 3], w: &IntWeight, batch: u64, x: &[i64], dev: &Ba
                 rejects.push((c, e));
             }
         }
+        if !rejects.is_empty() { break; }
     }
     if !rejects.is_empty() {
         return BatchOut { opened: Err(rejects[0].1), partials: Vec::new(), rejects };
@@ -125,6 +126,7 @@ fn batch(cs: &mut [Custodian; 3], w: &IntWeight, batch: u64, x: &[i64], dev: &Ba
                 rejects.push((c, e));
             }
         }
+        if !rejects.is_empty() { break; }
     }
     if !rejects.is_empty() {
         return BatchOut { opened: Err(rejects[0].1), partials, rejects };
@@ -187,25 +189,25 @@ fn honest_run_opens_the_exact_product_and_rejects_each_online_deviation() {
     // shift). Both peers reject, for two different plaintexts alike.
     for (j, err) in [1, plan.jr.delta()].into_iter().enumerate() {
         for seed in [2, 3] {
-            let out = batch(&mut cs, &w, 10 + 2 * j as u64 + seed as u64, &message(seed), &BatchDev { partial: Some((1, 17, err)), ..Default::default() });
+            let out = batch(&mut ready(Policy::STRICT).0, &w, 10 + 2 * j as u64 + seed as u64, &message(seed), &BatchDev { partial: Some((1, 17, err)), ..Default::default() });
             assert_eq!(out.rejects, vec![(2, Reject::PartialFingerprint), (0, Reject::PartialFingerprint)]);
         }
     }
     // Wrong body share.
-    let out = batch(&mut cs, &w, 40, &message(4), &BatchDev { body: Some((2, 9, 1)), ..Default::default() });
+    let out = batch(&mut ready(Policy::STRICT).0, &w, 40, &message(4), &BatchDev { body: Some((2, 9, 1)), ..Default::default() });
     assert_eq!(out.rejects, vec![(0, Reject::BodyFingerprint), (1, Reject::BodyFingerprint)]);
     // Wrong miner product: every custodian's settlement rejects it.
-    let out = batch(&mut cs, &w, 41, &message(4), &BatchDev { product: Some((5, 1)), ..Default::default() });
+    let out = batch(&mut ready(Policy::STRICT).0, &w, 41, &message(4), &BatchDev { product: Some((5, 1)), ..Default::default() });
     assert_eq!(out.rejects, vec![(0, Reject::Settlement), (1, Reject::Settlement), (2, Reject::Settlement)]);
     // Replayed partial decryption of batch 0, with its own header and with the current header.
     let old = b0.partials[1].clone();
-    let out = batch(&mut cs, &w, 42, &message(5), &BatchDev { replay: Some((old.clone(), false)), ..Default::default() });
+    let out = batch(&mut ready(Policy::STRICT).0, &w, 42, &message(5), &BatchDev { replay: Some((old.clone(), false)), ..Default::default() });
     assert_eq!(out.rejects, vec![(2, Reject::Stale), (0, Reject::Stale)]);
-    let out = batch(&mut cs, &w, 43, &message(5), &BatchDev { replay: Some((old, true)), ..Default::default() });
+    let out = batch(&mut ready(Policy::STRICT).0, &w, 43, &message(5), &BatchDev { replay: Some((old, true)), ..Default::default() });
     assert_eq!(out.rejects, vec![(2, Reject::PartialFingerprint), (0, Reject::PartialFingerprint)]);
-    // The honest protocol still runs after the aborted batches.
+    // A fresh session still accepts valid inputs.
     let x1 = message(6);
-    assert_eq!(batch(&mut cs, &w, 44, &x1, &BatchDev::default()).opened, Ok(product(&x1, &w)));
+    assert_eq!(batch(&mut ready(Policy::STRICT).0, &w, 44, &x1, &BatchDev::default()).opened, Ok(product(&x1, &w)));
 }
 
 /// A custodian that encrypts and decrypts under a key share of its own choosing (here: one coordinate off by one)
@@ -257,53 +259,15 @@ fn rejects_without_the_settlement_a_wrong_miner_product_is_opened() {
     assert_eq!(out.opened, Ok(want));
 }
 
-/// Body shares of every custodian for one batch, admitted by both co-holders; returns the assembled ciphertext body.
-fn ciphertext_body(cs: &mut [Custodian; 3], batch: u64, x: &[i64], client_seed: u64) -> Vec<u64> {
-    let split = client_split(x, &h(b"client", batch, client_seed));
-    for c in 0..3 {
-        cs[c].begin_batch(batch, T, ClientInput::for_custodian(&split, c)).unwrap();
-    }
-    for o in 0..3 {
-        let msg = cs[o].body().unwrap();
-        let (a, b) = (next(o), prev(o));
-        let (ha, hb) = (cs[a].body_half(&msg).unwrap(), cs[b].body_half(&msg).unwrap());
-        cs[a].admit_body(msg.clone(), &ha, &hb).unwrap();
-        cs[b].admit_body(msg, &hb, &ha).unwrap();
-    }
-    cs[0].ciphertext().unwrap().b_body.clone()
-}
-
-/// Open finding: `Custodian::begin_batch` takes the batch number from the client and derives `A`, the noise, the body
-/// masks and the decryption masks from `(key, batch)` alone, without refusing a number it has already used. Two
-/// messages sent under one batch number therefore encrypt with identical randomness, and anyone who sees both
-/// ciphertexts (the miner, every custodian) reads `Delta (x1 - x2)` off their difference, hence `x1 - x2` exactly.
-/// The deployed Mode B path is not affected: there the custodian issues the batch number itself
-/// (`CoheldKey::next_batch`). This test asserts the recovery and is meant to fail once a repeated batch number is
-/// refused.
 #[test]
-fn repeated_batch_number_reveals_the_message_difference_from_two_ciphertexts() {
-    let (mut cs, _w) = ready(Policy::STRICT);
-    let delta = cs[0].plan().unwrap().jr.delta() % zq::Q5;
-    let (x1, x2) = (message(3), message(11));
-    let diff_of = |b1: &[u64], b2: &[u64]| -> Vec<u64> { b1.iter().zip(b2).map(|(&u, &v)| zq::sub(u, v)).collect() };
-    let expect: Vec<u64> = x1.iter().zip(&x2).map(|(&a, &b)| zq::mul(delta, zq::from_i64(a - b))).collect();
-
-    let b1 = ciphertext_body(&mut cs, 5, &x1, 0);
-    let b2 = ciphertext_body(&mut cs, 5, &x2, 1);
-    assert_eq!(diff_of(&b1, &b2), expect, "same batch number: the ciphertext difference is Delta (x1 - x2) exactly");
-    // The viewer recovers x1 - x2 entrywise: the unique d in [-60, 60] with Delta d = difference.
-    let recovered: Vec<i64> = diff_of(&b1, &b2)
-        .iter()
-        .map(|&v| {
-            let hits: Vec<i64> = (-60..=60).filter(|&d| zq::mul(delta, zq::from_i64(d)) == v).collect();
-            assert_eq!(hits.len(), 1, "Delta d is injective on the message-difference range");
-            hits[0]
-        })
-        .collect();
-    assert_eq!(recovered, x1.iter().zip(&x2).map(|(a, b)| a - b).collect::<Vec<_>>());
-
-    // Control: under a fresh batch number the same two messages show no such relation.
-    let b3 = ciphertext_body(&mut cs, 6, &x2, 1);
-    let matches = diff_of(&b1, &b3).iter().zip(&expect).filter(|(u, v)| u == v).count();
-    assert!(matches < expect.len() / 100, "fresh batch number: {matches} of {} entries still match", expect.len());
+fn repeated_and_older_batches_retire_the_key() {
+    let split = client_split(&message(3), &h(b"client", 5, 0));
+    for stale in [4, 5] {
+        let mut cs = custodians(Policy::STRICT, 0);
+        let input = ClientInput::for_custodian(&split, 0);
+        cs[0].begin_batch(5, T, input.clone()).unwrap();
+        assert_eq!(cs[0].begin_batch(stale, T, input.clone()), Err(Reject::Stale));
+        assert_eq!(cs[0].begin_batch(6, T, input), Err(Reject::Retired));
+        assert_eq!(cs[0].body(), Err(Reject::Retired));
+    }
 }

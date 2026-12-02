@@ -64,7 +64,7 @@ impl BlockTemplate {
     }
 }
 
-/// Deterministic 1-pass seed binding `(prev_hash, height, target, job_id, payload_digest, miner_pk, timestamp_ms)`
+/// Deterministic 1-pass seed binding `(prev_hash, height, target, job_id, payload_digest, miner_pk)`
 /// for bounty-pool jobs where each miner receives at most one pass (`eta == 0`) per `(height, job_id, miner_pk)`.
 pub fn derive_job_miner_sigma(
     prev_hash: &Digest,
@@ -73,17 +73,15 @@ pub fn derive_job_miner_sigma(
     job_id: u64,
     payload_digest: &Digest,
     miner_pk: &Digest,
-    timestamp_ms: u64,
 ) -> Digest {
     let mut h = Ts::new(ds::LEAF);
-    h.absorb(b"dark-pouw/job-miner-sigma/v1")
+    h.absorb(b"dark-pouw/job-miner-sigma/v2")
         .absorb(prev_hash)
         .absorb_u64(height)
         .absorb_u64(target)
         .absorb_u64(job_id)
         .absorb(payload_digest)
-        .absorb(miner_pk)
-        .absorb_u64(timestamp_ms);
+        .absorb(miner_pk);
     h.digest()
 }
 
@@ -238,6 +236,8 @@ pub struct ChainState {
     pub tip_hash: Digest,
     pub tip_height: Option<u64>,
     pub tip_time_ms: u64,
+    recent_times: [u64; 11],
+    time_count: usize,
     pub anchor_target: u64,
     pub anchor_height: u64,
     pub anchor_time_ms: u64,
@@ -251,6 +251,8 @@ impl ChainState {
             tip_hash: GENESIS_PARENT,
             tip_height: None,
             tip_time_ms: genesis_time_ms,
+            recent_times: [0; 11],
+            time_count: 0,
             anchor_target: initial_target,
             anchor_height: 0,
             anchor_time_ms: genesis_time_ms,
@@ -290,13 +292,42 @@ impl ChainState {
         }
     }
 
+    /// Strict median-time-past and bounded forward drift. The parent-relative
+    /// bound also applies to chains replayed with a historical genesis clock.
+    pub fn timestamp_valid_at(&self, timestamp: u64, now_ms: u64) -> bool {
+        let drift = self.asert.target_spacing_ms.saturating_mul(6);
+        let ceiling = self.tip_time_ms.min(now_ms).saturating_add(drift);
+        if timestamp > ceiling || timestamp < self.tip_time_ms { return false; }
+        if self.time_count == 0 { return true; }
+        let mut recent = self.recent_times;
+        recent[..self.time_count].sort_unstable();
+        timestamp > recent[self.time_count / 2]
+    }
+
+    pub fn timestamp_valid(&self, timestamp: u64) -> bool {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .is_ok_and(|t| self.timestamp_valid_at(timestamp, t.as_millis() as u64))
+    }
+
     /// Advance the tip after a block has been verified and settled.
-    pub fn advance(&mut self, hash: Digest, height: u64, timestamp_ms: u64) {
+    pub fn advance(&mut self, hash: Digest, height: u64, timestamp_ms: u64) -> Result<(), &'static str> {
+        if height != self.next_height() || !self.timestamp_valid(timestamp_ms) {
+            return Err("invalid next height or timestamp");
+        }
+        self.apply_verified_tip(hash, height, timestamp_ms);
+        Ok(())
+    }
+
+    // Pool settlement already checked the timestamp before its first accounting operation.
+    pub(crate) fn apply_verified_tip(&mut self, hash: Digest, height: u64, timestamp_ms: u64) {
         assert_eq!(height, self.next_height());
         if self.tip_height.is_none() {
             self.anchor_height = 0;
             self.anchor_time_ms = timestamp_ms;
         }
+        self.recent_times.rotate_right(1);
+        self.recent_times[0] = timestamp_ms;
+        self.time_count = (self.time_count + 1).min(self.recent_times.len());
         self.tip_hash = hash;
         self.tip_height = Some(height);
         self.tip_time_ms = timestamp_ms;
@@ -872,12 +903,12 @@ mod tests {
         let mut st = ChainState::new(base * 4, 0, p);
         // Suppose equilibrium target for 1,000 ms spacing is `base`: actual block time = 1000 * (base / target).
         let mut t = 0u64;
-        st.advance([1u8; 32], 0, t);
+        st.advance([1u8; 32], 0, t).unwrap();
         for h in 1..=25u64 {
             let tg = st.required_target();
             let dt = ((1_000.0 * (base as f64 / tg as f64)).round() as u64).max(1);
             t += dt;
-            st.advance([h as u8; 32], h, t);
+            st.advance([h as u8; 32], h, t).unwrap();
         }
         let final_tg = st.required_target();
         let err = (final_tg as f64 - base as f64).abs() / base as f64;
@@ -919,16 +950,15 @@ mod tests {
         let pdig = [0x22; 32];
         let miner_a = [0xA1; 32];
         let miner_b = [0xB2; 32];
-        let s0 = derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_a, 1_000);
+        let s0 = derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_a);
         // Deterministic and sensitive to every input field.
-        assert_eq!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_a, 1_000));
-        assert_ne!(s0, derive_job_miner_sigma(&[0x12; 32], 7, u64::MAX / 2, 42, &pdig, &miner_a, 1_000));
-        assert_ne!(s0, derive_job_miner_sigma(&prev, 8, u64::MAX / 2, 42, &pdig, &miner_a, 1_000));
-        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 4, 42, &pdig, &miner_a, 1_000));
-        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 43, &pdig, &miner_a, 1_000));
-        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &[0x23; 32], &miner_a, 1_000));
-        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_b, 1_000));
-        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_a, 1_001));
+        assert_eq!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_a));
+        assert_ne!(s0, derive_job_miner_sigma(&[0x12; 32], 7, u64::MAX / 2, 42, &pdig, &miner_a));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 8, u64::MAX / 2, 42, &pdig, &miner_a));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 4, 42, &pdig, &miner_a));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 43, &pdig, &miner_a));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &[0x23; 32], &miner_a));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_b));
 
         let (k, n) = (256usize, 128usize);
         let mut s = 0x55aa_1357u64;
@@ -945,7 +975,7 @@ mod tests {
         let job = LpnJob::commit_raw(vec![5u32; d.m * d.k], 16, d, wtree.record.root);
 
         let easy = u64::MAX;
-        let tx_easy = derive_job_miner_sigma(&GENESIS_PARENT, 0, easy, 1, &pdig, &miner_a, 500);
+        let tx_easy = derive_job_miner_sigma(&GENESIS_PARENT, 0, easy, 1, &pdig, &miner_a);
         let tmpl_easy = BlockTemplate { prev_hash: GENESIS_PARENT, height: 0, target: easy, coinbase: miner_a, tx_root: tx_easy };
         let mined = mine_block_lpn_cpu_one_pass(&tmpl_easy, 500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256)
             .expect("target = u64::MAX must win on eta = 0");
@@ -955,8 +985,20 @@ mod tests {
 
         // Impossible target (1) returns None after exactly one pass instead of looping.
         let hard = 1u64;
-        let tx_hard = derive_job_miner_sigma(&GENESIS_PARENT, 0, hard, 1, &pdig, &miner_a, 500);
+        let tx_hard = derive_job_miner_sigma(&GENESIS_PARENT, 0, hard, 1, &pdig, &miner_a);
         let tmpl_hard = BlockTemplate { prev_hash: GENESIS_PARENT, height: 0, target: hard, coinbase: miner_a, tx_root: tx_hard };
         assert!(mine_block_lpn_cpu_one_pass(&tmpl_hard, 500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn checks_median_and_future_before_acceptance() {
+    let mut chain = ChainState::new(1, 1000, AsertParams::new(100, 1000, 1, 100));
+    assert!(!chain.timestamp_valid_at(1601, 1000));
+    chain.advance([1; 32], 0, 1020).unwrap();
+    assert!(chain.advance([2; 32], 1, 1020).is_err());
+    assert_eq!(chain.tip_hash, [1; 32]);
+    assert!(!chain.timestamp_valid_at(1020, 1020));
+    assert!(chain.timestamp_valid_at(1021, 1020));
 }

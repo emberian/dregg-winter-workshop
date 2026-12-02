@@ -5,6 +5,7 @@
 //! the root covering `x` by the siblings of `x`'s path, so `eval(x)` becomes underivable from
 //! the remaining key while every other point keeps its value.
 
+use zeroize::Zeroize;
 use crate::turboshake::{ds, TurboShake256};
 
 pub type Seed = [u8; 32];
@@ -22,6 +23,10 @@ struct Node {
     level: u32,
     prefix: u64,
     seed: Seed,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) { self.seed.zeroize(); }
 }
 
 #[derive(Clone)]
@@ -58,9 +63,11 @@ impl GgmKey {
     /// Removes `x` from the key's domain. Returns `false` if `x` was already punctured.
     pub fn puncture(&mut self, x: u64) -> bool {
         let Some(idx) = self.covering(x) else { return false };
-        let n = self.nodes.swap_remove(idx);
-        let mut s = n.seed;
-        for lvl in n.level..self.depth {
+        let mut s = self.nodes[idx].seed;
+        let level = self.nodes[idx].level;
+        self.nodes[idx].seed.zeroize();
+        self.nodes.swap_remove(idx);
+        for lvl in level..self.depth {
             let (l, r) = prg(&s);
             let bit = (x >> (self.depth - 1 - lvl)) & 1;
             let prefix = x >> (self.depth - 1 - lvl);
@@ -69,7 +76,7 @@ impl GgmKey {
             s = keep;
         }
         // overwrite the derived path seed before it goes out of scope
-        s.fill(0);
+        s.zeroize();
         true
     }
 
@@ -92,6 +99,7 @@ pub fn expand_all(root: &Seed, depth: u32) -> Vec<Seed> {
             next.push(l);
             next.push(r);
         }
+        level.zeroize();
         level = next;
     }
     level

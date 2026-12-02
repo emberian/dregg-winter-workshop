@@ -68,25 +68,25 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> &'a [u8] {
-        assert!(self.o + n <= self.b.len(), "request frame truncated");
-        let s = &self.b[self.o..self.o + n];
-        self.o += n;
-        s
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self.o.checked_add(n).ok_or("invalid request length")?;
+        let bytes = self.b.get(self.o..end).ok_or("request frame truncated")?;
+        self.o = end;
+        Ok(bytes)
     }
-    fn u32(&mut self) -> u32 {
-        u32::from_le_bytes(self.take(4).try_into().unwrap())
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    fn u32s(&mut self) -> Vec<u32> {
-        let n = self.u32() as usize;
-        assert!(4 * n <= self.b.len() - self.o, "request frame truncated");
-        self.take(4 * n).chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+    fn u32s(&mut self) -> Result<Vec<u32>, String> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n.checked_mul(4).ok_or("invalid count")?)?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect())
     }
-    fn arr(&mut self) -> Vec<u64> {
-        let n = u64::from_le_bytes(self.take(8).try_into().unwrap()) as usize;
-        let v = dec_u64(self.take(8 * n));
-        assert!(v.iter().all(|&x| x < P61), "share outside Fp61");
-        v
+    fn arr(&mut self) -> Result<Vec<u64>, String> {
+        let n = u64::from_le_bytes(self.take(8)?.try_into().unwrap());
+        if n > (net::MAX_FRAME / 8) as u64 { return Err("oversized array".into()); }
+        let v = dec_u64(self.take(8 * n as usize)?);
+        if v.iter().any(|&x| x >= P61) { return Err("share outside Fp61".into()); }
+        Ok(v)
     }
 }
 
@@ -130,23 +130,27 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
     }
     p.net.client.send(b"READY").map_err(|e| e.to_string())?;
+    let allow_legacy = args.iter().any(|a| a == "--allow-legacy-dnl");
     let mut ops_done = [0u64; 8];
     let mut elems = [0u64; 8];
     let mut op_ms = [0f64; 8];
     loop {
         let req = p.net.client.recv().map_err(|e| format!("client: {e}"))?;
         let mut r = Reader { b: &req, o: 0 };
-        let magic = r.take(4);
+        let magic = r.take(4)?;
         let (two_plane, masked_in) = match magic {
             b"DNL4" => (true, true),
-            b"DNL3" => (false, true),
-            b"DNL2" => (false, false),
+            b"DNL3" if allow_legacy => (false, true),
+            b"DNL2" if allow_legacy => (false, false),
             _ => return Err("bad request magic".into()),
         };
-        let op = r.take(1)[0];
-        let (rows, cols) = (r.u32() as usize, r.u32() as usize);
+        let op = r.take(1)?[0];
+        let (rows, cols) = (r.u32()? as usize, r.u32()? as usize);
         if op != OP_QUIT && (rows == 0 || cols == 0) {
             return Err("empty shape".into());
+        }
+        if rows.checked_mul(cols).is_none_or(|n| n > net::MAX_FRAME / 16) {
+            return Err("request dimensions exceed frame limit".into());
         }
         // RMS_NORM and SOFT_MAX rows: the rsqrt keeps >= 18 fraction bits up to 8192 entries
         if matches!(op, OP_RMS_NORM | OP_RMS_SCALE | OP_SOFT_MAX | OP_SOFT_MAX_TREE) && cols > 8192 {
@@ -180,20 +184,21 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         if two_plane {
             use mpc::ring::{Arith, Aw, ZmExt2};
             let masked_arrays_zm = |p: &mut Party, r: &mut Reader<'_>, want: &[usize]| -> Result<Vec<Aw<ZmExt2>>, String> {
-                let k = r.u32() as usize;
+                let k = r.u32()? as usize;
                 if k != want.len() {
                     return Err(format!("{name}: array count {k}, expected {}", want.len()));
                 }
                 let mut lens = Vec::with_capacity(k);
                 let mut total = 0usize;
                 for &w in want {
-                    let n = u64::from_le_bytes(r.take(8).try_into().unwrap()) as usize;
+                    let n = u64::from_le_bytes(r.take(8)?.try_into().unwrap()) as usize;
                     if n != w {
                         return Err(format!("{name}: shape {n}, expected {w}"));
                     }
                     lens.push(n);
                     total += n;
                 }
+                if total > net::MAX_FRAME / 16 { return Err("masked input exceeds frame limit".into()); }
                 let all = p.recv_masked_input_r::<ZmExt2>(total, name)?;
                 let mut out = Vec::with_capacity(k);
                 let mut off = 0;
@@ -224,7 +229,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                 }
                 OP_SOFT_MAX_TREE => {
                     let sa = masked_arrays_zm(&mut p, &mut r, &[rows * cols])?.remove(0);
-                    let parents = r.u32s();
+                    let parents = r.u32s()?;
                     if parents.is_empty() || cols < parents.len() {
                         return Err("soft_max_tree: shape".into());
                     }
@@ -245,7 +250,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                 }
                 OP_SOFT_MAX => {
                     let sa = masked_arrays_zm(&mut p, &mut r, &[rows * cols])?.remove(0);
-                    let masked = dec_bits(r.take((rows * cols).div_ceil(8)), rows * cols);
+                    let masked = dec_bits(r.take((rows * cols).div_ceil(8))?, rows * cols);
                     if masked.chunks_exact(cols).any(|row| row.iter().all(|&m| m)) {
                         return Err("soft_max: a fully masked row".into());
                     }
@@ -268,20 +273,21 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         }
         // DNL3: receive all op input arrays via pair-seeded RHOS masked input (prevents input mauling before auth3).
         let masked_arrays = |p: &mut Party, r: &mut Reader<'_>, want: &[usize]| -> Result<Vec<Au>, String> {
-            let k = r.u32() as usize;
+            let k = r.u32()? as usize;
             if k != want.len() {
                 return Err(format!("{name}: array count {k}, expected {}", want.len()));
             }
             let mut lens = Vec::with_capacity(k);
             let mut total = 0usize;
             for &w in want {
-                let n = u64::from_le_bytes(r.take(8).try_into().unwrap()) as usize;
+                let n = u64::from_le_bytes(r.take(8)?.try_into().unwrap()) as usize;
                 if n != w {
                     return Err(format!("{name}: shape {n}, expected {w}"));
                 }
                 lens.push(n);
                 total += n;
             }
+            if total > net::MAX_FRAME / 8 { return Err("masked input exceeds frame limit".into()); }
             let all = p.recv_masked_input(total, name)?;
             let mut out = Vec::with_capacity(k);
             let mut off = 0;
@@ -297,7 +303,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                     let mut a = masked_arrays(&mut p, &mut r, &[rows * cols, rows * cols, rows])?;
                     (a.remove(0), a.remove(0), a.remove(0))
                 } else {
-                    let (x, x20, c) = (r.arr(), r.arr(), r.arr());
+                    let (x, x20, c) = (r.arr()?, r.arr()?, r.arr()?);
                     if x.len() != rows * cols || x20.len() != rows * cols || c.len() != rows {
                         return Err("rms_norm: shape".into());
                     }
@@ -311,7 +317,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                     let mut a = masked_arrays(&mut p, &mut r, &[rows * cols, rows])?;
                     (a.remove(0), a.remove(0))
                 } else {
-                    let (x20, c) = (r.arr(), r.arr());
+                    let (x20, c) = (r.arr()?, r.arr()?);
                     if x20.len() != rows * cols || c.len() != rows {
                         return Err("rms_scale: shape".into());
                     }
@@ -325,7 +331,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                     let mut a = masked_arrays(&mut p, &mut r, &[rows * cols, rows * cols])?;
                     (a.remove(0), a.remove(0))
                 } else {
-                    let (g, u) = (r.arr(), r.arr());
+                    let (g, u) = (r.arr()?, r.arr()?);
                     if g.len() != rows * cols || u.len() != rows * cols {
                         return Err("geglu: shape".into());
                     }
@@ -338,13 +344,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                 let sa = if masked_in {
                     masked_arrays(&mut p, &mut r, &[rows * cols])?.remove(0)
                 } else {
-                    let s = r.arr();
+                    let s = r.arr()?;
                     if s.len() != rows * cols {
                         return Err("soft_max_tree: shape".into());
                     }
                     p.auth3(&s)
                 };
-                let parents = r.u32s();
+                let parents = r.u32s()?;
                 if parents.is_empty() || cols < parents.len() {
                     return Err("soft_max_tree: shape".into());
                 }
@@ -356,7 +362,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                 let ga = if masked_in {
                     masked_arrays(&mut p, &mut r, &[rows * cols])?.remove(0)
                 } else {
-                    let g = r.arr();
+                    let g = r.arr()?;
                     if g.len() != rows * cols {
                         return Err("silu: shape".into());
                     }
@@ -370,7 +376,7 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                     let mut a = masked_arrays(&mut p, &mut r, &[rows * cols, rows * cols])?;
                     (a.remove(0), a.remove(0))
                 } else {
-                    let (g, u) = (r.arr(), r.arr());
+                    let (g, u) = (r.arr()?, r.arr()?);
                     if g.len() != rows * cols || u.len() != rows * cols {
                         return Err("swiglu: shape".into());
                     }
@@ -383,13 +389,13 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                 let sa = if masked_in {
                     masked_arrays(&mut p, &mut r, &[rows * cols])?.remove(0)
                 } else {
-                    let s = r.arr();
+                    let s = r.arr()?;
                     if s.len() != rows * cols {
                         return Err("soft_max: shape".into());
                     }
                     p.auth3(&s)
                 };
-                let masked = dec_bits(r.take((rows * cols).div_ceil(8)), rows * cols);
+                let masked = dec_bits(r.take((rows * cols).div_ceil(8))?, rows * cols);
                 if masked.chunks_exact(cols).any(|row| row.iter().all(|&m| m)) {
                     return Err("soft_max: a fully masked row".into());
                 }
@@ -436,10 +442,12 @@ impl Client {
         std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
         let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let two_plane = !cfg.iter().any(|(_, a)| a.iter().any(|x| x == "--trunc-bits" || x == "--trunc-dual" || x == "--spline-dual"));
         let mut children = Vec::new();
         for i in 0..3 {
             let mut c = Command::new(&exe);
             c.args(["--custodian", &i.to_string(), "--dir"]).arg(&dir).args(["--threads", &threads.to_string()]);
+            if !two_plane { c.arg("--allow-legacy-dnl"); }
             for (who, extra) in cfg {
                 if *who == i || *who == usize::MAX {
                     c.args(extra);
@@ -452,7 +460,10 @@ impl Client {
         for _ in 0..3 {
             let (s, _) = listener.accept().map_err(|e| e.to_string())?;
             let mut l = Link::new(s).map_err(|e| e.to_string())?;
-            let id = l.recv().map_err(|e| e.to_string())?[0] as usize;
+            let hello = l.recv().map_err(|e| e.to_string())?;
+            let [id] = hello.as_slice() else { return Err("invalid custodian hello".into()); };
+            let id = usize::from(*id);
+            if id >= links.len() || links[id].is_some() { return Err("unexpected custodian id".into()); }
             links[id] = Some(l);
         }
         let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
@@ -462,7 +473,6 @@ impl Client {
             }
         }
         let check_mac = !cfg.iter().any(|(_, a)| a.windows(2).any(|w| w[0] == "--weaken" && w[1].split(',').any(|c| c == "mac")));
-        let two_plane = !cfg.iter().any(|(_, a)| a.iter().any(|x| x == "--trunc-bits" || x == "--trunc-dual" || x == "--spline-dual"));
         Ok(Self { check_mac, two_plane, links, children, dir })
     }
 
@@ -552,7 +562,7 @@ impl Client {
     fn quit(mut self) -> Result<Vec<String>, String> {
         let mut stats = Vec::new();
         for l in self.links.iter_mut() {
-            let mut m = b"DNL2".to_vec();
+            let mut m = (if self.two_plane { b"DNL4" } else { b"DNL3" }).to_vec();
             m.push(OP_QUIT);
             m.extend_from_slice(&[0u8; 8]);
             l.send(&m).map_err(|e| e.to_string())?;

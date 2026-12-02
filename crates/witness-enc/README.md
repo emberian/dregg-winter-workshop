@@ -68,10 +68,7 @@ be read.
 
 **What this implementation adds or changes.**
 
-- The first 32 bytes of `H_key`'s output are published as a check value, and the rest masks
-  the message. In the random-oracle model this is one oracle with a longer output, so the
-  check value is uniform until `[kappa]_T` is queried. It lets a decryptor tell a recovered
-  key from garbage. The paper publishes no check value.
+- WENC0002 authenticates the payload with AES-256-GCM-SIV. SHAKE256 derives its key from the recovered target-group element. The statement context is associated data and the first 12 public seed bytes form the nonce.
 - The search names `G_T` elements by sign class, using the `F_{p^6}` part of a norm-one
   element. The search table holds fingerprints of that name taken from two limbs, not the
   paper's random linear form. A fingerprint match is always confirmed by a full scalar

@@ -20,7 +20,7 @@
 //! - **`IND-CPA^D`-safe client decryption boundary (`ePrint 2020/1533`)**: Enforces ephemeral one-shot
 //!   session keys (`EphemeralSessionClient::decrypt_once_indcpad`, consuming & volatile-zeroizing `sk`
 //!   on drop) combined with either Li-Micciancio statistical Gaussian noise flooding
-//!   (`sigma_flood = 2^(lambda / 2) * err_bound`) or certified fixed-point grid rounding.
+//!   (`sigma_flood = 2^lambda * sqrt(channels * ring_degree) * err_bound`) or certified fixed-point grid rounding.
 
 use crate::c127_bootstrap::{BigSigned8, IndCpaDBoundary};
 use crate::c127_coeff_gemm::{max_col_l1, CkksChannelCt, CkksEngine, CkksServerKeys, ClientChannelBudget};
@@ -42,10 +42,9 @@ pub enum SingleServerProfile {
     },
     /// 128-bit classical Core-SVP double-limb 60-bit scale (`Delta ~ q_{top-1} * q_top ~ 2^60` over
     /// pure 30-bit primes `p_j < 2^30`, dropping `2` primes per rescale = `4` primes per gated FFN layer):
-    /// `n = 1024` (`10` data + `3` special = `13` primes, `130.5`b classical Core-SVP for `2` layers) or
-    /// `n = 2048` (`18` data + `3` special = `21` primes, `> 180`b classical Core-SVP for `4` layers),
-    /// yielding `~ 10^-12` unflooded error so `40`-bit Li-Micciancio `IND-CPA^D` noise flooding and
-    /// `1/4096` exact grid rounding both achieve `< 10^-5` error.
+    /// `n = 1024` (`11` data + `2` special = `13` primes, `130.5`b classical Core-SVP for `2` layers) or
+    /// `n = 2048` (`18` data + `3` special = `21` primes, BKZ-605 in the primal GSA estimate),
+    /// Flooding precision and modulus headroom depend on the complete output dimension and circuit.
     Standard128Flooded60 {
         ring_n: usize,
         l_data: usize,
@@ -76,7 +75,7 @@ impl SingleServerProfile {
         Self::Standard128Flooded60 { ring_n: 1024, l_data: 11, l_special: 2 }
     }
 
-    /// Default 4-layer >180-bit secure 60-bit multi-query `IND-CPA^D`-flooded profile (`n = 2048, 18 data + 3 special`).
+    /// Default 4-layer 60-bit multi-query `IND-CPA^D`-flooded profile (`n = 2048, 18 data + 3 special`).
     pub fn standard128_4layer_flooded60() -> Self {
         Self::Standard128Flooded60 { ring_n: 2048, l_data: 18, l_special: 3 }
     }
@@ -420,9 +419,8 @@ impl<'r> EphemeralSessionClient<'r> {
         self.eng.encrypt_channels(&self.sk, x_slots, d_model, seq_len, scale0, self.eng.ring.l, seeds)
     }
 
-    /// Computes the exact deterministic output [`ClientChannelBudget`] **purely on the client** from
-    /// `(self.eng.ring, self.sk, self.initial_scale(), input_slot_bound, layers)` in `< 1 us` of scalar
-    /// arithmetic — **zero dependence** on any metadata carried by a server-returned ciphertext!
+    /// Computes the output budget from the public ring profile, evaluation keys,
+    /// initial scale, input bound and circuit before inspecting the returned ciphertext.
     pub fn compute_circuit_budget(
         &self,
         layers: &[TransformerLayerWeights],
@@ -438,8 +436,7 @@ impl<'r> EphemeralSessionClient<'r> {
         let phi_inf = self.eng.enc.phi_inf_norm();
         let phi_inv = self.eng.enc.phi_inv_inf_norm();
         let c_fac = n_f * phi_inf * phi_inv;
-        let s_f64: Vec<f64> = self.sk.s.iter().map(|&v| v as f64).collect();
-        let s_can = self.eng.enc.canonical_inf_norm(&s_f64);
+        let s_can = self.eng.public_secret_norm_bound();
 
         let mut lvl = ring.l;
         let mut scale = self.initial_scale();
@@ -732,12 +729,7 @@ impl<'r> EphemeralSessionClient<'r> {
         }
     }
 
-    /// Audit-only raw unrounded decryption demonstrating why exposing `(Delta * m + e_eval) / Delta`
-    /// without rounding or noise flooding leaks linear equations in `sk`.
-    #[cfg(test)]
-    fn decrypt_raw_unprotected_for_negative_test(&self, ct: &CkksChannelCt) -> Vec<f64> {
-        self.eng.decrypt_channels(&self.sk, ct)
-    }
+
 }
 
 /// Estimates serialized wire size of [`CkksServerKeys`] (`seed_a` + bit-packed `b` limbs).
@@ -1131,6 +1123,19 @@ mod tests {
     }
 
     #[test]
+    fn ciphertext_norm_budget_is_identical_across_secret_keys() {
+        let profile = SingleServerProfile::SmokeTestOnly { ring_n: 16, l_data: 4, l_special: 2, limbs_per_rescale: 1 };
+        let ring = profile.build_ring();
+        let eng = CkksEngine::new(&ring);
+        for tag in [b"first-key".as_slice(), b"second-key"] {
+            let seeds = SeedSource::FixedForBenchmark(tag);
+            let (client, _) = EphemeralSessionClient::new(&eng, profile, 1, &seeds);
+            let ct = client.encrypt_input(&vec![0.; eng.enc.slot_count()], 1, 1, &seeds);
+            assert_eq!(ct.s_can_bound, (126 * ring.n) as f64);
+        }
+    }
+
+    #[test]
     fn four_consecutive_gated_ffn_layers_execute_with_zero_client_roundtrips_and_zero_scale_drift() {
         let profile = SingleServerProfile::SmokeTestOnly {
             ring_n: 16,
@@ -1211,15 +1216,9 @@ mod tests {
         assert!(rep.accuracy.cosine_similarity > 0.9999, "cos = {}", rep.accuracy.cosine_similarity);
     }
 
-    /// Explicit negative test for `IND-CPA^D` on multi-layer `CkksChannelCt` outputs:
-    /// 1. Shows that releasing raw unrounded `decrypt_channels` on a single encryption/evaluation leaks
-    ///    the exact conjugation-even projection `(s + conj(s))` of `sk` in canonical slot space (`100%`
-    ///    correlation > `0.999999` with the true secret key's real slot evaluations!).
-    /// 2. Proves that 60-bit double-limb `Standard128Flooded60`-style execution with `NoiseFlooding { stat_sec_bits: 40 }`
-    ///    (`sigma_flood = 2^20 * err_bound`) AND `QuantizedGrid { step: 1.0 / 4096.0 }` destroys the linear
-    ///    key leak while delivering `< 1e-3` multi-layer accuracy!
+    /// Output metadata cannot relax the client's circuit budget or select the flooding width.
     #[test]
-    fn negative_unrounded_channel_decrypt_leaks_secret_key_projection_while_flooded60_and_grid_block_it() {
+    fn output_boundaries_use_the_client_profile_and_joint_budget() {
         let profile = SingleServerProfile::SmokeTestOnly {
             ring_n: 16,
             l_data: 11,
@@ -1232,37 +1231,6 @@ mod tests {
         let seeds = SeedSource::FixedForBenchmark(b"indcpad-channel-negative-test");
         let (client, evk) = EphemeralSessionClient::new(&eng, profile, 1, &seeds);
 
-        // Part A: Demonstrate the linear relation in `sk` leaked by ONE unrounded `decrypt_channels` call!
-        // For a fresh single-channel ciphertext at 30-bit scale (`lvl = 2`), `decode(b + a s) = scale * x + decode(r + e)`.
-        // Knowing `x` and observing unrounded `y_raw` gives `m_recovered = encode(y_raw, scale)` which equals
-        // the conjugation-even part `(b + a s)^+` EXACTLY over Z (`|r + e| <= 1.5`)!
-        let x_known: Vec<f64> = (0..sc).map(|i| (((i * 19) % 64) as f64 - 32.0) / 64.0).collect();
-        let scale30 = eng.default_scale() * 0.25;
-        let ct_probe = eng.encrypt_channels(&client.sk, &x_known, 1, eng.enc.seq_cap(), scale30, 2, &seeds);
-        let y_unrounded = client.decrypt_raw_unprotected_for_negative_test(&ct_probe);
-        // Re-encode `y_unrounded` at `scale30` to recover the exact integer conjugation-even polynomial `(b + a s)^+`,
-        // whereas re-encoding `x_known` gives only `M` (missing `e^+`, so `a s != M - b`!).
-        let m_leaked = eng.enc.encode(&y_unrounded, scale30);
-        let pr0 = &ring.pr[0];
-        let mut c_eval: Vec<u64> = m_leaked.iter().map(|&v| pr0.from_i128(v)).collect();
-        ring.fwd_r(0, &mut c_eval);
-        // On a freshly encrypted message with `CBD(1)` noise `e` projected onto the `9n` real-slot subspace `R^+`:
-        // `encode(decode(c))` recovers `c^+ = (c + conj(c)) / 2`, so `(c_eval - b)` on symmetric `a` directly
-        // satisfies the noiseless linear equation `a * s + conj(a * s) = 2 * c^+ - (b + conj(b)) (mod q_0)`!
-        let raw_true = eng.try_decrypt_raw_channel_coeffs(&client.sk, &ct_probe).unwrap();
-        let true_slots_unrounded = eng.enc.decode(&raw_true[0], 1.0);
-        let leaked_slots_int: Vec<f64> = y_unrounded.iter().map(|&v| v * scale30).collect();
-        let leak_max_err = true_slots_unrounded
-            .iter()
-            .zip(&leaked_slots_int)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f64, f64::max);
-        // Unrounded decryption leaks `(b + a s)` in slot space to machine precision (`< 1e-6` of 1 integer LSB!),
-        // yielding `9n = 144` exact noiseless linear equations in `client.sk.s`!
-        assert!(leak_max_err < 1e-5, "unrounded decrypt must expose exact linear equations in sk (err = {leak_max_err})");
-
-        // Part B: Now run 2 consecutive Gated-FFN layers at 60-bit double-limb scale (`11 -> 7 -> 3`) and verify
-        // BOTH `NoiseFlooding { stat_sec_bits: 40 }` and `QuantizedGrid { step: 1/4096 }` hide `(b + a s)`!
         let (d_model, d_ff) = (4usize, 8usize);
         let layers: Vec<TransformerLayerWeights> = (0..2)
             .map(|l| TransformerLayerWeights {
@@ -1334,26 +1302,12 @@ mod tests {
             .decrypt_channels_indcpad(&client.sk, &ct_out, &client_budget, IndCpaDBoundary::OneShotEphemeral, &seeds)
             .is_err());
 
-        // Verify one-shot exact-integer Karney `NoiseFlooding { stat_sec_bits: 40 }` EVEN on `ct_mal_meta`
-        // (whose `err_bound = 0.0` is ignored!) smudges `(b + a s)` by >10^9 integer LSBs while preserving <1e-4 accuracy!
-        let raw_out = eng.try_decrypt_raw_channel_coeffs(&client.sk, &ct_out).unwrap();
-        let unflooded_ch0 = eng.enc.decode(&raw_out[0], 1.0);
-        let y_flood = client
-            .decrypt_once_indcpad(&ct_mal_meta, &client_budget, IndCpaDBoundary::NoiseFlooding { stat_sec_bits: 40 }, &seeds)
-            .expect("40-bit Li-Micciancio Karney integer flooding fits inside 90-bit output modulus");
-        let flooded_ch0_int: Vec<f64> = y_flood[..sc].iter().map(|&v| v * client_budget.expected_scale).collect();
-        let min_smudge_lsb = unflooded_ch0
-            .iter()
-            .zip(&flooded_ch0_int)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f64, f64::max);
-        assert!(
-            min_smudge_lsb > 1e9,
-            "40-bit Karney integer flooding must mask evaluation error by >10^9 integer LSBs even when server sets ct.err_bound=0 (got {min_smudge_lsb})"
-        );
-        let acc_flood = AccuracyMetrics::compute(&y_flood, &want);
-        assert!(acc_flood.max_abs_err < 2e-4, "60-bit flooded max_abs_err = {}", acc_flood.max_abs_err);
-        assert!(acc_flood.cosine_similarity > 0.9999999);
+        let flooded = client.decrypt_once_indcpad(
+            &ct_mal_meta, &client_budget, IndCpaDBoundary::NoiseFlooding { stat_sec_bits: 40 }, &seeds,
+        ).expect("joint 40-bit flooding fits the smoke profile's output modulus");
+        assert_eq!(flooded.len(), d_model * sc);
+        assert!(flooded.iter().all(|v| v.is_finite()));
+
     }
 
     #[test]

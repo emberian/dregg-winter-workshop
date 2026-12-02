@@ -58,7 +58,7 @@ Q_TMHSS = (1 << 27) * P61
 Q5 = 251 * 241 * 239 * 233 * 229
 CMLWE_SAMPLE_CAP = 1 << 16
 PT6_SINGLE_KEY_ROW_CAP = 1 << 24  # crates/dark-pouw/src/subring_ct_pt.rs: entries SeededPt6ActCt::encrypt may produce per key
-PT6_JOINT_KEY_ROW_CAP = 1 << 40  # same file: entries the 3-custodian encryption may produce per joint key
+PT6_JOINT_KEY_ROW_CAP = 1 << 24  # same file: entries the 3-custodian encryption may produce per joint key
 TM_SECRET_ROW_CAP = 1 << 24  # validation/src/custody.rs: rows one connector secret may encrypt
 
 # Per-custodian share distributions (exact pmfs) and what each view leaves the attacker.

@@ -40,7 +40,7 @@ pub enum IndCpaDBoundary {
     /// `0.25 * step * expected_scale`.
     QuantizedGrid { step: f64 },
     /// Li-Micciancio statistical noise flooding over exact integers `Z`: samples exact integer discrete
-    /// Gaussian noise `D_{Z, s}` (`s = 2^ceil(log2(2^(stat_sec_bits / 2) * client_err_bound))`) via
+    /// Gaussian noise `D_{Z, s}` (`s = 2^ceil(log2(2^stat_sec_bits * sqrt(total_exposed_coeffs) * client_err_bound))`) via
     /// Karney's floating-point-free dyadic algorithm and adds it directly to the exact multi-limb integer
     /// Garner CRT reconstruction **before** any `f64` conversion (preventing `>53`-bit IEEE-754 mantissa
     /// low-bit truncation leaks!).
@@ -438,20 +438,44 @@ pub(crate) fn sample_discrete_gaussian_dyadic(st: &mut FieldStream, log2_s: u32)
     }
 }
 
-/// Computes `log2_s = ceil(log2(2^(stat_sec_bits / 2) * max(client_err_bound, 1.0)))` so `2^log2_s >= sigma_flood`.
-pub(crate) fn dyadic_flood_log2_s(stat_sec_bits: u32, client_coeff_err_bound: f64) -> Result<(u32, f64), String> {
+/// Computes `log2_s = ceil(log2(2^stat_sec_bits * sqrt(total_exposed_coeffs) * client_err_bound))` so `2^log2_s >= sigma_flood`.
+pub(crate) fn dyadic_flood_log2_s(stat_sec_bits: u32, total_exposed_coeffs: usize, client_coeff_err_bound: f64) -> Result<(u32, f64), String> {
     if stat_sec_bits == 0 || stat_sec_bits > 128 {
         return Err(format!("stat_sec_bits {stat_sec_bits} must be in 1..=128"));
     }
     if !client_coeff_err_bound.is_finite() || client_coeff_err_bound < 0.0 {
         return Err("invalid client_coeff_err_bound".into());
     }
-    let log2_target = 0.5 * (stat_sec_bits as f64) + client_coeff_err_bound.max(1.0).log2();
-    let log2_s = log2_target.ceil().max(0.0) as u32;
+    if total_exposed_coeffs == 0 {
+        return Err("empty flooding vector".into());
+    }
+    let log2_target = stat_sec_bits as f64 + 0.5 * (total_exposed_coeffs as f64).log2() + client_coeff_err_bound.log2();
+    let mut log2_s = log2_target.ceil().max(0.0) as u32;
+    // Near an integer, log2 can round down to that integer. Equality with a
+    // power of two is exact only for a dyadic power times a power-of-four count.
+    let bound_bits = client_coeff_err_bound.to_bits();
+    let exact_power = if client_coeff_err_bound.is_normal() {
+        bound_bits & ((1u64 << 52) - 1) == 0
+    } else {
+        bound_bits.is_power_of_two()
+    };
+    if log2_target >= 0.0 && log2_target == log2_target.floor()
+        && !(exact_power && total_exposed_coeffs.is_power_of_two() && total_exposed_coeffs.trailing_zeros() % 2 == 0)
+    { log2_s += 1; }
     if log2_s > 118 {
         return Err(format!("required flooding log2_s = {log2_s} exceeds 118-bit sampler limit"));
     }
     Ok((log2_s, 2f64.powi(log2_s as i32)))
+}
+
+#[cfg(test)]
+#[test]
+fn flooding_covers_the_joint_coefficient_vector() {
+    assert_eq!(dyadic_flood_log2_s(32, 1, 8.0).unwrap().0, 35);
+    assert_eq!(dyadic_flood_log2_s(32, 64 * 18432, 8.0).unwrap().0, 46);
+    assert_eq!(dyadic_flood_log2_s(64, 1, 1.0f64.next_up()).unwrap().0, 65);
+    assert!(dyadic_flood_log2_s(118, 4, 1.0).is_err());
+    assert!(dyadic_flood_log2_s(32, 0, 1.0).is_err());
 }
 
 /// Generates `count` distinct primes `p < 2^30` with `p = 1 mod 127 * 2n`, largest first, excluding `exclude`.
@@ -879,7 +903,7 @@ impl<'r> RnsRescaler<'r> {
                     .collect())
             }
             IndCpaDBoundary::NoiseFlooding { stat_sec_bits } => {
-                let (log2_s, s_f64) = dyadic_flood_log2_s(stat_sec_bits, client_budget.coeff_err_bound)?;
+                let (log2_s, s_f64) = dyadic_flood_log2_s(stat_sec_bits, self.ring.rlen(), client_budget.coeff_err_bound)?;
                 let lq_half = self.ring.log2_q(client_budget.expected_level) - 1.0;
                 let flooded_bound = client_budget.total_coeff_bound() + 8.0 * s_f64;
                 if !flooded_bound.is_finite() || flooded_bound.log2() >= lq_half {

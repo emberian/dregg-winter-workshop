@@ -14,9 +14,12 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub const MAX_FRAME: usize = 64 << 20;
+
 /// Write an 8-byte little-endian length prefix followed by `payload` using `write_vectored` (1 syscall in the common
 /// case, handling partial writes and `EINTR`).
 fn write_framed(w: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
+    if payload.len() > MAX_FRAME { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "oversized frame")); }
     let hdr = (payload.len() as u64).to_le_bytes();
     let total = 8 + payload.len();
     let mut off = 0usize;
@@ -76,7 +79,9 @@ impl Link {
     pub fn recv(&mut self) -> std::io::Result<Vec<u8>> {
         let mut l = [0u8; 8];
         self.r.read_exact(&mut l)?;
-        let n = u64::from_le_bytes(l) as usize;
+        let len = u64::from_le_bytes(l);
+        if len > MAX_FRAME as u64 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversized frame")); }
+        let n = len as usize;
         let mut buf = vec![0u8; n];
         self.r.read_exact(&mut buf)?;
         self.recv += 8 + n as u64;
@@ -222,7 +227,11 @@ impl Mesh {
         for _ in id + 1..3 {
             let (s, _) = peer_l.accept()?;
             let mut l = Link::new(s)?;
-            let j = l.recv()?[0] as usize;
+            let peer = l.recv()?;
+            if peer.len() != 1 || peer[0] as usize <= id || peer[0] >= 3 || peers[peer[0] as usize].is_some() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid peer id"));
+            }
+            let j = peer[0] as usize;
             peers[j] = Some(l);
         }
         let mut writers: [Option<PeerWriter>; 3] = [None, None, None];
@@ -289,13 +298,7 @@ impl Mesh {
         let mut out: [Option<Vec<u8>>; 3] = [None, None, None];
         for &j in recv_from {
             let link = self.peers[j].as_mut().expect("missing peer link");
-            let mut l = [0u8; 8];
-            link.r.read_exact(&mut l).unwrap_or_else(|e| panic!("custodian {id}: read from {j}: {e}"));
-            let n = u64::from_le_bytes(l) as usize;
-            let mut buf = vec![0u8; n];
-            link.r.read_exact(&mut buf).expect("peer read");
-            link.recv += 8 + n as u64;
-            out[j] = Some(buf);
+            out[j] = Some(link.recv().unwrap_or_else(|e| panic!("custodian {id}: read from {j}: {e}")));
         }
         for j in 0..3 {
             if dispatched[j] {

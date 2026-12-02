@@ -194,6 +194,30 @@ struct Chal {
 }
 
 impl Chal {
+    /// Independent quadratic-extension weights for every bucket and MAC
+    /// coordinate. Evaluate affine representatives at 0, 1 and -1. The
+    /// quadratic identities hold in the extension if all three evaluations
+    /// vanish, since interpolation determines every coefficient.
+    fn extension_views<F: Fld>(st: &mut Stream, kb: usize, l: usize) -> [Self; 4] {
+        let len = kb + l * kb + 4;
+        let base = F::rands(st, len);
+        let imag = F::rands(st, len);
+        // An independent fourth evaluation also covers the degree-two root bound.
+        let extra = F::rands(st, len);
+        std::array::from_fn(|view| {
+            let at = |i: usize| match view {
+                0 => base[i],
+                1 => F::add(base[i], imag[i]),
+                2 => F::sub(base[i], imag[i]),
+                _ => extra[i],
+            };
+            let pw: Vec<_> = (0..kb).map(at).collect();
+            let pw2 = pw.iter().map(|&x| F::mul(x, x)).collect();
+            let end = kb + l * kb;
+            Self { pw, pw2, xp: (kb..end).map(at).collect(), lam: [0, at(end), at(end+1)], g1: at(end+2), s: at(end+3) }
+        })
+    }
+
     fn draw<F: Fld>(st: &mut Stream, kb: usize, l: usize) -> Self {
         let (chi, chi2, lam1, lam2, g1, s) = (F::rand(st), F::rand(st), F::rand(st), F::rand(st), F::rand(st), F::rand(st));
         let powers = |x: u64, len: usize| -> Vec<u64> {
@@ -1645,10 +1669,11 @@ impl Party {
         };
         let coef_p: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| t.c.iter().map(|col| pad_col(col, false)).collect()).collect();
         let coef_q: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| t.c.iter().map(|col| pad_col(col, true)).collect()).collect();
-        let nd = n * nbit + 1;
+        const VIEWS: usize = 4;
+        let nd = n * nbit + VIEWS;
 
         let zero_chal = || Chal { pw: vec![], pw2: vec![], xp: vec![], lam: [0; 3], g1: 0, s: 0 };
-        let (y, dealt, sc, chp, chq, zhi_wire, flag) = if me == d {
+        let (dealt, views, zhi_wire) = if me == d {
             let mut el: Vec<DealtElem> = (0..n).map(|i| decompose(av[i], bv[i], fb, kb_dpf, hint)).collect();
             self.dealer_deviations(&mut el, &av, &bv, fb, kb_dpf);
             let blend_as_two = lbits == 0 && self.tamper.as_deref() == Some("rs_blend") && !self.tamper_fired;
@@ -1718,10 +1743,10 @@ impl Party {
                     vals.extend(bits.iter().map(|&t| if q { FQ::from_i128(t) } else { FP::from_i128(t) }));
                 }
                 if q {
-                    vals.extend(FQ::rands(&mut own, 1));
+                    vals.extend(FQ::rands(&mut own, VIEWS));
                     self.deal2_dealer_ext2::<FQ>(b, a, c, &vals, &mut off);
                 } else {
-                    vals.extend(FP::rands(&mut own, 1));
+                    vals.extend(FP::rands(&mut own, VIEWS));
                     self.deal2_dealer_ext2::<FP>(b, a, c, &vals, &mut off);
                 }
             }
@@ -1730,7 +1755,8 @@ impl Party {
             to_a.extend(enc_u64(&off));
             self.net.exchange(vec![(a, to_a), (b, cws)], &[], Traffic::Offline);
             self.open2_ext2(d, &xhat);
-            (Au2Ext::zeros(n), Au2Ext::zeros(nd), vec![Au2Ext::zeros(n); 12], zero_chal(), zero_chal(), Au2Ext::zeros(n), Au2Ext::zeros(n))
+            let views = std::array::from_fn::<_, VIEWS, _>(|_| (vec![Au2Ext::zeros(n); 14], zero_chal(), zero_chal()));
+            (Au2Ext::zeros(nd), views, Au2Ext::zeros(n))
         } else {
             let lead = me == a;
             let other = if lead { b } else { a };
@@ -1771,7 +1797,7 @@ impl Party {
             }
             let zhi_wire = self.add_pair_public_ext2(d, &Au2Ext::zeros(n), &zhis);
             let mut chs = Stream::new(&self.pair[other], "rs2e/chal", c);
-            let (chp, chq) = (Chal::draw::<FP>(&mut chs, kb_dpf, l), Chal::draw::<FQ>(&mut chs, kb_dpf, l));
+            let (chp, chq) = (Chal::extension_views::<FP>(&mut chs, kb_dpf, l), Chal::extension_views::<FQ>(&mut chs, kb_dpf, l));
             let party_bit = if lead { 0u8 } else { 1u8 };
             let roots: Vec<[u8; 16]> = {
                 let pd = self.pair[d];
@@ -1784,7 +1810,7 @@ impl Party {
             };
             let (kdp0, kdq0, kdp1, kdq1) = (self.dk[d], self.dk_q[d], self.dk1[d], self.dk1_q[d]);
             let g = &self.ggm;
-            let res: Vec<Vec<[[(u64, u64, u64); 14]; 2]>> = par_map(chunks, |chn| {
+            let res: Vec<Vec<[[[(u64, u64, u64); 14]; 2]; VIEWS]>> = par_map(chunks, |chn| {
                 let mut scr = Vdpf2Scratch::new();
                 let (mut fp_, mut fq_) = (vec![0u64; kb_dpf * 3 * l], vec![0u64; kb_dpf * 3 * l]);
                 (chn * CH..((chn + 1) * CH).min(n))
@@ -1797,100 +1823,115 @@ impl Party {
                         let hat = hats[i];
                         let top = (hat >> fb) as usize;
                         let hl = hat & ((1u64 << fb) - 1);
-                        [
-                            key_forms_ext2::<FP>(&fp_, kb_dpf, kb, l, &coef_p[ti], top, hl, &chp, kdp0, kdp1, flag_cut),
-                            key_forms_ext2::<FQ>(&fq_, kb_dpf, kb, l, &coef_q[ti], top, hl, &chq, kdq0, kdq1, flag_cut),
-                        ]
+                        std::array::from_fn(|trial| [
+                            key_forms_ext2::<FP>(&fp_, kb_dpf, kb, l, &coef_p[ti], top, hl, &chp[trial], kdp0, kdp1, flag_cut),
+                            key_forms_ext2::<FQ>(&fq_, kb_dpf, kb, l, &coef_q[ti], top, hl, &chq[trial], kdq0, kdq1, flag_cut),
+                        ])
                     })
                     .collect()
             });
-            let res: Vec<[[(u64, u64, u64); 14]; 2]> = res.into_iter().flatten().collect();
-            let col = |k: usize| Au2Ext {
-                p: Au { v: res.iter().map(|r| r[0][k].0).collect(), m: res.iter().map(|r| r[0][k].1).collect() },
-                q: Au { v: res.iter().map(|r| r[1][k].0).collect(), m: res.iter().map(|r| r[1][k].1).collect() },
-                p_m1: res.iter().map(|r| r[0][k].2).collect(),
-                q_m1: res.iter().map(|r| r[1][k].2).collect(),
-            };
-            (col(0), dealt, (1..13).map(col).collect(), chp, chq, zhi_wire, col(13))
+            let res: Vec<_> = res.into_iter().flatten().collect();
+            let mut challenges = chp.into_iter().zip(chq);
+            let views = std::array::from_fn(|trial| {
+                let forms = (0..14).map(|k| Au2Ext {
+                    p: Au { v: res.iter().map(|r| r[trial][0][k].0).collect(), m: res.iter().map(|r| r[trial][0][k].1).collect() },
+                    q: Au { v: res.iter().map(|r| r[trial][1][k].0).collect(), m: res.iter().map(|r| r[trial][1][k].1).collect() },
+                    p_m1: res.iter().map(|r| r[trial][0][k].2).collect(),
+                    q_m1: res.iter().map(|r| r[trial][1][k].2).collect(),
+                }).collect();
+                let (cp, cq) = challenges.next().unwrap();
+                (forms, cp, cq)
+            });
+            (dealt, views, zhi_wire)
         };
+        let y = views[0].0[0].clone();
+        let flag = views[0].0[13].clone();
         let bits = part2_ext(&dealt, 0..n * nbit);
-        let rho = part2_ext(&dealt, n * nbit..nd);
+
         let tested = self.checks.bind;
 
-        let (gxp, gxq) = if me == d {
-            (vec![0; n], vec![0; n])
-        } else {
-            let other = if me == a { b } else { a };
-            let mut st = Stream::new(&self.pair[other], "rs2e/xcoin", c);
-            coins(&mut st, n)
-        };
-        let bk = self.checks.mac;
-        self.checks.mac = bk && tested;
-        self.open_pair2_ext2(d, &comb2_ext(&sc[0], &gxp, &gxq).add(&rho));
-        self.checks.mac = bk;
+        for (trial, (forms, chp, chq)) in views.into_iter().enumerate() {
+            let sc = &forms[1..13];
+            let offset = n * nbit + trial;
+            let rho = part2_ext(&dealt, offset..offset+1);
+            let (gxp, gxq) = if me == d {
+                (vec![0; n], vec![0; n])
+            } else {
+                let other = if me == a { b } else { a };
+                let mut st = Stream::new(&self.pair[other], ["rs2e/xcoin/0", "rs2e/xcoin/1", "rs2e/xcoin/2", "rs2e/xcoin/3"][trial], c);
+                coins(&mut st, n)
+            };
+            let bk = self.checks.mac;
+            self.checks.mac = bk && tested;
+            self.open_pair2_ext2(d, &comb2_ext(&sc[0], &gxp, &gxq).add(&rho));
+            self.checks.mac = bk;
 
-        let (sbits, rlow, cbit) = if fb == 0 {
-            (Au2Ext::zeros(n), Au2Ext::zeros(n), Au2Ext::zeros(n))
-        } else {
-            (bit_comb_ext(&bits, nbit, 0, fb + 1), bit_comb_ext(&bits, nbit, 0, fb), bit_comb_ext(&bits, nbit, fb, fb + 1))
-        };
-        let (a0, b0, c0, ii, al, cl, c1, c2) = (&sc[1], &sc[2], &sc[3], &sc[4], &sc[5], &sc[6], &sc[7], &sc[8]);
-        let (u0_zero, g_wrap, g_guard) = (&sc[9], &sc[10], &sc[11]);
-        let rprime = pv_top.add(&cbit);
-        let c2bit = if hint { bit_comb_ext(&bits, nbit, nbit - 1, nbit) } else { Au2Ext::zeros(n) };
-        let ir = if hint { ii.add(&sub2_ext(&rprime, &scale_int_ext(&c2bit, kb_dpf as i128))) } else { ii.add(&rprime) };
+            let (sbits, rlow, cbit) = if fb == 0 {
+                (Au2Ext::zeros(n), Au2Ext::zeros(n), Au2Ext::zeros(n))
+            } else {
+                (bit_comb_ext(&bits, nbit, 0, fb + 1), bit_comb_ext(&bits, nbit, 0, fb), bit_comb_ext(&bits, nbit, fb, fb + 1))
+            };
+            let (a0, b0, c0, ii, al, cl, c1, c2) = (&sc[1], &sc[2], &sc[3], &sc[4], &sc[5], &sc[6], &sc[7], &sc[8]);
+            let (u0_zero, g_wrap, g_guard) = (&sc[9], &sc[10], &sc[11]);
+            let rprime = pv_top.add(&cbit);
+            let c2bit = if hint { bit_comb_ext(&bits, nbit, nbit - 1, nbit) } else { Au2Ext::zeros(n) };
+            let ir = if hint { ii.add(&sub2_ext(&rprime, &scale_int_ext(&c2bit, kb_dpf as i128))) } else { ii.add(&rprime) };
 
-        if !hint {
-            self.poly_check2_ext2(&ir, &[0, kb_dpf as i64, 2 * kb_dpf as i64], (d + 2) % 3, "rs_point_tuple", tested);
-        }
-
-        let mut bt = BatchExt::default();
-        if self.checks.bits && nbit > 0 {
-            let base = bt.term(&scale_int_ext(&bits, -1));
-            bt.square(&bits, base, 1);
-            self.bit_checked += n as u64;
-        }
-        if tested {
-            let base = bt.term(&scale_int_ext(b0, -1));
-            bt.square(a0, base, 1);
-            if l > 1 {
-                let base = bt.term(&scale_int_ext(al, 4));
-                bt.square(&cl.add(a0), base, -1);
-                bt.square(&sub2_ext(cl, a0), base, 1);
+            if !hint {
+                self.poly_check2_ext2(&ir, &[0, kb_dpf as i64, 2 * kb_dpf as i64], (d + 2) % 3, "rs_point_tuple", tested);
             }
-            bt.term(&self.add_const2_ext2(c0, -1));
-            if hint {
-                bt.term(&self.add_const2_ext2(&ir.add(&scale_int_ext(u0_zero, kb_dpf as i128)), -(kb_dpf as i128)));
+
+            let mut bt = BatchExt::default();
+            if self.checks.bits && nbit > 0 {
+                let base = bt.term(&scale_int_ext(&bits, -1));
+                bt.square(&bits, base, 1);
+                self.bit_checked += n as u64;
             }
-            if l > 1 {
-                let mut t5 = scale2_ext(&sub2_ext(c1, &rlow), chp.g1, chq.g1);
-                if l == 3 {
-                    let s2 = (FP::mul(chp.s, chp.s), FQ::mul(chq.s, chq.s));
-                    t5 = t5.add(&scale2_ext(c2, s2.0, s2.1));
+            if tested {
+                let base = bt.term(&scale_int_ext(b0, -1));
+                bt.square(a0, base, 1);
+                if l > 1 {
+                    let base = bt.term(&scale_int_ext(al, 4));
+                    bt.square(&cl.add(a0), base, -1);
+                    bt.square(&sub2_ext(cl, a0), base, 1);
                 }
-                let base = bt.term(&t5);
-                if l == 3 {
-                    bt.square(&scale2_ext(&rlow, chp.s, chq.s), base, -1);
-                }
-            }
-            if fb > 0 {
-                bt.term(&sub2_ext(&sbits, &pv_low));
-            }
-            if self.checks.range {
-                bt.term(g_guard);
+                bt.term(&self.add_const2_ext2(c0, -1));
                 if hint {
-                    let w_wire = sub2_ext(&sub2_ext(&zhi_wire, &pv_qhi), &c2bit);
-                    bt.term(&sub2_ext(&w_wire, g_wrap));
+                    bt.term(&self.add_const2_ext2(&ir.add(&scale_int_ext(u0_zero, kb_dpf as i128)), -(kb_dpf as i128)));
+                }
+                if l > 1 {
+                    let mut t5 = scale2_ext(&sub2_ext(c1, &rlow), chp.g1, chq.g1);
+                    if l == 3 {
+                        let s2 = (FP::mul(chp.s, chp.s), FQ::mul(chq.s, chq.s));
+                        t5 = t5.add(&scale2_ext(c2, s2.0, s2.1));
+                    }
+                    let base = bt.term(&t5);
+                    if l == 3 {
+                        bt.square(&scale2_ext(&rlow, chp.s, chq.s), base, -1);
+                    }
+                }
+                if fb > 0 {
+                    bt.term(&sub2_ext(&sbits, &pv_low));
+                }
+                if self.checks.range {
+                    bt.term(g_guard);
+                    if hint {
+                        let w_wire = sub2_ext(&sub2_ext(&zhi_wire, &pv_qhi), &c2bit);
+                        bt.term(&sub2_ext(&w_wire, g_wrap));
+                    }
                 }
             }
-        }
-        if bt.lin.len() > 0 {
-            let known = if self.checks.bits { n * nbit } else { 0 };
-            let kv = (me == d && known > 0).then(|| (FP::rands(&mut self.ps(b, "rs2e/deal/p", c), known), FQ::rands(&mut self.ps(b, "rs2e/deal/q", c), known)));
-            if me == d && known > 0 && self.tamper.as_deref() == Some("rs_batch_open") {
-                bt.open_tamper = (0..n).flat_map(|i| decompose(av[i], bv[i], fb, kb_dpf, hint).bits_p.into_iter().enumerate().map(move |(k, v)| (i * nbit + k, v))).find(|&(_, v)| v == 1).map(|(j, _)| j);
+            if bt.lin.len() > 0 {
+                let known = if self.checks.bits { n * nbit } else { 0 };
+                let kv = (me == d && known > 0).then(|| (FP::rands(&mut self.ps(b, "rs2e/deal/p", c), known), FQ::rands(&mut self.ps(b, "rs2e/deal/q", c), known)));
+                if me == d && known > 0 && self.tamper.as_deref() == Some("rs_batch_open") {
+                    bt.open_tamper = (0..n).flat_map(|i| decompose(av[i], bv[i], fb, kb_dpf, hint).bits_p.into_iter().enumerate().map(move |(k, v)| (i * nbit + k, v))).find(|&(_, v)| v == 1).map(|(j, _)| j);
+                }
+                // A linear combination of base values by an extension vector has
+                // two base coordinates. Check both with fresh square masks.
+                self.batch_zero2_ext2(&bt, (d + 2) % 3, known, kv.clone());
+                self.batch_zero2_ext2(&bt, (d + 2) % 3, known, kv);
             }
-            self.batch_zero2_ext2(&bt, (d + 2) % 3, known, kv);
         }
         self.spline_bound += n as u64;
         self.rns_stat_dist += n as f64 * 2f64.powi(vb as i32 + 1 - MASK_BITS as i32);

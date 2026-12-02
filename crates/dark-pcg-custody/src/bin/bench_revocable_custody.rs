@@ -65,12 +65,12 @@ fn scenario(owner: &mut Owner, rng: &mut OsEntropy, d: usize, realm_a: u64, real
     let proof = owner.revoke(realm_a, TARGET)?;
     let revoke_ms = ms(t);
     let t = Instant::now();
-    let proof_ok = proof.verify();
+    let proof_ok = proof.check_unsigned_algebra();
     let verify_us = t.elapsed().as_secs_f64() * 1e6;
-    let zero_rejected = !RevocationProof::from_bytes(&[0u8; REVOCATION_PROOF_BYTES]).unwrap().verify();
+    let zero_rejected = !RevocationProof::from_bytes(&[0u8; REVOCATION_PROOF_BYTES]).unwrap().check_unsigned_algebra();
     let mut raw = proof.to_bytes();
     raw[20] ^= 1;
-    let rejects_rejected = RevocationProof::from_bytes(&raw).map_or(true, |p| !p.verify()) && zero_rejected;
+    let rejects_rejected = RevocationProof::from_bytes(&raw).map_or(true, |p| !p.check_unsigned_algebra()) && zero_rejected;
 
     let t = Instant::now();
     let after = owner.query(realm_a, &probe)?.expect("MAC check");

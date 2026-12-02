@@ -395,7 +395,6 @@ fn run_scenario(exe: &Path, a: &Args) -> Outcome {
                 .args(["--custodian", &id.to_string(), "--dir", dir.to_str().unwrap()])
                 .args(["--k", &a.k.to_string(), "--n", &a.n.to_string(), "--t", &a.t.to_string(), "--threads", &a.threads.to_string()])
                 .args(["--weaken", &a.weaken, "--deviate", &a.deviate])
-                .env("DSIG_THREADS", a.threads.to_string())
                 .spawn()
                 .expect("spawn custodian")
         })

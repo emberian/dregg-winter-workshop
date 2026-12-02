@@ -5,7 +5,7 @@
 //! crate's own (it is not the format of any other implementation):
 //!
 //! ```text
-//! header   magic, context digest, seed, K^alpha = [alpha kappa]_T, check, message length,
+//! header   magic, context digest, seed, K^alpha = [alpha kappa]_T, authentication tag, message length,
 //!          masked message
 //! G1       for each left leg k1: F^{k1}_i first coordinates (i = 0..=N), then second
 //!          quotient powers P^quo_k (k < Delta); remainder powers P^rem_k (k < Delta', nu !| k)
@@ -16,22 +16,20 @@
 //!          of TIE, then the cross bases of CROSS
 //! ```
 //!
-//! The key oracle `H_key` is SHAKE256 over the compressed `[kappa]_T`; its first 32 output
-//! bytes are published as a check value and the rest mask the message. In the random-oracle
-//! model this is one oracle with a longer output, so the check reveals nothing until
-//! `[kappa]_T` is queried, and it lets a decryptor tell a recovered key from garbage.
+//! The payload uses AES-256-GCM-SIV with the statement context as associated data.
 
+use aes_gcm_siv::{aead::{AeadInPlace, KeyInit}, Aes256GcmSiv, Nonce, Tag};
 use crate::bqs::Bqs;
 use crate::forms::{self, CROSS, TIE};
 use crate::params::{Layout, Params};
 use crate::qap::{self, Division};
 use crate::search::{self, Gt, SearchStats};
 use anyhow::{ensure, Result};
-use ark_bn254::{Bn254, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use ark_bn254::{Bn254, Fq12, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_ec::pairing::Pairing;
 use ark_ec::scalar_mul::BatchMulPreprocessing;
 use ark_ec::{AffineRepr, CurveGroup, PrimeGroup, VariableBaseMSM};
-use ark_ff::{Field, One, UniformRand, Zero};
+use ark_ff::{Field, One, PrimeField, UniformRand, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Compress, Validate};
 use rand::{CryptoRng, Rng, RngCore};
 use rayon::prelude::*;
@@ -41,9 +39,9 @@ use sha3::Shake256;
 use std::io::{Read, Write};
 use std::time::Instant;
 
-pub const MAGIC: &[u8; 8] = b"WENC0001";
-/// Magic, context, seed, `K^alpha`, check value, message length.
-pub const HEADER_BYTES: usize = 8 + 32 + 32 + 384 + 32 + 8;
+pub const MAGIC: &[u8; 8] = b"WENC0002";
+/// Magic, context, seed, `K^alpha`, authentication tag, message length.
+pub const HEADER_BYTES: usize = 8 + 32 + 32 + 384 + 16 + 8;
 pub const MAX_MESSAGE: usize = 1 << 20;
 const BATCH: usize = 1 << 14;
 
@@ -57,24 +55,21 @@ fn params_bytes(p: &Params) -> Vec<u8> {
 /// The digest a ciphertext binds to: the statement, the parameters and the message length.
 pub fn context(s: &Bqs, p: &Params, message_len: usize) -> [u8; 32] {
     let mut h = Sha256::new();
-    Digest::update(&mut h, b"witness-enc/v1/context\0");
+    Digest::update(&mut h, b"witness-enc/v2/context\0");
     Digest::update(&mut h, s.digest());
     Digest::update(&mut h, params_bytes(p));
     Digest::update(&mut h, (message_len as u64).to_le_bytes());
     h.finalize().into()
 }
 
-/// `H_key([kappa]_T)`: 32 check bytes, then `len` mask bytes.
-fn key_stream(k: &Gt, len: usize) -> ([u8; 32], Vec<u8>) {
+/// Derive the per-ciphertext AEAD key from the recovered target group element.
+fn payload_cipher(k: &Gt) -> Aes256GcmSiv {
     let mut h = Shake256::default();
-    h.update(b"witness-enc/v1/H_key\0");
+    h.update(b"witness-enc/v2/aes-256-gcm-siv");
     h.update(&search::gt_bytes(k));
-    let mut x = h.finalize_xof();
-    let mut check = [0u8; 32];
-    XofReader::read(&mut x, &mut check);
-    let mut mask = vec![0u8; len];
-    XofReader::read(&mut x, &mut mask);
-    (check, mask)
+    let mut key = [0; 32];
+    XofReader::read(&mut h.finalize_xof(), &mut key);
+    Aes256GcmSiv::new((&key).into())
 }
 
 /// `1, x, x^2, ..., x^(n-1)`.
@@ -221,14 +216,16 @@ fn encrypt_with<W: Write>(
     let zv = forms::evaluations(&seed, n_unk, p, [-ups * omega.inverse().unwrap(), -ups, -omega * ups]);
 
     let key = Gt::generator() * kappa;
-    let (check, mask) = key_stream(&key, message.len());
+    let ctx = context(s, p, message.len());
+    let mut masked = message.to_vec();
+    let tag = payload_cipher(&key).encrypt_in_place_detached(Nonce::from_slice(&seed[..12]), &ctx, &mut masked)
+        .map_err(|_| anyhow::anyhow!("payload encryption failed"))?;
     out.write_all(MAGIC)?;
-    out.write_all(&context(s, p, message.len()))?;
+    out.write_all(&ctx)?;
     out.write_all(&seed)?;
     (Gt::generator() * (alpha * kappa)).serialize_compressed(&mut *out)?;
-    out.write_all(&check)?;
+    out.write_all(&tag)?;
     out.write_all(&(message.len() as u64).to_le_bytes())?;
-    let masked: Vec<u8> = message.iter().zip(&mask).map(|(m, k)| m ^ k).collect();
     out.write_all(&masked)?;
 
     let count = 2 * (n_unk + 1);
@@ -411,10 +408,10 @@ pub struct DecryptReport {
 
 /// The outcome of a decryption attempt.
 pub enum Outcome {
-    /// The key was recovered and its check value matched.
+    /// The recovered key authenticated the message and its associated context.
     Message(Vec<u8>),
     /// The ciphertext did not open: no integer within the search bound fits, the recovered key
-    /// fails its check value, or `xi_key(w) = 0`. These are not told apart, so the outcome of
+    /// fails to authenticate the payload, or `xi_key(w) = 0`. These are not told apart, so the outcome of
     /// decrypting an untrusted ciphertext with a witness carries one bit, not three.
     Refused,
 }
@@ -511,14 +508,17 @@ fn decrypt_inner(
     let v = if opts.validate_points { Validate::Yes } else { Validate::No };
     let mut magic = [0u8; 8];
     input.read_exact(&mut magic)?;
-    ensure!(&magic == MAGIC, "not a witness-enc v1 ciphertext");
+    ensure!(&magic == MAGIC, "not a witness-enc v2 ciphertext");
     let mut ctx = [0u8; 32];
     input.read_exact(&mut ctx)?;
     let mut seed = [0u8; 32];
     input.read_exact(&mut seed)?;
     let k_alpha = Gt::deserialize_compressed(&mut *input)?;
-    let mut check = [0u8; 32];
-    input.read_exact(&mut check)?;
+    if opts.validate_points {
+        ensure!(k_alpha.0.pow(Fr::MODULUS) == Fq12::one(), "target element outside prime-order subgroup");
+    }
+    let mut tag = [0; 16];
+    input.read_exact(&mut tag)?;
     let mut len = [0u8; 8];
     input.read_exact(&mut len)?;
     let len = u64::from_le_bytes(len) as usize;
@@ -643,9 +643,8 @@ fn decrypt_inner(
     rep.seconds_search = t2.elapsed().as_secs_f64();
     let Some(t) = t else { return Ok((Outcome::Refused, rep)) };
     let key = (lam - psi * search::signed(c_w + t)) * xi_key.inverse().unwrap();
-    let (chk, mask) = key_stream(&key, len);
-    if chk != check {
+    if payload_cipher(&key).decrypt_in_place_detached(Nonce::from_slice(&seed[..12]), &ctx, &mut masked, Tag::from_slice(&tag)).is_err() {
         return Ok((Outcome::Refused, rep));
     }
-    Ok((Outcome::Message(masked.iter().zip(&mask).map(|(m, k)| m ^ k).collect()), rep))
+    Ok((Outcome::Message(masked), rep))
 }

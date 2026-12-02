@@ -14,10 +14,9 @@ import Hfhss.DeepSoundness
      root of `X^5 - X - 5` in `K`, and `ev_U` sends `u_2 (X^{p^2} - X) = 1` to
      `u_2(U) (U^{p^2} - U) = 1`, contradicting `U^{p^2} = U` in `K`.
    All ring algebra runs through a `Lean.Grind.CommRing` structure built from `FinFieldSpec`.
-2. **Silent PCG homomorphism**: the sparse Ring-LPN expansion `x(e) = Σ_k a_k e_k` is additive
-   and scalar-linear in the noise (MAC'd noise expands to MAC'd output), and the replicated
-   (CNF) ownership rule of `crates/dark-pcg-custody/src/silent_pcg.rs` assembles additive shares
-   of `x`, `α x` and `x y` whose sums are exact.
+2. The historical four-polynomial Ring-LPN expansion is additive and scalar-linear.
+   The deployed custody implementation expands pairwise seeds with TurboSHAKE256.
+   The replicated ownership identities below describe how those additive shares reconstruct.
 3. **Revocable custody**: revocation (`agg - t*` plus a zero-sharing refresh) reconstructs to
    the sum over the remaining episodes, i.e. exactly the fresh enrollment without the target,
    and zero-sharing refresh is uniform: between any two sharings of the same value there is
@@ -468,7 +467,7 @@ section Pcg
 variable {R : Type} [CommRing R]
 
 /-- Dual Ring-LPN expansion with `c = 4` compression polynomials and `a_0 = 1`
-    (`PublicParams::expand_noise`). -/
+    in the historical polynomial model. -/
 def lpnExpand (a1 a2 a3 : R) (e : Fin 4 → R) : R :=
   e 0 + a1 * e 1 + a2 * e 2 + a3 * e 3
 

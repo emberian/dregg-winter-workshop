@@ -30,7 +30,7 @@ use dark_pouw::bonsai_ternary_pouw::{IntWeight, Mlwe5Ct, DEC5_FAIL_LOG2_MAX, SAM
 use dark_pouw::par::par_chunks_mut;
 use dark_pouw::proof_freivalds::{signed_operand_digest, Settled, SettledRelation};
 use dark_pouw::subring_ct_pt::JointRoundParams;
-use dark_pouw::xof::Digest;
+use dark_pouw::xof::{ds, Digest, Ts};
 
 /// Rows of Matrix-LWE samples published under one key.
 #[derive(Debug, Default)]
@@ -238,8 +238,11 @@ pub fn client_split(x: &[i64], seed: &Digest) -> [Vec<u64>; 3] {
 pub fn flood_component(pair_seed: &Digest, ctx: &DecCtx, owner: usize, n: usize, bound: u64) -> Vec<i64> {
     let mut phi = vec![0i64; ctx.batch.t * n];
     let scope = ctx.digest();
+    let mut seed = Ts::new(ds::NOISE);
+    seed.absorb(b"fhe-active/phi/v2").absorb(pair_seed).absorb(&scope);
+    let seed = seed.digest();
     par_chunks_mut(&mut phi, n.max(1), |r, row| {
-        let mut st = zq::stream(pair_seed, b"fhe-active/phi", &[u64::from_le_bytes(scope[..8].try_into().unwrap()), owner as u64, r as u64]);
+        let mut st = zq::stream(&seed, b"fhe-active/phi-row", &[owner as u64, r as u64]);
         for v in row {
             *v = st.next_below(2 * bound + 1) as i64 - bound as i64;
         }

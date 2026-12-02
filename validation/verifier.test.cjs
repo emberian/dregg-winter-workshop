@@ -45,3 +45,18 @@ test("a full 34816-column projection crosses exact accumulation chunks", () => {
   const result = settleQ5Lift([-127], weights, y, new Int32Array(n), 1, 1, n, new Uint8Array(32));
   assert.equal(result.ok, true, result.reason);
 });
+
+test("a sparsely perturbed separable block fails the full-width projection", () => {
+  const { blockAdmissible } = require("../docs/verifier.js");
+  const r = 128, p = 251;
+  const block = new Uint8Array(r * r);
+  for (let i = 0; i < block.length; ++i) {
+    let v = Math.floor(i / r) & (i % r), sign = 1;
+    while (v) { v &= v - 1; sign = -sign; }
+    block[i] = sign > 0 ? 1 : p - 1;
+  }
+  for (let i = 0; i < 13; ++i) block[131 * i] = 0;
+  const verdict = blockAdmissible(block, r, p);
+  assert.equal(verdict.ok, false);
+  assert.match(verdict.reason, /Kronecker/);
+});

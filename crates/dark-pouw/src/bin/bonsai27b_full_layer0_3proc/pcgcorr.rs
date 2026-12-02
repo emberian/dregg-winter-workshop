@@ -462,7 +462,16 @@ impl Party {
     /// + post-commitment OS-random coin sacrifice (`dealt_elements == 0`).
     pub(super) fn pcg_corr_r<R: AuthRing>(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpecR<'_, R>]) -> Option<PairCorrR<R>> {
         let t0 = std::time::Instant::now();
-        let r = self.pcg_corr_r_inner(c, d, ny, prods);
+        // An extension challenge times a base-ring operand has two independent
+        // coordinates. Each coordinate needs its own blinded sacrifice product.
+        let mut specs: Vec<_> = prods.iter().map(|p| ProdSpecR { nx: p.nx, nz: p.nz, checks: p.checks, f: p.f }).collect();
+        if R::MAC_BYTES > R::BYTES {
+            specs.extend(prods.iter().filter(|p| p.checks.is_some()).map(|p| ProdSpecR {
+                nx: p.nx, nz: p.nz, checks: p.checks, f: p.f,
+            }));
+        }
+        let mut r = self.pcg_corr_r_inner(c, d, ny, &specs);
+        if let Some(corr) = &mut r { corr.prods.truncate(prods.len()); }
         *self.comp_ms.entry("pcg_corr").or_default() += t0.elapsed().as_secs_f64() * 1e3;
         r
     }
@@ -593,8 +602,13 @@ impl Party {
             assert_eq!(rel, vec![1], "PCG sacrifice release");
         }
         let mine = os_random_32();
+        let domain = b"bonsai3proc/pcg-sacrifice/coin-commit/v1";
+        let commitment = super::ringmpc::coin_commitment(domain, c, d, me, &mine);
+        let expected = self.net.exchange(vec![(other, commitment.to_vec())], &[other], Traffic::Offline).pop().unwrap();
         let theirs = self.net.exchange(vec![(other, mine.to_vec())], &[other], Traffic::Offline).pop().unwrap();
         assert_eq!(theirs.len(), 32, "PCG sacrifice coin length");
+        let opening: &[u8; 32] = theirs.as_slice().try_into().unwrap();
+        assert_eq!(expected.as_slice(), super::ringmpc::coin_commitment(domain, c, d, other, opening), "PCG coin opening");
         let (ra, rb) = if me == a { (mine.to_vec(), theirs) } else { (theirs, mine.to_vec()) };
         let mut coin = sacrifice_coin(c, &ra, &rb);
         let mut rho_sh = Vec::new();
@@ -603,15 +617,14 @@ impl Party {
             let Some(k) = p.checks else { continue };
             assert!(prods[k].checks.is_none() && (prods[k].nx, prods[k].nz) == (p.nx, p.nz));
             let t = R::rand(&mut coin);
-            let tau = R::rands(&mut coin, p.nz);
             let (xk, xs) = (&out[k], &out[s]);
             rho_sh.extend((0..p.nx).map(|i| R::sub(R::mul(t, xk.x[i]), xs.x[i])));
-            checks.push((s, k, t, tau));
+            checks.push((s, k, t));
         }
         let th = R::dec(&self.net.exchange(vec![(other, R::enc(&rho_sh))], &[other], Traffic::Offline).pop().unwrap());
         assert_eq!(th.len(), rho_sh.len(), "PCG sacrifice opening length");
         let mut off = 0;
-        for (s, k, t, tau) in checks {
+        for (s, k, t) in checks {
             let p = &prods[s];
             let (xk, xs) = (&out[k], &out[s]);
             let rho: Vec<R::E> = (0..p.nx).map(|i| R::add(rho_sh[off + i], th[off + i])).collect();
@@ -642,12 +655,12 @@ impl Party {
                 }
                 R::mac_dec(&combined)
             };
-            let mut mres = R::mac_zero();
+            let mut residuals = Vec::with_capacity(p.nz);
             for e in 0..p.nz {
                 let r = R::mac_sub(R::mac_sub(R::mac_scale(t, xk.mz[e]), xs.mz[e]), f_my[e]);
-                mres = R::mac_add(mres, R::mac_scale(tau[e], r));
+                residuals.push(r);
             }
-            self.record_test_a::<R>(d, &[mres]);
+            self.record_test_a::<R>(d, &residuals);
             self.sacrificed += 1;
         }
     }

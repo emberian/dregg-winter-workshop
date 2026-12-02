@@ -645,7 +645,7 @@ pub struct CkksChannelCt {
     pub slot_err_bound: f64,
     /// Deterministic worst-case upper bound on coefficient-domain error `||e||_{coeff, inf}` (integer units).
     pub err_bound: f64,
-    /// Exact certified canonical-embedding infinity norm `||tau(sk.s)||_{slot, inf}` of the encrypting secret key.
+    /// Public ring-dependent upper bound on the canonical-embedding infinity norm `||tau(sk.s)||_{slot, inf}` of the encrypting secret key.
     pub s_can_bound: f64,
 }
 
@@ -768,6 +768,12 @@ impl<'r> CkksEngine<'r> {
         Ok(lq_half - ltot)
     }
 
+    /// For a ternary secret each coefficient has magnitude at most one.
+    /// Each of the 18 Gaussian periods sums seven unit roots, with n coefficients per period.
+    pub(crate) fn public_secret_norm_bound(&self) -> f64 {
+        (7 * DEG_W * self.ring.n) as f64
+    }
+
     /// Canonical-embedding expansion factor `n * ||Phi||_inf * ||Phi^{-1}||_inf` mapping `(slot_msg * coeff_err)`
     /// back to `coeff_err` (`~ 44.53 * n`, `5.37x` tighter than `n * gamma_W = 239 * n` with zero heuristics).
     #[inline]
@@ -863,8 +869,7 @@ impl<'r> CkksEngine<'r> {
         // Account for IEEE-754 f64 mantissa rounding at scales > 2^53 (`0.5 * scale * 2^-52` + 0.5 round + 1.0 CBD).
         let enc_ulp = (0.5 * scale * self.phi_inv_inf * slot_msg_bound * f64::EPSILON).max(0.0);
         let coeff_err = 1.5 + enc_ulp;
-        let s_f64: Vec<f64> = sk.s.iter().map(|&v| v as f64).collect();
-        let s_can_bound = self.enc.canonical_inf_norm(&s_f64);
+        let s_can_bound = self.public_secret_norm_bound();
         let slot_err_bound = (self.ring.n as f64) * self.phi_inf * coeff_err;
         let ct = CkksChannelCt {
             ct: RVecCt { k, b, a, seed_a: Some(seed_a) },
@@ -1036,7 +1041,7 @@ impl<'r> CkksEngine<'r> {
                 Ok(out)
             }
             IndCpaDBoundary::NoiseFlooding { stat_sec_bits } => {
-                let (log2_s, s_f64) = dyadic_flood_log2_s(stat_sec_bits, client_budget.coeff_err_bound)?;
+                let (log2_s, s_f64) = dyadic_flood_log2_s(stat_sec_bits, k.checked_mul(rl).ok_or("coefficient count overflow")?, client_budget.coeff_err_bound)?;
                 let lq_half = self.ring.log2_q(client_budget.expected_level) - 1.0;
                 let flooded_bound = client_budget.total_coeff_bound(self.phi_inv_inf) + 8.0 * s_f64;
                 if !flooded_bound.is_finite() || flooded_bound.log2() >= lq_half {

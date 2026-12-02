@@ -2,8 +2,6 @@
 
 Code: `crates/dark-nonlin/src/rns_trunc.rs` (arithmetic), `crates/dark-pouw/src/bin/bonsai27b_full_layer0_3proc/rnsgates.rs` (the three-custodian gate, `Party::trunc_rns`, `Party::range_check_rns`).
 Lean: `lean/Hfhss/RnsTruncation.lean`.
-Source of the idea: Gemini reply #11, Q1 (scratch `ideas/raw/gemini-11-reply-to-letter-4.md`).
-
 ## 1. Construction
 
 `M = p61 * m61`, `p61 = 2^61 - 2^54 + 1` (today's field), `m61 = 2^61 - 1`, `M ~ 2^121.99`. A value lives in two planes, `x mod p61` and `x mod m61`, each with its own MAC under its own replicated key (`Delta_i` and `Delta'_i` from the pair seed of the two custodians other than `i`).
@@ -14,8 +12,8 @@ A value both members of a pair know is authenticated for free: the lower id hold
 
 The gate: `[xhat] = [x] + [r_01] + [r_12] + [r_20]` locally; the call's dealer `d` hands its shares over padded and its two evaluators open `xhat` in both planes in one round, MAC-checked per plane, with the opened values in the pair's digest stream. They lift `xhat` by CRT and output `[y] = floor((xhat + 2^(s-1)) / 2^s) - [q_01] - [q_12] - [q_20]` in both planes.
 
-Departures from Gemini's sketch, and why:
-- **K = 119, not 118.** Gemini's `2^48 / 2^118 = 2^-70` takes `|x - x'| <= 2^48`; for signed `|x| < 2^48` the difference reaches `2^49`. `K = 119` still satisfies `2^vb + 3 * 2^K <= M / 2` for every `vb <= 58` (Lean `wrap_free_deployed`), and `K = 120` does not (`wrap_free_fails_at_120`).
+Parameter choices
+- **K = 119, not 118.** The estimate `2^48 / 2^118 = 2^-70` takes `|x - x'| <= 2^48`; for signed `|x| < 2^48` the difference reaches `2^49`. `K = 119` still satisfies `2^vb + 3 * 2^K <= M / 2` for every `vb <= 58` (Lean `wrap_free_deployed`), and `K = 120` does not (`wrap_free_fails_at_120`).
 - **Centered lift.** Signed masks make `xhat` negative for some inputs; the custodians take the CRT representative in `(-M/2, M/2]`, which equals the integer because `|xhat| < M/2`.
 - **The mean error is `-2^-s` output units, not 0.** One `rho` averages the rounding exactly; the other two have mean `-1/2` each (test `mean_error_is_minus_two_to_the_minus_s`, exhaustive at `s = 3`).
 - **The openings are MAC-checked, not only hash-compared.** In this path every value is a 3-way additive authenticated share, not a replicated share, so no component of `xhat` is held by two parties. A lying sender is caught by the MAC check of its plane; the opened values in the digest stream catch a dealer that sends different hand-overs to the two evaluators (section 3).
@@ -59,17 +57,17 @@ The privacy statement covers a custodian's whole view of one gate. The dealer `d
 
 The unit most of the block is made of, a Beaver product followed by a truncation (`product_then_truncation_cost_per_element`, 1000 elements, `vb = 40`, `s = 10`, at 05d1259): `mul` + `trunc_v` `10,096.5` bytes and 8 rounds per element; `mul_map2` + `trunc_rns` `320.2` bytes and 4 rounds (`31.5x` fewer bytes). The two-plane product itself costs about twice the one-plane product (`~240` against `~120` bytes), as expected.
 
-Protocol ideal of `trunc_rns`: 10 words per element (dealer hand-over: value and MAC share to `a`, value to `b`, in each plane; the evaluators' halves, one per plane each way), 80 bytes; the measured `80.1` is that plus the flush digests. Gemini's `16 B` per element assumes a replicated sharing in which each component of `xhat` is already held by two custodians and no MAC is sent; with this path's 3-way additive MAC'd shares the dealer's share has to be handed over. A replicated layout would bring the opening to about 4 words.
+Protocol ideal of `trunc_rns`: 10 words per element (dealer hand-over: value and MAC share to `a`, value to `b`, in each plane; the evaluators' halves, one per plane each way), 80 bytes; the measured `80.1` is that plus the flush digests. An estimate of `16 B` per element assumes a replicated sharing in which each component of `xhat` is already held by two custodians and no MAC is sent; with this path's 3-way additive MAC'd shares the dealer's share has to be handed over. A replicated layout would bring the opening to about 4 words.
 
 ## 5. Amdahl decomposition of the 48-token Bonsai baseline (from the existing run, not a new measurement)
 
 `validation/results/bonsai27b_3proc_bit_truncation_overhead.json` (5bd73db, 48 tokens, Mode A, dual splines): `97.64 GB`, `bit_checked_elements = 18,794,784` per custodian. At that commit `trunc_x` ran once for each `trunc_v` element and once more inside its range check, and once per spline dual-check range check (`1,684,704` gates). So about `8.55 M` `trunc_v` elements and `10.2 M` range-checked elements: `8.55 M * 9,976 + 1.68 M * 5,056 ~ 93.8 GB` of the `97.64 GB` is truncation and range checks. With those at zero the run would move about `3.8 GB`: the Amdahl gate passes by a factor of about 25.
 
-Gemini's `3.93 MB` counts only `5,120` `down_proj` truncations per token (`245,760` at 48 tokens). The path truncates about `8.5 M` elements at 48 tokens (every rescale in the block, the GDN forward substitution's per-step rescales, the spline inputs), 35 times more, at 80 bytes each rather than 16: about `0.7 GB` of truncation openings, not `4 MB`.
+The `3.93 MB` estimate counts only `5,120` `down_proj` truncations per token (`245,760` at 48 tokens). The path truncates about `8.5 M` elements at 48 tokens (every rescale in the block, the GDN forward substitution's per-step rescales, the spline inputs), 35 times more, at 80 bytes each rather than 16: about `0.7 GB` of truncation openings, not `4 MB`.
 
 ## 6. What it takes to make it the default (open)
 
-`trunc_rns` needs its input in both planes, and nothing lifts an `Fp61` value to `M` cheaply: a lift is itself the wrap computation the bit-dealt truncation pays for (pair masks inside `p61` are either wrapping or `2^-11`-private, Gemini's Version A/B). So the default needs the whole Mode A block in two planes:
+`trunc_rns` needs its input in both planes, and nothing lifts an `Fp61` value to `M` cheaply: a lift is itself the wrap computation the bit-dealt truncation pays for (pair masks inside `p61` are either wrapping or `2^-11`-private). So the default needs the whole Mode A block in two planes:
 
 - every primitive over both planes: Beaver products with sacrifice (`mul_map2` done, tested exact beyond `p61`, bad triple and wrong opening share rejected), `mul_rows`, `to_pair`, `matmul_pair`, `gdn_forward_sub`, `auth3`, the client input mask, `open_to_client`, the output MACs (straight ports: `Z_M = F_p61 x F_m61`, a product tuple or MAC check is one per plane);
 - the linear layers (ternary GEMM, Hadamard rotations, conv1d, dense `a`/`b`, row sums, column scales, the decay prefix sums) in the second field;
@@ -256,7 +254,7 @@ Where the 10.5 GB goes: `silu_mlp` 4.92 GB and `silu_conv` 2.70 GB and `gated_no
 
 The spline stages roughly halve, as the per-gate measurement predicts (`2.11x` on the `quad256` tables, section 7); the rest is the two-plane products and the stages' truncations. The same run showed that the driver's two-plane malicious-dealer test (`rs_blend` on custodian 0) no longer fired on one-slot keys (`ACCEPTED (check failed to fire)`); fixed in fe820c0 (on one-slot keys `rs_blend` is the two-point key), which does not change any byte count above.
 
-## 9. The degree-0 spline proposal (Gemini reply #13, Q4), checked against `spline_v2`
+## 9. The degree-0 spline proposal, checked against `spline_v2`
 
 The proposal claims about 764 B per one-tick ReLU or degree-0 `exp` gate against `spline_v2`'s 5,696 B. Item by item:
 

@@ -191,22 +191,18 @@ pub fn min_off_diag_sub_rank_m31(block: &[u32], r: usize) -> usize {
     min_rk
 }
 
-/// Rank of the `16 x 16` Kronecker unfolding `K[4a + b, 4c + d] = block[(a*sub + c)*r + (b*sub + d)]` over `GF(M31)`.
-pub fn kronecker_unfold_rank_m31(block: &[u32], r: usize) -> usize {
+/// Use the same full-unfolding and disjoint-support checks on the M31 plane.
+fn kronecker_ranks_m31(block: &[u32], r: usize) -> (usize, usize) {
     assert!(r >= 16 && r % 4 == 0 && block.len() == r * r);
-    let sub = r / 4;
-    let mut kmat = [0u32; 16 * 16];
-    for a in 0..4 {
-        for b in 0..4 {
-            let row = 4 * a + b;
-            for c in 0..4 {
-                for d in 0..4 {
-                    kmat[row * 16 + (4 * c + d)] = block[(a * sub + c) * r + (b * sub + d)];
-                }
-            }
-        }
-    }
-    rank_m31(&kmat, 16)
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/kron-projection/v1").absorb_u32(r as u32).absorb_u32(P31 as u32);
+    for &v in block { h.absorb_u32(v); }
+    let mut rng = h.reader();
+    crate::weight_binding::unfolded_ranks(block, r, || rng.next_below(P31) as u32, |x| x, add31, mul31, |m| rank_m31(m, 16))
+}
+
+pub fn kronecker_unfold_rank_m31(block: &[u32], r: usize) -> usize {
+    kronecker_ranks_m31(block, r).0
 }
 
 /// Structural admissibility predicate on an opened `r x r` weight block over `GF(M31)`:
@@ -236,7 +232,8 @@ pub fn block_admissible_m31(block: &[u32], r: usize) -> bool {
             }
         }
     }
-    kronecker_unfold_rank_m31(block, r) >= KRON_UNFOLD_MIN_RANK
+    let (full, half) = kronecker_ranks_m31(block, r);
+    full.min(half) >= KRON_UNFOLD_MIN_RANK
 }
 
 /// Registrar check over `GF(M31)`: returns true iff every `128 x 128` block of `w` is admissible over `GF(M31)`.
