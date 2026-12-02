@@ -1,6 +1,6 @@
 [package]
 name = "keygate-solana-policy"
-description = "Deterministic capability, closed dCBOR action grammar, cumulative drawdown/velocity, and convex risk-polytope policy engine for Solana AI agent vaults"
+description = "Deterministic Solana signing policy engine: closed dCBOR action schema, pinned pool allowlists, spend/velocity/drawdown caps, and linear position limits"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
