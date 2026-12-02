@@ -83,3 +83,77 @@ fn the_linked_proof_reveals_the_mac_of_its_own_key_and_digest() {
     // The link is bound to the P-256 proof's commitment.
     assert!(sys.verify_linked(&stmt, &p, &proof, b"another commitment", &m).is_err());
 }
+
+#[test]
+fn linked_commitment_binds_all_statement_fields_and_rejects_malformed_proof() {
+    let (stmt, a) = vector("valid");
+    let sys = VoleSystem::new(&stmt).unwrap();
+    let p = Params::faest_128f();
+    let mask = [0x1111_2222_3333_4444u128; REPS];
+    let (proof, _) = sys.prove_linked(&stmt, &a, &p, [7; 32], b"p256-com", mask).unwrap();
+    let com0 = sys.linked_commitment(&stmt, &p, &proof).unwrap();
+
+    // Mutating every public statement field that enters `inst.fixed` MUST change `vole_com`
+    // before P-256 squeezes `ch_p256`.
+    let mut s_base = stmt.clone();
+    s_base.base += 1 << 20;
+    assert_ne!(sys.linked_commitment(&s_base, &p, &proof).unwrap(), com0);
+
+    let mut s_ctr = stmt.clone();
+    s_ctr.stored_sign_count = s_ctr.stored_sign_count.wrapping_add(1);
+    assert_ne!(sys.linked_commitment(&s_ctr, &p, &proof).unwrap(), com0);
+
+    let mut s_uv = stmt.clone();
+    s_uv.require_uv = !s_uv.require_uv;
+    assert_ne!(sys.linked_commitment(&s_uv, &p, &proof).unwrap(), com0);
+
+    let mut s_kc = stmt.clone();
+    s_kc.key_commitment[0] ^= 1;
+    assert_ne!(sys.linked_commitment(&s_kc, &p, &proof).unwrap(), com0);
+
+    // Mutating baked statement fields (`rp_id`, `challenge`, `origin`, `cdj_len`) must fail
+    // `check_statement` immediately inside `linked_commitment`.
+    let mut s_rp = stmt.clone();
+    s_rp.rp_id.push(b'x');
+    assert!(sys.linked_commitment(&s_rp, &p, &proof).is_err());
+
+    let mut s_ch = stmt.clone();
+    s_ch.challenge[0] ^= 1;
+    assert!(sys.linked_commitment(&s_ch, &p, &proof).is_err());
+
+    let mut s_orig = stmt.clone();
+    s_orig.origin.push_str("/x");
+    assert!(sys.linked_commitment(&s_orig, &p, &proof).is_err());
+
+    let mut s_len = stmt.clone();
+    s_len.cdj_len += 1;
+    assert!(sys.linked_commitment(&s_len, &p, &proof).is_err());
+
+    // Malformed VOLE proof shapes must be rejected by `linked_commitment` immediately.
+    let mut bad_proof = proof.clone();
+    bad_proof.msg1.corrections.pop();
+    assert!(sys.linked_commitment(&stmt, &p, &bad_proof).is_err());
+}
+
+#[test]
+fn params_check_linked_enforces_qrom_round_budget() {
+    use panzk_passkey::zk_passkey::LINK_RBR_BITS;
+
+    assert_eq!(LINK_RBR_BITS, 304);
+    for p in [Params::qrom_s(), Params::qrom_f()] {
+        assert_eq!(p.check_linked(128 * REPS), Ok(()));
+        assert_eq!(p.check_linked(LINK_RBR_BITS), Ok(()));
+        assert!(p.qrom_bits_linked(128 * REPS) >= 128.0);
+        assert!(p.qrom_bits_linked(LINK_RBR_BITS) >= 128.0);
+        // Two GF(2^128) MAC repetitions (256 bits) fall below the 265-bit QROM floor.
+        assert!(p.check_linked(128 * 2).is_err());
+    }
+
+    let mut weak_grind = Params::qrom_s();
+    weak_grind.w_grind = 15;
+    assert!(weak_grind.check_linked(LINK_RBR_BITS).is_err());
+
+    let mut weak_hash = Params::qrom_s();
+    weak_hash.hash_rows = 3;
+    assert!(weak_hash.check_linked(LINK_RBR_BITS).is_err());
+}

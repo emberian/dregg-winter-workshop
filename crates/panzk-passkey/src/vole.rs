@@ -645,7 +645,7 @@ impl VoleSystem {
         let w = self.witness_masked(stmt, a, mask)?;
         let inst = panzk_voleith::Instance { circuit: &self.circuit, fixed, claims };
         let prover = panzk_voleith::commit_linked(inst, params, w.clone(), seed).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
-        Ok(VoleLinked { prover, w, shared, mask: self.mask() })
+        Ok(VoleLinked { prover, w: zeroize::Zeroizing::new(w), shared, mask: self.mask() })
     }
 
     /// The binary half proved by VOLE-in-the-head with its side of the MAC link, with the other
@@ -730,7 +730,7 @@ impl VoleSystem {
 /// A linked proof of the binary half between its two steps.
 pub struct VoleLinked<'s> {
     prover: panzk_voleith::LinkedProver<'s>,
-    w: Vec<bool>,
+    w: zeroize::Zeroizing<Vec<bool>>,
     shared: Vec<Lin>,
     mask: Vec<Lin>,
 }

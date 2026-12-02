@@ -1,4 +1,5 @@
 import PanZk.Zkvm.ShaOrder
+import PanZk.Zkvm.BinExtVole
 
 /-! # `PanZk.Zkvm.VoleQsRbr` — the round-by-round errors of VOLE-in-the-head, from the parameters
 
@@ -9,40 +10,33 @@ envelope charges `t² ε` for each round (Grover makes that tight), so 128-bit s
 (`dsig-whir`'s `required_rbr_bits`); the QROM parameter sets ask for `2^-265`. This file proves
 each round's error from the parameters, as a count over the round's challenge space:
 
-* `delta_round_sha256`: if the block the commitment holds does not compress to the claimed
-  digest and the batched defect is nonzero, at most `2^(nΔ + w - B)` of the `2^(nΔ + w)` third
-  challenges are accepted (`voleqs_sha256`: three distinct accepted keys would prove the digest).
-* `chi_round_sha256`: in the same situation, some constraint `j` fails, fixed before `χ`, and for
-  every value of the other coordinates at most `|F| / 2^B` values of `χ j` cancel the batched
-  defect.
-* `kos_round`: for a set `S` of at most `2^nΔ` openings fixed before `chall1`, at most
-  `|keys| / 2^B` hash keys make three openings with distinct `Δ` that are not collinear look
-  collinear (FAEST v3 Lemma 10.26, union-bounded over ordered triples); and for every other key,
-  `kos_line`: the openings that pass the consistency check lie on one line `q = v + Δ u`.
+* `delta_round_sha256` / `delta_round_sha256_binExt320`: if the block the commitment holds does not
+  compress to the claimed digest and the batched defect is nonzero, at most `2^(nΔ + w - B)` of the
+  `2^(nΔ + w)` third challenges are accepted (`voleqs_sha256`: three distinct accepted keys would
+  prove the digest). On `BinExt320`, `hemb` is discharged by `BinExtVole.embBinExt320_inj`.
+* `chi_round_sha256` / `chi_round_sha256_binExt320`: in the same situation, some constraint `j`
+  fails, fixed before `χ`, and for every value of the other coordinates at most `|F| / 2^B` values
+  of `χ j` cancel the batched defect. On `BinExt320`, `BinExt320.elems` discharges all universe
+  hypotheses.
+* `kos_round` / `kos_round_voleHash`: for a set `S` of at most `2^nΔ` openings fixed before
+  `chall1`, at most `|keys| / 2^B` hash keys make three openings with distinct `Δ` that are not
+  collinear look collinear (FAEST v3 Lemma 10.26, union-bounded over ordered triples); and for
+  every other key, `kos_line` / `kos_line_voleHash`: the openings that pass the consistency check
+  lie on one line `q = v + Δ u`. On `BinExt320`, `BinExtVole.voleHashExt` formalizes the exact
+  key-vector extension `H q = Σ_c VoleHash(Q_c) ⊗ basis(c)` (`voleHashExt_tensor_eq`) and
+  discharges `hadd`, `hsmul`, and `huniv` (`voleHashExt_add`, `voleHashExt_smul`,
+  `voleHashExt_univ`).
 
 `Params.ok` is the same three inequalities as Rust `Params::check` (`rbr_bits`).
 
 The row order of `shaCircuit` is `ShaOrder.shaCircuit_ordered`, so these theorems take no
 order hypothesis.
 
-**Named hypotheses, not proved here.**
+**Model boundaries (external cryptographic assumptions, not proved here).**
 
 * The QROM envelope itself (FAEST v3 Theorem 10.46, `[CDHZ25]`): from per-round errors to a
   bound on a quantum adversary's success. `B = 265` is chosen against `dsig-whir`'s instance of
   it (`eps <= 2^-264.35`).
-* `hemb` in `delta_round`: the `nΔ` bits of `Δ` embed injectively in `F`. Rust `from_words`
-  puts bit `c` at basis element `c < 320`, which is injective; there is no Lean model of
-  `E = GF(2^320)` here to prove it on.
-* `hadd`, `hsmul` and `huniv`: what the `H` of `kos_line` and `kos_round` must be. It is not
-  `vole::VoleHash` itself, which hashes bit columns, but its extension to key vectors: an opening
-  is `q : Nat → F` with `q i` the key at VOLE position `i < lhat`, and
-  `H q = sum_c VoleHash(Q_c) ⊗ basis(c)` with `Q_c` the bit column `c` of `q`. That map is
-  `F`-linear (`hadd`, `hsmul`). For `q` nonzero below `L = lhat`, some column `Q_c` is nonzero.
-  If its `x0` part is nonzero, each of the `r` rows is uniform over the keys (the
-  one-coordinate argument of `batch_change_one`); otherwise its `x1` part passes through
-  unchanged and is nonzero for every key. Neither the extension nor these facts is formalised.
-  `VoleHash` applied directly to `Nat → F` would not satisfy `huniv`: it reads `lhat / 320`
-  blocks and kills every vector supported past them.
 * The link from `kos_line`'s line (`u` in `F`) to `voleqs_sha256`'s `hcorr` (`u` a bit vector):
   it holds because each column of the verifier's keys is a bit vector reconstructed from the GGM
   leaves, whose commitments the ROM extractor reads; the PRG, the extraction and that structure
@@ -52,6 +46,7 @@ order hypothesis.
 namespace PanZk.Zkvm.VoleQsRbr
 
 open PanZk.Zkvm.XorAnd PanZk.Zkvm.Sha256XorAnd PanZk.Zkvm.VoleQs PanZk.Zkvm.ShaOrder
+open PanZk.Zkvm.BinExtVole Dsig.BinField
 open Dsig.Emit.RealCrypto (sha256Compress)
 
 set_option autoImplicit false
@@ -95,6 +90,8 @@ theorem Params.ok_chi {p : Params} (hp : p.ok = true) : p.B ≤ p.fieldBits := b
   simp only [Params.ok, Bool.and_eq_true, decide_eq_true_eq] at hp; exact hp.1.1.2
 theorem Params.ok_kos {p : Params} (hp : p.ok = true) : 3 * p.nΔ + p.B ≤ p.fieldBits * p.r := by
   simp only [Params.ok, Bool.and_eq_true, decide_eq_true_eq] at hp; exact hp.1.2
+theorem Params.ok_nDelta {p : Params} (hp : p.ok = true) : p.nΔ ≤ p.fieldBits := by
+  simp only [Params.ok, Bool.and_eq_true, decide_eq_true_eq] at hp; exact hp.2
 
 /-! ## Counting lemmas -/
 
@@ -436,5 +433,102 @@ theorem kos_round {K : Type} (p : Params) (hp : p.ok = true) (keys : List K) (H 
     _ ≤ 2 ^ (3 * p.nΔ) * keys.length := hbad
 
 end KOS
+
+/-! ## Concrete instantiation on `BinExt320` and `voleHashExt` (all field/hash hypotheses discharged) -/
+
+section ConcreteBinExt320
+
+/-- **Third round on `BinExt320`** with `hemb` discharged by `embBinExt320_inj_lt`. -/
+theorem delta_round_binExt320 (p : Params) (hp : p.ok = true) (hfb : p.fieldBits = 320)
+    (acc : BinExt320 → Bool)
+    (h3 : ∀ x y z : BinExt320, x ≠ y → x ≠ z → y ≠ z →
+      acc x = true → acc y = true → acc z = true → False) :
+    ((List.range (2 ^ (p.nΔ + p.w))).filter fun c => grindOk p c && acc (embBinExt320 c)).length *
+        2 ^ p.B ≤ 2 ^ (p.nΔ + p.w) :=
+  delta_round p hp embBinExt320 (embBinExt320_inj_lt p.nΔ (hfb ▸ p.ok_nDelta hp)) acc h3
+
+open Classical in
+/-- **Third round for SHA-256 on `BinExt320`** (zero field/embedding hypotheses). -/
+theorem delta_round_sha256_binExt320 (p : Params) (hp : p.ok = true) (hfb : p.fieldBits = 320)
+    (hin digest : Vector UInt32 8) (claims : List (Lin × Bool))
+    (hclaims : ∀ (i : Nat) (_ : i < 8) (j : Nat) (hj : j < 32),
+      ((shaRun.val.getD i zeroW)[j], digest[i].toBitVec.getLsbD j) ∈ claims)
+    (q0 : BinExt320 → Nat → BinExt320) (v0 : Nat → BinExt320) (w0 : Nat → Bool)
+    (qstar : BinExt320 → BinExt320) (vstar ustar : BinExt320)
+    (hfix : ∀ Δ (i : Nat) (_ : i < 8) (j : Nat) (_ : j < 32),
+      q0 Δ (32 * i + j) = bit (hin[i].toBitVec.getLsbD j) * Δ)
+    (hcorr : ∀ Δ j, j ∉ derivedOuts shaCircuit.rows → Corr (q0 Δ) v0 w0 Δ j)
+    (hstar : ∀ Δ, qstar Δ = vstar + ustar * Δ) (χ : Nat → BinExt320) (at' bt : BinExt320)
+    (hd : bsum χ (fun k => bit (k.defect (bits shaCircuit.rows w0))) 0 (constraints shaCircuit claims) ≠ 0)
+    (hbad : digest ≠ sha256Compress hin (blockOf (bits shaCircuit.rows w0))) :
+    ((List.range (2 ^ (p.nΔ + p.w))).filter fun c => grindOk p c &&
+        decide (Accepts (keys (embBinExt320 c) shaCircuit.rows (q0 (embBinExt320 c)))
+          (qstar (embBinExt320 c)) (embBinExt320 c) χ (constraints shaCircuit claims) at' bt)).length *
+        2 ^ p.B ≤ 2 ^ (p.nΔ + p.w) :=
+  delta_round_sha256 p hp embBinExt320 (embBinExt320_inj_lt p.nΔ (hfb ▸ p.ok_nDelta hp))
+    hin digest claims hclaims q0 v0 w0 qstar vstar ustar hfix hcorr hstar χ at' bt hd hbad
+
+/-- **Second round on `BinExt320`** with `BinExt320.elems` discharging all universe hypotheses. -/
+theorem chi_round_binExt320 (p : Params) (hp : p.ok = true) (hfb : p.fieldBits = 320)
+    (w : Nat → Bool) (ks : List Cons) (j : Nat) (hj : j < ks.length)
+    (hfail : ks[j].defect w = true) (χ : Nat → BinExt320) :
+    (BinExt320.elems.filter fun x => decide (bsum (upd χ j x) (fun k => bit (k.defect w)) 0 ks = 0)).length *
+        2 ^ p.B ≤ BinExt320.elems.length :=
+  chi_round p hp BinExt320.elems BinExt320.nodup_elems BinExt320.mem_elems
+    (hfb ▸ BinExt320.length_elems) w ks j hj hfail χ
+
+/-- **Second round for SHA-256 on `BinExt320`** (zero field/universe hypotheses). -/
+theorem chi_round_sha256_binExt320 (p : Params) (hp : p.ok = true) (hfb : p.fieldBits = 320)
+    (hin digest : Vector UInt32 8) (claims : List (Lin × Bool))
+    (hclaims : ∀ (i : Nat) (_ : i < 8) (j : Nat) (hj : j < 32),
+      ((shaRun.val.getD i zeroW)[j], digest[i].toBitVec.getLsbD j) ∈ claims)
+    (q0 : BinExt320 → Nat → BinExt320) (v0 : Nat → BinExt320) (w0 : Nat → Bool)
+    (hfix : ∀ Δ (i : Nat) (_ : i < 8) (j : Nat) (_ : j < 32),
+      q0 Δ (32 * i + j) = bit (hin[i].toBitVec.getLsbD j) * Δ)
+    (hcorr : ∀ Δ j, j ∉ derivedOuts shaCircuit.rows → Corr (q0 Δ) v0 w0 Δ j)
+    (hbad : digest ≠ sha256Compress hin (blockOf (bits shaCircuit.rows w0))) :
+    ∃ j, ∀ χ : Nat → BinExt320,
+      (BinExt320.elems.filter fun x => decide (bsum (upd χ j x)
+        (fun k => bit (k.defect (bits shaCircuit.rows w0))) 0
+        (constraints shaCircuit claims) = 0)).length * 2 ^ p.B ≤ BinExt320.elems.length :=
+  chi_round_sha256 p hp BinExt320.elems BinExt320.nodup_elems BinExt320.mem_elems
+    (hfb ▸ BinExt320.length_elems) hin digest claims hclaims q0 v0 w0 hfix hcorr hbad
+
+/-- **Line extraction for `voleHashExt`** (`hadd` and `hsmul` discharged). -/
+theorem kos_line_voleHash (blocks r : Nat) (α : List (List BinExt320))
+    (S : List (BinExt320 × (Nat → BinExt320)))
+    (hgraph : ∀ a ∈ S, ∀ b ∈ S, a.1 = b.1 → a = b)
+    (hgood : ¬ Bad (voleHashExt blocks r α) S) (D ut : Nat → BinExt320) :
+    ∃ u v : Nat → BinExt320, ∀ a ∈ S, Passes (voleHashExt blocks r α) D ut a →
+      a.2 = vadd v (smul a.1 u) :=
+  kos_line (voleHashExt blocks r α)
+    (voleHashExt_add blocks r α) (voleHashExt_smul blocks r α) S hgraph hgood D ut
+
+open Classical in
+/-- **First round (consistency hash) for `voleHashExt` over `BinExt320`** (`huniv` discharged):
+for any parameter set `p` with `p.ok = true` and `p.fieldBits = 320` (e.g. `qromS`, `B = 265`),
+any `blocks` and `L = 320 * (blocks + p.r)`, and any graph `S` of at most `2^p.nΔ` openings
+supported below `L`, at most `|keys| / 2^p.B` hash keys in `voleHashKeys blocks p.r` are bad. -/
+theorem kos_round_voleHash (p : Params) (hp : p.ok = true) (hfb : p.fieldBits = 320)
+    (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320)))
+    (hS : S.length ≤ 2 ^ p.nΔ)
+    (hsupp : ∀ a ∈ S, ∀ i, 320 * (blocks + p.r) ≤ i → a.2 i = 0) :
+    ((voleHashKeys blocks p.r).filter fun α => decide (Bad (voleHashExt blocks p.r α) S)).length *
+        2 ^ p.B ≤ (voleHashKeys blocks p.r).length :=
+  kos_round p hp (voleHashKeys blocks p.r) (voleHashExt blocks p.r) (320 * (blocks + p.r))
+    (fun x hx hne => hfb ▸ voleHashExt_univ blocks p.r x hx hne) S hS hsupp
+
+open Classical in
+/-- Deployed `qromS` (`B = 265`, `nΔ = 250`, `w = 16`, `r = 4`, `BinExt320`) consistency round
+with zero field/hash hypotheses. -/
+theorem kos_round_voleHash_qromS (blocks : Nat) (S : List (BinExt320 × (Nat → BinExt320)))
+    (hS : S.length ≤ 2 ^ qromS.nΔ)
+    (hsupp : ∀ a ∈ S, ∀ i, 320 * (blocks + qromS.r) ≤ i → a.2 i = 0) :
+    ((voleHashKeys blocks qromS.r).filter fun α =>
+        decide (Bad (voleHashExt blocks qromS.r α) S)).length * 2 ^ qromS.B ≤
+      (voleHashKeys blocks qromS.r).length :=
+  kos_round_voleHash qromS qromS_ok rfl blocks S hS hsupp
+
+end ConcreteBinExt320
 
 end PanZk.Zkvm.VoleQsRbr

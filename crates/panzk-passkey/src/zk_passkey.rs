@@ -22,11 +22,20 @@ use dsig_field::rng::XofRng;
 use dsig_piop::ZkPiopProof;
 use dsig_realcrypto::p256_link::{EcdsaLinkedCircuit, link_bytes};
 use dsig_realcrypto::sha256::sha256;
+use zeroize::Zeroizing;
 
 use crate::mac;
 use crate::statement::{AUTH_DATA_LEN, Assertion, COSE_KEY_LEN, Statement};
 use crate::system::{COSE_CONSTANTS, COSE_X, COSE_Y, PasskeyError};
 use crate::vole::VoleSystem;
+
+// Compile-time check that both sides of the MAC link run the exact same repetition count.
+const _: () = assert!(EcdsaLinkedCircuit::REPS == mac::REPS);
+
+/// Effective link-round RBR security in bits: minimum of the 3-repetition `GF(2^128)` MAC algebraic
+/// bound (`128 * REPS = 384`) and the P-256 Phase-2 `Ext5` challenge domain
+/// (`floor(log2((2^61 - 2^54 + 1)^5)) = 304`). Both exceed the `265`-bit QROM per-round floor.
+pub const LINK_RBR_BITS: usize = if 128 * mac::REPS < 304 { 128 * mac::REPS } else { 304 };
 
 /// A composed zero-knowledge WebAuthn passkey proof.
 #[derive(Clone, Debug)]
@@ -113,29 +122,29 @@ impl ZkPasskeySystem {
         seed: [u8; 32],
     ) -> Result<ZkPasskeyProof, PasskeyError> {
         self.vole.check_statement(stmt)?;
-        params.check_linked(128 * mac::REPS).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+        params.check_linked(LINK_RBR_BITS).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
         let (qx, qy, e) = Self::interface_inputs(assertion)?;
 
         let mut master = XofRng::from_seed(seed);
-        let mut vole_seed = [0u8; 32];
-        let mut whir_seed = [0u8; 32];
-        master.fill(&mut vole_seed);
-        master.fill(&mut whir_seed);
-        let masks: [u128; mac::REPS] = core::array::from_fn(|_| {
-            let mut b = [0u8; 16];
-            master.fill(&mut b);
-            u128::from_le_bytes(b)
-        });
-        let mut whir_rng = XofRng::from_seed(whir_seed);
+        let mut vole_seed = Zeroizing::new([0u8; 32]);
+        let mut whir_seed = Zeroizing::new([0u8; 32]);
+        master.fill(&mut *vole_seed);
+        master.fill(&mut *whir_seed);
+        let masks: Zeroizing<[u128; mac::REPS]> = Zeroizing::new(core::array::from_fn(|_| {
+            let mut b = Zeroizing::new([0u8; 16]);
+            master.fill(&mut *b);
+            u128::from_le_bytes(*b)
+        }));
+        let mut whir_rng = XofRng::from_seed(*whir_seed);
 
         // 1. Commit the binary half (including the 768 shared interface bits and 384 MAC mask bits).
-        let vole_linked = self.vole.commit_linked(stmt, assertion, params, vole_seed, masks)?;
+        let vole_linked = self.vole.commit_linked(stmt, assertion, params, *vole_seed, *masks)?;
         let vole_com = vole_linked.commitment();
 
         // 2. Commit P-256 + MAC link over F_p, absorb `vole_com`, squeeze the joint Phase-2
         //    challenge `ch_p256`, and finish the hiding WHIR proof.
         let (p256_proof, p256_macs, ch_p256) = EcdsaLinkedCircuit::get()
-            .prove_linked(&qx, &qy, &e, &assertion.sig_r, &assertion.sig_s, &masks, &vole_com, &mut whir_rng)
+            .prove_linked(&qx, &qy, &e, &assertion.sig_r, &assertion.sig_s, &*masks, &vole_com, &mut whir_rng)
             .ok_or_else(|| PasskeyError::Witness("P-256 signature failed FIPS 186-5 verification".into()))?;
 
         // 3. Finish the binary VOLE proof under the exact same joint Phase-2 challenge `ch_p256`.
@@ -157,7 +166,7 @@ impl ZkPasskeySystem {
     ) -> Result<(), PasskeyError> {
         self.vole.check_statement(stmt)?;
         params
-            .check_linked(128 * mac::REPS)
+            .check_linked(LINK_RBR_BITS)
             .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
 
         // 1. Recompute the binary VOLE commitment directly from the proof.
