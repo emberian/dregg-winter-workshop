@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 OR MIT -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dreggference — Devnet Explorer &amp; In-Browser Cryptographic Verifier</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">DF</div>
+        <div>
+          <h1>
+            dreggference
+            <span class="pill pill-devnet">DEVNET / LOCALNET RESEARCH PREVIEW</span>
+          </h1>
+          <p>Confidential AI Pool, Sealed-Bid Dark FBA (FBA1), Attested Erasure &amp; Convex Risk-Polytope Agent Vaults on Solana</p>
+        </div>
+      </div>
+      <div class="topbar-meta">
+        <span class="pill pill-green" id="mode-badge">OFFLINE REAL FIXTURES READY</span>
+        <span class="pill">$DREGG · XkeTX…pump</span>
+      </div>
+    </header>
+
+    <!-- Live Solana RPC Mode Panel -->
+    <section class="rpc-panel" aria-label="Solana RPC connection">
+      <div class="rpc-header">
+        <div class="rpc-presets">
+          <strong class="mono" style="font-size:12.5px;">SOLANA RPC</strong>
+          <button type="button" class="btn btn-sm btn-active" id="btn-preset-devnet">Devnet (api.devnet.solana.com)</button>
+          <button type="button" class="btn btn-sm" id="btn-preset-localnet">Localnet (127.0.0.1:8899)</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-query-rpc">Query Live Accounts</button>
+        </div>
+        <span class="pill pill-amber">Mainnet-Beta Hard-Blocked</span>
+      </div>
+
+      <div class="rpc-grid">
+        <div class="field">
+          <label for="rpc-url">RPC Endpoint</label>
+          <input id="rpc-url" type="text" value="https://api.devnet.solana.com" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="prog-core">dreggference-program ID</label>
+          <input id="prog-core" type="text" placeholder="Optional deployed base58 program ID" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="prog-fba">dreggference-darkfba ID</label>
+          <input id="prog-fba" type="text" placeholder="Optional deployed FBA1 program ID" spellcheck="false">
+        </div>
+        <div class="field">
+          <label for="prog-vault">dreggference-agent-vault ID</label>
+          <input id="prog-vault" type="text" placeholder="Optional deployed Vault program ID" spellcheck="false">
+        </div>
+      </div>
+
+      <div class="rpc-status-row">
+        <span id="rpc-status-text">Ready in 100% offline real-fixture mode. Select Devnet or Localnet and click Query Live Accounts to inspect on-chain PDAs (DRGCONF1, DRGOPBD1, DRGMODL1, DRGJOB01, FBA1, AGTVLT01).</span>
+        <span class="mono" id="rpc-slot-text">slot: —</span>
+      </div>
+
+      <!-- Browser Wallet Standard + Legacy Adapter + Ephemeral Devnet Burner Bar -->
+      <div class="wallet-bar" aria-label="Solana wallet connection">
+        <div class="wallet-list">
+          <strong class="mono" style="font-size:12px;">WALLET</strong>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-scan-wallets">Scan Wallets (Talisman / Standard)</button>
+          <span id="wallet-discovered-list" class="wallet-list"></span>
+          <button type="button" class="btn btn-sm btn-good" id="btn-burner-wallet">1-Click Devnet Burner Keypair</button>
+          <button type="button" class="btn btn-sm" id="btn-wallet-debug">Wallet Debug</button>
+        </div>
+        <span class="pill" id="wallet-connected-pill">No wallet connected</span>
+      </div>
+      <pre class="debug-pre" id="wallet-debug-pre" style="display:none;"></pre>
+
+      <div id="rpc-live-results" style="display:none; margin-top: 12px;">
+        <div class="rpc-accounts-grid" id="rpc-kpis"></div>
+        <div class="log-box" id="rpc-account-log" style="margin-top: 10px;"></div>
+      </div>
+    </section>
+
+    <!-- Main Explorer Tabs -->
+    <nav class="tabs" role="tablist" aria-label="Verifier modules">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="tab-workbench">
+        <span>1. Prompt Workbench &amp; Wallet</span>
+        <span class="pill pill-green">DFCT / DFRS</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-jobs">
+        <span>2. Ring71 + OuterLab Stepper</span>
+        <span class="pill pill-devnet">34 steps</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-fba">
+        <span>3. Dark FBA 256-Order</span>
+        <span class="pill pill-green">31,178 CU</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-erasure">
+        <span>4. 1,072 B Attested Erasure</span>
+        <span class="pill pill-violet">1-of-3 honest</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-vault">
+        <span>5. Agent Policy-Guard PDA</span>
+        <span class="pill pill-amber">A x' &lt;= b</span>
+      </button>
+    </nav>
+
+    <!-- TAB 1: Browser Wallet + Prompt Encrypt/Decrypt + Padding Policy Workbench -->
+    <section id="tab-workbench" class="tab-panel active" role="tabpanel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>
+            <span>Confidential Prompt &amp; Padding Policy</span>
+            <span class="pill pill-devnet" id="wb-bucket-pill">256 B FIXED BUCKET</span>
+          </h2>
+          <p class="subtitle">
+            Client-side <span class="mono">3-of-3 X25519 + TurboSHAKE256 AEAD</span> encryption matching <span class="mono">dreggference-node/src/crypto.rs</span> byte-for-byte with a fresh per-prompt ephemeral keypair and fixed-bucket padding to hide prompt/output length metadata.
+          </p>
+
+          <div class="field" style="margin-bottom: 10px;">
+            <label for="wb-prompt">Plaintext Prompt (encrypted locally before touching Solana)</label>
+            <textarea id="wb-prompt" rows="3">Summarize my confidential Q4 liquidity posture without revealing positions.</textarea>
+          </div>
+
+          <div class="grid-3" style="margin-bottom: 12px;">
+            <div class="field">
+              <label for="wb-prompt-bucket">Prompt Bucket (Wire)</label>
+              <select id="wb-prompt-bucket">
+                <option value="128">128 B inline (66 B max UTF-8)</option>
+                <option value="256" selected>256 B inline (194 B max UTF-8)</option>
+                <option value="512">512 B inline (450 B max UTF-8)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wb-out-bucket">Output Token Bucket</label>
+              <select id="wb-out-bucket">
+                <option value="32">32 tokens</option>
+                <option value="64" selected>64 tokens</option>
+                <option value="128">128 tokens</option>
+                <option value="256">256 tokens</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="wb-jitter">Timing-Jitter Policy</label>
+              <select id="wb-jitter">
+                <option value="0">0 ms (off)</option>
+                <option value="150">150 ms</option>
+                <option value="500" selected>500 ms</option>
+                <option value="1500">1,500 ms</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="kpi" style="margin-bottom: 12px;">
+            <div style="display:flex; justify-content:space-between; font-size:11.5px; margin-bottom:6px;">
+              <span class="mono">Live Fixed-Bucket Byte Breakdown</span>
+              <span class="mono" id="wb-pad-summary">0 / 256 B</span>
+            </div>
+            <div class="stacked-bar" id="wb-pad-bar">
+              <div class="seg-msg" id="wb-seg-msg" style="width:25%"></div>
+              <div class="seg-hdr" id="wb-seg-hdr" style="width:4%"></div>
+              <div class="seg-pad" id="wb-seg-pad" style="width:50%"></div>
+              <div class="seg-env" id="wb-seg-env" style="width:21%"></div>
+            </div>
+            <div class="legend-row" id="wb-pad-legend"></div>
+            <div style="font-size:11.5px; color:var(--text-dim); margin-top:8px;">
+              <strong>Why fixed buckets matter:</strong> Solana validators, GPU workers, and custodians see the length of <span class="mono">PromptJob.prompt_data</span> and decode step counts. Padding every prompt to an exact <span class="mono">128 / 256 / 512 B</span> envelope and committing to a fixed output-token bucket (<span class="mono">32 / 64 / 128 / 256</span>) + timing jitter mitigates length-based side channels (see <span class="mono">SECURITY_MODEL.md</span> §3).
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary" id="btn-wb-encrypt">1. Pad &amp; Encrypt (DFCT)</button>
+            <button type="button" class="btn btn-good" id="btn-wb-sign">2. Sign SubmitPrompt Tx</button>
+            <button type="button" class="btn" id="btn-wb-decrypt">3. Decrypt &amp; Unpad Response (DFRS)</button>
+            <button type="button" class="btn btn-warn" id="btn-wb-erasure">4. Sign ChallengeErasure (op 13)</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Envelope, Signed Tx &amp; In-Browser Decryption</span>
+            <span class="pill pill-green" id="wb-status-pill">READY</span>
+          </h2>
+          <p class="subtitle">
+            Connect Talisman / Phantom / Solflare / Backpack (preferring <span class="mono">solana:devnet</span>) or click <strong>1-Click Devnet Burner Keypair</strong> above, then run steps 1&ndash;4 end-to-end.
+          </p>
+
+          <div class="verdict verdict-pass" id="wb-verdict">
+            <div class="verdict-title" id="wb-verdict-title">READY · Enter a prompt and run steps 1&ndash;4</div>
+            <div id="wb-verdict-body">Step 1 generates a fresh per-prompt ephemeral X25519 keypair, pads to your selected fixed bucket, and produces a byte-exact dreggference-node DFCT ciphertext envelope.</div>
+          </div>
+
+          <div class="kpi" style="margin-bottom: 10px;">
+            <div class="kpi-label">Ephemeral Prompt X25519 Pubkey (32 B) &amp; AEAD Tag (16 B)</div>
+            <div class="hex" id="wb-ephem-hex">—</div>
+            <div class="kpi-label" style="margin-top:8px;">Derived PromptJob PDA &amp; Signed Legacy Tx Size</div>
+            <div class="hex" id="wb-tx-meta">—</div>
+            <div class="kpi-label" style="margin-top:8px;">Decrypted &amp; Unpadded Response (DFRS Verified In-Browser)</div>
+            <div class="mono" id="wb-decrypted-out" style="color:#86efac; font-size:12.5px; margin-top:3px; word-break:break-word;">—</div>
+          </div>
+
+          <h3>Workbench Cryptographic Transcript</h3>
+          <div class="log-box" id="wb-log"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Confidential AI Jobs & Ring71 + OuterLab Stepper -->
+    <section id="tab-jobs" class="tab-panel" role="tabpanel">
+      <div class="grid-4">
+        <div class="kpi">
+          <div class="kpi-label">Optimistic 3-Tx Lifecycle</div>
+          <div class="kpi-val">32,485 CU</div>
+          <div class="kpi-sub">~$0.0023 @ $150/SOL (submit + post + settle)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Eager PQ vFHE Peak Step</div>
+          <div class="kpi-val">915,031 CU</div>
+          <div class="kpi-sub">Strictly &lt;= 1.0M CU/tx (1.4M SBF cap)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Real Fixture (r1, n0=16)</div>
+          <div class="kpi-val">7,776 B</div>
+          <div class="kpi-sub">9 chunks (&lt;= 960 B) · 100% rent reclaimed</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">$DREGG Treasury Fee</div>
+          <div class="kpi-val">0%</div>
+          <div class="kpi-sub">85% GPU / 15% Custodians (vs 70/15/15 USDC)</div>
+        </div>
+      </div>
+
+      <div class="grid-2 section-gap">
+        <div class="card">
+          <h2>
+            <span>Stateful Ring71 + OuterLab SBF Verifier</span>
+            <span class="pill pill-devnet" id="r71-step-badge">Step 0 / 34</span>
+          </h2>
+          <p class="subtitle">
+            Real fixture <span class="mono">ring71_outer_lab_r1.bin</span> (<span class="mono">delta_0 &lt;= 1.0045</span>, 144-slot CRT over <span class="mono">Z_{p61}[X]/Phi_71(X)</span>, SHA-256 <span class="mono" id="r71-sha"></span>).
+          </p>
+
+          <div class="verdict verdict-pass" id="r71-verdict">
+            <div class="verdict-title" id="r71-verdict-title">READY · ProofBuffer uploaded (7,776 B), awaiting step #0</div>
+            <div id="r71-verdict-body">Step through all 34 on-chain SBF transactions or simulate an AUDIT-3 post-freeze TOCTOU buffer mutation.</div>
+          </div>
+
+          <div class="btn-row" style="margin-bottom: 12px;">
+            <button type="button" class="btn btn-primary" id="btn-r71-step">Step Forward (+1 tx)</button>
+            <button type="button" class="btn" id="btn-r71-phase">Next Phase</button>
+            <button type="button" class="btn btn-good" id="btn-r71-runall">Run All 34 Steps</button>
+            <button type="button" class="btn btn-danger" id="btn-r71-tamper">Simulate Buffer Tamper (AUDIT-3)</button>
+            <button type="button" class="btn" id="btn-r71-reset">Reset</button>
+          </div>
+
+          <div class="kpi" style="margin-bottom: 10px;">
+            <div style="display:flex; justify-content:space-between; font-size:11.5px; margin-bottom:5px;">
+              <span class="mono">Step CU vs 1,400,000 SBF Tx Cap</span>
+              <span class="mono" id="r71-cu-label">0 / 1,400,000 CU (0.0%)</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" id="r71-cu-bar" style="width:0%"></div></div>
+            <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text-dim); margin-top:6px;">
+              <span id="r71-state-flags">ProofBuffer.frozen = 0 · job.vfhe_verified = 0</span>
+              <span id="r71-total-cu">Cumulative: 0 CU</span>
+            </div>
+          </div>
+
+          <div class="phase-list" id="r71-phases"></div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Token-2022 $DREGG Economics &amp; Split Verifier</span>
+            <span class="pill pill-green">Exact u64 Conservation</span>
+          </h2>
+          <p class="subtitle">
+            Mirrors <span class="mono">dreggference_wire::protocol::compute_settlement_split</span> and Sybil-capped reputation weight <span class="mono">min(bond, cap) * isqrt(epochs + 1)</span> (proved in <span class="mono">VaultInvariants.lean</span>).
+          </p>
+
+          <div class="btn-row" style="margin-bottom: 12px;">
+            <button type="button" class="btn btn-sm btn-active" id="btn-pay-dregg">Pay in $DREGG (0% Treasury)</button>
+            <button type="button" class="btn btn-sm" id="btn-pay-usdc">Pay in USDC / SOL (70/15/15)</button>
+          </div>
+
+          <div class="field" style="margin-bottom: 10px;">
+            <label for="escrow-amount">Job Escrow Amount (atomic units, e.g. 6 decimals = 1,000,000)</label>
+            <input id="escrow-amount" type="number" min="1" step="1" value="1000000">
+          </div>
+
+          <div class="slider-row">
+            <label for="royalty-bps" class="mono" style="font-size:12px;">Private-LoRA Royalty: <strong id="royalty-label">5.00% (500 bps)</strong></label>
+            <input id="royalty-bps" type="range" min="0" max="2500" step="50" value="500">
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Recipient</th><th>Rule</th><th class="num">Atomic Payout</th><th class="num">Share</th></tr>
+              </thead>
+              <tbody id="split-table-body"></tbody>
+            </table>
+          </div>
+
+          <h3 style="margin-top: 16px;">Workflow Cost &amp; SBF Program Footprint</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Program / Workflow</th><th class="num">SBF Size</th><th class="num">Measured CU</th></tr>
+              </thead>
+              <tbody>
+                <tr><td class="mono">dreggference-program</td><td class="num">434 KiB</td><td class="num">32,485 (Opt) / 915k peak (vFHE)</td></tr>
+                <tr><td class="mono">dreggference-darkfba</td><td class="num">18 KiB</td><td class="num">24,999 (op 1) / 31,178 (op 2)</td></tr>
+                <tr><td class="mono">dreggference-col-dispute</td><td class="num">32 KiB</td><td class="num">133,564 – 133,567 (K=5120 cell)</td></tr>
+                <tr><td class="mono">dreggference-agent-vault</td><td class="num">62 KiB</td><td class="num">13,879 – 34,183 (4–16 rows)</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Dark FBA 256-Order Clearing Visualizer -->
+    <section id="tab-fba" class="tab-panel" role="tabpanel">
+      <div class="grid-4">
+        <div class="kpi">
+          <div class="kpi-label">Batch Size (Real Ext5 Fixture)</div>
+          <div class="kpi-val" id="fba-kpi-n">256 orders</div>
+          <div class="kpi-sub">128 bids · 128 asks · 64 discrete ticks</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Clearing Tick / Farkas Dual</div>
+          <div class="kpi-val" id="fba-kpi-price">p* = 31 · d* = 31</div>
+          <div class="kpi-sub">Volume V* = 1,045 lots · 0 duality gap</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Single-Packet Tx (opcode 2)</div>
+          <div class="kpi-val">1,014 B · 31,178 CU</div>
+          <div class="kpi-sub">Fits in 1 Solana tx (&lt;= 1,232 B MTU)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Realized vs Dual Surplus</div>
+          <div class="kpi-val" id="fba-kpi-surplus">26,835 / 26,835</div>
+          <div class="kpi-sub" id="fba-kpi-gap">Farkas gap = 0 (globally optimal)</div>
+        </div>
+      </div>
+
+      <div class="card section-gap">
+        <h2>
+          <span>In-Browser `FBA1` Farkas Verifier &amp; MEV Attack Lab</span>
+          <span class="pill pill-green" id="fba-status-pill">VERIFIED</span>
+        </h2>
+        <p class="subtitle">
+          Executes an exact JavaScript port of <span class="mono">crates/dreggference-darkfba/src/lib.rs::verify()</span> and SHA-256 commitment checks (<span class="mono">dreggference/fba/book/v1</span>, <span class="mono">dreggference/fba/fills/v1</span>) directly over the real 256-order <span class="mono">Ext5</span> fixture.
+        </p>
+
+        <div class="btn-row" style="margin-bottom: 12px;">
+          <button type="button" class="btn btn-good" id="btn-fba-honest">Verify Honest 256-Order Cert</button>
+          <button type="button" class="btn btn-danger" id="btn-fba-tamper-marginal">Tamper Marginal Fill (MEV Attack)</button>
+          <button type="button" class="btn btn-danger" id="btn-fba-tamper-itm">Underfill Strictly ITM Bid (MEV Skim)</button>
+          <button type="button" class="btn btn-warn" id="btn-fba-tamper-price">Shift Price Above Limit (p* = 32)</button>
+          <button type="button" class="btn btn-warn" id="btn-fba-tamper-salt">Flip 1 Bit in Book Salt</button>
+        </div>
+
+        <div class="verdict verdict-pass" id="fba-verdict">
+          <div class="verdict-title" id="fba-verdict-title">PASS · 256-Order Farkas Clearing Certificate Verified</div>
+          <div id="fba-verdict-body">Running live verification...</div>
+        </div>
+
+        <div class="grid-2">
+          <div>
+            <h3>Cumulative Bid Demand vs. Ask Supply Curves (Ticks 0..63)</h3>
+            <div class="chart-box">
+              <svg id="fba-svg" viewBox="0 0 640 310" role="img" aria-label="Dark FBA supply and demand curves"></svg>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:14px; font-size:11.5px; color:var(--text-dim); margin-top:8px;">
+              <span><strong style="color:#38bdf8;">&#9644;</strong> Cumulative Bid Demand</span>
+              <span><strong style="color:#22c55e;">&#9644;</strong> Cumulative Ask Supply</span>
+              <span><strong style="color:#f59e0b;">&#9679;</strong> Clearing Cross (p*=31, V*=1,045)</span>
+            </div>
+          </div>
+
+          <div>
+            <h3>Live Verified `FBA1` 77-Byte State &amp; Marginal Orders (tick = 31)</h3>
+            <div class="kpi" style="margin-bottom:10px;">
+              <div class="kpi-label">Batch Address (32 B)</div>
+              <div class="hex" id="fba-batch-addr"></div>
+              <div class="kpi-label" style="margin-top:8px;">SHA-256 book_root (dreggference/fba/book/v1)</div>
+              <div class="hex" id="fba-book-root"></div>
+              <div class="kpi-label" style="margin-top:8px;">SHA-256 fill_root (dreggference/fba/fills/v1)</div>
+              <div class="hex" id="fba-fill-root"></div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Slot</th><th>Side</th><th class="num">Tick</th><th class="num">Qty</th><th class="num">Fill</th><th>Status</th></tr>
+                </thead>
+                <tbody id="fba-marginal-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 1,072 B Attested ErasureReceipt & Honest 1-of-3 Threat Model -->
+    <section id="tab-erasure" class="tab-panel" role="tabpanel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>
+            <span>1,072 B Attested ErasureReceipt Verifier</span>
+            <span class="pill pill-violet" id="er-status-pill">ATTESTED VERIFIED</span>
+          </h2>
+          <p class="subtitle">
+            Loads real <span class="mono">688 B</span> algebraic core (<span class="mono">erasure_receipt_688b.bin</span>, <span class="mono">realm = 42</span>, <span class="mono">target = 7</span>) and evaluates exact BigInt <span class="mono">B61Ext5</span> sums modulo <span class="mono">p61 = 2^61 - 2^54 + 1</span> alongside the <span class="mono">1,072 B</span> custodian-attested envelope (<span class="mono">hfhss/plastic-memory/erasure-attest/v3</span>).
+          </p>
+
+          <div class="btn-row" style="margin-bottom: 12px;">
+            <button type="button" class="btn btn-good" id="btn-er-honest">Verify Honest 1,072 B Receipt</button>
+            <button type="button" class="btn btn-danger" id="btn-er-forge">Forge Offline 688 B Core (AUDIT-5)</button>
+            <button type="button" class="btn btn-warn" id="btn-er-lazy">Simulate Lazy Custodian (Bad MAC)</button>
+          </div>
+
+          <div class="verdict verdict-pass" id="er-verdict">
+            <div class="verdict-title" id="er-verdict-title">PASS · 1,072 B Custodian-Attested ErasureReceipt Verified</div>
+            <div id="er-verdict-body">Exact B61Ext5 sums and attestation checks will appear here.</div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Check Layer</th><th>Equation / Binding</th><th>Result</th></tr>
+              </thead>
+              <tbody id="er-checks-tbody"></tbody>
+            </table>
+          </div>
+
+          <h3 style="margin-top: 14px;">Wire Anatomy (`688 B` Core + `384 B` Attestation = `1,072 B`)</h3>
+          <div class="grid-4">
+            <div class="kpi"><div class="kpi-label">Header</div><div class="kpi-val">16 B</div><div class="kpi-sub">realm + target</div></div>
+            <div class="kpi"><div class="kpi-label">3x Algebraic Core</div><div class="kpi-val">672 B</div><div class="kpi-sub">commit + 4 Ext5 + tag</div></div>
+            <div class="kpi"><div class="kpi-label">State Chain + PKs</div><div class="kpi-val">192 B</div><div class="kpi-sub">prev_commits + 3 PKs</div></div>
+            <div class="kpi"><div class="kpi-label">3x Ed25519 Sigs</div><div class="kpi-val">192 B</div><div class="kpi-sub">verify_strict</div></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Honest 1-of-3 Threat Model Simulator</span>
+            <span class="pill pill-amber">Zero Magical Thinking</span>
+          </h2>
+          <p class="subtitle">
+            Toggle each custodian between <em>Honest (wipes share + refreshes zero-share rho)</em> and <em>Malicious (secretly snapshotted RAM before wiping)</em>. Proved in <span class="mono">VaultInvariants.lean::one_honest_custodian_refresh_bijection</span>.
+          </p>
+
+          <div class="verdict verdict-pass" id="er-threat-verdict">
+            <div class="verdict-title" id="er-threat-title">INFORMATION-THEORETICALLY UNRECOVERABLE (3 of 3 honest)</div>
+            <div id="er-threat-body">Even against an unbounded post-quantum adversary, the deleted episode cannot be reconstructed.</div>
+          </div>
+
+          <div class="grid-3" id="er-custodians-grid"></div>
+
+          <div class="kpi" style="margin-top: 14px;">
+            <div class="kpi-label">Hard Physical Boundary (Read Honestly)</div>
+            <div style="font-size:12.5px; color:var(--text-dim); margin-top:4px;">
+              No cryptographic receipt can physically stop a dishonest server from copying its own RAM before zeroizing.
+              Under <strong>3-of-3 additive secret sharing</strong>, if even <strong>1 of 3 custodians</strong> honestly deletes and refreshes, any <strong>2 colluding RAM snapshots</strong> are statistically independent of the erased episode. If <strong>all 3 collude and snapshot RAM</strong>, offline reconstruction is possible — defense rests on independent bonded operators.
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Agent Risk-Polytope (A x' <= b) Vault Simulator -->
+    <section id="tab-vault" class="tab-panel" role="tabpanel">
+      <div class="grid-4">
+        <div class="kpi">
+          <div class="kpi-label">Portfolio NAV (USD)</div>
+          <div class="kpi-val" id="v-kpi-nav">$100,000.00</div>
+          <div class="kpi-sub" id="v-kpi-hwm">Ratcheted HWM: $100,000.00</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Drawdown Floor (5.00%)</div>
+          <div class="kpi-val" id="v-kpi-floor">$95,000.00</div>
+          <div class="kpi-sub" id="v-kpi-dd">Current drawdown: 0.00%</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Epoch Spend / Cap</div>
+          <div class="kpi-val" id="v-kpi-spend">$0 / $80k</div>
+          <div class="kpi-sub" id="v-kpi-epoch">Epoch 1 · Nonce 0</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">SBF Execution Cost</div>
+          <div class="kpi-val">13.8k – 34.2k CU</div>
+          <div class="kpi-sub">4–16 polytope rows · 62 KiB .so</div>
+        </div>
+      </div>
+
+      <div class="card section-gap">
+        <h2>
+          <span>Non-Possession Agent Policy-Guard PDA (`keygate` + `dreggference-agent-vault`)</span>
+          <span class="pill pill-green" id="v-status-pill">HEALTHY</span>
+        </h2>
+        <p class="subtitle">
+          Policy-guard PDA simulator running exact BigInt arithmetic matching <span class="mono">crates/dreggference-agent-vault/src/{wire,processor}.rs</span> (pinned pools, <span class="mono">u128</span> ceil slippage floor, ratcheted HWM drawdown, convex polytope <span class="mono">A x' &lt;= b</span> slacks, and Farkas dual <span class="mono">y^T(b - s) == (A^T y)^T x'</span>; SPL/DEX CPI &amp; on-chain oracle reads are next-stage custody wiring).
+        </p>
+
+        <div class="btn-row" style="margin-bottom: 12px;">
+          <button type="button" class="btn btn-good" id="btn-v-safe">Execute Safe Swap ($10k USDC &rarr; 100 SOL)</button>
+          <button type="button" class="btn btn-danger" id="btn-v-honeypot">Try Honeypot Pool</button>
+          <button type="button" class="btn btn-danger" id="btn-v-slowbleed">Try Slow-Bleed Drawdown</button>
+          <button type="button" class="btn btn-warn" id="btn-v-polytope">Try Polytope Breach (Buy 210 SOL)</button>
+          <button type="button" class="btn btn-warn" id="btn-v-injection">Try Free-Text Memo / Broker Escalation</button>
+          <button type="button" class="btn" id="btn-v-reset">Reset Vault</button>
+        </div>
+
+        <div class="verdict verdict-pass" id="v-verdict">
+          <div class="verdict-title" id="v-verdict-title">READY · Vault Initialized ($100,000 NAV · 2 Pinned Pools · 3 Polytope Rows)</div>
+          <div id="v-verdict-body">Test a legitimate swap or launch a compromised-agent attack to verify deterministic on-chain rejection.</div>
+        </div>
+
+        <div class="grid-2">
+          <div>
+            <h3>Tracked Asset Balances &amp; Convex Risk Polytope (`A x' &lt;= b`)</h3>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Asset</th><th class="num">Oracle Price</th><th class="num">Balance</th><th class="num">USD Value</th></tr>
+                </thead>
+                <tbody id="v-assets-tbody"></tbody>
+              </table>
+            </div>
+
+            <h3 style="margin-top: 14px;">Exact Primal Slacks &amp; Farkas Dual Witness (`y = [1, 2, 1]`)</h3>
+            <div id="v-polytope-rows" class="phase-list"></div>
+          </div>
+
+          <div>
+            <h3>Drawdown Cushion vs. Ratcheted HWM &amp; Action Audit Log</h3>
+            <div class="kpi" style="margin-bottom: 10px;">
+              <div style="display:flex; justify-content:space-between; font-size:11.5px; margin-bottom:5px;">
+                <span class="mono">Drawdown Cushion Remaining (5.00% Cap)</span>
+                <span class="mono" id="v-dd-label">$5,000.00 above floor</span>
+              </div>
+              <div class="bar-track"><div class="bar-fill" id="v-dd-bar" style="width:100%"></div></div>
+              <div style="font-size:11px; color:var(--text-dim); margin-top:6px;" id="v-farkas-eq">
+                Farkas Dual Check: y^T(b - s) == (A^T y)^T x' = verified
+              </div>
+            </div>
+            <div class="log-box" id="v-log"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>dreggference · Apache-2.0 OR MIT · Static zero-build verifier (works 100% offline &amp; on GitHub Pages)</span>
+      <span>Docs: <a href="https://github.com/emberian/dreggference/blob/main/docs/DARK_FBA_GUIDE.md">DARK_FBA_GUIDE.md</a> · <a href="https://github.com/emberian/dreggference/blob/main/docs/CONTRACTS_INTEGRATION_GUIDE.md">CONTRACTS_INTEGRATION_GUIDE.md</a> · <a href="https://github.com/emberian/dreggference/blob/main/docs/SECURITY_MODEL.md">SECURITY_MODEL.md</a></span>
+    </footer>
+  </div>
+
+  <script src="fixtures.js"></script>
+  <script src="crypto.js"></script>
+  <script src="wallet.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
