@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dark-PoUW — mine the matmul, never see the prompt</title>
-<meta name="description" content="Proof of useful work on encrypted tensors: blind Ternary Bonsai 27B matrix mining, K-loop TurboSHAKE256 tickets, exact dual-prime integer settlement. Verify a real proof in your browser.">
+<meta name="description" content="Proof of useful work on encrypted tensors: full-width 5120×34816 PTQ1_0 Ternary Bonsai 2.5 27B mining, TM=16 batch-aware Vulkan kernels, exact dual-prime integer settlement, 30-bit Matrix-FHE, and post-quantum agentic guardrails.">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -12,26 +12,28 @@
   <a class="brand" href="#">DARK<span>-</span>PoUW</a>
   <nav>
     <a href="#verify">Verify</a>
-    <a href="#markets">Markets</a>
+    <a href="#markets">Two Tiers</a>
+    <a href="#agentic">Agentic Stack</a>
     <a href="#deep">Internals</a>
-    <a href="#limits">Limits</a>
+    <a href="#limits">Scope</a>
   </nav>
 </header>
 
 <main>
 <section class="hero">
-  <p class="kicker">Proof of useful work on encrypted tensors</p>
+  <p class="kicker">Proof of useful work on encrypted tensors · Full-width PTQ1_0</p>
   <h1>Mine the matmul.<br><em>Never see the prompt.</em></h1>
-  <p class="lede">Miners multiply <strong>Ternary Bonsai 2.5 27B</strong> weights against Matrix-LWE ciphertexts. Their lottery tickets come from inside the GEMM's K-loop, and they are paid only when an exact integer settlement checks out. Below, a real proof from a real layer is verified in your browser, with no server involved.</p>
+  <p class="lede">Miners multiply full-width <strong>Ternary Bonsai 2.5 27B</strong> <code>PTQ1_0</code> weights against <code>d = 2560</code> Matrix-LWE ciphertexts inside fused GPU K-loops. Lottery tickets verify directly against the plane-independent <code>PTQ1_0</code> Merkle root with structural rank admissibility, and exact dual-prime integer settlement pays out with zero float drift. Below, a real <code>5120 × 34816</code> proof is verified live in this tab.</p>
   <div class="tiles" id="hero-tiles">
-    <div class="tile"><b id="t-proof">—</b><span>winning-tile proof, this vector<br><i>5,547–5,612 B at full 5120×34816</i></span></div>
-    <div class="tile"><b id="t-verify">—</b><span>your browser, tile + settlement<br><i>measured live, this page</i></span></div>
-    <div class="tile"><b>2<sup>−183</sup></b><span>per-probe forgery bound, M61 leg<br><i>plus 1/p61<sup>5</sup> on the p61 leg</i></span></div>
-    <div class="tile"><b id="t-dec">—</b><span>custodian decryption mismatches<br><i>exact integers, no float drift</i></span></div>
+    <div class="tile"><b id="t-proof">—</b><span>full 5120×34816 tile + PTQ1_0 opening<br><i id="t-proof-sub">CBOR v2 + 4.1 KB PTQ1_0 block</i></span></div>
+    <div class="tile"><b id="t-verify">—</b><span>browser full 5120×34816 PTQ1_0 proof<br><i id="t-verify-sub">measured live, zero dependencies</i></span></div>
+    <div class="tile"><b>168.6 b</b><span>quantum Core-SVP (187.6 b classical)<br><i>d = 2560 Q5, 1 corrupt custodian</i></span></div>
+    <div class="tile"><b id="t-dec">—</b><span>custodian decryption mismatches<br><i>full 5120×34816, exact U<sub>p</sub> = S<sub>p</sub>W</i></span></div>
   </div>
   <div class="cta">
-    <a class="btn primary" href="#verify">Verify a real proof ↓</a>
-    <a class="btn" href="#markets">See the two-tier economics</a>
+    <a class="btn primary" href="#verify">Verify full 5120×34816 proof ↓</a>
+    <a class="btn" href="#markets">Two-tier GPU &amp; TPU economics</a>
+    <a class="btn" href="#agentic">Confidential agentic stack</a>
   </div>
 </section>
 
@@ -39,12 +41,12 @@
   <h2>The problem</h2>
   <div class="grid2">
     <article class="card">
-      <h3>Proof-of-work burns power on hashes nobody needs.</h3>
-      <p>Bitcoin and Kaspa spend gigawatts on SHA-256d and kHeavyHash preimages. The work exists only to be thrown away.</p>
+      <h3>Proof-of-work burns gigawatts on throwaway hashes.</h3>
+      <p>Conventional PoW spends energy on SHA-256d or kHeavyHash preimages that serve no external buyer. Early GPU PoUW networks collapsed to 0% real AI inference whenever serving I/O let rational miners self-seed dummy tensors.</p>
     </article>
     <article class="card">
-      <h3>“Decentralized AI” hands miners your prompt.</h3>
-      <p>In typical decentralized-inference designs, Bittensor subnets among them, the miner receives the prompt in plaintext, so no enterprise can send it real data. Validators score answers with spot checks or similarity. That scoring can be gamed with cached outputs and low-rank shortcuts, and float drift looks the same as cheating.</p>
+      <h3>“Decentralized AI” hands anonymous miners your prompt.</h3>
+      <p>Broadcast-plaintext inference exposes every enterprise prompt to untrusted workers, while floating-point spot checks cannot separate rounding drift from cached or low-rank cheating. Confidentiality requires encrypted activations, binding to real model weights, and exact integer settlement.</p>
     </article>
   </div>
 </section>
@@ -53,90 +55,108 @@
   <h2>What Dark-PoUW does</h2>
   <div class="grid3">
     <article class="card num" data-n="01">
-      <h3>Blind useful mining</h3>
-      <p>Activations are split three ways between custodians, rotated by the layer's own H<sub>1024</sub>, and encrypted under five-plane Q5 Matrix-LWE (<code>d = 2048</code>, lattice-only estimate 143.1 bits classical, at most 2<sup>16</sup> rows per key). The miner runs the ternary GEMM that <code>llama.cpp</code> would run anyway, routed through <code>LLAMA_MUL_MAT_HOOK_LIB</code>, on residues it cannot open. The fused kernel keeps each K-slab in 24 KB of threadgroup memory.</p>
+      <h3>PTQ1_0-native blind mining</h3>
+      <p>Activations are split across three custodians, rotated by <code>H<sub>1024</sub></code> locally on shares, and encrypted under <code>d = 2560</code> Matrix-LWE (<code>187.6b</code> classical / <code>168.6b</code> quantum Core-SVP for 5-plane <code>Q5</code>; <code>149.5b / 134.8b</code> for 6-plane <code>Q<sub>PT6</sub></code>; <code>≤ 2<sup>16</sup></code> rows/key). The fused RDNA2 Vulkan kernel (<code>dpw_mine.comp</code>, <code>24.25 KB</code> LDS, <code>v_dot4</code>, <code>TM ∈ {16,32,64,128}</code>) decodes <code>PTQ1_0</code> trits on the fly with <strong>0 B dense randomizer bloat</strong>.</p>
     </article>
     <article class="card num" data-n="02">
-      <h3>Tickets from inside the K-loop</h3>
-      <p>Every 16×16 sub-tile of every 128-wide K-slab of the low-rank-noised product is hashed with full TurboSHAKE256 (two Keccak-p[1600,12] calls per ticket) by default. The labelled NH fast mode instead uses a per-header keyed Toeplitz-NH compressor and one sponge call; proofs verify only in their mined mode. The smallest ticket wins. The proof is two strips, their Merkle paths and the sub-tile, about 5 KB, and it is verified in O(r²). In the crate's and the fork's registered verifiers the weight strip must also open against the registered model weight, so every valid ticket comes from a product with that weight. A miner still chooses its own activations, zero if it likes, at the same measured cost per nonce as the useful job (0.96–1.06× on a 32-core EPYC): binding gives parity with that miner, not a lower bound on the work.</p>
+      <h3>Registered tickets &amp; rank teeth</h3>
+      <p>Every <code>16×16</code> sub-tile of every 128-wide K-slab hashes via midstate <code>TurboSHAKE256</code> (or labelled <code>Toeplitz-NH</code> fast mode). Registered verification opens the winning <code>128×128</code> <code>PTQ1_0</code> block (<code>3,584 B</code> trits + <code>128 B</code> scales + Merkle path ≈ <code>4.1 KB</code>) against the plane-independent weight root and checks <strong>full rank ≥ 127</strong>, <strong>all 12 off-diagonal 32×32 ranks ≥ 24</strong>, and <strong>16×16 Kronecker rank ≥ 12</strong>.</p>
     </article>
     <article class="card num" data-n="03">
-      <h3>Exact integer settlement</h3>
-      <p>The miner returns <code>Y5</code> and a quotient lift <code>Z</code> with <code>B·W = Y5 + Q5·Z</code> over ℤ. Freivalds checks modulo p61 = 2<sup>61</sup>−2<sup>54</sup>+1 and M61 = 2<sup>61</sup>−1, with probes hashed from the whole claim, pin that integer identity. There is no tolerance and no “close enough”: one wrong output bit fails.</p>
+      <h3>Verify-before-decrypt v2 settlement</h3>
+      <p>Before custodians touch their exact mod-<code>Q</code> hints <code>U<sub>p</sub> = S<sub>p</sub>W</code>, public <code>v2</code> settlement checks <code>B<sub>c</sub>·W = Y5 + Q5·Z</code> over ℤ via range bounds plus dual-prime Freivalds modulo <code>p61</code> (<code>B61Ext5</code>, <code>1/p61<sup>5</sup></code>) and <code>M61</code> (3 probes, <code>2<sup>−183</sup></code>), with challenges bound to operand digests. Zero secret-key queries and zero float tolerance.</p>
     </article>
   </div>
 </section>
 
 <section id="verify" class="verify">
-  <h2>Verify a real proof</h2>
-  <p class="sub">The vector below was exported by <code>crates/dark-pouw/examples/export_web_proof_vector.rs</code> from the real layer-0 <code>gate_proj</code> of Ternary Bonsai 2.5 27B. Everything on this page is recomputed by <code>verifier.js</code>, a zero-dependency port of the crate. Each verdict is also compared with the one the Rust crate reached on the same input.</p>
+  <h2>Verify a real full-width proof</h2>
+  <p class="sub">Exported by <code>crates/dark-pouw/examples/export_web_proof_vector.rs</code> from the real full-width <code>5120 × 34816</code> layer-0 <code>gate|up</code> projection of <strong>Ternary Bonsai 2.5 27B</strong> in native <code>PTQ1_0</code> format, padded with batch-aware <code>TM = 16</code> short row tiles for a <code>T = 4</code> MTP speculative batch. Every check below executes in <code>verifier.js</code> (zero dependencies) and cross-checks bit-for-bit against the Rust <code>dark-pouw</code> crate.</p>
 
   <div class="prov" id="prov"><div class="loading">loading vector…</div></div>
 
   <div class="selftest" id="selftest"></div>
 
   <div class="buttons" role="group" aria-label="verifier actions">
-    <button class="act honest" id="b-honest" disabled>Verify honest Bonsai 27B proof</button>
-    <button class="act tamper" id="b-t1" disabled><small>Tamper 1</small>Low-rank shortcut tile</button>
-    <button class="act tamper" id="b-t2" disabled><small>Tamper 2</small>Flip 1 ternary weight trit</button>
-    <button class="act tamper" id="b-t3" disabled><small>Tamper 3</small>Replay losing nonce</button>
-    <button class="act tamper" id="b-t4" disabled><small>Tamper 4</small>Forge output Y[0,0] + 1</button>
+    <button class="act honest" id="b-honest" disabled><small>Full 5120×34816 · PTQ1_0</small>Verify honest Bonsai 27B proof</button>
+    <button class="act tamper" id="b-t1" disabled><small>Tamper 1 · Weight binding</small>Stacked-H zero-weight shortcut</button>
+    <button class="act tamper" id="b-t2" disabled><small>Tamper 2 · Off-diag 32×32</small>Low-rank shift J₁₂₈ − I₁₂₈</button>
+    <button class="act tamper" id="b-t3" disabled><small>Tamper 3 · Kronecker 16×16</small>Walsh-Hadamard H₁₂₈ block</button>
+    <button class="act tamper" id="b-t4" disabled><small>Tamper 4 · PTQ1_0 Merkle</small>Flip 1 trit in PTQ1_0 block</button>
+    <button class="act tamper" id="b-t5" disabled><small>Tamper 5 · v2 Settlement</small>Forge output Y5[0,0] + 1</button>
   </div>
 
   <div class="console" id="console" aria-live="polite">
-    <div class="verdict idle" id="verdict">Pick an action. Every check runs here, in this tab.</div>
+    <div class="verdict idle" id="verdict">Pick an action. Every cryptographic check runs live in this tab.</div>
     <div class="what" id="what"></div>
     <ol class="steps" id="steps"></ol>
     <div class="foot" id="foot"></div>
   </div>
 
   <div class="bytes">
-    <h3>What the 5 KB proof is made of</h3>
+    <h3>Wire witness breakdown (full 5120 × 34816 job)</h3>
     <div class="segbar" id="segbar" role="img" aria-label="proof byte breakdown"></div>
     <div class="seglegend" id="seglegend"></div>
   </div>
 
   <div class="noise">
     <h3>What the miner saw</h3>
-    <p class="sub">The first 8 ciphertext rows × 1024 columns, plane <span id="noise-p">p</span>, one pixel per residue. Under it are the eight prompt tokens they encrypt. The key was drawn from OS entropy and thrown away once the exporter had checked that the custodians decrypt all 2,048 outputs exactly, so nobody can open these residues now.</p>
-    <canvas id="noise" width="1024" height="8" aria-label="ciphertext residues rendered as pixels"></canvas>
+    <p class="sub">First 4 encrypted MTP batch rows × 1024 columns (first <code>H<sub>1024</sub></code> rotation block of the <code>4 × 5120</code> ciphertext), plane <span id="noise-p">p</span>, one pixel per residue. The <code>d = 2560</code> 3-custodian key came from OS entropy and was discarded after verifying <code>0</code> mismatches across all <code>139,264</code> decrypted <code>gate|up</code> outputs.</p>
+    <canvas id="noise" width="1024" height="4" aria-label="ciphertext residues rendered as pixels"></canvas>
     <div class="toks" id="toks"></div>
   </div>
 </section>
 
 <section id="markets" class="markets">
-  <h2>Two tiers, honestly priced</h2>
+  <h2>Two tiers &amp; accelerator datapaths</h2>
   <div class="grid2">
     <article class="card tier">
-      <p class="tag">Tier 1 · open weights</p>
-      <h3>Subsidized blind proof-of-work</h3>
-      <p>With public weights, the three custodians could each evaluate <code>[X]·W</code> on their own share for about 8 int8 GEMM-equivalents and zero bytes on the wire. Outsourcing to a miner does <strong>not</strong> save them compute. Tier 1 is a <strong>proof-of-work workload</strong>. The block reward pays for it, and the chain gets useful, privately computed Bonsai 27B / Qwen3.5 matmuls instead of burned hashes.</p>
-      <p>Batching sets the price. The miner pads to 128-row slabs, so a <code>T = 1</code> decode step costs as much as <code>T = 128</code>. Batched MTP speculative drafts fill those slabs with tokens a model can actually use.</p>
+      <p class="tag">Tier 1 · open weights · GPU Dark-PoUW + LPN + two-plane 3PC</p>
+      <h3>PTQ1_0 blind mining &amp; malicious 3PC</h3>
+      <p>Batch-aware <strong><code>TM = 16</code> row tiles</strong> remove the old 128-row decode padding tax; MTP speculative drafts (<code>T = 4</code> verify calls) fill the tile for a <strong>2.09×</strong> full-model dark speedup (<code>32.8 → 15.7 s/tok</code> across all 64 layers + head on RX 6750 XT, <code>68%</code> acceptance).</p>
+      <p>On an <strong>RX 6750 XT (Mesa RADV)</strong>, fused <code>dpw_mine.comp</code> matches CPU bit-for-bit across all 5 planes: <strong>30–32M tickets/s</strong> at <code>M = 128</code> and <strong>58–60M tickets/s</strong> (<strong>3.8–3.9 TMAC/s</strong>) at <code>M = 512</code> in NH mode (<code>45–46M</code> full TurboSHAKE). Exact mod-<code>Q</code> custodian hints <code>U<sub>p</sub> = S<sub>p</sub>W</code> cut decrypt bandwidth, while <strong>M31 <code>lpn_mask</code></strong> cuts miner work <strong>4.7–6.4×</strong> and online latency <strong>6–10×</strong> with exact sparse-noise cancellation (<code>2ae7332</code>).</p>
+      <p>For nonlinear layers (<code>RMSNorm</code>, <code>SiLU</code>, Gated-DeltaNet), dealer-free two-plane <strong><code>rns_trunc</code></strong> over <code>p61·M61</code> costs <strong>80 B/elem</strong> (1 opening round), slashing 48-token Bonsai 27B layer-0 3PC traffic by <strong>16.8×</strong> (<code>96.3 → 5.74 GB</code>) and wall time <strong>7.3×</strong> (<code>497 → 68.4 s</code>), with zero-<code>Δ</code>-leak <code>MAC2</code> outputs and <code>RHOS</code> masked inputs (<code>2e7707a</code>).</p>
     </article>
     <article class="card tier t2">
-      <p class="tag">Tier 2 · private weights &amp; LoRAs</p>
-      <h3>Confidential model markets</h3>
-      <p>Here nobody who may see <code>X</code> may see <code>W</code>, so no one can do the multiply locally. That is the setting where outsourcing has a buyer. The <code>C<sub>127</sub><sup>(7)</sup></code> ct×ct matrix FHE path runs an encrypted rank-32 LoRA over 512×5120 activations: <strong id="lora-out">2,621,440</strong> exact integer outputs and <strong id="lora-mis">0</strong> mismatches.</p>
-      <p>HybridR2 takes <strong>5.04–5.06 s</strong> of server time per plaintext prime on a 32-core EPYC server, against 20.2 ms in the clear—10.1 s over the two primes. That is the price of keeping the weights private. The relevant comparison is confidential three-party computation, not the 8-plane open-weight path.</p>
+      <p class="tag">Tier 2 · private weights &amp; LoRAs · 30-bit Matrix-FHE</p>
+      <h3>GPU Vulkan &amp; TPU Pallas/Mosaic datapaths</h3>
+      <p>When neither party may see both <code>X</code> and <code>W</code>, leveled <strong>30-bit RNS-CKKS</strong> over Gaussian-period <code>C<sub>127</sub><sup>(7)</sup></code> replaces the old <code>10.1 s</code> CPU LoRA path with native <code>uint32</code> / signed <code>u7 × i8</code> packed dot-product kernels (<code>1ddb707</code>) and single-prime <code>ModDown</code> rescaling (<code>0</code> client round-trips).</p>
+      <p><strong>Measured RX 6750 XT Vulkan</strong> (<code>rx6750xt_fhe30_bench.json</code>): 30-bit <code>gemm_pt32</code> (<code>5120×5120×9216</code> tok, 1 limb, 2D Infinity Cache swizzle <code>swz=8</code>) runs in <strong>160.66 ms</strong> (<strong>15.04 TOP/s</strong> sustained int8, <code>2.64×</code> swizzle gain, <code>3.21×</code> faster than 54-bit <code>gemm_pt</code>) on AMDVLK (<code>266.03 ms</code> RADV); <code>ntt32</code> <strong>0.293 ms</strong>, <code>slot32</code> <strong>0.149 ms</strong>, <strong>0 B scratch spills</strong> across all 30-bit kernels, <code>1,477,158 / 1,477,158</code> words exact. 54-bit <code>lora_forward</code> runs in <strong>53.57 ms</strong> AMDVLK (<strong>27.3×</strong> over 24T CPU).</p>
+      <p><strong>Deviceless Google <code>libtpu</code> AOT audit</strong> (<code>tpu_matrix_fhe_30bit.json</code>, <code>jax 0.12.1</code>, <code>v5e:1x1</code> &amp; <code>v6e:1x1</code> — compiler AOT, not physical TPU wall-clock): <strong>0 B HBM temp spills</strong> across all 8 Pallas/Mosaic compilations (eliminating <code>720 MiB</code> of HBM spill on <code>gemm_pt30</code>, <code>&lt; 4.5 MiB</code> VMEM, <strong>100% MXU tile fill</strong>, <code>0</code> 64-bit ops, <code>7/7</code> exact); paired unfused XLA baselines model <strong>89.1%</strong> (<code>v5e</code>, <code>6.88 ms</code>) and <strong>80.8%</strong> (<code>v6e</code>, <code>1.63 ms</code>) of peak int8 MXU.</p>
     </article>
   </div>
 
   <div class="calc" id="calc">
-    <h3>Batch size &amp; subsidy calculator <span class="model">model · editable</span></h3>
+    <h3>Batch-aware TM padding &amp; subsidy calculator <span class="model">model · editable</span></h3>
     <div class="calc-grid">
       <form class="inputs" id="calc-form" onsubmit="return false">
-        <label>Batch rows <code>T</code> <output id="o-T">512</output>
-          <input type="range" id="i-T" min="0" max="13" step="0.25" value="9"></label>
+        <label>Batch rows <code>T</code> <output id="o-T">64</output>
+          <input type="range" id="i-T" min="0" max="13" step="0.25" value="6"></label>
+        <label>Row-tile padding <code>TM</code>
+          <select id="i-tm">
+            <option value="16" selected>TM = 16 · batch-aware short tile (Dec 1 default)</option>
+            <option value="32">TM = 32 · medium MTP batch tile</option>
+            <option value="64">TM = 64 · prefill tile</option>
+            <option value="128">TM = 128 · legacy 128-row padding</option>
+          </select></label>
         <label>Projection
           <select id="i-shape">
-            <option value="5120,34816">Bonsai 27B gate|up · 5120 × 34816</option>
+            <option value="5120,34816" selected>Bonsai 27B gate|up · 5120 × 34816</option>
             <option value="17408,5120">Bonsai 27B down · 17408 × 5120</option>
-            <option value="1024,256">This page's vector · 1024 × 256</option>
+            <option value="5120,5120">Bonsai 27B square · 5120 × 5120</option>
           </select></label>
         <label>Residue planes <code>P</code>
-          <select id="i-P"><option value="5">5 (Q5, Bonsai g128 integer scales)</option><option value="6">6</option><option value="7">7 (Q7, L = 127)</option></select></label>
-        <label>Ticket digest cost <code>ρ</code> (MAC-equivalents per entry)
-          <select id="i-rho"><option value="3">3 · NH-class compressor</option><option value="24" selected>24 · mod-p + TurboSHAKE, measured CPU</option><option value="108">108 · TurboSHAKE per byte, worst</option></select></label>
+          <select id="i-P">
+            <option value="5" selected>5 · Q5 (d=2560, 168.6b quantum, lq=12)</option>
+            <option value="6">6 · Q_PT6 (d=2560, 134.8b quantum, L=127)</option>
+            <option value="7">7 · 55-bit (d=3072, 141.6b quantum)</option>
+          </select></label>
+        <label>Ticket digest cost <code>ρ</code> (MAC-equivalents / entry)
+          <select id="i-rho">
+            <option value="3">3 · NH-class compressor</option>
+            <option value="16" selected>16 · RADV fused NH + TurboSHAKE (measured)</option>
+            <option value="24">24 · CPU AVX2 4-way TurboSHAKE</option>
+          </select></label>
         <label>Miner int8 throughput (TOPS) <input type="number" id="i-tops" value="200" min="1" step="1"></label>
         <label>Miner all-in cost ($ / hour) <input type="number" id="i-cost" value="0.60" min="0" step="0.05"></label>
       </form>
@@ -145,69 +165,104 @@
           <div><b id="k-factor">—</b><span>miner plane-MACs per useful MAC</span></div>
           <div><b id="k-useful">—</b><span>of miner work is the useful product</span></div>
           <div><b id="k-cost">—</b><span>miner cost per useful PetaMAC</span></div>
-          <div><b id="k-subsidy">—</b><span>block subsidy per useful PetaMAC vs. cleartext</span></div>
+          <div><b id="k-subsidy">—</b><span>block subsidy per useful PetaMAC vs. clear</span></div>
         </div>
         <figure class="chart">
-          <figcaption>Miner work per useful MAC vs. batch rows <code>T</code> <span class="legend"><i class="sw s1"></i>Dark-PoUW miner (model) <i class="sw s2"></i>custodians evaluate on shares (8×)</span></figcaption>
-          <svg id="chart" viewBox="0 0 640 260" role="img" aria-label="overhead versus batch size"></svg>
+          <figcaption>Miner work per useful MAC vs. batch rows <code>T</code> <span class="legend"><i class="sw s1"></i>Selected TM <i class="sw s3"></i>Legacy TM=128 <i class="sw s2"></i>3PC on shares (8×)</span></figcaption>
+          <svg id="chart" viewBox="0 0 640 284" role="img" aria-label="overhead versus batch size"></svg>
           <div class="tip" id="tip" hidden></div>
         </figure>
-        <p class="formula">factor = P · (M/T) · (1 + 2r(1/M + 1/K + 1/N) + ρ/r), M = ⌈T/128⌉·128, r = 128. The miner curve counts mining only. It leaves out encryption, the custodians' decryption (A·U<sub>p</sub> and joint rounding) and the network; at T = 512, decryption alone took 11.8 s for gate|up and 2.8 s for down. So even where the curve dips under 8×, outsourcing open-weight layers still costs the custodians more. Recorded end to end for the whole Bonsai layer-0 MLP, including 3PC SiLU and decryption: <b>56.8×</b> slower than f32 at T = 40 and <b>23.6×</b> at T = 512. A separate 48-token full layer-0 run, Gated-DeltaNet included, used three custodian OS processes: <b>13.7 s</b> with local-share projections and <b>17.0 s</b> with <code>out_proj</code> outsourced to a miner process, against a 2.59 s f64 reference.</p>
-        <details class="table-view"><summary>Table view</summary><table id="calc-table"><thead><tr><th>T</th><th>M</th><th>factor</th><th>useful</th></tr></thead><tbody></tbody></table></details>
+        <p class="formula">factor = P · (M/T) · (1 + 2r(1/K + 1/N) + 2M<sub>eff</sub>/M + ρ/r), M = ⌈T/TM⌉·TM, r = 128. With <b>TM = 16</b>, a <code>T = 4</code> MTP verify batch pays <b>4×</b> padding instead of <b>32×</b> (an 8× reduction in wasted rows). Measured 3-process Bonsai 27B layer-0 (Gated-DeltaNet + SwiGLU, 48 tokens, two-plane <code>rns_trunc</code>): <b>68.4 s</b> and <b>5.74 GB</b> total across three custodians (<code>cos = 0.9999992</code> vs. f64).</p>
+        <details class="table-view"><summary>Table view</summary><table id="calc-table"><thead><tr><th>T</th><th>M (TM)</th><th>factor</th><th>vs. TM=128</th><th>useful</th></tr></thead><tbody></tbody></table></details>
       </div>
     </div>
   </div>
 </section>
 
+<section id="agentic" class="agentic">
+  <h2>Confidential agentic infrastructure</h2>
+  <p class="sub">Dark-PoUW is the encrypted compute substrate of a three-layer sovereign AI stack: blind inference underneath, post-quantum capability guardrails at the credential boundary, and cryptographically erasable episodic memory on top. Every number below is pinned to landed commits across <code>hfhss</code>, <code>dsig-v2</code>, and <code>keygate</code>.</p>
+  <div class="grid3">
+    <article class="card stack">
+      <p class="tag">Credential Boundary · keygate @ 71e03b1 + dsig-v2 @ 7b9748b</p>
+      <h3>&lt; 30 ms PQ AKIA Guardrails + XMSS</h3>
+      <p>Before an AI agent can invoke an external API or touch a held credential, <code>keygate-broker</code> enforces <code>Caveat::GuardrailPolicy</code> via a fail-closed <code>KGR1</code> post-quantum receipt. The receipt binds an <code>NfaAbsenceCircuit::akia()</code> proof (proving zero AWS <code>AKIA</code> key exfiltration under a 244-bit hiding Poseidon2 commitment over <code>F<sub>p61</sub></code>, with Lean-proved soundness and Buchi progress-measure liveness) under a stateful <code>XMSS</code> signature.</p>
+      <div class="metrics-row">
+        <span><b>15.55–16.51 ms</b> e2e broker verify</span>
+        <span><b>~9.4 ms</b> AKIA NFA verify</span>
+        <span><b>0</b> upstream hits on fail-closed reject</span>
+      </div>
+    </article>
+    <article class="card stack">
+      <p class="tag">Proof Compression · dsig-v2 @ e2e3bb4 &amp; cdab56a</p>
+      <h3>&lt; 64 KiB Ring71 Post-Quantum Proofs</h3>
+      <p><code>dsig-compress</code> and <code>dsig-lattice-pcs</code> retire split <code>Ring64</code> and cut over in-place to the 2-tier field ring <code>Ring71 = Z<sub>p61</sub>[X]/Φ<sub>71</sub>(X) = GF(p<sub>61</sub><sup>70</sup>)</code> with outer-committed LaBRADOR, exact-ℓ<sub>2</sub> JL tails, blinded parity bridge counts, and Golomb-Rice witness coding — plus VRAM-resident Vulkan CRT/Ajtai and WHIR GPU kernels.</p>
+      <div class="metrics-row">
+        <span><b>63.3 KiB</b> outer proof (<b>60.8 KiB</b> at <code>l2=1</code>)</span>
+        <span><b>14.4 ms</b> verify (16P)</span>
+        <span><b>δ₀ ≤ 1.0045</b> (≥ 128b M-SIS)</span>
+      </div>
+    </article>
+    <article class="card stack">
+      <p class="tag">Revocable Memory · hfhss @ 55e916c · dark-pcg-custody</p>
+      <h3>Sovereign Plastic Memory &amp; Erasure Receipts</h3>
+      <p>Three custodian OS processes hold rank-1 authenticated episode adapters <code>([U<sub>e</sub>], [V<sub>e</sub>])</code> (<code>2·DK</code> elements instead of <code>DK²</code>) backed by <code>O(len)</code> direct-stream <code>TurboSHAKE256</code> PCG, salted <code>commit_reveal</code> transcripts against rushing adversaries, and <code>B61Ext5</code> SPDZ MACs with zero share-dumping wire commands.</p>
+      <div class="metrics-row">
+        <span><b>592 B</b> binary / <b>916 B</b> dCBOR erasure receipt</span>
+        <span><b>6.1 µs</b> verify</span>
+        <span><b>100%</b> twin-world exact erasure</span>
+      </div>
+    </article>
+  </div>
+</section>
+
 <section id="deep" class="deep">
   <h2>For cryptographers</h2>
+  <details open>
+    <summary>PTQ1_0-native weight binding &amp; structural admissibility (0 B dense randomizer)</summary>
+    <pre>leaf_PTQ1(l, j) = TurboSHAKE256(0x10; 'P' ‖ u32(l) ‖ u32(j) ‖ blocks[128 × 28 B] ‖ q[128 B])
+admissible(W_{l,j} mod p_t) ⇔
+    rank_{GF(p_t)}(W_{l,j}) ≥ 127                          (kills zero &amp; stacked-H blocks)
+  ∧ ∀ a ≠ b ∈ {0..3}: rank_{GF(p_t)}(W^{(a,b)}_{32×32}) ≥ 24   (kills all 128! perms, diag, banded, D + u vᵀ)
+  ∧ rank_{GF(p_t)}(K_{16×16}[4a+b, 4c+d]) ≥ 12              (kills H_128 rank 1, A_4 ⊗ B_32, A_2 ⊗ B_64)</pre>
+    <p>Multiplying <code>PTQ1_0</code> ternary weights by dense per-plane <code>GL<sub>128</sub></code> randomizers <code>W·S</code> would inflate a 5.9 GB model into ~189 GB and break direct GPU ternary decoding. Instead, <code>Ptq1WeightTree</code> commits <code>128 × 128</code> <code>PTQ1_0</code> blocks directly (plane-independent: <code>3,584 B</code> trits + <code>128 B</code> integer scales + Merkle path = <code>4,160 B</code> at <code>5120 × 34816</code>). Every real Bonsai 2.5 27B layer-0 block measures <code>full ≥ 127</code>, <code>min_off32 ≥ 31</code>, <code>kron16 ≥ 15</code> (100% pass), while Lean 4.36 mechanizes the permutation pigeonhole bound (<code>pigeonhole_12_offdiag_perm</code>, <code>perm_total_offdiag_nnz_le_128</code>), low-rank shift collapse (<code>tooth_diag_plus_rank1_offdiag</code>), and Kronecker unfolding collapse (<code>tooth_kronecker_unfolding_rank_one</code>) in <code>lean/Hfhss/WeightRandomizer.lean</code>.</p>
+  </details>
   <details>
-    <summary>Ticket: what exactly is hashed</summary>
+    <summary>Ticket &amp; batch-aware TM = 16 short row tiles</summary>
     <pre>ticket = LE64( TurboSHAKE256(D = 0x13;
-           σ ‖ η ‖ root ‖ 0⁶⁴          ← 136 B = one rate block (midstate, reused)
-         ‖ t ‖ i ‖ l ‖ j (u16 LE) ‖ su ‖ sv ‖ M_sub[16×16]   ← 266 B tail ) [0..8] )
-win  ⇔ ticket &lt; target,   target = ⌊(2⁶⁴−1) / (subtiles/4)⌋</pre>
-    <p>σ binds the previous block, the coinbase and the transaction root, and is fixed before the commitment. <code>root</code> is the Merkle root over every A- and W-strip of every plane, so the miner cannot pick operands after seeing the noise. <code>η</code> is the nonce. The fast mode replaces the 256-byte sub-tile in the tail with a 32-byte, four-lane Toeplitz-NH digest keyed from (σ, η, root), uses D = 0x18 and needs one permutation. Full and NH tickets are different consensus modes, not interchangeable encodings.</p>
+           σ ‖ η ‖ root ‖ 0⁶⁴                          ← 136 B midstate (1 rate block, reused)
+         ‖ t ‖ i ‖ l ‖ j (u16 LE) ‖ su ‖ sv ‖ M_sub[16×16]   ← 266 B tail, 2 perms ) [0..8] )
+M = ⌈T / 16⌉ · 16,   rows_in_tile(i) = min(M − i·r, r),   strips_in_tile(i) = rows_in_tile(i) / 16</pre>
+    <p><code>E<sub>R,l</sub>, F<sub>L,l</sub></code> are rejection-sampled into <code>GL<sub>128</sub>(GF(p<sub>t</sub>))</code> from <code>(σ, η, root)</code> so the tile map is a bijection. For short row tiles (<code>TM = 16, 32, 64</code>), only the active prefix of <code>E<sub>L</sub></code> is committed, mined, and hashed, keeping full <code>M % 128 == 0</code> transcripts bit-for-bit identical while eliminating up to 8× padding waste on decode batches.</p>
   </details>
   <details>
-    <summary>Low-rank noise: why skipping work does not win</summary>
-    <p>The miner hashes tiles of <code>A' B'</code>, where <code>A' = A + E<sub>L</sub>E<sub>R</sub></code> and <code>B' = W + F<sub>L</sub>F<sub>R</sub></code>. The four noise matrices are expanded from the header, and <code>E<sub>R</sub></code> and <code>F<sub>L</sub></code> are rejection-sampled into <code>GL<sub>128</sub>(F<sub>p</sub>)</code>, so the tile map is a bijection. The denoised product <code>C = C' − (A F<sub>L</sub>)F<sub>R</sub> − E<sub>L</sub>(E<sub>R</sub>B')</code> costs <code>4n²r</code>. A miner that hashes the noise-free product, or any tile it did not compute, has to recompute the true noised tile eventually, or the verifier's O(r²) recomputation exposes it. That is Tamper 1 above, ground to a winning ticket and still rejected.</p>
-  </details>
-  <details>
-    <summary>Commitment layout</summary>
-    <pre>leaf_A(t,i,l,su) = TurboSHAKE256(0x10; 'A' ‖ t ‖ su ‖ i ‖ l ‖ A^(t)[16 rows × 128])
-leaf_W(t,l,j,sv) = TurboSHAKE256(0x10; 'B' ‖ t ‖ sv ‖ l ‖ j ‖ W^(t)[128 rows × 16])
-node(x, y)       = TurboSHAKE256(0x11; x ‖ y)       leaves: all A strips of all planes, then all W strips</pre>
-  </details>
-  <details>
-    <summary>Settlement: the integer identity and its soundness</summary>
+    <summary>v2 dual-prime ciphertext settlement &amp; verify-before-decrypt</summary>
     <pre>accept ⇔ |B_c|, |Y5| ≤ (Q5−1)/2,  |Z| ≤ z_max = ⌊H5(‖W‖₁+1)/Q5⌋ + 1,  2·bound &lt; p61·M61
        ∧ B_c (W v) ≡ (Y5 + Q5 Z) v   (mod p61, v ∈ F_{p61^5}^N)
        ∧ B_c (W u) ≡ (Y5 + Q5 Z) u   (mod M61, u ∈ (F_{M61}^N)³)
 v, u = TurboSHAKE256(0x14; "dark-pouw/q5-lift-settlement/v2" ‖ root ‖ H(B_c) ‖ H(W)
                      ‖ T,K,N,Q5,z_max ‖ every (Y5, Z))</pre>
-    <p>All terms stay below <code>p61·M61/2 ≈ 2<sup>121</sup></code>, so agreement modulo both primes pins the integer identity, and with it <code>Y5 = B·W mod Q5</code>. A single uniform probe errs with probability <code>1/p61<sup>5</sup></code> on the first leg and <code>1/M61<sup>3</sup> ≈ 2<sup>−183</sup></code> on the second. Under Fiat-Shamir, a prover making <code>Q<sub>H</sub></code> hash queries succeeds with probability at most <code>Q<sub>H</sub>·2<sup>−183</sup></code>. The extension-field bounds are not mechanized; the Lean development proves the base-field 1/p single-probe bound. The verifier's cost is <code>O(K·N + T·(K+N))</code>, against <code>T·K·N</code> for the product.</p>
+    <p>Both <code>crates/dark-pouw</code> and <code>llama-dark-pouw @ c4a6de745</code> enforce verify-before-decrypt: custodians refuse to run <code>distributed_decrypt5</code> or combine hints <code>U<sub>p</sub> = S<sub>p</sub>W</code> unless presented with a verified <code>Settled</code> token binding the exact ciphertext digest, weight digest, and shape. Per-probe error is <code>1/p61<sup>5</sup></code> on the <code>p61</code> leg and <code>1/M61<sup>3</sup> ≈ 2<sup>−183</sup></code> on the <code>M61</code> leg (mechanized in <code>lean/Hfhss/SettlementSoundness.lean</code>).</p>
   </details>
   <details>
-    <summary>Who learns what</summary>
+    <summary>Security parameters, LPN delegation &amp; Lean 4.36 verification</summary>
     <ul>
-      <li><b>Miner</b>: ciphertext residue planes, the public <code>A</code> seed, the public weights and the header. It never sees an activation in the clear.</li>
-      <li><b>Custodian p</b>: its ternary key share <code>S<sub>p</sub></code> and its hint <code>U<sub>p</sub> = S<sub>p</sub>W</code>. Its partial decryption alone opens nothing, and joint rounding returns F<sub>p61</sub> shares of <code>X·W</code>, never the value.</li>
-      <li><b>Parameters and estimates</b>: Matrix-LWE at <code>d = 2048</code>, Q5 ≈ 2<sup>39.5</sup>, ≤ 2<sup>16</sup> rows per key. The lattice-only outsider estimate is 143.1 bits classical and 125.7 quantum—not an overall 128-bit security claim. At ω = 2.37, modeled Arora–Ge costs are 114.0 bits with one corrupt custodian and 72.1 bits with two, requiring 2<sup>48.1</sup> and 2<sup>30.4</sup> known-plaintext samples under one secret. The estimator also flags nonzero imperfect-scaling bias under threshold decryption. The deployed decryption failure bound is ≤ 2<sup>−64</sup> (Bernstein tail, union over entries).</li>
+      <li><b>Matrix-LWE (<code>d = 2560</code>)</b>: Against one corrupt custodian with <code>m ≤ 2<sup>16</sup></code> rows/key (minimum over primal uSVP, dual, and probability-ordered hybrid of ePrint 2026/2117): <strong>187.6b classical / 168.6b quantum</strong> for 5-plane <code>Q5</code>; <strong>149.5b classical / 134.8b quantum</strong> for 6-plane <code>Q<sub>PT6</sub></code>; <strong>157.0b / 141.6b</strong> at <code>d = 3072</code> for 7 planes. Decryption failure bound <code>≤ 2<sup>−64</sup></code> via Bernstein tail (union over entries).</li>
+      <li><b><code>M31</code> LPN delegation (<code>2ae7332</code>)</b>: Sparse noise cancellation over <code>F<sub>M31</sub></code> (<code>n<sub>1</sub> = 1024</code>, dual floor <code>≤ 2<sup>−130</sup></code>) with pair-coheld Freivalds probes (<code>≤ 2<sup>−123</sup></code> against Miner + 1 corrupt custodian), sealed Epoch shares, key retirement on <code>Drop</code>, and pair-<code>{1,2}</code> output masking before Custodian 0 sees <code>Y</code>.</li>
+      <li><b>Lean 4.36.0 proof base</b>: <strong>1,984 theorems/lemmas</strong> across 123 files and <strong>254</strong> <code>#guard_msgs</code> kernel axiom pins in <code>AuditAxioms.lean</code> (zero custom axioms, zero <code>sorryAx</code>), covering <code>DarkPouw.lean</code>, <code>WeightRandomizer.lean</code>, <code>SettlementSoundness.lean</code>, <code>LpnMask.lean</code>, <code>RnsTruncation.lean</code>, <code>ActiveFhe.lean</code>, <code>C127Rescale30.lean</code>, and <code>SilentPcgAndRevocation.lean</code>.</li>
     </ul>
   </details>
 </section>
 
 <section id="limits" class="limits">
-  <h2>What this is not (yet)</h2>
+  <h2>Honest scope boundaries</h2>
   <ul>
-    <li>Tier 1 is <b>not</b> cheaper than computing in the clear, and not cheaper than custodians evaluating on their own shares. It is mining that happens to be useful, and block rewards pay for it.</li>
-    <li>A <b>stacked-H cheater</b> that commits its own zero job mines <code>H<sub>i,l</sub>F<sub>R,j</sub></code> and skips the weight entirely; on unbound jobs it ran 1.16–1.39× faster than the honest miner on Qwen3.5 layer-0 projections and up to 1.64× on the skinny compact variant. The crate's and the fork's registered verifiers now reject its proofs: the proof must open the whole winning 128×128 weight block against the registered weight's root, and the verifier computes that block's rank itself (at least 127 of 128 required; every block of Bonsai 27B layer 0 has rank ≥ 127). This page's verifier.js checks the strip against the vector's weight bytes but does not run the rank rule. A miner may still mine zero activations against the registered weight; on a 32-core EPYC it ran at 0.96–1.06× the honest miner's time per nonce, so binding gives parity with it, not a lower bound. Rank alone does not make a weight expensive (a permutation block is full rank and nearly free to multiply), so the reference crate mines the weight through a hash-derived invertible randomizer <code>W·S</code>, which makes every block a dense product whatever its structure; the llama.cpp fork and this page's verifier do not have the randomizer yet.</li>
-    <li>On an <b>RX 6750 XT workstation</b> (Mesa RADV, Vulkan 1.3.289), the fused Vulkan kernel matched the CPU miner bit for bit on all five planes at both batch sizes. At M = 128, full TurboSHAKE took <b>13.1–14.0 ms/plane</b> (1.6–1.7 effective TMAC/s, 25–27 million tickets/s), and NH + TurboSHAKE took <b>11.1–11.7 ms</b> (2.0–2.1 TMAC/s, 30–32 million tickets/s). At M = 512 the corresponding results were <b>30.3–30.8 ms</b> (3.0 TMAC/s, 45–46 million tickets/s) and <b>23.3–24.0 ms</b> (3.8–3.9 TMAC/s, 58–60 million tickets/s). These are kernel medians, excluding host preparation. The same SPIR-V took about 37 ms/plane at M = 128 under AMDVLK 2025.Q2.1; the other figures are RADV only.</li>
-    <li>This page's vector is a <b>1024 × 256 slice</b> of layer-0 <code>gate_proj</code> with T = 8 embedding rows; RMSNorm and the Gated-DeltaNet mixer are not applied. The full-width job, 5120 × 34816, produces 5,547–5,612 B proofs that Rust verifies in 0.6–2.0 ms.</li>
-    <li>Tier 2 privacy costs about 500× over cleartext for the LoRA delta. It is sold on confidentiality, not speed.</li>
+    <li><b>Tier 1 economics:</b> With public weights, custodians can evaluate <code>[X]·W</code> locally on shares; Tier 1 is a <strong>useful proof-of-work consensus workload</strong> subsidized by block rewards rather than compute savings for custodians.</li>
+    <li><b>What browser settlement verifies here:</b> The browser verifies the <strong>complete full-width <code>5120 × 34816</code> <code>WinningTileProof</code> + <code>PTQ1_0</code> block opening &amp; rank admissibility</strong> live in under 5 ms, plus <strong><code>v2</code> dual-prime settlement</strong> over the full-depth <code>K = 5120</code> ciphertext and the winning 16 output columns (<code>~18 KB</code> <code>PTQ1_0</code> slice) so the vector stays ~230 KB; the exporter also verifies full-width <code>5120 × 34816</code> settlement and all <code>139,264</code> decrypted outputs in Rust (<code>0</code> mismatches).</li>
+    <li><b>TPU provenance:</b> All TPU <code>v5e</code>/<code>v6e</code> numbers come from real deviceless Google <code>libtpu</code> (<code>jax 0.12.1</code>) AOT compilation (<code>tpu_matrix_fhe_30bit.json</code>), not physical TPU wall-clock execution. RX 6750 XT Vulkan benchmarks (<code>dpw_mine.comp</code> and <code>rx6750xt_fhe30_bench.json</code>) are wall-clock hardware measurements.</li>
+    <li><b>Average-case hardness &amp; zero-activation parity:</b> <code>PTQ1_0</code> binding + structural admissibility reject stacked-<code>H</code>, permutation, diagonal, banded, low-rank shift, and Kronecker shortcuts; a miner running zero activations on a real registered weight matches the honest operation count (<code>0.96–1.06×</code> measured on 32-core EPYC), giving parity rather than a circuit lower bound.</li>
   </ul>
-  <pre class="repro"># reproduce this page's vector (fresh key, fresh proof every run)
+  <pre class="repro"># regenerate this page's full-width 5120x34816 PTQ1_0 vector (fresh OS-entropy key every run)
 cargo run --release --manifest-path crates/dark-pouw/Cargo.toml \
   --example export_web_proof_vector -- docs/vectors/real_bonsai27b_proof.json</pre>
 </section>
