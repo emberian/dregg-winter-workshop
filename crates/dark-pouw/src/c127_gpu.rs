@@ -506,6 +506,11 @@ impl<'r> GpuFhe<'r> {
         Ok(v)
     }
 
+    /// Submits and waits for whatever the open batch has recorded while keeping the batch open.
+    pub fn flush_batch(&mut self) -> Result<(), String> {
+        self.vk.flush_batch()
+    }
+
     pub fn batching(&self) -> bool {
         self.batch_labels.is_some()
     }
@@ -1437,11 +1442,17 @@ impl GpuFhe<'_> {
             return Err(format!("matmul_plain: output bound 2^{:.1} does not fit Q / 2", out_bound.log2()));
         }
         let rl = self.ring.rlen();
+        // Flush between individual `gemm_pt` dispatches on large matrices (e.g. 9216 x 5120 x 5120) so
+        // multiple multi-hundred-ms GEMMs never stack into a single GPU watchdog-exceeding submission.
+        let flush_each = self.batching() && (rl as u128 * w.k as u128 * w.n_out as u128) >= 16_000_000_000;
         let (mut b, mut a) = (Vec::with_capacity(x.b.len()), Vec::with_capacity(x.a.len()));
         for j in 0..x.b.len() {
             for (src, dst) in [(&x.b[j], &mut b), (&x.a[j], &mut a)] {
                 let o = self.alloc(w.n_out * rl)?;
                 self.gemm_pt(j, src, rl, w, &o)?;
+                if flush_each {
+                    self.flush_batch()?;
+                }
                 dst.push(o);
             }
         }
@@ -2996,9 +3007,11 @@ pub mod bench {
             g.batched(|g| {
                 for (r, dwz) in &dblocks {
                     let c = g.tensor_plain_rank(&dxs, dwz, *r)?;
+                    g.flush_batch()?;
                     let y = g.trace_w_rvec(&c, &keys, t)?;
                     g.free_rvec(c);
                     g.free_rvec(y);
+                    g.flush_batch()?;
                 }
                 Ok(())
             })

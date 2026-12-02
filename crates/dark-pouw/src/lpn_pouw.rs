@@ -31,7 +31,7 @@ use crate::lpn_mask::{red31, red31_i64, LpnReject, MaskedMsg, P31};
 use crate::par::{par_chunks_mut, par_map};
 use crate::pouw::{pack_nh_tail, DigestMode, Dims, Header, Kind, MineStats, TranscriptMode, NH_ROUNDS, SUB_R};
 use crate::vulkan_ffi::{GpuBuffer, PipeId, VkCompute};
-use crate::vulkan_miner::{ptq1_0_trit, Ptq1Weight, PTQ1_BLOCK_BYTES, TILE, TM_VARIANTS};
+use crate::vulkan_miner::{ptq1_0_trit, Ptq1Weight, PTQ1_BLOCK_BYTES, TILE};
 use crate::weight_binding::{
     off_diag_min_rank, ptq1_block_leaf_hash, Ptq1WeightOpening, Ptq1WeightTree, RegisteredPtq1Weight,
     KRON_UNFOLD_MIN_RANK, RANK_SLACK,
@@ -47,6 +47,15 @@ const LPN_PREFIX_TAG: &[u8] = b"LPN-POUW-V1";
 
 const BINDINGS: u32 = 8;
 const PUSH_BYTES: usize = 48;
+
+/// Supported row-tile heights for `shaders/lpn_pouw.comp` (all `NT = 256` / 4 Wave64s).
+/// Matrices with `M > 64` use multi-tile `TM = 64` dispatch rather than `TM = 128` (`NT = 512`),
+/// avoiding the 8-Wave64 ACO VGPR spill cliff on RDNA3/3.5.
+pub const LPN_TM_VARIANTS: [usize; 3] = [16, 32, 64];
+pub const LPN_MAX_TM: usize = 64;
+/// Upper bound on `64 x 128 x 128`-equivalent tile-slabs per `vkQueueSubmit` so large dispatches
+/// split into bounded submissions (~150-300 ms on RDNA3.5) and never trigger GPU watchdog resets.
+const LPN_MAX_TILE_SLABS_PER_SUBMIT: usize = 16_384;
 
 const F_HASH: u32 = 1;
 const F_RUNSUM: u32 = 2;
@@ -1067,31 +1076,58 @@ fn u32_as_le_bytes(xs: &[u32]) -> Vec<u8> {
     out
 }
 
-/// Multi-`TM` Vulkan compute driver for `shaders/lpn_pouw.comp`.
+/// Plans disjoint 2D `(col_tile_base, row_tile_base, gx, gy)` dispatch chunks covering `[0..nt) x [0..n_row_tiles)`
+/// such that no single submission exceeds [`LPN_MAX_TILE_SLABS_PER_SUBMIT`] `64 x 128 x 128`-equivalent tile-slabs.
+fn plan_lpn_chunks(nt: usize, n_row_tiles: usize, kt: usize, tm_used: usize) -> Vec<(u32, u32, u32, u32)> {
+    let wg_cost = (kt * tm_used).div_ceil(LPN_MAX_TM).max(1);
+    let max_wgs = (LPN_MAX_TILE_SLABS_PER_SUBMIT / wg_cost).max(1);
+    let mut chunks = Vec::new();
+    if max_wgs >= nt {
+        let row_step = (max_wgs / nt).max(1);
+        let mut r0 = 0;
+        while r0 < n_row_tiles {
+            let gy = (n_row_tiles - r0).min(row_step);
+            chunks.push((0, r0 as u32, nt as u32, gy as u32));
+            r0 += gy;
+        }
+    } else {
+        for r0 in 0..n_row_tiles {
+            let mut c0 = 0;
+            while c0 < nt {
+                let gx = (nt - c0).min(max_wgs);
+                chunks.push((c0 as u32, r0 as u32, gx as u32, 1));
+                c0 += gx;
+            }
+        }
+    }
+    chunks
+}
+
+/// Multi-`TM` Vulkan compute driver for `shaders/lpn_pouw.comp` (`TM in {16, 32, 64}`, `NT = 256`).
 pub struct LpnVulkanMiner {
     vk: VkCompute,
-    pipes: [Option<PipeId>; 4],
+    pipes: [Option<PipeId>; 3],
     // a1, pl, wb, wq, fr, mid, cout, bout
     bufs: [Option<GpuBuffer>; 8],
     weight: Option<(usize, usize)>,
 }
 
 impl LpnVulkanMiner {
-    pub fn new(spv_128: &[u8], int_dot: bool) -> Result<Self, String> {
-        Self::new_with_variants(&[(TILE, spv_128)], int_dot)
+    pub fn new(spv_64: &[u8], int_dot: bool) -> Result<Self, String> {
+        Self::new_with_variants(&[(LPN_MAX_TM, spv_64)], int_dot)
     }
 
     pub fn new_with_variants(variants: &[(usize, &[u8])], int_dot: bool) -> Result<Self, String> {
-        if !variants.iter().any(|&(tm, _)| tm == TILE) {
-            return Err(format!("LpnVulkanMiner requires a TM = {TILE} SPIR-V variant"));
+        if variants.is_empty() {
+            return Err(format!("LpnVulkanMiner requires at least one SPIR-V variant from {LPN_TM_VARIANTS:?}"));
         }
         let mut vk = VkCompute::open(int_dot)?;
-        let mut pipes = [None; 4];
+        let mut pipes = [None; 3];
         for &(tm, spv) in variants {
-            let slot = TM_VARIANTS
+            let slot = LPN_TM_VARIANTS
                 .iter()
                 .position(|&x| x == tm)
-                .ok_or_else(|| format!("unsupported TM variant {tm}"))?;
+                .ok_or_else(|| format!("unsupported LPN TM variant {tm}; expected one of {LPN_TM_VARIANTS:?} (multi-tile dispatch handles M > 64)"))?;
             let words = spv_words(spv)?;
             pipes[slot] = Some(vk.add_pipeline(&words, BINDINGS, PUSH_BYTES as u32)?);
         }
@@ -1099,22 +1135,60 @@ impl LpnVulkanMiner {
     }
 
     pub fn selected_tm(&self, m: usize) -> usize {
-        if m <= TILE {
-            for (slot, &tm) in TM_VARIANTS.iter().enumerate() {
+        if m <= LPN_MAX_TM {
+            for (slot, &tm) in LPN_TM_VARIANTS.iter().enumerate() {
                 if m <= tm && self.pipes[slot].is_some() {
                     return tm;
                 }
             }
         }
-        TILE
+        for (slot, &tm) in LPN_TM_VARIANTS.iter().enumerate().rev() {
+            if self.pipes[slot].is_some() {
+                return tm;
+            }
+        }
+        LPN_MAX_TM
     }
 
     fn select_pipe(&self, m: usize) -> Result<(usize, PipeId), String> {
         let tm = self.selected_tm(m);
-        let slot = TM_VARIANTS.iter().position(|&x| x == tm).unwrap();
+        let slot = LPN_TM_VARIANTS.iter().position(|&x| x == tm).unwrap();
         self.pipes[slot]
             .map(|p| (tm, p))
             .ok_or_else(|| format!("TM = {tm} pipeline not loaded"))
+    }
+
+    fn dispatch_chunked(
+        &mut self,
+        pipe: PipeId,
+        mut push: [u32; 12],
+        nt: usize,
+        n_row_tiles: usize,
+        kt: usize,
+        tm_used: usize,
+    ) -> Result<f64, String> {
+        let chunks = plan_lpn_chunks(nt, n_row_tiles, kt, tm_used);
+        let bufs: Vec<GpuBuffer> = self.bufs.iter_mut().map(|b| b.take().unwrap()).collect();
+        let refs: Vec<&GpuBuffer> = bufs.iter().collect();
+        let mut total_ms = 0.0;
+        let mut res = Ok(());
+        for (col_base, row_base, gx, gy) in chunks {
+            push[8] = col_base;
+            push[9] = row_base;
+            let push_bytes: Vec<u8> = push.iter().flat_map(|w| w.to_le_bytes()).collect();
+            match self.vk.run(pipe, &refs, &push_bytes, [gx, gy, 1]) {
+                Ok(ms) => total_ms += ms,
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        for (slot, b) in bufs.into_iter().enumerate() {
+            self.bufs[slot] = Some(b);
+        }
+        res?;
+        Ok(total_ms)
     }
 
     pub fn device_name(&self) -> &str {
@@ -1171,11 +1245,12 @@ impl LpnVulkanMiner {
         if n_out > d.m || d.m.checked_mul(d.k) != Some(ops.a1.len()) || ops.pl.len() != ops.a1.len() || d.r.checked_mul(d.n) != Some(ops.fr.len()) {
             return Err("LPN plane operand shapes do not match dims".into());
         }
-        let (mt, nt) = (d.row_tiles(), d.n / TILE);
-        if mt > u16::MAX as usize || nt > u16::MAX as usize || d.k / TILE > u16::MAX as usize {
+        let (mt, nt, kt) = (d.row_tiles(), d.n / TILE, d.k / TILE);
+        if mt > u16::MAX as usize || nt > u16::MAX as usize || kt > u16::MAX as usize {
             return Err("LPN dispatch exceeds tile coordinate limits".into());
         }
         let (tm_used, pipe) = self.select_pipe(d.m)?;
+        let n_row_tiles = d.m.div_ceil(tm_used);
         let flags = (if do_hash { F_HASH } else { 0 })
             | (if tm == TranscriptMode::RunningSum { F_RUNSUM } else { 0 })
             | F_Q
@@ -1200,7 +1275,7 @@ impl LpnVulkanMiner {
         let upload_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         self.ensure(6, (n_out * d.n * 4).max(4))?;
-        self.ensure(7, mt * nt * 6 * 4)?;
+        self.ensure(7, n_row_tiles * nt * 6 * 4)?;
 
         let push: [u32; 12] = [
             d.m as u32,
@@ -1208,7 +1283,7 @@ impl LpnVulkanMiner {
             d.n as u32,
             n_out as u32,
             flags,
-            (d.k / TILE) as u32,
+            kt as u32,
             target as u32,
             (target >> 32) as u32,
             0,
@@ -1216,14 +1291,7 @@ impl LpnVulkanMiner {
             0,
             0,
         ];
-        let push_bytes: Vec<u8> = push.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let bufs: Vec<GpuBuffer> = self.bufs.iter_mut().map(|b| b.take().unwrap()).collect();
-        let refs: Vec<&GpuBuffer> = bufs.iter().collect();
-        let dispatch_res = self.vk.run(pipe, &refs, &push_bytes, [nt as u32, mt as u32, 1]);
-        for (slot, b) in bufs.into_iter().enumerate() {
-            self.bufs[slot] = Some(b);
-        }
-        let kernel_ms = dispatch_res?;
+        let kernel_ms = self.dispatch_chunked(pipe, push, nt, n_row_tiles, kt, tm_used)?;
 
         let mut c_prime = vec![0u32; n_out * d.n];
         if n_out > 0 {
@@ -1236,25 +1304,47 @@ impl LpnVulkanMiner {
                 *dst = u32::from_le_bytes(c.try_into().unwrap());
             }
         }
-        let mut best_raw = vec![0u8; mt * nt * 24];
+        let mut best_raw = vec![0u8; n_row_tiles * nt * 24];
         let bb = self.bufs[7].take().unwrap();
         let r = self.vk.download(&bb, &mut best_raw);
         self.bufs[7] = Some(bb);
         r?;
         let word = |idx: usize| u32::from_le_bytes(best_raw[4 * idx..4 * idx + 4].try_into().unwrap());
+        let strips_per_tile = TILE / tm_used;
         let mut stats = MineStats { best: u64::MAX, ..Default::default() };
-        for ij in 0..mt * nt {
-            let (i, j) = (ij / nt, ij % nt);
-            let o = ij * 6;
-            let best = word(o) as u64 | ((word(o + 1) as u64) << 32);
-            let (l, s) = (word(o + 3), word(o + 4));
-            let tile = MineStats {
-                subtiles: word(o + 5) as u64,
-                winners: word(o + 2) as u64,
-                best,
-                best_at: if best == u64::MAX { (0, 0, 0, 0, 0) } else { (i as u16, l as u16, j as u16, (s / 8) as u8, (s % 8) as u8) },
-            };
-            stats = stats.merge(tile);
+        for i in 0..mt {
+            let wg0 = i * strips_per_tile;
+            let wg1 = ((i + 1) * strips_per_tile).min(n_row_tiles);
+            for j in 0..nt {
+                let mut tile_subtiles = 0u64;
+                let mut tile_winners = 0u64;
+                let mut tile_best = u64::MAX;
+                let mut tile_best_l = 0u32;
+                let mut tile_best_s = 0u32;
+                for wg_row in wg0..wg1 {
+                    let o = (wg_row * nt + j) * 6;
+                    let best = word(o) as u64 | ((word(o + 1) as u64) << 32);
+                    let (winners, l, s, subtiles) = (word(o + 2) as u64, word(o + 3), word(o + 4), word(o + 5) as u64);
+                    tile_subtiles += subtiles;
+                    tile_winners += winners;
+                    if best < tile_best || (best == tile_best && (l < tile_best_l || (l == tile_best_l && s < tile_best_s))) {
+                        tile_best = best;
+                        tile_best_l = l;
+                        tile_best_s = s;
+                    }
+                }
+                let tile = MineStats {
+                    subtiles: tile_subtiles,
+                    winners: tile_winners,
+                    best: tile_best,
+                    best_at: if tile_best == u64::MAX {
+                        (0, 0, 0, 0, 0)
+                    } else {
+                        (i as u16, tile_best_l as u16, j as u16, (tile_best_s / 8) as u8, (tile_best_s % 8) as u8)
+                    },
+                };
+                stats = stats.merge(tile);
+            }
         }
         Ok(LpnGpuOut { c_prime, stats, kernel_ms, upload_ms, tm_used })
     }
@@ -1269,23 +1359,25 @@ impl LpnVulkanMiner {
         }
         let mt = m_pad.div_ceil(TILE);
         let nt = n / TILE;
-        if mt > u16::MAX as usize || nt > u16::MAX as usize || k / TILE > u16::MAX as usize {
+        let kt = k / TILE;
+        if mt > u16::MAX as usize || nt > u16::MAX as usize || kt > u16::MAX as usize {
             return Err("LPN dispatch exceeds tile coordinate limits".into());
         }
-        let (_, pipe) = self.select_pipe(m_pad)?;
+        let (tm_used, pipe) = self.select_pipe(m_pad)?;
+        let n_row_tiles = m_pad.div_ceil(tm_used);
         self.upload(0, &u32_as_le_bytes(a_mat))?;
         for slot in [1, 4, 5] {
             self.ensure(slot, 16)?;
         }
         self.ensure(6, (n_out * n * 4).max(4))?;
-        self.ensure(7, mt * nt * 6 * 4)?;
+        self.ensure(7, n_row_tiles * nt * 6 * 4)?;
         let push: [u32; 12] = [
             m_pad as u32,
             k as u32,
             n as u32,
             n_out as u32,
             F_Q | F_WONLY,
-            (k / TILE) as u32,
+            kt as u32,
             0,
             0,
             0,
@@ -1293,14 +1385,7 @@ impl LpnVulkanMiner {
             0,
             0,
         ];
-        let push_bytes: Vec<u8> = push.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let bufs: Vec<GpuBuffer> = self.bufs.iter_mut().map(|b| b.take().unwrap()).collect();
-        let refs: Vec<&GpuBuffer> = bufs.iter().collect();
-        let dispatch_res = self.vk.run(pipe, &refs, &push_bytes, [nt as u32, mt as u32, 1]);
-        for (slot, b) in bufs.into_iter().enumerate() {
-            self.bufs[slot] = Some(b);
-        }
-        let kernel_ms = dispatch_res?;
+        let kernel_ms = self.dispatch_chunked(pipe, push, nt, n_row_tiles, kt, tm_used)?;
         let mut out = vec![0u32; n_out * n];
         if n_out > 0 {
             let mut raw = vec![0u8; n_out * n * 4];
@@ -1605,6 +1690,88 @@ mod tests {
             let half2_ref_raw: u128 = (0..128).map(|d| p[d] as u128 * f[d] as u128).sum();
             let half2_ref = (half2_ref_raw % P31 as u128) as u32;
             assert_eq!(half2_gpu, half2_ref, "Half 2 mismatch trial {trial}");
+        }
+    }
+
+    #[test]
+    fn plan_lpn_chunks_covers_grid_disjointly_with_bounded_submissions() {
+        for &(nt, n_row_tiles, kt, tm_used) in &[
+            (272usize, 1usize, 40usize, 64usize),   // 5120x34816 T=64 (1 submit)
+            (272, 8, 40, 64),                        // 5120x34816 T=512 (8 row-chunked submits)
+            (40, 8, 136, 64),                        // 17408x5120 T=512 (3 row-chunked submits)
+            (272, 4, 136, 64),                       // 17408x34816 T=256 (col-chunked submits)
+            (136, 2, 40, 32),                        // 5120x17408 TM=32
+        ] {
+            let chunks = plan_lpn_chunks(nt, n_row_tiles, kt, tm_used);
+            assert!(!chunks.is_empty());
+            let mut covered = vec![false; n_row_tiles * nt];
+            let wg_cost = (kt * tm_used).div_ceil(LPN_MAX_TM).max(1);
+            for (c0, r0, gx, gy) in chunks {
+                assert!(gx > 0 && gy > 0);
+                assert!((gx as usize) * (gy as usize) * wg_cost <= LPN_MAX_TILE_SLABS_PER_SUBMIT.max(wg_cost));
+                for r in r0..r0 + gy {
+                    for c in c0..c0 + gx {
+                        let idx = (r as usize) * nt + (c as usize);
+                        assert!(!covered[idx], "duplicate tile ({r}, {c})");
+                        covered[idx] = true;
+                    }
+                }
+            }
+            assert!(covered.iter().all(|&b| b), "missing tile in ({nt}, {n_row_tiles}, {kt}, {tm_used})");
+        }
+    }
+
+    #[test]
+    fn gpu_multi_tile_and_chunked_lpn_pouw_bit_exact_when_spv_dir_set() {
+        let Ok(spv_dir) = std::env::var("DPW_LPN_SPV_DIR") else {
+            return;
+        };
+        let spvs: Vec<(usize, Vec<u8>)> = LPN_TM_VARIANTS
+            .iter()
+            .map(|&tm| {
+                let p = std::path::Path::new(&spv_dir).join(format!("lpn_pouw_tm{tm}_dot4.spv"));
+                (tm, std::fs::read(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display())))
+            })
+            .collect();
+        let refs: Vec<(usize, &[u8])> = spvs.iter().map(|(tm, b)| (*tm, b.as_slice())).collect();
+        let mut miner = LpnVulkanMiner::new_with_variants(&refs, true).expect("open LpnVulkanMiner");
+
+        // 1) Bit-exactness across short, partial-tile (M=80), and multi-tile (M=128, 256) rows,
+        //    covering both TranscriptMode and DigestMode variants.
+        let (k, n) = (256usize, 256usize);
+        let (_, ptq) = test_weight(k, n, 0xA11CE_CAFE);
+        miner.load_weight(&ptq).unwrap();
+        let h = Header { sigma: [0x5a; 32], eta: 7, root: [0x9c; 32] };
+        for &m in &[16usize, 32, 64, 80, 128, 256] {
+            let d = Dims { m, k, n, r: TILE };
+            let a: Vec<u32> = (0..m * k).map(|idx| ((idx as u64 * 2654435761 + 17) % P31) as u32).collect();
+            let ops = prepare_lpn_plane(&a, &h, &d);
+            let target = u64::MAX / 4;
+            for tm_mode in [TranscriptMode::ProductTile, TranscriptMode::RunningSum] {
+                for dm in [DigestMode::TurboShake256, DigestMode::NhUniversalTurboShake] {
+                    let g = miner.mine_plane(&ops, &d, tm_mode, dm, target, true, m).unwrap();
+                    let (c_cpu, st_cpu) = mine_lpn_cpu(&ops, &ptq, &d, tm_mode, dm, target, true);
+                    assert_eq!(g.tm_used, m.min(LPN_MAX_TM).next_power_of_two().clamp(16, LPN_MAX_TM));
+                    assert_eq!(g.c_prime, c_cpu, "C' mismatch at M={m} {tm_mode:?} {dm:?}");
+                    assert_eq!(g.stats, st_cpu, "stats mismatch at M={m} {tm_mode:?} {dm:?}");
+                }
+            }
+        }
+
+        // 2) Full Bonsai-27B 5120 x 17408 no-cliff / no-TDR sweep across M in {64, 128, 256, 512}.
+        let (kb, nb) = (5120usize, 17408usize);
+        let (_, ptq_big) = test_weight(kb, nb, 0xB045A1);
+        miner.load_weight(&ptq_big).unwrap();
+        for &m in &[64usize, 128, 256, 512] {
+            let d = Dims { m, k: kb, n: nb, r: TILE };
+            let a: Vec<u32> = (0..m * kb).map(|idx| ((idx as u64 * 1_000_003 + 11) % P31) as u32).collect();
+            let ops = prepare_lpn_plane(&a, &h, &d);
+            let g = miner
+                .mine_plane(&ops, &d, TranscriptMode::ProductTile, DigestMode::TurboShake256, u64::MAX / 1000, true, m)
+                .unwrap_or_else(|e| panic!("5120x17408 M={m} failed: {e}"));
+            assert_eq!(g.tm_used, LPN_MAX_TM);
+            assert_eq!(g.stats.subtiles, d.transcript_subtiles() as u64);
+            eprintln!("[lpn-gpu-sweep] 5120x17408 M={m:3} TM={} kernel={:.2} ms subtiles={}", g.tm_used, g.kernel_ms, g.stats.subtiles);
         }
     }
 }
