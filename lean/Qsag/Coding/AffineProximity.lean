@@ -1242,6 +1242,83 @@ theorem curve_incidence_card_le {Coord : Type} [DecidableEq Coord] (C : Poly2 F)
           exact Nat.le_trans hb (Nat.mul_le_mul_right _ (Nat.mul_le_mul_left _ (hdegree z hz))))
     exact Nat.le_trans ((Nat.le_div_iff_mul_le (by omega)).mpr hm) (Nat.le_max_right _ _)
 
+/-- Distinct-first-coordinate variant of `curve_incidence_card_le`, dropping the vertical-fiber
+    `C.natDeg` factor when `(pts.map Prod.fst).Nodup`. -/
+theorem curve_incidence_distinct_fst_card_le {Coord : Type} [DecidableEq Coord] (C : Poly2 F)
+    (hC : 1 ≤ C.natDeg)
+    (D : List Coord) (hD : D.Nodup) (equation : Coord → Poly2 F) (M A B : Nat)
+    (hAB : B < A) (hdegree : ∀ z ∈ D, tdeg (equation z) ≤ M)
+    (hrefined : ∀ z ∈ D, (∃ Q, equation z = mul C Q) ∨ CoprimeZ C (equation z))
+    (pts : List (F × F)) (hnd : pts.Nodup) (hfst : (pts.map Prod.fst).Nodup)
+    (hcurve : ∀ p ∈ pts, C.eval2 p.1 p.2 = zero)
+    (hsize : ∀ p ∈ pts,
+      A ≤ (D.filter (fun z => decide ((equation z).eval2 p.1 p.2 = zero))).length)
+    (hshared : ∀ p ∈ pts, ∀ q ∈ pts, p ≠ q →
+      (D.filter (fun z => decide ((equation z).eval2 p.1 p.2 = zero) &&
+        decide ((equation z).eval2 q.1 q.2 = zero))).length ≤ B) :
+    pts.length ≤ Nat.max 1 ((D.length * (tdeg C * M)) / (A - B)) := by
+  if hsmall : pts.length ≤ 1 then exact Nat.le_trans hsmall (Nat.le_max_left _ _)
+  else
+    have htwo : 2 ≤ pts.length := by omega
+    have hm := incidence_mul_le pts D (fun p z => decide ((equation z).eval2 p.1 p.2 = zero))
+      A B (tdeg C * M) hD hnd htwo hsize hshared (fun z hz hnonfull => by
+        rcases hrefined z hz with ⟨Q, hQ⟩ | hcop
+        · exact False.elim (hnonfull (fun p hp => decide_eq_true (by
+            rw [hQ, Poly2.eval2_mul, hcurve p hp, LawfulCommRing.zero_mul])))
+        · have hne : equation z ≠ zero := fun hzero =>
+            hnonfull (fun p _ => decide_eq_true (by rw [hzero, Poly2.eval2_zero]))
+          have hsubFst : ((pts.filter (fun p => decide ((equation z).eval2 p.1 p.2 = zero))).map
+              Prod.fst).Nodup := by
+            have hpw : (pts.filter (fun p => decide ((equation z).eval2 p.1 p.2 = zero))).Pairwise
+                (fun p q => p.1 ≠ q.1) :=
+              List.Pairwise.filter _ (List.pairwise_map.mp hfst)
+            exact List.pairwise_map.mpr hpw
+          have hb := primitive_common_roots_distinct_fst_card_le C (equation z) hC hne hcop
+            (pts.filter (fun p => decide ((equation z).eval2 p.1 p.2 = zero)))
+            hsubFst (fun p hp =>
+              ⟨hcurve p (List.mem_filter.mp hp).1, of_decide_eq_true (List.mem_filter.mp hp).2⟩)
+          exact Nat.le_trans hb (Nat.mul_le_mul_left _ (hdegree z hz)))
+    exact Nat.le_trans ((Nat.le_div_iff_mul_le (by omega)).mpr hm) (Nat.le_max_right _ _)
+
+/-- Distinct-first-coordinate variant of `nonpersistent_curve_card_le`. -/
+theorem nonpersistent_curve_distinct_fst_card_le {E : Type} [LawfulField E] [DecidableEq E]
+    (x : (E → E) × (E → E)) (D : List E) (hD : D.Nodup) (d A B M : Nat)
+    (hAB : B < A) (hB : d + 1 ≤ B)
+    (C : Poly2 F) (hC : 1 ≤ C.natDeg)
+    (equation : E → Poly2 F) (hdegree : ∀ z ∈ D, tdeg (equation z) ≤ M)
+    (hrefined : ∀ z ∈ D, (∃ Q, equation z = mul C Q) ∨ CoprimeZ C (equation z))
+    (pts : List (F × F)) (hnd : pts.Nodup) (hfst : (pts.map Prod.fst).Nodup)
+    (α β : (F × F) → E) (P : (F × F) → UPoly E)
+    (hinj : ∀ p ∈ pts, ∀ q ∈ pts, (α p, β p, P p) = (α q, β q, P q) → p = q)
+    (hcurve : ∀ p ∈ pts, C.eval2 p.1 p.2 = zero)
+    (hdeg : ∀ p ∈ pts, (P p).natDeg ≤ d)
+    (haccept : ∀ p ∈ pts, A ≤ (D.filter (foldAgreePt x (α p) (β p) (P p))).length)
+    (hnonpers : ∀ p ∈ pts, ¬ IsPersistent x D d B (α p) (β p) (P p))
+    (hmatch : ∀ p ∈ pts, ∀ z ∈ D,
+      decide ((equation z).eval2 p.1 p.2 = zero) = foldAgreePt x (α p) (β p) (P p) z) :
+    pts.length ≤ Nat.max 1 ((D.length * (tdeg C * M)) / (A - B)) := by
+  apply curve_incidence_distinct_fst_card_le C hC D hD equation M A B hAB hdegree hrefined
+    pts hnd hfst hcurve
+  · intro p hp
+    have he : D.filter (fun z => decide ((equation z).eval2 p.1 p.2 = zero)) =
+        D.filter (foldAgreePt x (α p) (β p) (P p)) :=
+      List.filter_congr (hmatch p hp)
+    rw [he]; exact haccept p hp
+  · intro p hp q hq hne
+    apply nonpersistent_common_agree_le x D d B hB (α p) (β p) (P p) (hdeg p hp)
+      (α q) (β q) (P q) (hdeg q hq) (fun he => hne (hinj p hp q hq he)) (hnonpers p hp)
+      (D.filter (fun z => decide ((equation z).eval2 p.1 p.2 = zero) &&
+        decide ((equation z).eval2 q.1 q.2 = zero))) (nodup_filter _ D hD)
+      (fun _ hz => (List.mem_filter.mp hz).1)
+    · intro z hz
+      obtain ⟨hzD, hpair⟩ := List.mem_filter.mp hz
+      rw [hmatch p hp z hzD] at hpair
+      exact (Bool.and_eq_true_iff.mp hpair).1
+    · intro z hz
+      obtain ⟨hzD, hpair⟩ := List.mem_filter.mp hz
+      rw [hmatch q hq z hzD] at hpair
+      exact (Bool.and_eq_true_iff.mp hpair).2
+
 /-- Nonpersistent accepted polynomials on a refined primitive curve satisfy the curve
 incidence bound. The geometry may live over an extension field; the words and challenges
 remain over their original field. The labels retain the specific accepted polynomial. -/
@@ -1344,7 +1421,49 @@ theorem nonpersistent_curve_cover {E : Type} [LawfulField E] [DecidableEq E]
       (fun p hp => hnonpers p (List.mem_filter.mp hp).1)
       (fun p hp => hmatch p (List.mem_filter.mp hp).1)
 
-#verify_constructive incidence_mul_le curve_incidence_card_le nonpersistent_curve_card_le nonpersistent_curve_cover
+/-- Distinct-first-coordinate variant of `nonpersistent_curve_cover`, eliminating `Ci.natDeg`. -/
+theorem nonpersistent_curve_cover_distinct_fst {E : Type} [LawfulField E] [DecidableEq E]
+    (x : (E → E) × (E → E)) (D : List E) (hD : D.Nodup) (d A B M : Nat)
+    (hAB : B < A) (hB : d + 1 ≤ B)
+    (C : Poly2 F) (hprim : IsPrimY C) (hC : 1 ≤ C.natDeg)
+    (equation : E → Poly2 F) (hdegree : ∀ z ∈ D, tdeg (equation z) ≤ M)
+    (pts : List (F × F)) (hnd : pts.Nodup) (hfst : (pts.map Prod.fst).Nodup)
+    (α β : (F × F) → E) (P : (F × F) → UPoly E)
+    (hinj : ∀ p ∈ pts, ∀ q ∈ pts, (α p, β p, P p) = (α q, β q, P q) → p = q)
+    (hcurve : ∀ p ∈ pts, C.eval2 p.1 p.2 = zero)
+    (hdeg : ∀ p ∈ pts, (P p).natDeg ≤ d)
+    (haccept : ∀ p ∈ pts, A ≤ (D.filter (foldAgreePt x (α p) (β p) (P p))).length)
+    (hnonpers : ∀ p ∈ pts, ¬ IsPersistent x D d B (α p) (β p) (P p))
+    (hmatch : ∀ p ∈ pts, ∀ z ∈ D,
+      decide ((equation z).eval2 p.1 p.2 = zero) = foldAgreePt x (α p) (β p) (P p) z) :
+    ∃ Cs : List (Poly2 F), C = UPoly.prodList Cs ∧ (Cs.map tdeg).sum = tdeg C ∧
+      (∀ p ∈ pts, ∃ Ci ∈ Cs, Ci.eval2 p.1 p.2 = zero) ∧
+      ∀ Ci ∈ Cs, IsPrimY Ci ∧ 1 ≤ Ci.natDeg ∧
+        (pts.filter (fun p => decide (Ci.eval2 p.1 p.2 = zero))).length ≤
+          Nat.max 1 ((D.length * (tdeg Ci * M)) / (A - B)) := by
+  obtain ⟨Cs, hprod, hsum, hvalid, hrefined⟩ := splitAgainstList C (D.map equation) hprim hC
+  refine ⟨Cs, hprod, hsum, ?_, ?_⟩
+  · intro p hp
+    apply root_of_prodList Cs p.1 p.2
+    rw [← hprod]
+    exact hcurve p hp
+  · intro Ci hCi
+    obtain ⟨hpri, hpos⟩ := hvalid Ci hCi
+    refine ⟨hpri, hpos, ?_⟩
+    have hsubFst : ((pts.filter (fun p => decide (Ci.eval2 p.1 p.2 = zero))).map Prod.fst).Nodup :=
+      List.pairwise_map.mpr (List.Pairwise.filter _ (List.pairwise_map.mp hfst))
+    apply nonpersistent_curve_distinct_fst_card_le x D hD d A B M hAB hB Ci hpos equation hdegree
+      (fun z hz => hrefined Ci hCi (equation z) (List.mem_map.mpr ⟨z, hz, rfl⟩))
+      (pts.filter (fun p => decide (Ci.eval2 p.1 p.2 = zero))) (nodup_filter _ pts hnd) hsubFst
+      α β P
+      (fun p hp q hq => hinj p (List.mem_filter.mp hp).1 q (List.mem_filter.mp hq).1)
+      (fun _ hp => of_decide_eq_true (List.mem_filter.mp hp).2)
+      (fun p hp => hdeg p (List.mem_filter.mp hp).1)
+      (fun p hp => haccept p (List.mem_filter.mp hp).1)
+      (fun p hp => hnonpers p (List.mem_filter.mp hp).1)
+      (fun p hp => hmatch p (List.mem_filter.mp hp).1)
+
+#verify_constructive incidence_mul_le curve_incidence_card_le curve_incidence_distinct_fst_card_le nonpersistent_curve_card_le nonpersistent_curve_distinct_fst_card_le nonpersistent_curve_cover nonpersistent_curve_cover_distinct_fst
 end NonpersistentIncidence
 end Qsag
 
@@ -1929,6 +2048,113 @@ theorem slice_card_le (x : (F → F) × (F → F)) (D : List F) (hD : D.Nodup)
     exact slice_card_le_of_mem x D hD d A B h hd hh hAB hB R hR zb hz β (a₀ :: rest) hgood hnd a₀
       (.head _)
 
+private theorem slice_card_le_tight_of_mem (x : (F → F) × (F → F)) (D : List F) (hD : D.Nodup)
+    (d A B h : Nat) (hd : 1 ≤ d) (hh : 1 ≤ h) (hAB : B < A) (hB : d + 1 ≤ B)
+    (R : Poly3 F) (hR : R.degYZ ≤ h) (β : F) (as : List F)
+    (hgood : ∀ a ∈ as, ∃ P : UPoly F, P.natDeg ≤ d ∧
+      A ≤ (D.filter (foldAgreePt x a β P)).length ∧ evalAffineLine R a β P = zero ∧
+      evalAffineLine (hasseZ 1 R) a β P ≠ zero ∧ ¬ IsPersistent x D d B a β P)
+    (hnd : as.Nodup)
+    (a₀ : F) (ha₀ : a₀ ∈ as) :
+    as.length ≤ h * (D.length * (2 * d * h) / (A - B) + 1) := by
+  obtain ⟨Pf, hPf⟩ := list_finite_choice (fun (a : F) (P : UPoly F) => P.natDeg ≤ d ∧
+      A ≤ (D.filter (foldAgreePt x a β P)).length ∧ evalAffineLine R a β P = zero ∧
+      evalAffineLine (hasseZ 1 R) a β P ≠ zero ∧ ¬ IsPersistent x D d B a β P) zero as hgood
+  have hptsNd : (as.map (jetPt β Pf)).Nodup :=
+    List.pairwise_map.mpr (List.Pairwise.imp (fun {a a'} hne e => hne (jetPt_inj β Pf a a' e)) hnd)
+  have hptsFst : ((as.map (jetPt β Pf)).map Prod.fst).Nodup := by
+    rw [List.map_map]
+    exact List.pairwise_map.mpr (List.Pairwise.imp (fun {a a'} hne e =>
+      hne (line_inj (Frac.of_injective e)).1) hnd)
+  obtain ⟨inv, hinv⟩ := list_finite_choice
+    (fun (pt : RatFunc F × RatFunc F) (a : F) => a ∈ as ∧ pt = jetPt β Pf a) zero
+    (as.map (jetPt β Pf)) (fun pt hpt => by
+      obtain ⟨a, ha, he⟩ := List.mem_map.mp hpt
+      exact ⟨a, ha, he.symm⟩)
+  obtain ⟨_, _, _, hsep₀, _⟩ := hPf a₀ ha₀
+  obtain ⟨hC0, hC0deg⟩ := liftK_facts_of_sep R a₀ β (Pf a₀) hsep₀
+  obtain ⟨_, hprim, _, hpdeg, htd⟩ := Poly2.contY_mul_primY hC0
+  have hT : Poly2.tdeg (Poly2.primY (liftK.toFun R)) ≤ h := by
+    have h2 : Poly2.tdeg (liftK.toFun R) ≤ R.degYZ := by
+      simpa only [liftK_apply, Poly2.tdeg, degYZ] using wdeg_mapHom_mapHom_le (Frac.of (D := UPoly F)) R
+    omega
+  have hfst : ∀ pt ∈ as.map (jetPt β Pf),
+      pt.1 = (Frac.of (D := UPoly F)).toFun (line (inv pt) β) :=
+    fun pt hpt => congrArg Prod.fst (hinv pt hpt).2
+  have hsnd : ∀ pt ∈ as.map (jetPt β Pf),
+      pt.2 = (Frac.of (D := UPoly F)).toFun (Pf (inv pt)) :=
+    fun pt hpt => congrArg Prod.snd (hinv pt hpt).2
+  have key : ∀ pt ∈ as.map (jetPt β Pf), ∀ ζ : F,
+      decide (((specV (scalK.toFun β)).toFun (jetEq R d (x.1 ζ) (x.2 ζ) ζ)).eval2 pt.1 pt.2 =
+        zero) = foldAgreePt x (inv pt) β (Pf (inv pt)) ζ := by
+    intro pt hpt ζ
+    obtain ⟨hPd, _, hroot, hsep, _⟩ := hPf (inv pt) (hinv pt hpt).1
+    have hs : (Frac.of (D := UPoly F)).toFun (evalAffineLine (hasseZ 1 R) (inv pt) β
+        (Pf (inv pt))) ≠ zero := fun e =>
+      hsep (Frac.of_injective (e.trans (Frac.of (D := UPoly F)).map_zero.symm))
+    have hval := (eval2_specV (scalK.toFun β) _ _ _).trans
+      (jetEq_pt R x (inv pt) β ζ (Pf (inv pt)) d hd hPd hroot hsep)
+    rw [hfst pt hpt, hsnd pt hpt, hval]
+    show _ = decide ((Pf (inv pt)).eval ζ =
+      add (x.1 ζ) (mul (add (inv pt) (mul β ζ)) (x.2 ζ)))
+    if hag : (Pf (inv pt)).eval ζ = add (x.1 ζ) (mul (add (inv pt) (mul β ζ)) (x.2 ζ)) then
+      exact (decide_eq_true (by
+        rw [hag, LawfulCommRing.sub_self, RingHom.map_zero, LawfulCommRing.mul_zero])).trans
+        (decide_eq_true hag).symm
+    else
+      exact (decide_eq_false (fun hz => by
+        rcases NoZeroDivisors.eq_zero_or_eq_zero_of_mul_eq_zero hz with h1 | h1
+        · exact npow_ne_zero_field hs _ h1
+        · exact hag (LawfulCommRing.sub_eq_zero_iff.mp (scalK_inj _ h1)))).trans
+        (decide_eq_false hag).symm
+  obtain ⟨Cs, _, hsum, hcov, hleaf⟩ := NonpersistentIncidence.nonpersistent_curve_cover_distinct_fst
+    (F := RatFunc F) x D hD d A B (2 * d * h) hAB hB
+    (Poly2.primY (liftK.toFun R)) hprim (by rw [hpdeg]; exact hC0deg)
+    (fun ζ => (specV (scalK.toFun β)).toFun (jetEq R d (x.1 ζ) (x.2 ζ) ζ))
+    (fun ζ _ => Nat.le_trans (tdeg_specV_le _ _) (deg_jetEq_le R d h _ _ ζ hR hh hd))
+    (as.map (jetPt β Pf)) hptsNd hptsFst inv (fun _ => β) (fun pt => Pf (inv pt))
+    (fun p hp q hq e => (hinv p hp).2.trans
+      ((congrArg (jetPt β Pf) (congrArg Prod.fst e)).trans (hinv q hq).2.symm))
+    (fun pt hpt => by
+      obtain ⟨_, _, hroot, hsep, _⟩ := hPf (inv pt) (hinv pt hpt).1
+      rw [hfst pt hpt, hsnd pt hpt]
+      exact primY_liftK_eval R (inv pt) β (Pf (inv pt)) hroot hsep)
+    (fun pt hpt => (hPf (inv pt) (hinv pt hpt).1).1)
+    (fun pt hpt => (hPf (inv pt) (hinv pt hpt).1).2.1)
+    (fun pt hpt => (hPf (inv pt) (hinv pt hpt).1).2.2.2.2)
+    (fun pt hpt ζ _ => key pt hpt ζ)
+  have hcount := cover_count
+    (fun (Ci : Poly2 (RatFunc F)) (pt : RatFunc F × RatFunc F) =>
+      decide (Ci.eval2 pt.1 pt.2 = zero)) Poly2.tdeg
+    (D.length * (2 * d * h) / (A - B) + 1) Cs (as.map (jetPt β Pf)) hptsNd
+    (fun Ci hCi => by
+      obtain ⟨_, hpos, hb⟩ := hleaf Ci hCi
+      have har := leaf_bound_arith D.length (Poly2.tdeg Ci) 1 (2 * d * h) 1
+        (A - B) (Nat.le_trans hpos (Poly2.natDeg_le_tdeg Ci)) (Nat.le_refl 1) (Nat.sub_pos_of_lt hAB)
+      rw [Nat.mul_one, Nat.one_mul] at har
+      exact Nat.le_trans hb har)
+    (fun pt hpt => by
+      obtain ⟨Ci, hCi, hz⟩ := hcov pt hpt
+      exact ⟨Ci, hCi, decide_eq_true hz⟩)
+  rw [hsum, List.length_map] at hcount
+  exact Nat.le_trans hcount (Nat.mul_le_mul_right _ hT)
+
+/-- **Tight nonpersistent count on one slice (exploiting distinct `Prod.fst` of `jetPt`).**
+    At most `h·(|D|·2dh/(A-B) + 1)` intercepts `α` on slope `β`, eliminating the `zb` factor. -/
+theorem slice_card_le_tight (x : (F → F) × (F → F)) (D : List F) (hD : D.Nodup)
+    (d A B h : Nat) (hd : 1 ≤ d) (hh : 1 ≤ h) (hAB : B < A) (hB : d + 1 ≤ B)
+    (R : Poly3 F) (hR : R.degYZ ≤ h) (β : F) (as : List F)
+    (hgood : ∀ a ∈ as, ∃ P : UPoly F, P.natDeg ≤ d ∧
+      A ≤ (D.filter (foldAgreePt x a β P)).length ∧ evalAffineLine R a β P = zero ∧
+      evalAffineLine (hasseZ 1 R) a β P ≠ zero ∧ ¬ IsPersistent x D d B a β P)
+    (hnd : as.Nodup) :
+    as.length ≤ h * (D.length * (2 * d * h) / (A - B) + 1) := by
+  cases as with
+  | nil => exact Nat.zero_le _
+  | cons a₀ rest =>
+    exact slice_card_le_tight_of_mem x D hD d A B h hd hh hAB hB R hR β (a₀ :: rest) hgood hnd a₀
+      (.head _)
+
 /-! ## All slopes and strata, with the persistent pairs -/
 
 /-- The `Z`-degree is at most the `(1, 1, d)`-weighted degree divided by `d`. -/
@@ -2060,6 +2286,99 @@ theorem nonExcluded_pairs_card_le (x : (F → F) × (F → F)) (D S : List F) (h
   rw [hsplit] at hsum
   exact hsum
 
+/-- **Tight non-excluded count**, using `slice_card_le_tight` (distinct first coordinates of
+    `jetPt β Pf`) to drop the redundant `zb` factor inside each slice. -/
+theorem nonExcluded_pairs_card_le_tight (x : (F → F) × (F → F)) (D S : List F) (hD : D.Nodup)
+    (hS : S.Nodup) (d A B h : Nat) (hd : 1 ≤ d) (hh : 1 ≤ h) (hAB : B < A) (hB : d + 1 ≤ B)
+    (hDen : D.length * (d + 1) < B * B) (Q : Poly3 F) (hQ : Q.degYZ ≤ h)
+    (W : Nat) (hW : Q.deg11d d ≤ W)
+    (hchar : ∀ k, 1 ≤ k → k ≤ Q.degZ → (CRing.natCast k : F) ≠ zero)
+    (L : List (F × F)) (hNd : L.Nodup)
+    (hL : ∀ p ∈ L, p ∈ prodPool S ∧ lineSpec Q p.1 p.2 ≠ zero ∧
+      ∃ P : UPoly F, P.natDeg ≤ d ∧ A ≤ (D.filter (foldAgreePt x p.1 p.2 P)).length ∧
+        evalAffineLine Q p.1 p.2 P = zero ∧
+        ¬ HasPolynomialExplanation x D d (A - 1) p.1 p.2 P) :
+    L.length ≤ ((D.length * (B - (d + 1))) / (B * B - D.length * (d + 1))) *
+        Nat.max S.length (D.length * (D.length - 1) / 2) +
+      S.length * ((Nat.min h (W / d)) * (h * (D.length * (2 * d * h) / (A - B) + 1))) := by
+  apply Decidable.byContradiction
+  intro hGt
+  let Sel : F × F → Bool × UPoly F × Nat → Prop := fun p w =>
+    w.2.1.natDeg ≤ d ∧ A ≤ (D.filter (foldAgreePt x p.1 p.2 w.2.1)).length ∧
+    ¬ HasPolynomialExplanation x D d (A - 1) p.1 p.2 w.2.1 ∧ w.2.2 < Q.degZ ∧
+    evalAffineLine (hasseZ w.2.2 Q) p.1 p.2 w.2.1 = zero ∧
+    evalAffineLine (hasseZ 1 (hasseZ w.2.2 Q)) p.1 p.2 w.2.1 ≠ zero ∧
+    (w.1 = true → IsPersistent x D d B p.1 p.2 w.2.1) ∧
+    (w.1 = false → ¬ IsPersistent x D d B p.1 p.2 w.2.1)
+  have hnn : ∀ p ∈ L, ¬¬ ∃ w, Sel p w := by
+    intro p hp hn
+    obtain ⟨_, hnv, P, hPd, hPa, hroot, hNoEx⟩ := hL p hp
+    obtain ⟨μ, h1, h2, h3, h4⟩ := simple_root_of_hasse Q hchar p.1 p.2 P hnv hroot
+    exact hn ⟨(false, P, μ - 1), hPd, hPa, hNoEx, pred_lt_of_le h1 h2, h3, h4,
+      (fun e => Bool.noConfusion (show false = true from e)),
+      (fun _ hpers => hn ⟨(true, P, μ - 1), hPd, hPa, hNoEx,
+        pred_lt_of_le h1 h2, h3, h4, (fun _ => hpers),
+        (fun e => Bool.noConfusion (show true = false from e))⟩)⟩
+  refine not_not_forall_mem _ L hnn (fun hAll => hGt ?_)
+  obtain ⟨wf, hwf⟩ := list_finite_choice Sel (false, zero, 0) L hAll
+  have hsplit := filter_split_length (fun p : F × F => (wf p).1) L
+  have hP : (L.filter (fun p => (wf p).1)).length ≤
+      ((D.length * (B - (d + 1))) / (B * B - D.length * (d + 1))) *
+        Nat.max S.length (D.length * (D.length - 1) / 2) :=
+    exceptional_persistent_pairs_card_le x D S d A B hD hS hDen _ (nodup_filter _ L hNd)
+      (fun p hp => (hL p (List.mem_filter.mp hp).1).1) (fun p hp => by
+        obtain ⟨hpL, hlab⟩ := List.mem_filter.mp hp
+        obtain ⟨hPd, hPa, hNoEx, _, _, _, hpers, _⟩ := hwf p hpL
+        exact ⟨(wf p).2.1, hPd, hPa, hpers hlab, hNoEx⟩)
+  have hclass : ∀ (b : F) (k : Nat),
+      (((L.filter (fun p => !(wf p).1)).filter (fun p => decide (p.2 = b))).filter
+        (fun p => decide ((wf p).2.2 = k))).length ≤
+        h * (D.length * (2 * d * h) / (A - B) + 1) := by
+    intro b k
+    have hmemL : ∀ p ∈ ((L.filter (fun p => !(wf p).1)).filter
+        (fun p => decide (p.2 = b))).filter (fun p => decide ((wf p).2.2 = k)),
+        p ∈ L ∧ (wf p).1 = false ∧ p.2 = b ∧ (wf p).2.2 = k := by
+      intro p hp
+      obtain ⟨hp1, hk⟩ := List.mem_filter.mp hp
+      obtain ⟨hp2, hb⟩ := List.mem_filter.mp hp1
+      obtain ⟨hpL, hlab⟩ := List.mem_filter.mp hp2
+      refine ⟨hpL, ?_, of_decide_eq_true hb, of_decide_eq_true hk⟩
+      cases hw : (wf p).1 with
+      | false => rfl
+      | true => rw [hw] at hlab; exact absurd hlab (by decide)
+    have hLNd := nodup_filter (fun p : F × F => decide ((wf p).2.2 = k)) _
+      (nodup_filter (fun p : F × F => decide (p.2 = b)) _
+        (nodup_filter (fun p : F × F => !(wf p).1) L hNd))
+    rw [← List.length_map (f := Prod.fst)]
+    apply slice_card_le_tight x D hD d A B h hd hh hAB hB (hasseZ k Q)
+      (Nat.le_trans (Nat.le_trans (degYZ_hasseZ_le k Q) (Nat.sub_le _ _)) hQ) b
+    · intro a ha
+      obtain ⟨p, hp, hpa⟩ := List.mem_map.mp ha
+      obtain ⟨hpL, hlab, hpb, hpk⟩ := hmemL p hp
+      obtain ⟨hPd, hPa, _, _, hroot, hsep, _, hnp⟩ := hwf p hpL
+      rw [← hpa, ← hpb, ← hpk]
+      exact ⟨(wf p).2.1, hPd, hPa, hroot, hsep, hnp hlab⟩
+    · exact List.pairwise_map.mpr (List.Pairwise.imp_of_mem (fun {p q} hp hq hne hfst =>
+        hne (Prod.ext hfst ((hmemL p hp).2.2.1.trans (hmemL q hq).2.2.1.symm))) hLNd)
+  have hN : (L.filter (fun p => !(wf p).1)).length ≤
+      S.length * (Q.degZ * (h * (D.length * (2 * d * h) / (A - B) + 1))) :=
+    JohnsonBound.count_partition_le Prod.snd _ _ S
+      (fun p hp => (mem_prodPool_iff.mp (hL p (List.mem_filter.mp hp).1).1).2)
+      (fun b _ => by
+        have hk := JohnsonBound.count_partition_le (fun p : F × F => (wf p).2.2)
+          (h * (D.length * (2 * d * h) / (A - B) + 1))
+          ((L.filter (fun p => !(wf p).1)).filter (fun p => decide (p.2 = b))) (upTo Q.degZ)
+          (fun p hp => mem_upTo
+            (hwf p (List.mem_filter.mp (List.mem_filter.mp hp).1).1).2.2.2.1)
+          (fun k _ => hclass b k)
+        rw [length_upTo] at hk
+        exact hk)
+  have hsum := Nat.add_le_add hP (Nat.le_trans hN (Nat.mul_le_mul_left _
+    (Nat.mul_le_mul_right _ (Nat.le_min.mpr
+      ⟨Nat.le_trans (degZ_le_degYZ Q) hQ, degZ_le_div Q d W hd hW⟩))))
+  rw [hsplit] at hsum
+  exact hsum
+
 end Slice
 end Poly3
 
@@ -2072,8 +2391,10 @@ end
   Qsag.affineMcaBound_ge_card
   Qsag.Poly3.jetEq_pt
   Qsag.Poly3.nonExcluded_pairs_card_le
+  Qsag.Poly3.nonExcluded_pairs_card_le_tight
   Qsag.Poly3.roots_on_line_card_le
   Qsag.Poly3.slice_card_le
+  Qsag.Poly3.slice_card_le_tight
   Qsag.SlicedJet.cover_count
   Qsag.Poly3.deg_jetEq_le
   Qsag.SlicedJet.leaf_bound_arith

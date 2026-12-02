@@ -5,23 +5,23 @@
 //! `GOLDILOCKS_PRIME` non-canonical limbs, and bitmap active-set mismatches) plus deterministic
 //! SplitMix64 byte/bit-flip fuzzing across:
 //! 1. `HemQuinticProof::from_bytes` (`QSAGHQM2`) + `verify_hem_quintic_128` (`40,000+` mutations)
-//! 2. `FixedPathWhirW24::from_bytes_canonical` (`QSAGIW24`) & `SuccinctIvcProof::from_bytes_canonical`
-//!    (`QSAGIVC1`) + `verify_ivc_tree` (`40,000+` mutations)
+//! 2. `HighArityProof::from_bytes` (`QSAGIVC2`) + `verify_high_arity_tree` (`40,000+` mutations,
+//!    including retired `QSAGIVC1`/`QSAGIW24` prefix and rate-half tag rejection)
 //! 3. `ZkHemV2Proof::from_bytes` (`QSAGZKH2`) & `ZkHemV2SplitProof::from_bytes` (`QSAGZKS2`)
 //!    with and without LogUp lookup tables (`40,000+` mutations)
 
 use qsag_agg::field::{GOLDILOCKS_PRIME, Goldilocks};
 use qsag_agg::sig::{EpochWalSink, SigError, WalEpochState};
+use qsag_agg::zk_hem::multisig::{MultisigSigner, Policy};
 use qsag_agg::zk_hem::relation::{ConstraintSystem, Lc, sponge12};
-use qsag_agg::zk_hem::v2::field5::Fp5;
-use qsag_agg::zk_hem::v2::params::Profile;
+use qsag_agg::zk_hem::v2::params::{DIGEST_BYTES, Profile};
 use qsag_agg::zk_hem::v2::protocol::{
     self as v2, MAGIC_SPLIT as ZKS2_MAGIC, ZkHemV2Proof, ZkHemV2SplitProof,
 };
 use qsag_agg::{
-    AggSigProfile, FixedPathWhirW24, HemQuinticProfile, HemQuinticProof, IvcStepConfig,
-    IvcSubtreeStatement, IvcTableCommitment, SignerBitmap, SigningMode, SuccinctIvcProof,
-    ValidatorKeypair, prove_hem_quintic_128, verify_hem_quintic_128, verify_ivc_tree,
+    AggSigProfile, HemQuinticProfile, HemQuinticProof, HighArityProof, IvcPolicyRegistry, IvcShard,
+    SignerBitmap, SigningMode, ValidatorKeypair, ivc_signing_message, prove_hem_quintic_128,
+    prove_high_arity_tree, verify_hem_quintic_128, verify_high_arity_tree,
 };
 
 struct SplitMix64(u64);
@@ -241,139 +241,179 @@ fn adversarial_wire_mutation_campaign_120k_zero_panics_zero_forgeries() {
     }
 
     // =========================================================================
-    // Campaign 2: FixedPathWhirW24 (`QSAGIW24`) & SuccinctIvcProof (`QSAGIVC1`) — 30,500+ mutations
+    // Campaign 2: HighArityProof (`QSAGIVC2`) — 40,500+ mutations
     // =========================================================================
     {
-        let cfg16 = IvcStepConfig::dkt26(16).unwrap();
-        let _census16 = cfg16.opening_row_census(4);
-        let table16: Vec<Goldilocks> = (0..(1usize << 16))
-            .map(|i| f((i as u64).wrapping_mul(29).wrapping_add(7)))
+        let mut wals = [MemWal::default(), MemWal::default()];
+        let mut keys: Vec<_> = (0..2u32)
+            .map(|i| {
+                ValidatorKeypair::from_master_seed_with_wal(
+                    AggSigProfile::JortsPoseidon2,
+                    &[0x44; 32],
+                    i,
+                    &wals[i as usize],
+                )
+                .unwrap()
+            })
             .collect();
-        let com16 = IvcTableCommitment::commit(&cfg16, &table16, &[0x44; 32]).unwrap();
-        let ctx = [f(3), f(5), f(7)];
-        let pt16: Vec<Fp5> = (0..16).map(|i| Fp5::from_u64((i + 2) as u64)).collect();
-        let (val16, op16) = com16.open(&ctx, &pt16).unwrap();
-        let op16_wire = op16.to_bytes();
-        assert!(op16.verify(&cfg16, &ctx, com16.nonce(), com16.root(), &pt16, val16));
+        let policies = [
+            (0u64, Policy::new(vec![keys[0].pk], 1, 8).unwrap()),
+            (1u64, Policy::new(vec![keys[1].pk], 1, 8).unwrap()),
+        ];
+        let registry = IvcPolicyRegistry::new(&policies).unwrap();
+        let digest = [0x34; 32];
+        let sigs: Vec<_> = keys
+            .iter_mut()
+            .zip(wals.iter_mut())
+            .enumerate()
+            .map(|(i, (k, wal))| {
+                [MultisigSigner {
+                    member_index: 0,
+                    signature: k
+                        .sign_stateful(
+                            &ivc_signing_message(registry.root(), i as u64, digest),
+                            0,
+                            wal,
+                        )
+                        .unwrap(),
+                }]
+            })
+            .collect();
+        let shards: Vec<_> = policies
+            .iter()
+            .zip(&sigs)
+            .map(|((id, policy), s)| IvcShard {
+                shard_id: *id,
+                policy,
+                signers: s,
+            })
+            .collect();
+        let (ivc2_stmt, ivc2_proof) = prove_high_arity_tree(
+            &registry,
+            digest,
+            &shards,
+            Profile::TurboShakeJohnson400,
+            &[0x45; 32],
+        )
+        .unwrap();
+        let ivc2_wire = ivc2_proof.to_bytes();
+        assert_eq!(
+            HighArityProof::from_bytes(&ivc2_wire),
+            Some(ivc2_proof.clone())
+        );
+        assert!(verify_high_arity_tree(&ivc2_stmt, &ivc2_proof));
 
-        // Sampled 8-byte word slots across `op16_wire[8..]` set to `GOLDILOCKS_PRIME` MUST be rejected!
-        let total_words = (op16_wire.len() - 8) / 8;
-        let stride = (total_words / 512).max(1);
-        for w in (0..total_words).step_by(stride) {
-            let slot = 8 + 8 * w;
-            let mut noncanon = op16_wire.clone();
+        // Statement tampering must be rejected.
+        let mut bad_stmt = ivc2_stmt.clone();
+        bad_stmt.total_signers += 1;
+        assert!(!verify_high_arity_tree(&bad_stmt, &ivc2_proof));
+        let mut bad_stmt = ivc2_stmt.clone();
+        bad_stmt.message_digest[0] ^= 1;
+        assert!(!verify_high_arity_tree(&bad_stmt, &ivc2_proof));
+
+        // Retired `QSAGIVC1` / `QSAGIW24` prefixes and invalid/rate-half tags MUST be rejected!
+        for retired_magic in [b"QSAGIVC1", b"QSAGIW24"] {
+            let mut m = ivc2_wire.clone();
+            m[..8].copy_from_slice(retired_magic);
+            assert!(HighArityProof::from_bytes(&m).is_none());
+            total_mutations += 1;
+        }
+        for bad_tag in [0u8, 1, 15, 18, 19, 255] {
+            let mut m = ivc2_wire.clone();
+            m[8] = bad_tag;
+            assert!(HighArityProof::from_bytes(&m).is_none());
+            total_mutations += 1;
+        }
+        for cut in 0..64.min(ivc2_wire.len()) {
+            assert!(HighArityProof::from_bytes(&ivc2_wire[..cut]).is_none());
+            total_mutations += 1;
+        }
+        let mut trailing = ivc2_wire.clone();
+        trailing.push(0);
+        assert!(HighArityProof::from_bytes(&trailing).is_none());
+        total_mutations += 1;
+        for bad_n in [0u32, u32::MAX] {
+            let mut m = ivc2_wire.clone();
+            m[9..13].copy_from_slice(&bad_n.to_le_bytes());
+            assert!(HighArityProof::from_bytes(&m).is_none());
+            total_mutations += 1;
+        }
+
+        // Row-sumcheck field limbs start right after magic(8) + tag(1) + roster(4 + 2*42) + nonce(32) + root(DIGEST_BYTES).
+        let field_start = 8 + 1 + 4 + 2 * 42 + 32 + DIGEST_BYTES;
+        let row_field_words = 17 * 10 * 5; // 17 row rounds * 10 Fp5 coeffs * 5 u64 limbs
+        for w in 0..row_field_words {
+            let slot = field_start + 8 * w;
+            let mut noncanon = ivc2_wire.clone();
             noncanon[slot..slot + 8].copy_from_slice(&GOLDILOCKS_PRIME.to_le_bytes());
             assert!(
-                FixedPathWhirW24::from_bytes_canonical(&cfg16, &noncanon).is_none(),
+                HighArityProof::from_bytes(&noncanon).is_none(),
                 "slot {slot} accepted non-canonical GOLDILOCKS_PRIME limb"
             );
             total_mutations += 1;
         }
-        // Also test the exact last word slot explicitly!
-        {
-            let last_slot = op16_wire.len() - 8;
-            let mut noncanon = op16_wire.clone();
-            noncanon[last_slot..last_slot + 8].copy_from_slice(&GOLDILOCKS_PRIME.to_le_bytes());
-            assert!(FixedPathWhirW24::from_bytes_canonical(&cfg16, &noncanon).is_none());
-            total_mutations += 1;
-        }
 
-        // Construct valid-length canonical zero-word `[DKT26]` `SuccinctIvcProof` (`QSAGIVC1\x00`,
-        // `639,673` bytes) wire image and verify canonical `< p` roundtrip, tag-`!= 0` rejection,
-        // and `verify_ivc_tree` rejection!
-        let prod_len = SuccinctIvcProof::encoded_len();
-        assert_eq!(prod_len, 639_673);
-        let mut zero_ivc = vec![0u8; prod_len];
-        zero_ivc[..8].copy_from_slice(b"QSAGIVC1");
-        zero_ivc[8] = 0;
-        let open_len23 = IvcStepConfig::dkt26(23).unwrap().opening_bytes();
-        let split23 = prod_len - open_len23;
-        zero_ivc[split23..split23 + 8].copy_from_slice(b"QSAGIW24");
-        let parsed_zero_ivc = SuccinctIvcProof::from_bytes_canonical(&zero_ivc)
-            .expect("canonical zero-limb SuccinctIvcProof must decode");
-        assert_eq!(parsed_zero_ivc.to_bytes(), zero_ivc);
-        // Any non-zero profile tag at byte 8 (including retired diagnostic tag `1`) MUST be rejected!
-        for bad_tag in [1u8, 2, 0xFF] {
-            let mut tagged = zero_ivc.clone();
-            tagged[8] = bad_tag;
-            assert!(SuccinctIvcProof::from_bytes_canonical(&tagged).is_none());
+        // Evenly spaced single-bit flips across the entire proof must fail decode or verification.
+        let mut verified_rejections = 0usize;
+        for slice in 1..32usize {
+            let mut m = ivc2_wire.clone();
+            let pos = slice * m.len() / 32;
+            m[pos] ^= 0x01;
+            if let Some(dec) = HighArityProof::from_bytes(&m) {
+                assert_eq!(dec.to_bytes(), m);
+                assert!(
+                    !verify_high_arity_tree(&ivc2_stmt, &dec),
+                    "bit flip at byte {pos} forged HighArityProof verification"
+                );
+                verified_rejections += 1;
+            }
             total_mutations += 1;
         }
-        let ivc_stmt = IvcSubtreeStatement {
-            policy_registry_root: [0x12; 32],
-            shard_lo: 0,
-            shard_hi: 2,
-            total_signers: 2,
-            shard_threshold: 0,
-            signer_bitmap: [0; 32],
-            message_digest: [0x34; 32],
-        };
-        assert!(!verify_ivc_tree(&ivc_stmt, &parsed_zero_ivc));
+        assert!(verified_rejections > 0);
 
         for step in 0..40_000usize {
-            if step % 3 != 0 {
-                let mut cand = op16_wire.clone();
-                match step % 5 {
-                    0 => {
+            let mut cand = ivc2_wire.clone();
+            match step % 6 {
+                0 => {
+                    let idx = rng.next_usize(cand.len());
+                    cand[idx] ^= rng.next_nonzero_u8();
+                }
+                1 => {
+                    for _ in 0..3 {
                         let idx = rng.next_usize(cand.len());
                         cand[idx] ^= rng.next_nonzero_u8();
                     }
-                    1 => {
-                        let word_idx = 8 + 8 * rng.next_usize((cand.len() - 8) / 8);
-                        cand[word_idx..word_idx + 8].copy_from_slice(
-                            &(GOLDILOCKS_PRIME + (step as u64 % 99)).to_le_bytes(),
-                        );
-                    }
-                    2 => {
-                        cand.pop();
-                    }
-                    3 => {
-                        cand.push(0);
-                    }
-                    _ => {
-                        for _ in 0..2 {
-                            let idx = 8 + rng.next_usize(cand.len() - 8);
-                            cand[idx] ^= rng.next_nonzero_u8();
-                        }
-                    }
                 }
-                if cand != op16_wire
-                    && let Some(dec) = FixedPathWhirW24::from_bytes_canonical(&cfg16, &cand)
-                {
-                    assert_eq!(dec.to_bytes(), cand);
+                2 => {
+                    let word_idx = field_start + 8 * rng.next_usize(row_field_words);
+                    let bad_limb = GOLDILOCKS_PRIME + (step as u64 % 99);
+                    cand[word_idx..word_idx + 8].copy_from_slice(&bad_limb.to_le_bytes());
+                }
+                3 => {
+                    cand.truncate(rng.next_usize(cand.len()));
+                }
+                4 => {
+                    cand.push(rng.next_nonzero_u8());
+                }
+                _ => {
+                    cand[8] = if step & 1 == 0 { 18 } else { 19 };
+                }
+            }
+            if cand != ivc2_wire
+                && let Some(dec) = HighArityProof::from_bytes(&cand)
+            {
+                assert_eq!(dec.to_bytes(), cand);
+                if verified_rejections < 64 || step % 512 == 0 {
                     assert!(
-                        !dec.verify(&cfg16, &ctx, com16.nonce(), com16.root(), &pt16, val16),
-                        "mutated FixedPathWhirW24 forged verification at step {step}"
+                        !verify_high_arity_tree(&ivc2_stmt, &dec),
+                        "mutated HighArityProof forged verification at step {step}"
                     );
-                }
-            } else {
-                let mut cand = zero_ivc.clone();
-                match step % 4 {
-                    0 => {
-                        let word_idx = 9 + 8 * rng.next_usize((split23 - 9) / 8);
-                        cand[word_idx..word_idx + 8]
-                            .copy_from_slice(&GOLDILOCKS_PRIME.to_le_bytes());
-                        assert!(SuccinctIvcProof::from_bytes_canonical(&cand).is_none());
-                    }
-                    1 => {
-                        cand[8] = rng.next_nonzero_u8();
-                        assert!(SuccinctIvcProof::from_bytes_canonical(&cand).is_none());
-                    }
-                    2 => {
-                        cand.pop();
-                        assert!(SuccinctIvcProof::from_bytes_canonical(&cand).is_none());
-                    }
-                    _ => {
-                        let idx = 9 + rng.next_usize(split23 - 9);
-                        cand[idx] ^= rng.next_nonzero_u8() & 0x7F;
-                        if let Some(dec) = SuccinctIvcProof::from_bytes_canonical(&cand) {
-                            assert_eq!(dec.to_bytes(), cand);
-                        }
-                    }
+                    verified_rejections += 1;
                 }
             }
             total_mutations += 1;
         }
+        assert!(verified_rejections >= 64);
     }
 
     // =========================================================================

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the Quintic Hem wire-size, consensus and synthesized verifier tables."""
+"""Generate the Quintic Hem wire-size, consensus and high-arity batch tables."""
 
 import argparse
 import math
@@ -9,7 +9,13 @@ ROOT = Path(__file__).resolve().parents[1]
 DOC = ROOT / "docs/QUORUM_AND_CONSENSUS_SCALING.md"
 BEGIN = "<!-- BEGIN GENERATED SCALING TABLES -->"
 END = "<!-- END GENERATED SCALING TABLES -->"
-IVC_BYTES = 639_673
+IVC2_VECTORS = (
+    (2, 18, 1, 350_127),
+    (4, 19, 1, 376_071),
+    (16, 21, 1, 477_147),
+    (64, 23, 1, 585_707),
+    (256, 24, 2, 761_549),
+)
 SPARSE_VECTORS = (("TurboShake400", 50, 360_391), ("Poseidon2Gl24", 56, 381_661))
 COMPACT_VOTE_BYTES = 1122
 WOTS_CHAINS = 128
@@ -38,12 +44,18 @@ def table(headers, rows):
 
 
 def ivc_table(link_mbps):
-    transfer_ms = IVC_BYTES * 8 / (link_mbps * 1000)
     return table(
-        ("Binary depth", "Leaf shards", "Internal merges", "Root bytes",
-         f"Root transfer at {link_mbps:g} Mbit/s (ms)"),
-        [(depth, f"{2**depth:,}", f"{2**depth - 1:,}", f"{IVC_BYTES:,}", f"{transfer_ms:.2f}")
-         for depth in (1, 2, 3, 4, 8, 12, 16)],
+        (
+            "Shards (1 signer each)",
+            "Code log",
+            "Stripes",
+            "Proof bytes (`TurboShakeJohnson400`)",
+            f"Transfer at {link_mbps:g} Mbit/s (ms)",
+        ),
+        [
+            (shards, code_log, stripes, f"{size:,}", f"{size * 8 / (link_mbps * 1000):.2f}")
+            for shards, code_log, stripes, size in IVC2_VECTORS
+        ],
     )
 
 
@@ -56,7 +68,7 @@ def generated(link_mbps=100):
               [(name, digest, f"{size:,}") for name, digest, size in SPARSE_VECTORS]),
         "### [DKT26] packed-fiber schedules",
         table(("log₂ cells", "Stage-0 fiber queries"), [("16–23", STAGE0_QUERIES[16]), ("24–28", STAGE0_QUERIES[24])]),
-        "### Binary IVC (`QSAGIVC1`)",
+        "### High-arity committee aggregation (`QSAGIVC2`)",
         ivc_table(link_mbps),
         "### Signature payloads in the Alpenglow example",
         table(("Workload", "Signatures", "Bytes per signature", "Raw signature bytes"),
@@ -83,10 +95,15 @@ def check_sources():
                                          ", ".join(map(str, STAGE0_QUERIES.values()))],
         agg / "src/recursive.rs": [r'b"QSAGHEM\x04"', "pub struct PreparedPolicyRegistry",
                                    "policy_registry_root: [u8; 32]"],
-        agg / "src/zk_hem/recursive_ivc.rs": ["pub struct IvcSubtreeStatement", "shard_hi: u64"],
-        agg / "src/zk_hem/recursive_ivc/wire.rs": ['b"QSAGIVC1"', "impl SuccinctIvcProof",
-                                                   "PRODUCTION_TAG: u8 = 0"],
-        agg / "src/zk_hem/recursive_ivc/tests.rs": [f"assert_eq!(SuccinctIvcProof::encoded_len(), {IVC_BYTES:_})"],
+        agg / "src/zk_hem/recursive_ivc.rs": ["pub struct IvcSubtreeStatement", "shard_hi: u64",
+                                              "prove_high_arity_tree", "verify_high_arity_tree"],
+        agg / "src/zk_hem/recursive_ivc/high_arity_ivc.rs": ['b"QSAGIVC2"', "pub struct HighArityProof",
+                                                             "MAX_CODE_LOG: usize = 24"],
+        agg / "src/zk_hem/recursive_ivc/high_arity_ivc/wire.rs": [
+            "impl HighArityProof",
+            "RECORD_BYTES: usize = 8 + 2 + IVC_BITMAP_BYTES",
+        ],
+        agg / "SECURITY.md": [f"| {shards} | {size:,} |" for shards, _, _, size in IVC2_VECTORS],
         agg / "src/sig.rs": [f"WOTS_CHAINS: usize = {WOTS_CHAINS}", f"JORTS_XMSS_HEIGHT: usize = {JORTS_HEIGHT}",
                              f"JORTS_MAX_XMSS_HEIGHT: usize = {JORTS_MAX_HEIGHT}",
                              "32 + 4 + 4 + WOTS_CHAINS * 32 + height * 32"],
@@ -119,7 +136,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="check Rust sources and generated tables")
     parser.add_argument("--write-tables", action="store_true", help="refresh the companion report")
-    parser.add_argument("--ivc", "--subtree-hologram", action="store_true", help="print only the binary IVC table")
+    parser.add_argument("--ivc", "--subtree-hologram", action="store_true", help="print only the QSAGIVC2 batch table")
     parser.add_argument("-o", "--output", type=Path, help="write the requested tables to a file")
     parser.add_argument("--link-mbps", type=float, default=100, help="link rate for payload transfer time")
     args = parser.parse_args()

@@ -1,4 +1,4 @@
-//! Single-trial CPU comparison using the same signed, threshold-one committees.
+//! Single-trial CPU benchmark on signed, threshold-one committees (`QSAGIVC2`).
 use super::*;
 use crate::sig::{AggSigProfile, ValidatorKeypair};
 use crate::zk_hem::multisig::{MultisigSigner, Policy};
@@ -51,25 +51,7 @@ fn measure(
 }
 
 #[test]
-#[ignore = "production binary comparison on 2 and 4 signed committees"]
-fn high_arity_binary_timings() {
-    let rel = IvcTreeStepRelation::new().unwrap();
-    measure(&[2, 4], |reg, digest, shards| {
-        let start = Instant::now();
-        let (s, p) = rel.prove(reg, digest, shards, &[1; 32]).unwrap();
-        let prove = start.elapsed();
-        let start = Instant::now();
-        assert!(rel.verify(&s, &p));
-        (
-            prove.as_secs_f64(),
-            start.elapsed().as_secs_f64(),
-            p.to_bytes().len(),
-        )
-    });
-}
-
-#[test]
-#[ignore = "production high arity comparison on 2, 4, 16, 64 and 256 signed committees"]
+#[ignore = "production high arity benchmark on 2, 4, 16, 64 and 256 signed committees"]
 fn high_arity_batch_timings() {
     let _ = shape();
     measure(&[2, 4, 16, 64, 256], |reg, digest, shards| {

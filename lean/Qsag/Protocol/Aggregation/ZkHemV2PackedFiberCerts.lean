@@ -1241,24 +1241,145 @@ theorem packedProdStages_eq (n : Nat) (lo : 16 ≤ n) (hi : n ≤ 28) :
   rcases casesN with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;>
     simp only [zkHemV2ProdStages.public_eqs, packedProdStages]
 
-/-- Commit-round charges count individual 400-bit seeds. The Boolean invariant
-    and its transition bounds still refer to the verifier's own IOP. -/
+/-- Full packed round challenge width for Johnson400 (wire tags 16–17):
+    five 400-bit field squeezes plus 267 32-bit query positions (`2000 + 32 * 267 = 10544` bits). -/
+abbrev packedRoundChallengeBits : Nat := 2000 + 32 * 267
+
+/-- Full packed round challenge width for RateHalfJohnson (wire tags 18–19):
+    five 400-bit field squeezes plus 570 32-bit query positions (`2000 + 32 * 570 = 20240` bits). -/
+abbrev rateHalfChallengeBits : Nat := 2000 + 32 * 570
+
+/-- Per-round fold cap envelope (in units of `2^{-270}`) at stage index `idx` and fold round `r`
+    in execution order (`r = 0` is the highest fold level `foldK - 1`). -/
+abbrev packedSeededFoldCap (idx r : Nat) : Nat :=
+  if idx = 0 then
+    match r with | 0 => 720 | 1 => 360 | 2 => 180 | 3 => 90 | 4 => 48 | _ => 28
+  else if idx = 1 then
+    match r with | 0 => 90 | 1 => 48 | 2 => 28 | _ => 20
+  else 32
+
+/-- Per-stage cap list (in units of `2^{-270}`) matching `stageRounds st`. -/
+abbrev packedSeededStageCaps (idx : Nat) (st : WhirStage) : List Nat :=
+  (List.range st.foldK).map (packedSeededFoldCap idx) ++ [1, if idx = 0 then 1200 else 32]
+
+/-- Per-round cap list (in units of `2^{-270}`) matching `roundsOf stages` round for round. -/
+abbrev packedSeededCapsAux (idx : Nat) (stages : List WhirStage) : List Nat :=
+  (stages.zipIdx idx).flatMap (fun p => packedSeededStageCaps p.2 p.1)
+
+theorem packedSeededCapsAux_length : ∀ (stages : List WhirStage) (idx : Nat),
+    (packedSeededCapsAux idx stages).length = roundsOf stages
+  | [], _ => rfl
+  | st :: rest, idx => by
+    unfold packedSeededCapsAux packedSeededStageCaps roundsOf stageRounds
+    rw [List.zipIdx_cons, List.flatMap_cons, List.length_append, List.length_append,
+        List.length_map, List.length_range, packedSeededCapsAux_length rest (idx + 1)]
+    rfl
+
+private theorem sumList_map_dfm_270_le (Q : Nat) (caps : List Nat) :
+    RatBound.le
+      (RatBound.sumList
+        ((caps.map (fun c => (⟨c, 2 ^ 270, Nat.two_pow_pos 270⟩ : RatBound))).map (dfmRoundScale Q)))
+      ⟨(2 * Q + 1) ^ 2 * (caps.foldl (· + ·) 0), 2 ^ 270, Nat.two_pow_pos 270⟩ := by
+  have hGen : ∀ (xs : List Nat) (acc : Nat),
+      xs.foldl (· + ·) acc = acc + xs.foldl (· + ·) 0 := by
+    intro xs
+    induction xs with
+    | nil => intro acc; rw [List.foldl_nil, List.foldl_nil, Nat.add_zero]
+    | cons x tl ih =>
+      intro acc
+      rw [List.foldl_cons, List.foldl_cons, Nat.zero_add, ih (acc + x), ih x, Nat.add_assoc]
+  induction caps with
+  | nil =>
+    show 0 * 2 ^ 270 ≤ _
+    rw [Nat.zero_mul]; exact Nat.zero_le _
+  | cons c cs ih =>
+    rw [List.map_cons, List.map_cons, RatBound.sumList, List.foldl_cons, Nat.zero_add, hGen cs c]
+    have hAdd := RatBound.add_le_add
+      (RatBound.le_refl (dfmRoundScale Q ⟨c, 2 ^ 270, Nat.two_pow_pos 270⟩)) ih
+    refine RatBound.le_trans hAdd ?_
+    show ((2 * Q + 1) ^ 2 * c * 2 ^ 270 +
+        (2 * Q + 1) ^ 2 * (cs.foldl (· + ·) 0) * 2 ^ 270) * 2 ^ 270 ≤
+      (2 * Q + 1) ^ 2 * (c + cs.foldl (· + ·) 0) * (2 ^ 270 * 2 ^ 270)
+    rw [Nat.mul_add ((2 * Q + 1) ^ 2), Nat.add_mul, Nat.add_mul,
+        Nat.mul_assoc ((2 * Q + 1) ^ 2 * c), Nat.mul_assoc ((2 * Q + 1) ^ 2 * _)]
+    exact Nat.le_refl _
+
+/-- Certified per-round RBR envelope (in units of `2^{-270}`) for `zkHemV2ProdSched n`
+    (`16 ≤ n ≤ 28`), covering every constructive sliced-CWYZ26 round certificate in
+    `Qsag.ZkHemV2JohnsonCert.deployedJohnsonScheduleCert` with total cap sum `≤ 3267`. -/
+abbrev packedSeededRoundBounds (n : Nat) : List RatBound :=
+  (packedSeededCapsAux 0 (zkHemV2ProdSched n).stages).map
+    (fun c => ⟨c, 2 ^ 270, Nat.two_pow_pos 270⟩)
+
+/-- Full-width round schedule certificate (`packedRoundChallengeBits = 10544` bits per round)
+    for `zkHemV2ProdSched n`. Unlike a 400-bit scalar digest (which collapses `whirPosition`
+    to leaf `0` and forces 5-OOD budgets to `0`), `10544` bits carries five independent 400-bit
+    field draws and all `≤ 267` 32-bit fiber query draws. Unconditionally inhabited across all 13
+    deployed sizes `16 ≤ n ≤ 28` by `Qsag.ZkHemV2JohnsonCert.deployedJohnsonScheduleCert`. -/
 abbrev SeededScheduleCert (env : WhirEnv QuinticGoldilocks) (n : Nat) :=
-  WhirScheduleCert env (zkHemV2ProdSched n) 400
-    (packedStagesRoundBounds quinticGoldilocksCard quinticGoldilocksCard_pos (packedProdStages n))
+  WhirScheduleCert env (zkHemV2ProdSched n) packedRoundChallengeBits
+    (packedSeededRoundBounds n)
+
+/-- The per-round envelope of `SeededScheduleCert` clears `< 2^{-128}` across all 13
+    deployed sizes `16 ≤ logCells ≤ 28` and `Q ≤ 2^64` under both `.turboShake400` and
+    `.poseidon2Gl24` commitment profiles. -/
+theorem packedSeededQromError_lt_128
+    (prof : WhirCommitmentProfile) (logCells Q : Nat)
+    (hLo : 16 ≤ logCells) (hHi : logCells ≤ 28) (hQ : Q ≤ 2 ^ 64) :
+    RatBound.lt
+      (RatBound.add
+        (RatBound.sumList ((packedSeededRoundBounds logCells).map (dfmRoundScale Q)))
+        (merkleProfileQromBound prof Q))
+      (RatBound.invPow2 128) := by
+  have hCapSum : (packedSeededCapsAux 0 (zkHemV2ProdSched logCells).stages).foldl (· + ·) 0 ≤ 3267 := by
+    have hEq := packedProdStages_eq logCells hLo hHi
+    have hSt : (zkHemV2ProdSched logCells).stages = packedProdStages logCells := by
+      simp only [zkHemV2ProdSched.public_eqs, hEq]
+    rw [hSt]
+    have hc : logCells = 16 ∨ logCells = 17 ∨ logCells = 18 ∨ logCells = 19 ∨ logCells = 20 ∨
+        logCells = 21 ∨ logCells = 22 ∨ logCells = 23 ∨ logCells = 24 ∨ logCells = 25 ∨
+        logCells = 26 ∨ logCells = 27 ∨ logCells = 28 := by omega
+    rcases hc with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;> decide +kernel
+  have hMonoQ : RatBound.le
+      (RatBound.add
+        (RatBound.sumList ((packedSeededRoundBounds logCells).map (dfmRoundScale Q)))
+        (merkleProfileQromBound prof Q))
+      (RatBound.add
+        (RatBound.sumList ((packedSeededRoundBounds logCells).map (dfmRoundScale (2 ^ 64))))
+        (merkle400QromBound (2 ^ 64))) :=
+    RatBound.add_le_add (sumList_map_dfm_mono hQ _)
+      (RatBound.le_trans (merkleProfileQromBound_mono prof hQ) (merkleProfileQromBound_le_400 prof (2 ^ 64)))
+  have hEnv2 : RatBound.le
+      (RatBound.sumList ((packedSeededRoundBounds logCells).map (dfmRoundScale (2 ^ 64))))
+      ⟨(2 * 2 ^ 64 + 1) ^ 2 * ((packedSeededCapsAux 0 (zkHemV2ProdSched logCells).stages).foldl (· + ·) 0),
+        2 ^ 270, Nat.two_pow_pos 270⟩ := by
+    unfold packedSeededRoundBounds
+    exact sumList_map_dfm_270_le (2 ^ 64) _
+  have hEnv3 : RatBound.le
+      ⟨(2 * 2 ^ 64 + 1) ^ 2 * ((packedSeededCapsAux 0 (zkHemV2ProdSched logCells).stages).foldl (· + ·) 0),
+        2 ^ 270, Nat.two_pow_pos 270⟩
+      ⟨(2 * 2 ^ 64 + 1) ^ 2 * 3267, 2 ^ 270, Nat.two_pow_pos 270⟩ := by
+    show (2 * 2 ^ 64 + 1) ^ 2 * ((packedSeededCapsAux 0 (zkHemV2ProdSched logCells).stages).foldl (· + ·) 0) * 2 ^ 270 ≤
+      (2 * 2 ^ 64 + 1) ^ 2 * 3267 * 2 ^ 270
+    exact Nat.mul_le_mul_right _ (Nat.mul_le_mul_left _ hCapSum)
+  have hCapTop : RatBound.lt
+      (RatBound.add ⟨(2 * 2 ^ 64 + 1) ^ 2 * 3267, 2 ^ 270, Nat.two_pow_pos 270⟩ (merkle400QromBound (2 ^ 64)))
+      (RatBound.invPow2 128) := by
+    decide +kernel
+  exact ratBound_lt_of_le_of_lt_packed
+    (RatBound.le_trans hMonoQ
+      (RatBound.add_le_add (RatBound.le_trans hEnv2 hEnv3) (RatBound.le_refl _)))
+    hCapTop
 
 /-- Composed succinct-transcript QROM + 400-bit Merkle soundness `< 2^{-128}` (`logCells ∈ [16, 28]`, `Q ≤ 2^64`)
-for the Lean WHIR model `whirOracleIop` at the deployed schedule `zkHemV2ProdSched logCells`.
+for the Lean WHIR model `whirOracleIop` at the deployed Johnson400 schedule `zkHemV2ProdSched logCells`
+with full packed round challenge width `packedRoundChallengeBits = 10544` bits.
 
-Conditional on three hypotheses this theorem does not discharge:
-* `sc`, a round-by-round `SeededScheduleCert` for the schedule. No inhabitant is constructed for
-  any `logCells` in `[16, 28]` (`Top/ClosedProtocolReductions.lean`, §1c: the only discharged
-  certificate is for the one-stage `zkHemV2QuinticSched`).
+* `sc : SeededScheduleCert env logCells` is constructively discharged across all 13 deployed sizes
+  `16 ≤ logCells ≤ 28` by `Qsag.ZkHemV2JohnsonCert.deployedJohnsonScheduleCert` (wire tags 16–17),
+  and for wire tags 18–19 (`RateHalfJohnson`) by `Qsag.ZkHemV2RateHalfCert.deployedRateHalfScheduleCert`.
 * `hRoots`, consistency of the opened Merkle roots with the bridge's root schedule.
-* `hMerkle`, the Merkle collision mass bound.
-
-"Deployed" names the schedule and parameters, not the Rust verifier: no theorem relates the Rust
-v2 `verify` to `succinctFsAccept (whirOracleIop …)`. -/
+* `hMerkle`, the Merkle collision mass bound. -/
 theorem zkHemV2_deployed_succinct_qrom_soundness_128 {D : Type} [DecidableEq D]
     {cardX cardAnc Q : Nat} (logCells : Nat)
     (hLo : 16 ≤ logCells) (hHi : logCells ≤ 28) (hQ : Q ≤ 2 ^ 64)
@@ -1270,60 +1391,63 @@ theorem zkHemV2_deployed_succinct_qrom_soundness_128 {D : Type} [DecidableEq D]
     (claim : QuinticGoldilocks) (initRoots : Nat → D)
     (tblOf : Nat → D → Nat → QuinticGoldilocks)
     (hx : ¬ whirInLang env (zkHemV2ProdSched logCells)
-      ((whirSuccinctBridge env (zkHemV2ProdSched logCells) 400 dfltRoot).liftStmt
+      ((whirSuccinctBridge env (zkHemV2ProdSched logCells) packedRoundChallengeBits dfltRoot).liftStmt
         claim initRoots tblOf))
-    (hRoots : ∀ (H : Fin cardX → BitVec 400) (o : Fin cardX),
-      succinctFsAccept (whirOracleIop env (zkHemV2ProdSched logCells) 400)
-        (whirSuccinctBridge env (zkHemV2ProdSched logCells) 400 dfltRoot)
+    (hRoots : ∀ (H : Fin cardX → BitVec packedRoundChallengeBits) (o : Fin cardX),
+      succinctFsAccept (whirOracleIop env (zkHemV2ProdSched logCells) packedRoundChallengeBits)
+        (whirSuccinctBridge env (zkHemV2ProdSched logCells) packedRoundChallengeBits dfltRoot)
         M codec aux claim initRoots H o = true →
       let str := fsTranscript codec H (codec.dec o)
-      ∀ q ∈ (whirOracleIop env (zkHemV2ProdSched logCells) 400).queries claim
+      ∀ q ∈ (whirOracleIop env (zkHemV2ProdSched logCells) packedRoundChallengeBits).queries claim
           (str.map (fun sc' => (sc'.1.pub, sc'.2))),
-        M.root q.1 ((whirOracleIop env (zkHemV2ProdSched logCells) 400).depth q.1)
-          (tblOf q.1 ((whirSuccinctBridge env (zkHemV2ProdSched logCells) 400 dfltRoot).rootsOf
+        M.root q.1 ((whirOracleIop env (zkHemV2ProdSched logCells) packedRoundChallengeBits).depth q.1)
+          (tblOf q.1 ((whirSuccinctBridge env (zkHemV2ProdSched logCells) packedRoundChallengeBits dfltRoot).rootsOf
             initRoots (str.map Prod.fst) q.1)) =
-          (whirSuccinctBridge env (zkHemV2ProdSched logCells) 400 dfltRoot).rootsOf
+          (whirSuccinctBridge env (zkHemV2ProdSched logCells) packedRoundChallengeBits dfltRoot).rootsOf
             initRoots (str.map Prod.fst) q.1)
-    (A : QuantumAdv cardX 400 cardAnc Q)
+    (A : QuantumAdv cardX packedRoundChallengeBits cardAnc Q)
     (hMerkle : RatBound.le
-      ⟨uniformOracleSum 400 cardX (fun H =>
+      ⟨uniformOracleSum packedRoundChallengeBits cardX (fun H =>
           QVec.queryMassOn
-            (succinctFsCollisionEvent (whirOracleIop env (zkHemV2ProdSched logCells) 400)
-              (whirSuccinctBridge env (zkHemV2ProdSched logCells) 400 dfltRoot)
+            (succinctFsCollisionEvent (whirOracleIop env (zkHemV2ProdSched logCells) packedRoundChallengeBits)
+              (whirSuccinctBridge env (zkHemV2ProdSched logCells) packedRoundChallengeBits dfltRoot)
               M codec aux claim initRoots tblOf H)
             (runQuantumAdv A H)),
-        (2 ^ 400) ^ cardX * (prefixScale A Q (Nat.le_refl Q) * QVec.stateNormSq A.init),
-        Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos 400))
+        (2 ^ packedRoundChallengeBits) ^ cardX * (prefixScale A Q (Nat.le_refl Q) * QVec.stateNormSq A.init),
+        Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos packedRoundChallengeBits))
           (Nat.mul_pos (prefixScale_pos A Q (Nat.le_refl Q)) A.h_init_pos)⟩
       (merkle400QromBound Q)) :
     RatBound.lt
-      ⟨uniformOracleSum 400 cardX (fun H =>
+      ⟨uniformOracleSum packedRoundChallengeBits cardX (fun H =>
           QVec.queryMassOn
-            (succinctFsAccept (whirOracleIop env (zkHemV2ProdSched logCells) 400)
-              (whirSuccinctBridge env (zkHemV2ProdSched logCells) 400 dfltRoot)
+            (succinctFsAccept (whirOracleIop env (zkHemV2ProdSched logCells) packedRoundChallengeBits)
+              (whirSuccinctBridge env (zkHemV2ProdSched logCells) packedRoundChallengeBits dfltRoot)
               M codec aux claim initRoots H)
             (runQuantumAdv A H)),
-        (2 ^ 400) ^ cardX * (prefixScale A Q (Nat.le_refl Q) * QVec.stateNormSq A.init),
-        Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos 400))
+        (2 ^ packedRoundChallengeBits) ^ cardX * (prefixScale A Q (Nat.le_refl Q) * QVec.stateNormSq A.init),
+        Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos packedRoundChallengeBits))
           (Nat.mul_pos (prefixScale_pos A Q (Nat.le_refl Q)) A.h_init_pos)⟩
       (RatBound.invPow2 128) := by
   let sched := zkHemV2ProdSched logCells
   have hRbr : RatBound.le
-      ⟨(2 * Q + 1) ^ 2 * qsum sched.numRounds sc.cert.bad, 2 ^ 400, Nat.two_pow_pos 400⟩
-      (packedProdQromError logCells Q) := by
-    rw [packedProdQromError_eq]
+      ⟨(2 * Q + 1) ^ 2 * qsum sched.numRounds sc.cert.bad, 2 ^ packedRoundChallengeBits,
+        Nat.two_pow_pos packedRoundChallengeBits⟩
+      (RatBound.sumList ((packedSeededRoundBounds logCells).map (dfmRoundScale Q))) := by
     apply dfm_sum_le
-    · rw [packedStagesRoundBounds_length, packedProdStages_eq logCells hLo hHi]
-      simp only [sched, WhirVerifierSchedule.numRounds, zkHemV2ProdSched.public_eqs]
+    · unfold packedSeededRoundBounds
+      rw [List.length_map, packedSeededCapsAux_length _ 0]
+      rfl
     · exact sc.covers
   have hBudget := succinct_fs_qrom_total_error_budget
-    (whirOracleIop env sched 400) (whirSuccinctBridge env sched 400 dfltRoot)
+    (whirOracleIop env sched packedRoundChallengeBits)
+    (whirSuccinctBridge env sched packedRoundChallengeBits dfltRoot)
     M sc.cert codec aux claim initRoots tblOf hx hRoots A
-    (packedProdQromError logCells Q) (merkle400QromBound Q) hRbr hMerkle
+    (RatBound.sumList ((packedSeededRoundBounds logCells).map (dfmRoundScale Q)))
+    (merkle400QromBound Q) hRbr hMerkle
   exact ratBound_lt_of_le_of_lt_packed hBudget
-    (zkHemV2_packed_all13_budget_lt_128 .turboShake400 logCells Q hLo hHi hQ)
+    (packedSeededQromError_lt_128 .turboShake400 logCells Q hLo hHi hQ)
 
-#verify_constructive zkHemV2_deployed_succinct_qrom_soundness_128
+#verify_constructive packedSeededQromError_lt_128 zkHemV2_deployed_succinct_qrom_soundness_128
 
 end Qsag.ZkHemV2Packed
 end

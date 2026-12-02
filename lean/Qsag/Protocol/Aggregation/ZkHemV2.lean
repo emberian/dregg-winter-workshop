@@ -2765,25 +2765,46 @@ end ResidueRingBridge
 inductive ZkHemV2Profile where
   | cshakeJohnson400
   | turboShakeJohnson400
+  | cshakeRateHalf400
+  | turboShakeRateHalf400
   deriving DecidableEq, Repr
 
 namespace ZkHemV2Profile
 
 /-- `Profile::ALL`. -/
-def all : List ZkHemV2Profile := [.cshakeJohnson400, .turboShakeJohnson400]
+def all : List ZkHemV2Profile :=
+  [.cshakeJohnson400, .turboShakeJohnson400, .cshakeRateHalf400, .turboShakeRateHalf400]
 
 theorem mem_all (p : ZkHemV2Profile) : p ∈ all := by
   cases p <;> decide
+
+/-- `Profile::rate_half`. -/
+def rateHalf : ZkHemV2Profile → Bool
+  | .cshakeJohnson400 => false
+  | .turboShakeJohnson400 => false
+  | .cshakeRateHalf400 => true
+  | .turboShakeRateHalf400 => true
+
+/-- `Profile::uses_turboshake`. -/
+def usesTurboShake : ZkHemV2Profile → Bool
+  | .cshakeJohnson400 => false
+  | .turboShakeJohnson400 => true
+  | .cshakeRateHalf400 => false
+  | .turboShakeRateHalf400 => true
 
 /-- `Profile::wire_tag`. -/
 @[expose] def wireTag : ZkHemV2Profile → UInt8
   | .cshakeJohnson400 => 16
   | .turboShakeJohnson400 => 17
+  | .cshakeRateHalf400 => 18
+  | .turboShakeRateHalf400 => 19
 
 /-- `Profile::from_wire_tag`. -/
 @[expose] def ofWireTag (tag : UInt8) : Option ZkHemV2Profile :=
   if tag = 16 then some .cshakeJohnson400
   else if tag = 17 then some .turboShakeJohnson400
+  else if tag = 18 then some .cshakeRateHalf400
+  else if tag = 19 then some .turboShakeRateHalf400
   else none
 
 theorem ofWireTag_wireTag (p : ZkHemV2Profile) : ofWireTag p.wireTag = some p := by
@@ -2798,6 +2819,12 @@ theorem wireTag_of_ofWireTag {tag : UInt8} {p : ZkHemV2Profile} (h : ofWireTag t
   by_cases h17 : tag = 17
   · rw [ite_eq_left h17] at h; cases h; exact h17.symm
   rw [ite_eq_right h17] at h
+  by_cases h18 : tag = 18
+  · rw [ite_eq_left h18] at h; cases h; exact h18.symm
+  rw [ite_eq_right h18] at h
+  by_cases h19 : tag = 19
+  · rw [ite_eq_left h19] at h; cases h; exact h19.symm
+  rw [ite_eq_right h19] at h
   cases h
 
 theorem wireTag_injective {p q : ZkHemV2Profile} (h : p.wireTag = q.wireTag) : p = q := by
@@ -2805,6 +2832,9 @@ theorem wireTag_injective {p q : ZkHemV2Profile} (h : p.wireTag = q.wireTag) : p
   rw [h, ofWireTag_wireTag q] at h1
   exact (Option.some.inj h1).symm
 
+theorem tooth_unknown_wireTag_rejected :
+    ofWireTag 15 = none ∧ ofWireTag 20 = none := by
+  decide
 
 end ZkHemV2Profile
 
@@ -2817,28 +2847,88 @@ abbrev limbs : Nat := 5
 /-- `MASK_POINTS`. -/
 abbrev maskPoints : Nat := 5
 
-/-- `STAGE0_QUERIES`, indexed by `log_cells` in `16..=24`. -/
+/-- `STAGE0_QUERIES` (wire tags 16–17), indexed by `log_cells` in `16..=28`. -/
 @[expose] def stage0Queries (logCells : Nat) : Option Nat :=
   if logCells < 16 then none
-  else ([281, 281, 287, 295, 300, 300, 320, 342, 342] : List Nat)[logCells - 16]?
+  else ([267, 267, 267, 267, 267, 267, 267, 267, 266, 266, 266, 266, 266] : List Nat)[logCells - 16]?
+
+/-- `RATE_HALF_STAGE0_QUERIES` (wire tags 18–19), indexed by `log_cells` in `16..=28`. -/
+def rateHalfStage0Queries (logCells : Nat) : Option Nat :=
+  if logCells < 16 then none
+  else ([526, 526, 536, 543, 547, 549, 552, 555, 558, 561, 564, 567, 570] : List Nat)[logCells - 16]?
+
+/-- Profile-selected Stage-0 query count across all four deployed wire tags (16–19). -/
+def profileStage0Queries (p : ZkHemV2Profile) (logCells : Nat) : Option Nat :=
+  if p.rateHalf then rateHalfStage0Queries logCells else stage0Queries logCells
 
 theorem stage0Queries_table :
-    [16, 17, 18, 19, 20, 21, 22, 23, 24].map stage0Queries =
-      [some 281, some 281, some 287, some 295, some 300, some 300, some 320, some 342,
-        some 342] := by
+    [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28].map stage0Queries =
+      [some 267, some 267, some 267, some 267, some 267, some 267, some 267, some 267,
+       some 266, some 266, some 266, some 266, some 266] := by
+  decide
+
+theorem rateHalfStage0Queries_table :
+    [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28].map rateHalfStage0Queries =
+      [some 526, some 526, some 536, some 543, some 547, some 549, some 552, some 555,
+       some 558, some 561, some 564, some 567, some 570] := by
   decide
 
 theorem stage0Queries_below (l : Nat) (h : l < 16) : stage0Queries l = none := by
   unfold stage0Queries
   rw [ite_eq_left h]
 
-theorem stage0Queries_above (l : Nat) (h : 24 < l) : stage0Queries l = none := by
+theorem stage0Queries_above (l : Nat) (h : 28 < l) : stage0Queries l = none := by
   unfold stage0Queries
   have h16 : ¬ l < 16 := by omega
   rw [ite_eq_right h16]
   exact List.getElem?_eq_none (by
-    show 9 ≤ l - 16
+    show 13 ≤ l - 16
     omega)
+
+theorem rateHalfStage0Queries_below (l : Nat) (h : l < 16) : rateHalfStage0Queries l = none := by
+  unfold rateHalfStage0Queries
+  rw [ite_eq_left h]
+
+theorem rateHalfStage0Queries_above (l : Nat) (h : 28 < l) : rateHalfStage0Queries l = none := by
+  unfold rateHalfStage0Queries
+  have h16 : ¬ l < 16 := by omega
+  rw [ite_eq_right h16]
+  exact List.getElem?_eq_none (by
+    show 13 ≤ l - 16
+    omega)
+
+/-- Full wire-tag `16..=19` Stage-0 query roster bounds across all 13 deployed table sizes
+    `16 ≤ logCells ≤ 28`: tags `16–17` (`Johnson400`) lie in `[266, 267]` and tags `18–19`
+    (`RateHalfJohnson`) lie in `[526, 570]`, while every size outside `[16, 28]` returns `none`. -/
+theorem profileStage0Queries_bounds (p : ZkHemV2Profile) (l : Nat) (hLo : 16 ≤ l) (hHi : l ≤ 28) :
+    ∃ q : Nat, profileStage0Queries p l = some q ∧
+      (if p.rateHalf then 526 ≤ q ∧ q ≤ 570 else 266 ≤ q ∧ q ≤ 267) := by
+  have hc : l = 16 ∨ l = 17 ∨ l = 18 ∨ l = 19 ∨ l = 20 ∨ l = 21 ∨ l = 22 ∨
+      l = 23 ∨ l = 24 ∨ l = 25 ∨ l = 26 ∨ l = 27 ∨ l = 28 := by omega
+  cases p <;> rcases hc with rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl|rfl <;>
+    exact ⟨_, rfl, by decide⟩
+
+theorem profileStage0Queries_out_of_range (p : ZkHemV2Profile) (l : Nat) (hOut : l < 16 ∨ 28 < l) :
+    profileStage0Queries p l = none := by
+  unfold profileStage0Queries
+  cases p <;> rcases hOut with hLo | hHi
+  · exact stage0Queries_below l hLo
+  · exact stage0Queries_above l hHi
+  · exact stage0Queries_below l hLo
+  · exact stage0Queries_above l hHi
+  · exact rateHalfStage0Queries_below l hLo
+  · exact rateHalfStage0Queries_above l hHi
+  · exact rateHalfStage0Queries_below l hLo
+  · exact rateHalfStage0Queries_above l hHi
+
+/-- All four deployed profiles have distinct wire tags in `16..=19` and round-trip through
+    `ofWireTag`. -/
+theorem deployed_wireTags_16_to_19 :
+    ZkHemV2Profile.all.map ZkHemV2Profile.wireTag = [16, 17, 18, 19] ∧
+    ([16, 17, 18, 19] : List UInt8).map ZkHemV2Profile.ofWireTag =
+      [some .cshakeJohnson400, some .turboShakeJohnson400,
+       some .cshakeRateHalf400, some .turboShakeRateHalf400] := by
+  decide
 
 /-- `blind_cells_for`. -/
 @[expose] def blindCells (stepVars openedFibers : Nat) : Nat :=
@@ -2888,7 +2978,14 @@ theorem blindCells_eq_blinding_count (s q : Nat) (qs : List Goldilocks)
   Qsag.ZkHemV2.v2_blinding_residue_ring_perfectly_simulated
   Qsag.ZkHemV2.ZkHemV2Profile.ofWireTag_wireTag
   Qsag.ZkHemV2.ZkHemV2Profile.wireTag_of_ofWireTag
+  Qsag.ZkHemV2.ZkHemV2Profile.tooth_unknown_wireTag_rejected
   Qsag.ZkHemV2.stage0Queries_table
+  Qsag.ZkHemV2.rateHalfStage0Queries_table
+  Qsag.ZkHemV2.rateHalfStage0Queries_below
+  Qsag.ZkHemV2.rateHalfStage0Queries_above
+  Qsag.ZkHemV2.profileStage0Queries_bounds
+  Qsag.ZkHemV2.profileStage0Queries_out_of_range
+  Qsag.ZkHemV2.deployed_wireTags_16_to_19
   Qsag.ZkHemV2.blindCells_eq
   Qsag.ZkHemV2.blindCells_eq_blinding_count
 
@@ -2897,6 +2994,6 @@ end
 
 public section
 namespace Qsag.ZkHemV2
-#export_eqns unmaskLine vaddResidues
+#export_eqns unmaskLine vaddResidues rateHalfStage0Queries profileStage0Queries ZkHemV2Profile.rateHalf
 end Qsag.ZkHemV2
 end

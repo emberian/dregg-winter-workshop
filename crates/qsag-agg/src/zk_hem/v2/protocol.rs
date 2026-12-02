@@ -1350,27 +1350,6 @@ fn row_round<T: GateField>(
 
 type RowRounds = (Vec<Vec<E>>, Vec<E>, [E; 3]);
 
-pub(in crate::zk_hem) fn row_sumcheck(
-    tr: &mut impl Channel,
-    tau: &[E],
-    num_sbox: usize,
-    base: [Vec<F>; 3],
-    mask: &Mask,
-    rho: E,
-) -> RowRounds {
-    row_sumcheck_inner(
-        tr,
-        tau,
-        num_sbox,
-        base,
-        mask,
-        rho,
-        #[cfg(feature = "vulkan")]
-        None,
-    )
-    .expect("CPU row sumcheck is infallible")
-}
-
 fn row_sumcheck_inner(
     tr: &mut impl Channel,
     tau: &[E],
@@ -1550,25 +1529,6 @@ pub(in crate::zk_hem) fn batched_row_sumcheck(
     }
     let values = tables.into_iter().map(|abc| abc.map(|v| v[0])).collect();
     (rounds, point, values)
-}
-
-pub(in crate::zk_hem) fn column_sumcheck(
-    tr: &mut impl Channel,
-    tm: Vec<E>,
-    z: &[F],
-    mask: &Mask,
-    rho: E,
-) -> (Vec<Vec<E>>, Vec<E>, E) {
-    column_sumcheck_inner(
-        tr,
-        tm,
-        z,
-        mask,
-        rho,
-        #[cfg(feature = "vulkan")]
-        None,
-    )
-    .expect("CPU sumcheck is infallible")
 }
 
 type ColumnRounds = (Vec<Vec<E>>, Vec<E>, E);

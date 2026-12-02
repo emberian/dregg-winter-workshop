@@ -188,7 +188,27 @@ fn high_arity_signed_batch_and_rejections() {
         bad[first_field..first_field + 8]
             .copy_from_slice(&crate::field::GOLDILOCKS_PRIME.to_le_bytes());
         assert!(HighArityProof::from_bytes(&bad).is_none());
-        assert!(SuccinctIvcProof::from_bytes_canonical(&bytes).is_none());
+        // Retired binary-IVC wire magics must be rejected even on an otherwise valid body.
+        for retired_magic in [b"QSAGIVC1", b"QSAGIW24"] {
+            let mut retired = bytes.clone();
+            retired[..8].copy_from_slice(retired_magic);
+            assert!(HighArityProof::from_bytes(&retired).is_none());
+        }
+    }
+}
+
+#[test]
+fn high_arity_rejects_retired_ivc1_wire_prefixes() {
+    for prefix in [
+        b"QSAGIVC1\x00".as_slice(),
+        b"QSAGIVC1\x01".as_slice(),
+        b"QSAGIVC1\x11".as_slice(),
+        b"QSAGIW24\x11".as_slice(),
+    ] {
+        let mut buf = prefix.to_vec();
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.resize(256, 0);
+        assert!(HighArityProof::from_bytes(&buf).is_none());
     }
 }
 

@@ -4,9 +4,7 @@ This document states what is proven about committed-mask Quintic `Fp5` **zk-Hem 
 (`src/zk_hem/v2/`, wire formats `QSAGZKH2` and `QSAGZKS2`), public Quintic `Fp5`
 **`HemQuintic128`** (`src/hem_quintic.rs`, wire format `QSAGHQM2`), regional composition
 **`HierarchicalHemAggregate`** (`src/recursive.rs`, wire format `QSAGHEM\x04`),
-overlapping-bitfield binary recursive IVC **`SuccinctIvcProof`**
-(`src/zk_hem/recursive_ivc.rs`, wire format `QSAGIVC1`), and high-arity commit-and-open
-committee aggregation **`HighArityProof`**
+and high-arity commit-and-open committee aggregation **`HighArityProof`**
 (`src/zk_hem/recursive_ivc/high_arity_ivc.rs`, wire format `QSAGIVC2`), under which hypotheses,
 and with which concrete bounds. The schedule calculator tables are computed by `src/zk_hem/v2/bounds.rs` and
 `src/zk_hem/bounds.rs` using conservative directed integer-millibit rounding and pinned by
@@ -308,7 +306,7 @@ Tags 18–19 use $2N$ base evaluations and run Stage 0 on $n=2N/2^s$ fibers with
 
 Theorem 52 of Chai–Fan assumes at least as many shift queries as final queries. The v2 verifier batches independently sampled shifts into the next stage and finishes by testing the terminal polynomial. Its proof imports WHIR's OOD and sumcheck results for that protocol. Theorem 18's multi-deviation argument also treats distance from a code as a lower bound on distance from an arbitrary next oracle. A next oracle can differ in just one coordinate while both words are far from the code. Appendix D's Theorem 72 defines its state using the current oracle's distance, which omits earlier consistency obligations. Theorem 73 gives a classical random-oracle bound. For v2 the state carries the coefficient claim, the nearby witnesses, and the authenticated shift queries. Each query round uses its own without-replacement bound plus batching, followed by the §1 CDHZ25 compilation for a fixed relation in the ideal-oracle model. The new profiles reserve 512 calls for the round offset and debit the maximum Merkle verification work before allocating the transcript's remaining calls, including retries. A tree with $q$ opened leaves and $S$ authentication siblings uses $2q+S$ hashes including the framed root. Lookup helper trees and split-share trees each count. The verifier rejects split layouts exceeding this envelope and checks each lookup relation’s tuple-compression, pole and sumcheck errors against the target. [Chai–Fan, Theorem 52 and Appendix D](https://eprint.iacr.org/2026/858) · [CDHZ25](https://eprint.iacr.org/2025/2166)
 
-**What is assumed.** The fold tower is a `RootTower`: each level lists both square roots of the level below, in characteristic other than two with nonzero roots. The deployed coset domains satisfy this, but no Lean statement instantiates it on them. DKT Theorem 5.12 is cited. Extraction from the single pinned list member, and its composition with the sumcheck, lookup and claim rounds into the round-by-round bound, is the accounting of `v2/bounds.rs`. That accounting is not formalized. The profile roster in `ZkHemV2.lean` does not list tags 18–19.
+**What is formalized and what remains assumed.** `ZkHemV2.lean` lists tags `18–19` (`.cshakeRateHalf400`, `.turboShakeRateHalf400`) alongside tags `16–17`, and `ZkHemV2RateHalfCert.lean` + `Top/ClosedProtocolReductions.lean` constructively instantiate `WhirScheduleCert` (`deployedRateHalfScheduleCert`) and prove the whole-schedule RBR/QROM budget (`zkHemV2_rateHalf_all13_budget_lt_128`, total cap sum `≤ 240 / 2^{270}`) and succinct Fiat–Shamir QROM soundness `< 2^{-128}` at `Q ≤ 2^{64}` (`zkHemV2_rateHalf_succinct_qrom_gameBound_128`) across all 13 deployed sizes `16 ≤ logCells ≤ 28` at full packed width `20,240` bits over symbolic antipodal coset towers (`RateHalfWhirCertCore.lean`, `0 sorry`, `0 Classical.choice`). Remaining assumptions: Merkle root consistency (`hRoots`), the Merkle collision bound `merkle400QromBound Q`, DKT26 Theorem 5.12 for the mask line, and extraction from the pinned WHIR polynomial to the R1CS/lookup/sumcheck witness (whose accounting is checked in `v2/bounds.rs`).
 
 Max-byte model over query placements, single prover, $\log_2 N$ row variables, $N/2$ assignment variables, no lookup; the earlier 644-query column is the previous version of this table:
 
@@ -328,7 +326,7 @@ Max-byte model over query placements, single prover, $\log_2 N$ row variables, $
 | 27 | 4,194,304 | 567 | 265.151 | 128.251 | 128.805 | 1,262,634 | 1,175,316 | -6.9% |
 | 28 | 8,388,608 | 570 | 265.001 | 128.188 | 128.655 | 1,469,634 | 1,382,018 | -6.0% |
 
-**Measured.** `measure::rate_half_regime_verify_timing` proves once per budget with the real rate-half prover and times the real verifier single-worker, interleaved, median of nine (release, `-C target-cpu=native`, 32-core EPYC-Milan, bb2). It compares the deployed count against the earlier 644:
+**Measured.** `measure::rate_half_regime_verify_timing` proves once per budget with the real rate-half prover and times the real verifier single-worker, interleaved, median of nine (release, `-C target-cpu=native`, 32-core EPYC-Milan). It compares the deployed count against the earlier 644:
 
 | case | Stage-0 queries | verify median (min) | proof bytes |
 | --- | --- | --- | --- |
@@ -423,11 +421,17 @@ rows/signer) signatures into a deterministic unmasked proof (`QSAGHQM2`):
   The corresponding packed-fiber result in §2.3 also compares rationals. Both have the
   form `*_budget_lt_128`. They check the arithmetic of transcribed CDHZ25/DKT26
   error terms under the cited reduction and proximity hypotheses.
-- **Protocol reductions [lean, conditional].** In `Top/ClosedProtocolReductions.lean`,
-  `whir_exec_closed_qrom_soundness` bounds failure in a modeled verifier experiment.
-  The deployed succinct specialization requires a `WhirScheduleCert` for that
-  environment, a root-consistency premise and a bound on the Merkle collision event.
-  Checking numerical parameters does not construct these premises for the Rust verifier.
+- **Protocol reductions [lean].** In `Top/ClosedProtocolReductions.lean`,
+  `whir_exec_closed_qrom_soundness` and `whir_succinct_closed_qrom_soundness` bound failure
+  in the modeled verifier experiment. For `zk-Hem v2` across all 13 deployed sizes
+  `16 ≤ logCells ≤ 28` and `Q ≤ 2^{64}`, `zkHemV2_deployed_succinct_qrom_gameBound_128`
+  (tags 16–17, width `10,544` bits, `deployedJohnsonScheduleCert`) and
+  `zkHemV2_rateHalf_succinct_qrom_gameBound_128` (tags 18–19, width `20,240` bits,
+  `deployedRateHalfScheduleCert`) discharge `SeededScheduleCert` / `WhirScheduleCert`
+  unconditionally, leaving only root consistency (`hRoots`) and the Merkle collision bound
+  `merkle400QromBound Q`. The legacy `nv = 24` scalar schedule reduction
+  (`deployed_whir_exec_closed_qrom_128`) still takes `WhirScheduleCert` as a hypothesis, and
+  connecting the modeled verifier to the full Rust implementation remains outside the Lean proof.
 - **Extraction boundary [lean, Rust].** The 86 extracted definitions of
   `qsag-whir-verified` cover `Fp5` arithmetic and Frobenius, canonical decoding,
   Steiner multiproof sibling counting, and row-round and CWYZ fold payload checks.
@@ -444,66 +448,14 @@ rows/signer) signatures into a deterministic unmasked proof (`QSAGHQM2`):
 
 ---
 
-## 4. Overlapping-Bitfield Binary Recursive IVC (`QSAGIVC1`)
+## 4. High-Arity Committee Aggregation (`QSAGIVC2`)
 
-`prove_ivc_tree` and `verify_ivc_tree` (`src/zk_hem/recursive_ivc/`) aggregate contiguous
-runs of Jorts committees into a fixed-size **639,673-byte** root (`QSAGIVC1\x00`,
-`IvcStepConfig::dkt26(23)`, `ivcRootProof_byteSize_independent_of_depth`):
+`prove_high_arity_tree` and `verify_high_arity_tree` (`src/zk_hem/recursive_ivc/high_arity_ivc.rs`, wire format `QSAGIVC2`) prove a contiguous batch of completed Jorts committees against the caller's registry root, message digest, interval, and signer count (`IvcSubtreeStatement`). This protocol replaces the retired overlapping-bitfield binary recursive IVC twin (`QSAGIVC1` / `SuccinctIvcProof` / `FixedPathWhirW24`), whose Rust prover, verifier, and wire codecs have been removed from `qsag-agg`. `HighArityProof::from_bytes` rejects retired `QSAGIVC1` and `QSAGIW24` prefixes. (The Lean straight-line binary extraction modules `MultiDepthRecursiveQromExtractor.lean` and `RecursiveIvcPublicRowQrom.lean` remain archived in `lean/` as historical models of that retired binary scheme.)
 
-- **Participation and interval width (Rust).** `IvcSubtreeStatement::total_signers`
-  counts signing member positions. `completed_shards()` returns the width of the
-  authenticated half-open interval. A partial single-committee statement still has
-  width one. The default leaf verifies up to 64 signatures at 256 possible bitmap
-  positions. Within one committee the circuit takes the Boolean union of the two
-  bitmaps and counts each set bit once. Joining adjacent intervals requires each
-  single committee to meet its threshold (32-bit range check on the surplus).
-  The parent then clears the bitmap and threshold and adds the signer totals with
-  checked 64-bit arithmetic. Root verification also checks completion.
-- **Multi-depth QROM extraction scope [lean: `MultiDepthRecursiveQromExtractor.lean`, `RecursiveIvcPublicRowQrom.lean`].**
-  1. *Margin schedule (`2^20` cells, `304 / 148 / 100` queries):* the whole-tree budget
-     $\text{nodes}(d) \cdot \varepsilon_{\text{sched}}(Q) + \varepsilon_{\text{Merkle}}(Q)$ is below
-     $2^{-128}$ for $d \le 16$ and $Q \le 2^{64}$ (`multidepth_recursive_budget_lt_128`, arithmetic
-     only). Straight-line extraction in the recorded-query model is the finite union bound
-     `multidepth_recursive_qrom_extractor_sound`, which takes each node's bad-event bound as a
-     hypothesis. `measuredIvcExtractionFailure_bound` instantiates it with the measured
-     per-node maximum; no theorem instantiates it with this schedule's error.
-  2. *Production `dkt26(23)` whole-tree budget (`267 / 136 / 92 / 70` queries, 95 public sumcheck rounds/node):*
-     Prefix-encoded public-round QROM failure mass across all $2^{d+1}-1$ nodes is
-     $< 2^{-160}$ for $d \le 20, Q \le 2^{64}$ (`tree_public_sumchecks_qrom`). Combined
-     whole-tree WHIR + collision error clears $< 2^{-128}$ for **$d \le 7$ at $Q \le 2^{64}$**
-     or **$d \le 20$ at $Q \le 2^{57}$** (`treeBudget_lt_128`; at $d = 20, Q = 2^{64}$ the
-     union sum lies in $(2^{-116}, 2^{-115})$, `depth20_budget_interval`).
-  3. *Single-spine overclaim in the Lean participation model:* A target committee or
-     modeled quorum-count overclaim selects a single authenticated root-to-leaf spine of $d + 1$ nodes whose
-     combined public-round, `dkt26(23)` WHIR, and collision budget is **$< 2^{-130} < 2^{-128}$
-     for all $d \le 64$ and $Q \le 2^{64}$** (`spineBudget_lt_130`), locating a bad extraction event or, for an authenticated roster matching enrolled keys,
-     a Jorts signature for a nonparticipant (`overclaimed_spine_euf_cma_forgery`).
-  4. *Explicit assumptions **[model / open]**:* Internal PCD steps use unmasked sumchecks
-     (zero knowledge requires an outer `zk-Hem v2` wrapper); instantiating the `FixedPathWhirW24`
-     transcript with width-24 Poseidon2 models that sponge as a random oracle; and connecting
-     Rust WHIR codeword openings at adaptively chosen spine nodes to the recorded
-     node-commitment query (`successful_spine_requires_node_query`) remains an explicit
-     bridge obligation. Applying the model to `total_signers` also requires a refinement relating its sum of bitmap weights to the Rust count, including merges of overlapping bitmaps.
+- **Roster, overlapping votes, and canonical leaf binding [Rust].** Each distinct `(shard, member position)` has one private leaf assignment. The proof publishes one 42-byte record per shard (`u64` ID, `u16` threshold, 256-bit signer union). Adjacent groups for a shard share a union so repeated gossip votes are deduplicated. The verifier derives the single-bit leaf statements from the set positions, checks the population against the threshold, and applies `IvcSubtreeStatement::merge` to contiguous, complete shards using checked endpoints and totals. `IvcSubtreeStatement::completed_shards()` returns the interval width `shard_hi - shard_lo`. Inside `leaf.rs`, `bits_canonical_u64` enforces the strict canonical bound $x < p$ (`GOLDILOCKS_PRIME`) on registry-root and message-digest bytes so `v + p` aliases are rejected, and the leaf relation authenticates each member position, Jorts signature, policy threshold, and 64-level sparse Poseidon2-GL-w24 directory path at that shard ID.
+- **Profile gate [Rust].** Only the Johnson profiles (wire tags 16 and 17) are accepted. The rate-half tags 18 and 19 of §2 have no projection analysis, schedule, or oracle-call account in this layout: the prover returns `HighArityError::UnsupportedProfile`, and the decoder and verifier reject them.
 
-### 4.1 High-arity committee aggregation (`QSAGIVC2`)
-
-`prove_high_arity_tree` and `verify_high_arity_tree` prove a batch of completed Jorts committees against the caller's registry root, message digest, interval and signer count. Each distinct (shard, member position) has one private leaf assignment. The proof publishes one 42-byte record per shard (u64 ID, u16 threshold, 256-bit signer union). Adjacent groups for a shard share a union. The verifier derives the single-bit leaf statements from the set positions, checks the population against the threshold and applies `IvcSubtreeStatement::merge` to contiguous, complete shards. The native checks use checked endpoints and totals. The leaf relation authenticates each position, signature and threshold against the directory at that ID. Only the Johnson profiles (wire tags 16 and 17) are accepted. The rate-half tags 18 and 19 of §2 have no projection analysis, schedule or oracle-call account in this layout: the prover returns `HighArityError::UnsupportedProfile`, and the decoder and verifier reject them.
-
-**Constraint census.** The binary step counter gives the following disjoint costs for both children together. One width-24 permutation uses 236 native seventh-power rows. The other rows enforce ordinary rank-one constraints, including equalities and Boolean assertions. The allocation column excludes the supplied public inputs.
-
-| Binary step operation | Seventh-power rows | Other rows | Allocated variables |
-| --- | ---: | ---: | ---: |
-| Public limb checks, bitmap union, threshold surplus and interval addition | 0 | 3,856 | 3,508 |
-| Child relation selectors | 0 | 2 | 2 |
-| Four-claim matrix reduction and output digest | 42,244 | 5,034 | 47,761 |
-| Two child row/column arguments and their public bindings, excluding openings | 99,592 | 10,140 | 112,814 |
-| Distinct-index sampling, permutation of memory events and bit decomposition | 17,464 | 331,086 | 307,914 |
-| Fiber leaf hashes | 1,244,664 | 0 | 1,244,664 |
-| Frontier authentication, sibling ordering, routing and root comparisons | 2,974,544 | 1,622,084 | 4,675,816 |
-| Remaining WHIR transcript, fiber and kernel folds, mask and terminal checks | 265,736 | 1,038,690 | 1,386,720 |
-| **Total** | **4,644,244** | **3,010,892** | **7,779,199** |
-
-The binary circuit uses 19,679 permutations and 7,655,136 rows before closing. The constant, 38 public inputs and 12 closing variables bring its variable count to 7,779,250. Rows and columns fit the fixed $2^{23}$ geometry. In V2 the aggregation verifier adds **zero R1CS rows and zero witness variables**. Its transcript, commitment hashes, WHIR queries, Merkle paths, roster union and interval checks all run natively. Each application leaf uses **79,432 rows** (73,632 seventh-power and 5,800 ordinary rows) and **80,406 variables** including its constant, 31 public inputs and 12 closing variables. Its padded row and column dimensions are both $2^{17}$. The leaf still executes the Jorts hash chains, the member path and the 64-level policy directory path. Jorts signature security and binding of the existing Poseidon2 policy directory remain application assumptions.
+**Constraint census.** In `QSAGIVC2` the aggregation verifier adds **zero R1CS rows and zero witness variables** (retiring the 19,679-permutation, 7,655,136-row / 7,779,250-variable in-circuit binary verifier step of `QSAGIVC1`). Its transcript, commitment hashes, WHIR queries, Merkle paths, roster union, and interval checks all run natively. Each single-signer application leaf uses **79,432 rows** (73,632 seventh-power and 5,800 ordinary rows) and **80,406 variables** including its constant, 31 public inputs, and 12 closing variables. Its padded row and column dimensions are both $2^{17}$. The leaf still executes the Jorts hash chains, the member path, and the 64-level policy directory path. Jorts signature security and binding of the existing Poseidon2 policy directory remain application assumptions.
 
 **Commitment and folding relation [proof under the PCS hypotheses of §2.3].** Let $Z(i,j)$ be the Boolean table of assignments, with column bits low and instance bits high. The prover pads missing instances with zero. It commits the complete table before the first challenge. Both supported profiles use their 400-bit Keccak transcript and tree hash. The transcript binds the protocol, profile, fixed shape digest, external root statement, ordered roster, nonce and witness commitment. For each short algebraic message the verifier recomputes the domain-separated commitment from its canonical opening, absorbs the commitment and derives the next challenge. This specializes the commit-and-open idea to disclosed short messages. Construction 6.1 itself uses a CP-SNARK for message consistency and a SNARK for the output relation. Here the verifier checks message consistency directly. Public evaluations and signer positions are disclosed. [Chen, Symphony, Construction 6.1](https://eprint.iacr.org/2025/1905)
 
@@ -529,31 +481,32 @@ The algebraic RBR numerator is bounded by $\max(L\max(17+h,34),B+3L)$, with $B=0
 
 The largest encoded Stage-0 leaf contains 65,536 base symbols, fixed by its u16 width-minus-one. With 64 symbols per source fiber, the exact format maximum is **131,072 distinct (shard, signer) pairs**. That gives 131,072 one-signer shards, or 2,048 shards with 64 signers each. All admitted geometries clear the conditional 128-bit argument budget. The largest case is a parameter calculation. Its unencoded witness cube alone requires 128 GiB. The direct prover materializes this cube, row tables and codewords. The bound assumes the framed hash oracle and WHIR knowledge/list-extraction model of §§1–2.3. The Rust implementation has no machine-checked refinement to the quantum extractor. Registry binding and application signature forgery have separate security budgets.
 
-**Release measurements.** Each input uses a distinct one-member Jorts committee, threshold one, depth-eight policy and a shared application digest. Each trial uses the production API with a warm compiled shape, rustc 1.99.1 and a 16 GiB process-group memory cap. Times exclude signing, registry construction and serialization. Proof sizes are actual serialized lengths. Distinct sampled positions change the number of sibling digests. The binary root always occupies 639,673 B. On a dedicated 32-thread AMD EPYC-Milan host:
+**Release measurements.** Each input uses a distinct one-member Jorts committee, threshold one, depth-eight policy and a shared application digest. Each trial uses `prove_high_arity_tree` / `verify_high_arity_tree` (`Profile::TurboShakeJohnson400`) with a warm compiled shape, rustc 1.99.1 and a 16 GiB process-group memory cap. Times exclude signing, registry construction and serialization. Proof sizes are actual serialized lengths; distinct sampled positions change the number of sibling digests. On a dedicated 32-thread AMD EPYC-Milan host:
 
-| Shards | V2 bytes | V2 prove (s) | V2 verify (s) | V1 prove (s) | V1 verify (s) | Prover speedup | Verifier speedup |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2 | 350,127 | 2.700140 | 0.178875 | 216.111285 | 9.914001 | 80.04× | 55.42× |
-| 4 | 376,071 | 3.960543 | 0.178208 | 620.277515 | 9.538311 | 156.61× | 53.52× |
-| 16 | 477,147 | 10.933366 | 0.217484 | — | — | — | — |
-| 64 | 585,707 | 39.611306 | 0.180572 | — | — | — | — |
-| 256 | 761,549 | 150.703961 | 0.193241 | — | — | — | — |
+| Shards | `QSAGIVC2` bytes | Prove (s) | Verify (s) |
+| ---: | ---: | ---: | ---: |
+| 2 | 350,127 | 2.700140 | 0.178875 |
+| 4 | 376,071 | 3.960543 | 0.178208 |
+| 16 | 477,147 | 10.933366 | 0.217484 |
+| 64 | 585,707 | 39.611306 | 0.180572 |
+| 256 | 761,549 | 150.703961 | 0.193241 |
 
-On an Intel Core i9-12900 CPU under shared load, 16, 64 and 256 shards in V2 proved in **6.196961 s**, **32.558938 s** and **115.554995 s** and verified in **0.077684 s**, **0.078170 s** and **0.080647 s**, while 16 shards in V1 took **2,495.234665 s** to prove and **11.121759 s** to verify (**402.65×** and **143.17×**). Even 256 shards in V2 proved faster than two shards in V1 (`124.730 s` on the i9-12900 baseline, `216.111 s` on EPYC-Milan). The timing tests are `high_arity_batch_timings` and `high_arity_binary_timings`. Both require `--ignored --nocapture` with their individual test filter.
+On an Intel Core i9-12900 CPU under shared load, 16, 64, and 256 shards proved in **6.196961 s**, **32.558938 s**, and **115.554995 s** and verified in **0.077684 s**, **0.078170 s**, and **0.080647 s**. For comparison, before its retirement the binary `QSAGIVC1` prototype required 216.11 s / 620.28 s to prove and 9.91 s / 9.54 s to verify 2 / 4 shards on EPYC-Milan (80.04× / 156.61× slower proving and 55.42× / 53.52× slower verification), and 2,495.23 s prove / 11.12 s verify on 16 shards on the i9-12900 (402.65× / 143.17× slower). Reproduce the active timings with `high_arity_batch_timings -- --ignored --nocapture`.
 
 ---
 
 ## 5. Vulkan evidence
 
-On the RX 6750 XT, the planted-fault audit covered ten SPIR-V kernels. Five also have
-standalone timings. The other five implement quintic and Canopy operations. The audit set
-contains zero legacy Ext2 LDE kernels. RADV reported 32-thread subgroups, zero scratch and
-zero register spills. The public and hiding proof timings are three-trial medians. The
-recursive timing is one CPU/GPU pair on the earlier relation. A subsequent check with the
-integrated seed stream reproduced identical CPU/GPU proof bytes and verified the recursive
-root with zero CPU fallbacks. The Lean Poseidon2-12 shader theorem varies the input state
-at invocation zero in a fixed environment. The hardware runs exercise a different scope.
-[Measurements and reproduction commands](../../docs/PERFORMANCE.md#radeon-rx-6750-xt-proof-and-kernel-timings)
+On the RX 6750 XT, the planted-fault audit covered ten SPIR-V kernels (`10/10` faults caught
+and CPU parity restored). Five also have standalone timings, and the other five implement quintic
+and Canopy operations, including single-submission VRAM-resident `coset_lde -> canopy` fusion
+(`vulkan_vram_lde_canopy`, `0` CPU fallbacks, keyed receipt verified). The audit set contains zero
+legacy Ext2 LDE kernels. RADV reported 32-thread subgroups, zero scratch and zero register spills.
+Public and hiding GPU proofs matched CPU serializations byte for byte (`0` CPU fallbacks) across
+all profiles (historical pre-retirement measurements also recorded CPU/GPU parity on the retired
+binary recursive format). The Lean Poseidon2-12 shader theorem varies the input state at invocation
+zero in a fixed environment. The hardware runs exercise a different scope.
+[Measurements and reproduction commands](../../docs/PERFORMANCE.md#radeon-rx-6750-xt-vulkan-vram-resident-coset_lde---canopy--prover-timings)
 
 ## References
 

@@ -2951,7 +2951,26 @@ theorem primitive_common_roots_card_le (A B : Poly2 F) (hprim : IsPrimY A)
       (fun p hp => (hroots p (List.mem_filter.mp hp).1).1))
   exact Nat.le_trans hcount (Nat.mul_le_mul_right _ hys)
 
-#verify_constructive IsPrimY.specialize_ne_zero IsPrimY.fiber_card_le primitive_common_roots_card_le
+/-- When the first coordinates of `pts` are already distinct, every vertical fiber has size at
+    most one, eliminating the `A.natDeg` factor without any coordinate shear. -/
+theorem primitive_common_roots_distinct_fst_card_le (A B : Poly2 F)
+    (hA : 1 ≤ A.natDeg) (hB : B ≠ zero) (hcop : CoprimeZ A B)
+    (pts : List (F × F)) (hfst : (pts.map Prod.fst).Nodup)
+    (hroots : ∀ p ∈ pts, A.eval2 p.1 p.2 = zero ∧ B.eval2 p.1 p.2 = zero) :
+    pts.length ≤ tdeg A * tdeg B := by
+  rw [← List.length_map (f := Prod.fst)]
+  have hr := (resZ_ne_zero_iff A B hA hB).mpr hcop
+  have hd := natDeg_resZ_le A B hA
+  apply gs_formal_root_bound (tdeg A * tdeg B) (resZ A B).coeffs (pts.map Prod.fst)
+    (by change (resZ A B).coeffs.length - 1 ≤ _ at hd; omega)
+    (exists_mem_ne_zero_of_coeffAt _ _ (by simpa only [lead_eq] using lead_ne_zero hr))
+    hfst
+  intro y hy
+  obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hy
+  rw [← UPoly.eval_eq]
+  exact eval_resZ_eq_zero A B hA p.1 p.2 (hroots p hp).1 (hroots p hp).2
+
+#verify_constructive IsPrimY.specialize_ne_zero IsPrimY.fiber_card_le primitive_common_roots_card_le primitive_common_roots_distinct_fst_card_le
 end Poly2
 
 end Qsag

@@ -1,10 +1,10 @@
 //! `qsag-agg`: `Hem` Succinct Non-Interactive Post-Quantum Multi-Signature Aggregation,
-//! Zero-Knowledge Committed-Mask SNARKs, and Recursive IVC over Quintic `Fp5`
+//! Zero-Knowledge Committed-Mask SNARKs, and High-Arity Committee Aggregation over Quintic `Fp5`
 //! (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `[DKT26]` `< 2^{-128}` QROM).
 //!
-//! All public aggregation, zero-knowledge, and recursive proof formats operate exclusively over
-//! the quintic extension $\mathbb{F}_{p^5} = \mathbb{F}_p\[X\]/(X^5 - 3)$ ($p = 2^{64} - 2^{32} + 1$,
-//! $|\mathbb{F}_{p^5}| > 2^{319.99}$) at `< 2^{-128}` QROM security:
+//! All public aggregation, zero-knowledge, and committee-batch proof formats operate exclusively
+//! over the quintic extension $\mathbb{F}_{p^5} = \mathbb{F}_p\[X\]/(X^5 - 3)$
+//! ($p = 2^{64} - 2^{32} + 1$, $|\mathbb{F}_{p^5}| > 2^{319.99}$) at `< 2^{-128}` QROM security:
 //! - **Public $K$-to-$1$ Committee Aggregation (`QSAGHQM2`)**: [`prove_hem_quintic_128`] and
 //!   [`verify_hem_quintic_128`] over [`HemQuinticProfile::TurboShake400`] (`400`-bit digests) or
 //!   [`HemQuinticProfile::Poseidon2Gl24`] (`448`-bit width-24 Poseidon2 Jive digests), supporting
@@ -15,8 +15,9 @@
 //! - **Committed-Mask Zero-Knowledge SNARK (`QSAGZKH2` / `QSAGZKS2`)**: [`zk_hem::v2`] (`256`-bit
 //!   per-leaf salts, `32`-byte per-tree nonces, `5` Stage-0 OOD masks, `[DKT26]` Theorem 5.12),
 //!   backing [`zk_hem::multisig`] and credential presentations in `qsag-cred`.
-//! - **Succinct Binary Recursive IVC (`QSAGIVC1`)**: [`prove_ivc_tree`] and [`verify_ivc_tree`]
-//!   producing constant `639,673`-byte `[DKT26]` `< 2^{-128}` QROM proofs ([`SuccinctIvcProof`]).
+//! - **High-Arity Committee Aggregation (`QSAGIVC2`)**: [`prove_high_arity_tree`] and
+//!   [`verify_high_arity_tree`] producing stacked/interleaved `[DKT26]` `< 2^{-128}` QROM batch
+//!   proofs ([`HighArityProof`]) over up to `131,072` distinct `(shard, signer)` pairs.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -46,14 +47,13 @@ pub mod recursive;
 #[cfg(feature = "std")]
 use prover_admission::prover_parallel_jobs;
 pub use recursive::{
-    FixedPathWhirW24, HIERARCHICAL_HEM_WIRE_MAGIC, HierarchicalHemAggregate, IVC_BITMAP_BYTES,
-    IvcPolicyRegistry, IvcRowCensus, IvcShard, IvcStepConfig, IvcSubtreeStatement,
-    IvcTableCommitment, IvcTreeStepRelation, MAX_HIERARCHY_SHARDS, PreparedPolicyRegistry,
-    ShardHemBatch, ShardHemPolicy, ShardHemWitness, SuccinctIvcProof, SuccinctIvcStep,
-    checked_sum_usize, compute_framed_message_digest, compute_policy_registry_root,
-    encode_policy_registry, hierarchical_hem_message, ivc_signing_message, prove_hierarchical_hem,
-    prove_hierarchical_hem_prepared, prove_ivc_tree, verify_hierarchical_hem,
-    verify_hierarchical_hem_prepared, verify_ivc_tree,
+    HIERARCHICAL_HEM_WIRE_MAGIC, HierarchicalHemAggregate, HighArityError, HighArityProof,
+    IVC_BITMAP_BYTES, IvcPolicyRegistry, IvcShard, IvcSubtreeStatement, MAX_HIERARCHY_SHARDS,
+    PreparedPolicyRegistry, ShardHemBatch, ShardHemPolicy, ShardHemWitness, checked_sum_usize,
+    compute_framed_message_digest, compute_policy_registry_root, encode_policy_registry,
+    hierarchical_hem_message, ivc_signing_message, prove_hierarchical_hem,
+    prove_hierarchical_hem_prepared, prove_high_arity_tree, verify_hierarchical_hem,
+    verify_hierarchical_hem_prepared, verify_high_arity_tree,
 };
 pub mod sig;
 pub mod sponge;

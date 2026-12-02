@@ -108,6 +108,12 @@ public import Qsag.Math.Poseidon2Gl24
 public import Qsag.Machine.PlatformContractInstances
 public import Qsag.Math.QuinticExt5
 public import Qsag.Protocol.Aggregation.Cwyz26JohnsonCertificate
+public import Qsag.Coding.AboveJohnsonWhir
+public import Qsag.Coding.Beep
+public import Qsag.Coding.BeepReedSolomon
+public import Qsag.Coding.RateHalfJohnson
+public import Qsag.Protocol.Aggregation.ZkHemV2RateHalfJohnson
+public import Qsag.Protocol.Aggregation.RateHalfFoldWeld
 public import Qsag.Coding.Cwyz26
 public import Qsag.Protocol.Aggregation.Cwyz26EqualDegreeAndMultiFold
 public import Qsag.Protocol.Aggregation.Poseidon2AlgebraicAndRecursiveHem
@@ -139,6 +145,8 @@ public import Qsag.Protocol.Credentials.RepetitionCutAndChoose
 public import Qsag.Protocol.Credentials.BlindVcQromSecurity
 public import Qsag.Protocol.Aggregation.ClosedFsQromCompile
 public import Qsag.Protocol.Aggregation.ClosedWhirSchedule
+public import Qsag.Protocol.Aggregation.ZkHemV2JohnsonCert
+public import Qsag.Protocol.Aggregation.ZkHemV2RateHalfCert
 public import Qsag.Machine.SpirvPoseidon2FullEquiv
 public import Qsag.Protocol.Signing.Compact1122ClosedEufCma
 public import Qsag.Protocol.Threshold.MultiSessionMacBlindHybrid
@@ -1557,11 +1565,8 @@ theorem zkHemV2_r1cs_migration_extract_or_qrom_128_break {D : Type} [DecidableEq
       List Qsag.Goldilocks)
     (deriveNullifier : Qsag.ZkHemV2Migration.LegacyCredential → Qsag.Spec.Digest256)
     (snapshot : Qsag.Spec.EnrolledSnapshot Qsag.ZkHemV2Migration.LegacyCredential)
-    (verifyProof : Qsag.ZkHemV2Migration.ZkHemV2MigrationSubmission D → Bool)
     (extract : Qsag.ZkHemV2Migration.StraightLineExtractor D)
-    (env : Qsag.ClosedWhir.WhirEnv Qsag.QuinticGoldilocks)
     (M : Qsag.ClosedFs.MerkleSetup D Qsag.QuinticGoldilocks) (dfltRoot : D)
-    (sc : Qsag.ZkHemV2Packed.SeededScheduleCert env logCells)
     (codec : Qsag.ClosedFs.FsCodec
       (Qsag.ClosedFs.SuccinctRoundMsg D (Qsag.ClosedWhir.WhirPub Qsag.QuinticGoldilocks))
       (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells).numRounds cardX)
@@ -1569,70 +1574,111 @@ theorem zkHemV2_r1cs_migration_extract_or_qrom_128_break {D : Type} [DecidableEq
     (claimOf : Qsag.ZkHemV2Migration.ZkHemV2MigrationSubmission D → Qsag.QuinticGoldilocks)
     (tblOf : Nat → D → Nat → Qsag.QuinticGoldilocks)
     (hCodeSound : ∀ sub : Qsag.ZkHemV2Migration.ZkHemV2MigrationSubmission D,
-      Qsag.ClosedWhir.whirInLang env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-        ((Qsag.ClosedWhir.whirSuccinctBridge env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-          400 dfltRoot).liftStmt (claimOf sub) (fun _ => sub.proof.initRoot) tblOf) →
+      Qsag.ClosedWhir.whirInLang (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+        ((Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+          Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).liftStmt
+          (claimOf sub) (fun _ => sub.proof.initRoot) tblOf) →
       (Qsag.ZkHemV2Migration.realCurveR1csScheme shapeOf pubInputsOf deriveNullifier).ownsKey
         sub.claim.legacyPk (extract sub) sub.claim)
+    (H : Fin cardX → BitVec Qsag.ZkHemV2Packed.packedRoundChallengeBits) (o : Fin cardX)
     {st st' : Qsag.ZkHemV2Migration.ZkHemV2MigrateState}
     {sub : Qsag.ZkHemV2Migration.ZkHemV2MigrationSubmission D}
     {out : Qsag.Spec.MigrationReceipt Qsag.ZkHemV2Migration.LegacyCredential}
-    (hStep : (Qsag.ZkHemV2Migration.zkHemV2MigrationMachine verifyProof deriveNullifier
-      snapshot).step st sub = some (st', out)) :
+    (hStep : (Qsag.ZkHemV2Migration.zkHemV2MigrationMachine
+      (Qsag.ZkHemV2Migration.succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf H o)
+      deriveNullifier snapshot).step st sub = some (st', out)) :
     (Qsag.Spec.ValidLegacyOwnership
         (Qsag.ZkHemV2Migration.realCurveR1csScheme shapeOf pubInputsOf deriveNullifier)
         snapshot sub.claim (extract sub) out.amount ∧
       Qsag.IsPrimeNat sub.claim.legacyPk.curve.cert.scalarOrd ∧
       sub.claim.nullifier ∉ st.spentNullifiers ∧
       out.claim = sub.claim) ∨
-    (¬ Qsag.ClosedWhir.whirInLang env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-        ((Qsag.ClosedWhir.whirSuccinctBridge env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-          400 dfltRoot).liftStmt (claimOf sub) (fun _ => sub.proof.initRoot) tblOf) ∧
-      ((∀ (H : Fin cardX → BitVec 400) (o : Fin cardX),
+    (Qsag.ZkHemV2Migration.succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf H o sub = true ∧
+      ¬ Qsag.ClosedWhir.whirInLang (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+        ((Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+          Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).liftStmt
+          (claimOf sub) (fun _ => sub.proof.initRoot) tblOf) ∧
+      ((∀ (H' : Fin cardX → BitVec Qsag.ZkHemV2Packed.packedRoundChallengeBits) (o' : Fin cardX),
           Qsag.ClosedFs.succinctFsAccept
-            (Qsag.ClosedWhir.whirOracleIop env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400)
-            (Qsag.ClosedWhir.whirSuccinctBridge env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-              400 dfltRoot)
-            M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) H o = true →
-          let str := Qsag.ClosedFs.fsTranscript codec H (codec.dec o)
-          ∀ q ∈ (Qsag.ClosedWhir.whirOracleIop env
-              (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400).queries (claimOf sub)
+            (Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+              (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+              Qsag.ZkHemV2Packed.packedRoundChallengeBits)
+            (Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+              (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+              Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot)
+            M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) H' o' = true →
+          let str := Qsag.ClosedFs.fsTranscript codec H' (codec.dec o')
+          ∀ q ∈ (Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+              (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+              Qsag.ZkHemV2Packed.packedRoundChallengeBits).queries (claimOf sub)
               (str.map (fun sc' => (sc'.1.pub, sc'.2))),
-            M.root q.1 ((Qsag.ClosedWhir.whirOracleIop env
-                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400).depth q.1)
-              (tblOf q.1 ((Qsag.ClosedWhir.whirSuccinctBridge env
-                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot).rootsOf
+            M.root q.1 ((Qsag.ClosedWhir.whirOracleIop
+                (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                Qsag.ZkHemV2Packed.packedRoundChallengeBits).depth q.1)
+              (tblOf q.1 ((Qsag.ClosedWhir.whirSuccinctBridge
+                (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).rootsOf
                 (fun _ => sub.proof.initRoot) (str.map Prod.fst) q.1)) =
-              (Qsag.ClosedWhir.whirSuccinctBridge env
-                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot).rootsOf
+              (Qsag.ClosedWhir.whirSuccinctBridge
+                (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).rootsOf
                 (fun _ => sub.proof.initRoot) (str.map Prod.fst) q.1) →
-        ∀ (A : Qsag.QuantumAdv cardX 400 cardAnc Q),
+        ∀ (A : Qsag.QuantumAdv cardX Qsag.ZkHemV2Packed.packedRoundChallengeBits cardAnc Q),
         Qsag.RatBound.le
-          ⟨Qsag.uniformOracleSum 400 cardX (fun H =>
+          ⟨Qsag.uniformOracleSum Qsag.ZkHemV2Packed.packedRoundChallengeBits cardX (fun H' =>
               Qsag.QVec.queryMassOn
                 (Qsag.ClosedFs.succinctFsCollisionEvent
-                  (Qsag.ClosedWhir.whirOracleIop env
-                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400)
-                  (Qsag.ClosedWhir.whirSuccinctBridge env
-                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot)
-                  M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) tblOf H)
-                (Qsag.runQuantumAdv A H)),
-            (2 ^ 400) ^ cardX * (Qsag.prefixScale A Q (Nat.le_refl Q) * Qsag.QVec.stateNormSq A.init),
-            Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos 400))
+                  (Qsag.ClosedWhir.whirOracleIop
+                    (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                    Qsag.ZkHemV2Packed.packedRoundChallengeBits)
+                  (Qsag.ClosedWhir.whirSuccinctBridge
+                    (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                    Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot)
+                  M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) tblOf H')
+                (Qsag.runQuantumAdv A H')),
+            (2 ^ Qsag.ZkHemV2Packed.packedRoundChallengeBits) ^ cardX *
+              (Qsag.prefixScale A Q (Nat.le_refl Q) * Qsag.QVec.stateNormSq A.init),
+            Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos Qsag.ZkHemV2Packed.packedRoundChallengeBits))
               (Nat.mul_pos (Qsag.prefixScale_pos A Q (Nat.le_refl Q)) A.h_init_pos)⟩
           (Qsag.ZkHemV2Cert.merkle400QromBound Q) →
         Qsag.RatBound.lt
-          ⟨Qsag.uniformOracleSum 400 cardX (fun H =>
+          ⟨Qsag.uniformOracleSum Qsag.ZkHemV2Packed.packedRoundChallengeBits cardX (fun H' =>
+              Qsag.QVec.queryMassOn
+                (fun o' => ((Qsag.ZkHemV2Migration.zkHemV2MigrationMachine
+                  (Qsag.ZkHemV2Migration.succinctWhirMigrationVerify logCells M dfltRoot codec aux claimOf H' o')
+                  deriveNullifier snapshot).step st sub).isSome)
+                (Qsag.runQuantumAdv A H')),
+            (2 ^ Qsag.ZkHemV2Packed.packedRoundChallengeBits) ^ cardX *
+              (Qsag.prefixScale A Q (Nat.le_refl Q) * Qsag.QVec.stateNormSq A.init),
+            Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos Qsag.ZkHemV2Packed.packedRoundChallengeBits))
+              (Nat.mul_pos (Qsag.prefixScale_pos A Q (Nat.le_refl Q)) A.h_init_pos)⟩
+          (Qsag.RatBound.invPow2 128) ∧
+        Qsag.RatBound.lt
+          ⟨Qsag.uniformOracleSum Qsag.ZkHemV2Packed.packedRoundChallengeBits cardX (fun H' =>
               Qsag.QVec.queryMassOn
                 (Qsag.ClosedFs.succinctFsAccept
-                  (Qsag.ClosedWhir.whirOracleIop env
-                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400)
-                  (Qsag.ClosedWhir.whirSuccinctBridge env
-                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot)
-                  M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) H)
-                (Qsag.runQuantumAdv A H)),
-            (2 ^ 400) ^ cardX * (Qsag.prefixScale A Q (Nat.le_refl Q) * Qsag.QVec.stateNormSq A.init),
-            Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos 400))
+                  (Qsag.ClosedWhir.whirOracleIop
+                    (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                    Qsag.ZkHemV2Packed.packedRoundChallengeBits)
+                  (Qsag.ClosedWhir.whirSuccinctBridge
+                    (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+                    (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+                    Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot)
+                  M codec aux (claimOf sub) (fun _ => sub.proof.initRoot) H')
+                (Qsag.runQuantumAdv A H')),
+            (2 ^ Qsag.ZkHemV2Packed.packedRoundChallengeBits) ^ cardX *
+              (Qsag.prefixScale A Q (Nat.le_refl Q) * Qsag.QVec.stateNormSq A.init),
+            Nat.mul_pos (Nat.pow_pos (Nat.two_pow_pos Qsag.ZkHemV2Packed.packedRoundChallengeBits))
               (Nat.mul_pos (Qsag.prefixScale_pos A Q (Nat.le_refl Q)) A.h_init_pos)⟩
           (Qsag.RatBound.invPow2 128))) := by sorry
 
@@ -1692,48 +1738,57 @@ end SuccinctWhir
 theorem zkHemV2_deployed_succinct_qrom_gameBound_128 {D : Type} [DecidableEq D]
     {cardX cardAnc Q : Nat} (logCells : Nat)
     (hLo : 16 ≤ logCells) (hHi : logCells ≤ 28) (hQ : Q ≤ 2 ^ 64)
-    (env : Qsag.ClosedWhir.WhirEnv Qsag.QuinticGoldilocks)
     (M : Qsag.ClosedFs.MerkleSetup D Qsag.QuinticGoldilocks) (dfltRoot : D)
-    (sc : Qsag.ZkHemV2Packed.SeededScheduleCert env logCells)
     (codec : Qsag.ClosedFs.FsCodec
       (Qsag.ClosedFs.SuccinctRoundMsg D (Qsag.ClosedWhir.WhirPub Qsag.QuinticGoldilocks))
       (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells).numRounds cardX)
     (aux : Fin cardX → List (Qsag.QuinticGoldilocks × List D))
     (claim : Qsag.QuinticGoldilocks) (initRoots : Nat → D)
     (tblOf : Nat → D → Nat → Qsag.QuinticGoldilocks)
-    (hx : ¬ Qsag.ClosedWhir.whirInLang env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-      ((Qsag.ClosedWhir.whirSuccinctBridge env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-        400 dfltRoot).liftStmt claim initRoots tblOf))
-    (hRoots : ∀ (H : Fin cardX → BitVec 400) (o : Fin cardX),
+    (hx : ¬ Qsag.ClosedWhir.whirInLang (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+      (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+      ((Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+        Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).liftStmt claim initRoots tblOf))
+    (hRoots : ∀ (H : Fin cardX → BitVec Qsag.ZkHemV2Packed.packedRoundChallengeBits) (o : Fin cardX),
       Qsag.ClosedFs.succinctFsAccept
-        (Qsag.ClosedWhir.whirOracleIop env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400)
-        (Qsag.ClosedWhir.whirSuccinctBridge env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
-          400 dfltRoot)
+        (Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) Qsag.ZkHemV2Packed.packedRoundChallengeBits)
+        (Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+          Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot)
         M codec aux claim initRoots H o = true →
       let str := Qsag.ClosedFs.fsTranscript codec H (codec.dec o)
-      ∀ q ∈ (Qsag.ClosedWhir.whirOracleIop env
-          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400).queries claim
+      ∀ q ∈ (Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+          Qsag.ZkHemV2Packed.packedRoundChallengeBits).queries claim
           (str.map (fun sc' => (sc'.1.pub, sc'.2))),
-        M.root q.1 ((Qsag.ClosedWhir.whirOracleIop env
-            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400).depth q.1)
-          (tblOf q.1 ((Qsag.ClosedWhir.whirSuccinctBridge env
-            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot).rootsOf
+        M.root q.1 ((Qsag.ClosedWhir.whirOracleIop (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+            Qsag.ZkHemV2Packed.packedRoundChallengeBits).depth q.1)
+          (tblOf q.1 ((Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+            Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).rootsOf
             initRoots (str.map Prod.fst) q.1)) =
-          (Qsag.ClosedWhir.whirSuccinctBridge env
-            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells) 400 dfltRoot).rootsOf
+          (Qsag.ClosedWhir.whirSuccinctBridge (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+            (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+            Qsag.ZkHemV2Packed.packedRoundChallengeBits dfltRoot).rootsOf
             initRoots (str.map Prod.fst) q.1)
-    (A : Qsag.QuantumAdv cardX 400 cardAnc Q)
+    (A : Qsag.QuantumAdv cardX Qsag.ZkHemV2Packed.packedRoundChallengeBits cardAnc Q)
     (hMerkle : Qsag.RatBound.le
-      (WhirSuccinctMerkleCollisionWinProb env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+      (WhirSuccinctMerkleCollisionWinProb (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
         M dfltRoot codec aux claim initRoots tblOf A)
       (Qsag.ZkHemV2Cert.merkle400QromBound Q)) :
     Qsag.RatBound.lt
-      (WhirSuccinctSoundnessWinProb env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+      (WhirSuccinctSoundnessWinProb (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+        (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
         M dfltRoot codec aux claim initRoots A)
       (Qsag.RatBound.invPow2 128) ∧
     Qsag.Spec.GameBound
       (Qsag.Spec.RatBound.ofBudget
-        (WhirSuccinctSoundnessWinProb env (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
+        (WhirSuccinctSoundnessWinProb (Qsag.ZkHemV2JohnsonCert.deployedJohnsonEnv logCells)
+          (Qsag.ZkHemV2Cert.zkHemV2ProdSched logCells)
           M dfltRoot codec aux claim initRoots A))
       (Qsag.Spec.RatBound.ofBudget (Qsag.RatBound.invPow2 128)) := by sorry
 

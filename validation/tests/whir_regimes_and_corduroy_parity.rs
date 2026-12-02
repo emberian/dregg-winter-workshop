@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Differential & Structural Validation for `[DKT26]` `< 2^{-128}` QROM Quintic `Fp5` WHIR
-//! (`QSAGHQM2`, `QSAGZKH2`, `QSAGIW24`), High-Capacity Stage Geometries (`nv = 16..=28`),
-//! Retired Legacy Tag Rejection (`0..=15`, `18..=255`), and Stateless `CorduroyPoseidon2` (`76,896 B`).
+//! (`QSAGHQM2`, `QSAGZKH2`, `QSAGIVC2`), High-Capacity Stage Geometries (`nv = 16..=28`),
+//! Retired Legacy Tag Rejection (`0..=15`, `20..=255`, `QSAGIVC1`), and Stateless
+//! `CorduroyPoseidon2` (`76,896 B`).
 
 use qsag_agg::pcs::MAX_PCS_NUM_VARS;
 use qsag_agg::sig::{
     CORDUROY_MAX_STATELESS_SIGS_PER_KEY, CORDUROY_NUM_LAYERS, CORDUROY_SUBTREE_HEIGHT,
-    DOMAIN_PRF_MSG, FORS_HEIGHT, FORS_TREES, JORTS_XMSS_HEIGHT, SigError, StatelessBudgetWalSink,
-    ValidatorKeypair, WOTS_CHAINS, WOTS_TARGET_SUM, verify_signature_batch,
+    DOMAIN_PRF_MSG, EpochWalSink, FORS_HEIGHT, FORS_TREES, JORTS_XMSS_HEIGHT, SigError,
+    StatelessBudgetWalSink, ValidatorKeypair, WOTS_CHAINS, WOTS_TARGET_SUM, WalEpochState,
+    verify_signature_batch,
 };
+use qsag_agg::zk_hem::multisig::{MultisigSigner, Policy};
 use qsag_agg::zk_hem::relation::{ConstraintSystem, Lc, sponge12, sponge12_native};
 use qsag_agg::zk_hem::v2::field5::Fp5;
 use qsag_agg::zk_hem::v2::params::{
@@ -16,12 +19,13 @@ use qsag_agg::zk_hem::v2::params::{
     schedule as zkhem_v2_schedule,
 };
 use qsag_agg::zk_hem::v2::protocol::{
-    ZkHemV2Proof, prove as zkhem_v2_prove, verify as zkhem_v2_verify,
+    ZkHemV2Proof, eq_table, prove as zkhem_v2_prove, verify as zkhem_v2_verify,
 };
 use qsag_agg::{
-    AggSigProfile, FixedPathWhirW24, Goldilocks, HemQuinticProfile, HemQuinticProof, IvcStepConfig,
-    IvcTableCommitment, SignerBitmap, SigningMode, SuccinctIvcProof, prove_hem_quintic_128,
-    verify_hem_quintic_128, verify_individual_signature,
+    AggSigProfile, Goldilocks, HemQuinticProfile, HemQuinticProof, HighArityError, HighArityProof,
+    IvcPolicyRegistry, IvcShard, SignerBitmap, SigningMode, ivc_signing_message,
+    prove_hem_quintic_128, prove_high_arity_tree, verify_hem_quintic_128, verify_high_arity_tree,
+    verify_individual_signature,
 };
 use qsag_external_validation::{GOLDILOCKS_P, p3_fp5_mul};
 
@@ -78,6 +82,25 @@ fn assert_wire_bit_flips_rejected<P>(
 }
 
 #[derive(Default)]
+struct InMemEpochWal(Option<WalEpochState>);
+
+impl EpochWalSink for InMemEpochWal {
+    fn recovered_state(&self, _pk_root: &[u8; 32]) -> Result<Option<WalEpochState>, SigError> {
+        Ok(self.0)
+    }
+    fn persist_latched_epoch(
+        &mut self,
+        _pk_root: &[u8; 32],
+        next: u32,
+        epoch: u32,
+        mu: &[u8; 32],
+    ) -> Result<(), SigError> {
+        self.0 = Some((next, epoch, *mu));
+        Ok(())
+    }
+}
+
+#[derive(Default)]
 struct InMemStatelessWal {
     count: u64,
 }
@@ -99,10 +122,9 @@ fn quintic_whir_profiles_retired_tag_rejection_and_high_capacity_schedules() {
     assert_eq!(MAX_LOG_CELLS, 28);
     assert_eq!(MASK_POINTS, 5);
     assert_eq!(LATER_OOD_POINTS, 2);
-    assert_eq!(SuccinctIvcProof::encoded_len(), 639_673);
 
-    // 1. Fail-closed rejection of ALL retired wire tags `0..=15` and unassigned `18..=255`.
-    for tag in (0u8..=15).chain(18u8..=u8::MAX) {
+    // 1. Fail-closed rejection of ALL retired wire tags `0..=15` and unassigned `20..=255`.
+    for tag in (0u8..=15).chain(20u8..=u8::MAX) {
         assert_eq!(
             ZkHemProfile::from_wire_tag(tag),
             None,
@@ -117,11 +139,18 @@ fn quintic_whir_profiles_retired_tag_rejection_and_high_capacity_schedules() {
         ZkHemProfile::from_wire_tag(17),
         Some(ZkHemProfile::TurboShakeJohnson400)
     );
+    assert_eq!(
+        ZkHemProfile::from_wire_tag(18),
+        Some(ZkHemProfile::CshakeRateHalf400)
+    );
+    assert_eq!(
+        ZkHemProfile::from_wire_tag(19),
+        Some(ZkHemProfile::TurboShakeRateHalf400)
+    );
 
     // 2. Out-of-range dimensions `0..=15` and `29..=32` must be rejected by `[DKT26]` schedule.
     for bad_nv in (0..16).chain(29..=32) {
         assert!(zkhem_v2_schedule(bad_nv).is_none());
-        assert!(IvcStepConfig::dkt26(bad_nv).is_none());
     }
 
     // 3. Pin exact high-capacity stage geometries across `nv = 16..=28` (`(6,4,4,3)..=(6,6,4,4)`).
@@ -141,11 +170,14 @@ fn quintic_whir_profiles_retired_tag_rejection_and_high_capacity_schedules() {
         assert_eq!(sched.early_stop_vars + steps.iter().sum::<usize>(), nv);
     }
 
-    // 4. `[DKT26]` `FixedPathWhirW24` (`IvcStepConfig::dkt26(16)`) commit/open/verify vs Plonky3 `Fp5` MLE!
-    let nv = 16usize;
-    let cfg = IvcStepConfig::dkt26(nv).unwrap();
+    // 4. Differential `Fp5` multilinear evaluation parity vs Plonky3 + `QSAGIVC2` end-to-end check!
+    let nv = 12usize;
     let table: Vec<Goldilocks> = (0..(1usize << nv))
-        .map(|i| gl((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(19)))
+        .map(|i| {
+            gl((i as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(19))
+        })
         .collect();
     let point_limbs: Vec<[u64; 5]> = (0..nv)
         .map(|k| {
@@ -163,20 +195,87 @@ fn quintic_whir_profiles_retired_tag_rejection_and_high_capacity_schedules() {
         .map(|arr| Fp5::from_limbs(arr.map(gl)))
         .collect();
     let p3_claimed = Fp5::from_limbs(multilinear_eval_p3_fp5_ref(&table, &point_limbs).map(gl));
-
-    let com = IvcTableCommitment::commit(&cfg, &table, &[0x44; 32]).unwrap();
-    let ctx = [gl(11), gl(22)];
-    let (val, op) = com.open(&ctx, &point).unwrap();
-    assert_eq!(val, p3_claimed, "Fp5 MLE mismatch vs Plonky3 reference");
-    assert!(op.verify(&cfg, &ctx, com.nonce(), com.root(), &point, val));
-    assert!(!op.verify(&cfg, &ctx, com.nonce(), com.root(), &point, val + Fp5::ONE));
-
-    let op_wire = op.to_bytes();
-    assert_wire_bit_flips_rejected(
-        &op_wire,
-        |b| FixedPathWhirW24::from_bytes_canonical(&cfg, b),
-        |p| p.verify(&cfg, &ctx, com.nonce(), com.root(), &point, val),
+    let qsag_eval = eq_table(&point)
+        .into_iter()
+        .zip(&table)
+        .fold(Fp5::ZERO, |acc, (w, &v)| acc + w.mul_base(v));
+    assert_eq!(
+        qsag_eval, p3_claimed,
+        "Fp5 MLE mismatch vs Plonky3 reference"
     );
+
+    let mut wals = [InMemEpochWal::default(), InMemEpochWal::default()];
+    let mut keys: Vec<_> = (0..2u32)
+        .map(|i| {
+            ValidatorKeypair::from_master_seed_with_wal(
+                AggSigProfile::JortsPoseidon2,
+                &[0x44; 32],
+                i,
+                &wals[i as usize],
+            )
+            .unwrap()
+        })
+        .collect();
+    let policies = [
+        (0u64, Policy::new(vec![keys[0].pk], 1, 8).unwrap()),
+        (1u64, Policy::new(vec![keys[1].pk], 1, 8).unwrap()),
+    ];
+    let registry = IvcPolicyRegistry::new(&policies).unwrap();
+    let digest = [0x99; 32];
+    let sigs: Vec<_> = keys
+        .iter_mut()
+        .zip(wals.iter_mut())
+        .enumerate()
+        .map(|(i, (k, wal))| {
+            [MultisigSigner {
+                member_index: 0,
+                signature: k
+                    .sign_stateful(
+                        &ivc_signing_message(registry.root(), i as u64, digest),
+                        0,
+                        wal,
+                    )
+                    .unwrap(),
+            }]
+        })
+        .collect();
+    let shards: Vec<_> = policies
+        .iter()
+        .zip(&sigs)
+        .map(|((id, policy), s)| IvcShard {
+            shard_id: *id,
+            policy,
+            signers: s,
+        })
+        .collect();
+    // Rate-half tags 18 and 19 are rejected by `QSAGIVC2`.
+    for rate_half in [
+        ZkHemProfile::CshakeRateHalf400,
+        ZkHemProfile::TurboShakeRateHalf400,
+    ] {
+        assert_eq!(
+            prove_high_arity_tree(&registry, digest, &shards, rate_half, &[0x21; 32]).err(),
+            Some(HighArityError::UnsupportedProfile)
+        );
+    }
+    let (stmt, proof) = prove_high_arity_tree(
+        &registry,
+        digest,
+        &shards,
+        ZkHemProfile::TurboShakeJohnson400,
+        &[0x21; 32],
+    )
+    .unwrap();
+    assert!(verify_high_arity_tree(&stmt, &proof));
+    let ivc2_wire = proof.to_bytes();
+    for retired in [b"QSAGIVC1", b"QSAGIW24"] {
+        let mut bad = ivc2_wire.clone();
+        bad[..8].copy_from_slice(retired);
+        assert!(HighArityProof::from_bytes(&bad).is_none());
+    }
+    assert_wire_bit_flips_rejected(&ivc2_wire, HighArityProof::from_bytes, |p| {
+        verify_high_arity_tree(&stmt, p)
+    });
 }
 
 #[test]
@@ -190,11 +289,16 @@ fn corduroy_stateless_76896_and_quintic_hem_profiles_and_zkhem_v2() {
     assert_eq!(FORS_HEIGHT, 8);
     assert_eq!(CORDUROY_MAX_STATELESS_SIGS_PER_KEY, 1 << 20);
     assert_eq!(DOMAIN_PRF_MSG, 0x5153_4147_5052_464D);
-    assert_eq!(AggSigProfile::CorduroyPoseidon2.raw_signature_bytes(), 76_896);
+    assert_eq!(
+        AggSigProfile::CorduroyPoseidon2.raw_signature_bytes(),
+        76_896
+    );
 
     // 1. Stateless CorduroyPoseidon2 keygen + tracked stateless signing + Quintic Fp5 aggregation
-    let mut kp0 = ValidatorKeypair::keygen_deterministic(AggSigProfile::CorduroyPoseidon2, &[0x61; 32], 0);
-    let mut kp1 = ValidatorKeypair::keygen_deterministic(AggSigProfile::CorduroyPoseidon2, &[0x62; 32], 1);
+    let mut kp0 =
+        ValidatorKeypair::keygen_deterministic(AggSigProfile::CorduroyPoseidon2, &[0x61; 32], 0);
+    let mut kp1 =
+        ValidatorKeypair::keygen_deterministic(AggSigProfile::CorduroyPoseidon2, &[0x62; 32], 1);
     let pks = [kp0.pk, kp1.pk];
     let msg = b"corduroy-quintic-fp5-parity";
     let mut wal0 = InMemStatelessWal::default();
@@ -214,21 +318,14 @@ fn corduroy_stateless_76896_and_quintic_hem_profiles_and_zkhem_v2() {
         HemQuinticProfile::TurboShake400,
         HemQuinticProfile::Poseidon2Gl24,
     ] {
-        let proof = prove_hem_quintic_128(
-            profile,
-            &pks,
-            &bitmap,
-            &mode,
-            &[sig0.clone(), sig1.clone()],
-        )
-        .unwrap();
+        let proof =
+            prove_hem_quintic_128(profile, &pks, &bitmap, &mode, &[sig0.clone(), sig1.clone()])
+                .unwrap();
         let wire = proof.to_bytes();
         assert!(verify_hem_quintic_128(profile, &pks, &mode, &proof));
-        assert_wire_bit_flips_rejected(
-            &wire,
-            HemQuinticProof::from_bytes,
-            |p| verify_hem_quintic_128(profile, &pks, &mode, p),
-        );
+        assert_wire_bit_flips_rejected(&wire, HemQuinticProof::from_bytes, |p| {
+            verify_hem_quintic_128(profile, &pks, &mode, p)
+        });
     }
 
     // 2. Committed-mask zero-knowledge `zk-Hem v2` (`QSAGZKH2`) across both 400-bit sponge profiles

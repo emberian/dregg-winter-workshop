@@ -4828,6 +4828,407 @@ impl RawVulkanEngine {
         }
     }
 
+    unsafe fn record_fused_dispatch(
+        &self,
+        slot: KernelSlot,
+        constants: &[u32],
+        groups: u32,
+        base_word: usize,
+        base_scale: u32,
+    ) {
+        if groups == 0 {
+            return;
+        }
+        unsafe {
+            let kp = self.pipelines[slot.index()];
+            (self.fns.cmd_bind_pipeline)(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, kp.pipeline);
+            (self.fns.cmd_bind_descriptor_sets)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                kp.pipeline_layout,
+                0,
+                1,
+                &self.ds_3buf_abc,
+                0,
+                null(),
+            );
+            let mut pc = constants.to_vec();
+            let mut done = 0u32;
+            while done < groups {
+                let chunk = (groups - done).min(self.max_wg_x);
+                pc[base_word] = done * base_scale;
+                (self.fns.cmd_push_constants)(
+                    self.cmd_buf,
+                    kp.pipeline_layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    (pc.len() * 4) as u32,
+                    pc.as_ptr().cast(),
+                );
+                (self.fns.cmd_dispatch)(self.cmd_buf, chunk, 1, 1);
+                done += chunk;
+            }
+        }
+    }
+
+    /// Execute a multi-kernel VRAM-resident pipeline (e.g. `coset_lde -> canopy`) in a single
+    /// Vulkan command buffer submission with zero intermediate PCIe round-trips.
+    pub(crate) fn exec_fp5_fused(
+        &mut self,
+        vram_needs_bytes: [u64; 3],
+        uploads: &[&[u64]],
+        ops: &[crate::vulkan::FusedOp],
+        downloads: &mut [(usize, u64, &mut [u64])],
+    ) -> Result<(), VulkanError> {
+        use crate::AccelError;
+        use crate::vulkan::FusedOp;
+
+        let needs = vram_needs_bytes.map(|n| n.max(8));
+        for &n in &needs {
+            self.check_storage_bytes(n as usize, 1)?;
+        }
+
+        let mut upload_bytes = 0u64;
+        for u in uploads {
+            upload_bytes = upload_bytes
+                .checked_add(core::mem::size_of_val(*u) as u64)
+                .ok_or(AccelError::LengthOverflow)?;
+        }
+        let mut download_bytes = 0u64;
+        for (buf, off, dst) in downloads.iter() {
+            if *buf >= 3 {
+                return Err(AccelError::LengthOverflow.into());
+            }
+            let len = core::mem::size_of_val(*dst) as u64;
+            let end = off.checked_add(len).ok_or(AccelError::LengthOverflow)?;
+            if end > needs[*buf] {
+                return Err(AccelError::LengthOverflow.into());
+            }
+            download_bytes = download_bytes
+                .checked_add(len)
+                .ok_or(AccelError::LengthOverflow)?;
+        }
+
+        for op in ops {
+            match op {
+                FusedOp::Upload {
+                    staging_off,
+                    dst_buf,
+                    dst_off,
+                    len_bytes,
+                } => {
+                    if *dst_buf >= 3 {
+                        return Err(AccelError::LengthOverflow.into());
+                    }
+                    let s_end = staging_off
+                        .checked_add(*len_bytes)
+                        .ok_or(AccelError::LengthOverflow)?;
+                    let d_end = dst_off
+                        .checked_add(*len_bytes)
+                        .ok_or(AccelError::LengthOverflow)?;
+                    if s_end > upload_bytes || d_end > needs[*dst_buf] {
+                        return Err(AccelError::LengthOverflow.into());
+                    }
+                }
+                FusedOp::VramCopy {
+                    src_buf,
+                    src_off,
+                    dst_buf,
+                    dst_off,
+                    len_bytes,
+                } => {
+                    if *src_buf >= 3 || *dst_buf >= 3 {
+                        return Err(AccelError::LengthOverflow.into());
+                    }
+                    let s_end = src_off
+                        .checked_add(*len_bytes)
+                        .ok_or(AccelError::LengthOverflow)?;
+                    let d_end = dst_off
+                        .checked_add(*len_bytes)
+                        .ok_or(AccelError::LengthOverflow)?;
+                    if s_end > needs[*src_buf] || d_end > needs[*dst_buf] {
+                        return Err(AccelError::LengthOverflow.into());
+                    }
+                    if *src_buf == *dst_buf && src_off.abs_diff(*dst_off) < *len_bytes {
+                        return Err(AccelError::LengthOverflow.into());
+                    }
+                }
+                FusedOp::VramZero {
+                    dst_buf,
+                    dst_off,
+                    len_bytes,
+                } => {
+                    if *dst_buf >= 3 || (*dst_off & 3) != 0 || (*len_bytes & 3) != 0 {
+                        return Err(AccelError::LengthOverflow.into());
+                    }
+                    let d_end = dst_off
+                        .checked_add(*len_bytes)
+                        .ok_or(AccelError::LengthOverflow)?;
+                    if d_end > needs[*dst_buf] {
+                        return Err(AccelError::LengthOverflow.into());
+                    }
+                }
+                FusedOp::Dispatch {
+                    constants,
+                    base_word,
+                    ..
+                } => {
+                    if *base_word >= constants.len() || constants.len() > 32 {
+                        return Err(AccelError::LengthOverflow.into());
+                    }
+                }
+                FusedOp::CanonicalNtt { size, .. } => {
+                    if *size == 0
+                        || !size.is_power_of_two()
+                        || u64::from(*size).saturating_mul(8) > needs[0]
+                    {
+                        return Err(AccelError::LengthOverflow.into());
+                    }
+                }
+            }
+        }
+
+        self.run_job(|engine| {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Prev {
+                None,
+                Transfer,
+                Compute,
+            }
+            unsafe {
+                engine.ensure_vram_buffers(needs[0], needs[1], needs[2])?;
+                engine.reserve_job_staging(upload_bytes.max(download_bytes).max(8))?;
+                let mut off = 0usize;
+                for u in uploads {
+                    if !u.is_empty() {
+                        engine.write_staging_u64s(off, u);
+                        off += core::mem::size_of_val(*u);
+                    }
+                }
+                let buffers = [
+                    engine.vram_a.buffer,
+                    engine.vram_b.buffer,
+                    engine.vram_c.buffer,
+                ];
+                engine.begin_cmd()?;
+                let mut prev = Prev::None;
+                for op in ops {
+                    match op {
+                        FusedOp::Upload {
+                            staging_off,
+                            dst_buf,
+                            dst_off,
+                            len_bytes,
+                        } => {
+                            if *len_bytes == 0 {
+                                continue;
+                            }
+                            match prev {
+                                Prev::None => {}
+                                Prev::Transfer => engine.cmd_barrier(
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                ),
+                                Prev::Compute => engine.cmd_barrier(
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                ),
+                            }
+                            let copy = VkBufferCopy {
+                                src_offset: *staging_off,
+                                dst_offset: *dst_off,
+                                size: *len_bytes,
+                            };
+                            (engine.fns.cmd_copy_buffer)(
+                                engine.cmd_buf,
+                                engine.staging.buffer,
+                                buffers[*dst_buf],
+                                1,
+                                &copy,
+                            );
+                            prev = Prev::Transfer;
+                        }
+                        FusedOp::VramCopy {
+                            src_buf,
+                            src_off,
+                            dst_buf,
+                            dst_off,
+                            len_bytes,
+                        } => {
+                            if *len_bytes == 0 {
+                                continue;
+                            }
+                            match prev {
+                                Prev::None => {}
+                                Prev::Transfer => engine.cmd_barrier(
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                ),
+                                Prev::Compute => engine.cmd_barrier(
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                ),
+                            }
+                            let copy = VkBufferCopy {
+                                src_offset: *src_off,
+                                dst_offset: *dst_off,
+                                size: *len_bytes,
+                            };
+                            (engine.fns.cmd_copy_buffer)(
+                                engine.cmd_buf,
+                                buffers[*src_buf],
+                                buffers[*dst_buf],
+                                1,
+                                &copy,
+                            );
+                            prev = Prev::Transfer;
+                        }
+                        FusedOp::VramZero {
+                            dst_buf,
+                            dst_off,
+                            len_bytes,
+                        } => {
+                            if *len_bytes == 0 {
+                                continue;
+                            }
+                            match prev {
+                                Prev::None => {}
+                                Prev::Transfer => engine.cmd_barrier(
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                                ),
+                                Prev::Compute => engine.cmd_barrier(
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                                ),
+                            }
+                            (engine.fns.cmd_fill_buffer)(
+                                engine.cmd_buf,
+                                buffers[*dst_buf],
+                                *dst_off,
+                                *len_bytes,
+                                0,
+                            );
+                            prev = Prev::Transfer;
+                        }
+                        FusedOp::Dispatch {
+                            slot,
+                            constants,
+                            groups,
+                            base_word,
+                            base_scale,
+                        } => {
+                            match prev {
+                                Prev::None => {}
+                                Prev::Transfer => engine.cmd_barrier(
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                ),
+                                Prev::Compute => engine.cmd_barrier(
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                ),
+                            }
+                            engine.record_fused_dispatch(
+                                *slot,
+                                constants,
+                                *groups,
+                                *base_word,
+                                *base_scale,
+                            );
+                            prev = Prev::Compute;
+                        }
+                        FusedOp::CanonicalNtt { size, inverse } => {
+                            match prev {
+                                Prev::None => {}
+                                Prev::Transfer => engine.cmd_barrier(
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                ),
+                                Prev::Compute => engine.cmd_barrier(
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    VK_ACCESS_SHADER_WRITE_BIT,
+                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                ),
+                            }
+                            engine.record_canonical_ntt(*size, *inverse)?;
+                            prev = Prev::Compute;
+                        }
+                    }
+                }
+                // Wait for all compute writes AND earlier staging upload reads before copying
+                // results back into the shared staging buffer.
+                engine.cmd_barrier(
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT
+                        | VK_ACCESS_SHADER_WRITE_BIT
+                        | VK_ACCESS_TRANSFER_READ_BIT
+                        | VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                );
+                let mut dl_off = 0u64;
+                for (buf, vram_off, dst) in downloads.iter() {
+                    let len = core::mem::size_of_val(*dst) as u64;
+                    if len != 0 {
+                        let copy = VkBufferCopy {
+                            src_offset: *vram_off,
+                            dst_offset: dl_off,
+                            size: len,
+                        };
+                        (engine.fns.cmd_copy_buffer)(
+                            engine.cmd_buf,
+                            buffers[*buf],
+                            engine.staging.buffer,
+                            1,
+                            &copy,
+                        );
+                        dl_off += len;
+                    }
+                }
+                engine.cmd_scrub_vram(&[
+                    (buffers[0], needs[0]),
+                    (buffers[1], needs[1]),
+                    (buffers[2], needs[2]),
+                ]);
+                engine.cmd_barrier(
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_HOST_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_HOST_READ_BIT,
+                );
+                engine.submit_and_wait()?;
+                let mut dl_off = 0usize;
+                for (_, _, dst) in downloads.iter_mut() {
+                    if !dst.is_empty() {
+                        engine.read_staging_u64s(dl_off, dst);
+                        dl_off += core::mem::size_of_val(*dst);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     unsafe fn teardown_device_only(&mut self) {
         if !self.device.is_null() {
             unsafe {
@@ -5388,6 +5789,150 @@ mod tests {
             engine.settle_staging();
         }
         assert_eq!(engine.staging_residue_bytes, 0);
+    }
+
+    #[test]
+    fn fused_job_leaves_no_residue_and_rejects_bad_bounds() {
+        use crate::vulkan::FusedOp;
+
+        let Some(mut engine) = live_engine() else {
+            return;
+        };
+
+        // 1. Out-of-bounds, overlapping, unaligned, and oversized fused plans fail closed
+        //    before mutating any buffers or touching the device.
+        let muts = engine.mutation_counters.get();
+        let data = [SECRET_WORD; 16];
+        let mut out = [0u64; 16];
+        assert!(matches!(
+            engine.exec_fp5_fused(
+                [128, 128, 128],
+                &[&data],
+                &[FusedOp::Upload {
+                    staging_off: 64,
+                    dst_buf: 0,
+                    dst_off: 0,
+                    len_bytes: 128, // exceeds upload_bytes (128)
+                }],
+                &mut [],
+            ),
+            Err(VulkanError::Accel(crate::AccelError::LengthOverflow))
+        ));
+        assert!(matches!(
+            engine.exec_fp5_fused(
+                [128, 128, 128],
+                &[&data],
+                &[FusedOp::VramCopy {
+                    src_buf: 0,
+                    src_off: 0,
+                    dst_buf: 0,
+                    dst_off: 32,
+                    len_bytes: 64, // overlapping in-place copy
+                }],
+                &mut [],
+            ),
+            Err(VulkanError::Accel(crate::AccelError::LengthOverflow))
+        ));
+        assert!(matches!(
+            engine.exec_fp5_fused(
+                [128, 128, 128],
+                &[&data],
+                &[FusedOp::VramZero {
+                    dst_buf: 1,
+                    dst_off: 2, // not 4-byte aligned
+                    len_bytes: 8,
+                }],
+                &mut [],
+            ),
+            Err(VulkanError::Accel(crate::AccelError::LengthOverflow))
+        ));
+        assert!(matches!(
+            engine.exec_fp5_fused([engine.max_storage_range + 8, 8, 8], &[&data], &[], &mut [],),
+            Err(VulkanError::BufferExceedsMaxStorageRange { .. })
+        ));
+        assert_eq!(engine.mutation_counters.get(), muts);
+
+        // 2. Successful fused copy/zero pipeline leaves ZERO residue in staging and all 3 VRAM buffers.
+        let ops = [
+            FusedOp::Upload {
+                staging_off: 0,
+                dst_buf: 2,
+                dst_off: 0,
+                len_bytes: 128,
+            },
+            FusedOp::VramCopy {
+                src_buf: 2,
+                src_off: 0,
+                dst_buf: 0,
+                dst_off: 0,
+                len_bytes: 128,
+            },
+            FusedOp::VramCopy {
+                src_buf: 0,
+                src_off: 0,
+                dst_buf: 1,
+                dst_off: 0,
+                len_bytes: 128,
+            },
+        ];
+        engine
+            .exec_fp5_fused([128, 128, 128], &[&data], &ops, &mut [(1, 0, &mut out)])
+            .expect("fused transfer job");
+        assert_eq!(out, data);
+        assert_eq!(engine.staging_residue_bytes, 0);
+        assert!(staging_words(&engine, 16).iter().all(|&w| w == 0));
+        for buf in [
+            engine.vram_a.buffer,
+            engine.vram_b.buffer,
+            engine.vram_c.buffer,
+        ] {
+            let mut seen = [u64::MAX; 16];
+            unsafe {
+                engine.begin_cmd().expect("begin");
+                let copy = VkBufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: 128,
+                };
+                (engine.fns.cmd_copy_buffer)(engine.cmd_buf, buf, engine.staging.buffer, 1, &copy);
+                engine.cmd_barrier(
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_HOST_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_HOST_READ_BIT,
+                );
+                engine.submit_and_wait().expect("readback");
+                engine.read_staging_u64s(0, &mut seen);
+            }
+            assert!(
+                seen.iter().all(|&w| w == 0),
+                "VRAM buffer kept fused job data"
+            );
+        }
+
+        // 3. Injected submit/wait failures preserve caller outputs and scrub staging once idle.
+        for point in [
+            FaultPoint::BeginCmd,
+            FaultPoint::QueueSubmit,
+            FaultPoint::FenceWait,
+        ] {
+            let mut sentinel = [0x1122_3344_5566_7788u64; 16];
+            inject(&engine, point, VK_ERROR_OUT_OF_HOST_MEMORY);
+            assert!(
+                engine
+                    .exec_fp5_fused(
+                        [128, 128, 128],
+                        &[&data],
+                        &ops,
+                        &mut [(1, 0, &mut sentinel)]
+                    )
+                    .is_err()
+            );
+            assert_eq!(sentinel, [0x1122_3344_5566_7788u64; 16]);
+            assert_eq!(engine.exec_state, EngineExecState::Ready);
+            assert_eq!(engine.staging_residue_bytes, 0);
+            assert!(staging_words(&engine, 16).iter().all(|&w| w == 0));
+        }
     }
 
     #[test]

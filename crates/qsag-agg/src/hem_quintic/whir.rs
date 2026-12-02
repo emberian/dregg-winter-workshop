@@ -9,6 +9,10 @@ use crate::zk_hem::v2::hash::{CanopyTree, verify_canopy};
 enum Codeword {
     Base(Vec<F>),
     Extension(Vec<E>),
+    #[cfg(feature = "vulkan")]
+    BaseWords(Vec<[u64; 1]>),
+    #[cfg(feature = "vulkan")]
+    ExtensionWords(Vec<[u64; 5]>),
 }
 
 impl Codeword {
@@ -27,6 +31,20 @@ impl Codeword {
                     *chunk = v[j + t * dims.fibers].to_le_bytes();
                 }
             }
+            #[cfg(feature = "vulkan")]
+            Self::BaseWords(v) => {
+                debug_assert_eq!(dst.len(), 8 * arity);
+                for (t, chunk) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    *chunk = F::from_u64_reduced(v[j + t * dims.fibers][0]).to_le_bytes();
+                }
+            }
+            #[cfg(feature = "vulkan")]
+            Self::ExtensionWords(v) => {
+                debug_assert_eq!(dst.len(), 40 * arity);
+                for (t, chunk) in dst.as_chunks_mut::<40>().0.iter_mut().enumerate() {
+                    *chunk = E(v[j + t * dims.fibers].map(F::from_u64_reduced)).to_le_bytes();
+                }
+            }
         }
     }
 
@@ -35,6 +53,10 @@ impl Codeword {
             * match self {
                 Self::Base(_) => 8,
                 Self::Extension(_) => 40,
+                #[cfg(feature = "vulkan")]
+                Self::BaseWords(_) => 8,
+                #[cfg(feature = "vulkan")]
+                Self::ExtensionWords(_) => 40,
             };
         let mut bytes = vec![0u8; width];
         self.write_symbols_into(dims, j, &mut bytes);
@@ -47,37 +69,12 @@ struct Oracle<const N: usize> {
     tree: CanopyTree<N>,
 }
 
-fn commit<const N: usize>(
+fn commit_cpu<const N: usize>(
     hash: impl Hash<N>,
     stage: usize,
     d: &pcs::StageDims,
     code: Codeword,
-    #[cfg(feature = "vulkan")] gpu: Option<&qsag_accel::vulkan::VulkanFp5Session<'_>>,
-) -> Result<Oracle<N>, Error> {
-    #[cfg(feature = "vulkan")]
-    if let Some(gpu) = gpu {
-        use crate::vulkan::{base_words, ext_words, tree};
-        let tree = match &code {
-            Codeword::Base(v) => tree(
-                gpu,
-                hash,
-                hash.gpu_profile(),
-                stage as u8,
-                d.arity(),
-                &base_words(v),
-            ),
-            Codeword::Extension(v) => tree(
-                gpu,
-                hash,
-                hash.gpu_profile(),
-                stage as u8,
-                d.arity(),
-                &ext_words(v),
-            ),
-        }
-        .map_err(Error::Vulkan)?;
-        return Ok(Oracle { code, tree });
-    }
+) -> Oracle<N> {
     let mut leaves = vec![[0; N]; d.fibers];
     let width = d.arity() * if stage == 0 { 8 } else { 40 };
     pcs::par_chunks_mut(&mut leaves, |off, part| {
@@ -97,10 +94,10 @@ fn commit<const N: usize>(
             pos += take;
         }
     });
-    Ok(Oracle {
+    Oracle {
         code,
         tree: CanopyTree::build(hash, stage as u8, leaves),
-    })
+    }
 }
 
 fn decode_fiber_into(stage: usize, mut raw: &[u8], out: &mut [E]) -> Option<()> {
@@ -172,6 +169,7 @@ fn check<const N: usize, H: Hash<N> + Send + Sync + 'static>(
     let q = idx.len();
     let arity = d.arity();
     let width = arity * if stage == 0 { 8 } else { 40 };
+    #[cfg_attr(not(feature = "std"), allow(unused_variables))]
     let sym_offset = payload_arc.len().checked_sub(input.len())?;
     let (split, end) = {
         let _p = crate::profile::span("hqm2_opening_bounds");
@@ -440,22 +438,37 @@ pub(super) fn prove<const N: usize>(
     let coeffs = crate::pcs::hypercube_to_monomial_coeffs(rows.as_flattened());
     let d0 = st.dims[0];
     #[cfg(feature = "vulkan")]
-    let encoded = match gpu {
+    let mut oracle = match gpu {
         Some(gpu) => {
-            crate::vulkan::encode_base(gpu, &coeffs, d0.log_domain).map_err(Error::Vulkan)?
+            let (code, tree) = crate::vulkan::commit_base_words(
+                gpu,
+                hash,
+                &coeffs,
+                d0.log_domain,
+                hash.gpu_profile(),
+                0,
+                d0.arity(),
+            )
+            .map_err(Error::Vulkan)?;
+            Oracle {
+                code: Codeword::BaseWords(code),
+                tree,
+            }
         }
-        None => pcs::encode_base(&coeffs, d0.log_domain),
+        None => commit_cpu(
+            hash,
+            0,
+            &d0,
+            Codeword::Base(pcs::encode_base(&coeffs, d0.log_domain)),
+        ),
     };
     #[cfg(not(feature = "vulkan"))]
-    let encoded = pcs::encode_base(&coeffs, d0.log_domain);
-    let mut oracle = commit(
+    let mut oracle = commit_cpu(
         hash,
         0,
         &d0,
-        Codeword::Base(encoded),
-        #[cfg(feature = "vulkan")]
-        gpu,
-    )?;
+        Codeword::Base(pcs::encode_base(&coeffs, d0.log_domain)),
+    );
     let root = oracle.tree.root();
     let mut out = root.to_vec();
     st.transcript.absorb(b"ROOT", &root);
@@ -477,21 +490,38 @@ pub(super) fn prove<const N: usize>(
     drop(coeffs);
     for (i, d) in st.dims.iter().enumerate().skip(1) {
         #[cfg(feature = "vulkan")]
-        let encoded = match gpu {
-            Some(gpu) => crate::vulkan::encode_ext(gpu, &poly, d.log_domain, F::NON_RESIDUE)
-                .map_err(Error::Vulkan)?,
-            None => pcs::encode_ext(&poly, d.log_domain),
+        let next = match gpu {
+            Some(gpu) => {
+                let (code, tree) = crate::vulkan::commit_ext_words(
+                    gpu,
+                    hash,
+                    &poly,
+                    d.log_domain,
+                    F::NON_RESIDUE,
+                    hash.gpu_profile(),
+                    i as u8,
+                    d.arity(),
+                )
+                .map_err(Error::Vulkan)?;
+                Oracle {
+                    code: Codeword::ExtensionWords(code),
+                    tree,
+                }
+            }
+            None => commit_cpu(
+                hash,
+                i,
+                d,
+                Codeword::Extension(pcs::encode_ext(&poly, d.log_domain)),
+            ),
         };
         #[cfg(not(feature = "vulkan"))]
-        let encoded = pcs::encode_ext(&poly, d.log_domain);
-        let next = commit(
+        let next = commit_cpu(
             hash,
             i,
             d,
-            Codeword::Extension(encoded),
-            #[cfg(feature = "vulkan")]
-            gpu,
-        )?;
+            Codeword::Extension(pcs::encode_ext(&poly, d.log_domain)),
+        );
         let root = next.tree.root();
         out.extend_from_slice(&root);
         ch.absorb(b"ROOT", &root);

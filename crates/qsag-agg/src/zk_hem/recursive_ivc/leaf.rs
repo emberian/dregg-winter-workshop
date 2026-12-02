@@ -24,7 +24,7 @@ pub struct IvcPolicyRegistry {
 }
 impl IvcPolicyRegistry {
     pub const POLICY_DEPTH: usize = COMMITTEE.depth;
-    /// Signature slots per default leaf. Multiple leaves can cover the entire member tree.
+    /// Maximum signers per shard submission group; multiple groups can cover the entire member tree.
     pub const MAX_SIGNERS_PER_SHARD: usize = COMMITTEE.capacity;
     pub fn new(entries: &[(u64, Policy)]) -> Option<Self> {
         Self::with_committee(COMMITTEE, entries)
@@ -129,7 +129,8 @@ impl Witness {
             path: [[F::ZERO; 7]; 64],
         }
     }
-    pub fn new(
+    #[cfg(test)]
+    pub(super) fn new(
         reg: &IvcPolicyRegistry,
         stmt: &IvcSubtreeStatement,
         s: &IvcShard<'_>,
@@ -159,37 +160,16 @@ impl Witness {
         })
     }
 }
-pub(super) fn populate(
-    cs: &mut ConstraintSystem,
-    cfg: &IvcStepConfig,
-    stmt: &IvcSubtreeStatement,
-    w: &Witness,
-) {
-    let s: Vec<Lc> = stmt
-        .public_inputs()
-        .iter()
-        .map(|&v| cs.public_input(v).into())
-        .collect();
-    let dummy =
-        r1cs::Claim::from_acc(&r1cs::Acc::dummy(cfg.log_cells)).digest(&mut Native::default());
-    let acc: [Lc; 7] = dummy.map(|v| cs.public_input(v).into());
-    for (x, y) in acc.iter().zip(dummy) {
-        cs.enforce_equal(x, &Lc::constant(y));
-    }
-    populate_signature(cs, &s, w);
-}
-
 pub(super) fn populate_signature(cs: &mut ConstraintSystem, s: &[Lc], w: &Witness) {
     for x in s[..8].iter().chain(&s[10..15]).chain(&s[23..]) {
         bits(cs, x, 32);
     }
     let bitmap: Vec<_> = s[15..23].iter().flat_map(|x| bits(cs, x, 32)).collect();
-    tree::add64(
+    gadgets::add64(
         cs,
         &s[8..10],
         &[Lc::constant(F::ONE), Lc::zero()],
         &s[10..12],
-        false,
     );
     let addr = w.address.map(|v| Backend::alloc(cs, v));
     let mut tr = Duplex::new();

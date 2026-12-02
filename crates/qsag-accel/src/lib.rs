@@ -780,8 +780,7 @@ pub trait AcceleratorBackend: Send + Sync {
         merkle_layer_poseidon2_canopy_at_cpu(children, tree_key, start_node_idx, out_parents)
     }
 
-    /// Fixed-tweak `Poseidon2` Weighted Jive Merkle compression (`1` permutation), matching
-    /// `qsag_agg::zk_hem::recursive_ivc::matrix::compress`.
+    /// Fixed-tweak `Poseidon2` Weighted Jive Merkle compression (`1` permutation).
     fn try_merkle_layer_poseidon2_fixed_tweak(
         &self,
         children: &[[u64; 4]],

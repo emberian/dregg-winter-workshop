@@ -1,82 +1,101 @@
-# HemQuintic128 (`QSAGHQM2`) & Regional Hierarchy (`QSAGHEM\x04`) — Canonical Release Profile (`codegen-units = 1`)
+# HemQuintic128 (`QSAGHQM2`), Regional Hierarchy (`QSAGHEM\x04`) & Vulkan Performance — Canonical Release Profile (`codegen-units = 1`)
 
-Run the workloads below from the repository root on the Linux x86_64 reference server (`AMD EPYC-Milan`, 16 cores / 32 threads) with the pinned toolchain and the workspace release profile. Cargo sets `opt-level = 3`, `lto = "thin"` and `codegen-units = 1`. Use these settings without environment overrides so the benchmark keeps the code-generation configuration used for the release constant-time screen. That screen applies to the audited binaries and kernels. [Cargo profile](../Cargo.toml) · [Constant-time evidence](SECURITY_AND_CT_PROOFS.md#constant-time-screen-of-the-current-release-archives)
+Run the workloads below from the repository root with the pinned toolchain and the workspace release profile. Cargo sets `opt-level = 3`, `lto = "thin"`, and `codegen-units = 1`. Use these settings without environment overrides so the benchmark keeps the code-generation configuration used for the release constant-time screen. [Cargo profile](../Cargo.toml) · [Constant-time evidence](SECURITY_AND_CT_PROOFS.md#constant-time-screen-of-the-current-release-archives)
 
-**Status.** Every table here is dated and predates later prover changes: the recursive IVC geometry
-and subnet merging (`9ccfcc2f`, `6d18f2d9`, 2026-11-25), the resident Vulkan `Fp5` sumcheck and
-Ring-LPN seeds (`60473d0e`), and the high-arity `QSAGIVC2` aggregator (`42d1f697`, 2026-11-28), which
-has no measurement here at all. Treat the numbers as superseded until each table is re-measured at a
-named commit. New numbers are compared against these and against our own alternatives (CPU against
-GPU, one hash profile against another), not against external systems.
+## Ethereum Beam Chain verification & regional hierarchy (`QSAGHEM\x04`)
 
-## Reference x86_64 server measurements
-
-Measured on `2026-11-23` on `AMD EPYC-Milan` (16 cores / 32 hardware threads, `Linux 6.12.107 x86_64`, `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, canonical workspace `--release` profile `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `16 GiB` memory cap, shared multi-tenant host load average `~22–29`). The CLI reports proof size and elapsed prove/verify time for eight signatures on one message (`4.40 s` prove = `4,400 ms`). The Beam harness measures the first subnet separately, then proves and verifies the full hierarchy against a prepared registry (`3-of-4 BftShamirJorts` DVT signing ran in `2.44 ms`, `4,172 B`). Its timings exclude key generation and signing.
-
-| Public committee (`TurboShake400`) | Active / registered | Raw signatures (B) | Proof (B) | Prove (ms) | Verify (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Jorts, shared message | 8 / 8 | 34,624 | 392,971 | 4,400 | 19.49 |
+Measured on `2026-12-01` (runtime AVX2/AVX-512/NEON SIMD 12-round TurboSHAKE256 + 24-round cSHAKE256, zero-copy verification) on an idle `Intel Core i9-12900` (16 P-threads + 8 E-threads, 24 hardware threads, `Linux x86_64`, `rustc 1.99.1`, canonical `--release` profile, `24 GiB` memory limit, host load average `3.77 -> 4.27` during `mock_ethereum_beam`, zero competing CPU workloads). Both Beam hierarchy workloads verify well under the `8.0 ms` multi-core target (`4.02 ms` and `3.57 ms`; an earlier quiet-host run at `load 1.89` measured `4.13 ms` and `3.22 ms`; `3-of-4 BftShamirJorts` DVT signing ran in `0.87 ms`, `4,172 B`). Timings exclude key generation and signing.
 
 | Beam workload (`TurboShake400`) | Shards | Signers | Hierarchy wire (B) | vs ML-DSA-44 (×) | Subnet 0 prove (ms) | Joint prove (ms) | Verify, all workers (ms) | Verify, one worker (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 × 32 Jorts | 4 | 128 | 2,072,874 | 0.15 | 15,384.3 | 60,995.1 | 32.42 | 69.00 |
-| 16 Jorts + 2 Corduroy | 2 | 18 | 978,020 | 0.04 | 9,383.4 | 23,870.8 | 21.58 | 34.52 |
+| 4 × 32 Jorts | 4 | 128 | 2,072,874 | 0.15 | 7,348.5 | 27,678.1 | **4.02** | 16.93 |
+| 16 Jorts + 2 Corduroy | 2 | 18 | 978,020 | 0.04 | 3,630.0 | 10,724.3 | **3.57** | 9.12 |
 
 ```sh
-cargo run --locked --release -p qsag-cli --example succinct_k_to_1_aggregation -- --signers 8
 cargo run --locked --release -p qsag-agg --example mock_ethereum_beam
+cargo run --locked --release -p qsag-cli --example succinct_k_to_1_aggregation -- --signers 8
 ```
 
-The 32 B registry root identifies the prepared policies. The `wire` column counts the full encoded hierarchy, including the child evidence checked by a fresh verifier. [CLI fixture](../crates/qsag-cli/examples/succinct_k_to_1_aggregation.rs) · [Beam measurements](../crates/qsag-agg/examples/mock_ethereum_beam.rs)
+The 32 B registry root identifies the prepared policies. The `wire` column counts the full encoded hierarchy, including the child evidence checked by a fresh verifier. [Beam measurements](../crates/qsag-agg/examples/mock_ethereum_beam.rs) · [CLI fixture](../crates/qsag-cli/examples/succinct_k_to_1_aggregation.rs)
 
-## Binary IVC (`QSAGIVC1`)
+### Historical pre-SIMD x86_64 baseline (`2026-11-23`)
 
-The production codec fixes `SuccinctIvcProof::encoded_len()` at 639,673 B. The first test below checks this size and prints the circuit census. The second exercises the canonical parser's length and tag checks. The opt-in third test builds and verifies trees through depth three with a smaller diagnostic schedule. Its elapsed times apply only to that schedule. [Recursive IVC tests](../crates/qsag-agg/src/zk_hem/recursive_ivc/tests.rs)
+Prior to the runtime SIMD TurboSHAKE/cSHAKE kernels and zero-copy verifier passes (`2026-11-23`, `AMD EPYC-Milan` 16 cores / 32 threads, `Linux 6.12.107 x86_64`, `rustc 1.99.1`, `16 GiB` cap, shared host load average `~22–29`), the same workloads measured:
+
+| Historical baseline (`TurboShake400`) | Shards | Signers | Wire (B) | Prove / Joint prove (ms) | Verify, all workers (ms) | Verify, one worker (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CLI: 8/8 Jorts, shared message | 1 | 8 | 392,971 | 4,400 | 19.49 | — |
+| Beam: 4 × 32 Jorts | 4 | 128 | 2,072,874 | 60,995.1 | 32.42 | 69.00 |
+| Beam: 16 Jorts + 2 Corduroy | 2 | 18 | 978,020 | 23,870.8 | 21.58 | 34.52 |
+
+## High-arity committee aggregation (`QSAGIVC2`)
+
+`QSAGIVC2` (`prove_high_arity_tree` / `verify_high_arity_tree`) replaces the retired binary recursive `QSAGIVC1` format. It stacks up to 131,072 distinct `(shard, signer)` leaf assignments (79,432 rows each) into one table and opens a single Johnson-radius WHIR commitment (`Profile::CshakeJohnson400` or `Profile::TurboShakeJohnson400`) with a 42-byte public roster record per shard (`350,127 B` at 2 shards, `477,147 B` at 16 shards, `585,707 B` at 64 shards, `761,549 B` at 256 shards).
 
 ```sh
-cargo test --locked --release -p qsag-agg --lib zk_hem::recursive_ivc::tests::two_child_step_census -- --exact --nocapture
-cargo test --locked --release -p qsag-agg --lib zk_hem::recursive_ivc::tests::tooth_succinct_ivc_proof_rejects_nonzero_profile_tag_and_wrong_length -- --exact
-cargo test --locked --release -p qsag-agg --lib zk_hem::recursive_ivc::tests::recursive_tree_depths -- --exact --ignored --nocapture
+cargo test --locked --release -p qsag-agg --lib high_arity_batch_timings -- --ignored --nocapture
 ```
 
-The [scaling report](QUORUM_AND_CONSENSUS_SCALING.md) gives sparse committee vectors and binary-tree sizes.
+See [high_arity_ivc.rs](../crates/qsag-agg/src/zk_hem/recursive_ivc/high_arity_ivc.rs) and the [scaling report](QUORUM_AND_CONSENSUS_SCALING.md) for full batch timings and sparse committee sizing.
 
-## Radeon RX 6750 XT proof and kernel timings
+## Radeon RX 6750 XT Vulkan VRAM-resident `coset_lde -> canopy` & prover timings
 
-The 2026-11-27 Vulkan measurements below preceded the integration of the wide seed stream and the current recursive committee relation. The release prover ran on an Intel Core i9-12900 with an AMD Radeon RX 6750 XT (RADV NAVI22, Mesa 24.2.8, Vulkan 1.3.289), Linux 6.11.0-29-generic and rustc 1.99.1. Both paths used the same inputs and prover coins under a 12 GiB host memory limit. Each GPU proof matched the CPU serialization byte for byte and passed the ordinary verifier. The explicit Vulkan paths recorded zero CPU fallbacks. A subsequent release check with the integrated seed stream reproduced identical CPU and GPU bytes for both public profiles, both zero-knowledge profiles and the 639,673-byte recursive root. The recursive proof verified with zero CPU fallbacks.
+Measured on `2026-12-01` on an `Intel Core i9-12900` (24 hardware threads) with an `AMD Radeon RX 6750 XT` (12 GB VRAM, `RADV NAVI22`, Mesa `24.2.8`, Vulkan `1.3.289`, `24 GiB` host memory limit). All 10 embedded SPIR-V compute pipelines report Wave32 (`subgroup_size = 32`), `0` scratch bytes, and `0` spilled VGPRs/SGPRs under `VK_KHR_pipeline_executable_properties`. (AMDVLK defaults to Wave64 on `BatchKeccakF1600` and is therefore rejected by the Wave32 audit gate in `VulkanSpirvBackend::try_new_audited()`; the loader automatically negotiates Mesa RADV.) Staging allocations select `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` memory (excluding `DEVICE_UNCACHED_BIT_AMD`) to avoid uncached PCIe readback bottlenecks.
 
-Proof time includes host arithmetic, transfers and GPU execution. Key generation, signing, device initialization, serialization comparison and verification were outside the timers. The zk-Hem v2 and IVC shapes were prepared in advance. The HemQuintic and zk-Hem v2 rows give the median wall time for each backend across three trials. The IVC row is one full CPU/GPU pair. Speedup is CPU time divided by GPU time.
+### VRAM-resident `coset_lde -> canopy` fusion
 
-| Prover and workload | Hash profile | Proof (B) | CPU (ms) | CPU + RX 6750 XT (ms) | Speedup |
-| --- | --- | ---: | ---: | ---: | ---: |
-| HemQuintic128, 1 Jorts signer | TurboShake400 | 308,531 | 362.849131 | 297.952538 | 1.22× |
-| HemQuintic128, 1 Jorts signer | Poseidon2Gl24 | 321,381 | 839.314469 | 383.345850 | 2.19× |
-| HemQuintic128, 8 Jorts signers | TurboShake400 | 390,171 | 2,362.787596 | 2,047.012092 | 1.15× |
-| HemQuintic128, 8 Jorts signers | Poseidon2Gl24 | 416,205 | 3,395.274132 | 2,155.440756 | 1.58× |
-| zk-Hem v2, 1,024 S-box/product pairs | CshakeJohnson400 | 263,544 | 137.599934 | 135.137503 | 1.02× |
-| zk-Hem v2, 1,024 S-box/product pairs | TurboShakeJohnson400 | 261,994 | 124.619629 | 124.845565 | 1.00× |
-| zk-Hem v2, 16,384 S-box/product pairs | CshakeJohnson400 | 263,874 | 184.800014 | 209.302548 | 0.88× |
-| zk-Hem v2, 16,384 S-box/product pairs | TurboShakeJohnson400 | 265,374 | 160.168216 | 177.703715 | 0.90× |
-| Recursive IVC, two Jorts committees | Poseidon2Gl24 | 639,673 | 124,729.711327 | 107,235.098220 | 1.16× |
+`VulkanFp5Session::coset_lde_and_canopy` (single codeword, `L = 1` or `L = 5`) and `VulkanFp5Session::coset_lde_stage0_and_canopy` (zk-Hem v2 Stage-0 base `z_code` + quintic mask `r_code` + `TurboShake400Canopy`) keep the entire codeword in `DEVICE_LOCAL` VRAM between `Fp5CosetLde`/`GoldilocksNtt` and `Poseidon2Gl24Merkle`/`TurboShake400Canopy` inside one `RawVulkanEngine::exec_fp5_fused` command-buffer submission, eliminating 100% of the intermediate PCIe codeword download/re-upload round-trip (`16 MiB` at `L=1, n=2²¹`; `20 MiB` at `L=5, n=2¹⁹`; `8.6 MiB` on `ZkStage0, n=2²⁰`). For `L = 5`, `Fp5CosetLde` scatters limbs into `vram_b`, which is copied to `vram_a` via an on-device VRAM-to-VRAM `vkCmdCopyBuffer` before Canopy hashing. Every fused submission scrubs all used VRAM ranges in-command-buffer, wipes host staging on exit, and supports audited `ExecutionReceipt` attestation covering both primary and secondary kernel pins. Interactive resident sumchecks and WHIR coefficient folds (`fp5_resident.rs`) also pipeline adjacent round folds and reductions to eliminate redundant zero-output fence waits.
 
-HemQuintic uses a shared message. The v2 relation chains a seventh-power S-box and a multiplication at each step. Its parity test also covers a lookup helper commitment, forward/inverse quintic NTT and three CWYZ fiber folds checked against the scalar oracle. The IVC measurement uses the production DKT26 schedule at 2²³ cells and a 639,673-byte root proof. [HemQuintic workloads](../crates/qsag-agg/src/hem_quintic/tests.rs) · [v2 workloads](../crates/qsag-agg/src/zk_hem/v2/protocol.rs) · [IVC workload](../crates/qsag-agg/src/zk_hem/recursive_ivc/tests.rs)
+| Fused VRAM pipeline (`vulkan_vram_lde_canopy`, RX 6750 XT RADV, 5-trial median) | Codeword PCIe eliminated | Unfused GPU (ms) | Fused VRAM GPU (ms) | Fusion speedup | Host load avg |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `L = 1, n = 2²¹`, arity 64, `HemTurbo` | 16 MiB (2 → 1 submit) | 31.31 | **29.61** | **1.06×** | 7.57, 3.52, 3.47 (warm run; 1.27× at load 1.34) |
+| `L = 1, n = 2²¹`, arity 64, `HemGl24` | 16 MiB (2 → 1 submit) | 54.36 | **43.27** | **1.26×** | 7.57, 3.52, 3.47 (warm run; 1.33× at load 1.34) |
+| `L = 5, n = 2¹⁹`, arity 32, `ZkExtension` (Turbo) | 20 MiB (2 → 1 submit) | 30.10 | **23.43** | **1.29×** | 7.57, 3.52, 3.47 (warm run) |
+| `ZkStage0, n = 2²⁰`, arity 64 (`z` + `r` + Canopy, Turbo) | 8.6 MiB (3 → 1 submit) | 21.99 | **20.39** | **1.08×** | 7.57, 3.52, 3.47 (warm run; 1.57× at load 1.34) |
 
-The standalone benchmark timed one invocation per backend. The five active kernels below matched their CPU references. The proof paths and planted-fault audit also exercise five quintic and Canopy kernels. RADV reported 32-thread subgroups, zero scratch and zero spilled registers across the ten pipelines. Each planted mutation caused a hardware mismatch and a rejected pin. [Kernel benchmark](../crates/qsag-accel/examples/rdna2_vulkan_bench.rs) · [Planted-fault audit](../crates/qsag-accel/tests/vulkan_planted_fault_audit.rs)
+### End-to-end prover parity and wall time (`HemQuintic128` & `zk-Hem v2`)
+
+Every GPU proof matched its CPU serialization byte for byte (`cpu.to_bytes() == gpu.to_bytes()`), passed the ordinary verifier, and recorded `0` CPU fallbacks. Proof time includes host arithmetic, transfers, and GPU execution; keygen, signing, device setup, and verification are excluded.
+
+| Prover and workload | Hash profile | Proof (B) | CPU (ms) | CPU + RX 6750 XT (ms) | Speedup | Host load avg |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| HemQuintic128, 1 Jorts signer (fused) | TurboShake400 | 308,531 | 281.54 | **249.95** | **1.13×** | 4.27 (0 competing jobs) |
+| HemQuintic128, 1 Jorts signer (fused) | Poseidon2Gl24 | 321,381 | 758.98 | **317.20** | **2.39×** | 4.27 (0 competing jobs) |
+| HemQuintic128, 8 Jorts signers (fused) | TurboShake400 | 390,171 | 1,816.98 | **1,805.33** | 1.01× | 4.27 (0 competing jobs) |
+| HemQuintic128, 8 Jorts signers (fused) | Poseidon2Gl24 | 416,205 | 2,987.44 | **1,866.41** | **1.60×** | 4.27 (0 competing jobs) |
+| zk-Hem v2, 16,384 pairs (fused) | CshakeJohnson400 | 263,674 | 161.82 | 191.71 | 0.84× | 4.27 (0 competing jobs; 2.54× under CPU contention) |
+| zk-Hem v2, 16,384 pairs (fused) | TurboShakeJohnson400 | 266,224 | 155.08 | 212.09 | 0.73× | 4.27 (0 competing jobs; 2.21× under CPU contention) |
+| zk-Hem v2, 16,384 pairs (fused) | CshakeRateHalf400 | 333,424 | 193.80 | 203.52 | 0.95× | 4.27 (0 competing jobs; 1.78× under CPU contention) |
+| zk-Hem v2, 16,384 pairs (fused) | TurboShakeRateHalf400 | 333,924 | 190.05 | 195.24 | 0.97× | 4.27 (0 competing jobs; 1.46× under CPU contention) |
+| zk-Hem v2, 16,384 pairs (fused, 3-trial med.) | CshakeJohnson400 | 263,674 | 578.79 | 227.95 | **2.54×** | 30.38–31.93 (shared-host CPU contention; GPU 0% contended) |
+| zk-Hem v2, 16,384 pairs (fused, 3-trial med.) | TurboShakeJohnson400 | 266,224 | 381.54 | 172.31 | **2.21×** | 30.38–31.93 (shared-host CPU contention; GPU 0% contended) |
+| zk-Hem v2, 16,384 pairs (fused, 3-trial med.) | CshakeRateHalf400 | 333,424 | 321.65 | 180.83 | **1.78×** | 30.38–31.93 (shared-host CPU contention; GPU 0% contended) |
+| zk-Hem v2, 16,384 pairs (fused, 3-trial med.) | TurboShakeRateHalf400 | 333,924 | 346.85 | 238.10 | **1.46×** | 30.38–31.93 (shared-host CPU contention; GPU 0% contended) |
+
+Note on `zk-Hem v2` phase breakdown (`QSAG_PROFILE=1`, `16,384` pairs): the fused GPU commitment phases themselves are significantly faster than CPU (Stage-0 lookup `commit`: `25.4–28.3 ms` CPU vs `8.4–9.3 ms` GPU = `~3.0×`; Stage-1+2 extension `encode + merkle`: `~40–45 ms` CPU vs `~6–11 ms` GPU), while at small `16,384`-step traces interactive sumcheck fence latency represents a larger share of total wall time. Under shared-host CPU contention (`load ~30`), offloading LDE/Canopy/sumchecks to the uncontended RX 6750 XT yields `1.5×–2.5×` end-to-end speedups even at `16,384` steps.
+
+### Standalone RDNA2 kernel benchmark (`rdna2_vulkan_bench`)
+
+Measured on `2026-12-01` on `Intel Core i9-12900` + `AMD Radeon RX 6750 XT (RADV NAVI22)` (`0` competing CPU workloads, `0` CPU fallbacks, 100% bit-exact GPU == CPU + keyed receipt verified):
 
 | Kernel and workload | CPU (ms) | RX 6750 XT (ms) | Speedup |
 | --- | ---: | ---: | ---: |
-| Poseidon2-12, 262,144 permutations | 1,111.49 | 14.20 | 78.27× |
-| Keccak-f[1600], 262,144 permutations | 34.56 | 18.43 | 1.88× |
-| Goldilocks NTT, 2²⁰ points | 34.84 | 8.10 | 4.30× |
-| Poseidon2-12 Merkle tree, 2²⁰ leaves | 4,466.55 | 41.78 | 106.91× |
-| BDOZ GF(2¹²⁸) dot product, 262,144 pairs | 0.88 | 6.32 | 0.14× |
+| Poseidon2-12, 262,144 permutations | 726.30 | 13.65 | **53.2×** |
+| Keccak-f[1600], 262,144 permutations | 32.43 | 13.88 | **2.3×** |
+| Goldilocks NTT, 2²⁰ points | 24.01 | 7.04 | **3.4×** |
+| Poseidon2-12 Merkle tree, 2²⁰ leaves | 2,940.28 | 39.29 | **74.8×** |
+| BDOZ GF(2¹²⁸) dot product, 262,144 pairs | 0.98 | 5.59 | 0.2× |
 
-With the `vulkan` feature, create an audited backend with `VulkanSpirvBackend::try_new_audited()` and call `fp5_session()` on it. Pass the session to `prove_hem_quintic_128_with_vulkan`, `zk_hem::v2::protocol::prove_with_vulkan` or `IvcTreeStepRelation::prove_with_vulkan`. All five limb transforms share one upload and download, and a Canopy stays in device memory from its leaves through the top node. The new push-constant blocks occupy 32–64 bytes. [Vulkan session API](../crates/qsag-accel/src/vulkan/fp5.rs)
+### Reproducing the Vulkan tests and benchmarks
+
+With the `vulkan` feature, create an audited backend with `VulkanSpirvBackend::try_new_audited()` and call `fp5_session()` on it. Pass the session to `prove_hem_quintic_128_with_vulkan` or `zk_hem::v2::protocol::prove_with_vulkan`. [Vulkan session API](../crates/qsag-accel/src/vulkan/fp5.rs) · [VRAM LDE→Canopy tests](../crates/qsag-accel/tests/vulkan_vram_lde_canopy.rs) · [Planted-fault audit](../crates/qsag-accel/tests/vulkan_planted_fault_audit.rs) · [Kernel benchmark](../crates/qsag-accel/examples/rdna2_vulkan_bench.rs)
 
 ```sh
 mkdir -p target/vulkan-tmp
 export TMPDIR="$PWD/target/vulkan-tmp"
-cargo test --release -p qsag-agg --features vulkan --lib vulkan_wire_parity -- --ignored --nocapture --test-threads=1
-cargo test --release -p qsag-accel --all-features --test vulkan_planted_fault_audit -- --nocapture
-cargo run --release -p qsag-accel --features vulkan --example rdna2_vulkan_bench
+cargo test --locked --release -p qsag-accel --features std --test vulkan_vram_lde_canopy -- --ignored --nocapture --test-threads=1
+cargo test --locked --release -p qsag-accel --all-features --test vulkan_planted_fault_audit -- --nocapture
+cargo test --locked --release -p qsag-agg --features vulkan --lib vulkan_wire_parity_hqm2 -- --ignored --nocapture --test-threads=1
+cargo test --locked --release -p qsag-agg --features vulkan --lib vulkan_wire_parity_zkh2 -- --ignored --nocapture --test-threads=1
+cargo run --locked --release -p qsag-accel --features std --example rdna2_vulkan_bench
 ```

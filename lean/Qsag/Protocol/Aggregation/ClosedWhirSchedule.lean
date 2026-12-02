@@ -4434,7 +4434,7 @@ public section
 namespace Qsag.ClosedWhir
 #export_eqns stageDepth whirSuccinctRootsOf whirQueries commitRoundIdx
 #verify_constructive filter_range_length_qsum combineClaim_eq_eval qsum_mul_mod_eq qsum_mul_div_mod_eq qsum_any_le_mul qsum_good_digits_le
-#export_eqns whirVerdict whirCheckStages stageFoldRun sumcheckRun
+#export_eqns whirVerdict whirCheckStages stageFoldRun stageFoldRunAux sumcheckRun
 #export_eqns combineClaim allStageQueries stageQueries whirTable
 end Qsag.ClosedWhir
 end

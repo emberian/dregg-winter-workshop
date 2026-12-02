@@ -4,7 +4,7 @@
 //! - [`blind_vc`]: Anonymous selective-disclosure credentials over `v2`.
 //! - [`multisig`]: Threshold/quorum `JortsPoseidon2` multisignatures over `v2`.
 //! - [`capability`]: Batched delegated capability verification over `v2`.
-//! - [`recursive_ivc`]: `[DKT26]` `< 2^{-128}` QROM binary recursive IVC (`QSAGIVC1`).
+//! - [`recursive_ivc`]: `[DKT26]` `< 2^{-128}` QROM high-arity committee aggregation (`QSAGIVC2`).
 //! - [`bounds`]: Exact integer `MilliBits` proximity & QROM security calculator primitives.
 
 #[cfg(any(test, feature = "std"))]

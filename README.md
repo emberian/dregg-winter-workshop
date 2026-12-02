@@ -4,18 +4,18 @@
 
 **Post-quantum threshold signing, signature aggregation and key migration.** Custodians share a signing key, change the quorum that can use it, and compress committee signatures into one publicly verifiable proof.
 
-**Cut-the-Hash** evaluates four secret hash-oracle families inside MPC and builds the public Merkle layers in the clear. **Hem** proves signature verification with sumcheck and Johnson-radius WHIR over the quintic Goldilocks field. A regional verifier can check each committee against a prepared policy registry. A contiguous binary tree of Jorts committees is checked by one recursive proof of 639,673 B.
+**Cut-the-Hash** evaluates four secret hash-oracle families inside MPC and builds the public Merkle layers in the clear. **Hem** proves signature verification with sumcheck and Johnson-radius WHIR over the quintic Goldilocks field. A regional verifier can check each committee against a prepared policy registry. A contiguous batch of completed Jorts committees is checked by one high-arity commit-and-open proof (`QSAGIVC2`) over stacked or interleaved witness tables.
 
 [Results and demos](#performance-and-scaling) · [How it works](#how-it-works) · [Try it](#quickstart) · [Cut-the-Hash](paper/cut-the-hash.typ) · [Quintic Hem](paper/quintic-hem.typ) · [Assurance boundaries](ASSURANCE.md)
 
 QSAG is a research prototype without an external audit. Applications supply their own consensus and settlement rules. The papers and crate security specifications state the assumptions behind the cryptographic claims.
 
 The target is post-quantum signature aggregation proved end to end:
-- the Hem row AIR and the recursive `IvcTreeStepRelation` written in Lean, with soundness theorems;
+- the Hem row AIR and the committee-aggregation leaf relation written in Lean, with soundness theorems;
 - both emitted as pinned descriptors that the Rust prover loads;
 - a refinement from the Rust verifier to the Lean acceptance predicate.
 
-Today both constraint systems are written in Rust (`crates/qsag-agg/src/hem_quintic/rows.rs`, `crates/qsag-agg/src/zk_hem/recursive_ivc/tree.rs`), and Lean has a model of the Rust AIR. [`crates/qsag-agg/SECURITY.md`](crates/qsag-agg/SECURITY.md) says which claims rest on a paper argument and Rust regressions.
+Today both constraint systems are written in Rust (`crates/qsag-agg/src/hem_quintic/rows.rs`, `crates/qsag-agg/src/zk_hem/recursive_ivc/leaf.rs`), and Lean has a model of the Rust AIR. [`crates/qsag-agg/SECURITY.md`](crates/qsag-agg/SECURITY.md) says which claims rest on a paper argument and Rust regressions.
 
 ## Performance and scaling
 
@@ -23,18 +23,22 @@ Today both constraint systems are written in Rust (`crates/qsag-agg/src/hem_quin
 | --- | --- | ---: |
 | Public `QSAGHQM2` | Four keys, three active, `HemQuinticProfile::TurboShake400` | 360,391 B |
 | Public `QSAGHQM2` | Same keys, bitmap and message, `HemQuinticProfile::Poseidon2Gl24` | 381,661 B |
-| Recursive `QSAGIVC1` | Contiguous Jorts committees, fixed `[DKT26]` relation, tag `0x00` | 639,673 B |
+| High-arity `QSAGIVC2` | 2 / 16 / 64 / 256 one-signer Jorts committees, `TurboShakeJohnson400` | 350,127–761,549 B |
 
-All three sizes are pinned by tests. A regional aggregate includes one proof per committee. The recursive root stays the same size as the tree grows. Its default leaf checks up to 64 signatures among 256 member positions. Within one committee a merge counts the union of signer bitmaps. A merge across adjacent committees adds the signer totals after checking completion. [Public vectors](crates/qsag-agg/src/hem_quintic/tests.rs) · [Recursive verifier](crates/qsag-agg/src/zk_hem/recursive_ivc/)
+The two `QSAGHQM2` sizes are pinned by deterministic wire-vector tests, and the `QSAGIVC2` range comes from measured release batches in `high_arity_batch_timings` (2 shards: 350,127 B; 16 shards: 477,147 B; 64 shards: 585,707 B; 256 shards: 761,549 B). A regional aggregate includes one proof per committee. `QSAGIVC2` commits up to 131,072 distinct `(shard, signer)` leaf assignments (79,432 rows each) into one stacked or interleaved table with one Johnson-radius WHIR opening and a 42-byte public roster record per shard. Overlapping signer groups for the same shard deduplicate via bitmap union; adjacent complete shards merge with checked signer totals. [Public vectors](crates/qsag-agg/src/hem_quintic/tests.rs) · [High-arity verifier](crates/qsag-agg/src/zk_hem/recursive_ivc/high_arity_ivc.rs)
 
 Signing and verification measurements reported in [Cut-the-Hash](paper/cut-the-hash.typ), which names the machine for each (AMD Zen 5 and EPYC-Milan).
 
 | Operation | Result |
 | --- | --- |
 | Prepared Jorts threshold signature, 2-of-3 | 1.0 ms in memory; 81 ms over a simulated WAN |
-| Prepared BFT Shamir Jorts signature, 3-of-4 | 2.44 ms, 4,172 B |
+| Prepared BFT Shamir Jorts signature, 3-of-4 | 0.87 ms on i9-12900 (2.44 ms on Zen 5), 4,172 B |
 | Pooled blinded MAC check (`OtMesh`, active Beaver sacrifice), 3 parties | 31 µs online; 4.04 ms amortized offline refill |
 | Compact1122, verify 1,200 votes | 1.23 s on one core; 158–187 ms on eight threads |
+| Ethereum Beam regional verify (`QSAGHEM\x04`, i9-12900, `< 8.0 ms` target) | **4.02 ms** (`4 × 32` Jorts, 128 signers); **3.57 ms** (`16` Jorts + `2` Corduroy) |
+| Radeon RX 6750 XT Vulkan VRAM-resident `coset_lde -> canopy` | **1.06×–1.29×** fused kernel speedup (`1` submit); **2.39×** 1-signer `Poseidon2Gl24` proving (`0` CPU fallbacks) |
+
+See [Performance and GPU benchmarks](docs/PERFORMANCE.md) for full Beam verification, `QSAGIVC2` batch scaling, and Radeon RX 6750 XT VRAM-resident Vulkan timings and reproduction commands.
 
 ## How it works
 
@@ -60,8 +64,8 @@ For **SLH-DSA (FIPS 205)**, the public assembler uses the standard wire format. 
 All three proof formats use $\mathbb F_{p^5} = \mathbb F_p[X]/(X^5-3)$ with $p=2^{64}-2^{32}+1$.
 
 - **Public committees.** `prove_hem_quintic_128` and `verify_hem_quintic_128` use 50-byte TurboSHAKE256 or seven-limb Poseidon2-GL-w24 Canopy digests. All 138 non-S-box trace columns are pinned to canonical zero on inactive slots. `prove_hierarchical_hem_prepared` and `verify_hierarchical_hem_prepared` compose the proofs against a `PreparedPolicyRegistry` (`QSAGHEM\x04`).
-- **Private statements.** zk-Hem v2 uses fresh Stage-0 tree nonces and leaf salts, with joint masking for LogUp lookups. Its single-prover and split-share encodings are `QSAGZKH2` and `QSAGZKS2`. For all 13 table sizes from $2^{16}$ to $2^{28}$ cells, Lean checks rational error budgets below $2^{-128}$ at $Q\le 2^{64}$. The rate-half encodings (tags 18–19) run Stage 0 at a Johnson-radius query budget that a Lean certificate checks ([SECURITY.md §2.3.1](crates/qsag-agg/SECURITY.md)). Applying those budgets to a verifier requires the protocol reduction, its schedule premises and the ideal-hash assumptions.
-- **Recursive roots.** `prove_ivc_tree` and `verify_ivc_tree` use `IvcTreeStepRelation` to check two child WHIR openings and fold their public-matrix claims with a degree-two sumcheck. [Binary IVC](crates/qsag-agg/src/zk_hem/recursive_ivc.rs)
+- **Private statements.** zk-Hem v2 uses fresh Stage-0 tree nonces and leaf salts, with joint masking for LogUp lookups. Its single-prover and split-share encodings are `QSAGZKH2` and `QSAGZKS2` across wire tags 16–17 (`Johnson400`) and 18–19 (`RateHalfJohnson`). For all 13 deployed table sizes from $2^{16}$ to $2^{28}$ cells, Lean constructively inhabits full-width `SeededScheduleCert` (tags 16–17, width `10,544` bits, `ZkHemV2JohnsonCert.lean`) and `WhirScheduleCert` (tags 18–19, width `20,240` bits, `ZkHemV2RateHalfCert.lean`), discharging whole-schedule succinct QROM soundness strictly below $2^{-128}$ at $Q\le 2^{64}$ in `Top/ClosedProtocolReductions.lean` ([SECURITY.md §2.3.1](crates/qsag-agg/SECURITY.md)). Applying those theorems to the Rust verifier still carries Merkle root consistency, Merkle collision-bound, extraction-bridge, and ideal-hash assumptions.
+- **High-arity committee batches.** `prove_high_arity_tree` and `verify_high_arity_tree` (`QSAGIVC2`, replacing the retired `QSAGIVC1` binary recursive format) stack up to 131,072 distinct `(shard, signer)` leaf assignments into one table, reduce them with native row, cubic instance-power, and column sumchecks, and open one Johnson-radius WHIR proof (`Profile::CshakeJohnson400` tag 16 or `Profile::TurboShakeJohnson400` tag 17; rate-half tags 18–19 and retired `QSAGIVC1` prefixes are rejected). [High-arity committee aggregation](crates/qsag-agg/src/zk_hem/recursive_ivc/high_arity_ivc.rs)
 
 ## Quickstart
 
@@ -102,7 +106,7 @@ For a public committee proof, `qsag verify-agg --public committee.json --in mess
 
 ## Verification
 
-Lean mechanizes multi-hop signing reductions conditional on `SigningPrimitiveBounds`. For aggregation, the protocol and extractor theorems carry schedule and oracle hypotheses. The 86 extracted definitions of `qsag-whir-verified` cover selected field, decoding, counting and proof-payload operations. The outer Rust verifier drives the transcript and authenticates Merkle openings. [Aggregation security](crates/qsag-agg/SECURITY.md) · [Migration security](crates/qsag-migrate/SECURITY.md)
+Lean mechanizes multi-hop signing reductions conditional on `SigningPrimitiveBounds`. For `zk-Hem v2` aggregation (tags 16–19 across all 13 deployed sizes `2^16..2^28`), Lean constructively discharges the full-width WHIR schedule certificates (`SeededScheduleCert` / `WhirScheduleCert`, `0 sorry`, `0 Classical.choice`), while retaining Merkle root-consistency, collision-bound, extractor-bridge, and ideal-hash assumptions (and the legacy `nv = 24` scalar schedule reduction still takes `WhirScheduleCert` as a hypothesis). The 86 extracted definitions of `qsag-whir-verified` cover selected field, decoding, counting and proof-payload operations. The outer Rust verifier drives the transcript and authenticates Merkle openings. [Aggregation security](crates/qsag-agg/SECURITY.md) · [Migration security](crates/qsag-migrate/SECURITY.md)
 
 The standalone hardware repository contains the silicon and FPGA designs and their signoff evidence. [qsag-chip](https://github.com/emberian/qsag-chip)
 
@@ -111,7 +115,7 @@ The standalone hardware repository contains the silicon and FPGA designs and the
 | Crates / directory | Contents |
 | --- | --- |
 | `qsag-core`, `qsag-quorum`, `qsag-fts` | Hash-based signatures, MPC engines, quorum switching, hardware anchors, few-time votes |
-| `qsag-agg`, `qsag-accel`, `qsag-asm` | Hem / `HemQuintic128` / `zk-Hem v2` / `QSAGIVC1` / `QSAGIVC2`, RX 6750 XT Vulkan measurements, SIMD and ISA-level assembly evidence |
+| `qsag-agg`, `qsag-accel`, `qsag-asm` | Hem / `HemQuintic128` / `zk-Hem v2` / `QSAGIVC2`, RX 6750 XT Vulkan measurements, SIMD and ISA-level assembly evidence |
 | `qsag-hd`, `qsag-addr`, `qsag-policy`, `qsag-cred`, `qsag-migrate` | Wallet, capability, credential, and 19-kind migration crates |
 | `qsag-cli` | CLI (`qsag`) and runnable examples; `scripts/sync_dregg_sig.py` keeps the standalone `dregg-sig` export in sync |
 | `lean/`, `aeneas/`, `validation/`, `fuzz/` | Protocol proofs; Aeneas extractions of Rust code, replayed in CI by `lake comparator` across six Lean kernels; differential tests against independent upstream crates (`fips205`, `fips204`, …) and fuzz harnesses |

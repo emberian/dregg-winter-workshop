@@ -1,11 +1,11 @@
 //! Shared R1CS and native Goldilocks wire gadgets for [`super`] (`recursive_ivc`).
 //!
-//! Every comparison and bit-decomposition gadget synthesizes a fixed constraint shape
+//! Every bit-decomposition and arithmetic gadget synthesizes a fixed constraint shape
 //! independent of witness values; values choose only wire assignments.
 
 use alloc::vec::Vec;
 
-use crate::field::{GOLDILOCKS_PRIME, Goldilocks as F};
+use crate::field::Goldilocks as F;
 use crate::zk_hem::relation::{ConstraintSystem, Lc};
 
 #[inline]
@@ -58,15 +58,11 @@ pub(crate) trait Backend {
     fn equal(&mut self, a: &Self::W, b: &Self::W);
     /// One row `a * b = c` without a fresh product variable.
     fn product(&mut self, a: &Self::W, b: &Self::W, c: &Self::W);
-    fn pin(&mut self, v: Self::W) -> Self::W {
-        let out = self.alloc(self.value(&v));
-        self.equal(&out, &v);
-        out
-    }
 }
 
 #[derive(Default)]
 pub(crate) struct Native {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) failed: bool,
 }
 
@@ -86,9 +82,6 @@ impl Backend for Native {
     }
     fn product(&mut self, a: &F, b: &F, c: &F) {
         self.failed |= a.const_mul(*b) != *c;
-    }
-    fn pin(&mut self, v: F) -> F {
-        v
     }
 }
 
@@ -150,40 +143,6 @@ pub(crate) fn bits_canonical_u64<B: Backend>(b: &mut B, value: &B::W) -> [B::W; 
         .unwrap_or_else(|_| unreachable!("bits(..., 64) always returns 64 wires"))
 }
 
-pub(crate) fn equal_bit<B: Backend>(b: &mut B, a: &B::W, c: &B::W) -> B::W {
-    let d = a.minus(c);
-    let v = b.value(&d);
-    let eq = b.alloc(if v == F::ZERO { F::ONE } else { F::ZERO });
-    let inv = b.alloc(v.inv_or_zero());
-    b.product(&d, &eq, &B::W::constant(F::ZERO));
-    b.product(&d, &inv, &B::W::constant(F::ONE).minus(&eq));
-    eq
-}
-
-/// `0 <= v <= max` as integers, with a bitwise comparison to the public bound.
-fn bounded<B: Backend>(b: &mut B, v: &B::W, max: u64) {
-    let n = (64 - max.leading_zeros()) as usize;
-    assert!(n < 64);
-    let binary = bits(b, v, n);
-    let mut prefix = B::W::constant(F::ONE);
-    let mut first = true;
-    for i in (0..n).rev() {
-        if max & ((1u64 << (i + 1)) - 1) == (1u64 << (i + 1)) - 1 {
-            break;
-        }
-        if (max >> i) & 1 == 1 {
-            prefix = if first {
-                binary[i].clone()
-            } else {
-                b.mul(&prefix, &binary[i])
-            };
-            first = false;
-        } else {
-            b.product(&prefix, &binary[i], &B::W::constant(F::ZERO));
-        }
-    }
-}
-
 pub(crate) fn select<B: Backend>(b: &mut B, bit: &B::W, yes: &B::W, no: &B::W) -> B::W {
     let delta = yes.minus(no);
     let out = b.alloc(b.value(no) + b.value(bit).const_mul(b.value(&delta)));
@@ -191,34 +150,14 @@ pub(crate) fn select<B: Backend>(b: &mut B, bit: &B::W, yes: &B::W, no: &B::W) -
     out
 }
 
-/// Canonical integer remainder of a uniform field challenge; quotient and remainder bounds
-/// exclude modular wrap (`<= ceil(p / divisor)` preimages per remainder).
-pub(super) fn remainder<B: Backend>(b: &mut B, word: &B::W, divisor: u64) -> B::W {
-    if divisor.is_power_of_two() {
-        let binary = bits(b, word, 64);
-        return binary[..divisor.trailing_zeros() as usize]
-            .iter()
-            .enumerate()
-            .fold(B::W::constant(F::ZERO), |a, (i, bit)| {
-                a.plus(&bit.scale(f(1u64 << i)))
-            });
-    }
-    let raw = b.value(word).to_canonical_u64();
-    let q = b.alloc(f(raw / divisor));
-    let r = b.alloc(f(raw % divisor));
-    let max = (GOLDILOCKS_PRIME - 1) / divisor;
-    bounded(b, &q, max);
-    let n = (64 - (divisor - 1).leading_zeros()) as usize;
-    bits(b, &r, n);
-    let at_max = equal_bit(b, &q, &B::W::constant(f(max)));
-    let tail = (GOLDILOCKS_PRIME - 1) % divisor;
-    let bound = B::W::constant(f(divisor - 1)).minus(&at_max.scale(f(divisor - 1 - tail)));
-    let slack = b.alloc(f(b
-        .value(&bound)
-        .to_canonical_u64()
-        .saturating_sub(raw % divisor)));
-    bits(b, &slack, n);
-    b.equal(&r.plus(&slack), &bound);
-    b.equal(word, &q.scale(f(divisor)).plus(&r));
-    r
+/// Checked 64-bit addition over two little-endian 32-bit limbs (`a + v == out`).
+pub(super) fn add64<B: Backend>(b: &mut B, a: &[B::W], v: &[B::W], out: &[B::W]) {
+    let one = B::W::constant(F::ONE);
+    let z = B::W::constant(F::ZERO);
+    let radix = f(1 << 32);
+    let lo = a[0].plus(&v[0]);
+    let carry = b.alloc(f(b.value(&lo).to_canonical_u64() >> 32));
+    b.product(&carry, &one.minus(&carry), &z);
+    b.equal(&lo, &out[0].plus(&carry.scale(radix)));
+    b.equal(&a[1].plus(&v[1]).plus(&carry), &out[1]);
 }
