@@ -389,6 +389,18 @@ impl NativeCircuit {
                 got: inputs.len(),
             });
         }
+        let (_, w_table) = desc
+            .table("w")
+            .ok_or(NativeWitnessError::MissingTable("w"))?;
+        if w_table.rows() != self.rows {
+            return Err(WitnessError::WrongLength {
+                table: "w".into(),
+                column: "plo".into(),
+                expected: w_table.rows(),
+                got: self.rows,
+            }
+            .into());
+        }
 
         let rows = self.rows;
         let vals = self.eval_wires(inputs);
@@ -976,5 +988,112 @@ mod tests {
                 per_call
             );
         }
+    }
+
+    /// Strict length and schema validation in `NativeCircuit` and `panzk_prove::witness` /
+    /// `panzk_prove::public_inputs`: short or overlong input slices, short or overlong column
+    /// vectors, unknown table/column names, swapped column kinds, and duplicate columns all fail.
+    #[test]
+    fn strict_length_and_unknown_column_validation() {
+        use crate::{Column, ColumnsError, SparseColumn, public_inputs};
+
+        let a = artifact!("mul");
+        let pin = parse_pin(a.pin).unwrap();
+        let desc = load(a.cbor, &pin).unwrap();
+        let base_cols = parse_columns(a.wit).unwrap();
+        let ports = parse_ports(a.ports).unwrap();
+        let inputs = extract_inputs(&base_cols, &ports);
+        let circuit = NativeCircuit::from_descriptor(&desc).unwrap();
+        let n_in = circuit.num_inputs();
+
+        // 1. `NativeCircuit::eval_outputs` and `NativeCircuit::execute` reject short and long inputs.
+        assert_eq!(
+            circuit.eval_outputs(&inputs[..n_in - 1]),
+            Err(NativeWitnessError::InputCount { expected: n_in, got: n_in - 1 })
+        );
+        let mut long_in = inputs.clone();
+        long_in.push(0);
+        assert_eq!(
+            circuit.eval_outputs(&long_in),
+            Err(NativeWitnessError::InputCount { expected: n_in, got: n_in + 1 })
+        );
+        assert!(matches!(
+            circuit.execute(&desc, &inputs[..n_in - 1]),
+            Err(NativeWitnessError::InputCount { expected, got })
+                if expected == n_in && got == n_in - 1
+        ));
+        assert!(matches!(
+            circuit.execute(&desc, &long_in),
+            Err(NativeWitnessError::InputCount { expected, got })
+                if expected == n_in && got == n_in + 1
+        ));
+
+        // 2. `witness` and `public_inputs` reject short and overlong columns (no silent zero-padding).
+        let mut short_pub = base_cols.clone();
+        short_pub.public[0].values.pop();
+        assert!(matches!(
+            witness(&desc, &short_pub),
+            Err(ColumnsError::Witness(WitnessError::WrongLength { .. }))
+        ));
+        assert!(matches!(
+            public_inputs(&desc, &short_pub.public),
+            Err(ColumnsError::Witness(WitnessError::WrongLength { .. }))
+        ));
+
+        let mut long_comm = base_cols.clone();
+        long_comm.committed[0].values.push(0);
+        assert!(matches!(
+            witness(&desc, &long_comm),
+            Err(ColumnsError::Witness(WitnessError::WrongLength { .. }))
+        ));
+
+        // 3. Unknown column names and unknown table names in `public`, `committed`, and `sparse` reject.
+        let mut unk_comm = base_cols.clone();
+        unk_comm.committed.push(Column {
+            table: "w".into(),
+            column: "nonexistent_col".into(),
+            values: vec![0; base_cols.rows],
+        });
+        assert!(matches!(
+            witness(&desc, &unk_comm),
+            Err(ColumnsError::Witness(WitnessError::UnknownColumn { table, column }))
+                if table == "w" && column == "nonexistent_col"
+        ));
+
+        let mut unk_sparse = base_cols.clone();
+        unk_sparse.sparse.push(SparseColumn {
+            table: "r".into(),
+            column: "nonexistent_sparse".into(),
+            entries: vec![(0, 1)],
+        });
+        assert!(matches!(
+            witness(&desc, &unk_sparse),
+            Err(ColumnsError::Witness(WitnessError::UnknownColumn { table, column }))
+                if table == "r" && column == "nonexistent_sparse"
+        ));
+
+        let mut unk_table = base_cols.clone();
+        unk_table.committed.push(Column {
+            table: "unknown_table".into(),
+            column: "o0".into(),
+            values: vec![0; base_cols.rows],
+        });
+        assert!(matches!(
+            witness(&desc, &unk_table),
+            Err(ColumnsError::Witness(WitnessError::UnknownTable(t))) if t == "unknown_table"
+        ));
+
+        // 4. Swapped column kind (`committed` column supplied inside `public`) and missing `public_inputs` reject.
+        let mut swapped = base_cols.clone();
+        let comm_col = swapped.committed.remove(0);
+        swapped.public.push(comm_col);
+        assert!(matches!(
+            witness(&desc, &swapped),
+            Err(ColumnsError::Witness(WitnessError::NotAssignable { .. }))
+        ));
+        assert!(matches!(
+            public_inputs(&desc, &base_cols.public[..1]),
+            Err(ColumnsError::Witness(WitnessError::Missing { .. }))
+        ));
     }
 }

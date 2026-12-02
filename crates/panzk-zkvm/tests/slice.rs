@@ -133,12 +133,12 @@ fn any_payload_is_accepted() {
     }
 }
 
-/// Tooth: a 64-byte payload whose second compression starts from the initial value instead of
+/// Falsifier: a 64-byte payload whose second compression starts from the initial value instead of
 /// the first compression's output. Both compressions are honest for their own inputs, the memory
 /// holds the second one's output as the digest, and the program accepts it. Only the copies of
 /// the second block's `H_in` from the first block's `H_out` see the break.
 #[test]
-fn tooth_broken_chain() {
+fn falsifier_broken_chain() {
     for backend in BACKENDS {
         let (system, _, msg) = setup_k(8, backend);
         let blocks = pad(&msg.payload);
@@ -205,11 +205,11 @@ fn the_prover_refuses_runs_that_do_not_fit() {
     }
 }
 
-/// Tooth: a message with the wrong magic, proved with the program's wires of the honest message.
+/// Falsifier: a message with the wrong magic, proved with the program's wires of the honest message.
 /// The memory holds the forged magic; only the wiring of that response variable to its cycle
 /// sees the difference.
 #[test]
-fn tooth_wrong_magic() {
+fn falsifier_wrong_magic() {
     for backend in BACKENDS {
         let (system, stmt, msg) = setup(backend);
         let forged = Message { magic: MAGIC ^ (1 << 40), ..msg.clone() };
@@ -232,10 +232,10 @@ fn tooth_wrong_magic() {
     }
 }
 
-/// Tooth: the program's run on a wrong magic, with its result wires overwritten to claim `0`.
+/// Falsifier: the program's run on a wrong magic, with its result wires overwritten to claim `0`.
 /// Every copy and constant holds; the gates that compute the result do not.
 #[test]
-fn tooth_forged_result() {
+fn falsifier_forged_result() {
     for backend in BACKENDS {
         let (system, stmt, msg) = setup(backend);
         let forged = Message { magic: MAGIC ^ 1, ..msg.clone() };
@@ -257,11 +257,11 @@ fn tooth_forged_result() {
     }
 }
 
-/// Tooth: a payload that does not hash to the public digest. The compression is of the real
+/// Falsifier: a payload that does not hash to the public digest. The compression is of the real
 /// payload, so the call writes the real digest; the forged trace then has the program's four
 /// loads return the public digest instead of what was written.
 #[test]
-fn tooth_stale_digest_reads() {
+fn falsifier_stale_digest_reads() {
     for backend in BACKENDS {
         let (system, stmt, msg) = setup(backend);
         let mut forged = msg.clone();
@@ -294,10 +294,10 @@ fn tooth_stale_digest_reads() {
     }
 }
 
-/// Tooth: the call hashes something other than the payload in memory. Without the wiring of the
+/// Falsifier: the call hashes something other than the payload in memory. Without the wiring of the
 /// message schedule to the call's reads, the compression is of an unrelated block.
 #[test]
-fn tooth_call_hashes_another_block() {
+fn falsifier_call_hashes_another_block() {
     for backend in BACKENDS {
         let (system, stmt, msg) = setup(backend);
         // Memory holds a different payload; the compression (and so the digest) is of the original.
@@ -325,9 +325,9 @@ fn tooth_call_hashes_another_block() {
     }
 }
 
-/// Tooth: a flipped coefficient of the opening.
+/// Falsifier: a flipped coefficient of the opening.
 #[test]
-fn tooth_tampered_opening() {
+fn falsifier_tampered_opening() {
     for backend in BACKENDS {
         let (system, stmt, msg) = setup(backend);
         let mut proof = system.prove(&stmt, &msg, [7; 32]).unwrap();
@@ -352,7 +352,7 @@ fn the_lowered_table_computes_the_gates_wires() {
 /// `C` form changed (here a gate's constant flipped) has the right counts and parses, and the
 /// system refuses it.
 #[test]
-fn tooth_lowered_table_from_another_program() {
+fn rejects_lowered_table_from_another_program() {
     let gates = include_str!("../artifacts/sha_msg.gates");
     let lowered = include_str!("../artifacts/sha_msg.xorand");
     System::new(panzk_zkvm::program::Shape::new(4), gates, Backend::XorAnd, Some(lowered)).unwrap();

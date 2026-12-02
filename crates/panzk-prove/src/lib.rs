@@ -327,12 +327,54 @@ pub enum ColumnsError {
         row: usize,
         value: u64,
     },
+    /// A `(table, column)` was supplied more than once in [`Columns`] or `public`.
+    DuplicateColumn {
+        table: String,
+        column: String,
+    },
 }
 
 impl From<WitnessError> for ColumnsError {
     fn from(e: WitnessError) -> Self {
         Self::Witness(e)
     }
+}
+
+fn validate_column_target<'d>(
+    desc: &'d PiopDescriptor,
+    table: &str,
+    column: &str,
+    expected_kind: ColumnKind,
+    seen: &mut std::collections::BTreeSet<(String, String)>,
+) -> Result<usize, ColumnsError> {
+    if is_fixed(table, column) {
+        return Err(WitnessError::NotAssignable {
+            table: table.into(),
+            column: column.into(),
+        }
+        .into());
+    }
+    let (_, t) = desc
+        .table(table)
+        .ok_or_else(|| WitnessError::UnknownTable(table.into()))?;
+    let (_, col) = t.column(column).ok_or_else(|| WitnessError::UnknownColumn {
+        table: table.into(),
+        column: column.into(),
+    })?;
+    if col.kind() != expected_kind {
+        return Err(WitnessError::NotAssignable {
+            table: table.into(),
+            column: column.into(),
+        }
+        .into());
+    }
+    if !seen.insert((table.into(), column.into())) {
+        return Err(ColumnsError::DuplicateColumn {
+            table: table.into(),
+            column: column.into(),
+        });
+    }
+    Ok(t.rows())
 }
 
 /// The prover's assignment: every public and committed column of the file, each sparse column
@@ -352,16 +394,29 @@ pub fn witness<'d>(
             table: gate_rows,
         });
     }
+    let mut seen = std::collections::BTreeSet::new();
     let mut w = Witness::new(desc);
-    for c in columns.public.iter().chain(&columns.committed) {
+    for (c, kind) in columns
+        .public
+        .iter()
+        .map(|c| (c, ColumnKind::Public))
+        .chain(columns.committed.iter().map(|c| (c, ColumnKind::Committed)))
+    {
+        let expected_rows = validate_column_target(desc, &c.table, &c.column, kind, &mut seen)?;
+        if c.values.len() != expected_rows {
+            return Err(WitnessError::WrongLength {
+                table: c.table.clone(),
+                column: c.column.clone(),
+                expected: expected_rows,
+                got: c.values.len(),
+            }
+            .into());
+        }
         w.set(&c.table, &c.column, fps(c)?)?;
     }
     for c in &columns.sparse {
-        let rows = desc
-            .table(&c.table)
-            .ok_or_else(|| WitnessError::UnknownTable(c.table.clone()))?
-            .1
-            .rows();
+        let rows =
+            validate_column_target(desc, &c.table, &c.column, ColumnKind::Committed, &mut seen)?;
         let mut values = vec![Fp::new(0); rows];
         for &(row, v) in &c.entries {
             *values.get_mut(row).ok_or_else(|| ColumnsError::SparseRow {
@@ -397,14 +452,38 @@ pub fn witness<'d>(
     Ok(w)
 }
 
-/// The verifier's public columns. Every value must be canonical (`< P`).
+/// The verifier's public columns. Every value must be canonical (`< P`), and every first-phase
+/// public column of `desc` must be supplied with exact length.
 pub fn public_inputs<'d>(
     desc: &'d PiopDescriptor,
     public: &[Column],
 ) -> Result<PublicInputs<'d>, ColumnsError> {
+    let mut seen = std::collections::BTreeSet::new();
     let mut p = PublicInputs::new(desc);
     for c in public {
+        let expected_rows =
+            validate_column_target(desc, &c.table, &c.column, ColumnKind::Public, &mut seen)?;
+        if c.values.len() != expected_rows {
+            return Err(WitnessError::WrongLength {
+                table: c.table.clone(),
+                column: c.column.clone(),
+                expected: expected_rows,
+                got: c.values.len(),
+            }
+            .into());
+        }
         p.set(&c.table, &c.column, fps(c)?)?;
+    }
+    for t in desc.tables() {
+        for c in t.columns() {
+            if c.kind() == ColumnKind::Public && !c.second_phase() && p.get(t.name(), c.name()).is_none() {
+                return Err(WitnessError::Missing {
+                    table: t.name().into(),
+                    column: c.name().into(),
+                }
+                .into());
+            }
+        }
     }
     Ok(p)
 }
