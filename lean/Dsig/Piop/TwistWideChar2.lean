@@ -30,6 +30,7 @@ Over any field with `1 + 1 = 0` these are equivalent to `Accepts` and `ClaimsHol
 -/
 import Dsig.Piop.TwistWideEndToEnd
 import Dsig.Piop.TwistEndToEndChar2
+import Dsig.Piop.TwistInterp
 
 namespace Dsig.Piop.Twist
 
@@ -119,7 +120,7 @@ def wclaimRs (u : List R) : R :=
 def claim1Rs (u : List R) : R :=
   add (add (mul one (we I P u 0)) (mul (gch I u) (add (we I P u 1) (we I P u 2)))) (wclaimRs I P u)
 def run1Rs (u : List R) : Option R :=
-  scRunNodes node (fun pref => P.main (u.take I.a1 ++ pref)) (mainDegW I.cs) [] (claim1Rs I P u)
+  scRunRust node (fun pref => P.main (u.take I.a1 ++ pref)) (mainDegW I.cs) [] (claim1Rs I P u)
     (pt1 I u)
 /-- `linear`: the fold over the one-hot columns of `wide_coefficients` times the digit
 evaluation. -/
@@ -138,7 +139,7 @@ def claim2Rs (u : List R) : R :=
   (List.range (nwide I.cs)).foldl (fun a p => add a (mul (zch I u p) (oL I P u p)))
     (add (valE I P u) (mleRs I.init (xa I u)))
 def run2Rs (u : List R) : Option R :=
-  scRunNodes node (fun pref => P.cycle (u.take I.az ++ pref)) (fun _ => max (I.cs.length + 2) 3) []
+  scRunRust node (fun pref => P.cycle (u.take I.az ++ pref)) (fun _ => max (I.cs.length + 2) 3) []
     (claim2Rs I P u) (r2 I u)
 /-- `orth += z_A · evals[0] · evals[1]`. -/
 def orthRs (u : List R) : R :=
@@ -147,13 +148,18 @@ def fin2Rs (u : List R) : R :=
   add (mul (mul (productRs (wa2E I P u) I.cs.length) (incE I P u)) (ltPointsRs (r2 I u) (yc I u)))
     (mul (eqPointsRs (rp I u) (r2 I u)) (orthRs I P u))
 
+def run3Rs (u : List R) : Option R :=
+  scRunRust node (fun pref => P.lane (u.take I.a4 ++ pref)) (fun _ => 2) [] (claim3 I P u)
+    (lp I u)
+
 def fin3Rs (u : List R) : R :=
   mul (laneWeightRs I.lw (lp I u)) (linComb zero (laneE I P u) (es I u))
 
-/-- **The verifier accepts**, every check in the Rust's characteristic-2 form. -/
+/-- **The verifier accepts**, every check in the Rust's characteristic-2 form (`interpRust` for
+each sum-check round). -/
 abbrev AcceptsRs (u : List R) : Prop :=
   run1Rs I P node u = some (fin1Rs I P u) ∧ run2Rs I P node u = some (fin2Rs I P u)
-    ∧ run3 I P node u = some (fin3Rs I P u)
+    ∧ run3Rs I P node u = some (fin3Rs I P u)
 
 /-- The digit claim as `assemble_claims` emits it: for a one-bit digit, the address bit column
 at `y` takes `value + 1 + x`. -/
@@ -183,9 +189,12 @@ theorem wclaimRs_eq (u : List R) : wclaimRs I P u = wclaim I P u := by
     rw [foldl_add_range, add_assoc]
   rw [hstep, foldl_add_range, zero_add]
 
-theorem run1Rs_eq (u : List R) : run1Rs I P node u = run1 I P node u := by
+theorem run1Rs_eq (hnd : NodesDistinct node (max (I.cs.length + 3) 4)) (u : List R) :
+    run1Rs I P node u = run1 I P node u := by
   unfold run1Rs run1 claim1Rs claim1
-  rw [one_mul, sub_char2 h2, wclaimRs_eq I P h2]
+  rw [scRunRust_eq_scRunNodes node _ (mainDegW I.cs)
+    (fun m => nodesDistinct_mono node (by unfold mainDegW; split <;> omega) hnd),
+    one_mul, sub_char2 h2, wclaimRs_eq I P h2]
 
 theorem linearRs_eq (u : List R) : linearRs I P u = linear I P u := by
   unfold linearRs linear
@@ -199,21 +208,30 @@ theorem fin1Rs_eq (u : List R) : fin1Rs I P u = fin1 I P u := by
   unfold fin1Rs fin1
   rw [eqPointsRs_eq h2, productRs_eq, productRs_eq, one_mul, linearRs_eq I P h2]
 
-theorem run2Rs_eq (u : List R) : run2Rs I P node u = run2 I P node u := by
+theorem run2Rs_eq (hnd : NodesDistinct node (max (I.cs.length + 3) 4)) (u : List R) :
+    run2Rs I P node u = run2 I P node u := by
   unfold run2Rs run2 claim2Rs claim2
-  rw [foldl_add_range, mleRs_eq h2, sub_char2 h2]
+  rw [scRunRust_eq_scRunNodes node _ _
+    (fun _ => nodesDistinct_mono node (by omega) hnd),
+    foldl_add_range, mleRs_eq h2, sub_char2 h2]
 
 theorem fin2Rs_eq (u : List R) : fin2Rs I P u = fin2 I P u := by
   unfold fin2Rs fin2 orthRs
   rw [ltPointsRs_eq h2, eqPointsRs_eq h2, productRs_eq, foldl_add_range, zero_add]
 
+theorem run3Rs_eq (hnd : NodesDistinct node (max (I.cs.length + 3) 4)) (u : List R) :
+    run3Rs I P node u = run3 I P node u := by
+  unfold run3Rs run3
+  exact scRunRust_eq_scRunNodes node _ _ (fun _ => nodesDistinct_mono node (by omega) hnd) _ _ _
+
 theorem fin3Rs_eq (u : List R) : fin3Rs I P u = fin3 I P u := by
   unfold fin3Rs fin3
   rw [laneWeightRs_eq h2]
 
-theorem acceptsRs_iff (u : List R) : AcceptsRs I P node u ↔ Accepts I P node u := by
-  rw [AcceptsRs, Accepts, Chk2, Chk3, Chk5, run1Rs_eq I P node h2, fin1Rs_eq I P h2,
-    run2Rs_eq I P node h2, fin2Rs_eq I P h2, fin3Rs_eq I P h2]
+theorem acceptsRs_iff (hnd : NodesDistinct node (max (I.cs.length + 3) 4)) (u : List R) :
+    AcceptsRs I P node u ↔ Accepts I P node u := by
+  rw [AcceptsRs, Accepts, Chk2, Chk3, Chk5, run1Rs_eq I P node h2 hnd, fin1Rs_eq I P h2,
+    run2Rs_eq I P node h2 hnd, fin2Rs_eq I P h2, run3Rs_eq I P node h2 hnd, fin3Rs_eq I P h2]
 
 theorem digClaimRs_iff (cs : List Nat) (a : Nat → Nat) (A : Nat → Nat → R) (i : Nat) (x y : List R)
     (v : R) : digClaimRs cs a A i x y v ↔ digClaim cs a A i x y v := by
@@ -250,9 +268,11 @@ theorem twist_wide_sound_binExt_rs (I : WInst BinExt320) (hd : I.cs.length + 3 �
     ((tuples BinExt320.elems I.a5).filter
         (fun t => decide (AcceptsRs I P binNode t ∧ ClaimsHoldRs I P t))).length * 2 ^ 320
       ≤ twistErrorNumerator I.cs.sum I.τ I.cs.length (nwide I.cs) I.data.links * (2 ^ 320) ^ I.a5 := by
+  have hlen : 0 < I.cs.length := nwide_pos_length I.cs hwide
+  have hnd : NodesDistinct binNode (max (I.cs.length + 3) 4) := binNode_distinct _ (by omega)
   have hcongr : ∀ t, decide (AcceptsRs I P binNode t ∧ ClaimsHoldRs I P t)
       = decide (Accepts I P binNode t ∧ ClaimsHold I P t) := fun t =>
-    decide_eq_decide.mpr (and_congr (acceptsRs_iff I P binNode binExt_char2 t)
+    decide_eq_decide.mpr (and_congr (acceptsRs_iff I P binNode binExt_char2 hnd t)
       (claimsHoldRs_iff I P binExt_char2 t))
   rw [List.filter_congr (fun t _ => hcongr t)]
   exact twist_wide_sound_binExt I hd hwide hw h01 hra hwa (by rw [hlw]; rfl) P hbad

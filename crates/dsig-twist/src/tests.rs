@@ -423,3 +423,77 @@ fn proof_bytes_are_pinned() {
 }
 
 const PINNED_PROOF_DIGEST: u64 = 0xc4f7_5234_2044_d8c9;
+
+/// Deterministic KAT locking `protocol::verify_mode` (`Mode::SOUND`) and `claim_holds` to
+/// `Dsig.Piop.Twist.Kat` in `lean/Dsig/Piop/TwistEndToEndChar2.lean` on both the honest
+/// transcript and mutated transcripts (`MainSumcheck`, `CycleSumcheck`, `LaneSumcheck`,
+/// tampered round message through `interpolate_at`, and stale-read column witness).
+#[test]
+fn lean_accepts_rs_kat_matches_verify_mode() {
+    let params = TwistParams::new(2, 2, 2).unwrap();
+    let init = Init::Image(vec![3, 10, 0, 7]);
+    let ops = [Op::Write(2, 13), Op::Read(2), Op::Write(0, 5), Op::Read(0)];
+    let (w, _) = TwistWitness::execute_ops(&params, &init, &ops).unwrap();
+    assert_eq!(w.ra, vec![2, 2, 0, 0]);
+    assert_eq!(w.wa, vec![2, 2, 0, 0]);
+    assert_eq!(w.rv, vec![0, 13, 3, 5]);
+    assert_eq!(w.wv, vec![13, 13, 5, 5]);
+    assert_eq!(w.inc, vec![13, 0, 6, 0]);
+
+    let (proof, claims) = prove_mode(&params, &init, &w, &mut BinTranscript::new(b"lean-kat"), Mode::SOUND).unwrap();
+    assert_eq!(
+        proof.val_eval,
+        dsig_binfield::BinExt([
+            dsig_binfield::GF2_64(0x0f155f73bbc667f3),
+            dsig_binfield::GF2_64(0x9ed870a8f542bb6a),
+            dsig_binfield::GF2_64(0xd47b9d50c2591941),
+            dsig_binfield::GF2_64(0x2c1e70d55810bef3),
+            dsig_binfield::GF2_64(0x09db384825d2a3cc),
+        ])
+    );
+    assert_eq!(
+        proof.inc_eval2,
+        dsig_binfield::BinExt([
+            dsig_binfield::GF2_64(0xccd8ce2381be7f48),
+            dsig_binfield::GF2_64(0xbe03bb47bf7c4585),
+            dsig_binfield::GF2_64(0x07a7d81e586f628c),
+            dsig_binfield::GF2_64(0xfa62430dfff3f7c7),
+            dsig_binfield::GF2_64(0x99562ace8dad1bcf),
+        ])
+    );
+    let verified = verify_mode(&params, &init, &proof, &mut BinTranscript::new(b"lean-kat"), Mode::SOUND).unwrap();
+    assert_eq!(claims, verified);
+    assert!(verified.iter().all(|c| claim_holds(&params, &w, c)));
+
+    let mut mut_val = proof.clone();
+    mut_val.val_eval += dsig_binfield::BinExt::ONE;
+    assert_eq!(
+        verify_mode(&params, &init, &mut_val, &mut BinTranscript::new(b"lean-kat"), Mode::SOUND),
+        Err(TwistError::MainSumcheck)
+    );
+
+    let mut mut_inc = proof.clone();
+    mut_inc.inc_eval2 += dsig_binfield::BinExt::ONE;
+    assert_eq!(
+        verify_mode(&params, &init, &mut_inc, &mut BinTranscript::new(b"lean-kat"), Mode::SOUND),
+        Err(TwistError::CycleSumcheck)
+    );
+
+    let mut mut_lane = proof.clone();
+    mut_lane.lane_evals[0] += dsig_binfield::BinExt::ONE;
+    assert_eq!(
+        verify_mode(&params, &init, &mut_lane, &mut BinTranscript::new(b"lean-kat"), Mode::SOUND),
+        Err(TwistError::LaneSumcheck)
+    );
+
+    let mut mut_round = proof.clone();
+    mut_round.main_rounds[0][0] += dsig_binfield::BinExt::ONE;
+    assert_eq!(
+        verify_mode(&params, &init, &mut_round, &mut BinTranscript::new(b"lean-kat"), Mode::SOUND),
+        Err(TwistError::MainSumcheck)
+    );
+
+    let mut stale_w = w.clone();
+    stale_w.rv[3] = 3;
+    assert!(!verified.iter().all(|c| claim_holds(&params, &stale_w, c)));
+}
