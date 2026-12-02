@@ -32,6 +32,7 @@
 | **`dreggference-col-dispute` `PTJ1` (`4 × 34,816` Bonsai cell, cached col)** | **`133,564` / `133,567 CU`** | `277 B` (`1,160 B` col cache) | [`docs/DARKFBA_AND_DISPUTE_CU.md`](docs/DARKFBA_AND_DISPUTE_CU.md) |
 | **`dreggference-agent-vault` `ExecuteTypedAction` (4 / 8 / 16 rows × 8 assets)** | **`13,879` / `20,647` / `34,173 CU`** | `62 KiB` `.so` (`~1,691 CU/row`) | [`docs/AGENT_VAULT_CU.md`](docs/AGENT_VAULT_CU.md) |
 | **`dreggference-program` Fast Optimistic Lifecycle (`3` txs)** | **`32,485 CU`** | `<= 600 B` inline or `32 B` CID | [`docs/CU_BENCHMARKS.md`](docs/CU_BENCHMARKS.md) |
+| **`dreggference-program` `submit_erasure_receipt` (`1,072 B`, 3× Ed25519)** | **`183,271 CU`** (precompile) / `300,358 CU` | `1,072 B` chained + 3× Ed25519 | [`docs/FORMAL_VERIFICATION.md`](docs/FORMAL_VERIFICATION.md) |
 | **`dreggference-program` `dispute_winning_tile` (`H_128` inadmissible block)** | **`1,137,270 CU`** | `1` tx objective slash | [`docs/CU_BENCHMARKS.md`](docs/CU_BENCHMARKS.md) |
 | **`dreggference-program` Eager `Ring71 + OuterLab` (`r1`, `n0=16`, `34` steps)** | `max_step = 915,031 CU` | `<= 1.0M CU/tx` (`100%` rent reclaimed) | [`docs/CU_BENCHMARKS.md`](docs/CU_BENCHMARKS.md) |
 
@@ -43,6 +44,16 @@ Built offline on `leanprover/lean4:v4.36.0` with **`0 sorry`, `0 admit`, `0 nati
 - **`ColDispute.lean`**: exact `PTQ1_0` trit bounds `{-1, 0, +1}`, zero `i128`/`i64` overflow across `K ∈ {5120, 17408, 34816}`, honest miner never slashed, forged cell deterministically slashed.
 - **`VaultInvariants.lean`**: exact `u64` lamport conservation (`70/15/15`, `85/15/0`, `50/50`), unbond slash non-evasion, single-slash isolation, Sybil capture bounds, and `1-of-3` honest custodian erasure bijection.
 - **`OuterLabState.lean`**: chunked-vs-monolithic equivalence and computable post-freeze anti-TOCTOU collision extractor *(note cross-job statement binding gap in SBF below)*.
+
+---
+
+## Visual Architecture Posters ([`posters/`](posters/README.md))
+
+| Poster | Preview & Vector PDF |
+| --- | --- |
+| **01 · `$DREGG` Tokenomics & Slashing** (`70/15/15` vs `85/15/0`, Sybil-capped bonds, `50/50` slash) | [PNG](posters/01-tokenomics.png) · [PDF](posters/01-tokenomics.pdf) · [Typst](posters/01-tokenomics.typ) |
+| **02 · On-Chain Solana SBF Flows** (`PromptJob`, `FBA1`, `PTJ1`, `1,072 B` `ErasureReceipt`, `AgentVault`) | [PNG](posters/02-onchain-flows.png) · [PDF](posters/02-onchain-flows.pdf) · [Typst](posters/02-onchain-flows.typ) |
+| **03 · Off-Chain Cryptography** (`Dark-PoUW`, `LPN-PoUW`, `Ext2` 3PC, `Ext5` Dark FBA, `Ring71 + OuterLab`) | [PNG](posters/03-offchain-crypto.png) · [PDF](posters/03-offchain-crypto.pdf) · [Typst](posters/03-offchain-crypto.typ) |
 
 ---
 
