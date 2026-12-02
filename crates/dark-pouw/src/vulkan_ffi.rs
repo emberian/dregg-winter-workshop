@@ -31,6 +31,7 @@ unsafe extern "C" {
 
 const VK_SUCCESS: i32 = 0;
 const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
+const ST_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
 const ST_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: u32 = 1_000_280_000;
 
 const ST_APPLICATION_INFO: u32 = 0;
@@ -61,8 +62,13 @@ const PIPE_BOTTOM: u32 = 8192;
 /// Timestamps per query pool, so dispatches per submission before a batch flushes itself.
 const MAX_QUERIES: u32 = 4096;
 
+const DEVICE_TYPE_OTHER: u32 = 0;
+const DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
 const DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
+const DEVICE_TYPE_VIRTUAL_GPU: u32 = 3;
+const DEVICE_TYPE_CPU: u32 = 4;
 const QUEUE_COMPUTE_BIT: u32 = 2;
+const MEM_HEAP_DEVICE_LOCAL: u32 = 1;
 const MEM_DEVICE_LOCAL: u32 = 1;
 const MEM_HOST_VISIBLE: u32 = 2;
 const MEM_HOST_COHERENT: u32 = 4;
@@ -144,6 +150,14 @@ struct QueryPoolCreateInfo {
 struct PhysicalDeviceFeatures {
     flags: [u32; 55],
 }
+
+#[repr(C)]
+struct PhysicalDeviceFeatures2 {
+    s_type: u32,
+    p_next: *mut c_void,
+    features: PhysicalDeviceFeatures,
+}
+const _: () = assert!(size_of::<PhysicalDeviceFeatures2>() == 240);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -425,6 +439,7 @@ type FnDestroyInstance = unsafe extern "C" fn(Handle, *const c_void);
 type FnEnumeratePhysicalDevices = unsafe extern "C" fn(Handle, *mut u32, *mut Handle) -> i32;
 type FnGetPhysicalDeviceProperties = unsafe extern "C" fn(Handle, *mut PhysicalDeviceProperties);
 type FnGetPhysicalDeviceFeatures = unsafe extern "C" fn(Handle, *mut PhysicalDeviceFeatures);
+type FnGetPhysicalDeviceFeatures2 = unsafe extern "C" fn(Handle, *mut PhysicalDeviceFeatures2);
 type FnGetPhysicalDeviceMemoryProperties = unsafe extern "C" fn(Handle, *mut MemoryProperties);
 type FnGetPhysicalDeviceQueueFamilyProperties = unsafe extern "C" fn(Handle, *mut u32, *mut QueueFamilyProperties);
 type FnCreateDevice = unsafe extern "C" fn(Handle, *const DeviceCreateInfo, *const c_void, *mut Handle) -> i32;
@@ -740,6 +755,207 @@ macro_rules! dfn {
     };
 }
 
+/// Human-readable label for a `VkPhysicalDeviceType` discriminant.
+pub fn device_type_name(device_type: u32) -> &'static str {
+    match device_type {
+        DEVICE_TYPE_OTHER => "other",
+        DEVICE_TYPE_INTEGRATED_GPU => "integrated",
+        DEVICE_TYPE_DISCRETE_GPU => "discrete",
+        DEVICE_TYPE_VIRTUAL_GPU => "virtual",
+        DEVICE_TYPE_CPU => "cpu",
+        _ => "unknown",
+    }
+}
+
+/// Discovered Vulkan physical device metadata returned by [`list_devices`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VkDeviceInfo {
+    pub index: usize,
+    pub name: String,
+    pub device_type: u32,
+    pub device_type_name: &'static str,
+    pub api_version: (u32, u32, u32),
+    pub vram_bytes: u64,
+    pub shader_int64: bool,
+    pub shader_int_dot: bool,
+    pub has_compute: bool,
+}
+
+impl core::fmt::Display for VkDeviceInfo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let vram_mib = self.vram_bytes / (1024 * 1024);
+        write!(
+            f,
+            "[{}] {} ({}, Vulkan {}.{}.{}, {} MiB VRAM, int64={}, int_dot={}, compute={})",
+            self.index,
+            self.name,
+            self.device_type_name,
+            self.api_version.0,
+            self.api_version.1,
+            self.api_version.2,
+            vram_mib,
+            self.shader_int64,
+            self.shader_int_dot,
+            self.has_compute,
+        )
+    }
+}
+
+fn device_name_from_props(pr: &PhysicalDeviceProperties) -> String {
+    let name_len = pr.device_name.iter().position(|&b| b == 0).unwrap_or(pr.device_name.len());
+    String::from_utf8_lossy(&pr.device_name[..name_len]).into_owned()
+}
+
+fn api_version_tuple(raw: u32) -> (u32, u32, u32) {
+    ((raw >> 22) & 0x7f, (raw >> 12) & 0x3ff, raw & 0xfff)
+}
+
+fn format_device_summary(entries: &[(usize, &str, u32)]) -> String {
+    if entries.is_empty() {
+        return "none".to_string();
+    }
+    entries
+        .iter()
+        .map(|&(idx, name, ty)| format!("[{idx}] {name} ({})", device_type_name(ty)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn enumerate_device_infos(gipa: FnGetInstanceProcAddr, instance: Handle) -> Result<Vec<VkDeviceInfo>, String> {
+    let enum_pd: FnEnumeratePhysicalDevices = unsafe { inst_fn(gipa, instance, b"vkEnumeratePhysicalDevices\0")? };
+    let get_props: FnGetPhysicalDeviceProperties = unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceProperties\0")? };
+    let get_feats: FnGetPhysicalDeviceFeatures = unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceFeatures\0")? };
+    let get_feats2: Option<FnGetPhysicalDeviceFeatures2> =
+        unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceFeatures2\0").ok() };
+    let get_mem: FnGetPhysicalDeviceMemoryProperties =
+        unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceMemoryProperties\0")? };
+    let get_qf: FnGetPhysicalDeviceQueueFamilyProperties =
+        unsafe { inst_fn(gipa, instance, b"vkGetPhysicalDeviceQueueFamilyProperties\0")? };
+
+    let mut count = 0u32;
+    check("vkEnumeratePhysicalDevices", unsafe { enum_pd(instance, &mut count, null_mut()) })?;
+    let mut pds = vec![null_mut(); count as usize];
+    if count > 0 {
+        check("vkEnumeratePhysicalDevices", unsafe { enum_pd(instance, &mut count, pds.as_mut_ptr()) })?;
+    }
+    pds.truncate(count as usize);
+
+    let mut infos = Vec::with_capacity(pds.len());
+    for (index, &pd) in pds.iter().enumerate() {
+        let mut pr: PhysicalDeviceProperties = unsafe { core::mem::zeroed() };
+        unsafe { get_props(pd, &mut pr) };
+        let name = device_name_from_props(&pr);
+        let api_version = api_version_tuple(pr.api_version);
+
+        let mut feats: PhysicalDeviceFeatures = unsafe { core::mem::zeroed() };
+        unsafe { get_feats(pd, &mut feats) };
+        let shader_int64 = feats.flags[FEATURE_SHADER_INT64] != 0;
+
+        let shader_int_dot = if pr.api_version >= VK_API_VERSION_1_3 {
+            if let Some(gf2) = get_feats2 {
+                let mut dot = ShaderIntegerDotProductFeatures {
+                    s_type: ST_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+                    p_next: null_mut(),
+                    shader_integer_dot_product: 0,
+                };
+                let mut f2 = PhysicalDeviceFeatures2 {
+                    s_type: ST_PHYSICAL_DEVICE_FEATURES_2,
+                    p_next: &mut dot as *mut _ as *mut c_void,
+                    features: PhysicalDeviceFeatures { flags: [0; 55] },
+                };
+                unsafe { gf2(pd, &mut f2) };
+                dot.shader_integer_dot_product != 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let mut mem_props: MemoryProperties = unsafe { core::mem::zeroed() };
+        unsafe { get_mem(pd, &mut mem_props) };
+        let heap_count = (mem_props.memory_heap_count as usize).min(mem_props.memory_heaps.len());
+        let vram_bytes = mem_props.memory_heaps[..heap_count]
+            .iter()
+            .filter(|h| h.flags & MEM_HEAP_DEVICE_LOCAL != 0)
+            .map(|h| h.size)
+            .fold(0u64, u64::saturating_add);
+
+        let mut qn = 0u32;
+        unsafe { get_qf(pd, &mut qn, null_mut()) };
+        let mut qfs = vec![
+            QueueFamilyProperties {
+                queue_flags: 0,
+                queue_count: 0,
+                timestamp_valid_bits: 0,
+                min_image_transfer_granularity: [0; 3],
+            };
+            qn as usize
+        ];
+        if qn > 0 {
+            unsafe { get_qf(pd, &mut qn, qfs.as_mut_ptr()) };
+        }
+        let has_compute = qfs
+            .iter()
+            .take(qn as usize)
+            .any(|q| q.queue_flags & QUEUE_COMPUTE_BIT != 0 && q.queue_count > 0);
+
+        infos.push(VkDeviceInfo {
+            index,
+            name,
+            device_type: pr.device_type,
+            device_type_name: device_type_name(pr.device_type),
+            api_version,
+            vram_bytes,
+            shader_int64,
+            shader_int_dot,
+            has_compute,
+        });
+    }
+    Ok(infos)
+}
+
+/// Safely load the Vulkan loader, enumerate all physical devices with their features, VRAM, and
+/// compute queue availability, destroy the temporary instance, and close the loader.
+pub fn list_devices() -> Result<Vec<VkDeviceInfo>, String> {
+    let lib = library_candidates()
+        .into_iter()
+        .map(|n| unsafe { dlopen(n.as_ptr() as *const c_char, RTLD_NOW) })
+        .find(|h| !h.is_null())
+        .ok_or_else(|| "no Vulkan loader found (libvulkan.so.1)".to_string())?;
+    let res = (|| -> Result<Vec<VkDeviceInfo>, String> {
+        let gipa: FnGetInstanceProcAddr = unsafe { sym(lib, b"vkGetInstanceProcAddr\0")? };
+        let create_instance: FnCreateInstance = unsafe { inst_fn(gipa, null_mut(), b"vkCreateInstance\0")? };
+        let app = ApplicationInfo {
+            s_type: ST_APPLICATION_INFO,
+            p_next: null(),
+            p_application_name: b"dark-pouw\0".as_ptr() as *const c_char,
+            application_version: 1,
+            p_engine_name: b"dark-pouw\0".as_ptr() as *const c_char,
+            engine_version: 1,
+            api_version: VK_API_VERSION_1_3,
+        };
+        let ici = InstanceCreateInfo {
+            s_type: ST_INSTANCE_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            p_application_info: &app,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: null(),
+        };
+        let mut instance: Handle = null_mut();
+        check("vkCreateInstance", unsafe { create_instance(&ici, null(), &mut instance) })?;
+        let destroy_instance: FnDestroyInstance = unsafe { inst_fn(gipa, instance, b"vkDestroyInstance\0")? };
+        let out = enumerate_device_infos(gipa, instance);
+        unsafe { destroy_instance(instance, null()) };
+        out
+    })();
+    unsafe { dlclose(lib) };
+    res
+}
+
 impl VkCompute {
     /// Load the loader, pick a device, and build a compute pipeline from `spv` (entry `main`) with
     /// `n_bindings` storage buffers at set 0 and a `push_size`-byte push-constant block. `int_dot` enables the
@@ -824,25 +1040,43 @@ impl VkCompute {
                 p
             })
             .collect();
+        let names: Vec<String> = props.iter().map(device_name_from_props).collect();
+        let summary = || {
+            let entries: Vec<(usize, &str, u32)> = props
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i, names[i].as_str(), p.device_type))
+                .collect();
+            format_device_summary(&entries)
+        };
         let forced = std::env::var("DPW_VK_DEVICE").ok().map(|s| s.parse::<usize>().map_err(|e| format!("DPW_VK_DEVICE: {e}")));
         let idx = match forced {
             Some(r) => {
                 let i = r?;
                 if i >= pds.len() {
-                    return Err(format!("DPW_VK_DEVICE={i} but only {} devices", pds.len()));
+                    return Err(format!(
+                        "DPW_VK_DEVICE={i} out of range (discovered {} device(s): {}); set DPW_VK_DEVICE=<idx>",
+                        pds.len(),
+                        summary()
+                    ));
                 }
                 i
             }
             None => props
                 .iter()
                 .position(|p| p.device_type == DEVICE_TYPE_DISCRETE_GPU)
-                .ok_or_else(|| "no discrete GPU (set DPW_VK_DEVICE to choose another device)".to_string())?,
+                .ok_or_else(|| {
+                    format!(
+                        "no discrete GPU found (discovered {} device(s): {}); set DPW_VK_DEVICE=<idx> to select one",
+                        pds.len(),
+                        summary()
+                    )
+                })?,
         };
         let pd = pds[idx];
         let pr = &props[idx];
-        let name_len = pr.device_name.iter().position(|&b| b == 0).unwrap_or(256);
-        let device_name = String::from_utf8_lossy(&pr.device_name[..name_len]).into_owned();
-        let api_version = (pr.api_version >> 22 & 0x7f, pr.api_version >> 12 & 0x3ff, pr.api_version & 0xfff);
+        let device_name = names[idx].clone();
+        let api_version = api_version_tuple(pr.api_version);
 
         let mut feats: PhysicalDeviceFeatures = unsafe { core::mem::zeroed() };
         unsafe { get_feats(pd, &mut feats) };
@@ -1697,5 +1931,60 @@ impl Drop for VkCompute {
             }
             // If the device did not go idle its memory may still be in use; leave it to process exit.
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_info_formatting_and_type_names() {
+        assert_eq!(device_type_name(0), "other");
+        assert_eq!(device_type_name(1), "integrated");
+        assert_eq!(device_type_name(2), "discrete");
+        assert_eq!(device_type_name(3), "virtual");
+        assert_eq!(device_type_name(4), "cpu");
+        assert_eq!(device_type_name(99), "unknown");
+
+        let d0 = VkDeviceInfo {
+            index: 0,
+            name: "GPU Alpha".to_string(),
+            device_type: DEVICE_TYPE_DISCRETE_GPU,
+            device_type_name: device_type_name(DEVICE_TYPE_DISCRETE_GPU),
+            api_version: (1, 3, 296),
+            vram_bytes: 24 * 1024 * 1024 * 1024,
+            shader_int64: true,
+            shader_int_dot: true,
+            has_compute: true,
+        };
+        assert_eq!(
+            d0.to_string(),
+            "[0] GPU Alpha (discrete, Vulkan 1.3.296, 24576 MiB VRAM, int64=true, int_dot=true, compute=true)"
+        );
+
+        let d1 = VkDeviceInfo {
+            index: 1,
+            name: "Software Rasterizer".to_string(),
+            device_type: DEVICE_TYPE_CPU,
+            device_type_name: device_type_name(DEVICE_TYPE_CPU),
+            api_version: (1, 2, 0),
+            vram_bytes: 0,
+            shader_int64: true,
+            shader_int_dot: false,
+            has_compute: true,
+        };
+        assert_eq!(
+            d1.to_string(),
+            "[1] Software Rasterizer (cpu, Vulkan 1.2.0, 0 MiB VRAM, int64=true, int_dot=false, compute=true)"
+        );
+
+        let summary = format_device_summary(&[
+            (d0.index, d0.name.as_str(), d0.device_type),
+            (d1.index, d1.name.as_str(), d1.device_type),
+        ]);
+        assert_eq!(summary, "[0] GPU Alpha (discrete), [1] Software Rasterizer (cpu)");
+        assert_eq!(format_device_summary(&[]), "none");
+        assert_eq!(api_version_tuple(VK_API_VERSION_1_3), (1, 3, 0));
     }
 }

@@ -234,6 +234,17 @@ fn lowrank_ptq1_weight(k: usize, n: usize) -> Ptq1Weight {
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--list-gpus") {
+        let devs = dark_pouw::vulkan_ffi::list_devices()?;
+        if devs.is_empty() {
+            println!("No Vulkan physical devices discovered.");
+        } else {
+            for d in &devs {
+                println!("{d}");
+            }
+        }
+        return Ok(());
+    }
     let mode = arg(&args, "--mode").unwrap_or("gpu");
     let use_gpu = match mode {
         "gpu" => true,
