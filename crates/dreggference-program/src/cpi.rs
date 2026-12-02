@@ -26,12 +26,12 @@ pub fn err(e: DreggError) -> ProgramError {
 #[inline]
 pub fn is_valid_token_program(addr: &Address) -> bool {
     let b = addr.as_ref();
-    b == &TOKEN_2022_PROGRAM_ID || b == &TOKEN_PROGRAM_ID
+    b == TOKEN_2022_PROGRAM_ID || b == TOKEN_PROGRAM_ID
 }
 
 #[inline]
 pub fn is_token_2022_program(addr: &Address) -> bool {
-    addr.as_ref() == &TOKEN_2022_PROGRAM_ID
+    addr.as_ref() == TOKEN_2022_PROGRAM_ID
 }
 
 /// Verify PDA address and return its canonical bump.
@@ -99,6 +99,9 @@ pub fn transfer_pda_lamports(
     to: &mut AccountView,
     lamports: u64,
 ) -> ProgramResult {
+    if from_pda.address() == to.address() {
+        return Err(err(DreggError::InvalidAccountData));
+    }
     if lamports == 0 {
         return Ok(());
     }
@@ -122,7 +125,10 @@ pub fn transfer_pda_lamports_indexed(
     to_idx: usize,
     lamports: u64,
 ) -> ProgramResult {
-    if lamports == 0 || from_idx == to_idx {
+    if from_idx == to_idx || accounts[from_idx].address() == accounts[to_idx].address() {
+        return Err(err(DreggError::InvalidAccountData));
+    }
+    if lamports == 0 {
         return Ok(());
     }
     let from_bal = accounts[from_idx].lamports();
@@ -189,6 +195,7 @@ pub fn token_initialize_account3(
 }
 
 /// Invoke SPL Token or Token-2022 `TransferChecked` (opcode `12`) with optional PDA signers.
+#[allow(clippy::too_many_arguments)]
 pub fn token_transfer_checked(
     token_program: &AccountView,
     source: &AccountView,

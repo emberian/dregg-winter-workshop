@@ -4,8 +4,11 @@
 //! and adversarial bit-flip rejections).
 
 use dreggference_wire::codec::{pack_l2_witness, pack_wide, unpack_l2_witness, unpack_wide};
-use dreggference_wire::erasure::{ErasureReceipt, ErasureReject, ERASURE_RECEIPT_BYTES};
-use dreggference_wire::outer_lab::{OuterLabVerifyState, VerifyPhase};
+use dreggference_wire::erasure::{
+    erasure_attestation_digest, settled_commits_root, ErasureReceipt, ErasureReject,
+    ERASURE_RECEIPT_BYTES, ERASURE_RECEIPT_CORE_BYTES,
+};
+use dreggference_wire::outer_lab::{outer_lab_statement_digest, OuterLabVerifyState, VerifyPhase};
 use dreggference_wire::pouw::{
     block_admissible, check_block_inadmissible_fast, decode_ptq1_block_mod_p,
     kronecker_unfold_rank, merkle_verify, ptq1_block_leaf_hash, verify_winning_tile_ptq1,
@@ -82,25 +85,98 @@ fn rejects_flipped_ring71_proof_byte() {
 
 #[test]
 fn verifies_real_erasure_receipt_and_rejects_any_byte_flip() {
-    assert_eq!(FIXTURE_ERASURE.len(), ERASURE_RECEIPT_BYTES);
-    let receipt = ErasureReceipt::verify_bytes(FIXTURE_ERASURE).expect("valid real erasure receipt");
-    assert_eq!(receipt.realm, 42);
-    assert_eq!(receipt.target, 7);
+    use dreggference_wire::ed25519_strict::verify_ed25519_strict;
+    use ed25519_dalek::{Signer, SigningKey};
 
-    // Every single byte flip in the 688 B receipt must fail!
-    for idx in [0, 7, 8, 15, 16, 48, 200, 239, 400, 687] {
-        let mut bad = FIXTURE_ERASURE.to_vec();
+    assert_eq!(FIXTURE_ERASURE.len(), ERASURE_RECEIPT_CORE_BYTES);
+    assert_eq!(ERASURE_RECEIPT_BYTES, 1_072);
+    let core = *ErasureReceipt::verify_algebraic_core_bytes(FIXTURE_ERASURE)
+        .expect("valid real erasure receipt core");
+    assert_eq!(core.realm, 42);
+    assert_eq!(core.target, 7);
+
+    let prev_commits = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
+    let sk0 = SigningKey::from_bytes(&[0xA1u8; 32]);
+    let sk1 = SigningKey::from_bytes(&[0xA2u8; 32]);
+    let sk2 = SigningKey::from_bytes(&[0xA3u8; 32]);
+    let committee = [
+        sk0.verifying_key().to_bytes(),
+        sk1.verifying_key().to_bytes(),
+        sk2.verifying_key().to_bytes(),
+    ];
+    let attested = core
+        .clone()
+        .attest_with_signing_keys(prev_commits, &[&sk0, &sk1, &sk2]);
+    let attested_bytes = attested.to_bytes();
+    assert_eq!(attested_bytes.len(), ERASURE_RECEIPT_BYTES);
+
+    let verified = ErasureReceipt::verify_bytes(&attested_bytes, &committee, &prev_commits)
+        .expect("valid 1,072 B custodian-attested erasure receipt");
+    assert_eq!(
+        verified.attestation_digest(),
+        erasure_attestation_digest(42, 7, &prev_commits, &core.commits, FIXTURE_ERASURE)
+    );
+    assert_ne!(
+        settled_commits_root(&prev_commits),
+        settled_commits_root(&verified.commits)
+    );
+
+    // Cross-check strict Ed25519 edge cases (identity/torsion pubkey, x=0 with sign=1, s >= L).
+    let valid_sig = sk0.sign(b"test-msg").to_bytes();
+    assert!(verify_ed25519_strict(&committee[0], b"test-msg", &valid_sig).is_ok());
+    // Identity point `(0, 1)` = `[1, 0, ..., 0]` is 8-torsion -> rejected!
+    let mut id_pk = [0u8; 32];
+    id_pk[0] = 1;
+    assert_eq!(verify_ed25519_strict(&id_pk, b"test-msg", &valid_sig), Err(false));
+    // `x = 0, y = 1` with sign bit `1` -> non-canonical compressed Edwards point -> rejected!
+    let mut neg_zero_pk = id_pk;
+    neg_zero_pk[31] = 0x80;
+    assert_eq!(
+        verify_ed25519_strict(&neg_zero_pk, b"test-msg", &valid_sig),
+        Err(false)
+    );
+    // `s = u256::MAX >= L` -> non-canonical scalar -> rejected!
+    let mut bad_s_sig = valid_sig;
+    bad_s_sig[32..64].fill(0xFF);
+    assert_eq!(
+        verify_ed25519_strict(&committee[0], b"test-msg", &bad_s_sig),
+        Err(true)
+    );
+
+    // Every single byte flip across the full 1,072 B receipt must fail!
+    for idx in [0, 7, 8, 15, 16, 48, 200, 239, 400, 687, 688, 750, 784, 880, 950, 1071] {
+        let mut bad = attested_bytes.clone();
         bad[idx] ^= 0x01;
         assert!(
-            ErasureReceipt::verify_bytes(&bad).is_err(),
+            ErasureReceipt::verify_bytes(&bad, &committee, &prev_commits).is_err(),
             "erasure verifier accepted bit flip at byte {idx}"
         );
     }
+    // Stale replay where prev_commits[0] == commits[0] must fail with PrevCommitMismatch!
+    let mut stale_prev = prev_commits;
+    stale_prev[0] = core.commits[0];
+    let stale = core.attest_with_signing_keys(stale_prev, &[&sk0, &sk1, &sk2]);
+    assert_eq!(
+        stale.verify(&committee, &stale_prev),
+        Err(ErasureReject::PrevCommitMismatch)
+    );
+    // Wrong committee must fail with CustodianMismatch!
+    let mut wrong_committee = committee;
+    wrong_committee[2] = [0x99u8; 32];
+    assert_eq!(
+        attested.verify(&wrong_committee, &prev_commits),
+        Err(ErasureReject::CustodianMismatch)
+    );
     // All-zero receipt must fail.
     assert_eq!(
-        ErasureReceipt::verify_bytes(&[0u8; ERASURE_RECEIPT_BYTES]),
+        ErasureReceipt::verify_bytes(&[0u8; ERASURE_RECEIPT_BYTES], &committee, &prev_commits),
         Err(ErasureReject::TranscriptBinding)
     );
+
+    // Also verify outer_lab_statement_digest distinguishes R1 and R2 statements.
+    let d1 = outer_lab_statement_digest(FIXTURE_OLAB_R1).expect("r1 statement digest");
+    let d2 = outer_lab_statement_digest(FIXTURE_OLAB_R2).expect("r2 statement digest");
+    assert_ne!(d1, d2);
 }
 
 #[test]

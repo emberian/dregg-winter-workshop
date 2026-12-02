@@ -462,7 +462,7 @@ impl OuterLabStatement {
     }
 
     #[inline(never)]
-    pub fn parse_prefix<'a>(buf: &'a [u8]) -> Result<(Box<Self>, &'a [u8]), OuterLabError> {
+    pub fn parse_prefix(buf: &[u8]) -> Result<(Box<Self>, &[u8]), OuterLabError> {
         let mut cur = buf;
         let magic = take_slice(&mut cur, 4).ok_or(OuterLabError::InvalidStatement)?;
         if magic != OLAB_STMT_MAGIC {
@@ -506,6 +506,17 @@ impl OuterLabStatement {
         out.extend_from_slice(raw_proof_bytes);
         out
     }
+}
+
+/// Canonical 32-byte digest of the [`OuterLabStatement`] prefix inside a `Ring71 + OuterLab`
+/// proof buffer (`TurboSHAKE256(0x33, "dreggference/olab-stmt/v1" || stmt_bytes)`), used to
+/// cryptographically bind `VerifyRing71Step` to `PromptJob::settled_root` in `EagerPqVfhe` mode.
+pub fn outer_lab_statement_digest(payload: &[u8]) -> Option<[u8; 32]> {
+    let (stmt, _) = OuterLabStatement::parse_prefix(payload).ok()?;
+    let stmt_bytes = stmt.to_bytes();
+    let mut h = crate::keccak::TurboShake256::new(0x33);
+    h.absorb(b"dreggference/olab-stmt/v1").absorb(&stmt_bytes);
+    Some(h.digest32())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1827,6 +1838,13 @@ fn read_final_cols(cur: &mut &[u8]) -> Result<Box<FinalColsState>, OuterLabError
     }))
 }
 
+type RoundAlphas = (
+    Box<Ring71Coeff>,
+    Vec<Ring71Coeff>,
+    Vec<Ring71Coeff>,
+    Vec<Ring71Coeff>,
+);
+
 #[inline(never)]
 fn compute_round_alphas(
     rp: OuterRoundPlan,
@@ -1836,7 +1854,7 @@ fn compute_round_alphas(
     h_elems: &[Ring71Coeff],
     cs: &[Ring71Coeff],
     alpha: &Ring71Coeff,
-) -> Result<(Box<Ring71Coeff>, Vec<Ring71Coeff>, Vec<Ring71Coeff>, Vec<Ring71Coeff>), OuterLabError> {
+) -> Result<RoundAlphas, OuterLabError> {
     let mut cur = Box::new(*alpha);
     let mut rhs_next = Box::new(if rp.commit_h {
         *rhs

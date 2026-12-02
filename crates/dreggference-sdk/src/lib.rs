@@ -2,9 +2,11 @@
 //! Client SDK for `dreggference-program`: PDA derivation, deterministic instruction builders,
 //! proof chunking helpers, and compute budget wrappers.
 
+use dreggference_wire::erasure::ErasureReceipt;
 use dreggference_wire::protocol::{
-    ix, seeds, BondOperatorArgs, InitConfigArgs, PostResponseArgs, ProofKind, RegisterModelArgs,
-    SubmitPromptArgs, DREGG_MINT, MAX_PROOF_CHUNK, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
+    build_ed25519_batch3_ix_data, ix, seeds, BondOperatorArgs, InitConfigArgs, PostResponseArgs,
+    ProofKind, RegisterModelArgs, SubmitPromptArgs, DREGG_MINT, ED25519_PROGRAM_ID,
+    INSTRUCTIONS_SYSVAR_ID, MAX_PROOF_CHUNK, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
 };
 use solana_address::Address;
 use solana_compute_budget_interface::ComputeBudgetInstruction;
@@ -21,6 +23,14 @@ pub fn token_2022_program_address() -> Address {
 
 pub fn token_program_address() -> Address {
     Address::new_from_array(TOKEN_PROGRAM_ID)
+}
+
+pub fn ed25519_program_address() -> Address {
+    Address::new_from_array(ED25519_PROGRAM_ID)
+}
+
+pub fn instructions_sysvar_address() -> Address {
+    Address::new_from_array(INSTRUCTIONS_SYSVAR_ID)
 }
 
 pub fn config_pda(program_id: &Address) -> (Address, u8) {
@@ -283,9 +293,9 @@ pub fn ix_post_response(
         program_id: *program_id,
         accounts: vec![
             AccountMeta::new_readonly(*committee_member, true),
-            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new(cfg, false),
             AccountMeta::new(job, false),
-            AccountMeta::new_readonly(bond, false),
+            AccountMeta::new(bond, false),
         ],
         data: args.encode(),
     }
@@ -475,7 +485,7 @@ pub fn ix_verify_ring71_step(
         accounts: vec![
             AccountMeta::new(*uploader, true),
             AccountMeta::new(job, false),
-            AccountMeta::new_readonly(buf, false),
+            AccountMeta::new(buf, false),
             AccountMeta::new(st, false),
             AccountMeta::new_readonly(system_program::ID, false),
         ],
@@ -487,17 +497,15 @@ pub fn ix_close_proof_buffer(
     program_id: &Address,
     uploader: &Address,
     job_id: u64,
-    include_verify_state: bool,
+    _include_verify_state: bool,
 ) -> Instruction {
     let (buf, _) = proof_buffer_pda(program_id, job_id, uploader);
-    let mut accounts = vec![
+    let (st, _) = verify_state_pda(program_id, job_id, uploader);
+    let accounts = vec![
         AccountMeta::new(*uploader, true),
         AccountMeta::new(buf, false),
+        AccountMeta::new(st, false),
     ];
-    if include_verify_state {
-        let (st, _) = verify_state_pda(program_id, job_id, uploader);
-        accounts.push(AccountMeta::new(st, false));
-    }
     let mut data = Vec::with_capacity(9);
     data.push(ix::CLOSE_PROOF_BUFFER);
     data.extend_from_slice(&job_id.to_le_bytes());
@@ -535,25 +543,69 @@ pub fn ix_challenge_erasure(
     }
 }
 
+/// Build the `InitProofBuffer` + `AppendProofChunk` instructions staging a `1,072 B`
+/// custodian-attested [`dreggference_wire::erasure::ErasureReceipt`] into `ProofBuffer`
+/// (`<= 960 B` chunks so every transaction stays well below Solana's `1,232 B` MTU).
+pub fn build_erasure_receipt_upload_ixs(
+    program_id: &Address,
+    submitter: &Address,
+    job_id: u64,
+    attested_receipt_bytes: &[u8],
+) -> Vec<Instruction> {
+    build_proof_upload_ixs(
+        program_id,
+        submitter,
+        job_id,
+        ProofKind::ErasureReceipt,
+        attested_receipt_bytes,
+    )
+}
+
+/// Build the Solana native `Ed25519SigVerify` precompile instruction (`364 B`, `0` accounts)
+/// verifying all 3 custodian Ed25519 signatures over `receipt.attestation_digest()`.
+pub fn ix_ed25519_erasure_attestation(receipt: &ErasureReceipt) -> Instruction {
+    let msg = receipt.attestation_digest();
+    Instruction {
+        program_id: ed25519_program_address(),
+        accounts: Vec::new(),
+        data: build_ed25519_batch3_ix_data(&receipt.custodian_pks, &msg, &receipt.signatures),
+    }
+}
+
 pub fn ix_submit_erasure_receipt(
     program_id: &Address,
-    responder: &Address,
+    submitter: &Address,
     job_id: u64,
-    receipt_bytes: &[u8],
 ) -> Instruction {
     let (job, _) = job_pda(program_id, job_id);
-    let mut data = Vec::with_capacity(9 + receipt_bytes.len());
+    let (buf, _) = proof_buffer_pda(program_id, job_id, submitter);
+    let mut data = Vec::with_capacity(9);
     data.push(ix::SUBMIT_ERASURE_RECEIPT);
     data.extend_from_slice(&job_id.to_le_bytes());
-    data.extend_from_slice(receipt_bytes);
     Instruction {
         program_id: *program_id,
         accounts: vec![
-            AccountMeta::new_readonly(*responder, true),
+            AccountMeta::new_readonly(*submitter, true),
             AccountMeta::new(job, false),
+            AccountMeta::new_readonly(buf, false),
         ],
         data,
     }
+}
+
+/// Build the `[Ed25519SigVerify, SubmitErasureReceipt(with Instructions sysvar)]` instruction pair
+/// for clusters with the native `Ed25519SigVerify` precompile enabled (`~25k` CU).
+pub fn build_submit_erasure_receipt_precompile_ixs(
+    program_id: &Address,
+    submitter: &Address,
+    job_id: u64,
+    receipt: &ErasureReceipt,
+) -> [Instruction; 2] {
+    let mut submit_ix = ix_submit_erasure_receipt(program_id, submitter, job_id);
+    submit_ix
+        .accounts
+        .push(AccountMeta::new_readonly(instructions_sysvar_address(), false));
+    [ix_ed25519_erasure_attestation(receipt), submit_ix]
 }
 
 #[allow(clippy::too_many_arguments)]
