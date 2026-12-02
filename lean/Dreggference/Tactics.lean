@@ -6,7 +6,7 @@ Zero-dependency Lean 4 (`v4.36.0`) proof support used across all four `Dreggfere
 - Compiled proof terms are checked by the Lean kernel.
 - Exact fixed-width little-endian `UInt8` encoding/decoding and injectivity (`leBytes_injective`).
 - Fixed-prefix list append injectivity (`append_eq_of_len_eq`) and branch-reduction lemmas
-  (`ite_true_branch`, `ite_false_branch`).
+  (`ite_eq_left`, `ite_eq_right`).
 - Pure-`omega` `UInt32`/`UInt64` modular arithmetic lemmas replacing `bv_decide`
   (`uint32_add_one_ne_zero`, `uint32_sub_one_add_one`).
 - Collision-free binary Merkle fold uniqueness (`merkleFold_same_index_unique_leaf`).
@@ -23,17 +23,12 @@ abbrev Digest32 := Vector UInt8 32
 
 /-! ## 1. Branch-Reduction & List-Prefix Injectivity -/
 
-theorem ite_true_branch {α : Sort _} {c : Prop} [Decidable c] (hc : c) (t e : α) :
-    (if c then t else e) = t := by
-  split
-  · rfl
-  · rename_i hnc; exact False.elim (hnc hc)
-
-theorem ite_false_branch {α : Sort _} {c : Prop} [Decidable c] (hnc : ¬ c) (t e : α) :
-    (if c then t else e) = e := by
-  split
-  · rename_i hc; exact False.elim (hnc hc)
-  · rfl
+theorem vector_eq_of_toList_eq {n : Nat} {a b : Vector UInt8 n}
+    (h : a.toList = b.toList) : a = b := by
+  cases a with | mk arr1 h1 =>
+  cases b with | mk arr2 h2 =>
+    have hArr : arr1 = arr2 := Array.ext' h
+    subst hArr; rfl
 
 theorem append_eq_of_len_eq {α : Type} :
     ∀ {xs₁ xs₂ ys₁ ys₂ : List α},
@@ -172,9 +167,9 @@ theorem merkleFold_same_index_unique_leaf {D : Type} (nodeHash : D → D → D)
         (if idx % 2 = 0 then nodeHash leaf₂ s₂ else nodeHash s₂ leaf₂) :=
       merkleFold_same_index_unique_leaf nodeHash hNodeCF r₁ r₂ _ _ (idx / 2) hLen hEq
     by_cases hEven : idx % 2 = 0
-    · rw [ite_true_branch hEven, ite_true_branch hEven] at hParentEq
+    · rw [ite_eq_left hEven, ite_eq_left hEven] at hParentEq
       exact (hNodeCF _ _ _ _ hParentEq).1
-    · rw [ite_false_branch hEven, ite_false_branch hEven] at hParentEq
+    · rw [ite_eq_right hEven, ite_eq_right hEven] at hParentEq
       exact (hNodeCF _ _ _ _ hParentEq).2
 
 /-! ## 5. Reusable Domain Tactics -/

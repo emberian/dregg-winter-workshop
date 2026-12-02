@@ -725,7 +725,7 @@
       ["Value and MAC relations","Zero value, MAC and live-state residuals",zero(0) && zero(1) && zero(3)],
       ["State fingerprint","Nonzero aggregate",!zero(2)],
       ["Transcript tags","Three TurboSHAKE256 digests",canonicalSet(commits) && tags.every((tag,i) =>
-        bytesEq(tag, hash(asciiBytes("hfhss/plastic-memory/erasure-tag/v2"),u64LE(BigInt(i)),context,...commits,...pi)))],
+        bytesEq(tag, hash(asciiBytes("hfhss/plastic-memory/erasure-tag/v3"),u64LE(BigInt(i)),context,...prev,...commits,...pi)))],
       ["State chain","Anchored previous commitments and three transitions",canonicalSet(prev) &&
         bytesToHex(digest) === erFix.settled_root &&
         prev.every((v,i) => bytesToHex(v) === erFix.previous_heads[i] && !bytesEq(v,commits[i]))],
@@ -1015,6 +1015,7 @@
       }
       const sigB58 = C.bytesToBase58(signedBytes.slice(1, 65));
       wbState.signedSubmitTx = signedBytes;
+      wbState.program = programIdBytes;
       wbState.jobPdaBase58 = built.jobPdaBase58;
 
       const broadcastNote = "Offline ABI example signed over the displayed DFCT bytes. The live node uses DFC2 and selects its committee from the future slot hash.";
@@ -1035,8 +1036,8 @@
 
   document.getElementById("btn-wb-decrypt").addEventListener("click", () => {
     try {
-      if (!wbState.encryptedPrompt) {
-        setWbVerdict("warn", "ENCRYPT FIRST", "Run Step 1 (Pad & Encrypt) and Step 2 (Sign SubmitPrompt) before decrypting.", "NEED PROMPT");
+      if (!wbState.encryptedPrompt || !wbState.signedSubmitTx) {
+        setWbVerdict("warn", "SIGN FIRST", "Run Step 1 (Pad & Encrypt) and Step 2 (Sign SubmitPrompt) before decrypting.", "NEED PROMPT");
         return;
       }
       // 1. 3-of-3 custodians combine partial X25519 shares and verify DFCT AEAD tag
@@ -1050,11 +1051,11 @@
       const replyText = `[DFRS verified | out_bucket=${outTok}t | jitter=${jitter}ms] Local example for "${recoveredPrompt.text.slice(0, 48)}${recoveredPrompt.text.length > 48 ? "…" : ""}"`;
       const respBucket = Math.max(bucket, 256);
       const respPadded = C.padToFixedBucket(replyText, respBucket, outTok, jitter);
-      const respEnv = C.encryptResponseForUser(sessionDecryptKp.publicKey, wbState.jobId, wbState.modelId, respPadded.inner, C.randomBytes(32));
+      const respEnv = C.encryptResponseForUser(wbState.program, sessionDecryptKp.publicKey, wbState.jobId, wbState.modelId, respPadded.inner, C.randomBytes(32));
       wbState.responseEnvelope = respEnv;
 
       // 3. Browser decrypts & authenticates DFRS response and strips bucket padding
-      const decryptedInner = C.decryptResponseAsUser(sessionDecryptKp, wbState.jobId, wbState.modelId, respEnv.wire);
+      const decryptedInner = C.decryptResponseAsUser(wbState.program, sessionDecryptKp, wbState.jobId, wbState.modelId, respEnv.wire);
       const unpadded = C.unpadFromFixedBucket(decryptedInner);
 
       document.getElementById("wb-decrypted-out").textContent = unpadded.text;

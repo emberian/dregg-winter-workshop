@@ -17,21 +17,21 @@ window.DREGG_FIXTURES = {
   },
   "erasure": {
   "p61": "2287828610704211969",
-  "settled_root": "c9376ca3f439e3d215237c0a6fde47f5b0575e944fcb61eeb6f6147630054c2e",
-  "bytes_base64": "AAAAAAAAAAAAAAAAAAAAALqf07c0jHjofZeRt2qRQomdtPOhvOzYw36leraJwNZKSsO9CQ+ryhA6laM+uBv1Bd4g/YiVD4cOn2y6z4NenQFQ9BKsuLZfDDnKo6GzWf4Syb8vSn51oQx5ZUtYISuMHB9IXhYt5qcZ2Yd9iiAbVQMSyC1/AQpCE+GGjqbEwHkQwBH4BO2pbBo2C2GiJgViGmy9aXvLdz4TsUvAv4RedgioXW+rkm33Dx3GS97BddgacX6w71ubfwjZnQdmtkt8FMaDBsHuwc15AJpB/16n2XqRhdUkniWJGuR0pLHL1CaGdA9OUr6cSwOULhs6QM/WetzpJoXdO24xnOKynVRJnvGkKTqrAHdPE9YfqEgQ+IEfXl5BQjgY4BnVzhXiL3dPC1OwyJ6TDvcYebf7N0mAWQHKTRcH7vKQCo6dN6CU3AMZ7w8zjyxUWQOGPZmo7JdKFIWGexJI1+sNdXGwbn8uFA3+/GdIKem8Bt0kSSNlCeYHvts4tOiqFQWXHf+rimCNERl/vDV0LjEcpIc4tVhuqwYWSF//kkqaHI1QiWBbqbUJGzQV+5OjoWRzZEb/XBaOFj4lhTobTwQxEXBuNBMlPrHLTCg/brWkxLD/Txio0W3N5y0LYOUYOgHxnL1/98T/BBQTCEvw3WUb8kq0eDfsCBrGgME0MtgYF43EL05MKtMSX1sktbM6KRpPfmAmAyZoC27yuK6Tl40I+/x8B0r47wnzp25apsW+AqI66czyTCAIjUxqHpqaVxy5YiLmoniBBjimlb2iC+USvKorBqyc4xmEyR7iCi/AGLmWQJTwQLwFQSPUHvljVxNBsnts5Rv8HXs58BARGmYamxFvOe4KjgEIBy6+vtrtm7dv7AdRNoW2pjHvJG5bBaVm/5fYY5tRfRKjhg321sbh0HBajO8f+s4noOlAjbZiPZ756ovcZvzIp4fB6Rp5//0Qcqj7ksv1CmkH9BWQ2LJxvay6CdUVTZpwuENgC8Jntfsvi43HRQZi/I/7gHsQ51Ehd4orsmnn4BKjhg321sbh0HBajO8f+s4noOlAjbZiPZ756ovcZvzIp4fB6Rp5//0Qcqj7ksv1CmkH9BWQ2LJxvay6CdUVTZpwuENgC8Jntfsvi43HRQZi/I/7gHsQ51Ehd4orsmnn4H+xApWax3PNLI4mhaiDhAJSbkIdPOKIfTBXS15QS61EIx7yzFWPpsElRRe8Pnp+kUx/LKHcoSYVMT1qq8vUqATDYOirwWJy7PEqQ+63Jc5WnIzwGVVX4f3giri8xhTkzd5wgG0gRJkXk6AJY2j0BRsCvxbc2IeZKvQUAW8bqn0KESDtXZlxbW4V0qyVoHj4Vv4knCXn7VvKLvKvpeNe3HCPcwY6r0XHs3nMFgxgiZdpY6nfmj1ITcwu0G4rWfyaAQ==",
+  "settled_root": "0dd0bfd6e7f916c2a067048ca0f70050391c6e582614b7bfb3ad523d6fa95f4a",
+  "bytes_base64": "AAAAAAAAAAAAAAAAAAAAAEiP+l5BOwmdQSK3eB9lc33bvTZiiFHxVDjUUcFp9GT9k7fsAuYCFBENZLkhnsanGXCBox1KeaIVnO1l76mtvQboraGM2ZTCFNaneqNKH20EZ7W75ecrHwpYv8TjeE6ADGkLKjSKWNgJw+HS3ndaWBo8xbdvggUMC34jiVzItEcUIkFldcgwcBvq4rfeTGZ1Fm2E/j/XEo0G5Vmo895IwQGm9ONpR9mRDy+u9Mj5oqcHKfSpvWun9wRcy2IQvlMtBakXJycjtMbhCtANPMahI1KJayCsZ9DfKZgkENKmm7YYb7OnnaH8yqCzES6PX1l/4lmLy/w8Fi5cX9vPFOgWYbk6uwIDh/M7HYvyRapVptQMpzZXmlwSlAfJIN06AAMhCAqMkxvfvlIJtt77ZOdd9gaSEPmLP4UvGB+FNOxM/v8TBs7Etbo4WgQSQqasspk1D8SlJrm1nV4a0DzFg7DVfhSL53RMchWpDpjNHfFhmuMepqS2+6PWPB4anMA+OdugCqM+Zdpw4kAFDZC62OFsuBPkBC3l8Ib7BIPPZ/JLqmgOUInVcBp1NwIrme3Hgp4NfJrpefXRsPVyE4//IHUm8l3GQnOhkOZEf0mUR6pZeaQXRZRxB39a2sxalBWqpyNvzzWNEPqSCTARaqkANAyTAxnqRwVIWXSJApzxvNVVT+EQD8bKV0esqgF1eYn3zYJcFAk6S47YTjEdi7sGMDqz/x6SJhEWu26NES3chnTVC/IVFJgF3uc4OAbkGUYYof5dAzajNoCrkrgOsiJcEisSWAPXTPZ+bmHQGQIKl83n210TuMy2u0dE7QrFwVBeJPBfBPQGKV2j0cwVImU1/fUBKgwf20B+3zRgEBTz8A743TZDclZYimZlW/F3LKrZ3UlBfC/w5mDUup09Ny9g6tQQCGr0/P6gKYe1nWPVBLezVMxlhIKaCqeAy87GhMk9+kv51MdJLRhsd7eako8Mm8Vj+YZ2o449CyXt1ejZONtQj3arA8jU7wr6R5vRdOKCZ0qPV4XCpNCaodtm/9X7y+X7t+18dhtOjF4r36GR69kc8C9a4d/4mp9QOhAdHgckMio6IwtcsrKnYJHH2VEC55PxvjeKS/GZV2TU9BGYLqC2veIgRUBQ2LyCZlHZbcGJb3zhyHqx7Ma8ZAbVv8LR92Zlvy3fdwH+652elEqHcmg+mYviXXIB70FlsDYNKiYJ8pKtzpBxMtdTddU9NRO2gEcD7Qb0RTRF6jQxEgZ9FdJU1u3ZnIDEqZV/4nXti0fm1EK+1g9kcTm8y0L0tPsnHLLnXN5rSEzNl9fEo2JoDgJfIS8P2BpQEWFzP4BTOfBAUg5Bb+tw/O6BOKTgzJt1aJ+FejAmtGerGk13pCPY6yUIWPrnGp+s4tJtMa8sHt8fYULjCA==",
   "committee": [
-    "12a3860df6d6c6e1d0705a8cef1fface27a0e9408db6623d9ef9ea8bdc66fcc8",
-    "a787c1e91a79fffd1072a8fb92cbf50a6907f41590d8b271bdacba09d5154d9a",
-    "70b843600bc267b5fb2f8b8dc7450662fc8ffb807b10e75121778a2bb269e7e0"
+    "85c2a4d09aa1db66ffd5fbcbe5fbb7ed7c761b4e8c5e2bdfa191ebd91cf02f5a",
+    "e1dff89a9f503a101d1e0724322a3a230b5cb2b2a76091c7d95102e793f1be37",
+    "8a4bf1995764d4f411982ea0b6bde220454050d8bc826651d96dc1896f7ce1c8"
   ],
   "realm": 0,
   "target": 0,
-  "program": "8796de34d4309f6bf8240b13770581bf076d42f4781e8c18fee142449a768727",
+  "program": "6099869fba1259ad092848ecdf4b7deb988d16183cdc7ad85650636bfac22c91",
   "job_id": 0,
   "previous_heads": [
-    "12a3860df6d6c6e1d0705a8cef1fface27a0e9408db6623d9ef9ea8bdc66fcc8",
-    "a787c1e91a79fffd1072a8fb92cbf50a6907f41590d8b271bdacba09d5154d9a",
-    "70b843600bc267b5fb2f8b8dc7450662fc8ffb807b10e75121778a2bb269e7e0"
+    "2ff0e660d4ba9d3d372f60ead410086af4fcfea02987b59d63d504b7b354cc65",
+    "84829a0aa780cbcec684c93dfa4bf9d4c7492d186c77b79a928f0c9bc563f986",
+    "76a38e3d0b25edd5e8d938db508f76ab03c8d4ef0afa479bd174e282674a8f57"
   ]
 },
   "ring71":{
@@ -41,10 +41,10 @@ window.DREGG_FIXTURES = {
   "n0": 16,
   "delta0": "<= 1.0045",
   "total_steps": 31,
-  "max_step_cu": 895111,
-  "total_verify_cu": 20813804,
+  "max_step_cu": 893611,
+  "total_verify_cu": 20767106,
   "upload_chunks": 9,
-  "close_cu": 15714,
+  "close_cu": 9714,
   "phases": [
     {
       "name": "InitLane",
@@ -53,8 +53,8 @@ window.DREGG_FIXTURES = {
         0,
         1
       ],
-      "cu_min": 267707,
-      "cu_max": 690153
+      "cu_min": 266207,
+      "cu_max": 688653
     },
     {
       "name": "InitAndJl",
@@ -63,8 +63,8 @@ window.DREGG_FIXTURES = {
         2,
         2
       ],
-      "cu_min": 317324,
-      "cu_max": 317324
+      "cu_min": 315626,
+      "cu_max": 315626
     },
     {
       "name": "JlBeta",
@@ -73,8 +73,8 @@ window.DREGG_FIXTURES = {
         3,
         5
       ],
-      "cu_min": 296912,
-      "cu_max": 484428
+      "cu_min": 295412,
+      "cu_max": 482928
     },
     {
       "name": "JlCombine",
@@ -83,8 +83,8 @@ window.DREGG_FIXTURES = {
         6,
         23
       ],
-      "cu_min": 393783,
-      "cu_max": 895111
+      "cu_min": 392283,
+      "cu_max": 893611
     },
     {
       "name": "FinalInit",
@@ -93,8 +93,8 @@ window.DREGG_FIXTURES = {
         24,
         24
       ],
-      "cu_min": 429128,
-      "cu_max": 429128
+      "cu_min": 427628,
+      "cu_max": 427628
     },
     {
       "name": "FinalUnpack",
@@ -103,8 +103,8 @@ window.DREGG_FIXTURES = {
         25,
         25
       ],
-      "cu_min": 421171,
-      "cu_max": 421171
+      "cu_min": 419671,
+      "cu_max": 419671
     },
     {
       "name": "FinalCols",
@@ -113,42 +113,42 @@ window.DREGG_FIXTURES = {
         26,
         30
       ],
-      "cu_min": 422996,
-      "cu_max": 779519
+      "cu_min": 421496,
+      "cu_max": 778019
     }
   ],
   "step_cu": [
-    690153,
-    267707,
-    317324,
-    302305,
-    296912,
-    484428,
-    792314,
-    843223,
-    798010,
-    895111,
-    796215,
-    894706,
-    795841,
-    894353,
-    795548,
-    894082,
-    795186,
-    893705,
-    794859,
-    893375,
-    794515,
-    893019,
-    393783,
-    431623,
-    429128,
-    421171,
-    779519,
-    760859,
-    767022,
-    422996,
-    584812
+    688653,
+    266207,
+    315626,
+    300805,
+    295412,
+    482928,
+    790814,
+    841723,
+    796510,
+    893611,
+    794715,
+    893206,
+    794341,
+    892853,
+    794048,
+    892582,
+    793686,
+    892205,
+    793359,
+    891875,
+    793015,
+    891519,
+    392283,
+    430123,
+    427628,
+    419671,
+    778019,
+    759359,
+    765522,
+    421496,
+    583312
   ]
 }
 };

@@ -827,7 +827,7 @@ dependencies = [
 [[package]]
 name = "dark-pcg-custody"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss?rev=2db8000911ff848d6f93eea9a9ed699c4f9a7852#2db8000911ff848d6f93eea9a9ed699c4f9a7852"
+source = "git+https://github.com/emberian/hfhss?rev=13e7199e879d31f9fc43e1afc3b07540ddf7d04b#13e7199e879d31f9fc43e1afc3b07540ddf7d04b"
 dependencies = [
  "ed25519-dalek",
  "zeroize",
@@ -982,6 +982,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreggference-batch-sumcheck"
+version = "0.1.0"
+dependencies = [
+ "dreggference-wire",
+ "pinocchio 0.12.0",
+ "solana-address 2.8.0",
+ "solana-compute-budget-interface",
+ "solana-instruction 3.5.1",
+ "solana-sha256-hasher",
+ "solana-system-interface",
+]
+
+[[package]]
 name = "dreggference-node"
 version = "0.1.0"
 dependencies = [
@@ -991,6 +1004,7 @@ dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
  "dark-pcg-custody",
+ "dreggference-batch-sumcheck",
  "dreggference-sdk",
  "dreggference-wire",
  "ed25519-dalek",

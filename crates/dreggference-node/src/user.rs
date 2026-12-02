@@ -301,7 +301,6 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
             let mut basis = [0; 256];
             basis[0] = 1;
             session.ingest(&x[..], &basis)?;
-            sealed.key.take();
         } else {
             // Numeric jobs retain an episode feature vector; their input is masked independently.
             let mut h = dreggference_wire::keccak::TurboShake256::new(0x42);
@@ -314,7 +313,45 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
                 || std::array::from_fn::<i64, 256, _>(|_| i64::from(stream.next_byte() % 15) - 7);
             session.ingest(&vector(), &vector())?;
         }
+        Ok(session)
+    }
+
+    /// Wait for the assigned worker's signed result before retiring the input episode.
+    pub fn retire_completed_episode(
+        &self,
+        user: &Keypair,
+        submitted: &mut SubmittedPrompt,
+        session: &mut crate::custody_mesh::OwnerSession,
+        bus: &dyn crate::custodian::PeerShareBus,
+        timeout: Duration,
+    ) -> Result<(), NodeError> {
+        let job_id = submitted.job_id;
+        let job = self
+            .chain
+            .fetch_job(&self.program_id, job_id)?
+            .ok_or(NodeError::JobNotFound(job_id))?;
+        let context = crate::custodian::PeerJob::from_job(&self.program_id, &job);
+        let start = Instant::now();
+        loop {
+            if let Some(packet) = bus.load_worker_result(job_id)? {
+                let assigned =
+                    crate::custodian::assigned_worker(&context, &bus.load_shares(job_id)?);
+                if assigned == Some(packet.gpu_worker)
+                    && packet.matches(&context)
+                    && packet.verify().is_ok()
+                {
+                    break;
+                }
+            }
+            if start.elapsed() >= timeout {
+                return Err(NodeError::PollTimeout(job_id));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let receipt = session.prepare_retirement()?;
+        if let Some(sealed) = &mut submitted.sealed_prompt {
+            sealed.key.take();
+        }
         bus.publish_share(&crate::custodian::CustodyNotice::sign(
             user,
             self.program_id.to_bytes(),
@@ -322,7 +359,7 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
             3,
             crate::custodian::PublicShare::ErasureCertificate(receipt.to_bytes()),
         ))?;
-        Ok(session)
+        Ok(())
     }
     /// Decrypt and authenticate the on-chain response for `job_id`.
     pub fn decrypt_job_response(
@@ -339,8 +376,18 @@ impl<'a, C: ChainClient> UserClient<'a, C> {
             return Ok(None);
         }
         let raw = &job.response_data[..job.response_len as usize];
-        let env = ResponseCiphertext::from_bytes(raw)?;
-        let completion = decrypt_response_as_user(user, job.job_id, job.model_id, &env)?;
+        let completion = if let Some(public) = raw.strip_prefix(b"DFD1") {
+            public.to_vec()
+        } else {
+            let env = ResponseCiphertext::from_bytes(raw)?;
+            decrypt_response_as_user(
+                self.program_id.as_array(),
+                user,
+                job.job_id,
+                job.model_id,
+                &env,
+            )?
+        };
         Ok(Some(DecryptedResponse {
             job_id: job.job_id,
             completion,

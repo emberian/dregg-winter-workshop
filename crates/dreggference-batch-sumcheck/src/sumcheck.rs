@@ -216,7 +216,10 @@ impl BatchSumcheckStatement {
             return None;
         }
         let total_w = v_p as usize + v_k as usize + v_n as usize;
-        if total_w == 0 || total_w > MAX_SUMCHECK_VARS {
+        if total_w > MAX_SUMCHECK_VARS
+            || v_p as usize + v_m as usize + v_k as usize > MAX_SUMCHECK_VARS
+            || v_p as usize + v_m as usize + v_n as usize > MAX_SUMCHECK_VARS
+        {
             return None;
         }
         Some(Self {

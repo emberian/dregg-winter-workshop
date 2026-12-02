@@ -233,16 +233,18 @@ pub fn compute_settlement_split(
 
 /// Sample without replacement from the stake snapshot committed at submission.
 pub fn select_committee(
+    program_id: &[u8; 32],
     operators: &[[u8; 32]],
     weights: &[u128],
     beacon: &[u8; 32],
     job_id: u64,
-) -> Option<[[u8; 32]; 3]> {
+) -> Option<[[u8; 32]; 3]>{
     if operators.len() != weights.len() {
         return None;
     }
     let mut h = TurboShake256::new(0x31);
-    h.absorb(b"dreggference/committee/v2")
+    h.absorb(b"dreggference/committee/v3")
+        .absorb(program_id)
         .absorb(beacon)
         .absorb_u64(job_id);
     let mut rng = h.reader();
@@ -712,7 +714,7 @@ pub struct OperatorBond {
     pub bonded_amount: u64,
     pub unbonding_amount: u64,
     pub unbond_ready_slot: u64,
-    pub locked_until_slot: u64,
+    pub withdraw_locked_until_slot: u64,
     pub epochs_clean: u64,
     pub reputation_weight: u128,
     pub slashed_count: u32,
@@ -726,6 +728,10 @@ pub struct OperatorBond {
 }
 
 impl OperatorBond {
+    pub fn can_compound(&self) -> bool {
+        self.active != 0 && self.unbonding_amount == 0 && self.auto_compound != 0
+    }
+
     pub const LEN: usize = 8 + 32 * 2 + 8 * 5 + 16 + 4 + 4 + 4 + 8 + 32;
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
@@ -739,7 +745,7 @@ impl OperatorBond {
         write_u64(dst, &mut o, self.bonded_amount);
         write_u64(dst, &mut o, self.unbonding_amount);
         write_u64(dst, &mut o, self.unbond_ready_slot);
-        write_u64(dst, &mut o, self.locked_until_slot);
+        write_u64(dst, &mut o, self.withdraw_locked_until_slot);
         write_u64(dst, &mut o, self.epochs_clean);
         write_u128(dst, &mut o, self.reputation_weight);
         write_u32(dst, &mut o, self.slashed_count);
@@ -764,7 +770,7 @@ impl OperatorBond {
             bonded_amount: read_u64(src, &mut o),
             unbonding_amount: read_u64(src, &mut o),
             unbond_ready_slot: read_u64(src, &mut o),
-            locked_until_slot: read_u64(src, &mut o),
+            withdraw_locked_until_slot: read_u64(src, &mut o),
             epochs_clean: read_u64(src, &mut o),
             reputation_weight: read_u128(src, &mut o),
             slashed_count: read_u32(src, &mut o),
@@ -1381,7 +1387,7 @@ impl PostResponseArgs {
         if body.len() != o + len || len > MAX_INLINE_PAYLOAD {
             return None;
         }
-        if response_is_cid != 0 && len != 32 {
+        if response_is_cid > 1 || len == 0 || (response_is_cid == 1 && len != 32) {
             return None;
         }
         Some(Self {

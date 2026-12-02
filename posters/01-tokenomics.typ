@@ -110,16 +110,16 @@
   }
 )
 
-// 1C: Shared Security Pool
+// 1C: Marketplace Collateral
 #card(
   x: 40pt, y: 616pt, w: 328pt, h: 144pt,
-  title: "Shared Security Pool",
-  tag: "3 PROTOCOLS · 1 BOND",
+  title: "Marketplace Collateral",
+  tag: "OPTIMISTIC JOBS",
   accent: c-violet,
   bg: c-violet-bg,
   pad-y: 10pt,
   {
-    text(size: 10.2pt, fill: c-body, [One locked #mono("$DREGG", size: 9.8pt, fill: c-amber-hi) custodian bond simultaneously underwrites three live markets:])
+    text(size: 10.2pt, fill: c-body, [Custodians bond #mono("$DREGG", size: 9.8pt, fill: c-amber-hi) for marketplace responses. The auction and batch verifier run independently.])
     v(7pt)
     grid(
       columns: (1fr, 1fr, 1fr),
@@ -128,7 +128,7 @@
         align(center + horizon, {
           text(font: font-mono, size: 8.6pt, weight: "bold", fill: c-cyan-hi, "AI INFERENCE")
           v(2pt)
-          text(size: 8.5pt, fill: c-dim, "Dark-PoUW &\nLPN compute")
+          text(size: 8.5pt, fill: c-dim, "Bonded responses")
         })
       ),
       box(width: 100%, height: 52pt, inset: (x: 5pt, y: 6pt), radius: 6pt, fill: c-bg, stroke: 0.8pt + c-violet.transparentize(45%),
@@ -140,9 +140,9 @@
       ),
       box(width: 100%, height: 52pt, inset: (x: 5pt, y: 6pt), radius: 6pt, fill: c-bg, stroke: 0.8pt + c-emerald.transparentize(45%),
         align(center + horizon, {
-          text(font: font-mono, size: 8.6pt, weight: "bold", fill: c-emerald-hi, "PQ CUSTODY")
+          text(font: font-mono, size: 8.6pt, weight: "bold", fill: c-emerald-hi, "BATCH PROOFS")
           v(2pt)
-          text(size: 8.5pt, fill: c-dim, "ErasureReceipt\n& thresholds")
+          text(size: 8.5pt, fill: c-dim, "Static weight\nopenings")
         })
       ),
     )
@@ -208,7 +208,7 @@
       fill: c-bg,
       stroke: 0.8pt + c-amber.transparentize(45%),
       text(size: 9.9pt, fill: c-amber-hi, [
-        #strong[Opt-In Auto-Compound (`auto_compound = 1`):] On #mono("$DREGG", size: 9.3pt, fill: c-amber-hi) jobs, each custodian's 5% share routes straight into their locked #mono("OperatorBond", size: 9.3pt, fill: c-amber-hi) vault — growing stake & selection weight atomically.
+        #strong[Opt-In Auto-Compound (`auto_compound = 1`):] On #mono("$DREGG", size: 9.3pt, fill: c-amber-hi) jobs, an active custodian's 5% share, with no pending unbond, routes straight into their locked #mono("OperatorBond", size: 9.3pt, fill: c-amber-hi) vault — growing stake & selection weight atomically.
       ])
     )
   }
@@ -257,7 +257,7 @@
           ])
           v(5pt)
           text(size: 9.7pt, fill: c-dim, [
-            Every #mono("PostResponse", size: 8.6pt, fill: c-ink) extends #mono("locked_until_slot", size: 8.6pt, fill: c-ink) past open disputes — closing unbond-to-evade-slash attacks.
+            Optimistic responses extend the withdrawal deadline. Open disputes hold collateral while operators answer other jobs.
           ])
         }
       ),
@@ -385,7 +385,7 @@
     ]
     v(4pt)
     bullet-item(accent: c-coral, lead: [Honest Economic Boundary:])[
-      Slashing deters verifiable fraud & single-custodian deviation; #emph[offline 3-of-3 RAM collusion is bounded by stake + operator separation, never magic.]
+      Slashing deters verifiable fraud & single-custodian deviation; #emph[two pre-retirement snapshots plus the ingestion transcript can recover the episode.]
     ]
   }
 )
@@ -404,7 +404,7 @@
 #flow-label(393pt, 260pt, "15/0%", accent: c-violet)
 #flow-label(401pt, 375pt, "15%", accent: c-amber)
 
-// Gutter 1 bottom: OperatorBond Vault -> Shared Security Pool
+// Gutter 1 bottom: OperatorBond Vault -> Marketplace Collateral
 #arrow-h(435pt, 371pt, 688pt, c-violet, dash: "dashed")
 #flow-label(373pt, 661pt, "Secures", accent: c-violet)
 
@@ -439,7 +439,7 @@
         {
           text(font: font-mono, size: 9pt, weight: "bold", fill: c-cyan-hi, "STEP 1 · REAL DEMAND")
           v(2pt)
-          text(size: 9.8pt, fill: c-body, [Users pay USDC/SOL or 0%-fee \$DREGG for AI & Dark FBA.])
+          text(size: 9.8pt, fill: c-body, [Users escrow USDC, SOL or \$DREGG for marketplace jobs.])
         }
       ),
       align(center, text(size: 16pt, weight: "bold", fill: c-amber, "→")),
@@ -463,7 +463,7 @@
         {
           text(font: font-mono, size: 9pt, weight: "bold", fill: c-emerald-hi, "STEP 4 · DEEPER SECURITY")
           v(2pt)
-          text(size: 9.8pt, fill: c-body, [Higher slashable stake secures AI, Dark FBA & custody ↺])
+          text(size: 9.8pt, fill: c-body, [Bonded operators secure inference and custody])
         }
       ),
     )
@@ -501,7 +501,7 @@
     ]
     v(3.5pt)
     bullet-item(accent: c-amber, lead: [Honest-Majority Custodians:])[
-      Bonded \$DREGG aligns 3-custodian honesty & erasure liveness; 3-of-3 offline collusion cannot be stopped by math alone.
+      Bonded \$DREGG aligns 3-custodian honesty & erasure liveness; two pre-erasure snapshots expose all pair seeds.
     ]
     v(3.5pt)
     bullet-item(accent: c-violet, lead: [Research Preview Scope:])[

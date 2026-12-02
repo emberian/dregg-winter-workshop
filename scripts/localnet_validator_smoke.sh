@@ -359,11 +359,12 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     echo $! > "${WORK_DIR}/pids/worker.pid"
     sleep 1
 
+    "${NODE_BIN}" prepare-matrix-hint "${MATRIX_WEIGHTS}" "${MATRIX_ROWS}" 128 "${WORK_DIR}/private.hint"
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" user submit \
         --keypair "${USER_KP}" \
         --model-id 1 \
         --mode optimistic \
-        --known-worker "$(solana-keygen pubkey "${WORKER_KP}")" --masked-matrix "${MATRIX_WEIGHTS}" "${MATRIX_PUBLIC}" "${WORK_DIR}/output.u64" \
+        --known-worker "$(solana-keygen pubkey "${WORKER_KP}")" --masked-matrix-hint "${WORK_DIR}/private.hint" "${MATRIX_PUBLIC}" "${WORK_DIR}/output.u64" \
         --prompt-file "${MATRIX_INPUT}" --peer-urls "${PEER_URLS}" --challenge-erasure \
         --payment-mint "${DREGG_MINT}" \
         --payment-ata "${USER_ATA}" \
@@ -374,7 +375,30 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
         --settle \
         --poll-ms 300 \
         --timeout-secs 90
-    test "$(wc -c < "${WORK_DIR}/output.u64")" -eq $((MATRIX_ROWS * 128 * 8))
+    python3 - "${MATRIX_INPUT}" "${MATRIX_WEIGHTS}" "${WORK_DIR}/output.u64" <<'PYTHON'
+import struct
+import sys
+from pathlib import Path
+
+inputs, tiles, output = (Path(p).read_bytes() for p in sys.argv[1:])
+q5 = 771400770593
+weights = [[] for _ in range(128)]
+for group in range(40):
+    tile = tiles[group * 3712:(group + 1) * 3712]
+    for col, column in enumerate(weights):
+        packed = tile[col * 28:(col + 1) * 28]
+        scale = struct.unpack_from("b", tile, 3584 + col)[0]
+        for strip, planes in ((packed[:16], 5), (packed[16:24], 5), (packed[24:26], 4)):
+            for power in range(planes):
+                column.extend(((((b * 3**power) % 256) * 3 // 256) - 1) * scale for b in strip)
+expected = bytearray()
+for start in range(0, len(inputs), 25600):
+    row = [int.from_bytes(inputs[i:i+5], "little", signed=True) for i in range(start, start + 25600, 5)]
+    for col in weights:
+        expected.extend(struct.pack("<Q", sum(a * b for a, b in zip(row, col, strict=True)) % q5))
+if output != expected:
+    raise SystemExit("recovered output differs from the reference Q5 matrix product")
+PYTHON
 
     echo "[smoke] Live on-chain protocol status:"
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" status | tee "${WORK_DIR}/logs/final-status.log"

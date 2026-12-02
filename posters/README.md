@@ -2,7 +2,7 @@
 
 Publication-grade landscape (`1600pt × 1000pt`) technical posters authored in pure native [Typst](https://typst.app/) (`0.15.1`, zero external network packages) covering `$DREGG` (`XkeTX`) tokenomics, on-chain Solana SBF flows, and off-chain cryptography (with zero hardware TEEs).
 
-> **Framing Note:** All performance envelopes shown on these posters are explicitly labeled **modeled / ballpark — constructions actively improving**, and every trust assumption & physical boundary (0-trust GPU mining vs. 3-custodian honest-majority / 1-of-3 erasure RAM-snapshot boundary vs. 0-committee single-server FHE, Dark FBA post-clear anonymized `3 B` tape revelation, and the `Ring71 + OuterLab` `r1` `n0 = 16` verifier primitive scope vs. future 64-layer transformer folding) is stated candidly without magical thinking.
+> **Framing Note:** All performance envelopes shown on these posters are explicitly labeled **modeled / ballpark — constructions actively improving**, and every trust assumption & physical boundary (0-trust GPU mining vs. 3-custodian honest-majority / at most one corrupt custodian for snapshot privacy vs. 0-committee single-server FHE, Dark FBA post-clear anonymized `3 B` tape revelation, and the `Ring71 + OuterLab` `r1` `n0 = 16` verifier primitive scope vs. future 64-layer transformer folding) is stated candidly without magical thinking.
 
 ---
 

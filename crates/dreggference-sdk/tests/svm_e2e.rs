@@ -394,7 +394,7 @@ fn attest_erasure_core_for_committee(
     core.realm = job_id;
     core.target = job_id;
     core.transcript_tags = core::array::from_fn(|i| {
-        erasure_transcript_tag(i, job_id, job_id, &core.commits, &core.pi)
+        erasure_transcript_tag(i, job_id, job_id, &prev_commits, &core.commits, &core.pi)
     });
     core.attest_with_signing_keys(
         program.as_array(),
@@ -410,7 +410,7 @@ fn certificate_core(prev: [[u8; 32]; 3], realm: u64, target: u64) -> ErasureRece
     r.target = target;
     r.prev_commits = prev;
     r.transcript_tags =
-        core::array::from_fn(|i| erasure_transcript_tag(i, realm, target, &r.commits, &r.pi));
+        core::array::from_fn(|i| erasure_transcript_tag(i, realm, target, &prev, &r.commits, &r.pi));
     r
 }
 fn member_liveness(
@@ -1210,22 +1210,13 @@ fn e2e_erasure_receipt_verification_and_timeout_slashing() {
                 target_episode: 1,
                 job_id: 1,
                 gpu_worker: *gpu.pubkey().as_array(),
-                settled_root: certificate_core(committee_heads(&env, &job1), 1, 1)
+                settled_root: certificate_core(job1.committee, 1, 1)
                     .attestation_digest(env.program_id.as_array(), 1),
                 response_is_cid: 0,
                 response_payload: b"resp-1".to_vec(),
             },
         ))
             .to_vec();
-        // Outstanding response and erasure windows reserve these rolling parents.
-        send_tx_err(&mut env.svm, &instructions, m1_kp, &[m1_kp]);
-        let ready = job1
-            .committee
-            .iter()
-            .map(|pk| read_member(&env, pk).locked_until_slot)
-            .max()
-            .unwrap();
-        warp_slot(&mut env.svm, ready);
         send_tx(&mut env.svm, &instructions, m1_kp, &[m1_kp])
     };
 
@@ -1263,7 +1254,7 @@ fn e2e_erasure_receipt_verification_and_timeout_slashing() {
         .filter(|pk| *pk != offender.as_array())
     {
         let signer = &find_operator_by_pk(&env.operators, pk).0;
-        let live = member_liveness(&env, &signer.pubkey(), 1, &committee_heads(&env, &read_job(&env, 1)));
+        let live = member_liveness(&env, &signer.pubkey(), 1, &job1.committee);
         send_tx(&mut env.svm, &live, signer, &[signer]);
     }
     // Reject before timeout!
@@ -1325,26 +1316,31 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
         .airdrop(&challenger.pubkey(), 20_000_000_000)
         .unwrap();
 
-    // 1. Register real r=16 model from `winning_tile_r16.bin` and verify valid WinningTileProof on-chain!
+    // Register the fixture and reject a noncanonical admissibility flag.
     let root16: [u8; 32] = FIXTURE_TILE_R16[..32].try_into().unwrap();
     let bundle16_bytes = &FIXTURE_TILE_R16[32..];
+    let mut registration = RegisterModelArgs {
+        model_id: 10,
+        ptq1_merkle_root: root16,
+        dim_m: 16,
+        dim_k: 32,
+        dim_n: 32,
+        dim_r: 16,
+        block_admissible_flag: 2,
+        creator_royalty_pubkey: [0; 32],
+        royalty_bps: 0,
+    };
+    let register = |args: &RegisterModelArgs| ix_register_model(&env.program_id, &env.authority.pubkey(), args);
+    send_tx_err(
+        &mut env.svm,
+        &[register(&registration)],
+        &env.authority,
+        &[&env.authority],
+    );
+    registration.block_admissible_flag = 1;
     send_tx(
         &mut env.svm,
-        &[ix_register_model(
-            &env.program_id,
-            &env.authority.pubkey(),
-            &RegisterModelArgs {
-                model_id: 10,
-                ptq1_merkle_root: root16,
-                dim_m: 16,
-                dim_k: 32,
-                dim_n: 32,
-                dim_r: 16,
-                block_admissible_flag: 1,
-                creator_royalty_pubkey: [0; 32],
-                royalty_bps: 0,
-            },
-        )],
+        &[register(&registration)],
         &env.authority,
         &[&env.authority],
     );
@@ -1419,10 +1415,7 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
         &Address::default(),
         None,
     ));
-    let tile_cu = send_tx(&mut env.svm, &dispute_ixs, &user, &[&user]);
-    println!(
-        "[CU] dispute_winning_tile (real r=16 WinningTileProof + block_admissible): {tile_cu}"
-    );
+    send_tx_err(&mut env.svm, &dispute_ixs, &user, &[&user]);
 
     // 2. Register PTQ1_0 r=128 model committing Walsh-Hadamard H_128 -> objective fraud slash on-chain!
     let bad_root: [u8; 32] = FIXTURE_INADMISSIBLE_H128[..32].try_into().unwrap();
@@ -1489,15 +1482,6 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
             },
         ))
             .to_vec();
-        // Outstanding response and erasure windows reserve these rolling parents.
-        send_tx_err(&mut env.svm, &instructions, offender_kp, &[offender_kp]);
-        let ready = job1
-            .committee
-            .iter()
-            .map(|pk| read_member(&env, pk).locked_until_slot)
-            .max()
-            .unwrap();
-        warp_slot(&mut env.svm, ready);
         send_tx(&mut env.svm, &instructions, offender_kp, &[offender_kp])
     };
     let challenger_dregg = create_token_account(
@@ -1537,6 +1521,12 @@ fn e2e_winning_tile_r32_verification_and_ptq1_stacked_h_slashing() {
     )
     .unwrap();
     assert_eq!(job1_after.status, JobStatus::Slashed as u8);
+    let model_account = env
+        .svm
+        .get_account(&dreggference_sdk::model_pda(&env.program_id, 11).0)
+        .unwrap();
+    let model = dreggference_wire::protocol::ModelRecord::unpack(&model_account.data).unwrap();
+    assert_eq!(model.block_admissible_flag, 0);
     let before = env.svm.get_balance(&user.pubkey()).unwrap();
     let refund = dreggference_sdk::ix_refund_slashed_job(&env.program_id, &user.pubkey(), 1, None);
     send_tx(&mut env.svm, &[refund], &challenger, &[&challenger, &user]);
@@ -2305,15 +2295,6 @@ fn rejects_stacked_h_zero_weight_tile_dispute() {
             },
         ))
             .to_vec();
-        // Outstanding response and erasure windows reserve these rolling parents.
-        send_tx_err(&mut env.svm, &instructions, m1_kp, &[m1_kp]);
-        let ready = job1
-            .committee
-            .iter()
-            .map(|pk| read_member(&env, pk).locked_until_slot)
-            .max()
-            .unwrap();
-        warp_slot(&mut env.svm, ready);
         send_tx(&mut env.svm, &instructions, m1_kp, &[m1_kp])
     };
     for ix in build_proof_upload_ixs(
@@ -2546,51 +2527,37 @@ fn rejects_unbond_slash_evasion() {
         deployment.data[12] = 1;
         deployment.data[13..45].copy_from_slice(auth.pubkey().as_ref());
         svm.set_account(data, deployment).unwrap();
+        let valid = InitConfigArgs {
+            col_dispute_program_id: court.to_bytes(),
+            dregg_mint: DREGG_MINT,
+            builder_treasury: [0x11; 32],
+            gpu_bps: DEFAULT_GPU_BPS,
+            custodian_bps: DEFAULT_CUSTODIAN_BPS,
+            treasury_bps: DEFAULT_TREASURY_BPS,
+            slash_bps: DEFAULT_SLASH_BPS,
+            unbond_slots: 1_000,
+            challenge_window_slots: 150,
+            erasure_window_slots: 300,
+            max_bond_cap: 100_000_000_000,
+            min_operator_bond: 10_000_000_000,
+            dregg_decimals: DREGG_DECIMALS,
+        };
         for bad_args in [
             InitConfigArgs {
-                col_dispute_program_id: court.to_bytes(),
-                dregg_mint: DREGG_MINT,
-                builder_treasury: [0x11; 32],
-                gpu_bps: DEFAULT_GPU_BPS,
-                custodian_bps: DEFAULT_CUSTODIAN_BPS,
-                treasury_bps: DEFAULT_TREASURY_BPS,
                 slash_bps: 0,
-                unbond_slots: 1_000,
-                challenge_window_slots: 150,
-                erasure_window_slots: 300,
-                max_bond_cap: 100_000_000_000,
-                min_operator_bond: 10_000_000_000,
-                dregg_decimals: DREGG_DECIMALS,
+                ..valid.clone()
             },
             InitConfigArgs {
-                col_dispute_program_id: court.to_bytes(),
-                dregg_mint: DREGG_MINT,
-                builder_treasury: [0x11; 32],
-                gpu_bps: DEFAULT_GPU_BPS,
-                custodian_bps: DEFAULT_CUSTODIAN_BPS,
-                treasury_bps: DEFAULT_TREASURY_BPS,
-                slash_bps: DEFAULT_SLASH_BPS,
-                unbond_slots: 449, // < 150 + 300!
-                challenge_window_slots: 150,
-                erasure_window_slots: 300,
-                max_bond_cap: 100_000_000_000,
-                min_operator_bond: 10_000_000_000,
-                dregg_decimals: DREGG_DECIMALS,
+                unbond_slots: 449,
+                ..valid.clone()
             },
             InitConfigArgs {
-                col_dispute_program_id: court.to_bytes(),
-                dregg_mint: DREGG_MINT,
-                builder_treasury: [0x11; 32],
-                gpu_bps: DEFAULT_GPU_BPS,
-                custodian_bps: DEFAULT_CUSTODIAN_BPS,
-                treasury_bps: DEFAULT_TREASURY_BPS,
-                slash_bps: DEFAULT_SLASH_BPS,
-                unbond_slots: 1_000,
-                challenge_window_slots: 150,
-                erasure_window_slots: 300,
-                max_bond_cap: 100_000_000_000,
                 min_operator_bond: 0,
-                dregg_decimals: DREGG_DECIMALS,
+                ..valid.clone()
+            },
+            InitConfigArgs {
+                dregg_mint: dreggference_wire::protocol::NATIVE_SOL_MINT,
+                ..valid
             },
         ] {
             let ix = ix_init_config(&pid, &auth.pubkey(), &bad_args);
@@ -2697,7 +2664,7 @@ fn rejects_unbond_slash_evasion() {
     let mid_bond = OperatorBond::unpack(&env.svm.get_account(&bond_pda).unwrap().data).unwrap();
     assert_eq!(mid_bond.bonded_amount, 0);
     assert_eq!(mid_bond.unbonding_amount, initial_bond);
-    assert!(mid_bond.locked_until_slot >= 450);
+    assert!(mid_bond.withdraw_locked_until_slot >= 450);
 
     // Premature withdrawal fails!
     let w_ix = ix_withdraw_unbond(
@@ -2725,7 +2692,7 @@ fn rejects_unbond_slash_evasion() {
         .filter(|pk| *pk != evader_pk.as_array())
     {
         let signer = &find_operator_by_pk(&env.operators, pk).0;
-        let live = member_liveness(&env, &signer.pubkey(), 0, &committee_heads(&env, &read_job(&env, 0)));
+        let live = member_liveness(&env, &signer.pubkey(), 0, &read_job(&env, 0).committee);
         send_tx(&mut env.svm, &live, signer, &[signer]);
     }
     warp_slot(&mut env.svm, job.submit_slot + 305);
@@ -3079,9 +3046,9 @@ fn rejects_cross_job_erasure_receipt_replay() {
         [neg_three, neg_three, one, neg_three],
     ];
     let syn_tags = [
-        erasure_transcript_tag(0, 42, 7, &syn_commits, &syn_pi),
-        erasure_transcript_tag(1, 42, 7, &syn_commits, &syn_pi),
-        erasure_transcript_tag(2, 42, 7, &syn_commits, &syn_pi),
+        erasure_transcript_tag(0, 42, 7, &[[0; 32]; 3], &syn_commits, &syn_pi),
+        erasure_transcript_tag(1, 42, 7, &[[0; 32]; 3], &syn_commits, &syn_pi),
+        erasure_transcript_tag(2, 42, 7, &[[0; 32]; 3], &syn_commits, &syn_pi),
     ];
     let syn_core = ErasureReceipt {
         realm: 42,
@@ -3126,7 +3093,7 @@ fn rejects_cross_job_erasure_receipt_replay() {
     );
 
     // 3b. Real 3-committee-signed receipt with mismatched `prev_commits` vs `job.settled_root` -> REJECTED!
-    let wrong_prev = prev_commits;
+    let wrong_prev = [[0x71; 32], [0x72; 32], [0x73; 32]];
     let wrong_prev_rec = attest_erasure_core_for_committee(
         &env.program_id, 0,
         FIXTURE_ERASURE,
@@ -3448,6 +3415,21 @@ fn rejects_grinded_committee_selection() {
 }
 
 #[test]
+fn rejects_mismatched_response_cid_bypassing_column_court() {
+    let mut env = setup_env();
+    let user = Keypair::new();
+    let open = open_sol_job(&mut env, &user);
+    let job = assign(&mut env, &user, &open);
+    assert_eq!(job.prompt_is_cid, 1);
+    let member = &find_operator_by_pk(&env.operators, &job.committee[0]).0;
+    let mut args = response_args(&env, &job);
+    args.response_is_cid = 0;
+    let instructions = attested_response(&env, &member.pubkey(), &args);
+    send_tx_err(&mut env.svm, &instructions, member, &[member]);
+    assert_eq!(read_job(&env, job.job_id).status, JobStatus::Open as u8);
+}
+
+#[test]
 fn rejects_single_custodian_post_response() {
     let mut env = setup_env();
     let user = Keypair::new();
@@ -3499,7 +3481,7 @@ fn locks_all_three_committee_bonds_during_challenge() {
     for pk in &job.committee {
         let bond = read_member(&env, pk);
         assert_eq!(bond.active_challenges, 1);
-        assert!(bond.locked_until_slot >= job.erasure_challenge_slot + 300);
+        assert!(bond.withdraw_locked_until_slot >= job.erasure_challenge_slot + 300);
     }
 }
 
@@ -3513,7 +3495,7 @@ fn honest_custodian_self_exonerates_when_peer_withholds() {
         let member = &find_operator_by_pk(&env.operators, pk).0;
         let wrong = member_liveness(&env, &member.pubkey(), 0, &[[8; 32]; 3]);
         send_tx_err(&mut env.svm, &wrong, member, &[member]);
-        let live = member_liveness(&env, &member.pubkey(), 0, &committee_heads(&env, &read_job(&env, 0)));
+        let live = member_liveness(&env, &member.pubkey(), 0, &read_job(&env, 0).committee);
         send_tx(&mut env.svm, &live, member, &[member]);
         send_tx_err(&mut env.svm, &live, member, &[member]);
     }
@@ -3579,7 +3561,7 @@ fn empty_bond_timeout_refunds_and_three_individual_signatures_finalize() {
                 &env,
                 &member.pubkey(),
                 job.job_id,
-                &committee_heads(&env, &read_job(&env, job.job_id)),
+                &job.committee,
             );
             send_tx(&mut env.svm, &ix, member, &[member]);
         }
@@ -3997,5 +3979,50 @@ fn migrates_legacy_bonds_and_job_snapshots_idempotently() {
             );
             assert_eq!(env.svm.get_account(&address).unwrap().data, expected);
         }
+    }
+}
+
+#[test]
+fn overlapping_jobs_keep_independent_erasure_liabilities() {
+    let mut env = setup_env();
+    let user = Keypair::new();
+    let first = challenged_job(&mut env, &user);
+    let open = ix_submit_prompt_sol(
+        &env.program_id,
+        &user.pubkey(),
+        1,
+        &SubmitPromptArgs {
+            model_id: 9,
+            mode: JobMode::Optimistic as u8,
+            escrow_amount: 1234567,
+            payment_decimals: 9,
+            prompt_is_cid: 1,
+            prompt_payload: vec![7; 32],
+        },
+    );
+    send_and_assign(&mut env.svm, &[open], &user, &[&user]);
+    let second = read_job(&env, 1);
+    let ingest = committee_heads(&env, &second);
+    let member = &find_operator_by_pk(&env.operators, &second.committee[0]).0;
+    let votes = attested_response(&env, &member.pubkey(), &response_args(&env, &second));
+    send_tx(&mut env.svm, &votes, member, &[member]);
+    let ix = ix_challenge_erasure(&env.program_id, &user.pubkey(), 1, &second.committee);
+    send_tx(&mut env.svm, &[ix], &user, &[&user]);
+    let heads = committee_heads(&env, &first);
+    assert!(first
+        .committee
+        .iter()
+        .any(|pk| read_member(&env, pk).active_challenges == 2));
+    for (job, prev) in [(&second, ingest), (&first, first.committee)] {
+        for pk in &job.committee {
+            let key = &find_operator_by_pk(&env.operators, pk).0;
+            let live = member_liveness(&env, &key.pubkey(), job.job_id, &prev);
+            send_tx(&mut env.svm, &live, key, &[key]);
+        }
+        assert_eq!(read_job(&env, job.job_id).erasure_resolved, 1);
+    }
+    assert_eq!(committee_heads(&env, &first), heads);
+    for pk in first.committee.iter().chain(&second.committee) {
+        assert_eq!(read_member(&env, pk).active_challenges, 0);
     }
 }

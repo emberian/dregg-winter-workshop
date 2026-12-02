@@ -119,15 +119,18 @@ fn handle_append_chunk(
     let end = offset
         .checked_add(chunk.len())
         .ok_or(ProgramError::InvalidInstructionData)?;
-    if end > total_len || PBUF_HEADER_LEN + end > data.len() {
+    let written = u32::from_le_bytes(data[44..48].try_into().unwrap()) as usize;
+    if chunk.is_empty()
+        || offset != written
+        || end > total_len
+        || PBUF_HEADER_LEN + end > data.len()
+    {
         return Err(ProgramError::InvalidInstructionData);
     }
     data[PBUF_HEADER_LEN + offset..PBUF_HEADER_LEN + end].copy_from_slice(chunk);
-    let written = u32::from_le_bytes(data[44..48].try_into().unwrap()) as usize;
-    let new_written = written.max(end);
-    data[44..48].copy_from_slice(&(new_written as u32).to_le_bytes());
+    data[44..48].copy_from_slice(&(end as u32).to_le_bytes());
     // Auto-freeze & compute pinned SHA-256 digest ONCE when the final byte lands!
-    if new_written == total_len {
+    if end == total_len {
         let digest = proof_buffer_digest(&data[PBUF_HEADER_LEN..PBUF_HEADER_LEN + total_len]);
         data[48..80].copy_from_slice(&digest);
         data[4] = 1;
@@ -354,7 +357,9 @@ fn handle_close_account(
             return Err(ProgramError::InvalidAccountData);
         }
         let magic = &data[0..4];
-        let stored_auth = if magic == PBUF_MAGIC && data.len() >= PBUF_HEADER_LEN {
+        let stored_auth = if magic == [0; 4] && target.is_signer() {
+            authority.address().as_ref()
+        } else if magic == PBUF_MAGIC && data.len() >= PBUF_HEADER_LEN {
             &data[8..40]
         } else if magic == ZCLB_STATE_MAGIC && data.len() >= FIXED_HEADER_LEN {
             &data[OFF_AUTHORITY..OFF_AUTHORITY + 32]

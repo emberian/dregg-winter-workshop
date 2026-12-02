@@ -18,7 +18,7 @@ use std::{
 
 use crate::crypto::{ed25519_pk_to_montgomery, keypair_to_signing_key, keypair_to_x25519_secret};
 use dark_pcg_custody::verifiable_unlearn::{
-    Fault, IngestPayload, PlasticCustodian, PlasticOwner, DK,
+    Fault, IngestPayload, PlasticCustodian, PlasticCustodianState, PlasticOwner, DK,
 };
 use dreggference_wire::erasure::{settled_commits_root, ErasureReceipt};
 use snow::{Builder, StatelessTransportState};
@@ -234,7 +234,9 @@ fn retry<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
             Err(e)
                 if matches!(
                     e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused |
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof |
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) && start.elapsed() < Duration::from_secs(15) =>
             {
                 thread::sleep(Duration::from_millis(25))
@@ -247,10 +249,16 @@ fn dialer(path: PathBuf, p: Placement, key: Keypair, from: usize, to: usize) -> 
     let listener = UnixListener::bind(path)?;
     thread::spawn(move || -> io::Result<()> {
         let (unix, _) = listener.accept()?;
-        let mut net =
-            retry(|| TcpStream::connect_timeout(&p.endpoints[to], Duration::from_secs(2)))?;
-        net.set_nodelay(true)?;
-        let channel = handshake(&mut net, &p, &key, from, to, true)?;
+        let (net, channel) = retry(|| {
+            let mut net = TcpStream::connect_timeout(&p.endpoints[to], Duration::from_secs(2))?;
+            net.set_nodelay(true)?;
+            net.set_read_timeout(Some(Duration::from_secs(3)))?;
+            net.set_write_timeout(Some(Duration::from_secs(3)))?;
+            let channel = handshake(&mut net, &p, &key, from, to, true)?;
+            net.set_read_timeout(None)?;
+            net.set_write_timeout(None)?;
+            Ok((net, channel))
+        })?;
         tunnel(net, unix, channel, None)
     });
     Ok(())
@@ -304,18 +312,12 @@ fn observe_owner(
         send_upstream(&mut engine, &request)?;
         let reply = upstream_frame(&mut engine)?;
         if tag == cmd::INGEST_COMMIT && reply.first() == Some(&0) {
-            // UpdatePart: verdict, batch, length-prefixed eps_commit, seed and state_commit.
-            if [9, 49, 89]
-                .iter()
-                .any(|i| reply.get(*i..i + 8) != Some(&32u64.to_le_bytes()))
-            {
-                return Err(invalid("invalid update receipt"));
-            }
-            let own: [u8; 32] = reply
-                .get(97..129)
-                .ok_or_else(|| invalid("short receipt"))?
-                .try_into()
-                .map_err(invalid)?;
+            let mut fields = dark_pcg_custody::wire::R::new(&reply);
+            let _verdict = fields.u8()?;
+            let _batch = fields.u64()?;
+            let _epsilon: &[u8; 32] = fields.bytes()?.try_into().map_err(invalid)?;
+            let _seed: &[u8; 32] = fields.bytes()?.try_into().map_err(invalid)?;
+            let own: [u8; 32] = fields.bytes()?.try_into().map_err(invalid)?;
             *head.lock().unwrap() = Some(own);
         }
         send_upstream(&mut link, &reply)?;
@@ -325,7 +327,56 @@ fn observe_owner(
     }
 }
 pub fn serve(p: Placement, member: usize, key: Keypair, listener: TcpListener) -> io::Result<()> {
-    serve_with_head(p, member, key, listener, LocalHead::default())
+    p.check(member, &key)?;
+    let state = realm_state(
+        &p.program,
+        p.job_id,
+        &p.owner,
+        &p.committee,
+        member,
+        [0; 32],
+    )?;
+    serve_with_head(p, member, key, listener, LocalHead::default(), state)
+}
+
+pub type OperatorRealm = Arc<std::sync::Mutex<PlasticCustodianState>>;
+
+fn realm_context(
+    program: &[u8; 32],
+    job: u64,
+    owner: &[u8; 32],
+    committee: &[[u8; 32]; 3],
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"dreggference/operator-realm/v1");
+    hash.update(program);
+    hash.update(job.to_le_bytes());
+    hash.update(owner);
+    for member in committee {
+        hash.update(member);
+    }
+    hash.finalize().into()
+}
+
+pub fn realm_state(
+    program: &[u8; 32],
+    job: u64,
+    owner: &[u8; 32],
+    committee: &[[u8; 32]; 3],
+    member: usize,
+    checkpoint: [u8; 32],
+) -> io::Result<OperatorRealm> {
+    let operator = committee
+        .get(member)
+        .ok_or_else(|| invalid("custodian index"))?;
+    Ok(Arc::new(std::sync::Mutex::new(PlasticCustodianState::new(
+        *operator,
+        member,
+        job,
+        realm_context(program, job, owner, committee),
+        checkpoint,
+    ))))
 }
 
 pub fn serve_with_head(
@@ -334,6 +385,7 @@ pub fn serve_with_head(
     key: Keypair,
     listener: TcpListener,
     head: LocalHead,
+    state: OperatorRealm,
 ) -> io::Result<()> {
     if member >= 3 {
         return Err(invalid("custodian index"));
@@ -350,6 +402,7 @@ pub fn serve_with_head(
         )?;
     }
     let dir = directory.path().to_owned();
+    let context = realm_context(&p.program, p.job_id, &p.owner, &p.committee);
     let signing = keypair_to_signing_key(&key);
     let (finished, acknowledged) = std::sync::mpsc::channel();
     thread::spawn(move || {
@@ -423,7 +476,7 @@ pub fn serve_with_head(
         }
     });
     PlasticCustodian::start_with_key_and_fault(member, directory.path(), signing, Fault::Honest)?
-        .serve()?;
+        .serve_with_state(&mut *state.lock().map_err(invalid)?, context)?;
     // The private engine exits after writing the last ACK to its Unix socket.
     // Keep this process alive until the owner has received it and closed the tunnel.
     let _ = acknowledged.recv_timeout(Duration::from_secs(5));
@@ -449,7 +502,7 @@ impl OwnerSession {
                 j,
             )?;
         }
-        let mut owner = PlasticOwner::connect(directory.path())?;
+        let mut owner = PlasticOwner::connect_pinned(directory.path(), job.committee)?;
         owner.setup(job.job_id)?;
         if owner.custodian_pks() != job.committee {
             return Err(invalid("setup returned a different committee"));

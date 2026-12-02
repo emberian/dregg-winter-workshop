@@ -30,7 +30,7 @@ use solana_signer::Signer;
 use crate::admissibility::ModelAdmissibilityGate;
 use crate::chain::{ChainClient, TxReceipt};
 use crate::crypto::keypair_to_signing_key;
-use crate::custody_mesh::{serve_with_head, LocalHead, Placement};
+use crate::custody_mesh::{realm_state, serve_with_head, LocalHead, OperatorRealm, Placement};
 use crate::NodeError;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 
@@ -626,9 +626,9 @@ fn journal_name(program: &Address, member: &Address, job: u64, root: &[u8; 32]) 
 #[derive(Serialize, Deserialize)]
 struct VoteRecord {
     certificate: Vec<u8>,
-    digest: [u8; 32],
 }
 struct LocalSession {
+    state: OperatorRealm,
     listener: Option<TcpListener>,
     endpoint: std::net::SocketAddr,
     head: LocalHead,
@@ -686,13 +686,10 @@ fn assigned_heads(
     };
     Some([a, b, c])
 }
-/// Reproduce the public commitment diagnostic. Its envelope and contents are public:
-/// only the owner and private custody engines ever handle the sealed prompt key.
-pub(crate) fn diagnostic_envelope(
+/// Reproduce the signed worker's public diagnostic from the on-chain commitment.
+pub(crate) fn diagnostic_response(
     job: &PromptJob,
     model_root: [u8; 32],
-    context: &PeerJob,
-    worker: &[u8; 32],
 ) -> Result<Vec<u8>, NodeError> {
     use crate::inference::{InferenceBackend, InferenceRequest, MockEchoWorker};
     if job.prompt_is_cid != 0 || job.prompt_len < 36 || &job.prompt_data[..4] != b"DFC2" {
@@ -710,31 +707,17 @@ pub(crate) fn diagnostic_envelope(
         model_ptq1_root: model_root,
     };
     let public = MockEchoWorker::new("public-commitment").infer(&req)?;
-    let mut h = TurboShake256::new(0x47);
-    h.absorb(b"dreggference/public-diagnostic-envelope/v1")
-        .absorb(&context.program)
-        .absorb(&context.input_hash)
-        .absorb_u64(job.job_id)
-        .absorb(worker);
-    Ok(crate::crypto::encrypt_response_for_user(
-        &job.user,
-        job.job_id,
-        job.model_id,
-        &public.completion,
-        h.digest32(),
-    )?
-    .to_bytes())
+    Ok([b"DFD1".as_slice(), &public.completion].concat())
 }
 
 fn verifies_worker_output(
     job: &PromptJob,
     model: &dreggference_wire::protocol::ModelRecord,
-    context: &PeerJob,
     packet: &WorkerResultPacket,
     verifier: Option<&(crate::inference::Ptq1MatrixWorker, PathBuf)>,
 ) -> bool {
     if job.prompt_is_cid == 0 {
-        return diagnostic_envelope(job, model.ptq1_merkle_root, context, &packet.gpu_worker)
+        return diagnostic_response(job, model.ptq1_merkle_root)
             .is_ok_and(|expected| expected == packet.response_payload);
     }
     let Some((engine, dir)) = verifier else {
@@ -822,7 +805,8 @@ impl<B: PeerShareBus> CustodianNode<B> {
         let my_pk = self.pubkey_bytes();
         let accounts = chain.get_program_accounts(&self.program_id, &disc::JOB)?;
 
-        'jobs: for acc in accounts {
+        let mut live_jobs = std::collections::BTreeSet::new();
+        for acc in accounts {
             let Some(job) = PromptJob::unpack(&acc.data) else {
                 continue;
             };
@@ -837,6 +821,12 @@ impl<B: PeerShareBus> CustodianNode<B> {
             let status = JobStatus::from_u8(job.status).unwrap_or(JobStatus::Open);
             let mode = JobMode::from_u8(job.mode).unwrap_or(JobMode::Optimistic);
 
+            if matches!(
+                status,
+                JobStatus::Open | JobStatus::Challenged | JobStatus::Responded
+            ) {
+                live_jobs.insert(job.job_id);
+            }
             match status {
                 JobStatus::Open => {
                     // Enforce pre-response model admissibility BEFORE decrypting or posting!
@@ -865,9 +855,28 @@ impl<B: PeerShareBus> CustodianNode<B> {
                     let session = match self.sessions.entry(job.job_id) {
                         std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                         std::collections::btree_map::Entry::Vacant(e) => {
+                            let checkpoint = chain.fetch_operator_bond(&self.program_id, &self.keypair.pubkey())?.last_custody_commit;
+                            if let Some(dir) = &self.state_dir {
+                                // A daemon restart loses live shares. Never initialize a second
+                                // engine for a realm whose first private session has already begun.
+                                std::fs::create_dir_all(dir)?;
+                                let marker = dir.join(format!("{}-{}-{}.realm", self.program_id, self.keypair.pubkey(), job.job_id));
+                                match std::fs::File::create_new(marker) {
+                                    Ok(mut file) => {
+                                        use std::io::Write;
+                                        file.write_all(&checkpoint)?;
+                                        file.sync_all()?;
+                                        std::fs::File::open(dir)?.sync_all()?;
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                                    Err(e) => return Err(e.into()),
+                                }
+                            }
+                            let state = realm_state(self.program_id.as_array(), job.job_id, &job.user, &job.committee, my_committee_idx, checkpoint)?;
                             let listener = TcpListener::bind((self.custody_ip, 0))?;
                             let endpoint = listener.local_addr()?;
                             e.insert(LocalSession {
+                                state,
                                 listener: Some(listener),
                                 endpoint,
                                 head: LocalHead::default(),
@@ -899,9 +908,10 @@ impl<B: PeerShareBus> CustodianNode<B> {
                             let listener = session.listener.take().unwrap();
                             let key = self.keypair.insecure_clone();
                             let head = session.head.clone();
+                            let state = session.state.clone();
                             std::thread::spawn(move || {
                                 if let Err(error) =
-                                    serve_with_head(layout, my_committee_idx, key, listener, head)
+                                    serve_with_head(layout, my_committee_idx, key, listener, head, state)
                                 {
                                     eprintln!("custody session ended: {error}");
                                 }
@@ -938,13 +948,11 @@ impl<B: PeerShareBus> CustodianNode<B> {
                     {
                         continue;
                     }
-                    // The engines authenticate this job's ingest and retirement. Each operator
-                    // additionally signs the same transition against the current settlement heads.
-                    let slot = chain.get_slot()?;
+                    let mut checkpoints = [[0; 32]; 3];
                     for (i, pk) in job.committee.iter().enumerate() {
-                        let bond = chain.fetch_operator_bond(&self.program_id, &Address::new_from_array(*pk))?;
-                        if mode == JobMode::Optimistic && slot < bond.locked_until_slot { continue 'jobs; }
-                        receipt.prev_commits[i] = bond.last_custody_commit;
+                        checkpoints[i] = chain.fetch_operator_bond(
+                            &self.program_id, &Address::new_from_array(*pk),
+                        )?.last_custody_commit;
                     }
                     let digest = receipt.attestation_digest(self.program_id.as_array(), job.job_id);
                     let mut vote = ErasureAttestationShare {
@@ -977,7 +985,6 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         || !verifies_worker_output(
                             &job,
                             &model,
-                            &context,
                             &pkt,
                             self.matrix_verifier.as_ref(),
                         )
@@ -1000,7 +1007,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         self.program_id.as_array(),
                         &job,
                         &args,
-                        &receipt.prev_commits,
+                        &checkpoints,
                     );
                     if let Some(dir) = &self.state_dir {
                         let journal = DirShareBus::new(dir)?;
@@ -1014,7 +1021,6 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         journal.write_atomic(&format!("{}-{}-{}.intent", self.program_id, self.keypair.pubkey(), job.job_id), &invariant)?;
                         let record = serde_json::to_vec(&VoteRecord {
                             certificate: receipt.to_bytes(),
-                            digest,
                         })
                         .map_err(|e| NodeError::Serialization(e.to_string()))?;
                         journal.write_atomic(
@@ -1053,7 +1059,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                                 &self.program_id,
                                 &job,
                                 &args,
-                                &receipt.prev_commits,
+                                &checkpoints,
                                 &[a, b, c],
                             ),
                             ix_post_response(
@@ -1110,6 +1116,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                 _ => {}
             }
         }
+        self.sessions.retain(|job, _| live_jobs.contains(job));
         Ok(report)
     }
 

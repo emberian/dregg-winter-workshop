@@ -32,11 +32,11 @@ Mechanizes the exact Round-3 economic and custody invariants of
    `rebond_resets_last_clean_epoch_no_free_reputation`, `unreset_rebond_grants_free_4x_reputation`,
    `sybil_cap_committee_capture_bounds`)**.
 6. **Persisted `OperatorBond.last_custody_commit` & `(program_id, job_id)`-Bound Erasure Chaining
-   (`encodeErasureAttestPreimage_injective`, `postLiveness_preserves_bond_and_advances_state`,
+   (`encodeErasureAttestPreimage_injective`, `postLiveness_releases_member_liability`,
    `unanswered_member_remains_in_timeout_slash_set`,
-   `erasure_state_chain_blocks_cross_job_and_stale_replay`,
-   `unanchored_self_referential_erasure_allows_indefinite_replay`,
-   `one_honest_custodian_refresh_bijection`)**.
+   `full_receipt_preserves_checkpoints`,
+   `erasure_attestation_separates_jobs`,
+   `third_additive_share_is_unique`)**.
 -/
 
 namespace Dreggference.VaultInvariants
@@ -55,7 +55,6 @@ def dreggMintBytes : List UInt8 :=
 
 theorem dreggMintBytes_len : dreggMintBytes.length = 32 := rfl
 
-def defaultGpuBps       : Nat := 7000
 def defaultCustodianBps : Nat := 1500
 def defaultTreasuryBps  : Nat := 1500
 def defaultSlashBps     : Nat := 5000
@@ -71,12 +70,6 @@ def maxCleanEpochs          : Nat := 15
 
 def zeroDigest32 : Digest32 := Vector.replicate 32 0
 
-private theorem digest32_eq_of_toList_eq {a b : Digest32} (h : a.toList = b.toList) : a = b := by
-  cases a with | mk arr1 h1 =>
-  cases b with | mk arr2 h2 =>
-    have hArr : arr1 = arr2 := Array.ext' h
-    subst hArr; rfl
-
 /-- Exact shipped Round-3 `OperatorBond` account struct
     (`dreggference-wire/src/protocol.rs:701-769`, `LEN = 180` with `last_custody_commit` at `148..180`). -/
 structure OperatorBond where
@@ -85,7 +78,7 @@ structure OperatorBond where
   bondedAmount : UInt64
   unbondingAmount : UInt64
   unbondReadySlot : UInt64
-  lockedUntilSlot : UInt64
+  withdrawLockedUntilSlot : UInt64
   epochsClean : UInt64
   reputationWeight : BitVec 128
   slashedCount : UInt32
@@ -103,7 +96,7 @@ def operatorBondLen : Nat := 180
 def encodeOperatorBond (disc : Vector UInt8 8) (b : OperatorBond) : List UInt8 :=
   disc.toList ++ b.operator.toList ++ b.vault.toList ++
   leBytes b.bondedAmount.toNat 8 ++ leBytes b.unbondingAmount.toNat 8 ++
-  leBytes b.unbondReadySlot.toNat 8 ++ leBytes b.lockedUntilSlot.toNat 8 ++
+  leBytes b.unbondReadySlot.toNat 8 ++ leBytes b.withdrawLockedUntilSlot.toNat 8 ++
   leBytes b.epochsClean.toNat 8 ++ leBytes b.reputationWeight.toNat 16 ++
   leBytes b.slashedCount.toNat 4 ++ leBytes b.activeChallenges.toNat 4 ++
   [b.autoCompound, b.active, b.bump, b.vaultBump] ++ leBytes b.lastCleanEpoch.toNat 8 ++
@@ -119,7 +112,7 @@ theorem operatorBond_trailing_custody_commit (disc : Vector UInt8 8) (b : Operat
   generalize hp :
     disc.toList ++ b.operator.toList ++ b.vault.toList ++
     leBytes b.bondedAmount.toNat 8 ++ leBytes b.unbondingAmount.toNat 8 ++
-    leBytes b.unbondReadySlot.toNat 8 ++ leBytes b.lockedUntilSlot.toNat 8 ++
+    leBytes b.unbondReadySlot.toNat 8 ++ leBytes b.withdrawLockedUntilSlot.toNat 8 ++
     leBytes b.epochsClean.toNat 8 ++ leBytes b.reputationWeight.toNat 16 ++
     leBytes b.slashedCount.toNat 4 ++ leBytes b.activeChallenges.toNat 4 ++
     [b.autoCompound, b.active, b.bump, b.vaultBump] ++ leBytes b.lastCleanEpoch.toNat 8 = pre
@@ -331,16 +324,16 @@ def lockBondForChallenge (b : OperatorBond) (deadline : UInt64) : Option Operato
   if b.activeChallenges = 0xffffffff then none
   else some { b with
     activeChallenges := b.activeChallenges + 1
-    lockedUntilSlot := max b.lockedUntilSlot deadline }
+    withdrawLockedUntilSlot := max b.withdrawLockedUntilSlot deadline }
 
 /-- Exact `WITHDRAW_UNBOND` gate (`dreggference-program/src/processor.rs:600-610`). -/
 def mayWithdrawBond (b : OperatorBond) (slot : UInt64) : Bool :=
   b.activeChallenges == 0 && b.unbondingAmount != 0 &&
-    slot >= b.unbondReadySlot && slot >= b.lockedUntilSlot
+    slot >= b.unbondReadySlot && slot >= b.withdrawLockedUntilSlot
 
 theorem challenge_blocks_withdrawal (b b' : OperatorBond) (deadline slot : UInt64)
     (hOpened : lockBondForChallenge b deadline = some b') :
-    mayWithdrawBond b' slot = false ∧ b'.lockedUntilSlot ≥ deadline := by
+    mayWithdrawBond b' slot = false ∧ b'.withdrawLockedUntilSlot ≥ deadline := by
   unfold lockBondForChallenge at hOpened
   split at hOpened
   · contradiction
@@ -358,7 +351,7 @@ theorem challenge_blocks_withdrawal (b b' : OperatorBond) (deadline slot : UInt6
       · exact UInt64.le_refl _
       · rename_i hNotLe
         exact UInt64.le_iff_toNat_le.mpr (by
-          by_cases h : deadline.toNat ≤ b.lockedUntilSlot.toNat
+          by_cases h : deadline.toNat ≤ b.withdrawLockedUntilSlot.toNat
           · exact h
           · exact False.elim (hNotLe (UInt64.le_iff_toNat_le.mpr (by omega))))
 
@@ -375,7 +368,7 @@ theorem committee_challenge_blocks_all_three_withdrawals
     (bonds bonds' : Fin 3 → OperatorBond) (deadline : UInt64)
     (hLocked : lockCommitteeForChallenge bonds deadline = some bonds') :
     ∀ (i : Fin 3) (slot : UInt64),
-      mayWithdrawBond (bonds' i) slot = false ∧ (bonds' i).lockedUntilSlot ≥ deadline := by
+      mayWithdrawBond (bonds' i) slot = false ∧ (bonds' i).withdrawLockedUntilSlot ≥ deadline := by
   unfold lockCommitteeForChallenge at hLocked
   cases h0 : lockBondForChallenge (bonds 0) deadline with
   | none => rw [h0] at hLocked; cases hLocked
@@ -421,7 +414,7 @@ theorem open_column_case_pauses_settle_and_locks_committee
     (hOpen : openColumnCase job bonds caseAddr opener deadline = some (job', bonds')) :
     (∀ now win, maySettleJob job' now win = false) ∧
     (∀ (i : Fin 3) (slot : UInt64),
-      mayWithdrawBond (bonds' i) slot = false ∧ (bonds' i).lockedUntilSlot ≥ deadline) := by
+      mayWithdrawBond (bonds' i) slot = false ∧ (bonds' i).withdrawLockedUntilSlot ≥ deadline) := by
   unfold openColumnCase at hOpen
   split at hOpen
   · rename_i hCond
@@ -483,7 +476,7 @@ def stepTimedUnbond (st : Nat × OperatorBondVault) (act : TimedUnbondAction) :
     else none
   | .withdrawUnbond =>
     if 0 < v.unbonding ∧ v.unbondReadySlot ≤ slot ∧
-       v.challengeDeadline < slot ∧ v.activeChallenges = 0 then
+       v.challengeDeadline ≤ slot ∧ v.activeChallenges = 0 then
       some (slot, { v with unbonding := 0, unbondReadySlot := 0 })
     else none
 
@@ -509,13 +502,13 @@ def slashBondVault (v : OperatorBondVault) (slashAmount : Nat) : Option (Operato
     slots (`slot' = slot0 + totalElapsedSlots actions`):
     - If `0 < v.activeChallenges`, withdrawal is blocked for **ALL** arbitrary future slots
       (`totalElapsedSlots actions` completely unbounded, even past `challengeDeadline` and `unbondReadySlot`!);
-    - If `slot0 + totalElapsedSlots actions ≤ v.challengeDeadline`, withdrawal is blocked throughout
+    - If `slot0 + totalElapsedSlots actions < v.challengeDeadline`, withdrawal is blocked throughout
       the advancing window even when `activeChallenges = 0`;
     In BOTH cases, `staked + unbonding` is strictly invariant across the entire trace, `slot`
     genuinely advances by `totalElapsedSlots actions`, and slashing extracts 100% of `slashAmt`! -/
 theorem cannot_escape_slash_by_unbonding
     (slot0 : Nat) (v : OperatorBondVault) (actions : List TimedUnbondAction)
-    (hGuarded : 0 < v.activeChallenges ∨ slot0 + totalElapsedSlots actions ≤ v.challengeDeadline)
+    (hGuarded : 0 < v.activeChallenges ∨ slot0 + totalElapsedSlots actions < v.challengeDeadline)
     (hCovered : v.maxSlashableLiability ≤ v.totalHeld)
     (slashAmt : Nat) (hSlashLe : slashAmt ≤ v.maxSlashableLiability) :
     let res := runTimedUnbondSeq (slot0, v) actions
@@ -526,7 +519,7 @@ theorem cannot_escape_slash_by_unbonding
       slashBondVault res.2 slashAmt = some (vSlashed, slashAmt) ∧
       vSlashed.totalHeld + slashAmt = v.totalHeld := by
   have hSeq : ∀ (acts : List TimedUnbondAction) (curSlot : Nat) (cur : OperatorBondVault),
-      (0 < cur.activeChallenges ∨ curSlot + totalElapsedSlots acts ≤ cur.challengeDeadline) →
+      (0 < cur.activeChallenges ∨ curSlot + totalElapsedSlots acts < cur.challengeDeadline) →
       let r := runTimedUnbondSeq (curSlot, cur) acts
       r.1 = curSlot + totalElapsedSlots acts ∧ r.2.totalHeld = cur.totalHeld := by
     intro acts
@@ -539,7 +532,7 @@ theorem cannot_escape_slash_by_unbonding
       cases a with
       | advanceSlot d =>
         have hG' : 0 < cur.activeChallenges ∨
-            (curSlot + d) + totalElapsedSlots rest ≤ cur.challengeDeadline := by
+            (curSlot + d) + totalElapsedSlots rest < cur.challengeDeadline := by
           simp only [totalElapsedSlots] at hG
           rcases hG with hCh | hDl
           · left; exact hCh
@@ -549,11 +542,11 @@ theorem cannot_escape_slash_by_unbonding
         exact ⟨by omega, hRec.2⟩
       | requestUnbond amount unbondSlots =>
         have hG' : 0 < cur.activeChallenges ∨
-            curSlot + totalElapsedSlots rest ≤ cur.challengeDeadline := by
+            curSlot + totalElapsedSlots rest < cur.challengeDeadline := by
           simpa [totalElapsedSlots] using hG
         dsimp only [runTimedUnbondSeq, stepTimedUnbond, totalElapsedSlots]
         by_cases hCond : 0 < amount ∧ amount ≤ cur.staked ∧ cur.unbonding = 0
-        · rw [ite_true_branch hCond]
+        · rw [ite_eq_left hCond]
           dsimp only []
           have hRec := ih curSlot { cur with
             staked := cur.staked - amount
@@ -565,18 +558,18 @@ theorem cannot_escape_slash_by_unbonding
             unbondReadySlot := curSlot + unbondSlots } : OperatorBondVault).totalHeld = cur.totalHeld := by
             dsimp only [OperatorBondVault.totalHeld]; omega
           exact ⟨hRec.1, hRec.2.trans hHeld⟩
-        · rw [ite_false_branch hCond]
+        · rw [ite_eq_right hCond]
           exact ih curSlot cur hG'
       | withdrawUnbond =>
         have hG' : 0 < cur.activeChallenges ∨
-            curSlot + totalElapsedSlots rest ≤ cur.challengeDeadline := by
+            curSlot + totalElapsedSlots rest < cur.challengeDeadline := by
           simpa [totalElapsedSlots] using hG
         dsimp only [runTimedUnbondSeq, stepTimedUnbond, totalElapsedSlots]
         have hNoW : ¬ (0 < cur.unbonding ∧ cur.unbondReadySlot ≤ curSlot ∧
-            cur.challengeDeadline < curSlot ∧ cur.activeChallenges = 0) := by
+            cur.challengeDeadline ≤ curSlot ∧ cur.activeChallenges = 0) := by
           rintro ⟨_, _, hDl, hCh⟩
           rcases hG' with hPos | hLe <;> omega
-        rw [ite_false_branch hNoW]
+        rw [ite_eq_right hNoW]
         exact ih curSlot cur hG'
   intro res
   have hInv := hSeq actions slot0 v hGuarded
@@ -586,7 +579,7 @@ theorem cannot_escape_slash_by_unbonding
   have hCanSlash : slashAmt ≤ res.2.totalHeld := by omega
   refine ⟨hRes1, hRes2, by omega, ?_⟩
   dsimp only [slashBondVault]
-  rw [ite_true_branch hCanSlash]
+  rw [ite_eq_left hCanSlash]
   refine ⟨_, rfl, ?_⟩
   dsimp only [OperatorBondVault.totalHeld] at hRes2 hCanSlash ⊢
   omega
@@ -628,24 +621,8 @@ theorem slashedBit_laws (mask : UInt8) (i j : Fin 3) :
     (j ≠ i → isSlashedBit (setSlashedBit mask i) j = isSlashedBit mask j) ∧
     (isSlashedBit mask j = true → isSlashedBit (setSlashedBit mask i) j = true) := by
   have hm : mask.toNat < 256 := mask.toNat_lt
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · match i with
-    | ⟨0, _⟩ => dsimp only [isSlashedBit, committeeBit]; rfl
-    | ⟨1, _⟩ => dsimp only [isSlashedBit, committeeBit]; rfl
-    | ⟨2, _⟩ => dsimp only [isSlashedBit, committeeBit]; rfl
-  · unfold setSlashedBit
-    split
-    · assumption
-    · rename_i hNot
-      have hNotEq : (mask.toNat / committeeBit i) % 2 ≠ 1 := by
-        intro hEq; apply hNot; unfold isSlashedBit; exact beq_iff_eq.mpr hEq
-      unfold isSlashedBit
-      rw [UInt8.toNat_ofNat', show (2 : Nat) ^ 8 = 256 from rfl]
-      match i with
-      | ⟨0, _⟩ => dsimp only [committeeBit] at hNotEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
-      | ⟨1, _⟩ => dsimp only [committeeBit] at hNotEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
-      | ⟨2, _⟩ => dsimp only [committeeBit] at hNotEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
-  · intro hNe
+  have other : j ≠ i → isSlashedBit (setSlashedBit mask i) j = isSlashedBit mask j := by
+    intro hNe
     unfold setSlashedBit
     split
     · rfl
@@ -664,33 +641,32 @@ theorem slashedBit_laws (mask : UInt8) (i j : Fin 3) :
       | ⟨1, _⟩, ⟨2, _⟩ => dsimp only [committeeBit] at hNotEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; congr 1; omega
       | ⟨2, _⟩, ⟨0, _⟩ => dsimp only [committeeBit] at hNotEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; congr 1; omega
       | ⟨2, _⟩, ⟨1, _⟩ => dsimp only [committeeBit] at hNotEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; congr 1; omega
+  refine ⟨?_, ?_, other, ?_⟩
+  · match i with
+    | ⟨0, _⟩ => dsimp only [isSlashedBit, committeeBit]; rfl
+    | ⟨1, _⟩ => dsimp only [isSlashedBit, committeeBit]; rfl
+    | ⟨2, _⟩ => dsimp only [isSlashedBit, committeeBit]; rfl
+  · unfold setSlashedBit
+    split
+    · assumption
+    · rename_i hNot
+      have hNotEq : (mask.toNat / committeeBit i) % 2 ≠ 1 := by
+        intro hEq; apply hNot; unfold isSlashedBit; exact beq_iff_eq.mpr hEq
+      unfold isSlashedBit
+      rw [UInt8.toNat_ofNat', show (2 : Nat) ^ 8 = 256 from rfl]
+      match i with
+      | ⟨0, _⟩ => dsimp only [committeeBit] at hNotEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
+      | ⟨1, _⟩ => dsimp only [committeeBit] at hNotEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
+      | ⟨2, _⟩ => dsimp only [committeeBit] at hNotEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
   · intro hj
     by_cases hEq : j = i
-    · subst hEq
-      unfold setSlashedBit; rw [ite_true_branch hj]; exact hj
-    · unfold setSlashedBit
-      split
-      · exact hj
-      · rename_i hNot
-        have hNotEq : (mask.toNat / committeeBit i) % 2 ≠ 1 := by
-          intro hE; apply hNot; unfold isSlashedBit; exact beq_iff_eq.mpr hE
-        unfold isSlashedBit at hj ⊢
-        rw [UInt8.toNat_ofNat', show (2 : Nat) ^ 8 = 256 from rfl]
-        have hjEq : (mask.toNat / committeeBit j) % 2 = 1 := beq_iff_eq.mp hj
-        match i, j with
-        | ⟨0, _⟩, ⟨0, _⟩ => exact False.elim (hEq rfl)
-        | ⟨1, _⟩, ⟨1, _⟩ => exact False.elim (hEq rfl)
-        | ⟨2, _⟩, ⟨2, _⟩ => exact False.elim (hEq rfl)
-        | ⟨0, _⟩, ⟨1, _⟩ => dsimp only [committeeBit] at hNotEq hjEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
-        | ⟨0, _⟩, ⟨2, _⟩ => dsimp only [committeeBit] at hNotEq hjEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
-        | ⟨1, _⟩, ⟨0, _⟩ => dsimp only [committeeBit] at hNotEq hjEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
-        | ⟨1, _⟩, ⟨2, _⟩ => dsimp only [committeeBit] at hNotEq hjEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
-        | ⟨2, _⟩, ⟨0, _⟩ => dsimp only [committeeBit] at hNotEq hjEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
-        | ⟨2, _⟩, ⟨1, _⟩ => dsimp only [committeeBit] at hNotEq hjEq ⊢; rw [Nat.mod_eq_of_lt (b := 256) (by omega)]; simp; omega
+    · subst j; unfold setSlashedBit; rw [ite_eq_left hj]; exact hj
+    · rw [other hEq]; exact hj
 
 /-- Single-operator on-chain slash transition (`slash_operator_bond_indexed`, `processor.rs:2036-2110`). -/
 def applySlashToBond (b : OperatorBond) (slashBps : Nat) (clockEpoch : UInt64) : OperatorBond :=
   let totalAtRisk := b.bondedAmount.toNat + b.unbondingAmount.toNat
+  if totalAtRisk = 0 then b else
   let sp := computeSlashSplit totalAtRisk slashBps
   let fromBonded := min sp.slashedTotal b.bondedAmount.toNat
   let fromUnbond := sp.slashedTotal - fromBonded
@@ -699,7 +675,7 @@ def applySlashToBond (b : OperatorBond) (slashBps : Nat) (clockEpoch : UInt64) :
     unbondingAmount := UInt64.ofNat (b.unbondingAmount.toNat - fromUnbond)
     epochsClean := 0
     lastCleanEpoch := clockEpoch
-    slashedCount := b.slashedCount + 1 }
+    slashedCount := if b.slashedCount = (4294967295 : UInt32) then (4294967295 : UInt32) else b.slashedCount + 1 }
 
 /-- Helper applying `applySlashToBond` to committee slot `i` ONLY if bit `i` in `slashedMask` is 0. -/
 def slashCommitteeMemberGuarded (i : Fin 3) (slashBps : Nat) (clockEpoch : UInt64)
@@ -785,19 +761,22 @@ def runJobSlashTrace :
     | none => runJobSlashTrace st rest
     | some st' => runJobSlashTrace st' rest
 
+def slashIncrement (b : OperatorBond) : Nat :=
+  if b.bondedAmount.toNat + b.unbondingAmount.toNat = 0 ∨ b.slashedCount = (4294967295 : UInt32) then 0 else 1
+
 /-- Exact bit-to-slash invariant linking `job.slashedMask` to each committee member's `slashedCount`
     and unslashed balances. -/
 def SlashedMaskInvariant (bonds0 : Fin 3 → OperatorBond)
     (job : PromptJobState) (bonds : Fin 3 → OperatorBond) : Prop :=
   ∀ i : Fin 3,
     (bonds i).slashedCount.toNat =
-      (bonds0 i).slashedCount.toNat + (if isSlashedBit job.slashedMask i then 1 else 0) ∧
+      (bonds0 i).slashedCount.toNat + (if isSlashedBit job.slashedMask i then slashIncrement (bonds0 i) else 0) ∧
     (isSlashedBit job.slashedMask i = false →
       (bonds i).bondedAmount = (bonds0 i).bondedAmount ∧
       (bonds i).unbondingAmount = (bonds0 i).unbondingAmount)
 
 private theorem slashCommitteeMemberGuarded_preserves_inv
-    (bonds0 : Fin 3 → OperatorBond) (hNoOvf : ∀ i : Fin 3, (bonds0 i).slashedCount.toNat + 1 < 2 ^ 32)
+    (bonds0 : Fin 3 → OperatorBond)
     (k : Fin 3) (slashBps : Nat) (clockEpoch : UInt64)
     (job : PromptJobState) (bonds : Fin 3 → OperatorBond)
     (hInv : SlashedMaskInvariant bonds0 job bonds) :
@@ -806,9 +785,9 @@ private theorem slashCommitteeMemberGuarded_preserves_inv
     (∀ j : Fin 3, j ≠ k → res.2 j = bonds j) := by
   unfold slashCommitteeMemberGuarded
   by_cases hBit : isSlashedBit job.slashedMask k = true
-  · rw [ite_true_branch hBit]
+  · rw [ite_eq_left hBit]
     exact ⟨hInv, fun _ _ => rfl⟩
-  · rw [ite_false_branch hBit]
+  · rw [ite_eq_right hBit]
     have hBitFalse : isSlashedBit job.slashedMask k = false := by
       cases hB : isSlashedBit job.slashedMask k with
       | false => rfl
@@ -822,11 +801,23 @@ private theorem slashCommitteeMemberGuarded_preserves_inv
       have hOld := (hInv i).1
       rw [hBitFalse] at hOld
       have hOldNat : (bonds i).slashedCount.toNat = (bonds0 i).slashedCount.toNat := by simpa using hOld
-      have hAdd : ((bonds i).slashedCount + 1).toNat = (bonds i).slashedCount.toNat + 1 := by
-        have hLt := hNoOvf i
-        rw [uint32_toNat_add_of_lt (by change (bonds i).slashedCount.toNat + 1 < 2 ^ 32; omega)]
-        rfl
-      refine ⟨by dsimp only [applySlashToBond]; rw [hAdd, hOldNat], fun hF => by cases hF⟩
+      have hs := (hInv i).2 hBitFalse
+      have hc : (bonds i).slashedCount = (bonds0 i).slashedCount :=
+        UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hOldNat)
+      refine ⟨?_, fun hF => by cases hF⟩
+      by_cases hEmpty : (bonds0 i).bondedAmount.toNat + (bonds0 i).unbondingAmount.toNat = 0
+      · simp [applySlashToBond, hs.1, hs.2, hc, hEmpty, slashIncrement]
+      · have hNonzero : ¬ ((bonds0 i).bondedAmount.toNat = 0 ∧ (bonds0 i).unbondingAmount.toNat = 0) := by omega
+        by_cases hMax : (bonds0 i).slashedCount = (4294967295 : UInt32)
+        · simp [applySlashToBond, hs.1, hs.2, hc, hNonzero, hMax, slashIncrement]
+        · have hLt : (bonds0 i).slashedCount.toNat + 1 < 2 ^ 32 := by
+            have hBound := (bonds0 i).slashedCount.toNat_lt
+            have hn : (bonds0 i).slashedCount.toNat ≠ 4294967295 := by
+              intro he; apply hMax
+              exact UInt32.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq he)
+            omega
+          simp [applySlashToBond, hs.1, hs.2, hc, hNonzero, hMax, slashIncrement, uint32_toNat_add_of_lt (x := (bonds0 i).slashedCount) (y := 1) hLt]
+
     · simp only [hEq, ↓reduceIte, (hLaws i).2.2.1 hEq]
       exact hInv i
 
@@ -875,9 +866,9 @@ private theorem lockCommittee_preserves_slashInv (bonds0 : Fin 3 → OperatorBon
 /-- **Apex Theorem 4C-1 — `slashed_mask` Prevents Double-Slashing Across ALL Three Slash Instructions
     (`slashed_mask_prevents_double_slash_across_all_paths`)**:
     Starting from ANY `PromptJob` with `slashedMask = 0` and ANY 3 committee bonds `bonds0`
-    (with no `u32` wrap on `slashedCount + 1`), across **EVERY** arbitrary interleaved sequence of
+    across **EVERY** arbitrary interleaved sequence of
     `OPEN_COLUMN_CASE`, `DISPUTE_WINNING_TILE`, `SLASH_ERASURE_TIMEOUT`, and `SLASH_FROM_COL_DISPUTE`:
-    1. Exact bit-to-slash accounting: `(bonds' i).slashedCount = (bonds0 i).slashedCount + bit_i`;
+    1. Exact bit-to-slash accounting: `(bonds' i).slashedCount increments once for a marked, funded bond with a non-saturated counter`;
     2. **NO operator can EVER be double-slashed on one job**: `(bonds' i).slashedCount ≤ (bonds0 i).slashedCount + 1`;
     3. Every unslashed committee member (`bit_i = 0`) retains 100% of their original `bondedAmount`
        and `unbondingAmount`;
@@ -885,7 +876,7 @@ private theorem lockCommittee_preserves_slashInv (bonds0 : Fin 3 → OperatorBon
 theorem slashed_mask_prevents_double_slash_across_all_paths
     (job0 : PromptJobState) (bonds0 : Fin 3 → OperatorBond)
     (hMask0 : job0.slashedMask = 0)
-    (hNoOvf : ∀ i : Fin 3, (bonds0 i).slashedCount.toNat + 1 < 2 ^ 32)
+
     (trace : List JobSlashIx) :
     let res := runJobSlashTrace (job0, bonds0) trace
     SlashedMaskInvariant bonds0 res.1 res.2 ∧
@@ -913,7 +904,7 @@ theorem slashed_mask_prevents_double_slash_across_all_paths
       dsimp only [stepJobSlash, disputeWinningTileSlash] at hSt
       split at hSt
       · cases hSt
-        exact (slashCommitteeMemberGuarded_preserves_inv bonds0 hNoOvf idx bps ep st.1 st.2 hInv).1
+        exact (slashCommitteeMemberGuarded_preserves_inv bonds0 idx bps ep st.1 st.2 hInv).1
       · cases hSt
     | erasureTimeout now dl ep bps =>
       dsimp only [stepJobSlash, slashErasureTimeout] at hSt
@@ -926,7 +917,7 @@ theorem slashed_mask_prevents_double_slash_across_all_paths
           intro idx cur hC
           by_cases hM : (cur.1.livenessCommitments idx == zeroDigest32) = true
           · simp only [hM, ↓reduceIte]
-            exact (slashCommitteeMemberGuarded_preserves_inv bonds0 hNoOvf idx bps ep cur.1 cur.2 hC).1
+            exact (slashCommitteeMemberGuarded_preserves_inv bonds0 idx bps ep cur.1 cur.2 hC).1
           · simp only [hM]; exact hC
         have h0 := hStepIdx 0 (st.1, st.2) hInv
         generalize hs0 : (if st.1.livenessCommitments 0 == zeroDigest32 then
@@ -943,11 +934,11 @@ theorem slashed_mask_prevents_double_slash_across_all_paths
     | colVerdict ep bps =>
       dsimp only [stepJobSlash, slashFromColDispute] at hSt
       split at hSt
-      · have h0 := (slashCommitteeMemberGuarded_preserves_inv bonds0 hNoOvf 0 bps ep st.1 st.2 hInv).1
+      · have h0 := (slashCommitteeMemberGuarded_preserves_inv bonds0 0 bps ep st.1 st.2 hInv).1
         generalize hs0 : slashCommitteeMemberGuarded 0 bps ep st.1 st.2 = st0 at h0 hSt
-        have h1 := (slashCommitteeMemberGuarded_preserves_inv bonds0 hNoOvf 1 bps ep st0.1 st0.2 h0).1
+        have h1 := (slashCommitteeMemberGuarded_preserves_inv bonds0 1 bps ep st0.1 st0.2 h0).1
         generalize hs1 : slashCommitteeMemberGuarded 1 bps ep st0.1 st0.2 = st1 at h1 hSt
-        have h2 := (slashCommitteeMemberGuarded_preserves_inv bonds0 hNoOvf 2 bps ep st1.1 st1.2 h1).1
+        have h2 := (slashCommitteeMemberGuarded_preserves_inv bonds0 2 bps ep st1.1 st1.2 h1).1
         generalize hs2 : slashCommitteeMemberGuarded 2 bps ep st1.1 st1.2 = st2 at h2 hSt
         cases hSt
         exact h2
@@ -972,14 +963,14 @@ theorem slashed_mask_prevents_double_slash_across_all_paths
   have hFin := hTraceInv trace (job0, bonds0) hInv0
   refine ⟨hFin, ?_, ?_⟩
   · intro i
-    have hi : (res.2 i).slashedCount.toNat =
-        (bonds0 i).slashedCount.toNat + (if isSlashedBit res.1.slashedMask i then 1 else 0) := (hFin i).1
-    cases hB : isSlashedBit res.1.slashedMask i <;> rw [hB] at hi <;> simp at hi <;> omega
+    have hi : (res.2 i).slashedCount.toNat = (bonds0 i).slashedCount.toNat + (if isSlashedBit res.1.slashedMask i then slashIncrement (bonds0 i) else 0) := (hFin i).1
+    have hInc : slashIncrement (bonds0 i) ≤ 1 := by unfold slashIncrement; split <;> decide
+    cases hB : isSlashedBit res.1.slashedMask i <;> simp [hB] at hi <;> omega
   · intro now win ep adm k bps j' b' hDisp other hNe
     unfold disputeWinningTileSlash at hDisp
     split at hDisp
     · cases hDisp
-      exact (slashCommitteeMemberGuarded_preserves_inv bonds0 hNoOvf k bps ep job0 bonds0 hInv0).2 other hNe
+      exact (slashCommitteeMemberGuarded_preserves_inv bonds0 k bps ep job0 bonds0 hInv0).2 other hNe
     · cases hDisp
 
 /-- Pre-fix unmasked `col_verdict` slash (omitting `slashed_mask` check — P1-1 bug). -/
@@ -1032,7 +1023,7 @@ theorem unmasked_cross_instruction_double_slash :
       some ({ (slashCommitteeMemberGuarded 0 defaultSlashBps 5 job0 bonds0).1 with status := .slashed },
             (slashCommitteeMemberGuarded 0 defaultSlashBps 5 job0 bonds0).2) := by
     unfold disputeWinningTileSlash
-    rw [ite_true_branch (by decide)]
+    rw [ite_eq_left (by decide)]
   let j1 := { (slashCommitteeMemberGuarded 0 defaultSlashBps 5 job0 bonds0).1 with status := .slashed }
   let bAfterTile := (slashCommitteeMemberGuarded 0 defaultSlashBps 5 job0 bonds0).2
   have hC : slashFromColDispute 5 defaultSlashBps { j1 with columnCase := pk1 } bAfterTile =
@@ -1052,7 +1043,7 @@ theorem unmasked_cross_instruction_double_slash :
                 (slashCommitteeMemberGuarded 0 defaultSlashBps 5 { j1 with columnCase := pk1 } bAfterTile).1
                 (slashCommitteeMemberGuarded 0 defaultSlashBps 5 { j1 with columnCase := pk1 } bAfterTile).2).2).2) := by
     unfold slashFromColDispute
-    rw [ite_true_branch ⟨Or.inr (Or.inr (Or.inl rfl)), by decide⟩]
+    rw [ite_eq_left ⟨Or.inr (Or.inr (Or.inl rfl)), by decide⟩]
   exact ⟨j1, bAfterTile, _, _, hD, by decide, by decide, by decide, by decide, hC,
     by decide, by decide, by decide, by decide⟩
 
@@ -1107,11 +1098,14 @@ theorem reputation_weight_capped_4x (bond sMax epochsClean : Nat) :
     omega
 
 /-- Exact shipped `ADVANCE_OPERATOR_EPOCH` transition (`processor.rs:662-668`). -/
-def advanceOperatorEpoch (clockEpoch delta : UInt64) (b : OperatorBond) : Option OperatorBond :=
-  if delta != 0 && b.active == 1 && b.lastCleanEpoch.toNat + delta.toNat ≤ clockEpoch.toNat then
+def advanceOperatorEpoch (clockEpoch delta : UInt64) (b : OperatorBond)
+    (authorized : Bool := true) (maxCap : Nat := deployedMaxBondCap) : Option OperatorBond :=
+  if delta != 0 && (authorized && b.active == 1) && b.lastCleanEpoch.toNat + delta.toNat ≤ clockEpoch.toNat then
+    let fresh := UInt64.ofNat (min (b.epochsClean.toNat + delta.toNat) maxCleanEpochs)
     some { b with
       lastCleanEpoch := b.lastCleanEpoch + delta
-      epochsClean := UInt64.ofNat (min (b.epochsClean.toNat + delta.toNat) maxCleanEpochs) }
+      epochsClean := fresh
+      reputationWeight := BitVec.ofNat 128 (computeReputationWeight b.bondedAmount.toNat maxCap fresh.toNat) }
   else none
 
 /-- Exact shipped Round-3 `BOND_OPERATOR` re-bond transition (`processor.rs:497-516`):
@@ -1123,15 +1117,17 @@ def bondOperatorStep (clockEpoch minBond maxCap amount : UInt64) (b : OperatorBo
     Option OperatorBond :=
   if b.bondedAmount.toNat + amount.toNat < 2 ^ 64 then
     let newAmt := b.bondedAmount + amount
-    let newWeight := BitVec.ofNat 128 (computeReputationWeight newAmt.toNat maxCap.toNat b.epochsClean.toNat)
+    let clean := if b.active = 0 then 0 else b.epochsClean
+    let newWeight := BitVec.ofNat 128 (computeReputationWeight newAmt.toNat maxCap.toNat clean.toNat)
     if newAmt.toNat ≥ minBond.toNat ∧ (b.unbondingAmount = 0 ∨ b.active ≠ 0) then
       some { b with
+        epochsClean := clean
         bondedAmount := newAmt
         reputationWeight := newWeight
         lastCleanEpoch := if b.active = 0 then clockEpoch else b.lastCleanEpoch
         active := 1 }
     else
-      some { b with bondedAmount := newAmt, reputationWeight := newWeight }
+      some { b with epochsClean := clean, bondedAmount := newAmt, reputationWeight := newWeight }
   else none
 
 /-- Legacy pre-fix `BOND_OPERATOR` omitting `if bond.active == 0 { bond.last_clean_epoch = clock.epoch }`. -/
@@ -1181,7 +1177,7 @@ theorem advanceOperatorEpoch_bounded_by_clock_and_cap
     (`rebond_resets_last_clean_epoch_no_free_reputation`)**:
     Whenever an inactive operator (`b0.active = 0`, `b0.unbondingAmount = 0`) re-bonds at epoch
     `eRebond` meeting `minBond` (`0 -> 1` transition):
-    1. `b1.active = 1`, `b1.lastCleanEpoch = eRebond`, `b1.epochsClean = b0.epochsClean`, AND
+    1. `b1.active = 1`, `b1.lastCleanEpoch = eRebond`, `b1.epochsClean = 0`, AND
        `b1.lastCustodyCommit = b0.lastCustodyCommit` (cannot reset custody chain via re-bond!);
     2. Calling `advanceOperatorEpoch eRebond delta b1` at the re-bond epoch `eRebond` returns `none`
        for EVERY `delta : UInt64` (ZERO unbonded epochs can be claimed!);
@@ -1195,7 +1191,7 @@ theorem rebond_resets_last_clean_epoch_no_free_reputation
     (hBond : bondOperatorStep eRebond minBond maxCap amount b0 = some b1) :
     b1.active = 1 ∧
     b1.lastCleanEpoch = eRebond ∧
-    b1.epochsClean = b0.epochsClean ∧
+    b1.epochsClean = 0 ∧
     b1.lastCustodyCommit = b0.lastCustodyCommit ∧
     (∀ delta : UInt64, advanceOperatorEpoch eRebond delta b1 = none) ∧
     (∀ eNow delta b2, advanceOperatorEpoch eNow delta b1 = some b2 →
@@ -1207,7 +1203,7 @@ theorem rebond_resets_last_clean_epoch_no_free_reputation
       rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt hNoOvf
     have hActCond : (b0.bondedAmount + amount).toNat ≥ minBond.toNat ∧
         (b0.unbondingAmount = 0 ∨ b0.active ≠ 0) := ⟨by omega, Or.inl hNoUnbond⟩
-    rw [ite_true_branch hActCond] at hBond
+    rw [ite_eq_left hActCond] at hBond
     injection hBond with hEq
     subst hEq
     refine ⟨rfl, rfl, rfl, rfl, ?_, ?_⟩
@@ -1272,14 +1268,14 @@ theorem unreset_rebond_grants_free_4x_reputation :
     have hMin0 : min 0 15 = 0 := rfl
     rw [hMin0, show 0 + 1 = 1 from rfl, hSqrt1, Nat.mul_one]
   refine ⟨⟨pk, pk, maxC, 0, 0, 0, 0, BitVec.ofNat 128 deployedMaxBondCap, 0, 0, 0, 1, 0, 0, 0, pk⟩,
-          ⟨pk, pk, maxC, 0, 0, 0, 15, BitVec.ofNat 128 deployedMaxBondCap, 0, 0, 0, 1, 0, 0, 15, pk⟩,
+          ⟨pk, pk, maxC, 0, 0, 0, 15, BitVec.ofNat 128 (computeReputationWeight maxC.toNat deployedMaxBondCap 15), 0, 0, 0, 1, 0, 0, 15, pk⟩,
           ⟨pk, pk, maxC, 0, 0, 0, 0, BitVec.ofNat 128 deployedMaxBondCap, 0, 0, 0, 1, 0, 0, 15, pk⟩,
-          ?_, by decide, ?_, ?_, by decide⟩
+          ?_, by rfl, ?_, ?_, by decide⟩
   · unfold buggyRebondWithoutReset
     have hOvf : (0 : UInt64).toNat + maxC.toNat < 2 ^ 64 := by decide
     have hAct : ((0 : UInt64) + maxC).toNat ≥ minB.toNat ∧ ((0 : UInt64) = 0 ∨ (0 : UInt8) ≠ 0) := by decide
     dsimp only [b0]
-    rw [ite_true_branch hOvf, ite_true_branch hAct]
+    rw [ite_eq_left hOvf, ite_eq_left hAct]
     simp only [UInt64.zero_add, UInt64.toNat_zero, maxC, hMaxNat, hWt1]
     rfl
   · simp only [computeReputationWeight, maxC, hMaxNat, h15Nat, maxCleanEpochs]
@@ -1290,7 +1286,7 @@ theorem unreset_rebond_grants_free_4x_reputation :
     have hOvf : (0 : UInt64).toNat + maxC.toNat < 2 ^ 64 := by decide
     have hAct : ((0 : UInt64) + maxC).toNat ≥ minB.toNat ∧ ((0 : UInt64) = 0 ∨ (0 : UInt8) ≠ 0) := by decide
     dsimp only [b0]
-    rw [ite_true_branch hOvf, ite_true_branch hAct]
+    rw [ite_eq_left hOvf, ite_eq_left hAct]
     simp only [UInt64.zero_add, UInt64.toNat_zero, maxC, hMaxNat, hWt1, ↓reduceIte]
     rfl
 
@@ -1422,7 +1418,7 @@ theorem encodeErasureAttestPreimage_injective {a b : ErasureAttestPreimage}
   simp only [List.append_assoc] at hEq
   have h0 := (append_eq_of_len_eq (rfl : erasureAttestDomainBytes.length = erasureAttestDomainBytes.length) hEq).2
   have h1 := append_eq_of_len_eq (by simp) h0
-  have hProg := digest32_eq_of_toList_eq h1.1
+  have hProg := vector_eq_of_toList_eq h1.1
   have h2 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h1.2
   have hJob := leBytes_u64_injective h2.1
   have h3 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h2.2
@@ -1430,18 +1426,18 @@ theorem encodeErasureAttestPreimage_injective {a b : ErasureAttestPreimage}
   have h4 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h3.2
   have hTgt := leBytes_u64_injective h4.1
   have h5 := append_eq_of_len_eq (by simp) h4.2
-  have hP0 := digest32_eq_of_toList_eq h5.1
+  have hP0 := vector_eq_of_toList_eq h5.1
   have h6 := append_eq_of_len_eq (by simp) h5.2
-  have hP1 := digest32_eq_of_toList_eq h6.1
+  have hP1 := vector_eq_of_toList_eq h6.1
   have h7 := append_eq_of_len_eq (by simp) h6.2
-  have hP2 := digest32_eq_of_toList_eq h7.1
+  have hP2 := vector_eq_of_toList_eq h7.1
   have h8 := append_eq_of_len_eq (by simp) h7.2
-  have hC0 := digest32_eq_of_toList_eq h8.1
+  have hC0 := vector_eq_of_toList_eq h8.1
   have h9 := append_eq_of_len_eq (by simp) h8.2
-  have hC1 := digest32_eq_of_toList_eq h9.1
+  have hC1 := vector_eq_of_toList_eq h9.1
   have h10 := append_eq_of_len_eq (by simp) h9.2
-  have hC2 := digest32_eq_of_toList_eq h10.1
-  have hCore := digest32_eq_of_toList_eq h10.2
+  have hC2 := vector_eq_of_toList_eq h10.1
+  have hCore := vector_eq_of_toList_eq h10.2
   refine ⟨hProg, hJob, hRealm, hTgt, ?_, ?_, hCore⟩
   · intro i; match i with | ⟨0, _⟩ => exact hP0 | ⟨1, _⟩ => exact hP1 | ⟨2, _⟩ => exact hP2
   · intro i; match i with | ⟨0, _⟩ => exact hC0 | ⟨1, _⟩ => exact hC1 | ⟨2, _⟩ => exact hC2
@@ -1461,15 +1457,6 @@ structure ErasureReceiptModel where
   sigs : Fin 3 → Digest32
   algebraicCoreOk : Bool
 
-/-- Exact on-chain `custody_heads(bonds, program, &job)` helper (`processor.rs:1852-1858`). -/
-def custodyHeads (bonds : Fin 3 → OperatorBond) : Fin 3 → Digest32 :=
-  fun i => (bonds i).lastCustodyCommit
-
-/-- Exact on-chain `advance_custody_heads(bonds, program, &job, &commits)` (`processor.rs:1860-1867`). -/
-def advanceCustodyHeads (bonds : Fin 3 → OperatorBond) (commits : Fin 3 → Digest32) :
-    Fin 3 → OperatorBond :=
-  fun i => { bonds i with lastCustodyCommit := commits i }
-
 /-- Exact `erasure_attestation_digest` scoped to `(programId, jobId)`. -/
 def erasureAttestDigest (H : List UInt8 → Digest32) (programId : Digest32) (jobId : UInt64)
     (prevHeads : Fin 3 → Digest32) (r : ErasureReceiptModel) : Digest32 :=
@@ -1480,15 +1467,12 @@ def verifyChainedAgainstHeads (r : ErasureReceiptModel) (heads : Fin 3 → Diges
   r.algebraicCoreOk &&
   (heads 0 != zeroDigest32 && heads 1 != zeroDigest32 && heads 2 != zeroDigest32) &&
   (heads 0 != heads 1 && heads 1 != heads 2 && heads 0 != heads 2) &&
+  (r.commits 0 != r.commits 1 && r.commits 1 != r.commits 2 && r.commits 0 != r.commits 2) &&
   (r.prevCommits 0 == heads 0 && r.prevCommits 1 == heads 1 && r.prevCommits 2 == heads 2) &&
   (r.commits 0 != zeroDigest32 && r.commits 1 != zeroDigest32 && r.commits 2 != zeroDigest32) &&
   (r.commits 0 != heads 0 && r.commits 1 != heads 1 && r.commits 2 != heads 2)
 
-/-- Exact Round-3 `POST_LIVENESS` transition (`processor.rs:1792-1850`):
-    reads `heads = custodyHeads bonds` from all 3 `OperatorBond` accounts, binds `(programId, job.jobId)`
-    in `erasureAttestDigest`, verifies `r.realm = job.jobId ∧ r.target = job.jobId`, verifies
-    `verifyChainedAgainstHeads` and member's Ed25519 signature, releases member's challenge, and on
-    the 3rd valid submission calls `advanceCustodyHeads` on ALL 3 `OperatorBond` accounts! -/
+/-- A member opens the receipt committed by this job and releases its own liability. -/
 def postLivenessStep
     (H : List UInt8 → Digest32)
     (sigVerify : Digest32 → Digest32 → Digest32 → Bool)
@@ -1498,16 +1482,15 @@ def postLivenessStep
     (member : Fin 3) (r : ErasureReceiptModel) (sig : Digest32)
     (job : PromptJobState) (bonds : Fin 3 → OperatorBond) :
     Option (PromptJobState × (Fin 3 → OperatorBond)) :=
-  let heads := custodyHeads bonds
-  let rAnchored := { r with prevCommits := heads }
-  let digest := erasureAttestDigest H programId job.jobId heads rAnchored
+  let heads := r.prevCommits
+  let digest := erasureAttestDigest H programId job.jobId heads r
   if now < deadline &&
      decide (job.status = .challenged) &&
      job.livenessCommitments member == zeroDigest32 &&
      digest == job.settledRoot &&
      r.realm == job.jobId &&
      r.target == job.jobId &&
-     verifyChainedAgainstHeads rAnchored heads &&
+     verifyChainedAgainstHeads r heads &&
      sigVerify (job.committee member) digest sig &&
      (bonds member).activeChallenges != 0 then
     let bondsRel : Fin 3 → OperatorBond := fun j =>
@@ -1521,16 +1504,12 @@ def postLivenessStep
         livenessCommitments := newHeads
         settledRoot := settledRootFn newHeads
         erasureResolved := 1
-        status := .responded }, advanceCustodyHeads bondsRel r.commits)
+        status := .responded }, bondsRel)
     else
       some ({ job with livenessCommitments := newHeads }, bondsRel)
   else none
 
-/-- Exact Round-3 `SUBMIT_ERASURE_RECEIPT` transition (`processor.rs:1939-2010`):
-    anchors `heads = custodyHeads bonds`, enforces `r.realm = job.jobId ∧ r.target = job.jobId`,
-    checks `digest = erasureAttestDigest H programId job.jobId heads r = job.settledRoot`,
-    checks `verifyChainedAgainstHeads r heads`, checks all 3 Ed25519 signatures by `job.committee`,
-    and persists `advanceCustodyHeads bonds r.commits` onto ALL 3 `OperatorBond` accounts! -/
+/-- A complete certificate clears the liabilities still outstanding for this job. -/
 def submitErasureReceiptStep
     (H : List UInt8 → Digest32)
     (sigVerify : Digest32 → Digest32 → Digest32 → Bool)
@@ -1540,7 +1519,7 @@ def submitErasureReceiptStep
     (r : ErasureReceiptModel)
     (job : PromptJobState) (bonds : Fin 3 → OperatorBond) :
     Option (PromptJobState × (Fin 3 → OperatorBond)) :=
-  let heads := custodyHeads bonds
+  let heads := r.prevCommits
   let digest := erasureAttestDigest H programId job.jobId heads r
   if now < deadline &&
      decide (job.status = .challenged) &&
@@ -1553,17 +1532,19 @@ def submitErasureReceiptStep
       r.custodianPks 2 == job.committee 2) &&
      sigVerify (job.committee 0) digest (r.sigs 0) &&
      sigVerify (job.committee 1) digest (r.sigs 1) &&
-     sigVerify (job.committee 2) digest (r.sigs 2) then
-    let bondsAdv := advanceCustodyHeads bonds r.commits
+     sigVerify (job.committee 2) digest (r.sigs 2) &&
+     decide (∀ i, job.livenessCommitments i = zeroDigest32 → (bonds i).activeChallenges ≠ 0) then
+    let bondsAdv := fun i => if job.livenessCommitments i = zeroDigest32 then
+      { bonds i with activeChallenges := (bonds i).activeChallenges - 1 } else bonds i
     some ({ job with
       settledRoot := settledRootFn r.commits
       erasureResolved := 1
       status := .responded }, bondsAdv)
   else none
 
-/-- **Apex Theorem 4E-1 — Hardened `POST_LIVENESS` Safety & Rolling Custody-Head Advancement
-    (`postLiveness_preserves_bond_and_advances_state`)**. -/
-theorem postLiveness_preserves_bond_and_advances_state
+/-- **Apex Theorem 4E-1 — Hardened `POST_LIVENESS` Independent Liability Release
+    (`postLiveness_releases_member_liability`)**. -/
+theorem postLiveness_releases_member_liability
     (H : List UInt8 → Digest32)
     (sigVerify : Digest32 → Digest32 → Digest32 → Bool)
     (settledRootFn : (Fin 3 → Digest32) → Digest32)
@@ -1575,13 +1556,12 @@ theorem postLiveness_preserves_bond_and_advances_state
     (bonds' member).bondedAmount = (bonds member).bondedAmount ∧
     (bonds' member).activeChallenges + 1 = (bonds member).activeChallenges ∧
     job'.livenessCommitments member ≠ zeroDigest32 ∧
-    job'.livenessCommitments member ≠ (bonds member).lastCustodyCommit ∧
+    job'.livenessCommitments member ≠ r.prevCommits member ∧
     member ∉ timeoutSlashSet job'.livenessCommitments ∧
     ((∀ i : Fin 3, job'.livenessCommitments i ≠ zeroDigest32) →
       job'.erasureResolved = 1 ∧ job'.status = .responded ∧
       job'.settledRoot = settledRootFn job'.livenessCommitments ∧
-      ∀ i : Fin 3, (bonds' i).lastCustodyCommit = r.commits i ∧
-        (bonds' i).lastCustodyCommit ≠ (bonds i).lastCustodyCommit) := by
+      ∀ i : Fin 3, (bonds' i).lastCustodyCommit = (bonds i).lastCustodyCommit) := by
   unfold postLivenessStep at hOk
   dsimp only [] at hOk
   split at hOk
@@ -1593,7 +1573,7 @@ theorem postLiveness_preserves_bond_and_advances_state
     rcases hChained with ⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, ⟨⟨hNz0, hNz1⟩, hNz2⟩⟩, ⟨⟨hCh0, hCh1⟩, hCh2⟩⟩
     have hMemNz : r.commits member ≠ zeroDigest32 := by
       match member with | ⟨0, _⟩ => exact hNz0 | ⟨1, _⟩ => exact hNz1 | ⟨2, _⟩ => exact hNz2
-    have hMemFresh : r.commits member ≠ (bonds member).lastCustodyCommit := by
+    have hMemFresh : r.commits member ≠ r.prevCommits member := by
       match member with
       | ⟨0, _⟩ => exact hCh0
       | ⟨1, _⟩ => exact hCh1
@@ -1605,13 +1585,12 @@ theorem postLiveness_preserves_bond_and_advances_state
         (if (2 : Fin 3) = member then r.commits member else job.livenessCommitments 2) != zeroDigest32) = true
     · simp only [hAll, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hOk
       rcases hOk with ⟨rfl, rfl⟩
-      refine ⟨by simp [advanceCustodyHeads], by simp [advanceCustodyHeads, hSubAdd], ?_, ?_, ?_, fun _ => ⟨rfl, rfl, rfl, ?_⟩⟩
+      refine ⟨by simp, by simp [hSubAdd], ?_, ?_, ?_, fun _ => ⟨rfl, rfl, rfl, ?_⟩⟩
       · simpa using hMemNz
       · simpa using hMemFresh
       · simp [timeoutSlashSet, List.mem_filter, hMemNz]
       · intro i
-        refine ⟨rfl, ?_⟩
-        match i with | ⟨0, _⟩ => exact hCh0 | ⟨1, _⟩ => exact hCh1 | ⟨2, _⟩ => exact hCh2
+        by_cases hi : i = member <;> simp [hi]
     · simp only [hAll, Bool.false_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hOk
       rcases hOk with ⟨rfl, rfl⟩
       refine ⟨by simp, by simp [hSubAdd], ?_, ?_, ?_, ?_⟩
@@ -1635,137 +1614,36 @@ theorem unanswered_member_remains_in_timeout_slash_set
     rcases hCases with rfl | rfl | rfl <;> simp
   simpa [timeoutSlashSet, List.mem_filter, hUnanswered] using hIn
 
-/-- **Apex Theorem 4E-3 — Persisted `last_custody_commit` & `(program_id, job_id)` Binding Blocks
-    Cross-Job, Cross-Program, and Stale Erasure Replay
-    (`erasure_state_chain_blocks_cross_job_and_stale_replay`)**:
-    Under a collision-free hash `H`:
-    1. **Rolling-head anti-replay**: Once `submitErasureReceiptStep` succeeds on `job₁` advancing
-       `bonds -> bonds'`, `(bonds' i).lastCustodyCommit = r.commits i ≠ r.prevCommits i`, so
-       replaying the SAME receipt `r` against `bonds'` on **ANY** subsequent job `job₂` (even with
-       identical committee, `jobId`, and `settledRoot`!) deterministically fails (`= none`);
-    2. **Cross-job / cross-program digest binding**: Distinct `(programId₁, jobId₁) ≠ (programId₂, jobId₂)`
-       produce strictly distinct `erasureAttestDigest`s even for identical `(prevHeads, r)`;
-    3. **3-of-3 honest-custodian unforgeability**: If ANY custodian `honestIdx : Fin 3` refuses to
-       sign the `(programId, job.jobId)`-bound digest, `submitErasureReceiptStep` returns `none`;
-    4. **Re-bond cannot reset custody head**: `bondOperatorStep` preserves `lastCustodyCommit` on
-       every operator bond! -/
-theorem erasure_state_chain_blocks_cross_job_and_stale_replay
-    (H : List UInt8 → Digest32) (hHCF : ∀ x y, H x = H y → x = y)
-    (sigVerify : Digest32 → Digest32 → Digest32 → Bool)
-    (settledRootFn : (Fin 3 → Digest32) → Digest32) :
-    -- (1) Rolling `last_custody_commit` blocks replaying ANY accepted receipt `r` on ANY next job:
-    (∀ programId now1 dl1 now2 dl2 r job1 job1' job2 bonds bonds',
-      submitErasureReceiptStep H sigVerify settledRootFn programId now1 dl1 r job1 bonds = some (job1', bonds') →
-      submitErasureReceiptStep H sigVerify settledRootFn programId now2 dl2 r job2 bonds' = none) ∧
-    -- (2) Distinct `(programId, jobId)` produce strictly distinct attestation digests:
-    (∀ prog1 prog2 jobId1 jobId2 heads r,
-      (prog1 ≠ prog2 ∨ jobId1 ≠ jobId2) →
-      erasureAttestDigest H prog1 jobId1 heads r ≠ erasureAttestDigest H prog2 jobId2 heads r) ∧
-    -- (3) Any honest custodian refusing to sign blocks receipt acceptance:
-    (∀ programId now dl r job bonds (honestIdx : Fin 3),
-      sigVerify (job.committee honestIdx)
-        (erasureAttestDigest H programId job.jobId (custodyHeads bonds) r) (r.sigs honestIdx) = false →
-      submitErasureReceiptStep H sigVerify settledRootFn programId now dl r job bonds = none) ∧
-    -- (4) Re-bonding preserves `lastCustodyCommit` (cannot roll back custody head):
-    (∀ ep minB maxC amt b b',
-      bondOperatorStep ep minB maxC amt b = some b' →
-      b'.lastCustodyCommit = b.lastCustodyCommit) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · intro programId now1 dl1 now2 dl2 r job1 job1' job2 bonds bonds' hOk1
-    unfold submitErasureReceiptStep at hOk1
-    dsimp only [] at hOk1
-    split at hOk1
-    · rename_i hG1
-      cases hOk1
-      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hG1
-      have hCh1 := hG1.1.1.1.1.2
-      unfold verifyChainedAgainstHeads at hCh1
-      simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq] at hCh1
-      have hPrev0 : r.prevCommits 0 = (bonds 0).lastCustodyCommit := hCh1.1.1.2.1.1
-      have hFresh0 : r.commits 0 ≠ (bonds 0).lastCustodyCommit := hCh1.2.1.1
-      have hNeHead0 : r.prevCommits 0 ≠ r.commits 0 := fun hEq => hFresh0 (hEq.symm.trans hPrev0)
-      unfold submitErasureReceiptStep
-      dsimp only []
-      have hVerifyFalse : verifyChainedAgainstHeads r (custodyHeads (advanceCustodyHeads bonds r.commits)) = false := by
-        unfold verifyChainedAgainstHeads custodyHeads advanceCustodyHeads
-        have hBeqF : (r.prevCommits 0 == r.commits 0) = false := by
-          cases hE : (r.prevCommits 0 == r.commits 0) with
-          | false => rfl
-          | true => exact False.elim (hNeHead0 (beq_iff_eq.mp hE))
-        simp [hBeqF]
-      simp [hVerifyFalse]
-    · cases hOk1
-  · intro prog1 prog2 jobId1 jobId2 heads r hNe hDigEq
-    have hPreEq := encodeErasureAttestPreimage_injective (hHCF _ _ hDigEq)
-    rcases hNe with hNeP | hNeJ
-    · exact hNeP hPreEq.1
-    · exact hNeJ hPreEq.2.1
-  · intro programId now dl r job bonds honestIdx hNoSig
-    unfold submitErasureReceiptStep
-    dsimp only []
-    match honestIdx with
-    | ⟨0, h0⟩ => rw [show (⟨0, h0⟩ : Fin 3) = 0 from rfl] at hNoSig; simp [hNoSig]
-    | ⟨1, h1⟩ => rw [show (⟨1, h1⟩ : Fin 3) = 1 from rfl] at hNoSig; simp [hNoSig]
-    | ⟨2, h2⟩ => rw [show (⟨2, h2⟩ : Fin 3) = 2 from rfl] at hNoSig; simp [hNoSig]
-  · intro ep minB maxC amt b b' hBond
-    unfold bondOperatorStep at hBond
-    split at hBond
-    · dsimp only [] at hBond
-      split at hBond
-      · injection hBond with hEq; subst hEq; rfl
-      · injection hBond with hEq; subst hEq; rfl
-    · cases hBond
+/-- Receipt verification for another job cannot roll back a newer operator checkpoint. -/
+theorem full_receipt_preserves_checkpoints
+    (H : List UInt8 → Digest32) (verify : Digest32 → Digest32 → Digest32 → Bool)
+    (root : (Fin 3 → Digest32) → Digest32) (prog : Digest32) (now dl : UInt64)
+    (r : ErasureReceiptModel) (job job' : PromptJobState) (before after : Fin 3 → OperatorBond)
+    (h : submitErasureReceiptStep H verify root prog now dl r job before = some (job', after)) :
+    job'.erasureResolved = 1 ∧ ∀ i, (after i).lastCustodyCommit = (before i).lastCustodyCommit ∧
+      (after i).activeChallenges = (if job.livenessCommitments i = zeroDigest32 then
+        (before i).activeChallenges - 1 else (before i).activeChallenges) := by
+  unfold submitErasureReceiptStep at h
+  dsimp only [] at h
+  split at h
+  · injection h with he
+    cases he
+    refine ⟨rfl, ?_⟩
+    intro i
+    by_cases hi : job.livenessCommitments i = zeroDigest32 <;> simp [hi]
+  · cases h
 
-/-- Legacy pre-fix `verify_chained(&r.prev_commits)` without persisted `last_custody_commit` or
-    `(program_id, job_id)` binding (P0-8 vulnerability). -/
-def legacySelfReferentialErasureAccepts (r : ErasureReceiptModel) : Bool :=
-  verifyChainedAgainstHeads r r.prevCommits
+/-- Different programs and job IDs select different attestation preimages. -/
+theorem erasure_attestation_separates_jobs (H : List UInt8 → Digest32)
+    (hHash : ∀ x y, H x = H y → x = y) (p q : Digest32) (j k : UInt64)
+    (heads : Fin 3 → Digest32) (r : ErasureReceiptModel) (different : p ≠ q ∨ j ≠ k) :
+    erasureAttestDigest H p j heads r ≠ erasureAttestDigest H q k heads r := by
+  intro equal
+  have h := encodeErasureAttestPreimage_injective (hHash _ _ equal)
+  exact different.elim (fun ne => ne h.1) (fun ne => ne h.2.1)
 
-/-- **Apex Falsifier 4E-4 — Pre-Fix Self-Referential `verify_chained(&r.prev_commits)` Allows
-    Indefinite Cross-Job Replay (`unanchored_self_referential_erasure_allows_indefinite_replay`)**:
-    Exhibits a concrete receipt `r` from `jobId = 0` that passes `legacySelfReferentialErasureAccepts`
-    for **EVERY** subsequent `jobId : UInt64` forever, whereas the hardened on-chain
-    `submitErasureReceiptStep` rejects replaying `r` on every `jobId ≠ 0` AND on any job after
-    `advanceCustodyHeads`! -/
-theorem unanchored_self_referential_erasure_allows_indefinite_replay :
-    let h0 : Digest32 := Vector.replicate 32 1
-    let h1 : Digest32 := Vector.replicate 32 2
-    let h2 : Digest32 := Vector.replicate 32 3
-    let c0 : Digest32 := Vector.replicate 32 4
-    let c1 : Digest32 := Vector.replicate 32 5
-    let c2 : Digest32 := Vector.replicate 32 6
-    let prevs : Fin 3 → Digest32 := fun i => match i with | ⟨0, _⟩ => h0 | ⟨1, _⟩ => h1 | ⟨2, _⟩ => h2
-    let comms : Fin 3 → Digest32 := fun i => match i with | ⟨0, _⟩ => c0 | ⟨1, _⟩ => c1 | ⟨2, _⟩ => c2
-    let r : ErasureReceiptModel := ⟨0, 0, prevs, comms, h0, prevs, prevs, true⟩
-    -- Pre-fix self-referential check accepts `r` unconditionally across ALL future jobs `jobId`:
-    (∀ _jobId : UInt64, legacySelfReferentialErasureAccepts r = true) ∧
-    -- Hardened check immediately rejects `r` on EVERY `jobId ≠ 0` AND after heads advance to `comms`:
-    (∀ H sigV srFn prog now dl (job : PromptJobState) bonds,
-      job.jobId ≠ 0 →
-      submitErasureReceiptStep H sigV srFn prog now dl r job bonds = none) ∧
-    verifyChainedAgainstHeads r comms = false := by
-  let h0 : Digest32 := Vector.replicate 32 1
-  let h1 : Digest32 := Vector.replicate 32 2
-  let h2 : Digest32 := Vector.replicate 32 3
-  let c0 : Digest32 := Vector.replicate 32 4
-  let c1 : Digest32 := Vector.replicate 32 5
-  let c2 : Digest32 := Vector.replicate 32 6
-  let prevs : Fin 3 → Digest32 := fun i => match i with | ⟨0, _⟩ => h0 | ⟨1, _⟩ => h1 | ⟨2, _⟩ => h2
-  let comms : Fin 3 → Digest32 := fun i => match i with | ⟨0, _⟩ => c0 | ⟨1, _⟩ => c1 | ⟨2, _⟩ => c2
-  let r : ErasureReceiptModel := ⟨0, 0, prevs, comms, h0, prevs, prevs, true⟩
-  refine ⟨fun _ => by decide, ?_, by decide⟩
-  intro H sigV srFn prog now dl job bonds hNe0
-  unfold submitErasureReceiptStep
-  dsimp only [r]
-  have hBeqF : ((0 : UInt64) == job.jobId) = false := by
-    cases hE : ((0 : UInt64) == job.jobId) with
-    | false => rfl
-    | true => exact False.elim (hNe0 (beq_iff_eq.mp hE).symm)
-  simp [hBeqF]
-
-/-- **Apex Theorem 4E-5 — Information-Theoretic Unrecoverability Under ≥ 1 Honest Custodian Deletion
-    (`one_honest_custodian_refresh_bijection`)**. -/
-theorem one_honest_custodian_refresh_bijection
+/-- Algebraic uniqueness of the third modular share given the total and two shares. -/
+theorem third_additive_share_is_unique
     {P : Nat} (hP : 0 < P)
     (s0 s1 s0' s1' : Nat) (ep : Nat) (hEp : ep < P) :
     let s2  := (ep + P - (s0 + s1) % P) % P
@@ -1918,11 +1796,11 @@ theorem one_honest_custodian_refresh_bijection
 #guard_msgs in
 #print axioms encodeErasureAttestPreimage_injective
 
-/-- info: 'Dreggference.VaultInvariants.postLiveness_preserves_bond_and_advances_state' depends on axioms: [propext,
+/-- info: 'Dreggference.VaultInvariants.postLiveness_releases_member_liability' depends on axioms: [propext,
  Classical.choice,
  Quot.sound] -/
 #guard_msgs in
-#print axioms postLiveness_preserves_bond_and_advances_state
+#print axioms postLiveness_releases_member_liability
 
 /-- info: 'Dreggference.VaultInvariants.unanswered_member_remains_in_timeout_slash_set' depends on axioms: [propext,
  Classical.choice,
@@ -1930,20 +1808,10 @@ theorem one_honest_custodian_refresh_bijection
 #guard_msgs in
 #print axioms unanswered_member_remains_in_timeout_slash_set
 
-/-- info: 'Dreggference.VaultInvariants.erasure_state_chain_blocks_cross_job_and_stale_replay' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms erasure_state_chain_blocks_cross_job_and_stale_replay
 
-/-- info: 'Dreggference.VaultInvariants.unanchored_self_referential_erasure_allows_indefinite_replay' depends on axioms: [propext,
- Classical.choice,
- Quot.sound] -/
-#guard_msgs in
-#print axioms unanchored_self_referential_erasure_allows_indefinite_replay
 
-/-- info: 'Dreggference.VaultInvariants.one_honest_custodian_refresh_bijection' depends on axioms: [propext, Quot.sound] -/
+/-- info: 'Dreggference.VaultInvariants.third_additive_share_is_unique' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
-#print axioms one_honest_custodian_refresh_bijection
+#print axioms third_additive_share_is_unique
 
 end Dreggference.VaultInvariants
