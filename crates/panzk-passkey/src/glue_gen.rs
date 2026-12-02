@@ -776,6 +776,18 @@ pub fn build_cdj_xorand_after_prefix(desc: &PiopDescriptor, prefix: &[u8], cdj_l
 /// product simplifies (`0 * B`, `1 * B`, `A * A`, `A * (A + 1)`) into a linear row (`Slot::Derived`
 /// in `panzk-voleith`, zero committed wires).
 pub fn simplify_circuit_with_fixed(circuit: &Circuit, fixed_inputs: &[(u32, bool)]) -> Circuit {
+    simplify_circuit_with_fixed_and_roots(circuit, fixed_inputs, &[])
+}
+
+/// [`simplify_circuit_with_fixed`] followed by backward dead-row linearization from
+/// `circuit.outputs()` and `extra_live_roots`: any row whose output wire cannot affect any live
+/// root is replaced by the derived zero form (`Slot::Derived`, zero committed wires) while keeping
+/// all wire indices unchanged.
+pub fn simplify_circuit_with_fixed_and_roots(
+    circuit: &Circuit,
+    fixed_inputs: &[(u32, bool)],
+    extra_live_roots: &[Lin],
+) -> Circuit {
     let inputs = circuit.inputs();
     let total_wires = circuit.wires();
     let mut env: Vec<Option<Lin>> = vec![None; total_wires];
@@ -801,6 +813,7 @@ pub fn simplify_circuit_with_fixed(circuit: &Circuit, fixed_inputs: &[(u32, bool
 
     let mut rows = Vec::with_capacity(circuit.rows().len());
     let zero = Lin { c: false, ws: Vec::new() };
+    let mut quad_cse: HashMap<(Vec<u32>, Vec<u32>), (u32, bool, bool, Lin)> = HashMap::new();
     for r in circuit.rows() {
         let a = subst(&r.a, &env);
         let b = subst(&r.b, &env);
@@ -816,14 +829,55 @@ pub fn simplify_circuit_with_fixed(circuit: &Circuit, fixed_inputs: &[(u32, bool
             let rhs = if a.c == b.c { dedup_lin(lin_add(&a, &c)) } else { c };
             (zero.clone(), zero.clone(), rhs)
         } else {
-            (a, b, c)
+            let (ka, ca, kb, cb) = if a.ws <= b.ws {
+                (a.ws.clone(), a.c, b.ws.clone(), b.c)
+            } else {
+                (b.ws.clone(), b.c, a.ws.clone(), a.c)
+            };
+            if let Some(&(prev_out, ca0, cb0, ref c0)) = quad_cse.get(&(ka.clone(), kb.clone())) {
+                let mut rhs = Lin {
+                    c: (ca0 && cb0) ^ (ca && cb) ^ c0.c ^ c.c,
+                    ws: vec![prev_out],
+                };
+                if cb0 ^ cb {
+                    rhs.ws.extend_from_slice(&ka);
+                }
+                if ca0 ^ ca {
+                    rhs.ws.extend_from_slice(&kb);
+                }
+                rhs.ws.extend_from_slice(&c0.ws);
+                rhs.ws.extend_from_slice(&c.ws);
+                (zero.clone(), zero.clone(), dedup_lin(rhs))
+            } else {
+                quad_cse.insert((ka, kb), (r.out, ca, cb, c.clone()));
+                (a, b, c)
+            }
         };
-        if na.ws.is_empty() && nb.ws.is_empty() && nc.ws.len() <= 1 {
+        if na.ws.is_empty() && nb.ws.is_empty() && nc.ws.len() <= 32 {
             env[r.out as usize] = Some(nc.clone());
         }
         rows.push(Row { out: r.out, a: na, b: nb, c: nc });
     }
-    let outputs = circuit.outputs().iter().map(|o| subst(o, &env)).collect();
+    let outputs: Vec<Lin> = circuit.outputs().iter().map(|o| subst(o, &env)).collect();
+    if !extra_live_roots.is_empty() {
+        let mut live = vec![false; total_wires];
+        for l in outputs.iter().chain(extra_live_roots.iter()) {
+            for &w in &l.ws {
+                live[w as usize] = true;
+            }
+        }
+        for r in rows.iter_mut().rev() {
+            if !live[r.out as usize] {
+                r.a = zero.clone();
+                r.b = zero.clone();
+                r.c = zero.clone();
+            } else {
+                for &w in r.a.ws.iter().chain(&r.b.ws).chain(&r.c.ws) {
+                    live[w as usize] = true;
+                }
+            }
+        }
+    }
     Circuit::from_rows(inputs, rows, outputs).expect("ordered simplified circuit")
 }
 

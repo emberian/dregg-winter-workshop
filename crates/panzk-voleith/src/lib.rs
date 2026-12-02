@@ -162,10 +162,10 @@ impl Params {
         Self { name: "faest-128f", k: split(120, 17), w_grind: 8, seed: SeedLen::L128, hash_rows: rows_for(120, Level::Classical), level: Level::Classical }
     }
 
-    /// The QROM set with FAEST-256s's `tau = 22`: `n_Delta = 250` (eight trees of depth 12,
-    /// fourteen of 11), `w_grind = 16`, so `n_Delta + w_grind = 266`; AES-256; four hash rows.
+    /// The QROM set with `tau = 14`: `n_Delta = 250` (twelve trees of depth 18, two of 17),
+    /// `w_grind = 16`, so `n_Delta + w_grind = 266`; AES-256; four hash rows.
     pub fn qrom_s() -> Self {
-        Self { name: "qrom-s", k: split(250, 22), w_grind: 16, seed: SeedLen::L256, hash_rows: rows_for(250, Level::Qrom), level: Level::Qrom }
+        Self { name: "qrom-s", k: split(250, 14), w_grind: 16, seed: SeedLen::L256, hash_rows: rows_for(250, Level::Qrom), level: Level::Qrom }
     }
 
     /// The QROM set with FAEST-256f's `tau` rounded to 33: `n_Delta = 250` (nineteen trees of
@@ -218,7 +218,7 @@ impl Params {
         let b = self.level.rbr_bits();
         let structural = !self.k.is_empty()
             && self.tau() <= MAX_TREES
-            && self.k.iter().all(|&k| (1..=16).contains(&k))
+            && self.k.iter().all(|&k| (1..=18).contains(&k))
             && self.n_delta() <= FIELD_BITS
             && self.w_grind <= MAX_GRIND
             && self.hash_rows >= 1
@@ -227,7 +227,7 @@ impl Params {
         structural.then_some(()).ok_or(VoleError::Params)
     }
 
-    /// The structural bounds (trees of depth 1 to 16, `n_Delta <= 320`, `w_grind <= 16`, so
+    /// The structural bounds (trees of depth 1 to 18, `n_Delta <= 320`, `w_grind <= 16`, so
     /// the honest prover grinds `2^16` hashes at most) and the exact 3-round Fiat-Shamir bounds
     /// of [`prove`]. At [`Level::Qrom`], enforces 256-bit keys and `>= 128` bits under the
     /// multi-round `[CDHZ25]` QROM envelope across all 3 rounds.
@@ -437,6 +437,113 @@ impl Proof {
         let open: usize = self.openings.iter().map(|o| params.seed.bytes() * o.siblings.len() + DIGEST_BYTES).sum();
         16 + DIGEST_BYTES + corr + 8 * self.msg2.u_hash.len() + DIGEST_BYTES + shape.ell.div_ceil(8) + 2 * 40 + 4 + open
     }
+
+    /// Canonical byte serialization matching [`Proof::byte_len`] for `(shape, params)`.
+    pub fn to_bytes(&self, shape: &Shape, params: &Params) -> Result<Vec<u8>, VoleError> {
+        check_shapes(shape, params, &self.msg1, &self.msg2, &self.openings)?;
+        let put_bits = |out: &mut Vec<u8>, words_slice: &[u64], bits: usize| {
+            let nbytes = bits.div_ceil(8);
+            for i in 0..nbytes {
+                out.push(((words_slice[i / 8] >> (8 * (i % 8))) & 0xff) as u8);
+            }
+        };
+        let mut out = Vec::with_capacity(self.byte_len(shape, params));
+        out.extend_from_slice(&self.msg1.iv);
+        out.extend_from_slice(&self.msg1.h_com);
+        for c in &self.msg1.corrections {
+            put_bits(&mut out, c, shape.lhat);
+        }
+        for &w in &self.msg2.u_hash {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&self.msg2.h_v);
+        put_bits(&mut out, &self.msg2.d, shape.ell);
+        out.extend_from_slice(&self.msg3.a_tilde.to_bytes());
+        out.extend_from_slice(&self.msg3.b_tilde.to_bytes());
+        out.extend_from_slice(&self.ctr.to_le_bytes());
+        let sb = params.seed.bytes();
+        for o in &self.openings {
+            for s in &o.siblings {
+                out.extend_from_slice(&s[..sb]);
+            }
+            out.extend_from_slice(&o.com);
+        }
+        debug_assert_eq!(out.len(), self.byte_len(shape, params));
+        Ok(out)
+    }
+
+    /// Strict canonical deserialization inverse to [`Proof::to_bytes`]: rejects truncation,
+    /// trailing bytes, and non-zero padding bits above `shape.lhat` or `shape.ell`.
+    pub fn from_bytes(bytes: &[u8], shape: &Shape, params: &Params) -> Result<Self, VoleError> {
+        params.check()?;
+        let corr_bytes = shape.lhat.div_ceil(8);
+        let u_bytes = 8 * FIELD_WORDS * params.hash_rows;
+        let d_bytes = shape.ell.div_ceil(8);
+        let sb = params.seed.bytes();
+        let open_bytes: usize = params.k.iter().map(|&k| sb * k + DIGEST_BYTES).sum();
+        let want_len = 16
+            + DIGEST_BYTES
+            + (params.tau() - 1) * corr_bytes
+            + u_bytes
+            + DIGEST_BYTES
+            + d_bytes
+            + 80
+            + 4
+            + open_bytes;
+        if bytes.len() != want_len {
+            return Err(VoleError::Shape("proof byte length"));
+        }
+        let mut off = 0usize;
+        let mut take = |n: usize| -> &[u8] {
+            let s = &bytes[off..off + n];
+            off += n;
+            s
+        };
+        let unpack_bits = |raw: &[u8], bits: usize, label: &'static str| -> Result<Vec<u64>, VoleError> {
+            if bits % 8 != 0 && let Some(&last) = raw.last() && (last >> (bits % 8)) != 0 {
+                return Err(VoleError::Shape(label));
+            }
+            let mut ws = vec![0u64; words(bits)];
+            for (i, &b) in raw.iter().enumerate() {
+                ws[i / 8] |= (b as u64) << (8 * (i % 8));
+            }
+            Ok(ws)
+        };
+        let iv: [u8; 16] = take(16).try_into().unwrap();
+        let h_com: Digest = take(DIGEST_BYTES).try_into().unwrap();
+        let mut corrections = Vec::with_capacity(params.tau() - 1);
+        for _ in 1..params.tau() {
+            corrections.push(unpack_bits(take(corr_bytes), shape.lhat, "corrections")?);
+        }
+        let u_raw = take(u_bytes);
+        let u_hash: Vec<u64> = u_raw.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let h_v: Digest = take(DIGEST_BYTES).try_into().unwrap();
+        let d = unpack_bits(take(d_bytes), shape.ell, "d or u_hash")?;
+        let a_tilde = Gf::from_bytes(take(40).try_into().unwrap());
+        let b_tilde = Gf::from_bytes(take(40).try_into().unwrap());
+        let ctr = u32::from_le_bytes(take(4).try_into().unwrap());
+        let mut openings = Vec::with_capacity(params.tau());
+        for &k in &params.k {
+            let mut siblings = Vec::with_capacity(k);
+            for _ in 0..k {
+                let mut sd = [0u8; 32];
+                sd[..sb].copy_from_slice(take(sb));
+                siblings.push(sd);
+            }
+            let com: Com = take(DIGEST_BYTES).try_into().unwrap();
+            openings.push(Opening { siblings, com });
+        }
+        debug_assert_eq!(off, bytes.len());
+        let proof = Self {
+            msg1: Msg1 { iv, h_com, corrections },
+            msg2: Msg2 { u_hash, h_v, d },
+            msg3: Msg3 { a_tilde, b_tilde },
+            ctr,
+            openings,
+        };
+        check_shapes(shape, params, &proof.msg1, &proof.msg2, &proof.openings)?;
+        Ok(proof)
+    }
 }
 
 /// Whether the Quicksilver response carries the `(u*, v*)` mask. Only the zero-knowledge
@@ -459,14 +566,6 @@ fn chis(chall2: &Digest, n: usize) -> Vec<Gf> {
     let mut buf = vec![0u8; 40 * n];
     ro.squeeze(&mut buf);
     field::from_bytes_many(&buf)
-}
-
-fn h_v_digest(cols: &[Vec<u64>]) -> Digest {
-    let mut ro = Ro::new(b"panzk-voleith/h_v");
-    for c in cols {
-        ro.absorb_words(c);
-    }
-    ro.digest()
 }
 
 /// The values the prover keeps between messages. Secret witness, GGM tree keys, VOLE masks and
@@ -541,22 +640,30 @@ pub fn commit_unchecked<'a>(inst: Instance<'a>, params: &Params, w: Vec<bool>, s
     ro.clone().absorb(b"iv").squeeze(&mut iv);
     let mut hc = Ro::new(b"panzk-voleith/h_com");
     hc.absorb(&iv);
-    let (mut heaps, mut coms, mut us, mut cols) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let len = params.seed;
-    for (i, &k) in params.k.iter().enumerate() {
+    let tree_parts = dsig_field::par::map_range(params.k.len(), 1, |i| {
+        let k = params.k[i];
         let mut root = [0u8; 32];
         ro.clone().absorb(b"root").absorb(&(i as u32).to_le_bytes()).squeeze(&mut root[..len.bytes()]);
         let heap = vole::expand_heap(&root, len, &iv, i as u32, k);
         root.zeroize();
-        let (mut sds, cs): (Vec<Seed>, Vec<Com>) =
-            heap[1 << k..].iter().enumerate().map(|(j, key)| vole::leaf_commit(key, len, &iv, i as u32, j as u32)).unzip();
-        cs.iter().for_each(|x| {
-            hc.absorb(x);
+        let leaves = &heap[1 << k..];
+        let leaf_pairs = dsig_field::par::map_range(leaves.len(), 512, |j| {
+            vole::leaf_commit(&leaves[j], len, &iv, i as u32, j as u32)
         });
+        let (mut sds, cs): (Vec<Seed>, Vec<Com>) = leaf_pairs.into_iter().unzip();
         let (u, v) = vole::small_vole_prover(&sds, len, &iv, i as u32, shape.lhat, k);
         for sd in &mut sds {
             sd.zeroize();
         }
+        (heap, cs, u, v)
+    });
+    let mut heaps = Vec::with_capacity(params.tau());
+    let mut coms = Vec::with_capacity(params.tau());
+    let mut us = Vec::with_capacity(params.tau());
+    let mut cols = Vec::with_capacity(params.n_delta());
+    for (heap, cs, u, v) in tree_parts {
+        hc.absorb(cs.as_flattened());
         heaps.push(heap);
         coms.push(cs);
         us.push(u);
@@ -581,8 +688,20 @@ impl ProverState<'_> {
     pub fn respond1(&self, chall1: &Digest) -> Msg2 {
         let h = VoleHash::new(chall1, self.shape.lhat, self.params.hash_rows);
         let u_hash = h.hash(&self.u0);
-        let vh: Vec<_> = self.cols.iter().map(|c| h.hash(c)).collect();
-        Msg2 { u_hash, h_v: h_v_digest(&vh), d: self.masked_witness() }
+        let hw = FIELD_WORDS * h.rows();
+        let mut vh_flat = vec![0u64; self.cols.len() * hw];
+        dsig_field::par::for_each_aligned_chunk_mut(&mut vh_flat, hw, 8, |off, part| {
+            let mut y_buf = vec![Gf::ZERO; h.blocks()];
+            let c0 = off / hw;
+            for (idx, dst) in part.chunks_exact_mut(hw).enumerate() {
+                h.hash_into(&self.cols[c0 + idx], &mut y_buf, dst);
+            }
+        });
+        let mut ro = Ro::new(b"panzk-voleith/h_v");
+        for c in vh_flat.chunks_exact(hw) {
+            ro.absorb_words(c);
+        }
+        Msg2 { u_hash, h_v: ro.digest(), d: self.masked_witness() }
     }
 
     /// `d = w + u_0` on the committed wires, `ell` bits.
@@ -665,7 +784,7 @@ impl ProverState<'_> {
 pub type Chall3 = [u64; CHALL3_WORDS];
 pub const CHALL3_WORDS: usize = 6;
 
-/// Bits `[o, o + k)` of `x`, `k <= 16`.
+/// Bits `[o, o + k)` of `x`, `k <= 18`.
 fn bits_at(x: &[u64], o: usize, k: usize) -> usize {
     let lo = x[o / 64] >> (o % 64);
     let hi = if o % 64 + k > 64 { x[o / 64 + 1] << (64 - o % 64) } else { 0 };
@@ -714,27 +833,22 @@ fn view(shape: &Shape, params: &Params, msg1: &Msg1, openings: &[Opening], hidde
     let iv = &msg1.iv;
     let mut hc = Ro::new(b"panzk-voleith/h_com");
     hc.absorb(iv);
-    let mut cols = Vec::with_capacity(params.n_delta());
-    let mut delta_bits = Vec::with_capacity(params.n_delta());
     let len = params.seed;
-    for (i, (&k, o)) in params.k.iter().zip(openings).enumerate() {
+    let tree_views = dsig_field::par::map_range(params.k.len(), 1, |i| {
+        let k = params.k[i];
+        let o = &openings[i];
         let h = hidden[i];
         let keys = vole::reconstruct(&o.siblings, len, iv, i as u32, k, h);
-        let mut sds = Vec::with_capacity(1 << k);
-        for (j, key) in keys.iter().enumerate() {
-            match key {
-                Some(key) => {
-                    let (sd, com) = vole::leaf_commit(key, len, iv, i as u32, j as u32);
-                    hc.absorb(&com);
-                    sds.push(Some(sd));
-                }
-                None => {
-                    hc.absorb(&o.com);
-                    sds.push(None);
-                }
+        let pairs = dsig_field::par::map_range(keys.len(), 512, |j| match &keys[j] {
+            Some(key) => {
+                let (sd, com) = vole::leaf_commit(key, len, iv, i as u32, j as u32);
+                (Some(sd), com)
             }
-        }
+            None => (None, o.com),
+        });
+        let (sds, coms): (Vec<Option<Seed>>, Vec<Com>) = pairs.into_iter().unzip();
         let mut q = vole::small_vole_verifier(&sds, len, iv, i as u32, shape.lhat, k, h);
+        let mut dbits = Vec::with_capacity(k);
         for (b, col) in q.iter_mut().enumerate() {
             let hb = (h >> b) & 1 == 1;
             if i > 0 && hb {
@@ -742,9 +856,16 @@ fn view(shape: &Shape, params: &Params, msg1: &Msg1, openings: &[Opening], hidde
                     *x ^= y;
                 }
             }
-            delta_bits.push(hb);
+            dbits.push(hb);
         }
+        (coms, q, dbits)
+    });
+    let mut cols = Vec::with_capacity(params.n_delta());
+    let mut delta_bits = Vec::with_capacity(params.n_delta());
+    for (coms, q, dbits) in tree_views {
+        hc.absorb(coms.as_flattened());
         cols.extend(q);
+        delta_bits.extend(dbits);
     }
     if hc.digest() != msg1.h_com {
         return Err(VoleError::Commitment);
@@ -753,13 +874,28 @@ fn view(shape: &Shape, params: &Params, msg1: &Msg1, openings: &[Opening], hidde
 }
 
 impl View {
-    /// `H(Q_col) + Delta_col u~` for every column: the prover's `H(V_col)` when consistent.
-    fn hashed_tags(&self, h: &VoleHash, u_hash: &[u64]) -> Vec<Vec<u64>> {
-        self.cols
-            .iter()
-            .zip(&self.delta_bits)
-            .map(|(c, &b)| h.hash(c).iter().zip(vole::and_bit_words(u_hash, b)).map(|(x, m)| x ^ m).collect())
-            .collect()
+    /// `h_V` digest over `H(Q_col) + Delta_col u~` for every column: the prover's `H(V_col)` when consistent.
+    fn h_v(&self, h: &VoleHash, u_hash: &[u64]) -> Digest {
+        let hw = FIELD_WORDS * h.rows();
+        let mut flat = vec![0u64; self.cols.len() * hw];
+        dsig_field::par::for_each_aligned_chunk_mut(&mut flat, hw, 8, |off, part| {
+            let mut y_buf = vec![Gf::ZERO; h.blocks()];
+            let c0 = off / hw;
+            for (idx, dst) in part.chunks_exact_mut(hw).enumerate() {
+                let col_idx = c0 + idx;
+                h.hash_into(&self.cols[col_idx], &mut y_buf, dst);
+                if self.delta_bits[col_idx] {
+                    for (x, &m) in dst.iter_mut().zip(u_hash) {
+                        *x ^= m;
+                    }
+                }
+            }
+        });
+        let mut ro = Ro::new(b"panzk-voleith/h_v");
+        for c in flat.chunks_exact(hw) {
+            ro.absorb_words(c);
+        }
+        ro.digest()
     }
 
     /// Per wire, the key `q = v + w Delta`.
@@ -827,7 +963,7 @@ pub fn verify_core(
     let (hidden, delta) = decode_delta(params, chall3);
     let v = view(&shape, params, msg1, openings, &hidden, delta)?;
     let h = VoleHash::new(chall1, shape.lhat, params.hash_rows);
-    if h_v_digest(&v.hashed_tags(&h, &msg2.u_hash)) != msg2.h_v {
+    if v.h_v(&h, &msg2.u_hash) != msg2.h_v {
         return Err(VoleError::Consistency);
     }
     let (key, raw) = v.wire_keys(inst, &shape, &msg2.d);
@@ -931,7 +1067,31 @@ fn grind_and_open(c2: &Digest, msg3: &Msg3, st: &ProverState<'_>, params: &Param
     // With w_grind <= 16 a counter passes with probability 2^-16 per try, so 2^32 tries all
     // fail with probability below e^-65536; that event is reported, not a panic.
     let pre = chall3_prefix(c2, msg3);
-    let ctr = (0u32..=u32::MAX).find(|&ctr| grinding_ok(params, &chall3_at(&pre, ctr))).ok_or(VoleError::Grinding)?;
+    if params.w_grind == 0 {
+        let (hidden, _) = decode_delta(params, &chall3_at(&pre, 0));
+        return Ok((0, st.open(&hidden)));
+    }
+    let workers = dsig_field::par::threads();
+    let per_worker = 256u64;
+    let batch = (workers as u64) * per_worker;
+    let mut base = 0u64;
+    let mut found: Option<u32> = None;
+    while base <= u32::MAX as u64 {
+        let hits = dsig_field::par::map_range(workers, 1, |w| {
+            let lo = base + (w as u64) * per_worker;
+            let hi = (lo + per_worker).min(u32::MAX as u64 + 1);
+            (lo..hi).find_map(|c| {
+                let ctr = c as u32;
+                grinding_ok(params, &chall3_at(&pre, ctr)).then_some(ctr)
+            })
+        });
+        if let Some(ctr) = hits.into_iter().flatten().min() {
+            found = Some(ctr);
+            break;
+        }
+        base += batch;
+    }
+    let ctr = found.ok_or(VoleError::Grinding)?;
     let (hidden, _) = decode_delta(params, &chall3_at(&pre, ctr));
     Ok((ctr, st.open(&hidden)))
 }
@@ -1064,6 +1224,7 @@ pub fn link_challenge(inst: &Instance<'_>, params: &Params, proof: &Proof, ext: 
 pub fn verify_linked(inst: &Instance<'_>, params: &Params, proof: &Proof, ext: &[u8], late: &[(Lin, bool)]) -> Result<(), VoleError> {
     params.check_linked(8 * DIGEST_BYTES)?;
     let shape = Shape::new(inst, params)?;
+    check_shapes(&shape, params, &proof.msg1, &proof.msg2, &proof.openings)?;
     let c1 = chall1(&shape, &proof.msg1);
     let cl = chall_link(&c1, &proof.msg2, ext);
     let c2 = chall2_linked(&cl, late);
@@ -1083,6 +1244,7 @@ pub fn verify(inst: &Instance<'_>, params: &Params, proof: &Proof) -> Result<(),
 #[doc(hidden)]
 pub fn verify_with(inst: &Instance<'_>, params: &Params, proof: &Proof, masking: Masking) -> Result<(), VoleError> {
     let shape = Shape::new(inst, params)?;
+    check_shapes(&shape, params, &proof.msg1, &proof.msg2, &proof.openings)?;
     let c1 = chall1(&shape, &proof.msg1);
     let c2 = chall2(&c1, &proof.msg2);
     let c3 = chall3(&c2, &proof.msg3, proof.ctr);
@@ -1160,7 +1322,7 @@ pub fn simulate(
     let d = uniform(b"d", shape.ell);
     let v = view(&shape, params, &msg1, &openings, &hidden, delta)?;
     let h = VoleHash::new(chall1, shape.lhat, params.hash_rows);
-    let h_v = h_v_digest(&v.hashed_tags(&h, &u_hash));
+    let h_v = v.h_v(&h, &u_hash);
     let msg2 = Msg2 { u_hash, h_v, d };
     let (key, raw) = v.wire_keys(inst, &shape, &msg2.d);
     let (s, q_star) = v.qs_sum(inst, &shape, &key, &raw, chall2);
@@ -1191,5 +1353,45 @@ mod state_tests {
         assert!(st.heaps.iter().flatten().all(|s| s.iter().all(|&b| b == 0)));
         assert!(st.cols.iter().flatten().all(|&x| x == 0));
         assert!(st.tags.iter().all(|g| *g == Gf::ZERO));
+    }
+
+    #[test]
+    fn oversized_msg1_and_msg2_fail_shape_immediately_before_grinding() {
+        let c = Circuit::parse("xorand inputs 2 rows 1 outputs 1\n2 | 0 0 | 0 1 | 0\n0 2").unwrap();
+        let w = c.eval(&[true, true]);
+        let inst = Instance { circuit: &c, fixed: vec![], claims: vec![] };
+        let p = Params::faest_128f();
+        let proof = prove(inst.clone(), &p, w.clone(), [0x11; 32]).unwrap();
+        let shape = Shape::new(&inst, &p).unwrap();
+
+        // Proof codec roundtrip and rejection checks.
+        let bytes = proof.to_bytes(&shape, &p).unwrap();
+        assert_eq!(bytes.len(), proof.byte_len(&shape, &p));
+        assert_eq!(Proof::from_bytes(&bytes, &shape, &p).unwrap(), proof);
+        assert!(matches!(Proof::from_bytes(&bytes[..bytes.len() - 1], &shape, &p), Err(VoleError::Shape(_))));
+        let mut long = bytes.clone();
+        long.push(0);
+        assert!(matches!(Proof::from_bytes(&long, &shape, &p), Err(VoleError::Shape(_))));
+
+        // Break ctr so grinding would fail if reached, and oversize Msg1 / Msg2 slices.
+        let mut bad_corr = proof.clone();
+        bad_corr.ctr = bad_corr.ctr.wrapping_add(1);
+        bad_corr.msg1.corrections[0].extend_from_slice(&[0u64; 1024]);
+        assert_eq!(verify(&inst, &p, &bad_corr), Err(VoleError::Shape("corrections")));
+        assert_eq!(verify_with(&inst, &p, &bad_corr, Masking::NoQsMask), Err(VoleError::Shape("corrections")));
+        assert_eq!(verify_linked(&inst, &p, &bad_corr, b"ext", &[]), Err(VoleError::Shape("corrections")));
+
+        let mut bad_d = proof.clone();
+        bad_d.ctr = bad_d.ctr.wrapping_add(1);
+        bad_d.msg2.d.extend_from_slice(&[0u64; 1024]);
+        assert_eq!(verify(&inst, &p, &bad_d), Err(VoleError::Shape("d or u_hash")));
+        assert_eq!(verify_with(&inst, &p, &bad_d, Masking::NoQsMask), Err(VoleError::Shape("d or u_hash")));
+        assert_eq!(verify_linked(&inst, &p, &bad_d, b"ext", &[]), Err(VoleError::Shape("d or u_hash")));
+
+        let mut bad_u = proof;
+        bad_u.ctr = bad_u.ctr.wrapping_add(1);
+        bad_u.msg2.u_hash.extend_from_slice(&[0u64; 1024]);
+        assert_eq!(verify(&inst, &p, &bad_u), Err(VoleError::Shape("d or u_hash")));
+        assert_eq!(verify_linked(&inst, &p, &bad_u, b"ext", &[]), Err(VoleError::Shape("d or u_hash")));
     }
 }
