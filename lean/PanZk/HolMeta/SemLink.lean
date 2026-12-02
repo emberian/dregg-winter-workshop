@@ -1,5 +1,6 @@
 import PanZk.HolMeta.BoolDefsTrue
 import PanZk.HolMeta.TypeDefInh
+import PanZk.Tactics.HolMetaTac
 
 /-!
 Semantic cross-article linking with type definitions and full provenance erasure.
@@ -2413,4 +2414,276 @@ theorem linked_sem_sat {D : List LinkDef} (hwf : LinkDAGWF [] [] D)
       · exact hprev th' h
       · exact ⟨(hr th' h).2, thm_isBool (hchk (text, r) List.mem_cons_self) h⟩
 
+/-! ## Non-instance fallback characterization, extended `StdBase` axioms, and explicit `SeqTrue` propagation -/
+
+/-- Whenever `T` is NOT a type instance of a well-typed RHS `rhs` (`Wt [] rhs ty0`), `cdefVal`
+explicitly falls back to `Classical.choice`. This is why `InstSigTm (sigOf D)` is checked on every
+DAG entry and every exported theorem. -/
+theorem cdefVal_fallback_of_not_inst (I : LinkInterp) (V : NeVar)
+    (O : OTName → List Type → Type) (hO : ∀ n As, Nonempty (O n As))
+    {rhs : Term} {ty0 T : HolType} (w : Wt [] rhs ty0)
+    (hnot : ∀ σ : String → HolType, tySubst σ ty0 ≠ T) :
+    cdefVal I V O hO rhs T =
+      Classical.choice (semTy_nonempty V.1 (opLift O) V.2 (opLift_ne hO) T) := by
+  unfold cdefVal
+  refine dite_eq_right ?_
+  rintro ⟨ty1, σ, ⟨w1⟩, he⟩
+  have hty : ty1 = ty0 := wt_unique w1 w
+  subst hty
+  exact hnot σ he
+
+section ExtendedStdBaseAxioms
+open BaseTerms PanZk.Tactics.HolMetaTac
+
+/-- `!(f : A -> B). (\x. f x) = f` (`ETA_AX`). -/
+def axEta : Term :=
+  ap (cn allName (ar (ar (ar (tv "A") (tv "B")) bo) bo))
+    (lm (ar (tv "A") (tv "B"))
+      (ap (ap (cn eqName (ar (ar (tv "A") (tv "B")) (ar (ar (tv "A") (tv "B")) bo)))
+        (lm (tv "A") (ap (bv 1 (ar (tv "A") (tv "B"))) (bv 0 (tv "A")) (tv "B")) (ar (tv "A") (tv "B")))
+        (ar (ar (tv "A") (tv "B")) bo))
+        (bv 0 (ar (tv "A") (tv "B"))) bo)
+      (ar (ar (tv "A") (tv "B")) bo)) bo
+
+/-- `~(T = F) /\ ~(F = T)` (open axiom in HOL4 `bool` / Pancake closure). -/
+def axNotTF : Term :=
+  ap (ap (cn andName (ar bo (ar bo bo)))
+    (ap (cn notName (ar bo bo))
+      (ap (ap (cn eqName (ar bo (ar bo bo))) (cn tName bo) (ar bo bo)) (cn fName bo) bo) bo) (ar bo bo))
+    (ap (cn notName (ar bo bo))
+      (ap (ap (cn eqName (ar bo (ar bo bo))) (cn fName bo) (ar bo bo)) (cn tName bo) bo) bo) bo
+
+/-- `F = !(x : bool). x` (open axiom in HOL4 `bool` / Pancake closure). -/
+def axFDef : Term :=
+  ap (ap (cn eqName (ar bo (ar bo bo))) (cn fName bo) (ar bo bo))
+    (ap (cn allName (ar (ar bo bo) bo)) (lm bo (bv 0 bo) (ar bo bo)) bo) bo
+
+/-- `(!(x : bool). ~~x = x) /\ (~T = F) /\ (~F = T)` (open axiom in HOL4 `bool` / Pancake closure). -/
+def axNotClauses : Term :=
+  ap (ap (cn andName (ar bo (ar bo bo)))
+    (ap (cn allName (ar (ar bo bo) bo))
+      (lm bo (ap (ap (cn eqName (ar bo (ar bo bo)))
+        (ap (cn notName (ar bo bo)) (ap (cn notName (ar bo bo)) (bv 0 bo) bo) bo) (ar bo bo))
+        (bv 0 bo) bo) (ar bo bo)) bo) (ar bo bo))
+    (ap (ap (cn andName (ar bo (ar bo bo)))
+      (ap (ap (cn eqName (ar bo (ar bo bo))) (ap (cn notName (ar bo bo)) (cn tName bo) bo) (ar bo bo))
+        (cn fName bo) bo) (ar bo bo))
+      (ap (ap (cn eqName (ar bo (ar bo bo))) (ap (cn notName (ar bo bo)) (cn fName bo) bo) (ar bo bo))
+        (cn tName bo) bo) bo) bo
+
+/-- `!(t : bool). (T /\ t) = t`. -/
+def axAndTLeft : Term :=
+  ap (cn allName (ar (ar bo bo) bo))
+    (lm bo (ap (ap (cn eqName (ar bo (ar bo bo)))
+      (ap (ap (cn andName (ar bo (ar bo bo))) (cn tName bo) (ar bo bo)) (bv 0 bo) bo) (ar bo bo))
+      (bv 0 bo) bo) (ar bo bo)) bo
+
+/-- `!(t : bool). ~(t /\ ~t)`. -/
+def axNotAndNot : Term :=
+  ap (cn allName (ar (ar bo bo) bo))
+    (lm bo (ap (cn notName (ar bo bo))
+      (ap (ap (cn andName (ar bo (ar bo bo))) (bv 0 bo) (ar bo bo))
+        (ap (cn notName (ar bo bo)) (bv 0 bo) bo) bo) bo) (ar bo bo)) bo
+
+/-- `(T /\ t) = t` (free variable `t : bool`, as exported in HOL4 Pancake closure). -/
+def axAndTLeftFv : Term :=
+  ap (ap (cn eqName (ar bo (ar bo bo)))
+    (ap (ap (cn andName (ar bo (ar bo bo))) (cn tName bo) (ar bo bo)) (fv ⟨["t"]⟩ bo) bo) (ar bo bo))
+    (fv ⟨["t"]⟩ bo) bo
+
+/-- `~(t /\ ~t)` (free variable `t : bool`, as exported in HOL4 Pancake closure). -/
+def axNotAndNotFv : Term :=
+  ap (cn notName (ar bo bo))
+    (ap (ap (cn andName (ar bo (ar bo bo))) (fv ⟨["t"]⟩ bo) (ar bo bo))
+      (ap (cn notName (ar bo bo)) (fv ⟨["t"]⟩ bo) bo) bo) bo
+
+/-- `(! f) = (! x. f x)` (free variable `f : A -> bool`, as exported in HOL4 Pancake closure). -/
+def axForallEtaFv : Term :=
+  ap (ap (cn eqName (ar bo (ar bo bo)))
+    (ap (cn allName (ar (ar (tv "A") bo) bo)) (fv ⟨["f"]⟩ (ar (tv "A") bo)) bo) (ar bo bo))
+    (ap (cn allName (ar (ar (tv "A") bo) bo))
+      (lm (tv "A") (ap (fv ⟨["f"]⟩ (ar (tv "A") bo)) (bv 0 (tv "A")) bo) (ar (tv "A") bo)) bo) bo
+
+/-- `(? f) = (? x. f x)` (free variable `f : A -> bool`, as exported in HOL4 Pancake closure). -/
+def axExistsEtaFv : Term :=
+  ap (ap (cn eqName (ar bo (ar bo bo)))
+    (ap (cn exName (ar (ar (tv "A") bo) bo)) (fv ⟨["f"]⟩ (ar (tv "A") bo)) bo) (ar bo bo))
+    (ap (cn exName (ar (ar (tv "A") bo) bo))
+      (lm (tv "A") (ap (fv ⟨["f"]⟩ (ar (tv "A") bo)) (bv 0 (tv "A")) bo) (ar (tv "A") bo)) bo) bo
+
+def wtAxEta : Wt [] axEta bo := by derive_hol_wt [axEta]
+def wtAxNotTF : Wt [] axNotTF bo := by derive_hol_wt [axNotTF]
+def wtAxFDef : Wt [] axFDef bo := by derive_hol_wt [axFDef]
+def wtAxNotClauses : Wt [] axNotClauses bo := by derive_hol_wt [axNotClauses]
+def wtAxAndTLeft : Wt [] axAndTLeft bo := by derive_hol_wt [axAndTLeft]
+def wtAxNotAndNot : Wt [] axNotAndNot bo := by derive_hol_wt [axNotAndNot]
+def wtAxAndTLeftFv : Wt [] axAndTLeftFv bo := by derive_hol_wt [axAndTLeftFv]
+def wtAxNotAndNotFv : Wt [] axNotAndNotFv bo := by derive_hol_wt [axNotAndNotFv]
+def wtAxForallEtaFv : Wt [] axForallEtaFv bo := by derive_hol_wt [axForallEtaFv]
+def wtAxExistsEtaFv : Wt [] axExistsEtaFv bo := by derive_hol_wt [axExistsEtaFv]
+
+theorem axEta_true {N : Model} (h : StdBase N) : holds N wtAxEta () := by
+  hol_std_denote h [wtAxEta]; intro f; rfl
+
+theorem axNotTF_true {N : Model} (h : StdBase N) : holds N wtAxNotTF () := by
+  hol_std_denote h [wtAxNotTF]
+  exact ⟨fun he => cast he trivial, fun he => cast he.symm trivial⟩
+
+theorem axFDef_true {N : Model} (h : StdBase N) : holds N wtAxFDef () := by
+  hol_std_denote h [wtAxFDef]
+  exact propext ⟨False.elim, fun hx => hx False⟩
+
+theorem axNotClauses_true {N : Model} (h : StdBase N) : holds N wtAxNotClauses () := by
+  hol_std_denote h [wtAxNotClauses]
+  refine ⟨fun x => propext ⟨Classical.byContradiction, fun hx hn => hn hx⟩,
+    propext ⟨fun h => h trivial, False.elim⟩,
+    propext ⟨fun _ => trivial, fun _ hf => hf⟩⟩
+
+theorem axAndTLeft_true {N : Model} (h : StdBase N) : holds N wtAxAndTLeft () := by
+  hol_std_denote h [wtAxAndTLeft]
+  intro t; exact propext ⟨And.right, fun ht => ⟨trivial, ht⟩⟩
+
+theorem axNotAndNot_true {N : Model} (h : StdBase N) : holds N wtAxNotAndNot () := by
+  hol_std_denote h [wtAxNotAndNot]
+  intro t ⟨ht, hnt⟩; exact hnt ht
+
+theorem axAndTLeftFv_true {N : Model} (h : StdBase N) : holds N wtAxAndTLeftFv () := by
+  hol_std_denote h [wtAxAndTLeftFv]
+  exact propext ⟨And.right, fun ht => ⟨trivial, ht⟩⟩
+
+theorem axNotAndNotFv_true {N : Model} (h : StdBase N) : holds N wtAxNotAndNotFv () := by
+  hol_std_denote h [wtAxNotAndNotFv]
+  rintro ⟨ht, hnt⟩; exact hnt ht
+
+theorem axForallEtaFv_true {N : Model} (h : StdBase N) : holds N wtAxForallEtaFv () := by
+  hol_std_denote h [wtAxForallEtaFv]; rfl
+
+theorem axExistsEtaFv_true {N : Model} (h : StdBase N) : holds N wtAxExistsEtaFv () := by
+  hol_std_denote h [wtAxExistsEtaFv]; rfl
+
+/-- Additional HOL4 base boolean/extensionality axioms proved directly in every `StdBase` model
+(covering open axioms emitted by HOL4 `bool` across the 99 Pancake and 8 Candle articles). -/
+def stdBaseExtraAxioms : List Term :=
+  [axEta, axNotTF, axFDef, axNotClauses, axAndTLeft, axNotAndNot,
+   axAndTLeftFv, axNotAndNotFv, axForallEtaFv, axExistsEtaFv]
+
+/-- Combined set of all 23 `StdBase`-discharged axioms (`BoolDefs.axioms ++ stdBaseExtraAxioms`). -/
+def stdBaseAllAxioms : List Term := BoolDefs.axioms ++ stdBaseExtraAxioms
+
+theorem stdBaseExtra_holds {N : Model} (h : StdBase N) :
+    ∀ b, b ∈ stdBaseExtraAxioms → ∃ w : Wt [] b (boolAt 0), holds N w () := by
+  intro b hb
+  simp only [stdBaseExtraAxioms, List.mem_cons, List.mem_nil_iff, or_false] at hb
+  rcases hb with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact ⟨wtAxEta, axEta_true h⟩
+  · exact ⟨wtAxNotTF, axNotTF_true h⟩
+  · exact ⟨wtAxFDef, axFDef_true h⟩
+  · exact ⟨wtAxNotClauses, axNotClauses_true h⟩
+  · exact ⟨wtAxAndTLeft, axAndTLeft_true h⟩
+  · exact ⟨wtAxNotAndNot, axNotAndNot_true h⟩
+  · exact ⟨wtAxAndTLeftFv, axAndTLeftFv_true h⟩
+  · exact ⟨wtAxNotAndNotFv, axNotAndNotFv_true h⟩
+  · exact ⟨wtAxForallEtaFv, axForallEtaFv_true h⟩
+  · exact ⟨wtAxExistsEtaFv, axExistsEtaFv_true h⟩
+
+theorem stdBaseAll_holds {N : Model} (h : StdBase N) :
+    ∀ b, b ∈ stdBaseAllAxioms → ∃ w : Wt [] b (boolAt 0), holds N w () := by
+  intro b hb
+  rcases List.mem_append.mp hb with hb | hb
+  · exact boolDefs_holds h b hb
+  · exact stdBaseExtra_holds h b hb
+
+/-- `StdBase` is invariant under changing the free-variable valuation `φ`. -/
+theorem StdBase.setFvar {N : Model} (h : StdBase N)
+    (φ : (n : OTName) → (ty : HolType) → semTy N.var N.op ty) :
+    StdBase (N.setFvar φ) :=
+  ⟨h.sT, h.sF, h.sNot, h.sAnd, h.sOr, h.sImp, h.sAll, h.sEx, h.sSel⟩
+
+/-- Every axiom in `stdBaseAllAxioms` (`BoolDefs.axioms` plus `stdBaseExtraAxioms`) holds in
+`linkModel D V` at every type instance `σ` and every free-variable valuation `φ` (even for
+axioms with free variables!), provided `LinkDAGWF [] [] D` and `NoBaseRedef D`. -/
+theorem stdBaseAllAxioms_sat_linkModel {D : List LinkDef} (hwf : LinkDAGWF [] [] D)
+    (hnb : NoBaseRedef D) (V : NeVar) :
+    Sat (stdBaseAllAxioms.map fun b => ([], b)) (linkModel D V) := by
+  have hStd := stdBase_linkModel hwf hnb V
+  refine ⟨fun φ q hq _ => ?_, fun σ φ q hq _ => ?_⟩
+  · obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hq
+    exact stdBaseAll_holds (hStd.setFvar φ) b hb
+  · obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hq
+    exact stdBaseAll_holds ((hStd.reindex σ).setFvar φ) b hb
+
+end ExtendedStdBaseAxioms
+
+/-! ## Explicit `SeqTrue` hypothesis propagation & zero-silent-hypotheses laws -/
+
+/-- Monotonicity (weakening) of `SeqTrue`: adding hypotheses preserves sequent truth. -/
+theorem seqTrue_weaken {M : Model} {hs hs' : List Term} {c : Term}
+    (h : SeqTrue M hs c) (hsub : ∀ x, x ∈ hs → x ∈ hs') : SeqTrue M hs' c :=
+  fun h' => h fun x hx => h' x (hsub x hx)
+
+/-- Semantic cut rule for `SeqTrue`: if `hs ⊢ c` holds in `M` and every hypothesis in `hs` follows
+from `hs'` in `M`, then `hs' ⊢ c` holds in `M`. -/
+theorem seqTrue_cut {M : Model} {hs hs' : List Term} {c : Term}
+    (h : SeqTrue M hs c) (hcut : ∀ x, x ∈ hs → SeqTrue M hs' x) : SeqTrue M hs' c :=
+  fun h' => h fun x hx => hcut x hx h'
+
+/-- Explicit `SeqTrue` form of `linked_sem_sat`: for every article, export `th`, type substitution
+`σ`, and valuation `φ`, both the erased sequent and the fully forgotten sequent hold as `SeqTrue`
+in `((linkModel D V).reindex σ).setFvar φ` (preserving `th.hyps` explicitly with zero silent
+hypotheses). When `th.hyps = []`, the conclusion holds unconditionally! -/
+theorem linked_sem_seqTrue {D : List LinkDef} (hwf : LinkDAGWF [] [] D)
+    {Open : List (List Term × Term)} (V : NeVar)
+    (hOpen : Sat Open (linkModel D V))
+    (arts : List (String × Report))
+    (hchk : ∀ p, p ∈ arts → checkText p.1 = .ok p.2)
+    (haxB : ∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports → ∀ a, a ∈ th.axioms →
+      IsBool (eraseTm a.concl) ∧ ∀ x, x ∈ a.hyps.map eraseTm → IsBool x)
+    (hlink : SemLinkedFrom D Open [] (arts.map Prod.snd)) :
+    ∀ p, p ∈ arts → ∀ th, th ∈ p.2.exports →
+      (∀ σ φ,
+        SeqTrue (((linkModel D V).reindex σ).setFvar φ) (th.hyps.map eraseTm) (eraseTm th.concl) ∧
+        SeqTrue (((linkModel D V).reindex σ).setFvar φ) (th.hyps.map forgetAll) (forgetAll th.concl)) ∧
+      (th.hyps = [] → ∀ σ φ,
+        Holds (((linkModel D V).reindex σ).setFvar φ) (eraseTm th.concl) ∧
+        Holds (((linkModel D V).reindex σ).setFvar φ) (forgetAll th.concl)) := by
+  have hmain := linked_sem_sat hwf V hOpen arts [] hchk haxB
+    (fun _ h => absurd h List.not_mem_nil) hlink
+  intro p hp th hth
+  obtain ⟨hE, hF⟩ := hmain p hp th hth
+  refine ⟨fun σ φ => ⟨hE.2 σ φ _ List.mem_cons_self, hF.2 σ φ _ List.mem_cons_self⟩,
+    fun hnil σ φ => ?_⟩
+  have h1 := hE.2 σ φ _ List.mem_cons_self
+  have h2 := hF.2 σ φ _ List.mem_cons_self
+  simp only [hnil, List.map_nil, forgetThm] at h1 h2
+  exact ⟨h1 fun _ h => absurd h List.not_mem_nil, h2 fun _ h => absurd h List.not_mem_nil⟩
+
+/-- Negative falsifier: dropping hypotheses from `SeqTrue` is unsound! In `linkModel [] V`,
+`[F] ⊢ F` is trivially true (`SeqTrue`), whereas `[] ⊢ F` is strictly false. -/
+theorem seqTrue_dropped_hyp_unsound (V : NeVar) :
+    let fTm : Term := BaseTerms.cn fName BaseTerms.bo
+    SeqTrue (linkModel [] V) [fTm] fTm ∧ ¬ SeqTrue (linkModel [] V) [] fTm := by
+  intro fTm
+  refine ⟨fun h => h fTm List.mem_cons_self, fun h => ?_⟩
+  have hf := h (fun _ hm => absurd hm List.not_mem_nil)
+  have hStd : StdBase (linkModel [] V) :=
+    stdBase_linkModel (D := []) trivial (fun _ hm => absurd hm List.not_mem_nil) V
+  let wf : Wt [] fTm (boolAt 0) := Wt.const [] fName .undef (boolAt 0) 0
+  have hh := (holds_of_wt (linkModel [] V) wf).mp hf
+  unfold holds at hh
+  simp only [wf] at hh
+  have hF : (linkModel [] V).const fName .undef (boolAt 0) = False := eq_of_heq hStd.sF
+  exact cast hF hh
+
 end PanZk.HolMeta
+
+/-- info: 'PanZk.HolMeta.linked_sem_sat' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.linked_sem_sat
+
+/-- info: 'PanZk.HolMeta.stdBaseAllAxioms_sat_linkModel' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.stdBaseAllAxioms_sat_linkModel
+
+/-- info: 'PanZk.HolMeta.linked_sem_seqTrue' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.linked_sem_seqTrue

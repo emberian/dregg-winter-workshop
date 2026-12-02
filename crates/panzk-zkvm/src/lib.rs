@@ -63,6 +63,7 @@ use dsig_spine::{Layout, SpineOpening, SpineProver, SpineVerifier};
 use dsig_twist::{ColumnId, Cycle, Init, TwistProof, TwistWitness};
 use panzk_xorand::{Circuit as XorAndCircuit, XorAndCo, XorAndProof};
 
+pub mod angelic_cert;
 pub mod app_glue;
 pub mod program;
 pub mod target_a;

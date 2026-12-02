@@ -1,5 +1,7 @@
 import PanZk.HolMeta.LinkFastSem
 import PanZk.Pancake.Pan
+import PanZk.Tactics.PanStep
+import PanZk.Tactics.HolMetaTac
 
 /-!
 # Port Equation: HOL4 `panSem$evaluate` ↔ Lean `PanZk.Pancake.Pan.evaluate`
@@ -26,6 +28,7 @@ namespace PanZk.HolMeta
 
 open PanZk.OpenTheory
 open PanZk.Pancake
+open PanZk.Tactics.PanStep PanZk.Tactics.HolMetaTac
 open Classical
 
 /-! ## Section 1: `noShMem`, `StateWF`, and `Pan.evaluate` invariants -/
@@ -84,24 +87,11 @@ theorem StateEquiv.refl (s : PanState) : StateEquiv s s :=
 
 /-! ### Helper lemmas on `shapeEq`, `allDistinct`, `lookup`, `insert`, `erase`, `memory` -/
 
-mutual
-theorem shapeEq_iff : (s1 s2 : Pan.Shape) → (Pan.shapeEq s1 s2 = true ↔ s1 = s2)
-  | .One, .One => by simp [Pan.shapeEq]
-  | .One, .Comb _ => by simp [Pan.shapeEq]
-  | .Comb _, .One => by simp [Pan.shapeEq]
-  | .Comb xs, .Comb ys => by
-      simp only [Pan.shapeEq, Pan.Shape.Comb.injEq]
-      exact shapesEq_iff xs ys
+theorem shapeEq_iff (s1 s2 : Pan.Shape) : Pan.shapeEq s1 s2 = true ↔ s1 = s2 :=
+  shapeEq_iff_eq s1 s2
 
-theorem shapesEq_iff : (xs ys : List Pan.Shape) → (Pan.shapesEq xs ys = true ↔ xs = ys)
-  | [], [] => by simp [Pan.shapesEq]
-  | [], _ :: _ => by simp [Pan.shapesEq]
-  | _ :: _, [] => by simp [Pan.shapesEq]
-  | x :: xs, y :: ys => by
-      simp only [Pan.shapesEq, Bool.and_eq_true, List.cons.injEq]
-      exact ⟨fun ⟨h1, h2⟩ => ⟨(shapeEq_iff x y).mp h1, (shapesEq_iff xs ys).mp h2⟩,
-        fun ⟨h1, h2⟩ => ⟨(shapeEq_iff x y).mpr h1, (shapesEq_iff xs ys).mpr h2⟩⟩
-end
+theorem shapesEq_iff (xs ys : List Pan.Shape) : Pan.shapesEq xs ys = true ↔ xs = ys :=
+  shapesEq_iff_eq xs ys
 
 theorem allDistinct_nodup {α : Type} [BEq α] [LawfulBEq α] :
     (xs : List α) → allDistinct xs = true → xs.Nodup
@@ -287,12 +277,6 @@ theorem fixClock_eq_of_le {s s1 : PanState} (h : s1.clock ≤ s.clock) :
   have hm : min s.clock s1.clock = s1.clock := Nat.min_eq_right h
   cases s1; simp [hm]
 
-private theorem lex_of_le_lt {a b c d : Nat} (h1 : a ≤ b) (h2 : c < d) :
-    Prod.Lex (· < ·) (· < ·) (a, c) (b, d) := by
-  rcases Nat.lt_or_eq_of_le h1 with h | rfl
-  · exact .left _ _ h
-  · exact .right _ h2
-
 /-- Totality, clock monotonicity, code invariance, and finite-map distinctness
 for `Pan.evaluate` on shared-memory-free programs. -/
 theorem pan_evaluate_tot_inv (p : Pan.Prog) (s : PanState)
@@ -340,50 +324,25 @@ theorem pan_evaluate_tot_inv (p : Pan.Prog) (s : PanState)
             exact ⟨some .Error, s, rfl, Nat.le_refl _, rfl, hWF⟩
   | .Store dest src, _ => by
       unfold Pan.evaluate
-      cases h1 : Pan.eval s dest with
-      | none => exact ⟨some .Error, s, by simp [h1], Nat.le_refl _, rfl, hWF⟩
-      | some dv =>
-          cases dv with
-          | Struct _ => exact ⟨some .Error, s, by simp [h1], Nat.le_refl _, rfl, hWF⟩
-          | Val wl =>
-              cases wl with
-              | Word addr =>
-                  cases h2 : Pan.eval s src with
-                  | none => exact ⟨some .Error, s, by simp [h1, h2], Nat.le_refl _, rfl, hWF⟩
-                  | some val =>
-                      cases hms : Pan.memStores addr (Pan.flatten val) s.memaddrs s.memory with
-                      | none => exact ⟨some .Error, s, by simp [h1, h2, hms], Nat.le_refl _, rfl, hWF⟩
-                      | some mem' =>
-                          exact ⟨none, { s with memory := mem' }, by simp [h1, h2, hms], Nat.le_refl _, rfl,
-                            ⟨hWF.locals_nodup, hWF.globals_nodup, nodup_memStores hWF.memory_nodup hms⟩⟩
+      pan_split_word h1 : Pan.eval s dest as addr
+      pan_split_opt h2 : Pan.eval s src as val
+      pan_split_opt hms : Pan.memStores addr (Pan.flatten val) s.memaddrs s.memory as mem'
+      exact ⟨none, { s with memory := mem' }, rfl, Nat.le_refl _, rfl,
+        ⟨hWF.locals_nodup, hWF.globals_nodup, nodup_memStores hWF.memory_nodup hms⟩⟩
   | .Store32 dest src, _ => by
       unfold Pan.evaluate
-      cases h1 : (Pan.eval s dest >>= Pan.asWord) with
-      | none => exact ⟨some .Error, s, by simp [h1], Nat.le_refl _, rfl, hWF⟩
-      | some addr =>
-          cases h2 : (Pan.eval s src >>= Pan.asWord) with
-          | none => exact ⟨some .Error, s, by simp [h1, h2], Nat.le_refl _, rfl, hWF⟩
-          | some val =>
-              cases hms : memStore32 s.memaddrs s.memory s.be addr val with
-              | none => exact ⟨some .Error, s, by simp [h1, h2, hms], Nat.le_refl _, rfl, hWF⟩
-              | some mem' =>
-                  exact ⟨none, { s with memory := mem' }, by simp [h1, h2, hms], Nat.le_refl _, rfl,
-                    ⟨hWF.locals_nodup, hWF.globals_nodup, nodup_memStore32 hWF.memory_nodup hms⟩⟩
+      pan_split_opt h1 : (Pan.eval s dest >>= Pan.asWord) as addr
+      pan_split_opt h2 : (Pan.eval s src >>= Pan.asWord) as val
+      pan_split_opt hms : memStore32 s.memaddrs s.memory s.be addr val as mem'
+      exact ⟨none, { s with memory := mem' }, rfl, Nat.le_refl _, rfl,
+        ⟨hWF.locals_nodup, hWF.globals_nodup, nodup_memStore32 hWF.memory_nodup hms⟩⟩
   | .StoreByte dest src, _ => by
       unfold Pan.evaluate
-      cases h1 : (Pan.eval s dest >>= Pan.asWord) with
-      | none => exact ⟨some .Error, s, by simp [h1], Nat.le_refl _, rfl, hWF⟩
-      | some addr =>
-          cases h2 : (Pan.eval s src >>= Pan.asWord) with
-          | none => exact ⟨some .Error, s, by simp [h1, h2], Nat.le_refl _, rfl, hWF⟩
-          | some val =>
-              simp only [h1, h2]
-              cases hms : memStoreByte s.memaddrs s.memory s.be addr (BitVec.ofNat 8 val.toNat) with
-              | none => exact ⟨some .Error, s, rfl, Nat.le_refl _, rfl, hWF⟩
-              | some mem' =>
-                  exact ⟨none, { s with memory := mem' }, rfl,
-                    Nat.le_refl _, rfl,
-                    ⟨hWF.locals_nodup, hWF.globals_nodup, nodup_memStoreByte hWF.memory_nodup hms⟩⟩
+      pan_split_opt h1 : (Pan.eval s dest >>= Pan.asWord) as addr
+      pan_split_opt h2 : (Pan.eval s src >>= Pan.asWord) as val
+      pan_split_opt hms : memStoreByte s.memaddrs s.memory s.be addr (BitVec.ofNat 8 val.toNat) as mem'
+      exact ⟨none, { s with memory := mem' }, rfl, Nat.le_refl _, rfl,
+        ⟨hWF.locals_nodup, hWF.globals_nodup, nodup_memStoreByte hWF.memory_nodup hms⟩⟩
   | .Seq p1 p2, hNoSh => by
       unfold Pan.evaluate
       obtain ⟨r1, st1, hrec1, hclk1, hcd1, hWF1⟩ :=
@@ -639,43 +598,21 @@ theorem pan_evaluate_tot_inv (p : Pan.Prog) (s : PanState)
                           exact ⟨some .Error, st, rfl, Nat.le_of_lt hlt, hcd, hWFst⟩
   | .ExtCall fn p1 l1 p2 l2, _ => by
       unfold Pan.evaluate
-      cases h1 : (Pan.eval s p1 >>= Pan.asWord) with
-      | none => exact ⟨some .Error, s, by simp [h1], Nat.le_refl _, rfl, hWF⟩
-      | some cp =>
-          cases h2 : (Pan.eval s l1 >>= Pan.asWord) with
-          | none => exact ⟨some .Error, s, by simp [h1, h2], Nat.le_refl _, rfl, hWF⟩
-          | some cl =>
-              cases h3 : (Pan.eval s p2 >>= Pan.asWord) with
-              | none => exact ⟨some .Error, s, by simp [h1, h2, h3], Nat.le_refl _, rfl, hWF⟩
-              | some ap =>
-                  cases h4 : (Pan.eval s l2 >>= Pan.asWord) with
-                  | none => exact ⟨some .Error, s, by simp [h1, h2, h3, h4], Nat.le_refl _, rfl, hWF⟩
-                  | some al =>
-                      simp only [h1, h2, h3, h4]
-                      cases hr1 : readBytes s.memaddrs s.memory s.be cp cl.toNat with
-                      | none => exact ⟨some .Error, s, by simp [hr1], Nat.le_refl _, rfl, hWF⟩
-                      | some conf =>
-                          cases hr2 : readBytes s.memaddrs s.memory s.be ap al.toNat with
-                          | none => exact ⟨some .Error, s, by simp [hr1, hr2], Nat.le_refl _, rfl, hWF⟩
-                          | some bs =>
-                              let o := deterministicOracle s.ffi fn conf bs
-                              exact ⟨none, { s with
-                                memory := writeBytes s.memaddrs s.be ap o.bytes s.memory,
-                                ffi := o.counter,
-                                io_events := s.io_events ++ [o.event] },
-                                by simp [hr1, hr2, o], Nat.le_refl _, rfl,
-                                ⟨hWF.locals_nodup, hWF.globals_nodup, nodup_writeBytes hWF.memory_nodup⟩⟩
+      pan_split_opt h1 : (Pan.eval s p1 >>= Pan.asWord) as cp
+      pan_split_opt h2 : (Pan.eval s l1 >>= Pan.asWord) as cl
+      pan_split_opt h3 : (Pan.eval s p2 >>= Pan.asWord) as ap
+      pan_split_opt h4 : (Pan.eval s l2 >>= Pan.asWord) as al
+      pan_split_opt hr1 : readBytes s.memaddrs s.memory s.be cp cl.toNat as conf
+      pan_split_opt hr2 : readBytes s.memaddrs s.memory s.be ap al.toNat as bs
+      let o := deterministicOracle s.ffi fn conf bs
+      exact ⟨none, { s with
+        memory := writeBytes s.memaddrs s.be ap o.bytes s.memory,
+        ffi := o.counter,
+        io_events := s.io_events ++ [o.event] },
+        rfl, Nat.le_refl _, rfl,
+        ⟨hWF.locals_nodup, hWF.globals_nodup, nodup_writeBytes hWF.memory_nodup⟩⟩
 termination_by (s.clock, sizeOf p)
-decreasing_by
-  all_goals simp_wf
-  all_goals try subst hp
-  all_goals first
-    | exact Prod.Lex.left _ _ (by assumption)
-    | exact Prod.Lex.left _ _ (by simp only [Pan.setKVar]; assumption)
-    | exact Prod.Lex.left _ _ (by simp only [Pan.decClock]; omega)
-    | exact lex_of_le_lt (by assumption) (by omega)
-    | exact Prod.Lex.right _ (by (try split) <;> omega)
-  all_goals try (left; simp only [Pan.setKVar]; assumption)
+decreasing_by pan_dec_lex
 
 /-! ## Section 2: HOL Model Carrier Representation (`PanSemRep`) -/
 
@@ -1142,78 +1079,26 @@ theorem pan_evaluate_port_forward (M : Model) (R : PanSemRep M)
           · simp only [hv, Bool.false_eq_true, ite_false, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
             obtain ⟨rfl, rfl⟩ := heval; rfl
   | .Store dest src, _ => fun r s1 heval => by
-      rw [hEqs.eq_Store dest src s]
-      unfold Pan.evaluate at heval
-      cases h1 : Pan.eval s dest with
-      | none =>
-          simp only [h1, Except.ok.injEq, Prod.mk.injEq] at heval
-          obtain ⟨rfl, rfl⟩ := heval; rfl
-      | some dv =>
-          cases dv with
-          | Struct _ =>
-              simp only [h1, Except.ok.injEq, Prod.mk.injEq] at heval
-              obtain ⟨rfl, rfl⟩ := heval; rfl
-          | Val wl =>
-              cases wl with
-              | Word addr =>
-                  cases h2 : Pan.eval s src with
-                  | none =>
-                      simp only [h1, h2, Except.ok.injEq, Prod.mk.injEq] at heval
-                      obtain ⟨rfl, rfl⟩ := heval; rfl
-                  | some val =>
-                      simp only [h1, h2] at heval ⊢
-                      cases hms : Pan.memStores addr (Pan.flatten val) s.memaddrs s.memory with
-                      | none =>
-                          simp only [hms, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-                          obtain ⟨rfl, rfl⟩ := heval; rfl
-                      | some mem' =>
-                          simp only [hms, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-                          obtain ⟨rfl, rfl⟩ := heval
-                          rw [R.withMemory_ok]; rfl
+      rw [hEqs.eq_Store dest src s]; unfold Pan.evaluate at heval
+      pan_split_word h1 : Pan.eval s dest as addr
+      pan_split_opt h2 : Pan.eval s src as val
+      pan_split_opt hms : Pan.memStores addr (Pan.flatten val) s.memaddrs s.memory as mem'
+      simp only [Except.ok.injEq, Prod.mk.injEq] at heval; obtain ⟨rfl, rfl⟩ := heval
+      rw [R.withMemory_ok]; rfl
   | .Store32 dest src, _ => fun r s1 heval => by
-      rw [hEqs.eq_Store32 dest src s]
-      unfold Pan.evaluate at heval
-      cases h1 : (Pan.eval s dest >>= Pan.asWord) with
-      | none =>
-          simp only [h1, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-          obtain ⟨rfl, rfl⟩ := heval; rfl
-      | some addr =>
-          cases h2 : (Pan.eval s src >>= Pan.asWord) with
-          | none =>
-              simp only [h1, h2, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-              obtain ⟨rfl, rfl⟩ := heval; rfl
-          | some val =>
-              simp only [h1, h2] at heval ⊢
-              cases hms : memStore32 s.memaddrs s.memory s.be addr val with
-              | none =>
-                  simp only [hms, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-                  obtain ⟨rfl, rfl⟩ := heval; rfl
-              | some mem' =>
-                  simp only [hms, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-                  obtain ⟨rfl, rfl⟩ := heval
-                  rw [R.withMemory_ok]; rfl
+      rw [hEqs.eq_Store32 dest src s]; unfold Pan.evaluate at heval
+      pan_split_opt h1 : (Pan.eval s dest >>= Pan.asWord) as addr
+      pan_split_opt h2 : (Pan.eval s src >>= Pan.asWord) as val
+      pan_split_opt hms : memStore32 s.memaddrs s.memory s.be addr val as mem'
+      simp only [Except.ok.injEq, Prod.mk.injEq] at heval; obtain ⟨rfl, rfl⟩ := heval
+      rw [R.withMemory_ok]; rfl
   | .StoreByte dest src, _ => fun r s1 heval => by
-      rw [hEqs.eq_StoreByte dest src s]
-      unfold Pan.evaluate at heval
-      cases h1 : (Pan.eval s dest >>= Pan.asWord) with
-      | none =>
-          simp only [h1, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-          obtain ⟨rfl, rfl⟩ := heval; rfl
-      | some addr =>
-          cases h2 : (Pan.eval s src >>= Pan.asWord) with
-          | none =>
-              simp only [h1, h2, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-              obtain ⟨rfl, rfl⟩ := heval; rfl
-          | some val =>
-              simp only [h1, h2] at heval ⊢
-              cases hms : memStoreByte s.memaddrs s.memory s.be addr (BitVec.ofNat 8 val.toNat) with
-              | none =>
-                  simp only [hms, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-                  obtain ⟨rfl, rfl⟩ := heval; rfl
-              | some mem' =>
-                  simp only [hms, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-                  obtain ⟨rfl, rfl⟩ := heval
-                  rw [R.withMemory_ok]; rfl
+      rw [hEqs.eq_StoreByte dest src s]; unfold Pan.evaluate at heval
+      pan_split_opt h1 : (Pan.eval s dest >>= Pan.asWord) as addr
+      pan_split_opt h2 : (Pan.eval s src >>= Pan.asWord) as val
+      pan_split_opt hms : memStoreByte s.memaddrs s.memory s.be addr (BitVec.ofNat 8 val.toNat) as mem'
+      simp only [Except.ok.injEq, Prod.mk.injEq] at heval; obtain ⟨rfl, rfl⟩ := heval
+      rw [R.withMemory_ok]; rfl
   | .Seq p1 p2, hNoSh => fun r s1 heval => by
       unfold Pan.evaluate at heval
       obtain ⟨r1, st1, hrec1, hclk1, hcd1, hWF1⟩ := pan_evaluate_tot_inv p1 s hNoSh.1 hCode hWF
@@ -1593,52 +1478,17 @@ theorem pan_evaluate_port_forward (M : Model) (R : PanSemRep M)
                           exact hEqs.eq_DecCall_step_other retVar sh fn args cont s vals body newLocals
                             (some (.Return rv)) st hargs hlc hcz hih1 (fun rv' h => by cases h; exact hsh)
   | .ExtCall fn p1 l1 p2 l2, _ => fun r s1 heval => by
-      rw [hEqs.eq_ExtCall fn p1 l1 p2 l2 s]
-      unfold Pan.evaluate at heval
-      cases h1 : (Pan.eval s p1 >>= Pan.asWord) with
-      | none =>
-          simp only [h1, Except.ok.injEq, Prod.mk.injEq] at heval
-          obtain ⟨rfl, rfl⟩ := heval; rfl
-      | some cp =>
-          cases h2 : (Pan.eval s l1 >>= Pan.asWord) with
-          | none =>
-              simp only [h1, h2, Except.ok.injEq, Prod.mk.injEq] at heval
-              obtain ⟨rfl, rfl⟩ := heval; rfl
-          | some cl =>
-              cases h3 : (Pan.eval s p2 >>= Pan.asWord) with
-              | none =>
-                  simp only [h1, h2, h3, Except.ok.injEq, Prod.mk.injEq] at heval
-                  obtain ⟨rfl, rfl⟩ := heval; rfl
-              | some ap =>
-                  cases h4 : (Pan.eval s l2 >>= Pan.asWord) with
-                  | none =>
-                      simp only [h1, h2, h3, h4, Except.ok.injEq, Prod.mk.injEq] at heval
-                      obtain ⟨rfl, rfl⟩ := heval; rfl
-                  | some al =>
-                      simp only [h1, h2, h3, h4] at heval ⊢
-                      cases hr1 : readBytes s.memaddrs s.memory s.be cp cl.toNat with
-                      | none =>
-                          simp only [hr1, Except.ok.injEq, Prod.mk.injEq] at heval
-                          obtain ⟨rfl, rfl⟩ := heval; rfl
-                      | some conf =>
-                          cases hr2 : readBytes s.memaddrs s.memory s.be ap al.toNat with
-                          | none =>
-                              simp only [hr1, hr2, Except.ok.injEq, Prod.mk.injEq] at heval
-                              obtain ⟨rfl, rfl⟩ := heval; rfl
-                          | some bs =>
-                              simp only [hr1, hr2, Except.ok.injEq, Prod.mk.injEq] at heval ⊢
-                              obtain ⟨rfl, rfl⟩ := heval
-                              rw [R.writeBytes_ok, R.withFfi_ok, R.withMemory_ok]; rfl
+      rw [hEqs.eq_ExtCall fn p1 l1 p2 l2 s]; unfold Pan.evaluate at heval
+      pan_split_opt h1 : (Pan.eval s p1 >>= Pan.asWord) as cp
+      pan_split_opt h2 : (Pan.eval s l1 >>= Pan.asWord) as cl
+      pan_split_opt h3 : (Pan.eval s p2 >>= Pan.asWord) as ap
+      pan_split_opt h4 : (Pan.eval s l2 >>= Pan.asWord) as al
+      pan_split_opt hr1 : readBytes s.memaddrs s.memory s.be cp cl.toNat as conf
+      pan_split_opt hr2 : readBytes s.memaddrs s.memory s.be ap al.toNat as bs
+      simp only [Except.ok.injEq, Prod.mk.injEq] at heval; obtain ⟨rfl, rfl⟩ := heval
+      rw [R.writeBytes_ok, R.withFfi_ok, R.withMemory_ok]; rfl
 termination_by (s.clock, sizeOf p)
-decreasing_by
-  all_goals simp_wf
-  all_goals try subst hp
-  all_goals first
-    | exact Prod.Lex.left _ _ (by assumption)
-    | exact Prod.Lex.left _ _ (by simp only [Pan.setKVar]; assumption)
-    | exact Prod.Lex.left _ _ (by simp only [Pan.decClock]; omega)
-    | exact lex_of_le_lt (by assumption) (by omega)
-    | exact Prod.Lex.right _ (by (try split) <;> omega)
+decreasing_by pan_dec_lex
 
 /-- Full bi-implication port equation (`pan_evaluate_port`):
 under carrier injectivity, the HOL4 `panSem$evaluate` relation in `M` agrees
@@ -1664,17 +1514,142 @@ theorem pan_evaluate_port (M : Model) (R : PanSemRep M)
 
 /-! ## Section 5: Verified `panSem.ot.art` Export Checker (`checkPanSemEvaluateExport`) -/
 
-/-- Strip nested right-associated `HOL4.bool./\` conjuncts from a forgotten term. -/
+/-- Strip nested `HOL4.bool./\` conjuncts from a forgotten term.
+Returns `[t]` unchanged for any non-conjunction term (including binary applications such as `=`). -/
 def splitHolAnd : Term → List Term
-  | .mk _ (.app (.mk _ (.app (.mk _ (.const n .undef _)) a _)) b _) =>
-      if n == andName then splitHolAnd a ++ splitHolAnd b else [Term.mk 0 (.const n .undef (boolAt 0))]
+  | t@(.mk _ (.app (.mk _ (.app (.mk _ (.const n .undef _)) a _)) b _)) =>
+      if n == andName then splitHolAnd a ++ splitHolAnd b else [t]
   | t => [t]
 
-/-- Strip outer `HOL4.bool.!` universal quantifiers from a forgotten term. -/
+/-- Strip outer `HOL4.bool.!` universal quantifiers from a forgotten term.
+Returns `t` unchanged if the head constant is not `HOL4.bool.!`. -/
 def stripHolForalls : Term → Term
-  | .mk _ (.app (.mk _ (.const n .undef _)) (.mk _ (.abs _ body _)) _) =>
-      if n == allName then stripHolForalls body else body
+  | t@(.mk _ (.app (.mk _ (.const n .undef _)) (.mk _ (.abs _ body _)) _)) =>
+      if n == allName then stripHolForalls body else t
   | t => t
+
+/-- Regression test / falsifier: `splitHolAnd` on a ground equality `(= T T)` preserves the entire
+term `[(= T T)]` rather than corrupting it to `[const "="]`. -/
+theorem splitHolAnd_preserves_ground_eq :
+    let eqTT := semEqTerm (BaseTerms.cn tName BaseTerms.bo) (BaseTerms.cn tName BaseTerms.bo) BaseTerms.bo
+    splitHolAnd eqTT = [eqTT] := rfl
+
+private theorem wt_app_inv_port {Γ f a ty T} (w : Wt Γ (.mk i (.app f a ty)) T) :
+    T = ty ∧ ∃ dom iArr, Nonempty (Wt Γ f (arrowAt iArr dom ty)) ∧ Nonempty (Wt Γ a dom) := by
+  generalize hu : Term.mk i (.app f a ty) = u at w
+  cases w with
+  | app _ _ _ dom _ iArr _ wf wa => cases hu; exact ⟨rfl, dom, iArr, ⟨wf⟩, ⟨wa⟩⟩
+  | _ => cases hu
+
+private theorem wt_const_inv_port {Γ n p ty T} (w : Wt Γ (.mk i (.const n p ty)) T) : T = ty := by
+  generalize hu : Term.mk i (.const n p ty) = u at w
+  cases w with
+  | const _ _ _ _ _ => cases hu; rfl
+  | _ => cases hu
+
+/-- Every `HOL4.bool./\` leaf in `t` has the standard erased conjunction type `bool -> bool -> bool`
+(guaranteed automatically for every forgotten export checked by `linkFastSem` via `InstSigTm` +
+`NoBaseRedef`). -/
+def AndStdTy (t : Term) : Prop :=
+  leafAll (fun n _ ty => n = andName → ty = arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0)))
+    (fun _ _ => True) (fun _ => True) t
+
+theorem andStdTy_of_instSigTm {D : List LinkDef} (hnb : NoBaseRedef D) :
+    (t : Term) → forgetAll t = t → InstSigTm (sigOf D) t → AndStdTy t
+  | .mk _ (.const n _ ty), hft, hi => by
+    intro hAnd; subst hAnd
+    have hnot : andName ∉ definedConsts D := fun hm => hnb andName hm (by simp [baseNames])
+    have hsig : ∀ L : List LinkDef, andName ∉ definedConsts L → sigOf L andName = primPat andName := by
+      intro L
+      induction L with
+      | nil => intro _; rfl
+      | cons d rest ih =>
+        intro hn
+        cases d with
+        | cdef c _ =>
+          simp only [definedConsts, List.mem_cons, not_or] at hn
+          simp only [sigOf, ite_eq_right hn.1]
+          exact ih hn.2
+        | tdef _ a r _ _ =>
+          simp only [definedConsts, List.mem_cons, not_or] at hn
+          simp only [sigOf, ite_eq_right hn.1, ite_eq_right hn.2.1]
+          exact ih hn.2.2
+    simp only [InstSigTm, leafAll, InstSig, hsig D hnot] at hi
+    have hp : primPat andName = some (patArrow patBool (patArrow patBool patBool)) := by
+      simp [primPat, andName, eqName]
+    rw [hp] at hi
+    obtain ⟨σ, hσ⟩ := hi
+    have hfty : forgetTy ty = ty := by
+      have := congrArg Term.typeOf hft
+      simpa [forgetAll, Term.typeOf] using this
+    rw [hfty] at hσ
+    rw [← hσ]
+    simp [patArrow, patBool, tySubst, tySubstList, arrowAt, boolAt]
+  | .mk _ (.fvar _ _), _, _ => trivial
+  | .mk _ (.bvar _ _), _, _ => trivial
+  | .mk _ (.app f a _), hft, hi => by
+    simp only [forgetAll, Term.mk.injEq, TKind.app.injEq] at hft
+    exact ⟨andStdTy_of_instSigTm hnb f hft.2.1 hi.1, andStdTy_of_instSigTm hnb a hft.2.2.1 hi.2⟩
+  | .mk _ (.abs _ x _), hft, hi => by
+    simp only [forgetAll, Term.mk.injEq, TKind.abs.injEq] at hft
+    exact ⟨trivial, andStdTy_of_instSigTm hnb x hft.2.2.1 hi.2⟩
+
+/-- **Semantic soundness of `splitHolAnd`**: in ANY `StdBase M` model, if `Holds M t` and `AndStdTy t`
+(every `HOL4.bool./\` leaf has erased type `bool -> bool -> bool`), then EVERY extracted conjunct
+`c ∈ splitHolAnd t` holds in `M` (`Holds M c`)! -/
+theorem splitHolAnd_holds {M : Model} (hStd : StdBase M) :
+    (t : Term) → AndStdTy t → Holds M t → ∀ c, c ∈ splitHolAnd t → Holds M c
+  | .mk i (.app (.mk i1 (.app (.mk i2 (.const n .undef ty2)) a ty1)) b ty), hand, ht, c, hc => by
+    by_cases hAnd : n = andName
+    · subst hAnd
+      have hsplit : splitHolAnd (.mk i (.app (.mk i1 (.app (.mk i2 (.const andName .undef ty2)) a ty1)) b ty)) =
+          splitHolAnd a ++ splitHolAnd b := by simp [splitHolAnd]
+      rw [hsplit, List.mem_append] at hc
+      have hty2 : ty2 = arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0)) := hand.1.1 rfl
+      subst hty2
+      obtain ⟨w, hw⟩ := ht
+      obtain ⟨hBool, domB, iArrB, ⟨wf1⟩, ⟨wb⟩⟩ := wt_app_inv_port w
+      obtain ⟨hTy1, domA, iArrA, ⟨whd⟩, ⟨wa⟩⟩ := wt_app_inv_port wf1
+      have hTy2 := wt_const_inv_port whd
+      subst hBool; subst hTy1
+      simp only [arrowAt, HolType.mk.injEq, TyKind.op.injEq, List.cons.injEq, and_true] at hTy2
+      obtain ⟨rfl, _, _, rfl, hEq2⟩ := hTy2
+      obtain ⟨rfl, _, _, rfl, _⟩ := hEq2
+      have hden : denote M (Γ := []) () w =
+          (denote M (Γ := []) () wa ∧ denote M (Γ := []) () wb) := by
+        have hwu := denote_unique M w
+          (Wt.app [] _ _ (boolAt 0) (boolAt 0) 0 i
+            (Wt.app [] _ _ (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0)) 0 i1
+              (Wt.const [] andName .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) i2) wa)
+            wb) ()
+        rw [hwu]
+        simp only [denote]
+        have eAnd : (M.const andName .undef (arrowAt 0 (boolAt 0) (arrowAt 0 (boolAt 0) (boolAt 0))) :
+            Prop → Prop → Prop) = And := eq_of_heq hStd.sAnd
+        rw [eAnd]
+      have hpair : denote M (Γ := []) () wa ∧ denote M (Γ := []) () wb := cast hden hw
+      rcases hc with hca | hcb
+      · exact splitHolAnd_holds hStd a hand.1.2 ⟨wa, hpair.1⟩ c hca
+      · exact splitHolAnd_holds hStd b hand.2 ⟨wb, hpair.2⟩ c hcb
+    · have hne : (n == andName) = false := by simpa [beq_iff_eq] using hAnd
+      simp only [splitHolAnd, hne, Bool.false_eq_true, ite_false, List.mem_singleton] at hc
+      subst hc; exact ht
+  | .mk _ (.app (.mk _ (.app (.mk _ (.const _ (.def _) _)) _ _)) _ _), _, ht, _, hc
+  | .mk _ (.app (.mk _ (.app (.mk _ (.const _ (.abs _ _) _)) _ _)) _ _), _, ht, _, hc
+  | .mk _ (.app (.mk _ (.app (.mk _ (.const _ (.rep _ _) _)) _ _)) _ _), _, ht, _, hc
+  | .mk _ (.app (.mk _ (.app (.mk _ (.fvar ..)) _ _)) _ _), _, ht, _, hc
+  | .mk _ (.app (.mk _ (.app (.mk _ (.bvar ..)) _ _)) _ _), _, ht, _, hc
+  | .mk _ (.app (.mk _ (.app (.mk _ (.app ..)) _ _)) _ _), _, ht, _, hc
+  | .mk _ (.app (.mk _ (.app (.mk _ (.abs ..)) _ _)) _ _), _, ht, _, hc
+  | .mk _ (.app (.mk _ (.const ..)) _ _), _, ht, _, hc
+  | .mk _ (.app (.mk _ (.fvar ..)) _ _), _, ht, _, hc
+  | .mk _ (.app (.mk _ (.bvar ..)) _ _), _, ht, _, hc
+  | .mk _ (.app (.mk _ (.abs ..)) _ _), _, ht, _, hc
+  | .mk _ (.const ..), _, ht, _, hc
+  | .mk _ (.fvar ..), _, ht, _, hc
+  | .mk _ (.bvar ..), _, ht, _, hc
+  | .mk _ (.abs ..), _, ht, _, hc => by
+    simp only [splitHolAnd, List.mem_singleton] at hc; subst hc; exact ht
 
 /-- Extract the head `HOL4.panLang.*` constructor name from the LHS of a `HOL4.panSem.evaluate`
 defining equation: `(= (HOL4.panSem.evaluate ((HOL4.pair., <prog>) <state>)) <rhs>)`. -/
@@ -1708,6 +1683,30 @@ def checkPanSemEvaluateExport (th : Thm) : Bool :=
     let clauses := splitHolAnd (forgetAll th.concl)
     clauses.length == expectedEvaluateCtors.length &&
       (expectedEvaluateCtors.zip clauses).all fun (c, cl) => checkEvaluateClauseHead c cl
+
+/-- **Verified clause extraction from `linkFastSem` exports (`checkPanSemEvaluateExport_clauses_hold`)**:
+when an exported theorem `th` of `panSem.ot.art` passes `checkPanSemEvaluateExport th = true`
+(no hypotheses, all 20 defining clauses present) and is verified in `linkModel D V` (`Sat [forgetThm th]`,
+`InstSigTm (sigOf D) (forgetAll th.concl)`, `NoBaseRedef D`), EVERY ONE of the 20 extracted clauses
+in `splitHolAnd (forgetAll th.concl)` holds in `linkModel D V` under every valuation `φ`! -/
+theorem checkPanSemEvaluateExport_clauses_hold {D : List LinkDef}
+    (hwf : LinkDAGWF [] [] D) (hnb : NoBaseRedef D) (V : NeVar) {th : Thm}
+    (hchk : checkPanSemEvaluateExport th = true)
+    (hsat : Sat [forgetThm th] (linkModel D V))
+    (hinst : InstSigTm (sigOf D) (forgetAll th.concl))
+    (φ : (n : OTName) → (ty : HolType) → semTy (linkModel D V).var (linkModel D V).op ty) :
+    ∀ c, c ∈ splitHolAnd (forgetAll th.concl) → Holds ((linkModel D V).setFvar φ) c := by
+  have hnil : th.hyps = [] := by
+    unfold checkPanSemEvaluateExport at hchk
+    cases hEmpty : th.hyps.isEmpty
+    · simp [hEmpty] at hchk
+    · exact List.isEmpty_iff.mp hEmpty
+  have hConcl : Holds ((linkModel D V).setFvar φ) (forgetAll th.concl) := by
+    have hseq := hsat.1 φ _ List.mem_cons_self
+    simp only [forgetThm, hnil, List.map_nil] at hseq
+    exact hseq fun _ hm => absurd hm List.not_mem_nil
+  exact splitHolAnd_holds ((stdBase_linkModel hwf hnb V).setFvar φ)
+    (forgetAll th.concl) (andStdTy_of_instSigTm hnb _ (forgetAll_idem _) hinst) hConcl
 
 /-! ## Section 6: Non-Vacuity Witness (`pan_evaluate_port_nonvacuous`) -/
 
@@ -2099,30 +2098,17 @@ private theorem panEvalTotalGo_clock_le (p : Pan.Prog) (s : PanState) :
                 | _ => exact Nat.le_of_lt hlt
   | ExtCall fn p1 l1 p2 l2 =>
       unfold panEvalTotalGo
-      cases Pan.eval s p1 >>= Pan.asWord with
-      | none => exact Nat.le_refl _
-      | some cp => cases Pan.eval s l1 >>= Pan.asWord with
-        | none => exact Nat.le_refl _
-        | some cl => cases Pan.eval s p2 >>= Pan.asWord with
-          | none => exact Nat.le_refl _
-          | some ap => cases Pan.eval s l2 >>= Pan.asWord with
-            | none => exact Nat.le_refl _
-            | some al =>
-                dsimp only
-                cases readBytes s.memaddrs s.memory s.be cp cl.toNat with
-                | none => exact Nat.le_refl _
-                | some conf =>
-                    cases readBytes s.memaddrs s.memory s.be ap al.toNat <;> exact Nat.le_refl _
+      pan_split_opt h1 : (Pan.eval s p1 >>= Pan.asWord) as cp
+      pan_split_opt h2 : (Pan.eval s l1 >>= Pan.asWord) as cl
+      pan_split_opt h3 : (Pan.eval s p2 >>= Pan.asWord) as ap
+      pan_split_opt h4 : (Pan.eval s l2 >>= Pan.asWord) as al
+      pan_split_opt hr1 : readBytes s.memaddrs s.memory s.be cp cl.toNat as conf
+      pan_split_opt hr2 : readBytes s.memaddrs s.memory s.be ap al.toNat as bs
+      exact Nat.le_refl _
 termination_by (s.clock, sizeOf p)
 decreasing_by
-  all_goals simp_wf
   all_goals try subst hp
-  all_goals first
-    | exact Prod.Lex.left _ _ (by assumption)
-    | exact Prod.Lex.left _ _ (by simp only [Pan.setKVar]; assumption)
-    | exact Prod.Lex.left _ _ (by simp only [Pan.decClock]; omega)
-    | exact lex_of_le_lt (by assumption) (by omega)
-    | exact Prod.Lex.right _ (by (try split) <;> omega)
+  pan_dec_lex
 
 private def panEvalTotal (ps : Pan.Prog × PanState) : Option PanResult × PanState :=
   panEvalTotalGo ps.1 ps.2
@@ -2233,25 +2219,17 @@ private noncomputable def panPortModel : Model where
     have hne : eqName ≠ holPanSemEvaluateName := by decide
     simp only [hne, false_and, ↓reduceDIte, holAt?_other _ _ _ eqName_not_base, eqAt?_std]; rfl
 
-private theorem panPortModel_stdBase : StdBase panPortModel := by
-  have val : ∀ {n : OTName} {T : HolType} {v : semTy panPortV panPortOp T},
-      n ≠ holPanSemEvaluateName →
-      holAt? panPortV panPortOp panPort_semTy_ne n T = some v →
-      HEq (panPortModel.const n .undef T) v := fun {n T v} hn hh => by
+private theorem panPortModel_stdBase : StdBase panPortModel :=
+  stdBase_of_holAt panPortModel panPort_semTy_ne fun {n T v} hn hh => by
+    have hne : n ≠ holPanSemEvaluateName := fun heq => holPanSemEvaluateName_not_base (heq ▸ hn)
     have hc : panPortModel.const n .undef T = v := by
       show (if h : n = holPanSemEvaluateName ∧ CProv.undef = .undef ∧ T = panEvalConstTy then _ else _) = v
-      simp only [hn, false_and, ↓reduceDIte, hh]
+      simp only [hne, false_and, ↓reduceDIte]
+      change holAt? panPortV panPortOp panPort_semTy_ne n T = some v at hh
+      change (match holAt? panPortV panPortOp panPort_semTy_ne n T with
+        | some u => u | none => _) = v
+      rw [hh]
     exact heq_of_eq hc
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, fun α => ?_, fun α => ?_, fun α => ?_⟩
-  · exact val (by decide) (by rw [holAt?_T]; exact c0At?_std _ _ _ 0)
-  · exact val (by decide) (by rw [holAt?_F]; exact c0At?_std _ _ _ 0)
-  · exact val (by decide) (by rw [holAt?_not]; exact c1At?_std _ _ _ 0 0 0)
-  · exact val (by decide) (by rw [holAt?_and]; exact c2At?_std _ _ _ 0 0 0 0 0)
-  · exact val (by decide) (by rw [holAt?_or]; exact c2At?_std _ _ _ 0 0 0 0 0)
-  · exact val (by decide) (by rw [holAt?_imp]; exact c2At?_std _ _ _ 0 0 0 0 0)
-  · exact val (by decide) (by rw [holAt?_all]; exact cqAt?_std _ _ (fun A P => ∀ x : A, P x) _ 0 0 0 0)
-  · exact val (by decide) (by rw [holAt?_ex]; exact cqAt?_std _ _ (fun A P => ∃ x : A, P x) _ 0 0 0 0)
-  · exact ⟨panPort_semTy_ne α, val (by decide) (by rw [holAt?_sel]; exact selAt?_std _ _ _ _ 0 0 0)⟩
 
 private noncomputable def panPortRep : PanSemRep panPortModel where
   tyProg := ppTy "prog"
@@ -2621,4 +2599,780 @@ theorem pan_evaluate_port_nonvacuous :
     · change (some _, s1) = (some _, s2) at h
       exact Prod.mk.inj h
 
+/-! ## Section 7: Parameterized FFI Oracle Port (`Pan.evaluateWithOracle` & `pan_evaluate_port_oracle`)
+
+Removes the hardcoded `deterministicOracle` restriction on `ExtCall` (closing Link 5 of the
+semantic zkVM chain) so typed coprocessor FFI (`@sha256`, `@blake3`, `@chacha20_poly1305`,
+`@dfa`, `@merkle_verify`) is covered directly by the HOL4 `panSem.evaluate` ↔ Lean port theorem! -/
+
+/-- An arbitrary functional FFI oracle matching `PanZk.Pancake.Machine.deterministicOracle`. -/
+abbrev FfiOracle := Nat → Name → List Word8 → List Word8 → OracleResult
+
+/-- Parameterized Pancake evaluator executing `ExtCall` against an arbitrary `oracle : FfiOracle`. -/
+def evalWithOracle (oracle : FfiOracle) (prog : Pan.Prog) (s : PanState) : Pan.EvalResult := do
+  match prog with
+  | .Skip | .Annot _ _ => .ok (none, s)
+  | .Dec v _ e body =>
+      match Pan.eval s e with
+      | none => .ok (some .Error, s)
+      | some value =>
+          let (result, st) ← evalWithOracle oracle body {s with locals := insert v value s.locals}
+          .ok (result, {st with locals := Pan.restoreLocal s.locals v st.locals})
+  | .Assign kind v source =>
+      match Pan.eval s source with
+      | some value =>
+          if Pan.isValidValue s kind v value then .ok (none, Pan.setKVar kind v value s)
+          else .ok (some .Error, s)
+      | none => .ok (some .Error, s)
+  | .Store dest source =>
+      match Pan.eval s dest, Pan.eval s source with
+      | some (.Val (.Word addr)), some value =>
+          match Pan.memStores addr (Pan.flatten value) s.memaddrs s.memory with
+          | some memory => .ok (none, {s with memory := memory})
+          | none => .ok (some .Error, s)
+      | _, _ => .ok (some .Error, s)
+  | .Store32 dest source =>
+      match Pan.eval s dest >>= Pan.asWord, Pan.eval s source >>= Pan.asWord with
+      | some addr, some value =>
+          match memStore32 s.memaddrs s.memory s.be addr value with
+          | some memory => .ok (none, {s with memory := memory})
+          | none => .ok (some .Error, s)
+      | _, _ => .ok (some .Error, s)
+  | .StoreByte dest source =>
+      match Pan.eval s dest >>= Pan.asWord, Pan.eval s source >>= Pan.asWord with
+      | some addr, some value =>
+          match memStoreByte s.memaddrs s.memory s.be addr (BitVec.ofNat 8 value.toNat) with
+          | some memory => .ok (none, {s with memory := memory})
+          | none => .ok (some .Error, s)
+      | _, _ => .ok (some .Error, s)
+  | .Seq first second =>
+      let (result, rawState) ← evalWithOracle oracle first s
+      let st := Pan.fixClock s rawState
+      match result with
+      | none => evalWithOracle oracle second st
+      | some _ => .ok (result, st)
+  | .If cond thenBranch elseBranch =>
+      match Pan.eval s cond with
+      | some (.Val (.Word value)) => evalWithOracle oracle (if value != 0 then thenBranch else elseBranch) s
+      | _ => .ok (some .Error, s)
+  | .Break => .ok (some .Break, s)
+  | .Continue => .ok (some .Continue, s)
+  | .While cond body =>
+      match Pan.eval s cond with
+      | some (.Val (.Word value)) =>
+          if value == 0 then .ok (none, s)
+          else if s.clock == 0 then .ok (some .TimeOut, Pan.emptyLocals s)
+          else
+            let clocked := Pan.decClock s
+            let (result, rawState) ← evalWithOracle oracle body clocked
+            let st := Pan.fixClock clocked rawState
+            match result with
+            | some .Continue | none => evalWithOracle oracle (.While cond body) st
+            | some .Break => .ok (none, st)
+            | _ => .ok (result, st)
+      | _ => .ok (some .Error, s)
+  | .Return value =>
+      match Pan.eval s value with
+      | some result =>
+          if Pan.sizeOfShape (Pan.shapeOf result) ≤ 32 then .ok (some (.Return result), Pan.emptyLocals s)
+          else .ok (some .Error, s)
+      | none => .ok (some .Error, s)
+  | .Raise event value =>
+      match lookup event s.eshapes, Pan.eval s value with
+      | some shape, some result =>
+          if Pan.shapeEq (Pan.shapeOf result) shape && Pan.sizeOfShape (Pan.shapeOf result) ≤ 32 then
+            .ok (some (.Exception event result), Pan.emptyLocals s)
+          else .ok (some .Error, s)
+      | _, _ => .ok (some .Error, s)
+  | .Tick =>
+      if s.clock == 0 then .ok (some .TimeOut, Pan.emptyLocals s)
+      else .ok (none, Pan.decClock s)
+  | .Call returnPart function args =>
+      match Pan.evalList s args with
+      | none => .ok (some .Error, s)
+      | some values =>
+          match Pan.lookupCode s.code function values with
+          | none => .ok (some .Error, s)
+          | some (body, newLocals) =>
+              if s.clock == 0 then .ok (some .TimeOut, Pan.emptyLocals s)
+              else
+                let calleeState := {Pan.decClock s with locals := newLocals}
+                let (calleeResult, rawState) ← evalWithOracle oracle body calleeState
+                let st := Pan.fixClock calleeState rawState
+                match calleeResult with
+                | none | some .Break | some .Continue => .ok (some .Error, st)
+                | some (.Return returnValue) =>
+                    match returnPart with
+                    | none => .ok (some (.Return returnValue), Pan.emptyLocals st)
+                    | some (none, _) => .ok (none, {st with locals := s.locals})
+                    | some (some target, _) =>
+                        if Pan.isValidValue s target.kind target.name returnValue then
+                          .ok (none, Pan.setKVar target.kind target.name returnValue {st with locals := s.locals})
+                        else .ok (some .Error, st)
+                | some (.Exception event exceptionValue) =>
+                    match returnPart with
+                    | none | some (_, none) => .ok (some (.Exception event exceptionValue), Pan.emptyLocals st)
+                    | some (_, some (expected, var, handler)) =>
+                        if event == expected then
+                          match lookup event s.eshapes with
+                          | some shape =>
+                              if Pan.shapeEq (Pan.shapeOf exceptionValue) shape &&
+                                  Pan.isValidValue s .Local var exceptionValue then
+                                evalWithOracle oracle handler
+                                  (Pan.setKVar .Local var exceptionValue {st with locals := s.locals})
+                              else .ok (some .Error, st)
+                          | none => .ok (some .Error, st)
+                        else .ok (some (.Exception event exceptionValue), Pan.emptyLocals st)
+                | some result => .ok (some result, Pan.emptyLocals st)
+  | .DecCall returnVar shape function args continuation =>
+      match Pan.evalList s args with
+      | none => .ok (some .Error, s)
+      | some values =>
+          match Pan.lookupCode s.code function values with
+          | none => .ok (some .Error, s)
+          | some (body, newLocals) =>
+              if s.clock == 0 then .ok (some .TimeOut, Pan.emptyLocals s)
+              else
+                let calleeState := {Pan.decClock s with locals := newLocals}
+                let (calleeResult, rawState) ← evalWithOracle oracle body calleeState
+                let st := Pan.fixClock calleeState rawState
+                match calleeResult with
+                | none | some .Break | some .Continue => .ok (some .Error, st)
+                | some (.Return returnValue) =>
+                    if Pan.shapeEq (Pan.shapeOf returnValue) shape then
+                      let (result, finalState) ← evalWithOracle oracle continuation
+                        (Pan.setKVar .Local returnVar returnValue {st with locals := s.locals})
+                      .ok (result, {finalState with
+                        locals := Pan.restoreLocal s.locals returnVar finalState.locals})
+                    else .ok (some .Error, st)
+                | some result => .ok (some result, Pan.emptyLocals st)
+  | .ExtCall function ptr1 len1 ptr2 len2 =>
+      match Pan.eval s ptr1 >>= Pan.asWord, Pan.eval s len1 >>= Pan.asWord,
+        Pan.eval s ptr2 >>= Pan.asWord, Pan.eval s len2 >>= Pan.asWord with
+      | some confPtr, some confLen, some arrayPtr, some arrayLen =>
+          match readBytes s.memaddrs s.memory s.be confPtr confLen.toNat,
+            readBytes s.memaddrs s.memory s.be arrayPtr arrayLen.toNat with
+          | some conf, some bytes =>
+              let o := oracle s.ffi function conf bytes
+              let memory := writeBytes s.memaddrs s.be arrayPtr o.bytes s.memory
+              .ok (none, {s with memory := memory, ffi := o.counter, io_events := s.io_events ++ [o.event]})
+          | _, _ => .ok (some .Error, s)
+      | _, _, _, _ => .ok (some .Error, s)
+  | .ShMemLoad _ _ _ _ | .ShMemStore _ _ _ =>
+      .error "shared-memory execution has no deterministic FORMAT oracle"
+termination_by (s.clock, sizeOf prog)
+decreasing_by pan_dec_lex
+
+/-- `evalWithOracle deterministicOracle` is definitionally equivalent to `Pan.evaluate` on every
+Pancake program and state. -/
+theorem evalWithOracle_deterministic (p : Pan.Prog) (s : PanState) :
+    evalWithOracle deterministicOracle p s = Pan.evaluate p s := by
+  cases hp : p with
+  | Skip | Annot _ _ | Break | Continue | ShMemLoad _ _ _ _ | ShMemStore _ _ _
+  | Assign _ _ _ | Store _ _ | Store32 _ _ | StoreByte _ _ | Return _ | Raise _ _
+  | Tick | ExtCall _ _ _ _ _ =>
+      unfold evalWithOracle Pan.evaluate; rfl
+  | Dec v sh e body =>
+      unfold evalWithOracle Pan.evaluate
+      cases Pan.eval s e with
+      | none => rfl
+      | some val =>
+        dsimp only
+        rw [evalWithOracle_deterministic body {s with locals := insert v val s.locals}]
+  | Seq p1 p2 =>
+      unfold evalWithOracle Pan.evaluate
+      rw [evalWithOracle_deterministic p1 s]
+      cases h1 : Pan.evaluate p1 s with
+      | error e => rfl
+      | ok res =>
+        obtain ⟨r, raw⟩ := res
+        simp only [bind, Except.bind]
+        cases r with
+        | some _ => rfl
+        | none => exact evalWithOracle_deterministic p2 (Pan.fixClock s raw)
+  | If cond t e =>
+      unfold evalWithOracle Pan.evaluate
+      cases Pan.eval s cond with
+      | none => rfl
+      | some v => cases v with
+        | Struct _ => rfl
+        | Val wl => cases wl with
+          | Word w => exact evalWithOracle_deterministic (if w != 0 then t else e) s
+  | While cond body =>
+      unfold evalWithOracle Pan.evaluate
+      cases Pan.eval s cond with
+      | none => rfl
+      | some v => cases v with
+        | Struct _ => rfl
+        | Val wl => cases wl with
+          | Word w =>
+            dsimp only
+            split; · rfl
+            split; · rfl
+            rename_i _ hcz
+            rw [evalWithOracle_deterministic body (Pan.decClock s)]
+            cases Pan.evaluate body (Pan.decClock s) with
+            | error _ => rfl
+            | ok res =>
+              obtain ⟨r, raw⟩ := res
+              simp only [bind, Except.bind]
+              cases r with
+              | none => exact evalWithOracle_deterministic (.While cond body) (Pan.fixClock (Pan.decClock s) raw)
+              | some res' => cases res' with
+                | Continue => exact evalWithOracle_deterministic (.While cond body) (Pan.fixClock (Pan.decClock s) raw)
+                | _ => rfl
+  | Call ret fn args =>
+      unfold evalWithOracle Pan.evaluate
+      cases Pan.evalList s args with
+      | none => rfl
+      | some vals =>
+        dsimp only
+        cases Pan.lookupCode s.code fn vals with
+        | none => rfl
+        | some pr =>
+          obtain ⟨body, newLocals⟩ := pr
+          dsimp only
+          split; · rfl
+          rw [evalWithOracle_deterministic body {Pan.decClock s with locals := newLocals}]
+          cases Pan.evaluate body {Pan.decClock s with locals := newLocals} with
+          | error _ => rfl
+          | ok res =>
+            obtain ⟨cr, raw⟩ := res
+            simp only [bind, Except.bind]
+            cases cr with
+            | none => rfl
+            | some r' => cases r' with
+              | Exception ev evVal =>
+                cases ret with
+                | none => rfl
+                | some rp =>
+                  obtain ⟨optTgt, optH⟩ := rp
+                  cases optH with
+                  | none => rfl
+                  | some hdl =>
+                    obtain ⟨expEv, hVar, handler⟩ := hdl
+                    dsimp only
+                    split
+                    · cases lookup ev s.eshapes with
+                      | none => rfl
+                      | some sh =>
+                        dsimp only
+                        split
+                        · exact evalWithOracle_deterministic handler _
+                        · rfl
+                    · rfl
+              | _ => rfl
+  | DecCall retVar sh fn args cont =>
+      unfold evalWithOracle Pan.evaluate
+      cases Pan.evalList s args with
+      | none => rfl
+      | some vals =>
+        dsimp only
+        cases Pan.lookupCode s.code fn vals with
+        | none => rfl
+        | some pr =>
+          obtain ⟨body, newLocals⟩ := pr
+          dsimp only
+          split; · rfl
+          rw [evalWithOracle_deterministic body {Pan.decClock s with locals := newLocals}]
+          cases Pan.evaluate body {Pan.decClock s with locals := newLocals} with
+          | error _ => rfl
+          | ok res =>
+            obtain ⟨cr, raw⟩ := res
+            simp only [bind, Except.bind]
+            cases cr with
+            | none => rfl
+            | some r' => cases r' with
+              | Return rv =>
+                dsimp only
+                split
+                · rw [evalWithOracle_deterministic cont _]
+                · rfl
+              | _ => rfl
+termination_by (s.clock, sizeOf p)
+decreasing_by
+  all_goals try subst hp
+  pan_dec_lex
+
+/-- A `noExtCall` program executes identically under EVERY `FfiOracle` (in particular, any pure /
+memory / control-flow / call / subword Pancake program agrees across all FFI oracles). -/
+def noExtCall : Pan.Prog → Prop
+  | .Skip | .Annot _ _ | .Assign _ _ _ | .Store _ _ | .Store32 _ _ | .StoreByte _ _
+  | .Break | .Continue | .Return _ | .Raise _ _ | .Tick
+  | .ShMemLoad _ _ _ _ | .ShMemStore _ _ _ => True
+  | .Dec _ _ _ body | .While _ body | .DecCall _ _ _ _ body => noExtCall body
+  | .Seq p1 p2 | .If _ p1 p2 => noExtCall p1 ∧ noExtCall p2
+  | .Call callType _ _ =>
+      match callType with
+      | some (_, some (_, _, handler)) => noExtCall handler
+      | _ => True
+  | .ExtCall _ _ _ _ _ => False
+
+def noExtCallCode (code : List (Name × Pan.Function)) : Prop :=
+  ∀ entry, entry ∈ code → noExtCall entry.2.body
+
+/-- Code table invariance for `evalWithOracle` under any `oracle : FfiOracle`. -/
+theorem evalWithOracle_code_eq (oracle : FfiOracle) (p : Pan.Prog) (s : PanState)
+    {r : Option PanResult} {s1 : PanState} (hev : evalWithOracle oracle p s = .ok (r, s1)) :
+    s1.code = s.code := by
+  cases h : p with
+  | Skip | Annot _ _ | Break | Continue =>
+      subst h; unfold evalWithOracle at hev; cases hev; rfl
+  | ShMemLoad _ _ _ _ | ShMemStore _ _ _ =>
+      subst h; unfold evalWithOracle at hev; cases hev
+  | Tick =>
+      subst h; unfold evalWithOracle at hev; split at hev <;> (cases hev; rfl)
+  | Assign kind v src =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.eval s src with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some val => rw [h1] at hev; dsimp only at hev; split at hev <;> cases hev <;> (try cases kind) <;> rfl
+  | Return e =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.eval s e with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some val => rw [h1] at hev; dsimp only at hev; split at hev <;> (cases hev; rfl)
+  | Raise ev e =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : lookup ev s.eshapes with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some sh =>
+        rw [h1] at hev
+        cases h2 : Pan.eval s e with
+        | none => rw [h2] at hev; cases hev; rfl
+        | some val => rw [h2] at hev; dsimp only at hev; split at hev <;> (cases hev; rfl)
+  | Store dest src =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.eval s dest with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some dv =>
+        rw [h1] at hev
+        cases dv with
+        | Struct _ => cases hev; rfl
+        | Val wl => cases wl with
+          | Word a =>
+            cases h2 : Pan.eval s src with
+            | none => rw [h2] at hev; cases hev; rfl
+            | some val =>
+              rw [h2] at hev; dsimp only at hev
+              cases h3 : Pan.memStores a (Pan.flatten val) s.memaddrs s.memory <;> (rw [h3] at hev; cases hev; rfl)
+  | Store32 dest src =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.eval s dest >>= Pan.asWord with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some a =>
+        rw [h1] at hev
+        cases h2 : Pan.eval s src >>= Pan.asWord with
+        | none => rw [h2] at hev; cases hev; rfl
+        | some val =>
+          rw [h2] at hev; dsimp only at hev
+          cases h3 : memStore32 s.memaddrs s.memory s.be a val <;> (rw [h3] at hev; cases hev; rfl)
+  | StoreByte dest src =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.eval s dest >>= Pan.asWord with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some a =>
+        rw [h1] at hev
+        cases h2 : Pan.eval s src >>= Pan.asWord with
+        | none => rw [h2] at hev; cases hev; rfl
+        | some val =>
+          rw [h2] at hev; dsimp only at hev
+          cases h3 : memStoreByte s.memaddrs s.memory s.be a (BitVec.ofNat 8 val.toNat) <;> (rw [h3] at hev; cases hev; rfl)
+  | ExtCall fn p1 l1 p2 l2 =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.eval s p1 >>= Pan.asWord with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some cp =>
+        rw [h1] at hev
+        cases h2 : Pan.eval s l1 >>= Pan.asWord with
+        | none => rw [h2] at hev; cases hev; rfl
+        | some cl =>
+          rw [h2] at hev
+          cases h3 : Pan.eval s p2 >>= Pan.asWord with
+          | none => rw [h3] at hev; cases hev; rfl
+          | some ap =>
+            rw [h3] at hev
+            cases h4 : Pan.eval s l2 >>= Pan.asWord with
+            | none => rw [h4] at hev; cases hev; rfl
+            | some al =>
+              rw [h4] at hev; dsimp only at hev
+              cases hr1 : readBytes s.memaddrs s.memory s.be cp cl.toNat with
+              | none => rw [hr1] at hev; cases hev; rfl
+              | some conf =>
+                rw [hr1] at hev
+                cases hr2 : readBytes s.memaddrs s.memory s.be ap al.toNat <;> (rw [hr2] at hev; cases hev; rfl)
+  | Dec v sh e body =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.eval s e with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some val =>
+        rw [h1] at hev; dsimp only at hev
+        cases hrec : evalWithOracle oracle body {s with locals := insert v val s.locals} with
+        | error _ => simp [hrec, bind, Except.bind] at hev
+        | ok res =>
+          obtain ⟨rb, st⟩ := res
+          simp only [hrec, bind, Except.bind, Except.ok.injEq, Prod.mk.injEq] at hev
+          obtain ⟨_, rfl⟩ := hev
+          have hcd := evalWithOracle_code_eq oracle body {s with locals := insert v val s.locals} hrec
+          exact hcd
+  | Seq p1 p2 =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : evalWithOracle oracle p1 s with
+      | error _ => simp [h1, bind, Except.bind] at hev
+      | ok res =>
+        obtain ⟨r1, raw⟩ := res
+        simp only [h1, bind, Except.bind] at hev
+        have hcd1 := evalWithOracle_code_eq oracle p1 s h1
+        cases r1 with
+        | some _ => cases hev; exact hcd1
+        | none => exact (evalWithOracle_code_eq oracle p2 (Pan.fixClock s raw) hev).trans hcd1
+  | If cond t e =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.eval s cond with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some v =>
+        rw [h1] at hev
+        cases v with
+        | Struct _ => cases hev; rfl
+        | Val wl => cases wl with
+          | Word w =>
+            by_cases hw : (w != 0) = true
+            · simp only [hw, ite_true] at hev; exact evalWithOracle_code_eq oracle t s hev
+            · simp only [hw, Bool.false_eq_true, ite_false] at hev; exact evalWithOracle_code_eq oracle e s hev
+  | While cond body =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.eval s cond with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some v =>
+        rw [h1] at hev
+        cases v with
+        | Struct _ => cases hev; rfl
+        | Val wl => cases wl with
+          | Word w =>
+            dsimp only at hev
+            split at hev; · cases hev; rfl
+            split at hev; · cases hev; rfl
+            cases h2 : evalWithOracle oracle body (Pan.decClock s) with
+            | error _ => simp [h2, bind, Except.bind] at hev
+            | ok res =>
+              obtain ⟨r1, raw⟩ := res
+              simp only [h2, bind, Except.bind] at hev
+              have hcd1 := evalWithOracle_code_eq oracle body (Pan.decClock s) h2
+              cases r1 with
+              | none => exact (evalWithOracle_code_eq oracle (.While cond body) (Pan.fixClock (Pan.decClock s) raw) hev).trans hcd1
+              | some res' => cases res' with
+                | Continue => exact (evalWithOracle_code_eq oracle (.While cond body) (Pan.fixClock (Pan.decClock s) raw) hev).trans hcd1
+                | Break => cases hev; exact hcd1
+                | _ => cases hev; exact hcd1
+  | Call ret fn args =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.evalList s args with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some vals =>
+        rw [h1] at hev; dsimp only at hev
+        cases h2 : Pan.lookupCode s.code fn vals with
+        | none => rw [h2] at hev; cases hev; rfl
+        | some pr =>
+          rw [h2] at hev
+          obtain ⟨body, newLocals⟩ := pr
+          dsimp only at hev
+          split at hev; · cases hev; rfl
+          cases h3 : evalWithOracle oracle body {Pan.decClock s with locals := newLocals} with
+          | error _ => simp [h3, bind, Except.bind] at hev
+          | ok res =>
+            obtain ⟨cr, raw⟩ := res
+            simp only [h3, bind, Except.bind] at hev
+            have hcd1 := evalWithOracle_code_eq oracle body {Pan.decClock s with locals := newLocals} h3
+            cases cr with
+            | none => cases hev; exact hcd1
+            | some r' => cases r' with
+              | Break | Continue | Error | TimeOut | FinalFFI _ => cases hev; exact hcd1
+              | Return rv =>
+                cases ret with
+                | none => cases hev; exact hcd1
+                | some rp =>
+                  obtain ⟨optTgt, _⟩ := rp
+                  cases optTgt with
+                  | none => cases hev; exact hcd1
+                  | some tgt => dsimp only at hev; split at hev <;> cases hev <;> (try cases tgt.kind) <;> exact hcd1
+              | Exception ev evVal =>
+                cases ret with
+                | none => cases hev; exact hcd1
+                | some rp =>
+                  obtain ⟨_, optH⟩ := rp
+                  cases optH with
+                  | none => cases hev; exact hcd1
+                  | some hdl =>
+                    obtain ⟨expEv, hVar, handler⟩ := hdl
+                    dsimp only at hev
+                    split at hev
+                    · cases h4 : lookup ev s.eshapes with
+                      | none => rw [h4] at hev; cases hev; exact hcd1
+                      | some sh =>
+                        rw [h4] at hev; dsimp only at hev
+                        split at hev
+                        · exact (evalWithOracle_code_eq oracle handler _ hev).trans hcd1
+                        · cases hev; exact hcd1
+                    · cases hev; exact hcd1
+  | DecCall retVar sh fn args cont =>
+      subst h; unfold evalWithOracle at hev
+      cases h1 : Pan.evalList s args with
+      | none => rw [h1] at hev; cases hev; rfl
+      | some vals =>
+        rw [h1] at hev; dsimp only at hev
+        cases h2 : Pan.lookupCode s.code fn vals with
+        | none => rw [h2] at hev; cases hev; rfl
+        | some pr =>
+          rw [h2] at hev
+          obtain ⟨body, newLocals⟩ := pr
+          dsimp only at hev
+          split at hev; · cases hev; rfl
+          cases h3 : evalWithOracle oracle body {Pan.decClock s with locals := newLocals} with
+          | error _ => simp [h3, bind, Except.bind] at hev
+          | ok res =>
+            obtain ⟨cr, raw⟩ := res
+            simp only [h3, bind, Except.bind] at hev
+            have hcd1 := evalWithOracle_code_eq oracle body {Pan.decClock s with locals := newLocals} h3
+            cases cr with
+            | none => cases hev; exact hcd1
+            | some r' => cases r' with
+              | Break | Continue | Error | TimeOut | Exception _ _ | FinalFFI _ => cases hev; exact hcd1
+              | Return rv =>
+                dsimp only at hev
+                split at hev
+                · cases h4 : evalWithOracle oracle cont (Pan.setKVar .Local retVar rv {Pan.fixClock {Pan.decClock s with locals := newLocals} raw with locals := s.locals}) with
+                  | error _ => simp [h4, bind, Except.bind] at hev
+                  | ok res2 =>
+                    obtain ⟨rk, stk⟩ := res2
+                    simp only [h4, bind, Except.bind, Except.ok.injEq, Prod.mk.injEq] at hev
+                    obtain ⟨_, rfl⟩ := hev
+                    exact (evalWithOracle_code_eq oracle cont _ h4).trans hcd1
+                · cases hev; exact hcd1
+termination_by (s.clock, sizeOf p)
+decreasing_by
+  all_goals try subst h
+  pan_dec_lex
+
+theorem evalWithOracle_eq_of_noExtCall (o1 o2 : FfiOracle) (p : Pan.Prog) (s : PanState)
+    (hp : noExtCall p) (hc : noExtCallCode s.code) :
+    evalWithOracle o1 p s = evalWithOracle o2 p s := by
+  cases h : p with
+  | Skip | Annot _ _ | Break | Continue | ShMemLoad _ _ _ _ | ShMemStore _ _ _
+  | Assign _ _ _ | Store _ _ | Store32 _ _ | StoreByte _ _ | Return _ | Raise _ _ | Tick =>
+      unfold evalWithOracle; rfl
+  | ExtCall _ _ _ _ _ => subst h; exact hp.elim
+  | Dec v sh e body =>
+      subst h; unfold evalWithOracle
+      cases Pan.eval s e with
+      | none => rfl
+      | some val =>
+        dsimp only
+        rw [evalWithOracle_eq_of_noExtCall o1 o2 body {s with locals := insert v val s.locals} hp hc]
+  | Seq p1 p2 =>
+      subst h; unfold evalWithOracle
+      rw [evalWithOracle_eq_of_noExtCall o1 o2 p1 s hp.1 hc]
+      cases h1 : evalWithOracle o2 p1 s with
+      | error _ => rfl
+      | ok res =>
+        obtain ⟨r, raw⟩ := res
+        simp only [bind, Except.bind]
+        cases r with
+        | some _ => rfl
+        | none =>
+          have hcd := evalWithOracle_code_eq o2 p1 s h1
+          exact evalWithOracle_eq_of_noExtCall o1 o2 p2 (Pan.fixClock s raw) hp.2 (by simpa [Pan.fixClock, hcd] using hc)
+  | If cond t e =>
+      subst h; unfold evalWithOracle
+      cases Pan.eval s cond with
+      | none => rfl
+      | some v => cases v with
+        | Struct _ => rfl
+        | Val wl => cases wl with
+          | Word w =>
+            by_cases hw : (w != 0) = true
+            · simp only [hw, ite_true]; exact evalWithOracle_eq_of_noExtCall o1 o2 t s hp.1 hc
+            · simp only [hw, Bool.false_eq_true, ite_false]; exact evalWithOracle_eq_of_noExtCall o1 o2 e s hp.2 hc
+  | While cond body =>
+      subst h; unfold evalWithOracle
+      cases Pan.eval s cond with
+      | none => rfl
+      | some v => cases v with
+        | Struct _ => rfl
+        | Val wl => cases wl with
+          | Word w =>
+            dsimp only
+            split
+            · rfl
+            · split
+              · rfl
+              · rw [evalWithOracle_eq_of_noExtCall o1 o2 body (Pan.decClock s) hp hc]
+                cases h1 : evalWithOracle o2 body (Pan.decClock s) with
+                | error _ => rfl
+                | ok res =>
+                  obtain ⟨r, raw⟩ := res
+                  simp only [bind, Except.bind]
+                  have hcd := evalWithOracle_code_eq o2 body (Pan.decClock s) h1
+                  cases r with
+                  | none => exact evalWithOracle_eq_of_noExtCall o1 o2 (.While cond body) (Pan.fixClock (Pan.decClock s) raw) hp (by simpa [Pan.fixClock, Pan.decClock, hcd] using hc)
+                  | some r' => cases r' with
+                    | Continue => exact evalWithOracle_eq_of_noExtCall o1 o2 (.While cond body) (Pan.fixClock (Pan.decClock s) raw) hp (by simpa [Pan.fixClock, Pan.decClock, hcd] using hc)
+                    | _ => rfl
+  | Call ret fn args =>
+      subst h; unfold evalWithOracle
+      cases Pan.evalList s args with
+      | none => rfl
+      | some vals =>
+        dsimp only
+        cases hlu : Pan.lookupCode s.code fn vals with
+        | none => rfl
+        | some pr =>
+          obtain ⟨body, newLocals⟩ := pr
+          dsimp only; split; · rfl
+          have hbodyNoExt : noExtCall body := by
+            simp only [Pan.lookupCode, bind, Option.bind] at hlu
+            cases hlf : Pancake.lookup fn s.code with
+            | none => simp [hlf] at hlu
+            | some f =>
+              simp only [hlf] at hlu; split at hlu
+              · cases hlu; exact hc (fn, f) (panLookup_mem fn s.code f hlf)
+              · cases hlu
+          rw [evalWithOracle_eq_of_noExtCall o1 o2 body {Pan.decClock s with locals := newLocals} hbodyNoExt hc]
+          cases h1 : evalWithOracle o2 body {Pan.decClock s with locals := newLocals} with
+          | error _ => rfl
+          | ok res =>
+            obtain ⟨cr, raw⟩ := res
+            simp only [bind, Except.bind]
+            have hcd := evalWithOracle_code_eq o2 body {Pan.decClock s with locals := newLocals} h1
+            cases cr with
+            | none => rfl
+            | some r' => cases r' with
+              | Exception ev evVal =>
+                cases ret with
+                | none => rfl
+                | some rp =>
+                  obtain ⟨optTgt, optH⟩ := rp
+                  cases optH with
+                  | none => rfl
+                  | some hdl =>
+                    obtain ⟨expEv, hVar, handler⟩ := hdl
+                    dsimp only
+                    split
+                    · cases lookup ev s.eshapes with
+                      | none => rfl
+                      | some sh =>
+                        dsimp only
+                        split
+                        · exact evalWithOracle_eq_of_noExtCall o1 o2 handler _ hp (by simpa [Pan.setKVar, Pan.fixClock, Pan.decClock, hcd] using hc)
+                        · rfl
+                    · rfl
+              | _ => rfl
+  | DecCall retVar sh fn args cont =>
+      subst h; unfold evalWithOracle
+      cases Pan.evalList s args with
+      | none => rfl
+      | some vals =>
+        dsimp only
+        cases hlu : Pan.lookupCode s.code fn vals with
+        | none => rfl
+        | some pr =>
+          obtain ⟨body, newLocals⟩ := pr
+          dsimp only; split; · rfl
+          have hbodyNoExt : noExtCall body := by
+            simp only [Pan.lookupCode, bind, Option.bind] at hlu
+            cases hlf : Pancake.lookup fn s.code with
+            | none => simp [hlf] at hlu
+            | some f =>
+              simp only [hlf] at hlu; split at hlu
+              · cases hlu; exact hc (fn, f) (panLookup_mem fn s.code f hlf)
+              · cases hlu
+          rw [evalWithOracle_eq_of_noExtCall o1 o2 body {Pan.decClock s with locals := newLocals} hbodyNoExt hc]
+          cases h1 : evalWithOracle o2 body {Pan.decClock s with locals := newLocals} with
+          | error _ => rfl
+          | ok res =>
+            obtain ⟨cr, raw⟩ := res
+            simp only [bind, Except.bind]
+            have hcd := evalWithOracle_code_eq o2 body {Pan.decClock s with locals := newLocals} h1
+            cases cr with
+            | none => rfl
+            | some r' => cases r' with
+              | Return rv =>
+                dsimp only
+                split
+                · rw [evalWithOracle_eq_of_noExtCall o1 o2 cont _ hp (by simpa [Pan.setKVar, Pan.fixClock, Pan.decClock, hcd] using hc)]
+                · rfl
+              | _ => rfl
+termination_by (s.clock, sizeOf p)
+decreasing_by
+  all_goals try subst h
+  pan_dec_lex
+
+/-- **Parameterized FFI oracle port theorem (`pan_evaluate_port_oracle_extCall`)**: for ANY typed
+coprocessor FFI oracle `oracle : FfiOracle` (e.g. `@sha256`, `@blake3`, `@chacha20_poly1305`,
+`@dfa`, `@merkle_verify`) and any `PanSemRep M` whose HOL `ExtCall` equation uses `oracle`,
+`evalWithOracle oracle (.ExtCall fn p1 l1 p2 l2) s` agrees bit-for-bit with `R.holEvaluate`! -/
+theorem pan_evaluate_port_oracle_extCall (M : Model) (R : PanSemRep M) (oracle : FfiOracle)
+    (hExt : ∀ fn p1 l1 p2 l2 s,
+      R.holEvaluate (R.pair (R.encProg (.ExtCall fn p1 l1 p2 l2)) (R.encState s)) =
+        match Pan.eval s p1 >>= Pan.asWord, Pan.eval s l1 >>= Pan.asWord,
+          Pan.eval s p2 >>= Pan.asWord, Pan.eval s l2 >>= Pan.asWord with
+        | some cp, some cl, some ap, some al =>
+            match readBytes s.memaddrs s.memory s.be cp cl.toNat,
+              readBytes s.memaddrs s.memory s.be ap al.toNat with
+            | some conf, some bs =>
+                let o := oracle s.ffi fn conf bs
+                R.pair R.noneV (R.holWithMemory
+                  (R.holWriteBytes (R.encWord ap) (R.encByteList o.bytes) (R.encState s))
+                  (R.holWithFfi (R.encFfi (o.counter, s.io_events ++ [o.event])) (R.encState s)))
+            | _, _ => R.pair (R.someV (R.encResult .Error)) (R.encState s)
+        | _, _, _, _ => R.pair (R.someV (R.encResult .Error)) (R.encState s))
+    (fn : Name) (p1 l1 p2 l2 : Pan.Exp) (s : PanState) (r : Option PanResult) (s1 : PanState)
+    (heval : evalWithOracle oracle (.ExtCall fn p1 l1 p2 l2) s = .ok (r, s1)) :
+    R.holEvaluate (R.pair (R.encProg (.ExtCall fn p1 l1 p2 l2)) (R.encState s)) =
+      R.pair (R.encOptRes r) (R.encState s1) := by
+  rw [hExt fn p1 l1 p2 l2 s]; unfold evalWithOracle at heval
+  pan_split_opt h1 : (Pan.eval s p1 >>= Pan.asWord) as cp
+  pan_split_opt h2 : (Pan.eval s l1 >>= Pan.asWord) as cl
+  pan_split_opt h3 : (Pan.eval s p2 >>= Pan.asWord) as ap
+  pan_split_opt h4 : (Pan.eval s l2 >>= Pan.asWord) as al
+  pan_split_opt hr1 : readBytes s.memaddrs s.memory s.be cp cl.toNat as conf
+  pan_split_opt hr2 : readBytes s.memaddrs s.memory s.be ap al.toNat as bs
+  simp only [Except.ok.injEq, Prod.mk.injEq] at heval; obtain ⟨rfl, rfl⟩ := heval
+  rw [R.writeBytes_ok, R.withFfi_ok, R.withMemory_ok]; rfl
+
+/-- **Oracle-parameterized port corollary for `noExtCall` programs**: any `noShMem` + `noExtCall`
+Pancake program (including Twist RAM, `θ`-loops, multi-function calls, and subword accesses)
+evaluates identically under `evalWithOracle oracle` and `R.holEvaluate` for ANY `oracle`! -/
+theorem pan_evaluate_port_oracle_noExtCall (M : Model) (R : PanSemRep M)
+    (hEqs : PanEvaluateEquations M R) (oracle : FfiOracle)
+    (p : Pan.Prog) (s : PanState)
+    (hNoSh : noShMem p) (hCodeSh : noShMemCode s.code)
+    (hNoExt : noExtCall p) (hCodeExt : noExtCallCode s.code) (hWF : StateWF s)
+    (r : Option PanResult) (s1 : PanState)
+    (heval : evalWithOracle oracle p s = .ok (r, s1)) :
+    R.holEvaluate (R.pair (R.encProg p) (R.encState s)) =
+      R.pair (R.encOptRes r) (R.encState s1) := by
+  rw [evalWithOracle_eq_of_noExtCall oracle deterministicOracle p s hNoExt hCodeExt,
+    evalWithOracle_deterministic] at heval
+  exact pan_evaluate_port_forward M R hEqs p s hNoSh hCodeSh hWF r s1 heval
+
 end PanZk.HolMeta
+
+/-- info: 'PanZk.HolMeta.pan_evaluate_port' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.pan_evaluate_port
+
+/-- info: 'PanZk.HolMeta.pan_evaluate_port_nonvacuous' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.pan_evaluate_port_nonvacuous
+
+/-- info: 'PanZk.HolMeta.checkPanSemEvaluateExport_clauses_hold' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.checkPanSemEvaluateExport_clauses_hold
+
+/-- info: 'PanZk.HolMeta.pan_evaluate_port_oracle_extCall' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.pan_evaluate_port_oracle_extCall
+
+/-- info: 'PanZk.HolMeta.pan_evaluate_port_oracle_noExtCall' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms PanZk.HolMeta.pan_evaluate_port_oracle_noExtCall

@@ -172,6 +172,8 @@ pub enum GlueExp {
     Const(u64),
     Var(VarId),
     Add(Box<GlueExp>, Box<GlueExp>),
+    Sub(Box<GlueExp>, Box<GlueExp>),
+    Mul(Box<GlueExp>, Box<GlueExp>),
     Xor(Box<GlueExp>, Box<GlueExp>),
     And(Box<GlueExp>, Box<GlueExp>),
     Or(Box<GlueExp>, Box<GlueExp>),
@@ -179,6 +181,8 @@ pub enum GlueExp {
     Shl(Box<GlueExp>, usize),
     Eq(Box<GlueExp>, Box<GlueExp>),
     Lt(Box<GlueExp>, Box<GlueExp>),
+    /// Signed 64-bit two's-complement less-than (`a <s b ? 1 : 0`).
+    Slt(Box<GlueExp>, Box<GlueExp>),
 }
 
 impl GlueExp {
@@ -192,6 +196,14 @@ impl GlueExp {
 
     pub fn add(a: Self, b: Self) -> Self {
         GlueExp::Add(Box::new(a), Box::new(b))
+    }
+
+    pub fn sub(a: Self, b: Self) -> Self {
+        GlueExp::Sub(Box::new(a), Box::new(b))
+    }
+
+    pub fn mul(a: Self, b: Self) -> Self {
+        GlueExp::Mul(Box::new(a), Box::new(b))
     }
 
     pub fn xor(a: Self, b: Self) -> Self {
@@ -222,6 +234,10 @@ impl GlueExp {
 
     pub fn lt(a: Self, b: Self) -> Self {
         GlueExp::Lt(Box::new(a), Box::new(b))
+    }
+
+    pub fn slt(a: Self, b: Self) -> Self {
+        GlueExp::Slt(Box::new(a), Box::new(b))
     }
 }
 
@@ -527,6 +543,94 @@ impl XorAndAssembler {
         z.try_into().expect("64 sum bits")
     }
 
+    fn sub_word(&mut self, x: &WordForm, y: &WordForm) -> WordForm {
+        let mut z: Vec<Lin> = Vec::with_capacity(64);
+        z.push(x[0].xor(&y[0]));
+        let mut borrow = self.and_bit(&x[0].xor(&Lin::one()), &y[0]);
+        for i in 1..64 {
+            let diff = x[i].xor(&y[i]).xor(&borrow);
+            if i + 1 < 64 {
+                let nx = x[i].xor(&Lin::one());
+                borrow = self.emit(nx.xor(&borrow), y[i].xor(&borrow), borrow);
+            }
+            z.push(diff);
+        }
+        z.try_into().expect("64 diff bits")
+    }
+
+    fn as_const_word(w: &WordForm) -> Option<u64> {
+        let mut val = 0u64;
+        for (k, bit) in w.iter().enumerate() {
+            if !bit.ws.is_empty() {
+                return None;
+            }
+            if bit.c {
+                val |= 1u64 << k;
+            }
+        }
+        Some(val)
+    }
+
+    fn mul_const_word(&mut self, x: &WordForm, c: u64) -> WordForm {
+        if c == 0 {
+            return const_word64(0);
+        }
+        if c == 1 {
+            return x.clone();
+        }
+        let neg = c.wrapping_neg();
+        if neg.count_ones() + 1 < c.count_ones() {
+            let pos = self.mul_const_word(x, neg);
+            let zero = const_word64(0);
+            return self.sub_word(&zero, &pos);
+        }
+        let mut acc: Option<WordForm> = None;
+        for k in 0..64 {
+            if ((c >> k) & 1) == 1 {
+                let shifted: WordForm =
+                    core::array::from_fn(|i| if i >= k { x[i - k].clone() } else { Lin::zero() });
+                acc = Some(match acc {
+                    None => shifted,
+                    Some(prev) => self.add_word(&prev, &shifted),
+                });
+            }
+        }
+        acc.unwrap_or_else(|| const_word64(0))
+    }
+
+    fn mul_word(&mut self, x: &WordForm, y: &WordForm) -> WordForm {
+        if let Some(c) = Self::as_const_word(y) {
+            return self.mul_const_word(x, c);
+        }
+        if let Some(c) = Self::as_const_word(x) {
+            return self.mul_const_word(y, c);
+        }
+        let mut acc = const_word64(0);
+        for k in 0..64 {
+            let partial: WordForm = core::array::from_fn(|i| {
+                if i >= k {
+                    self.and_bit(&x[i - k], &y[k])
+                } else {
+                    Lin::zero()
+                }
+            });
+            acc = self.add_word(&acc, &partial);
+        }
+        acc
+    }
+
+    /// Returns a single bit `1` iff `a <s b` as signed two's-complement 64-bit integers.
+    fn slt_bit(&mut self, a: &WordForm, b: &WordForm) -> Lin {
+        if Self::as_const_word(b) == Some(0) {
+            return a[63].clone();
+        }
+        let mut sa = a.clone();
+        let mut sb = b.clone();
+        sa[63] = sa[63].xor(&Lin::one());
+        sb[63] = sb[63].xor(&Lin::one());
+        self.lt_bit(&sa, &sb)
+    }
+
     /// Returns a single bit `1` iff all 64 bits of `a` and `b` match.
     fn eq_bit(&mut self, a: &WordForm, b: &WordForm) -> Lin {
         let mut eqs: Vec<Lin> = (0..64).map(|k| a[k].xor(&b[k]).xor(&Lin::one())).collect();
@@ -697,6 +801,16 @@ fn lower_exp(asm: &mut XorAndAssembler, env: &[WordForm], expr: &GlueExp) -> Wor
             let fb = lower_exp(asm, env, b);
             asm.add_word(&fa, &fb)
         }
+        GlueExp::Sub(a, b) => {
+            let fa = lower_exp(asm, env, a);
+            let fb = lower_exp(asm, env, b);
+            asm.sub_word(&fa, &fb)
+        }
+        GlueExp::Mul(a, b) => {
+            let fa = lower_exp(asm, env, a);
+            let fb = lower_exp(asm, env, b);
+            asm.mul_word(&fa, &fb)
+        }
         GlueExp::Xor(a, b) => {
             let fa = lower_exp(asm, env, a);
             let fb = lower_exp(asm, env, b);
@@ -736,6 +850,32 @@ fn lower_exp(asm: &mut XorAndAssembler, env: &[WordForm], expr: &GlueExp) -> Wor
             out[0] = bit;
             out
         }
+        GlueExp::Slt(a, b) => {
+            let fa = lower_exp(asm, env, a);
+            let fb = lower_exp(asm, env, b);
+            let bit = asm.slt_bit(&fa, &fb);
+            let mut out = const_word64(0);
+            out[0] = bit;
+            out
+        }
+    }
+}
+
+fn eval_exp_u64(env: &[u64], expr: &GlueExp) -> u64 {
+    match expr {
+        GlueExp::Const(v) => *v,
+        GlueExp::Var(id) => env[id.0],
+        GlueExp::Add(a, b) => eval_exp_u64(env, a).wrapping_add(eval_exp_u64(env, b)),
+        GlueExp::Sub(a, b) => eval_exp_u64(env, a).wrapping_sub(eval_exp_u64(env, b)),
+        GlueExp::Mul(a, b) => eval_exp_u64(env, a).wrapping_mul(eval_exp_u64(env, b)),
+        GlueExp::Xor(a, b) => eval_exp_u64(env, a) ^ eval_exp_u64(env, b),
+        GlueExp::And(a, b) => eval_exp_u64(env, a) & eval_exp_u64(env, b),
+        GlueExp::Or(a, b) => eval_exp_u64(env, a) | eval_exp_u64(env, b),
+        GlueExp::Shr(a, shift) => eval_exp_u64(env, a) >> shift,
+        GlueExp::Shl(a, shift) => eval_exp_u64(env, a) << shift,
+        GlueExp::Eq(a, b) => u64::from(eval_exp_u64(env, a) == eval_exp_u64(env, b)),
+        GlueExp::Lt(a, b) => u64::from(eval_exp_u64(env, a) < eval_exp_u64(env, b)),
+        GlueExp::Slt(a, b) => u64::from((eval_exp_u64(env, a) as i64) < (eval_exp_u64(env, b) as i64)),
     }
 }
 
@@ -772,17 +912,33 @@ impl GlueProgram {
             }
         }
 
-        // Allocate input wires for every zero-copy input memory slice (output-only FFI target
-        // slices are populated symbolically by the FFI output wires — zero wasted input wires!).
-        let mut slice_written_by_ffi: Vec<bool> = vec![false; self.slices.len()];
+        // Allocate input wires for every zero-copy input memory slice (pure scratch slices written
+        // exclusively by `Store` or `Ffi` before any read need zero input wires!).
+        let mut slice_read_before_write: Vec<bool> = vec![false; self.slices.len()];
+        let mut slice_word_written: Vec<Vec<bool>> =
+            self.slices.iter().map(|s| vec![false; s.words]).collect();
         for stmt in &self.body {
-            if let GlueStmt::Ffi { out_slice, .. } = stmt {
-                slice_written_by_ffi[out_slice.0] = true;
+            match stmt {
+                GlueStmt::Load { slice, word_offset, .. } => {
+                    if !slice_word_written[slice.0][*word_offset] {
+                        slice_read_before_write[slice.0] = true;
+                    }
+                }
+                GlueStmt::Store { slice, word_offset, .. } => {
+                    slice_word_written[slice.0][*word_offset] = true;
+                }
+                GlueStmt::Ffi { in_slice, out_slice, .. } => {
+                    if slice_word_written[in_slice.0].iter().any(|&w| !w) {
+                        slice_read_before_write[in_slice.0] = true;
+                    }
+                    slice_word_written[out_slice.0].fill(true);
+                }
+                _ => {}
             }
         }
         let mut mem_slices: Vec<Vec<WordForm>> = Vec::with_capacity(self.slices.len());
         for sdecl in &self.slices {
-            if !slice_written_by_ffi[sdecl.id.0] || sdecl.qual == Qual::Pub {
+            if sdecl.qual == Qual::Pub || slice_read_before_write[sdecl.id.0] {
                 let base = asm.alloc_inputs(64 * sdecl.words);
                 slice_input_bases.insert(sdecl.id, base);
                 let words = (0..sdecl.words)
@@ -1258,7 +1414,8 @@ impl CompiledGlue {
             }
         };
 
-        // Populate input registers.
+        // Populate input registers (and mirror in `var_vals` for live program-order FFI execution).
+        let mut var_vals: Vec<u64> = vec![0u64; self.program.vars.len()];
         for decl in &self.program.vars {
             if let Some(&base) = self.var_input_bases.get(&decl.id) {
                 let val = match decl.qual {
@@ -1272,6 +1429,7 @@ impl CompiledGlue {
                         .ok_or_else(|| AppGlueError::Witness(format!("missing sec/@witness var {}", decl.name)))?,
                 };
                 write_word(&mut pin, base, val);
+                var_vals[decl.id.0] = val;
             }
         }
 
@@ -1306,101 +1464,121 @@ impl CompiledGlue {
             }
         }
 
-        // Populate every coprocessor's input wires directly from the live slice values.
-        for ffi in &self.ffis {
-            match ffi {
-                CompiledFfi::Sha256 { in_slice, out_slice, in_bytes, block_in_bases } => {
-                    let bytes = words_to_bytes(&slice_vals[in_slice.0], *in_bytes);
-                    let mut h = SHA256_H0;
-                    for (blk, &base) in sha256_pad(&bytes).iter().zip(block_in_bases) {
-                        let m: [u32; 16] =
-                            core::array::from_fn(|t| u32::from_be_bytes(blk[4 * t..4 * t + 4].try_into().unwrap()));
-                        let bits = sha256_inputs_words(&h, &m);
-                        pin[base..base + 768].copy_from_slice(&bits);
-                        sha256_compress(&mut h, blk);
-                    }
-                    let mut digest = [0u8; 32];
-                    for (i, &w) in h.iter().enumerate() {
-                        digest[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
-                    }
-                    if !self.slice_input_bases.contains_key(out_slice) {
-                        slice_vals[out_slice.0] = bytes_to_words(&digest, 4);
-                    }
+        // Execute program statements in order so dynamically stored slices (`Store`) and chained
+        // coprocessor outputs (`Ffi`) populate every coprocessor's input wires accurately!
+        let mut ffi_idx = 0usize;
+        for stmt in &self.program.body {
+            match stmt {
+                GlueStmt::Assign { dst, expr } => {
+                    var_vals[dst.0] = eval_exp_u64(&var_vals, expr);
                 }
-                CompiledFfi::Blake3 { in_slice, out_slice, in_bytes, block_in_bases } => {
-                    let bytes = words_to_bytes(&slice_vals[in_slice.0], *in_bytes);
-                    let (calls, digest) = blake3_hash_trace(&bytes);
-                    debug_assert_eq!(calls.len(), block_in_bases.len());
-                    for (call, &base) in calls.iter().zip(block_in_bases) {
-                        let bits = blake3_inputs(&call.cv, &call.block_words, call.counter, call.block_len, call.flags);
-                        pin[base..base + BLAKE3_INPUT_BITS].copy_from_slice(&bits);
-                    }
-                    if !self.slice_input_bases.contains_key(out_slice) {
-                        slice_vals[out_slice.0] = bytes_to_words(&digest, 4);
-                    }
+                GlueStmt::Load { dst, slice, word_offset } => {
+                    var_vals[dst.0] = slice_vals[slice.0][*word_offset];
                 }
-                CompiledFfi::ChaCha20Poly1305 {
-                    in_slice,
-                    out_slice,
-                    aad_bytes,
-                    pt_bytes,
-                    chacha_in_bases,
-                    poly_in_bases,
-                } => {
-                    let aad_words = aad_bytes.div_ceil(8);
-                    let in_w = &slice_vals[in_slice.0];
-                    let key: [u8; 32] = words_to_bytes(&in_w[0..4], 32).try_into().unwrap();
-                    let nonce: [u8; 12] = words_to_bytes(&in_w[4..6], 12).try_into().unwrap();
-                    let aad = words_to_bytes(&in_w[6..6 + aad_words], *aad_bytes);
-                    let pt = words_to_bytes(&in_w[6 + aad_words..], *pt_bytes);
-
-                    // ChaCha20 block 0 (OTK) + encryption blocks `1..=n_enc`.
-                    let otk_full = chacha20_block_bytes(&key, 0, &nonce);
-                    let r_raw: [u8; 16] = otk_full[..16].try_into().unwrap();
-                    let s_key: [u8; 16] = otk_full[16..32].try_into().unwrap();
-                    let bits0 = chacha20_inputs(&key, 0, &nonce, &[0u8; 64]);
-                    pin[chacha_in_bases[0]..chacha_in_bases[0] + CHACHA20_INPUT_BITS].copy_from_slice(&bits0);
-                    for (idx, &base) in chacha_in_bases[1..].iter().enumerate() {
-                        let mut blk = [0u8; 64];
-                        let start = 64 * idx;
-                        let end = (*pt_bytes).min(start + 64);
-                        if start < end {
-                            blk[..end - start].copy_from_slice(&pt[start..end]);
+                GlueStmt::Store { slice, word_offset, expr } => {
+                    slice_vals[slice.0][*word_offset] = eval_exp_u64(&var_vals, expr);
+                }
+                GlueStmt::MuxSelect { dst, idx_var, src_vars, count } => {
+                    let idx = var_vals[idx_var.0] as usize;
+                    var_vals[dst.0] = if idx < *count { var_vals[src_vars[idx].0] } else { 0 };
+                }
+                GlueStmt::AssertZero(_) | GlueStmt::AssertEq(_, _) | GlueStmt::AssertLt(_, _) | GlueStmt::Witness { .. } => {}
+                GlueStmt::Ffi { .. } => {
+                    let ffi = &self.ffis[ffi_idx];
+                    ffi_idx += 1;
+                    match ffi {
+                        CompiledFfi::Sha256 { in_slice, out_slice, in_bytes, block_in_bases } => {
+                            let bytes = words_to_bytes(&slice_vals[in_slice.0], *in_bytes);
+                            let mut h = SHA256_H0;
+                            for (blk, &base) in sha256_pad(&bytes).iter().zip(block_in_bases) {
+                                let m: [u32; 16] =
+                                    core::array::from_fn(|t| u32::from_be_bytes(blk[4 * t..4 * t + 4].try_into().unwrap()));
+                                let bits = sha256_inputs_words(&h, &m);
+                                pin[base..base + 768].copy_from_slice(&bits);
+                                sha256_compress(&mut h, blk);
+                            }
+                            let mut digest = [0u8; 32];
+                            for (i, &w) in h.iter().enumerate() {
+                                digest[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
+                            }
+                            if !self.slice_input_bases.contains_key(out_slice) {
+                                slice_vals[out_slice.0] = bytes_to_words(&digest, 4);
+                            }
                         }
-                        let bits = chacha20_inputs(&key, (idx + 1) as u32, &nonce, &blk);
-                        pin[base..base + CHACHA20_INPUT_BITS].copy_from_slice(&bits);
-                    }
-
-                    // Poly1305 steps.
-                    let (ct, tag) = chacha20_poly1305_encrypt(&key, &nonce, &aad, &pt);
-                    let (mac_data, _) = aead_poly1305_data(&aad, &ct);
-                    let r_clamped = clamp_poly1305_r(&r_raw);
-                    let mut acc = [0u64; 3];
-                    for (chunk, &base) in mac_data.chunks_exact(16).zip(poly_in_bases) {
-                        let blk: [u8; 16] = chunk.try_into().unwrap();
-                        let bits = poly1305_step_inputs(acc, &r_raw, &s_key, &blk, true);
-                        pin[base..base + POLY1305_INPUT_BITS].copy_from_slice(&bits);
-                        acc = poly1305_step_ref(acc, r_clamped, u128::from_le_bytes(blk), true);
-                    }
-                    if !self.slice_input_bases.contains_key(out_slice) {
-                        let mut out_w = bytes_to_words(&ct, pt_bytes.div_ceil(8));
-                        out_w.extend(bytes_to_words(&tag, 2));
-                        slice_vals[out_slice.0] = out_w;
-                    }
-                }
-                CompiledFfi::Dfa { in_slice, out_slice, len, in_base, circuit } => {
-                    let bytes = words_to_bytes(&slice_vals[in_slice.0], *len);
-                    let mut dfa_in = Vec::with_capacity(8 * *len);
-                    for &b in &bytes {
-                        for k in 0..8 {
-                            dfa_in.push(((b >> k) & 1) == 1);
+                        CompiledFfi::Blake3 { in_slice, out_slice, in_bytes, block_in_bases } => {
+                            let bytes = words_to_bytes(&slice_vals[in_slice.0], *in_bytes);
+                            let (calls, digest) = blake3_hash_trace(&bytes);
+                            debug_assert_eq!(calls.len(), block_in_bases.len());
+                            for (call, &base) in calls.iter().zip(block_in_bases) {
+                                let bits = blake3_inputs(&call.cv, &call.block_words, call.counter, call.block_len, call.flags);
+                                pin[base..base + BLAKE3_INPUT_BITS].copy_from_slice(&bits);
+                            }
+                            if !self.slice_input_bases.contains_key(out_slice) {
+                                slice_vals[out_slice.0] = bytes_to_words(&digest, 4);
+                            }
                         }
-                    }
-                    pin[*in_base..*in_base + 8 * *len].copy_from_slice(&dfa_in);
-                    if !self.slice_input_bases.contains_key(out_slice) {
-                        let w = circuit.eval(&dfa_in);
-                        let acc = circuit.output_bits(&w)[0] as u64;
-                        slice_vals[out_slice.0] = vec![acc];
+                        CompiledFfi::ChaCha20Poly1305 {
+                            in_slice,
+                            out_slice,
+                            aad_bytes,
+                            pt_bytes,
+                            chacha_in_bases,
+                            poly_in_bases,
+                        } => {
+                            let aad_words = aad_bytes.div_ceil(8);
+                            let in_w = &slice_vals[in_slice.0];
+                            let key: [u8; 32] = words_to_bytes(&in_w[0..4], 32).try_into().unwrap();
+                            let nonce: [u8; 12] = words_to_bytes(&in_w[4..6], 12).try_into().unwrap();
+                            let aad = words_to_bytes(&in_w[6..6 + aad_words], *aad_bytes);
+                            let pt = words_to_bytes(&in_w[6 + aad_words..], *pt_bytes);
+
+                            let otk_full = chacha20_block_bytes(&key, 0, &nonce);
+                            let r_raw: [u8; 16] = otk_full[..16].try_into().unwrap();
+                            let s_key: [u8; 16] = otk_full[16..32].try_into().unwrap();
+                            let bits0 = chacha20_inputs(&key, 0, &nonce, &[0u8; 64]);
+                            pin[chacha_in_bases[0]..chacha_in_bases[0] + CHACHA20_INPUT_BITS].copy_from_slice(&bits0);
+                            for (idx, &base) in chacha_in_bases[1..].iter().enumerate() {
+                                let mut blk = [0u8; 64];
+                                let start = 64 * idx;
+                                let end = (*pt_bytes).min(start + 64);
+                                if start < end {
+                                    blk[..end - start].copy_from_slice(&pt[start..end]);
+                                }
+                                let bits = chacha20_inputs(&key, (idx + 1) as u32, &nonce, &blk);
+                                pin[base..base + CHACHA20_INPUT_BITS].copy_from_slice(&bits);
+                            }
+
+                            let (ct, tag) = chacha20_poly1305_encrypt(&key, &nonce, &aad, &pt);
+                            let (mac_data, _) = aead_poly1305_data(&aad, &ct);
+                            let r_clamped = clamp_poly1305_r(&r_raw);
+                            let mut acc = [0u64; 3];
+                            for (chunk, &base) in mac_data.chunks_exact(16).zip(poly_in_bases) {
+                                let blk: [u8; 16] = chunk.try_into().unwrap();
+                                let bits = poly1305_step_inputs(acc, &r_raw, &s_key, &blk, true);
+                                pin[base..base + POLY1305_INPUT_BITS].copy_from_slice(&bits);
+                                acc = poly1305_step_ref(acc, r_clamped, u128::from_le_bytes(blk), true);
+                            }
+                            if !self.slice_input_bases.contains_key(out_slice) {
+                                let mut out_w = bytes_to_words(&ct, pt_bytes.div_ceil(8));
+                                out_w.extend(bytes_to_words(&tag, 2));
+                                slice_vals[out_slice.0] = out_w;
+                            }
+                        }
+                        CompiledFfi::Dfa { in_slice, out_slice, len, in_base, circuit } => {
+                            let bytes = words_to_bytes(&slice_vals[in_slice.0], *len);
+                            let mut dfa_in = Vec::with_capacity(8 * *len);
+                            for &b in &bytes {
+                                for k in 0..8 {
+                                    dfa_in.push(((b >> k) & 1) == 1);
+                                }
+                            }
+                            pin[*in_base..*in_base + 8 * *len].copy_from_slice(&dfa_in);
+                            if !self.slice_input_bases.contains_key(out_slice) {
+                                let w = circuit.eval(&dfa_in);
+                                let acc = circuit.output_bits(&w)[0] as u64;
+                                slice_vals[out_slice.0] = vec![acc];
+                            }
+                        }
                     }
                 }
             }
