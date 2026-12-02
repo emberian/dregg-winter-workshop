@@ -5,9 +5,7 @@
 //! bitsliced layer table: `chi_inputs` (theta, rho, pi and the two `chi` neighbour shifts) on
 //! every 64-instance block, the even/odd pair masks, and the `GF(2^320)` accumulation
 //! `XOR_g eq_blk[g] * XOR_j eq_x[j] * L(mask)` with `eq_x[j] = eq_lo[j mod 32] * eq_hi[j / 32]`
-//! so that the inner sum is XOR-only. Not ported: rounds `k = 1..6` of phase 1 (products of two
-//! lookup-table evaluations per chunk), phase 2/3 and the wiring sumcheck; those need dense
-//! `GF(2^320)` products, and without a carryless multiplier on the GPU they do not pay.
+//! so that the inner sum is XOR-only.
 
 use dsig_binfield::poly::eq_table;
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
@@ -15,7 +13,7 @@ use dsig_keccak_gkr::{GkrProof, Variant};
 
 use crate::cpu::{RoundSums, STATE_BITS, check_round_shape};
 use crate::keccak::GpuTrace;
-use crate::{Device, Error, Kernel, Step, bytes_to_words, words_to_bytes};
+use crate::{Device, Error, Kernel, Step, words_as_bytes};
 
 fn variant_tag(v: Variant) -> u8 {
     match v {
@@ -45,12 +43,18 @@ pub fn check_first_round(proof: &GkrProof, sums: &RoundSums) -> bool {
     bytes[at..at + BIN_EXT_BYTES] == sums.c1.to_bytes() && bytes[at + BIN_EXT_BYTES..at + 2 * BIN_EXT_BYTES] == sums.c2.to_bytes()
 }
 
+#[inline(always)]
 fn push_ext(out: &mut Vec<u64>, e: BinExt) {
-    out.extend(e.0.iter().map(|c| c.0));
+    out.extend_from_slice(&e.0.map(|c| c.0));
 }
 
-fn ext_at(words: &[u64], k: usize) -> BinExt {
-    BinExt(core::array::from_fn(|c| GF2_64(words[5 * k + c])))
+#[inline]
+fn ext_at_bytes(bytes: &[u8], k: usize) -> BinExt {
+    let base = 40 * k;
+    BinExt(core::array::from_fn(|c| {
+        let off = base + 8 * c;
+        GF2_64(u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()))
+    }))
 }
 
 impl Device {
@@ -74,20 +78,26 @@ impl Device {
         for &w in &eq_blk {
             push_ext(&mut params, w);
         }
-        let pbytes = words_to_bytes(&params);
+        let pbytes = words_as_bytes(&params);
         let pbuf = self.buffer(pbytes.len() as u64)?;
         let out = self.buffer(120)?;
         let groups = crate::to_u32(blocks.min(1024), "workgroups")?;
         let push = [crate::to_u32(blocks, "blocks")?, layers as u32, layer as u32, 0];
-        let dl = self.run(&[
-            Step::Upload(&pbuf, &pbytes),
+        let steps = [
+            Step::Upload(&pbuf, pbytes),
             Step::Zero(&out, 120),
             Step::TimerStart,
             Step::Dispatch(Kernel::GkrChiRound, vec![&trace.buffer, &pbuf, &out], push, groups),
             Step::TimerStop,
             Step::Download(&out, 0, 120),
-        ])?;
-        let w = bytes_to_words(&dl[0]);
-        Ok(RoundSums { c0: ext_at(&w, 0), c1: ext_at(&w, 1), c2: ext_at(&w, 2) })
+        ];
+        self.run_with(&steps, |slices| {
+            let b = slices[0];
+            RoundSums {
+                c0: ext_at_bytes(b, 0),
+                c1: ext_at_bytes(b, 1),
+                c2: ext_at_bytes(b, 2),
+            }
+        })
     }
 }

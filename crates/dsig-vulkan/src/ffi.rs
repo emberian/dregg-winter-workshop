@@ -605,10 +605,18 @@ struct Pipeline {
 }
 
 /// A device-local storage buffer.
+#[derive(Clone, Copy)]
 pub(crate) struct RawBuffer {
     pub buffer: VkBuffer,
     memory: VkDeviceMemory,
     pub size: u64,
+}
+
+const MAX_POOL_BYTES: u64 = 2 << 30;
+
+struct BufferPool {
+    free: Vec<RawBuffer>,
+    free_bytes: u64,
 }
 
 struct Staging {
@@ -633,6 +641,7 @@ pub(crate) struct Engine {
     cmd: VkCommandBuffer,
     fence: VkFence,
     query_pool: VkQueryPool,
+    pool: core::cell::RefCell<BufferPool>,
     staging: core::cell::RefCell<Staging>,
     /// Set once construction succeeded; before that the caller owns instance and library.
     owns_instance: bool,
@@ -646,13 +655,9 @@ pub(crate) enum Op<'a> {
     Fill { dst: &'a RawBuffer, offset: u64, size: u64, value: u32 },
     Dispatch { kernel: usize, buffers: Vec<&'a RawBuffer>, push: [u8; PUSH_BYTES], groups: u32 },
     Download { src: &'a RawBuffer, offset: u64, len: u64 },
+    DownloadGather { src: &'a RawBuffer, offsets: &'a [u64], elem_len: u64 },
     TimestampBegin,
     TimestampEnd,
-}
-
-pub(crate) struct JobOutput {
-    pub downloads: Vec<Vec<u8>>,
-    pub kernel_ns: Option<f64>,
 }
 
 fn device_type_name(t: u32) -> &'static str {
@@ -944,6 +949,7 @@ impl Engine {
             cmd: null_mut(),
             fence: 0,
             query_pool: 0,
+            pool: core::cell::RefCell::new(BufferPool { free: Vec::new(), free_bytes: 0 }),
             staging: core::cell::RefCell::new(Staging { buffer: 0, memory: 0, size: 0, mapped: null_mut() }),
             owns_instance: false,
             info,
@@ -1102,13 +1108,64 @@ impl Engine {
         }
     }
 
-    pub(crate) fn create_buffer(&self, size: u64) -> Result<RawBuffer, VulkanError> {
+    fn create_raw_buffer(&self, size: u64) -> Result<RawBuffer, VulkanError> {
         if size > self.info.max_storage_buffer_range as u64 {
             return Err(VulkanError::TooLarge { bytes: size, limit: self.info.max_storage_buffer_range as u64 });
         }
         let usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         let (buffer, memory, size) = self.alloc(size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)?;
         Ok(RawBuffer { buffer, memory, size })
+    }
+
+    pub(crate) fn acquire_buffer(&self, need: u64) -> Result<RawBuffer, VulkanError> {
+        let limit = self.info.max_storage_buffer_range as u64;
+        if need > limit {
+            return Err(VulkanError::TooLarge { bytes: need, limit });
+        }
+        let bucket = if need <= 4096 {
+            4096
+        } else if need >= (32 << 20) {
+            need.next_multiple_of(4 << 20).min(limit)
+        } else {
+            need.next_power_of_two().min(limit)
+        };
+        let mut pool = self.pool.borrow_mut();
+        let mut best_idx: Option<usize> = None;
+        for (i, b) in pool.free.iter().enumerate() {
+            if b.size >= bucket && b.size <= bucket.saturating_mul(2) {
+                if best_idx.is_none_or(|bi| b.size < pool.free[bi].size) {
+                    best_idx = Some(i);
+                }
+            }
+        }
+        if let Some(i) = best_idx {
+            let raw = pool.free.swap_remove(i);
+            pool.free_bytes -= raw.size;
+            return Ok(raw);
+        }
+        drop(pool);
+        self.create_raw_buffer(bucket)
+    }
+
+    pub(crate) fn release_buffer(&self, b: RawBuffer) {
+        let mut pool = self.pool.borrow_mut();
+        if b.size > MAX_POOL_BYTES {
+            drop(pool);
+            self.destroy_buffer(&b);
+            return;
+        }
+        while pool.free_bytes + b.size > MAX_POOL_BYTES && !pool.free.is_empty() {
+            let old = pool.free.remove(0);
+            pool.free_bytes -= old.size;
+            self.destroy_buffer(&old);
+        }
+        pool.free_bytes += b.size;
+        pool.free.push(b);
+    }
+
+    pub(crate) fn pool_stats(&self) -> (usize, u64) {
+        let pool = self.pool.borrow();
+        (pool.free.len(), pool.free_bytes)
     }
 
     pub(crate) fn destroy_buffer(&self, b: &RawBuffer) {
@@ -1154,8 +1211,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Record `ops` into one command buffer (full barrier between operations), submit, wait.
-    pub(crate) fn run(&self, ops: &[Op<'_>]) -> Result<JobOutput, VulkanError> {
+    /// Record `ops` into one command buffer (full barrier between operations), submit, wait, and
+    /// pass borrowed `HOST_CACHED` staging slices directly to `map_out` without intermediate heap copies.
+    pub(crate) fn run_with<R>(&self, ops: &[Op<'_>], map_out: impl FnOnce(&[&[u8]], Option<f64>) -> R) -> Result<R, VulkanError> {
         let align = |x: u64| x.next_multiple_of(256);
         let mut staging_need = 0u64;
         let mut sets_need = 0u32;
@@ -1163,6 +1221,9 @@ impl Engine {
             match op {
                 Op::Upload { data, .. } => staging_need += align(data.len() as u64),
                 Op::Download { len, .. } => staging_need += align(*len),
+                Op::DownloadGather { offsets, elem_len, .. } => {
+                    staging_need += align((offsets.len() as u64).saturating_mul(*elem_len));
+                }
                 Op::Dispatch { .. } => sets_need += 1,
                 _ => {}
             }
@@ -1233,6 +1294,25 @@ impl Engine {
                         }
                         downloads_at.push((cursor, *len));
                         cursor += align(*len);
+                    }
+                    Op::DownloadGather { src, offsets, elem_len } => {
+                        let total = (offsets.len() as u64).saturating_mul(*elem_len);
+                        if *elem_len > 0 && !offsets.is_empty() {
+                            let mut regions = Vec::with_capacity(offsets.len());
+                            for (i, &off) in offsets.iter().enumerate() {
+                                if off.saturating_add(*elem_len) > src.size {
+                                    return Err(VulkanError::OutOfBounds);
+                                }
+                                regions.push(VkBufferCopy {
+                                    src_offset: off,
+                                    dst_offset: cursor + (i as u64) * (*elem_len),
+                                    size: *elem_len,
+                                });
+                            }
+                            (f.cmd_copy_buffer)(cmd, src.buffer, st.buffer, regions.len() as u32, regions.as_ptr());
+                        }
+                        downloads_at.push((cursor, total));
+                        cursor += align(total);
                     }
                     Op::Dispatch { kernel, buffers, push, groups } => {
                         let p = &self.pipelines[*kernel];
@@ -1317,11 +1397,11 @@ impl Engine {
                 check("vkGetQueryPoolResults", rc)?;
                 kernel_ns = Some(ts[1].wrapping_sub(ts[0]) as f64 * period);
             }
-            let downloads = downloads_at
+            let borrowed: Vec<&[u8]> = downloads_at
                 .iter()
-                .map(|&(at, len)| std::slice::from_raw_parts(st.mapped.add(at as usize), len as usize).to_vec())
+                .map(|&(at, len)| std::slice::from_raw_parts(st.mapped.add(at as usize), len as usize))
                 .collect();
-            Ok(JobOutput { downloads, kernel_ns })
+            Ok(map_out(&borrowed, kernel_ns))
         }
     }
 }
@@ -1333,6 +1413,10 @@ impl Drop for Engine {
             let d = self.device;
             let f = &self.fns;
             let _ = (f.device_wait_idle)(d);
+            for b in self.pool.get_mut().free.drain(..) {
+                (f.destroy_buffer)(d, b.buffer, null());
+                (f.free_memory)(d, b.memory, null());
+            }
             let st = self.staging.get_mut();
             if st.buffer != 0 {
                 (f.unmap_memory)(d, st.memory);

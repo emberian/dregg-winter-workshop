@@ -1,14 +1,26 @@
 //! `TurboSHAKE256` 400-bit Merkle trees on the GPU, bit-identical to [`dsig_field::merkle`]:
 //! leaves `hash_field_leaf` over rows of 8-byte little-endian words, internal nodes
 //! `hash_node`, heap-ordered (`nodes[1]` the root).
+//!
+//! [`GpuMerkleTree`] keeps the node heap resident in VRAM: tree construction downloads only the
+//! upper cap (`<= 2048` nodes = `112 KiB`, including `nodes[1]`), and [`GpuMerkleTree::open`]
+//! gathers only the deduplicated Octopus sibling frontier over PCIe in a single `vkCmdCopyBuffer`.
 
 use dsig_field::fp::Fp;
-use dsig_field::keccak::{DIGEST_BYTES, DOMAIN_LEAF, DOMAIN_NODE, Digest};
+use dsig_field::keccak::{
+    DIGEST_BYTES, DIGEST32_BYTES, DOMAIN_LEAF, DOMAIN_NODE, DOMAIN_SALTED_LEAF, DOMAIN_SALTED_NODE,
+    Digest, Digest32,
+};
 
-use crate::{Device, Error, Kernel, Step, bytes_to_words, words_to_bytes};
+use crate::{Buffer, Device, Error, Kernel, Step, words_as_bytes};
 
-/// Device digest stride: 7 u64 words (bytes 50..56 zero).
-const DIGEST_WORDS: usize = 7;
+/// Device digest stride for 50-byte digests: 7 u64 words = 56 bytes (bytes 50..56 zero).
+pub(crate) const DIGEST_WORDS: usize = 7;
+pub(crate) const DIGEST_STRIDE_BYTES: usize = DIGEST_WORDS * 8;
+/// Device digest stride for 32-byte salted digests: 4 u64 words = 32 bytes (zero padding).
+pub(crate) const DIGEST32_STRIDE_BYTES: usize = DIGEST32_BYTES;
+/// Cached upper-tree cap (112 KiB max): covers the top 10 levels in host RAM without PCIe round-trips.
+const CAP_NODES: usize = 2048;
 
 pub(crate) fn check_leaf_shape(words: usize, leaf_words: usize) -> Result<usize, Error> {
     if leaf_words == 0 || !words.is_multiple_of(leaf_words) {
@@ -21,7 +33,47 @@ pub(crate) fn check_leaf_shape(words: usize, leaf_words: usize) -> Result<usize,
     Ok(leaves)
 }
 
-/// A heap-ordered Merkle tree computed on the GPU (`nodes[0]` unused).
+#[inline]
+pub(crate) fn unpack_digests(bytes: &[u8]) -> Vec<Digest> {
+    assert!(bytes.len().is_multiple_of(DIGEST_STRIDE_BYTES));
+    bytes
+        .chunks_exact(DIGEST_STRIDE_BYTES)
+        .map(|chunk| {
+            let mut d = [0u8; DIGEST_BYTES];
+            d.copy_from_slice(&chunk[..DIGEST_BYTES]);
+            d
+        })
+        .collect()
+}
+
+/// Compute the exact Steiner/Octopus sibling node indices required to open `indices` on a tree of
+/// `leaves` leaves (same order as [`dsig_field::merkle::MerkleTree::open`]).
+pub(crate) fn octopus_sibling_nodes(leaves: usize, indices: &[usize]) -> Vec<usize> {
+    debug_assert!(indices.windows(2).all(|w| w[0] < w[1]));
+    if leaves <= 1 || indices.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut level: Vec<usize> = indices.iter().map(|&i| leaves + i).collect();
+    while level[0] > 1 {
+        let mut next = Vec::with_capacity(level.len());
+        let mut k = 0;
+        while k < level.len() {
+            let node = level[k];
+            if k + 1 < level.len() && level[k + 1] == node ^ 1 {
+                k += 2;
+            } else {
+                out.push(node ^ 1);
+                k += 1;
+            }
+            next.push(node / 2);
+        }
+        level = next;
+    }
+    out
+}
+
+/// A downloaded heap-ordered Merkle tree computed on the GPU (`nodes[0]` unused).
 pub struct GpuMerkle {
     pub nodes: Vec<Digest>,
     pub leaves: usize,
@@ -35,73 +87,336 @@ impl GpuMerkle {
     /// The deduplicated multi-opening of [`dsig_field::merkle::MerkleTree::open`] (same order),
     /// checkable with [`dsig_field::merkle::root_from_opening`].
     pub fn open(&self, indices: &[usize]) -> Vec<Digest> {
-        if self.leaves == 1 || indices.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut level: Vec<usize> = indices.iter().map(|&i| self.leaves + i).collect();
-        while level[0] > 1 {
-            let mut next = Vec::with_capacity(level.len());
-            let mut k = 0;
-            while k < level.len() {
-                let node = level[k];
-                if k + 1 < level.len() && level[k + 1] == node ^ 1 {
-                    k += 2;
-                } else {
-                    out.push(self.nodes[node ^ 1]);
-                    k += 1;
-                }
-                next.push(node / 2);
-            }
-            level = next;
-        }
-        out
+        octopus_sibling_nodes(self.leaves, indices).into_iter().map(|n| self.nodes[n]).collect()
     }
 }
 
+/// A VRAM-resident 50-byte `TurboSHAKE256` Merkle tree.
+///
+/// The full `2 * leaves` node heap lives in `buffer` on the GPU; only the upper cap (`<= 2048`
+/// nodes, including the root `cap[1]`) is transferred to host memory at commit time.
+pub struct GpuMerkleTree {
+    pub buffer: Buffer,
+    pub leaves: usize,
+    pub(crate) root: Digest,
+    pub(crate) cap: Vec<Digest>,
+}
+
+impl GpuMerkleTree {
+    #[inline]
+    pub fn root(&self) -> Digest {
+        self.root
+    }
+
+    #[inline]
+    pub fn num_leaves(&self) -> usize {
+        self.leaves
+    }
+
+    /// Gather only the Steiner/Octopus-deduplicated sibling digests for sorted, strictly
+    /// increasing `indices` (`< 100 KiB` over PCIe instead of the full multi-megabyte heap).
+    pub fn open(&self, dev: &Device, indices: &[usize]) -> Result<Vec<Digest>, Error> {
+        let sib_nodes = octopus_sibling_nodes(self.leaves, indices);
+        if sib_nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut remote_offsets: Vec<u64> = Vec::new();
+        for &node in &sib_nodes {
+            if node >= self.cap.len() {
+                remote_offsets.push((node * DIGEST_STRIDE_BYTES) as u64);
+            }
+        }
+        if remote_offsets.is_empty() {
+            return Ok(sib_nodes.into_iter().map(|n| self.cap[n]).collect());
+        }
+        let remote = dev.run_with(
+            &[Step::DownloadGather(&self.buffer, &remote_offsets, DIGEST_STRIDE_BYTES as u64)],
+            |slices| unpack_digests(slices[0]),
+        )?;
+        let mut r_it = remote.into_iter();
+        let mut out = Vec::with_capacity(sib_nodes.len());
+        for node in sib_nodes {
+            if node < self.cap.len() {
+                out.push(self.cap[node]);
+            } else {
+                out.push(r_it.next().expect("gathered sibling"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Download leaf digests at `indices` (for standalone verification when leaves were hashed in VRAM).
+    pub fn leaf_digests(&self, dev: &Device, indices: &[usize]) -> Result<Vec<Digest>, Error> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let offsets: Vec<u64> = indices.iter().map(|&i| ((self.leaves + i) * DIGEST_STRIDE_BYTES) as u64).collect();
+        if indices.iter().all(|&i| self.leaves + i < self.cap.len()) {
+            return Ok(indices.iter().map(|&i| self.cap[self.leaves + i]).collect());
+        }
+        dev.run_with(
+            &[Step::DownloadGather(&self.buffer, &offsets, DIGEST_STRIDE_BYTES as u64)],
+            |slices| unpack_digests(slices[0]),
+        )
+    }
+
+    /// Download the entire `2 * leaves` heap into a host [`GpuMerkle`].
+    pub fn download_all(&self, dev: &Device) -> Result<GpuMerkle, Error> {
+        let node_bytes = (2 * self.leaves * DIGEST_STRIDE_BYTES) as u64;
+        let nodes = dev.run_with(&[Step::Download(&self.buffer, 0, node_bytes)], |slices| unpack_digests(slices[0]))?;
+        Ok(GpuMerkle { nodes, leaves: self.leaves })
+    }
+}
+
+pub(crate) fn append_merkle_dispatches<'a>(
+    steps: &mut Vec<Step<'a>>,
+    rows: &'a Buffer,
+    nodes: &'a Buffer,
+    leaves: usize,
+    leaf_words: usize,
+) -> Result<(), Error> {
+    let leaves32 = crate::to_u32(leaves, "leaves")?;
+    steps.push(Step::Dispatch(
+        Kernel::MerkleLeaf,
+        vec![rows, nodes],
+        [leaves32, crate::to_u32(leaf_words, "leaf_words")?, DOMAIN_LEAF as u32, 0],
+        crate::groups64(leaves)?,
+    ));
+    let mut width = leaves / 2;
+    while width >= 1 {
+        let w32 = width as u32;
+        steps.push(Step::Dispatch(
+            Kernel::MerkleNode,
+            vec![nodes],
+            [w32, w32, DOMAIN_NODE as u32, 0],
+            crate::groups64(width)?,
+        ));
+        width /= 2;
+    }
+    Ok(())
+}
+
 impl Device {
-    /// Build the tree over rows of `leaf_words` words (any 8-byte LE leaf element).
+    /// Build a VRAM-resident [`GpuMerkleTree`] over rows of `leaf_words` 8-byte LE words,
+    /// downloading only the upper cap (`<= 112 KiB`) instead of the entire node heap.
+    pub fn merkle_tree_resident_words(&self, words: &[u64], leaf_words: usize) -> Result<GpuMerkleTree, Error> {
+        let leaves = check_leaf_shape(words.len(), leaf_words)?;
+        let in_bytes = words_as_bytes(words);
+        let rows = self.buffer(in_bytes.len() as u64)?;
+        let node_bytes = (2 * leaves * DIGEST_STRIDE_BYTES) as u64;
+        let nodes = self.buffer(node_bytes)?;
+        let cap_count = (2 * leaves).min(CAP_NODES);
+        let cap_bytes = (cap_count * DIGEST_STRIDE_BYTES) as u64;
+        let mut steps = vec![
+            Step::Upload(&rows, in_bytes),
+            Step::TimerStart,
+        ];
+        append_merkle_dispatches(&mut steps, &rows, &nodes, leaves, leaf_words)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&nodes, 0, cap_bytes));
+        let cap = self.run_with(&steps, |slices| unpack_digests(slices[0]))?;
+        drop(steps);
+        let root = cap[1];
+        Ok(GpuMerkleTree { buffer: nodes, leaves, root, cap })
+    }
+
+    /// Build a VRAM-resident [`GpuMerkleTree`] over rows of `leaf_len` field elements.
+    pub fn merkle_tree_resident_fp(&self, rows: &[Fp], leaf_len: usize) -> Result<GpuMerkleTree, Error> {
+        self.with_fp_words(rows, |words| self.merkle_tree_resident_words(words, leaf_len))
+    }
+
+    /// Build a VRAM-resident [`GpuMerkleTree`] directly over an already device-resident `rows`
+    /// buffer (`total_words` `u64` words, `leaf_words` per leaf) with zero PCIe upload.
+    pub fn merkle_tree_from_buffer(&self, rows: &Buffer, total_words: usize, leaf_words: usize) -> Result<GpuMerkleTree, Error> {
+        let leaves = check_leaf_shape(total_words, leaf_words)?;
+        if (total_words * 8) as u64 > rows.capacity() {
+            return Err(Error::Vulkan(crate::VulkanError::OutOfBounds));
+        }
+        let node_bytes = (2 * leaves * DIGEST_STRIDE_BYTES) as u64;
+        let nodes = self.buffer(node_bytes)?;
+        let cap_count = (2 * leaves).min(CAP_NODES);
+        let cap_bytes = (cap_count * DIGEST_STRIDE_BYTES) as u64;
+        let mut steps = vec![Step::TimerStart];
+        append_merkle_dispatches(&mut steps, rows, &nodes, leaves, leaf_words)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&nodes, 0, cap_bytes));
+        let cap = self.run_with(&steps, |slices| unpack_digests(slices[0]))?;
+        drop(steps);
+        let root = cap[1];
+        Ok(GpuMerkleTree { buffer: nodes, leaves, root, cap })
+    }
+
+    /// Build the tree over rows of `leaf_words` words and download the full heap into [`GpuMerkle`].
     pub fn merkle_tree_words(&self, words: &[u64], leaf_words: usize) -> Result<GpuMerkle, Error> {
         let leaves = check_leaf_shape(words.len(), leaf_words)?;
-        let in_bytes = words_to_bytes(words);
+        let in_bytes = words_as_bytes(words);
         let rows = self.buffer(in_bytes.len() as u64)?;
-        let node_bytes = (2 * leaves * DIGEST_WORDS * 8) as u64;
+        let node_bytes = (2 * leaves * DIGEST_STRIDE_BYTES) as u64;
         let nodes = self.buffer(node_bytes)?;
-        let leaves32 = crate::to_u32(leaves, "leaves")?;
         let mut steps = vec![
-            Step::Upload(&rows, &in_bytes),
-            Step::Zero(&nodes, node_bytes),
+            Step::Upload(&rows, in_bytes),
+            Step::Zero(&nodes, DIGEST_STRIDE_BYTES as u64),
             Step::TimerStart,
-            Step::Dispatch(Kernel::MerkleLeaf, vec![&rows, &nodes], [leaves32, crate::to_u32(leaf_words, "leaf_words")?, DOMAIN_LEAF as u32, 0], crate::groups64(leaves)?),
         ];
-        let mut width = leaves / 2;
-        while width >= 1 {
-            let w32 = width as u32;
-            steps.push(Step::Dispatch(Kernel::MerkleNode, vec![&nodes], [w32, w32, DOMAIN_NODE as u32, 0], crate::groups64(width)?));
-            width /= 2;
-        }
+        append_merkle_dispatches(&mut steps, &rows, &nodes, leaves, leaf_words)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, node_bytes));
-        let dl = self.run(&steps)?;
-        let w = bytes_to_words(&dl[0]);
-        let nodes = w
-            .chunks_exact(DIGEST_WORDS)
-            .map(|c| {
-                let mut d = [0u8; DIGEST_BYTES];
-                let mut bytes = [0u8; 8 * DIGEST_WORDS];
-                for (k, x) in c.iter().enumerate() {
-                    bytes[8 * k..8 * k + 8].copy_from_slice(&x.to_le_bytes());
-                }
-                d.copy_from_slice(&bytes[..DIGEST_BYTES]);
-                d
-            })
-            .collect();
-        Ok(GpuMerkle { nodes, leaves })
+        let host_nodes = self.run_with(&steps, |slices| unpack_digests(slices[0]))?;
+        Ok(GpuMerkle { nodes: host_nodes, leaves })
     }
 
     /// Build the tree over rows of `leaf_len` field elements (`hash_field_leaf::<Fp>`).
     pub fn merkle_tree_fp(&self, rows: &[Fp], leaf_len: usize) -> Result<GpuMerkle, Error> {
-        let words: Vec<u64> = rows.iter().map(|f| f.value()).collect();
-        self.merkle_tree_words(&words, leaf_len)
+        self.with_fp_words(rows, |words| self.merkle_tree_words(words, leaf_len))
     }
+
+    /// Build a VRAM-resident 32-byte tree-salted, index-tweaked [`GpuSaltedMerkleTree`] over rows
+    /// of `leaf_words` 8-byte LE words, bit-identical to [`dsig_field::merkle::SaltedMerkleTree`].
+    pub fn merkle_tree_salted_resident_words(
+        &self,
+        words: &[u64],
+        leaf_words: usize,
+        tree_salt: Digest32,
+    ) -> Result<GpuSaltedMerkleTree, Error> {
+        let leaves = check_leaf_shape(words.len(), leaf_words)?;
+        let in_bytes = words_as_bytes(words);
+        let rows = self.buffer(in_bytes.len() as u64)?;
+        let node_bytes = (2 * leaves * DIGEST32_STRIDE_BYTES) as u64;
+        let nodes = self.buffer(node_bytes)?;
+        let cap_count = (2 * leaves).min(CAP_NODES);
+        let cap_bytes = (cap_count * DIGEST32_STRIDE_BYTES) as u64;
+        let mut steps = vec![
+            Step::Upload(&rows, in_bytes),
+            Step::Upload(&nodes, &tree_salt),
+            Step::TimerStart,
+        ];
+        append_salted_merkle_dispatches(&mut steps, &rows, &nodes, leaves, leaf_words)?;
+        steps.push(Step::TimerStop);
+        steps.push(Step::Download(&nodes, 0, cap_bytes));
+        let cap = self.run_with(&steps, |slices| unpack_digests32(slices[0]))?;
+        drop(steps);
+        let root = cap[1];
+        Ok(GpuSaltedMerkleTree { buffer: nodes, leaves, salt: tree_salt, root, cap })
+    }
+
+    /// Build a VRAM-resident 32-byte salted [`GpuSaltedMerkleTree`] over rows of `leaf_len` `Fp`s.
+    pub fn merkle_tree_salted_resident_fp(
+        &self,
+        rows: &[Fp],
+        leaf_len: usize,
+        tree_salt: Digest32,
+    ) -> Result<GpuSaltedMerkleTree, Error> {
+        self.with_fp_words(rows, |words| self.merkle_tree_salted_resident_words(words, leaf_len, tree_salt))
+    }
+}
+
+#[inline]
+pub(crate) fn unpack_digests32(bytes: &[u8]) -> Vec<Digest32> {
+    assert!(bytes.len().is_multiple_of(DIGEST32_STRIDE_BYTES));
+    bytes
+        .chunks_exact(DIGEST32_STRIDE_BYTES)
+        .map(|chunk| chunk.try_into().unwrap())
+        .collect()
+}
+
+/// A VRAM-resident 32-byte tree-salted, index-tweaked `TurboSHAKE256` Merkle tree
+/// (`nodes[0]` stores `tree_salt`, `nodes[1]` is the root).
+pub struct GpuSaltedMerkleTree {
+    pub buffer: Buffer,
+    pub leaves: usize,
+    pub(crate) salt: Digest32,
+    pub(crate) root: Digest32,
+    pub(crate) cap: Vec<Digest32>,
+}
+
+impl GpuSaltedMerkleTree {
+    #[inline]
+    pub fn root(&self) -> Digest32 {
+        self.root
+    }
+
+    #[inline]
+    pub fn salt(&self) -> Digest32 {
+        self.salt
+    }
+
+    #[inline]
+    pub fn num_leaves(&self) -> usize {
+        self.leaves
+    }
+
+    /// Gather only the Steiner/Octopus-deduplicated 32-byte sibling digests for sorted, strictly
+    /// increasing `indices`.
+    pub fn open(&self, dev: &Device, indices: &[usize]) -> Result<Vec<Digest32>, Error> {
+        let sib_nodes = octopus_sibling_nodes(self.leaves, indices);
+        if sib_nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut remote_offsets: Vec<u64> = Vec::new();
+        for &node in &sib_nodes {
+            if node >= self.cap.len() {
+                remote_offsets.push((node * DIGEST32_STRIDE_BYTES) as u64);
+            }
+        }
+        if remote_offsets.is_empty() {
+            return Ok(sib_nodes.into_iter().map(|n| self.cap[n]).collect());
+        }
+        let remote = dev.run_with(
+            &[Step::DownloadGather(&self.buffer, &remote_offsets, DIGEST32_STRIDE_BYTES as u64)],
+            |slices| unpack_digests32(slices[0]),
+        )?;
+        let mut r_it = remote.into_iter();
+        let mut out = Vec::with_capacity(sib_nodes.len());
+        for node in sib_nodes {
+            if node < self.cap.len() {
+                out.push(self.cap[node]);
+            } else {
+                out.push(r_it.next().expect("gathered sibling"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Download 32-byte leaf digests at `indices`.
+    pub fn leaf_digests(&self, dev: &Device, indices: &[usize]) -> Result<Vec<Digest32>, Error> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let offsets: Vec<u64> = indices.iter().map(|&i| ((self.leaves + i) * DIGEST32_STRIDE_BYTES) as u64).collect();
+        if indices.iter().all(|&i| self.leaves + i < self.cap.len()) {
+            return Ok(indices.iter().map(|&i| self.cap[self.leaves + i]).collect());
+        }
+        dev.run_with(
+            &[Step::DownloadGather(&self.buffer, &offsets, DIGEST32_STRIDE_BYTES as u64)],
+            |slices| unpack_digests32(slices[0]),
+        )
+    }
+}
+
+pub(crate) fn append_salted_merkle_dispatches<'a>(
+    steps: &mut Vec<Step<'a>>,
+    rows: &'a Buffer,
+    nodes: &'a Buffer,
+    leaves: usize,
+    leaf_words: usize,
+) -> Result<(), Error> {
+    let leaves32 = crate::to_u32(leaves, "leaves")?;
+    steps.push(Step::Dispatch(
+        Kernel::SaltedMerkleLeaf,
+        vec![rows, nodes],
+        [leaves32, crate::to_u32(leaf_words, "leaf_words")?, DOMAIN_SALTED_LEAF as u32, 0],
+        crate::groups64(leaves)?,
+    ));
+    let mut width = leaves / 2;
+    while width >= 1 {
+        let w32 = width as u32;
+        steps.push(Step::Dispatch(
+            Kernel::SaltedMerkleNode,
+            vec![nodes],
+            [w32, w32, DOMAIN_SALTED_NODE as u32, 0],
+            crate::groups64(width)?,
+        ));
+        width /= 2;
+    }
+    Ok(())
 }

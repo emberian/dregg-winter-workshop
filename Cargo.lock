@@ -462,6 +462,7 @@ dependencies = [
  "dsig-field",
  "dsig-keccak-gkr",
  "dsig-lattice-pcs",
+ "dsig-whir",
 ]
 
 [[package]]

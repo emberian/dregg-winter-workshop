@@ -1,14 +1,28 @@
 // GF(2^64) = GF(2)[X]/(X^64 + X^4 + X^3 + X + 1) and BinExt = GF(2^64)[Y]/(Y^5 + Y^2 + 1),
-// bit-identical to dsig_binfield::{gf64, ext}. RDNA2 has no carryless multiply, so clmul is a
-// branch-free shift/mask loop.
+// bit-identical to dsig_binfield::{gf64, ext}. RDNA2 has no carryless multiply, so clmul uses a
+// non-unrolled 4-bit nibble loop (16 iterations instead of 64, keeping VGPR count and code size small).
 
 void clmul64(uint64_t a, uint64_t b, out uint64_t lo, out uint64_t hi) {
+    uint64_t a1l = a << 1, a1h = a >> 63;
+    uint64_t a2l = a << 2, a2h = a >> 62;
+    uint64_t a3l = a << 3, a3h = a >> 61;
     lo = 0ul;
     hi = 0ul;
-    for (uint i = 0u; i < 64u; ++i) {
-        uint64_t m = 0ul - ((b >> i) & 1ul);
-        lo ^= (a << i) & m;
-        hi ^= ((a >> 1u) >> (63u - i)) & m;
+    [[dont_unroll]] for (uint s = 0u; s < 64u; s += 4u) {
+        uint nib = uint(b >> s) & 15u;
+        uint64_t m0 = 0ul - uint64_t(nib & 1u);
+        uint64_t m1 = 0ul - uint64_t((nib >> 1) & 1u);
+        uint64_t m2 = 0ul - uint64_t((nib >> 2) & 1u);
+        uint64_t m3 = 0ul - uint64_t((nib >> 3) & 1u);
+        uint64_t pl = (a & m0) ^ (a1l & m1) ^ (a2l & m2) ^ (a3l & m3);
+        uint64_t ph = (a1h & m1) ^ (a2h & m2) ^ (a3h & m3);
+        if (s == 0u) {
+            lo ^= pl;
+            hi ^= ph;
+        } else {
+            lo ^= pl << s;
+            hi ^= (ph << s) | (pl >> (64u - s));
+        }
     }
 }
 
@@ -25,7 +39,6 @@ void binext_mul(uint64_t a[5], uint64_t b[5], out uint64_t o[5]) {
     [[unroll]] for (uint i = 0u; i < 5u; ++i) {
         clmul64(a[i], b[i], dl[i], dh[i]);
     }
-    // k(i, j) = clmul(a_i ^ a_j, b_i ^ b_j) ^ d_i ^ d_j
     uint64_t kl[10], kh[10];
     const uint KI[10] = uint[10](0u, 0u, 0u, 0u, 1u, 1u, 1u, 2u, 2u, 3u);
     const uint KJ[10] = uint[10](1u, 2u, 3u, 4u, 2u, 3u, 4u, 3u, 4u, 4u);
@@ -36,7 +49,6 @@ void binext_mul(uint64_t a[5], uint64_t b[5], out uint64_t o[5]) {
         kl[p] ^= dl[i] ^ dl[j];
         kh[p] ^= dh[i] ^ dh[j];
     }
-    // pair index: (0,1)=0 (0,2)=1 (0,3)=2 (0,4)=3 (1,2)=4 (1,3)=5 (1,4)=6 (2,3)=7 (2,4)=8 (3,4)=9
     uint64_t cl[9], ch[9];
     cl[0] = dl[0];                 ch[0] = dh[0];
     cl[1] = kl[0];                 ch[1] = kh[0];
@@ -47,7 +59,6 @@ void binext_mul(uint64_t a[5], uint64_t b[5], out uint64_t o[5]) {
     cl[6] = kl[8] ^ dl[3];         ch[6] = kh[8] ^ dh[3];
     cl[7] = kl[9];                 ch[7] = kh[9];
     cl[8] = dl[4];                 ch[8] = dh[4];
-    // Y^5 = Y^2 + 1; Y^6 = Y^3 + Y; Y^7 = Y^4 + Y^2; Y^8 = Y^3 + Y^2 + 1.
     uint64_t fl[5], fh[5];
     fl[0] = cl[0] ^ cl[5] ^ cl[8];          fh[0] = ch[0] ^ ch[5] ^ ch[8];
     fl[1] = cl[1] ^ cl[6];                  fh[1] = ch[1] ^ ch[6];

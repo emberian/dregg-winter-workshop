@@ -367,6 +367,24 @@ pub fn commit_fp_ntt(
     finish_root(params, ColumnKind::GeneralFp, evals.to_vec(), leaf_limbs, tier1, Vec::new(), blinder_seed, muls, 0)
 }
 
+/// Complete a general `Fp61` [`AkitaProverState`] from externally computed (e.g. GPU-accelerated)
+/// Tier-1 row commitments `tier1`, decomposing leaf witnesses and forming the Tier-2 root.
+pub fn commit_fp_with_tier1(
+    params: &AkitaParams,
+    evals: &[Fp],
+    tier1: Vec<Vec<Ring71Coeff>>,
+    blinder_seed: [u8; 32],
+) -> AkitaProverState {
+    let shape = params.shape;
+    assert_eq!(evals.len(), shape.num_scalars());
+    assert_eq!(shape.leaf_limbs, GENERAL_LIMBS, "GeneralFp needs AkitaParams::setup (not setup_norm1)");
+    assert_eq!(shape.mask_counts, 0);
+    assert_eq!(tier1.len(), shape.m_rows, "tier1 row count");
+    let leaf_limbs = decompose_fp_rows(params, evals);
+    let muls = shape.m_rows * GENERAL_LIMBS * shape.n_col * shape.kappa_1;
+    finish_root(params, ColumnKind::GeneralFp, evals.to_vec(), leaf_limbs, tier1, Vec::new(), blinder_seed, muls, 0)
+}
+
 /// Test helper: commit raw custom limb polynomials directly (used by adversarial mutation tests).
 pub fn commit_raw_limbs(
     params: &AkitaParams,

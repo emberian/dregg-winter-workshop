@@ -8,10 +8,11 @@
 //
 //   (c0, c1, c2) = XOR_g wg[g] * XOR_{j < 1600} eq_x[j] * L(m_{g,j})
 //
-// with (w0, w1, w2) = chi_inputs(block g, layer), the pair masks m0, m0 ^ m1 ^ m2, m2 of
-// even/odd instance bits, and L(m) = XOR_{i: bit i of m} eq_sub[i]. Writing j = 32 jh + jl and
-// eq_x[j] = eq_lo[jl] * eq_hi[jh], the inner sum over (jl, i) is XOR-only against
-// R[jl][i] = eq_lo[jl] * eq_sub[i] held in shared memory; each block costs 150 + 3 BinExt products.
+// Writing j = 32 jh + jl and eq_x[j] = eq_lo[jl] * eq_hi[jh], the inner sum over (jl, i) is
+// XOR-only against R[jl][i] = eq_lo[jl] * eq_sub[i]. Because every lane t < 50 reads the exact
+// same R[jl][i] on each step, R is broadcast directly from the read-only L0/L1/Infinity-cached
+// `params` buffer, keeping workgroup shared memory to 15 KiB (`T[1600] + C[320]`, <= 32 KiB on
+// every Vulkan driver and allowing 4x workgroup occupancy per RDNA2 WGP).
 //
 // Params layout (u64 words): R[1024][5] | eq_hi[64][5] | wg[num_blocks][5].
 // Output: 30 u32 words = (c0, c1, c2) as 3 x 5 u64, XOR-accumulated with atomicXor (zero first).
@@ -38,7 +39,6 @@ const uint KECCAK_RHO[25] = uint[25](
 
 shared uint64_t T[1600];
 shared uint64_t C[320];
-shared uint64_t R[1024 * 5];
 
 // B[j] = pi(rho(T))[j] = T[rho_pi_src[j]].
 uint64_t B(uint j) {
@@ -62,9 +62,6 @@ uint even_bits(uint64_t v) {
 
 void main() {
     uint t = gl_LocalInvocationID.x;
-    for (uint q = t; q < 1024u * 5u; q += 64u) {
-        R[q] = params[q];
-    }
     uint eh_base = 1024u * 5u;
     uint wg_base = eh_base + 64u * 5u;
 
@@ -127,7 +124,7 @@ void main() {
                     uint64_t k1 = 0ul - uint64_t((m1p >> i) & 1u);
                     uint64_t k2 = 0ul - uint64_t((m2 >> i) & 1u);
                     [[unroll]] for (uint c = 0u; c < 5u; ++c) {
-                        uint64_t rv = R[rbase + 5u * i + c];
+                        uint64_t rv = params[rbase + 5u * i + c];
                         acc0[c] ^= rv & k0;
                         acc1[c] ^= rv & k1;
                         acc2[c] ^= rv & k2;
@@ -147,8 +144,6 @@ void main() {
             acc2 = tmp;
         }
 
-        // XOR-reduce each of the three sums across the workgroup through C (320 = 64 x 5 words);
-        // thread k keeps sum k.
         uint64_t mine[5];
         [[unroll]] for (uint c = 0u; c < 5u; ++c) {
             mine[c] = 0ul;

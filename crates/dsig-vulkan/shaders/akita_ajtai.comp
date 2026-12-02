@@ -3,11 +3,11 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Ajtai accumulate in the NTT domain, bit-identical to ajtai_mul / ring64::dot_ring_ntt:
-//   out[s][r][k] = sum_{c < cols} A[r][c][k] * V[s][c][k]  (mod p), r < 12 = SIS_RANK.
-// One 64-thread workgroup per slice s, thread k owns NTT slot k and keeps 12 lazily reduced
-// 128-bit accumulators (reduced every 64 products, 64 (p-1)^2 < 2^128).
-// A layout: [12][cols][64]; V layout: [slices][cols][64]; out: [slices][12][64].
+// Ring71 Ajtai accumulate in the 144-slot CRT domain, bit-identical to ring71::dot71 pre-reduce:
+//   out[row][r][k] = sum_{c < cols} A[r][c][k] * V[row][c][k]  (mod p), r < rank, k < 144.
+// Workgroups: `rows * ceil(rank / 4)` groups of 64 threads; each group computes up to 4 ranks
+// across the 144 CRT slots (3 chunks of 64 slots, skipping k >= 144).
+// A layout: [rank][cols][144]; V layout: [rows][cols][144]; out: [rows][rank][144].
 
 #include "include/fp61.glsl"
 
@@ -18,43 +18,58 @@ layout(std430, set = 0, binding = 1) readonly buffer Vec { uint64_t vecs[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer Outp { uint64_t outp[]; };
 
 layout(push_constant) uniform Push {
-    uint slices;
+    uint rows;
     uint cols;
-    uint pad0;
-    uint pad1;
+    uint rank;
+    uint groups_per_row;
 } pc;
 
-const uint RANK = 12u;
+const uint CRT_LEN = 144u;
+const uint RANKS_PER_WG = 4u;
 
 void main() {
-    uint k = gl_LocalInvocationID.x;
-    uint s = gl_WorkGroupID.x;
-    if (s >= pc.slices) {
+    uint t = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint row = wg / pc.groups_per_row;
+    uint r0 = (wg % pc.groups_per_row) * RANKS_PER_WG;
+    if (row >= pc.rows || r0 >= pc.rank) {
         return;
     }
-    uint64_t total[12];
-    uint64_t hi[12];
-    uint64_t lo[12];
-    [[unroll]] for (uint r = 0u; r < RANK; ++r) {
-        total[r] = 0ul; hi[r] = 0ul; lo[r] = 0ul;
-    }
-    uint vbase = s * pc.cols * 64u;
-    for (uint c0 = 0u; c0 < pc.cols; c0 += 64u) {
-        uint c1 = min(c0 + 64u, pc.cols);
-        for (uint c = c0; c < c1; ++c) {
-            uint64_t v = vecs[vbase + c * 64u + k];
-            [[unroll]] for (uint r = 0u; r < RANK; ++r) {
-                uint64_t ph, pl;
-                mul_wide(mat[(r * pc.cols + c) * 64u + k], v, ph, pl);
-                acc128_add(hi[r], lo[r], ph, pl);
+    uint nr = min(RANKS_PER_WG, pc.rank - r0);
+
+    [[unroll]] for (uint chunk = 0u; chunk < 3u; ++chunk) {
+        uint k = chunk * 64u + t;
+        if (k >= CRT_LEN) {
+            continue;
+        }
+        uint64_t total[4] = uint64_t[4](0ul, 0ul, 0ul, 0ul);
+        uint64_t hi[4] = uint64_t[4](0ul, 0ul, 0ul, 0ul);
+        uint64_t lo[4] = uint64_t[4](0ul, 0ul, 0ul, 0ul);
+        uint vbase = row * pc.cols * CRT_LEN + k;
+        for (uint c0 = 0u; c0 < pc.cols; c0 += 64u) {
+            uint c1 = min(c0 + 64u, pc.cols);
+            for (uint c = c0; c < c1; ++c) {
+                uint64_t v = vecs[vbase + c * CRT_LEN];
+                [[unroll]] for (uint dr = 0u; dr < RANKS_PER_WG; ++dr) {
+                    if (dr < nr) {
+                        uint64_t ph, pl;
+                        mul_wide(mat[((r0 + dr) * pc.cols + c) * CRT_LEN + k], v, ph, pl);
+                        acc128_add(hi[dr], lo[dr], ph, pl);
+                    }
+                }
+            }
+            [[unroll]] for (uint dr = 0u; dr < RANKS_PER_WG; ++dr) {
+                if (dr < nr) {
+                    total[dr] = fp_add(total[dr], fp_reduce128(hi[dr], lo[dr]));
+                    hi[dr] = 0ul;
+                    lo[dr] = 0ul;
+                }
             }
         }
-        [[unroll]] for (uint r = 0u; r < RANK; ++r) {
-            total[r] = fp_add(total[r], fp_reduce128(hi[r], lo[r]));
-            hi[r] = 0ul; lo[r] = 0ul;
+        [[unroll]] for (uint dr = 0u; dr < RANKS_PER_WG; ++dr) {
+            if (dr < nr) {
+                outp[(row * pc.rank + r0 + dr) * CRT_LEN + k] = total[dr];
+            }
         }
-    }
-    [[unroll]] for (uint r = 0u; r < RANK; ++r) {
-        outp[(s * RANK + r) * 64u + k] = total[r];
     }
 }

@@ -7,6 +7,10 @@
 // is `leaf_words` 8-byte little-endian words (one canonical Fp / GF(2^64) / u64 each), exactly
 // dsig_field::merkle::hash_field_leaf. Digests are written as 7 u64 words (bytes 50..56 zero)
 // into the heap-ordered node array at node index `leaves + j`.
+//
+// Fast path: when `leaf_words <= 16` and the 64-leaf workgroup is full, all 64 threads load
+// `rows` at unit stride into conflict-free shared memory (`sh_rows[64 * 17]`), assemble the
+// single-block rate state directly, and execute one 12-round permutation.
 
 #include "include/keccak.glsl"
 
@@ -22,8 +26,45 @@ layout(push_constant) uniform Push {
     uint pad;
 } pc;
 
+shared uint64_t sh_rows[64 * 17];
+
 void main() {
-    uint j = gl_GlobalInvocationID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint j = wg * 64u + t;
+
+    if (pc.leaf_words <= 16u && (wg + 1u) * 64u <= pc.leaves) {
+        uint wg_base = wg * 64u * pc.leaf_words;
+        uint total = 64u * pc.leaf_words;
+        for (uint idx = t; idx < total; idx += 64u) {
+            uint r = idx / pc.leaf_words;
+            uint c = idx % pc.leaf_words;
+            sh_rows[r * 17u + c] = rows[wg_base + idx];
+        }
+        barrier();
+        uint64_t a[25];
+        [[unroll]] for (uint w = 0u; w < 25u; ++w) {
+            a[w] = 0ul;
+        }
+        for (uint k = 0u; k < pc.leaf_words; ++k) {
+            a[k] = sh_rows[t * 17u + k];
+        }
+        // Single-rate-block pad at lane `pc.leaf_words`, byte 0 and byte 135 (lane 16, byte 7).
+        [[unroll]] for (uint w = 0u; w < 17u; ++w) {
+            if (w == pc.leaf_words) {
+                a[w] ^= uint64_t(pc.domain);
+            }
+        }
+        a[16] ^= 0x8000000000000000ul;
+        keccak_p(a, 12u);
+        uint out_base = (pc.leaves + j) * 7u;
+        [[unroll]] for (uint w = 0u; w < 6u; ++w) {
+            nodes[out_base + w] = a[w];
+        }
+        nodes[out_base + 6u] = a[6] & 0xFFFFul;
+        return;
+    }
+
     if (j >= pc.leaves) {
         return;
     }
@@ -32,7 +73,7 @@ void main() {
         a[w] = 0ul;
     }
     uint base = j * pc.leaf_words;
-    uint pos = 0u; // lane position within the 17-lane rate
+    uint pos = 0u;
     for (uint k = 0u; k < pc.leaf_words; ++k) {
         uint64_t v = rows[base + k];
         [[unroll]] for (uint w = 0u; w < 17u; ++w) {
@@ -46,7 +87,6 @@ void main() {
             pos = 0u;
         }
     }
-    // Pad: domain byte at byte offset 8 * pos, 0x80 at byte 135 (lane 16, byte 7).
     [[unroll]] for (uint w = 0u; w < 17u; ++w) {
         if (w == pos) {
             a[w] ^= uint64_t(pc.domain);
