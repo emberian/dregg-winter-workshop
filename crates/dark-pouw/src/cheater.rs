@@ -426,3 +426,85 @@ pub fn solve_plane_stacked_cheater(
     });
     stats_vec.into_iter().fold(MineStats { best: u64::MAX, ..Default::default() }, MineStats::merge)
 }
+
+/// Stacked-`H_{i,l}` `A = B = 0` inadmissible cheater over single-plane `GF(M31)` (`LPN-PoUW`):
+/// computes `G_l = E_{R,l} F_{L,l}`, `H_{i,l} = E_{L,i} G_l`, and streams `H_{i,l} F_{R,j} mod M31`
+/// with zero `W` reads (100% rejected by `verify_lpn_winning_tile` / `block_admissible_m31`).
+pub fn solve_lpn_stacked_cheater(
+    d: &Dims, h: &Header, tm: TranscriptMode, dm: DigestMode, target: u64, do_hash: bool,
+) -> MineStats {
+    use crate::lpn_pouw::{
+        add31, lpn_header_midstate, lpn_nh_key, lpn_ticket_from_midstate, matmul_m31, sample_lpn_noise,
+    };
+    let (r, mt, kt, nt) = (d.r, d.row_tiles(), d.k / d.r, d.n / d.r);
+    let nz = sample_lpn_noise(h, d);
+    let mut g_blocks = par_map(kt, |l| {
+        let mut er_l = vec![0u32; r * r];
+        for row in 0..r {
+            er_l[row * r..(row + 1) * r].copy_from_slice(&nz.er[row * d.k + l * r..row * d.k + (l + 1) * r]);
+        }
+        matmul_m31(&er_l, r, &nz.fl[l * r * r..(l + 1) * r * r], r, r)
+    });
+    if tm == TranscriptMode::RunningSum {
+        for l in 1..kt {
+            for idx in 0..r * r {
+                g_blocks[l][idx] = add31(g_blocks[l - 1][idx], g_blocks[l][idx]);
+            }
+        }
+    }
+    let mid = lpn_header_midstate(h);
+    let nh_key = lpn_nh_key(h);
+    let stats_vec = par_map(mt * kt, |il| {
+        let (i, l) = (il / kt, il % kt);
+        let rows = d.rows_in_tile(i);
+        let el_i = &nz.el[i * r * r..i * r * r + rows * r];
+        let h_il = matmul_m31(el_i, rows, &g_blocks[l], r, r);
+        let row_panel = matmul_m31(&h_il, rows, &nz.fr, r, d.n);
+        let mut st = MineStats { best: u64::MAX, ..Default::default() };
+        if !do_hash {
+            st.subtiles = (nt * (rows / SUB_R) * (r / SUB_R)) as u64;
+            st.best = row_panel[0] as u64;
+            return st;
+        }
+        let n_su = rows / SUB_R;
+        let subs = r / SUB_R;
+        for j in 0..nt {
+            for su in 0..n_su {
+                for sv in 0..subs {
+                    let mut sub = [0u32; 256];
+                    for rr in 0..SUB_R {
+                        let off = (su * SUB_R + rr) * d.n + j * r + sv * SUB_R;
+                        sub[rr * SUB_R..(rr + 1) * SUB_R].copy_from_slice(&row_panel[off..off + SUB_R]);
+                    }
+                    let z = lpn_ticket_from_midstate(&mid, &nh_key, dm, i, l, j, su, sv, &sub);
+                    st.subtiles += 1;
+                    if z < target {
+                        st.winners += 1;
+                    }
+                    if z < st.best {
+                        st.best = z;
+                        st.best_at = (i as u16, l as u16, j as u16, su as u8, sv as u8);
+                    }
+                }
+            }
+        }
+        st
+    });
+    stats_vec.into_iter().fold(MineStats { best: u64::MAX, ..Default::default() }, MineStats::merge)
+}
+
+/// Construct a Walsh-Hadamard `H_128`-tiled `PTQ1_0` weight (`K x N`, every `128 x 128` block is `H_128`,
+/// which has full rank 128 and off-diagonal 32x32 rank 32, yet Kronecker unfolding rank 1 < 12):
+/// used to test structural admissibility rejection of fast-transform structured weights.
+pub fn hadamard_ptq1_weight(k: usize, n: usize) -> crate::vulkan_miner::Ptq1Weight {
+    assert!(k % 128 == 0 && n % 128 == 0);
+    let mut w = vec![0i8; k * n];
+    for row in 0..k {
+        let r_loc = row & 127;
+        for col in 0..n {
+            let c_loc = col & 127;
+            w[row * n + col] = if (r_loc & c_loc).count_ones() & 1 == 0 { 1 } else { -1 };
+        }
+    }
+    crate::vulkan_miner::Ptq1Weight::from_int_weight(&w, k, n).expect("H_128 is pure ternary")
+}

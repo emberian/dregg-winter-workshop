@@ -2,10 +2,10 @@
 //
 // Dark-PoUW fused K-loop miner for PTQ1_0 ternary weights (Vulkan compute).
 //
-// One workgroup (256 invocations) owns the 128 x 128 output tile (i, j) of one prime plane p and loops
+// One workgroup (256 invocations) owns the TM x 128 output tile (i, j) of one prime plane p and loops
 // over the K-slabs l. Per slab it forms
 //
-//     M_{i,l,j} = [A'_l | P_l] (128 x 256) * [W_l ; F_{R,j}] (256 x 128) = A'_l (W_l + F_{L,l} F_{R,j}) mod p
+//     M_{i,l,j} = [A'_l | P_l] (TM x 256) * [W_l ; F_{R,j}] (256 x 128) = A'_l (W_l + F_{L,l} F_{R,j}) mod p
 //
 // with P_l = A'_l F_{L,l} precomputed by the host, so the noised weight B' is never formed. W_l is decoded
 // from the PTQ1_0 block bytes (28 B per 128 trits; slab l of weight column n is block (n, l)) and multiplied by
@@ -14,11 +14,11 @@
 // (|sum| <= 128*125*127 + 128*125*125 < 2^23). With -DDPW_DOT4 the products are packed 4 x int8 dot products
 // (GL_EXT_integer_dot_product, Vulkan 1.3 shaderIntegerDotProduct); without it, the same words are unpacked.
 //
-// After every slab: reduction mod p of the 16,384 entries into a workgroup byte tile, C' += M mod p kept in
-// registers (one byte per entry), 64 sub-tile tickets from the header midstate, best (ticket, l, sub-tile)
+// After every slab: reduction mod p of the TM x 128 entries into a workgroup byte tile, C' += M mod p kept in
+// registers (one byte per entry), 8 * n_su sub-tile tickets from the header midstate, best (ticket, l, sub-tile)
 // and the winner count kept in registers. Nothing per slab is written to device memory.
 //
-// Workgroup memory: sa 4.1 KB + sb 4.1 KB + byte tile 16 KB = 24.25 KB.
+// Workgroup memory (TM = 128): sa 4.1 KB + sb 4.1 KB + byte tile 16 KB = 24.25 KB.
 //
 // Ticket modes (bit-exact with crates/dark-pouw/src/pouw.rs::single_ticket):
 //   full (consensus default): TurboSHAKE256(0x13; prefix || t,i,l,j,su,sv || 256 sub-tile bytes), 2 permutations
@@ -32,6 +32,13 @@
 #endif
 
 #define R    128
+// Rows of one workgroup's output tile. TM = 128 is the full row tile of the transcript; TM in {16, 32, 64} serves a
+// job whose logical row count M <= TM (one short row tile, i = 0): only rows < M are loaded, mined and hashed, so a
+// T = 1..16 decode step costs a 16 x 128 tile per column block instead of 128 x 128.
+#ifndef TM
+#define TM 128
+#endif
+#define RPT  (TM / 16)    // output rows per invocation
 #define KC   32           // depth of one workgroup-memory chunk
 #define KCH  (R / KC)     // chunks per half of the 256-deep product
 #define NT   256
@@ -40,6 +47,7 @@
 #define F_RUNSUM 2u
 #define F_Q      4u
 #define F_NH     8u
+#define F_WONLY  16u      // plain product A W mod p: only the W half of the slab, no hashing (for GPU denoise)
 
 #define NH_ROUNDS 4
 #define NH_MSG_WORDS 64
@@ -76,9 +84,9 @@ layout(std430, binding = 7) writeonly buffer BufBest { uint bout[]; }; // per ti
 // Operand chunks as [depth / 4][row or column] words of 4 centered int8 (4 consecutive depths), row stride SAS
 // words: 128-bit reads of 4 consecutive rows (columns) are conflict-free and the strided stores spread over banks.
 #define SAS 132
-shared uvec4 sa4[(KC / 4) * SAS / 4];
+shared uvec4 sa4[(KC / 4) * SAS / 4];  // also the 64-entry best reduction at the end (needs 256 words)
 shared uvec4 sb4[(KC / 4) * SAS / 4];
-shared uint tile[R * R / 4];    // reduced 128 x 128 byte tile, row-major
+shared uint tile[TM * R / 4];          // reduced TM x 128 byte tile, row-major
 #define SA(idx) sa4[(idx) >> 2][(idx) & 3u]
 #define SB(idx) sb4[(idx) >> 2][(idx) & 3u]
 
@@ -271,7 +279,12 @@ void main() {
     const bool runsum = (args.flags & F_RUNSUM) != 0u;
     const bool has_q = (args.flags & F_Q) != 0u;
     const bool nh_mode = (args.flags & F_NH) != 0u;
+    const bool w_only = (args.flags & F_WONLY) != 0u;
+    const uint n_chunks = w_only ? uint(KCH) : 2u * uint(KCH);
     const uint64_t target = (uint64_t(args.target_hi) << 32) | uint64_t(args.target_lo);
+    // Rows of this row tile that belong to the job (M is a multiple of 16; the last row tile may be short).
+    const uint rows_here = min(uint(R), args.M - i * R);
+    const uint n_su = rows_here >> 4;
     // |acc| <= 128*125*127 + 128*125*125 = 4,032,000 < 2^22. pbias, the smallest multiple of p above 2^22, makes
     // x = acc + pbias non-negative and below 2^23. For such x, floor(x * pinv / 2^32) with pinv = floor(2^32 / p) + 1
     // is exactly floor(x / p): the over-estimate x * (pinv - 2^32 / p) / 2^32 < 2^-9 is below 1/p - frac(x / p)
@@ -279,12 +292,13 @@ void main() {
     const uint pbias = p * ((1u << 22) / p + 1u);
     const uint pinv = 0xFFFFFFFFu / p + 1u;
 
-    // Output ownership: rows 4 ty + {0..3} and 64 + 4 ty + {0..3}, columns 4 tx + {0..3} and 64 + 4 tx + {0..3}.
+    // Output ownership: columns 4 tx + {0..3} and 64 + 4 tx + {0..3}; rows (TM = 128) 4 ty + {0..3} and
+    // 64 + 4 ty + {0..3}, (TM < 128) ty + 16 x for x < RPT.
     const uint tx = tid & 15u;
     const uint ty = tid >> 4;
 
-    uint csum[16];                // C' entries owned by this invocation, one byte each (< p); 2 words per row
-    [[unroll]] for (int x = 0; x < 16; ++x) {
+    uint csum[2 * RPT];           // C' entries owned by this invocation, one byte each (< p); 2 words per row
+    [[unroll]] for (int x = 0; x < 2 * RPT; ++x) {
         csum[x] = 0u;
     }
     uint64_t best = 0xFFFFFFFFFFFFFFFFUL;
@@ -292,23 +306,28 @@ void main() {
     uint winners = 0u;
 
     for (uint l = 0u; l < kt; ++l) {
-        int acc[64];
-        [[unroll]] for (int x = 0; x < 64; ++x) {
+        int acc[8 * RPT];
+        [[unroll]] for (int x = 0; x < 8 * RPT; ++x) {
             acc[x] = 0;
         }
 
-        for (uint c = 0u; c < 2u * KCH; ++c) {
+        for (uint c = 0u; c < n_chunks; ++c) {
             barrier();
             const bool left = c < KCH;
             const uint cc = left ? c : c - KCH;
             // Left operand (A'_l, then P_l): rows are K-contiguous, so one global word is 4 depths of one row.
+            // Rows at or past M are zero (not part of the job).
             {
-                const uint k4 = tid & 7u;
-                const uint kb = l * R + cc * KC + 4u * k4;
-                [[unroll]] for (uint s = 0u; s < 4u; ++s) {
-                    const uint row = (tid >> 3) + 32u * s;
-                    const uint g = ((i * R + row) * K + kb) >> 2;
-                    SA(k4 * SAS + row) = center4(left ? a1[g] : pl[g], p);
+                const uint kb = l * R + cc * KC;
+                for (uint w = tid; w < uint(TM) * uint(KC / 4); w += uint(NT)) {
+                    const uint k4 = w & 7u;
+                    const uint row = w >> 3;
+                    uint v = 0u;
+                    if (row < rows_here) {
+                        const uint g = ((i * R + row) * K + kb + 4u * k4) >> 2;
+                        v = center4(left ? a1[g] : pl[g], p);
+                    }
+                    SA(k4 * SAS + row) = v;
                 }
             }
             if (left) {
@@ -338,12 +357,18 @@ void main() {
             }
             barrier();
             [[unroll]] for (uint k4 = 0u; k4 < uint(KC / 4); ++k4) {
-                const uvec4 a_lo = sa4[k4 * (SAS / 4) + ty];
-                const uvec4 a_hi = sa4[k4 * (SAS / 4) + 16u + ty];
                 const uvec4 b_lo = sb4[k4 * (SAS / 4) + tx];
                 const uvec4 b_hi = sb4[k4 * (SAS / 4) + 16u + tx];
-                [[unroll]] for (int x = 0; x < 8; ++x) {
+#if TM == 128
+                const uvec4 a_lo = sa4[k4 * (SAS / 4) + ty];
+                const uvec4 a_hi = sa4[k4 * (SAS / 4) + 16u + ty];
+#endif
+                [[unroll]] for (int x = 0; x < RPT; ++x) {
+#if TM == 128
                     const uint av = x < 4 ? a_lo[x & 3] : a_hi[x & 3];
+#else
+                    const uint av = SA(k4 * SAS + ty + 16u * uint(x));
+#endif
                     [[unroll]] for (int y = 0; y < 8; ++y) {
                         const uint bv = y < 4 ? b_lo[y & 3] : b_hi[y & 3];
 #ifdef DPW_DOT4
@@ -363,7 +388,7 @@ void main() {
                 [[unroll]] for (int y = 0; y < 8; ++y) {
                     const uint n = j * R + 64u * uint(y >> 2) + 4u * tx + uint(y & 3);
                     const int qv = int(byte_at_wq(n * kt + l) << 24) >> 24;
-                    [[unroll]] for (int x = 0; x < 8; ++x) {
+                    [[unroll]] for (int x = 0; x < RPT; ++x) {
                         acc[x * 8 + y] *= qv;
                     }
                 }
@@ -371,7 +396,7 @@ void main() {
         }
 
         // Reduce mod p, update C', write the byte tile (each invocation writes 2 whole words per row).
-        [[unroll]] for (int x = 0; x < 8; ++x) {
+        [[unroll]] for (int x = 0; x < RPT; ++x) {
             uint w0 = 0u, w1 = 0u;
             [[unroll]] for (int y = 0; y < 8; ++y) {
                 const uint xv = uint(acc[x * 8 + y] + int(pbias));
@@ -390,13 +415,17 @@ void main() {
                     w1 |= byte_v << sh;
                 }
             }
+#if TM == 128
             const uint u = 64u * uint(x >> 2) + 4u * ty + uint(x & 3);
+#else
+            const uint u = ty + 16u * uint(x);
+#endif
             tile[u * (R / 4) + tx] = w0;
             tile[u * (R / 4) + 16u + tx] = w1;
         }
         barrier();
 
-        if (do_hash && tid < 64u) {
+        if (do_hash && tid < 8u * n_su) {
             const uint su = tid >> 3, sv = tid & 7u;
             const uint64_t meta0 = uint64_t(args.t & 0xFFFFu) | (uint64_t(i & 0xFFFFu) << 16)
                                  | (uint64_t(l & 0xFFFFu) << 32) | (uint64_t(j & 0xFFFFu) << 48);
@@ -410,8 +439,12 @@ void main() {
     }
 
     // C' rows of this invocation: 2 words (columns 4 tx .., 64 + 4 tx ..) per row.
-    [[unroll]] for (int x = 0; x < 8; ++x) {
+    [[unroll]] for (int x = 0; x < RPT; ++x) {
+#if TM == 128
         const uint row = i * R + 64u * uint(x >> 2) + 4u * ty + uint(x & 3);
+#else
+        const uint row = i * R + ty + 16u * uint(x);
+#endif
         if (row < args.n_out) {
             const uint base = row * N + j * R;
             cout_[(base + 4u * tx) >> 2] = csum[2 * x];
@@ -419,7 +452,8 @@ void main() {
         }
     }
 
-    // Workgroup reduction of the 64 per-sub-tile bests: smallest ticket, then earliest slab, then earliest sub-tile.
+    // Workgroup reduction of the per-sub-tile bests (64 slots; slots past 8 n_su stay at the initial values):
+    // smallest ticket, then earliest slab, then earliest sub-tile.
     barrier();
     if (tid < 64u) {
         SA(2u * tid) = uint(best);
@@ -447,6 +481,6 @@ void main() {
         bout[o + 2u] = ow;
         bout[o + 3u] = ol;
         bout[o + 4u] = os;
-        bout[o + 5u] = do_hash ? 64u * kt : 0u;
+        bout[o + 5u] = do_hash ? 8u * n_su * kt : 0u;
     }
 }

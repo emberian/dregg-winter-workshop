@@ -84,6 +84,10 @@ path = "src/bin/dark_attention_3proc.rs"
 name = "attention_falsifiers"
 path = "src/bin/attention_falsifiers.rs"
 
+[[bin]]
+name = "dark_pouw_chain_bench"
+path = "src/bin/dark_pouw_chain_bench.rs"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
