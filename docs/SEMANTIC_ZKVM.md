@@ -54,10 +54,13 @@ committed table one value occupies; nothing else is ever committed for it.
 | `Lut` | a public table | 0 (public) |
 | `tensor` | `F_p` tensors of a `Box` | 61 per entry |
 
-What exists: the compiler produces `u64` only (`Word` is `BitVec 64`, one wire per bit). `u32`
-and `bytes` appear in the slice as views of the same bit columns: the 32-bit words of SHA-256
-and the byte order of a `Ram` cell are index arithmetic in the wiring (section 3.2), not new
-proof machinery. `u8` and `u256` are not exercised. `Lut` (`Region.lut`, proved by
+What exists: the compiler produces `u64` only (`Word` is `BitVec 64`, one wire per bit), with
+4-limb little-endian `u256` arithmetic and modular reduction verified on top of it in
+`lean/PanZk/Compile/AngelicCert.lean` and `crates/panzk-zkvm/src/angelic_cert.rs` (section 1.5).
+`u32` and `bytes` appear in the slice as views of the same bit columns: the 32-bit words of
+SHA-256 and the byte order of a `Ram` cell are index arithmetic in the wiring (section 3.2), not
+new proof machinery; `LoadByte`/`StoreByte`/`Load32`/`Store32` are proved in `Subword.lean`.
+Native standalone `u8` registers are not exercised. `Lut` (`Region.lut`, proved by
 `crates/dsig-hypergraph/src/shout_lookup.rs`) and `tensor` (`Node::Box`, the optic prover) exist
 but commit in WHIR over `F_p`; putting them on the bit table is the adapter of section 3.3
 applied to their columns. **Open.**
@@ -135,6 +138,49 @@ parsers — not a re-implementation of SHA or AEAD in Pancake loops.
 | dCBOR/COSE_Key ES256 (`109 B`, `@blake3`) | 22,528 (0 + 22,528) | 57.7 ms | 134.9 ms | 155.2 ms | 75.19 KB |
 | dCBOR/COSE_Key ES256 (`109 B`, `@sha256`) | 46,592 (0 + 46,592) | 64.0 ms | 246.8 ms | 204.8 ms | 141.35 KB |
 | ChaCha20-Poly1305 AEAD (`32 B` AAD + `64 B` PT, 1-line FFI) | 224,044 (0 + 224,044) | 319.7 ms | 978.2 ms | 810.9 ms | 624.32 KB |
+
+### 1.5 Verified angelic `@witness` certificates & multi-word `u256` arithmetic
+
+`lean/PanZk/Compile/AngelicCert.lean`, `crates/panzk-zkvm/src/angelic_cert.rs`,
+`crates/panzk-zkvm/tests/angelic_certs.rs`, `crates/panzk-zkvm/examples/zk_angelic_certs.rs`. **New.**
+
+Builds three composable, Lean-verified Pancake zkVM certificate primitives (`0 sorry`,
+`0 native_decide`, `#guard_msgs`-pinned `[propext, Classical.choice, Quot.sound]`) wired directly
+into `panzk-zkvm`'s `app_glue` XOR-AND + `panzk-voleith` prover and CakeML `Target A` dual-target
+checks:
+
+* **Multi-word `U256` arithmetic & angelic modular reduction (`U256AddGlue`, `U256ModWitnessGlue`):**
+  - Exact 4-limb ripple-carry addition (`u256AddStmt_sound`), ripple-borrow subtraction and
+    unsigned `<` comparison (`u256Sub_borrow_iff_lt`), and typed Twist-RAM `RecordLayout` views
+    proved end-to-end through `TwistRam.twistRam_binary_sound` (`u256RecordAdd_twistRam_binary_sound`).
+  - Angelic `@witness (q, r)` 256-bit modular reduction (`u256ModReduce_sound`) checking `r < M`
+    and non-overflowing `q * M + r = x`, paired with negative falsifier
+    `u256_mod_forged_remainder_ge_modulus_rejected`.
+* **Overflow-guarded angelic `@farkas_cert` linear-infeasibility certificates (`FarkasCertGlue`):**
+  - Self-contained integer Farkas lemma (`farkas_cert_infeasible`) composed with an overflow-free
+    signed 64-bit Pancake checker over Twist RAM (`farkas_twistRam_binary_sound`), enforcing
+    `y_i < 2^16`, `y^T A = 0`, and signed `y^T b <s 0`.
+  - Negative falsifier `farkas_unbounded_witness_wraparound_forges_feasible_system` proves that
+    omitting the `y_i < 2^16` range guard allows a cheating prover to forge `y^T A ≡ 0 (mod 2^64)`
+    on a feasible system.
+* **Parameterized angelic `@merkle_verify` inclusion proofs (`MerkleVerifyGlue`):**
+  - Depth-`D` `AppGlue` program (`merkleVerifyProg`) over `@blake3` or `@sha256` with guarded
+    direction bits `dir_d ∈ {0, 1}`, branchless constant-time conditional swap, and 1-line typed
+    FFI per level (`merkle_verify_angelic_sound`, plus falsifier `merkle_flipped_direction_bit_rejected`).
+
+Measured on Linux AMD EPYC-Milan (32 threads, `--release`, `target-cpu=native`,
+`panzk-voleith` `Params::qrom_s()`, `tau = 14`, 128-bit QROM ZK,
+`cargo run --release -p panzk-zkvm --example zk_angelic_certs`):
+
+| Angelic certificate workload (`qrom-s`, 128-bit QROM) | Total rows | Claims | Prove (ms) | Verify (ms) | Proof size (B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `u256_add` (4-limb ripple-carry) | 957 | 320 | 413.0 | 350.4 | 14,444 |
+| `u256_mod_witness` (angelic `q, r`, `r < M`) | 43,565 | 704 | 837.8 | 871.4 | 88,906 |
+| `farkas_cert` (`6 × 4` infeasible LP) | 1,590 | 704 | 406.5 | 335.3 | 15,547 |
+| `merkle_d4_blake3` (depth 4, `@blake3`) | 46,328 | 2,560 | 749.8 | 747.6 | 93,395 |
+| `merkle_d4_sha256` (depth 4, `@sha256`) | 187,640 | 3,584 | 1,917.4 | 1,947.1 | 339,811 |
+| `merkle_d8_blake3` (depth 8, `@blake3`) | 92,656 | 4,864 | 1,252.5 | 1,063.9 | 174,058 |
+| `merkle_d8_sha256` (depth 8, `@sha256`) | 375,280 | 6,912 | 3,327.6 | 3,526.4 | 667,410 |
 
 ## 2. The commitment spine
 
@@ -550,6 +596,37 @@ with zero `sorry`s and standard axioms (`[propext, Classical.choice, Quot.sound]
      that `buildArtifact`, `buildPanArtifact`, and `buildPanParamsArtifact` return `.ok a` with
      canonical decodable CBOR on concrete programs.
 
+### 5.2 End-to-end HOL4 `panSem` compiler bridge (`HolMeta/CompilerBridge.lean`)
+
+`lean/PanZk/HolMeta/CompilerBridge.lean`, `lean/PanZk/HolMeta/PanSemPort.lean`,
+`lean/PanZk/HolMeta/LinkFastSem.lean`, `lean/PanZk/HolMeta/BoolDefsTrue.lean`. **New.**
+
+Connects `HOL4.panSem.evaluate` inside any standard HOL model `M` with representation
+`R : PanSemRep M` satisfying `PanEvaluateEquations M R` (witnessed non-vacuous by `StdBase` in
+`pan_evaluate_port_nonvacuous`, with `checkPanSemEvaluateExport_clauses_hold` checking exported
+clauses and `evalWithOracle` / `pan_evaluate_port_oracle_extCall` generalizing `Pan.evaluate` to
+arbitrary typed FFI oracles) directly to every compiled Pancake construct (`0 sorry`,
+`0 native_decide`, `#guard_msgs`-pinned `[propext, Classical.choice, Quot.sound]`):
+
+* `hol_panSem_entry_sound` and `hol_panSem_params_sound`: parameterless and parameterized entries
+  with structured `θ`-loops (`entryRegion` / `compileRegion`).
+* `hol_panSem_callInline_sound`: multi-function acyclic `Call`/`DecCall` graphs (`CallInline.pan_inline_sound`).
+* `hol_panSem_twistRam_binary_sound`: `O(1)` memory-free `TwistRam.twistRegion` over `GF(2)` binary
+  gate tables + `Dsig.Piop.Twist.twist_identities_iff`.
+* `hol_panSem_subword_twist_sound`: subword loads/stores (`LoadByte`, `StoreByte`, `Load32`,
+  `Store32`) over Twist RAM.
+* `hol_panSem_appGlue_witness_sound`: angelic `@witness` `GlueProgram` runs + parameterized typed
+  coprocessor FFI oracles (`@sha256`, `@blake3`, `@chacha20_poly1305`, `@dfa`, `@merkle_verify`).
+* On the OpenTheory metatheory side, `BoolDefsTrue.linked_bool_no_fallback` proves zero
+  non-instance fallback for `linkValidate`, and `LinkFastSem.linkFastSem_residual_sound` proves
+  polymorphic type-instantiated sequent soundness for multi-article `defineTypeOp` closures.
+
+**Honest open boundary (concrete `min`/`bool` article instantiation):** `CompilerBridge` quantifies
+over any standard HOL model `(M, R)` satisfying `PanEvaluateEquations M R` (non-vacuous via
+`StdBase`), rather than automatically extracting a concrete `PanSemRep` from the linked `min` /
+`bool` / `panSem` OpenTheory article closure (`articles/pancake/panSem.ot.art.xz`). Closing that
+concrete article-to-`PanSemRep` instantiation remains an explicit open milestone.
+
 ## 6. The vertical slice
 
 `lean/PanZk/Zkvm/Slice.lean`, `crates/panzk-zkvm/sha-msg.sexp`, `crates/panzk-zkvm`. **New.**
@@ -656,6 +733,50 @@ On valid messages both targets return `0` and agree on all 32 digest bytes while
 proof verifies; on tampered magic or tampered payload both targets compute the identical nonzero
 64-bit mismatch mask and Target B refuses proving with `SliceError::WitnessMismatch`.
 
+### 6.3 Post-quantum `zkTLS` 1.3 oracle price receipt prover (`crates/panzk-zktls`)
+
+`crates/panzk-zktls/src/lib.rs` (`1,757 LOC`), `crates/panzk-zktls/tests/zktls.rs`,
+`crates/panzk-zktls/examples/zktls_oracle_bench.rs`. **New.**
+
+Demonstrates a full real-world application on top of `panzk-xorand` (`ChaCha20-Poly1305` RFC 8439
++ `BLAKE3`, with Round-0 length-framed statement absorption) and `panzk-zkvm::app_glue`
+(`GlueBuilder` zero-copy HTTP/1.1 & JSON parsing): proving that a TLS 1.3 `ChaCha20-Poly1305`
+session under committed session keys (`session_commitment = BLAKE3(K_server || K_client || req_tag || blind)`
+for bidirectional sessions, or `BLAKE3(K_server || blind)` for single-record receipts) queried a
+pinned `endpoint_prefix` (keeping `Authorization: Bearer`, `Cookie`, and `X-Api-Key` headers
+hidden) and received an authentic HTTP `200 OK` JSON response encoding `(mint, price_e6, timestamp)`
+at `PRICE_SCALE = 1_000_000`.
+
+* **Security invariants enforced in circuit:** RFC 8446 §5.2 5-byte AAD and trailing `0x17`
+  `ApplicationData` content-type byte, `\r\n\r\n` header-boundary separation against HTTP header
+  smuggling, unaligned sub-word barrel shifting, bijective 64-hex `mint` decoding, and canonical
+  delimiter-bounded decimal parsing for `price_e6` and `timestamp`.
+* **Two zero-knowledge proving engines on the exact same compiled circuit:**
+  1. `ZkSpineProver` / `ZkSpineVerifier` (`XorAndZkCo` + `WiringZk`, 128-bit QROM) with canonical
+     binary receipts (`ZkTlsReceipt::to_bytes` / `from_bytes`, magic `PZKTLS01`).
+  2. `panzk-voleith` Quicksilver (`Params::qrom_s()` and `Params::faest_128s()`).
+* **Tests (`crates/panzk-zktls/tests/zktls.rs`, 6/6 passing):** full roundtrip with unaligned HTTP
+  headers, algebraic hiding distinguisher check (`0` hits on both `ZkSpine` and `panzk-voleith` vs
+  `NoQsMask` positive control `1`), plus adversarial falsifiers `rejects_tampered_price_field`,
+  `rejects_forged_poly1305_tag`, `rejects_leaked_auth_header`, and
+  `rejects_wrong_tls13_inner_content_type`.
+
+Measured on Linux AMD EPYC-Milan (32 threads, `--release`, `target-cpu=native`,
+`cargo run --release -p panzk-zktls --example zktls_oracle_bench`):
+
+| `panzk-zktls` profile & engine | Total rows (coproc + glue) | Compile | Warm prove | Warm verify | Proof size | Hiding hits |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single-record `176 B` · `ZkSpine` (128-bit QROM) | 484,509 (430,564 + 53,945) | 173.7 ms | 717.3 ms | 129.3 ms | 1,119,778 B | 0 |
+| Single-record `176 B` · `voleith qrom-s` (128-bit QROM) | 484,509 (430,564 + 53,945) | 173.7 ms | 4,321.9 ms | 4,190.2 ms | 870,696 B | 0 |
+| Single-record `176 B` · `voleith faest-128s` | 484,509 (430,564 + 53,945) | 173.7 ms | 258.2 ms | 241.9 ms | 678,922 B | 0 |
+| Bidirectional `128 B` req + `192 B` resp · `ZkSpine` (QROM) | 852,553 (792,288 + 60,265) | 160.3 ms | 1,086.1 ms | 193.8 ms | 1,203,594 B | 0 |
+| Bidirectional `128 B` req + `192 B` resp · `voleith qrom-s` | 852,553 (792,288 + 60,265) | 160.3 ms | 7,037.7 ms | 6,952.2 ms | 1,524,191 B | 0 |
+| Bidirectional `128 B` req + `192 B` resp · `voleith faest-128s` | 852,553 (792,288 + 60,265) | 160.3 ms | 413.8 ms | 385.8 ms | 1,192,377 B | 0 |
+
+**Honest open boundary:** As with `System::wiring` in `panzk-zkvm`, the `panzk-zktls` HTTP/JSON
+circuit construction and `spine_wiring_for` are authored and falsifier-tested in Rust rather than
+automatically emitted with a Lean proof from a general `.sexp` Pancake program.
+
 ## 7. The end-to-end theorem
 
 For a program `P` (a list of steps), public inputs `x` and public outputs `y`:
@@ -734,38 +855,40 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 
 | # | Link | Where | State |
 | --- | --- | --- | --- |
-| 1 | HOL4 `panSem` is what the Lean port computes | `lean/PanZk/HolMeta` (`checkText_tdModel_sat`, `selectAx_sat_of_eps`, `linkFastSem_bool_consistent`, `pan_evaluate_port_nonvacuous`), `lean/PanZk/OpenTheory` | linker exports `InstSigTm` signature-instance invariant + `Consistent` + `StdBase` port non-vacuity (`PanSemPort.lean`); full HOL4 `panSem` article check in progress |
-| 2 | panLang → crepLang | `lean/PanZk/Pancake/CompileProof` (`pc_compile_correct`) | in progress, `panzk-pan2crep` |
+| 1 | HOL4 `panSem` is what the Lean port computes, composed with every compiled construct | `lean/PanZk/HolMeta/CompilerBridge.lean` (`hol_panSem_entry_sound`, `hol_panSem_params_sound`, `hol_panSem_callInline_sound`, `hol_panSem_twistRam_binary_sound`, `hol_panSem_subword_twist_sound`, `hol_panSem_appGlue_witness_sound`), `PanSemPort.lean`, `LinkFastSem.lean` (`linkFastSem_residual_sound`), `BoolDefsTrue.lean` (`linked_bool_no_fallback`) | proved for any standard HOL model `(M, R)` satisfying `PanEvaluateEquations M R` (witnessed non-vacuous by `StdBase` in `pan_evaluate_port_nonvacuous`); **open:** concrete instantiation of `(M, R)` directly from the linked `min`/`bool`/`panSem` OpenTheory article closure |
+| 2 | panLang → crepLang | `lean/PanZk/Pancake/CompileProof` (`pc_compile_correct`, `compile_prog_correct`) | proved for the compiled fragment |
 | 3 | crepLang `Crep.evaluate` ↔ unrolled `mexec` (including per-loop tight bounds & `Region.theta`) | `mexec_sound`, `mexec_complete_tight`, `recognized_sound_with`, `lowerPanToRegion_while_is_theta` | proved |
 | 3a | Parameterized entries, acyclic internal calls, subword loads/stores (`LoadByte`/`StoreByte`/`Load32`/`Store32`) | `pan_params_sound_strong`, `pan_inline_sound`, `subword_sound`, `subword_twist_sound` | proved |
 | 3b | `PanSafe`-discharged emitted artifact soundness + kernel-checked non-vacuity | `emitted_pan_sound`, `emitted_pan_params_sound`, `emitted_*_inhabited` (`Artifact.lean`) | proved |
 | 3c | Compiler Twist-RAM `O(1)` event ports (eliminating `O(ncells^2)` mux trees) | `TwistRam.twistRam_sound`, `twistRam_binary_sound`, `twistRam_complete` | proved |
-| 4 | a program without calls, as steps, is `mexec` of one statement | `execAll_eq_mexec` | proved (this lane) |
-| 5 | a `call` step is a crepLang `ExtCall` | — | open: the port's FFI oracle is fixed, not a parameter |
+| 3d | Verified angelic `@witness` certificates (`u256`, `@farkas_cert`, `@merkle_verify`) | `lean/PanZk/Compile/AngelicCert.lean` (`u256RecordAdd_twistRam_binary_sound`, `u256ModReduce_sound`, `farkas_twistRam_binary_sound`, `merkle_verify_angelic_sound`), `crates/panzk-zkvm/src/angelic_cert.rs` | proved in Lean + tested with falsifiers in Rust (`zk_angelic_certs`) |
+| 4 | a program without calls, as steps, is `mexec` of one statement | `execAll_eq_mexec` | proved |
+| 5 | a `call` step is a Pancake/crepLang `ExtCall` | `PanSemPort.evalWithOracle`, `pan_evaluate_port_oracle_extCall`, `hol_panSem_appGlue_witness_sound` | proved for `Pan.evaluate` (`evalWithOracle`); **open** for `Crep.evaluate` (whose port FFI oracle remains fixed) |
 | 6 | externalized run + handlers ⟹ source run | `run_sound`, `slice_sound`, `AppGlue.angelic_witness_sound`, `CodecGlue.cose_slice_glue_sound`, `CodecGlue.jwt_claims_slice_glue_sound` | proved |
 | 6a | VOLEitH Quicksilver RBR soundness on concrete `BinExt320` (`hemb`, `hadd`, `hsmul`, `huniv` discharged via `voleHashExt`) | `BinExtVole`, `VoleQsRbr.delta_round_binExt320`, `chi_round_binExt320`, `kos_line_voleHash`, `kos_round_voleHash_qromS` | proved |
-| 7 | handlers read responses and requests from the initial and final state | `PanZk.Passkey.passkey_run_eq_runF` | open for the slice (section 5); proved for the passkey program (`docs/PASSKEY.md`, P7), by `run_eq_runF`, which applies to any program meeting its two conditions |
+| 6b | Sub-500 KB WebAuthn passkey hybrid WHIR Round-0 (400-bit Merkle) + `Ring71`/OuterLab tail + VOLE/MAC-link RBR soundness (`444 KB` `faest-128s`, `492 KB` `qrom-s`) | `PanZk.Passkey.JointWhirP256` (`p256LinkedRing71TailSchedule_ok`, `whirR0Ring71TailCheck_sound`), `ZkPasskeySound.zk_passkey_ring71_tail_rbr_sound` | proved (`≤ 2^-128` QROM at `2^64` queries, `0 sorry`, `0 native_decide`); **open:** Rust `verify_zk` / `Ring71` tail refinement to `Sat` |
+| 7 | handlers read responses and requests from the initial and final state | `PanZk.Passkey.passkey_run_eq_runF` | open for the slice (section 5); proved for the passkey program (`docs/PASSKEY.md`), by `run_eq_runF`, which applies to any program meeting its two conditions |
 | 8 | load with ghost variables = plain load | — | open (section 5) |
-| 9 | `mexec` of the externalized statement ⟸ the binary gate table is satisfied | `binary_compile_sound`, `binary_region_sound` | proved (this lane); for the `F_p` descriptor `compile_sound`, fully public column |
-| 10 | the same with only some port bits pinned | `binary_compile_sound` (every port is a committed wire) | proved (this lane) for the binary path; for the `F_p` path planned by `panzk-vcompiler` |
-| 11 | the SHA-256 descriptor computes the compression | `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` | proved (`dsig-realcrypto-zk`) |
-| 11x | (XOR-AND backend) `shaCircuit` satisfied ⟹ its outputs are `sha256Compress` of its inputs | `PanZk.Zkvm.Sha256XorAnd.sha256_xorand_sound` | proved (`explore-zkvm`); no link 16 on this backend |
-| 9x | (XOR-AND backend) the lowered gate table satisfied ⟹ the gate table's rows and copies hold | `PanZk.Zkvm.GatesXorAnd.lowerSat`, `binary_compile_sound_xorand` | proved (`explore-zkvm`) |
-| 16x | (XOR-AND backend) the rows hold ⟸ `XorAndCo`'s claim | `crates/panzk-xorand/src/lib.rs` | tested with a tooth per check; open in Lean |
-| 12 | the wiring's byte order and padding are FIPS 180-4 for a 32-byte message | `crates/panzk-zkvm/src/lib.rs` | tested |
-| 13 | Twist identities ⟺ memory consistency, and their zero-check error | `Dsig.Piop.Twist.twist_identities_iff`, `twist_read_write_zero_check` | proved (`dsig-twist`); its sumcheck composition as in `notes/twist.md` |
+| 9 | `mexec` of the externalized statement ⟸ the binary gate table is satisfied | `binary_compile_sound`, `binary_region_sound` | proved; for the `F_p` descriptor `compile_sound`, fully public column |
+| 10 | the same with only some port bits pinned | `binary_compile_sound` (every port is a committed wire) | proved for the binary path; for the `F_p` path planned |
+| 11 | the SHA-256 descriptor computes the compression | `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` | proved |
+| 11x | (XOR-AND backend) `shaCircuit` satisfied ⟹ its outputs are `sha256Compress` of its inputs | `PanZk.Zkvm.Sha256XorAnd.sha256_xorand_sound` | proved; no link 16 on this backend |
+| 9x | (XOR-AND backend) the lowered gate table satisfied ⟹ the gate table's rows and copies hold | `PanZk.Zkvm.GatesXorAnd.lowerSat`, `binary_compile_sound_xorand` | proved |
+| 16x | (XOR-AND backend + `panzk-zktls`) the rows hold ⟸ `XorAndCo`/`XorAndZkCo`'s claim (with Round-0 statement absorption) | `crates/panzk-xorand/src/{lib,blake3,chacha20}.rs`, `crates/panzk-zktls/src/lib.rs` | tested with falsifiers and hiding checks; open in Lean |
+| 12 | the wiring's byte order, padding, and application wiring (`System::wiring` / `spine_wiring_for`) | `crates/panzk-zkvm/src/lib.rs`, `crates/panzk-zktls/src/lib.rs` | tested with falsifiers; **open:** general `.sexp` `System::wiring` emission and proof in Lean |
+| 13 | Twist identities ⟺ memory consistency, and their zero-check error | `Dsig.Piop.Twist.twist_identities_iff`, `twist_read_write_zero_check` | proved; its sumcheck composition as in `notes/twist.md` |
 | 14 | descriptor satisfiable ⟸ `dsig-piop` accepts and its claims hold | `crates/dsig-piop` | not proved in Lean |
 | 15 | deferred public columns | `prove_deferring` | tested |
 | 16 | `F_p` claims ⟸ one `E`-claim per table point (SHA-256 only) | `crates/dsig-spine/src/piop.rs`, BitZ bridge | tested; open in Lean |
 | 16b | the gate rows hold ⟸ the zero-check's claims | `crates/dsig-spine/src/circuit.rs` | tested; open in Lean |
-| 17 | wiring holds ⟸ its claim | `crates/dsig-spine/src/wiring.rs`, `Dsig.Spine.Wiring.wiring_zero_test` | the random weighting proved (this lane); its sumcheck tested, open in Lean |
-| 18 | a segment claim is a table claim | `Dsig.Spine.mle_lift` | proved (this lane) |
-| 19 | all claims ⟸ the batched statement | `Dsig.Spine.batch_bad_challenges_le`, `spine_sound` | proved (this lane) |
+| 17 | wiring holds ⟸ its claim | `crates/dsig-spine/src/wiring.rs`, `Dsig.Spine.Wiring.wiring_zero_test` | the random weighting proved; its sumcheck tested, open in Lean |
+| 18 | a segment claim is a table claim | `Dsig.Spine.mle_lift` | proved |
+| 19 | all claims ⟸ the batched statement | `Dsig.Spine.batch_bad_challenges_le`, `spine_sound` | proved |
 | 20 | the batched statement ⟸ `BinPcs` accepts | `crates/dsig-binfield/src/pcs.rs` | not proved in Lean |
 | 21 | Fiat–Shamir | all of the above are stated for interactive challenges | open |
 
 Reading the table from the top: links 1–8 take HOL4's semantics of the source program to the
-externalized statement with handlers; 9–13 take that to satisfiability of three relations on
-bit columns; 14–21 take those to an accepted proof. This lane proved 4, 6, 9 and 10 (binary
-path), 18, 19 and the first half of 17, built and tested 12, 15, 16, 16b and 17, and found 5, 7
-and 8 to be the gaps of its own design.
+externalized statement with handlers (with concrete `min`/`bool`/`panSem` article instantiation to
+`PanSemRep` and `Crep.evaluate` FFI parameterization explicitly open); 9–13 take that to
+satisfiability of relations on bit columns (with general `.sexp` `System::wiring` emission
+explicitly open); 14–21 take those to an accepted proof.

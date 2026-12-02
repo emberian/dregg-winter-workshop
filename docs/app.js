@@ -2,6 +2,40 @@
   "use strict";
 
   const PROFILES = {
+    "now-faest": {
+      setup: "536.6 ms",
+      firstProve: "7.29 s",
+      warmProve: "7.67–7.89 s",
+      verify: "352–456 ms",
+      rss: "2,646 MiB",
+      totalBytes: 445587,
+      segments: [
+        { label: "VOLE-in-the-head (faest-128s, dedup)", bytes: 151341, color: "#34d399" },
+        { label: "400-bit WHIR-R0 Merkle Siblings", bytes: 142050, color: "#38bdf8" },
+        { label: "Ring71 / OuterLab Tail", bytes: 90776, color: "#a78bfa" },
+        { label: "WHIR-R0 Query Values + Salts", bytes: 41780, color: "#fbbf24" },
+        { label: "Collapsed Col & Inverse Evals", bytes: 10523, color: "#f472b6" },
+        { label: "Unified PIOP + WHIR Sumchecks", bytes: 8313, color: "#fb7185" },
+        { label: "Roots, Framing & 48 B MACs", bytes: 804, color: "#94a3b8" },
+      ],
+    },
+    "now-qrom": {
+      setup: "536.6 ms",
+      firstProve: "7.87 s",
+      warmProve: "7.41–7.59 s",
+      verify: "1,718–1,976 ms",
+      rss: "3,457 MiB",
+      totalBytes: 491919,
+      segments: [
+        { label: "VOLE-in-the-head (qrom-s, tau=14)", bytes: 199235, color: "#34d399" },
+        { label: "400-bit WHIR-R0 Merkle Siblings", bytes: 140450, color: "#38bdf8" },
+        { label: "Ring71 / OuterLab Tail", bytes: 90814, color: "#a78bfa" },
+        { label: "WHIR-R0 Query Values + Salts", bytes: 41780, color: "#fbbf24" },
+        { label: "Collapsed Col & Inverse Evals", bytes: 10523, color: "#f472b6" },
+        { label: "Unified PIOP + WHIR Sumchecks", bytes: 8313, color: "#fb7185" },
+        { label: "Roots, Framing & 48 B MACs", bytes: 804, color: "#94a3b8" },
+      ],
+    },
     "after-faest": {
       setup: "113.9 ms",
       firstProve: "11.50 s",
@@ -108,34 +142,34 @@
 
   const STAGES = {
     pan: {
-      title: "Stage 01 · panLang Frontend & Decidable PanSafe Check",
-      body: "Application logic (such as WebAuthn payload checks or message parsers) is written in CakeML's panLang. panSafeB statically verifies variable scoping, word shapes, and absence of dropped memory reads so pan_sound_strong requires zero assumption of a non-failing run.",
-      badges: ["PanSafe.lean", "PanCorrect.lean", "pan_sound_strong (0 sorry)"],
-      note: "Limit: PanSafe excludes globals (localisedProg) and shared memory; loops unroll to a static bound < 2^64.",
+      title: "Stage 01 · panLang Frontend, CallInline & PanSafe",
+      body: "Application logic is written in CakeML's panLang with parameterized entries, acyclic multi-function Call/DecCall inlining (CallInline.lean), and subword loads/stores (Subword.lean). panSafeB statically verifies variable scoping and word shapes so pan_sound_strong / pan_params_sound_strong require zero assumption of a non-failing run.",
+      badges: ["PanSafe.lean", "CallInline.lean", "Subword.lean", "pan_sound_strong (0 sorry)"],
+      note: "Limit: PanSafe excludes globals (localisedProg) and shared memory; loops carry per-loop static bounds < 2^64.",
     },
     crep: {
-      title: "Stage 02 · crepLang & RVSDG Region IR (gamma / theta)",
-      body: "Ports CakeML's pan_to_crep pass (pc_compile_correct, compile_prog_correct) and lowers structured control flow to single-entry, single-exit RVSDG Regions via lowerPanToRegion. No program counter or register-file fetch trace is emitted.",
-      badges: ["CompileProof.lean", "FragSem.lean", "ToRegion.lean", "ProcToRegion.lean"],
-      note: "Limit: Lean evaluators Pan.evaluate / Crep.evaluate are tested against HOL4 vectors, not yet proved equal to imported HOL4 panSem.",
+      title: "Stage 02 · crepLang, RVSDG Region.theta & O(1) TwistRam",
+      body: "Ports CakeML's pan_to_crep pass (compile_prog_correct) and lowers structured loops to Region.theta with per-loop tight bounds (up to 213.9x smaller on nested loops). TwistRam.twistRegion replaces O(ncells^2) memory mux trees with O(1) (live, isWrite, addr, val) event ports proved against Dsig.Piop.Twist.twist_identities_iff.",
+      badges: ["CompileProof.lean", "TwistRam.lean", "ToRegion.lean", "panzk-prove native_witness"],
+      note: "Limit: General .sexp System::wiring emission remains open; slice and zkTLS wirings are authored and falsifier-tested in Rust.",
     },
     desc: {
-      title: "Stage 03 · TurboSHAKE-Pinned Canonical dCBOR Descriptor",
-      body: "dsig-v2's proved compileRegion lowers the Region IR to a CanonicalDescriptor (16–512 rows, 11–270 gates + two 256-row byte/nibble LUTs on the word backend). panzk-emit writes the descriptor, honest witness, port map, and digest pin; panzk-prove verifies the pin and authors zero constraints.",
-      badges: ["panzk-emit --check", "panzk-prove", "pan_valid / compile_valid"],
-      note: "Guarantee: panzk-emit checks decode round-trip and every theorem hypothesis with proved decision procedures.",
+      title: "Stage 03 · Verified AngelicCert & PQ zkTLS 1.3 (panzk-zktls)",
+      body: "AngelicCert.lean + crates/panzk-zkvm/src/angelic_cert.rs ship Lean-verified U256AddGlue, U256ModWitnessGlue, overflow-guarded FarkasCertGlue (y_i < 2^16), and branchless MerkleVerifyGlue (@blake3/@sha256). On the same AppGlue + XOR-AND stack, crates/panzk-zktls (1,757 LOC) proves TLS 1.3 ChaCha20-Poly1305 HTTP/JSON oracle price quotes on 128-bit QROM ZkSpine (717 ms warm prove, 129 ms verify) and panzk-voleith.",
+      badges: ["AngelicCert.lean", "angelic_cert.rs", "panzk-zktls (1,757 LOC)", "0 hiding hits"],
+      note: "Guarantee: Falsifiers check wraparound forgery, forged Poly1305 tags, leaked Authorization headers, tampered prices, and wrong TLS 1.3 0x17 content type.",
     },
     hybrid: {
-      title: "Stage 04 · Binary VOLE + Prime WHIR + 3x128-bit MAC Link",
-      body: "For WebAuthn passkeys, binary glue + 3x SHA-256 (23,296 AND rows/block) + JSON suffix automaton run in VOLE-in-the-head, while P-256 ECDSA runs in hiding WHIR with cached IR and a staggered joint opening. Both halves share 768 interface bits bound by three 128-bit masked MACs derived after the VOLE commitment closes.",
-      badges: ["MacLink.lean", "ZkPasskeySound.lean", "128.06 QROM bits", "tests/hiding.rs"],
-      note: "Limit: Both Cargo and lean/lake-manifest.json now pin dsig-v2 @ 3752663 (421/421 lake build green); hiding verify_zk -> Sat refinement remains open.",
+      title: "Stage 04 · Sub-500 KB Passkey (VOLE + WHIR-R0 + Ring71 Tail)",
+      body: "Binary glue + 3x SHA-256 + JSON suffix automaton run in wire-deduplicated VOLE-in-the-head (151.3 KB faest-128s / 199.2 KB qrom-s tau=14), while P-256 ECDSA runs a unified linked sumcheck with ec_collapse/fk_collapse, 61-bit packing, 400-bit Merkle WHIR Round-0, and a Ring71/OuterLab tail (292.6–294.2 KB P-256), bound by three 128-bit masked MACs.",
+      badges: ["JointWhirP256.lean", "zk_passkey_ring71_tail_rbr_sound", "dsig-v2 @ 0e813d5", "444 / 492 KB"],
+      note: "Limit: Both Cargo and lean/lake-manifest.json pin dsig-v2 @ 0e813d5 (509/509 lake build green); Rust verify_zk / Ring71 tail refinement to Sat remains open.",
     },
     hol: {
-      title: "Stage 05 · Vendored HOL4 Articles & Lean OpenTheory Checker",
-      body: "Upstream CakeML panSem articles and their ancestors are vendored under articles/ and verified by an OpenTheory checker proved sound in lean/PanZk/HolMeta/. The target is to replace the Lean evaluator ports directly with the checked HOL4 definitions.",
-      badges: ["lean/PanZk/OpenTheory/", "lean/PanZk/HolMeta/", "articles/"],
-      note: "Status: OpenTheory kernel is proved sound; bridging checkText_sound models to Pan.evaluate is an explicit open milestone.",
+      title: "Stage 05 · HOL4 OpenTheory Kernel & CompilerBridge",
+      body: "HolMeta/CompilerBridge.lean (hol_panSem_entry_sound, hol_panSem_params_sound, hol_panSem_callInline_sound, hol_panSem_twistRam_binary_sound, hol_panSem_subword_twist_sound, hol_panSem_appGlue_witness_sound) connects any standard HOL model (M, R) satisfying PanEvaluateEquations M R (non-vacuous via StdBase) directly to every compiled Pancake construct, with LinkFastSem proving defineTypeOp closure soundness.",
+      badges: ["CompilerBridge.lean", "PanSemPort.lean", "LinkFastSem.lean", "BoolDefsTrue.lean"],
+      note: "Limit: Automatically instantiating a concrete PanSemRep directly from the linked min/bool/panSem OpenTheory article closure remains an explicit open milestone.",
     },
   };
 
@@ -173,6 +207,6 @@
     });
   });
 
-  renderProfile("after-faest");
+  renderProfile("now-faest");
   renderStage("pan");
 })();
