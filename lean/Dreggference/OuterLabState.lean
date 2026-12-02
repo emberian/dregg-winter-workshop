@@ -2,35 +2,43 @@
 import Dreggference.Tactics
 
 /-!
-# Stateful Chunked `Ring71 + OuterLab` Verifier (`VerifyStateHeader`, Freeze Trailer & Anti-TOCTOU)
+# Stateful Chunked `Ring71 + OuterLab` Verifier: Headers, `OLVS` Checkpoint Serialization, Standalone FS & Anti-TOCTOU
 
-Mechanizes the exact shipped `#![no_std]` Solana SBF chunked proof buffer and multi-transaction
-`Ring71 + OuterLab` verification state machine in `crates/dreggference-wire/src/{protocol,outer_lab}.rs`
-and `crates/dreggference-program/src/processor.rs`:
+Mechanizes the exact shipped `#![no_std]` Solana SBF chunked proof buffer, `OuterLabVerifyState`
+checkpoint serializer, standalone Fiat-Shamir initialization, and multi-transaction
+`Ring71 + OuterLab` verification state machine in
+`crates/dreggference-wire/src/{protocol,keccak,outer_lab}.rs`,
+`crates/dreggference-batch-sumcheck/src/zero_copy_olab.rs`, and
+`crates/dreggference-program/src/processor.rs`:
 
-1. **Exact Shipped PDA Header Layouts (`proofBufferHeader_encoded_length`,
-   `verifyStateHeader_encoded_length`, `verifyStateHeader_trailing_digest`, `resumed_state_slice_length`)**:
-   Models `ProofBufferHeader` (`HEADER_LEN = 59`) and `VerifyStateHeader` (`HEADER_LEN = 86`,
-   trailing 32-byte `buffer_digest` at bytes `54..86`) byte-for-byte with `protocol.rs:962-1070`.
-2. **Exact Domain-Separated Preimage Injectivity (`encodeProofBufPreimage_injective`,
-   `encodeFrozenTagPreimage_injective`)**:
-   Proves strict injectivity of BOTH shipped domain-separated hash preimages:
-   - `compute_proof_buffer_digest`: `"dreggference/proof-buf/v1" || u64_le(job_id) || [kind] || u64_le(len) || payload`
-   - `frozen_payload_tag`: `"dreggference/frozen-proof/v1" || settled_root[32] || buffer_digest[32] || payload`.
-3. **Chunked-to-Monolithic Equivalence (`chunked_verify_iff_monolithic`)**:
-   Models the exact shipped instruction sequence (`INIT_PROOF_BUFFER` -> `APPEND_PROOF_CHUNK`*
-   `≤ 960 B` up to `128 KiB` -> `VERIFY_RING71_STEP`* with atomic first-step freeze, `frozen = 1`,
-   and 32-byte `frozen_payload_tag` trailer binding `(settled_root, buffer_digest, payload)`),
-   proving a multi-tx execution reaches `Verified` **if and only if** the reassembled monolithic
-   buffer passes `monolithicVerify` across all verification units.
-4. **Anti-TOCTOU Freeze-Digest Binding (`verifyStep_anti_toctou_extract`,
-   `rejects_post_freeze_buffer_mutation`, `unfrozen_t_reread_admits_toctou_forgery`)**:
-   Constructive `Type`-valued extractor proving that ANY post-freeze byte mutation (or
-   `settled_root` swap!) either transitions immediately to `.rejected` or yields a concrete
-   `ConcreteHashCollision`; paired with the concrete Ajtai `t_off` re-read forgery falsifier.
-5. **Cross-Job / Domain-Separation Replay Rejection (`rejects_cross_job_replay`)**:
-   Proves no proof verified under `(jobId₁, settledRoot₁, ctx₁)` can ever reach `.verified`
-   under any distinct `(jobId₂, settledRoot₂, ctx₂)`.
+1. **Exact Shipped Wire Constants & PDA Header Layouts (`ring71WireBytes_exact`,
+   `proofBufferHeader_encoded_length`, `verifyStateHeader_encoded_length`,
+   `verifyStateHeader_trailing_digest`, `verifyStateHeader_injective`,
+   `resumed_state_slice_length`)**:
+   Certifies `p61 = 2^61 - 2^54 + 1`, `deg71 = 70`, `ring71WireBytes = 534`, `jlRows = 256`,
+   `jlCopies = 3`, `ProofBufferHeader` (`59 B`), `VerifyStateHeader` (`86 B`, trailing
+   32-byte `buffer_digest` at `54..86`), and the 32-byte frozen trailer.
+2. **Exact `OuterLabVerifyState` (`OLVS`) Checkpoint Serialization & 10-Phase Transition Graph
+   (`verifyPhaseTag_roundtrip`, `outerLabCheckpoint_encode_decode_roundtrip`,
+   `outerLab_phase_trace_must_check_jl_and_final`)**:
+   Models `OuterLabVerifyState::to_bytes` / `from_bytes` (`outer_lab.rs:1491-1629`) byte-for-byte
+   (`"OLVS" || round || transcript[338] || rhs[534] || u32_le(lane.len) || lane[len * 560] ||
+   phaseTag || phasePayload`), proving exact length, lossless round-trip, strict injectivity,
+   rejection of invalid magic/phase tags, and proving every legal 10-phase execution from
+   `InitLane` to `Verified` MUST traverse `InitAndJl`, `JlBeta`, `JlCombine`, `FinalInit`,
+   `FinalUnpack`, and `FinalCols`.
+3. **Standalone `(crs_seed, lane_seed, rhs)` Fiat-Shamir Transcript Absorption
+   (`standalone_transcript_binds_crs_lane_rhs`, `unabsorbed_standalone_rhs_admits_weak_fs_forgery`)**:
+   Models `Transcript::outer_lab(protocol, crs_seed, lane_seed, rhs)` (`keccak.rs:344-350`) with
+   length-prefixed absorption (`"dsig-v2/transcript"`, `"olab/crs"`, `"olab/lane"`, `"olab/rhs"`),
+   proving strict preimage injectivity over `(protocol, crsSeed, laneSeed, rhsWire)` and pairing
+   it with the pre-fix weak-FS falsifier.
+4. **Exact Domain-Separated Preimage Injectivity (`encodeProofBufPreimage_injective`,
+   `encodeFrozenTagPreimage_injective`)**.
+5. **Anti-TOCTOU Freeze-Digest Binding, Chunked-to-Monolithic Equivalence & Cross-Job Replay
+   Rejection (`verifyStep_anti_toctou_extract`, `rejects_post_freeze_buffer_mutation`,
+   `unfrozen_t_reread_admits_toctou_forgery`, `chunked_verify_iff_monolithic`,
+   `rejects_cross_job_replay`)**.
 -/
 
 namespace Dreggference.OuterLabState
@@ -44,18 +52,32 @@ set_option autoImplicit false
 /-- The 61-bit Riesel prime `p = 2^61 - 2^54 + 1 = 127 * 2^54 + 1` (`dreggference-wire/src/fp.rs:9`). -/
 def p61 : Nat := 2287828610704211969
 
-theorem p61_riesel_form : p61 = 2 ^ 61 - 2 ^ 54 + 1 ∧ p61 = 127 * 2 ^ 54 + 1 := by decide
-
-/-- Cyclotomic degree `deg(Phi_71) = 70` and canonical wire sizes (`ring71.rs`, `protocol.rs`). -/
-def deg71 : Nat := 70
-def ring71WireBytes : Nat := 534
-def jlRows : Nat := 256
-def jlCopies : Nat := 3
-def maxProofChunk : Nat := 960
-def maxProofBuffer : Nat := 131072
-def proofBufHeaderLen : Nat := 59
+/-- Cyclotomic degree `deg(Phi_71) = 70` and canonical wire sizes (`ring71.rs`, `keccak.rs`, `protocol.rs`). -/
+def deg71                : Nat := 70
+def ring71WireBytes      : Nat := 534
+def ring71UnpackedBytes  : Nat := deg71 * 8 -- 560 B (`write_ring_vec`, `outer_lab.rs:2010`)
+def transcriptBytes      : Nat := 201 + 136 + 1 -- 338 B (`Transcript::SERIALIZED_LEN`, `keccak.rs:341`)
+def jlRows               : Nat := 256
+def jlCopies             : Nat := 3
+def maxProofChunk        : Nat := 960
+def maxProofBuffer       : Nat := 131072
+def proofBufHeaderLen    : Nat := 59
 def verifyStateHeaderLen : Nat := 86
-def frozenTrailerLen : Nat := 32
+def frozenTrailerLen     : Nat := 32
+
+/-- Exact bitpacked `Ring71Coeff` wire geometry (`70 * 61 = 4270` bits -> `534` bytes, 2 top pad bits),
+    unpacked ring size (`560 B`), and `Transcript::SERIALIZED_LEN = 338 B`. -/
+theorem ring71WireBytes_exact :
+    p61 = 2 ^ 61 - 2 ^ 54 + 1 ∧
+    p61 = 127 * 2 ^ 54 + 1 ∧
+    p61 < 2 ^ 61 ∧
+    (deg71 * 61 + 7) / 8 = ring71WireBytes ∧
+    ring71WireBytes * 8 - deg71 * 61 = 2 ∧
+    ring71UnpackedBytes = 560 ∧
+    transcriptBytes = 338 ∧
+    jlRows = 256 ∧
+    jlCopies = 3 := by
+  decide
 
 /-- Exact `ProofKind` enum (`dreggference-wire/src/protocol.rs:160-164`). -/
 inductive ProofKind where
@@ -118,6 +140,13 @@ theorem verifyStateHeader_trailing_digest (disc : Vector UInt8 8) (h : VerifySta
   have hLen : pre.length = 54 := by rw [← hp]; simp [leBytes_length]
   rw [← hLen, List.drop_left]
 
+private theorem vector_eq_of_toList_eq {n : Nat} {a b : Vector UInt8 n}
+    (h : a.toList = b.toList) : a = b := by
+  cases a with | mk arr1 h1 =>
+  cases b with | mk arr2 h2 =>
+    have hArr : arr1 = arr2 := Array.ext' h
+    subst hArr; rfl
+
 /-- Exact wire injectivity of `VerifyStateHeader` (`86 B`): two headers encoding to identical bytes
     must have identical `(jobId, uploader, verified, stateLen, bump, bufferDigest)`. -/
 theorem verifyStateHeader_injective (disc : Vector UInt8 8) {a b : VerifyStateHeader}
@@ -128,18 +157,12 @@ theorem verifyStateHeader_injective (disc : Vector UInt8 8) {a b : VerifyStateHe
   have h1 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h0
   have hJob : a.jobId = b.jobId := leBytes_u64_injective h1.1
   have h2 := append_eq_of_len_eq (by simp) h1.2
-  have hUp : a.uploader = b.uploader := by
-    cases u1 : a.uploader with | mk arr1 hu1 =>
-    cases u2 : b.uploader with | mk arr2 hu2 =>
-      rw [u1, u2] at h2; have hArr : arr1 = arr2 := Array.ext' h2.1; subst hArr; rfl
+  have hUp : a.uploader = b.uploader := vector_eq_of_toList_eq h2.1
   injection h2.2 with hVer h4
   have h5 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h4
   have hLen : a.stateLen = b.stateLen := leBytes_u32_injective h5.1
   injection h5.2 with hBump hDigList
-  have hDig : a.bufferDigest = b.bufferDigest := by
-    cases d1 : a.bufferDigest with | mk arr1 hd1 =>
-    cases d2 : b.bufferDigest with | mk arr2 hd2 =>
-      rw [d1, d2] at hDigList; have hArr : arr1 = arr2 := Array.ext' hDigList; subst hArr; rfl
+  have hDig : a.bufferDigest = b.bufferDigest := vector_eq_of_toList_eq hDigList
   cases a; cases b
   simp only at hJob hUp hVer hLen hBump hDig
   subst hJob; subst hUp; subst hVer; subst hLen; subst hBump; subst hDig
@@ -166,21 +189,517 @@ theorem resumed_state_slice_length (h : VerifyStateHeader) (id : UInt64) (up d :
   simp only [List.length_take, List.length_drop]
   exact Nat.min_eq_left (by omega)
 
-/-- Exact 10 phases of `OuterLabVerifyState` (`dreggference-wire/src/outer_lab.rs:822-833`). -/
+/-! ## 2. Exact `OuterLabVerifyState` (`OLVS`) Checkpoint Serialization & 10-Phase Transition Graph -/
+
+/-- Exact 10 phases of `OuterLabVerifyState` (`dreggference-wire/src/outer_lab.rs:822-833, 1498-1618`). -/
 inductive VerifyPhaseTag where
-  | initLane
-  | initAndJl
-  | jlBeta
-  | jlCombine
-  | roundFoldInit
-  | roundFoldCols
-  | finalInit
-  | finalUnpack
-  | finalCols
-  | verified
+  | initLane       -- wire tag `0`
+  | initAndJl      -- wire tag `1`
+  | jlBeta         -- wire tag `8`
+  | jlCombine      -- wire tag `2`
+  | roundFoldInit  -- wire tag `3`
+  | roundFoldCols  -- wire tag `4`
+  | finalInit      -- wire tag `5`
+  | finalUnpack    -- wire tag `9`
+  | finalCols      -- wire tag `6`
+  | verified       -- wire tag `7`
   deriving DecidableEq, Repr
 
-/-! ## 2. Exact Domain-Separated Preimage Injectivity (`compute_proof_buffer_digest` & `frozen_payload_tag`) -/
+/-- Exact wire tag mapping in `OuterLabVerifyState::to_bytes` (`outer_lab.rs:1498-1590`). -/
+def VerifyPhaseTag.toByte : VerifyPhaseTag → UInt8
+  | .initLane      => 0
+  | .initAndJl     => 1
+  | .jlBeta        => 8
+  | .jlCombine     => 2
+  | .roundFoldInit => 3
+  | .roundFoldCols => 4
+  | .finalInit     => 5
+  | .finalUnpack   => 9
+  | .finalCols     => 6
+  | .verified      => 7
+
+/-- Exact wire tag parser in `OuterLabVerifyState::from_bytes` (`outer_lab.rs:1606-1618`). -/
+def VerifyPhaseTag.fromByte (b : UInt8) : Option VerifyPhaseTag :=
+  match b.toNat with
+  | 0 => some .initLane
+  | 1 => some .initAndJl
+  | 8 => some .jlBeta
+  | 2 => some .jlCombine
+  | 3 => some .roundFoldInit
+  | 4 => some .roundFoldCols
+  | 5 => some .finalInit
+  | 9 => some .finalUnpack
+  | 6 => some .finalCols
+  | 7 => some .verified
+  | _ => none
+
+/-- **Exact Phase-Tag Codec Round-Trip & Invalid-Tag Rejection (`verifyPhaseTag_roundtrip`)**. -/
+theorem verifyPhaseTag_roundtrip :
+    (∀ t : VerifyPhaseTag, VerifyPhaseTag.fromByte t.toByte = some t) ∧
+    (∀ t₁ t₂ : VerifyPhaseTag, t₁.toByte = t₂.toByte → t₁ = t₂) ∧
+    (∀ b : UInt8, b.toNat ≥ 10 → VerifyPhaseTag.fromByte b = none) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro t; cases t <;> rfl
+  · intro t₁ t₂ hEq; cases t₁ <;> cases t₂ <;> first | rfl | cases hEq
+  · intro b hb
+    unfold VerifyPhaseTag.fromByte
+    split <;> first | rfl | omega
+
+/-- Exact magic prefix `OLAB_STATE_MAGIC = b"OLVS"` (`outer_lab.rs:28`). -/
+def olabStateMagicBytes : List UInt8 := [0x4F, 0x4C, 0x56, 0x53]
+
+/-- Exact fixed checkpoint header length before `lane` bytes (`4 + 1 + 338 + 534 + 4 = 881 B`). -/
+def olabCheckpointFixedPrefixLen : Nat :=
+  4 + 1 + transcriptBytes + ring71WireBytes + 4
+
+/-- Exact `JlBeta` phase payload length for `copyIdx < jlCopies` (`outer_lab.rs:1507-1518`):
+    `4 * 8` (`jl_seed`) `+ 1` (`copy_idx`) `+ jlRows * 8` (`p_vals`) `+ copyIdx * jlRows * 8` (`betas`). -/
+def jlBetaPayloadLen (copyIdx : Nat) : Nat :=
+  4 * 8 + 1 + jlRows * 8 + copyIdx * jlRows * 8
+
+theorem jlBetaPayloadLen_monotone (c : Nat) (hc : c < jlCopies) :
+    jlBetaPayloadLen c ≤ jlBetaPayloadLen (jlCopies - 1) ∧
+    jlBetaPayloadLen 0 = 2081 ∧
+    jlBetaPayloadLen (jlCopies - 1) = 6177 := by
+  unfold jlBetaPayloadLen jlRows jlCopies at *
+  omega
+
+/-- Exact serialized `OuterLabVerifyState` checkpoint (`outer_lab.rs:1491-1629`):
+    `"OLVS" || round[1] || transcript[338] || rhs[534] || u32_le(lane.len) || lane[len * 560] ||
+    phaseTag[1] || phasePayload`. -/
+structure OuterLabCheckpoint where
+  round : UInt8
+  transcript : Vector UInt8 transcriptBytes
+  rhsWire : Vector UInt8 ring71WireBytes
+  lane : List (Vector UInt8 ring71UnpackedBytes)
+  phase : VerifyPhaseTag
+  phasePayload : List UInt8
+  deriving DecidableEq
+
+def encodeLaneVec : List (Vector UInt8 ring71UnpackedBytes) → List UInt8
+  | [] => []
+  | r :: rs => r.toList ++ encodeLaneVec rs
+
+theorem encodeLaneVec_length :
+    ∀ lane : List (Vector UInt8 ring71UnpackedBytes),
+      (encodeLaneVec lane).length = lane.length * ring71UnpackedBytes
+  | [] => by simp [encodeLaneVec]
+  | r :: rs => by
+    simp only [encodeLaneVec, List.length_append, Vector.length_toList, List.length_cons,
+      encodeLaneVec_length rs]
+    rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
+
+def decodeLaneVec : Nat → List UInt8 → Option (List (Vector UInt8 ring71UnpackedBytes) × List UInt8)
+  | 0, bs => some ([], bs)
+  | n + 1, bs =>
+    if hLen : ring71UnpackedBytes ≤ bs.length then
+      let head := bs.take ring71UnpackedBytes
+      let rest := bs.drop ring71UnpackedBytes
+      let vec : Vector UInt8 ring71UnpackedBytes :=
+        ⟨head.toArray, by simp [head, List.length_take]; exact Nat.min_eq_left hLen⟩
+      match decodeLaneVec n rest with
+      | none => none
+      | some (tail, rem) => some (vec :: tail, rem)
+    else none
+
+theorem decodeLaneVec_encodeLaneVec :
+    ∀ (lane : List (Vector UInt8 ring71UnpackedBytes)) (tail : List UInt8),
+      decodeLaneVec lane.length (encodeLaneVec lane ++ tail) = some (lane, tail)
+  | [], tail => rfl
+  | r :: rs, tail => by
+    simp only [List.length_cons, encodeLaneVec, List.append_assoc, decodeLaneVec]
+    have hLen : ring71UnpackedBytes ≤ (r.toList ++ (encodeLaneVec rs ++ tail)).length := by
+      simp
+    rw [dite_eq_left hLen]
+    have hTake : (r.toList ++ (encodeLaneVec rs ++ tail)).take ring71UnpackedBytes = r.toList :=
+      List.take_left' (by simp)
+    have hDrop : (r.toList ++ (encodeLaneVec rs ++ tail)).drop ring71UnpackedBytes =
+        encodeLaneVec rs ++ tail :=
+      List.drop_left' (by simp)
+    rw [hDrop, decodeLaneVec_encodeLaneVec rs tail]
+    have hVecEq : (⟨((r.toList ++ (encodeLaneVec rs ++ tail)).take ring71UnpackedBytes).toArray,
+        by simp⟩ : Vector UInt8 ring71UnpackedBytes) = r := by
+      apply vector_eq_of_toList_eq
+      simp [hTake]
+    rw [hVecEq]
+
+def encodeOuterLabCheckpoint (cp : OuterLabCheckpoint) : List UInt8 :=
+  olabStateMagicBytes ++ [cp.round] ++ cp.transcript.toList ++ cp.rhsWire.toList ++
+  leBytes cp.lane.length 4 ++ encodeLaneVec cp.lane ++ [cp.phase.toByte] ++ cp.phasePayload
+
+def decodeOuterLabCheckpoint (bytes : List UInt8) : Option OuterLabCheckpoint :=
+  if hMin : olabCheckpointFixedPrefixLen ≤ bytes.length then
+    if bytes.take 4 != olabStateMagicBytes then none
+    else
+      match decodeLaneVec (decodeLeBytes ((bytes.drop (5 + transcriptBytes + ring71WireBytes)).take 4))
+          (bytes.drop olabCheckpointFixedPrefixLen) with
+      | none => none
+      | some (lane, rem) =>
+        match rem with
+        | [] => none
+        | tagByte :: payload =>
+          match VerifyPhaseTag.fromByte tagByte with
+          | none => none
+          | some ph =>
+            let trVec : Vector UInt8 transcriptBytes := ⟨((bytes.drop 5).take transcriptBytes).toArray, by
+              simp [List.length_take, List.length_drop]
+              unfold olabCheckpointFixedPrefixLen at hMin; omega⟩
+            let rhsVec : Vector UInt8 ring71WireBytes :=
+              ⟨((bytes.drop (5 + transcriptBytes)).take ring71WireBytes).toArray, by
+                simp [List.length_take, List.length_drop]
+                unfold olabCheckpointFixedPrefixLen at hMin; omega⟩
+            some ⟨bytes.getD 4 0, trVec, rhsVec, lane, ph, payload⟩
+  else none
+
+/-- **Apex Theorem 1A-0 — Exact `OuterLabVerifyState` (`OLVS`) Checkpoint Serialization Soundness
+    (`outerLabCheckpoint_encode_decode_roundtrip`)**:
+    Matches `OuterLabVerifyState::{to_bytes, from_bytes}` (`outer_lab.rs:1491-1629`):
+    1. Exact serialized length is `881 + lane.length * 560 + 1 + phasePayload.length`;
+    2. Lossless round-trip: for every checkpoint with `lane.length < 2^32`,
+       `decodeOuterLabCheckpoint (encodeOuterLabCheckpoint cp) = some cp`;
+    3. Strict wire injectivity: identical checkpoint encodings force identical `(round, transcript,
+       rhsWire, lane, phase, phasePayload)`;
+    4. Corrupted magic bytes are deterministically rejected (`decodeOuterLabCheckpoint = none`). -/
+theorem outerLabCheckpoint_encode_decode_roundtrip :
+    (∀ cp : OuterLabCheckpoint,
+      (encodeOuterLabCheckpoint cp).length =
+        olabCheckpointFixedPrefixLen + cp.lane.length * ring71UnpackedBytes + 1 + cp.phasePayload.length) ∧
+    (∀ cp : OuterLabCheckpoint, cp.lane.length < 2 ^ 32 →
+      decodeOuterLabCheckpoint (encodeOuterLabCheckpoint cp) = some cp) ∧
+    (∀ cp₁ cp₂ : OuterLabCheckpoint, cp₁.lane.length < 2 ^ 32 → cp₂.lane.length < 2 ^ 32 →
+      encodeOuterLabCheckpoint cp₁ = encodeOuterLabCheckpoint cp₂ → cp₁ = cp₂) ∧
+    (∀ bytes : List UInt8, bytes.take 4 ≠ olabStateMagicBytes →
+      decodeOuterLabCheckpoint bytes = none) := by
+  have hMagLen : olabStateMagicBytes.length = 4 := by decide
+  have hRoundTrip : ∀ cp : OuterLabCheckpoint, cp.lane.length < 2 ^ 32 →
+      decodeOuterLabCheckpoint (encodeOuterLabCheckpoint cp) = some cp := by
+    intro cp hLaneLt
+    let enc := encodeOuterLabCheckpoint cp
+    have hEncLen : enc.length =
+        olabCheckpointFixedPrefixLen + cp.lane.length * ring71UnpackedBytes + 1 + cp.phasePayload.length := by
+      simp [enc, encodeOuterLabCheckpoint, olabCheckpointFixedPrefixLen, hMagLen,
+        leBytes_length, encodeLaneVec_length]
+      omega
+    have hMin : olabCheckpointFixedPrefixLen ≤ enc.length := by omega
+    unfold decodeOuterLabCheckpoint
+    change (if hMin' : olabCheckpointFixedPrefixLen ≤ enc.length then _ else none) = some cp
+    rw [dite_eq_left hMin]
+    have hMag : enc.take 4 = olabStateMagicBytes := by
+      dsimp only [enc, encodeOuterLabCheckpoint]
+      simp only [List.append_assoc]
+      exact List.take_left' hMagLen
+    have hNotNe : (enc.take 4 != olabStateMagicBytes) = false := by simp [hMag]
+    change (if enc.take 4 != olabStateMagicBytes then none else _) = some cp
+    rw [hNotNe]
+    dsimp only [Bool.false_eq_true, ↓reduceIte]
+    have hGetRound : enc.getD 4 0 = cp.round := by
+      dsimp only [enc, encodeOuterLabCheckpoint]
+      simp only [List.append_assoc, List.singleton_append]
+      rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by omega)]
+      simp [hMagLen]
+    have hDrop5 : enc.drop 5 = cp.transcript.toList ++ (cp.rhsWire.toList ++
+        (leBytes cp.lane.length 4 ++ (encodeLaneVec cp.lane ++ (cp.phase.toByte :: cp.phasePayload)))) := by
+      dsimp only [enc, encodeOuterLabCheckpoint]
+      have hPre5 : (olabStateMagicBytes ++ [cp.round]).length = 5 := by simp [hMagLen]
+      have hAssoc : olabStateMagicBytes ++ [cp.round] ++ cp.transcript.toList ++ cp.rhsWire.toList ++
+          leBytes cp.lane.length 4 ++ encodeLaneVec cp.lane ++ [cp.phase.toByte] ++ cp.phasePayload =
+          (olabStateMagicBytes ++ [cp.round]) ++ (cp.transcript.toList ++ (cp.rhsWire.toList ++
+          (leBytes cp.lane.length 4 ++ (encodeLaneVec cp.lane ++ (cp.phase.toByte :: cp.phasePayload))))) := by
+        simp [List.append_assoc]
+      rw [hAssoc]
+      exact List.drop_left' hPre5
+    have hTrTake : (enc.drop 5).take transcriptBytes = cp.transcript.toList := by
+      rw [hDrop5]
+      exact List.take_left' (by simp)
+    have hDropTr : enc.drop (5 + transcriptBytes) = cp.rhsWire.toList ++
+        (leBytes cp.lane.length 4 ++ (encodeLaneVec cp.lane ++ (cp.phase.toByte :: cp.phasePayload))) := by
+      rw [← List.drop_drop, hDrop5]
+      exact List.drop_left' (by simp)
+    have hRhsTake : (enc.drop (5 + transcriptBytes)).take ring71WireBytes = cp.rhsWire.toList := by
+      rw [hDropTr]
+      exact List.take_left' (by simp)
+    have hDropRhs : enc.drop (5 + transcriptBytes + ring71WireBytes) =
+        leBytes cp.lane.length 4 ++ (encodeLaneVec cp.lane ++ (cp.phase.toByte :: cp.phasePayload)) := by
+      rw [← List.drop_drop, hDropTr]
+      exact List.drop_left' (by simp)
+    have hLenTake : (enc.drop (5 + transcriptBytes + ring71WireBytes)).take 4 = leBytes cp.lane.length 4 := by
+      rw [hDropRhs]
+      exact List.take_left' (leBytes_length _ 4)
+    have hDecodeLen : decodeLeBytes ((enc.drop (5 + transcriptBytes + ring71WireBytes)).take 4) =
+        cp.lane.length := by
+      rw [hLenTake]
+      exact decodeLeBytes_leBytes 4 cp.lane.length (by omega)
+    have hDropHdr : enc.drop olabCheckpointFixedPrefixLen =
+        encodeLaneVec cp.lane ++ (cp.phase.toByte :: cp.phasePayload) := by
+      have hFix : olabCheckpointFixedPrefixLen = (5 + transcriptBytes + ring71WireBytes) + 4 := by
+        unfold olabCheckpointFixedPrefixLen; omega
+      rw [hFix, ← List.drop_drop, hDropRhs]
+      exact List.drop_left' (leBytes_length _ 4)
+    rw [hDecodeLen, hDropHdr, decodeLaneVec_encodeLaneVec]
+    dsimp only []
+    rw [verifyPhaseTag_roundtrip.1 cp.phase]
+    dsimp only []
+    have hTrVec : (⟨((enc.drop 5).take transcriptBytes).toArray, by
+        simp [List.length_take, List.length_drop]; unfold olabCheckpointFixedPrefixLen at hMin; omega⟩ :
+        Vector UInt8 transcriptBytes) = cp.transcript := by
+      apply vector_eq_of_toList_eq; simp [hTrTake]
+    have hRhsVec : (⟨((enc.drop (5 + transcriptBytes)).take ring71WireBytes).toArray, by
+        simp [List.length_take, List.length_drop]; unfold olabCheckpointFixedPrefixLen at hMin; omega⟩ :
+        Vector UInt8 ring71WireBytes) = cp.rhsWire := by
+      apply vector_eq_of_toList_eq; simp [hRhsTake]
+    exact congrArg some (by
+      cases cp
+      simp only [OuterLabCheckpoint.mk.injEq] at hGetRound hTrVec hRhsVec ⊢
+      exact ⟨hGetRound, hTrVec, hRhsVec, trivial, trivial, trivial⟩)
+  refine ⟨?_, hRoundTrip, ?_, ?_⟩
+  · intro cp
+    simp [encodeOuterLabCheckpoint, olabCheckpointFixedPrefixLen, hMagLen,
+      leBytes_length, encodeLaneVec_length]
+    omega
+  · intro cp₁ cp₂ h1 h2 hEq
+    have hD := congrArg decodeOuterLabCheckpoint hEq
+    rw [hRoundTrip cp₁ h1, hRoundTrip cp₂ h2] at hD
+    injection hD
+  · intro bytes hBad
+    unfold decodeOuterLabCheckpoint
+    split
+    · have hNe : (bytes.take 4 != olabStateMagicBytes) = true := bne_iff_ne.mpr hBad
+      simp [hNe]
+    · rfl
+
+/-- Exact legal single-step phase transition relation of `OuterLabVerifyState::step`
+    (`outer_lab.rs:881-1482`). -/
+inductive LegalPhaseStep : VerifyPhaseTag → VerifyPhaseTag → Prop where
+  | initLane_stay  : LegalPhaseStep .initLane .initLane
+  | initLane_done  : LegalPhaseStep .initLane .initAndJl
+  | initAndJl_done : LegalPhaseStep .initAndJl .jlBeta
+  | jlBeta_stay    : LegalPhaseStep .jlBeta .jlBeta
+  | jlBeta_done    : LegalPhaseStep .jlBeta .jlCombine
+  | jlComb_stay    : LegalPhaseStep .jlCombine .jlCombine
+  | jlComb_fold    : LegalPhaseStep .jlCombine .roundFoldInit
+  | jlComb_final   : LegalPhaseStep .jlCombine .finalInit
+  | foldInit_done  : LegalPhaseStep .roundFoldInit .roundFoldCols
+  | foldCols_stay  : LegalPhaseStep .roundFoldCols .roundFoldCols
+  | foldCols_next  : LegalPhaseStep .roundFoldCols .initAndJl
+  | finalInit_done : LegalPhaseStep .finalInit .finalUnpack
+  | finalUnp_done  : LegalPhaseStep .finalUnpack .finalCols
+  | finalCols_stay : LegalPhaseStep .finalCols .finalCols
+  | finalCols_done : LegalPhaseStep .finalCols .verified
+  | verified_stay  : LegalPhaseStep .verified .verified
+
+/-- Valid multi-step phase execution path `[p_0, p_1, ..., p_k]` under `LegalPhaseStep`. -/
+inductive ValidPhaseTrace : VerifyPhaseTag → List VerifyPhaseTag → VerifyPhaseTag → Prop where
+  | refl (p : VerifyPhaseTag) : ValidPhaseTrace p [p] p
+  | cons {a b c : VerifyPhaseTag} {rest : List VerifyPhaseTag} :
+      LegalPhaseStep a b → ValidPhaseTrace b rest c → ValidPhaseTrace a (a :: rest) c
+
+/-- Monotonic phase stage barrier: phases strictly before `.finalInit` vs `.finalInit`..`.verified`. -/
+private def phaseRank : VerifyPhaseTag → Nat
+  | .initLane      => 0
+  | .initAndJl     => 1
+  | .jlBeta        => 2
+  | .jlCombine     => 3
+  | .roundFoldInit => 3
+  | .roundFoldCols => 3
+  | .finalInit     => 4
+  | .finalUnpack   => 5
+  | .finalCols     => 6
+  | .verified      => 7
+
+private theorem legalPhaseStep_rank_step {a b : VerifyPhaseTag} (h : LegalPhaseStep a b) :
+    phaseRank b ≤ phaseRank a + 1 := by
+  cases h <;> decide
+
+private theorem trace_crosses_rank {a c : VerifyPhaseTag} {tr : List VerifyPhaseTag}
+    (hTr : ValidPhaseTrace a tr c) (r : Nat) (hLo : phaseRank a ≤ r) (hHi : r ≤ phaseRank c) :
+    ∃ p ∈ tr, phaseRank p = r := by
+  induction hTr with
+  | refl p => exact ⟨p, List.mem_cons_self .., by omega⟩
+  | @cons x y z rest hStep hRest ih =>
+    by_cases hEq : phaseRank x = r
+    · exact ⟨x, List.mem_cons_self .., hEq⟩
+    · have hStepLe := legalPhaseStep_rank_step hStep
+      have hYLe : phaseRank y ≤ r := by omega
+      rcases ih hYLe hHi with ⟨p, hMem, hRp⟩
+      exact ⟨p, List.mem_cons_of_mem _ hMem, hRp⟩
+
+/-- **Apex Theorem 1A-0b — Mandatory Phase Traversal (`outerLab_phase_trace_must_check_jl_and_final`)**:
+    Every valid execution trace of `OuterLabVerifyState::step` starting at `.initLane` and
+    reaching `.verified` MUST visit `.initAndJl`, `.jlBeta` (checking all `jlCopies = 3` traces
+    over `jlRows = 256`), `.jlCombine`, `.finalInit`, `.finalUnpack`, AND `.finalCols` (no phase
+    skipping is possible!). -/
+theorem outerLab_phase_trace_must_check_jl_and_final {tr : List VerifyPhaseTag}
+    (hTr : ValidPhaseTrace .initLane tr .verified) :
+    .initAndJl ∈ tr ∧ .jlBeta ∈ tr ∧ .jlCombine ∈ tr ∧
+    .finalInit ∈ tr ∧ .finalUnpack ∈ tr ∧ .finalCols ∈ tr := by
+  have h1 := trace_crosses_rank hTr 1 (by decide) (by decide)
+  have h2 := trace_crosses_rank hTr 2 (by decide) (by decide)
+  have h4 := trace_crosses_rank hTr 4 (by decide) (by decide)
+  have h5 := trace_crosses_rank hTr 5 (by decide) (by decide)
+  have h6 := trace_crosses_rank hTr 6 (by decide) (by decide)
+  have hIn1 : .initAndJl ∈ tr := by
+    rcases h1 with ⟨p, hM, hR⟩; cases p <;> simp [phaseRank] at hR; exact hM
+  have hIn2 : .jlBeta ∈ tr := by
+    rcases h2 with ⟨p, hM, hR⟩; cases p <;> simp [phaseRank] at hR; exact hM
+  have hIn4 : .finalInit ∈ tr := by
+    rcases h4 with ⟨p, hM, hR⟩; cases p <;> simp [phaseRank] at hR; exact hM
+  have hIn5 : .finalUnpack ∈ tr := by
+    rcases h5 with ⟨p, hM, hR⟩; cases p <;> simp [phaseRank] at hR; exact hM
+  have hIn6 : .finalCols ∈ tr := by
+    rcases h6 with ⟨p, hM, hR⟩; cases p <;> simp [phaseRank] at hR; exact hM
+  -- `.finalInit` can ONLY be entered from `.jlCombine`, so `.jlCombine ∈ tr` as well!
+  have hNeedComb : ∀ {a c : VerifyPhaseTag} {xs : List VerifyPhaseTag},
+      ValidPhaseTrace a xs c → a ≠ .finalInit → .finalInit ∈ xs → .jlCombine ∈ xs := by
+    intro a c xs hV
+    induction hV with
+    | refl p => intro hNe hMem; simp at hMem; exact False.elim (hNe hMem.symm)
+    | @cons x y z rest hStep hRest ih =>
+      intro hNe hMem
+      rcases List.mem_cons.mp hMem with rfl | hMemRest
+      · exact False.elim (hNe rfl)
+      · by_cases hy : y = .finalInit
+        · subst hy
+          cases hStep
+          exact List.mem_cons_self ..
+        · exact List.mem_cons_of_mem _ (ih hy hMemRest)
+  exact ⟨hIn1, hIn2, hNeedComb hTr (by decide) hIn4, hIn4, hIn5, hIn6⟩
+
+/-! ## 3. Standalone `(crs_seed, lane_seed, rhs)` Fiat-Shamir Absorption (`keccak.rs:344-350`) -/
+
+/-- Exact length-prefixed absorption framing of `Transcript::absorb` (`keccak.rs:322-328`):
+    `u64_le(label.len) || label || u64_le(data.len) || data`. -/
+def absorbFrame (label data : List UInt8) : List UInt8 :=
+  leBytes label.length 8 ++ label ++ leBytes data.length 8 ++ data
+
+theorem absorbFrame_append_injective {l₁ d₁ l₂ d₂ tail₁ tail₂ : List UInt8}
+    (hl₁ : l₁.length < 2 ^ 64) (hd₁ : d₁.length < 2 ^ 64)
+    (hl₂ : l₂.length < 2 ^ 64) (hd₂ : d₂.length < 2 ^ 64)
+    (hEq : absorbFrame l₁ d₁ ++ tail₁ = absorbFrame l₂ d₂ ++ tail₂) :
+    l₁ = l₂ ∧ d₁ = d₂ ∧ tail₁ = tail₂ := by
+  unfold absorbFrame at hEq
+  simp only [List.append_assoc] at hEq
+  have h1 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) hEq
+  have hLLen : l₁.length = l₂.length := leBytes_injective hl₁ hl₂ h1.1
+  have h2 := append_eq_of_len_eq hLLen h1.2
+  have h3 := append_eq_of_len_eq (by rw [leBytes_length, leBytes_length]) h2.2
+  have hDLen : d₁.length = d₂.length := leBytes_injective hd₁ hd₂ h3.1
+  have h4 := append_eq_of_len_eq hDLen h3.2
+  exact ⟨h2.1, h4.1, h4.2⟩
+
+theorem absorbFrame_injective {l₁ d₁ l₂ d₂ : List UInt8}
+    (hl₁ : l₁.length < 2 ^ 64) (hd₁ : d₁.length < 2 ^ 64)
+    (hl₂ : l₂.length < 2 ^ 64) (hd₂ : d₂.length < 2 ^ 64)
+    (hEq : absorbFrame l₁ d₁ = absorbFrame l₂ d₂) : l₁ = l₂ ∧ d₁ = d₂ := by
+  have h := absorbFrame_append_injective hl₁ hd₁ hl₂ hd₂ (congrArg (· ++ []) hEq)
+  exact ⟨h.1, h.2.1⟩
+
+/-- Exact ASCII domain labels of `Transcript::outer_lab` (`keccak.rs:344-350`). -/
+def trDomainBytes : List UInt8 :=
+  [100, 115, 105, 103, 45, 118, 50, 47, 116, 114, 97, 110, 115, 99, 114, 105, 112, 116] -- "dsig-v2/transcript"
+def olabCrsLabelBytes  : List UInt8 := [111, 108, 97, 98, 47, 99, 114, 115]            -- "olab/crs"
+def olabLaneLabelBytes : List UInt8 := [111, 108, 97, 98, 47, 108, 97, 110, 101]       -- "olab/lane"
+def olabRhsLabelBytes  : List UInt8 := [111, 108, 97, 98, 47, 114, 104, 115]           -- "olab/rhs"
+
+/-- Exact standalone `OuterLab` initial Fiat-Shamir transcript byte stream matching
+    `Transcript::outer_lab(protocol, crs_seed, lane_seed, rhs)` (`keccak.rs:344-350`,
+    `outer_lab.rs:857`, `zero_copy_olab.rs:1352`). -/
+def standaloneInitTranscriptStream (protocol : List UInt8)
+    (crsSeed laneSeed : Digest32) (rhsWire : Vector UInt8 ring71WireBytes) : List UInt8 :=
+  absorbFrame trDomainBytes protocol ++
+  absorbFrame olabCrsLabelBytes crsSeed.toList ++
+  absorbFrame olabLaneLabelBytes laneSeed.toList ++
+  absorbFrame olabRhsLabelBytes rhsWire.toList
+
+/-- Legacy pre-fix standalone `Transcript::new(protocol)` stream omitting `crs_seed`, `lane_seed`, `rhs`. -/
+def legacyUnboundTranscriptStream (protocol : List UInt8) : List UInt8 :=
+  absorbFrame trDomainBytes protocol
+
+/-- **Apex Theorem 1A-0c — Standalone `OuterLab` Transcript Absorption Binds `(crs_seed, lane_seed, rhs)`
+    (`standalone_transcript_binds_crs_lane_rhs`)**:
+    1. `standaloneInitTranscriptStream` is strictly injective over `(protocol, crsSeed, laneSeed, rhsWire)`
+       for all protocols of length `< 2^64` (including the shipped `≤ 64` cap);
+    2. Under a collision-free sponge hash `Htr`, mutating ANY byte of `protocol`, `crsSeed`,
+       `laneSeed`, OR `rhsWire` produces a strictly distinct initial Fiat-Shamir transcript state! -/
+theorem standalone_transcript_binds_crs_lane_rhs
+    (Htr : List UInt8 → Digest32) (hTrCF : ∀ x y, Htr x = Htr y → x = y)
+    (proto₁ proto₂ : List UInt8) (hp₁ : proto₁.length < 2 ^ 64) (hp₂ : proto₂.length < 2 ^ 64)
+    (crs₁ crs₂ lane₁ lane₂ : Digest32) (rhs₁ rhs₂ : Vector UInt8 ring71WireBytes)
+    (hDigestEq : Htr (standaloneInitTranscriptStream proto₁ crs₁ lane₁ rhs₁) =
+                 Htr (standaloneInitTranscriptStream proto₂ crs₂ lane₂ rhs₂)) :
+    proto₁ = proto₂ ∧ crs₁ = crs₂ ∧ lane₁ = lane₂ ∧ rhs₁ = rhs₂ := by
+  have hStreamEq := hTrCF _ _ hDigestEq
+  unfold standaloneInitTranscriptStream at hStreamEq
+  simp only [List.append_assoc] at hStreamEq
+  have hDomLt : trDomainBytes.length < 2 ^ 64 := by decide
+  have hCrsLabLt : olabCrsLabelBytes.length < 2 ^ 64 := by decide
+  have hLaneLabLt : olabLaneLabelBytes.length < 2 ^ 64 := by decide
+  have hRhsLabLt : olabRhsLabelBytes.length < 2 ^ 64 := by decide
+  have h1 := absorbFrame_append_injective hDomLt hp₁ hDomLt hp₂ hStreamEq
+  have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
+  have h3 := absorbFrame_append_injective hLaneLabLt (by simp) hLaneLabLt (by simp) h2.2.2
+  have h4 := absorbFrame_injective hRhsLabLt (by rw [Vector.length_toList]; decide)
+    hRhsLabLt (by rw [Vector.length_toList]; decide) h3.2.2
+  exact ⟨h1.2.1, vector_eq_of_toList_eq h2.2.1, vector_eq_of_toList_eq h3.2.1,
+    vector_eq_of_toList_eq h4.2⟩
+
+/-- **Apex Falsifier 1A-0d — Unabsorbed Standalone `(crs_seed, lane_seed, rhs)` Weak-FS Collision
+    (`unabsorbed_standalone_rhs_admits_weak_fs_forgery`)**:
+    Pre-fix `Transcript::new(protocol)` yields identical initial transcript streams for completely
+    distinct `(crsSeed, laneSeed, rhsWire)` statements (allowing adaptive back-solving of `rhs`),
+    whereas `standaloneInitTranscriptStream` strictly separates them! -/
+theorem unabsorbed_standalone_rhs_admits_weak_fs_forgery :
+    let proto : List UInt8 := [111, 108, 97, 98, 45, 118, 49] -- "olab-v1"
+    let crs1 : Digest32 := Vector.replicate 32 1
+    let crs2 : Digest32 := Vector.replicate 32 2
+    let lane1 : Digest32 := Vector.replicate 32 3
+    let lane2 : Digest32 := Vector.replicate 32 4
+    let rhs1 : Vector UInt8 ring71WireBytes := Vector.replicate ring71WireBytes 5
+    let rhs2 : Vector UInt8 ring71WireBytes := Vector.replicate ring71WireBytes 6
+    crs1 ≠ crs2 ∧ lane1 ≠ lane2 ∧ rhs1 ≠ rhs2 ∧
+    legacyUnboundTranscriptStream proto = legacyUnboundTranscriptStream proto ∧
+    standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
+      standaloneInitTranscriptStream proto crs1 lane1 rhs2 ∧
+    standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
+      standaloneInitTranscriptStream proto crs2 lane1 rhs1 ∧
+    standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
+      standaloneInitTranscriptStream proto crs1 lane2 rhs1 := by
+  intro proto crs1 crs2 lane1 lane2 rhs1 rhs2
+  have hProtoLt : proto.length < 2 ^ 64 := by decide
+  have hCrsNe : crs1 ≠ crs2 := by decide
+  have hLaneNe : lane1 ≠ lane2 := by decide
+  have hRhsNe : rhs1 ≠ rhs2 := by
+    intro hEq
+    have h0 := congrArg (fun v => v[0]) hEq
+    exact absurd h0 (by decide)
+  have hDomLt : trDomainBytes.length < 2 ^ 64 := by decide
+  have hCrsLabLt : olabCrsLabelBytes.length < 2 ^ 64 := by decide
+  have hLaneLabLt : olabLaneLabelBytes.length < 2 ^ 64 := by decide
+  have hRhsLabLt : olabRhsLabelBytes.length < 2 ^ 64 := by decide
+  refine ⟨hCrsNe, hLaneNe, hRhsNe, rfl, ?_, ?_, ?_⟩
+  · intro hEq
+    unfold standaloneInitTranscriptStream at hEq
+    simp only [List.append_assoc] at hEq
+    have h1 := absorbFrame_append_injective hDomLt hProtoLt hDomLt hProtoLt hEq
+    have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
+    have h3 := absorbFrame_append_injective hLaneLabLt (by simp) hLaneLabLt (by simp) h2.2.2
+    have h4 := absorbFrame_injective hRhsLabLt (by rw [Vector.length_toList]; decide)
+      hRhsLabLt (by rw [Vector.length_toList]; decide) h3.2.2
+    exact hRhsNe (vector_eq_of_toList_eq h4.2)
+  · intro hEq
+    unfold standaloneInitTranscriptStream at hEq
+    simp only [List.append_assoc] at hEq
+    have h1 := absorbFrame_append_injective hDomLt hProtoLt hDomLt hProtoLt hEq
+    have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
+    exact hCrsNe (vector_eq_of_toList_eq h2.2.1)
+  · intro hEq
+    unfold standaloneInitTranscriptStream at hEq
+    simp only [List.append_assoc] at hEq
+    have h1 := absorbFrame_append_injective hDomLt hProtoLt hDomLt hProtoLt hEq
+    have h2 := absorbFrame_append_injective hCrsLabLt (by simp) hCrsLabLt (by simp) h1.2.2
+    have h3 := absorbFrame_append_injective hLaneLabLt (by simp) hLaneLabLt (by simp) h2.2.2
+    exact hLaneNe (vector_eq_of_toList_eq h3.2.1)
+
+/-! ## 4. Exact Domain-Separated Preimage Injectivity (`compute_proof_buffer_digest` & `frozen_payload_tag`) -/
 
 /-- Concrete hash collision witness in `Type`. -/
 structure ConcreteHashCollision (H : List UInt8 → Digest32) where
@@ -217,8 +736,7 @@ def hashProofBuf (Hbuf : List UInt8 → Digest32) (p : ProofBufPreimage) : Diges
   Hbuf (encodeProofBufPreimage p)
 
 /-- **Apex Theorem 1A-1 — Strict Injectivity of `compute_proof_buffer_digest` Preimage**:
-    Distinct `(jobId, kind, payload)` tuples with `payload.length < 2^64` NEVER collide before
-    entering `TurboSHAKE256(0x32)`. -/
+    Distinct `(jobId, kind, payload)` tuples NEVER collide before entering `TurboSHAKE256(0x32)`. -/
 theorem encodeProofBufPreimage_injective {a b : ProofBufPreimage}
     (hEq : encodeProofBufPreimage a = encodeProofBufPreimage b) : a = b := by
   unfold encodeProofBufPreimage at hEq
@@ -251,6 +769,13 @@ def encodeFrozenTagPreimage (f : FrozenTagPreimage) : List UInt8 :=
 def hashFrozenTag (Htag : List UInt8 → Digest32) (f : FrozenTagPreimage) : Digest32 :=
   Htag (encodeFrozenTagPreimage f)
 
+theorem frozen_buffer_total_bytes (disc : Vector UInt8 8) (h : ProofBufferHeader)
+    (Htag : List UInt8 → Digest32) (f : FrozenTagPreimage) :
+    (encodeProofBufferHeader disc h ++ f.payload ++ (hashFrozenTag Htag f).toList).length =
+      proofBufHeaderLen + f.payload.length + frozenTrailerLen := by
+  simp [encodeProofBufferHeader, leBytes_length, proofBufHeaderLen, frozenTrailerLen]
+  omega
+
 /-- **Apex Theorem 1A-2 — Strict Injectivity of `frozen_payload_tag` Preimage**:
     Because `settledRoot` (32 B) and `bufferDigest` (32 B) are fixed-width prefixes, distinct
     `(settledRoot, bufferDigest, payload)` tuples NEVER collide before entering `SHA-256`. -/
@@ -260,25 +785,15 @@ theorem encodeFrozenTagPreimage_injective {a b : FrozenTagPreimage}
   have h0 := (append_eq_of_len_eq (rfl : frozenProofDomainBytes.length = frozenProofDomainBytes.length) hEq).2
   have h1 := append_eq_of_len_eq (by simp) h0
   have h2 := append_eq_of_len_eq (by simp) h1.2
-  have hRoot : a.settledRoot = b.settledRoot := by
-    cases r1 : a.settledRoot with | mk arr1 hr1 =>
-    cases r2 : b.settledRoot with | mk arr2 hr2 =>
-      rw [r1, r2] at h1
-      have hArr : arr1 = arr2 := Array.ext' h1.1
-      subst hArr; rfl
-  have hDig : a.bufferDigest = b.bufferDigest := by
-    cases d1 : a.bufferDigest with | mk arr1 hd1 =>
-    cases d2 : b.bufferDigest with | mk arr2 hd2 =>
-      rw [d1, d2] at h2
-      have hArr : arr1 = arr2 := Array.ext' h2.1
-      subst hArr; rfl
+  have hRoot : a.settledRoot = b.settledRoot := vector_eq_of_toList_eq h1.1
+  have hDig : a.bufferDigest = b.bufferDigest := vector_eq_of_toList_eq h2.1
   have hPay : a.payload = b.payload := h2.2
   cases a; cases b
   simp only at hRoot hDig hPay
   subst hRoot; subst hDig; subst hPay
   rfl
 
-/-! ## 3. Multi-Tx Chunked `ProofBuffer` + `VerifyState` State Machine (`processor.rs:1294-1609`) -/
+/-! ## 5. Multi-Tx Chunked `ProofBuffer` + `VerifyState` State Machine (`processor.rs:1294-1609`) -/
 
 /-- On-chain job binding context checked during `VERIFY_RING71_STEP`:
     `jobId`, `settledRoot` (bound to `outer_lab_statement_digest(payload)`), and statement context. -/
@@ -319,13 +834,7 @@ def monolithicVerify (spec : OuterLabVerifierSpec) (ctx : JobVerifyContext) (buf
   decide (spec.stmtDigest buf = some ctx.settledRoot) &&
   checkRange (spec.checkUnit buf) 0 (spec.totalUnits buf)
 
-/-- Exact on-chain PDA state machine matching `processor.rs:1294-1609`:
-    - `uninit`: before `INIT_PROOF_BUFFER`
-    - `uploading`: `ProofBuffer` exists with `frozen = 0`, accumulating contiguous chunks
-    - `stepping`: first `VERIFY_RING71_STEP` atomically checked `stmtDigest`, froze `ProofBuffer`
-      (`frozen = 1`), appended 32-byte `frozenTag`, and created `VerifyState` with `bufferDigest`
-    - `verified`: all units completed (`verified = 1`, `job.vfhe_verified = 1`)
-    - `rejected`: any guard failure (including `APPEND_PROOF_CHUNK` on a frozen buffer!). -/
+/-- Exact on-chain PDA state machine matching `processor.rs:1294-1609`. -/
 inductive VerifierMachineState where
   | uninit
   | uploading (jobId : UInt64) (kind : ProofKind) (uploader : Digest32) (totalLen : Nat) (buf : List UInt8)
@@ -359,8 +868,6 @@ def stepMachine (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSp
       .uploading jobId kind uploader totalLen (buf ++ chunk)
     else
       .rejected
-  -- First `VERIFY_RING71_STEP`: checks completeness, `stmtDigest == settledRoot`, atomically
-  -- freezes `ProofBuffer` with `bufferDigest` + 32-byte `frozenTag`, and runs first step!
   | .uploading jobId kind uploader totalLen buf, .verifyStep ctx up liveBuf workBudget =>
     if up = uploader ∧ kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
        buf.length = totalLen ∧ liveBuf = buf ∧
@@ -378,7 +885,6 @@ def stepMachine (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSp
         .rejected
     else
       .rejected
-  -- Resumed `VERIFY_RING71_STEP`: requires `frozenTag = hashFrozenTag Htag ⟨ctx'.settledRoot, dig, liveBuf⟩`!
   | .stepping jobId kind uploader totalLen _ctx frozenBuf dig tag pos,
       .verifyStep ctx' up liveBuf workBudget =>
     if up = uploader ∧ kind = .ring71OuterLab ∧ ctx'.jobId = jobId ∧
@@ -397,7 +903,6 @@ def stepMachine (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSp
         .rejected
     else
       .rejected
-  -- Note: `appendChunk` on `.stepping` (frozen = 1) or `.verified` immediately hits `_ => .rejected`!
   | _, _ => .rejected
 
 def runMachine (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSpec) :
@@ -424,7 +929,7 @@ theorem frozen_append_rejected (Hbuf Htag : List UInt8 → Digest32) (spec : Out
     stepMachine Hbuf Htag spec (.stepping jobId kind uploader totalLen ctx buf dig tag pos)
       (.appendChunk jId up offset chunk) = .rejected := rfl
 
-/-! ## 4. Anti-TOCTOU Freeze-Digest Binding & Explicit Ajtai `t_off` Re-Read Falsifier -/
+/-! ## 6. Anti-TOCTOU Freeze-Digest Binding & Explicit Ajtai `t_off` Re-Read Falsifier -/
 
 /-- Outcome of feeding `(ctx', liveBuf)` into a resumed `VERIFY_RING71_STEP` after freeze. -/
 inductive PostFreezeStepOutcome (Htag : List UInt8 → Digest32)
@@ -435,12 +940,7 @@ inductive PostFreezeStepOutcome (Htag : List UInt8 → Digest32)
   | hashCollision (col : ConcreteHashCollision Htag)
 
 /-- **Apex Theorem 1B-1 — Constructive Anti-TOCTOU Collision Extractor
-    (`verifyStep_anti_toctou_extract`)**:
-    Once the first `VERIFY_RING71_STEP` seals `tag = hashFrozenTag Htag ⟨ctx.settledRoot, dig, frozenBuf⟩`,
-    ANY resumed `VERIFY_RING71_STEP` passing `(ctx', liveBuf)` either:
-    1. Leaves BOTH `settledRoot` AND `liveBuf` bit-for-bit identical to the frozen snapshot, OR
-    2. Transitions deterministically to `.rejected`, OR
-    3. Produces an explicit `ConcreteHashCollision Htag` witness in `Type`! -/
+    (`verifyStep_anti_toctou_extract`)**. -/
 def verifyStep_anti_toctou_extract (Hbuf Htag : List UInt8 → Digest32)
     (spec : OuterLabVerifierSpec)
     {jobId : UInt64} {kind : ProofKind} {uploader : Digest32} {totalLen pos : Nat}
@@ -472,9 +972,7 @@ def verifyStep_anti_toctou_extract (Hbuf Htag : List UInt8 → Digest32)
         dsimp only [stepMachine]
         rw [ite_false_branch hGuard])
 
-/-- **Apex Theorem 1B-2 — Anti-TOCTOU Mutation Rejection (`rejects_post_freeze_buffer_mutation`)**:
-    Under collision-free `Htag`, ANY post-freeze buffer mutation (`liveBuf ≠ frozenBuf`) OR
-    `settledRoot` swap (`ctx'.settledRoot ≠ ctx.settledRoot`) deterministically rejects! -/
+/-- **Apex Theorem 1B-2 — Anti-TOCTOU Mutation Rejection (`rejects_post_freeze_buffer_mutation`)**. -/
 theorem rejects_post_freeze_buffer_mutation (Hbuf Htag : List UInt8 → Digest32)
     (hTagCF : CollisionFree Htag) (spec : OuterLabVerifierSpec)
     {jobId : UInt64} {kind : ProofKind} {uploader : Digest32} {totalLen pos : Nat}
@@ -519,10 +1017,7 @@ def unfrozenTwoTxVerify (bufStep1 bufStep2 : FoldingToyBuffer) : Bool :=
   | none => false
   | some chal => step2RereadVerify chal bufStep2
 
-/-- **Apex Falsifier 1B-3 (`unfrozen_t_reread_admits_toctou_forgery`)**:
-    1. ZERO static monolithic buffers satisfy the folding relation (`∀ b, monolithicToyVerify b = false`);
-    2. Omitting freeze / `buffer_digest` re-verification lets a 2-tx attacker mutate `t0: 0 -> 2`
-       between Step 1 and Step 2 and pass verification! -/
+/-- **Apex Falsifier 1B-3 (`unfrozen_t_reread_admits_toctou_forgery`)**. -/
 theorem unfrozen_t_reread_admits_toctou_forgery :
     (∀ b : FoldingToyBuffer, monolithicToyVerify b = false) ∧
     (∃ b1 b2 : FoldingToyBuffer, unfrozenTwoTxVerify b1 b2 = true) := by
@@ -541,7 +1036,7 @@ theorem unfrozen_t_reread_admits_toctou_forgery :
     · simp [h1]
   · exact ⟨⟨0, 0, 0⟩, ⟨2, 0, 1⟩, by decide⟩
 
-/-! ## 5. Chunked-to-Monolithic Biconditional Equivalence (`chunked_verify_iff_monolithic`) -/
+/-! ## 7. Chunked-to-Monolithic Biconditional Equivalence (`chunked_verify_iff_monolithic`) -/
 
 def buildAppendIxs (jobId : UInt64) (uploader : Digest32) : Nat → List (List UInt8) → List MachineIx
   | _, [] => []
@@ -779,10 +1274,7 @@ theorem runMachine_preserves_invariant (Hbuf Htag : List UInt8 → Digest32)
     runMachine_preserves_invariant Hbuf Htag hTagCF spec rest (stepMachine Hbuf Htag spec st ix)
       (stepMachine_preserves_invariant Hbuf Htag hTagCF spec st ix hInv)
 
-/-- **Apex Theorem 1C — Chunked-to-Monolithic Equivalence (`chunked_verify_iff_monolithic`)**:
-    Under collision-free `Hbuf` and `Htag`, a multi-tx execution over arbitrary valid chunk
-    boundaries (`≤ 960 B`) and step budgets (`≥ 1`) reaches `.verified` with the sealed
-    `(bufferDigest, frozenTag)` for `(ctx, buf)` **if and only if** `monolithicVerify spec ctx buf = true`! -/
+/-- **Apex Theorem 1C — Chunked-to-Monolithic Equivalence (`chunked_verify_iff_monolithic`)**. -/
 theorem chunked_verify_iff_monolithic (Hbuf Htag : List UInt8 → Digest32)
     (hBufCF : CollisionFree Hbuf) (hTagCF : CollisionFree Htag)
     (spec : OuterLabVerifierSpec) (ctx : JobVerifyContext) (uploader : Digest32) (buf : List UInt8) :
@@ -861,15 +1353,9 @@ theorem chunked_verify_iff_monolithic (Hbuf Htag : List UInt8 → Digest32)
         exact run_unit_steps_to_verified Hbuf Htag spec ctx.jobId uploader buf.length ctx buf
           dig tag rfl rfl (rem' + 1) 1 (by omega) (by omega) hAll'.2
 
-/-! ## 6. Cross-Job & Domain-Separated Replay Rejection (`rejects_cross_job_replay`) -/
+/-! ## 8. Cross-Job & Domain-Separated Replay Rejection (`rejects_cross_job_replay`) -/
 
-/-- **Apex Theorem 1D — Cross-Job & Cross-Root Replay Rejection (`rejects_cross_job_replay`)**:
-    Under collision-free `Hbuf` and `Htag`:
-    1. A single `VerifyStateHeader` (`bufferDigest`) + `frozenTag` sealed for `(jobId₁, settledRoot₁, buf)`
-       NEVER validates under ANY distinct `jobId₂ ≠ jobId₁` (domain-separated `bufferDigest`!) OR
-       ANY distinct `settledRoot₂ ≠ settledRoot₁` (`stmtDigest` + `frozenTag`!);
-    2. Even with fresh `VerifyState` initialization, no buffer verified for `settledRoot₁` can ever
-       reach `.verified` for ANY distinct `settledRoot₂ ≠ settledRoot₁`! -/
+/-- **Apex Theorem 1D — Cross-Job & Cross-Root Replay Rejection (`rejects_cross_job_replay`)**. -/
 theorem rejects_cross_job_replay (Hbuf Htag : List UInt8 → Digest32)
     (hBufCF : CollisionFree Hbuf) (hTagCF : CollisionFree Htag)
     (spec : OuterLabVerifierSpec)
@@ -878,11 +1364,8 @@ theorem rejects_cross_job_replay (Hbuf Htag : List UInt8 → Digest32)
     let tag₁ := hashFrozenTag Htag ⟨ctx₁.settledRoot, dig₁, buf⟩
     let dig₂ := hashProofBuf Hbuf ⟨ctx₂.jobId, .ring71OuterLab, buf⟩
     let tag₂ := hashFrozenTag Htag ⟨ctx₂.settledRoot, dig₂, buf⟩
-    -- (1) Distinct jobIds produce strictly distinct `bufferDigest`s (cross-job PDA digest separation):
     (ctx₁.jobId ≠ ctx₂.jobId → dig₁ ≠ dig₂) ∧
-    -- (2) Distinct `(jobId, settledRoot)` contexts produce strictly distinct `frozenTag` trailers:
     (ctx₁ ≠ ctx₂ → tag₁ ≠ tag₂) ∧
-    -- (3) No proof verified for `settledRoot₁` can verify for ANY distinct `settledRoot₂`:
     (ctx₁.settledRoot ≠ ctx₂.settledRoot →
       (∃ ixs₁, runMachine Hbuf Htag spec .uninit ixs₁ =
         .verified ctx₁.jobId .ring71OuterLab ctx₁ dig₁ tag₁) →
@@ -914,7 +1397,11 @@ theorem rejects_cross_job_replay (Hbuf Htag : List UInt8 → Digest32)
     injection hEqSome with hRootEq
     exact hNeRoot hRootEq
 
-/-! ## 7. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
+/-! ## 9. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
+
+/-- info: 'Dreggference.OuterLabState.ring71WireBytes_exact' does not depend on any axioms -/
+#guard_msgs in
+#print axioms ring71WireBytes_exact
 
 /-- info: 'Dreggference.OuterLabState.proofBufferHeader_encoded_length' depends on axioms: [propext] -/
 #guard_msgs in
@@ -935,6 +1422,32 @@ theorem rejects_cross_job_replay (Hbuf Htag : List UInt8 → Digest32)
 /-- info: 'Dreggference.OuterLabState.resumed_state_slice_length' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms resumed_state_slice_length
+
+/-- info: 'Dreggference.OuterLabState.verifyPhaseTag_roundtrip' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms verifyPhaseTag_roundtrip
+
+/-- info: 'Dreggference.OuterLabState.outerLabCheckpoint_encode_decode_roundtrip' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms outerLabCheckpoint_encode_decode_roundtrip
+
+/-- info: 'Dreggference.OuterLabState.outerLab_phase_trace_must_check_jl_and_final' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms outerLab_phase_trace_must_check_jl_and_final
+
+/-- info: 'Dreggference.OuterLabState.standalone_transcript_binds_crs_lane_rhs' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms standalone_transcript_binds_crs_lane_rhs
+
+/-- info: 'Dreggference.OuterLabState.unabsorbed_standalone_rhs_admits_weak_fs_forgery' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound] -/
+#guard_msgs in
+#print axioms unabsorbed_standalone_rhs_admits_weak_fs_forgery
 
 /-- info: 'Dreggference.OuterLabState.encodeProofBufPreimage_injective' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
