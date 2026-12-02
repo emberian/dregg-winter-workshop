@@ -1291,15 +1291,20 @@ theorem entryStmt_stmtOk (L : Layout) (body : Stmt) (hin : body.InLayout L)
       stmtOk_trP L _ _ body 0 hin hb, trivial⟩,
     expOk_flagNZ trivial trivial⟩
 
+theorem entryRegion_eval_scope (L : Layout) (scope : List Nat) (body : Stmt) (s : St)
+    (hs : s.m.Shaped L) (hwf : body.WF L scope) (hb : body.BoundsWord) :
+    (entryRegion L body).eval (encodeP L s) = encodeP L (execEntry L body s) :=
+  wrapP_eval L _ (entryStmt L body)
+    (stmtOk_repsOk _ (entryStmt_stmtOk L body (Stmt.WF.inLayout L body scope hwf) hb)) _ _
+    fun σ hσ hz => by
+      obtain ⟨σ', r, e⟩ := entryStmt_runs L body σ s hs (Stmt.WF.inLayout L body scope hwf) hb
+        ((encP_iff L σ s).2 hσ) (hz _ (by simp only [nPortsP, nPorts]; omega))
+      exact ⟨σ', r, (encP_iff L σ' _).1 e⟩
+
 theorem entryRegion_eval (L : Layout) (body : Stmt) (s : St) (hs : s.m.Shaped L)
     (hwf : body.WF L []) (hb : body.BoundsWord) :
     (entryRegion L body).eval (encodeP L s) = encodeP L (execEntry L body s) :=
-  wrapP_eval L _ (entryStmt L body)
-    (stmtOk_repsOk _ (entryStmt_stmtOk L body (Stmt.WF.inLayout L body [] hwf) hb)) _ _
-    fun σ hσ hz => by
-      obtain ⟨σ', r, e⟩ := entryStmt_runs L body σ s hs (Stmt.WF.inLayout L body [] hwf) hb
-        ((encP_iff L σ s).2 hσ) (hz _ (by simp only [nPortsP, nPorts]; omega))
-      exact ⟨σ', r, (encP_iff L σ' _).1 e⟩
+  entryRegion_eval_scope L [] body s hs hwf hb
 
 theorem wrapP_isWord (L : Layout) (k : Nat) (st : PureStmt (nPorts L + (4 + k)))
     (h : Sim.stmtOk st) : (wrapP L k (lowerPanToRegion st)).IsWord :=
@@ -1309,9 +1314,22 @@ theorem bodyRegion_isWord (L : Layout) (scope : List Nat) (p : Stmt) (hwf : p.WF
     (hb : p.BoundsWord) : (bodyRegion L p).IsWord :=
   wrapP_isWord L _ _ (bodyStmt_stmtOk L p (Stmt.WF.inLayout L p scope hwf) hb)
 
+theorem entryRegion_isWord_scope (L : Layout) (scope : List Nat) (body : Stmt)
+    (hwf : body.WF L scope) (hb : body.BoundsWord) :
+    (entryRegion L body).IsWord :=
+  wrapP_isWord L _ _ (entryStmt_stmtOk L body (Stmt.WF.inLayout L body scope hwf) hb)
+
 theorem entryRegion_isWord (L : Layout) (body : Stmt) (hwf : body.WF L []) (hb : body.BoundsWord) :
     (entryRegion L body).IsWord :=
-  wrapP_isWord L _ _ (entryStmt_stmtOk L body (Stmt.WF.inLayout L body [] hwf) hb)
+  entryRegion_isWord_scope L [] body hwf hb
+
+/-- Every procedure `while n c b` lowers directly to a structured RVSDG `Region.theta n` node. -/
+theorem lowerPanToRegion_proc_while_is_theta (L : Layout) (m nl n lv : Nat) (c : FExp) (b : Stmt) :
+    lowerPanToRegion (trP L m nl (.while n c b) lv) =
+      .seq (lowerPanToRegion (sset L m (nPorts L + (5 + lv)) (cb true)))
+        (.seq (.theta n (lowerPanToRegion (loopBody L m nl c
+            (.seq (trP L m nl b (lv + 1)) (copyEnd L m b lv)) (5 + lv))))
+          (lowerPanToRegion (loopExit L m nl c (5 + lv)))) := rfl
 
 /-! ## Word operators
 

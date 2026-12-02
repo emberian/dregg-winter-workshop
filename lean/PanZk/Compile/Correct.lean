@@ -119,4 +119,33 @@ theorem compile_complete (L : Layout) (amb : CrepState) (p : FStmt) (sIn : MSt)
         simp [accepted, this]
     simpa [statementOf, inputWords, compileDescriptor, e] using hc
 
+/-- **Per-loop tight completeness.** If crepLang evaluates `p` normally and each dynamic loop
+execution stays within its own per-loop bound (`FitsExec`), then dsig's honest witness satisfies
+the compiled descriptor — avoiding `clock^depth` unrolling blowup on nested loops. -/
+theorem compile_complete_tight (L : Layout) (amb : CrepState) (p : FStmt) (sIn : MSt)
+    (hwf : p.WF L) (hb : p.BoundsWord) (hin : sIn.Shaped L) (hfitExec : p.FitsExec L (accepted sIn))
+    (hfit : compileCost L p ≤ 2 ^ 24) (cs' : CrepState)
+    (h : Crep.evaluate p.toCrep (sIn.toCrep amb L.base) = .ok (none, cs')) :
+    ∃ sOut : MSt, sOut.Shaped L ∧ cs' = sOut.toCrep amb L.base ∧
+      Sat (compileDescriptor L p) (statementOf L p sIn sOut)
+        (regionWitness (fragRegion L p) (inputWords L sIn)) := by
+  have hok := mexec_complete_tight L amb p (accepted sIn) cs' hwf hin rfl hfitExec h
+  have hsound := mexec_sound L amb p (accepted sIn) hwf hin hok
+  have hm := mexec_shaped L p true (accepted sIn) hin
+  refine ⟨mexec L p true (accepted sIn), hm, ?_, ?_⟩
+  · have e : Crep.evaluate p.toCrep (sIn.toCrep amb L.base) =
+        .ok (none, (mexec L p true (accepted sIn)).toCrep amb L.base) := hsound
+    rw [h] at e
+    injection e with e
+    exact (Prod.mk.inj e).2
+  · have hc := compileRegion_complete (fragRegion L p) (fragRegion_isWord L p hwf hb) hfit
+      (inputWords L sIn) (encode_lt L _)
+    rw [inputWords, fragRegion_eval L p (accepted sIn) hin hwf hb] at hc
+    have e : accepted (mexec L p true (accepted sIn)) = mexec L p true (accepted sIn) := by
+      cases hmx : mexec L p true (accepted sIn) with
+      | mk vars mem clock ok =>
+        have : ok = true := by simpa [hmx] using hok
+        simp [accepted, this]
+    simpa [statementOf, inputWords, compileDescriptor, e] using hc
+
 end PanZk.Compile

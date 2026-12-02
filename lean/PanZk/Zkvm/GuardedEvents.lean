@@ -301,4 +301,163 @@ theorem disabled_load_is_accepted_and_an_unguarded_handler_refuses_it :
       (guardStep.handle (fun _ x => x) guardLayout.base guardState e' ([7], true)).2 = false := by
   exact ⟨rfl, rfl, rfl⟩
 
+/-! ## Multi-event arms and nested conditionals -/
+
+/-- Flatten a conditional whose arms are arbitrary lists of events (`Step.IsEvent`). -/
+def flatIteSteps (gt ge : Nat) (c : FExp) (Ts Es : List Step) : List GStep :=
+  [.step (.pure (.assign gt (nzE c))), .step (.pure (.assign ge (zE c)))] ++
+    Ts.map (.when gt) ++ Es.map (.when ge)
+
+theorem gexecAll_append (H : Nat → List Word → List Word) (L : Layout) :
+    ∀ (a b : List GStep) (s : MSt), gexecAll H L (a ++ b) s = gexecAll H L b (gexecAll H L a s)
+  | [], _, _ => rfl
+  | st :: rest, b, s => gexecAll_append H L rest b (st.exec H L s)
+
+/-- Running a list of events all guarded by `g` (which none of them writes) equals running their
+sequence under the enable bit `g ≠ 0`. -/
+theorem gexecAll_map_when (H : Nat → List Word → List Word) (L : Layout) (g : Nat) :
+    ∀ (ps : List Step), (∀ st ∈ ps, st.IsEvent ∧ g ∉ st.writes) → ∀ s : MSt,
+      gexecAll H L (ps.map (.when g)) s =
+        mexec L (seqAll (ps.map Step.src)) (s.vars.getD g 0 != 0) s
+  | [], _, _ => rfl
+  | st :: rest, hps, s => by
+    obtain ⟨hev, hnw⟩ := hps st List.mem_cons_self
+    have ih := gexecAll_map_when H L g rest (fun t ht => hps t (List.mem_cons_of_mem st ht))
+      (mexec L st.src (s.vars.getD g 0 != 0) s)
+    show gexecAll H L (rest.map (.when g)) (mexec L (.ite (.var g) st.src .skip) true s) =
+      mexec L (seqAll (rest.map Step.src)) (s.vars.getD g 0 != 0) (mexec L st.src (s.vars.getD g 0 != 0) s)
+    rw [mexec_ite_var, ih, src_preserves L st hev g hnw]
+
+theorem seqAll_preserves (L : Layout) (j : Nat) :
+    ∀ (ps : List Step), (∀ st ∈ ps, st.IsEvent ∧ j ∉ st.writes) → ∀ (en : Bool) (s : MSt),
+      (mexec L (seqAll (ps.map Step.src)) en s).vars.getD j 0 = s.vars.getD j 0
+  | [], _, _, _ => rfl
+  | st :: rest, hps, en, s => by
+    obtain ⟨hev, hnw⟩ := hps st List.mem_cons_self
+    simp only [List.map_cons, seqAll, mexec]
+    rw [seqAll_preserves L j rest (fun t ht => hps t (List.mem_cons_of_mem st ht)) en,
+      src_preserves L st hev j hnw]
+
+/-- **Multi-event flattening is exact.** A conditional with arbitrary sequences of loads and stores
+in both arms runs identically to two guard assignments followed by the guarded event lists. -/
+theorem flatIteSteps_exec (H : Nat → List Word → List Word) (L : Layout) (gt ge : Nat) (c : FExp)
+    (Ts Es : List Step)
+    (hT : ∀ st ∈ Ts, st.IsEvent ∧ gt ∉ st.writes ∧ ge ∉ st.writes)
+    (hE : ∀ st ∈ Es, st.IsEvent ∧ ge ∉ st.writes)
+    (hne : gt ≠ ge) (hcg : ¬ c.ReadsVar gt) (hce : ¬ c.ReadsVar ge)
+    (s : MSt) (hgl : gt < s.vars.length) (hgel : ge < s.vars.length) :
+    gexecAll H L (flatIteSteps gt ge c Ts Es) s =
+      mexec L (.seq (.assign gt (nzE c))
+        (.seq (.assign ge (zE c))
+          (.ite c (seqAll (Ts.map Step.src)) (seqAll (Es.map Step.src))))) true s := by
+  let s1 := mexec L (.assign gt (nzE c)) true s
+  let s2 := mexec L (.assign ge (zE c)) true s1
+  have hc1 : c.eval L s1 = c.eval L s := eval_congr L s s1 rfl c fun j hj => by
+    have : j ≠ gt := fun h => hcg (h ▸ hj)
+    simp [s1, mexec, Ne.symm this]
+  have hc2 : c.eval L s2 = c.eval L s := by
+    rw [← hc1]
+    exact eval_congr L s1 s2 rfl c fun j hj => by
+      have : j ≠ ge := fun h => hce (h ▸ hj)
+      simp [s2, mexec, Ne.symm this]
+  have hgt : (s2.vars.getD gt 0 != 0) = ((c.eval L s).1 != 0) := by
+    have e1 : s2.vars.getD gt 0 = s1.vars.getD gt 0 := by simp [s2, mexec, Ne.symm hne]
+    rw [e1]
+    simp only [s1, mexec, ↓reduceIte, nzE, FExp.eval, wordCmp]
+    rw [getD_set_same 0 _ _ _ hgl, boolWord_ne_zero]
+  have hge : (s2.vars.getD ge 0 != 0) = !((c.eval L s).1 != 0) := by
+    simp only [s2, mexec, ↓reduceIte, zE, FExp.eval, wordCmp, hc1]
+    have hl : ge < s1.vars.length := by simp [s1, mexec, hgel]
+    rw [getD_set_same 0 _ _ _ hl, boolWord_ne_zero]
+    simp [bne]
+  have hok : { s2 with ok := s2.ok && (!true || (c.eval L s2).2) } = s2 := by
+    rw [hc2]
+    have : s2.ok = ((s.ok && ((c.eval L s).2 && true)) && ((c.eval L s1).2 && true)) := rfl
+    rw [hc1] at this
+    have hb : (s2.ok && (!true || (c.eval L s).2)) = s2.ok := by
+      rw [this]; cases (c.eval L s).2 <;> simp
+    rw [hb]
+  unfold flatIteSteps
+  rw [gexecAll_append, gexecAll_append]
+  show gexecAll H L (Es.map (.when ge)) (gexecAll H L (Ts.map (.when gt)) s2) =
+    mexec L (.ite c (seqAll (Ts.map Step.src)) (seqAll (Es.map Step.src))) true s2
+  rw [gexecAll_map_when H L gt Ts (fun st h => ⟨(hT st h).1, (hT st h).2.1⟩),
+    gexecAll_map_when H L ge Es hE,
+    seqAll_preserves L ge Ts (fun st h => ⟨(hT st h).1, (hT st h).2.2⟩), hgt, hge]
+  simp only [mexec, Bool.true_and]
+  rw [hok, hc2]
+
+/-- Composed guard expressions for nested conditionals under an outer guard variable `gOuter`:
+`(gOuter ≠ 0) & (c ≠ 0)` and `(gOuter ≠ 0) & (c = 0)`. -/
+def andNzE (gOuter : Nat) (c : FExp) : FExp :=
+  .op .And (nzE (.var gOuter)) (nzE c)
+
+def andZE (gOuter : Nat) (c : FExp) : FExp :=
+  .op .And (nzE (.var gOuter)) (zE c)
+
+/-- Flatten a nested conditional under an outer guard variable `gOuter`. -/
+def flatNestedIte (gOuter gt ge : Nat) (c : FExp) (Ts Es : List Step) : List GStep :=
+  [.step (.pure (.assign gt (andNzE gOuter c))), .step (.pure (.assign ge (andZE gOuter c)))] ++
+    Ts.map (.when gt) ++ Es.map (.when ge)
+
+theorem boolWord_and (a b : Bool) : (boolWord a &&& boolWord b != 0) = (a && b) := by
+  cases a <;> cases b <;> decide
+
+theorem eval_defined_memFree (L : Layout) (st : MSt) : ∀ c : FExp, MemFreeE c → (c.eval L st).2 = true
+  | .const _, _ | .var _, _ => rfl
+  | .load _, h => h.elim
+  | .op _ a b, h | .mul a b, h | .cmp _ a b, h => by
+    simp [FExp.eval, eval_defined_memFree L st a h.1, eval_defined_memFree L st b h.2]
+  | .shift _ a _, h => eval_defined_memFree L st a h
+
+/-- **Nested conditional flattening is exact.** Under outer guard `gOuter`, composing
+`gOuter ≠ 0` with `c ≠ 0` and `c = 0` matches `mexec` of `ite c Ts Es` under enable bit
+`gOuter ≠ 0` (when `c` is memory-free). -/
+theorem flatNestedIte_exec (H : Nat → List Word → List Word) (L : Layout)
+    (gOuter gt ge : Nat) (c : FExp) (Ts Es : List Step)
+    (hcmf : MemFreeE c)
+    (hT : ∀ st ∈ Ts, st.IsEvent ∧ gt ∉ st.writes ∧ ge ∉ st.writes)
+    (hE : ∀ st ∈ Es, st.IsEvent ∧ ge ∉ st.writes)
+    (hne : gt ≠ ge) (hgo1 : gOuter ≠ gt) (hgo2 : gOuter ≠ ge)
+    (hcg : ¬ c.ReadsVar gt) (hce : ¬ c.ReadsVar ge)
+    (s : MSt) (hgl : gt < s.vars.length) (hgel : ge < s.vars.length) :
+    gexecAll H L (flatNestedIte gOuter gt ge c Ts Es) s =
+      mexec L (.seq (.assign gt (andNzE gOuter c))
+        (.seq (.assign ge (andZE gOuter c))
+          (.ite (.var gOuter) (.ite c (seqAll (Ts.map Step.src)) (seqAll (Es.map Step.src))) .skip)))
+        true s := by
+  have hcdef : ∀ st : MSt, (c.eval L st).2 = true := fun st => eval_defined_memFree L st c hcmf
+  let s1 := mexec L (.assign gt (andNzE gOuter c)) true s
+  let s2 := mexec L (.assign ge (andZE gOuter c)) true s1
+  have hc1 : c.eval L s1 = c.eval L s := eval_congr L s s1 rfl c fun j hj => by
+    have : j ≠ gt := fun h => hcg (h ▸ hj)
+    simp [s1, mexec, Ne.symm this]
+  have hc2 : c.eval L s2 = c.eval L s := by
+    rw [← hc1]
+    exact eval_congr L s1 s2 rfl c fun j hj => by
+      have : j ≠ ge := fun h => hce (h ▸ hj)
+      simp [s2, mexec, Ne.symm this]
+  have hgo1' : s1.vars.getD gOuter 0 = s.vars.getD gOuter 0 := by simp [s1, mexec, Ne.symm hgo1]
+  have hgo2' : s2.vars.getD gOuter 0 = s.vars.getD gOuter 0 := by
+    rw [← hgo1']; simp [s2, mexec, Ne.symm hgo2]
+  have hgt : (s2.vars.getD gt 0 != 0) = ((s.vars.getD gOuter 0 != 0) && ((c.eval L s).1 != 0)) := by
+    have e1 : s2.vars.getD gt 0 = s1.vars.getD gt 0 := by simp [s2, mexec, Ne.symm hne]
+    rw [e1]
+    simp only [s1, mexec, ↓reduceIte, andNzE, nzE, FExp.eval, binopW, wordCmp]
+    rw [getD_set_same 0 _ _ _ hgl, boolWord_and]
+  have hge : (s2.vars.getD ge 0 != 0) = ((s.vars.getD gOuter 0 != 0) && !((c.eval L s).1 != 0)) := by
+    simp only [s2, mexec, ↓reduceIte, andZE, nzE, zE, FExp.eval, binopW, wordCmp, hc1, hgo1']
+    have hl : ge < s1.vars.length := by simp [s1, mexec, hgel]
+    rw [getD_set_same 0 _ _ _ hl, boolWord_and]
+    simp [bne]
+  unfold flatNestedIte
+  rw [gexecAll_append, gexecAll_append]
+  show gexecAll H L (Es.map (.when ge)) (gexecAll H L (Ts.map (.when gt)) s2) =
+    mexec L (.ite (.var gOuter) (.ite c (seqAll (Ts.map Step.src)) (seqAll (Es.map Step.src))) .skip) true s2
+  rw [mexec_ite_var, hgo2',
+    gexecAll_map_when H L gt Ts (fun st h => ⟨(hT st h).1, (hT st h).2.1⟩),
+    gexecAll_map_when H L ge Es hE,
+    seqAll_preserves L ge Ts (fun st h => ⟨(hT st h).1, (hT st h).2.2⟩), hgt, hge]
+  simp only [mexec, hc2, hcdef s, Bool.or_true, Bool.and_true]
+
 end PanZk.Zkvm

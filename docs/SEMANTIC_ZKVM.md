@@ -375,6 +375,32 @@ Twist lane; see `notes/twist.md` for what is open there. Teeth on the spine
 cell that claims a value (accepted only by a verifier told that initial image), and a flipped
 address bit, each rejected by the Twist verifier.
 
+### 4.1 First-class Twist RAM event ports in the compiler
+
+`lean/PanZk/Compile/TwistRam.lean`. **New.**
+
+The original `fragRegion` lowering (`lean/PanZk/Compile/ToRegion.lean`) expanded every `load` and
+`store` into an `O(ncells)` port-mux tree over all `L.ncells` memory cells (`O(ncells^2)` gates
+for linear-time memory programs). `TwistRam.twistRegion` eliminates memory muxing altogether by
+lowering any `FStmt` (including `ite` and bounded `while` loops) to a memory-free pure region with
+explicit RAM event ports `(live, isWrite, addr, val)` per static memory access site (`O(1)` ports
+per access, completely independent of `ncells`).
+
+* **Soundness (`twistRam_sound`, `twistRam_binary_sound`) and completeness (`twistRam_complete`):**
+  proved in Lean with zero `sorry`s against `Dsig.Piop.Twist.twist_identities_iff` (`TwistRealizes`
+  + `checkRam_of_twistRealizes` + `texec_sound_mexec`). If the memory-free compiled region holds
+  (in either the `F_p` word descriptor or the `GF(2)` binary gate table) and the Twist memory
+  consistency identities hold on the emitted `(live, isWrite, addr, val)` port sequence, then
+  `mexec` and `Crep.evaluate` run from the initial memory to the Twist final memory.
+* **Measured gate-count win:** on a 4-access load/store program (`swapProg`), `fragRegion` requires
+  **1,652** rows at `ncells = 16` and **18,836** rows at `ncells = 64`, whereas
+  `TwistRam.twistRegion` (whose signature takes no `ncells` parameter at all) stays strictly
+  constant at **94** rows (**17.6×** smaller at 16 cells, **200.4×** smaller at 64 cells;
+  proved in `twist_gate_count_beats_mux`).
+* **Teeth:** dropping Twist memory consistency or dropping the `live` guard on a branch allows a
+  forged load value (`tooth_twist_forged_load_without_consistency`,
+  `tooth_twist_dropped_live_guard`).
+
 ## 5. Effects: memory and coprocessor calls as events
 
 `lean/PanZk/Zkvm/Events.lean`. **New.**
@@ -419,13 +445,15 @@ handlers' check for one step on a memory of their own.
   - `flatIte_exec`: a conditional with one event in each arm runs, in the source semantics,
     exactly as two fresh guard assignments (`gt := c != 0`, `ge := c = 0`) followed by the two
     guarded events;
+  - `flatIteSteps_exec` and `flatNestedIte_exec`: exact flattening for multi-event arms (arbitrary
+    lists of loads and stores) and nested conditionals with composed outer guard
+    `(gOuter != 0) & (c != 0)` / `(gOuter != 0) & (c = 0)`;
   - `disabled_load_is_accepted_and_an_unguarded_handler_refuses_it` shows the guard in the
     handler is needed.
 
   What a disabled event is in the proof system is the wiring's choice; in Rust it is an access
   that changes nothing, a read-only cycle or a read-modify-write that writes back what it read,
-  and that is tested, not proved. **Open:** arms with several events in sequence, nested
-  conditionals (both need guards composed as `g_outer && c`), and a `while` body with events,
+  and that is tested, not proved. **Open:** a `while` body with events,
   which needs its bound's copies each guarded by that copy's live flag, with `mloop`'s clock and
   `ok` bookkeeping flattened. The slice's program has no events inside control flow.
 * `Step.handle` reads a response from the state *before* its step and a request from the state
@@ -439,6 +467,55 @@ handlers' check for one step on a memory of their own.
   test oracle (`deterministicOracle`), not a parameter. **Open.**
 * Completeness (every accepted source run has responses the handlers accept) is exercised by
   the honest run in Rust and is **not a theorem**. **Open.**
+
+### 5.1 Structured RVSDG `θ`-regions and lifted Pancake/crepLang fragment
+
+The compiled fragment in `lean/PanZk/Compile/` lifts four earlier restrictions, all proved in Lean
+with zero `sorry`s and standard axioms (`[propext, Classical.choice, Quot.sound]`):
+
+1. **Per-loop tight bounds and structured `Region.theta`** (`Recognize.lean`, `ProcRecognize.lean`,
+   `FragSem.lean`, `Correct.lean`, `ToRegion.lean`, `ProcToRegion.lean`, `PanEntry.lean`):
+   - `FStmt.ofCrepWith` and `Proc.Stmt.ofCrepWith` attach an independent trip bound to each loop
+     site instead of stamping `initial.clock` uniformly onto every nested loop.
+   - `lowerPanToRegion_while_is_theta` and `lowerPanToRegion_proc_while_is_theta` lower `while`
+     directly to structured `Region.theta`, with tight soundness (`recognized_sound_with`) and
+     tight completeness (`FStmt.FitsExec`, `mexec_complete_tight`, `compile_complete_tight`,
+     `recognized_complete_with`).
+   - Measured cost win: on a 2-deep nested loop (`nestedLoopCrep`, bounds `[3, 2]` vs uniform
+     `50`), circuit size drops from **46,425** to **217** rows (**213.9×** smaller,
+     `nested_loop_per_bound_win`); on two sequential loops (`seqLoopCrep`), from **1,429** to
+     **99** rows (**14.4×** smaller, `seq_loop_per_bound_win`).
+2. **Parameterized entry functions (`fn.params != []`)** (`ProcSem.lean`, `PanEntry.lean`,
+   `PanCorrect.lean`, `PanSafe.lean`, `Artifact.lean`, `Emit.lean`):
+   - `panEntryParams`, `pan_params_sound`, `pan_params_complete`, `pan_params_valid`,
+     `PanSafeParams`, `panSafeParamsB` (`panSafeParamsB_iff`), `pan_params_sound_strong`, and
+     `buildPanParamsArtifact` / `emitted_pan_params_sound` prove end-to-end soundness for entry
+     calls `.Call none start (args.map .Const)` without assuming evaluation existence or
+     non-error.
+3. **Acyclic internal `Call`s** (`lean/PanZk/Compile/CallInline.lean`):
+   - Bounded call-graph inlining (`inlineCalls`, `captureRet`) supports both tail calls
+     (`.Call none f args`) and non-tail calls (`.Call (some (rt, cont, none)) f args`), with
+     explicit return-flag continuation guards (`rf == 0`) and loop exits (`if rf != 0 break`).
+   - `inlineCalls_sound` and `pan_inline_sound` prove bit-exact simulation against `Crep.evaluate`
+     and multi-function `Pan.evaluate` (demonstrated on a 3-function call graph
+     `main → twice → add`, plus `#tooth tooth_inline_needs_rf_guard`).
+4. **Subword memory loads and stores (`LoadByte`, `StoreByte`, `Load32`, `Store32`)**
+   (`lean/PanZk/Compile/Subword.lean`):
+   - `SExp` / `SStmt` lower aligned and unaligned byte accesses and 4-byte-aligned 32-bit word
+     accesses via shift/mask operations on 64-bit words, with explicit 4-byte alignment checks
+     (`checkAlign4`), proved bit-exact against `PanZk.Pancake.Machine` (`memLoadByte_eq_extract`,
+     `memStoreByte_eq_patch`, `memLoad32_eq_extract`, `memStore32_eq_patch`).
+   - `subword_sound` (word-descriptor backend) and `subword_twist_sound` (`O(1)` Twist-RAM
+     backend) prove end-to-end soundness, accompanied by alignment, endianness, and sibling-byte
+     preservation teeth (`tooth_load32_misaligned_rejected`, `tooth_subword_endianness_matters`,
+     `tooth_storeByte_store32_preserves_siblings`).
+5. **`PanSafe`-discharged artifact soundness and concrete non-vacuity** (`Artifact.lean`):
+   - `emitted_pan_sound` and `emitted_pan_sound_decode` discharge both `hev` and `hres` directly
+     via `PanSafe` (no run is assumed to exist or succeed).
+   - `emitted_sound_inhabited`, `emitted_pan_sound_inhabited`, and
+     `emitted_pan_params_sound_inhabited` machine-check by kernel `decide` (no `native_decide`)
+     that `buildArtifact`, `buildPanArtifact`, and `buildPanParamsArtifact` return `.ok a` with
+     canonical decodable CBOR on concrete programs.
 
 ## 6. The vertical slice
 
@@ -495,6 +572,56 @@ accepts:
 `crates/panzk-zkvm/src/program.rs` and checked against the emitted columns by a test, not
 derived from Lean. A payload is a whole number of words, and each size needs its own emitted
 gate table: the length is checked by the program, and the padding is a constant of the wiring.
+
+### 6.1 Native `< 1 ms` witness generation (replacing `.wit` files)
+
+* **`crates/panzk-zkvm`:** The static decimal ASCII `artifacts/sha_msg.wit` file and `.wit`
+  column parser (`parse_columns` / `embedded_columns`) have been removed. `System::trace`,
+  `System::input_words`, and `System::wires` compute the full program witness natively from binary
+  inputs for any payload and base address:
+  - `k = 4` (32 B, 9,218 gates): **0.017 ms/run** (Apple Silicon) / **0.031 ms/run** (x86-64 Linux)
+  - `k = 8` (64 B, 11,010 gates): **0.021 ms/run** (Apple Silicon) / **0.042 ms/run** (x86-64 Linux)
+  - `k = 16` (128 B, 14,594 gates): **0.027 ms/run** (Apple Silicon) / **0.039 ms/run** (x86-64 Linux)
+  (release build; `crates/panzk-zkvm/tests/slice.rs::native_wire_generation_is_sub_millisecond`).
+* **`crates/panzk-prove/src/native_witness.rs`:** `NativeCircuit::from_descriptor` extracts the
+  compiled word-gate table directly from any `PiopDescriptor`'s preprocessed columns (`xi..zi`,
+  `ip`, `klo`, `khi`, `qadd..qconst`), and `NativeCircuit::execute` evaluates arbitrary runtime
+  64-bit input words `&[u64]` to produce the complete `Witness` and `PublicInputs` directly in
+  memory with zero Python, zero interpreted Lean, and zero `.wit` text:
+  - Verified bit-for-bit identical on every table, column, and row across all 8 checked-in
+    descriptor artifacts (`while`, `sum_to_n`, `mem_swap`, `max_shift`, `mul`, `pan_sum`,
+    `pan_break`, `pan_swap`), plus fresh arbitrary 64-bit runtime inputs and public-output
+    tampering rejection.
+  - Measured latency on `pan_sum` (256 gate rows + 44 × 65,536-row dense `Fp` range table ≈ 22 MiB):
+    circuit evaluation (`eval_outputs`) `< 0.01 ms`, full dense `Witness` materialization
+    **0.52–0.57 ms/witness** on idle Apple Silicon (unified memory / 48 MB SLC) and **2.9–5.9 ms/witness**
+    on idle x86-64 Linux DDR4 (`300×–3,000×` faster than the prior 1.8 s Python+Lean `.wit` pipeline).
+
+### 6.2 Dual-target compilation: CakeML `Target A` (x86-64) ↔ `Target B` (succinct ZK)
+
+`crates/panzk-zkvm/src/target_a.rs`, `crates/panzk-zkvm/examples/dual_target.rs`. **New.**
+
+The same `sha_msg` Pancake source (`target_a::pancake_source(k)`, matching `PanZk.Zkvm.sliceK k`)
+is compiled along two independent backends and verified bit-for-bit on identical inputs:
+
+* **Target A (native x86-64):** compiled via CakeML's verified Pancake backend
+  (`cake --pancake --target=x64`) to x86-64 assembly (`241–243` lines), linked with a minimal C99
+  FFI shim implementing `ffisha256` (FIPS 180-4 SHA-256) into a standalone ~34 KB ELF executable,
+  and run natively on x86-64 Linux.
+* **Target B (succinct ZK):** proved and verified via `panzk-zkvm`'s zero-knowledge hiding spine
+  (`System::embedded_zk(k)`).
+
+Measured dual-target verification on x86-64 Linux (`CAKE_BIN=... cargo run --release -p panzk-zkvm --example dual_target`):
+
+| Payload (`k`) | Target A asm / ELF | `cake` compile | Target A exec | Target B wires | Target B `zk_prove` / `zk_verify` | ZK proof size | Bit-exact match (valid, bad magic, bad payload) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 32 B (`k=4`) | 241 lines / 34,112 B | 9.4 ms | 2.23 ms | 0.13 ms | 1,179 ms / 716 ms | 1,048,690 B | `0x0`, `0x10000000000`, `0xdfbfff7fbffbffff` |
+| 64 B (`k=8`) | 241 lines / 34,096 B | 7.1 ms | 4.53 ms | 0.17 ms | 2,075 ms / 1,456 ms | 1,136,390 B | `0x0`, `0x10000000000`, `0xfffffefffffdffff` |
+| 128 B (`k=16`) | 243 lines / 34,096 B | 11.2 ms | 4.22 ms | 0.14 ms | 2,349 ms / 1,737 ms | 1,145,200 B | `0x0`, `0x10000000000`, `0xffffffdfdffafbff` |
+
+On valid messages both targets return `0` and agree on all 32 digest bytes while Target B's ZK
+proof verifies; on tampered magic or tampered payload both targets compute the identical nonzero
+64-bit mismatch mask and Target B refuses proving with `SliceError::WitnessMismatch`.
 
 ## 7. The end-to-end theorem
 
@@ -576,7 +703,10 @@ new axiom; *tested* means Rust tests with teeth and no Lean proof.
 | --- | --- | --- | --- |
 | 1 | HOL4 `panSem` is what the Lean port computes | `lean/PanZk/HolMeta`, `lean/PanZk/OpenTheory` (`checkText_sound`) | in progress, `panzk-kernel3`; today the port is checked against HOL4 `EVAL` vectors |
 | 2 | panLang → crepLang | `lean/PanZk/Pancake/CompileProof` (`pc_compile_correct`) | in progress, `panzk-pan2crep` |
-| 3 | crepLang `Crep.evaluate` ↔ unrolled `mexec` | `mexec_sound`, `mexec_complete` | proved (`panzk-vcompiler`) |
+| 3 | crepLang `Crep.evaluate` ↔ unrolled `mexec` (including per-loop tight bounds & `Region.theta`) | `mexec_sound`, `mexec_complete_tight`, `recognized_sound_with`, `lowerPanToRegion_while_is_theta` | proved |
+| 3a | Parameterized entries, acyclic internal calls, subword loads/stores (`LoadByte`/`StoreByte`/`Load32`/`Store32`) | `pan_params_sound_strong`, `pan_inline_sound`, `subword_sound`, `subword_twist_sound` | proved |
+| 3b | `PanSafe`-discharged emitted artifact soundness + kernel-checked non-vacuity | `emitted_pan_sound`, `emitted_pan_params_sound`, `emitted_*_inhabited` (`Artifact.lean`) | proved |
+| 3c | Compiler Twist-RAM `O(1)` event ports (eliminating `O(ncells^2)` mux trees) | `TwistRam.twistRam_sound`, `twistRam_binary_sound`, `twistRam_complete` | proved |
 | 4 | a program without calls, as steps, is `mexec` of one statement | `execAll_eq_mexec` | proved (this lane) |
 | 5 | a `call` step is a crepLang `ExtCall` | — | open: the port's FFI oracle is fixed, not a parameter |
 | 6 | externalized run + handlers ⟹ source run | `run_sound`, `slice_sound` | proved (this lane) |

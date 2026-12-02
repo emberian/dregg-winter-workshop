@@ -30,6 +30,9 @@
 
 #![deny(warnings)]
 
+pub mod native_witness;
+pub use native_witness::{NativeCircuit, NativeRun, NativeWitnessError, native_witness};
+
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
 use dsig_piop::ir::ColumnKind;

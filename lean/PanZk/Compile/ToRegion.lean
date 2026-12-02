@@ -1388,6 +1388,14 @@ theorem fragRegion_eval (L : Layout) (p : FStmt) (s : MSt) (hs : s.Shaped L) (hw
       (by omega) (by omega) hs ((enc_iff L σ s).2 hσ)
     exact ⟨σ', r, (enc_iff L σ' _).1 e⟩
 
+/-- Every `while n c b` lowers directly to a structured RVSDG `Region.theta n` node with its own
+tight trip count `n` (never unrolled into `n` copies in the region AST). -/
+theorem lowerPanToRegion_while_is_theta (L : Layout) (m nl n lv : Nat) (c : FExp) (b : FStmt) :
+    lowerPanToRegion (trS L m nl (.while n c b) lv) =
+      .seq (lowerPanToRegion (sset L m (nPorts L + lv) (cb true)))
+        (.seq (.theta n (lowerPanToRegion (loopBody L m nl c (trS L m nl b (lv + 1)) lv)))
+          (lowerPanToRegion (loopExit L m nl c lv))) := rfl
+
 /-! ## Tooth -/
 
 def regionToothLayout : Layout := ⟨1, 0, 0⟩

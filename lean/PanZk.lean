@@ -80,3 +80,6 @@ import PanZk.Compile.PanSafeTooth
 import PanZk.Pancake.CompileProof
 import PanZk.Compile.FragCheck
 import PanZk.Compile.ProcCheck
+import PanZk.Compile.TwistRam
+import PanZk.Compile.CallInline
+import PanZk.Compile.Subword

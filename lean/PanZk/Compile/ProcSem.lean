@@ -1466,6 +1466,153 @@ theorem execEntry_classify (L : Layout) (f : Name) (body : Stmt) (s : St) (cs cs
       · simp only at h; cases h; exact .inr (.inl rfl)
       · simp only at h; cases h; exact .inr (.inr rfl)
 
+/-! ## Parameterized entry calls (`fn.params != []`) -/
+
+theorem evalList_consts (cs : CrepState) :
+    ∀ (args : List Word), Crep.evalList cs (args.map .Const) = some (args.map WordLab.Word)
+  | [] => by simp [Crep.evalList]
+  | w :: ws => by
+    simp only [List.map_cons]
+    rw [Crep.evalList]
+    simp [Crep.eval, evalList_consts cs ws]
+
+private theorem allDistinct_of_nodup {α : Type} [DecidableEq α] :
+    ∀ {l : List α}, l.Nodup → allDistinct l = true
+  | [], _ => rfl
+  | x :: xs, h => by
+    rw [List.nodup_cons] at h
+    simp only [allDistinct, Bool.and_eq_true, Bool.not_eq_true', List.any_eq_false, beq_iff_eq]
+    exact ⟨fun y hy hxy => h.1 (hxy ▸ hy), allDistinct_of_nodup h.2⟩
+
+theorem lookupCode_entry_params {f : Name} {params : List Nat} {body : Crep.Prog}
+    {code : List (Name × Crep.Function)} {args : List Word}
+    (hcode : lookup f code = some ⟨params, body⟩) (hnd : params.Nodup)
+    (hlen : params.length = args.length) :
+    Crep.lookupCode code f (args.map WordLab.Word) = some (body, params.zip (args.map WordLab.Word)) := by
+  simp [Crep.lookupCode, hcode, allDistinct_of_nodup hnd, hlen]
+
+private theorem lookup_zip_params :
+    ∀ (params : List Nat) (args : List Word) (vars : List Word),
+      params.Nodup → params.length = args.length →
+      (∀ k (hk : k < params.length), vars.getD params[k] 0 = args.getD k 0) →
+      ∀ i, lookup i (params.zip (args.map WordLab.Word)) =
+        if i ∈ params then some (WordLab.Word (vars.getD i 0)) else none
+  | [], [], _, _, _, _, i => by simp [Pancake.lookup]
+  | p :: ps, w :: ws, vars, hnd, hlen, hvars, i => by
+    rw [List.nodup_cons] at hnd
+    simp only [List.map_cons, List.zip_cons_cons, Pancake.lookup, List.mem_cons]
+    by_cases hi : i = p
+    · subst hi
+      simp only [beq_self_eq_true, ↓reduceIte, true_or]
+      have h0 := hvars 0 (by simp)
+      simp only [List.getElem_cons_zero, List.getD_cons_zero] at h0
+      rw [h0]
+    · have hb : (i == p) = false := by simpa using hi
+      simp only [hb, Bool.false_eq_true, ↓reduceIte, hi, false_or]
+      exact lookup_zip_params ps ws vars hnd.2 (by simpa using hlen)
+        (fun k hk => by
+          have := hvars (k + 1) (by simp; omega)
+          simpa [List.getElem_cons_succ, List.getD_cons_succ] using this) i
+
+/-- Parameterized entry call soundness: `f` takes `params` bound to `args`, which are placed in
+the corresponding variable slots of `s.m.vars`. -/
+theorem execEntry_params_sound (L : Layout) (f : Name) (params : List Nat) (args : List Word)
+    (body : Stmt) (s : St) (cs : CrepState)
+    (hwf : body.WF L params) (hs : s.m.Shaped L) (hrun : s.run = true)
+    (hmem : cs.memaddrs = addrsFrom L.base s.m.mem.length ∧
+      cs.memory = memFrom L.base s.m.mem ∧ cs.clock = s.m.clock.toNat)
+    (hcode : lookup f cs.code = some ⟨params, body.toCrep⟩)
+    (hnd : params.Nodup) (hlen : params.length = args.length)
+    (hargs : ∀ k (hk : k < params.length), s.m.vars.getD params[k] 0 = args.getD k 0)
+    (h : (execEntry L body s).m.ok = true) :
+    ∃ cs', Crep.evaluate (.Call none f (args.map .Const)) cs =
+        .ok (some (.Return (.Word (execEntry L body s).rv)), cs') ∧
+      SameAmbient cs cs' ∧ RelRet L (execEntry L body s) cs' := by
+  have h' : ((exec L body true (entryIn s)).m.ok && (exec L body true (entryIn s)).ret) = true := h
+  simp only [Bool.and_eq_true] at h'
+  obtain ⟨h2, hr2⟩ := h'
+  have h1 := exec_ok_mono L body _ _ h2
+  simp only [entryIn, Bool.and_eq_true, bne_iff_ne, ne_eq] at h1
+  have hck : s.m.clock ≠ 0 := h1.2
+  have hck' : s.m.clock.toNat ≠ 0 := fun e => hck (BitVec.eq_of_toNat_eq e)
+  have hcn : (cs.clock == 0) = false := by simpa [hmem.2.2] using hck'
+  have hrel1 : Rel L params (entryIn s)
+      { Crep.decClock cs with locals := params.zip (args.map .Word) } :=
+    ⟨lookup_zip_params params args s.m.vars hnd hlen hargs, hmem.1, hmem.2.1, by
+      show cs.clock - 1 = (s.m.clock - 1).toNat
+      rw [toNat_sub_one _ hck, hmem.2.2]⟩
+  obtain ⟨cs2, eb, pb⟩ := exec_soundAt L body params hwf (entryIn s) _ hs hrun hrel1 h2
+  have cb : cs2.clock ≤ ({ Crep.decClock cs with locals := params.zip (args.map .Word) } : CrepState).clock := by
+    rw [pb.clock, hrel1.2.2.2]
+    exact exec_clock_le L body true _ h2
+  have hamb : SameAmbient cs (Crep.emptyLocals cs2) := pb.1
+  refine ⟨Crep.emptyLocals cs2, ?_, hamb, rfl, (pb.retrel hr2).1.2.2⟩
+  show _ = Except.ok (some (CrepResult.Return (.Word (exec L body true (entryIn s)).rv)), _)
+  rw [evaluate_call_tail]
+  simp only [evalList_consts, lookupCode_entry_params hcode hnd hlen, hcn,
+    Bool.false_eq_true, ↓reduceIte, eb]
+  rw [fixClock_of_le cb]
+  simp [St.result, hr2]
+
+/-- Parameterized entry call classification (for completeness). -/
+theorem execEntry_params_classify (L : Layout) (f : Name) (params : List Nat) (args : List Word)
+    (body : Stmt) (s : St) (cs cs' : CrepState) (r : Option CrepResult)
+    (hwf : body.WF L params) (hs : s.m.Shaped L) (hrun : s.run = true)
+    (hok : s.m.ok = true)
+    (hmem : cs.memaddrs = addrsFrom L.base s.m.mem.length ∧
+      cs.memory = memFrom L.base s.m.mem ∧ cs.clock = s.m.clock.toNat)
+    (hcode : lookup f cs.code = some ⟨params, body.toCrep⟩)
+    (hnd : params.Nodup) (hlen : params.length = args.length)
+    (hargs : ∀ k (hk : k < params.length), s.m.vars.getD params[k] 0 = args.getD k 0)
+    (hfit : body.Fits s.m.clock.toNat)
+    (h : Crep.evaluate (.Call none f (args.map .Const)) cs = .ok (r, cs')) :
+    ((execEntry L body s).m.ok = true ∧
+        r = some (.Return (.Word (execEntry L body s).rv))) ∨
+      r = some .Error ∨ r = some .TimeOut := by
+  show (((exec L body true (entryIn s)).m.ok && (exec L body true (entryIn s)).ret) = true ∧
+      r = some (.Return (.Word (exec L body true (entryIn s)).rv))) ∨ _
+  rw [evaluate_call_tail] at h
+  simp only [evalList_consts, lookupCode_entry_params hcode hnd hlen] at h
+  by_cases hck : s.m.clock = 0
+  · have hcn : (cs.clock == 0) = true := by simp [hmem.2.2, hck]
+    simp only [hcn, ↓reduceIte] at h
+    cases h
+    exact .inr (.inr rfl)
+  · have hck' : s.m.clock.toNat ≠ 0 := fun e => hck (BitVec.eq_of_toNat_eq e)
+    have hcn : (cs.clock == 0) = false := by simpa [hmem.2.2] using hck'
+    have e1 : (entryIn s).m.clock.toNat = s.m.clock.toNat - 1 := toNat_sub_one _ hck
+    have hckb : (s.m.clock != 0) = true := bne_iff_ne.mpr hck
+    have hok1 : (entryIn s).m.ok = true := by
+      show (s.m.ok && (s.m.clock != 0)) = true
+      rw [hok, hckb]; rfl
+    have hrel1 : Rel L params (entryIn s)
+        { Crep.decClock cs with locals := params.zip (args.map .Word) } :=
+      ⟨lookup_zip_params params args s.m.vars hnd hlen hargs, hmem.1, hmem.2.1, by
+        show cs.clock - 1 = (s.m.clock - 1).toNat
+        rw [toNat_sub_one _ hck, hmem.2.2]⟩
+    have hfit1 : body.Fits (entryIn s).m.clock.toNat :=
+      Stmt.Fits.mono (by rw [e1]; omega) body hfit
+    simp only [hcn, Bool.false_eq_true, ↓reduceIte] at h
+    cases h1 : Crep.evaluate body.toCrep
+        { Crep.decClock cs with locals := params.zip (args.map .Word) } with
+    | error m => rw [h1] at h; cases h
+    | ok q =>
+      obtain ⟨r1, cs1⟩ := q
+      rw [h1] at h
+      rcases exec_classAt L body params hwf (entryIn s) _ cs1 r1 hs hrun hok1 hrel1 hfit1 h1
+        with ⟨okb, rfl⟩ | rfl | rfl
+      · cases hr2 : (exec L body true (entryIn s)).ret with
+        | true =>
+          simp [St.result, hr2] at h
+          exact .inl ⟨by simp [okb], h.1.symm⟩
+        | false =>
+          refine .inr (.inl ?_)
+          cases hb2 : (exec L body true (entryIn s)).brk <;>
+            cases hc2 : (exec L body true (entryIn s)).cnt <;>
+            simp [St.result, hr2, hb2, hc2] at h <;> exact h.1.symm
+      · simp only at h; cases h; exact .inr (.inl rfl)
+      · simp only at h; cases h; exact .inr (.inr rfl)
+
 /-! ## Teeth
 
 Each weakening of the definitions or of the hypotheses is refuted on a concrete program. -/

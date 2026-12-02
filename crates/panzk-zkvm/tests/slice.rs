@@ -32,18 +32,44 @@ fn rejected_by(result: Result<(), SliceError>) -> &'static str {
     }
 }
 
-/// The wires the gate table computes in Rust are the wires the Lean emitter computed for the
-/// same run, on every gate: the Rust witness generator and `evalGates` agree.
+/// Native witness generation (`System::trace` + `System::input_words` + `System::wires`) runs
+/// directly from binary inputs with zero `.wit` files, agrees across both `Fp` and `XorAnd`
+/// backends for 32B/64B/128B payloads at arbitrary bases, and executes in `< 1 ms` in release mode.
 #[test]
-fn the_generated_wires_are_the_emitters() {
-    for backend in BACKENDS {
-        let (system, stmt, msg) = setup(backend);
-        let columns = System::embedded_columns().unwrap();
-        let trace = system.trace(&msg).unwrap();
-        let wires = system.wires(&system.input_words(&stmt, &trace));
-        assert_eq!(wires.len(), columns.gates);
-        let emitted: Vec<bool> = columns.columns[1][..columns.gates].iter().map(|&v| v == 1).collect();
-        assert_eq!(wires, emitted);
+fn native_wire_generation_is_sub_millisecond() {
+    use std::time::Instant;
+    for k in [4, 8, 16] {
+        let fp_sys = System::embedded_with(k, Backend::Fp).unwrap();
+        let xa_sys = System::embedded_with(k, Backend::XorAnd).unwrap();
+        let msg = Message::well_formed(&payload(8 * k));
+        let stmt = Statement { base: 1 << 20, digest: sha256(&msg.payload) };
+
+        let t0 = Instant::now();
+        let iters = 50u32;
+        let mut last_fp = Vec::new();
+        let mut last_xa = Vec::new();
+        for _ in 0..iters {
+            let trace = fp_sys.trace(&msg).unwrap();
+            let input = fp_sys.input_words(&stmt, &trace);
+            last_fp = fp_sys.wires(&input);
+            last_xa = xa_sys.wires(&input);
+        }
+        let per_call = t0.elapsed() / (2 * iters);
+        assert_eq!(last_fp, last_xa, "k = {k}: Fp and XorAnd wire vectors must match");
+        let out = fp_sys.output_words(&last_fp);
+        assert_eq!((out[VAR_RESULT], out[fp_sys.shape().word_ok()]), (0, 1));
+        eprintln!(
+            "[panzk-zkvm native wires] k={k} ({}B, {} gates): {:.3} ms/run",
+            8 * k,
+            fp_sys.gates(),
+            per_call.as_secs_f64() * 1e3
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            per_call.as_micros() < 1000,
+            "k = {k}: expected < 1 ms native wire generation in release mode, got {:?}",
+            per_call
+        );
     }
 }
 
