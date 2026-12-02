@@ -1,36 +1,36 @@
-//! `keygate-solana-policy`: deterministic capability, closed dCBOR action
-//! grammar (`DcborTreeAut`), cumulative drawdown/velocity, and convex
-//! risk-polytope (`A x' <= b`) policy engine for Solana AI agent vaults.
+//! `keygate-solana-policy`: deterministic Solana signing policy engine with
+//! closed dCBOR action schema (`DcborTreeAut`), pinned pool allowlists,
+//! spend/velocity/drawdown guardrails, and linear portfolio/position limits.
 //!
-//! Every safety property enforced here holds mathematically even when the
-//! untrusted AI agent is 100% compromised by prompt injection:
+//! Every policy check enforced here runs inside the isolated broker process
+//! even when the untrusted AI agent is compromised by prompt injection:
 //! 1. The agent never possesses Ed25519 private keys.
 //! 2. The agent can only submit closed, zero-free-text typed actions validated
 //!    by [`DcborTreeAut`] (zero arbitrary instructions, accounts, or memos).
 //! 3. Cumulative drawdown from a monotonically ratcheted high-water mark and
-//!    sliding-window + epoch velocity caps stop slow-bleed and burst drains.
-//! 4. Every post-trade portfolio vector `x'` is certified against the owner's
-//!    signed convex risk polytope `A x' <= b` with an explicit slack & Farkas
-//!    dual consistency witness.
+//!    sliding-window + epoch spend caps stop slow-bleed and burst drains.
+//! 4. Every post-trade balance vector `x'` is checked against the owner's
+//!    signed linear position/concentration limits (`A x' <= b`) in exact `i128`
+//!    arithmetic.
 
+pub mod limits;
 pub mod policy;
-pub mod polytope;
 pub mod schema;
 
+pub use limits::{
+    ceil_bps_floor, check_slippage_floor, compute_nav_usd, compute_notional_usd, min_allowed_nav,
+    LimitError, PositionCheckResult, PositionLimit, PositionLimits,
+};
 pub use policy::{
     broker_action_signing_digest, EvaluationContext, PinnedPool, PolicyAdmissionReceipt,
     PolicyEngine, PolicyError, PreparedAction, SignedVaultPolicy, VaultPolicy, ACTION_SIGN_DOMAIN,
     POLICY_SIGN_DOMAIN, RECEIPT_DOMAIN,
 };
-pub use polytope::{
-    ceil_bps_floor, check_slippage_floor, compute_nav_usd, compute_notional_usd, min_allowed_nav,
-    PolytopeError, PolytopeRow, PolytopeWitness, RiskPolytope,
-};
 pub use schema::{
     AgentVaultAction, DcborTreeAut, ExecuteTypedActionWire, SchemaError, BPS_DENOM,
     IX_EXECUTE_TYPED_ACTION, MAX_ACTION_DCBOR_BYTES, MAX_ASSETS, MAX_PINNED_POOLS,
-    MAX_POLYTOPE_ROWS, PAUSE_ACTION_WIRE_LEN, PRICE_SCALE, SWAP_ACTION_WIRE_LEN,
-    TAG_EMERGENCY_PAUSE, TAG_REBALANCE_POLYTOPE, TAG_SWAP_PINNED,
+    MAX_POSITION_LIMITS, PAUSE_ACTION_WIRE_LEN, PRICE_SCALE, SWAP_ACTION_WIRE_LEN,
+    TAG_EMERGENCY_PAUSE, TAG_REBALANCE, TAG_SWAP_PINNED,
 };
 
 #[cfg(test)]
@@ -61,13 +61,13 @@ mod tests {
         let owner_pk: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
         let broker_pk: [u8; 32] = broker.public_key().as_ref().try_into().unwrap();
 
-        // Polytope constraints:
+        // Linear position limits:
         // Row 0 (min USDC floor): -x_usdc <= -20_000_000_000  (i.e. USDC >= 20,000)
         // Row 1 (max SOL cap):     x_sol  <= 500_000_000      (i.e. SOL <= 500)
         // Row 2 (relative SOL concentration: 100*x_sol - 1*x_usdc <= 20_000_000_000)
-        let row0 = PolytopeRow::new([-1, 0, 0, 0, 0, 0, 0, 0], -20_000_000_000i128);
-        let row1 = PolytopeRow::new([0, 1, 0, 0, 0, 0, 0, 0], 500_000_000i128);
-        let row2 = PolytopeRow::new([-1, 100, 0, 0, 0, 0, 0, 0], 20_000_000_000i128);
+        let row0 = PositionLimit::new([-1, 0, 0, 0, 0, 0, 0, 0], -20_000_000_000i128);
+        let row1 = PositionLimit::new([0, 1, 0, 0, 0, 0, 0, 0], 500_000_000i128);
+        let row2 = PositionLimit::new([-1, 100, 0, 0, 0, 0, 0, 0], 20_000_000_000i128);
 
         let policy = VaultPolicy {
             vault_id: [0x77; 32],
@@ -93,9 +93,9 @@ mod tests {
                     max_slippage_bps: 100, // 1.00%
                 },
             ],
-            risk_polytope: RiskPolytope {
+            position_limits: PositionLimits {
                 num_assets: 3,
-                rows: vec![row0, row1, row2],
+                limits: vec![row0, row1, row2],
             },
         };
 
@@ -226,7 +226,6 @@ mod tests {
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 10_000_000,
-            dual_weights: None,
         };
         assert_eq!(
             engine.evaluate_and_commit(action, &ctx).unwrap_err(),
@@ -274,12 +273,11 @@ mod tests {
                 pre_balances: balances,
                 oracle_prices: prices,
                 executed_amount_out: executed_out,
-                dual_weights: None,
             };
 
             match engine.evaluate_and_commit(action, &ctx) {
                 Ok(committed) => {
-                    balances = committed.witness.post_balances;
+                    balances = committed.position_check.post_balances;
                     nonce += 1;
                     // Advance slot past velocity window and epoch past epoch cap so ONLY
                     // cumulative drawdown against the ratcheted HWM can stop the drain!
@@ -327,10 +325,9 @@ mod tests {
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 200_000_000,
-            dual_weights: None,
         };
         let res1 = engine.evaluate_and_commit(a1, &c1).expect("first swap ok");
-        balances = res1.witness.post_balances;
+        balances = res1.position_check.post_balances;
 
         // Action 2 at slot 105 (inside 10-slot window): $15,000 SOL -> USDC -> total $35,000 > $30,000!
         let a2 = AgentVaultAction::SwapPinned {
@@ -349,7 +346,6 @@ mod tests {
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 15_000_000_000,
-            dual_weights: None,
         };
         assert_eq!(
             engine.evaluate_and_commit(a2, &c2).unwrap_err(),
@@ -369,14 +365,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_polytope_concentration_breach() {
+    fn rejects_position_limit_concentration_breach() {
         let (mut engine, _owner, balances, prices) = fixture_engine();
         // Currently: USDC = 60,000, SOL = 300.
         // Row 2 requires: 100 * x_sol - x_usdc <= 20_000_000_000.
-        // Buying 250 SOL for $25,000 USDC yields SOL = 550 (> 500 cap on Row 1!)
-        // AND 100*550 - 35_000 = 20_000 (on Row 2). Even buying 205 SOL for $20,500
-        // breaches Row 1 (SOL = 505 > 500) and Row 2 (100*505 - 39_500 = 11_000 <= 20_000).
-        let action = AgentVaultAction::RebalancePolytope {
+        // Buying 210 SOL for $21,000 USDC breaches Row 1 (SOL = 510 > 500 cap).
+        let action = AgentVaultAction::Rebalance {
             pool_idx: 0,
             in_asset: 0,
             out_asset: 1,
@@ -392,14 +386,13 @@ mod tests {
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 210_000_000,
-            dual_weights: Some(vec![1, 2, 1]),
         };
         assert_eq!(
             engine.evaluate_and_commit(action, &ctx).unwrap_err(),
-            PolicyError::Polytope(PolytopeError::RowBreached {
+            PolicyError::PositionLimit(LimitError::LimitBreached {
                 row: 1,
                 lhs: 510_000_000,
-                rhs: 500_000_000,
+                max_value: 500_000_000,
             })
         );
     }
@@ -423,10 +416,9 @@ mod tests {
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 50_000_000,
-            dual_weights: None,
         };
         let res = engine.evaluate_and_commit(a1, &c1).expect("nonce 1 ok");
-        balances = res.witness.post_balances;
+        balances = res.position_check.post_balances;
 
         // Replaying nonce 1 fails immediately.
         let c_replay = EvaluationContext {
@@ -463,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_forged_owner_policy_signature_and_forged_witness() {
+    fn rejects_forged_owner_policy_signature_and_tampered_headroom() {
         let (engine, _owner, balances, _prices) = fixture_engine();
         let attacker = deterministic_keypair(0x99);
         let mut tampered_policy = engine.policy().clone();
@@ -473,25 +465,25 @@ mod tests {
             PolicyError::InvalidOwnerSignature
         );
 
-        // Tampering a valid witness slack fails independent verification.
-        let mut witness = engine
+        // Tampering a checked headroom fails independent re-verification.
+        let mut check = engine
             .policy()
-            .risk_polytope
-            .prove_feasible(balances, Some(vec![1, 1, 1]), true)
-            .expect("valid witness");
+            .position_limits
+            .check(balances)
+            .expect("valid position check");
         engine
             .policy()
-            .risk_polytope
-            .verify_witness(&witness, true)
-            .expect("honest witness verifies");
-        witness.slacks[0] += 1;
+            .position_limits
+            .verify_result(&check)
+            .expect("honest check verifies");
+        check.headrooms[0] += 1;
         assert!(matches!(
             engine
                 .policy()
-                .risk_polytope
-                .verify_witness(&witness, true)
+                .position_limits
+                .verify_result(&check)
                 .unwrap_err(),
-            PolytopeError::SlackMismatch { row: 0, .. }
+            LimitError::HeadroomMismatch { row: 0, .. }
         ));
     }
 
@@ -516,7 +508,6 @@ mod tests {
             pre_balances: balances,
             oracle_prices: prices,
             executed_amount_out: 200_000_000,
-            dual_weights: None,
         };
         let stale = engine.prepare(action, &ctx).expect("v1 prepares cleanly");
         assert_eq!(stale.policy_version, 1);
