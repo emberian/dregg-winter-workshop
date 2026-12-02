@@ -4,10 +4,10 @@
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
-    sysvars::{clock::Clock, rent::Rent, Sysvar},
+    sysvars::{clock::Clock, Sysvar},
     AccountView, Address, ProgramResult,
 };
-use pinocchio_system::instructions::CreateAccount;
+use pinocchio_system::instructions::CreateAccountAllowPrefund;
 
 use crate::state::{
     AgentVaultConfig, PinnedPoolEntry, PolytopeRowEntry, BPS_DENOM, MAX_ASSETS, MAX_PINNED_POOLS,
@@ -142,8 +142,9 @@ fn handle_init_vault(
         return Err(vault_err(VaultError::InvalidPda));
     }
 
-    let rent = Rent::get()?;
-    let lamports = rent.try_minimum_balance(AgentVaultConfig::LEN)?;
+    if !vault_acc.owned_by(&pinocchio_system::ID) {
+        return Err(vault_err(VaultError::InvalidPda));
+    }
     let bump_slice = [bump];
     let pda_seeds = [
         Seed::from(VAULT_SEED_PREFIX),
@@ -152,13 +153,13 @@ fn handle_init_vault(
         Seed::from(&bump_slice[..]),
     ];
     let signer = [Signer::from(&pda_seeds)];
-    CreateAccount {
-        from: owner_acc,
-        to: vault_acc,
-        lamports,
-        space: AgentVaultConfig::LEN as u64,
-        owner: program_id,
-    }
+    CreateAccountAllowPrefund::with_minimum_balance(
+        owner_acc,
+        vault_acc,
+        AgentVaultConfig::LEN as u64,
+        program_id,
+        None,
+    )?
     .invoke_signed(&signer)?;
 
     let clock = Clock::get()?;

@@ -19,3 +19,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"
 dreggference-wire = { path = "../dreggference-wire" }
 pinocchio = { version = "0.12.0", features = ["alloc", "cpi", "account-resize"] }
 pinocchio-system = { version = "0.7.1", features = ["account-resize"] }
+solana-sha256-hasher = { version = "3.1", features = ["sha2"] }
+spl-token-2022-interface = "4.0.0"
+
+[dev-dependencies]
+solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
