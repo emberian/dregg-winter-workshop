@@ -321,7 +321,7 @@ pub fn prove_hem_quintic_128(
 
 #[cfg(feature = "vulkan")]
 pub fn prove_hem_quintic_128_with_vulkan(
-    gpu: &qsag_accel::vulkan::VulkanFp5Session<'_>,
+    gpu: &qsag_accel::vulkan::PublicVulkanFp5Session<'_>,
     profile: HemQuinticProfile,
     pks: &[ValidatorPublicKey],
     bitmap: &SignerBitmap,
@@ -337,7 +337,7 @@ fn prove_inner(
     bitmap: &SignerBitmap,
     mode: &SigningMode<'_>,
     sigs: &[ValidatorSignature],
-    #[cfg(feature = "vulkan")] gpu: Option<&qsag_accel::vulkan::VulkanFp5Session<'_>>,
+    #[cfg(feature = "vulkan")] gpu: Option<&qsag_accel::vulkan::PublicVulkanFp5Session<'_>>,
 ) -> Result<HemQuinticProof, Error> {
     let st = statement(profile, pks, bitmap, mode)?;
     if sigs.len() != st.signers.len()

@@ -77,7 +77,7 @@ trait Exchange {
 ))]
 struct Logged<'a, 'b> {
     resident: &'a mut crate::vulkan_ffi::Resident<'b>,
-    session: &'a VulkanFp5Session<'a>,
+    session: &'a PublicVulkanFp5Session<'a>,
     hash: Option<Sha256Hasher>,
     primary: KernelSlot,
 }
@@ -151,7 +151,7 @@ impl Exchange for Logged<'_, '_> {
     }
 }
 
-impl VulkanFp5Session<'_> {
+impl PublicVulkanFp5Session<'_> {
     fn resident(
         &self,
         primary: KernelSlot,
@@ -439,7 +439,7 @@ pub struct RowEvaluations {
     pub boundary_sbox: [[u64; 5]; 8],
     pub boundary_mul: [[u64; 5]; 3],
 }
-impl VulkanFp5Session<'_> {
+impl PublicVulkanFp5Session<'_> {
     /// Evaluate and contract three gate tables and their equality weights in VRAM.
     /// The challenge callback runs on the host with the workspace held exclusively.
     pub fn row_sumcheck(
@@ -571,7 +571,7 @@ pub trait WhirChallenges {
     fn mix(&mut self, products: [[u64; 5]; 2]) -> [[u64; 5]; 3];
 }
 
-impl VulkanFp5Session<'_> {
+impl PublicVulkanFp5Session<'_> {
     /// Fold monomial coefficients and their dual kernel. Interior tables stay
     /// resident until the last challenge. Each round exchanges five products.
     /// The transcript callbacks run on the host with the workspace held exclusively.

@@ -5,7 +5,7 @@ use crate::zk_hem::v2::{
     hash::{CanopyHash, CanopyTree},
 };
 use alloc::vec::Vec;
-use qsag_accel::vulkan::{CanopyProfile, VulkanError, VulkanFp5Session};
+use qsag_accel::vulkan::{CanopyProfile, PublicVulkanFp5Session, VulkanError, VulkanFp5Session};
 use qsag_core::wipe::SecretBuffer;
 
 pub(crate) fn unpack(words: [u64; 5]) -> Fp5 {
@@ -88,7 +88,7 @@ pub(crate) fn tree<const N: usize, const L: usize>(
 /// VRAM-resident base-field `coset_lde -> canopy` returning raw canonical codeword words
 /// directly (eliminating both the PCIe codeword re-upload and full-codeword CPU unpack).
 pub(crate) fn commit_base_words<const N: usize>(
-    gpu: &VulkanFp5Session<'_>,
+    gpu: &PublicVulkanFp5Session<'_>,
     hasher: impl CanopyHash<N>,
     values: &[F],
     log: usize,
@@ -112,7 +112,7 @@ pub(crate) fn commit_base_words<const N: usize>(
 /// directly (eliminating both the PCIe codeword re-upload and full-codeword CPU unpack).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_ext_words<const N: usize>(
-    gpu: &VulkanFp5Session<'_>,
+    gpu: &PublicVulkanFp5Session<'_>,
     hasher: impl CanopyHash<N>,
     values: &[Fp5],
     log: usize,
