@@ -34,6 +34,9 @@ layout(push_constant) uniform Push {
 } pc;
 
 shared uint64_t sh[128 * 5];
+shared uint64_t zt[64];   // zeta_inv^i for i < half0 (twiddle table; replaces per-stage fp_pow)
+shared uint64_t x0[64];   // w_inv^f for each local fiber f < fibers_per_wg
+shared uint64_t x0g;      // w_inv^wg_first_leaf (group base of the chirp)
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -81,6 +84,24 @@ void main() {
             sh[widx] = v;
         }
     }
+
+    // Per-workgroup constant setup (akapug fulcrum: hoist the repeated per-thread power chains).
+    //   x0[f] = w_inv^(wg_first_leaf + f)  -- one fp_pow for the group base plus one per stride,
+    //                                      instead of a full fp_pow(w_inv, leaf_j) on every thread.
+    //   zt[i] = zeta_inv^i for i < half0    -- stage st needs zeta_inv_st^s = zeta_inv^(s << st),
+    //                                      so one table replaces fp_pow(zeta_inv, s) every stage.
+    // Every entry is the same canonical field element the power chain produced: bit-identical.
+    uint64_t w_inv = params[0];
+    uint64_t zeta0 = params[1];
+    if (t == 0u) {
+        x0g = fp_pow(w_inv, wg_first_leaf);
+    }
+    if (t < fibers_per_wg) {
+        x0[t] = fp_pow(w_inv, t);
+    }
+    if (t < half0) {
+        zt[t] = fp_pow(zeta0, t);
+    }
     barrier();
 
     uint f_local = t / half0;
@@ -88,9 +109,7 @@ void main() {
     bool active_fiber = f_local < live_fibers;
     uint leaf_j = wg_first_leaf + f_local;
 
-    uint64_t w_inv = params[0];
-    uint64_t zeta_inv = params[1];
-    uint64_t x0_inv = active_fiber ? fp_pow(w_inv, leaf_j) : 1ul;
+    uint64_t x0_inv = fp_mul(x0g, x0[f_local]);
 
     for (uint st = 0u; st < k; ++st) {
         uint cur_half = width >> (st + 1u);
@@ -105,9 +124,9 @@ void main() {
                 ri[c] = params[2u + 5u * st + c];
             }
             ext5_add(a, b, sum_ab);
-            ext5_mul_base(sum_ab, FP_INV_TWO, term0);
+            ext5_half(sum_ab, term0);
             ext5_sub(a, b, diff_ab);
-            uint64_t scale = fp_mul(fp_mul(x0_inv, FP_INV_TWO), fp_pow(zeta_inv, s));
+            uint64_t scale = fp_mul(fp_half(x0_inv), zt[s << st]);
             ext5_mul_base(diff_ab, scale, scaled_diff);
             ext5_mul(ri, scaled_diff, term1);
             ext5_add(term0, term1, next_val);
@@ -121,7 +140,6 @@ void main() {
         }
         barrier();
         x0_inv = fp_mul(x0_inv, x0_inv);
-        zeta_inv = fp_mul(zeta_inv, zeta_inv);
     }
 
     if (active_fiber && s == 0u) {

@@ -14,6 +14,19 @@ void ext5_sub(uint64_t a[5], uint64_t b[5], out uint64_t o[5]) {
     }
 }
 
+// Branchless a * FP_INV_TWO = a / 2 mod p for canonical a < p: an even a halves by the shift, an odd
+// a takes (a + p) / 2 = (a >> 1) + (p + 1) / 2 with no multiply and no reduction. Bit-identical to
+// ext5_mul_base(x, FP_INV_TWO, out) on canonical inputs.
+uint64_t fp_half(uint64_t a) {
+    return (a >> 1u) + (a & 1ul) * ((FP_P + 1ul) >> 1u);
+}
+
+void ext5_half(uint64_t a[5], out uint64_t o[5]) {
+    [[unroll]] for (uint i = 0u; i < 5u; ++i) {
+        o[i] = fp_half(a[i]);
+    }
+}
+
 void ext5_mul_base(uint64_t a[5], uint64_t s, out uint64_t o[5]) {
     [[unroll]] for (uint i = 0u; i < 5u; ++i) {
         o[i] = fp_mul(a[i], s);
