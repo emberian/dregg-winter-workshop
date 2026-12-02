@@ -712,11 +712,13 @@
     return plaintext;
   }
 
-  function deriveResponseStream(jobId, modelId, userPk, ephemPk, shared, len) {
+  const RESPONSE_VERSION = 2;
+  function deriveResponseStream(program, jobId, modelId, userPk, ephemPk, shared, len) {
     const raw = turboShake256(
       0x44,
       [
-        asciiBytes("dreggference/response-kdf/v1"),
+        asciiBytes("dreggference/response-kdf/v2"),
+        program,
         u64LE(jobId),
         u64LE(modelId),
         userPk,
@@ -729,13 +731,14 @@
     return { macKey: raw.slice(0, 32), pad: raw.slice(32) };
   }
 
-  function computeResponseTag(macKey, jobId, modelId, userPk, ephemPk, ciphertext) {
+  function computeResponseTag(program, macKey, jobId, modelId, userPk, ephemPk, ciphertext) {
     return turboShake256(
       0x45,
       [
-        asciiBytes("dreggference/response-aead/v1"),
+        asciiBytes("dreggference/response-aead/v2"),
+        program,
         macKey,
-        new Uint8Array([ENVELOPE_VER]),
+        new Uint8Array([RESPONSE_VERSION]),
         u64LE(jobId),
         u64LE(modelId),
         userPk,
@@ -747,28 +750,28 @@
     );
   }
 
-  function encryptResponseForUser(userPk, jobId, modelId, plaintext, ephemSecret32) {
+  function encryptResponseForUser(program, userPk, jobId, modelId, plaintext, ephemSecret32) {
     const ephemPk = x25519PublicKey(ephemSecret32);
     const userMont = ed25519PkToMontgomery(userPk);
     const shared = x25519Mul(ephemSecret32, userMont);
-    const { pad, macKey } = deriveResponseStream(jobId, modelId, userPk, ephemPk, shared, plaintext.length);
+    const { pad, macKey } = deriveResponseStream(program, jobId, modelId, userPk, ephemPk, shared, plaintext.length);
     const ciphertext = new Uint8Array(plaintext.length);
     for (let i = 0; i < plaintext.length; i++) ciphertext[i] = plaintext[i] ^ pad[i];
-    const tag = computeResponseTag(macKey, jobId, modelId, userPk, ephemPk, ciphertext);
-    const wire = concatBytes([RESPONSE_MAGIC, new Uint8Array([ENVELOPE_VER]), ephemPk, tag, ciphertext]);
+    const tag = computeResponseTag(program, macKey, jobId, modelId, userPk, ephemPk, ciphertext);
+    const wire = concatBytes([RESPONSE_MAGIC, new Uint8Array([RESPONSE_VERSION]), ephemPk, tag, ciphertext]);
     return { ephemPk, tag, ciphertext, wire };
   }
 
-  function decryptResponseAsUser(userKp, jobId, modelId, wire) {
-    if (wire.length < ENVELOPE_OVERHEAD || !bytesEq(wire.slice(0, 4), RESPONSE_MAGIC) || wire[4] !== ENVELOPE_VER) {
+  function decryptResponseAsUser(program, userKp, jobId, modelId, wire) {
+    if (wire.length < ENVELOPE_OVERHEAD || !bytesEq(wire.slice(0, 4), RESPONSE_MAGIC) || wire[4] !== RESPONSE_VERSION) {
       throw new Error("Malformed DFRS response envelope");
     }
     const ephemPk = wire.slice(5, 37);
     const tag = wire.slice(37, 53);
     const ciphertext = wire.slice(53);
     const shared = x25519Mul(userKp.x25519Secret, ephemPk);
-    const { pad, macKey } = deriveResponseStream(jobId, modelId, userKp.publicKey, ephemPk, shared, ciphertext.length);
-    const expectedTag = computeResponseTag(macKey, jobId, modelId, userKp.publicKey, ephemPk, ciphertext);
+    const { pad, macKey } = deriveResponseStream(program, jobId, modelId, userKp.publicKey, ephemPk, shared, ciphertext.length);
+    const expectedTag = computeResponseTag(program, macKey, jobId, modelId, userKp.publicKey, ephemPk, ciphertext);
     if (!bytesEq(expectedTag, tag)) throw new Error("DFRS authentication tag mismatch");
     const plaintext = new Uint8Array(ciphertext.length);
     for (let i = 0; i < ciphertext.length; i++) plaintext[i] = ciphertext[i] ^ pad[i];

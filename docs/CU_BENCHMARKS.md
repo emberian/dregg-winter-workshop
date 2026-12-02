@@ -17,6 +17,8 @@ The historical table uses the SBF build at `0e87c8a`. PDA derivation costs vary 
 | Registered rank-16 winning-tile verification | LiteSVM | 893,421 |
 | Rank-128 inadmissible PTQ1 block and slash | LiteSVM | 305,034 |
 
-The current 7,726-byte R1 fixture completed in 31 LiteSVM verification transactions totaling 20,813,804 CU. The peak was 895,111 CU. The browser trace records each transaction. The bound statement permits a verified zero-escrow diagnostic to settle.
+The current loopback validator used 74,431 CU to settle the masked-matrix job. In LiteSVM the full receipt verification used 398,693 CU and the inadmissible H_128 block slash used 985,835 CU.
+
+The current 7,726-byte R1 fixture completed in 31 LiteSVM verification transactions totaling 20,767,106 CU. The peak was 893,611 CU. The browser trace records each transaction. The bound statement permits a verified zero-escrow diagnostic to settle.
 
 Reproduce the core measurements after building the programs with `cargo test -p dreggference-sdk --test svm_e2e -- --nocapture`. The local validator and standalone auction and court instructions have their own measurement guides. [Validator smoke](VALIDATOR_SMOKE.md) · [Auction and court benchmarks](DARKFBA_AND_DISPUTE_CU.md)

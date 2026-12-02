@@ -336,7 +336,7 @@ impl OuterLabPlan {
     }
 
     pub fn transcript_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24 + self.rounds.len() * 48);
+        let mut out = Vec::with_capacity(32 + self.rounds.len() * 54);
         out.extend_from_slice(&(self.n0 as u64).to_le_bytes());
         out.extend_from_slice(&self.in_bound_sq.to_le_bytes());
         out.extend_from_slice(&(self.rounds.len() as u64).to_le_bytes());

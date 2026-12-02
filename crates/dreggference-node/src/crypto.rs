@@ -11,7 +11,7 @@ use solana_keypair::Keypair;
 use thiserror::Error;
 
 pub const RESPONSE_ENVELOPE_MAGIC: [u8; 4] = *b"DFRS";
-pub const ENVELOPE_VERSION: u8 = 1;
+pub const ENVELOPE_VERSION: u8 = 2;
 pub const RESPONSE_ENVELOPE_OVERHEAD: usize = 4 + 1 + 32 + 16; // 53 bytes
 
 const DS_RESPONSE_KDF: u8 = 0x44;
@@ -107,15 +107,17 @@ impl ResponseCiphertext {
 }
 
 fn derive_response_stream(
+    program: &[u8; 32],
     job_id: u64,
     model_id: u64,
     user_pk: &[u8; 32],
     ephem_pk: &[u8; 32],
     shared: &[u8; 32],
     len: usize,
-) -> (Vec<u8>, [u8; 32]) {
+) -> (Vec<u8>, [u8; 32]){
     let mut xof = TurboShake256::new(DS_RESPONSE_KDF);
-    xof.absorb(b"dreggference/response-kdf/v1")
+    xof.absorb(b"dreggference/response-kdf/v2")
+        .absorb(program)
         .absorb_u64(job_id)
         .absorb_u64(model_id)
         .absorb(user_pk)
@@ -135,15 +137,17 @@ fn derive_response_stream(
 }
 
 fn compute_response_tag(
+    program: &[u8; 32],
     mac_key: &[u8; 32],
     job_id: u64,
     model_id: u64,
     user_pk: &[u8; 32],
     ephem_pk: &[u8; 32],
     ciphertext: &[u8],
-) -> [u8; 16] {
+) -> [u8; 16]{
     let mut h = TurboShake256::new(DS_RESPONSE_AEAD);
-    h.absorb(b"dreggference/response-aead/v1")
+    h.absorb(b"dreggference/response-aead/v2")
+        .absorb(program)
         .absorb(mac_key)
         .absorb(&[ENVELOPE_VERSION])
         .absorb_u64(job_id)
@@ -160,6 +164,7 @@ fn compute_response_tag(
 /// immutable `(job_id, model_id, user_pk)` into the AEAD associated data so decryption stays
 /// valid even after an erasure state transition advances `job.settled_root`.
 pub fn encrypt_response_for_user(
+    program: &[u8; 32],
     user_pk: &[u8; 32],
     job_id: u64,
     model_id: u64,
@@ -170,6 +175,7 @@ pub fn encrypt_response_for_user(
     let user_mont = ed25519_pk_to_montgomery(user_pk)?;
     let shared = x25519_ecdh(ephem_secret, &user_mont)?;
     let (pad, mac_key) = derive_response_stream(
+        program,
         job_id,
         model_id,
         user_pk,
@@ -178,7 +184,15 @@ pub fn encrypt_response_for_user(
         plaintext.len(),
     );
     let ciphertext: Vec<u8> = plaintext.iter().zip(&pad).map(|(p, k)| p ^ k).collect();
-    let tag = compute_response_tag(&mac_key, job_id, model_id, user_pk, &ephem_pk, &ciphertext);
+    let tag = compute_response_tag(
+        program,
+        &mac_key,
+        job_id,
+        model_id,
+        user_pk,
+        &ephem_pk,
+        &ciphertext,
+    );
     Ok(ResponseCiphertext {
         ephem_pk,
         tag,
@@ -188,6 +202,7 @@ pub fn encrypt_response_for_user(
 
 /// Decrypt and authenticate a [`ResponseCiphertext`] using the user's Solana [`Keypair`].
 pub fn decrypt_response_as_user(
+    program: &[u8; 32],
     user_kp: &Keypair,
     job_id: u64,
     model_id: u64,
@@ -197,6 +212,7 @@ pub fn decrypt_response_as_user(
     let sk = keypair_to_x25519_secret(user_kp);
     let shared = x25519_ecdh(sk, &MontgomeryPoint(envelope.ephem_pk))?;
     let (pad, mac_key) = derive_response_stream(
+        program,
         job_id,
         model_id,
         &user_pk,
@@ -205,6 +221,7 @@ pub fn decrypt_response_as_user(
         envelope.ciphertext.len(),
     );
     let expected = compute_response_tag(
+        program,
         &mac_key,
         job_id,
         model_id,
@@ -240,23 +257,24 @@ mod tests {
         // Response encryption & decryption
         let user_pk: [u8; 32] = user.to_bytes()[32..64].try_into().unwrap();
         let completion = b"Encrypted confidential completion: risk is within bounds.";
-        let resp_env = encrypt_response_for_user(&user_pk, 11, 7, completion, [0x77; 32]).unwrap();
+        let resp_env =
+            encrypt_response_for_user(&[1; 32], &user_pk, 11, 7, completion, [0x77; 32]).unwrap();
         let resp_wire = resp_env.to_bytes();
         let resp_parsed = ResponseCiphertext::from_bytes(&resp_wire).unwrap();
 
-        let dec = decrypt_response_as_user(&user, 11, 7, &resp_parsed).unwrap();
+        let dec = decrypt_response_as_user(&[1; 32], &user, 11, 7, &resp_parsed).unwrap();
         assert_eq!(dec, completion);
 
         // Wrong user key MUST fail
         let wrong_user = Keypair::new();
         assert_eq!(
-            decrypt_response_as_user(&wrong_user, 11, 7, &resp_parsed),
+            decrypt_response_as_user(&[1; 32], &wrong_user, 11, 7, &resp_parsed),
             Err(CryptoError::AuthenticationFailed)
         );
 
         // Wrong job_id AAD MUST fail
         assert_eq!(
-            decrypt_response_as_user(&user, 12, 7, &resp_parsed),
+            decrypt_response_as_user(&[1; 32], &user, 12, 7, &resp_parsed),
             Err(CryptoError::AuthenticationFailed)
         );
     }

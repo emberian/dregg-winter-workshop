@@ -53,7 +53,7 @@
     badge("LEAN 4 MECHANIZED", accent: c-cyan),
   ),
   title: [Private Custody, Masked Work and Related Protocols],
-  subtitle: [The payment node runs private custody and exact masked matrix jobs. The adjacent Dark-PoUW and Matrix-FHE protocols have separate implementations and trust assumptions.],
+  subtitle: [The marketplace runs private custody and masked matrix jobs. Dark-PoUW and Matrix-FHE use separate protocols.],
   right-box: box(
     width: 470pt, height: 90pt,
     radius: 10pt,
@@ -110,7 +110,7 @@
     ]
     v(4pt)
     bullet-item(accent: c-emerald, lead: [`DPW_NONLIN=0` Thin-Client / Sovereign Mode:])[
-      The payment node uses a full-size private pad product on the owner. Each assigned member verifies the public masked product with the registered weights.
+      A private one-time hint carries the pad and its precomputed product. The owner subtracts that product online. Each custodian checks the masked result with the registered weights.
     ]
   })
 )
@@ -167,7 +167,7 @@
   554pt,
   "LAYER 2",
   "3-Custodian $DREGG Layer",
-  "HONEST-MAJORITY / 1-OF-3",
+  "TWO HONEST MEMBERS",
   [Thin-client hints, active-malicious `Ext2`/`Ext5` 3PC, smudging-free MPC rounding & attested `ErasureReceipt`.],
   accent: c-amber,
 )
@@ -181,7 +181,7 @@
   pad-y: 9pt,
   crypto-body({
     bullet-item(accent: c-amber, lead: [Mod-`Q` Precomputed Weight Hints (`U_p = S_p W`):])[
-      Precomputed weight hints belong to the separate threshold-inference protocol. The payment node’s reference matrix client currently holds the registered weights.
+      Threshold inference uses shared weight hints. The marketplace owner can consume a private one-time PTQ1 hint to recover its result without loading weights online.
     ]
     v(4pt)
     bullet-item(accent: c-amber, lead: [Active-Malicious `Ext2` / `Ext5` 3PC:])[
@@ -221,17 +221,17 @@
 #card(
   x: 554pt, y: 628pt, w: 492pt, h: 136pt,
   title: "Honest Trust Boundary — 3 Custodians & RAM",
-  tag: "1-OF-3 ERASURE BOUND",
+  tag: "AT MOST ONE CORRUPT",
   accent: c-coral,
   bg: c-coral-bg,
   pad-y: 8pt,
   crypto-body({
-    bullet-item(accent: c-emerald, lead: [IT Unrecoverability under `>= 1` Honest of 3:])[
-      Lean 4 mechanized: even if #strong[2 of 3] custodians snapshot all RAM pre-erasure, 1 honest deletion + refresh leaves both dumps #strong[statistically independent] of `e*` forever.
+    bullet-item(accent: c-emerald, lead: [One custodian snapshot])[
+      One member holds two of the three pair keys. Privacy requires the other two members to keep the missing key secret and carry out retirement.
     ]
     v(4pt)
-    bullet-item(accent: c-coral, lead: [Physical Ground Truth (Zero Magic):])[
-      #strong[2-of-3] pre-clear collusion breaks live 3PC privacy; #strong[3-of-3] pre-erasure RAM snapshots cannot be stopped by math — mitigated via \$DREGG bonds & operator separation.
+    bullet-item(accent: c-coral, lead: [Two custodian snapshots])[
+      #strong[2-of-3] collusion exposes every pair seed and the MAC key. Combined with the ingestion transcript, two pre-erasure dumps can recover the episode after retirement.
     ]
   })
 )
@@ -380,7 +380,7 @@
   pad-y: 9pt,
   crypto-body({
     bullet-item(accent: c-cyan, lead: [Ephemeral Per-Prompt Keys:])[
-      Fresh `X25519` + `TurboSHAKE256` AEAD keys per prompt (and per-session `C127` keys) eliminate cross-request key correlation.
+      The CLI seals text with a fresh XChaCha20-Poly1305 key and nonce. Private response envelopes bind X25519 key agreement to the deployment and job.
     ]
     v(4pt)
     bullet-item(accent: c-emerald, lead: [Configurable Fixed-Bucket Padding:])[

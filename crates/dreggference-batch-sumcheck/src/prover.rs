@@ -799,7 +799,11 @@ impl StaticWeightCommitment {
             (TCommitMsg::Direct(blocks_t), Vec::new())
         };
         let t0_bytes = t0_msg.to_bytes();
-        let weight_commit_root = static_weight_commit_root(&crs_seed, &plan, &t0_bytes);
+        let encoded: Vec<_> = weights_i64
+            .iter()
+            .flat_map(|&w| (w as i16).to_le_bytes())
+            .collect();
+        let weight_commit_root = static_weight_commit_root(&crs_seed, &plan, &t0_bytes, &encoded);
 
         Self {
             v_p,
@@ -817,7 +821,7 @@ impl StaticWeightCommitment {
     }
 
     /// Open `W_tilde(r_pt) = w_eval` against this STATIC `weight_commit_root` via full
-    /// multi-round `Ring71 + OuterLab` (`WOPN || crs_seed || trace_y[0..5] || plan || raw_proof`).
+    /// multi-round `Ring71 + OuterLab` (`WOPN || crs_seed || trace_y[0..5] || plan || signed_i16_weights || raw_proof`).
     pub fn prove_opening(&self, r_pt: &[Ext5], w_eval: Ext5) -> Vec<u8> {
         let v_w = self.v_p as usize + self.v_k as usize + self.v_n as usize;
         assert_eq!(r_pt.len(), v_w);
@@ -880,7 +884,7 @@ impl StaticWeightCommitment {
         let lane: Vec<Ring71Ntt> = lane_coeff.iter().map(|c| c.to_ntt()).collect();
 
         let raw_proof = self.prove_relation(tr, rhs, lane);
-        // Pack `WOPN || crs_seed || trace_y[0..5] || plan || raw_proof`.
+        // Pack `WOPN || crs_seed || trace_y[0..5] || plan || signed_i16_weights || raw_proof`.
         let mut out = Vec::with_capacity(4 + 32 + 5 * RING71_WIRE_BYTES + 256 + raw_proof.len());
         out.extend_from_slice(&WOPEN_STMT_MAGIC);
         out.extend_from_slice(&self.crs.seed);
@@ -888,6 +892,9 @@ impl StaticWeightCommitment {
             out.extend_from_slice(&y.to_wire_bytes());
         }
         write_plan_to(&self.plan, &mut out);
+        for &w in &self.weights_i64 {
+            out.extend_from_slice(&i16::try_from(w).expect("bounded weight").to_le_bytes());
+        }
         out.extend_from_slice(&raw_proof);
         out
     }
@@ -919,7 +926,7 @@ impl StaticWeightCommitment {
         mut lane: Vec<Ring71Ntt>,
     ) -> Vec<u8> {
         // 5. Run full multi-round `OuterLab` prover starting from our static round-0 commitment!
-        let mut plan_buf = [0u8; 24 + 8 * 54];
+        let mut plan_buf = [0u8; crate::zero_copy_olab::PLAN_TRANSCRIPT_MAX_BYTES];
         let plan_tr_len = self.plan.write_transcript_bytes(&mut plan_buf);
         tr.absorb(b"olab/plan", &plan_buf[..plan_tr_len]);
 
@@ -1516,4 +1523,36 @@ pub fn standalone_fixture(n0: usize) -> Vec<u8> {
         .collect();
     StaticWeightCommitment::commit_coefficients(0, 0, 0, witness, [0x31; 32], Some(plan))
         .prove_standalone(b"dreggference/standalone/v2", [0x12; 32])
+}
+
+#[cfg(test)]
+#[test]
+fn opening_checks_each_signed_weight_at_the_bound() {
+    use crate::zero_copy_olab::{
+        init_static_weight_opening, required_state_size_for_proof, step_zero_copy,
+    };
+    for weight in [-129, -128, 128, 129] {
+        let table =
+            StaticWeightCommitment::commit_coefficients(0, 1, 0, vec![weight; 2], [23; 32], None);
+        let point = [Ext5::ONE];
+        let value = Ext5::ONE.mul_base(Fp::from_signed(weight));
+        let proof = table.prove_opening(&point, value);
+        let mut state = vec![0; required_state_size_for_proof(&proof).unwrap()];
+        let digest = [9; 32];
+        init_static_weight_opening(
+            &mut state,
+            &[1; 32],
+            &table.weight_commit_root,
+            1,
+            &point,
+            value,
+            &digest,
+            &proof,
+        )
+        .unwrap();
+        assert_eq!(
+            step_zero_copy(&mut state, &digest, &proof, 1).is_ok(),
+            (-128..=128).contains(&weight)
+        );
+    }
 }

@@ -199,12 +199,7 @@ impl<I: InferenceBackend, B: PeerShareBus> WorkerNode<I, B> {
                         crate::inference::store_matrix_blob(dir, &matrix.output_root, &values)?;
                         matrix.output_root.to_vec()
                     } else {
-                        crate::custodian::diagnostic_envelope(
-                            &job,
-                            model.ptq1_merkle_root,
-                            &context,
-                            &my_pk,
-                        )?
+                        crate::custodian::diagnostic_response(&job, model.ptq1_merkle_root)?
                     };
                     if let Some(proof_bytes) = out.vfhe_proof_bytes {
                         self.pending_vfhe_proofs.insert(job.job_id, proof_bytes);

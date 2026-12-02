@@ -398,6 +398,15 @@ fn localnet_e2e_optimistic_happy_path_and_erasure_receipt() {
         worker_b_usdc
     };
 
+    UserClient::new(&mut h.chain, h.program_id)
+        .retire_completed_episode(
+            &user,
+            &mut submitted,
+            &mut custody,
+            &h.peer_bus,
+            Duration::from_secs(5),
+        )
+        .unwrap();
     // Phase 3: Lead custodian (`committee[0]`) verifies worker packet and submits `PostResponse`.
     let post_cu = poll_members(&mut h.chain, &mut h.custodians, 5)
         .first()
@@ -613,7 +622,7 @@ fn run_eager_pq_vfhe_fixture(label: &str, fixture_bytes: &[u8], work_budget: u8)
     for cust in &mut h.custodians {
         cust.poll_once(&mut h.chain).unwrap();
     }
-    let custody = start_episode(
+    let mut custody = start_episode(
         &mut h.chain,
         h.program_id,
         &mut h.custodians,
@@ -625,6 +634,15 @@ fn run_eager_pq_vfhe_fixture(label: &str, fixture_bytes: &[u8], work_budget: u8)
     );
     // 2. Worker executes inference and hands encrypted response to committee.
     let wrep1 = worker.poll_once(&mut h.chain).unwrap();
+    UserClient::new(&mut h.chain, h.program_id)
+        .retire_completed_episode(
+            &user,
+            &mut submitted,
+            &mut custody,
+            &h.peer_bus,
+            Duration::from_secs(5),
+        )
+        .unwrap();
     assert_eq!(wrep1.jobs_executed, vec![job_id]);
     poll_members(&mut h.chain, &mut h.custodians, 5);
     custody.shutdown().unwrap();
@@ -766,7 +784,7 @@ fn localnet_e2e_streams_50kib_ring71_r2_proof_buffer_and_reclaims_rent() {
     }
 
     // Read the reassembled 50,492 B proof directly back out of the Solana SBF ProofBuffer PDA
-    // and verify bit-exact persistence + full OuterLabVerifyState verification!
+    // and verify byte-exact persistence before handing it to the zero-copy verifier.
     let (buf_pda, _) =
         dreggference_sdk::proof_buffer_pda(&h.program_id, sub.job_id, &worker_kp.pubkey());
     let raw_acc = h.chain.get_account_data(&buf_pda).unwrap().unwrap();
@@ -776,8 +794,73 @@ fn localnet_e2e_streams_50kib_ring71_r2_proof_buffer_and_reclaims_rent() {
         ..dreggference_wire::protocol::ProofBufferHeader::HEADER_LEN + hdr.total_len as usize];
     assert_eq!(payload, FIXTURE_OLAB_R2);
 
-    let mut st = dreggference_wire::outer_lab::OuterLabVerifyState::init(payload).unwrap();
-    while !st.step(payload, 8).unwrap() {}
+    // Feed the exact bytes read from the job PDA to the standalone SBF verifier.
+    use dreggference_batch_sumcheck::{client as batch, zero_copy_olab as zc};
+    let verifier = Address::new_unique();
+    h.chain
+        .load_program_from_file(
+            verifier,
+            &sbf_so_path().with_file_name("dreggference_batch_sumcheck.so"),
+        )
+        .unwrap();
+    let payer = worker_kp.pubkey();
+    let buffer = Keypair::new();
+    let state = Keypair::new();
+    for (account, bytes) in [
+        (&buffer, batch::buffer_account_size(payload.len())),
+        (&state, zc::required_state_size_for_proof(payload).unwrap()),
+    ] {
+        let rent = h.chain.svm.minimum_balance_for_rent_exemption(bytes);
+        let ix = batch::ix_create_session_account(
+            &payer,
+            &account.pubkey(),
+            rent,
+            bytes as u64,
+            &verifier,
+        );
+        h.chain
+            .send_and_confirm(&[ix], &worker_kp, &[&worker_kp, account])
+            .unwrap();
+    }
+    for (i, ix) in batch::build_upload_ixs(&verifier, &buffer.pubkey(), &payer, payload)
+        .into_iter()
+        .enumerate()
+    {
+        let mut keys = vec![&worker_kp];
+        if i == 0 {
+            keys.push(&buffer);
+        }
+        h.chain.send_and_confirm(&[ix], &worker_kp, &keys).unwrap();
+    }
+    let budget = batch::ix_set_compute_unit_limit(1_000_000);
+    let init = batch::ix_init_olab_standalone(&verifier, &state.pubkey(), &buffer.pubkey(), &payer);
+    h.chain
+        .send_and_confirm(&[budget.clone(), init], &worker_kp, &[&worker_kp, &state])
+        .unwrap();
+    for _ in 0..2500 {
+        let bytes = h.chain.get_account_data(&state.pubkey()).unwrap().unwrap();
+        if bytes[zc::OFF_VERIFIED] == 1 {
+            break;
+        }
+        let work = match bytes[zc::OFF_PHASE] {
+            zc::PHASE_INIT_LANE | zc::PHASE_FINAL_UNPACK => 2,
+            zc::PHASE_JL_COMBINE => 3,
+            _ => 1,
+        };
+        let step = batch::ix_step_olab(&verifier, &state.pubkey(), &buffer.pubkey(), work);
+        h.chain
+            .send_and_confirm(&[budget.clone(), step], &worker_kp, &[&worker_kp])
+            .unwrap();
+    }
+    let verified = h.chain.get_account_data(&state.pubkey()).unwrap().unwrap();
+    assert_eq!(verified[zc::OFF_VERIFIED], 1);
+    assert_eq!(verified[zc::OFF_PHASE], zc::PHASE_VERIFIED);
+    for account in [state, buffer] {
+        let close = batch::ix_close_account(&verifier, &account.pubkey(), &payer, &payer);
+        h.chain
+            .send_and_confirm(&[close], &worker_kp, &[&worker_kp])
+            .unwrap();
+    }
 
     // Reclaim 100% of the ~50 KiB ProofBuffer rent lamports cleanly via CloseProofBuffer!
     let bal_before = h.chain.get_lamports(&worker_kp.pubkey()).unwrap();
@@ -891,7 +974,7 @@ fn localnet_e2e_rejects_corrupted_ring71_proof_and_keeps_payout_locked() {
     for cust in &mut h.custodians {
         cust.poll_once(&mut h.chain).unwrap();
     }
-    let custody = start_episode(
+    let mut custody = start_episode(
         &mut h.chain,
         h.program_id,
         &mut h.custodians,
@@ -902,6 +985,15 @@ fn localnet_e2e_rejects_corrupted_ring71_proof_and_keeps_payout_locked() {
         &worker.known_workers,
     );
     worker.poll_once(&mut h.chain).unwrap();
+    UserClient::new(&mut h.chain, h.program_id)
+        .retire_completed_episode(
+            &user,
+            &mut sub,
+            &mut custody,
+            &h.peer_bus,
+            Duration::from_secs(5),
+        )
+        .unwrap();
     poll_members(&mut h.chain, &mut h.custodians, 5);
     custody.shutdown().unwrap();
     // Worker attempting to verify the 1-bit corrupted Ring71 proof MUST fail in SBF!
@@ -1081,6 +1173,7 @@ fn rejects_forged_worker_packet_and_wrong_response_key() {
 
     // Tampered response ciphertext fails user AEAD authentication.
     let mut resp = encrypt_response_for_user(
+        &[1; 32],
         user.pubkey().as_array(),
         0,
         1,
@@ -1090,7 +1183,7 @@ fn rejects_forged_worker_packet_and_wrong_response_key() {
     .unwrap();
     resp.ciphertext[0] ^= 0x80;
     assert_eq!(
-        decrypt_response_as_user(&user, 0, 1, &resp),
+        decrypt_response_as_user(&[1; 32], &user, 0, 1, &resp),
         Err(CryptoError::AuthenticationFailed)
     );
 }
@@ -1230,7 +1323,7 @@ fn localnet_e2e_http_peer_mesh_optimistic_end_to_end() {
         let rep = c.poll_once(&mut h.chain).unwrap();
         assert_eq!(rep.shares_published, vec![sub.job_id]);
     }
-    let custody = start_episode(
+    let mut custody = start_episode(
         &mut h.chain,
         h.program_id,
         &mut http_custodians,
@@ -1241,6 +1334,15 @@ fn localnet_e2e_http_peer_mesh_optimistic_end_to_end() {
         &http_worker.known_workers,
     );
     let wrep = http_worker.poll_once(&mut h.chain).unwrap();
+    UserClient::new(&mut h.chain, h.program_id)
+        .retire_completed_episode(
+            &user,
+            &mut sub,
+            &mut custody,
+            &http_worker.peer_bus,
+            Duration::from_secs(5),
+        )
+        .unwrap();
     assert_eq!(wrep.jobs_executed, vec![sub.job_id]);
 
     assert_eq!(poll_members(&mut h.chain, &mut http_custodians, 5).len(), 1);
@@ -1613,7 +1715,7 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
             public.path(),
         )
         .unwrap();
-    let session = start_episode(
+    let mut session = start_episode(
         &mut h.chain,
         h.program_id,
         &mut h.custodians,
@@ -1635,6 +1737,15 @@ fn masked_ptq1_job_round_trips_only_masked_rows_through_the_worker() {
         worker.poll_once(&mut h.chain).unwrap().jobs_executed,
         vec![submitted.job_id]
     );
+    UserClient::new(&mut h.chain, h.program_id)
+        .retire_completed_episode(
+            &owner,
+            &mut submitted,
+            &mut session,
+            &h.peer_bus,
+            Duration::from_secs(5),
+        )
+        .unwrap();
     // Each member independently needs the masked input, registered weights and complete output.
     assert!(poll_members(&mut h.chain, &mut h.custodians, 1).is_empty());
     for member in &mut h.custodians {

@@ -140,13 +140,6 @@ theorem verifyStateHeader_trailing_digest (disc : Vector UInt8 8) (h : VerifySta
   have hLen : pre.length = 54 := by rw [← hp]; simp [leBytes_length]
   rw [← hLen, List.drop_left]
 
-private theorem vector_eq_of_toList_eq {n : Nat} {a b : Vector UInt8 n}
-    (h : a.toList = b.toList) : a = b := by
-  cases a with | mk arr1 h1 =>
-  cases b with | mk arr2 h2 =>
-    have hArr : arr1 = arr2 := Array.ext' h
-    subst hArr; rfl
-
 /-- Exact wire injectivity of `VerifyStateHeader` (`86 B`): two headers encoding to identical bytes
     must have identical `(jobId, uploader, verified, stateLen, bump, bufferDigest)`. -/
 theorem verifyStateHeader_injective (disc : Vector UInt8 8) {a b : VerifyStateHeader}
@@ -610,10 +603,6 @@ def standaloneInitTranscriptStream (protocol : List UInt8)
   absorbFrame olabLaneLabelBytes laneSeed.toList ++
   absorbFrame olabRhsLabelBytes rhsWire.toList
 
-/-- Legacy pre-fix standalone `Transcript::new(protocol)` stream omitting `crs_seed`, `lane_seed`, `rhs`. -/
-def legacyUnboundTranscriptStream (protocol : List UInt8) : List UInt8 :=
-  absorbFrame trDomainBytes protocol
-
 /-- **Apex Theorem 1A-0c — Standalone `OuterLab` Transcript Absorption Binds `(crs_seed, lane_seed, rhs)`
     (`standalone_transcript_binds_crs_lane_rhs`)**:
     1. `standaloneInitTranscriptStream` is strictly injective over `(protocol, crsSeed, laneSeed, rhsWire)`
@@ -656,7 +645,6 @@ theorem unabsorbed_standalone_rhs_admits_weak_fs_forgery :
     let rhs1 : Vector UInt8 ring71WireBytes := Vector.replicate ring71WireBytes 5
     let rhs2 : Vector UInt8 ring71WireBytes := Vector.replicate ring71WireBytes 6
     crs1 ≠ crs2 ∧ lane1 ≠ lane2 ∧ rhs1 ≠ rhs2 ∧
-    legacyUnboundTranscriptStream proto = legacyUnboundTranscriptStream proto ∧
     standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
       standaloneInitTranscriptStream proto crs1 lane1 rhs2 ∧
     standaloneInitTranscriptStream proto crs1 lane1 rhs1 ≠
@@ -675,7 +663,7 @@ theorem unabsorbed_standalone_rhs_admits_weak_fs_forgery :
   have hCrsLabLt : olabCrsLabelBytes.length < 2 ^ 64 := by decide
   have hLaneLabLt : olabLaneLabelBytes.length < 2 ^ 64 := by decide
   have hRhsLabLt : olabRhsLabelBytes.length < 2 ^ 64 := by decide
-  refine ⟨hCrsNe, hLaneNe, hRhsNe, rfl, ?_, ?_, ?_⟩
+  refine ⟨hCrsNe, hLaneNe, hRhsNe, ?_, ?_, ?_⟩
   · intro hEq
     unfold standaloneInitTranscriptStream at hEq
     simp only [List.append_assoc] at hEq
@@ -715,9 +703,9 @@ def CollisionFree (H : List UInt8 → Digest32) : Prop :=
 def proofBufDomainBytes : List UInt8 :=
   ("dreggference/proof-buf/v1").toUTF8.toList
 
-/-- Exact byte string `"dreggference/frozen-proof/v1"` (`processor.rs:1427`). -/
+/-- Exact byte string `"dreggference/frozen-proof/v2"` (`processor.rs:1427`). -/
 def frozenProofDomainBytes : List UInt8 :=
-  ("dreggference/frozen-proof/v1").toUTF8.toList
+  ("dreggference/frozen-proof/v2").toUTF8.toList
 
 /-- Preimage of `compute_proof_buffer_digest(job_id, proof_kind, payload)` (`protocol.rs:282-290`). -/
 structure ProofBufPreimage where
@@ -834,13 +822,20 @@ def monolithicVerify (spec : OuterLabVerifierSpec) (ctx : JobVerifyContext) (buf
   decide (spec.stmtDigest buf = some ctx.settledRoot) &&
   checkRange (spec.checkUnit buf) 0 (spec.totalUnits buf)
 
-/-- Exact on-chain PDA state machine matching `processor.rs:1294-1609`. -/
+/-- Payload and final 32 bytes of the frozen proof buffer account. The verifier
+    checkpoint stores the original buffer digest. -/
+structure FrozenProofBuffer where
+  payload : List UInt8
+  trailer : Digest32
+  deriving DecidableEq
+
+/-- Abstract upload and resume transitions across the job, buffer and checkpoint accounts. -/
 inductive VerifierMachineState where
   | uninit
   | uploading (jobId : UInt64) (kind : ProofKind) (uploader : Digest32) (totalLen : Nat) (buf : List UInt8)
   | stepping (jobId : UInt64) (kind : ProofKind) (uploader : Digest32) (totalLen : Nat)
-      (ctx : JobVerifyContext) (frozenBuf : List UInt8)
-      (bufferDigest frozenTag : Digest32) (completedUnits : Nat)
+      (ctx : JobVerifyContext) (proofBuffer : FrozenProofBuffer)
+      (bufferDigest : Digest32) (completedUnits : Nat)
   | verified (jobId : UInt64) (kind : ProofKind) (ctx : JobVerifyContext)
       (bufferDigest frozenTag : Digest32)
   | rejected
@@ -880,12 +875,12 @@ def stepMachine (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSp
         if stepCount = tot then
           .verified jobId kind ctx dig tag
         else
-          .stepping jobId kind uploader totalLen ctx liveBuf dig tag stepCount
+          .stepping jobId kind uploader totalLen ctx ⟨liveBuf, tag⟩ dig stepCount
       else
         .rejected
     else
       .rejected
-  | .stepping jobId kind uploader totalLen _ctx frozenBuf dig tag pos,
+  | .stepping jobId kind uploader totalLen _ctx ⟨frozenBuf, tag⟩ dig pos,
       .verifyStep ctx' up liveBuf workBudget =>
     if up = uploader ∧ kind = .ring71OuterLab ∧ ctx'.jobId = jobId ∧
        hashFrozenTag Htag ⟨ctx'.settledRoot, dig, liveBuf⟩ = tag then
@@ -896,7 +891,7 @@ def stepMachine (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerifierSp
           if pos + run = tot then
             .verified jobId kind ctx' dig tag
           else
-            .stepping jobId kind uploader totalLen ctx' frozenBuf dig tag (pos + run)
+            .stepping jobId kind uploader totalLen ctx' ⟨frozenBuf, tag⟩ dig (pos + run)
         else
           .rejected
       else
@@ -926,7 +921,7 @@ theorem frozen_append_rejected (Hbuf Htag : List UInt8 → Digest32) (spec : Out
     (jobId jId : UInt64) (kind : ProofKind) (uploader up : Digest32)
     (totalLen offset pos : Nat) (ctx : JobVerifyContext) (buf chunk : List UInt8)
     (dig tag : Digest32) :
-    stepMachine Hbuf Htag spec (.stepping jobId kind uploader totalLen ctx buf dig tag pos)
+    stepMachine Hbuf Htag spec (.stepping jobId kind uploader totalLen ctx ⟨buf, tag⟩ dig pos)
       (.appendChunk jId up offset chunk) = .rejected := rfl
 
 /-! ## 6. Anti-TOCTOU Freeze-Digest Binding & Explicit Ajtai `t_off` Re-Read Falsifier -/
@@ -949,7 +944,7 @@ def verifyStep_anti_toctou_extract (Hbuf Htag : List UInt8 → Digest32)
     (up : Digest32) (workBudget : Nat) :
     PostFreezeStepOutcome Htag ctx.settledRoot ctx'.settledRoot frozenBuf liveBuf
       (stepMachine Hbuf Htag spec
-        (.stepping jobId kind uploader totalLen ctx frozenBuf dig tag pos)
+        (.stepping jobId kind uploader totalLen ctx ⟨frozenBuf, tag⟩ dig pos)
         (.verifyStep ctx' up liveBuf workBudget)) :=
   if hEq : ctx'.settledRoot = ctx.settledRoot ∧ liveBuf = frozenBuf then
     .intact hEq.1 hEq.2
@@ -970,7 +965,7 @@ def verifyStep_anti_toctou_extract (Hbuf Htag : List UInt8 → Digest32)
     else
       .rejectedStep (by
         dsimp only [stepMachine]
-        rw [ite_false_branch hGuard])
+        rw [ite_eq_right hGuard])
 
 /-- **Apex Theorem 1B-2 — Anti-TOCTOU Mutation Rejection (`rejects_post_freeze_buffer_mutation`)**. -/
 theorem rejects_post_freeze_buffer_mutation (Hbuf Htag : List UInt8 → Digest32)
@@ -981,7 +976,7 @@ theorem rejects_post_freeze_buffer_mutation (Hbuf Htag : List UInt8 → Digest32
     (hMut : ctx'.settledRoot ≠ ctx.settledRoot ∨ liveBuf ≠ frozenBuf)
     (up : Digest32) (workBudget : Nat) :
     stepMachine Hbuf Htag spec
-      (.stepping jobId kind uploader totalLen ctx frozenBuf dig tag pos)
+      (.stepping jobId kind uploader totalLen ctx ⟨frozenBuf, tag⟩ dig pos)
       (.verifyStep ctx' up liveBuf workBudget) = .rejected := by
   let out := @verifyStep_anti_toctou_extract Hbuf Htag spec
     jobId kind uploader totalLen pos ctx ctx' frozenBuf liveBuf dig tag hTag up workBudget
@@ -1100,7 +1095,7 @@ theorem run_buildAppendIxs_exact (Hbuf Htag : List UInt8 → Digest32) (spec : O
     have hCond : jobId = jobId ∧ uploader = uploader ∧ 0 < c.length ∧
         c.length ≤ maxProofChunk ∧ acc.length = acc.length ∧ acc.length + c.length ≤ totalLen :=
       ⟨rfl, rfl, hc.1, hc.2, rfl, by omega⟩
-    rw [ite_true_branch hCond]
+    rw [ite_eq_left hCond]
     have hLen : (acc ++ c).length = acc.length + c.length := List.length_append ..
     rw [← hLen]
     have hRemFit : (acc ++ c).length + (flattenChunks cs).length ≤ totalLen := by rw [hLen]; omega
@@ -1117,7 +1112,7 @@ theorem run_unit_steps_to_verified (Hbuf Htag : List UInt8 → Digest32) (spec :
       pos + rem = spec.totalUnits buf →
       checkRange (spec.checkUnit buf) pos rem = true →
       runMachine Hbuf Htag spec
-        (.stepping jobId .ring71OuterLab uploader totalLen ctx buf dig tag pos)
+        (.stepping jobId .ring71OuterLab uploader totalLen ctx ⟨buf, tag⟩ dig pos)
         (List.replicate rem (.verifyStep ctx uploader buf 1)) =
       .verified jobId .ring71OuterLab ctx dig tag
   | 0, _, hPos, _, _ => absurd hPos (by omega)
@@ -1136,9 +1131,9 @@ theorem run_unit_steps_to_verified (Hbuf Htag : List UInt8 → Digest32) (spec :
     have hNeTot : pos + 1 ≠ spec.totalUnits buf := by omega
     have hStep :
         stepMachine Hbuf Htag spec
-          (.stepping jobId .ring71OuterLab uploader totalLen ctx buf dig tag pos)
+          (.stepping jobId .ring71OuterLab uploader totalLen ctx ⟨buf, tag⟩ dig pos)
           (.verifyStep ctx uploader buf 1) =
-        .stepping jobId .ring71OuterLab uploader totalLen ctx buf dig tag (pos + 1) := by
+        .stepping jobId .ring71OuterLab uploader totalLen ctx ⟨buf, tag⟩ dig (pos + 1) := by
       dsimp only [stepMachine]
       have hMax : max 1 1 = 1 := rfl
       rw [hMax]
@@ -1154,7 +1149,7 @@ def MachineInvariant (Hbuf Htag : List UInt8 → Digest32) (spec : OuterLabVerif
   | .rejected => True
   | .uploading _ _ _ totalLen buf =>
     0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ buf.length ≤ totalLen
-  | .stepping jobId kind _ totalLen ctx frozenBuf dig tag pos =>
+  | .stepping jobId kind _ totalLen ctx ⟨frozenBuf, tag⟩ dig pos =>
     0 < totalLen ∧ totalLen ≤ maxProofBuffer ∧ frozenBuf.length = totalLen ∧
     kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
     dig = hashProofBuf Hbuf ⟨jobId, kind, frozenBuf⟩ ∧
@@ -1180,8 +1175,8 @@ theorem stepMachine_preserves_invariant (Hbuf Htag : List UInt8 → Digest32)
     | initBuffer jobId kind uploader totalLen =>
       dsimp only [stepMachine]
       by_cases hC : 0 < totalLen ∧ totalLen ≤ maxProofBuffer
-      · rw [ite_true_branch hC]; exact ⟨hC.1, hC.2, Nat.zero_le _⟩
-      · rw [ite_false_branch hC]; trivial
+      · rw [ite_eq_left hC]; exact ⟨hC.1, hC.2, Nat.zero_le _⟩
+      · rw [ite_eq_right hC]; trivial
     | _ => simp [stepMachine, MachineInvariant]
   | rejected => rw [rejected_absorbing]; trivial
   | verified _ _ _ _ _ => cases ix <;> trivial
@@ -1192,19 +1187,19 @@ theorem stepMachine_preserves_invariant (Hbuf Htag : List UInt8 → Digest32)
       dsimp only [stepMachine]
       by_cases hC : jId = jobId ∧ up = uploader ∧ 0 < chunk.length ∧ chunk.length ≤ maxProofChunk ∧
           offset = buf.length ∧ buf.length + chunk.length ≤ totalLen
-      · rw [ite_true_branch hC]
+      · rw [ite_eq_left hC]
         exact ⟨hPos, hMax, by rw [List.length_append]; exact hC.2.2.2.2.2⟩
-      · rw [ite_false_branch hC]; trivial
+      · rw [ite_eq_right hC]; trivial
     | verifyStep ctx up liveBuf workBudget =>
       dsimp only [stepMachine]
       by_cases hG : up = uploader ∧ kind = .ring71OuterLab ∧ ctx.jobId = jobId ∧
           buf.length = totalLen ∧ liveBuf = buf ∧ spec.stmtDigest liveBuf = some ctx.settledRoot
-      · rw [ite_true_branch hG]
+      · rw [ite_eq_left hG]
         by_cases hChk : checkRange (spec.checkUnit liveBuf) 0
             (min (spec.totalUnits liveBuf) (max 1 workBudget)) = true
-        · rw [ite_true_branch hChk]
+        · rw [ite_eq_left hChk]
           by_cases hDone : min (spec.totalUnits liveBuf) (max 1 workBudget) = spec.totalUnits liveBuf
-          · rw [ite_true_branch hDone]
+          · rw [ite_eq_left hDone]
             refine ⟨hG.2.1, hG.2.2.1, liveBuf, rfl, rfl, ?_⟩
             unfold monolithicVerify
             have hLenPos : 0 < liveBuf.length := by rw [hG.2.2.2.2.1, hG.2.2.2.1]; exact hPos
@@ -1212,15 +1207,16 @@ theorem stepMachine_preserves_invariant (Hbuf Htag : List UInt8 → Digest32)
             have hAll : checkRange (spec.checkUnit liveBuf) 0 (spec.totalUnits liveBuf) = true := by
               rwa [hDone] at hChk
             simp [hLenPos, hLenMax, hG.2.2.2.2.2, hAll]
-          · rw [ite_false_branch hDone]
+          · rw [ite_eq_right hDone]
             have hLt : min (spec.totalUnits liveBuf) (max 1 workBudget) < spec.totalUnits liveBuf := by
               have := Nat.min_le_left (spec.totalUnits liveBuf) (max 1 workBudget); omega
             exact ⟨hPos, hMax, by rw [hG.2.2.2.2.1, hG.2.2.2.1], hG.2.1, hG.2.2.1, rfl, rfl,
               hG.2.2.2.2.2, hLt, hChk⟩
-        · rw [ite_false_branch hChk]; trivial
-      · rw [ite_false_branch hG]; trivial
+        · rw [ite_eq_right hChk]; trivial
+      · rw [ite_eq_right hG]; trivial
     | _ => simp [stepMachine, MachineInvariant]
-  | stepping jobId kind uploader totalLen ctx frozenBuf dig tag pos =>
+  | stepping jobId kind uploader totalLen ctx proofBuffer dig pos =>
+    obtain ⟨frozenBuf, tag⟩ := proofBuffer
     rcases hInv with ⟨hPos, hMax, hLenEq, hKind, hCtxJ, hDig, hTag, hStmt, hPosLt, hChkPre⟩
     cases ix with
     | verifyStep ctx' up liveBuf workBudget =>
@@ -1230,16 +1226,16 @@ theorem stepMachine_preserves_invariant (Hbuf Htag : List UInt8 → Digest32)
         dsimp only [stepMachine]
         by_cases hG : up = uploader ∧ kind = .ring71OuterLab ∧ ctx'.jobId = jobId ∧
             hashFrozenTag Htag ⟨ctx'.settledRoot, dig, liveBuf⟩ = tag
-        · rw [ite_true_branch hG, ite_true_branch hPosLt]
+        · rw [ite_eq_left hG, ite_eq_left hPosLt]
           by_cases hRun : checkRange (spec.checkUnit liveBuf) pos
               (min (spec.totalUnits liveBuf - pos) (max 1 workBudget)) = true
-          · rw [ite_true_branch hRun]
+          · rw [ite_eq_left hRun]
             have hComb : checkRange (spec.checkUnit liveBuf) 0
                 (pos + min (spec.totalUnits liveBuf - pos) (max 1 workBudget)) = true := by
               rw [checkRange_add, Nat.zero_add, hChkPre, hRun]; rfl
             by_cases hDone : pos + min (spec.totalUnits liveBuf - pos) (max 1 workBudget) =
                 spec.totalUnits liveBuf
-            · rw [ite_true_branch hDone]
+            · rw [ite_eq_left hDone]
               refine ⟨hKind, hG.2.2.1, liveBuf, hDig, ?_, ?_⟩
               · rw [hRootEq]; exact hTag
               · unfold monolithicVerify
@@ -1248,14 +1244,14 @@ theorem stepMachine_preserves_invariant (Hbuf Htag : List UInt8 → Digest32)
                 have hAll : checkRange (spec.checkUnit liveBuf) 0 (spec.totalUnits liveBuf) = true := by
                   rwa [hDone] at hComb
                 simp [hLenPos, hLenMax, hRootEq, hStmt, hAll]
-            · rw [ite_false_branch hDone]
+            · rw [ite_eq_right hDone]
               have hNextLt : pos + min (spec.totalUnits liveBuf - pos) (max 1 workBudget) <
                   spec.totalUnits liveBuf := by
                 have := Nat.min_le_left (spec.totalUnits liveBuf - pos) (max 1 workBudget); omega
               exact ⟨hPos, hMax, hLenEq, hKind, hG.2.2.1, hDig, by rw [hRootEq]; exact hTag,
                 by rw [hRootEq]; exact hStmt, hNextLt, hComb⟩
-          · rw [ite_false_branch hRun]; trivial
-        · rw [ite_false_branch hG]; trivial
+          · rw [ite_eq_right hRun]; trivial
+        · rw [ite_eq_right hG]; trivial
       · have hMut : ctx'.settledRoot ≠ ctx.settledRoot ∨ liveBuf ≠ frozenBuf := by
           by_cases hr : ctx'.settledRoot = ctx.settledRoot
           · right; intro hb; exact hSame ⟨hr, hb⟩
@@ -1344,7 +1340,7 @@ theorem chunked_verify_iff_monolithic (Hbuf Htag : List UInt8 → Digest32)
         have hFirst : stepMachine Hbuf Htag spec
             (.uploading ctx.jobId .ring71OuterLab uploader buf.length buf)
             (.verifyStep ctx uploader buf 1) =
-            .stepping ctx.jobId .ring71OuterLab uploader buf.length ctx buf dig tag 1 := by
+            .stepping ctx.jobId .ring71OuterLab uploader buf.length ctx ⟨buf, tag⟩ dig 1 := by
           dsimp only [stepMachine]
           have hMax : max 1 1 = 1 := rfl
           rw [hMax]

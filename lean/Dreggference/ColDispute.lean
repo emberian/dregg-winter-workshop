@@ -9,7 +9,7 @@ Mechanizes the exact shipped `#![no_std]` Solana SBF dispute court in
 predicate in `crates/dreggference-wire/src/pouw.rs`, clearly separating shipped `i64` SBF scope
 from planned future `i128` extensions:
 
-1. **Shipped `i64` SBF Scope (`K = 5120, Q5`, `ptj1_encoded_length`, `complete_cache_size`,
+1. **Shipped `i64` SBF Scope (`K = 5120, Q5`, `ptj1_encoded_length`, `shipped_sbf_court_constants_exact`,
    `columnGroup_length`, `signedI40Int_bounds`, `ptq1Trit_in_ternary`,
    `dotQ5_i64_exact_no_overflow`)**:
    Models `PTJ1` (`198 B`, `sourceJob` at `166..198`), 40-tile `PTC1` (`1,205 B`), `PromptJob`
@@ -35,7 +35,7 @@ from planned future `i128` extensions:
 4. **Separated Future `i128` Extension Scope (`FutureI128Extension`)**:
    Explicitly isolated from the shipped `i64` SBF binary: proves `k34816_q6_exceeds_i64_requires_i128`
    (showing why larger `K ∈ {17408, 34816}` / `Q6` configs cannot run on `i64`) alongside
-   `future_i128_col_inner_prod_no_overflow`.
+   `FutureI128Extension.k34816_q6_exceeds_i64_requires_i128`.
 5. **Adversarial Dispute Falsifiers (`unsigned_scale_reinterpretation_frames_honest_miner`,
    `unbound_merkle_index_frames_honest_miner`)**.
 -/
@@ -566,7 +566,7 @@ theorem forged_cell_admits_slash (H : TileTreeHasher) (S : ShaMatrixHasher)
   have hTop : w.tileOpenings.length = 40 ∧ t < m ∧
       w.rowPath.length = rowDepth ∧ w.outputPath.length = outputDepth :=
     ⟨hStepsLen, ht, hRowPathLen, hOutPathLen⟩
-  rw [ite_true_branch hTop]
+  rw [ite_eq_left hTop]
   dsimp only [w]
   rw [hHonestCache]
   dsimp only []
@@ -574,16 +574,13 @@ theorem forged_cell_admits_slash (H : TileTreeHasher) (S : ShaMatrixHasher)
   · have hRoots : merkleFold S.nodeHash (S.rowLeaf t honestRow) t honestRowPath = inputRoot ∧
         merkleFold S.nodeHash (S.outputLeaf t j forgedClaim) (t * n + j) forgedOutPath = outputRoot :=
       ⟨hHonestRowRoot, hForgedOutRoot⟩
-    rw [ite_true_branch hRoots]
+    rw [ite_eq_left hRoots]
     have hNe : dotQ5 honestRow ⟨honestSlices.toArray, by simpa using hSLen⟩ ≠ forgedClaim :=
       Ne.symm hForged
-    rw [ite_false_branch hNe]
+    rw [ite_eq_right hNe]
   · rename_i hNot; exact False.elim (hNot hSLen)
 
 /-! ## 5. Full-Block `dark-pouw/kron-projection/v1` Admissibility & Rank Soundness (`pouw.rs:555-665`) -/
-
-/-- Exact minimum projected rank threshold `KRON_UNFOLD_MIN_RANK = 12` (`pouw.rs:34`). -/
-def kronUnfoldMinRank : Nat := 12
 
 /-- Exact ASCII domain bytes `"dark-pouw/kron-projection/v1"` (`pouw.rs:565`). -/
 def kronProjDomainBytes : List UInt8 :=
@@ -873,12 +870,12 @@ theorem hasRankLe_of_col_support {m n : Nat} (p : Nat) (E : Fin m → Fin n → 
           intro hColEq
           have hIdxEq := nodup_getElem_inj hNodup t.isLt hIdx hColEq
           exact ht (Fin.ext hIdxEq)
-        rw [ite_false_branch ht, ite_false_branch hNeVal, Nat.mul_zero]
+        rw [ite_eq_right ht, ite_eq_right hNeVal, Nat.mul_zero]
     rw [hEq, finSum_indicator_single ⟨idx, hIdx⟩ (E i cols[idx])]
   · have hZero : (fun t : Fin cols.length => L i t * R t j) = (fun _ => 0) := by
       funext t; dsimp only [L, R]
       have hNe : cols[t] ≠ j := fun hE => hMem (hE ▸ List.getElem_mem t.isLt)
-      rw [ite_false_branch hNe, Nat.mul_zero]
+      rw [ite_eq_right hNe, Nat.mul_zero]
     rw [hZero, finSum_zero, hSupp i j hMem, Nat.zero_mod]
 
 /-! ### Finite Pigeonhole & Non-Vacuity: Echelon Pivot Rank `≤` Factorization Rank over `GF(p)` -/
@@ -1059,16 +1056,16 @@ theorem echelon_rows_linearly_independent {m n r : Nat} {p : Nat} (hPrime : Prim
           intro b
           by_cases hLt : b.val < a
           · have hNe : b ≠ ⟨a, ha⟩ := fun h => by have hv : b.val = a := congrArg Fin.val h; omega
-            rw [ite_true_branch hLt, ite_false_branch hNe, Nat.add_zero, hw b hLt]
+            rw [ite_eq_left hLt, ite_eq_right hNe, Nat.add_zero, hw b hLt]
           · by_cases hEq : b = ⟨a, ha⟩
             · subst hEq
-              rw [ite_false_branch hLt, ite_true_branch rfl, Nat.zero_add]
+              rw [ite_eq_right hLt, ite_eq_left rfl, Nat.zero_add]
             · have hGt : (⟨a, ha⟩ : Fin r).val < b.val := by
                 have hNeV : b.val ≠ a := fun h => hEq (Fin.ext h)
                 change a < b.val
                 omega
               have hBelowB : M (rows b) (cols ⟨a, ha⟩) % p = 0 := hBelow ⟨a, ha⟩ b hGt
-              rw [ite_false_branch hLt, ite_false_branch hEq, Nat.add_zero, Nat.zero_mod,
+              rw [ite_eq_right hLt, ite_eq_right hEq, Nat.add_zero, Nat.zero_mod,
                   Nat.mul_mod, hBelowB, Nat.mul_zero, Nat.zero_mod]
         rw [finSum_congr_mod p hTermEq, finSum_add, finSum_indicator_single ⟨a, ha⟩]
       have hU := hClean u (fun _ _ => rfl)
@@ -1229,6 +1226,14 @@ theorem projFull_eq_add_halves (sub p : Nat) (W : Nat → Nat → Nat)
   · have hOdd : j.val % 2 = 1 := by omega
     simp [hOdd]
 
+/-- Rust checks the halves only when each has room for the 16-column projection. -/
+def supportedProjectionRank (sub full even odd : Nat) : Nat :=
+  if sub * sub < 32 then full else min even odd
+
+theorem supported_rank_at_tile_sizes (full even odd : Nat) :
+    supportedProjectionRank (16 / 4) full even odd = full ∧
+    supportedProjectionRank (128 / 4) full even odd = min even odd := by constructor <;> rfl
+
 /-- Pure Kronecker block `W = A_4 ⊗ B_sub` (generalizes Walsh-Hadamard `H_128 = H_4 ⊗ H_32`). -/
 def kronBlock4 (sub : Nat) (A B : Nat → Nat → Nat) : Nat → Nat → Nat :=
   fun row col => A (row / sub) (col / sub) * B (row % sub) (col % sub)
@@ -1343,13 +1348,13 @@ theorem kron_projection_rejects_kron_2x64 (sub p : Nat) (hSub : 0 < sub)
       · subst ht
         have hC1 : t0.val / 2 = a % 2 := by dsimp only [t0]; omega
         have hC2 : t0.val % 2 = b % 2 := by dsimp only [t0]; omega
-        rw [ite_true_branch rfl, hC1, hC2]
+        rw [ite_eq_left rfl, hC1, hC2]
         have hCond : i.val / 4 % 2 = a % 2 ∧ i.val % 4 % 2 = b % 2 := ⟨rfl, rfl⟩
-        rw [ite_true_branch hCond]
+        rw [ite_eq_left hCond]
       · have hNotC : ¬ (i.val / 4 % 2 = t.val / 2 ∧ i.val % 4 % 2 = t.val % 2) := by
           rintro ⟨h1, h2⟩
           apply ht; ext; dsimp only [t0, a, b] at h1 h2 ⊢; omega
-        rw [ite_false_branch ht, ite_false_branch hNotC, Nat.zero_mul]
+        rw [ite_eq_right ht, ite_eq_right hNotC, Nat.zero_mul]
     rw [hSingle, finSum_indicator_single t0]
     dsimp only [unfoldFull, kronBlock2]
     change (A ((a * sub + j.val / sub) / (2 * sub)) ((b * sub + j.val % sub) / (2 * sub)) *
@@ -1408,7 +1413,6 @@ theorem kron_projection_rejects_rank1_plus_sparse_edits (sub p s : Nat) (hSub : 
     · simp only [hP, ↓reduceIte, Nat.add_zero, Nat.zero_mod]
   have hKronHalf : ∀ h : Fin 2, HasRankLe p 1 (unfoldHalf sub p h (kronBlock4 sub A B)) := by
     intro h
-    have hK := (kron_projection_rejects_pure_kronecker sub p hSub hPrime A B G).1
     -- Direct rank-1 witness on `unfoldHalf`:
     refine ⟨fun i _ => A (i.val / 4) (i.val % 4),
             fun _ j => if j.val % 2 = h.val then B (j.val / sub) (j.val % sub) else 0, ?_⟩
@@ -1492,11 +1496,11 @@ theorem kron_projection_rejects_rank1_plus_sparse_edits (sub p s : Nat) (hSub : 
         intro i j hNotIn
         dsimp only [unfoldHalf]
         by_cases hP : j.val % 2 = (0 : Fin 2).val
-        · rw [ite_true_branch hP]
+        · rw [ite_eq_left hP]
           have hP0 : j.val % 2 = 0 := hP
           have hNotOrig : j ∉ editCols := fun hIn => hNotIn (List.mem_filter.mpr ⟨hIn, by simp [hP0]⟩)
           exact hSupp i j hNotOrig
-        · rw [ite_false_branch hP, Nat.zero_mod]
+        · rw [ite_eq_right hP, Nat.zero_mod]
       have hComb := hasRankLe_add (hKronHalf 0) hErr
       rw [← hUnfoldAdd 0] at hComb
       exact ⟨0, hasRankLe_mul_right (hLift (by omega) hComb) G⟩
@@ -1506,11 +1510,11 @@ theorem kron_projection_rejects_rank1_plus_sparse_edits (sub p s : Nat) (hSub : 
         intro i j hNotIn
         dsimp only [unfoldHalf]
         by_cases hP : j.val % 2 = (1 : Fin 2).val
-        · rw [ite_true_branch hP]
+        · rw [ite_eq_left hP]
           have hP1 : j.val % 2 = 1 := hP
           have hNotOrig : j ∉ editCols := fun hIn => hNotIn (List.mem_filter.mpr ⟨hIn, by simp [hP1]⟩)
           exact hSupp i j hNotOrig
-        · rw [ite_false_branch hP, Nat.zero_mod]
+        · rw [ite_eq_right hP, Nat.zero_mod]
       have hComb := hasRankLe_add (hKronHalf 1) hErr
       rw [← hUnfoldAdd 1] at hComb
       exact ⟨1, hasRankLe_mul_right (hLift (by omega) hComb) G⟩
@@ -1576,11 +1580,11 @@ theorem corner_4x4_bypass_closed_by_kron_projection (p : Nat) (hPrime : PrimeMod
     by_cases hEq : i = k ∧ i.val < 12
     · have hCond : i.val / 4 < 4 ∧ i.val % 4 < 4 ∧ k.val / 4 < 4 ∧ k.val % 4 < 4 ∧
           i.val = k.val ∧ i.val < 12 := ⟨ha, hb, hc, hd, congrArg Fin.val hEq.1, hEq.2⟩
-      rw [ite_true_branch hCond, ite_true_branch hEq, h1ModP]
+      rw [ite_eq_left hCond, ite_eq_left hEq, h1ModP]
     · have hNotC : ¬ (i.val / 4 < 4 ∧ i.val % 4 < 4 ∧ k.val / 4 < 4 ∧ k.val % 4 < 4 ∧
           i.val = k.val ∧ i.val < 12) := by
         rintro ⟨_, _, _, _, hV, hLt⟩; exact hEq ⟨Fin.ext hV, hLt⟩
-      rw [ite_false_branch hNotC, ite_false_branch hEq, Nat.zero_mod]
+      rw [ite_eq_right hNotC, ite_eq_right hEq, Nat.zero_mod]
   refine ⟨?_, ?_, ?_⟩
   · apply echelon_rows_linearly_independent hPrime _ (fun k : Fin 12 => ⟨k.val, by omega⟩)
       (fun k : Fin 12 => ⟨k.val, by omega⟩)
@@ -1630,7 +1634,7 @@ theorem corner_4x4_bypass_closed_by_kron_projection (p : Nat) (hPrime : PrimeMod
         let k : Fin 12 := ⟨4 * (j.val / 32) + j.val % 32, by omega⟩
         refine ⟨k, List.mem_finRange k, ?_⟩
         ext; dsimp only [k]; omega
-      rw [ite_false_branch hNotC, Nat.zero_mod]
+      rw [ite_eq_right hNotC, Nat.zero_mod]
     have hRej := kron_projection_rejects_rank1_plus_sparse_edits 32 p 12 (by decide) hPrime
       (fun _ _ => 0) (fun _ _ => 0) E editCols hNodup hLen hSupp G
     rcases hRej.1 with ⟨h, hRk7⟩
@@ -1652,9 +1656,6 @@ namespace FutureI128Extension
 
 def Q4 : Nat := 251 * 241 * 239 * 233
 def Q6 : Nat := Q5 * 227
-
-def H4 : Nat := (Q4 - 1) / 2
-def H6 : Nat := (Q6 - 1) / 2
 
 structure FutureColConfig where
   K : Nat
@@ -1826,12 +1827,12 @@ theorem unbound_merkle_index_frames_honest_miner :
   · unfold buggyUnboundColVerify
     have hm1 : merkleFold (fun l r => l ++ r) ([UInt8.ofNat 1]) 1 [[UInt8.ofNat 0]] =
         [UInt8.ofNat 0] ++ [UInt8.ofNat 1] := by decide
-    rw [ite_true_branch hm1, hCol0, hCol1, colInnerProd_basis0, colInnerProd_basis0]
+    rw [ite_eq_left hm1, hCol0, hCol1, colInnerProd_basis0, colInnerProd_basis0]
     decide
   · unfold boundColVerify
     have hNe : ¬ (1 = 0 ∧ merkleFold (fun l r => l ++ r) ([UInt8.ofNat 1]) 1 [[UInt8.ofNat 0]] =
         [UInt8.ofNat 0] ++ [UInt8.ofNat 1]) := by omega
-    rw [ite_false_branch hNe]
+    rw [ite_eq_right hNe]
 
 /-! ## 8. Compile-Time Pinned Axiom Audit (`#guard_msgs`) -/
 

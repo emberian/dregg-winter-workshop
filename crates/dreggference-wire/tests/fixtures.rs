@@ -90,17 +90,30 @@ fn verifies_real_erasure_receipt_and_rejects_any_byte_flip() {
 
     assert_eq!(FIXTURE_ERASURE.len(), ERASURE_RECEIPT_CORE_BYTES);
     assert_eq!(ERASURE_RECEIPT_BYTES, 1_072);
-    let mut core = *ErasureReceipt::verify_algebraic_core_bytes(FIXTURE_ERASURE)
+    let engine_heads = [
+        [
+            5, 130, 149, 20, 73, 194, 9, 165, 62, 8, 238, 147, 58, 225, 155, 37, 154, 253, 247,
+            138, 72, 47, 158, 177, 126, 134, 78, 26, 89, 215, 106, 236,
+        ],
+        [
+            132, 17, 123, 135, 215, 123, 55, 23, 100, 20, 5, 91, 56, 82, 247, 226, 108, 140, 26,
+            94, 254, 96, 72, 105, 170, 70, 29, 18, 207, 228, 122, 115,
+        ],
+        [
+            176, 33, 167, 189, 177, 21, 116, 206, 174, 13, 51, 233, 87, 119, 52, 125, 45, 240, 214,
+            36, 189, 152, 186, 171, 172, 225, 90, 8, 155, 160, 149, 42,
+        ],
+    ];
+    let mut core = *ErasureReceipt::verify_algebraic_core_bytes(FIXTURE_ERASURE, engine_heads)
         .expect("valid real erasure receipt core");
-    assert_eq!(core.realm, 42);
-    assert_eq!(core.target, 7);
-    core.target = core.realm;
+    assert_eq!((core.realm, core.target), (10, 5));
+    let prev_commits = [[0x11; 32], [0x22; 32], [0x33; 32]];
+    core.realm = 42;
+    core.target = 42;
     core.transcript_tags = core::array::from_fn(|i| {
-        dreggference_wire::erasure::erasure_transcript_tag(i, 42, 42, &core.commits, &core.pi)
+        dreggference_wire::erasure::erasure_transcript_tag(i, 42, 42, &prev_commits, &core.commits, &core.pi)
     });
     let program = [0x43; 32];
-
-    let prev_commits = [[0x11u8; 32], [0x22u8; 32], [0x33u8; 32]];
     let sk0 = SigningKey::from_bytes(&[0xA1u8; 32]);
     let sk1 = SigningKey::from_bytes(&[0xA2u8; 32]);
     let sk2 = SigningKey::from_bytes(&[0xA3u8; 32]);
@@ -171,7 +184,7 @@ fn verifies_real_erasure_receipt_and_rejects_any_byte_flip() {
     let stale = core.attest_with_signing_keys(&program, 42, stale_prev, &[&sk0, &sk1, &sk2]);
     assert_eq!(
         stale.verify(&program, 42, &committee, &stale_prev),
-        Err(ErasureReject::PrevCommitMismatch)
+        Err(ErasureReject::TranscriptBinding)
     );
     // Wrong committee must fail with CustodianMismatch!
     let mut wrong_committee = committee;

@@ -43,9 +43,6 @@ set_option autoImplicit false
 /-! ## 1. Deployed `dreggference-darkfba` Constants & Exact `FBA1` Wire Layout -/
 
 def fbaStateSize     : Nat := 77
-def fbaMaxOrders     : Nat := 2000
-def fbaOpcode2Max    : Nat := 256
-def fbaNumTicks      : Nat := 64
 def fbaEmptyTick     : Nat := 64
 
 /-- Exact `FBA1` 77-byte account state (`dreggference-darkfba/src/lib.rs:12,101-112,148-155`). -/
@@ -181,10 +178,10 @@ theorem firstCrossFrom_spec (book : List FbaOrder) :
   | fuel + 1, start, ⟨k, hk, hSat⟩ => by
     dsimp only [firstCrossFrom]
     by_cases hNow : supply book start ≥ demand book (start + 1)
-    · rw [ite_true_branch hNow]
+    · rw [ite_eq_left hNow]
       refine ⟨Nat.le_refl _, by omega, hNow, ?_⟩
       intro t h1 h2; omega
-    · rw [ite_false_branch hNow]
+    · rw [ite_eq_right hNow]
       cases k with
       | zero =>
         simp only [Nat.add_zero] at hSat
@@ -308,6 +305,25 @@ def opcode2FifoReconstruct (dual : Nat) : Nat → Nat → List FbaOrder → List
       let (fs, rS, rB) := opcode2FifoReconstruct dual remS remB rest
       (fill :: fs, rS, rB)
 
+/-- Reconstructed fills are submitted to settlement only after both u32 marginal budgets reach zero. -/
+def opcode2CheckedFills (dual : Nat) (sell buy : UInt32) (book : List FbaOrder) : Option (List UInt16) :=
+  let result := opcode2FifoReconstruct dual sell.toNat buy.toNat book
+  if result.2 = (0, 0) then some result.1 else none
+
+theorem opcode2_accepted_budgets_exhausted {dual : Nat} {sell buy : UInt32} {book fills}
+    (h : opcode2CheckedFills dual sell buy book = some fills) :
+    (opcode2FifoReconstruct dual sell.toNat buy.toNat book).2 = (0, 0) := by
+  dsimp only [opcode2CheckedFills] at h
+  split at h
+  · rename_i g
+    exact g
+  · cases h
+
+theorem empty_book_clears_at_sentinel :
+    opcode2CheckedFills 0 0 0 [] = some [] ∧ paymentTick [] = fbaEmptyTick ∧
+    verifyOrderLoop fbaEmptyTick 0 false false [] [] := by
+  exact ⟨rfl, rfl, trivial⟩
+
 /-- Single-side FIFO fill slice matching the compact marginal allocation rule. -/
 def fifoSide (buy : Bool) (d : Nat) : Nat → List FbaOrder → List Nat
   | _, [] => []
@@ -338,12 +354,9 @@ private theorem uint16_toNat_ofNat_le {x : Nat} {q : UInt16} (h : x ≤ q.toNat)
   rw [UInt16.toNat_ofNat']
   exact Nat.mod_eq_of_lt (by omega)
 
-/-- **Opcode 2 FIFO Loop Soundness (`opcode2_fifo_satisfies_shipped_loop`)**:
-    For ANY book, `dual < 64`, and initial marginal budgets `(remS, remB)` (with `price = dual`
-    when nonempty, or `price = 64` when `fills` are all zero):
-    `opcode2FifoReconstruct` ALWAYS produces a fill vector satisfying EVERY per-order invariant
-    of `verifyOrderLoop` (box bounds, individual rationality, strict slackness, AND FIFO
-    `marginal_closed` closure)! -/
+/-- Reconstructed per-order fills satisfy the verification loop at price equal to
+    the dual tick. This lemma concerns the individual fills before the remaining
+    marginal budgets and aggregate volume are checked. -/
 theorem opcode2_fifo_satisfies_shipped_loop (dual : Nat) (hDual : dual < fbaEmptyTick) :
     ∀ (book : List FbaOrder) (remS remB : Nat) (mcS mcB : Bool),
       (mcS = true → remS = 0) →
@@ -353,7 +366,7 @@ theorem opcode2_fifo_satisfies_shipped_loop (dual : Nat) (hDual : dual < fbaEmpt
   | o :: os, remS, remB, mcS, mcB, hMcS, hMcB => by
     dsimp only [opcode2FifoReconstruct]
     by_cases hTick : o.tick.val = dual
-    · rw [ite_true_branch hTick]
+    · rw [ite_eq_left hTick]
       cases hBuy : o.buy with
       | true =>
         simp only [↓reduceIte]
@@ -364,7 +377,7 @@ theorem opcode2_fifo_satisfies_shipped_loop (dual : Nat) (hDual : dual < fbaEmpt
         refine ⟨by rw [hTakeNat]; exact hTakeLe, ?_, ?_⟩
         · intro _
           refine ⟨Nat.ne_of_lt hDual, fun _ => by omega, fun hF => by rw [hBuy] at hF; cases hF⟩
-        · rw [ite_true_branch hTick]
+        · rw [ite_eq_left hTick]
           simp only [hBuy, ↓reduceIte, hTakeNat]
           refine ⟨?_, ?_⟩
           · intro hMc
@@ -387,7 +400,7 @@ theorem opcode2_fifo_satisfies_shipped_loop (dual : Nat) (hDual : dual < fbaEmpt
         refine ⟨by rw [hTakeNat]; exact hTakeLe, ?_, ?_⟩
         · intro _
           refine ⟨Nat.ne_of_lt hDual, (fun hT => by rw [hBuy] at hT; cases hT), (fun _ => by omega)⟩
-        · rw [ite_true_branch hTick]
+        · rw [ite_eq_left hTick]
           simp only [hBuy, Bool.false_eq_true, ↓reduceIte, hTakeNat]
           refine ⟨?_, ?_⟩
           · intro hMc
@@ -402,7 +415,7 @@ theorem opcode2_fifo_satisfies_shipped_loop (dual : Nat) (hDual : dual < fbaEmpt
               · have hZ := hMcS hOld; omega
               · omega
             · exact hMcB
-    · rw [ite_false_branch hTick]
+    · rw [ite_eq_right hTick]
       dsimp only [verifyOrderLoop]
       have hTail := opcode2_fifo_satisfies_shipped_loop dual hDual os remS remB mcS mcB hMcS hMcB
       by_cases hItm : (decide (o.tick.val > dual) == o.buy) = true
@@ -416,13 +429,13 @@ theorem opcode2_fifo_satisfies_shipped_loop (dual : Nat) (hDual : dual < fbaEmpt
           · intro hSell
             simp only [hSell, beq_iff_eq, decide_eq_false_iff_not] at hItm
             omega
-        · rw [ite_false_branch hTick]
+        · rw [ite_eq_right hTick]
           exact ⟨by simp, hTail⟩
       · simp only [hItm, Bool.false_eq_true, ↓reduceIte]
         refine ⟨Nat.zero_le _, ?_, ?_⟩
         · intro hNe
           exact False.elim (hNe rfl)
-        · rw [ite_false_branch hTick]
+        · rw [ite_eq_right hTick]
           exact ⟨by simp, hTail⟩
 
 /-! ## 4. General `N`-Order Farkas LP Primal-Dual Theory -/
@@ -772,10 +785,10 @@ theorem verifyOrderLoop_length (price dual : Nat) :
   | mcS, mcB, o :: os, f :: fs, h => by
     rcases h with ⟨_, _, hBranch⟩
     by_cases hTick : o.tick.val = dual
-    · rw [ite_true_branch hTick] at hBranch
+    · rw [ite_eq_left hTick] at hBranch
       have hTail := verifyOrderLoop_length price dual _ _ os fs hBranch.2
       simp [hTail]
-    · rw [ite_false_branch hTick] at hBranch
+    · rw [ite_eq_right hTick] at hBranch
       have hTail := verifyOrderLoop_length price dual mcS mcB os fs hBranch.2
       simp [hTail]
 
@@ -815,7 +828,7 @@ theorem verifyOrderLoop_implies_allOrdersFarkasValid (price dual : Nat) :
                         max (0 : Int) (-((o.tick.val : Int) - (dual : Int))) = 0 ∧
                         max (0 : Int) (-((dual : Int) - (o.tick.val : Int))) = 0 := by omega
            simp [hZero.1, hZero.2.1, hZero.2.2.1, hZero.2.2.2])
-      · rw [ite_false_branch hTick] at hBranch
+      · rw [ite_eq_right hTick] at hBranch
         have hFillEq := hBranch.1
         cases hBuy : o.buy with
         | true =>
@@ -849,9 +862,9 @@ theorem verifyOrderLoop_implies_allOrdersFarkasValid (price dual : Nat) :
             · have hFloorZ : max (0 : Int) (-((dual : Int) - (o.tick.val : Int))) = 0 := by omega
               rw [hFloorZ, Int.zero_mul]
     · by_cases hTick : o.tick.val = dual
-      · rw [ite_true_branch hTick] at hBranch
+      · rw [ite_eq_left hTick] at hBranch
         exact verifyOrderLoop_implies_allOrdersFarkasValid price dual _ _ os fs hBranch.2
-      · rw [ite_false_branch hTick] at hBranch
+      · rw [ite_eq_right hTick] at hBranch
         exact verifyOrderLoop_implies_allOrdersFarkasValid price dual mcS mcB os fs hBranch.2
 
 /-- **Apex Theorem 3F — End-to-End Shipped `dreggference-darkfba` Global Optimality

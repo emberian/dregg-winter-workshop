@@ -53,6 +53,8 @@ SUBCOMMANDS:
   user cancel-expired    Refund the expired escrow (--job-id ID --keypair KEY; SPL accepts --token-program and --payment-ata)
   user decrypt           Fetch and decrypt an existing diagnostic response
   custodian              Run an assigned custody engine and response signer (--state-dir DIR)
+  prepare-matrix-hint WEIGHTS M N FILE   Prepare a private, single-use mask and correction offline.
+                         Pass --masked-matrix-hint FILE PUBLIC_DIR OUTPUT to user submit.
   worker                 Multiply masked rows with --backend ptq1-matrix --model-path WEIGHTS
                          --matrix-dir PUBLIC_DIR --matrix-rows M --matrix-cols N
                          Use --backend mock-echo --allow-mock-echo for a diagnostic commitment.
@@ -141,6 +143,24 @@ fn run() -> Result<(), String> {
     let sub = p
         .next()
         .ok_or_else(|| "missing subcommand (run with --help)".to_string())?;
+    if sub == "prepare-matrix-hint" {
+        let weights = std::fs::read(p.take_val("weights")?).map_err(|e| e.to_string())?;
+        let rows = p.take_val("rows")?.parse().map_err(|_| "invalid rows")?;
+        let cols = p
+            .take_val("columns")?
+            .parse()
+            .map_err(|_| "invalid columns")?;
+        let path = PathBuf::from(p.take_val("private hint path")?);
+        if p.next().is_some() {
+            return Err("unexpected hint arguments".into());
+        }
+        let worker = Ptq1MatrixWorker::new(rows, cols)
+            .and_then(|w| w.with_weight_tiles(weights))
+            .map_err(|e| e.to_string())?;
+        return dreggference_node::inference::MatrixHint::prepare(&worker)
+            .and_then(|hint| hint.write_new(&path))
+            .map_err(|e| e.to_string());
+    }
     let program_id = parse_addr(
         program_id_opt
             .as_deref()
@@ -408,6 +428,7 @@ fn cmd_user_submit(
     let mut keypair_path: Option<PathBuf> = None;
     let mut model_id: u64 = 1;
     let mut mode = JobMode::Optimistic;
+    let mut precomputed_hint = false;
     let mut matrix_files: Option<(PathBuf, PathBuf, PathBuf)> = None;
     let mut prompt_file = PathBuf::from("-");
     let mut peer_urls: Vec<String> = Vec::new();
@@ -446,7 +467,8 @@ fn cmd_user_submit(
                 };
             }
             "--known-worker" => workers.push(parse_addr(&p.take_val(&flag)?, &flag)?.to_bytes()),
-            "--masked-matrix" => {
+            option @ ("--masked-matrix" | "--masked-matrix-hint") => {
+                precomputed_hint = option == "--masked-matrix-hint";
                 matrix_files = Some((
                     p.take_val("packed weights")?.into(),
                     p.take_val("public matrix directory")?.into(),
@@ -568,22 +590,24 @@ fn cmd_user_submit(
             .chain
             .fetch_model(&program_id, model_id)
             .map_err(|e| e.to_string())?;
-        let worker = Ptq1MatrixWorker::new(model.dim_m, model.dim_n)
-            .and_then(|w| w.with_weight_tiles(std::fs::read(weights)?))
-            .map_err(|e| e.to_string())?;
         if model.dim_k != dreggference_node::inference::PTJ1_K as u32
-            || prompt.len() != model.dim_m as usize * 5 * dreggference_node::inference::PTJ1_K
-            || worker.weight_root().map_err(|e| e.to_string())? != model.ptq1_merkle_root
-        {
-            return Err("matrix dimensions or weights differ from the registered model".into());
+            || prompt.len() != model.dim_m as usize * 5 * dreggference_node::inference::PTJ1_K {
+            return Err("matrix dimensions differ from the registered model".into());
         }
-        let rows =
-            dreggference_node::inference::MaskedRows::new(&prompt).map_err(|e| e.to_string())?;
+        use dreggference_node::inference::MatrixHint;
+        let hint = if precomputed_hint {
+            MatrixHint::consume(&weights, model.dim_m, model.dim_n, model.ptq1_merkle_root)
+        } else {
+            let worker = Ptq1MatrixWorker::new(model.dim_m, model.dim_n)
+                .and_then(|w| w.with_weight_tiles(std::fs::read(weights)?)).map_err(|e| e.to_string())?;
+            MatrixHint::prepare(&worker)
+        }.map_err(|e| e.to_string())?;
+        let (rows, correction) = hint.mask(&prompt, model.ptq1_merkle_root).map_err(|e| e.to_string())?;
         wait = true;
         let job = client
             .submit_masked_matrix(&kp, model_id, payment, &rows, &dir)
             .map_err(|e| e.to_string())?;
-        recovery = Some((rows, worker, model.ptq1_merkle_root, dir, out));
+        recovery = Some((correction, dir, out));
         job
     } else {
         client
@@ -622,8 +646,17 @@ fn cmd_user_submit(
             Duration::from_secs(timeout_secs),
         )
         .map_err(|e| e.to_string())?;
+    client
+        .retire_completed_episode(
+            &kp,
+            &mut submitted,
+            &mut custody,
+            &bus,
+            Duration::from_secs(timeout_secs),
+        )
+        .map_err(|e| e.to_string())?;
     if wait {
-        let resp = if let Some((rows, backend, model_root, dir, out)) = recovery {
+        let resp = if let Some((correction, dir, out)) = recovery {
             let start = std::time::Instant::now();
             let job = loop {
                 let job = client
@@ -649,8 +682,8 @@ fn cmd_user_submit(
                 .chunks_exact(8)
                 .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
                 .collect::<Vec<_>>();
-            let clear = rows
-                .recover(&backend, model_root, root, &vals)
+            let clear = correction
+                .recover(root, &vals)
                 .map_err(|e| e.to_string())?;
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -764,7 +797,7 @@ fn cmd_user_submit(
                                 .chain
                                 .fetch_operator_bond(&program_id, &c_addr)
                                 .map_err(|e| e.to_string())?;
-                            cust_tas[i] = if is_dregg && bond.auto_compound != 0 {
+                            cust_tas[i] = if is_dregg && bond.can_compound() {
                                 Address::new_from_array(bond.vault)
                             } else {
                                 derive_ata(&c_addr, &mint, &tp)
@@ -797,7 +830,11 @@ fn cmd_user_submit(
             .chain
             .fetch_config(&program_id)
             .map_err(|e| e.to_string())?;
+        let start = std::time::Instant::now();
         loop {
+            if start.elapsed() >= Duration::from_secs(timeout_secs) {
+                return Err("timed out waiting for settlement or challenge".into());
+            }
             let job = client
                 .chain
                 .fetch_job(&program_id, submitted.job_id)

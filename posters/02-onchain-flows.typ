@@ -1,6 +1,6 @@
 #import "_theme.typ": *
 
-#show: poster-setup.with(title: "dreggference — On-Chain Solana SBF Flows (3 Live Programs, Zero Central Infra)")
+#show: poster-setup.with(title: "dreggference — On-Chain Solana SBF Flows (4 Live Programs, Zero Central Infra)")
 
 #poster-backdrop(glow-left: c-violet, glow-right: c-cyan)
 
@@ -75,7 +75,7 @@
   poster-num: "02 / 03",
   accent: c-violet,
   pills: (
-    badge("3 LIVE SBF PROGRAMS", accent: c-emerald),
+    badge("4 LIVE SBF PROGRAMS", accent: c-emerald),
     badge("PINOCCHIO SOLANA SBF", accent: c-violet),
     badge("ZERO HARDWARE TEEs", accent: c-cyan),
     badge("LEAN 4 MECHANIZED", accent: c-amber),
@@ -157,7 +157,7 @@
 
 #step-box(780pt, 182pt, 348pt, 116pt, "Optimistic Window & Erasure Court", accent: c-violet, tag: "INDIVIDUAL OR FULL RECEIPT", {
   text(size: 9.7pt, fill: c-body, [
-    All three bonds remain locked during the window. A member can post its own engine signature on the agreed transition. Three constituents or one complete receipt advance the root.
+    All three bonds remain locked during the window. Each member can post its own job-bound signature on the agreed transition. Three constituents or one complete receipt advance the root.
   ])
 })
 
@@ -174,8 +174,8 @@
   grid(
     columns: (1.12fr, 0.96fr, 0.92fr),
     column-gutter: 9pt,
-    text(size: 9.2pt, fill: c-body, [#mono("PTJ1", size: 8.5pt, fill: c-coral-hi) #strong[Single-Col Slash (`~133k CU`):] Checks `dot(row, col) mod Q5` against real #mono("4x34816", size: 8.4pt, fill: c-ink) Bonsai Merkle roots (`1,205 B` cache).]),
-    text(size: 9.2pt, fill: c-body, [#mono("DPWT", size: 8.5pt, fill: c-coral-hi) #strong[Inadmissible Block (`~305k CU`):] Rejects low-rank shortcut `128x128` tiles (e.g., `H_128`).]),
+    text(size: 9.2pt, fill: c-body, [#mono("PTJ1", size: 8.5pt, fill: c-coral-hi) #strong[Single-Col Slash (`133,576 CU`):] Checks `dot(row, col) mod Q5` against real #mono("4x34816", size: 8.4pt, fill: c-ink) Bonsai Merkle roots (`1,205 B` cache).]),
+    text(size: 9.2pt, fill: c-body, [#mono("DPWT", size: 8.5pt, fill: c-coral-hi) #strong[Inadmissible Block (`985,835 CU`):] Rejects low-rank shortcut `128x128` tiles (e.g., `H_128`).]),
     text(size: 9.2pt, fill: c-body, [#mono("1,072 B", size: 8.5pt, fill: c-coral-hi) #strong[Erasure Timeout:] Only missing signatures incur timeout penalties.]),
   )
 })
@@ -246,12 +246,12 @@
   590pt, 170pt,
   "FLOW C · PQ PRIMITIVE",
   "Ring71 + OuterLab Verifier",
-  [Stateful PQ lattice verifier for compact `dsig-v2` proofs (`r1`, `n0 = 16`, `22` txs).],
-  ("dreggference-program", "zero BN254 · 100% rent back"),
+  [Stateful PQ lattice verifier for compact `dsig-v2` proofs (`r1`, `n0 = 16`, `31` txs).],
+  ("dreggference-program", "dreggference-batch-sumcheck"),
   accent: c-amber,
 )
 
-#step-box(222pt, 600pt, 238pt, 150pt, "Compact dsig-v2 Witness", accent: c-cyan, tag: "R1 · N0 = 16 · 7,776 B", {
+#step-box(222pt, 600pt, 238pt, 150pt, "Compact dsig-v2 Witness", accent: c-cyan, tag: "R1 · N0 = 16 · 7,726 B", {
   text(size: 9.8pt, fill: c-body, [
     Off-chain #mono("dsig-v2", size: 8.6pt, fill: c-cyan-hi) compiles compact PIOP / custody / receipt relations into a post-quantum #mono("Ring71 + OuterLab", size: 8.6pt, fill: c-cyan-hi) proof (#mono("delta_0 <= 1.0045", size: 8.5pt, fill: c-ink), 144-slot CRT over #mono("Z_{p61}[X]/Phi_71", size: 8.4pt, fill: c-ink), zero trusted setup).
   ])
@@ -259,13 +259,13 @@
 
 #step-box(484pt, 600pt, 272pt, 150pt, "Chunked ProofBuffer Upload", accent: c-amber, tag: "<= 960 B / CHUNK", {
   text(size: 9.8pt, fill: c-body, [
-    #mono("InitProofBuffer", size: 8.5pt, fill: c-ink) + #mono("AppendProofChunk", size: 8.5pt, fill: c-ink) stream the `7,776 B` bundle in `10` MTU-safe txs. Step #0 sets #mono("frozen = 1", size: 8.5pt, fill: c-amber-hi) and pins #mono("buffer_digest", size: 8.5pt, fill: c-amber-hi) inside #mono("VerifyState", size: 8.5pt, fill: c-ink) (`AUDIT-3` anti-TOCTOU).
+    #mono("InitProofBuffer", size: 8.5pt, fill: c-ink) + #mono("AppendProofChunk", size: 8.5pt, fill: c-ink) stream the `7,726 B` bundle in `10` MTU-safe txs. Step #0 pins the payload digest in the verifier checkpoint and writes a 32-byte authentication tag in the proof buffer trailer.
   ])
 })
 
-#step-box(780pt, 600pt, 348pt, 150pt, "Stateful SBF Lattice Stepper", accent: c-violet, tag: "22 TXS · <= 1.0M CU", {
+#step-box(780pt, 600pt, 348pt, 150pt, "Stateful SBF Lattice Stepper", accent: c-violet, tag: "31 TXS · <= 1.0M CU", {
   text(size: 9.8pt, fill: c-body, [
-    The 7,776-byte fixture takes 22 compiled SBF verification steps, using 15,185,490 CU in total and 966,125 CU in the most expensive transaction. Each step checks the frozen input.
+    The 7,726-byte fixture takes 31 compiled SBF verification steps, using 20,767,106 CU in total and 893,611 CU in the most expensive transaction. Each step checks the frozen input.
   ])
 })
 
@@ -288,7 +288,7 @@
 // ===========================================================================
 #card(
   x: 40pt, y: 776pt, w: 1520pt, h: 172pt,
-  title: "Measured Live SBF Envelope (3 Deployed Programs) & Companion Repositories",
+  title: "Measured Live SBF Envelope (4 Programs) & Companion Repositories",
   tag: "LOCALNET / DEVNET MEASURED — CONSTRUCTIONS ACTIVELY IMPROVING",
   accent: c-violet,
   bg: c-lane,
@@ -300,30 +300,30 @@
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-cyan.transparentize(45%), {
         text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-cyan-hi, "OPTIMISTIC AI + ERASURE")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [59k settle · 373k erasure])
+        text(size: 13pt, weight: "bold", fill: c-ink, [74,431 CU to settle])
         v(2pt)
-        text(size: 8.9pt, fill: c-dim, [DREGG settlement and full SBF receipt verification])
+        text(size: 8.9pt, fill: c-dim, [Full in-SBF receipt verification used 398,693 CU.])
       }),
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-coral.transparentize(45%), {
         text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-coral-hi, "PTJ1 & DPWT SLASHING")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [\~133k PTJ1 · 305k DPWT])
+        text(size: 13pt, weight: "bold", fill: c-ink, [133,576 CU per cell dispute])
         v(2pt)
-        text(size: 8.9pt, fill: c-dim, [Real 4x34,816 Bonsai col court + H_128 block court])
+        text(size: 8.9pt, fill: c-dim, [H_128 inadmissible-block slash used 985,835 CU.])
       }),
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-violet.transparentize(45%), {
         text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-violet-hi, "256-ORDER DARK FBA CLEAR")
         v(3pt)
         text(size: 13pt, weight: "bold", fill: c-ink, [1 single tx · 30,781 CU])
         v(2pt)
-        text(size: 8.9pt, fill: c-dim, [1,014 B <= 1,232 B MTU · staged to 2,000 (167k CU)])
+        text(size: 8.9pt, fill: c-dim, [1,014 B <= 1,232 B MTU · staged to 2,000 (167,423 CU)])
       }),
       box(width: 100%, height: 68pt, inset: (x: 11pt, y: 7pt), radius: 7pt, fill: c-card, stroke: 0.9pt + c-amber.transparentize(45%), {
         text(font: font-mono, size: 8.7pt, weight: "bold", fill: c-amber-hi, "PQ RING71 + OUTERLAB (R1)")
         v(3pt)
-        text(size: 13pt, weight: "bold", fill: c-ink, [22 txs · 966k CU peak])
+        text(size: 13pt, weight: "bold", fill: c-ink, [31 txs · 893,611 CU peak])
         v(2pt)
-        text(size: 8.9pt, fill: c-dim, [n0 = 16 primitive · zero BN254 · 100% rent back])
+        text(size: 8.9pt, fill: c-dim, [n0 = 16 · recorded R1 fixture])
       }),
     )
     v(8pt)
@@ -343,6 +343,6 @@
 )
 
 #colophon(
-  "dreggference · Poster 02/03: On-Chain Solana SBF Flows (3 Live Programs) · Source: posters/02-onchain-flows.typ",
+  "dreggference · Poster 02/03: On-Chain Solana SBF Flows (4 Live Programs) · Source: posters/02-onchain-flows.typ",
   "Dual-Licensed Apache-2.0 / MIT · Localnet & Devnet Research Preview · Zero Central Infrastructure"
 )
