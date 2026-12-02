@@ -2,12 +2,12 @@
   "use strict";
 
   const PACKETS = [
-    { idx: 1, flag: "APPEND (0x00)", offset: 0, payload: 959, txBytes: 1231, slice: "Spend header (amount + Compact1122 pk + leaf index) + JortsPoseidon2 bytes [0..886]" },
-    { idx: 2, flag: "APPEND (0x00)", offset: 959, payload: 959, txBytes: 1231, slice: "JortsPoseidon2 threshold signature bytes [887..1845]" },
-    { idx: 3, flag: "APPEND (0x00)", offset: 1918, payload: 959, txBytes: 1231, slice: "JortsPoseidon2 threshold signature bytes [1846..2804]" },
-    { idx: 4, flag: "APPEND (0x00)", offset: 2877, payload: 959, txBytes: 1231, slice: "JortsPoseidon2 threshold signature bytes [2805..3763]" },
-    { idx: 5, flag: "APPEND (0x00)", offset: 3836, payload: 959, txBytes: 1231, slice: "JortsPoseidon2 tail [3764..4327] + Compact1122 one-use sig [0..394]" },
-    { idx: 6, flag: "FINAL (0x01)", offset: 4795, payload: 727, txBytes: 999, slice: "Compact1122 tail [395..1121] — receiver enforces exact assembled size == 5,522 B" },
+    { idx: 1, flag: "Append (0x02)", offset: 0, payload: 960, txBytes: 1207, slice: "Amount and Compact1122 public key, followed by Jorts signature bytes 0–887." },
+    { idx: 2, flag: "Append (0x02)", offset: 960, payload: 960, txBytes: 1207, slice: "Jorts signature bytes 888–1,847." },
+    { idx: 3, flag: "Append (0x02)", offset: 1920, payload: 960, txBytes: 1207, slice: "Jorts signature bytes 1,848–2,807." },
+    { idx: 4, flag: "Append (0x02)", offset: 2880, payload: 960, txBytes: 1207, slice: "Jorts signature bytes 2,808–3,767." },
+    { idx: 5, flag: "Append (0x02)", offset: 3840, payload: 960, txBytes: 1207, slice: "Jorts signature bytes 3,768–4,327 and Compact1122 signature bytes 0–399." },
+    { idx: 6, flag: "Append (0x02)", offset: 4800, payload: 722, txBytes: 969, slice: "Compact1122 signature bytes 400–1,121. The program freezes the stage at exactly 5,522 bytes." },
   ];
 
   function renderTx(i) {
@@ -19,10 +19,10 @@
       <h3>Packet ${p.idx} of 6 · ${p.flag} · ${p.txBytes} B / 1,232 B Solana MTU</h3>
       <p style="margin:0;color:#c7d5ec;font-size:0.9rem">${p.slice}</p>
       <div class="tx-kv">
-        <div><span>Byte Offset</span><strong>${p.offset} .. ${p.offset + p.payload}</strong></div>
+        <div><span>Byte Offset</span><strong>${p.offset}–${p.offset + p.payload - 1}</strong></div>
         <div><span>Chunk Payload</span><strong>${p.payload} B (+ 3 B hdr)</strong></div>
         <div><span>Signed Tx Size</span><strong>${p.txBytes} B (headroom: ${1232 - p.txBytes} B)</strong></div>
-        <div><span>Envelope Framing</span><strong>269 B (sig + 5 keys + bh + ix)</strong></div>
+        <div><span>Envelope Framing</span><strong>244 B (signature, message and compute budget)</strong></div>
       </div>
     `;
   }

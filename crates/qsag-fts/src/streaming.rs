@@ -498,7 +498,7 @@ fn unrank_subtree_into(
 /// Unrank a single decoration coordinate `a in 0..w` for remaining chain count `rem_k`
 /// (`0 <= rem_k < L`), updating `(rem_sum, r_dec)` in place (`< 1.5 KiB` stack, `0 B` heap).
 #[inline(never)]
-fn unrank_single_decoration(
+fn unrank_single_decoration<const TERMS: usize>(
     w: usize,
     rem_k: usize,
     rem_sum: &mut usize,
@@ -515,8 +515,8 @@ fn unrank_single_decoration(
 
     let cur_sum = *rem_sum;
     let max_j = rem_k.min(cur_sum / w);
-    let mut c_kj = [0u128; MAX_INCL_EXCL_TERMS];
-    let mut b_j = [U256::ZERO; MAX_INCL_EXCL_TERMS];
+    let mut c_kj = [0u128; TERMS];
+    let mut b_j = [U256::ZERO; TERMS];
     c_kj[0] = 1;
     b_j[0] = binom_u256(cur_sum + rem_k - 1, rem_k - 1);
     for j in 1..=max_j {
@@ -581,7 +581,9 @@ fn unrank_decorations_into(
     let l = p.frontier_len;
     let mut rem_sum = p.target_sum;
     for (pos, slot) in out[..l].iter_mut().enumerate() {
-        *slot = unrank_single_decoration(p.winternitz_w, l - 1 - pos, &mut rem_sum, &mut r_dec)?;
+        *slot = unrank_single_decoration::<MAX_INCL_EXCL_TERMS>(
+            p.winternitz_w, l - 1 - pos, &mut rem_sum, &mut r_dec,
+        )?;
     }
     Ok(())
 }
@@ -1714,8 +1716,12 @@ impl Compact1122VerifyCursor {
                     return Err(FrontierFtsError::SignatureVerificationFailed);
                 }
                 let mut rem_sum = self.rem_sum as usize;
-                let a_pos = unrank_single_decoration(w, 33 - idx, &mut rem_sum, &mut self.rem_r_dec)
-                    .map_err(|_| FrontierFtsError::SignatureVerificationFailed)?;
+                // Compact1122 only needs indices 0..=floor(target_sum / w).
+                const P: FrontierFtsParams = FrontierFtsProfile::Compact1122.params();
+                const TERMS: usize = 1 + P.target_sum / P.winternitz_w;
+                let a_pos = unrank_single_decoration::<TERMS>(
+                    w, 33 - idx, &mut rem_sum, &mut self.rem_r_dec,
+                ).map_err(|_| FrontierFtsError::SignatureVerificationFailed)?;
                 self.rem_sum = rem_sum as u16;
                 self.active_node = v;
                 self.active_step = a_pos;
@@ -1749,6 +1755,12 @@ impl Compact1122VerifyCursor {
     /// Canonical 628-byte serialization for storing the resumable cursor in an on-chain account.
     pub fn to_bytes(&self) -> [u8; COMPACT1122_CURSOR_BYTES] {
         let mut out = [0u8; COMPACT1122_CURSOR_BYTES];
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// Write the cursor directly into program-owned account storage.
+    pub fn encode_into(&self, out: &mut [u8; COMPACT1122_CURSOR_BYTES]) {
         let mut p = 0usize;
         out[p..p + 8].copy_from_slice(CURSOR_MAGIC);
         p += 8;
@@ -1784,10 +1796,10 @@ impl Compact1122VerifyCursor {
         out[p..p + 32].copy_from_slice(&words4_to_bytes32(self.active_val));
         p += 32;
         debug_assert_eq!(p, COMPACT1122_CURSOR_BYTES);
-        out
     }
 
     /// Strict canonical decoder rejecting corrupted magic, reserved padding, or out-of-range indices.
+    #[inline(never)]
     pub fn from_bytes(bytes: &[u8; COMPACT1122_CURSOR_BYTES]) -> Option<Self> {
         if &bytes[0..8] != CURSOR_MAGIC {
             return None;
