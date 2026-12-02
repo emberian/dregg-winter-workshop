@@ -167,7 +167,7 @@ fn main() -> Result<(), String> {
 
         // 1. Base Dark-PoUW runs: Standard128 (Q5, lq=12) + Everyday80 (Q5 lq=12 AND Q4 lq=1) + LPN
         let mut base_runs_json = Vec::new();
-        let mut saved_base_shares: Option<(Vec<[u64; 3]>, IntWeight)> = None;
+        let mut saved_base_shares: Option<(Vec<[u64; 3]>, IntWeight, Vec<i8>)> = None;
         let mut base_tamper_rejected_128 = false;
         let mut base_tamper_rejected_80 = false;
         let mut real_weights_used = false;
@@ -183,11 +183,16 @@ fn main() -> Result<(), String> {
             let crt = FlexCrt::new(&params);
             let w_planes = w.residue_planes(&crt.primes);
             let ptq1 = Ptq1Weight::from_int_weight(&w.w, w.k, w.n).ok();
-            let jr = plan_base_round(&params, &w, t_tok * n_out)?;
+            let plan = plan_base_round(&params, &w, t_tok * n_out)?;
             let key = FlexBaseKey::keygen_3custodian(k, params, &seeds);
             let hints = key.precompute_hints(&w);
 
-            let (want_base, _, _) = exact_hybrid_reference(&x_i8, &w, &a_i8, &b_i8, t_tok, rank, lora_scale);
+            // Project synthetic random activations into the exact deterministic Cauchy-Schwarz ball.
+            let x_safe: Vec<i8> = x_i8
+                .chunks_exact(k)
+                .flat_map(|row| plan.project_row_admissible(row))
+                .collect();
+            let (want_base, _, _) = exact_hybrid_reference(&x_safe, &w, &a_i8, &b_i8, t_tok, rank, lora_scale);
             let (base_sh, btm) = run_base_dark_pouw(
                 &key,
                 &hints,
@@ -195,9 +200,9 @@ fn main() -> Result<(), String> {
                 &w_planes,
                 ptq1.as_ref(),
                 vk_miner.as_mut(),
-                &x_i8,
+                &x_safe,
                 t_tok,
-                &jr,
+                &plan,
                 &seeds,
                 false,
             )?;
@@ -206,7 +211,7 @@ fn main() -> Result<(), String> {
                 .count();
             assert_eq!(mismatches, 0, "base {tag} must be exact");
 
-            // #tooth: verify tampered base miner output is rejected BEFORE custodian decryption
+            // Verify tampered base miner output is rejected BEFORE custodian decryption.
             let tamper_res = run_base_dark_pouw(
                 &key,
                 &hints,
@@ -214,9 +219,9 @@ fn main() -> Result<(), String> {
                 &w_planes,
                 ptq1.as_ref(),
                 vk_miner.as_mut(),
-                &x_i8,
+                &x_safe,
                 t_tok,
-                &jr,
+                &plan,
                 &seeds,
                 true,
             );
@@ -245,18 +250,18 @@ fn main() -> Result<(), String> {
                 btm.tile_verify_ms, btm.settle_ms, btm.custodian_decrypt_ms, btm.joint_round_ms, btm.total_ms
             ));
             if tag == "std128_q5_lq12" {
-                saved_base_shares = Some((base_sh, w));
+                saved_base_shares = Some((base_sh, w, x_safe));
             }
         }
 
-        let (base_sh_ref, w_ref) = saved_base_shares.take().unwrap();
-        let (want_base, want_lora, want_combined) = exact_hybrid_reference(&x_i8, &w_ref, &a_i8, &b_i8, t_tok, rank, lora_scale);
+        let (base_sh_ref, w_ref, x_ref) = saved_base_shares.take().unwrap();
+        let (want_base, want_lora, want_combined) = exact_hybrid_reference(&x_ref, &w_ref, &a_i8, &b_i8, t_tok, rank, lora_scale);
 
         // LPN base path check + tamper rejection
         let w_arc = Arc::new(w_ref.clone());
-        let (lpn_out, lpn_tm) = run_base_lpn(Arc::clone(&w_arc), &x_i8, t_tok, &seeds, false)?;
+        let (lpn_out, lpn_tm) = run_base_lpn(Arc::clone(&w_arc), &x_ref, t_tok, &seeds, false)?;
         let lpn_mism = lpn_out.iter().zip(&want_base).filter(|(a, b)| a != b).count();
-        let lpn_tamper_rej = run_base_lpn(w_arc, &x_i8, t_tok, &seeds, true).is_err();
+        let lpn_tamper_rej = run_base_lpn(w_arc, &x_ref, t_tok, &seeds, true).is_err();
         all_tooth_passed &= lpn_mism == 0 && lpn_tamper_rej;
         println!(
             "  [base lpn_std128    ] offline={:.1}ms mask={:.1}ms miner={:.1}ms settle={:.1}ms unmask={:.1}ms total={:.1}ms | mism={lpn_mism} tamper_rej={lpn_tamper_rej}",
@@ -265,7 +270,7 @@ fn main() -> Result<(), String> {
 
         // 2. Private LoRA Mode B: Cached-Share 3-Custodian RSS/Beaver LoRA (0 B weight traffic/tok)
         let (rss_lora, rss_deal_ms) = CachedRssLora::setup(&a_i8, &b_i8, k, rank, n_out, &seeds);
-        let x_sh = share_x_fp61(&x_i8, &seeds);
+        let x_sh = share_x_fp61(&x_ref, &seeds);
         let (lora_sh, _macs, mut rss_tm) = rss_lora.eval_online(&x_sh, t_tok, &seeds, false)?;
         rss_tm.offline_deal_ms = rss_deal_ms;
         let comb_rss = combine_base_and_lora_shares(&base_sh_ref, &lora_sh, lora_scale);
@@ -279,7 +284,7 @@ fn main() -> Result<(), String> {
         );
 
         // 3. Private LoRA Mode A: Zero-Trust Non-Interactive GPU Matrix-FHE (54-bit std128, 30-bit std128, 30-bit ev80)
-        let (fhe54_out, mut fhe54_tm) = run_fhe54_lora_gpu(&x_i8, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds)?;
+        let (fhe54_out, mut fhe54_tm) = run_fhe54_lora_gpu(&x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds)?;
         let comb_fhe54 = combine_base_shares_and_fhe_lora(&base_sh_ref, &fhe54_out, lora_scale);
         fhe54_tm.exact_mismatches = comb_fhe54.iter().zip(&want_combined).filter(|(a, b)| a != b).count();
         assert_eq!(fhe54_tm.exact_mismatches, 0, "54-bit FHE LoRA combined output must be exact");
@@ -290,7 +295,7 @@ fn main() -> Result<(), String> {
         );
 
         let (fhe30_128_out, mut fhe30_128_tm) =
-            run_fhe30_lora(SecurityProfile::Standard128, &x_i8, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, false)?;
+            run_fhe30_lora(SecurityProfile::Standard128, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, false)?;
         let comb_fhe30_128 = combine_base_shares_and_fhe_lora(&base_sh_ref, &fhe30_128_out, lora_scale);
         fhe30_128_tm.exact_mismatches = comb_fhe30_128.iter().zip(&want_combined).filter(|(a, b)| a != b).count();
         assert_eq!(fhe30_128_tm.exact_mismatches, 0, "30-bit Standard128 FHE LoRA combined output must be exact");
@@ -301,14 +306,14 @@ fn main() -> Result<(), String> {
         );
 
         let (fhe30_80_out, mut fhe30_80_tm) =
-            run_fhe30_lora(SecurityProfile::Everyday80, &x_i8, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, false)?;
+            run_fhe30_lora(SecurityProfile::Everyday80, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, false)?;
         let comb_fhe30_80 = combine_base_shares_and_fhe_lora(&base_sh_ref, &fhe30_80_out, lora_scale);
         fhe30_80_tm.exact_mismatches = comb_fhe30_80.iter().zip(&want_combined).filter(|(a, b)| a != b).count();
         assert_eq!(fhe30_80_tm.exact_mismatches, 0, "30-bit Everyday80 FHE LoRA combined output must be exact");
 
-        // #tooth: tampering 30-bit FHE LoRA ciphertext corrupts result
+        // Tampering 30-bit FHE LoRA ciphertext corrupts result.
         let (fhe30_80_tamper, _) =
-            run_fhe30_lora(SecurityProfile::Everyday80, &x_i8, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, true)?;
+            run_fhe30_lora(SecurityProfile::Everyday80, &x_ref, &a_i8, &b_i8, t_tok, k, rank, n_out, use_gpu, &seeds, true)?;
         let fhe_tamper_detected = fhe30_80_tamper != want_lora;
         all_tooth_passed &= fhe_tamper_detected;
 
