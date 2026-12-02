@@ -102,7 +102,7 @@ use super::layer_rns::rsqrt_wide_r;
 use super::model::{f32s, sigmoid, PackedTernary, Proj, D, EPS};
 use super::mpc::ring::{Arith, Aw, Fm61, Fp61, Plane, Ring, Zm};
 use super::mpc::rnsgates::Au2;
-use super::mpc::ring::linear::{self, Codes};
+use super::mpc::ring::linear;
 use super::mpc::*;
 use dark_nonlin::vec_spline3pc::VecSplineTable;
 use dark_pouw::bonsai_ternary_pouw::{GROUP, HADAMARD_BLOCK};
@@ -726,10 +726,10 @@ fn rotate_w(x: &W, t: usize, signs: &[i8]) -> W {
     x.lin(|v| linear::rotate::<Fp61>(v, t, signs, HADAMARD_BLOCK), |v| linear::rotate::<Fm61>(v, t, signs, HADAMARD_BLOCK))
 }
 
-/// The ternary GEMM on packed codes (the pack's own words, `code = weight + 1`, two bits per lane, as [`Codes::Packed`]).
+/// The ternary GEMM on packed codes (the pack's own words, `code = weight + 1`, two bits per lane), unpacking each
+/// row once across all four `(v.p, v.q, m.p, m.q)` streams without cloning the weight buffer.
 fn gemm_w(proj: &PackedTernary, q: &[i128], x: &W, t: usize) -> W {
-    let codes = Codes::Packed(proj.words.clone());
-    x.lin(|v| linear::gemm::<Fp61>(&codes, q, proj.rows, proj.cols, v, t), |v| linear::gemm::<Fm61>(&codes, q, proj.rows, proj.cols, v, t))
+    linear::gemm_zm_packed(&proj.words, q, proj.rows, proj.cols, x, t)
 }
 
 fn row_sums_w(x: &W, group: usize) -> W {

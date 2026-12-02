@@ -6,26 +6,69 @@ use dark_nonlin::aes_ggm::Aes128;
 use dark_nonlin::field61::fp61_reduce128;
 use dark_nonlin::turboshake::turboshake256;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Write an 8-byte little-endian length prefix followed by `payload` using `write_vectored` (1 syscall in the common
+/// case, handling partial writes and `EINTR`).
+fn write_framed(w: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
+    let hdr = (payload.len() as u64).to_le_bytes();
+    let total = 8 + payload.len();
+    let mut off = 0usize;
+    while off < total {
+        let n = if off < 8 {
+            let bufs = [IoSlice::new(&hdr[off..]), IoSlice::new(payload)];
+            w.write_vectored(&bufs)
+        } else {
+            w.write(&payload[off - 8..])
+        };
+        match n {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write framed payload")),
+            Ok(k) => off += k,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Process-wide OS-seeded CSPRNG (`AES-128-CTR` keyed once from `/dev/urandom`): avoids reopening `/dev/urandom` on
+/// every PCG sacrifice or ephemeral coin call.
+pub fn os_random_32() -> [u8; 32] {
+    static RNG: OnceLock<Mutex<Stream>> = OnceLock::new();
+    let mut g = RNG
+        .get_or_init(|| {
+            let mut seed = [0u8; 32];
+            std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut seed)).expect("urandom");
+            Mutex::new(Stream::new(&seed, "bonsai3proc/os-csprng/v1", 0))
+        })
+        .lock()
+        .unwrap();
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&g.block());
+    out[16..].copy_from_slice(&g.block());
+    out
+}
 
 pub struct Link {
     r: UnixStream,
-    w: UnixStream,
+    w: Option<UnixStream>,
     pub sent: u64,
     pub recv: u64,
 }
 
 impl Link {
     pub fn new(s: UnixStream) -> std::io::Result<Self> {
-        Ok(Self { w: s.try_clone()?, r: s, sent: 0, recv: 0 })
+        Ok(Self { w: Some(s.try_clone()?), r: s, sent: 0, recv: 0 })
     }
 
     pub fn send(&mut self, payload: &[u8]) -> std::io::Result<()> {
-        self.w.write_all(&(payload.len() as u64).to_le_bytes())?;
-        self.w.write_all(payload)?;
+        write_framed(self.w.as_mut().expect("link writer moved"), payload)?;
         self.sent += 8 + payload.len() as u64;
         Ok(())
     }
@@ -39,10 +82,47 @@ impl Link {
         self.recv += 8 + n as u64;
         Ok(buf)
     }
+}
 
-    /// Writer half for a concurrent send (the link keeps the counter).
-    fn split(&mut self) -> (&mut UnixStream, &mut UnixStream, &mut u64, &mut u64) {
-        (&mut self.r, &mut self.w, &mut self.sent, &mut self.recv)
+struct WriteJob {
+    payload: Vec<u8>,
+    delay_us: u64,
+}
+
+/// Persistent writer worker for one peer link: spawned once in [`Mesh::start`] and joined in [`Drop`], avoiding
+/// per-round `std::thread::scope` OS thread creation while still writing concurrently with reads so large frames
+/// never deadlock on small `AF_UNIX` socket buffers.
+struct PeerWriter {
+    tx: Option<SyncSender<WriteJob>>,
+    done: Mutex<Receiver<std::io::Result<()>>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PeerWriter {
+    fn spawn(mut w: UnixStream) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<WriteJob>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
+        let handle = std::thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                if job.delay_us > 0 {
+                    std::thread::sleep(Duration::from_micros(job.delay_us));
+                }
+                let res = write_framed(&mut w, &job.payload);
+                if done_tx.send(res).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { tx: Some(tx), done: Mutex::new(done_rx), handle: Some(handle) }
+    }
+}
+
+impl Drop for PeerWriter {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -95,6 +175,7 @@ pub fn injected_delay_us(kind: Traffic) -> u64 {
 /// One custodian's endpoints.
 pub struct Mesh {
     pub id: usize,
+    writers: [Option<PeerWriter>; 3],
     pub peers: [Option<Link>; 3],
     pub client: Link,
     pub miner: Option<Link>,
@@ -120,6 +201,12 @@ impl Mesh {
             let j = l.recv()?[0] as usize;
             peers[j] = Some(l);
         }
+        let mut writers: [Option<PeerWriter>; 3] = [None, None, None];
+        for j in 0..3 {
+            if let Some(l) = peers[j].as_mut() {
+                writers[j] = Some(PeerWriter::spawn(l.w.take().unwrap()));
+            }
+        }
         let mut client = Link::new(connect_retry(&dir.join("client.sock"))?)?;
         client.send(&[id as u8])?;
         let miner = if miner {
@@ -129,7 +216,7 @@ impl Mesh {
         } else {
             None
         };
-        Ok(Self { id, peers, client, miner, stats: BTreeMap::new(), stage: "setup".into(), stage_t0: Instant::now() })
+        Ok(Self { id, peers, writers, client, miner, stats: BTreeMap::new(), stage: "setup".into(), stage_t0: Instant::now() })
     }
 
     pub fn set_stage(&mut self, s: &str) {
@@ -153,7 +240,8 @@ impl Mesh {
         self.stats.entry(self.stage.clone()).or_default().rounds += 1;
     }
 
-    /// Send to some peers and receive from some peers concurrently (no deadlock on large frames).
+    /// Send to some peers and receive from some peers concurrently (no deadlock on large frames), reusing the
+    /// persistent per-peer writer threads spawned in [`Mesh::start`].
     pub fn exchange(&mut self, sends: Vec<(usize, Vec<u8>)>, recv_from: &[usize], kind: Traffic) -> Vec<Vec<u8>> {
         let total: u64 = sends.iter().map(|(_, b)| 8 + b.len() as u64).sum();
         self.account(total, kind);
@@ -165,48 +253,32 @@ impl Mesh {
         }
         let delay = injected_delay_us(kind);
         let id = self.id;
-        let halves: Vec<(usize, &mut UnixStream, &mut UnixStream, &mut u64, &mut u64)> = self
-            .peers
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(j, l)| l.as_mut().map(|l| {
-                let (r, w, s, rc) = l.split();
-                (j, r, w, s, rc)
-            }))
-            .collect();
-        let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
-        std::thread::scope(|sc| {
-            let mut readers: Vec<(usize, &mut UnixStream, &mut u64)> = Vec::new();
-            let mut handles = Vec::new();
-            for (j, r, w, s, rc) in halves.into_iter() {
-                if let Some((_, payload)) = sends.iter().find(|(t, _)| *t == j) {
-                    handles.push(sc.spawn(move || {
-                        if delay > 0 {
-                            std::thread::sleep(std::time::Duration::from_micros(delay));
-                        }
-                        w.write_all(&(payload.len() as u64).to_le_bytes()).expect("peer write");
-                        w.write_all(payload).expect("peer write");
-                        *s += 8 + payload.len() as u64;
-                    }));
-                }
-                if recv_from.contains(&j) {
-                    readers.push((j, r, rc));
-                }
+        let mut dispatched = [false; 3];
+        for (j, payload) in sends {
+            assert!(!dispatched[j], "Mesh::exchange: duplicate send to peer {j}");
+            let link = self.peers[j].as_mut().expect("missing peer link");
+            link.sent += 8 + payload.len() as u64;
+            let w = self.writers[j].as_ref().expect("missing peer writer");
+            w.tx.as_ref().unwrap().send(WriteJob { payload, delay_us: delay }).expect("peer writer send");
+            dispatched[j] = true;
+        }
+        let mut out: [Option<Vec<u8>>; 3] = [None, None, None];
+        for &j in recv_from {
+            let link = self.peers[j].as_mut().expect("missing peer link");
+            let mut l = [0u8; 8];
+            link.r.read_exact(&mut l).unwrap_or_else(|e| panic!("custodian {id}: read from {j}: {e}"));
+            let n = u64::from_le_bytes(l) as usize;
+            let mut buf = vec![0u8; n];
+            link.r.read_exact(&mut buf).expect("peer read");
+            link.recv += 8 + n as u64;
+            out[j] = Some(buf);
+        }
+        for j in 0..3 {
+            if dispatched[j] {
+                self.writers[j].as_ref().unwrap().done.lock().unwrap().recv().expect("peer writer exited").expect("peer write");
             }
-            for (j, r, rc) in readers {
-                let mut l = [0u8; 8];
-                r.read_exact(&mut l).unwrap_or_else(|e| panic!("custodian {id}: read from {j}: {e}"));
-                let n = u64::from_le_bytes(l) as usize;
-                let mut buf = vec![0u8; n];
-                r.read_exact(&mut buf).expect("peer read");
-                *rc += 8 + n as u64;
-                out.push((j, buf));
-            }
-            for h in handles {
-                h.join().unwrap();
-            }
-        });
-        recv_from.iter().map(|j| out.iter().position(|(k, _)| k == j).map(|p| std::mem::take(&mut out[p].1)).unwrap()).collect()
+        }
+        recv_from.iter().map(|&j| out[j].take().unwrap()).collect()
     }
 
     pub fn send_to(&mut self, j: usize, b: Vec<u8>, kind: Traffic) {

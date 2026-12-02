@@ -118,6 +118,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
                 "sacrifice" => p.checks.sacrifice = false,
                 "dual" => p.checks.dual = false,
                 "range" => p.checks.range = false,
+                "bind" => p.checks.bind = false,
+                "bits" => p.checks.bits = false,
                 _ => return Err(format!("unknown --weaken {w}")),
             }
         }
@@ -130,9 +132,10 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
         let req = p.net.client.recv().map_err(|e| format!("client: {e}"))?;
         let mut r = Reader { b: &req, o: 0 };
         let magic = r.take(4);
-        let masked_in = match magic {
-            b"DNL3" => true,
-            b"DNL2" => false,
+        let (two_plane, masked_in) = match magic {
+            b"DNL4" => (true, true),
+            b"DNL3" => (false, true),
+            b"DNL2" => (false, false),
             _ => return Err("bad request magic".into()),
         };
         let op = r.take(1)[0];
@@ -169,6 +172,95 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         p.stage(&format!("{name}_in"));
+        if two_plane {
+            use mpc::ring::{Arith, Aw, Zm};
+            let masked_arrays_zm = |p: &mut Party, r: &mut Reader<'_>, want: &[usize]| -> Result<Vec<Aw<Zm>>, String> {
+                let k = r.u32() as usize;
+                if k != want.len() {
+                    return Err(format!("{name}: array count {k}, expected {}", want.len()));
+                }
+                let mut lens = Vec::with_capacity(k);
+                let mut total = 0usize;
+                for &w in want {
+                    let n = u64::from_le_bytes(r.take(8).try_into().unwrap()) as usize;
+                    if n != w {
+                        return Err(format!("{name}: shape {n}, expected {w}"));
+                    }
+                    lens.push(n);
+                    total += n;
+                }
+                let all = p.recv_masked_input_r::<Zm>(total, name)?;
+                let mut out = Vec::with_capacity(k);
+                let mut off = 0;
+                for n in lens {
+                    out.push(all.range(off..off + n));
+                    off += n;
+                }
+                Ok(out)
+            };
+            let y: Aw<Zm> = match op {
+                OP_RMS_NORM => {
+                    let mut a = masked_arrays_zm(&mut p, &mut r, &[rows * cols, rows * cols, rows])?;
+                    let (xa, x20a, ca) = (a.remove(0), a.remove(0), a.remove(0));
+                    p.stage(name);
+                    ops::rms_norm_zm(&mut p, &xa, &x20a, &ca, cols)
+                }
+                OP_RMS_SCALE => {
+                    let mut a = masked_arrays_zm(&mut p, &mut r, &[rows * cols, rows])?;
+                    let (x20a, ca) = (a.remove(0), a.remove(0));
+                    p.stage(name);
+                    ops::rms_scale_zm(&mut p, &x20a, &ca, cols)
+                }
+                OP_GEGLU => {
+                    let mut a = masked_arrays_zm(&mut p, &mut r, &[rows * cols, rows * cols])?;
+                    let (ga, ua) = (a.remove(0), a.remove(0));
+                    p.stage(name);
+                    ops::geglu_op_zm(&mut p, &ga, &ua)
+                }
+                OP_SOFT_MAX_TREE => {
+                    let sa = masked_arrays_zm(&mut p, &mut r, &[rows * cols])?.remove(0);
+                    let parents = r.u32s();
+                    if parents.is_empty() || cols < parents.len() {
+                        return Err("soft_max_tree: shape".into());
+                    }
+                    let masked = ops::tree_mask(&parents, cols - parents.len(), rows, cols)?;
+                    p.stage(name);
+                    ops::soft_max_zm(&mut p, &sa, &masked, cols)
+                }
+                OP_SILU => {
+                    let ga = masked_arrays_zm(&mut p, &mut r, &[rows * cols])?.remove(0);
+                    p.stage(name);
+                    ops::silu_op_zm(&mut p, &ga)
+                }
+                OP_SWIGLU => {
+                    let mut a = masked_arrays_zm(&mut p, &mut r, &[rows * cols, rows * cols])?;
+                    let (ga, ua) = (a.remove(0), a.remove(0));
+                    p.stage(name);
+                    ops::swiglu_op_zm(&mut p, &ga, &ua)
+                }
+                OP_SOFT_MAX => {
+                    let sa = masked_arrays_zm(&mut p, &mut r, &[rows * cols])?.remove(0);
+                    let masked = dec_bits(r.take((rows * cols).div_ceil(8)), rows * cols);
+                    if masked.chunks_exact(cols).any(|row| row.iter().all(|&m| m)) {
+                        return Err("soft_max: a fully masked row".into());
+                    }
+                    p.stage(name);
+                    ops::soft_max_zm(&mut p, &sa, &masked, cols)
+                }
+                _ => return Err(format!("unknown op {op}")),
+            };
+            p.stage("out");
+            let mut yv = y.v.clone();
+            if p.fire("output") && !yv.is_empty() {
+                yv[0] = Zm::add(yv[0], Zm::from_i128(TAMPER_DELTA as i128));
+            }
+            p.open_to_client_r::<Zm>(name, ops::OUT_FRAC, &yv);
+            p.send_output_macs_r::<Zm>(&y);
+            ops_done[op as usize] += 1;
+            elems[op as usize] += (rows * cols) as u64;
+            op_ms[op as usize] += t0.elapsed().as_secs_f64() * 1e3;
+            continue;
+        }
         // DNL3: receive all op input arrays via pair-seeded RHOS masked input (prevents input mauling before auth3).
         let masked_arrays = |p: &mut Party, r: &mut Reader<'_>, want: &[usize]| -> Result<Vec<Au>, String> {
             let k = r.u32() as usize;
@@ -322,6 +414,8 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
 struct Client {
     /// Client-side output MAC check (off only in a weakened `mac` run of the suite).
     check_mac: bool,
+    /// Two-plane `Zm` (`DNL4`: `trunc_rns` + `spline_v2` + 2-step exponent-seeded `rsqrt_exp_zm`, default) vs legacy `DNL3` (`Fp61`).
+    two_plane: bool,
     links: Vec<Link>,
     children: Vec<Child>,
     dir: PathBuf,
@@ -364,7 +458,8 @@ impl Client {
             }
         }
         let check_mac = !cfg.iter().any(|(_, a)| a.windows(2).any(|w| w[0] == "--weaken" && w[1].split(',').any(|c| c == "mac")));
-        Ok(Self { check_mac, links, children, dir, rng: Stream::new(&urandom32(), "selftest/share", 0) })
+        let two_plane = !cfg.iter().any(|(_, a)| a.iter().any(|x| x == "--trunc-bits" || x == "--trunc-dual" || x == "--spline-dual"));
+        Ok(Self { check_mac, two_plane, links, children, dir, rng: Stream::new(&urandom32(), "selftest/share", 0) })
     }
 
     fn share(&mut self, x: &[u64]) -> [Vec<u64>; 3] {
@@ -384,14 +479,14 @@ impl Client {
         self.call_raw(op, rows, cols, arrays, tail.as_deref())
     }
 
-    /// [`Client::call`] with the op's public tail (mask bits, tree parents) already encoded, using `DNL3` pair-seeded
-    /// `RHOS` input masking so no custodian ever holds an unauthenticated input share.
+    /// [`Client::call`] with the op's public tail (mask bits, tree parents) already encoded, using `DNL4` (two-plane
+    /// `Zm` `trunc_rns` + `spline_v2` + 2-step `rsqrt_exp_zm`, default) or `DNL3` (`Fp61`) pair-seeded `RHOS` input.
     fn call_raw(&mut self, op: u8, rows: usize, cols: usize, arrays: &[Vec<u64>], tail: Option<&[u8]>) -> Result<Vec<f64>, String> {
         let mut flat: Vec<u64> = Vec::with_capacity(arrays.iter().map(|a| a.len()).sum());
         for a in arrays {
             flat.extend_from_slice(a);
         }
-        let mut hdr = b"DNL3".to_vec();
+        let mut hdr = if self.two_plane { b"DNL4".to_vec() } else { b"DNL3".to_vec() };
         hdr.push(op);
         hdr.extend_from_slice(&(rows as u32).to_le_bytes());
         hdr.extend_from_slice(&(cols as u32).to_le_bytes());
@@ -405,6 +500,36 @@ impl Client {
         for i in 0..3 {
             self.links[i].send(&hdr).map_err(|e| e.to_string())?;
         }
+        let n = if op == OP_RMS_SCALE { rows } else { rows * cols };
+        if self.two_plane {
+            use mpc::ring::{Arith, Ring, Zm};
+            let flat_zm: Vec<(u64, u64)> = flat.iter().map(|&x| Zm::from_i128(fp_signed(x))).collect();
+            let rho_ok = mpc::client_masked_input_r::<Zm>(&mut self.links, &flat_zm)?;
+            let outs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
+            let outs = outs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
+            let parse = |m: &[u8]| -> Option<(u32, Vec<(u64, u64)>)> {
+                let tl = u32::from_le_bytes(m.get(..4)?.try_into().ok()?) as usize;
+                if m.len() < 8 + tl || (m.len() - 8 - tl) % 16 != 0 {
+                    return None;
+                }
+                Some((u32::from_le_bytes(m[4 + tl..8 + tl].try_into().ok()?), Zm::dec(&m[8 + tl..])))
+            };
+            let parts: Vec<_> = outs.iter().map(|m| parse(m)).collect::<Option<Vec<_>>>().ok_or("CLIENT_FRAME_REJECT")?;
+            if parts.iter().any(|p| p.1.len() != n) {
+                return Err("CLIENT_SHAPE_REJECT".into());
+            }
+            let y: Vec<(u64, u64)> = (0..n).map(|i| Zm::add(Zm::add(parts[0].1[i], parts[1].1[i]), parts[2].1[i])).collect();
+            let macs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
+            let macs = macs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
+            if self.check_mac && !(rho_ok && mpc::client_verify_output_macs_r::<Zm>(&y, &macs)) {
+                return Err("CLIENT_MAC_REJECT".into());
+            }
+            if parts.iter().any(|p| p.0 != ops::OUT_FRAC) {
+                return Err("CLIENT_FRAC_REJECT".into());
+            }
+            let pinv = dark_nonlin::rns_trunc::p61_inv_mod_m61();
+            return Ok(y.iter().map(|&(a, b)| dark_nonlin::rns_trunc::crt_centered(a, b, pinv) as f64 / (2f64).powi(ops::OUT_FRAC as i32)).collect());
+        }
         let rho_ok = mpc::client_masked_input_r::<mpc::ring::Fp61>(&mut self.links, &flat)?;
         let outs: Result<Vec<Vec<u8>>, _> = self.links.iter_mut().map(|l| l.recv()).collect();
         let outs = outs.map_err(|e| format!("CUSTODIAN_ABORT ({e})"))?;
@@ -416,8 +541,6 @@ impl Client {
             Some((u32::from_le_bytes(m[4 + tl..8 + tl].try_into().ok()?), dec_u64(&m[8 + tl..])))
         };
         let parts: Vec<_> = outs.iter().map(|m| parse(m)).collect::<Option<Vec<_>>>().ok_or("CLIENT_FRAME_REJECT")?;
-        // RMS_SCALE opens one scalar per row; every other op one value per input entry
-        let n = if op == OP_RMS_SCALE { rows } else { rows * cols };
         if parts.iter().any(|p| p.1.len() != n) {
             return Err("CLIENT_SHAPE_REJECT".into());
         }
@@ -427,7 +550,6 @@ impl Client {
         if self.check_mac && !(rho_ok && client_mac_check(&y, &macs)) {
             return Err("CLIENT_MAC_REJECT".into());
         }
-        // the output scale is a protocol constant, not something a custodian reports
         if parts.iter().any(|p| p.0 != ops::OUT_FRAC) {
             return Err("CLIENT_FRAC_REJECT".into());
         }
@@ -815,8 +937,10 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
     }
     // (RMS_NORM: the sum of squares from a 2^-20 copy of x' and one carry give relative 2^-19 on the sparse row's
     // sqrt(d) = 71.6 output, 1.4e-4, the bound above; dense rows see about 1e-6.)
+    let trunc_bits = args.iter().any(|a| a == "--trunc-bits");
+    let base_cfg: Vec<(usize, Vec<String>)> = if trunc_bits { vec![(usize::MAX, vec!["--trunc-bits".into()])] } else { Vec::new() };
     let t = Instant::now();
-    let mut c = Client::start(threads, &[])?;
+    let mut c = Client::start(threads, &base_cfg)?;
     let res = match run_ops(&mut c, 7, &sel) {
         Ok(r) => r.0,
         Err(e) => {
@@ -833,47 +957,52 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
         println!("selftest: {name:>9}: {n:>6} elements, max |err| {err:.3e} (tolerance {lim:.2e}) {}", if *err <= lim { "ok" } else { "FAIL" });
         ok &= *err <= lim;
     }
-    // Negative runs: one deviating custodian per class must make the client reject (abort or MAC reject); with the
-    // targeted check disabled the same deviation must go through.
-    // (class, checks disabled in the weakened run). A class passes when the deviation fired, the real checker rejected it through a
-    // check (a custodian's MAC stream comparison or the client's MAC / scale / shape checks), and the run with the
-    // targeted check disabled (and, where a second check also catches the deviation, that one too) accepted it. The injected error is mpc::TAMPER_DELTA (2^8 field units since 4a530d7), which
-    // at these fixed-point scales stays inside the honest error budgets, so the output effect (error over budget) is
-    // reported, not required, as in the Bonsai malicious-custodian suite (notes/bonsai27b-3proc-malicious.md).
-    // pc_open (a polynomial check's opening) is not listed: the zero test it corrupts (mpc::record_test) has no
-    // --weaken flag, so it is always caught and there is no weakened run to compare with.
-    let classes: [(&str, &str); 13] = [
-        ("input_auth", "mac"),
-        ("input_rho", "mac"),
-        ("mac_corr", "mac"),
-        ("mul_open", "mac"),
-        ("square_out", "mac"),
-        ("mul_out", "mac"),
-        ("mul_triple", "sacrifice"),
-        ("trunc_open", "mac"),
-        ("trunc_dealer", "dual"),
-        // a shifted opening moves the spline's position, which the dual-dealer comparison also catches
-        ("spline_open", "mac,dual"),
-        ("spline_dealer", "dual"),
-        ("spline_eval", "mac"),
-        ("output", "mac"),
-    ];
-    // DNL_TAMPER_CLASSES=a,b runs only those classes (diagnosis)
+    let classes: Vec<(&str, &str)> = if trunc_bits {
+        vec![
+            ("input_auth", "mac"),
+            ("input_rho", "mac"),
+            ("mac_corr", "mac"),
+            ("mul_open", "mac"),
+            ("square_out", "mac"),
+            ("mul_out", "mac"),
+            ("mul_triple", "sacrifice"),
+            ("trunc_open", "mac"),
+            ("trunc_dealer", "dual"),
+            ("spline_open", "mac,dual"),
+            ("spline_dealer", "dual"),
+            ("spline_eval", "mac"),
+            ("output", "mac"),
+        ]
+    } else {
+        vec![
+            ("input_auth", "mac"),
+            ("input_rho", "mac"),
+            ("mac_corr", "mac"),
+            ("mul_open", "mac"),
+            ("square_out", "mac"),
+            ("mul_out", "mac"),
+            ("mul_triple", "sacrifice"),
+            ("rns_open", "mac,range"),
+            ("rns_open_q", "mac,range"),
+            ("rns_pair_mask", "mac"),
+            ("rs_blend", "bind,mac"),
+            ("rs_mac", "bind,mac"),
+            ("rs_eval_q", "mac,range"),
+            ("output", "mac"),
+        ]
+    };
     let only: Option<Vec<String>> = std::env::var("DNL_TAMPER_CLASSES").ok().map(|v| v.split(',').map(String::from).collect());
-    let has_spline = sel.iter().any(|op| matches!(op.as_str(), "silu" | "swiglu" | "geglu" | "soft_max" | "soft_max_tree"));
+    let has_spline = sel.iter().any(|op| matches!(op.as_str(), "silu" | "swiglu" | "geglu" | "soft_max" | "soft_max_tree" | "rms_norm" | "rms_scale"));
     let mut tamper_rows = Vec::new();
     for (class, weaken) in classes
         .iter()
         .copied()
-        .filter(|c| !honest_only && (has_spline || !c.0.starts_with("spline_")) && only.as_ref().map_or(true, |o| o.iter().any(|x| x == c.0)))
+        .filter(|c| !honest_only && (has_spline || (!c.0.starts_with("spline_") && !c.0.starts_with("rs_"))) && only.as_ref().map_or(true, |o| o.iter().any(|x| x == c.0)))
     {
-        // (accepted, deviation fired, rejected by a check): a rejection counts only if it came from a check, i.e. a
-        // custodian's MAC stream comparison (every opening, zero test, sacrifice, dual-dealer and range check feeds it)
-        // or the client's MAC / scale check; a crash or a start failure is neither acceptance nor a detection.
-        // (accepted, fired, rejected by a check, the largest ratio of an op's max abs error against f64 to its honest
-        // budget: > 1 means the accepted output is wrong beyond anything an honest run produces)
         let run = |extra: Vec<(usize, Vec<String>)>| -> (bool, bool, bool, f64) {
-            let Ok(mut c) = Client::start(threads, &extra) else { return (false, false, false, f64::NAN) };
+            let mut full = base_cfg.clone();
+            full.extend(extra);
+            let Ok(mut c) = Client::start(threads, &full) else { return (false, false, false, f64::NAN) };
             match run_ops(&mut c, 11, &sel) {
                 Ok((res, _)) => {
                     let st = c.quit().unwrap_or_default();
@@ -891,13 +1020,11 @@ fn selftest_main(args: &[String]) -> Result<(), String> {
                 }
             }
         };
-        // The deviating role of a step rotates with the call counter; take the first custodian whose weakened run
-        // shows the deviation fired.
         let mut mode_flags: Vec<String> = Vec::new();
-        if class == "trunc_dealer" {
+        if trunc_bits && class == "trunc_dealer" {
             mode_flags.push("--trunc-dual".to_string());
         }
-        if class == "spline_dealer" || class == "spline_open" {
+        if trunc_bits && (class == "spline_dealer" || class == "spline_open") {
             mode_flags.push("--spline-dual".to_string());
         }
         let (mut who, mut weak_ok, mut weak_fired, mut weak_dy) = (1usize, false, false, f64::NAN);

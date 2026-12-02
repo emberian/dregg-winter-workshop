@@ -51,7 +51,7 @@ pub trait Arith: Sized + 'static {
 }
 
 /// One plane: a prime field of 61-bit words.
-pub trait Plane: Arith<E = u64> {}
+pub trait Plane: Arith<E = u64, Acc = u128> {}
 
 /// `F_p61`, `p61 = 2^61 - 2^54 + 1`.
 pub struct Fp61;
@@ -193,6 +193,12 @@ pub trait Ring: Arith {
     /// A [`Ring::trunc`] output made pair-held by `d`'s evaluators, as the pair-held matrix work needs: already so at
     /// [`Fp61`] (returned unchanged, no message); at [`Zm`], `d` hands its shares over ([`Party::to_pair_r`]).
     fn pair_held(p: &mut Party, x: &Aw<Self>, d: usize) -> Aw<Self>;
+    /// Single-unpack authenticated ternary GEMM: unpacks each row of `codes` ONCE across all value and MAC planes.
+    fn ternary_gemm(codes: &linear::Codes, q: &[i128], n: usize, k: usize, x: &Aw<Self>, t: usize) -> Aw<Self>;
+    /// Multithreaded cache-blocked matrix product `X (m x k) * Y` (`Y` is `k x n`, or `n x k` if `ytrans`).
+    fn matmul_fast(x: &[Self::E], y: &[Self::E], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<Self::E>;
+    /// Expand `len` replicated CNF PCG components `(own, prev)` for custodian `id` from `pcg` and pairwise seeds.
+    fn pcg_take(pcg: &mut super::pcgcorr::Pcg, id: usize, pair: &[[u8; 32]; 3], len: usize) -> (Vec<Self::E>, Vec<Self::E>);
 }
 
 impl Ring for Fp61 {
@@ -221,6 +227,15 @@ impl Ring for Fp61 {
     }
     fn pair_held(_p: &mut Party, x: &Aw<Self>, _d: usize) -> Aw<Self> {
         x.clone()
+    }
+    fn ternary_gemm(codes: &linear::Codes, q: &[i128], n: usize, k: usize, x: &Aw<Self>, t: usize) -> Aw<Self> {
+        linear::gemm_fp61_aw(codes, q, n, k, x, t)
+    }
+    fn matmul_fast(x: &[u64], y: &[u64], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<u64> {
+        linear::matmul_plane::<Fp61>(x, y, m, k, n, ytrans)
+    }
+    fn pcg_take(pcg: &mut super::pcgcorr::Pcg, _id: usize, _pair: &[[u8; 32]; 3], len: usize) -> (Vec<u64>, Vec<u64>) {
+        pcg.take_raw(len)
     }
 }
 
@@ -276,6 +291,25 @@ impl Ring for Zm {
     }
     fn pair_held(p: &mut Party, x: &Aw<Self>, d: usize) -> Aw<Self> {
         p.to_pair_r::<Zm>(x, d)
+    }
+    fn ternary_gemm(codes: &linear::Codes, q: &[i128], n: usize, k: usize, x: &Aw<Self>, t: usize) -> Aw<Self> {
+        linear::gemm_zm_aw(codes, q, n, k, x, t)
+    }
+    fn matmul_fast(x: &[(u64, u64)], y: &[(u64, u64)], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<(u64, u64)> {
+        let (xp, xq): (Vec<u64>, Vec<u64>) = x.iter().copied().unzip();
+        let (yp, yq): (Vec<u64>, Vec<u64>) = y.iter().copied().unzip();
+        let rp = linear::matmul_plane::<Fp61>(&xp, &yp, m, k, n, ytrans);
+        let rq = linear::matmul_plane::<Fm61>(&xq, &yq, m, k, n, ytrans);
+        rp.into_iter().zip(rq).collect()
+    }
+    fn pcg_take(pcg: &mut super::pcgcorr::Pcg, id: usize, pair: &[[u8; 32]; 3], len: usize) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+        let cur = pcg.cursor();
+        let (po, pp) = pcg.take_raw(len);
+        // Plane `q` (`m61`) CNF replicated components from the same pair seeds `S_id = {id, id+1}` and `S_{id-1} = {id-1, id}`,
+        // bound to `cur` so every slot is fresh and party `i`'s `own` matches party `i + 1`'s `prev`.
+        let qo = Fm61::rands(&mut Stream::new(&pair[(id + 1) % 3], "pcg/m61/rep", cur), len);
+        let qp = Fm61::rands(&mut Stream::new(&pair[(id + 2) % 3], "pcg/m61/rep", cur), len);
+        (po.into_iter().zip(qo).collect(), pp.into_iter().zip(qp).collect())
     }
 }
 
@@ -543,5 +577,451 @@ pub mod linear {
     /// `layer::row_sums` over the plane `F`.
     pub fn row_sums<F: Plane>(x: &[u64], group: usize) -> Vec<u64> {
         x.chunks_exact(group).map(|c| c.iter().fold(0, |s, &v| F::add(s, v))).collect()
+    }
+
+    /// Single-unpack 2-stream ternary GEMM over `Fp61`: unpacks each row of `codes` ONCE across `(x.v, x.m)` and
+    /// accumulates using three 21-bit `i32` limbs per 61-bit element (`|sum_{c<128} code * limb| <= 2^28 < i32::MAX`).
+    pub fn gemm_fp61_aw(codes: &Codes, q: &[i128], n: usize, k: usize, x: &Aw<Fp61>, t: usize) -> Aw<Fp61> {
+        let g = k / GROUP;
+        assert_eq!(x.len(), t * k);
+        assert_eq!(codes.len(k), n * k);
+        let qp: Vec<u64> = q.iter().map(|&v| Fp61::from_i128(v)).collect();
+        let mut limbs = vec![0i32; t * 6 * k];
+        const M21: u64 = (1u64 << 21) - 1;
+        for r in 0..t {
+            let base = r * 6 * k;
+            for c in 0..k {
+                for (s, &v) in [x.v[r * k + c], x.m[r * k + c]].iter().enumerate() {
+                    let sb = base + s * 3 * k;
+                    limbs[sb + c] = (v & M21) as i32;
+                    limbs[sb + k + c] = ((v >> 21) & M21) as i32;
+                    limbs[sb + 2 * k + c] = (v >> 42) as i32;
+                }
+            }
+        }
+        const NB: usize = 32;
+        let blocks = par_map(n.div_ceil(NB), |cb| {
+            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
+            let nb = n1 - n0;
+            let mut out_v = vec![0u64; t * nb];
+            let mut out_m = vec![0u64; t * nb];
+            let mut row_i8 = vec![0i8; k];
+            let mut row = vec![0i32; k];
+            for j in n0..n1 {
+                codes.row(j, k, &mut row_i8);
+                for c in 0..k {
+                    row[c] = row_i8[c] as i32;
+                }
+                let qpr = &qp[j * g..(j + 1) * g];
+                for r in 0..t {
+                    let base = r * 6 * k;
+                    let (mut av, mut am) = (0u64, 0u64);
+                    for gi in 0..g {
+                        let go = gi * GROUP;
+                        let cs = &row[go..go + GROUP];
+                        let mut p = [0i128; 2];
+                        for s in 0..2 {
+                            let sb = base + s * 3 * k + go;
+                            let l0 = &limbs[sb..sb + GROUP];
+                            let l1 = &limbs[sb + k..sb + k + GROUP];
+                            let l2 = &limbs[sb + 2 * k..sb + 2 * k + GROUP];
+                            let (mut s0, mut s1, mut s2) = (0i32, 0i32, 0i32);
+                            for c in 0..GROUP {
+                                let w = cs[c];
+                                s0 += w * l0[c];
+                                s1 += w * l1[c];
+                                s2 += w * l2[c];
+                            }
+                            p[s] = (s0 as i128) + ((s1 as i128) << 21) + ((s2 as i128) << 42);
+                        }
+                        let gp = qpr[gi];
+                        av = Fp61::add(av, Fp61::mul(Fp61::from_i128(p[0]), gp));
+                        am = Fp61::add(am, Fp61::mul(Fp61::from_i128(p[1]), gp));
+                    }
+                    let idx = r * nb + (j - n0);
+                    out_v[idx] = av;
+                    out_m[idx] = am;
+                }
+            }
+            (out_v, out_m)
+        });
+        let mut yv = vec![0u64; t * n];
+        let mut ym = vec![0u64; t * n];
+        for (cb, (bv, bm)) in blocks.into_iter().enumerate() {
+            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
+            let nb = n1 - n0;
+            for r in 0..t {
+                yv[r * n + n0..r * n + n1].copy_from_slice(&bv[r * nb..(r + 1) * nb]);
+                ym[r * n + n0..r * n + n1].copy_from_slice(&bm[r * nb..(r + 1) * nb]);
+            }
+        }
+        Aw { v: yv, m: ym }
+    }
+
+    /// Unpack row `j` (`k` codes, `k % 16 == 0`) from a borrowed slice of MLX-packed 2-bit ternary words (`c + 1`).
+    #[inline]
+    pub fn unpack_packed_row(words: &[u32], j: usize, k: usize, out: &mut [i8]) {
+        for (i, &word) in words[j * k / 16..(j + 1) * k / 16].iter().enumerate() {
+            for l in 0..16 {
+                out[16 * i + l] = ((word >> (2 * l)) & 3) as i8 - 1;
+            }
+        }
+    }
+
+    /// Single-unpack 4-stream ternary GEMM over `Zm` from borrowed packed words (zero clone of weight storage).
+    pub fn gemm_zm_packed(words: &[u32], q: &[i128], n: usize, k: usize, x: &Aw<Zm>, t: usize) -> Aw<Zm> {
+        assert_eq!(16 * words.len(), n * k);
+        gemm_zm_with(q, n, k, x, t, |j, row| unpack_packed_row(words, j, k, row))
+    }
+
+    /// Single-unpack 4-stream ternary GEMM over `Zm`: unpacks each 2-bit `Codes` row ONCE and accumulates
+    /// `(v.p, v.q, m.p, m.q)` in one `par_map` pass using three 21-bit `i32` limbs per 61-bit element
+    /// (`|sum_{c<128} code * limb| <= 2^28 < i32::MAX`, auto-vectorizing cleanly on AVX2 and ARM64 SIMD).
+    pub fn gemm_zm_aw(codes: &Codes, q: &[i128], n: usize, k: usize, x: &Aw<Zm>, t: usize) -> Aw<Zm> {
+        assert_eq!(codes.len(k), n * k);
+        gemm_zm_with(q, n, k, x, t, |j, row| codes.row(j, k, row))
+    }
+
+    fn gemm_zm_with(q: &[i128], n: usize, k: usize, x: &Aw<Zm>, t: usize, row_fn: impl Fn(usize, &mut [i8]) + Sync) -> Aw<Zm> {
+        let g = k / GROUP;
+        assert_eq!(x.len(), t * k);
+        let qp: Vec<u64> = q.iter().map(|&v| Fp61::from_i128(v)).collect();
+        let qq: Vec<u64> = q.iter().map(|&v| Fm61::from_i128(v)).collect();
+        let mut limbs = vec![0i32; t * 12 * k];
+        const M21: u64 = (1u64 << 21) - 1;
+        for r in 0..t {
+            let base = r * 12 * k;
+            for c in 0..k {
+                let (vp, vq) = x.v[r * k + c];
+                let (mp, mq) = x.m[r * k + c];
+                for (s, &v) in [vp, vq, mp, mq].iter().enumerate() {
+                    let sb = base + s * 3 * k;
+                    limbs[sb + c] = (v & M21) as i32;
+                    limbs[sb + k + c] = ((v >> 21) & M21) as i32;
+                    limbs[sb + 2 * k + c] = (v >> 42) as i32;
+                }
+            }
+        }
+        const NB: usize = 32;
+        let blocks = par_map(n.div_ceil(NB), |cb| {
+            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
+            let nb = n1 - n0;
+            let mut out_v = vec![(0u64, 0u64); t * nb];
+            let mut out_m = vec![(0u64, 0u64); t * nb];
+            let mut row_i8 = vec![0i8; k];
+            let mut row = vec![0i32; k];
+            for j in n0..n1 {
+                row_fn(j, &mut row_i8);
+                for c in 0..k {
+                    row[c] = row_i8[c] as i32;
+                }
+                let qpr = &qp[j * g..(j + 1) * g];
+                let qqr = &qq[j * g..(j + 1) * g];
+                for r in 0..t {
+                    let base = r * 12 * k;
+                    let (mut avp, mut avq, mut amp, mut amq) = (0u64, 0u64, 0u64, 0u64);
+                    for gi in 0..g {
+                        let go = gi * GROUP;
+                        let cs = &row[go..go + GROUP];
+                        let mut p = [0i128; 4];
+                        for s in 0..4 {
+                            let sb = base + s * 3 * k + go;
+                            let l0 = &limbs[sb..sb + GROUP];
+                            let l1 = &limbs[sb + k..sb + k + GROUP];
+                            let l2 = &limbs[sb + 2 * k..sb + 2 * k + GROUP];
+                            let (mut s0, mut s1, mut s2) = (0i32, 0i32, 0i32);
+                            for c in 0..GROUP {
+                                let w = cs[c];
+                                s0 += w * l0[c];
+                                s1 += w * l1[c];
+                                s2 += w * l2[c];
+                            }
+                            p[s] = (s0 as i128) + ((s1 as i128) << 21) + ((s2 as i128) << 42);
+                        }
+                        let (gp, gq) = (qpr[gi], qqr[gi]);
+                        avp = Fp61::add(avp, Fp61::mul(Fp61::from_i128(p[0]), gp));
+                        avq = Fm61::add(avq, Fm61::mul(Fm61::from_i128(p[1]), gq));
+                        amp = Fp61::add(amp, Fp61::mul(Fp61::from_i128(p[2]), gp));
+                        amq = Fm61::add(amq, Fm61::mul(Fm61::from_i128(p[3]), gq));
+                    }
+                    let idx = r * nb + (j - n0);
+                    out_v[idx] = (avp, avq);
+                    out_m[idx] = (amp, amq);
+                }
+            }
+            (out_v, out_m)
+        });
+        let mut yv = vec![(0u64, 0u64); t * n];
+        let mut ym = vec![(0u64, 0u64); t * n];
+        for (cb, (bv, bm)) in blocks.into_iter().enumerate() {
+            let (n0, n1) = (cb * NB, ((cb + 1) * NB).min(n));
+            let nb = n1 - n0;
+            for r in 0..t {
+                yv[r * n + n0..r * n + n1].copy_from_slice(&bv[r * nb..(r + 1) * nb]);
+                ym[r * n + n0..r * n + n1].copy_from_slice(&bm[r * nb..(r + 1) * nb]);
+            }
+        }
+        Aw { v: yv, m: ym }
+    }
+
+    /// Multithreaded cache-blocked matrix multiplication over prime plane `F`: `X (m x k) * Y` (`k x n`, or `n x k`
+    /// when `ytrans` is set). Uses `k`-partitioning on small-output GEMVs (such as `T = 1` LoRA), 4-row unrolled IKJ
+    /// tiles for row-major `Y`, and 4x4 register-blocked tiles for transposed `Y`.
+    pub fn matmul_plane<F: Plane>(x: &[u64], y: &[u64], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<u64> {
+        assert_eq!(x.len(), m * k);
+        assert_eq!(y.len(), if ytrans { n * k } else { k * n });
+        if m == 0 || n == 0 || k == 0 {
+            return vec![0u64; m * n];
+        }
+        let nth = dark_pouw::par::num_threads().max(1);
+        if m * n <= 256 && k >= 512 && nth > 1 {
+            let chunks = nth.min(k / 256).max(1);
+            let step = k.div_ceil(chunks);
+            let parts = par_map(chunks, |ci| {
+                let (k0, k1) = (ci * step, ((ci + 1) * step).min(k));
+                let mut out = vec![0u64; m * n];
+                if k0 >= k1 {
+                    return out;
+                }
+                if !ytrans {
+                    let mut acc = vec![0u128; n];
+                    for i in 0..m {
+                        let or = &mut out[i * n..(i + 1) * n];
+                        let mut t0 = k0;
+                        while t0 < k1 {
+                            let t1 = (t0 + 32).min(k1);
+                            acc.fill(0);
+                            for t in t0..t1 {
+                                let xv = x[i * k + t] as u128;
+                                let yr = &y[t * n..(t + 1) * n];
+                                for j in 0..n {
+                                    acc[j] += xv * yr[j] as u128;
+                                }
+                            }
+                            for j in 0..n {
+                                or[j] = F::add(or[j], F::fold(acc[j]));
+                            }
+                            t0 = t1;
+                        }
+                    }
+                } else {
+                    for i in 0..m {
+                        let xr = &x[i * k..(i + 1) * k];
+                        for j in 0..n {
+                            let yr = &y[j * k..(j + 1) * k];
+                            let mut res = 0u64;
+                            let mut t0 = k0;
+                            while t0 < k1 {
+                                let t1 = (t0 + 32).min(k1);
+                                let mut acc = 0u128;
+                                for t in t0..t1 {
+                                    acc += xr[t] as u128 * yr[t] as u128;
+                                }
+                                res = F::add(res, F::fold(acc));
+                                t0 = t1;
+                            }
+                            out[i * n + j] = res;
+                        }
+                    }
+                }
+                out
+            });
+            let mut out = vec![0u64; m * n];
+            for p in parts {
+                for (a, b) in out.iter_mut().zip(p) {
+                    *a = F::add(*a, b);
+                }
+            }
+            return out;
+        }
+        let mb = if m >= 64 { 16 } else if m >= 16 { 8 } else { m };
+        let nb = if n >= 64 { 32 } else if n >= 16 { 16 } else { n };
+        let mt = m.div_ceil(mb);
+        let nt = n.div_ceil(nb);
+        let tiles = mt * nt;
+        let eval_tile = |tid: usize| -> Vec<u64> {
+            let (mi, ni) = (tid / nt, tid % nt);
+            let (i0, i1) = (mi * mb, ((mi + 1) * mb).min(m));
+            let (j0, j1) = (ni * nb, ((ni + 1) * nb).min(n));
+            let (lm, ln) = (i1 - i0, j1 - j0);
+            let mut out = vec![0u64; lm * ln];
+            if !ytrans {
+                let mut ii = 0;
+                while ii + 4 <= lm {
+                    let (mut a0, mut a1, mut a2, mut a3) = ([0u128; 32], [0u128; 32], [0u128; 32], [0u128; 32]);
+                    let (r0, r1, r2, r3) = ((i0 + ii) * k, (i0 + ii + 1) * k, (i0 + ii + 2) * k, (i0 + ii + 3) * k);
+                    let mut t0 = 0;
+                    while t0 < k {
+                        let t1 = (t0 + 32).min(k);
+                        for jj in 0..ln {
+                            a0[jj] = 0;
+                            a1[jj] = 0;
+                            a2[jj] = 0;
+                            a3[jj] = 0;
+                        }
+                        for t in t0..t1 {
+                            let (x0, x1, x2, x3) = (x[r0 + t] as u128, x[r1 + t] as u128, x[r2 + t] as u128, x[r3 + t] as u128);
+                            let yr = &y[t * n + j0..t * n + j1];
+                            for jj in 0..ln {
+                                let yv = yr[jj] as u128;
+                                a0[jj] += x0 * yv;
+                                a1[jj] += x1 * yv;
+                                a2[jj] += x2 * yv;
+                                a3[jj] += x3 * yv;
+                            }
+                        }
+                        for jj in 0..ln {
+                            out[ii * ln + jj] = F::add(out[ii * ln + jj], F::fold(a0[jj]));
+                            out[(ii + 1) * ln + jj] = F::add(out[(ii + 1) * ln + jj], F::fold(a1[jj]));
+                            out[(ii + 2) * ln + jj] = F::add(out[(ii + 2) * ln + jj], F::fold(a2[jj]));
+                            out[(ii + 3) * ln + jj] = F::add(out[(ii + 3) * ln + jj], F::fold(a3[jj]));
+                        }
+                        t0 = t1;
+                    }
+                    ii += 4;
+                }
+                while ii < lm {
+                    let mut a0 = [0u128; 32];
+                    let r0 = (i0 + ii) * k;
+                    let mut t0 = 0;
+                    while t0 < k {
+                        let t1 = (t0 + 32).min(k);
+                        for jj in 0..ln {
+                            a0[jj] = 0;
+                        }
+                        for t in t0..t1 {
+                            let x0 = x[r0 + t] as u128;
+                            let yr = &y[t * n + j0..t * n + j1];
+                            for jj in 0..ln {
+                                a0[jj] += x0 * yr[jj] as u128;
+                            }
+                        }
+                        for jj in 0..ln {
+                            out[ii * ln + jj] = F::add(out[ii * ln + jj], F::fold(a0[jj]));
+                        }
+                        t0 = t1;
+                    }
+                    ii += 1;
+                }
+            } else {
+                let mut ii = 0;
+                while ii < lm {
+                    let im = (lm - ii).min(4);
+                    let mut jj = 0;
+                    while jj < ln {
+                        let jn = (ln - jj).min(4);
+                        let mut res = [[0u64; 4]; 4];
+                        let mut t0 = 0;
+                        while t0 < k {
+                            let t1 = (t0 + 32).min(k);
+                            let mut acc = [[0u128; 4]; 4];
+                            for t in t0..t1 {
+                                let mut xv = [0u128; 4];
+                                let mut yv = [0u128; 4];
+                                for a in 0..im {
+                                    xv[a] = x[(i0 + ii + a) * k + t] as u128;
+                                }
+                                for b in 0..jn {
+                                    yv[b] = y[(j0 + jj + b) * k + t] as u128;
+                                }
+                                for a in 0..im {
+                                    for b in 0..jn {
+                                        acc[a][b] += xv[a] * yv[b];
+                                    }
+                                }
+                            }
+                            for a in 0..im {
+                                for b in 0..jn {
+                                    res[a][b] = F::add(res[a][b], F::fold(acc[a][b]));
+                                }
+                            }
+                            t0 = t1;
+                        }
+                        for a in 0..im {
+                            for b in 0..jn {
+                                out[(ii + a) * ln + (jj + b)] = res[a][b];
+                            }
+                        }
+                        jj += jn;
+                    }
+                    ii += im;
+                }
+            }
+            out
+        };
+        let blocks: Vec<Vec<u64>> = if tiles > 1 && m * k * n >= 16_384 && nth > 1 {
+            par_map(tiles, eval_tile)
+        } else {
+            (0..tiles).map(eval_tile).collect()
+        };
+        let mut out = vec![0u64; m * n];
+        for (tid, blk) in blocks.into_iter().enumerate() {
+            let (mi, ni) = (tid / nt, tid % nt);
+            let (i0, i1) = (mi * mb, ((mi + 1) * mb).min(m));
+            let (j0, j1) = (ni * nb, ((ni + 1) * nb).min(n));
+            let ln = j1 - j0;
+            for ii in 0..(i1 - i0) {
+                out[(i0 + ii) * n + j0..(i0 + ii) * n + j1].copy_from_slice(&blk[ii * ln..(ii + 1) * ln]);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ternary_gemm_single_unpack_matches_four_plane_gemms() {
+        let mut st = Stream::new(&[0x42; 32], "ring/tgemm-test", 0);
+        let (n, k, t) = (37usize, 256usize, 3usize);
+        let g = k / dark_pouw::bonsai_ternary_pouw::GROUP;
+        let raw_codes: Vec<i8> = (0..n * k).map(|_| (st.below(3) as i8) - 1).collect();
+        let q: Vec<i128> = (0..n * g).map(|_| st.below(1 << 20) as i128 - (1 << 19)).collect();
+        let x = Aw::<Zm> { v: Zm::rands(&mut st, t * k), m: Zm::rands(&mut st, t * k) };
+        for codes in [linear::Codes::I8(raw_codes.clone()), linear::Codes::pack(&raw_codes)] {
+            let fast = Zm::ternary_gemm(&codes, &q, n, k, &x, t);
+            let slow = x.lin(|v| linear::gemm::<Fp61>(&codes, &q, n, k, v, t), |v| linear::gemm::<Fm61>(&codes, &q, n, k, v, t));
+            assert_eq!(fast.v, slow.v);
+            assert_eq!(fast.m, slow.m);
+        }
+        let xf = Aw::<Fp61> { v: Fp61::rands(&mut st, t * k), m: Fp61::rands(&mut st, t * k) };
+        let packed = linear::Codes::pack(&raw_codes);
+        let fast_f = Fp61::ternary_gemm(&packed, &q, n, k, &xf, t);
+        let slow_f = xf.lin(|v| linear::gemm::<Fp61>(&packed, &q, n, k, v, t), |_| unreachable!());
+        assert_eq!(fast_f.v, slow_f.v);
+        assert_eq!(fast_f.m, slow_f.m);
+    }
+
+    #[test]
+    fn matmul_fast_matches_naive_on_fp61_and_zm() {
+        let mut st = Stream::new(&[0x99; 32], "ring/matmul-test", 0);
+        let naive = |x: &[(u64, u64)], y: &[(u64, u64)], m: usize, k: usize, n: usize, ytrans: bool| -> Vec<(u64, u64)> {
+            let mut out = vec![Zm::zero(); m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut res = Zm::zero();
+                    let mut acc = (0u128, 0u128);
+                    for t in 0..k {
+                        let yv = if ytrans { y[j * k + t] } else { y[t * n + j] };
+                        acc = Zm::acc(acc, x[i * k + t], yv);
+                        if t % 32 == 31 {
+                            res = Zm::add(res, Zm::fold(acc));
+                            acc = (0, 0);
+                        }
+                    }
+                    out[i * n + j] = Zm::add(res, Zm::fold(acc));
+                }
+            }
+            out
+        };
+        for &(m, k, n, ytrans) in &[(1, 1024, 32, false), (1, 1024, 32, true), (7, 130, 41, false), (7, 130, 41, true), (35, 97, 69, false), (35, 97, 69, true)] {
+            let x = Zm::rands(&mut st, m * k);
+            let y = Zm::rands(&mut st, if ytrans { n * k } else { k * n });
+            let got = Zm::matmul_fast(&x, &y, m, k, n, ytrans);
+            let exp = naive(&x, &y, m, k, n, ytrans);
+            assert_eq!(got, exp, "shape ({m}, {k}, {n}, ytrans={ytrans})");
+        }
     }
 }

@@ -156,7 +156,7 @@ impl Party {
 
     /// `x + c` for a public integer vector `c` known to `d`'s evaluators only: `a` adds it to its value share, and the
     /// pair splits the MAC term by the pair key (`k_a + k_b = Delta`). `d` returns `x` unchanged.
-    fn add_pair_public(&self, d: usize, x: &Au2, c: &[i128]) -> Au2 {
+    pub(super) fn add_pair_public(&self, d: usize, x: &Au2, c: &[i128]) -> Au2 {
         let (a, _b) = ((d + 1) % 3, (d + 2) % 3);
         if self.id == d {
             return x.clone();
@@ -234,9 +234,15 @@ impl Party {
         send.extend_from_slice(extra);
         let r = self.net.exchange(vec![(other, enc_u64(&send))], &[d, other], Traffic::Online);
         let (fd, th) = (dec_u64(&r[0]), dec_u64(&r[1]));
-        assert_eq!(th.len(), 2 * n + extra.len());
+        if lead {
+            check_layout(&fd, &[(n, P61), (n, M61), (n, P61), (n, M61)], "open2 hand-over");
+        } else {
+            check_layout(&fd, &[(n, P61), (n, M61)], "open2 hand-over");
+        }
+        assert_eq!(th.len(), 2 * n + extra.len(), "malformed open2 opening half: length {}", th.len());
+        check_layout(&th[..2 * n], &[(n, P61), (n, M61)], "open2 opening half");
         let ex = th[2 * n..].to_vec();
-        assert_eq!(fd.len(), if lead { 4 * n } else { 2 * n });
+        check_layout(&ex, extra_planes, "open2 extra");
         let zp: Vec<u64> = (0..n).map(|i| fp61_add(fp61_add(mp[i], th[i]), fd[i])).collect();
         let zq: Vec<u64> = (0..n).map(|i| m61_add(m61_add(mq[i], th[n + i]), fd[n + i])).collect();
         let (mzp, mzq) = if lead {
@@ -441,7 +447,7 @@ impl Party {
         let mut s = self.ps(d, &format!("pc2/{}/{}", if lead { "a" } else { "b" }, F::TAG), c);
         let (al, al2) = (F::rands(&mut s, n), F::rands(&mut s, n));
         let (mut pw, mut pw2) = (vec![al], vec![al2]);
-        let mut take = |pos: &mut usize| {
+        let take = |pos: &mut usize| {
             let v = msg[*pos..*pos + n].to_vec();
             *pos += n;
             v
@@ -509,6 +515,34 @@ impl Party {
     /// The zero test of `P(x)` is recorded only if `test`.
     pub(super) fn poly_check2(&mut self, x: &Au2, roots: &[i64], dealer: usize, tclass: &str, test: bool) {
         let n = x.len();
+        if self.dealer_free {
+            // Dealer-free polynomial root check over `Zm`: balanced product tree of verified PCG products (`0 dealt`),
+            // then MAC-only padded `zero_test2` (no power tuples dealt).
+            assert!(roots.len() >= 2, "poly_check2: degree {}", roots.len());
+            let mut fs: Vec<ring::Aw<ring::Zm>> = roots
+                .iter()
+                .map(|&r| (&self.add_const2(x, -(r as i128))).into())
+                .collect();
+            while fs.len() > 1 {
+                let pairs = fs.len() / 2;
+                let (mut l, mut r) = (ring::Aw::<ring::Zm>::default(), ring::Aw::<ring::Zm>::default());
+                for k in 0..pairs {
+                    l.extend(&fs[2 * k]);
+                    r.extend(&fs[2 * k + 1]);
+                }
+                let ident: Vec<u32> = (0..(pairs * n) as u32).collect();
+                let prod = self.mul_map_r(&l, &r, &ident);
+                let rest = if fs.len() % 2 == 1 { fs.pop() } else { None };
+                fs = (0..pairs).map(|k| prod.range(k * n..(k + 1) * n)).collect();
+                if let Some(f) = rest {
+                    fs.push(f);
+                }
+            }
+            if test {
+                self.zero_test2(&fs[0].to_au2());
+            }
+            return;
+        }
         let ci = root_poly_int(roots);
         let kk = ci.len() - 1;
         assert!(kk >= 2);
@@ -639,7 +673,7 @@ impl Party {
         let (al, be) = (F::rands(&mut s, n), F::rands(&mut s, m));
         let mut s2 = self.ps(d, &format!("mul2/s/{}", F::TAG), c);
         let a2 = F::rands(&mut s2, n);
-        let mut take = |pos: &mut usize, k: usize| {
+        let take = |pos: &mut usize, k: usize| {
             let v = msg[*pos..*pos + k].to_vec();
             *pos += k;
             v

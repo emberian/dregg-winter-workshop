@@ -25,23 +25,39 @@ Lean statement in `lean/Hfhss/` or `lean-real/`.
   [`notes/bonsai27b-mtp-dark-gpu.md`](notes/bonsai27b-mtp-dark-gpu.md),
   [`notes/vulkan-dark-pouw-rx6750xt.md`](notes/vulkan-dark-pouw-rx6750xt.md).
 - **Bonsai 27B layer 0 on three custodian processes, malicious security.** Security is with abort
-  against one actively malicious custodian. Wires are MAC'd `Fp61` shares, triples are
-  sacrifice-checked, and truncation, range and spline gates are verified. In the default
-  configuration, truncation, range checks and splines are bit-dealt, which removes the
-  data-dependent abort of the earlier two-dealer construction (Rust test
-  `selective_failure_tooth`; Lean `bit_check_residual`, `bit_check_bit_independent` in
-  `lean/Hfhss/BitTruncation.lean`). Still open: `--dealer-free` splines use the old dual check
-  and keep that leak; Mode B can leak about one bit through a data-dependent abort; and on a
-  value in a range check's slack zone a corrupt dealer can still move the threshold
-  ([`notes/bonsai27b-3proc-malicious.md`](notes/bonsai27b-3proc-malicious.md)). `[Measured]` on
-  a 32-core EPYC-Milan host, 48 tokens, 8 threads per custodian: 44.8 s wall with the rotating dealer;
-  with `--dealer-free`, 41.4 s online and 312 s including offline correlation generation
-  (`bonsai27b_3proc_bb2_dealer_native.json`, `bonsai27b_3proc_bb2_dealer_free_native.json`;
-  the files record no commit). Other modes:
-  - Mode B outsources `out_proj` to an actively secure threshold Matrix-LWE side, which
-    `crates/dark-fhe-active` also has standalone.
-  - `--mode s` keeps the weights secret as 2-of-3 replicated shares with one batched Freivalds
-    check. Only 96 gate scalars stay public.
+  against one actively malicious custodian. In the default two-plane (`Zm = F_p61 x F_m61`) path,
+  wires are MAC'd in both planes (`RHOS` pair-seeded masked client input, zero-`Delta`-leak `MAC2`
+  output authentication), truncations use wrap-free pair-seeded `trunc_rns` (`80 B/elem`, no
+  dealer), splines use guard-bucket-verified `spline_v2` (aborting out-of-window inputs in zero
+  extra rounds, test `spline_v2_aborts_on_out_of_window_inputs_tooth`), wide-range `rsqrt` uses a
+  two-stage dual-output `spline_v2` exponent seed + 2 Newton steps (`rsqrt_exp_zm`), `mul`/`square`
+  fold the dealer handover into one online round, and `gdn_forward_sub` solves `(I + L) Delta = bv`
+  by divide-and-conquer parallel-prefix block inversion (`21` rounds at `T = 48` vs `99`
+  sequential). `[Measured]` on a 32-core AMD EPYC-Milan host (`-C target-cpu=native`), 48 tokens,
+  8 threads per custodian (`bonsai27b_3proc_rns_lowround_epyc_milan.json`):
+  - Rotating dealer: `64.8 s` loopback wall (`64.3 s` online), `3.19 GB` online / `2.60 GB`
+    offline across all custodians, **`179` rounds** (`8.95 s` WAN RTT at `50 ms/round`, down from
+    `464` rounds in earlier batched RNS and `1,349` rounds in `--trunc-bits`), `cos = 0.9999992`.
+  - `--dealer-free` (two-plane `trunc_rns` + PCG `pcg_corr_r` / `poly_check2` / `batch_zero2` with
+    rotating `spline_v2` key helper): `91.3 s` loopback wall (`90.8 s` online, down from `312 s`
+    in `--trunc-bits --dealer-free`), `3.96 GB` online, `203` rounds (`10.15 s` at `50 ms/round`),
+    `cos = 0.9999992`.
+  - Private LoRA (`--lora-bench`, cached static adapter shares `cache_right_r` + 1-round
+    `matmul_cached_right_r`, `RHOS` + `MAC2`): `20.4 ms` online (`0.49 MB`, `5` rounds / `250 ms`
+    at `50 ms/round`) at `T = 1, K = 3584, r = 32, N = 1024`, and `62.2 ms` online (`2.36 MB`, `5`
+    rounds, `0` adapter bytes moved online) at Bonsai MLP width `T = 1, K = 17408, r = 32, N = 5120`.
+  - `--trunc-bits` retains the single-plane `Fp61` bit-dealt path (Rust test
+    `selective_failure_tooth`; Lean `bit_check_residual`, `bit_check_bit_independent` in
+    `lean/Hfhss/BitTruncation.lean`). Still open: `--trunc-bits --dealer-free` splines use the old
+    dual check and keep that leak; Mode B can leak about one bit through a data-dependent abort;
+    and on a value in a range check's slack zone a corrupt dealer can still move the threshold
+    ([`notes/bonsai27b-3proc-malicious.md`](notes/bonsai27b-3proc-malicious.md)).
+  - Other modes: Mode B outsources `out_proj` to an actively secure threshold Matrix-LWE side
+    (`crates/dark-fhe-active`), and `--mode s` keeps the weights secret as 2-of-3 replicated shares
+    with one batched Freivalds check (only 96 gate scalars stay public).
+  - Companion nonlinear daemon (`dark_custodiand`, `DNL4` two-plane `Zm` default): `rms_norm` in
+    `28` rounds (`1.40 s` WAN@50ms, down from `581` rounds), `rms_scale` in `26` rounds, and
+    `soft_max` in `26` rounds (down from `406` rounds), passing 7/7 ops and 14/14 tamper teeth.
 
   [`notes/bonsai27b-3proc-malicious.md`](notes/bonsai27b-3proc-malicious.md),
   [`notes/dealer-free-3custodian.md`](notes/dealer-free-3custodian.md),
@@ -54,15 +70,18 @@ Lean statement in `lean/Hfhss/` or `lean-real/`.
   [`notes/explore-dark-inference.md`](notes/explore-dark-inference.md)).
 - **Attention and Gated-DeltaNet decode on three custodians** (`dark_attention_3proc`). Attention
   over a replicated KV cache, with each row's maximum taken by verified ReLU splines, and chunked
-  Gated-DeltaNet decode whose traffic does not grow with context. Malicious security with abort.
-  `[Measured]` on a heavily loaded 32-core EPYC-Milan host: attention at 8,192 cached keys in 37 s, with at most 306 MB
-  of online sends per custodian; Gated-DeltaNet at Qwen3.5's shape, 29.6 MB of online sends per
-  token per layer averaged over a 96-token run with one chunk closure at chunk size 64 (a chunk
-  end alone is 0.8 GB) (`dark_attention_3proc_bb2.json`, `dark_gdn_3proc_bb2.json`). Lean proves
-  the exp and gate table-input bounds given norm and RoPE-coefficient bounds it does not prove
-  (`score_in_table`, `projection_in_table`), and that the chunked formulas equal the recurrence
-  in exact ring arithmetic (`state_unrolled`, `u_unrolled`); fixed-point rounding is outside
-  both.
+  Gated-DeltaNet decode whose traffic does not grow with context, running on two-plane `Zm`
+  (`trunc_rns` + `spline_v2` + 2-step `rsqrt_exp_zm`) with malicious security with abort.
+  `[Measured]` on a 32-core AMD EPYC-Milan host (`bonsai27b_3proc_rns_lowround_epyc_milan.json`):
+  attention at 8,192 cached keys in `8.19 s` (down from `37 s` in `Fp61`), with at most `19.4 MB`
+  of online sends per custodian (down from `306 MB`), `109` rounds (`5.45 s` WAN@50ms), max error
+  `6.08e-6`; Gated-DeltaNet at Qwen3.5's shape (`H = 16, d = 128, C = 64`), `1.57 MB` of online
+  sends per token per layer amortized over 96 tokens (`42.0 MB` chunk end, down from `29.6 MB`/tok
+  and `0.8 GB` chunk end in `Fp61`), `92.2 ms/tok`, `42.3` rounds/tok, max error `3.90e-5`. Lean
+  proves the exp and gate table-input bounds given norm and RoPE-coefficient bounds it does not
+  prove (`score_in_table`, `projection_in_table`), and that the chunked formulas equal the
+  recurrence in exact ring arithmetic (`state_unrolled`, `u_unrolled`); fixed-point rounding is
+  outside both.
   [`notes/dark-attention.md`](notes/dark-attention.md).
 - **C127 `ct x ct` and private LoRA.** Gentry–Lee style encrypted matrix products over the
   Gaussian-period subring `C_127^(7)`, with hybrid key switching and a Galois trace. They carry a

@@ -124,7 +124,7 @@ pub fn run(sh: &GdnShape, threads: usize, tamper: Option<(&str, usize)>, weaken:
         return Err(format!("client: v {:.3}, state {:.3} or rows {:.3} outside the public bounds 2^{VB}, 2^{SB}, 2^{RB}", data.max_v, data.max_state, data.max_row));
     }
     let (o, client_mac_ok, stats, online_ms) = run_procs(&sh.args(), &data.flat, sh.steps * sh.heads * sh.dv, "gdn_o", threads, tamper, weaken)?;
-    let of: Vec<f64> = o.iter().map(|&x| fp_signed(x) as f64 / 2f64.powi(FV as i32)).collect();
+    let of: Vec<f64> = o.iter().map(|&x| x as f64 / 2f64.powi(FV as i32)).collect();
     let err = of.iter().zip(&data.reference).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
     let max_out = data.reference.iter().fold(0.0f64, |m, x| m.max(x.abs()));
     let mac_checked = !weaken.unwrap_or("").split(',').any(|w| w == "mac");

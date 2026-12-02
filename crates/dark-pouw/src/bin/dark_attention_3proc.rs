@@ -64,6 +64,9 @@ mod net;
 mod ops;
 #[path = "dark_attention_3proc/rep.rs"]
 mod rep;
+#[allow(dead_code)]
+#[path = "sarvam_moe_3proc/rep_r.rs"]
+mod rep_r;
 #[path = "dark_attention_3proc/gdn.rs"]
 mod gdn;
 #[path = "dark_attention_3proc/gdn_suite.rs"]
@@ -71,9 +74,10 @@ mod gdn_suite;
 #[path = "dark_attention_3proc/attn.rs"]
 mod attn;
 
-use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub};
+use dark_nonlin::field61::fp61_add;
 use attn::*;
 use rep::{replicate, RepSeeds};
+use mpc::ring::{Arith, Ring, Zm};
 use mpc::{fp_from_i128, fp_signed, Party};
 use net::*;
 use std::os::unix::net::UnixListener;
@@ -139,10 +143,29 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     if late_bit {
         p.tamper = None;
     }
+    let two_plane = !args.iter().any(|a| a == "--trunc-bits");
     if let Some(gs) = &gsh {
         let hdr = p.net.client.recv().map_err(|e| e.to_string())?;
         let n_in = u64::from_le_bytes(hdr[..8].try_into().map_err(|_| "bad input header")?) as usize;
         p.net.set_stage("input_auth");
+        if two_plane {
+            let inp = p.recv_masked_input_r::<Zm>(n_in, "gdn")?;
+            p.net.client.send(b"READY").map_err(|e| e.to_string())?;
+            if p.net.client.recv().map_err(|e| e.to_string())? != b"GO" {
+                return Err("expected GO".into());
+            }
+            let t_on = Instant::now();
+            let o = gdn::custodian_zm(&mut p, &mut seeds, gs, &inp, late_bit, final_flush)?;
+            let mut ov = o.v.clone();
+            if p.fire("output") && !ov.is_empty() {
+                ov[0] = Zm::add(ov[0], Zm::from_i128(1i128 << gdn::FV));
+            }
+            p.open_to_client_r::<Zm>("gdn_o", gdn::FV, &ov);
+            p.send_output_macs_r::<Zm>(&o);
+            let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
+            p.net.set_stage("done");
+            return send_stats(&mut p, id, threads, online_ms, 0.0, "gdn_");
+        }
         let inp = p.recv_masked_input(n_in, "gdn")?;
         p.net.client.send(b"READY").map_err(|e| e.to_string())?;
         if p.net.client.recv().map_err(|e| e.to_string())? != b"GO" {
@@ -173,6 +196,38 @@ fn custodian_main(args: &[String]) -> Result<(), String> {
     // Prefill: masked input authentication + cache append (RoPE at positions 0..t, then replicate).
     p.net.set_stage("prefill");
     let t_pre = Instant::now();
+    if two_plane {
+        let inp = p.recv_masked_input_r::<Zm>(n_in, "attn")?;
+        let k_au = rope_zm(&inp.range(0..t * d), d, rope, |r| r);
+        let v_au = inp.range(t * d..2 * t * d);
+        let k_rep = rep_r::replicate_r(&mut p, &mut seeds, &k_au, "prefill_key_forward", tamper_delta("prefill_key_forward"));
+        let v_rep = rep_r::replicate_r(&mut p, &mut seeds, &v_au, "prefill_value_forward", tamper_delta("prefill_value_forward"));
+        p.flush();
+        let prefill_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+        p.net.client.send(b"READY").map_err(|e| e.to_string())?;
+        let go = p.net.client.recv().map_err(|e| e.to_string())?;
+        if go != b"GO" {
+            return Err("expected GO".into());
+        }
+        let t_on = Instant::now();
+        p.net.set_stage("dec_input");
+        let tok = inp.range(2 * t * d..want);
+        let mut cache = KvCacheZm { k_au, v_au, k_rep, v_rep };
+        let o = decode_zm(&mut p, &mut seeds, &sh, &mut cache, &tok.range(0..g * d), &tok.range(g * d..g * d + d), &tok.range(g * d + d..g * d + 2 * d), late_bit);
+        p.net.set_stage("dec_output_check");
+        if final_flush {
+            p.flush();
+        }
+        let mut ov = o.v.clone();
+        if p.fire("output") && !ov.is_empty() {
+            ov[0] = Zm::add(ov[0], Zm::from_i128(1i128 << OUT_F));
+        }
+        p.open_to_client_r::<Zm>("o", OUT_F, &ov);
+        p.send_output_macs_r::<Zm>(&o);
+        let online_ms = t_on.elapsed().as_secs_f64() * 1e3;
+        p.net.set_stage("done");
+        return send_stats(&mut p, id, threads, online_ms, prefill_ms, "dec_");
+    }
     let inp = p.recv_masked_input(n_in, "attn")?;
     let k_au = rope_au(&inp.range(0..t * d), d, rope, |r| r);
     let v_au = inp.range(t * d..2 * t * d);
@@ -420,7 +475,7 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     flat.extend_from_slice(&k[t * d..]);
     flat.extend_from_slice(&v[t * d..]);
     let (o, client_mac_ok, stats, online_ms) = run_procs(&sh.args(), &flat, g * d, "o", threads, tamper, weaken)?;
-    let of: Vec<f64> = o.iter().map(|&x| fp_signed(x) as f64 / (1u64 << OUT_F) as f64).collect();
+    let of: Vec<f64> = o.iter().map(|&x| x as f64 / (1u64 << OUT_F) as f64).collect();
     let err = |r: &[f64]| of.iter().zip(r).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
     let mac_checked = !weaken.unwrap_or("").split(',').any(|w| w == "mac");
     if mac_checked && !client_mac_ok {
@@ -429,11 +484,11 @@ fn run(sh0: &Shape, threads: usize, tamper: Option<(&str, usize)>, weaken: Optio
     Ok(Run { bound_proved: sh.bound(), bound_tight: data.tight, online_ms, err_maxfree: err(&mf), err_exact: err(&ex), min_sum, max_abs_s, client_mac_ok, custodians: stats })
 }
 
-/// Share `flat` 3-way to three custodian processes started with `custodian_args`, release them (`GO`) after `READY`,
-/// receive the opening tagged `tag` (`out_len` elements), its MACs and the custodians' stats. `Err("CUSTODIAN_ABORT
-/// ...")` when a custodian aborts (its stderr tail is included).
-fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<(Vec<u64>, bool, Vec<String>, f64), String> {
-    let flat_fp: Vec<u64> = flat.iter().map(|&x| fp_from_i128(x as i128)).collect();
+/// Share `flat` via `RHOS` masked input to three custodian processes started with `custodian_args` (`Zm` two-plane
+/// default; pass `--trunc-bits` in `custodian_args` for legacy `Fp61`), release them (`GO`) after `READY`, receive the
+/// opening tagged `tag` (`out_len` centered signed integers), its `MAC2` and stats.
+fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str, threads: usize, tamper: Option<(&str, usize)>, weaken: Option<&str>) -> Result<(Vec<i128>, bool, Vec<String>, f64), String> {
+    let two_plane = !custodian_args.iter().any(|a| a == "--trunc-bits");
     let dir = std::env::temp_dir().join(format!("dark3p-{}-{}", std::process::id(), urandom32()[..6].iter().map(|b| format!("{b:02x}")).collect::<String>()));
     std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
     let listener = UnixListener::bind(dir.join("client.sock")).map_err(|e| e.to_string())?;
@@ -478,13 +533,22 @@ fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str,
     }
     let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
     for l in links.iter_mut() {
-        if let Err(e) = l.send(&(flat_fp.len() as u64).to_le_bytes()) {
+        if let Err(e) = l.send(&(flat.len() as u64).to_le_bytes()) {
             return Err(abort(&mut children, format!("input header send: {e}")));
         }
     }
-    let rho_ok = match mpc::client_masked_input_r::<mpc::ring::Fp61>(&mut links, &flat_fp) {
-        Ok(ok) => ok,
-        Err(e) => return Err(abort(&mut children, format!("RHOS input: {e}"))),
+    let rho_ok = if two_plane {
+        let flat_zm: Vec<(u64, u64)> = flat.iter().map(|&x| Zm::from_i128(x as i128)).collect();
+        match mpc::client_masked_input_r::<Zm>(&mut links, &flat_zm) {
+            Ok(ok) => ok,
+            Err(e) => return Err(abort(&mut children, format!("RHOS input: {e}"))),
+        }
+    } else {
+        let flat_fp: Vec<u64> = flat.iter().map(|&x| fp_from_i128(x as i128)).collect();
+        match mpc::client_masked_input_r::<mpc::ring::Fp61>(&mut links, &flat_fp) {
+            Ok(ok) => ok,
+            Err(e) => return Err(abort(&mut children, format!("RHOS input: {e}"))),
+        }
     };
     for l in links.iter_mut() {
         match l.recv() {
@@ -504,26 +568,54 @@ fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str,
         Ok(m) => m,
         Err(e) => return Err(abort(&mut children, format!("output: {e}"))),
     };
-    let mut o = vec![0u64; out_len];
-    for m in &outs {
-        let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
-        if &m[4..4 + tl] != tag.as_bytes() {
-            return Err(abort(&mut children, "unexpected opening tag".into()));
+    let (o_i128, client_mac_ok) = if two_plane {
+        let mut o = vec![Zm::zero(); out_len];
+        for m in &outs {
+            let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+            if &m[4..4 + tl] != tag.as_bytes() {
+                return Err(abort(&mut children, "unexpected opening tag".into()));
+            }
+            let sv = Zm::dec(&m[8 + tl..]);
+            if sv.len() != o.len() {
+                return Err(abort(&mut children, format!("output share has {} elements, expected {}", sv.len(), o.len())));
+            }
+            for (acc, x) in o.iter_mut().zip(sv) {
+                *acc = Zm::add(*acc, x);
+            }
         }
-        let sv = dec_u64(&m[8 + tl..]);
-        if sv.len() != o.len() {
-            return Err(abort(&mut children, format!("output share has {} elements, expected {}", sv.len(), o.len())));
+        let macs = match recv_all(&mut links) {
+            Ok(m) if m.iter().all(|x| x.starts_with(b"MAC2")) => m,
+            Ok(_) => return Err(abort(&mut children, "expected MAC2".into())),
+            Err(e) => return Err(abort(&mut children, format!("MAC2: {e}"))),
+        };
+        let ok = rho_ok && mpc::client_verify_output_macs_r::<Zm>(&o, &macs);
+        let pinv = dark_nonlin::rns_trunc::p61_inv_mod_m61();
+        let ints: Vec<i128> = o.iter().map(|&(a, b)| dark_nonlin::rns_trunc::crt_centered(a, b, pinv)).collect();
+        (ints, ok)
+    } else {
+        let mut o = vec![0u64; out_len];
+        for m in &outs {
+            let tl = u32::from_le_bytes(m[..4].try_into().unwrap()) as usize;
+            if &m[4..4 + tl] != tag.as_bytes() {
+                return Err(abort(&mut children, "unexpected opening tag".into()));
+            }
+            let sv = dec_u64(&m[8 + tl..]);
+            if sv.len() != o.len() {
+                return Err(abort(&mut children, format!("output share has {} elements, expected {}", sv.len(), o.len())));
+            }
+            for (acc, x) in o.iter_mut().zip(sv) {
+                *acc = fp61_add(*acc, x);
+            }
         }
-        for (acc, x) in o.iter_mut().zip(sv) {
-            *acc = fp61_add(*acc, x);
-        }
-    }
-    let macs = match recv_all(&mut links) {
-        Ok(m) if m.iter().all(|x| x.starts_with(b"MAC2")) => m,
-        Ok(_) => return Err(abort(&mut children, "expected MAC2".into())),
-        Err(e) => return Err(abort(&mut children, format!("MAC2: {e}"))),
+        let macs = match recv_all(&mut links) {
+            Ok(m) if m.iter().all(|x| x.starts_with(b"MAC2")) => m,
+            Ok(_) => return Err(abort(&mut children, "expected MAC2".into())),
+            Err(e) => return Err(abort(&mut children, format!("MAC2: {e}"))),
+        };
+        let ok = rho_ok && client_mac_check(&o, &macs);
+        let ints: Vec<i128> = o.into_iter().map(fp_signed).collect();
+        (ints, ok)
     };
-    let client_mac_ok = rho_ok && client_mac_check(&o, &macs);
     let online_ms = t_online.elapsed().as_secs_f64() * 1e3;
     let stats = match recv_all(&mut links) {
         Ok(m) if m.iter().all(|x| x.starts_with(b"STATS")) => m.iter().map(|x| String::from_utf8_lossy(&x[5..]).to_string()).collect::<Vec<_>>(),
@@ -538,7 +630,7 @@ fn run_procs(custodian_args: &[String], flat: &[i64], out_len: usize, tag: &str,
         }
     }
     cleanup(&dir);
-    Ok((o, client_mac_ok, stats, online_ms))
+    Ok((o_i128, client_mac_ok, stats, online_ms))
 }
 
 /// Deviation classes: (tamper class, deviating custodian, what it does).

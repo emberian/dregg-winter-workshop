@@ -3,9 +3,11 @@
 //! documentation describes the protocol), so that other binaries can run it inside a model: [`Shape`], the cache
 //! [`KvCache`] and [`decode`].
 
+use super::mpc::ring::{Arith, Aw, Fm61, Fp61, Plane, Ring, Zm};
 use super::mpc::{fp_from_i128, Au, Party, SplineSpec};
 use super::ops;
 use super::rep::{self, local_product, replicate, Item, Layout, ProdCheck, Rep, RepSeeds};
+use super::rep_r::{local_product_r, replicate_r, ItemR, ProdCheckR, RepR};
 use dark_nonlin::field61::{fp61_add, fp61_mul, fp61_sub};
 use dark_nonlin::vec_spline3pc::VecSplineTable;
 
@@ -345,6 +347,149 @@ pub fn decode(p: &mut Party, seeds: &mut RepSeeds, sh: &Shape, cache: &mut KvCac
     let pr = p.mul_rows(&o20, &inv, d); // |o| <= max|v| at 2^(20 + INV_F)
     let o = p.trunc_v(&pr, 20 + INV_F + sh.vmax_log2 + 2, 20 + INV_F - OUT_F, true, None);
     // The output gates' bit checks and the product's sacrifice are compared only at a flush: flush before opening.
+    let _ = (checked1, checked2);
+    o
+}
+
+// ------------------------------------------------------------------------------------------------------
+// Two-plane Zm decode (`trunc_rns` at 80 B/elem + guard-bucket `spline_v2` + 2-step exponent-seeded `rsqrt_exp_zm`)
+// ------------------------------------------------------------------------------------------------------
+
+fn rope_rows_p<F: Plane>(x: &[u64], d: usize, rope: usize, pos_of: impl Fn(usize) -> usize) -> Vec<u64> {
+    let h = rope / 2;
+    let one = 1u64 << FR;
+    let mut out = vec![0u64; x.len()];
+    for (r, (xr, or)) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)).enumerate() {
+        let pos = pos_of(r);
+        for i in 0..h {
+            let (c, s) = cos_sin(pos, i, rope);
+            let (c, s) = (F::from_i128(c as i128), F::from_i128(s as i128));
+            let (x0, x1) = (xr[i], xr[i + h]);
+            or[i] = F::sub(F::mul(x0, c), F::mul(x1, s));
+            or[i + h] = F::add(F::mul(x1, c), F::mul(x0, s));
+        }
+        for i in rope..d {
+            or[i] = F::mul(xr[i], one);
+        }
+    }
+    out
+}
+
+pub fn rope_zm(x: &Aw<Zm>, d: usize, rope: usize, pos_of: impl Fn(usize) -> usize + Copy) -> Aw<Zm> {
+    x.lin(|v| rope_rows_p::<Fp61>(v, d, rope, pos_of), |v| rope_rows_p::<Fm61>(v, d, rope, pos_of))
+}
+
+#[derive(Default)]
+pub struct KvCacheZm {
+    pub k_au: Aw<Zm>,
+    pub v_au: Aw<Zm>,
+    pub k_rep: RepR<Zm>,
+    pub v_rep: RepR<Zm>,
+}
+
+/// Two-plane `Zm` counterpart of [`decode`]: `trunc_rns` (`80 B/elem`), guard-bucket `spline_v2`, 2-step
+/// exponent-seeded `Rsqrt::eval_zm`, and 1-round `square_r`/`mul_rows_r`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_zm(p: &mut Party, seeds: &mut RepSeeds, sh: &Shape, cache: &mut KvCacheZm, q: &Aw<Zm>, k: &Aw<Zm>, v: &Aw<Zm>, late_bit: bool) -> Aw<Zm> {
+    let (t, g, d, rope) = (sh.t, sh.g, sh.d, sh.rope);
+    assert_eq!(cache.k_au.len(), t * d, "cache rows != sh.t");
+    assert_eq!((q.len(), k.len(), v.len()), (g * d, d, d));
+    let rows = sh.rows();
+    let q = rope_zm(q, d, rope, |_| t);
+    let k_new = rope_zm(k, d, rope, |_| t);
+    let v_new = v.clone();
+    p.net.set_stage("dec_append");
+    let kr = replicate_r(p, seeds, &k_new, "key_forward", tamper_delta("key_forward"));
+    let vr = replicate_r(p, seeds, &v_new, "value_forward", tamper_delta("value_forward"));
+    cache.k_au.extend(&k_new);
+    cache.v_au.extend(&v_new);
+    cache.k_rep.extend(&kr);
+    cache.v_rep.extend(&vr);
+    p.net.set_stage("dec_scores");
+    let mut check1 = ProdCheckR::<Zm>::new(p, "attn/scores");
+    let qr = replicate_r(p, seeds, &q, "query_forward", tamper_delta("query_forward"));
+    let zl = local_product_r(p, seeds, &qr, &cache.k_rep, Layout::Transposed, g, d, rows, "score_local", tamper_delta("score_local"), 0);
+    let z = p.auth3_r::<Zm>(&zl);
+    check1.items.push(ItemR { x: &q, y: &cache.k_au, layout: Layout::Transposed, z: z.clone(), m: g, k: d, n: rows });
+    p.net.set_stage("dec_check_scores");
+    let checked1 = check1.verify(p);
+    p.net.set_stage("dec_exp");
+    let x = if sh.rowmax {
+        p.net.set_stage("dec_rowmax");
+        let relu = [sh.relu_table()];
+        let rspec = SplineSpec { tables: &relu, tab_of: None, in_frac: ZF + 4, val_bits: sh.relu_val_bits() };
+        let lift = Zm::from_i128(1i128 << (ZF + 4 - 46));
+        let mut cur: Vec<Aw<Zm>> = (0..g).map(|h| z.range(h * rows..(h + 1) * rows)).collect();
+        let mut n = rows;
+        while n > 1 {
+            let half = n / 2;
+            let (mut a, mut b) = (Aw::<Zm>::default(), Aw::<Zm>::default());
+            for r in &cur {
+                a.extend(&r.gather(&(0..half).map(|i| 2 * i).collect::<Vec<_>>()));
+                b.extend(&r.gather(&(0..half).map(|i| 2 * i + 1).collect::<Vec<_>>()));
+            }
+            let dif = a.sub(&b);
+            let rl: Aw<Zm> = (&p.spline_v2(&rspec, &dif.to_au2())).into();
+            let rl = Aw::<Zm> {
+                v: rl.v.iter().map(|&e| Zm::mul(e, lift)).collect(),
+                m: rl.m.iter().map(|&e| Zm::mul(e, lift)).collect(),
+            };
+            let mx = b.add(&rl);
+            cur = cur
+                .iter()
+                .enumerate()
+                .map(|(h, r)| {
+                    let mut next = mx.range(h * half..(h + 1) * half);
+                    if n % 2 == 1 {
+                        next.extend(&r.range(n - 1..n));
+                    }
+                    next
+                })
+                .collect();
+            n = n.div_ceil(2);
+        }
+        let margin = Zm::from_i128((sh.row_margin() * 2f64.powi((ZF + 4) as i32)).ceil() as i128);
+        let mut cz = Aw::<Zm>::default();
+        for c in &cur {
+            let c = p.add_const_r(c, margin);
+            for _ in 0..rows {
+                cz.extend(&c);
+            }
+        }
+        p.net.set_stage("dec_exp");
+        z.sub(&cz)
+    } else {
+        let c_fx = Zm::from_i128(-((sh.shift * 2f64.powi((ZF + 4) as i32)).round() as i128));
+        p.add_const_r(&z, c_fx)
+    };
+    let table = [sh.exp_table()];
+    let spec = SplineSpec { tables: &table, tab_of: None, in_frac: ZF + 4, val_bits: sh.score_val_bits() };
+    let w: Aw<Zm> = (&p.spline_to_v2(&spec, &x.to_au2(), OF, 2)).into();
+    p.net.set_stage("dec_norm");
+    let sums = w.lin(
+        |v| v.chunks_exact(rows).map(|c| c.iter().fold(0, |s, &e| Fp61::add(s, e))).collect(),
+        |v| v.chunks_exact(rows).map(|c| c.iter().fold(0, |s, &e| Fm61::add(s, e))).collect(),
+    );
+    let lw = sh.lw();
+    let rs = ops::Rsqrt::new(OF + lw, lw + sh.sum_min_log2);
+    let y = rs.eval_zm(p, &sums);
+    let inv = p.square_r(&y);
+    let inv = Zm::trunc(p, &inv, 2 * rs.fy + lw + sh.sum_min_log2 + 1, 2 * rs.fy - INV_F + lw, None);
+    p.net.set_stage("dec_values");
+    let mut check2 = ProdCheckR::<Zm>::new(p, "attn/values");
+    let wrep = replicate_r(p, seeds, &w, "weight_forward", tamper_delta("weight_forward"));
+    let ol = local_product_r(p, seeds, &wrep, &cache.v_rep, Layout::Rows, g, rows, d, "value_local", tamper_delta("value_local"), 0);
+    let o1 = p.auth3_r::<Zm>(&ol);
+    check2.items.push(ItemR { x: &w, y: &cache.v_au, layout: Layout::Rows, z: o1.clone(), m: g, k: rows, n: d });
+    p.net.set_stage("dec_check_values");
+    let checked2 = check2.verify(p);
+    p.net.set_stage("dec_output");
+    if late_bit {
+        p.tamper = Some("rns_pair_mask".into());
+    }
+    let o20 = Zm::trunc(p, &o1, OF + FQ + (rows as f64).log2().ceil() as u32 + sh.vmax_log2 + 1, OF + FQ - 20, None);
+    let pr = p.mul_rows_r(&o20, &inv, d);
+    let o = Zm::trunc(p, &pr, 20 + INV_F + sh.vmax_log2 + 2, 20 + INV_F - OUT_F, None);
     let _ = (checked1, checked2);
     o
 }

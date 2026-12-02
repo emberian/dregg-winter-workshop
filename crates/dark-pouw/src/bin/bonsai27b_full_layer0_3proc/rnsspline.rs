@@ -212,15 +212,20 @@ impl Chal {
     }
 }
 
-/// One plane of an evaluator's key output for one element: `(value part, MAC share)` of the output `y` and of the check
-/// forms `X`, `A_0`, `B_0`, `C_0`, `I`, `A_lambda`, `C_lambda`, `C_1`, `C_2` (as `spline_x`). `full` is the plane's
-/// `EvalFull`, component-major over `2 l` components (value half, then MAC half); `coef[j]` the plane's table column `j`.
-fn key_forms<F: Fld>(full: &[u64], kb: usize, l: usize, coef: &[Vec<u64>], top: usize, hl: u64, ch: &Chal, kd: u64) -> [(u64, u64); 10] {
+/// One plane of an evaluator's key output for one element: `(value part, MAC share)` of the output `y`, the check
+/// forms `X`, `A_0`, `B_0`, `C_0`, `I`, `A_lambda`, `C_lambda`, `C_1`, `C_2`, the guard-bucket forms
+/// `u_0[0]`, `g_wrap = [hat_top < r_top]`, `g_guard = [b' in {0, K+1..2K-1}]`, and the optional low-bucket indicator
+/// `g_flag = [b' in 1..=flag_cut]` (exact `{0, 1}` in both planes, sharing the identical `b_eff` with `y`). `full` is
+/// the plane's `EvalFull` over the doubled domain `K_dpf = 2 K`, component-major over `2 l` components (value half,
+/// then MAC half); `coef[j]` is the plane's padded table column `j` of length `K_dpf` (valid buckets at `1..=K`,
+/// zeros at guard slots).
+#[allow(clippy::too_many_arguments)]
+fn key_forms<F: Fld>(full: &[u64], kb_dpf: usize, kb: usize, l: usize, coef: &[Vec<u64>], top: usize, hl: u64, ch: &Chal, kd: u64, flag_cut: usize) -> [(u64, u64); 14] {
     let hp: Vec<u64> = (0..l).map(|e| F::pow(hl, e)).collect();
-    let idx: Vec<u64> = (0..kb as u64).collect();
-    let mut out = [(0u64, 0u64); 10];
+    let idx: Vec<u64> = (0..kb_dpf as u64).collect();
+    let mut out = [(0u64, 0u64); 14];
     for half in 0..2 {
-        let comp = |m: usize| &full[(half * l + m) * kb..(half * l + m + 1) * kb];
+        let comp = |m: usize| &full[(half * l + m) * kb_dpf..(half * l + m + 1) * kb_dpf];
         let mut y = 0u64;
         for m in 0..l {
             for j in m..l {
@@ -231,7 +236,7 @@ fn key_forms<F: Fld>(full: &[u64], kb: usize, l: usize, coef: &[Vec<u64>], top: 
         }
         let mut x = 0u64;
         for m in 0..l {
-            x = F::add(x, dot::<F>(comp(m), &ch.xp[m * kb..(m + 1) * kb]));
+            x = F::add(x, dot::<F>(comp(m), &ch.xp[m * kb_dpf..(m + 1) * kb_dpf]));
         }
         let u0 = comp(0);
         let sum = |v: &[u64]| v.iter().fold(0u64, |s, &e| F::add(s, e));
@@ -242,8 +247,21 @@ fn key_forms<F: Fld>(full: &[u64], kb: usize, l: usize, coef: &[Vec<u64>], top: 
             al = F::add(al, F::mul(ch.lam[m], dot::<F>(comp(m), &ch.pw)));
             cl = F::add(cl, F::mul(ch.lam[m], cm[m]));
         }
-        let vals = [y, x, dot::<F>(u0, &ch.pw), dot::<F>(u0, &ch.pw2), sum(u0), dot::<F>(u0, &idx), al, cl, cm[1], cm[2]];
-        for k in 0..10 {
+        let u0_zero = u0[0];
+        // `r_top = (K_dpf - i) mod K_dpf > top` iff `1 <= i < K_dpf - top`.
+        let wrap_end = kb_dpf - top;
+        let g_wrap = if wrap_end > 1 { sum(&u0[1..wrap_end]) } else { 0 };
+        // Guard slots `b' in {0, K+1..2K-1}`, where `b' = (top + i) mod K_dpf` iff `i = (b' + K_dpf - top) mod K_dpf`.
+        let mut g_guard = u0[(kb_dpf - top) % kb_dpf];
+        for bp in kb + 1..kb_dpf {
+            g_guard = F::add(g_guard, u0[(bp + kb_dpf - top) % kb_dpf]);
+        }
+        let mut g_flag = 0u64;
+        for bp in 1..=flag_cut {
+            g_flag = F::add(g_flag, u0[(bp + kb_dpf - top) % kb_dpf]);
+        }
+        let vals = [y, x, dot::<F>(u0, &ch.pw), dot::<F>(u0, &ch.pw2), sum(u0), dot::<F>(u0, &idx), al, cl, cm[1], cm[2], u0_zero, g_wrap, g_guard, g_flag];
+        for k in 0..14 {
             if half == 0 {
                 out[k].0 = vals[k];
             } else {
@@ -286,25 +304,25 @@ fn dealt_bits(fb: usize) -> usize {
 }
 
 /// Squared values per element in the batched check: the bits, `A_0`, `C_lambda +- A_0` (payload length above 1),
-/// `I + r_top`, and `s r_low` (degree 2).
+/// and `s r_low` (degree 2). The point check `I + r_top = K_dpf (1 - u_0[0])` is linear, saving one square per element.
 fn squared_per_elem(t: &VecSplineTable) -> usize {
     let l = payload_len(t);
-    dealt_bits(t.frac_bits) + 1 + if l > 1 { 2 } else { 0 } + 1 + (l == 3) as usize
+    dealt_bits(t.frac_bits) + 1 + if l > 1 { 2 } else { 0 } + (l == 3) as usize
 }
 
 /// Exact bytes (all custodians, flush digests excluded) of one [`Party::spline_v2`] call on `n` elements of table `t`,
-/// itemized: the two evaluators' key correction words; the dealt bits (per element) and the MAC-half mask `rho` (per
-/// call); the input opening; the batched MAC-half opening (per call); the square tuples' MAC corrections (per
-/// squared value) and the combined `alpha^2` term (per call); the squares' openings (6 words for a dealt bit, whose share
-/// at the square dealer the key dealer computes, 10 for the others) with the coin seed riding in that round (per call);
-/// the single-element zero test's hand-over (per call).
+/// itemized: the two evaluators' key correction words (doubled domain `k_bits + 1` with guard buckets); the dealt bits
+/// (per element) and the MAC-half mask `rho` (per call); the input opening; the batched MAC-half opening (per call);
+/// the square tuples' MAC corrections (per squared value) and the combined `alpha^2` term (per call); the squares'
+/// openings (6 words for a dealt bit, whose share at the square dealer the key dealer computes, 10 for the others) with
+/// the coin seed riding in that round (per call); the single-element zero test's hand-over (per call).
 pub(super) fn gate_bytes(t: &VecSplineTable, n: usize) -> Vec<(&'static str, u64)> {
     let l = payload_len(t);
     let n = n as u64;
     let nbit = dealt_bits(t.frac_bits) as u64;
     let nsq = squared_per_elem(t) as u64;
     vec![
-        ("keys", 2 * (Vdpf2Key::key_bytes(t.k_bits, spline_leaf_bits(), 2 * l, 2 * l) as u64 - 16) * n),
+        ("keys", 2 * (Vdpf2Key::key_bytes(t.k_bits + 1, spline_leaf_bits(), 2 * l, 2 * l) as u64 - 16) * n),
         ("dealt", 8 * 4 * nbit * n + 8 * 4),
         ("opening", 80 * n),
         ("mac_half", 8 * 4),
@@ -410,7 +428,13 @@ impl Party {
     /// Two-plane counterpart of `spline_v`: same `SplineSpec` meaning (input `v / 2^in_frac`, `|v| < 2^val_bits`), same
     /// output scale (the table's `Q_out`), output in both planes, pair-held by the call dealer's evaluators.
     pub fn spline_v2(&mut self, spec: &SplineSpec, x: &Au2) -> Au2 {
-        self.spline_rns(spec, x, PointCheck::Hint)
+        self.spline_rns_with_flag(spec, x, PointCheck::Hint, 0).0
+    }
+
+    /// [`Party::spline_v2`] that also returns the authenticated exact `{0, 1}` bucket indicator
+    /// `flag = [b_eff < flag_cut]` computed from the identical `Vdpf2` key evaluation (`0` extra keys or rounds).
+    pub fn spline_v2_with_flag(&mut self, spec: &SplineSpec, x: &Au2, flag_cut: usize) -> (Au2, Au2) {
+        self.spline_rns_with_flag(spec, x, PointCheck::Hint, flag_cut)
     }
 
     /// Two-plane counterpart of `spline_to_v` (spline, then `trunc_rns` of its output to `2^out_frac`,
@@ -427,6 +451,11 @@ impl Party {
 
     /// The pair-seeded spline with the chosen point check (module doc).
     pub fn spline_rns(&mut self, spec: &SplineSpec, x: &Au2, pc: PointCheck) -> Au2 {
+        self.spline_rns_with_flag(spec, x, pc, 0).0
+    }
+
+    /// [`Party::spline_rns`] with optional exact `{0, 1}` low-bucket indicator `flag = [b_eff < flag_cut]`.
+    pub fn spline_rns_with_flag(&mut self, spec: &SplineSpec, x: &Au2, pc: PointCheck, flag_cut: usize) -> (Au2, Au2) {
         let t0 = &spec.tables[0];
         for t in spec.tables {
             assert_eq!((t.k_bits, t.frac_bits, t.degree, t.x_min.to_bits(), t.width.to_bits()), (t0.k_bits, t0.frac_bits, t0.degree, t0.x_min.to_bits(), t0.width.to_bits()));
@@ -439,14 +468,18 @@ impl Party {
         assert_eq!(xmin_ticks as f64 * t0.tick(), t0.x_min);
         let vb = spec.val_bits;
         let (fb, kbits, kb, rb) = (t0.frac_bits, t0.k_bits, t0.buckets(), t0.ring_bits());
+        // Doubled DPF domain (`K_dpf = 2 K`, `R_dpf = R + 1`) with `tr' = tr + 2^F`: valid buckets occupy `1..=K`,
+        // while `{0, K+1..2K-1}` are spare guard buckets. Together with the exact integer quotient check `w = g_wrap`,
+        // any out-of-window input aborts instead of wrapping silently across the ring (0 extra rounds).
+        let (kbits_dpf, kb_dpf, rb_dpf) = (kbits + 1, 2 * kb, rb + 1);
         // A one-tick table (`F = 0`) reads offset `0` only, so its key carries the payload `(1)` (the degree-0 key).
         let l = payload_len(t0);
         assert!(fb == 0 || (2..=3).contains(&l), "spline_v2: degree 1 or 2 tables only (payload check by one square)");
         // The bit sum and `A_low + B_low` are below `2^(F + 1)`, so the carry zero test cannot wrap either plane.
         assert!(fb + 2 <= 58, "spline_v2: frac bits {fb}");
         assert!(vb <= 58 && (1u128 << vb) + 3 * (1u128 << MASK_BITS) <= MODULUS / 2, "spline_v2: value bits {vb}");
-        // `q mod 2^R` is uniform only if `q` has at least `R` uniform bits.
-        assert!(MASK_BITS >= s + rb as u32 + 1, "spline_v2: shift {s} leaves fewer than R = {rb} mask bits");
+        // `q mod 2^R_dpf` is uniform only if `q` has at least `R_dpf` uniform bits.
+        assert!(MASK_BITS >= s + rb_dpf as u32 + 1, "spline_v2: shift {s} leaves fewer than R_dpf = {rb_dpf} mask bits");
         let prm = (s >= 1).then(|| RnsTruncParams::deployed(vb, s));
         let hint = pc == PointCheck::Hint;
         let nbit = if fb == 0 { 0 } else { fb + 1 } + hint as usize;
@@ -455,7 +488,7 @@ impl Party {
         self.spline_gates += n as u64;
         let (c, d, a, b) = self.begin(None);
         let me = self.id;
-        let rmask = (1u64 << rb) - 1;
+        let rmask = (1u64 << rb_dpf) - 1;
 
         // Pair masks (as `trunc_rns`), and the opening's mask sum as pair values.
         let mut qv: [Vec<i128>; 3] = [vec![0; n], vec![0; n], vec![0; n]];
@@ -487,9 +520,12 @@ impl Party {
         }
         let xhat = x.add(&rsum);
 
-        // `A = q_da mod 2^R` (known to `d`, `a`), `B = q_db mod 2^R` (known to `d`, `b`); zeros elsewhere.
+        // `A = q_da mod 2^R_dpf` (known to `d`, `a`), `B = q_db mod 2^R_dpf` (known to `d`, `b`); high quotients
+        // `q_da >> R_dpf`, `q_db >> R_dpf` are pair-known too and feed the exact out-of-window check `w = g_wrap`.
         let mut av: Vec<u64> = qv[pidx(d, a)].iter().map(|&q| (q as u64) & rmask).collect();
         let bv: Vec<u64> = qv[pidx(d, b)].iter().map(|&q| (q as u64) & rmask).collect();
+        let qda_hi: Vec<i128> = qv[pidx(d, a)].iter().map(|&q| q >> rb_dpf).collect();
+        let qdb_hi: Vec<i128> = qv[pidx(d, b)].iter().map(|&q| q >> rb_dpf).collect();
         if me == d && n > 0 && self.fire("rs_dealer_q") {
             // The dealer uses `A + 2^F` (one bucket) for the pair `{d, a}`, in its key and in its pair-value shares.
             av[0] = (av[0] + (1u64 << fb)) & rmask;
@@ -499,20 +535,29 @@ impl Party {
         let topf = |w: u64| w >> fb;
         let pv_top = self.pair_value(d, a, &ints(&av, &topf)).add(&self.pair_value(d, b, &ints(&bv, &topf)));
         let pv_low = self.pair_value(d, a, &ints(&av, &lowf)).add(&self.pair_value(d, b, &ints(&bv, &lowf)));
+        let pv_qhi = self.pair_value(d, a, &qda_hi).add(&self.pair_value(d, b, &qdb_hi));
 
         let lbits = spline_leaf_bits();
-        let kb_cw = Vdpf2Key::key_bytes(kbits, lbits, 2 * l, 2 * l) - 16;
+        let kb_cw = Vdpf2Key::key_bytes(kbits_dpf, lbits, 2 * l, 2 * l) - 16;
         const CH: usize = 256;
         let chunks = n.div_ceil(CH);
-        // Plane-`q` table columns: the integer coefficients (centered lift of the `Fp61` ones) modulo `m61`.
-        let coef_q: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| t.c.iter().map(|col| col.iter().map(|&v| m61_from_i128(fp_signed(v))).collect()).collect()).collect();
+        // Padded plane-`p` and plane-`q` table columns of length `K_dpf = 2 K`: valid buckets at `1..=K`, guard slots 0.
+        let pad_col = |col: &[u64], q: bool| -> Vec<u64> {
+            let mut v = vec![0u64; kb_dpf];
+            for (j, &cval) in col.iter().enumerate() {
+                v[j + 1] = if q { m61_from_i128(fp_signed(cval)) } else { cval };
+            }
+            v
+        };
+        let coef_p: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| t.c.iter().map(|col| pad_col(col, false)).collect()).collect();
+        let coef_q: Vec<Vec<Vec<u64>>> = spec.tables.iter().map(|t| t.c.iter().map(|col| pad_col(col, true)).collect()).collect();
         // The bits per element, then one MAC-half mask `rho` per plane for the whole call.
         let nd = n * nbit + 1;
 
         let zero_chal = || Chal { pw: vec![], pw2: vec![], xp: vec![], lam: [0; 3], g1: 0, s: 0 };
-        let (y, dealt, sc, chp, chq) = if me == d {
-            let mut el: Vec<DealtElem> = (0..n).map(|i| decompose(av[i], bv[i], fb, kb, hint)).collect();
-            self.dealer_deviations(&mut el, &av, &bv, fb, kb);
+        let (y, dealt, sc, chp, chq, zhi_wire, flag) = if me == d {
+            let mut el: Vec<DealtElem> = (0..n).map(|i| decompose(av[i], bv[i], fb, kb_dpf, hint)).collect();
+            self.dealer_deviations(&mut el, &av, &bv, fb, kb_dpf);
             // `tamper_onehot` is the driver's built-in malicious-dealer test (`--mode a` runs it on four tokens): the
             // first key of this custodian's first dealt spline call has support on two points.
             // On one-slot keys a blend of two slots of a leaf does not exist; `rs_blend` (the driver's two-plane
@@ -558,11 +603,11 @@ impl Party {
                         // The MAC half only (plane `p`): the value half is honest.
                         bp[l] = FP::add(bp[l], 1);
                     }
-                    let (mut ka, _kb) = vdpf2_gen_split(g, kbits, lbits, e.alpha, e.alpha_q, &bp, &bq, seed_a, seed_b);
+                    let (mut ka, _kb) = vdpf2_gen_split(g, kbits_dpf, lbits, e.alpha, e.alpha_q, &bp, &bq, seed_a, seed_b);
                     if live_two && i == 0 {
                         // Flip the last level's control-bit correction on the side away from `alpha`: `alpha`'s sibling
                         // leaf then also takes the leaf correction, a key with support on two points.
-                        let lvl = kbits - lbits - 1;
+                        let lvl = kbits_dpf - lbits - 1;
                         let side = 1 - ((e.alpha >> lbits) & 1);
                         ka.t_cw_packed ^= 1u64 << (2 * lvl + side);
                     }
@@ -601,7 +646,7 @@ impl Party {
             self.net.exchange(vec![(a, to_a), (b, cws)], &[], Traffic::Offline);
             self.open2(d, &xhat);
             // The challenges are zero at `d`, whose shares of every challenged form are zero.
-            (Au2::zeros(n), Au2::zeros(nd), vec![Au2::zeros(n); 9], zero_chal(), zero_chal())
+            (Au2::zeros(n), Au2::zeros(nd), vec![Au2::zeros(n); 12], zero_chal(), zero_chal(), Au2::zeros(n), Au2::zeros(n))
         } else {
             let lead = me == a;
             let other = if lead { b } else { a };
@@ -626,19 +671,24 @@ impl Party {
             self.record_q(d, &zq, &mzq);
             let pinv = p61_inv_mod_m61();
             let qab = &qv[pidx(a, b)];
-            let mut hats: Vec<u64> = (0..n)
-                .map(|i| {
-                    let xh = crt_centered(zp[i], zq[i], pinv);
-                    let cpub = if s >= 1 { output_public(xh, s) } else { xh };
-                    (cpub - xmin_ticks as i128 - qab[i]).rem_euclid(1i128 << rb) as u64
-                })
-                .collect();
+            let shift_one_bucket = 1i128 << fb;
+            let mod_dpf = 1i128 << rb_dpf;
+            let mut hats = Vec::with_capacity(n);
+            let mut zhis = Vec::with_capacity(n);
+            for i in 0..n {
+                let xh = crt_centered(zp[i], zq[i], pinv);
+                let cpub = if s >= 1 { output_public(xh, s) } else { xh };
+                let z_prime = cpub - xmin_ticks as i128 + shift_one_bucket - qab[i];
+                zhis.push(z_prime.div_euclid(mod_dpf));
+                hats.push(z_prime.rem_euclid(mod_dpf) as u64);
+            }
             if lead && n > 0 && self.fire("rs_eval_q") {
                 // A pair member of `{a, b}` shifts by `q_ab + 2^F`: its own share is read one bucket off.
                 hats[0] = (hats[0] + rmask + 1 - (1u64 << fb)) & rmask;
             }
+            let zhi_wire = self.add_pair_public(d, &Au2::zeros(n), &zhis);
             let mut chs = Stream::new(&self.pair[other], "rs2/chal", c);
-            let (chp, chq) = (Chal::draw::<FP>(&mut chs, kb, l), Chal::draw::<FQ>(&mut chs, kb, l));
+            let (chp, chq) = (Chal::draw::<FP>(&mut chs, kb_dpf, l), Chal::draw::<FQ>(&mut chs, kb_dpf, l));
             let party_bit = if lead { 0u8 } else { 1u8 };
             let roots: Vec<[u8; 16]> = {
                 let pd = self.pair[d];
@@ -651,29 +701,32 @@ impl Party {
             };
             let (kdp, kdq) = (self.dk[d], self.dk_q[d]);
             let g = &self.ggm;
-            let res: Vec<Vec<[[(u64, u64); 10]; 2]>> = par_map(chunks, |chn| {
+            let res: Vec<Vec<[[(u64, u64); 14]; 2]>> = par_map(chunks, |chn| {
                 let mut scr = Vdpf2Scratch::new();
-                let (mut fp_, mut fq_) = (vec![0u64; kb * 2 * l], vec![0u64; kb * 2 * l]);
+                let (mut fp_, mut fq_) = (vec![0u64; kb_dpf * 2 * l], vec![0u64; kb_dpf * 2 * l]);
                 (chn * CH..((chn + 1) * CH).min(n))
                     .map(|i| {
                         let ti = tab(i);
                         let mut root = roots[i];
                         root[0] &= 0xfe;
-                        let key = Vdpf2Key::from_cw_bytes(kbits, lbits, 2 * l, 2 * l, party_bit, root, &cws[i * kb_cw..(i + 1) * kb_cw]).expect("malformed spline key");
+                        let key = Vdpf2Key::from_cw_bytes(kbits_dpf, lbits, 2 * l, 2 * l, party_bit, root, &cws[i * kb_cw..(i + 1) * kb_cw]).expect("malformed spline key");
                         vdpf2_eval_full_into(g, &key, &mut fp_, &mut fq_, &mut scr);
                         let hat = hats[i];
                         let top = (hat >> fb) as usize;
                         let hl = hat & ((1u64 << fb) - 1);
-                        [key_forms::<FP>(&fp_, kb, l, &spec.tables[ti].c, top, hl, &chp, kdp), key_forms::<FQ>(&fq_, kb, l, &coef_q[ti], top, hl, &chq, kdq)]
+                        [
+                            key_forms::<FP>(&fp_, kb_dpf, kb, l, &coef_p[ti], top, hl, &chp, kdp, flag_cut),
+                            key_forms::<FQ>(&fq_, kb_dpf, kb, l, &coef_q[ti], top, hl, &chq, kdq, flag_cut),
+                        ]
                     })
                     .collect()
             });
-            let res: Vec<[[(u64, u64); 10]; 2]> = res.into_iter().flatten().collect();
+            let res: Vec<[[(u64, u64); 14]; 2]> = res.into_iter().flatten().collect();
             let col = |k: usize| Au2 {
                 p: Au { v: res.iter().map(|r| r[0][k].0).collect(), m: res.iter().map(|r| r[0][k].1).collect() },
                 q: Au { v: res.iter().map(|r| r[1][k].0).collect(), m: res.iter().map(|r| r[1][k].1).collect() },
             };
-            (col(0), dealt, (1..10).map(col).collect(), chp, chq)
+            (col(0), dealt, (1..13).map(col).collect(), chp, chq, zhi_wire, col(13))
         };
         let bits = part2(&dealt, 0..n * nbit);
         let rho = part2(&dealt, n * nbit..nd);
@@ -681,7 +734,7 @@ impl Party {
 
         // 1. MAC half, batched: open `sum_i gamma'_i X_i + rho` per plane (MAC-checked), `gamma'` from the evaluator pair's
         //    seed, which the key dealer never sees; its MAC residual is a polynomial in `(gamma', chi')` with no constant
-        //    term but `rho`'s, so MAC-half errors survive with probability `<= (l K + 2) / p` per plane.
+        //    term but `rho`'s, so MAC-half errors survive with probability `<= (l K_dpf + 2) / p` per plane.
         let (gxp, gxq) = if me == d {
             (vec![0; n], vec![0; n])
         } else {
@@ -702,18 +755,22 @@ impl Party {
             (bit_comb(&bits, nbit, 0, fb + 1), bit_comb(&bits, nbit, 0, fb), bit_comb(&bits, nbit, fb, fb + 1))
         };
         let (a0, b0, c0, ii, al, cl, c1, c2) = (&sc[1], &sc[2], &sc[3], &sc[4], &sc[5], &sc[6], &sc[7], &sc[8]);
+        let (u0_zero, g_wrap, g_guard) = (&sc[9], &sc[10], &sc[11]);
         let rprime = pv_top.add(&cbit);
-        let ir = if hint { ii.add(&sub2(&rprime, &scale_int(&bit_comb(&bits, nbit, nbit - 1, nbit), kb as i128))) } else { ii.add(&rprime) };
+        let c2bit = if hint { bit_comb(&bits, nbit, nbit - 1, nbit) } else { Au2::zeros(n) };
+        let ir = if hint { ii.add(&sub2(&rprime, &scale_int(&c2bit, kb_dpf as i128))) } else { ii.add(&rprime) };
 
-        // 2. Cubic alternative: `(I + r')(I + r' - K)(I + r' - 2K) = 0` with sacrificed degree-3 tuples.
+        // 2. Cubic alternative: `(I + r')(I + r' - K_dpf)(I + r' - 2K_dpf) = 0` with sacrificed degree-3 tuples.
         if !hint {
-            self.poly_check2(&ir, &[0, kb as i64, 2 * kb as i64], (d + 2) % 3, "rs_point_tuple", tested);
+            self.poly_check2(&ir, &[0, kb_dpf as i64, 2 * kb_dpf as i64], (d + 2) % 3, "rs_point_tuple", tested);
         }
 
         // 3. Every zero test in one batched check (`batch_zero2`, squares dealt by `d + 2`, not the key dealer): bits
         //    `b^2 - b`; one-hot `A_0^2 - B_0`; support `4 A_lambda - (C_lambda + A_0)^2 + (C_lambda - A_0)^2`; unit
-        //    `C_0 - 1`; point `(I + r_top)^2 - K (I + r_top)`; payload `gamma_1 (C_1 - r_low) [+ s^2 C_2 - (s r_low)^2]`;
-        //    carry `S - (A_low + B_low)`. Every challenge is folded into the squared inputs or the linear parts.
+        //    `C_0 - 1`; exact linear point + carry-hint check `I + r_top - K_dpf (1 - u_0[0]) = 0` (uniquely binds both
+        //    `alpha = -r' mod K_dpf` and `c2 = [r' >= K_dpf]` with no square); payload
+        //    `gamma_1 (C_1 - r_low) [+ s^2 C_2 - (s r_low)^2]`; carry `S - (A_low + B_low)`; and the zero-round guard
+        //    window checks `g_guard = 0` and `w - g_wrap = 0` (exact over `Z` via CRT, aborting any out-of-window input).
         let mut bt = Batch::default();
         if self.checks.bits && nbit > 0 {
             let base = bt.term(&scale_int(&bits, -1));
@@ -730,8 +787,8 @@ impl Party {
             }
             bt.term(&self.add_const2(c0, -1));
             if hint {
-                let base = bt.term(&scale_int(&ir, -(kb as i128)));
-                bt.square(&ir, base, 1);
+                // `I + r_top + K_dpf u_0[0] - K_dpf = 0` (linear; binds both `alpha` and `c2` uniquely in both planes).
+                bt.term(&self.add_const2(&ir.add(&scale_int(u0_zero, kb_dpf as i128)), -(kb_dpf as i128)));
             }
             if l > 1 {
                 let mut t5 = scale2(&sub2(c1, &rlow), chp.g1, chq.g1);
@@ -747,6 +804,13 @@ impl Party {
             if fb > 0 {
                 bt.term(&sub2(&sbits, &pv_low));
             }
+            if self.checks.range {
+                bt.term(g_guard);
+                if hint {
+                    let w_wire = sub2(&sub2(&zhi_wire, &pv_qhi), &c2bit);
+                    bt.term(&sub2(&w_wire, g_wrap));
+                }
+            }
         }
         if bt.lin.len() > 0 {
             // The bits lead the squared values; their share at `d + 2` (the square dealer) is seeded from `seed(d, d + 2)`,
@@ -754,13 +818,126 @@ impl Party {
             let known = if self.checks.bits { n * nbit } else { 0 };
             let kv = (me == d && known > 0).then(|| (FP::rands(&mut self.ps(b, "rs2/deal/p", c), known), FQ::rands(&mut self.ps(b, "rs2/deal/q", c), known)));
             if me == d && known > 0 && self.tamper.as_deref() == Some("rs_batch_open") {
-                bt.open_tamper = (0..n).flat_map(|i| decompose(av[i], bv[i], fb, kb, hint).bits_p.into_iter().enumerate().map(move |(k, v)| (i * nbit + k, v))).find(|&(_, v)| v == 1).map(|(j, _)| j);
+                bt.open_tamper = (0..n).flat_map(|i| decompose(av[i], bv[i], fb, kb_dpf, hint).bits_p.into_iter().enumerate().map(move |(k, v)| (i * nbit + k, v))).find(|&(_, v)| v == 1).map(|(j, _)| j);
             }
             self.batch_zero2(&bt, (d + 2) % 3, known, kv);
         }
         self.spline_bound += n as u64;
         // Union bound over this run's openings, as `trunc_rns` (`opening_stat_dist`).
         self.rns_stat_dist += n as f64 * 2f64.powi(vb as i32 + 1 - MASK_BITS as i32);
+        (y, flag)
+    }
+
+    /// Exponent-seeded two-plane `rsqrt(w)` on `w in [w_min, w_max_pow2)` at `2^fw` (`|w| < 2^w_val_bits`, output at
+    /// `2^fy` with `y < 2^y_int_bits`): multi-scale `spline_v2_with_flag` cascade (1 stage for ratio `<= 2^10`, 2 stages
+    /// for up to `2^21`, 3 stages for up to `2^31`, zero extra DPF keys or boundary desync) followed by exactly 2
+    /// Newton-Raphson steps `y <- y (3 - w y^2) / 2` reaching `< 2^-24` relative error across the whole dynamic range.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rsqrt_exp_zm(
+        &mut self,
+        w: &ring::Aw<ring::Zm>,
+        w_max_pow2: f64,
+        w_min: f64,
+        fw: u32,
+        w_val_bits: u32,
+        fy: u32,
+        y_int_bits: u32,
+        fwn: u32,
+    ) -> ring::Aw<ring::Zm> {
+        use super::ring::{Arith, Aw, Ring, Zm};
+        let n = w.len();
+        assert!(w_max_pow2 > 0.0 && w_min > 0.0 && w_min < w_max_pow2);
+        let out_bits = 46u32.min(56u32.saturating_sub(y_int_bits));
+        assert!(out_bits >= fy && out_bits >= 20, "rsqrt_exp_zm: out_bits={out_bits}, fy={fy}, y_int={y_int_bits}");
+
+        let mut seed_acc = Au2::zeros(n);
+        let mut cur_w = w.clone();
+        let mut cur_fw = fw;
+        let mut cur_width = w_max_pow2;
+        let mut cur_vb = w_val_bits;
+        let mut is_first = true;
+        const KBITS: usize = 12;
+        const K: usize = 1 << KBITS; // 4096
+        const B_CUT: usize = 7; // valid buckets 0..7 cover [-4h, 3h); next stage width = 4h = cur_width / 1024
+
+        loop {
+            let h = cur_width / K as f64;
+            let h_neg_log2 = (-h.log2()).round() as i32;
+            // Ensure at least 8 fraction bits (up to 10) for smooth quadratic interpolation without exceeding cur_fw.
+            if cur_fw as i32 - h_neg_log2 < 8 {
+                let lift = (h_neg_log2 + 8 - cur_fw as i32) as u32;
+                let sf = Zm::from_i128(1i128 << lift);
+                cur_w = Aw {
+                    v: cur_w.v.iter().map(|&v| Zm::mul(v, sf)).collect(),
+                    m: cur_w.m.iter().map(|&m| Zm::mul(m, sf)).collect(),
+                };
+                cur_fw += lift;
+                cur_vb += lift;
+            }
+            let frac_bits = ((cur_fw as i32 - h_neg_log2).min(10).min((out_bits as usize / 2) as i32)) as usize;
+            let is_last = if is_first { w_min >= 4.0 * h } else { w_min >= 2.01 * h };
+            if is_last {
+                let x_min = if is_first { -4.0 * h } else { -2.0 * h };
+                let floor_mul = if is_first { 2.0 } else { 1.0 };
+                let mut tab = VecSplineTable::from_fn(KBITS, frac_bits, 2, out_bits, x_min, cur_width, move |x| 1.0 / x.max(floor_mul * h).sqrt());
+                if !is_first {
+                    // Zero buckets 0..=3 so w1 = 0 (with up to +-2 ticks of trunc_rns error) evaluates to exact 0.
+                    for j in 0..=2 {
+                        for b in 0..=3 {
+                            tab.c[j][b] = 0;
+                        }
+                    }
+                }
+                let tables = [tab];
+                let spec = SplineSpec { tables: &tables, tab_of: None, in_frac: cur_fw, val_bits: cur_vb.min(58) };
+                let seed_k = self.spline_v2(&spec, &cur_w.to_au2());
+                seed_acc = seed_acc.add(&seed_k);
+                break;
+            } else {
+                let x_min = -4.0 * h;
+                let mut tab = VecSplineTable::from_fn(KBITS, frac_bits, 2, out_bits, x_min, cur_width, move |x| 1.0 / x.max(1.5 * h).sqrt());
+                for j in 0..=2 {
+                    for b in 0..B_CUT {
+                        tab.c[j][b] = 0;
+                    }
+                }
+                let tables = [tab];
+                let spec = SplineSpec { tables: &tables, tab_of: None, in_frac: cur_fw, val_bits: cur_vb.min(58) };
+                let (seed_k, is_lo) = self.spline_v2_with_flag(&spec, &cur_w.to_au2(), B_CUT);
+                seed_acc = seed_acc.add(&seed_k);
+                let is_lo_w: Aw<Zm> = (&is_lo).into();
+                cur_w = self.mul_r(&is_lo_w, &cur_w);
+                cur_width = 4.0 * h;
+                cur_vb = ((cur_fw as i32) + (cur_width.log2().ceil() as i32) + 1).clamp(2, 58) as u32;
+                is_first = false;
+            }
+        }
+
+        let mut y: Aw<Zm> = if out_bits == fy {
+            (&seed_acc).into()
+        } else {
+            (&self.trunc_rns(&seed_acc, out_bits + y_int_bits, out_bits - fy, None)).into()
+        };
+
+        // 2 Newton steps: y <- y (3 - w y^2) / 2. With |e0| <= 1.1%, 2 steps reach < 2^-24 relative error.
+        let wn = if fw > fwn {
+            Zm::trunc(self, w, w_val_bits, fw - fwn, None)
+        } else if fw < fwn {
+            let sf = Zm::from_i128(1i128 << (fwn - fw));
+            Aw { v: w.v.iter().map(|&v| Zm::mul(v, sf)).collect(), m: w.m.iter().map(|&m| Zm::mul(m, sf)).collect() }
+        } else {
+            w.clone()
+        };
+        let fs = 56u32.saturating_sub(fwn).min(56u32.saturating_sub(fy + y_int_bits)).min(2 * fy);
+        for _ in 0..2 {
+            let sq = self.square_r(&y);
+            let sq = if 2 * fy > fs { Zm::trunc(self, &sq, 2 * fy + 2 * y_int_bits + 1, 2 * fy - fs, None) } else { sq };
+            let pr = self.mul_r(&wn, &sq);
+            let pr = Zm::trunc(self, &pr, fwn + fs + 2, fwn, None);
+            let t = self.add_const_r(&pr.neg(), Zm::from_i128(3i128 << fs));
+            let yt = self.mul_r(&y, &t);
+            y = Zm::trunc(self, &yt, fy + fs + y_int_bits + 2, fs + 1, None);
+        }
         y
     }
 
@@ -932,6 +1109,27 @@ impl Party {
     /// per plane instead of 5.
     pub(super) fn batch_zero2(&mut self, bt: &Batch, dealer: usize, known: usize, kv: Option<(Vec<u64>, Vec<u64>)>) {
         let (m, nw) = (bt.sq.len(), bt.lin.len());
+        if self.dealer_free {
+            // Dealer-free batched zero test: compute `sq^2` with a PCG square (`0 dealt`), combine every check
+            // `w_k = lin_k + sum_{tgt_j = k} coef_j sq_j^2` locally, draw fresh public batch coins after every share
+            // is fixed, and close with one single-element `zero_test2`.
+            let sq_aw: ring::Aw<ring::Zm> = (&bt.sq).into();
+            let sq2 = self.square_r::<ring::Zm>(&sq_aw).to_au2();
+            let mut w = bt.lin.clone();
+            for (j, (&k, &cf)) in bt.tgt.iter().zip(&bt.coef).enumerate() {
+                let (cp, cq) = (FP::from_i128(cf as i128), FQ::from_i128(cf as i128));
+                w.p.v[k] = FP::add(w.p.v[k], FP::mul(cp, sq2.p.v[j]));
+                w.p.m[k] = FP::add(w.p.m[k], FP::mul(cp, sq2.p.m[j]));
+                w.q.v[k] = FQ::add(w.q.v[k], FQ::mul(cq, sq2.q.v[j]));
+                w.q.m[k] = FQ::add(w.q.m[k], FQ::mul(cq, sq2.q.m[j]));
+            }
+            let com = self.coin_commit("rs2/df-batch");
+            let cseed = self.coin_reveal(com, 2);
+            let (gp, gq) = batch_coins(&cseed, self.call, nw);
+            let z = comb2(&w, &gp, &gq);
+            self.zero_test2(&z);
+            return;
+        }
         let (c, t, a1, b1) = self.begin(Some(dealer));
         let me = self.id;
         let omega = |g: &[u64], q: bool| -> Vec<u64> {
@@ -1193,6 +1391,7 @@ mod tests {
         weaken_bind: bool,
         weaken_mac: bool,
         weaken_bits: bool,
+        weaken_range: bool,
         cubic: bool,
         /// Every batch coin `1`: the weakened checker for deviations aimed at the batching.
         fixed_coins: bool,
@@ -1272,6 +1471,7 @@ mod tests {
                     p.checks.bind = !cfg.weaken_bind;
                     p.checks.mac = !cfg.weaken_mac;
                     p.checks.bits = !cfg.weaken_bits;
+                    p.checks.range = !cfg.weaken_range;
                     FIXED_COINS.with(|f| f.set(cfg.fixed_coins));
                     LEAF8.with(|f| f.set(cfg.leaf8));
                     if let Some((class, who)) = cfg.tamper {
@@ -1564,7 +1764,6 @@ mod tests {
         let bind = Cfg { weaken_bind: true, ..Default::default() };
         let bind_mac = Cfg { weaken_bind: true, weaken_mac: true, ..Default::default() };
         let bits = Cfg { weaken_bits: true, ..Default::default() };
-        let mac = Cfg { weaken_mac: true, ..Default::default() };
         // (class, what the weakened checker turns off, the wrong output is a wrong MAC rather than a wrong value, every
         // steep output leaves the honest band)
         for (class, weak, mac_only, all_out) in [
@@ -1583,8 +1782,9 @@ mod tests {
             ("rs_two_point", bind_mac, false, true),
             // The dealer keys and authenticates with q_da + 2^F: the pair-value MAC and the point check.
             ("rs_dealer_q", bind_mac, false, true),
-            // An evaluator shifts by q_ab + 2^F: its key share is read one bucket off; the output's MAC check.
-            ("rs_eval_q", mac, false, true),
+            // An evaluator shifts by q_ab + 2^F: its key share is read one bucket off; caught by both the window guard
+            // checks (whose `g_wrap`/`g_guard` linear forms depend on `hat_top`) and the output's MAC check.
+            ("rs_eval_q", Cfg { weaken_mac: true, weaken_range: true, ..Default::default() }, false, true),
             // Plane-mixed carry: plane q deals the wrong carry (key, payload, bits of that plane follow it; the plane-q point
             // moves inside alpha's leaf, so eight-slot keys).
             ("rs_carry_q", Cfg { leaf8: true, ..bits }, false, true),
@@ -1864,6 +2064,91 @@ mod tests {
             eprintln!("spline_v2 cost {name}: {:.1} bytes per gate, {rounds} rounds; itemized: {}", bytes as f64 / ne as f64, line.join(", "));
             // Beyond the itemization: the flush digests and the message framing, a constant per call.
             assert!(bytes >= model && bytes - model <= 1024, "{name}: measured {bytes} against the itemization {model}");
+        }
+    }
+
+    /// Out-of-window inputs abort instead of silently wrapping (`g_guard = 0` and `w - g_wrap = 0` in `batch_zero2`,
+    /// 0 extra rounds): covers both regular tables (`F > 0`, bottom guard `-2^F`, top guard `K * 2^F`, ring wrap
+    /// `valid + 2^(R+1)`, large positive/negative wrap) and one-tick tables (`F = 0`, `-1`, `K`, `2 K + 7`).
+    /// With `--weaken range` (`weaken_range: true`), wrapped inputs silently return the wrapped table value (`#tooth`).
+    #[test]
+    fn spline_v2_aborts_on_out_of_window_inputs_tooth() {
+        let tab = steep_table(); // [-4, 4), K = 64, F = 16, R = 22, R_dpf = 23, tick = 2^-19
+        let spec = Spec::one(tab.clone(), 19, 32);
+        let xmin = spec.xmin_ticks(); // -4 * 2^19
+        let h = 1i128 << tab.frac_bits; // 1 bucket = 2^16 ticks
+        let k = tab.buckets() as i128; // 64
+        let wrap = 1i128 << (tab.ring_bits() + 1); // 2^23
+        let out_of_window: Vec<Vec<i128>> = vec![
+            vec![xmin - h],             // bottom guard bucket (b' = 0)
+            vec![xmin + k * h],         // top guard bucket (b' = K + 1)
+            vec![xmin + (k + 5) * h],   // upper guard region
+            vec![X_STEEP + wrap],       // exact ring wrap (+2^R_dpf)
+            vec![X_STEEP - wrap],       // negative ring wrap (-2^R_dpf)
+            vec![X_STEEP + 100 * wrap], // large out-of-window wrap
+            vec![X_STEEP, xmin + k * h], // one bad element in a batch
+        ];
+        let real = run("oow-real", Cfg::default(), &spec, &out_of_window);
+        assert!(real.iter().all(|o| *o == Outcome::Abort), "real checker must abort every out-of-window input: {real:?}");
+        // Tooth: with `weaken_range = true`, the exact-wrap input `X_STEEP + 2^R_dpf` silently accepts and returns
+        // the wrapped table value for `X_STEEP`!
+        let weak_wrap = run("oow-weak-wrap", Cfg { weaken_range: true, ..Default::default() }, &spec, &[vec![X_STEEP + wrap]]);
+        let Outcome::Out { y, mac_ok, .. } = &weak_wrap[0] else { panic!("weakened checker should accept wrapped input: {weak_wrap:?}") };
+        assert!(*mac_ok && y[0] > 0, "weakened wrapped output should silently evaluate f(X_STEEP) > 0, got {y:?}");
+
+        // One-tick table (`F = 0`, [-2048, 2048), K = 4096): exact `[0, K)` enforcement.
+        let (ot, f) = one_tick_table();
+        let ospec = Spec::one(ot, 0, 24);
+        let o_oow = vec![vec![-2049i128], vec![2048], vec![7 + 8192], vec![-100_000]];
+        let o_real = run("oow-ot-real", Cfg::default(), &ospec, &o_oow);
+        assert!(o_real.iter().all(|o| *o == Outcome::Abort), "one-tick table must abort out-of-window inputs: {o_real:?}");
+        let o_weak = run("oow-ot-weak", Cfg { weaken_range: true, ..Default::default() }, &ospec, &[vec![7 + 8192]]);
+        assert_eq!(o_weak[0].ys(), &[f(7) as i128], "weakened one-tick wrap should return f(7)");
+    }
+
+    /// Two-stage exponent-seeded `rsqrt_exp_zm` + 2 Newton steps tracks `w^-1/2` across `[1/16384, 128)` (`2^21`
+    /// dynamic range, `rs_g` shape) and `[1/256, 4096)` (`2^20`, `rs_qk` shape) in ~22 online rounds instead of 123+.
+    #[test]
+    fn rsqrt_exp_zm_tracks_wide_range_to_20_bits() {
+        use super::ring::{Aw, Zm};
+        let ws_g: Vec<f64> = vec![1.28e-4, 2.0e-4, 1.0e-3, 0.03, 0.06, 0.0625, 0.063, 0.1, 0.5, 4.0, 32.0, 120.0];
+        let ints_g: Vec<i128> = ws_g.iter().map(|&x| (x * (1u64 << 44) as f64).round() as i128).collect();
+        let (dir, client) = {
+            let dir = std::env::temp_dir().join(format!("rs2-exp-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let l = std::os::unix::net::UnixListener::bind(dir.join("client.sock")).unwrap();
+            let c = std::thread::spawn(move || (0..3).map(|_| Link::new(l.accept().unwrap().0).unwrap()).collect::<Vec<_>>());
+            (dir, c)
+        };
+        let hs: Vec<_> = (0..3)
+            .map(|id| {
+                let dir = dir.clone();
+                let ints = ints_g.clone();
+                std::thread::spawn(move || {
+                    let pair: [[u8; 32]; 3] = std::array::from_fn(|j| if j == id { [0; 32] } else { seed("rs-exp", id, j) });
+                    let mut p = Party::new(Mesh::start(id, &dir, false).unwrap(), pair, seed("rs-exp", id, id + 10));
+                    let w: Aw<Zm> = (&p.pair_value(0, 1, &ints)).into();
+                    let y = p.rsqrt_exp_zm(&w, 128.0, 1.28e-4, 44, 52, 20, 7, 36);
+                    p.flush();
+                    let rounds: u64 = p.net.stats.values().map(|s| s.rounds).sum();
+                    (y.v, rounds)
+                })
+            })
+            .collect();
+        let res: Vec<(Vec<(u64, u64)>, u64)> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        drop(client.join().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        let pinv = p61_inv_mod_m61();
+        let max_rounds = res.iter().map(|r| r.1).max().unwrap();
+        assert!(max_rounds <= 26, "rsqrt_exp_zm took {max_rounds} rounds (expected <= 26)");
+        for (i, &w) in ws_g.iter().enumerate() {
+            let sp = FP::add(FP::add(res[0].0[i].0, res[1].0[i].0), res[2].0[i].0);
+            let sq = FQ::add(FQ::add(res[0].0[i].1, res[1].0[i].1), res[2].0[i].1);
+            let got = crt_centered(sp, sq, pinv) as f64 / (1u64 << 20) as f64;
+            let want = 1.0 / w.sqrt();
+            let rel = (got - want).abs() / want;
+            assert!(rel < 5e-4, "w={w}: got={got}, want={want}, rel={rel:.3e}");
         }
     }
 }

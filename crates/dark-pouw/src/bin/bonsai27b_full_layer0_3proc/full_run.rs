@@ -9,7 +9,7 @@ use super::layer_rns::{MlpR, NormSite, PlanR, ProjR, Sites};
 use super::model::*;
 use super::model_rns::{step, traffic, HeadR, LayerR, ModelR, ModelState};
 use super::mpc::ring::linear::Codes;
-use super::mpc::ring::{Arith, Aw, Ring, Zm};
+use super::mpc::ring::{Arith, Aw, Zm};
 use super::mpc::Party;
 use super::net::*;
 use hfhss_benches::qwen35_bridge::SafetensorsShard;

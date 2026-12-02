@@ -93,9 +93,25 @@ pub fn ri<R: Arith>(c: i128) -> R::E {
     R::from_i128(c)
 }
 
-/// `rsqrt` by Newton steps from the public seed `1` ([`Rsqrt::eval`] of `dark_custodiand/ops.rs`, the same steps and
-/// truncations in ring `R`; at `Fp61` the same calls in the same order).
+/// `rsqrt`: on two-plane `Zm` (`R::BYTES == 16`), uses the 2-step exponent-seeded `rsqrt_exp_zm` (`~16-22` online
+/// rounds); on `Fp61` (`--trunc-bits`), runs [`Rsqrt::eval`] Newton steps from public seed `1`.
 pub fn rsqrt_eval<R: MoeRing>(rs: &Rsqrt, p: &mut Party, v: &Aw<R>) -> Aw<R> {
+    if R::BYTES == 16 {
+        let mut ws = Vec::with_capacity(2 * v.len());
+        let mut ms = Vec::with_capacity(2 * v.len());
+        R::words(&v.v, &mut ws);
+        R::words(&v.m, &mut ms);
+        let vz = Aw::<Zm> {
+            v: ws.chunks_exact(2).map(|w| (w[0], w[1])).collect(),
+            m: ms.chunks_exact(2).map(|w| (w[0], w[1])).collect(),
+        };
+        let yz = rs.eval_zm(p, &vz);
+        let mut ev = Vec::with_capacity(16 * yz.len());
+        let mut em = Vec::with_capacity(16 * yz.len());
+        ev.extend_from_slice(&Zm::enc(&yz.v));
+        em.extend_from_slice(&Zm::enc(&yz.m));
+        return Aw { v: R::dec(&ev), m: R::dec(&em) };
+    }
     let fy = rs.fy;
     const FS: u32 = 20;
     const FVN: u32 = 36;

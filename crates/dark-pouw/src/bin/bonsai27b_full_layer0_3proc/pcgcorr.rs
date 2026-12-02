@@ -20,9 +20,33 @@
 //! A malicious custodian can only shift its own shares or messages; the resulting product error is caught by the
 //! sacrifice and a MAC error by the MAC checks, exactly as for dealt correlations.
 
+use super::ring::{Arith, Ring};
 use super::*;
 use dark_pcg_custody::silent_pcg::{PairKey, PublicParams, RING_N};
 use dark_pouw::par::par_map;
+
+/// Ring-generic bilinear product specification for [`Party::pcg_corr_r`].
+pub(super) struct ProdSpecR<'a, R: Arith> {
+    pub nx: usize,
+    pub nz: usize,
+    pub checks: Option<usize>,
+    pub f: &'a (dyn Fn(&[R::E], &[R::E]) -> Vec<R::E> + Sync),
+}
+
+/// Pair-held ring-generic product shares `(x, mx, z, mz)`.
+pub(super) struct PairProdR<R: Arith> {
+    pub x: Vec<R::E>,
+    pub mx: Vec<R::E>,
+    pub z: Vec<R::E>,
+    pub mz: Vec<R::E>,
+}
+
+/// Pair-held ring-generic correlation `(y, my, prods)`.
+pub(super) struct PairCorrR<R: Arith> {
+    pub y: Vec<R::E>,
+    pub my: Vec<R::E>,
+    pub prods: Vec<PairProdR<R>>,
+}
 
 /// One product of a correlation: masked input `X` (`nx` entries), output `Z = F(X, Y)` (`nz` entries), both MAC'd.
 /// A sacrifice product names the main product it checks (`checks: Some(k)`; same `F`, same sizes).
@@ -83,6 +107,15 @@ impl Pcg {
         let (b, label) = (blk & ((1u64 << 20) - 1), blk >> 20);
         let one = |k: &PairKey| self.pp.expand(&k.batch_seed(b).expect("PCG batch already punctured"), label);
         (one(&self.own), one(&self.prev))
+    }
+
+    pub(super) fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    pub(super) fn take_raw(&mut self, len: usize) -> (Vec<u64>, Vec<u64>) {
+        let r = self.take(len);
+        (r.own, r.prev)
     }
 
     /// The next `len` slots of the stream, both components. The blocks the slots span are expanded in parallel
@@ -358,11 +391,7 @@ impl Party {
                 (ra.to_vec(), rb)
             }
             None => {
-                let mut mine = [0u8; 32];
-                {
-                    use std::io::Read;
-                    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut mine)).expect("urandom");
-                }
+                let mine = os_random_32();
                 let theirs = self.net.exchange(vec![(other, mine.to_vec())], &[other], Traffic::Offline).pop().unwrap();
                 assert_eq!(theirs.len(), 32, "PCG sacrifice coin length");
                 if me == a { (mine.to_vec(), theirs) } else { (theirs, mine.to_vec()) }
@@ -399,6 +428,183 @@ impl Party {
                 mres = fp61_add(mres, fp61_mul(tau[e], r));
             }
             self.record_test(d, &[mres]);
+        }
+    }
+
+    fn zero_share_r<R: Ring>(&self, c: u64, cur: u64, lab: &str, len: usize) -> Vec<R::E> {
+        let me = self.id;
+        let a = R::rands(&mut Stream::new(&self.pair[(me + 1) % 3], &format!("pcg/zero/{cur}/{lab}"), c), len);
+        let b = R::rands(&mut Stream::new(&self.pair[(me + 2) % 3], &format!("pcg/zero/{cur}/{lab}"), c), len);
+        R::vsub(&a, &b)
+    }
+
+    fn rep_mac_r<R: Ring>(&self, c: u64, cur: u64, lab: &str, own: &[R::E], prev: &[R::E]) -> Vec<R::E> {
+        let me = self.id;
+        let (d_own, d_prev) = (R::key_part(self, (me + 2) % 3), R::key_part(self, (me + 1) % 3));
+        let d_sum = R::add(d_own, d_prev);
+        let mut m: Vec<R::E> = own.iter().zip(prev).map(|(&o, &p)| R::add(R::mul(d_sum, o), R::mul(d_own, p))).collect();
+        let zs = self.zero_share_r::<R>(c, cur, &format!("mac/{lab}"), m.len());
+        for (a, &b) in m.iter_mut().zip(&zs) {
+            *a = R::add(*a, b);
+        }
+        m
+    }
+
+    /// Ring-generic dealer-free product correlation (`--dealer-free` over `Fp61` or `Zm`): CNF pair-seeded replicated
+    /// expansion + cyclic MAC reshare + helper hand-off + post-commitment OS-random coin sacrifice (`dealt_elements == 0`).
+    pub(super) fn pcg_corr_r<R: Ring>(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpecR<'_, R>]) -> Option<PairCorrR<R>> {
+        let t0 = std::time::Instant::now();
+        let r = self.pcg_corr_r_inner(c, d, ny, prods);
+        *self.comp_ms.entry("pcg_corr").or_default() += t0.elapsed().as_secs_f64() * 1e3;
+        r
+    }
+
+    fn pcg_corr_r_inner<R: Ring>(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpecR<'_, R>]) -> Option<PairCorrR<R>> {
+        let me = self.id;
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let desync = self.fire("pcg_desync");
+        let pair = self.pair;
+        let pcg = self.pcg.get_or_insert_with(|| Pcg::new(me, &pair));
+        if desync {
+            pcg.take(1);
+        }
+        let cur = pcg.cursor;
+        let xs: Vec<(Vec<R::E>, Vec<R::E>)> = prods.iter().map(|p| R::pcg_take(pcg, me, &pair, p.nx)).collect();
+        let y_own;
+        let yr: &(Vec<R::E>, Vec<R::E>) = match ny {
+            Some(n) => {
+                y_own = R::pcg_take(pcg, me, &pair, n);
+                &y_own
+            }
+            None => &xs[0],
+        };
+        let mut y = yr.0.clone();
+        let mut my = self.rep_mac_r::<R>(c, cur, "y", &yr.0, &yr.1);
+        let mut out: Vec<PairProdR<R>> = Vec::with_capacity(prods.len());
+        let mut reshare_to: Vec<R::E> = Vec::new();
+        let mut zs = Vec::with_capacity(prods.len());
+        let add_into_r = |acc: &mut [R::E], v: &[R::E]| {
+            for (x, &y) in acc.iter_mut().zip(v) {
+                *x = R::add(*x, y);
+            }
+        };
+        let scaled_r = |v: &[R::E], k: R::E| -> Vec<R::E> { v.iter().map(|&x| R::mul(x, k)).collect() };
+        for (k, p) in prods.iter().enumerate() {
+            let xr = &xs[k];
+            let mut z = (p.f)(&xr.0, &yr.0);
+            add_into_r(&mut z, &(p.f)(&xr.1, &yr.0));
+            add_into_r(&mut z, &(p.f)(&xr.0, &yr.1));
+            assert_eq!(z.len(), p.nz);
+            add_into_r(&mut z, &self.zero_share_r::<R>(c, cur, &format!("z{k}"), p.nz));
+            let rho = R::rands(&mut Stream::new(&self.pair[(me + 1) % 3], &format!("pcg/rho{k}"), c), p.nz);
+            reshare_to.extend(R::vsub(&z, &rho));
+            zs.push(z);
+        }
+        if !reshare_to.is_empty() && self.fire("pcg_reshare") {
+            reshare_to[0] = R::add(reshare_to[0], R::from_i128(TAMPER_DELTA as i128));
+        }
+        let got = R::dec(&self.net.exchange(vec![((me + 2) % 3, R::enc(&reshare_to))], &[(me + 1) % 3], Traffic::Offline).pop().unwrap());
+        let mut off = 0;
+        let (pm, nx_) = ((me + 2) % 3, (me + 1) % 3);
+        let (k_pm, k_nx) = (R::key_part(self, pm), R::key_part(self, nx_));
+        let k_both = R::add(k_nx, k_pm);
+        for (k, p) in prods.iter().enumerate() {
+            let xr = &xs[k];
+            let x = xr.0.clone();
+            let mx = self.rep_mac_r::<R>(c, cur, &format!("x{k}"), &xr.0, &xr.1);
+            let z = &zs[k];
+            let mut mz = scaled_r(z, k_both);
+            let rho_prev = R::rands(&mut Stream::new(&self.pair[pm], &format!("pcg/rho{k}"), c), p.nz);
+            add_into_r(&mut mz, &scaled_r(&rho_prev, k_pm));
+            add_into_r(&mut mz, &scaled_r(&got[off..off + p.nz], k_nx));
+            off += p.nz;
+            add_into_r(&mut mz, &self.zero_share_r::<R>(c, cur, &format!("mz{k}"), p.nz));
+            out.push(PairProdR { x, mx, z: zs[k].clone(), mz });
+        }
+        assert_eq!(off, got.len(), "PCG MAC re-share length");
+        if me == d {
+            if self.fire("pcg_handoff") {
+                out[0].z[0] = R::add(out[0].z[0], R::from_i128(TAMPER_DELTA as i128));
+            }
+            let mut msg = R::enc(&y);
+            msg.extend(R::enc(&my));
+            for p in &out {
+                for v in [&p.x, &p.mx, &p.z, &p.mz] {
+                    msg.extend(R::enc(v));
+                }
+            }
+            self.net.exchange(vec![(a, msg)], &[], Traffic::Offline);
+            if self.checks.pcg_verify && self.checks.pcg_order {
+                self.net.send_to(b, vec![1], Traffic::Offline);
+            }
+            return None;
+        }
+        if me == a {
+            let v = R::dec(&self.net.exchange(Vec::new(), &[d], Traffic::Offline).pop().unwrap());
+            let mut o = 0;
+            let mut take = |dst: &mut Vec<R::E>| {
+                let n = dst.len();
+                add_into_r(dst, &v[o..o + n]);
+                o += n;
+            };
+            take(&mut y);
+            take(&mut my);
+            for p in out.iter_mut() {
+                take(&mut p.x);
+                take(&mut p.mx);
+                take(&mut p.z);
+                take(&mut p.mz);
+            }
+            assert_eq!(o, v.len(), "PCG hand-off length");
+        }
+        if self.checks.pcg_verify {
+            self.pcg_sacrifice_r::<R>(c, d, prods, &my, &out);
+        }
+        Some(PairCorrR { y, my, prods: out })
+    }
+
+    fn pcg_sacrifice_r<R: Ring>(&mut self, c: u64, d: usize, prods: &[ProdSpecR<'_, R>], my: &[R::E], out: &[PairProdR<R>]) {
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let me = self.id;
+        let other = if me == a { b } else { a };
+        if me == b && self.checks.pcg_order {
+            let rel = self.net.recv_from(d, Traffic::Offline);
+            assert_eq!(rel, vec![1], "PCG sacrifice release");
+        }
+        let mine = os_random_32();
+        let theirs = self.net.exchange(vec![(other, mine.to_vec())], &[other], Traffic::Offline).pop().unwrap();
+        assert_eq!(theirs.len(), 32, "PCG sacrifice coin length");
+        let (ra, rb) = if me == a { (mine.to_vec(), theirs) } else { (theirs, mine.to_vec()) };
+        let mut coin = sacrifice_coin(c, &ra, &rb);
+        let mut rho_sh = Vec::new();
+        let mut checks = Vec::new();
+        for (s, p) in prods.iter().enumerate() {
+            let Some(k) = p.checks else { continue };
+            assert!(prods[k].checks.is_none() && (prods[k].nx, prods[k].nz) == (p.nx, p.nz));
+            let t = R::rand(&mut coin);
+            let tau = R::rands(&mut coin, p.nz);
+            let (xk, xs) = (&out[k], &out[s]);
+            rho_sh.extend((0..p.nx).map(|i| R::sub(R::mul(t, xk.x[i]), xs.x[i])));
+            checks.push((s, k, t, tau));
+        }
+        let th = R::dec(&self.net.exchange(vec![(other, R::enc(&rho_sh))], &[other], Traffic::Offline).pop().unwrap());
+        assert_eq!(th.len(), rho_sh.len(), "PCG sacrifice opening length");
+        let mut off = 0;
+        for (s, k, t, tau) in checks {
+            let p = &prods[s];
+            let (xk, xs) = (&out[k], &out[s]);
+            let rho: Vec<R::E> = (0..p.nx).map(|i| R::add(rho_sh[off + i], th[off + i])).collect();
+            let mrho: Vec<R::E> = (0..p.nx).map(|i| R::sub(R::mul(t, xk.mx[i]), xs.mx[i])).collect();
+            off += p.nx;
+            self.record_r::<R>(d, &rho, &mrho);
+            let f_my = (p.f)(&rho, my);
+            let mut mres = R::zero();
+            for e in 0..p.nz {
+                let r = R::sub(R::sub(R::mul(t, xk.mz[e]), xs.mz[e]), f_my[e]);
+                mres = R::add(mres, R::mul(tau[e], r));
+            }
+            self.record_test_r::<R>(d, &[mres]);
+            self.sacrificed += 1;
         }
     }
 }
