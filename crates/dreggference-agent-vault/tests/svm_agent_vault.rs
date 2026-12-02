@@ -887,3 +887,40 @@ fn rejects_expired_deadline_or_replayed_nonce() {
     assert_eq!(cfg.last_epoch, 2);
     assert_eq!(cfg.epoch_spent, 8_000_000_000);
 }
+
+#[test]
+fn owner_policy_updates_preserve_the_high_water_mark() {
+    let (mut env, _) = setup_env(205, 2, [0; MAX_ASSETS], 100, 500, 1000, vec![], vec![]);
+    let update = |mark| Instruction {
+        program_id: env.program_id,
+        accounts: vec![
+            AccountMeta::new_readonly(env.owner.pubkey(), true),
+            AccountMeta::new(env.vault, false),
+        ],
+        data: UpdatePolicyArgs {
+            broker_signer: env.broker.pubkey().to_bytes(),
+            max_drawdown_bps: 500,
+            epoch_spend_cap: 1000,
+            paused: 0,
+            reset_high_water_mark_usd: mark,
+            pinned_pools: vec![],
+            risk_polytope: vec![],
+        }
+        .encode(),
+    };
+    let failure = send_tx_err(&mut env.svm, &[update(99)], &env.owner, &[&env.owner]);
+    assert_custom_err(&failure, VaultError::InvalidPolicyConfig);
+    for mark in [110, 0] {
+        send_tx(&mut env.svm, &[update(mark)], &env.owner, &[&env.owner]);
+        assert_eq!(read_vault_config(&env).high_water_mark_usd, 110);
+    }
+}
+
+#[test]
+fn spend_cap_charges_fractional_units_and_requires_nonzero_prices() {
+    use dreggference_agent_vault::wire::{check_slippage_floor, compute_notional_usd};
+    assert_eq!(compute_notional_usd(1, 1), Some(1));
+    assert_eq!(compute_notional_usd(1, 1_000_001), Some(2));
+    assert_eq!(compute_notional_usd(1, 0), None);
+    assert_eq!(check_slippage_floor(1, 1, 1, 0, 100), None);
+}

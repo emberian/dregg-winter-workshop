@@ -162,7 +162,8 @@ pub struct UpdatePolicyArgs {
     pub max_drawdown_bps: u16,
     pub epoch_spend_cap: u64,
     pub paused: u8,
-    pub reset_high_water_mark_usd: u64, // 0 = preserve existing HWM
+    /// Zero preserves the current mark. A nonzero value may only raise it.
+    pub reset_high_water_mark_usd: u64,
     pub pinned_pools: Vec<PinnedPoolEntry>,
     pub risk_polytope: Vec<PolytopeRowEntry>,
 }
@@ -405,11 +406,14 @@ pub fn check_slippage_floor(
     Some(out_val >= req)
 }
 
-/// Exact USD-micro notional `(amount * price) / PRICE_SCALE`.
+/// Spend charged to the cap, rounded up to a whole USD-micro.
 #[inline]
 pub fn compute_notional_usd(amount: u64, price_usd_micro: u64) -> Option<u64> {
     let prod = (amount as u128).checked_mul(price_usd_micro as u128)?;
-    u64::try_from(prod / PRICE_SCALE).ok()
+    if price_usd_micro == 0 {
+        return None;
+    }
+    u64::try_from(prod.div_ceil(PRICE_SCALE)).ok()
 }
 
 /// Exact total portfolio NAV in USD-micros across `0..num_assets`.
@@ -447,6 +451,9 @@ pub fn row_dot_checked(
     balances: &[u64; MAX_ASSETS],
     num_assets: usize,
 ) -> Option<i128> {
+    if !(1..=MAX_ASSETS).contains(&num_assets) {
+        return None;
+    }
     let mut acc: i128 = 0;
     for j in 0..num_assets {
         let term = (coeffs[j] as i128).checked_mul(balances[j] as i128)?;
@@ -462,6 +469,9 @@ pub fn build_polytope_witness(
     x_prime: &[u64; MAX_ASSETS],
     dual_weights: &[u64],
 ) -> Result<(Vec<i128>, i128, i128), VaultError> {
+    if !(1..=MAX_ASSETS).contains(&num_assets) {
+        return Err(VaultError::InvalidPolicyConfig);
+    }
     if dual_weights.len() != rows.len() {
         return Err(VaultError::ForgedDualWitness);
     }

@@ -243,7 +243,8 @@ impl AgentVaultConfig {
         o += 1;
         let num_polytope_rows = src[o];
         o += 1;
-        if (num_pools as usize) > MAX_PINNED_POOLS
+        if paused > 1 || !(1..=MAX_ASSETS).contains(&(num_assets as usize))
+            || (num_pools as usize) > MAX_PINNED_POOLS
             || (num_polytope_rows as usize) > MAX_POLYTOPE_ROWS
         {
             return None;

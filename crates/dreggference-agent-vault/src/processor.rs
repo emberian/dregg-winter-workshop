@@ -37,6 +37,22 @@ pub fn process_instruction(
     }
 }
 
+fn load_vault(vault: &AccountView, program_id: &Address) -> Result<AgentVaultConfig, ProgramError> {
+    if !vault.owned_by(program_id) || !vault.is_writable() {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    let cfg = AgentVaultConfig::decode(&vault.try_borrow()?)
+        .ok_or(vault_err(VaultError::InvalidAccountData))?;
+    let (address, bump) = Address::find_program_address(
+        &[VAULT_SEED_PREFIX, &cfg.owner, &cfg.vault_seed.to_le_bytes()],
+        program_id,
+    );
+    if vault.address() != &address || cfg.bump != bump {
+        return Err(vault_err(VaultError::InvalidPda));
+    }
+    Ok(cfg)
+}
+
 fn validate_pools(pools: &[PinnedPoolEntry], num_assets: u8) -> ProgramResult {
     if pools.len() > MAX_PINNED_POOLS {
         return Err(vault_err(VaultError::InvalidPolicyConfig));
@@ -83,10 +99,18 @@ fn handle_init_vault(
     }
     let (head, tail) = accounts.split_at_mut(1);
     let owner_acc = &head[0];
-    let vault_acc = &mut tail[0];
+    let [vault_acc, system, ..] = tail else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
 
     if !owner_acc.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !vault_acc.is_writable()
+        || !owner_acc.is_writable()
+        || system.address() != &pinocchio_system::ID
+    {
+        return Err(ProgramError::InvalidAccountData);
     }
     if vault_acc.data_len() != 0 {
         return Err(vault_err(VaultError::AlreadyInitialized));
@@ -186,18 +210,14 @@ fn handle_update_policy(
     if !caller_acc.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    if !vault_acc.owned_by(program_id) {
-        return Err(ProgramError::IncorrectProgramId);
-    }
 
     let args = UpdatePolicyArgs::decode(body).ok_or(vault_err(VaultError::InvalidInstruction))?;
     if args.broker_signer == [0u8; 32] || (args.max_drawdown_bps as u64) > BPS_DENOM {
         return Err(vault_err(VaultError::InvalidPolicyConfig));
     }
 
+    let mut cfg = load_vault(vault_acc, program_id)?;
     let mut data = vault_acc.try_borrow_mut()?;
-    let mut cfg = AgentVaultConfig::decode(&data)
-        .ok_or(vault_err(VaultError::InvalidAccountData))?;
 
     // Strict owner-only authorization: broker_signer CANNOT escalate or relax policy!
     if caller_acc.address().as_array() != &cfg.owner {
@@ -216,6 +236,9 @@ fn handle_update_policy(
     cfg.epoch_spend_cap = args.epoch_spend_cap;
     cfg.paused = args.paused;
     if args.reset_high_water_mark_usd > 0 {
+        if args.reset_high_water_mark_usd < cfg.high_water_mark_usd {
+            return Err(vault_err(VaultError::InvalidPolicyConfig));
+        }
         cfg.high_water_mark_usd = args.reset_high_water_mark_usd;
     }
 
@@ -249,16 +272,12 @@ fn handle_execute_typed_action(
     if !broker_acc.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    if !vault_acc.owned_by(program_id) {
-        return Err(ProgramError::IncorrectProgramId);
-    }
 
     let args =
         ExecuteTypedActionArgs::decode(body).ok_or(vault_err(VaultError::InvalidInstruction))?;
 
+    let mut cfg = load_vault(vault_acc, program_id)?;
     let mut data = vault_acc.try_borrow_mut()?;
-    let mut cfg = AgentVaultConfig::decode(&data)
-        .ok_or(vault_err(VaultError::InvalidAccountData))?;
 
     // 1. Verify broker signer identity, paused state, monotonic nonce, and slot deadline.
     if broker_acc.address().as_array() != &cfg.broker_signer {
