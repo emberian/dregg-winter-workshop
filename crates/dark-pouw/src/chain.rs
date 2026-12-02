@@ -64,6 +64,29 @@ impl BlockTemplate {
     }
 }
 
+/// Deterministic 1-pass seed binding `(prev_hash, height, target, job_id, payload_digest, miner_pk, timestamp_ms)`
+/// for bounty-pool jobs where each miner receives at most one pass (`eta == 0`) per `(height, job_id, miner_pk)`.
+pub fn derive_job_miner_sigma(
+    prev_hash: &Digest,
+    height: u64,
+    target: u64,
+    job_id: u64,
+    payload_digest: &Digest,
+    miner_pk: &Digest,
+    timestamp_ms: u64,
+) -> Digest {
+    let mut h = Ts::new(ds::LEAF);
+    h.absorb(b"dark-pouw/job-miner-sigma/v1")
+        .absorb(prev_hash)
+        .absorb_u64(height)
+        .absorb_u64(target)
+        .absorb_u64(job_id)
+        .absorb(payload_digest)
+        .absorb(miner_pk)
+        .absorb_u64(timestamp_ms);
+    h.digest()
+}
+
 /// Hash of a block: its template's `sigma`, nonce, job root and winning tile coordinates and sub-tile.
 pub fn block_hash(b: &Block) -> Digest {
     let p = &b.proof;
@@ -418,6 +441,75 @@ pub fn mine_block_gpu(
     unreachable!()
 }
 
+/// 1-pass (`eta == 0`) GPU miner for multi-plane `PTQ1_0` MLWE bounty jobs.
+/// Evaluates ONLY `eta = 0` and returns `Ok(None)` if no sub-tile beats `template.target`,
+/// so each miner gets at most one deterministic pass per `(height, job_id, miner_pk)`.
+#[allow(clippy::too_many_arguments)]
+pub fn mine_block_gpu_one_pass(
+    miner: &mut VulkanMiner,
+    template: &BlockTemplate,
+    timestamp_ms: u64,
+    job: &Job,
+    weight: &Ptq1WeightTree,
+    dm: DigestMode,
+    n_out: usize,
+) -> Result<Option<GpuMinedPtq1Block>, String> {
+    let eta = 0u64;
+    let root = job.root();
+    let d = &job.dims;
+    let h = template.header(eta, root);
+
+    let tp = std::time::Instant::now();
+    let ops_vec: Vec<_> = crate::par::par_map(job.primes.len(), |t| {
+        prepare_plane(&job.a[t], &h, t, d, &job.primes[t])
+    });
+    let host_prep_ms = tp.elapsed().as_secs_f64() * 1e3;
+
+    let mut gpu_upload_ms = 0.0;
+    let mut gpu_mine_ms = 0.0;
+    let mut tm_used = 128;
+    let mut c_primes = Vec::with_capacity(job.primes.len());
+    let mut best = (u64::MAX, 0usize, (0u16, 0u16, 0u16, 0u8, 0u8));
+    let mut total_winners = 0u64;
+    for (t, ops) in ops_vec.iter().enumerate() {
+        let g = miner.mine_plane(ops, d, TranscriptMode::ProductTile, dm, template.target, true, n_out)?;
+        gpu_upload_ms += g.upload_ms;
+        gpu_mine_ms += g.kernel_ms;
+        tm_used = g.tm_used;
+        total_winners += g.stats.winners;
+        if g.stats.best < best.0 {
+            best = (g.stats.best, t, g.stats.best_at);
+        }
+        c_primes.push(g.c_prime);
+    }
+    if total_winners == 0 {
+        return Ok(None);
+    }
+
+    let td = std::time::Instant::now();
+    let mut denoised_planes = Vec::with_capacity(job.primes.len());
+    for t in 0..job.primes.len() {
+        let (den, _kms) = miner.denoise_plane_gpu(&job.a[t], &ops_vec[t], d, &job.primes[t], &c_primes[t], n_out)?;
+        denoised_planes.push(den);
+    }
+    let gpu_denoise_ms = td.elapsed().as_secs_f64() * 1e3;
+
+    let (_, bt, (i, l, j, su, sv)) = best;
+    let proof = prove_winning_tile(job, &h, bt, i as usize, l as usize, j as usize, su as usize, sv as usize);
+    let opening = weight.open(&proof);
+    let block = Ptq1Block { template: *template, timestamp_ms, eta, root, proof, opening };
+    Ok(Some(GpuMinedPtq1Block {
+        block,
+        denoised_planes,
+        nonces_tried: 1,
+        host_prep_ms,
+        gpu_upload_ms,
+        gpu_mine_ms,
+        gpu_denoise_ms,
+        tm_used,
+    }))
+}
+
 /// A mined single-plane exact `LPN-PoUW` block over `GF(M31)` bound directly to a `PTQ1_0` registered weight.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LpnBlock {
@@ -530,6 +622,49 @@ pub fn mine_block_lpn_gpu(
     unreachable!()
 }
 
+/// 1-pass (`eta == 0`) GPU miner for single-plane `LPN-PoUW` bounty jobs.
+/// Evaluates ONLY `eta = 0` and returns `Ok(None)` if no sub-tile beats `template.target`.
+pub fn mine_block_lpn_gpu_one_pass(
+    miner: &mut LpnVulkanMiner,
+    template: &BlockTemplate,
+    timestamp_ms: u64,
+    job: &LpnJob,
+    weight: &Ptq1WeightTree,
+    dm: DigestMode,
+) -> Result<Option<MinedLpnBlock>, String> {
+    let eta = 0u64;
+    let root = job.root();
+    let d = &job.dims;
+    let h = template.header(eta, root);
+
+    let tp = std::time::Instant::now();
+    let ops = prepare_lpn_plane(&job.a_pad, &h, d);
+    let host_prep_ms = tp.elapsed().as_secs_f64() * 1e3;
+
+    let g = miner.mine_plane(&ops, d, TranscriptMode::ProductTile, dm, template.target, true, job.t_tok)?;
+    if g.stats.winners == 0 {
+        return Ok(None);
+    }
+
+    let td = std::time::Instant::now();
+    let (y_denoised, _dkms) = miner.denoise_gpu(&job.a_pad, &ops, d, &g.c_prime, job.t_tok)?;
+    let denoise_ms = td.elapsed().as_secs_f64() * 1e3;
+
+    let (i, l, j, su, sv) = g.stats.best_at;
+    let proof = prove_lpn_winning_tile(job, weight, &h, i as usize, l as usize, j as usize, su as usize, sv as usize);
+    let block = LpnBlock { template: *template, timestamp_ms, eta, root, proof };
+    Ok(Some(MinedLpnBlock {
+        block,
+        y_denoised,
+        nonces_tried: 1,
+        host_prep_ms,
+        gpu_upload_ms: g.upload_ms,
+        mine_ms: g.kernel_ms,
+        denoise_ms,
+        tm_used: g.tm_used,
+    }))
+}
+
 /// Mines a single-plane `LPN-PoUW` block on CPU (`mine_lpn_cpu` + `denoise_lpn_short_cpu`).
 pub fn mine_block_lpn_cpu(
     template: &BlockTemplate,
@@ -576,6 +711,52 @@ pub fn mine_block_lpn_cpu(
         };
     }
     unreachable!()
+}
+
+/// 1-pass (`eta == 0`) CPU miner for single-plane `LPN-PoUW` bounty jobs.
+/// Evaluates ONLY `eta = 0` and returns `None` if no sub-tile beats `template.target`.
+pub fn mine_block_lpn_cpu_one_pass(
+    template: &BlockTemplate,
+    timestamp_ms: u64,
+    job: &LpnJob,
+    w_ptq: &Ptq1Weight,
+    w_i8: &[i8],
+    weight: &Ptq1WeightTree,
+    dm: DigestMode,
+) -> Option<MinedLpnBlock> {
+    let eta = 0u64;
+    let root = job.root();
+    let d = &job.dims;
+    let h = template.header(eta, root);
+
+    let tp = std::time::Instant::now();
+    let ops = prepare_lpn_plane(&job.a_pad, &h, d);
+    let host_prep_ms = tp.elapsed().as_secs_f64() * 1e3;
+
+    let tm = std::time::Instant::now();
+    let (c_prime, st) = mine_lpn_cpu(&ops, w_ptq, d, TranscriptMode::ProductTile, dm, template.target, true);
+    let mine_ms = tm.elapsed().as_secs_f64() * 1e3;
+    if st.winners == 0 {
+        return None;
+    }
+
+    let td = std::time::Instant::now();
+    let y_denoised = denoise_lpn_short_cpu(&job.a_pad, &ops, w_i8, d, &c_prime, job.t_tok);
+    let denoise_ms = td.elapsed().as_secs_f64() * 1e3;
+
+    let (i, l, j, su, sv) = st.best_at;
+    let proof = prove_lpn_winning_tile(job, weight, &h, i as usize, l as usize, j as usize, su as usize, sv as usize);
+    let block = LpnBlock { template: *template, timestamp_ms, eta, root, proof };
+    Some(MinedLpnBlock {
+        block,
+        y_denoised,
+        nonces_tried: 1,
+        host_prep_ms,
+        gpu_upload_ms: 0.0,
+        mine_ms,
+        denoise_ms,
+        tm_used: d.m.min(128),
+    })
 }
 
 #[cfg(test)]
@@ -729,5 +910,53 @@ mod tests {
         // Wrong parent or wrong target rejects.
         assert!(!verify_lpn_block(&[9; 32], Some(0), tg, &c.block, &d, DigestMode::TurboShake256, &wtree.record));
         assert!(!verify_lpn_block(&lpn_block_hash(&g.block), Some(0), tg / 2, &c.block, &d, DigestMode::TurboShake256, &wtree.record));
+    }
+
+    #[test]
+    fn derive_job_miner_sigma_and_one_pass_lpn_miner() {
+        use crate::bonsai_ternary_pouw::IntWeight;
+        let prev = [0x11; 32];
+        let pdig = [0x22; 32];
+        let miner_a = [0xA1; 32];
+        let miner_b = [0xB2; 32];
+        let s0 = derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_a, 1_000);
+        // Deterministic and sensitive to every input field.
+        assert_eq!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_a, 1_000));
+        assert_ne!(s0, derive_job_miner_sigma(&[0x12; 32], 7, u64::MAX / 2, 42, &pdig, &miner_a, 1_000));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 8, u64::MAX / 2, 42, &pdig, &miner_a, 1_000));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 4, 42, &pdig, &miner_a, 1_000));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 43, &pdig, &miner_a, 1_000));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &[0x23; 32], &miner_a, 1_000));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_b, 1_000));
+        assert_ne!(s0, derive_job_miner_sigma(&prev, 7, u64::MAX / 2, 42, &pdig, &miner_a, 1_001));
+
+        let (k, n) = (256usize, 128usize);
+        let mut s = 0x55aa_1357u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        let codes: Vec<i8> = (0..n * k).map(|_| (next() % 3) as i8 - 1).collect();
+        let scales = vec![0.01f32; n * k / 128];
+        let iw = IntWeight::from_ternary("chain_one_pass", &codes, &scales, n, k, 8);
+        let ptq = Ptq1Weight::from_int_weight(&iw.w, k, n).unwrap();
+        let wtree = Ptq1WeightTree::commit(&ptq);
+        let d = Dims { m: 16, k, n, r: 128 };
+        let job = LpnJob::commit_raw(vec![5u32; d.m * d.k], 16, d, wtree.record.root);
+
+        let easy = u64::MAX;
+        let tx_easy = derive_job_miner_sigma(&GENESIS_PARENT, 0, easy, 1, &pdig, &miner_a, 500);
+        let tmpl_easy = BlockTemplate { prev_hash: GENESIS_PARENT, height: 0, target: easy, coinbase: miner_a, tx_root: tx_easy };
+        let mined = mine_block_lpn_cpu_one_pass(&tmpl_easy, 500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256)
+            .expect("target = u64::MAX must win on eta = 0");
+        assert_eq!(mined.block.eta, 0);
+        assert_eq!(mined.nonces_tried, 1);
+        assert!(verify_lpn_block(&GENESIS_PARENT, None, easy, &mined.block, &d, DigestMode::TurboShake256, &wtree.record));
+
+        // Impossible target (1) returns None after exactly one pass instead of looping.
+        let hard = 1u64;
+        let tx_hard = derive_job_miner_sigma(&GENESIS_PARENT, 0, hard, 1, &pdig, &miner_a, 500);
+        let tmpl_hard = BlockTemplate { prev_hash: GENESIS_PARENT, height: 0, target: hard, coinbase: miner_a, tx_root: tx_hard };
+        assert!(mine_block_lpn_cpu_one_pass(&tmpl_hard, 500, &job, &ptq, &iw.w, &wtree, DigestMode::TurboShake256).is_none());
     }
 }
