@@ -608,14 +608,18 @@ impl<'r> GpuFhe<'r> {
         self.pool.entry(v.len).or_default().push(v);
     }
 
-    /// Releases every pooled vector's device memory.
-    /// Fills every pooled (freed) vector with `u64::MAX`, which is no residue: a later comparison whose kernel
-    /// fails to write its output cannot pass on a value an earlier run left in a reused buffer. For the gate.
+    /// Fills every pooled (freed) vector with `u64::MAX` / `u32::MAX`, which is no residue: a later comparison
+    /// whose kernel fails to write its output cannot pass on a value an earlier run left in a reused buffer.
     pub fn poison_pool(&mut self) -> Result<(), String> {
         let bufs: Vec<(usize, usize)> = self.pool.iter().flat_map(|(&len, v)| (0..v.len()).map(move |k| (len, k))).collect();
         for (len, k) in bufs {
             let junk = vec![u64::MAX; len];
             self.vk.upload(&self.pool[&len][k].buf, as_bytes(&junk))?;
+        }
+        let bufs32: Vec<(usize, usize)> = self.pool32.iter().flat_map(|(&len, v)| (0..v.len()).map(move |k| (len, k))).collect();
+        for (len, k) in bufs32 {
+            let junk = vec![u32::MAX; len];
+            self.vk.upload(&self.pool32[&len][k].buf, as_bytes_u32(&junk))?;
         }
         Ok(())
     }
@@ -3560,10 +3564,6 @@ pub mod bench {
 // ============================================================================
 
 impl GpuFhe<'_> {
-    fn tab32(&self) -> Result<&GpuBuffer, String> {
-        self.tab32.as_ref().ok_or_else(|| "30-bit uint32 GPU pipelines require Chain::rns30 (all primes < 2^30)".into())
-    }
-
     pub fn alloc32(&mut self, len: usize) -> Result<DVec32, String> {
         if let Some(v) = self.pool32.get_mut(&len).and_then(Vec::pop) {
             return Ok(v);
@@ -3602,10 +3602,10 @@ impl GpuFhe<'_> {
         let (gx, groups) = Self::grid(ngroups, 1);
         let mode = inverse as u32 | (cols as u32) << 1;
         let push = Push::default().u32s(&[n as u32, n.trailing_zeros(), mode, self.pb(j), 0, gx, ngroups as u32, logs]);
-        let tab32 = self.tab32()? as *const GpuBuffer;
-        // SAFETY: `self.tab32` is immutable for the lifetime of `GpuFhe`.
-        let tab32_ref = unsafe { &*tab32 };
-        dispatch_rw!(self, label, self.p_ntt32, &[&v.buf, tab32_ref], 1u32 << 0, &push.0, groups)
+        let Some(tab32) = &self.tab32 else {
+            return Err("30-bit uint32 GPU pipelines require Chain::rns30 (all primes < 2^30)".into());
+        };
+        dispatch_rw!(self, label, self.p_ntt32, &[&v.buf, tab32], 1u32 << 0, &push.0, groups)
     }
 
     /// 30-bit `uint32` zero-spill W-slot CRT transform (`slot32.comp`).
@@ -3615,17 +3615,21 @@ impl GpuFhe<'_> {
         let (gx, groups) = Self::grid(count, 64);
         let hoff = self.pb(j) + if inverse { TAB_SLOT_INV } else { TAB_SLOT_FWD } as u32;
         let push = Push::default().u32s(&[plane as u32, self.pb(j), hoff, 0, gx, count as u32]);
-        let tab32 = self.tab32()? as *const GpuBuffer;
-        let tab32_ref = unsafe { &*tab32 };
-        dispatch_rw!(self, label, self.p_slot32, &[&v.buf, tab32_ref], 1u32 << 0, &push.0, groups)
+        let Some(tab32) = &self.tab32 else {
+            return Err("30-bit uint32 GPU pipelines require Chain::rns30 (all primes < 2^30)".into());
+        };
+        dispatch_rw!(self, label, self.p_slot32, &[&v.buf, tab32], 1u32 << 0, &push.0, groups)
     }
 
     /// 30-bit `uint32` plaintext-weight GEMM (`gemm_pt32.comp`): `NCHUNK = 5` signed `u7 x i8` dot4,
-    /// `64 x 64` tile, 2D Infinity-Cache swizzling, 0 `colsum()` pass, 4 bytes/residue!
+    /// `64 x 32` tile, 2D Infinity-Cache swizzling, 0 `colsum()` pass, 4 bytes/residue!
     pub fn gemm_pt32(&mut self, j: usize, src: &DVec32, rows: usize, w: &DevWeights, out: &DVec32) -> Result<(), String> {
         let pipe = self.p_gemm_pt32.ok_or("gemm_pt32 needs shaderIntegerDotProduct")?;
         if src.len != w.k * rows || out.len != w.n_out * rows {
             return Err(format!("gemm_pt32: mismatched buffer sizes {} / {}", src.len, out.len));
+        }
+        if [w.k * rows, w.n_out * rows, w.n_out * w.k4].iter().any(|&v| v >= 1 << 32) {
+            return Err(format!("gemm_pt32: K = {}, n_out = {}, {rows} points overflow the kernel's 32-bit indices", w.k, w.n_out));
         }
         let pb = self.pb(j);
         let (tr, tc) = (64usize, 32usize);
@@ -3633,9 +3637,10 @@ impl GpuFhe<'_> {
         let n_ctiles = w.n_out.div_ceil(tc) as u32;
         let swz = self.gemm_pt_swizzle.max(1).min(n_rtiles.max(1));
         let push = Push::default().u32s(&[rows as u32, w.k as u32, w.n_out as u32, pb, w.k4 as u32, swz]);
-        let tab32 = self.tab32()? as *const GpuBuffer;
-        let tab32_ref = unsafe { &*tab32 };
-        dispatch_rw!(self, "gemm_pt32", pipe, &[&src.buf, &w.buf.buf, &out.buf, tab32_ref], 1u32 << 2, &push.0, [n_ctiles * swz, n_rtiles.div_ceil(swz), 1])
+        let Some(tab32) = &self.tab32 else {
+            return Err("30-bit uint32 GPU pipelines require Chain::rns30 (all primes < 2^30)".into());
+        };
+        dispatch_rw!(self, "gemm_pt32", pipe, &[&src.buf, &w.buf.buf, &out.buf, tab32], 1u32 << 2, &push.0, [n_ctiles * swz, n_rtiles.div_ceil(swz), 1])
     }
 
     /// 30-bit `uint32` `ct x ct` tensor GEMM (`gemm_i8_32.comp`): 4 bytes -> 16 dot4s (3.06x fewer than 54-bit!).
@@ -3645,9 +3650,10 @@ impl GpuFhe<'_> {
         let n = self.ring.n;
         let push = Push::default().u32s(&[n as u32, cols as u32, kdim as u32, self.pb(j), mode, r as u32, rp as u32]);
         let groups = [cols.div_ceil(32) as u32, (2 * n).div_ceil(32) as u32, DEG_W as u32];
-        let tab32 = self.tab32()? as *const GpuBuffer;
-        let tab32_ref = unsafe { &*tab32 };
-        let bufs = [&gl.buf, &gr.buf, &out[0].buf, &out[1].buf, &out[2].buf, &out[3].buf, tab32_ref];
+        let Some(tab32) = &self.tab32 else {
+            return Err("30-bit uint32 GPU pipelines require Chain::rns30 (all primes < 2^30)".into());
+        };
+        let bufs = [&gl.buf, &gr.buf, &out[0].buf, &out[1].buf, &out[2].buf, &out[3].buf, tab32];
         dispatch_rw!(self, "gemm_i8_32", pipe, &bufs, 0b0011_1100, &push.0, groups)
     }
 
@@ -3699,9 +3705,10 @@ impl GpuFhe<'_> {
         let count = d.len;
         let (gx, groups) = Self::grid(count, 64);
         let push = Push::default().u32s(&[count as u32, gx, self.pb(j), first as u32]);
-        let tab32 = self.tab32()? as *const GpuBuffer;
-        let tab32_ref = unsafe { &*tab32 };
-        dispatch_rw!(self, "ks32", self.p_ks32, &[&d.buf, &kb.buf, &ka.buf, &u0.buf, &u1.buf, tab32_ref], (1u32 << 3) | (1u32 << 4), &push.0, groups)
+        let Some(tab32) = &self.tab32 else {
+            return Err("30-bit uint32 GPU pipelines require Chain::rns30 (all primes < 2^30)".into());
+        };
+        dispatch_rw!(self, "ks32", self.p_ks32, &[&d.buf, &kb.buf, &ka.buf, &u0.buf, &u1.buf, tab32], (1u32 << 3) | (1u32 << 4), &push.0, groups)
     }
 
     /// 30-bit `uint32` on-GPU `seed_a` expansion directly into `DVec32` (`xof_a32.comp`, `mode = 1`).
@@ -4033,5 +4040,50 @@ mod rns30_gpu_tests {
     fn rns30_gpu_gate_and_bench() {
         let json = rns30_gpu::run_30bit_gate_and_bench_json().expect("30-bit GPU gate and bench");
         println!("{json}");
+    }
+
+    #[test]
+    fn mont32_and_tables32_match_mont64_and_reject_non_rns30_chains() {
+        use super::{from_mont32, mont32_params, tables32, to_mont32, table_block, TAB_SLOT_FWD, TAB_SLOT_INV, TAB_TW};
+        use crate::c127_ctct_lora::{C127Ring, Chain};
+
+        let n = 16usize;
+        let chain = Chain::rns30(n, 4, 2);
+        let ring = C127Ring::with_chain(n, &chain);
+        assert!(ring.is_rns30());
+        let t32 = tables32(&ring);
+        assert_eq!(t32.len(), ring.pr.len() * table_block(n));
+
+        for (j, pr) in ring.pr.iter().enumerate() {
+            let p = pr.p as u32;
+            let (mu, r2) = mont32_params(p);
+            assert_eq!(p.wrapping_mul(mu), u32::MAX, "p * mu == -1 mod 2^32");
+            assert_eq!(r2 as u64, ((1u64 << 32) % pr.p) * ((1u64 << 32) % pr.p) % pr.p);
+            for x in [0u32, 1, 2, p / 2, p - 2, p - 1] {
+                let m = to_mont32(x, p);
+                assert_eq!(from_mont32(m, p, mu), x);
+            }
+            let base = j * table_block(n);
+            assert_eq!(t32[base], p);
+            assert_eq!(t32[base + 1], mu);
+            assert_eq!(t32[base + 2], r2);
+            // Slot leaf matrices in tab32 must round-trip identically to Mont64 leaf matrices.
+            let words64: Vec<u64> = pr.fwd_conv.l1.iter()
+                .chain(pr.fwd_conv.l2.iter().flatten().flatten())
+                .chain(pr.fwd_conv.l6.iter().flatten().flatten())
+                .copied()
+                .collect();
+            for (k, &w64) in words64.iter().enumerate() {
+                let plain = pr.ctx().from_mont(w64) as u32;
+                assert_eq!(from_mont32(t32[base + TAB_SLOT_FWD + k], p, mu), plain);
+            }
+            let _ = (TAB_SLOT_INV, TAB_TW);
+        }
+
+        // Negative check: calling tables32 on a 54-bit chain panics cleanly instead of truncating primes.
+        let ring54 = C127Ring::new(4);
+        assert!(!ring54.is_rns30());
+        let panicked = std::panic::catch_unwind(|| tables32(&ring54)).is_err();
+        assert!(panicked, "tables32 must reject 54-bit primes");
     }
 }

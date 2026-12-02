@@ -23,12 +23,17 @@
 //!
 //! `lean/Hfhss/C127CoeffGemm.lean` proves the decryption statement and the arithmetic of the GPU kernel.
 
-use crate::c127_ctct_lora::{
-    mod_gemm_abt, C127CtCt, C127Ring, KeyShape, KsKey, KsLayout, LoraShape, RVecCt, SecretKey, Shape, DEG_W,
+use crate::c127_bootstrap::{
+    dyadic_flood_log2_s, garner_centered_exact, sample_discrete_gaussian_dyadic,
+    validate_rns_ciphertext_well_formed, BigSigned8, IndCpaDBoundary,
 };
-use crate::par::par_map;
+use crate::c127_ctct_lora::{
+    mod_gemm_abt, zeroize_slice, C127CtCt, C127Ring, KeyShape, KsKey, KsLayout, LoraShape, RVecCt, SecretKey,
+    Shape, DEG_W,
+};
+use crate::compact_mlwe::SampleCapExceeded;
 use crate::limb_gemm::gemm_at_w;
-use crate::par::par_chunks_mut;
+use crate::par::{par_chunks_mut, par_map};
 use crate::xof::{ds, SeedSource, Ts};
 use hfhss_benches::Mont64Ctx;
 use std::collections::BTreeMap;
@@ -358,10 +363,6 @@ fn pow_mod_u64(mut b: u64, mut e: u64, m: u64) -> u64 {
     acc
 }
 
-fn inv_mod_prime(a: u64, p: u64) -> u64 {
-    pow_mod_u64(a, p - 2, p)
-}
-
 /// Complex canonical embedding encoder for `R = O_W[X]/(X^n + 1)` (`O_W = C_127^(7)`):
 ///
 /// - The 18 Gaussian-period embeddings satisfy `Phi^* Phi = 127 I - 7 J` (eigenvalues 127 x 17 and 1 x 1),
@@ -434,6 +435,38 @@ impl C127CkksEncoder {
     /// Length of each of the `18` cyclic token sequences packed inside one ciphertext (`n / 2`).
     pub fn seq_cap(&self) -> usize {
         self.n / 2
+    }
+
+    /// Exact row `l_1` norm (`||Phi||_inf = sum_w |Phi[0][w]| ~ 42.815471`) of the forward `W`-embedding.
+    pub fn phi_inf_norm(&self) -> f64 {
+        self.phi[0].iter().map(|c| (c.0 * c.0 + c.1 * c.1).sqrt()).sum()
+    }
+
+    /// Exact row `l_1` norm (`||Phi^{-1}||_inf = sum_l |Phi^{-1}[0][l]| ~ 1.040010`) of the inverse `W`-embedding:
+    /// for every `z in R`, `||z||_{coeff, inf} <= phi_inv_inf_norm() * ||tau(z)||_{slot, inf}`.
+    pub fn phi_inv_inf_norm(&self) -> f64 {
+        self.phi_inv[0].iter().map(|c| (c.0 * c.0 + c.1 * c.1).sqrt()).sum()
+    }
+
+    /// Exact canonical-embedding infinity norm `max_{l in 0..18, k in 0..n} |tau(coeffs)_{l, k}|`
+    /// of a real coefficient polynomial `coeffs[w * n + i]`.
+    pub fn canonical_inf_norm(&self, coeffs: &[f64]) -> f64 {
+        let n = self.n;
+        assert_eq!(coeffs.len(), DEG_W * n);
+        let mut s = vec![C64::default(); DEG_W * n];
+        for i in 0..n {
+            for l in 0..DEG_W {
+                let mut acc = C64::default();
+                for w in 0..DEG_W {
+                    acc = acc.add(self.phi[l][w].scale(coeffs[w * n + i]));
+                }
+                s[l * n + i] = acc.mul(self.twist_fwd[i]);
+            }
+        }
+        for l in 0..DEG_W {
+            Self::fft(&mut s[l * n..(l + 1) * n], false);
+        }
+        s.iter().map(|c| (c.0 * c.0 + c.1 * c.1).sqrt()).fold(0.0f64, f64::max)
     }
 
     /// Galois exponent `h = 5^{-tau} mod 2n` that shifts every sequence causally by `tau` tokens (`y[t] = x[t - tau]`).
@@ -599,16 +632,81 @@ impl CkksServerKeys {
 /// Channel-major vector of `k` leveled 30-bit CKKS token-slot ciphertexts (`9 n` real token slots per
 /// channel: `18` sequences x `n / 2` tokens), supporting `causal_conv_slots`, `matmul_plain`,
 /// `bilinear_gate`, and `lora_branch` end to end on the server with zero client round-trips.
+#[derive(Clone)]
 pub struct CkksChannelCt {
     pub ct: RVecCt,
     pub seq_len: usize,
     pub scale: f64,
+    /// Deterministic upper bound on unscaled canonical-embedding slot magnitude `||m||_{slot, inf}`.
+    pub slot_msg_bound: f64,
+    /// Deterministic upper bound on canonical-embedding error `||tau(e)||_{slot, inf}` (scaled units).
+    /// Tracked directly in canonical slot space (`tau(a * b) = tau(a) ⊙ tau(b)` with factor `1.0`),
+    /// avoiding artificial `slot -> coeff -> slot` expansion across layers!
+    pub slot_err_bound: f64,
+    /// Deterministic worst-case upper bound on coefficient-domain error `||e||_{coeff, inf}` (integer units).
     pub err_bound: f64,
+    /// Exact certified canonical-embedding infinity norm `||tau(sk.s)||_{slot, inf}` of the encrypting secret key.
+    pub s_can_bound: f64,
 }
 
 impl CkksChannelCt {
     pub fn level(&self) -> usize {
         self.ct.b.len()
+    }
+
+    /// Worst-case centered integer coefficient bound `scale * ||Phi^{-1}||_inf * slot_msg_bound + err_bound`.
+    pub fn total_coeff_bound(&self, phi_inv_inf: f64) -> f64 {
+        self.scale.abs() * phi_inv_inf * self.slot_msg_bound + self.err_bound
+    }
+}
+
+/// Client-computed expected output state and deterministic error bounds for [`CkksChannelCt`].
+/// Computed strictly on the client from `(ring, sk, initial_level, initial_scale, input_slot_bound, circuit)` —
+/// **never** read from an untrusted server-returned [`CkksChannelCt`]!
+#[derive(Clone, Copy, Debug)]
+pub struct ClientChannelBudget {
+    pub expected_channels: usize,
+    pub expected_level: usize,
+    pub expected_scale: f64,
+    pub slot_msg_bound: f64,
+    pub slot_err_bound: f64,
+    pub coeff_err_bound: f64,
+}
+
+impl ClientChannelBudget {
+    pub fn total_coeff_bound(&self, phi_inv_inf: f64) -> f64 {
+        self.expected_scale.abs() * phi_inv_inf * self.slot_msg_bound + self.coeff_err_bound
+    }
+
+    pub fn check_fits(&self, ring: &C127Ring, phi_inv_inf: f64) -> Result<f64, String> {
+        if self.expected_channels == 0 || self.expected_level == 0 || self.expected_level > ring.l {
+            return Err(format!(
+                "invalid ClientChannelBudget (channels={}, level={}, ring.l={})",
+                self.expected_channels, self.expected_level, ring.l
+            ));
+        }
+        if !self.expected_scale.is_finite()
+            || self.expected_scale <= 0.0
+            || !self.slot_msg_bound.is_finite()
+            || self.slot_msg_bound < 0.0
+            || !self.slot_err_bound.is_finite()
+            || self.slot_err_bound < 0.0
+            || !self.coeff_err_bound.is_finite()
+            || self.coeff_err_bound < 0.0
+        {
+            return Err("non-finite or negative scale / message / error bound in ClientChannelBudget".into());
+        }
+        let lq_half = ring.log2_q(self.expected_level) - 1.0;
+        let tot = self.total_coeff_bound(phi_inv_inf);
+        let ltot = if tot <= 0.0 { 0.0 } else { tot.log2() };
+        if !(tot == 0.0 || tot.log2() < lq_half) {
+            return Err(format!(
+                "ClientChannelBudget 2^{:.2} exceeds Q_{} / 2 = 2^{lq_half:.2}",
+                tot.log2(),
+                self.expected_level
+            ));
+        }
+        Ok(lq_half - ltot)
     }
 }
 
@@ -616,17 +714,65 @@ impl CkksChannelCt {
 pub struct CkksEngine<'r> {
     pub ring: &'r C127Ring,
     pub enc: C127CkksEncoder,
+    phi_inf: f64,
+    phi_inv_inf: f64,
 }
 
 impl<'r> CkksEngine<'r> {
     pub fn new(ring: &'r C127Ring) -> Self {
         assert!(ring.is_rns30(), "CkksEngine requires a 30-bit RNS chain (all primes < 2^30)");
-        Self { ring, enc: C127CkksEncoder::new(ring.n) }
+        let enc = C127CkksEncoder::new(ring.n);
+        let phi_inf = enc.phi_inf_norm();
+        let phi_inv_inf = enc.phi_inv_inf_norm();
+        Self { ring, enc, phi_inf, phi_inv_inf }
     }
 
-    /// Default fixed-point scale (`q_{l-1} ~ 2^30`) matched to the chain's rescaling primes.
+    /// Default single-limb fixed-point scale (`q_{l-1} ~ 2^30`) matched to the chain's rescaling primes.
     pub fn default_scale(&self) -> f64 {
         self.ring.pr[self.ring.l - 1].p as f64
+    }
+
+    /// High-precision double-limb fixed-point scale (`q_{l-2} * q_{l-1} ~ 2^60`) over pure 30-bit primes,
+    /// providing ~43 bits of unflooded precision so 40-64 bit Li-Micciancio `IND-CPA^D` noise flooding
+    /// preserves high plaintext accuracy.
+    pub fn double_limb_scale(&self) -> f64 {
+        assert!(self.ring.l >= 3, "double_limb_scale requires at least 3 data primes");
+        (self.ring.pr[self.ring.l - 2].p as f64) * (self.ring.pr[self.ring.l - 1].p as f64)
+    }
+
+    /// Verifies that the ciphertext's worst-case centered integer magnitude stays strictly below `Q_lvl / 2`,
+    /// returning the remaining worst-case headroom in bits (`log2(Q_lvl / 2) - log2(total_coeff_bound)`).
+    pub fn check_modulus_budget(&self, x: &CkksChannelCt) -> Result<f64, String> {
+        let lvl = x.level();
+        if lvl == 0 || lvl > self.ring.l || x.ct.a.len() != lvl {
+            return Err(format!("invalid ciphertext level {lvl} for ring with l = {}", self.ring.l));
+        }
+        if !x.scale.is_finite()
+            || x.scale <= 0.0
+            || !x.slot_msg_bound.is_finite()
+            || x.slot_msg_bound < 0.0
+            || !x.err_bound.is_finite()
+            || x.err_bound < 0.0
+        {
+            return Err("non-finite or negative scale / message / error bound".into());
+        }
+        let lq_half = self.ring.log2_q(lvl) - 1.0;
+        let tot = x.total_coeff_bound(self.phi_inv_inf);
+        let ltot = if tot <= 0.0 { 0.0 } else { tot.log2() };
+        if !(tot == 0.0 || tot.log2() < lq_half) {
+            return Err(format!(
+                "CkksChannelCt bound 2^{:.2} exceeds Q_{lvl} / 2 = 2^{lq_half:.2}",
+                tot.log2()
+            ));
+        }
+        Ok(lq_half - ltot)
+    }
+
+    /// Canonical-embedding expansion factor `n * ||Phi||_inf * ||Phi^{-1}||_inf` mapping `(slot_msg * coeff_err)`
+    /// back to `coeff_err` (`~ 44.53 * n`, `5.37x` tighter than `n * gamma_W = 239 * n` with zero heuristics).
+    #[inline]
+    fn can_coeff_factor(&self) -> f64 {
+        (self.ring.n as f64) * self.phi_inf * self.phi_inv_inf
     }
 
     /// Evaluates scaled integer coefficients `[w * n + i]` into the evaluation domain modulo primes `primes`.
@@ -642,9 +788,9 @@ impl<'r> CkksEngine<'r> {
             .collect()
     }
 
-    /// Encrypts `k` channels, where `x` holds `k` contiguous slices of `9 n` real token slots
-    /// (`[c * (9 n) + seq * (n / 2) + tok]`), at level `lvl` and scale `scale`.
-    pub fn encrypt_channels(
+    /// Fallible channel encryption enforcing [`SecretKey::charge_samples`] (`C127_SAMPLE_CAP`), `BatchCounter`,
+    /// 4-per-byte `CBD(1)` noise sampling, secret seed zeroization, and `Q_lvl / 2` headroom validation.
+    pub fn try_encrypt_channels(
         &self,
         sk: &SecretKey,
         x_ch_slots: &[f64],
@@ -653,31 +799,46 @@ impl<'r> CkksEngine<'r> {
         scale: f64,
         lvl: usize,
         seeds: &SeedSource,
-    ) -> CkksChannelCt {
+    ) -> Result<CkksChannelCt, SampleCapExceeded> {
         let (rl, sc) = (self.ring.rlen(), self.enc.slot_count());
         assert!(x_ch_slots.len() == k * sc && seq_len <= self.enc.seq_cap() && lvl >= 1 && lvl <= self.ring.l);
-        sk.charge_samples((k * rl) as u64).expect("C127 SecretKey sample cap exceeded");
+        assert!(scale.is_finite() && scale > 0.0 && x_ch_slots.iter().all(|v| v.is_finite()));
+        let slot_msg_bound = x_ch_slots.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let lq_half = self.ring.log2_q(lvl) - 1.0;
+        let pre_tot = scale * self.phi_inv_inf * slot_msg_bound + 1.5;
+        assert!(
+            pre_tot <= 0.0 || pre_tot.log2() < lq_half,
+            "encrypt_channels input 2^{:.2} exceeds Q_{lvl} / 2 = 2^{lq_half:.2}",
+            pre_tot.log2()
+        );
+
+        sk.charge_samples((k * rl) as u64)?;
         let batch = sk.next_batch();
-        let (raw_a, raw_e) = (seeds.draw(b"c127ckks30/seed_a"), seeds.draw(b"c127ckks30/seed_e"));
+        let (raw_a, mut raw_e) = (seeds.draw(b"c127ckks30/seed_a"), seeds.draw(b"c127ckks30/seed_e"));
         let mut ha = Ts::new(ds::SEED);
         ha.absorb(&raw_a).absorb(b"c127ckks30/batch_a").absorb_u64(lvl as u64).absorb_u64(batch);
         let seed_a = ha.digest();
         let mut he = Ts::new(ds::NOISE);
         he.absorb(&raw_e).absorb(b"c127ckks30/batch_e").absorb_u64(lvl as u64).absorb_u64(batch).absorb(&seed_a);
-        let seed_e = he.digest();
+        let mut seed_e = he.digest();
+        zeroize_slice(&mut raw_e, 0u8);
 
-        let coeffs: Vec<Vec<i128>> = par_map(k, |c| {
+        let mut coeffs: Vec<Vec<i128>> = par_map(k, |c| {
             let mut m = self.enc.encode(&x_ch_slots[c * sc..(c + 1) * sc], scale);
             let mut h = Ts::new(ds::NOISE);
             h.absorb(&seed_e).absorb(b"c127ckks30_e").absorb_u64(batch).absorb_u64(c as u64);
             let mut st = h.reader();
-            for v in &mut m {
+            for ch in m.chunks_mut(4) {
                 let byte = st.next_byte();
-                let e = ((byte & 1) as i128) - (((byte >> 1) & 1) as i128);
-                *v += e;
+                for (idx, v) in ch.iter_mut().enumerate() {
+                    let e = ((byte >> (2 * idx)) & 1) as i128 - ((byte >> (2 * idx + 1)) & 1) as i128;
+                    *v += e;
+                }
             }
             m
         });
+        zeroize_slice(&mut seed_e, 0u8);
+
         let a = RVecCt::expand_a_level(self.ring, &seed_a, k, lvl);
         let b = (0..lvl)
             .map(|j| {
@@ -691,30 +852,74 @@ impl<'r> CkksEngine<'r> {
                         let prod = pr.ctx().mul(av, sv);
                         *d = if cv >= prod { cv - prod } else { cv + pr.p - prod };
                     }
+                    zeroize_slice(&mut v, 0u64);
                 });
                 bj
             })
             .collect();
-        CkksChannelCt {
+        for row in &mut coeffs {
+            zeroize_slice(row, 0i128);
+        }
+        // Account for IEEE-754 f64 mantissa rounding at scales > 2^53 (`0.5 * scale * 2^-52` + 0.5 round + 1.0 CBD).
+        let enc_ulp = (0.5 * scale * self.phi_inv_inf * slot_msg_bound * f64::EPSILON).max(0.0);
+        let coeff_err = 1.5 + enc_ulp;
+        let s_f64: Vec<f64> = sk.s.iter().map(|&v| v as f64).collect();
+        let s_can_bound = self.enc.canonical_inf_norm(&s_f64);
+        let slot_err_bound = (self.ring.n as f64) * self.phi_inf * coeff_err;
+        let ct = CkksChannelCt {
             ct: RVecCt { k, b, a, seed_a: Some(seed_a) },
             seq_len,
             scale,
-            err_bound: 1.5,
-        }
+            slot_msg_bound,
+            slot_err_bound,
+            err_bound: coeff_err,
+            s_can_bound,
+        };
+        self.check_modulus_budget(&ct).expect("checked above");
+        Ok(ct)
     }
 
-    /// Decrypts a [`CkksChannelCt`] into `k * 9 n` real token slots `[c * (9 n) + seq * (n / 2) + tok]`.
-    pub fn decrypt_channels(&self, sk: &SecretKey, x: &CkksChannelCt) -> Vec<f64> {
-        let (lvl, rl, k, sc) = (x.level(), self.ring.rlen(), x.ct.k, self.enc.slot_count());
-        let res: Vec<Vec<u64>> = (0..lvl)
+    /// Encrypts `k` channels, where `x` holds `k` contiguous slices of `9 n` real token slots
+    /// (`[c * (9 n) + seq * (n / 2) + tok]`), at level `lvl` and scale `scale`.
+    pub fn encrypt_channels(
+        &self,
+        sk: &SecretKey,
+        x_ch_slots: &[f64],
+        k: usize,
+        seq_len: usize,
+        scale: f64,
+        lvl: usize,
+        seeds: &SeedSource,
+    ) -> CkksChannelCt {
+        self.try_encrypt_channels(sk, x_ch_slots, k, seq_len, scale, lvl, seeds)
+            .expect("C127 SecretKey sample cap exceeded")
+    }
+
+    /// Validates structural well-formedness & canonical residues (`< p_j`) of `(b, a)` **before** touching `sk`,
+    /// then reconstructs per-channel exact centered integers `round_center(b_c + a_c s)` over `Z` (`BigSigned8`,
+    /// up to `16` x 30-bit limbs = `480` bits with `0` truncation!).
+    pub(crate) fn decrypt_exact_channel_integers_checked(
+        &self,
+        sk: &SecretKey,
+        b: &[Vec<u64>],
+        a: &[Vec<u64>],
+        expected_level: usize,
+        expected_channels: usize,
+    ) -> Result<Vec<Vec<BigSigned8>>, String> {
+        let rl = self.ring.rlen();
+        validate_rns_ciphertext_well_formed(self.ring, b, a, expected_level, expected_channels * rl)?;
+        if expected_level > 16 {
+            return Err(format!("exact integer Garner supports up to 16 active limbs, got {expected_level}"));
+        }
+        let res: Vec<Vec<u64>> = (0..expected_level)
             .map(|j| {
                 let pr = &self.ring.pr[j];
-                let mut out = vec![0u64; k * rl];
+                let mut out = vec![0u64; expected_channels * rl];
                 par_chunks_mut(&mut out, rl, |c, dst| {
                     let mut m: Vec<u64> = (0..rl)
                         .map(|i| {
-                            let prod = pr.ctx().mul(x.ct.a[j][c * rl + i], sk.s_eval[j][i]);
-                            let s = x.ct.b[j][c * rl + i] + prod;
+                            let prod = pr.ctx().mul(a[j][c * rl + i], sk.s_eval[j][i]);
+                            let s = b[j][c * rl + i] + prod;
                             if s >= pr.p { s - pr.p } else { s }
                         })
                         .collect();
@@ -726,84 +931,205 @@ impl<'r> CkksEngine<'r> {
                 out
             })
             .collect();
-        let q: Vec<u64> = self.ring.pr[..lvl].iter().map(|p| p.p).collect();
-        let mut pre = vec![vec![1u64; lvl]; lvl];
-        for j in 0..lvl {
-            for i in 1..lvl {
-                pre[j][i] = ((pre[j][i - 1] as u128 * (q[i - 1] % q[j]) as u128) % q[j] as u128) as u64;
-            }
-        }
-        let inv_pre: Vec<u64> = (0..lvl).map(|j| inv_mod_prime(pre[j][j], q[j])).collect();
-        let garner = |r: &dyn Fn(usize) -> u64| -> Vec<u64> {
-            let mut v = vec![0u64; lvl];
-            for j in 0..lvl {
-                let mut acc = 0u64;
-                for i in 0..j {
-                    acc = (acc + ((v[i] % q[j]) as u128 * pre[j][i] as u128 % q[j] as u128) as u64) % q[j];
-                }
-                v[j] = (((r(j) + q[j] - acc) % q[j]) as u128 * inv_pre[j] as u128 % q[j] as u128) as u64;
-            }
-            v
-        };
-        let half = garner(&|j| q[j] - inv_mod_prime(2, q[j]));
-        let to_f64 = |v: &[u64]| -> f64 {
-            let mut acc = 0.0f64;
-            let mut w = 1.0f64;
-            for (&vk, &qk) in v.iter().zip(&q) {
-                acc += (vk as f64) * w;
-                w *= qk as f64;
-            }
-            acc
-        };
-        let decoded: Vec<Vec<f64>> = par_map(k, |c| {
-            let coef_f64: Vec<f64> = (0..rl)
-                .map(|i| {
-                    let idx = c * rl + i;
-                    if lvl == 1 {
-                        let v = res[0][idx];
-                        let p0 = q[0];
-                        if v > p0 / 2 { (v as i64 - p0 as i64) as f64 } else { v as f64 }
-                    } else {
-                        let v = garner(&|j| res[j][idx]);
-                        let above = (0..lvl).rev().find(|&t| v[t] != half[t]).is_some_and(|t| v[t] > half[t]);
-                        if above {
-                            -to_f64(&garner(&|j| (q[j] - res[j][idx]) % q[j]))
-                        } else {
-                            to_f64(&v)
-                        }
-                    }
-                })
+        let q: Vec<u64> = self.ring.pr[..expected_level].iter().map(|p| p.p).collect();
+        Ok(par_map(expected_channels, |c| {
+            let ch_slices: Vec<Vec<u64>> = (0..expected_level)
+                .map(|j| res[j][c * rl..(c + 1) * rl].to_vec())
                 .collect();
-            self.enc.decode(&coef_f64, x.scale)
-        });
-        let mut out = Vec::with_capacity(k * sc);
+            garner_centered_exact(&ch_slices, &q, rl)
+        }))
+    }
+
+    /// Reconstructs per-channel centered polynomial coefficients `round_center(b_c + a_c s)` as `f64` (unscaled)
+    /// for local-owner diagnostics.
+    pub(crate) fn try_decrypt_raw_channel_coeffs(&self, sk: &SecretKey, x: &CkksChannelCt) -> Result<Vec<Vec<f64>>, String> {
+        self.check_modulus_budget(x)?;
+        let ints = self.decrypt_exact_channel_integers_checked(sk, &x.ct.b, &x.ct.a, x.level(), x.ct.k)?;
+        Ok(ints
+            .into_iter()
+            .map(|ch| ch.into_iter().map(BigSigned8::to_f64).collect())
+            .collect())
+    }
+
+    /// Fallible local-owner diagnostic decryption into `k * 9 n` real token slots, checking `Q_lvl / 2` headroom.
+    ///
+    /// **Security warning (`IND-CPA^D`)**: Never expose unrounded/unflooded approximate decryptions or trust
+    /// `x.err_bound` at external boundaries — call [`Self::decrypt_channels_indcpad`] with a client-computed
+    /// [`ClientChannelBudget`]!
+    pub fn try_decrypt_channels(&self, sk: &SecretKey, x: &CkksChannelCt) -> Result<Vec<f64>, String> {
+        let sc = self.enc.slot_count();
+        let coef_ch = self.try_decrypt_raw_channel_coeffs(sk, x)?;
+        let decoded: Vec<Vec<f64>> = par_map(x.ct.k, |c| self.enc.decode(&coef_ch[c], x.scale));
+        let mut out = Vec::with_capacity(x.ct.k * sc);
         for d in decoded {
             out.extend_from_slice(&d);
         }
+        Ok(out)
+    }
+
+    /// Local-owner diagnostic decryption into `k * 9 n` real token slots.
+    pub fn decrypt_channels(&self, sk: &SecretKey, x: &CkksChannelCt) -> Vec<f64> {
+        self.try_decrypt_channels(sk, x).expect("decrypt_channels failed modulus budget check")
+    }
+
+    /// `IND-CPA^D`-safe channel decryption (`ePrint 2020/1533`):
+    /// 1. Enforces `x.ct.k == client_budget.expected_channels`, `x.level() == client_budget.expected_level`,
+    ///    and canonical RNS residues `< p_j` **before** touching `sk`, **completely ignoring** unauthenticated
+    ///    `x.err_bound`, `x.slot_err_bound`, `x.slot_msg_bound`, and `x.scale`!
+    /// 2. Reconstructs exact multi-limb integers `c_int in Z` (`BigSigned8`, up to 480 bits).
+    /// 3. Applies either certified `QuantizedGrid` rounding or exact integer Karney discrete-Gaussian
+    ///    `D_{Z, 2^m}` smudging `c_int + z_flood` **over `Z` before `f64` conversion and slot decoding**.
+    pub fn decrypt_channels_indcpad(
+        &self,
+        sk: &SecretKey,
+        x: &CkksChannelCt,
+        client_budget: &ClientChannelBudget,
+        boundary: IndCpaDBoundary,
+        seeds: &SeedSource,
+    ) -> Result<Vec<f64>, String> {
+        if x.ct.k != client_budget.expected_channels {
+            return Err(format!(
+                "ciphertext channel count {} does not match client-expected {}",
+                x.ct.k, client_budget.expected_channels
+            ));
+        }
+        client_budget.check_fits(self.ring, self.phi_inv_inf)?;
+        let (rl, sc, k) = (self.ring.rlen(), self.enc.slot_count(), client_budget.expected_channels);
+        match boundary {
+            IndCpaDBoundary::OneShotEphemeral => Err(
+                "OneShotEphemeral requires consuming EphemeralSessionClient::decrypt_once_indcpad by value (rejected on borrowed &SecretKey)".into(),
+            ),
+            IndCpaDBoundary::QuantizedGrid { step } => {
+                if !step.is_finite() || step <= 0.0 {
+                    return Err("QuantizedGrid step must be finite and positive".into());
+                }
+                let worst_slot_err = client_budget.slot_err_bound / client_budget.expected_scale;
+                if !(worst_slot_err < 0.25 * step) {
+                    return Err(format!(
+                        "QuantizedGrid insufficient client-certified slot headroom: worst_slot_err {:.3e} >= 0.25 * step ({:.3e})",
+                        worst_slot_err,
+                        0.25 * step
+                    ));
+                }
+                let ints_ch = self.decrypt_exact_channel_integers_checked(
+                    sk,
+                    &x.ct.b,
+                    &x.ct.a,
+                    client_budget.expected_level,
+                    k,
+                )?;
+                let decoded: Vec<Vec<f64>> = par_map(k, |c| {
+                    let coef_f64: Vec<f64> = ints_ch[c].iter().copied().map(BigSigned8::to_f64).collect();
+                    self.enc
+                        .decode(&coef_f64, client_budget.expected_scale)
+                        .into_iter()
+                        .map(|v| {
+                            let q = (v / step).round() * step;
+                            if q == 0.0 { 0.0 } else { q }
+                        })
+                        .collect()
+                });
+                let mut out = Vec::with_capacity(k * sc);
+                for d in decoded {
+                    out.extend_from_slice(&d);
+                }
+                Ok(out)
+            }
+            IndCpaDBoundary::NoiseFlooding { stat_sec_bits } => {
+                let (log2_s, s_f64) = dyadic_flood_log2_s(stat_sec_bits, client_budget.coeff_err_bound)?;
+                let lq_half = self.ring.log2_q(client_budget.expected_level) - 1.0;
+                let flooded_bound = client_budget.total_coeff_bound(self.phi_inv_inf) + 8.0 * s_f64;
+                if !flooded_bound.is_finite() || flooded_bound.log2() >= lq_half {
+                    return Err(format!(
+                        "NoiseFlooding bound 2^{:.2} (s = 2^{log2_s}) exceeds Q_{}/2 = 2^{lq_half:.2}",
+                        flooded_bound.log2(),
+                        client_budget.expected_level
+                    ));
+                }
+                let ints_ch = self.decrypt_exact_channel_integers_checked(
+                    sk,
+                    &x.ct.b,
+                    &x.ct.a,
+                    client_budget.expected_level,
+                    k,
+                )?;
+                let batch = sk.next_batch();
+                let mut raw_seed = seeds.draw(b"c127ckks30/indcpad_flood");
+                let mut h = Ts::new(ds::NOISE);
+                h.absorb(&raw_seed)
+                    .absorb(b"c127ckks30/flood_karney_master")
+                    .absorb_u64(stat_sec_bits as u64)
+                    .absorb_u64(log2_s as u64)
+                    .absorb_u64(client_budget.expected_level as u64)
+                    .absorb_u64(batch);
+                let mut master = h.digest();
+                zeroize_slice(&mut raw_seed, 0u8);
+                let decoded: Vec<Vec<f64>> = par_map(k, |c| {
+                    let mut hc = Ts::new(ds::NOISE);
+                    hc.absorb(&master)
+                        .absorb(b"c127ckks30/flood_karney_ch")
+                        .absorb_u64(batch)
+                        .absorb_u64(c as u64);
+                    let mut st = hc.reader();
+                    let mut flooded_f64 = Vec::with_capacity(rl);
+                    for i in 0..rl {
+                        let z_flood = sample_discrete_gaussian_dyadic(&mut st, log2_s);
+                        flooded_f64.push(ints_ch[c][i].add(z_flood).to_f64());
+                    }
+                    self.enc.decode(&flooded_f64, client_budget.expected_scale)
+                });
+                zeroize_slice(&mut master, 0u8);
+                let mut out = Vec::with_capacity(k * sc);
+                for d in decoded {
+                    out.extend_from_slice(&d);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Rescales a [`CkksChannelCt`] by dividing out its top `k_drop` active 30-bit primes
+    /// (`k_drop = 1` for ~30-bit rescaling, `k_drop = 2` for ~60-bit double-limb rescaling) via RNS `ModDown`
+    /// (`0` client round-trips, `0` key switches).
+    pub fn rescale_limbs(&self, x: &CkksChannelCt, k_drop: usize) -> CkksChannelCt {
+        self.check_modulus_budget(x).expect("rescale_limbs input overflowed Q_lvl / 2");
+        let lvl = x.level();
+        assert!(k_drop >= 1 && lvl > k_drop, "cannot drop {k_drop} limbs from level {lvl}");
+        let drop_idx: Vec<usize> = (lvl - k_drop..lvl).collect();
+        let q_div: f64 = drop_idx.iter().map(|&j| self.ring.pr[j].p as f64).product();
+        let sh = Shape::RVec(x.ct.k);
+        let b = self.ring.mod_down(x.ct.b.clone(), sh, 1, &drop_idx);
+        let a = self.ring.mod_down(x.ct.a.clone(), sh, 1, &drop_idx);
+        // Fast centered basis-conversion rounding error for `k_drop` dropped primes: `(1 + k_drop) / 2` for `k_drop > 1`, `0.5` for `k_drop == 1`.
+        let c_round = if k_drop == 1 { 0.5 } else { 0.5 * (1.0 + k_drop as f64) };
+        let round_coeff_err = c_round * (1.0 + self.ring.mul_factor());
+        let round_slot_err = c_round * (self.ring.n as f64) * self.phi_inf * (1.0 + x.s_can_bound);
+        let slot_err = x.slot_err_bound / q_div + round_slot_err;
+        let coeff_err = (x.err_bound / q_div + round_coeff_err).min(self.phi_inv_inf * slot_err);
+        let out = CkksChannelCt {
+            ct: RVecCt { k: x.ct.k, b, a, seed_a: None },
+            seq_len: x.seq_len,
+            scale: x.scale / q_div,
+            slot_msg_bound: x.slot_msg_bound,
+            slot_err_bound: slot_err,
+            err_bound: coeff_err,
+            s_can_bound: x.s_can_bound,
+        };
+        self.check_modulus_budget(&out).expect("rescale_limbs output overflowed Q / 2");
         out
     }
 
     /// Rescales a [`CkksChannelCt`] by dividing out its top active 30-bit prime `q_{lvl-1}` via a single
     /// RNS `ModDown` (`0` client round-trips, `0` key switches).
     pub fn rescale(&self, x: &CkksChannelCt) -> CkksChannelCt {
-        let lvl = x.level();
-        assert!(lvl >= 2, "cannot rescale below level 1");
-        let q_top = self.ring.pr[lvl - 1].p as f64;
-        let ct = self.ring.rescale_mod_down_rvec(&x.ct);
-        let round_err = 0.5 * (1.0 + self.ring.mul_factor());
-        CkksChannelCt {
-            ct,
-            seq_len: x.seq_len,
-            scale: x.scale / q_top,
-            err_bound: x.err_bound / q_top + round_err,
-        }
+        self.rescale_limbs(x, 1)
     }
 
-    /// Drops the top prime without scaling (only for aligning levels between two operands at the same
-    /// scale, via plain RNS restriction `mod Q_{lvl-1}`).
+    /// Drops top primes without scaling (only for aligning levels between two operands at the same
+    /// scale, via plain RNS restriction `mod Q_{target_lvl}`), verifying `Q_{target_lvl} / 2` headroom.
     pub fn drop_level_to(&self, x: &CkksChannelCt, target_lvl: usize) -> CkksChannelCt {
         assert!(target_lvl >= 1 && target_lvl <= x.level());
-        CkksChannelCt {
+        let out = CkksChannelCt {
             ct: RVecCt {
                 k: x.ct.k,
                 b: x.ct.b[..target_lvl].to_vec(),
@@ -812,17 +1138,88 @@ impl<'r> CkksEngine<'r> {
             },
             seq_len: x.seq_len,
             scale: x.scale,
+            slot_msg_bound: x.slot_msg_bound,
+            slot_err_bound: x.slot_err_bound,
             err_bound: x.err_bound,
+            s_can_bound: x.s_can_bound,
+        };
+        self.check_modulus_budget(&out).expect("drop_level_to overflowed target modulus Q / 2");
+        out
+    }
+
+    /// Public `int8` plaintext-weight GEMM `Y = X W` (`W`: `K x N_out`, quantized at `w_quant`) with
+    /// optional `k_drop`-limb scale-grafted rescaling back onto `target_scale`: multiplies by
+    /// `s_int = round((target_scale * q_div) / (x.scale * w_quant))` before `rescale_limbs(k_drop)`,
+    /// eliminating cross-layer scale drift with `0` key switches!
+    pub fn matmul_plain_grafted(
+        &self,
+        x: &CkksChannelCt,
+        w_i8: &[i8],
+        n_out: usize,
+        w_quant: f64,
+        rescale_spec: Option<(usize, f64)>,
+    ) -> CkksChannelCt {
+        self.check_modulus_budget(x).expect("matmul_plain input overflowed Q_lvl / 2");
+        let (k, rl, lvl) = (x.ct.k, self.ring.rlen(), x.level());
+        assert_eq!(w_i8.len(), k * n_out);
+        assert!(w_quant.is_finite() && w_quant > 0.0);
+        let l1 = max_col_l1(w_i8, k, n_out).max(1) as f64;
+        let out_slot_msg = x.slot_msg_bound * (l1 / w_quant);
+        let gemm_part = |part: &[Vec<u64>]| -> Vec<Vec<u64>> {
+            par_map(lvl, |j| {
+                let pr = &self.ring.pr[j];
+                coeff_gemm_residues(pr.ctx(), pr.p, &part[j], k, rl, w_i8, n_out)
+            })
+        };
+        let mut b = gemm_part(&x.ct.b);
+        let mut a = gemm_part(&x.ct.a);
+        if let Some((k_drop, target_scale)) = rescale_spec {
+            assert!(k_drop >= 1 && lvl > k_drop, "matmul_plain_grafted needs lvl > {k_drop}");
+            let q_div: f64 = (lvl - k_drop..lvl).map(|j| self.ring.pr[j].p as f64).product();
+            let ratio = (target_scale * q_div) / (x.scale * w_quant);
+            assert!(ratio >= 0.5 && ratio < (i64::MAX as f64), "grafting scalar {ratio} out of i64 range");
+            let s_int = ratio.round().max(1.0) as i64;
+            for j in 0..lvl {
+                let pr = &self.ring.pr[j];
+                let sm = pr.from_i64(s_int);
+                for part in [&mut b[j], &mut a[j]] {
+                    par_chunks_mut(part, 1 << 14, |_, ch| {
+                        for v in ch {
+                            *v = pr.ctx().mul(*v, sm);
+                        }
+                    });
+                }
+            }
+            let sf = s_int as f64;
+            let raw_slot_err = x.slot_err_bound * l1 * sf;
+            let raw = CkksChannelCt {
+                ct: RVecCt { k: n_out, b, a, seed_a: None },
+                seq_len: x.seq_len,
+                scale: x.scale * sf * w_quant,
+                slot_msg_bound: out_slot_msg,
+                slot_err_bound: raw_slot_err,
+                err_bound: (x.err_bound * l1 * sf).min(self.phi_inv_inf * raw_slot_err),
+                s_can_bound: x.s_can_bound,
+            };
+            self.rescale_limbs(&raw, k_drop)
+        } else {
+            let out_slot_err = x.slot_err_bound * l1;
+            let out = CkksChannelCt {
+                ct: RVecCt { k: n_out, b, a, seed_a: None },
+                seq_len: x.seq_len,
+                scale: x.scale * w_quant,
+                slot_msg_bound: out_slot_msg,
+                slot_err_bound: out_slot_err,
+                err_bound: (x.err_bound * l1).min(self.phi_inv_inf * out_slot_err),
+                s_can_bound: x.s_can_bound,
+            };
+            self.check_modulus_budget(&out).expect("unrescaled matmul_plain overflowed Q_lvl / 2");
+            out
         }
     }
 
-    /// Public `int8` plaintext-weight GEMM `Y = X W` (`W`: `K x N_out`, quantized at `w_scale`) across
-    /// all `9 n` token slots simultaneously, followed by optional rescaling (`rescale_after = true`
-    /// divides by `q_top`, keeping activation magnitude invariant with `0` key switches!).
-    ///
-    /// To preserve the scale `Delta ~ q_top` after rescaling by `q_top`, each quantized `int8` weight `w`
-    /// represents the real weight `w / w_quant` scaled onto `q_top` via the scalar multiplier
-    /// `round(q_top / w_quant)` folded into the output (or exact `int8` `w` when `rescale_after = false`).
+    /// Public `int8` plaintext-weight GEMM `Y = X W` (`W`: `K x N_out`, quantized at `w_quant`) across
+    /// all `9 n` token slots simultaneously, followed by optional single-limb rescaling.
     pub fn matmul_plain(
         &self,
         x: &CkksChannelCt,
@@ -831,48 +1228,88 @@ impl<'r> CkksEngine<'r> {
         w_quant: f64,
         rescale_after: bool,
     ) -> CkksChannelCt {
-        let (k, rl, lvl) = (x.ct.k, self.ring.rlen(), x.level());
-        assert_eq!(w_i8.len(), k * n_out);
-        let l1 = max_col_l1(w_i8, k, n_out).max(1) as f64;
-        // Single-limb 30-bit exact integer GEMM per prime & component (`0` key switches, `0` ring expansion!).
-        let gemm_part = |part: &[Vec<u64>]| -> Vec<Vec<u64>> {
-            (0..lvl)
-                .map(|j| {
-                    let pr = &self.ring.pr[j];
-                    coeff_gemm_residues(pr.ctx(), pr.p, &part[j], k, rl, w_i8, n_out)
-                })
-                .collect()
-        };
-        let mut b = gemm_part(&x.ct.b);
-        let mut a = gemm_part(&x.ct.a);
-        if rescale_after {
-            assert!(lvl >= 2, "matmul_plain rescale needs level >= 2");
-            let q_top = self.ring.pr[lvl - 1].p as f64;
-            // Scale by `s_int = round(q_top / w_quant)` so dividing by `q_top` yields effective factor `1 / w_quant`
-            // and leaves `scale` invariant!
-            let s_int = (q_top / w_quant).round().max(1.0) as i64;
-            for j in 0..lvl {
-                let pr = &self.ring.pr[j];
-                let sm = pr.from_i64(s_int);
-                for v in b[j].iter_mut().chain(a[j].iter_mut()) {
-                    *v = pr.ctx().mul(*v, sm);
+        let spec = rescale_after.then_some((1, x.scale));
+        self.matmul_plain_grafted(x, w_i8, n_out, w_quant, spec)
+    }
+
+    /// Adds a public per-channel scalar bias `bias[c]` across all `9 n` token slots of channel `c`
+    /// (`0` key switches, `0` limb consumption, `< 0.5` coefficient rounding error).
+    pub fn add_bias_plain(&self, x: &CkksChannelCt, bias: &[f64]) -> CkksChannelCt {
+        assert_eq!(bias.len(), x.ct.k);
+        let (k, rl, lvl, sc) = (x.ct.k, self.ring.rlen(), x.level(), self.enc.slot_count());
+        let max_b = bias.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        let pt_eval: Vec<Vec<Vec<u64>>> = par_map(k, |c| {
+            let slots = vec![bias[c]; sc];
+            let coef = self.enc.encode(&slots, x.scale);
+            self.eval_plain(&coef, &(0..lvl).collect::<Vec<_>>())
+        });
+        let mut b = x.ct.b.clone();
+        for j in 0..lvl {
+            let pr = &self.ring.pr[j];
+            par_chunks_mut(&mut b[j], rl, |c, row| {
+                for (dst, &pv) in row.iter_mut().zip(&pt_eval[c][j]) {
+                    let s = *dst + pv;
+                    *dst = if s >= pr.p { s - pr.p } else { s };
                 }
-            }
-            let raw = CkksChannelCt {
-                ct: RVecCt { k: n_out, b, a, seed_a: None },
-                seq_len: x.seq_len,
-                scale: x.scale * (s_int as f64) * w_quant,
-                err_bound: x.err_bound * l1 * (s_int as f64),
-            };
-            self.rescale(&raw)
-        } else {
-            CkksChannelCt {
-                ct: RVecCt { k: n_out, b, a, seed_a: None },
-                seq_len: x.seq_len,
-                scale: x.scale * w_quant,
-                err_bound: x.err_bound * l1,
-            }
+            });
         }
+        let slot_round = 0.5 * (self.ring.n as f64) * self.phi_inf;
+        let out = CkksChannelCt {
+            ct: RVecCt { k, b, a: x.ct.a.clone(), seed_a: x.ct.seed_a },
+            seq_len: x.seq_len,
+            scale: x.scale,
+            slot_msg_bound: x.slot_msg_bound + max_b,
+            slot_err_bound: x.slot_err_bound + slot_round,
+            err_bound: x.err_bound + 0.5,
+            s_can_bound: x.s_can_bound,
+        };
+        self.check_modulus_budget(&out).expect("add_bias_plain overflowed Q_lvl / 2");
+        out
+    }
+
+    /// Zero-level causal Galois token shift `X -> X^{5^{-tau}}` across all `18` packed sequences
+    /// simultaneously (`0` RNS limbs consumed!). When leading `tau` slots per sequence are zero-padded,
+    /// cyclic wraparound is identically zero without needing a multiplicative mask.
+    pub fn shift_causal_zero_level(&self, x: &CkksChannelCt, tau: usize, keys: &CkksServerKeys) -> CkksChannelCt {
+        if tau == 0 {
+            return x.clone();
+        }
+        let (k, rl, lvl) = (x.ct.k, self.ring.rlen(), x.level());
+        let h = self.enc.causal_shift_galois(tau);
+        let gkey = keys.shift_keys.get(&h).expect("missing Galois shift key for tau");
+        let sh = Shape::RVec(k);
+        let digits = self.ring.mod_up(&x.ct.a, sh, &keys.layout);
+        let mut u = self.ring.zero_qp(sh, lvl, keys.layout.specials.len());
+        self.ring.ks_acc_rkey(&digits, sh, (h, 0), |_| Some(gkey), &mut u);
+        let [u0, u1] = u;
+        let mut b = self.ring.mod_down(u0, sh, 1, &keys.layout.specials);
+        let a = self.ring.mod_down(u1, sh, 1, &keys.layout.specials);
+        for j in 0..lvl {
+            let pr = &self.ring.pr[j];
+            par_chunks_mut(&mut b[j], rl, |c, dst| {
+                let rot_b = self.ring.automorphism_eval(j, &x.ct.b[j][c * rl..(c + 1) * rl], h, 0);
+                for (d, &rb) in dst.iter_mut().zip(&rot_b) {
+                    let s = *d + rb;
+                    *d = if s >= pr.p { s - pr.p } else { s };
+                }
+            });
+        }
+        let ks_coeff_err = 2f64.powf(self.ring.ks_bound(gkey, lvl, 1, 1));
+        let n_sp = gkey.layout.specials.len() as f64;
+        let c_sp = if gkey.layout.specials.len() == 1 { 0.5 } else { 0.5 * (1.0 + n_sp) };
+        let ks_slot_err = c_sp * (self.ring.n as f64) * self.phi_inf * (1.0 + x.s_can_bound)
+            + (self.ring.n as f64) * self.phi_inf * (ks_coeff_err - c_sp * (1.0 + self.ring.mul_factor())).max(0.0);
+        let out = CkksChannelCt {
+            ct: RVecCt { k, b, a, seed_a: None },
+            seq_len: x.seq_len,
+            scale: x.scale,
+            slot_msg_bound: x.slot_msg_bound,
+            slot_err_bound: x.slot_err_bound + ks_slot_err,
+            err_bound: x.err_bound + ks_coeff_err,
+            s_can_bound: x.s_can_bound,
+        };
+        self.check_modulus_budget(&out).expect("shift_causal_zero_level overflowed Q_lvl / 2");
+        out
     }
 
     /// Per-channel causal 1D convolution in CKKS token-slot mode across ALL `18` sequences x `seq_len`
@@ -887,15 +1324,27 @@ impl<'r> CkksEngine<'r> {
         taps: usize,
         keys: &CkksServerKeys,
     ) -> CkksChannelCt {
+        self.causal_conv_slots_limbs(x, kernels, taps, keys, 1)
+    }
+
+    /// [`Self::causal_conv_slots`] with `k_drop`-limb rescaling (`1` for 30-bit scale, `2` for 60-bit scale).
+    pub fn causal_conv_slots_limbs(
+        &self,
+        x: &CkksChannelCt,
+        kernels: &[f64],
+        taps: usize,
+        keys: &CkksServerKeys,
+        k_drop: usize,
+    ) -> CkksChannelCt {
+        self.check_modulus_budget(x).expect("causal_conv_slots input overflowed Q_lvl / 2");
         let (k, rl, lvl) = (x.ct.k, self.ring.rlen(), x.level());
-        assert!(taps >= 1 && kernels.len() == k * taps && lvl >= 2);
-        let q_top = self.ring.pr[lvl - 1].p as f64;
+        assert!(taps >= 1 && kernels.len() == k * taps && k_drop >= 1 && lvl > k_drop);
+        let q_div: f64 = (lvl - k_drop..lvl).map(|j| self.ring.pr[j].p as f64).product();
         let lay = &keys.layout;
         let qp = lay.qp(lvl);
         let n_sp = lay.specials.len();
         let sh = Shape::RVec(k);
 
-        // Precompute `P mod q_j` for each data prime `j < lvl`.
         let p_mod: Vec<u64> = (0..lvl)
             .map(|j| {
                 let pj = self.ring.pr[j].p;
@@ -906,23 +1355,19 @@ impl<'r> CkksEngine<'r> {
             })
             .collect();
 
-        // Hoisted `ModUp` of `x.ct.a` once for all taps `tau >= 1`.
         let digits = (taps > 1).then(|| self.ring.mod_up(&x.ct.a, sh, lay));
         let mut u = self.ring.zero_qp(sh, lvl, n_sp);
-        let sc = self.enc.slot_count();
 
         for tau in 0..taps {
             let mask = self.enc.causal_mask(x.seq_len, tau);
-            // Encode `k_{c, tau} * M_tau` per channel at scale `q_top`.
             let pt_ch: Vec<Vec<Vec<u64>>> = par_map(k, |c| {
                 let kt = kernels[c * taps + tau];
                 let scaled_mask: Vec<f64> = mask.iter().map(|&mv| mv * kt).collect();
-                let coef = self.enc.encode(&scaled_mask, q_top);
+                let coef = self.enc.encode(&scaled_mask, q_div);
                 self.eval_plain(&coef, &qp)
             });
 
             if tau == 0 {
-                // Identity shift: add `P * pt * (b, a)` directly into `u` over data primes.
                 for j in 0..lvl {
                     let pr = &self.ring.pr[j];
                     let pm = p_mod[j];
@@ -943,7 +1388,6 @@ impl<'r> CkksEngine<'r> {
             } else {
                 let h = self.enc.causal_shift_galois(tau);
                 let gkey = keys.shift_keys.get(&h).expect("missing Galois shift key for tap");
-                // Add `P * pt * auto_h(b)` to `u[0]` over data primes.
                 for j in 0..lvl {
                     let pr = &self.ring.pr[j];
                     let pm = p_mod[j];
@@ -958,7 +1402,6 @@ impl<'r> CkksEngine<'r> {
                         }
                     }
                 }
-                // Key-switch `auto_h(digits)` with `gkey` into `tmp`, multiply by `pt`, accumulate into `u`.
                 let mut tmp = self.ring.zero_qp(sh, lvl, n_sp);
                 self.ring.ks_acc_rkey(digits.as_ref().unwrap(), sh, (h, 0), |_| Some(gkey), &mut tmp);
                 for comp in 0..2 {
@@ -977,43 +1420,63 @@ impl<'r> CkksEngine<'r> {
                 }
             }
         }
-        let _ = sc;
         let [u0, u1] = u;
         let b = self.ring.mod_down(u0, sh, 1, &lay.specials);
         let a = self.ring.mod_down(u1, sh, 1, &lay.specials);
         let max_k_l1 = (0..k)
             .map(|c| kernels[c * taps..(c + 1) * taps].iter().map(|v| v.abs()).sum::<f64>())
-            .fold(0.0f64, f64::max)
-            .max(1.0);
+            .fold(0.0f64, f64::max);
         let ks_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
+        let n_f = self.ring.n as f64;
+        let ks_slot = n_f * self.phi_inf * (1.0 + x.s_can_bound);
+        let pt_slot_round = (taps as f64) * 0.5 * n_f * self.phi_inf * (x.scale * x.slot_msg_bound + x.slot_err_bound);
+        let raw_slot_err = max_k_l1 * q_div * (x.slot_err_bound + ks_slot) + pt_slot_round + ks_slot;
         let raw = CkksChannelCt {
             ct: RVecCt { k, b, a, seed_a: None },
             seq_len: x.seq_len,
-            scale: x.scale * q_top,
-            err_bound: max_k_l1 * q_top * self.ring.mul_factor() * (x.err_bound + ks_err),
+            scale: x.scale * q_div,
+            slot_msg_bound: x.slot_msg_bound * max_k_l1,
+            slot_err_bound: raw_slot_err,
+            err_bound: self.phi_inv_inf * raw_slot_err + ks_err,
+            s_can_bound: x.s_can_bound,
         };
-        self.rescale(&raw)
+        self.rescale_limbs(&raw, k_drop)
     }
 
     /// Elementwise token-wise bilinear gate `u (x) v` (`(X W_1) ⊙ (X W_2)`) across all `k` channels and
-    /// all `9 n` token slots simultaneously: tensor `(d0, d1, d2)` -> 30-bit relinearization -> `rescale`.
-    pub fn bilinear_gate(&self, u: &CkksChannelCt, v: &CkksChannelCt, keys: &CkksServerKeys) -> CkksChannelCt {
+    /// all `9 n` token slots simultaneously with `k_drop`-limb rescaling (`1` for 30-bit, `2` for 60-bit).
+    pub fn bilinear_gate_limbs(
+        &self,
+        u: &CkksChannelCt,
+        v: &CkksChannelCt,
+        keys: &CkksServerKeys,
+        k_drop: usize,
+    ) -> CkksChannelCt {
+        self.check_modulus_budget(u).expect("bilinear_gate left operand overflowed Q / 2");
+        self.check_modulus_budget(v).expect("bilinear_gate right operand overflowed Q / 2");
         let lvl = u.level().min(v.level());
-        assert!(u.ct.k == v.ct.k && lvl >= 2);
+        assert!(u.ct.k == v.ct.k && k_drop >= 1 && lvl > k_drop);
         let (k, rl) = (u.ct.k, self.ring.rlen());
         let sh = Shape::RVec(k);
-        let mut d0 = vec![vec![0u64; k * rl]; lvl];
-        let mut d1 = vec![vec![0u64; k * rl]; lvl];
-        let mut d2 = vec![vec![0u64; k * rl]; lvl];
-        for j in 0..lvl {
+        let triples: Vec<(Vec<u64>, Vec<u64>, Vec<u64>)> = par_map(lvl, |j| {
             let pr = &self.ring.pr[j];
+            let mut dj0 = vec![0u64; k * rl];
+            let mut dj1 = vec![0u64; k * rl];
+            let mut dj2 = vec![0u64; k * rl];
             for i in 0..k * rl {
                 let (b1, a1, b2, a2) = (u.ct.b[j][i], u.ct.a[j][i], v.ct.b[j][i], v.ct.a[j][i]);
-                d0[j][i] = pr.ctx().mul(b1, b2);
+                dj0[i] = pr.ctx().mul(b1, b2);
                 let c1 = pr.ctx().mul(b1, a2) + pr.ctx().mul(a1, b2);
-                d1[j][i] = if c1 >= pr.p { c1 - pr.p } else { c1 };
-                d2[j][i] = pr.ctx().mul(a1, a2);
+                dj1[i] = if c1 >= pr.p { c1 - pr.p } else { c1 };
+                dj2[i] = pr.ctx().mul(a1, a2);
             }
+            (dj0, dj1, dj2)
+        });
+        let (mut d0, mut d1, mut d2) = (Vec::with_capacity(lvl), Vec::with_capacity(lvl), Vec::with_capacity(lvl));
+        for (x0, x1, x2) in triples {
+            d0.push(x0);
+            d1.push(x1);
+            d2.push(x2);
         }
         let digits = self.ring.mod_up(&d2, sh, &keys.layout);
         let mut acc = self.ring.zero_qp(sh, lvl, keys.layout.specials.len());
@@ -1023,60 +1486,179 @@ impl<'r> CkksEngine<'r> {
         let ks1 = self.ring.mod_down(u1, sh, 1, &keys.layout.specials);
         for j in 0..lvl {
             let pr = &self.ring.pr[j];
-            for i in 0..k * rl {
+            par_chunks_mut(&mut d0[j], 1 << 14, |cidx, ch| {
+                let off = cidx << 14;
+                for (t, dst) in ch.iter_mut().enumerate() {
+                    let s0 = *dst + ks0[j][off + t];
+                    *dst = if s0 >= pr.p { s0 - pr.p } else { s0 };
+                }
+            });
+            par_chunks_mut(&mut d1[j], 1 << 14, |cidx, ch| {
+                let off = cidx << 14;
+                for (t, dst) in ch.iter_mut().enumerate() {
+                    let s1 = *dst + ks1[j][off + t];
+                    *dst = if s1 >= pr.p { s1 - pr.p } else { s1 };
+                }
+            });
+        }
+        let s_can = u.s_can_bound.max(v.s_can_bound);
+        let ks_coeff_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
+        let ks_slot_err = (self.ring.n as f64) * self.phi_inf * (1.0 + s_can);
+        // Exact canonical homomorphism (`tau(a * b) = tau(a) ⊙ tau(b)`, factor = 1.0!):
+        let raw_slot_err = (u.scale * u.slot_msg_bound) * v.slot_err_bound
+            + (v.scale * v.slot_msg_bound) * u.slot_err_bound
+            + u.slot_err_bound * v.slot_err_bound
+            + ks_slot_err;
+        let c_fac = self.can_coeff_factor();
+        let coeff_direct = c_fac * ((u.scale * u.slot_msg_bound) * v.err_bound + (v.scale * v.slot_msg_bound) * u.err_bound)
+            + self.ring.mul_factor() * u.err_bound * v.err_bound
+            + ks_coeff_err;
+        let raw = CkksChannelCt {
+            ct: RVecCt { k, b: d0, a: d1, seed_a: None },
+            seq_len: u.seq_len.min(v.seq_len),
+            scale: u.scale * v.scale,
+            slot_msg_bound: u.slot_msg_bound * v.slot_msg_bound,
+            slot_err_bound: raw_slot_err,
+            err_bound: coeff_direct.min(self.phi_inv_inf * raw_slot_err),
+            s_can_bound: s_can,
+        };
+        self.rescale_limbs(&raw, k_drop)
+    }
+
+    /// Elementwise token-wise bilinear gate `u (x) v` (`(X W_1) ⊙ (X W_2)`) across all `k` channels and
+    /// all `9 n` token slots simultaneously: tensor `(d0, d1, d2)` -> 30-bit relinearization -> `rescale`.
+    pub fn bilinear_gate(&self, u: &CkksChannelCt, v: &CkksChannelCt, keys: &CkksServerKeys) -> CkksChannelCt {
+        self.bilinear_gate_limbs(u, v, keys, 1)
+    }
+
+    /// MOAI-style (`ePrint 2025/991`) rotation-free cross-channel inner product `sum_{c=0}^{k-1} u_c ⊙ v_c`
+    /// producing `1` channel ciphertext across all `9 n` token slots simultaneously, hoisting BOTH
+    /// `u128` lazy accumulation AND relinearization (`1` single `ModUp + ks_acc + ModDown` instead of `k`,
+    /// and **ZERO** slot rotations!).
+    pub fn inner_product_hoisted_limbs(
+        &self,
+        u: &CkksChannelCt,
+        v: &CkksChannelCt,
+        keys: &CkksServerKeys,
+        k_drop: usize,
+    ) -> CkksChannelCt {
+        self.check_modulus_budget(u).expect("inner_product_hoisted left operand overflowed Q / 2");
+        self.check_modulus_budget(v).expect("inner_product_hoisted right operand overflowed Q / 2");
+        let lvl = u.level().min(v.level());
+        let k = u.ct.k;
+        assert!(k >= 1 && v.ct.k == k && k_drop >= 1 && lvl > k_drop);
+        let rl = self.ring.rlen();
+        let sh = Shape::RVec(1);
+        let triples: Vec<(Vec<u64>, Vec<u64>, Vec<u64>)> = par_map(lvl, |j| {
+            let pr = &self.ring.pr[j];
+            let mut dj0 = vec![0u64; rl];
+            let mut dj1 = vec![0u64; rl];
+            let mut dj2 = vec![0u64; rl];
+            for i in 0..rl {
+                let (mut s0, mut s1, mut s2) = (0u128, 0u128, 0u128);
+                for c in 0..k {
+                    let idx = c * rl + i;
+                    let (b1, a1) = (u.ct.b[j][idx] as u128, u.ct.a[j][idx] as u128);
+                    let (b2, a2) = (v.ct.b[j][idx] as u128, v.ct.a[j][idx] as u128);
+                    s0 += b1 * b2;
+                    s1 += b1 * a2 + a1 * b2;
+                    s2 += a1 * a2;
+                }
+                dj0[i] = pr.ctx().redc(s0);
+                dj1[i] = pr.ctx().redc(s1);
+                dj2[i] = pr.ctx().redc(s2);
+            }
+            (dj0, dj1, dj2)
+        });
+        let (mut d0, mut d1, mut d2) = (Vec::with_capacity(lvl), Vec::with_capacity(lvl), Vec::with_capacity(lvl));
+        for (x0, x1, x2) in triples {
+            d0.push(x0);
+            d1.push(x1);
+            d2.push(x2);
+        }
+        let digits = self.ring.mod_up(&d2, sh, &keys.layout);
+        let mut acc = self.ring.zero_qp(sh, lvl, keys.layout.specials.len());
+        self.ring.ks_acc_rkey(&digits, sh, (1, 0), |_| Some(&keys.relin), &mut acc);
+        let [u0, u1] = acc;
+        let ks0 = self.ring.mod_down(u0, sh, 1, &keys.layout.specials);
+        let ks1 = self.ring.mod_down(u1, sh, 1, &keys.layout.specials);
+        for j in 0..lvl {
+            let pr = &self.ring.pr[j];
+            for i in 0..rl {
                 let s0 = d0[j][i] + ks0[j][i];
                 d0[j][i] = if s0 >= pr.p { s0 - pr.p } else { s0 };
                 let s1 = d1[j][i] + ks1[j][i];
                 d1[j][i] = if s1 >= pr.p { s1 - pr.p } else { s1 };
             }
         }
-        let ks_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
+        let s_can = u.s_can_bound.max(v.s_can_bound);
+        let ks_coeff_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
+        let ks_slot_err = (self.ring.n as f64) * self.phi_inf * (1.0 + s_can);
+        let kf = k as f64;
+        let raw_slot_err = kf
+            * ((u.scale * u.slot_msg_bound) * v.slot_err_bound
+                + (v.scale * v.slot_msg_bound) * u.slot_err_bound
+                + u.slot_err_bound * v.slot_err_bound)
+            + ks_slot_err;
+        let c_fac = self.can_coeff_factor();
+        let coeff_direct = kf * c_fac * ((u.scale * u.slot_msg_bound) * v.err_bound + (v.scale * v.slot_msg_bound) * u.err_bound)
+            + kf * self.ring.mul_factor() * u.err_bound * v.err_bound
+            + ks_coeff_err;
         let raw = CkksChannelCt {
-            ct: RVecCt { k, b: d0, a: d1, seed_a: None },
+            ct: RVecCt { k: 1, b: d0, a: d1, seed_a: None },
             seq_len: u.seq_len.min(v.seq_len),
             scale: u.scale * v.scale,
-            err_bound: self.ring.mul_factor() * (u.scale * v.err_bound + v.scale * u.err_bound) + ks_err,
+            slot_msg_bound: kf * u.slot_msg_bound * v.slot_msg_bound,
+            slot_err_bound: raw_slot_err,
+            err_bound: coeff_direct.min(self.phi_inv_inf * raw_slot_err),
+            s_can_bound: s_can,
         };
-        self.rescale(&raw)
+        self.rescale_limbs(&raw, k_drop)
     }
 
     /// Encrypted `ct x ct` matrix product `Y = X * W_enc` (`X`: `k` channels, `W_enc`: `k * n_out`
     /// constant-slot ciphertexts laid out `[kk * n_out + j]`) with **hoisted relinearization** (only
-    /// `n_out` relinearizations instead of `k * n_out`) + one `rescale`. Composes two stages directly
-    /// for encrypted low-rank LoRA `((X A) B)`!
+    /// `n_out` relinearizations instead of `k * n_out`), lazy `u128` accumulation (`1` `redc` per `k` sum!),
+    /// and one `rescale`. Composes two stages directly for encrypted low-rank LoRA `((X A) B)`!
     pub fn ct_ct_matmul(&self, x: &CkksChannelCt, w_enc: &CkksChannelCt, n_out: usize, keys: &CkksServerKeys) -> CkksChannelCt {
+        self.check_modulus_budget(x).expect("ct_ct_matmul left operand overflowed Q / 2");
+        self.check_modulus_budget(w_enc).expect("ct_ct_matmul right operand overflowed Q / 2");
         let k = x.ct.k;
         let lvl = x.level().min(w_enc.level());
         assert!(w_enc.ct.k == k * n_out && lvl >= 2);
         let rl = self.ring.rlen();
         let sh = Shape::RVec(n_out);
+        let triples: Vec<(usize, usize, Vec<u64>, Vec<u64>, Vec<u64>)> = par_map(lvl * n_out, |jo| {
+            let (j, o) = (jo / n_out, jo % n_out);
+            let pr = &self.ring.pr[j];
+            let mut r0 = vec![0u64; rl];
+            let mut r1 = vec![0u64; rl];
+            let mut r2 = vec![0u64; rl];
+            for i in 0..rl {
+                let (mut s0, mut s1, mut s2) = (0u128, 0u128, 0u128);
+                for kk in 0..k {
+                    let x_idx = kk * rl + i;
+                    let w_idx = (kk * n_out + o) * rl + i;
+                    let (xb, xa) = (x.ct.b[j][x_idx] as u128, x.ct.a[j][x_idx] as u128);
+                    let (wb, wa) = (w_enc.ct.b[j][w_idx] as u128, w_enc.ct.a[j][w_idx] as u128);
+                    s0 += xb * wb;
+                    s1 += xb * wa + xa * wb;
+                    s2 += xa * wa;
+                }
+                r0[i] = pr.ctx().redc(s0);
+                r1[i] = pr.ctx().redc(s1);
+                r2[i] = pr.ctx().redc(s2);
+            }
+            (j, o, r0, r1, r2)
+        });
         let mut d0 = vec![vec![0u64; n_out * rl]; lvl];
         let mut d1 = vec![vec![0u64; n_out * rl]; lvl];
         let mut d2 = vec![vec![0u64; n_out * rl]; lvl];
-        for j in 0..lvl {
-            let pr = &self.ring.pr[j];
-            for o in 0..n_out {
-                let dst_off = o * rl;
-                for kk in 0..k {
-                    let x_off = kk * rl;
-                    let w_off = (kk * n_out + o) * rl;
-                    for i in 0..rl {
-                        let (xb, xa) = (x.ct.b[j][x_off + i], x.ct.a[j][x_off + i]);
-                        let (wb, wa) = (w_enc.ct.b[j][w_off + i], w_enc.ct.a[j][w_off + i]);
-                        let p0 = pr.ctx().mul(xb, wb);
-                        let p1a = pr.ctx().mul(xb, wa);
-                        let p1b = pr.ctx().mul(xa, wb);
-                        let p1 = if p1a + p1b >= pr.p { p1a + p1b - pr.p } else { p1a + p1b };
-                        let p2 = pr.ctx().mul(xa, wa);
-                        let s0 = d0[j][dst_off + i] + p0;
-                        d0[j][dst_off + i] = if s0 >= pr.p { s0 - pr.p } else { s0 };
-                        let s1 = d1[j][dst_off + i] + p1;
-                        d1[j][dst_off + i] = if s1 >= pr.p { s1 - pr.p } else { s1 };
-                        let s2 = d2[j][dst_off + i] + p2;
-                        d2[j][dst_off + i] = if s2 >= pr.p { s2 - pr.p } else { s2 };
-                    }
-                }
-            }
+        for (j, o, r0, r1, r2) in triples {
+            let dst = o * rl..(o + 1) * rl;
+            d0[j][dst.clone()].copy_from_slice(&r0);
+            d1[j][dst.clone()].copy_from_slice(&r1);
+            d2[j][dst].copy_from_slice(&r2);
         }
         let digits = self.ring.mod_up(&d2, sh, &keys.layout);
         let mut acc = self.ring.zero_qp(sh, lvl, keys.layout.specials.len());
@@ -1093,12 +1675,27 @@ impl<'r> CkksEngine<'r> {
                 d1[j][i] = if s1 >= pr.p { s1 - pr.p } else { s1 };
             }
         }
-        let ks_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
+        let s_can = x.s_can_bound.max(w_enc.s_can_bound);
+        let ks_coeff_err = 2f64.powf(self.ring.ks_bound(&keys.relin, lvl, 1, 1));
+        let ks_slot_err = (self.ring.n as f64) * self.phi_inf * (1.0 + s_can);
+        let kf = k as f64;
+        let raw_slot_err = kf
+            * ((x.scale * x.slot_msg_bound) * w_enc.slot_err_bound
+                + (w_enc.scale * w_enc.slot_msg_bound) * x.slot_err_bound
+                + x.slot_err_bound * w_enc.slot_err_bound)
+            + ks_slot_err;
+        let c_fac = self.can_coeff_factor();
+        let coeff_direct = kf * c_fac * ((x.scale * x.slot_msg_bound) * w_enc.err_bound + (w_enc.scale * w_enc.slot_msg_bound) * x.err_bound)
+            + kf * self.ring.mul_factor() * x.err_bound * w_enc.err_bound
+            + ks_coeff_err;
         let raw = CkksChannelCt {
             ct: RVecCt { k: n_out, b: d0, a: d1, seed_a: None },
             seq_len: x.seq_len,
             scale: x.scale * w_enc.scale,
-            err_bound: (k as f64) * self.ring.mul_factor() * (x.scale * w_enc.err_bound + w_enc.scale * x.err_bound) + ks_err,
+            slot_msg_bound: kf * x.slot_msg_bound * w_enc.slot_msg_bound,
+            slot_err_bound: raw_slot_err,
+            err_bound: coeff_direct.min(self.phi_inv_inf * raw_slot_err),
+            s_can_bound: s_can,
         };
         self.rescale(&raw)
     }
@@ -1124,28 +1721,59 @@ impl<'r> CkksEngine<'r> {
         self.encrypt_channels(sk, &slots, rows * cols, self.enc.seq_cap(), scale, lvl, seeds)
     }
 
-    /// Residual addition `x + y` (aligning levels by dropping top limbs when scales match closely).
-    pub fn add_channels(&self, x: &CkksChannelCt, y: &CkksChannelCt) -> CkksChannelCt {
-        assert_eq!(x.ct.k, y.ct.k);
+    /// Fallible residual addition `x + y`: rejects mismatched channel counts, mismatched fixed-point scales
+    /// (`|x.scale - y.scale| > 2%` of `max`), or target-level `Q_min / 2` overflow!
+    pub fn try_add_channels(&self, x: &CkksChannelCt, y: &CkksChannelCt) -> Result<CkksChannelCt, String> {
+        if x.ct.k != y.ct.k {
+            return Err(format!("add_channels channel mismatch: {} vs {}", x.ct.k, y.ct.k));
+        }
+        self.check_modulus_budget(x)?;
+        self.check_modulus_budget(y)?;
+        let max_scale = x.scale.max(y.scale);
+        let scale_diff = (x.scale - y.scale).abs();
+        if scale_diff > 0.02 * max_scale {
+            return Err(format!(
+                "add_channels scale mismatch: x.scale = {:.4e} vs y.scale = {:.4e} (diff {:.2}%)",
+                x.scale,
+                y.scale,
+                100.0 * scale_diff / max_scale
+            ));
+        }
         let lvl = x.level().min(y.level());
         let rl = self.ring.rlen();
-        let mut b = vec![vec![0u64; x.ct.k * rl]; lvl];
-        let mut a = vec![vec![0u64; x.ct.k * rl]; lvl];
-        for j in 0..lvl {
+        let pairs: Vec<(Vec<u64>, Vec<u64>)> = par_map(lvl, |j| {
             let pr = &self.ring.pr[j];
+            let mut bj = vec![0u64; x.ct.k * rl];
+            let mut aj = vec![0u64; x.ct.k * rl];
             for i in 0..x.ct.k * rl {
                 let sb = x.ct.b[j][i] + y.ct.b[j][i];
-                b[j][i] = if sb >= pr.p { sb - pr.p } else { sb };
+                bj[i] = if sb >= pr.p { sb - pr.p } else { sb };
                 let sa = x.ct.a[j][i] + y.ct.a[j][i];
-                a[j][i] = if sa >= pr.p { sa - pr.p } else { sa };
+                aj[i] = if sa >= pr.p { sa - pr.p } else { sa };
             }
-        }
-        CkksChannelCt {
+            (bj, aj)
+        });
+        let (b, a): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        let avg_scale = 0.5 * (x.scale + y.scale);
+        let drift_slot = 0.5 * scale_diff * (x.slot_msg_bound + y.slot_msg_bound);
+        let drift_err = self.phi_inv_inf * drift_slot;
+        let slot_err = x.slot_err_bound + y.slot_err_bound + drift_slot;
+        let out = CkksChannelCt {
             ct: RVecCt { k: x.ct.k, b, a, seed_a: None },
             seq_len: x.seq_len.min(y.seq_len),
-            scale: 0.5 * (x.scale + y.scale),
-            err_bound: x.err_bound + y.err_bound,
-        }
+            scale: avg_scale,
+            slot_msg_bound: x.slot_msg_bound + y.slot_msg_bound,
+            slot_err_bound: slot_err,
+            err_bound: (x.err_bound + y.err_bound + drift_err).min(self.phi_inv_inf * slot_err),
+            s_can_bound: x.s_can_bound.max(y.s_can_bound),
+        };
+        self.check_modulus_budget(&out)?;
+        Ok(out)
+    }
+
+    /// Residual addition `x + y` (aligning levels by dropping top limbs when scales match closely).
+    pub fn add_channels(&self, x: &CkksChannelCt, y: &CkksChannelCt) -> CkksChannelCt {
+        self.try_add_channels(x, y).expect("add_channels failed scale or modulus budget check")
     }
 }
 
@@ -1314,7 +1942,7 @@ mod tests {
                 }
             }
         }
-        // Tooth: support exceeding `n - taps + 1` is rejected before wraparound.
+        // Falsifier: support exceeding `n - taps + 1` is rejected before wraparound.
         assert!(fhe.causal_conv_channel_coeff(&xo, &kernels, taps, n - taps + 2).is_err());
     }
 
@@ -1479,5 +2107,61 @@ mod tests {
             max_err = max_err.max((dec[p] - u * v).abs());
         }
         assert!(max_err < 1e-3, "n=1024 bilinear gate max_err = {max_err}");
+    }
+
+    #[test]
+    fn ckks_engine_rejects_scale_mismatch_modulus_overflow_and_bounds_large_messages() {
+        use crate::c127_ctct_lora::Chain;
+        let n = 16;
+        let chain = Chain::rns30(n, 5, 2);
+        let ring = C127Ring::with_chain(n, &chain);
+        let eng = CkksEngine::new(&ring);
+        let seeds = SeedSource::FixedForBenchmark(b"ckks30-budget-falsifiers");
+        let sk = SecretKey::keygen_with_tag(&ring, 4242, &seeds);
+        let keys = CkksServerKeys::gen(&ring, &sk, 2, &seeds);
+        let sc = eng.enc.slot_count();
+        let scale0 = eng.default_scale();
+
+        // 1. Adding an unrescaled (`Delta * w_quant`) ciphertext to a `Delta` ciphertext is rejected!
+        let x: Vec<f64> = (0..2 * sc).map(|i| ((i as f64 * 0.21).cos()) * 0.7).collect();
+        let ct_x = eng.encrypt_channels(&sk, &x, 2, eng.enc.seq_cap(), scale0, 5, &seeds);
+        let w: Vec<i8> = vec![64, -32, 16, 48];
+        let ct_unrescaled = eng.matmul_plain(&ct_x, &w, 2, 128.0, false);
+        assert!(
+            eng.try_add_channels(&ct_x, &ct_unrescaled).is_err(),
+            "try_add_channels must reject 128x scale mismatch"
+        );
+
+        // 2. Dropping levels below the active scale + noise budget (`lvl = 1`, `Q_1 ~ 2^30`, while `ct_unrescaled`
+        //    sits at `scale = 128 * 2^30 ~ 2^37`) is caught by `check_modulus_budget`!
+        let mut forged = ct_unrescaled.clone();
+        forged.ct.b.truncate(1);
+        forged.ct.a.truncate(1);
+        assert!(eng.check_modulus_budget(&forged).is_err(), "modulus wrap must be rejected");
+        assert!(eng.try_decrypt_channels(&sk, &forged).is_err(), "decrypt must refuse wrapped ct");
+
+        // 3. Large-amplitude (`|m| = 8.0 > 1.0`) and zero-amplitude (`m = 0`) bilinear gate error bounds stay sound!
+        let big: Vec<f64> = (0..sc).map(|i| if i % 2 == 0 { 8.0 } else { -7.5 }).collect();
+        let zero = vec![0.0f64; sc];
+        let ct_big = eng.encrypt_channels(&sk, &big, 1, eng.enc.seq_cap(), scale0, 5, &seeds);
+        let ct_zero = eng.encrypt_channels(&sk, &zero, 1, eng.enc.seq_cap(), scale0, 5, &seeds);
+        let ct_sq = eng.bilinear_gate(&ct_big, &ct_big, &keys);
+        let raw_sq = eng.try_decrypt_raw_channel_coeffs(&sk, &ct_sq).unwrap();
+        let want_sq: Vec<f64> = big.iter().map(|v| v * v).collect();
+        let want_coef = eng.enc.encode(&want_sq, ct_sq.scale);
+        let max_coef_err = raw_sq[0]
+            .iter()
+            .zip(&want_coef)
+            .map(|(&g, &w)| (g - w as f64).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_coef_err <= ct_sq.err_bound,
+            "large-message coeff error {max_coef_err:.1} exceeded tracked bound {:.1}",
+            ct_sq.err_bound
+        );
+        let ct_zz = eng.bilinear_gate(&ct_zero, &ct_zero, &keys);
+        let raw_zz = eng.try_decrypt_raw_channel_coeffs(&sk, &ct_zz).unwrap();
+        let max_zz = raw_zz[0].iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        assert!(max_zz <= ct_zz.err_bound, "zero-message error {max_zz:.1} exceeded bound {:.1}", ct_zz.err_bound);
     }
 }

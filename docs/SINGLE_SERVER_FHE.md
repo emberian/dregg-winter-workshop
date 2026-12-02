@@ -1,0 +1,69 @@
+# Single-Server Non-Interactive Matrix-FHE (`C_127^(7)` 30-Bit RNS-CKKS)
+
+`crates/dark-pouw/src/single_server_fhe.rs` implements **zero-committee, zero-round-trip multi-layer encrypted transformer execution** on a single untrusted server over the Gaussian-period ring
+`R = Z[X, W] / (X^n + 1, O_W)` (`O_W = C_127^(7)`, `deg(O_W) = 18`, `N_RLWE = 18 n`) using hardware-native 30-bit RNS primes (`p_j < 2^30`, `p_j = 1 mod 127 * 2n`).
+
+---
+
+## 1. Why Single-Server Leveled Matrix-FHE Works Without Degree-2M Exact Bootstrapping
+
+Earlier exact-integer BFV/BGV explorations hit a hard wall on deep nonlinear circuits because exact digit-retain bootstrapping modulo a multi-bit plaintext modulus requires a degree-`2,064,385` Hermite interpolation polynomial. Following **Terrazzo** (`ePrint 2026/1870`, Gentry–Lee Matrix-FHE with slice-tiled execution and expansion-free plaintexts), **MOAI** (`ePrint 2025/991`, consistent column/channel packing and rotation-free inner-product reductions), and **THEMIS/Sylph** (`ePrint 2026/2264`, exact integer GEMM over ciphertext coefficients):
+
+1. **Zero-Rotation, Zero-Limb Plaintext-Weight GEMMs (`coeff_gemm_residues`):**
+   - Each channel ciphertext packs `9 n` real token slots (`18` independent sequences of length `n / 2`; at `n = 1024`, `9,216` tokens per pass).
+   - Because RLWE decryption `(b, a) -> b + a s` is `Z`-linear, multiplying `k` channel ciphertexts by a quantized `int8` matrix `W` (`k x n_out`) executes as one single-limb 32-bit integer GEMM per active 30-bit RNS prime (`0` key switches, `0` slot rotations, `0` ring expansion, and **`0` RNS limbs consumed** on `W_1, W_2, W_Q, W_K, W_V`).
+2. **2-Limb-Per-Layer Scale-Grafted Gated FFN / Bilinear SwiGLU (`eval_ffn_layer`):**
+   - `U = X W_1 + b_1` and `V = X W_2 + b_2` remain at `scale = Delta * w_quant` (`0` `ModDown`s).
+   - Token-wise Hadamard gating `G = U ⊙ V` runs one `R`-sized `s^2` relinearization and drops `k_drop` primes (`1` 30-bit limb in `Standard128Fast30`, `2` limbs in `Standard128Flooded60`), landing at elevated intermediate scale `~ Delta * w_quant^2` (giving `w_quant^2 ~ 9,216x` finer intermediate rounding precision than rescaling `U, V` early).
+   - Down-projection `G W_out` multiplies by the scale-grafting integer `s_int = round((Delta * q_div) / (G.scale * w_quant))` before dropping `k_drop` limbs, locking the output scale back onto `Delta` so residual addition `Enc(H W_out + b_out) + Enc(X)` accumulates **zero cross-layer scale drift** across consecutive layers with **zero client interaction**.
+3. **MOAI-Style Rotation-Free Cross-Channel Attention Inner Products (`eval_causal_attn_layer`):**
+   - Causal sequence shifts `X -> X^{5^{-tau}}` execute via zero-level Galois key switches (`0` data limbs consumed).
+   - Cross-channel dot products `S^{(tau)} = sum_{c=0}^{d_head - 1} Q_c ⊙ K^{(tau)}_c` and value aggregations `sum_{tau} S^{(tau)} ⊙ V^{(tau)}_c` sum in 128-bit registers across channels/offsets *before* a single hoisted relinearization + `ModDown`, requiring **zero slot rotations** for inner-product reductions (`3 * k_drop` limbs per attention sub-layer; `5 * k_drop` limbs per full Attention + Gated-FFN layer).
+4. **Non-Ping-Ponging Deterministic Canonical-Norm Budget Tracking (`CkksChannelCt`):**
+   - Using the exact Gaussian-period embedding bounds `||Phi||_inf = 42.8155` and `||Phi^{-1}||_inf = 1.04001`, plus the exact canonical norm `||tau(sk.s)||_{slot, inf}` certified at keygen, `CkksEngine` tracks `slot_err_bound` natively in canonical slot space (`tau(a * b) = tau(a) ⊙ tau(b)` with factor `1.0`) and checks `total_coeff_bound < Q_lvl / 2` before every rescale and decryption.
+
+---
+
+## 2. `IND-CPA^D` Security at the Client Output Boundary (`ePrint 2020/1533`)
+
+Raw approximate CKKS decryption `(Delta * m + e_eval) / Delta` is **not** `IND-CPA^D` secure: in `R = Z[X, W]/(X^n + 1, O_W)` where `q_0 = 1 mod 127 * 2n` splits `R` into `18 n` linear evaluation points, a **single** unrounded decryption of a known plaintext recovers `e_eval` bit-for-bit and recovers `100%` of `sk.s` via pointwise NTT division `(fwd_r(round(dec * scale)) - b[0]) * a[0]^{-1} mod q_0` (demonstrated live in `c127_bootstrap::tests::unrounded_decrypt_coeffs_leaks_full_secret_key_in_one_query_while_indcpad_blocks_it` and `single_server_fhe::tests::negative_unrounded_channel_decrypt_leaks_secret_key_projection_while_flooded60_and_grid_block_it`).
+
+`single_server_fhe.rs` closes this channel with three explicit `IndCpaDBoundary` modes:
+
+| Boundary Policy | Mechanism | Target Regime |
+| --- | --- | --- |
+| **`OneShotEphemeral`** | Only accepted by `EphemeralSessionClient::decrypt_once_indcpad(self, ...)` (moves `self` by value, rejects sessions that encrypted `> 1` input, and immediately volatile-zeroizes `sk.s` & `sk.s_eval` via `Drop`); statically rejected on borrowed `&SecretKey` decryptors | Single-client / single-batch private inference (`Standard128Fast30`, `Delta ~ 2^30`) where the session key is never reused |
+| **`NoiseFlooding { stat_sec_bits }`** | Uses strictly **client-computed** `ClientChannelBudget` (`compute_circuit_budget`, ignoring all server-returned ciphertext metadata), reconstructs exact 512-bit integers `c_int` via Garner CRT (`BigSigned8`), and adds exact integer Karney dyadic discrete-Gaussian noise `D_{Z, 2^m}` (`2^m >= 2^(stat_sec_bits / 2) * client_err_bound`) **over `Z` before `f64` conversion** (eliminating `>53`-bit IEEE-754 mantissa truncation leaks) | Multi-query / shared-key outputs (`Standard128Flooded60`, double-limb `Delta ~ 2^60` over pure 30-bit primes) |
+| **`QuantizedGrid { step }`** | Validates canonical RNS residues `< p_j` and expected `(channels, level)`, verifies `client_budget.slot_err_bound / expected_scale < 0.25 * step` purely from client circuit bounds, and rounds onto `k * step` | Discrete / quantized logit or classification outputs with certified worst-case rounding margin |
+
+---
+
+## 3. `[Measured]` 32-Core CPU Benchmarks (`Standard128`: `130.5`-Bit Classical Core-SVP)
+
+Measured via `cargo run --release --example single_server_fhe_bench` on a 32-core AMD EPYC host (32 worker threads, background load average `8.4–9.4`; every run clears **`130.5`-bit classical / `118.5`-bit quantum Core-SVP** at `n = 1024`, `N_RLWE = 18,432`, `13` x 30-bit primes, `log2(Q P) = 389.9` bits, verified with `spikes/compact_mlwe_lwe_estimate.py`):
+
+| Benchmark Suite (`0` Custodians, `0` Client RTTs) | Active Tokens |Dims (`d_model / d_ff`) | RNS Limbs (`in -> out`) | Server Total (`ms/tok`) | Upload / EVK / Download | Empirical Err / Headroom | Accuracy vs. Quantized Plaintext |
+| --- | ---: | --- | :---: | ---: | --- | --- | --- |
+| **1. `4`-Layer Gated-FFN / Bilinear-SwiGLU** (`Standard128Fast30`, `OneShotEphemeral`) | `9,216` (`18 x 512`) | `64 / 128` | `11 -> 3` (`-8` of `11+2`) | **`9.59–11.01 s`** (**`1.04–1.19 ms/tok`**) | `47.25` / `9.43` / `27.00 MiB` | `15.61b` / **`60.80b`** (`58.43b` worst-case) | `max_err = 4.18e-4`, `rel_l2 = 3.16e-4`, **`cos = 0.999999969`** |
+| **2. `2`-Layer Causal-Attn (`W=4`) + Gated-FFN** (`Standard128Fast30`, MOAI `0`-rot dots) | `9,162` (`18 x 509`) | `32 / 64` (`d_h = 16`) | `12 -> 2` (`-10` of `12+1`) | **`13.80 s`** (**`1.51 ms/tok`**) | `25.31` / `41.13` / `9.00 MiB` | `13.35b` / **`31.40b`** (`0.25b` worst-case) | `max_err = 3.67e-4`, `rel_l2 = 3.25e-4`, **`cos = 0.999999963`** |
+| **3. `2`-Layer `60`-Bit Double-Limb + `32`b Flooding** (`Standard128Flooded60`, `sigma = 2^16 * B`) | `9,216` (`18 x 512`) | `64 / 128` | `11 -> 3` (`-8` of `11+2`) | **`6.32 s`** (**`0.69 ms/tok`**) | `47.25` / `9.43` / `27.00 MiB` | `13.62b` / **`31.55b`** (`29.70b` worst-case) | `max_err = 1.73e-3`, `rel_l2 = 2.10e-3`, **`cos = 0.999997806`** |
+
+Per-layer server latency shrinks monotonically as `ModDown` drops top RNS primes (e.g., Suite 1 on 32 threads: Layer 0 `3.70 s` at `lvl 11->9` -> Layer 1 `2.61 s` at `lvl 9->7` -> Layer 2 `1.88 s` at `lvl 7->5` -> Layer 3 `1.37 s` at `lvl 5->3`). Client encryption takes `74–144 ms` and client decryption takes `22–45 ms`.
+
+---
+
+## 4. Honest Architecture Comparison: Single-Server FHE vs. `DPW_NONLIN=0` vs. `DPW_NONLIN=1` 3PC
+
+| Dimension | Single-Server Matrix-FHE (`single_server_fhe.rs`) | `DPW_NONLIN=0` Sovereign (`0`-Committee) / Thin-Client (`3`-Custodian) | `DPW_NONLIN=1` Malicious 3PC (`Ext2(p61) x Ext2(m61)`) |
+| --- | --- | --- | --- |
+| **Trust Assumption** | **Zero committee (`1` untrusted server)**; confidentiality relies strictly on `>= 128`-bit RLWE (`N = 18,432`) | **Sovereign (`0`-committee):** `1` untrusted miner (`Settled` pre-decrypt), `0` custodians.<br>**Thin-client:** `<= 1` of `3` corrupt custodians (`ePrint 2025/1781` MPC rounding) | **Honest majority (`<= 1` of `3` corrupt custodians)**; if `2` of `3` collude, privacy is lost |
+| **Interactivity Between Layers** | **`0` client round-trips** across all provisioned layers; **`0` inter-server rounds** | **`1` round-trip per linear block** (sovereign client or 3-custodian `threshold_decrypt` evaluates exact nonlinearities locally) | **`0` client round-trips**, but **`109–179` inter-custodian network rounds/layer** (`3.19 GB` online on 27B Layer 0) |
+| **Nonlinearities Supported** | Degree-2 polynomial / bilinear SwiGLU & quadratic sliding-window attention; exact `RMSNorm` / `Softmax` or `> 8` layers requires bootstrapping (`ePrint 2026/1870`) | **Exact arbitrary nonlinearities** (`RMSNorm`, `SiLU`, full `Softmax`, Gated-DeltaNet, MTP sampling) in `fp32`/`bf16` | **Exact spline/protocol nonlinearities** (`RMSNorm`, guard-bucket `SiLU`, `8k` Softmax, parallel-prefix Gated-DeltaNet; `0/4` greedy mismatch on 64L 27B) |
+| **Throughput & Latency Regime** | **High-batch throughput** (`9,216` tokens packed/pass: `0.69–1.51 ms/tok` on 32c CPU for `d=32..64`, `2–4` layers); single-token latency equals full-batch latency (`6.3–13.8 s` CPU) | **Fastest single-sequence LLM inference**: `11.80 TOPS` GPU `PTQ1_0` / `9.92x` `M31` `LPN-PoUW`, full **64L Bonsai-27B in `13.19 s/tok`** on RX 6750 XT | **Full 64L 27B without client work**, `64.8 s` Layer-0 (48 tok) / `92.2 ms/tok` Gated-DeltaNet decode across 3 LAN/WAN procs |
+| **Active Verifiability** | Passive `IND-CPA` / `IND-CPA^D` privacy; active server misbehavior requires external SNARK/Freivalds over ring ciphertexts (not included here) | **Active pre-decrypt settlement (`< 2^-182` `p61*M61` / `< 2^-123` `LPN-PoUW`)** + on-chain `PTJ1` single-column fraud proofs | **Active `< 2^-121.97` `Ext2` SPDZ MACs** aborting before opening any corrupted wire |
+| **When to Choose** | Zero-trust single-server APIs, batched 2–4 layer encrypted adapters/classifiers/blocks where running a 3-party committee or per-layer client loop is unacceptable | Full-depth 27B+ frontier LLM inference when either the client has local CPU/RAM for activations (sovereign) or a 3-custodian threshold-decrypt bridge is available | Full-depth 27B+ non-interactive client sessions with exact nonlinearities and verifiable unlearning (`1,072 B` `ErasureReceipt`) under a 1-of-3 custodian committee |
+
+### Explicit Scope & Limitations of `single_server_fhe.rs`
+1. **Leveled depth ceiling (no server-side CKKS `EvalMod` bootstrap yet):** Without server-side `CtS -> EvalMod -> StC` bootstrapping (`ePrint 2026/1870`), depth is bounded by the initial RNS chain (`4` gated FFN layers or `2` full Attention+FFN layers at `n = 1024` `Standard128`, scaling to `8+` gated FFN layers at `n = 2048`, `N = 36,864`).
+2. **Polynomial activations & variance control:** Because exact `RMSNorm` division is not evaluated inside the leveled polynomial circuit, multi-layer blocks require residual-normalized (`1 / sqrt(d)`) weights and polynomial/bilinear gating (`(X W_1 + b_1) ⊙ (X W_2 + b_2)` and quadratic attention) so cleartext activation norms remain bounded across layers.
+3. **Passive server integrity:** Unlike `Dark-PoUW` (`Settled` + `PTJ1`) and `Ext2` 3PC (`MAC2`), leveled CKKS does not by itself authenticate server computation against a malicious server; if a malicious server mauls ciphertexts, `OneShotEphemeral` prevents multi-query adaptive probing and `Standard128Flooded60` smudges noise, so deployments requiring public computational integrity should pair linear projections with `proof_freivalds` commitments.

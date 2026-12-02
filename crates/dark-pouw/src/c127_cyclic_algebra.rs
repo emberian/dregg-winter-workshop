@@ -376,13 +376,13 @@ mod tests {
         // The map to `M_d(F_q)^4` is a bijection and turns the algebra product into four matrix products.
         assert_eq!(alg.from_matrices(&er, &orbits, &alg.matrices(&er, &orbits, &f)), f);
         assert_eq!(alg.mul_ppmm(&er, &orbits, &f, &g), fg);
-        // #tooth: listing each orbit against `tau` (`p_0, tau^-1 p_0, ...`) breaks multiplicativity.
+        // Falsifier: listing each orbit against `tau` (`p_0, tau^-1 p_0, ...`) breaks multiplicativity.
         let shifted: Vec<Vec<(usize, usize)>> = orbits
             .iter()
             .map(|o| (0..o.len()).map(|i| o[(o.len() - i) % o.len()]).collect::<Vec<_>>())
             .collect();
         assert_ne!(alg.mul_ppmm(&er, &shifted, &f, &g), fg, "orbit order must follow tau");
-        // #tooth: one perturbed matrix entry is caught.
+        // Falsifier: one perturbed matrix entry is caught.
         let mut mf = alg.matrices(&er, &orbits, &f);
         mf[2][5] = er.pr[0].ctx().to_mont((er.pr[0].ctx().from_mont(mf[2][5]) + 1) % q);
         assert_ne!(alg.from_matrices(&er, &orbits, &mf), f);
