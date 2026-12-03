@@ -1,0 +1,29 @@
+fun slice_k4(1 v0, 1 v1, 1 v2, 1 v3, 1 v4) {
+  var v5 = 0;
+  var v6 = 0;
+  var v7 = 0;
+  var v8 = 0;
+  var v9 = 0;
+  var v10 = 0;
+  var v11 = 0;
+  v6 = lds 1 v0;
+  v7 = lds 1 (v0 | 8);
+  @sha256((v0 | 16), 32, (v0 | 48), 32);
+  v8 = lds 1 (v0 | 48);
+  v9 = lds 1 (v0 | 56);
+  v10 = lds 1 (v0 | 64);
+  v11 = lds 1 (v0 | 72);
+  v5 = ((v6 ^ 3544463110728212848) | ((v7 ^ 32) | ((v8 ^ v1) | ((v9 ^ v2) | ((v10 ^ v3) | (v11 ^ v4))))));
+  return v5;
+}
+
+fun main() {
+  var base = @base;
+  var a0 = lds 1 (base + 80);
+  var a1 = lds 1 (base + 88);
+  var a2 = lds 1 (base + 96);
+  var a3 = lds 1 (base + 104);
+  var res = slice_k4(base, a0, a1, a2, a3);
+  st (base + 112), res;
+  return 0;
+}
