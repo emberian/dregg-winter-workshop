@@ -488,6 +488,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-circle-p256"
+version = "0.1.0"
+dependencies = [
+ "dsig-binfield",
+ "dsig-field",
+]
+
+[[package]]
 name = "dsig-compress"
 version = "0.1.0"
 dependencies = [

@@ -41,7 +41,7 @@ fn regions_vary(claims: &[ZkClaim], fills: &[Vec<u64>]) {
 fn claims_of(co: &impl ZkCoProver, layout: &Layout, words: &[u64]) -> Vec<ZkClaim> {
     let mut rng = XofRng::from_seed([9; 32]);
     let masks: Vec<Char2Mask> = co.mask_degrees(layout).iter().map(|d| Char2Mask::random(d, || ext(&mut rng))).collect();
-    let bits = ZkBits { layout, words };
+    let bits = ZkBits::new(layout, words, &[]);
     let (_, claims, _) = co.prove_zk(&bits, &masks, &mut rng, &mut BinTranscript::new(b"regions")).ok().expect("proves");
     claims
 }
