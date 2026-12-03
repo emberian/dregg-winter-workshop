@@ -41,7 +41,9 @@ use pinocchio::{
 use pinocchio_system::instructions::Transfer;
 
 use crate::channel;
+use crate::shielded_fba;
 use dreggference_wire::channel::ix as chan;
+use dreggference_wire::shielded_fba::ix as sfba;
 
 use crate::cpi::{
     close_pda_account, create_pda_account, ensure_account_size, err, is_token_2022_program,
@@ -68,6 +70,7 @@ pub fn process_instruction(
         chan::OPEN_CHANNEL => Some(5),
         chan::DISPUTE_CHANNEL_PROJECTION => Some(8),
         chan::SLASH_FROM_CHANNEL_DISPUTE => Some(13),
+        sfba::FREEZE_SHIELDED_FBA_BATCH => Some(8),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -123,6 +126,13 @@ pub fn process_instruction(
         chan::DISPUTE_CHANNEL_PROJECTION => channel::dispute(program_id, accounts, body),
         chan::SLASH_FROM_CHANNEL_DISPUTE => channel::slash(program_id, accounts, body),
         chan::RELEASE_CHANNEL_DISPUTE => channel::release(program_id, accounts, body),
+        sfba::FREEZE_SHIELDED_FBA_BATCH => shielded_fba::freeze(program_id, accounts, body),
+        sfba::CONSENT_SHIELDED_FBA_BATCH => shielded_fba::consent(program_id, accounts, body),
+        sfba::SETTLE_SHIELDED_FBA_BATCH => shielded_fba::settle(program_id, accounts, body),
+        sfba::POST_SHIELDED_ABORT_COMMIT => {
+            shielded_fba::post_abort_commit(program_id, accounts, body)
+        }
+        sfba::SLASH_SHIELDED_FBA_ABORT => shielded_fba::slash_abort(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }
@@ -220,7 +230,7 @@ pub(crate) fn load_config(
     Ok(state)
 }
 
-fn load_registry(
+pub(crate) fn load_registry(
     account: &AccountView,
     program_id: &Address,
 ) -> Result<alloc::boxed::Box<OperatorRegistry>, ProgramError> {

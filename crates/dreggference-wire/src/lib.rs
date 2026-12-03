@@ -32,3 +32,5 @@ pub mod erasure;
 pub mod pouw;
 #[cfg(feature = "alloc")]
 pub mod protocol;
+#[cfg(feature = "alloc")]
+pub mod shielded_fba;
