@@ -49,6 +49,17 @@ const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
+const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO: u32 = 1_000_225_001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT: u32 = 1_000_225_002;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: u32 = 1_000_506_000;
+const VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR: u32 = 1_000_506_001;
+
+const VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT: u32 = 2;
+const VK_COMPONENT_TYPE_SINT8_KHR: u32 = 3;
+const VK_COMPONENT_TYPE_SINT32_KHR: u32 = 5;
+const VK_SCOPE_SUBGROUP_KHR: u32 = 3;
 
 const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
 const VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: u32 = 2;
@@ -178,6 +189,86 @@ struct VkPhysicalDeviceFeatures {
     flags: [u32; 55],
 }
 const _: () = assert!(size_of::<VkPhysicalDeviceFeatures>() == 220);
+
+#[repr(C)]
+struct VkPhysicalDeviceFeatures2 {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    features: VkPhysicalDeviceFeatures,
+    _pad1: u32,
+}
+const _: () = assert!(size_of::<VkPhysicalDeviceFeatures2>() == 240);
+
+#[repr(C)]
+struct VkPhysicalDeviceVulkan12Features {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    // 48 `VkBool32` flags at offsets 16..208:
+    //   idx 2  (off 24): storageBuffer8BitAccess
+    //   idx 3  (off 28): uniformAndStorageBuffer8BitAccess
+    //   idx 8  (off 48): shaderInt8
+    //   idx 41 (off 180): vulkanMemoryModel
+    //   idx 42 (off 184): vulkanMemoryModelDeviceScope
+    flags: [u32; 48],
+}
+const _: () = assert!(size_of::<VkPhysicalDeviceVulkan12Features>() == 208);
+
+const VK12_STORAGE_BUFFER_8BIT: usize = 2;
+const VK12_UNIFORM_STORAGE_BUFFER_8BIT: usize = 3;
+const VK12_SHADER_INT8: usize = 8;
+const VK12_VULKAN_MEMORY_MODEL: usize = 41;
+const VK12_VULKAN_MEMORY_MODEL_DEVICE_SCOPE: usize = 42;
+
+#[repr(C)]
+struct VkPhysicalDeviceSubgroupSizeControlFeaturesEXT {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    subgroup_size_control: u32,
+    compute_full_subgroups: u32,
+}
+const _: () = assert!(size_of::<VkPhysicalDeviceSubgroupSizeControlFeaturesEXT>() == 24);
+
+#[repr(C)]
+struct VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    cooperative_matrix: u32,
+    cooperative_matrix_robust_buffer_access: u32,
+}
+const _: () = assert!(size_of::<VkPhysicalDeviceCooperativeMatrixFeaturesKHR>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkCooperativeMatrixPropertiesKHR {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *mut c_void,
+    m_size: u32,
+    n_size: u32,
+    k_size: u32,
+    a_type: u32,
+    b_type: u32,
+    c_type: u32,
+    result_type: u32,
+    saturating_accumulation: u32,
+    scope: u32,
+    _pad1: u32,
+}
+const _: () = assert!(size_of::<VkCooperativeMatrixPropertiesKHR>() == 56);
+
+#[repr(C)]
+struct VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
+    s_type: u32,
+    _pad0: u32,
+    p_next: *const c_void,
+    required_subgroup_size: u32,
+    _pad1: u32,
+}
+const _: () = assert!(size_of::<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo>() == 24);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -593,7 +684,20 @@ pub struct DeviceInfo {
     pub max_compute_shared_memory: u32,
     pub max_storage_buffer_range: u32,
     pub max_work_group_count_x: u32,
+    /// True iff the device supports `VK_KHR_cooperative_matrix` `16x16x16` `s8 x s8 -> s32`
+    /// non-saturating subgroup WMMA with `shaderInt8`, `storageBuffer8BitAccess`, and wave32
+    /// subgroup size control.
+    pub has_coopmat_int8: bool,
     pub loader: String,
+}
+
+/// Kernel creation descriptor passed into [`Engine::open`].
+#[derive(Clone, Copy)]
+pub(crate) struct KernelSpec<'a> {
+    pub words: &'a [u32],
+    pub bindings: usize,
+    pub required_subgroup_size: Option<u32>,
+    pub requires_coopmat_int8: bool,
 }
 
 /// A compiled compute kernel: its pipeline and the number of storage-buffer bindings.
@@ -710,8 +814,8 @@ fn loader_candidates() -> Result<(Vec<std::ffi::CString>, bool), VulkanError> {
 
 impl Engine {
     /// Load the Vulkan loader, pick a hardware GPU with `shaderInt64` and a compute queue, and
-    /// build every kernel pipeline in `spirv` (`(words, bindings)` pairs).
-    pub(crate) fn open(spirv: &[(&[u32], usize)]) -> Result<Self, VulkanError> {
+    /// build every kernel pipeline in `spirv`.
+    pub(crate) fn open(spirv: &[KernelSpec<'_>]) -> Result<Self, VulkanError> {
         let (candidates, portability) = loader_candidates()?;
         let mut lib = null_mut();
         let mut loader = String::new();
@@ -737,7 +841,7 @@ impl Engine {
         }
     }
 
-    unsafe fn open_with_lib(lib: *mut c_void, portability: bool, loader: String, spirv: &[(&[u32], usize)]) -> Result<Self, VulkanError> {
+    unsafe fn open_with_lib(lib: *mut c_void, portability: bool, loader: String, spirv: &[KernelSpec<'_>]) -> Result<Self, VulkanError> {
         let gipa_raw = unsafe { dlsym(lib, c"vkGetInstanceProcAddr".as_ptr()) };
         if gipa_raw.is_null() {
             return Err(VulkanError::SymbolMissing("vkGetInstanceProcAddr"));
@@ -797,12 +901,14 @@ impl Engine {
         destroy_instance: PfnDestroyInstance,
         gipa: PfnGetInstanceProcAddr,
         loader: String,
-        spirv: &[(&[u32], usize)],
+        spirv: &[KernelSpec<'_>],
     ) -> Result<Self, VulkanError> {
         let f = |n: *const c_char| unsafe { gipa(instance, n) };
         type EnumDevs = unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32;
         type GetProps = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
         type GetFeats = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures);
+        type GetFeats2 = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
+        type GetCoopProps = unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkCooperativeMatrixPropertiesKHR) -> i32;
         type GetMem = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
         type GetQueues = unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
         type CreateDevice = unsafe extern "C" fn(VkPhysicalDevice, *const VkDeviceCreateInfo, *const c_void, *mut VkDevice) -> i32;
@@ -810,6 +916,9 @@ impl Engine {
         let enum_devs: EnumDevs = unsafe { load_fn(f, c"vkEnumeratePhysicalDevices")? };
         let get_props: GetProps = unsafe { load_fn(f, c"vkGetPhysicalDeviceProperties")? };
         let get_feats: GetFeats = unsafe { load_fn(f, c"vkGetPhysicalDeviceFeatures")? };
+        let get_feats2: Option<GetFeats2> = unsafe { load_fn(f, c"vkGetPhysicalDeviceFeatures2").ok() };
+        let get_coop_props: Option<GetCoopProps> =
+            unsafe { load_fn(f, c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR").ok() };
         let get_mem: GetMem = unsafe { load_fn(f, c"vkGetPhysicalDeviceMemoryProperties")? };
         let get_queues: GetQueues = unsafe { load_fn(f, c"vkGetPhysicalDeviceQueueFamilyProperties")? };
         let create_device: CreateDevice = unsafe { load_fn(f, c"vkCreateDevice")? };
@@ -831,8 +940,8 @@ impl Engine {
         }
         let name_filter = std::env::var("DSIG_VULKAN_DEVICE").ok();
         let mut seen = Vec::new();
-        // (rank, device, props, queue family, timestamp bits, needs portability subset)
-        let mut best: Option<(u32, VkPhysicalDevice, VkPhysicalDeviceProperties, u32, u32, bool)> = None;
+        // (rank, device, props, queue family, timestamp bits, portability_subset, has_coopmat_int8, has_sg_ext)
+        let mut best: Option<(u32, VkPhysicalDevice, VkPhysicalDeviceProperties, u32, u32, bool, bool, bool)> = None;
         for &pd in &devs {
             let mut props: VkPhysicalDeviceProperties = unsafe { MaybeUninit::zeroed().assume_init() };
             let mut feats = VkPhysicalDeviceFeatures { flags: [0; 55] };
@@ -875,23 +984,107 @@ impl Engine {
                 continue;
             };
             let mut portability_subset = false;
+            let mut ext_coopmat = false;
+            let mut ext_sg_ctrl = false;
             if let Some(ee) = enum_exts {
                 let mut n = 0u32;
                 if unsafe { ee(pd, null(), &mut n, null_mut()) } == VK_SUCCESS && n > 0 {
                     let mut exts = vec![ExtensionProperties { name: [0; 256], version: 0 }; n as usize];
                     if unsafe { ee(pd, null(), &mut n, exts.as_mut_ptr()) } == VK_SUCCESS {
-                        portability_subset = exts[..n as usize]
-                            .iter()
-                            .any(|e| e.name.starts_with(c"VK_KHR_portability_subset".to_bytes_with_nul()));
+                        for e in &exts[..n as usize] {
+                            if e.name.starts_with(c"VK_KHR_portability_subset".to_bytes_with_nul()) {
+                                portability_subset = true;
+                            } else if e.name.starts_with(c"VK_KHR_cooperative_matrix".to_bytes_with_nul()) {
+                                ext_coopmat = true;
+                            } else if e.name.starts_with(c"VK_EXT_subgroup_size_control".to_bytes_with_nul()) {
+                                ext_sg_ctrl = true;
+                            }
+                        }
                     }
                 }
             }
-            seen.push(format!("{name} ({kind}): eligible"));
+            let mut has_coopmat_int8 = false;
+            if ext_coopmat && ext_sg_ctrl && props.api_version >= VK_API_VERSION_1_2 {
+                if let (Some(gf2), Some(gcp)) = (get_feats2, get_coop_props) {
+                    let mut cm_f = VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+                        _pad0: 0,
+                        p_next: null_mut(),
+                        cooperative_matrix: 0,
+                        cooperative_matrix_robust_buffer_access: 0,
+                    };
+                    let mut sg_f = VkPhysicalDeviceSubgroupSizeControlFeaturesEXT {
+                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT,
+                        _pad0: 0,
+                        p_next: (&mut cm_f as *mut VkPhysicalDeviceCooperativeMatrixFeaturesKHR).cast(),
+                        subgroup_size_control: 0,
+                        compute_full_subgroups: 0,
+                    };
+                    let mut vk12_f = VkPhysicalDeviceVulkan12Features {
+                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                        _pad0: 0,
+                        p_next: (&mut sg_f as *mut VkPhysicalDeviceSubgroupSizeControlFeaturesEXT).cast(),
+                        flags: [0; 48],
+                    };
+                    let mut f2 = VkPhysicalDeviceFeatures2 {
+                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                        _pad0: 0,
+                        p_next: (&mut vk12_f as *mut VkPhysicalDeviceVulkan12Features).cast(),
+                        features: VkPhysicalDeviceFeatures { flags: [0; 55] },
+                        _pad1: 0,
+                    };
+                    unsafe { gf2(pd, &mut f2) };
+                    let feats_ok = cm_f.cooperative_matrix != 0
+                        && sg_f.subgroup_size_control != 0
+                        && sg_f.compute_full_subgroups != 0
+                        && vk12_f.flags[VK12_STORAGE_BUFFER_8BIT] != 0
+                        && vk12_f.flags[VK12_SHADER_INT8] != 0
+                        && vk12_f.flags[VK12_VULKAN_MEMORY_MODEL] != 0
+                        && vk12_f.flags[VK12_VULKAN_MEMORY_MODEL_DEVICE_SCOPE] != 0;
+                    if feats_ok {
+                        let mut cnt = 0u32;
+                        if unsafe { gcp(pd, &mut cnt, null_mut()) } == VK_SUCCESS && cnt > 0 {
+                            let mut props_cm = vec![
+                                VkCooperativeMatrixPropertiesKHR {
+                                    s_type: VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+                                    _pad0: 0,
+                                    p_next: null_mut(),
+                                    m_size: 0,
+                                    n_size: 0,
+                                    k_size: 0,
+                                    a_type: 0,
+                                    b_type: 0,
+                                    c_type: 0,
+                                    result_type: 0,
+                                    saturating_accumulation: 0,
+                                    scope: 0,
+                                    _pad1: 0,
+                                };
+                                cnt as usize
+                            ];
+                            if unsafe { gcp(pd, &mut cnt, props_cm.as_mut_ptr()) } == VK_SUCCESS {
+                                has_coopmat_int8 = props_cm[..cnt as usize].iter().any(|p| {
+                                    p.m_size == 16
+                                        && p.n_size == 16
+                                        && p.k_size == 16
+                                        && p.a_type == VK_COMPONENT_TYPE_SINT8_KHR
+                                        && p.b_type == VK_COMPONENT_TYPE_SINT8_KHR
+                                        && p.c_type == VK_COMPONENT_TYPE_SINT32_KHR
+                                        && p.result_type == VK_COMPONENT_TYPE_SINT32_KHR
+                                        && p.saturating_accumulation == 0
+                                        && p.scope == VK_SCOPE_SUBGROUP_KHR
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            seen.push(format!("{name} ({kind}): eligible (coopmat_int8={has_coopmat_int8})"));
             if best.as_ref().is_none_or(|b| rank > b.0) {
-                best = Some((rank, pd, props, qfi as u32, qs[qfi].timestamp_valid_bits, portability_subset));
+                best = Some((rank, pd, props, qfi as u32, qs[qfi].timestamp_valid_bits, portability_subset, has_coopmat_int8, ext_sg_ctrl));
             }
         }
-        let Some((_, pd, props, qfi, ts_bits, portability_subset)) = best else {
+        let Some((_, pd, props, qfi, ts_bits, portability_subset, has_coopmat_int8, _ext_sg_ctrl)) = best else {
             return Err(VulkanError::NoSuitableDevice(if seen.is_empty() { "no physical devices".into() } else { seen.join("; ") }));
         };
         let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { MaybeUninit::zeroed().assume_init() };
@@ -908,17 +1101,53 @@ impl Engine {
         };
         let mut feats = VkPhysicalDeviceFeatures { flags: [0; 55] };
         feats.flags[FEATURE_SHADER_INT64_INDEX] = 1;
-        let subset_ext: *const c_char = c"VK_KHR_portability_subset".as_ptr();
+        let mut enabled_exts: Vec<*const c_char> = Vec::new();
+        if portability_subset {
+            enabled_exts.push(c"VK_KHR_portability_subset".as_ptr());
+        }
+        let mut cm_enable = VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+            _pad0: 0,
+            p_next: null_mut(),
+            cooperative_matrix: 1,
+            cooperative_matrix_robust_buffer_access: 0,
+        };
+        let mut sg_enable = VkPhysicalDeviceSubgroupSizeControlFeaturesEXT {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT,
+            _pad0: 0,
+            p_next: (&mut cm_enable as *mut VkPhysicalDeviceCooperativeMatrixFeaturesKHR).cast(),
+            subgroup_size_control: 1,
+            compute_full_subgroups: 1,
+        };
+        let mut vk12_enable = VkPhysicalDeviceVulkan12Features {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            _pad0: 0,
+            p_next: (&mut sg_enable as *mut VkPhysicalDeviceSubgroupSizeControlFeaturesEXT).cast(),
+            flags: [0; 48],
+        };
+        vk12_enable.flags[VK12_STORAGE_BUFFER_8BIT] = 1;
+        vk12_enable.flags[VK12_UNIFORM_STORAGE_BUFFER_8BIT] = 1;
+        vk12_enable.flags[VK12_SHADER_INT8] = 1;
+        vk12_enable.flags[VK12_VULKAN_MEMORY_MODEL] = 1;
+        vk12_enable.flags[VK12_VULKAN_MEMORY_MODEL_DEVICE_SCOPE] = 1;
+        if has_coopmat_int8 {
+            enabled_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
+            enabled_exts.push(c"VK_EXT_subgroup_size_control".as_ptr());
+        }
         let dci = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: null(),
+            p_next: if has_coopmat_int8 {
+                (&vk12_enable as *const VkPhysicalDeviceVulkan12Features).cast()
+            } else {
+                null()
+            },
             flags: 0,
             queue_create_info_count: 1,
             p_queue_create_infos: &qci,
             enabled_layer_count: 0,
             pp_enabled_layer_names: null(),
-            enabled_extension_count: portability_subset as u32,
-            pp_enabled_extension_names: if portability_subset { &subset_ext } else { null() },
+            enabled_extension_count: enabled_exts.len() as u32,
+            pp_enabled_extension_names: if enabled_exts.is_empty() { null() } else { enabled_exts.as_ptr() },
             p_enabled_features: &feats,
         };
         let mut device: VkDevice = null_mut();
@@ -946,6 +1175,7 @@ impl Engine {
             max_compute_shared_memory: props.max_compute_shared_memory(),
             max_storage_buffer_range: props.max_storage_buffer_range(),
             max_work_group_count_x: props.max_compute_work_group_count_x(),
+            has_coopmat_int8,
             loader,
         };
         let mut eng = Self {
@@ -974,7 +1204,7 @@ impl Engine {
         Ok(eng)
     }
 
-    unsafe fn init_objects(&mut self, qfi: u32, spirv: &[(&[u32], usize)]) -> Result<(), VulkanError> {
+    unsafe fn init_objects(&mut self, qfi: u32, spirv: &[KernelSpec<'_>]) -> Result<(), VulkanError> {
         let d = self.device;
         let fns = &self.fns;
         unsafe { (fns.get_device_queue)(d, qfi, 0, &mut self.queue) };
@@ -997,8 +1227,14 @@ impl Engine {
             };
             check("vkCreateDescriptorSetLayout", unsafe { (fns.create_descriptor_set_layout)(d, &ci, null(), &mut self.dsl[n]) })?;
         }
-        for &(words, bindings) in spirv {
+        for spec in spirv {
+            let bindings = spec.bindings;
             assert!((1..=MAX_BINDINGS).contains(&bindings));
+            if spec.requires_coopmat_int8 && !self.info.has_coopmat_int8 {
+                self.pipelines.push(Pipeline { module: 0, layout: 0, pipeline: 0, bindings });
+                continue;
+            }
+            let words = spec.words;
             let mci = VkShaderModuleCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                 p_next: null(),
@@ -1026,14 +1262,29 @@ impl Engine {
                 self.pipelines.push(p);
                 return Err(VulkanError::Vk { op: "vkCreatePipelineLayout", code: rc });
             }
+            let req_sg = VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                _pad0: 0,
+                p_next: null(),
+                required_subgroup_size: spec.required_subgroup_size.unwrap_or(32),
+                _pad1: 0,
+            };
             let cpi = VkComputePipelineCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                 p_next: null(),
                 flags: 0,
                 stage: VkPipelineShaderStageCreateInfo {
                     s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    p_next: null(),
-                    flags: 0,
+                    p_next: if spec.required_subgroup_size.is_some() {
+                        (&req_sg as *const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo).cast()
+                    } else {
+                        null()
+                    },
+                    flags: if spec.required_subgroup_size.is_some() {
+                        VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+                    } else {
+                        0
+                    },
                     stage: VK_SHADER_STAGE_COMPUTE_BIT,
                     module: p.module,
                     p_name: c"main".as_ptr(),
@@ -1339,6 +1590,9 @@ impl Engine {
                     }
                     Op::Dispatch { kernel, buffers, push, groups } => {
                         let p = &self.pipelines[*kernel];
+                        if p.pipeline == 0 {
+                            return Err(VulkanError::Vk { op: "unavailable optional pipeline", code: -13 });
+                        }
                         if buffers.len() != p.bindings {
                             return Err(VulkanError::BindingMismatch { expected: p.bindings, got: buffers.len() });
                         }

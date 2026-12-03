@@ -363,3 +363,43 @@ fn whir_lde_commit_and_fold_match_cpu_and_reject_non_canonical() {
     assert_eq!(dev.whir_lde_commit_words(&bad, 10, 3).err(), Some(Error::NonCanonical { index: 73, count: 1 }));
     assert_eq!(dev.whir_fold_fp_words(&bad, 8, 3, &r).err(), Some(Error::NonCanonical { index: 73, count: 1 }));
 }
+
+#[test]
+fn radix8_ajtai_matches_cpu_bit_for_bit() {
+    use dsig_lattice_pcs::radix8_ajtai::{Radix8AjtaiCrs, Radix8Modulus};
+    use dsig_vulkan::radix8::Radix8GpuModulus;
+
+    let Some(dev) = gpu("radix8_ajtai") else { return };
+    for (m_cpu, m_gpu) in [
+        (Radix8Modulus::Q45, Radix8GpuModulus::Q45),
+        (Radix8Modulus::Q49, Radix8GpuModulus::Q49),
+    ] {
+        let crs = Radix8AjtaiCrs::setup(m_cpu, 2, 2, [0x44; 32]);
+        let gpu_crs = dev.upload_radix8_crs(m_gpu, crs.n_sis(), crs.k_dim(), &crs.a_planes).unwrap();
+        let n_cols = 64usize;
+        let mut rng = SplitMix64::new(8844 + m_cpu as u64);
+        let mut w = vec![0i8; crs.k_dim() * n_cols];
+        for k in 0..crs.k_dim() {
+            for n in 0..n_cols {
+                w[k * n_cols + n] = match n % 4 {
+                    0 => ((rng.next_u64() % 3) as i8) - 1,
+                    1 => (rng.next_u64() & 0xff) as i8,
+                    2 => 1,
+                    _ => -128,
+                };
+            }
+        }
+        let cpu_out = crs.commit_matrix_i8(&w, n_cols);
+        let gpu_packed = dev.radix8_ajtai_commit_packed(&gpu_crs, &w, n_cols).unwrap();
+        assert_eq!(gpu_packed, cpu_out, "packed GPU != CPU ({m_cpu:?})");
+        if dev.info().has_coopmat_int8 {
+            let gpu_wmma = dev.radix8_ajtai_commit_wmma(&gpu_crs, &w, n_cols).unwrap();
+            assert_eq!(gpu_wmma, cpu_out, "WMMA GPU != CPU ({m_cpu:?})");
+        } else {
+            assert!(matches!(
+                dev.radix8_ajtai_commit_wmma(&gpu_crs, &w, n_cols),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
+}

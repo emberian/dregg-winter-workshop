@@ -29,11 +29,12 @@ mod ffi;
 pub mod gkr;
 pub mod keccak;
 pub mod merkle;
+pub mod radix8;
 pub mod ring;
 pub mod whir;
 
 pub use ffi::DeviceInfo;
-use ffi::{Engine, Op, RawBuffer};
+use ffi::{Engine, KernelSpec, Op, RawBuffer};
 
 /// Why the Vulkan runtime could not be used or a submission failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,21 +126,26 @@ pub(crate) enum Kernel {
     WhirFold = 8,
     SaltedMerkleLeaf = 9,
     SaltedMerkleNode = 10,
+    Radix8AjtaiPacked = 11,
+    Radix8AjtaiWmma = 12,
 }
 
-/// `(SPIR-V, storage-buffer bindings)` per [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
-const KERNELS: [(&[u8], usize); 11] = [
-    (include_bytes!("../shaders/keccak_trace.spv"), 3),
-    (include_bytes!("../shaders/merkle_leaf.spv"), 2),
-    (include_bytes!("../shaders/merkle_node.spv"), 1),
-    (include_bytes!("../shaders/gkr_chi_round.spv"), 3),
-    (include_bytes!("../shaders/ring_ntt.spv"), 4),
-    (include_bytes!("../shaders/akita_decompose_ntt.spv"), 4),
-    (include_bytes!("../shaders/akita_ajtai.spv"), 3),
-    (include_bytes!("../shaders/whir_lde.spv"), 3),
-    (include_bytes!("../shaders/whir_fold.spv"), 4),
-    (include_bytes!("../shaders/salted_merkle_leaf.spv"), 2),
-    (include_bytes!("../shaders/salted_merkle_node.spv"), 1),
+/// `(SPIR-V, storage-buffer bindings, required subgroup size, requires KHR_coopmat int8)` per
+/// [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
+const KERNELS: [(&[u8], usize, Option<u32>, bool); 13] = [
+    (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false),
+    (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false),
+    (include_bytes!("../shaders/merkle_node.spv"), 1, None, false),
+    (include_bytes!("../shaders/gkr_chi_round.spv"), 3, None, false),
+    (include_bytes!("../shaders/ring_ntt.spv"), 4, None, false),
+    (include_bytes!("../shaders/akita_decompose_ntt.spv"), 4, None, false),
+    (include_bytes!("../shaders/akita_ajtai.spv"), 3, None, false),
+    (include_bytes!("../shaders/whir_lde.spv"), 3, None, false),
+    (include_bytes!("../shaders/whir_fold.spv"), 4, None, false),
+    (include_bytes!("../shaders/salted_merkle_leaf.spv"), 2, None, false),
+    (include_bytes!("../shaders/salted_merkle_node.spv"), 1, None, false),
+    (include_bytes!("../shaders/radix8_ajtai_packed.spv"), 3, None, false),
+    (include_bytes!("../shaders/radix8_ajtai_wmma.spv"), 3, Some(32), true),
 ];
 
 pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -195,8 +201,19 @@ pub(crate) enum Step<'a> {
 impl Device {
     /// Load the Vulkan loader and open the best hardware GPU with `shaderInt64`.
     pub fn open() -> Result<Self, VulkanError> {
-        let words: Vec<(Vec<u32>, usize)> = KERNELS.iter().map(|&(b, n)| (spirv_words(b), n)).collect();
-        let refs: Vec<(&[u32], usize)> = words.iter().map(|(w, n)| (w.as_slice(), *n)).collect();
+        let words: Vec<(Vec<u32>, usize, Option<u32>, bool)> = KERNELS
+            .iter()
+            .map(|&(b, n, sg, cm)| (spirv_words(b), n, sg, cm))
+            .collect();
+        let refs: Vec<KernelSpec<'_>> = words
+            .iter()
+            .map(|(w, n, sg, cm)| KernelSpec {
+                words: w.as_slice(),
+                bindings: *n,
+                required_subgroup_size: *sg,
+                requires_coopmat_int8: *cm,
+            })
+            .collect();
         let eng = Engine::open(&refs)?;
         Ok(Self {
             eng: Rc::new(eng),
@@ -367,7 +384,7 @@ mod tests {
 
     #[test]
     fn embedded_spirv_modules_are_well_formed() {
-        for (bytes, bindings) in KERNELS {
+        for (bytes, bindings, _, _) in KERNELS {
             let w = spirv_words(bytes);
             assert!(w.len() > 100);
             assert!((1..=4).contains(&bindings));

@@ -1016,13 +1016,79 @@ pub const fn geometry_scaled_71(beta_sq: u128) -> Option<u128> {
     Some(prod.div_ceil(PHI71_SIS_GEOMETRY_SQ.1))
 }
 
-/// Least Module-SIS rank `kappa >= min_rank` over `Z_{p61}[X] / Phi_71(X)` at which the
-/// geometry-adjusted lift norm `sqrt(beta_sq * 71^(1/70))` achieves root-Hermite factor
-/// `delta_0 <= 1.0045` (`>= 128`-bit Module-SIS security).
+/// Security tier governing BKZ Core-SVP Module-SIS rank sizing and QROM soundness budgets.
 ///
-/// Uses conservative 1/16-bit integer upper bound on `log2(beta)`, `log2(p61) >= 60.98`,
-/// and `log2(1.0045) >= 0.0064775`: never returns a rank below the real-valued criterion.
-pub const fn sis_rank_ring71(beta_sq: u128, min_rank: usize) -> usize {
+/// * [`SecurityTier::Everyday80`] (first-class default): `delta_0 <= 1.0045` (`beta_BKZ = 350` ->
+///   `102.2`-bit classical BDGL16 / `90.0`-bit quantum CL21 Core-SVP, strictly `>= 80`-bit quantum).
+/// * [`SecurityTier::Standard128`] (post-quantum / QROM-128 reference): `delta_0 <= 1.003409`
+///   (`beta_BKZ = 499` -> `145.7`-bit classical BDGL16 / `128.2`-bit quantum CL21 Core-SVP).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SecurityTier {
+    #[default]
+    Everyday80 = 0,
+    Standard128 = 1,
+}
+
+impl SecurityTier {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Everyday80),
+            1 => Some(Self::Standard128),
+            _ => None,
+        }
+    }
+
+    /// Conservative integer lower bound on `10^7 * log2(delta_0_max)`:
+    /// * `Everyday80`: `log2(1.0045) = 0.00647759... >= 64_775 / 10^7` (`beta_BKZ = 350`).
+    /// * `Standard128`: `log2(1.0034089) = 0.00490961... >= 49_096 / 10^7` (`beta_BKZ = 499`).
+    pub const fn max_delta0_log2_x10m(self) -> u128 {
+        match self {
+            Self::Everyday80 => 64_775,
+            Self::Standard128 => 49_096,
+        }
+    }
+
+    /// Maximum root-Hermite factor `delta_0` targeted by this tier.
+    pub const fn max_delta0_f64(self) -> f64 {
+        match self {
+            Self::Everyday80 => 1.0045,
+            Self::Standard128 => 1.003409,
+        }
+    }
+
+    /// Minimum BKZ blocksize `beta` certified by this tier's `delta_0` ceiling.
+    pub const fn bkz_blocksize(self) -> u32 {
+        match self {
+            Self::Everyday80 => 350,
+            Self::Standard128 => 499,
+        }
+    }
+
+    /// Classical BDGL16 Core-SVP bits (`0.292 * beta`), scaled by 10.
+    pub const fn classical_core_svp_bits_x10(self) -> u32 {
+        match self {
+            Self::Everyday80 => 1022,
+            Self::Standard128 => 1457,
+        }
+    }
+
+    /// Quantum Chailloux-Loyer '21 Core-SVP bits (`0.257 * beta`), scaled by 10.
+    pub const fn quantum_core_svp_bits_x10(self) -> u32 {
+        match self {
+            Self::Everyday80 => 900,
+            Self::Standard128 => 1282,
+        }
+    }
+}
+
+/// Least Module-SIS rank `kappa >= min_rank` over `Z_{p61}[X] / Phi_71(X)` at which the
+/// geometry-adjusted lift norm `sqrt(beta_sq * 71^(1/70))` satisfies `tier`'s Core-SVP
+/// root-Hermite bound (`delta_0 <= 1.0045` for `Everyday80`, `delta_0 <= 1.003409` for `Standard128`).
+///
+/// Uses a conservative 1/16-bit integer upper bound on `log2(beta)` and `log2(p61) >= 60.98`:
+/// never returns a rank below the real-valued Core-SVP criterion.
+pub const fn sis_rank_ring71_for_tier(beta_sq: u128, min_rank: usize, tier: SecurityTier) -> usize {
     let geo_sq = match geometry_scaled_71(beta_sq) {
         Some(v) => v,
         None => u128::MAX,
@@ -1030,9 +1096,45 @@ pub const fn sis_rank_ring71(beta_sq: u128, min_rank: usize) -> usize {
     let lb8 = ceil_log2_x8(if geo_sq < 1 { 1 } else { geo_sq });
     // `log2(beta) <= lb8 / 16`, so `(log2 beta)^2 <= lb8^2 / 256`.
     let num = lb8 * lb8 * 100 * 10_000_000;
-    let den = 256 * 4 * DEG71 as u128 * 6098 * 64_775;
+    let den = 256 * 4 * DEG71 as u128 * 6098 * tier.max_delta0_log2_x10m();
     let k = num.div_ceil(den) as usize;
     if k > min_rank { k } else { min_rank }
+}
+
+/// Least Module-SIS rank `kappa >= min_rank` over `Z_{p61}[X] / Phi_71(X)` for the default
+/// [`SecurityTier::Everyday80`] profile (`delta_0 <= 1.0045`, `beta = 350` -> `102.2b` cl /
+/// `90.0b` qu Core-SVP). Use [`sis_rank_ring71_for_tier`] with [`SecurityTier::Standard128`] for
+/// `delta_0 <= 1.003409` (`beta = 499` -> `128.2b` quantum CL21 Core-SVP).
+pub const fn sis_rank_ring71(beta_sq: u128, min_rank: usize) -> usize {
+    sis_rank_ring71_for_tier(beta_sq, min_rank, SecurityTier::Everyday80)
+}
+
+/// Least Module-SIS rank `kappa >= min_rank` over a power-of-two cyclotomic ring
+/// `Z_q[X] / (X^degree + 1)` (canonical-embedding geometry factor = `1`, orthogonal scaling)
+/// achieving `tier`'s BKZ Core-SVP bound (`delta_0 <= 1.0045` for `Everyday80`,
+/// `delta_0 <= 1.003409` for `Standard128`). `log2_q_x100` is a conservative lower bound on
+/// `100 * log2(q)` (e.g., `4499` for `q_45 = 2^45 - 591`, `4899` for `q_49 = 2^49 - 2911`).
+pub const fn sis_rank_pow2_for_tier(
+    beta_sq: u128,
+    degree: usize,
+    log2_q_x100: u128,
+    min_rank: usize,
+    tier: SecurityTier,
+) -> usize {
+    let lb8 = ceil_log2_x8(if beta_sq < 1 { 1 } else { beta_sq });
+    let num = lb8 * lb8 * 100 * 10_000_000;
+    let den = 256 * 4 * degree as u128 * log2_q_x100 * tier.max_delta0_log2_x10m();
+    let k = num.div_ceil(den) as usize;
+    if k > min_rank { k } else { min_rank }
+}
+
+/// Exact floating-point root-Hermite factor `delta_0` for `Z_q[X] / (X^degree + 1)` at lift norm
+/// `sqrt(beta_sq)` and Module-SIS rank `kappa`.
+#[cfg(feature = "std")]
+pub fn root_hermite_delta0_pow2(beta_sq: u128, kappa: usize, degree: usize, q: u64) -> f64 {
+    let beta = (beta_sq as f64).sqrt();
+    let lb = beta.max(1.0).log2();
+    2.0f64.powf((lb * lb) / (4.0 * kappa as f64 * degree as f64 * (q as f64).log2()))
 }
 
 /// Exact floating-point root-Hermite factor `delta_0` for `Phi_71` at lift norm `sqrt(beta_sq)`
