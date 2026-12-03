@@ -61,7 +61,7 @@ use crate::par::par_map;
 use crate::proof_freivalds::{exact_int_gemm, weight_digest_i8};
 use crate::xof::{ds, merkle_verify, Digest, FieldStream, Merkle, SeedSource, Ts};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1236,10 +1236,11 @@ impl StreamSession {
         Ok((query, pending))
     }
 
-    /// Verify the response against the public relations and only then decrypt: the mask digest, then
+    /// Verify the response against the public relations and only then decrypt. The pending query is consumed, so a
+    /// query cannot be decrypted twice: the mask digest, then
     /// `b* = B_in W + H' ksk_b` through `sketch`. No byte of the response reaches the secret before both pass.
     pub fn verify_and_decrypt(
-        &self, pending: &StreamPending, lp: &StreamLayerParams, resp: &StreamResponse, mask: &StreamMaskPublic, sketch: &DirectStreamSketch,
+        &self, pending: StreamPending, lp: &StreamLayerParams, resp: &StreamResponse, mask: &StreamMaskPublic, sketch: &DirectStreamSketch,
     ) -> Result<Vec<i64>, StreamReject> {
         let (p, rows, blocks) = (&self.params, pending.rows, lp.blocks());
         if rows != self.rows() || pending.layer != lp.layer || resp.rows != rows || resp.n_cols != lp.n_cols || resp.b_star.len() != rows * lp.n_cols
@@ -1687,6 +1688,9 @@ pub struct DirectStreamSketch {
     u: Vec<Vec<u64>>,
     /// `c[t][l]`: the adjoint image of probe `t` on key polynomial `l`.
     c: Vec<Vec<Vec<u64>>>,
+    /// Set by the first relation failure. Every later [`Self::verify_row`] refuses, so a miner that sees one
+    /// rejection learns nothing more about the probes (one blind `q^-tau` shot, no oracle retries).
+    retired: AtomicBool,
 }
 
 /// Probe `t`, block `jb`, as residues mod `q`; `0` on the padding columns `>= n_cols`.
@@ -1788,7 +1792,7 @@ impl DirectStreamSketch {
                 })
             })
             .collect();
-        Self { params: *p, rho_seed, layer: lp.layer, k: lp.k, n_cols: lp.n_cols, rho, u, c }
+        Self { params: *p, rho_seed, layer: lp.layer, k: lp.k, n_cols: lp.n_cols, rho, u, c, retired: AtomicBool::new(false) }
     }
 
     /// Wire size of the serialized sketch (excluding the layer record): `tau` packing probes and `tau` scan
@@ -1801,7 +1805,13 @@ impl DirectStreamSketch {
         self.c.len()
     }
 
-    /// `<rho, b*> = <u, B_in> + <c, ksk_b>` for every probe, for one row. Reads no secret.
+    /// Whether a relation failure has permanently disabled this sketch.
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    /// `<rho, b*> = <u, B_in> + <c, ksk_b>` for every probe, for one row. Reads no secret. The first failure of
+    /// the relation retires the sketch for good; a shape mismatch does not (it depends on no probe).
     pub fn verify_row(&self, lp: &StreamLayerParams, b_in: &[i64], b_star: &[u64], ksk: &KskUpload) -> bool {
         let (p, n) = (&self.params, self.params.n);
         if lp.layer != self.layer || lp.params != *p || lp.k != self.k || lp.n_cols != self.n_cols
@@ -1811,14 +1821,21 @@ impl DirectStreamSketch {
         {
             return false;
         }
-        (0..self.c.len()).all(|t| {
+        if self.is_retired() {
+            return false;
+        }
+        let ok = (0..self.c.len()).all(|t| {
             let lhs = dot_q(&self.rho[t], b_star);
             let mut rhs = dot_q_signed(&self.u[t], b_in);
             for l in 0..p.ell {
                 rhs = addq(rhs, dot_q(&self.c[t][l], &ksk.b[l]));
             }
             lhs == rhs
-        })
+        });
+        if !ok {
+            self.retired.store(true, Ordering::SeqCst);
+        }
+        ok
     }
 }
 
@@ -1837,7 +1854,8 @@ pub enum BundleError {
 }
 
 /// A layer record with its direct sketch: all a thin client needs to verify a layer's responses, without the
-/// weights. Canonical little-endian encoding; [`Self::decode`] accepts exactly the output of [`Self::encode`].
+/// weights. **Private to its client or exporter**: the sketch carries probes `(u, c)` whose secrecy is the
+/// soundness of the check; each client generates its own `rho_seed` and never hands the bundle to the miner. Canonical little-endian encoding; [`Self::decode`] accepts exactly the output of [`Self::encode`].
 pub struct SketchBundle {
     pub layer: StreamLayerParams,
     pub sketch: DirectStreamSketch,
@@ -1964,7 +1982,7 @@ impl SketchBundle {
         let c: Vec<Vec<Vec<u64>>> = flat_c.chunks(ell * n).map(|t| t.chunks(n).map(|p| p.to_vec()).collect()).collect();
         let u: Vec<Vec<u64>> = flat_u.chunks(k).map(|t| t.to_vec()).collect();
         let rho: Vec<Vec<u64>> = (0..tau_probes).map(|t| rho_live(&rho_seed, &params, layer, t, n_cols)).collect();
-        let sketch = DirectStreamSketch { params, rho_seed, layer, k, n_cols, rho, u, c };
+        let sketch = DirectStreamSketch { params, rho_seed, layer, k, n_cols, rho, u, c, retired: AtomicBool::new(false) };
         Ok(Self { layer: lp, sketch })
     }
 
@@ -2021,7 +2039,7 @@ mod tests {
         let lp = &s.server.public;
         let (query, pending) = s.session.encrypt(lp, x).expect("encrypt");
         let (resp, _record, mask) = s.server.respond(&s.w, &query, s.session.upload()).expect("respond");
-        s.session.verify_and_decrypt(&pending, lp, &resp, &mask, &s.sketch)
+        s.session.verify_and_decrypt(pending, lp, &resp, &mask, &s.sketch)
     }
 
     #[test]
@@ -2107,44 +2125,75 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tamper_is_rejected_before_the_secret_is_read() {
+    struct Case {
+        s: Setup,
+        pending: StreamPending,
+        resp: StreamResponse,
+        mask: StreamMaskPublic,
+    }
+
+    /// An identical honest exchange each call: a retired sketch and a consumed query are per case.
+    fn case() -> Case {
         let mut rng = SplitMix64::new(31);
         let s = setup(16, 40, 37, 2, 3, &mut rng);
-        let lp = &s.server.public;
-        let x = activations(lp, 2, &mut rng);
-        let (query, pending) = s.session.encrypt(lp, &x).unwrap();
+        let x = activations(&s.server.public, 2, &mut rng);
+        let (query, pending) = s.session.encrypt(&s.server.public, &x).unwrap();
         let (resp, _record, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        Case { s, pending, resp, mask }
+    }
 
-        // 1. a single wrong coefficient of b*
-        let mut bad = resp.clone();
-        bad.b_star[5] = addq(bad.b_star[5], 1);
-        assert_eq!(s.session.verify_and_decrypt(&pending, lp, &bad, &mask, &s.sketch).err(), Some(StreamReject::Direct));
-        // 2. the same coefficient moved by half the modulus, twice: the tamper a small-probe tolerance check
-        //    cannot see, because (rho_a + rho_b) (q + 1) / 2 is small whenever rho_a + rho_b is even
+    #[test]
+    fn tamper_is_rejected_before_the_secret_is_read() {
         let half = (Q_STREAM + 1) / 2;
-        let mut bad2 = resp.clone();
-        bad2.b_star[3] = addq(bad2.b_star[3], half);
-        bad2.b_star[4] = addq(bad2.b_star[4], half);
-        assert_eq!(s.session.verify_and_decrypt(&pending, lp, &bad2, &mask, &s.sketch).err(), Some(StreamReject::Direct));
-        // 3. a response for the other row's key (swapped rows)
-        let mut swapped = resp.clone();
-        let n_cols = lp.n_cols;
-        let (r0, r1) = (resp.b_star[..n_cols].to_vec(), resp.b_star[n_cols..].to_vec());
-        swapped.b_star[..n_cols].copy_from_slice(&r1);
-        swapped.b_star[n_cols..].copy_from_slice(&r0);
-        assert_eq!(s.session.verify_and_decrypt(&pending, lp, &swapped, &mask, &s.sketch).err(), Some(StreamReject::Direct));
-        // 4. a wrong public mask
-        let mut bad_mask = mask.clone();
+        let n_cols = 37;
+        type Tamper = Box<dyn Fn(&mut StreamResponse)>;
+        let tampers: Vec<(Tamper, StreamReject)> = vec![
+            // a single wrong coefficient of b*
+            (Box::new(|r| r.b_star[5] = addq(r.b_star[5], 1)), StreamReject::Direct),
+            // half the modulus on two coordinates: the tamper a small-probe tolerance check cannot see, because
+            // (rho_a + rho_b) (q + 1) / 2 is small whenever rho_a + rho_b is even
+            (Box::new(move |r| { r.b_star[3] = addq(r.b_star[3], half); r.b_star[4] = addq(r.b_star[4], half); }), StreamReject::Direct),
+            // the rows swapped
+            (Box::new(move |r| { let (a, b) = r.b_star.split_at_mut(n_cols); a.swap_with_slice(b); }), StreamReject::Direct),
+            // an out-of-range residue
+            (Box::new(|r| r.b_star[0] = Q_STREAM), StreamReject::Shape),
+        ];
+        for (tamper, want) in tampers {
+            let c = case();
+            let mut bad = c.resp.clone();
+            tamper(&mut bad);
+            assert_eq!(c.s.session.verify_and_decrypt(c.pending, &c.s.server.public, &bad, &c.mask, &c.s.sketch).err(), Some(want));
+            assert_eq!(c.s.session.sk_reads(), 0, "no tampered answer reached the secret");
+        }
+        // a wrong public mask
+        let c = case();
+        let mut bad_mask = c.mask.clone();
         bad_mask.a1[0][0] = addq(bad_mask.a1[0][0], 1);
-        assert_eq!(s.session.verify_and_decrypt(&pending, lp, &resp, &bad_mask, &s.sketch).err(), Some(StreamReject::MaskPublic));
-        // 5. out-of-range residue and wrong shape
-        let mut range = resp.clone();
-        range.b_star[0] = Q_STREAM;
-        assert_eq!(s.session.verify_and_decrypt(&pending, lp, &range, &mask, &s.sketch).err(), Some(StreamReject::Shape));
-        assert_eq!(s.session.sk_reads(), 0, "no tampered answer reached the secret");
-        assert!(s.session.verify_and_decrypt(&pending, lp, &resp, &mask, &s.sketch).is_ok());
-        assert_eq!(s.session.sk_reads(), 2);
+        assert_eq!(c.s.session.verify_and_decrypt(c.pending, &c.s.server.public, &c.resp, &bad_mask, &c.s.sketch).err(), Some(StreamReject::MaskPublic));
+        assert_eq!(c.s.session.sk_reads(), 0);
+        // the honest answer decrypts
+        let c = case();
+        assert!(c.s.session.verify_and_decrypt(c.pending, &c.s.server.public, &c.resp, &c.mask, &c.s.sketch).is_ok());
+        assert_eq!(c.s.session.sk_reads(), 2);
+    }
+
+    /// The first relation failure retires the sketch: later calls refuse, even for an honest response.
+    #[test]
+    fn first_failure_retires_the_sketch() {
+        let c = case();
+        let lp = &c.s.server.public;
+        let ksk = &c.s.session.upload()[0];
+        let b_in = &c.pending.centered()[..lp.k];
+        let honest = &c.resp.b_star[..lp.n_cols];
+        assert!(!c.s.sketch.is_retired());
+        let mut bad = honest.to_vec();
+        bad[2] = addq(bad[2], 1);
+        // a shape mismatch is not a probe failure
+        assert!(!c.s.sketch.verify_row(lp, b_in, &honest[..5], ksk));
+        assert!(!c.s.sketch.is_retired());
+        assert!(!c.s.sketch.verify_row(lp, b_in, &bad, ksk));
+        assert!(c.s.sketch.is_retired());
+        assert!(!c.s.sketch.verify_row(lp, b_in, honest, ksk), "no retries after a failure");
     }
 
     #[test]
@@ -2159,13 +2208,13 @@ mod tests {
         let (resp, _record, _mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
         let ksk = &s.session.upload()[0];
         assert!(s.sketch.verify_row(lp, pending.centered(), &resp.b_star, ksk));
-        let mut bad = resp.b_star.clone();
-        bad[3] = addq(bad[3], 7);
-        assert!(!s.sketch.verify_row(lp, pending.centered(), &bad, ksk));
         // another session's secrets, same public inputs: same verdict
         let other = StreamSession::new(&lp.params, &CRS, 1, &SeedSource::FixedForBenchmark(b"other")).unwrap();
         assert!(other.upload()[0] != *ksk);
         assert!(s.sketch.verify_row(lp, pending.centered(), &resp.b_star, ksk));
+        let mut bad = resp.b_star.clone();
+        bad[3] = addq(bad[3], 7);
+        assert!(!s.sketch.verify_row(lp, pending.centered(), &bad, ksk));
     }
 
     /// The prestage reads `(seed, W, upload)` only: it is the same object whatever query follows, and the
@@ -2183,7 +2232,7 @@ mod tests {
         let (whole, whole_record, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
         assert!(resp == whole && record.root() == whole_record.root());
         assert!(pre.public == mask);
-        assert_eq!(s.session.verify_and_decrypt(&pending, lp, &resp, &pre.public, &s.sketch).unwrap(), clear_product(&x, &s.w, 2));
+        assert_eq!(s.session.verify_and_decrypt(pending, lp, &resp, &pre.public, &s.sketch).unwrap(), clear_product(&x, &s.w, 2));
         // a prestage for another row count is refused
         let one = s.server.prestage_mask(&s.w, &s.session.upload()[..1]).unwrap();
         assert!(s.server.apply_prestaged_scan(&s.w, &query, &one).is_none());
@@ -2197,19 +2246,20 @@ mod tests {
         let x = activations(lp, 2, &mut rng);
         let (query, pending) = s.session.encrypt(lp, &x).unwrap();
         let (resp, record, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
+        assert_eq!(StreamSession::audit_y_root(lp, &s.w, &pending), resp.y_root);
+        let y_expected = scan_mod_q(pending.centered(), &s.w, 2);
         let bytes = resp.to_bytes();
         assert_eq!(bytes.len(), resp.wire_bytes());
         assert_eq!(bytes.len(), 8 + (2 * 37 * 54usize).div_ceil(8) + 32);
         let back = StreamResponse::from_bytes(&bytes).expect("canonical");
         assert!(back == resp);
-        assert_eq!(s.session.verify_and_decrypt(&pending, lp, &back, &mask, &s.sketch).unwrap(), clear_product(&x, &s.w, 2));
+        assert_eq!(s.session.verify_and_decrypt(pending, lp, &back, &mask, &s.sketch).unwrap(), clear_product(&x, &s.w, 2));
         // non-canonical encodings are refused
         let mut long = bytes.clone();
         long.insert(bytes.len() - 32, 0);
         assert!(StreamResponse::from_bytes(&long).is_none());
         assert!(StreamResponse::from_bytes(&bytes[..bytes.len() - 1]).is_none());
         // Y opens against the root on a challenge, and an auditor recomputes the same root from W
-        assert_eq!(StreamSession::audit_y_root(lp, &s.w, &pending), resp.y_root);
         for i in 0..record.leaves() {
             let op = record.open(i).unwrap();
             assert!(ScanRecord::verify_opening(&resp.y_root, record.context(), 2, 37, &op));
@@ -2220,7 +2270,7 @@ mod tests {
         assert!(record.open(record.leaves()).is_none());
         // the opened Y is B_in W mod q
         let op = record.open(0).unwrap();
-        assert_eq!(op.values, scan_mod_q(pending.centered(), &s.w, 2)[..op.values.len()].to_vec());
+        assert_eq!(op.values, y_expected[..op.values.len()].to_vec());
     }
 
     #[test]
@@ -2237,7 +2287,8 @@ mod tests {
         let x = activations(lp, 2, &mut rng);
         let (query, pending) = s.session.encrypt(lp, &x).unwrap();
         let (resp, _r, mask) = s.server.respond(&s.w, &query, s.session.upload()).unwrap();
-        assert_eq!(s.session.verify_and_decrypt(&pending, &back.layer, &resp, &mask, &back.sketch).unwrap(), clear_product(&x, &s.w, 2));
+        let b_in = pending.centered().to_vec();
+        assert_eq!(s.session.verify_and_decrypt(pending, &back.layer, &resp, &mask, &back.sketch).unwrap(), clear_product(&x, &s.w, 2));
         // strict decode
         assert_eq!(SketchBundle::decode(&bytes[..bytes.len() - 1]).err(), Some(BundleError::Truncated));
         let mut extra = bytes.clone();
@@ -2255,7 +2306,7 @@ mod tests {
         let at = bytes.len() / 2;
         flipped[at] ^= 1;
         if let Ok(b) = SketchBundle::decode(&flipped) {
-            assert!(!b.sketch.verify_row(lp, pending.centered(), &resp.b_star[..lp.n_cols], &s.session.upload()[0]) || b.encode() != bytes);
+            assert!(!b.sketch.verify_row(lp, &b_in[..lp.k], &resp.b_star[..lp.n_cols], &s.session.upload()[0]) || b.encode() != bytes);
         }
     }
 
