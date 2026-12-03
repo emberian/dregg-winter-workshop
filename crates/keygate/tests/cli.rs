@@ -845,11 +845,11 @@ fn tooth_real_multi_uid_separation() {
     assert!(stdout.matches("PASS:").count() >= 5, "{stdout}");
 }
 
-/// `#tooth`: an owner signs a channel policy offline, the operator installs
+/// An owner signs a channel policy offline, the operator installs
 /// it in a running daemon, and the agent gets a signature without ever being
 /// handed a key; a rollback is refused.
 #[test]
-fn tooth_cli_channel_sign_without_the_key() {
+fn cli_channel_agent_signs_without_the_key_and_cannot_replay() {
     let (origin, _heads) = upstream();
     let dir = private_tempdir();
     let state = dir.path().join("state");
