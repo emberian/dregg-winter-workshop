@@ -105,6 +105,7 @@
       <div class="toggle-row">
         <button class="btn primary" id="studio-create" type="button" disabled>1. Create Passkey (TouchID / Security Key)</button>
         <button class="btn primary" id="studio-prove" type="button" data-needs="credential" disabled>2. Sign Challenge &amp; Prove in ZK</button>
+        <button class="btn primary" id="studio-tap" type="button" data-needs="credential" disabled>3. One-tap login: channel key, vault, ZK delegation</button>
         <label class="studio-tier">Security tier
           <select id="studio-tier">
             <option value="Everyday80" selected>Everyday80 (&ge; 80-bit quantum)</option>
@@ -118,6 +119,11 @@
         <div class="m-box"><span>Proof size</span><strong id="studio-proof-kb">&mdash;</strong></div>
         <div class="m-box"><span>clientDataJSON</span><strong id="studio-cdj">&mdash;</strong></div>
         <div class="m-box"><span>Verdict</span><strong id="studio-verdict">&mdash;</strong></div>
+      </div>
+      <div class="metrics-strip">
+        <div class="m-box"><span>Channel voucher</span><strong id="studio-tap-voucher">&mdash;</strong></div>
+        <div class="m-box"><span>Memory vault</span><strong id="studio-tap-vault">&mdash;</strong></div>
+        <div class="m-box"><span>Delegation</span><strong id="studio-tap-delegate">&mdash;</strong></div>
       </div>
       <p>Credential commitment: <code id="studio-commit">&mdash;</code></p>
       <div class="toggle-row">

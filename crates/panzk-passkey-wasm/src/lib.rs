@@ -19,7 +19,17 @@
 //!   `stored_sign_count (4, LE)` give the proof bytes.
 //! * [`verify_webauthn_proof`]: `tier`, `rp_id`, `origin`, `challenge`, `key_commitment (32)`,
 //!   `policy`, `stored_sign_count`, `cdj_len (4, LE)`, `proof`.
+//!
+//! # Session keys from one passkey tap
+//!
+//! The same module holds the channel signer and memory vault of [`chan`], reached through
+//! [`chan_new`], [`chan_challenge`], [`delegation_challenge_for`], [`session_open`], [`session_restore`], [`chan_sign_state`],
+//! [`chan_sign_loop`], [`chan_verify`], [`vault_seal`], [`vault_open`] and [`chan_clear`]. Secrets
+//! stay in linear memory; each call returns `0` with its answer in the result buffer, `1` when
+//! authentication fails, and a negative number on a malformed request.
 #![deny(warnings)]
+
+pub mod chan;
 
 use std::sync::Mutex;
 
@@ -311,4 +321,242 @@ pub fn verify(req: &[u8]) -> Result<Result<(), String>, String> {
         };
         Ok(sys.verify_spine_with_profile(&stmt, profile, &proof).map_err(|e| format!("{e:?}")))
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Channel session and vault entry points
+// ---------------------------------------------------------------------------------------------
+
+static SESSION: Mutex<Option<chan::Session>> = Mutex::new(None);
+
+fn session<T>(f: impl FnOnce(&mut chan::Session) -> Result<(i32, Vec<u8>), String>) -> Result<(i32, Vec<u8>), String>
+where
+    T: Sized,
+{
+    let mut guard = SESSION.lock().expect("session");
+    let s = guard.as_mut().ok_or("no open session: call chan_new first")?;
+    f(s)
+}
+
+fn le64(b: &[u8], what: &str) -> Result<u64, String> {
+    Ok(u64::from_le_bytes(b.try_into().map_err(|_| format!("{what} must be 8 bytes"))?))
+}
+
+/// `epoch (8, LE)`, `seed (32)`: start an epoch with a fresh channel key; answers `pk_chan (32)`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chan_new(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let epoch = le64(f.next()?, "epoch")?;
+        let seed = f.array::<32>("seed")?;
+        f.finish()?;
+        let s = chan::Session::new(epoch, seed);
+        let pk = s.public().to_vec();
+        *SESSION.lock().expect("session") = Some(s);
+        Ok((0, pk))
+    })
+}
+
+/// `pk_chan (32)`, `epoch (8, LE)`: the delegation challenge for any key, without a session.
+/// A returning user's page computes it before the tap from the stored public key.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn delegation_challenge_for(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let pk = f.array::<32>("pk_chan")?;
+        let epoch = le64(f.next()?, "epoch")?;
+        f.finish()?;
+        Ok((0, chan::delegation_challenge(&pk, epoch).to_vec()))
+    })
+}
+
+/// No fields: the WebAuthn challenge delegating the current `pk_chan`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chan_challenge(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        Fields(req).finish()?;
+        session::<()>(|s| Ok((0, s.challenge().to_vec())))
+    })
+}
+
+/// `prf (32)`, `nonce (12)`: derive the vault key and answer the wrapped channel key
+/// (`nonce || ciphertext || tag`, `60` bytes).
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn session_open(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let prf = f.array::<32>("prf")?;
+        let nonce = f.array::<12>("nonce")?;
+        f.finish()?;
+        session::<()>(|s| Ok((0, s.open(&prf, nonce))))
+    })
+}
+
+/// `prf (32)`, `epoch (8, LE)`, `pk_chan (32)`, `wrapped`: reopen a wrapped channel key; answers
+/// `pk_chan`, or `1` when it does not authenticate.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn session_restore(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let prf = f.array::<32>("prf")?;
+        let epoch = le64(f.next()?, "epoch")?;
+        let pk = f.array::<32>("pk_chan")?;
+        let wrapped = f.next()?;
+        f.finish()?;
+        Ok(match chan::Session::restore(&prf, epoch, &pk, wrapped) {
+            Some(s) => {
+                *SESSION.lock().expect("session") = Some(s);
+                (0, pk.to_vec())
+            }
+            None => (1, b"the wrapped channel key does not authenticate".to_vec()),
+        })
+    })
+}
+
+/// `channel (32)`, `seq (8)`, `cum_fee (8)`, `mmr_root (32)`, `receipt_leaf (32)`: answers the
+/// `127`-byte state message followed by the `64`-byte Ed25519 signature.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chan_sign_state(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let channel = f.array::<32>("channel")?;
+        let seq = le64(f.next()?, "seq")?;
+        let cum_fee = le64(f.next()?, "cum_fee")?;
+        let root = f.array::<32>("mmr_root")?;
+        let leaf = f.array::<32>("receipt_leaf")?;
+        f.finish()?;
+        session::<()>(|s| {
+            let (msg, sig) = s.sign_state(&channel, seq, cum_fee, &root, &leaf);
+            let mut out = msg.to_vec();
+            out.extend_from_slice(&sig);
+            Ok((0, out))
+        })
+    })
+}
+
+/// `channel (32)`, `count (4, LE)`: sign `count` consecutive states (`seq = 1..=count`,
+/// `cum_fee = seq`) and answer the last signature. For timing the signer without call overhead.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chan_sign_loop(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let channel = f.array::<32>("channel")?;
+        let count = le32(f.next()?, "count")?;
+        f.finish()?;
+        session::<()>(|s| {
+            let mut last = [0u8; 64];
+            for seq in 1..=u64::from(count) {
+                last = s.sign_state(&channel, seq, seq, &[0; 32], &[0; 32]).1;
+            }
+            Ok((0, last.to_vec()))
+        })
+    })
+}
+
+/// `pk (32)`, `message`, `signature (64)`: `0` when the signature verifies, else `1`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chan_verify(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let pk = f.array::<32>("pk")?;
+        let msg = f.next()?;
+        let sig = f.array::<64>("signature")?;
+        f.finish()?;
+        Ok(if chan::verify_state(&pk, msg, &sig) { (0, Vec::new()) } else { (1, b"bad signature".to_vec()) })
+    })
+}
+
+/// `nonce (12)`, `aad`, `plaintext`: answers `nonce || ciphertext || tag`.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vault_seal(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let nonce = f.array::<12>("nonce")?;
+        let aad = f.next()?;
+        let pt = f.next()?;
+        f.finish()?;
+        session::<()>(|s| s.vault_seal(nonce, aad, pt).map(|b| (0, b)).ok_or_else(|| "vault is locked: call session_open".into()))
+    })
+}
+
+/// `aad`, `blob`: answers the plaintext, or `1` when the blob does not authenticate.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vault_open(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        let mut f = Fields(req);
+        let aad = f.next()?;
+        let blob = f.next()?;
+        f.finish()?;
+        session::<()>(|s| {
+            Ok(match s.vault_open(aad, blob) {
+                Some(pt) => (0, pt),
+                None => (1, b"the vault blob does not authenticate".to_vec()),
+            })
+        })
+    })
+}
+
+/// No fields: drop the session and its keys.
+///
+/// # Safety
+/// `ptr..ptr + len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chan_clear(ptr: *const u8, len: usize) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    let req = unsafe { request(ptr, len) };
+    run(|| {
+        Fields(req).finish()?;
+        *SESSION.lock().expect("session") = None;
+        Ok((0, Vec::new()))
+    })
 }

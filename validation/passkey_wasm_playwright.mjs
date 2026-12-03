@@ -1,16 +1,22 @@
-// Live check: a real Chromium CTAP2 virtual authenticator signs, panzk_passkey.wasm proves and
-// verifies in a worker. Serves docs/ from 127.0.0.1 only. Run:
-//   node validation/passkey_wasm_playwright.mjs [Everyday80|Standard128|both]
+// Live check: a real Chromium CTAP2 virtual authenticator (with the hmac-secret / `prf`
+// extension) signs, and panzk_passkey.wasm proves and verifies in a worker. One tap yields the
+// DRGCHN01 channel voucher, the sealed memory vault and the zero-knowledge delegation proof.
+// Serves docs/ from 127.0.0.1 only. Run:
+//   PLAYWRIGHT_PATH=<dir with node_modules/playwright, or playwright's index.mjs> \
+//     node validation/passkey_wasm_playwright.mjs [Everyday80|Standard128|both]
+// Without PLAYWRIGHT_PATH the bare module name `playwright` is resolved by Node.
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import os from "node:os";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-// Playwright is installed once per machine; point PLAYWRIGHT_DIR at that install (a directory holding node_modules/playwright).
-const playwrightDir = process.env.PLAYWRIGHT_DIR ?? path.join(os.homedir(), "tools", "playwright");
-const { chromium } = await import(pathToFileURL(path.join(playwrightDir, "node_modules", "playwright", "index.mjs")).href);
+const playwrightSpec = process.env.PLAYWRIGHT_PATH || "playwright";
+async function loadPlaywright(spec) {
+  if (!path.isAbsolute(spec)) return import(spec);
+  const file = fs.statSync(spec).isDirectory() ? path.join(spec, "node_modules", "playwright", "index.mjs") : spec;
+  return import(pathToFileURL(file).href);
+}
+const { chromium } = await loadPlaywright(playwrightSpec);
 
 const docs = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "docs");
 const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm" };
@@ -33,7 +39,7 @@ page.on("pageerror", (e) => consoleErrors.push(String(e)));
 const client = await page.context().newCDPSession(page);
 await client.send("WebAuthn.enable");
 await client.send("WebAuthn.addVirtualAuthenticator", {
-  options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true },
+  options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true },
 });
 
 // WebAuthn RP IDs cannot be IP addresses; `localhost` is mapped to the 127.0.0.1 server above.
@@ -73,6 +79,35 @@ for (const tier of tiers) {
   check(r.errors.length === 0, `${tier} studio reported no errors`);
   if (tier === "Everyday80") check(r.proofBytes > 150_000 && r.proofBytes < 260_000, `Everyday80 proof is ~200 KB (${(r.proofBytes / 1024).toFixed(1)} KB)`);
 }
+// One tap: PRF-derived vault and channel key, a 127 B DRGCHN/STATE/v1 voucher, and the ZK delegation proof.
+const tapTier = tiers[0];
+await page.selectOption("#studio-tier", tapTier);
+const tapOnce = async (n) => {
+  await page.evaluate(() => { window.passkeyStudio.tap = null; });
+  await page.click("#studio-tap");
+  await page.waitForFunction(() => window.passkeyStudio.tap || window.passkeyStudio.errors.length, null, { timeout: 600000 });
+  const errs = await page.evaluate(() => window.passkeyStudio.errors);
+  if (errs.length) { console.error("FAIL: studio errors:", errs, await page.textContent("#studio-log")); process.exit(1); }
+  const t = await page.evaluate(() => window.passkeyStudio.tap);
+  console.log(`one tap #${n}:`, JSON.stringify(t));
+  return t;
+};
+const first = await tapOnce(1);
+check(first.returning === false, "first tap opens a new epoch");
+check(first.prfBytes === 32, "the authenticator returned a 32-byte prf output");
+check(first.voucherMessageBytes === 127 && first.voucherVerified === true, "DRGCHN/STATE/v1 voucher is 127 B and verifies under the delegated key");
+check(first.voucherWrongKeyAccepted === false, "the voucher does not verify under another key");
+check(first.signUsEach < 1000, `10,000 vouchers signed in-module at ${first.signUsEach.toFixed(1)} µs each`);
+check(first.vaultRoundtrip === true && first.vaultTamperRejected === true, "vault episode seals, reopens, and a flipped bit is rejected");
+check(first.delegationVerified === true, `ZK delegation of pk_chan verifies (${(first.proofBytes / 1024).toFixed(1)} KB, prove ${Math.round(first.proveMs)} ms)`);
+if (tapTier === "Everyday80") check(first.proofBytes > 150_000 && first.proofBytes < 260_000, "delegation proof is about 194 KB");
+const second = await tapOnce(2);
+check(second.returning === true && second.pk === first.pk && second.epoch === first.epoch, "second tap restores the same channel key from the wrapped blob");
+check(second.vaultRecovered && JSON.parse(second.vaultRecovered).n === 1, "second tap reads the episode sealed by the first");
+check(second.delegationVerified === true && second.voucherVerified === true, "second tap proves delegation and signs again");
+const stored = await page.evaluate(() => localStorage.getItem("panzk.session.v1"));
+check(!/prf/i.test(stored), "stored session holds no prf output");
+
 check(consoleErrors.length === 0, `0 console errors${consoleErrors.length ? ": " + consoleErrors.join(" | ") : ""}`);
 await browser.close();
 server.close();

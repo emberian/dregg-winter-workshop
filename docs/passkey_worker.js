@@ -75,6 +75,44 @@ const handlers = {
   },
 };
 
+// Channel session and vault: every secret stays in the module; the page only sees public keys,
+// signatures and sealed blobs.
+function chan(name, fields, okCodes = [0]) {
+  const r = call(name, fields);
+  if (!okCodes.includes(r.code)) throw new Error(new TextDecoder().decode(r.out) || `${name} returned ${r.code}`);
+  return r;
+}
+const u64 = (n) => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(n), true); return b; };
+
+Object.assign(handlers, {
+  chanNew({ epoch, seed }) { return { pk: chan("chan_new", [u64(epoch), seed]).out }; },
+  chanChallenge() { return { challenge: chan("chan_challenge", []).out }; },
+  delegationChallengeFor({ pk, epoch }) { return { challenge: chan("delegation_challenge_for", [pk, u64(epoch)]).out }; },
+  sessionOpen({ prf, nonce }) { return { wrapped: chan("session_open", [prf, nonce]).out }; },
+  sessionRestore({ prf, epoch, pk, wrapped }) {
+    const r = chan("session_restore", [prf, u64(epoch), pk, wrapped], [0, 1]);
+    return { ok: r.code === 0 };
+  },
+  chanSign({ channel, seq, cumFee, mmrRoot, receiptLeaf }) {
+    const r = chan("chan_sign_state", [channel, u64(seq), u64(cumFee), mmrRoot, receiptLeaf]);
+    return { message: r.out.slice(0, 127), signature: r.out.slice(127), ms: r.ms };
+  },
+  chanSignLoop({ channel, count }) {
+    const r = chan("chan_sign_loop", [channel, u32(count)]);
+    return { last: r.out, ms: r.ms };
+  },
+  chanVerify({ pk, message, signature }) {
+    const r = chan("chan_verify", [pk, message, signature], [0, 1]);
+    return { ok: r.code === 0 };
+  },
+  vaultSeal({ nonce, aad, plaintext }) { return { blob: chan("vault_seal", [nonce, aad, plaintext]).out }; },
+  vaultOpen({ aad, blob }) {
+    const r = chan("vault_open", [aad, blob], [0, 1]);
+    return r.code === 0 ? { ok: true, plaintext: r.out } : { ok: false };
+  },
+  chanClear() { chan("chan_clear", []); return {}; },
+});
+
 self.onmessage = async (e) => {
   const { id, type, args } = e.data;
   try {
