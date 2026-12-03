@@ -63,24 +63,10 @@ pub const STEP_DEN: u64 = 1 << 18;
 /// Dense matrix entry count (for reference comparison against compact rank-1 `2 * DK` custody).
 pub const MAT: usize = DK * DK;
 pub const NBITS: usize = 2 * BITS * DK;
-/// Bytes of the core algebraic [`ErasureReceipt`] (`688 B`, byte-exact with `dreggference-wire`):
-/// realm, target, then 3 x (commit + 4 `B61Ext5` + transcript tag).
-pub const ERASURE_RECEIPT_CORE_BYTES: usize = 16 + 3 * (32 + 4 * 40 + 32);
-/// Bytes of the full custodian-attested [`ErasureReceipt`] (`1,072 B`):
-/// `688 B` algebraic core + `3 * 32 B` `prev_commits` + `3 * 32 B` Ed25519 pubkeys + `3 * 64 B` Ed25519 signatures.
-pub const ERASURE_RECEIPT_BYTES: usize = ERASURE_RECEIPT_CORE_BYTES + 3 * 32 + 3 * 32 + 3 * 64;
-/// Domain separation string for the 3-custodian Ed25519 attestation digest. Identical to
-/// `dreggference-wire::erasure::ERASURE_ATTEST_DOMAIN`, so one signature verifies in both.
-pub const ERASURE_ATTEST_DOMAIN: &[u8] = b"dreggference/erasure-attest/v4";
-
-/// Settlement context every custodian binds into its erasure attestation: the settlement program
-/// id and the job the erasure belongs to. A receipt signed for one scope does not verify under
-/// another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ErasureScope {
-    pub program: [u8; 32],
-    pub job_id: u64,
-}
+pub use hfhss_wire::erasure::{
+    erasure_attestation_digest, ErasureReject, ErasureScope, ERASURE_ATTEST_DOMAIN,
+    ERASURE_RECEIPT_BYTES, ERASURE_RECEIPT_CORE_BYTES,
+};
 
 /// A realm that aborted and was destroyed. Every later command on that realm id fails with this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -860,52 +846,16 @@ fn fingerprint_ext(chi: &mut TurboShake256, v: &[Ext5]) -> Ext5 {
     acc
 }
 
-/// Transcript binding tag for custodian `id` over EVERY field of [`ErasureReceipt`].
+/// Transcript binding tag for custodian `id` over EVERY field of [`ErasureReceipt`] (delegated to `hfhss-wire`).
 pub fn erasure_transcript_tag(id: usize, realm: u64, target: u64, prev_commits: &[[u8; 32]; 3], commits: &[[u8; 32]; 3], pi: &[[Ext5; 4]; 3]) -> [u8; 32] {
-    let mut h = TurboShake256::new(ds::COMMIT);
-    h.absorb(b"hfhss/plastic-memory/erasure-tag/v3")
-        .absorb_u64(id as u64)
-        .absorb_u64(realm)
-        .absorb_u64(target);
-    for c in prev_commits.iter().chain(commits) {
-        h.absorb(c);
-    }
-    for row in pi {
-        for x in row {
-            h.absorb(&x.to_bytes());
+    let mut wire_pi = [[hfhss_wire::fp61::Ext5::ZERO; 4]; 3];
+    for i in 0..3 {
+        for k in 0..4 {
+            wire_pi[i][k] = hfhss_wire::fp61::ext5_from_raw_u64s(pi[i][k].0)
+                .unwrap_or(hfhss_wire::fp61::Ext5::ZERO);
         }
     }
-    h.digest32()
-}
-
-/// Canonical 32-byte attestation digest signed by all 3 custodians:
-/// `TurboSHAKE256(0x23; ERASURE_ATTEST_DOMAIN || program || job_id || realm || target ||
-/// prev_commits || commits || TurboSHAKE256(0x23; core_688))`, integers 8-byte little-endian.
-/// Byte-identical to `dreggference-wire::erasure::erasure_attestation_digest`.
-pub fn erasure_attestation_digest(
-    scope: &ErasureScope,
-    realm: u64,
-    target: u64,
-    prev_commits: &[[u8; 32]; 3],
-    commits: &[[u8; 32]; 3],
-    core_receipt_bytes: &[u8],
-) -> [u8; 32] {
-    debug_assert_eq!(core_receipt_bytes.len(), ERASURE_RECEIPT_CORE_BYTES);
-    let core_digest = commit(core_receipt_bytes);
-    let mut h = TurboShake256::new(ds::COMMIT);
-    h.absorb(ERASURE_ATTEST_DOMAIN)
-        .absorb(&scope.program)
-        .absorb_u64(scope.job_id)
-        .absorb_u64(realm)
-        .absorb_u64(target);
-    for c in prev_commits {
-        h.absorb(c);
-    }
-    for c in commits {
-        h.absorb(c);
-    }
-    h.absorb(&core_digest);
-    h.digest32()
+    hfhss_wire::erasure::erasure_transcript_tag(id, realm, target, prev_commits, commits, &wire_pi)
 }
 
 fn encode_erasure_core(
@@ -931,10 +881,7 @@ fn encode_erasure_core(
 
 /// Custodian-attested erasure receipt (`1,072 B` binary = `688 B` algebraic core +
 /// `prev_commits` state chain + 3 custodian Ed25519 pubkeys + 3 strict Ed25519 signatures).
-///
-/// With 3-of-3 additive episode secret sharing, independent OS-entropy `alpha_i : B61Ext5`
-/// MAC key shares, and interactive 3-party OS-entropy zero-sum refresh, even two colluding
-/// custodians hold zero information about an honest custodian's deleted share or MAC key.
+/// Verification and binary wire codecs delegate to the single authoritative `hfhss_wire::erasure::ErasureReceipt`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErasureReceipt {
     pub realm: u64,
@@ -947,144 +894,109 @@ pub struct ErasureReceipt {
     pub signatures: [[u8; 64]; 3],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ErasureReject {
-    /// State commitments, masked state fingerprint, or transcript binding tags are invalid or tampered.
-    TranscriptBinding,
-    /// Value fingerprints do not sum to zero.
-    ValueRelation,
-    /// MAC fingerprints do not sum to zero.
-    MacRelation,
-    /// New state fails the live-state SPDZ MAC check.
-    StateMacCheck,
-    /// Pre-revocation state commitments do not match the expected prior state (or state did not transition).
-    PrevCommitMismatch,
-    /// Custodian public-key committee is invalid, duplicate, or mismatches the expected committee.
-    CustodianMismatch,
-    /// One or more custodian Ed25519 attestations failed strict verification.
-    InvalidSignature,
-}
-
 impl ErasureReceipt {
+    fn to_wire(&self) -> Result<hfhss_wire::erasure::ErasureReceipt, ErasureReject> {
+        let mut wire_pi = [[hfhss_wire::fp61::Ext5::ZERO; 4]; 3];
+        for i in 0..3 {
+            for k in 0..4 {
+                wire_pi[i][k] = self.pi[i][k]
+                    .to_wire()
+                    .ok_or(ErasureReject::TranscriptBinding)?;
+            }
+        }
+        Ok(hfhss_wire::erasure::ErasureReceipt {
+            realm: self.realm,
+            target: self.target,
+            prev_commits: self.prev_commits,
+            commits: self.commits,
+            pi: wire_pi,
+            transcript_tags: self.transcript_tags,
+            custodian_pks: self.custodian_pks,
+            signatures: self.signatures,
+        })
+    }
+
+    fn from_wire(w: hfhss_wire::erasure::ErasureReceipt) -> Self {
+        let mut pi = [[Ext5::ZERO; 4]; 3];
+        for i in 0..3 {
+            for k in 0..4 {
+                pi[i][k] = Ext5::from_wire(w.pi[i][k]);
+            }
+        }
+        Self {
+            realm: w.realm,
+            target: w.target,
+            prev_commits: w.prev_commits,
+            commits: w.commits,
+            pi,
+            transcript_tags: w.transcript_tags,
+            custodian_pks: w.custodian_pks,
+            signatures: w.signatures,
+        }
+    }
+
     fn sum(&self, k: usize) -> Ext5 {
         self.pi[0][k].add(self.pi[1][k]).add(self.pi[2][k])
     }
 
-    /// Checks ONLY the unauthenticated algebraic core (`sum(pi) == 0`, distinct non-zero `commits`,
-    /// and unkeyed `transcript_tags`).
-    ///
-    /// # Security Warning
-    ///
-    /// **NOT sufficient for standalone verification!** Because the algebraic sum equations are linear
-    /// over `B61Ext5`, an offline adversary without custodian keys can fabricate a receipt passing
-    /// this check by choosing arbitrary `pi[0], pi[1]` and setting `pi[2][k] = -(pi[0][k] + pi[1][k])`
-    /// for `k in {0, 1, 3}`. Always call [`ErasureReceipt::verify`] against the expected custodian
-    /// Ed25519 committee and prior state commitments.
     pub fn verify_algebraic_core_only(&self) -> Result<(), ErasureReject> {
-        if self.pi.iter().flatten().any(|v| v.0.iter().any(|&c| c >= P61)) { return Err(ErasureReject::TranscriptBinding); }
-        if self.commits.iter().any(|c| *c == [0u8; 32]) {
-            return Err(ErasureReject::TranscriptBinding);
-        }
-        if self.commits[0] == self.commits[1] || self.commits[1] == self.commits[2] || self.commits[0] == self.commits[2] {
-            return Err(ErasureReject::TranscriptBinding);
-        }
-        if self.sum(2) == Ext5::ZERO || self.pi.iter().all(|row| row[2] == Ext5::ZERO) {
-            return Err(ErasureReject::TranscriptBinding);
-        }
-        for i in 0..3 {
-            if self.transcript_tags[i] != erasure_transcript_tag(i, self.realm, self.target, &self.prev_commits, &self.commits, &self.pi) {
-                return Err(ErasureReject::TranscriptBinding);
-            }
-        }
-        if self.sum(0) != Ext5::ZERO {
-            return Err(ErasureReject::ValueRelation);
-        }
-        if self.sum(1) != Ext5::ZERO {
-            return Err(ErasureReject::MacRelation);
-        }
-        if self.sum(3) != Ext5::ZERO {
-            return Err(ErasureReject::StateMacCheck);
-        }
-        Ok(())
+        self.to_wire()?.verify_algebraic_core_only()
     }
 
-    /// Strict end-to-end verification over EVERY byte of the receipt:
-    /// 1. Verifies the algebraic core ([`Self::verify_algebraic_core_only`]).
-    /// 2. Enforces `prev_commits` chaining against `expected_prev_commits` and requires every
-    ///    custodian's state commitment to transition (`commits[i] != prev_commits[i]`).
-    /// 3. Enforces committee membership (`custodian_pks == expected_custodians`, all distinct non-zero).
-    /// 4. Verifies all 3 strict Ed25519 signatures (`verify_strict`, rejecting small-order/malleable
-    ///    signatures) over [`erasure_attestation_digest`] for `scope`.
     pub fn verify(
         &self,
         scope: &ErasureScope,
         expected_custodians: &[[u8; 32]; 3],
         expected_prev_commits: &[[u8; 32]; 3],
     ) -> Result<(), ErasureReject> {
-        self.verify_algebraic_core_only()?;
-        if expected_prev_commits.iter().any(|c| *c == [0u8; 32])
-            || expected_prev_commits[0] == expected_prev_commits[1]
-            || expected_prev_commits[1] == expected_prev_commits[2]
-            || expected_prev_commits[0] == expected_prev_commits[2]
-            || self.prev_commits != *expected_prev_commits
-        {
-            return Err(ErasureReject::PrevCommitMismatch);
-        }
-        if (0..3).any(|i| self.commits[i] == self.prev_commits[i]) {
-            return Err(ErasureReject::PrevCommitMismatch);
-        }
-        if expected_custodians.iter().any(|pk| *pk == [0u8; 32])
-            || expected_custodians[0] == expected_custodians[1]
-            || expected_custodians[1] == expected_custodians[2]
-            || expected_custodians[0] == expected_custodians[2]
-            || self.custodian_pks != *expected_custodians
-        {
-            return Err(ErasureReject::CustodianMismatch);
-        }
-        let msg = self.attestation_digest(scope);
-        for i in 0..3 {
-            let vk = VerifyingKey::from_bytes(&expected_custodians[i]).map_err(|_| ErasureReject::CustodianMismatch)?;
-            let sig = Signature::from_bytes(&self.signatures[i]);
-            vk.verify_strict(&msg, &sig).map_err(|_| ErasureReject::InvalidSignature)?;
-        }
-        Ok(())
+        self.to_wire()?
+            .verify(scope, expected_custodians, expected_prev_commits)
     }
 
-    /// [`Self::verify`] plus the rule `dreggference-wire::erasure::ErasureReceipt::verify`
-    /// applies before anything else: a settled job erases the realm and episode numbered by its
-    /// own job id (`realm == target == scope.job_id`).
     pub fn verify_settlement(
         &self,
         scope: &ErasureScope,
         expected_custodians: &[[u8; 32]; 3],
         expected_prev_commits: &[[u8; 32]; 3],
     ) -> Result<(), ErasureReject> {
-        if self.realm != scope.job_id || self.target != scope.job_id {
-            return Err(ErasureReject::TranscriptBinding);
-        }
-        self.verify(scope, expected_custodians, expected_prev_commits)
+        self.to_wire()?
+            .verify_settlement(scope, expected_custodians, expected_prev_commits)
     }
 
     pub fn opened_state_fingerprint(&self) -> Ext5 {
         self.sum(2)
     }
 
-    /// Exact `688 B` algebraic core bytes matching `dreggference-wire::erasure::ErasureReceipt::to_bytes`.
     pub fn to_core_bytes(&self) -> Vec<u8> {
-        encode_erasure_core(self.realm, self.target, &self.commits, &self.pi, &self.transcript_tags)
+        let mut out = Vec::with_capacity(ERASURE_RECEIPT_CORE_BYTES);
+        out.extend_from_slice(&self.realm.to_le_bytes());
+        out.extend_from_slice(&self.target.to_le_bytes());
+        for i in 0..3 {
+            out.extend_from_slice(&self.commits[i]);
+            for k in 0..4 {
+                out.extend_from_slice(&self.pi[i][k].to_bytes());
+            }
+            out.extend_from_slice(&self.transcript_tags[i]);
+        }
+        debug_assert_eq!(out.len(), ERASURE_RECEIPT_CORE_BYTES);
+        out
     }
 
-    /// `TurboSHAKE256(DS_COMMIT; core_688_bytes)` digest of the algebraic core.
     pub fn core_digest(&self) -> [u8; 32] {
-        commit(&self.to_core_bytes())
+        hfhss_wire::erasure::erasure_core_commit(&self.to_core_bytes())
     }
 
-    /// Canonical 32-byte attestation digest signed by all 3 custodians for `scope`.
     pub fn attestation_digest(&self, scope: &ErasureScope) -> [u8; 32] {
-        erasure_attestation_digest(scope, self.realm, self.target, &self.prev_commits, &self.commits, &self.to_core_bytes())
+        erasure_attestation_digest(
+            scope,
+            self.realm,
+            self.target,
+            &self.prev_commits,
+            &self.commits,
+            &self.to_core_bytes(),
+        )
     }
 
-    /// Full `1,072 B` attested binary wire encoding (`688 B` core || `prev_commits` || `custodian_pks` || `signatures`).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(ERASURE_RECEIPT_BYTES);
         out.extend_from_slice(&self.to_core_bytes());
@@ -1106,45 +1018,7 @@ impl ErasureReceipt {
     }
 
     pub fn try_from_bytes(b: &[u8]) -> Result<Self, field::DecodeError> {
-        if b.len() != ERASURE_RECEIPT_BYTES {
-            return Err(field::DecodeError::InvalidLength);
-        }
-        let realm = u64::from_le_bytes(b[0..8].try_into()?);
-        let target = u64::from_le_bytes(b[8..16].try_into()?);
-        let mut commits = [[0u8; 32]; 3];
-        let mut pi = [[Ext5::ZERO; 4]; 3];
-        let mut transcript_tags = [[0u8; 32]; 3];
-        let mut off = 16;
-        for i in 0..3 {
-            commits[i] = b[off..off + 32].try_into()?;
-            off += 32;
-            for k in 0..4 {
-                let raw = &b[off..off + 40];
-                pi[i][k] = Ext5::from_bytes(raw)?;
-                off += 40;
-            }
-            transcript_tags[i] = b[off..off + 32].try_into()?;
-            off += 32;
-        }
-        let mut prev_commits = [[0u8; 32]; 3];
-        for c in &mut prev_commits {
-            *c = b[off..off + 32].try_into()?;
-            off += 32;
-        }
-        let mut custodian_pks = [[0u8; 32]; 3];
-        for pk in &mut custodian_pks {
-            *pk = b[off..off + 32].try_into()?;
-            off += 32;
-        }
-        let mut signatures = [[0u8; 64]; 3];
-        for sig in &mut signatures {
-            *sig = b[off..off + 64].try_into()?;
-            off += 64;
-        }
-        debug_assert_eq!(off, ERASURE_RECEIPT_BYTES);
-        Ok(Self {
-            realm, target, commits, pi, transcript_tags, prev_commits, custodian_pks, signatures,
-        })
+        hfhss_wire::erasure::ErasureReceipt::try_from_bytes_strict(b).map(Self::from_wire)
     }
 
     pub fn to_dcbor(&self) -> Vec<u8> {

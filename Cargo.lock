@@ -205,6 +205,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -234,6 +240,12 @@ dependencies = [
  "crypto-common",
  "inout",
 ]
+
+[[package]]
+name = "const-oid"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "cpufeatures"
@@ -311,6 +323,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -341,6 +354,9 @@ dependencies = [
 [[package]]
 name = "dark-nonlin"
 version = "0.1.0"
+dependencies = [
+ "hfhss-wire",
+]
 
 [[package]]
 name = "dark-pcg-custody"
@@ -348,6 +364,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "hfhss-benches",
+ "hfhss-wire",
  "zeroize",
 ]
 
@@ -362,6 +379,7 @@ dependencies = [
  "dark-pcg-custody",
  "ed25519-dalek",
  "hfhss-benches",
+ "hfhss-wire",
  "matrixmultiply",
  "rand_core",
  "serde",
@@ -384,6 +402,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "der"
+version = "0.7.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
+dependencies = [
+ "const-oid",
+ "zeroize",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -398,7 +426,7 @@ name = "dsig-binfield"
 version = "0.1.0"
 source = "git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1#11b051615774fc1c46d28104e44ad42112c441b1"
 dependencies = [
- "dsig-field",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1)",
 ]
 
 [[package]]
@@ -407,12 +435,17 @@ version = "0.1.0"
 source = "git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1#11b051615774fc1c46d28104e44ad42112c441b1"
 
 [[package]]
+name = "dsig-field"
+version = "0.1.0"
+source = "git+https://github.com/emberian/dsig-v2.git?rev=2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2#2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2"
+
+[[package]]
 name = "dsig-keccak-gkr"
 version = "0.1.0"
 source = "git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1#11b051615774fc1c46d28104e44ad42112c441b1"
 dependencies = [
  "dsig-binfield",
- "dsig-field",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1)",
 ]
 
 [[package]]
@@ -420,7 +453,7 @@ name = "dsig-piop"
 version = "0.1.0"
 source = "git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1#11b051615774fc1c46d28104e44ad42112c441b1"
 dependencies = [
- "dsig-field",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1)",
  "dsig-whir",
 ]
 
@@ -430,7 +463,7 @@ version = "0.1.0"
 source = "git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1#11b051615774fc1c46d28104e44ad42112c441b1"
 dependencies = [
  "dsig-binfield",
- "dsig-field",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1)",
  "dsig-keccak-gkr",
  "dsig-whir",
 ]
@@ -441,7 +474,7 @@ version = "0.1.0"
 source = "git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1#11b051615774fc1c46d28104e44ad42112c441b1"
 dependencies = [
  "dsig-binfield",
- "dsig-field",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1)",
  "dsig-keccak-gkr",
  "dsig-piop",
  "dsig-ring-switch",
@@ -454,7 +487,7 @@ version = "0.1.0"
 source = "git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1#11b051615774fc1c46d28104e44ad42112c441b1"
 dependencies = [
  "dsig-binfield",
- "dsig-field",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1)",
 ]
 
 [[package]]
@@ -462,7 +495,7 @@ name = "dsig-whir"
 version = "0.1.0"
 source = "git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1#11b051615774fc1c46d28104e44ad42112c441b1"
 dependencies = [
- "dsig-field",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1)",
 ]
 
 [[package]]
@@ -471,6 +504,7 @@ version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
+ "pkcs8",
  "signature",
 ]
 
@@ -482,8 +516,10 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "serde",
  "sha2",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -589,9 +625,27 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 name = "hfhss-benches"
 version = "0.1.0"
 dependencies = [
+ "hfhss-wire",
  "rand_chacha",
  "rand_core",
  "sha3",
+]
+
+[[package]]
+name = "hfhss-wire"
+version = "0.1.0"
+dependencies = [
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2.git?rev=2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2)",
+ "ed25519-dalek",
+ "sha2",
+ "solana-define-syscall",
+]
+
+[[package]]
+name = "hfhss-wire-wasm"
+version = "0.1.0"
+dependencies = [
+ "hfhss-wire",
 ]
 
 [[package]]
@@ -730,7 +784,7 @@ version = "0.1.0"
 source = "git+https://github.com/emberian/panzk?rev=6ae552b24efb2744ef6030e8f661f8e5192aac34#6ae552b24efb2744ef6030e8f661f8e5192aac34"
 dependencies = [
  "dsig-binfield",
- "dsig-field",
+ "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2?rev=11b051615774fc1c46d28104e44ad42112c441b1)",
  "dsig-spine",
 ]
 
@@ -739,6 +793,16 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
+name = "pkcs8"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
+dependencies = [
+ "der",
+ "spki",
+]
 
 [[package]]
 name = "polyval"
@@ -931,6 +995,25 @@ name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
+dependencies = [
+ "rand_core",
+]
+
+[[package]]
+name = "solana-define-syscall"
+version = "5.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8506988b0997022c4f2801985d9c4dccfb18c16e6a38f30390a47d54efeca805"
+
+[[package]]
+name = "spki"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
+dependencies = [
+ "base64ct",
+ "der",
+]
 
 [[package]]
 name = "subtle"

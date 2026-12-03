@@ -11,6 +11,14 @@
 
   // ------------------------------------------------------------------ vector + provenance
   async function load() {
+    if (V.ready) {
+      try {
+        await V.ready;
+      } catch (e) {
+        $("prov").innerHTML = `<div class="loading">Could not load <code>hfhss_wire.wasm</code> (${esc(e.message)}). Serve the folder over HTTP, e.g. <code>python3 -m http.server -d docs</code>.</div>`;
+        return;
+      }
+    }
     let res;
     try {
       res = await fetch("vectors/real_bonsai27b_proof.json", { cache: "no-store" });

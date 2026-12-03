@@ -23,9 +23,9 @@
 pub mod qwen35_bridge;
 pub mod row_ledger;
 
-pub const P61: u64 = (1u64 << 61) - (1u64 << 54) + 1; // 0x1fc0_0000_0000_0001
-pub const TWO_P61: u64 = P61 << 1;
-const MASK54: u64 = (1u64 << 54) - 1;
+pub use hfhss_wire::fp61::{
+    add_p61, mul_p61, reduce_p61_lt_2p61sq, reduce_p61_u128, sub_p61, P61, TWO_P61,
+};
 const MASK61: u64 = (1u64 << 61) - 1;
 
 // ============================================================================
@@ -155,60 +155,8 @@ impl SplitMix64 {
 
 // ============================================================================
 // 1. Riesel-61 (`p61 = 127 * 2^54 + 1`) & Quintic `B61Ext5` Arithmetic
+//    (core `p61` ops re-exported from `hfhss_wire::fp61`)
 // ============================================================================
-
-#[inline(always)]
-pub fn add_p61(a: u64, b: u64) -> u64 {
-    let s = a + b;
-    if s >= P61 { s - P61 } else { s }
-}
-
-#[inline(always)]
-pub fn sub_p61(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { a + P61 - b }
-}
-
-/// Multiplier-free constant-time reduction modulo `p61 = 127 * 2^54 + 1`
-/// for any `x <= 2 * p61^2 - 2 * p61` (covers all products `(p61 - 1)^2` and
-/// 128-deep lazy folded sums `< 2^122.01 < 1.02 * p61^2`).
-///
-/// Uses `x = 2^54 * (128 * u + c1) + c0` and a pure 64-bit shift-only Mersenne-7
-/// quotient `q_sub = floor((u + c1) / 127)` (accurate within `0..=1`), yielding
-/// `x - q * p61 = (r << 54) + c0 - q` with zero integer multiplications.
-#[inline(always)]
-pub fn reduce_p61_lt_2p61sq(x: u128) -> u64 {
-    let lo = x as u64;
-    let c0 = lo & MASK54;
-    let c1 = (lo >> 54) & 0x7f;
-    let u = (x >> 61) as u64;
-
-    let s = u + c1;
-    let t1 = s + (s >> 7);
-    let t2 = t1 + (t1 >> 14);
-    let t3 = t2 + (t2 >> 28);
-    let q_sub = (t3 + (t3 >> 56)) >> 7;
-
-    let q = u + q_sub;
-    let r = (s + q_sub) - (q_sub << 7); // 128 * q_sub <= s + q_sub < 2^64: zero debug underflow!
-
-    let z = (r << 54) + c0 + TWO_P61 - q;
-    let z1 = if z >= TWO_P61 { z - TWO_P61 } else { z };
-    if z1 >= P61 { z1 - P61 } else { z1 }
-}
-
-/// Exact zero-multiplier reduction modulo `p61` over the ENTIRE `u128` domain `[0, 2^128 - 1]`.
-/// Pre-folds `h = x >> 61` (`< 2^67`) via `2^61 == 2^54 - 1 (mod p61)` into `< 2^121.01 < p61^2`.
-#[inline(always)]
-pub fn reduce_p61_u128(x: u128) -> u64 {
-    let h = x >> 61;
-    let folded = (x & (MASK61 as u128)) + (h << 54) - h;
-    reduce_p61_lt_2p61sq(folded)
-}
-
-#[inline(always)]
-pub fn mul_p61(a: u64, b: u64) -> u64 {
-    reduce_p61_lt_2p61sq((a as u128) * (b as u128))
-}
 
 /// Lazy 128-MAC dot product over `GF(p61)`: executes 128 `64x64 -> 128` MACs across
 /// dual 64-deep `u128` accumulators (`64 * (p61 - 1)^2 < 2^127.98 < 2^128`, zero overflow!)
