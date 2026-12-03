@@ -19,6 +19,14 @@ Proves that a valid ES256 WebAuthn assertion for a public challenge and origin m
 - **Native `Circle-P256` half (`dsig-circle-p256`):** Uses `v_2(p_256 + 1) = 96` over `C(F_{p_256})` for twin-coset DIF Circle-FFT, depth-9 zero-knowledge Quad-GKR for `e·G + r·Q - s·R = O` (complete projective formulas, canonical `< p_256`/`< n` range trees, no mod-`n` inversion), multiplicative 3-rep `GF(2^128)` `MacLink` (no Phase-2 commitment), and 1-round Interleaved Hiding Circle-BaseFold (`82.0 KB` `Everyday80` / `169.4–170.0 KB` `Standard128`).
 - **Unified `GF(2^64)` Binary Spine (default, `ZKP2`) or `panzk-voleith` (`ZKV2`):** The default spine commits wire-deduplicated Pancake glue, three SHA-256 compressions, and the `clientDataJSON` DFA inside one Frigo–shelat (`ePrint 2026/2770`) `ZK-Ligero(GF2^64)` Merkle tree (`rho = 1/8`), giving **`198.9–199.7 KB`** (`Everyday80`) and **`335.0–337.3 KB`** (`Standard128`) total proofs in **`514–599 ms`** (`264–307 MiB` RSS). VOLEitH mode pairs `everyday-80` (`tau = 16`), `qrom-s` (`tau = 22`), or `faest-128s` with `CircleEcdsaLinked`. Both halves commit `(qx, qy, e)` and three 128-bit masks concurrently, bind the binary commitment root into `Circle-P256`, and check three masked `GF(2^128)` MACs while rejecting profile downgrades, spliced halves, and codec malleability.
 
+#### One tap: channel key, memory vault and ZK delegation (`panzk-passkey-wasm`, `docs/studio.js`)
+One `navigator.credentials.get` carries the `prf` extension and a delegation challenge, `SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk_chan || epoch)`. From that single assertion the page gets:
+- a deterministic 32-byte `prf` secret that never leaves the device and follows the passkey across devices through the platform keychain, with no seed phrase. HKDF-SHA256 derives the AES-256-GCM `vault_key` that seals persistent memory episodes, and a wrapping key for the channel key;
+- a `DRGCHN/STATE/v1` voucher signer: Ed25519 over the `127 B` channel state that `dreggference` expects (checked against an independent Ed25519 implementation), about `70 µs` per signature in the browser module, with no wallet popup per prompt;
+- the `Everyday80` zero-knowledge proof (`~194 KB`) that the committed credential signed that challenge, so `pk_chan` is delegated without revealing the P-256 key or linking epochs.
+
+The channel key is generated for the epoch before the tap, because its public key must be inside the tap's own challenge; a key derived from the same tap's `prf` could not be. After the tap it is wrapped under the `prf`-derived key, so a returning tap recovers it and the vault. All of it runs in the worker's wasm module; the page handles only public keys, signatures and sealed blobs.
+
 ### Post-Quantum `zkTLS` 1.3 & Collaborative VOLEitH (`panzk-zktls`, `panzk-voleith`, `panzk-xorand`)
 Proves TLS 1.3 `ChaCha20-Poly1305` HTTP/1.1 + JSON oracle price quotes under committed session keys while hiding `Authorization`/`Cookie`/`X-Api-Key` headers across three backends:
 - **`ZkSpine` (`PZKTLS01`):** `XorAndZkCo` + `WiringZk` over `GF(2^64)` `ZK-Ligero` (`142.1 KB` `Everyday80` / `205.7 KB` `Standard128` single-record; `190.0 KB` / `261.8 KB` bidirectional).
@@ -65,8 +73,12 @@ cargo test --release -p panzk-passkey --test hiding
 # 3. Run zkTLS, collaborative VOLEitH, zkVM & compiled Pancake descriptor tests
 cargo test --release -p panzk-zktls && cargo test --release -p panzk-voleith --test collab && cargo test --release -p panzk-zkvm && cargo test --release -p panzk-prove --test examples
 
-# 4. Prove a live browser passkey in WebAssembly (headless Chromium + a virtual CTAP2 authenticator, served from 127.0.0.1)
-scripts/build_passkey_wasm.sh && RUNS=3 node validation/passkey_wasm_playwright.mjs both
+# 4. Prove a live browser passkey in WebAssembly and run the one-tap flow (headless Chromium + a virtual CTAP2 authenticator
+#    with the `prf` extension, served from 127.0.0.1). PLAYWRIGHT_PATH is a directory holding node_modules/playwright.
+scripts/build_passkey_wasm.sh && PLAYWRIGHT_PATH=/path/to/playwright-install RUNS=3 node validation/passkey_wasm_playwright.mjs both
+
+# 5. Channel signer, vault and HKDF vectors
+cargo test --release -p panzk-passkey-wasm --test chan
 ```
 
 To verify Lean-emitted Pancake artifacts byte-for-byte: `(cd lean && lake build panzk-emit && .lake/build/bin/panzk-emit --check ../crates/panzk-prove/artifacts ../vectors/crep.sexp ../programs/*.sexp)`.
