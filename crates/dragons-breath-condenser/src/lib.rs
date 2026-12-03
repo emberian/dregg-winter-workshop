@@ -7,3 +7,5 @@ pub mod gguf;
 pub mod backend;
 pub mod hypergraph_bridge;
 pub mod sparse_moe;
+pub mod net_pool;
+pub mod spec_verify;

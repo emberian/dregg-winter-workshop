@@ -3,8 +3,13 @@
 //! ```text
 //! dragon_chat [--prompt TEXT] [--backend clear|spray] [--loss F] [--byzantine F]
 //!             [--max-new N] [--float] [--weight-bits B] [--act-bits B]
+//!             [--workers HOST:PORT,...] [--spawn-local-workers N] [--spec-draft K]
 //!             [--steer-layer L] [--steer-token TEXT --steer-alpha A] [--ablate-token TEXT] [--probe-token TEXT]
 //! ```
+//! `--workers` runs the sprayed backend against real `dragon_worker` processes (task `i` is the `i`-th endpoint);
+//! `--spawn-local-workers N` starts N of them on loopback, `--loss` of them silent and `--byzantine` of them
+//! corrupting. `--spec-draft K` decodes speculatively: a local n-gram drafter proposes up to K-1 tokens and the
+//! target checks them in one B = K batch per layer; the token sequence is exactly the greedy one.
 //! `--float` runs the f32 reference model instead of the quantized integer path. The steer, ablate and probe
 //! flags edit and read the residual stream after layer `L` at the client, using the embedding of the first token
 //! of TEXT as the direction; they cost no network bytes.
@@ -12,6 +17,9 @@
 use std::io::Write;
 
 use dragons_breath_condenser::backend::{SprayConfig, SprayedBackend};
+use dragons_breath_condenser::net_pool::{spawn_local_pool, PoolOptions, TcpStripPool, WorkerFaults};
+use dragons_breath_condenser::spec_verify::{speculative_sprayed_generate, NgramDrafter};
+use dragons_breath_condenser::tiny_llm::chat_prompt;
 use dragons_breath_condenser::tiny_llm::{
     default_model_dir, ClearBackend, FloatLinear, QuantConfig, QuantLinear, ResidualHook, SmolLm,
 };
@@ -29,6 +37,9 @@ struct Args {
     alpha: f32,
     ablate: Option<String>,
     probe: Option<String>,
+    workers: Vec<String>,
+    spawn_local: usize,
+    spec_draft: usize,
 }
 
 fn parse() -> Result<Args, String> {
@@ -45,6 +56,9 @@ fn parse() -> Result<Args, String> {
         alpha: 4.0,
         ablate: None,
         probe: None,
+        workers: Vec::new(),
+        spawn_local: 0,
+        spec_draft: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -63,8 +77,11 @@ fn parse() -> Result<Args, String> {
             "--steer-alpha" => a.alpha = val("--steer-alpha")?.parse().map_err(|e| format!("{e}"))?,
             "--ablate-token" => a.ablate = Some(val("--ablate-token")?),
             "--probe-token" => a.probe = Some(val("--probe-token")?),
+            "--workers" => a.workers = val("--workers")?.split(',').map(str::to_string).collect(),
+            "--spawn-local-workers" => a.spawn_local = val("--spawn-local-workers")?.parse().map_err(|e| format!("{e}"))?,
+            "--spec-draft" => a.spec_draft = val("--spec-draft")?.parse().map_err(|e| format!("{e}"))?,
             "-h" | "--help" => {
-                println!("usage: dragon_chat [--prompt TEXT] [--backend clear|spray] [--loss F] [--byzantine F] [--max-new N] [--float] [--weight-bits B] [--act-bits B] [--steer-layer L] [--steer-token TEXT] [--steer-alpha A] [--ablate-token TEXT] [--probe-token TEXT]");
+                println!("usage: dragon_chat [--prompt TEXT] [--backend clear|spray] [--loss F] [--byzantine F] [--max-new N] [--float] [--weight-bits B] [--act-bits B] [--steer-layer L] [--steer-token TEXT] [--steer-alpha A] [--ablate-token TEXT] [--probe-token TEXT] [--workers HOST:PORT,...] [--spawn-local-workers N] [--spec-draft K]");
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument {other}")),
@@ -77,6 +94,12 @@ fn run() -> Result<(), String> {
     let a = parse()?;
     if a.backend != "clear" && a.backend != "spray" {
         return Err(format!("unknown backend {}", a.backend));
+    }
+    if (!a.workers.is_empty() || a.spawn_local > 0) && a.backend != "spray" {
+        return Err("--workers and --spawn-local-workers need --backend spray".into());
+    }
+    if a.spec_draft > 0 && (a.float || a.steer.is_some() || a.ablate.is_some() || a.probe.is_some()) {
+        return Err("--spec-draft runs the quantized path without residual hooks".into());
     }
     let dir = default_model_dir().map_err(|e| e.to_string())?;
     let m = SmolLm::load(&dir).map_err(|e| e.to_string())?;
@@ -117,9 +140,52 @@ fn run() -> Result<(), String> {
         }
         if a.backend == "spray" {
             let cfg = SprayConfig { loss: a.loss, byzantine: a.byzantine, ..SprayConfig::default() };
-            let backend = SprayedBackend::new(&qw, cfg);
+            // Keep the child processes alive until the run is over; dropping kills them.
+            let mut _local = None;
+            let backend = if a.spawn_local > 0 {
+                let n = a.spawn_local;
+                let silent = (a.loss * n as f64).round() as usize;
+                let corrupt = (a.byzantine * n as f64).round() as usize;
+                let faults: Vec<WorkerFaults> = (0..n)
+                    .map(|i| {
+                        if i < silent {
+                            WorkerFaults { drop_prob: 1.0, ..Default::default() }
+                        } else if i < silent + corrupt {
+                            WorkerFaults { corrupt_prob: 1.0, ..Default::default() }
+                        } else {
+                            WorkerFaults::default()
+                        }
+                    })
+                    .collect();
+                let (workers, pool) = spawn_local_pool(&faults, PoolOptions::default())?;
+                eprintln!("spawned {n} local workers ({silent} silent, {corrupt} corrupting): pids {:?}", workers.pids());
+                _local = Some(workers);
+                SprayedBackend::with_provider(&qw, cfg, Box::new(pool))
+            } else if !a.workers.is_empty() {
+                let pool = TcpStripPool::connect(&a.workers, PoolOptions::default()).map_err(|e| format!("connecting to workers: {e}"))?;
+                eprintln!("connected to {} workers", pool.len());
+                SprayedBackend::with_provider(&qw, cfg, Box::new(pool))
+            } else {
+                SprayedBackend::new(&qw, cfg)
+            };
             let mut lin = QuantLinear { weights: &qw, backend };
-            let r = m.chat_with(&mut lin, &a.prompt, a.max_new, &mut show, hook.as_mut()).map_err(|e| e.to_string())?;
+            let r = if a.spec_draft > 0 {
+                let ids = m.tok.encode(&chat_prompt(&a.prompt));
+                let mut drafter = NgramDrafter { max_ngram: 3 };
+                let mut n = 0usize;
+                let (out, st) = speculative_sprayed_generate(&m.core, &mut lin, &ids, a.max_new, &m.stop_tokens(), a.spec_draft, &mut drafter, |id| {
+                    n += 1;
+                    eprintln!("  token {n:>3}  id {id:>5}");
+                })
+                .map_err(|e| e.to_string())?;
+                eprintln!(
+                    "speculative: {} tokens in {} sprayed rounds (token-by-token would need {}); drafted {}, accepted {} (mean {:.2} per decoding round), largest batch {} rows",
+                    out.len(), st.rounds, ids.len() + out.len().saturating_sub(1), st.drafted, st.accepted, st.mean_accepted(), st.max_batch
+                );
+                (m.tok.decode(&out), out)
+            } else {
+                m.chat_with(&mut lin, &a.prompt, a.max_new, &mut show, hook.as_mut()).map_err(|e| e.to_string())?
+            };
             let st = &lin.backend.stats();
             eprintln!(
                 "sprayed {} projections: strips <= {} B, upload {} B, return {} B ({:.2}x clear), {} bad answers caught, {} honest blamed",
@@ -129,7 +195,16 @@ fn run() -> Result<(), String> {
             r
         } else {
             let mut lin = QuantLinear { weights: &qw, backend: ClearBackend::new(&qw) };
-            m.chat_with(&mut lin, &a.prompt, a.max_new, &mut show, hook.as_mut()).map_err(|e| e.to_string())?
+            if a.spec_draft > 0 {
+                let ids = m.tok.encode(&chat_prompt(&a.prompt));
+                let mut drafter = NgramDrafter { max_ngram: 3 };
+                let (out, st) = speculative_sprayed_generate(&m.core, &mut lin, &ids, a.max_new, &m.stop_tokens(), a.spec_draft, &mut drafter, |_| {})
+                    .map_err(|e| e.to_string())?;
+                eprintln!("speculative: {} tokens in {} rounds, accepted {}/{}", out.len(), st.rounds, st.accepted, st.drafted);
+                (m.tok.decode(&out), out)
+            } else {
+                m.chat_with(&mut lin, &a.prompt, a.max_new, &mut show, hook.as_mut()).map_err(|e| e.to_string())?
+            }
         }
     };
     println!("{text}");

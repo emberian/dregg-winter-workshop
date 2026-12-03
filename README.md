@@ -66,14 +66,44 @@ the biometric search. Largest coded strip: 147 KB.
 `dragon_chat` answers `What is the capital of France? Answer in one short sentence.` with "The capital
 of France is Paris." The quantized model answers `How many r's are in strawberry?` with "2", which is
 wrong (the answer is 3); the sprayed run reproduces exactly that text. Sprayed generation costs about
-3 s per token here because the whole fleet is simulated on one thread; the clear run takes 10 ms.
+3 s per token with the simulated fleet on one thread; the clear run takes 10 ms. With real worker processes
+the fleet's products run in parallel (see below).
+
+## Real workers and speculative verification
+
+`dragon_worker` is one strip worker as an OS process. It loads only the coded strips a client sends it
+(one 147 KB strip per projection for SmolLM2-135M, none of the other strips), answers `q C_task` and signs
+every answer with its own Ed25519 key. Frames are `b"DRGWKR01"`-tagged over persistent `TCP_NODELAY`
+sockets; the client takes each worker's key from its hello message (trust on first use). Fault flags
+`--drop-prob`, `--corrupt-prob` and `--delay-ms` make a worker silent, Byzantine or slow.
+
+`TcpStripPool` is the client: it sends each droplet to all workers at once and gathers answers with a
+per-droplet deadline. Once it holds enough answers to decode it waits only a short grace period, and it
+stops waiting at all for workers that missed the previous droplet, so dead or hung processes do not
+slow ignition. Use it with `dragon_chat --workers host:port,...` or `--spawn-local-workers N` (a
+`--loss` fraction of them silent, a `--byzantine` fraction corrupting); `dragon_bench` takes the same
+flags for its language-model run. `tests/net_workers.rs` spawns real worker processes, kills one, hangs
+one and corrupts one, and checks the output against the clear run token for token with no honest worker
+blamed.
+
+A one-row query costs `T + 1` droplets for `T` mask rows; a `B = K` batch costs `K + T + 2` droplets for
+`K` positions. `speculative_sprayed_generate` drafts up to `K - 1` tokens with a local clear drafter (an
+n-gram lookup in `dragon_chat --spec-draft K`), sends the pending token and the drafts as one causal
+batch (`LlamaCore::causal_step_batch`, one sprayed product per projection per layer), keeps the longest
+prefix the target agrees with and replaces the first wrong draft with the target's own token. The tokens
+are exactly those of token-by-token greedy decoding. Each batched pass is one sprayed round per
+projection per layer, so rounds saved equal tokens decided per pass; the prompt also goes through as
+one batch. Measured on SmolLM2-135M with 32 local worker processes (3 silent, 2 corrupting): the France
+prompt (43 tokens, 7 answer tokens, 21 drafted, 4 accepted by the n-gram drafter) took 6 sprayed rounds
+instead of 49, gave the same sentence, caught 39,060 bad answers and blamed no honest worker. The n-gram
+drafter accepts little on short chat answers; the gain here is mostly the batched prompt.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
 | `crates/dragons-breath-core` | `#![no_std]` + `alloc`: field, `spray`, `column_fountain`, `grid`, `engine`, RAA hint, security tiers, `twisted_pauli`, `cohomology`, `positive_cryptanalysis` |
-| `crates/dragons-breath-condenser` | `TensorProgram` DAG with VJP and fixed-point rescaling, TEE triad verifier, dead-drop PIR, SmolLM2 runner with `ResidualHook`, `sparse_moe`, `hypergraph_bridge`, PTQ1_0 GGUF loader, `dragon_chat`, `dragon_bench` |
+| `crates/dragons-breath-condenser` | `TensorProgram` DAG with VJP and fixed-point rescaling, TEE triad verifier, dead-drop PIR, SmolLM2 runner with `ResidualHook`, `sparse_moe`, `hypergraph_bridge`, PTQ1_0 GGUF loader, `net_pool` (TCP strip pool), `spec_verify`, `dragon_worker`, `dragon_chat`, `dragon_bench` |
 | `crates/dragons-breath-wasm` | WebAssembly exports behind the Studio (`docs/dragons_breath.wasm`) |
 | `lean/` | Lean 4.36 proofs, no external dependencies |
 
@@ -124,6 +154,8 @@ Stone–von Neumann (that the twisted algebra is a matrix algebra) is not formal
 ```sh
 cargo test --release --workspace
 cargo run --release -p dragons-breath-condenser --bin dragon_chat -- --backend spray --prompt "How many r's are in strawberry?"
+cargo build --release -p dragons-breath-condenser --bins
+target/release/dragon_chat --backend spray --spawn-local-workers 32 --loss 0.1 --byzantine 0.05 --spec-draft 8
 cargo build --release --target wasm32-unknown-unknown -p dragons-breath-wasm
 cp target/wasm32-unknown-unknown/release/dragons_breath_wasm.wasm docs/dragons_breath.wasm
 ```
