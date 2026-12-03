@@ -158,6 +158,7 @@ struct Inner {
     seat_admin: Mutex<()>,
     ref_readers: Mutex<crate::git_target::RefReaders>,
     solana_vaults: Mutex<BTreeMap<[u8; 32], Arc<crate::solana_vault::SolanaVaultSigner>>>,
+    channels: crate::channel_vault::ChannelVault,
     disk_slots: Arc<Semaphore>,
     /// Flips to `true` once; every flight and stream watches it.
     shutdown: watch::Sender<bool>,
@@ -456,6 +457,7 @@ impl Broker {
                     .map_err(keygate_core::journal::JournalError::Io)?;
             }
         }
+        let channels = crate::channel_vault::ChannelVault::open(state_dir, &master, broker_uid)?;
         let operator_uids = if config.broker.operator_uids.is_empty() {
             vec![std::fs::metadata(state_dir)?.uid()]
         } else {
@@ -487,6 +489,7 @@ impl Broker {
                 seat_admin: Mutex::new(()),
                 ref_readers: Mutex::default(),
                 solana_vaults: Mutex::new(BTreeMap::new()),
+                channels,
                 disk_slots: Arc::new(Semaphore::new(16)),
                 shutdown: watch::Sender::new(false),
                 flights: watch::Sender::new(0),
@@ -626,6 +629,91 @@ impl Broker {
             })?
         };
         signer.update_policy(next, Some((&self.inner.audit, caller.uid)))
+    }
+
+    // ----- inference channels -----------------------------------------------
+
+    /// The public key of the broker-held channel signing key for `key_id`.
+    /// This is the channel user to open on chain and the `broker_pubkey` an
+    /// owner signs into the channel policy.
+    pub fn channel_public_key(
+        &self,
+        key_id: &[u8; 32],
+    ) -> Result<[u8; 32], crate::channel_vault::ChannelVaultError> {
+        self.inner.channels.public_key(key_id)
+    }
+
+    /// Install an owner-signed channel policy, or replace one with a higher
+    /// version (audited first; fails closed). Operator surface.
+    pub fn set_channel_policy(
+        &self,
+        signed: keygate_solana_policy::SignedChannelPolicy,
+        by: Caller,
+    ) -> Result<(), crate::channel_vault::ChannelVaultError> {
+        self.inner
+            .channels
+            .set_policy(signed, &self.inner.audit, by.uid)
+    }
+
+    pub fn channel_status(
+        &self,
+        channel_id: &[u8; 32],
+    ) -> Result<crate::channel_vault::ChannelStatus, crate::channel_vault::ChannelVaultError> {
+        self.inner.channels.status(channel_id)
+    }
+
+    /// Decode a canonical `TAG_SIGN_CHANNEL_STATE` action, check it against
+    /// the channel's stateful policy on the broker's clock, make the audit
+    /// record and the new ledger durable, and sign. Only the policy's
+    /// `agent_uid` may ask.
+    pub fn sign_channel_state(
+        &self,
+        caller: Caller,
+        raw_dcbor: &[u8],
+    ) -> Result<crate::channel_vault::SignedChannelState, crate::channel_vault::ChannelVaultError>
+    {
+        use crate::channel_vault::ChannelVaultError;
+        let (update, uid) = self.admit_channel_caller(caller, raw_dcbor)?;
+        let now = unix_time().map_err(|e| ChannelVaultError::Clock(e.to_string()))?;
+        self.inner
+            .channels
+            .sign(update, now, &self.inner.audit, uid)
+    }
+
+    /// The part of [`Self::sign_channel_state`] that touches no disk.
+    pub(crate) fn admit_channel_caller(
+        &self,
+        caller: Caller,
+        raw_dcbor: &[u8],
+    ) -> Result<
+        (keygate_solana_policy::ChannelStateUpdate, u32),
+        crate::channel_vault::ChannelVaultError,
+    > {
+        use crate::channel_vault::ChannelVaultError;
+        if *self.inner.shutdown.borrow() {
+            return Err(ChannelVaultError::ShuttingDown);
+        }
+        let Some(uid) = caller.uid else {
+            return Err(ChannelVaultError::CallerDenied(
+                "this transport has no peer credentials".into(),
+            ));
+        };
+        if !self.may_call(Some(uid)) {
+            return Err(ChannelVaultError::CallerDenied(
+                "this peer runs as the broker's own uid, which can read the master key directly"
+                    .into(),
+            ));
+        }
+        let update = keygate_solana_policy::ChannelStateUpdate::from_dcbor_bytes(raw_dcbor)?;
+        if !self.inner.channels.is_agent(&update.channel_id, uid) {
+            return Err(ChannelVaultError::NotYourChannel);
+        }
+        Ok((update, uid))
+    }
+
+    /// Whether `uid` is the agent of `channel_id`. Touches no disk.
+    pub(crate) fn is_channel_agent(&self, channel_id: &[u8; 32], uid: u32) -> bool {
+        self.inner.channels.is_agent(channel_id, uid)
     }
 
     /// May a peer with this uid make calls? In a separated deployment a

@@ -118,6 +118,20 @@ Every flight waits on in-memory `tokio::sync::watch` channels; nothing polls and
 
 ---
 
+### 1.7 Inference channels
+
+A channel is a payment channel from a broker-held key to one worker. The broker's only act is to sign its next state.
+
+- **Key.** `blake3::keyed_hash(master.derive("keygate 2026-12 channel signer root v1"), key_id)` is the Ed25519 seed for `key_id`. It is never written or exported; `channel key` returns the public key.
+- **Policy** (`ChannelPolicy`, 172 canonical bytes plus the owner's signature): `channel_id, key_id, owner_pubkey, broker_pubkey, policy_version, deposit_cap, max_fee_per_prompt, window_secs, window_fee_cap, agent_uid`. Installed by an operator; replaced only by a higher version under the same owner, channel and key, keeping the ledger.
+- **Action** (canonical dCBOR, at most 132 bytes): `[4, channel_id(bstr 32), seq, cum_fee, delta_fee, settled_mmr_root(bstr 32), receipt_leaf(bstr 32), settled_freivalds_ok(0|1)]`. This grammar is separate from the vault action grammar, which refuses every byte string.
+- **Signed message** (127 bytes): `"DRGCHN/STATE/v1" || channel_id || seq u64le || cum_fee u64le || settled_mmr_root || receipt_leaf`. Its first two bytes are an unsatisfiable legacy Solana message header. `channel_id` is all that binds a signature to a channel: the on-chain program must make it unique per channel instance (program, parties and opening), or states can be replayed between instances.
+- **Admission**, against the broker's clock: the caller's peer uid is `agent_uid`; the flag is 1; `last_seq < seq <= last_seq + 2^20`; `delta_fee <= max_fee_per_prompt`; `cum_fee == last_cum_fee + delta_fee <= deposit_cap`; fees in the sliding window plus `delta_fee` within `window_fee_cap`. The window is kept in 64 buckets and overstates by less than one bucket; a clock that steps back does not advance it.
+- **Order.** Audit record with the message, `fdatasync`; atomic durable replacement of `channels/<channel_id>.json`; signature. If either write fails nothing is signed; a failed ledger write also stops that channel until restart. A channel file that does not verify stops the broker from starting. A crash between the ledger write and the reply loses that signature but keeps its spend: the next state's `cum_fee` includes it.
+- **Not protected.** `settled_freivalds_ok`, `settled_mmr_root` and `receipt_leaf` are the agent's statements. The broker does not verify the response, the receipt or the tree. Restoring an old copy of the state directory restores old ledgers.
+
+---
+
 ## 2. Deployment
 
 `[broker] deployment`:
@@ -142,7 +156,7 @@ What keygate cannot do for you: create the separate uid, make the socket reachab
 
 Each transport limits accepted connections (`max_connections`, default 256). Durable work runs on a blocking pool of at most 16 jobs.
 
-1. **Unix socket**: length-prefixed JSON frames: `hello`, `mint-macaroon`, `attenuate`, `present`, `provider-authorize|forward|stream`, `service-authorize|forward|stream`, and operator `set`, `revoke`, `revoke-seat`, `forget`, `ls`, `status`.
+1. **Unix socket**: length-prefixed JSON frames: `hello`, `mint-macaroon`, `attenuate`, `present`, `provider-authorize|forward|stream`, `service-authorize|forward|stream`, and operator `set`, `revoke`, `revoke-seat`, `forget`, `ls`, `status`, `channel-key`, `channel-set-policy`, and `channel-sign` / `channel-status` for a channel's agent uid (§1.7).
    - Peer uid comes from the kernel (`SO_PEERCRED` / `getpeereid`).
    - A connection may send frames of at most 64 KiB until it `present`s a token that verifies for a row; then up to that row's request size. Frame memory grows only as bytes arrive. A frame must complete within `request_read_timeout_ms`; an idle connection is closed after `idle_timeout_ms`.
    - The client checks who is listening before sending anything. Told a broker uid (`--broker-uid`), it requires exactly that. Otherwise it trusts only a listener that is root or the client's own uid, that owns the socket file, at a path no one else could have rearranged (the same ancestor rule as above).
@@ -150,7 +164,7 @@ Each transport limits accepted connections (`max_connections`, default 256). Dur
    - The token and route are verified from the request head. The body is then limited to what that token may send to that row, refused from `Content-Length` alone when it announces more, and must arrive within `request_read_timeout_ms`, as must the head.
    - `Idempotency-Key` (or `x-keygate-request-id`) identifies a request for deduplication; `Idempotency-Key` is also forwarded where the row allows it. Without one, only buffered non-GET calls are deduplicated.
    - Upstream reply headers in `x-keygate-*`, hop-by-hop headers and headers named in `Connection` are not passed to the caller.
-3. **CLI**: `init`, `serve`, `hello`, `set` (secret on stdin), `revoke [--forget]`, `revoke-seat`, `forget`, `ls`, `status`, `mint`, `attenuate` and `inspect` (offline), `authorize`, `forward`, `stream`. Secrets and tokens never appear in argv.
+3. **CLI**: `init`, `serve`, `hello`, `set` (secret on stdin), `revoke [--forget]`, `revoke-seat`, `forget`, `ls`, `status`, `mint`, `attenuate` and `inspect` (offline), `authorize`, `forward`, `stream`, and `channel key|sign-policy|set-policy|sign|status`. Secrets and tokens never appear in argv.
 
 ## 4. Tests
 

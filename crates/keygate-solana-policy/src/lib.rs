@@ -12,10 +12,22 @@
 //! 4. Every post-trade balance vector `x'` is checked against the owner's
 //!    signed linear position/concentration limits (`A x' <= b`) in exact `i128`
 //!    arithmetic.
+//!
+//! [`channel`] is a second closed grammar and stateful policy, for signing
+//! `DRGCHN01` inference-channel states.
 
+pub mod channel;
 pub mod limits;
 pub mod policy;
 pub mod schema;
+
+pub use channel::{
+    channel_state_message, ChannelError, ChannelLedger, ChannelPolicy, ChannelPolicyEngine,
+    ChannelStateUpdate, PreparedChannelUpdate, SignedChannelPolicy, CHANNEL_POLICY_LEN,
+    CHANNEL_POLICY_SIGN_DOMAIN, CHANNEL_STATE_DOMAIN, CHANNEL_STATE_LEN, CHANNEL_STATE_MESSAGE_LEN,
+    MAX_CHANNEL_ACTION_DCBOR_BYTES, MAX_SEQ_STEP, MAX_WINDOW_ENTRIES, MAX_WINDOW_SECS,
+    SIGNED_CHANNEL_POLICY_LEN, TAG_SIGN_CHANNEL_STATE,
+};
 
 pub use limits::{
     ceil_bps_floor, check_slippage_floor, compute_nav_usd, compute_notional_usd, min_allowed_nav,

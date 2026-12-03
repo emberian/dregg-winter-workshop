@@ -5,6 +5,7 @@
 //! credentials, [`gateway`] is the opt-in loopback HTTP listener, and
 //! [`client`] is the socket client the CLI and tests use.
 
+pub mod channel_vault;
 pub mod client;
 pub mod engine;
 pub mod gateway;
@@ -16,6 +17,7 @@ pub mod unix;
 pub mod vault;
 pub mod wire;
 
+pub use channel_vault::{ChannelStatus, ChannelVaultError, SignedChannelState};
 pub use engine::{
     Authorized, Broker, BrokerOptions, BufferedReply, Caller, HeaderMode, LiveStream, StreamItem,
     StreamOutcome,
