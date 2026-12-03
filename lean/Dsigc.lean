@@ -6,6 +6,8 @@ import Dsig.Hypergraph.ChainStep
 import Dsig.Hypergraph.ModelEmit
 import Dsig.Hypergraph.DcborFast
 import Dsig.Compiler.Coeffects
+import Dsig.Compiler.WRegion
+import Dsig.Compiler.CatenaLower
 import Dsig.Emit.NfaSpec
 import Dsig.Emit.DatalogDescriptor
 import Dsig.Emit.FarkasSpec
@@ -41,6 +43,8 @@ open Dsig.Emit.Dcbor
 open Dsig.Hypergraph
 open Dsig.Hypergraph.Weld
 open Dsig.Compiler.Coeffects
+open Dsig.Compiler.WRegion
+open Dsig.Compiler.CatenaLower
 
 namespace Dsigc
 
@@ -808,9 +812,241 @@ private def cmdEvalPan (req : Cbor) : Except String Cbor := do
   let (res, _) ← evalPanCall funMap entry args {}
   pure (.array (res.flatten.map fun w => .uint w.toNat))
 
+/-! ## Commands 9..13: Catena CSR OpenHypergraph -> `WRegion` / `Weld.Region` / Direct Eval -/
+
+private partial def decodeCatenaObj : Cbor → Option CatenaObj
+  | .array [.uint 0] => some .empty
+  | .array [.uint 1] => some .leaf
+  | .array [.uint 2, .text opBs, .uint ar, .array argsC] => do
+    let op ← cborTextToString opBs
+    let args ← argsC.mapM decodeCatenaObj
+    pure (.node op ar args)
+  | _ => none
+
+private def decodeCatenaEdge : Cbor → Option CatenaEdge
+  | .array [.text opBs, .array ssC, .array tsC, .array srcsC, .array tgtsC] => do
+    let op ← cborTextToString opBs
+    let ss ← decodeUints ssC
+    let ts ← decodeUints tsC
+    let srcs ← decodeUints srcsC
+    let tgts ← decodeUints tgtsC
+    pure ⟨op, ss, ts, srcs, tgts⟩
+  | _ => none
+
+private def decodeCatenaTerm : Cbor → Option CatenaTerm
+  | .array [.text nameBs, .array nodesC, .array edgesC, .array srcsC, .array tgtsC, .uint qEmpty] => do
+    let name ← cborTextToString nameBs
+    let nodes ← nodesC.mapM decodeCatenaObj
+    let edges ← edgesC.mapM decodeCatenaEdge
+    let srcs ← decodeUints srcsC
+    let tgts ← decodeUints tgtsC
+    pure ⟨name, nodes, edges, srcs, tgts, qEmpty != 0⟩
+  | _ => none
+
+private def decodeCatenaProg : Cbor → Option CatenaProg
+  | .array [.array defsC, .array entriesC] => do
+    let terms ← defsC.mapM decodeCatenaTerm
+    let entries ← entriesC.mapM fun
+      | .text bs => cborTextToString bs
+      | _ => none
+    pure ⟨terms.map fun t => (t.name, t), entries⟩
+  | _ => none
+
+private def encodeWPort : WPort → Cbor
+  | .inp i => .array [.uint 0, .uint i]
+  | .out n k => .array [.uint 1, .uint n, .uint k]
+
+private def decodeWPort : Cbor → Option WPort
+  | .array [.uint 0, .uint i] => some (.inp i)
+  | .array [.uint 1, .uint n, .uint k] => some (.out n k)
+  | _ => none
+
+private def encodeWBinOp : WBinOp → Nat
+  | .add => 0 | .sub => 1 | .mul => 2 | .udiv => 3
+  | .urem => 4 | .and => 5 | .or => 6 | .xor => 7
+
+private def decodeWBinOp : Nat → Option WBinOp
+  | 0 => some .add | 1 => some .sub | 2 => some .mul | 3 => some .udiv
+  | 4 => some .urem | 5 => some .and | 6 => some .or | 7 => some .xor
+  | _ => none
+
+private def encodeWCmpOp : WCmpOp → Nat
+  | .eq => 0 | .ne => 1 | .ult => 2 | .ule => 3 | .ugt => 4
+  | .uge => 5 | .slt => 6 | .sle => 7 | .sgt => 8 | .sge => 9
+
+private def decodeWCmpOp : Nat → Option WCmpOp
+  | 0 => some .eq | 1 => some .ne | 2 => some .ult | 3 => some .ule | 4 => some .ugt
+  | 5 => some .uge | 6 => some .slt | 7 => some .sle | 8 => some .sgt | 9 => some .sge
+  | _ => none
+
+private def encodeWShiftOp : WShiftOp → Nat
+  | .lsl => 0 | .lsr => 1 | .asr => 2
+
+private def decodeWShiftOp : Nat → Option WShiftOp
+  | 0 => some .lsl | 1 => some .lsr | 2 => some .asr
+  | _ => none
+
+private def encodeWGuard : WGuard → Nat
+  | .rangeOnly => 0 | .mulEq => 1 | .addEq => 2
+  | .ultDep => 3 | .uleDep => 4 | .inBounds => 5
+
+private def decodeWGuard : Nat → Option WGuard
+  | 0 => some .rangeOnly | 1 => some .mulEq | 2 => some .addEq
+  | 3 => some .ultDep | 4 => some .uleDep | 5 => some .inBounds
+  | _ => none
+
+private def encodeWRegSort : WRegSort → Cbor
+  | .word64 => .array [.uint 0]
+  | .bool => .array [.uint 1]
+  | .slice len => .array [.uint 2, .uint len]
+  | .fp61 => .array [.uint 3]
+
+private def decodeWRegSort : Cbor → Option WRegSort
+  | .array [.uint 0] => some .word64
+  | .array [.uint 1] => some .bool
+  | .array [.uint 2, .uint len] => some (.slice len)
+  | .array [.uint 3] => some .fp61
+  | _ => none
+
+private local instance : Inhabited Cbor := ⟨.uint 0⟩
+
+private partial def encodeWRegion : WRegion → Cbor
+  | .mk ins nodes outs =>
+    .array [.array (ins.map encodeWRegSort), .array (nodes.map encodeWNode), .array (outs.map encodeWPort)]
+where
+  encodeWNode : WNode → Cbor
+    | .const64 c => .array [.uint 0, .uint c.toNat]
+    | .binOp op a b => .array [.uint 1, .uint (encodeWBinOp op), encodeWPort a, encodeWPort b]
+    | .cmpOp op a b => .array [.uint 2, .uint (encodeWCmpOp op), encodeWPort a, encodeWPort b]
+    | .shiftConst op a k => .array [.uint 3, .uint (encodeWShiftOp op), encodeWPort a, .uint k]
+    | .assertNz c => .array [.uint 4, encodeWPort c]
+    | .gamma p args t e => .array [.uint 5, encodeWPort p, .array (args.map encodeWPort), encodeWRegion t, encodeWRegion e]
+    | .theta trip args body => .array [.uint 6, .uint trip, .array (args.map encodeWPort), encodeWRegion body]
+    | .angelicWitness w g deps => .array [.uint 7, .uint w, .uint (encodeWGuard g), .array (deps.map encodeWPort)]
+    | .ramLoad lv av => .array [.uint 8, encodeWPort lv, encodeWPort av]
+    | .ramStore lv av vv => .array [.uint 9, encodeWPort lv, encodeWPort av, encodeWPort vv]
+    | .shoutRead tid lv iv => .array [.uint 10, .uint tid, encodeWPort lv, encodeWPort iv]
+    | .coprocCall _ i o => .array [.uint 11, encodeWPort i, encodeWPort o]
+
+private partial def decodeWRegion : Cbor → Option WRegion
+  | .array [.array insC, .array nodesC, .array outsC] => do
+    let ins ← insC.mapM decodeWRegSort
+    let nodes ← nodesC.mapM decodeWNode
+    let outs ← outsC.mapM decodeWPort
+    pure (.mk ins nodes outs)
+  | _ => none
+where
+  decodeWNode : Cbor → Option WNode
+    | .array [.uint 0, .uint c] => some (.const64 (BitVec.ofNat 64 c))
+    | .array [.uint 1, .uint op, aC, bC] => do
+      pure (.binOp (← decodeWBinOp op) (← decodeWPort aC) (← decodeWPort bC))
+    | .array [.uint 2, .uint op, aC, bC] => do
+      pure (.cmpOp (← decodeWCmpOp op) (← decodeWPort aC) (← decodeWPort bC))
+    | .array [.uint 3, .uint op, aC, .uint k] => do
+      pure (.shiftConst (← decodeWShiftOp op) (← decodeWPort aC) k)
+    | .array [.uint 4, cC] => (decodeWPort cC).map .assertNz
+    | .array [.uint 5, pC, .array argsC, tC, eC] => do
+      pure (.gamma (← decodeWPort pC) (← argsC.mapM decodeWPort) (← decodeWRegion tC) (← decodeWRegion eC))
+    | .array [.uint 6, .uint trip, .array argsC, bodyC] => do
+      pure (.theta trip (← argsC.mapM decodeWPort) (← decodeWRegion bodyC))
+    | .array [.uint 7, .uint w, .uint g, .array depsC] => do
+      pure (.angelicWitness w (← decodeWGuard g) (← depsC.mapM decodeWPort))
+    | .array [.uint 8, lC, aC] => do
+      pure (.ramLoad (← decodeWPort lC) (← decodeWPort aC))
+    | .array [.uint 9, lC, aC, vC] => do
+      pure (.ramStore (← decodeWPort lC) (← decodeWPort aC) (← decodeWPort vC))
+    | .array [.uint 10, .uint tid, lC, iC] => do
+      pure (.shoutRead tid (← decodeWPort lC) (← decodeWPort iC))
+    | .array [.uint 11, iC, oC] => do
+      pure (.coprocCall .intMul129 (← decodeWPort iC) (← decodeWPort oC))
+    | _ => none
+
+private partial def wregionStats : WRegion → Nat × Bool × Bool
+  | .mk _ nodes _ =>
+    nodes.foldl (fun (cnt, hasRam, hasShout) n =>
+      match n with
+      | .gamma _ _ t e =>
+        let (ct, rt, st) := wregionStats t
+        let (ce, re, se) := wregionStats e
+        (cnt + 1 + ct + ce, hasRam || rt || re, hasShout || st || se)
+      | .theta _ _ b =>
+        let (cb, rb, sb) := wregionStats b
+        (cnt + 1 + cb, hasRam || rb, hasShout || sb)
+      | .ramLoad .. | .ramStore .. => (cnt + 1, true, hasShout)
+      | .shoutRead .. => (cnt + 1, hasRam, true)
+      | _ => (cnt + 1, hasRam, hasShout)) (0, false, false)
+
+private def resolveProg (store : Std.HashMap Nat CatenaProg) (c : Cbor) : Except String CatenaProg :=
+  match c with
+  | .uint h =>
+    match store.get? h with
+    | some p => .ok p
+    | none => .error s!"GRAPH|unknown catena program handle {h}"
+  | other =>
+    match decodeCatenaProg other with
+    | some p => .ok p
+    | none => .error "GRAPH|invalid CatenaProg dCBOR"
+
+private def cmdLowerCatenaRegion (store : Std.HashMap Nat CatenaProg) (req : Cbor) : Except String Cbor := do
+  let .array [progC, .text defBs] := req | throw "GRAPH|lower-catena-region: expected [prog_or_handle, def]"
+  let prog ← resolveProg store progC
+  let some defName := cborTextToString defBs | throw "GRAPH|invalid def UTF-8"
+  match lowerCatenaProgToWeldRegion prog defName with
+  | .ok r => pure (text r.term)
+  | .error e => throw e.encodeMsg
+
+private def cmdLowerCatenaWRegion (store : Std.HashMap Nat CatenaProg) (req : Cbor) : Except String Cbor := do
+  let .array [progC, .text defBs, .uint allowRam] := req
+    | throw "GRAPH|lower-catena-wregion: expected [prog_or_handle, def, allow_ram]"
+  let prog ← resolveProg store progC
+  let some defName := cborTextToString defBs | throw "GRAPH|invalid def UTF-8"
+  match lowerCatenaProgToWRegion prog defName (allowRam != 0) with
+  | .ok wr =>
+    let (nodeCnt, hasRam, hasShout) := wregionStats wr
+    pure (.array [
+      encodeWRegion wr,
+      .uint wr.inputs.length,
+      .uint wr.outputs.length,
+      .uint nodeCnt,
+      .uint (if hasRam then 1 else 0),
+      .uint (if hasShout then 1 else 0)
+    ])
+  | .error e => throw e.encodeMsg
+
+private def cmdEvalCatena (store : Std.HashMap Nat CatenaProg) (req : Cbor) : Except String Cbor := do
+  let .array [progC, .text defBs, .array insC] := req
+    | throw "GRAPH|eval-catena: expected [prog_or_handle, def, inputs]"
+  let prog ← resolveProg store progC
+  let some defName := cborTextToString defBs | throw "GRAPH|invalid def UTF-8"
+  let some insNat := decodeUints insC | throw "GRAPH|eval-catena: invalid inputs"
+  match evalCatenaProgWords prog defName (insNat.map Nat.toUInt64) with
+  | .ok outs => pure (.array (outs.map fun w => .uint w.toNat))
+  | .error e => throw e.encodeMsg
+
+private def cmdEvalWRegion (req : Cbor) : Except String Cbor := do
+  let .array [wrC, .array insC, .array tblsC, .array angC] := req
+    | throw "eval-wregion: expected [wregion, inputs, tables, angelic]"
+  let some wr := decodeWRegion wrC | throw "eval-wregion: invalid wregion dCBOR"
+  let some insNat := decodeUints insC | throw "eval-wregion: invalid inputs"
+  let tblsOpt : Option (List (List Word64)) := tblsC.mapM fun c =>
+    match c with
+    | .array xs => (decodeUints xs).map (List.map fun x => BitVec.ofNat 64 x)
+    | _ => none
+  let some tbls := tblsOpt | throw "eval-wregion: invalid tables"
+  let some angNat := decodeUints angC | throw "eval-wregion: invalid angelic tape"
+  let ins : List WVal := insNat.map fun x => WVal.w64 (BitVec.ofNat 64 x)
+  let ang : List Word64 := angNat.map fun x => BitVec.ofNat 64 x
+  match wr.eval ins (WExecState.empty tbls ang) with
+  | some (outs, st') =>
+    let outWs := outs.map fun (v : WVal) => Cbor.uint v.asWord64.toNat
+    let extAng := (extractAngelicWitnesses st').map fun (w : Word64) => Cbor.uint w.toNat
+    pure (.array [.array outWs, .array extAng, .uint st'.ramTrace.length, .uint st'.shoutTrace.length])
+  | none => throw "eval-wregion: WRegion evaluation trapped or guard rejected"
+
 /-! ## Dispatch & Framing -/
 
-private def handleCmd (cmdTag : UInt8) (payload : ByteArray) : Except String ByteArray := do
+private def handleCmd (store : Std.HashMap Nat CatenaProg) (cmdTag : UInt8) (payload : ByteArray) :
+    Except String ByteArray := do
   let some req := decFast payload | throw "invalid or non-canonical dCBOR request"
   let resp ← match cmdTag.toNat with
     | 1 => cmdLowerRegion req
@@ -821,6 +1057,10 @@ private def handleCmd (cmdTag : UInt8) (payload : ByteArray) : Except String Byt
     | 6 => cmdCompileModel req
     | 7 => cmdCheckCoeffects req
     | 8 => cmdEvalPan req
+    | 10 => cmdLowerCatenaRegion store req
+    | 11 => cmdLowerCatenaWRegion store req
+    | 12 => cmdEvalCatena store req
+    | 13 => cmdEvalWRegion req
     | t => throw s!"unknown command tag {t}"
   pure (encFast resp)
 
@@ -860,6 +1100,8 @@ private def parseU32Le (b : ByteArray) : Nat :=
 private def serveLoop : IO UInt32 := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
+  let mut store : Std.HashMap Nat CatenaProg := {}
+  let mut nextHandle : Nat := 1
   repeat do
     let some hdr ← readExact stdin 4 | break
     let frameLen := parseU32Le hdr
@@ -873,25 +1115,43 @@ private def serveLoop : IO UInt32 := do
       let some body ← readExact stdin frameLen | break
       let cmdTag := body.get! 0
       let payload := body.extract 1 body.size
-      match handleCmd cmdTag payload with
-      | .ok out =>
-        stdout.write (u32Le (1 + out.size))
-        stdout.write (ByteArray.mk #[0])
-        stdout.write out
-        stdout.flush
-      | .error msg =>
-        let err := msg.toUTF8
-        stdout.write (u32Le (1 + err.size))
-        stdout.write (ByteArray.mk #[1])
-        stdout.write err
-        stdout.flush
+      if cmdTag.toNat == 9 then
+        match decFast payload >>= decodeCatenaProg with
+        | some prog =>
+          let h := nextHandle
+          nextHandle := nextHandle + 1
+          store := store.insert h prog
+          let out := encFast (.uint h)
+          stdout.write (u32Le (1 + out.size))
+          stdout.write (ByteArray.mk #[0])
+          stdout.write out
+          stdout.flush
+        | none =>
+          let err := "GRAPH|load-catena: invalid CatenaProg dCBOR".toUTF8
+          stdout.write (u32Le (1 + err.size))
+          stdout.write (ByteArray.mk #[1])
+          stdout.write err
+          stdout.flush
+      else
+        match handleCmd store cmdTag payload with
+        | .ok out =>
+          stdout.write (u32Le (1 + out.size))
+          stdout.write (ByteArray.mk #[0])
+          stdout.write out
+          stdout.flush
+        | .error msg =>
+          let err := msg.toUTF8
+          stdout.write (u32Le (1 + err.size))
+          stdout.write (ByteArray.mk #[1])
+          stdout.write err
+          stdout.flush
   return 0
 
 private def runOne (cmdTag : UInt8) : IO UInt32 := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
   let payload ← readAll stdin
-  match handleCmd cmdTag payload with
+  match handleCmd {} cmdTag payload with
   | .ok out =>
     stdout.write out
     stdout.flush
@@ -913,6 +1173,10 @@ def main (args : List String) : IO UInt32 := do
   | ["compile-model"] => Dsigc.runOne 6
   | ["check-coeffects"] => Dsigc.runOne 7
   | ["eval-pan"] => Dsigc.runOne 8
+  | ["lower-catena-region"] => Dsigc.runOne 10
+  | ["lower-catena-wregion"] => Dsigc.runOne 11
+  | ["eval-catena"] => Dsigc.runOne 12
+  | ["eval-wregion"] => Dsigc.runOne 13
   | _ =>
-    IO.eprintln "usage: dsigc <serve|lower-region|to-optic|training-step|chain-link|compile-cert|compile-model|check-coeffects|eval-pan>"
+    IO.eprintln "usage: dsigc <serve|lower-region|to-optic|training-step|chain-link|compile-cert|compile-model|check-coeffects|eval-pan|lower-catena-region|lower-catena-wregion|eval-catena|eval-wregion>"
     return 2

@@ -129,21 +129,44 @@ impl PairParams {
     }
 
     /// Cached canonical staggered single-tree parameters for `(n_a, n_b)` (`n_a >= n_b`, ZK mode)
-    /// and optional split-batch remainder `n_rem`, with default 16-bit PoW grinding.
+    /// and optional split-batch remainder `n_rem`, with default 16-bit PoW grinding at `Standard128`.
     pub fn staggered(n_a: usize, n_b: usize, n_rem: Option<usize>) -> Result<Self, ScheduleError> {
-        Self::staggered_with_grinding(n_a, n_b, n_rem, DEFAULT_GRIND_BITS)
+        Self::staggered_for_tier(n_a, n_b, n_rem, crate::SecurityTier::Standard128)
     }
 
-    /// Cached canonical staggered single-tree parameters with explicit `grind` bits.
+    /// Cached canonical staggered single-tree parameters for `(n_a, n_b)` at `tier`
+    /// ([`crate::SecurityTier::Everyday80`] default or [`crate::SecurityTier::Standard128`] reference).
+    pub fn staggered_for_tier(
+        n_a: usize,
+        n_b: usize,
+        n_rem: Option<usize>,
+        tier: crate::SecurityTier,
+    ) -> Result<Self, ScheduleError> {
+        Self::staggered_with_grinding_for_tier(n_a, n_b, n_rem, DEFAULT_GRIND_BITS, tier)
+    }
+
+    /// Cached canonical staggered single-tree parameters with explicit `grind` bits (`Standard128`).
     pub fn staggered_with_grinding(n_a: usize, n_b: usize, n_rem: Option<usize>, grind: usize) -> Result<Self, ScheduleError> {
-        static CACHE: OnceLock<Mutex<HashMap<(usize, usize, Option<usize>, usize), Result<PairSchedule, ScheduleError>>>> =
-            OnceLock::new();
+        Self::staggered_with_grinding_for_tier(n_a, n_b, n_rem, grind, crate::SecurityTier::Standard128)
+    }
+
+    /// Cached canonical staggered single-tree parameters with explicit `grind` bits and `tier`.
+    pub fn staggered_with_grinding_for_tier(
+        n_a: usize,
+        n_b: usize,
+        n_rem: Option<usize>,
+        grind: usize,
+        tier: crate::SecurityTier,
+    ) -> Result<Self, ScheduleError> {
+        static CACHE: OnceLock<
+            Mutex<HashMap<(usize, usize, Option<usize>, usize, crate::SecurityTier), Result<PairSchedule, ScheduleError>>>,
+        > = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = (n_a, n_b, n_rem, grind);
+        let key = (n_a, n_b, n_rem, grind, tier);
         if let Some(res) = cache.lock().unwrap().get(&key) {
             return res.clone().map(|schedule| Self { schedule });
         }
-        let res = PairSchedule::staggered_auto(n_a, n_b, n_rem, grind);
+        let res = PairSchedule::staggered_auto_for_tier(n_a, n_b, n_rem, grind, tier);
         cache.lock().unwrap().insert(key, res.clone());
         res.map(|schedule| Self { schedule })
     }

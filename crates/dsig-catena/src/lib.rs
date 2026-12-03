@@ -51,13 +51,13 @@
 //! upstream `uint64_t` semantics. Division by zero and failed `assert_true` checks have no proof
 //! (the gap gadget needs `d >= 1`), matching upstream `catena_assert`.
 
+pub mod bridge;
 pub mod lean;
-pub mod lower;
-mod softfloat;
 pub mod sources;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Mutex;
 
 use catena_lang::check::AnnotatedTerm;
 use catena_lang::codegen::{CodegenKind, GpuDialect};
@@ -68,7 +68,10 @@ use hexpr::{Hexpr, Operation};
 use metacat::theory::ast::RawTheoryArrow;
 use metacat::theory::{RawTheorySet, TheoryId};
 
-pub use lower::{catena_to_region, eval_u64, eval_words};
+pub use bridge::{
+    Obj, WRegionArtifact, WRegionEvalOutput, catena_to_region, catena_to_wregion, eval_u64,
+    eval_words, eval_wregion,
+};
 
 /// One compiled runtime definition: the graph upstream code generation consumes.
 pub type RuntimeTerm = AnnotatedTerm<OperationWithBoundarySizes<Operation>>;
@@ -127,6 +130,8 @@ pub struct CatenaProgram {
     defs: BTreeMap<String, Operation>,
     /// Source names of the entry points upstream code generation lowered.
     entries: BTreeSet<String>,
+    /// Cached `(dsigc_worker_generation, handle)` once serialized to `dsigc serve`.
+    dsigc_handle: Mutex<Option<(u64, u64)>>,
 }
 
 /// Name prefixes upstream code generation does not lower as entry points
@@ -199,7 +204,21 @@ impl CatenaProgram {
             report,
             defs,
             entries,
+            dsigc_handle: Mutex::new(None),
         })
+    }
+
+    /// Names of entry points lowered by upstream code generation.
+    pub(crate) fn lowered_entries(&self) -> Vec<&str> {
+        self.entries.iter().map(String::as_str).collect()
+    }
+
+    pub(crate) fn cached_dsigc_handle(&self) -> Option<(u64, u64)> {
+        *self.dsigc_handle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn set_dsigc_handle(&self, generation: u64, handle: u64) {
+        *self.dsigc_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, handle));
     }
 
     /// Whether upstream code generation lowered `def` from an entry point (`def` itself or its

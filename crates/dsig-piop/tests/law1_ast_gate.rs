@@ -270,6 +270,7 @@ const SCOPED_COLLISIONS: &[(&str, &str, &str)] = &[
 /// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
 /// waiver covers exactly those functions' lines. Relative to `crates/`.
 const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
+    ("dsig-catena/src/bridge.rs", &["catena_to_region"], "loader of Lean-lowered Catena regions from dsigc: builds Region values only via region_of_lean_term"),
     ("dsig-catena/tests/weld_pins.rs", &["edited_region_is_refused", "kernel", "pins", "pipeline"], "test generator: the regions dsig-catena proves, built as its tests build them (catena_to_region, agentic_pipeline), the source of the generated Lean region file; and a falsifier editing one after pinning"),
     ("dsig-hypergraph/src/chained_training.rs", &["chain_step"], "dynamic Lean-emitted training step and chain link"),
     ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "hypergraph_of", "hypergraph_of_netlist", "link_of", "load_pinned_bundle", "load_pinned_optics", "model_circuit", "op_of", "optic_of", "optic_of_entry", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics"], "loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from Lean-emitted bytes"),
@@ -305,14 +306,9 @@ const VALUE_TYPES: &[(&str, &str, &str)] = &[
     ("dsig-field/src/dcbor.rs", "Cbor", "dCBOR codec value: maps and arrays of values"),
 ];
 
-/// Law #1 violations not yet moved to Lean: Rust files that author a relation, with the number
-/// of authoring sites the gate finds in each and the `notes/law1-inventory.md` row. These are
-/// not exemptions: the files are scanned, every non-authoring rule applies to them in full, and
-/// the count is pinned, so a change that adds a site fails the gate and a move that removes
-/// sites lowers the count (to deletion when the move lands). Relative to `crates/`.
-const OPEN_MOVES: &[(&str, usize, &str)] = &[
-    ("dsig-catena/src/lower.rs", 9, "M9: Catena runtime graphs to regions"),
-];
+/// Law #1 violations not yet moved to Lean: now empty (`OPEN_MOVES.is_empty() == true`) after
+/// moving M9 (`dsig-catena` lowering) to `Dsig.Compiler.CatenaLower` + `Dsig.Compiler.WRegion`.
+const OPEN_MOVES: &[(&str, usize, &str)] = &[];
 
 /// Rules about authoring relations. Only these are covered by [`AUTHORING_ALLOWLIST`],
 /// [`ENGINE_TEST_FIXTURES`] and [`OPEN_MOVES`].

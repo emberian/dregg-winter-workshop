@@ -1299,6 +1299,7 @@ pub(super) fn zk_finish_linked(
     let ZkCommitted {
         desc,
         plan,
+        tier: _,
         layout,
         blocks,
         batch,

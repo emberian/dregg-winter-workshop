@@ -49,6 +49,7 @@ pub mod scalar;
 pub mod shout_lookup;
 pub mod slotted_egraph;
 pub mod ternary_bonsai;
+pub mod zero_copy_parser;
 
 pub use coeffects::{
     Coeffect, CoeffectError, Usage, WidthGrade, check_hg_coeffects, check_hg_coeffects_default,
