@@ -1,58 +1,70 @@
-//! Prove and verify one meter-signed batch and print the costs.
+//! Benchmark one hiding cumulative telemetry state-chain epoch under both `Everyday80` (default)
+//! and `Standard128` (reference).
 //!
 //! ```text
-//! RUSTFLAGS='-C target-cpu=native' cargo run --release -p aikwua-telemetry --example prove_batch [SAMPLES] [RUNS]
+//! RUSTFLAGS='-C target-cpu=native' cargo run --release -p aikwua-telemetry --example prove_batch [RUNS]
 //! ```
-//!
-//! Prints the table size, the proof size by part, and the median prover time by phase and
-//! verifier time over `RUNS` runs (default 3), for a batch of `SAMPLES` samples (default 128)
-//! inside the envelope.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-use aikwua_telemetry::system::{System, Timings};
-use common::{Meter, Rng, compliant};
+use std::time::{Duration, Instant};
 
-fn median(mut v: Vec<std::time::Duration>) -> std::time::Duration {
+use aikwua_telemetry::SecurityTier;
+use aikwua_telemetry::state_chain::{TransitionWitness, prove_epoch, verify_epoch};
+use common::{Rng, TestFacility, compliant};
+
+fn median(mut v: Vec<Duration>) -> Duration {
     v.sort();
     v[v.len() / 2]
 }
 
+fn bench_tier(tw: &TransitionWitness, tier: SecurityTier, runs: usize) {
+    let mut witness_t = Vec::with_capacity(runs);
+    let mut prove_t = Vec::with_capacity(runs);
+    let mut verify_t = Vec::with_capacity(runs);
+    let mut proof_bytes = 0usize;
+
+    for i in 0..runs {
+        let (pub_stmt, _, proof, timings) =
+            prove_epoch(tw, tier, [i as u8; 32]).expect("epoch proves");
+        let t_v = Instant::now();
+        verify_epoch(&pub_stmt, &proof, tier).expect("epoch verifies");
+        verify_t.push(t_v.elapsed());
+        witness_t.push(timings.witness);
+        prove_t.push(timings.prove);
+        proof_bytes = proof.byte_len();
+    }
+
+    println!(
+        "{:<11} proof={:>7} B  witness={:>7.2?}  prove={:>8.2?}  verify={:>7.2?}  (median of {runs})",
+        tier.name(),
+        proof_bytes,
+        median(witness_t),
+        median(prove_t),
+        median(verify_t),
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let n: usize = args.get(1).map_or(128, |s| s.parse().expect("SAMPLES"));
-    let runs: usize = args.get(2).map_or(3, |s| s.parse().expect("RUNS"));
-    let meter = Meter::new(7, 1);
-    let samples = compliant(&mut Rng(99), n);
-    let stmt = meter.statement(1, n);
-    let signed = meter.sign(1, &samples);
-    let sys = System::new(n).expect("system");
-    println!("samples {n}: message {} bytes, table 2^{} bits", 16 + 2 * n, sys.layout().bit_vars());
-    println!("threads: {}, clmul: {:?}", dsig_field::par::threads(), dsig_binfield::clmul::backend());
-    let (mut times, mut verify, mut last) = (Vec::new(), Vec::new(), None);
-    for i in 0..runs {
-        let (proof, t) = sys.prove(&stmt, &signed, [i as u8; 32]).expect("proves");
-        let clock = std::time::Instant::now();
-        sys.verify(&stmt, &proof).expect("verifies");
-        verify.push(clock.elapsed());
-        times.push(t);
-        last = Some(proof);
-    }
-    let proof = last.expect("one run");
-    let (total, parts) = proof.byte_len();
-    println!("proof {total} bytes: opening {}, sha {}, p256 {}, envelope {}, wiring {}", parts[0], parts[1], parts[2], parts[3], parts[4]);
-    let phase = |f: fn(&Timings) -> std::time::Duration| median(times.iter().map(f).collect());
-    println!(
-        "prove {:?} (median of {runs}): witness {:?}, commit {:?}, sha {:?}, p256 {:?}, envelope {:?}, wiring {:?}, open {:?}",
-        phase(Timings::total),
-        phase(|t| t.witness),
-        phase(|t| t.commit),
-        phase(|t| t.sha),
-        phase(|t| t.p256),
-        phase(|t| t.envelope),
-        phase(|t| t.wiring),
-        phase(|t| t.open)
-    );
-    println!("verify {:?} (median of {runs})", median(verify));
+    let runs: usize = args.get(1).map_or(3, |s| s.parse().expect("RUNS"));
+
+    let fac = TestFacility::new(7, 1);
+    let mut rng = Rng(99);
+    let genesis = fac.genesis(&mut rng);
+    let samples = compliant(&mut rng, 128);
+    let tw = TransitionWitness {
+        samples,
+        prev_state: genesis,
+        next_salt: rng.salt(),
+        meter_key: fac.key,
+        host_nonce_commit: fac.diode.epoch_nonce_commit(7, 1),
+        max_total_energy: 50_000,
+        max_total_high_links: 256,
+    };
+
+    println!("aikwua hiding state-chain benchmark (128 private samples, threads={})", dsig_field::par::threads());
+    bench_tier(&tw, SecurityTier::Everyday80, runs);
+    bench_tier(&tw, SecurityTier::Standard128, runs);
 }

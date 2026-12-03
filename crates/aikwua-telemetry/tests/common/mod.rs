@@ -1,49 +1,13 @@
-//! A meter: an RFC 6979 ES256 signer from the RustCrypto `p256` crate, independent of the
-//! verifier in dsig-realcrypto that the proof system checks against.
+//! Deterministic test helpers for enrolled anti-kleptographic PQ meters and compliant batches.
 
 #![allow(dead_code)]
 
-use aikwua_telemetry::batch::{Header, Sample, message};
-use aikwua_telemetry::system::{SignedBatch, Statement};
-use p256::ecdsa::signature::Signer;
-use p256::ecdsa::{Signature, SigningKey};
+use aikwua_telemetry::batch::Sample;
+use aikwua_telemetry::pq_meter::{EnrolledStaticPk, HostBoundaryDiode, fp};
+use aikwua_telemetry::state_chain::MeterState;
+use dsig_field::Fp;
 
-pub struct Meter {
-    pub id: u32,
-    key: SigningKey,
-}
-
-impl Meter {
-    /// A meter whose secret key is derived from `seed` (a test key, not a real one).
-    pub fn new(id: u32, seed: u8) -> Self {
-        let mut bytes = [0u8; 32];
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = seed.wrapping_mul(31).wrapping_add(i as u8).wrapping_mul(97) ^ 0x5a;
-        }
-        bytes[0] = 0x11;
-        Self { id, key: SigningKey::from_bytes(&bytes.into()).expect("a scalar in range") }
-    }
-
-    pub fn qx_qy(&self) -> ([u8; 32], [u8; 32]) {
-        let p = self.key.verifying_key().to_encoded_point(false);
-        ((*p.x().expect("affine")).into(), (*p.y().expect("affine")).into())
-    }
-
-    pub fn statement(&self, epoch: u64, samples: usize) -> Statement {
-        let (qx, qy) = self.qx_qy();
-        Statement { qx, qy, header: Header { meter_id: self.id, epoch }, samples }
-    }
-
-    /// Sign `header ‖ encode(samples)` with ES256.
-    pub fn sign(&self, epoch: u64, samples: &[Sample]) -> SignedBatch {
-        let msg = message(&Header { meter_id: self.id, epoch }, samples);
-        let sig: Signature = self.key.sign(&msg);
-        let (r, s) = sig.split_bytes();
-        SignedBatch { samples: samples.to_vec(), r: r.into(), s: s.into() }
-    }
-}
-
-/// A deterministic generator (xorshift64*), so failures reproduce.
+/// A deterministic generator (xorshift64*) so tests reproduce across runs.
 pub struct Rng(pub u64);
 
 impl Rng {
@@ -57,10 +21,32 @@ impl Rng {
     pub fn below(&mut self, n: u64) -> u64 {
         self.next() % n
     }
+
+    pub fn salt(&mut self) -> [Fp; 2] {
+        [fp(self.next() & ((1u64 << 56) - 1)), fp(self.next() & ((1u64 << 56) - 1))]
+    }
 }
 
-/// A batch of `n` samples inside the demonstration envelope: power at most 200, runs of at most
-/// four intervals above 64.
+/// An enrolled test meter paired with a host boundary diode.
+pub struct TestFacility {
+    pub key: EnrolledStaticPk,
+    pub diode: HostBoundaryDiode,
+}
+
+impl TestFacility {
+    pub fn new(meter_id: u32, seed_byte: u8) -> Self {
+        let key = EnrolledStaticPk::enroll_from_seed(meter_id, [seed_byte; 32]);
+        let diode = HostBoundaryDiode::new([seed_byte.wrapping_add(0x42); 32]);
+        Self { key, diode }
+    }
+
+    pub fn genesis(&self, rng: &mut Rng) -> MeterState {
+        MeterState::genesis(self.key.meter_id, self.key.pk_leaf(), rng.salt())
+    }
+}
+
+/// A batch of `n` samples inside `DEMO_PARAMS`: power `<= 200`, runs of at most 4 intervals
+/// with `link > 64`.
 pub fn compliant(rng: &mut Rng, n: usize) -> Vec<Sample> {
     let mut run = 0;
     (0..n)
