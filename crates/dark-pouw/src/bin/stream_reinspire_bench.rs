@@ -10,7 +10,7 @@ use dark_pouw::bonsai_ternary_pouw::{BonsaiPacked, IntWeight};
 use dark_pouw::par::{num_threads, set_num_threads};
 use dark_pouw::proof_freivalds::exact_int_gemm;
 use dark_pouw::stream_reinspire::{
-    StreamLayerParams, StreamPackingSketch, StreamParams, StreamReinsPireProfile, StreamServerLayer, StreamSession,
+    DirectStreamSketch, SketchBundle, StreamLayerParams, StreamParams, StreamReinsPireProfile, StreamServerLayer, StreamSession,
 };
 use dark_pouw::xof::{from_os_rng, SeedSource};
 use hfhss_benches::qwen35_bridge::SafetensorsShard;
@@ -58,7 +58,7 @@ fn run(profile: StreamReinsPireProfile, w: &IntWeight, rows_list: &[usize]) -> R
 
     let t = Instant::now();
     let sk_entropy = SeedSource::OsEntropy;
-    let sketch = StreamPackingSketch::build(&lp, w, &sk_entropy).map_err(|e| format!("sketch: {e:?}"))?;
+    let sketch = DirectStreamSketch::build(&lp, w, &sk_entropy).map_err(|e| format!("sketch: {e:?}"))?;
     let sketch_ms = ms(t);
 
     // dense reference: the hint A * W of `dense_cols` columns for the same layer, scaled to the block width
@@ -85,17 +85,24 @@ fn run(profile: StreamReinsPireProfile, w: &IntWeight, rows_list: &[usize]) -> R
         let (query, pending) = session.encrypt(&lp, &x).map_err(|e| format!("encrypt: {e:?}"))?;
         let encrypt_ms = ms(t);
         let t = Instant::now();
-        let (resp, mask_pub) = server.respond(w, &query, session.upload()).ok_or("respond")?;
-        let respond_ms = ms(t);
+        let pre = server.prestage_mask(w, session.upload()).map_err(|e| format!("prestage: {e:?}"))?;
+        let prestage_ms = ms(t);
         let t = Instant::now();
-        let settled = StreamSession::settle_scan(&lp, w, &pending, &resp.y5, &resp.z).ok_or("scan settlement")?;
-        let settle_ms = ms(t);
+        let (resp, _record) = server.apply_prestaged_scan(w, &query, &pre).ok_or("online scan")?;
+        let online_ms = ms(t);
+        let mask_pub = &pre.public;
         let t = Instant::now();
-        let got = session.verify_and_decrypt(&pending, &lp, &settled, &resp, &mask_pub, &sketch).map_err(|e| format!("verify: {e:?}"))?;
+        let ok = (0..rows).all(|r| sketch.verify_row(&lp, &pending.centered()[r * w.k..(r + 1) * w.k], &resp.b_star[r * w.n..(r + 1) * w.n], &session.upload()[r]));
+        let direct_verify_ms = ms(t);
+        if !ok {
+            return Err("direct verification rejected an honest response".into());
+        }
+        let t = Instant::now();
+        let got = session.verify_and_decrypt(&pending, &lp, &resp, mask_pub, &sketch).map_err(|e| format!("verify: {e:?}"))?;
         let verify_decrypt_ms = ms(t);
         let xi: Vec<i64> = x.iter().map(|&v| v as i64).collect();
         let want: Vec<i64> = exact_int_gemm(&xi, &w.w, rows, w.k, w.n).into_iter().map(|v| v as i64).collect();
-        let noise = session.measured_noise_max(&lp, &resp, &mask_pub, &want);
+        let noise = session.measured_noise_max(&lp, &resp, mask_pub, &want);
         let phases = server.block_phase_ms(w, 0, session.upload());
         if got != want {
             return Err(format!("{}: decryption differs from the integer product at rows={rows}", profile.name()));
@@ -103,17 +110,22 @@ fn run(profile: StreamReinsPireProfile, w: &IntWeight, rows_list: &[usize]) -> R
         points.push(serde_json::json!({
             "rows": rows,
             "exact": true,
-            "keygen_ms": keygen_ms, "encrypt_ms": encrypt_ms, "respond_ms": respond_ms,
-            "settle_scan_ms": settle_ms, "verify_and_decrypt_ms": verify_decrypt_ms,
+            "keygen_ms": keygen_ms, "encrypt_ms": encrypt_ms,
+            "prestage_ms_off_critical_path": prestage_ms, "online_scan_ms": online_ms,
+            "online_ntts": 0, "direct_verify_ms_all_rows": direct_verify_ms,
+            "verify_and_decrypt_ms": verify_decrypt_ms,
             "session_upload_bytes": session.upload_bytes(),
             "query_bytes": query.wire_bytes(),
             "response_bytes": resp.wire_bytes(),
+            "response_bytes_per_output_column": resp.wire_bytes() as f64 / (rows * w.n) as f64,
+            "unpacked_y5_z_b_star_bytes_per_output_column": 5.0 + 3.0 + 54.0 / 8.0,
             "sk_reads": session.sk_reads(),
             "measured_max_phase_error_bits": (noise.max(1) as f64).log2(),
             "delta_half_bits": (lp.delta_bits - 1),
             "block0_mask_polys_ms": phases.mask_polys, "block0_chain_inputs_ms": phases.chain_inputs, "block0_chains_ms": phases.chains,
         }));
     }
+    let sketch_state = sketch.state_bytes();
     let sec = profile.security();
     Ok(serde_json::json!({
         "profile": profile.name(),
@@ -123,7 +135,8 @@ fn run(profile: StreamReinsPireProfile, w: &IntWeight, rows_list: &[usize]) -> R
         "security_core_svp_classical": sec.classical_bits, "security_core_svp_quantum": sec.quantum_bits,
         "upload_bytes_per_row": p.upload_bytes_per_row(),
         "mask_public_bytes": p.mask_public_bytes(w.n),
-        "sketch_bytes_per_layer": sketch.state_bytes(),
+        "sketch_bytes_per_layer": sketch_state,
+        "sketch_bundle_bytes": SketchBundle::new(lp, sketch).encoded_len(),
         "block_scratch_bytes": p.block_scratch_bytes(),
         "permanent_hint_bytes": 0,
         "mask_public_cached_bytes": mask.a1.iter().chain(&mask.a2).map(|v| 8 * v.len()).sum::<usize>(),

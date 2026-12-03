@@ -47,4 +47,5 @@ import Hfhss.ErasureHonestModel
 import Hfhss.ZeroCustodianRlwe
 import Hfhss.SandwichPack
 import Hfhss.StreamReinsPire
+import Hfhss.DeferredRmsNorm
 import Hfhss.LpnProfiles
