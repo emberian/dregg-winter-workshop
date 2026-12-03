@@ -34,8 +34,10 @@ pub mod jl;
 pub mod outer_lab;
 #[cfg(feature = "alloc")]
 pub mod params;
+pub mod pikkufold;
 #[cfg(feature = "alloc")]
 pub mod prover;
+pub mod radix8_ajtai;
 pub mod ring71;
 #[cfg(feature = "alloc")]
 pub mod sumcheck;

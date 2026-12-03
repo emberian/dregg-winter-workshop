@@ -113,6 +113,7 @@ import Dsig.Crypto.BitzZkLeaf
 import Dsig.Crypto.OuterWrap
 import Dsig.Crypto.Phi71Chal
 import Dsig.Crypto.Phi71Field
+import Dsig.Crypto.PikkuFoldSound
 import Dsig.Ir.LogUpBridge
 import Dsig.Ir.IntReflect
 import Dsig.Ir.UnifiedSatAndDcbor

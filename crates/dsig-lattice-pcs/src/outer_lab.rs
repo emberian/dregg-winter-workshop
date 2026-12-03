@@ -33,9 +33,9 @@ use dsig_field::transcript::Transcript;
 
 use crate::ring71::{
     CHAL71_OP2_CEIL, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
-    add_mul_deg2_acc, decompose_balanced71_into, dot71, dot71_acc, exact_decomp_params,
-    fp_from_signed, mul_deg2_71, sample_chal71_28_9, sample_deg2_71, sample_uniform71,
-    sis_rank_ring71,
+    SecurityTier, add_mul_deg2_acc, decompose_balanced71_into, dot71, dot71_acc,
+    exact_decomp_params, fp_from_signed, mul_deg2_71, sample_chal71_28_9, sample_deg2_71,
+    sample_uniform71, sis_rank_ring71_for_tier,
 };
 use crate::jl::{
     JL_COPIES, JL_ROWS, JlMatrix, ProveError, TailError, ceil_sqrt, jl_proven_sq, norm_sq_i128,
@@ -148,8 +148,16 @@ pub fn outer_lab_sis_bound_sq(z_proven_sq: u128, in_bound_sq: u128, arity: usize
     beta.checked_mul(beta)
 }
 
-/// Evaluate a concrete schedule `[(arity, commit_t, commit_h, digit_bits)]`.
-fn eval_schedule(n0: usize, in_bound_sq: u128, spec: &[(usize, bool, bool, u32)]) -> Option<OuterLabPlan> {
+/// Evaluate a concrete schedule `[(arity, commit_t, commit_h, digit_bits)]` for `tier` using
+/// worst-case deterministic `LEASH (ePrint 2026/2898)`-safe decomposition bounds (never applying
+/// Gaussian average-case discounts to decomposed digits, which fail on correlated all-ones /
+/// outlier neural-network weight blocks).
+fn eval_schedule_for_tier(
+    n0: usize,
+    in_bound_sq: u128,
+    spec: &[(usize, bool, bool, u32)],
+    tier: SecurityTier,
+) -> Option<OuterLabPlan> {
     const MAX_BETA_SQ: u128 = ((P / 2) as u128) * ((P / 2) as u128);
     // Guard against JL projection or centered lift approaching `p61 / 2`.
     const MAX_BOUND_SQ: u128 = 1u128 << 115;
@@ -187,17 +195,9 @@ fn eval_schedule(n0: usize, in_bound_sq: u128, spec: &[(usize, bool, bool, u32)]
             let t_rings = if commit_t { arity * rank_a } else { 0 };
             let h_rings = if commit_h { num_h } else { 0 };
             let th_rings = t_rings + h_rings;
-            let th_dig_rings = th_rings * digits;
-            // Balanced base-2^b digits of uniform mod-p61 ring elements have E[d^2] = (1/3) max_d^2.
-            // Use 0.55x worst-case when >= 60 digit rings (>= 4200 digits, Hoeffding < 2^-300),
-            // and 1.0x strict worst-case for small counts. Soundness uses only the verifier-checked
-            // `out_bound_sq` (never the honest digit variance).
-            let raw_th_sq = (th_rings as u128).checked_mul(DEG71 as u128)?.checked_mul(coeff_sq_1)?;
-            let b_th_sq = if th_dig_rings >= 60 {
-                raw_th_sq.checked_mul(55)?.div_ceil(100)
-            } else {
-                raw_th_sq
-            };
+            // Strict worst-case deterministic decomposition norm bound (`LEASH 2026/2898`-safe:
+            // no 0.55x Gaussian discount that breaks completeness on correlated/all-ones blocks).
+            let b_th_sq = (th_rings as u128).checked_mul(DEG71 as u128)?.checked_mul(coeff_sq_1)?;
             out_bound_sq = b_z_sq.checked_add(b_th_sq)?;
             if out_bound_sq >= MAX_BOUND_SQ {
                 return None;
@@ -207,13 +207,13 @@ fn eval_schedule(n0: usize, in_bound_sq: u128, spec: &[(usize, bool, bool, u32)]
             if beta_a_sq >= MAX_BETA_SQ {
                 return None;
             }
-            let new_ra = sis_rank_ring71(beta_a_sq, 1);
+            let new_ra = sis_rank_ring71_for_tier(beta_a_sq, 1, tier);
             let (new_ro, new_bo_sq) = if commit_t || commit_h {
                 let bo_sq = z_proven_sq.checked_mul(4)?;
                 if bo_sq >= MAX_BETA_SQ {
                     return None;
                 }
-                (sis_rank_ring71(bo_sq, 1), bo_sq)
+                (sis_rank_ring71_for_tier(bo_sq, 1, tier), bo_sq)
             } else {
                 (0, 0)
             };
@@ -274,12 +274,18 @@ pub fn estimate_outer_lab_bytes(plan: &OuterLabPlan) -> usize {
 }
 
 impl OuterLabPlan {
-    /// Choose the byte-optimal `delta_0 <= 1.0045` schedule for an initial witness of `n0` rings
-    /// with honest squared `l_2` bound `in_bound_sq`.
+    /// Choose the byte-optimal [`SecurityTier::Everyday80`] (`delta_0 <= 1.0045`, `beta = 350`)
+    /// schedule for an initial witness of `n0` rings with squared `l_2` bound `in_bound_sq`.
     pub fn build(n0: usize, in_bound_sq: u128) -> Option<Self> {
+        Self::build_for_tier(n0, in_bound_sq, SecurityTier::Everyday80)
+    }
+
+    /// Choose the byte-optimal `LEASH`-safe schedule targeting `tier`
+    /// (`Everyday80`: `delta_0 <= 1.0045`, `Standard128`: `delta_0 <= 1.003409`).
+    pub fn build_for_tier(n0: usize, in_bound_sq: u128, tier: SecurityTier) -> Option<Self> {
         let mut best: Option<(usize, Self)> = None;
         let mut consider = |spec: &[(usize, bool, bool, u32)]| {
-            if let Some(p) = eval_schedule(n0, in_bound_sq, spec) {
+            if let Some(p) = eval_schedule_for_tier(n0, in_bound_sq, spec, tier) {
                 let est = estimate_outer_lab_bytes(&p);
                 if best.as_ref().is_none_or(|(b, bp)| (est, p.rounds.len()) < (*b, bp.rounds.len())) {
                     best = Some((est, p));

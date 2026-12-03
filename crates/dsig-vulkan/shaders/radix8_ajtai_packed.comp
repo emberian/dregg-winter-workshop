@@ -1,0 +1,142 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Universal Vulkan 1.2 Radix8-Ajtai-Dot4 shader (no cooperative-matrix or int8 extension required).
+// Bit-exact twin of `radix8_ajtai_wmma.comp` and `dsig_lattice_pcs::radix8_ajtai::Radix8AjtaiCrs`.
+//
+// Workgroup: 64 threads (8 x 8), each thread computes a 4 x 4 output micro-tile -> 32 x 32 tile/WG.
+// Unpacks 4 signed int8 lanes from packed uint32 words via `bitfieldExtract`, accumulates L planes
+// in exact int32 with zero overflow (K <= 130_000), and runs one Horner shift-add-mod-q epilogue.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA { uint a_u32[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufW { uint w_u32[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufOut { uint64_t out_q[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint K;
+    uint N;
+    uint mode; // 0 = q_45 (L = 6), 1 = q_49 (L = 7)
+} pc;
+
+const uint64_t Q45 = 35184372088241ul;
+const uint64_t Q45_C = 591ul;
+const uint64_t Q45_MASK = 35184372088831ul;
+
+const uint64_t Q49 = 562949953418401ul;
+const uint64_t Q49_C = 2911ul;
+const uint64_t Q49_MASK = 562949953421311ul;
+
+shared uint shW[16u * 8u];  // 16 K-rows x 32 N-cols (8 uints/row) = 512 B
+shared uint shA[32u * 4u];  // 32 M-rows x 16 K-cols (4 uints/row) = 512 B
+
+uint64_t reduce_q45(uint64_t x) {
+    uint64_t r = (x & Q45_MASK) + (x >> 45u) * Q45_C;
+    r = (r & Q45_MASK) + (r >> 45u) * Q45_C;
+    if (r >= Q45) r -= Q45;
+    if (r >= Q45) r -= Q45;
+    return r;
+}
+
+uint64_t reduce_q49(uint64_t x) {
+    uint64_t r = (x & Q49_MASK) + (x >> 49u) * Q49_C;
+    r = (r & Q49_MASK) + (r >> 49u) * Q49_C;
+    if (r >= Q49) r -= Q49;
+    if (r >= Q49) r -= Q49;
+    return r;
+}
+
+int sbyte(uint word, uint byte_idx) {
+    return bitfieldExtract(int(word), int(byte_idx * 8u), 8);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tr = tid >> 3u; // 0..7 -> rows tr*4 .. tr*4+3
+    uint tc = tid & 7u;  // 0..7 -> cols tc*4 .. tc*4+3 (1 uint word in N!)
+
+    uint tiles_n = pc.N >> 5u;
+    uint wg = gl_WorkGroupID.x;
+    uint m0 = (wg / tiles_n) << 5u;
+    uint n0 = (wg % tiles_n) << 5u;
+    if (m0 >= pc.M || n0 >= pc.N) {
+        return;
+    }
+
+    uint k_words = pc.K >> 2u;
+    uint n_words = pc.N >> 2u;
+    uint plane_words = pc.M * k_words;
+    uint L = (pc.mode == 0u) ? 6u : 7u;
+    uint64_t Q = (pc.mode == 0u) ? Q45 : Q49;
+
+    uint64_t out_acc[16];
+    [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+        out_acc[i] = 0ul;
+    }
+
+    for (int bi = int(L) - 1; bi >= 0; --bi) {
+        int acc[16];
+        [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+            acc[i] = 0;
+        }
+        uint b_off = uint(bi) * plane_words;
+        for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+            // Load 128 uints of W (2 per thread) and 128 uints of A_b (2 per thread).
+            [[unroll]] for (uint s = 0u; s < 2u; ++s) {
+                uint idx = s * 64u + tid;
+                uint wr = idx >> 3u;
+                uint wc = idx & 7u;
+                shW[idx] = w_u32[(k0 + wr) * n_words + (n0 >> 2u) + wc];
+
+                uint ar = idx >> 2u;
+                uint ac = idx & 3u;
+                shA[idx] = a_u32[b_off + (m0 + ar) * k_words + (k0 >> 2u) + ac];
+            }
+            barrier();
+
+            [[unroll]] for (uint ks = 0u; ks < 4u; ++ks) {
+                // 4 consecutive K indices: 4*ks + 0..3.
+                uint w0 = shW[(4u * ks + 0u) * 8u + tc];
+                uint w1 = shW[(4u * ks + 1u) * 8u + tc];
+                uint w2 = shW[(4u * ks + 2u) * 8u + tc];
+                uint w3 = shW[(4u * ks + 3u) * 8u + tc];
+
+                int b00 = sbyte(w0, 0u), b01 = sbyte(w0, 1u), b02 = sbyte(w0, 2u), b03 = sbyte(w0, 3u);
+                int b10 = sbyte(w1, 0u), b11 = sbyte(w1, 1u), b12 = sbyte(w1, 2u), b13 = sbyte(w1, 3u);
+                int b20 = sbyte(w2, 0u), b21 = sbyte(w2, 1u), b22 = sbyte(w2, 2u), b23 = sbyte(w2, 3u);
+                int b30 = sbyte(w3, 0u), b31 = sbyte(w3, 1u), b32 = sbyte(w3, 2u), b33 = sbyte(w3, 3u);
+
+                [[unroll]] for (uint dr = 0u; dr < 4u; ++dr) {
+                    uint aw = shA[(tr * 4u + dr) * 4u + ks];
+                    int a0 = sbyte(aw, 0u);
+                    int a1 = sbyte(aw, 1u);
+                    int a2 = sbyte(aw, 2u);
+                    int a3 = sbyte(aw, 3u);
+                    acc[dr * 4u + 0u] += a0 * b00 + a1 * b10 + a2 * b20 + a3 * b30;
+                    acc[dr * 4u + 1u] += a0 * b01 + a1 * b11 + a2 * b21 + a3 * b31;
+                    acc[dr * 4u + 2u] += a0 * b02 + a1 * b12 + a2 * b22 + a3 * b32;
+                    acc[dr * 4u + 3u] += a0 * b03 + a1 * b13 + a2 * b23 + a3 * b33;
+                }
+            }
+            barrier();
+        }
+        [[unroll]] for (uint i = 0u; i < 16u; ++i) {
+            int64_t tb = int64_t(acc[i]);
+            uint64_t shifted = out_acc[i] << 8u;
+            uint64_t sum = (tb >= 0l) ? (shifted + uint64_t(tb)) : (shifted + (Q - uint64_t(-tb)));
+            out_acc[i] = (pc.mode == 0u) ? reduce_q45(sum) : reduce_q49(sum);
+        }
+    }
+
+    [[unroll]] for (uint dr = 0u; dr < 4u; ++dr) {
+        uint row = m0 + tr * 4u + dr;
+        uint col0 = n0 + tc * 4u;
+        out_q[row * pc.N + col0 + 0u] = out_acc[dr * 4u + 0u];
+        out_q[row * pc.N + col0 + 1u] = out_acc[dr * 4u + 1u];
+        out_q[row * pc.N + col0 + 2u] = out_acc[dr * 4u + 2u];
+        out_q[row * pc.N + col0 + 3u] = out_acc[dr * 4u + 3u];
+    }
+}
