@@ -61,15 +61,21 @@ def tileBytes          : Nat := ptq1GroupRows * ptq1ColGroupBytes -- 3,712 B
 def cacheHeaderBytes   : Nat := 45
 def cacheBytes         : Nat := cacheHeaderBytes + ptq1GroupsK5120 * ptq1ColGroupBytes -- 1,205 B
 def ptj1JobBytes       : Nat := 198
-def promptJobBytes     : Nat := 1742
-def promptJobCaseOff   : Nat := 1669 -- `col-dispute/src/lib.rs:237` (`1742 - 73`)
+def ptj1WideJobBytes   : Nat := 202
+def disputeRecordBytes : Nat := 177
+def courtWidths        : List Nat := [5120, 6144, 10240, 17408]
+
+def cacheBytesForWidth (k : Nat) : Nat :=
+  cacheHeaderBytes + (k / ptq1GroupRows) * ptq1ColGroupBytes
 
 theorem shipped_sbf_court_constants_exact :
     Q5 = 771400770593 ∧ H5 = 385700385296 ∧
     shippedSbfK = 5120 ∧
     tileBytes = 3712 ∧ cacheBytes = 1205 ∧
     ptq1GroupsK5120 * ptq1ColGroupBytes = 1160 ∧
-    promptJobCaseOff + 32 + 32 + 8 + 1 = promptJobBytes := by
+    courtWidths.map cacheBytesForWidth = [1205, 1437, 2365, 3989] ∧
+    ptj1WideJobBytes = ptj1JobBytes + 4 ∧
+    disputeRecordBytes = 8 + 5 * 32 + 8 + 1 := by
   decide
 
 /-- Exact `PTJ1` 198-byte account layout (`dreggference-col-dispute/src/lib.rs:23,164-209,241-264`). -/
@@ -366,6 +372,46 @@ theorem dotQ5_i64_exact_no_overflow
   refine ⟨hBnd, hLo, hHi, hExact, ?_⟩
   rw [hU64]
   omega
+
+/-- General multi-width accumulator sum over `groups` `128`-row `PTQ1_0` tiles. -/
+def dotTotalIntWidth {groups : Nat}
+    (rows : Vector (Vector (Vector UInt8 5) 128) groups)
+    (column : Vector (Vector UInt8 29) groups) : Int :=
+  (List.finRange groups).foldl (fun acc i => acc + groupDotInt rows[i].toList column[i]) 0
+
+theorem foldl_groupDotInt_width_bound {groups : Nat}
+    (rows : Vector (Vector (Vector UInt8 5) 128) groups)
+    (column : Vector (Vector UInt8 29) groups) :
+    ∀ (idxs : List (Fin groups)) (init : Int),
+      (idxs.foldl (fun acc i => acc + groupDotInt rows[i].toList column[i]) init).natAbs ≤
+        init.natAbs + idxs.length * 2 ^ 53
+  | [], init => by simp
+  | i :: rest, init => by
+    simp only [List.foldl_cons, List.length_cons]
+    have ih := foldl_groupDotInt_width_bound rows column rest (init + groupDotInt rows[i].toList column[i])
+    have hTri := Int.natAbs_add_le init (groupDotInt rows[i].toList column[i])
+    have hGrp := (groupDotInt_natAbs_le rows[i].toList column[i]).2
+    have hStep : (rest.length + 1) * 2 ^ 53 = 2 ^ 53 + rest.length * 2 ^ 53 := by
+      rw [Nat.add_mul, Nat.one_mul, Nat.add_comm]
+    omega
+
+/-- Multi-width `PTJ1` exact `i64` overflow freedom for any supported width `K = 128 * groups`
+    whose worst-case sum fits in signed 64-bit (`groups * 2^53 < 2^63`). -/
+theorem dotQ5_multiwidth_i64_exact {groups : Nat}
+    (hFits : groups * 2 ^ 53 < 2 ^ 63)
+    (rows : Vector (Vector (Vector UInt8 5) 128) groups)
+    (column : Vector (Vector UInt8 29) groups) :
+    (dotTotalIntWidth rows column).natAbs ≤ groups * 2 ^ 53 ∧
+    (Int64.ofInt (dotTotalIntWidth rows column)).toInt = dotTotalIntWidth rows column := by
+  have hBnd := foldl_groupDotInt_width_bound rows column (List.finRange groups) 0
+  simp only [List.length_finRange, Int.natAbs_zero, Nat.zero_add] at hBnd
+  have hLo : -(2 ^ 63 : Int) ≤ dotTotalIntWidth rows column := by unfold dotTotalIntWidth; omega
+  have hHi : dotTotalIntWidth rows column ≤ 2 ^ 63 - 1 := by unfold dotTotalIntWidth; omega
+  exact ⟨hBnd, int64_ofInt_exact hLo hHi⟩
+
+theorem deployed_all_four_widths_fit_i64 :
+    ∀ K ∈ courtWidths, (K / ptq1GroupRows) * 2 ^ 53 < 2 ^ 63 := by
+  decide
 
 /-! ## 4. Shipped 40-Tile `PTC1` Cache + Dual SHA-256 Row/Output Tree Soundness (`K = 5120, Q5`) -/
 

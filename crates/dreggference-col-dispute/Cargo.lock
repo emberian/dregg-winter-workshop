@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "hfhss-wire"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss.git?rev=fd764cf8bdc7e849bdeb20b3d72e932ba228135d#fd764cf8bdc7e849bdeb20b3d72e932ba228135d"
+source = "git+https://github.com/emberian/hfhss.git?rev=7cec26f322d55233bb522f8cbc5f7a27b69e037c#7cec26f322d55233bb522f8cbc5f7a27b69e037c"
 dependencies = [
  "dsig-field",
  "solana-define-syscall 5.4.0",

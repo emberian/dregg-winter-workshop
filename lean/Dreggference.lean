@@ -1,22 +1,21 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Tactics
-import Dreggference.OuterLabState
-import Dreggference.ColDispute
-import Dreggference.DarkFbaFarkas
 import Dreggference.VaultInvariants
-import Dreggference.BatchSumcheckSound
-import Dreggference.Ext5Sumcheck
 import Dreggference.Channel
+import Dreggference.ColDispute
 
 /-!
-# Protocol models
+# Formal invariants for `dreggference`
 
-The modules cover accounting, wire encodings, conditional matrix arithmetic,
-column adjudication, auction optimality, bonded Dark FBA security, batched mod-Q5
-sumcheck settlement, and the unified zero-copy `ZCLB` verifier control flow.
-The canonical zero-copy `ZCLB` verifier (`dreggference-batch-sumcheck`, 0 B heap)
-has 11 phase tags supporting both standalone `r1`/`r2` (`n0 = 900`) openings and
-chained static-weight openings consumed by `dreggference-program::SETTLE_FROM_BATCH_SUMCHECK`.
-The erasure model treats signatures, hashing and the algebraic core as external checks.
-See `docs/FORMAL_VERIFICATION.md` for the assumptions of each model.
+Kernel-checked models (zero `sorry`, zero external axioms, deployed constants passed as
+theorem inputs) covering the two deployed zero-alloc SBF programs:
+- `Dreggference.VaultInvariants`: `$DREGG` bond vaults (`148 B`), universal `u64` channel
+  fee and `50/50` slash conservation, advancing-slot unbond non-evasion, and Sybil-capped
+  reputation weight monotonicity.
+- `Dreggference.Channel`: `DRGCHN01` monotonic `seq`, `cum_fee ≤ deposit_cap`, refund
+  conservation, non-reopenable channel nonces, single-slash-per-statement enforcement, and
+  multi-width accumulator bounds.
+- `Dreggference.ColDispute`: multi-width (`K ∈ {5120, 6144, 10240, 17408}`) `PTJ1`/`PTC1`
+  exact `i64` inner-product soundness, honest-worker non-slashing, forged-cell conviction,
+  and `dark-pouw/kron-projection/v1` rank admissibility soundness.
 -/

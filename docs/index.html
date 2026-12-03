@@ -5,7 +5,7 @@
   <link rel="icon" href="data:,">
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>dreggference — Devnet Explorer &amp; In-Browser Cryptographic Verifier</title>
+  <title>dreggference — Confidential AI Inference Explorer &amp; WASM Verifier</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -16,18 +16,18 @@
         <div>
           <h1>
             dreggference
-            <span class="pill pill-devnet">DEVNET / LOCALNET RESEARCH PREVIEW</span>
+            <span class="pill pill-devnet">DEVNET / LOCALNET</span>
           </h1>
-          <p>Confidential AI Pool, Sealed-Bid Dark FBA (FBA1), PTJ1 Single-Column Fraud Court &amp; Attested Erasure on Solana</p>
+          <p>Post-Quantum Zero-Custodian Confidential AI Inference on Solana &middot; DRGCHN01 Channels &middot; PTJ1 Multi-Width Fraud Court</p>
         </div>
       </div>
       <div class="topbar-meta">
-        <span class="pill pill-green" id="mode-badge">OFFLINE REAL FIXTURES READY</span>
-        <span class="pill">$DREGG · XkeTX…pump</span>
+        <span class="pill pill-green" id="mode-badge">WASM VERIFIER READY</span>
+        <span class="pill">$DREGG &middot; XkeTX&hellip;pump</span>
       </div>
     </header>
 
-    <!-- Live Solana RPC Mode Panel -->
+    <!-- Live Solana RPC Panel (2 Zero-Alloc SBF Programs; Mainnet Hard-Blocked) -->
     <section class="rpc-panel" aria-label="Solana RPC connection">
       <div class="rpc-header">
         <div class="rpc-presets">
@@ -39,7 +39,7 @@
         <span class="pill pill-amber">Mainnet-Beta Hard-Blocked</span>
       </div>
 
-      <div class="rpc-grid">
+      <div class="rpc-grid" style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));">
         <div class="field">
           <label for="rpc-url">RPC Endpoint</label>
           <input id="rpc-url" type="text" value="https://api.devnet.solana.com" spellcheck="false">
@@ -49,29 +49,20 @@
           <input id="prog-core" type="text" placeholder="Optional deployed base58 program ID" spellcheck="false">
         </div>
         <div class="field">
-          <label for="prog-batch">dreggference-batch-sumcheck ID</label>
-          <input id="prog-batch" type="text" placeholder="Optional deployed BPS2/ZCLB program ID" spellcheck="false">
-        </div>
-        <div class="field">
-          <label for="prog-fba">dreggference-darkfba ID</label>
-          <input id="prog-fba" type="text" placeholder="Optional deployed FBA1 program ID" spellcheck="false">
-        </div>
-        <div class="field">
           <label for="prog-col">dreggference-col-dispute ID</label>
-          <input id="prog-col" type="text" placeholder="Optional deployed PTJ1 program ID" spellcheck="false">
+          <input id="prog-col" type="text" placeholder="Optional deployed PTJ1/PTC1 program ID" spellcheck="false">
         </div>
       </div>
 
       <div class="rpc-status-row">
-        <span id="rpc-status-text">Ready to inspect the recorded SBF trace and verify the auction and receipt fixtures. Select Devnet or Localnet and click Query Live Accounts to inspect on-chain PDAs (DRGCONF3, DRGOPBD3, DRGJOB03, DRGFBA01, FBA1, PTJ1, ZCLB, BPS2).</span>
-        <span class="mono" id="rpc-slot-text">slot: —</span>
+        <span id="rpc-status-text">Compiled Rust hfhss_wire.wasm active offline. Select Devnet or Localnet and click Query Live Accounts to decode DRGCONF4, DRGREG02, DRGMODL2, DRGOPBD4, DRGCHN01, DRGDISP1, DRGSLSH1, PTJ1, and PTC1 accounts.</span>
+        <span class="mono" id="rpc-slot-text">slot: &mdash;</span>
       </div>
 
-      <!-- Browser Wallet Standard + Legacy Adapter + Ephemeral Devnet Burner Bar -->
       <div class="wallet-bar" aria-label="Solana wallet connection">
         <div class="wallet-list">
           <strong class="mono" style="font-size:12px;">WALLET</strong>
-          <button type="button" class="btn btn-sm btn-primary" id="btn-scan-wallets">Scan Wallets (Talisman / Standard)</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-scan-wallets">Scan Wallets (Standard / Legacy)</button>
           <span id="wallet-discovered-list" class="wallet-list"></span>
           <button type="button" class="btn btn-sm btn-good" id="btn-burner-wallet">1-Click Devnet Burner Keypair</button>
           <button type="button" class="btn btn-sm" id="btn-wallet-debug">Wallet Debug</button>
@@ -86,215 +77,75 @@
       </div>
     </section>
 
-    <!-- Main Explorer Tabs -->
-    <nav class="tabs" role="tablist" aria-label="Verifier modules">
-      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="tab-jobs">
-        <span>1. Recorded LiteSVM SBF Trace Visualizer</span>
-        <span class="pill pill-devnet">r1 · n0=16</span>
-      </button>
-      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-fba">
-        <span>2. Dark FBA 256-Order</span>
-        <span class="pill pill-green">30,322 CU</span>
-      </button>
-      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-erasure">
-        <span>3. 1,072 B Attested Erasure</span>
-        <span class="pill pill-violet">3 signatures</span>
-      </button>
-      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-workbench">
-        <span>4. Offline Envelope Workbench</span>
-        <span class="pill pill-green">DFCT / DFRS</span>
+    <!-- Main 4-Tab Navigation -->
+    <nav class="tabs" role="tablist" aria-label="Explorer modules">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="tab-channels">
+        <span>1. $DREGG Bonds &amp; DRGCHN01 Channels</span>
+        <span class="pill pill-green">2 txs / 10k prompts</span>
       </button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-zc">
-        <span>5. Zero-Custodian RLWE Dark-PoUW + WAN Lookahead</span>
-        <span class="pill pill-violet">0 custodians</span>
+        <span>2. Everyday80 Verify-Before-Decrypt</span>
+        <span class="pill pill-violet">Rust WASM</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-ptj1">
+        <span>3. PTJ1 Multi-Width Court &amp; MMR</span>
+        <span class="pill pill-devnet">132.1k CU</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="tab-metrics">
+        <span>4. SBF Footprint &amp; Lean Proofs</span>
+        <span class="pill">2 programs &middot; 0 B heap</span>
       </button>
     </nav>
 
-    <!-- TAB 1: Browser Wallet + Prompt Encrypt/Decrypt + Padding Policy Workbench -->
-    <section id="tab-workbench" class="tab-panel" role="tabpanel">
-      <div class="grid-2">
-        <div class="card">
-          <h2>
-            <span>Confidential Prompt &amp; Padding Policy</span>
-            <span class="pill pill-devnet" id="wb-bucket-pill">256 B FIXED BUCKET</span>
-          </h2>
-          <p class="subtitle">
-            Explore the legacy DFCT envelope with three public example keys. Use sample text here. Live jobs use an owner-held XChaCha20-Poly1305 key and a private three-custodian session.
-          </p>
-
-          <div class="field" style="margin-bottom: 10px;">
-            <label for="wb-prompt">Sample text for local encryption</label>
-            <textarea id="wb-prompt" rows="3">Summarize my confidential Q4 liquidity posture without revealing positions.</textarea>
-          </div>
-
-          <div class="grid-3" style="margin-bottom: 12px;">
-            <div class="field">
-              <label for="wb-prompt-bucket">Prompt Bucket (Wire)</label>
-              <select id="wb-prompt-bucket">
-                <option value="128">128 B inline (66 B max UTF-8)</option>
-                <option value="256" selected>256 B inline (194 B max UTF-8)</option>
-                <option value="512">512 B inline (450 B max UTF-8)</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="wb-out-bucket">Output Token Bucket</label>
-              <select id="wb-out-bucket">
-                <option value="32">32 tokens</option>
-                <option value="64" selected>64 tokens</option>
-                <option value="128">128 tokens</option>
-                <option value="256">256 tokens</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="wb-jitter">Timing-Jitter Policy</label>
-              <select id="wb-jitter">
-                <option value="0">0 ms (off)</option>
-                <option value="150">150 ms</option>
-                <option value="500" selected>500 ms</option>
-                <option value="1500">1,500 ms</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="kpi" style="margin-bottom: 12px;">
-            <div style="display:flex; justify-content:space-between; font-size:11.5px; margin-bottom:6px;">
-              <span class="mono">Live Fixed-Bucket Byte Breakdown</span>
-              <span class="mono" id="wb-pad-summary">0 / 256 B</span>
-            </div>
-            <div class="stacked-bar" id="wb-pad-bar">
-              <div class="seg-msg" id="wb-seg-msg" style="width:25%"></div>
-              <div class="seg-hdr" id="wb-seg-hdr" style="width:4%"></div>
-              <div class="seg-pad" id="wb-seg-pad" style="width:50%"></div>
-              <div class="seg-env" id="wb-seg-env" style="width:21%"></div>
-            </div>
-            <div class="legend-row" id="wb-pad-legend"></div>
-            <div style="font-size:11.5px; color:var(--text-dim); margin-top:8px;">
-              <strong>Envelope size</strong> Solana validators, GPU workers, and custodians see the length of <span class="mono">PromptJob.prompt_data</span> and decode step counts. Padding every prompt to an exact <span class="mono">128 / 256 / 512 B</span> envelope and committing to a fixed output-token bucket (<span class="mono">32 / 64 / 128 / 256</span>) demonstrates a possible padding policy.
-            </div>
-          </div>
-
-          <div class="btn-row">
-            <button type="button" class="btn btn-primary" id="btn-wb-encrypt">1. Pad &amp; Encrypt (DFCT)</button>
-            <button type="button" class="btn btn-good" id="btn-wb-sign">2. Sign Escrow Preview</button>
-            <button type="button" class="btn" id="btn-wb-decrypt">3. Decrypt &amp; Unpad Response (DFRS)</button>
-            <button type="button" class="btn btn-warn" id="btn-wb-erasure">4. Sign Challenge Preview</button>
-          </div>
-        </div>
-
-        <div class="card">
-          <h2>
-            <span>Offline envelope and transaction examples</span>
-            <span class="pill pill-green" id="wb-status-pill">READY</span>
-          </h2>
-          <p class="subtitle">
-            Connect Talisman / Phantom / Solflare / Backpack (preferring <span class="mono">solana:devnet</span>) or click <strong>1-Click Devnet Burner Keypair</strong> above, then run steps 1&ndash;4 end-to-end.
-          </p>
-
-          <div class="verdict verdict-pass" id="wb-verdict">
-            <div class="verdict-title" id="wb-verdict-title">READY · Enter a prompt and run steps 1&ndash;4</div>
-            <div id="wb-verdict-body">Step 1 exercises the DFCT envelope with three example keys in this browser. Steps 2 and 4 sign offline transaction previews. The node uses a private custody session for live jobs.</div>
-          </div>
-
-          <div class="kpi" style="margin-bottom: 10px;">
-            <div class="kpi-label">Ephemeral Prompt X25519 Pubkey (32 B) &amp; AEAD Tag (16 B)</div>
-            <div class="hex" id="wb-ephem-hex">—</div>
-            <div class="kpi-label" style="margin-top:8px;">Derived PromptJob PDA &amp; Signed Legacy Tx Size</div>
-            <div class="hex" id="wb-tx-meta">—</div>
-            <div class="kpi-label" style="margin-top:8px;">Decrypted &amp; Unpadded Response (DFRS Verified In-Browser)</div>
-            <div class="mono" id="wb-decrypted-out" style="color:#86efac; font-size:12.5px; margin-top:3px; word-break:break-word;">—</div>
-          </div>
-
-          <h3>Workbench Cryptographic Transcript</h3>
-          <div class="log-box" id="wb-log"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 2: Confidential AI Jobs & Ring71 + OuterLab Stepper -->
-    <section id="tab-jobs" class="tab-panel active" role="tabpanel">
+    <!-- TAB 1: $DREGG Operator Bonds & DRGCHN01 Zero-Tx Inference Channels -->
+    <section id="tab-channels" class="tab-panel active" role="tabpanel">
       <div class="grid-4">
         <div class="kpi">
-          <div class="kpi-label">Zero-Custodian &amp; Optimistic AI</div>
-          <div class="kpi-val">31.9k / 133k CU</div>
-          <div class="kpi-sub">ZeroCustodian settle (100% GPU in $DREGG) + PTJ1 (`133k`)</div>
+          <div class="kpi-label">Zero-Alloc SBF Programs</div>
+          <div class="kpi-val">150.6 KB + 44.5 KB</div>
+          <div class="kpi-sub">Pinocchio 0.12.0 &middot; 0 B heap &middot; 14 + 7 opcodes</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">PQ Ring71 + OuterLab (ZCLB)</div>
-          <div class="kpi-val">30 txs · &lt;=727k CU</div>
-          <div class="kpi-sub">0 B heap · CHAL71_OP2_CEIL=113 · 100% rent reclaimed</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">Verified SBF Witness (r1, n0=16)</div>
-          <div class="kpi-val">8,786 B</div>
-          <div class="kpi-sub">Succinct ZCLB primitive (WOPN v3, K=5120&rarr;8192)</div>
+          <div class="kpi-label">DRGCHN01 Channel Settlement</div>
+          <div class="kpi-val">2 txs / 10,000 prompts</div>
+          <div class="kpi-sub">25.2k CU open + 43.1k CU close &middot; 100% rent recycled</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">$DREGG Treasury Fee</div>
-          <div class="kpi-val">0%</div>
-          <div class="kpi-sub">100% GPU (ZeroCustodian) or 85/15 (3-Custodian)</div>
+          <div class="kpi-val">0% ($DREGG) / 15% (SOL)</div>
+          <div class="kpi-sub">100% GPU worker payout &amp; auto-compound in $DREGG</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Default Quantum Tier</div>
+          <div class="kpi-val">Everyday80</div>
+          <div class="kpi-sub">StreamReinsPIRe n=2048 (54 KiB) &middot; TCH1 D=1536</div>
         </div>
       </div>
 
       <div class="grid-2 section-gap">
         <div class="card">
           <h2>
-            <span>Recorded LiteSVM SBF Trace Visualizer</span>
-            <span class="pill pill-devnet" id="r71-step-badge">Step 0 / 30</span>
-          </h2>
-          <p class="subtitle">
-            Each bar shows the measured compute units for one compiled zero-copy <span class="mono">ZCLB</span> SBF verification step over <span class="mono">ring71_outer_lab_r1.bin</span> (<span class="mono">CHAL71_OP2_CEIL = 113</span>, SHA-256 <span id="r71-sha" class="mono"></span>). Standalone diagnostic proofs cannot authorize job payouts.
-          </p>
-
-          <div class="verdict verdict-pass" id="r71-verdict">
-            <div class="verdict-title" id="r71-verdict-title">READY · ProofBuffer uploaded (8,786 B), awaiting step #0</div>
-            <div id="r71-verdict-body">Inspect each of the 30 recorded zero-copy ZCLB SBF transactions.</div>
-          </div>
-
-          <div class="btn-row" style="margin-bottom: 12px;">
-            <button type="button" class="btn btn-primary" id="btn-r71-step">Step Forward (+1 tx)</button>
-            <button type="button" class="btn" id="btn-r71-phase">Next Phase</button>
-            <button type="button" class="btn btn-good" id="btn-r71-runall">Show All 30 Steps</button>
-            <button type="button" class="btn" id="btn-r71-reset">Reset</button>
-          </div>
-
-          <div class="kpi" style="margin-bottom: 10px;">
-            <div style="display:flex; justify-content:space-between; font-size:11.5px; margin-bottom:5px;">
-              <span class="mono">Step CU vs 1,400,000 SBF Tx Cap</span>
-              <span class="mono" id="r71-cu-label">0 / 1,400,000 CU (0.0%)</span>
-            </div>
-            <div class="bar-track"><div class="bar-fill" id="r71-cu-bar" style="width:0%"></div></div>
-            <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text-dim); margin-top:6px;">
-              <span id="r71-state-flags">ProofBuffer.frozen = 0 · job.vfhe_verified = 0</span>
-              <span id="r71-total-cu">Cumulative: 0 CU</span>
-            </div>
-          </div>
-
-          <div class="phase-list" id="r71-phases"></div>
-        </div>
-
-        <div class="card">
-          <h2>
-            <span>Token-2022 $DREGG Economics &amp; Split Verifier</span>
+            <span>DRGCHN01 Channel Split &amp; Sybil-Capped Weight</span>
             <span class="pill pill-green">Exact u64 Conservation</span>
           </h2>
           <p class="subtitle">
-            Mirrors <span class="mono">dreggference_wire::protocol::compute_settlement_split</span> and Sybil-capped reputation weight <span class="mono">min(bond, cap) * isqrt(min(epochs, 15) + 1)</span>.
+            Mirrors <span class="mono">dreggference_wire::protocol::compute_channel_split</span> and
+            <span class="mono">compute_reputation_weight</span> (proven in <span class="mono">VaultInvariants.lean</span>).
           </p>
 
           <div class="btn-row" style="margin-bottom: 12px;">
-            <button type="button" class="btn btn-sm btn-active" id="btn-pay-dregg">Pay in $DREGG (0% Treasury)</button>
-            <button type="button" class="btn btn-sm" id="btn-pay-usdc">Pay in USDC / SOL (15% Treasury)</button>
-            <button type="button" class="btn btn-sm" id="btn-pay-zc">Zero-Custodian Direct (100% / 85% GPU)</button>
+            <button type="button" class="btn btn-sm btn-active" id="btn-pay-dregg">Settle in $DREGG (100% Worker / 0% Treasury)</button>
+            <button type="button" class="btn btn-sm" id="btn-pay-sol">Settle in SOL / SPL (85% Worker / 15% Treasury)</button>
           </div>
 
           <div class="field" style="margin-bottom: 10px;">
-            <label for="escrow-amount">Job Escrow Amount (atomic units, e.g. 6 decimals = 1,000,000)</label>
-            <input id="escrow-amount" type="number" min="1" step="1" value="1000000">
+            <label for="channel-fee">Channel Cumulative Fee (atomic units; 6 decimals = 1,000,000 per $DREGG)</label>
+            <input id="channel-fee" type="number" min="1" step="1" value="10000000">
           </div>
 
           <div class="slider-row">
-            <label for="royalty-bps" class="mono" style="font-size:12px;">Private-LoRA Royalty: <strong id="royalty-label">5.00% (500 bps)</strong></label>
-            <input id="royalty-bps" type="range" min="0" max="2500" step="50" value="500">
+            <label for="royalty-bps" class="mono" style="font-size:12px;">Model Creator Royalty: <strong id="royalty-label">0.00% (0 bps)</strong></label>
+            <input id="royalty-bps" type="range" min="0" max="2500" step="50" value="0">
           </div>
 
           <div class="table-wrap">
@@ -306,372 +157,307 @@
             </table>
           </div>
 
-          <h3 style="margin-top: 16px;">Workflow Cost &amp; SBF Program Footprint</h3>
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr><th>Program / Workflow</th><th class="num">SBF Size</th><th class="num">Measured CU</th></tr>
-              </thead>
-              <tbody>
-                <tr><td class="mono">dreggference-program</td><td class="num">339,728 B</td><td class="num">31,860 (ZeroCustodian) · 58,863 ($DREGG) · 60,440 (op 27) · 75,693 (FBA op 28)</td></tr>
-                <tr><td class="mono">dreggference-batch-sumcheck</td><td class="num">293,760 B</td><td class="num">0 B heap · 30 txs ZCLB r1 (peak 726,646 CU) · succinct WOPN v3</td></tr>
-                <tr><td class="mono">dreggference-darkfba</td><td class="num">27,720 B</td><td class="num">24,359 (op 1) · 30,322 (op 2, 77 B) · 31,091 (op 5, bonded 142 B)</td></tr>
-                <tr><td class="mono">dreggference-col-dispute</td><td class="num">34,952 B</td><td class="num">133,573 – 133,576 (Bonsai 4×34,816 K=5120 cell)</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 2: Dark FBA 256-Order Clearing Visualizer -->
-    <section id="tab-fba" class="tab-panel" role="tabpanel">
-      <div class="grid-4">
-        <div class="kpi">
-          <div class="kpi-label">Batch Size (Real Ext5 Fixture)</div>
-          <div class="kpi-val" id="fba-kpi-n">256 orders</div>
-          <div class="kpi-sub">128 bids · 128 asks · 64 discrete ticks</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">Clearing Tick / Farkas Dual</div>
-          <div class="kpi-val" id="fba-kpi-price">p* = 31 · d* = 31</div>
-          <div class="kpi-sub">Volume V* = 1,045 lots · 0 duality gap</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">Single-Packet Tx (opcode 2 / 5)</div>
-          <div class="kpi-val">1,014 B · 30,322 CU</div>
-          <div class="kpi-sub">Fits in 1 Solana tx (&lt;= 1,232 B MTU; op 5 bonded: 31,091 CU)</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">Realized vs Dual Surplus</div>
-          <div class="kpi-val" id="fba-kpi-surplus">26,835 / 26,835</div>
-          <div class="kpi-sub" id="fba-kpi-gap">Farkas gap = 0 (globally optimal)</div>
-        </div>
-      </div>
-
-      <div class="card section-gap">
-        <h2>
-          <span>MEV-Immune Sealed-Bid Dark FBA (`FBA1`) Verifier &amp; Attack Lab</span>
-          <span class="pill pill-green" id="fba-status-pill">VERIFIED</span>
-        </h2>
-        <p class="subtitle">
-          <strong>Exact Privacy &amp; Optimality Model:</strong> Orders stay sealed across 3 <span class="mono">$DREGG</span>-bonded custodians in <span class="mono">Ext5</span> (<span class="mono">304</span>-bit SPDZ MAC) MPC before clearing (eliminating pre-trade front-running and sandwiching). At settlement, the anonymized <span class="mono">3 B</span> order tape (zero trader pubkeys) is published on-chain so <strong>1 single Solana tx (<span class="mono">30,322 CU</span> unbonded / <span class="mono">31,091 CU</span> bonded <span class="mono">142 B</span> <span class="mono">opcode 5</span>)</strong> verifies Farkas primal-dual optimality across 256 orders (up to 2,000 staged). Permanent hiding of unfilled orders after settlement requires wrapping the Farkas check in a ZK proof. Below runs an exact JS port of <span class="mono">crates/dreggference-darkfba/src/lib.rs::verify()</span> over the real 256-order <span class="mono">Ext5</span> fixture.
-        </p>
-
-        <div class="btn-row" style="margin-bottom: 12px;">
-          <button type="button" class="btn btn-good" id="btn-fba-honest">Verify Honest 256-Order Cert</button>
-          <button type="button" class="btn btn-danger" id="btn-fba-tamper-marginal">Tamper Marginal Fill (MEV Attack)</button>
-          <button type="button" class="btn btn-danger" id="btn-fba-tamper-itm">Underfill Strictly ITM Bid (MEV Skim)</button>
-          <button type="button" class="btn btn-warn" id="btn-fba-tamper-price">Shift Price Above Limit (p* = 32)</button>
-          <button type="button" class="btn btn-warn" id="btn-fba-tamper-salt">Flip 1 Bit in Book Salt</button>
-        </div>
-
-        <div class="verdict verdict-pass" id="fba-verdict">
-          <div class="verdict-title" id="fba-verdict-title">PASS · 256-Order Farkas Clearing Certificate Verified</div>
-          <div id="fba-verdict-body">Running live verification...</div>
-        </div>
-
-        <div class="grid-2">
-          <div>
-            <h3>Cumulative Bid Demand vs. Ask Supply Curves (Ticks 0..63)</h3>
-            <div class="chart-box">
-              <svg id="fba-svg" viewBox="0 0 640 310" role="img" aria-label="Dark FBA supply and demand curves"></svg>
+          <h3 style="margin-top: 16px;">Operator Reputation Weight</h3>
+          <div class="grid-2" style="margin-bottom: 8px;">
+            <div class="field">
+              <label for="rep-bond">Bonded $DREGG (cap: 100,000)</label>
+              <input id="rep-bond" type="number" min="1000" step="1000" value="50000">
             </div>
-            <div style="display:flex; flex-wrap:wrap; gap:14px; font-size:11.5px; color:var(--text-dim); margin-top:8px;">
-              <span><strong style="color:#38bdf8;">&#9644;</strong> Cumulative Bid Demand</span>
-              <span><strong style="color:#22c55e;">&#9644;</strong> Cumulative Ask Supply</span>
-              <span><strong style="color:#f59e0b;">&#9679;</strong> Clearing Cross (p*=31, V*=1,045)</span>
+            <div class="field">
+              <label for="rep-epochs">Clean Epochs (capped at 15 &rarr; 4&times;)</label>
+              <input id="rep-epochs" type="number" min="0" max="30" step="1" value="15">
             </div>
           </div>
-
-          <div>
-            <h3>Live Verified `FBA1` 77-Byte State &amp; Marginal Orders (tick = 31)</h3>
-            <div class="kpi" style="margin-bottom:10px;">
-              <div class="kpi-label">Batch Address (32 B)</div>
-              <div class="hex" id="fba-batch-addr"></div>
-              <div class="kpi-label" style="margin-top:8px;">SHA-256 book_root (dreggference/fba/book/v1)</div>
-              <div class="hex" id="fba-book-root"></div>
-              <div class="kpi-label" style="margin-top:8px;">SHA-256 fill_root (dreggference/fba/fills/v1)</div>
-              <div class="hex" id="fba-fill-root"></div>
-            </div>
-
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr><th>Slot</th><th>Side</th><th class="num">Tick</th><th class="num">Qty</th><th class="num">Fill</th><th>Status</th></tr>
-                </thead>
-                <tbody id="fba-marginal-tbody"></tbody>
-              </table>
-            </div>
+          <div class="kpi">
+            <div class="kpi-label">min(bond, cap) &times; isqrt(min(epochs, 15) + 1)</div>
+            <div class="kpi-val" style="font-size:16px;" id="rep-weight-out">&mdash;</div>
           </div>
         </div>
-      </div>
-    </section>
 
-    <!-- TAB 3: 1,072 B Attested ErasureReceipt & Honest 1-of-3 Threat Model -->
-    <section id="tab-erasure" class="tab-panel" role="tabpanel">
-      <div class="grid-2">
         <div class="card">
           <h2>
-            <span>1,072 B Attested ErasureReceipt Verifier</span>
-            <span class="pill pill-violet" id="er-status-pill">Awaiting verification</span>
+            <span>DRGCHN01 Co-Signed State &amp; keygate TAG=4 Inspector</span>
+            <span class="pill pill-green" id="ch-status-pill">READY</span>
           </h2>
           <p class="subtitle">
-            Verifies the 1,072-byte certificate recorded for job 0 on the local validator. The browser checks all 60 field limbs, transition tags, the response commitment and each of the three assigned Ed25519 signatures.
+            Derives a real <span class="mono">DRGCHN01</span> PDA and signs the byte-exact 127-byte
+            <span class="mono">b"DRGCHN/STATE/v1"</span> payload shared with <span class="mono">keygate</span>
+            (<span class="mono">TAG_SIGN_CHANNEL_STATE = 4</span>) using compiled Rust <span class="mono">hfhss_wire.wasm</span> strict Ed25519.
           </p>
+
+          <div class="grid-2" style="margin-bottom: 10px;">
+            <div class="field">
+              <label for="ch-seq">Channel Sequence (seq)</label>
+              <input id="ch-seq" type="number" min="1" step="1" value="10000">
+            </div>
+            <div class="field">
+              <label for="ch-cum-fee">Cumulative Fee (atomic)</label>
+              <input id="ch-cum-fee" type="number" min="1" step="1" value="10000000">
+            </div>
+          </div>
 
           <div class="btn-row" style="margin-bottom: 12px;">
-            <button type="button" class="btn btn-good" id="btn-er-honest">Verify Honest 1,072 B Receipt</button>
-            <button type="button" class="btn btn-danger" id="btn-er-forge">Corrupt Signature</button>
-            <button type="button" class="btn btn-warn" id="btn-er-lazy">Corrupt Live-State MAC</button>
+            <button type="button" class="btn btn-primary" id="btn-ch-sign-state">Sign &amp; Verify 127 B State (WASM Ed25519)</button>
+            <button type="button" class="btn btn-good" id="btn-ch-sign-open">Sign OPEN_CHANNEL Tx Preview</button>
+            <button type="button" class="btn btn-danger" id="btn-ch-tamper-sig">Tamper 1 Byte &rarr; Reject</button>
           </div>
 
-          <div class="verdict verdict-pass" id="er-verdict">
-            <div class="verdict-title" id="er-verdict-title">Reading the signed receipt</div>
-            <div id="er-verdict-body">Exact B61Ext5 sums and attestation checks will appear here.</div>
+          <div class="verdict verdict-pass" id="ch-verdict">
+            <div class="verdict-title" id="ch-verdict-title">READY &middot; Sign a DRGCHN01 state or OPEN_CHANNEL tx</div>
+            <div id="ch-verdict-body">All SHA-256 PDA derivations and RFC 8032 strict Ed25519 signatures execute inside compiled Rust hfhss_wire.wasm.</div>
           </div>
 
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr><th>Check Layer</th><th>Equation / Binding</th><th>Result</th></tr>
-              </thead>
-              <tbody id="er-checks-tbody"></tbody>
-            </table>
+          <div class="kpi" style="margin-bottom: 10px;">
+            <div class="kpi-label">Derived Channel PDA &amp; 32 B Slot-Bound Nonce</div>
+            <div class="hex" id="ch-pda-hex">&mdash;</div>
+            <div class="kpi-label" style="margin-top:8px;">127 B DRGCHN/STATE/v1 Message (hex)</div>
+            <div class="hex" id="ch-msg-hex">&mdash;</div>
+            <div class="kpi-label" style="margin-top:8px;">2-of-2 Strict Ed25519 Verification &amp; Signed Tx Size</div>
+            <div class="hex" id="ch-sig-meta">&mdash;</div>
           </div>
 
-          <h3 style="margin-top: 14px;">Wire Anatomy (`688 B` Core + `384 B` Attestation = `1,072 B`)</h3>
-          <div class="grid-4">
-            <div class="kpi"><div class="kpi-label">Header</div><div class="kpi-val">16 B</div><div class="kpi-sub">realm + target</div></div>
-            <div class="kpi"><div class="kpi-label">3x Algebraic Core</div><div class="kpi-val">672 B</div><div class="kpi-sub">commit + 4 Ext5 + tag</div></div>
-            <div class="kpi"><div class="kpi-label">State Chain + PKs</div><div class="kpi-val">192 B</div><div class="kpi-sub">prev_commits + 3 PKs</div></div>
-            <div class="kpi"><div class="kpi-label">3x Ed25519 Sigs</div><div class="kpi-val">192 B</div><div class="kpi-sub">verify_strict</div></div>
-          </div>
-        </div>
-
-        <div class="card">
-          <h2>
-            <span>Honest 1-of-3 Threat Model Simulator</span>
-            <span class="pill pill-amber">Retention assumption</span>
-          </h2>
-          <p class="subtitle">
-            Toggle each custodian between <em>Honest (wipes share + refreshes zero-share rho)</em> and <em>Malicious (secretly snapshotted RAM before wiping)</em>. This panel illustrates the retention assumption.
-          </p>
-
-          <div class="verdict verdict-pass" id="er-threat-verdict">
-            <div class="verdict-title" id="er-threat-title">Assumed local erasure by all three members</div>
-            <div id="er-threat-body">The three-member setting describes an assumption about local copies.</div>
-          </div>
-
-          <div class="grid-3" id="er-custodians-grid"></div>
-
-          <div class="kpi" style="margin-top: 14px;">
-            <div class="kpi-label">Retained copies</div>
-            <div style="font-size:12.5px; color:var(--text-dim); margin-top:4px;">
-              No cryptographic receipt can physically stop a dishonest server from copying its own RAM before zeroizing.
-              Under <strong>3-of-3 additive secret sharing</strong>, if even <strong>1 of 3 custodians</strong> honestly deletes and refreshes, any <strong>2 colluding RAM snapshots</strong> are statistically independent of the erased episode. If <strong>all 3 collude and snapshot RAM</strong>, offline reconstruction is possible — defense rests on independent bonded operators.
-            </div>
-          </div>
+          <div class="log-box" id="ch-log"></div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 5: Zero-Custodian RLWE Dark-PoUW + ePrint 2026/3039 verify-before-decrypt + WAN lookahead -->
+    <!-- TAB 2: Everyday80 Verify-Before-Decrypt WASM Lab -->
     <section id="tab-zc" class="tab-panel" role="tabpanel">
       <div class="grid-4">
         <div class="kpi">
-          <div class="kpi-label">RLWE Ring (100% Real BigInt Arithmetic)</div>
+          <div class="kpi-label">RLWE Engine (Compiled Rust WASM)</div>
           <div class="kpi-val" style="font-size:15px;">R_q = Z_q[X]/(X^n+1)</div>
-          <div class="kpi-sub" id="zc-kpi-ring">q = 61-bit NTT prime · n &middot; d &middot; T=5</div>
+          <div class="kpi-sub" id="zc-kpi-ring">q = 61-bit NTT prime &middot; hfhss_wire.wasm</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Dual White-Box Settlement</div>
+          <div class="kpi-label">Pre-Decrypt Settled</div>
           <div class="kpi-val">p61 &times; M61 Freivalds</div>
-          <div class="kpi-sub">Q5-lift product + 3&times;Z_q mask probes &lt; 2<sup>-182</sup>/slot</div>
+          <div class="kpi-sub">&lt; 0.2 ms before decrypting or signing ChannelState</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">sk_RLWE Decryptions (Tamper Path)</div>
           <div class="kpi-val" id="zc-kpi-skreads">0</div>
-          <div class="kpi-sub" id="zc-kpi-leak">0.000 bits leaked &middot; verify-before-decrypt</div>
+          <div class="kpi-sub">0.000 bits leaked &middot; ePrint 2026/3039 immune</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Online Critical Path (applyPad)</div>
+          <div class="kpi-label">Online applyPad</div>
           <div class="kpi-val" id="zc-kpi-apply">&mdash;</div>
-          <div class="kpi-sub">integer add &middot; pads pre-generated on WAN slack</div>
+          <div class="kpi-sub">Pure integer addition mod Q5</div>
         </div>
       </div>
 
       <div class="grid-2 section-gap">
         <div class="card">
           <h2>
-            <span>Zero-Custodian RLWE-Unmasked Dark-PoUW</span>
+            <span>Zero-Custodian Verify-Before-Decrypt WASM Lab</span>
             <span class="pill pill-violet" id="zc-status-pill">READY</span>
           </h2>
           <p class="subtitle">
-            Exact browser port of <span class="mono">hfhss/crates/dark-pouw/src/zero_custodian_pouw.rs</span> (zero dependencies, pure <span class="mono">BigInt</span>):
-            one client, one untrusted miner, <strong>no committee and no client-side hint</strong>. The public matrix <span class="mono">A</span> is fixed per registered weight,
-            the hint <span class="mono">H = A&middot;W mod Q5</span> is public, and the client's secret <span class="mono">S</span> is ephemeral. Each scalar
-            <span class="mono">S[m,d]</span> rides as a <strong>constant-term RLWE ciphertext</strong> of <span class="mono">R_q</span> (no automorphisms, no key switching):
-            a constant times <span class="mono">h(X)</span> scales coefficient-by-coefficient with no negacyclic wrap, so the miner's whole mask evaluation is one
-            slotwise product against digit-decomposed hint polynomials.
+            Runs compiled Rust <span class="mono">hfhss_wire.wasm</span> directly in-browser: public hint
+            <span class="mono">H = A&middot;W mod Q5</span>, ephemeral constant-term RLWE upload, dual
+            <span class="mono">p61 &times; M61</span> Freivalds product settlement, and <span class="mono">3&times;Z_q</span> mask settlement strictly before reading <span class="mono">sk</span>.
           </p>
 
           <div class="field" style="margin-bottom:10px;">
-            <label for="zc-siblings">Sibling-Group Single-Query Packing (matmuls sharing one input &mdash; cf. @akapug PR&nbsp;#6 grouping)</label>
+            <label for="zc-siblings">Sibling-Group Single-Query Packing</label>
             <select id="zc-siblings">
-              <option value="1" selected>1 sibling (single weight matrix)</option>
-              <option value="2">2 siblings &mdash; MLP (gate | up) SwiGLU</option>
+              <option value="1" selected>1 sibling (single projection)</option>
+              <option value="2">2 siblings &mdash; MLP (gate | up)</option>
               <option value="3">3 siblings &mdash; Attention (Q | K | V)</option>
-              <option value="6">6 siblings &mdash; full layer (Q|K|V + o) &amp; (gate|up) packed</option>
             </select>
           </div>
 
           <div class="kpi" style="margin-bottom:10px;">
-            <div class="kpi-label">Upload per row of S (b&#770; at 61 bits/coefficient + query B at 5 B/entry)</div>
+            <div class="kpi-label">Per-Row Upload &amp; Query Bandwidth (Demo Parameters)</div>
             <div style="font-size:12.5px; margin-top:4px;" id="zc-upload-math">&mdash;</div>
           </div>
 
           <div class="btn-row" style="margin-bottom: 12px;">
-            <button type="button" class="btn btn-primary" id="btn-zc-setup">1. Setup Hint + Session (precompute pads)</button>
-            <button type="button" class="btn btn-good" id="btn-zc-honest">2. Honest Roundtrip &rarr; X&middot;W exact</button>
+            <button type="button" class="btn btn-primary" id="btn-zc-setup">1. Setup Hint + Session</button>
+            <button type="button" class="btn btn-good" id="btn-zc-honest">2. Honest Roundtrip &rarr; X&middot;W Exact</button>
           </div>
           <div class="btn-row" style="margin-bottom: 12px;">
             <select id="zc-attack" style="max-width:min(340px, 100%); flex:1 1 240px;">
-              <option value="mask-delta" selected>b* shifted by DELTA_RLWE&middot;&Delta; @coeff 5 (one silent message unit)</option>
-              <option value="mask-unit">b* shifted by one unit of phase</option>
-              <option value="mask-slot">one NTT slot of b* off by one</option>
+              <option value="mask-delta" selected>b* shifted by DELTA_RLWE&middot;&Delta; @coeff 5</option>
+              <option value="mask-unit">b* shifted by 1 unit of phase</option>
+              <option value="mask-slot">one NTT slot of b* off by 1</option>
               <option value="mask-swap">rows of b* swapped</option>
-              <option value="aprime">public mask a&prime; shifted by one (key-dependent probe)</option>
-              <option value="y5-one">Y off by one (product leg)</option>
-              <option value="y5-delta">Y shifted by &Delta; (one message unit)</option>
-              <option value="z-quotient">lift quotient Z off by one</option>
+              <option value="aprime">public mask a&prime; shifted by 1</option>
+              <option value="y5-one">Y off by 1 (1-trit forgery)</option>
+              <option value="y5-delta">Y shifted by &Delta;</option>
+              <option value="z-quotient">lift quotient Z off by 1</option>
             </select>
-            <button type="button" class="btn btn-danger" id="btn-zc-tamper" style="white-space:normal; min-height:34px; flex:1 1 100%;">Simulate ePrint 2026/3039 Selective-Failure Server Tamper</button>
+            <button type="button" class="btn btn-danger" id="btn-zc-tamper">3. Inject Tamper (0 sk Reads)</button>
           </div>
 
           <div class="verdict verdict-pass" id="zc-verdict">
-            <div class="verdict-title" id="zc-verdict-title">READY &middot; one client, one untrusted miner, zero custodians</div>
-            <div id="zc-verdict-body">Run step 1 to expand the public A, settle H = A&middot;W mod Q5 as digit polynomials, and open an ephemeral-S session whose RLWE upload is generated before any activation exists.</div>
+            <div class="verdict-title" id="zc-verdict-title">READY &middot; One client, one untrusted worker, zero custodians</div>
+            <div id="zc-verdict-body">Click Step 1 to settle the public hint and open a session in Rust WASM, Step 2 for an exact X&middot;W recovery, and Step 3 to verify zero secret-key reads under selective-failure tampering.</div>
           </div>
 
           <h3>Live Settlement Ledger</h3>
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>Check (all public values)</th><th>Relation</th><th class="num">Time</th><th>Result</th></tr>
+                <tr><th>Check (Public Values Only)</th><th>Relation</th><th class="num">Time</th><th>Result</th></tr>
               </thead>
               <tbody id="zc-checks-tbody"></tbody>
             </table>
           </div>
-
-          <h3 style="margin-top: 14px;">Zero-Custodian Transcript</h3>
-          <div class="log-box" id="zc-log"></div>
         </div>
 
         <div class="card">
           <h2>
-            <span>WAN Latency &amp; Lookahead Speculation Simulator</span>
-            <span class="pill pill-amber" id="wan-status-pill">4-tier work-conserving</span>
+            <span>Shipping Post-Quantum Profiles</span>
+            <span class="pill pill-green">Everyday80 Default</span>
           </h2>
           <p class="subtitle">
-            A delay-tolerant continuation engine over the live Zero-Custodian pipeline: while a masked query is <em>on the wire</em> for arbitrary
-            50&nbsp;ms&ndash;3,000&nbsp;ms Tor/mixnet RTT, the client pre-generates the next one-time RLWE pads (<span class="mono">S, &minus;S&middot;A+E, CT_S</span> are 100% input-independent!),
-            the GPU worker pre-evaluates the X-independent mask products <span class="mono">CT_S &odot; H&#770;</span>, and weight-free Jacobi lookahead speculation
-            (warm-started sweeps over the layer trajectory, cf. <span class="mono">nonlinear_falsifiers --mode picard</span>) builds an n-gram token tree that is
-            pruned against the settled answer the moment it arrives.
+            Both modes in <span class="mono">dreggference-node</span> default to <span class="mono">Everyday80</span>
+            (<span class="mono">--security 80</span>) with <span class="mono">Standard128</span> opt-in (<span class="mono">--security 128</span>).
+            Zero trusted setup; zero custodian committees.
           </p>
 
-          <div class="grid-3" style="margin-bottom:10px;">
-            <div class="field">
-              <label for="wan-rtt">WAN Round-Trip Time (ms)</label>
-              <select id="wan-rtt">
-                <option value="50" selected>50 ms (datacenter WAN)</option>
-                <option value="120">120 ms (coast-to-coast)</option>
-                <option value="500">500 ms (Tor 1-hop)</option>
-                <option value="1200">1,200 ms (mixnet)</option>
-                <option value="2000">2,000 ms (high-delay mixnet)</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="wan-sweeps">Jacobi sweeps to stable argmax (k)</label>
-              <select id="wan-sweeps">
-                <option value="1">1 sweep (warm start, easy layer)</option>
-                <option value="2" selected>2 sweeps (typical warm-started row)</option>
-                <option value="3">3 sweeps</option>
-                <option value="5">5 sweeps (cold start)</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="wan-cohort">CohortBatcher cohort size (users/round)</label>
-              <select id="wan-cohort">
-                <option value="1">1 (dedicated)</option>
-                <option value="4" selected>4</option>
-                <option value="16">16</option>
-                <option value="64">64</option>
-              </select>
-            </div>
+          <div class="table-wrap" style="margin-bottom: 14px;">
+            <table>
+              <thead>
+                <tr><th>Tier</th><th>CLI Flag</th><th>Zero-Custodian Hintless (StreamReinsPIRe-PTQ1)</th><th>Reusable Thin-Client Hint (TCH1)</th></tr>
+              </thead>
+              <tbody id="sec-profiles-tbody"></tbody>
+            </table>
           </div>
 
-          <div class="btn-row" style="margin-bottom: 12px;">
-            <button type="button" class="btn btn-primary" id="btn-wan-run">Run 12-Round Simulation</button>
-            <button type="button" class="btn" id="btn-wan-step">Step 1 Round</button>
-            <button type="button" class="btn" id="btn-wan-reset">Reset</button>
-          </div>
-
-          <div class="verdict verdict-pass" id="wan-verdict">
-            <div class="verdict-title" id="wan-verdict-title">READY &middot; pick an RTT and run</div>
-            <div id="wan-verdict-body">The simulator compares the synchronous baseline against the 4-tier work-conserving engine (Tier&nbsp;0 ready continuations, Tier&nbsp;1 pad pre-generation + speculative lookahead, Tier&nbsp;2 background BPS2/Ring71 proof folding, Tier&nbsp;3 preemptible cohort batch queue).</div>
-          </div>
-
-          <div class="chart-box" style="margin-top:10px;">
-            <svg id="wan-svg" viewBox="0 0 640 300" role="img" aria-label="WAN pipeline timeline, synchronous baseline versus 4-tier work-conserving engine"></svg>
-          </div>
-
-          <div class="grid-4" style="margin-top:10px;">
-            <div class="kpi"><div class="kpi-label">Tokens/s &mdash; synchronous</div><div class="kpi-val" id="wan-kpi-sync">&mdash;</div><div class="kpi-sub">1 token per RTT + service</div></div>
-            <div class="kpi"><div class="kpi-label">Tokens/s &mdash; 4-tier + lookahead</div><div class="kpi-val" id="wan-kpi-tier">&mdash;</div><div class="kpi-sub" id="wan-kpi-acc">&mdash;</div></div>
-            <div class="kpi"><div class="kpi-label">GPU worker utilization</div><div class="kpi-val" id="wan-kpi-util">&mdash;</div><div class="kpi-sub">Tier 3 cohort queue + Tier 2 folding</div></div>
-            <div class="kpi"><div class="kpi-label">Idle stall (client critical path)</div><div class="kpi-val" id="wan-kpi-idle">&mdash;</div><div class="kpi-sub">applyPad integer-add online</div></div>
-          </div>
-
-          <h3 style="margin-top: 14px;">Speculative n-Gram Tree (latest round)</h3>
-          <div class="kpi">
-            <div class="kpi-label">Confirmed (&#10003;) vs pruned (&#10007;) speculative tokens &mdash; Jacobi-stable argmax chain</div>
-            <div style="font-size:13px; margin-top:6px; word-break:break-word;" id="wan-tree">&mdash;</div>
-          </div>
-
-          <h3 style="margin-top: 14px;">WAN Pipeline Transcript</h3>
-          <div class="log-box" id="wan-log"></div>
+          <h3>Zero-Custodian WASM Transcript</h3>
+          <div class="log-box" id="zc-log"></div>
         </div>
       </div>
     </section>
 
-    <section class="card" style="margin-top: 18px;" aria-label="Architecture posters and constellation repositories">
-      <h2>
-        <span>Visual Posters &amp; Constellation Stack</span>
-        <span class="pill">3 Typst Posters · 7 Repositories</span>
-      </h2>
-      <p class="subtitle" style="margin-bottom: 8px;">
-        <strong>Architecture Posters:</strong>
-        <a href="https://github.com/emberian/dreggference/blob/main/posters/01-tokenomics.pdf" class="mono">01-tokenomics.pdf</a> &middot;
-        <a href="https://github.com/emberian/dreggference/blob/main/posters/02-onchain-flows.pdf" class="mono">02-onchain-flows.pdf</a> &middot;
-        <a href="https://github.com/emberian/dreggference/blob/main/posters/03-offchain-crypto.pdf" class="mono">03-offchain-crypto.pdf</a>
-        (<a href="https://github.com/emberian/dreggference/blob/main/posters/README.md">posters/README.md</a>)
-      </p>
-      <p class="subtitle">
-        <strong class="mono">dreggference</strong> (Solana SBF) &middot;
-        <a href="https://emberian.github.io/hfhss/" class="mono">hfhss</a> (Dark-PoUW &amp; 3PC) &middot;
-        <a href="https://github.com/emberian/llama-dark-pouw/tree/dark-pouw" class="mono">llama-dark-pouw</a> (Metal/Vulkan 27B) &middot;
-        <a href="https://emberian.github.io/dsig-v2/" class="mono">dsig-v2</a> (ZK Coprocessors &amp; Dark FBA) &middot;
-        <a href="https://emberian.github.io/panzk/" class="mono">panzk</a> (Pancake zkVM &amp; Passkeys) &middot;
-        <a href="https://emberian.github.io/qsag/" class="mono">qsag</a> (PQ Threshold &amp; Beam) &middot;
-        <a href="https://github.com/emberian/keygate" class="mono">keygate</a> (Isolated Credential &amp; Solana Broker)
-      </p>
+    <!-- TAB 3: PTJ1 Multi-Width Fraud Court & ReceiptMmr -->
+    <section id="tab-ptj1" class="tab-panel" role="tabpanel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>
+            <span>PTJ1 Multi-Width Fraud Court (Bonsai 27B)</span>
+            <span class="pill pill-devnet">132,095 CU</span>
+          </h2>
+          <p class="subtitle">
+            <span class="mono">dreggference-col-dispute</span> (<span class="mono">44,464 B</span>, <span class="mono">0 B</span> heap)
+            judges any single forged column <span class="mono">j*</span> across all four Bonsai input widths
+            <span class="mono">K &isin; {5120, 6144, 10240, 17408}</span> and <span class="mono">N &le; 248,320</span>
+            without revealing the user's plaintext prompt (masked row <span class="mono">B</span> only).
+          </p>
+
+          <div class="table-wrap" style="margin-bottom: 14px;">
+            <table>
+              <thead>
+                <tr><th>Width K</th><th class="num">PTQ1 Tiles</th><th class="num">PTJ1 Case</th><th class="num">PTC1 Cache</th><th class="num">Max |Acc|</th><th class="num">% of i64::MAX</th></tr>
+              </thead>
+              <tbody id="ptj1-widths-tbody"></tbody>
+            </table>
+          </div>
+
+          <h3>Zero-Leakage HTTP Bounty Watcher Flow</h3>
+          <ol style="font-size: 13px; color: var(--text-dim); line-height: 1.65; padding-left: 20px;">
+            <li>Client runs <span class="mono">&lt; 0.2 ms</span> <span class="mono">StageSettledVerifier</span> strictly before decrypting or signing <span class="mono">ChannelState</span>.</li>
+            <li>On mismatch, client posts masked <span class="mono">Evidence</span> (<span class="mono">WorkerAttest</span>, <span class="mono">B[t]</span>, <span class="mono">Y[t]</span>) to <span class="mono">dreggference-node watcher</span> (<span class="mono">0</span> bits of prompt leaked).</li>
+            <li>Watcher pinpoints forged column <span class="mono">j*</span>, opens <span class="mono">DISPUTE_CHANNEL_PROJECTION</span> (PDA-signed CPI to <span class="mono">PTJ1</span>), imports column tiles into <span class="mono">PTC1</span>, resolves cell in <span class="mono">132.1k CU</span>, and calls <span class="mono">SLASH_FROM_CHANNEL_DISPUTE</span> (<span class="mono">50/50</span> watcher bounty / treasury).</li>
+          </ol>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>ReceiptMmr Inclusion Proof Verifier (WASM SHA-256)</span>
+            <span class="pill pill-green" id="mmr-status-pill">READY</span>
+          </h2>
+          <p class="subtitle">
+            Every settled prompt appends its 32-byte receipt leaf to the channel's <span class="mono">ReceiptMmr</span>.
+            A 10,000-prompt channel disputes any past receipt in at most 14 SHA-256 hashes.
+          </p>
+
+          <div class="grid-2" style="margin-bottom: 10px;">
+            <div class="field">
+              <label for="mmr-count">Channel Prompt Count (1..2048)</label>
+              <input id="mmr-count" type="number" min="1" max="2048" value="100">
+            </div>
+            <div class="field">
+              <label for="mmr-index">Disputed Leaf Index</label>
+              <input id="mmr-index" type="number" min="0" max="2047" value="42">
+            </div>
+          </div>
+
+          <div class="btn-row" style="margin-bottom: 12px;">
+            <button type="button" class="btn btn-primary" id="btn-mmr-verify">Build &amp; Verify MMR Proof</button>
+            <button type="button" class="btn btn-danger" id="btn-mmr-tamper">Tamper Leaf &rarr; Reject</button>
+          </div>
+
+          <div class="verdict verdict-pass" id="mmr-verdict">
+            <div class="verdict-title" id="mmr-verdict-title">READY &middot; Click Build &amp; Verify MMR Proof</div>
+            <div id="mmr-verdict-body">Constructs the exact DRGCHN/MMR/NODE/v1 + DRGCHN/MMR/BAG/v1 root and verifies inclusion using Rust WASM SHA-256.</div>
+          </div>
+
+          <div class="kpi">
+            <div class="kpi-label">settled_mmr_root (32 B)</div>
+            <div class="hex" id="mmr-root-hex">&mdash;</div>
+            <div class="kpi-label" style="margin-top:8px;">Proof Size &amp; Verification Status</div>
+            <div class="hex" id="mmr-proof-meta">&mdash;</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Measured SBF Footprint, CU Benchmarks & Lean 4 Proofs -->
+    <section id="tab-metrics" class="tab-panel" role="tabpanel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>
+            <span>Compiled SBF Program Inventory</span>
+            <span class="pill pill-green">2 Programs &middot; 0 B Heap</span>
+          </h2>
+          <div class="table-wrap" style="margin-bottom: 16px;">
+            <table>
+              <thead>
+                <tr><th>Program</th><th class="num">Size</th><th>Rent</th><th>SHA-256 (prefix)</th></tr>
+              </thead>
+              <tbody id="sbf-programs-tbody"></tbody>
+            </table>
+          </div>
+
+          <h3>Measured Instruction Compute Units</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Instruction</th><th class="num">LiteSVM CU</th><th class="num">Localnet CU</th><th>Notes</th></tr>
+              </thead>
+              <tbody id="cu-bench-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>
+            <span>Lean 4 Kernel-Checked Specifications</span>
+            <span class="pill pill-violet">4 Modules</span>
+          </h2>
+          <p class="subtitle">
+            All economic conservation laws, advancing-slot challenge locks, Sybil-capped reputation monotonicity,
+            <span class="mono">DRGCHN01</span> state machine safety, and multi-width <span class="mono">PTJ1</span>
+            overflow bounds are mechanized in Lean 4 with deployed protocol parameters passed as theorem inputs.
+          </p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Module</th><th>Verified Properties</th></tr>
+              </thead>
+              <tbody id="lean-modules-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </section>
 
     <footer class="footer">
-      <span>dreggference · Apache-2.0 OR MIT · Static zero-build verifier (works 100% offline &amp; on GitHub Pages)</span>
-      <span>Docs: <a href="https://github.com/emberian/dreggference/blob/main/docs/DARK_FBA_GUIDE.md">DARK_FBA_GUIDE.md</a> · <a href="https://github.com/emberian/dreggference/blob/main/docs/CONTRACTS_INTEGRATION_GUIDE.md">CONTRACTS_INTEGRATION_GUIDE.md</a> · <a href="https://github.com/emberian/dreggference/blob/main/docs/SECURITY_MODEL.md">SECURITY_MODEL.md</a></span>
+      <span>dreggference &middot; Apache-2.0 OR MIT &middot; Static WASM verifier (works offline &amp; on GitHub Pages)</span>
+      <span>Docs: <a href="https://github.com/emberian/dreggference/blob/main/docs/CHANNELS.md">CHANNELS.md</a> &middot; <a href="https://github.com/emberian/dreggference/blob/main/docs/SECURITY_MODEL.md">SECURITY_MODEL.md</a> &middot; <a href="https://github.com/emberian/dreggference/blob/main/docs/CU_BENCHMARKS.md">CU_BENCHMARKS.md</a> &middot; <a href="https://github.com/emberian/dreggference/blob/main/docs/VALIDATOR_SMOKE.md">VALIDATOR_SMOKE.md</a></span>
     </footer>
   </div>
 

@@ -1,71 +1,116 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-use dreggference_wire::{
-    codec::{unpack_l2_witness, unpack_wide},
-    fp::{reduce122, reduce128, Fp, P},
-    outer_lab::{outer_lab_statement_digest, OuterLabPlan, OLAB_STMT_MAGIC},
-    pouw::{
-        check_block_inadmissible_fast, decode_ptq1_block_mod_p, ptq1_inadmissible_minor,
-        tile_arith_fits, Prime, PRIMES18, PTQ1_BLOCK_BYTES, TILE,
-    },
-    protocol::compute_settlement_split,
-    ring71::{Ring71Coeff, Ring71CoeffSbfExt as _, DEG71, RING71_WIRE_BYTES},
+use dreggference_wire::col_dispute::{ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE};
+use dreggference_wire::pouw::{
+    block_admissible, decode_ptq1_block_mod_p, kronecker_unfold_rank, ptq1_inadmissible_minor,
+    TileDisputeBundle, TileOpeningKind,
 };
+use dreggference_wire::protocol::{
+    compute_channel_split, compute_reputation_weight, compute_slash_split,
+    ptq1_inadmissible_minor_noalloc, registry, InitConfigArgs, ModelRecord, OperatorBond,
+    ProtocolConfig, RegisterModelArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS,
+};
+use dreggference_wire::{merkle_verify, Prime, PRIMES18};
+
+const FIXTURE_TILE_PTQ1: &[u8] = include_bytes!("../../../tests/fixtures/winning_tile_ptq1_r128.bin");
+const FIXTURE_INADMISSIBLE_H128: &[u8] =
+    include_bytes!("../../../tests/fixtures/inadmissible_ptq1_stacked_h_r128.bin");
 
 #[test]
-fn reductions_match_integer_remainder_at_word_and_modulus_boundaries() {
-    let p = u128::from(P);
-    for x in [
-        0,
-        1,
-        p - 1,
-        p,
-        p + 1,
-        p * p - 1,
-        p * p,
-        1u128 << 64,
-        (1u128 << 122) - 1,
-        1u128 << 122,
-        u128::MAX,
-    ] {
-        assert_eq!(u128::from(reduce128(x)), x % p);
-        if x < (1u128 << 122) {
-            assert_eq!(u128::from(reduce122(x)), x % p);
+fn channel_split_conserves_every_atomic_unit() {
+    for total in [0, 1, 2, 3, 7, 99, 101, 1_000_000, u64::MAX] {
+        for royalty in [0, 1, 500, 2_500] {
+            for is_dregg in [false, true] {
+                let s =
+                    compute_channel_split(total, is_dregg, DEFAULT_TREASURY_BPS, royalty).unwrap();
+                assert_eq!(s.creator_royalty + s.worker_payout + s.treasury_payout, total);
+                if is_dregg {
+                    assert_eq!(s.treasury_payout, 0);
+                    assert_eq!(s.worker_payout + s.creator_royalty, total);
+                }
+            }
         }
     }
+    assert!(compute_channel_split(100, false, 10_001, 0).is_none());
+    assert!(compute_channel_split(100, false, 0, 10_001).is_none());
 }
 
 #[test]
-fn ring_encoding_rejects_noncanonical_limbs_and_padding() {
-    let r = Ring71Coeff(core::array::from_fn(|i| Fp::new(P - i as u64 - 1)));
-    let mut bytes = r.to_wire_bytes();
-    assert_eq!(Ring71Coeff::from_wire_bytes(&bytes), Some(r));
-    bytes[RING71_WIRE_BYTES - 1] |= 0x80;
-    assert!(Ring71Coeff::from_wire_bytes(&bytes).is_none());
-    let mut bytes = [0; RING71_WIRE_BYTES];
-    bytes[..8].copy_from_slice(&P.to_le_bytes());
-    assert!(Ring71Coeff::from_wire_bytes(&bytes).is_none());
-    let c = Ring71Coeff::from_signed(&core::array::from_fn::<_, DEG71, _>(|i| i as i64 % 5 - 2));
-    assert_eq!(r.mul(&c), r.mul_short_chal(&c));
+fn slash_split_and_reputation_weight_invariants() {
+    for total in [0, 1, 2, 3, 10_000, u64::MAX] {
+        let (slash, bounty, treasury) = compute_slash_split(total, DEFAULT_SLASH_BPS).unwrap();
+        assert_eq!(bounty + treasury, slash);
+        assert!(slash <= total);
+    }
+    assert_eq!(compute_reputation_weight(100, 50, 0), 50);
+    assert_eq!(compute_reputation_weight(100, 50, 15), 200);
+    assert_eq!(compute_reputation_weight(100, 50, 100), 200);
 }
 
 #[test]
-fn compressed_ptq1_minors_match_expanded_matrix_for_all_selectors() {
+fn zero_alloc_ptq1_inadmissible_matches_hfhss_wire_exactly() {
+    // 1. Stacked Walsh-Hadamard H_128 fixture must be caught by zero-alloc verifier.
+    let bad_root: [u8; 32] = FIXTURE_INADMISSIBLE_H128[..32].try_into().unwrap();
+    let bad_bundle = TileDisputeBundle::from_bytes(&FIXTURE_INADMISSIBLE_H128[32..]).unwrap();
+    let TileOpeningKind::InadmissiblePtq1Block {
+        prime_idx,
+        bl,
+        bj,
+        off_diag_idx,
+        ref opening,
+    } = bad_bundle.opening
+    else {
+        panic!("expected InadmissiblePtq1Block");
+    };
+    let leaf = ptq1_block_leaf_hash(bl as usize, bj as usize, &opening.blocks, &opening.q);
+    assert!(merkle_verify(
+        &bad_root,
+        leaf,
+        (bl as usize) * (bad_bundle.dims.n / TILE) + (bj as usize),
+        &opening.path
+    ));
+    let f = Prime::new(PRIMES18[prime_idx as usize]);
+    let decoded = decode_ptq1_block_mod_p(&opening.blocks, &opening.q, &f);
+    assert_eq!(kronecker_unfold_rank(&decoded, TILE, &f), 1);
+    assert!(!block_admissible(&decoded, TILE, &f));
+    assert!(ptq1_inadmissible_minor_noalloc(
+        &opening.blocks,
+        &opening.q,
+        &f,
+        off_diag_idx
+    ));
+
+    // 2. Honest admissible PTQ1_0 tile must NEVER be flagged inadmissible.
+    let honest_bundle = TileDisputeBundle::from_bytes(&FIXTURE_TILE_PTQ1[32..]).unwrap();
+    let TileOpeningKind::Ptq1(ref po) = honest_bundle.opening else {
+        panic!("expected Ptq1 opening");
+    };
+    for &p in &PRIMES18[..4] {
+        let pf = Prime::new(p);
+        for sel in 0..12 {
+            assert!(!ptq1_inadmissible_minor_noalloc(&po.blocks, &po.q, &pf, sel));
+            assert_eq!(
+                ptq1_inadmissible_minor_noalloc(&po.blocks, &po.q, &pf, sel),
+                ptq1_inadmissible_minor(&po.blocks, &po.q, &pf, sel)
+            );
+        }
+    }
+
+    // 3. Pseudorandom blocks and zero-scale degenerate blocks agree bit-for-bit with hfhss-wire.
     let mut seed = 71u32;
     let mut byte = || {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         (seed >> 24) as u8
     };
-    let blocks: Vec<_> = (0..TILE * PTQ1_BLOCK_BYTES).map(|_| byte()).collect();
-    let mut scales: Vec<_> = (0..TILE).map(|_| byte() as i8).collect();
+    let blocks: Vec<u8> = (0..TILE * PTQ1_BLOCK_BYTES).map(|_| byte()).collect();
+    let mut scales: Vec<i8> = (0..TILE).map(|_| byte() as i8).collect();
     scales[0] = -128;
-    for &p in &PRIMES18 {
-        let f = Prime::new(p);
-        for scales in [&scales[..], &[0; TILE][..]] {
-            let expanded = decode_ptq1_block_mod_p(&blocks, scales, &f);
-            for selector in 0..12 {
+    for &p in &[PRIMES18[0], PRIMES18[4], PRIMES18[17]] {
+        let pf = Prime::new(p);
+        for q in [&scales[..], &[0i8; TILE][..]] {
+            for sel in [0u8, 5, 11] {
                 assert_eq!(
-                    ptq1_inadmissible_minor(&blocks, scales, &f, selector),
-                    check_block_inadmissible_fast(&expanded, TILE, &f, selector)
+                    ptq1_inadmissible_minor_noalloc(&blocks, q, &pf, sel),
+                    ptq1_inadmissible_minor(&blocks, q, &pf, sel)
                 );
             }
         }
@@ -73,106 +118,99 @@ fn compressed_ptq1_minors_match_expanded_matrix_for_all_selectors() {
 }
 
 #[test]
-fn tile_bound_matches_native_accumulator_width() {
-    let max_r = (u32::MAX - 250) / (250 * 250);
-    assert!(tile_arith_fits(251, max_r as usize));
-    assert!(!tile_arith_fits(251, max_r as usize + 1));
-    assert!(!tile_arith_fits(0, TILE));
-}
-
-#[test]
-fn codecs_reject_counts_exceeding_the_payload() {
-    assert!(unpack_wide(&[64], usize::MAX).is_none());
-    assert!(unpack_l2_witness(&[4], usize::MAX).is_none());
-}
-
-#[test]
-fn plan_requires_canonical_encodings() {
-    let fixture = include_bytes!("../../../tests/fixtures/ring71_outer_lab_r1.bin");
-    assert_eq!(&fixture[..4], &OLAB_STMT_MAGIC);
-    assert!(outer_lab_statement_digest(fixture).is_some());
-    // Skip OLAB(4) + crs_seed(32) + lane_seed(32) + proto_len(2) + proto + rhs(534) to reach plan bytes.
-    let proto_len = u16::from_le_bytes(fixture[68..70].try_into().unwrap()) as usize;
-    let plan_off = 70 + proto_len + RING71_WIRE_BYTES;
-    let mut plan_slice = &fixture[plan_off..];
-    assert!(OuterLabPlan::read_from(&mut plan_slice).is_some());
-    let mut bad = fixture[plan_off..].to_vec();
-    let first_round = 4 + 16 + 1;
-    bad[first_round + 16] = 2; // non-canonical bool for commit_t
-    assert!(OuterLabPlan::read_from(&mut &bad[..]).is_none());
-}
-
-#[test]
-fn settlement_conserves_each_atomic_unit_including_odd_remainders() {
-    for total in [0, 1, 2, 3, 7, 99, 101, u64::MAX] {
-        for royalty in [0, 1, 2_500] {
-            for native_token in [false, true] {
-                let s =
-                    compute_settlement_split(total, native_token, 1_500, 1_500, royalty).unwrap();
-                assert_eq!(
-                    s.creator_royalty
-                        + s.treasury_payout
-                        + s.gpu_payout
-                        + s.custodian_payouts.iter().sum::<u64>(),
-                    total
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn committees_require_three_distinct_operators() {
-    use dreggference_wire::protocol::select_committee;
-    assert_eq!(
-        select_committee(&[1; 32], &[[1; 32], [2; 32], [1; 32]], &[1; 3], &[7; 32], 0),
-        None
-    );
-    assert!(
-        select_committee(&[1; 32], &[[1; 32], [2; 32], [3; 32]], &[1; 3], &[7; 32], 0).is_some()
-    );
-}
-
-#[test]
-fn settlement_rejects_out_of_range_basis_points() {
-    assert!(compute_settlement_split(u64::MAX, false, 1, 10_000, 0).is_none());
-    assert!(compute_settlement_split(u64::MAX, false, 0, 0, 10_001).is_none());
-}
-
-#[test]
-fn native_attestation_offsets_require_canonical_non_torsion_points() {
-    use dreggference_wire::protocol::{
-        build_ed25519_batch3_ix_data, verify_ed25519_batch3_ix_data,
+fn account_and_registry_in_place_codecs_roundtrip() {
+    let cfg = ProtocolConfig {
+        authority: [1; 32],
+        dregg_mint: [2; 32],
+        builder_treasury: [3; 32],
+        col_dispute_program_id: [4; 32],
+        treasury_bps: DEFAULT_TREASURY_BPS,
+        slash_bps: DEFAULT_SLASH_BPS,
+        unbond_slots: 600,
+        challenge_window_slots: 10,
+        max_bond_cap: 100_000,
+        min_operator_bond: 1_000,
+        active_operator_count: 1,
+        dregg_decimals: 6,
+        bump: 254,
     };
-    let mut base = [0x66; 32];
-    base[0] = 0x58;
-    let mut sig = [0; 64];
-    sig[..32].copy_from_slice(&base);
-    let msg = [42; 32];
-    let matches = |keys, sigs| {
-        let data = build_ed25519_batch3_ix_data(&keys, &msg, &sigs);
-        verify_ed25519_batch3_ix_data(&data, &keys, &msg, &sigs)
-    };
-    // This parser checks offsets and encodings. The precompile verifies the equation.
-    assert!(matches([base; 3], [sig; 3]));
-    for point in [[0; 32], [0xff; 32]] {
-        assert!(!matches([point; 3], [sig; 3]));
-        let mut bad_r = sig;
-        bad_r[..32].copy_from_slice(&point);
-        assert!(!matches([base; 3], [bad_r; 3]));
-    }
-}
+    let mut buf = [0u8; ProtocolConfig::LEN];
+    cfg.pack(&mut buf).unwrap();
+    assert_eq!(ProtocolConfig::unpack(&buf), Some(cfg));
 
-#[test]
-fn weighted_selection_uses_the_snapshot_and_excludes_zero_stake() {
-    use dreggference_wire::protocol::select_committee;
-    let keys = [[1; 32], [2; 32], [3; 32], [4; 32]];
-    let weights = [1, 1, 1u128 << 96, 0];
-    // Fixed beacon vectors make this test deterministic.
-    for id in 0..64 {
-        let draw = select_committee(&[1; 32], &keys, &weights, &[9; 32], id).unwrap();
-        assert_eq!(draw[0], keys[2]);
-        assert!(!draw.contains(&keys[3]));
-        assert_ne!(draw[1], draw[2]);
-    }
+    let model = ModelRecord {
+        model_id: 7,
+        registrar: [5; 32],
+        ptq1_merkle_root: [6; 32],
+        dim_m: 1,
+        dim_k: 5120,
+        dim_n: 128,
+        dim_r: 128,
+        block_admissible_flag: 1,
+        creator_royalty_pubkey: [7; 32],
+        royalty_bps: 500,
+        bump: 253,
+    };
+    let mut mbuf = [0u8; ModelRecord::LEN];
+    model.pack(&mut mbuf).unwrap();
+    assert_eq!(ModelRecord::unpack(&mbuf), Some(model));
+
+    let bond = OperatorBond {
+        operator: [8; 32],
+        vault: [9; 32],
+        bonded_amount: 50_000,
+        unbonding_amount: 0,
+        unbond_ready_slot: 0,
+        withdraw_locked_until_slot: 0,
+        epochs_clean: 3,
+        reputation_weight: 100_000,
+        slashed_count: 0,
+        active_challenges: 0,
+        auto_compound: 1,
+        active: 1,
+        bump: 252,
+        vault_bump: 251,
+        last_clean_epoch: 12,
+    };
+    let mut bbuf = [0u8; OperatorBond::LEN];
+    bond.pack(&mut bbuf).unwrap();
+    assert_eq!(OperatorBond::unpack(&bbuf), Some(bond));
+
+    let mut reg = vec![0u8; registry::LEN];
+    registry::init(&mut reg, 250).unwrap();
+    assert_eq!(registry::insert(&mut reg, &[1; 32], 10).unwrap(), 1);
+    assert_eq!(registry::insert(&mut reg, &[2; 32], 20).unwrap(), 2);
+    assert_eq!(registry::insert(&mut reg, &[1; 32], 30).unwrap(), 2);
+    assert_eq!(registry::entry(&reg, 0), Some(([1; 32], 30)));
+    assert_eq!(registry::remove(&mut reg, &[1; 32]).unwrap(), 1);
+    assert_eq!(registry::entry(&reg, 0), Some(([2; 32], 20)));
+
+    let init_args = InitConfigArgs {
+        col_dispute_program_id: [1; 32],
+        dregg_mint: [2; 32],
+        builder_treasury: [3; 32],
+        treasury_bps: DEFAULT_TREASURY_BPS,
+        slash_bps: DEFAULT_SLASH_BPS,
+        unbond_slots: 100,
+        challenge_window_slots: 10,
+        max_bond_cap: 100_000,
+        min_operator_bond: 1_000,
+        dregg_decimals: 6,
+    };
+    let enc = init_args.encode_bytes();
+    assert_eq!(InitConfigArgs::decode(&enc[1..]), Some(init_args));
+
+    let reg_args = RegisterModelArgs {
+        model_id: 1,
+        ptq1_merkle_root: [9; 32],
+        dim_m: 1,
+        dim_k: 5120,
+        dim_n: 128,
+        dim_r: 128,
+        block_admissible_flag: 1,
+        creator_royalty_pubkey: [8; 32],
+        royalty_bps: 250,
+    };
+    let renc = reg_args.encode_bytes();
+    assert_eq!(RegisterModelArgs::decode(&renc[1..]), Some(reg_args));
 }

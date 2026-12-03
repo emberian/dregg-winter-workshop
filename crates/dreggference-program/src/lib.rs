@@ -1,25 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! `dreggference` Solana SBF program (zero Anchor bloat, built on `pinocchio`).
+//! Zero-alloc `#![no_std]` Solana SBF program for `dreggference` (`0 B` heap, `pinocchio 0.12.0`).
 
-#![no_std]
+#![cfg_attr(target_os = "solana", no_std)]
 #![allow(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
-
-extern crate alloc;
 
 pub mod channel;
 pub mod cpi;
 pub mod processor;
-pub mod shielded_fba;
 
-#[cfg(feature = "bpf-entrypoint")]
+#[cfg(target_os = "solana")]
 mod entrypoint {
     use pinocchio::{
-        default_allocator, nostd_panic_handler, program_entrypoint, AccountView, Address,
-        ProgramResult,
+        no_allocator, nostd_panic_handler, program_entrypoint, AccountView, Address, ProgramResult,
     };
 
     program_entrypoint!(process_instruction);
-    default_allocator!();
+    no_allocator!();
     nostd_panic_handler!();
 
     #[inline(always)]
