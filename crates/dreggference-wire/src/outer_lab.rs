@@ -9,8 +9,8 @@
 use crate::fp::{HALF_P, P, Q5};
 use crate::keccak::TurboShake256;
 use crate::ring71::{
-    exact_decomp_params, sis_rank_ring71, CHAL71_OP2_CEIL, DEG71, RING71_RAW_BYTES,
-    RING71_WIRE_BYTES, Ring71Coeff,
+    exact_decomp_params, sis_rank_ring71, Ring71Coeff, Ring71CoeffSbfExt as _, CHAL71_OP2_CEIL,
+    DEG71, RING71_RAW_BYTES, RING71_WIRE_BYTES,
 };
 
 // ---------------------------------------------------------------------------------------------

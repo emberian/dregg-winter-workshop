@@ -1107,24 +1107,34 @@ pub fn run_wan_latency_benchmark(
 // 4. Zero-Custodian RLWE Split-Pad & Server-Side X-Independent `ct_mask = CT_S ⊙ H_hat` Pre-Eval
 // ===============================================================================================
 
-/// 61-bit RLWE modulus `Q_RLWE = 1 + 8192 * 333 * Q5` (`DELTA_RLWE = 8192 * 333 = 2,727,936`),
-/// giving exact coefficient-wise constant-term RLWE decryption modulo `Q5` over
-/// `R_q = Z_q[X] / (X^N + 1)` with zero negacyclic wrap!
-pub const Q_RLWE: u64 = 1 + 8192 * 333 * (PTJ1_Q5 as u64);
-/// Scaling factor `DELTA_RLWE = (Q_RLWE - 1) / Q5 = 2,727,936`.
-pub const DELTA_RLWE: u64 = 8192 * 333;
-/// Number of signed base-`2^8` digits needed to decompose `H ∈ [0, Q5)` (`Q5 < 2^40 = 256^5`).
-pub const RLWE_HINT_DIGITS: usize = 5;
-/// Number of independent public `Z_q` Freivalds mask probes (`Q_RLWE^-3 < 2^-182` soundness).
-pub const RLWE_MASK_PROBES: usize = 3;
+/// 61-bit RLWE modulus `Q_RLWE = 1 + 8192 * 333 * Q5` from `hfhss-wire::zc`.
+pub const Q_RLWE: u64 = hfhss_wire::zc::Q_RLWE;
+/// Scaling factor `DELTA_RLWE = (Q_RLWE - 1) / Q5 = 2,727,936` from `hfhss-wire::zc`.
+pub const DELTA_RLWE: u64 = hfhss_wire::zc::DELTA_RLWE;
+/// Number of signed base-`2^8` digits needed to decompose `H ∈ [0, Q5)` from `hfhss-wire::zc`.
+pub const RLWE_HINT_DIGITS: usize = hfhss_wire::zc::ZC_GADGET_T;
+/// Number of independent public `Z_q` Freivalds mask probes from `hfhss-wire::zc`.
+pub const RLWE_MASK_PROBES: usize = hfhss_wire::zc::MASK_PROBES;
 
 #[inline(always)]
 fn mod_q_rlwe(x: i128) -> u64 {
     x.rem_euclid(Q_RLWE as i128) as u64
 }
 
-/// Negacyclic polynomial multiplication in `Z_{Q_RLWE}[X] / (X^N + 1)` for `N = n_cols`.
+/// Negacyclic polynomial multiplication in `Z_{Q_RLWE}[X] / (X^N + 1)` backed by `hfhss-wire::zc::NegacyclicNtt`.
 fn negacyclic_mul(a: &[u64], b: &[i64], n: usize) -> Vec<u64> {
+    if n.is_power_of_two() && (2..=4096).contains(&n) {
+        let ntt = hfhss_wire::zc::NegacyclicNtt::new(n);
+        let mut ah: Vec<u64> = a.iter().map(|&v| v % Q_RLWE).collect();
+        let mut bh: Vec<u64> = b.iter().map(|&v| hfhss_wire::zc::res_q(v)).collect();
+        ntt.forward(&mut ah);
+        ntt.forward(&mut bh);
+        for i in 0..n {
+            ah[i] = hfhss_wire::zc::mul_q(ah[i], bh[i]);
+        }
+        ntt.inverse(&mut ah);
+        return ah;
+    }
     let q = Q_RLWE as i128;
     let mut acc = vec![0i128; n];
     for i in 0..n {
@@ -1148,19 +1158,9 @@ fn negacyclic_mul(a: &[u64], b: &[i64], n: usize) -> Vec<u64> {
     acc.into_iter().map(|v| v.rem_euclid(q) as u64).collect()
 }
 
-/// Decompose canonical `h ∈ [0, Q5)` into 5 signed base-`2^8` digits `d_t ∈ [-128, 127]`
-/// satisfying `sum_{t=0..5} d_t * 2^{8t} == h (mod Q5)`.
-fn decompose_signed_base256(mut val: i64) -> [i16; RLWE_HINT_DIGITS] {
-    let mut digits = [0i16; RLWE_HINT_DIGITS];
-    for d in &mut digits {
-        let mut r = val.rem_euclid(256);
-        if r >= 128 {
-            r -= 256;
-        }
-        *d = r as i16;
-        val = (val - r) / 256;
-    }
-    digits
+/// Decompose canonical `h ∈ (-Q5/2, Q5/2]` into 5 signed base-`2^8` digits via `hfhss-wire::zc::signed_digits`.
+fn decompose_signed_base256(val: i64) -> [i16; RLWE_HINT_DIGITS] {
+    hfhss_wire::zc::signed_digits(val).map(i16::from)
 }
 
 /// Public per-model Zero-Custodian RLWE hint `H = A * W mod Q5` decomposed into signed base-`2^8`

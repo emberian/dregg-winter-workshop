@@ -27,7 +27,8 @@ use dreggference_sdk::{
     token_program_address,
 };
 use dreggference_wire::erasure::{
-    erasure_transcript_tag, settled_commits_root, ErasureReceipt, ERASURE_RECEIPT_BYTES,
+    attest_erasure_receipt, erasure_transcript_tag, settled_commits_root, ErasureReceipt,
+    ErasureScope, ERASURE_RECEIPT_BYTES,
 };
 use dreggference_wire::fp::{Ext5, Fp};
 use dreggference_wire::outer_lab::{
@@ -434,7 +435,8 @@ fn attest_erasure_core_for_committee(
     core.transcript_tags = core::array::from_fn(|i| {
         erasure_transcript_tag(i, job_id, job_id, &prev_commits, &core.commits, &core.pi)
     });
-    core.attest_with_signing_keys(
+    attest_erasure_receipt(
+        core,
         program.as_array(),
         job_id,
         prev_commits,
@@ -1137,8 +1139,12 @@ fn e2e_erasure_receipt_verification_and_timeout_slashing() {
     )
     .unwrap();
     let prev_commits = job0.committee;
-    let initial_settled_root =
-        certificate_core(prev_commits, 0, 0).attestation_digest(env.program_id.as_array(), 0);
+    let initial_settled_root = certificate_core(prev_commits, 0, 0).attestation_digest(
+        &ErasureScope {
+            program: *env.program_id.as_array(),
+            job_id: 0,
+        },
+    );
     let (m0_kp, _, _) = find_operator_by_pk(&env.operators, &job0.committee[0]);
     {
         let instructions = (&attested_response(
@@ -1248,8 +1254,12 @@ fn e2e_erasure_receipt_verification_and_timeout_slashing() {
                 target_episode: 1,
                 job_id: 1,
                 gpu_worker: *gpu.pubkey().as_array(),
-                settled_root: certificate_core(job1.committee, 1, 1)
-                    .attestation_digest(env.program_id.as_array(), 1),
+                settled_root: certificate_core(job1.committee, 1, 1).attestation_digest(
+                    &ErasureScope {
+                        program: *env.program_id.as_array(),
+                        job_id: 1,
+                    },
+                ),
                 custody_heads: job1.committee,
                 response_is_cid: 0,
                 response_payload: b"resp-1".to_vec(),
@@ -1806,7 +1816,12 @@ fn rejects_forged_erasure_receipt() {
                 target_episode: 0,
                 job_id: 0,
                 gpu_worker: *gpu.pubkey().as_array(),
-                settled_root: certificate_core(prev_commits, 0, 0).attestation_digest(env.program_id.as_array(), 0),
+                settled_root: certificate_core(prev_commits, 0, 0).attestation_digest(
+                    &ErasureScope {
+                        program: *env.program_id.as_array(),
+                        job_id: 0,
+                    },
+                ),
                 custody_heads: prev_commits,
                 response_is_cid: 0,
                 response_payload: b"resp".to_vec(),
@@ -2710,7 +2725,12 @@ fn rejects_unbond_slash_evasion() {
             target_episode: 0,
             job_id: 0,
             gpu_worker: *evader_pk.as_array(),
-            settled_root: certificate_core(read_job(&env, 0).committee, 0, 0).attestation_digest(env.program_id.as_array(), 0),
+            settled_root: certificate_core(read_job(&env, 0).committee, 0, 0).attestation_digest(
+                &ErasureScope {
+                    program: *env.program_id.as_array(),
+                    job_id: 0,
+                },
+            ),
             custody_heads: read_job(&env, 0).committee,
             response_is_cid: 0,
             response_payload: b"hit-and-run".to_vec(),
@@ -3069,7 +3089,12 @@ fn rejects_cross_job_erasure_receipt_replay() {
                 target_episode: 0,
                 job_id: 0,
                 gpu_worker: *m0_kp.pubkey().as_array(),
-                settled_root: certificate_core(prev_commits, 0, 0).attestation_digest(env.program_id.as_array(), 0),
+                settled_root: certificate_core(prev_commits, 0, 0).attestation_digest(
+                    &ErasureScope {
+                        program: *env.program_id.as_array(),
+                        job_id: 0,
+                    },
+                ),
                 custody_heads: prev_commits,
                 response_is_cid: 0,
                 response_payload: b"resp0".to_vec(),
@@ -3144,7 +3169,8 @@ fn rejects_cross_job_erasure_receipt_replay() {
         signatures: [[0u8; 64]; 3],
     };
     assert!(syn_core.verify_algebraic_core_only().is_ok());
-    let syn_rogue = syn_core.attest_with_signing_keys(
+    let syn_rogue = attest_erasure_receipt(
+        syn_core,
         env.program_id.as_array(),
         0,
         prev_commits,
@@ -3245,7 +3271,10 @@ fn rejects_cross_job_erasure_receipt_replay() {
                 target_episode: 1,
                 job_id: 1,
                 gpu_worker: *m1_kp.pubkey().as_array(),
-                settled_root: previous_job.attestation_digest(env.program_id.as_array(), 0),
+                settled_root: previous_job.attestation_digest(&ErasureScope {
+                    program: *env.program_id.as_array(),
+                    job_id: 0,
+                }),
                 custody_heads: [[0xA1; 32], [0xA2; 32], [0xA3; 32]],
                 response_is_cid: 0,
                 response_payload: b"resp1".to_vec(),
@@ -3429,7 +3458,10 @@ fn response_args(env: &TestEnv, job: &PromptJob) -> PostResponseArgs {
         job_id: job.job_id,
         gpu_worker: job.committee[0],
         settled_root: certificate_core(committee_heads(env, job), job.job_id, job.job_id)
-            .attestation_digest(env.program_id.as_array(), job.job_id),
+            .attestation_digest(&ErasureScope {
+                program: *env.program_id.as_array(),
+                job_id: job.job_id,
+            }),
         custody_heads: committee_heads(env, job),
         response_is_cid: 1,
         response_payload: vec![5; 32],

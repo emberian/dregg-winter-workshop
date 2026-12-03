@@ -8,12 +8,13 @@
 
 use solana_sha256_hasher::hashv;
 
-use crate::fp::{Ext5, Fp, P, TWO_P};
+use crate::fp::{fp_add_sbf, fp_mul_sbf, Ext5, Ext5WireExt as _, Fp, P, TWO_P};
 use crate::keccak::{keccak_p12, State, Transcript, TurboShake256, XofRng, DOMAIN_RNG};
 use crate::ring71::{
     add_mul_deg2_acc, add_mul_deg2_into, crt_forward_into, crt_reduce_into, fp_from_signed,
-    sample_chal71_28_9_into, sample_deg2_71, sample_uniform71_into, DEG71, NTT71_LEN,
-    RING71_NTT_BYTES, RING71_RAW_BYTES, RING71_WIRE_BYTES, Ring71Coeff,
+    sample_chal71_28_9_into, sample_deg2_71, sample_uniform71_into, Ring71Coeff,
+    Ring71CoeffSbfExt as _, DEG71, NTT71_LEN, RING71_NTT_BYTES, RING71_RAW_BYTES,
+    RING71_WIRE_BYTES,
 };
 pub use dreggference_wire::outer_lab::{
     estimate_outer_lab_bytes, eval_schedule, eval_schedule_into, jl_proven_sq,
@@ -773,7 +774,7 @@ fn precompute_eq_lo_into_state(state: &mut [u8], v_w: usize, r_pt: &[Ext5]) {
         for j in 0..cur_len {
             let o_src = OFF_EQ_LO_CACHE + j * 40;
             let val = Ext5::from_canonical_bytes(&state[o_src..o_src + 40]).unwrap();
-            let v1 = if is_s3 { val.mul_s3(&r_s3) } else { val * r };
+            let v1 = if is_s3 { val.mul_s3(&r_s3) } else { val.mul_ref(&r) };
             let v0 = val - v1;
             let o1 = OFF_EQ_LO_CACHE + (j + cur_len) * 40;
             state[o_src..o_src + 40].copy_from_slice(&v0.to_bytes());
@@ -1029,9 +1030,9 @@ fn eval_eq_hi(state: &[u8], v_w: usize, lo_bits: usize, hi_idx: usize) -> Ext5 {
             };
             acc = acc.mul_s3(&r_s3);
         } else if bit {
-            acc *= r;
+            acc = acc.mul_ref(&r);
         } else {
-            acc *= Ext5::ONE - r;
+            acc = acc.mul_ref(&(Ext5::ONE - r));
         }
     }
     acc
@@ -1103,7 +1104,7 @@ fn step_init_lane_from_eq(state: &mut [u8], budget: usize) -> Result<bool, Outer
                 if v_w <= 8 {
                     lo_val
                 } else {
-                    cached_hi_val * lo_val
+                    cached_hi_val.mul_ref(&lo_val)
                 }
             } else {
                 Ext5::ZERO
@@ -1459,7 +1460,7 @@ fn fold_init_store_and_advance_cur(state: &mut [u8], dst_ntt_off: usize) -> Resu
     write_ntt_raw(state, dst_ntt_off, &cur_ntt);
     for s in 0..NTT71_LEN {
         let a_s = Fp::from_canonical(get_u64(state, OFF_A_ACC + s * 8)).unwrap();
-        cur_ntt[s] *= a_s;
+        cur_ntt[s] = fp_mul_sbf(cur_ntt[s], a_s);
     }
     crt_reduce_into(&cur_ntt, &mut cur.0);
     write_ring_raw(state, OFF_RHS_F, &cur);
@@ -1480,7 +1481,7 @@ fn fold_init_add_wire_mul_ntt(
     crt_forward_into(&elem.0, &mut tmp_ntt);
     for s in 0..NTT71_LEN {
         let w_s = Fp::from_canonical(get_u64(state, ntt_off + s * 8)).unwrap();
-        tmp_ntt[s] *= w_s;
+        tmp_ntt[s] = fp_mul_sbf(tmp_ntt[s], w_s);
     }
     crt_reduce_into(&tmp_ntt, &mut elem.0);
     add_ring_raw(state, OFF_RHS_NEXT, &elem);
@@ -1543,7 +1544,7 @@ fn fold_init_neg_ca_for_r(
         let ntt_off = OFF_ALPHA_A_NTT + r * RING71_NTT_BYTES;
         for s in 0..NTT71_LEN {
             let w_s = Fp::from_canonical(get_u64(state, ntt_off + s * 8)).unwrap();
-            tmp_ntt[s] *= w_s;
+            tmp_ntt[s] = fp_mul_sbf(tmp_ntt[s], w_s);
         }
         crt_reduce_into(&tmp_ntt, &mut t_fold.0);
         add_ring_raw(state, OFF_RHS_NEXT, &t_fold);
@@ -1715,7 +1716,11 @@ fn fold_accumulate_crs_rows(
         for s in 0..NTT71_LEN {
             let w_s = Fp::from_canonical(get_u64(state, w_off + s * 8)).unwrap();
             let cur = Fp::from_canonical(get_u64(state, OFF_LANE_ACC + s * 8)).unwrap();
-            set_u64(state, OFF_LANE_ACC + s * 8, (cur + tmp_ntt[s] * w_s).value());
+            set_u64(
+                state,
+                OFF_LANE_ACC + s * 8,
+                fp_add_sbf(cur, fp_mul_sbf(tmp_ntt[s], w_s)).value(),
+            );
         }
     }
     read_ntt_raw(state, OFF_LANE_ACC, &mut tmp_ntt)?;
@@ -2169,7 +2174,11 @@ fn final_col_process_one(
     for s in 0..NTT71_LEN {
         let z_s = Fp::from_canonical(get_u64(state, OFF_ALPHA_BH_NTT + s * 8)).unwrap();
         let cur = Fp::from_canonical(get_u64(state, OFF_LANE_ACC + s * 8)).unwrap();
-        set_u64(state, OFF_LANE_ACC + s * 8, (cur + tmp_ntt[s] * z_s).value());
+        set_u64(
+            state,
+            OFF_LANE_ACC + s * 8,
+            fp_add_sbf(cur, fp_mul_sbf(tmp_ntt[s], z_s)).value(),
+        );
     }
 
     // 3. Accumulate `a_acc[r] += A[r, j] * z_ntt` directly in-place in PDA!
@@ -2184,7 +2193,11 @@ fn final_col_process_one(
         for s in 0..NTT71_LEN {
             let z_s = Fp::from_canonical(get_u64(state, OFF_ALPHA_BH_NTT + s * 8)).unwrap();
             let cur = Fp::from_canonical(get_u64(state, acc_off + s * 8)).unwrap();
-            set_u64(state, acc_off + s * 8, (cur + tmp_ntt[s] * z_s).value());
+            set_u64(
+                state,
+                acc_off + s * 8,
+                fp_add_sbf(cur, fp_mul_sbf(tmp_ntt[s], z_s)).value(),
+            );
         }
     }
     Ok(())

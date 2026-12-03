@@ -15,6 +15,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub use hfhss_wire::col_dispute;
 pub mod fp;
 pub mod keccak;
 pub mod outer_lab;
