@@ -1,0 +1,59 @@
+wiring-spec v1
+name kv_commit_blake3
+layout 70 72 0 12 70 71 0 8 16 5
+pub-in 1 old0
+pub-in 2 old1
+pub-in 3 old2
+pub-in 4 old3
+pub-in 5 new0
+pub-in 6 new1
+pub-in 7 new2
+pub-in 8 new3
+pub-in 9 delta
+pub-in 10 threshold
+sec-in 11 idx
+zero-in 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60
+hash-call 0 blake3 64 8 8 16 4
+hash-call 1 blake3 64 26 8 34 4
+ram input 0
+ram input 1
+ram input 2
+ram input 3
+ram input 4
+ram input 5
+ram input 6
+ram input 7
+ram call-read 0 0 26
+ram call-read 0 1 27
+ram call-read 0 2 28
+ram call-read 0 3 29
+ram call-read 0 4 30
+ram call-read 0 5 31
+ram call-read 0 6 32
+ram call-read 0 7 33
+ram call-write 0 0 34
+ram call-write 0 1 35
+ram call-write 0 2 36
+ram call-write 0 3 37
+ram load 38 61
+ram load 39 62
+ram load 40 63
+ram load 41 64
+ram load 42 65
+ram store 43 44
+ram call-read 1 0 45
+ram call-read 1 1 46
+ram call-read 1 2 47
+ram call-read 1 3 48
+ram call-read 1 4 49
+ram call-read 1 5 50
+ram call-read 1 6 51
+ram call-read 1 7 52
+ram call-write 1 0 53
+ram call-write 1 1 54
+ram call-write 1 2 55
+ram call-write 1 3 56
+ram load 57 66
+ram load 58 67
+ram load 59 68
+ram load 60 69
