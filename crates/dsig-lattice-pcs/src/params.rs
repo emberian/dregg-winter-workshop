@@ -13,8 +13,8 @@ use dsig_field::rng::XofRng;
 
 use crate::outer_lab::{OuterLabCrs, OuterLabPlan, estimate_outer_lab_bytes};
 use crate::ring71::{
-    CHAL71_OP2_CEIL, DEG71, IDX71, RING71_WIRE_BYTES, Ring71Coeff, Ring71Ntt, exact_decomp_params,
-    sis_rank_ring71,
+    CHAL71_OP2_CEIL, DEG71, IDX71, RING71_WIRE_BYTES, Ring71Coeff, Ring71Ntt, SecurityTier,
+    exact_decomp_params, sis_rank_ring71_for_tier,
 };
 use crate::jl::{ceil_sqrt, jl_proven_sq};
 
@@ -147,9 +147,22 @@ impl AkitaShape {
         Self::with_options(num_vars, leaf_limbs, 0)
     }
 
-    /// Optimal 2-tier `Ring71` shape for `(num_vars, leaf_limbs, mask_counts)` minimizing total
-    /// opening + root wire bytes while enforcing `delta_0 <= 1.0045` on every tier and round.
+    /// Optimal 2-tier `Ring71` shape for `(num_vars, leaf_limbs, mask_counts)` under the default
+    /// [`SecurityTier::Everyday80`] Core-SVP profile (`delta_0 <= 1.0045`, `beta = 350`).
     pub fn with_options(num_vars: usize, leaf_limbs: usize, mask_counts: usize) -> Option<Self> {
+        Self::with_tier(num_vars, leaf_limbs, mask_counts, SecurityTier::Everyday80)
+    }
+
+    /// Optimal 2-tier `Ring71` shape for `(num_vars, leaf_limbs, mask_counts, tier)` minimizing
+    /// wire bytes with worst-case deterministic `LEASH`-safe decomposition bounds and enforcing
+    /// `tier`'s Core-SVP bound on every matrix (`Everyday80`: `delta_0 <= 1.0045`;
+    /// `Standard128`: `delta_0 <= 1.003409`, `beta = 499`).
+    pub fn with_tier(
+        num_vars: usize,
+        leaf_limbs: usize,
+        mask_counts: usize,
+        tier: SecurityTier,
+    ) -> Option<Self> {
         if !(12..=26).contains(&num_vars) || !(leaf_limbs == 1 || leaf_limbs == GENERAL_LIMBS) {
             return None;
         }
@@ -171,11 +184,16 @@ impl AkitaShape {
                     if b_t.abs_diff(b_v) > 2 {
                         continue;
                     }
-                    let Some(cand) = Self::eval_candidate(num_vars, leaf_limbs, l_row, l_col, mask_counts, b_t, b_v)
+                    let Some(cand) =
+                        Self::eval_candidate(num_vars, leaf_limbs, l_row, l_col, mask_counts, b_t, b_v, tier)
                     else {
                         continue;
                     };
-                    let Some(plan) = OuterLabPlan::build(cand.w1_len(cand.widest_kind()), cand.w1_bound_sq) else {
+                    let Some(plan) = OuterLabPlan::build_for_tier(
+                        cand.w1_len(cand.widest_kind()),
+                        cand.w1_bound_sq,
+                        tier,
+                    ) else {
                         continue;
                     };
                     let est = (cand.kappa_0 + cand.kappa_v) * RING71_WIRE_BYTES
@@ -190,6 +208,7 @@ impl AkitaShape {
         best.map(|(_, s)| s)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_candidate(
         num_vars: usize,
         leaf_limbs: usize,
@@ -198,6 +217,7 @@ impl AkitaShape {
         mask_counts: usize,
         b_t: u32,
         b_v: u32,
+        tier: SecurityTier,
     ) -> Option<Self> {
         const MAX_BETA_SQ: u128 = ((P / 2) as u128) * ((P / 2) as u128);
         const MAX_BOUND_SQ: u128 = 1u128 << 114;
@@ -237,10 +257,6 @@ impl AkitaShape {
         let mut converged = false;
 
         for _ in 0..8 {
-            let len_gt = m_rows * kappa_1 * d_t;
-            let len_gv = 3 * m_rows * d_v;
-            let total_dig_rings = len_gt + kappa_0 + len_gm + len_gv;
-
             let half_bt = 1u128 << (b_t - 1);
             let raw_gt_sq = (m_rows as u128)
                 .checked_mul(kappa_1 as u128)?
@@ -262,12 +278,8 @@ impl AkitaShape {
             } else {
                 0
             };
-            let raw_dig_sq = raw_gt_sq.checked_add(raw_gv_sq)?.checked_add(raw_gm_sq)?;
-            let dig_sq = if total_dig_rings >= 60 {
-                raw_dig_sq.checked_mul(55)?.div_ceil(100)
-            } else {
-                raw_dig_sq
-            };
+            // Strict worst-case deterministic decomposition norm bound (`LEASH 2026/2898`-safe).
+            let dig_sq = raw_gt_sq.checked_add(raw_gv_sq)?.checked_add(raw_gm_sq)?;
             w1_bound_sq = b_z0_sq.checked_add(dig_sq)?;
             if w1_bound_sq >= MAX_BOUND_SQ {
                 return None;
@@ -301,8 +313,8 @@ impl AkitaShape {
                 }
             }
 
-            let new_k0 = sis_rank_ring71(beta_b_sq, 1);
-            let new_k1 = sis_rank_ring71(beta_a_sq, 1);
+            let new_k0 = sis_rank_ring71_for_tier(beta_b_sq, 1, tier);
+            let new_k1 = sis_rank_ring71_for_tier(beta_a_sq, 1, tier);
             if new_k0 == kappa_0 && new_k1 == kappa_1 {
                 converged = true;
                 break;
@@ -601,5 +613,20 @@ mod tests {
         assert!(balanced_coverage(DECOMP_BITS, DECOMP_LIMBS - 1) < (P as u128) / 2);
         assert_eq!(decomp_limbs_for(1023), 1);
         assert_eq!(decomp_limbs_for(1024), 2);
+    }
+
+    #[test]
+    fn standard128_meets_beta499_delta0_and_strictly_exceeds_everyday80_ranks() {
+        for nv in [12usize, 16, 20] {
+            let e80 = AkitaShape::with_tier(nv, 1, 0, SecurityTier::Everyday80).unwrap();
+            let s128 = AkitaShape::with_tier(nv, 1, 0, SecurityTier::Standard128).unwrap();
+            let d0_e80_a = root_hermite_delta0_ring71(e80.beta_a_sq, e80.kappa_1);
+            let d0_s128_a = root_hermite_delta0_ring71(s128.beta_a_sq, s128.kappa_1);
+            let d0_s128_b = root_hermite_delta0_ring71(s128.beta_b_sq, s128.kappa_0);
+            assert!(d0_e80_a <= 1.0045, "Everyday80 nv={nv} d0={d0_e80_a}");
+            assert!(d0_s128_a <= 1.003409, "Standard128 nv={nv} kappa_1 d0={d0_s128_a}");
+            assert!(d0_s128_b <= 1.003409, "Standard128 nv={nv} kappa_0 d0={d0_s128_b}");
+            assert!(s128.kappa_1 > e80.kappa_1, "Standard128 (beta=499) must require strictly higher SIS rank than Everyday80 (beta=350)");
+        }
     }
 }
