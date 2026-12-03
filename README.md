@@ -2,7 +2,7 @@
 
 Post-quantum confidential AI inference on Solana with zero trusted setup, zero custodian committees, single-PDA multi-matrix LLM manifests, persistent binary wire framing, and two-transaction payment channels.
 
-A client masks each quantized linear projection over `Z_{Q5}` (`Q5 = 251 * 241 * 239 * 233 * 229`), streams queries to an untrusted GPU worker over persistent multiplexed binary `DRGBIN01` TCP connections (or HTTP/1.1 `Keep-Alive`), pre-stages session Galois keys (`ksk`) off the critical path, receives compact **`b*`-only** responses (`0 B` of `Y_q5`/`Z_wrap` on the happy path), verifies every reply strictly before decrypting or signing payment, and settles thousands of prompts in two Solana transactions. Any forged entry triggers `/evidence/row` challenge fallback and resolves on-chain in a single `132k–443k CU` column check (`PTJ1`) across all four Bonsai widths (`K in {5120, 6144, 10240, 17408}`) under **one `ModelRecord` PDA** (`ModelManifest`), slashing the worker's `$DREGG` bond `50/50` between the watcher and protocol treasury without revealing plaintext prompts.
+A client masks each quantized linear projection (`Z_q` `54`-bit `StreamReinsPIRe-PTQ1` default, or `Z_{Q5}` `TCH1`), streams queries to an untrusted GPU worker over persistent multiplexed binary `DRGBIN01` TCP connections (or HTTP/1.1 `Keep-Alive`), pre-stages session Galois keys (`ksk`) off the critical path, receives compact **`b*`-only** responses (`1,112 B` downlink on `128` cols, `0 B` of `Y_q5`/`Z_wrap` on the happy path), verifies every reply strictly before decrypting or signing payment, and settles thousands of prompts in two Solana transactions. Forged `StreamReinsPIRe` responses are rejected pre-decrypt with `0` secret-key reads, `0` payment signed, and immediate sketch retirement; forged `TCH1` (`Z_{Q5}`) entries trigger `/evidence/row` challenge fallback and resolve on-chain in a single `132k–443k CU` column check (`PTJ1`) across all four Bonsai widths (`K in {5120, 6144, 10240, 17408}`) under **one `ModelRecord` PDA** (`ModelManifest`), slashing the worker's `$DREGG` bond `50/50` between the watcher and protocol treasury without revealing plaintext prompts.
 
 ## Architecture
 
@@ -70,7 +70,7 @@ cargo test --release -p dreggference-sdk --test svm_e2e
 cargo test --release -p dreggference-node --test http_channel_e2e
 
 # 3. Boot a local solana-test-validator, export model.sketch, settle a 2-tx $DREGG channel (Tier M),
-#    and slash a live 1-trit cheat from a zero-weight Tier P client via /evidence/row + PTJ1
+#    verify Tier P StreamReinsPIRe cheat rejection (0 sk reads), and slash a live 1-trit cheat 50/50 via PTJ1
 ./scripts/localnet_validator_smoke.sh
 
 # 4. Run the full live Solana Devnet E2E smoke (against freshly deployed Devnet programs; Mainnet blocked)

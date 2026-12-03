@@ -432,15 +432,35 @@ PYTHON
     echo "${CHEAT_OPEN}"
     CHEAT_CH="$(printf '%s' "${CHEAT_OPEN}" | sed -n 's/.*channel=\([^ ]*\).*/\1/p')"
 
-    echo "[smoke] Querying cheating worker as Tier P browser (--sketch only, 0 B weights, DRGBIN01 b*-only) -> pre-decrypt rejects -> /evidence/row -> HTTP Watcher slashes 50/50 via PTJ1..."
-    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
+    echo "[smoke] Part 2a: Querying cheating worker as Tier P browser (--sketch only, 0 B weights, DRGBIN01 b*-only) -> asserts 0 sk reads & 0 payment signed..."
+    if "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
         --worker "http://127.0.0.1:${CHEAT_PORT}" \
-        --watcher "http://127.0.0.1:${WATCHER_PORT}" \
         --channel "${CHEAT_CH}" \
         --keypair "${USER_KP}" \
         --client-tier browser --transport bin \
         --mode stream --security 80 \
         --sketch "${WORK_DIR}/model.sketch" \
+        --input "${MATRIX_INPUT}" \
+        --prompts 1 --max-fee 100000 >"${WORK_DIR}/logs/stream-reject.log" 2>&1; then
+        echo "[smoke] ERROR: cheating stream response was not rejected!" >&2
+        exit 1
+    fi
+    grep -q "0 sk reads, 0 payment signed, sketch retired" "${WORK_DIR}/logs/stream-reject.log"
+    echo "[smoke] Verified StreamReinsPIRe pre-decrypt rejection (0 sk reads, 0 payment signed, sketch retired)!"
+
+    CHEAT_OPEN_TCH1="$("${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" open-channel \
+        --keypair "${USER_KP}" --worker "${CHEAT_PK}" --model-id 1 --deposit 1000000)"
+    CHEAT_CH_TCH1="$(printf '%s' "${CHEAT_OPEN_TCH1}" | sed -n 's/.*channel=\([^ ]*\).*/\1/p')"
+
+    echo "[smoke] Part 2b: Querying cheating worker in --mode tch1 -> pre-decrypt Unsettled -> HTTP Watcher slashes 50/50 via PTJ1..."
+    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
+        --worker "http://127.0.0.1:${CHEAT_PORT}" \
+        --watcher "http://127.0.0.1:${WATCHER_PORT}" \
+        --channel "${CHEAT_CH_TCH1}" \
+        --keypair "${USER_KP}" \
+        --transport bin \
+        --mode tch1 --security 80 \
+        --weights "${MATRIX_WEIGHTS}" \
         --input "${MATRIX_INPUT}" \
         --prompts 1 --max-fee 100000
 
