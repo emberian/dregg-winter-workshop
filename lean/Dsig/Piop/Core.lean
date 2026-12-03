@@ -10,11 +10,11 @@ relational PIOP core for `dsig-v2`:
    bound (`schwartzZippel_roots_le_deg`) over any `LawfulIntegralDomain`.
 3. Cleared-polynomial inverse-free `LogUp` equivalence (`clearedLogUp_complete` &
    `clearedLogUp_sound` over any `LawfulIntegralDomain` + concrete `Fp61` instantiation
-   `clearedLogUp_fp61_sound` & `tooth_clearedLogUp_forged_query_rejected`).
+   `clearedLogUp_fp61_sound` & `falsifier_clearedLogUp_forged_query_rejected`).
 4. `Before` range-safe strict inequality weld (`0 ≤ b - a - 1 < 2^W` with `2^{W+1} < p61`
-   $\iff a < b$: `beforeBound_iff_lt`, plus wrap-around refutation `tooth_before_wraparound_rejected`).
+   $\iff a < b$: `beforeBound_iff_lt`, plus wrap-around refutation `falsifier_before_wraparound_rejected`).
 5. `LinMem` multiset balance / permutation soundness via characteristic polynomial evaluation
-   (`charPoly_eq_iff_perm`, `linMemBus_sound`, `linMemBus_complete`, `tooth_linMem_unbalanced_rejected`).
+   (`charPoly_eq_iff_perm`, `linMemBus_sound`, `linMemBus_complete`, `falsifier_linMem_unbalanced_rejected`).
 6. Multi-sorted `PiopIr` constraint grammar (`PolyGate`, `LookupPull`, `LinMemBus`, `BeforeBound`,
    `KeccakGkrCall`) and `PiopDescriptor` / `PiopSystem` semantics + injective tuple packing.
 -/
@@ -1239,8 +1239,8 @@ theorem linMemBus_sound {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
     exact congrArg UniPoly.mk hEqCoeffs
   exact (charPoly_eq_iff_perm lhs rhs).mp hPolyEq
 
-/-- `#tooth` refutation: unbalanced `LinMem` pop of an unpushed frame is rejected at $\gamma = 10$. -/
-theorem tooth_linMem_unbalanced_rejected :
+/-- `theorem` refutation: unbalanced `LinMem` pop of an unpushed frame is rejected at $\gamma = 10$. -/
+theorem falsifier_linMem_unbalanced_rejected :
     let init : List Fp61 := []
     let pushes : List Fp61 := [Fp61.ofNat 3]
     let badPops : List Fp61 := [Fp61.ofNat 4]
@@ -2195,8 +2195,8 @@ theorem clearedLogUp_fp61_sound
       Nat.mod_eq_of_lt (by omega : Q.count T[i] < p61)] at hv
     exact hv
 
-/-- `#tooth` refutation: a forged `LogUp` query outside table `T` is rejected! -/
-theorem tooth_clearedLogUp_forged_query_rejected :
+/-- `theorem` refutation: a forged `LogUp` query outside table `T` is rejected! -/
+theorem falsifier_clearedLogUp_forged_query_rejected :
     let T : List Fp61 := [Fp61.ofNat 1, Fp61.ofNat 2]
     let M : List Nat := [1, 0]
     let badQ : List Fp61 := [Fp61.ofNat 99]
@@ -2380,9 +2380,9 @@ theorem checkBeforeBound_complete (c : BeforeConstraint)
   unfold checkBeforeBound compileBeforeWitness
   simp [hSafe, ha, hb, hlen, hall, hslack]
 
-/-- `#tooth` wrap-around exploit when $2^{W+1} < p_{61}$ is omitted ($W = 60$, $2^{60} < p_{61} < 2^{61}$),
+/-- `theorem` wrap-around exploit when $2^{W+1} < p_{61}$ is omitted ($W = 60$, $2^{60} < p_{61} < 2^{61}$),
     paired with rejection by `checkBeforeBound`! -/
-theorem tooth_before_wraparound_rejected :
+theorem falsifier_before_wraparound_rejected :
     let a := p61 - 2 ^ 60
     let forgedBits := compileBeforeBits 60 (p61 - a - 1)
     2 ^ 60 < p61 ∧ ¬ (a < 0) ∧
@@ -2406,16 +2406,16 @@ theorem tooth_before_wraparound_rejected :
     simp [checkBeforeBound, hUnsafe]
   exact ⟨hp60, by omega, hlen, hbool, hslack, hRej⟩
 
-/-- Seam 2 `#tooth` (`tooth_before_wrap_mod_p61`):
+/-- Seam 2 `theorem` (`falsifier_before_wrap_mod_p61`):
     Omitting the $2^{W+1} < p_{61}$ width bound ($W = 60$) wraps `0 - (p61 - 2^60) - 1` modulo $p_{61}$
     into `[0, 2^60)` even though `p61 - 2^60 > 0`, whereas `checkBeforeBound` rejects `W = 60`. -/
-theorem tooth_before_wrap_mod_p61 :
+theorem falsifier_before_wrap_mod_p61 :
     let a := p61 - 2 ^ 60
     let forgedBits := compileBeforeBits 60 (p61 - a - 1)
     ¬ (a < 0) ∧
     beforeSlackResidual a 0 forgedBits = CommRingOps.zero ∧
     checkBeforeBound ⟨a, 0, 60⟩ forgedBits = false := by
-  obtain ⟨_, hNotLt, _, _, hSlack, hRej⟩ := tooth_before_wraparound_rejected
+  obtain ⟨_, hNotLt, _, _, hSlack, hRej⟩ := falsifier_before_wraparound_rejected
   exact ⟨hNotLt, hSlack, hRej⟩
 
 /-! ## 7. Injective Tuple Packing & Multi-Sorted `PiopIr` Constraint Grammar -/

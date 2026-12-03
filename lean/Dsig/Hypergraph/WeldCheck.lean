@@ -1,5 +1,4 @@
 import Dsig.Hypergraph.WeldSound
-import Dsig.Tooth
 
 /-! # `Dsig.Hypergraph.WeldCheck`: the checked lowering and its soundness on the CSR circuit
 
@@ -18,16 +17,16 @@ verifier of the weld run on `c.hg`, the CSR form whose lookup tables are shared
   on the shared-table circuit. `lowerChecked_wf` gives `Hg.wf c.hg` and `c.net.payloadsOk`.
 * `lowerChecked_sound`: the soundness theorem on `c.hg`.
 
-Teeth: `tooth_box_index_arg_refused` (a `Box` whose input feeds a `Lookup` gets a word argument:
+Falsifiers: `falsifier_box_index_arg_refused` (a `Box` whose input feeds a `Lookup` gets a word argument:
 the unchecked lowering returns a circuit that is not well formed, the checked one refuses it at
-`Region.check`) and `tooth_dedup_needs_payload_lengths` (a netlist with a short lookup payload:
+`Region.check`) and `falsifier_dedup_needs_payload_lengths` (a netlist with a short lookup payload:
 its shared-table form reads a neighbouring payload, so `Holds` of the two forms differ; this is
 why `lowerChecked` checks payload lengths).
 
 `Hg.wf c.hg` is decided by `lowerChecked`, as the Rust decides it by `validate`; it is not
 proved from `Region.check`, and it does not follow from it: a `Gamma` whose arms return two
 different `Index` arguments passes `Region.check`, and its merge multiplies `Index` wires, which
-`validate` refuses (`tooth_gamma_index_merge_fails_validate`).
+`validate` refuses (`falsifier_gamma_index_merge_fails_validate`).
 -/
 namespace Dsig.Hypergraph.Weld
 
@@ -342,7 +341,7 @@ theorem lowerChecked_outputTys {r : Region} {bits : List Nat} {c : RegionCircuit
     (h : lowerChecked r bits = .ok c) : c.outputTys = r.outTys :=
   lowerTop_outputTys (lowerChecked_wf h).2.1
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- A box whose input is a table index: `y = [10, 20][i]`. -/
 def lookupBox : Net :=
@@ -368,7 +367,7 @@ def hgWfOf : Except String RegionCircuit → Bool
 `Field` wire (`Hg.wf` refuses it: the prover's range argument covers `Index` wires); the checked
 lowering refuses the region at `Region.check`. With an `Index` argument both accept and the
 circuit is well formed. -/
-#tooth tooth_box_index_arg_refused :
+theorem falsifier_box_index_arg_refused :
     isOk (lowerTop rBoxWordArg [8]) = true ∧ hgWfOf (lowerTop rBoxWordArg [8]) = false ∧
     isOk (rBoxWordArg.check) = false ∧ isOk (lowerChecked rBoxWordArg [8]) = false ∧
     isOk (lowerChecked rBoxIndexArg [0]) = true ∧ hgWfOf (lowerChecked rBoxIndexArg [0]) = true := by
@@ -382,7 +381,7 @@ def rGammaIndex : Region :=
     [.gamma (.inp 0) [.inp 1, .inp 2] (.mk [.index, .index] [] [.inp 0]) (.mk [.index, .index] [] [.inp 1])]
     [.out 0 0]
 
-#tooth tooth_gamma_index_merge_fails_validate :
+theorem falsifier_gamma_index_merge_fails_validate :
     isOk rGammaIndex.check = true ∧ isOk (lowerTop rGammaIndex [1, 0, 0]) = true ∧
     hgWfOf (lowerTop rGammaIndex [1, 0, 0]) = false ∧ isOk (lowerChecked rGammaIndex [1, 0, 0]) = false := by
   decide +kernel
@@ -400,7 +399,7 @@ def shortPayloadCircuit : RegionCircuit :=
 def shortVals : Assign := fun w =>
   if w = 0 then Fp61.ofNat 1 else if w = 1 then Fp61.ofNat 9 else if w = 2 then Fp61.ofNat 0 else Fp61.ofNat 9
 
-#tooth tooth_dedup_needs_payload_lengths :
+theorem falsifier_dedup_needs_payload_lengths :
     shortPayloadCircuit.net.payloadsOk = false ∧
     shortPayloadCircuit.hg.edgeList.all (fun ed => edgeOk ed shortVals) = true ∧
     shortPayloadCircuit.net.edges.all (fun ed => edgeOk ed shortVals) = false := by
@@ -424,7 +423,7 @@ def rGammaGatedLookup : Region :=
       (.mk [.index] [.box const99Box [.inp 0]] [.out 0 0])]
     [.out 0 0]
 
-#tooth tooth_gamma_untaken_oob_lookup_gated :
+theorem falsifier_gamma_untaken_oob_lookup_gated :
     rGammaGatedLookup.eval [.w 0, .w 99] = some [.f (Fp61.ofNat 99)] ∧
     rGammaGatedLookup.eval [.w 1, .w 99] = some [.f Fp61.zero] ∧
     rGammaGatedLookup.eval [.w 1, .w 1] = some [.f (Fp61.ofNat 20)] ∧

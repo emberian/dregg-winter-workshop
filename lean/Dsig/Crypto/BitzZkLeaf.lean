@@ -1,6 +1,5 @@
 import Dsig.Crypto.ZkSumcheckChar2
 import Dsig.Crypto.ZkBitPcs
-import Dsig.Tooth
 
 /-!
 # `Dsig.Crypto.BitzZkLeaf`
@@ -17,7 +16,7 @@ correction-leaf spaces in one batched sumcheck (weight `1 + z` on each).
   weight `1 + x` keeps exactly the `x = 0` slice. So `Σ_{x, b} (1 + b) w(x) T'(x, b) = Σ_x w(x) D(x)`
   for any contents of the blinding half: the relations the bridge proves (`<u, bits>`, the
   column sums, the grand products) are unchanged by the blinding rows.
-* `tooth_unweighted_coordinate_reads_one_slice`: without the weight the `x = 1` slice (the
+* `falsifier_unweighted_coordinate_reads_one_slice`: without the weight the `x = 1` slice (the
   blinding bits) is added in.
 * `leaf_zk_simulator`: the simulator of the leaf reduction (`bitz_bridge::zk_leaf`) with its two
   table openings. What it reveals is both tables' lanes (`zk_bitpcs`) and the masked sumcheck's
@@ -27,7 +26,7 @@ correction-leaf spaces in one batched sumcheck (weight `1 + z` on each).
   then give equal views under `(B_D, B_M, G) ↦ (B_D ⊕ flip_D, B_M ⊕ flip_M, G + δ)`, and the same
   map undoes it. It composes `ZkBitPcs.lanes_blinding_bijection` (once per table) with
   `ZkSumcheckChar2.char2_masked_sumcheck_simulator_bijection`.
-* `tooth_unblinded_leaf_views_differ`: with `z_b = 0` (no blinding coordinate) two witnesses
+* `falsifier_unblinded_leaf_views_differ`: with `z_b = 0` (no blinding coordinate) two witnesses
   whose data lanes differ give different views under every choice of blinding halves and masks.
 -/
 
@@ -66,7 +65,7 @@ theorem weighted_coordinate_keeps_zero_slice (h2 : (2 : F) = 0) (g : (Nat → F)
   have : (1 : F) + 1 = 0 := by grind
   rw [this]; grind
 
-#tooth tooth_unweighted_coordinate_reads_one_slice :
+theorem falsifier_unweighted_coordinate_reads_one_slice :
     ∀ {F : Type} [CommRing F] (g : (Nat → F) → F) (lo : Nat) (x : Nat → F),
       cube g lo 1 x = g (upd x lo 0) + g (upd x lo 1) := by
   intro F _ g lo x; rfl
@@ -126,7 +125,7 @@ theorem leaf_zk_simulator (h2 : (2 : F) = 0) {n : Nat} {deg : Nat → Nat} {r : 
 
 /-- **Without the blinding coordinate the leaf reveals the data.** With `z_b = 0`, if the data
 lanes of `x` and `x'` differ at `u`, their views differ for all blinding halves and masks. -/
-theorem tooth_unblinded_leaf_views_differ (blD blM : Blind F) (hz : blD.zb = 0) (n : Nat)
+theorem falsifier_unblinded_leaf_views_differ (blD blM : Blind F) (hz : blD.zb = 0) (n : Nat)
     (deg : Nat → Nat) (r : Nat → F) (rho : F) {X : Type} (DD DM : X → Nat → F)
     (W : X → (Nat → Nat → Bool) → (Nat → Nat → Bool) → Nat → Nat → F) (x x' : X) (u : Nat)
     (hu : DD x u ≠ DD x' u) :

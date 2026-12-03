@@ -258,7 +258,7 @@ private def wallet (allowSpend : Bool) : Machine Bool Bool :=
   ⟨false, fun logged => ⟨true,
     if logged then (if allowSpend then [(true,true)] else []) else [(false,true)]⟩⟩
 
-theorem tooth_escalating_upgrade_rejected :
+theorem falsifier_escalating_upgrade_rejected :
     let c : Certificate (Sum Bool Bool) := ⟨[(.inl false,.inr false),(.inl true,.inr true)],[]⟩
     checkSimCert (wallet false) (wallet false) c = true ∧
     Admits (wallet true).out false false [false,true] ∧
@@ -269,13 +269,13 @@ theorem tooth_escalating_upgrade_rejected :
 
 theorem escalating_upgrade_has_no_certificate (c : Certificate (Sum Bool Bool)) :
     checkSimCert (wallet true) (wallet false) c = false := by
-  obtain ⟨_,newTrace,denied,_⟩ := tooth_escalating_upgrade_rejected
+  obtain ⟨_,newTrace,denied,_⟩ := falsifier_escalating_upgrade_rejected
   cases h : checkSimCert (wallet true) (wallet false) c with
   | false => rfl
   | true => exact False.elim (denied (simCert_implies_trace_inclusion h _ newTrace))
 
 /-- Equal transition graphs can disagree on an accepting observation. -/
-theorem tooth_new_final_rejected :
+theorem falsifier_new_final_rejected :
     let m := fun final => (⟨(),fun _ => ⟨final,[]⟩⟩ : Machine Unit Unit)
     let c : Certificate (Sum Unit Unit) := ⟨[(.inl (),.inr ())],[]⟩
     checkSimCert (m true) (m false) c = true ∧

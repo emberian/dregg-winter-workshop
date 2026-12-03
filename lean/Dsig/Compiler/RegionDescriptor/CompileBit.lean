@@ -297,7 +297,7 @@ theorem compileRegionBit_complete {a b : Nat} (r : Region a b) (hr : r.IsWord) (
       at this
     exact congrArg bit this.symm
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- A circuit's descriptor without the gate tying public rows to the public column. -/
 def noPubGate (c : Circuit) : CanonicalDescriptor :=
@@ -340,7 +340,7 @@ def andPub (out : Bool) : TableAssignment := fun _ _ r =>
 /-- Evaluated in the kernel on a four-row table: with inputs `1, 1` the honest witness is accepted
 for the output `1` and rejected for the claimed output `0`, and dropping the public-row gate
 accepts the false claim. -/
-#tooth tooth_and_wrong_output_rejected :
+theorem falsifier_and_wrong_output_rejected :
     checkSatBool (circuitDescriptor andCircuit) (andPub true)
         (witnessOf andCircuit fun _ => true) = true ∧
     checkSatBool (circuitDescriptor andCircuit) (andPub false)
@@ -356,7 +356,7 @@ theorem addIns_lt (i : Fin 2) : addIns i < W64 := by
   unfold addIns; split <;> decide
 
 /-- No witness satisfies the compiled descriptor of `2 + 3` for the claimed output `6`. -/
-#tooth tooth_wrong_sum_rejected :
+theorem falsifier_wrong_sum_rejected :
     ∀ wit : TableAssignment,
       ¬ Sat (compileRegionBit addRegion) (regionStatementBit addRegion addIns fun _ => 6) wit := by
   intro wit hsat
@@ -366,7 +366,7 @@ theorem addIns_lt (i : Fin 2) : addIns i < W64 := by
   exact absurd (show (6 : Nat) = 5 from h.trans h5) (by decide)
 
 /-- The same false statement is satisfied once the public-row gate is removed. -/
-#tooth tooth_wrong_sum_accepted_without_pub_gate :
+theorem falsifier_wrong_sum_accepted_without_pub_gate :
     Sat (noPubGate (regionCircuitBit addRegion)) (regionStatementBit addRegion addIns fun _ => 6)
       (regionWitnessBit addRegion addIns) :=
   noPubGate_region_accepts addRegion trivial (by decide) _ addIns
@@ -378,7 +378,7 @@ theorem regionCircuitBit_const_W64 : regionCircuitBit (.const W64) = regionCircu
 /-- `IsWord` is needed: the constant `2 ^ 64` is not a word region, its descriptor is the
 descriptor of the constant `0`, and the statement with the word `0` as output is satisfied
 although the region evaluates to `2 ^ 64`. -/
-#tooth tooth_nonword_const_breaks_soundness :
+theorem falsifier_nonword_const_breaks_soundness :
     ¬ (Region.const W64).IsWord ∧
     ∃ outs : Fin 1 → Nat, (∀ j, outs j < W64) ∧
       Sat (compileRegionBit (.const W64)) (regionStatementBit (.const W64) (fun i => i.elim0) outs)

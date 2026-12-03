@@ -34,7 +34,8 @@ Mechanizes `crates/dsig-lattice-pcs/src/outer_lab.rs` over `Ring71 = Fp61[X] / P
      `Phi_71`, and norm minimality of `pi_{H_0}(v)`.
    - Proves multi-ring `OuterLab` extraction bounds (`multi_ring_outer_lab_sis_bound`, matching
      `outer_lab_sis_bound_sq`, and `outer_commit_diff_bound`, matching `bo_sq = 4 * z_proven_sq`),
-     consuming `C_{28, 9}`'s proved `||c||_1 = 46` directly.
+     proving the `Phi_71` power-basis operator-norm ceiling `113 >= 46 + 8*sqrt(70)` directly from
+     `C_{28, 9}`'s proved `||c||_1 = 46` and `||c||_2^2 = 64` (`mulPhi71_sq_le_113`).
 5. **Real Deployed `OuterLabPlan` Schedules (`nv = 16, 20, 24`) Checked as Concrete Inputs**:
    Feeds all six deployed `OuterLabPlan` schedules (`norm1_mask1280` and `generalfp` at
    `nv = 16, 20, 24`) into `planSoundnessCheck`, proving round chaining, exact `beta_a_sq` and
@@ -1643,10 +1644,10 @@ theorem le_ceilSqrt_sq (x : Nat) : x ≤ ceilSqrt x * ceilSqrt x := by
 def jlProvenSq (bSq : Nat) : Nat :=
   (bSq * 256 + 29) / 30
 
-/-- Exact `outer_lab_sis_bound_sq` matching `outer_lab.rs:313-322`. -/
+/-- Exact `outer_lab_sis_bound_sq` matching `outer_lab.rs` with `CHAL71_OP2_CEIL = 113`. -/
 def outerLabSisBoundSq (zProvenSq inBoundSq arity : Nat) : Nat :=
   let uInSq := jlProvenSq inBoundSq
-  let lSqSum := 1 + (arity - 1) * (46 * 46)
+  let lSqSum := 1 + (arity - 1) * (113 * 113)
   let bFold := ceilSqrt (lSqSum * uInSq)
   let bZ := ceilSqrt zProvenSq
   let beta := bZ + bFold
@@ -1720,6 +1721,99 @@ theorem l1_lift71_chal28_9 (v : List Int) (hv : v ∈ chalSplit 70 28 9) :
     simp [lift71, hi]
   rw [h70, hcongr, sumR_natAbs_list v (by omega), chal28_9_l1_eq v hv]
   rfl
+
+private theorem sumR_sq_list : ∀ (v : List Int), v.length ≤ 70 →
+    sumR v.length (fun i => v.getD i 0 * v.getD i 0) = (vecL2Sq v : Int)
+  | [], _ => rfl
+  | x :: xs, hle => by
+      rw [List.length_cons, Nat.add_comm xs.length 1, sumR_split 1 xs.length]
+      have h0 : sumR 1 (fun i => (x :: xs).getD i 0 * (x :: xs).getD i 0)
+          = ((x.natAbs * x.natAbs : Nat) : Int) := by
+        simp [Int.natAbs_mul_self']
+      have htail : sumR xs.length (fun i => (x :: xs).getD (1 + i) 0 * (x :: xs).getD (1 + i) 0)
+          = sumR xs.length (fun i => xs.getD i 0 * xs.getD i 0) := by
+        apply sumR_congr; intro i _
+        have : 1 + i = i + 1 := Nat.add_comm 1 i
+        rw [this]; rfl
+      rw [h0, htail, sumR_sq_list xs (by simp at hle; omega)]
+      simp [vecL2Sq, Int.natCast_add]
+
+theorem sq_lift71_chal28_9 (v : List Int) (hv : v ∈ chalSplit 70 28 9) :
+    sq 71 (lift71 v) = 64 := by
+  have hlen : v.length = 70 := (chalSplit_mem_bounded 70 28 9 v hv).1
+  unfold sq
+  rw [sumR_succ]
+  have h70 : lift71 v 70 = 0 := by simp [lift71]
+  have hcongr : sumR 70 (fun i => lift71 v i * lift71 v i)
+      = sumR v.length (fun i => v.getD i 0 * v.getD i 0) := by
+    rw [hlen]
+    apply sumR_congr; intro i hi
+    simp [lift71, hi]
+  rw [h70, hcongr, sumR_sq_list v (by omega), l2_sq_eq_64 v hv]
+  rfl
+
+/-- Power-basis multiplication in `Z[X] / Phi_71(X)`: cyclic convolution mod `X^71 - 1` followed by
+subtracting the degree-70 coefficient `h_70` from every coordinate `0..69` (matches `Ring71Coeff::mul_schoolbook`). -/
+def mulPhi71 (c u : Nat → Int) : Nat → Int :=
+  fun i => conv 71 1 c u i - conv 71 1 c u 70
+
+private theorem sumR_rev : ∀ (n : Nat) (f : Nat → Int),
+    sumR n (fun i => f (n - 1 - i)) = sumR n f
+  | 0, _ => rfl
+  | n + 1, f => by
+      have hsplit : sumR (n + 1) (fun i => f (n - i))
+          = sumR 1 (fun i => f (n - i)) + sumR n (fun i => f (n - (1 + i))) := by
+        have := sumR_split 1 n (fun i => f (n - i))
+        rwa [Nat.add_comm 1 n] at this
+      have h1 : sumR 1 (fun i => f (n - i)) = f n := by simp
+      have h2 : sumR n (fun i => f (n - (1 + i))) = sumR n (fun i => f (n - 1 - i)) := by
+        apply sumR_congr; intro i _; congr 1; omega
+      have heq : (fun i => f (n + 1 - 1 - i)) = (fun i => f (n - i)) := by
+        funext i; congr 1
+      rw [heq, hsplit, h1, h2, sumR_rev n f, sumR_succ, Int.add_comm]
+
+theorem cauchy_schwarz_sq (m : Nat) (a b : Nat → Int) :
+    ip m a b * ip m a b ≤ sq m a * sq m b := by
+  have hsb : 0 ≤ sq m b := sq_nonneg m b
+  by_cases hb0 : sq m b = 0
+  · have hip0 : ip m b a = 0 := ip_eq_zero_of_sq_nonpos m b a (by omega)
+    have hcomm : ip m a b = ip m b a := by
+      unfold ip; apply sumR_congr; intro i _; exact Int.mul_comm _ _
+    rw [hcomm, hip0, hb0]; simp
+  · have hpos : 0 < sq m b := by omega
+    have hnn := sq_nonneg m (fun i => sq m b * a i + (-(ip m a b)) * b i)
+    rw [sq_add, sq_smul, sq_smul] at hnn
+    have hip : ip m (fun i => sq m b * a i) (fun i => -(ip m a b) * b i)
+        = -(sq m b * ip m a b) * ip m a b := by
+      unfold ip
+      rw [← sumR_mul_left]
+      apply sumR_congr; intro i _
+      dsimp only
+      field_alg
+    rw [hip] at hnn
+    have hfact : sq m b * (sq m a * sq m b) - sq m b * (ip m a b * ip m a b)
+        = sq m b * sq m b * sq m a + -(ip m a b) * -(ip m a b) * sq m b
+          + 2 * (-(sq m b * ip m a b) * ip m a b) := by
+      field_alg
+    have hmul : sq m b * (ip m a b * ip m a b) ≤ sq m b * (sq m a * sq m b) := by omega
+    exact Int.le_of_mul_le_mul_left hmul hpos
+
+theorem mulPhi71_one (u : Nat → Int) (hu70 : u 70 = 0) (i : Nat) (hi : i < 70) :
+    mulPhi71 (fun k => if k = 0 then 1 else 0) u i = u i := by
+  have hconv : ∀ idx, idx < 71 → conv 71 1 (fun k => if k = 0 then (1 : Int) else 0) u idx = u idx := by
+    intro idx hidx
+    unfold conv vsum
+    have hsplit : sumR 71 (fun p => (if p = 0 then (1 : Int) else 0) * shift 71 1 p u idx)
+        = sumR 1 (fun p => (if p = 0 then (1 : Int) else 0) * shift 71 1 p u idx)
+          + sumR 70 (fun p => (if 1 + p = 0 then (1 : Int) else 0) * shift 71 1 (1 + p) u idx) :=
+      sumR_split 1 70 (fun p => (if p = 0 then (1 : Int) else 0) * shift 71 1 p u idx)
+    have htail : sumR 70 (fun p => (if 1 + p = 0 then (1 : Int) else 0) * shift 71 1 (1 + p) u idx) = 0 := by
+      rw [sumR_congr 70 _ (fun _ => 0) (fun p _ => by simp), sumR_const_zero]
+    rw [hsplit, htail, Int.add_zero]
+    simp [shift]
+  unfold mulPhi71
+  rw [hconv i (by omega), hconv 70 (by omega), hu70]
+  omega
 
 /-- **Outer-commitment two-opening binding bound (`bo_sq = 4 * z_proven_sq`).** -/
 theorem outer_commit_diff_bound (len : Nat) (g g' : Nat → Nat → Int) (zProvenSq : Nat)
@@ -1850,42 +1944,100 @@ private theorem young_sq_exact_71 (x v : Nat → Int) :
         rw [hexp]; omega
   exact hgen 71 (Nat.le_refl 71)
 
-/-- **Multi-ring `OuterLab` norm-extraction inequality (`outer_lab_sis_bound_sq`).** -/
+/-- **Proven `Phi_71` power-basis operator-norm ceiling (`CHAL71_OP2_CEIL = 113`).**
+For any `c` with `||c||_1 <= 46` and `||c||_2^2 <= 64` (in particular every `c in C_{28, 9}`) and
+any power-basis element `u` with `u 70 = 0`, reducing `h = c * u mod (X^71 - 1)` by `Phi_71`
+satisfies `||h_{0..69} - h_70 * 1||_2^2 <= 113^2 * ||u||_2^2` (`46 + 67 = 113`, since
+`70 * 64 = 4480 <= 4489 = 67^2`). -/
+theorem mulPhi71_sq_le_113 (c u : Nat → Int) (hc1 : l1 71 c ≤ 46) (hc2 : sq 71 c ≤ 64)
+    (hu70 : u 70 = 0) :
+    sq 70 (mulPhi71 c u) ≤ 113 * 113 * sq 70 u := by
+  have hsu71 : sq 71 u = sq 70 u := by
+    unfold sq; rw [sumR_succ, hu70]; simp
+  have hSnn : 0 ≤ sq 70 u := sq_nonneg 70 u
+  have hx : sq 70 (conv 71 1 c u) ≤ 46 * 46 * sq 70 u := by
+    have h70le71 : sq 70 (conv 71 1 c u) ≤ sq 71 (conv 71 1 c u) := by
+      have h71 : sq 71 (conv 71 1 c u) = sq 70 (conv 71 1 c u) + conv 71 1 c u 70 * conv 71 1 c u 70 := rfl
+      have := mul_self_nonneg (conv 71 1 c u 70)
+      omega
+    have hy := young_sq_exact_71 c u
+    rw [hsu71] at hy
+    have hnn := l1_nonneg 71 c
+    have hl1sq : l1 71 c * l1 71 c ≤ 46 * 46 := Int.mul_le_mul hc1 hc1 hnn (by omega)
+    exact Int.le_trans h70le71 (Int.le_trans hy (Int.mul_le_mul_of_nonneg_right hl1sq hSnn))
+  have hh70_sq : conv 71 1 c u 70 * conv 71 1 c u 70 ≤ 64 * sq 70 u := by
+    have hip_eq : conv 71 1 c u 70 = ip 71 c (fun p => shift 71 1 p u 70) := rfl
+    rw [hip_eq]
+    have hcs := cauchy_schwarz_sq 71 c (fun p => shift 71 1 p u 70)
+    have hrev : sq 71 (fun p => shift 71 1 p u 70) = sq 71 u := by
+      unfold sq
+      have hcongr : sumR 71 (fun p => shift 71 1 p u 70 * shift 71 1 p u 70)
+          = sumR 71 (fun p => u (70 - p) * u (70 - p)) := by
+        apply sumR_congr; intro p hp
+        have hle : p ≤ 70 := by omega
+        simp [shift, hle]
+      rw [hcongr]
+      exact sumR_rev 71 (fun i => u i * u i)
+    rw [hrev, hsu71] at hcs
+    exact Int.le_trans hcs (Int.mul_le_mul_of_nonneg_right hc2 hSnn)
+  have hy_vec : sq 70 (fun _ => -(conv 71 1 c u 70)) ≤ 67 * 67 * sq 70 u := by
+    have hconst : sq 70 (fun _ => -(conv 71 1 c u 70))
+        = 70 * (conv 71 1 c u 70 * conv 71 1 c u 70) := by
+      unfold sq
+      rw [sumR_congr 70 _ (fun _ => conv 71 1 c u 70 * conv 71 1 c u 70) (fun _ _ => Int.neg_mul_neg _ _),
+        sumR_const_int]
+      rfl
+    rw [hconst]
+    have h70 : 70 * (conv 71 1 c u 70 * conv 71 1 c u 70) ≤ 70 * (64 * sq 70 u) :=
+      Int.mul_le_mul_of_nonneg_left hh70_sq (by omega)
+    omega
+  have hadd : mulPhi71 c u = fun i => conv 71 1 c u i + -(conv 71 1 c u 70) := by
+    funext i; unfold mulPhi71; omega
+  rw [hadd, sq_add]
+  have hip := two_mul_ip_le 70 46 67 (conv 71 1 c u) (fun _ => -(conv 71 1 c u 70))
+  omega
+
+/-- **Multi-ring `OuterLab` norm-extraction inequality (`outer_lab_sis_bound_sq`) in `Z[X] / Phi_71(X)`.**
+Measures power-basis residuals `z - sum_b mulPhi71 (c_b) (u_b)` over `sqVec bw 70` using the
+proven `Phi_71` operator-norm ceiling `CHAL71_OP2_CEIL = 113` (`mulPhi71_sq_le_113`). -/
 theorem multi_ring_outer_lab_sis_bound
     (bw arity zProvenSq inBoundSq : Nat) (harity : 2 ≤ arity)
     (z : Nat → Nat → Int) (u : Nat → Nat → Nat → Int)
     (chals : Nat → List Int)
     (hchals : ∀ b, 1 ≤ b → b < arity → chals b ∈ chalSplit 70 28 9)
-    (hz : sqVec bw 71 z ≤ (zProvenSq : Int))
-    (hu : sumR arity (fun b => sqVec bw 71 (u b)) ≤ (jlProvenSq inBoundSq : Int)) :
+    (hu70 : ∀ b, b < arity → ∀ j, j < bw → u b j 70 = 0)
+    (hz : sqVec bw 70 z ≤ (zProvenSq : Int))
+    (hu : sumR arity (fun b => sqVec bw 70 (u b)) ≤ (jlProvenSq inBoundSq : Int)) :
     let cLift : Nat → Nat → Int := fun b =>
       if b = 0 then (fun i => if i = 0 then 1 else 0) else lift71 (chals b)
-    sqVec bw 71 (fun j i => z j i - sumR arity (fun b => conv 71 1 (cLift b) (u b j) i))
+    sqVec bw 70 (fun j i => z j i - sumR arity (fun b => mulPhi71 (cLift b) (u b j) i))
       ≤ (outerLabSisBoundSq zProvenSq inBoundSq arity : Int) := by
   intro cLift
-  let L : Nat → Int := fun b => if b = 0 then 1 else 46
-  have hcL : ∀ b, b < arity → l1 71 (cLift b) ≤ L b := by
-    intro b hb
-    by_cases h0 : b = 0
-    · subst h0
-      have h1 : l1 71 (fun i => if i = 0 then (1 : Int) else 0) = 1 := by decide
-      simp [cLift, L, h1]
-    · simp only [cLift, L, h0, ↓reduceIte]
-      rw [l1_lift71_chal28_9 (chals b) (hchals b (by omega) hb)]
-      exact Int.le_refl 46
+  let L : Nat → Int := fun b => if b = 0 then 1 else 113
   have hblock : ∀ b, b < arity →
-      sqVec bw 71 (fun j => conv 71 1 (cLift b) (u b j)) ≤ (L b * L b) * sqVec bw 71 (u b) := by
+      sqVec bw 70 (fun j => mulPhi71 (cLift b) (u b j)) ≤ (L b * L b) * sqVec bw 70 (u b) := by
     intro b hb
     unfold sqVec
     rw [← sumR_mul_left]
     apply sumR_le
-    intro j _
-    have hy := young_sq_exact_71 (cLift b) (u b j)
-    have hle := hcL b hb
-    have hnn := l1_nonneg 71 (cLift b)
-    have hsqL : l1 71 (cLift b) * l1 71 (cLift b) ≤ L b * L b :=
-      Int.mul_le_mul hle hle hnn (Int.le_trans hnn hle)
-    exact Int.le_trans hy (Int.mul_le_mul_of_nonneg_right hsqL (sq_nonneg 71 (u b j)))
+    intro j hj
+    by_cases h0 : b = 0
+    · subst h0
+      have hcongr : sq 70 (mulPhi71 (cLift 0) (u 0 j)) = sq 70 (u 0 j) := by
+        unfold sq
+        apply sumR_congr; intro i hi
+        have h1 := mulPhi71_one (u 0 j) (hu70 0 hb j hj) i hi
+        simp only [cLift, ↓reduceIte]
+        rw [h1]
+      rw [hcongr]
+      simp [L]
+    · simp only [cLift, L, h0, ↓reduceIte]
+      have hmem := hchals b (by omega) hb
+      have hc1 : l1 71 (lift71 (chals b)) ≤ 46 := by
+        rw [l1_lift71_chal28_9 (chals b) hmem]; exact Int.le_refl 46
+      have hc2 : sq 71 (lift71 (chals b)) ≤ 64 := by
+        rw [sq_lift71_chal28_9 (chals b) hmem]; exact Int.le_refl 64
+      exact mulPhi71_sq_le_113 (lift71 (chals b)) (u b j) hc1 hc2 (hu70 b hb j hj)
   have hcs_vec : ∀ (m : Nat) (w : Nat → Nat → Int) (V : Nat → Int),
       (∀ b, b < arity → 0 < L b) →
       (∀ b, b < arity → 0 ≤ V b) →
@@ -1944,18 +2096,18 @@ theorem multi_ring_outer_lab_sis_bound
             rw [sumR_succ, sumR_succ]
             exact Int.le_of_mul_le_mul_left hmul hABpos
     exact hind arity (Nat.le_refl arity)
-  have hfold_sq : sq (bw * 71) (vsum arity (fun b => flatVec 71 (fun j => conv 71 1 (cLift b) (u b j))))
-      ≤ ((1 + (arity - 1) * (46 * 46) : Nat) : Int) * (jlProvenSq inBoundSq : Int) := by
-    have hcs := hcs_vec (bw * 71)
-      (fun b => flatVec 71 (fun j => conv 71 1 (cLift b) (u b j)))
-      (fun b => sqVec bw 71 (u b))
+  have hfold_sq : sq (bw * 70) (vsum arity (fun b => flatVec 70 (fun j => mulPhi71 (cLift b) (u b j))))
+      ≤ ((1 + (arity - 1) * (113 * 113) : Nat) : Int) * (jlProvenSq inBoundSq : Int) := by
+    have hcs := hcs_vec (bw * 70)
+      (fun b => flatVec 70 (fun j => mulPhi71 (cLift b) (u b j)))
+      (fun b => sqVec bw 70 (u b))
       (fun b _ => by by_cases h0 : b = 0 <;> simp [L, h0])
-      (fun b _ => sqVec_nonneg bw 71 (u b))
+      (fun b _ => sqVec_nonneg bw 70 (u b))
       (fun b hb => by
-        rw [sq_flatVec 71 (by omega) bw]
+        rw [sq_flatVec 70 (by omega) bw]
         exact hblock b hb)
-    have hLsum : sumR arity (fun b => L b * L b) = ((1 + (arity - 1) * (46 * 46) : Nat) : Int) := by
-      have hsplit : ∀ k, 1 ≤ k → sumR k (fun b => L b * L b) = 1 + ((k - 1 : Nat) : Int) * (46 * 46) := by
+    have hLsum : sumR arity (fun b => L b * L b) = ((1 + (arity - 1) * (113 * 113) : Nat) : Int) := by
+      have hsplit : ∀ k, 1 ≤ k → sumR k (fun b => L b * L b) = 1 + ((k - 1 : Nat) : Int) * (113 * 113) := by
         intro k
         induction k with
         | zero => intro h; omega
@@ -1964,7 +2116,7 @@ theorem multi_ring_outer_lab_sis_bound
             by_cases hk0 : k = 0
             · subst hk0; simp [L]
             · rw [sumR_succ, ih (by omega)]
-              have hkL : L k = 46 := by simp [L, hk0]
+              have hkL : L k = 113 := by simp [L, hk0]
               rw [hkL]
               have : ((k : Nat) : Int) = ((k - 1 : Nat) : Int) + 1 := by omega
               rw [Nat.add_sub_cancel, this, Int.add_mul, Int.one_mul]
@@ -1973,34 +2125,34 @@ theorem multi_ring_outer_lab_sis_bound
       omega
     rw [hLsum] at hcs
     exact Int.le_trans hcs (Int.mul_le_mul_of_nonneg_left hu (by omega))
-  have hres_flat : sqVec bw 71 (fun j i => z j i - sumR arity (fun b => conv 71 1 (cLift b) (u b j) i))
-      = sq (bw * 71) (fun k => flatVec 71 z k + -(vsum arity (fun b => flatVec 71 (fun j => conv 71 1 (cLift b) (u b j))) k)) := by
-    rw [← sq_flatVec 71 (by omega) bw]
+  have hres_flat : sqVec bw 70 (fun j i => z j i - sumR arity (fun b => mulPhi71 (cLift b) (u b j) i))
+      = sq (bw * 70) (fun k => flatVec 70 z k + -(vsum arity (fun b => flatVec 70 (fun j => mulPhi71 (cLift b) (u b j))) k)) := by
+    rw [← sq_flatVec 70 (by omega) bw]
     unfold sq flatVec vsum
     apply sumR_congr; intro k _
     dsimp only
-    have : z (k / 71) (k % 71) - sumR arity (fun b => conv 71 1 (cLift b) (u b (k / 71)) (k % 71))
-        = z (k / 71) (k % 71) + -sumR arity (fun b => conv 71 1 (cLift b) (u b (k / 71)) (k % 71)) := by omega
+    have : z (k / 70) (k % 70) - sumR arity (fun b => mulPhi71 (cLift b) (u b (k / 70)) (k % 70))
+        = z (k / 70) (k % 70) + -sumR arity (fun b => mulPhi71 (cLift b) (u b (k / 70)) (k % 70)) := by omega
     rw [this]
   rw [hres_flat]
   let bZ : Nat := ceilSqrt zProvenSq
-  let bFold : Nat := ceilSqrt ((1 + (arity - 1) * (46 * 46)) * jlProvenSq inBoundSq)
-  have hzB : sq (bw * 71) (flatVec 71 z) ≤ (bZ : Int) * (bZ : Int) := by
-    rw [sq_flatVec 71 (by omega) bw z]
+  let bFold : Nat := ceilSqrt ((1 + (arity - 1) * (113 * 113)) * jlProvenSq inBoundSq)
+  have hzB : sq (bw * 70) (flatVec 70 z) ≤ (bZ : Int) * (bZ : Int) := by
+    rw [sq_flatVec 70 (by omega) bw z]
     have hle := le_ceilSqrt_sq zProvenSq
     have : (zProvenSq : Int) ≤ (bZ : Int) * (bZ : Int) := by exact_mod_cast hle
     exact Int.le_trans hz this
-  have hfB : sq (bw * 71) (fun k => -(vsum arity (fun b => flatVec 71 (fun j => conv 71 1 (cLift b) (u b j))) k))
+  have hfB : sq (bw * 70) (fun k => -(vsum arity (fun b => flatVec 70 (fun j => mulPhi71 (cLift b) (u b j))) k))
       ≤ (bFold : Int) * (bFold : Int) := by
     rw [sq_neg]
-    have hle := le_ceilSqrt_sq ((1 + (arity - 1) * (46 * 46)) * jlProvenSq inBoundSq)
-    have hcast : ((1 + (arity - 1) * (46 * 46) : Nat) : Int) * (jlProvenSq inBoundSq : Int)
+    have hle := le_ceilSqrt_sq ((1 + (arity - 1) * (113 * 113)) * jlProvenSq inBoundSq)
+    have hcast : ((1 + (arity - 1) * (113 * 113) : Nat) : Int) * (jlProvenSq inBoundSq : Int)
         ≤ (bFold : Int) * (bFold : Int) := by
-      have : (((1 + (arity - 1) * (46 * 46)) * jlProvenSq inBoundSq : Nat) : Int) ≤ (bFold : Int) * (bFold : Int) := by
+      have : (((1 + (arity - 1) * (113 * 113)) * jlProvenSq inBoundSq : Nat) : Int) ≤ (bFold : Int) * (bFold : Int) := by
         exact_mod_cast hle
       simpa [Int.natCast_mul] using this
     exact Int.le_trans hfold_sq hcast
-  have hm := minkowski (bw * 71) (bZ : Int) (bFold : Int) _ _ (Int.natCast_nonneg _) (Int.natCast_nonneg _) hzB hfB
+  have hm := minkowski (bw * 70) (bZ : Int) (bFold : Int) _ _ (Int.natCast_nonneg _) (Int.natCast_nonneg _) hzB hfB
   unfold outerLabSisBoundSq
   have heq : ((bZ + bFold) * (bZ + bFold) : Nat) = ((bZ : Int) + (bFold : Int)) * ((bZ : Int) + (bFold : Int)) := by
     simp [Int.natCast_mul, Int.natCast_add]
@@ -2157,44 +2309,44 @@ theorem planSoundnessCheck_implies_all_rounds_ok (plan : OuterLabPlanSpec)
 /-! ### Exact deployed schedules emitted by `OuterLabPlan::build` for `nv = 16, 20, 24` -/
 
 def deployedPlan_norm1_nv16 : OuterLabPlanSpec :=
-  ⟨642, 67936256, [
-    ⟨642, 3, 214, 4, false, false, 0, 0, 0, 67936256, 13043761152, 2824836525625, 0⟩
+  ⟨654, 195078656, [
+    ⟨654, 4, 164, 5, false, false, 0, 0, 0, 195078656, 42136989696, 67090842810000, 0⟩
   ]⟩
 
 def deployedPlan_norm1_nv20 : OuterLabPlanSpec :=
-  ⟨2725, 250132392, [
-    ⟨2725, 6, 455, 5, true, true, 4, 11, 6, 250132392, 70126289280, 30535714483569, 2393644007424⟩,
-    ⟨755, 3, 252, 7, true, false, 6, 16, 4, 70126289280, 16081961599488, 3849493921604100, 548930955929192⟩,
-    ⟨336, 3, 112, 8, false, false, 0, 0, 0, 16081961599488, 3087736627101696, 668697767199330625, 0⟩
+  ⟨2418, 387282944, [
+    ⟨2418, 6, 403, 6, true, true, 4, 11, 6, 387282944, 104253763584, 239290425070225, 3558528463668⟩,
+    ⟨739, 4, 185, 7, true, false, 6, 16, 4, 104253763584, 26009098344448, 39802469268935844, 887777223490492⟩,
+    ⟨297, 3, 99, 9, false, false, 0, 0, 0, 26009098344448, 4993746882134016, 6009715540428461689, 0⟩
   ]⟩
 
 def deployedPlan_norm1_nv24 : OuterLabPlanSpec :=
-  ⟨10947, 4195680256, [
-    ⟨10947, 12, 913, 6, true, true, 5, 13, 5, 4195680256, 1392303355810, 1044283202867641, 47523954544984⟩,
-    ⟨1658, 6, 277, 8, true, true, 7, 16, 4, 1392303355810, 342629212819424, 166979961047457856, 11695077130903008⟩,
-    ⟨549, 3, 183, 10, true, false, 9, 21, 3, 342629212819424, 68402816389736448, 18335558530064257024, 2334816132769670760⟩,
-    ⟨273, 3, 91, 12, false, false, 0, 0, 0, 68402816389736448, 13133340746829398016, 2844230795407553872896, 0⟩
+  ⟨11171, 3442366464, [
+    ⟨11171, 8, 1397, 6, true, true, 5, 13, 5, 3442366464, 1040820487150, 2939942541810169, 35526672628056⟩,
+    ⟨1812, 6, 302, 8, true, true, 7, 16, 4, 1040820487150, 258273324341024, 639966798830604001, 8815729470840288⟩,
+    ⟨574, 3, 192, 10, true, false, 9, 21, 3, 258273324341024, 52206485801883648, 66746763382358439121, 1781981382037628520⟩,
+    ⟨282, 3, 94, 13, false, false, 0, 0, 0, 52206485801883648, 10023645273961660416, 12062937537673456413721, 0⟩
   ]⟩
 
 def deployedPlan_fp_nv16 : OuterLabPlanSpec :=
   ⟨1223, 119803631329280, [
-    ⟨1223, 4, 306, 10, true, false, 9, 21, 3, 119803631329280, 29368261071667200, 9292140809485087401, 1002436644579573760⟩,
-    ⟨426, 3, 142, 12, false, false, 0, 0, 0, 29368261071667200, 5638706125760102400, 1221150194666310007009, 0⟩
+    ⟨1223, 4, 306, 10, true, false, 9, 21, 3, 119803631329280, 29368261071667200, 45679479750879990544, 1002436644579573760⟩,
+    ⟨426, 3, 142, 12, false, false, 0, 0, 0, 29368261071667200, 5638706125760102400, 6785890554863572374121, 0⟩
   ]⟩
 
 def deployedPlan_fp_nv20 : OuterLabPlanSpec :=
-  ⟨5000, 1749014036922368, [
-    ⟨5000, 8, 625, 11, true, true, 10, 16, 4, 1749014036922368, 419778701186563584, 280947925863424692601, 14328446333834703668⟩,
-    ⟨1117, 4, 280, 13, true, false, 12, 21, 3, 419778701186563584, 90676737336013639680, 31906553964205561216900, 3095099301069265567744⟩,
-    ⟨436, 3, 146, 16, false, false, 0, 0, 0, 90676737336013639680, 17409933568514618818560, 3770394003557545719951684, 0⟩
+  ⟨5128, 1753002934534144, [
+    ⟨5128, 8, 641, 12, true, true, 10, 16, 4, 1753002934534144, 420737033837792768, 1479253762854333741025, 14361157421663326484⟩,
+    ⟨1165, 4, 292, 14, true, false, 12, 21, 3, 420737033837792768, 90884086256349597696, 158968183017804997878409, 3102176810883399601360⟩,
+    ⟨460, 3, 154, 17, false, false, 0, 0, 0, 90884086256349597696, 17449744561219122757632, 20999863117121276473246225, 0⟩
   ]⟩
 
 def deployedPlan_fp_nv24 : OuterLabPlanSpec :=
-  ⟨20489, 27277259262918656, [
-    ⟨20489, 12, 1708, 12, true, true, 11, 16, 4, 27277259262918656, 6546569771424608768, 6574278168133966940329, 223456248197959979284⟩,
-    ⟨2592, 6, 432, 15, true, true, 13, 16, 4, 6546569771424608768, 1571176758853741644800, 782550714562830435131001, 53629500035541048142508⟩,
-    ⟨872, 3, 291, 17, true, false, 16, 21, 3, 1571176758853741644800, 301665942150531194093568, 83501633706431707305562500, 10296864158738131425060456⟩,
-    ⟨444, 3, 148, 20, false, false, 0, 0, 0, 301665942150531194093568, 57919860892901989265965056, 12543453732190469622474292641, 0⟩
+  ⟨28937, 27157592334565376, [
+    ⟨28937, 16, 1809, 13, true, true, 11, 16, 4, 27157592334565376, 6517864916291966464, 47585566648584402786436, 222476455809432455308⟩,
+    ⟨3181, 6, 531, 16, true, true, 13, 16, 4, 6517864916291966464, 1564287594369825794048, 3999844742162591493706896, 53394349887823387103508⟩,
+    ⟨995, 4, 249, 18, true, false, 16, 21, 3, 1564287594369825794048, 337886126667100439691264, 591036687888835752333422884, 11533179790237028341461812⟩,
+    ⟨465, 3, 155, 21, false, false, 0, 0, 0, 337886126667100439691264, 64874136320083284420722688, 78072660478382104575064078756, 0⟩
   ]⟩
 
 /-- **All six real deployed `OuterLabPlan` schedules (`nv = 16, 20, 24`, both `norm1_mask1280`
@@ -2232,12 +2384,12 @@ theorem nonzero_mean_lift_strictly_larger_than_trace_zero_projection :
   decide +kernel
 
 /-- **Falsifier (`insufficient_sis_rank_rejected_by_plan_check`)**: lowering `rank_a` by 1 on
-`deployedPlan_norm1_nv20`'s final round (`8 -> 7`) fails `planSoundnessCheck`. -/
+`deployedPlan_norm1_nv20`'s final round (`9 -> 8`) fails `planSoundnessCheck`. -/
 theorem insufficient_sis_rank_rejected_by_plan_check :
-    let badPlan : OuterLabPlanSpec := ⟨2725, 250132392, [
-      ⟨2725, 6, 455, 5, true, true, 4, 11, 6, 250132392, 70126289280, 30535714483569, 2393644007424⟩,
-      ⟨755, 3, 252, 7, true, false, 6, 16, 4, 70126289280, 16081961599488, 3849493921604100, 548930955929192⟩,
-      ⟨336, 3, 112, 7, false, false, 0, 0, 0, 16081961599488, 3087736627101696, 668697767199330625, 0⟩
+    let badPlan : OuterLabPlanSpec := ⟨2418, 387282944, [
+      ⟨2418, 6, 403, 6, true, true, 4, 11, 6, 387282944, 104253763584, 239290425070225, 3558528463668⟩,
+      ⟨739, 4, 185, 7, true, false, 6, 16, 4, 104253763584, 26009098344448, 39802469268935844, 887777223490492⟩,
+      ⟨297, 3, 99, 8, false, false, 0, 0, 0, 26009098344448, 4993746882134016, 6009715540428461689, 0⟩
     ]⟩
     planSoundnessCheck badPlan = false := by
   decide +kernel

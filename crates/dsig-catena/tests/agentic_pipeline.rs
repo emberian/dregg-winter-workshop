@@ -213,7 +213,7 @@ fn composite_pipeline_proves_and_agrees_with_pancake() {
     assert!(verify_region(&vc, &ins, &bad_w, &proof, &mut Transcript::new(b"weld")).is_err());
 }
 
-/// Tooth (a Catena stage of the right shape but the wrong kernel): the group-delta source with
+/// Falsifier (a Catena stage of the right shape but the wrong kernel): the group-delta source with
 /// its state-update scale changed from 256 to 512 still compiles, lowers to 18 inputs and 4
 /// outputs, and its pipeline proves under its own circuit; the verifier of the pipeline built
 /// from the genuine kernel rejects that proof. `agentic_pipeline` checks only the shape: the

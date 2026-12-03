@@ -232,7 +232,7 @@ impl BuchiProgressCircuit {
         ])
     }
 
-    /// Fill every public and committed column from `(game, wit)` (need not be honest, so tooth
+    /// Fill every public and committed column from `(game, wit)` (need not be honest, so falsifier
     /// tests can feed forged witnesses to the prover and verify the verifier rejects them).
     pub fn witness(&self, game: &BuchiGame, wit: &BuchiWitness) -> Witness<'_> {
         let (acc, is_odd, edges) = self.pad_game(game).expect("game fits circuit");

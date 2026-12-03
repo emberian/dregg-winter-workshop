@@ -1,13 +1,13 @@
-import Dsig.Emit.Aes128GcmTeeth
+import Dsig.Emit.Aes128GcmFalsifiers
 
 /-!
-# Teeth of the AES-128-GCM descriptor: GHASH booleanity
+# Falsifiers of the AES-128-GCM descriptor: GHASH booleanity
 
 A separate module because it evaluates `aes128GcmDescriptor 7` (about four times the `gh` rows
-of the other teeth), so that it builds in parallel with them.
+of the other falsifiers), so that it builds in parallel with them.
 -/
 
-namespace Dsig.Emit.Aes128Gcm.Teeth
+namespace Dsig.Emit.Aes128Gcm.Falsifiers
 open Dsig.Ir Dsig.Piop Dsig.Emit.RealCrypto Dsig.Emit.Aes128Gcm
 /-! ## GHASH booleanity, on a shape with padding rows
 
@@ -25,7 +25,7 @@ def tc4X : List Nat := ghashInput tc4Aad tc4Ct
 /-- The honest witness of test case 4 satisfies `aes128GcmDescriptor 7` and carries the
 published tag; `w5 = 2` on padding row `900` is rejected, is accepted once gate `gb_w5` is
 removed, and leaves the tag the honest one. -/
-def ghBoolToothOk : Bool :=
+def ghBoolFalsifierOk : Bool :=
   let d := aes128GcmDescriptor 7
   let (ah, th) := assignment 7 tc4Key tc4Iv tc4X {}
   let (a, t) := assignment 7 tc4Key tc4Iv tc4X { cells := [(ghT, bitCol "w" 5, 900, 2)] }
@@ -34,6 +34,6 @@ def ghBoolToothOk : Bool :=
     !accepts d a && accepts { d with polyGates := d.polyGates.filter (·.name != "gb_w5") } a &&
     t == th
 
-#guard ghBoolToothOk
+#guard ghBoolFalsifierOk
 
-end Dsig.Emit.Aes128Gcm.Teeth
+end Dsig.Emit.Aes128Gcm.Falsifiers

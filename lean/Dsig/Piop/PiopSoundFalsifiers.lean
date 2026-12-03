@@ -1,5 +1,5 @@
 /-
-# `Dsig.Piop.PiopSoundTeeth` — the zerocheck theorem's hypotheses are inhabited, and its teeth
+# `Dsig.Piop.PiopSoundFalsifiers` — the zerocheck theorem's hypotheses are inhabited, and its falsifiers
 
 On a one-table descriptor (`toy`: one committed column `x` on two rows and the booleanity gate
 `x (1 - x)`), over `Fp61` with `ι = id`:
@@ -8,10 +8,10 @@ On a one-table descriptor (`toy`: one committed column `x` on two rows and the b
   interactive verifier accepts and every claim holds on the column: the setting of
   `zerocheck_sound` is not vacuous.
 * `toy_bad_hbad`: with `x = [2, 0]`, `Sat` fails and `zerocheck_sound`'s hypothesis `hbad` holds.
-* `tooth_zerocheck_final_check`: a zerocheck without the final check
+* `falsifier_zerocheck_final_check`: a zerocheck without the final check
   `reduced = eq(tau, r) · Σ gamma^j gate_j(evals)` accepts the all-zero sum-check with true
   claims on `x = [2, 0]`; the real zerocheck rejects the same run.
-* `tooth_zerocheck_claims`: the real zerocheck accepts a run on `x = [2, 0]` whose evaluation
+* `falsifier_zerocheck_claims`: the real zerocheck accepts a run on `x = [2, 0]` whose evaluation
   claim is false (the prover sends the value that makes the final check pass); `ClaimsOk`
   fails on it, so the theorem's conjunct `ClaimsOk` is what excludes it.
 
@@ -109,7 +109,7 @@ theorem toy_bad_hbad :
 
 theorem toy_hdeg : zcDeg toy 0 + 1 ≤ p61 := by decide
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- The zerocheck without its final check. -/
 def zerocheckNoFinal {F : Type} [LawfulField F] [DecidableEq F] (ι : Fp61 → F) {σ : Type}
@@ -130,7 +130,7 @@ def badEval : Fp61 := add (f 2) (mul (f 5) (sub zero (f 2)))
 
 def toyS2 : ISt Fp61 := ⟨[f 11, f 12], [f 13, f 3, f 5], 0⟩
 
-theorem tooth_zerocheck_final_check :
+theorem falsifier_zerocheck_final_check :
     (match zerocheckNoFinal id (interactive (toyP [zero, zero, zero] badEval)) toy (colX []) [] 0 toyS2 with
       | .ok (cls, _) => decide (ClaimsOk id toy (colX []) (colX [2, 0]) [] cls)
       | .error _ => false) = true ∧
@@ -141,7 +141,7 @@ theorem tooth_zerocheck_final_check :
 
 /-- The evaluation that passes the final check after the all-zero sum-check: `v` with
 `v (1 - v) = 0`, i.e. `v = 0`. -/
-theorem tooth_zerocheck_claims :
+theorem falsifier_zerocheck_claims :
     (match zerocheckV id (interactive (toyP [zero, zero, zero] zero)) toy (colX []) [] 0 toyS2 with
       | .ok (cls, _) => !decide (ClaimsOk id toy (colX []) (colX [2, 0]) [] cls)
       | .error _ => false) = true := by
@@ -172,10 +172,10 @@ theorem toyCancel_unsat : ¬ Sat toyCancel (colX []) (colX [1, 1]) := by decide
 /-- `x~(5)` for `x = [1, 1]`. -/
 def onesEval : Fp61 := f 1
 
-/-- **`gamma` batching tooth.** On `x = [1, 1]` (both gates nonzero), the unweighted zerocheck
+/-- **`gamma` batching falsifier.** On `x = [1, 1]` (both gates nonzero), the unweighted zerocheck
 accepts the all-zero sum-check (the unweighted sum is identically zero) with a true claim; the
 real zerocheck rejects the same run (`(1 - gamma) x~(r) ≠ 0` at `gamma = 13`). -/
-theorem tooth_zerocheck_gamma :
+theorem falsifier_zerocheck_gamma :
     (match zerocheckNoGamma id (interactive (toyP [zero, zero] onesEval)) toyCancel (colX []) [] 0 toyS2 with
       | .ok (cls, _) => decide (ClaimsOk id toyCancel (colX []) (colX [1, 1]) [] cls)
       | .error _ => false) = true ∧

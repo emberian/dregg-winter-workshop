@@ -12,13 +12,12 @@ The read/write memory relation proved by `crates/dsig-twist` (construction in
    (W) `wv j = inc j + Val (wa j) j` hold on all cycles iff `inc` is the true increment
    sequence and every read returns the last write.
 3. `unitVector_iff_orth_sum`: a 0/1 vector is a unit vector iff its distinct entries multiply to
-   zero (O) and its entries sum to one (S); `tooth_char2_sum_one_not_unit` shows that (S) alone
+   zero (O) and its entries sum to one (S); `falsifier_char2_sum_one_not_unit` shows that (S) alone
    does not suffice when `1 + 1 = 0`.
-4. Teeth: a stale read, a write to the wrong cell, a forged initial memory and a time-reversed
+4. Falsifiers: a stale read, a write to the wrong cell, a forged initial memory and a time-reversed
    trace each violate the identities and each satisfy one named weakening of them.
 -/
 import Dsig.Piop.Core
-import Dsig.Tooth
 
 namespace Dsig.Piop.Twist
 
@@ -278,20 +277,20 @@ attribute [local instance] boolRing
 def weight3 : Nat → Bool := fun k => decide (k < 3)
 
 /-- Over `GF(2)` a vector of Hamming weight 3 passes the sum-is-one check (S)… -/
-#tooth tooth_char2_sum_one_weight3 : sumTo weight3 4 = (one : Bool) := by decide
+theorem falsifier_char2_sum_one_weight3 : sumTo weight3 4 = (one : Bool) := by decide
 
 /-- …although it is not a unit vector… -/
-#tooth tooth_char2_sum_one_not_unit : ¬ IsUnitVector weight3 4 := by decide
+theorem falsifier_char2_sum_one_not_unit : ¬ IsUnitVector weight3 4 := by decide
 
 /-- …and the orthogonality check (O) is what rejects it. -/
-#tooth tooth_char2_orth_rejects_weight3 :
+theorem falsifier_char2_orth_rejects_weight3 :
     ¬ (∀ k l, k < 4 → l < 4 → k ≠ l → mul (weight3 k) (weight3 l) = (zero : Bool)) :=
   fun h => absurd (h 0 1 (by decide) (by decide) (by decide)) (by decide)
 
-/-! ## 5. Teeth: four forged traces, each rejected by the identities and accepted by one
+/-! ## 5. Falsifiers: four forged traces, each rejected by the identities and accepted by one
 weakening of them -/
 
-namespace Teeth
+namespace Falsifiers
 
 /-- Zero memory. -/
 def init0 : Nat → Int := fun _ => 0
@@ -313,10 +312,10 @@ def stale : Nat → Cycle Int
   | 0 => ⟨0, 0, 0, 5⟩
   | _ => ⟨0, 0, 0, 7⟩
 
-#tooth tooth_stale_read_rejected : ¬ ReadId init0 stale honestInc 2 := by decide
+theorem falsifier_stale_read_rejected : ¬ ReadId init0 stale honestInc 2 := by decide
 
 /-- A checker without (R) accepts the stale read. -/
-#tooth tooth_stale_read_passes_without_read_check : WriteId init0 stale honestInc 2 := by decide
+theorem falsifier_stale_read_passes_without_read_check : WriteId init0 stale honestInc 2 := by decide
 
 /-- Memory with 2 in cell 1 and 0 elsewhere. -/
 def init1 : Nat → Int := fun k => if k = 1 then 2 else 0
@@ -331,10 +330,10 @@ def wrongCellInc : Nat → Int
   | 0 => 3
   | _ => 0
 
-#tooth tooth_wrong_cell_rejected : ¬ WriteId init1 wrongCell wrongCellInc 2 := by decide
+theorem falsifier_wrong_cell_rejected : ¬ WriteId init1 wrongCell wrongCellInc 2 := by decide
 
 /-- A checker without (W) accepts the write to the wrong cell. -/
-#tooth tooth_wrong_cell_passes_without_write_check : ReadId init1 wrongCell wrongCellInc 2 := by
+theorem falsifier_wrong_cell_passes_without_write_check : ReadId init1 wrongCell wrongCellInc 2 := by
   decide
 
 /-- Forged initial memory: the trace reads 9 from cell 0 of a zero memory. -/
@@ -344,11 +343,11 @@ def forged : Nat → Cycle Int
 
 def zeroInc : Nat → Int := fun _ => 0
 
-#tooth tooth_forged_init_rejected :
+theorem falsifier_forged_init_rejected :
     ¬ (ReadId init0 forged zeroInc 2 ∧ WriteId init0 forged zeroInc 2) := by decide
 
 /-- A checker that lets the prover choose the initial memory accepts it. -/
-#tooth tooth_forged_init_passes_with_free_init :
+theorem falsifier_forged_init_passes_with_free_init :
     ∃ init' : Nat → Int, ReadId init' forged zeroInc 2 ∧ WriteId init' forged zeroInc 2 :=
   ⟨fun _ => 9, by decide⟩
 
@@ -361,11 +360,11 @@ def reversedInc : Nat → Int
   | 0 => 2
   | _ => 5
 
-#tooth tooth_reordered_rejected :
+theorem falsifier_reordered_rejected :
     ¬ (ReadId init0 reversed reversedInc 2 ∧ WriteId init0 reversed reversedInc 2) := by decide
 
 /-- A checker whose order relation is `>` instead of `<` accepts the reordered trace. -/
-#tooth tooth_reordered_passes_with_gt :
+theorem falsifier_reordered_passes_with_gt :
     (∀ j, j < 2 → (reversed j).rv
         = valOrd (fun a b => decide (b < a)) init0 reversed reversedInc 2 (reversed j).ra j) ∧
     (∀ j, j < 2 → (reversed j).wv = add (reversedInc j)
@@ -373,11 +372,11 @@ def reversedInc : Nat → Int
   decide
 
 /-- With the real order `<` the same `valOrd` checker rejects it (`val_eq_valOrd_lt`). -/
-#tooth tooth_reordered_rejected_valOrd :
+theorem falsifier_reordered_rejected_valOrd :
     ¬ (∀ j, j < 2 → (reversed j).rv
         = valOrd (fun a b => decide (a < b)) init0 reversed reversedInc 2 (reversed j).ra j) := by
   decide
 
-end Teeth
+end Falsifiers
 
 end Dsig.Piop.Twist

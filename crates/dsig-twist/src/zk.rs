@@ -256,7 +256,7 @@ impl ZkMode {
     pub(crate) const SOUND: Self = Self { drop_read: false, drop_write: false, free_init: false, swap_lt: false };
 }
 
-/// Dishonest prover behaviours, for the teeth. The verifier never sees this; [`prove_zk`] always
+/// Dishonest prover behaviours, for the falsifiers. The verifier never sees this; [`prove_zk`] always
 /// runs with [`Cheat::HONEST`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Cheat {

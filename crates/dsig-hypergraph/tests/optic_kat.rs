@@ -3,7 +3,7 @@
 //! `tests/kat/optic_kat.txt` holds, for every optic of the pinned bundle, an input `x`, an output
 //! cotangent `q` and the reverse leg's outputs as the Lean evaluator computes them; the Rust
 //! [`OpticHypergraph::vjp`] (forward leg, then reverse leg on the residuals and `q`) must agree on
-//! every one. The teeth check that the pin, the leg-shape checks and the KAT each reject what
+//! every one. The falsifiers check that the pin, the leg-shape checks and the KAT each reject what
 //! they exist to reject.
 
 use dsig_field::dcbor::{self, Cbor};

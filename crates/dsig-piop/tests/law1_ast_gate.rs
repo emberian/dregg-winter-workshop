@@ -6,7 +6,7 @@
 //! rules and code does not hide in strings.
 //!
 //! Most rules look at the SHAPE of types and code, not at names, so renaming a builder does not
-//! get it past the gate (`shape_teeth_bite_where_names_do_not` plants builders with innocuous
+//! get it past the gate (`shape_checks_bite_where_names_do_not` plants builders with innocuous
 //! names that the old name-only rules accepted). A small item parser over the token stream finds:
 //! * `recursive-expression-type`: an enum (or struct) recursive through its own type, directly or
 //!   through other items of the file, with a sum/product-shaped node (two recursive children, a
@@ -270,13 +270,13 @@ const SCOPED_COLLISIONS: &[(&str, &str, &str)] = &[
 /// Functions allowed to contain fixed constraint polynomials, as (file, functions, reason); the
 /// waiver covers exactly those functions' lines. Relative to `crates/`.
 const AUTHORING_ALLOWLIST: &[(&str, &[&str], &str)] = &[
-    ("dsig-catena/tests/weld_pins.rs", &["edited_region_is_refused", "kernel", "pins", "pipeline"], "test generator: the regions dsig-catena proves, built as its tests build them (catena_to_region, agentic_pipeline), the source of the generated Lean region file; and a tooth editing one after pinning"),
+    ("dsig-catena/tests/weld_pins.rs", &["edited_region_is_refused", "kernel", "pins", "pipeline"], "test generator: the regions dsig-catena proves, built as its tests build them (catena_to_region, agentic_pipeline), the source of the generated Lean region file; and a falsifier editing one after pinning"),
     ("dsig-hypergraph/src/chained_training.rs", &["chain_step"], "dynamic Lean-emitted training step and chain link"),
     ("dsig-hypergraph/src/open_hypergraph/loader.rs", &["bench_circuit", "hypergraph_of", "hypergraph_of_netlist", "link_of", "load_pinned_bundle", "load_pinned_optics", "model_circuit", "op_of", "optic_of", "optic_of_entry", "step_of", "test_circuit", "test_circuits", "test_optic", "test_optics"], "loader of Lean-emitted hypergraphs, optics, training steps and chain links: builds values only from Lean-emitted bytes"),
     ("dsig-hypergraph/src/pancake_catena_weld.rs", &["pinned_region", "pinned_region_circuit", "region_of_lean_term", "weld_entry"], "loader of Lean-lowered weld circuits and reader of Lean region terms: builds values only from Lean-emitted bytes"),
     ("dsig-hypergraph/src/reverse_ad_grad.rs", &["hypergraph", "training_step"], "pinned lookups of the Lean-emitted LoRA circuit and training step"),
     ("dsig-hypergraph/tests/chained_training.rs", &["setup"], "test helper: the pinned lookup of the Lean-emitted chain step"),
-    ("dsig-hypergraph/tests/common/mod.rs", &["patched"], "test helper: a pinned hypergraph with one encoded field edited, made by the pinned loader from re-pinned bytes (the mutated input of a tooth)"),
+    ("dsig-hypergraph/tests/common/mod.rs", &["patched"], "test helper: a pinned hypergraph with one encoded field edited, made by the pinned loader from re-pinned bytes (the mutated input of a falsifier)"),
     ("dsig-hypergraph/tests/weld_regions.rs", &["pan_cases"], "test helper: Pancake programs through the Rust front end `pan_to_region`, the source of the generated Lean region file"),
     ("dsig-keccak-gkr/src/layers.rs", &["ChiGate"], "fixed FIPS 202 Keccak-f[1600] round layers of the GKR coprocessor"),
     ("dsig-piop/src/logup.rs", &["layer_sum", "verify"], "fixed fractional-sum layer (p0 q1 + p1 q0, q0 q1) of the generic LogUp GKR argument"),
@@ -2494,9 +2494,9 @@ const NAME_RULES: &[&str] = &[
 /// Constraint builders with innocuous names: the name rules accept every one, the shape rules
 /// reject every one.
 #[test]
-fn shape_teeth_bite_where_names_do_not() {
+fn shape_checks_bite_where_names_do_not() {
     // (source, rule, 1-based line the rule must fire on)
-    let teeth: &[(&str, &str, usize)] = &[
+    let cases: &[(&str, &str, usize)] = &[
         // A recursive arithmetic expression: binary join, scalar-times-subexpression, leaf.
         ("enum Shape { Leaf(u64), Join(Box<Shape>, Box<Shape>), Scale(u64, Box<Shape>) }", "recursive-expression-type", 1),
         // One binary node is enough.
@@ -2560,7 +2560,7 @@ fn shape_teeth_bite_where_names_do_not() {
             1,
         ),
     ];
-    for (src, rule, line) in teeth {
+    for (src, rule, line) in cases {
         let got = one_at(APP, src);
         let names: Vec<&str> = got.iter().map(|x| x.1).filter(|r| NAME_RULES.contains(r)).collect();
         assert!(names.is_empty(), "the name rules already reject {src:?}: {names:?}");

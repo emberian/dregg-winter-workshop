@@ -348,7 +348,7 @@ def weldCheckKatLines (_u : Unit := ()) : List String :=
   (weldTestRegions ()).map (fun (n, r, _) => checkKatLine n r) ++ weldCheckCases.map fun (n, r) => checkKatLine n r
 
 /-- The cases are what their names say: all but two are refused. -/
-#tooth tooth_weld_check_cases :
+theorem falsifier_weld_check_cases :
     (weldCheckCases.map fun (n, r) => (n, isOk r.check)).filter (·.2) = [("box_index_arg", true), ("gamma_index", true)] := by
   decide +kernel
 
@@ -362,7 +362,7 @@ def panRegion (n : String) : Option Region :=
 underflowing subtraction would verify); the `<` and `-` regions pinned at 59 bits are refused at
 60. A constant divisor whose quotient times divisor can pass `p` is refused: `a / 65535`, pinned
 at 50 bits, is refused at 59. -/
-#tooth tooth_weld_width_refusals :
+theorem falsifier_weld_width_refusals :
     (panRegion "lt59").map (fun r => isOk (lowerChecked r [60, 60])) = some false ∧
     (panRegion "sub59").map (fun r => isOk (lowerChecked r [60, 60])) = some false ∧
     isOk (lowerChecked weldConstDiv [59]) = false := by
@@ -370,7 +370,7 @@ at 50 bits, is refused at 59. -/
 
 /-- `box_lookup` lowers to a circuit reading two lookup tables (its box's `[10, 20]` and the
 range table of its `Narrow`); `index_out` and `lut16` read one. -/
-#tooth tooth_weld_two_tables :
+theorem falsifier_weld_two_tables :
     (match lowerChecked weldBoxLookup [0, 8] with | .ok c => some c.oneTable | .error _ => none) = some false ∧
     (match lowerChecked weldIndexOut [0, 8] with | .ok c => some c.oneTable | .error _ => none) = some true ∧
     (match lowerChecked weldLut16 [0, 0] with | .ok c => some c.oneTable | .error _ => none) = some true := by

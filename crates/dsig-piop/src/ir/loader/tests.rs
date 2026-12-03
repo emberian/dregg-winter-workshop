@@ -316,3 +316,176 @@ fn second_phase_loads_and_violations_rejected() {
     .unwrap();
     assert!(without.second_phase().is_none() && !without.is_second_phase(0, 5));
 }
+
+/// A synthetic 4-table two-phase schema (non-P-256 geometry: `[2, 2, 3, 2]` rows, a 20-column
+/// collapsed table carrying a public column, a degree-3 gate, and a 5-term bus group) runs
+/// end-to-end through the schema-general unified hiding PIOP (`supports_unified_linked`),
+/// round-trips canonically, and rejects public-input tampering on the collapsed table.
+#[test]
+fn unified_piop_is_schema_general_across_non_p256_two_phase_circuits() {
+    use crate::witness::{Phase2Public, PublicInputs, Witness};
+    use crate::zk::{ZkPiopProof, commit_zk, verify_zk2_closed};
+    use dsig_field::rng::XofRng;
+    use dsig_field::{Ext5, Transcript};
+
+    let desc = mutate_cbor(PHASE2_CBOR, |tree| {
+        let mut wide_cols: Vec<Cbor> = (0..20)
+            .map(|i| Cbor::Map(vec![(txt("kind"), txt("committed")), (txt("name"), txt(&format!("c{i}")))]))
+            .collect();
+        wide_cols.push(Cbor::Map(vec![(txt("kind"), txt("public")), (txt("name"), txt("pub_x"))]));
+        arr_mut(map_mut(tree, "tables")).push(Cbor::Map(vec![
+            (txt("columns"), Cbor::Array(wide_cols)),
+            (txt("log_rows"), Cbor::Uint(3)),
+            (txt("name"), txt("wide")),
+        ]));
+        let mut tbl_cols = vec![Cbor::Map(vec![
+            (txt("kind"), txt("preprocessed")),
+            (txt("name"), txt("val")),
+            (txt("values"), txt("index")),
+        ])];
+        for b in 0..5 {
+            tbl_cols.push(Cbor::Map(vec![
+                (txt("kind"), txt("committed")),
+                (txt("name"), txt(&format!("m{b}"))),
+            ]));
+        }
+        arr_mut(map_mut(tree, "tables")).push(Cbor::Map(vec![
+            (txt("columns"), Cbor::Array(tbl_cols)),
+            (txt("log_rows"), Cbor::Uint(2)),
+            (txt("name"), txt("tbl")),
+        ]));
+        let col_e = |n: &str| Cbor::Array(vec![txt("col"), txt(n)]);
+        let gate_expr = Cbor::Array(vec![
+            txt("sub"),
+            Cbor::Array(vec![
+                txt("add"),
+                Cbor::Array(vec![txt("mul"), col_e("c0"), col_e("c1"), col_e("c2")]),
+                col_e("pub_x"),
+            ]),
+            col_e("c3"),
+        ]);
+        arr_mut(map_mut(tree, "poly_gates")).push(Cbor::Map(vec![
+            (txt("expr"), gate_expr),
+            (txt("name"), txt("wide_cubic")),
+            (txt("table"), txt("wide")),
+        ]));
+        for b in 0..5 {
+            arr_mut(map_mut(tree, "logup_pulls")).push(Cbor::Map(vec![
+                (txt("multiplicity"), txt(&format!("m{b}"))),
+                (txt("name"), txt(&format!("wide_pull_{b}"))),
+                (txt("selector"), Cbor::Array(vec![txt("const"), Cbor::Uint(1)])),
+                (txt("source"), txt("wide")),
+                (txt("source_tuple"), Cbor::Array(vec![col_e(&format!("c{}", 4 + b))])),
+                (txt("target"), txt("tbl")),
+                (txt("target_tuple"), Cbor::Array(vec![col_e("val")])),
+            ]));
+        }
+    })
+    .expect("load synthetic unified schema");
+
+    assert!(desc.supports_unified_linked(), "synthetic non-P-256 schema must be unified-eligible");
+    assert_eq!(desc.tables().len(), 4);
+
+    let fps = |vs: &[u64]| vs.iter().map(|&x| Fp::new(x)).collect::<Vec<_>>();
+    let x0 = [1u64, 0, 1, 1];
+    let x1 = [1u64, 1, 0, 1];
+    let coeffs = |c: Ext5| -> [Vec<u64>; 3] {
+        let mut s = c.0[0].value();
+        let mut bits = |n| {
+            (0..n)
+                .map(|_| {
+                    let b = s & 1;
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    b
+                })
+                .collect::<Vec<_>>()
+        };
+        [bits(4), bits(4), bits(4)]
+    };
+
+    let mut w = Witness::new(&desc);
+    w.set("link", "x0", fps(&x0)).unwrap();
+    w.set("link", "x1", fps(&x1)).unwrap();
+    let c0 = [1u64, 2, 3, 4, 5, 6, 7, 8];
+    let c1 = [2u64, 3, 1, 2, 3, 1, 2, 3];
+    let c2 = [3u64, 1, 2, 3, 1, 2, 3, 1];
+    let pub_x = [10u64, 20, 30, 40, 50, 60, 70, 80];
+    let c3: Vec<u64> = (0..8).map(|i| c0[i] * c1[i] * c2[i] + pub_x[i]).collect();
+    w.set("wide", "c0", fps(&c0)).unwrap();
+    w.set("wide", "c1", fps(&c1)).unwrap();
+    w.set("wide", "c2", fps(&c2)).unwrap();
+    w.set("wide", "c3", fps(&c3)).unwrap();
+    w.set("wide", "pub_x", fps(&pub_x)).unwrap();
+    for b in 0..5usize {
+        let vals: Vec<u64> = (0..8).map(|r| ((r + b) % 4) as u64).collect();
+        let mut mult = [0u64; 4];
+        for &v in &vals {
+            mult[v as usize] += 1;
+        }
+        w.set("wide", &format!("c{}", 4 + b), fps(&vals)).unwrap();
+        w.set("tbl", &format!("m{b}"), fps(&mult)).unwrap();
+    }
+    for i in 9..20 {
+        let vals: Vec<u64> = (0..8).map(|r| (i * 10 + r) as u64).collect();
+        w.set("wide", &format!("c{i}"), fps(&vals)).unwrap();
+    }
+
+    let proto = b"dsig-piop/test-unified-general";
+    let ext = b"synthetic-binary-commit";
+    let mut rng = XofRng::from_seed([0x5Au8; 32]);
+    let mut t = Transcript::new(proto);
+    let p2 = commit_zk(&w, &mut rng, &mut t).expect("commit").draw_phase2(ext, &mut t);
+    let k = coeffs(p2.challenge());
+    let mut q = Vec::with_capacity(4);
+    let mut m = Vec::with_capacity(4);
+    let mut mult = vec![0u64; 2];
+    for i in 0..4 {
+        let s = k[0][i] * x0[i] + k[1][i] * x1[i] + k[2][i];
+        q.push(s / 2);
+        m.push(s % 2);
+        mult[(s / 2) as usize] += 1;
+    }
+    for (col_n, v) in [("a0", &k[0]), ("a1", &k[1]), ("b", &k[2]), ("q", &q), ("m", &m)] {
+        w.set("link", col_n, fps(v)).unwrap();
+    }
+    w.set("bits", "mult", fps(&mult)).unwrap();
+    let (proof, _) = p2.finish(&w, &mut rng, &mut t).expect("finish");
+
+    let u = proof.unified.as_ref().expect("unified payload");
+    let col_p = u.collapse.as_ref().expect("collapse payload");
+    assert!(col_p.main_sum.is_some() && col_p.outer_main.is_some() && col_p.outer_bus.is_some());
+    assert_eq!(col_p.inner_chunks.len(), 2, "20 cols split into 16 + 4 subcubes");
+    assert_eq!(col_p.chunk_sums.len(), 1);
+
+    let wire = proof.to_bytes();
+    let decoded = ZkPiopProof::from_bytes(&wire).expect("decode unified proof");
+    assert_eq!(decoded.to_bytes(), wire);
+
+    let mut public = PublicInputs::new(&desc);
+    public.set("wide", "pub_x", fps(&pub_x)).unwrap();
+    let mut set_p2 = |c: Ext5, p: &mut Phase2Public<'_>| {
+        let k = coeffs(c);
+        for (col_n, v) in [("a0", &k[0]), ("a1", &k[1]), ("b", &k[2]), ("m", &m)] {
+            p.set("link", col_n, fps(v))?;
+        }
+        Ok(())
+    };
+    verify_zk2_closed(&public, &decoded, ext, &mut set_p2, &mut Transcript::new(proto))
+        .expect("honest non-P-256 unified proof verifies");
+
+    let mut bad_pub_x = pub_x;
+    bad_pub_x[0] += 1;
+    let mut bad_public = PublicInputs::new(&desc);
+    bad_public.set("wide", "pub_x", fps(&bad_pub_x)).unwrap();
+    let mut set_p2_bad = |c: Ext5, p: &mut Phase2Public<'_>| {
+        let k = coeffs(c);
+        for (col_n, v) in [("a0", &k[0]), ("a1", &k[1]), ("b", &k[2]), ("m", &m)] {
+            p.set("link", col_n, fps(v))?;
+        }
+        Ok(())
+    };
+    assert!(
+        verify_zk2_closed(&bad_public, &decoded, ext, &mut set_p2_bad, &mut Transcript::new(proto)).is_err(),
+        "tampered public input on collapsed table must be rejected"
+    );
+}

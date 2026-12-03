@@ -344,7 +344,7 @@ theorem collision_bits (k q : Nat) (hk : k ≤ hashBits + 1) (hq : q * (q - 1) �
 /-- Target sum off by one, as a code: accepting sums 106 and 107 admits two distinct words, one
 dominated by the other, so `advance_verifies` turns a signature of the first into one of the
 second. -/
-#tooth targetSum_or_next_is_comparable :
+theorem targetSum_or_next_is_comparable :
     ∃ x y : List Nat, x.length = v ∧ y.length = v ∧ (∀ d ∈ x, d < chainLen) ∧ (∀ d ∈ y, d < chainLen)
       ∧ x.sum = targetSum ∧ y.sum = targetSum + 1 ∧ Dominated x y ∧ x ≠ y :=
   ⟨List.replicate 35 3 ++ 1 :: List.replicate 22 0, List.replicate 35 3 ++ 2 :: List.replicate 22 0,
@@ -352,21 +352,21 @@ second. -/
     dominated_of_dominatedB (by decide), by decide⟩
 
 /-- Target sum 105 accepts a different number of digests: the attempt count above fails for it. -/
-#tooth expected_attempts_fails_at_105 :
+theorem expected_attempts_fails_at_105 :
     acceptCount chainLen v zeroDigits (targetSum - 1) = 418268936678330289015786440197164
       ∧ ¬ (418268936678330289015786440197164 * 1051863 ≤ 2 ^ hashBits
             ∧ 2 ^ hashBits < 418268936678330289015786440197164 * 1051864) :=
   ⟨by rw [acceptCount_eq _ _ _ _ (by decide)]; decide +kernel, by decide⟩
 
 /-- One fewer forced-zero digit (59 chains summing to 106): the attempt count above fails. -/
-#tooth expected_attempts_fails_with_five_zero_digits :
+theorem expected_attempts_fails_with_five_zero_digits :
     acceptCount chainLen (v + 1) (zeroDigits - 1) targetSum = 1944614155039269814297165466749404
       ∧ ¬ (1944614155039269814297165466749404 * 1051863 ≤ 2 ^ hashBits
             ∧ 2 ^ hashBits < 1944614155039269814297165466749404 * 1051864) :=
   ⟨by rw [acceptCount_eq _ _ _ _ (by decide)]; decide +kernel, by decide⟩
 
 /-- The untweaked target count is not below `2^39`. -/
-#tooth hashValues_not_le_2_39 : ¬ hashValues ≤ 2 ^ 39 := by decide
+theorem hashValues_not_le_2_39 : ¬ hashValues ≤ 2 ^ 39 := by decide
 
 end LeanXmss
 
@@ -611,12 +611,12 @@ theorem encoding_failure_as_documented :
   pow_two_pow_mul_le _ hashBits logMaxAttempts 257 378193 (by decide +kernel)
 
 /-- The exponent is tight to one bit: the failure probability exceeds `2^-422385`. -/
-#tooth encoding_failure_not_below_2_422385 :
+theorem encoding_failure_not_below_2_422385 :
     (2 ^ hashBits) ^ 2 ^ logMaxAttempts < (2 ^ hashBits - accepted) ^ 2 ^ logMaxAttempts * 2 ^ 422385 :=
   lt_pow_two_pow_mul _ hashBits logMaxAttempts 256 422385 (by decide +kernel)
 
 /-- Half the counters: with `2^31` attempts the documented `2^-378193` fails. -/
-#tooth encoding_failure_fails_at_half_the_attempts :
+theorem encoding_failure_fails_at_half_the_attempts :
     (2 ^ hashBits) ^ 2 ^ (logMaxAttempts - 1)
       < (2 ^ hashBits - accepted) ^ 2 ^ (logMaxAttempts - 1) * 2 ^ 378193 :=
   lt_pow_two_pow_mul _ hashBits (logMaxAttempts - 1) 256 378193 (by decide +kernel)
@@ -635,7 +635,7 @@ theorem untweaked_target_bits (k q : Nat) (target : Nat → Bool)
   hit_bits hashBits (k + 42) q target hk (by
     rw [Nat.pow_add]; exact Nat.mul_le_mul hq (Nat.le_trans ht hashValues_le))
 
-#tooth hashValues_not_le_2_41 : ¬ hashValues ≤ 2 ^ 41 := by decide
+theorem hashValues_not_le_2_41 : ¬ hashValues ≤ 2 ^ 41 := by decide
 
 /-! ### FORS few-time levels
 
@@ -663,7 +663,7 @@ theorem fors_covered_bits (revealed : List (Nat → Bool)) (hl : revealed.length
 
 /-- One more signature than the budget: 26 revealed leaves per tree cover more than a `2^-128`
 fraction of the leaf selections. -/
-#tooth fors_covered_bits_fails_at_26 :
+theorem fors_covered_bits_fails_at_26 :
     (2 ^ forsHeight) ^ forsTrees
       < (words (2 ^ forsHeight) forsTrees).countP
           (satAll (List.replicate forsTrees fun x => decide (x < forsBudget + 1))) * 2 ^ 128 := by
@@ -683,7 +683,7 @@ theorem fors_overload_bits (q : Nat) (hq : q ≤ 2 ^ 23) :
 
 /-- At `2^24` signatures the sufficient condition used by `fors_overload_bits` fails. This is a
 statement about that condition, not a lower bound on the overload probability. -/
-#tooth fors_overload_condition_fails_at_2_24 :
+theorem fors_overload_condition_fails_at_2_24 :
     ¬ (2 ^ 24) ^ (forsBudget + 1) * 2 ^ 128 ≤ forsKeys ^ forsBudget * factorial (forsBudget + 1) := by
   decide +kernel
 
@@ -723,7 +723,7 @@ theorem fors_forgery_covered_bits (q : Nat) (hq : q ≤ 2 ^ 24) (sel : List Nat 
 
 /-- At `2^25` signatures the bound of `fors_cover_le` exceeds `2^-128` at every threshold `γ`.
 This is a statement about that bound, not a lower bound on the coverage probability. -/
-#tooth fors_cover_bound_fails_at_2_25 :
+theorem fors_cover_bound_fails_at_2_25 :
     ∀ γ, ¬ (choose (2 ^ 25) (γ + 1) * (2 ^ forsHeight) ^ forsTrees + γ ^ forsTrees * forsKeys ^ (γ + 1)) * 2 ^ 128
         ≤ forsKeys ^ (γ + 1) * (2 ^ forsHeight) ^ forsTrees := by
   intro γ
@@ -746,7 +746,7 @@ This is a statement about that bound, not a lower bound on the coverage probabil
 
 /-- The stated level is within one bit of what `fors_cover_le` gives: at `2^24` signatures its
 bound exceeds `2^-130` at every threshold `γ`. -/
-#tooth fors_forgery_bound_not_130 :
+theorem fors_forgery_bound_not_130 :
     ∀ γ, ¬ (choose (2 ^ 24) (γ + 1) * (2 ^ forsHeight) ^ forsTrees + γ ^ forsTrees * forsKeys ^ (γ + 1)) * 2 ^ 130
         ≤ forsKeys ^ (γ + 1) * (2 ^ forsHeight) ^ forsTrees := by
   intro γ
@@ -786,7 +786,7 @@ theorem incomparable {m c m' c' : List Nat}
   checksum_incomparable (by decide) hx hy hm hc
 
 /-- Without the checksum digits the word digits alone admit a comparable pair. -/
-#tooth without_checksum_is_comparable :
+theorem without_checksum_is_comparable :
     ∃ m m' : List Nat, (∀ d ∈ m, d ≤ chainLen - 1) ∧ (∀ d ∈ m', d ≤ chainLen - 1) ∧ Dominated m m' ∧ m ≠ m' :=
   by
     refine ⟨[0, 1, 2, 3], [1, 1, 2, 3], ?_, ?_, dominated_of_dominatedB rfl, ?_⟩

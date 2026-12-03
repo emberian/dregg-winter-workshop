@@ -43,7 +43,7 @@ instance instLawfulField : LawfulField Ext5 where
     rw [toK_mul, inv, ite_eq_right ha', powBin_eq, toK_npow, toK_one, ← hinvK]
     exact hc
 
-/-- The tooth of `inv`: `2 · 2⁻¹ = 1` in `Ext5`, evaluated. -/
+/-- The falsifier of `inv`: `2 · 2⁻¹ = 1` in `Ext5`, evaluated. -/
 theorem two_mul_inv_two :
     Ext5.mul ⟨Fp61.ofNat 2, Fp61.ofNat 0, Fp61.ofNat 0, Fp61.ofNat 0, Fp61.ofNat 0⟩
       (inv ⟨Fp61.ofNat 2, Fp61.ofNat 0, Fp61.ofNat 0, Fp61.ofNat 0, Fp61.ofNat 0⟩) = Ext5.one := by

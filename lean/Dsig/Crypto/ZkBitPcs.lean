@@ -30,9 +30,9 @@ of the lanes is the linear query on the packed table, an algebraic fact about ho
 [DP24, §3] that `pack`, `D` and `sigma` are left abstract for). The model is that of
 `Dsig.Crypto.ZkBaseFold`: interactive, ideal commitments, fixed verifier coins.
 
-Teeth: `tooth_no_blinding_lanes_differ` (with `z_b = 0`, two data halves with different
+Falsifiers: `falsifier_no_blinding_lanes_differ` (with `z_b = 0`, two data halves with different
 contributions give different lanes under every choice of blinding bits, so no flip exists) and
-`tooth_without_char2_xor_is_not_additive` (over `Int`, `XOR` of the bit vectors is not `+` of their
+`falsifier_without_char2_xor_is_not_additive` (over `Int`, `XOR` of the bit vectors is not `+` of their
 `β`, so the flip argument needs characteristic 2).
 
 [DP24] Diamond, Posen. Polylogarithmic proofs for multilinears over binary towers. ePrint 2024/504.
@@ -155,19 +155,19 @@ theorem zk_bitpcs_simulator {X : Type} (D : X → Nat → F) (pack : X → (Nat 
 
 end Composition
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- **Without blinding the lanes reveal the data.** With `z_b = 0` two data halves whose lane
 contributions differ give different lanes under every pair of blinding bit vectors: no flip can
 match them, and the lane tells the two apart. -/
-theorem tooth_no_blinding_lanes_differ {F : Type} [CommRing F] (e : Nat → F) (Y : Nat)
+theorem falsifier_no_blinding_lanes_differ {F : Type} [CommRing F] (e : Nat → F) (Y : Nat)
     (D D' : F) (hD : D ≠ D') (c c' : Nat → Bool) : lane ⟨0, e, Y⟩ D c ≠ lane ⟨0, e, Y⟩ D' c' := by
   have h : ∀ (X : F) (b : Nat → Bool), lane ⟨0, e, Y⟩ X b = X := fun X b => by unfold lane; grind
   rw [h, h]; exact hD
 
 /-- Over `Int` the flip argument fails: `β` of the XOR of two equal bit vectors is `0`, not the
 sum of their `β`. -/
-theorem tooth_without_char2_xor_is_not_additive :
+theorem falsifier_without_char2_xor_is_not_additive :
     let bl : Blind Int := ⟨1, fun _ => 1, 1⟩
     beta bl (fun y => xor ((fun _ => true) y) ((fun _ => true) y)) ≠
       beta bl (fun _ => true) + beta bl (fun _ => true) := by

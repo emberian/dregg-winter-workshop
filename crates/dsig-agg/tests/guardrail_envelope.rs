@@ -335,8 +335,10 @@ fn a_slash_revokes_every_epoch_the_secret_can_hold() {
         panic!("a second use must be a double spend");
     };
     assert_eq!(evidence.slashed, Some(DEPOSIT));
-    assert!((0..4).all(|e| provider.is_revoked(&nullifier_at(&base, e))));
-    assert!(!provider.is_revoked(&nullifier_at(&base, 4)));
+    // Agent ran turns 0 and 1 (reaching frontier epoch 2): epochs 0..=2 are revoked in O(agent_epochs),
+    // independent of the bystander's leaf in the 4-leaf accumulator.
+    assert!((0..3).all(|e| provider.is_revoked(&nullifier_at(&base, e))));
+    assert!(!provider.is_revoked(&nullifier_at(&base, 3)));
 
     // The live state at epoch 2 is refused, and so the secret never reaches a later epoch.
     assert_eq!(s2.epoch, 2);

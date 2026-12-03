@@ -1,14 +1,13 @@
 import Dsig.Piop.Core
 import Dsig.Emit.Dcbor
 import Dsig.Emit.Pass
-import Dsig.Tooth
 
 /-! # `Dsig.Ir.UnifiedSatAndDcbor` — Single Wire-Connected `CanonicalDescriptor` `Sat` + `Dcbor` Spine
 
 Eliminates disconnected IR and codec twins by anchoring **every** specification, compiler pass,
 validator, and `.dsig.cbor` wire pin onto **one** `CanonicalDescriptor`:
 1. Exact Version-1 `CanonicalDescriptor` AST and `validateDescriptor` schema/degree/booleanity gate
-   validator (`tooth_missing_booleanity_gate_rejected`).
+   validator (`falsifier_missing_booleanity_gate_rejected`).
 2. Declarative `Sat (d : CanonicalDescriptor) (pub : PublicAssign d) (w : WitnessAssign d) : Prop`
    paired with total decidable checker `checkSatBool` (`checkSatBool_iff_sat`), finite-assignment
    canonicalization (`FinAssign`), and unified `Pass` target language `descriptorSatLang`.
@@ -464,7 +463,7 @@ def validateEvalChecks (d : CanonicalDescriptor) : Except String Unit := do
       unless tm.shift + df + dv ≤ evalDegreeMax do throw s!"eval {e.name}: degree above 2^24"
   unless allUniqueStrings (d.evalChecks.map EmitEvalCheck.name) do throw "duplicate eval check names"
 
-#tooth tooth_missing_booleanity_gate_rejected :
+theorem falsifier_missing_booleanity_gate_rejected :
     let unguarded : CanonicalDescriptor := {
       tables := [
         { name := "src", logRows := 2, columns := [.committed "sel", .committed "x"] },
@@ -2033,10 +2032,10 @@ theorem encodeDescriptorBytes_decodeDescriptorBytes {bs : List UInt8} {d : Canon
     exact ⟨hEncCb, hWfCb⟩
 
 set_option maxRecDepth 200000 in
-/-- `#tooth` (`tooth_tampered_descriptor_cbor_rejected`):
+/-- `theorem` (`falsifier_tampered_descriptor_cbor_rejected`):
     Swapping the first two map entries of an encoded `CanonicalDescriptor` violates RFC 8949 §4.2.1
     key order and is rejected on the wire by `decodeDescriptorBytes`! -/
-theorem tooth_tampered_descriptor_cbor_rejected :
+theorem falsifier_tampered_descriptor_cbor_rejected :
     let d : CanonicalDescriptor := {
       tables := [{ name := "t", logRows := 1, columns := [.committed "x"] }]
       polyGates := [], logupPulls := [], linmemBuses := [], beforeBounds := [], keccakCalls := []

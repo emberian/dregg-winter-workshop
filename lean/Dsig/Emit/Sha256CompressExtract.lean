@@ -1,5 +1,5 @@
 import Dsig.Emit.Sha256CompressSound
-import Dsig.Emit.Sha256CompressTeeth
+import Dsig.Emit.Sha256CompressFalsifiers
 
 /-!
 # The block `sha256Compress_sound_block` extracts is the block the prover used
@@ -12,7 +12,7 @@ schedule one row late does not recover the block.
 
 namespace Dsig.Emit.RealCrypto.Extract
 
-open Dsig.Emit.RealCrypto Dsig.Emit.RealCrypto.Teeth Dsig.Emit.RealCrypto.Sound
+open Dsig.Emit.RealCrypto Dsig.Emit.RealCrypto.Falsifiers Dsig.Emit.RealCrypto.Sound
 
 -- The extractor returns the message block that the honest witness was built from.
 #guard block honest.1 honest.1 == abcBlock

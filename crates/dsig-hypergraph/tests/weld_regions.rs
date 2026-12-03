@@ -1,5 +1,5 @@
 //! Dynamic Lean region compilation (`dsigc lower-region`), `Region::check` differential KAT,
-//! witness hint completeness, and soundness teeth.
+//! witness hint completeness, and soundness falsifiers.
 
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};

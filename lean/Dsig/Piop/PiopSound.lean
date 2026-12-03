@@ -436,7 +436,7 @@ def colTab (d : CanonicalDescriptor) (pub C : TableAssignment) (deferred : List 
   | none => fun _ => zero
 
 /-- Every claim holds on the true columns' multilinear extensions. Acceptance alone is not
-bounded (`tooth_zerocheck_claims`): the soundness statements count runs that accept and whose
+bounded (`falsifier_zerocheck_claims`): the soundness statements count runs that accept and whose
 claims hold, and `ClaimsHold` is discharged by the commitment scheme. -/
 def ClaimsOk (d : CanonicalDescriptor) (pub C : TableAssignment) (deferred : List (Nat × Nat))
     (cls : List (Claim F)) : Prop :=

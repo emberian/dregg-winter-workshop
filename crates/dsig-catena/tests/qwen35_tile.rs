@@ -143,7 +143,7 @@ fn tile_row_proves_and_verifies() {
     )
     .unwrap();
 
-    // Tooth: a wrong output, a wrong public input.
+    // Falsifier: a wrong output, a wrong public input.
     assert!(
         verify_region(
             &vc,
@@ -205,7 +205,7 @@ fn division_by_zero_has_no_proof() {
     );
 }
 
-/// Tooth (tampered kernel): the source with the tile width changed from 16 to 8 still passes
+/// Falsifier (tampered kernel): the source with the tile width changed from 16 to 8 still passes
 /// upstream checking and proves under its own circuit; the verifier built from the genuine
 /// kernel rejects that proof. A verifier that took the circuit from the prover would accept it.
 #[test]
@@ -260,7 +260,7 @@ fn tampered_kernel_is_rejected() {
     );
 }
 
-/// Tooth (forged witness): bump one range-limb witness so the claimed `tid / 16` changes. The
+/// Falsifier (forged witness): bump one range-limb witness so the claimed `tid / 16` changes. The
 /// forged trace is a genuine evaluation of the circuit, so the evaluation proof itself goes
 /// through; what rejects it is the Euclidean-division constraint (`tid = q * 16 + r`) pinned to
 /// zero. A verifier that does not pin the constraint outputs accepts the forged output.
@@ -589,7 +589,7 @@ fn div_kernel(body: &str) -> CatenaProgram {
     .unwrap()
 }
 
-/// Tooth (`r < d`): `9 / 2` with the witness `q = 0, r = 9`. `9 = 0 * 2 + 9` holds, so the
+/// Falsifier (`r < d`): `9 / 2` with the witness `q = 0, r = 9`. `9 = 0 * 2 + 9` holds, so the
 /// Euclidean equation is satisfied and only the gap pin `r + g = d - 1` rejects the claim
 /// `9 / 2 = 0`. The divisor is a variable, so `r` is ranged to its 16 bits, not to `d - 1`.
 #[test]
@@ -602,7 +602,7 @@ fn remainder_at_least_divisor_is_rejected_for_a_variable_divisor() {
     forge_remainder(&region, &spec, &[Val::W(9), Val::W(2)], (4, 1), (0, 9));
 }
 
-/// Tooth (`r < d`, constant divisor that is not a power of two): `40 / 17` with `q = 1,
+/// Falsifier (`r < d`, constant divisor that is not a power of two): `40 / 17` with `q = 1,
 /// r = 23`. `r` is ranged to `bitlen(16) = 5` bits, so `23` is a legal limb and only the gap
 /// pin rejects it. (For `16`, `32`, `256` the limb width alone forces `r < d`.)
 #[test]

@@ -170,7 +170,7 @@ cycle index from an *arbitrary* column `inc`.
   char2 orth rejects weight3: over `GF(2)` the vector `(1,1,1,0)` passes (S), is not a
   unit vector, and fails (O). This is why wide digits carry the orthogonality check.
 
-Teeth (namespace `Twist.Teeth`, two-cycle traces over the integers), each a kernel-checked pair
+Falsifiers (namespace `Twist.Falsifiers`, two-cycle traces over the integers), each a kernel-checked pair
 "rejected by the identities / accepted by one weakening":
 
 | forgery                         | rejected                         | accepted by                                  |
@@ -643,7 +643,7 @@ OPEN: the archived copy of the paper is an earlier ePrint revision. The current 
 implementation results (its Section 11) and a correction about one-hot checking in
 small-characteristic fields; ePrint refused scripted download, so neither has been read. The
 orthogonality check of section 4.1 was derived here and is justified by
-`unitVector_iff_orth_sum` and the characteristic-2 teeth, not by the paper.
+`unitVector_iff_orth_sum` and the characteristic-2 falsifiers, not by the paper.
 
 ## 7. Use from a zkVM
 
@@ -815,7 +815,7 @@ Tested (`crates/dsig-twist/src/zk_tests.rs`, `T = 1024` and `2048`):
   at the degree of `mask_degrees`);
 * the first sum-check's round polynomials equal those of the summand of 8.2 transcribed over
   explicit tables on `(k, j, b)`, with `Val'` built cell by cell from its definition;
-* teeth: the stale read, the misplaced write, the forged image and the reversed trace are each
+* falsifiers: the stale read, the misplaced write, the forged image and the reversed trace are each
   rejected, and each is accepted with exactly the one check that catches it dropped (`ZkMode`);
   a prover that moves its mask values after the rounds is accepted by `verify_zk` with true
   claims and caught only by the mask queries; a prover that forges the final values is accepted

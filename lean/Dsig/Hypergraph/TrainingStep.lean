@@ -461,7 +461,7 @@ theorem stepGrad_is_transposed_jacobian (net : Net) (v : Assign) (t dx : List Fp
   rw [hm] at this
   rw [this, stepGrad, List.zipWith_map_left]
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- `f(w, x) = w x` at `w = 2`, `x = 3`, target `t = 1`, `eta = 1`: `y = 6`, `y - t = 5`, the
 gradient `(5 x, 5 w) = (15, 10)` and `w' = 2 - 15`. A loss head that added the target

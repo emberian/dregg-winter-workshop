@@ -1,5 +1,4 @@
 import Dsig.Piop.Ir
-import Dsig.Tooth
 
 /-! # `Dsig.DarkCoord.DarkMechanismAndOpt` — Anchored Capability Ports, Succinct Dual-Face Clearing, and Convex vs. Nonconvex Dispatch
 
@@ -17,21 +16,21 @@ optimization verification layer built on `Dsig.Piop.Ir`:
      `classifyConsumeReplay`) return explicit `ConcreteCollision` pairs in `Type` rather than
      classical `Prop`-disjuncts.
 2. **Wash-Invariant Scoring, Solvency Peak Bounds, and Carathéodory No-Dutch-Book Hulls**:
-   - `scoreV2Q_wash_invariant` (`tooth_scoreV1_wash_inflates`), `P_SOLV_01`, and `hull_no_dutch_book`.
+   - `scoreV2Q_wash_invariant` (`falsifier_scoreV1_wash_inflates`), `P_SOLV_01`, and `hull_no_dutch_book`.
 3. **Succinct $O(m \cdot (N + m))$ Nested Dual-Face `lexMin` Clearing (`LexMinFaceCert`)**:
    - Certifies both joint KKT optimality (`certified_joint`) and lexicographic minimality over flat
      optimal dual faces (`certified_lexMin`) via $m$ directional primal-perturbation / dual-face
      witnesses (`LexMinFaceStep`) checked in $O(m \cdot (N + m))$ arithmetic operations—eliminating
      exponential `(scale + 1)^outcomes` price-grid enumeration.
    - Includes $O(1)$-query monotone crossing `checkMonotoneCrossingLex` and V3 residual-trust
-     counterexample `tooth_ownerReceiptsOnly_admits_forged_clearing`.
+     counterexample `falsifier_ownerReceiptsOnly_admits_forged_clearing`.
 4. **Convex $O(T)$ KKT Price-Directed Dispatch vs. Clear-Mode Nonconvex Unit Commitment**:
    - **Convex / Zero-Duality-Gap Dispatch (`ConvexPlant`, `checkConvexDispatchKkt`)**: Each provider
      supplies an $O(T)$ integer subgradient + ramp-multiplier KKT certificate (`ConvexPlantKktCert`),
      certifying global optimality with zero Lagrangian duality gap (`primal = dual`, zero grid enumeration).
    - **Nonconvex Unit Commitment (`Plant` with `minimum`, Clear-mode only)**: Keeps exhaustive /
      Bellman-DP Clear-mode verification (`bellman_implies_localBound`) and proves
-     `#tooth tooth_nonconvex_min_output_duality_gap` universally over **all** linear prices `λ : Int`:
+     `falsifier theorem falsifier_nonconvex_min_output_duality_gap` universally over **all** linear prices `λ : Int`:
      nonconvex `min_output` induces a strictly positive Lagrangian duality gap (`primal - dual ≥ 2 > 0`)
      that no linear price schedule can close.
 -/
@@ -322,7 +321,7 @@ theorem consume_confined_once_ideal {Y : Type} {vm : PortInterpreter Y}
       exact ⟨h, List.mem_cons_self, h', List.mem_cons_of_mem _ List.mem_cons_self, hh,
         (consume_footprint_confined ok).1.1.trans (consume_footprint_confined hReplay).1.1.symm⟩
 
-#tooth tooth_spliced_or_leaky_port_rejected :
+theorem falsifier_spliced_or_leaky_port_rejected :
     let h : GuardedHole := {
       authority := 7
       preRoot := ⟨[1, 0, 0, 0, 0, 0, 0]⟩
@@ -445,7 +444,7 @@ theorem quotient_shift (a : List Nat) (q : Nat) :
 theorem scoreV2Q_wash_invariant (a : List Nat) (q : Nat) :
     scoreV2Q (a.map (· + q)) = scoreV2Q a := congrArg scoreV1 (quotient_shift a q)
 
-#tooth tooth_scoreV1_wash_inflates :
+theorem falsifier_scoreV1_wash_inflates :
     scoreV1 [4, 3] > scoreV1 [1, 0] ∧ scoreV2Q [4, 3] = scoreV2Q [1, 0] := by decide
 
 /-- Required collateralized payout ceiling over nonnegative outcome weights `w`. -/
@@ -517,7 +516,7 @@ theorem hull_no_dutch_book {W : Type} {payoff : W → Nat → Int} {p : List Int
   have hm : 0 < mass := ok.1.1.2
   exact Int.nonneg_of_mul_nonneg_right hn hm
 
-#tooth tooth_sparse_hull_uses_attainable_atoms :
+theorem falsifier_sparse_hull_uses_attainable_atoms :
     let basis := fun (w : Bool) (j : Nat) => if j = (if w then 1 else 0) then (2 : Int) else 0
     let atoms : List (Atom Bool) := [⟨false, 1⟩, ⟨true, 1⟩]
     checkHullPriceCert basis [1, 1] 2 atoms = true ∧
@@ -916,9 +915,9 @@ private def jointMint : Book where
   capacity := fun _ => 1
   flow := fun i j => if i = j then 1 else 0
 
-/-- `#tooth`: On `jointMint`'s flat optimal dual face, `[.zeroFloor, .dualFace 1 [1,1] 0]`
+/-- `theorem`: On `jointMint`'s flat optimal dual face, `[.zeroFloor, .dualFace 1 [1,1] 0]`
     certifies `⟨[0, 2], 1⟩`, while **no** `LexMinFaceCert` of any scale can certify `⟨[1, 1], 1⟩`. -/
-#tooth tooth_joint_mint_flat_dual_face :
+theorem falsifier_joint_mint_flat_dual_face :
     let a : Allocation := ⟨fun _ => 1, 1⟩
     let cert02 : LexMinFaceCert := [.zeroFloor, .dualFace 1 [1, 1] 0]
     checkJointClearingKktLexMin jointMint a ⟨[0, 2], 1⟩ [1, 1] 1 cert02 = true ∧
@@ -956,12 +955,12 @@ private def simplex3Grid5 : List (List Nat) :=
   (List.range 6).flatMap fun p0 =>
     (List.range (6 - p0)).map fun p1 => [p0, p1, 5 - p0 - p1]
 
-/-- `#tooth` (`tooth_half_tick_rational_dual_optimum`):
+/-- `theorem` (`falsifier_half_tick_rational_dual_optimum`):
     On `halfTickBundleBook` (`scale = 5`, `cap = [3, 1, 2, 1]`, `lim = [10, 2, 4, 3]`), optimal
     primal surplus is `21` (`lots = [3, 1, 1, 0], sets = 3`), **every** integer price `p` (`denom = 1`)
     has `dualObjective ≥ 22 > 21` (no integer dual witness exists!), while our rational-denominator
     verifier certifies the exact half-tick dual `⟨[9, 0, 1], 2⟩` (`(9/2, 0, 1/2)`)! -/
-#tooth tooth_half_tick_rational_dual_optimum :
+theorem falsifier_half_tick_rational_dual_optimum :
     let a : Allocation := ⟨fun i => atN [3, 1, 1, 0] i, 3⟩
     let certHalf : LexMinFaceCert := [.dualFace 1 [3, 1, 2, 0] 2, .zeroFloor, .dualFace 1 [3, 1, 0, 0] 3]
     surplus halfTickBundleBook a = 21 ∧
@@ -969,7 +968,7 @@ private def simplex3Grid5 : List (List Nat) :=
     checkJointClearingKktLexMin halfTickBundleBook a ⟨[9, 0, 1], 2⟩ [3, 0, 3] 3 certHalf = true := by
   decide
 
-/-! ### Single-Pair Monotone Crossing ($O(1)$-Probe `lexMin` Witness + V3 Residual-Trust Tooth) -/
+/-! ### Single-Pair Monotone Crossing ($O(1)$-Probe `lexMin` Witness + V3 Residual-Trust Falsifier) -/
 
 def ownerReceipts (bid ask sizeB sizeS tick volume buy sell : Nat) : Prop :=
   buy ≤ sizeB ∧ sell ≤ sizeS ∧ (buy > 0 → tick ≤ bid) ∧ (sell > 0 → ask ≤ tick) ∧
@@ -982,7 +981,7 @@ def firstCrossing (K : Nat) (v : Nat → Nat) : Nat × Nat :=
   (List.range K).foldl (fun (best : Nat × Nat) t =>
     if best.2 < v t then (t, v t) else best) (K, 0)
 
-#tooth tooth_ownerReceiptsOnly_admits_forged_clearing :
+theorem falsifier_ownerReceiptsOnly_admits_forged_clearing :
     ownerReceipts 3 1 4 4 2 2 2 2 ∧ firstCrossing 4 (tickVolume 3 1 4 4) = (1, 4) ∧
     (2, 2) ≠ firstCrossing 4 (tickVolume 3 1 4 4) := by unfold ownerReceipts; decide
 
@@ -1454,7 +1453,7 @@ def scheduleOK (g : Plant) (T : Nat) (q : List Nat) : Bool :=
   initialOK g && decide (q.length = T) && (List.range T).all fun t =>
     stepOK g t (if t = 0 then g.initial else atN q (t - 1)) (atN q t)
 
-#tooth tooth_hidden_ramp_violation_rejected :
+theorem falsifier_hidden_ramp_violation_rejected :
     let g : Plant := ⟨0, 1, 4, 1, 1, 1, fun _ => true, fun _ q => q⟩
     scheduleOK g 2 [2, 4] = false ∧ scheduleOK g 2 [2, 3] = true ∧
     scheduleOK { g with available := fun t => t != 0 } 2 [0, 4] = true := by decide
@@ -1564,12 +1563,12 @@ def nonconvexMinOutputDispatch (lam : Int) : Dispatch where
   demand := fun _ _ => 2
   price := fun _ _ => lam
 
-/-- `#tooth` (`tooth_nonconvex_min_output_duality_gap`):
+/-- `theorem` (`falsifier_nonconvex_min_output_duality_gap`):
     Nonconvex `min_output` (`q ∈ {0} ∪ [2, 3]`) creates a **strictly positive Lagrangian duality gap
     for EVERY linear price `lam : Int`**: `plan = [2]` is feasible with `primalCost = 10`, yet every
     valid local lower bound `lower` satisfies `dualLowerBound ≤ 8` (`primal - dual ≥ 2 > 0`), so
     zero-gap price-directed certification (`ε = 0`) rejects **all** `(lam, lower)`. -/
-#tooth tooth_nonconvex_min_output_duality_gap :
+theorem falsifier_nonconvex_min_output_duality_gap :
     (dispatchFeasible (nonconvexMinOutputDispatch 0) (fun _ => [2]) = true) ∧
     (∀ (lam lower : Int),
       clearNonconvexLocalBoundOK (nonconvexMinOutputDispatch lam) 0 lower = true →

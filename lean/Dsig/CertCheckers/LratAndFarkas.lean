@@ -1,4 +1,3 @@
-import Dsig.Tooth
 
 /-! List-based ordered RUP hints and exact linear combinations of integer inequalities. -/
 namespace Dsig.CertCheckers
@@ -137,7 +136,7 @@ theorem lratUnsat_implies_unsatisfiable (h : checkLratUnsat f p = true) :
       · exact ih (n+1) (fun d hd => sat d (List.mem_cons_of_mem _ hd)) e he
   exact satIndex _ _ hs
 
-#tooth tooth_non_rup_clause_rejected :
+theorem falsifier_non_rup_clause_rejected :
     checkLratUnsat [[(0,true),(1,true)]] [.add 2 [] [1]] = false := by decide
 
 #guard checkLratUnsat [[(0,true)],[(0,false),(1,true)],[(1,false)]]
@@ -244,7 +243,7 @@ theorem farkasUnsat_implies_infeasible (h : checkFarkasUnsat rs ns = true) :
     omega
 
 /-- Subtracting the satisfiable inequality 0 ≤ 1 manufactures 0 ≤ -1. -/
-#tooth tooth_negative_farkas_multiplier_unsound :
+theorem falsifier_negative_farkas_multiplier_unsound :
     let r : Inequality := ⟨[0],1⟩
     dot r.coeff [0] ≤ r.bound ∧ (addScaled (-1) r ⟨[],0⟩).bound < 0 ∧
       (addScaled (-1) r ⟨[],0⟩).coeff = [0] ∧ checkFarkasUnsat [r] [-1] = false := by decide

@@ -72,9 +72,7 @@ mod ring71_tail;
 mod unified;
 pub use ring71_tail::Ring71TailProof;
 pub(crate) use unified::LINKED_PSI_GROUP;
-pub use unified::{
-    EcCollapseProof, FkCollapseProof, InnerProdProof, ProdCollapseProof, UnifiedLinkedProof,
-};
+pub use unified::{CollapseProof, InnerProdProof, ProdCollapseProof, UnifiedLinkedProof};
 
 const MIN_WHIR_VARS: usize = 10;
 const MIN_BLINDED_ROW_VARS: usize = 3;
@@ -228,7 +226,20 @@ pub fn verify_zk2_closed<'d>(
     phase2_public: impl FnOnce(Ext5, &mut Phase2Public<'d>) -> Result<(), WitnessError>,
     t: &mut Transcript,
 ) -> Result<(), ZkVerifyError> {
-    let pending = verify_zk2_open(public, proof, external, phase2_public, t)?;
+    verify_zk2_closed_with_target(public, proof, LinkedTailTarget::Qrom128, external, phase2_public, t)
+}
+
+/// [`verify_zk2_closed`] with an explicit [`LinkedTailTarget`] for unified linked circuits.
+/// Callers requiring 128-bit QROM soundness MUST use [`LinkedTailTarget::Qrom128`] (the default).
+pub fn verify_zk2_closed_with_target<'d>(
+    public: &PublicInputs<'d>,
+    proof: &ZkPiopProof,
+    target: LinkedTailTarget,
+    external: &[u8],
+    phase2_public: impl FnOnce(Ext5, &mut Phase2Public<'d>) -> Result<(), WitnessError>,
+    t: &mut Transcript,
+) -> Result<(), ZkVerifyError> {
+    let pending = verify_zk2_open_with_target(public, proof, target, external, phase2_public, t)?;
     match pending.into_obligations().len() {
         0 => Ok(()),
         count => Err(ZkVerifyError::UndischargedKeccak { count }),
@@ -243,22 +254,36 @@ pub fn verify_zk2_open<'d>(
     phase2_public: impl FnOnce(Ext5, &mut Phase2Public<'d>) -> Result<(), WitnessError>,
     t: &mut Transcript,
 ) -> Result<KeccakPending, ZkVerifyError> {
+    verify_zk2_open_with_target(public, proof, LinkedTailTarget::Qrom128, external, phase2_public, t)
+}
+
+/// [`verify_zk2_open`] with an explicit [`LinkedTailTarget`] for unified linked circuits.
+pub fn verify_zk2_open_with_target<'d>(
+    public: &PublicInputs<'d>,
+    proof: &ZkPiopProof,
+    target: LinkedTailTarget,
+    external: &[u8],
+    phase2_public: impl FnOnce(Ext5, &mut Phase2Public<'d>) -> Result<(), WitnessError>,
+    t: &mut Transcript,
+) -> Result<KeccakPending, ZkVerifyError> {
     let mut once = Some(phase2_public);
     let mut values = |c: Ext5, p: &mut Phase2Public<'d>| once.take().expect("the challenge is drawn once")(c, p);
-    verify_zk(public, proof, psi_group_size(public.descriptor()), Some((external, &mut values)), t).map(|obligations| KeccakPending { obligations })
+    verify_zk(public, proof, psi_group_size(public.descriptor()), target, Some((external, &mut values)), t)
+        .map(|obligations| KeccakPending { obligations })
 }
 
 /// [`verify_zk`] returning the Keccak obligations as a [`KeccakPending`] the caller must
 /// discharge.
 pub fn verify_zk_open(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<KeccakPending, ZkVerifyError> {
-    verify_zk(public, proof, psi_group_size(public.descriptor()), None, t).map(|obligations| KeccakPending { obligations })
+    verify_zk(public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, None, t)
+        .map(|obligations| KeccakPending { obligations })
 }
 
 /// [`verify_zk_closed`] of a proof made by [`prove_zk_grouped`] with `k` bus terms per committed
 /// inverse. For measuring the grouping. Panics unless `1 <= k <= PSI_GROUP_MAX`.
 #[doc(hidden)]
 pub fn verify_zk_closed_grouped(public: &PublicInputs, proof: &ZkPiopProof, k: usize, t: &mut Transcript) -> Result<(), ZkVerifyError> {
-    let pending = KeccakPending { obligations: verify_zk(public, proof, k, None, t)? };
+    let pending = KeccakPending { obligations: verify_zk(public, proof, k, LinkedTailTarget::Qrom128, None, t)? };
     match pending.into_obligations().len() {
         0 => Ok(()),
         count => Err(ZkVerifyError::UndischargedKeccak { count }),
@@ -330,6 +355,21 @@ pub struct Phase2Opening {
     pub proof: Option<WhirProof>,
 }
 
+/// Security target for unified linked two-phase opening tails (`desc.supports_unified_linked()`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkedTailTarget {
+    /// Default 128-bit QROM target (`[CDHZ25]` + `[DKT26]`): closes all three 400-bit Merkle
+    /// commitments with pure staggered hiding WHIR ([`WhirOpenings::Pair`], magic `"ZKU1"`).
+    #[default]
+    Qrom128,
+    /// Explicit opt-in classical / heuristic-Fiat-Shamir target ONLY ([`WhirOpenings::Ring71Tail`],
+    /// magic `"ZKU2"`): closes WHIR Round-0 with `dsig-lattice-pcs` (`Ring71` + Outer-Committed
+    /// `LaBRADOR`). Because `dsig-lattice-pcs` uses interactive 128-bit JL / `C_{28,9}` bounds and
+    /// classical 128-bit Module-SIS (`delta_0 <= 1.0045`), this mode is NOT 128-bit QROM sound and
+    /// is rejected by [`Self::Qrom128`] verifiers.
+    ClassicalHeuristicFs,
+}
+
 /// The WHIR openings of the batch and `psi` commitments ([`whir_plan`] decides which form a
 /// descriptor uses).
 #[derive(Clone, Debug)]
@@ -338,7 +378,8 @@ pub enum WhirOpenings {
     Separate { batch: WhirProof, psi: Option<WhirProof> },
     /// Both opened by one shared-rounds proof ([`dsig_whir::pair`]).
     Pair(PairProof),
-    /// Three hiding WHIR Round-0 openings closed by one `Ring71` + Outer-Committed `LaBRADOR` tail.
+    /// Classical / heuristic-FS opt-in only: three hiding WHIR Round-0 openings closed by one
+    /// `Ring71` + Outer-Committed `LaBRADOR` tail (NOT 128-bit QROM).
     Ring71Tail(Ring71TailProof),
 }
 
@@ -553,8 +594,13 @@ impl ZkPiopProof {
     /// non-canonical field limbs, flag bytes other than `0`/`1`, and lengths that exceed the
     /// remaining input. Shape against a descriptor is checked by [`verify_zk`], not here.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ZkVerifyError> {
-        if bytes.len() >= 4 && bytes[..4] == unified::UNIFIED_MAGIC.to_le_bytes() {
-            return unified::from_unified_bytes(&bytes[4..]);
+        if bytes.len() >= 4 {
+            if bytes[..4] == unified::UNIFIED_MAGIC.to_le_bytes() {
+                return unified::from_unified_bytes(&bytes[4..], false);
+            }
+            if bytes[..4] == unified::UNIFIED_RING71_MAGIC.to_le_bytes() {
+                return unified::from_unified_bytes(&bytes[4..], true);
+            }
         }
         let mut r = ProofReader(bytes);
         let batch_commit = r.commitment()?;
@@ -1042,7 +1088,7 @@ fn group_fraction(leaves: impl Iterator<Item = (Ext5, (Ext5, Ext5))>) -> (Ext5, 
 /// The claims of the `psi` opening, tagged with their block until here.
 fn psi_claims(tagged: Vec<(usize, Vec<Ext5>, Ext5)>) -> Vec<(Vec<Ext5>, Ext5)> {
     #[cfg(test)]
-    let drop = teeth::DROP_PSI_BLOCK.get();
+    let drop = fault_hooks::DROP_PSI_BLOCK.get();
     #[cfg(not(test))]
     let drop: Option<usize> = None;
     tagged.into_iter().filter(|(b, _, _)| Some(*b) != drop).map(|(_, z, v)| (z, v)).collect()
@@ -1077,7 +1123,7 @@ fn batched_claims(
     let libra_block = per_column.len();
     assert_eq!(layout.num_blocks(), libra_block + 1);
     #[cfg(test)]
-    if let Some(b) = teeth::DROP_BLOCK.get() {
+    if let Some(b) = fault_hooks::DROP_BLOCK.get() {
         if b < libra_block { per_column[b].clear() } else { libra.clear() }
     }
     let mut hi_claims = Vec::new();
@@ -1171,7 +1217,7 @@ fn late_blocks(desc: &crate::ir::PiopDescriptor) -> Vec<Vec<Option<usize>>> {
 /// (`x = 0, z_0 = 1, z_1 = 0`), a uniform value the caller opens.
 fn late_claims(layout: &BatchLayout, #[cfg_attr(not(test), allow(unused_mut))] mut per_block: Vec<Vec<(Vec<Ext5>, Ext5)>>) -> (Vec<(Vec<Ext5>, Ext5)>, Option<(Vec<Ext5>, usize)>) {
     #[cfg(test)]
-    if let Some(b) = teeth::DROP_LATE_BLOCK.get() {
+    if let Some(b) = fault_hooks::DROP_LATE_BLOCK.get() {
         per_block[b].clear();
     }
     let claims: Vec<(Vec<Ext5>, Ext5)> = per_block
@@ -1573,7 +1619,7 @@ pub fn prove_zk_grouped(
     if witness.descriptor().second_phase().is_some() {
         return Err(WitnessError::SecondPhase);
     }
-    let committed = zk_commit(witness, k, rng, t)?;
+    let committed = zk_commit(witness, k, LinkedTailTarget::Qrom128, rng, t)?;
     zk_finish(committed, None, witness.columns(), rng, t)
 }
 
@@ -1581,12 +1627,25 @@ pub fn prove_zk_grouped(
 /// public columns), commit every first-phase committed column and the Libra masks, and absorb
 /// the commitment. The second-phase columns of `witness` are not read and need not be set.
 /// Only for a descriptor with a second phase ([`WitnessError::SecondPhase`] otherwise).
+/// Uses [`LinkedTailTarget::Qrom128`] (pure 400-bit QROM WHIR [`WhirOpenings::Pair`]) on unified
+/// linked descriptors.
 pub fn commit_zk<'d>(witness: &Witness<'d>, rng: &mut XofRng, t: &mut Transcript) -> Result<ZkCommitted<'d>, WitnessError> {
+    commit_zk_with_target(witness, LinkedTailTarget::Qrom128, rng, t)
+}
+
+/// [`commit_zk`] with an explicit [`LinkedTailTarget`] for unified linked descriptors.
+/// Callers requiring 128-bit QROM soundness MUST use [`LinkedTailTarget::Qrom128`] (the default).
+pub fn commit_zk_with_target<'d>(
+    witness: &Witness<'d>,
+    target: LinkedTailTarget,
+    rng: &mut XofRng,
+    t: &mut Transcript,
+) -> Result<ZkCommitted<'d>, WitnessError> {
     witness.check_first_phase()?;
     if witness.descriptor().second_phase().is_none() {
         return Err(WitnessError::SecondPhase);
     }
-    zk_commit(witness, psi_group_size(witness.descriptor()), rng, t)
+    zk_commit(witness, psi_group_size(witness.descriptor()), target, rng, t)
 }
 
 /// A hiding-mode proof whose first-phase commitment is made and absorbed ([`commit_zk`]).
@@ -1629,7 +1688,7 @@ impl<'d> ZkCommitted<'d> {
     /// set on the witness after this, as functions of [`ZkPhase2::challenge`].
     pub fn draw_phase2(self, external: &[u8], t: &mut Transcript) -> ZkPhase2<'d> {
         #[cfg(test)]
-        let rewind = teeth::PHASE2_COMMIT_FIRST.get().then(|| (t.clone(), external.to_vec()));
+        let rewind = fault_hooks::PHASE2_COMMIT_FIRST.get().then(|| (t.clone(), external.to_vec()));
         let challenge = draw_phase2_challenge(external, t);
         ZkPhase2 {
             committed: self,
@@ -1665,7 +1724,7 @@ impl<'d> ZkPhase2<'d> {
         }
         let raw_cols = witness.columns();
         #[cfg(test)]
-        if teeth::REPLACE_FIRST_PHASE.get() {
+        if fault_hooks::REPLACE_FIRST_PHASE.get() {
             // A prover that proves with first-phase columns other than those it committed.
             for (ti, blocks) in c.blocks.batch.iter().enumerate() {
                 let rows = desc.tables()[ti].rows();
@@ -1727,7 +1786,7 @@ fn first_public_digest(desc: &crate::ir::PiopDescriptor, cols: &[Vec<Vec<Fp>>]) 
 /// Absorb the external bytes and draw the second-phase challenge (prover and verifier).
 fn draw_phase2_challenge(external: &[u8], t: &mut Transcript) -> Ext5 {
     #[cfg(test)]
-    let skip = teeth::SKIP_EXTERNAL.get();
+    let skip = fault_hooks::SKIP_EXTERNAL.get();
     #[cfg(not(test))]
     let skip = false;
     if !skip {
@@ -1787,7 +1846,7 @@ fn commit_late(
         WhirParams::new(layout.vars, true).map_err(|_| WitnessError::NoSchedule { vars: layout.vars })?
     };
     #[cfg(test)]
-    let tampered = teeth::TAMPER_LATE_BLOCK.get().map(|b| {
+    let tampered = fault_hooks::TAMPER_LATE_BLOCK.get().map(|b| {
         let mut copy = stack.clone();
         copy[layout.range(b).start] += Fp::ONE;
         copy
@@ -1803,7 +1862,13 @@ fn commit_late(
 
 /// Steps 0-1 of the hiding prover: bind the statement, then commit the first-phase committed
 /// columns and the Libra masks in one batch and absorb it.
-fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Transcript) -> Result<ZkCommitted<'d>, WitnessError> {
+fn zk_commit<'d>(
+    witness: &Witness<'d>,
+    k: usize,
+    linked_target: LinkedTailTarget,
+    rng: &mut XofRng,
+    t: &mut Transcript,
+) -> Result<ZkCommitted<'d>, WitnessError> {
     let desc = witness.descriptor();
     let raw_cols = witness.columns();
     let plan = Schedule::new(desc);
@@ -1812,7 +1877,7 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
 
     // Count total sumcheck rounds across all phases to size `LibraPool`.
     let total_sc_rounds = if desc.supports_unified_linked() {
-        unified::UNIFIED_ROUNDS
+        unified::unified_rounds(desc)
     } else {
         total_sc_rounds(desc, &plan)
     };
@@ -1826,7 +1891,7 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     // second-phase challenge ([`commit_late`]).
     let (groups, psi_lay, layout, col_block, whir_plan) = if desc.supports_unified_linked() {
         let (g, pl, lay, cb, wp) =
-            unified::linked_plan_bundle(desc, &plan).map_err(|vars| WitnessError::NoSchedule { vars })?;
+            unified::linked_plan_bundle(desc, &plan, linked_target).map_err(|vars| WitnessError::NoSchedule { vars })?;
         (g, Some(pl), lay, cb, wp)
     } else {
         let g = PsiGroups::new(&plan, k);
@@ -1868,7 +1933,7 @@ fn zk_commit<'d>(witness: &Witness<'d>, k: usize, rng: &mut XofRng, t: &mut Tran
     }
     let batch_params = whir_plan.batch();
     #[cfg(test)]
-    let (tampered_hi, tampered_rem) = match teeth::TAMPER_BLOCK.get() {
+    let (tampered_hi, tampered_rem) = match fault_hooks::TAMPER_BLOCK.get() {
         Some(b) => match layout.place[b] {
             BatchPart::Hi(i) => {
                 let mut copy = batch.clone();
@@ -1975,7 +2040,7 @@ fn zk_finish(
     let mut alpha = t.challenge_ext();
     let bpows = protocol::powers(t.challenge_ext(), protocol::max_arity(desc));
     #[cfg(test)]
-    if let Some(row) = teeth::ALPHA_HITS_ROW.get() {
+    if let Some(row) = fault_hooks::ALPHA_HITS_ROW.get() {
         // A challenge on which the first bus term's denominator vanishes at `row`.
         let g = &plan.gkrs[0];
         let term = &desc.buses()[g.terms[0].0].terms()[g.terms[0].1];
@@ -2023,7 +2088,7 @@ fn zk_finish(
         }
         let params = whir_plan.psi().expect("a psi layout has psi parameters");
         #[cfg(test)]
-        let tampered = teeth::TAMPER_PSI_BLOCK.get().map(|b| {
+        let tampered = fault_hooks::TAMPER_PSI_BLOCK.get().map(|b| {
             let mut copy = psi_stack.clone();
             copy[lay.range(b).start] += Fp::ONE;
             copy
@@ -2498,13 +2563,13 @@ pub struct ZkClaims {
 /// (`Dsig.Piop.PiopZkVerifier`). Short tables have the wider blinding faces described above.
 #[doc(hidden)]
 pub fn verify_zk_unopened(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, psi_group_size(public.descriptor()), None, t).map(|half| half.claims)
+    verify_zk_piop(public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, None, t).map(|half| half.claims)
 }
 
 /// [`verify_zk_unopened`] with `k` bus terms per committed inverse ([`prove_zk_grouped`]).
 #[doc(hidden)]
 pub fn verify_zk_unopened_grouped(public: &PublicInputs, proof: &ZkPiopProof, k: usize, t: &mut Transcript) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, k, None, t).map(|half| half.claims)
+    verify_zk_piop(public, proof, k, LinkedTailTarget::Qrom128, None, t).map(|half| half.claims)
 }
 
 /// [`verify_zk_unopened`] for a descriptor with a second phase ([`verify_zk2_closed`]).
@@ -2516,7 +2581,8 @@ pub fn verify_zk2_unopened<'d>(
     phase2_public: Phase2Values<'_, 'd>,
     t: &mut Transcript,
 ) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, psi_group_size(public.descriptor()), Some((external, phase2_public)), t).map(|half| half.claims)
+    verify_zk_piop(public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, Some((external, phase2_public)), t)
+        .map(|half| half.claims)
 }
 
 /// What [`verify_zk_piop`] hands to the openings: the claims mapped onto each commitment.
@@ -2536,11 +2602,12 @@ fn verify_zk<'d>(
     public: &PublicInputs<'d>,
     proof: &ZkPiopProof,
     k: usize,
+    target: LinkedTailTarget,
     phase2: Option<(&[u8], Phase2Values<'_, 'd>)>,
     t: &mut Transcript,
 ) -> Result<Vec<KeccakObligation>, ZkVerifyError> {
     let PiopHalf { claims: _, layout, whir_plan, psi_params, col_claims, libra_whir_claims, extra_batch_claims, psi_whir_claims, late_layout } =
-        verify_zk_piop(public, proof, k, phase2, t)?;
+        verify_zk_piop(public, proof, k, target, phase2, t)?;
     let batch_params = whir_plan.batch();
     let ColClaims { batch: per_column_claims, late: late_per_block } = col_claims;
 
@@ -2678,6 +2745,7 @@ fn verify_zk_piop<'d>(
     public: &PublicInputs<'d>,
     proof: &ZkPiopProof,
     k: usize,
+    target: LinkedTailTarget,
     phase2: Option<(&[u8], Phase2Values<'_, 'd>)>,
     t: &mut Transcript,
 ) -> Result<PiopHalf, ZkVerifyError> {
@@ -2687,7 +2755,7 @@ fn verify_zk_piop<'d>(
         return Err(ZkVerifyError::SecondPhase);
     }
     if desc.supports_unified_linked() {
-        return unified::verify_zk_piop_linked(public, proof, phase2.expect("checked"), t);
+        return unified::verify_zk_piop_linked(public, proof, target, phase2.expect("checked"), t);
     }
     if proof.unified.is_some() {
         return Err(ZkVerifyError::Shape);
@@ -2734,7 +2802,7 @@ fn verify_zk_piop<'d>(
         None => None,
         Some((external, values)) => {
             #[cfg(test)]
-            let first = teeth::PHASE2_COMMIT_FIRST.get();
+            let first = fault_hooks::PHASE2_COMMIT_FIRST.get();
             #[cfg(not(test))]
             let first = false;
             let absorb_late = |t: &mut Transcript| {
@@ -2999,14 +3067,14 @@ fn psi_mutations(
     bpows: &[Ext5],
     psi: &mut [Ext5],
 ) {
-    if teeth::PSI_INVERTS_FIRST_TERM.get() && r.len() > 1 {
+    if fault_hooks::PSI_INVERTS_FIRST_TERM.get() && r.len() > 1 {
         let (b, k) = g.terms[r.start];
         let term = &desc.buses()[b].terms()[k];
         for (x, p) in psi.iter_mut().enumerate() {
             *p = protocol::leaf_base(term, alpha, bpows, |c| tc[c][x]).1.inverse();
         }
     }
-    if teeth::PSI_ROW_SHIFT.get() {
+    if fault_hooks::PSI_ROW_SHIFT.get() {
         psi.rotate_left(1);
     }
 }
@@ -3020,7 +3088,7 @@ fn psi_mutations(
 /// verifier both); `REPLACE_FIRST_PHASE` lets the prover finish with first-phase columns other
 /// than those it committed, reading the new ones in every sumcheck.
 #[cfg(test)]
-mod teeth {
+mod fault_hooks {
     thread_local! {
         pub static TAMPER_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
         pub static DROP_BLOCK: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
@@ -3144,7 +3212,7 @@ mod tests {
         }
     }
 
-    /// Tooth: the same for the `psi` commitment, on `detvpa_json` (32- and 64-row tables on
+    /// Falsifier: the same for the `psi` commitment, on `detvpa_json` (32- and 64-row tables on
     /// LogUp buses, so its `psi` blocks have two sizes): a `psi` limb column committed with one
     /// cell off is rejected by the `psi` opening, for a block of each size, and accepted when that
     /// block's claims are left out.
@@ -3158,11 +3226,11 @@ mod tests {
         let small = (0..widths.len()).find(|&b| widths[b] < *widths.iter().max().unwrap()).expect("two psi block sizes");
         let large = (0..widths.len()).find(|&b| widths[b] == *widths.iter().max().unwrap()).unwrap();
         let run = |tamper: Option<usize>, drop: Option<usize>| {
-            let _reset = teeth::Reset;
-            teeth::TAMPER_PSI_BLOCK.set(tamper);
-            teeth::DROP_PSI_BLOCK.set(drop);
+            let _reset = fault_hooks::Reset;
+            fault_hooks::TAMPER_PSI_BLOCK.set(tamper);
+            fault_hooks::DROP_PSI_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([4; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            verify_zk(&w.public_inputs(), &proof, psi_group_size(w.descriptor()), None, &mut Transcript::new(common::PROTOCOL))
+            verify_zk(&w.public_inputs(), &proof, psi_group_size(w.descriptor()), LinkedTailTarget::Qrom128, None, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in [small, large] {
@@ -3171,7 +3239,7 @@ mod tests {
         }
     }
 
-    /// Tooth: the prover commits a batch in which one block's first cell differs from the column
+    /// Falsifier: the prover commits a batch in which one block's first cell differs from the column
     /// its sumchecks read. The batched opening rejects it, for every block (each committed column
     /// and the Libra masks), and a weakened protocol that leaves that block's claims out of the
     /// batch accepts the same tampering.
@@ -3183,11 +3251,11 @@ mod tests {
         let blocks = BatchLayout::for_descriptor(&desc, 1).0.blocks.len();
         assert!(blocks >= 3, "several committed columns and the Libra block");
         let run = |tamper: Option<usize>, drop: Option<usize>| {
-            let _reset = teeth::Reset;
-            teeth::TAMPER_BLOCK.set(tamper);
-            teeth::DROP_BLOCK.set(drop);
+            let _reset = fault_hooks::Reset;
+            fault_hooks::TAMPER_BLOCK.set(tamper);
+            fault_hooks::DROP_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([3; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            verify_zk(&w.public_inputs(), &proof, psi_group_size(w.descriptor()), None, &mut Transcript::new(common::PROTOCOL))
+            verify_zk(&w.public_inputs(), &proof, psi_group_size(w.descriptor()), LinkedTailTarget::Qrom128, None, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in 0..blocks {
@@ -3269,7 +3337,7 @@ mod tests {
                 }
                 Ok(())
             };
-            verify_zk(&public, proof, psi_group_size(public.descriptor()), Some((external, &mut set)), &mut Transcript::new(common::PROTOCOL)).map(|_| ())
+            verify_zk(&public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, Some((external, &mut set)), &mut Transcript::new(common::PROTOCOL)).map(|_| ())
         }
 
         /// A rejection by a check of the protocol, not by the proof's shape.
@@ -3306,9 +3374,9 @@ mod tests {
     fn phase2_commitment_changed_after_challenge_is_rejected() {
         let desc = common::load(phase2::CBOR, phase2::PIN);
         let run = |tamper: Option<usize>, drop: Option<usize>| {
-            let _reset = teeth::Reset;
-            teeth::TAMPER_LATE_BLOCK.set(tamper);
-            teeth::DROP_LATE_BLOCK.set(drop);
+            let _reset = fault_hooks::Reset;
+            fault_hooks::TAMPER_LATE_BLOCK.set(tamper);
+            fault_hooks::DROP_LATE_BLOCK.set(drop);
             let (proof, m, _) = phase2::prove(&desc, EXT, 2, phase2::coeffs, None).unwrap();
             phase2::verify(&desc, &proof, EXT, &m, phase2::coeffs)
         };
@@ -3331,9 +3399,9 @@ mod tests {
         assert!(matches!(refused, Some(WitnessError::FirstPhaseChanged { .. })), "{refused:?}");
         let x0_block = BatchLayout::for_descriptor(&desc, 1).1[0][0].expect("x0 is in the batch");
         let run = |drop: Option<usize>| {
-            let _reset = teeth::Reset;
-            teeth::REPLACE_FIRST_PHASE.set(true);
-            teeth::DROP_BLOCK.set(drop);
+            let _reset = fault_hooks::Reset;
+            fault_hooks::REPLACE_FIRST_PHASE.set(true);
+            fault_hooks::DROP_BLOCK.set(drop);
             let (proof, m, _) = phase2::prove(&desc, EXT, 3, phase2::coeffs, Some(other)).unwrap();
             phase2::verify(&desc, &proof, EXT, &m, phase2::coeffs)
         };
@@ -3361,8 +3429,8 @@ mod tests {
     fn changed_external_bytes_are_rejected() {
         let desc = common::load(phase2::CBOR, phase2::PIN);
         let run = |skip: bool| {
-            let _reset = teeth::Reset;
-            teeth::SKIP_EXTERNAL.set(skip);
+            let _reset = fault_hooks::Reset;
+            fault_hooks::SKIP_EXTERNAL.set(skip);
             let (proof, m, _) = phase2::prove(&desc, EXT, 5, phase2::coeffs, None).unwrap();
             (phase2::verify(&desc, &proof, EXT, &m, phase2::coeffs), phase2::verify(&desc, &proof, b"another commitment", &m, phase2::coeffs))
         };
@@ -3382,14 +3450,14 @@ mod tests {
         let desc = common::load(phase2::CBOR, phase2::PIN);
         let fixed = |_: Ext5| [vec![1, 0, 1, 1], vec![0, 1, 1, 0], vec![1, 1, 0, 0]];
         let proof = {
-            let _reset = teeth::Reset;
-            teeth::PHASE2_COMMIT_FIRST.set(true);
+            let _reset = fault_hooks::Reset;
+            fault_hooks::PHASE2_COMMIT_FIRST.set(true);
             phase2::prove(&desc, EXT, 6, fixed, None).unwrap()
         };
         let (proof, m, _) = proof;
         assert!(phase2::rejected_by_a_check(&phase2::verify(&desc, &proof, EXT, &m, fixed)));
-        let _reset = teeth::Reset;
-        teeth::PHASE2_COMMIT_FIRST.set(true);
+        let _reset = fault_hooks::Reset;
+        fault_hooks::PHASE2_COMMIT_FIRST.set(true);
         phase2::verify(&desc, &proof, EXT, &m, fixed).expect("a verifier with the same order accepts");
     }
 
@@ -3430,11 +3498,11 @@ mod tests {
 
     /// Prove with `k` terms per `psi` under the test hooks `set`, and verify with `k_verify`.
     fn grouped_run(w: &Witness, k: usize, k_verify: usize, set: impl FnOnce()) -> Result<Result<(), ZkVerifyError>, WitnessError> {
-        let _reset = teeth::Reset;
+        let _reset = fault_hooks::Reset;
         set();
         let (proof, _) = prove_zk_grouped(w, k, &mut XofRng::from_seed([21; 32]), &mut Transcript::new(common::PROTOCOL))?;
-        let _reset = teeth::Reset;
-        Ok(verify_zk(&w.public_inputs(), &proof, k_verify, None, &mut Transcript::new(common::PROTOCOL)).map(|_| ()))
+        let _reset = fault_hooks::Reset;
+        Ok(verify_zk(&w.public_inputs(), &proof, k_verify, LinkedTailTarget::Qrom128, None, &mut Transcript::new(common::PROTOCOL)).map(|_| ()))
     }
 
     /// The largest group of `k` on `desc`: the negative tests below need a group of several terms.
@@ -3482,7 +3550,7 @@ mod tests {
         let first_table = desc.tables()[Schedule::new(&desc).gkrs[0].table].name().to_string();
         grouped_run(&w, 4, 4, || {}).unwrap().expect("without the hook the proof verifies");
         for k in [1, 4] {
-            match grouped_run(&w, k, k, || teeth::ALPHA_HITS_ROW.set(Some(3))) {
+            match grouped_run(&w, k, k, || fault_hooks::ALPHA_HITS_ROW.set(Some(3))) {
                 Err(WitnessError::BusDenominatorZero { table, row }) => {
                     assert_eq!(table, first_table);
                     assert!(row <= 3, "the first vanishing row is at most the forced one");
@@ -3499,7 +3567,7 @@ mod tests {
         let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
         let w = common::box_witness(&desc, &common::BOX_EDGES, &[0, 4, 9]);
         assert!(largest_group(&desc, 4) > 1);
-        let r = grouped_run(&w, 4, 4, || teeth::PSI_INVERTS_FIRST_TERM.set(true)).unwrap();
+        let r = grouped_run(&w, 4, 4, || fault_hooks::PSI_INVERTS_FIRST_TERM.set(true)).unwrap();
         assert!(matches!(r, Err(ZkVerifyError::InverseCheck { .. })), "{r:?}");
     }
 
@@ -3510,7 +3578,7 @@ mod tests {
         let desc = common::load(common::KRIPKE_BOX_CBOR, common::KRIPKE_BOX_PIN);
         let w = common::box_witness(&desc, &common::BOX_EDGES, &[0, 4, 9]);
         assert!(largest_group(&desc, 4) > 1);
-        let r = grouped_run(&w, 4, 4, || teeth::PSI_ROW_SHIFT.set(true)).unwrap();
+        let r = grouped_run(&w, 4, 4, || fault_hooks::PSI_ROW_SHIFT.set(true)).unwrap();
         assert!(matches!(r, Err(ZkVerifyError::InverseCheck { .. })), "{r:?}");
     }
 
@@ -3585,7 +3653,7 @@ mod tests {
             if rep == 1 || rows == 1 {
                 continue;
             }
-            // Tooth: the same cells lifted with the wrong split between `x` and the replicated
+            // Falsifier: the same cells lifted with the wrong split between `x` and the replicated
             // variables give other round messages, so the equality above pins the layout.
             let wrong = run(vec![
                 SumTable::lifted(Cells::Base { vals: &base, len: base.len() }, rows / 2, rep),

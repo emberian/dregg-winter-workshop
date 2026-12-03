@@ -110,7 +110,7 @@ fn fast_prover_matches_the_reference_prover() {
     }
 }
 
-// ---- Teeth. ----
+// ---- Falsifiers. ----
 //
 // Each forgery below is a set of committed columns that is not a consistent trace. "Rejected"
 // means no accepting run: the verifier refuses, or a claim it leaves is false on the columns

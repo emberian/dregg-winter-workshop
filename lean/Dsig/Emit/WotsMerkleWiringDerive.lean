@@ -362,7 +362,7 @@ theorem deriveWiring_accepts_examples :
   constructor <;> decide +kernel
 
 /-- The derivation refuses two input lanes naming one digest lane: the statement of
-    `tooth_wiring_stmt_needs_one_to_one_pointers`, which no witness satisfies. -/
+    `falsifier_wiring_stmt_needs_one_to_one_pointers`, which no witness satisfies. -/
 theorem deriveWiring_refuses_duplicate_pointers : deriveWiring dupCopyStmt = none := by
   unfold deriveWiring
   rw [if_neg (by decide +kernel)]

@@ -1,23 +1,26 @@
-//! Hybrid hiding PCS for unified linked two-phase proofs: 400-bit-Merkle hiding WHIR Round-0 on
-//! `(batch, psi, late)` combined with a `Ring71` + Outer-Committed `LaBRADOR` (`dsig-lattice-pcs`)
-//! algebraic tail over the Round-0 masked folded polynomials `(g_A, g_B, g_R)`.
+//! Classical / heuristic-Fiat-Shamir hybrid hiding PCS for unified linked two-phase proofs:
+//! 400-bit-Merkle hiding WHIR Round-0 on `(batch, psi, late)` combined with a `Ring71` +
+//! Outer-Committed `LaBRADOR` (`dsig-lattice-pcs`) algebraic tail over the Round-0 masked folded
+//! polynomials `(g_A, g_B, g_R)`.
 //!
-//! # Zero-knowledge & Soundness
-//! - Each Round-0 commitment `X ∈ {batch, psi, late}` runs standard hiding WHIR Round-0
-//!   (`dsig_whir::zk`), producing `g_X = Fold(Z_X, r_X) + beta_X R_X` of degree `< D_X` with
-//!   400-bit (`50 B`) salted Merkle trees, `[DKT26]` `JohnsonLinear` proximity, and `>= 128`-bit
-//!   `[CDHZ25]` QROM soundness across all Round-0 terms and the 3-way union-bounded shift queries.
-//! - By `dsig_whir::zk` Lemma D, `(g_A, g_B, g_R)` are statistically uniform subject to their
-//!   Round-0 linear claims (`<= 2^-240` distance), independent of the committed witnesses.
-//! - The prover packs the `5 * (D_A + D_B + D_R)` `Fp61` limbs of `(g_A, g_B, g_R)` into a single
-//!   `2^18`-element `Ring71` commitment `root_g` BEFORE PoW grinding and shift queries, then opens
-//!   all `3` Round-0 linear claims and all `q_A + q_B + q_R` univariate shift evaluations in one
-//!   batched linear form via `dsig_lattice_pcs` (`delta_0 <= 1.0045`, `>= 128`-bit Module-SIS).
-//! - Degree bounds `deg(g_X) < D_X` hold structurally by construction (no higher coefficients
-//!   exist in the committed vector), and `root_g` + `AkitaProof` are deterministic functions of
-//!   the already-masked `(g_A, g_B, g_R)`, preserving exact statistical HVZK.
+//! # Security Target (Classical / Heuristic Fiat-Shamir ONLY — NOT 128-bit QROM)
+//! - **Not for [`crate::zk::LinkedTailTarget::Qrom128`]:** While the Round-0 commitments use
+//!   400-bit (`50 B`) salted Merkle trees and `[DKT26]` `JohnsonLinear` proximity, the closing
+//!   `dsig-lattice-pcs` opening uses interactive ~128-bit JL (`256` rows, `2^-128` interactive),
+//!   `C_{28,9}` folding (`2 / |C| = 2^-129.33`), `JL_COPIES = 3` (`p61^-3 ~ 2^-183`), and
+//!   classical 128-bit Module-SIS (`delta_0 <= 1.0045` with `Phi_71` operator-norm ceiling
+//!   `CHAL71_OP2_CEIL = 113`). Under Fiat-Shamir grinding those interactive bounds degrade to
+//!   ~64 bits classical FS and do **not** meet 128-bit QROM (`[CDHZ25]` at `t = 2^64`).
+//! - Accordingly, this tail is gated strictly behind [`crate::zk::LinkedTailTarget::ClassicalHeuristicFs`]
+//!   (wire magic `"ZKU2"`) and rejected by the default `Qrom128` verifier (which uses pure
+//!   400-bit QROM staggered WHIR `PairProof`, wire magic `"ZKU1"`).
+//! - **Zero-knowledge:** By `dsig_whir::zk` Lemma D, `(g_A, g_B, g_R)` are statistically uniform
+//!   subject to their Round-0 linear claims (`<= 2^-240` distance), independent of the committed
+//!   witnesses. Degree bounds `deg(g_X) < D_X` hold structurally by construction, and
+//!   `root_g` + `AkitaProof` are deterministic functions of `(g_A, g_B, g_R)`, preserving HVZK.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use dsig_field::pack::{BitReader, BitWriter};
 use dsig_field::rng::XofRng;
@@ -39,9 +42,6 @@ const TAIL_CRS_SEED: [u8; 32] = *b"dsig-piop/ring71-whir-tail/v1\0\0\0";
 /// Single PoW grinding round bits covering the 3-way shift query challenge (`A0`, `B0`, `R0`).
 pub(crate) const TAIL_GRIND_BITS: usize = 26;
 
-/// `log2` scalar length of the `Ring71` tail vector (`2^18 = 262,144 >= 5 * (D_A + D_B + D_R)`).
-pub(crate) const TAIL_AKITA_VARS: usize = 18;
-
 /// Conservative interactive challenge-round count fed into `[CDHZ25]` `qrom_bits` across all
 /// Round-0 steps, shift PoW, batching challenge, and tail opening sumcheck.
 const TAIL_CHALLENGE_ROUNDS: usize = 64;
@@ -54,29 +54,77 @@ const EXT5_BASIS: [Ext5; 5] = [
     Ext5([Fp::ZERO, Fp::ZERO, Fp::ZERO, Fp::ZERO, Fp::ONE]),
 ];
 
-/// Cached `(A, B, R)` hiding Round-0 WHIR parameters and `Ring71` tail parameters for the
-/// unified linked `(20, 17, 13)` layout.
+/// Cached `AkitaParams` for a given `log2` scalar length (`12..=26`).
+fn akita_params_for(nv: usize) -> Option<&'static AkitaParams> {
+    if !(12..=26).contains(&nv) {
+        return None;
+    }
+    static CACHE: OnceLock<Mutex<HashMap<usize, &'static AkitaParams>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap();
+    if let Some(&p) = guard.get(&nv) {
+        return Some(p);
+    }
+    let p = Box::leak(Box::new(AkitaParams::setup(nv, TAIL_CRS_SEED)?));
+    guard.insert(nv, p);
+    Some(p)
+}
+
+fn select_round0_params(nv: usize) -> Result<WhirParams, usize> {
+    // Fast-path measured geometries, then general search across `(fold, log_domain)`.
+    let preferred = match nv {
+        20 => Some((26, 5)),
+        17 => Some((25, 3)),
+        13 => Some((23, 3)),
+        _ => None,
+    };
+    if let Some((ld, fold)) = preferred
+        && let Ok(p) = round0_params(nv, ld, fold, TAIL_GRIND_BITS, 3, TAIL_CHALLENGE_ROUNDS)
+    {
+        return Ok(p);
+    }
+    for fold in [5usize, 4, 3, 2] {
+        if fold >= nv {
+            continue;
+        }
+        for extra in 4..=11 {
+            let ld = nv + extra;
+            if let Ok(p) = round0_params(nv, ld, fold, TAIL_GRIND_BITS, 3, TAIL_CHALLENGE_ROUNDS) {
+                return Ok(p);
+            }
+        }
+    }
+    Err(nv)
+}
+
+/// Cached `(A, B, R)` hiding Round-0 WHIR parameters and `Ring71` tail parameters for any
+/// unified two-phase `(batch, psi, late)` triple `(n_a, n_b, n_rem)`.
 pub(crate) struct Ring71TailPlan {
     pub whir: [WhirParams; 3],
-    pub akita: AkitaParams,
+    pub akita: &'static AkitaParams,
 }
 
 impl Ring71TailPlan {
-    /// Cached canonical plan for `(batch = 2^20, psi = 2^17, late = 2^13)` at `grind = 26`.
-    pub(crate) fn linked() -> &'static Self {
-        static PLAN: OnceLock<Ring71TailPlan> = OnceLock::new();
-        PLAN.get_or_init(|| {
-            let pa = round0_params(20, 26, 5, TAIL_GRIND_BITS, 3, TAIL_CHALLENGE_ROUNDS)
-                .expect("linked batch round0 params");
-            let pb = round0_params(17, 25, 3, TAIL_GRIND_BITS, 3, TAIL_CHALLENGE_ROUNDS)
-                .expect("linked psi round0 params");
-            let pr = round0_params(13, 23, 3, TAIL_GRIND_BITS, 3, TAIL_CHALLENGE_ROUNDS)
-                .expect("linked late round0 params");
-            let total_fp = 5 * (pa.schedule.final_dim + pb.schedule.final_dim + pr.schedule.final_dim);
-            assert!(total_fp <= (1 << TAIL_AKITA_VARS), "folded coefficients fit in 2^{TAIL_AKITA_VARS}");
-            let akita = AkitaParams::setup(TAIL_AKITA_VARS, TAIL_CRS_SEED).expect("Ring71 tail CRS");
-            Ring71TailPlan { whir: [pa, pb, pr], akita }
-        })
+    /// Cached plan for `(batch = 2^na, psi = 2^nb, late = 2^nrem)` at `grind = TAIL_GRIND_BITS`.
+    pub(crate) fn for_dims(na: usize, nb: usize, nrem: usize) -> Result<&'static Self, usize> {
+        static CACHE: OnceLock<Mutex<HashMap<(usize, usize, usize), &'static Ring71TailPlan>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (na, nb, nrem);
+        {
+            let guard = cache.lock().unwrap();
+            if let Some(&plan) = guard.get(&key) {
+                return Ok(plan);
+            }
+        }
+        let pa = select_round0_params(na)?;
+        let pb = select_round0_params(nb)?;
+        let pr = select_round0_params(nrem)?;
+        let total_fp = 5 * (pa.schedule.final_dim + pb.schedule.final_dim + pr.schedule.final_dim);
+        let akita_vars = total_fp.max(1).next_power_of_two().trailing_zeros().max(12) as usize;
+        let akita = akita_params_for(akita_vars).ok_or(akita_vars)?;
+        let leaked: &'static Ring71TailPlan = Box::leak(Box::new(Ring71TailPlan { whir: [pa, pb, pr], akita }));
+        let mut guard = cache.lock().unwrap();
+        Ok(*guard.entry(key).or_insert(leaked))
     }
 
     pub(crate) fn dim_folded(&self) -> [usize; 3] {
@@ -92,6 +140,7 @@ impl Ring71TailPlan {
 /// `Ring71` + Outer-Committed `LaBRADOR` proof on their masked folded polynomials.
 #[derive(Clone, Debug)]
 pub struct Ring71TailProof {
+    pub akita_vars: usize,
     pub ood: [Vec<Ext5>; 3],
     pub sumcheck0: [Vec<[Ext5; 2]>; 3],
     pub mask0: [Ext5; 3],
@@ -286,7 +335,16 @@ pub(crate) fn open_ring71_tail(
         prove_open_linear(&plan.akita, &akita_state, &tail_form, t).map_err(|_| WhirError::Shape)?;
     debug_assert_eq!(v_claim, expected_v, "tail linear form must match sumcheck0 + shift claims");
 
-    Ok(Ring71TailProof { ood, sumcheck0, mask0, root_g, pow_nonce, opening0, akita_proof })
+    Ok(Ring71TailProof {
+        akita_vars: plan.akita.shape.num_vars,
+        ood,
+        sumcheck0,
+        mask0,
+        root_g,
+        pow_nonce,
+        opening0,
+        akita_proof,
+    })
 }
 
 /// Verify a [`Ring71TailProof`] against `[batch, psi, late]` commitments and claims.
@@ -297,7 +355,7 @@ pub(crate) fn verify_ring71_tail(
     proof: &Ring71TailProof,
     t: &mut Transcript,
 ) -> Result<(), WhirError> {
-    if proof.root_g.0.len() != plan.akita.shape.kappa_0 {
+    if proof.akita_vars != plan.akita.shape.num_vars || proof.root_g.0.len() != plan.akita.shape.kappa_0 {
         return Err(WhirError::Shape);
     }
     bind_tail_header(plan, commitments, claims, t)?;
@@ -384,7 +442,7 @@ impl Ring71TailProof {
     /// Canonical 61-bit packed encoding of [`Ring71TailProof`].
     pub fn to_packed_bytes(&self) -> Vec<u8> {
         let mut w = BitWriter::new();
-        w.put_bits(TAIL_AKITA_VARS as u64, 8);
+        w.put_bits(self.akita_vars as u64, 8);
         for x in 0..3 {
             w.put_exts(&self.ood[x]);
             write_sc_packed(&mut w, &self.sumcheck0[x]);
@@ -406,10 +464,7 @@ impl Ring71TailProof {
         let mut r = BitReader::new(bytes);
         let parse = (|| -> Option<Self> {
             let nv = r.take_bits(8)? as usize;
-            if nv != TAIL_AKITA_VARS {
-                return None;
-            }
-            let plan = Ring71TailPlan::linked();
+            let akita = akita_params_for(nv)?;
             let mut ood: [Vec<Ext5>; 3] = Default::default();
             let mut sumcheck0: [Vec<[Ext5; 2]>; 3] = Default::default();
             let mut mask0 = [Ext5::ZERO; 3];
@@ -422,16 +477,16 @@ impl Ring71TailProof {
             }
             let pow_nonce = r.take_u64()?;
             let root_len = r.take_count(8)?;
-            if root_len != plan.akita.commit_wire_bytes() {
+            if root_len != akita.commit_wire_bytes() {
                 return None;
             }
             let root_bytes = r.take_aligned_bytes(root_len)?;
-            let root_g = AkitaCommitment::from_wire_bytes(plan.akita.shape.kappa_0, root_bytes)?;
+            let root_g = AkitaCommitment::from_wire_bytes(akita.shape.kappa_0, root_bytes)?;
             let akita_len = r.take_count(8)?;
             let akita_bytes = r.take_aligned_bytes(akita_len)?;
             r.finish()?;
-            let akita_proof = AkitaProof::from_bytes(&plan.akita, ColumnKind::GeneralFp, akita_bytes)?;
-            Some(Self { ood, sumcheck0, mask0, root_g, pow_nonce, opening0, akita_proof })
+            let akita_proof = AkitaProof::from_bytes(akita, ColumnKind::GeneralFp, akita_bytes)?;
+            Some(Self { akita_vars: nv, ood, sumcheck0, mask0, root_g, pow_nonce, opening0, akita_proof })
         })();
         parse.ok_or(WhirError::Encoding)
     }

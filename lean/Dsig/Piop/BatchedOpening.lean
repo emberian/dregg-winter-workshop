@@ -136,7 +136,7 @@ table of `2^vars` cells. `aligned` is what `packFrom_aligned` provides; `fits` k
 inside the committed table. Soundness needs nothing more: overlapping blocks would still satisfy
 `mle_batchPoint`. That blocks share no cell is the separate hypothesis `Disjoint` of the
 completeness statements, without which the honest packing cannot hold independent tables
-(`tooth_overlapping_blocks`). -/
+(`falsifier_overlapping_blocks`). -/
 structure Layout where
   vars : Nat
   width : Nat → Nat
@@ -231,20 +231,20 @@ theorem batch_claim_complete (L : Layout) (n : Nat) (T : Nat → Nat → R) (hdi
   -- `mle` reads only the first `2^(point length)` cells.
   exact mle_congr c.point (fun i hi => block_pack L n T hdis c.table ht i (hshape ▸ hi))
 
-/-! ## 6. Teeth -/
+/-! ## 6. Falsifiers -/
 
 /-- **Alignment is needed.** A block of 2 cells placed at offset 1 (not a multiple of 2) of the
 table `B i = i`: its Boolean block index is `1 / 2 = 0`, so the batched point names cells `[0, 2)`
 while the block holds cells `[1, 3)`, and at `z = 0` the two claims differ (`0` against `1`). A
 layout without `aligned` would make `batch_claim_sound` false. -/
-theorem tooth_unaligned_block :
+theorem falsifier_unaligned_block :
     mle (fun i : Nat => (i : Int)) ([(0 : Int)] ++ (toBits 1 (1 / 2 ^ 1)).map bitVal)
       ≠ mle (fun i : Nat => ((1 + i : Nat) : Int)) [(0 : Int)] := by
   decide
 
 /-- **Disjointness is needed.** Two 2-cell blocks both at offset 0: the honest packing of
 `T 0 = 5`, `T 1 = 7` gives table 1 back as `5`, so a true claim on table 1 is lost. -/
-theorem tooth_overlapping_blocks :
+theorem falsifier_overlapping_blocks :
     let L : Layout := ⟨1, fun _ => 1, fun _ => 0, fun _ => Nat.dvd_zero _, fun _ => ⟨Nat.le_refl _, by decide⟩⟩
     cut L (pack L 2 (fun t _ => if t = 0 then (5 : Int) else 7)) 1 0 ≠ 7 := by
   decide

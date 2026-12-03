@@ -169,7 +169,7 @@ theorem compilePolicy_sound (s : PolicySpec) (hok : s.ok = true) (pub w : TableA
   have := (perfect_derived_iff hwf hs hedb (hD d hds)).mpr hex
   rw [hd d hds] at this; cases this
 
-/-! ### Tooth: the shape check
+/-! ### Falsifier: the shape check
 
 A program whose `permitted` clause forgets `!denied(x)` (`req 1, blocked 2, allowed 3, denied 4,
 permitted 5`): it is well formed and stratified, so the stratified certificate covers it, but
@@ -181,7 +181,7 @@ def noNegProgram : Dsig.Datalog.Strat.Program :=
                 ⟨varsAtom 4 1, [varsAtom 1 1, varsAtom 2 1], [], 1⟩,
                 ⟨varsAtom 5 1, [varsAtom 1 1, varsAtom 3 1], [], 1⟩] }
 
-#tooth tooth_policy_shape :
+theorem falsifier_policy_shape :
     noNegProgram.wf = true ∧ noNegProgram.stratOk = true ∧
     policyShape noNegProgram 1 1 3 5 (some 4) = false ∧
     perfectModel noNegProgram [(1, [0]), (2, [0])] (5, [0]) = true ∧

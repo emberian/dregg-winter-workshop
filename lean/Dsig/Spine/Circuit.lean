@@ -20,7 +20,7 @@ and proves the circuit coprocessor's soundness contract (`theorem-chain.md` #4 a
 * `circuit_contract`: if every live row defect is zero, every operand copy constraint holds
   (checked by `Dsig.Spine.Wiring`), and input rows hold `pin`, then `RowSat rs pin o x y` holds,
   and for a well-formed gate list `o` equals `evalGates pin gs`.
-* Teeth: false gate output rejected, uncopied operands accept false output, `xor` vs `or`
+* Falsifiers: false gate output rejected, uncopied operands accept false output, `xor` vs `or`
   separation, and unweighted row defects cancelling in characteristic 2 while the weighted
   zero-check rejects them. -/
 
@@ -339,50 +339,50 @@ theorem circuit_sumcheck_sound (S : List R) (hS : S.Nodup) (n : Nat)
 
 end Soundness
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- The circuit `o2 = o0 and o1` on inputs `1, 1`. -/
-def toothGates : List Gate := [.inp, .inp, .and 0 1]
-def toothPin : Nat → Bool := fun _ => true
+def falsifierGates : List Gate := [.inp, .inp, .and 0 1]
+def falsifierPin : Nat → Bool := fun _ => true
 
 /-- Honest wires produce `1` on row 2. -/
-theorem tooth_honest_and : (honest toothGates toothPin).1 2 = true := by decide
+theorem falsifier_honest_and : (honest falsifierGates falsifierPin).1 2 = true := by decide
 
 /-- Claiming `0` on the output row violates `RowSat`, whatever `x, y` are. -/
-theorem tooth_false_output_rejected (x y : Nat → Bool) :
-    ¬ RowSat (rows toothGates) toothPin (fun r => r != 2) x y := by
+theorem falsifier_false_output_rejected (x y : Nat → Bool) :
+    ¬ RowSat (rows falsifierGates) falsifierPin (fun r => r != 2) x y := by
   intro h
   obtain ⟨hx, hy, he⟩ := h 2 (by decide)
-  simp [rows, toothGates, gateRow, GateRow.rhs] at hx hy he
+  simp [rows, falsifierGates, gateRow, GateRow.rhs] at hx hy he
   rw [hx, hy] at he
   simp at he
 
 /-- Dropping the operand copies accepts the false output `0` on row 2. -/
-theorem tooth_uncopied_operands_accept_false_output :
+theorem falsifier_uncopied_operands_accept_false_output :
     let o : Nat → Bool := fun r => r != 2
     let x : Nat → Bool := fun _ => false
-    (∀ (r : Nat) (h : r < (rows toothGates).length),
-        if (rows toothGates)[r].live then o r = (rows toothGates)[r].rhs (x r) (x r)
-        else o r = toothPin r) ∧
-      o 2 ≠ (evalGates toothPin toothGates).getD 2 false := by
+    (∀ (r : Nat) (h : r < (rows falsifierGates).length),
+        if (rows falsifierGates)[r].live then o r = (rows falsifierGates)[r].rhs (x r) (x r)
+        else o r = falsifierPin r) ∧
+      o 2 ≠ (evalGates falsifierPin falsifierGates).getD 2 false := by
   decide
 
 /-- The `c2` selector separates `xor` from `or` on `(true, true)`. -/
-theorem tooth_xor_is_not_or :
+theorem falsifier_xor_is_not_or :
     (gateRow (.xor 0 1)).rhs true true = false ∧ (gateRow (.or 0 1)).rhs true true = true := by
   decide
 
-/-- #tooth: two failing constant-1 rows (`o = [false, false]`) have unweighted characteristic-2
+/-- falsifier theorem: two failing constant-1 rows (`o = [false, false]`) have unweighted characteristic-2
 defect sum `1 ⊕ 1 = 0` (so an unweighted check accepts the forgery), while the weighted
 zero-check at `τ` distinguishes them (here over `Int`, defect `[1, 1]` has `mle` `1` at `τ = 0`
 and nonzero defect on every failing row). -/
-def toothTwoConstRows : List GateRow := [gateRow (.const true), gateRow (.const true)]
+def falsifierTwoConstRows : List GateRow := [gateRow (.const true), gateRow (.const true)]
 
-theorem tooth_two_failing_rows_cancel_unweighted_xor_but_rejected_by_weighted_mle :
+theorem falsifier_two_failing_rows_cancel_unweighted_xor_but_rejected_by_weighted_mle :
     let o : Nat → Bool := fun _ => false
     let x : Nat → Bool := fun _ => false
-    let d0 := o 0 != toothTwoConstRows[0].rhs (x 0) (x 0)
-    let d1 := o 1 != toothTwoConstRows[1].rhs (x 1) (x 1)
+    let d0 := o 0 != falsifierTwoConstRows[0].rhs (x 0) (x 0)
+    let d1 := o 1 != falsifierTwoConstRows[1].rhs (x 1) (x 1)
     d0 = true ∧ d1 = true ∧ (d0 ^^ d1) = false ∧
       mle (fun r => if r < 2 then (1 : Int) else 0) [2] ≠ 0 := by
   decide

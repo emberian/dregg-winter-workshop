@@ -2,7 +2,6 @@ import Dsig.Piop.Core
 import Dsig.Ir.LogUpBridge
 import Dsig.Emit.Dcbor
 import Dsig.Emit.DcborEmit
-import Dsig.Tooth
 
 /-! # `Dsig.DarkCoord.ClearingR1csEmit` — Proved Batch-Clearing `R1csTape` Generator & Canonical `.dsig.cbor` Emitter
 
@@ -18,7 +17,7 @@ Replaces unprovable Rust-authored clearing constraints with a parametric, kernel
    unexecuted crossable marginal liquidity (`vol = min(Demand(p*), Supply(p*))`).
 3. **Kernel-Checked Soundness (`compileClearingR1cs_sound`)**:
    proves `evalR1csTape (compileClearingR1cs K N) w = true → ClearingSpec K N w`, paired with
-   `tooth_clearing_r1cs_accepts_honest_and_rejects_forgeries`: one concrete honest batch is accepted
+   `falsifier_clearing_r1cs_accepts_honest_and_rejects_forgeries`: one concrete honest batch is accepted
    (completeness is checked on that instance only, not proved parametrically), and overfill,
    unexecuted-cross and supply≠demand assignments are rejected for every `w`.
 4. **Canonical RFC 8949 §4.2 `.dsig.cbor` Serialization & `0x21` `TurboSHAKE256` Pin Bijection**:
@@ -891,7 +890,7 @@ theorem compileClearingR1cs_sound (numTicks numOrders : Nat)
   obtain ⟨hBB, hTL, hQL, hFS, hM1, hM2, hM3, hM4, _⟩ := hPerOrder i hi
   exact ⟨hBB, hTL, hQL, by omega, hM1, hM2, hM3, hM4⟩
 
-/-! ## 5. Honest Clearing Base-Witness Builder & `#tooth` Universal Forgery Refutations -/
+/-! ## 5. Honest Clearing Base-Witness Builder & `theorem` Universal Forgery Refutations -/
 
 structure ClearingOrderWit where
   isBuy : Bool
@@ -929,7 +928,7 @@ def buildClearingBaseWitness (numTicks : Nat) (clearTick clearVol : Nat)
   header ++ orderVecs
 
 set_option maxRecDepth 400000 in
-/-- `#tooth` (`tooth_clearing_r1cs_accepts_honest_and_rejects_forgeries`):
+/-- `theorem` (`falsifier_clearing_r1cs_accepts_honest_and_rejects_forgeries`):
     1. An honest crossed 2-order batch (`Buy 10 @ tick 5`, `Sell 6 @ tick 3`, cleared at `tick 3, vol 6`
        with partial marginal/in-the-money fills `fill_0 = 6, fill_1 = 6` when `p* = 5, vol = 6`)
        satisfies `evalR1csTape (compileClearingR1cs 8 2) = true`!
@@ -939,7 +938,7 @@ set_option maxRecDepth 400000 in
        can claim `clearVolVal w = 0` (`0 < min(D, S)`)!
     4. **Universal Supply≠Demand Rejection**: NO wire assignment `w` with `totalBuyFill ≠ totalSellFill`
        can satisfy `compileClearingR1cs 8 2`! -/
-theorem tooth_clearing_r1cs_accepts_honest_and_rejects_forgeries :
+theorem falsifier_clearing_r1cs_accepts_honest_and_rejects_forgeries :
     let tape := compileClearingR1cs 8 2
     let honestBase := buildClearingBaseWitness 8 5 6
       [⟨true, 5, 10, 6⟩, ⟨false, 3, 6, 6⟩]

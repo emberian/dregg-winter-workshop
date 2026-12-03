@@ -1,5 +1,4 @@
 import Dsig.Piop.Core
-import Dsig.Tooth
 
 /-! # `Dsig.Piop.SparseSyndromeSketch` — Prony / Ben-Or–Tiwari Power-Sum Syndrome Sketching for Sparse Witnesses
 
@@ -18,7 +17,7 @@ e.g. `K = 2^40`, `2m = 64`) is **uniquely determined** by just `2m` power-sum sy
    the degree-`≤ m` error-locator polynomial `Λ(X) = ∏ (X - u_i)` satisfies `∑ Λ_j S_{d+j} = 0`,
    and any degree-`≤ m` annihilator satisfying the `m × m` Hankel recurrence must vanish at every
    active support coordinate!
-4. **Sharpness `#tooth` (`tooth_2m_minus_1_syndromes_collide`)**: `2m - 1` syndromes are strictly
+4. **Sharpness `theorem` (`falsifier_2m_minus_1_syndromes_collide`)**: `2m - 1` syndromes are strictly
    insufficient (`m = 1`: `2m - 1 = 1` syndrome collides distinct weight-1 witnesses).
 -/
 namespace Dsig.Piop
@@ -531,11 +530,11 @@ theorem sparseSyndrome_injective_fp61
   obtain ⟨hDeg, hInj⟩ := sparseSyndrome_injective locs vec₁ vec₂ m hLocsNd hLen₁ hLen₂ hW₁ hW₂
   exact ⟨hDeg, ⟨hInj, fun hEq => hEq ▸ rfl⟩⟩
 
-/-- `#tooth` (`tooth_2m_minus_1_syndromes_collide`):
+/-- `theorem` (`falsifier_2m_minus_1_syndromes_collide`):
     The `2m` syndrome threshold is **strictly tight**: for `m = 1` over `K = 4` coordinates in `Fp61`,
     using `2m - 1 = 1` syndrome (`S_0` only) lets two DISTINCT weight-1 vectors `[1, 0, 0, 0]` and
     `[0, 1, 0, 0]` collide (`S_0 = 1`), whereas `2m = 2` syndromes (`[S_0, S_1]`) distinguish them! -/
-#tooth tooth_2m_minus_1_syndromes_collide :
+theorem falsifier_2m_minus_1_syndromes_collide :
     let locs : List Fp61 := [Fp61.ofNat 1, Fp61.ofNat 2, Fp61.ofNat 3, Fp61.ofNat 4]
     let v1 : List Fp61 := [Fp61.ofNat 1, Fp61.ofNat 0, Fp61.ofNat 0, Fp61.ofNat 0]
     let v2 : List Fp61 := [Fp61.ofNat 0, Fp61.ofNat 1, Fp61.ofNat 0, Fp61.ofNat 0]

@@ -1,4 +1,4 @@
-//! Completeness and soundness teeth of the commitment.
+//! Completeness and soundness falsifiers of the commitment.
 
 use dsig_field::poly::mle_eval_base;
 use dsig_field::rng::XofRng;
@@ -95,21 +95,21 @@ fn stacked_columns_open_per_column() {
     assert_eq!(verify(&params, &commitment, &claims, &proof, &mut transcript()), Ok(()));
 }
 
-// ---- teeth: each plants one specific defect and must be rejected ----
+// ---- falsifiers: each plants one specific defect and must be rejected ----
 
 /// A size whose shipped schedule has a second round with at least two sumcheck variables and
-/// Merkle siblings in both settings (`2^14`: folds 4,2 and 4,3), which the teeth below tamper with.
-fn teeth_case(zk: bool) -> Case {
+/// Merkle siblings in both settings (`2^14`: folds 4,2 and 4,3), which the falsifiers below tamper with.
+fn falsifier_case(zk: bool) -> Case {
     let c = case(14, zk, 2, 40 + zk as u8);
     let r = &c.params.schedule.rounds;
-    assert!(r.len() >= 2 && r[1].fold_vars >= 2, "zk={zk}: the teeth need a second round of two or more variables");
+    assert!(r.len() >= 2 && r[1].fold_vars >= 2, "zk={zk}: the falsifiers need a second round of two or more variables");
     c
 }
 
 #[test]
 fn wrong_claimed_value_is_rejected() {
     for zk in [false, true] {
-        let mut c = teeth_case(zk);
+        let mut c = falsifier_case(zk);
         assert_eq!(check(&c, &c.proof), Ok(()));
         c.claims[1].1 += Ext5::ONE;
         // The prover is run on the false claim too: an honest-algorithm proof of a false value.
@@ -125,7 +125,7 @@ fn wrong_claimed_value_is_rejected() {
 #[test]
 fn claim_at_a_different_point_is_rejected() {
     for zk in [false, true] {
-        let mut c = teeth_case(zk);
+        let mut c = falsifier_case(zk);
         c.claims[0].0[3] += Ext5::ONE;
         assert!(check(&c, &c.proof).is_err(), "zk={zk}");
     }
@@ -134,7 +134,7 @@ fn claim_at_a_different_point_is_rejected() {
 #[test]
 fn flipped_byte_in_an_opened_leaf_is_rejected() {
     for zk in [false, true] {
-        let c = teeth_case(zk);
+        let c = falsifier_case(zk);
         let mut p = c.proof.clone();
         p.rounds[0].opening.base[5] += Fp::ONE;
         assert_eq!(check(&c, &p), Err(WhirError::Merkle { round: 0 }), "zk={zk}");
@@ -155,7 +155,7 @@ fn flipped_byte_in_an_opened_leaf_is_rejected() {
 #[test]
 fn flipped_or_dropped_merkle_sibling_is_rejected() {
     for zk in [false, true] {
-        let c = teeth_case(zk);
+        let c = falsifier_case(zk);
         let mut p = c.proof.clone();
         p.rounds[0].opening.siblings[0][10] ^= 0x40;
         assert_eq!(check(&c, &p), Err(WhirError::Merkle { round: 0 }), "zk={zk}");
@@ -168,14 +168,14 @@ fn flipped_or_dropped_merkle_sibling_is_rejected() {
 #[test]
 fn tampered_ood_answer_is_rejected() {
     for zk in [false, true] {
-        let c = teeth_case(zk);
+        let c = falsifier_case(zk);
         let mut p = c.proof.clone();
         if p.ood.is_empty() {
             // Unique decoding without zero knowledge has no initial OOD sample: tamper the
             // first later one if any, else check there is nothing to tamper.
             assert_eq!(c.params.schedule.ood0, 0);
             let r = p.rounds.iter_mut().find(|r| !r.next_ood.is_empty());
-            let r = r.unwrap_or_else(|| panic!("zk={zk}: the teeth size must have an out-of-domain sample to tamper"));
+            let r = r.unwrap_or_else(|| panic!("zk={zk}: the falsifiers size must have an out-of-domain sample to tamper"));
             r.next_ood[0] += Ext5::ONE;
         } else {
             p.ood[0] += Ext5::ONE;
@@ -187,7 +187,7 @@ fn tampered_ood_answer_is_rejected() {
 #[test]
 fn tampered_sumcheck_coefficient_is_rejected() {
     for zk in [false, true] {
-        let c = teeth_case(zk);
+        let c = falsifier_case(zk);
         for round in [0, 1] {
             for slot in [0, 1] {
                 let mut p = c.proof.clone();
@@ -206,7 +206,7 @@ fn tampered_sumcheck_coefficient_is_rejected() {
 #[test]
 fn tampered_final_polynomial_is_rejected() {
     for zk in [false, true] {
-        let c = teeth_case(zk);
+        let c = falsifier_case(zk);
         let mut p = c.proof.clone();
         p.final_poly[0] += Ext5::ONE;
         assert!(check(&c, &p).is_err(), "zk={zk}");
@@ -215,7 +215,7 @@ fn tampered_final_polynomial_is_rejected() {
 
 #[test]
 fn trailing_or_missing_byte_is_rejected() {
-    let c = teeth_case(true);
+    let c = falsifier_case(true);
     let mut bytes = c.proof.to_bytes();
     bytes.push(0);
     assert_eq!(WhirProof::from_bytes(&bytes), Err(WhirError::Encoding));
@@ -228,7 +228,7 @@ fn trailing_or_missing_byte_is_rejected() {
 
 #[test]
 fn non_canonical_field_encoding_is_rejected() {
-    let c = teeth_case(false);
+    let c = falsifier_case(false);
     let bytes = c.proof.to_bytes();
     // The first OOD-free proof starts with `u32 0` (no OOD) then the round count, then the
     // first sumcheck count, then its first coefficient: rewrite its first limb to `p`.
@@ -260,7 +260,7 @@ fn non_canonical_field_encoding_is_rejected() {
 #[test]
 fn proof_replayed_against_another_commitment_is_rejected() {
     for zk in [false, true] {
-        let c = teeth_case(zk);
+        let c = falsifier_case(zk);
         // Another table that satisfies the same claims except in one unrelated cell: without
         // zero knowledge the commitment is deterministic, so the witness must differ.
         let mut rng = XofRng::from_seed([99; 32]);
@@ -278,7 +278,7 @@ fn proof_replayed_against_another_commitment_is_rejected() {
 
 #[test]
 fn mismatched_shapes_are_rejected() {
-    let c = teeth_case(true);
+    let c = falsifier_case(true);
     let mut p = c.proof.clone();
     p.rounds[0].mask_claim = None;
     assert_eq!(check(&c, &p), Err(WhirError::Shape));

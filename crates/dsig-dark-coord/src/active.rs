@@ -38,7 +38,7 @@
 use crate::Error;
 use crate::circuit::{Circuit, Shares};
 use crate::committee::Physical;
-use dsig_field::{Fp, fp::P, keccak::hash_leaf, rng::XofRng};
+use dsig_field::{Fp, keccak::hash_leaf, rng::XofRng};
 
 /// Pending products of one kind verified together.
 pub(crate) const CHUNK: usize = 1 << 16;
@@ -57,7 +57,7 @@ pub(crate) trait Lane: Copy + PartialEq + core::fmt::Debug {
     fn sub(self, o: Self) -> Self;
     fn mul(self, o: Self) -> Self;
     fn word(self) -> u64;
-    fn from_word(w: u64) -> Self;
+    fn from_word(w: u64) -> Option<Self>;
     fn random<C: Physical>(c: &mut C) -> Shares<Self>;
     fn products<C: Physical>(c: &mut C, a: &[Shares<Self>], b: &[Shares<Self>]) -> Vec<Shares<Self>>;
 }
@@ -75,8 +75,8 @@ impl Lane for u64 {
     fn word(self) -> u64 {
         self
     }
-    fn from_word(w: u64) -> Self {
-        w
+    fn from_word(w: u64) -> Option<Self> {
+        Some(w)
     }
     fn random<C: Physical>(c: &mut C) -> Shares<Self> {
         c.coin_word()
@@ -99,8 +99,8 @@ impl Lane for Fp {
     fn word(self) -> u64 {
         self.value()
     }
-    fn from_word(w: u64) -> Self {
-        Fp::new(w % P)
+    fn from_word(w: u64) -> Option<Self> {
+        Fp::from_canonical(w)
     }
     fn random<C: Physical>(c: &mut C) -> Shares<Self> {
         c.coin_fp()
@@ -122,14 +122,16 @@ fn sub_public<L: Lane>(mut a: Shares<L>, k: L) -> Shares<L> {
     a
 }
 
-/// Open shared values: complete the missing component, then add the three.
-pub(crate) fn open<L: Lane, C: Physical>(c: &mut C, xs: &[Shares<L>]) -> Vec<L> {
+/// Open shared values: complete the missing component, validate canonical encoding, then add the three.
+pub(crate) fn open<L: Lane, C: Physical>(c: &mut C, xs: &[Shares<L>]) -> Result<Vec<L>, Error> {
     let words: Vec<Shares<u64>> = xs.iter().map(|x| Shares(x.0.map(L::word))).collect();
     c.complete(&words)
         .into_iter()
         .map(|w| {
-            let v = w.0.map(L::from_word);
-            v[0].add(v[1]).add(v[2])
+            let v0 = L::from_word(w.0[0]).ok_or(Error::Deviation)?;
+            let v1 = L::from_word(w.0[1]).ok_or(Error::Deviation)?;
+            let v2 = L::from_word(w.0[2]).ok_or(Error::Deviation)?;
+            Ok(v0.add(v1).add(v2))
         })
         .collect()
 }
@@ -174,6 +176,7 @@ fn permutation<C: Physical>(c: &mut C, n: usize) -> Result<Vec<usize>, Error> {
     let coins: Vec<Shares<Fp>> = (0..4).map(|_| c.coin_fp()).collect();
     let opened = open(c, &coins);
     c.compare_views()?;
+    let opened = opened?;
     let mut data = b"dark-coord/buckets/v1".to_vec();
     for v in opened {
         data.extend(v.to_bytes());
@@ -260,6 +263,7 @@ fn verify_chunk<L: Lane, C: Physical>(
     if !skip.drops(Skip::MidViews) {
         c.compare_views()?;
     }
+    let opened = opened?;
     let (clear, opened) = opened.split_at(3 * b);
     let cut_ok = skip.drops(Skip::Cut) || clear.chunks_exact(3).all(|t| t[0].mul(t[1]) == t[2]);
     let mut checks = Vec::with_capacity(n);
@@ -283,6 +287,7 @@ fn verify_chunk<L: Lane, C: Physical>(
     }
     let zeros = open(c, &checks);
     c.compare_views()?;
+    let zeros = zeros?;
     if cut_ok && zeros.iter().all(|v| *v == L::ZERO) {
         Ok(())
     } else {
@@ -291,7 +296,7 @@ fn verify_chunk<L: Lane, C: Physical>(
 }
 
 /// Which verification step is dropped. Outside the tests the only constructor is
-/// [`Checked::new`], with [`Skip::None`]; the other modes exist so the teeth can show what each
+/// [`Checked::new`], with [`Skip::None`]; the other modes exist so the falsifiers can show what each
 /// dropped step lets through.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -454,7 +459,7 @@ impl<C: Physical> Physical for Checked<'_, C> {
         self.flush()?;
         let v = open(self.inner, ws);
         self.views()?;
-        Ok(v)
+        v
     }
     fn coin_fp(&mut self) -> Shares<Fp> {
         self.inner.coin_fp()
@@ -476,7 +481,7 @@ impl<C: Physical> Physical for Checked<'_, C> {
         self.flush()?;
         let v = open(self.inner, xs);
         self.views()?;
-        Ok(v)
+        v
     }
     fn count(&self) -> u64 {
         self.inner.count()
@@ -579,7 +584,7 @@ mod tests {
         assert_eq!(got.unwrap(), (w, f));
     }
 
-    /// Tooth: one custodian's message in one `AND` carries a flipped bit. The checked engine
+    /// Falsifier: one custodian's message in one `AND` carries a flipped bit. The checked engine
     /// refuses before opening; without the product checks the wrong word is opened.
     #[test]
     fn deviating_and_is_caught() {
@@ -592,7 +597,7 @@ mod tests {
         }
     }
 
-    /// Tooth: the deviation is in the triple generation (multiplication number `2 GATES + 5`,
+    /// Falsifier: the deviation is in the triple generation (multiplication number `2 GATES + 5`,
     /// after the circuit's `GATES` word `AND`s and `GATES` `Fp` products, which share the
     /// counter), so the gates are honest and only the triple checks see it: without the bucket
     /// checks the same run opens the right values and passes. The honest run's count shows the
@@ -625,8 +630,19 @@ mod tests {
         let mut engine = Replicated::new(&mut XofRng::from_seed([63; 32]));
         let xs: Vec<Shares<Fp>> = (0..8).map(|_| engine.coin_fp()).collect();
         engine.deviation = Some(Deviation::Open { index: 0, party: 1, delta: 1 });
-        let completed = open(&mut engine, &xs);
+        let completed = open(&mut engine, &xs).unwrap();
         assert_ne!(completed, honest);
+    }
+
+    #[test]
+    fn non_canonical_fp_wire_word_rejected_as_deviation() {
+        // Flipping bit 62 turns a canonical `Fp` word `< P` into `>= P`; `open` must reject
+        // with `Error::Deviation` instead of silently reducing modulo `P`.
+        let mut rng = XofRng::from_seed([64; 32]);
+        let mut engine = Replicated::new(&mut rng);
+        let xs = [engine.coin_fp()];
+        engine.deviation = Some(Deviation::Open { index: 0, party: 1, delta: 1u64 << 62 });
+        assert_eq!(open(&mut engine, &xs), Err(Error::Deviation));
     }
 
     /// One `mul_fp_vec` call of `CHUNK + 1` products is verified as two chunks (three openings
@@ -649,7 +665,7 @@ mod tests {
         assert_eq!(run(Some(d)).0, Err(Error::Deviation));
     }
 
-    /// Tooth of the comparison between the `ρ, σ` openings and the checks: custodian 1 forwards
+    /// Falsifier of the comparison between the `ρ, σ` openings and the checks: custodian 1 forwards
     /// a wrong component in opening 1 (the words' masks; opening 0 is the permutation coins).
     /// With the comparison the run stops there, before opening 2 (the checks, which would carry
     /// `δ b_0`); without it opening 2 happens and only the later comparison refuses the run.
@@ -662,7 +678,7 @@ mod tests {
         assert_eq!((got, opens), (Err(Error::Deviation), 3));
     }
 
-    /// Tooth of the cut and choose: custodian 0 adds the same error to every word `AND` from
+    /// Falsifier of the cut and choose: custodian 0 adds the same error to every word `AND` from
     /// the first, the circuit's gates and all triples alike, so every bucket and every gate check
     /// passes. Only the opened triples refuse it.
     #[test]
@@ -674,7 +690,7 @@ mod tests {
         assert_eq!(opened[0], w[0] ^ (1 << 3));
     }
 
-    /// Tooth: one `Fp` product message offset by one.
+    /// Falsifier: one `Fp` product message offset by one.
     #[test]
     fn deviating_fp_product_is_caught() {
         let d = Some(Deviation::Fp { index: GATES as u64 + 3, party: 2, delta: 1 });
@@ -683,7 +699,7 @@ mod tests {
         assert_eq!(got.unwrap().1[3], f[3] + Fp::ONE);
     }
 
-    /// Tooth of the view comparison: custodian 1 forwards a wrong component in the final
+    /// Falsifier of the view comparison: custodian 1 forwards a wrong component in the final
     /// opening of the `AND` outputs. Every product is honest, so only the comparison of party
     /// 0's received chain with party 2's own chain refuses it; without it party 0 opens a wrong
     /// value.

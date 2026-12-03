@@ -1,5 +1,4 @@
 import Dsig.Piop.Core
-import Dsig.Tooth
 
 /-! # `Dsig.Piop.SparseMvIntPoly` — Multivariate `Int`-Coefficient Polynomial Reflection & Quintic `Ext5`
 

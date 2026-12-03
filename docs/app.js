@@ -156,7 +156,7 @@
   const LAYERS = {
     realcrypto: {
       title: "dsig-realcrypto — zkTLS & WebAuthn Cryptographic Coprocessors",
-      body: "Emits pinned Lean descriptors for SHA-256 single-block compression, AES-128-GCM tag & disclosed plaintext (up to 2^20 blocks), NIST P-256 ECDSA verification, and FIPS 204 ML-DSA-65 (with 8 pinned Keccak-f tables). Commit 3752663 adds compiled descriptor images and staggered joint WHIR openings powering panzk's WebAuthn passkey verifier.",
+      body: "Emits pinned Lean descriptors for SHA-256 single-block compression, AES-128-GCM tag & disclosed plaintext (shipped Rust circuits: blocks in {2, 4, 7} and ctr_blocks in {1, 4}, max 64 B ciphertext; Lean parametric theorem up to 2^20 blocks), NIST P-256 ECDSA verification, and FIPS 204 ML-DSA-65 (with 8 pinned Keccak-f tables). Default linked P-256 uses 400-bit QROM staggered WHIR PairProof (ZKU1), with an explicit classical/heuristic-FS Ring71Tail opt-in (ZKU2).",
       badges: ["Emit/Sha256CompressSound.lean", "Emit/Aes128GcmPtGctr.lean", "Emit/P256EcdsaSound.lean", "Emit/MlDsa65KSound.lean"],
       boundary: "Boundary: P-256 proofs do not re-prove curve order cofactor 1; ML-DSA-65 SampleInBall covers challenges completed within two SHAKE blocks.",
     },

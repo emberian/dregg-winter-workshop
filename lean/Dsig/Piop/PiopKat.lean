@@ -67,7 +67,7 @@ def verdicts : List String := katLines.map (fun l => (runCase l).2.2)
 #guard mismatches.isEmpty
 -- The KAT reaches acceptance and these rejections (not `zeroden`: an honest or tampered proof
 -- reaches the balance check only with true roots, whose denominators vanish only if `alpha` hits a
--- compressed tuple; `balance` itself is checked on a zero root in `PiopSoundBusTeeth`).
+-- compressed tuple; `balance` itself is checked on a zero root in `PiopSoundBusFalsifiers`).
 #guard verdicts.any (·.startsWith "ok")
 #guard verdicts.any (·.startsWith "deferred")
 -- An honest proof with the deferred columns `0.1` and `0.4` accepts with claims on both.

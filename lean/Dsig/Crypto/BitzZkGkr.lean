@@ -1,4 +1,3 @@
-import Dsig.Tooth
 import Dsig.Crypto.ZkSumcheckChar2
 
 /-!
@@ -28,8 +27,8 @@ inhabits `Honest` with the concrete grand-product GKR witness.
 `vanish_bool`: the factor `x (1 + x)` is zero on `{0, 1}` in characteristic 2, so `V'_m = V_m`
 on the cube and every layer relation is unchanged.
 
-Teeth: `tooth_boolean_point_unmasks` (`κ = 0`: `A = V0` for every mask) and
-`tooth_equal_coordinates_leak` (`x*_w = y*_w`: `κ C - A - x*_0 (B - A) = -(V0 + x*_0 (V1 - V0))`
+Falsifiers: `falsifier_boolean_point_unmasks` (`κ = 0`: `A = V0` for every mask) and
+`falsifier_equal_coordinates_leak` (`x*_w = y*_w`: `κ C - A - x*_0 (B - A) = -(V0 + x*_0 (V1 - V0))`
 for every mask, i.e. the triple reveals `V_m~(x*_0, y*)`).
 
 The bad events have probability at most `2 / q` per layer (`y*_t ∈ {0, 1}`) plus `1 / q`
@@ -198,13 +197,13 @@ theorem layer_joint_simulator_bijection (h2 : (2 : F) = 0)
 
 end SingleLayerJoint
 
-#tooth tooth_boolean_point_unmasks :
+theorem falsifier_boolean_point_unmasks :
     ∀ {F : Type} [CommRing F] (yw x0 xw V0 V1 a b c : F),
       (layerTriple 0 yw x0 xw V0 V1 a b c).1 = V0 := by
   intro F _ yw x0 xw V0 V1 a b c
   simp only [layerTriple]; grind
 
-#tooth tooth_equal_coordinates_leak :
+theorem falsifier_equal_coordinates_leak :
     ∀ {F : Type} [CommRing F] (κ y x0 V0 V1 a b c : F),
       κ * (layerTriple κ y x0 y V0 V1 a b c).2.2 - (layerTriple κ y x0 y V0 V1 a b c).1 -
           x0 * ((layerTriple κ y x0 y V0 V1 a b c).2.1 - (layerTriple κ y x0 y V0 V1 a b c).1) =

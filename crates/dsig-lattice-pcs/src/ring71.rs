@@ -803,10 +803,22 @@ pub fn sample_challenge71(tr: &mut Transcript, domain: &[u8], label: &[u8], weig
 /// `|C| = C(70, 28) * C(42, 9) * 2^37 = 2^130.327`, exact `||c||_1 = 46`, `||c||_2^2 = 64`.
 /// - Degree-1 tier fold error: `1 / |C| = 2^-130.33 < 2^-128`.
 /// - Degree-2 quadratic fold error: `2 / |C| = 2^-129.33 < 2^-128`.
+///
+/// NOTE: `CHAL71_L1 = 46` is the cyclic (`X^71 - 1`) `l_1` norm of `c`, NOT the power-basis
+/// `l_2 -> l_2` operator norm modulo `Phi_71(X) = 1 + X + ... + X^70`. For all `Phi_71` `l_2`
+/// norm bounds use [`CHAL71_OP2_CEIL`].
 pub const CHAL71_T1: usize = 28;
 pub const CHAL71_T2: usize = 9;
 pub const CHAL71_L1: u64 = (CHAL71_T1 + 2 * CHAL71_T2) as u64;
 pub const CHAL71_L2_SQ: u64 = (CHAL71_T1 + 4 * CHAL71_T2) as u64;
+/// Proven worst-case `l_2 -> l_2` operator-norm ceiling for power-basis multiplication by any
+/// `c in C_{28, 9}` in `Z[X] / Phi_71(X)`:
+/// reducing `h = c * u (mod X^71 - 1)` by `Phi_71` gives `w_i = h_i - h_70` (`0 <= i < 70`), so
+/// `||w||_2 <= ||h_{0..69}||_2 + sqrt(70) * |h_70| <= (||c||_1 + sqrt(70) * ||c||_2) * ||u||_2`
+/// `= (46 + 8 * sqrt(70)) * ||u||_2 <= 112.933 * ||u||_2 < 113 * ||u||_2`
+/// (in exact integers: `70 * 64 = 4480 <= 4489 = 67^2`, giving `46 + 67 = 113`; mechanized in
+/// `Dsig.Crypto.OuterLabSound.mulPhi71_sq_le_113`).
+pub const CHAL71_OP2_CEIL: u64 = 113;
 
 /// Sample uniformly from `C_{28, 9}` (`28` entries in `{-1, +1}`, `9` entries in `{-2, +2}`).
 pub fn sample_chal71_28_9(tr: &mut Transcript, domain: &[u8], label: &[u8]) -> Ring71Coeff {
@@ -1275,6 +1287,38 @@ mod tests {
             let mut g_full = [Fp::ZERO; DEG71];
             g_full[..3].copy_from_slice(&g);
             assert_eq!(mul_deg2_71(&c, &g), c.mul_schoolbook(&Ring71Coeff(g_full)));
+        }
+    }
+
+    #[test]
+    fn phi71_operator_norm_exceeds_l1_and_respects_op2_ceil() {
+        // Exact integer proof check: 70 * ||c||_2^2 = 4480 <= 67^2, and 46 + 67 = 113.
+        let red_ceil = CHAL71_OP2_CEIL - CHAL71_L1;
+        assert_eq!(CHAL71_OP2_CEIL, 113);
+        assert!(DEG71 as u64 * CHAL71_L2_SQ <= red_ceil * red_ceil);
+
+        // For every random c in C_{28, 9}, aligning u_j = c_{70 - j} (j = 1..69) maximizes h_70,
+        // demonstrating ||c * u mod Phi_71||_2 > 46 * ||u||_2 while strictly <= 113 * ||u||_2.
+        let mut tr = Transcript::new(b"phi71-op2-test");
+        for i in 0..32u32 {
+            let c = sample_chal71_28_9(&mut tr, b"chal", &i.to_le_bytes());
+            let cs = c.centered();
+            let mut us = [0i64; DEG71];
+            for j in 1..DEG71 {
+                us[j] = cs[IDX71 - 1 - j];
+            }
+            let u = Ring71Coeff::from_signed(&us);
+            let prod = c.mul(&u).centered();
+            let u_sq: u128 = us.iter().map(|&v| (v * v) as u128).sum();
+            let p_sq: u128 = prod.iter().map(|&v| (v as i128 * v as i128) as u128).sum();
+            assert!(
+                p_sq > (CHAL71_L1 as u128) * (CHAL71_L1 as u128) * u_sq,
+                "expected Phi_71 reduction to exceed cyclic L1=46 bound on challenge {i}"
+            );
+            assert!(
+                p_sq <= (CHAL71_OP2_CEIL as u128) * (CHAL71_OP2_CEIL as u128) * u_sq,
+                "Phi_71 product exceeded proven operator-norm ceiling 113 on challenge {i}"
+            );
         }
     }
 }

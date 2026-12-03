@@ -8,7 +8,7 @@ import Dsig.Tactics.FieldAlg
 Unifies all 7 emitted `.dsig.cbor` descriptors (`dfa_routing`, `kripke_box`, `kripke_mu`,
 `detvpa_json`, `umem_rw`, `treeaut_bool`, `keccak_calls`) on the single `0x21`-pinned
 `CanonicalDescriptor` spine and proves kernel-checked `Sat → Spec` soundness theorems
-(`0 sorry`, `0 native_decide`, `0 axiom`) + real descriptor-mutation refutations (`#tooth`)
+(`0 sorry`, `0 native_decide`, `0 axiom`) + real descriptor-mutation refutations (`theorem`)
 across every parametric constraint generator (`FinDfa`, `Kripke` `□/◇`, `μ` rank descent,
 `DetVpa` call-epoch stack, `UMem` read-write consistency, `HedgeTreeAut`, `Keccak`,
 `DcborTreeAut`, and `Policy` Datalog).
@@ -704,7 +704,7 @@ def mutantUnpinnedIsLastDfaDescriptor : CanonicalDescriptor :=
       else t
     polyGates := mkBoolGate "is_last_bool" "step" "is_last" :: base.polyGates }
 
-#tooth tooth_unpinned_is_last_accepts_rejected_word :
+theorem falsifier_unpinned_is_last_accepts_rejected_word :
     let rejectedWord : List Nat := [0, 0, 0, 0]
     let forgedWit : TableAssignment := fun tbl col r =>
       if tbl == "step" && col == "is_last" then Fp61.ofNat 0
@@ -1103,12 +1103,12 @@ def mutantUnboundOutDegKripkeDescriptor : CanonicalDescriptor :=
   let base := compileKripkeBoxDiamondDescriptor 1 1 1
   { base with logupPulls := base.logupPulls.filter (fun p => p.name != "box_degree") }
 
-/-- `#tooth` (`tooth_kripke_unbound_outdeg_omits_world`):
+/-- `theorem` (`falsifier_kripke_unbound_outdeg_omits_world`):
     Frame of 2 worlds `{0, 1}` with single live edge `0 → 1`, where `p(1) = 0` (`□ p` is FALSE at `0`!):
     1. Dropping `"box_degree"` allows the cheating prover to set `active := 0` (omitting `0 → 1`)
        and verify `claim_box(0) = 1`!
     2. Our real `compileKripkeBoxDiamondDescriptor 1 1 1` **REJECTS EVERY WITNESS**! -/
-#tooth tooth_kripke_unbound_outdeg_omits_world :
+theorem falsifier_kripke_unbound_outdeg_omits_world :
     let pub : TableAssignment := fun tbl col r =>
       if tbl == "world" then
         if r == 0 && (col == "out_deg" || col == "claim_box") then Fp61.ofNat 1
@@ -1461,11 +1461,11 @@ private theorem kripkeMu_unreachable_claim_rejected (pub : TableAssignment)
   rw [hUnreach] at hReach
   cases hReach
 
-/-- `#tooth` (`tooth_mu_without_descent_accepts_cycle`):
+/-- `theorem` (`falsifier_mu_without_descent_accepts_cycle`):
     2-world cycle `0 ↔ 1` with `p(0) = 0, p(1) = 0` (`μ X. (p ∨ ◇ X)` is empty!):
     1. Dropping `"descent"` allows `0` and `1` to mutually support each other (`x = [1, 1]`)!
     2. Our real `compileMuRankDescentDescriptor 1 1 1` **REJECTS EVERY WITNESS**! -/
-#tooth tooth_mu_without_descent_accepts_cycle :
+theorem falsifier_mu_without_descent_accepts_cycle :
     let pub : TableAssignment := fun tbl col r =>
       if tbl == "world" && r == 0 && col == "claim" then Fp61.ofNat 1
       else if tbl == "rel" then
@@ -1839,12 +1839,12 @@ theorem compileDetVpaDescriptor_sound (S : DetVpaConfinementSpec) (hWF : S.WF)
 def mutantNoMateOrderVpaDescriptor : CanonicalDescriptor :=
   { (compileDetVpaDescriptor jsonRedactionVpaSpec 2 6 2) with beforeBounds := [] }
 
-/-- `#tooth` (`tooth_detvpa_without_mate_order_crosses_frames`):
+/-- `theorem` (`falsifier_detvpa_without_mate_order_crosses_frames`):
     Input `"[}{]"` (`[3, 2, 1, 4]`): `[` at `0`, `}` at `1`, `{` at `2`, `]` at `3`:
     1. Dropping `"mate_order"` allows `}` at `1` to claim future mate `2` (`{`) and `]` at `3` to
        claim mate `0` (`[`), verifying a malformed JSON bracket stream!
     2. Our real `compileDetVpaDescriptor jsonRedactionVpaSpec 2 6 2` **REJECTS EVERY WITNESS**! -/
-#tooth tooth_detvpa_without_mate_order_crosses_frames :
+theorem falsifier_detvpa_without_mate_order_crosses_frames :
     let crossedChars : List Nat := [3, 2, 1, 4]
     let pub : TableAssignment := fun tbl col r =>
       if tbl == "tok" && col == "pub_ch" then Fp61.ofNat (crossedChars[r]?.getD 0)
@@ -2495,10 +2495,10 @@ def timeTravelUmemWit : TableAssignment :=
       if r == 0 then Fp61.ofNat 2 else Fp61.ofNat 0
     else Fp61.ofNat 0
 
-/-- `#tooth` (`tooth_untied_umem_clk_allows_timetravel`):
+/-- `theorem` (`falsifier_untied_umem_clk_allows_timetravel`):
     1. Without `"clk_step_bind"`, step `0` (a READ) reads `42` from step `1`'s future WRITE;
     2. Under our real `umemRwDescriptor`, **NO witness `anyWit`** can claim `read_val(0) ≠ 0`! -/
-#tooth tooth_untied_umem_clk_allows_timetravel :
+theorem falsifier_untied_umem_clk_allows_timetravel :
     descriptorSat mutantUntiedClkUmemDescriptor timeTravelUmemPub timeTravelUmemWit = true ∧
     descriptorSat umemRwDescriptor timeTravelUmemPub timeTravelUmemWit = false ∧
     (∀ anyWit : TableAssignment,
@@ -3224,7 +3224,7 @@ def treeAutAndFalseForgedWit : TableAssignment := fun tbl col r =>
 
 /-- The hypotheses of `compileHedgeTreeAutDescriptor_tree_sound` are jointly satisfiable:
     `AND(TRUE)` is embedded, evaluates to `1`, and has a satisfying witness. -/
-#tooth tooth_treeaut_embedded_true_tree_accepts :
+theorem falsifier_treeaut_embedded_true_tree_accepts :
     let tree : OrderedTree := .mk 0 1 [.mk 1 3 []]
     TreeEmbeddedIn boolHedgeTreeAutSpec 1 1 (treeAutAndLeafPub 3) tree ∧
     evalHedgeTree boolHedgeTreeAutSpec tree = 1 ∧
@@ -3232,13 +3232,13 @@ def treeAutAndFalseForgedWit : TableAssignment := fun tbl col r =>
       (treeAutAndLeafPub 3) treeAutAndTrueWit = true := by
   exact ⟨treeAutAndLeaf_embedded 3 (by decide), by decide, by decide⟩
 
-/-- `#tooth` (`tooth_treeaut_unbound_child_label_forges`): the embedded tree `AND(FALSE)` evaluates
+/-- `theorem` (`falsifier_treeaut_unbound_child_label_forges`): the embedded tree `AND(FALSE)` evaluates
     to `0`.
     1. Dropping `"child_label"` lets `treeAutAndFalseForgedWit` through (`hstep` reads `lab = 1`
        while the child produced `q = 0`).
     2. Under the real descriptor no witness satisfies `Sat`, by
        `compileHedgeTreeAutDescriptor_tree_sound`. -/
-#tooth tooth_treeaut_unbound_child_label_forges :
+theorem falsifier_treeaut_unbound_child_label_forges :
     let tree : OrderedTree := .mk 0 1 [.mk 1 4 []]
     TreeEmbeddedIn boolHedgeTreeAutSpec 1 1 (treeAutAndLeafPub 4) tree ∧
     evalHedgeTree boolHedgeTreeAutSpec tree = 0 ∧
@@ -3303,7 +3303,7 @@ theorem compileKeccakCallsDescriptor_sound (logRows : Nat)
     beq_iff_eq.mp (List.all_eq_true.mp hg' r (List.mem_range.mpr hr))
   exact fp61_bool_of_mul_sub_one h0
 
-#tooth tooth_keccak_missing_bool_allows_nonbit :
+theorem falsifier_keccak_missing_bool_allows_nonbit :
     let d := compileKeccakCallsDescriptor 2 ["kin", "kout"] []
     let mutant := { d with polyGates := d.polyGates.filter (fun g => g.name != "kin_bool") }
     let nonBitWit : TableAssignment := fun tbl col r =>
@@ -3349,10 +3349,10 @@ def forgedCborWireWit : TableAssignment := fun tbl col r =>
     Fp61.ofNat (if r == 1 then 2 else if r == 2 || r == 3 || r == 4 || r == 5 then 1 else 0)
   else Fp61.ofNat 0
 
-/-- `#tooth` (`tooth_cbor_treeaut_unbound_wires_forges`): the automaton rejects `forgedCborPacket`;
+/-- `theorem` (`falsifier_cbor_treeaut_unbound_wires_forges`): the automaton rejects `forgedCborPacket`;
     without `"tree_wires"` the forged witness is accepted for that packet's public input; with the
     real descriptor no witness is. -/
-#tooth tooth_cbor_treeaut_unbound_wires_forges :
+theorem falsifier_cbor_treeaut_unbound_wires_forges :
     let pub := cborTreePub sampleCborPacketAut 3 forgedCborPacket
     acceptsCbor sampleCborPacketAut forgedCborPacket = false ∧
     descriptorSat mutantUnboundWiresCborTreeDescriptor pub forgedCborWireWit = true ∧
@@ -3378,7 +3378,7 @@ def mutantNoViolGatePolicyDescriptor (ps : List Policy) (logRows : Nat) : Canoni
   let base := compilePolicyDescriptor ps logRows
   { base with polyGates := base.polyGates.filter (fun g => g.name != "stratum2_no_viol") }
 
-#tooth tooth_policy_missing_no_viol_accepts_violation :
+theorem falsifier_policy_missing_no_viol_accepts_violation :
     let ps : List Policy := [.forbidRuleZero "sudo", .requireBudgetLe "gas" 100]
     let edbBad : PolicyEnv := {
       present := fun _ => true, matched := fun _ => true,

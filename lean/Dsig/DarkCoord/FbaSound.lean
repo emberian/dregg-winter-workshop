@@ -11,7 +11,7 @@ parameters, `d`, and the last order's outputs.
 
 `tailR_sound`: what a satisfying tail assignment means for interface values in range (both
 filled sums are the volume, `min(supply, demand)` is the volume, no slope at `d`, `d` is the first
-such tick, a positive volume exceeds the supply below the public tick). Its teeth are the Rust
+such tick, a positive volume exceeds the supply below the public tick). Its falsifiers are the Rust
 forged-clearing tests over the composed tape (`dark_fba::tests::residual_trust_forged_clearing_*`,
 `order_outputs_and_note_bits_bind`).
 

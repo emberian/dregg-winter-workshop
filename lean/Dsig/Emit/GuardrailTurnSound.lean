@@ -566,7 +566,7 @@ theorem guardrailTurn_step {pub w : TableAssignment} {tool : Nat}
   have hαS : pubNat pub "alpha_s" ≤ 65536 := by have := hP.2.2.2.1; simp [decodePolicy] at this; omega
   exact turnRel_sound _ _ _ _ _ _ _ hP hS hscore hcost (guardrailTurn_sound hαF hαS htool h)
 
-/-! ## Teeth
+/-! ## Falsifiers
 
 The numbers are those of the unit-test fixture in `guardrail_envelope.rs`: `alpha_f = 26214`, a
 fast average of `30000` and a score of `40000`, for which `ewmaNext 26214 30000 40000 = 33999`. -/
@@ -591,7 +591,7 @@ theorem group_bounds {pub w : TableAssignment} (h : Sat D pub w) {pfx : String} 
 example : ewmaNext 26214 30000 40000 = 33999 := by decide
 
 /-- No satisfying assignment commits a fast average one below the specified `33999`. -/
-theorem tooth_shaved_fast_average_rejected {pub w : TableAssignment}
+theorem falsifier_shaved_fast_average_rejected {pub w : TableAssignment}
     (hα : pub "turn" "alpha_f" 0 = Fp61.ofNat 26214) (hs : pub "turn" "score" 0 = Fp61.ofNat 40000)
     (he : w "turn" "ef" 0 = Fp61.ofNat 30000) (hn : w "turn" "ef_n" 0 = Fp61.ofNat 33998) :
     ¬ Sat guardrailTurnDescriptor pub w := by
@@ -607,7 +607,7 @@ theorem tooth_shaved_fast_average_rejected {pub w : TableAssignment}
 
 /-- A call that drives the fast average to its threshold has no satisfying assignment, whatever
 the committed new average and bits. -/
-theorem tooth_threshold_crossing_rejected {pub w : TableAssignment}
+theorem falsifier_threshold_crossing_rejected {pub w : TableAssignment}
     (hα : pub "turn" "alpha_f" 0 = Fp61.ofNat 26214) (hs : pub "turn" "score" 0 = Fp61.ofNat 40000)
     (hτ : pub "turn" "tau_f" 0 = Fp61.ofNat 33999) (he : w "turn" "ef" 0 = Fp61.ofNat 30000) :
     ¬ Sat guardrailTurnDescriptor pub w := by

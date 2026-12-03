@@ -1,5 +1,5 @@
 /-
-# `Dsig.Piop.PiopSoundBusTeeth` — `piop_sound`'s hypotheses on a bus, and the bus teeth
+# `Dsig.Piop.PiopSoundBusFalsifiers` — `piop_sound`'s hypotheses on a bus, and the bus falsifiers
 
 A one-pull descriptor (`toyBus`): table `s` with a committed column `x` on two rows, table `r`
 with the preprocessed index `v` and a committed multiplicity `m`, and the LogUp pull
@@ -10,17 +10,17 @@ with the preprocessed index `v` and a committed multiplicity `m`, and the LogUp 
 * `toyBus_honest_runGood`: the honest prover's run on the satisfying tables is counted by
   `piop_sound` (it accepts and every claim holds), so the counted event is inhabited.
 * `toyBus_piopErr`: the error numerator is `9`.
-* `tooth_gkr_leaf`: on the unsatisfying tables, a prover whose top messages give balanced
+* `falsifier_gkr_leaf`: on the unsatisfying tables, a prover whose top messages give balanced
   roots `(0, 1)` and whose claims are true passes a verifier without the GKR leaf check; the
   real verifier rejects it at the leaf check of table `s`. This is the check `gkrV_sound`'s
   conclusion depends on.
-* `tooth_balance`: on the unsatisfying tables, the honest GKR (true roots, true claims) passes a
+* `falsifier_balance`: on the unsatisfying tables, the honest GKR (true roots, true claims) passes a
   verifier without the balance check; the real verifier rejects it as unbalanced. This is the
   event `logup_count` bounds.
 * `balance_zero_root`: the balance check's zero-denominator branch on a zero root.
 -/
 import Dsig.Piop.PiopSoundSat
-import Dsig.Piop.PiopSoundTeeth
+import Dsig.Piop.PiopSoundFalsifiers
 
 namespace Dsig.Piop.Verifier
 
@@ -132,10 +132,10 @@ def accGood (r : Except Err (List (Claim Fp61))) (C : TableAssignment) : Bool :=
   | .ok cls => decide (ClaimsOk id toyBus (colX []) C [] cls)
   | .error _ => false
 
-/-- **GKR leaf tooth.** Top messages `[0, 0, 1, 1]` give each table the root `(0, 1)`, which
+/-- **GKR leaf falsifier.** Top messages `[0, 0, 1, 1]` give each table the root `(0, 1)`, which
 balance; the claims are the true evaluations. Without the leaf check the verifier accepts on
 the unsatisfying tables; with it, it rejects at table `s`. -/
-theorem tooth_gkr_leaf :
+theorem falsifier_gkr_leaf :
     accGood (verifyWith id (interactive (fakeTopP [0, 1] [1, 0] [zero, zero, one, one]
         [zero, zero, one, one])) (gkrVNoLeaf id (interactive (fakeTopP [0, 1] [1, 0]
         [zero, zero, one, one] [zero, zero, one, one]))) true toyBus (colX []) [] ⟨[], busU, 0⟩)
@@ -146,9 +146,9 @@ theorem tooth_gkr_leaf :
       | _ => false) = true := by
   constructor <;> decide +kernel
 
-/-- **Balance tooth.** The honest GKR on the unsatisfying tables (true roots, true claims)
+/-- **Balance falsifier.** The honest GKR on the unsatisfying tables (true roots, true claims)
 passes the verifier without the balance check; the real verifier rejects it as unbalanced. -/
-theorem tooth_balance :
+theorem falsifier_balance :
     accGood (verifyWith id (interactive (busP [0, 1] [1, 0]))
         (gkrV id (interactive (busP [0, 1] [1, 0]))) false toyBus (colX []) [] ⟨[], busU, 0⟩)
       (asg [0, 1] [1, 0]) = true ∧
