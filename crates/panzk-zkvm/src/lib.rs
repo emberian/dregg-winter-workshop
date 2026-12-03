@@ -68,6 +68,7 @@ pub mod app_glue;
 pub mod bundle;
 pub mod program;
 pub mod target_a;
+pub mod zero_copy_parser;
 pub mod zk;
 
 use program::*;
