@@ -2414,10 +2414,121 @@ theorem tmTyMatchE_sound :
   | .mk 0 (.abs ..), .mk 0 (.bvar ..), _, _, h
   | .mk 0 (.abs ..), .mk 0 (.app ..), _, _, h => by simp [tmTyMatchE] at h
 
+/-- Match an erased/forgotten pattern term `pat` against an un-erased target term `tgt`
+without eagerly walking `tgt` via `eraseTm` (short-circuiting on the first structural mismatch
+so `isStdBaseAxF` runs in `O(|pat|)` even on large DAG terms). -/
+def tmTyMatchF : Term → Term → List (String × HolType) → Option (List (String × HolType))
+  | .mk 0 (.const n .undef pty), .mk _ (.const n' .undef tty), acc =>
+    if n == n' then tyMatchE pty (eraseTy tty) acc else none
+  | .mk 0 (.fvar n pty), .mk _ (.fvar n' tty), acc =>
+    if n == n' then tyMatchE pty (eraseTy tty) acc else none
+  | .mk 0 (.bvar i pty), .mk _ (.bvar i' tty), acc =>
+    if i == i' then tyMatchE pty (eraseTy tty) acc else none
+  | .mk 0 (.app pf pa pty), .mk _ (.app tf ta tty), acc =>
+    match tmTyMatchF pf tf acc with
+    | some acc1 =>
+      match tmTyMatchF pa ta acc1 with
+      | some acc2 => tyMatchE pty (eraseTy tty) acc2
+      | none => none
+    | none => none
+  | .mk 0 (.abs pb px pty), .mk _ (.abs tb tx tty), acc =>
+    match tyMatchE pb (eraseTy tb) acc with
+    | some acc1 =>
+      match tmTyMatchF px tx acc1 with
+      | some acc2 => tyMatchE pty (eraseTy tty) acc2
+      | none => none
+    | none => none
+  | _, _, _ => none
+
+theorem tmTyMatchF_sound :
+    (pat tgt : Term) → (acc σ : List (String × HolType)) →
+    tmTyMatchF pat tgt acc = some σ →
+    Extends acc σ ∧ ∀ σ', Extends σ σ' → tmTySubst (substOf σ') pat = eraseTm tgt
+  | .mk 0 (.const n .undef pty), .mk _ (.const n' .undef tty), acc, σ, h => by
+    simp only [tmTyMatchF] at h
+    split at h
+    · rename_i hn
+      have hn' := eq_of_beq hn; subst hn'
+      obtain ⟨hExt, hSub⟩ := tyMatchE_sound pty (eraseTy tty) acc σ h
+      exact ⟨hExt, fun σ' h' => by simp only [tmTySubst, eraseTm, eraseTKind, eraseCProv, hSub σ' h']⟩
+    · cases h
+  | .mk 0 (.fvar n pty), .mk _ (.fvar n' tty), acc, σ, h => by
+    simp only [tmTyMatchF] at h
+    split at h
+    · rename_i hn
+      have hn' := eq_of_beq hn; subst hn'
+      obtain ⟨hExt, hSub⟩ := tyMatchE_sound pty (eraseTy tty) acc σ h
+      exact ⟨hExt, fun σ' h' => by simp only [tmTySubst, eraseTm, eraseTKind, hSub σ' h']⟩
+    · cases h
+  | .mk 0 (.bvar i pty), .mk _ (.bvar i' tty), acc, σ, h => by
+    simp only [tmTyMatchF] at h
+    split at h
+    · rename_i hi
+      have hi' := eq_of_beq hi; subst hi'
+      obtain ⟨hExt, hSub⟩ := tyMatchE_sound pty (eraseTy tty) acc σ h
+      exact ⟨hExt, fun σ' h' => by simp only [tmTySubst, eraseTm, eraseTKind, hSub σ' h']⟩
+    · cases h
+  | .mk 0 (.app pf pa pty), .mk _ (.app tf ta tty), acc, σ, h => by
+    simp only [tmTyMatchF] at h
+    cases h1 : tmTyMatchF pf tf acc with
+    | none => simp only [h1] at h; cases h
+    | some acc1 =>
+      simp only [h1] at h
+      obtain ⟨hExt1, hSub1⟩ := tmTyMatchF_sound pf tf acc acc1 h1
+      cases h2 : tmTyMatchF pa ta acc1 with
+      | none => simp only [h2] at h; cases h
+      | some acc2 =>
+        simp only [h2] at h
+        obtain ⟨hExt2, hSub2⟩ := tmTyMatchF_sound pa ta acc1 acc2 h2
+        obtain ⟨hExt3, hSub3⟩ := tyMatchE_sound pty (eraseTy tty) acc2 σ h
+        exact ⟨hExt1.trans (hExt2.trans hExt3), fun σ' h' => by
+          simp only [tmTySubst, eraseTm, eraseTKind, hSub1 σ' (hExt2.trans (hExt3.trans h')),
+            hSub2 σ' (hExt3.trans h'), hSub3 σ' h']⟩
+  | .mk 0 (.abs pb px pty), .mk _ (.abs tb tx tty), acc, σ, h => by
+    simp only [tmTyMatchF] at h
+    cases h1 : tyMatchE pb (eraseTy tb) acc with
+    | none => simp only [h1] at h; cases h
+    | some acc1 =>
+      simp only [h1] at h
+      obtain ⟨hExt1, hSub1⟩ := tyMatchE_sound pb (eraseTy tb) acc acc1 h1
+      cases h2 : tmTyMatchF px tx acc1 with
+      | none => simp only [h2] at h; cases h
+      | some acc2 =>
+        simp only [h2] at h
+        obtain ⟨hExt2, hSub2⟩ := tmTyMatchF_sound px tx acc1 acc2 h2
+        obtain ⟨hExt3, hSub3⟩ := tyMatchE_sound pty (eraseTy tty) acc2 σ h
+        exact ⟨hExt1.trans (hExt2.trans hExt3), fun σ' h' => by
+          simp only [tmTySubst, eraseTm, eraseTKind, hSub1 σ' (hExt2.trans (hExt3.trans h')),
+            hSub2 σ' (hExt3.trans h'), hSub3 σ' h']⟩
+  | .mk (_ + 1) _, _, _, _, h
+  | .mk 0 (.const _ (.def _) _), _, _, _, h | .mk 0 (.const _ (.abs _ _) _), _, _, _, h
+  | .mk 0 (.const _ (.rep _ _) _), _, _, _, h | _, .mk _ (.const _ (.def _) _), _, _, h
+  | _, .mk _ (.const _ (.abs _ _) _), _, _, h | _, .mk _ (.const _ (.rep _ _) _), _, _, h
+  | .mk 0 (.const _ .undef _), .mk _ (.fvar ..), _, _, h
+  | .mk 0 (.const _ .undef _), .mk _ (.bvar ..), _, _, h
+  | .mk 0 (.const _ .undef _), .mk _ (.app ..), _, _, h
+  | .mk 0 (.const _ .undef _), .mk _ (.abs ..), _, _, h
+  | .mk 0 (.fvar ..), .mk _ (.const _ .undef _), _, _, h
+  | .mk 0 (.fvar ..), .mk _ (.bvar ..), _, _, h
+  | .mk 0 (.fvar ..), .mk _ (.app ..), _, _, h
+  | .mk 0 (.fvar ..), .mk _ (.abs ..), _, _, h
+  | .mk 0 (.bvar ..), .mk _ (.const _ .undef _), _, _, h
+  | .mk 0 (.bvar ..), .mk _ (.fvar ..), _, _, h
+  | .mk 0 (.bvar ..), .mk _ (.app ..), _, _, h
+  | .mk 0 (.bvar ..), .mk _ (.abs ..), _, _, h
+  | .mk 0 (.app ..), .mk _ (.const _ .undef _), _, _, h
+  | .mk 0 (.app ..), .mk _ (.fvar ..), _, _, h
+  | .mk 0 (.app ..), .mk _ (.bvar ..), _, _, h
+  | .mk 0 (.app ..), .mk _ (.abs ..), _, _, h
+  | .mk 0 (.abs ..), .mk _ (.const _ .undef _), _, _, h
+  | .mk 0 (.abs ..), .mk _ (.fvar ..), _, _, h
+  | .mk 0 (.abs ..), .mk _ (.bvar ..), _, _, h
+  | .mk 0 (.abs ..), .mk _ (.app ..), _, _, h => by simp [tmTyMatchF] at h
+
 /-- Decide whether an open axiom `a` is a (possibly type-instantiated, possibly weakened) instance
 of one of the 23 `StdBase`-verified axioms (`stdBaseAllAxioms`). -/
 def isStdBaseAxF (a : XFAx) : Bool :=
-  stdBaseAllAxioms.any fun b => (tmTyMatchE b (eraseTm a.c) []).isSome
+  stdBaseAllAxioms.any fun b => (tmTyMatchF b a.c []).isSome
 
 /-- Filter `u` down to ONLY the genuinely non-`StdBase` residual open axioms (discharging every
 `bool_defs` and `stdBaseExtraAxioms` instance whenever `noBaseRedefB Dx = true`). -/
@@ -2484,7 +2595,7 @@ theorem linkFastSem_residual_sound {arts : List (String × Report)}
             have haok := (hokl y hy).2.2.2.2.2.2.1 a hay
             simp only [isStdBaseAxF, List.any_eq_true, Option.isSome_iff_exists] at hstd
             obtain ⟨b, hbm, σ, hσ⟩ := hstd
-            have hsub := (tmTyMatchE_sound b (eraseTm a.c) [] σ hσ).2 σ (Extends.refl σ)
+            have hsub := (tmTyMatchF_sound b a.c [] σ hσ).2 σ (Extends.refl σ)
             have hSatB := sat_mem (stdBaseAllAxioms_sat_linkModel hwf (noBaseRedefB_sound _ hnb) V)
               (List.mem_map_of_mem (f := fun x => (([] : List Term), x)) hbm)
             have hStdM := stdBase_linkModel hwf (noBaseRedefB_sound _ hnb) V

@@ -1,4 +1,6 @@
 theory	tree	path	lines	sha256	theory_id
+min	prelude	gen_prelude.py:min.ot.art	104	a5d6e96e021529647a684aad5d94175192430e9e296e39b3a8c8aab777f87af8	opentheory-v6-min-prelude
+bool	prelude	gen_prelude.py:bool.ot.art	823381	7f00145a96caa6d856237e00f71db02fe0caeb33d8149962eb88e7bb4e765b53	opentheory-v6-bool-prelude
 marker	src	marker/marker.ot.art	7758	c9828c27101d587fcc6e6c9c9c648aa762f3129945c19e07b3d57a2a9dafe4c0	8ebbaaf7e509c78c39d5b717469c83a59bd90ec4
 num	src	num/theories/num.ot.art	5272	73e72716a6e42fd58a9dec76179f53f9ffebe17ae10846b7ec7970f9f3b6749f	c8a705709207ca802fe5ed2c774f37a0bee12127
 normalForms	src	metis/normalForms.ot.art	7852	d08ebec83f54cb1c1accdf282d671ffd027634a1c723f125f3eadc7f71964355	b542ffdb1c540ed2bf123eb6c253c191244bdf22
