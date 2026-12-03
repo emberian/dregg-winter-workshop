@@ -10,7 +10,7 @@ commits the bits of a quotient `q` and of a slack `z` with
 
 over `ℤ`, each checked limb-wise with committed carry bits (`Gadgets.slot_sound`). The second
 identity is the range check `r < m`; without it `r + m` with `q - 1` is accepted
-(`tooth_modmul_range_dropped`).
+(`falsifier_modmul_range_dropped`).
 
 `modmul_sound`: a satisfying assignment whose public columns hold the digits of `a`, `b`, `r`
 has `r = a · b mod m`.
@@ -401,7 +401,7 @@ theorem p256Modmul_sound (pub w : TableAssignment) (h : Sat p256ModmulDescriptor
     r = a * b % [p256P, p256N].getD row 0 :=
   p256ModmulCfg.sound p256ModmulCfg_wellFormed pub w h row hrow a b r ha hb hr hpa hpb hpr
 
-/-! ## Teeth, on 4-bit operands modulo 13 and 11 -/
+/-! ## Falsifiers, on 4-bit operands modulo 13 and 11 -/
 
 def toyModmulCfg : MMCfg :=
   { cfg := { W := 2, g := 2 }, L := 2, Lq := 2, cbMul := 4, cbRng := 2, logRows := 1, moduli := [13, 11] }
@@ -422,7 +422,7 @@ def forgedRangeWit : TableAssignment :=
 
 /-- Without `r + z + 1 = m` the remainder `r + m` with quotient `q - 1` is accepted; the full
 descriptor rejects it (and by `MMCfg.sound` every assignment with these public columns). -/
-#tooth tooth_modmul_range_dropped :
+theorem falsifier_modmul_range_dropped :
     Sat (modmulNoRangeDescriptor toyModmulCfg) forgedRangePub forgedRangeWit ∧
       ¬ Sat (modmulDescriptor toyModmulCfg) forgedRangePub forgedRangeWit ∧
       3 * 9 % 13 ≠ 14 :=
@@ -444,7 +444,7 @@ def forgedBoolWit : TableAssignment :=
     ("z_l0", 2, 2), ("z_l1", 2, 2), ("z_b1", 1, 1), ("z_b3", 1, 1)]
 
 /-- Without booleanity a quotient "bit" is any field element and a false product is accepted. -/
-#tooth tooth_modmul_bool_dropped :
+theorem falsifier_modmul_bool_dropped :
     Sat (modmulNoBoolDescriptor toyModmulCfg) forgedBoolPub forgedBoolWit ∧
       ¬ Sat (modmulDescriptor toyModmulCfg) forgedBoolPub forgedBoolWit ∧
       3 * 9 % 13 ≠ 2 :=

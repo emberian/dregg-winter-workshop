@@ -1,6 +1,5 @@
 import Dsig.Emit.DatalogDescriptor
 import Dsig.Ir.LogUpBridge
-import Dsig.Tooth
 
 /-! # Soundness of the `datalog` descriptor generator
 
@@ -14,8 +13,8 @@ range-checked `rank` that every row with `hr ≠ 0` holds a derivable fact: an E
 fact; a rule row holds the rule's head under its variables, and each body slot is pulled from a
 row of strictly smaller rank whose `hr` is the body relation (`≥ 1`).
 
-Teeth: `tooth_datalog_drop_lt` (without the `lt*` bounds a fact derives itself) and
-`tooth_datalog_drop_act` (without `act` an inactive row asserts any fact). -/
+Falsifiers: `falsifier_datalog_drop_lt` (without the `lt*` bounds a fact derives itself) and
+`falsifier_datalog_drop_act` (without `act` an inactive row asserts any fact). -/
 namespace Dsig.Emit.Datalog.Sound
 
 open Dsig.Piop Dsig.Ir Dsig.Datalog.Positive Dsig.Emit.Datalog
@@ -647,9 +646,9 @@ theorem pathCircuit_sound (pub w : TableAssignment) (h : Sat (compileDatalogDesc
     Derives pathCircuit.prog (edbFacts pathCircuit pub) (goalFact pathCircuit pub) :=
   compileDatalogDescriptor_sound pathCircuit rfl pub w h
 
-/-! ### Teeth
+/-! ### Falsifiers
 
-`p(x) :- p(x).` over an empty EDB derives nothing (`selfLoop_underivable`). Each tooth gives an
+`p(x) :- p(x).` over an empty EDB derives nothing (`selfLoop_underivable`). Each falsifier gives an
 assignment that a descriptor missing one check accepts and the real descriptor rejects; both
 checks are kernel evaluations of `checkSatBool`. -/
 
@@ -703,14 +702,14 @@ private theorem forged {pub w : FinAssign} (hp : edbFacts selfLoopCircuit pub.to
   exact selfLoop_underivable _ this
 
 /-- Without `lt*`, a fact is its own derivation. -/
-#tooth tooth_datalog_drop_lt :
+theorem falsifier_datalog_drop_lt :
     checkSatBool (dropLt selfLoopCircuit) selfLoopPub.toAssign selfPullWit.toAssign = true ∧
     checkSatBool (compileDatalogDescriptor selfLoopCircuit) selfLoopPub.toAssign selfPullWit.toAssign = false ∧
     ¬ Sat (compileDatalogDescriptor selfLoopCircuit) selfLoopPub.toAssign selfPullWit.toAssign :=
   ⟨by rfl, by rfl, forged selfLoop_public.1⟩
 
 /-- Without `act`, a row that is neither an EDB row nor a rule row holds any fact. -/
-#tooth tooth_datalog_drop_act :
+theorem falsifier_datalog_drop_act :
     checkSatBool (dropAct selfLoopCircuit) selfLoopPub.toAssign bareRowWit.toAssign = true ∧
     checkSatBool (compileDatalogDescriptor selfLoopCircuit) selfLoopPub.toAssign bareRowWit.toAssign = false ∧
     ¬ Sat (compileDatalogDescriptor selfLoopCircuit) selfLoopPub.toAssign bareRowWit.toAssign :=

@@ -293,20 +293,72 @@ theorem unchecked_d_opening_leaks_secret_inner_product
     ← sub_eq_add_neg (add (mul χ (add (rdot a b) e_z)) (add (rdot u b) e_w)) (rdot (vadd (vscale χ a) u) b),
     hres, ← sub_eq_add_neg]
 
-/-- **Falsifier (`reused_mask_u_reveals_secret_vector`)**: reusing the same blinding vector `u`
-across two distinct challenges `χ_1 ≠ χ_2` determines every coordinate of the secret vector `a`
-uniquely over `Ext5` (`(χ_1 - χ_2) * a = d_1 - d_2`). -/
+/-- **Falsifier (`reused_mask_u_reveals_secret_vector`)**: reusing the same unknown blinding
+vector `u` across two distinct challenges `χ_1 ≠ χ_2` determines BOTH the secret vector `a` and
+the unknown mask `u` uniquely over `Ext5`: subtracting `h1 - h2` eliminates the distinct unknown
+masks `(u, u')` to give `(χ_1 - χ_2) * (a - a') = 0`, forcing `a = a'` and hence `u = u'`. -/
 theorem reused_mask_u_reveals_secret_vector
-    (χ1 χ2 a a' u : Ext5) (hdiff : χ1 ≠ χ2)
-    (h1 : add (mul χ1 a) u = add (mul χ1 a') u)
-    (h2 : add (mul χ2 a) u = add (mul χ2 a') u) : a = a' := by
-  have hm1 : mul χ1 a = mul χ1 a' := add_right_cancel h1
-  have hm2 : mul χ2 a = mul χ2 a' := add_right_cancel h2
-  have hsub : mul (sub χ1 χ2) (sub a a') = zero := by
-    rw [sub_mul, mul_sub, mul_sub, hm1, hm2, sub_self, sub_self, sub_self]
-  rcases LawfulIntegralDomain.mul_eq_zero _ _ hsub with hχ | ha
-  · exact absurd (eq_of_sub_eq_zero hχ) hdiff
-  · exact eq_of_sub_eq_zero ha
+    (χ1 χ2 : Ext5) (a a' u u' : List Ext5) (hdiff : χ1 ≠ χ2)
+    (hlen : a.length = a'.length) (hlu : u.length = a.length) (hlu' : u'.length = a.length)
+    (h1 : vadd (vscale χ1 a) u = vadd (vscale χ1 a') u')
+    (h2 : vadd (vscale χ2 a) u = vadd (vscale χ2 a') u') :
+    a = a' ∧ u = u' := by
+  have haux : ∀ (xs xs' ys ys' : List Ext5),
+      xs.length = xs'.length → ys.length = xs.length → ys'.length = xs.length →
+      vadd (vscale χ1 xs) ys = vadd (vscale χ1 xs') ys' →
+      vadd (vscale χ2 xs) ys = vadd (vscale χ2 xs') ys' →
+      xs = xs' ∧ ys = ys' := by
+    intro xs
+    induction xs with
+    | nil =>
+      intro xs' ys ys' hl hly hly' _ _
+      cases xs' with
+      | nil =>
+        cases ys with
+        | nil =>
+          cases ys' with
+          | nil => exact ⟨rfl, rfl⟩
+          | cons _ _ => simp at hly'
+        | cons _ _ => simp at hly
+      | cons _ _ => simp at hl
+    | cons x xs ih =>
+      intro xs' ys ys' hl hly hly' he1 he2
+      cases xs' with
+      | nil => simp at hl
+      | cons x' xs' =>
+        cases ys with
+        | nil => simp at hly
+        | cons y ys =>
+          cases ys' with
+          | nil => simp at hly'
+          | cons y' ys' =>
+            simp only [vscale, vadd, List.map_cons, List.cons.injEq] at he1 he2
+            have hhead1 : add (mul χ1 x) y = add (mul χ1 x') y' := he1.1
+            have hhead2 : add (mul χ2 x) y = add (mul χ2 x') y' := he2.1
+            -- Subtract `hhead1 - hhead2` to eliminate both unknown masks `y` and `y'`.
+            have hcancel : sub (add (mul χ1 x) y) (add (mul χ2 x) y)
+                = sub (add (mul χ1 x') y') (add (mul χ2 x') y') := by
+              rw [hhead1, hhead2]
+            have hsimpL : sub (add (mul χ1 x) y) (add (mul χ2 x) y) = mul (sub χ1 χ2) x := by
+              field_alg
+            have hsimpR : sub (add (mul χ1 x') y') (add (mul χ2 x') y') = mul (sub χ1 χ2) x' := by
+              field_alg
+            rw [hsimpL, hsimpR] at hcancel
+            have hsub : mul (sub χ1 χ2) (sub x x') = zero := by
+              rw [mul_sub, hcancel, sub_self]
+            have hx : x = x' := by
+              rcases LawfulIntegralDomain.mul_eq_zero _ _ hsub with hχ | ha
+              · exact absurd (eq_of_sub_eq_zero hχ) hdiff
+              · exact eq_of_sub_eq_zero ha
+            subst hx
+            have hy : y = y' := by
+              rw [add_comm (mul χ1 x) y, add_comm (mul χ1 x) y'] at hhead1
+              exact add_right_cancel hhead1
+            subst hy
+            have ⟨htx, hty⟩ := ih xs' ys ys' (by simp at hl; omega) (by simp at hly; omega)
+              (by simp at hly'; omega) he1.2 he2.2
+            exact ⟨congrArg (x :: ·) htx, congrArg (y :: ·) hty⟩
+  exact haux a a' u u' hlen hlu hlu' h1 h2
 
 /-- **Falsifier (`compressing_hash_not_globally_injective`)**: ANY compressing function
 `H : Fin 3 → Fin 2` fails global injectivity `∀ x y, H x = H y → x = y` by pigeonhole —
@@ -352,6 +404,7 @@ info: [IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.replicated_dot_check_
 [IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.replicated_dot_check_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.view_comparison_catches_single_deviator | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.DarkCoord.CollabProverPrivacy.HasHashCollision, Dsig.DarkCoord.CollabProverPrivacy.viewCompareTrace, param:H, param:own, param:recv, param:trueVal]
 [IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.view_comparison_tamper_yields_hash_collision | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [param:H, param:own, param:recv, param:trueVal]
+[IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.reused_mask_u_reveals_secret_vector | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.Crypto.OuterWrap.vadd, Dsig.DarkCoord.CollabProverPrivacy.vscale]
 [IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.compressing_hash_not_globally_injective | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.no_collision_on_trace_satisfiable_for_compressing_hash | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 -/
@@ -363,6 +416,7 @@ info: [IACR-AUDIT PASS] Dsig.DarkCoord.CollabProverPrivacy.replicated_dot_check_
   replicated_dot_check_sound,
   view_comparison_catches_single_deviator,
   view_comparison_tamper_yields_hash_collision,
+  reused_mask_u_reveals_secret_vector,
   compressing_hash_not_globally_injective,
   no_collision_on_trace_satisfiable_for_compressing_hash
 ]

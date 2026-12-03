@@ -431,7 +431,7 @@ mod tests {
         for (k, &e) in q.evals.iter().enumerate() {
             assert_eq!(e, mask.eval_univariate(k, q.point[k]));
         }
-        // Soundness teeth: a wrong claim, a tampered round, and a tampered mask opening all move
+        // Soundness falsifiers: a wrong claim, a tampered round, and a tampered mask opening all move
         // the reduced claim away from the true `f(r)` (or the mask queries away from the mask).
         let (bpt, bad, _) = verify(claim + BinExt::ONE, &proof, &degrees, b"r", &mut BinTranscript::new(b"zk")).unwrap();
         let bexpect: BinExt = f.iter().map(|t| crate::poly::mle_eval(t, &bpt)).product();

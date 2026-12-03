@@ -2,7 +2,6 @@ import Dsig.Emit.Dcbor
 import Dsig.Ir.UnifiedSatAndDcbor
 import Dsig.Ir.LogUpBridge
 import Dsig.Emit.Pass
-import Dsig.Tooth
 
 /-! # `Dsig.Automata.DcborTreeAut` — Witnessed Bottom-Up Hedge `TreeAut` Directly Over `Dcbor.Cbor` ASTs
 
@@ -3156,7 +3155,7 @@ def cborTreeAutToSatPass (A : CborTreeAut) (hBnd : A.BoundedFp61)
       rw [annotateCbor_complete A s.1 q hEv]
       exact hAcc
 
-/-! ## 4. `#tooth` Falsifier Against Forged `Dcbor.Cbor` Packet ASTs -/
+/-! ## 4. `theorem` Falsifier Against Forged `Dcbor.Cbor` Packet ASTs -/
 
 /-- Sample `CborTreeAut` validating `[uint (< 10), text]` DCBOR packets:
     - leaf classes: `0` for `.uint n` (`n < 10`), `1` for `.text _`, `2` otherwise (rejected!),
@@ -3209,12 +3208,12 @@ theorem sampleCborPacketAut_bounded : sampleCborPacketAut.BoundedFp61 := by
   · intro _ _ _ _ _ _ _ hst; simp [sampleCborPacketAut] at hst
   · intro _ _ _ hf; simp [sampleCborPacketAut] at hf
 
-/-- `#tooth` (`tooth_forged_cbor_ast_rejected`):
+/-- `theorem` (`falsifier_forged_cbor_ast_rejected`):
     1. `compileCborTreeAutDescriptor sampleCborPacketAut 3 4` passes `validateDescriptor`,
     2. Valid DCBOR packet `[7, "ok"]` roundtrips on the wire (`Dcbor.decode (Dcbor.enc ...)`),
        is accepted by `sampleCborPacketAut`, and satisfies `checkSatBool = true`,
     3. Forged DCBOR packet `[99, "ok"]` (`99 ≥ 10`) is **rejected for EVERY witness `anyWit`**! -/
-#tooth tooth_forged_cbor_ast_rejected :
+theorem falsifier_forged_cbor_ast_rejected :
     let d := compileCborTreeAutDescriptor sampleCborPacketAut 3 4
     let validPkt : Dcbor.Cbor := .array [.uint 7, .text [111, 107]]
     let forgedPkt : Dcbor.Cbor := .array [.uint 99, .text [111, 107]]

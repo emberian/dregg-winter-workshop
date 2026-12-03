@@ -1,5 +1,5 @@
-//! `delta_spine`: the Lean `checkTick` teeth with their toy hashes, completeness of the sparse
-//! tree's rows against a plain map model, and forgery teeth on the production hash.
+//! `delta_spine`: the Lean `checkTick` falsifiers with their toy hashes, completeness of the sparse
+//! tree's rows against a plain map model, and forgery falsifiers on the production hash.
 
 use std::collections::HashMap;
 

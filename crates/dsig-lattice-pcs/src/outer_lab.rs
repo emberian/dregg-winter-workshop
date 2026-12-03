@@ -17,9 +17,10 @@
 //! 3. **Exact-`l_2` JL tail on every round**:
 //!    Every round carries a 256-row JL projection (`||p||_2^2 <= 256 B_in^2`, bound to the witness
 //!    by `JL_COPIES = 3` trace elements, error `2^-128` JL + `2^-183` trace), so the extractor
-//!    obtains `||u||_2 <= 16 B_in / sqrt(30)` directly. By Young's inequality + Cauchy-Schwarz over
-//!    the `r` blocks (`Dsig.Crypto.TailExtraction`), the inner Module-SIS residual has lift norm at
-//!    most `B_z_proven + sqrt(1 + (r - 1) * 46^2) * 16 B_in / sqrt(30)`, and every rank (`rank_a`,
+//!    obtains `||u||_2 <= 16 B_in / sqrt(30)` directly. By the proven `Phi_71` power-basis
+//!    operator-norm ceiling (`CHAL71_OP2_CEIL = 113 >= 46 + 8*sqrt(70)`) + Cauchy-Schwarz over
+//!    the `r` blocks (`Dsig.Crypto.OuterLabSound`), the inner Module-SIS residual has lift norm at
+//!    most `B_z_proven + sqrt(1 + (r - 1) * 113^2) * 16 B_in / sqrt(30)`, and every rank (`rank_a`,
 //!    `rank_o`) is sized via [`sis_rank_ring71`] so `delta_0 <= 1.0045`.
 
 use dsig_field::fp::{Fp, P};
@@ -28,7 +29,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::transcript::Transcript;
 
 use crate::ring71::{
-    CHAL71_L1, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
+    CHAL71_OP2_CEIL, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
     add_mul_deg2_acc, decompose_balanced71_into, dot71, dot71_acc, exact_decomp_params,
     fp_from_signed, mul_deg2_71, sample_chal71_28_9, sample_deg2_71, sample_uniform71,
     sis_rank_ring71,
@@ -312,12 +313,13 @@ const fn honest_fold_grow_sq(n_in: usize, arity: usize) -> u128 {
     }
 }
 
-/// Exact integer `beta_A^2` for inner matrix `A` under JL-bounded extraction:
-/// `(B_z_proven + ceil(sqrt((1 + (r - 1) * 46^2) * ceil(256 * in_bound_sq / 30))))^2`.
+/// Exact integer `beta_A^2` for inner matrix `A` under JL-bounded extraction in `Z[X] / Phi_71(X)`:
+/// `(B_z_proven + ceil(sqrt((1 + (r - 1) * 113^2) * ceil(256 * in_bound_sq / 30))))^2`,
+/// using [`CHAL71_OP2_CEIL`] (`113 >= 46 + 8*sqrt(70)`).
 pub fn outer_lab_sis_bound_sq(z_proven_sq: u128, in_bound_sq: u128, arity: usize) -> Option<u128> {
     let u_in_sq = jl_proven_sq(in_bound_sq)?;
-    let l1 = CHAL71_L1 as u128;
-    let l_sq_sum = 1u128.checked_add((arity as u128 - 1).checked_mul(l1 * l1)?)?;
+    let op2 = CHAL71_OP2_CEIL as u128;
+    let l_sq_sum = 1u128.checked_add((arity as u128 - 1).checked_mul(op2 * op2)?)?;
     let fold_in_sq = l_sq_sum.checked_mul(u_in_sq)?;
     let b_fold = ceil_sqrt(fold_in_sq);
     let b_z = ceil_sqrt(z_proven_sq);
@@ -578,6 +580,33 @@ fn sample_ring71_matrix(rng: &mut XofRng, rows: usize, cols: usize) -> Vec<Vec<R
     })
 }
 
+fn absorb_ntt_elem(tr: &mut Transcript, domain: &[u8], elem: &Ring71Ntt) {
+    let mut buf = [0u8; NTT71_LEN * 8];
+    for (i, fp) in elem.0.iter().enumerate() {
+        buf[i * 8..(i + 1) * 8].copy_from_slice(&fp.value().to_le_bytes());
+    }
+    tr.absorb(domain, &buf);
+}
+
+fn absorb_ring71_matrix(tr: &mut Transcript, domain: &[u8], mat: &[Vec<Ring71Ntt>]) {
+    let rows = mat.len();
+    let cols = mat.first().map_or(0, Vec::len);
+    let mut hdr = [0u8; 16];
+    hdr[..8].copy_from_slice(&(rows as u64).to_le_bytes());
+    hdr[8..].copy_from_slice(&(cols as u64).to_le_bytes());
+    tr.absorb(domain, &hdr);
+    let mut buf = [0u8; NTT71_LEN * 8];
+    for row in mat {
+        tr.absorb(domain, &(row.len() as u64).to_le_bytes());
+        for elem in row {
+            for (i, fp) in elem.0.iter().enumerate() {
+                buf[i * 8..(i + 1) * 8].copy_from_slice(&fp.value().to_le_bytes());
+            }
+            tr.absorb(domain, &buf);
+        }
+    }
+}
+
 impl OuterLabCrs {
     pub fn setup(plan: &OuterLabPlan, seed: [u8; 32]) -> Self {
         let mut rng = XofRng::from_seed(seed);
@@ -600,6 +629,17 @@ impl OuterLabCrs {
             })
             .collect();
         Self { rounds }
+    }
+
+    /// Absorb a canonical, length-prefixed encoding of every round matrix in this CRS.
+    pub fn absorb_into(&self, tr: &mut Transcript) {
+        tr.absorb(b"olab/crs/rounds", &(self.rounds.len() as u64).to_le_bytes());
+        for (rnd, rcrs) in self.rounds.iter().enumerate() {
+            tr.absorb(b"olab/crs/round-idx", &(rnd as u64).to_le_bytes());
+            absorb_ring71_matrix(tr, b"olab/crs/a", &rcrs.a_mat);
+            absorb_ring71_matrix(tr, b"olab/crs/bt", &rcrs.b_t_mat);
+            absorb_ring71_matrix(tr, b"olab/crs/bh", &rcrs.b_h_mat);
+        }
     }
 }
 
@@ -1534,6 +1574,25 @@ pub fn verify_after_round0_jl(
     Err(TailError::Shape)
 }
 
+/// Absorb canonical length-prefixed `(plan, crs, lane, rhs)` before any standalone challenge.
+fn absorb_outer_statement(
+    crs: &OuterLabCrs,
+    plan: &OuterLabPlan,
+    lane: &[Ring71Ntt],
+    rhs: &Ring71Coeff,
+    tr: &mut Transcript,
+) {
+    let plan_bytes = plan.transcript_bytes();
+    tr.absorb(b"olab/stmt/plan-len", &(plan_bytes.len() as u64).to_le_bytes());
+    tr.absorb(b"olab/stmt/plan", &plan_bytes);
+    crs.absorb_into(tr);
+    tr.absorb(b"olab/stmt/lane-len", &(lane.len() as u64).to_le_bytes());
+    for elem in lane {
+        absorb_ntt_elem(tr, b"olab/stmt/lane", elem);
+    }
+    tr.absorb(b"olab/stmt/rhs", &rhs.to_wire_bytes());
+}
+
 /// Standalone prover for a single `Ring71` linear relation `<lane, witness> = rhs` with `||witness||_2^2 <= in_bound_sq`.
 pub fn prove_outer_lab(
     crs: &OuterLabCrs,
@@ -1544,6 +1603,7 @@ pub fn prove_outer_lab(
     mut rhs: Ring71Coeff,
 ) -> Result<OuterLabProof, ProveError> {
     assert_eq!(lane.len(), plan.n0);
+    absorb_outer_statement(crs, plan, &lane, &rhs, tr);
     let committed = commit_round0(crs, plan, tr, witness);
     let (jl0, ws) = prove_round0_jl(plan, tr, &committed, |_| Vec::new())?;
     lane.resize(committed.u_ntt.len(), Ring71Ntt::ZERO);
@@ -1575,9 +1635,10 @@ pub fn verify_outer_lab(
     mut rhs: Ring71Coeff,
     proof: &OuterLabProof,
 ) -> Result<(), TailError> {
-    if lane.len() != plan.n0 {
+    if lane.len() != plan.n0 || crs.rounds.len() != plan.rounds.len() {
         return Err(TailError::Shape);
     }
+    absorb_outer_statement(crs, plan, &lane, &rhs, tr);
     absorb_round0_commit(plan, tr, proof)?;
     let ws = verify_round0_jl(plan, tr, &proof.rounds[0].jl, |_| Vec::new())?;
     let rp0 = plan.rounds[0];
@@ -1882,21 +1943,21 @@ mod tests {
                 16,
                 1,
                 1280,
-                642,
-                67_936_256,
-                &[er(642, 3, 214, 4, false, false, 0, 0, 0, 67_936_256, 13_043_761_152, 2_824_836_525_625, 0)],
+                654,
+                195_078_656,
+                &[er(654, 4, 164, 5, false, false, 0, 0, 0, 195_078_656, 42_136_989_696, 67_090_842_810_000, 0)],
             ),
             (
                 "norm1_mask1280",
                 20,
                 1,
                 1280,
-                2725,
-                250_132_392,
+                2418,
+                387_282_944,
                 &[
-                    er(2725, 6, 455, 5, true, true, 4, 11, 6, 250_132_392, 70_126_289_280, 30_535_714_483_569, 2_393_644_007_424),
-                    er(755, 3, 252, 7, true, false, 6, 16, 4, 70_126_289_280, 16_081_961_599_488, 3_849_493_921_604_100, 548_930_955_929_192),
-                    er(336, 3, 112, 8, false, false, 0, 0, 0, 16_081_961_599_488, 3_087_736_627_101_696, 668_697_767_199_330_625, 0),
+                    er(2418, 6, 403, 6, true, true, 4, 11, 6, 387_282_944, 104_253_763_584, 239_290_425_070_225, 3_558_528_463_668),
+                    er(739, 4, 185, 7, true, false, 6, 16, 4, 104_253_763_584, 26_009_098_344_448, 39_802_469_268_935_844, 887_777_223_490_492),
+                    er(297, 3, 99, 9, false, false, 0, 0, 0, 26_009_098_344_448, 4_993_746_882_134_016, 6_009_715_540_428_461_689, 0),
                 ],
             ),
             (
@@ -1904,13 +1965,13 @@ mod tests {
                 24,
                 1,
                 1280,
-                10947,
-                4_195_680_256,
+                11171,
+                3_442_366_464,
                 &[
-                    er(10947, 12, 913, 6, true, true, 5, 13, 5, 4_195_680_256, 1_392_303_355_810, 1_044_283_202_867_641, 47_523_954_544_984),
-                    er(1658, 6, 277, 8, true, true, 7, 16, 4, 1_392_303_355_810, 342_629_212_819_424, 166_979_961_047_457_856, 11_695_077_130_903_008),
-                    er(549, 3, 183, 10, true, false, 9, 21, 3, 342_629_212_819_424, 68_402_816_389_736_448, 18_335_558_530_064_257_024, 2_334_816_132_769_670_760),
-                    er(273, 3, 91, 12, false, false, 0, 0, 0, 68_402_816_389_736_448, 13_133_340_746_829_398_016, 2_844_230_795_407_553_872_896, 0),
+                    er(11171, 8, 1397, 6, true, true, 5, 13, 5, 3_442_366_464, 1_040_820_487_150, 2_939_942_541_810_169, 35_526_672_628_056),
+                    er(1812, 6, 302, 8, true, true, 7, 16, 4, 1_040_820_487_150, 258_273_324_341_024, 639_966_798_830_604_001, 8_815_729_470_840_288),
+                    er(574, 3, 192, 10, true, false, 9, 21, 3, 258_273_324_341_024, 52_206_485_801_883_648, 66_746_763_382_358_439_121, 1_781_981_382_037_628_520),
+                    er(282, 3, 94, 13, false, false, 0, 0, 0, 52_206_485_801_883_648, 10_023_645_273_961_660_416, 12_062_937_537_673_456_413_721, 0),
                 ],
             ),
             (
@@ -1921,8 +1982,8 @@ mod tests {
                 1223,
                 119_803_631_329_280,
                 &[
-                    er(1223, 4, 306, 10, true, false, 9, 21, 3, 119_803_631_329_280, 29_368_261_071_667_200, 9_292_140_809_485_087_401, 1_002_436_644_579_573_760),
-                    er(426, 3, 142, 12, false, false, 0, 0, 0, 29_368_261_071_667_200, 5_638_706_125_760_102_400, 1_221_150_194_666_310_007_009, 0),
+                    er(1223, 4, 306, 10, true, false, 9, 21, 3, 119_803_631_329_280, 29_368_261_071_667_200, 45_679_479_750_879_990_544, 1_002_436_644_579_573_760),
+                    er(426, 3, 142, 12, false, false, 0, 0, 0, 29_368_261_071_667_200, 5_638_706_125_760_102_400, 6_785_890_554_863_572_374_121, 0),
                 ],
             ),
             (
@@ -1930,12 +1991,12 @@ mod tests {
                 20,
                 GENERAL_LIMBS,
                 0,
-                5000,
-                1_749_014_036_922_368,
+                5128,
+                1_753_002_934_534_144,
                 &[
-                    er(5000, 8, 625, 11, true, true, 10, 16, 4, 1_749_014_036_922_368, 419_778_701_186_563_584, 280_947_925_863_424_692_601, 14_328_446_333_834_703_668),
-                    er(1117, 4, 280, 13, true, false, 12, 21, 3, 419_778_701_186_563_584, 90_676_737_336_013_639_680, 31_906_553_964_205_561_216_900, 3_095_099_301_069_265_567_744),
-                    er(436, 3, 146, 16, false, false, 0, 0, 0, 90_676_737_336_013_639_680, 17_409_933_568_514_618_818_560, 3_770_394_003_557_545_719_951_684, 0),
+                    er(5128, 8, 641, 12, true, true, 10, 16, 4, 1_753_002_934_534_144, 420_737_033_837_792_768, 1_479_253_762_854_333_741_025, 14_361_157_421_663_326_484),
+                    er(1165, 4, 292, 14, true, false, 12, 21, 3, 420_737_033_837_792_768, 90_884_086_256_349_597_696, 158_968_183_017_804_997_878_409, 3_102_176_810_883_399_601_360),
+                    er(460, 3, 154, 17, false, false, 0, 0, 0, 90_884_086_256_349_597_696, 17_449_744_561_219_122_757_632, 20_999_863_117_121_276_473_246_225, 0),
                 ],
             ),
             (
@@ -1943,13 +2004,13 @@ mod tests {
                 24,
                 GENERAL_LIMBS,
                 0,
-                20489,
-                27_277_259_262_918_656,
+                28937,
+                27_157_592_334_565_376,
                 &[
-                    er(20489, 12, 1708, 12, true, true, 11, 16, 4, 27_277_259_262_918_656, 6_546_569_771_424_608_768, 6_574_278_168_133_966_940_329, 223_456_248_197_959_979_284),
-                    er(2592, 6, 432, 15, true, true, 13, 16, 4, 6_546_569_771_424_608_768, 1_571_176_758_853_741_644_800, 782_550_714_562_830_435_131_001, 53_629_500_035_541_048_142_508),
-                    er(872, 3, 291, 17, true, false, 16, 21, 3, 1_571_176_758_853_741_644_800, 301_665_942_150_531_194_093_568, 83_501_633_706_431_707_305_562_500, 10_296_864_158_738_131_425_060_456),
-                    er(444, 3, 148, 20, false, false, 0, 0, 0, 301_665_942_150_531_194_093_568, 57_919_860_892_901_989_265_965_056, 12_543_453_732_190_469_622_474_292_641, 0),
+                    er(28937, 16, 1809, 13, true, true, 11, 16, 4, 27_157_592_334_565_376, 6_517_864_916_291_966_464, 47_585_566_648_584_402_786_436, 222_476_455_809_432_455_308),
+                    er(3181, 6, 531, 16, true, true, 13, 16, 4, 6_517_864_916_291_966_464, 1_564_287_594_369_825_794_048, 3_999_844_742_162_591_493_706_896, 53_394_349_887_823_387_103_508),
+                    er(995, 4, 249, 18, true, false, 16, 21, 3, 1_564_287_594_369_825_794_048, 337_886_126_667_100_439_691_264, 591_036_687_888_835_752_333_422_884, 11_533_179_790_237_028_341_461_812),
+                    er(465, 3, 155, 21, false, false, 0, 0, 0, 337_886_126_667_100_439_691_264, 64_874_136_320_083_284_420_722_688, 78_072_660_478_382_104_575_064_078_756, 0),
                 ],
             ),
         ];
@@ -1962,6 +2023,10 @@ mod tests {
             assert_eq!(plan.in_bound_sq, exp_in_sq, "{label} nv={nv} in_bound_sq");
             assert_eq!(plan.rounds.len(), exp_rounds.len(), "{label} nv={nv} round count");
             for (i, (rp, exp)) in plan.rounds.iter().zip(exp_rounds).enumerate() {
+                assert!(root_hermite_delta0_ring71(rp.beta_a_sq, rp.rank_a) <= 1.0045);
+                if rp.rank_o > 0 {
+                    assert!(root_hermite_delta0_ring71(rp.beta_o_sq, rp.rank_o) <= 1.0045);
+                }
                 let got = er(
                     rp.n_in,
                     rp.arity,
@@ -1980,5 +2045,56 @@ mod tests {
                 assert_eq!(&got, exp, "{label} nv={nv} round {i}");
             }
         }
+    }
+
+    #[test]
+    fn standalone_outer_lab_fiat_shamir_binds_crs_lane_and_rhs() {
+        let n0 = 16usize;
+        let mut rng = SplitMix64::new(0xF5B1_0001);
+        let witness: Vec<Ring71Coeff> = (0..n0).map(|_| random_short(&mut rng, 16)).collect();
+        let true_sq: u128 = witness
+            .iter()
+            .flat_map(|e| e.centered())
+            .map(|v| (v as i128 * v as i128) as u128)
+            .sum();
+        let plan = OuterLabPlan::build(n0, true_sq.max(1)).unwrap();
+        let crs = OuterLabCrs::setup(&plan, [0x11u8; 32]);
+        let mut xrng = XofRng::from_seed([0x22u8; 32]);
+        let lane: Vec<Ring71Ntt> =
+            (0..n0).map(|_| Ring71Coeff(core::array::from_fn(|_| xrng.fp())).to_ntt()).collect();
+        let w_ntt: Vec<Ring71Ntt> = witness.iter().map(Ring71Coeff::to_ntt).collect();
+        let rhs = dot71(&lane, &w_ntt);
+
+        let proof = prove_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), witness, lane.clone(), rhs)
+            .expect("honest proof");
+        verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), lane.clone(), rhs, &proof)
+            .expect("honest verify");
+
+        // 1. Tampering any CRS matrix entry alters Fiat-Shamir challenges before JL trace check.
+        let mut bad_crs = OuterLabCrs::setup(&plan, [0x11u8; 32]);
+        bad_crs.rounds[0].a_mat[0][0].0[0] += Fp::ONE;
+        assert_eq!(
+            verify_outer_lab(&bad_crs, &plan, &mut Transcript::new(b"olab-fs"), lane.clone(), rhs, &proof),
+            Err(TailError::JlTraceMismatch)
+        );
+        // 2. Different CRS seed is rejected before JL trace check.
+        let other_crs = OuterLabCrs::setup(&plan, [0x99u8; 32]);
+        assert_eq!(
+            verify_outer_lab(&other_crs, &plan, &mut Transcript::new(b"olab-fs"), lane.clone(), rhs, &proof),
+            Err(TailError::JlTraceMismatch)
+        );
+        // 3. Tampering `lane` alters Fiat-Shamir challenges BEFORE round-0 JL opens (blocks adaptive lane choice).
+        let mut bad_lane = lane.clone();
+        bad_lane[0].0[0] += Fp::ONE;
+        assert_eq!(
+            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), bad_lane, rhs, &proof),
+            Err(TailError::JlTraceMismatch)
+        );
+        // 4. Tampering `rhs` alters Fiat-Shamir challenges BEFORE round-0 JL opens (blocks adaptive rhs choice).
+        let bad_rhs = rhs.add(&Ring71Coeff::one());
+        assert_eq!(
+            verify_outer_lab(&crs, &plan, &mut Transcript::new(b"olab-fs"), lane, bad_rhs, &proof),
+            Err(TailError::JlTraceMismatch)
+        );
     }
 }

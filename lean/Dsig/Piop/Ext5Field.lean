@@ -1,7 +1,6 @@
 import Dsig.BinField.Irred
 import Dsig.BinField.GF2_64
 import Dsig.Piop.SparseMvIntPoly
-import Dsig.Tooth
 
 /-!
 # `Dsig.Piop.Ext5Field` — `Ext5 = Fp61[X] / (X^5 - X - 5)` is an integral domain
@@ -17,7 +16,7 @@ the domain property of the quotient `K m5` (`Dsig.BinField.Quot`) to `Ext5`.
   the two inverses), checked by kernel evaluation.
 * `toK`: the coefficient map `Ext5 → K m5` is injective and multiplicative (`toK_mul`), so
   `Ext5Field.instLawfulIntegralDomain` follows from `K.domain`.
-* `tooth_reducible_quintic_has_no_benOr_certificate`: for the reducible `X^5 - 1` there is no
+* `falsifier_reducible_quintic_has_no_benOr_certificate`: for the reducible `X^5 - 1` there is no
   `v` with `v (X^p61 - X) = 1`, the certificate the criterion asks for at `i = 1`.
 -/
 
@@ -143,10 +142,10 @@ def w5red : K m5red := ⟨[one, one, one, one, one], rfl⟩
 theorem w5red_kills : w5red ≠ zero ∧ mul w5red (sub (powBin (K.X m5red) p61) (K.X m5red)) = zero := by
   decide +kernel
 
-/-- The criterion's hypothesis has teeth: for the reducible `X^5 - 1` the certificate
+/-- The criterion's hypothesis has falsifiers: for the reducible `X^5 - 1` the certificate
 `irreducible_of_benOr_card` asks for at `i = 1` does not exist. `X^p61 - X` is killed by
 `w ≠ 0`, so `v (X^p61 - X) = 1` would give `w = w v (X^p61 - X) = 0`. -/
-theorem tooth_reducible_quintic_has_no_benOr_certificate :
+theorem falsifier_reducible_quintic_has_no_benOr_certificate :
     ¬ ∃ v : K m5red, mul v (sub (npow (K.X m5red) (p61 ^ 1)) (K.X m5red)) = one := by
   rintro ⟨v, hv⟩
   obtain ⟨hw, hz⟩ := w5red_kills

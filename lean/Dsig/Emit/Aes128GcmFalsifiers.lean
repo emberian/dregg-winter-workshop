@@ -2,7 +2,7 @@ import Std.Data.HashMap
 import Dsig.Emit.Aes128GcmDescriptor
 
 /-!
-# Teeth of the AES-128-GCM descriptor
+# Falsifiers of the AES-128-GCM descriptor
 
 An executable witness generator for `aes128GcmDescriptor m` and evaluated checks (`#guard`, so
 run by the evaluator and not by the kernel) on GCM test case 2 (`m = 2`):
@@ -14,7 +14,7 @@ run by the evaluator and not by the kernel) on GCM test case 2 (`m = 2`):
   are recounted from the tampered rows.
 -/
 
-namespace Dsig.Emit.Aes128Gcm.Teeth
+namespace Dsig.Emit.Aes128Gcm.Falsifiers
 
 open Dsig.Ir Dsig.Piop Dsig.Emit.RealCrypto Dsig.Emit.Aes128Gcm
 
@@ -208,7 +208,7 @@ def honestOk : Bool :=
 
 /-- A tampered witness is rejected, accepted once `weak` drops the constraint it breaks, and
 carries a tag other than the honest one when `forged`, the honest tag otherwise. -/
-def toothOk (tp : Tamper) (weak : CanonicalDescriptor) (forged : Bool) : Bool :=
+def falsifierOk (tp : Tamper) (weak : CanonicalDescriptor) (forged : Bool) : Bool :=
   let (a, tag) := assignment 2 tcKey tcIv tcX tp
   !accepts (aes128GcmDescriptor 2) a && accepts weak a && (if forged then tag != tcTag else tag == tcTag)
 
@@ -217,34 +217,34 @@ def flip0 (b : List Nat) (i : Nat) : List Nat := b.set i (b.getD i 0 ^^^ 1)
 /- Round key 5 has bit 0 of byte 3 flipped, carried through the word chaining of the same key
 (bytes 7, 11, 15); later round keys and both encryptions follow it. Only the key-schedule gate
 `key24` (row 5) fails. -/
-#guard toothOk { key := fun r k => if r == 5 then flip0 (flip0 (flip0 (flip0 k 3) 7) 11) 15 else k }
+#guard falsifierOk { key := fun r k => if r == 5 then flip0 (flip0 (flip0 (flip0 k 3) 7) 11) 15 else k }
   (withoutGate "key24") true
 
 /- Round 3 of `E_K(0^128)` uses a wrong S-box output for byte 7; the round continues from it.
 Only the S-box pull `sb_h7` fails. -/
-#guard toothOk { sbox := fun r p i y => if r == 3 && p == "h" && i == 7 then y ^^^ 1 else y }
+#guard falsifierOk { sbox := fun r p i y => if r == 3 && p == "h" && i == 7 then y ^^^ 1 else y }
   (withoutPull "sb_h7") true
 
 /- Round 4 of `E_K(J0)` leaves a state with bit 0 flipped; later rounds continue from it. Only
 the MixColumns gate `j_mc0` (row 4) fails. -/
-#guard toothOk { state := fun r p s => if r == 4 && p == "j" then flip0 s 0 else s }
+#guard falsifierOk { state := fun r p s => if r == 4 && p == "j" then flip0 s 0 else s }
   (withoutGate "j_mc0") true
 
 /- GHASH row 77 produces `Z` with bit 5 flipped; later steps continue from it. Only the gate
 `gh_z0` (row 77) fails. -/
-#guard toothOk { z := fun r z => if r == 77 then z.set 5 (!z.getD 5 false) else z }
+#guard falsifierOk { z := fun r z => if r == 77 then z.set 5 (!z.getD 5 false) else z }
   (withoutGate "gh_z0") true
 
 /- Round 6 of `E_K(0^128)` reads a state other than the one round 5 left; the round continues
 from it. Only the pull `aes_chain` fails. -/
-#guard toothOk { stateIn := fun r p s => if r == 6 && p == "h" then flip0 s 2 else s }
+#guard falsifierOk { stateIn := fun r p s => if r == 6 && p == "h" then flip0 s 2 else s }
   (withoutPull "aes_chain") true
 
 /- The public tag has bit 0 of byte 0 flipped. Only the tag gate `tag0` fails. -/
-#guard toothOk { tag := fun t => flip0 t 0 } (withoutGate "tag0") true
+#guard falsifierOk { tag := fun t => flip0 t 0 } (withoutGate "tag0") true
 
 /- The column `kp0` holds `2` on the padding row `13`, where no other constraint reads it. Only
 its booleanity gate `ab_kp0` fails; the tag is the honest one. -/
-#guard toothOk { cells := [(aesT, bitCol "kp" 0, 13, 2)] } (withoutGate "ab_kp0") false
+#guard falsifierOk { cells := [(aesT, bitCol "kp" 0, 13, 2)] } (withoutGate "ab_kp0") false
 
-end Dsig.Emit.Aes128Gcm.Teeth
+end Dsig.Emit.Aes128Gcm.Falsifiers

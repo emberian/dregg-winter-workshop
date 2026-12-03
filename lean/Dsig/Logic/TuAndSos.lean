@@ -1,7 +1,6 @@
 import Dsig.CertCheckers.LratAndFarkas
 import Dsig.Piop.SparseMvIntPoly
 import Dsig.Piop.Core
-import Dsig.Tooth
 
 /-!
 # `Dsig.Logic.TuAndSos` — Hoffman–Kruskal Total Unimodularity Zero-Gap Integrality & Rational SOS Positivity Certificates
@@ -21,7 +20,7 @@ Mechanizes two core optimization and real-algebraic certificate families constru
      $c^\top x^\star = b^\top y^\star$, proves **exact zero integrality gap** against ALL rational
      relaxations: for EVERY positive common denominator $d > 0$ and EVERY scaled fractional point
      $x \in \mathbb{Z}_{\ge 0}^n$ satisfying $A x \le d \cdot b$, $c^\top x \le d \cdot (c^\top x^\star)$!
-   * **`#tooth tooth_odd_cycle_non_tu_integrality_gap`**:
+   * **`falsifier theorem falsifier_odd_cycle_non_tu_integrality_gap`**:
      On the non-TU 3-cycle matrix $A = \begin{pmatrix} 1 & 1 & 0 \\ 0 & 1 & 1 \\ 1 & 0 & 1 \end{pmatrix}$
      ($\det(A) = 2 \notin \{-1, 0, +1\}$) with $b = (1, 1, 1), c = (1, 1, 1)$, the $d = 2$ fractional
      relaxation achieves $c^\top (1, 1, 1) = 3 > 2 \cdot 1$, exhibiting a strict integrality gap
@@ -38,8 +37,8 @@ Mechanizes two core optimization and real-algebraic certificate families constru
    * **Succinct `Fp61` Schwartz–Zippel Point Check (`checkSosAtPoint`, `sosUnivariate_roots_le_deg`)**:
      Proves completeness (`checkExactSosCert` implies `checkSosAtPoint` at every $r : \mathbb{N} \to \text{Fp61}$)
      and univariate Schwartz–Zippel soundness ($\le d$ roots in `Fp61` for any nonzero degree-$\le d$ residual)!
-   * **`#tooth tooth_negative_sos_weight_forges_negativity`** &
-     **`#tooth tooth_planted_evaluation_root_accepts_false_sos`**.
+   * **`falsifier theorem falsifier_negative_sos_weight_forges_negativity`** &
+     **`falsifier theorem falsifier_planted_evaluation_root_accepts_false_sos`**.
 -/
 
 namespace Dsig.Logic
@@ -376,14 +375,14 @@ theorem checkTuZeroGapCert_sound {nVars : Nat} {A : List (List Int)} {b c : List
   rw [dot_scale_left, ← hStrongEq] at h3
   omega
 
-/-- `#tooth` (Odd-Cycle Non-TU Integrality Gap):
+/-- `theorem` (Odd-Cycle Non-TU Integrality Gap):
 For the 3-cycle clique matrix $A = [[1, 1, 0], [0, 1, 1], [1, 0, 1]]$ ($\det(A) = 2$),
 * `checkNetworkTU 3 A = false` and EVERY signing $\sigma \in \{-1, +1\}^3$ of all 3 rows fails
   Ghouila-Houri (`∃ j < 3, |signedSubsetColSum| = 2`),
 * At `d = 2`, the scaled fractional point `x = [1, 1, 1]` satisfies `A x = [2, 2, 2] ≤ 2 • [1, 1, 1]`
   with objective `cᵀ x = 3`, whereas every integer feasible `x ∈ {0, 1}³` has `cᵀ x ≤ 1` (`3 > 2 * 1`),
   so NO integral dual `yStar` can certify `cᵀ xStar = bᵀ yStar`! -/
-#tooth tooth_odd_cycle_non_tu_integrality_gap :
+theorem falsifier_odd_cycle_non_tu_integrality_gap :
     let A : List (List Int) := [[1, 1, 0], [0, 1, 1], [1, 0, 1]]
     let b : List Int := [1, 1, 1]
     let c : List Int := [1, 1, 1]
@@ -636,13 +635,13 @@ theorem sosUnivariate_roots_le_deg (d : Nat) (residual : UniPoly Fp61) (S : List
     (S.filter fun r => decide (residual.eval r = zero)).length ≤ d :=
   schwartzZippel_roots_le_deg d residual S hNodup hDeg hNonzero
 
-/-! ## 3. Teeth for Rational SOS & Point Evaluation -/
+/-! ## 3. Falsifiers for Rational SOS & Point Evaluation -/
 
-/-- `#tooth` (Rational SOS on $x^2 + x + 1 = \frac{1}{4}((2x + 1)^2 + 3 \cdot 1^2)$ vs Negative Weight):
+/-- `theorem` (Rational SOS on $x^2 + x + 1 = \frac{1}{4}((2x + 1)^2 + 3 \cdot 1^2)$ vs Negative Weight):
 * Clearing denominator `denom = 4`, `4 * (x^2 + x + 1) = 1 * (2x + 1)^2 + 3 * 1^2` passes `checkExactSosCert`!
 * Allowing a negative weight `w = -1` on `Q = x` would certify `-x^2`, which is `-1 < 0` at `x = 1`
   and is rejected by `checkExactSosCert`! -/
-#tooth tooth_sos_rational_accepts_and_negative_weight_rejected :
+theorem falsifier_sos_rational_accepts_and_negative_weight_rejected :
     let x := (MvIntExpr.var 0).norm
     let c1 := (MvIntExpr.constInt 1).norm
     -- `x^2 + x + 1`
@@ -656,11 +655,11 @@ theorem sosUnivariate_roots_le_deg (d : Nat) (residual : UniPoly Fp61) (S : List
     evalMvPoly (R := Int) (fun _ => 1) pNeg < 0 := by
   decide +kernel
 
-/-- `#tooth` (Planted Challenge Root in Unhashed Point Check):
+/-- `theorem` (Planted Challenge Root in Unhashed Point Check):
 For the non-SOS linear polynomial `P(x) = x - 3` (which is `-3 < 0` at `x = 0`!), evaluating at the
 planted root `r = 3` passes `checkSosAtPoint P ⟨1, []⟩ (fun _ => Fp61.ofNat 3) = true`, whereas
 both `checkExactSosCert` and evaluation at `r = 4` reject! -/
-#tooth tooth_planted_evaluation_root_accepts_false_sos :
+theorem falsifier_planted_evaluation_root_accepts_false_sos :
     let pLin := (MvIntExpr.sub (.var 0) (.constInt 3)).norm
     let emptyCert : SosCert := ⟨1, []⟩
     evalMvPoly (R := Int) (fun _ => 0) pLin = -3 ∧

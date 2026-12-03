@@ -145,7 +145,7 @@ fn both_arms_prove_and_reject_other_values() {
     }
 }
 
-/// Tooth (circuit binding): a region with the arms swapped proves under its own circuit, and
+/// Falsifier (circuit binding): a region with the arms swapped proves under its own circuit, and
 /// the genuine kernel's verifier rejects that proof; a verifier that took the circuit from the
 /// prover would accept it. This binds the arms' order into the verified statement. It does not
 /// exercise the predicate's constraints: a lowering that dropped the predicate would also

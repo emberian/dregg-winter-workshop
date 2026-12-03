@@ -1,19 +1,18 @@
 import Dsig.Emit.P256.Ecdsa
-import Dsig.Tooth
 
-/-! # Teeth for the table `key` of `ecdsaDescriptor`
+/-! # Falsifiers for the table `key` of `ecdsaDescriptor`
 
 `key` is where the public key is checked to be on the curve with canonical coordinates, and where
-the abscissa `xc` that `fin` reduces to `r` is checked to be below `p`. Each tooth takes the table
+the abscissa `xc` that `fin` reduces to `r` is checked to be below `p`. Each falsifier takes the table
 alone, as a descriptor with exactly the gates that `ecdsaDescriptor` puts on it (`keyGates`), on a
 toy configuration small enough for the kernel: the weakened gate list accepts an assignment the
 full list rejects. The assignment is built here (`keyAssign`), carries included, from the numbers
 of the row; `toyKey_honest` shows the builder fills an honest row that satisfies every gate.
 
-A tooth for the whole descriptor would need a Lean builder for the `ec` ladder as well; the
+A falsifier for the whole descriptor would need a Lean builder for the `ec` ladder as well; the
 corresponding whole-circuit mutations (an off-curve key, a lifted abscissa) are Rust tests over the
-pinned P-256 descriptor (`ecdsa_tooth_off_curve_key_isolated`,
-`ecdsa_tooth_noncanonical_abscissa_isolated`).
+pinned P-256 descriptor (`ecdsa_falsifier_off_curve_key_isolated`,
+`ecdsa_falsifier_noncanonical_abscissa_isolated`).
 -/
 
 namespace Dsig.Emit.P256
@@ -117,7 +116,7 @@ theorem toyKey_honest :
 
 /-- Without `c2` (`qy² ≡ qx³ + a qx + b`) the table accepts the off-curve key `(2, 85)`, which no
 signature verifies under; the full gate list rejects it. -/
-#tooth tooth_key_curve_dropped :
+theorem falsifier_key_curve_dropped :
     Sat (toyEcdsaCfg.keyDescriptor (toyEcdsaCfg.keyGatesWithout "c2")) (keyAssign toyEcdsaCfg 2 85 5)
         (keyAssign toyEcdsaCfg 2 85 5) ∧
       ¬ Sat (toyEcdsaCfg.keyDescriptor toyEcdsaCfg.keyGates) (keyAssign toyEcdsaCfg 2 85 5)
@@ -128,7 +127,7 @@ signature verifies under; the full gate list rejects it. -/
 
 /-- Without `rxc` (`xc + z + 1 = p`) the table accepts the abscissa `3 + p`, whose reduction
 `(3 + p) mod n = 31` is not `3 mod n`; the full gate list rejects it. -/
-#tooth tooth_key_canonical_abscissa_dropped :
+theorem falsifier_key_canonical_abscissa_dropped :
     Sat (toyEcdsaCfg.keyDescriptor (toyEcdsaCfg.keyGatesWithout "rxc")) (keyAssign toyEcdsaCfg 2 84 254)
         (keyAssign toyEcdsaCfg 2 84 254) ∧
       ¬ Sat (toyEcdsaCfg.keyDescriptor toyEcdsaCfg.keyGates) (keyAssign toyEcdsaCfg 2 84 254)

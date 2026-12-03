@@ -1,4 +1,3 @@
-import Dsig.Tooth
 
 /-! Finite ground Datalog. A fact is a relation number and a tuple of natural-valued columns. Each rule is a ground instance. Relations in one stratum can recurse
 mutually. A test names a strictly earlier table (index zero is the most recent).
@@ -390,11 +389,11 @@ private def revoked : Fact := (1,[9,4])
 private def permit : Fact := (2,[9,4])
 private def grant : Rule := ⟨permit,[],[(0,.absent revoked)]⟩
 
-#tooth tooth_partial_edb_fakes_negation :
+theorem falsifier_partial_edb_fakes_negation :
     gap revoked [] = true ∧ gap revoked [revoked] = false ∧
     checkStratumClosed ⟨[revoked],[]⟩ [] ⟨[],[]⟩ = false := by decide
 
-#tooth tooth_negation_retracts_on_append :
+theorem falsifier_negation_retracts_on_append :
     Derives ⟨[],[grant]⟩ [[]] permit ∧ ¬ Derives ⟨[],[grant]⟩ [[revoked]] permit := by
   constructor
   · apply Derives.fire (r := grant) (by decide)

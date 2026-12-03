@@ -333,10 +333,16 @@ impl Device {
     }
 
     /// GPU-accelerated zero-knowledge WHIR round-0 commitment: computes the Reed–Solomon LDE of
-    /// `coeffs` (`c_f || B`) in VRAM, evaluates the 5 `Fp` limbs of the `Ext5` mask polynomial
-    /// `mask_coeffs` (`R^(y_j)`) via GPU `WhirLde` (`fold_k = 0`), and commits the ZK leaves
-    /// `hash_leaf(tree_nonce | salt_j | Z^|fiber_j | R^(y_j))` into a VRAM-resident 50-byte
-    /// (`400`-bit) `TurboSHAKE256` [`GpuMerkleTree`], bit-identical to `dsig_whir::commit` (`zk = true`).
+    /// `coeffs` (`c_f || B`) on GPU (keeping the `fibers` buffer in VRAM for selective opens and
+    /// folds), evaluates the 5 `Fp` limbs of the `Ext5` mask polynomial `mask_coeffs` (`R^(y_j)`)
+    /// via GPU `WhirLde` (`fold_k = 0`), packs the ZK leaf rows
+    /// `(tree_nonce | salt_j | Z^|fiber_j | R^(y_j))` on the host, and uploads them to build a
+    /// VRAM-resident 50-byte (`400`-bit) `TurboSHAKE256` [`GpuMerkleTree`], bit-identical to
+    /// `dsig_whir::commit` (`zk = true`).
+    ///
+    /// Note: unlike non-ZK [`Self::whir_lde_commit_words`] (which hashes directly from the
+    /// VRAM-resident fiber buffer with zero host bounce), ZK leaf assembly downloads the fiber
+    /// codeword and mask limbs to pack `tree_nonce` + per-leaf salts on CPU before Merkle upload.
     pub fn whir_lde_commit_zk_words(
         &self,
         coeffs: &[u64],

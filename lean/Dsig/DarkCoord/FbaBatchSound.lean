@@ -26,8 +26,8 @@ orders, so that no 34-bit running sum wraps, and a 34-bit volume (`tape_loader::
 refuses parameter vectors outside it). `Canon` is wider than `dark_fba::statement_shape`, which
 also requires a nonempty book and the tick `64` at volume `0`; the theorem covers both.
 
-Tooth: `batchSpec_pins_clearing` (the book on which owner receipts admit a forged clearing admits
-only the maximum-volume, lowest tick under `BatchSpec`). The Rust teeth over the composed tape are
+Falsifier: `batchSpec_pins_clearing` (the book on which owner receipts admit a forged clearing admits
+only the maximum-volume, lowest tick under `BatchSpec`). The Rust falsifiers over the composed tape are
 in `dark_fba::tests` (forged clearings, output wires and note bits, the marginal ranking and the
 empty-quantity word).
 -/
@@ -1419,9 +1419,9 @@ theorem batchSpec_crossing {s : FbaStmt} {d : Nat} {ops : List OrderOpen} (hb : 
   obtain ⟨hf1, hf2⟩ := hOks.filled_le
   exact crossing_check hp _ t3 t4 h3 (by omega) (by omega) h6
 
-/-! ## 12. Tooth: the specification pins the clearing -/
+/-! ## 12. Falsifier: the specification pins the clearing -/
 
-/-- On the book of `tooth_ownerReceiptsOnly_admits_forged_clearing` (a buy of 4 at tick 3, a sell
+/-- On the book of `falsifier_ownerReceiptsOnly_admits_forged_clearing` (a buy of 4 at tick 3, a sell
     of 4 at tick 1), on which owner receipts admit the clearing `(tick 2, volume 2)`, `BatchSpec`
     admits only volume 4 at tick 1, whatever the reference tick, fills and keys. -/
 theorem batchSpec_pins_clearing {s : FbaStmt} {d : Nat} {op0 op1 : OrderOpen}

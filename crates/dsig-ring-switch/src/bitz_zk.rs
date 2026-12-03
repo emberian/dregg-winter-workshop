@@ -159,7 +159,7 @@
 //!   into `GF(2^64)`. The ring switch's rows are 64-bit words, so its query forces every row of the
 //!   committed symbols into `GF(2^64)` except for at most 319 of the `2^320` values of `alpha`, and
 //!   then certifies the table of limb 0, which is binary by construction
-//!   (`Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`; teeth in `bitz_bridge::zk`).
+//!   (`Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`; falsifiers in `bitz_bridge::zk`).
 //!
 //! # 5. Mask commitments
 //!

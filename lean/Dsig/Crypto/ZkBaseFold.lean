@@ -40,11 +40,11 @@ The right inverse `Ainv` is [Dia25, Lemma 4.4] and is a hypothesis here; `Dsig.C
 constructs and proves it (together with `WindowedRightInverse`, zeroing pad indices `j ≥ κ`) for the
 concrete Lin–Chung–Han novel basis on the affine domain, and instantiates it on `BinExt320`.
 
-Teeth: `tooth_no_pads_reveals_message` (without pads, `κ = 0`, the opened symbol of the committed
+Falsifiers: `falsifier_no_pads_reveals_message` (without pads, `κ = 0`, the opened symbol of the committed
 codeword is a function of the message, so two messages with the same claim are told apart) and
-`tooth_coin_map_must_shift_mask` (with pads, the coin map that keeps the mask as it is does not
+`falsifier_coin_map_must_shift_mask` (with pads, the coin map that keeps the mask as it is does not
 match the views of two messages with the same claim, so the mask shift in `phi` is needed; this is a
-tooth of the bijection, not a leak, since a uniform mask stays uniform under a shift).
+falsifier of the bijection, not a leak, since a uniform mask stays uniform under a shift).
 
 [Dia25] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
 -/
@@ -266,13 +266,13 @@ theorem simulator_view (Ainv : (Nat → F) → Nat → F) (hA : RightInverse S A
 
 end Simulator
 
-/-! ## Teeth
+/-! ## Falsifiers
 
 Over `Int`: two low coefficients, one queried point with `B_0 = 1`, `B_1 = 2`, and the query
 `λ(t) = t_0 + t_1`. The messages `(1, 0)` and `(0, 1)` have the same claim `1`. -/
 
 /-- The shape with `κ` pads, each high basis value `1`. -/
-def toothShape (κ : Nat) : Shape Int where
+def falsifierShape (κ : Nat) : Shape Int where
   m := 2
   κ := κ
   q := 1
@@ -283,23 +283,23 @@ def toothShape (κ : Nat) : Shape Int where
 def t₁ : Nat → Int := fun j => if j = 0 then 1 else 0
 def t₂ : Nat → Int := fun j => if j = 1 then 1 else 0
 
-theorem tooth_same_claim : query (toothShape 0) t₁ = query (toothShape 0) t₂ := by
-  simp [query, toothShape, psum, t₁, t₂]
+theorem falsifier_same_claim : query (falsifierShape 0) t₁ = query (falsifierShape 0) t₂ := by
+  simp [query, falsifierShape, psum, t₁, t₂]
 
 /-- **Without pads the view reveals the message.** With `κ = 0` the opened symbol of the
 committed codeword is `1` for `t₁` and `2` for `t₂`, whatever the randomness: no simulator from
 the claim alone exists. -/
-theorem tooth_no_pads_reveals_message (α : Int) (p a b p' a' b' : Nat → Int) :
-    (view (toothShape 0) α t₁ p a b).committed 0 = 1 ∧
-      (view (toothShape 0) α t₂ p' a' b').committed 0 = 2 := by
-  simp [view, opened, low, high, toothShape, psum, t₁, t₂]
+theorem falsifier_no_pads_reveals_message (α : Int) (p a b p' a' b' : Nat → Int) :
+    (view (falsifierShape 0) α t₁ p a b).committed 0 = 1 ∧
+      (view (falsifierShape 0) α t₂ p' a' b').committed 0 = 2 := by
+  simp [view, opened, low, high, falsifierShape, psum, t₁, t₂]
 
 /-- Without pads the pads map has no right inverse: [Dia25, Lemma 4.4] is a real hypothesis. -/
-theorem tooth_no_pads_no_right_inverse (Ainv : (Nat → Int) → Nat → Int) :
-    ¬ RightInverse (toothShape 0) Ainv := by
+theorem falsifier_no_pads_no_right_inverse (Ainv : (Nat → Int) → Nat → Int) :
+    ¬ RightInverse (falsifierShape 0) Ainv := by
   intro h
   have := h (fun _ => 1) 0 (by decide)
-  simp [high, toothShape, psum] at this
+  simp [high, falsifierShape, psum] at this
 
 /-- **The coin map must shift the mask.** With one pad (so the opened symbols can be matched) but
 the mask's low half kept as it is, the combined oracle's low half differs between the two messages
@@ -307,18 +307,18 @@ at `α = 1` for every mask. So the shift `a ↦ a + α (t₁ - t₂)` of `phi` i
 bijection.
 
 This does not show that a scheme leaks: the views at the same mask differ, but a uniform mask
-shifted by a fixed amount is still uniform. Leakage without pads is `tooth_no_pads_reveals_message`. -/
-theorem tooth_coin_map_must_shift_mask (p a b p' b' : Nat → Int) :
-    (view (toothShape 1) 1 t₁ p a b).gLow 0 ≠ (view (toothShape 1) 1 t₂ p' a b').gLow 0 := by
-  simp [view, toothShape, t₁, t₂]
+shifted by a fixed amount is still uniform. Leakage without pads is `falsifier_no_pads_reveals_message`. -/
+theorem falsifier_coin_map_must_shift_mask (p a b p' b' : Nat → Int) :
+    (view (falsifierShape 1) 1 t₁ p a b).gLow 0 ≠ (view (falsifierShape 1) 1 t₂ p' a b').gLow 0 := by
+  simp [view, falsifierShape, t₁, t₂]
   omega
 
 /-- With one pad the right inverse exists (`Ainv v = (v_0, 0, …)`), and the simulator applies. -/
-theorem tooth_one_pad_right_inverse :
-    RightInverse (toothShape 1) (fun v j => if j = 0 then v 0 else 0) := by
+theorem falsifier_one_pad_right_inverse :
+    RightInverse (falsifierShape 1) (fun v j => if j = 0 then v 0 else 0) := by
   intro v i hi
-  have : i = 0 := by simpa [toothShape] using hi
+  have : i = 0 := by simpa [falsifierShape] using hi
   subst this
-  simp [high, toothShape, psum]
+  simp [high, falsifierShape, psum]
 
 end Dsig.Crypto.ZkBaseFold

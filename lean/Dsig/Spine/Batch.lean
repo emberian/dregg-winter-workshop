@@ -154,21 +154,21 @@ theorem spine_sound (m : List Bool → R) (cops : List (Coprocessor R))
 
 end Domain
 
-/-! ## Teeth
+/-! ## Falsifiers
 
 Over `Int`, with two claims. -/
 
 /-- A verifier that adds the claims without a challenge (the combination at `η = 1`) accepts
 the false claims `(1, 0)` for the true values `(0, 1)`. -/
-theorem tooth_unweighted_sum_accepts_false_claims :
+theorem falsifier_unweighted_sum_accepts_false_claims :
     ([1, 0] : List Int) ≠ [0, 1] ∧ rlc (1 : Int) [0, 1] = rlc 1 [1, 0] := by decide
 
 /-- The same false claims are rejected at `η = 2`. -/
-theorem tooth_false_claims_rejected : rlc (2 : Int) [0, 1] ≠ rlc 2 [1, 0] := by decide
+theorem falsifier_false_claims_rejected : rlc (2 : Int) [0, 1] ≠ rlc 2 [1, 0] := by decide
 
 /-- The bound `K - 1` is attained: for the true values `(2, -1)` the false claims `(0, 0)`
 pass at the one challenge `η = 2`. -/
-theorem tooth_bound_attained :
+theorem falsifier_bound_attained :
     ([0, 0] : List Int) ≠ [2, -1] ∧ rlc (2 : Int) [2, -1] = rlc 2 [0, 0] ∧
       (([0, 1, 2, 3] : List Int).filter fun η => decide (rlc η [2, -1] = rlc η [0, 0])).length = 1 := by
   decide
@@ -177,7 +177,7 @@ theorem tooth_bound_attained :
 segment `sel = [true]` and `0` elsewhere has extension `1` at the point `0` lifted with that
 selector and `0` at the same point lifted with the selector `[false]`. A verifier that lifts
 with the wrong selector therefore checks a claim about another segment. -/
-theorem tooth_wrong_selector_reads_another_segment :
+theorem falsifier_wrong_selector_reads_another_segment :
     let m : List Bool → Int := fun bs => if bs = [false, true] then 1 else 0
     mle ([0] ++ [true].map bit) m = 1 ∧ mle ([0] ++ [false].map bit) m = 0 := by decide
 
@@ -276,47 +276,106 @@ theorem proximityRadius_strictly_inside_johnson (r : Nat) (hr : 1 ≤ r) :
     _ < (k + 2 + 1) * (k + 2 + 1) * (k + 2) :=
         Nat.mul_lt_mul_of_pos_right hstep (by omega)
 
-/-- **Subfield Johnson-boundary obstruction** (cf. Dao–Kominers–Thaler–Zheng, ePrint 2026/2424):
-on `N = 4` points at rate `ρ = 1/4` (`K = 1`), the Johnson agreement threshold is `√ρ = 1/2`
-(distance `2`). Taking `u₀ = [1, 0, 0, 0]` in `GF(2^64)` and `u₁ = [0, Y, 0, 0]` in `GF(2^320)`
-(`proj (u₁ 1) ≠ u₁ 1`), EVERY nonzero challenge `α ∈ GF(2^320)` produces `u₀ + α u₁` at exact
-Johnson distance `2` from the zero codeword, whereas unique decoding `(N - K) / 2 = 1` strictly
-rejects distance `2`. -/
+/-- **Real `GF(2^64)` additive-subspace Reed-Solomon Johnson-boundary obstruction** (cf. `[DKTZ26]` /
+`[BCIKS20]`): on the 3-dimensional `GF(2)`-linear subspace `V = span_{GF(2)}{1, X, X^2} ⊂ GF(2^64)`
+(`N = 8` distinct points) and the Reed-Solomon code `RS[GF(2^64), V, k = 2]` (rate `ρ = 1/4`,
+unique-decoding radius `(8 - 2) / 2 = 3`, Johnson distance `(1 - √ρ) * 8 = 4`):
+1. Taking the 2-dim subspace `H = span{1, X} ⊂ V`, its monic degree-4 vanishing polynomial
+   `Z_H(x) = x^4 + (X^2 + X + 1) x^2 + (X^2 + X) x` has exact RS distance `4` from **every**
+   degree-`< 2` polynomial `a + b x` over `GF(2^64)` (proved by degree-4 root counting), and
+   agrees at exact Johnson distance `4` with **two distinct** RS codewords (`0` and `Z_H(X^2)`),
+   breaking unique decoding (`3 < 4`).
+2. For the normalized pair `(u₀, u₁) = (Z_H / Z_H(X^2), Z_{H'} / Z_{H'}(X))` on
+   `H' = span{1, X^2}`, every `GF(2)` combination `u₀ + α u₁` (`α ∈ {0, 1}`) lies at exact
+   Johnson distance `4` from the zero RS codeword, yet their correlated agreement with `(0, 0)`
+   is only `|H ∩ H'| = 2 < 4`. -/
 theorem subfield_johnson_boundary_obstruction :
-    let u₀ : Nat → Dsig.BinField.BinExt320 := fun i => if i = 0 then one else zero
-    let u₁ : Nat → Dsig.BinField.BinExt320 := fun i => if i = 1 then Dsig.BinField.BinExt320.Y else zero
-    Dsig.Crypto.RingSwitchSubfield.proj (u₁ 1) ≠ u₁ 1 ∧
-      (4 - 1) / 2 = 1 ∧
-      ∀ α : Dsig.BinField.BinExt320, α ≠ zero →
-        hammingDist 4 (fun i => add (u₀ i) (mul α (u₁ i))) (fun _ => zero) = 2 := by
-  intro u₀ u₁
-  have hproj : Dsig.Crypto.RingSwitchSubfield.proj (u₁ 1) ≠ u₁ 1 := by decide +kernel
-  have hYnz : Dsig.BinField.BinExt320.Y ≠ zero := by decide +kernel
-  refine ⟨hproj, rfl, fun α hα => ?_⟩
-  have h0 : decide (add (u₀ 0) (mul α (u₁ 0)) ≠ zero) = true := by
-    apply decide_eq_true
-    show add one (mul α zero) ≠ zero
-    rw [LawfulCommRing.mul_zero, add_zero]
-    exact fun h => LawfulIntegralDomain.zero_ne_one h.symm
-  have h1 : decide (add (u₀ 1) (mul α (u₁ 1)) ≠ zero) = true := by
-    apply decide_eq_true
-    show add zero (mul α Dsig.BinField.BinExt320.Y) ≠ zero
-    rw [zero_add]
-    exact LawfulIntegralDomain.mul_ne_zero hα hYnz
-  have h2 : decide (add (u₀ 2) (mul α (u₁ 2)) ≠ zero) = false := by
-    apply decide_eq_false
-    intro hne; apply hne
-    show add zero (mul α zero) = zero
-    rw [LawfulCommRing.mul_zero, add_zero]
-  have h3 : decide (add (u₀ 3) (mul α (u₁ 3)) ≠ zero) = false := by
-    apply decide_eq_false
-    intro hne; apply hne
-    show add zero (mul α zero) = zero
-    rw [LawfulCommRing.mul_zero, add_zero]
+    let V : List Dsig.BinField.GF2_64 := (List.range 8).map Dsig.BinField.GF2_64.ofNat
+    let zH : List Dsig.BinField.GF2_64 :=
+      [zero, Dsig.BinField.GF2_64.ofNat 6,
+       Dsig.BinField.GF2_64.ofNat 7, zero, Dsig.BinField.GF2_64.ofNat 1]
+    let zH' : List Dsig.BinField.GF2_64 :=
+      [zero, Dsig.BinField.GF2_64.ofNat 20,
+       Dsig.BinField.GF2_64.ofNat 21, zero, Dsig.BinField.GF2_64.ofNat 1]
+    let cH := UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat 4)
+    let cH' := UniPoly.evalCoeffs zH' (Dsig.BinField.GF2_64.ofNat 2)
+    let u0 : Nat → Dsig.BinField.GF2_64 := fun i =>
+      mul (Dsig.BinField.GF2_64.inv cH) (UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i))
+    let u1 : Nat → Dsig.BinField.GF2_64 := fun i =>
+      mul (Dsig.BinField.GF2_64.inv cH') (UniPoly.evalCoeffs zH' (Dsig.BinField.GF2_64.ofNat i))
+    V.Nodup ∧
+      (8 - 2) / 2 = 3 ∧
+      cH ≠ zero ∧
+      (∀ a b : Dsig.BinField.GF2_64,
+        4 ≤ hammingDist 8 (fun i => UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i))
+                          (fun i => UniPoly.evalCoeffs [a, b] (Dsig.BinField.GF2_64.ofNat i))) ∧
+      hammingDist 8 (fun i => UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i)) (fun _ => zero) = 4 ∧
+      hammingDist 8 (fun i => UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i)) (fun _ => cH) = 4 ∧
+      hammingDist 8 u0 (fun _ => zero) = 4 ∧
+      hammingDist 8 (fun i => add (u0 i) (u1 i)) (fun _ => zero) = 4 ∧
+      ((List.range 8).countP fun i => decide (u0 i = zero ∧ u1 i = zero)) = 2 := by
+  intro V zH zH' cH cH' u0 u1
+  have hVnodup : V.Nodup := by decide +kernel
+  have hcH : cH ≠ zero := by decide +kernel
+  refine ⟨hVnodup, rfl, hcH, ?_, by decide +kernel, by decide +kernel,
+    by decide +kernel, by decide +kernel, by decide +kernel⟩
+  intro a b
+  -- `diff(x) = zH(x) - (a + b*x)` is monic of degree 4 over `GF(2^64)`, so it has <= 4 roots on `V`.
+  let diff : List Dsig.BinField.GF2_64 :=
+    [sub zero a, sub (Dsig.BinField.GF2_64.ofNat 6) b,
+     Dsig.BinField.GF2_64.ofNat 7, zero, Dsig.BinField.GF2_64.ofNat 1]
+  have h1nz : Dsig.BinField.GF2_64.ofNat 1 ≠ zero := by decide +kernel
+  have hnz : ∃ c ∈ diff, c ≠ zero := ⟨Dsig.BinField.GF2_64.ofNat 1, by simp [diff], h1nz⟩
+  have hroots : (V.filter fun x => decide (UniPoly.evalCoeffs diff x = zero)).length ≤ 4 :=
+    Dsig.Piop.schwartzZippel_roots_le_deg 4 ⟨diff⟩ V hVnodup (by simp [diff]) hnz
+  have hdiff_eval : ∀ x : Dsig.BinField.GF2_64,
+      UniPoly.evalCoeffs diff x = sub (UniPoly.evalCoeffs zH x) (UniPoly.evalCoeffs [a, b] x) := by
+    intro x
+    simp only [diff, zH, UniPoly.evalCoeffs]
+    field_alg
+  have heq_roots : (V.filter fun x => decide (UniPoly.evalCoeffs diff x = zero)).length
+      = ((List.range 8).filter fun i =>
+          decide (UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i) =
+                  UniPoly.evalCoeffs [a, b] (Dsig.BinField.GF2_64.ofNat i))).length := by
+    have hfm : V.filter (fun x => decide (UniPoly.evalCoeffs diff x = zero))
+        = ((List.range 8).filter fun i => decide (UniPoly.evalCoeffs diff (Dsig.BinField.GF2_64.ofNat i) = zero)).map
+            Dsig.BinField.GF2_64.ofNat := List.filter_map
+    rw [hfm, List.length_map]
+    have hpred : (fun i => decide (UniPoly.evalCoeffs diff (Dsig.BinField.GF2_64.ofNat i) = zero))
+        = (fun i => decide (UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i) =
+                            UniPoly.evalCoeffs [a, b] (Dsig.BinField.GF2_64.ofNat i))) := by
+      funext i
+      rw [hdiff_eval]
+      exact decide_eq_decide.mpr ⟨fun h => eq_of_sub_eq_zero h, fun h => by rw [h, sub_self]⟩
+    rw [hpred]
+  rw [heq_roots] at hroots
+  have hpart :
+      ((List.range 8).countP fun i =>
+          decide (UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i) ≠
+                  UniPoly.evalCoeffs [a, b] (Dsig.BinField.GF2_64.ofNat i))) +
+      ((List.range 8).filter fun i =>
+          decide (UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i) =
+                  UniPoly.evalCoeffs [a, b] (Dsig.BinField.GF2_64.ofNat i))).length = 8 := by
+    have hsum : ∀ (xs : List Nat) (p : Nat → Bool),
+        xs.countP (fun i => !p i) + (xs.filter p).length = xs.length := by
+      intro xs p
+      induction xs with
+      | nil => simp
+      | cons x xs ih =>
+        cases hp : p x <;> simp [hp] <;> omega
+    have hneg : (fun i => decide (UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i) ≠
+                                  UniPoly.evalCoeffs [a, b] (Dsig.BinField.GF2_64.ofNat i)))
+        = (fun i => !decide (UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i) =
+                             UniPoly.evalCoeffs [a, b] (Dsig.BinField.GF2_64.ofNat i))) := by
+      funext i; by_cases h : UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i) =
+                             UniPoly.evalCoeffs [a, b] (Dsig.BinField.GF2_64.ofNat i) <;> simp [h]
+    rw [hneg]
+    simpa using hsum (List.range 8) (fun i =>
+      decide (UniPoly.evalCoeffs zH (Dsig.BinField.GF2_64.ofNat i) =
+              UniPoly.evalCoeffs [a, b] (Dsig.BinField.GF2_64.ofNat i)))
   unfold hammingDist
-  have hr4 : List.range 4 = [0, 1, 2, 3] := rfl
-  rw [hr4]
-  simp only [List.countP_cons, List.countP_nil, h0, h1, h2, h3, Bool.false_eq_true, ↓reduceIte]
+  dsimp only
+  omega
 
 /-- **BaseFold trajectory query soundness.** If at most `(1 - δ) D = ((2^r + 1) / 2^(r + 1)) D`
 stage-0 fibers pass fold-consistency and final-codeword checks (`goodFib`), then across all `D^q`
@@ -1490,11 +1549,11 @@ private theorem deployed_classical128_64 :
       classicalRomEnvelope (binPcsRbrError (deployedClassical128Spec 64) 1024) ≤ Frac.twoNeg 128 := by
   constructor <;> rbr_bound
 
-/-- **Deployed `BinPcsParams::qrom_128` concrete soundness (`13 ≤ bitVars ≤ 59`).**
+/-- **Deployed `BinPcsParams::qrom_128` concrete soundness (`bitVars ≤ 59`).**
 Every deployed `qrom_128` parameter set achieves per-round RBR error `≤ 2^-264` (for up to
 `1024` batched claims) and `[CDHZ25]` QROM soundness `≤ 2^-128` at `t = 2^64` queries.
 Proved via exact endpoint verification (`bitVars ∈ {55, 58, 59}`) and monotonicity in `bitVars`. -/
-theorem deployed_binPcs_qrom128_sound (bitVars : Nat) (_hlo : 13 ≤ bitVars) (hhi : bitVars ≤ 59) :
+theorem deployed_binPcs_qrom128_sound (bitVars : Nat) (hhi : bitVars ≤ 59) :
     let p := deployedQrom128Spec bitVars
     binPcsRbrError p 1024 ≤ Frac.twoNeg 264 ∧
       qromEnvelope p.challengeRounds (binPcsRbrError p 1024) ≤ Frac.twoNeg 128 := by
@@ -1515,10 +1574,10 @@ theorem deployed_binPcs_qrom128_sound (bitVars : Nat) (_hlo : 13 ≤ bitVars) (h
     · have h59 : bitVars = 59 := by omega
       subst h59; exact deployed_qrom128_59
 
-/-- **Deployed `BinPcsParams::classical_128` concrete soundness (`13 ≤ bitVars ≤ 64`).**
+/-- **Deployed `BinPcsParams::classical_128` concrete soundness (`bitVars ≤ 64`).**
 Every deployed `classical_128` parameter set achieves per-round RBR error `≤ 2^-192` and
 classical ROM soundness `≤ 2^-128` at `t = 2^64` queries. -/
-theorem deployed_binPcs_classical128_sound (bitVars : Nat) (_hlo : 13 ≤ bitVars) (hhi : bitVars ≤ 64) :
+theorem deployed_binPcs_classical128_sound (bitVars : Nat) (hhi : bitVars ≤ 64) :
     let p := deployedClassical128Spec bitVars
     binPcsRbrError p 1024 ≤ Frac.twoNeg 192 ∧
       classicalRomEnvelope (binPcsRbrError p 1024) ≤ Frac.twoNeg 128 := by
@@ -1557,8 +1616,8 @@ theorem infeasible_binPcs_qrom128_from_60 (bitVars queries : Nat) (h60 : 60 ≤ 
 
 /--
 info: [IACR-AUDIT PASS] Dsig.Spine.binPcs_opening_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 9 | pred_hyps: [Dsig.Crypto.RingSwitchSubfield.ofLimb0, Dsig.Crypto.RingSwitchSubfield.query, Dsig.Piop.UniPoly.eval, Dsig.Spine.BCIKS20_UniqueDecodingBaseFoldSound, Dsig.Spine.BinPcsSpec.wordVars, Dsig.Spine.Claim.Holds, Dsig.Spine.combinedHiWeight, Dsig.Spine.committedBitTable, Dsig.Spine.extBit, param:Gring, param:Tsum, param:baseFoldAccepts, param:merkleCollision, param:trueP, param:wEval, param:wTable]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_qrom128_sound | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_classical128_sound | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_qrom128_sound | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
+[IACR-AUDIT PASS] Dsig.Spine.deployed_binPcs_classical128_sound | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Spine.infeasible_binPcs_qrom128_from_60 | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 -/
 #guard_msgs in

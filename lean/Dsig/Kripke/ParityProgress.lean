@@ -1,4 +1,3 @@
-import Dsig.Tooth
 
 /-!
 # `Dsig.Kripke.ParityProgress` — Jurdziński small progress measures as a flat certificate
@@ -30,7 +29,7 @@ Contents.
    `B ^ ⌈d/2⌉ < 2 ^ W` the whole tuple is one `W`-bit word per vertex and `▷_p` is a single
    comparison of two words shifted by `B ^ (p / 2)`.
 5. `evenLoop_valid`: the even self-loop carries a valid measure below `⊤`.
-6. `tooth_nonstrict_odd_admits_losing_self_loop`: with a non-strict comparison at odd priorities
+6. `falsifier_nonstrict_odd_admits_losing_self_loop`: with a non-strict comparison at odd priorities
    the one-vertex odd self-loop is certified although `even` loses it.
 -/
 
@@ -688,7 +687,7 @@ theorem evenLoop_valid :
   · intro hn
     cases hn
 
-/-! ## 6. Tooth: the comparison at an odd priority must be strict -/
+/-! ## 6. Falsifier: the comparison at an odd priority must be strict -/
 
 /-- `Prog` with the strictness at odd priorities dropped. -/
 def WeakProg {h : Nat} {n : Nat → Nat} (p : Nat) : ProgressVal h n → ProgressVal h n → Prop
@@ -712,7 +711,7 @@ def oddLoop : ParityGame Unit 2 where
 self-loop (first conjunct) although every strategy of `even` runs the loop, whose maximum
 priority is `1` (second and third conjunct). The strict relation certifies nothing there: every
 valid measure is `⊤` on the vertex (fourth conjunct). -/
-#tooth tooth_nonstrict_odd_admits_losing_self_loop :
+theorem falsifier_nonstrict_odd_admits_losing_self_loop :
     (∃ ρ : Unit → ProgressVal (2 / 2) (fun _ => 1), WeakValid oddLoop ρ ∧ ρ () ≠ none) ∧
     (∀ σ : Unit → Unit, Step oddLoop σ () ()) ∧
     maxPrio oddLoop [()] = 1 ∧
@@ -735,7 +734,7 @@ valid measure is `⊤` on the vertex (fourth conjunct). -/
       rw [hρ] at hP
       exact absurd (prog_some_odd (by decide) hP) (lexLt_irrefl _ _ _)
 
-/-- info: 'Dsig.Kripke.ParityProgress.tooth_nonstrict_odd_admits_losing_self_loop' does not depend on any axioms -/
-#guard_msgs in #print axioms tooth_nonstrict_odd_admits_losing_self_loop
+/-- info: 'Dsig.Kripke.ParityProgress.falsifier_nonstrict_odd_admits_losing_self_loop' does not depend on any axioms -/
+#guard_msgs in #print axioms falsifier_nonstrict_odd_admits_losing_self_loop
 
 end Dsig.Kripke.ParityProgress

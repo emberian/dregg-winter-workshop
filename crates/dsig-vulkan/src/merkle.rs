@@ -243,6 +243,7 @@ impl Device {
         let cap_bytes = (cap_count * DIGEST_STRIDE_BYTES) as u64;
         let mut steps = vec![
             Step::Upload(&rows, in_bytes),
+            Step::Zero(&nodes, DIGEST_STRIDE_BYTES as u64),
             Step::TimerStart,
         ];
         append_merkle_dispatches(&mut steps, &rows, &nodes, leaves, leaf_words)?;
@@ -273,14 +274,20 @@ impl Device {
     /// buffer (`total_words` `u64` words, `leaf_words` per leaf) with zero PCIe upload.
     pub fn merkle_tree_from_buffer(&self, rows: &Buffer, total_words: usize, leaf_words: usize) -> Result<GpuMerkleTree, Error> {
         let leaves = check_leaf_shape(total_words, leaf_words)?;
-        if (total_words * 8) as u64 > rows.capacity() {
+        let need_bytes = total_words
+            .checked_mul(8)
+            .ok_or(Error::Vulkan(crate::VulkanError::OutOfBounds))? as u64;
+        if need_bytes > rows.size() {
             return Err(Error::Vulkan(crate::VulkanError::OutOfBounds));
         }
         let node_bytes = (2 * leaves * DIGEST_STRIDE_BYTES) as u64;
         let nodes = self.buffer(node_bytes)?;
         let cap_count = (2 * leaves).min(CAP_NODES);
         let cap_bytes = (cap_count * DIGEST_STRIDE_BYTES) as u64;
-        let mut steps = vec![Step::TimerStart];
+        let mut steps = vec![
+            Step::Zero(&nodes, DIGEST_STRIDE_BYTES as u64),
+            Step::TimerStart,
+        ];
         append_merkle_dispatches(&mut steps, rows, &nodes, leaves, leaf_words)?;
         steps.push(Step::TimerStop);
         steps.push(Step::Download(&nodes, 0, cap_bytes));
@@ -483,9 +490,18 @@ mod index_tests {
         }).unwrap();
         let overrun = device.run_with(&[Step::Download(&small, 31, 2)], |_| ());
         assert!(matches!(overrun, Err(Error::Vulkan(crate::VulkanError::OutOfBounds))));
+        // `small` came from a pooled >= 512 B bucket, yet `logical_size == 32` (4 words):
+        // dispatching `merkle_tree_from_buffer` for 8 words (64 B) must reject with OutOfBounds
+        // instead of reading past the SSBO descriptor range.
+        assert!(small.capacity() >= 64 && small.size() == 32);
+        assert!(matches!(
+            device.merkle_tree_from_buffer(&small, 8, 1),
+            Err(Error::Vulkan(crate::VulkanError::OutOfBounds))
+        ));
 
         let words = [1, 2, 3, 4];
         let tree = device.merkle_tree_resident_words(&words, 1).unwrap();
+        assert_eq!(tree.cap[0], [0u8; 50], "nodes[0] must be zeroed");
         assert_eq!(tree.root(), crate::cpu::merkle_tree_words(&words, 1).unwrap().root());
         let salted = device.merkle_tree_salted_resident_words(&words, 1, [7; 32]).unwrap();
         assert_eq!(tree.leaf_digests(&device, &[0, 3]).unwrap().len(), 2);

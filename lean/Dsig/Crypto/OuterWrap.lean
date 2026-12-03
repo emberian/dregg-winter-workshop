@@ -53,9 +53,9 @@ stages between the inner protocol and the lattice opening.
   and needs only the domain property.
   `wrap_end_to_end_sound_shipped` (§10) is the composition at those two fields.
 
-`#tooth`s: `tooth_parity_only_verifier_accepts_a_false_claim`,
-`tooth_count_equation_wraps_below_the_table_length`, `tooth_non_boolean_column_breaks_the_count`,
-and `tooth_without_the_extractor_every_triple_can_be_accepted`, which instantiates
+`theorem`s: `falsifier_parity_only_verifier_accepts_a_false_claim`,
+`falsifier_count_equation_wraps_below_the_table_length`, `falsifier_non_boolean_column_breaks_the_count`,
+and `falsifier_without_the_extractor_every_triple_can_be_accepted`, which instantiates
 `wrap_end_to_end_sound` to show its `extractor` hypothesis is load-bearing.
 -/
 
@@ -717,7 +717,7 @@ assumption about the fields is left. What is left:
   (`link`, which also absorbs the sumcheck's own error, and `inner`);
 * the no-wrap conditions `hrow` and `hc`, rows shorter than `p61` and counts below it, which the
   implementation meets because `bridge.rs` caps `l1` at 31 (a fact about the Rust, not proved
-  here; `tooth_count_equation_wraps_below_the_table_length` shows what fails without them);
+  here; `falsifier_count_equation_wraps_below_the_table_length` shows what fails without them);
 * shape conditions (`hK`, `hlen`, `hclen`) and distinct challenge sets (`hS₁`, `hS₂`);
 * and the model itself: `Accept`, `rows`, `counts`, `Check` and `truth` are parameters, not the
   implementation's functions. -/
@@ -747,19 +747,19 @@ theorem wrap_end_to_end_sound_shipped {P : Type} (K : Nat)
   wrap_end_to_end_sound Dsig.Piop.p61 K castNat_ext5_inj Accept ext openBad eOpen rows counts Check
     extractor hK hlen hrow hc claimed truth hclen Rel link inner failed S₁ hS₁ Sρ S₂ hS₂ hOpen
 
-/-! ## 11. Teeth -/
+/-! ## 11. Falsifiers -/
 
 /-- A verifier that stopped at the parity check accepts a false claim: for the table `[1, 1]`
 and the row `[1, 1]` the true coordinate is `0`, the claimed count `1` has parity `1`, and no
 count equation is consulted. The count equation rejects it (`2 ≠ 1`). -/
-#tooth tooth_parity_only_verifier_accepts_a_false_claim :
+theorem falsifier_parity_only_verifier_accepts_a_false_claim :
     gf2BitDot [true, true] [true, true] = false ∧ decide (1 % 2 = 1) = true ∧
       natBitDot [true, true] [true, true] ≠ 1 := by decide
 
 /-- Without the no-wrap condition the count equation does not determine the parity: modulo `3`,
 a table of three ones has count `3 ≡ 0`, and the claimed count `0` has the wrong parity.
 `count_eq_of_mod_eq` needs the row to be shorter than the modulus. -/
-#tooth tooth_count_equation_wraps_below_the_table_length :
+theorem falsifier_count_equation_wraps_below_the_table_length :
     natBitDot [true, true, true] [true, true, true] % 3 = 0 % 3 ∧
       gf2BitDot [true, true, true] [true, true, true] ≠ decide (0 % 2 = 1) := by decide
 
@@ -767,7 +767,7 @@ a table of three ones has count `3 ≡ 0`, and the claimed count `0` has the wro
 against the row `[1]` satisfies the form for the count `2`, which the bit column `[1]` does not,
 and which no bit column of length one can (its count is at most `1`). The opening's boolean
 zerocheck is what excludes such a column; the theorems above take `bs : List Bool`. -/
-#tooth tooth_non_boolean_column_breaks_the_count :
+theorem falsifier_non_boolean_column_breaks_the_count :
     rdot (wvec (5 : Int) [[1]]) [2] = rlc (5 : Int) [castNat 2] ∧
       rdot (wvec (5 : Int) [[1]]) [1] ≠ rlc (5 : Int) [castNat 2] := by decide
 
@@ -776,7 +776,7 @@ one equation and one claim whose claimed value is wrong, a relation that fails, 
 never passes, and a verdict that accepts every triple of a `1 × 1 × 2` grid. Every other
 hypothesis of the theorem holds; if `extractor` held as well, the theorem would bound the two
 accepted triples by `0`. So `extractor` is false here, and it is the only hypothesis that is. -/
-theorem tooth_without_the_extractor_every_triple_can_be_accepted :
+theorem falsifier_without_the_extractor_every_triple_can_be_accepted :
     ¬ (∀ x : (Fp61 × Unit) × Fp61, (fun _ => true) x = true → (fun _ => false) x = true ∨
       ((fun (_ : Fp61) (_ : Unit) (_ : List Bool) => False) x.1.1 x.1.2
           (((fun (_ : Fp61) (_ : Unit) => [0]) x.1.1 x.1.2).map fun c => decide (c % 2 = 1)) ∧
@@ -952,10 +952,10 @@ theorem blinded_bridge_bad_challenges_le_ext5
   have h := batch_bad_challenges_le _ _ hlen' hne'.symm S hS
   simpa [BlindedFormHolds, hc_len] using h
 
-/-- **Tooth: why the JL norm bound on the mask `m` is load-bearing.**
+/-- **Falsifier: why the JL norm bound on the mask `m` is load-bearing.**
 Without `|m| << p61 / 4`, a cheating prover can pick `m = (p61 + 1) / 2` so that
 `2 * m ≡ 1 (mod p61)` and `0 + 2 * m ≡ 1 (mod p61)`, flipping parity `0` to `1` modulo `p61`! -/
-#tooth tooth_unbounded_mask_flips_parity_mod_p61 :
+theorem falsifier_unbounded_mask_flips_parity_mod_p61 :
     (0 + 2 * ((Dsig.Piop.p61 + 1) / 2 : Int)) % (Dsig.Piop.p61 : Int) = 1 % (Dsig.Piop.p61 : Int) ∧
       decide ((1 : Int) % 2 = 1) ≠ decide ((0 : Nat) % 2 = 1) := by decide
 

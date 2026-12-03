@@ -1,5 +1,4 @@
 import Dsig.Piop.Core
-import Dsig.Tooth
 
 /-! # `Dsig.Category.HypergraphOptic` — open-hypergraph adjoint optics, quadratic and Hadamard layers, and the layer sumcheck
 
@@ -14,7 +13,7 @@ Reverse-mode adjoint calculus over any `LawfulCommRing R`.
    `⟨q, A^D x⟩ = ⟨(Aᵀ)^D q, x⟩` with the boundary legs.
 3. **Instances of the linear pairing.** `wiringLayer_adjoint_claim_iff` (one layer) and
    `recurrence_reverse_adjoint_exact` (a `T`-step scalar recurrence against its backward costate
-   sweep), with `tooth_wrong_transpose_breaks_adjoint_pairing`.
+   sweep), with `falsifier_wrong_transpose_breaks_adjoint_pairing`.
 4. **Multiplication gates.** `QuadGates R W G` has two input wires per gate. `stepMulGates` is
    the degree-2 map, `stepQuad` adds it to the linear edges (`stepQuad_no_gates` is the
    degree-1 case), `stepMulGates_add` is its second-order expansion and
@@ -607,8 +606,8 @@ theorem recurrence_reverse_adjoint_exact {R : Type} [LawfulCommRing R] {T : Nat}
       (fun w _ q => readout_scatter_adjoint _ w q))
     u m q
 
-/-- `#tooth`: Omitting the `s ↔ t` edge reversal in the backward pass breaks $\langle q, F(x) \rangle = \langle \tilde{F}(q), x \rangle$! -/
-#tooth tooth_wrong_transpose_breaks_adjoint_pairing :
+/-- `theorem`: Omitting the `s ↔ t` edge reversal in the backward pass breaks $\langle q, F(x) \rangle = \langle \tilde{F}(q), x \rangle$! -/
+theorem falsifier_wrong_transpose_breaks_adjoint_pairing :
     let G : OpenHypergraph Fp61 2 1 2 2 := {
       s := fun _ => ⟨0, by decide⟩
       t := fun _ => ⟨1, by decide⟩
@@ -977,7 +976,7 @@ end Ring
 /-- The sign in the lower-right block matters. With the lower half computed as
 `H v - H u` in place of `H u - H v` on two wires, the map is no longer its own adjoint, while
 the Hadamard layer is, on the same vectors. -/
-#tooth tooth_wrong_hadamard_sign_breaks_self_adjoint :
+theorem falsifier_wrong_hadamard_sign_breaks_self_adjoint :
     let broken : Vec Fp61 (hadDim 1) → Vec Fp61 (hadDim 1) := fun x =>
       appendVec (m := 1) (n := 1) (fun i => Fp61.add (fstVec x i) (sndVec x i))
         (fun i => Fp61.sub (sndVec x i) (fstVec x i))
@@ -989,7 +988,7 @@ the Hadamard layer is, on the same vectors. -/
 
 /-- The multiplication layer is not linear: one gate squaring wire `0`, at `w = 3` and at
 `2 * w`, gives `9` and `36`, not `18`. -/
-#tooth tooth_mul_layer_not_linear :
+theorem falsifier_mul_layer_not_linear :
     let Q : QuadGates Fp61 1 1 := {
       left := fun _ => ⟨0, by decide⟩
       right := fun _ => ⟨0, by decide⟩
@@ -1561,7 +1560,7 @@ value `15`. The honest prover is accepted at the challenges `(7, 11)`. A prover 
 with first message `16 - 6 X - 10 X²` is rejected there, and is accepted at `(1, 11)`: its
 message agrees with the true round polynomial `15 - 5 X - 10 X²` exactly at `X = 1`, so the
 bound of `mulLayer_sumcheck_soundness` cannot be replaced by zero. -/
-#tooth tooth_mulLayer_sumcheck_honest_accepts_cheat_caught :
+theorem falsifier_mulLayer_sumcheck_honest_accepts_cheat_caught :
     let Q : QuadGates Fp61 (hadDim 1) 1 := {
       left := fun _ => ⟨0, by decide⟩
       right := fun _ => ⟨1, by decide⟩

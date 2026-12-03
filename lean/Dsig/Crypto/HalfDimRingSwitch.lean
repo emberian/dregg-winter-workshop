@@ -1,4 +1,3 @@
-import Dsig.Tooth
 import Dsig.Piop.Core
 
 /-!
@@ -61,9 +60,9 @@ theorem p61_pos_and_inv2 :
 def forgedQuotient (s hForged : Nat) : Nat :=
   ((s + p61 - hForged) * inv2ModP61) % p61
 
-/-- `#tooth`: without bounding `q < (p61 - 1) / 2`, multiplying by `2^-1 = (p61 + 1) / 2 mod p61`
+/-- `theorem`: without bounding `q < (p61 - 1) / 2`, multiplying by `2^-1 = (p61 + 1) / 2 mod p61`
 flips `0 <-> 1` mod `p61` on concrete even/odd sums AND on every integer sum `s < p61`! -/
-#tooth tooth_unbounded_quotient_forges_parity :
+theorem falsifier_unbounded_quotient_forges_parity :
     ((1 + 2 * ((p61 - 1) / 2)) % p61 = 0 ∧ (0 + 2 * inv2ModP61) % p61 = 1) ∧
     ∀ s : Nat, s < p61 →
       let hFlipped := 1 - s % 2
@@ -114,7 +113,7 @@ theorem forgedQuotient_closed_form (s : Nat) (hs : s < p61) :
       show (2 * inv2ModP61) % p61 = 1 by decide, Nat.mul_one, Nat.mod_mod,
       Nat.mod_eq_of_lt hk_lt]
   refine ⟨hclosed, ?_, ?_⟩
-  · exact (tooth_unbounded_quotient_forges_parity.2 s hs).2.2.2
+  · exact (falsifier_unbounded_quotient_forges_parity.2 s hs).2.2.2
   · intro L1 hL
     show 2 ^ L1 ≤ forgedQuotient s (1 - s % 2)
     rw [hclosed]
@@ -122,9 +121,9 @@ theorem forgedQuotient_closed_form (s : Nat) (hs : s < p61) :
     show 2 ^ L1 ≤ (s + p61 - (1 - s % 2)) / 2
     omega
 
-/-- `#tooth`: without the boolean gate `b * (1 - b) = 0`, a non-boolean entry `b = 2` produces
+/-- `theorem`: without the boolean gate `b * (1 - b) = 0`, a non-boolean entry `b = 2` produces
 even sum `2 = 0 + 2 * 1` with small valid quotient `q = 1 <= 1`, silently corrupting `Fp61` claims. -/
-#tooth tooth_nonboolean_witness_breaks_parity :
+theorem falsifier_nonboolean_witness_breaks_parity :
     let bBad := 2
     let h := 0
     let q := 1
@@ -275,7 +274,7 @@ theorem parity_quotient_exact_no_wrap
 `2^L1 > (p61 - 1)/2` positions allowed, the range check `q < 2^L1` admits the forged quotient
 `(p61 - 1)/2 = (0 - 1) * (p61 + 1)/2 mod p61` for the sum `s = 0`, and the verifier congruence
 accepts parity `1`. -/
-#tooth tooth_range_check_too_wide_admits_forgery :
+theorem falsifier_range_check_too_wide_admits_forgery :
     2 ^ 61 > p61 ∧ (p61 - 1) / 2 < 2 ^ 60 ∧ forgedQuotient 0 1 = (p61 - 1) / 2 ∧
       (0 : Nat) % p61 = (1 + 2 * ((p61 - 1) / 2)) % p61 := by
   decide
@@ -993,7 +992,7 @@ def limbTableB : Fin 5 → Fin 4 → Int := fun l _ => if l.val = 4 then 1 else 
 /-- Two different masks (both equal to `X^4` at `r = X`) have the same Kronecker opening but
 different per-limb openings: the single opening does not distinguish them, the five separate
 openings do. -/
-#tooth tooth_kronecker_hides_what_limb_openings_reveal :
+theorem falsifier_kronecker_hides_what_limb_openings_reveal :
     (∀ c : Fin 5,
       kroneckerCombine (fun l => limbOpen eqBasisAtX (limbTableA l)) c =
         kroneckerCombine (fun l => limbOpen eqBasisAtX (limbTableB l)) c) ∧
@@ -1020,7 +1019,7 @@ def exampleW' : Nat → Poly (Fin 7) 2 := fun _ c =>
   | 1 => 0
   | _ => 1
 
-#tooth tooth_simulator_hypotheses_satisfiable :
+theorem falsifier_simulator_hypotheses_satisfiable :
     SumcheckConsistent 1 (fun _ => (3 : Fin 7)) exampleW 4 0 ∧
     SumcheckConsistent 1 (fun _ => (3 : Fin 7)) exampleW' 4 0 ∧
     exampleW 0 ≠ exampleW' 0 ∧ (3 : Fin 7) * 5 = 1 ∧ (2 : Fin 7) * 4 = 1 := by

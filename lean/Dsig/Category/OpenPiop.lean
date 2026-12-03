@@ -390,7 +390,7 @@ def sealedRunsComposeOrCollision {L Y R : Type} [DecidableEq Y]
   else
     .inr ⟨y₁, y₂, he, ha.1.trans h₂.symm⟩
 
-theorem tooth_disjoint_commits_without_port_allows_splice :
+theorem falsifier_disjoint_commits_without_port_allows_splice :
     let commit := fun b : Bool => WideAnchor.mk [if b then 1 else 0]
     let a : OpenPiop Unit Bool := ⟨fun _ y u => y = true ∧ u = []⟩
     let b : OpenPiop Bool Unit := ⟨fun y _ v => y = false ∧ v = []⟩
@@ -400,7 +400,7 @@ theorem tooth_disjoint_commits_without_port_allows_splice :
   rintro ⟨_,_,_,⟨rfl,_⟩,⟨h,_⟩,_⟩
   contradiction
 
-theorem tooth_open_bus_unbalanced_rejected :
+theorem falsifier_open_bus_unbalanced_rejected :
     let p := [Fp61.ofNat 7]
     let a := [BusInteraction.query (Fp61.ofNat 7), .query (Fp61.ofNat 7)]
     let b := [BusInteraction.table (Fp61.ofNat 7) 1]
@@ -639,10 +639,10 @@ theorem gradedOpenPiop_compose_kirchhoff_safe {L M R : Type}
     · cases hPadd
   · cases hPadd
 
-/-- `#tooth` (`tooth_pcm_overflow_or_nullifier_reuse_blocked`):
+/-- `theorem` (`falsifier_pcm_overflow_or_nullifier_reuse_blocked`):
     `paddResourceGrade` statically rejects BOTH modular `p61` mass wraparound (`(p61 - 1) + 1 = p61`)
     AND duplicate nullifier replay (`[7]` composed with `[7]`), while accepting valid disjoint budgets. -/
-theorem tooth_pcm_overflow_or_nullifier_reuse_blocked :
+theorem falsifier_pcm_overflow_or_nullifier_reuse_blocked :
     let nearMax : ResourceGrade := ⟨p61 - 1, 0, [1], by decide, by decide⟩
     let oneMore : ResourceGrade := ⟨1, 0, [2], by decide, by decide⟩
     let dupNull : ResourceGrade := ⟨1, 0, [1], by decide, by decide⟩
@@ -968,7 +968,7 @@ second receives two. The port has net flow `1` at that key, the boundary check o
 rejects at challenge `11`, the fractional sums differ there, and the received keys are
 not a rearrangement of the sent keys. Port `1`, where one copy of key `9` is sent and
 received, passes. -/
-theorem tooth_shared_port_unbalanced_rejected :
+theorem falsifier_shared_port_unbalanced_rejected :
     let u : PortBus Nat := [(0, .table (Fp61.ofNat 7) 1), (1, .query (Fp61.ofNat 9))]
     let v : PortBus Nat := [(0, .query (Fp61.ofNat 7)), (0, .query (Fp61.ofNat 7)),
       (1, .table (Fp61.ofNat 9) 1)]

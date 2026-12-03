@@ -85,31 +85,20 @@ impl PiopDescriptor {
         has_late_committed && total_bus_terms >= 8
     }
 
-    /// Whether the descriptor matches the 6-table two-phase schema eligible for the unified
-    /// 12-round sumcheck, `(4+1)` Kronecker `psi` opening, and nested evaluation collapse.
-    /// Derived purely from schema structure — never inspects the descriptor pin.
+    /// Whether the descriptor is eligible for the schema-general unified hiding PIOP
+    /// (single Libra-masked sumcheck across all tables, `(4+1)` Kronecker `psi` opening,
+    /// and nested `EvalCollapse` over wide phase-1 tables):
+    /// - two-phase joint opening (`supports_joint_phase2_opening`),
+    /// - zero Keccak GKR coprocessor obligations (`keccak.is_empty()`),
+    /// - polynomial gates of degree `<= 3`, and
+    /// - at least one table.
+    ///
+    /// Derived purely from schema structure — never inspects pins, names, or hardcoded dimensions.
     pub fn supports_unified_linked(&self) -> bool {
-        if !self.supports_joint_phase2_opening() || self.tables.len() != 6 {
-            return false;
-        }
-        let expected_log_rows = [9usize, 1, 1, 8, 10, 9];
-        let expected_p1_comm = [572usize, 3641, 2838, 1, 3, 0];
-        let expected_p2_comm = [0usize, 0, 0, 0, 2, 1];
-        for (ti, t) in self.tables.iter().enumerate() {
-            if t.log_rows != expected_log_rows[ti] {
-                return false;
-            }
-            let p1 = t.columns.iter().filter(|c| c.kind == ColumnKind::Committed && !c.second).count();
-            let p2 = t.columns.iter().filter(|c| c.kind == ColumnKind::Committed && c.second).count();
-            let pubs = t.columns.iter().filter(|c| c.kind == ColumnKind::Public).count();
-            if p1 != expected_p1_comm[ti] || p2 != expected_p2_comm[ti] {
-                return false;
-            }
-            if ti <= 2 && pubs != 0 {
-                return false;
-            }
-        }
-        self.gates.iter().all(|g| g.expr.degree() <= 3)
+        self.supports_joint_phase2_opening()
+            && self.keccak.is_empty()
+            && !self.tables.is_empty()
+            && self.gates.iter().all(|g| g.expr.degree() <= 3)
     }
 
     /// Default LogUp inverse group size `k` for `psi` tables derived purely from schema structure

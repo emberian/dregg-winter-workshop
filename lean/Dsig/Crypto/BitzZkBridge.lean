@@ -34,7 +34,7 @@ Named hypotheses, none discharged here:
 * `GoodCoins`: `κ_m`, `x*_w - y*_w`, `ρ`, the sumcheck prefixes and `z_b` invertible, degrees at
   least 1, at least one layer per GKR;
   their failure is the bad event of each component (`BitzZkGkrCompose`, `ZkSumcheckChar2`,
-  `BitzZkGkr.tooth_boolean_point_unmasks`, `BitzZkGkr.tooth_equal_coordinates_leak`);
+  `BitzZkGkr.falsifier_boolean_point_unmasks`, `BitzZkGkr.falsifier_equal_coordinates_leak`);
 * `Spans` for both tables' blinding points (decided at run time, `zk_bitpcs::blinding_spans`);
 * `hDD`, `hDM`: both tables' lane contributions past the `U` lanes do not depend on the witness;
 * `hLemma44 : RightInverse S Ainv`, \[Dia25, Lemma 4.4\] for the opening's pads;
@@ -59,7 +59,7 @@ simulator is statistical (`BitzMaskedRound.bitz_masked_round_abort_distance`). T
 on the witness (`hDD`, `hDM`), so the map keeps randomness that is `0` off the coordinates the
 bridge draws (`BitzZkHvzk.mapRand_supported`).
 
-Tooth: `tooth_unshifted_gkr_masks_differ` (under the same mask, two witnesses whose last
+Falsifier: `falsifier_unshifted_gkr_masks_differ` (under the same mask, two witnesses whose last
 children differ give different triples, so without `shiftR` the triples, which the GKR view
 reveals, would tell them apart).
 
@@ -371,11 +371,11 @@ theorem mapRand_involutive (h2 : (2 : F) = 0) (U : GoodCoins C I) (hspanD : Span
   rw [gh.1, gc.1, gh.2, gc.2, flipW_symm h2 C.blD, flipW_symm h2 C.blM, xorWith_involutive,
     xorWith_involutive, delta_symm h2, addMask_twice h2]
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- **Without `shiftR` the GKR triples tell witnesses apart.** Under the same mask, two witnesses
 whose true child `V0` differs give different `A`: the first component of `mapRand` is needed. -/
-theorem tooth_unshifted_gkr_masks_differ (κ yw x0 xw V0 V1 V0' a b c : F) (hV : V0 ≠ V0') :
+theorem falsifier_unshifted_gkr_masks_differ (κ yw x0 xw V0 V1 V0' a b c : F) (hV : V0 ≠ V0') :
     layerTriple κ yw x0 xw V0 V1 a b c ≠ layerTriple κ yw x0 xw V0' V1 a b c := by
   intro h
   simp only [layerTriple, Prod.mk.injEq] at h

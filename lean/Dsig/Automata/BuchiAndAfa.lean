@@ -1,4 +1,3 @@
-import Dsig.Tooth
 
 /-!
 # `Dsig.Automata.BuchiAndAfa` — Büchi $\omega$-Monitor `VCert`s & Alternating Finite Automata / Kripke Games
@@ -15,7 +14,7 @@ Mechanizes two expressive $\omega$-regular and alternating certificate families 
      (non-increasing on all reachable transitions, **strictly decreasing** `rank q' < rank q` out of
      accepting states) that **NO** infinite word $\alpha : \mathbb{N} \to \text{Sym}$ has an accepting
      Büchi run (`∀ α ρ, ¬ BuchiAcceptsRun a α ρ`), proved constructively by `Nat` induction!
-   * `#tooth tooth_nonstrict_buchi_rank_admits_infinite_loop`: weakening `<` to `≤` on accepting edges
+   * `falsifier theorem falsifier_nonstrict_buchi_rank_admits_infinite_loop`: weakening `<` to `≤` on accepting edges
      certifies a 1-state accepting self-loop that actually accepts every infinite word.
 
 2. **Alternating Finite Automata (`Afa`) & Alternating Kripke Reachability Games**:
@@ -27,7 +26,7 @@ Mechanizes two expressive $\omega$-regular and alternating certificate families 
      Certifies Éloïse's ($\Diamond$) forced reachability against all Abelard ($\Box$) replies via a
      ranked winning region, inducing an explicit memoryless strategy guaranteed to reach `target`
      within `rank v₀` steps!
-   * `#tooth tooth_afa_dropping_universal_branch_unsound` & `#tooth tooth_alt_game_unranked_cycle_unsound`.
+   * `falsifier theorem falsifier_afa_dropping_universal_branch_unsound` & `falsifier theorem falsifier_alt_game_unranked_cycle_unsound`.
 -/
 
 namespace Dsig.Automata
@@ -380,10 +379,10 @@ theorem checkBuchiRankAbsenceCert_sound {Sym : Type} {n : Nat} {allSyms : List S
       exact ih (t + 1) (by omega)
   exact hStrictDrop (c.rank (run 0)) 0 (Nat.le_refl _)
 
-/-- `#tooth` (Büchi rank strictness): Weakening `rank q' < rank q` on accepting states to `≤`
+/-- `theorem` (Büchi rank strictness): Weakening `rank q' < rank q` on accepting states to `≤`
 accepts `rank 0 = 0` on a 1-state accepting self-loop, whereas `checkBuchiRankAbsenceCert` rejects
 it and `checkBuchiLassoCert` certifies its infinite run! -/
-#tooth tooth_nonstrict_buchi_rank_admits_infinite_loop :
+theorem falsifier_nonstrict_buchi_rank_admits_infinite_loop :
     let loopAut : BuchiAut Unit 1 := ⟨fun _ => true, fun _ => true, fun _ _ _ => true⟩
     checkBuchiLassoCert loopAut [] [()] ⟨0, [], [0], 0⟩ = true ∧
     checkBuchiRankAbsenceCert [()] loopAut ⟨fun _ => true, fun _ => 0⟩ = false := by
@@ -642,12 +641,12 @@ theorem checkAltKripkeWinCert_sound {V : Nat} {g : AltKripkeGame V} {v0 : Fin V}
           exact ih u huWin (by omega)
   exact hRankInd (c.rank v0) v0 hWin0 (Nat.le_refl _)
 
-/-! ## 3. Teeth for `Afa` Universal Branching & Alternating Game Rank Descent -/
+/-! ## 3. Falsifiers for `Afa` Universal Branching & Alternating Game Rank Descent -/
 
-/-- `#tooth`: Dropping one branch of a universal `.conj (.state 1) (.state 2)` transition (where
+/-- `theorem`: Dropping one branch of a universal `.conj (.state 1) (.state 2)` transition (where
 state `1` accepts and state `2` rejects) fails `checkAfaGameCert`, while an AFA where both
 universal branches accept passes! -/
-#tooth tooth_afa_dropping_universal_branch_unsound :
+theorem falsifier_afa_dropping_universal_branch_unsound :
     let conjAfa (s2Accepts : Bool) : Afa Unit 3 :=
       { init := .state 0
         accept := fun q => q == 1 || (s2Accepts && q == 2)
@@ -659,10 +658,10 @@ universal branches accept passes! -/
     checkAfaGameCert (conjAfa false) [()] [1#3, 6#3] = false := by
   decide +kernel
 
-/-- `#tooth`: An existential self-loop `0 -> 0` with `target = false` cannot be certified by any
+/-- `theorem`: An existential self-loop `0 -> 0` with `target = false` cannot be certified by any
 rank `rank 0 = k` because `k < k` is false; omitting strict rank decrease (`≤` instead of `<`)
 would certify `win 0 = true` on a game with zero target states! -/
-#tooth tooth_alt_game_unranked_cycle_unsound :
+theorem falsifier_alt_game_unranked_cycle_unsound :
     let cycleGame : AltKripkeGame 1 := ⟨fun _ => .existential, fun _ => [0], fun _ => false⟩
     checkAltKripkeWinCert cycleGame 0 ⟨fun _ => true, fun _ => 0⟩ = false := by
   decide +kernel

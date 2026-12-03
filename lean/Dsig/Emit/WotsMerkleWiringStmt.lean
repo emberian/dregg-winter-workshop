@@ -712,7 +712,7 @@ theorem wiringStmt_sound (s : WiringStmt) (logRows : Nat) (hRows : 2048 * s.perm
   obtain ⟨h1, h2, h3⟩ := compileWotsMerkleWiringDescriptor_sound logRows _ _ hDU hSU hSat
   exact ⟨fun r => (witness_kin _ _ _ _ _ r).1, fun r => (witness_kin _ _ _ _ _ r).2.2.2, hSat, h1, h2, h3⟩
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- One copy run: input lane 0 of permutation 0 copies its own output lane 0. -/
 def copyRun (start : Nat) : WiringRun :=
@@ -851,7 +851,7 @@ set_option synthInstance.maxHeartbeats 400000 in
     the continuation cover; the derivation) and the all-zero table satisfies the derived
     equations, yet no witness satisfies the descriptor (`digest_copy` pushes 64 tuples and pops
     128). A verifier without `DigestPtrInj` accepts it. -/
-#tooth tooth_wiring_stmt_needs_one_to_one_pointers :
+theorem falsifier_wiring_stmt_needs_one_to_one_pointers :
     DigestPtrInRange dupCopyStmt ∧ DigestPtrNamed dupCopyStmt ∧ DigestPtrOnto dupCopyStmt ∧
     SpongeCover dupCopyStmt ∧ PermInfoOf dupCopyStmt 0 dupCopyInfo ∧
     PermInfoHolds (fun _ _ => false) (fun _ _ => false) dupCopyInfo ∧

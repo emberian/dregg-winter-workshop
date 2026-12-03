@@ -1,5 +1,5 @@
 //! `mldsa65_circuit`: HVZK proofs of ML-DSA-65 verification against the Lean-emitted
-//! `mldsa65_verify` descriptor, and teeth that each break one constraint family.
+//! `mldsa65_verify` descriptor, and falsifiers that each break one constraint family.
 
 use std::time::Instant;
 
@@ -142,12 +142,12 @@ fn wrong_a_hat_is_refused_by_the_expand_a_check() {
     assert_eq!(Statement::with_a_hat(&k.pk, &st.mu, &swapped), Err(VerifyError::ExpandA));
 }
 
-/// Each tooth: the assignment violates exactly the constraints `want`, and the proof is rejected at
+/// Each falsifier: the assignment violates exactly the constraints `want`, and the proof is rejected at
 /// the first of them. A tamper with the signature or the challenge also changes the sponge input
 /// (`w1`, `c`), so the Keccak outputs claimed for the honest signature no longer match the `kf`
 /// rounds and the Keccak link (`bus/kf_wout`) refuses it too; keeping the sponge consistent after
 /// such a tamper would need a fixed point of the hash, which is a forgery.
-fn tooth(st: &Statement, ch: &Choices, want: &[&str], seed: u8, err: Result<(), VerifyError>) {
+fn falsifier(st: &Statement, ch: &Choices, want: &[&str], seed: u8, err: Result<(), VerifyError>) {
     let c = MlDsaCircuit::get();
     let a = c.assign(st, ch);
     assert_eq!(c.violations(&a), want);
@@ -160,7 +160,7 @@ fn regression_z_at_gamma1_minus_beta_rejected() {
     // reduced pair `v = 8191`, `k = 1` satisfies `m_op`, and only `m_ex` (`k = 0`) refuses it.
     let (st, mut ch) = instance(0);
     ch.z[0][0] = (GAMMA1 - BETA) as i32;
-    tooth(&st, &ch, &["m/m_ex", "bus/kf_wout"], 2, zerocheck("m"));
+    falsifier(&st, &ch, &["m/m_ex", "bus/kf_wout"], 2, zerocheck("m"));
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn regression_z_at_minus_gamma1_plus_beta_rejected() {
     // only by `m_ex`.
     let (st, mut ch) = instance(0);
     ch.z[3][100] = -(GAMMA1 - BETA) as i32;
-    tooth(&st, &ch, &["m/m_ex", "bus/kf_wout"], 7, zerocheck("m"));
+    falsifier(&st, &ch, &["m/m_ex", "bus/kf_wout"], 7, zerocheck("m"));
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn regression_hint_weight_omega_plus_one_rejected() {
             weight += 1;
         }
     }
-    tooth(&st, &ch, &["h/h_weight", "bus/kf_wout"], 3, zerocheck("h"));
+    falsifier(&st, &ch, &["h/h_weight", "bus/kf_wout"], 3, zerocheck("h"));
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn regression_rejected_sample_in_ball_byte_claimed_accepted() {
     let accepted_before = |t: usize| fips[..t].iter().filter(|&&a| a).count();
     let t = (0..bytes.len()).find(|&t| !fips[t] && accepted_before(t) < 49).expect("a rejected candidate");
     ch.accepts[t] = true;
-    tooth(&st, &ch, &["st/st_le", "bus/kf_wout"], 5, zerocheck("st"));
+    falsifier(&st, &ch, &["st/st_le", "bus/kf_wout"], 5, zerocheck("st"));
 }
 
 /// Reference FIPS 204 Algorithm 29 `SampleInBall` directly over a 2-block squeeze `(kout7, kout8)`.
@@ -332,7 +332,7 @@ fn regression_tampered_ctilde_rejected_by_the_keccak_tables() {
     let a = MlDsaCircuit::get().assign(&st, &ch);
     assert!(a.closes);
     assert!(!a.keccak_holds(), "kout[6] is not Keccak-f of kin[6]");
-    tooth(&st, &ch, &["bus/kf_wout"], 6, Err(VerifyError::Proof(ZkVerifyError::ChannelBalance)));
+    falsifier(&st, &ch, &["bus/kf_wout"], 6, Err(VerifyError::Proof(ZkVerifyError::ChannelBalance)));
 }
 
 /// The round output of input state `a` with theta offsets `d` (normally

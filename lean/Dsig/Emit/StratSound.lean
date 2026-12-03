@@ -1,6 +1,5 @@
 import Dsig.Emit.StratDescriptor
 import Dsig.Ir.LogUpBridge
-import Dsig.Tooth
 import Std.Data.String.ToNat
 
 /-! # Soundness of the `stratified` descriptor generator

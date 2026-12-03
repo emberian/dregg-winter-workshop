@@ -1,5 +1,5 @@
 import Dsig.Emit.Aes128GcmSound
-import Dsig.Emit.Aes128GcmTeeth
+import Dsig.Emit.Aes128GcmFalsifiers
 
 /-!
 # The key `aes128GcmDescriptor_sound_key` extracts is the key the prover used
@@ -12,7 +12,7 @@ nonzero, and show that reading the round key one row late does not recover the k
 
 namespace Dsig.Emit.Aes128Gcm.Extract
 
-open Dsig.Emit.Aes128Gcm Dsig.Emit.Aes128Gcm.Teeth
+open Dsig.Emit.Aes128Gcm Dsig.Emit.Aes128Gcm.Falsifiers
 
 def honest := assignment 2 tcKey tcIv tcX {}
 

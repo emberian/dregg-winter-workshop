@@ -339,7 +339,7 @@ def tropicalSmallSat (edges : List (Nat × Nat × Int)) (pot : List Int) (on : L
   let a := (tropicalAssign 2 2 4 edges pot on src goal cost).toAssign
   checkSatBool (compileTropicalDualDescriptor 2 2 4) a a
 
-/-- The graph of `Dsig.Kripke.tooth_suboptimal_path_rejected`. -/
+/-- The graph of `Dsig.Kripke.falsifier_suboptimal_path_rejected`. -/
 def lpTriangle : List (Nat × Nat × Int) := [(0, 1, 2), (1, 2, 3), (0, 2, 4)]
 
 #guard tropicalSmallSat lpTriangle [0, 2, 4] [false, false, true] 0 2 4
@@ -390,7 +390,7 @@ def lpGuardSystem : List (List Int × Int) := [([2, -1], 0), ([-1, 1], -1), ([-1
 #guard farkasSmallSat lpGuardSystem [1, 1, 1]
 -- A wrong combination: the coefficients do not cancel.
 #guard !farkasSmallSat lpGuardSystem [1, 1, 0]
--- `tooth_negative_farkas_multiplier_unsound` lifted to the circuit: `x ≤ 1`, `-x ≤ 0` is
+-- `falsifier_negative_farkas_multiplier_unsound` lifted to the circuit: `x ≤ 1`, `-x ≤ 0` is
 -- feasible, and the multipliers `-1, -1` would combine it into `0 ≤ -1`.
 #guard !farkasSmallSat [([1], 1), ([-1], 0)] [-1, -1]
 -- Cancelling coefficients with a non-negative combined bound.

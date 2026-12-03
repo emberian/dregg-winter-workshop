@@ -603,66 +603,43 @@ theorem fold_jl_3copy_instance_sound (m : Nat) (pMod piUMod : List Fp61)
 
 section NormBounds
 
-/-- Exact Lean mirror of `fold_ring71.rs::multi_fold_sis_bound_sq`:
-`(ceilSqrt(jlProvenSq foldBoundSq) + (1 + (k - 1) * 46) * ceilSqrt(jlProvenSq inBoundSq))^2`. -/
+/-- Exact Lean mirror of `fold_ring71.rs::multi_fold_sis_bound_sq` with `CHAL71_OP2_CEIL = 113`:
+`(ceilSqrt(jlProvenSq foldBoundSq) + (1 + (k - 1) * 113) * ceilSqrt(jlProvenSq inBoundSq))^2`. -/
 def multiFoldSisBoundSq (k inBoundSq foldBoundSq : Nat) : Nat :=
   let uIn := ceilSqrt (jlProvenSq inBoundSq)
   let bExt := ceilSqrt (jlProvenSq foldBoundSq)
-  let beta := bExt + (1 + (k - 1) * 46) * uIn
+  let beta := bExt + (1 + (k - 1) * 113) * uIn
   beta * beta
 
-/-- Exact Lean mirror of `fold_ring71.rs::cyclo_sequential_bound`: `bAcc0 + steps * 46 * bIn`. -/
+/-- Exact Lean mirror of `fold_ring71.rs::cyclo_sequential_bound`: `bAcc0 + steps * 113 * bIn`. -/
 def cycloSequentialBound (bAcc0 bIn steps : Nat) : Nat :=
-  bAcc0 + steps * 46 * bIn
+  bAcc0 + steps * 113 * bIn
 
-/-- Vector-level Young's inequality over `n` `Ring71` elements in `Z[X]/(X^71 - 1)` directly via
-`TailExtraction.minkowski_sum` and `TailExtraction.sq_shift`. -/
-private theorem sqVec_conv_le_sq (n : Nat) (c : Nat → Int) (L V : Int) (hL : 0 ≤ L) (hV : 0 ≤ V)
-    (hc : l1 71 c ≤ L) (w : Nat → Nat → Int) (hw : sqVec n 71 w ≤ V * V) :
-    sqVec n 71 (fun j => conv 71 1 c (w j)) ≤ (L * V) * (L * V) := by
-  rw [← sq_flatVec 71 (by omega) n]
-  have hflat : flatVec 71 (fun j => conv 71 1 c (w j))
-      = vsum 71 (fun p idx => c p * flatVec 71 (fun j => shift 71 1 p (w j)) idx) := by
-    funext idx
-    rfl
-  rw [hflat]
-  have hterm : ∀ p, p < 71 →
-      sq (n * 71) (fun idx => c p * flatVec 71 (fun j => shift 71 1 p (w j)) idx)
-        ≤ (((c p).natAbs : Int) * V) * (((c p).natAbs : Int) * V) := by
-    intro p hp
-    rw [sq_smul, sq_flatVec 71 (by omega) n]
-    have hsh : sqVec n 71 (fun j => shift 71 1 p (w j)) = sqVec n 71 w := by
-      unfold sqVec
-      apply sumR_congr; intro j _
-      exact sq_shift 71 1 (Or.inl rfl) p hp (w j)
-    rw [hsh]
-    have hmul := Int.mul_le_mul_of_nonneg_left hw (mul_self_nonneg (c p))
-    have hcabs : c p * c p = ((c p).natAbs : Int) * ((c p).natAbs : Int) :=
-      (Int.natAbs_mul_self' (c p)).symm
-    have heq : (c p * c p) * (V * V) = (((c p).natAbs : Int) * V) * (((c p).natAbs : Int) * V) := by
-      rw [hcabs]; ac_rfl
-    exact heq ▸ hmul
-  have hm := minkowski_sum (n * 71) 71
-    (fun p idx => c p * flatVec 71 (fun j => shift 71 1 p (w j)) idx)
-    (fun p => ((c p).natAbs : Int) * V)
-    (fun p _ => Int.mul_nonneg (Int.natCast_nonneg _) hV)
-    hterm
-  have hsum : sumR 71 (fun p => ((c p).natAbs : Int) * V) = l1 71 c * V := by
-    unfold l1; exact sumR_mul_right 71 V (fun p => ((c p).natAbs : Int))
-  rw [hsum] at hm
-  have hle : l1 71 c * V ≤ L * V := Int.mul_le_mul_of_nonneg_right hc hV
-  have hnn : 0 ≤ l1 71 c * V := Int.mul_nonneg (l1_nonneg 71 c) hV
-  have hsq : (l1 71 c * V) * (l1 71 c * V) ≤ (L * V) * (L * V) :=
-    Int.mul_le_mul hle hle hnn (Int.mul_nonneg hL hV)
-  exact Int.le_trans hm hsq
+/-- Vector-level `Phi_71` power-basis operator-norm bound over `n` `Ring71` elements
+using `mulPhi71_sq_le_113` (`||c * w mod Phi_71||_2 <= 113 ||w||_2`). -/
+private theorem sqVec_mulPhi71_le_113_sq (n : Nat) (c : Nat → Int) (V : Int) (_hV : 0 ≤ V)
+    (hc1 : l1 71 c ≤ 46) (hc2 : sq 71 c ≤ 64)
+    (w : Nat → Nat → Int) (hw70 : ∀ j, j < n → w j 70 = 0) (hw : sqVec n 70 w ≤ V * V) :
+    sqVec n 70 (fun j => mulPhi71 c (w j)) ≤ (113 * V) * (113 * V) := by
+  have hsum : sqVec n 70 (fun j => mulPhi71 c (w j)) ≤ (113 * 113) * sqVec n 70 w := by
+    unfold sqVec
+    rw [← sumR_mul_left]
+    apply sumR_le
+    intro j hj
+    exact mulPhi71_sq_le_113 c (w j) hc1 hc2 (hw70 j hj)
+  have hmul : (113 * 113) * sqVec n 70 w ≤ (113 * 113) * (V * V) :=
+    Int.mul_le_mul_of_nonneg_left hw (by decide)
+  have heq : (113 * 113 : Int) * (V * V) = (113 * V) * (113 * V) := by ac_rfl
+  exact Int.le_trans hsum (heq ▸ hmul)
 
 /-- **Conditional multi-instance residual norm bound (`fold_ring71.rs::multi_fold_sis_bound_sq`).**
-**Scope & Extraction Boundary**: This theorem assumes pre-existing short integer lifts
-`w_0, ..., w_{K-1}` (`hw : ∀ b < k, sqVec n 71 (w b) ≤ jlProvenSq inBoundSq`) and a short folded
-lift `z` (`hz : sqVec n 71 z ≤ jlProvenSq foldBoundSq`), with folding challenges `c_0 = 1` and
-`c_1, ..., c_{K-1} ∈ C_{28, 9}` (`||c_b||_1 = 46`). Under those explicit pre-extraction norm
-hypotheses, Young's inequality + Minkowski's triangle inequality over `Z[X]/(X^71 - 1)` yield
-`sqVec n 71 (z - (w_0 + Σ_{b=1}^{K-1} c_b * w_b)) ≤ multiFoldSisBoundSq k inBoundSq foldBoundSq`.
+**Scope & Extraction Boundary**: This theorem assumes pre-existing short power-basis lifts
+`w_0, ..., w_{K-1}` (`hw : ∀ b < k, sqVec n 70 (w b) ≤ jlProvenSq inBoundSq`, with `w b j 70 = 0`)
+and a short folded lift `z` (`hz : sqVec n 70 z ≤ jlProvenSq foldBoundSq`), with folding challenges
+`c_0 = 1` and `c_1, ..., c_{K-1} ∈ C_{28, 9}` (`CHAL71_OP2_CEIL = 113`). Under those explicit
+pre-extraction norm hypotheses, `mulPhi71_sq_le_113` + Minkowski's triangle inequality over
+`Z[X] / Phi_71(X)` yield
+`sqVec n 70 (z - (w_0 + Σ_{b=1}^{K-1} c_b * w_b mod Phi_71)) ≤ multiFoldSisBoundSq k inBoundSq foldBoundSq`.
 This does NOT construct an Ajtai extractor for unextracted commitments (see
 `rewinding_det_exceeds_p61_barrier` below). -/
 theorem multi_fold_residual_bound (n k : Nat) (hk : 1 ≤ k) (inBoundSq foldBoundSq : Nat)
@@ -670,13 +647,14 @@ theorem multi_fold_residual_bound (n k : Nat) (hk : 1 ≤ k) (inBoundSq foldBoun
     (hc0 : ∀ i, i < 71 → (if i = 0 then (1 : Int) else 0) = lift71 (cRaw 0) i)
     (hcMem : ∀ b, 1 ≤ b → b < k → cRaw b ∈ chalSplit 70 28 9)
     (w : Nat → Nat → Nat → Int) (z : Nat → Nat → Int)
-    (hw : ∀ b, b < k → sqVec n 71 (w b) ≤ (jlProvenSq inBoundSq : Int))
-    (hz : sqVec n 71 z ≤ (jlProvenSq foldBoundSq : Int)) :
-    sqVec n 71 (fun j i => z j i - sumR k (fun b => conv 71 1 (lift71 (cRaw b)) (w b j) i))
+    (hw70 : ∀ b, b < k → ∀ j, j < n → w b j 70 = 0)
+    (hw : ∀ b, b < k → sqVec n 70 (w b) ≤ (jlProvenSq inBoundSq : Int))
+    (hz : sqVec n 70 z ≤ (jlProvenSq foldBoundSq : Int)) :
+    sqVec n 70 (fun j i => z j i - sumR k (fun b => mulPhi71 (lift71 (cRaw b)) (w b j) i))
       ≤ (multiFoldSisBoundSq k inBoundSq foldBoundSq : Int) := by
   let uIn : Nat := ceilSqrt (jlProvenSq inBoundSq)
   let bExt : Nat := ceilSqrt (jlProvenSq foldBoundSq)
-  let L : Nat → Int := fun b => if b = 0 then 1 else 46
+  let L : Nat → Int := fun b => if b = 0 then 1 else 113
   let A : Nat → Int := fun b => L b * (uIn : Int)
   have huInSq : (jlProvenSq inBoundSq : Int) ≤ (uIn : Int) * (uIn : Int) := by
     have := le_ceilSqrt_sq (jlProvenSq inBoundSq)
@@ -684,31 +662,41 @@ theorem multi_fold_residual_bound (n k : Nat) (hk : 1 ≤ k) (inBoundSq foldBoun
   have hbExtSq : (jlProvenSq foldBoundSq : Int) ≤ (bExt : Int) * (bExt : Int) := by
     have := le_ceilSqrt_sq (jlProvenSq foldBoundSq)
     exact_mod_cast this
-  have hL1 : ∀ b, b < k → l1 71 (lift71 (cRaw b)) ≤ L b := by
+  have hterm : ∀ b, b < k →
+      sq (n * 70) (flatVec 70 (fun j => mulPhi71 (lift71 (cRaw b)) (w b j))) ≤ A b * A b := by
     intro b hb
+    rw [sq_flatVec 70 (by omega) n]
+    have hwb : sqVec n 70 (w b) ≤ (uIn : Int) * (uIn : Int) := Int.le_trans (hw b hb) huInSq
     by_cases hb0 : b = 0
     · subst hb0
-      have h1 : l1 71 (lift71 (cRaw 0)) = l1 71 (fun i => if i = 0 then 1 else 0) := by
-        unfold l1; apply sumR_congr; intro i hi; rw [← hc0 i hi]
-      have hval : l1 71 (fun i => if i = 0 then (1 : Int) else 0) = 1 := by decide
-      rw [h1, hval]; simp [L]
-    · have hl := l1_lift71_chal28_9 (cRaw b) (hcMem b (by omega) hb)
-      simp only [L, hb0, ite_false]; omega
-  have hterm : ∀ b, b < k →
-      sq (n * 71) (flatVec 71 (fun j => conv 71 1 (lift71 (cRaw b)) (w b j))) ≤ A b * A b := by
-    intro b hb
-    rw [sq_flatVec 71 (by omega) n]
-    have hLnn : 0 ≤ L b := by by_cases h0 : b = 0 <;> simp [L, h0]
-    have hwb : sqVec n 71 (w b) ≤ (uIn : Int) * (uIn : Int) := Int.le_trans (hw b hb) huInSq
-    exact sqVec_conv_le_sq n (lift71 (cRaw b)) (L b) (uIn : Int) hLnn (Int.natCast_nonneg _) (hL1 b hb) (w b) hwb
-  have hcomb := minkowski_sum (n * 71) k
-    (fun b => flatVec 71 (fun j => conv 71 1 (lift71 (cRaw b)) (w b j))) A
+      have hcongr : sqVec n 70 (fun j => mulPhi71 (lift71 (cRaw 0)) (w 0 j)) = sqVec n 70 (w 0) := by
+        unfold sqVec sq
+        apply sumR_congr; intro j hj
+        apply sumR_congr; intro i hi
+        have heq : mulPhi71 (lift71 (cRaw 0)) (w 0 j) i = mulPhi71 (fun p => if p = 0 then 1 else 0) (w 0 j) i := by
+          unfold mulPhi71 conv vsum
+          have hc : ∀ idx, sumR 71 (fun p => lift71 (cRaw 0) p * shift 71 1 p (w 0 j) idx)
+              = sumR 71 (fun p => (if p = 0 then (1 : Int) else 0) * shift 71 1 p (w 0 j) idx) := by
+            intro idx; apply sumR_congr; intro p hp; rw [← hc0 p hp]
+          rw [hc i, hc 70]
+        dsimp only
+        rw [heq, mulPhi71_one (w 0 j) (hw70 0 hb j hj) i hi]
+      rw [hcongr]
+      simpa [A, L] using hwb
+    · have hmem := hcMem b (by omega) hb
+      have hc1 : l1 71 (lift71 (cRaw b)) ≤ 46 := by rw [l1_lift71_chal28_9 (cRaw b) hmem]; exact Int.le_refl 46
+      have hc2 : sq 71 (lift71 (cRaw b)) ≤ 64 := by rw [sq_lift71_chal28_9 (cRaw b) hmem]; exact Int.le_refl 64
+      have hres := sqVec_mulPhi71_le_113_sq n (lift71 (cRaw b)) (uIn : Int) (Int.natCast_nonneg _)
+        hc1 hc2 (w b) (hw70 b hb) hwb
+      simpa [A, L, hb0] using hres
+  have hcomb := minkowski_sum (n * 70) k
+    (fun b => flatVec 70 (fun j => mulPhi71 (lift71 (cRaw b)) (w b j))) A
     (fun b _ => by
       unfold A; apply Int.mul_nonneg _ (Int.natCast_nonneg _)
       by_cases h0 : b = 0 <;> simp [L, h0])
     hterm
-  have hAsum : sumR k A = (((1 + (k - 1) * 46) * uIn : Nat) : Int) := by
-    have hLsum : ∀ m, 1 ≤ m → sumR m L = 1 + ((m - 1 : Nat) : Int) * 46 := by
+  have hAsum : sumR k A = (((1 + (k - 1) * 113) * uIn : Nat) : Int) := by
+    have hLsum : ∀ m, 1 ≤ m → sumR m L = 1 + ((m - 1 : Nat) : Int) * 113 := by
       intro m; induction m with
       | zero => intro h; omega
       | succ m ih =>
@@ -716,7 +704,7 @@ theorem multi_fold_residual_bound (n k : Nat) (hk : 1 ≤ k) (inBoundSq foldBoun
         by_cases hm0 : m = 0
         · subst hm0; simp [L]
         · rw [sumR_succ, ih (by omega)]
-          have : L m = 46 := by simp [L, hm0]
+          have : L m = 113 := by simp [L, hm0]
           rw [this]
           have hcast : ((m : Nat) : Int) = ((m - 1 : Nat) : Int) + 1 := by omega
           rw [Nat.add_sub_cancel, hcast, Int.add_mul, Int.one_mul]; omega
@@ -725,70 +713,74 @@ theorem multi_fold_residual_bound (n k : Nat) (hk : 1 ≤ k) (inBoundSq foldBoun
     rw [hfactor, hLsum k hk]
     simp only [Int.natCast_mul, Int.natCast_add, Int.natCast_one]
     rfl
-  have hres_flat : sqVec n 71 (fun j i => z j i - sumR k (fun b => conv 71 1 (lift71 (cRaw b)) (w b j) i))
-      = sq (n * 71) (fun idx => flatVec 71 z idx
-          + -(vsum k (fun b => flatVec 71 (fun j => conv 71 1 (lift71 (cRaw b)) (w b j))) idx)) := by
-    rw [← sq_flatVec 71 (by omega) n]
+  have hres_flat : sqVec n 70 (fun j i => z j i - sumR k (fun b => mulPhi71 (lift71 (cRaw b)) (w b j) i))
+      = sq (n * 70) (fun idx => flatVec 70 z idx
+          + -(vsum k (fun b => flatVec 70 (fun j => mulPhi71 (lift71 (cRaw b)) (w b j))) idx)) := by
+    rw [← sq_flatVec 70 (by omega) n]
     unfold sq flatVec vsum
     apply sumR_congr; intro idx _
     dsimp only
-    have : z (idx / 71) (idx % 71) - sumR k (fun b => conv 71 1 (lift71 (cRaw b)) (w b (idx / 71)) (idx % 71))
-        = z (idx / 71) (idx % 71) + -sumR k (fun b => conv 71 1 (lift71 (cRaw b)) (w b (idx / 71)) (idx % 71)) := by omega
+    have : z (idx / 70) (idx % 70) - sumR k (fun b => mulPhi71 (lift71 (cRaw b)) (w b (idx / 70)) (idx % 70))
+        = z (idx / 70) (idx % 70) + -sumR k (fun b => mulPhi71 (lift71 (cRaw b)) (w b (idx / 70)) (idx % 70)) := by omega
     rw [this]
   rw [hres_flat]
-  have hzB : sq (n * 71) (flatVec 71 z) ≤ (bExt : Int) * (bExt : Int) := by
-    rw [sq_flatVec 71 (by omega) n z]; exact Int.le_trans hz hbExtSq
-  have hfB : sq (n * 71) (fun idx => -(vsum k (fun b => flatVec 71 (fun j => conv 71 1 (lift71 (cRaw b)) (w b j))) idx))
-      ≤ (((1 + (k - 1) * 46) * uIn : Nat) : Int) * (((1 + (k - 1) * 46) * uIn : Nat) : Int) := by
+  have hzB : sq (n * 70) (flatVec 70 z) ≤ (bExt : Int) * (bExt : Int) := by
+    rw [sq_flatVec 70 (by omega) n z]; exact Int.le_trans hz hbExtSq
+  have hfB : sq (n * 70) (fun idx => -(vsum k (fun b => flatVec 70 (fun j => mulPhi71 (lift71 (cRaw b)) (w b j))) idx))
+      ≤ (((1 + (k - 1) * 113) * uIn : Nat) : Int) * (((1 + (k - 1) * 113) * uIn : Nat) : Int) := by
     rw [sq_neg, ← hAsum]; exact hcomb
-  have hm := minkowski (n * 71) (bExt : Int) (((1 + (k - 1) * 46) * uIn : Nat) : Int) _ _
+  have hm := minkowski (n * 70) (bExt : Int) (((1 + (k - 1) * 113) * uIn : Nat) : Int) _ _
     (Int.natCast_nonneg _) (Int.natCast_nonneg _) hzB hfB
   unfold multiFoldSisBoundSq
-  have heq : ((bExt + (1 + (k - 1) * 46) * uIn) * (bExt + (1 + (k - 1) * 46) * uIn) : Nat)
-      = ((bExt : Int) + (((1 + (k - 1) * 46) * uIn : Nat) : Int))
-        * ((bExt : Int) + (((1 + (k - 1) * 46) * uIn : Nat) : Int)) := by
+  have heq : ((bExt + (1 + (k - 1) * 113) * uIn) * (bExt + (1 + (k - 1) * 113) * uIn) : Nat)
+      = ((bExt : Int) + (((1 + (k - 1) * 113) * uIn : Nat) : Int))
+        * ((bExt : Int) + (((1 + (k - 1) * 113) * uIn : Nat) : Int)) := by
     simp [Int.natCast_mul, Int.natCast_add]
   simpa only [← heq] using hm
 
-/-- Sequential Cyclo-style accumulator after `steps` folds `w_{s+1} = w_s + c_s * w_in_s`. -/
+/-- Sequential Cyclo-style accumulator after `steps` folds `w_{s+1} = w_s + mulPhi71 c_s w_in_s`. -/
 def cycloAccum (w0 : Nat → Nat → Int) (wIn : Nat → Nat → Nat → Int) (cRaw : Nat → List Int) :
     Nat → Nat → Nat → Int
   | 0 => w0
-  | s + 1 => fun j i => cycloAccum w0 wIn cRaw s j i + conv 71 1 (lift71 (cRaw s)) (wIn s j) i
+  | s + 1 => fun j i => cycloAccum w0 wIn cRaw s j i + mulPhi71 (lift71 (cRaw s)) (wIn s j) i
 
-/-- **Cyclo additive norm-growth theorem (`ePrint 2026/359` §2.5).**
+/-- **Cyclo additive norm-growth theorem (`ePrint 2026/359` §2.5) in `Z[X] / Phi_71(X)`.**
 Because the accumulator carries `c_0 = 1` while each fresh witness `w_in_s` (bounded by `bIn`)
-is multiplied by `c_s ∈ C_{28, 9}` (`||c_s||_1 = 46`), after `steps` sequential folds the
-accumulator norm grows strictly **additively**: `||w_acc(steps)||_2 ≤ bAcc0 + steps * 46 * bIn`. -/
+is multiplied by `c_s ∈ C_{28, 9}` (`CHAL71_OP2_CEIL = 113`), after `steps` sequential folds the
+accumulator power-basis norm grows strictly **additively**: `||w_acc(steps)||_2 ≤ bAcc0 + steps * 113 * bIn`. -/
 theorem cyclo_additive_norm_growth (n bAcc0 bIn : Nat)
     (w0 : Nat → Nat → Int) (wIn : Nat → Nat → Nat → Int) (cRaw : Nat → List Int)
-    (hw0 : sqVec n 71 w0 ≤ (bAcc0 : Int) * (bAcc0 : Int)) :
+    (hw0 : sqVec n 70 w0 ≤ (bAcc0 : Int) * (bAcc0 : Int)) :
     ∀ steps : Nat,
       (∀ s, s < steps → cRaw s ∈ chalSplit 70 28 9) →
-      (∀ s, s < steps → sqVec n 71 (wIn s) ≤ (bIn : Int) * (bIn : Int)) →
-      sqVec n 71 (cycloAccum w0 wIn cRaw steps)
+      (∀ s, s < steps → ∀ j, j < n → wIn s j 70 = 0) →
+      (∀ s, s < steps → sqVec n 70 (wIn s) ≤ (bIn : Int) * (bIn : Int)) →
+      sqVec n 70 (cycloAccum w0 wIn cRaw steps)
         ≤ (cycloSequentialBound bAcc0 bIn steps : Int) * (cycloSequentialBound bAcc0 bIn steps : Int)
-  | 0, _, _ => by
+  | 0, _, _, _ => by
       simpa [cycloAccum, cycloSequentialBound] using hw0
-  | steps + 1, hc, hwin => by
+  | steps + 1, hc, hw70, hwin => by
       have hih := cyclo_additive_norm_growth n bAcc0 bIn w0 wIn cRaw hw0 steps
-        (fun s hs => hc s (by omega)) (fun s hs => hwin s (by omega))
-      have hl1 : l1 71 (lift71 (cRaw steps)) ≤ 46 := by
-        have := l1_lift71_chal28_9 (cRaw steps) (hc steps (by omega)); omega
-      have hstep_sq : sqVec n 71 (fun j => conv 71 1 (lift71 (cRaw steps)) (wIn steps j))
-          ≤ ((46 * bIn : Nat) : Int) * ((46 * bIn : Nat) : Int) := by
-        have hy := sqVec_conv_le_sq n (lift71 (cRaw steps)) 46 (bIn : Int) (by decide)
-          (Int.natCast_nonneg _) hl1 (wIn steps) (hwin steps (by omega))
+        (fun s hs => hc s (by omega)) (fun s hs => hw70 s (by omega)) (fun s hs => hwin s (by omega))
+      have hmem := hc steps (by omega)
+      have hc1 : l1 71 (lift71 (cRaw steps)) ≤ 46 := by
+        rw [l1_lift71_chal28_9 (cRaw steps) hmem]; exact Int.le_refl 46
+      have hc2 : sq 71 (lift71 (cRaw steps)) ≤ 64 := by
+        rw [sq_lift71_chal28_9 (cRaw steps) hmem]; exact Int.le_refl 64
+      have hstep_sq : sqVec n 70 (fun j => mulPhi71 (lift71 (cRaw steps)) (wIn steps j))
+          ≤ ((113 * bIn : Nat) : Int) * ((113 * bIn : Nat) : Int) := by
+        have hy := sqVec_mulPhi71_le_113_sq n (lift71 (cRaw steps)) (bIn : Int)
+          (Int.natCast_nonneg _) hc1 hc2 (wIn steps) (hw70 steps (by omega)) (hwin steps (by omega))
         simpa [Int.natCast_mul] using hy
-      rw [← sq_flatVec 71 (by omega) n] at hih hstep_sq ⊢
-      have hflat : flatVec 71 (cycloAccum w0 wIn cRaw (steps + 1))
-          = fun idx => flatVec 71 (cycloAccum w0 wIn cRaw steps) idx
-              + flatVec 71 (fun j => conv 71 1 (lift71 (cRaw steps)) (wIn steps j)) idx := by
+      rw [← sq_flatVec 70 (by omega) n] at hih hstep_sq ⊢
+      have hflat : flatVec 70 (cycloAccum w0 wIn cRaw (steps + 1))
+          = fun idx => flatVec 70 (cycloAccum w0 wIn cRaw steps) idx
+              + flatVec 70 (fun j => mulPhi71 (lift71 (cRaw steps)) (wIn steps j)) idx := by
         funext idx; rfl
       rw [hflat]
-      have hm := minkowski (n * 71) (cycloSequentialBound bAcc0 bIn steps : Int)
-        ((46 * bIn : Nat) : Int) _ _ (Int.natCast_nonneg _) (Int.natCast_nonneg _) hih hstep_sq
-      have hbound : (cycloSequentialBound bAcc0 bIn steps : Int) + ((46 * bIn : Nat) : Int)
+      have hm := minkowski (n * 70) (cycloSequentialBound bAcc0 bIn steps : Int)
+        ((113 * bIn : Nat) : Int) _ _ (Int.natCast_nonneg _) (Int.natCast_nonneg _) hih hstep_sq
+      have hbound : (cycloSequentialBound bAcc0 bIn steps : Int) + ((113 * bIn : Nat) : Int)
           = (cycloSequentialBound bAcc0 bIn (steps + 1) : Int) := by
         unfold cycloSequentialBound
         simp only [Int.natCast_add, Int.natCast_mul, Int.natCast_one]
@@ -830,9 +822,9 @@ def mkFoldPlanSpec (k n commitRank : Nat) : FoldPlanSpec :=
   let betaFoldSq := multiFoldSisBoundSq k inBoundSq foldBoundSq
   ⟨k, n, inBoundSq, foldBoundSq, betaFoldSq, commitRank⟩
 
-def deployedFold_n256_k2 : FoldPlanSpec := mkFoldPlanSpec 2 256 2
+def deployedFold_n256_k2 : FoldPlanSpec := mkFoldPlanSpec 2 256 3
 def deployedFold_n256_k4 : FoldPlanSpec := mkFoldPlanSpec 4 256 3
-def deployedFold_n256_k8 : FoldPlanSpec := mkFoldPlanSpec 8 256 3
+def deployedFold_n256_k8 : FoldPlanSpec := mkFoldPlanSpec 8 256 4
 def deployedFold_n256_k16 : FoldPlanSpec := mkFoldPlanSpec 16 256 4
 def deployedFold_n1024_k16 : FoldPlanSpec := mkFoldPlanSpec 16 1024 4
 
@@ -863,17 +855,17 @@ theorem forged_hetero_cross_term_fails :
   decide
 
 /-- **Falsifier (`insufficient_fold_sis_rank_rejected`)**: dropping `commitRank` by 1 on
-`deployedFold_n256_k16` (`4 -> 3`) or `deployedFold_n256_k2` (`2 -> 1`) fails 128-bit Module-SIS. -/
+`deployedFold_n256_k16` (`4 -> 3`) or `deployedFold_n256_k2` (`3 -> 2`) fails 128-bit Module-SIS. -/
 theorem insufficient_fold_sis_rank_rejected :
     foldPlanSoundnessCheck (mkFoldPlanSpec 16 256 3) = false ∧
-    foldPlanSoundnessCheck (mkFoldPlanSpec 2 256 1) = false := by
+    foldPlanSoundnessCheck (mkFoldPlanSpec 2 256 2) = false := by
   decide +kernel
 
 /-- **Falsifier (`cyclo_additive_strictly_below_multiplicative`)**: over 8 sequential folds of unit-norm
-witnesses, Cyclo additive norm growth (`1 + 8 * 46 = 369`) is more than `5e10×` smaller than
-naive multiplicative growth (`46^8`). -/
+witnesses, Cyclo additive norm growth (`1 + 8 * 113 = 905`) is more than `1e13×` smaller than
+naive multiplicative growth (`113^8`). -/
 theorem cyclo_additive_strictly_below_multiplicative :
-    cycloSequentialBound 1 1 8 = 369 ∧ cycloSequentialBound 1 1 8 * 10 ^ 10 < 46 ^ 8 := by
+    cycloSequentialBound 1 1 8 = 905 ∧ cycloSequentialBound 1 1 8 * 10 ^ 13 < 113 ^ 8 := by
   decide
 
 /-- **Extraction-Boundary Barrier (`rewinding_det_exceeds_p61_barrier`)**:
@@ -905,8 +897,8 @@ info: [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.sharedLane_fold_linear_identity |
 [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.batchFoldedRelation_dot_sub_rhs | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.batchFoldedRelation_rlc_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.Crypto.OuterLabSound.matVec, Dsig.Crypto.OuterLabSound.vsub, Dsig.Crypto.OuterWrap.rdot]
 [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.fold_jl_3copy_instance_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.multi_fold_residual_bound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 5 | pred_hyps: [Dsig.BinField.chalSplit, Dsig.Crypto.OuterLabSound.jlProvenSq, Dsig.Crypto.OuterLabSound.lift71, Dsig.Crypto.OuterLabSound.sqVec, param:cRaw, param:w]
-[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.cyclo_additive_norm_growth | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 3 | pred_hyps: [Dsig.BinField.chalSplit, Dsig.Crypto.OuterLabSound.sqVec, param:cRaw, param:wIn]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.multi_fold_residual_bound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.BinField.chalSplit, Dsig.Crypto.OuterLabSound.jlProvenSq, Dsig.Crypto.OuterLabSound.lift71, Dsig.Crypto.OuterLabSound.sqVec, param:cRaw, param:w]
+[IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.cyclo_additive_norm_growth | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.BinField.chalSplit, Dsig.Crypto.OuterLabSound.sqVec, param:cRaw, param:wIn]
 [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.deployed_fold_plans_verified | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.insufficient_fold_sis_rank_rejected | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.Ring71Fold.rewinding_det_exceeds_p61_barrier | axioms: [none] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]

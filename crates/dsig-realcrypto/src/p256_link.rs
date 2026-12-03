@@ -32,7 +32,10 @@ use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_piop::ir::ColumnKind;
-use dsig_piop::{Phase2Public, PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, commit_zk, verify_zk2_closed};
+use dsig_piop::{
+    LinkedTailTarget, Phase2Public, PiopDescriptor, PublicInputs, Witness, WitnessError, ZkPiopProof, ZkVerifyError, commit_zk,
+    commit_zk_with_target, verify_zk2_closed, verify_zk2_closed_with_target,
+};
 
 use crate::p256_ecdsa::{PublicKey, U256, verify_prehash};
 use crate::p256_ecdsa_circuit::{Choices, EcdsaCircuit, Pt};
@@ -560,7 +563,8 @@ impl<'d> EcdsaLinkedPhase2<'d> {
 
 impl EcdsaLinkedCircuit {
     /// Phase 1 of [`EcdsaLinkedCircuit::prove_linked`]: verify FIPS 186-5 ECDSA, assign the
-    /// P-256 and first-phase `link` witness columns, and commit the first-phase `batch` oracle.
+    /// P-256 and first-phase `link` witness columns, and commit the first-phase `batch` oracle
+    /// using default [`LinkedTailTarget::Qrom128`] (pure 400-bit QROM staggered WHIR `PairProof`).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_linked<'d>(
         &'d self,
@@ -572,8 +576,25 @@ impl EcdsaLinkedCircuit {
         masks: &[u128; Self::REPS],
         rng: &mut XofRng,
     ) -> Option<EcdsaLinkedCommitted<'d>> {
+        self.commit_linked_with_target(qx, qy, e, r, s, masks, LinkedTailTarget::Qrom128, rng)
+    }
+
+    /// [`Self::commit_linked`] with an explicit [`LinkedTailTarget`]. Callers requiring 128-bit
+    /// QROM soundness MUST use [`LinkedTailTarget::Qrom128`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_linked_with_target<'d>(
+        &'d self,
+        qx: &[u8; 32],
+        qy: &[u8; 32],
+        e: &[u8; 32],
+        r: &[u8; 32],
+        s: &[u8; 32],
+        masks: &[u128; Self::REPS],
+        target: LinkedTailTarget,
+        rng: &mut XofRng,
+    ) -> Option<EcdsaLinkedCommitted<'d>> {
         let secret = LinkSecret::new(qx, qy, e, masks);
-        self.commit_linked_with_secret(qx, qy, e, r, s, secret, rng)
+        self.commit_linked_with_secret(qx, qy, e, r, s, secret, target, rng)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -585,6 +606,7 @@ impl EcdsaLinkedCircuit {
         r: &[u8; 32],
         s: &[u8; 32],
         link_secret: LinkSecret,
+        target: LinkedTailTarget,
         rng: &mut XofRng,
     ) -> Option<EcdsaLinkedCommitted<'d>> {
         assert_eq!(link_secret.masks.len(), Self::REPS, "one mask per repetition");
@@ -627,12 +649,13 @@ impl EcdsaLinkedCircuit {
         }
 
         let mut transcript = Transcript::new(LINKED_PROTOCOL);
-        let committed = commit_zk(&w, rng, &mut transcript).expect("complete first phase");
+        let committed = commit_zk_with_target(&w, target, rng, &mut transcript).expect("complete first phase");
         Some(EcdsaLinkedCommitted { circuit: self, link_secret, w, committed, transcript })
     }
 
     /// Prove a FIPS 186-5 P-256 signature `(r, s)` on hidden `(qx, qy, e)` together with its
-    /// 3-repetition `GF(2^128)` MAC link bound to `external` (the binary VOLE commitment).
+    /// 3-repetition `GF(2^128)` MAC link bound to `external` (the binary VOLE commitment) under
+    /// default [`LinkedTailTarget::Qrom128`] (pure 400-bit QROM staggered WHIR `PairProof`).
     ///
     /// Returns `None` if `(qx, qy, e, r, s)` is not a valid FIPS 186-5 P-256 signature.
     /// Otherwise returns `(proof, macs, phase2_challenge)`.
@@ -648,8 +671,29 @@ impl EcdsaLinkedCircuit {
         external: &[u8],
         rng: &mut XofRng,
     ) -> Option<(ZkPiopProof, [u128; Self::REPS], Ext5)> {
-        let secret = LinkSecret::new(qx, qy, e, masks);
-        self.prove_linked_with_secret(qx, qy, e, r, s, &secret, external, Reveal::HONEST, rng)
+        self.prove_linked_with_target(qx, qy, e, r, s, masks, LinkedTailTarget::Qrom128, external, rng)
+    }
+
+    /// [`Self::prove_linked`] with an explicit [`LinkedTailTarget`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_linked_with_target(
+        &self,
+        qx: &[u8; 32],
+        qy: &[u8; 32],
+        e: &[u8; 32],
+        r: &[u8; 32],
+        s: &[u8; 32],
+        masks: &[u128; Self::REPS],
+        target: LinkedTailTarget,
+        external: &[u8],
+        rng: &mut XofRng,
+    ) -> Option<(ZkPiopProof, [u128; Self::REPS], Ext5)> {
+        let p2 = self
+            .commit_linked_with_target(qx, qy, e, r, s, masks, target, rng)?
+            .draw_phase2_with_reveal(external, Reveal::HONEST);
+        let macs = p2.macs;
+        let c = p2.challenge;
+        Some((p2.finish_linked(rng), macs, c))
     }
 
     /// Lower-level prover allowing explicit `link_secret` and `reveal` overrides (used to test
@@ -668,22 +712,35 @@ impl EcdsaLinkedCircuit {
         rng: &mut XofRng,
     ) -> Option<(ZkPiopProof, [u128; Self::REPS], Ext5)> {
         let p2 = self
-            .commit_linked_with_secret(qx, qy, e, r, s, link_secret.clone(), rng)?
+            .commit_linked_with_secret(qx, qy, e, r, s, link_secret.clone(), LinkedTailTarget::Qrom128, rng)?
             .draw_phase2_with_reveal(external, reveal);
         let macs = p2.macs;
         let c = p2.challenge;
         Some((p2.finish_linked(rng), macs, c))
     }
 
-    /// Verify a composed linked P-256 proof against `external` and revealed `macs`, returning the
-    /// joint Phase-2 challenge `c` so the binary VOLE verifier checks its half against the exact
-    /// same challenge.
+    /// Verify a composed linked P-256 proof against `external` and revealed `macs` under default
+    /// [`LinkedTailTarget::Qrom128`], returning the joint Phase-2 challenge `c` so the binary VOLE
+    /// verifier checks its half against the exact same challenge. Rejects classical `Ring71Tail`
+    /// downgrade proofs.
     #[must_use = "the returned Phase-2 challenge must be verified against the binary VOLE MAC half"]
     pub fn verify_linked(
         &self,
         external: &[u8],
         macs: &[u128; Self::REPS],
         proof: &ZkPiopProof,
+    ) -> Result<Ext5, ZkVerifyError> {
+        self.verify_linked_with_target(external, macs, proof, LinkedTailTarget::Qrom128)
+    }
+
+    /// [`Self::verify_linked`] with an explicit [`LinkedTailTarget`].
+    #[must_use = "the returned Phase-2 challenge must be verified against the binary VOLE MAC half"]
+    pub fn verify_linked_with_target(
+        &self,
+        external: &[u8],
+        macs: &[u128; Self::REPS],
+        proof: &ZkPiopProof,
+        target: LinkedTailTarget,
     ) -> Result<Ext5, ZkVerifyError> {
         let public = PublicInputs::new(&self.desc);
         let mut drawn = None;
@@ -694,7 +751,7 @@ impl EcdsaLinkedCircuit {
             }
             Ok(())
         };
-        verify_zk2_closed(&public, proof, external, values, &mut Transcript::new(LINKED_PROTOCOL))?;
+        verify_zk2_closed_with_target(&public, proof, target, external, values, &mut Transcript::new(LINKED_PROTOCOL))?;
         Ok(drawn.expect("phase-2 closure ran"))
     }
 }

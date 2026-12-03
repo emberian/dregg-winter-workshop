@@ -1,4 +1,3 @@
-import Dsig.Tooth
 
 /-! Finite run certificates and semiring evaluation of finite branching automata. -/
 namespace Dsig.Automata
@@ -93,14 +92,14 @@ theorem nfaUpperSubset_implies_absent (h : checkNfaUpperSubset a w start rows = 
   let a : Nfa Unit 3 := ⟨fun q => q == 0, fun q => q == 2, fun q _ r => q == r⟩
   checkNfaUpperSubset a [()] 1#3 [3#3]
 
-#tooth tooth_nfa_underclosed_subset_forges_absence :
+theorem falsifier_nfa_underclosed_subset_forges_absence :
     let a : Nfa Unit 1 := ⟨fun _ => true, fun _ => true, fun _ _ _ => true⟩
     let noStates : Mask 1 := fun _ => false
     a.Lang [()] ∧ subsetRows a (fun t u => covers u t) a.init [()] [noStates] = true ∧
       checkNfaUpperSubset a [()] 1#1 [0#1] = false :=
   ⟨checkNfaPath_sound (path := [0,0]) (by decide), by decide, by decide⟩
 
-#tooth tooth_missing_nfa_edge_rejected :
+theorem falsifier_missing_nfa_edge_rejected :
     let a : Nfa Unit 2 := ⟨fun q => q == 0, fun q => q == 1, fun _ _ _ => false⟩
     checkNfaPath a [()] [0,1] = false := by decide
 
@@ -258,7 +257,7 @@ theorem checkRegAutRun_sound (ok : checkRegAutRun a w trace = true) :
 private def session : RegAut Unit 1 :=
   ⟨0, fun _ => true, fun _ _ => [⟨0,.globalGap,some 0⟩, ⟨0,.localFresh,some 0⟩]⟩
 
-#tooth tooth_stale_session_reused_rejected :
+theorem falsifier_stale_session_reused_rejected :
     let g : Move 1 := ⟨0,.globalGap,some 0⟩
     let l : Move 1 := ⟨0,.localFresh,some 0⟩
     let w := [((),3),((),9),((),3)]
@@ -427,7 +426,7 @@ theorem boolean_match_iff_paths (a : Branches Q A) :
     ⟨fun _ _ => [((),some 7),((),none),((),some 3)], fun _ => some 2⟩
   weight tropical a () [(),()] == some 8
 
-#tooth tooth_partial_path_list_undercounts :
+theorem falsifier_partial_path_list_undercounts :
     let a : Branches Unit Unit := ⟨fun _ _ => [(),()], fun _ => true⟩
     let partialPaths : List (List Unit) := []
     partialPaths.length = 0 ∧ (∀ path ∈ partialPaths, path ∈ a.paths () [()]) ∧
@@ -905,7 +904,7 @@ theorem encodingAwareNonExfil_sound {σ n : Nat} {secrets : List (List UInt8)} {
   · have hnv : encodeJsonUnicodeUpper s ≠ [] := flatMap_ne_nil hne (fun _ => List.cons_ne_nil _ _)
     exact noVariant (encodeJsonUnicodeUpper s) (mem_leakVariants_of_ne_nil (by simp) hnv) hnv
 
-/-- Computable substring checker for concrete tooth tests. -/
+/-- Computable substring checker for concrete falsifier tests. -/
 private def hasPrefix : List UInt8 → List UInt8 → Bool
   | [], _ => true
   | _ :: _, [] => false
@@ -937,11 +936,11 @@ private theorem containsBytes_sound (needle : List UInt8) :
     · obtain ⟨pre, suf, hsuf⟩ := containsBytes_sound needle xs ht
       exact ⟨x :: pre, suf, by simp [hsuf]⟩
 
-/-- **Encoding-aware non-exfiltration tooth**:
+/-- **Encoding-aware non-exfiltration falsifier**:
     A 10-byte secret `s` Base64-encoded at phase 1 (with 1-byte prefix `0x58 = 'X'`) evades raw
     8-byte chunk checking, yet `EncodingAwareNonExfil` rejects it because `b64PhaseInner b64Std 1 s`
     occurs in the outbound buffer. -/
-#tooth tooth_raw_only_misses_phase1_b64_leak_while_encoding_aware_catches :
+theorem falsifier_raw_only_misses_phase1_b64_leak_while_encoding_aware_catches :
     let secret : List UInt8 := [0x73, 0x6b, 0x5f, 0x6c, 0x69, 0x76, 0x65, 0x5f, 0x39, 0x39]
     let out : List UInt8 := encodeB64Full b64Std true ([0x58] ++ secret ++ [0x59])
     let emptyNfa : Nfa (Fin 1) 1 := ⟨fun _ => false, fun _ => false, fun _ _ _ => false⟩

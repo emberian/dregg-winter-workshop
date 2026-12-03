@@ -13,7 +13,7 @@ accumulates `evals[i] · dens[i]⁻¹ · (pref[i] · suff)` with a running suffi
 2. `interpRust_eq_interpAt`: for distinct nodes the two agree at every `r`, nodes included.
    Only denominators are inverted, so a zero prefix or suffix product does not disturb the
    batched inversion.
-3. `interpRust_eq_zero_of_dup` and `interpRust_dup_tooth`: with two equal nodes `d_pref[n-1]` is
+3. `interpRust_eq_zero_of_dup` and `interpRust_dup_falsifier`: with two equal nodes `d_pref[n-1]` is
    zero, `inverse` sends it to zero, every recovered `d_inv` is zero and the result is zero
    whatever the values; over `Fp61` the nodes `0, 1, 1` with values `1, 2, 3` give `0`.
 4. `sumcheck_sound_terms_rust`: `sumcheck_sound_terms_nodes` for the verifier whose next claim is
@@ -255,7 +255,7 @@ theorem interpRust_eq_zero_of_dup (node ys : Nat → F) (n : Nat) (r : F) (i j :
     backLoop_zero_acc]
 
 /-- The nodes `0, 1, 1` over `Fp61`: values `1, 2, 3`, all nonzero, evaluate to `0` at `5`. -/
-theorem interpRust_dup_tooth :
+theorem interpRust_dup_falsifier :
     interpRust (F := Fp61) (fun i => if i = 0 then Fp61.zero else Fp61.one)
       (fun i => Fp61.ofNat (i + 1)) 3 (Fp61.ofNat 5) = Fp61.zero := by
   decide

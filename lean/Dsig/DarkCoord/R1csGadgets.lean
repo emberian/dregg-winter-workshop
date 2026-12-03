@@ -346,7 +346,7 @@ theorem ltBounded_sound {w : Nat → Fp61} {x y : R1csLin} {n : Nat} {b : TB} {A
     simp only [true_iff]
     omega
 
-/-! ## 5. Teeth -/
+/-! ## 5. Falsifiers -/
 
 /-- The `k` low bits of `v`, least significant first, as residues. -/
 def bitsOf (k v : Nat) : List Nat := (List.range k).map fun j => (v >>> j) &&& 1
@@ -397,7 +397,7 @@ set_option maxRecDepth 100000 in
       choice of the six bits of `u`;
     * `lt` on four bits: honest on `(3, 5)`, `(5, 3)`, `(4, 4)`; the flipped indicator fails for
       every remainder. -/
-theorem tooth_gadgets_reject_forgeries :
+theorem falsifier_gadgets_reject_forgeries :
     runDemo unpackDemoTape [11, 1, 1, 0, 1] = true ∧
     runDemo unpackDemoTape [11, 3, 0, 0, 1] = false ∧
     (∀ r < 16, runDemo unpackDemoTape (27 :: bitsOf 4 r) = false) ∧

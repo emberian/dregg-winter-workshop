@@ -1116,43 +1116,56 @@ impl PairSchedule {
         // target bit higher to cover the merge union bound cleanly.
         let build_commit_sched = |n: usize, pre_doms: &[usize], pre_folds: &[usize]| -> Result<Schedule, ScheduleError> {
             let cfg = Config { num_vars: n, target_bits: config.target_bits + 1.0, ..config };
-            // Append dummy tail folds so `Schedule::from_plan_with_domains` produces a valid full
-            // commitment schedule whose prefix `0..pre_folds.len()` has exact `(pre_doms, pre_folds)`.
             let vars_est = n + cfg.zk as usize;
             let pre_sum: usize = pre_folds.iter().sum();
             if pre_sum >= vars_est {
                 return Err(ScheduleError::Size);
             }
-            let mut last_err = ScheduleError::Size;
-            for floor_pad in [2usize, 4] {
-                let mut full_folds = pre_folds.to_vec();
-                let mut full_doms = pre_doms.to_vec();
-                let mut rem_v = vars_est - pre_sum;
-                let mut ld = *pre_doms.last().unwrap();
-                let mut ok = true;
-                while rem_v > 8 {
-                    let prev_k = *full_folds.last().unwrap();
-                    let min_ld = ld.saturating_sub(prev_k);
-                    let next_ld = min_ld.max(rem_v + floor_pad).min(ld.saturating_sub(1));
-                    let kv = (rem_v - 6).clamp(1, 4).min(next_ld.saturating_sub(2));
-                    if kv == 0 || next_ld <= kv || next_ld >= ld || next_ld < min_ld {
-                        ok = false;
-                        break;
+            let try_once = |doms: &[usize]| -> Result<Schedule, ScheduleError> {
+                let mut last_err = ScheduleError::Size;
+                for floor_pad in [2usize, 4] {
+                    let mut full_folds = pre_folds.to_vec();
+                    let mut full_doms = doms.to_vec();
+                    let mut rem_v = vars_est - pre_sum;
+                    let mut ld = *doms.last().unwrap();
+                    let mut ok = true;
+                    while rem_v > 8 {
+                        let prev_k = *full_folds.last().unwrap();
+                        let min_ld = ld.saturating_sub(prev_k);
+                        let next_ld = min_ld.max(rem_v + floor_pad).min(ld.saturating_sub(1));
+                        let kv = (rem_v - 6).clamp(1, 4).min(next_ld.saturating_sub(2));
+                        if kv == 0 || next_ld <= kv || next_ld >= ld || next_ld < min_ld {
+                            ok = false;
+                            break;
+                        }
+                        full_folds.push(kv);
+                        full_doms.push(next_ld);
+                        rem_v -= kv;
+                        ld = next_ld;
                     }
-                    full_folds.push(kv);
-                    full_doms.push(next_ld);
-                    rem_v -= kv;
-                    ld = next_ld;
+                    if !ok || rem_v < 2 {
+                        continue;
+                    }
+                    match Schedule::from_plan_with_domains(cfg, full_doms, full_folds, grind) {
+                        Ok(s) => return Ok(s),
+                        Err(e) => last_err = e,
+                    }
                 }
-                if !ok || rem_v < 2 {
-                    continue;
+                Err(last_err)
+            };
+            // Canonicalize when ZK blinding widens `rounds[0].log_domain` beyond `pre_doms[0]`
+            // so re-invoking `PairSchedule::staggered` with the emitted prefix domains is strictly
+            // idempotent (`verify_pair_with_rem` checks `*ps == canonical`).
+            let mut cur_doms = pre_doms.to_vec();
+            for _ in 0..3 {
+                let s = try_once(&cur_doms)?;
+                let actual: Vec<usize> = s.rounds[..pre_doms.len()].iter().map(|r| r.log_domain).collect();
+                if actual == cur_doms {
+                    return Ok(s);
                 }
-                match Schedule::from_plan_with_domains(cfg, full_doms, full_folds, grind) {
-                    Ok(s) => return Ok(s),
-                    Err(e) => last_err = e,
-                }
+                cur_doms = actual;
             }
-            Err(last_err)
+            Err(ScheduleError::Blinding)
         };
 
         let single = if is_equal_simple {

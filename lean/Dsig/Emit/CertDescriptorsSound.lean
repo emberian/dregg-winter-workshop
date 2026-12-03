@@ -13,9 +13,9 @@ Every assignment `(pub, w)` satisfying `compileNfaAbsenceDescriptor A logRows` c
 * **Absence**: `¬ A.Lang (nfaWord σ logRows w)`, via the upper-closed subset trace argument
   (`trace_absent`).
 
-Teeth:
-* `tooth_nfa_missing_close_forges_absence`: dropping `close_*` allows forging absence.
-* `tooth_nfa_commit_rejects_empty_forgery`: no witness committing `[]` (with matching salt) can
+Falsifiers:
+* `falsifier_nfa_missing_close_forges_absence`: dropping `close_*` allows forging absence.
+* `falsifier_nfa_commit_rejects_empty_forgery`: no witness committing `[]` (with matching salt) can
   satisfy `nfaAkiaDescriptor` against the public commitment of an `"AKIA..."` leak, and no witness
   committing `"AKIA..."` can satisfy `nfaAkiaDescriptor` under any salt or public commitment.
 
@@ -26,8 +26,8 @@ that `v0` lies in `even`'s winning region of the public 2-player Büchi game `bu
 `Dsig.Kripke.ParityProgress.progressMeasure_winning` to yield bounded-response liveness
 `□◇_{< 2^logR} F`, `no_odd_limsup`, and even maximum priority on every consistent cycle.
 
-Tooth:
-* `tooth_buchi_odd_loop_rejected_and_fair_loop_accepted`: a non-accepting self-loop at `v0` has
+Falsifier:
+* `falsifier_buchi_odd_loop_rejected_and_fair_loop_accepted`: a non-accepting self-loop at `v0` has
   no satisfying witness whatsoever, whereas a 2-state fair accepting loop has a concrete satisfying
   witness.
 -/
@@ -2592,7 +2592,7 @@ theorem nfaAkia_sound (pub w : TableAssignment) (h : Sat nfaAkiaDescriptor pub w
     ¬ akiaNfa.Lang (nfaWord 5 7 w) :=
   compileNfaAbsenceDescriptor_sound _ 7 (by decide) (by decide) (by decide) pub w h
 
-/-! ### Teeth for bound `nfa_absence` -/
+/-! ### Falsifiers for bound `nfa_absence` -/
 
 /-- The leak word `"AKIA0000"` in `akiaNfa`'s 5-class alphabet (`0='A', 1='K', 2='I', 3=[A-Z0-9]`). -/
 def akiaLeakWord : List (Fin 5) :=
@@ -2617,13 +2617,13 @@ theorem akia_empty_ne_leak_commit :
     nfaWordCommit 7 akiaLeakWord akiaTestSalt := by decide
 
 set_option maxRecDepth 200000 in
-/-- **Binding tooth**:
+/-- **Binding falsifier**:
     (1) `akiaLeakWord` IS accepted by `akiaNfa`;
     (2) NO witness committing to `[]` (with `akiaTestSalt`) can satisfy `nfaAkiaDescriptor` against
         `akiaLeakPub` (eliminating the empty-word forgery!);
     (3) NO witness committing to `akiaLeakWord` can satisfy `nfaAkiaDescriptor` against ANY public
         commitment or salt! -/
-#tooth tooth_nfa_commit_rejects_empty_forgery :
+theorem falsifier_nfa_commit_rejects_empty_forgery :
     akiaNfa.Lang akiaLeakWord ∧
     (∀ w, nfaWord 5 7 w = [] → nfaSalt w = akiaTestSalt →
       ¬ Sat nfaAkiaDescriptor akiaLeakPub w) ∧
@@ -3252,7 +3252,7 @@ theorem buchiProgress_sound (pub w : TableAssignment) (h : Sat buchiProgressDesc
       BuchiLive (buchiGame 4 5 pub) ⟨(pub "start" "v0" 0).val, hv0⟩ 64 :=
   compileBuchiProgressDescriptor_sound 4 5 6 (by decide) (by decide) (by decide) pub w h
 
-/-! ### Tooth for Büchi progress: odd self-loop rejected, fair accepting loop accepted -/
+/-! ### Falsifier for Büchi progress: odd self-loop rejected, fair accepting loop accepted -/
 
 /-- Public 2-vertex graph where `v0 = 0` is non-accepting (`acc = 0`) and every edge is `(0, 0)`. -/
 def oddLoopPub : TableAssignment := fun tbl col r =>
@@ -3297,12 +3297,12 @@ def fairLoopWit : TableAssignment := fun tbl col r =>
     else Fp61.ofNat 0
   else Fp61.ofNat 0
 
-/-- **Büchi liveness tooth**:
+/-- **Büchi liveness falsifier**:
     (1) On `oddLoopPub` (non-accepting self-loop at `v0`), NO witness satisfies
         `compileBuchiProgressDescriptor 1 1 2`;
     (2) On `fairLoopPub` (`0 -> 1 -> 0` with `1` accepting), `fairLoopWit` satisfies
         `compileBuchiProgressDescriptor 1 1 2`. -/
-#tooth tooth_buchi_odd_loop_rejected_and_fair_loop_accepted :
+theorem falsifier_buchi_odd_loop_rejected_and_fair_loop_accepted :
     (∀ w, ¬ Sat (compileBuchiProgressDescriptor 1 1 2) oddLoopPub w) ∧
     Sat (compileBuchiProgressDescriptor 1 1 2) fairLoopPub fairLoopWit := by
   refine ⟨fun w hSat => ?_, by decide⟩

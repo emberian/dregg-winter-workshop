@@ -282,7 +282,7 @@ pub fn check_entry(name: &str, kat: &str) {
     let cases = (e.cases)();
     let ours: Vec<&KatLine> = kat.iter().filter(|l| l.descriptor == name).collect();
     assert_eq!(ours.len(), cases.len(), "{name}: {} KAT lines for {} cases", ours.len(), cases.len());
-    let mut constraint_teeth = 0;
+    let mut constraint_falsifiers = 0;
     for c in &cases {
         let line = ours.iter().find(|l| l.case == c.name).unwrap_or_else(|| panic!("{name}/{}: no KAT line", c.name));
         let id = [name, "/", c.name].concat();
@@ -310,11 +310,11 @@ pub fn check_entry(name: &str, kat: &str) {
                 let weak_pin = line.weak_pin.unwrap_or_else(|| panic!("{id}: rejected case without WEAK_PIN"));
                 let weak = weakened(e.cbor, &line.fails, &keccak, &weak_pin).unwrap_or_else(|err| panic!("{id}: weakened descriptor refused: {err:?}"));
                 assert!(interpret(&c.cols.witness_for(&weak)).sat, "{id}: still rejected without {:?}: Lean missed a failing constraint", line.fails);
-                constraint_teeth += 1;
+                constraint_falsifiers += 1;
             }
         }
     }
     assert!(cases.iter().any(|c| c.breaks == Breaks::Nothing), "{name}: no honest case");
-    assert!(constraint_teeth >= 2, "{name}: {constraint_teeth} constraint-breaking cases, need 2");
+    assert!(constraint_falsifiers >= 2, "{name}: {constraint_falsifiers} constraint-breaking cases, need 2");
 }
 

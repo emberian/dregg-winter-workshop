@@ -1,4 +1,4 @@
-import Dsig.Compiler.RegionDescriptor.WordTeeth
+import Dsig.Compiler.RegionDescriptor.WordFalsifiers
 
 /-! # `Dsig.Compiler.RegionDescriptor.Compile` — word regions to a `CanonicalDescriptor`
 

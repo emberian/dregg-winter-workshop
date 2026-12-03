@@ -38,7 +38,7 @@ use dsig_field::fp::P;
 use dsig_field::{Ext5, Fp};
 
 // ============================================================================
-// 1. BisimUpTo + Büchi / AFA Tests & Teeth
+// 1. BisimUpTo + Büchi / AFA Tests & Falsifiers
 // ============================================================================
 
 #[test]
@@ -104,7 +104,7 @@ fn bisim_spanning_cuts_compress_unrolled_dfa_and_regression_escalating_wallet() 
 }
 
 #[test]
-fn buchi_lasso_vs_rank_absence_dichotomy_and_afa_universal_tooth() {
+fn buchi_lasso_vs_rank_absence_dichotomy_and_afa_universal_falsifier() {
     // Live Büchi monitor: 0 --'a'--> 1 (accepting) --'b'--> 2 --'a'--> 1
     let live_aut = BuchiAut {
         num_states: 3,
@@ -181,7 +181,7 @@ fn buchi_lasso_vs_rank_absence_dichotomy_and_afa_universal_tooth() {
 // ============================================================================
 
 #[test]
-fn dpo_synthesis_and_dangling_and_freshness_teeth() {
+fn dpo_synthesis_and_dangling_and_freshness_falsifiers() {
     // Valid rule from `DpoAndCanonRelay.lean`: keep `[1]`, cut `[2]` + edge `4(1,2)`, paste `[3]` + edge `5(3,1)`.
     let rule = DpoRule {
         keep: DpoGraph { vertices: vec![1], edges: Vec::new() },
@@ -239,7 +239,7 @@ fn dpo_synthesis_and_dangling_and_freshness_teeth() {
 }
 
 #[test]
-fn two_modulus_relay_synthesis_and_noncanonical_write_alias_tooth() {
+fn two_modulus_relay_synthesis_and_noncanonical_write_alias_falsifier() {
     // 4-limb byte-packed (`base = 256`) register machine computing mod `m = 1_000_003`.
     let base = 256i128;
     let modulus = 1_000_003i128;
@@ -272,7 +272,7 @@ fn two_modulus_relay_synthesis_and_noncanonical_write_alias_tooth() {
 }
 
 #[test]
-fn lafont_inet_pc_free_reduction_and_non_active_pair_tooth() {
+fn lafont_inet_pc_free_reduction_and_non_active_pair_falsifier() {
     let (sig, rules) = lafont_combinator_system();
     // Build a binary tree of `γ(0)` and `δ(1)` cells facing an eraser `ε(2)` on principal wire `10`,
     // with leaf caps `ε(2)` on wires `20` and `30` and one free interface wire `40`!
@@ -317,11 +317,11 @@ fn lafont_inet_pc_free_reduction_and_non_active_pair_tooth() {
 }
 
 // ============================================================================
-// 3. Hoffman–Kruskal TU Zero-Gap & Rational SOS / Positivstellensatz Tests & Teeth
+// 3. Hoffman–Kruskal TU Zero-Gap & Rational SOS / Positivstellensatz Tests & Falsifiers
 // ============================================================================
 
 #[test]
-fn tu_simplex_zero_gap_vs_odd_cycle_integrality_gap_tooth() {
+fn tu_simplex_zero_gap_vs_odd_cycle_integrality_gap_falsifier() {
     // Directed 4-node flow/shortest-path incidence matrix (network TU!) + unimodular basis check:
     let a_net = vec![
         vec![1i128, -1, 0, 1],
@@ -392,7 +392,7 @@ fn tu_simplex_zero_gap_vs_odd_cycle_integrality_gap_tooth() {
 }
 
 #[test]
-fn rational_sos_gram_ldlt_synthesis_psatz_and_planted_root_tooth() {
+fn rational_sos_gram_ldlt_synthesis_psatz_and_planted_root_falsifier() {
     // 1. Univariate rational SOS: `P(x) = x^2 + x + 1 = (1/4)(2x + 1)^2 + (3/4)*1^2`!
     let x = SparsePoly::var(0);
     let y = SparsePoly::var(1);
@@ -460,11 +460,11 @@ fn rational_sos_gram_ldlt_synthesis_psatz_and_planted_root_tooth() {
 }
 
 // ============================================================================
-// 4. `(3, 5)` RMFE Homomorphism & Packed 3-Lane NFA Tests & Teeth
+// 4. `(3, 5)` RMFE Homomorphism & Packed 3-Lane NFA Tests & Falsifiers
 // ============================================================================
 
 #[test]
-fn rmfe_ext5_and_bin_ext_homomorphism_packed_nfa_and_overpack_teeth() {
+fn rmfe_ext5_and_bin_ext_homomorphism_packed_nfa_and_overpack_falsifiers() {
     // 1. Exact Hadamard homomorphism `psi(phi(u) * phi(v)) == u ⊙ v` over `Ext5` and `BinExt320`:
     let u_fp = TripleFp {
         l0: Fp::new(17),

@@ -1,4 +1,4 @@
-//! Soundness and negative teeth (`S6` audit regressions) for `dfa_routing.dsig.cbor` and `umem_rw.dsig.cbor`.
+//! Soundness and negative falsifiers (`S6` audit regressions) for `dfa_routing.dsig.cbor` and `umem_rw.dsig.cbor`.
 
 mod common;
 

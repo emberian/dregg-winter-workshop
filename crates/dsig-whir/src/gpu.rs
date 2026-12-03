@@ -2,8 +2,10 @@
 //!
 //! Runs round-0 Reed–Solomon low-degree extension, ZK mask-line evaluation (`params.zk() == true`),
 //! and 50-byte (`400`-bit) `TurboSHAKE256` Merkle tree commitment on the GPU via `dsig-vulkan`,
-//! keeping the initial fiber codeword and Merkle heap resident in VRAM and gathering only queried
-//! fibers + deduplicated Octopus siblings on open. Proofs are bit-identical to CPU [`crate::commit`]
+//! keeping the committed fiber codeword and Merkle heap resident in VRAM for selective open
+//! gathers + deduplicated Octopus siblings. Non-ZK commitments hash directly from VRAM with zero
+//! host codeword bounce; ZK commitments currently pack `(tree_nonce, salt, fiber, mask)` leaves on
+//! host before uploading to the GPU Merkle builder. Proofs are bit-identical to CPU [`crate::commit`]
 //! / [`crate::open`] and verify under standard [`crate::verify`].
 
 use std::fmt;

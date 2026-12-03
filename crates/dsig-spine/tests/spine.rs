@@ -121,7 +121,7 @@ fn wiring_accepts_what_holds_and_rejects_one_flipped_bit() {
     };
     run(words.clone(), &wiring, &mut rng).unwrap();
 
-    // Tooth 1: one copied bit differs.
+    // Falsifier 1: one copied bit differs.
     let mut bad = words.clone();
     let p = wiring.equal[17].0;
     let flipped = !get(&bad, p);
@@ -134,7 +134,7 @@ fn wiring_accepts_what_holds_and_rejects_one_flipped_bit() {
     assert!(weak.holds(&Bits { layout: &layout, words: &bad }));
     run(bad, &weak, &mut rng).unwrap();
 
-    // Tooth 2: one public bit differs.
+    // Falsifier 2: one public bit differs.
     let mut bad = words.clone();
     let p = wiring.fixed[42].0;
     let flipped = !get(&bad, p);
@@ -219,7 +219,7 @@ fn sha256_compression_on_the_spine() {
         opening.byte_len()
     );
 
-    // Tooth 1: the verifier's digest differs in one bit. The wiring constants then disagree
+    // Falsifier 1: the verifier's digest differs in one bit. The wiring constants then disagree
     // with the committed `hout` bits.
     let mut wrong = h_out;
     wrong[3] ^= 1 << 7;
@@ -238,7 +238,7 @@ fn sha256_compression_on_the_spine() {
         v.finish(&opening_only.pcs, &mut t).unwrap();
     }
 
-    // Tooth 2: the prover commits a wrong digest and proves against it. The descriptor's
+    // Falsifier 2: the prover commits a wrong digest and proves against it. The descriptor's
     // feed-forward gate fails, so the PIOP rejects.
     let mut lying = trace.clone();
     lying.h_out = wrong;
@@ -249,7 +249,7 @@ fn sha256_compression_on_the_spine() {
     let err = verify(&wrong, &sha2, &wire2, &opening2).unwrap_err();
     assert!(err.contains("Zerocheck"), "{err}");
 
-    // Tooth 3: the table holds one different witness bit from the one the PIOP is run on. The
+    // Falsifier 3: the table holds one different witness bit from the one the PIOP is run on. The
     // honest check notices; a prover that skips it gets a proof whose bridge the verifier
     // rejects, because the bridge speaks about the committed bits and not about the witness.
     let mut split = words.clone();
@@ -264,7 +264,7 @@ fn sha256_compression_on_the_spine() {
     let err = verify(&h_out, &sha3, &wire3, &opening3).unwrap_err();
     assert!(err.contains("Bitz"), "{err}");
 
-    // Tooth 4: a width-32 column entry that is not a 32-bit integer cannot be written at all.
+    // Falsifier 4: a width-32 column entry that is not a 32-bit integer cannot be written at all.
     let mut wide = trace;
     wide.rows[5].d = dsig_field::Fp::new(1 << 40);
     let mut scratch = vec![0u64; layout.words()];
@@ -436,13 +436,13 @@ mod circuit {
         let read: std::collections::HashSet<u32> = table.rows().iter().flat_map(|g| [g.opx, g.opy]).collect();
         let lonely = (64..table.rows().len()).rev().find(|&r| !read.contains(&(r as u32))).unwrap();
 
-        // Tooth 1: one wrong output bit. Every copy holds, the row equation does not.
+        // Falsifier 1: one wrong output bit. Every copy holds, the row equation does not.
         let mut bad = words.clone();
         flip(&mut bad, co.position(&layout, Wire::O, lonely));
         assert!(copies.holds(&Bits { layout: &layout, words: &bad }));
         assert_eq!(run(&layout, &co, &copies, bad), Err(format!("gates: {:?}", SpineError::Coprocessor(CircuitError::Final))));
 
-        // Tooth 2: a row that reads a wrong operand but still satisfies its own equation (an xor
+        // Falsifier 2: a row that reads a wrong operand but still satisfies its own equation (an xor
         // row with its x and o both flipped). Only the copy sees it.
         let xor_row = (64..table.rows().len())
             .rev()

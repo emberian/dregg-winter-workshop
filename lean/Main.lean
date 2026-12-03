@@ -48,7 +48,7 @@ Writes every Lean-emitted artifact under `WORKSPACE_ROOT/crates` (default: the r
 * `dsig-agg/descriptors/<name>.dsig.cbor` for each of
   `Dsig.Emit.Guardrail.guardrailEmittedDescriptors`;
 * `dsig-agg/tests/descriptors/<name>.dsig.cbor` for each of `wotsMerkleWiringMutants` (the
-  wiring verifier's teeth);
+  wiring verifier's falsifiers);
 * `dsig-certs/descriptors/<name>.dsig.cbor` for each of `Dsig.Emit.Certs.certEmittedDescriptors`
   and `Dsig.Emit.Certs.lpEmittedDescriptors`;
 * for each of `Dsig.Emit.Datalog.datalogFixtures`: `dsig-certs/descriptors/<name>.dsig.cbor` and

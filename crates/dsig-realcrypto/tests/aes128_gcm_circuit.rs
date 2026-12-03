@@ -150,7 +150,7 @@ const CHANNEL_BALANCE: Result<(), Aes128GcmError> = Err(Aes128GcmError::Verify(Z
 
 /// What `tr` violates, read off the pinned descriptor by interpreting its gates and buses on the
 /// assignment: every `(gate, row)` whose polynomial is nonzero, and every bus whose signed tuple
-/// multiset does not cancel. This lets a tooth state exactly which constraint family it breaks,
+/// multiset does not cancel. This lets a falsifier state exactly which constraint family it breaks,
 /// which the verifier's `Zerocheck { table }` does not.
 fn violations(c: &Aes128GcmCircuit, tr: &Aes128GcmTrace) -> (BTreeSet<(String, usize)>, BTreeSet<String>) {
     let desc = c.descriptor();

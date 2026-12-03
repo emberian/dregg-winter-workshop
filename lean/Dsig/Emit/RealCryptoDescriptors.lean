@@ -48,8 +48,8 @@ arbitrary field element is not small; `Dsig.Ir.IntReflect.bit_of_bool` uses that
 Soundness is `Dsig.Emit.RealCrypto.Sound.sha256Compress_sound` (`Dsig.Emit.Sha256CompressSound`):
 a satisfying assignment with `hin`, `hout` on row `64` yields a block `m` with
 `sha256Compress hin m = hout`. This is about `Sat`, the exact relation; the Rust verifier checks it
-through a PIOP with its own soundness error. `Dsig.Emit.Sha256CompressTeeth` has the witness generator and the
-teeth. Completeness (the honest witness satisfies the descriptor for every block) is checked by
+through a PIOP with its own soundness error. `Dsig.Emit.Sha256CompressFalsifiers` has the witness generator and the
+falsifiers. Completeness (the honest witness satisfies the descriptor for every block) is checked by
 evaluation on one block there and is not proved.
 -/
 namespace Dsig.Emit.RealCrypto

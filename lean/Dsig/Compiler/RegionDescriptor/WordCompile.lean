@@ -823,10 +823,10 @@ theorem compileRegionW_complete {a b : Nat} (r : Region a b) (hr : r.WordBackend
     simp only [W32]
     omega)⟩
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- No witness satisfies the word descriptor of `2 + 3` for the claimed output `6`. -/
-#tooth tooth_word_wrong_sum_rejected :
+theorem falsifier_word_wrong_sum_rejected :
     ∀ wit : TableAssignment,
       ¬ Sat (compileRegionW addRegion) (regionStatementW addRegion addIns fun _ => 6) wit := by
   intro wit hsat
@@ -836,7 +836,7 @@ theorem compileRegionW_complete {a b : Nat} (r : Region a b) (hr : r.WordBackend
   exact absurd (show (6 : Nat) = 5 from h.trans h5) (by decide)
 
 /-- A constant that is not a word is outside `WordBackendOk`. -/
-#tooth tooth_word_backend_excludes_nonword_const : ¬ (Region.const W64).WordBackendOk :=
+theorem falsifier_word_backend_excludes_nonword_const : ¬ (Region.const W64).WordBackendOk :=
   fun h => Nat.lt_irrefl _ h
 
 end Dsig.Compiler.RegionDescriptor

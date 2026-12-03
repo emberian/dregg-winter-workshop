@@ -1082,17 +1082,13 @@ fn preflight_mpc(tape: &Tape, c: &mut impl Physical, w: &[Shares<Fp>]) -> Result
     let lhs: Vec<_> = tape.rows.iter().map(|r| r.a.eval_sh(w)).collect();
     let rhs: Vec<_> = tape.rows.iter().map(|r| r.b.eval_sh(w)).collect();
     let prods = c.mul_fp_vec(&lhs, &rhs);
-    let mut errs = Vec::with_capacity(tape.rows.len());
-    let mut rands = Vec::with_capacity(tape.rows.len());
-    for (row, p) in tape.rows.iter().zip(prods) {
-        errs.push(poseidon2::sub_fp(p, row.c.eval_sh(w)));
-        let mut r = c.coin_fp();
-        r.0[0] += Fp::ONE;
-        rands.push(r);
-    }
-    let masked = c.mul_fp_vec(&errs, &rands);
-    let opened = c.reveal_fp_vec(&masked)?;
-    if opened.into_iter().all(|v| v == Fp::ZERO) {
+    let errs: Vec<_> = tape
+        .rows
+        .iter()
+        .zip(prods)
+        .map(|(row, p)| poseidon2::sub_fp(p, row.c.eval_sh(w)))
+        .collect();
+    if poseidon2::check_all_zero_ext5_mpc(c, &errs)? {
         Ok(())
     } else {
         Err(Error::Certificate)

@@ -3,7 +3,6 @@ import Mathlib.Tactic.LinearCombination
 import Mathlib.FieldTheory.Finite.Basic
 import Mathlib.Algebra.Order.Chebyshev
 import Mathlib.Tactic.Linarith
-import Dsig.Tooth
 
 /-!
 # Reed-Solomon codes: unique decoding and mutual correlated agreement
@@ -177,7 +176,7 @@ theorem johnson {dom : Fin n ↪ F} {k t : ℕ} {w : Fin n → F} (cs : Finset (
 /-- One error past the unique-decoding radius, `2 e + k = n + 1`: over `ZMod 3` on the points
 `0, 1`, the constant codewords `0` and `1` of `RS[ZMod 3, {0, 1}, 1]` each agree with the word
 `(0, 1)` on `n - e = 1` point. -/
-#tooth eq_of_close_fails_one_past :
+theorem eq_of_close_fails_one_past :
     ∃ (dom : Fin 2 ↪ ZMod 3) (w c c' : Fin 2 → ZMod 3), 2 * 1 + 1 = 2 + 1 ∧ IsCodeword dom 1 c ∧
       IsCodeword dom 1 c' ∧ 2 - 1 ≤ #(agreeSet w c) ∧ 2 - 1 ≤ #(agreeSet w c') ∧ c ≠ c' := by
   refine ⟨⟨fun i => (i : ZMod 3), by decide⟩, ![0, 1], fun _ => 0, fun _ => 1, rfl,
@@ -189,7 +188,7 @@ theorem johnson {dom : Fin n ↪ F} {k t : ℕ} {w : Fin n → F} (cs : Finset (
 /-- The Johnson bound is attained: over `ZMod 3` on the points `0, 1`, the two constant codewords
 `0, 1` of `RS[ZMod 3, {0, 1}, 1]` each agree with `(0, 1)` on `t = 1` point, and
 `L t^2 = n t + L n (k - 1) = 2`. -/
-#tooth johnson_attained :
+theorem johnson_attained :
     ∃ (dom : Fin 2 ↪ ZMod 3) (w : Fin 2 → ZMod 3) (cs : Finset (Fin 2 → ZMod 3)),
       (∀ c ∈ cs, IsCodeword dom 1 c ∧ 1 ≤ #(agreeSet w c)) ∧ #cs * 1 ^ 2 = 2 * 1 + #cs * 2 * (1 - 1) := by
   refine ⟨⟨fun i => (i : ZMod 3), by decide⟩, ![0, 1], {fun _ => 0, fun _ => 1}, ?_, by decide⟩

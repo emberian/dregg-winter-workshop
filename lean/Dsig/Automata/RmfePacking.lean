@@ -1,6 +1,5 @@
 import Dsig.Piop.Ext5Inv
 import Dsig.BinField.BinExt
-import Dsig.Tooth
 
 /-!
 # `Dsig.Automata.RmfePacking` — Cascudo–Cramer–Xing–Yuan RMFE Lane Packing into `Ext5` & `BinExt320`
@@ -24,11 +23,11 @@ Given distinct evaluation nodes $(0, 1, a) \in F^3$ with certified inverses of $
 ### Application: 3-Lane Packed Automaton Transition & Subset-Absence Certificates
 Packs 3 independent small-alphabet NFA path / subset-absence obligations into single `Ext5` or
 `BinExt320` SIMD products (`checkPacked3NfaPaths_ext5_sound`, `checkPacked3NfaPaths_binExt_sound`),
-with `#tooth` falsifiers proving:
+with `theorem` falsifiers proving:
 1. Overpacking 4 lanes (`deg <= 3`, product degree `6 >= 5`) wraps modulo $X^5 = X + 5$ and breaks
-   $\psi(\varphi(u) \cdot \varphi(v)) = u \odot v$ (`#tooth tooth_overpacked_4lane_wraps_mod_quintic`),
+   $\psi(\varphi(u) \cdot \varphi(v)) = u \odot v$ (`falsifier theorem falsifier_overpacked_4lane_wraps_mod_quintic`),
 2. Collapsing $\psi$ to a single scalar trace allows cross-lane errors $+1$ and $-1$ to cancel
-   (`#tooth tooth_scalar_trace_projection_cancels_lane_errors`).
+   (`falsifier theorem falsifier_scalar_trace_projection_cancels_lane_errors`).
 -/
 
 namespace Dsig.Automata
@@ -587,13 +586,13 @@ theorem checkPacked3NfaPathsBinExt_sound {Sym : Type} {n : Nat}
          nfaLaneBits_sound a1 w1 p1 b1 hb1 h1,
          nfaLaneBits_sound a2 w2 p2 b2 hb2 h2⟩
 
-/-! ## 5. Teeth: Overpacking Wrap-Around & Scalar-Trace Cancellation -/
+/-! ## 5. Falsifiers: Overpacking Wrap-Around & Scalar-Trace Cancellation -/
 
-/-- `#tooth` 1: Trying to pack **4 lanes** via cubic polynomials (`c3 ≠ 0`, so `deg(P_u * P_v) = 6 ≥ 5`)
+/-- `theorem` 1: Trying to pack **4 lanes** via cubic polynomials (`c3 ≠ 0`, so `deg(P_u * P_v) = 6 ≥ 5`)
 into `Ext5 = Fp61[X] / (X^5 - X - 5)` wraps $X^6 \equiv X^2 + 5X$, corrupting evaluation at `t = 0, 1`!
 Specifically, for $P(X) = X^3$ (`⟨0, 0, 0, 1, 0⟩`), $P(1) = 1$, so $(P \cdot P)(1)$ should be $1$,
 but in `Ext5`, $X^3 \cdot X^3 = X^6 = 5 X + X^2$, which evaluates at $t = 1$ to $6 \ne 1$! -/
-#tooth tooth_overpacked_4lane_wraps_mod_quintic :
+theorem falsifier_overpacked_4lane_wraps_mod_quintic :
     let x3 : Ext5 := ⟨zero, zero, zero, one, zero⟩
     let sq := Ext5.mul x3 x3
     evalDeg4 x3.c0 x3.c1 x3.c2 x3.c3 x3.c4 one = one ∧
@@ -601,11 +600,11 @@ but in `Ext5`, $X^3 \cdot X^3 = X^6 = 5 X + X^2$, which evaluates at $t = 1$ to 
     evalDeg4 sq.c0 sq.c1 sq.c2 sq.c3 sq.c4 one ≠ one := by
   decide +kernel
 
-/-- `#tooth` 2: Collapsing the 3-output projection $\psi : \text{Ext5} \to \mathbb{F}_{p_{61}}^3$ to a
+/-- `theorem` 2: Collapsing the 3-output projection $\psi : \text{Ext5} \to \mathbb{F}_{p_{61}}^3$ to a
 single unweighed sum $s(x) = \psi(x)_0 + \psi(x)_1 + \psi(x)_2$ allows nonzero lane errors
 `u = (1, p61 - 1, 0)` and `v = (1, 1, 1)` to cancel (`1 + (-1) + 0 = 0`), whereas full `psiExt5`
 catches `psiExt5 (phiExt5 u * phiExt5 v) ≠ zeroT`! -/
-#tooth tooth_scalar_trace_projection_cancels_lane_errors :
+theorem falsifier_scalar_trace_projection_cancels_lane_errors :
     let u : Triple Fp61 := ⟨one, neg one, zero⟩
     let v : Triple Fp61 := Triple.oneT
     let prod := Ext5.mul (phiExt5 u) (phiExt5 v)
@@ -614,10 +613,10 @@ catches `psiExt5 (phiExt5 u * phiExt5 v) ≠ zeroT`! -/
     p ≠ Triple.zeroT := by
   decide +kernel
 
-/-- `#tooth` 3: A single broken edge in lane 2 (`a2` rejects while `a0, a1` accept) causes both
+/-- `theorem` 3: A single broken edge in lane 2 (`a2` rejects while `a0, a1` accept) causes both
 `checkPacked3NfaPaths` (`Ext5`) and `checkPacked3NfaPathsBinExt` (`BinExt320`) to reject, while
 3 valid paths accept! -/
-#tooth tooth_packed_nfa_single_broken_lane_rejected :
+theorem falsifier_packed_nfa_single_broken_lane_rejected :
     let okAut : PackedNfa Bool 2 := ⟨fun q => q == 0, fun q => q == 1, fun q b r => b && q == 0 && r == 1⟩
     let badAut : PackedNfa Bool 2 := ⟨fun q => q == 0, fun q => q == 1, fun _ _ _ => false⟩
     checkPacked3NfaPaths okAut okAut okAut [true] [true] [true] [0, 1] [0, 1] [0, 1] = true ∧

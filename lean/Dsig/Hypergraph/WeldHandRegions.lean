@@ -37,7 +37,7 @@ def weldIndexOut : Region :=
   (Region.mk [.index, .word] [(.box ({ wires := [.index, .field], edges := [⟨(.lookup 2 0), [(Fp61.ofNat 10), (Fp61.ofNat 20)], [0], [1]⟩], inputs := [0], outputs := [1] } : Net) [(.inp 0)])] [(.inp 1), (.inp 0), (.out 0 0)])
 
 /-- `a / 65535`: a constant divisor. At 50 bits `q * 65535` stays below `p`; at 59 bits it does
-not, and the lowering refuses the region (`tooth_weld_width_refusals`). -/
+not, and the lowering refuses the region (`falsifier_weld_width_refusals`). -/
 def weldConstDiv : Region :=
   (Region.mk [.word] [(.const 65535), (.word .div (.inp 0) (.out 0 0))] [(.out 1 0)])
 

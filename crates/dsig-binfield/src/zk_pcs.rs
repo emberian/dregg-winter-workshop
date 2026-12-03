@@ -958,7 +958,7 @@ mod tests {
         }
     }
 
-    /// Sanity check, not a tooth: low-bit bucket statistics of revealed values agree for twin
+    /// Sanity check, not a falsifier: low-bit bucket statistics of revealed values agree for twin
     /// messages (the plain encoding would pass this too; the separating test is
     /// `regression_unpadded_fibers_identify_the_message`).
     #[test]

@@ -29,7 +29,7 @@ RS: unique decoding
   proved: c = c'
   named hypotheses: none
   axioms: Classical.choice, Quot.sound, propext
-RS tooth: one error past the unique-decoding radius
+RS falsifier: one error past the unique-decoding radius
   theorem: DsigReal.ReedSolomon.eq_of_close_fails_one_past
   proved: ∃ dom w c c', 2 * 1 + 1 = 2 + 1 ∧ DsigReal.ReedSolomon.IsCodeword dom 1 c ∧ DsigReal.ReedSolomon.IsCodeword dom 1 c' ∧ 2 - 1 ≤ (agreeSet w c).card ∧ 2 - 1 ≤ (agreeSet w c').card ∧ c ≠ c'
   named hypotheses: none
@@ -41,7 +41,7 @@ RS: Johnson bound
   proved: cs.card * t ^ 2 ≤ n * t + cs.card * n * (k - 1)
   named hypotheses: none
   axioms: Classical.choice, Quot.sound, propext
-RS tooth: the Johnson bound is attained
+RS falsifier: the Johnson bound is attained
   theorem: DsigReal.ReedSolomon.johnson_attained
   proved: ∃ dom w cs, (∀ c ∈ cs, DsigReal.ReedSolomon.IsCodeword dom 1 c ∧ 1 ≤ (agreeSet w c).card) ∧ cs.card * 1 ^ 2 = 2 * 1 + cs.card * 2 * (1 - 1)
   named hypotheses: none
@@ -187,9 +187,9 @@ open Dsig.ConcreteSecurity Dsig.ConcreteSecurity.Whir DsigReal.ReedSolomon DsigR
 #concrete_security_audit
   "RS: codewords agreeing on k points are equal" eq_of_card_agree
   "RS: unique decoding" eq_of_close
-  "RS tooth: one error past the unique-decoding radius" eq_of_close_fails_one_past
+  "RS falsifier: one error past the unique-decoding radius" eq_of_close_fails_one_past
   "RS: Johnson bound" johnson
-  "RS tooth: the Johnson bound is attained" johnson_attained
+  "RS falsifier: the Johnson bound is attained" johnson_attained
   "RS: mutual correlated agreement on lines" badChallenges_card_le
   "E: p is prime" fieldP_prime
   "E: the field has p^5 elements" card_E

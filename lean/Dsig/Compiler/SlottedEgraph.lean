@@ -1,7 +1,6 @@
 import Dsig.Compiler.Rvsdg
 import Dsig.Emit.Pass
 import Dsig.Emit.Dcbor
-import Dsig.Tooth
 
 /-! # `Dsig.Compiler.SlottedEgraph` — Translation-Validated Slotted E-Graphs, First Futamura Region Specialization & `Pass.validated`
 
@@ -12,8 +11,8 @@ Replaces the removed 5-constructor `PartialEval.lean` (`OpenExpr`) completely wi
      distinct binders and `γ`-arms share equivalence classes without de Bruijn shifting blowup!
    - `checkEqSatCert` validates every algebraic rewrite step, `SparseMvIntPoly` ring identity,
      `γ`-mux reduction, and slot-map bounds/injections, rejecting unsound slot permutations
-     (`#tooth tooth_slot_mismatch_unsound`) and rejecting hoisting partial/guarded `lutQuery`
-     operations out of dead `γ`-arms (`#tooth tooth_dead_gamma_hoist_unsound`).
+     (`falsifier theorem falsifier_slot_mismatch_unsound`) and rejecting hoisting partial/guarded `lutQuery`
+     operations out of dead `γ`-arms (`falsifier theorem falsifier_dead_gamma_hoist_unsound`).
    - `slottedEgraphValidatedPass` plugs `checkEqSatCert_sound` directly into `Dsig.Emit.Pass.validated`!
 2. **First Futamura Projection on Structured `RvsdgRegion`s (`specializeRegion`)**:
    - Specializes an `RvsdgRegion R` to static public inputs `staticInputs : List R`, folding
@@ -502,7 +501,7 @@ theorem checkSlottedStep_sound {R : Type} [LawfulCommRing R] [DecidableEq R]
     obtain ⟨heI, hsI⟩ := ihIdx _ _ hIdx slots
     simp [evalSlottedTemplate, slottedLutSafe, heI, hsI]
 
-/-! ## 3. Multi-Step `EqSatCert` over `RvsdgRegion`, `Pass.validated` & Soundness Teeth -/
+/-! ## 3. Multi-Step `EqSatCert` over `RvsdgRegion`, `Pass.validated` & Soundness Falsifiers -/
 
 def substSlottedTemplate {R : Type} [CommRingOps R] (args : List (SlottedTemplate R)) :
     SlottedTemplate R → SlottedTemplate R
@@ -1349,11 +1348,11 @@ def slottedEgraphValidatedPass {R : Type} [LawfulCommRing R] [DecidableEq R]
       have ⟨_, hEv, hSafe⟩ := checkEqSatCert_sound env src dst (opt src).2 hCk
       exact Prod.ext (hEv inVals st) (hSafe lutOk inVals))
 
-/-- `#tooth` (`tooth_slot_mismatch_unsound`):
+/-- `theorem` (`falsifier_slot_mismatch_unsound`):
     Merging two non-commutative slotted templates (`s₀ - s₁` under `smapL = [0, 1]` vs `smapR = [1, 0]`)
     with a mismatched slot permutation is caught and rejected by `checkSlottedStep` (`= false`),
     whereas accepting it equates `x - y` (`5 - 2 = 3`) with `y - x` (`2 - 5 ≠ 3` in `Fp61`)! -/
-#tooth tooth_slot_mismatch_unsound :
+theorem falsifier_slot_mismatch_unsound :
     let env : RvsdgEnv Fp61 := {}
     let subBase : SlottedTemplate Fp61 := .sub (.slot 0) (.slot 1)
     let lhs : SlottedTemplate Fp61 := renameSlots [0, 1] subBase
@@ -1367,13 +1366,13 @@ def slottedEgraphValidatedPass {R : Type} [LawfulCommRing R] [DecidableEq R]
   dsimp only
   decide
 
-/-- `#tooth` (`tooth_dead_gamma_hoist_unsound`):
+/-- `theorem` (`falsifier_dead_gamma_hoist_unsound`):
     Suppose `lutOk 0 x := (x ≠ 0)` (partial reciprocal LUT undefined at `x = 0`).
     Inside `gammaMux (slot 0) (const 0) (lutQuery 0 (slot 0))`, at `x = 0` (`sel = 0`), the `lutQuery`
     sits in the untaken `whenTrue` arm so `slottedLutSafe = true`!
     Hoisting `lutQuery 0 (slot 0)` unconditionally out of `gammaMux` (e.g. `0 * lutQuery 0 x`) makes
     `slottedLutSafe = false` at `x = 0`, and `checkSlottedStep` rejects erasing/hoisting `0 * lutQuery`! -/
-#tooth tooth_dead_gamma_hoist_unsound :
+theorem falsifier_dead_gamma_hoist_unsound :
     let env : RvsdgEnv Fp61 := { valToIndex := Fp61.val }
     let lutOk : Nat → Fp61 → Bool := fun _ x => decide (x ≠ Fp61.zero)
     let guardedGamma : SlottedTemplate Fp61 :=
@@ -1682,7 +1681,7 @@ theorem checkEqSatCert_preserves_futamura {R : Type} [LawfulCommRing R] [Decidab
   ((checkEqSatCert_sound env _ optSpec cert hCert).2.1 dynInputs st).trans
     (specializeRegion_eval_eq env interp staticInputs dynInputs st)
 
-/-! ## 5. Coherent `θ`-Loop Slot Conjugation (`conjugateThetaNode` & `tooth_theta_input_slot_permutation`) -/
+/-! ## 5. Coherent `θ`-Loop Slot Conjugation (`conjugateThetaNode` & `falsifier_theta_input_slot_permutation`) -/
 
 /-- Validate a two-sided slot bijection `(perm, invPerm)` on `0 .. k - 1`. -/
 def checkSlotBijection (k : Nat) (perm invPerm : List Nat) : Bool :=
@@ -1891,13 +1890,13 @@ theorem conjugateThetaNode_sound {R : Type} [CommRingOps R] [DecidableEq R]
         simp only [Option.getD_some, permuteVals, List.getElem?_map, hOutProps.2.2.2]
         rfl
 
-/-- `#tooth` (`tooth_theta_input_slot_permutation`):
+/-- `theorem` (`falsifier_theta_input_slot_permutation`):
     In a 2-slot `θ`-loop `(a, b) ↦ a - b` on `(5, 2)`:
     1. Coherent conjugation `conjugateThetaNode [1, 0] [1, 0]` (permuting `initInputs`, `body` inputs,
        `nextLoopVars`, and `outPortIdx` together) succeeds and evaluates to `5 - 2 = 3`!
     2. Permuting ONLY `body`'s input slots (`[1, 0]`) WITHOUT permuting `initInputs` / `nextLoopVars`
        corrupts the loop semantics (`2 - 5 ≠ 3` in `Fp61`)! -/
-#tooth tooth_theta_input_slot_permutation :
+theorem falsifier_theta_input_slot_permutation :
     let env : RvsdgEnv Fp61 := { valToIndex := Fp61.val }
     let bodyOrig : RvsdgRegion Fp61 :=
       .mk 2 none [.simple (.sub (.input 0) (.input 1)) none] [.const Fp61.zero, .node 0, .input 1] none

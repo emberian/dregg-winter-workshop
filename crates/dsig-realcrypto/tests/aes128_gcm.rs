@@ -1,4 +1,4 @@
-//! SP 800-38D AES-128-GCM against cross-implementation vectors, and forgery teeth.
+//! SP 800-38D AES-128-GCM against cross-implementation vectors, and forgery falsifiers.
 
 use dsig_realcrypto::aes128_gcm::{Aes128Gcm, gf128_mul};
 use dsig_realcrypto::hex;

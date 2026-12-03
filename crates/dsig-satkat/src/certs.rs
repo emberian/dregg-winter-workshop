@@ -65,7 +65,7 @@ circuit!(lin_cycle: LinearCircuit = LinearCircuit::load(
 .expect("pinned horn_linear_cycle"));
 circuit!(lin_cycle_weak: PiopDescriptor = dsig_certs::pinned::load_user(LIN_WEAK_CBOR, &crate::unhex32(LIN_WEAK_PIN).expect("hex pin")).expect("pinned horn_linear_cycle_without_births"));
 circuit!(lp_bound: LpBoundCircuit = LpBoundCircuit::r16_v3());
-circuit!(gfp_tooth: DatalogCircuit = horn::load(GFP_TOOTH_CBOR, include_str!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dlprog"), GFP_TOOTH_PINS).expect("pinned horn_ctl_lfp_rules_rank_free"));
+circuit!(gfp_falsifier: DatalogCircuit = horn::load(GFP_FALSIFIER_CBOR, include_str!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dlprog"), GFP_FALSIFIER_PINS).expect("pinned horn_ctl_lfp_rules_rank_free"));
 
 // The Horn fixtures' bytes, each next to the descriptor pin `lean/scripts/HornFixtures.lean` wrote
 // to its `.pins` file (`horn_pinned` checks the two agree and that the crate loaded these bytes).
@@ -77,8 +77,8 @@ const NU_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_ctl_nu.ds
 const NU_PIN: &str = "c0eb705dbae21c4ad00476dc77042a9b9465f4d0f118e0ac7ba9dbc0a9dd9b2b";
 const RING_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_egraph_ring.dsig.cbor");
 const RING_PIN: &str = "110640554932a1aed8369a27e0ec79798655a71bd58cda8af649fbe78d6362f8";
-const GFP_TOOTH_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dsig.cbor");
-const GFP_TOOTH_PIN: &str = "72d972fb4b1ec0966f07639ca84b7faea4fa091981b6eeeafe133eaa834ce978";
+const GFP_FALSIFIER_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dsig.cbor");
+const GFP_FALSIFIER_PIN: &str = "72d972fb4b1ec0966f07639ca84b7faea4fa091981b6eeeafe133eaa834ce978";
 const PARITY_D1_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_parity_d1.dsig.cbor");
 const PARITY_D1_PIN: &str = "9e36344facaefe5727eea0fcc8c49e65e1f000cf5ba2c2656e457c8bf3c84176";
 const PARITY_D2_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_parity_d2.dsig.cbor");
@@ -89,7 +89,7 @@ const LIN_CYCLE_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_li
 const LIN_CYCLE_PIN: &str = "ecb243a535ad4f76085e65e6a10ea6922e20d986a0ce7c03940e247adebd1408";
 const LIN_WEAK_CBOR: &[u8] = include_bytes!("../../dsig-certs/tests/kat/horn_linear_cycle_without_births.dsig.cbor");
 const LIN_WEAK_PIN: &str = "f8babc4923e47febba1df1152593d9667afd0444750c80527293d6aa900055d8";
-const GFP_TOOTH_PINS: &str = include_str!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.pins");
+const GFP_FALSIFIER_PINS: &str = include_str!("../../dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.pins");
 
 /// The descriptor of a Horn fixture, after checking it is the one pinned as `pin` in its `.pins`
 /// file (`pins`).
@@ -149,8 +149,8 @@ pub fn entries() -> Vec<Entry> {
         e(
             "horn_ctl_lfp_rules_rank_free",
             "crates/dsig-certs/tests/kat/horn_ctl_lfp_rules_rank_free.dsig.cbor",
-            GFP_TOOTH_CBOR,
-            || horn_pinned(gfp_tooth(), GFP_TOOTH_PIN, GFP_TOOTH_PINS),
+            GFP_FALSIFIER_CBOR,
+            || horn_pinned(gfp_falsifier(), GFP_FALSIFIER_PIN, GFP_FALSIFIER_PINS),
             gfp_regression_cases,
         ),
         e(
@@ -608,12 +608,12 @@ fn p_loop() -> Kripke {
     Kripke { succs: vec![vec![0]], label: vec![vec![true, false]] }
 }
 
-/// `E[p U q]` at [`p_loop`] (the statement `horn_ctl` builds; the tooth has the same program)
+/// `E[p U q]` at [`p_loop`] (the statement `horn_ctl` builds; the falsifier has the same program)
 /// with the self-supporting witness `build_gfp_witness` lays out from the greatest model of `c`'s
 /// program, as a witness of `c`'s descriptor.
 fn unfounded_eu(c: &'static DatalogCircuit) -> Cols {
     let (edb, goal) = ctl().statement(&p_loop(), EU_PQ, 0).unwrap();
-    assert_eq!(c.program(), ctl().circuit().program(), "the tooth compiles the horn_ctl program");
+    assert_eq!(c.program(), ctl().circuit().program(), "the falsifier compiles the horn_ctl program");
     let (public, wit) = build_gfp_witness(c.program(), &edb, &goal).expect("in the greatest model");
     let mut w = Witness::new(c.descriptor());
     for (t, col, v) in public.iter().chain(&wit) {
@@ -639,7 +639,7 @@ fn ctl_cases() -> Vec<Case> {
         // `horn_ctl_au_needs_a_successor`: presented for the diamond without `q`, where world 3's
         // label row reads `nlab` instead of `lab`.
         restated(&honest, "transfer_without_q", Breaks::Constraint("gate:e_hr"), datalog::public_columns(p, &no_q_edb, &goal).unwrap()),
-        // The tooth's witness against the real descriptor: the `E[p U q]` row supports itself at
+        // The falsifier's witness against the real descriptor: the `E[p U q]` row supports itself at
         // rank 0, which the rank bound refuses.
         Case { name: "unfounded_eu", breaks: Breaks::Constraint("before:lt0"), cols: unfounded_eu(c) },
     ]
@@ -653,7 +653,7 @@ fn ctl_cases() -> Vec<Case> {
 /// Its accepted case is the false claim the real descriptor rejects (`horn_ctl/unfounded_eu`);
 /// the goal and body buses it keeps still refuse their forgeries.
 fn gfp_regression_cases() -> Vec<Case> {
-    let c = gfp_tooth();
+    let c = gfp_falsifier();
     let p = c.program();
     let accepted = unfounded_eu(c);
     let (edb, _) = ctl().statement(&p_loop(), EU_PQ, 0).unwrap();

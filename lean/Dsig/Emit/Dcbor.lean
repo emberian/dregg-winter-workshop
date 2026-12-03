@@ -1,4 +1,3 @@
-import Dsig.Tooth
 
 /-! # `Dsig.Emit.Dcbor` — Verified Deterministic CBOR (`RFC 8949 §4.2` Core Profile)
 
@@ -244,10 +243,10 @@ end
 #guard (decode [0x62, 0xc0, 0xaf]).isNone
 #guard match decode [0x41, 0xff] with | some (.bytes [0xff]) => true | _ => false
 
-/-- `#tooth` (`tooth_dcbor_rejects_noncanonical_encodings`):
+/-- `theorem` (`falsifier_dcbor_rejects_noncanonical_encodings`):
     Non-minimal integer heads, unsorted map keys, duplicate map keys, indefinite-length items,
     profile-excluded major type 7, and trailing garbage bytes are all rejected by `decode`. -/
-#tooth tooth_dcbor_rejects_noncanonical_encodings :
+theorem falsifier_dcbor_rejects_noncanonical_encodings :
     (decode [0x18, 0x17]).isNone = true ∧
     (decode [0x19, 0x00, 0xff]).isNone = true ∧
     (decode [0xa2, 0x61, 0x62, 0x01, 0x61, 0x61, 0x02]).isNone = true ∧

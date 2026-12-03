@@ -60,6 +60,7 @@ pub use prover::{prove, prove_deferring};
 pub use verifier::{VerifyError, verify, verify_deferring};
 pub use witness::{Phase2Public, PublicInputs, Witness, WitnessError};
 pub use zk::{
-    KeccakPending, ZkCommitted, ZkPhase2, ZkPiopProof, ZkVerifyError, commit_zk, prove_zk, prove_zk_os, verify_zk_closed, verify_zk_open,
-    verify_zk2_closed, verify_zk2_open,
+    KeccakPending, LinkedTailTarget, ZkCommitted, ZkPhase2, ZkPiopProof, ZkVerifyError, commit_zk, commit_zk_with_target, prove_zk,
+    prove_zk_os, verify_zk_closed, verify_zk_open, verify_zk2_closed, verify_zk2_closed_with_target, verify_zk2_open,
+    verify_zk2_open_with_target,
 };

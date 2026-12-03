@@ -61,7 +61,7 @@ Model and hypotheses:
   identification of the leaf's point with the GKRs' last coordinates instantiate it is checked by
   the Rust test on runs, not proved.
 
-Tooth: `tooth_post_view_shows_witness` (a post-round view that shows the column sums, so `hpost`
+Falsifier: `falsifier_post_view_shows_witness` (a post-round view that shows the column sums, so `hpost`
 fails, is accepted on every real draw and no simulated one, and the bound fails).
 
 [Dia25] Diamond. Zero-knowledge polynomial commitment in binary fields. ePrint 2025/1015.
@@ -912,7 +912,7 @@ theorem gkr_zk_uniform_mask_count_eq {F : Type} [CommRing F]
 
 end NovelAndGkrCounting
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- The test "the post-round view is `[7]`". -/
 def isSeven : Option (List Int × List Int) → Bool
@@ -923,7 +923,7 @@ def isSeven : Option (List Int × List Int) → Bool
 where the simulator's state shows `[0]`) is accepted on every real draw and on no simulated one, so
 the real count exceeds the simulated count by more than the round's bound: the conclusion of
 `round_then_post_distance` fails (here `p = 7`, one column sum, one correction row, `s = 2`). -/
-theorem tooth_post_view_shows_witness :
+theorem falsifier_post_view_shows_witness :
     let Kb := List.replicate 1 (2 ^ (61 + 0 + 2))
     let Ke := List.replicate 1 (2 ^ (64 + 0 + 0 + 2))
     let total := (2 ^ (61 + 0 + 2)) ^ 1 * (2 ^ (64 + 0 + 0 + 2)) ^ 1

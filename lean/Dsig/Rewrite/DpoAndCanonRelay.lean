@@ -1,5 +1,4 @@
 import Dsig.Piop.Ir
-import Dsig.Tooth
 
 /-! Monic hypergraph rule spans and modular register traces. -/
 namespace Dsig.Rewrite
@@ -272,7 +271,7 @@ theorem dpoStep_pushouts (ok : checkDpoStep r g h frame σ = true) :
 
 private def empty : Graph := ⟨[],[]⟩
 
-#tooth tooth_dangling_vertex_corrupts_context :
+theorem falsifier_dangling_vertex_corrupts_context :
     let r : Rule := ⟨empty, ⟨[1],[]⟩, empty⟩
     let frame : Graph := ⟨[2],[⟨3,[2,1]⟩]⟩
     let g := glue frame r.keep r.cut id
@@ -281,7 +280,7 @@ private def empty : Graph := ⟨[],[]⟩
     graphBagEq (glue frame r.keep r.paste id) h = true ∧
     danglingOK r frame id = false ∧ checkDpoStep r g h frame id = false := by decide
 
-#tooth tooth_nonfresh_rhs_merges_distinct_nodes :
+theorem falsifier_nonfresh_rhs_merges_distinct_nodes :
     let r : Rule := ⟨empty, empty, ⟨[7],[⟨1,[7]⟩]⟩⟩
     let frame : Graph := ⟨[7],[]⟩
     let merged : Graph := ⟨[7],[⟨1,[7]⟩]⟩
@@ -377,7 +376,7 @@ theorem canonRelay_exact_int_tracking (hb : b ≤ P) (a : Nat → Bank k w)
 
 /-- The canonical application-modulus bound is independent of the limb bound.
 A seven in one byte satisfies the ALU relation for two modulo five. -/
-#tooth tooth_noncanonical_write_alias :
+theorem falsifier_noncanonical_write_alias :
     let i : Instruction 1 := ⟨0,0,0,fun _ _ => 2⟩
     let cols : Bank 1 1 := fun _ _ => (Dsig.Piop.p61 : Int) + 7
     (7 : Int) < 256 ∧ (7 : Int) % 5 = 2 % 5 ∧ regVal 256 cols 0 = 7 ∧

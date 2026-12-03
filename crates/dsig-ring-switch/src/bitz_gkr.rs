@@ -878,7 +878,7 @@ mod tests {
         }
     }
 
-    /// Sanity check, not a tooth: low-bit bucket statistics of four kinds of revealed values
+    /// Sanity check, not a falsifier: low-bit bucket statistics of four kinds of revealed values
     /// (children, previous-layer mask values, round evaluations, mask openings) agree for two
     /// witnesses with the same products. The plain GKR would pass this too; the separating test
     /// is `regression_plain_children_identify_the_witness`.

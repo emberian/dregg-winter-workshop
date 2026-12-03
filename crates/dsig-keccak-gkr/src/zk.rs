@@ -1702,7 +1702,7 @@ mod tests {
     }
 
     #[test]
-    fn zk_keccak_committed_roundtrip_extra_claim_hiding_and_teeth() {
+    fn zk_keccak_committed_roundtrip_extra_claim_hiding_and_falsifiers() {
         let mut rng_in = SplitMix64::new(0x7777);
         let inputs_a: Vec<State> = (0..4).map(|_| [(); 25].map(|_| rng_in.next_u64())).collect();
         let mut inputs_b = inputs_a.clone();

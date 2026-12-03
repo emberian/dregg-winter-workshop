@@ -977,9 +977,19 @@ impl Provider {
             _ => None,
         };
         if slashed.is_some() {
-            // A state at epoch `e` is the last of `e + 1` leaves, so these are all that exist.
-            for epoch in 0..self.accumulator.len() {
-                self.revoked.insert(nullifier_at(&secret, epoch));
+            // Every reachable state of `secret` comes from genesis (epoch 0) followed by a
+            // contiguous chain of accepted turns (`epoch -> epoch + 1`), each recorded in `spent`.
+            // Walk only this agent's epochs (`O(agent_epochs)` instead of `O(accumulator.len())`),
+            // revoking through the first unspent frontier epoch so `secret` can never advance.
+            let max_epochs = self.accumulator.len();
+            let mut epoch = 0u64;
+            loop {
+                let nul = nullifier_at(&secret, epoch);
+                self.revoked.insert(nul);
+                if !self.spent.contains_key(&nul) || epoch >= max_epochs {
+                    break;
+                }
+                epoch += 1;
             }
         }
         SlashEvidence { nullifier, secret, deposit_key: key, slashed }
@@ -1238,5 +1248,28 @@ mod tests {
         let other = Ext5([rng.fp(), rng.fp(), rng.fp(), rng.fp(), Fp::ZERO]);
         let slope = (t1 - other) * x1.inverse();
         assert_eq!(other + slope * x1, t1);
+    }
+
+    #[test]
+    fn slash_work_scales_with_agent_epochs_not_global_accumulator() {
+        let mut rng = XofRng::from_seed([88; 32]);
+        let mut provider = Provider::new(test_policy(), &[9; 32]);
+        let secret = [rng.fp(), rng.fp(), rng.fp(), rng.fp()];
+        let key = deposit_key(&secret);
+        provider.deposits.insert(key, Deposit { amount: 100, slashed: false });
+        // Simulate 4,096 bystander leaves in the global accumulator while this agent only spent epoch 0.
+        for i in 0..4096u64 {
+            provider.accumulator.append([Fp::new(i + 1), Fp::ONE, Fp::ZERO, Fp::ZERO]).unwrap();
+        }
+        let nul0 = nullifier_at(&secret, 0);
+        provider.spent.insert(nul0, Spend { x: Ext5::ONE, tag: Ext5::ONE });
+
+        let ev = provider.slash(nul0, secret);
+        assert_eq!(ev.slashed, Some(100));
+        // Only epochs 0 (spent) and 1 (unspent frontier) are revoked — O(agent_epochs), not 4,096.
+        assert_eq!(provider.revoked.len(), 2);
+        assert!(provider.is_revoked(&nullifier_at(&secret, 0)));
+        assert!(provider.is_revoked(&nullifier_at(&secret, 1)));
+        assert!(!provider.is_revoked(&nullifier_at(&secret, 2)));
     }
 }

@@ -41,10 +41,10 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    `s_j^2 - z t_j = -Σ_{a<b} x_a x_b (r_ja - r_jb)^2` under challenge rows drawn after the
    admission log closes. Each sketch vanishes on a vector with two or more nonzero cells with
    probability at most `2/p`, plus `1/p` for its mask. This costs O(1) MPC multiplications per
-   order, independent of the price grid: 90,694 nonlinear gates for the 64-order bench book
+   order, independent of the price grid: 90,335 nonlinear gates for the 64-order bench book
    (pinned by `admission_gate_count_of_the_bench_book`), about 1,417 per order and mostly
    the Poseidon2 seal check, against 552,902 (8,639 per order) for the per-cell check it
-   replaced (measured at `8d66f89~1`). The teeth: an order split into two half-orders keeps
+   replaced (measured at `8d66f89~1`). The falsifiers: an order split into two half-orders keeps
    both moments and is refused only by the sketch (with the sketch dropped, the book clears
    volume 2 instead of 3); a one-hot vector at the wrong tick is refused only by the first
    moment; at a sell at tick 0 only the total binds the quantity.
@@ -59,7 +59,7 @@ and the Lean-emitted circuits loaded by `tape_loader`.
    holder and compares it against the other holder's hash chain. A deviation escapes only if
    the erroneous triples miss the opened ones and form whole buckets, with probability
    `C(M, k) / C(MB + B, kB)` maximised over `k`; `bucket_size` picks `B` for at most `2^-160` per chunk. A shared budget of `2^32` chunks
-   bounds the failure probability per checked evaluation by `2^-128`, and an exhaustive enumeration checks the formula. The teeth (simulated
+   bounds the failure probability per checked evaluation by `2^-128`, and an exhaustive enumeration checks the formula. The falsifiers (simulated
    deviations): a flipped bit in one `AND` message from each custodian, an error in one triple,
    an offset `Fp` product, a lie in a forwarded component, and one error added to every
    multiplication, which only the opened triples refuse. Each is refused, and accepted with the

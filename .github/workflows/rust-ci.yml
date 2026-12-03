@@ -17,10 +17,40 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [dsig-whir, dsig-dark-coord, dsig-certs, dsig-spine, dsig-binfield, dsig-satkat]
+        package:
+          - dsig-field
+          - dsig-binfield
+          - dsig-piop
+          - dsig-keccak-gkr
+          - dsig-whir
+          - dsig-agg
+          - dsig-dark-coord
+          - dsig-lattice-pcs
+          - dsig-ring-switch
+          - dsig-vulkan
+          - dsig-zkstripe
+          - dsig-certs
+          - dsig-realcrypto
+          - dsig-satkat
+          - dsig-twist
+          - dsig-spine
+          - dsig-compress
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --locked -p "${{ matrix.package }}"
+  hypergraph-and-catena:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lean
+          build: false
+          test: false
+          lint: false
+      - run: cd lean && lake build dsigc
+      - run: cargo test --locked -p dsig-hypergraph
+      - run: cargo test --locked -p dsig-catena
   law1:
     runs-on: ubuntu-24.04
     steps:

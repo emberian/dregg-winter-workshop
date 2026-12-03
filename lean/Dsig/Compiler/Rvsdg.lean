@@ -2,7 +2,6 @@ import Dsig.Piop.Core
 import Dsig.Piop.Ir
 import Dsig.Category.HypergraphOptic
 import Dsig.Category.OpenPiop
-import Dsig.Tooth
 
 /-! # `Dsig.Compiler.Rvsdg` — Intrinsically Structured `RVSDG` <-> `OpenHypergraph` & `AdjointOptic` Core
 
@@ -12,7 +11,7 @@ Graph (`RvsdgOp`, `RvsdgNode`, `RvsdgRegion`)** over any `CommRingOps R`:
    - `.zero` erased compile-time witnesses occupy `0` wires;
    - `.one` linear `StatePort` tokens enforce single-threaded state conservation across `stateRead`,
      `stateWrite`, predicated `γ`-regions, and tail-controlled `θ`-loops (`checkRegionLinearity`),
-     connecting directly to Kirchhoff `OpenPiop` fractional buses (`#tooth tooth_state_wire_fork_rejected`).
+     connecting directly to Kirchhoff `OpenPiop` fractional buses (`falsifier theorem falsifier_state_wire_fork_rejected`).
 2. **Structured Control Without `PC`/`JUMP` Columns (`gamma` & `theta`)**:
    - `gamma`: single-entry single-exit multi-arm predicated region choice (`mux` over live outputs);
    - `theta`: tail-controlled structured loop with proved `Before` strict rank-descent termination
@@ -314,7 +313,7 @@ theorem theta_beforeBound_witness_terminates {R : Type} [CommRingOps R] [Decidab
     (fun v s hc => checkBeforeBound_sound (hBefore v s hc))
     (rankOf vals) vals st M (Nat.le_refl _) hM
 
-/-! ## 4. Linear `StatePort` Checker (`checkRegionLinearity`), Kirchhoff Bus & State-Fork Teeth -/
+/-! ## 4. Linear `StatePort` Checker (`checkRegionLinearity`), Kirchhoff Bus & State-Fork Falsifiers -/
 
 /-- Check single-threaded `.one`-quantity `StatePort` consumption on a simple op:
     * `stateRead tokIn _` / `stateWrite tokIn _ _`: must consume exact `liveTok = some tokIn`
@@ -426,11 +425,11 @@ def regionStateBoundary {R : Type} (reg : RvsdgRegion R) : Boundary :=
     | none => []
   entrySupply ++ (reg.nodes.foldr (fun n acc => stateNodeBus n ++ acc) []) ++ exitDemand
 
-/-- `#tooth` (`tooth_state_wire_fork_rejected`):
+/-- `theorem` (`falsifier_state_wire_fork_rejected`):
     Forking entry `StatePort ⟨0⟩` into two `stateWrite` nodes is rejected BOTH statically by
     `checkRegionLinearity` (`= false`) AND algebraically on the Kirchhoff `OpenPiop` fractional bus
     (`checkBoundary ... = false`), whereas linear chaining `⟨0⟩ → ⟨1⟩ → ⟨2⟩` passes both! -/
-#tooth tooth_state_wire_fork_rejected :
+theorem falsifier_state_wire_fork_rejected :
     let forkedReg : RvsdgRegion Fp61 :=
       .mk 2 (some ⟨0⟩)
         [ .simple (.stateWrite ⟨0⟩ (.const Fp61.zero) (.input 0)) (some ⟨1⟩)
@@ -451,12 +450,12 @@ def regionStateBoundary {R : Type} (reg : RvsdgRegion R) : Boundary :=
   simp only [checkRegionLinearity, checkNodesLinearity, checkNodeLinearity, checkSimpleOpLinearity]
   decide
 
-/-- `#tooth` (`tooth_gamma_state_fork_rejected`):
+/-- `theorem` (`falsifier_gamma_state_fork_rejected`):
     1. A `γ`-node whose two arms exit with mismatched state tokens (`⟨1⟩` vs `⟨2⟩` instead of muxing
        one unified `StatePort` out), OR
     2. Reusing the pre-`γ` state token `⟨0⟩` after `γ` already consumed `⟨0⟩ → ⟨1⟩`,
     is statically rejected by `checkRegionLinearity`! -/
-#tooth tooth_gamma_state_fork_rejected :
+theorem falsifier_gamma_state_fork_rejected :
     let armExit1 : RvsdgRegion Fp61 :=
       .mk 1 (some ⟨0⟩) [.simple (.stateWrite ⟨0⟩ (.const Fp61.zero) (.input 0)) (some ⟨1⟩)]
         [.node 0] (some ⟨1⟩)
@@ -517,12 +516,12 @@ def eagerUnpredicatedGammaWriteBus (tokIn tokOut : StatePort)
   , .table (packStateTuple tokOut vTrue) 1
   , .query (packStateTuple tokOut vReadOut) ]
 
-/-- `#tooth` (`tooth_eager_arms_run_dead_write`):
+/-- `theorem` (`falsifier_eager_arms_run_dead_write`):
     Executing both `γ` arms eagerly with unpredicated bus multiplicities (`mult = 1`) breaks
     Kirchhoff conservation (`checkBoundary = false`, double-consuming `tokIn` and injecting a dead
     state write), whereas `predicatedGammaWriteBus` (`1 - sel` / `sel` multiplicities) conserves the
     bus (`= true`) on the active value and rejects reading the dead arm's value (`= false`)! -/
-#tooth tooth_eager_arms_run_dead_write :
+theorem falsifier_eager_arms_run_dead_write :
     let vInit := Fp61.ofNat 7
     let vFalse := Fp61.ofNat 11
     let vTrue := Fp61.ofNat 99
@@ -548,7 +547,7 @@ Strict protocol separation between single-prover ZK LUT splines and 3-party `Dar
 2. **3-Party `Dark` Mode (`evalThreePartyDcfSplineShare` + SPDZ MAC verification)**:
    - Custodian 3 deals correlated DCF keys `(k₀, k₁)` for mask `r` and **MUST NEVER see `hat_x = x + r`**
      (only Evaluators 1 & 2 reconstruct `hat_x`, otherwise `hat_x - r = x` leaks `x` immediately:
-     `#tooth tooth_dcf_dealer_seeing_hatx_leaks_secret`!), and no single party holds `x` to run 1-prover
+     `falsifier theorem falsifier_dcf_dealer_seeing_hatx_leaks_secret`!), and no single party holds `x` to run 1-prover
      `Shout`. Malicious security is enforced via **Verifiable DPF/DCF + SPDZ information-theoretic MACs**
      (`mac_0 + mac_1 = α * (y_0 + y_1)`). -/
 
@@ -603,12 +602,12 @@ def checkSpdzMac {R : Type} [CommRingOps R] [DecidableEq R]
     (α y₀ y₁ m₀ m₁ : R) : Bool :=
   decide (add m₀ m₁ = mul α (add y₀ y₁))
 
-/-- `#tooth` (`tooth_dcf_dealer_seeing_hatx_leaks_secret`):
+/-- `theorem` (`falsifier_dcf_dealer_seeing_hatx_leaks_secret`):
     In 3-party `DCF`, Custodian 3 knows mask `r`; if `hat_x = x + r` were ever revealed to Custodian 3
     (e.g. by conflating 3PC `DCF` with a public-transcript 1-prover `Shout` opening!), `sub hat_x r`
     recovers the secret `x` deterministically (`∀ x r, sub (add x r) r = x`), and forging an additive
     share `y₀ + δ` with `δ ≠ 0` and invertible SPDZ key `α ≠ 0` is caught by `checkSpdzMac`! -/
-#tooth tooth_dcf_dealer_seeing_hatx_leaks_secret :
+theorem falsifier_dcf_dealer_seeing_hatx_leaks_secret :
     let x := Fp61.ofNat 424242
     let r := Fp61.ofNat 987654
     let hatX := Fp61.add x r

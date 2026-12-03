@@ -21,7 +21,7 @@ Three Lean-emitted descriptors, each proved here against `Sat` with in-circuit h
    stack tags, redaction confinement, a 256-row verified `(byte, zkstripeByteClass byte)` lookup
    table (`bclass`), and in-circuit `Poseidon2` commitment binding of every redacted span's raw
    bytes (`zkstripeJson_sound`, `zkstripeJson_commit_sound`).
-   `#tooth tooth_json_substituted_redacted_span_rejected` shows that a quote-injection span has no
+   `falsifier theorem falsifier_json_substituted_redacted_span_rejected` shows that a quote-injection span has no
    satisfying witness under any salt, and substituting benign bytes cannot match its commitment.
 
 2. **Hop 2, `zkstripe_policy`** (`compileCborTreeAutDescriptor zkPolicyAut 5 5`): the policy
@@ -34,8 +34,8 @@ Three Lean-emitted descriptors, each proved here against `Sat` with in-circuit h
    secret bytes stored once in `sec`, range-checked in `byte_rng`, window offsets bounded to `< 8`
    in `k_rng`, and every guarded secret bound in-circuit to its signed `Poseidon2` commitment
    (`zkstripeExfil_sound`, `zkstripeExfil_commit_sound`).
-   `#tooth tooth_exfil_without_window_degree_leaks` and
-   `#tooth tooth_exfil_substituted_secret_rejected` refute both window omission and secret-byte
+   `falsifier theorem falsifier_exfil_without_window_degree_leaks` and
+   `falsifier theorem falsifier_exfil_substituted_secret_rejected` refute both window omission and secret-byte
    substitution against a leaked secret's commitment.
 -/
 namespace Dsig.ZkStripe
@@ -1777,14 +1777,14 @@ theorem zkstripeJson_clear_deterministic (pub wit : TableAssignment)
   exact zk_spec_clear_det u hu t ht hu0 hT0 hus huc
 
 set_option maxRecDepth 200000 in
-/-- `#tooth` (`tooth_json_substituted_redacted_span_rejected`):
+/-- `theorem` (`falsifier_json_substituted_redacted_span_rejected`):
     1. Entering a redacted span from a clear byte (state `1` via `zkstripeJson_redaction_entry`)
        with an unescaped quote (`0x22`, class `5`) has NO satisfying witness under ANY salt or
        commitment (the `byte_class` table forces `ch = 5` and no redacted transition from state `1`
        reads class `5`).
     2. Substituting benign ASCII (`0x61` = `'a'`) under the same zero salt cannot satisfy
        `zkstripeJsonDescriptor` against the public commitment of `[0x22]`. -/
-#tooth tooth_json_substituted_redacted_span_rejected :
+theorem falsifier_json_substituted_redacted_span_rejected :
     let zeroSalt : List Nat := [0, 0, 0, 0]
     let quoteCommit := zkSegmentCommit [0x22] zeroSalt
     (∀ pub wit : TableAssignment, ∀ sp : SegSpanSpec,
@@ -2323,14 +2323,14 @@ private theorem exfilLeakLayout :
   h_on := fun k hk => by match k, hk with | 0, _ | 1, _ | 2, _ | 3, _ => rfl
 
 set_option maxRecDepth 200000 in
-/-- `#tooth` (`tooth_exfil_substituted_secret_rejected`): when outbound `[7, 7]` leaks secret
+/-- `theorem` (`falsifier_exfil_substituted_secret_rejected`): when outbound `[7, 7]` leaks secret
     `[7]` committed as `zkSegmentCommit [7] [0, 0, 0, 0]`:
     1. No witness whose committed secret byte is `[7]` can satisfy `compileZkStripeExfilDescriptor`
        under ANY salt (exfiltration mismatch).
     2. No witness substituting fake secret byte `[8]` (under zero salt) can satisfy
        `compileZkStripeExfilDescriptor` against `[7]`'s commitment (in-circuit `Poseidon2`
        binding rejects the substituted byte). -/
-#tooth tooth_exfil_substituted_secret_rejected :
+theorem falsifier_exfil_substituted_secret_rejected :
     (∀ anyWit : TableAssignment, anyWit "sec" "sb" 0 = Fp61.ofNat 7 →
       ¬ Sat (compileZkStripeExfilDescriptor 1 1 1 1) exfilLeakPub anyWit) ∧
     (∀ anyWit : TableAssignment,
@@ -2412,10 +2412,10 @@ def mutantNoWindowDegreeExfilLite : CanonicalDescriptor :=
     beforeBounds := []
     keccakCalls := [] }
 
-/-- `#tooth` (`tooth_exfil_without_window_degree_leaks`): dropping `window_degree` admits a witness
+/-- `theorem` (`falsifier_exfil_without_window_degree_leaks`): dropping `window_degree` admits a witness
     committing the real leaked secret `[7]` by leaving every window uncovered (`win.m = 0`,
     `chk.live = 0`), while the real descriptor rejects every witness for `[7]`. -/
-#tooth tooth_exfil_without_window_degree_leaks :
+theorem falsifier_exfil_without_window_degree_leaks :
     let leakWit : TableAssignment := fun tbl col r =>
       if tbl == "sec" && col == "sb" && r == 0 then Fp61.ofNat 7
       else if tbl == "byte_rng" && col == "m" && r == 7 then Fp61.ofNat 1
@@ -2423,7 +2423,7 @@ def mutantNoWindowDegreeExfilLite : CanonicalDescriptor :=
     checkSatBool mutantNoWindowDegreeExfilLite exfilLeakPub leakWit = true ∧
     (∀ anyWit : TableAssignment, anyWit "sec" "sb" 0 = Fp61.ofNat 7 →
       ¬ Sat (compileZkStripeExfilDescriptor 1 1 1 1) exfilLeakPub anyWit) := by
-  refine ⟨by decide +kernel, tooth_exfil_substituted_secret_rejected.1⟩
+  refine ⟨by decide +kernel, falsifier_exfil_substituted_secret_rejected.1⟩
 
 -- Schema, gate-degree, unit-numerator, canonical dCBOR well-formedness, and wire round-trip
 -- validation for `zkstripeJsonDescriptor`, `zkstripePolicyDescriptor`, and `zkstripeExfilDescriptor`

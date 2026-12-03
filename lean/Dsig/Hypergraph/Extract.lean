@@ -448,7 +448,7 @@ theorem extractNet_certified (env : RvsdgEnv Fp61) (h0 : env.valToIndex Fp61.zer
   simp only [List.all_eq_true] at hp
   exact arithEval_eq_eval env h0 h1 x t (hp t ht) (hm t ht)
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- `x - y` is `x + (-1) y`: at `(5, 3)` the net outputs `2`; reading `Sub` as `Add` would give `8`. -/
 example : (extractNet 2 [.sub (.slot 0) (.slot 1)]).map (fun net => net.toHg.eval [Fp61.ofNat 5, Fp61.ofNat 3]) =

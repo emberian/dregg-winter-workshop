@@ -1,10 +1,9 @@
 import Dsig.Compiler.Rvsdg
 import Dsig.Compiler.SlottedEgraph
-import Dsig.Tooth
 
 /-! # `Dsig.Compiler.LcnfToRvsdg` — Structured `LCNF` Frontend Bridge to `RvsdgRegion`
 
-Lowers structured Lean Compiler Normal Form (`LcnfCode`, modeled directly after `Obend.Lower.LCNF`)
+Lowers structured Lean Compiler Normal Form (`LcnfCode`, quantitative LCNF representation)
 into `RvsdgRegion` with exact quantitative and control-flow preservation:
 1. **Quantitative Parameter & Binding Erasure (`LcnfQty.zero`)**:
    - `.zero`-quantity erased proof/type bindings (`LcnfLetVal.erased` / `LcnfArg.erased`) emit
@@ -29,7 +28,7 @@ attribute [local instance high] instBEqOfDecidableEq
 
 /-! ## 1. Structured `LCNF` AST, Quantities & Linear State Checker -/
 
-/-- Quantitative usage grade in LCNF (`Obend.Lower.LCNF.LcnfQuantity`):
+/-- Quantitative usage grade in LCNF (`LcnfQty`):
 * `.zero`: compile-time type / `Prop` proof (`0` runtime wires),
 * `.one`: linear single-threaded state token (`StatePort`),
 * `.many`: unrestricted computational value. -/
@@ -82,7 +81,7 @@ inductive LcnfCode (R : Type) where
       (loopBody : LcnfThetaBody R) (body : LcnfCode R)
   deriving Repr
 
-/-- Static `.one`-quantity linear state-token checker (`checkLcnfLinearState`), matching `Obend`:
+/-- Static `.one`-quantity linear state-token checker (`checkLcnfLinearState`):
     verifies single-threaded consumption and branch agreement on outgoing token IDs. -/
 def checkLcnfLetLinear {R : Type} (tokId : Nat) : LcnfLetVal R → Option Nat
   | .stateRead (.stateTok id) _ | .stateWrite (.stateTok id) _ _ =>

@@ -1,9 +1,9 @@
 import Dsig.Emit.MlDsa65Descriptor
 
 /-!
-# Teeth of `mldsa65_verify`
+# Falsifiers of `mldsa65_verify`
 
-Each tooth is a small descriptor built from the gates and pulls of `mlDsa65Descriptor` (the same
+Each falsifier is a small descriptor built from the gates and pulls of `mlDsa65Descriptor` (the same
 definitions, on a table of one to four rows), a witness that breaks exactly one constraint family,
 and an evaluated check (`#guard`, run by the evaluator) that the descriptor rejects it while the
 descriptor with that family removed accepts it:
@@ -18,7 +18,7 @@ descriptor with that family removed accepts it:
 The full descriptor is too large for the evaluator (`m` alone has `2^16` rows); on it the same
 facts are theorems (`z_bound`, `ntt_rows`, `h_weight`, `h_k`, `st_row`).
 -/
-namespace Dsig.Emit.MlDsa.Teeth
+namespace Dsig.Emit.MlDsa.Falsifiers
 
 open Dsig.Ir Dsig.Piop Dsig.Emit.MlDsa
 
@@ -150,4 +150,4 @@ def leWit (dl : Nat) : TableAssignment := mkWit fun col _ =>
 -- No value of the nine `dl` bits makes `le = 1` hold for `208 > 207`.
 #guard (List.range 512).all fun dl => !checkSatBool (leDesc true) noPub (leWit dl)
 
-end Dsig.Emit.MlDsa.Teeth
+end Dsig.Emit.MlDsa.Falsifiers

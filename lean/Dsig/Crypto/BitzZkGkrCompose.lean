@@ -32,9 +32,9 @@ windowing, and the final randomized leaf-claim identity `gpWitness_leafClaim`.
 
 Bad events, per layer: `κ_m = 0` (`y*_t ∈ {0, 1}`, `2 / q`), `x*_w = y*_w` (`1 / q`), and the
 sumcheck's zero coins (`n_m / q`, `ZkSumcheckChar2.zero_challenge_count`); `q = 2^320`. The
-counting over all layers is the union of these and is not mechanised here. The teeth of the
-hypotheses are `BitzZkGkr.tooth_boolean_point_unmasks`, `BitzZkGkr.tooth_equal_coordinates_leak` and
-`ZkSumcheckChar2.tooth_zero_challenge_unmasks`. For the last mask, `C` is opened by the caller's
+counting over all layers is the union of these and is not mechanised here. The falsifiers of the
+hypotheses are `BitzZkGkr.falsifier_boolean_point_unmasks`, `BitzZkGkr.falsifier_equal_coordinates_leak` and
+`ZkSumcheckChar2.falsifier_zero_challenge_unmasks`. For the last mask, `C` is opened by the caller's
 leaf reduction at its own point: `x0`, `xw` are that point's coordinates, and `xw` must differ
 from `yw`.
 -/

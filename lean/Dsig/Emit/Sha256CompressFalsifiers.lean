@@ -2,7 +2,7 @@ import Std.Data.HashMap
 import Dsig.Emit.RealCryptoDescriptors
 
 /-!
-# Teeth of the `sha256_compress` descriptor
+# Falsifiers of the `sha256_compress` descriptor
 
 An executable witness generator for `sha256CompressDescriptor` and evaluated checks
 (`#guard`, so run by the evaluator and not by the kernel) on the block `"abc"`:
@@ -17,7 +17,7 @@ An executable witness generator for `sha256CompressDescriptor` and evaluated che
   continue the previous row).
 -/
 
-namespace Dsig.Emit.RealCrypto.Teeth
+namespace Dsig.Emit.RealCrypto.Falsifiers
 
 open Dsig.Ir Dsig.Piop
 
@@ -186,4 +186,4 @@ def badRoundE := assignment shaH0 abcBlock
 #guard accepts (withoutGate "round_e") badRoundE.1
 #guard badRoundE.2 != sha256Compress shaH0 abcBlock
 
-end Dsig.Emit.RealCrypto.Teeth
+end Dsig.Emit.RealCrypto.Falsifiers

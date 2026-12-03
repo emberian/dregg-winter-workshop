@@ -68,7 +68,7 @@
 //! and the lanes are those of the table `E(u, y)` = bit `u` of limb 0 of `P(y)`
 //! (Lean `Dsig.Crypto.RingSwitchSubfield.binext_ring_switch_sound`). That table is fixed at
 //! commitment and binary by construction, and it is the table every claim of the bridge is about.
-//! Teeth: `regression_table_symbols_outside_the_subfield_are_rejected` and
+//! Falsifiers: `regression_table_symbols_outside_the_subfield_are_rejected` and
 //! `ring_switch_certifies_the_limb_zero_table`.
 
 use dsig_binfield::poly::mle_eval_bits;
@@ -317,7 +317,7 @@ impl Randomness {
     }
 }
 
-/// Deviations from the honest prover: soundness teeth, and the fixed coins of the simulator test.
+/// Deviations from the honest prover: soundness falsifiers, and the fixed coins of the simulator test.
 #[derive(Default)]
 struct Cheat<'a> {
     /// Commit this data table instead of the bits the integer round and the GKRs use.

@@ -38,7 +38,7 @@ transposition is the honest ring-switch identity, tested in Rust by
 The extractor `limb_0` is fixed before any challenge, so the certified table does not depend on the
 claim point. The extracted table is binary by construction: booleanity is not a separate check.
 
-Tooth: `tooth_rows_outside_subfield_pass`. Rows outside the subfield (which the Rust verifier
+Falsifier: `falsifier_rows_outside_subfield_pass`. Rows outside the subfield (which the Rust verifier
 cannot form) match a non-subfield symbol at every `α` while differing from the projected table's
 row: the subfield membership of the rows is what forces the projection.
 -/
@@ -252,10 +252,10 @@ theorem binext_ring_switch_sound (Y : Nat) (b : Nat → Nat → Bool) (P : Nat �
   · exact Or.inl h
   · exact Or.inr (by omega)
 
-/-- **Tooth: rows outside the subfield.** With one symbol `P = Y` (not a lifted word) and the row
+/-- **Falsifier: rows outside the subfield.** With one symbol `P = Y` (not a lifted word) and the row
 `r = Y`, the check passes at every `α`, yet `r` is not the projected table's row (`proj Y = 0`).
 The Rust verifier cannot send such a row: it packs each row into a `u64`. -/
-theorem tooth_rows_outside_subfield_pass :
+theorem falsifier_rows_outside_subfield_pass :
     let P : Nat → BinExt320 := fun _ => BinExt320.ofWords 0 1 0 0 0
     let b : Nat → Nat → Bool := fun _ _ => true
     (∀ α, sigma 1 (fun _ => P 0) α = query 1 1 b P α) ∧ proj (P 0) ≠ P 0 ∧

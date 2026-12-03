@@ -1,5 +1,4 @@
 import Dsig.ConcreteSecurity.Counting
-import Dsig.Tooth
 
 /-!
 # Target-sum codes (the WOTS+C encoding)

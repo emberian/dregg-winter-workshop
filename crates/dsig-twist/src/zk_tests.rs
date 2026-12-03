@@ -2,7 +2,7 @@
 //!
 //! "Accepted" means: [`verify_zk`] accepts, every claim it returns holds on the blinded columns
 //! ([`zk_claim_holds`], standing for the caller's opening), and every mask query it returns
-//! matches the committed mask (standing for the caller's mask opening). The teeth show each of
+//! matches the committed mask (standing for the caller's mask opening). The falsifiers show each of
 //! the three gates, and each identity of the first sum-check, doing work of its own.
 
 use dsig_binfield::poly::eq_table;
@@ -287,7 +287,7 @@ fn increment_blinding_rank_is_joint() {
     assert_eq!(inc_blinding_rank(&eq_table(ys), &eq_table(zs), &lt_table_first_boolean(ys)), 512);
 }
 
-// ---- Soundness teeth. ----
+// ---- Soundness falsifiers. ----
 
 const MODES: [ZkMode; 5] = [
     ZkMode::SOUND,

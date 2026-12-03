@@ -86,7 +86,7 @@ fn assert_model(cnf: &Cnf) {
     }
 }
 
-// ---- ports of the Lean teeth and guards ----
+// ---- ports of the Lean falsifiers and guards ----
 
 #[test]
 fn regression_non_rup_clause_rejected() {
@@ -175,7 +175,7 @@ fn guard_farkas_three_rows_accepted() {
     assert!(check_farkas_unsat(&rows, &m));
 }
 
-// ---- extra LRAT teeth ----
+// ---- extra LRAT falsifiers ----
 
 /// `a`, `¬a ∨ b`, `¬b ∨ ¬a`; ids 1, 2, 3.
 fn chain_cnf() -> Cnf {

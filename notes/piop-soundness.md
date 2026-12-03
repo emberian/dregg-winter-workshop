@@ -61,7 +61,7 @@ soundness is a separate theorem, and the composition is a corollary.
 4. The hiding mode (`verify_zk`): Libra masking adds `rho` (the masked claim `F + rho G`) and
    the blinded inverse check `(1 - z0)(1 - z1)(q psi - 1) = 0`; the same structure plus these
    terms.
-5. Teeth: a verifier missing each step (no `gamma` batching, no leaf check, no balance check)
+5. Falsifiers: a verifier missing each step (no `gamma` batching, no leaf check, no balance check)
    has a concrete accepting run on an unsatisfying `C`.
 
 ## State (2026-11-30, through 41800b0) and continuation
@@ -87,8 +87,8 @@ soundness is a separate theorem, and the composition is a corollary.
   prefix. `G` gates, `n = log_rows`, `deg = max gate degree + 1`.
 - `zerocheck_hbad_of_not_polyGateSat`: a gate `polyGateSat` rejects (on a table that exists, no
   deferred columns) gives `zerocheck_sound`'s hypothesis. `FpHom` holds for `ext5Base` and `id`.
-- `Dsig.Piop.PiopSoundTeeth`: hypotheses inhabited on a toy descriptor (honest run accepts,
-  bad column satisfies `hbad`), the final-check tooth, and the claims tooth.
+- `Dsig.Piop.PiopSoundFalsifiers`: hypotheses inhabited on a toy descriptor (honest run accepts,
+  bad column satisfies `hbad`), the final-check falsifier, and the claims falsifier.
 - `Dsig.Piop.PiopSoundRun` (item 1, done): every phase on the interactive channel consumes a
   static number of challenges and messages and keeps `pre ++ rest` fixed (`Adv`, `zcC`/`zcM`,
   `gkrC`/`gkrM`, `mapM'_adv`, `mapM'_mid`); `numChallenges d = 2 + Σ_zc (1 + 2n) + Σ_gkr gkrC`.
@@ -130,10 +130,10 @@ soundness is a separate theorem, and the composition is a corollary.
   `#{u ∈ S^numChallenges d | RunGood … C [] u} · |S| ≤ piopErr d · |S|^numChallenges d`, any
   prover; `piopErr d = max (max_zc gateErr) (max_bus busErr)`. `piop_extract` is the
   contrapositive (`Sat d pub C` from too many good runs). Axioms: propext, choice, Quot.sound.
-- `Dsig.Piop.PiopSoundBusTeeth`: on `toyBus` (one LogUp pull, Fp61, `id`) the hypotheses are
+- `Dsig.Piop.PiopSoundBusFalsifiers`: on `toyBus` (one LogUp pull, Fp61, `id`) the hypotheses are
   inhabited (`toyBus_valid`, `toyBus_honest_runGood`, `toyBus_bad_unsat`, `piopErr = 5`), and the
-  teeth [gkr leaf](../lean/Dsig/Piop/PiopSoundBusTeeth.lean) (no leaf check: fake balanced roots accepted on unsatisfying tables)
-  and [balance](../lean/Dsig/Piop/PiopSoundBusTeeth.lean) (no balance check: honest GKR accepted on unsatisfying tables), each
+  falsifiers [gkr leaf](../lean/Dsig/Piop/PiopSoundBusFalsifiers.lean) (no leaf check: fake balanced roots accepted on unsatisfying tables)
+  and [balance](../lean/Dsig/Piop/PiopSoundBusFalsifiers.lean) (no balance check: honest GKR accepted on unsatisfying tables), each
   rejected by `verify`.
 
 ### Open, in order
@@ -223,7 +223,7 @@ Steps: (a) the Lean `verifyZk` against a channel, with the interactive channel a
 Fiat-Shamir channel over `ZkPiopProof` bytes; (b) its differential KAT against `verify_zk`
 (honest proofs from `prove_zk` with a fixed `XofRng` seed, tampered ones); (c) the masked
 sum-check lemma; (d) the three phase theorems and their placement in the run (as
-`PiopSoundRun`); (e) `piop_zk_sound` from `PiopSoundSat`'s bus clauses; (f) teeth: no `rho`
+`PiopSoundRun`); (e) `piop_zk_sound` from `PiopSoundSat`'s bus clauses; (f) falsifiers: no `rho`
 (a prover that knows `G` before `rho` fakes a nonzero sum), no inverse check, no channel
 check, no `(1 - z0)(1 - z1)` factor (a blinded copy off the slice satisfies the gates).
 
@@ -252,7 +252,7 @@ Done:
     and extraction against `SatAt` via channel simulation `ZChanSim`.
 
 Open:
-- Teeth for `verifyZk` (unbound Libra values, `rho` before `S_G`, missing inverse check, missing
+- Falsifiers for `verifyZk` (unbound Libra values, `rho` before `S_G`, missing inverse check, missing
   slice factor).
 - Soundness theorem for `d.evalChecks ≠ []` against `SatEval` (both plain and hiding modes; the
   verifier model in `verifyZk` and `PiopZkFs` already covers `evalChecks` and matches Rust via

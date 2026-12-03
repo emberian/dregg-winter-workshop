@@ -1,4 +1,3 @@
-import Dsig.Tooth
 
 /-!
 # `Dsig.Crypto.BitzMaskedRound`
@@ -24,8 +23,8 @@ of the two messages.
 (`kb = 61 + l1 + s`, `ke = 64 + l1 + l2 + s`, `mu i < p * 2^l1`, weights below `p < 2^61`,
 `n = 5 * 2^l2`).
 
-Teeth: `tooth_unmasked_round_separates` (with no masks, two witnesses of one statement have
-different messages) and `tooth_short_mask_separates` (a mask range no larger than `mu` gives a
+Falsifiers: `falsifier_unmasked_round_separates` (with no masks, two witnesses of one statement have
+different messages) and `falsifier_short_mask_separates` (a mask range no larger than `mu` gives a
 test that always accepts the simulator and never the prover).
 
 This file is about the integers `hat` and `R` only. The rest of the bridge's transcript (the
@@ -650,7 +649,7 @@ theorem bitz_masked_round_abort_distance (p l1 l2 s : Nat) (hp : p ≤ 2 ^ 61)
   rw [hreal]
   exact bitz_masked_round_distance p l1 l2 s hp M mu hM hmu hn (fun x => D (refuseNegative x))
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- The first entry of a message is below `k`. -/
 def headBelow (k : Int) (t : List Int) : Bool :=
@@ -661,7 +660,7 @@ def headBelow (k : Int) (t : List Int) : Bool :=
 /-- Without masks (one mask value: `0`) the message is `mu` itself, and two witnesses of the same
 statement are told apart with certainty: `mu = [0]` and `mu = [7]` both have residue `0` modulo
 `7`, and the test "first entry below `1`" accepts the first always and the second never. -/
-#tooth tooth_unmasked_round_separates :
+theorem falsifier_unmasked_round_separates :
     statement 7 [[1]] [0] = statement 7 [[1]] [7] ∧
     accepts [1] [1] (realView 7 [[1]] [0]) (headBelow 1) = 1 ∧
     accepts [1] [1] (realView 7 [[1]] [7]) (headBelow 1) = 0 := by
@@ -670,7 +669,7 @@ statement are told apart with certainty: `mu = [0]` and `mu = [7]` both have res
 /-- A mask range no larger than the masked value hides nothing: with `mu = [8]` and masks below
 `8`, the prover's `hat` is never below `8` and the simulator's always is. The hypothesis
 `mu i * 2^s ≤ 2^kb` of `masked_round_statistical_distance` fails here for every `s ≥ 1`. -/
-#tooth tooth_short_mask_separates :
+theorem falsifier_short_mask_separates :
     accepts [8] [8] (realView 7 [[1]] [8]) (headBelow 8) = 0 ∧
     accepts [8] [8] (simView 7 [[1]] (statement 7 [[1]] [8])) (headBelow 8) = 64 := by
   decide

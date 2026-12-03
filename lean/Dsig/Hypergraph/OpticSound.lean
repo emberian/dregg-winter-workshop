@@ -1838,7 +1838,7 @@ theorem opticHyps_spec (net : Net) (h : opticHyps net = true) :
   simp only [hlk, Option.isSome_none, Bool.false_or, Bool.and_eq_true, beq_iff_eq] at h4
   exact h4
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- `z = x y`: the reverse leg saves `x, y` and sends `q y` to `x`, `q x` to `y`. A layout that
 multiplied each cotangent by its own source's residual would give `(2, 3)` at `x = 2, y = 3`. -/

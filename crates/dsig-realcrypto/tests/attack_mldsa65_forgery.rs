@@ -1,4 +1,4 @@
-//! Tooth (formerly an attack): a keyless ML-DSA-65 forgery that `MlDsaCircuit::verify` used to
+//! Falsifier (formerly an attack): a keyless ML-DSA-65 forgery that `MlDsaCircuit::verify` used to
 //! accept.
 //!
 //! The forger uses no secret key and no signature: for a message the key never signed it takes

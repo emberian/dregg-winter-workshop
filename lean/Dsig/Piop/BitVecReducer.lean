@@ -1,4 +1,3 @@
-import Dsig.Tooth
 import Dsig.Piop.Core
 
 /-!
@@ -35,7 +34,7 @@ Two further facts about the Rust sources:
 * An earlier revision of `reduce_p61_lt_2p61sq` computed `r` as `s - (q_sub << 7) + q_sub`.
   That ordering is kept as `hfhssZLegacy`. It returns the same word on every input
   (`hfhssZLegacy_eq_hfhssZ`), but its first subtraction wraps for ordinary products and traps
-  under overflow checks (`tooth_hfhssLegacy_r_intermediate_wraps`), which is what the reorder
+  under overflow checks (`falsifier_hfhssLegacy_r_intermediate_wraps`), which is what the reorder
   removed.
 -/
 
@@ -838,12 +837,12 @@ theorem hfhssReduce_at_two_p61_sq_sub_p61_sub_one :
 /-- info: 'Dsig.Piop.BitVecReducer.rustReduce122_second_sub_dead' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms rustReduce122_second_sub_dead
 
-/-! ## 3. Teeth -/
+/-! ## 3. Falsifiers -/
 
 /-- Dropping `x < firstFailure`: at `x = firstFailure` both reducers underflow in
 `(r << 54) + c0 + TWO_P - q` and return a value that is not even below `p61`, while every
 smaller input is reduced exactly (`rustReduce122_toNat`, `hfhssReduce_toNat`). -/
-#tooth tooth_rust_reducers_fail_at_firstFailure :
+theorem falsifier_rust_reducers_fail_at_firstFailure :
     (hfhssReduce (BitVec.ofNat 128 firstFailure)).toNat ≠ firstFailure % p61 ∧
     (rustReduce122 (BitVec.ofNat 128 firstFailure)).toNat ≠ firstFailure % p61 ∧
     p61 ≤ (hfhssReduce (BitVec.ofNat 128 firstFailure)).toNat ∧
@@ -855,7 +854,7 @@ smaller input is reduced exactly (`rustReduce122_toNat`, `hfhssReduce_toNat`). -
 because `u64` arithmetic wraps, and a build with overflow checks traps. At the same input the
 current ordering subtracts `q_sub << 7` from `s + q_sub`, which is at least as large
 (`hfhssReduce_r_no_wrap` gives this for every input below `firstFailure`). -/
-#tooth tooth_hfhssLegacy_r_intermediate_wraps :
+theorem falsifier_hfhssLegacy_r_intermediate_wraps :
     let x : BitVec 128 := BitVec.ofNat 128 (127000 * 2 ^ 61)
     let s := limbU x + limbC1 x
     x.toNat < p61 * p61 ∧
@@ -864,11 +863,11 @@ current ordering subtracts `q_sub << 7` from `s + q_sub`, which is at least as l
       (condSub P (condSub TWO_P (hfhssZLegacy x))).toNat = x.toNat % p61 := by
   decide
 
-/-- info: 'Dsig.Piop.BitVecReducer.tooth_rust_reducers_fail_at_firstFailure' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms tooth_rust_reducers_fail_at_firstFailure
+/-- info: 'Dsig.Piop.BitVecReducer.falsifier_rust_reducers_fail_at_firstFailure' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms falsifier_rust_reducers_fail_at_firstFailure
 
-/-- info: 'Dsig.Piop.BitVecReducer.tooth_hfhssLegacy_r_intermediate_wraps' depends on axioms: [propext, Quot.sound] -/
-#guard_msgs in #print axioms tooth_hfhssLegacy_r_intermediate_wraps
+/-- info: 'Dsig.Piop.BitVecReducer.falsifier_hfhssLegacy_r_intermediate_wraps' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in #print axioms falsifier_hfhssLegacy_r_intermediate_wraps
 
 /-- info: 'Dsig.Piop.BitVecReducer.hfhssReduce_r_no_wrap' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in #print axioms hfhssReduce_r_no_wrap
@@ -946,7 +945,7 @@ theorem unify_p61_reducers_with_core :
     exact ⟨by rw [hCore, rustReduce122_toNat _ (by rw [hb128]; exact hxFail), hb128],
            by rw [hCore, hfhssReduce_eq_mod_of_lt_two_p61_sq_sub_p61_sub_one _ (by rw [hb128]; exact hx), hb128]⟩
   · simp only [Dsig.Piop.Fp61.ofNat, ← p61_eq_core]
-    exact ⟨tooth_rust_reducers_fail_at_firstFailure.1, tooth_rust_reducers_fail_at_firstFailure.2.1⟩
+    exact ⟨falsifier_rust_reducers_fail_at_firstFailure.1, falsifier_rust_reducers_fail_at_firstFailure.2.1⟩
 
 /-- info: 'Dsig.Piop.BitVecReducer.unify_fp61_mul_all_reducers' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms unify_fp61_mul_all_reducers
@@ -1008,7 +1007,7 @@ theorem rustReduce128_toNat (x : BitVec 128) : (rustReduce128 x).toNat = x.toNat
 /-- The fold is not the identity: without it `reduce122` is wrong on 128-bit words. At
 `x = 2^127`, `reduce122` alone (whose `u = (x >> 61) as u64` drops the top bits) differs from
 `x % p61`, and `reduce128` does not. -/
-theorem tooth_reduce122_without_fold_at_two_pow_127 :
+theorem falsifier_reduce122_without_fold_at_two_pow_127 :
     (rustReduce122 (BitVec.ofNat 128 (2 ^ 127))).toNat ≠ 2 ^ 127 % p61 ∧
     (rustReduce128 (BitVec.ofNat 128 (2 ^ 127))).toNat = 2 ^ 127 % p61 := by
   refine ⟨by decide, ?_⟩

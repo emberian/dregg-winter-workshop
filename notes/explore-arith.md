@@ -1,6 +1,6 @@
 # Semantic arithmetization: logics, rewrites and automata to proofs
 
-Lane `explore-arith`, 2026-11-29/30. The question: what should dsigc's semantic layer be? The
+Design note (2026-11-29/30). The question: what should dsigc's semantic layer be? The
 aim is to prove things directly about programs, rewrites and logics, not about hand-built circuits.
 The answer built here is the **Horn layer** (`lean/Dsig/Horn/`). A logic enters dsigc by a
 translation into positive Datalog and a *semantic* soundness lemma, with no field, table or gate
@@ -30,36 +30,16 @@ onto the older `Dsig.Piop.Ir` layer, each with its own soundness proof:
 
 Each new logic has cost a new compiler and a new circuit proof of 700 to 3000 lines.
 
-**In the prior repos** (two read-only inventories; paths under `metatheory/` in breadstuffs and
-`lean/Obend/` in obend):
+**Prior prototype survey (historical background):**
+Earlier prototypes explored relation-level certificate bridges for DFA/VPA/CFG replay,
+non-arithmetized Datalog fixpoint certificates, CTL/μ-calculus semantics, grounded finite-signature
+FOL (exponential in nesting), rank certificates for least/well-founded fixpoints, union-find proof
+forest checkers, slotted e-graph checkers, and generic arithmetic-expression arithmetization.
+None compiled a logic to Datalog and Datalog to a circuit under one theorem, and no e-graph or CTL
+certificate had been put in a circuit. `dsig-v2`'s `datalog` descriptor is the only fixpoint
+circuit with a `Sat`-soundness theorem, so it supplies the missing join.
 
-* breadstuffs `Dregg2/Crypto/Chain.lean`: `Chain.bridge`, one relation-parametric certificate
-  theorem for DFA, VPA, CFG, pushdown replay and graph rewriting. It works at the relation level
-  only, with no constraints.
-* breadstuffs `Dregg2/Datalog/{FixpointCert,StratifiedCert,JoinClosure}.lean`: Datalog fixpoint
-  certificates as checked Lean programs over an MMR-committed EDB. They are not arithmetized; one
-  rule firing has an AIR, in `Circuit/Emit/DerivationEmit.lean`.
-* breadstuffs `Dregg2/Proof/{CTL,MuCalculus}.lean`: CTL and μ-calculus semantics only.
-* breadstuffs `Dregg2/Crypto/{Cfg,CfgCompact}.lean`: CFG replay certificates. Only the Dyck
-  grammar `S → [S] | ε` is in a circuit (`DyckStackRefine.lean`, finite language), and CYK and
-  Earley exist only as proposals.
-* breadstuffs `Logic/FiniteSignatureFOLDescriptorIR2.lean`: first-order logic compiled by grounding
-  the quantifiers. Exponential in nesting.
-* obend `SymbolicZk/RankedFixpointArith.lean`: rank certificates for least models and the
-  well-founded semantics, and the one fixpoint gate that was arithmetized.
-* obend `SymbolicZk/CamUnifyArith.lean`: a Bool checker for a union-find proof forest, the
-  closest thing to egg explanations.
-* obend `SemanticKG/SlottedEGraph.lean` and `Analysis/EqSatHypergraph.lean`: Bool checkers only.
-* minidregg `Compiler/Emit.lean`: `emit_accepts_iff`, the one generic arithmetization with a
-  single theorem, for arithmetic expressions only.
-* minidregg `Compiler/Tower256AlgebraicCert.lean`: a DFA run as a zerocheck plus LogUp.
-
-Nothing in any repo compiles a logic to Datalog and Datalog to a circuit under one theorem, and
-no e-graph or CTL certificate was ever put in a circuit. dsig-v2's `datalog` descriptor is the
-only fixpoint circuit with a `Sat`-soundness theorem, so it is the join the inventories were
-missing.
-
-## 2. Literature (`~/paperbin`)
+## 2. Literature
 
 * `flatt2022-small-proofs-congruence-closure.txt`: an e-graph explanation is a proof DAG of
   axiom instances and congruence edges, and greedy minimization gives `O(n log n)` proofs about
@@ -95,15 +75,15 @@ arity), `T = 2^logRows` rows.
 | A. bespoke descriptor per logic (status quo) | new compiler and 700 to 3000 lines of circuit proof | tightest: only the columns the logic needs | `nfa`, `farkas`, `Kripke/*`, `Automata/*` |
 | **B. Horn layer, least fixpoint** | translation plus a semantic lemma (230 to 420 lines, no circuit) | one row; `R + V + 3 + w + S(w + 4)` committed columns, `S + 1` lookups, `S + 1` range bounds | **built** |
 | **B'. Horn layer, greatest fixpoint** | same | B without the range bounds | **built** |
-| C. Lean-verified Bool checker run in a zkVM | VM correctness composed with the checker's soundness | about 10² VM cycles per certificate step (hashing or lookups and control) against one row | no zkVM with a soundness theorem in dsig-v2 (`semantic-zkvm` lane) |
+| C. Lean-verified Bool checker run in a zkVM | VM correctness composed with the checker's soundness | about 10² VM cycles per certificate step (hashing or lookups and control) against one row | no zkVM with a soundness theorem in dsig-v2 |
 | D. proof-rule VM (ZKSMT) | per instruction, plus the RAM argument | one VM step per inference, plus memory consistency | B is its relational special case: no program counter, LogUp into the fact table in place of RAM |
-| E. grounding (breadstuffs FOL, our `stratified`) | one compiler | one row per Herbrand-base fact | exponential in variables; `stratified` already is this, bounded |
+| E. grounding (grounded FOL, our `stratified`) | one compiler | one row per Herbrand-base fact | exponential in variables; `stratified` already is this, bounded |
 | F. ranking-function ZK model checking | per scheme | public certificate, private system | different statement; needs a private EDB |
 
-Measured on the fixtures (columns from the emitted descriptors; times on a build box,
+Measured on the fixtures (columns from the emitted descriptors; times on a 32-core x86_64 server,
 `-C target-cpu=native`, `--release`; proof bytes from `ZkPiopProof::to_bytes`):
 
-Run on a 32-core build box at `77f78a6` (load 4 to 7, two repetitions; numbers are from the second):
+Run on a 32-core x86_64 server at `77f78a6` (load 4 to 7, two repetitions; numbers are from the second):
 
 | fixture | R | V | S | w | committed cols (fact table) | rows | EDB facts | prove | verify | proof |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -263,7 +243,7 @@ IR. This layer's certificate goes through the shared Horn descriptor instead.
 `dsig-emit parity|ctl|ctl-nu|cfg|egraph SPEC OUT` (`Dsig.Horn.Emit.hornSpec`) emits the descriptor each
 soundness theorem names, with its manifest and the parsed formula (`OUT.horn`). The specs of the
 committed fixtures are in `crates/dsig-certs/tests/kat/*.{parity,ctl,ctl-nu,cfg,egraph}`. `#guard`s check
-that they produce the fixtures' descriptors, and a box job checks the emitted pins.
+that they produce the fixtures' descriptors, and CI checks the emitted pins.
 
 ## 8. Open (not done)
 
@@ -281,7 +261,7 @@ that they produce the fixtures' descriptors, and a box job checks the emitted pi
   derivation of cost `≤ B`") need arithmetic in rule heads. The design: a `Term.add` whose
   results are range-checked like ranks. This changes `Dsig.Datalog.Positive`, which several
   proofs share, and the descriptor and its proof. Not built. A public `add(a, b, c)` table would
-  avoid the descriptor change at `O(N²)` rows. It is the natural fix for aikwua's open
+  avoid the descriptor change at `O(N²)` rows. It is the natural fix for the open
   "cumulative budget" gap.
 * **Prover from egg explanations.** The Rust builder finds derivations by naive saturation,
   `O(|facts|^body)` per round. A builder taking egg's explanation (Flatt) as the derivation is not

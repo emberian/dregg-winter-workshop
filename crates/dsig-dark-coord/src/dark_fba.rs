@@ -379,7 +379,7 @@ pub fn evaluate_role<L: Channels>(
 }
 
 /// Which admission checks run. Only [`Admit::Full`] is reachable outside the tests; the
-/// weakened modes exist so the teeth can show what each dropped check would let through.
+/// weakened modes exist so the falsifiers can show what each dropped check would let through.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admit {
     Full,
@@ -1716,6 +1716,7 @@ struct TripleFault {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpeningKind {
     Mask,
+    SacrificeValues,
     MacError,
     SacrificeError,
 }
@@ -2500,10 +2501,12 @@ impl Ext5Session {
         }
 
         let openings: [[Ext5; 2]; 3] = array::from_fn(|i| [check_own[i], comb_val_own[i]]);
-        let views = openings.each_ref().map(|v| v.as_slice());
-        self.commit_shares(views).verify(views, phase)?;
-        let sacrifice_ok = check_own.into_iter().sum::<Ext5>() == Ext5::ZERO;
-        let comb_val_pub = comb_val_own.into_iter().sum::<Ext5>();
+        let value_commitments = self.commit_shares(openings.each_ref().map(|v| v.as_slice()));
+        #[cfg(test)]
+        let openings = self.change_opening(openings, OpeningKind::SacrificeValues);
+        value_commitments.verify(openings.each_ref().map(|v| v.as_slice()), phase)?;
+        let sacrifice_ok = openings.iter().map(|pair| pair[0]).sum::<Ext5>() == Ext5::ZERO;
+        let comb_val_pub: Ext5 = openings.iter().map(|pair| pair[1]).sum();
         let errors: [[Ext5; 1]; 3] = array::from_fn(|i| [comb_mac_own[i] - self.keys[i].alpha_own * comb_val_pub]);
         let error_commitments = self.commit_shares(errors.each_ref().map(|v| v.as_slice()));
         #[cfg(test)]
@@ -3523,7 +3526,7 @@ mod tests {
         p
     }
     const BUY5: usize = K + 5;
-    /// Tooth of the one-hot sketch: the sealed buy of 4 at tick 5 split into 2 at tick 4 and 2
+    /// Falsifier of the one-hot sketch: the sealed buy of 4 at tick 5 split into 2 at tick 4 and 2
     /// at tick 6 has the sealed order's moments (`Σ x = 4`, `Σ k x_k = 4 (64 + 5)`), so the
     /// moment checks alone admit it, and the crossing then runs on a demand curve that is not
     /// the sealed book's: against a sell of 3 at tick 5 only 2 lots bid at tick 5, so it clears
@@ -3540,7 +3543,7 @@ mod tests {
             .unwrap();
         assert_eq!(weak.public.outcome, Outcome { tick: 5, volume: 2 });
     }
-    /// Tooth of the first moment: a one-hot vector at the wrong tick (the sealed buy of 4 at
+    /// Falsifier of the first moment: a one-hot vector at the wrong tick (the sealed buy of 4 at
     /// tick 5 placed at tick 6) passes the sketch and the total, and the full admission refuses
     /// it; without the first-moment check it is admitted.
     #[test]
@@ -3560,9 +3563,9 @@ mod tests {
             (0..64).map(|i| (i % 2 == 0, ((i * 29 + i / 64) % 64) as u8, (1 + (i * 17) % 31) as u16)).collect();
         let (_, _, ps) = fixture(&orders, &mut rng);
         let cand = evaluate([7, 9], ps.each_ref(), &mut rng).unwrap();
-        assert_eq!(cand.admission_and_gates, 90_694);
+        assert_eq!(cand.admission_and_gates, 90_335);
     }
-    /// Tooth of the total: at index 0 (a sell at tick 0) the first moment is zero whatever the
+    /// Falsifier of the total: at index 0 (a sell at tick 0) the first moment is zero whatever the
     /// cell holds, so only the total binds the quantity. The sealed sell of 4 carrying 3 lots is
     /// refused, and admitted without the total check.
     #[test]
@@ -3615,7 +3618,7 @@ mod tests {
             assert!(!one_hot_sketches_vanish(&mut c, &[s]).unwrap(), "{cells:?}");
         }
     }
-    /// Tooth of the active evaluation on the auction: one custodian flips one bit of its message
+    /// Falsifier of the active evaluation on the auction: one custodian flips one bit of its message
     /// in one `AND` of the crossing. The semi-honest evaluation opens a wrong clearing without
     /// noticing; the active one, deviating at the same circuit gate (counted without the
     /// verification's own multiplications), refuses it. Honest, the active run opens the honest
@@ -3876,7 +3879,7 @@ mod tests {
         assert!(wf(&vec![&one[..]; (1 << 18) - 1], 0));
         assert!(!wf(&vec![&one[..]; 1 << 18], 0));
     }
-    /// Teeth of the placed templates: the interface outputs of an order and the inlined note
+    /// Falsifiers of the placed templates: the interface outputs of an order and the inlined note
     /// bits are rows of the batch tape. Forging any of the nine output wires of an order is
     /// rejected (its output row, and for the outputs read downstream also the next template's
     /// rows, see it), and so is stating a note one bit off (a low bit, the top of the inlined 39,
@@ -3906,7 +3909,7 @@ mod tests {
             assert!(!crate::proof::satisfied(&PinnedFba(&rel), &w), "note bit {bit}");
         }
     }
-    /// Tooth of the marginal ranking (`FbaBatchSound.Ranked`): two sells at the reference tick
+    /// Falsifier of the marginal ranking (`FbaBatchSound.Ranked`): two sells at the reference tick
     /// share a short side. Moving the shortfall from the later slot to the earlier one keeps
     /// every other check (the fills are within the quantities, both sides fill the volume, the
     /// notes follow the fills), so only the ranking rows (a marginal order after a short marginal
@@ -3934,7 +3937,7 @@ mod tests {
         assert_ne!(rel.residual(&mut Clear, &forged), 0);
         assert!(!crate::proof::satisfied(&PinnedFba(&rel), &forged));
     }
-    /// Tooth of `OrderOk`'s empty quantity (`qty = 0 → packed = 0`): an order sealed with a zero
+    /// Falsifier of `OrderOk`'s empty quantity (`qty = 0 → packed = 0`): an order sealed with a zero
     /// quantity but a nonzero tick is refused, while the same book with the zero word is accepted.
     #[test]
     fn empty_quantity_word_binds_on_the_composed_tape() {
@@ -4498,7 +4501,7 @@ mod ext5_clearing_tests {
         let committee = build_committee(&sample_book(4), 19);
         for party in 0..3 {
             let mut session = Ext5Session::new(&committee, &[0; 32], &[0; 32], &[4; 32]);
-            for kind in [OpeningKind::Mask, OpeningKind::SacrificeError] {
+            for kind in [OpeningKind::Mask, OpeningKind::SacrificeValues, OpeningKind::SacrificeError] {
                 session.extra_faults[party] = Some(ExtraTestFault::ChangeOpening(kind));
                 assert_eq!(session.refill_triples(1), Err(DarkFbaError::AuthenticationFailed {
                     phase: TamperPhase::BeaverTripleSacrifice

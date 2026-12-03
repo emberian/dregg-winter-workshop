@@ -29,14 +29,14 @@
 ### 2. Law #1 Coprocessors and Standalone Proof Components (`dsig-realcrypto`, `dsig-certs`, `dsig-piop`, `dsig-spine`)
 - **zkTLS & WebAuthn primitives (`dsig-realcrypto`)**:
   - **SHA-256** (`Emit/Sha256CompressSound.lean`): proved `sha256Compress hin block = hout` (single compression block).
-  - **AES-128-GCM** (`Emit/Aes128GcmSound.lean`, `Emit/Aes128GcmPtGctr.lean`): tag and disclosed-plaintext soundness up to `2^20` blocks.
-  - **P-256 ECDSA** (`Emit/P256EcdsaSound.lean`): ECDSA verification, validated canonical dCBOR descriptors bound to their circuit pins, and a joint staggered WHIR opening for the linked passkey circuit.
+  - **AES-128-GCM** (`Emit/Aes128GcmSound.lean`, `Emit/Aes128GcmPtGctr.lean`): parametric Lean theorem holds up to `2^20` blocks; shipped Rust descriptors cover `blocks ∈ {2, 4, 7}` (`Aes128GcmCircuit`) and `ctr_blocks ∈ {1, 4}` (`Aes128GcmPtCircuit`, max 64 B disclosed ciphertext).
+  - **P-256 ECDSA** (`Emit/P256EcdsaSound.lean`): ECDSA verification, validated canonical dCBOR descriptors bound to their circuit pins, and a default 128-bit QROM 400-bit-Merkle staggered WHIR `PairProof` opening (`ZKU1`, `LinkedTailTarget::Qrom128`) for the linked passkey circuit (with an explicit opt-in classical/heuristic-FS `Ring71Tail` mode `ZKU2` rejected by `Qrom128` verifiers).
   - **ML-DSA-65 (FIPS 204)** (`Emit/MlDsa65Sound.lean`, `Emit/MlDsa65KSound.lean`): 8 Keccak-f tables pinned in descriptor; keyless forgery rejected (`attack_mldsa65_forgery.rs`). *Completeness gap*: `verifyDecoded 2` covers 2-block `SampleInBall` challenges (not arbitrary multi-block rejection sampling).
 - **Post-quantum signature aggregation & compression (`dsig-agg`, `dsig-compress`)**: byte-exact leanSPHINCS / leanXMSS verification, Keccak-GKR aggregation, and Ring71 lattice wrapping over `Fp[X]/Φ₇₁(X)` with an OuterLab opening.
 - **Guardrail proof compatibility.** Version 2 binds a five-coordinate Ext5 slash tag and challenge to each turn. Providers require the new turn descriptor and proofs. Unequal-degree joint WHIR openings and the masked lattice and joint Shout openings also require matching prover and verifier versions.
 - **Agent guardrails & certificate checkers (`dsig-certs`, `dsig-zkstripe`)**: Lean-emitted AKIA NFA-absence circuit (used by `keygate`'s `< 30 ms` PQ broker guardrail), LRAT, Farkas, tropical, Datalog/Horn, Kripke/μ-calculus, and dCBOR tree automata.
 - **Tensor hypergraphs (`dsig-hypergraph`)**: open-hypergraph programs (Ternary Bonsai 27B Hadamard layers, LoRA steps) with reverse-mode sumcheck and Shout lookups.
-- **Standalone Vulkan library (`dsig-vulkan`).** GPU kernels cover Keccak traces and GKR, Merkle commitments, Ring71 transforms and non-ZK WHIR round-0 commitment. The workspace provers use their CPU implementations. The RX 6750 XT results file includes historical Ring64 measurements.
+- **Standalone Vulkan library (`dsig-vulkan`).** GPU kernels cover Keccak traces and GKR, Merkle commitments, Ring71 transforms, and WHIR round-0 LDE + Merkle commitment (non-ZK hashes directly from VRAM; ZK packs leaves on host before GPU Merkle build). The workspace provers use their CPU implementations by default (`dsig-whir --features vulkan` provides optional GPU round-0 acceleration). The RX 6750 XT results file includes historical Ring64 measurements.
 
 ---
 

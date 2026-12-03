@@ -20,8 +20,8 @@ Proved here:
   `poseidon2::hash_u64s` does; `sealWordsR_digest` states it for a six-limb digest.
   `sealWordsNat` is bound to `hash_u64s` by known answers
   (`tape_loader::tests::emitted_circuits_are_pinned_and_seal_matches_lean`).
-* teeth in `tooth_permuteR_rejects_wrong_output`, `tooth_permuteR_rejects_wrong_sbox`. The seal's
-  teeth are on the Rust side, where a concrete seal is cheap: the known answers above and a
+* falsifiers in `falsifier_permuteR_rejects_wrong_output`, `falsifier_permuteR_rejects_wrong_sbox`. The seal's
+  falsifiers are on the Rust side, where a concrete seal is cheap: the known answers above and a
   forged public digest that the loaded balance circuit rejects
   (`dark_dispatch::tests::balance_rejects_a_port_digest_its_opening_does_not_seal_to`).
 
@@ -706,7 +706,7 @@ theorem sealR_sound {w : Nat → Fp61} (hdr : List R1csLin) (bodyLen : Nat)
     (by show (evalR1csLin R1csLin.zero w).val = 0; rw [evalR1csLin_zero]; rfl) st.1 l
   rw [← hEq, ← hAt, hVal]
 
-/-! ## 6. Teeth -/
+/-! ## 6. Falsifiers -/
 
 /-- `n` fresh base wires. -/
 def allocBases : Nat → TB → List R1csLin × TB
@@ -730,7 +730,7 @@ set_option maxRecDepth 200000 in
 /-- The honest completion on the shared known-answer input satisfies every row, its outputs are
     the known answer, and moving the first S-box output (wire `17`, the cube of lane 0 of the
     first full round) by one breaks a row. -/
-theorem tooth_permuteR_rejects_wrong_sbox :
+theorem falsifier_permuteR_rejects_wrong_sbox :
     evalR1csTape permDemoTape permDemoHonest = true ∧
     (permDemo.1.map fun l => (evalR1csLin l permDemoHonest).val) = Guardrail.permuteKatOutput ∧
     evalR1csTape permDemoTape
@@ -742,7 +742,7 @@ theorem allocBases_demo_inputs :
 
 /-- Any assignment that puts the known-answer input on wires `0..15` and claims any other output
     fails some row (soundness and the known answer `Guardrail.permuteNat_kat`). -/
-theorem tooth_permuteR_rejects_wrong_output (w : Nat → Fp61)
+theorem falsifier_permuteR_rejects_wrong_output (w : Nat → Fp61)
     (hIn : ∀ i < 16, w i = Fp61.ofNat (Guardrail.permuteKatInput.getD i 0))
     (hOut : (permDemo.1.map fun l => (evalR1csLin l w).val) ≠ Guardrail.permuteKatOutput) :
     evalR1csTape permDemoTape w = false := by

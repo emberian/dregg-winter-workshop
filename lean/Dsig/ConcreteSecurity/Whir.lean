@@ -658,7 +658,8 @@ theorem udMca_le_johnsonMca (d : Nat) (rho sLo sHi : Frac) (j : Nat) (h0 : 0 < r
   have hden_pos : 0 < 2 ^ 7 * 3 * rho.num * sLo.num * fieldE :=
     Nat.mul_pos (Nat.mul_pos (Nat.mul_pos (by decide : 0 < 2 ^ 7 * 3) h0) hsLo) fieldE_pos
   unfold udMca overE johnsonMca Frac.ofDiv
-  rw [dite_eq_left hden_pos, Frac.le_def]
+  simp only [hden_pos, ↓reduceDIte]
+  rw [Frac.le_def]
   dsimp only
   have hm : 3 ≤ johnsonM j := Nat.le_max_right _ _
   have hpow : 7 ^ 7 ≤ (2 * johnsonM j + 1) ^ 7 := Nat.pow_le_pow_left (by omega) 7
@@ -688,7 +689,8 @@ theorem udMca_le_jlCodeMca (d k : Nat) (theta : Frac) (hcert : jlCodeCert d k th
   have hden_pos : 0 < 3 * (k - 1) * fieldE :=
     Nat.mul_pos (Nat.mul_pos (by decide) (by omega)) fieldE_pos
   unfold udMca overE jlCodeMca Frac.ofDiv
-  rw [dite_eq_left hden_pos, Frac.le_def]
+  simp only [hden_pos, ↓reduceDIte]
+  rw [Frac.le_def]
   dsimp only
   have hm : 3 ≤ jlM d k theta := Nat.le_max_right _ _
   have hpow : 7 ^ 3 ≤ (2 * jlM d k theta + 1) ^ 3 := Nat.pow_le_pow_left (by omega) 3
@@ -1179,7 +1181,7 @@ def pairLine (p : PairSchedule) : String :=
   let pow := if p.grind = 0 then "" else s!" grind={p.grind}"
   s!"whir-pair regime={p.regime.name} n={p.numVars} zk={p.zk.toNat} vars={vars} blind={blind} ood0={p.ood0} g_ood={p.gOod} final={gVars - (p.g.map (·.fold)).sum}/{finalDim} k={pairChallengeRounds p} rbr_sixteenths={sixteenthsOf (pairTerms p)} r0={r.fold}:{r.logDomain}:{r.dim}:{r.queries}:{r.eta} rounds={",".intercalate rs}{pow}"
 
-/-! ## Weakened schedules, for the teeth -/
+/-! ## Weakened schedules, for the falsifiers -/
 
 def mapNth {α} (f : α → α) : Nat → List α → List α
   | _, [] => []

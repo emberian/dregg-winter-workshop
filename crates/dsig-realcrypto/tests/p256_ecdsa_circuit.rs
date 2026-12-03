@@ -145,7 +145,7 @@ fn prove_then_verify(qx: &U256, qy: &U256, e: &U256, a: &Assignment, rng: &mut X
 fn ecdsa_regression_wrong_digest_rejected() {
     // An honest proof for `e` does not verify for another digest, and the honest assignment for
     // a digest the signature does not sign has no quotient for `xc w = u2 + qc n`. This is an
-    // end-to-end check; the tooth for the digest equation `e w = u1` alone is
+    // end-to-end check; the falsifier for the digest equation `e w = u1` alone is
     // `ecdsa_regression_digest_isolated`.
     let c = EcdsaCircuit::get();
     let mut rng = XofRng::from_seed([5; 32]);

@@ -1,7 +1,6 @@
 import Dsig.Ir.UnifiedSatAndDcbor
 import Dsig.Ir.LogUpBridge
 import Dsig.Emit.Pass
-import Dsig.Tooth
 
 /-! # `Dsig.Rewrite.InteractionNet` — Lafont Interaction-Net Active-Pair Multiset Rewriting & Descriptor Lowering
 
@@ -21,7 +20,7 @@ active-pair multiset reductions into a `CanonicalDescriptor`:
    - Supporting lemmas: boundary/produced-cell well-formedness (`applyFlatRule_wf`), field-injective
      cell and table encodings (`cellFpTuple_inj`, `sigArityRows_nodup`, `flatRuleRows_nodup`,
      `flatRuleRow_bounds`), and port-mux evaluation (`portMuxExpr_eval_eq`).
-   - One `#tooth` on a concrete `ε >< ε` instance: the descriptor validates, the honest witness
+   - One `theorem` on a concrete `ε >< ε` instance: the descriptor validates, the honest witness
      satisfies it, and a non-active initial bag (distinct principal wires) is rejected.
    - Scope: a general `Sat`-to-`FlatInetValidReduction` soundness theorem for `compileInetDescriptor`
      is not proved in this file.
@@ -692,7 +691,7 @@ def sampleCombinatorSig : InetSig where
 def sampleErasureRules : List FlatInetRule :=
   [{ symL := 0, symR := 0 }]
 
-#tooth tooth_inet_active_pair_accepts_honest_and_rejects_mismatch :
+theorem falsifier_inet_active_pair_accepts_honest_and_rejects_mismatch :
     let d := compileInetDescriptor sampleCombinatorSig sampleErasureRules 1 1 1 1
     let honestInit : List FlatCell := [
       { sym := 0, pwire := 7, arity := 0 },

@@ -479,7 +479,7 @@ def hgKatLines (_u : Unit := ()) : List String :=
     | some y => s!"eval {n} {natCsv (x.map (·.val))} {natCsv (y.map (·.val))}"
     | none => s!"eval {n} {natCsv (x.map (·.val))} none"
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- The recurrence fixtures are ordered and well formed. -/
 example : (recurrenceNet 2 2 (Fp61.ofNat 3) false).ordered = true := by decide
