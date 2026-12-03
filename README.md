@@ -1,123 +1,106 @@
-# `panzk` — Semantic zkVM for Pancake & Zero-Knowledge WebAuthn Passkeys
+# panzk
 
-[![GitHub Pages](https://img.shields.io/badge/Overview_Page-emberian.github.io%2Fpanzk-34d399?style=flat-square)](https://emberian.github.io/panzk/)
+[![Overview Page](https://img.shields.io/badge/Overview_Page-emberian.github.io%2Fpanzk-34d399?style=flat-square)](https://emberian.github.io/panzk/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-a78bfa?style=flat-square)](LICENSE-APACHE)
 
-> **Interactive overview & Passkey proof-byte explorer:** [emberian.github.io/panzk](https://emberian.github.io/panzk/)
+Semantic zkVM for [Pancake](https://cakeml.org/) (CakeML's low-level systems language) compiled to Lean-verified [`dsig-v2`](https://github.com/emberian/dsig-v2) descriptors, paired with a native `Circle-P256` + `GF(2^64)` zero-knowledge WebAuthn ES256 passkey verifier (`panzk-passkey`), verified angelic `@witness` certificates (`panzk-zkvm`), and a post-quantum zkTLS 1.3 oracle price prover (`panzk-zktls`). Instead of emulating a CPU fetch/decode loop, Pancake programs lower directly to RVSDG regions with `O(1)` Twist RAM ports and attach cryptography and parsers as coprocessors over a shared committed bit table.
 
-`panzk` is a **semantic zkVM** (`MIT OR Apache-2.0`) whose instruction set is the semantics of [Pancake](https://cakeml.org/)—CakeML's low-level systems language—compiled directly to Lean-verified [`dsig-v2`](https://github.com/emberian/dsig-v2) descriptors, together with a **zero-knowledge WebAuthn ES256 passkey verifier** (`panzk-passkey`), verified **angelic `@witness` certificates** (`u256`, `@farkas_cert`, `@merkle_verify` in `panzk-zkvm`), and a post-quantum **zkTLS 1.3 oracle price receipt prover** (`panzk-zktls`).
+- **Overview & passkey byte explorer:** [emberian.github.io/panzk](https://emberian.github.io/panzk/)
+- **Passkey specification & breakdowns:** [`docs/PASSKEY.md`](docs/PASSKEY.md)
+- **Semantic zkVM, zkTLS & theorem inventory:** [`docs/SEMANTIC_ZKVM.md`](docs/SEMANTIC_ZKVM.md)
+- **VOLE-in-the-head protocol notes:** [`docs/VOLEITH.md`](docs/VOLEITH.md)
 
----
+All shipped proof paths expose **`Everyday80`** (`>= 80`-bit QROM / `>= 128`-bit classical, default) and **`Standard128`** (`>= 128`-bit QROM reference).
 
-## Motivation
+## Constructions
 
-1. **Direct Pancake lowering avoids CPU-emulation overhead.** `panzk` has no program counter, fetch table, or emulated register file: a Pancake (`panLang`/`crepLang`) function lowers to an RVSDG region (`γ` conditionals, `θ` bounded loops, `O(1)` Twist RAM ports) and runs crypto/parsers (SHA-256, BLAKE3, ChaCha20-Poly1305, P-256 ECDSA, JSON/HTTP/COSE decoding) as coprocessors over a shared committed bit table.
-2. **Private WebAuthn assertions.** `panzk-passkey` proves in zero knowledge that a valid ES256 WebAuthn assertion for a public challenge and origin was signed by the credential behind a public key commitment—hiding the credential public key, signature, authenticator data, and client data JSON—in **`198.9–199.7 KB` (`Everyday80`, default)** / **`335.0–337.3 KB` (`Standard128`, 128-bit QROM)** and **`514–599 ms` prove** on 32 threads (`264–307 MiB` peak RSS).
+### Zero-Knowledge WebAuthn Passkeys (`panzk-passkey`)
+Proves that a valid ES256 WebAuthn assertion for a public challenge and origin matches a committed credential key while hiding the public key, signature, authenticator data, and client data JSON:
+- **Native `Circle-P256` half (`dsig-circle-p256`):** Uses `v_2(p_256 + 1) = 96` over `C(F_{p_256})` for twin-coset DIF Circle-FFT, depth-9 zero-knowledge Quad-GKR for `e·G + r·Q - s·R = O` (complete projective formulas, canonical `< p_256`/`< n` range trees, no mod-`n` inversion), multiplicative 3-rep `GF(2^128)` `MacLink` (no Phase-2 commitment), and 1-round Interleaved Hiding Circle-BaseFold (`82.0 KB` `Everyday80` / `169.4–170.0 KB` `Standard128`).
+- **Unified `GF(2^64)` Binary Spine (default, `ZKP2`) or `panzk-voleith` (`ZKV2`):** The default spine commits wire-deduplicated Pancake glue, three SHA-256 compressions, and the `clientDataJSON` DFA inside one Frigo–shelat (`ePrint 2026/2770`) `ZK-Ligero(GF2^64)` Merkle tree (`rho = 1/8`), giving **`198.9–199.7 KB`** (`Everyday80`) and **`335.0–337.3 KB`** (`Standard128`) total proofs in **`514–599 ms`** (`264–307 MiB` RSS). VOLEitH mode pairs `everyday-80` (`tau = 16`), `qrom-s` (`tau = 22`), or `faest-128s` with `CircleEcdsaLinked`. Both halves commit `(qx, qy, e)` and three 128-bit masks concurrently, bind the binary commitment root into `Circle-P256`, and check three masked `GF(2^128)` MACs while rejecting profile downgrades, spliced halves, and codec malleability.
 
----
+### Post-Quantum `zkTLS` 1.3 & Collaborative VOLEitH (`panzk-zktls`, `panzk-voleith`, `panzk-xorand`)
+Proves TLS 1.3 `ChaCha20-Poly1305` HTTP/1.1 + JSON oracle price quotes under committed session keys while hiding `Authorization`/`Cookie`/`X-Api-Key` headers across three backends:
+- **`ZkSpine` (`PZKTLS01`):** `XorAndZkCo` + `WiringZk` over `GF(2^64)` `ZK-Ligero` (`142.1 KB` `Everyday80` / `205.7 KB` `Standard128` single-record; `190.0 KB` / `261.8 KB` bidirectional).
+- **`Word-Spine` (`WordAndZkCo` + `IntMul130`):** 64-bit word ChaCha20 + `GF(2^320)^*` `IntMul130` Poly1305 (collapsing `28,788` AND rows per Poly1305 block to `1` slot): **`142.7 KB`** `Everyday80` / **`192.5 KB`** `Standard128` in **`304–307 ms`** prove and **`102–118 ms`** verify (`176 B` record).
+- **`panzk-voleith` & 3-custodian collaborative VOLEitH (`collab.rs`):** `qrom-s` (`tau = 22`, `61,440` GGM leaves) proves/verifies single-record `zkTLS` in `310 ms / 297 ms`; `collab.rs` adds pair-seeded 3-custodian collaborative VOLEitH with identifiable abort before `Msg3` release to prevent selective-failure leakage.
 
-## Architecture & Components
-
-### 1. Zero-Knowledge WebAuthn Passkey Verifier (`panzk-passkey`)
-- **Dual-domain architecture (`dsig-v2 @ ba20799`):**
-  - **Native `Circle-P256` half (`dsig-circle-p256`):** exploits `p_256 + 1 = 2^96 * (2^160 - 2^128 + 2^96 + 1)` (`v_2(p_256 + 1) = 96`) to run twin-coset DIF Circle-FFT over `C(F_{p_256})`, a depth-9 Zero-Knowledge Quad-GKR circuit for `e*G + r*Q - s*R = O` (complete Renes–Costello–Batina projective formulas, canonical `< p_256` and `< n` binary trees, zero mod-`n` inversion), multiplicative sign-encoded 3-rep `GF(2^128)` `MacLink` (zero Phase-2 commitment), and 1-Round Interleaved Hiding Circle-BaseFold (`82.0 KB` `Everyday80`, `169.4–170.0 KB` `Standard128` QROM-128). This replaces `Fp61` limb emulation and the heuristic-FS `Ring71` tail on the passkey path.
-  - **Binary half (Unified `GF(2^64)` Binary Spine — default — or `panzk-voleith`):**
-    - Default (`ZkSpinePasskeyProof`, magic `ZKP2`): commits the wire-deduplicated Pancake glue, three SHA-256 compressions, and `clientDataJSON` DFA on `dsig-spine`'s single-tree `GF(2^64)` `ZK-Ligero` + Frigo–shelat (`ePrint 2026/2770`) Trace Bit-Packing PCS (strictly at unique decoding radius `rho = 1/8`), running `XorAndZkCo` + one batched linear/MAC coprocessor (`116.9–117.4 KB` `Everyday80`, `165.5–167.2 KB` `Standard128`).
-    - VOLEitH mode (`ZkPasskeyProof`, magic `ZKV2`): pairs `panzk-voleith` (`everyday-80` at `tau = 16`, `qrom-s` reverted to `tau = 22` with `61,440` GGM leaves, or `faest-128s`) with `CircleEcdsaLinked`.
-  - **Cross-domain binding & strict codec:** both halves commit the same 768 interface bits `(qx, qy, e)` and three 128-bit random masks concurrently, bind the binary commitment root into `Circle-P256` before squeezing a 40-byte (`320`-bit) `link_challenge`, and verify three one-time-padded `GF(2^128)` MACs (`panzk-passkey/mac/v2`). Verifiers enforce the expected security profile and reject profile downgrades, truncation, trailing bytes, spliced halves, and tampered MAC/GKR/PoW fields.
-
-### 2. Verified Pancake → `dsig-v2` Compiler & HOL4 `panSem.ot.art` Bridge (`lean/PanZk/Compile/`, `lean/PanZk/HolMeta/`, `articles/pancake/`, `panzk-prove`)
-- Compiles `panLang` and `crepLang` via `lowerPanToRegion` and `dsig-v2`'s `compileRegion` into canonical dCBOR descriptors (`16–512` rows, `11–270` gates, plus byte/nibble lookup tables on the word backend), supporting bounded loops (`Region.theta`), parameterized entries, acyclic internal calls (`CallInline`), subword memory (`LoadByte`/`StoreByte`/`Load32`/`Store32`), and `O(1)` Twist RAM ports (`TwistRam`).
-- `pan_sound_strong` establishes clean `panLang` execution and return/memory/clock agreement for programs passing the decidable `PanSafe` check.
-- `articles/pancake/ORDER` includes all 101 OpenTheory v6 articles (`min.ot.art.xz`, `bool.ot.art.xz`, and 99 upstream HOL4/CakeML articles), linked via `PanSemArticleBridge.lean` (`checkPanSemEvaluateExact`, `hol_linked_article_panSem_*`) and `CompilerBridge.lean`.
-- `panzk-prove` loads emitted descriptors under TurboSHAKE pins and runs native `< 1–6 ms` in-memory witness generation (`native_witness.rs`).
-
-### 3. Semantic zkVM (`panzk-zkvm`), Angelic Certificates, & Post-Quantum zkTLS 1.3 (`panzk-zktls`)
-- **General Lean-emitted `ProgramBundle` / `WiringSpec` & CakeML dual-target (`lean/PanZk/Zkvm/ProgramBundle.lean`, `crates/panzk-zkvm/src/bundle.rs`):** compiles `.sexp` `ZkvmProgram` definitions with `pub`/`sec` pins, `FStmt.ite`, dynamic Twist RAM, and `@sha256`/`@blake3` calls to `.wiring`, `.gates`, `.xorand`, and `.pnk`, checked bit-for-bit between CakeML `Target A` (`cake --pancake --target=x64`) and hiding `ZkSpine` `Target B` across both `Everyday80` (default) and `Standard128` (`QROM-128`).
-- **3-primitive zero-copy parser kit (`crates/panzk-zkvm/src/zero_copy_parser.rs`, `lean/PanZk/Zkvm/ZeroCopyParser.lean`):** `SliceView`, `BijectiveTlv`, and `ShoutDfa` for unaligned byte slicing, DER/dCBOR/TLS framing, and table-driven DFA validation.
+### General Lean-Emitted Semantic zkVM, Zero-Copy Parsers & CakeML Dual-Target (`panzk-zkvm`)
+- **General `.sexp` `ProgramBundle` & `WiringSpec` (`lean/PanZk/Zkvm/ProgramBundle.lean`, `panzk-zkvm-emit`, `crates/panzk-zkvm/src/bundle.rs`):** Any `.sexp` `ZkvmProgram` with `pub`/`sec` pins, `FStmt.ite` conditionals, dynamic Twist RAM, and `@sha256`/`@blake3` calls emits `.wiring`, `.gates` (verified `regionGatesBitFast`), `.xorand`, and `.pnk` directly from Lean (`program_run_eq_runF`, `wiringSpec_sound`, `wiringSpec_xorand_sound`), loaded generically by `CompiledZkvmProgram`.
+- **CakeML `Target A` ↔ `Target B` parity:** Verified bit-for-bit between native CakeML x64 compilation (`cake --pancake --target=x64` with `ffisha256`/`ffiblake3`) and hiding `ZkSpine` proving across `kv_commit_blake3`, `merkle_update_sha256`, and `slice_k4`.
+- **3-primitive zero-copy parser kit (`lean/PanZk/Zkvm/ZeroCopyParser.lean`, `crates/panzk-zkvm/src/zero_copy_parser.rs`):** `SliceView` (`O(1)` unaligned subword reads via 2 aligned `u64` words, with live `SliceViewGlue` ZK proofs), `BijectiveTlv` (ASN.1 DER, dCBOR, TLS 1.3 angelic skeleton with explicit extractor), and `ShoutDfa` (char-2 exact 1-hotness guard).
 - **Angelic `@witness` certificates (`lean/PanZk/Compile/AngelicCert.lean`, `crates/panzk-zkvm/src/angelic_cert.rs`):** `U256AddGlue`, `U256ModWitnessGlue`, `FarkasCertGlue`, and `MerkleVerifyGlue`.
-- **Post-quantum zkTLS 1.3 oracle price prover (`crates/panzk-zktls`):** proves TLS 1.3 `ChaCha20-Poly1305` HTTP/1.1 + JSON oracle price quotes while hiding `Authorization`/`Cookie`/`X-Api-Key` headers across three engines:
-  1. `ZkSpine` (`XorAndZkCo` + `WiringZk`, `PZKTLS01` receipts): `142.1 KB` `Everyday80` / `205.7 KB` `Standard128` single-record (`176 B`), and `190.0 KB` `Everyday80` / `261.8 KB` `Standard128` bidirectional (`128 B + 192 B`).
-  2. `Word-Spine` (`dsig-spine::word_ops::WordAndZkCo` 64-bit word ChaCha20 + `dsig-spine::intmul::IntMulZkCo` `GF(2^320)^*` `IntMul130` Poly1305, reducing each Poly1305 block from `28,788` AND rows to `1` `IntMul130` slot): `142.7 KB` `Everyday80` / `192.5 KB` `Standard128` (`304–307 ms` warm prove, `102–118 ms` verify on `176 B` record).
-  3. `panzk-voleith` (`everyday-80` `tau=16`, `qrom-s` `tau=22`, `faest-128s` `tau=11`) plus pair-seeded 3-custodian collaborative VOLEitH (`crates/panzk-voleith/src/collab.rs`, closing selective-failure abort leaks via duplicate-pair checks and witness-independent `GF(2^320)` sacrifice).
 
----
+### Verified Pancake Compiler & Concrete HOL4 `panSem.ot.art` Bridge (`lean/PanZk/`, `articles/pancake/`, `panzk-prove`)
+Lowers `panLang` and `crepLang` (`lowerPanToRegion`) to canonical dCBOR `dsig-v2` descriptors supporting bounded loops (`Region.theta`), parameterized entries, acyclic calls (`CallInline`), subword memory, and `O(1)` Twist RAM; `pan_sound_strong` establishes clean execution and return/memory/clock agreement for programs passing the decidable `PanSafe` check. `articles/pancake/ORDER` bundles all **101** OpenTheory v6 articles (`min.ot.art.xz`, `bool.ot.art.xz`, and 99 upstream HOL4/CakeML articles), linked directly to `panSem.ot.art.xz` export `[139]` via `PanSemArticleBridge.lean` (`checkPanSemEvaluateExact`, `panzk-art --check-port`, `hol_linked_article_panSem_*`) and `CompilerBridge.lean`. `panzk-prove` loads descriptors under TurboSHAKE pins with `< 1–6 ms` native witness generation (`native_witness.rs`).
 
-## Measured Benchmarks (Linux AMD EPYC-Milan, 32 threads, `--release`, `target-cpu=native`)
+## Measured Benchmarks
 
-### Zero-Knowledge WebAuthn Passkey (`132 B` `valid` vector)
+Measured on 32-core AMD EPYC Milan (`--release`, `target-cpu=native`); full tables in [`docs/PASSKEY.md`](docs/PASSKEY.md) and [`docs/SEMANTIC_ZKVM.md`](docs/SEMANTIC_ZKVM.md).
 
-| Build / Backend | Profile | Binary Half (B) | P-256 Half (B) | Total Proof (B) | Warm Prove | Verify | Peak RSS (MiB) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Legacy `Fp61` staggered WHIR (`403de4d`) | `qrom-s` (`QROM-128`) | 323,409 | 787,100–787,420 | 1,110,557–1,110,877 | 10.58–11.12 s | 492–503 ms | 1,670 |
-| Legacy `Fp61` WHIR+`Ring71` (`0e813d5`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
-| **Unified Binary Spine + `Circle-P256`** | **`Everyday80` (default)** | **116,898–117,442** | **81,965–82,221** | **198,920–199,720** | **513.6 ms** | **129.5 ms** | **264** |
-| **Unified Binary Spine + `Circle-P256`** | **`Standard128` (`QROM-128`)** | **165,540–167,240** | **169,405–170,005** | **335,002–337,302** | **599.0 ms** | **191.7–197.7 ms** | **307** |
-| `panzk-voleith` + `Circle-P256` | `everyday-80` (`tau=16`) | 223,015 | 81,549–82,029 | 304,616–305,096 | 171.1 ms | 122.8–167.2 ms | 197 |
-| `panzk-voleith` + `Circle-P256` | `qrom-s` (`tau=22`, `QROM-128`) | 308,435 | 169,505–169,755 | 477,992–478,242 | 455.3 ms | 222.1–250.5 ms | 285 |
-| `panzk-voleith` + `Circle-P256` | `faest-128s` (classical) | 151,341 | 81,805–82,541 | 233,198–233,934 | 188.0 ms | 141.5–154.5 ms | 191 |
+| Workload & Backend | Profile | Proof Size | Warm Prove | Verify | Peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| WebAuthn passkey: Binary Spine + `Circle-P256` | `Everyday80` (default) | **`198.9–199.7 KB`** (`117 + 82 KB`) | **`513.6 ms`** | **`129.5 ms`** | `264 MiB` |
+| WebAuthn passkey: Binary Spine + `Circle-P256` | `Standard128` (`QROM-128`) | **`335.0–337.3 KB`** (`166 + 170 KB`) | **`599.0 ms`** | **`191.7–197.7 ms`** | `307 MiB` |
+| WebAuthn passkey: `panzk-voleith` + `Circle-P256` | `everyday-80` / `qrom-s` (`tau=22`) | **`304.6 KB`** / **`478.0 KB`** | **`171.1 ms`** / **`455.3 ms`** | **`122.8–167.2`** / **`222.1–250.5 ms`** | `197` / `285 MiB` |
+| WebAuthn passkey: `panzk-voleith` + `Circle-P256` | `faest-128s` (classical) | **`233.2–233.9 KB`** | **`188.0 ms`** | **`141.5–154.5 ms`** | `191 MiB` |
+| `panzk-zktls` single-record (`176 B`, `ZkSpine`) | `Everyday80` / `Standard128` | **`142.1 KB`** / **`205.7 KB`** | **`564.6 ms`** / **`560.1 ms`** | **`120.8 ms`** / **`121.2 ms`** | — |
+| `panzk-zktls` single-record (`176 B`, `Word-Spine`) | `Everyday80` / `Standard128` | **`142.7 KB`** / **`192.5 KB`** | **`304.1 ms`** / **`306.6 ms`** | **`101.7 ms`** / **`118.1 ms`** | — |
+| `panzk-zktls` bidirectional (`128 + 192 B`, `ZkSpine`) | `Everyday80` / `Standard128` | **`190.0 KB`** / **`261.8 KB`** | **`869.6 ms`** / **`874.5 ms`** | **`206.1 ms`** / **`201.4 ms`** | — |
+| `panzk-zktls` `panzk-voleith` (`qrom-s`, `tau=22`) | Single / Bidirectional | — | **`310.4 ms`** / **`498.5 ms`** | **`296.5 ms`** / **`498.4 ms`** | — |
+| `panzk-zkvm` `sliceK` (`k = 4`, `32 B`, `ZkSpine`) | `Everyday80` / `Standard128` | **`130.3 KB`** / **`215.0 KB`** | **`341.3 ms`** / **`324.4 ms`** | **`81.5 ms`** / **`78.9 ms`** | `146 MiB` |
 
-Standalone `dsig-circle-p256` ECDSA (without `MacLink`): `69,843 B` (`68.2 KiB`, `123.3 ms` prove / `25.7 ms` verify) at `Everyday80`, and `130,929 B` (`127.9 KiB`, `193.9 ms` prove / `47.5 ms` verify) at `Standard128` (`QROM-128`), `124 MiB` peak RSS. Full details in [`docs/PASSKEY.md`](docs/PASSKEY.md).
+Standalone `dsig-circle-p256` ECDSA (no `MacLink`) measures `69,843 B` (`123.3 ms` prove / `25.7 ms` verify) at `Everyday80` and `130,929 B` (`193.9 ms` / `47.5 ms`) at `Standard128` (`124 MiB` RSS) on the same host. Lean 4 proofs in [`lean/PanZk/`](lean/PanZk/) cover Pancake compiler soundness, `ProgramBundle`/`WiringSpec`, `ZeroCopyParser`, `AngelicCert`, `PanSemArticleBridge`/`CompilerBridge`, WebAuthn passkey composition, `sha256_xorand_sound`, and OpenTheory kernel soundness.
 
-### Post-Quantum `zkTLS` 1.3 (`panzk-zktls`) & `panzk-zkvm` `sliceK`
-Full tables in [`docs/SEMANTIC_ZKVM.md`](docs/SEMANTIC_ZKVM.md):
-- **`panzk-zktls` single-record (`176 B`):** `ZkSpine` `Everyday80` **`142,134 B`** (`564.6 ms` prove / `120.8 ms` verify) and `Standard128` **`205,746 B`** (`560.1 ms` / `121.2 ms`); `Word-Spine` (`WordAndZkCo` ChaCha20 + `IntMul130` Poly1305) `Everyday80` **`142,683 B`** (`304.1 ms` / `101.7 ms`) and `Standard128` **`192,525 B`** (`306.6 ms` / `118.1 ms`); `panzk-voleith` `qrom-s` (`tau = 22`) **`310.4 ms` prove / `296.5 ms` verify** (down from `4,322 ms` / `4,190 ms` at `tau = 14`).
-- **`panzk-zktls` bidirectional (`128 B` req + `192 B` resp):** `ZkSpine` `Everyday80` **`189,994 B`** (`869.6 ms` / `206.1 ms`) and `Standard128` **`261,838 B`** (`874.5 ms` / `201.4 ms`); `panzk-voleith` `qrom-s` (`tau = 22`) **`498.5 ms` prove / `498.4 ms` verify** (down from `7,038 ms` / `6,952 ms`).
-- **`panzk-zkvm` `sliceK` (`k = 4`, `32 B`):** `ZkSpine` `Everyday80` **`130,282 B`** (`341.3 ms` prove / `81.5 ms` verify, `146 MiB` RSS) and `Standard128` **`214,964 B`** (`324.4 ms` / `78.9 ms`), down from `1,048,690 B` / `1,179 ms` / `716 ms`.
-
----
-
-## Quick Start
+## Run Locally
 
 ```sh
 # 1. Build & benchmark WebAuthn passkeys (Unified Binary Spine + Circle-P256, Everyday80 & Standard128)
-RUSTFLAGS='-C target-cpu=native' cargo build --locked --release -p panzk-passkey --example zk_passkey
-DSIG_THREADS=32 target/release/examples/zk_passkey valid everyday80 2
-DSIG_THREADS=32 target/release/examples/zk_passkey valid standard128 2
+RUSTFLAGS='-C target-cpu=native' cargo build --locked --release -p panzk-passkey --example zk_passkey && target/release/examples/zk_passkey valid everyday80 2 && target/release/examples/zk_passkey valid standard128 2
 
-# 2. Run passkey hiding, twin-signature replay & tamper tests
+# 2. Run passkey hiding, twin-signature replay & splice-tamper tests
 cargo test --release -p panzk-passkey --test hiding
 
-# 3. Run zkTLS, collaborative VOLEitH, zkVM & Pancake descriptor tests
+# 3. Run zkTLS, collaborative VOLEitH, zkVM & compiled Pancake descriptor tests
 cargo test --release -p panzk-zktls && cargo test --release -p panzk-voleith --test collab && cargo test --release -p panzk-zkvm && cargo test --release -p panzk-prove --test examples
 ```
 
-*(To check Lean-emitted Pancake artifacts: `cd lean && lake build panzk-emit && .lake/build/bin/panzk-emit --check ../crates/panzk-prove/artifacts ../vectors/crep.sexp ../programs/*.sexp`.)*
-
----
-
-## Assumptions & Scope
-
-1. **Security tiers:** `Everyday80` targets `>= 80`-bit QROM (`[CDHZ25]` at `t = 2^40`) and `>= 128`-bit classical ROM (`32 B` digests); `Standard128` targets `128`-bit `[CDHZ25]` QROM at `t = 2^64` (`50 B` digests). `dsig-v2`'s `lean/Dsig/Crypto/CircleP256.lean` binds deployed `Everyday80` and `Standard128` `Circle-BaseFold` parameters directly into `[BCIKS20]` Thm 1.5 + `[CDHZ25]` reduction theorems (pinned verbatim by `dsig-circle-p256/tests/lean_concrete_security.rs`) and extracts `(extractR, extractS)` explicitly for `ecdsaP256Verify`.
-2. **HOL4 `panSem` carrier model & upstream `.otd` axioms:** `PanSemArticleBridge` and `CompilerBridge` eliminate `PanEvaluateEquations` from exact AST/type checks on `panSem.ot.art.xz` export `[139]`, parameterized over the structural `PanSemArticleModel` carrier mapping and the 148 distinct residual upstream `.otd` axioms.
-3. **Standalone `panzk-zktls` HTTP/JSON wiring:** general `.sexp` `ProgramBundle` / `WiringSpec` emission covers `panzk-zkvm` programs; `panzk-zktls`'s standalone HTTP/JSON wiring (`spine_wiring_for`) and legacy `System::wiring` remain authored and tested in Rust.
-4. **Rust verifier extraction boundary:** mechanized soundness in `PanZk` and `Dsig` covers compiler lowering, `Circle-P256` group/extraction/schedule bounds, `MacLink`, and protocol RBR/QROM envelopes; full machine-checked extraction from Rust byte-level verifiers to `Sat` remains open (`docs/SEMANTIC_ZKVM.md` §7/§9).
-5. **Subset limits:** Pancake loops are statically unrolled to a bound; `PanSafe` excludes globals and shared memory. `panzk-passkey` supports ES256 keys, 37-byte authenticator data, and `1 <= prefix_len < cdj_len <= 256` (no WebAuthn extensions or cross-origin assertions).
-
----
+To verify Lean-emitted Pancake artifacts byte-for-byte: `(cd lean && lake build panzk-emit && .lake/build/bin/panzk-emit --check ../crates/panzk-prove/artifacts ../vectors/crep.sexp ../programs/*.sexp)`.
 
 ## Workspace Map
 
 | Path | Role |
 | --- | --- |
-| `crates/panzk-passkey` | ZK WebAuthn ES256 passkey prover/verifier (`Circle-P256` + unified `GF(2^64)` Binary Spine / VOLEitH; `199 KB` `Everyday80`, `335 KB` `Standard128`) |
-| `crates/panzk-zktls` | PQ zkTLS 1.3 (`ChaCha20-Poly1305` + `BLAKE3`) HTTP/JSON oracle price prover (`ZkSpine`, `Word-Spine` `IntMul130`, and `panzk-voleith`) |
-| `crates/panzk-zkvm` | Semantic zkVM vertical slice, `ProgramBundle`, `app_glue`, zero-copy parser kit, `angelic_cert`, and CakeML dual-target |
-| `crates/panzk-prove` | Pin-checked loader and native witness executor for Lean-emitted Pancake descriptors on `dsig-piop` |
-| `crates/panzk-xorand`, `crates/panzk-voleith` | `GF(2)` SHA-256 / BLAKE3 / ChaCha20-Poly1305 circuits, `tau = 22` VOLE-in-the-head Quicksilver prover, and pair-seeded 3-custodian collaborative VOLEitH |
-| `lean/PanZk/` | Verified `panLang`/`crepLang` compiler, `AngelicCert`, `Passkey/`, `Zkvm/`, `OpenTheory/`, and `HolMeta/` (`CompilerBridge`) |
-| `docs/PASSKEY.md`, `docs/SEMANTIC_ZKVM.md`, `docs/VOLEITH.md` | Benchmarks, protocol details, and verification boundaries |
+| `crates/panzk-passkey/` | Zero-knowledge WebAuthn ES256 passkey prover/verifier (`Circle-P256` + unified `GF(2^64)` Binary Spine / VOLEitH) |
+| `crates/panzk-zktls/` | Post-quantum zkTLS 1.3 (`ChaCha20-Poly1305` + `BLAKE3`) HTTP/JSON oracle price prover (`ZkSpine`, `Word-Spine`, `panzk-voleith`) |
+| `crates/panzk-zkvm/` | Semantic zkVM `ProgramBundle`/`WiringSpec`, `zero_copy_parser`, `app_glue`, `angelic_cert`, and CakeML `Target A`/`Target B` harness |
+| `crates/panzk-prove/` | Pin-checked loader and native witness executor for Lean-emitted Pancake descriptors on `dsig-piop` |
+| `crates/panzk-xorand/`, `crates/panzk-voleith/` | `GF(2)` SHA-256 / BLAKE3 / ChaCha20-Poly1305 circuits, `tau = 22` VOLEitH Quicksilver prover, and 3-custodian `collab.rs` |
+| `lean/PanZk/`, `articles/pancake/` | Verified Pancake compiler, `ProgramBundle`, `ZeroCopyParser`, `AngelicCert`, `Passkey/`, `OpenTheory/`, `HolMeta/` (`PanSemArticleBridge`), and 101 OpenTheory articles |
+| `docs/` | GitHub Pages overview (`docs/index.html`), `PASSKEY.md`, `SEMANTIC_ZKVM.md`, and `VOLEITH.md` |
 
----
+## Assumptions & Scope
 
-## Constellation
+- **Security tiers:** `Everyday80` targets `>= 80`-bit `[CDHZ25]` QROM at `t = 2^40` and `>= 128`-bit classical ROM (`32 B` Merkle digests); `Standard128` targets `128`-bit `[CDHZ25]` QROM at `t = 2^64` (`50 B` digests). `dsig-v2`'s `CircleP256.lean` pins deployed `Circle-BaseFold` parameters directly into `[BCIKS20]` Thm 1.5 + `[CDHZ25]` theorems and explicit `(extractR, extractS)` extractors.
+- **HOL4 `panSem` carrier model & upstream `.otd` axioms:** `PanSemArticleBridge` and `CompilerBridge` eliminate `PanEvaluateEquations` from exact AST/type checks on `panSem.ot.art.xz` export `[139]`, parameterized over the structural `PanSemArticleModel` carrier mapping and the `148` distinct residual upstream `.otd` axioms (`INFINITY_AX`, `prog_size`, `shape_size`, `exp_size`, etc.).
+- **Standalone `panzk-zktls` HTTP/JSON wiring:** General `.sexp` `ProgramBundle`/`WiringSpec` emission covers `panzk-zkvm` programs; `panzk-zktls`'s standalone HTTP/JSON wiring (`spine_wiring_for`) and legacy `System::wiring` remain authored and tested in Rust.
+- **Rust verifier extraction boundary:** Mechanized proofs in `PanZk` and `Dsig` cover compiler lowering, `Circle-P256` extraction/schedule bounds, `MacLink`, and protocol RBR/QROM envelopes; end-to-end extraction from byte-level Rust verifiers to `Sat` remains open ([`docs/SEMANTIC_ZKVM.md`](docs/SEMANTIC_ZKVM.md)).
+- **Language & passkey subsets:** Pancake loops unroll statically to a bound and `PanSafe` excludes globals and shared memory. `panzk-passkey` covers ES256 keys, 37-byte authenticator data, and `1 <= prefix_len < cdj_len <= 256` (no WebAuthn extensions or cross-origin assertions).
+
+## Sibling Repositories
 
 | Repository | Role | Live Page |
 | --- | --- | --- |
-| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential inference marketplace, Dark FBA (`FBA1`) & `PTJ1` single-column fraud court | [Explorer](https://emberian.github.io/dreggference/) |
-| [**`hfhss`**](https://github.com/emberian/hfhss) | Dark-PoUW blind encrypted inference, `Ext2` 3PC, smudging-free threshold decrypt & `1,072 B` `ErasureReceipt`s | [Live Verifier](https://emberian.github.io/hfhss/) |
-| [**`llama-dark-pouw`**](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw) | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE & `LPN-PoUW` over 27B ternary models | — |
-| [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Lean-emitted ZK coprocessors, `Circle-P256`, unified `GF(2^64)` binary spine & Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |
-| **`panzk`** *(this repo)* | Pancake semantic zkVM, ZK WebAuthn passkeys & PQ zkTLS 1.3 oracle receipts | [Overview](https://emberian.github.io/panzk/) |
-| [**`qsag`**](https://github.com/emberian/qsag) | PQ threshold signing (`Cut-the-Hash`), `< 4.1 ms` Beam aggregation (`Hem` / `QSAGIVC2`) & 19-chain migration | [Overview](https://emberian.github.io/qsag/) |
-| [**`keygate`**](https://github.com/emberian/keygate) | Non-possession credential broker, isolated Solana signing with spend/allowlist caps & `< 30 ms` PQ guardrails | — |
+| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential AI inference channels (DRGCHN01) & PTJ1 single-column fraud court | [Explorer](https://emberian.github.io/dreggference/) |
+| [**`hfhss`**](https://github.com/emberian/hfhss) | `StreamReinsPIRe-PTQ1`, `Dark-PoUW` / `LPN-PoUW`, `Ext2` 3PC, VDPF splines, `C127` GLU, and `ErasureReceipt`s | [Live Verifier](https://emberian.github.io/hfhss/) |
+| [**`llama-dark-pouw`**](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw) | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE, `LPN-PoUW`, and zero-custodian RLWE over 27B ternary models | — |
+| [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Native `Circle-P256`, `GF(2^64)` binary spine, `WRegion`/Law #1 coprocessors, `Radix8-Ajtai`/`TTRP-PikkuFold`, and Shielded Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |
+| **`panzk`** *(this repo)* | Pancake semantic zkVM, `Circle-P256` + `GF(2^64)` passkeys, `zkTLS` receipts, and zero-copy parsers | [Overview](https://emberian.github.io/panzk/) |
+| [**`qsag`**](https://github.com/emberian/qsag) | Native `sol_keccak256` Solana PQ treasury, `Cut-the-Hash` signing, Beam `Hem` / `QSAGIVC2`, and 19-chain migration | [Overview](https://emberian.github.io/qsag/) |
+| [**`keygate`**](https://github.com/emberian/keygate) | Non-possession credential broker, policy-gated Solana & channel signing, and PQ output guardrails | — |
+| [**`zkml-research`**](https://github.com/emberian/zkml-research) | Open research notes, measurements, and verdicts on verifiable ML and encrypted inference | [Index](https://emberian.github.io/zkml-research/) |
+| [**`aikwua`**](https://github.com/emberian/aikwua) | Survey and hiding PQ telemetry-chain proof demo for verifying AI datacenter compute | — |
+
+## License
+
+Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT).
