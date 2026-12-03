@@ -493,11 +493,13 @@ pub(crate) fn powers_alpha(alpha: BinExt) -> [BinExt; 320] {
 }
 
 /// Apply the `F_2`-linear map `phi_alpha : E -> E` (`gamma_k -> alpha^k`) via 40 byte LUTs.
-pub(crate) struct PhiLut([[BinExt; 256]; 40]);
+/// Heap-allocated: 400 KiB is too large for the 1 MiB stack a `wasm32` module starts with.
+pub(crate) struct PhiLut(Box<[[BinExt; 256]; 40]>);
 
 impl PhiLut {
     pub(crate) fn new(pows: &[BinExt; 320]) -> Self {
-        let mut lut = [[BinExt::ZERO; 256]; 40];
+        let mut lut: Box<[[BinExt; 256]; 40]> =
+            vec![[BinExt::ZERO; 256]; 40].into_boxed_slice().try_into().expect("40 rows");
         for b in 0..40 {
             for m in 1usize..256 {
                 let bit = m.trailing_zeros() as usize;

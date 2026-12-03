@@ -16,6 +16,10 @@ mod imp {
     pub fn threads() -> usize {
         static N: OnceLock<usize> = OnceLock::new();
         *N.get_or_init(|| {
+            // `wasm32` has no OS threads: every call site takes its sequential path.
+            if cfg!(target_arch = "wasm32") {
+                return 1;
+            }
             std::env::var("DSIG_THREADS")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
