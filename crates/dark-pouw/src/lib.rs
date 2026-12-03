@@ -21,6 +21,10 @@
 //!     (`zero_custodian_pouw`).
 //!   - Two or three bilinear GLU blocks per client round trip on one server, certified exact over the integers
 //!     (`c127_glu_leapfrog`).
+//!   - Table lookups on encrypted activations with a server and a weightless non-colluding helper: blinded scalar
+//!     decryption and one negacyclic monomial product, no blind rotation (`half_server_fhe`).
+//!   - An authenticated vault for quantized KV prefixes and recurrent state, and the exact two-segment softmax
+//!     merge (`kv_prefix_vault`).
 
 pub mod barrett;
 pub mod bonsai_ternary_pouw;
@@ -42,7 +46,9 @@ pub mod compact_mlwe;
 pub mod crt;
 pub mod field;
 pub mod gemm;
+pub mod half_server_fhe;
 pub mod keccak_x4;
+pub mod kv_prefix_vault;
 pub mod limb_gemm;
 pub mod lpn_digits;
 pub mod lpn_mask;
