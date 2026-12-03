@@ -1,0 +1,220 @@
+{
+  "fleet": {
+    "byzantine": 0.1,
+    "devices": 48,
+    "droplets_per_call": 4,
+    "loss": 0.25,
+    "ramp_t": 2
+  },
+  "programs": {
+    "biometric_batch_search_dead_drop": {
+      "batch": 8,
+      "embedding_dim": 256,
+      "gallery": 1536,
+      "identities_matched": 8,
+      "pir_pickups": 16,
+      "pir_seconds": 0.000159583,
+      "search_seconds": 0.055234083,
+      "spray": {
+        "bad_answers_caught": 42,
+        "honest_devices_blamed": 0,
+        "max_coded_strip_bytes": 65536,
+        "projections": 1,
+        "return_over_clear": 2.1328125,
+        "signed_return_bytes": 157248,
+        "upload_bytes": 589824
+      }
+    },
+    "mlp_classifier_chain": {
+      "barriers": 3,
+      "clear_seconds": 0.0000435,
+      "contractions": 2,
+      "exact_match_all_nodes": true,
+      "losses": [],
+      "spray": {
+        "bad_answers_caught": 61,
+        "honest_devices_blamed": 0,
+        "max_coded_strip_bytes": 4096,
+        "projections": 2,
+        "return_over_clear": 15.75,
+        "signed_return_bytes": 72576,
+        "upload_bytes": 393216
+      },
+      "sprayed_seconds": 0.04077675,
+      "steps": 1
+    },
+    "pde_stencil_2d": {
+      "barriers": 4,
+      "clear_seconds": 0.000091334,
+      "contractions": 4,
+      "exact_match_all_nodes": true,
+      "losses": [],
+      "spray": {
+        "bad_answers_caught": 98,
+        "honest_devices_blamed": 0,
+        "max_coded_strip_bytes": 3456,
+        "projections": 4,
+        "return_over_clear": 8.25,
+        "signed_return_bytes": 114048,
+        "upload_bytes": 663552
+      },
+      "sprayed_seconds": 0.063778959,
+      "steps": 1
+    },
+    "private_lora_forward_vjp_sgd": {
+      "barriers": 3,
+      "clear_seconds": 0.000503334,
+      "contractions": 2,
+      "exact_match_all_nodes": true,
+      "losses": [
+        191.34217834472656,
+        141.29872131347656,
+        93.17491149902344,
+        47.98451232910156,
+        18.341293334960938,
+        7.08551025390625
+      ],
+      "spray": {
+        "bad_answers_caught": 363,
+        "honest_devices_blamed": 0,
+        "max_coded_strip_bytes": 4096,
+        "projections": 12,
+        "return_over_clear": 9.84375,
+        "signed_return_bytes": 483840,
+        "upload_bytes": 2359296
+      },
+      "sprayed_seconds": 0.241361667,
+      "steps": 6
+    },
+    "tiny_llm_30_layer_sprayed_qa": {
+      "model": "HuggingFaceTB/SmolLM2-135M-Instruct",
+      "quant": "int6 weights / int8 activations, per-column scales",
+      "runs": [
+        {
+          "clear_ids": [
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            7042,
+            30
+          ],
+          "clear_seconds": 0.333177917,
+          "clear_text": "The capital of France is Paris.",
+          "prompt": "What is the capital of France? Answer in one short sentence.",
+          "sprayed_ids": [
+            504,
+            3575,
+            282,
+            4649,
+            314,
+            7042,
+            30
+          ],
+          "sprayed_seconds": 175.053348541,
+          "sprayed_text": "The capital of France is Paris.",
+          "token_for_token_equal": true
+        },
+        {
+          "clear_ids": [
+            504,
+            1230,
+            282,
+            412,
+            506,
+            281,
+            253,
+            35199,
+            314,
+            216,
+            34,
+            30
+          ],
+          "clear_seconds": 0.354385667,
+          "clear_text": "The number of r's in a strawberry is 2.",
+          "prompt": "How many r's are in strawberry?",
+          "sprayed_ids": [
+            504,
+            1230,
+            282,
+            412,
+            506,
+            281,
+            253,
+            35199,
+            314,
+            216,
+            34,
+            30
+          ],
+          "sprayed_seconds": 168.110157375,
+          "sprayed_text": "The number of r's in a strawberry is 2.",
+          "token_for_token_equal": true
+        }
+      ],
+      "spray": {
+        "bad_answers_caught": 393923,
+        "honest_devices_blamed": 0,
+        "max_coded_strip_bytes": 147456,
+        "projections": 21000,
+        "return_over_clear": 2.8125,
+        "signed_return_bytes": 874800000,
+        "upload_bytes": 14376960000
+      },
+      "strip_table": [
+        {
+          "bytes_per_layer": 331776,
+          "layers": 30,
+          "max_strip_bytes": 179712,
+          "proj": "q_proj",
+          "strips_per_layer": 2
+        },
+        {
+          "bytes_per_layer": 110592,
+          "layers": 30,
+          "max_strip_bytes": 110592,
+          "proj": "k_proj",
+          "strips_per_layer": 1
+        },
+        {
+          "bytes_per_layer": 110592,
+          "layers": 30,
+          "max_strip_bytes": 110592,
+          "proj": "v_proj",
+          "strips_per_layer": 1
+        },
+        {
+          "bytes_per_layer": 331776,
+          "layers": 30,
+          "max_strip_bytes": 179712,
+          "proj": "o_proj",
+          "strips_per_layer": 2
+        },
+        {
+          "bytes_per_layer": 884736,
+          "layers": 30,
+          "max_strip_bytes": 179712,
+          "proj": "gate_proj",
+          "strips_per_layer": 5
+        },
+        {
+          "bytes_per_layer": 884736,
+          "layers": 30,
+          "max_strip_bytes": 179712,
+          "proj": "up_proj",
+          "strips_per_layer": 5
+        },
+        {
+          "bytes_per_layer": 884736,
+          "layers": 30,
+          "max_strip_bytes": 179712,
+          "proj": "down_proj",
+          "strips_per_layer": 5
+        }
+      ]
+    }
+  },
+  "protocol": "DRGBRTH1",
+  "security_tier": "Everyday80"
+}

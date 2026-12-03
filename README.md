@@ -1,0 +1,138 @@
+# Dragon's Breath: Tensor Droplet Computing
+
+Dragon's Breath lets a client hand a private tensor to a crowd of unreliable devices, have them do the
+heavy linear algebra, and get back the exact answer. The devices are phones, browser tabs, Raspberry
+Pis, laptops and homelab GPUs. Some are slow, some vanish, and some lie. The client only needs the
+public weights to be public and a few percent of the work to stay at home.
+
+Everything is arithmetic over the Mersenne field `M31 = 2^31 - 1`, so results are exact integers, not
+approximations. The wire protocol is called `DRGBRTH1`, and it has three steps:
+
+- **spray**: the private rows become masked *droplets*.
+- **catalyze**: a device multiplies a droplet by the public weight (one plain matrix product).
+- **ignite**: the client filters bad answers, peels the droplets, and unmasks the product.
+
+Try it in the browser: the Studio in `docs/index.html` runs the real protocol compiled to WebAssembly.
+
+## How it works
+
+A product `Y = X W` is split along two axes.
+
+- **Rows (privacy).** `X` is mixed with `T` uniform mask rows through a Cauchy/MDS ramp, then expanded
+  into rateless LT droplets. Any `T` droplets reveal nothing about `X` (unconditional, zero bits). On top
+  of the ramp every droplet carries a Dual-LPN mask from a Repeat-Accumulate-Accumulate generator
+  (`q = Ramp(X, R) + G^T e`), so a collusion above `T` still faces an LPN instance.
+- **Columns (memory and bandwidth).** The public weight is cut along its output columns into strips and
+  coded with a Reed–Solomon fountain. A device holds **one** strip and returns **only that strip's
+  columns**, so the return wire is about 1.5× the clear result instead of the ~30× of splitting the inner
+  dimension. Inner-K sub-sharding remains available for single-row, very-low-RAM devices.
+
+Before a response reaches the peeler it passes a secret-free spark check (Freivalds-style probes against
+a public weight hint, about 3 µs per check on a 576×1536 weight). Reed–Solomon decoding
+(Berlekamp–Massey plus erasure interpolation) corrects wrong answers and a `SlashCert` pinpoints the bad
+column; it is the evidence the `PTJ1` single-column fraud court consumes.
+
+## Security presets
+
+| | `Everyday80` (default) | `Standard128` |
+|---|---|---|
+| Prange ISD, post-quantum | 80.9 bits | 128.2 bits |
+| Prange ISD, classical | 141.6 bits | 236.0 bits |
+| RAA noise weight (inner dim 576, code length 2304) | 73 | 116 |
+| Collusion up to `T` droplets | 0 bits leaked | 0 bits leaked |
+| Lightest RAA word found / GV floor | 2297 / 1664 | 2297 / 1664 |
+
+The preset weights are derived by a search over the ISD cost model, and the tests check that one weight
+lower misses the target at inner dimensions 576, 1536 and 4096. LPN hardness is an assumption. The
+cost model covers Prange only, and the RAA minimum distance is a measured upper bound, not a proof.
+`TestFast` parameters exist for tests only.
+
+## Results
+
+Run from this repository with `cargo run --release -p dragons-breath-condenser --bin dragon_bench`
+(output in `validation/results/dragons_breath_benchmarks.json`). The fleet has 48 simulated devices,
+25% stragglers and 10% Byzantine poisoners, at `Everyday80`.
+
+| Program | Result |
+|---|---|
+| SmolLM2-135M-Instruct, 30 layers, 210 sprayed projections per token | both prompts match the cleartext quantized model token for token; 393,923 poisoned answers caught, 0 honest devices blamed |
+| Private LoRA forward, VJP and 6 SGD steps | every node equal to the clear run |
+| 2D PDE stencil, 4 steps | every node equal to the clear run |
+| Biometric batch search plus dead-drop PIR pickup | 8 of 8 identities matched, all pickups correct |
+
+Return wire (signed, all droplets) was 2.8× the clear response for the language model and 2.1× for
+the biometric search. Largest coded strip: 147 KB.
+
+`dragon_chat` answers `What is the capital of France? Answer in one short sentence.` with "The capital
+of France is Paris." The quantized model answers `How many r's are in strawberry?` with "2", which is
+wrong (the answer is 3); the sprayed run reproduces exactly that text. Sprayed generation costs about
+3 s per token here because the whole fleet is simulated on one thread; the clear run takes 10 ms.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `crates/dragons-breath-core` | `#![no_std]` + `alloc`: field, `spray`, `column_fountain`, `grid`, `engine`, RAA hint, security tiers, `twisted_pauli`, `cohomology`, `positive_cryptanalysis` |
+| `crates/dragons-breath-condenser` | `TensorProgram` DAG with VJP and fixed-point rescaling, TEE triad verifier, dead-drop PIR, SmolLM2 runner, PTQ1_0 GGUF loader, `dragon_chat`, `dragon_bench` |
+| `crates/dragons-breath-wasm` | WebAssembly exports behind the Studio (`docs/dragons_breath.wasm`) |
+| `lean/` | Lean 4.36 proofs, no external dependencies |
+
+**Condenser.** Outsourced contractions are interleaved with barriers (`RmsNorm`, `SiLU`, `GelU`,
+`Softmax`, `RoPE`, `Clip`, `SgdUpdate`) that rescale the fixed-point accumulators. A static bound check
+rejects any program whose accumulators could wrap modulo `M31`. The TEE triad verifies AMD SEV-SNP
+(1184-byte report), Intel TDX (v4 quote) and AWS Nitro (`COSE_Sign1`, ES384) against pinned keys and
+measurements and requires three distinct vendors, so the seed stays private if any two vendors are
+compromised. Vendor certificate chains are not walked; keys are pinned directly. The dead drop is a
+content-addressed epoch board with two-server XOR PIR and a single-server LWE PIR.
+
+**Experimental, non-LWE.** `twisted_pauli` is the symplectic 2-cocycle Weyl–Pauli algebra with a fast
+Walsh product and a silent 128×128 matrix-triple PCG. An executable attack recovers the secret in the
+untwisted abelian control, and the twisted algebra has center dimension 1. The PCG's hardness is an
+assumption, and weak keys (supports with all-zero `a` parts) are documented. `cohomology` is a 2D
+cochain complex with `d1 ∘ d0 = 0`, gauge cancellation on closed cycles and local triangle checks.
+
+**Model weights.** `dragon_chat` downloads SmolLM2-135M-Instruct (Apache-2.0) into
+`~/.cache/dragons-breath/` on first use. Model files are never part of the repository. The PTQ1_0
+loader (28 bytes per 128 weights) was checked against a real PTQ1_0 layer with zero mismatches; point
+`DRAGONS_BREATH_PTQ1_GGUF` at a file to repeat that test.
+
+## Proofs
+
+`cd lean && lake build` builds in about ten seconds with no dependencies: no `sorry`, no `native_decide`,
+and only the standard axioms (`propext`, `Classical.choice`, `Quot.sound`), listed per theorem in
+`DragonsBreath/Axioms.lean`.
+
+- `DropletSwarm`: `T`-collusion bijection privacy, exact unmasking, unique bounded-distance decoding,
+  `SlashCert` soundness, instantiated at `M31`.
+- `TwistedPauli`: cocycle identity, non-commutation obstruction, trivial center.
+- `CohomologyStokes`: boundary–coboundary adjointness, `d1 ∘ d0 = 0`, gauge cancellation on closed cycles.
+- `PositiveCryptanalysis`: additive fibre uniformity, `dual_distance_fools_low_degree`, the noisy Walsh
+  bias `(1 - 2τ)^wt`, simplicity of `M_n(F)` and injectivity of homomorphisms out of it, `nested_security`.
+
+Stone–von Neumann (that the twisted algebra is a matrix algebra) is not formalized.
+
+## Build and test
+
+```sh
+cargo test --release --workspace
+cargo run --release -p dragons-breath-condenser --bin dragon_chat -- --backend spray --prompt "How many r's are in strawberry?"
+cargo build --release --target wasm32-unknown-unknown -p dragons-breath-wasm
+cp target/wasm32-unknown-unknown/release/dragons_breath_wasm.wasm docs/dragons_breath.wasm
+```
+
+## Limits
+
+- The sprayer's client keeps a hint of about five times the weight size per projection.
+- A `SlashCert` is confidential to the client or an auditor. Releasing it publicly could leak more than
+  the `T`-collusion view; a public, succinct slashing proof is future work.
+- Error correction is sound only up to the configured radius. With more poisoners than that, an honest
+  device can be blamed, and a test constructs exactly that case.
+- The nonlinear condenser runs in the clear inside a simulated enclave; it is not a malicious-secure MPC.
+
+## On-chain anchors (Solana devnet)
+
+- `dreggference-program`: `Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`
+- `dreggference-col-dispute` (`PTJ1` fraud court): `CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4`
+- `qsag-solana-sbf` (`Everyday80-1TX` custody): `9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn`
+
+Licensed under MIT OR Apache-2.0.
