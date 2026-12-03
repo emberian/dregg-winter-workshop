@@ -7,6 +7,11 @@ publish.workspace = true
 
 [dependencies]
 aes = "0.8"
+ark-bls12-381 = { version = "0.5", features = ["std", "curve"] }
+ark-ec = { version = "0.5", features = ["std", "parallel"] }
+ark-ff = { version = "0.5", features = ["std", "parallel"] }
+ark-poly = { version = "0.5", features = ["std", "parallel"] }
+ark-serialize = { version = "0.5", features = ["std"] }
 blake3 = { version = "1", features = ["neon"] }
 dsig-field = { path = "../dsig-field" }
 dsig-piop = { path = "../dsig-piop" }
