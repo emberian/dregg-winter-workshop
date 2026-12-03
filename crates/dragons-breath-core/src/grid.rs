@@ -1,1 +1,221 @@
-//! grid (placeholder, being implemented).
+//! The two-dimensional composition: row droplets times output-column strips.
+//!
+//! A row code (the sprayer) turns a clear `X` into masked query droplets. Each droplet is sent to
+//! every strip task; task `a` answers `q C_a`. For each droplet the Reed-Solomon layer of
+//! [`crate::column_fountain`] decodes the answers, correcting wrong ones and recording signed
+//! evidence, into the full response `q W` (all `N` columns). The row layer then applies its
+//! public-weight spark check to the assembled response and, from the droplets that pass, ignites
+//! the clear `X W`.
+
+use crate::column_fountain::{
+    query_context, task_point, Blame, ColumnFountain, FountainError, SignedResponse, SlashCert,
+};
+use crate::field::{Mat, P};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
+use core::fmt::Debug;
+use ed25519_dalek::VerifyingKey;
+
+/// The row-layer contract: the operations the grid needs from a sprayer.
+pub trait RowCode {
+    type Error: Debug;
+    /// The masked query for droplet `id`.
+    fn droplet(&self, id: u64) -> Mat;
+    /// Public-weight, secret-free check that `response` is `query(id) * W`.
+    fn spark_check(&self, id: u64, response: &Mat) -> bool;
+    /// Recover the clear product from verified droplet responses.
+    fn ignite(&self, responses: &[(u64, Mat)]) -> Result<Mat, Self::Error>;
+}
+
+/// A strip worker as seen by the client. `None` is a straggler; a wrong answer is whatever the
+/// worker chooses to sign.
+pub trait StripDevice {
+    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse>;
+}
+
+impl<F> StripDevice for F
+where
+    F: FnMut(u32, [u8; 32], &Mat) -> Option<SignedResponse>,
+{
+    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
+        self(task, context, query)
+    }
+}
+
+#[derive(Debug)]
+pub enum GridError<E: Debug> {
+    Shape,
+    Ignite(E),
+}
+
+/// Why a droplet produced no response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropletFailure {
+    Decode(FountainError),
+    /// Decoding succeeded but the assembled response failed the row layer's spark check.
+    Spark,
+}
+
+#[derive(Clone, Debug)]
+pub struct DropletOutcome {
+    pub id: u64,
+    /// Answers received, after dropping unsigned, mis-signed or malformed ones.
+    pub answered: usize,
+    /// Tasks found wrong, with the position where each was first caught.
+    pub bad: Vec<Blame>,
+    /// One certificate per bad task.
+    pub certs: Vec<SlashCert>,
+}
+
+/// Byte accounting for one run. Multiplier fields compare against the clear `R x N` result.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GridStats {
+    /// Weight bytes one device holds.
+    pub device_weight_bytes: usize,
+    /// Query bytes sent to all devices, summed over droplets.
+    pub upload_bytes: usize,
+    /// Signed answer bytes received, summed over droplets.
+    pub return_bytes: usize,
+    /// Unsigned value bytes received.
+    pub return_value_bytes: usize,
+    /// Bytes of the clear responses `q W`, summed over droplets.
+    pub clear_response_bytes: usize,
+}
+
+impl GridStats {
+    pub fn return_multiplier(&self) -> f64 {
+        self.return_value_bytes as f64 / self.clear_response_bytes as f64
+    }
+}
+
+#[derive(Debug)]
+pub struct GridOutcome {
+    /// The clear product from the row layer.
+    pub output: Mat,
+    /// One entry per droplet that decoded and passed the spark check.
+    pub droplets: Vec<DropletOutcome>,
+    pub failed: Vec<(u64, DropletFailure)>,
+    pub stats: GridStats,
+}
+
+/// Row droplets times `strips` coded output-column strips on `n` tasks, tolerating `e` wrong
+/// answers per output position.
+pub struct Grid2D {
+    pub fountain: ColumnFountain,
+    pub n: usize,
+    pub e: usize,
+    pub workers: BTreeMap<u32, VerifyingKey>,
+}
+
+impl Grid2D {
+    pub fn new(
+        fountain: ColumnFountain,
+        n: usize,
+        e: usize,
+        workers: BTreeMap<u32, VerifyingKey>,
+    ) -> Result<Grid2D, FountainError> {
+        if n < fountain.strips + 2 * e || n as u64 >= P as u64 - 1 {
+            return Err(FountainError::Shape);
+        }
+        Ok(Grid2D { fountain, n, e, workers })
+    }
+
+    /// Keep only well-formed, correctly signed, non-duplicate answers.
+    fn accept(&self, context: [u8; 32], rows: usize, answers: Vec<SignedResponse>) -> Vec<SignedResponse> {
+        let width = self.fountain.width();
+        let mut seen = BTreeSet::new();
+        answers
+            .into_iter()
+            .filter(|a| {
+                (a.task as usize) < self.n
+                    && a.context == context
+                    && (a.rows as usize, a.cols as usize) == (rows, width)
+                    && a.values.len() == rows * width
+                    && a.values.iter().all(|&v| v < P)
+                    && self.workers.get(&a.task).is_some_and(|k| a.verify(k).is_ok())
+                    && seen.insert(a.task)
+            })
+            .collect()
+    }
+
+    /// Decode one droplet's answers into `q W`, with certificates for every task found wrong.
+    pub fn decode_droplet(
+        &self,
+        id: u64,
+        query: &Mat,
+        answers: Vec<SignedResponse>,
+    ) -> Result<(Mat, DropletOutcome), FountainError> {
+        let context = query_context(id, query);
+        let answers = self.accept(context, query.r, answers);
+        let tasks: Vec<u32> = answers.iter().map(|a| a.task).collect();
+        let mats: Vec<Mat> = answers.iter().map(SignedResponse::to_mat).collect();
+        let refs: Vec<&Mat> = mats.iter().collect();
+        let dec = self.fountain.decode(&tasks, &refs, self.e)?;
+        let certs = dec
+            .bad
+            .iter()
+            .map(|b| {
+                SlashCert::new(
+                    self.fountain.strips,
+                    self.e,
+                    context,
+                    b.flat,
+                    b.task,
+                    answers.clone(),
+                )
+            })
+            .collect();
+        let outcome = DropletOutcome { id, answered: answers.len(), bad: dec.bad, certs };
+        Ok((dec.product, outcome))
+    }
+
+    /// Run the whole pipeline for the given droplet ids against a fleet of devices.
+    pub fn run<R: RowCode, D: StripDevice>(
+        &self,
+        code: &R,
+        ids: &[u64],
+        devices: &mut D,
+    ) -> Result<GridOutcome, GridError<R::Error>> {
+        let mut stats = GridStats {
+            device_weight_bytes: self.fountain.strip_bytes(),
+            ..GridStats::default()
+        };
+        let mut good: Vec<(u64, Mat)> = Vec::new();
+        let mut droplets = Vec::new();
+        let mut failed = Vec::new();
+        for &id in ids {
+            let query = code.droplet(id);
+            if query.c != self.fountain.k {
+                return Err(GridError::Shape);
+            }
+            let context = query_context(id, &query);
+            let mut answers = Vec::new();
+            for task in 0..self.n as u32 {
+                debug_assert_eq!(task_point(task), task + 1);
+                stats.upload_bytes += 4 * query.d.len();
+                if let Some(a) = devices.answer(task, context, &query) {
+                    stats.return_bytes += a.bytes();
+                    stats.return_value_bytes += 4 * a.values.len();
+                    answers.push(a);
+                }
+            }
+            stats.clear_response_bytes += 4 * query.r * self.fountain.n_cols;
+            match self.decode_droplet(id, &query, answers) {
+                Err(e) => failed.push((id, DropletFailure::Decode(e))),
+                Ok((response, outcome)) => {
+                    if code.spark_check(id, &response) {
+                        good.push((id, response));
+                        droplets.push(outcome);
+                    } else {
+                        failed.push((id, DropletFailure::Spark));
+                    }
+                }
+            }
+        }
+        let output = code.ignite(&good).map_err(GridError::Ignite)?;
+        Ok(GridOutcome { output, droplets, failed, stats })
+    }
+}
+
+#[cfg(test)]
+mod tests;
