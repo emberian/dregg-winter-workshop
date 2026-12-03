@@ -8,6 +8,7 @@
 
 use std::io::Write;
 
+use dragons_breath_condenser::backend::{SprayConfig, SprayedBackend};
 use dragons_breath_condenser::tiny_llm::{
     default_model_dir, ClearBackend, FloatLinear, QuantConfig, QuantLinear, SmolLm,
 };
@@ -56,15 +57,7 @@ fn parse() -> Result<Args, String> {
 
 fn run() -> Result<(), String> {
     let a = parse()?;
-    if a.backend == "spray" {
-        // The sprayed backend is constructed by the condenser's backend module once it exists;
-        // loss and byzantine fractions are its parameters.
-        return Err(format!(
-            "the spray backend is not wired into this binary yet (loss {}, byzantine {}); use --backend clear",
-            a.loss, a.byzantine
-        ));
-    }
-    if a.backend != "clear" {
+    if a.backend != "clear" && a.backend != "spray" {
         return Err(format!("unknown backend {}", a.backend));
     }
     let dir = default_model_dir().map_err(|e| e.to_string())?;
@@ -85,8 +78,22 @@ fn run() -> Result<(), String> {
         for (p, strips, max, total, layers) in qw.strip_table() {
             eprintln!("  {:<10} {:>3} strips/layer x {layers} layers, max strip {max} B, {total} B/layer", p.name(), strips);
         }
-        let mut lin = QuantLinear { weights: &qw, backend: ClearBackend::new(&qw) };
-        m.chat(&mut lin, &a.prompt, a.max_new, &mut show).map_err(|e| e.to_string())?
+        if a.backend == "spray" {
+            let cfg = SprayConfig { loss: a.loss, byzantine: a.byzantine, ..SprayConfig::default() };
+            let backend = SprayedBackend::new(&qw, cfg);
+            let mut lin = QuantLinear { weights: &qw, backend };
+            let r = m.chat(&mut lin, &a.prompt, a.max_new, &mut show).map_err(|e| e.to_string())?;
+            let st = &lin.backend.stats();
+            eprintln!(
+                "sprayed {} projections: strips <= {} B, upload {} B, return {} B ({:.2}x clear), {} bad answers caught, {} honest blamed",
+                st.calls, st.max_strip_bytes, st.upload_bytes, st.return_bytes,
+                st.return_bytes as f64 / st.clear_response_bytes as f64, st.slash_certs, st.honest_blamed
+            );
+            r
+        } else {
+            let mut lin = QuantLinear { weights: &qw, backend: ClearBackend::new(&qw) };
+            m.chat(&mut lin, &a.prompt, a.max_new, &mut show).map_err(|e| e.to_string())?
+        }
     };
     println!("{text}");
     eprintln!("token ids: {ids:?}");

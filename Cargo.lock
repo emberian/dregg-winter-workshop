@@ -121,6 +121,7 @@ name = "dragons-breath-condenser"
 version = "0.1.0"
 dependencies = [
  "dragons-breath-core",
+ "ed25519-dalek",
  "getrandom",
  "p256",
  "p384",
@@ -141,7 +142,9 @@ dependencies = [
 name = "dragons-breath-wasm"
 version = "0.1.0"
 dependencies = [
+ "dragons-breath-condenser",
  "dragons-breath-core",
+ "getrandom",
 ]
 
 [[package]]

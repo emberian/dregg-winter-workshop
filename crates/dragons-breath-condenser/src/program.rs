@@ -703,6 +703,10 @@ impl ClearOutsourcer {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Consume the backend and return its weights by node id.
+    pub fn into_weights(self) -> HashMap<NodeId, Mat> {
+        self.weights
+    }
     pub fn insert(&mut self, w: WeightRef, m: Mat) {
         self.weights.insert(w.0, m);
     }

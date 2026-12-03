@@ -11,3 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 dragons-breath-core = { path = "../dragons-breath-core" }
+dragons-breath-condenser = { path = "../dragons-breath-condenser" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }

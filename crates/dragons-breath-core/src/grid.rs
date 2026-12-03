@@ -232,3 +232,59 @@ impl RowCode for crate::spray::Sprayer<'_> {
         crate::spray::Sprayer::ignite(self, responses)
     }
 }
+
+/// A simulated fleet of strip devices: each holds one coded strip and a signing key. Per distinct query
+/// exactly `silent` devices stay silent (stragglers); devices in `byzantine` add noise to every answer
+/// they sign. Deterministic from the seed parts.
+pub struct SimFleet {
+    strips: alloc::vec::Vec<Mat>,
+    keys: alloc::vec::Vec<ed25519_dalek::SigningKey>,
+    byzantine: BTreeSet<u32>,
+    silent: usize,
+    rng: crate::field::Xof,
+    silent_for: BTreeMap<[u8; 32], BTreeSet<u32>>,
+}
+
+impl SimFleet {
+    pub fn new(
+        strips: alloc::vec::Vec<Mat>,
+        keys: alloc::vec::Vec<ed25519_dalek::SigningKey>,
+        byzantine: BTreeSet<u32>,
+        silent: usize,
+        seed: &[&[u8]],
+    ) -> SimFleet {
+        assert_eq!(strips.len(), keys.len());
+        SimFleet { strips, keys, byzantine, silent, rng: crate::field::Xof::new(seed), silent_for: BTreeMap::new() }
+    }
+    /// Devices that stayed silent for the most recent query.
+    pub fn last_silent(&self) -> BTreeSet<u32> {
+        self.silent_for.values().next().cloned().unwrap_or_default()
+    }
+    pub fn is_byzantine(&self, task: u32) -> bool {
+        self.byzantine.contains(&task)
+    }
+}
+
+impl StripDevice for SimFleet {
+    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
+        if !self.silent_for.contains_key(&context) {
+            let n = self.strips.len();
+            let mut order: alloc::vec::Vec<u32> = (0..n as u32).collect();
+            for i in (1..n).rev() {
+                order.swap(i, self.rng.below(i as u64 + 1) as usize);
+            }
+            self.silent_for.clear();
+            self.silent_for.insert(context, order[..self.silent.min(n)].iter().copied().collect());
+        }
+        if self.silent_for[&context].contains(&task) {
+            return None;
+        }
+        let mut a = ColumnFountain::respond(&self.strips[task as usize], query);
+        if self.byzantine.contains(&task) {
+            for v in a.d.iter_mut() {
+                *v = crate::field::fadd(*v, self.rng.m31_nonzero());
+            }
+        }
+        Some(SignedResponse::sign(task, context, &a, &self.keys[task as usize]))
+    }
+}

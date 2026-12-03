@@ -60,7 +60,8 @@ impl std::fmt::Display for DeadDropError {
 }
 impl std::error::Error for DeadDropError {}
 
-/// An [`Xof`] keyed from the operating system's entropy source.
+/// An [`Xof`] keyed from the operating system's entropy source (not available on wasm32).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn os_rng() -> Xof {
     let mut seed = [0u8; 32];
     getrandom::getrandom(&mut seed).expect("operating system entropy source");
