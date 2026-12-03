@@ -201,6 +201,7 @@ public import Qsag.Protocol.Signing.PreprocessingSeedSeparation
 public import Qsag.Protocol.Signing.ProdCollision
 public import Qsag.Protocol.Signing.ProdHashReductions
 public import Qsag.Protocol.Signing.ProductionJortsBaggyBounds
+public import Qsag.Protocol.Signing.JortsKeccakProfiles
 public import Qsag.Protocol.Signing.ProductionParamRefinement
 public import Qsag.Protocol.Signing.SignatureOutputAndCacheLaws
 

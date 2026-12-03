@@ -166,6 +166,7 @@ import all Qsag.Protocol.Signing.PreprocessingSeedSeparation
 import all Qsag.Protocol.Signing.ProdCollision
 import all Qsag.Protocol.Signing.ProdHashReductions
 import all Qsag.Protocol.Signing.ProductionJortsBaggyBounds
+import all Qsag.Protocol.Signing.JortsKeccakProfiles
 import all Qsag.Protocol.Signing.ProductionParamRefinement
 import all Qsag.Protocol.Signing.SignatureOutputAndCacheLaws
 import all Qsag.Protocol.Threshold.BaggyAndRss256Security
@@ -585,6 +586,7 @@ run_cmd do
     `Qsag.Protocol.Signing.ProdCollision,
     `Qsag.Protocol.Signing.ProdHashReductions,
     `Qsag.Protocol.Signing.ProductionJortsBaggyBounds,
+    `Qsag.Protocol.Signing.JortsKeccakProfiles,
     `Qsag.Protocol.Signing.ProductionParamRefinement,
     `Qsag.Protocol.Signing.SignatureOutputAndCacheLaws,
     `Qsag.Protocol.Threshold.BaggyAndRss256Security,
@@ -930,3 +932,11 @@ run_cmd do
 #print axioms Qsag.ZkHemV2RateHalfCert.zkHemV2_rateHalf_succinct_qrom_soundness_128
 #print axioms Qsag.Top.zkHemV2_deployed_succinct_qrom_gameBound_128
 #print axioms Qsag.Top.zkHemV2_rateHalf_succinct_qrom_gameBound_128
+#print axioms Qsag.JortsKeccak.encodeKeccakAdrs_injective
+#print axioms Qsag.JortsKeccak.targetSum_strict_incomparable
+#print axioms Qsag.JortsKeccak.ev80_1tx_digit_counts
+#print axioms Qsag.JortsKeccak.std128_digit_counts
+#print axioms Qsag.JortsKeccak.nearbyMoveCount_le
+#print axioms Qsag.JortsKeccak.deployed_profiles_expected_trials
+#print axioms Qsag.JortsKeccak.ev80_1tx_classical_159bit_and_qrom_80bit_bounds
+#print axioms Qsag.JortsKeccak.std128_classical_254_9bit_and_qrom_128bit_bounds

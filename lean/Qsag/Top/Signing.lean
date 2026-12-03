@@ -47,6 +47,7 @@ public import Qsag.Protocol.Signing.ClosedGameGuardTeeth
 public import Qsag.Protocol.Signing.AdrsSeparationGuardTeeth
 public import Qsag.Protocol.Signing.HulsingMultiHopReduction
 public import Qsag.Protocol.Signing.ProductionJortsBaggyBounds
+public import Qsag.Protocol.Signing.JortsKeccakProfiles
 public import Qsag.Protocol.Signing.PreprocessingSeedSeparation
 public import Qsag.Protocol.Signing.FrontierCompact1122AndCorduroySecurity
 public import Qsag.Protocol.Credentials.AdvancedMpcAndCreds
