@@ -48,7 +48,7 @@ fn main() {
 }
 
 /// Compact s-expression of an object type.
-fn show(t: &dsig_catena::lower::Obj) -> String {
+fn show(t: &dsig_catena::Obj) -> String {
     use metacat::tree::Tree;
     match t {
         Tree::Node(op, _, args) if args.is_empty() => op.as_str().to_owned(),

@@ -864,6 +864,29 @@ impl Schedule {
         Ok(s)
     }
 
+    /// The deployed schedule of `num_vars` at `tier` ([`crate::SecurityTier`]), matching the
+    /// formalized schedules in `Dsig.ConcreteSecurity.SecurityTier`.
+    pub fn for_tier(num_vars: usize, zk: bool, tier: crate::SecurityTier) -> Result<Self, ScheduleError> {
+        if tier == crate::SecurityTier::Standard128 {
+            return Self::shipped(num_vars, zk);
+        }
+        let p = crate::plans::plan(num_vars, zk).ok_or(ScheduleError::Size)?;
+        let config = Config {
+            num_vars,
+            fold: DEFAULT_FOLD,
+            regime: p.regime,
+            target_bits: tier.config_target_bits(),
+            zk,
+        };
+        let s = Self::from_plan_with_domains(config, p.log_domains.to_vec(), p.folds.to_vec(), p.grind_bits)?;
+        if s.rounds[0].log_domain != p.log_domains[0] {
+            return Err(ScheduleError::Blinding);
+        }
+        debug_assert!(qrom_bits(s.rbr_bits, s.challenge_rounds, tier.log_quantum_queries()) >= tier.target_qrom_bits());
+        debug_assert!(s.classical_bits >= tier.target_rom_bits());
+        Ok(s)
+    }
+
     /// The proven regime ([`Regime::is_proven`]) with the smallest proof-size bound at fold
     /// `fold` (a calculator entry point; shipped schedules come from [`Schedule::shipped`]).
     pub fn cheapest_proven(num_vars: usize, fold: usize, target_bits: f64, zk: bool) -> Result<Self, ScheduleError> {
@@ -1450,19 +1473,34 @@ impl PairSchedule {
 
     /// Automatic canonical search for the smallest proven staggered schedule for `(n_a, n_b)`
     /// (`n_a >= n_b`, zero-knowledge mode) with optional split-batch remainder `n_rem` and `grind`
-    /// bits of proof of work.
+    /// bits of proof of work at `Standard128` (`128`-bit QROM at `2^64` queries).
     pub fn staggered_auto(n_a: usize, n_b: usize, n_rem: Option<usize>, grind: usize) -> Result<Self, ScheduleError> {
+        Self::staggered_auto_for_tier(n_a, n_b, n_rem, grind, crate::SecurityTier::Standard128)
+    }
+
+    /// Automatic canonical search for the smallest proven staggered schedule at `tier`
+    /// ([`crate::SecurityTier::Everyday80`] default or [`crate::SecurityTier::Standard128`] reference).
+    pub fn staggered_auto_for_tier(
+        n_a: usize,
+        n_b: usize,
+        n_rem: Option<usize>,
+        grind: usize,
+        tier: crate::SecurityTier,
+    ) -> Result<Self, ScheduleError> {
+        let target_bits = tier.config_target_bits();
         // Rebuild these measured geometries through the usual soundness and hiding checks.
-        let linked_cfg = Config { num_vars: n_a, fold: DEFAULT_FOLD, regime: Regime::JohnsonLinear,
-            target_bits: DEFAULT_TARGET_BITS, zk: true };
-        match (n_a, n_b, n_rem, grind) {
-            (21, 19, Some(14), 16) => return Self::staggered(linked_cfg, vec![25], vec![5], n_b, 25, 3,
-                Some((14, 21, 3, 2)), vec![24, 23, 22, 19], vec![3, 3, 3, 2], grind),
-            (20, 20, Some(18), 16) => return Self::staggered(linked_cfg, vec![24], vec![4], n_b, 24, 4,
-                Some((18, 21, 4, 1)), vec![23, 22, 21, 20], vec![3, 3, 3, 2], grind),
-            (20, 17, Some(13), 16 | 22 | 24) => return Self::staggered(linked_cfg, vec![26], vec![6], n_b, 24, 3,
-                Some((13, 20, 4, 2)), vec![23, 22, 21], vec![3, 3, 3], grind),
-            _ => {}
+        if tier == crate::SecurityTier::Standard128 {
+            let linked_cfg = Config { num_vars: n_a, fold: DEFAULT_FOLD, regime: Regime::JohnsonLinear,
+                target_bits, zk: true };
+            match (n_a, n_b, n_rem, grind) {
+                (21, 19, Some(14), 16) => return Self::staggered(linked_cfg, vec![25], vec![5], n_b, 25, 3,
+                    Some((14, 21, 3, 2)), vec![24, 23, 22, 19], vec![3, 3, 3, 2], grind),
+                (20, 20, Some(18), 16) => return Self::staggered(linked_cfg, vec![24], vec![4], n_b, 24, 4,
+                    Some((18, 21, 4, 1)), vec![23, 22, 21, 20], vec![3, 3, 3, 2], grind),
+                (20, 17, Some(13), 16 | 22 | 24) => return Self::staggered(linked_cfg, vec![26], vec![6], n_b, 24, 3,
+                    Some((13, 20, 4, 2)), vec![23, 22, 21], vec![3, 3, 3], grind),
+                _ => {}
+            }
         }
         if n_b > n_a {
             return Err(ScheduleError::Size);
@@ -1470,7 +1508,7 @@ impl PairSchedule {
         // Fast path: equal size with no remainder and standard grind uses shipped `PAIR_PLANS`.
         if n_a == n_b && n_rem.is_none() && grind == DEFAULT_GRIND_BITS {
             if let Some(p) = crate::plans::pair_plan(n_a) {
-                let cfg = Config { num_vars: n_a, fold: DEFAULT_FOLD, regime: p.regime, target_bits: DEFAULT_TARGET_BITS, zk: true };
+                let cfg = Config { num_vars: n_a, fold: DEFAULT_FOLD, regime: p.regime, target_bits, zk: true };
                 if let Ok(s) = Self::with_domains_grinding(
                     cfg,
                     p.log_domain0,
@@ -1509,7 +1547,7 @@ impl PairSchedule {
             if regime == Regime::UniqueDecoding && best.is_some() {
                 break;
             }
-            let cfg = Config { num_vars: n_a, fold: DEFAULT_FOLD, regime, target_bits: DEFAULT_TARGET_BITS, zk: true };
+            let cfg = Config { num_vars: n_a, fold: DEFAULT_FOLD, regime, target_bits, zk: true };
             for &ea in extra_a_range {
                 let da0 = n_a + ea;
                 for &eb in extra_b_range {
@@ -1974,5 +2012,55 @@ mod tests {
             assert!(terms.iter().map(|t| t.bits).fold(f64::INFINITY, f64::min) < g.required_rbr_bits);
         }
         assert!(g.proof_bytes_max < plain.proof_bytes_max);
+    }
+
+    #[test]
+    fn everyday80_and_standard128_tiers_meet_formalized_bounds() {
+        use crate::SecurityTier;
+        assert_eq!(SecurityTier::default(), SecurityTier::Everyday80);
+
+        // Exact query counts formalized in `lean/Dsig/ConcreteSecurity/SecurityTier.lean`
+        // (`everyday80ZkRows`, `n = 8..=20`, JohnsonLinear, grind = 16).
+        let lean_everyday80_queries: &[(usize, &[usize])] = &[
+            (8, &[57, 42]),
+            (9, &[63, 45]),
+            (10, &[72, 49]),
+            (11, &[87, 56]),
+            (12, &[87, 47]),
+            (13, &[82, 46]),
+            (14, &[79, 45]),
+            (15, &[79, 39]),
+            (16, &[78, 39]),
+            (17, &[77, 39, 31]),
+            (18, &[77, 39, 31]),
+            (19, &[77, 39, 31]),
+            (20, &[77, 39, 31, 26]),
+        ];
+        for &(n, expected_q) in lean_everyday80_queries {
+            let s80 = Schedule::for_tier(n, true, SecurityTier::Everyday80).unwrap();
+            let s128 = Schedule::for_tier(n, true, SecurityTier::Standard128).unwrap();
+            let got_q: Vec<usize> = s80.rounds.iter().map(|r| r.queries).collect();
+            assert_eq!(got_q, expected_q, "Everyday80 n={n} queries must match Lean SecurityTier.everyday80ZkRows");
+            let qrom80 = qrom_bits(s80.rbr_bits, s80.challenge_rounds, SecurityTier::Everyday80.log_quantum_queries());
+            assert!(qrom80 >= 80.0, "Everyday80 n={n} qrom@2^40={qrom80}");
+            assert!(s80.classical_bits >= 104.0, "Everyday80 n={n} rom@2^64={}", s80.classical_bits);
+            assert!(s128.qrom_bits >= 128.0, "Standard128 n={n} qrom@2^64={}", s128.qrom_bits);
+            assert!(s128.classical_bits >= 200.0, "Standard128 n={n} rom@2^64={}", s128.classical_bits);
+            assert!(
+                s80.proof_bytes_max < s128.proof_bytes_max,
+                "Everyday80 n={n} ({}) must be smaller than Standard128 ({})",
+                s80.proof_bytes_max,
+                s128.proof_bytes_max
+            );
+        }
+
+        // Staggered pair tier comparison.
+        let p80 = crate::pair::PairParams::staggered_for_tier(14, 13, None, SecurityTier::Everyday80).unwrap();
+        let p128 = crate::pair::PairParams::staggered_for_tier(14, 13, None, SecurityTier::Standard128).unwrap();
+        let pq80 = qrom_bits(p80.schedule.rbr_bits, p80.schedule.challenge_rounds, 40.0);
+        assert!(pq80 >= 80.0, "pair Everyday80 qrom@2^40={pq80}");
+        assert!(classical_bits(p80.schedule.rbr_bits, LOG_QUERY_BUDGET) >= 104.0);
+        assert!(p128.schedule.qrom_bits >= 128.0);
+        assert!(p80.schedule.proof_bytes_max < p128.schedule.proof_bytes_max);
     }
 }

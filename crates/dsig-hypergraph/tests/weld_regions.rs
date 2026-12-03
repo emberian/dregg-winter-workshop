@@ -288,19 +288,48 @@ fn index_output_region_proves_and_verifies() {
     }
 }
 
-/// A circuit reading two lookup tables (`box_lookup`) is refused by the prover before proving.
+/// A circuit reading two distinct lookup tables (`box_lookup`: box table `[10, 20]` beside
+/// 8-bit `Narrow` range table `[0..255]`) proves and verifies end-to-end via concatenated
+/// multi-table Shout with table-ID tags (`Dsig.Compiler.WRegion.concatMultiTableFp_sound`),
+/// rejecting wrong outputs and out-of-bounds cross-table spillover indices (`idx = 2`).
 #[test]
-fn two_table_circuits_are_refused_by_the_prover() {
+fn two_table_circuit_box_lookup_proves_and_verifies_and_rejects_spillover() {
     let (term, bits) = hand_term_and_bits("box_lookup");
     let (r, spec) = (region_of_lean_term(term).unwrap(), ProofSpec { input_bits: bits });
-    let ins = [Val::W(1), Val::W(5)];
-    assert_eq!(r.eval_honest(&ins).unwrap(), vec![Val::W(25)]);
-    match prove_region(&r, &spec, &ins, &mut Transcript::new(b"two tables"), &mut XofRng::from_seed([7; 32])) {
-        Err(WeldError::Unsupported(m)) => {
-            assert_eq!(m, "the circuit reads two lookup tables; the Optic + Shout prover proves one shared table")
-        }
-        other => panic!("{:?}", other.map(|(_, o, _)| o)),
+    for (idx, b, want) in [(0u64, 5u64, 15u64), (1, 5, 25)] {
+        let ins = [Val::W(idx), Val::W(b)];
+        assert_eq!(r.eval_honest(&ins).unwrap(), vec![Val::W(want)]);
+        let (circ, outs, proof) = prove_region(
+            &r,
+            &spec,
+            &ins,
+            &mut Transcript::new(b"two tables"),
+            &mut XofRng::from_seed([7; 32]),
+        )
+        .expect("multi-table Shout proves box_lookup");
+        assert_eq!(outs, vec![Val::W(want)]);
+        verify_region(&circ, &ins, &outs, &proof, &mut Transcript::new(b"two tables"))
+            .expect("multi-table Shout verifies box_lookup");
+        // Wrong output rejected:
+        assert!(verify_region(
+            &circ,
+            &ins,
+            &[Val::W(want + 1)],
+            &proof,
+            &mut Transcript::new(b"two tables"),
+        )
+        .is_err());
     }
+    // Cross-table spillover (`idx = 2`, the offset where the range table `[0..255]` starts) is refused:
+    let spill_ins = [Val::W(2), Val::W(5)];
+    assert!(prove_region(
+        &r,
+        &spec,
+        &spill_ins,
+        &mut Transcript::new(b"two tables spill"),
+        &mut XofRng::from_seed([9; 32]),
+    )
+    .is_err());
 }
 
 /// `weld_entry` refuses output types that disagree with wire sorts or static widths.

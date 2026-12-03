@@ -2,6 +2,72 @@
 
 use crate::schedule::{Config, DEFAULT_FOLD, DEFAULT_TARGET_BITS, Regime, Schedule, ScheduleError};
 
+/// Deployed WHIR security tier, matching `Dsig.ConcreteSecurity.SecurityTier` in Lean.
+///
+/// * [`SecurityTier::Everyday80`] is the default shipping profile: `>= 80`-bit QROM soundness at
+///   `2^40` quantum queries (`eps_RBR <= 2^-168`) and `>= 104`-bit classical ROM soundness at
+///   `2^64` queries, with 16-bit PoW grinding.
+/// * [`SecurityTier::Standard128`] is the reference profile: `>= 128`-bit QROM soundness at
+///   `2^64` quantum queries (`eps_RBR <= 2^-264`) and `>= 200`-bit classical ROM soundness at
+///   `2^64` queries, with 16-bit PoW grinding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum SecurityTier {
+    #[default]
+    Everyday80,
+    Standard128,
+}
+
+impl SecurityTier {
+    pub const fn name(self) -> &'static str {
+        match self {
+            SecurityTier::Everyday80 => "Everyday80",
+            SecurityTier::Standard128 => "Standard128",
+        }
+    }
+
+    /// Target QROM security bits (`eps_QROM <= 2^-target_qrom_bits` at `2^log_quantum_queries`).
+    pub const fn target_qrom_bits(self) -> f64 {
+        match self {
+            SecurityTier::Everyday80 => 80.0,
+            SecurityTier::Standard128 => 128.0,
+        }
+    }
+
+    /// Base-2 logarithm of the adversary's quantum query budget (`40` for `Everyday80`, `64` for `Standard128`).
+    pub const fn log_quantum_queries(self) -> f64 {
+        match self {
+            SecurityTier::Everyday80 => 40.0,
+            SecurityTier::Standard128 => 64.0,
+        }
+    }
+
+    /// Guaranteed classical ROM security bits at `2^64` classical queries.
+    pub const fn target_rom_bits(self) -> f64 {
+        match self {
+            SecurityTier::Everyday80 => 104.0,
+            SecurityTier::Standard128 => 200.0,
+        }
+    }
+
+    /// Required round-by-round soundness floor (`-log2 eps_RBR >= min_rbr_bits`).
+    pub const fn min_rbr_bits(self) -> f64 {
+        match self {
+            SecurityTier::Everyday80 => 168.0,
+            SecurityTier::Standard128 => 264.0,
+        }
+    }
+
+    /// Equivalent `Config::target_bits` (evaluated at `LOG_QUERY_BUDGET = 64.0`) that selects the
+    /// exact same RBR floor as `target_qrom_bits()` at `log_quantum_queries()`.
+    pub const fn config_target_bits(self) -> f64 {
+        match self {
+            // `qrom_bits(rbr, k, 40) >= 80` <-> `rbr >= 168.35` <-> `qrom_bits(rbr, k, 64) >= 32.01`.
+            SecurityTier::Everyday80 => 32.01,
+            SecurityTier::Standard128 => DEFAULT_TARGET_BITS,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WhirParams {
     pub schedule: Schedule,
@@ -12,6 +78,12 @@ impl WhirParams {
     /// bits at `2^64` queries.
     pub fn new(num_vars: usize, zk: bool) -> Result<Self, ScheduleError> {
         Schedule::shipped(num_vars, zk).map(|schedule| Self { schedule })
+    }
+
+    /// The shipped schedule for `num_vars` at `tier` ([`SecurityTier::Everyday80`] default or
+    /// [`SecurityTier::Standard128`] reference).
+    pub fn for_tier(num_vars: usize, zk: bool, tier: SecurityTier) -> Result<Self, ScheduleError> {
+        Schedule::for_tier(num_vars, zk, tier).map(|schedule| Self { schedule })
     }
 
     /// An explicit calculator configuration.

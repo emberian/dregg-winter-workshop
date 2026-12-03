@@ -27,7 +27,23 @@ files together, with no catena-models `prepare_sources` substitutions. It is not
 catena-models' own build rejects these definitions. Most of them are bf16/GPU kernels that would
 also fall in the runtime-type row.
 
-The 30 lowered regions use `Add 13, Sub 3, Mul 7, Div 8, Rem 4, Lower 7, NotLower 6, And 2, Or 1,
-Gamma 6` and 31 constants. 15 of them use only operations of the Lean region model
-(`Dsig.Compiler.PanCatenaWeld.BOp`). The model has no division, remainder or unsigned `>=`, so the
-other 15 have no `URegion` term (see `lean/Dsig/Compiler/CatenaRegions.lean`).
+The 30 baseline `u64`/`bool` regions use `Add 13, Sub 3, Mul 7, Div 8, Rem 4, Lower 7, NotLower 6,
+And 2, Or 1, Gamma 6` and 31 constants.
+
+## Lean `WRegion` Lowering Update (`Dsig.Compiler.WRegion` + `Dsig.Compiler.CatenaLower`)
+
+Catena lowering moved from Rust (`dsig-catena/src/{lower.rs, softfloat.rs}`, deleted) to the
+verified Lean pass in `Dsig/Compiler/WRegion.lean` and `Dsig/Compiler/CatenaLower.lean`
+(`lowerCatenaToWRegion_sound`), invoked through `dsigc serve` (`dsig-catena/src/bridge.rs`):
+
+- Exact wrapping 64-bit `BitVec 64` semantics (removing the 59-bit `Fp61` `MAX_PROOF_BITS` cliff
+  at the IR level, including native signed/unsigned comparisons `slt`/`sle`/`sgt`/`sge`).
+- Full support for `u64`, `u32` (wrapping arithmetic & dynamic barrel-shifted `shift_right`),
+  `bool` inputs/outputs (`select-*`), `stdlib.assert.assert_true`, IEEE-754 `f32`/`bf16`/`bf16x2`
+  softfloat (`exp`, `silu`, `sigmoid`, `softplus`, `sqrt`, `rope-sincos`, `log-positive`), pure
+  `MemOwn`/`MemRef`/`Global`/GPU geometry handles, `core.if` -> `Gamma`, and static `core.fold` ->
+  `Theta`.
+- In `WRegion` mode (`catena_to_wregion(..., allow_ram_deref = true)`), `stdlib.gpu.memory.{load,store}`
+  lower to `O(1)` `Twist` `RamLoad`/`RamStore` ports with `wregion_effects_sound` trace consistency,
+  and multi-table `ShoutRead` ports share one concatenated table with per-entry table-ID tags
+  (`concatMultiTable64_sound`, `concatMultiTableFp_sound`).

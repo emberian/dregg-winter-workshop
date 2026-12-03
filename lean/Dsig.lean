@@ -234,3 +234,7 @@ import Dsig.DarkCoord.ShieldedFbaSound
 import Dsig.Tactics
 import Dsig.Crypto.JointP256Opening
 import Dsig.Emit.P256.EcdsaLinkedSound
+import Dsig.Compiler.WRegion
+import Dsig.Compiler.CatenaLower
+import Dsig.Compiler.ZeroCopyParser
+import Dsig.ConcreteSecurity.SecurityTier
