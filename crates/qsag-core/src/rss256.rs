@@ -453,14 +453,25 @@ impl SharedState256 {
         byte_off: usize,
         value: &SharedDigest256,
     ) -> Result<(), Rss256Error> {
-        if byte_off > (STATE_PLANES / 8) - 32 {
+        self.xor_shared_digest_prefix(byte_off, 32, value)
+    }
+
+    /// Xor the first `n_bytes` (`1..=32`) of a shared 32-byte value into every lane at byte offset `byte_off`.
+    pub fn xor_shared_digest_prefix(
+        &mut self,
+        byte_off: usize,
+        n_bytes: usize,
+        value: &SharedDigest256,
+    ) -> Result<(), Rss256Error> {
+        if n_bytes == 0 || n_bytes > 32 || byte_off > (STATE_PLANES / 8) - n_bytes {
             return Err(Rss256Error::InvalidParameters);
         }
         let bit_off = 8 * byte_off;
+        let bit_len = 8 * n_bytes;
         for (dst, src) in self.slot.iter_mut().zip(&value.slot) {
-            for (d, s) in dst[bit_off..bit_off + DIGEST_PLANES]
+            for (d, s) in dst[bit_off..bit_off + bit_len]
                 .iter_mut()
-                .zip(&src[..])
+                .zip(&src[..bit_len])
             {
                 for (x, y) in d.iter_mut().zip(s) {
                     *x ^= *y;

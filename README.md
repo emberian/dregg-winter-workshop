@@ -5,7 +5,7 @@
 [![GitHub Pages](https://img.shields.io/badge/Overview_Page-emberian.github.io%2Fqsag-60a5fa?style=flat-square)](https://emberian.github.io/qsag/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-fb7185?style=flat-square)](LICENSE-APACHE)
 
-> **Interactive overview & Solana 6-tx staging explorer:** [emberian.github.io/qsag](https://emberian.github.io/qsag/) · **Formal assurance:** [`ASSURANCE.md`](ASSURANCE.md) · **Benchmarks:** [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) · **Solana PQ custody:** [`docs/SOLANA_PQ_CUSTODY.md`](docs/SOLANA_PQ_CUSTODY.md)
+> **Interactive overview & Solana PQ custody explorer:** [emberian.github.io/qsag](https://emberian.github.io/qsag/) · **Formal assurance:** [`ASSURANCE.md`](ASSURANCE.md) · **Benchmarks:** [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) · **Solana PQ custody:** [`docs/SOLANA_PQ_CUSTODY.md`](docs/SOLANA_PQ_CUSTODY.md)
 
 `qsag` is a zero-runtime-dependency Rust + Lean 4 post-quantum custody, threshold signing, signature aggregation, and classical-to-post-quantum key migration suite (`MIT OR Apache-2.0`). It combines **Cut-the-Hash** MPC threshold signing, pure-quintic **Hem** / **zk-Hem v2** / **QSAGIVC2** aggregation over $\mathbb{F}_{p^5}$, hardware-anchored quorum handoffs, portable public Vulkan GPU provers (Apple M2 Max MoltenVK & AMD RADV), and 19-chain PQ migration (Solana, Bitcoin/Taproot, Ethereum, Zcash NU7).
 
@@ -27,6 +27,7 @@
 | **SLH-DSA (FIPS 205)** | Standard wire format; bitsliced 2-of-3 Keccak & `IsolatedCnfParty` honest-majority CNF | Standard FIPS 205 |
 | **Baggy** | Stateless signing; cached public upper layers, pruned PORS+FP few-time tree | `≤ 71,654 B` |
 | **Jorts / JortsPoseidon2** | Stateful 1-round online threshold signing; Poseidon2 variant feeds Hem | `4,172–4,776 B` |
+| **JortsKeccak256 (`Ev80-1TX` / `Std128`)** | Native Solana `sol_keccak256` 2-of-3 RSS Mode 3B & `t`-of-`n` quorum; `1,024` leaves (`h=10`) | `868 B` (`1`-tx) / `2,408 B` + `2,084 B` guard |
 | **Corduroy** | Stateless Poseidon2 hypertree for public aggregation | `76,896 B` |
 | **Compact1122 (`FrontierSumFts`)** | One-use live votes & dual-auth spend guard; SIMD batch verify | `1,122 B` (`1,194 B` epoch vote) |
 
@@ -41,7 +42,7 @@
 
 ### 3. Solana PQ Treasury Custody & 19-Chain Key Migration (`qsag-migrate`, `qsag-hd`, `qsag-policy`, `qsag-cred`)
 - **19 migration statement kinds**: Bitcoin/Taproot/Ethereum `secp256k1`, Solana `Ed25519`, `BLS12-381`, and Zcash NU7 Sapling, Orchard, ZIP-2005 Ironwood, and ZIP-2007 Transparent (`QSHEMOW2` / `QSAGZKH2` / `QSAGZKS2`).
-- **Solana PQ treasury**. A 137,696-byte SBF program verifies a 4,328-byte JortsPoseidon2 quorum signature and a 1,122-byte Compact1122 signature over the same payment. Six appends freeze the 5,522-byte authorization. Resumable verification uses zero heap and a maximum 1,344-byte stack frame. Settlement burns the leaf, pays the recipient and refunds staging rent atomically. [Compiled program](crates/qsag-solana-sbf/artifacts/qsag_solana_sbf.so)
+- **Solana PQ treasury on native `sol_keccak256`**. A **55,080-byte** zero-heap SBF program (`2,624 B` max stack frame, `1,024`-leaf `h=10` vaults) ships two primary tiers inside Solana's default 200k CU budget: **`Everyday80-1TX`** (default, `>= 159b` cl / `>= 80b` qu: **1 atomic `1,113 B` tx**, **`85,054–85,195 CU`**, `5,000` lamports, `0` staging PDAs) and **`Standard128`** dual-auth Cat-5 (`> 254.9b` cl / `>= 128b` qu: **7 txs**, `164,016–164,158 CU` atomic verify+settle+close, `167,789–167,931 CU` total, `35,000` lamports, zero cursor) — a **`765×–1,509×` CU** and **`28×–198×` tx reduction** vs the prior `128.31M CU` / `198`-tx baseline. [Compiled program](crates/qsag-solana-sbf/artifacts/qsag_solana_sbf.so) · [Benchmarks & contract](docs/SOLANA_PQ_CUSTODY.md)
 - **Wallets, capabilities & blind credentials**: `PiHdCommitInventory` HD wallets, stateful velocity/allowlist `qsag-policy`, `SpongeMacaroon` / `PqBiscuit` / unlinkable `QSAGCAU1`, Shamir-SPDZ Poseidon2 TOPRF, threshold ML-DSA-44/65/87, and BlindVC.
 
 ---
@@ -57,7 +58,8 @@
 | **3-of-4 BFT Shamir Jorts signing** | `i9-12900` (2.44 ms Zen 5) | **`0.87 ms`** | `4,172 B` |
 | **2-of-3 Prepared Jorts signing** | Zen 5 / simulated WAN | **`1.0 ms`** mem / `81 ms` WAN | `4,328 B` |
 | **Compact1122 batch verify (`1,200` votes)** | 8 threads (1.23 s 1-core) | **`158–187 ms`** | `1,122 B` / vote |
-| **Solana SBF treasury, two consecutive payments** | LiteSVM / Agave, same 2-of-3 vault | 198 / 197 transactions · peak **1,297,130 / 1,356,194 CU/tx** | 990,000 / 985,000 lamports in fees |
+| **Solana SBF treasury (`Everyday80-1TX` default)** | LiteSVM / Agave 4.3.2, 2-of-3 RSS Mode 3B & 3-of-4 | **1 atomic tx** · **85,054–85,195 CU** (`0` staging!) | **`1,113 B` tx** · **5,000 lamports** |
+| **Solana SBF treasury (`Standard128` Dual-Auth Cat-5)** | LiteSVM / Agave 4.3.2, 3-of-4 + 1-use `WOTS+C-Guard` | **7 txs** · **167,789–167,931 CU** (settle **164k CU**) | `4,564 B` staged · **35,000 lamports** |
 | **RX 6750 XT VRAM `coset_lde -> canopy` fusion** | Mesa RADV Wave32 (`0` spills) | **`1.06×–1.29×`** fused (`1` submit, `0` PCIe RT) | `2.39×` 1-signer `Poseidon2Gl24` prove |
 | **RX 6750 XT Poseidon2-12 Merkle (`2^20` leaves)** | Mesa RADV vs `i9-12900` CPU | **`39.29 ms`** vs `2,940.28 ms` (**`74.8×`**) | `10/10` planted faults caught |
 
@@ -74,7 +76,7 @@
 ## Run in 3 Commands
 
 ```sh
-# 1. Run Solana PQ treasury migration + 2-of-3 / 3-of-4 dual-auth 6-tx staging demo (requires OpenSSL 3+)
+# 1. Run Solana PQ treasury migration + 2-of-3 / 3-of-4 Everyday80 1-TX & Standard128 demo (requires OpenSSL 3+)
 cargo run --release -p qsag-cli --no-default-features --example solana_pq_treasury
 
 # 2. Run Ethereum Beam Chain regional verification benchmark (< 4.1 ms on multi-core x86-64)
@@ -92,7 +94,7 @@ QSAG_VK_DEVICE=0 cargo test -p qsag-agg --features vulkan --lib vulkan_wire_pari
 
 `qsag` is a research prototype with no external audit. Read [`ASSURANCE.md`](ASSURANCE.md) and [`crates/qsag-agg/SECURITY.md`](crates/qsag-agg/SECURITY.md) for per-claim boundaries:
 
-1. **Solana verification cost.** Two LiteSVM payments consumed 128,309,637 and 128,133,230 CU across multiple transactions. Each returned the full 32,598,360-lamport staging deposit. The fixed quorum root supports up to 64 leaves. The legacy migration proof runs in the host example. [Per-phase costs and reproduction commands](docs/SOLANA_PQ_CUSTODY.md)
+1. **Solana verification cost & capacity.** Two consecutive LiteSVM payments execute in **1 atomic tx (`85,054–85,195 CU`, `5,000` lamports, `0` staging rent)** under `Everyday80-1TX` (default) and **7 txs (`167,789–167,931 CU`, `164k CU` verify+settle, `35,000` lamports, full `24.38M`-lamport stage rent refunded)** under `Standard128` dual-auth. Each fixed quorum root supports up to `1,024` leaves (`h = 10`). The legacy migration proof runs in the host example. [Per-phase costs and reproduction commands](docs/SOLANA_PQ_CUSTODY.md)
 2. **Rust AIR vs. Lean model:** The Hem row AIR (`hem_quintic/rows.rs`) and committee leaf relation (`recursive_ivc/leaf.rs`) are currently written in Rust and modeled in Lean rather than emitted from Lean descriptors.
 3. **Cryptographic & extractor assumptions:** `zk-Hem v2` succinct QROM reductions remain conditional on Merkle root consistency, Merkle collision bounds, extractor bridging, and ideal-hash assumptions. `QSAGIVC2` has checked QROM error accounting (`< 2^-128`) without a mechanized Lean extractor yet.
 4. **Hardware GPU coverage:** Bit-exact Vulkan parity is verified on **AMD Radeon RX 6750 XT (RADV)**, **Apple M2 Max (MoltenVK, subgroup 32)**, and Linux **`llvmpipe` (subgroup 8)**. Physical Wave64, NVIDIA, and Intel GPUs still need parity test runs.
