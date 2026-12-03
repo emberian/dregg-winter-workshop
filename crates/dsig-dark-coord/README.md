@@ -129,7 +129,41 @@ The mechanism reveals `(tick*, volume*)` and each owner's own fill by design.
 - **Settlement privacy.** Which accounts settle, fee payment and submission timing are not hidden
   by fixed-size note commitments; that needs a shielded settlement pool and relayer.
 
-## Measured benchmarks (`i9-12900`, 22 worker threads, `--release`, 128-bit QROM at `t = 2^64`)
+## Post-Committee Shielded Dark FBA (`src/shielded_fba.rs`)
+
+`shielded_fba` implements Pedersen-folded `O(K = 64)` `co-LegoGroth16` over dishonest-majority
+`N_c`-of-`N_c` SPDZ (`Everyday80` default: `N_c = 7`, `1`-of-`7` privacy, `80`-bit statistical
+`edaBit` masking; `Standard128` reference: `N_c = 11`, `1`-of-`11` privacy, `128`-bit `edaBit`
+masking; full BLS12-381 `Fr` active SPDZ MAC `< 2^-254`; Ferreira simultaneous-opening
+identifiable abort):
+
+- **Phase 1 (`0` MPC admission gates):** Traders submit `48 B` BLS12-381 `G1` Pedersen order
+  commitments `C_i = q_i * G_{side,t} + r_i * H` with `GK-Admit` (`1`-of-`128` + `16`-bit strictly
+  positive range proof, preventing negative mod-`r` cancellation) and pairwise-verified additive
+  share commitments. Public aggregation sums `C_book = sum C_i` (`48 B`, independent of `N`).
+- **Phase 2 (`O(K = 64)` `co-LegoGroth16`):** Custodians locally sum their shares (`0 B` comm) and
+  prove the exact `4,676`-constraint (`2^13 = 8,192` QAP domain) Farkas crossing relation over
+  BLS12-381 `Fr`, independent of `N`.
+- **Phase 3 (1-tx Solana settlement, `0 B` resting-order leakage):** Emits `1,832 B` `FBVK` and
+  `207 B` `dreggference-darkfba` opcode 7 instructions (`192 B` compressed `(A, B, C)` proof)
+  verified by Agave 4.3.2 `sol_curve_*` syscalls (`98,786–104,559 CU`, `443–543 B` signed tx) for
+  `N = 64, 256, 1,024`. Unfilled resting orders never open on Solana and roll into `epoch + 1`.
+- **Formal verification (`lean/Dsig/DarkCoord/ShieldedFbaSound.lean`):** 13/13 `#audit_iacr_theorem`
+  pass (`0 sorry`) covering deployed `Everyday80` and `Standard128` parameters, Pedersen no-wrap
+  aggregation, `K = 64` Farkas crossing optimality with explicit witness extractor, `1`-of-`N_c`
+  share privacy bijection, perfect Pedersen hiding, resting-order clearing invariance, SPDZ MAC
+  uniqueness, and Ferreira identifiable abort.
+
+Command: `cargo run --release -p dsig-dark-coord --example emit_shielded_fba`
+
+| Tier (`N_c`) | Orders (`N`) | R1CS / Domain | Online Comm / Party | `GK-Admit` Batch Verify | SPDZ + `co-LegoGroth16` (All `N_c` Seq.) | Solana `op7` CU (Unbonded / Bonded) | Unfilled Hidden (`0 B` On-Chain) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Everyday80` (`7`) | `64` | `4,676` / `8,192` | `5.75 MiB` | `8 ms` | `1,498 ms` (`~214 ms`/party) | `98,786` / `99,452` | `31 / 64` |
+| `Everyday80` (`7`) | `256` | `4,676` / `8,192` | `5.75 MiB` | `18 ms` | `1,320 ms` (`~189 ms`/party) | `103,605` / `104,559` | `121 / 256` |
+| `Everyday80` (`7`) | `1,024` | `4,676` / `8,192` | `5.75 MiB` | `52 ms` | `1,395 ms` (`~199 ms`/party) | `103,605` / `104,523` | `523 / 1,024` |
+| `Standard128` (`11`) | `256` | `4,676` / `8,192` | `9.74 MiB` | `19 ms` | `3,163 ms` (`~288 ms`/party) | `103,605` / `104,379` | `120 / 256` |
+
+## Legacy Spartan+WHIR benchmarks (`i9-12900`, 22 worker threads, `--release`, 128-bit QROM at `t = 2^64`)
 
 Measured at `778259c` (2026-11-28). The prover has changed since (`325884f`, `0f02e0d`,
 `5bfbd2c` refactor `proof.rs`), so these numbers are not current; a re-measurement at the current
