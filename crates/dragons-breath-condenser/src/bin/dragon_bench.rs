@@ -2,12 +2,17 @@
 //! reference: a 30-layer SmolLM2 Q&A, a private LoRA step with VJP and SGD, a 2D PDE stencil, and a
 //! private biometric batch search with dead-drop PIR pickup.
 //!
-//! `dragon_bench [--out PATH] [--skip-llm] [--max-new N]`
+//! `dragon_bench [--out PATH] [--skip-llm] [--max-new N] [--workers HOST:PORT,...] [--spawn-local-workers N]`
+//!
+//! With `--workers` or `--spawn-local-workers` the SmolLM2 Q&A runs its sprayed side against real
+//! `dragon_worker` processes (silent and corrupting workers as `loss` and `byzantine` of the spawned
+//! fleet); the other programs keep the in-process simulated fleet.
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use dragons_breath_condenser::backend::{SprayConfig, SprayStats, SprayedBackend, SprayOutsourcer};
+use dragons_breath_condenser::net_pool::{spawn_local_pool, PoolOptions, TcpStripPool, WorkerFaults};
 use dragons_breath_condenser::dead_drop::{
     pickup_lwe, pickup_xor, post_matches, quantize_embeddings, Board, BiometricSearch, LwePirClient, LwePirServer, Match,
 };
@@ -28,7 +33,7 @@ fn stats_json(s: &SprayStats) -> Value {
     })
 }
 
-fn llm(max_new: usize, cfg: &SprayConfig) -> Result<Value, String> {
+fn llm(max_new: usize, cfg: &SprayConfig, pool: Option<TcpStripPool>) -> Result<Value, String> {
     let dir = default_model_dir().map_err(|e| e.to_string())?;
     let m = SmolLm::load(&dir).map_err(|e| e.to_string())?;
     let qw = m.quantize(QuantConfig::default()).map_err(|e| e.to_string())?;
@@ -39,7 +44,11 @@ fn llm(max_new: usize, cfg: &SprayConfig) -> Result<Value, String> {
         .collect();
     let prompts = ["What is the capital of France? Answer in one short sentence.", "How many r's are in strawberry?"];
     let mut clear = QuantLinear { weights: &qw, backend: ClearBackend::new(&qw) };
-    let mut spray = QuantLinear { weights: &qw, backend: SprayedBackend::new(&qw, cfg.clone()) };
+    let backend = match pool {
+        Some(p) => SprayedBackend::with_provider(&qw, cfg.clone(), Box::new(p)),
+        None => SprayedBackend::new(&qw, cfg.clone()),
+    };
+    let mut spray = QuantLinear { weights: &qw, backend };
     let mut runs = Vec::new();
     for p in prompts {
         let t = Instant::now();
@@ -135,23 +144,50 @@ fn biometric(cfg: &SprayConfig) -> Result<Value, String> {
 fn main() {
     let mut path = "validation/results/dragons_breath_benchmarks.json".to_string();
     let (mut skip_llm, mut max_new) = (false, 16usize);
+    let (mut endpoints, mut spawn_local) = (Vec::<String>::new(), 0usize);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--out" => path = it.next().expect("--out needs a value"),
             "--skip-llm" => skip_llm = true,
+            "--workers" => endpoints = it.next().expect("--workers needs a value").split(',').map(str::to_string).collect(),
+            "--spawn-local-workers" => spawn_local = it.next().and_then(|v| v.parse().ok()).expect("--spawn-local-workers needs a number"),
             "--max-new" => max_new = it.next().and_then(|v| v.parse().ok()).expect("--max-new needs a number"),
             other => { eprintln!("unknown argument {other}"); std::process::exit(2); }
         }
     }
-    let cfg = SprayConfig::default();
+    let mut cfg = SprayConfig::default();
     let mut results = serde_json::Map::new();
     let mut run = |name: &str, r: Result<Value, String>| match r {
         Ok(v) => { results.insert(name.to_string(), v); }
         Err(e) => { eprintln!("{name} FAILED: {e}"); std::process::exit(1); }
     };
     if !skip_llm {
-        run("tiny_llm_30_layer_sprayed_qa", llm(max_new, &cfg));
+        // Child workers live until the end of this block.
+        let mut _local = None;
+        let pool = if spawn_local > 0 {
+            let silent = (cfg.loss * spawn_local as f64).round() as usize;
+            let corrupt = (cfg.byzantine * spawn_local as f64).round() as usize;
+            let faults: Vec<WorkerFaults> = (0..spawn_local)
+                .map(|i| match i {
+                    i if i < silent => WorkerFaults { drop_prob: 1.0, ..Default::default() },
+                    i if i < silent + corrupt => WorkerFaults { corrupt_prob: 1.0, ..Default::default() },
+                    _ => WorkerFaults::default(),
+                })
+                .collect();
+            let (workers, pool) = spawn_local_pool(&faults, PoolOptions::default()).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+            eprintln!("spawned {spawn_local} local workers: pids {:?}", workers.pids());
+            _local = Some(workers);
+            Some(pool)
+        } else if !endpoints.is_empty() {
+            Some(TcpStripPool::connect(&endpoints, PoolOptions::default()).unwrap_or_else(|e| { eprintln!("connecting to workers: {e}"); std::process::exit(1) }))
+        } else {
+            None
+        };
+        if let Some(p) = &pool {
+            cfg.devices = p.len();
+        }
+        run("tiny_llm_30_layer_sprayed_qa", llm(max_new, &cfg, pool));
     }
     run("private_lora_forward_vjp_sgd", lora_step(4, 128, 8, 6).map_err(|e| e.to_string()).and_then(|d| demo("lora", d, 6, &cfg)));
     run("pde_stencil_2d", stencil(2, 12, 12, 4).map_err(|e| e.to_string()).and_then(|d| demo("stencil", d, 1, &cfg)));
