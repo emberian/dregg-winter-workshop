@@ -1003,6 +1003,400 @@ pub fn mine_and_settle5_on(ct: &Mlwe5Ct, w: &IntWeight, w_planes: &[Vec<u8>], pa
     Proj5Output { settled, z, proof, header: hdr, target, block, stats: st }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Post-Hadamard activation quantization and modulus (plane-count) selection
+// ---------------------------------------------------------------------------------------------------------
+
+/// Residue primes of the 4..=7-plane moduli: the prefix of this list of length `p` is the `p`-plane modulus.
+/// `PRIMES5` is the 5-prefix and `subring_ct_pt::Q_PT6` the 6-prefix.
+pub const PRIMES7: [u32; 7] = [251, 241, 239, 233, 229, 227, 223];
+
+/// Plane counts [`choose_planes`] considers.
+pub const PLANES_RANGE: std::ops::RangeInclusive<usize> = 4..=7;
+
+/// Product of the first `planes` entries of [`PRIMES7`].
+pub fn modulus_of_planes(planes: usize) -> u64 {
+    assert!((1..=PRIMES7.len()).contains(&planes));
+    PRIMES7[..planes].iter().map(|&p| p as u64).product()
+}
+
+/// Width of the integer activation `x_int = round(H_1024 (signs * x) / 32 / step)` fed to the encryptor.
+///
+/// `Int8` is the shipped path: no guard beyond the existing [`Dec5Plan::x_l2_max`] ball, bound `||x||_inf <= 127`
+/// only. `Int6` and `Int5` clamp to `[-31, 31]` / `[-15, 15]` and additionally carry the deterministic
+/// Cauchy-Schwarz guard `||x_int||_2 <= 0.35 * x_max * sqrt(K)` ([`guard_activation`]), which is what lets the
+/// message bound of [`choose_planes`] use `||x||_2 * ||W_n||_2` instead of `||x||_inf * ||W_n||_1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActQuant {
+    Int8,
+    Int6,
+    Int5,
+}
+
+/// The guard is `400 * ||x||^2 <= CS_GUARD_NUM * x_max^2 * K` with `CS_GUARD_NUM / 400 = 0.35^2`.
+pub const CS_GUARD_NUM: u128 = 49;
+pub const CS_GUARD_DEN: u128 = 400;
+
+impl ActQuant {
+    pub const fn x_max(self) -> u64 {
+        match self {
+            ActQuant::Int8 => 127,
+            ActQuant::Int6 => 31,
+            ActQuant::Int5 => 15,
+        }
+    }
+
+    /// Whether the deterministic Cauchy-Schwarz guard applies (and may be used in a message bound).
+    pub const fn guarded(self) -> bool {
+        !matches!(self, ActQuant::Int8)
+    }
+
+    /// Largest `||x_int||_2^2` the guard admits for a length-`k` row: `floor(0.35^2 * x_max^2 * k)`.
+    pub fn l2sq_limit(self, k: usize) -> u64 {
+        let xm = self.x_max() as u128;
+        ((CS_GUARD_NUM * xm * xm * k as u128) / CS_GUARD_DEN) as u64
+    }
+}
+
+fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let mut r = (n as f64).sqrt() as u128;
+    while r * r > n {
+        r -= 1;
+    }
+    while (r + 1) * (r + 1) <= n {
+        r += 1;
+    }
+    r
+}
+
+/// Outcome of [`guard_activation`] on one row: coordinates clamped to `[-x_max, x_max]` and the integer
+/// down-scale `num / 2^SCALE_SHIFT` applied afterwards (`num == 2^SCALE_SHIFT` means untouched).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActGuard {
+    pub clamped: usize,
+    pub scale_num: u64,
+    pub l2sq_before: u64,
+    pub l2sq_after: u64,
+}
+
+pub const SCALE_SHIFT: u32 = 16;
+
+impl ActGuard {
+    pub fn scaled_down(&self) -> bool {
+        self.scale_num < (1u64 << SCALE_SHIFT)
+    }
+}
+
+/// `sum x_i^2`.
+pub fn l2sq_i32(x: &[i32]) -> u64 {
+    x.iter().map(|&v| (v as i64 * v as i64) as u64).sum()
+}
+
+/// `round(x_rot / step)` clamped to `[-x_max, x_max]` (non-finite inputs map to `0`). Call [`guard_activation`] on
+/// each row of the result before encrypting it.
+pub fn quantize_rotated(x_rot: &[f32], step: f32, q: ActQuant) -> Vec<i32> {
+    let m = q.x_max() as f32;
+    x_rot.iter().map(|&v| {
+        let r = (v / step).round();
+        if r.is_finite() { r.clamp(-m, m) as i32 } else { 0 }
+    }).collect()
+}
+
+/// Make one activation row admissible before encryption: clamp to `[-x_max, x_max]`, then, for the guarded widths,
+/// if `||x||_2^2` exceeds [`ActQuant::l2sq_limit`] multiply by `num / 2^16` and truncate toward zero. `num` is the
+/// largest integer with `(num / 2^16)^2 * ||x||^2 <= limit`, so the result is inside the guard by construction
+/// (integer arithmetic only; checked again before returning).
+pub fn guard_activation(x: &mut [i32], q: ActQuant) -> ActGuard {
+    let m = q.x_max() as i32;
+    let mut clamped = 0usize;
+    for v in x.iter_mut() {
+        if *v > m || *v < -m {
+            *v = (*v).clamp(-m, m);
+            clamped += 1;
+        }
+    }
+    let before = l2sq_i32(x);
+    let one = 1u64 << SCALE_SHIFT;
+    if !q.guarded() {
+        return ActGuard { clamped, scale_num: one, l2sq_before: before, l2sq_after: before };
+    }
+    let limit = q.l2sq_limit(x.len());
+    if before <= limit {
+        return ActGuard { clamped, scale_num: one, l2sq_before: before, l2sq_after: before };
+    }
+    let num = isqrt_u128(((limit as u128) << (2 * SCALE_SHIFT)) / before as u128) as i64;
+    for v in x.iter_mut() {
+        *v = ((*v as i64 * num) / one as i64) as i32;
+    }
+    let after = l2sq_i32(x);
+    assert!(after <= limit, "integer rescale left ||x||^2 = {after} above the guard {limit}");
+    ActGuard { clamped, scale_num: num as u64, l2sq_before: before, l2sq_after: after }
+}
+
+/// `true` iff every coordinate is in `[-x_max, x_max]` and (guarded widths) `||x||_2^2 <= l2sq_limit`.
+pub fn activation_admissible(x: &[i32], q: ActQuant) -> bool {
+    let m = q.x_max() as i64;
+    x.iter().all(|&v| (v as i64).abs() <= m) && (!q.guarded() || l2sq_i32(x) <= q.l2sq_limit(x.len()))
+}
+
+/// Exact column norms of one (possibly stacked) projection, the only weight data a plane choice reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WeightNorms {
+    pub k: usize,
+    pub col_l2sq_max: u64,
+    pub col_l1_max: u64,
+    pub wmax: u32,
+}
+
+impl WeightNorms {
+    pub fn of(w: &IntWeight) -> Self {
+        Self { k: w.k, col_l2sq_max: w.col_l2sq_max, col_l1_max: w.col_l1_max, wmax: w.wmax }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundKind {
+    /// `||x||_inf * ||W_n||_1`.
+    Holder,
+    /// `floor(sqrt(l2sq_limit * ||W_n||_2^2))`, valid only behind [`guard_activation`].
+    CauchySchwarz,
+}
+
+/// Tight deterministic bound on `|X_t . W_n|` for any admissible row: the smaller of the Holder and (guarded
+/// widths) the Cauchy-Schwarz bound.
+pub fn message_bound(n: &WeightNorms, q: ActQuant) -> (u64, BoundKind) {
+    let holder = q.x_max() * n.col_l1_max;
+    if !q.guarded() {
+        return (holder, BoundKind::Holder);
+    }
+    let cs = isqrt_u128(q.l2sq_limit(n.k) as u128 * n.col_l2sq_max as u128) as u64;
+    if cs < holder { (cs, BoundKind::CauchySchwarz) } else { (holder, BoundKind::Holder) }
+}
+
+/// A plane count with its rounding parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanePlan {
+    pub planes: usize,
+    pub q: u64,
+    pub jr: JointRoundParams,
+    pub fail_log2: f64,
+    pub msg_bound: u64,
+    pub bound_kind: BoundKind,
+    pub msg_abs_max: i64,
+}
+
+impl PlanePlan {
+    pub fn modulus_bits(&self) -> f64 {
+        (self.q as f64).log2()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaneChoiceError {
+    /// No plane count in the requested range admits a `Delta` meeting both the `2^-64` noise budget and the
+    /// message window of the activation bound.
+    NoPlaneCountFits { largest_tried: usize },
+}
+
+/// Parameters of exactly `planes` planes: the smallest `Delta = 2^db` meeting the `2^-64` union noise budget
+/// over `entries` outputs, kept only if its symmetric message window `[-m_bias, msg_max]` (half of `Z_Q` is the
+/// unwrap domain, so `msg_abs_max ~ Q / (4 Delta)`) covers `message_bound`. A larger `Delta` only shrinks the
+/// window, so the smallest noise-feasible one is the only candidate.
+pub fn plan_for_planes(n: &WeightNorms, q: ActQuant, entries: usize, planes: usize) -> Option<PlanePlan> {
+    let modulus = modulus_of_planes(planes);
+    let h = (modulus - 1) / 2;
+    let (bound, kind) = message_bound(n, q);
+    for db in 4..=40u32 {
+        let tau = ((1u64 << db) / 4 - 1) as f64;
+        let fail = bernstein_tail_log2(n.col_l2sq_max, n.wmax, tau) + (entries.max(1) as f64).log2();
+        if fail > DEC5_FAIL_LOG2_MAX {
+            continue;
+        }
+        let delta = 1u64 << db;
+        if delta >= h {
+            return None;
+        }
+        let window = (h - delta / 2) / delta;
+        if window < 4 {
+            return None;
+        }
+        let bias = window / 2;
+        if (bias as u128) * (delta as u128) + delta as u128 >= h as u128 {
+            return None;
+        }
+        let jr = JointRoundParams::new(modulus, db, bias);
+        let msg_abs_max = (-jr.msg_min()).min(jr.msg_max()) - 1;
+        if msg_abs_max < 0 || (msg_abs_max as u64) < bound {
+            return None;
+        }
+        return Some(PlanePlan { planes, q: modulus, jr, fail_log2: fail, msg_bound: bound, bound_kind: kind, msg_abs_max });
+    }
+    None
+}
+
+/// Smallest plane count in [`PLANES_RANGE`] whose [`plan_for_planes`] succeeds, from the real column norms of the
+/// projection and the activation width.
+pub fn choose_planes(n: &WeightNorms, q: ActQuant, entries: usize) -> Result<PlanePlan, PlaneChoiceError> {
+    PLANES_RANGE
+        .clone()
+        .find_map(|p| plan_for_planes(n, q, entries, p))
+        .ok_or(PlaneChoiceError::NoPlaneCountFits { largest_tried: *PLANES_RANGE.end() })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Shared-sign horizontal stacking
+// ---------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StackError {
+    Empty,
+    /// Part `part` has a different input width than part 0.
+    WidthMismatch { part: usize, k: usize, expected: usize },
+    /// Part `part`'s sign vector is not `k` long.
+    SignsLength { part: usize, len: usize, expected: usize },
+    /// Part `part`'s Hadamard signs differ from part 0's first at index `index`.
+    SignsDiffer { part: usize, index: usize },
+}
+
+impl std::fmt::Display for StackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StackError::Empty => write!(f, "no parts to stack"),
+            StackError::WidthMismatch { part, k, expected } => write!(f, "part {part} has K = {k}, expected {expected}"),
+            StackError::SignsLength { part, len, expected } => write!(f, "part {part} has {len} signs, expected {expected}"),
+            StackError::SignsDiffer { part, index } => write!(f, "part {part} Hadamard signs differ from part 0 at index {index}"),
+        }
+    }
+}
+
+impl std::error::Error for StackError {}
+
+/// `[W_a | W_b | ...]` of projections that share `H_1024 (signs * x)`: one encryption of the rotated activation
+/// serves every part, whose output columns are `col_ranges[i]` of the stacked product.
+pub struct StackedWeight {
+    pub weight: IntWeight,
+    pub signs: Vec<i8>,
+    pub col_ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl StackedWeight {
+    /// Stack `(weight, signs)` parts, refusing (never panicking) unless every part has the same width and the
+    /// same Hadamard signs as part 0. The signs are the secret-free public per-projection vector of the model, so
+    /// the check is exact equality, performed at load.
+    pub fn try_hstack(name: &str, parts: &[(&IntWeight, &[i8])]) -> Result<Self, StackError> {
+        let (w0, s0) = *parts.first().ok_or(StackError::Empty)?;
+        for (i, &(w, s)) in parts.iter().enumerate() {
+            if w.k != w0.k {
+                return Err(StackError::WidthMismatch { part: i, k: w.k, expected: w0.k });
+            }
+            if s.len() != w0.k {
+                return Err(StackError::SignsLength { part: i, len: s.len(), expected: w0.k });
+            }
+            if let Some(index) = s.iter().zip(s0).position(|(a, b)| a != b) {
+                return Err(StackError::SignsDiffer { part: i, index });
+            }
+        }
+        let ws: Vec<&IntWeight> = parts.iter().map(|p| p.0).collect();
+        let weight = IntWeight::hstack(name, &ws);
+        let mut start = 0;
+        let col_ranges = ws.iter().map(|w| { let r = start..start + w.n; start += w.n; r }).collect();
+        Ok(Self { weight, signs: s0.to_vec(), col_ranges })
+    }
+}
+
+/// Exact integer product `X (t x K) * W (K x N)` in `i64`, row-major.
+pub fn int_matmul(x: &[i32], t: usize, w: &IntWeight) -> Vec<i64> {
+    assert_eq!(x.len(), t * w.k);
+    let mut y = vec![0i64; t * w.n];
+    for r in 0..t {
+        let yr = &mut y[r * w.n..(r + 1) * w.n];
+        for kk in 0..w.k {
+            let xv = x[r * w.k + kk] as i64;
+            if xv == 0 {
+                continue;
+            }
+            for (acc, &wv) in yr.iter_mut().zip(&w.w[kk * w.n..(kk + 1) * w.n]) {
+                *acc += xv * wv as i64;
+            }
+        }
+    }
+    y
+}
+
+/// One trunk projection of the model graph: which matrix, its `K x N`, and the shared-sign group it stacks into
+/// (projections in one group read the same `H_1024 (signs * x)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrunkProj {
+    pub name: &'static str,
+    pub k: usize,
+    pub n: usize,
+    pub stack_group: Option<&'static str>,
+}
+
+/// Trunk matrices of layer `layer` of Ternary-Bonsai-2.5-27B (`i % 4 == 3` full attention, else Gated-DeltaNet).
+pub fn qwen35_27b_layer_projs(layer: usize) -> Vec<TrunkProj> {
+    let p = |name, k, n, g| TrunkProj { name, k, n, stack_group: g };
+    let mut v = if layer % 4 == 3 {
+        vec![p("q_proj", 5120, 12288, Some("qkv")), p("k_proj", 5120, 1024, Some("qkv")), p("v_proj", 5120, 1024, Some("qkv")), p("o_proj", 6144, 5120, None)]
+    } else {
+        vec![p("in_proj_qkv", 5120, 10240, Some("qkvz")), p("in_proj_z", 5120, 6144, Some("qkvz")), p("out_proj", 6144, 5120, None)]
+    };
+    v.push(p("gate_proj", 5120, 17408, Some("mlp_in")));
+    v.push(p("up_proj", 5120, 17408, Some("mlp_in")));
+    v.push(p("down_proj", 17408, 5120, None));
+    v
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackReport {
+    pub calls_unstacked: usize,
+    pub calls_stacked: usize,
+    /// `sum K` over trunk matrices per token (one `K`-wide encrypted row each).
+    pub query_k_unstacked: usize,
+    pub query_k_stacked: usize,
+    /// Largest stacked output width.
+    pub max_stacked_n: usize,
+}
+
+impl StackReport {
+    pub fn query_reduction(&self) -> f64 {
+        1.0 - self.query_k_stacked as f64 / self.query_k_unstacked as f64
+    }
+}
+
+/// Trunk call count and per-token query width with and without stacking every shared-sign group.
+pub fn stack_report(layers: usize) -> StackReport {
+    let mut r = StackReport { calls_unstacked: 0, calls_stacked: 0, query_k_unstacked: 0, query_k_stacked: 0, max_stacked_n: 0 };
+    for l in 0..layers {
+        let projs = qwen35_27b_layer_projs(l);
+        let mut groups: Vec<(&str, usize, usize)> = Vec::new();
+        for pr in &projs {
+            r.calls_unstacked += 1;
+            r.query_k_unstacked += pr.k;
+            match pr.stack_group {
+                Some(g) => match groups.iter_mut().find(|e| e.0 == g) {
+                    Some(e) => e.2 += pr.n,
+                    None => groups.push((g, pr.k, pr.n)),
+                },
+                None => {
+                    r.calls_stacked += 1;
+                    r.query_k_stacked += pr.k;
+                    r.max_stacked_n = r.max_stacked_n.max(pr.n);
+                }
+            }
+        }
+        for &(_, k, n) in &groups {
+            r.calls_stacked += 1;
+            r.query_k_stacked += k;
+            r.max_stacked_n = r.max_stacked_n.max(n);
+        }
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1016,6 +1410,201 @@ mod tests {
         let codes: Vec<i8> = (0..n * k).map(|_| (next() % 3) as i8 - 1).collect();
         let scales: Vec<f32> = (0..n * k / GROUP).map(|_| 0.01 * (0.85 + 0.3 * (next() % 1000) as f32 / 1000.0)).collect();
         IntWeight::from_ternary("toy", &codes, &scales, n, k, lq)
+    }
+
+    fn bonsai_like_weight(k: usize, n: usize, lq: u32, seed: u64) -> IntWeight {
+        let mut s = seed;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        let codes: Vec<i8> = (0..n * k)
+            .map(|_| if next() % 1000 < 672 { if next() & 1 == 0 { 1 } else { -1 } } else { 0 })
+            .collect();
+        let scales: Vec<f32> = (0..n * k / GROUP).map(|_| 0.01 * (0.86 + 0.28 * (next() % 1000) as f32 / 1000.0)).collect();
+        IntWeight::from_ternary("bonsai-like", &codes, &scales, n, k, lq)
+    }
+
+    fn random_signs(k: usize, seed: u64) -> Vec<i8> {
+        let mut s = seed;
+        (0..k).map(|_| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); if (s >> 40) & 1 == 0 { 1 } else { -1 } }).collect()
+    }
+
+    #[test]
+    fn act_guard_scales_adversarial_dense_rows_and_leaves_honest_rows_alone() {
+        let k = 5120;
+        for q in [ActQuant::Int6, ActQuant::Int5] {
+            let m = q.x_max() as i32;
+            // Dense extremal row: ||x||^2 = x_max^2 K, far above 0.35^2 x_max^2 K.
+            let signs = random_signs(k, 9);
+            let mut x: Vec<i32> = signs.iter().map(|&s| s as i32 * m).collect();
+            assert!(!activation_admissible(&x, q));
+            let g = guard_activation(&mut x, q);
+            assert!(g.scaled_down() && g.clamped == 0);
+            assert!(g.l2sq_after <= q.l2sq_limit(k) && activation_admissible(&x, q));
+            assert_eq!(g.l2sq_after, l2sq_i32(&x));
+            // Truncation toward zero (never up) costs at most one unit per coordinate, so the result stays close to the limit.
+            assert!(g.l2sq_after as f64 >= 0.7 * q.l2sq_limit(k) as f64);
+            // Honest row at crest 3.7: ||x|| = 0.27 x_max sqrt(K) is inside the guard and bit-untouched.
+            let mut honest: Vec<i32> = (0..k).map(|i| ((i as i64 * 2654435761 % 1000 - 500) as f64 / 500.0 * 0.47 * m as f64).round() as i32).collect();
+            let before = honest.clone();
+            let g = guard_activation(&mut honest, q);
+            assert!(!g.scaled_down() && g.clamped == 0 && honest == before);
+            // Out-of-range input is clamped first.
+            let mut wild = vec![0i32; k];
+            (wild[0], wild[1]) = (i32::MAX, i32::MIN);
+            assert_eq!(guard_activation(&mut wild, q).clamped, 2);
+            assert_eq!(wild[..2], [m, -m]);
+        }
+        // INT8 is untouched by the guard (shipped behaviour): dense extremal rows pass through bit-identical.
+        let mut x8 = vec![127i32; k];
+        let g8 = guard_activation(&mut x8, ActQuant::Int8);
+        assert!(!g8.scaled_down() && x8.iter().all(|&v| v == 127));
+        // quantize_rotated rounds and clamps.
+        assert_eq!(quantize_rotated(&[0.4, 0.6, -100.0, f32::NAN, 1e30], 1.0, ActQuant::Int6), vec![0, 1, -31, 0, 31]);
+    }
+
+    #[test]
+    fn act_guard_dirac_preimage_clamps_after_h1024_and_worst_row_stays_in_message_window() {
+        let k = 5120;
+        let signs = random_signs(k, 3);
+        // x = signs * H_1024(e_0) * A: the public self-inverse rotation maps it to the spike A * e_0 in every block.
+        let mut h0 = vec![0f32; k];
+        h0[0] = 1.0;
+        signed_fwht_f32(&mut h0, &vec![1i8; k], HADAMARD_BLOCK);
+        let a = 1000.0f32;
+        let mut x: Vec<f32> = h0.iter().zip(&signs).map(|(&v, &s)| v * s as f32 * a).collect();
+        signed_fwht_f32(&mut x, &signs, HADAMARD_BLOCK);
+        assert!((x[0] - a).abs() < 0.5 && x[1..HADAMARD_BLOCK].iter().all(|v| v.abs() < 0.01));
+        for q in [ActQuant::Int6, ActQuant::Int5] {
+            let mut xi = quantize_rotated(&x, 1.0, q);
+            let g = guard_activation(&mut xi, q);
+            assert_eq!((xi[0], g.clamped, g.scaled_down()), (q.x_max() as i32, 0, false));
+            assert!(xi[1..].iter().all(|&v| v == 0));
+            assert!(activation_admissible(&xi, q));
+        }
+        // Worst case for the bound: the row sign-aligned to the densest column of W, then guarded. The exact
+        // integer product stays inside the message window of the plane choice made from the same norms.
+        let w = bonsai_like_weight(k, 32, 12, 17);
+        let norms = WeightNorms::of(&w);
+        for q in [ActQuant::Int6, ActQuant::Int5, ActQuant::Int8] {
+            let plan = choose_planes(&norms, q, 16 * 5120).expect("plan");
+            for j in 0..w.n {
+                let mut xi: Vec<i32> = (0..k).map(|kk| q.x_max() as i32 * (w.w[kk * w.n + j] as i32).signum()).collect();
+                guard_activation(&mut xi, q);
+                let y = int_matmul(&xi, 1, &w);
+                assert!(y.iter().all(|&v| v.unsigned_abs() <= plan.msg_bound && (v.unsigned_abs() as i64) <= plan.msg_abs_max), "{q:?} col {j}");
+            }
+        }
+    }
+
+    #[test]
+    fn plane_choice_int8_matches_existing_q5_plan_and_narrow_acts_never_need_more_planes() {
+        let w = bonsai_like_weight(5120, 64, 12, 5);
+        let norms = WeightNorms::of(&w);
+        let entries = 16 * 5120;
+        // INT8 Holder path at 5 planes reproduces the shipped Dec5Plan's Delta (same noise rule, same window).
+        let p8 = plan_for_planes(&norms, ActQuant::Int8, entries, 5);
+        let shipped = Dec5Plan::for_weight(&w, entries);
+        if let Some(p) = p8 {
+            assert_eq!((p.jr.delta_bits, p.jr.m_bias, p.q), (shipped.jr.delta_bits, shipped.jr.m_bias, Q5));
+        }
+        // (K, lq, expected planes at INT8 / INT6 / INT5), from the column norms of Bonsai-like weights
+        // (density 0.672, +-14% group scales), union over T = 16 rows of the real output width.
+        let table: [(usize, u32, usize, [usize; 3]); 8] = [
+            (17408, 12, 5120, [6, 5, 5]),
+            (17408, 100, 5120, [7, 6, 6]),
+            (5120, 1, 34816, [5, 4, 4]),
+            (5120, 2, 34816, [5, 4, 4]),
+            (6144, 2, 5120, [5, 5, 4]),
+            (5120, 3, 34816, [5, 5, 4]),
+            (5120, 12, 34816, [5, 5, 5]),
+            (6144, 8, 5120, [5, 5, 5]),
+        ];
+        for (k, lq, n_out, expect) in table {
+            let w = bonsai_like_weight(k, 16, lq, k as u64 + lq as u64);
+            let n = WeightNorms::of(&w);
+            let got: Vec<PlanePlan> = [ActQuant::Int8, ActQuant::Int6, ActQuant::Int5]
+                .iter()
+                .map(|&q| choose_planes(&n, q, 16 * n_out).expect("some plane count fits"))
+                .collect();
+            let planes: Vec<usize> = got.iter().map(|p| p.planes).collect();
+            eprintln!(
+                "K={k} lq={lq} l1={} l2sq={} planes int8/6/5 = {planes:?} bits {:.1}/{:.1}/{:.1} bound {}/{}/{} ({:?})",
+                n.col_l1_max, n.col_l2sq_max, got[0].modulus_bits(), got[1].modulus_bits(), got[2].modulus_bits(),
+                got[0].msg_bound, got[1].msg_bound, got[2].msg_bound, got[2].bound_kind
+            );
+            assert_eq!(planes, expect, "K={k} lq={lq}");
+            for p in &got {
+                assert!(p.fail_log2 <= DEC5_FAIL_LOG2_MAX && p.msg_abs_max as u64 >= p.msg_bound);
+            }
+            assert_eq!(got[0].bound_kind, BoundKind::Holder);
+            // A smaller plane count than the chosen one never fits (the choice is minimal).
+            for (p, q) in got.iter().zip([ActQuant::Int8, ActQuant::Int6, ActQuant::Int5]) {
+                if p.planes > *PLANES_RANGE.start() {
+                    assert!(plan_for_planes(&n, q, 16 * n_out, p.planes - 1).is_none());
+                }
+            }
+        }
+    }
+
+    /// The tightness of a guarded plan rests on the guard: without it (Holder only at INT5) the same weight
+    /// needs the INT8-class plane count, and with it the CS bound is strictly smaller than the Holder bound.
+    #[test]
+    fn plane_choice_cs_bound_is_what_buys_the_drop() {
+        let w = bonsai_like_weight(17408, 16, 12, 1);
+        let n = WeightNorms::of(&w);
+        let (m5, kind) = message_bound(&n, ActQuant::Int5);
+        assert_eq!(kind, BoundKind::CauchySchwarz);
+        assert!(m5 < ActQuant::Int5.x_max() * n.col_l1_max);
+        let holder_only = WeightNorms { col_l2sq_max: u64::MAX / (1 << 40), ..n };
+        // Inflating l2 (so CS stops helping) pushes the choice back up; it must never go below.
+        let big = choose_planes(&holder_only, ActQuant::Int5, 16 * 5120);
+        assert!(big.map(|p| p.planes).unwrap_or(99) >= choose_planes(&n, ActQuant::Int5, 16 * 5120).unwrap().planes);
+        // An impossible weight is an error, not a panic.
+        let huge = WeightNorms { k: 17408, col_l2sq_max: 1 << 60, col_l1_max: 1 << 50, wmax: 127 };
+        assert!(choose_planes(&huge, ActQuant::Int8, 1 << 20).is_err());
+    }
+
+    #[test]
+    fn shared_sign_stack_rejects_mismatched_signs_and_equals_concatenated_products() {
+        let k = 256;
+        let signs = random_signs(k, 41);
+        let a = toy_weight(k, 12, 4, 1);
+        let b = toy_weight(k, 20, 4, 2);
+        let c = toy_weight(k, 7, 4, 3);
+        let st = StackedWeight::try_hstack("abc", &[(&a, &signs), (&b, &signs), (&c, &signs)]).expect("same signs stack");
+        assert_eq!((st.weight.k, st.weight.n), (k, 39));
+        assert_eq!(st.col_ranges, vec![0..12, 12..32, 32..39]);
+        let t = 3;
+        let x: Vec<i32> = (0..t * k).map(|i| ((i * 37 % 63) as i32) - 31).collect();
+        let y = int_matmul(&x, t, &st.weight);
+        for (part, r) in [&a, &b, &c].into_iter().zip(&st.col_ranges) {
+            let yp = int_matmul(&x, t, part);
+            for row in 0..t {
+                assert_eq!(y[row * 39 + r.start..row * 39 + r.end], yp[row * part.n..(row + 1) * part.n]);
+            }
+        }
+        // Column norms of the stack are the max of the parts' (what the plane choice reads).
+        assert_eq!(st.weight.col_l2sq_max, a.col_l2sq_max.max(b.col_l2sq_max).max(c.col_l2sq_max));
+        // One flipped sign anywhere is refused with the first offending index; other malformed inputs too.
+        let mut bad = signs.clone();
+        bad[200] = -bad[200];
+        assert_eq!(StackedWeight::try_hstack("x", &[(&a, &signs), (&b, &bad)]).err(), Some(StackError::SignsDiffer { part: 1, index: 200 }));
+        assert_eq!(StackedWeight::try_hstack("x", &[(&a, &signs), (&b, &signs[..k - 1])]).err(), Some(StackError::SignsLength { part: 1, len: k - 1, expected: k }));
+        let narrow = toy_weight(128, 4, 4, 4);
+        assert_eq!(StackedWeight::try_hstack("x", &[(&a, &signs), (&narrow, &signs[..128])]).err(), Some(StackError::WidthMismatch { part: 1, k: 128, expected: k }));
+        assert_eq!(StackedWeight::try_hstack("x", &[]).err(), Some(StackError::Empty));
+    }
+
+    #[test]
+    fn stack_report_counts_calls_and_query_bytes_of_the_27b_trunk() {
+        let r = stack_report(64);
+        eprintln!("{r:?} query reduction {:.4}", r.query_reduction());
+        assert_eq!((r.calls_unstacked, r.calls_stacked), (400, 256));
+        assert_eq!((r.query_k_unstacked, r.query_k_stacked), (2_899_968, 2_162_688));
+        assert!((r.query_reduction() - 0.254).abs() < 5e-4, "{}", r.query_reduction());
+        assert_eq!(r.max_stacked_n, 34816);
     }
 
     /// The branchless signed lazy folds replaced the split positive/negative `u128` accumulators:

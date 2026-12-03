@@ -1,0 +1,127 @@
+== lib tests
+test bonsai_ternary_pouw::tests::act_guard_scales_adversarial_dense_rows_and_leaves_honest_rows_alone ... ok
+test bonsai_ternary_pouw::tests::stack_report_counts_calls_and_query_bytes_of_the_27b_trunk ... ok
+test edge_head::tests::head_rejects_non_ternary_packs ... ok
+test edge_head::tests::head_applies_the_final_norm ... ok
+test edge_head::tests::argmax_and_top_k_match_a_sort ... ok
+test edge_head::tests::tree_shapes ... ok
+test lpn_mask::profile::tests::trunk_hint_bytes_pinned ... ok
+test lpn_mask::profile::tests::trunk_shape_list_matches_inventory ... ok
+test lpn_mask::tests::ec_setup_speedup ... ignored
+test lpn_mask::tests::dual_floor_first_moment ... ok
+test lpn_mask::tests::share_input_monotone_counter_distinct_under_fixed_seed ... ok
+test stream_reinspire::tests::aux_transform_inverts_and_multiplies_negacyclically ... ok
+test edge_head::tests::pad_rows_have_the_shape_of_real_rows ... ok
+test stream_reinspire::tests::galois_and_shift_secret_reuse_is_refuted ... ok
+test lpn_mask::tests::deployed_params_pinned ... ok
+test bonsai_ternary_pouw::tests::plane_choice_cs_bound_is_what_buys_the_drop ... ok
+test stream_reinspire::tests::independent_secrets_do_not_cancel ... ok
+test stream_reinspire::tests::production_layer_derives_a_window ... ok
+test bonsai_ternary_pouw::tests::act_guard_dirac_preimage_clamps_after_h1024_and_worst_row_stays_in_message_window ... ok
+test stream_reinspire::tests::profile_sizes_and_defaults ... ok
+test stream_reinspire::tests::q_stream_is_prime_and_gadget_covers_it ... ok
+test lpn_mask::tests::dense_rows_depend_on_n1 ... ok
+test lpn_mask::profile::tests::reproduces_scout_table ... ok
+test stream_reinspire::tests::chain_inputs_match_the_direct_monomial_sum ... ok
+test lpn_mask::profile::tests::profiles_are_pareto_ordered ... ok
+test bonsai_ternary_pouw::tests::shared_sign_stack_rejects_mismatched_signs_and_equals_concatenated_products ... ok
+test lpn_mask::tests::batches_draw_fresh_masks ... ok
+test lpn_mask::tests::expand_convolute_structure_and_determinism ... ok
+test lpn_mask::tests::offline_refuses_hint_of_another_l ... ok
+test lpn_mask::tests::hint_refuses_other_generator_and_other_profile ... ok
+test edge_head::tests::head_logits_equal_the_dense_reference ... ok
+test bonsai_ternary_pouw::tests::plane_choice_int8_matches_existing_q5_plan_and_narrow_acts_never_need_more_planes ... ok
+test lpn_mask::tests::unmask_refuses_other_weight_and_hint_refuses_wrapping_weight ... ok
+test stream_reinspire::tests::independent_secret_per_row_and_one_layer_use ... ok
+test lpn_mask::tests::expand_convolute_equals_its_dense_form ... ok
+test lpn_mask::tests::settle_refuses_partials_out_of_order ... ok
+test edge_head::tests::batch_is_constant_for_every_acceptance_length ... ok
+test lpn_mask::tests::settle_refuses_partials_of_different_calls ... ok
+test stream_reinspire::tests::verdict_is_independent_of_the_secret ... ok
+test lpn_mask::tests::unmask_refuses_settlement_of_another_batch ... ok
+test lpn_mask::tests::prange_trials_match_prediction ... ok
+test lpn_mask::tests::verify_pair_rejects_malformed_input_without_retiring_the_key ... ok
+test lpn_mask::tests::custodian0_cannot_invert_full_row_rank_y ... ok
+test lpn_digits::tests::wide_weight_round_trip_exact_through_lpn_mask ... ok
+test lpn_mask::tests::dual_distinguisher_rate_matches_miss_log2 ... ok
+test lpn_mask::tests::round_trip_exact ... ok
+test lpn_mask::tests::expand_convolute_keeps_integrity_and_range_checks ... ok
+test stream_reinspire::tests::tamper_is_rejected_before_the_secret_is_read ... ok
+test lpn_mask::tests::wrong_product_entry_is_refused_and_retires_the_key ... ok
+test stream_reinspire::tests::exact_recovery_single_and_multi_row ... ok
+test stream_reinspire::tests::multi_width_layers_recover_exactly ... ok
+test lpn_mask::tests::rejects_settle_forgery_by_miner_plus_corrupt_custodian ... ok
+test lpn_mask::tests::every_profile_and_generator_recovers_exactly ... ok
+test result: ok. 52 passed; 0 failed; 1 ignored; 0 measured; 218 filtered out; finished in 0.83s
+== lpn expand-convolute setup speedup (ignored bench test)
+swarm-build: swarm-claude3-hfhss-2923739 cap=48G :: cargo test --release -p dark-pouw --lib ec_setup_speedup -- --ignored --nocapture
+    --> crates/dark-pouw/src/stream_reinspire.rs:1222:24
+1222 |     pub fn settle_scan(lp: &StreamLayerParams, w: &IntWeight, pending: &StreamPending, y5: &[i64], z: &[i32]) -> Option<Settled<Ve...
+    --> crates/dark-pouw/src/stream_reinspire.rs:1062:5
+1060 | pub struct StreamSession {
+1061 |     params: StreamParams,
+1062 |     crs: Digest,
+    --> crates/dark-pouw/src/stream_reinspire.rs:1595:9
+1592 |     struct Setup {
+...
+1595 |         mask: StreamMaskPublic,
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running unittests src/lib.rs (/srv/cargo-target/hfhss-claude3/release/deps/dark_pouw-ff5d92fbdd09adb2)
+running 1 test
+Legacy1024  n1=1024  K=5120 N=2048: L^T W dense    107.9 ms ec    17.2 ms (  6.3x) | mask T=8 dense     1.9 ms ec    0.5 ms (  4.2x) | ec generate 3.6 ms
+Standard128 n1=512   K=5120 N=2048: L^T W dense     47.4 ms ec    13.3 ms (  3.6x) | mask T=8 dense     1.5 ms ec    0.5 ms (  2.8x) | ec generate 2.8 ms
+Everyday80  n1=256   K=5120 N=2048: L^T W dense     22.9 ms ec    13.2 ms (  1.7x) | mask T=8 dense     1.1 ms ec    0.6 ms (  1.8x) | ec generate 4.2 ms
+test lpn_mask::tests::ec_setup_speedup ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 270 filtered out; finished in 0.83s
+== plane choice / stack report tables
+swarm-build: swarm-claude3-hfhss-2923808 cap=48G :: cargo test --release -p dark-pouw --lib -- plane_choice stack_report --nocapture --test-threads=1
+    --> crates/dark-pouw/src/stream_reinspire.rs:1222:24
+1222 |     pub fn settle_scan(lp: &StreamLayerParams, w: &IntWeight, pending: &StreamPending, y5: &[i64], z: &[i32]) -> Option<Settled<Ve...
+    --> crates/dark-pouw/src/stream_reinspire.rs:1062:5
+1060 | pub struct StreamSession {
+1061 |     params: StreamParams,
+1062 |     crs: Digest,
+    --> crates/dark-pouw/src/stream_reinspire.rs:1595:9
+1592 |     struct Setup {
+...
+1595 |         mask: StreamMaskPublic,
+    Finished `release` profile [optimized] target(s) in 0.05s
+     Running unittests src/lib.rs (/srv/cargo-target/hfhss-claude3/release/deps/dark_pouw-ff5d92fbdd09adb2)
+running 3 tests
+test bonsai_ternary_pouw::tests::plane_choice_cs_bound_is_what_buys_the_drop ... ok
+test bonsai_ternary_pouw::tests::plane_choice_int8_matches_existing_q5_plan_and_narrow_acts_never_need_more_planes ... K=17408 lq=12 l1=141535 l2sq=1715515 planes int8/6/5 = [6, 5, 5] bits 47.3/39.5/39.5 bound 17974945/1875000/907258 (CauchySchwarz)
+K=17408 lq=100 l1=1177802 l2sq=118546520 planes int8/6/5 = [7, 6, 6] bits 55.1/47.3/47.3 bound 149580854/15586498/7541854 (CauchySchwarz)
+K=5120 lq=1 l1=3477 l2sq=3477 planes int8/6/5 = [5, 4, 4] bits 39.5/31.6/31.6 bound 441579/45779/22151 (CauchySchwarz)
+K=5120 lq=2 l1=7056 l2sq=14112 planes int8/6/5 = [5, 4, 4] bits 39.5/31.6/31.6 bound 896112/92227/44626 (CauchySchwarz)
+K=6144 lq=2 l1=8390 l2sq=16780 planes int8/6/5 = [5, 5, 4] bits 39.5/39.5/31.6 bound 1065530/110166/53306 (CauchySchwarz)
+K=5120 lq=3 l1=10431 l2sq=31293 planes int8/6/5 = [5, 5, 4] bits 39.5/39.5/31.6 bound 1324737/137337/66453 (CauchySchwarz)
+K=5120 lq=12 l1=41916 l2sq=509276 planes int8/6/5 = [5, 5, 5] bits 39.5/39.5/39.5 bound 5323332/554040/268083 (CauchySchwarz)
+K=6144 lq=8 l1=33427 l2sq=271291 planes int8/6/5 = [5, 5, 5] bits 39.5/39.5/39.5 bound 4245229/442968/214339 (CauchySchwarz)
+ok
+test bonsai_ternary_pouw::tests::stack_report_counts_calls_and_query_bytes_of_the_27b_trunk ... StackReport { calls_unstacked: 400, calls_stacked: 256, query_k_unstacked: 2899968, query_k_stacked: 2162688, max_stacked_n: 34816 } query reduction 0.2542
+ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 268 filtered out; finished in 0.05s
+== masked KV traffic
+swarm-build: swarm-claude3-hfhss-2923866 cap=48G :: cargo test --release -p dark-pouw --bin bonsai27b_full_layer0_3proc -- attn_kv_masked --nocapture --test-threads=1
+    --> crates/dark-pouw/src/stream_reinspire.rs:1222:24
+1222 |     pub fn settle_scan(lp: &StreamLayerParams, w: &IntWeight, pending: &StreamPending, y5: &[i64], z: &[i32]) -> Option<Settled<Ve...
+   --> crates/dark-pouw/src/bonsai_ternary_pouw.rs:673:4
+673 | fn sub_mod(a: u64, b: u64, p: u64) -> u64 {
+    --> crates/dark-pouw/src/stream_reinspire.rs:1062:5
+1060 | pub struct StreamSession {
+1061 |     params: StreamParams,
+1062 |     crs: Digest,
+   Compiling dark-pouw v0.1.0 (/home/build/claude3-hfhss/crates/dark-pouw)
+    Finished `release` profile [optimized] target(s) in 15.16s
+     Running unittests src/bin/bonsai27b_full_layer0_3proc.rs (/srv/cargo-target/hfhss-claude3/release/deps/bonsai27b_full_layer0_3proc-985f6516f15007b2)
+running 2 tests
+test attn_rns::tests::attn_kv_masked_equals_legacy_multistep ... ok
+test attn_rns::tests::attn_kv_masked_traffic_per_step ... ctx    64: decode step, QK^T + E V of one layer: legacy 14.718 MB [measured]; masked 4.068 MB (online 0.247, offline 3.822) + append of the new row 0.1639 MB; ratio 3.62x (3.48x with the append); stored per custodian: masked 4.3 MB
+KV_AB_JSON {"ctx":64,"legacy_total":14717858,"legacy_measured":true,"masked_online":246640,"masked_offline":3821618,"append_online":65632,"append_offline":98312}
+ctx   256: decode step, QK^T + E V of one layer: legacy 48.608 MB [measured]; masked 6.501 MB (online 0.394, offline 6.107) + append of the new row 0.1639 MB; ratio 7.48x (7.29x with the append); stored per custodian: masked 16.8 MB
+KV_AB_JSON {"ctx":256,"legacy_total":48608162,"legacy_measured":true,"masked_online":394096,"masked_offline":6107186,"append_online":65632,"append_offline":98312}
+ctx  1024: decode step, QK^T + E V of one layer: legacy 184.169 MB [measured]; masked 16.233 MB (online 0.984, offline 15.249) + append of the new row 0.1639 MB; ratio 11.35x (11.23x with the append); stored per custodian: masked 67.2 MB
+KV_AB_JSON {"ctx":1024,"legacy_total":184169378,"legacy_measured":true,"masked_online":983920,"masked_offline":15249458,"append_online":65632,"append_offline":98312}
+ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 8.68s
+ALLDONE2

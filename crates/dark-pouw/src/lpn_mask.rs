@@ -44,8 +44,12 @@
 //!   against the miner plus one deviating custodian.
 //!
 //! ## Parameters
-//! `n1 = 1024`; `t` is the least weight for which every dual word of `L^T` that plausibly exists misses the noise
-//! with probability `<= 2^-130` ([`LpnParams::deployed`]).
+//! `n1` is set by an [`LpnProfile`] (default [`LpnProfile::Everyday80`], `n1 = 256`; [`LpnProfile::Standard128`]
+//! `n1 = 512` and the pre-profile [`LpnProfile::Legacy1024`] are kept side by side); `t` is the least weight for
+//! which every dual word of `L^T` that plausibly exists misses the noise with probability `<= 2^-130`
+//! ([`LpnParams::for_profile`]). The public hint `L^T W` is `n1 x N` words per weight, so `n1` sets the hint size
+//! linearly, while `t` grows as `1 / n1`; the Prange cost rises with `t / K`, so a smaller `n1` also raises the ISD
+//! bound ([`LpnParams::prange_log2`]).
 //!
 //! The dual distinguisher: for `v != 0` with `L^T v = 0`, `v . (h L^T + s) = v . s`, which is `0` with probability
 //! `q(m) + (1 - q(m)) / p` for `m = |supp(v)|` and `q(m) = C(K - m, t) / C(K, t)` (exact-weight noise), against
@@ -71,10 +75,13 @@ use crate::proof_freivalds::weight_digest_i8;
 use crate::xof::{ds, BatchCounter, Digest, SeedSource, Ts};
 use std::sync::{Arc, Mutex};
 
+mod expand_convolute;
+mod profile;
+pub use expand_convolute::{EcMatrix, EC_B_WEIGHT, EC_COL_WEIGHT_MAX, EC_WINDOW};
+pub use profile::{bonsai27b_64l_trunk_shapes, trunk_hint_bytes, LpnProfile, ProfileReport};
+
 /// `M31 = 2^31 - 1`.
 pub const P31: u64 = (1 << 31) - 1;
-/// LPN dimension (length of each row's secret `h`).
-pub const N1: usize = 1024;
 /// Required `-log2` of the dual distinguisher's advantage per check.
 pub const DUAL_BITS: f64 = 130.0;
 /// `-log2` of the expected number of dual words lighter than [`LpnParams::dual_floor`].
@@ -149,10 +156,20 @@ impl LpnParams {
         self.miss_log2(self.dual_floor())
     }
 
-    /// `n1 = N1` and the least `t` with [`Self::dual_log2`] `<= -DUAL_BITS`.
+    /// The shipping parameters at depth `k`: [`LpnProfile::default`].
     pub fn deployed(k: usize) -> Self {
-        assert!(k > 2 * N1, "K = {k} too small for n1 = {N1}");
-        let mut p = Self { k, n1: N1, t: 1 };
+        Self::for_profile(LpnProfile::default(), k)
+    }
+
+    /// `n1 = profile.n1()` and the least `t` with [`Self::dual_log2`] `<= -DUAL_BITS`.
+    pub fn for_profile(profile: LpnProfile, k: usize) -> Self {
+        Self::for_profile_n1(profile.n1(), k)
+    }
+
+    /// The least `t` meeting the dual bound for an arbitrary `n1` (a profile's `n1` or a candidate such as `384`).
+    pub fn for_profile_n1(n1: usize, k: usize) -> Self {
+        assert!(k > 2 * n1, "K = {k} too small for n1 = {n1}");
+        let mut p = Self { k, n1, t: 1 };
         let m = p.dual_floor();
         while p.miss_log2(m) > -DUAL_BITS {
             p.t += 1;
@@ -165,23 +182,66 @@ impl LpnParams {
         assert!(self.n1 >= 1 && self.t >= 1 && self.n1 + 1 + self.t < self.k, "bad LPN parameters {self:?}");
     }
 
+    /// Bytes of the public hint `L^T W` for a weight with `n` output columns: `n1 * n` words of 4 bytes.
+    pub fn hint_bytes(&self, n: usize) -> usize {
+        4 * self.n1 * n
+    }
+
+    /// `log2` of the expected number of Prange iterations, `C(K, n1) / C(K - t, n1)`: an information set of `n1`
+    /// positions avoids all `t` error positions.
+    pub fn prange_log2(&self) -> f64 {
+        let (k, n1) = (self.k as f64, self.n1 as f64);
+        -(0..self.t).map(|i| ((k - n1 - i as f64) / (k - i as f64)).log2()).sum::<f64>()
+    }
+
+    /// [`Self::prange_log2`] plus the `n1 * K` cost of one elimination per iteration.
+    pub fn prange_gauss_log2(&self) -> f64 {
+        self.prange_log2() + ((self.n1 * self.k) as f64).log2()
+    }
+
     /// Correction cost per output row relative to a `K`-deep product: `(n1 + t) / K`.
     pub fn correction_ratio(&self) -> f64 {
         (self.n1 + self.t) as f64 / self.k as f64
     }
 }
 
+/// How the public matrix `L^T` is generated from its seed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LpnGenerator {
+    /// Uniform dense `L^T`: the matrix the dual-floor bound of [`LpnParams::dual_floor`] is computed for.
+    #[default]
+    Dense,
+    /// Sparse Expand-Convolute `L^T = B C` ([`EcMatrix`]): columns of weight `<= 24`, mask and hint setup `n1 / 24`
+    /// times cheaper, distance not certified (see the module docs of `expand_convolute`).
+    ExpandConvolute,
+}
+
+enum LtRepr {
+    Dense(Vec<i32>),
+    Ec(EcMatrix),
+}
+
 /// The public matrix `L^T` (`n1 x K`, entries in `[0, p)`).
-/// The fields are private: `generate` is the only constructor, so `seed` and `params` always name the matrix `lt`.
+/// The fields are private: `generate` and `generate_with` are the only constructors, so `seed`, `params` and
+/// `generator` always name the matrix held.
 pub struct LpnPublic {
     params: LpnParams,
     seed: Digest,
-    lt: Vec<i32>,
+    generator: LpnGenerator,
+    lt: LtRepr,
 }
 
 impl LpnPublic {
     pub fn generate(params: LpnParams, seed: &Digest) -> Self {
+        Self::generate_with(params, seed, LpnGenerator::Dense)
+    }
+
+    pub fn generate_with(params: LpnParams, seed: &Digest, generator: LpnGenerator) -> Self {
         params.check();
+        if generator == LpnGenerator::ExpandConvolute {
+            let ec = EcMatrix::generate(params.n1, params.k, seed);
+            return Self { params, seed: *seed, generator, lt: LtRepr::Ec(ec) };
+        }
         let mut lt = vec![0i32; params.n1 * params.k];
         par_chunks_mut(&mut lt, params.k, |i, row| {
             let mut h = Ts::new(ds::KEYGEN);
@@ -191,12 +251,49 @@ impl LpnPublic {
                 *v = st.next_below(P31) as i32;
             }
         });
-        Self { params, seed: *seed, lt }
+        Self { params, seed: *seed, generator, lt: LtRepr::Dense(lt) }
     }
 
-    /// Row-major `n1 x K`.
+    /// Row-major `n1 x K` of the dense generator. Panics for [`LpnGenerator::ExpandConvolute`]; use
+    /// [`Self::dense_lt`].
     pub fn lt(&self) -> &[i32] {
-        &self.lt
+        match &self.lt {
+            LtRepr::Dense(d) => d,
+            LtRepr::Ec(_) => panic!("lt() is the dense generator's matrix; use dense_lt() for Expand-Convolute"),
+        }
+    }
+
+    /// Row-major `n1 x K` for either generator (materialised for Expand-Convolute).
+    pub fn dense_lt(&self) -> Vec<i32> {
+        match &self.lt {
+            LtRepr::Dense(d) => d.clone(),
+            LtRepr::Ec(e) => e.to_dense(),
+        }
+    }
+
+    pub fn generator(&self) -> LpnGenerator {
+        self.generator
+    }
+
+    /// `H L^T mod p` for `H in [0, p)^{T x n1}`: `T x K`.
+    fn mask_rows(&self, h: &[u32], t_tok: usize) -> Vec<u64> {
+        match &self.lt {
+            LtRepr::Dense(d) => mul_h(h, t_tok, self.params.n1, d, self.params.k),
+            LtRepr::Ec(e) => e.mask_rows(h, t_tok),
+        }
+    }
+
+    /// `L^T W mod p` (`n1 x N`) for the weight `w`.
+    fn times_weight(&self, w: &IntWeight) -> Vec<i32> {
+        let (k, n, n1) = (w.k, w.n, self.params.n1);
+        match &self.lt {
+            LtRepr::Dense(d) => {
+                let l = crate::limb_gemm::transpose(d, n1, k); // `K x n1`, the transposed left operand
+                let c: Vec<i64> = gemm_at_w(&l, n1, k, &w.w, n);
+                c.into_iter().map(|v| red31_i64(v) as i32).collect()
+            }
+            LtRepr::Ec(e) => e.times_weight(&w.w, n),
+        }
     }
 
     pub fn params(&self) -> LpnParams {
@@ -240,11 +337,12 @@ pub struct LpnWeightHint {
     w_digest: Digest,
     l_seed: Digest,
     params: LpnParams,
+    generator: LpnGenerator,
 }
 
 impl LpnWeightHint {
     pub fn precompute(pubm: &LpnPublic, w: Arc<IntWeight>) -> Result<Self, LpnReject> {
-        let (k, n, n1) = (w.k, w.n, pubm.params.n1);
+        let (k, n) = (w.k, w.n);
         if pubm.params.k != k || w.w.len() != k * n || w.w.iter().any(|&v| v == i8::MIN) {
             return Err(LpnReject::Shape);
         }
@@ -256,11 +354,9 @@ impl LpnWeightHint {
         }
         // `|L| < 2^31`, `|W| <= 127`: `K * 2^31 * 127 < 2^63` for every `K < 2^25`.
         assert!((k as u128) * (P31 as u128) * 127 < 1u128 << 63);
-        let l = crate::limb_gemm::transpose(&pubm.lt, n1, k); // `K x n1`, the transposed left operand
-        let c: Vec<i64> = gemm_at_w(&l, n1, k, &w.w, n);
-        let ltw = c.into_iter().map(|v| red31_i64(v) as i32).collect();
+        let ltw = pubm.times_weight(&w);
         let w_digest = weight_digest_i8(&w.w, k, n);
-        Ok(Self { w, ltw, w_digest, l_seed: pubm.seed, params: pubm.params })
+        Ok(Self { w, ltw, w_digest, l_seed: pubm.seed, params: pubm.params, generator: pubm.generator })
     }
 
     pub fn bytes(&self) -> usize {
@@ -370,7 +466,7 @@ impl LpnCustodian {
     /// hint's own weight. Refuses a hint computed under another `L`: its `L^T W` would not cancel `H_c L^T` and the
     /// output would be wrong, which no probe sees (the probes involve only `W`).
     pub fn offline(&self, pubm: &LpnPublic, hint: &LpnWeightHint, t_tok: usize) -> Result<LpnOfflineShare, LpnReject> {
-        if hint.l_seed != pubm.seed || hint.params != pubm.params {
+        if hint.l_seed != pubm.seed || hint.params != pubm.params || hint.generator != pubm.generator {
             return Err(LpnReject::Public);
         }
         let LpnParams { k, n1, t } = pubm.params;
@@ -387,7 +483,7 @@ impl LpnCustodian {
             (h, sparse_row(&mut st, k, t, &mut seen))
         });
         let h: Vec<u32> = rows.iter().flat_map(|(h, _)| h.iter().copied()).collect();
-        let mut mask: Vec<u64> = mul_h(&h, t_tok, n1, &pubm.lt, k);
+        let mut mask: Vec<u64> = pubm.mask_rows(&h, t_tok);
         for (i, (_, s)) in rows.iter().enumerate() {
             for &(pos, val) in s {
                 let m = &mut mask[i * k + pos as usize];
@@ -1023,16 +1119,16 @@ mod tests {
     #[test]
     fn deployed_params_pinned() {
         let got: Vec<(usize, usize, usize)> = [5120, 6144, 17408].iter().map(|&k| {
-            let p = LpnParams::deployed(k);
+            let p = LpnParams::for_profile(LpnProfile::Legacy1024, k);
             (k, p.dual_floor(), p.t)
         }).collect();
         assert_eq!(got, vec![(5120, 913, 437), (6144, 905, 539), (17408, 864, 1681)]);
         for &(k, m, t) in &got {
-            let p = LpnParams { k, n1: N1, t };
+            let p = LpnParams { k, n1: LpnProfile::Legacy1024.n1(), t };
             assert!(p.miss_log2(m) <= -DUAL_BITS);
             assert!(LpnParams { t: t - 1, ..p }.miss_log2(m) > -DUAL_BITS);
             // The free weight-`(n1 + 1)` words are far below the bound at these `t` (`deployed_free_words_ok`).
-            assert!(p.miss_log2(N1 + 1) < -148.0);
+            assert!(p.miss_log2(p.n1 + 1) < -148.0);
         }
     }
 
@@ -1192,7 +1288,7 @@ mod tests {
     #[test]
     fn dual_floor_first_moment() {
         assert_eq!(LpnParams { k: 64, n1: 6, t: 4 }.dual_floor(), 5);
-        assert_eq!(LpnParams { k: 5120, n1: N1, t: 1 }.dual_floor(), 913);
+        assert_eq!(LpnParams { k: 5120, n1: 1024, t: 1 }.dual_floor(), 913);
     }
 
     /// Masks of two batches of the same custodian differ, so equal inputs do not give equal messages.
@@ -1378,5 +1474,160 @@ mod tests {
         let want: Vec<i64> = x.iter().map(|&v| v as i64).collect();
         assert_eq!(reconstruct([&a.shares[0], &a.shares[1], &a.shares[2]]), want);
         assert_eq!(reconstruct([&b.shares[0], &b.shares[1], &b.shares[2]]), want);
+    }
+
+    // ---- profiles and the Expand-Convolute generator ----
+
+    fn run_gen(params: LpnParams, generator: LpnGenerator, w: Arc<IntWeight>, x: &[i8], t_tok: usize, seeds: &SeedSource) -> (LpnPublic, Run) {
+        let pubm = LpnPublic::generate_with(params, &[7u8; 32], generator);
+        let hint = LpnWeightHint::precompute(&pubm, w).expect("in range");
+        let cust: Vec<LpnCustodian> = (0..3).map(|c| LpnCustodian::new(c, seeds)).collect();
+        let si = share_input(x, seeds);
+        let (msgs, corr): (Vec<MaskedMsg>, Vec<LpnCorrection>) =
+            cust.iter().zip(&si.shares).map(|(c, xc)| c.offline(&pubm, &hint, t_tok).unwrap().mask(&si.call, xc)).unzip();
+        let msgs: [MaskedMsg; 3] = msgs.try_into().ok().unwrap();
+        let y = miner_product([&msgs[0].data, &msgs[1].data, &msgs[2].data], t_tok, &hint.w);
+        (pubm, Run { hint, msgs, y, corr })
+    }
+
+    /// Exact recovery of `X W` under every profile's real `(n1, t)` and both generators, and the hint is the
+    /// size the profile formula says.
+    #[test]
+    fn every_profile_and_generator_recovers_exactly() {
+        let (k, n, t_tok) = (5120, 64, 2);
+        let w = toy_weight(k, n, 31);
+        let x = toy_x(t_tok, k, 17);
+        let want = exact_xw(&x, t_tok, &w);
+        for profile in LpnProfile::ALL {
+            let params = profile.params(k);
+            assert_eq!(params.n1, profile.n1());
+            for generator in [LpnGenerator::Dense, LpnGenerator::ExpandConvolute] {
+                let seeds = SeedSource::FixedForBenchmark(b"lpn-profile-roundtrip");
+                let (pubm, r) = run_gen(params, generator, w.clone(), &x, t_tok, &seeds);
+                assert_eq!(pubm.generator(), generator);
+                assert_eq!(r.hint.bytes(), params.hint_bytes(n), "{profile:?}");
+                let key = LpnSettleKey::generate(&r.hint, &seeds);
+                let s = settle(&key, &r.msgs, r.y.clone(), t_tok).expect("honest product settles");
+                let shares: Vec<Vec<u32>> = r.corr.into_iter().map(|c| c.unmask(&s).unwrap()).collect();
+                assert_eq!(reconstruct([&shares[0], &shares[1], &shares[2]]), want, "{profile:?} {generator:?}");
+            }
+        }
+    }
+
+    /// The sparse generator computes the dense matrix's products: `H G` and `G W` equal the dense GEMMs over the
+    /// materialised `G`, at shapes straddling the block sizes.
+    #[test]
+    fn expand_convolute_equals_its_dense_form() {
+        for &(n1, k, n, t_tok) in &[(16usize, 200usize, 130usize, 3usize), (64, 1100, 257, 2)] {
+            let ec = EcMatrix::generate(n1, k, &[5u8; 32]);
+            let d = ec.to_dense();
+            let h: Vec<u32> = (0..t_tok * n1).map(|i| red31((i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 11) as u32).collect();
+            assert_eq!(ec.mask_rows(&h, t_tok), mul_h(&h, t_tok, n1, &d, k));
+            let w = toy_weight(k - k % 128, n, 3);
+            let kk = w.k;
+            let sub = EcMatrix::generate(n1, kk, &[5u8; 32]);
+            let l = crate::limb_gemm::transpose(&sub.to_dense(), n1, kk);
+            let dense: Vec<i64> = gemm_at_w(&l, n1, kk, &w.w, n);
+            assert_eq!(sub.times_weight(&w.w, n), dense.into_iter().map(|v| red31_i64(v) as i32).collect::<Vec<i32>>());
+        }
+    }
+
+    /// Structure: every column is non-empty and sorted with in-range rows and non-zero entries, weight at most
+    /// `24`, the matrix is a function of the seed, and it differs from the dense generator's matrix.
+    #[test]
+    fn expand_convolute_structure_and_determinism() {
+        let (n1, k) = (256usize, 2048usize);
+        let a = EcMatrix::generate(n1, k, &[1u8; 32]);
+        let b = EcMatrix::generate(n1, k, &[1u8; 32]);
+        let c = EcMatrix::generate(n1, k, &[2u8; 32]);
+        assert_eq!(a.to_dense(), b.to_dense());
+        assert_ne!(a.to_dense(), c.to_dense());
+        assert!(a.max_col_weight() <= EC_COL_WEIGHT_MAX);
+        assert!(a.max_col_weight() > EC_B_WEIGHT * (EC_WINDOW - 1), "windows do not overlap rows");
+        let d = a.to_dense();
+        for j in 0..k {
+            let col: Vec<u32> = (0..n1).map(|r| d[r * k + j] as u32).collect();
+            let w = col.iter().filter(|&&v| v != 0).count();
+            assert!(w >= 1 && w <= EC_COL_WEIGHT_MAX, "col {j} weight {w}");
+            assert!(col.iter().all(|&v| (v as u64) < P31));
+        }
+        assert!(a.nnz() <= EC_COL_WEIGHT_MAX * k);
+        let dense_pub = LpnPublic::generate(LpnParams { k, n1, t: 100 }, &[1u8; 32]);
+        assert_ne!(dense_pub.lt(), &a.to_dense()[..]);
+    }
+
+    /// A hint is bound to the generator and the profile it was built under: it is refused under the other
+    /// generator with the same seed, and under another profile's parameters.
+    #[test]
+    fn hint_refuses_other_generator_and_other_profile() {
+        let (k, n) = (1024, 32);
+        let w = toy_weight(k, n, 4);
+        let seed = [8u8; 32];
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-hint-binding");
+        let c = LpnCustodian::new(0, &seeds);
+        let p_dense = LpnParams { k, n1: 64, t: 40 };
+        let dense = LpnPublic::generate(p_dense, &seed);
+        let ec = LpnPublic::generate_with(p_dense, &seed, LpnGenerator::ExpandConvolute);
+        let hint = LpnWeightHint::precompute(&dense, w.clone()).unwrap();
+        assert_eq!(c.offline(&ec, &hint, 1).err(), Some(LpnReject::Public));
+        let other_n1 = LpnPublic::generate(LpnParams { n1: 32, ..p_dense }, &seed);
+        assert_eq!(c.offline(&other_n1, &hint, 1).err(), Some(LpnReject::Public));
+        assert!(c.offline(&dense, &hint, 1).is_ok());
+    }
+
+    /// The domain separation follows `n1`: dense matrices of two dimensions under one seed do not share rows.
+    #[test]
+    fn dense_rows_depend_on_n1() {
+        let k = 600;
+        let a = LpnPublic::generate(LpnParams { k, n1: 32, t: 20 }, &[6u8; 32]);
+        let b = LpnPublic::generate(LpnParams { k, n1: 33, t: 20 }, &[6u8; 32]);
+        assert_ne!(&a.lt()[..k], &b.lt()[..k]);
+    }
+
+    /// Integrity is generator-independent: under Expand-Convolute a forged `Y` entry is refused and retires the key.
+    #[test]
+    fn expand_convolute_keeps_integrity_and_range_checks() {
+        let (k, n, t_tok) = (1024, 64, 2);
+        let w = toy_weight(k, n, 9);
+        let x = toy_x(t_tok, k, 3);
+        let seeds = SeedSource::FixedForBenchmark(b"lpn-ec-integrity");
+        let (pubm, r) = run_gen(LpnParams { k, n1: 64, t: 40 }, LpnGenerator::ExpandConvolute, w, &x, t_tok, &seeds);
+        let mut y = r.y.clone();
+        y[7] = add31(y[7] as u64, 1) as u32;
+        let key = LpnSettleKey::generate(&r.hint, &seeds);
+        assert!(matches!(settle(&key, &r.msgs, y, t_tok), Err(LpnReject::Probe)));
+        assert_eq!(settle(&key, &r.msgs, r.y.clone(), t_tok).err(), Some(LpnReject::Retired));
+        assert_eq!(pubm.generator(), LpnGenerator::ExpandConvolute);
+    }
+
+    /// Setup cost of the dense and sparse generators, release build only: `cargo test --release -p dark-pouw --lib
+    /// ec_setup_speedup -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn ec_setup_speedup() {
+        use std::time::Instant;
+        let k = 5120;
+        let n: usize = std::env::var("EC_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+        let w = toy_weight(k, n, 77);
+        let h_of = |n1: usize, t_tok: usize| -> Vec<u32> { (0..t_tok * n1).map(|i| red31((i as u64 + 3).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 9) as u32).collect() };
+        for profile in LpnProfile::ALL {
+            let params = profile.params(k);
+            let n1 = params.n1;
+            let dense = LpnPublic::generate_with(params, &[1u8; 32], LpnGenerator::Dense);
+            let t0 = Instant::now();
+            let ec = LpnPublic::generate_with(params, &[1u8; 32], LpnGenerator::ExpandConvolute);
+            let ec_gen = t0.elapsed();
+            let best = |f: &dyn Fn()| (0..3).map(|_| { let t = Instant::now(); f(); t.elapsed() }).min().unwrap();
+            let d_hint = best(&|| { std::hint::black_box(dense.times_weight(&w)); });
+            let e_hint = best(&|| { std::hint::black_box(ec.times_weight(&w)); });
+            let h = h_of(n1, 8);
+            let d_mask = best(&|| { std::hint::black_box(dense.mask_rows(&h, 8)); });
+            let e_mask = best(&|| { std::hint::black_box(ec.mask_rows(&h, 8)); });
+            println!(
+                "{:<11} n1={n1:<5} K={k} N={n}: L^T W dense {:>8.1} ms ec {:>7.1} ms ({:>5.1}x) | mask T=8 dense {:>7.1} ms ec {:>6.1} ms ({:>5.1}x) | ec generate {:.1} ms",
+                profile.name(), d_hint.as_secs_f64() * 1e3, e_hint.as_secs_f64() * 1e3, d_hint.as_secs_f64() / e_hint.as_secs_f64(),
+                d_mask.as_secs_f64() * 1e3, e_mask.as_secs_f64() * 1e3, d_mask.as_secs_f64() / e_mask.as_secs_f64(), ec_gen.as_secs_f64() * 1e3
+            );
+        }
     }
 }

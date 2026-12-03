@@ -46,3 +46,5 @@ import Hfhss.IndCpaDAndVerifyBeforeDecrypt
 import Hfhss.ErasureHonestModel
 import Hfhss.ZeroCustodianRlwe
 import Hfhss.SandwichPack
+import Hfhss.StreamReinsPire
+import Hfhss.LpnProfiles

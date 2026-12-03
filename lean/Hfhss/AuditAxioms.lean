@@ -43,6 +43,7 @@ import Hfhss.VectorSplineAndOneHot
 import Hfhss.VerifiableDcfSpline
 import Hfhss.VerifiedGates
 import Hfhss.ZeroCustodianRlwe
+import Hfhss.StreamReinsPire
 
 /-!
 # Kernel Axiom Audit (`seL4` Verification Bar)
@@ -1638,3 +1639,97 @@ info: 'Hfhss.ErasureHonestModel.fp61Ext5_epoch_soundness_lt_2_pow_neg304' depend
 /-- info: 'Hfhss.ZeroCustodian.mask_wrong_answer_three_probes' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in
 #print axioms Hfhss.ZeroCustodian.mask_wrong_answer_three_probes
+
+-- `StreamReinsPIRe-PTQ1` block-negacyclic scan, Horner packing, decoding, verdict (`StreamReinsPire.lean`)
+
+/-- info: 'Hfhss.StreamReinsPire.scan_extract0' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.scan_extract0
+
+/-- info: 'Hfhss.StreamReinsPire.hint_extract0' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.hint_extract0
+
+/-- info: 'Hfhss.StreamReinsPire.lwe_phase_eq_hint' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.lwe_phase_eq_hint
+
+/-- info: 'Hfhss.StreamReinsPire.scan_phase' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.scan_phase
+
+/-- info: 'Hfhss.StreamReinsPire.mulNegacyclic_basis_sum' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.mulNegacyclic_basis_sum
+
+/-- info: 'Hfhss.StreamReinsPire.ks_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.ks_exact
+
+/-- info: 'Hfhss.StreamReinsPire.step_phase' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.step_phase
+
+/-- info: 'Hfhss.StreamReinsPire.chain_phase' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.chain_phase
+
+/-- info: 'Hfhss.StreamReinsPire.zc_closed' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.zc_closed
+
+/-- info: 'Hfhss.StreamReinsPire.minus_key_relation' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.minus_key_relation
+
+/-- info: 'Hfhss.StreamReinsPire.two_mask_phase' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.two_mask_phase
+
+/-- info: 'Hfhss.StreamReinsPire.two_mask_decrypt' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.two_mask_decrypt
+
+/-- info: 'Hfhss.StreamReinsPire.decode_exact' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.decode_exact
+
+/-- info: 'Hfhss.StreamReinsPire.center_of_small' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.center_of_small
+
+/-- info: 'Hfhss.StreamReinsPire.no_wrap' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.no_wrap
+
+/-- info: 'Hfhss.StreamReinsPire.decode_phase' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.decode_phase
+
+/-- info: 'Hfhss.StreamReinsPire.ev80_budget' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.ev80_budget
+
+/-- info: 'Hfhss.StreamReinsPire.std128_budget' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.std128_budget
+
+/-- info: 'Hfhss.StreamReinsPire.reject_reads_zero' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.reject_reads_zero
+
+/-- info: 'Hfhss.StreamReinsPire.verdict_secret_independent' depends on axioms: [propext] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.verdict_secret_independent
+
+/-- info: 'Hfhss.StreamReinsPire.leaky_verdict_distinguishes' does not depend on any axioms -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.leaky_verdict_distinguishes
+
+/-- info: 'Hfhss.StreamReinsPire.probe_adjoint' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.probe_adjoint
+
+/-- info: 'Hfhss.StreamReinsPire.probe_unique' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in
+#print axioms Hfhss.StreamReinsPire.probe_unique
