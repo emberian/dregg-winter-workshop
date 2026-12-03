@@ -85,6 +85,10 @@ import PanZk.Compile.CallInline
 import PanZk.Compile.Subword
 import PanZk.HolMeta.LinkFastSem
 import PanZk.HolMeta.PanSemPort
+import PanZk.HolMeta.PanSemArticleBridge
+import PanZk.HolMeta.CompilerBridge
+import PanZk.Zkvm.ProgramBundle
+import PanZk.Zkvm.ProgramSexp
 import PanZk.Zkvm.BinExtVole
 import PanZk.Zkvm.VoleQsRbr
 import PanZk.Zkvm.AppGlue

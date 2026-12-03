@@ -1,13 +1,31 @@
-# CakeML Pancake semantics as OpenTheory articles (vendored, unmodified)
+# CakeML Pancake semantics as OpenTheory articles
 
 These are the OpenTheory version-6 articles of CakeML's Pancake theories `panLang`, `panSem`,
-`crepLang`, `crepSem` and `pan_to_crep`, and of every theory they rest on: 99 articles, from
-HOL4's core library and two HOL4 examples up through CakeML's `misc`, `ast`, `asm`,
-`wordLang` and the Pancake directories. Each `<thy>.ot.art.xz` is the xz-compressed
-`<thy>.ot.art` of a build tree, byte for byte.
+`crepLang`, `crepSem` and `pan_to_crep`, and of every theory they rest on: **101 articles** in
+total — 2 self-contained kernel-verified OpenTheory v6 prelude articles (`min.ot.art.xz`,
+`bool.ot.art.xz`) followed by 99 unmodified upstream articles from HOL4's core library and two
+HOL4 examples up through CakeML's `misc`, `ast`, `asm`, `wordLang` and the Pancake directories.
+Each of the 99 upstream `<thy>.ot.art.xz` files is the xz-compressed `<thy>.ot.art` of a build
+tree, byte for byte.
 
 ## Provenance
 
+- **Prelude (`min.ot.art.xz`, `bool.ot.art.xz`)**: generated deterministically by `gen_prelude.py`
+  (this directory) using only OpenTheory version-6 primitive inferences (`refl`, `sym`, `trans`,
+  `betaConv`, `appThm`, `absThm`, `eqMp`, `deductAntisym`, `assume`, `proveHyp`, `subst`,
+  `defineConst`, `defineTypeOp`).
+  - `min` is HOL4's primitive theory (primitive types `bool`, `->`, `ind`; primitive constants
+    `=`, `HOL4.min.==>`, `HOL4.min.@`; no HOL4 `.sml` script). `min.ot.art.xz` exports primitive
+    reflexivity with **0 open axioms**.
+  - `bool` (`boolScript.sml`) cannot be logged by HOL4's logging kernel because `loggingHolKernel`
+    uses `boolTheory` internally. `bool.ot.art.xz` defines all 16 non-base `HOL4.bool.*` constants
+    (`IN`, `LET`, `literal_case`, `COND`, `ONE_ONE`, `ONTO`, `TYPE_DEFINITION`, `?!`, `DATATYPE`,
+    `ARB`, `RES_FORALL`, `RES_EXISTS`, `RES_EXISTS_UNIQUE`, `RES_SELECT`, `RES_ABSTRACT`,
+    `the_value`) via `defineConst`, defines `HOL4.bool.itself` via `defineTypeOp`, and proves 156
+    `HOL4.bool` theorems strictly from the 13 base axioms of `PanZk.HolMeta.BoolDefs.axioms`.
+  - Verified unconditionally by `panzk-art --link` (`BASE`, exit 0 — `LinkFastSem.linkFastSem_bool`
+    applies with 0 residual axioms, including across `min` + `bool` + `marker` + `normalForms` +
+    `sat`!).
 - HOL4: <https://github.com/emberian/HOL>, branch `otknl-export`, commit
   `d8b1015ba888f948fc10b3f2fe180cfa6ee01d12` (upstream `2faefbd57` plus the logging-kernel
   fixes listed on that branch). Built with `bin/build --otknl -k`. Later commits on the
@@ -20,24 +38,32 @@ HOL4's core library and two HOL4 examples up through CakeML's `misc`, `ast`, `as
 - OpenTheory 1.4 (release 20230321), <https://github.com/gilith/opentheory> at `7a51b62`,
   compiled with Poly/ML 5.9.2, turned each logged `<thy>.art` into `<thy>.ot.art`
   (`opentheory info --article`).
-- `collect.py` (this directory) chose and copied the files: it reads every `<thy>Theory.dat`
-  of the three trees for the theory's parents, takes the ancestor closure of the five root
-  theories in parents-first order, and checks every parent edge against the parent's
+- `collect.py` (this directory) chose and copied the 99 upstream files: it reads every
+  `<thy>Theory.dat` of the three trees for the theory's parents, takes the ancestor closure of
+  the five root theories in parents-first order, and checks every parent edge against the parent's
   `.dat` (a theory's `.dat` records the SHA-1 of each parent's `.dat`), so all 99 come from
   one consistent build.
 
 ## Files
 
-- `ORDER`: the articles, parents first; the order to link them in.
-- `MANIFEST.tsv`: per theory, the tree (`src` or `examples` of HOL4, or `cakeml`), the
-  article's path in it, its line count, the sha256 of the uncompressed article, and the
-  theory id (SHA-1 of its `.dat`).
-- `MISSING`: theories of the closure with no article. `min` is HOL4's primitive theory.
-  `bool` is not logged by the logging-kernel build: the logging kernel itself uses
-  `boolTheory` to turn derived rules into primitive inferences, so `boolScript` cannot run
-  under it. The theorems of `bool` that the other articles use appear in them as axioms.
-- `check.sh PANZK_ART`: decompresses every article, refuses one whose sha256 differs from
-  the manifest, then replays and links them in order with `panzk-art --link`.
+- `ORDER`: all 101 articles, parents first (`min`, `bool`, then the 99 upstream articles); the
+  order to link them in.
+- `MANIFEST.tsv`: per theory, the tree (`prelude`, `src` or `examples` of HOL4, or `cakeml`),
+  the article's path, its line count, the sha256 of the uncompressed article, and the theory id.
+- `MISSING`: empty (0 missing theories — `min` and `bool` are closed by the OpenTheory v6
+  prelude articles above).
+- `check.sh PANZK_ART [--prelude-only]`: checks that `MISSING` is empty, decompresses every
+  article and checks its sha256 against `MANIFEST.tsv`, verifies that `min` + `bool` + `marker` +
+  `normalForms` + `sat` links unconditionally (`BASE`, exit 0), verifies the exact `panSem.ot.art`
+  export `[139]` port check (`--check-port`), and replays + semantically links all 101 articles
+  in order with `panzk-art --link --check-port`.
+  Linking the full 101-article closure reduces `LINK` open axioms by **95.4%** (`4,667 → 214`),
+  `VLINK` open axioms by **95.9%** (`270,967 → 11,107`, `definitions=3462` with `3332` `cdefs` and
+  `130` `tdefs`), and `RESIDUAL` non-`bool_defs` open axioms by **94.3%** (`180,297 → 10,193`,
+  `stdBaseDischarged=914`, `distinctResidual=148` upstream `.otd` axioms — discharging every logical
+  `HOL4.bool` theorem and defining all 16 `HOL4.bool.*` constants + `HOL4.bool.itself`; `panLang`
+  and `pan_common` link with `open=0`, and `panSem` has only 3 open `.otd` size equations
+  `prog_size`/`shape_size`/`exp_size`).
 
 ## Naming
 

@@ -5,6 +5,7 @@ import PanZk.HolMeta.BoolDefsTrue
 import PanZk.HolMeta.LinkFastBase
 import PanZk.HolMeta.LinkFastSem
 import PanZk.HolMeta.PanSemPort
+import PanZk.HolMeta.PanSemArticleBridge
 import PanZk.OpenTheory.Stream
 
 open PanZk.OpenTheory
@@ -223,14 +224,16 @@ succeeds but some open axiom is not the base's. -/
 def main (args : List String) : IO UInt32 := do
   let link := args.contains "--link"
   let checkPort := args.contains "--check-port"
+  let showResidual := args.contains "--residual"
   let files := args.filter (fun a => a != "--link" && a != "--open" && a != "--lean-axioms" &&
-    a != "--exports" && a != "--check-port")
+    a != "--exports" && a != "--check-port" && a != "--residual")
   let whole := args.contains "--whole"
   let files := files.filter (· != "--whole")
   if files.isEmpty then
-    IO.eprintln "usage: panzk-art [--link] [--whole] FILE..."
+    IO.eprintln "usage: panzk-art [--link] [--whole] [--check-port] [--open] [--residual] FILE..."
     return 2
   let mut failed := false
+  let mut portMatched := false
   let mut reports : Array (String × Report) := #[]
   for path in files do
     -- by default one line at a time (checkFile, equal to checkText by
@@ -247,13 +250,19 @@ def main (args : List String) : IO UInt32 := do
       IO.println s!"OK {path} version={r.version} cmds={r.commands} exports={r.exports.length} stack={r.stackSize} terms={r.termCount} types={r.typeCount} cdefsOnly={PanZk.HolMeta.cdefsOnlyB r}"
       if checkPort then
         let matching := (r.exports.zipIdx).filter fun (th, _) =>
-          PanZk.HolMeta.checkPanSemEvaluateExport th
-        if matching.isEmpty then
-          IO.eprintln s!"PORT_CHECK FAIL {path}: no export matched all 20 HOL4.panSem.evaluate clauses"
-          failed := true
-        else
+          PanZk.HolMeta.PanSemArticleBridge.checkPanSemEvaluateExact th
+        if !matching.isEmpty then
+          portMatched := true
           let idxs := ", ".intercalate (matching.map fun (_, i) => toString i)
-          IO.println s!"PORT_CHECK OK {path}: export [{idxs}] matches all 20 HOL4.panSem.evaluate defining equations (PanSemPort.pan_evaluate_port)"
+          IO.println s!"PORT_CHECK OK {path}: export [{idxs}] matches exact AST+types of all 18 noShMem + 2 ShMem HOL4.panSem.evaluate defining equations (PanSemArticleBridge.checkPanSemEvaluateExact)"
+        else if !link then
+          let headMatch := (r.exports.zipIdx).filter fun (th, _) =>
+            PanZk.HolMeta.checkPanSemEvaluateExport th
+          for (th, i) in headMatch do
+            let bad := PanZk.HolMeta.PanSemArticleBridge.diagnosePanSemEvaluateExact th
+            IO.eprintln s!"PORT_CHECK DIAG {path} export [{i}]: failed clauses = {bad}"
+          IO.eprintln s!"PORT_CHECK FAIL {path}: no export matched exact AST+types of HOL4.panSem.evaluate"
+          failed := true
       if link then
         reports := reports.push (path, r)
       else
@@ -267,9 +276,12 @@ def main (args : List String) : IO UInt32 := do
           | none => pure ()
         if r.exports.length > 8 then
           IO.println s!"  … {r.exports.length - 8} more"
+  if checkPort && link && !portMatched then
+    IO.eprintln "PORT_CHECK FAIL: no linked article matched all 20 HOL4.panSem.evaluate clauses"
+    failed := true
   if link then
     if failed then
-      IO.eprintln "LINK not attempted: an article failed to check"
+      IO.eprintln "LINK not attempted: an article or port check failed"
       return 1
     let mut nameFail := false
     match Link.linkReports reports.toList with
@@ -297,9 +309,18 @@ def main (args : List String) : IO UInt32 := do
           if !seenK.contains k then
             seenK := seenK.insert k
             distinct := distinct.push a
+        let resU := PanZk.HolMeta.residualOpenF Dx u
+        let mut seenR : Std.HashSet (List Nat × Nat) := {}
+        let mut distinctRes : Array PanZk.HolMeta.XFAx := #[]
+        for a in resU do
+          let k := (a.hs.map (·.id), a.c.id)
+          if !seenR.contains k then
+            seenR := seenR.insert k
+            distinctRes := distinctRes.push a
         let nCdefs := (Dx.filter fun d => match d with | .cdef .. => true | _ => false).length
         let nTdefs := Dx.length - nCdefs
         IO.println s!"VLINK verified: definitions={Dx.length} (cdefs={nCdefs} tdefs={nTdefs}) open={u.length} distinct={distinct.size}"
+        IO.println s!"RESIDUAL stdBaseDischarged={u.length - resU.length} residual={resU.length} distinctResidual={distinctRes.size} (linkFastSem_residual_sound)"
         let base := PanZk.HolMeta.baseOpenSemF Dx u
         if base then
           IO.println "BASE every open axiom is one of bool_defs' axioms: linkFastSem_bool applies, so every export's sequent holds in linkModel D V for every StdBase valuation V, assuming only these checks and that each file's lines were read as String.splitOn cuts its text (checkFile's reading is not verified; --whole reads the text whole for checkText)"
@@ -323,8 +344,15 @@ def main (args : List String) : IO UInt32 := do
           IO.println ("def axioms : List Term :=\n  [" ++
             ", ".intercalate ((List.range out.size).map fun i => s!"ax{i}") ++ "]")
         if args.contains "--open" then
+          let deep := args.contains "--exports"
           for a in distinct do
-            IO.println s!"  vopen: {ppThm { hyps := a.ax.hyps, concl := a.ax.concl, axioms := [], defs := [] }}"
+            let th : Thm := { hyps := a.ax.hyps, concl := a.ax.concl, axioms := [], defs := [] }
+            IO.println s!"  vopen: {if deep then ppThmDeep th else ppThm th}"
+        if showResidual then
+          let deep := args.contains "--exports"
+          for a in distinctRes do
+            let th : Thm := { hyps := a.ax.hyps, concl := a.ax.concl, axioms := [], defs := [] }
+            IO.println s!"  vresidual: {if deep then ppThmDeep th else ppThm th}"
         if nameFail then return 1
         -- 0: linkFastSem_bool applies; 3: verified, but some open axioms are not the base's
         return if base then 0 else 3
