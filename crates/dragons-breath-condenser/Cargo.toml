@@ -1,0 +1,10 @@
+[package]
+name = "dragons-breath-condenser"
+description = "Dragon's Breath condenser: tensor programs, TEE triad, dead-drop PIR, tiny-LLM runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dragons-breath-core = { path = "../dragons-breath-core", features = ["std"] }
