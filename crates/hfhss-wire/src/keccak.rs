@@ -224,8 +224,11 @@ impl Sponge12 {
         let mut written = 0;
         while written < out.len() {
             let take = RATE.min(out.len() - written);
-            for k in 0..take {
-                out[written + k] = (self.state[k / 8] >> (8 * (k % 8))) as u8;
+            for (chunk, lane) in out[written..written + take]
+                .chunks_mut(8)
+                .zip(&self.state)
+            {
+                chunk.copy_from_slice(&lane.to_le_bytes()[..chunk.len()]);
             }
             written += take;
             if written < out.len() {
@@ -657,6 +660,7 @@ impl XofRng {
         }
     }
 
+    #[inline(never)]
     fn refill(&mut self) {
         let mut input = [0u8; 40];
         input[..32].copy_from_slice(&self.seed);
@@ -679,6 +683,14 @@ impl XofRng {
     }
 
     pub fn next_u64(&mut self) -> u64 {
+        if self.used == RATE {
+            self.refill();
+        }
+        if self.used <= RATE - 8 {
+            let word = u64::from_le_bytes(self.block[self.used..self.used + 8].try_into().unwrap());
+            self.used += 8;
+            return word;
+        }
         let mut b = [0u8; 8];
         self.fill(&mut b);
         u64::from_le_bytes(b)
