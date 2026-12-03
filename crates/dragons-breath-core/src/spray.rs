@@ -180,15 +180,26 @@ impl Sieve {
         self.expect.insert(id, e);
     }
 
+    /// `response * r_p - query * (W r_p)` for every row and probe. `None` for an unknown id or a response of
+    /// the wrong shape. The residual is linear in `(query, response)`: when both are additively shared among
+    /// several holders of the same probes, the sum of their residuals is the residual of the sums.
+    pub fn residual(&self, id: u64, response: &Mat) -> Option<Vec<u32>> {
+        let exp = self.expect.get(&id)?;
+        if response.r != self.rb || response.c != self.n || response.d.iter().any(|&v| v >= P) {
+            return None;
+        }
+        let np = self.probes.len();
+        Some(
+            (0..self.rb)
+                .flat_map(|l| self.probes.iter().enumerate().map(move |(p, r)| fsub(dot(response.row(l), r), exp[l * np + p])))
+                .collect(),
+        )
+    }
+
     /// Does `response` satisfy `response * r_p = query * (W r_p)` for every probe? `false` for an unknown id
     /// or a response of the wrong shape.
     pub fn check(&self, id: u64, response: &Mat) -> bool {
-        let Some(exp) = self.expect.get(&id) else { return false };
-        if response.r != self.rb || response.c != self.n || response.d.iter().any(|&v| v >= P) {
-            return false;
-        }
-        let np = self.probes.len();
-        (0..self.rb).all(|l| self.probes.iter().enumerate().all(|(p, r)| dot(response.row(l), r) == exp[l * np + p]))
+        self.residual(id, response).is_some_and(|r| r.iter().all(|&v| v == 0))
     }
 }
 
@@ -227,7 +238,10 @@ pub struct Sprayer<'a> {
     params: Params,
     hint: &'a WeightHint,
     label: Vec<u8>,
+    /// Keys the LT draws and the probes.
     entropy: [u8; 32],
+    /// Keys the mask blocks and the noise.
+    secret: [u8; 32],
     rb: usize,
     rows: usize,
     blocks: Vec<Mat>,
@@ -269,6 +283,18 @@ impl<'a> Sprayer<'a> {
     /// for this stage (masks, noise, probes, LT draws); reuse across stages breaks the masks. `label` binds
     /// the droplets to a stage name.
     pub fn new(params: &Params, hint: &'a WeightHint, entropy: &[u8; 32], x: &Mat, label: &[u8]) -> Sprayer<'a> {
+        Self::new_share(params, hint, entropy, entropy, x, label)
+    }
+
+    /// One holder's side of a jointly sprayed stage, where `X = sum_s X_s` is additively shared. Every holder
+    /// passes the same `joint` entropy (LT draws and probes, so droplet `m` combines the same blocks with the
+    /// same coefficients everywhere) and its own `secret` entropy (mask blocks and noise). Droplet `m` of the
+    /// stage is the sum of the holders' droplets `m`, a droplet of `X` under the summed masks and noise. Each
+    /// holder adds full weight noise, so one honest holder's noise protects the sum against the others.
+    ///
+    /// Responses reach the holders as additive shares: sum [`Sprayer::residual`] across holders to check a
+    /// droplet, then decode the accepted ones with [`Sprayer::ignite_prechecked`] to get a share of `X W`.
+    pub fn new_share(params: &Params, hint: &'a WeightHint, joint: &[u8; 32], secret: &[u8; 32], x: &Mat, label: &[u8]) -> Sprayer<'a> {
         assert_eq!(x.c, hint.rows, "x columns must equal the weight rows");
         assert_eq!(params.inner_dim, hint.rows, "params.inner_dim must equal the weight rows");
         assert_eq!(params.rep, hint.raa.rep, "hint was built for a different repetition factor");
@@ -280,15 +306,16 @@ impl<'a> Sprayer<'a> {
         padded.r = rb * k;
         let blocks = (0..k).map(|j| padded.rows(j * rb, (j + 1) * rb)).collect();
         let masks = (0..params.t)
-            .map(|t| Mat::rand(rb, x.c, &mut Xof::new(&[b"DRGBRTH1/R", entropy, label, &(t as u64).to_le_bytes()])))
+            .map(|t| Mat::rand(rb, x.c, &mut Xof::new(&[b"DRGBRTH1/R", secret, label, &(t as u64).to_le_bytes()])))
             .collect();
-        let mut px = Xof::new(&[b"DRGBRTH1/PROBE", entropy, label]);
+        let mut px = Xof::new(&[b"DRGBRTH1/PROBE", joint, label]);
         let sieve = Sieve::new(hint, params.probes, rb, &mut px);
         Sprayer {
             params: params.clone(),
             hint,
             label: label.to_vec(),
-            entropy: *entropy,
+            entropy: *joint,
+            secret: *secret,
             rb,
             rows: x.r,
             blocks,
@@ -352,7 +379,7 @@ impl<'a> Sprayer<'a> {
     fn noise(&self, id: u64) -> Vec<Vec<(u32, u32)>> {
         let n = self.hint.raa.n();
         let w = self.params.noise_weight.min(n);
-        let mut x = Xof::new(&[b"DRGBRTH1/E", &self.entropy, &self.label, &id.to_le_bytes()]);
+        let mut x = Xof::new(&[b"DRGBRTH1/E", &self.secret, &self.label, &id.to_le_bytes()]);
         (0..self.rb)
             .map(|_| {
                 let mut pos = BTreeSet::new();
@@ -410,6 +437,25 @@ impl<'a> Sprayer<'a> {
         self.sieve.check(id, response)
     }
 
+    /// See [`Sieve::residual`].
+    pub fn residual(&self, id: u64, response: &Mat) -> Option<Vec<u32>> {
+        self.sieve.residual(id, response)
+    }
+
+    /// Decode response shares whose droplets the holders have already checked jointly (see
+    /// [`Sprayer::new_share`]); returns this holder's share of `X W`. No check is made here: a share on its own
+    /// satisfies neither the spark check nor the redundant equations. Which equations are solved depends only
+    /// on the droplet ids, so holders that pass the same ids in the same order apply the same linear map.
+    pub fn ignite_prechecked(&mut self, shares: &[(u64, Mat)]) -> Result<Mat, SprayError> {
+        let mut seen = BTreeSet::new();
+        let good: Vec<&(u64, Mat)> = shares.iter().filter(|r| seen.insert(r.0)).collect();
+        if good.iter().any(|r| r.1.r != self.rb || r.1.c != self.hint.cols) {
+            return Err(SprayError::Shape);
+        }
+        let rep = IgniteReport { accepted: good.iter().map(|r| r.0).collect(), ..IgniteReport::default() };
+        self.decode(good, rep, false)
+    }
+
     /// Check every response, decode from those that pass, return `X W` (`rows x N`).
     pub fn ignite(&mut self, responses: &[(u64, Mat)]) -> Result<Mat, SprayError> {
         let mut rep = IgniteReport::default();
@@ -423,6 +469,10 @@ impl<'a> Sprayer<'a> {
             }
         }
         rep.accepted = good.iter().map(|r| r.0).collect();
+        self.decode(good, rep, true)
+    }
+
+    fn decode(&mut self, good: Vec<&(u64, Mat)>, mut rep: IgniteReport, consistent: bool) -> Result<Mat, SprayError> {
         let need = self.needed();
         let k = self.params.k_rows;
         if good.len() < need {
@@ -448,7 +498,7 @@ impl<'a> Sprayer<'a> {
                 EqRow { coef, rhs }
             })
             .collect();
-        let solved = solve(k, self.params.t, eqs, self.rb, self.hint.cols);
+        let solved = solve(k, self.params.t, eqs, self.rb, self.hint.cols, consistent);
         let (blocks, peeled, inactivated) = match solved {
             Ok(s) => s,
             Err(e) => {
@@ -550,7 +600,7 @@ const PIVOT: u8 = 2;
 /// one active unknown is a pivot for it (peeling), and when none exists the active unknown that occurs in
 /// the most rows is inactivated. The inactive unknowns are then solved by dense Gaussian elimination on the
 /// rows that remain. Returns `(data unknowns, peeled, inactivated)`.
-fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize) -> Result<(Vec<Mat>, usize, usize), SprayError> {
+fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize, consistent: bool) -> Result<(Vec<Mat>, usize, usize), SprayError> {
     let total = k + t;
     let mut state = vec![ACTIVE; total];
     for s in state.iter_mut().skip(k) {
@@ -686,7 +736,7 @@ fn solve(k: usize, t: usize, mut rows: Vec<EqRow>, rb: usize, n: usize) -> Resul
         }
         rk += 1;
     }
-    if dense[rk..].iter().any(|(_, mat)| mat.d.iter().any(|&v| v != 0)) {
+    if consistent && dense[rk..].iter().any(|(_, mat)| mat.d.iter().any(|&v| v != 0)) {
         return Err(SprayError::Inconsistent);
     }
     // Back-substitution: each pivot row holds one data unknown plus inactive unknowns only.
@@ -946,6 +996,55 @@ mod tests {
         let mut bad = bytes.clone();
         bad[HEADER_BYTES..HEADER_BYTES + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(Droplet::decode(&bad), Err(WireError::OutOfField));
+    }
+
+    #[test]
+    fn jointly_sprayed_shares_decode_to_shares_of_the_product() {
+        let (k, t) = (4usize, 2usize);
+        let (p, w) = setup(24, 10, k, t);
+        let hint = WeightHint::new(w.clone(), &p, &entropy(1));
+        let mut r = Xof::new(&[b"shared"]);
+        let x = Mat::rand(8, 24, &mut r);
+        let (a, b) = (Mat::rand(8, 24, &mut r), Mat::rand(8, 24, &mut r));
+        let mut c = x.clone();
+        c.sub_assign(&a);
+        c.sub_assign(&b);
+        let shares = [a, b, c];
+        let mut sps: Vec<Sprayer> =
+            shares.iter().enumerate().map(|(s, xs)| Sprayer::new_share(&p, &hint, &entropy(2), &entropy(10 + s as u8), xs, b"j")).collect();
+        let ids: Vec<u64> = (0..(k + t + 3) as u64).collect();
+        let mut resp: [Vec<(u64, Mat)>; 3] = Default::default();
+        let mut accepted = Vec::new();
+        for &id in &ids {
+            let ds: Vec<Droplet> = sps.iter_mut().map(|s| s.droplet(id)).collect();
+            let mut q = ds[0].query.clone();
+            q.add_assign(&ds[1].query);
+            q.add_assign(&ds[2].query);
+            let mut y = matmul(&q, &w);
+            if id == 1 {
+                y.d[3] = fadd(y.d[3], 1);
+            }
+            let (y0, y1) = (Mat::rand(y.r, y.c, &mut r), Mat::rand(y.r, y.c, &mut r));
+            y.sub_assign(&y0);
+            y.sub_assign(&y1);
+            let ys = [y0, y1, y];
+            let res: Vec<Vec<u32>> = (0..3).map(|s| sps[s].residual(id, &ys[s]).unwrap()).collect();
+            let zero = (0..res[0].len()).all(|i| fadd(fadd(res[0][i], res[1][i]), res[2][i]) == 0);
+            assert_eq!(zero, id != 1);
+            if zero {
+                accepted.push(id);
+                for (s, ysh) in ys.into_iter().enumerate() {
+                    resp[s].push((id, ysh));
+                }
+            }
+        }
+        let out: Vec<Mat> = (0..3).map(|s| sps[s].ignite_prechecked(&resp[s]).unwrap()).collect();
+        let mut sum = out[0].clone();
+        sum.add_assign(&out[1]);
+        sum.add_assign(&out[2]);
+        assert_eq!(sum, matmul(&x, &w));
+        assert!(out.iter().all(|o| *o != sum));
+        assert_eq!(accepted.len(), ids.len() - 1);
     }
 
     #[test]

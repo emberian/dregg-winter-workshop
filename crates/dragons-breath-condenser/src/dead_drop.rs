@@ -94,6 +94,28 @@ pub struct Receipt {
     pub address: [u8; 32],
 }
 
+impl Receipt {
+    pub const BYTES: usize = 48;
+    /// `epoch || slot` as `u64` little endian, then the content address.
+    pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+        let mut b = [0u8; Self::BYTES];
+        b[..8].copy_from_slice(&self.epoch.to_le_bytes());
+        b[8..16].copy_from_slice(&(self.slot as u64).to_le_bytes());
+        b[16..].copy_from_slice(&self.address);
+        b
+    }
+    pub fn from_bytes(b: &[u8]) -> Option<Receipt> {
+        if b.len() != Self::BYTES {
+            return None;
+        }
+        Some(Receipt {
+            epoch: u64::from_le_bytes(b[..8].try_into().ok()?),
+            slot: usize::try_from(u64::from_le_bytes(b[8..16].try_into().ok()?)).ok()?,
+            address: b[16..].try_into().ok()?,
+        })
+    }
+}
+
 /// One epoch's board: `n_slots` slots of `slot_bytes` bytes, filled in order. Unfilled slots are zero.
 #[derive(Clone, Debug)]
 pub struct Board {
