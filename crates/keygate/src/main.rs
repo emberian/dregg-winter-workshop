@@ -8,11 +8,13 @@ use clap::{Args, Parser, Subcommand};
 use keygate_broker::client::{Client, ExpectedBroker};
 use keygate_broker::engine::CONFIG_FILE;
 use keygate_broker::harden;
+use keygate_broker::solana_policy::{ChannelPolicy, ChannelStateUpdate, SignedChannelPolicy};
 use keygate_broker::{Broker, BrokerOptions, Listeners};
 use keygate_core::config::{self, Config, Deployment};
 use keygate_core::macaroon::{Caveat, GuardrailPolicy, MacaroonV1};
 use keygate_core::proto::{Call, Request, Response, ServiceAuthorize};
 use keygate_core::{unix_time, Namespace};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::error::Error;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -83,6 +85,9 @@ enum Command {
     Ls,
     /// Operator: broker status.
     Status,
+    /// Inference-channel signing with a broker-held key.
+    #[command(subcommand)]
+    Channel(ChannelCommand),
     /// Operator: mint a root macaroon for a seat.
     Mint {
         #[arg(long)]
@@ -130,6 +135,134 @@ enum Command {
         #[command(flatten)]
         call: CallArgs,
     },
+}
+
+#[derive(Subcommand)]
+enum ChannelCommand {
+    /// Operator: print the broker's channel public key for a key id.
+    Key {
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        key_id: [u8; 32],
+    },
+    /// Offline, owner: sign a channel policy with the owner's Ed25519 seed,
+    /// read from stdin as 64 hex digits. Prints the signed policy as hex.
+    SignPolicy(PolicyArgs),
+    /// Operator: install or replace a signed policy (hex, file or `-`).
+    SetPolicy {
+        #[arg(long)]
+        policy_file: PathBuf,
+    },
+    /// Agent: sign the next channel state.
+    Sign {
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        channel_id: [u8; 32],
+        #[arg(long)]
+        seq: u64,
+        #[arg(long)]
+        cum_fee: u64,
+        #[arg(long)]
+        delta_fee: u64,
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        mmr_root: [u8; 32],
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        receipt_leaf: [u8; 32],
+        /// State that the response being paid for passed verification. The
+        /// broker refuses without it and cannot check it.
+        #[arg(long)]
+        settled_freivalds_ok: bool,
+    },
+    /// Agent or operator: show a channel's limits and position.
+    Status {
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        channel_id: [u8; 32],
+    },
+}
+
+#[derive(Args)]
+struct PolicyArgs {
+    #[arg(long, value_name = "HEX64", value_parser = hex32)]
+    channel_id: [u8; 32],
+    #[arg(long, value_name = "HEX64", value_parser = hex32)]
+    key_id: [u8; 32],
+    /// The broker's key for `key_id`, from `channel key`.
+    #[arg(long, value_name = "HEX64", value_parser = hex32)]
+    broker_pubkey: [u8; 32],
+    #[arg(long)]
+    policy_version: u64,
+    #[arg(long)]
+    deposit_cap: u64,
+    #[arg(long)]
+    max_fee_per_prompt: u64,
+    #[arg(long)]
+    window_secs: u64,
+    #[arg(long)]
+    window_fee_cap: u64,
+    /// The one uid that may ask for signatures.
+    #[arg(long)]
+    agent_uid: u32,
+}
+
+impl PolicyArgs {
+    fn sign(self) -> Fallible<SignedChannelPolicy> {
+        let mut text = Vec::new();
+        std::io::stdin().lock().read_to_end(&mut text)?;
+        let mut seed = [0u8; 32];
+        let decoded = hex::decode_to_slice(text.trim_ascii(), &mut seed);
+        text.zeroize();
+        decoded.map_err(|_| "owner seed on stdin must be 64 hex digits")?;
+        let owner = Ed25519KeyPair::from_seed_unchecked(&seed);
+        seed.zeroize();
+        let owner = owner.map_err(|_| "owner seed rejected")?;
+        let policy = ChannelPolicy {
+            channel_id: self.channel_id,
+            key_id: self.key_id,
+            owner_pubkey: owner.public_key().as_ref().try_into()?,
+            broker_pubkey: self.broker_pubkey,
+            policy_version: self.policy_version,
+            deposit_cap: self.deposit_cap,
+            max_fee_per_prompt: self.max_fee_per_prompt,
+            window_secs: self.window_secs,
+            window_fee_cap: self.window_fee_cap,
+            agent_uid: self.agent_uid,
+        };
+        Ok(SignedChannelPolicy::sign(policy, &owner)?)
+    }
+}
+
+async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
+    let request = match command {
+        ChannelCommand::SignPolicy(args) => {
+            println!("{}", hex::encode(args.sign()?.to_bytes()));
+            return Ok(());
+        }
+        ChannelCommand::Key { key_id } => Request::ChannelKey { key_id },
+        ChannelCommand::SetPolicy { policy_file } => Request::ChannelSetPolicy {
+            signed_policy: hex::decode(read_source(&policy_file)?.trim_ascii())?,
+        },
+        ChannelCommand::Sign {
+            channel_id,
+            seq,
+            cum_fee,
+            delta_fee,
+            mmr_root,
+            receipt_leaf,
+            settled_freivalds_ok,
+        } => Request::ChannelSign {
+            action: ChannelStateUpdate {
+                channel_id,
+                seq,
+                cum_fee,
+                delta_fee,
+                settled_mmr_root: mmr_root,
+                receipt_leaf,
+                settled_freivalds_ok,
+            }
+            .to_dcbor_bytes(),
+        },
+        ChannelCommand::Status { channel_id } => Request::ChannelStatus { channel_id },
+    };
+    let mut client = connect(target).await?;
+    print_json(&accepted(client.call(&request).await?)?)
 }
 
 #[derive(Args)]
@@ -546,6 +679,7 @@ async fn run(cli: Cli) -> Fallible<ExitCode> {
     match command {
         Command::Init => init(state_dir(state)?)?,
         Command::Serve => serve(state_dir(state)?).await?,
+        Command::Channel(command) => channel(&target, command).await?,
         Command::Attenuate { token, caveats } => {
             let narrowed = caveats
                 .caveats()?
