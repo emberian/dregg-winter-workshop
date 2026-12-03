@@ -1957,6 +1957,7 @@ pub struct HttpWorkerClient {
     tcp_addr: String,
     agent: ureq::Agent,
     bin_pool: Mutex<Option<PooledDrgBin>>,
+    bin_read_timeout: Duration,
     next_stream_id: AtomicU32,
     tcp_conns_opened: AtomicU64,
     bin_uplink_bytes: AtomicU64,
@@ -1985,11 +1986,18 @@ impl HttpWorkerClient {
             tcp_addr,
             agent,
             bin_pool: Mutex::new(None),
+            bin_read_timeout: Duration::from_secs(120),
             next_stream_id: AtomicU32::new(1),
             tcp_conns_opened: AtomicU64::new(0),
             bin_uplink_bytes: AtomicU64::new(0),
             bin_downlink_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// How long one `DRGBIN01` reply may take.
+    pub fn with_bin_read_timeout(mut self, timeout: Duration) -> Self {
+        self.bin_read_timeout = timeout;
+        self
     }
 
     pub fn tcp_connections_opened(&self) -> u64 {
@@ -2011,7 +2019,7 @@ impl HttpWorkerClient {
                 let mut stream = TcpStream::connect(&self.tcp_addr)
                     .map_err(|e| NodeError::Http(format!("DRGBIN01 connect {}: {e}", self.tcp_addr)))?;
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+                let _ = stream.set_read_timeout(Some(self.bin_read_timeout));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                 stream.write_all(&DRGBIN_MAGIC)?;
                 stream.flush()?;
@@ -2046,6 +2054,11 @@ impl HttpWorkerClient {
                         return Err(NodeError::Serialization("DRGBIN01 frame mismatch".into()));
                     }
                     return Ok((resp, recvd));
+                }
+                // A reply that is merely late must not be asked for again.
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    *guard = None;
+                    return Err(NodeError::Http(format!("DRGBIN01 reply from {} timed out", self.tcp_addr)));
                 }
                 Ok(None) | Err(_) if attempt == 0 => {
                     *guard = None;
@@ -2172,6 +2185,13 @@ impl HttpWorkerClient {
         };
         let (resp, _) = self.send_bin_frame(&frame)?;
         EvidenceRowBinResp::decode(&resp.payload)
+    }
+
+    /// One request over the persistent `DRGBIN01` socket; returns the response payload.
+    pub fn call_bin(&self, op: u8, payload: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let frame = DrgBinFrame { stream_id, op, flags: 0, matrix_idx: 0, payload: payload.to_vec() };
+        Ok(self.send_bin_frame(&frame)?.0.payload)
     }
 
     pub fn info(&self) -> Result<WorkerInfoResponse, NodeError> {

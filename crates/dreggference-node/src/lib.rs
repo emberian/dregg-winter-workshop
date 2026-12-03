@@ -7,10 +7,16 @@ pub mod audit;
 pub mod binwire;
 pub mod chain;
 pub mod channel;
+pub mod chat_pipeline;
+pub mod cli_total;
 mod connections;
 pub mod enclave_quorum;
 pub mod http_node;
 pub mod inference;
+pub mod ntt_q;
+pub mod passkey;
+pub mod quorum_net;
+pub mod smollm;
 
 use thiserror::Error;
 

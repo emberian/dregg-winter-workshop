@@ -17,6 +17,7 @@
 //! Turning a native SEV-SNP report, TDX DCAP quote or Nitro attestation document into an
 //! envelope (chain validation, TCB checks) belongs to a per-vendor adapter outside this module;
 //! the module verifies the envelope against the pinned roots and the measurement allowlist.
+//! The networked shard daemon and its client are in [`crate::quorum_net`].
 //!
 //! `lean/Dreggference/EnclaveQuorum.lean` proves the pinning rules and that, when at least one
 //! shard has intact silicon and a pinned measurement, the shares the adversary can read are
@@ -24,11 +25,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dark_pouw::stream_reinspire::{ring_mul_naive, tau, Q_STREAM};
+use dark_pouw::stream_reinspire::{tau, Q_STREAM};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256, Sha384};
 use thiserror::Error;
 use zeroize::Zeroize;
+
+use crate::ntt_q;
 
 /// Ring degree of the `Everyday80` `StreamReinsPIRe` profile.
 pub const RING_N: usize = 2048;
@@ -220,7 +223,7 @@ pub fn reshare(shares: &[Vec<u64>], h: usize, from: &[u64], to: &[u64]) -> Vec<V
 }
 
 /// `tau_{-1}`: the automorphism `X -> X^{-1} = X^{2N - 1}`.
-fn tau_minus_one(p: &[u64]) -> Vec<u64> {
+pub fn tau_minus_one(p: &[u64]) -> Vec<u64> {
     tau(2 * p.len() - 1, p)
 }
 
@@ -229,9 +232,12 @@ pub fn shard_unmask(a1: &[u64], a2: &[u64], share: &[u64]) -> Result<Vec<u64>, Q
     if [a1, a2, share].iter().any(|p| p.len() != RING_N || p.iter().any(|&c| c >= Q_STREAM)) {
         return Err(QuorumError::BadShare);
     }
-    let x = ring_mul_naive(a1, share);
-    let y = ring_mul_naive(a2, &tau_minus_one(share));
-    Ok(x.iter().zip(&y).map(|(&a, &b)| add_q(a, b)).collect())
+    Ok(ntt_q::dot2_inverse(
+        &ntt_q::transformed(a1),
+        &ntt_q::transformed(share),
+        &ntt_q::transformed(a2),
+        &ntt_q::transformed(&tau_minus_one(share)),
+    ))
 }
 
 /// A shard enclave's state after the client has verified its quote and delivered its share. The
@@ -412,7 +418,7 @@ mod tests {
             .zip(&quotes)
             .map(|(sh, q)| ShardEnclave::provision(q.clone(), sh.clone()).unwrap().unmask(&a1, &a2).unwrap())
             .collect();
-        eprintln!("3 shard unmasks (schoolbook ring product): {:?}", t0.elapsed());
+        eprintln!("3 shard unmasks: {:?}", t0.elapsed());
         let whole = shard_unmask(&a1, &a2, &lift_ternary(&s).unwrap()).unwrap();
         assert_eq!(combine_unmask(&parts).unwrap(), whole);
         // Missing a shard gives the wrong correction.
