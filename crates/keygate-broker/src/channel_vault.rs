@@ -23,8 +23,9 @@ use keygate_core::proto::{Code, Refusal};
 use keygate_core::seal::{create_dir_all_0700_synced, write_atomic, MasterKey};
 use keygate_core::secret::SecretBytes;
 use keygate_solana_policy::{
-    ChannelError, ChannelLedger, ChannelPolicy, ChannelPolicyEngine, ChannelStateUpdate,
-    SignedChannelPolicy, CHANNEL_STATE_MESSAGE_LEN,
+    verify_passkey_delegation, ChannelError, ChannelLedger, ChannelPolicy, ChannelPolicyEngine,
+    ChannelStateUpdate, PasskeyAssertion, PasskeyCeilings, PasskeyError, PasskeyOwnerPin,
+    SignedChannelPolicy, CHANNEL_STATE_MESSAGE_LEN, MAX_WINDOW_SECS,
 };
 use ring::signature::{self, Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,11 @@ use zeroize::Zeroize;
 
 /// Directory under the state directory holding one file per channel.
 pub const CHANNELS_DIR: &str = "channels";
+/// Directory under the state directory holding one file per pinned owner passkey.
+pub const PASSKEYS_DIR: &str = "passkeys";
+const PASSKEY_OWNER_CONTEXT: &[u8] = b"keygate 2026-12 passkey channel owner v1";
+/// Most passkeys one broker pins.
+pub const MAX_PASSKEYS: usize = 256;
 const KEY_ROOT_CONTEXT: &str = "keygate 2026-12 channel signer root v1";
 const MAX_CHANNEL_FILE_BYTES: u64 = 64 << 10;
 /// Most channels one broker holds.
@@ -59,6 +65,18 @@ pub enum ChannelVaultError {
     BrokerPubkeyMismatch,
     #[error("the broker already holds {MAX_CHANNELS} channels")]
     TooManyChannels,
+    #[error("no such pinned owner passkey")]
+    UnknownPasskey,
+    #[error("a different passkey is already pinned under this id")]
+    PasskeyAlreadyPinned,
+    #[error("the broker already pins {MAX_PASSKEYS} passkeys")]
+    TooManyPasskeys,
+    #[error("invalid passkey pin: {0}")]
+    InvalidPasskeyPin(&'static str),
+    #[error("passkey delegation refused: {0}")]
+    Passkey(#[from] PasskeyError),
+    #[error("requested {0} is above the pinned ceiling")]
+    AboveCeiling(&'static str),
     #[error("audit-before-effect failed (refusing to sign): {0}")]
     AuditFailed(String),
     #[error("channel ledger could not be made durable (refusing to sign): {0}")]
@@ -87,10 +105,15 @@ impl From<ChannelVaultError> for Refusal {
                 | ChannelError::VelocityExceeded { .. } => Code::BudgetExceeded,
                 _ => Code::Denied,
             },
-            ChannelVaultError::NotYourChannel
+            ChannelVaultError::InvalidPasskeyPin(_) => Code::BadRequest,
+            ChannelVaultError::UnknownPasskey
+            | ChannelVaultError::PasskeyAlreadyPinned
+            | ChannelVaultError::Passkey(_)
+            | ChannelVaultError::AboveCeiling(_)
+            | ChannelVaultError::NotYourChannel
             | ChannelVaultError::CallerDenied(_)
             | ChannelVaultError::BrokerPubkeyMismatch => Code::Denied,
-            ChannelVaultError::TooManyChannels => Code::TooLarge,
+            ChannelVaultError::TooManyChannels | ChannelVaultError::TooManyPasskeys => Code::TooLarge,
             ChannelVaultError::AuditFailed(_) => Code::AuditFailed,
             ChannelVaultError::PersistFailed(_) | ChannelVaultError::Poisoned(_) => {
                 Code::JournalFailed
@@ -165,6 +188,82 @@ fn decode_file(bytes: &[u8]) -> Result<ChannelPolicyEngine, String> {
     ChannelPolicyEngine::new(signed, ledger).map_err(|e| e.to_string())
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasskeyFile {
+    credential_pubkey: String,
+    rp_id_hash: String,
+    origin: String,
+    deposit_cap: u64,
+    max_fee_per_prompt: u64,
+    max_window_secs: u64,
+    window_fee_cap: u64,
+}
+
+fn encode_pin(pin: &PasskeyOwnerPin) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&PasskeyFile {
+        credential_pubkey: hex::encode(pin.credential_pubkey),
+        rp_id_hash: hex::encode(pin.rp_id_hash),
+        origin: pin.origin.clone(),
+        deposit_cap: pin.ceilings.deposit_cap,
+        max_fee_per_prompt: pin.ceilings.max_fee_per_prompt,
+        max_window_secs: pin.ceilings.max_window_secs,
+        window_fee_cap: pin.ceilings.window_fee_cap,
+    })?)
+}
+
+fn decode_pin(bytes: &[u8]) -> Result<PasskeyOwnerPin, String> {
+    let f: PasskeyFile = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let mut credential_pubkey = [0u8; 65];
+    hex::decode_to_slice(&f.credential_pubkey, &mut credential_pubkey).map_err(|e| e.to_string())?;
+    let mut rp_id_hash = [0u8; 32];
+    hex::decode_to_slice(&f.rp_id_hash, &mut rp_id_hash).map_err(|e| e.to_string())?;
+    let pin = PasskeyOwnerPin {
+        credential_pubkey,
+        rp_id_hash,
+        origin: f.origin,
+        ceilings: PasskeyCeilings {
+            deposit_cap: f.deposit_cap,
+            max_fee_per_prompt: f.max_fee_per_prompt,
+            max_window_secs: f.max_window_secs,
+            window_fee_cap: f.window_fee_cap,
+        },
+    };
+    validate_pin(&pin).map_err(|e| e.to_string())?;
+    Ok(pin)
+}
+
+fn validate_pin(pin: &PasskeyOwnerPin) -> Result<(), ChannelVaultError> {
+    let bad = ChannelVaultError::InvalidPasskeyPin;
+    if pin.credential_pubkey[0] != 0x04 {
+        return Err(bad("credential_pubkey is not an uncompressed P-256 point"));
+    }
+    if pin.origin.is_empty() || pin.origin.len() > 256 {
+        return Err(bad("origin must be 1..=256 bytes"));
+    }
+    if pin.ceilings.max_window_secs == 0 || pin.ceilings.max_window_secs > MAX_WINDOW_SECS {
+        return Err(bad("max_window_secs out of range"));
+    }
+    Ok(())
+}
+
+/// What the owner's tap enrolls: a channel under a pinned passkey, at an epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasskeyEnrollment {
+    /// `SHA-256` of the pinned credential public key ([`PasskeyOwnerPin::id`]).
+    pub passkey_id: [u8; 32],
+    pub channel_id: [u8; 32],
+    pub key_id: [u8; 32],
+    pub agent_uid: u32,
+    /// The epoch the assertion commits to; becomes the channel's `policy_version`.
+    pub epoch: u64,
+    pub deposit_cap: u64,
+    pub max_fee_per_prompt: u64,
+    pub window_secs: u64,
+    pub window_fee_cap: u64,
+    pub assertion: PasskeyAssertion,
+}
+
 struct State {
     engine: ChannelPolicyEngine,
     /// Set when the file on disk may disagree with `engine`.
@@ -213,6 +312,8 @@ pub(crate) struct ChannelVault {
     key_root: SecretBytes,
     /// Held only for lookups and inserts, never across disk.
     channels: Mutex<BTreeMap<[u8; 32], Arc<Channel>>>,
+    passkey_dir: PathBuf,
+    passkeys: Mutex<BTreeMap<[u8; 32], PasskeyOwnerPin>>,
     /// Serializes policy changes.
     admin: Mutex<()>,
 }
@@ -224,6 +325,8 @@ impl ChannelVault {
         let vault = ChannelVault {
             dir: state_dir.join(CHANNELS_DIR),
             key_root: master.derive(KEY_ROOT_CONTEXT),
+            passkey_dir: state_dir.join(PASSKEYS_DIR),
+            passkeys: Mutex::default(),
             channels: Mutex::default(),
             admin: Mutex::default(),
         };
@@ -278,7 +381,138 @@ impl ChannelVault {
             );
         }
         *vault.map() = channels;
+        create_dir_all_0700_synced(&vault.passkey_dir)?;
+        let mut pins = BTreeMap::new();
+        for entry in std::fs::read_dir(&vault.passkey_dir)? {
+            let name = entry?.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".json"))
+                .and_then(|n| {
+                    let mut id = [0u8; 32];
+                    hex::decode_to_slice(n, &mut id).ok().map(|()| id)
+                })
+            else {
+                continue;
+            };
+            let path = vault.passkey_dir.join(&name);
+            let bad = |why: String| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("{}: {why}", path.display()))
+            };
+            let bytes =
+                crate::harden::read_state_file(&path, broker_uid, MAX_CHANNEL_FILE_BYTES as _)?
+                    .ok_or_else(|| bad("disappeared".into()))?;
+            let pin = decode_pin(&bytes).map_err(bad)?;
+            if pin.id() != id {
+                return Err(bad("file name does not match its credential".into()));
+            }
+            pins.insert(id, pin);
+        }
+        *vault.pin_map() = pins;
         Ok(vault)
+    }
+
+    fn pin_map(&self) -> MutexGuard<'_, BTreeMap<[u8; 32], PasskeyOwnerPin>> {
+        self.passkeys.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The Ed25519 key that signs, inside the broker, the policies of channels enrolled under
+    /// one pinned passkey. It exists so a passkey owner fits the Ed25519 policy format; the
+    /// passkey assertion is what authorizes each use.
+    fn passkey_owner_key(&self, passkey_id: &[u8; 32]) -> Result<Ed25519KeyPair, ChannelVaultError> {
+        let root: &[u8; 32] = self.key_root.expose().try_into().map_err(|_| ChannelVaultError::Crypto)?;
+        let mut msg = PASSKEY_OWNER_CONTEXT.to_vec();
+        msg.extend_from_slice(passkey_id);
+        let mut seed = *blake3::keyed_hash(root, &msg).as_bytes();
+        let key = Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|_| ChannelVaultError::Crypto);
+        seed.zeroize();
+        key
+    }
+
+    /// Pin an owner passkey and the ceilings channels enrolled under it stay inside. Pins are
+    /// immutable: pinning the same credential with different terms is refused.
+    pub(crate) fn pin_passkey(
+        &self,
+        pin: PasskeyOwnerPin,
+        audit: &AuditLog,
+        uid: Option<u32>,
+    ) -> Result<[u8; 32], ChannelVaultError> {
+        validate_pin(&pin)?;
+        let id = pin.id();
+        let _admin = self.admin.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = self.pin_map().get(&id) {
+            return if *existing == pin { Ok(id) } else { Err(ChannelVaultError::PasskeyAlreadyPinned) };
+        }
+        if self.pin_map().len() >= MAX_PASSKEYS {
+            return Err(ChannelVaultError::TooManyPasskeys);
+        }
+        let bytes = encode_pin(&pin).map_err(|e| ChannelVaultError::PersistFailed(e.to_string()))?;
+        audit
+            .append(&AuditEvent::Admin {
+                action: "channel_passkey_pin",
+                uid,
+                namespace: None,
+                target: &hex::encode(id),
+                detail: &format!("pin={}", String::from_utf8_lossy(&bytes)),
+            })
+            .map_err(|e| ChannelVaultError::AuditFailed(e.to_string()))?;
+        write_atomic(&self.passkey_dir.join(format!("{}.json", hex::encode(id))), &bytes)
+            .map_err(|e| ChannelVaultError::PersistFailed(e.to_string()))?;
+        self.pin_map().insert(id, pin);
+        Ok(id)
+    }
+
+    /// Enroll a channel, or move it to a later epoch, on the strength of the pinned owner's
+    /// passkey assertion over `(broker channel key, epoch)`. Limits must sit inside the pin's
+    /// ceilings. The channel policy is the ordinary one, owned by the passkey's broker-derived
+    /// owner key, with `policy_version = epoch`, so an old assertion cannot be replayed and a
+    /// channel under another owner cannot be taken over.
+    pub(crate) fn enroll_passkey_channel(
+        &self,
+        e: PasskeyEnrollment,
+        audit: &AuditLog,
+        uid: Option<u32>,
+    ) -> Result<(), ChannelVaultError> {
+        let pin = self.pin_map().get(&e.passkey_id).cloned().ok_or(ChannelVaultError::UnknownPasskey)?;
+        let (_, pk_chan) = self.derive_key(&e.key_id)?;
+        verify_passkey_delegation(&pin, &pk_chan, e.epoch, &e.assertion)?;
+        let c = pin.ceilings;
+        if e.deposit_cap > c.deposit_cap {
+            return Err(ChannelVaultError::AboveCeiling("deposit_cap"));
+        }
+        if e.max_fee_per_prompt > c.max_fee_per_prompt {
+            return Err(ChannelVaultError::AboveCeiling("max_fee_per_prompt"));
+        }
+        if e.window_secs > c.max_window_secs {
+            return Err(ChannelVaultError::AboveCeiling("window_secs"));
+        }
+        if e.window_fee_cap > c.window_fee_cap {
+            return Err(ChannelVaultError::AboveCeiling("window_fee_cap"));
+        }
+        let owner = self.passkey_owner_key(&e.passkey_id)?;
+        let policy = ChannelPolicy {
+            channel_id: e.channel_id,
+            key_id: e.key_id,
+            owner_pubkey: owner.public_key().as_ref().try_into().map_err(|_| ChannelVaultError::Crypto)?,
+            broker_pubkey: pk_chan,
+            policy_version: e.epoch,
+            deposit_cap: e.deposit_cap,
+            max_fee_per_prompt: e.max_fee_per_prompt,
+            window_secs: e.window_secs,
+            window_fee_cap: e.window_fee_cap,
+            agent_uid: e.agent_uid,
+        };
+        let signed = SignedChannelPolicy::sign(policy, &owner)?;
+        audit
+            .append(&AuditEvent::Admin {
+                action: "channel_passkey_enroll",
+                uid,
+                namespace: None,
+                target: &hex::encode(e.channel_id),
+                detail: &format!("passkey={} epoch={}", hex::encode(e.passkey_id), e.epoch),
+            })
+            .map_err(|err| ChannelVaultError::AuditFailed(err.to_string()))?;
+        self.set_policy(signed, audit, uid)
     }
 
     fn derive_key(&self, key_id: &[u8; 32]) -> Result<(SecretBytes, [u8; 32]), ChannelVaultError> {
