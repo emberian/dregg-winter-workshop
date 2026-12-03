@@ -42,8 +42,9 @@ inductive Vendor where
   | awsNitro
   deriving DecidableEq, Repr
 
-/-- An attested quote envelope: `(vendor, verified_binary_sha384, ephemeral_shard_pubkey,
-nonce)` plus the vendor-root signature, kept opaque. Digests are read as numbers. -/
+/-- An attested quote: `(vendor, measurement, ephemeral_shard_pubkey, nonce)` plus the vendor
+evidence, kept opaque. The measurement is the Nitro `PCR0`, SEV-SNP `MEASUREMENT` or TDX `MRTD`; the
+nonce and shard key are the ones bound into the evidence's report data. Digests are read as numbers. -/
 structure Quote where
   vendor : Vendor
   measurement : Nat

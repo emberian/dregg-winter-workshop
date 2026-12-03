@@ -9,8 +9,10 @@ pub mod chain;
 pub mod channel;
 mod connections;
 pub mod enclave_quorum;
+pub mod gguf_import;
 pub mod http_node;
 pub mod inference;
+pub mod tee_quote;
 
 use thiserror::Error;
 

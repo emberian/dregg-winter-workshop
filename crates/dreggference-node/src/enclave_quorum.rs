@@ -12,46 +12,46 @@
 //! Shares are uniform in `Z_Q`, not ternary: a ternary share cannot hide the secret
 //! information-theoretically. Only the combined `s` is ternary.
 //!
-//! An [`QuoteEnvelope`] is the normalized quote: `(vendor, verified_binary_sha384,
-//! ephemeral_shard_pubkey, nonce)` signed by the pinned attestation root of that vendor.
-//! Turning a native SEV-SNP report, TDX DCAP quote or Nitro attestation document into an
-//! envelope (chain validation, TCB checks) belongs to a per-vendor adapter outside this module;
-//! the module verifies the envelope against the pinned roots and the measurement allowlist.
+//! A [`ShardQuote`] is the shard's ephemeral public key plus the vendor's native evidence: an AWS
+//! Nitro `COSE_Sign1` document, an SEV-SNP `ATTESTATION_REPORT` with its `VCEK`/`ASK`/`ARK` chain,
+//! or a TDX v4 quote with its PCK chain. [`crate::tee_quote`] walks the X.509 chain to the pinned
+//! vendor root and checks the evidence signature. The evidence's `report_data` must be
+//! `nonce || SHA-256(QUOTE_DOMAIN || shard_pubkey)`, which binds the session nonce and the shard
+//! key to the measured enclave, and the measurement must be in the governance allowlist.
 //!
 //! `lean/Dreggference/EnclaveQuorum.lean` proves the pinning rules and that, when at least one
 //! shard has intact silicon and a pinned measurement, the shares the adversary can read are
 //! independent of the secret.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use dark_pouw::stream_reinspire::{ring_mul_naive, tau, Q_STREAM};
-use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256, Sha384};
 use thiserror::Error;
 use zeroize::Zeroize;
+
+pub use crate::tee_quote::{Evidence, TeeVendor, TrustAnchors, VerifyTime};
 
 /// Ring degree of the `Everyday80` `StreamReinsPIRe` profile.
 pub const RING_N: usize = 2048;
 pub const QUOTE_DOMAIN: &[u8] = b"DRGQUORUM/QUOTE/v1";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum TeeVendor {
-    AmdSevSnp = 1,
-    IntelTdx = 2,
-    AwsNitro = 3,
-}
-
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum QuorumError {
     #[error("no pinned attestation root for {0:?}")]
     NoRoot(TeeVendor),
-    #[error("quote signature does not verify under the pinned {0:?} root")]
-    BadSignature(TeeVendor),
+    #[error("{vendor:?} evidence does not verify: {reason}")]
+    Evidence { vendor: TeeVendor, reason: String },
     #[error("measurement is not in the governance allowlist (unverified binary)")]
     UnpinnedMeasurement,
+    #[error("measurement is all zeroes (debug or unmeasured enclave)")]
+    ZeroMeasurement,
+    #[error("report data is not 64 bytes of `nonce || key digest`")]
+    BadReportData,
     #[error("quote nonce is not the session nonce")]
     StaleNonce,
+    #[error("quote does not bind the claimed shard key")]
+    KeyNotBound,
     #[error("two quotes carry the same shard key")]
     DuplicateShardKey,
     #[error("{have} distinct vendors attested, {need} required")]
@@ -62,26 +62,34 @@ pub enum QuorumError {
     TooFewShards,
 }
 
-/// A normalized attestation quote.
+/// A shard's ephemeral public key and the vendor evidence that binds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct QuoteEnvelope {
-    pub vendor: TeeVendor,
-    pub verified_binary_sha384: [u8; 48],
+pub struct ShardQuote {
     pub ephemeral_shard_pubkey: [u8; 32],
-    pub nonce: [u8; 32],
-    pub vendor_signature: [u8; 64],
+    pub evidence: Evidence,
 }
 
-impl QuoteEnvelope {
-    pub fn message(&self) -> Vec<u8> {
-        let mut m = Vec::with_capacity(QUOTE_DOMAIN.len() + 1 + 48 + 32 + 32);
-        m.extend_from_slice(QUOTE_DOMAIN);
-        m.push(self.vendor as u8);
-        m.extend_from_slice(&self.verified_binary_sha384);
-        m.extend_from_slice(&self.ephemeral_shard_pubkey);
-        m.extend_from_slice(&self.nonce);
-        m
+impl ShardQuote {
+    pub fn vendor(&self) -> TeeVendor {
+        self.evidence.vendor()
     }
+}
+
+/// SHA-256 of the shard key under the quote domain: the second half of the `report_data` the
+/// enclave must request evidence over.
+pub fn shard_key_digest(pubkey: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(QUOTE_DOMAIN);
+    h.update(pubkey);
+    h.finalize().into()
+}
+
+/// The 64-byte `report_data` / `user_data` a shard binds into its evidence.
+pub fn shard_report_data(nonce: &[u8; 32], pubkey: &[u8; 32]) -> [u8; 64] {
+    let mut r = [0u8; 64];
+    r[..32].copy_from_slice(nonce);
+    r[32..].copy_from_slice(&shard_key_digest(pubkey));
+    r
 }
 
 /// SHA-384 of a binary, the form the allowlist is keyed by.
@@ -89,44 +97,57 @@ pub fn sha384(bytes: &[u8]) -> [u8; 48] {
     Sha384::digest(bytes).into()
 }
 
-/// What the client pins: vendor attestation roots, approved binaries, and the vendor floor.
+/// What the client pins: vendor roots, approved measurements, and the vendor floor.
 #[derive(Clone, Debug)]
 pub struct QuorumPolicy {
-    pub vendor_roots: BTreeMap<TeeVendor, [u8; 32]>,
+    pub anchors: TrustAnchors,
     pub allowed_binaries: BTreeSet<[u8; 48]>,
     pub min_distinct_vendors: usize,
     pub session_nonce: [u8; 32],
+    pub time: VerifyTime,
 }
 
 impl QuorumPolicy {
-    pub fn verify_quote(&self, q: &QuoteEnvelope) -> Result<(), QuorumError> {
-        let root = self.vendor_roots.get(&q.vendor).ok_or(QuorumError::NoRoot(q.vendor))?;
-        let key = VerifyingKey::from_bytes(root).map_err(|_| QuorumError::BadSignature(q.vendor))?;
-        key.verify_strict(&q.message(), &Signature::from_bytes(&q.vendor_signature))
-            .map_err(|_| QuorumError::BadSignature(q.vendor))?;
-        if !self.allowed_binaries.contains(&q.verified_binary_sha384) {
+    /// Verify one shard quote and return the measured vendor claim.
+    pub fn verify_quote(&self, q: &ShardQuote) -> Result<TeeVendor, QuorumError> {
+        let vendor = q.vendor();
+        if self.anchors.for_vendor(vendor).is_empty() {
+            return Err(QuorumError::NoRoot(vendor));
+        }
+        let att = crate::tee_quote::verify_evidence(&q.evidence, &self.anchors, self.time)
+            .map_err(|reason| QuorumError::Evidence { vendor, reason })?;
+        if att.measurement == [0u8; 48] {
+            return Err(QuorumError::ZeroMeasurement);
+        }
+        if !self.allowed_binaries.contains(&att.measurement) {
             return Err(QuorumError::UnpinnedMeasurement);
         }
-        if q.nonce != self.session_nonce {
+        if att.report_data.len() != 64 {
+            return Err(QuorumError::BadReportData);
+        }
+        if att.report_data[..32] != self.session_nonce {
             return Err(QuorumError::StaleNonce);
         }
-        Ok(())
+        if att.report_data[32..] != shard_key_digest(&q.ephemeral_shard_pubkey) {
+            return Err(QuorumError::KeyNotBound);
+        }
+        Ok(vendor)
     }
 
     /// Accept a set of quotes only if every one verifies, shard keys are distinct, and at least
     /// `min_distinct_vendors` silicon vendors are present. Returns the distinct vendors.
-    pub fn verify_quorum(&self, quotes: &[QuoteEnvelope]) -> Result<BTreeSet<TeeVendor>, QuorumError> {
+    pub fn verify_quorum(&self, quotes: &[ShardQuote]) -> Result<BTreeSet<TeeVendor>, QuorumError> {
         if quotes.len() < 2 {
             return Err(QuorumError::TooFewShards);
         }
         let mut keys = BTreeSet::new();
+        let mut vendors = BTreeSet::new();
         for q in quotes {
-            self.verify_quote(q)?;
+            vendors.insert(self.verify_quote(q)?);
             if !keys.insert(q.ephemeral_shard_pubkey) {
                 return Err(QuorumError::DuplicateShardKey);
             }
         }
-        let vendors: BTreeSet<_> = quotes.iter().map(|q| q.vendor).collect();
         if vendors.len() < self.min_distinct_vendors {
             return Err(QuorumError::TooFewVendors { have: vendors.len(), need: self.min_distinct_vendors });
         }
@@ -136,8 +157,8 @@ impl QuorumPolicy {
 
 /// Privacy of the key holds unless every shard of an accepted quorum has broken silicon:
 /// some shard must belong to a vendor outside `broken`.
-pub fn privacy_holds(quotes: &[QuoteEnvelope], broken: &BTreeSet<TeeVendor>) -> bool {
-    quotes.iter().any(|q| !broken.contains(&q.vendor))
+pub fn privacy_holds(quotes: &[ShardQuote], broken: &BTreeSet<TeeVendor>) -> bool {
+    quotes.iter().any(|q| !broken.contains(&q.vendor()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -237,12 +258,12 @@ pub fn shard_unmask(a1: &[u64], a2: &[u64], share: &[u64]) -> Result<Vec<u64>, Q
 /// A shard enclave's state after the client has verified its quote and delivered its share. The
 /// share never leaves; [`ShardEnclave::unmask`] returns only `d^(v)`. It holds no model weights.
 pub struct ShardEnclave {
-    pub quote: QuoteEnvelope,
+    pub quote: ShardQuote,
     share: Vec<u64>,
 }
 
 impl ShardEnclave {
-    pub fn provision(quote: QuoteEnvelope, share: Vec<u64>) -> Result<Self, QuorumError> {
+    pub fn provision(quote: ShardQuote, share: Vec<u64>) -> Result<Self, QuorumError> {
         if share.len() != RING_N || share.iter().any(|&c| c >= Q_STREAM) {
             return Err(QuorumError::BadShare);
         }
@@ -281,50 +302,9 @@ pub fn seeded_words(seed: &[u8]) -> impl FnMut() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use crate::tee_quote::fixtures::Rig;
 
-    struct Rig {
-        policy: QuorumPolicy,
-        signers: BTreeMap<TeeVendor, SigningKey>,
-        binary: [u8; 48],
-    }
-
-    fn rig(min: usize) -> Rig {
-        let mut signers = BTreeMap::new();
-        let mut roots = BTreeMap::new();
-        for (i, v) in [TeeVendor::AmdSevSnp, TeeVendor::IntelTdx, TeeVendor::AwsNitro].into_iter().enumerate() {
-            let sk = SigningKey::from_bytes(&[0x30 + i as u8; 32]);
-            roots.insert(v, sk.verifying_key().to_bytes());
-            signers.insert(v, sk);
-        }
-        let binary = sha384(b"dreggference-shard v1");
-        Rig {
-            policy: QuorumPolicy {
-                vendor_roots: roots,
-                allowed_binaries: BTreeSet::from([binary]),
-                min_distinct_vendors: min,
-                session_nonce: [0x5E; 32],
-            },
-            signers,
-            binary,
-        }
-    }
-
-    impl Rig {
-        fn quote(&self, vendor: TeeVendor, binary: [u8; 48], key: u8) -> QuoteEnvelope {
-            let mut q = QuoteEnvelope {
-                vendor,
-                verified_binary_sha384: binary,
-                ephemeral_shard_pubkey: [key; 32],
-                nonce: self.policy.session_nonce,
-                vendor_signature: [0; 64],
-            };
-            q.vendor_signature = self.signers[&vendor].sign(&q.message()).to_bytes();
-            q
-        }
-    }
-
-    fn three(r: &Rig) -> Vec<QuoteEnvelope> {
+    fn three(r: &Rig) -> Vec<ShardQuote> {
         vec![
             r.quote(TeeVendor::AmdSevSnp, r.binary, 1),
             r.quote(TeeVendor::IntelTdx, r.binary, 2),
@@ -334,55 +314,66 @@ mod tests {
 
     #[test]
     fn three_vendor_quorum_is_accepted() {
-        let r = rig(3);
-        assert_eq!(r.policy.verify_quorum(&three(&r)).unwrap().len(), 3);
+        let r = Rig::new();
+        assert_eq!(r.policy(3).verify_quorum(&three(&r)).unwrap().len(), 3);
     }
 
     #[test]
     fn unverified_binary_is_rejected() {
-        let r = rig(2);
+        let r = Rig::new();
         let mut q = three(&r);
         q[1] = r.quote(TeeVendor::IntelTdx, sha384(b"patched build"), 2);
-        assert_eq!(r.policy.verify_quorum(&q), Err(QuorumError::UnpinnedMeasurement));
+        assert_eq!(r.policy(2).verify_quorum(&q), Err(QuorumError::UnpinnedMeasurement));
+        q[1] = r.quote(TeeVendor::IntelTdx, [0; 48], 2);
+        assert_eq!(r.policy(2).verify_quorum(&q), Err(QuorumError::ZeroMeasurement));
     }
 
     #[test]
     fn single_vendor_set_is_rejected_when_the_floor_is_two_or_three() {
-        let one = |r: &Rig| {
-            vec![
-                r.quote(TeeVendor::AwsNitro, r.binary, 1),
-                r.quote(TeeVendor::AwsNitro, r.binary, 2),
-                r.quote(TeeVendor::AwsNitro, r.binary, 3),
-            ]
-        };
+        let r = Rig::new();
+        let one = vec![
+            r.quote(TeeVendor::AwsNitro, r.binary, 1),
+            r.quote(TeeVendor::AwsNitro, r.binary, 2),
+            r.quote(TeeVendor::AwsNitro, r.binary, 3),
+        ];
         for min in [2, 3] {
-            let r = rig(min);
-            assert_eq!(
-                r.policy.verify_quorum(&one(&r)),
-                Err(QuorumError::TooFewVendors { have: 1, need: min })
-            );
+            assert_eq!(r.policy(min).verify_quorum(&one), Err(QuorumError::TooFewVendors { have: 1, need: min }));
         }
-        assert!(rig(1).policy.verify_quorum(&one(&rig(1))).is_ok());
-        let two = vec![rig(3).quote(TeeVendor::AmdSevSnp, rig(3).binary, 1), rig(3).quote(TeeVendor::IntelTdx, rig(3).binary, 2)];
-        assert_eq!(rig(3).policy.verify_quorum(&two), Err(QuorumError::TooFewVendors { have: 2, need: 3 }));
+        assert!(r.policy(1).verify_quorum(&one).is_ok());
+        let two = vec![r.quote(TeeVendor::AmdSevSnp, r.binary, 1), r.quote(TeeVendor::IntelTdx, r.binary, 2)];
+        assert_eq!(r.policy(3).verify_quorum(&two), Err(QuorumError::TooFewVendors { have: 2, need: 3 }));
     }
 
     #[test]
-    fn forged_stale_and_duplicate_quotes_are_rejected() {
-        let r = rig(2);
+    fn forged_stale_unbound_and_duplicate_quotes_are_rejected() {
+        let r = Rig::new();
+        let p = r.policy(2);
         let mut q = three(&r);
         q[0].ephemeral_shard_pubkey[0] ^= 1;
-        assert!(matches!(r.policy.verify_quorum(&q), Err(QuorumError::BadSignature(TeeVendor::AmdSevSnp))));
-        let mut stale = r.quote(TeeVendor::IntelTdx, r.binary, 2);
-        stale.nonce = [0; 32];
-        stale.vendor_signature = r.signers[&TeeVendor::IntelTdx].sign(&stale.message()).to_bytes();
-        assert_eq!(r.policy.verify_quote(&stale), Err(QuorumError::StaleNonce));
+        assert_eq!(p.verify_quorum(&q), Err(QuorumError::KeyNotBound));
+        for v in [TeeVendor::AmdSevSnp, TeeVendor::IntelTdx, TeeVendor::AwsNitro] {
+            let pk = [2u8; 32];
+            let stale = ShardQuote {
+                ephemeral_shard_pubkey: pk,
+                evidence: r.evidence(v, r.binary, shard_report_data(&[0; 32], &pk)),
+            };
+            assert_eq!(p.verify_quote(&stale), Err(QuorumError::StaleNonce));
+        }
+        let foreign = Rig::new();
+        for v in [TeeVendor::AmdSevSnp, TeeVendor::IntelTdx, TeeVendor::AwsNitro] {
+            let q = foreign.quote(v, r.binary, 4);
+            assert!(matches!(p.verify_quote(&q), Err(QuorumError::Evidence { vendor, .. }) if vendor == v));
+        }
+        let short = ShardQuote { ephemeral_shard_pubkey: [5; 32], evidence: r.nitro_evidence(r.binary, &[0u8; 32]) };
+        assert_eq!(p.verify_quote(&short), Err(QuorumError::BadReportData));
         let dup = vec![r.quote(TeeVendor::AmdSevSnp, r.binary, 1), r.quote(TeeVendor::IntelTdx, r.binary, 1)];
-        assert_eq!(r.policy.verify_quorum(&dup), Err(QuorumError::DuplicateShardKey));
-        // A signature from the wrong vendor's key does not pass.
-        let mut wrong = r.quote(TeeVendor::IntelTdx, r.binary, 2);
-        wrong.vendor = TeeVendor::AwsNitro;
-        assert!(matches!(r.policy.verify_quote(&wrong), Err(QuorumError::BadSignature(_))));
+        assert_eq!(p.verify_quorum(&dup), Err(QuorumError::DuplicateShardKey));
+        let mut none = r.policy(2);
+        none.anchors.aws_nitro.clear();
+        assert_eq!(
+            none.verify_quote(&r.quote(TeeVendor::AwsNitro, r.binary, 3)),
+            Err(QuorumError::NoRoot(TeeVendor::AwsNitro))
+        );
     }
 
     fn ternary(seed: u8) -> Vec<i8> {
@@ -404,7 +395,7 @@ mod tests {
         assert_eq!(sum_shares(&shares).unwrap(), lift_ternary(&s).unwrap());
         assert!(shares[0].iter().any(|&c| c > 1), "shares are uniform, not ternary");
 
-        let r = rig(3);
+        let r = Rig::new();
         let quotes = three(&r);
         let t0 = std::time::Instant::now();
         let parts: Vec<_> = shares
@@ -439,7 +430,7 @@ mod tests {
 
     #[test]
     fn privacy_needs_one_unbroken_vendor_in_the_quorum() {
-        let r = rig(3);
+        let r = Rig::new();
         let q = three(&r);
         let broken = |v: &[TeeVendor]| v.iter().copied().collect::<BTreeSet<_>>();
         assert!(privacy_holds(&q, &broken(&[TeeVendor::AmdSevSnp])));
