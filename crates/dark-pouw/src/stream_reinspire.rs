@@ -1073,6 +1073,7 @@ pub fn secrets_related(a: &[i8], b: &[i8]) -> bool {
 }
 
 /// One client session: `rows` independent ephemeral secrets and their Galois keys.
+/// Secrets and noise seed are volatile-zeroized on [`Drop`].
 pub struct StreamSession {
     params: StreamParams,
     crs: Digest,
@@ -1081,6 +1082,15 @@ pub struct StreamSession {
     ksks: Vec<KskUpload>,
     used: Mutex<HashSet<(usize, u64)>>,
     sk_reads: AtomicU64,
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        crate::c127_ctct_lora::zeroize_slice(&mut self.noise_seed, 0u8);
+        for s in &mut self.secrets {
+            crate::c127_ctct_lora::zeroize_slice(s, 0i8);
+        }
+    }
 }
 
 /// Client state of one query: the centered query the direct check reads, and its context.
@@ -1257,6 +1267,41 @@ impl StreamSession {
             if !sketch.verify_row(lp, &pending.b_c[t * lp.k..(t + 1) * lp.k], &resp.b_star[t * lp.n_cols..(t + 1) * lp.n_cols], &self.ksks[t]) {
                 return Err(StreamReject::Direct);
             }
+        }
+        Ok(self.decrypt_verified(lp, &resp.b_star, mask))
+    }
+
+    /// Decrypts a response after a public zero-secret-state Maverick RAA verification pass has
+    /// certified `b*` against `(lp, pending, upload)`. Consumes `pending` and verifies that the
+    /// sealed [`crate::request_ceremony::RaaVerifiedVerdict`] binds the exact `(lp, pending, resp)`
+    /// and that `mask` matches `lp.mask_digest` before reading any secret key material.
+    pub(crate) fn decrypt_with_raa_verdict(
+        &self,
+        pending: StreamPending,
+        lp: &StreamLayerParams,
+        resp: &StreamResponse,
+        mask: &StreamMaskPublic,
+        verdict: crate::request_ceremony::RaaVerifiedVerdict,
+    ) -> Result<Vec<i64>, StreamReject> {
+        let (p, rows, blocks) = (&self.params, pending.rows, lp.blocks());
+        if rows != self.rows()
+            || pending.layer != lp.layer
+            || resp.rows != rows
+            || resp.n_cols != lp.n_cols
+            || resp.b_star.len() != rows * lp.n_cols
+            || resp.b_star.iter().any(|&v| v >= Q_STREAM)
+            || pending.context != lp.query_context(rows)
+        {
+            return Err(StreamReject::Shape);
+        }
+        if mask.a1.len() != blocks
+            || mask.a2.len() != blocks
+            || mask_public_digest(p, &lp.seed, lp.layer, &lp.w_digest, &mask.a1, &mask.a2) != lp.mask_digest
+        {
+            return Err(StreamReject::MaskPublic);
+        }
+        if !verdict.matches(lp, &pending, resp) {
+            return Err(StreamReject::Direct);
         }
         Ok(self.decrypt_verified(lp, &resp.b_star, mask))
     }
@@ -1522,6 +1567,74 @@ impl PrestagedMask {
     pub fn rows(&self) -> usize {
         self.rows
     }
+
+    /// Live `rows x n_cols` prestaged mask slice `M_sess[t][j]` for `j < n_cols`.
+    pub fn live_mask(&self, n_cols: usize, n: usize) -> Vec<u64> {
+        let mut out = Vec::with_capacity(self.rows * n_cols);
+        for t in 0..self.rows {
+            for j in 0..n_cols {
+                out.push(self.m[t * self.blocks * n + j]);
+            }
+        }
+        out
+    }
+}
+
+/// Evaluates the exact public packing adjoint `c[t][l] = (H'_W^T * rhos[t])[l]` over `Z_{Q_STREAM}`
+/// for any list of public column-space vectors `rhos` (each of length `lp.n_cols`, zero secret state!).
+pub fn public_packing_adjoint(lp: &StreamLayerParams, w: &IntWeight, rhos: &[Vec<u64>]) -> Result<Vec<Vec<Vec<u64>>>, StreamError> {
+    let p = &lp.params;
+    p.validate()?;
+    if weight_digest_i8(&w.w, w.k, w.n) != lp.w_digest
+        || w.k != lp.k
+        || w.n != lp.n_cols
+        || rhos.is_empty()
+        || rhos.iter().any(|r| r.len() != lp.n_cols || r.iter().any(|&v| v >= Q_STREAM))
+    {
+        return Err(StreamError::Shape);
+    }
+    let (n, m, blocks) = (p.n, p.chain_len(), lp.blocks());
+    let ctx = Ctx::new(p, &lp.seed, lp.layer, w);
+    let hk = inv5_powers(n, m);
+    let mut c = vec![vec![vec![0u64; n]; p.ell]; rhos.len()];
+    for jb in 0..blocks {
+        let f = mask_polys(&ctx.aux, p, &ctx.a_specs, w, jb);
+        let (wp, wm) = chain_inputs(&ctx.aux, p, &f);
+        drop(f);
+        let blk_rhos: Vec<Vec<u64>> = rhos
+            .iter()
+            .map(|r| {
+                let mut v = vec![0u64; n];
+                let lo = jb * n;
+                let hi = (lo + n).min(lp.n_cols);
+                v[..hi - lo].copy_from_slice(&r[lo..hi]);
+                v
+            })
+            .collect();
+        for (ch, w_k) in [wp, wm].iter().enumerate() {
+            let a_specs = if ch == 0 { &ctx.ksk_a.plus } else { &ctx.ksk_a.minus };
+            let mut visit = |k: usize, digits: &[Vec<i64>], dspec: &[Vec<u64>]| {
+                let g = hk[k];
+                let dstar: Vec<Vec<u64>> = if ch == 0 {
+                    digits.iter().map(|d| spec_small(&ctx.aux, &tau_small(2 * n - 1, d))).collect()
+                } else {
+                    Vec::new()
+                };
+                for (t, rho) in blk_rhos.iter().enumerate() {
+                    let moved = tau(g, rho);
+                    let src = if ch == 0 { moved } else { tau(2 * n - 1, &moved) };
+                    let sp = spec_of(&ctx.aux, &src);
+                    for l in 0..p.ell {
+                        let mut acc = Acc::new(n);
+                        acc.mul_add(&sp, if ch == 0 { &dstar[l] } else { &dspec[l] });
+                        add_poly(&mut c[t][l], &acc.finish(&ctx.aux));
+                    }
+                }
+            };
+            run_chain(&ctx.aux, p, w_k, a_specs, &mut visit);
+        }
+    }
+    Ok(c)
 }
 
 /// Miner state for one registered weight: the public record. No hint, no secret.
