@@ -2,7 +2,7 @@
 //! Command line for the shard quorum (`shard-serve`, `quorum-query`) and the confidential text
 //! pipeline (`chat-export`, `chat-serve`, `chat-query`, `chat-reference`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -23,15 +23,20 @@ use crate::enclave_quorum::TeeVendor;
 use crate::http_node::{HttpWorkerClient, SettleChannelRequest, STREAM_CRS};
 use crate::inference::{ModelSketchBundle, SecurityTier};
 use crate::passkey::{PasskeyPin, PinnedPasskey};
-use crate::quorum_net::{own_binary_sha384, QuorumClient, QuorumPins, ShardConfig, ShardEndpoint, ShardServer};
+use crate::quorum_net::{own_binary_sha384, PkiEvidenceSource, QuorumClient, QuorumPins, ShardConfig, ShardEndpoint, ShardServer};
+use crate::tee_quote::{root_certificate, TrustAnchors, VerifyTime};
 
 pub const USAGE: &str = r#"
-SHARD QUORUM (one OS process per shard, no weights):
-  shard-serve            --listen HOST:PORT --vendor snp|tdx|nitro --attestation-key KP
+SHARD QUORUM (one OS process per shard, no weights; evidence is vendor-native and verified
+against pinned X.509 roots):
+  shard-serve            --listen HOST:PORT --vendor snp|tdx|nitro --evidence-pki DIR
+                         [--measurement SHA384]   (DIR = root.der int.der leaf.der leaf_key.pkcs8;
+                         the measurement defaults to the SHA-384 of this executable)
   quorum-query           --worker URL --channel PDA --keypair KP --sketch model.sketch --deposit-cap N
                          [--input FILE] [--out FILE] QUORUM
-  QUORUM = --shard snp=H:P --shard tdx=H:P --shard nitro=H:P --pin-root snp=PK --pin-root tdx=PK
-           --pin-root nitro=PK --allow-binary SHA384 [--min-vendors 3]
+  QUORUM = --shard snp=H:P --shard tdx=H:P --shard nitro=H:P --pin-anchor snp=ROOT --pin-anchor tdx=ROOT
+           --pin-anchor nitro=ROOT --allow-binary SHA384 [--min-vendors 3]
+           (ROOT is the vendor's root certificate, PEM or DER; repeat --pin-anchor to add roots)
 
 CONFIDENTIAL TEXT CHAT (SmolLM2-135M-Instruct, one DRGCHN01 voucher per matrix query):
   chat-export            --model-dir DIR --out-dir CLIENT --sign-keypair KP [--max-rows 64] [--model-id 1]
@@ -95,7 +100,7 @@ fn signing_key(path: &str) -> Result<SigningKey, String> {
 #[derive(Default)]
 struct QuorumFlags {
     shards: Vec<ShardEndpoint>,
-    roots: BTreeMap<TeeVendor, [u8; 32]>,
+    anchors: TrustAnchors,
     binaries: BTreeSet<[u8; 48]>,
     min: Option<usize>,
 }
@@ -107,9 +112,11 @@ impl QuorumFlags {
                 let (vendor, addr) = keyed(&args.value(flag)?, flag)?;
                 self.shards.push(ShardEndpoint { vendor, addr });
             }
-            "--pin-root" => {
-                let (v, pk) = keyed(&args.value(flag)?, flag)?;
-                self.roots.insert(v, address(&pk)?.to_bytes());
+            "--pin-anchor" => {
+                let (v, path) = keyed(&args.value(flag)?, flag)?;
+                let file = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+                let der = root_certificate(&file).map_err(|e| format!("{path}: {e}"))?;
+                self.anchors.insert(v, der);
             }
             "--allow-binary" => {
                 self.binaries.insert(hex_decode_fixed::<48>(&args.value(flag)?)?);
@@ -125,9 +132,10 @@ impl QuorumFlags {
             return Ok(None);
         }
         let pins = QuorumPins {
-            vendor_roots: self.roots.clone(),
+            anchors: self.anchors.clone(),
             allowed_binaries: self.binaries.clone(),
             min_distinct_vendors: self.min.unwrap_or(3),
+            time: VerifyTime::at(now_unix()),
         };
         let q = QuorumClient::connect(&self.shards, &pins).map_err(|e| e.to_string())?;
         println!("quorum attested | shards={} distinct_vendors={}", q.shard_count(), q.vendors.len());
@@ -154,27 +162,40 @@ fn park() -> ! {
     }
 }
 
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 fn shard_serve(mut args: Flags) -> Result<(), String> {
-    let (mut listen, mut v, mut key) = ("127.0.0.1:0".to_string(), None, None);
+    let (mut listen, mut v, mut pki, mut measurement) = ("127.0.0.1:0".to_string(), None, None, None);
     while let Some(f) = args.next() {
         match f.as_str() {
             "--listen" => listen = args.value(&f)?,
             "--vendor" => v = Some(vendor(&args.value(&f)?)?),
-            "--attestation-key" => key = Some(signing_key(&args.value(&f)?)?),
+            "--evidence-pki" => pki = Some(PathBuf::from(args.value(&f)?)),
+            "--measurement" => measurement = Some(hex_decode_fixed::<48>(&args.value(&f)?)?),
             other => return Err(format!("unknown flag for shard-serve: {other}")),
         }
     }
-    let key = need(key, "--attestation-key")?;
     let v = need(v, "--vendor")?;
-    let root = Address::new_from_array(key.verifying_key().to_bytes());
-    let binary = own_binary_sha384().map_err(|e| e.to_string())?;
-    let server = ShardServer::start(&listen, ShardConfig { vendor: v, attestation_key: key, binary_sha384: binary })
-        .map_err(|e| e.to_string())?;
+    let dir: PathBuf = need(pki, "--evidence-pki")?;
+    let measurement = match measurement {
+        Some(m) => m,
+        None => own_binary_sha384().map_err(|e| e.to_string())?,
+    };
+    let evidence = PkiEvidenceSource::load(v, dir.as_path(), measurement, now_unix())
+        .map_err(|e| format!("--evidence-pki {}: {e}", dir.display()))?;
+    let root = evidence.root_digest();
+    let server = ShardServer::start(&listen, ShardConfig { evidence: Box::new(evidence) }).map_err(|e| e.to_string())?;
     println!(
-        "shard serving | addr={} pid={} vendor={v:?} root={root} binary_sha384={}",
+        "shard serving | addr={} pid={} vendor={v:?} measurement={} pki_root_sha256={}",
         server.local_addr(),
         std::process::id(),
-        hex_encode(&binary)
+        hex_encode(&measurement),
+        hex_encode(&root)
     );
     park()
 }

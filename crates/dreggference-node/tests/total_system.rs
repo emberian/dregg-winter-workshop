@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Multi-process system tests over real TCP, driving the `dreggference-node` binary:
 //!
-//! 1. three `shard-serve` processes (SEV-SNP, TDX, Nitro) and one `serve` worker process on real
-//!    Bonsai `PTQ1_0` tiles; the quorum decrypts to exactly `X * W`;
+//! 1. three `shard-serve` processes (SEV-SNP, TDX, Nitro), each presenting vendor-native evidence
+//!    under a synthetic PKI whose root the client pins from disk, and one `serve` worker process on
+//!    real Bonsai `PTQ1_0` tiles; the quorum decrypts to exactly `X * W`;
 //! 2. (`--ignored`, needs `$DRGNODE_SMOLLM_DIR`) confidential `SmolLM2-135M-Instruct` text
 //!    generation against a `chat-serve` process, token-for-token equal to the in-process
 //!    reference, through the shard quorum, through a keygate-protocol signer, and under a
@@ -17,6 +18,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dreggference_node::binwire::decode_cosigned_bin;
 use dreggference_node::inference::{Ptq1MatrixWorker, PTJ1_K};
+use dreggference_node::tee_quote::synthetic::{self, Pki};
+use dreggference_node::tee_quote::TeeVendor;
 use dreggference_wire::channel::ChannelState;
 use dsig_field::dcbor::{self, Cbor};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
@@ -93,29 +96,59 @@ fn keypair_file(dir: &Path, name: &str) -> (String, Keypair) {
     (path.to_str().unwrap().to_string(), kp)
 }
 
+const VENDORS: [&str; 3] = ["snp", "tdx", "nitro"];
+
+fn pki_dir(dir: &Path, v: &str) -> String {
+    dir.join(format!("{v}.pki")).to_str().unwrap().to_string()
+}
+
+fn root_file(dir: &Path, v: &str) -> String {
+    dir.join(format!("{v}-root.der")).to_str().unwrap().to_string()
+}
+
+fn vendor(v: &str) -> TeeVendor {
+    match v {
+        "snp" => TeeVendor::AmdSevSnp,
+        "tdx" => TeeVendor::IntelTdx,
+        _ => TeeVendor::AwsNitro,
+    }
+}
+
+/// A fresh `root -> int -> leaf` chain for `v` in the vendor's curve, written as the four files
+/// `shard-serve --evidence-pki` reads plus the root alone for `--pin-anchor`.
+fn write_pki(dir: &Path, v: &str, tag: &str) -> Pki {
+    let pki = synthetic::vendor_pki(vendor(v), tag);
+    pki.write_dir(Path::new(&pki_dir(dir, v))).unwrap();
+    std::fs::write(root_file(dir, v), &pki.root).unwrap();
+    pki
+}
+
 struct Quorum {
+    dir: PathBuf,
     shards: Vec<Daemon>,
 }
 
 impl Quorum {
     fn spawn(dir: &Path) -> Self {
-        let shards = ["snp", "tdx", "nitro"]
+        let shards = VENDORS
             .iter()
             .map(|v| {
-                let (key, _) = keypair_file(dir, &format!("root-{v}.json"));
-                Daemon::spawn(&["shard-serve", "--listen", "127.0.0.1:0", "--vendor", v, "--attestation-key", &key])
+                write_pki(dir, v, v);
+                Daemon::spawn(&["shard-serve", "--listen", "127.0.0.1:0", "--vendor", v, "--evidence-pki", &pki_dir(dir, v)])
             })
             .collect();
-        Self { shards }
+        Self { dir: dir.to_path_buf(), shards }
     }
 
+    /// `--shard`/`--pin-anchor` for every vendor, pinning each PKI's root, and the daemons'
+    /// measurement (the executable's SHA-384) as the only allowed one.
     fn flags(&self) -> Vec<String> {
         let mut f = Vec::new();
-        for (v, d) in ["snp", "tdx", "nitro"].iter().zip(&self.shards) {
+        for (v, d) in VENDORS.iter().zip(&self.shards) {
             f.extend(["--shard".into(), format!("{v}={}", d.field("addr"))]);
-            f.extend(["--pin-root".into(), format!("{v}={}", d.field("root"))]);
+            f.extend(["--pin-anchor".into(), format!("{v}={}", root_file(&self.dir, v))]);
         }
-        f.extend(["--allow-binary".into(), self.shards[0].field("binary_sha384")]);
+        f.extend(["--allow-binary".into(), self.shards[0].field("measurement")]);
         f
     }
 }
@@ -197,7 +230,11 @@ fn three_shard_processes_and_a_worker_process_decrypt_exactly() {
         .collect();
     assert_eq!(got, expected, "quorum decryption must equal X * W");
 
-    // Unapproved binary, a foreign root, and a vendor floor that two shards cannot meet.
+    // A measurement not on the allowlist, a root the client does not pin, a vendor with no
+    // pinned root at all, and a vendor floor that two shards cannot meet. Flags are
+    // [--shard V=addr --pin-anchor V=file] x3 then --allow-binary HEX.
+    let foreign = root_file(d, "snp-foreign");
+    std::fs::write(&foreign, &synthetic::vendor_pki(TeeVendor::AmdSevSnp, "foreign").root).unwrap();
     let refused = |mutate: &dyn Fn(&mut Vec<String>), why: &str| {
         let mut f = flags.clone();
         mutate(&mut f);
@@ -207,8 +244,14 @@ fn three_shard_processes_and_a_worker_process_decrypt_exactly() {
     };
     refused(&|f| *f.last_mut().unwrap() = "00".repeat(48), "not in the governance allowlist");
     refused(
-        &|f| f[3] = format!("snp={}", Keypair::new().pubkey()),
-        "does not verify under the pinned AmdSevSnp root",
+        &|f| f[3] = format!("snp={foreign}"),
+        "AmdSevSnp evidence does not verify: chain does not end at a pinned root",
+    );
+    refused(
+        &|f| {
+            f.drain(2..4);
+        },
+        "no pinned attestation root for AmdSevSnp",
     );
     refused(
         &|f| {

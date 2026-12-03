@@ -22,7 +22,7 @@ pub struct Credential {
 impl Credential {
     pub fn new(seed: u8) -> Self {
         let key = SigningKey::from_slice(&[seed; 32]).unwrap();
-        let point = key.verifying_key().to_sec1_point(false);
+        let point = key.verifying_key().to_encoded_point(false);
         let xy = &point.as_bytes()[1..];
         let mut cose = vec![0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
         cose.extend_from_slice(&xy[..32]);
