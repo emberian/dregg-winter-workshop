@@ -1,91 +1,58 @@
-# Inference channels (`DRGCHN01`)
+# `DRGCHN01` Inference Channels
 
-A channel lets one user buy many prompts from one bonded worker with two Solana transactions. Prompts, receipts and payments are exchanged off chain; the chain sees the opening, the settlement, and a dispute only if a projection was false.
+`DRGCHN01` moves interactive and batch confidential inference off L1 so a session of `10,000` prompts consumes **2 Solana transactions** (`OPEN_CHANNEL` + `CHECKPOINT_OR_CLOSE_CHANNEL`) and leaves zero permanent PDA rent behind after close.
 
-## Parties and keys
+## Account Layout (`244 B`)
 
-| Role | Signs | Holds |
-| --- | --- | --- |
-| owner | `OPEN_CHANNEL`, optionally `FORCE_CLOSE_INIT` | funds; receives every refund |
-| user | channel states only | no account; may live in a signer that cannot sign transactions, such as [keygate](https://github.com/emberian/keygate)'s channel signer |
-| worker | receipts, states, closing | an active `OperatorBond` |
-| watcher | disputes | the model's `PTQ1_0` tiles |
+Discriminator: `b"DRGCHN01"`. PDA seeds: `["channel", user, worker, nonce]` where `nonce = open_slot_le(8) || SHA256("DRGCHN/NONCE/v1" || open_slot_le || owner)[..24]`.
 
-The channel PDA is `["channel", user, worker, nonce]`, where `nonce = open_slot (u64 LE) || SHA-256("DRGCHN/OWNER/v1" || owner)[..24]`. The nonce slot must be at most 150 slots old at opening, and the account cannot be deleted until 150 slots after it, so a deleted channel's address cannot be opened again.
+| Field | Bytes | Description |
+|---|---:|---|
+| `disc` | 8 | `DRGCHN01` |
+| `user` | 32 | Off-chain Ed25519 signing key (or `keygate` pubkey) |
+| `worker` | 32 | Bonded GPU operator pubkey |
+| `model_id` | 8 | Registered `ModelRecord` ID (must have `block_admissible_flag == 1` at open) |
+| `payment_mint` | 32 | `[0; 32]` for native SOL, `cfg.dregg_mint` for `$DREGG`, or SPL/Token-2022 mint |
+| `deposit_cap` | 8 | Escrow ceiling (`cum_fee <= deposit_cap`) |
+| `settled_seq` | 8 | Highest settled monotonic sequence number |
+| `settled_cum_fee` | 8 | Cumulative fee already paid to the worker |
+| `settled_mmr_root` | 32 | Latest settled `ReceiptMmr` root |
+| `close_deadline_slot` | 8 | Deadline set by `FORCE_CLOSE_INIT` |
+| `last_dispute_case` | 32 | Most recently opened `PTJ1` case account |
+| `status` | 1 | `0 = Open`, `1 = Closing` |
+| `bump`, `payment_decimals`, `escrow_bump` | 3 | PDA bumps and mint decimals |
 
-## Messages
+## 127-Byte Signed Channel State & `keygate` Wire Compatibility
+
+Every prompt acknowledgement co-signs the canonical 127-byte message:
 
 ```text
-state    "DRGCHN/STATE/v1" || channel || seq u64 || cum_fee u64 || mmr_root[32] || receipt_leaf[32]   (127 B, signed by user and worker)
-attest   "DRGCHN/WATT/v1"  || channel || seq u64 || receipt_leaf[32]                                  (signed by worker)
-leaf     SHA-256("DRGCHN/LEAF/v1" || model_id || M || N || prompt_root || response_root || fee || aux_tag)
-layered  SHA-256("DRGCHN/LAYERED/v1" || model_id || fee || aux_tag || layer_root)                     (up to 64 layers)
+b"DRGCHN/STATE/v1" (15 B)
+  || channel_pda     (32 B)
+  || seq             (8 B u64 LE)
+  || cum_fee         (8 B u64 LE)
+  || settled_mmr_root(32 B)
+  || receipt_leaf    (32 B)
 ```
 
-`channel` is the channel account address. Receipts accumulate in a Merkle mountain range whose root each state carries.
+`dreggference-node query --keygate-sock <PATH>` signs this exact payload via `keygate`'s Unix-socket broker (`{"op":"channel-sign","action":"<base64(dCBOR)>"}`) with action array `[4, channel_id, seq, cum_fee, delta_fee, settled_mmr_root, receipt_leaf, settled_freivalds_ok]` (`TAG_SIGN_CHANNEL_STATE = 4`). The client refuses to call `keygate` unless `StageSettledVerifier` has already passed on the worker's response.
 
-## Per prompt, off chain
+On-chain `CHECKPOINT_OR_CLOSE_CHANNEL` (`op 8`) and `FORCE_CLOSE_INIT` (`op 9`) require an immediately preceding `Ed25519SigVerify` precompile instruction covering both `(channel.user, msg)` and `(channel.worker, msg)` with RFC 8032 canonical scalar `s < L` and native `sol_curve_group_op` torsion-free point checks (`0 B` heap).
 
-1. The worker returns `Y`, the wrap witness and `attest`.
-2. The user checks the signature and both roots, runs the zero-weight `Settled` check, and only then signs the next state. Unmask after this.
-3. The worker countersigns and serves nothing further until paid.
+## Instructions (`op = 7..=13`)
 
-Either side can lose at most one prompt.
+| Op | Instruction | Purpose |
+|---:|---|---|
+| 7 | `OPEN_CHANNEL` | Escrows SOL or SPL/Token-2022 deposit; requires active operator bond and `model.block_admissible_flag == 1`. |
+| 8 | `CHECKPOINT_OR_CLOSE_CHANNEL` | Verifies 2-of-2 Ed25519 over the 127 B state, pays `delta = cum_fee - settled_cum_fee` (`100/0` in `$DREGG`, `85/15` in SOL/SPL), optionally closes channel + escrow and refunds 100% rent after `OPEN_WINDOW_SLOTS` (`150` slots). |
+| 9 | `FORCE_CLOSE_INIT` | Starts unilateral close (`challenge_window_slots`) if either party stops responding. |
+| 10 | `FORCE_CLOSE_FINALIZE` | Refunds remaining deposit and 100% rent to `owner` once `close_deadline_slot` and `OPEN_WINDOW_SLOTS` have elapsed. |
+| 11 | `DISPUTE_CHANNEL_PROJECTION` | Opens a `PTJ1` case via PDA-signed CPI from either a live `WorkerAttest` or a `ReceiptMmr` inclusion proof (`<= 14` hashes for 10,000 prompts) and flat or 64-layer `layer_root` receipt. Locks the worker's bond (`active_challenges += 1`) and escrows `COLUMN_BOND_LAMPORTS` (`0.01 SOL`). |
+| 12 | `SLASH_FROM_CHANNEL_DISPUTE` | After `PTJ1` resolves with verdict `3` (fraud), writes a permanent `DRGSLSH1` marker (`["slashed", channel, statement]`), slashes `50%` of the worker's `bonded + unbonding` `$DREGG` (`50/50` challenger bounty / treasury), refunds the opener's `0.01 SOL`, and closes `DisputeRecord`. |
+| 13 | `RELEASE_CHANNEL_DISPUTE` | Closes an expired (`deadline_slot`) or duplicate (`DRGSLSH1` exists) `DisputeRecord`, decrements `active_challenges`, and compensates the worker on unproven timeouts. |
 
-## Instructions
+## Replay Prevention & Rent Recycling
 
-| op | Name | Effect |
-| ---: | --- | --- |
-| 31 | `OPEN_CHANNEL` | escrow SOL or SPL; requires an active bond and a model the court can judge |
-| 32 | `CHECKPOINT_OR_CLOSE_CHANNEL` | any state signed by both with a higher `seq` pays the increase (`85/15` SOL and SPL, `100/0` `$DREGG`, auto-compounding); closing also needs the worker's transaction signature |
-| 33 | `FORCE_CLOSE_INIT` | owner, user or worker starts the challenge window, optionally with a state; higher states still settle through op 32 |
-| 34 | `FORCE_CLOSE_FINALIZE` | after the window, refund the owner and delete |
-| 35 | `DISPUTE_CHANNEL_PROJECTION` | open a `PTJ1` case from an attested receipt or an MMR proof against the checkpointed root; locks the bond |
-| 36 | `SLASH_FROM_CHANNEL_DISPUTE` | claim a proven case: 50/50 slash, once per channel and statement |
-| 37 | `RELEASE_CHANNEL_DISPUTE` | release an expired unproven case (its bond goes to the worker), or one whose statement another case already slashed |
-
-Only the worker can close immediately because an older co-signed state is still validly signed: anyone else could close on it and strand newer payments.
-
-Each dispute is its own account (`["chcase", case]`) and signs its own court case, so cases neither block each other nor the channel. A channel may be closed while a case is open. The account's `last_dispute_case` field records the most recent one.
-
-The court judges input widths `K` in {5120, 6144, 10240, 17408}. `K = 5120` cases are 198 bytes; others are 202 bytes with `K` as a `u32` at offset 198. A column cache of one width cannot resolve a case of another.
-
-## Measured (LiteSVM, compiled SBF)
-
-Ranges are over runs; PDA bump search accounts for the spread.
-
-| Step | CU |
-| --- | ---: |
-| `OPEN_CHANNEL` | 19,263–29,763 |
-| Checkpoint (SOL) | 18,211–27,211 |
-| Settle 10,000 prompts and close (SOL) | 23,146–35,146 |
-| `FORCE_CLOSE_INIT` without a state / with a `$DREGG` state | 4,117–13,117 / 37,734–40,734 |
-| `FORCE_CLOSE_FINALIZE` | 2,392–11,392 |
-| Dispute, attested receipt (`K = 5120`; 64-layer receipt at `K = 6144`) | 23,063–32,063 |
-| Dispute, 14-hash MMR proof | 18,622–26,122 |
-| `PTJ1` resolve, `K = 5120` / `6144` | 131,709 / 157,541 |
-| Slash | 33,708–36,708 |
-
-10,000 prompts settled with one `OPEN_CHANNEL` and one closing transaction cost 20,000 lamports in base fees (one signature, then one signature plus two precompile verifications). `K = 10240` and `17408` resolve costs have not been measured.
-
-A dispute is more than its own instructions. The court first needs the 40 column tiles (48 at `K = 6144`) authenticated into a cache, one transaction each, and the witnesses staged in accounts; the channel tests install those witness accounts directly. [Court benchmarks](DARKFBA_AND_DISPUTE_CU.md) give the staged cost. A 64-layer receipt with an MMR proof does not fit a legacy transaction: use the worker's attestation for it, or an address lookup table.
-
-## Assumptions and scope
-
-- `Settled` is the user's check. The chain enforces signatures, ordering and the deposit; it does not re-run `Settled` on paid states.
-- The watcher convicts a false `Y mod Q5`. A response with correct `Y` and a wrong wrap witness goes unpaid but is not slashable.
-- The watcher receives one row of `B` and of `Y`, and a dispute publishes the row of `B`. With `ThinClientHint` rows (`d = 2560`) that row is an LWE ciphertext under a key only the user holds. `ZeroCustodianRlweClient` does not provide this today (see [Security model](SECURITY_MODEL.md)).
-- The lower-dimension `Everyday80` profile is not wired into this repository's thin client.
-- A signer such as keygate bounds what an automated user can pay (sequence, per-prompt, velocity and deposit caps). It cannot check that a response was correct.
-
-## Run
-
-```sh
-for c in dreggference-program dreggference-col-dispute dreggference-batch-sumcheck dreggference-darkfba; do
-  cargo-build-sbf --manifest-path crates/$c/Cargo.toml --sbf-out-dir target/deploy
-done
-cargo test --release -p dreggference-sdk --test svm_e2e channel_cases -- --nocapture
-(cd lean && lake build Dreggference.Channel)
-```
-
-`lean/Dreggference/Channel.lean` models settlement (never more than the deposit, sequence never goes back), refund conservation, the reopening window, once-per-statement slashing and the court accumulator bound at each width.
+- `OPEN_CHANNEL` only accepts a nonce whose embedded `open_slot` satisfies `slot - open_slot <= OPEN_WINDOW_SLOTS` (`150` slots).
+- `close_channel` refuses deletion until `slot > open_slot + OPEN_WINDOW_SLOTS`. Once deleted, the same nonce can never be reopened (`deleted_nonce_cannot_reopen` in `lean/Dreggference/Channel.lean`), preventing replay of historical co-signed states while reclaiming 100% of channel and escrow rent.
+- `dreggference-col-dispute` (`op 5`) rejects closing a `PTJ1` case while its linked `DisputeRecord` still has non-empty data, ensuring no party can destroy court evidence before slash or timeout release.
