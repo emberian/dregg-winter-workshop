@@ -73,7 +73,7 @@ wrong (the answer is 3); the sprayed run reproduces exactly that text. Sprayed g
 | Path | Contents |
 |---|---|
 | `crates/dragons-breath-core` | `#![no_std]` + `alloc`: field, `spray`, `column_fountain`, `grid`, `engine`, RAA hint, security tiers, `twisted_pauli`, `cohomology`, `positive_cryptanalysis` |
-| `crates/dragons-breath-condenser` | `TensorProgram` DAG with VJP and fixed-point rescaling, TEE triad verifier, dead-drop PIR, SmolLM2 runner, PTQ1_0 GGUF loader, `dragon_chat`, `dragon_bench` |
+| `crates/dragons-breath-condenser` | `TensorProgram` DAG with VJP and fixed-point rescaling, TEE triad verifier, dead-drop PIR, SmolLM2 runner with `ResidualHook`, `sparse_moe`, `hypergraph_bridge`, PTQ1_0 GGUF loader, `dragon_chat`, `dragon_bench` |
 | `crates/dragons-breath-wasm` | WebAssembly exports behind the Studio (`docs/dragons_breath.wasm`) |
 | `lean/` | Lean 4.36 proofs, no external dependencies |
 
@@ -84,6 +84,14 @@ rejects any program whose accumulators could wrap modulo `M31`. The TEE triad ve
 measurements and requires three distinct vendors, so the seed stays private if any two vendors are
 compromised. Vendor certificate chains are not walked; keys are pinned directly. The dead drop is a
 content-addressed epoch board with two-server XOR PIR and a single-server LWE PIR.
+
+**Extensions.** `SprayConfig::weightless_ramp` (noise weight 0) keeps no `W` and no `G^T W` at the client:
+the hint is the `K × probes` probe image, about 4.6 KB for 576×1536. `hypergraph_bridge` runs
+`dsig-hypergraph` graphs over a batch, spraying `MatVec` (centered `F_p` lift, refused if it could reach
+`2^30`) and evaluating the other ops at the Condenser; `vjp_sprayed` runs both legs of an optic.
+`ResidualHook` steers, ablates or probes the clear residual stream between sprayed layers at no network
+cost (`dragon_chat --steer-token`). `sparse_moe` routes top-`k` of `E` and pads every expert to the layer
+maximum, so workers see identical products and no expert load.
 
 **Experimental, non-LWE.** `twisted_pauli` is the symplectic 2-cocycle Weyl–Pauli algebra with a fast
 Walsh product and a silent 128×128 matrix-triple PCG. An executable attack recovers the secret in the
@@ -122,7 +130,7 @@ cp target/wasm32-unknown-unknown/release/dragons_breath_wasm.wasm docs/dragons_b
 
 ## Limits
 
-- The sprayer's client keeps a hint of about five times the weight size per projection.
+- In the default mode the sprayer's client keeps a hint of `rep` (at least 4) times the weight size per projection; weightless Ramp mode drops it to a few kilobytes.
 - A `SlashCert` is confidential to the client or an auditor. Releasing it publicly could leak more than
   the `T`-collusion view; a public, succinct slashing proof is future work.
 - Error correction is sound only up to the configured radius. With more poisoners than that, an honest

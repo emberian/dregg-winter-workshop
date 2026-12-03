@@ -160,14 +160,14 @@ pub struct Sieve {
 
 impl Sieve {
     fn new(hint: &WeightHint, probes: usize, rb: usize, x: &mut Xof) -> Sieve {
-        let bank = hint.bank.cols(0, hint.bank.c);
+        let bank = hint.bank();
         let (mut ps, mut imgs) = (Vec::new(), Vec::new());
         for _ in 0..probes.max(1) {
             let a: Vec<u32> = (0..bank.c).map(|_| x.m31_nonzero()).collect();
             ps.push((0..bank.r).map(|i| dot(bank.row(i), &a)).collect());
             imgs.push((0..hint.wbank.r).map(|i| dot(hint.wbank.row(i), &a)).collect());
         }
-        Sieve { probes: ps, expect: BTreeMap::new(), images: imgs, rb, n: hint.w.c }
+        Sieve { probes: ps, expect: BTreeMap::new(), images: imgs, rb, n: hint.cols }
     }
 
     fn register(&mut self, id: u64, q: &Mat) {
@@ -269,8 +269,8 @@ impl<'a> Sprayer<'a> {
     /// for this stage (masks, noise, probes, LT draws); reuse across stages breaks the masks. `label` binds
     /// the droplets to a stage name.
     pub fn new(params: &Params, hint: &'a WeightHint, entropy: &[u8; 32], x: &Mat, label: &[u8]) -> Sprayer<'a> {
-        assert_eq!(x.c, hint.w.r, "x columns must equal the weight rows");
-        assert_eq!(params.inner_dim, hint.w.r, "params.inner_dim must equal the weight rows");
+        assert_eq!(x.c, hint.rows, "x columns must equal the weight rows");
+        assert_eq!(params.inner_dim, hint.rows, "params.inner_dim must equal the weight rows");
         assert_eq!(params.rep, hint.raa.rep, "hint was built for a different repetition factor");
         assert!(params.k_rows >= 1 && x.r >= 1);
         let k = params.k_rows;
@@ -366,7 +366,7 @@ impl<'a> Sprayer<'a> {
 
     /// `e^T HW` for each row of droplet `id`: the noise's contribution to the worker's response.
     fn correction(&self, id: u64) -> Mat {
-        let n = self.hint.w.c;
+        let n = self.hint.cols;
         let mut m = Mat::zeros(self.rb, n);
         for (l, row) in self.noise(id).iter().enumerate() {
             let out = m.row_mut(l);
@@ -382,7 +382,7 @@ impl<'a> Sprayer<'a> {
     /// Spray: build droplet `id` and remember its probe images.
     pub fn droplet(&mut self, id: u64) -> Droplet {
         let d = self.desc(id);
-        let mut q = Mat::zeros(self.rb, self.hint.w.r);
+        let mut q = Mat::zeros(self.rb, self.hint.rows);
         for &(j, a) in &d.data {
             q.axpy(a, &self.blocks[j]);
         }
@@ -448,7 +448,7 @@ impl<'a> Sprayer<'a> {
                 EqRow { coef, rhs }
             })
             .collect();
-        let solved = solve(k, self.params.t, eqs, self.rb, self.hint.w.c);
+        let solved = solve(k, self.params.t, eqs, self.rb, self.hint.cols);
         let (blocks, peeled, inactivated) = match solved {
             Ok(s) => s,
             Err(e) => {
@@ -459,7 +459,7 @@ impl<'a> Sprayer<'a> {
         rep.peeled = peeled;
         rep.inactivated = inactivated;
         self.report = rep;
-        let n = self.hint.w.c;
+        let n = self.hint.cols;
         let mut out = Mat::zeros(self.rb * k, n);
         for (j, b) in blocks.iter().enumerate() {
             out.d[j * self.rb * n..(j + 1) * self.rb * n].copy_from_slice(&b.d);

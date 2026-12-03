@@ -41,6 +41,17 @@ impl RaaCode {
         RaaCode { k, rep, p1: perm(n, &mut x), p2: perm(n, &mut x) }
     }
 
+    /// A code with no permutations drawn, for the weightless mode that never encodes or takes a syndrome.
+    pub fn unkeyed(k: usize, rep: usize) -> RaaCode {
+        assert!(k >= 1 && rep >= 1);
+        RaaCode { k, rep, p1: Vec::new(), p2: Vec::new() }
+    }
+
+    /// Words of permutation key held.
+    pub fn key_len(&self) -> usize {
+        self.p1.len() + self.p2.len()
+    }
+
     /// Code length `N = rep * k`.
     pub fn n(&self) -> usize {
         self.k * self.rep
@@ -49,6 +60,7 @@ impl RaaCode {
     /// `G^T w`: the codeword of a message `w` of length `k`.
     pub fn encode(&self, w: &[u32]) -> Vec<u32> {
         assert_eq!(w.len(), self.k);
+        assert!(!self.p1.is_empty(), "unkeyed RAA code");
         let n = self.n();
         let mut a: Vec<u32> = (0..n).map(|i| w[self.p1[i] as usize % self.k]).collect();
         for i in 1..n {
@@ -64,6 +76,7 @@ impl RaaCode {
     /// `G^T M` for a `k x c` matrix, one codeword per column, computed on whole rows.
     pub fn encode_rows(&self, m: &Mat) -> Mat {
         assert_eq!(m.r, self.k);
+        assert!(!self.p1.is_empty(), "unkeyed RAA code");
         let (n, c) = (self.n(), m.c);
         let mut a = Mat::zeros(n, c);
         for i in 0..n {
@@ -92,6 +105,7 @@ impl RaaCode {
     pub fn syndrome(&self, e: &[u32]) -> Vec<u32> {
         let n = self.n();
         assert_eq!(e.len(), n);
+        assert!(!self.p1.is_empty(), "unkeyed RAA code");
         let mut s = e.to_vec();
         for i in (0..n - 1).rev() {
             s[i] = fadd(s[i], s[i + 1]);
@@ -116,47 +130,64 @@ impl RaaCode {
 /// Number of secret probe vectors held per hint; a stage mixes them with its own random coefficients.
 pub const PROBE_BANK: usize = 8;
 
-/// Per-weight client material: the weight, the RAA generator, `HW = G^T W`, and the probe bank with its
-/// images under `W`.
+/// Per-weight client material: the dimensions of `W`, the RAA generator, `HW = G^T W`, and the probe
+/// bank's images under `W`. It holds no part of `W` itself.
+///
+/// With `params.noise_weight == 0` (pure `Cauchy-Ramp x Output-Column` mode) there is no noise to unmask,
+/// so `HW` is empty, the RAA permutations are not drawn, and the probe bank is only `params.probes` wide:
+/// the hint is the `k x probes` image of the bank under `W` and a 32-byte seed. The bank itself is
+/// re-derived from the seed when a [`Sieve`](crate::spray) is built.
 pub struct WeightHint {
-    pub(crate) w: Mat,
+    pub rows: usize,
+    pub cols: usize,
     pub(crate) raa: RaaCode,
+    /// `G^T W`, `N x n`; empty (`0 x 0`) when `noise_weight == 0`.
     pub(crate) hw: Mat,
-    /// `n x PROBE_BANK`.
-    pub(crate) bank: Mat,
-    /// `W * bank`, `k x PROBE_BANK`.
+    pub(crate) seed: [u8; 32],
+    pub(crate) bank_w: usize,
+    /// `W * bank`, `k x bank_w`.
     pub(crate) wbank: Mat,
 }
 
 impl WeightHint {
     /// Build the hint for `w` (`inner_dim x n`) under `params`. `seed` keys the probe bank and the RAA
-    /// permutations and must stay with the client.
+    /// permutations and must stay with the client. `w` is consumed: only its dimensions and images remain.
     pub fn new(w: Mat, params: &Params, seed: &[u8; 32]) -> WeightHint {
         assert_eq!(w.r, params.inner_dim, "weight rows must equal params.inner_dim");
-        let raa = RaaCode::new(w.r, params.rep, seed);
-        let hw = raa.encode_rows(&w);
-        let mut x = Xof::new(&[b"DRGBRTH1/BANK", seed]);
-        let bank = Mat::rand(w.c, PROBE_BANK, &mut x);
-        let wbank = matmul(&w, &bank);
-        WeightHint { w, raa, hw, bank, wbank }
+        let weightless = params.noise_weight == 0;
+        let (raa, hw) = if weightless {
+            (RaaCode::unkeyed(w.r, params.rep), Mat::zeros(0, 0))
+        } else {
+            let raa = RaaCode::new(w.r, params.rep, seed);
+            let hw = raa.encode_rows(&w);
+            (raa, hw)
+        };
+        let bank_w = if weightless { params.probes.max(1) } else { PROBE_BANK };
+        let wbank = matmul(&w, &probe_bank(w.c, bank_w, seed));
+        WeightHint { rows: w.r, cols: w.c, raa, hw, seed: *seed, bank_w, wbank }
     }
 
-    pub fn weight(&self) -> &Mat {
-        &self.w
-    }
     pub fn inner_dim(&self) -> usize {
-        self.w.r
+        self.rows
     }
     pub fn out_dim(&self) -> usize {
-        self.w.c
+        self.cols
     }
     pub fn raa(&self) -> &RaaCode {
         &self.raa
     }
+    /// The secret probe bank, `n x bank_w`, derived from the seed.
+    pub(crate) fn bank(&self) -> Mat {
+        probe_bank(self.cols, self.bank_w, &self.seed)
+    }
     /// Bytes of client memory the hint holds.
     pub fn bytes(&self) -> usize {
-        4 * (self.w.d.len() + self.hw.d.len() + self.bank.d.len() + self.wbank.d.len())
+        4 * (self.hw.d.len() + self.wbank.d.len() + self.raa.key_len()) + self.seed.len()
     }
+}
+
+fn probe_bank(n: usize, width: usize, seed: &[u8; 32]) -> Mat {
+    Mat::rand(n, width, &mut Xof::new(&[b"DRGBRTH1/BANK", seed]))
 }
 
 /// `sum_i a_i b_i` over `M31`, lazily reduced: three products always fit a `u64`.
@@ -217,6 +248,19 @@ mod tests {
         let (ea, eb, eab) = (c.encode(&a), c.encode(&b), c.encode(&ab));
         assert!((0..c.n()).all(|i| fadd(ea[i], eb[i]) == eab[i]));
         assert_ne!(ea, eb);
+    }
+
+    #[test]
+    fn weightless_ramp_hint_is_a_probe_image_only() {
+        use crate::security::{Params, SecurityTier};
+        let mut p = Params::new(SecurityTier::Everyday80, 576, 4, 2).unwrap();
+        p.noise_weight = 0;
+        let w = Mat::rand(576, 1536, &mut Xof::new(&[b"w-weightless"]));
+        let hint = WeightHint::new(w, &p, &[7u8; 32]);
+        assert_eq!((hint.inner_dim(), hint.out_dim()), (576, 1536));
+        assert_eq!((hint.hw.r, hint.hw.c), (0, 0));
+        assert_eq!(hint.bytes(), 4 * 576 * p.probes + 32);
+        assert!(hint.bytes() < 16_384, "hint is {} bytes", hint.bytes());
     }
 
     #[test]
