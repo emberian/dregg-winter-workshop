@@ -6,7 +6,7 @@
 
 use solana_sha256_hasher::hashv;
 
-use crate::fp::{Ext5, Fp};
+use crate::fp::{Ext5, Ext5WireExt as _, Fp, FpWireExt as _};
 use crate::zero_copy_olab::MAX_SUMCHECK_VARS;
 
 /// Native `sol_sha256`-accelerated Fiat-Shamir duplex transcript for Sumcheck.
@@ -496,7 +496,7 @@ pub fn eval_mle_fp_bytes(raw_u64_le: &[u8], pt: &[Ext5]) -> Result<Ext5, Sumchec
             .ok_or(SumcheckError::NonCanonicalField)?;
         let f1 = Fp::from_bytes(raw_u64_le[o0 + 8..o0 + 16].try_into().unwrap())
             .ok_or(SumcheckError::NonCanonicalField)?;
-        let mut val = Ext5::from_base(f0) + r0.mul_base(f1 - f0);
+        let mut val = Ext5::from_base(f0) + r0.mul_base_sbf(f1 - f0);
         let mut k = pair_idx;
         let mut b = 1usize;
         while (k & 1) == 1 {
@@ -505,7 +505,7 @@ pub fn eval_mle_fp_bytes(raw_u64_le: &[u8], pt: &[Ext5]) -> Result<Ext5, Sumchec
             val = if p_b[3] == Fp::ZERO && p_b[4] == Fp::ZERO {
                 v0 + (val - v0).mul_s3(&[p_b[0], p_b[1], p_b[2]])
             } else {
-                v0 + (val - v0) * pt[b]
+                v0 + (val - v0).mul_ref(&pt[b])
             };
             k >>= 1;
             b += 1;

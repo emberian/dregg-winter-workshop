@@ -733,6 +733,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -825,12 +859,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "dark-3pc-core"
+version = "0.1.0"
+source = "git+https://github.com/emberian/hfhss.git?rev=fd764cf8bdc7e849bdeb20b3d72e932ba228135d#fd764cf8bdc7e849bdeb20b3d72e932ba228135d"
+dependencies = [
+ "dark-nonlin",
+]
+
+[[package]]
+name = "dark-nonlin"
+version = "0.1.0"
+source = "git+https://github.com/emberian/hfhss.git?rev=fd764cf8bdc7e849bdeb20b3d72e932ba228135d#fd764cf8bdc7e849bdeb20b3d72e932ba228135d"
+dependencies = [
+ "hfhss-wire",
+]
+
+[[package]]
 name = "dark-pcg-custody"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss?rev=13e7199e879d31f9fc43e1afc3b07540ddf7d04b#13e7199e879d31f9fc43e1afc3b07540ddf7d04b"
+source = "git+https://github.com/emberian/hfhss.git?rev=fd764cf8bdc7e849bdeb20b3d72e932ba228135d#fd764cf8bdc7e849bdeb20b3d72e932ba228135d"
 dependencies = [
  "ed25519-dalek",
+ "hfhss-wire",
  "zeroize",
+]
+
+[[package]]
+name = "dark-pouw"
+version = "0.1.0"
+source = "git+https://github.com/emberian/hfhss.git?rev=fd764cf8bdc7e849bdeb20b3d72e932ba228135d#fd764cf8bdc7e849bdeb20b3d72e932ba228135d"
+dependencies = [
+ "aes-gcm-siv",
+ "curve25519-dalek",
+ "dark-3pc-core",
+ "dark-nonlin",
+ "dark-pcg-custody",
+ "ed25519-dalek",
+ "hfhss-benches",
+ "hfhss-wire",
+ "matrixmultiply",
+ "rand_core 0.6.4",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1004,10 +1075,12 @@ dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
  "dark-pcg-custody",
+ "dark-pouw",
  "dreggference-batch-sumcheck",
  "dreggference-sdk",
  "dreggference-wire",
  "ed25519-dalek",
+ "hfhss-wire",
  "litesvm",
  "rand_core 0.6.4",
  "serde",
@@ -1081,9 +1154,27 @@ dependencies = [
 name = "dreggference-wire"
 version = "0.1.0"
 dependencies = [
+ "dsig-field",
+ "dsig-lattice-pcs",
  "ed25519-dalek",
+ "hfhss-wire",
  "sha2 0.10.9",
- "solana-define-syscall 5.4.0",
+]
+
+[[package]]
+name = "dsig-field"
+version = "0.1.0"
+source = "git+https://github.com/emberian/dsig-v2.git?rev=2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2#2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
+name = "dsig-lattice-pcs"
+version = "0.1.0"
+source = "git+https://github.com/emberian/dsig-v2.git?rev=2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2#2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2"
+dependencies = [
+ "dsig-field",
 ]
 
 [[package]]
@@ -1475,6 +1566,27 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
+
+[[package]]
+name = "hfhss-benches"
+version = "0.1.0"
+source = "git+https://github.com/emberian/hfhss.git?rev=fd764cf8bdc7e849bdeb20b3d72e932ba228135d#fd764cf8bdc7e849bdeb20b3d72e932ba228135d"
+dependencies = [
+ "hfhss-wire",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
+ "sha3",
+]
+
+[[package]]
+name = "hfhss-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/hfhss.git?rev=fd764cf8bdc7e849bdeb20b3d72e932ba228135d#fd764cf8bdc7e849bdeb20b3d72e932ba228135d"
+dependencies = [
+ "dsig-field",
+ "sha2 0.10.9",
+ "solana-define-syscall 5.4.0",
+]
 
 [[package]]
 name = "hkdf"
@@ -1920,6 +2032,19 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "matrixmultiply"
+version = "0.3.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f607c237553f086e7043417a51df26b2eb899d3caff94e6a67592ff992fedc7"
+dependencies = [
+ "autocfg",
+ "num_cpus",
+ "once_cell",
+ "rawpointer",
+ "thread-tree",
+]
 
 [[package]]
 name = "memchr"
@@ -2370,6 +2495,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d25bf25ec5ae4a3f1b92f929810509a2f53d7dca2f50b794ff57e3face536c8f"
 dependencies = [
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "rawpointer"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
+
+[[package]]
+name = "rayon"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d"
+dependencies = [
+ "either",
+ "rayon-core",
+]
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
 ]
 
 [[package]]
@@ -4643,6 +4794,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "thread-tree"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffbd370cb847953a25954d9f63e14824a36113f8c72eecf6eccef5dc4b45d630"
+dependencies = [
+ "crossbeam-channel",
 ]
 
 [[package]]

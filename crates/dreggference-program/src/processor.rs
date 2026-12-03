@@ -4,7 +4,13 @@
 use alloc::vec::Vec;
 use pinocchio::Resize;
 
-use dreggference_wire::erasure::{settled_commits_root, ErasureReceipt, ERASURE_RECEIPT_BYTES};
+use dreggference_wire::col_dispute::{
+    COL_DISPUTE_JOB_SIZE, COL_DISPUTE_JOB_SIZE_EXT, COL_DISPUTE_MAX_N, COL_DISPUTE_SBF_K,
+    COL_DISPUTE_WIDTHS,
+};
+use dreggference_wire::erasure::{
+    settled_commits_root, ErasureReceipt, ErasureScope, ERASURE_RECEIPT_BYTES,
+};
 use dreggference_wire::fp::Q5;
 use dreggference_wire::outer_lab::{
     BPSC_STATE_LEN, BPSC_STATE_MAGIC, FBA_BONDED_STATE_SIZE, FBA_OFF_BOND_PROGRAM,
@@ -878,12 +884,16 @@ fn handle_submit_prompt(
         return Err(err(DreggError::InvalidAccountData));
     }
     // Reject deactivated models for Optimistic and ZeroCustodian jobs, and ensure every
-    // paid PTJ1 matrix job (prompt_is_cid == 1) targets a K=5120, r=128 column-disputable model.
+    // paid PTJ1 matrix job (prompt_is_cid == 1) targets a column-disputable model shape.
     if matches!(mode, JobMode::Optimistic | JobMode::ZeroCustodian) {
         if model.block_admissible_flag == 0 {
             return Err(err(DreggError::InvalidAccountData));
         }
-        if args.prompt_is_cid == 1 && (model.dim_k != 5120 || model.dim_r != 128) {
+        if args.prompt_is_cid == 1
+            && (!COL_DISPUTE_WIDTHS.contains(&(model.dim_k as usize))
+                || model.dim_n as usize > COL_DISPUTE_MAX_N
+                || model.dim_r != 128)
+        {
             return Err(err(DreggError::InvalidInstruction));
         }
     }
@@ -2184,7 +2194,11 @@ fn handle_post_liveness(
     let heads =
         core::array::from_fn(|j| body[CORE + j * 32..CORE + (j + 1) * 32].try_into().unwrap());
     r.prev_commits = heads;
-    let digest = r.attestation_digest(program.as_array(), job.job_id);
+    let scope = ErasureScope {
+        program: *program.as_array(),
+        job_id: job.job_id,
+    };
+    let digest = r.attestation_digest(&scope);
     if digest != job.settled_root
         || r.realm != job.job_id
         || r.target != job.job_id
@@ -2307,7 +2321,11 @@ fn handle_submit_erasure_receipt(
     // Anchor expected pre-erasure heads strictly to `job.custody_heads` persisted on-chain at
     // `POST_RESPONSE` (never self-comparing `receipt.prev_commits` against itself).
     let expected_heads = job.custody_heads;
-    let expected_msg = receipt.attestation_digest(program_id.as_array(), job.job_id);
+    let scope = ErasureScope {
+        program: *program_id.as_array(),
+        job_id: job.job_id,
+    };
+    let expected_msg = receipt.attestation_digest(&scope);
     if expected_msg != job.settled_root {
         return Err(err(DreggError::InvalidErasureReceipt));
     }
@@ -2358,7 +2376,7 @@ fn handle_submit_erasure_receipt(
         }
     } else if accounts.len() == 7 {
         receipt
-            .verify(program_id.as_array(), job.job_id, &job.committee, &expected_heads)
+            .verify_settlement(&scope, &job.committee, &expected_heads)
             .map_err(|_| err(DreggError::InvalidErasureReceipt))?;
     }
 
@@ -2731,7 +2749,8 @@ fn handle_col_verdict(
         || model.model_id != job.model_id
         || job.prompt_is_cid != 1
         || job.response_is_cid != 1
-        || model.dim_k != 5120
+        || !COL_DISPUTE_WIDTHS.contains(&(model.dim_k as usize))
+        || model.dim_n as usize > COL_DISPUTE_MAX_N
         || model.dim_r != 128
         || cfg.col_dispute_program_id == [0; 32]
         || !accounts[11].owned_by(&Address::new_from_array(cfg.col_dispute_program_id))
@@ -2740,7 +2759,12 @@ fn handle_col_verdict(
     }
     {
         let v = accounts[11].try_borrow()?;
-        if v.len() != 198
+        let width_matches = if model.dim_k as usize == COL_DISPUTE_SBF_K {
+            v.len() == COL_DISPUTE_JOB_SIZE
+        } else {
+            v.len() == COL_DISPUTE_JOB_SIZE_EXT && v[198..202] == model.dim_k.to_le_bytes()
+        };
+        if !width_matches
             || &v[..4] != b"PTJ1"
             || v[140..142] != [2, 3]
             || v[166..198] != *accounts[3].address().as_array()
@@ -2844,7 +2868,8 @@ fn handle_open_column_case(
         || !case.owned_by(court.address())
         || cfg.col_dispute_program_id != *court.address().as_array()
         || model.model_id != job.model_id
-        || model.dim_k != 5120
+        || !COL_DISPUTE_WIDTHS.contains(&(model.dim_k as usize))
+        || model.dim_n as usize > COL_DISPUTE_MAX_N
         || model.dim_r != 128
         || !matches!(
             JobStatus::from_u8(job.status),
@@ -2857,14 +2882,20 @@ fn handle_open_column_case(
     {
         return Err(ProgramError::InvalidArgument);
     }
-    let mut data = [0u8; 137];
-    data[0] = 6;
-    data[1..33].copy_from_slice(&model.ptq1_merkle_root);
-    data[33..37].copy_from_slice(&model.dim_n.to_le_bytes());
-    data[37..41].copy_from_slice(&model.dim_m.to_le_bytes());
-    data[41..73].copy_from_slice(&job.prompt_data[..32]);
-    data[73..105].copy_from_slice(&job.responder);
-    data[105..137].copy_from_slice(&job.response_data[..32]);
+    let mut data_buf = [0u8; 141];
+    data_buf[0] = 6;
+    data_buf[1..33].copy_from_slice(&model.ptq1_merkle_root);
+    data_buf[33..37].copy_from_slice(&model.dim_n.to_le_bytes());
+    data_buf[37..41].copy_from_slice(&model.dim_m.to_le_bytes());
+    data_buf[41..73].copy_from_slice(&job.prompt_data[..32]);
+    data_buf[73..105].copy_from_slice(&job.responder);
+    data_buf[105..137].copy_from_slice(&job.response_data[..32]);
+    let data: &[u8] = if model.dim_k as usize == COL_DISPUTE_SBF_K {
+        &data_buf[..137]
+    } else {
+        data_buf[137..141].copy_from_slice(&model.dim_k.to_le_bytes());
+        &data_buf[..141]
+    };
     let metas = [
         InstructionAccount::writable_signer(case.address()),
         InstructionAccount::readonly_signer(job_acc.address()),
@@ -2872,7 +2903,7 @@ fn handle_open_column_case(
     let ix = InstructionView {
         program_id: court.address(),
         accounts: &metas,
-        data: &data,
+        data,
     };
     let id = job.job_id.to_le_bytes();
     let bump = [job.bump];

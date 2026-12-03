@@ -3,7 +3,7 @@
 
 use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 
-use crate::fp::Ext5;
+use crate::fp::{Ext5, Ext5WireExt as _};
 use crate::sumcheck::{
     verify_batch_sumcheck, verify_staged_io_matrices, BatchSumcheckStatement, SumcheckError,
     BPSC_STATE_LEN, BPSC_STATE_MAGIC, SC_OFF_AUTHORITY, SC_OFF_IO_VERIFIED, SC_OFF_MAGIC,

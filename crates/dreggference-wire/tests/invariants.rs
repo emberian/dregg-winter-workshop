@@ -8,7 +8,7 @@ use dreggference_wire::{
         tile_arith_fits, Prime, PRIMES18, PTQ1_BLOCK_BYTES, TILE,
     },
     protocol::compute_settlement_split,
-    ring71::{Ring71Coeff, DEG71, RING71_WIRE_BYTES},
+    ring71::{Ring71Coeff, Ring71CoeffSbfExt as _, DEG71, RING71_WIRE_BYTES},
 };
 
 #[test]
