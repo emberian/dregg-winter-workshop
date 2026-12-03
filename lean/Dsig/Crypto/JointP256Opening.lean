@@ -10,8 +10,15 @@ import Dsig.Tactics
 /-!
 # `Dsig.Crypto.JointP256Opening` — Soundness & 128-bit QROM Security of the Joint 3-Commitment P-256 Opening
 
-Mechanizes the joint three-commitment linked P-256 opening (`crates/dsig-piop/src/zk.rs`,
-`crates/dsig-whir/src/pair.rs`, `crates/dsig-whir/src/schedule.rs`):
+Mechanizes the `3752663` joint three-commitment linked P-256 opening (`21/19/14` layouts,
+`K = 8` `psi` groups; `crates/dsig-piop/src/zk.rs`, `crates/dsig-whir/src/pair.rs`,
+`crates/dsig-whir/src/schedule.rs`):
+
+**Scope / HEAD Boundary**: The `HEAD` unified linked P-256 layout (`crates/dsig-piop/src/zk/unified.rs`,
+`ZKU1` 12-round unified sumcheck + 1-bit column blinding + `EvalCollapse` on `(20, 17, 13)` layouts)
+and the opt-in classical/heuristic-FS `Ring71Tail` (`crates/dsig-piop/src/zk/ring71_tail.rs`, `ZKU2`)
+are **not yet mechanized** here; this module mechanizes the `3752663` staggered 3-commitment
+`(21, 19, 14)` joint opening and its concrete QROM/ROM schedule checks.
 
 1. **Staggered 3-Commitment Stacking Algebra & Schwartz–Zippel Soundness (`pair.rs::stack_pair`,
    `verify_pair_with_rem`)**:
@@ -2422,42 +2429,196 @@ theorem p256Linked_layouts_match_schedule :
     linkedModeCheck true false true = some .jointPhase2Late :=
   ⟨rfl, rfl, rfl, rfl⟩
 
-/-- **Unified 3-section composed soundness of the deployed `352 KB` joint 3-commitment linked P-256
-    opening (`p256_ecdsa_a_linked`).** Simultaneously ties together all three sections of this module
-    with zero uninstantiated `ThreeLayoutBinding` hypotheses:
-    * **Mode & Geometry**: `linkedModeCheck true false true = some .jointPhase2Late` and the three
-      concrete layouts `(p256LinkedBatchLayout, p256LinkedPsiLayout, p256LinkedLateLayout)` match
-      `p256LinkedJointSchedule`'s `(na, nb, nrem) = (21, 19, 14)` identically.
-    * **Section 1 (2-Stage Stacking Soundness)**: for any three opening evaluations where any one
-      misses its target (`valA ≠ sigA ∨ valB ≠ sigB ∨ valC ≠ sigC`), at most `2 / |S|` of stacking
-      challenge pairs `(ξ, ξ_rem) ∈ S × S` satisfy the combined 3-commitment claim.
-    * **Section 2 (Instantiated 3-Layout Extraction & P-256 + MAC Soundness)**: extracts a Phase-2
-      challenge `c ∈ S` whose cut witness `(extractP256C1 B_batch, extractP256C2 B_late c)` satisfies
-      `SatEval`, FIPS 186-5 P-256 ECDSA verification, and all three `GF(2^128)` MAC equations on the
-      identical hidden `(qx, qy, e)` interface bits (via `p256Linked_threeLayoutBinding`, no abstract
-      `hBind`).
-    * **Section 3 (Concrete 128-bit QROM / 200-bit ROM / 264-bit RBR WHIR Schedule)**: certifies
-      `p256LinkedJointSchedule` under explicit `[DKT26]` + `StaggeredProofOfWork` +
-      `StaggeredQromEnvelope` + `StaggeredRomEnvelope`. -/
-theorem joint_p256_linked_composed_sound
-    (U : Unmodelled) (rbrStag : StaggeredPairSchedule → Frac)
-    (qromStag romStag : StaggeredPairSchedule → Nat → Frac)
-    (hP : DKT26_Thm5_12_JohnsonLinear_Preprint U)
-    (hG : StaggeredProofOfWork_RbrTerms_AsAnalysed U rbrStag)
-    (hQ : StaggeredQromEnvelope rbrStag qromStag)
-    (hR : StaggeredRomEnvelope rbrStag romStag)
+/-- Per-commitment random linear combination of true (`mle B (batchPoint L ...)`) vs claimed
+    values under claim-batching challenge `η`. -/
+def claimRlcPair {F : Type} [LawfulCommRing F]
+    (η : F) (B : Nat → F) (L : Dsig.Piop.Batch.Layout)
+    (cls : List (Dsig.Piop.Batch.Claim F)) : F × F :=
+  (UniPoly.evalCoeffs (cls.map fun cl => mle B (batchPoint L cl.table cl.point)) η,
+   UniPoly.evalCoeffs (cls.map fun cl => cl.value) η)
+
+/-- Single combined stacked 3-commitment acceptance check on transcript `v = c :: u`,
+    claim-batching challenge `η`, and 2-stage stacking challenges `(ξ, ξ_rem)`:
+    checks `verifyZk ... v = .ok cls` and the SINGLE combined equation
+    `valA + ξ * valB + ξ_rem * valC = sigA + ξ * sigB + ξ_rem * sigC`. -/
+def RunGoodZk2Stacked {F : Type} [LawfulField F] [DecidableEq F]
+    (ι : Fp61 → F) (limb : Nat → F) (d : CanonicalDescriptor)
+    (pub : TableAssignment) (pub2 : F → TableAssignment)
+    (P : List F → Nat → List F) (K : Nat)
+    (L_batch L_psi L_late : Dsig.Piop.Batch.Layout)
+    (B_batch B_psi : Nat → F) (B_late : F → Nat → F)
+    (clBatch clPsi clLate : F → ZClaims F → List (Dsig.Piop.Batch.Claim F))
+    (v : List F) (η ξ ξ_rem : F) : Bool :=
+  match v with
+  | [] => false
+  | c :: u =>
+    match verifyZk ι limb (zInteractive P) d pub K pub2 ⟨[], c :: u, 0⟩ with
+    | .ok cls =>
+      let (valA, sigA) := claimRlcPair η B_batch L_batch (clBatch c cls)
+      let (valB, sigB) := claimRlcPair η B_psi L_psi (clPsi c cls)
+      let (valC, sigC) := claimRlcPair η (B_late c) L_late (clLate c cls)
+      decide (add (add valA (mul ξ valB)) (mul ξ_rem valC) =
+        add (add sigA (mul ξ sigB)) (mul ξ_rem sigC))
+    | .error _ => false
+
+private theorem rlc_bad_le {F : Type} [LawfulField F] [DecidableEq F]
+    (B : Nat → F) (L : Dsig.Piop.Batch.Layout) (cls : List (Dsig.Piop.Batch.Claim F))
+    (hfail : ¬ (∀ cl ∈ cls, mle B (batchPoint L cl.table cl.point) = cl.value))
+    (S : List F) (hS : S.Nodup) :
+    (S.filter fun η => decide ((claimRlcPair η B L cls).1 = (claimRlcPair η B L cls).2)).length ≤ cls.length := by
+  let ps := cls.map fun cl => mle B (batchPoint L cl.table cl.point)
+  let qs := cls.map fun cl => cl.value
+  have hne : ps ≠ qs := by
+    intro heq
+    apply hfail
+    intro cl hcl
+    have hzip : ∀ (l : List (Dsig.Piop.Batch.Claim F)),
+        l.map (fun cl => mle B (batchPoint L cl.table cl.point)) = l.map (fun cl => cl.value) →
+        ∀ c ∈ l, mle B (batchPoint L c.table c.point) = c.value := by
+      intro l
+      induction l with
+      | nil => intro _ _ hc; simp at hc
+      | cons x xs ih =>
+        intro hl c hc
+        simp only [List.map_cons, List.cons.injEq] at hl
+        rcases List.mem_cons.mp hc with rfl | htail
+        · exact hl.1
+        · exact ih hl.2 c htail
+    exact hzip cls heq cl hcl
+  let diff := List.zipWith sub ps qs
+  have hlen_pq : ps.length = qs.length := by simp [ps, qs]
+  have hlen_d : diff.length = cls.length := by
+    simp [diff, ps, qs]
+  have hnz : ∃ c ∈ diff, c ≠ zero := by
+    have hall0 : ∀ (xs ys : List F), xs.length = ys.length →
+        ¬ (∃ c ∈ List.zipWith sub xs ys, c ≠ zero) → xs = ys := by
+      intro xs
+      induction xs with
+      | nil => intro ys hl _; cases ys with | nil => rfl | cons _ _ => simp at hl
+      | cons x xs ih =>
+        intro ys hl hna
+        cases ys with
+        | nil => simp at hl
+        | cons y ys =>
+          have hxy : x = y := by
+            have h0 : sub x y = zero := Decidable.byContradiction fun hne0 =>
+              hna ⟨sub x y, List.mem_cons_self, hne0⟩
+            exact eq_of_sub_eq_zero h0
+          have htail : xs = ys := ih ys (by simp at hl; omega) fun ⟨c, hc, hcnz⟩ =>
+            hna ⟨c, List.mem_cons_of_mem _ hc, hcnz⟩
+          rw [hxy, htail]
+    exact Decidable.byContradiction fun hna => hne (hall0 ps qs hlen_pq hna)
+  have hroots : (S.filter fun η => decide (UniPoly.evalCoeffs diff η = zero)).length ≤ cls.length :=
+    Dsig.Piop.schwartzZippel_roots_le_deg cls.length ⟨diff⟩ S hS (by rw [hlen_d]; omega) hnz
+  have heq_f : (S.filter fun η => decide ((claimRlcPair η B L cls).1 = (claimRlcPair η B L cls).2)) =
+      (S.filter fun η => decide (UniPoly.evalCoeffs diff η = zero)) := by
+    have hpred : (fun η => decide ((claimRlcPair η B L cls).1 = (claimRlcPair η B L cls).2))
+        = (fun η => decide (UniPoly.evalCoeffs diff η = zero)) := by
+      funext η
+      have heval : UniPoly.evalCoeffs diff η = sub (UniPoly.evalCoeffs ps η) (UniPoly.evalCoeffs qs η) := by
+        have haux : ∀ (xs ys : List F), xs.length = ys.length →
+            UniPoly.evalCoeffs (List.zipWith sub xs ys) η =
+              sub (UniPoly.evalCoeffs xs η) (UniPoly.evalCoeffs ys η) := by
+          intro xs
+          induction xs with
+          | nil => intro ys hl; cases ys with | nil => simp [UniPoly.evalCoeffs]; rw [sub_self] | cons _ _ => simp at hl
+          | cons x xs ih =>
+            intro ys hl
+            cases ys with
+            | nil => simp at hl
+            | cons y ys =>
+              simp only [List.zipWith_cons_cons, UniPoly.evalCoeffs, ih ys (by simp at hl; omega)]
+              field_alg
+        exact haux ps qs hlen_pq
+      show decide (UniPoly.evalCoeffs ps η = UniPoly.evalCoeffs qs η) =
+        decide (UniPoly.evalCoeffs diff η = zero)
+      rw [heval]
+      exact decide_eq_decide.mpr ⟨fun h => by rw [h, sub_self], fun h => eq_of_sub_eq_zero h⟩
+    rw [hpred]
+  rw [heq_f]
+  exact hroots
+
+private theorem length_filter_le_length {α : Type} (p : α → Bool) :
+    ∀ xs : List α, (xs.filter p).length ≤ xs.length
+  | [] => Nat.le_refl 0
+  | x :: xs => by
+      have ih := length_filter_le_length p xs
+      cases h : p x <;> simp [h] <;> omega
+
+private theorem filter_flatMap_length {α β : Type} (xs : List α) (f : α → List β) (p : β → Bool) :
+    ((xs.flatMap f).filter p).length = (xs.map fun a => ((f a).filter p).length).sum := by
+  induction xs with
+  | nil => rfl
+  | cons a xs ih =>
+      simp only [List.flatMap_cons, List.filter_append, List.length_append, List.map_cons,
+        List.sum_cons, ih]
+
+private theorem sum_map_le_const {α : Type} (xs : List α) (f : α → Nat) (C : Nat)
+    (h : ∀ a ∈ xs, f a ≤ C) : (xs.map f).sum ≤ xs.length * C := by
+  induction xs with
+  | nil => simp
+  | cons a xs ih =>
+      simp only [List.map_cons, List.sum_cons, List.length_cons, Nat.succ_mul]
+      have h1 := h a List.mem_cons_self
+      have h2 := ih (fun b hb => h b (List.mem_cons_of_mem a hb))
+      omega
+
+private theorem sum_map_split_bool {α : Type} (xs : List α) (g : α → Bool) (f : α → Nat)
+    (C1 C2 : Nat)
+    (h1 : ∀ a ∈ xs, g a = true → f a ≤ C1)
+    (h2 : ∀ a ∈ xs, g a = false → f a ≤ C2) :
+    (xs.map f).sum ≤ (xs.filter g).length * C1 + xs.length * C2 := by
+  induction xs with
+  | nil => simp
+  | cons a xs ih =>
+      simp only [List.map_cons, List.sum_cons, List.filter_cons, List.length_cons]
+      have iht := ih (fun b hb => h1 b (List.mem_cons_of_mem a hb))
+        (fun b hb => h2 b (List.mem_cons_of_mem a hb))
+      cases hg : g a
+      · simp only [Bool.false_eq_true, ↓reduceIte, Nat.succ_mul]
+        have ha := h2 a List.mem_cons_self hg
+        omega
+      · simp only [↓reduceIte, List.length_cons, Nat.succ_mul]
+        have ha := h1 a List.mem_cons_self hg
+        omega
+
+/-- **True compositional soundness of the stacked 3-commitment linked P-256 opening.**
+Actually composes per-commitment claim-batching (`rlc_bad_le`) AND 2-stage 3-commitment stacking
+(`three_commit_joint_stack_sound`) directly into `RunGoodZk2Staggered` ->
+`joint_p256_linked_end_to_end_sound`:
+For any claim-length cap `maxClaims` bounding `p256Linked{Batch,Psi,Late}Claims`, if the stacked
+3-commitment verifier accepts strictly more than `(zkErr + maxClaims + 2) / |S|` fraction of
+challenge tuples `(v, η, (ξ, ξ_rem)) ∈ S^{m+1} × S × (S × S)` (adding `(maxClaims + 2) / |S|` to
+`zkErr / |S|`), then `RunGoodZk2Staggered` exceeds `zkErr / |S|` and yields a Phase-2 challenge
+`c ∈ S` whose cut witness satisfies `SatEval`, FIPS 186-5 P-256 ECDSA, and all three `GF(2^128)`
+MAC equations on the identical hidden `(qx, qy, e)` interface bits.
+
+Note: concrete WHIR QROM/ROM schedule bounds (`p256LinkedJoint_{rbr, qrom128, rom200}`) and layout
+checks (`p256Linked_layouts_match_schedule`) are proved separately above rather than artificially
+tupled onto this ideal-oracle extraction theorem. -/
+theorem joint_p256_linked_stacked_sound
     (pub : TableAssignment) (pub2 : Ext5 → TableAssignment)
     (P : List Ext5 → Nat → List Ext5)
     (B_batch B_psi : Nat → Fp61) (B_late : Ext5 → Nat → Fp61)
     (S : List Ext5) (hS : S.Nodup) (hSpos : 0 < S.length)
-    (hmany : zkErr p256EcdsaDescriptorALinked 8 * S.length ^ (numChallengesZk p256EcdsaDescriptorALinked + 1)
-      < ((tuples S (numChallengesZk p256EcdsaDescriptorALinked + 1)).filter
-          (RunGoodZk2Staggered ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub pub2 P 8
-            p256LinkedBatchLayout p256LinkedPsiLayout p256LinkedLateLayout
-            (fun i => ext5OfFp (B_batch i)) (fun i => ext5OfFp (B_psi i))
-            (fun c i => ext5OfFp (B_late c i))
-            (fun _ => p256LinkedBatchClaims) (fun _ => p256LinkedPsiClaims)
-            (fun _ => p256LinkedLateClaims))).length * S.length)
+    (maxClaims : Nat)
+    (hMax : ∀ c u cls,
+      verifyZk ext5OfFp ext5Basis (zInteractive P) p256EcdsaDescriptorALinked pub 8 pub2 ⟨[], c :: u, 0⟩ = .ok cls →
+        (p256LinkedBatchClaims cls).length ≤ maxClaims ∧
+        (p256LinkedPsiClaims cls).length ≤ maxClaims ∧
+        (p256LinkedLateClaims cls).length ≤ maxClaims)
+    (hmany :
+      (zkErr p256EcdsaDescriptorALinked 8 + maxClaims + 2)
+        * S.length ^ (numChallengesZk p256EcdsaDescriptorALinked + 1) * S.length ^ 3
+      < (((tuples S (numChallengesZk p256EcdsaDescriptorALinked + 1)).flatMap fun v =>
+            S.flatMap fun η =>
+              (pairsOf S S).map fun pq => (v, η, pq)).filter fun t =>
+            RunGoodZk2Stacked ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub pub2 P 8
+              p256LinkedBatchLayout p256LinkedPsiLayout p256LinkedLateLayout
+              (fun i => ext5OfFp (B_batch i)) (fun i => ext5OfFp (B_psi i))
+              (fun c i => ext5OfFp (B_late c i))
+              (fun _ => p256LinkedBatchClaims) (fun _ => p256LinkedPsiClaims)
+              (fun _ => p256LinkedLateClaims) t.1 t.2.1 t.2.2.1 t.2.2.2).length * S.length)
     (A : Ext5 → Nat → Nat → Nat) (M : Ext5 → Nat → Nat)
     (hA : ∀ c ∈ S, ∀ r, r < 3 → ∀ j, j < 6 → A c r j < 2 ^ 128 ∧
       ∀ i, i < 128 → phaseMerge p256EcdsaDescriptorALinked pub (pub2 c) "link" (Link.aCol r) (128 * j + i) =
@@ -2465,17 +2626,7 @@ theorem joint_p256_linked_composed_sound
     (hM : ∀ c ∈ S, ∀ r, r < 3 → M c r < 2 ^ 128 ∧
       ∀ i, i < 128 → phaseMerge p256EcdsaDescriptorALinked pub (pub2 c) "link" "m" (128 * r + i) =
         Fp61.ofNat ((M c r).testBit i).toNat) :
-    (p256LinkedBatchLayout.vars = p256LinkedJointSchedule.na ∧
-     p256LinkedPsiLayout.vars = p256LinkedJointSchedule.nb ∧
-     p256LinkedLateLayout.vars = p256LinkedJointSchedule.nrem ∧
-     linkedModeCheck true false true = some .jointPhase2Late) ∧
-    (∀ (valA sigA valB sigB valC sigC : Ext5),
-      valA ≠ sigA ∨ valB ≠ sigB ∨ valC ≠ sigC →
-      let bad := (pairsOf S S).filter fun p =>
-        decide (add (add valA (mul p.1 valB)) (mul p.2 valC) =
-          add (add sigA (mul p.1 sigB)) (mul p.2 sigC))
-      Frac.ofDiv bad.length (pairsOf S S).length ≤ ⟨2, S.length, hSpos⟩) ∧
-    (∃ c ∈ S,
+    ∃ c ∈ S,
       let pubC := phaseMerge p256EcdsaDescriptorALinked pub (pub2 c)
       let w := phaseMerge p256EcdsaDescriptorALinked (extractP256C1 B_batch) (extractP256C2 B_late c)
       SatEval p256EcdsaDescriptorALinked pubC w ∧
@@ -2489,17 +2640,212 @@ theorem joint_p256_linked_composed_sound
       (∀ r, r < 3 → M c r = Link.mac (A c r) (Link.limbBlock w) (Link.maskOf w r)) ∧
       Link.limbBlock w 0 + 2 ^ 128 * Link.limbBlock w 1 = linkedQx w ∧
       Link.limbBlock w 2 + 2 ^ 128 * Link.limbBlock w 3 = linkedQy w ∧
-      Link.limbBlock w 4 + 2 ^ 128 * Link.limbBlock w 5 = linkedE w) ∧
-    (rbrStag p256LinkedJointSchedule ≤ Frac.twoNeg 264 ∧
-     qromStag p256LinkedJointSchedule logQueryBudget ≤ Frac.twoNeg targetBits ∧
-     romStag p256LinkedJointSchedule logQueryBudget ≤ Frac.twoNeg 200) :=
-  ⟨p256Linked_layouts_match_schedule,
-   fun valA sigA valB sigB valC sigC hbad =>
-     three_commit_joint_stack_sound valA sigA valB sigB valC sigC hbad S hS hSpos,
-   joint_p256_linked_end_to_end_sound pub pub2 P B_batch B_psi B_late S hS hmany A M hA hM,
-   ⟨p256LinkedJoint_rbr U rbrStag hP hG,
-    p256LinkedJoint_qrom128 U rbrStag qromStag hP hG hQ,
-    p256LinkedJoint_rom200 U rbrStag romStag hP hG hR⟩⟩
+      Link.limbBlock w 4 + 2 ^ 128 * Link.limbBlock w 5 = linkedE w := by
+  let m1 := numChallengesZk p256EcdsaDescriptorALinked + 1
+  let runStag := RunGoodZk2Staggered ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub pub2 P 8
+    p256LinkedBatchLayout p256LinkedPsiLayout p256LinkedLateLayout
+    (fun i => ext5OfFp (B_batch i)) (fun i => ext5OfFp (B_psi i))
+    (fun c i => ext5OfFp (B_late c i))
+    (fun _ => p256LinkedBatchClaims) (fun _ => p256LinkedPsiClaims)
+    (fun _ => p256LinkedLateClaims)
+  let runStk := RunGoodZk2Stacked ext5OfFp ext5Basis p256EcdsaDescriptorALinked pub pub2 P 8
+    p256LinkedBatchLayout p256LinkedPsiLayout p256LinkedLateLayout
+    (fun i => ext5OfFp (B_batch i)) (fun i => ext5OfFp (B_psi i))
+    (fun c i => ext5OfFp (B_late c i))
+    (fun _ => p256LinkedBatchClaims) (fun _ => p256LinkedPsiClaims)
+    (fun _ => p256LinkedLateClaims)
+  have hpairs_len : (pairsOf S S).length = S.length * S.length := by
+    have haux : ∀ (xs ys : List Ext5), (pairsOf xs ys).length = xs.length * ys.length := by
+      intro xs ys
+      induction xs with
+      | nil => simp [pairsOf]
+      | cons _ xs ih =>
+        simp only [pairsOf, List.flatMap_cons, List.length_append, List.length_map,
+          List.length_cons, Nat.succ_mul] at ih ⊢
+        omega
+    exact haux S S
+  have htuples_len : ∀ k, (tuples S k).length = S.length ^ k := by
+    intro k
+    induction k with
+    | zero => simp [tuples]
+    | succ k ih =>
+      have hfm : ∀ (xs : List Ext5) (ys : List (List Ext5)),
+          (xs.flatMap fun a => ys.map (a :: ·)).length = xs.length * ys.length := by
+        intro xs ys
+        induction xs with
+        | nil => simp
+        | cons _ xs ihx =>
+          simp only [List.flatMap_cons, List.length_append, List.length_map, List.length_cons,
+            Nat.succ_mul, ihx]; omega
+      show (S.flatMap fun a => (tuples S k).map (a :: ·)).length = S.length ^ (k + 1)
+      rw [hfm S (tuples S k), ih, Nat.pow_succ, Nat.mul_comm]
+  have hcount :
+      (((tuples S m1).flatMap fun v =>
+          S.flatMap fun η =>
+            (pairsOf S S).map fun pq => (v, η, pq)).filter fun t =>
+          runStk t.1 t.2.1 t.2.2.1 t.2.2.2).length
+      ≤ ((tuples S m1).filter runStag).length * S.length ^ 3
+        + S.length ^ m1 * ((maxClaims + 2) * S.length * S.length) := by
+    rw [filter_flatMap_length]
+    have hsplit := sum_map_split_bool (tuples S m1) runStag
+      (fun v => ((S.flatMap fun η => (pairsOf S S).map fun pq => (v, η, pq)).filter fun t =>
+          runStk t.1 t.2.1 t.2.2.1 t.2.2.2).length)
+      (S.length ^ 3) ((maxClaims + 2) * S.length * S.length) ?_ ?_
+    · have hlen_t : (tuples S m1).length = S.length ^ m1 := htuples_len m1
+      rwa [hlen_t] at hsplit
+    · -- Good `v`: at most `|S|^3` triples `(η, ξ, ξ_rem)`.
+      intro v _ _
+      rw [filter_flatMap_length]
+      have hle := sum_map_le_const S
+        (fun η => (((pairsOf S S).map fun pq => (v, η, pq)).filter fun t =>
+            runStk t.1 t.2.1 t.2.2.1 t.2.2.2).length)
+        (S.length * S.length)
+        (fun η _ => by
+          have h1 := length_filter_le_length (fun t : List Ext5 × Ext5 × Ext5 × Ext5 => runStk t.1 t.2.1 t.2.2.1 t.2.2.2)
+            ((pairsOf S S).map fun pq => (v, η, pq))
+          simpa [List.length_map, hpairs_len] using h1)
+      have hpow : S.length * (S.length * S.length) = S.length ^ 3 := by
+        rw [Nat.pow_succ, Nat.pow_succ, Nat.pow_one]; ac_rfl
+      omega
+    · -- Bad `v` (`runStag v = false`): at most `maxClaims` bad `η`s (`* |S|^2`) + `2 * |S|` bad `(ξ, ξ_rem)` per good `η` (`* |S|`).
+      intro v _ hbadV
+      rw [filter_flatMap_length]
+      cases v with
+      | nil =>
+        have hzero : ∀ η ∈ S, (((pairsOf S S).map fun pq => ([], η, pq)).filter fun t =>
+            runStk t.1 t.2.1 t.2.2.1 t.2.2.2).length = 0 := by
+          intro η _
+          have : (((pairsOf S S).map fun pq => ([], η, pq)).filter fun t =>
+              runStk t.1 t.2.1 t.2.2.1 t.2.2.2) = [] := by
+            rw [List.filter_eq_nil_iff]
+            intro t ht
+            obtain ⟨pq, _, rfl⟩ := List.mem_map.mp ht
+            simp [runStk, RunGoodZk2Stacked]
+          rw [this]; rfl
+        have hsum0 := sum_map_le_const S _ 0 (fun η hη => Nat.le_of_eq (hzero η hη))
+        omega
+      | cons c u =>
+        cases hv : verifyZk ext5OfFp ext5Basis (zInteractive P) p256EcdsaDescriptorALinked pub 8 pub2 ⟨[], c :: u, 0⟩ with
+        | error e =>
+          have hzero : ∀ η ∈ S, (((pairsOf S S).map fun pq => (c :: u, η, pq)).filter fun t =>
+              runStk t.1 t.2.1 t.2.2.1 t.2.2.2).length = 0 := by
+            intro η _
+            have : (((pairsOf S S).map fun pq => (c :: u, η, pq)).filter fun t =>
+                runStk t.1 t.2.1 t.2.2.1 t.2.2.2) = [] := by
+              rw [List.filter_eq_nil_iff]
+              intro t ht
+              obtain ⟨pq, _, rfl⟩ := List.mem_map.mp ht
+              simp [runStk, RunGoodZk2Stacked, hv]
+            rw [this]; rfl
+          have hsum0 := sum_map_le_const S _ 0 (fun η hη => Nat.le_of_eq (hzero η hη))
+          omega
+        | ok cls =>
+          have hmc := hMax c u cls hv
+          have hfail :
+              ¬ (∀ cl ∈ p256LinkedBatchClaims cls, mle (fun i => ext5OfFp (B_batch i)) (batchPoint p256LinkedBatchLayout cl.table cl.point) = cl.value) ∨
+              ¬ (∀ cl ∈ p256LinkedPsiClaims cls, mle (fun i => ext5OfFp (B_psi i)) (batchPoint p256LinkedPsiLayout cl.table cl.point) = cl.value) ∨
+              ¬ (∀ cl ∈ p256LinkedLateClaims cls, mle (fun i => ext5OfFp (B_late c i)) (batchPoint p256LinkedLateLayout cl.table cl.point) = cl.value) := by
+            simp only [runStag, RunGoodZk2Staggered, hv, Bool.and_eq_false_iff, decide_eq_false_iff_not] at hbadV
+            rcases hbadV with (h1 | h2) | h3
+            · exact Or.inl h1
+            · exact Or.inr (Or.inl h2)
+            · exact Or.inr (Or.inr h3)
+          let rlcAllEq : Ext5 → Bool := fun η =>
+            let pA := claimRlcPair η (fun i => ext5OfFp (B_batch i)) p256LinkedBatchLayout (p256LinkedBatchClaims cls)
+            let pB := claimRlcPair η (fun i => ext5OfFp (B_psi i)) p256LinkedPsiLayout (p256LinkedPsiClaims cls)
+            let pC := claimRlcPair η (fun i => ext5OfFp (B_late c i)) p256LinkedLateLayout (p256LinkedLateClaims cls)
+            decide (pA.1 = pA.2) && decide (pB.1 = pB.2) && decide (pC.1 = pC.2)
+          have hbadEta : (S.filter rlcAllEq).length ≤ maxClaims := by
+            rcases hfail with hfA | hfB | hfC
+            · have hsub := length_filter_le_of_imp rlcAllEq
+                (fun η => decide ((claimRlcPair η (fun i => ext5OfFp (B_batch i)) p256LinkedBatchLayout (p256LinkedBatchClaims cls)).1 =
+                  (claimRlcPair η (fun i => ext5OfFp (B_batch i)) p256LinkedBatchLayout (p256LinkedBatchClaims cls)).2))
+                (fun η h => by simp only [rlcAllEq, Bool.and_eq_true] at h; exact h.1.1) S
+              exact Nat.le_trans hsub (Nat.le_trans (rlc_bad_le _ _ _ hfA S hS) hmc.1)
+            · have hsub := length_filter_le_of_imp rlcAllEq
+                (fun η => decide ((claimRlcPair η (fun i => ext5OfFp (B_psi i)) p256LinkedPsiLayout (p256LinkedPsiClaims cls)).1 =
+                  (claimRlcPair η (fun i => ext5OfFp (B_psi i)) p256LinkedPsiLayout (p256LinkedPsiClaims cls)).2))
+                (fun η h => by simp only [rlcAllEq, Bool.and_eq_true] at h; exact h.1.2) S
+              exact Nat.le_trans hsub (Nat.le_trans (rlc_bad_le _ _ _ hfB S hS) hmc.2.1)
+            · have hsub := length_filter_le_of_imp rlcAllEq
+                (fun η => decide ((claimRlcPair η (fun i => ext5OfFp (B_late c i)) p256LinkedLateLayout (p256LinkedLateClaims cls)).1 =
+                  (claimRlcPair η (fun i => ext5OfFp (B_late c i)) p256LinkedLateLayout (p256LinkedLateClaims cls)).2))
+                (fun η h => by simp only [rlcAllEq, Bool.and_eq_true] at h; exact h.2) S
+              exact Nat.le_trans hsub (Nat.le_trans (rlc_bad_le _ _ _ hfC S hS) hmc.2.2)
+          have hsplitEta := sum_map_split_bool S rlcAllEq
+            (fun η => (((pairsOf S S).map fun pq => (c :: u, η, pq)).filter fun t =>
+                runStk t.1 t.2.1 t.2.2.1 t.2.2.2).length)
+            (S.length * S.length) (2 * S.length) ?_ ?_
+          · have hm1 : (S.filter rlcAllEq).length * (S.length * S.length) ≤ maxClaims * (S.length * S.length) :=
+              Nat.mul_le_mul_right _ hbadEta
+            have hrearr : maxClaims * (S.length * S.length) + S.length * (2 * S.length) = (maxClaims + 2) * S.length * S.length := by
+              rw [Nat.add_mul, Nat.add_mul]; ac_rfl
+            omega
+          · intro η _ _
+            have h1 := length_filter_le_length (fun t : List Ext5 × Ext5 × Ext5 × Ext5 => runStk t.1 t.2.1 t.2.2.1 t.2.2.2)
+              ((pairsOf S S).map fun pq => (c :: u, η, pq))
+            simpa [List.length_map, hpairs_len] using h1
+          · intro η _ hneq
+            let pA := claimRlcPair η (fun i => ext5OfFp (B_batch i)) p256LinkedBatchLayout (p256LinkedBatchClaims cls)
+            let pB := claimRlcPair η (fun i => ext5OfFp (B_psi i)) p256LinkedPsiLayout (p256LinkedPsiClaims cls)
+            let pC := claimRlcPair η (fun i => ext5OfFp (B_late c i)) p256LinkedLateLayout (p256LinkedLateClaims cls)
+            have hdisj : pA.1 ≠ pA.2 ∨ pB.1 ≠ pB.2 ∨ pC.1 ≠ pC.2 := by
+              simp only [rlcAllEq, Bool.and_eq_false_iff, decide_eq_false_iff_not] at hneq
+              rcases hneq with (h1 | h2) | h3
+              · exact Or.inl h1
+              · exact Or.inr (Or.inl h2)
+              · exact Or.inr (Or.inr h3)
+            have hstk := three_commit_joint_stack_sound pA.1 pA.2 pB.1 pB.2 pC.1 pC.2 hdisj S hS hSpos
+            have hstk_nat :
+                ((pairsOf S S).filter fun pq =>
+                  decide (add (add pA.1 (mul pq.1 pB.1)) (mul pq.2 pC.1) =
+                    add (add pA.2 (mul pq.1 pB.2)) (mul pq.2 pC.2))).length ≤ 2 * S.length := by
+              rw [Frac.le_def] at hstk
+              have hSSpos : 0 < S.length * S.length := Nat.mul_pos hSpos hSpos
+              simp only [Frac.ofDiv, hpairs_len, hSSpos, ↓reduceDIte] at hstk
+              have hle : ((pairsOf S S).filter fun pq =>
+                  decide (add (add pA.1 (mul pq.1 pB.1)) (mul pq.2 pC.1) =
+                    add (add pA.2 (mul pq.1 pB.2)) (mul pq.2 pC.2))).length * S.length
+                ≤ (2 * S.length) * S.length := by
+                have e : 2 * (S.length * S.length) = (2 * S.length) * S.length := by ac_rfl
+                omega
+              exact Nat.le_of_mul_le_mul_right hle hSpos
+            have hmap_f : (((pairsOf S S).map fun pq => (c :: u, η, pq)).filter fun t =>
+                runStk t.1 t.2.1 t.2.2.1 t.2.2.2).length
+                = ((pairsOf S S).filter fun pq =>
+                    decide (add (add pA.1 (mul pq.1 pB.1)) (mul pq.2 pC.1) =
+                      add (add pA.2 (mul pq.1 pB.2)) (mul pq.2 pC.2))).length := by
+              rw [List.filter_map, List.length_map]
+              congr 1
+              apply List.filter_congr
+              intro pq _
+              simp [Function.comp, runStk, RunGoodZk2Stacked, hv, pA, pB, pC]
+            rw [hmap_f]
+            exact hstk_nat
+  have hmany_stag : zkErr p256EcdsaDescriptorALinked 8 * S.length ^ m1
+      < ((tuples S m1).filter runStag).length * S.length := by
+    have hmul := Nat.mul_le_mul_right S.length hcount
+    have hlt := Nat.lt_of_lt_of_le hmany hmul
+    have hpow3 : S.length ^ 3 = S.length * S.length * S.length := by
+      rw [Nat.pow_succ, Nat.pow_succ, Nat.pow_one]
+    have hpos3 : 0 < S.length ^ 3 := Nat.pow_pos hSpos
+    generalize zkErr p256EcdsaDescriptorALinked 8 = E at hlt ⊢
+    generalize ((tuples S m1).filter runStag).length = N at hlt ⊢
+    generalize S.length ^ m1 = Pm at hlt ⊢
+    have hL : (E + maxClaims + 2) * Pm * S.length ^ 3
+        = (E * Pm) * S.length ^ 3 + Pm * ((maxClaims + 2) * S.length * S.length) * S.length := by
+      rw [hpow3, Nat.add_assoc E, Nat.add_mul, Nat.add_mul]
+      congr 1
+      ac_rfl
+    have hR : (N * S.length ^ 3 + Pm * ((maxClaims + 2) * S.length * S.length)) * S.length
+        = (N * S.length) * S.length ^ 3 + Pm * ((maxClaims + 2) * S.length * S.length) * S.length := by
+      rw [Nat.add_mul]
+      congr 1
+      ac_rfl
+    rw [hL, hR] at hlt
+    have hlt' : (E * Pm) * S.length ^ 3 < (N * S.length) * S.length ^ 3 := by omega
+    exact Nat.lt_of_mul_lt_mul_right hlt'
+  exact joint_p256_linked_end_to_end_sound pub pub2 P B_batch B_psi B_late S hS hmany_stag A M hA hM
 
 end FullComposition
 
@@ -2519,7 +2865,7 @@ info: [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.mle_stackPoly | axioms: [Cl
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.runGoodZk2Staggered_implies_runGoodZk2 | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.Crypto.JointP256Opening.RunGoodZk2Staggered, Dsig.Crypto.JointP256Opening.ThreeLayoutBinding, struct:Dsig.Piop.Batch.Layout]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_p256_linked_end_to_end_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 4 | pred_hyps: [Dsig.Crypto.JointP256Opening.RunGoodZk2Staggered, Dsig.Crypto.JointP256Opening.ext5OfFp, Dsig.Emit.P256.Link.aCol, Dsig.Ir.phaseMerge, Dsig.Piop.Twist.tuples, Dsig.Piop.ZkSound.numChallengesZk, Dsig.Piop.ZkSound.zkErr, param:A, param:B_batch, param:B_late, param:B_psi, param:M, param:pub2]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256Linked_layouts_match_schedule | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
-[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_p256_linked_composed_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 9 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.RunGoodZk2Staggered, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, Dsig.Crypto.JointP256Opening.StaggeredQromEnvelope, Dsig.Crypto.JointP256Opening.StaggeredRomEnvelope, Dsig.Crypto.JointP256Opening.ext5OfFp, Dsig.Emit.P256.Link.aCol, Dsig.Ir.phaseMerge, Dsig.Piop.Twist.tuples, Dsig.Piop.ZkSound.numChallengesZk, Dsig.Piop.ZkSound.zkErr, param:A, param:B_batch, param:B_late, param:B_psi, param:M, param:pub2, struct:Dsig.ConcreteSecurity.Whir.Unmodelled]
+[IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.joint_p256_linked_stacked_sound | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 6 | pred_hyps: [Dsig.Crypto.JointP256Opening.RunGoodZk2Stacked, Dsig.Crypto.JointP256Opening.ext5OfFp, Dsig.Crypto.JointP256Opening.p256LinkedBatchClaims, Dsig.Crypto.JointP256Opening.p256LinkedLateClaims, Dsig.Crypto.JointP256Opening.p256LinkedPsiClaims, Dsig.Crypto.JointP256Opening.pairsOf, Dsig.Emit.P256.Link.aCol, Dsig.Ir.phaseMerge, Dsig.Piop.Twist.tuples, Dsig.Piop.ZkSound.numChallengesZk, Dsig.Piop.ZkSound.zkErr, Dsig.Piop.ZkVerifier.verifyZk, Dsig.Piop.ZkVerifier.zInteractive, param:A, param:B_batch, param:B_late, param:B_psi, param:M, param:pub2]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.staggered_hypotheses_consistent | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_checked | axioms: [propext] | vacuity: clean | prop_hyps: 0 | pred_hyps: [none]
 [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.p256LinkedJoint_rbr | axioms: [Quot.sound, propext] | vacuity: clean | prop_hyps: 2 | pred_hyps: [Dsig.ConcreteSecurity.Whir.DKT26_Thm5_12_JohnsonLinear_Preprint, Dsig.Crypto.JointP256Opening.StaggeredProofOfWork_RbrTerms_AsAnalysed, struct:Dsig.ConcreteSecurity.Whir.Unmodelled]
@@ -2544,7 +2890,7 @@ info: [IACR-AUDIT PASS] Dsig.Crypto.JointP256Opening.mle_stackPoly | axioms: [Cl
   runGoodZk2Staggered_implies_runGoodZk2,
   joint_p256_linked_end_to_end_sound,
   p256Linked_layouts_match_schedule,
-  joint_p256_linked_composed_sound,
+  joint_p256_linked_stacked_sound,
   staggered_hypotheses_consistent,
   p256LinkedJoint_checked,
   p256LinkedJoint_rbr,

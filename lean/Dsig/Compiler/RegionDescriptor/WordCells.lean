@@ -23,7 +23,7 @@ here hold for every `cells`:
 * `extCells_split`, `extCells_bytes`, `extCells_scaled`, `extCells_nibOk`, `extCells_nibSums`:
   the computed cells satisfy those hypotheses when the limbs are in range.
 
-The honest witness (`WordWitness`) and the mutant assignments of the teeth are both instances. -/
+The honest witness (`WordWitness`) and the mutant assignments of the falsifiers are both instances. -/
 
 namespace Dsig.Compiler.RegionDescriptor
 

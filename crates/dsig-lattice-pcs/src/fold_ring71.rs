@@ -7,15 +7,16 @@
 //! 1. **Cyclo-style asymmetric `c_0 = 1` folding (`ePrint 2026/359`)**:
 //!    Folds `K` (`2 <= K <= 16`) committed linear instances `(t_i = A w_i, <l_i, w_i> = y_i)`
 //!    using `c_0 = 1` and `c_1, ..., c_{K-1} <- C_{28, 9}` (`||c||_1 = 46`, `||c||_2^2 = 64`,
+//!    `Phi_71` power-basis operator-norm ceiling `CHAL71_OP2_CEIL = 113 >= 46 + 8*sqrt(70)`,
 //!    `|C_{28, 9}| = 2^130.33`). Because `c_0 = 1` leaves instance `0` unscaled, sequential
-//!    accumulation grows the accumulator norm strictly **additively** (`+ 46 B_in` per step)
-//!    rather than multiplicatively (`46^T`).
+//!    accumulation grows the accumulator norm strictly **additively** (`+ 113 B_in` per step)
+//!    rather than multiplicatively (`113^T`).
 //! 2. **Pre-fold JL `l_2`-norm checks (`ePrint 2026/721` + `[BS23]` Lemma 2.2)**:
 //!    Before folding, each input witness `w_i` is projected with a shared `256 x (70 n)` ternary
 //!    JL matrix `Pi` (`p_i = Pi cf(w_i)`), checked directly over the integers (`||p_i||_2^2 <= 256 B_i^2`),
 //!    and bound to `w_i` via `JL_COPIES = 3` trace identities `Tr(v_{i,t}) = <beta_t, p_i>` folded
 //!    into `l_i` with degree-2 `gamma_t in S_3` (`|S_3| = p61^3 > 2^182`). Given short openings for every input commitment and the folded opening, the residual
-//!    norm is at most `B_ext + (1 + (K - 1) * 46) * U_in` (`Dsig.Crypto.Ring71Fold.multi_fold_residual_bound`). Extraction of those individual short openings remains open.
+//!    norm is at most `B_ext + (1 + (K - 1) * 113) * U_in` (`Dsig.Crypto.Ring71Fold.multi_fold_residual_bound`). Extraction of those individual short openings remains open.
 //! 3. **Exact field-ring folding into ONE `OuterLab` proof**:
 //!    - [`FoldMode::SharedLane`]: `K` instances share `l`, folding linearly with **0** cross terms
 //!      (Schwartz–Zippel error `<= 1 / |C_{28, 9}| = 2^-130.33`).
@@ -39,7 +40,7 @@ use crate::outer_lab::{
     verify_outer_lab,
 };
 use crate::ring71::{
-    CHAL71_L1, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
+    CHAL71_OP2_CEIL, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
     add_mul_deg2_acc, dot71, dot71_acc, fp_from_signed, mul_deg2_71, sample_chal71_28_9,
     sample_deg2_71, sample_uniform71, sis_rank_ring71,
 };
@@ -129,8 +130,8 @@ pub const fn fold_honest_bound_sq(k: usize, witness_len: usize, in_bound_sq: u12
 }
 
 /// Conditional Module-SIS squared lift norm `beta_fold^2` for folding `K` JL-controlled
-/// instances (`Dsig.Crypto.Ring71Fold.multi_fold_residual_bound`):
-/// `(B_ext + (1 + (K - 1) * 46) * U_in)^2`
+/// instances in `Z[X] / Phi_71(X)` (`Dsig.Crypto.Ring71Fold.multi_fold_residual_bound`):
+/// `(B_ext + (1 + (K - 1) * 113) * U_in)^2`
 /// where `U_in = ceil(sqrt(ceil(256 * in_bound_sq / 30)))` and
 /// `B_ext = ceil(sqrt(ceil(256 * fold_bound_sq / 30)))`.
 pub fn multi_fold_sis_bound_sq(k: usize, in_bound_sq: u128, fold_bound_sq: u128) -> Option<u128> {
@@ -139,16 +140,16 @@ pub fn multi_fold_sis_bound_sq(k: usize, in_bound_sq: u128, fold_bound_sq: u128)
     }
     let u_in = ceil_sqrt(jl_proven_sq(in_bound_sq)?);
     let b_ext = ceil_sqrt(jl_proven_sq(fold_bound_sq)?);
-    let weight = 1u128.checked_add(((k - 1) as u128).checked_mul(CHAL71_L1 as u128)?)?;
+    let weight = 1u128.checked_add(((k - 1) as u128).checked_mul(CHAL71_OP2_CEIL as u128)?)?;
     let beta = b_ext.checked_add(weight.checked_mul(u_in)?)?;
     beta.checked_mul(beta)
 }
 
 /// Cyclo-style sequential additive norm growth bound after `steps` folds of `w_acc <- w_acc + c w_in`
-/// with `c in C_{28, 9}` (`||c||_1 = 46`): `b_acc0 + steps * 46 * b_in`.
+/// with `c in C_{28, 9}` (`CHAL71_OP2_CEIL = 113`): `b_acc0 + steps * 113 * b_in`.
 /// Matches `Dsig.Crypto.Ring71Fold.cyclo_additive_norm_growth`.
 pub const fn cyclo_sequential_bound(b_acc0: u128, b_in: u128, steps: usize) -> Option<u128> {
-    let step_inc = match (CHAL71_L1 as u128).checked_mul(b_in) {
+    let step_inc = match (CHAL71_OP2_CEIL as u128).checked_mul(b_in) {
         Some(v) => v,
         None => return None,
     };
@@ -267,6 +268,27 @@ impl FoldCrs {
         let w_ntt: Vec<Ring71Ntt> = par::map_range(witness.len(), 32, |i| witness[i].to_ntt());
         commit_mat(&self.a_mat, &w_ntt)
     }
+
+    /// Absorb canonical length-prefixed encodings of `a_mat` and `outer_crs`.
+    pub fn absorb_into(&self, tr: &mut Transcript) {
+        let rows = self.a_mat.len();
+        let cols = self.a_mat.first().map_or(0, Vec::len);
+        let mut hdr = [0u8; 16];
+        hdr[..8].copy_from_slice(&(rows as u64).to_le_bytes());
+        hdr[8..].copy_from_slice(&(cols as u64).to_le_bytes());
+        tr.absorb(b"fold71/crs/a-hdr", &hdr);
+        let mut buf = [0u8; NTT71_LEN * 8];
+        for row in &self.a_mat {
+            tr.absorb(b"fold71/crs/a-row-len", &(row.len() as u64).to_le_bytes());
+            for elem in row {
+                for (i, fp) in elem.0.iter().enumerate() {
+                    buf[i * 8..(i + 1) * 8].copy_from_slice(&fp.value().to_le_bytes());
+                }
+                tr.absorb(b"fold71/crs/a", &buf);
+            }
+        }
+        self.outer_crs.absorb_into(tr);
+    }
 }
 
 /// Public statement of one `Ring71` instance `(t_i = A w_i, <l_i, w_i> = y_i)`.
@@ -382,8 +404,9 @@ fn lane_of_functional71(w: &[Fp]) -> Vec<Ring71Ntt> {
     })
 }
 
-fn absorb_statement(tr: &mut Transcript, plan: &FoldPlan, instances: &[FoldInstance]) {
+fn absorb_statement(tr: &mut Transcript, crs: &FoldCrs, plan: &FoldPlan, instances: &[FoldInstance]) {
     tr.absorb(b"fold71/plan", &plan.transcript_bytes());
+    crs.absorb_into(tr);
     for (idx, inst) in instances.iter().enumerate() {
         tr.absorb(b"fold71/inst-idx", &label_pair(idx, inst.commit.len()));
         for c in &inst.commit {
@@ -576,7 +599,7 @@ pub fn prove_folded_ring71(
     let n = plan.witness_len;
     let coeffs = n * DEG71;
 
-    absorb_statement(tr, plan, instances);
+    absorb_statement(tr, crs, plan, instances);
 
     // Stage 1: shared JL matrix `Pi`, per-instance projections `p_i = Pi cf(w_i)` checked over Z.
     let pi = JlMatrix::sample(tr, 0, coeffs);
@@ -733,7 +756,7 @@ pub fn verify_folded_ring71(
     let n = plan.witness_len;
     let coeffs = n.checked_mul(DEG71).ok_or(FoldError::Shape)?;
 
-    absorb_statement(tr, plan, instances);
+    absorb_statement(tr, crs, plan, instances);
 
     // Stage 1: unpack and verify all `K` integer JL projection bounds BEFORE drawing `betas`.
     let pi = JlMatrix::sample(tr, 0, coeffs);
@@ -930,7 +953,7 @@ pub fn benchmark_fold_vs_separate(
 
     // Recompute exact folded witness norm for the report using the same transcript challenges.
     let mut tr_norm = Transcript::new(b"fold71-bench");
-    absorb_statement(&mut tr_norm, &plan, &instances);
+    absorb_statement(&mut tr_norm, &crs, &plan, &instances);
     let _ = JlMatrix::sample(&mut tr_norm, 0, witness_len * DEG71);
     for (i, jm) in folded_proof.jl_msgs.iter().enumerate() {
         tr_norm.absorb(b"fold71/jl-proj-idx", &label_pair(i, jm.projection.len()));
@@ -1129,8 +1152,8 @@ mod tests {
                     rep.folded_total_bytes,
                     rep.separate_total_bytes
                 );
-                // Norm growth must stay well below the deterministic worst-case `(1 + (K-1)*46)`.
-                let worst_case_ratio = (1 + (k - 1) * CHAL71_L1 as usize) as f64;
+                // Norm growth must stay well below the deterministic worst-case `(1 + (K-1)*113)`.
+                let worst_case_ratio = (1 + (k - 1) * CHAL71_OP2_CEIL as usize) as f64;
                 assert!(rep.norm_growth_ratio < worst_case_ratio);
                 if k >= 8 && mode == FoldMode::SharedLane {
                     assert!(
@@ -1204,11 +1227,11 @@ mod tests {
             let add_bound = cyclo_sequential_bound(b0, b_in, step).unwrap();
             assert!(acc_l2 <= add_bound, "step {step}: {acc_l2} > {add_bound}");
         }
-        // Final norm is orders of magnitude below multiplicative `46^steps * b0`.
+        // Final norm is orders of magnitude below multiplicative `113^steps * b0`.
         let final_l2 = ceil_sqrt(witness_l2_sq(&acc.witness));
         let add_bound = cyclo_sequential_bound(b0, b_in, steps).unwrap();
         assert!(final_l2 <= add_bound);
-        assert!(add_bound < b0 * (CHAL71_L1 as u128).pow(3));
+        assert!(add_bound < b0 * (CHAL71_OP2_CEIL as u128).pow(3));
         assert!(plan.commit_rank >= 1);
     }
 
@@ -1350,6 +1373,32 @@ mod tests {
         assert_eq!(
             verify_folded_ring71(&crs, &plan, &mut tr_v, &instances[..3], &honest),
             Err(FoldError::Shape)
+        );
+
+        // 10. Tampering the fold CRS (`a_mat` or `outer_crs`) alters Fiat-Shamir challenges
+        //     before JL verification and is rejected immediately.
+        let mut bad_a_crs = FoldCrs::setup(&plan, {
+            let mut s = [0u8; 32];
+            s[..8].copy_from_slice(&0xBAD3u64.to_le_bytes());
+            s
+        });
+        bad_a_crs.a_mat[0][0].0[0] += Fp::ONE;
+        let mut tr_v = Transcript::new(b"fold71-tamper");
+        assert_eq!(
+            verify_folded_ring71(&bad_a_crs, &plan, &mut tr_v, &instances, &honest),
+            Err(FoldError::JlTraceMismatch { instance: 0, copy: 0 })
+        );
+
+        let mut bad_outer_crs = FoldCrs::setup(&plan, {
+            let mut s = [0u8; 32];
+            s[..8].copy_from_slice(&0xBAD3u64.to_le_bytes());
+            s
+        });
+        bad_outer_crs.outer_crs.rounds[0].a_mat[0][0].0[0] += Fp::ONE;
+        let mut tr_v = Transcript::new(b"fold71-tamper");
+        assert_eq!(
+            verify_folded_ring71(&bad_outer_crs, &plan, &mut tr_v, &instances, &honest),
+            Err(FoldError::JlTraceMismatch { instance: 0, copy: 0 })
         );
     }
 }

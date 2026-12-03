@@ -29,7 +29,7 @@ Findings and their fixes:
    `t = max(ceil(sqrt(rho_-)/(2 eta_0)), 3) + 1/2`. The calculator used `rho = dim/n` and
    `m` from `sqrt(rho)/(2 eta)`, and evaluated the bound once, at the round's largest domain with
    its largest rate, though it is a statement per code. Fixed: `radius` charges the theorem as
-   stated and `codes_mca_bits` takes the weakest of the `k + 1` codes met while folding. Tooth
+   stated and `codes_mca_bits` takes the weakest of the `k + 1` codes met while folding. Falsifier
    `johnson_linear_charges_rho_minus` (hand value `2^20.79898` at rate 1/4 on `2^10` points; the
    old formula gives `2^20.79333`). The per-code `eta_j` first lost an ulp and moved a ceiling; it
    is now exact (`467afad`), and the Johnson lines the Lean gate pins match again.
@@ -103,7 +103,7 @@ pair row is from the measured `2^25` pair):
 | Johnson-linear, same domain, two openings | DKT26 (machine-checked) | ~1.8 MB |
 | Johnson-linear and the pair opening | DKT26 | ~1.45 MB |
 
-Considered and lost (summaries of the papers in `~/paperbin`, checked against our numbers):
+Considered and lost (literature survey, checked against our numbers):
 
 - **Blaze** (2024/1609): at its own 25-variable point it is larger than BaseFold, and its RAA
   queries scale to ~2,800 at 264 bits; prime-field RAA is future work. Wins prover time only.
@@ -135,7 +135,7 @@ schedule one target bit higher, which pays that union bound and sizes the blindi
 Tests (`pair::tests`): honest pairs verify with and without zero knowledge, under unique decoding
 and Johnson-linear (whose lists make `G` take out-of-domain samples); false claims on either
 commitment, swapped commitments, tampered round-0 and `G` openings and messages are rejected.
-Tooth: a forging prover with a false claim on `B` moves `G`'s `b = 1` half by a constant so the
+Falsifier: a forging prover with a false claim on `B` moves `G`'s `b = 1` half by a constant so the
 sumcheck balances; a verifier without the `b = 1` query constraints accepts it, the real one
 rejects it.
 
@@ -167,7 +167,7 @@ unique-decoding regime with no new assumption. Under Johnson-linear the pair sav
   constraints; they flagged that `PairSchedule` keeps the single calculator's `Combine` term for
   `G` (`2^16` claims, an overcharge) and that `add_shift_terms` allocates two half-size scratch
   buffers (~160 MiB at `2^25`).
-- No tooth yet for the `b = 0` half (the code path is the same as `b = 1`'s).
+- No falsifier yet for the `b = 0` half (the code path is the same as `b = 1`'s).
 - The Lean concrete-security transcription of Johnson-linear (finding 2), and the `is_proven`
   decision (finding 3).
 

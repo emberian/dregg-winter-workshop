@@ -3,7 +3,6 @@ import Dsig.Category.OpenPiop
 import Dsig.Compiler.Rvsdg
 import Dsig.Compiler.SlottedEgraph
 import Dsig.Piop.Core
-import Dsig.Tooth
 
 /-! # `Dsig.Compiler.ProofcellCatena` — `Proofcell` 2-Cell Diagram-Pasting Soundness (Modulo Hypergraph Isomorphism) & `Catena` Capability/Region Invariants
 
@@ -20,7 +19,7 @@ Mechanizes the categorical proof-certificate and capability architecture in Lean
      preserving rewrite `src => tgt` whose forward semantics AND reverse-mode `AdjointOptic`
      pairing are preserved identically!
 3. **`Catena` Linear Capabilities (`CapOwn` vs `CapRef`), Proof-Carrying `u64.gt` + `assert`, & Flat `!closure` Regions**:
-   - Enforces single-owner linear `cap.own` wires (`#tooth tooth_cap_own_duplicate_or_discard_rejected`),
+   - Enforces single-owner linear `cap.own` wires (`falsifier theorem falsifier_cap_own_duplicate_or_discard_rejected`),
    - Proves `cmpGt_assert_sound` (`u64.gt` returning `(b, b=true -> x>y, b=false -> ¬(x>y))` composed
      with `assert`), and flat `!closure` boundary-marker region discovery!
 -/
@@ -286,11 +285,11 @@ theorem checkCapLinearity_sound {g : FlatCapGraph} (h : checkCapLinearity g = tr
   simp [List.getElem?_eq_getElem hw, hOwn] at hwAll
   exact hwAll
 
-/-- `#tooth` (`tooth_cap_own_duplicate_or_discard_rejected`):
+/-- `theorem` (`falsifier_cap_own_duplicate_or_discard_rejected`):
     1. Duplicating a `cap.own` wire across two consumer edges (`consumers = 2`), OR
     2. Feeding a `cap.own` wire into a discard edge (`isDiscard = true`),
     is rejected by `checkCapLinearity` (`= false`), while `cap.ref` allows shared reads (`= true`)! -/
-#tooth tooth_cap_own_duplicate_or_discard_rejected :
+theorem falsifier_cap_own_duplicate_or_discard_rejected :
     let dupOwn : FlatCapGraph := {
       wireSorts := [.capOwn, .val, .val]
       inputs := [0]

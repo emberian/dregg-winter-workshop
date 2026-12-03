@@ -6,7 +6,7 @@ import Dsig.Horn.Basic
 an EDB row or a rule instance whose body facts are rows, but rows may justify each other in a
 cycle. A satisfying assignment therefore certifies membership in a *post-fixpoint* of the
 immediate-consequence operator (`PostFixed`), i.e. in the greatest model, not the least one
-(`gfpDescriptor_sound`). `Dsig.Emit.Datalog.Sound.tooth_datalog_drop_lt` is the same fact seen
+(`gfpDescriptor_sound`). `Dsig.Emit.Datalog.Sound.falsifier_datalog_drop_lt` is the same fact seen
 from the other side: without the bounds a fact derives itself.
 
 This is the right certificate for greatest-fixpoint properties (invariants, `AG`, `EG`,

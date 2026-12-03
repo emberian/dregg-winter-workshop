@@ -1,27 +1,27 @@
 import Dsig.Compiler.RegionDescriptor.WordCompile
 
-/-! # `Dsig.Compiler.RegionDescriptor.WordTeeth` — the word descriptor without one of its checks
+/-! # `Dsig.Compiler.RegionDescriptor.WordFalsifiers` — the word descriptor without one of its checks
 
-Each tooth removes one check from the word descriptor of a one-operation region on small
+Each falsifier removes one check from the word descriptor of a one-operation region on small
 inputs (`2` and `3`, or `1` and `1` for the multiplication), writes down an assignment for a wrong
 output that the weakened descriptor accepts, and shows that the real descriptor accepts no
 assignment for that output (`compileRegionW_sound`).
 
-* `tooth_word_carry_bool_needed`: without the booleanity gate of the low carry `c0`, `prim .add`
+* `falsifier_word_carry_bool_needed`: without the booleanity gate of the low carry `c0`, `prim .add`
   accepts the sum `p61 + 5`, a word with halves `6` and `2^29 − 2^22`. The carry
   `c0 = 2^29 − 2^22` makes `2 + 3 = 6 + 2^32 c0` hold modulo `p61`, because
   `2^32 (2^29 − 2^22) = p61 − 1`, and the high half absorbs it.
-* `tooth_word_scaled_pull_needed`: without the scaled lookup of the carry limb `u1`, `prim .mul`
+* `falsifier_word_scaled_pull_needed`: without the scaled lookup of the carry limb `u1`, `prim .mul`
   accepts `1 · 1 = p61 + 1`; the carry `2^29 − 2^22` is below `2^32` but not below `2^28`: its
   limb `u1 = 8128` has the high byte `31`, a byte but not below `16`.
-* `tooth_word_and_gate_needed`: without the gate `and_lo`, `prim .and` accepts `2 &&& 3 = 258`.
-* `tooth_word_byte_pull_needed`: without the byte lookup of `t1h`, the high byte of the auxiliary
+* `falsifier_word_and_gate_needed`: without the gate `and_lo`, `prim .and` accepts `2 &&& 3 = 258`.
+* `falsifier_word_byte_pull_needed`: without the byte lookup of `t1h`, the high byte of the auxiliary
   limb `t1`, `prim .ltu` accepts `2 <ᵤ 3 = 0`. The difference `t = 2 − 3` is taken as `−1` with
   no borrow, through `t0 = 0` and the out-of-range limb `t1 = 2^45 − 2^38`, and
   `2^16 t1 = −1` modulo `p61`; `t1` is its bytes `t1l = 0` and `t1h = t1 / 2^8`.
-* `tooth_word_byte_split_needed`: without the gate `split_t1`, the same `2 <ᵤ 3 = 0` is accepted
+* `falsifier_word_byte_split_needed`: without the gate `split_t1`, the same `2 <ᵤ 3 = 0` is accepted
   with the same `t1` and the in-range bytes `t1l = t1h = 0`.
-* `tooth_word_nibble_pull_needed`: without the nibble lookup of nibble `0` of limb pair `0`,
+* `falsifier_word_nibble_pull_needed`: without the nibble lookup of nibble `0` of limb pair `0`,
   `prim .and` accepts `2 &&& 3 = 3`: the nibble `and` column `an00` holds `3` for the nibbles `2`
   and `3`, and the byte `and` `a0` and the output follow it.
 
@@ -171,9 +171,9 @@ theorem carryCells_scaled : ScaledLt addCirc carryCells := by unfold ScaledLt; d
 theorem carryCells_nibs : NibsOk addCirc carryCells := by unfold NibsOk NibOk; decide
 theorem carryCells_copy : CopyOk addCirc carryCells := by unfold CopyOk; decide
 
-/-- **Tooth.** Without the booleanity gate of `c0` the word descriptor of `prim .add` accepts
+/-- **Falsifier.** Without the booleanity gate of `c0` the word descriptor of `prim .add` accepts
 the wrong sum `p61 + 5` of `2` and `3`; the real descriptor accepts no assignment for it. -/
-#tooth tooth_word_carry_bool_needed :
+theorem falsifier_word_carry_bool_needed :
     Sat (wDescriptorNoBoolC0 addCirc) wrongPub (witnessOfCols (wColumnsOf addCirc carryCells)) ∧
       ∀ wit, ¬ Sat (compileRegionW addRegion) wrongPub wit := by
   refine ⟨⟨fun g hg => ?_, fun p hp => ?_, fun b hb => ?_, fun b hb => ?_⟩, addWrong_rejected⟩
@@ -249,11 +249,11 @@ theorem limbCells_bytes : ∀ b ∈ wByteCols, b ≠ "t1h" → ∀ i, i < wRows 
 /-- The out-of-range byte: the dropped pull is the only one the assignment violates. -/
 theorem limbCells_t1h : ¬ limbCells 4 "t1h" < 256 := by decide
 
-/-- **Tooth.** Without the byte lookup of `t1h` the word descriptor of `prim .ltu` accepts
+/-- **Falsifier.** Without the byte lookup of `t1h` the word descriptor of `prim .ltu` accepts
 `2 <ᵤ 3 = 0`: the difference `2 − 3` is taken as `−1 = 0 + 2^16 t1` with no borrow, and `t1`
 splits into the byte `0` and the non-byte `t1 / 2^8`; the real descriptor accepts no assignment
 for that output. -/
-#tooth tooth_word_byte_pull_needed :
+theorem falsifier_word_byte_pull_needed :
     Sat (wDescriptorNoByteT1h ltuCirc) ltuWrongPub (witnessOfCols (wColumnsOf ltuCirc limbCells)) ∧
       ∀ wit, ¬ Sat (compileRegionW ltuRegion) ltuWrongPub wit := by
   refine ⟨⟨fun g hg => ?_, fun p hp => ?_, fun b hb => ?_, fun b hb => ?_⟩, ltuWrong_rejected⟩
@@ -299,10 +299,10 @@ theorem splitCells_split : ∀ col ∈ wRanged, col ≠ "t1" → ∀ i, i < wRow
 theorem splitCells_t1 : splitCells 4 "t1" ≠ splitCells 4 (loB "t1") + 256 * splitCells 4 (hiB "t1") := by
   decide
 
-/-- **Tooth.** Without the byte split of `t1` the word descriptor of `prim .ltu` accepts
+/-- **Falsifier.** Without the byte split of `t1` the word descriptor of `prim .ltu` accepts
 `2 <ᵤ 3 = 0` with the out-of-range limb `t1` and the bytes `t1l = t1h = 0`; the real descriptor
 accepts no assignment for that output. -/
-#tooth tooth_word_byte_split_needed :
+theorem falsifier_word_byte_split_needed :
     Sat (wDescriptorNoSplitT1 ltuCirc) ltuWrongPub (witnessOfCols (wColumnsOf ltuCirc splitCells)) ∧
       ∀ wit, ¬ Sat (compileRegionW ltuRegion) ltuWrongPub wit := by
   refine ⟨⟨fun g hg => ?_, fun p hp => ?_, fun b hb => ?_, fun b hb => ?_⟩, ltuWrong_rejected⟩
@@ -380,10 +380,10 @@ theorem mulCells_copy : CopyOk mulCirc mulCells := by unfold CopyOk; decide
 theorem mulCells_scaled : ∀ col ∈ wScaled, col ≠ "u1" → ∀ i, i < wRows mulCirc → mulCells i (hiB col) < 16 := by
   decide
 
-/-- **Tooth.** Without the scaled lookup of `u1` the word descriptor of `prim .mul` accepts
+/-- **Falsifier.** Without the scaled lookup of `u1` the word descriptor of `prim .mul` accepts
 `1 · 1 = p61 + 1`: the carry `2^29 − 2^22`, below `2^32` but not `2^28`, makes `1 = 2 + 2^32 K1`
 modulo `p61`, and the high half absorbs it. The real descriptor accepts no assignment for it. -/
-#tooth tooth_word_scaled_pull_needed :
+theorem falsifier_word_scaled_pull_needed :
     Sat (wDescriptorNoScaledU1 mulCirc) mulWrongPub (witnessOfCols (wColumnsOf mulCirc mulCells)) ∧
       ∀ wit, ¬ Sat (compileRegionW mulRegion) mulWrongPub wit := by
   refine ⟨⟨fun g hg => ?_, fun p hp => ?_, fun b hb => ?_, fun b hb => ?_⟩, mulWrong_rejected⟩
@@ -439,10 +439,10 @@ theorem andCells_scaled : ScaledLt andCirc andCells := by unfold ScaledLt; decid
 theorem andCells_nibs : NibsOk andCirc andCells := by unfold NibsOk NibOk; decide
 theorem andCells_copy : CopyOk andCirc andCells := by unfold CopyOk; decide
 
-/-- **Tooth.** Without the gate `and_lo` the word descriptor of `prim .and` accepts
+/-- **Falsifier.** Without the gate `and_lo` the word descriptor of `prim .and` accepts
 `2 &&& 3 = 258`: the nibble lookups still hold the true nibbles, but nothing ties the output limbs
 to them. The real descriptor accepts no assignment for it. -/
-#tooth tooth_word_and_gate_needed :
+theorem falsifier_word_and_gate_needed :
     Sat (wDescriptorNoAndLo andCirc) andWrongPub (witnessOfCols (wColumnsOf andCirc andCells)) ∧
       ∀ wit, ¬ Sat (compileRegionW andRegion) andWrongPub wit := by
   refine ⟨⟨fun g hg => ?_, fun p hp => ?_, fun b hb => ?_, fun b hb => ?_⟩, andWrong_rejected⟩
@@ -500,10 +500,10 @@ theorem nibCells_nibs : ∀ L ∈ wAndLimbs, ∀ n ∈ nibs, (L.1, n) ≠ ("0", 
 the only one the assignment violates. -/
 theorem nibCells_an00 : ¬ NibOk nibCells 4 "0" "0" := by unfold NibOk; decide
 
-/-- **Tooth.** Without the nibble lookup of nibble `0` of limb pair `0` the word descriptor of
+/-- **Falsifier.** Without the nibble lookup of nibble `0` of limb pair `0` the word descriptor of
 `prim .and` accepts `2 &&& 3 = 3`: the nibble `and` column holds `3` for the nibbles `2` and `3`,
 and the byte `and` and the output follow it. The real descriptor accepts no assignment for it. -/
-#tooth tooth_word_nibble_pull_needed :
+theorem falsifier_word_nibble_pull_needed :
     Sat (wDescriptorNoNib00 andCirc) nibWrongPub (witnessOfCols (wColumnsOf andCirc nibCells)) ∧
       ∀ wit, ¬ Sat (compileRegionW andRegion) nibWrongPub wit := by
   refine ⟨⟨fun g hg => ?_, fun p hp => ?_, fun b hb => ?_, fun b hb => ?_⟩, nibWrong_rejected⟩

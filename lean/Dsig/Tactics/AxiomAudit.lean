@@ -240,42 +240,55 @@ private partial def collectPropPredicates (topFVars : Array FVarId) (e : Expr) :
 
 end
 
-/-- Inspect a non-`Prop`, non-typeclass `Type`-sorted hypothesis `x : xTy` for hidden `Prop`
-    fields or function/oracle fields (such as `U : Unmodelled` or a structure bundling a `Prop`
-    assumption). Also rejects any `Type`-sorted structure hypothesis carrying a `False` field. -/
+/-- Recursively inspect a non-typeclass structure hypothesis `x : xTy` (both `Type`-sorted and
+    `Prop`-sorted, up to bounded depth `fuel`) for hidden `Prop` fields, function/oracle fields,
+    nested structures, or embedded `False` fields. -/
+private def inspectStructAux : Nat → Name → Array FVarId → Expr → Expr → Name → MetaM (Array String)
+  | 0, _, _, _, _, _ => return #[]
+  | fuel + 1, declName, topFVars, x, xTy, binderName => do
+    let env ← getEnv
+    let xTyWhnf ← whnfR xTy
+    let tyFn := xTyWhnf.getAppFn.consumeMData
+    if !tyFn.isConst then
+      return #[]
+    let sName := tyFn.constName!
+    if Lean.isClass env sName || coreValueWrapperStructs.contains sName then
+      return #[]
+    let some sinfo := Lean.getStructureInfo? env sName
+      | return #[]
+    let mut hasPropOrOracle := false
+    let mut acc : Array String := #[]
+    for fi in sinfo.fieldInfo do
+      let proj ← mkProjection x fi.fieldName
+      let fTy ← inferType proj
+      if ← isProp fTy then
+        hasPropOrOracle := true
+        for atom in ← splitConj fTy do
+          if ← isDefEq atom (mkConst ``False) then
+            throwError "[IACR-AUDIT FAIL] {declName}: vacuous structure premise `{binderName}` ({privateToUserName sName}) has `False` field `{fi.fieldName}`"
+        acc := acc ++ (← collectPropPredicates topFVars fTy)
+        let sub ← inspectStructAux fuel declName topFVars proj fTy binderName
+        acc := acc ++ sub
+      else
+        let fTyWhnf ← whnfR fTy
+        if fTyWhnf.isForall then
+          hasPropOrOracle := true
+        let sub ← inspectStructAux fuel declName topFVars proj fTy binderName
+        if !sub.isEmpty then
+          hasPropOrOracle := true
+          acc := acc ++ sub
+    if hasPropOrOracle then
+      acc := acc.push s!"struct:{privateToUserName sName}"
+    return acc
+
+/-- Inspect a non-typeclass structure hypothesis `x : xTy` (whether `Type`-sorted or `Prop`-sorted)
+    recursively for hidden `Prop` fields, oracle/function fields, and embedded `False` fields. -/
 private def inspectTypeStructHyp (declName : Name) (topFVars : Array FVarId)
     (x : Expr) (xTy : Expr) : MetaM (Array String) := do
   let ldecl ← x.fvarId!.getDecl
   if ldecl.binderInfo.isInstImplicit then
     return #[]
-  let env ← getEnv
-  let xTyWhnf ← whnfR xTy
-  let tyFn := xTyWhnf.getAppFn.consumeMData
-  if !tyFn.isConst then
-    return #[]
-  let sName := tyFn.constName!
-  if Lean.isClass env sName || coreValueWrapperStructs.contains sName then
-    return #[]
-  let some sinfo := Lean.getStructureInfo? env sName
-    | return #[]
-  let mut hasPropOrOracle := false
-  let mut acc : Array String := #[]
-  for fi in sinfo.fieldInfo do
-    let proj ← mkProjection x fi.fieldName
-    let fTy ← inferType proj
-    if ← isProp fTy then
-      hasPropOrOracle := true
-      for atom in ← splitConj fTy do
-        if ← isDefEq atom (mkConst ``False) then
-          throwError "[IACR-AUDIT FAIL] {declName}: vacuous `Type`-sorted structure premise `{ldecl.userName}` ({privateToUserName sName}) has `False` field `{fi.fieldName}`"
-      acc := acc ++ (← collectPropPredicates topFVars fTy)
-    else
-      let fTyWhnf ← whnfR fTy
-      if fTyWhnf.isForall then
-        hasPropOrOracle := true
-  if hasPropOrOracle then
-    acc := acc.push s!"struct:{privateToUserName sName}"
-  return acc
+  inspectStructAux 8 declName topFVars x xTy ldecl.userName
 
 /-- Deduplicate and sort a list of strings deterministically. -/
 private def sortDedup (xs : Array String) : List String :=
@@ -332,8 +345,8 @@ private def checkTypeVacuityAndHyps (declName : Name) (ty : Expr) : MetaM (Nat �
           if ← isDefEq atom (mkConst ``False) then
             throwError "[IACR-AUDIT FAIL] {declName}: vacuous premise contains `False`"
           premAtoms := premAtoms.push atom
-        -- Also check `Prop`-sorted structure premises for embedded `False` fields
-        let _ ← inspectTypeStructHyp declName topFVars x xTy
+        -- Also inspect `Prop`-sorted structure premises recursively and retain their `predHyps`
+        predHyps := predHyps ++ (← inspectTypeStructHyp declName topFVars x xTy)
       else
         predHyps := predHyps ++ (← inspectTypeStructHyp declName topFVars x xTy)
     -- Check direct conclusion match (`P → P` or `A ∧ P → P`)
@@ -516,9 +529,31 @@ private structure SampleFalseBundle : Type where
 private theorem vacuous_type_false_struct (B : SampleFalseBundle) : 0 = 1 :=
   False.elim B.absurdField
 
-/-- error: [IACR-AUDIT FAIL] Dsig.Tactics.AxiomAudit.vacuous_type_false_struct: vacuous `Type`-sorted structure premise `B` (Dsig.Tactics.AxiomAudit.SampleFalseBundle) has `False` field `absurdField` -/
+/-- error: [IACR-AUDIT FAIL] Dsig.Tactics.AxiomAudit.vacuous_type_false_struct: vacuous structure premise `B` (Dsig.Tactics.AxiomAudit.SampleFalseBundle) has `False` field `absurdField` -/
 #guard_msgs (error) in
 #audit_iacr_theorem vacuous_type_false_struct
+
+private structure SamplePropStruct (n : Nat) : Prop where
+  holds : arbitraryOracle n = true
+
+private theorem sample_prop_struct_hyp (n : Nat) (h : SamplePropStruct n) : n + 1 = 8 := by
+  have hw := h.holds
+  simp [arbitraryOracle] at hw
+  omega
+
+/-- info: [IACR-AUDIT PASS] Dsig.Tactics.AxiomAudit.sample_prop_struct_hyp | axioms: [Classical.choice, Quot.sound, propext] | vacuity: clean | prop_hyps: 1 | pred_hyps: [Dsig.Tactics.AxiomAudit.SamplePropStruct, Dsig.Tactics.AxiomAudit.arbitraryOracle, struct:Dsig.Tactics.AxiomAudit.SamplePropStruct] -/
+#guard_msgs in
+#audit_iacr_theorem sample_prop_struct_hyp
+
+private structure SampleNestedFalse : Type where
+  inner : SampleFalseBundle
+
+private theorem vacuous_nested_false_struct (N : SampleNestedFalse) : 0 = 1 :=
+  False.elim N.inner.absurdField
+
+/-- error: [IACR-AUDIT FAIL] Dsig.Tactics.AxiomAudit.vacuous_nested_false_struct: vacuous structure premise `N` (Dsig.Tactics.AxiomAudit.SampleFalseBundle) has `False` field `absurdField` -/
+#guard_msgs (error) in
+#audit_iacr_theorem vacuous_nested_false_struct
 
 end SelfTests
 

@@ -94,16 +94,16 @@ private def escapeCert (moves : List (Fin 2)) : AtlCert escapeGame where
   replies := fun _ => moves
   bits := fun _ _ => compileBeforeBits 32 0
 
-theorem tooth_atl_omitted_opponent_escape_rejected :
+theorem falsifier_atl_omitted_opponent_escape_rejected :
     ((escapeCert [0]).replies false).all (checkReply escapeGame (escapeCert [0]) false) = true ∧
     checkAtlReachCert escapeGame false (escapeCert [0]) = false := by decide
 
-theorem tooth_atl_cycle_stall_rejected :
+theorem falsifier_atl_cycle_stall_rejected :
     escapeGame.step false () (1 : Fin 2) = false ∧
     checkAtlReachCert escapeGame false (escapeCert [0,1]) = false := by decide
 
 /-- Preserving the claimed length by repeating the safe reply also fails. -/
-theorem tooth_atl_duplicate_masks_escape :
+theorem falsifier_atl_duplicate_masks_escape :
     ((escapeCert [0,0]).replies false).length = 2 ∧
     checkAtlReachCert escapeGame false (escapeCert [0,0]) = false := by decide
 
@@ -232,7 +232,7 @@ theorem tropical_optimum_absorbs_walk [DecidableEq W] {g : Graph W} {s t : W}
 
 /-- Both presented paths exist and both meet their claimed costs. The
 unchosen direct edge rules out the larger price. -/
-theorem tooth_suboptimal_path_rejected :
+theorem falsifier_suboptimal_path_rejected :
     let g : Graph Nat := #[⟨0,1,2⟩, ⟨1,2,3⟩, ⟨0,2,4⟩]
     let price := fun (last : Int) (v : Nat) => if v = 0 then 0 else if v = 1 then 2 else last
     pathCost g 0 2 [0,1] = some 5 ∧

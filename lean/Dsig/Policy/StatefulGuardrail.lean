@@ -1,5 +1,4 @@
 import Dsig.Piop.Core
-import Dsig.Tooth
 
 /-! # `Dsig.Policy.StatefulGuardrail` — stateful capability and risk envelope, specification level
 
@@ -1062,7 +1061,7 @@ def zeroLimbs : Limbs4 := ⟨zero, zero, zero, zero⟩
 
 /-- Base `1234567`, slope `7654321`: the tags at `x = 5` and `x = 9` give the base back, and the
     same tag presented twice at `x = 5` does not. -/
-#tooth tooth_rollback_two_uses_leak_secret :
+theorem falsifier_rollback_two_uses_leak_secret :
     (extractSlashSecret (Fp61.ofNat 5) (slashTag (Fp61.ofNat 1234567) (Fp61.ofNat 7654321) (Fp61.ofNat 5))
         (Fp61.ofNat 9) (slashTag (Fp61.ofNat 1234567) (Fp61.ofNat 7654321) (Fp61.ofNat 9)) =
       Fp61.ofNat 1234567) ∧
@@ -1075,7 +1074,7 @@ def zeroLimbs : Limbs4 := ⟨zero, zero, zero, zero⟩
 /-- One state used for two calls: the first view is accepted, the same view again is a replay,
     and a view of the same state at another call point is refused with the state's own secret
     extracted. A provider that kept no nullifier set (`judge []`) accepts the second use. -/
-#tooth tooth_second_use_of_a_state_is_slashed :
+theorem falsifier_second_use_of_a_state_is_slashed :
     ∀ (H : Hash) (P : Policy) (S S₁' S₂' : State) (s₁ s₂ : Salt) (c₁ c₂ : Fp61),
       callPoint c₁ ≠ callPoint c₂ →
       judge [] (turnView H P S S₁' s₁ c₁) = .accept ∧
@@ -1090,7 +1089,7 @@ def zeroLimbs : Limbs4 := ⟨zero, zero, zero, zero⟩
 /-- At the call point zero the tag is the secret itself, so two states with different secrets
     have different tags under every pair of slopes: no choice of hash answers hides the secret.
     `callPoint` never returns zero. -/
-#tooth tooth_zero_call_point_leaks_secret :
+theorem falsifier_zero_call_point_leaks_secret :
     (∀ b k : Limbs4, slashTag4 b k zero = b) ∧
     (∀ b b' k k' : Limbs4, b ≠ b' → slashTag4 b k zero ≠ slashTag4 b' k' zero) ∧
     callPoint zero = one :=
@@ -1101,7 +1100,7 @@ def zeroLimbs : Limbs4 := ⟨zero, zero, zero, zero⟩
 
 /-- A view that also carried the spend total would separate two states of the same tier, and
     views of different tiers differ under every pair of hashes. -/
-#tooth tooth_view_with_another_field_separates_states :
+theorem falsifier_view_with_another_field_separates_states :
     (∀ (H H' : Hash) (P : Policy) (S₁ S₁' S₂ S₂' : State) (s₁ s₂ : Salt) (c : Fp61),
       S₁'.spend ≠ S₂'.spend →
       (turnView H P S₁ S₁' s₁ c, S₁'.spend) ≠ (turnView H' P S₂ S₂' s₂ c, S₂'.spend)) ∧
@@ -1113,7 +1112,7 @@ def zeroLimbs : Limbs4 := ⟨zero, zero, zero, zero⟩
 
 /-- Without the 40-bit epoch range the encodings alias: epoch `p61` has the nullifier input and
     the token message of epoch `0`. -/
-#tooth tooth_epoch_out_of_range_aliases :
+theorem falsifier_epoch_out_of_range_aliases :
     (∀ b : Limbs4, keyedInput 2 b p61 = keyedInput 2 b 0) ∧
     (∀ C : Limbs4, tokenMessage C p61 = tokenMessage C 0) ∧
     ¬ (p61 < 2 ^ 40) ∧
@@ -1128,7 +1127,7 @@ def zeroLimbs : Limbs4 := ⟨zero, zero, zero, zero⟩
     16-bit bound on the remainder the update equation also accepts the new average `0` with
     remainder `2147450880`. The full relation refuses every witness with that average and accepts
     the honest one. -/
-#tooth tooth_ewma_overflow_without_range_check :
+theorem falsifier_ewma_overflow_without_range_check :
     (add (mul (Fp61.ofNat (65536 - 32768)) (Fp61.ofNat 0))
         (mul (Fp61.ofNat 32768) (Fp61.ofNat 65535)) =
       add (mul (Fp61.ofNat 0) (Fp61.ofNat 65536)) (Fp61.ofNat 2147450880)) ∧
@@ -1157,7 +1156,7 @@ def zeroLimbs : Limbs4 := ⟨zero, zero, zero, zero⟩
 /-- Spend `10`, cost `100`, cap `50`: the field difference `cap - (spend + cost)` exists (it is
     `p61 - 60`), so the equations without the 40-bit slack decomposition accept a turn that the
     specification rejects. -/
-#tooth tooth_overspend_without_slack_range :
+theorem falsifier_overspend_without_slack_range :
     (sub (Fp61.ofNat 50) (add (Fp61.ofNat 10) (Fp61.ofNat 100)) = Fp61.ofNat (p61 - 60)) ∧
     ¬ (p61 - 60 < 2 ^ 40) ∧
     ¬ (10 + 100 ≤ 50) ∧
@@ -1168,7 +1167,7 @@ def zeroLimbs : Limbs4 := ⟨zero, zero, zero, zero⟩
 
 /-- Capability mask `0b0101`: tool `2` is granted, tool `1` and the out-of-range tool `32` are
     refused. -/
-#tooth tooth_missing_capability_bit_rejected :
+theorem falsifier_missing_capability_bit_rejected :
     step ⟨32768, 4096, 65536, 65536, 32768, 200⟩ ⟨7, 10, 0, 0, 5, zeroLimbs⟩ 0 1 1 = none ∧
     step ⟨32768, 4096, 65536, 65536, 32768, 200⟩ ⟨7, 10, 0, 0, 5, zeroLimbs⟩ 0 1 32 = none ∧
     step ⟨32768, 4096, 65536, 65536, 32768, 200⟩ ⟨7, 10, 0, 0, 5, zeroLimbs⟩ 0 1 2 =
@@ -1177,7 +1176,7 @@ def zeroLimbs : Limbs4 := ⟨zero, zero, zero, zero⟩
 
 /-- A score that pushes the fast average to its threshold is refused: weight `1/2`, average
     `30000`, score `40000`, threshold `35000` gives exactly `35000`. -/
-#tooth tooth_threshold_reached_rejected :
+theorem falsifier_threshold_reached_rejected :
     ewmaNext 32768 30000 40000 = 35000 ∧
     step ⟨32768, 4096, 35000, 65536, 32768, 200⟩ ⟨0, 0, 30000, 0, 1, zeroLimbs⟩ 40000 1 0 = none ∧
     step ⟨32768, 4096, 35001, 65536, 32768, 200⟩ ⟨0, 0, 30000, 0, 1, zeroLimbs⟩ 40000 1 0 =

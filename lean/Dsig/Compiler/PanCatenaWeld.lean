@@ -1,6 +1,5 @@
 import Dsig.Piop.Core
 import Dsig.Category.HypergraphOptic
-import Dsig.Tooth
 
 /-! # `Dsig.Compiler.PanCatenaWeld` — Pancake <-> Catena open-region-hypergraph weld
 
@@ -32,8 +31,8 @@ hypergraph IR that Catena/catgrad `.hex` models and Pancake functions are lowere
    (straight-line wiring, `if` for `gamma`, counted loops for `theta`, a `rows × cols` loop nest of
    `fpMul`/`fpAdd` for `matVec`, an `fpMul` loop for `hadamard`, a guarded `load (tbase + idx)` for
    `lut`), writes `Region.eval` into its output cells.
-5. **Teeth.** `checkShape` on the untyped mirror `URegion` is sound (`checkShape_sound`: an
-   accepted term never fails at runtime and has the inferred arity), and the `#tooth`s exhibit a
+5. **Falsifiers.** `checkShape` on the untyped mirror `URegion` is sound (`checkShape_sound`: an
+   accepted term never fails at runtime and has the inferred arity), and the `theorem`s exhibit a
    misaligned boundary, a dropped/swapped `theta` carry and a `matVec` payload/shape mismatch.
 -/
 namespace Dsig.Compiler.PanCatenaWeld
@@ -1576,7 +1575,7 @@ theorem emitRegionToPan_sound : ∀ {a b : Nat} (r : Region a b) (ib ob hp vd : 
   | _, _, .optic fwd _, ib, ob, hp, vd, s, hw, h1, h2, h3, hfoot, hin =>
     emitRegionToPan_sound fwd ib ob hp vd s hw h1 h2 h3 hfoot hin
 
-/-! ## 7. Shape checking on the untyped mirror, and teeth -/
+/-! ## 7. Shape checking on the untyped mirror, and falsifiers -/
 
 /-- The untyped form the Rust side builds (`pancake_catena_weld.rs`): ports are counted at
 run time. `wire a f`: `f.length` outputs, output `j` reading input `f[j] < a`; `matVec`
@@ -1777,43 +1776,43 @@ def fibBody : Region 2 2 :=
 
 def v01 : Fin 2 → Nat := fun i => if i.1 = 0 then 0 else 1
 
-/-- `#tooth` (boundary ports): composing a 1-output box into a 2-input box is rejected by
+/-- `theorem` (boundary ports): composing a 1-output box into a 2-input box is rejected by
 `checkShape`, and running it fails. -/
-#tooth tooth_boundary_port_mismatch_rejected :
+theorem falsifier_boundary_port_mismatch_rejected :
     checkShape (.seq (.prim .sub) (.prim .add)) = none ∧
       (URegion.seq (.prim .sub) (.prim .add)).run [5, 3] = none := by decide
 
-/-- `#tooth` (boundary ports): misaligning the two input ports of `sub` (a swap the shape
+/-- `theorem` (boundary ports): misaligning the two input ports of `sub` (a swap the shape
 checker cannot see, since both ports are words) changes the denotation: `5 - 3 = 2` against
 the wrapped `3 - 5 = 2^64 - 2`. -/
-#tooth tooth_swapped_ports_change_semantics :
+theorem falsifier_swapped_ports_change_semantics :
     (Region.seq (.swapR 1 1) (.prim .sub)).eval (fun i => if i.1 = 0 then 5 else 3) ⟨0, by decide⟩ =
         W64 - 2 ∧
       (Region.prim .sub).eval (fun i => if i.1 = 0 then 5 else 3) ⟨0, by decide⟩ = 2 := by decide
 
-/-- `#tooth` (loop carry): `theta 3 fibBody` on `(0, 1)` reaches `(2, 3)`; swapping the two
+/-- `theorem` (loop carry): `theta 3 fibBody` on `(0, 1)` reaches `(2, 3)`; swapping the two
 carries after each trip yields `3` in the first port instead of `2`. -/
-#tooth tooth_theta_swapped_carry_changes_result :
+theorem falsifier_theta_swapped_carry_changes_result :
     (Region.theta 3 fibBody).eval v01 ⟨0, by decide⟩ = 2 ∧
       (Region.theta 3 (.seq fibBody (.swapR 1 1))).eval v01 ⟨0, by decide⟩ = 3 := by decide
 
-/-- `#tooth` (loop carry): a `theta` body that drops a carry (`2 → 1`) is rejected, and its
+/-- `theorem` (loop carry): a `theta` body that drops a carry (`2 → 1`) is rejected, and its
 second trip fails at run time. -/
-#tooth tooth_theta_dropped_carry_rejected :
+theorem falsifier_theta_dropped_carry_rejected :
     checkShape (.theta 3 (.prim .add)) = none ∧ (URegion.theta 3 (.prim .add)).run [0, 1] = none := by
   decide
 
-/-- `#tooth` (shape): a `2 × 2` `matVec` with a 3-entry payload, and one fed 3 ports, are
+/-- `theorem` (shape): a `2 × 2` `matVec` with a 3-entry payload, and one fed 3 ports, are
 rejected and fail at run time; the well-shaped one is accepted. -/
-#tooth tooth_matVec_shape_mismatch_rejected :
+theorem falsifier_matVec_shape_mismatch_rejected :
     checkShape (.matVec 2 2 [1, 2, 3]) = none ∧ (URegion.matVec 2 2 [1, 2, 3]).run [1, 1] = none ∧
       checkShape (.seq (.wire 1 [0, 0, 0]) (.matVec 2 2 [1, 2, 3, 4])) = none ∧
       (URegion.seq (.wire 1 [0, 0, 0]) (.matVec 2 2 [1, 2, 3, 4])).run [7] = none ∧
       checkShape (.seq (.wire 1 [0, 0]) (.matVec 2 2 [1, 2, 3, 4])) = some (1, 2) := by decide
 
-/-- `#tooth` (extended `BOp`s): `div`/`rem` match restoring unsigned division (including `d = 0`),
+/-- `theorem` (extended `BOp`s): `div`/`rem` match restoring unsigned division (including `d = 0`),
 `notLower` is unsigned `>=`, and `lsl`/`lsr`/`asr` match 64-bit word shifts with sign extension. -/
-#tooth tooth_extended_bops :
+theorem falsifier_extended_bops :
     evalBOp .div 17 5 = 3 ∧ evalBOp .rem 17 5 = 2 ∧
       evalBOp .div 42 0 = W64 - 1 ∧ evalBOp .rem 42 0 = 42 ∧
       evalBOp .notLower 5 5 = 1 ∧ evalBOp .notLower 6 5 = 1 ∧ evalBOp .notLower 4 5 = 0 ∧

@@ -1,7 +1,6 @@
 import Dsig.Emit.CertLpDescriptors
 import Dsig.Ir.LogUpBridge
 import Dsig.Ir.IntReflect
-import Dsig.Tooth
 
 /-! # Soundness of the `farkas` descriptor generator
 
@@ -19,7 +18,7 @@ multipliers, as a `Dsig.CertCheckers.FarkasCombination` of `farkasSystem`; a fea
 integer or rational, would give `0 = Σ_j x_j Σ_i y_i a_j[i] ≤ Σ_i y_i b[i] < 0`
 (`FarkasCombination.infeasible`, `FarkasCombination.infeasible_rat`).
 
-`tooth_farkas_drop_y_range`: without `y_range` a negative multiplier certifies the feasible
+`falsifier_farkas_drop_y_range`: without `y_range` a negative multiplier certifies the feasible
 system `0 ≤ 1`. -/
 namespace Dsig.Emit.Certs.FarkasSound
 
@@ -695,16 +694,16 @@ theorem farkasR8V3_sound (pub w : TableAssignment) (h : Sat farkasR8V3Descriptor
     ¬ ∃ x : List Int, ∀ r ∈ farkasSystem 3 3 pub, dot r.coeff x ≤ r.bound :=
   compileFarkasDescriptor_sound (by decide) (by decide) (by decide) pub w h
 
-/-! ### Tooth: the multipliers must be nonnegative
+/-! ### Falsifier: the multipliers must be nonnegative
 
 The feasible system `0 · x ≤ 1` (with the padding row `0 ≤ 0`) and the multiplier `y = -1`
 balance every bus and satisfy every bound except `y_range`: `Σ y a = 0` and `Σ y b = -1 < 0`. -/
 
 private def pm1 : Nat := p61 - 1
 
-def toothPub : FinAssign := ⟨[("row", "a0", [Fp61.ofNat 0, Fp61.ofNat 0]), ("row", "b", [Fp61.ofNat 1, Fp61.ofNat 0])]⟩
+def falsifierPub : FinAssign := ⟨[("row", "a0", [Fp61.ofNat 0, Fp61.ofNat 0]), ("row", "b", [Fp61.ofNat 1, Fp61.ofNat 0])]⟩
 
-def toothWit : FinAssign :=
+def falsifierWit : FinAssign :=
   ⟨[("row", "y", [Fp61.ofNat pm1, Fp61.ofNat 0]),
     ("row", "s0", [Fp61.ofNat 0, Fp61.ofNat 0]), ("row", "t0", [Fp61.ofNat 0, Fp61.ofNat 0]),
     ("row", "sb", [Fp61.ofNat 0, Fp61.ofNat pm1]), ("row", "tb", [Fp61.ofNat pm1, Fp61.ofNat pm1]),
@@ -719,15 +718,15 @@ def dropYRange (logRows vars logRange : Nat) : CanonicalDescriptor :=
   { compileFarkasDescriptor logRows vars logRange with
     beforeBounds := (compileFarkasDescriptor logRows vars logRange).beforeBounds.filter (·.name != "y_range") }
 
-theorem tooth_system_feasible : ∃ x : List Int, ∀ r ∈ farkasSystem 1 1 toothPub.toAssign, dot r.coeff x ≤ r.bound :=
+theorem falsifier_system_feasible : ∃ x : List Int, ∀ r ∈ farkasSystem 1 1 falsifierPub.toAssign, dot r.coeff x ≤ r.bound :=
   ⟨[0], by decide⟩
 
 /-- Without `y_range`, a negative multiplier proves a feasible system infeasible. -/
-#tooth tooth_farkas_drop_y_range :
-    checkSatBool (dropYRange 1 1 2) toothPub.toAssign toothWit.toAssign = true ∧
-    checkSatBool (compileFarkasDescriptor 1 1 2) toothPub.toAssign toothWit.toAssign = false ∧
-    ¬ Sat (compileFarkasDescriptor 1 1 2) toothPub.toAssign toothWit.toAssign :=
+theorem falsifier_farkas_drop_y_range :
+    checkSatBool (dropYRange 1 1 2) falsifierPub.toAssign falsifierWit.toAssign = true ∧
+    checkSatBool (compileFarkasDescriptor 1 1 2) falsifierPub.toAssign falsifierWit.toAssign = false ∧
+    ¬ Sat (compileFarkasDescriptor 1 1 2) falsifierPub.toAssign falsifierWit.toAssign :=
   ⟨by rfl, by rfl, fun h => compileFarkasDescriptor_sound (by decide) (by decide) (by decide) _ _ h
-    tooth_system_feasible⟩
+    falsifier_system_feasible⟩
 
 end Dsig.Emit.Certs.FarkasSound

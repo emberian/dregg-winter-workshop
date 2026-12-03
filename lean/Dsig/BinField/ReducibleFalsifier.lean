@@ -1,15 +1,14 @@
 /-
-# `Dsig.BinField.ReducibleTooth` — without irreducibility the quotient has zero divisors
+# `Dsig.BinField.ReducibleFalsifier` — without irreducibility the quotient has zero divisors
 
 `Y^5 + Y + 1 = (Y^2 + Y + 1)(Y^3 + Y^2 + 1)` over `GF(2)`.  In `GF(2)[Y]/(Y^5 + Y + 1)`, built
 exactly like `BinExt320` but with this reducible modulus, the two factors are nonzero and
 multiply to zero.  So the domain law of `K.domain` rests on the irreducibility hypothesis, and
 Ben-Or's certificates cannot exist for this modulus.
 -/
-import Dsig.Tooth
 import Dsig.BinField.GF2
 
-namespace Dsig.BinField.ReducibleTooth
+namespace Dsig.BinField.ReducibleFalsifier
 
 set_option autoImplicit false
 
@@ -31,15 +30,15 @@ def f₃ : K mRed := ⟨[GF2.ofBool true, GF2.ofBool false, GF2.ofBool true, GF2
   GF2.ofBool false], rfl⟩
 
 /-- Two nonzero elements of `GF(2)[Y]/(Y^5 + Y + 1)` whose product is zero. -/
-#tooth tooth_reducible_quintic_zero_divisor :
+theorem falsifier_reducible_quintic_zero_divisor :
     mul f₂ f₃ = (zero : K mRed) ∧ f₂ ≠ zero ∧ f₃ ≠ zero := by decide
 
 /-- Hence `Y^5 + Y + 1` is not irreducible: `K.domain` would make `f₂ f₃ = 0` force a factor
 to vanish. -/
-#tooth tooth_reducible_quintic_not_irreducible : ¬ Irreducible mRed.low := fun h => by
-  obtain ⟨h0, h2, h3⟩ := tooth_reducible_quintic_zero_divisor
+theorem falsifier_reducible_quintic_not_irreducible : ¬ Irreducible mRed.low := fun h => by
+  obtain ⟨h0, h2, h3⟩ := falsifier_reducible_quintic_zero_divisor
   rcases (K.domain mRed h).mul_eq_zero f₂ f₃ h0 with h | h
   · exact h2 h
   · exact h3 h
 
-end Dsig.BinField.ReducibleTooth
+end Dsig.BinField.ReducibleFalsifier

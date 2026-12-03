@@ -49,7 +49,7 @@ use crate::verifier::{
     folded_values_at, sample_queries, verify_compressed_final,
 };
 
-/// Test-only adversary and weakened verifier for the teeth: `WEAK` drops the constraints of the
+/// Test-only adversary and weakened verifier for the falsifiers: `WEAK` drops the constraints of the
 /// shared round-0 queries on `G~(1, .)` (in prover and verifier alike), `FORGE` shifts `G`'s
 /// `b = 1` half by a constant so the running claim balances whatever `B`'s claims say.
 #[cfg(test)]

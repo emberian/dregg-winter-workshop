@@ -11,11 +11,12 @@ Formalizes `crates/dsig-dark-coord/src/cce.rs`:
    - `cceCert_sound`: a verified certificate implies BOTH a valid simplex distribution
      (`weights.sum > 0`, nonnegative integer weights, every profile within action bounds) AND exact
      zero coarse regret for every player `i` and deviation `a' < actions i`.
-   - `cceCertWithFarkas_sound`: requires `cert.farkasRows = buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen`
-     (matching `cce.rs:445-456` so arbitrary unbound rows like `[0·x ≤ -1]` are rejected), composes
-     primal simplex + zero-regret verification with `farkasUnsat_implies_infeasible_rat`, and proves
-     that EVERY valid CCE distribution `d'` on `cert.dist.support` has expected social welfare
-     strictly below `cert.welfareCutNum / cert.welfareCutDen`.
+   - `cceCertWithFarkas_sound`: requires `cert.farkasRows = buildCceLp G cert.welfareCutNum cert.welfareCutDen`
+     over the **full action profile space** `allProfiles G = ∏_i Fin (G.actions i)` (no
+     prover-chosen support restriction, rejecting arbitrary unbound rows like `[0·x ≤ -1]`),
+     composes primal simplex + zero-regret verification with `farkasUnsat_implies_infeasible_rat`,
+     and proves that EVERY valid CCE distribution `d'` on `G` (arbitrary support!) has expected
+     social welfare strictly below `cert.welfareCutNum / cert.welfareCutDen`.
    - `polymatrix_cce_bridge`: bridges `Dsig.CertCheckers.Cce.Polymatrix` to `FiniteGame`.
 2. **Oblivious CDF prefix selection (`sample_dark_inner`)**:
    - `cdfIndicator_unique_true`: for every `r < weights.sum`, the XOR-of-comparisons indicator
@@ -104,15 +105,109 @@ def jointWelfare {n : Nat} (G : FiniteGame n) (s : Fin n → Nat) : Int :=
 def unitRow (m k : Nat) (val : Int) : List Int :=
   (List.range m).map fun j => if j = k then val else 0
 
-/-- Exact game-bound integer Farkas inequality system over `d.support` for rational welfare cutoff
-`cutNum / cutDen` (`cutDen > 0`), mirroring `cce.rs::build_cce_lp` + `lp.rs::farkas_rows`:
-1. Simplex equality `∑_k x_k ≤ 1` and `-∑_k x_k ≤ -1`;
-2. Box bounds `x_k ≤ 1` and `-x_k ≤ 0` for each `k < d.support.length`;
-3. Coarse-regret rows `∑_k (u_i(a', s_{k,-i}) - u_i(s_k)) x_k ≤ 0` for all `i, a'`;
-4. Welfare cutoff row `∑_k (-cutDen * W(s_k)) x_k ≤ -cutNum` (refuting welfare `≥ cutNum / cutDen`). -/
-def buildCceLp {n : Nat} (G : FiniteGame n) (d : CceDist n) (cutNum : Int) (cutDen : Nat) :
+/-- Decidable equality on pure action profiles `Fin n → Nat`. -/
+def profileEqBool {n : Nat} (s t : Fin n → Nat) : Bool :=
+  (List.finRange n).all fun i => decide (s i = t i)
+
+theorem profileEqBool_eq_true {n : Nat} (s t : Fin n → Nat) :
+    profileEqBool s t = true ↔ s = t := by
+  simp only [profileEqBool, List.all_eq_true, decide_eq_true_eq]
+  constructor
+  · intro h; funext i; exact h i (List.mem_finRange i)
+  · intro h i _; rw [h]
+
+/-- Enumerate every pure action profile in `∏_{i : Fin k} Fin (bounds i)`. -/
+def enumProfilesAux : ∀ (k : Nat), (Fin k → Nat) → List (Fin k → Nat)
+  | 0, _ => [fun i => i.elim0]
+  | k + 1, bounds =>
+      (List.range (bounds ⟨0, Nat.zero_lt_succ k⟩)).flatMap fun a0 =>
+        (enumProfilesAux k (fun i => bounds i.succ)).map fun tail =>
+          Fin.cases a0 tail
+
+/-- Complete list of all valid pure action profiles of `G` (`∏_i Fin (G.actions i)`). -/
+def allProfiles {n : Nat} (G : FiniteGame n) : List (Fin n → Nat) :=
+  enumProfilesAux n G.actions
+
+private theorem enumProfilesAux_complete : ∀ (k : Nat) (bounds : Fin k → Nat) (s : Fin k → Nat),
+    (∀ i : Fin k, s i < bounds i) → s ∈ enumProfilesAux k bounds
+  | 0, _, s, _ => by
+      simp only [enumProfilesAux, List.mem_singleton]
+      funext i; exact i.elim0
+  | k + 1, bounds, s, hs => by
+      simp only [enumProfilesAux, List.mem_flatMap, List.mem_range, List.mem_map]
+      refine ⟨s ⟨0, Nat.zero_lt_succ k⟩, hs ⟨0, Nat.zero_lt_succ k⟩, fun i => s i.succ, ?_, ?_⟩
+      · exact enumProfilesAux_complete k (fun i => bounds i.succ) (fun i => s i.succ) (fun i => hs i.succ)
+      · funext i
+        refine Fin.cases rfl (fun _ => rfl) i
+
+private theorem nodup_map_inj {α β : Type} (f : α → β) (hf : ∀ x y, f x = f y → x = y) :
+    ∀ {xs : List α}, xs.Nodup → (xs.map f).Nodup
+  | [], _ => List.nodup_nil
+  | x :: xs, h => by
+      rw [List.nodup_cons] at h
+      rw [List.map_cons, List.nodup_cons]
+      refine ⟨fun hm => ?_, nodup_map_inj f hf h.2⟩
+      obtain ⟨y, hy, heq⟩ := List.mem_map.mp hm
+      exact h.1 (hf y x heq ▸ hy)
+
+private theorem nodup_flatMap_range {α : Type} (f : Nat → List α)
+    (hnd : ∀ a, (f a).Nodup)
+    (hdisj : ∀ a b x, x ∈ f a → x ∈ f b → a = b) :
+    ∀ (xs : List Nat), xs.Nodup → (xs.flatMap f).Nodup
+  | [], _ => List.nodup_nil
+  | a :: xs, h => by
+      rw [List.nodup_cons] at h
+      rw [List.flatMap_cons, List.nodup_append]
+      refine ⟨hnd a, nodup_flatMap_range f hnd hdisj xs h.2, ?_⟩
+      intro x hxa y hy hxy
+      subst hxy
+      obtain ⟨b, hb, hxb⟩ := List.mem_flatMap.mp hy
+      have hab : a = b := hdisj a b x hxa hxb
+      subst hab
+      exact h.1 hb
+
+private theorem enumProfilesAux_nodup : ∀ (k : Nat) (bounds : Fin k → Nat),
+    (enumProfilesAux k bounds).Nodup
+  | 0, _ => by simp [enumProfilesAux]
+  | k + 1, bounds => by
+      unfold enumProfilesAux
+      apply nodup_flatMap_range _ _ _ _ List.nodup_range
+      · intro a0
+        apply nodup_map_inj (fun tail => Fin.cases (motive := fun _ => Nat) a0 tail) _
+          (enumProfilesAux_nodup k (fun i => bounds i.succ))
+        intro t1 t2 hEq
+        funext i
+        have := congrFun hEq i.succ
+        simpa using this
+      · intro a b s hsa hsb
+        obtain ⟨_, _, rfl⟩ := List.mem_map.mp hsa
+        obtain ⟨_, _, hEq⟩ := List.mem_map.mp hsb
+        have := congrFun hEq ⟨0, Nat.zero_lt_succ k⟩
+        simpa using this.symm
+
+theorem allProfiles_complete {n : Nat} (G : FiniteGame n) (s : Fin n → Nat) (hs : ValidProfile G s) :
+    s ∈ allProfiles G :=
+  enumProfilesAux_complete n G.actions s hs
+
+theorem allProfiles_nodup {n : Nat} (G : FiniteGame n) : (allProfiles G).Nodup :=
+  enumProfilesAux_nodup n G.actions
+
+/-- Aggregate weights of a `CceDist` onto a profile `p`. -/
+def aggWeightZip {n : Nat} : List (Fin n → Nat) → List Nat → (Fin n → Nat) → Nat
+  | [], _, _ => 0
+  | _, [], _ => 0
+  | s :: ss, w :: ws, p => (if profileEqBool s p then w else 0) + aggWeightZip ss ws p
+
+/-- Exact game-bound integer Farkas inequality system over the **full action profile space**
+`allProfiles G = ∏_i Fin (G.actions i)` for rational welfare cutoff `cutNum / cutDen` (`cutDen > 0`):
+1. Simplex equality `∑_p x_p ≤ 1` and `-∑_p x_p ≤ -1`;
+2. Box bounds `x_p ≤ 1` and `-x_p ≤ 0` for each `p ∈ allProfiles G`;
+3. Coarse-regret rows `∑_p (u_i(a', p_{-i}) - u_i(p)) x_p ≤ 0` for all `i, a'`;
+4. Welfare cutoff row `∑_p (-cutDen * W(p)) x_p ≤ -cutNum` (refuting welfare `≥ cutNum / cutDen`). -/
+def buildCceLp {n : Nat} (G : FiniteGame n) (cutNum : Int) (cutDen : Nat) :
     List Inequality :=
-  let m := d.support.length
+  let ps := allProfiles G
+  let m := ps.length
   let simplexRows : List Inequality :=
     [⟨List.replicate m 1, 1⟩, ⟨List.replicate m (-1), -1⟩]
   let boxRows : List Inequality :=
@@ -120,12 +215,12 @@ def buildCceLp {n : Nat} (G : FiniteGame n) (d : CceDist n) (cutNum : Int) (cutD
   let regretRows : List Inequality :=
     (List.finRange n).flatMap fun i =>
       (List.range (G.actions i)).map fun a' =>
-        ⟨d.support.map fun s => G.util i (deviateProfile s i a') - G.util i s, 0⟩
+        ⟨ps.map fun s => G.util i (deviateProfile s i a') - G.util i s, 0⟩
   let welfareRow : Inequality :=
-    ⟨d.support.map fun s => -(cutDen : Int) * jointWelfare G s, -cutNum⟩
+    ⟨ps.map fun s => -(cutDen : Int) * jointWelfare G s, -cutNum⟩
   simplexRows ++ boxRows ++ regretRows ++ [welfareRow]
 
-/-- Scaled-integer CCE certificate with optional game-bound integer Farkas optimality lock. -/
+/-- Scaled-integer CCE certificate with optional full-game integer Farkas optimality lock. -/
 structure CceCert (n : Nat) where
   dist : CceDist n
   welfareCutNum : Int := 0
@@ -142,14 +237,14 @@ def checkCceCert {n : Nat} (G : FiniteGame n) (cert : CceCert n) : Bool :=
       (List.range (G.actions i)).all fun a' =>
         decide (coarseRegret G cert.dist i a' ≤ 0)
 
-/-- Executable CCE verifier with game-bound integer Farkas optimality lock (matching
-`cce.rs:445-456`): binds `cert.farkasRows` directly to `buildCceLp G cert.dist cert.welfareCutNum
-cert.welfareCutDen` before checking `checkFarkasUnsat`, rejecting arbitrary unbound rows such as
-`[0·x ≤ -1]`. -/
+/-- Executable CCE verifier with full-game integer Farkas optimality lock: binds `cert.farkasRows`
+directly to `buildCceLp G cert.welfareCutNum cert.welfareCutDen` (quantified over EVERY action
+profile in `∏_i Fin (G.actions i)`) before checking `checkFarkasUnsat`, rejecting both arbitrary
+unbound rows such as `[0·x ≤ -1]` and prover-chosen support restrictions. -/
 def checkCceCertWithFarkas {n : Nat} (G : FiniteGame n) (cert : CceCert n) : Bool :=
   checkCceCert G cert &&
     decide (0 < cert.welfareCutDen) &&
-    (cert.farkasRows == buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen) &&
+    (cert.farkasRows == buildCceLp G cert.welfareCutNum cert.welfareCutDen) &&
     checkFarkasUnsat cert.farkasRows cert.farkasMults
 
 /-- **Primal CCE certificate soundness (`cceCert_sound`).**
@@ -266,23 +361,100 @@ private theorem rat_div_le_of_mul_le (a b : Int) (T : Nat) (hT : 0 < T)
     rw [Rat.mul_assoc, Rat.mul_inv_cancel _ hTne, Rat.mul_one]
   rwa [hcancel] at hmul
 
-/-- **Primal-dual game-bound Farkas-locked CCE soundness (`cceCertWithFarkas_sound`).**
+private theorem wsumZip_zero {n : Nat} (f : (Fin n → Nat) → Int) :
+    ∀ (ps : List (Fin n → Nat)), wsumZip ps (ps.map fun _ => 0) f = 0
+  | [] => rfl
+  | p :: ps => by simp [wsumZip, wsumZip_zero f ps]
+
+private theorem wsumZip_add_weights {n : Nat} (a b : (Fin n → Nat) → Nat) (f : (Fin n → Nat) → Int) :
+    ∀ (ps : List (Fin n → Nat)),
+      wsumZip ps (ps.map fun p => a p + b p) f
+        = wsumZip ps (ps.map a) f + wsumZip ps (ps.map b) f
+  | [] => rfl
+  | p :: ps => by
+      simp only [List.map_cons, wsumZip, wsumZip_add_weights a b f ps, Int.natCast_add, Int.add_mul]
+      omega
+
+private theorem wsumZip_indicator_not_mem {n : Nat} (s : Fin n → Nat) (w : Nat) (f : (Fin n → Nat) → Int) :
+    ∀ (ps : List (Fin n → Nat)), s ∉ ps →
+      wsumZip ps (ps.map fun p => if profileEqBool s p then w else 0) f = 0
+  | [], _ => rfl
+  | p :: ps, hnot => by
+      have hne : s ≠ p := fun h => hnot (h ▸ List.mem_cons_self)
+      have hbf : profileEqBool s p = false := by
+        cases hb : profileEqBool s p
+        · rfl
+        · exact absurd ((profileEqBool_eq_true s p).mp hb) hne
+      simp only [List.map_cons, wsumZip, hbf, Bool.false_eq_true, ↓reduceIte,
+        Int.natCast_zero, Int.zero_mul, Int.zero_add]
+      exact wsumZip_indicator_not_mem s w f ps (fun hm => hnot (List.mem_cons_of_mem p hm))
+
+private theorem wsumZip_indicator {n : Nat} (s : Fin n → Nat) (w : Nat) (f : (Fin n → Nat) → Int) :
+    ∀ (ps : List (Fin n → Nat)), ps.Nodup → s ∈ ps →
+      wsumZip ps (ps.map fun p => if profileEqBool s p then w else 0) f = (w : Int) * f s
+  | [], _, hmem => by simp at hmem
+  | p :: ps, hnd, hmem => by
+      rw [List.nodup_cons] at hnd
+      rcases List.mem_cons.mp hmem with rfl | htail
+      · have hbt : profileEqBool s s = true := (profileEqBool_eq_true s s).mpr rfl
+        simp only [List.map_cons, wsumZip, hbt, ↓reduceIte]
+        rw [wsumZip_indicator_not_mem s w f ps hnd.1, Int.add_zero]
+      · have hne : s ≠ p := fun h => hnd.1 (h ▸ htail)
+        have hbf : profileEqBool s p = false := by
+          cases hb : profileEqBool s p
+          · rfl
+          · exact absurd ((profileEqBool_eq_true s p).mp hb) hne
+        simp only [List.map_cons, wsumZip, hbf, Bool.false_eq_true, ↓reduceIte,
+          Int.natCast_zero, Int.zero_mul, Int.zero_add]
+        exact wsumZip_indicator s w f ps hnd.2 htail
+
+private theorem wsumZip_aggWeightZip {n : Nat} (ps : List (Fin n → Nat)) (hnd : ps.Nodup)
+    (f : (Fin n → Nat) → Int) :
+    ∀ (ss : List (Fin n → Nat)) (ws : List Nat),
+      ss.length = ws.length → (∀ s ∈ ss, s ∈ ps) →
+      wsumZip ps (ps.map (aggWeightZip ss ws)) f = wsumZip ss ws f
+  | [], [], _, _ => by
+      show wsumZip ps (ps.map fun _ => 0) f = 0
+      exact wsumZip_zero f ps
+  | _ :: _, [], hl, _ => by simp at hl
+  | [], _ :: _, hl, _ => by simp at hl
+  | s :: ss, w :: ws, hl, hmem => by
+      have hsplit : wsumZip ps (ps.map (aggWeightZip (s :: ss) (w :: ws))) f
+          = wsumZip ps (ps.map fun p => if profileEqBool s p then w else 0) f
+            + wsumZip ps (ps.map (aggWeightZip ss ws)) f :=
+        wsumZip_add_weights (fun p => if profileEqBool s p then w else 0) (aggWeightZip ss ws) f ps
+      rw [hsplit, wsumZip_indicator s w f ps hnd (hmem s List.mem_cons_self),
+        wsumZip_aggWeightZip ps hnd f ss ws (by simp at hl; omega) (fun x hx => hmem x (List.mem_cons_of_mem s hx))]
+      rfl
+
+private theorem wsumZip_const_one {n : Nat} :
+    ∀ (ss : List (Fin n → Nat)) (ws : List Nat), ss.length = ws.length →
+      wsumZip ss ws (fun _ => 1) = (ws.sum : Int)
+  | [], [], _ => rfl
+  | _ :: _, [], hl => by simp at hl
+  | [], _ :: _, hl => by simp at hl
+  | s :: ss, w :: ws, hl => by
+      simp only [wsumZip, Int.mul_one, List.sum_cons, Int.natCast_add,
+        wsumZip_const_one ss ws (by simp at hl; omega)]
+
+/-- **Primal-dual full-game Farkas-locked CCE soundness (`cceCertWithFarkas_sound`).**
 Passing `checkCceCertWithFarkas` proves:
 1. Primal simplex validity and exact zero coarse regret of `cert.dist`;
-2. `cert.farkasRows = buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen` (binding the
-   Farkas certificate directly to the game `G` and support `cert.dist.support`);
-3. Rational infeasibility of `buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen`; and
-4. **Dual welfare optimality**: EVERY valid CCE distribution `d'` on `cert.dist.support` has
-   expected social welfare strictly below `cert.welfareCutNum / cert.welfareCutDen`. -/
+2. `cert.farkasRows = buildCceLp G cert.welfareCutNum cert.welfareCutDen` (binding the
+   Farkas certificate directly to the full action profile space `allProfiles G = ∏_i A_i`);
+3. Rational infeasibility of `buildCceLp G cert.welfareCutNum cert.welfareCutDen`; and
+4. **Global dual welfare optimality**: EVERY valid CCE distribution `d'` on `G` (over ANY valid
+   support in `∏_i A_i`, with NO support restriction!) has expected social welfare strictly below
+   `cert.welfareCutNum / cert.welfareCutDen`. -/
 theorem cceCertWithFarkas_sound {n : Nat} (G : FiniteGame n) (cert : CceCert n)
     (h : checkCceCertWithFarkas G cert = true) :
     ValidSimplex G cert.dist ∧
       ZeroCoarseRegret G cert.dist ∧
       0 < cert.welfareCutDen ∧
-      cert.farkasRows = buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen ∧
-      (¬ ∃ x : List Rat, ∀ r ∈ buildCceLp G cert.dist cert.welfareCutNum cert.welfareCutDen,
+      cert.farkasRows = buildCceLp G cert.welfareCutNum cert.welfareCutDen ∧
+      (¬ ∃ x : List Rat, ∀ r ∈ buildCceLp G cert.welfareCutNum cert.welfareCutDen,
           dotRat r.coeff x ≤ r.bound) ∧
-      (∀ d' : CceDist n, d'.support = cert.dist.support →
+      (∀ d' : CceDist n,
           ValidSimplex G d' → ZeroCoarseRegret G d' →
           (cert.welfareCutDen : Int) * d'.wsum (jointWelfare G) <
             cert.welfareCutNum * (d'.totalWeight : Int)) := by
@@ -292,15 +464,27 @@ theorem cceCertWithFarkas_sound {n : Nat} (G : FiniteGame n) (cert : CceCert n)
   rw [hrows] at hfarkas
   have hinfeas := farkasUnsat_implies_infeasible_rat hfarkas
   refine ⟨hs, hr, hden, hrows, hinfeas, ?_⟩
-  intro d' hsupp hsimp' hreg'
+  intro d' hsimp' hreg'
   refine Decidable.byContradiction fun hnotlt => ?_
   have hge : cert.welfareCutNum * (d'.totalWeight : Int) ≤
       (cert.welfareCutDen : Int) * d'.wsum (jointWelfare G) := by omega
+  let ps := allProfiles G
+  have hnd : ps.Nodup := allProfiles_nodup G
+  have hmem : ∀ s ∈ d'.support, s ∈ ps := fun s hs' => allProfiles_complete G s (hsimp'.2.2 s hs')
+  let wsFull : List Nat := ps.map (aggWeightZip d'.support d'.weights)
+  have hlen : ps.length = wsFull.length := (List.length_map _).symm
+  have hwsum_eq : ∀ f : (Fin n → Nat) → Int, wsumZip ps wsFull f = d'.wsum f :=
+    fun f => wsumZip_aggWeightZip ps hnd f d'.support d'.weights hsimp'.1 hmem
+  have htot_eq : wsFull.sum = d'.totalWeight := by
+    have h1 := wsumZip_const_one ps wsFull hlen
+    have h2 := wsumZip_const_one d'.support d'.weights hsimp'.1
+    have h3 := hwsum_eq (fun _ => 1)
+    unfold CceDist.wsum at h3
+    unfold CceDist.totalWeight
+    omega
   let T : Nat := d'.totalWeight
   have hT : 0 < T := hsimp'.2.1
-  have hlen : cert.dist.support.length = d'.weights.length := by
-    rw [← hsupp]; exact hsimp'.1
-  let x : List Rat := d'.weights.map fun (w : Nat) => (w : Rat) / (T : Rat)
+  let x : List Rat := wsFull.map fun (w : Nat) => (w : Rat) / (T : Rat)
   apply hinfeas
   refine ⟨x, ?_⟩
   intro r hrMem
@@ -311,40 +495,42 @@ theorem cceCertWithFarkas_sound {n : Nat} (G : FiniteGame n) (cert : CceCert n)
   rcases hrMem with ((hSimp | hBounds) | hReg) | hWelf
   · rcases hSimp with rfl | rfl
     · apply rat_div_le_of_mul_le _ _ T hT
-      rw [hlen, dot_replicate_const 1 d'.weights]
+      rw [hlen, dot_replicate_const 1 wsFull, htot_eq]
       show 1 * (T : Int) ≤ 1 * (T : Int)
       omega
     · apply rat_div_le_of_mul_le _ _ T hT
-      rw [hlen, dot_replicate_const (-1) d'.weights]
+      rw [hlen, dot_replicate_const (-1) wsFull, htot_eq]
       show (-1 : Int) * (T : Int) ≤ (-1 : Int) * (T : Int)
       omega
   · rcases hBounds with ⟨k, hk, rfl | rfl⟩
     · apply rat_div_le_of_mul_le _ _ T hT
       unfold unitRow
-      rw [hlen, List.range_eq_range', dot_range'_ite 0 1 k d'.weights]
-      have hk' : 0 ≤ k ∧ k < 0 + d'.weights.length := by omega
+      have hlen' : (allProfiles G).length = wsFull.length := hlen
+      rw [hlen', List.range_eq_range', dot_range'_ite 0 1 k wsFull]
+      have hk' : 0 ≤ k ∧ k < 0 + wsFull.length := by omega
       rw [dite_eq_left hk']
       simp only [Nat.sub_zero, Int.one_mul]
-      have hle := getElem_le_sum d'.weights k (by omega)
-      unfold T CceDist.totalWeight
-      omega
+      have hle := getElem_le_sum wsFull k (by omega)
+      rw [htot_eq] at hle
+      exact Int.ofNat_le.mpr hle
     · apply rat_div_le_of_mul_le _ _ T hT
       unfold unitRow
-      rw [hlen, List.range_eq_range', dot_range'_ite 0 (-1) k d'.weights]
-      have hk' : 0 ≤ k ∧ k < 0 + d'.weights.length := by omega
+      have hlen' : (allProfiles G).length = wsFull.length := hlen
+      rw [hlen', List.range_eq_range', dot_range'_ite 0 (-1) k wsFull]
+      have hk' : 0 ≤ k ∧ k < 0 + wsFull.length := by omega
       rw [dite_eq_left hk']
       simp only [Nat.sub_zero]
       omega
   · rcases hReg with ⟨i, _, a', ha', rfl⟩
     apply rat_div_le_of_mul_le _ _ T hT
-    rw [← hsupp, dot_map_eq_wsumZip, wsumZip_sub]
+    rw [dot_map_eq_wsumZip, wsumZip_sub, hwsum_eq, hwsum_eq]
     have hri := hreg' i a' ha'
-    unfold coarseRegret CceDist.wsum at hri
+    unfold coarseRegret at hri
     dsimp only
     omega
   · subst hWelf
     apply rat_div_le_of_mul_le _ _ T hT
-    rw [← hsupp, dot_map_eq_wsumZip, wsumZip_scale]
+    rw [dot_map_eq_wsumZip, wsumZip_scale, hwsum_eq]
     show -(cert.welfareCutDen : Int) * d'.wsum (jointWelfare G) ≤ -cert.welfareCutNum * (T : Int)
     rw [Int.neg_mul, Int.neg_mul]
     dsimp only [T]
@@ -623,19 +809,24 @@ theorem collision_free_profile_accepted :
     checkCceCert threePlayerGame goodCert = true := by
   decide
 
-/-- Honest collision-free profile `(0, 1, 2)` has welfare `30`; supplying valid Farkas multipliers
-(`30` on `simplex_le`, `1` on `welfare_cut`) on `buildCceLp threePlayerGame goodDist 31 1` passes
-`checkCceCertWithFarkas`, certifying that no CCE on this support reaches welfare `≥ 31`. -/
+/-- Honest collision-free profile `(0, 1, 2)` has welfare `30`; supplying valid nonnegative Farkas
+multipliers over ALL `27` action profiles of `threePlayerGame` (`30` on `simplex_le`, `30 - W(s)`
+on each `-x_s ≤ 0` box row, `1` on `welfare_cut`) passes `checkCceCertWithFarkas`, certifying via
+`cceCertWithFarkas_sound` that NO valid CCE distribution on `threePlayerGame` (over ANY support!)
+reaches welfare `≥ 31`. -/
 theorem collision_free_profile_farkas_locked :
     let goodDist : CceDist 3 := ⟨[constProf 0 1 2], [1]⟩
-    let rows := buildCceLp threePlayerGame goodDist 31 1
-    let mults : List Int := 30 :: List.replicate (rows.length - 2) 0 ++ [1]
+    let ps := allProfiles threePlayerGame
+    let rows := buildCceLp threePlayerGame 31 1
+    let boxMults : List Int := ps.flatMap fun s => [0, 30 - jointWelfare threePlayerGame s]
+    let regretCount : Nat := 9
+    let mults : List Int := [30, 0] ++ boxMults ++ List.replicate regretCount 0 ++ [1]
     let lockedCert : CceCert 3 := {
       dist := goodDist, welfareCutNum := 31, welfareCutDen := 1,
       farkasRows := rows, farkasMults := mults
     }
     checkCceCertWithFarkas threePlayerGame lockedCert = true := by
-  decide
+  decide +kernel
 
 /-- **Falsifier (`forged_arbitrary_farkas_row_rejected`)**: supplying an arbitrary trivially
 infeasible Farkas row `[0·x ≤ -1]` with multiplier `[1]` passes bare `checkFarkasUnsat` (`true`),

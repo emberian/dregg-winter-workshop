@@ -1,4 +1,3 @@
-import Dsig.Tooth
 
 /-! A policy occupies one line. The three unary commands take an ASCII identifier.
 The budget command takes a decimal bound followed by the relation identifier. -/
@@ -163,7 +162,7 @@ theorem printPolicy_injective {p q : Policy} (h : printPolicy p = printPolicy q)
   simp only [fields_print, Option.some.injEq] at he
   cases p <;> cases q <;> simp_all [Surface.mapName] <;> first | exact bytes_inj he | exact bytes_inj he.1
 
-#tooth tooth_illformed_token_not_wf :
+theorem falsifier_illformed_token_not_wf :
     Policy.wf (.requireMatch "bad name") = false ∧
     parsePolicy "requireMatch bad name" = .error "expected an ASCII identifier" := ⟨rfl, rfl⟩
 

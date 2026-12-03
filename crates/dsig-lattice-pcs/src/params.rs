@@ -11,7 +11,7 @@ use dsig_field::rng::XofRng;
 
 use crate::outer_lab::{OuterLabCrs, OuterLabPlan, estimate_outer_lab_bytes};
 use crate::ring71::{
-    CHAL71_L1, DEG71, IDX71, RING71_WIRE_BYTES, Ring71Coeff, Ring71Ntt, exact_decomp_params,
+    CHAL71_OP2_CEIL, DEG71, IDX71, RING71_WIRE_BYTES, Ring71Coeff, Ring71Ntt, exact_decomp_params,
     sis_rank_ring71,
 };
 use crate::jl::{ceil_sqrt, jl_proven_sq};
@@ -275,8 +275,9 @@ impl AkitaShape {
             // Binding of `B` and `B_v`: two openings differ by `<= 2 * b_ext`.
             let beta_b = b_ext.checked_mul(2)?;
             beta_b_sq = beta_b.checked_mul(beta_b)?;
-            // Two-transcript relaxed binding of `A`: `delta_k' f_k - delta_k f_k'` has norm `<= 8 * L * b_ext`.
-            let beta_a = b_ext.checked_mul(8 * CHAL71_L1 as u128)?;
+            // Two-transcript relaxed binding of `A` in `Z[X] / Phi_71(X)`:
+            // `delta_k' f_k - delta_k f_k'` has norm `<= 8 * CHAL71_OP2_CEIL * b_ext`.
+            let beta_a = b_ext.checked_mul(8 * CHAL71_OP2_CEIL as u128)?;
             beta_a_sq = beta_a.checked_mul(beta_a)?;
             if beta_b_sq >= MAX_BETA_SQ || beta_a_sq >= MAX_BETA_SQ {
                 return None;

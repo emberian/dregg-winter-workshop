@@ -17,7 +17,7 @@ structural recursion) and `lowerTop_sound`: for `lowerTop r bits = .ok c`, every
 `c.net.Holds v`, its zero-check outputs at `0` and public inputs `xs` with `PubOk` (a word input below its
 declared width; implied by `check_public`) carries `Region.eval r xs` on the region
 outputs, and a word output below `2^width` of its static width. The assignment's values are the
-witness the theorem names: the outputs are read off it. Tooth `tooth_lowered_sub_is_ranged`.
+witness the theorem names: the outputs are read off it. Falsifier `falsifier_lowered_sub_is_ranged`.
 
 The statement is about `c.net`; `WeldCheck.lean` carries it to `c.hg`, the shared-table CSR
 circuit the prover runs on (`hg_holds_iff`, `lowerChecked_sound`), behind the mirror of
@@ -1633,7 +1633,7 @@ theorem lowerTop_sound (r : Region) (bits : List Nat) (c : RegionCircuit) (h : l
     · exact hR.2 b hb
     · cases hb
 
-/-! ## Tooth
+/-! ## Falsifier
 
 The lowered `a - b` on 3-bit words: the honest witness for `5 - 3` is accepted with output `2`;
 for `3 - 5` (which wraps in `Region.eval`) the only field solution of `x = y + r` is
@@ -1654,7 +1654,7 @@ def subWeak (st : LSt) : LSt :=
   let s3 := subW 0 s2.1 s2.2
   zeroW s3.1 none s3.2
 
-#tooth tooth_lowered_sub_is_ranged :
+theorem falsifier_lowered_sub_is_ranged :
     satB rSubSt (fill rSubSt (vals [(0, 5), (1, 3), (2, 2), (4, 250)])) = true ∧
     (fill rSubSt (vals [(0, 5), (1, 3), (2, 2), (4, 250)]) 3).val = 2 ∧
     satB (subWeak (emptySt 2)) (fill (subWeak (emptySt 2)) (vals [(0, 3), (1, 5), (2, 2287828610704211967)])) = true ∧

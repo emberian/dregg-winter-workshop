@@ -2,7 +2,7 @@
 //!
 //! `tests/kat/hypergraph_kat.txt` holds, for every fixture of the pinned bundle, inputs and the
 //! outputs of the Lean evaluator `Dsig.Hypergraph.Hg.eval`; the Rust evaluator must agree on every
-//! one. The teeth check that the pin, the canonical form, the structural checks and the KAT each
+//! one. The falsifiers check that the pin, the canonical form, the structural checks and the KAT each
 //! reject what they exist to reject. (The Lean generators of `Dsig.Hypergraph.Fixtures` were
 //! checked equal to the Rust builders they replace, byte for byte, before those were deleted.)
 

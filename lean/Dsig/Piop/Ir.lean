@@ -6,12 +6,12 @@ Enforces the non-negotiable certificate and arithmetization laws on top of `Dsig
    Static public lookup tables carry an explicit prover-supplied multiplicity vector `mult[row]`
    (`∑_queries 1/(γ - q_i) = ∑_table mult[r]/(γ - t_r)` in cleared polynomial form), discharging
    arbitrary transition reuse on unbounded-length traces (`shapeB_staticLookup_sound` &
-   `shapeB_staticLookup_complete`, plus `#tooth` `tooth_shapeA_unit_capacity_blocks_reuse`).
+   `shapeB_staticLookup_complete`, plus `theorem` `falsifier_shapeA_unit_capacity_blocks_reuse`).
 2. **Law `L0` + Wide-Anchor & Caller-VK Binding (`splice_fails_bound` + `Wound #22`)**:
    Every top-level verifier takes caller-supplied `expectedVk : WideAnchor` (never read from the
    proof envelope) and full-width 400-bit / multi-limb `expectedCommit : WideAnchor` (never
-   projected to lane 0), with `splice_fails_bound`, `tooth_unbound_splice_succeeds`,
-   `tooth_self_anchored_vk_forged`, and `tooth_narrow_lane0_conflates`.
+   projected to lane 0), with `splice_fails_bound`, `falsifier_unbound_splice_succeeds`,
+   `falsifier_self_anchored_vk_forged`, and `falsifier_narrow_lane0_conflates`.
 3. **Generic Step/Rewrite Bridge (`chainCert_iff_reflTransGen`)**:
    Constructive 15-line equivalence `ChainCert R start goal ↔ ReflTransGen R start goal` unifying
    `leanSPHINCS` Winternitz / Merkle DAG rewrites, hypergraph reductions, and transition runs.
@@ -93,10 +93,10 @@ def legacyUnitCapacityCheck (tbl : StaticLookupTable) (mult : List Nat) (queries
   mult.all (fun m => decide (m ≤ 1)) &&
   decide (clearedLogUpIdentity tbl.entries mult queries γ)
 
-/-- `#tooth` demonstrating why `Shape B` is required over `Shape A`:
+/-- `theorem` demonstrating why `Shape B` is required over `Shape A`:
     When a valid word reuses transition `t_0` twice (`queries = [t_0, t_0]`), `Shape B` accepts at
     every challenge `γ`, while unit-capacity `Shape A` rejects EVERY multiplicity assignment `mult ≤ 1`! -/
-theorem tooth_shapeA_unit_capacity_blocks_reuse :
+theorem falsifier_shapeA_unit_capacity_blocks_reuse :
     let tbl : StaticLookupTable := ⟨0, "dfa_trans", [Fp61.ofNat 5, Fp61.ofNat 9]⟩
     let reusedQueries : List Fp61 := [Fp61.ofNat 5, Fp61.ofNat 5]
     (∀ γ : Fp61, checkShapeBAt tbl (computeShapeBMult tbl reusedQueries) reusedQueries γ = true) ∧
@@ -528,9 +528,9 @@ def brokenUnboundVerify {P W : Type}
   (env.envelopeCommit == expectedCommit) &&
   checkRel expectedVk expectedCommit env.witness
 
-/-- `#tooth` (`Law L0`): `brokenUnboundVerify` accepts a spliced malicious payload `999` using an
+/-- `theorem` (`Law L0`): `brokenUnboundVerify` accepts a spliced malicious payload `999` using an
     honest envelope for payload `1`, whereas `verifyBoundEnvelope` rejects it! -/
-theorem tooth_unbound_splice_succeeds :
+theorem falsifier_unbound_splice_succeeds :
     let vk : WideAnchor := ⟨[11, 22, 33, 44, 55, 66, 77]⟩
     let commitFn : UInt64 → WideAnchor := fun p => ⟨[p, 1, 2, 3, 4, 5, 6]⟩
     let cGood := commitFn 1
@@ -549,9 +549,9 @@ def brokenSelfAnchoredVkVerify {P W : Type}
   (commitFn payload == expectedCommit) &&
   checkRel env.envelopeVk expectedCommit env.witness
 
-/-- `#tooth` (`Wound #22b`): `brokenSelfAnchoredVkVerify` accepts a foreign circuit `foreignVk ≠ expectedVk`,
+/-- `theorem` (`Wound #22b`): `brokenSelfAnchoredVkVerify` accepts a foreign circuit `foreignVk ≠ expectedVk`,
     whereas `verifyBoundEnvelope` rejects it! -/
-theorem tooth_self_anchored_vk_forged :
+theorem falsifier_self_anchored_vk_forged :
     let expectedVk : WideAnchor := ⟨[101, 102, 103, 104, 105, 106, 107]⟩
     let foreignVk : WideAnchor := ⟨[666, 666, 666, 666, 666, 666, 666]⟩
     let commitFn : UInt64 → WideAnchor := fun p => ⟨[p, 9, 9, 9, 9, 9, 9]⟩
@@ -572,9 +572,9 @@ def brokenLane0Verify {P W : Type}
   ((commitFn payload).lanes[0]? == expectedCommit.lanes[0]?) &&
   checkRel expectedVk env.envelopeCommit env.witness
 
-/-- `#tooth` (`Wound #22a`): `brokenLane0Verify` conflates two distinct 400-bit anchors that agree on
+/-- `theorem` (`Wound #22a`): `brokenLane0Verify` conflates two distinct 400-bit anchors that agree on
     lane `0` (`[7, 1, ...]` vs `[7, 999, ...]`), whereas `verifyBoundEnvelope` rejects the forgery! -/
-theorem tooth_narrow_lane0_conflates :
+theorem falsifier_narrow_lane0_conflates :
     let vk : WideAnchor := ⟨[1, 2, 3, 4, 5, 6, 7]⟩
     let expectedCommit : WideAnchor := ⟨[7, 1, 0, 0, 0, 0, 0]⟩
     let forgedCommit : WideAnchor := ⟨[7, 999, 0, 0, 0, 0, 0]⟩
@@ -640,8 +640,8 @@ theorem chainCert_iff_reflTransGen {α : Type} [DecidableEq α]
       ReflTransGen (fun x y => stepOk x y = true) start goal :=
   ⟨fun ⟨_, h⟩ => checkStepChain_sound h, checkStepChain_complete⟩
 
-/-- `#tooth`: A rewrite chain with an invalid intermediate step is rejected! -/
-theorem tooth_broken_chain_step_rejected :
+/-- `theorem`: A rewrite chain with an invalid intermediate step is rejected! -/
+theorem falsifier_broken_chain_step_rejected :
     let stepOk := fun (x y : Nat) => decide (y = x + 1)
     checkStepChain stepOk 0 3 [1, 99, 3] = false := by
   decide

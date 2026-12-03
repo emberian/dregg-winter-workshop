@@ -10,7 +10,6 @@ import Dsig.Emit.Pass
 import Dsig.Emit.Dcbor
 import Dsig.Emit.DcborEmit
 import Dsig.DarkCoord.ClearingR1csEmit
-import Dsig.Tooth
 
 /-! # `Dsig.Compiler.MultiBackendPiop` — Cost-Guided Multi-Backend `~>PIOP` Lowering, `Row-SIS`, `Shout` Crossover & Prony $2m$ Syndromes
 
@@ -21,10 +20,10 @@ Unifies `RvsdgRegion` compilation across all four arithmetization backends and f
      one-hot indicator read-checking soundness (`shoutOneHotRead_sound`) over `Fp61`!
 3. **Prony / Ben-Or–Tiwari $2m$ Power-Sum Syndromes (`prony_2m_syndromes_injective`)**:
    - Constructive Vandermonde-free Lagrange-annihilator proof that $2m$ power-sum syndromes uniquely
-     determine any $m$-sparse witness over `Fp61`, plus `#tooth tooth_prony_2m_minus_1_collides`.
+     determine any $m$-sparse witness over `Fp61`, plus `falsifier theorem falsifier_prony_2m_minus_1_collides`.
 4. **Pay-Per-Bit Transpose-Dual `Row-SIS` Inner Ajtai Tier (`rowSis_no_wraparound_sound`)**:
    - Verifies `{0, 1}` zero-mul addition-only commitment + paired `b * (1 - b) = 0` booleanity
-     zerocheck (`#tooth tooth_rowsis_norm_alone_admits_nonbinary`) and 4-digit signed base-$2^{16}$
+     zerocheck (`falsifier theorem falsifier_rowsis_norm_alone_admits_nonbinary`) and 4-digit signed base-$2^{16}$
      no-wraparound bound (`1024 * 2^30 = 2^40 < (p61 - 1) / 2`), honestly accounting for `O(m)`
      inner-Ajtai opening size without an outer `LaBRADOR`/`Akita` compressor.
 5. **Rich `~>PIOP` Family Lowerings (`DFA`/`DetVpa`/`TreeAut`, `Kripke` ATL, `SCC-Stratified Datalog`, `DPO`/`InteractionNet`)**:
@@ -316,11 +315,11 @@ theorem prony_2m_syndromes_zero_sound (m : Nat) (poles : List Fp61) (delta : Fp6
     charPoly_eval_ne_zero_of_not_mem (List.nodup_cons.mp ((perm_extract hp).nodup_iff.mp hNd)).1
   exact (LawfulIntegralDomain.mul_eq_zero _ _ hWZero).resolve_right hBNz
 
-/-- `#tooth` (`tooth_prony_2m_minus_1_collides`):
+/-- `theorem` (`falsifier_prony_2m_minus_1_collides`):
     Checking only $2m - 1$ syndromes ($m = 1 \implies 2m - 1 = 1$ syndrome $t = 0$) fails to bind
     a 1-sparse location (`[(1, 5)]` vs `[(2, 5)]` collide on $S_0 = 5$), whereas $2m = 2$ syndromes
     ($S_0, S_1$) distinguish them (`S_1 = 5` vs `S_1 = 10`)! -/
-#tooth tooth_prony_2m_minus_1_collides :
+theorem falsifier_prony_2m_minus_1_collides :
     let u : List (Fp61 × Fp61) := [(Fp61.ofNat 1, Fp61.ofNat 5)]
     let v : List (Fp61 × Fp61) := [(Fp61.ofNat 2, Fp61.ofNat 5)]
     powerSyndrome u 0 = powerSyndrome v 0 ∧
@@ -336,7 +335,7 @@ Models the exact arithmetic invariants of an inner-Ajtai Pay-Per-Bit Transpose-D
    `2 * |w_j| ≤ 2 * (1024 * 2^15 * 2^15) = 2^41 < p61`, guaranteeing **zero `mod p61` wraparound**!
    (A raw inner-Ajtai opening sends `O(m) = O(√N)` folded elements
    unless paired with an outer `LaBRADOR`/`Akita` norm-and-dot-product compressor.)
-2. **Mandatory `{0, 1}` Booleanity Pairing (`#tooth tooth_rowsis_norm_alone_admits_nonbinary`)**:
+2. **Mandatory `{0, 1}` Booleanity Pairing (`falsifier theorem falsifier_rowsis_norm_alone_admits_nonbinary`)**:
    Norm bound `|w_j| ≤ 1024 * 2^15` alone admits small non-binary integers (`2`, `-1`); pairing
    `Row-SIS` with the `b * (b - 1) = 0` zerocheck rejects every value outside `{0, 1}`! -/
 
@@ -352,10 +351,10 @@ theorem rowSis_no_wraparound_bound :
     2 * rowSisGeneralNormBound < p61 ∧ 2 * rowSisBinaryNormBound < p61 := by
   decide
 
-/-- `#tooth` (`tooth_rowsis_norm_alone_admits_nonbinary`):
+/-- `theorem` (`falsifier_rowsis_norm_alone_admits_nonbinary`):
     A malicious prover committing integer `2` passes `rowSisBinaryNormBound` (`2 ≤ 2^25`),
     whereas the paired `b * (b - 1) = 0` booleanity zerocheck rejects `2` over `Fp61`! -/
-#tooth tooth_rowsis_norm_alone_admits_nonbinary :
+theorem falsifier_rowsis_norm_alone_admits_nonbinary :
     let badEntry : Nat := 2
     let badFp : Fp61 := Fp61.ofNat badEntry
     decide (badEntry ≤ rowSisBinaryNormBound) = true ∧
@@ -1776,60 +1775,60 @@ theorem loadPinnedSparseCcs_wrong_pin {pin : String} {bs : List UInt8}
     loadPinnedSparseCcs pin bs = none := by
   simp [loadPinnedSparseCcs, h]
 
-/-! ### `#tooth` refutations -/
+/-! ### `theorem` refutations -/
 
 /-- One-row tape `w0 · w1 = w2`. -/
-def ccsToothTape : R1csTape :=
+def ccsFalsifierTape : R1csTape :=
   { numTicks := 0, numOrders := 0, baseIds := [0, 1], numWires := 3, wireDepth := [0, 0, 1]
     muls := [⟨2, R1csLin.wire 0, R1csLin.wire 1, 1⟩]
     rows := [⟨R1csLin.wire 0, R1csLin.wire 1, R1csLin.wire 2⟩] }
 
 /-- `w0 = 0`, `w1 = 5`, `w2 = 7`: violates `w0 · w1 = w2`. -/
-def ccsToothBadAssignment : Nat → Fp61 :=
+def ccsFalsifierBadAssignment : Nat → Fp61 :=
   fun k => if k = 0 then Fp61.ofNat 0 else if k = 1 then Fp61.ofNat 5 else Fp61.ofNat 7
 
 /-- `w0 = 3`, `w1 = 5`, `w2 = 15`. -/
-def ccsToothGoodAssignment : Nat → Fp61 :=
+def ccsFalsifierGoodAssignment : Nat → Fp61 :=
   fun k => if k = 0 then Fp61.ofNat 3 else if k = 1 then Fp61.ofNat 5 else Fp61.ofNat 15
 
-/-- `#tooth` (`tooth_ccs_dropped_c_multiset_accepts_invalid`): dropping the `-1 · {2}` multiset
+/-- `theorem` (`falsifier_ccs_dropped_c_multiset_accepts_invalid`): dropping the `-1 · {2}` multiset
     from `r1csToCcs` leaves `M_0 z ∘ M_1 z = 0`, which accepts `0 · 5 = 7`; the compiled CCS and
     the tape's own evaluator both reject it, and the compiled CCS accepts `3 · 5 = 15`. -/
-#tooth tooth_ccs_dropped_c_multiset_accepts_invalid :
-    ({ r1csToCcs ccsToothTape with terms := [(1, [0, 1])] } : SparseCcsSpec).satBool
-      ccsToothBadAssignment = true ∧
-    (r1csToCcs ccsToothTape).satBool ccsToothBadAssignment = false ∧
-    evalR1csTape ccsToothTape ccsToothBadAssignment = false ∧
-    (r1csToCcs ccsToothTape).satBool ccsToothGoodAssignment = true := by
+theorem falsifier_ccs_dropped_c_multiset_accepts_invalid :
+    ({ r1csToCcs ccsFalsifierTape with terms := [(1, [0, 1])] } : SparseCcsSpec).satBool
+      ccsFalsifierBadAssignment = true ∧
+    (r1csToCcs ccsFalsifierTape).satBool ccsFalsifierBadAssignment = false ∧
+    evalR1csTape ccsFalsifierTape ccsFalsifierBadAssignment = false ∧
+    (r1csToCcs ccsFalsifierTape).satBool ccsFalsifierGoodAssignment = true := by
   decide
 
 /-- One `Mul` edge `[w0, w1] -> [w2]` with inputs `w0, w1` and output `w2`. -/
-def hgToothGraph : HgGraph :=
+def hgFalsifierGraph : HgGraph :=
   { wires := [.field, .field, .field], ops := [.mul]
     sOffsets := [0, 2], sWires := [0, 1], tOffsets := [0, 1], tWires := [2]
     inputs := [0, 1], outputs := [2], params := [] }
 
-/-- `hgToothGraph` with the second source of its edge retargeted from wire `1` to wire `0`. -/
-def hgToothMutant : HgGraph := { hgToothGraph with sWires := [0, 0] }
+/-- `hgFalsifierGraph` with the second source of its edge retargeted from wire `1` to wire `0`. -/
+def hgFalsifierMutant : HgGraph := { hgFalsifierGraph with sWires := [0, 0] }
 
 /-- `w0 = 3`, `w1 = 5`, `w2 = 9`: the output is `w0 · w0`, not `w0 · w1`. -/
-def hgToothBadWitness : Nat → Fp61 :=
+def hgFalsifierBadWitness : Nat → Fp61 :=
   fun k => if k = 0 then Fp61.ofNat 3 else if k = 1 then Fp61.ofNat 5 else Fp61.ofNat 9
 
-/-- `#tooth` (`tooth_hypergraph_retargeted_edge_accepts_wrong_output`): the compilation of the
+/-- `theorem` (`falsifier_hypergraph_retargeted_edge_accepts_wrong_output`): the compilation of the
     retargeted graph accepts output `9` on inputs `3, 5`; the compilation of the real graph accepts
     output `15` and rejects every witness with those inputs and output `9`. -/
-#tooth tooth_hypergraph_retargeted_edge_accepts_wrong_output :
-    (∃ sM, hypergraphOpsToCcs hgToothMutant = some sM ∧ sM.satBool hgToothBadWitness = true) ∧
-    (∃ sR, hypergraphOpsToCcs hgToothGraph = some sR ∧
-      sR.satBool ccsToothGoodAssignment = true ∧
+theorem falsifier_hypergraph_retargeted_edge_accepts_wrong_output :
+    (∃ sM, hypergraphOpsToCcs hgFalsifierMutant = some sM ∧ sM.satBool hgFalsifierBadWitness = true) ∧
+    (∃ sR, hypergraphOpsToCcs hgFalsifierGraph = some sR ∧
+      sR.satBool ccsFalsifierGoodAssignment = true ∧
       ∀ w : Nat → Fp61, w 0 = Fp61.ofNat 3 → w 1 = Fp61.ofNat 5 → w 2 = Fp61.ofNat 9 →
         ¬ sR.Sat w) :=
-  ⟨⟨_, hypergraphOpsToCcs_eq_some hgToothMutant (by decide), by decide⟩,
-   ⟨_, hypergraphOpsToCcs_eq_some hgToothGraph (by decide), by decide, fun w h0 h1 h2 hSat => by
+  ⟨⟨_, hypergraphOpsToCcs_eq_some hgFalsifierMutant (by decide), by decide⟩,
+   ⟨_, hypergraphOpsToCcs_eq_some hgFalsifierGraph (by decide), by decide, fun w h0 h1 h2 hSat => by
       have h : w 2 = mul (w 0) (w 1) :=
-        hypergraphOpsToCcs_sound hgToothGraph _ w
-          (hypergraphOpsToCcs_eq_some hgToothGraph (by decide)) hSat 0 .mul rfl 0 (by decide)
+        hypergraphOpsToCcs_sound hgFalsifierGraph _ w
+          (hypergraphOpsToCcs_eq_some hgFalsifierGraph (by decide)) hSat 0 .mul rfl 0 (by decide)
       rw [h0, h1, h2] at h
       exact absurd h (by decide)⟩⟩
 
@@ -1864,27 +1863,27 @@ theorem hypergraphOpsToCcs_all_ops_instance :
   ⟨_, hypergraphOpsToCcs_eq_some hgAllOpsGraph (by decide), by decide, by decide⟩
 
 set_option maxRecDepth 200000 in
-/-- `#tooth` (`tooth_sparse_ccs_tampered_or_wrong_pin_rejected`): the emitted bytes of
-    `r1csToCcs ccsToothTape` load under their pin. Changing byte `0` (the map head `0xa7`) to
+/-- `theorem` (`falsifier_sparse_ccs_tampered_or_wrong_pin_rejected`): the emitted bytes of
+    `r1csToCcs ccsFalsifierTape` load under their pin. Changing byte `0` (the map head `0xa7`) to
     `0xa6` is rejected under every pin. Changing byte `25` (the constant `1` of the multiset
     `{0, 1}`) to `2` gives the canonical encoding of a different spec, and the loader rejects it
     under the emitted pin. -/
-#tooth tooth_sparse_ccs_tampered_or_wrong_pin_rejected :
-    loadPinnedSparseCcs (sparseCcsCborBytesAndPin (r1csToCcs ccsToothTape)).2
-        (encodeSparseCcsBytes (r1csToCcs ccsToothTape)) = some (r1csToCcs ccsToothTape) ∧
+theorem falsifier_sparse_ccs_tampered_or_wrong_pin_rejected :
+    loadPinnedSparseCcs (sparseCcsCborBytesAndPin (r1csToCcs ccsFalsifierTape)).2
+        (encodeSparseCcsBytes (r1csToCcs ccsFalsifierTape)) = some (r1csToCcs ccsFalsifierTape) ∧
     (∀ pin : String,
-      loadPinnedSparseCcs pin ((encodeSparseCcsBytes (r1csToCcs ccsToothTape)).set 0 0xa6) =
+      loadPinnedSparseCcs pin ((encodeSparseCcsBytes (r1csToCcs ccsFalsifierTape)).set 0 0xa6) =
         none) ∧
-    decodeSparseCcsBytes ((encodeSparseCcsBytes (r1csToCcs ccsToothTape)).set 25 0x02) =
-      some { r1csToCcs ccsToothTape with terms := [(2, [0, 1]), (p61 - 1, [2])] } ∧
-    loadPinnedSparseCcs (sparseCcsCborBytesAndPin (r1csToCcs ccsToothTape)).2
-        ((encodeSparseCcsBytes (r1csToCcs ccsToothTape)).set 25 0x02) = none := by
+    decodeSparseCcsBytes ((encodeSparseCcsBytes (r1csToCcs ccsFalsifierTape)).set 25 0x02) =
+      some { r1csToCcs ccsFalsifierTape with terms := [(2, [0, 1]), (p61 - 1, [2])] } ∧
+    loadPinnedSparseCcs (sparseCcsCborBytesAndPin (r1csToCcs ccsFalsifierTape)).2
+        ((encodeSparseCcsBytes (r1csToCcs ccsFalsifierTape)).set 25 0x02) = none := by
   refine ⟨?_, ?_, by decide, loadPinnedSparseCcs_wrong_pin (by decide)⟩
-  · have h := loadPinnedSparseCcs_roundtrip (r1csToCcs ccsToothTape) (by decide)
+  · have h := loadPinnedSparseCcs_roundtrip (r1csToCcs ccsFalsifierTape) (by decide)
     rwa [sparseCcsCborBytesAndPin_bytes] at h
   · intro pin
     have hDec : decodeSparseCcsBytes
-        ((encodeSparseCcsBytes (r1csToCcs ccsToothTape)).set 0 0xa6) = none := by decide
+        ((encodeSparseCcsBytes (r1csToCcs ccsFalsifierTape)).set 0 0xa6) = none := by decide
     simp [loadPinnedSparseCcs, hDec]
 
 end Dsig.Compiler

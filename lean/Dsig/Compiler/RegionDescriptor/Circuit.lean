@@ -1,4 +1,3 @@
-import Dsig.Tooth
 
 /-! # `Dsig.Compiler.RegionDescriptor.Circuit` — boolean gate circuits
 

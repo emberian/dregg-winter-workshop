@@ -95,7 +95,7 @@ impl Device {
         let blocks = count.div_ceil(64);
         let layers = rounds + 1;
         let need_bytes = (blocks * layers * STATE_BITS * 8) as u64;
-        if trace.buffer.capacity() < need_bytes {
+        if trace.buffer.size() < need_bytes {
             trace.buffer = self.buffer(need_bytes)?;
         }
         trace.count = count;

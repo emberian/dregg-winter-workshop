@@ -23,6 +23,7 @@ pub struct Role<L> {
     links: L,
     tapes: [crate::circuit::RandTape; 2],
     failed: bool,
+    deviated: bool,
     gates: u64,
     /// Chain over the components received in completions, and over the own component.
     views: (Chain, Chain),
@@ -134,7 +135,7 @@ impl Physical for Replicated {
         self.status()?;
         let v = crate::active::open(self, ws);
         self.compare_views()?;
-        Ok(v)
+        v
     }
     fn coin_fp(&mut self) -> Shares<Fp> {
         Shares(array::from_fn(|i| self.tapes[i].fp()))
@@ -170,7 +171,7 @@ impl Physical for Replicated {
         self.status()?;
         let v = crate::active::open(self, xs);
         self.compare_views()?;
-        Ok(v)
+        v
     }
     fn count(&self) -> u64 {
         self.gates
@@ -200,6 +201,7 @@ impl<L: Channels> Role<L> {
             links,
             tapes,
             failed: false,
+            deviated: false,
             gates: 0,
             views: Default::default(),
         })
@@ -531,7 +533,7 @@ impl<L: Channels> Physical for Role<L> {
         self.status()?;
         let v = crate::active::open(self, ws);
         self.compare_views()?;
-        Ok(v)
+        v
     }
     fn coin_fp(&mut self) -> Shares<Fp> {
         let mut w = Shares::default();
@@ -560,8 +562,14 @@ impl<L: Channels> Physical for Role<L> {
             .zip(recv)
             .map(|(si, rj)| {
                 let mut w = Shares::default();
-                w.0[i] = Fp::new(si % P);
-                w.0[j] = Fp::new(rj % P);
+                w.0[i] = Fp::from_canonical(si).unwrap_or_else(|| {
+                    self.deviated = true;
+                    Fp::ZERO
+                });
+                w.0[j] = Fp::from_canonical(rj).unwrap_or_else(|| {
+                    self.deviated = true;
+                    Fp::ZERO
+                });
                 w
             })
             .collect()
@@ -570,7 +578,7 @@ impl<L: Channels> Physical for Role<L> {
         self.status()?;
         let v = crate::active::open(self, xs);
         self.compare_views()?;
-        Ok(v)
+        v
     }
     fn count(&self) -> u64 {
         self.gates
@@ -578,6 +586,8 @@ impl<L: Channels> Physical for Role<L> {
     fn status(&self) -> Result<(), Error> {
         if self.failed {
             Err(Error::Channel)
+        } else if self.deviated {
+            Err(Error::Deviation)
         } else {
             Ok(())
         }

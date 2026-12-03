@@ -35,8 +35,8 @@ which `Consistent` constrains by the sumcheck relations for a claim and a final 
   field, at most `n q^{n-1}` contain a zero, so the hypotheses fail with probability at most
   `n / q` (`q = 2^320` for `BinExt`).
 
-Teeth: `tooth_zero_challenge_unmasks` (with `r_0 = 0` every coefficient but the linear one of
-every round `k ≥ 1` is the witness's, whatever the mask) and `tooth_libra_mask_vanishes_char2` (Libra's
+Falsifiers: `falsifier_zero_challenge_unmasks` (with `r_0 = 0` every coefficient but the linear one of
+every round `k ≥ 1` is the witness's, whatever the mask) and `falsifier_libra_mask_vanishes_char2` (Libra's
 sum-of-univariates round polynomial, `HalfDimRingSwitch.LibraMask.roundPoly`, equals the witness
 round polynomial in every coefficient of degree `≥ 1` once `2 = 0` and a variable remains).
 
@@ -399,7 +399,7 @@ theorem char2_masked_sumcheck_simulator_bijection (h2 : (2 : F) = 0) (hrho : rho
 
 end Shift
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 theorem pre_zero_of_first (r : Nat → F) (hr : r 0 = 0) : ∀ k, 1 ≤ k → pre r k = 0
   | 0, h => absurd h (by decide)
@@ -408,10 +408,10 @@ theorem pre_zero_of_first (r : Nat → F) (hr : r 0 = 0) : ∀ k, 1 ≤ k → pr
       have ih := pre_zero_of_first r hr (k + 1) (by omega)
       simp only [pre] at ih ⊢; rw [ih]; grind
 
-/-- #tooth (the nonzero-challenge hypothesis is needed): with `r_0 = 0`, `P_k = 0` for every
+/-- falsifier theorem (the nonzero-challenge hypothesis is needed): with `r_0 = 0`, `P_k = 0` for every
 `k ≥ 1`, and every coefficient of every later round other than the linear one is the witness's
 own, for every mask and every `ρ`. -/
-#tooth tooth_zero_challenge_unmasks :
+theorem falsifier_zero_challenge_unmasks :
     ∀ {F : Type} [CommRing F] (n : Nat) (deg : Nat → Nat) (r : Nat → F) (rho : F)
       (W G : Nat → Nat → F), r 0 = 0 → ∀ k c, 1 ≤ k → c ≠ 1 → roundCoeff n deg r rho W G k c = W k c := by
   intro F _ n deg r rho W G hr k c hk hc
@@ -420,10 +420,10 @@ own, for every mask and every `ρ`. -/
   simp only [hc, ite_false, hp]
   grind
 
-/-- #tooth (Libra's additive mask fails in characteristic 2): the round polynomial of
+/-- falsifier theorem (Libra's additive mask fails in characteristic 2): the round polynomial of
 `HalfDimRingSwitch.LibraMask.roundPoly` agrees with the witness round polynomial in every
 coefficient of degree `≥ 1` whenever a variable remains after the round (`j ≥ 1`) and `2 = 0`. -/
-#tooth tooth_libra_mask_vanishes_char2 :
+theorem falsifier_libra_mask_vanishes_char2 :
     ∀ {F : Type} [CommRing F] {d : Nat}, (2 : F) = 0 → ∀ (m : Nat) (rho : F) (r : Nat → F)
       (W G : Nat → HalfDimRingSwitch.LibraMask.Poly F d) (j : Nat), 1 ≤ j →
       ∀ c : Fin (d + 1), c.val ≠ 0 → HalfDimRingSwitch.LibraMask.roundPoly m rho r W G j c = W j c := by

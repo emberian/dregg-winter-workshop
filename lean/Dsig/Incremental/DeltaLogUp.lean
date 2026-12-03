@@ -301,7 +301,7 @@ theorem deltaTick_ideal_sound {hash : Hash}
 
 /-- A valid opening for the left leaf cannot authorize a change on the right
 or substitute a different claimed final root. -/
-theorem tooth_tick_wrong_key_or_root_rejected :
+theorem falsifier_tick_wrong_key_or_root_rejected :
     let hash : Hash := fun n => match n with
       | .leaf v => ⟨[0,v.val.toUInt64]⟩
       | .fork l r => ⟨1 :: l.lanes ++ r.lanes⟩
@@ -314,7 +314,7 @@ theorem tooth_tick_wrong_key_or_root_rejected :
     checkTick hash (root hash t) final [⟨.push true .tip,1⟩] [row] = false := by decide
 
 /-- A second removal cannot reuse zero as its output or wrap to p-1. -/
-theorem tooth_double_remove_underflow_rejected :
+theorem falsifier_double_remove_underflow_rejected :
     let hash : Hash := fun n => match n with
       | .leaf v => ⟨[v.val.toUInt64]⟩
       | .fork l r => ⟨l.lanes ++ r.lanes⟩

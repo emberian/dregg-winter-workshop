@@ -1,5 +1,4 @@
 import Dsig.Hypergraph.Terms
-import Dsig.Tooth
 
 /-! # `Dsig.Hypergraph.WeldGadgets`: the word gadgets of the Pancake/Catena weld, with soundness
 
@@ -32,11 +31,11 @@ Facts (each for an assignment `v` with `Sat st' v`, `On v act`, `Inv` on the sta
   `And` and `2^(max bx by)` otherwise. The bit-level identity is `bsum_bitwise`: the sum
   `Σ 2^i f(x_i, y_i)` over enough bits is the bitwise operation.
 
-Teeth (`decide +kernel` on concrete states): `tooth_range_top_limb` (a 4-bit check without the
-shifted top-limb read accepts the limb `16`; the real one rejects it), `tooth_ltu_boolean`
+Falsifiers (`decide +kernel` on concrete states): `falsifier_range_top_limb` (a 4-bit check without the
+shifted top-limb read accepts the limb `16`; the real one rejects it), `falsifier_ltu_boolean`
 (without booleanity `c = 2` with gap `1` solves the comparison identity at `0 < 1`),
-`tooth_divrem_remainder` (without `d - 1 = r + g`, `7 = 2 * 2 + 3` passes with `r = 3 ≥ d`),
-`tooth_bits_recomposition` (without the recomposition check the bits `(0, 1)` pass for `x = 1`).
+`falsifier_divrem_remainder` (without `d - 1 = r + g`, `7 = 2 * 2 + 3` passes with `r = 3 ≥ d`),
+`falsifier_bits_recomposition` (without the recomposition check the bits `(0, 1)` pass for `x = 1`).
 
 The algebra goes through `iv`, a field element's value as an integer: every gadget identity is
 an integer polynomial in values `< 2^59` whose magnitude is below `p`, so it holds in `F_p` iff it
@@ -1751,9 +1750,9 @@ theorem bitwiseW_sound (op : BitOp) (x bx y by_ : Nat) (act : Option Nat) (st : 
     exact Nat.xor_lt_two_pow (Nat.lt_of_lt_of_le hx (Nat.pow_le_pow_right (by decide) (by omega)))
       (Nat.lt_of_lt_of_le hy (Nat.pow_le_pow_right (by decide) (by omega)))
 
-/-! ## Teeth
+/-! ## Falsifiers
 
-Each tooth runs a gadget from a concrete state, fills the wires by evaluating its edges from a
+Each falsifier runs a gadget from a concrete state, fills the wires by evaluating its edges from a
 chosen witness (`fill`), and checks satisfaction with `satB` (`satB_iff`: it decides `Sat`). A
 forged witness that a weakened gadget accepts, breaking the gadget's fact, is rejected by the
 real one; the honest witness is accepted. -/
@@ -1791,7 +1790,7 @@ would be: the limb `16` passes it. -/
 def rangeWeak (st : LSt) : Nat × LSt := lookupW st
 
 -- `allocRanged 4`: wire 0 the limb index, 1 the limb, 2 the shifted index, 3 the shifted limb.
-#tooth tooth_range_top_limb :
+theorem falsifier_range_top_limb :
     satB (allocRanged 4 none (emptySt 0)).2 (fill (allocRanged 4 none (emptySt 0)).2 (vals [(0, 15), (2, 255)])) = true ∧
     satB (rangeWeak (emptySt 0)).2 (fill (rangeWeak (emptySt 0)).2 (vals [(0, 16)])) = true ∧
     (fill (rangeWeak (emptySt 0)).2 (vals [(0, 16)]) (rangeWeak (emptySt 0)).1).val = 16 ∧
@@ -1817,7 +1816,7 @@ def ltuWeak (x y w : Nat) (act : Option Nat) (st : LSt) : Nat × LSt :=
 -- Inputs: wire 0 is `x = 0`, wire 1 is `y = 1`. The witnesses of `ltuW 0 1 1` are wires 2 (`c`),
 -- 7 (the gap's limb index) and 9 (its shifted index, `limb + 254`); of `ltuWeak`, 2, 3 and 5.
 -- The forgery `c = 2`, gap `1` solves `(x - y - d) + c (2 y - 2 x - 1) = 0` (`-2 + 2 = 0`).
-#tooth tooth_ltu_boolean :
+theorem falsifier_ltu_boolean :
     satB (ltuW 0 1 1 none (emptySt 2)).2 (fill (ltuW 0 1 1 none (emptySt 2)).2 (vals [(1, 1), (2, 1), (7, 0), (9, 254)])) = true ∧
     satB (ltuWeak 0 1 1 none (emptySt 2)).2 (fill (ltuWeak 0 1 1 none (emptySt 2)).2 (vals [(1, 1), (2, 2), (3, 1), (5, 255)])) = true ∧
     satB (ltuW 0 1 1 none (emptySt 2)).2 (fill (ltuW 0 1 1 none (emptySt 2)).2 (vals [(1, 1), (2, 2), (7, 1), (9, 255)])) = false := by
@@ -1835,7 +1834,7 @@ def divremWeak (x d bq br : Nat) (act : Option Nat) (st : LSt) : (Nat × Nat) ×
 -- Inputs: wire 0 is `x = 7`, wire 1 is `d = 2`. Each 3-bit range check is a limb index and its
 -- shifted index (`limb + 248`): wires 2, 4 (`q`), 10, 12 (`r`), 18, 20 (`g`). The forgery
 -- `q = 2`, `r = 3` (`7 = 2 * 2 + 3`, `r ≥ d`).
-#tooth tooth_divrem_remainder :
+theorem falsifier_divrem_remainder :
     satB (divremW 0 1 3 3 3 none (emptySt 2)).2 (fill (divremW 0 1 3 3 3 none (emptySt 2)).2
       (vals [(0, 7), (1, 2), (2, 3), (4, 251), (10, 1), (12, 249), (18, 0), (20, 248)])) = true ∧
     satB (divremWeak 0 1 3 3 none (emptySt 2)).2 (fill (divremWeak 0 1 3 3 none (emptySt 2)).2
@@ -1849,7 +1848,7 @@ def bitsWeak (w : Nat) (act : Option Nat) (st : LSt) : List Nat × LSt := boolsW
 
 -- Input: wire 0 is `x = 1`. The bit witnesses of `bitsW 0 2` are wires 1 and 6 (`bitsWeak 2`: the
 -- same). The forgery: bits `(0, 1)`, booleans whose recomposition is `2`, not `x`.
-#tooth tooth_bits_recomposition :
+theorem falsifier_bits_recomposition :
     satB (bitsW 0 2 none (emptySt 1)).2 (fill (bitsW 0 2 none (emptySt 1)).2 (vals [(0, 1), (1, 1), (6, 0)])) = true ∧
     satB (bitsWeak 2 none (emptySt 1)).2 (fill (bitsWeak 2 none (emptySt 1)).2 (vals [(0, 1), (1, 0), (6, 1)])) = true ∧
     (bitsWeak 2 none (emptySt 1)).1 = [1, 6] ∧

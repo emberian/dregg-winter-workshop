@@ -1,4 +1,3 @@
-import Dsig.Tooth
 
 /-!
 # `Dsig.Datalog.SccStratification` — checked stratum assignments and perfect-model exactness
@@ -31,7 +30,7 @@ What is proved:
   final database exactly when it fired at its own stratum.
 * `evalStrat_stable` and `stable_unique`: the stratified evaluator computes a stable model, and
   an accepted program has at most one; so the evaluator computes the perfect model.
-* `tooth_positional_strata_derive_permit_and_revoked`: evaluating rule groups in listed order
+* `falsifier_positional_strata_derive_permit_and_revoked`: evaluating rule groups in listed order
   with no check on `stratum head` derives both `permit` and `revoked` from
   `permit ← ¬ revoked` followed by `revoked ←`; the checker rejects that layering.
 -/
@@ -566,7 +565,7 @@ open Example in
 /-- Section 1.5 bug: group 1 `permit ← ¬ revoked`, group 2 `revoked ←`, evaluated by position.
 Both atoms are derived, the result is not a stable model, and the checker rejects the positional
 layering; under a checked layering the stratified evaluator derives `revoked` only. -/
-#tooth tooth_positional_strata_derive_permit_and_revoked :
+theorem falsifier_positional_strata_derive_permit_and_revoked :
     (evalPositional [[grant], [revoke]] permit = true ∧
       evalPositional [[grant], [revoke]] revoked = true) ∧
     ¬ Stable prog (evalPositional [[grant], [revoke]]) ∧
@@ -578,13 +577,13 @@ layering; under a checked layering the stratified evaluator derives `revoked` on
    fun h => Example.not_deriv_permit _ ((h Example.permit).mp (by decide)) rfl,
    by decide, by decide, by decide, by decide⟩
 
-/-- info: 'Dsig.Datalog.SccStratification.tooth_positional_strata_derive_permit_and_revoked' depends on axioms: [propext] -/
-#guard_msgs in #print axioms tooth_positional_strata_derive_permit_and_revoked
+/-- info: 'Dsig.Datalog.SccStratification.falsifier_positional_strata_derive_permit_and_revoked' depends on axioms: [propext] -/
+#guard_msgs in #print axioms falsifier_positional_strata_derive_permit_and_revoked
 
 /-- Dropping the strictness of the negative-edge condition admits a negative self-loop:
 `p ← ¬ p` passes a `≤`-only check with the constant assignment, the checker rejects it under
 every assignment, and it has no stable model. -/
-#tooth tooth_nonstrict_negative_edge_admits_self_negation :
+theorem falsifier_nonstrict_negative_edge_admits_self_negation :
     (let r : Rule (PredId 1) := ⟨0, [], [0]⟩
      (r.neg.all (fun b => decide ((fun _ => 0 : PredId 1 → Nat) b ≤ 0)) = true) ∧
      (∀ stratum : PredId 1 → Nat, checkSccStratification id stratum [r] = false) ∧
@@ -624,9 +623,9 @@ every assignment, and it has no stable model. -/
       exact Bool.noConfusion this
 
 /--
-info: 'Dsig.Datalog.SccStratification.tooth_nonstrict_negative_edge_admits_self_negation' depends on axioms: [propext,
+info: 'Dsig.Datalog.SccStratification.falsifier_nonstrict_negative_edge_admits_self_negation' depends on axioms: [propext,
  Quot.sound]
 -/
-#guard_msgs in #print axioms tooth_nonstrict_negative_edge_admits_self_negation
+#guard_msgs in #print axioms falsifier_nonstrict_negative_edge_admits_self_negation
 
 end Dsig.Datalog.SccStratification

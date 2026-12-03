@@ -1,6 +1,6 @@
 # Beyond Johnson over prime fields: what is proved, and whether an outer Goldilocks code helps
 
-Lane `pcs-capacity`, 2026-11-30. The proposal under test (a reply from another model on the
+Design note (`pcs-capacity`, 2026-11-30). The proposal under test (comparing alternatives on the
 opening floor): escape the binary-field counterexamples to beyond-Johnson proximity gaps
 (Dao-Kominers-Thaler-Zheng, ePrint 2026/2424) by ring-switching the committed bits to an outer
 Reed-Solomon code over Goldilocks, "unlocking the `1 - R - eps` capacity regime", citing

@@ -251,8 +251,57 @@ fn composed_p256_ecdsa_a_linked_verifies_and_rejects_interface_mismatch() {
     let (proof, macs, ch) = c
         .prove_linked(&qx, &qy, &e, &r, &s, &MASKS, EXTERNAL, &mut XofRng::from_seed([7; 32]))
         .expect("honest RFC 6979 linked proof");
-    let vch = c.verify_linked(EXTERNAL, &macs, &proof).expect("composed linked P-256 verifies");
+    assert!(
+        matches!(proof.whir, dsig_piop::zk::WhirOpenings::Pair(_)),
+        "default Qrom128 linked P-256 must use pure 400-bit QROM WHIR PairProof"
+    );
+    let roundtrip = dsig_piop::ZkPiopProof::from_bytes(&proof.to_bytes()).expect("ZKU1 roundtrip");
+    let qrom_report = dsig_realcrypto::proof_size::breakdown("p256-linked-qrom128", &roundtrip);
+    assert!(qrom_report.contains("pair WHIR (61-bit packed)"));
+    let vch = c.verify_linked(EXTERNAL, &macs, &roundtrip).expect("composed linked P-256 verifies");
     assert_eq!(vch, ch, "verifier returns the exact Phase-2 challenge");
+    assert_eq!(
+        c.verify_linked_with_target(EXTERNAL, &macs, &proof, dsig_piop::LinkedTailTarget::ClassicalHeuristicFs),
+        Err(ZkVerifyError::Shape),
+        "ClassicalHeuristicFs verifier must reject PairProof"
+    );
+
+    // Explicit opt-in ClassicalHeuristicFs (Ring71Tail) verifies only under ClassicalHeuristicFs
+    // and is rejected by the default Qrom128 verifier (no silent downgrade).
+    let (ring71_proof, ring71_macs, ring71_ch) = c
+        .prove_linked_with_target(
+            &qx,
+            &qy,
+            &e,
+            &r,
+            &s,
+            &MASKS,
+            dsig_piop::LinkedTailTarget::ClassicalHeuristicFs,
+            EXTERNAL,
+            &mut XofRng::from_seed([9; 32]),
+        )
+        .expect("opt-in classical Ring71Tail proof");
+    assert!(
+        matches!(ring71_proof.whir, dsig_piop::zk::WhirOpenings::Ring71Tail(_)),
+        "ClassicalHeuristicFs opt-in uses Ring71Tail"
+    );
+    let ring71_rt = dsig_piop::ZkPiopProof::from_bytes(&ring71_proof.to_bytes()).expect("ZKU2 roundtrip");
+    let ring71_report = dsig_realcrypto::proof_size::breakdown("p256-linked-ring71", &ring71_rt);
+    assert!(ring71_report.contains("WHIR-R0 + Ring71 tail"));
+    assert_eq!(
+        c.verify_linked_with_target(
+            EXTERNAL,
+            &ring71_macs,
+            &ring71_rt,
+            dsig_piop::LinkedTailTarget::ClassicalHeuristicFs,
+        ),
+        Ok(ring71_ch)
+    );
+    assert_eq!(
+        c.verify_linked(EXTERNAL, &ring71_macs, &ring71_rt),
+        Err(ZkVerifyError::Shape),
+        "default Qrom128 verifier must reject Ring71Tail downgrade"
+    );
 
     let mut wrong_layout = proof.clone();
     wrong_layout.batch_rem_commit = Some(proof.batch_commit.clone());

@@ -1,11 +1,11 @@
-import Dsig.Emit.Aes128GcmTeeth
+import Dsig.Emit.Aes128GcmFalsifiers
 import Dsig.Emit.Aes128GcmPtGctr
 
 /-!
-# Teeth of the AES-128-GCM descriptor with the plaintext
+# Falsifiers of the AES-128-GCM descriptor with the plaintext
 
 A witness generator for the tables `rk`, `csb` and `ctr` of `aes128GcmPtDescriptor m n`, on top of
-the generator of `Dsig.Emit.Aes128GcmTeeth`, and evaluated checks (`#guard`) on a 13-byte message
+the generator of `Dsig.Emit.Aes128GcmFalsifiers`, and evaluated checks (`#guard`) on a 13-byte message
 (`m = 2`, `n = 1`, so the last three bytes of the block are absent) under a key with sixteen
 distinct nonzero bytes, disclosing plaintext bytes `1 .. 3`:
 
@@ -18,9 +18,9 @@ distinct nonzero bytes, disclosing plaintext bytes `1 .. 3`:
   extracted plaintext's byte, or a disclosed position is not a position of the ciphertext.
 -/
 
-namespace Dsig.Emit.Aes128Gcm.PtTeeth
+namespace Dsig.Emit.Aes128Gcm.PtFalsifiers
 
-open Dsig.Ir Dsig.Piop Dsig.Emit.RealCrypto Dsig.Emit.Aes128Gcm Dsig.Emit.Aes128Gcm.Teeth
+open Dsig.Ir Dsig.Piop Dsig.Emit.RealCrypto Dsig.Emit.Aes128Gcm Dsig.Emit.Aes128Gcm.Falsifiers
 
 set_option autoImplicit false
 
@@ -124,7 +124,7 @@ def honestOk : Bool :=
 
 /-- A tampered witness is rejected, accepted once `weak` drops the constraint it breaks, and `bad`
 holds of it. -/
-def toothOk (disc : List (Option Nat)) (pp : PtTamper) (weak : CanonicalDescriptor)
+def falsifierOk (disc : List (Option Nat)) (pp : PtTamper) (weak : CanonicalDescriptor)
     (bad : TableAssignment → Bool) : Bool :=
   let a := (ptAssignment 2 1 pKey pIv pX pCt disc pp).1
   !accepts ptDesc a && accepts weak a && bad a
@@ -135,21 +135,21 @@ def ptWrong (a : TableAssignment) : Bool := ptOf 2 1 a a pCt.length != gctr (key
 /- The block encrypts counter `3` instead of `2`, and its plaintext is the ciphertext XOR that
 keystream; nothing is disclosed. Only `c_in120` (bit 0 of byte 15, where `2` and `3` differ)
 fails. -/
-#guard toothOk [] { counter := fun c => c + 3 } (ptWithoutGate "c_in120") ptWrong
+#guard falsifierOk [] { counter := fun c => c + 3 } (ptWithoutGate "c_in120") ptWrong
 
 /- Plaintext byte 4 has bit 0 flipped: the plaintext block does not match the keystream. Only
 `c_ct4` fails. -/
-#guard toothOk pDisc { pt := fun _ p => flip0 p 4 } (ptWithoutGate "c_ct4") ptWrong
+#guard falsifierOk pDisc { pt := fun _ p => flip0 p 4 } (ptWithoutGate "c_ct4") ptWrong
 
 /- The public disclosed byte 2 has bit 0 flipped. Only `c_dp2` fails; the extracted plaintext is
 still GCTR of the ciphertext, and the disclosed byte is not its byte 2. -/
-#guard toothOk pDisc { cells := [(ctrT, bitCol "dp" 2, 10, pPt.getD 2 0 ^^^ 1)] } (ptWithoutGate "c_dp2")
+#guard falsifierOk pDisc { cells := [(ctrT, bitCol "dp" 2, 10, pPt.getD 2 0 ^^^ 1)] } (ptWithoutGate "c_dp2")
   fun a => !ptWrong a && (ptOf 2 1 a a pCt.length).getD 2 0 != (a ctrT (bitCol "dp" 2) 10).val
 
 /- The disclosure names byte 14 of the 13-byte message, with the plaintext bits the witness chose
 there (`0`), so `c_dp14` holds. Only `c_dx14` fails; on the weakened descriptor a position outside
 the ciphertext is disclosed. -/
-#guard toothOk ((List.range 15).map fun b => if b == 14 then some 0 else none) {} (ptWithoutGate "c_dx14")
+#guard falsifierOk ((List.range 15).map fun b => if b == 14 then some 0 else none) {} (ptWithoutGate "c_dx14")
   fun a => (a ctrT (bitCol "dm" 14) 10).val == 1 && pCt.length ≤ 14
 
-end Dsig.Emit.Aes128Gcm.PtTeeth
+end Dsig.Emit.Aes128Gcm.PtFalsifiers

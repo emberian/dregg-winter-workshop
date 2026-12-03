@@ -1,5 +1,4 @@
 import Dsig.Hypergraph.WeldRegion
-import Dsig.Tooth
 
 /-! # `Dsig.Compiler.Coeffects`: semiring-graded coeffects for hypergraph & RVSDG wires
 
@@ -846,7 +845,7 @@ private def coeffErrOf {α : Type} : Except CoeffectError α → Option Coeffect
   | .ok _ => none
   | .error e => some e
 
-/-! ## 7. `#tooth` Negative Proofs -/
+/-! ## 7. `theorem` Negative Proofs -/
 
 /-- A 2-input graph using wire 1 (affine mask) ONCE: `out = x + mask`. -/
 private def hgAffineOk : Hg :=
@@ -880,9 +879,9 @@ private def hgMul : Hg :=
     tOffsets := [0, 1], tWires := [2],
     inputs := [0, 1], outputs := [2], params := [] }
 
-/-- `#tooth`: reusing an affine mask wire (`Usage.one`) twice fails with `CoeffectError.affineReuse`,
+/-- `theorem`: reusing an affine mask wire (`Usage.one`) twice fails with `CoeffectError.affineReuse`,
 whereas single use succeeds. -/
-#tooth tooth_affine_mask_reuse_rejected :
+theorem falsifier_affine_mask_reuse_rejected :
     coeffErrOf (checkHgCoeffects hgAffineOk [Coeffect.unrestricted 16, Coeffect.affine 16] 59) = none ∧
     coeffErrOf (checkHgCoeffects hgAffineReuse [Coeffect.unrestricted 16, Coeffect.affine 16] 59) =
       some (.affineReuse 1 2) ∧
@@ -890,9 +889,9 @@ whereas single use succeeds. -/
       some (.affineReuse 0 2) := by
   decide +kernel
 
-/-- `#tooth`: multiplying two 32-bit wires produces width `32 + 32 = 64 > 59` and is rejected with
+/-- `theorem`: multiplying two 32-bit wires produces width `32 + 32 = 64 > 59` and is rejected with
 `CoeffectError.budgetExceeded`, whereas `28 + 28 = 56 ≤ 59` succeeds. -/
-#tooth tooth_width_budget_overflow_rejected :
+theorem falsifier_width_budget_overflow_rejected :
     coeffErrOf (checkHgCoeffects hgMul [Coeffect.unrestricted 32, Coeffect.unrestricted 32] 59) =
       some (.budgetExceeded 2 (.finite 64) 59) ∧
     coeffErrOf (checkHgCoeffects hgMul [Coeffect.unrestricted 28, Coeffect.unrestricted 28] 59) = none := by
@@ -923,7 +922,7 @@ private def rThetaAffine (trip : Nat) : Region :=
       (.mk [.word, .word] [.word (.bin .add) (.inp 0) (.inp 1), .const 0] [.out 0 0, .out 1 0])]
     [.out 0 0]
 
-#tooth tooth_region_gamma_and_theta_affine :
+theorem falsifier_region_gamma_and_theta_affine :
     coeffErrOf (checkRegionCoeffects rGammaAffineOk
         [Coeffect.unrestricted 1, Coeffect.unrestricted 16, Coeffect.affine 16] 59) = none ∧
     coeffErrOf (checkRegionCoeffects rGammaAffineReuse

@@ -802,7 +802,7 @@ theorem gateIndex_propagates_tangent_and_cotangent :
     revInputCotangents net v q = [Fp61.ofNat 20, Fp61.zero] := by
   decide
 
-/-! ## Teeth -/
+/-! ## Falsifiers -/
 
 /-- `z = x y` at `x = 2, y = 3`: the cotangent of `z` sends `y` to `x` and `x` to `y`, and
 clears `z`. A reverse step that sent each source its own value would give `(2, 3)`. -/

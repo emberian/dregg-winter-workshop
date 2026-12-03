@@ -1,4 +1,4 @@
-//! Protocol-level teeth: proof tampering, strict encoding, statement binding, claim discharge.
+//! Protocol-level falsifiers: proof tampering, strict encoding, statement binding, claim discharge.
 
 mod common;
 

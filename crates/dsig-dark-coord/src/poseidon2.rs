@@ -8,7 +8,7 @@
 //! the Lean permutation (`Dsig.Emit.Guardrail.permute`) through the Lean-emitted KAT.
 
 use crate::Digest;
-use dsig_field::Fp;
+use dsig_field::{Ext5, Fp};
 use dsig_field::keccak::{DOMAIN_LEAF, Sponge};
 use dsig_field::poseidon2::{consts, permute_fp, RATE, RF_HALF, RP, WIDTH};
 
@@ -207,6 +207,71 @@ fn permute_sh_batch(
     }
 }
 
+/// Check in MPC that every shared `Fp` error in `errs` is zero via a single batched `Ext5` random
+/// linear combination masked by an independent secret uniform `Ext5` scalar `m`:
+/// - Completeness: if all `errs[k] == 0`, `S = 0` and `m * S = 0`.
+/// - Soundness: `errs` are fixed (and verified in `Checked`) before `chi` is opened; by
+///   Schwartz–Zippel over `Ext5` (`|Ext5| = p61^5 > 2^304.9`), `Pr[m * S == 0 | errs != 0] <= n / p61^5`.
+/// - Privacy: when `S != 0`, `m * S` is a single uniform `Ext5` element, leaking zero information
+///   about which slot/row/limb failed.
+pub(crate) fn check_all_zero_ext5_mpc(
+    c: &mut impl crate::committee::Physical,
+    errs: &[crate::circuit::Shares<Fp>],
+) -> Result<bool, crate::Error> {
+    if errs.is_empty() {
+        return Ok(true);
+    }
+    let chi_sh: [crate::circuit::Shares<Fp>; 5] = core::array::from_fn(|_| c.coin_fp());
+    let chi_open = c.reveal_fp_vec(&chi_sh)?;
+    let chi = Ext5(chi_open.try_into().expect("5 Ext5 limbs"));
+
+    let mut acc = [crate::circuit::Shares::<Fp>::default(); 5];
+    let mut pow = Ext5::ONE;
+    for &e in errs {
+        for l in 0..5 {
+            let w = pow.0[l];
+            for p in 0..3 {
+                acc[l].0[p] += e.0[p] * w;
+            }
+        }
+        pow *= chi;
+    }
+
+    let mask: [crate::circuit::Shares<Fp>; 5] = core::array::from_fn(|_| c.coin_fp());
+    let mut lhs = Vec::with_capacity(25);
+    let mut rhs = Vec::with_capacity(25);
+    for a in 0..5 {
+        for b in 0..5 {
+            lhs.push(mask[a]);
+            rhs.push(acc[b]);
+        }
+    }
+    let prods = c.mul_fp_vec(&lhs, &rhs);
+    // Reduce degree-<= 8 polynomial modulo `X^5 - X - 5` (`X^5 = X + 5`).
+    let five = Fp::new(5);
+    let mut out = [crate::circuit::Shares::<Fp>::default(); 5];
+    for a in 0..5 {
+        for b in 0..5 {
+            let term = prods[a * 5 + b];
+            let d = a + b;
+            if d < 5 {
+                for p in 0..3 {
+                    out[d].0[p] += term.0[p];
+                }
+            } else {
+                let lo = d - 5;
+                let hi = d - 4;
+                for p in 0..3 {
+                    out[lo].0[p] += term.0[p] * five;
+                    out[hi].0[p] += term.0[p];
+                }
+            }
+        }
+    }
+    let opened = c.reveal_fp_vec(&out)?;
+    Ok(opened.into_iter().all(|v| v == Fp::ZERO))
+}
+
 pub(crate) type SealItem = ([u64; 4], Vec<crate::circuit::Shares<u64>>, Digest);
 
 /// Batched MPC seal check for `items = &[(header, body_u64_shares, expected_digest)]`.
@@ -253,17 +318,12 @@ pub(crate) fn check_seals_mpc(
         permute_sh_batch(c, &mut states);
     }
     let mut diffs = Vec::with_capacity(states.len() * 6);
-    let mut rands = Vec::with_capacity(states.len() * 6);
     for (s, want) in states.iter().zip(&targets) {
         for l in 0..6 {
             diffs.push(sub_fp(s[l], add_pub_fp(Default::default(), want[l])));
-            let mut r = c.coin_fp();
-            r.0[0] += Fp::ONE;
-            rands.push(r);
         }
     }
-    let masked = c.mul_fp_vec(&diffs, &rands);
-    Ok(c.reveal_fp_vec(&masked)?.into_iter().all(|v| v == Fp::ZERO))
+    check_all_zero_ext5_mpc(c, &diffs)
 }
 
 #[cfg(test)]
@@ -326,5 +386,22 @@ mod tests {
             perms += 1;
         }
         assert!(perms >= 4, "{perms} permutation records");
+    }
+
+    #[test]
+    fn batched_ext5_zero_check_accepts_zero_and_rejects_any_nonzero_slot() {
+        use crate::circuit::{Replicated, Shares};
+        use dsig_field::rng::XofRng;
+
+        let mut rng = XofRng::from_seed([0xE5; 32]);
+        let mut engine = Replicated::new(&mut rng);
+        let zeros = vec![Shares::<Fp>::default(); 17];
+        assert!(check_all_zero_ext5_mpc(&mut engine, &zeros).unwrap());
+
+        for bad_idx in [0usize, 7, 16] {
+            let mut errs = vec![Shares::<Fp>::default(); 17];
+            errs[bad_idx].0[1] = Fp::new(12345);
+            assert!(!check_all_zero_ext5_mpc(&mut engine, &errs).unwrap(), "missed error at {bad_idx}");
+        }
     }
 }

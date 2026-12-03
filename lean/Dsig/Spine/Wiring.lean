@@ -15,7 +15,7 @@ the defect `d_i = m(p) - m(q)` or `m(p) - c`, and the verifier tests the single 
 * `wiring_sumcheck_sound`: at any `r` where `mle (defects m cs) r ≠ 0`, the degree-2 sumcheck
   claiming `Σ_{x < 2^k} W_r(x) m(x) = target(r)` accepts on at most `2 k · |S|^(k - 1)` sumcheck
   challenge tuples `ρ ∈ S^k`.
-* teeth: unweighted defect cancellation, weighted rejection, and a copy-forgery refutation showing
+* falsifiers: unweighted defect cancellation, weighted rejection, and a copy-forgery refutation showing
   `Σ_x W_r(x) m(x) ≠ target(r)` on a forged copied bit. -/
 
 namespace Dsig.Spine.Wiring
@@ -279,34 +279,34 @@ theorem wiring_sumcheck_sound (S : List R) (hS : S.Nodup) (m : Nat → R) (cs : 
 
 end Domain
 
-/-! ## Teeth
+/-! ## Falsifiers
 
 The table `m = 0` on two positions, and the constraints "position 0 holds 1" and "position 1
 holds -1". Both fail, with defects `-1` and `1`. -/
 
-def toothTable : Nat → Int := fun _ => 0
-def toothConstraints : List (Constraint Int) := [.fixed 0 1, .fixed 1 (-1)]
+def falsifierTable : Nat → Int := fun _ => 0
+def falsifierConstraints : List (Constraint Int) := [.fixed 0 1, .fixed 1 (-1)]
 
 /-- A verifier that adds the defects without weights accepts: they cancel. -/
-theorem tooth_unweighted_sum_accepts :
-    toothTable 0 ≠ 1 ∧ toothTable 1 ≠ -1 ∧
-      add (defects toothTable toothConstraints 0) (defects toothTable toothConstraints 1) = 0 := by
+theorem falsifier_unweighted_sum_accepts :
+    falsifierTable 0 ≠ 1 ∧ falsifierTable 1 ≠ -1 ∧
+      add (defects falsifierTable falsifierConstraints 0) (defects falsifierTable falsifierConstraints 1) = 0 := by
   decide
 
 /-- The weighted test rejects them at the point `r = 2`. -/
-theorem tooth_weighted_test_rejects : mle (defects toothTable toothConstraints) [2] ≠ 0 := by
+theorem falsifier_weighted_test_rejects : mle (defects falsifierTable falsifierConstraints) [2] ≠ 0 := by
   decide
 
-/-- #tooth: forging a copied bit (`m(0) = 1`, `m(1) = 0` under `equal 0 1`) makes the rearranged
+/-- falsifier theorem: forging a copied bit (`m(0) = 1`, `m(1) = 0` under `equal 0 1`) makes the rearranged
 sumcheck claim `Σ_x W_r(x) m(x) = target(r)` strictly false at `r = []` (1 constraint). -/
-def toothCopyForgeryTable : Nat → Int := fun x => if x = 0 then 1 else 0
-def toothCopyConstraint : List (Constraint Int) := [.equal 0 1]
+def falsifierCopyForgeryTable : Nat → Int := fun x => if x = 0 then 1 else 0
+def falsifierCopyConstraint : List (Constraint Int) := [.equal 0 1]
 
-theorem tooth_copy_forgery_breaks_rearranged_sumcheck_claim :
-    let lhs := sumTo (fun x => mul (wiringWeight toothCopyConstraint [] x) (toothCopyForgeryTable x)) 2
-    let rhs := wiringTarget toothCopyConstraint []
-    toothCopyForgeryTable 0 ≠ toothCopyForgeryTable 1 ∧ lhs ≠ rhs := by
-  dsimp only [toothCopyForgeryTable, toothCopyConstraint, wiringWeight, wiringTarget, constraintWeight,
+theorem falsifier_copy_forgery_breaks_rearranged_sumcheck_claim :
+    let lhs := sumTo (fun x => mul (wiringWeight falsifierCopyConstraint [] x) (falsifierCopyForgeryTable x)) 2
+    let rhs := wiringTarget falsifierCopyConstraint []
+    falsifierCopyForgeryTable 0 ≠ falsifierCopyForgeryTable 1 ∧ lhs ≠ rhs := by
+  dsimp only [falsifierCopyForgeryTable, falsifierCopyConstraint, wiringWeight, wiringTarget, constraintWeight,
     constraintTarget, sumTo, eqTab]
   decide
 

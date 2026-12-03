@@ -3,7 +3,6 @@ import Dsig.Datalog.SccStratification
 import Dsig.Ir.UnifiedSatAndDcbor
 import Dsig.Ir.LogUpBridge
 import Dsig.Emit.Pass
-import Dsig.Tooth
 
 /-! # `Dsig.Policy.PolicyCompilerPass` — Static `Policy.Surface` $\xrightarrow{\text{Pass}}$ `SccStratification` Datalog $\xrightarrow{\text{Pass}}$ `Sat` Pipeline
 
@@ -683,7 +682,7 @@ def sccDatalogToSatPass (ps : List Policy) (logRows : Nat) (hFit : ps.length ≤
       exact (viol_def_arith _ _).mp hrDef
     exact ⟨hStr, hStab, hPermIff.mpr hNoViol, hNoViol⟩
 
-/-! ## 4. End-to-End `Pass.comp` Pipeline (`policyCompilerPass` & `parsePolicyText_sat_iff`) + `#tooth` -/
+/-! ## 4. End-to-End `Pass.comp` Pipeline (`policyCompilerPass` & `parsePolicyText_sat_iff`) + `theorem` -/
 
 /-- **Composed 2-Stage Policy Compiler (`policyCompilerPass := Pass.comp ...`)**:
     `Policy` $\xrightarrow{\text{policyToSccDatalogPass}}$ `SccStratification` Datalog
@@ -713,13 +712,13 @@ theorem parsePolicyText_sat_iff (lines : List String) (ps : List Policy)
   · intro hOk
     exact ⟨pass.wit edb (), pass.complete edb () hOk⟩
 
-/-- `#tooth` (`tooth_rule_zero_policy_violation_rejected`):
+/-- `theorem` (`falsifier_rule_zero_policy_violation_rejected`):
     Compile `"forbidRuleZero sudo"` + `"requireBudgetLe 100 gas"` statically from ASCII text:
     1. `compilePolicyDescriptor` validates (`validateDescriptor = true`) and `compilePolicyProg` passes
        `checkSccStratification = true`,
     2. Under a compliant `edbOk`, `checkSatBool` accepts the compiled witness,
     3. Under `edbBad` where `ruleZeroFired "sudo" = true`, **NO witness `w` satisfies `Sat`**! -/
-#tooth tooth_rule_zero_policy_violation_rejected :
+theorem falsifier_rule_zero_policy_violation_rejected :
     let rawLines := ["forbidRuleZero sudo", "requireBudgetLe 100 gas"]
     let ps : List Policy := [.forbidRuleZero "sudo", .requireBudgetLe "gas" 100]
     let edbOk : PolicyEnv := {

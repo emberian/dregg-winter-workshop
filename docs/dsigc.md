@@ -3,10 +3,10 @@
 A user writes a spec, `dsig-emit` (Lean) compiles it to a pinned dCBOR descriptor, and Rust
 builds a witness and proves against the descriptor under its pin. Every kind below has a Lean
 theorem of the form *a satisfying assignment of the compiled descriptor makes the spec relation
-hold*, plus at least one tooth: a concrete assignment that a descriptor missing one check
+hold*, plus at least one falsifier: a concrete assignment that a descriptor missing one check
 accepts and the real one rejects, both checked by kernel evaluation of `checkSatBool`.
 
-| kind | spec | relation proved (Lean) | soundness theorem | teeth |
+| kind | spec | relation proved (Lean) | soundness theorem | falsifiers |
 |---|---|---|---|---|
 | `nfa` | `nfa v1` automaton | word ∉ L(A) | `compileNfaAbsenceDescriptor_sound` | missing closure allows a false absence claim |
 | `datalog` | `.dl` program (Soufflé subset) | goal ∈ least model of the program over the public EDB (`Dsig.Datalog.Positive.Derives`) | `Dsig.Emit.Datalog.Sound.compileDatalogDescriptor_sound` | strict order and active-row checks |

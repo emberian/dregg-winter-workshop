@@ -35,9 +35,9 @@
         <div class="stat-sub">1,014 B single-packet signed tx · 77 B state</div>
       </div>
       <div class="stat">
-        <div class="stat-val">8,738</div>
+        <div class="stat-val">8,942</div>
         <div class="stat-lbl">Lean 4 theorems &amp; lemmas</div>
-        <div class="stat-sub">323 modules · 0 sorry · 400-bit WHIR QROM</div>
+        <div class="stat-sub">334 modules · 0 sorry · 400-bit WHIR QROM</div>
       </div>
       <div class="stat">
         <div class="stat-val">304-bit</div>
@@ -46,8 +46,8 @@
       </div>
       <div class="stat">
         <div class="stat-val">353,608 B</div>
-        <div class="stat-lbl">Joint linked P-256 WHIR opening</div>
-        <div class="stat-sub">Measured linked passkey proof component</div>
+        <div class="stat-lbl">Joint linked P-256 QROM WHIR opening</div>
+        <div class="stat-sub">Default 400-bit QROM PairProof (ZKU1)</div>
       </div>
     </div>
 
@@ -135,7 +135,7 @@
         <h2>Coprocessor &amp; Proof Architecture</h2>
       </div>
       <p class="section-note">
-        The workspace provers run on the CPU. The standalone <code>dsig-spine</code> library demonstrates shared bit-table openings, and <code>dsig-vulkan</code> exposes GPU kernels for differential tests and benchmarks.
+        The workspace provers run on the CPU by default (<code>dsig-whir --features vulkan</code> provides optional GPU round-0 acceleration). The standalone <code>dsig-spine</code> library demonstrates shared bit-table openings, and <code>dsig-vulkan</code> exposes GPU kernels for differential tests and benchmarks.
       </p>
     </div>
 
@@ -212,7 +212,7 @@
           <tr>
             <td><strong>Lean 4 Proof Library</strong></td>
             <td><code>lean/</code> + <code>lean-real/</code> + <code>lean-arklib/</code></td>
-            <td><code>323</code> modules · <code>8,738</code> thms/lemmas</td>
+            <td><code>334</code> modules · <code>8,942</code> thms/lemmas</td>
             <td><code>0 sorry</code></td>
             <td><code>DarkFbaSound.lean</code>, <code>JointP256Opening.lean</code>, &amp; <code>WhirShipped.lean</code> pinned via <code>#guard_msgs</code></td>
           </tr>

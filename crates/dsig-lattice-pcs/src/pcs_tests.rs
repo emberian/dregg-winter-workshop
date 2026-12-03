@@ -179,7 +179,7 @@ fn two_point_weights(p0: &[Ext5], p1: &[Ext5], c: Ext5) -> Vec<Ext5> {
 }
 
 #[test]
-fn linear_form_opening_and_blinded_mask_claim_and_teeth() {
+fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
     let nv = 13;
     let params = AkitaParams::setup_norm1(nv, [5u8; 32]).unwrap();
     let mut rng = SplitMix64::new(808);

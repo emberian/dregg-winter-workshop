@@ -5,7 +5,7 @@
 //! 2. Gated & totalized `Lookup` inside untaken `Gamma` arms (Rust `Region::eval`,
 //!    `emit_pancake_source`, and Lean `lowerChecked` agree bit-for-bit).
 //! 3. Semiring-graded coeffects (`Usage × WidthGrade`) on both hypergraphs and regions,
-//!    including negative teeth (`AffineReuse`, `BudgetExceeded`) and differential agreement with
+//!    including negative falsifiers (`AffineReuse`, `BudgetExceeded`) and differential agreement with
 //!    Lean `Dsig.Compiler.Coeffects` via `dsigc check-coeffects`.
 
 use std::time::Instant;
@@ -154,7 +154,7 @@ fn dynamic_dsigc_unseen_region_optic_step_link_and_cert() {
     assert!(compile_cert("farkas", "invalid spec").is_err());
 }
 
-/// Semiring-graded coeffect checker teeth on hypergraphs and regions:
+/// Semiring-graded coeffect checker falsifiers on hypergraphs and regions:
 /// * Affine mask wire reused twice fails with `CoeffectError::AffineReuse`.
 /// * Width / noise budget overflow fails with `CoeffectError::BudgetExceeded`.
 /// * Mutually exclusive `Gamma` arms consuming an affine wire once each succeed (`max(1, 1) = 1`),

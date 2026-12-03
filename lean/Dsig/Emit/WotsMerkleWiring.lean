@@ -348,7 +348,7 @@ def chainBreakWit : TableAssignment := fun tbl col r =>
 def mutantNoDigestCopyDescriptor : CanonicalDescriptor :=
   { (compileWotsMerkleWiringDescriptor 1) with linmemBuses := [] }
 
-#tooth tooth_wots_merkle_chain_break_rejected :
+theorem falsifier_wots_merkle_chain_break_rejected :
     descriptorSat mutantNoDigestCopyDescriptor chainBreakPub chainBreakWit = true ∧
     descriptorSat (compileWotsMerkleWiringDescriptor 1) chainBreakPub chainBreakWit = false := by
   decide
@@ -404,11 +404,11 @@ theorem wiringKoutRow_iff (digest next isRoot root bit : Bool) :
   revert digest next isRoot root bit
   decide
 
-/-! ## Mutants for the verifier's teeth
+/-! ## Mutants for the verifier's falsifiers
 
 Each drops one gate or bus of the pinned descriptor. The Rust wiring verifier reads its
 equations from whichever descriptor it loads, so with a mutant it accepts the forgery the
-dropped piece rules out (`dsig-agg` wiring tests); the `#tooth`s show the same forgeries here. -/
+dropped piece rules out (`dsig-agg` wiring tests); the `theorem`s show the same forgeries here. -/
 
 private def dropGate (d : CanonicalDescriptor) (n : String) : CanonicalDescriptor :=
   { d with polyGates := d.polyGates.filter (fun g => g.name != n) }
@@ -432,7 +432,7 @@ def forgedRootPub : TableAssignment := fun tbl col r =>
   if tbl == "kout" && r == 0 && (col == "is_root" || col == "root") then Fp61.ofNat 1
   else Fp61.ofNat 0
 
-#tooth tooth_wots_merkle_forged_root_rejected :
+theorem falsifier_wots_merkle_forged_root_rejected :
     descriptorSat (dropGate (compileWotsMerkleWiringDescriptor 1) "root_bit") forgedRootPub
         (fun _ _ _ => Fp61.ofNat 0) = true ∧
     descriptorSat (compileWotsMerkleWiringDescriptor 1) forgedRootPub
@@ -449,7 +449,7 @@ def forgedSpongePub : TableAssignment := fun tbl col r =>
 def forgedSpongeWit : TableAssignment := fun tbl col r =>
   if tbl == "kin" && r == 0 && col == "bit" then Fp61.ofNat 1 else Fp61.ofNat 0
 
-#tooth tooth_wots_merkle_forged_continuation_rejected :
+theorem falsifier_wots_merkle_forged_continuation_rejected :
     descriptorSat (dropGate (compileWotsMerkleWiringDescriptor 1) "sponge_xor") forgedSpongePub
         forgedSpongeWit = true ∧
     descriptorSat (compileWotsMerkleWiringDescriptor 1) forgedSpongePub forgedSpongeWit = false := by
@@ -460,7 +460,7 @@ def forgedSpongeWit : TableAssignment := fun tbl col r =>
 def unlinkedSpongeWit : TableAssignment := fun tbl col r =>
   if tbl == "kin" && r == 0 && (col == "bit" || col == "prev") then Fp61.ofNat 1 else Fp61.ofNat 0
 
-#tooth tooth_wots_merkle_unlinked_continuation_rejected :
+theorem falsifier_wots_merkle_unlinked_continuation_rejected :
     descriptorSat { compileWotsMerkleWiringDescriptor 1 with linmemBuses := [digestCopyBus] }
         forgedSpongePub unlinkedSpongeWit = true ∧
     descriptorSat (compileWotsMerkleWiringDescriptor 1) forgedSpongePub unlinkedSpongeWit = false := by
@@ -951,7 +951,7 @@ theorem collect_length_of_flags {logRows : Nat} (pub wit : TableAssignment) (ter
 /-- The one-to-one hypothesis is needed: with two copy rows on one digest row the eliminated
     equations, the bits, the sponge matching and every other part of the copy matching hold, yet
     no witness satisfies the descriptor (`digest_copy` pushes one tuple and pops two). -/
-#tooth tooth_wots_merkle_complete_needs_one_to_one :
+theorem falsifier_wots_merkle_complete_needs_one_to_one :
     WiringPubBits 1 dupCopyPub ∧
     EliminatedWiringEqs 1 dupCopyPub (fun _ => false) (fun _ => false) (fun _ => 0) (fun _ => 0) ∧
     SpongeCopyMatch 1 dupCopyPub (fun _ => 0) ∧
