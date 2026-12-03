@@ -30,6 +30,41 @@ pub(super) fn derive_pair_seed(pair_seed: &[u8; 32], domain: &[u8], ctr: u64) ->
     out
 }
 
+/// Rows of `width` entries held as `F = Y - B` (public, opened once when appended) next to the one-time mask `B`
+/// ([`Party::mask_append_a`], [`Party::matmul_masked_a`]). `own`, `prev`: the mask's replicated PCG components at this
+/// custodian; `b`, `mb`: the pair-held share and MAC share (empty at the helper); `f`: the opened `Y - B` (at `a`, `b`).
+pub struct MaskedOperand<R: AuthRing> {
+    width: usize,
+    rows: usize,
+    own: Vec<E<R>>,
+    prev: Vec<E<R>>,
+    b: Vec<E<R>>,
+    mb: Vec<M<R>>,
+    f: Vec<E<R>>,
+}
+
+impl<R: AuthRing> MaskedOperand<R> {
+    pub fn new(width: usize) -> Self {
+        Self { width, rows: 0, own: Vec::new(), prev: Vec::new(), b: Vec::new(), mb: Vec::new(), f: Vec::new() }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Bytes this custodian stores for the operand.
+    pub fn stored_bytes(&self) -> usize {
+        (self.own.len() + self.prev.len() + self.b.len() + self.f.len()) * R::BYTES + self.mb.len() * R::MAC_BYTES
+    }
+
+    /// Fault injection of the deviation suite: shift this custodian's share of the first mask entry.
+    pub fn shift_mask_share(&mut self, delta: i128) {
+        if let Some(b) = self.b.first_mut() {
+            *b = R::add(*b, R::from_i128(delta));
+        }
+    }
+}
+
 const MAC_COIN: &[u8] = b"bonsai3proc/ext2-batch-mac/coin-commit/v1";
 
 pub(super) fn coin_commitment(domain: &[u8], call: u64, dealer: usize, sender: usize, coin: &[u8; 32]) -> [u8; 32] {
@@ -1384,6 +1419,142 @@ impl Party {
     #[allow(clippy::too_many_arguments)]
     pub fn matmul_pair_r<R: AuthRing>(&mut self, d: usize, xs: &[Aw<R>], ys: &[Aw<R>], m: usize, k: usize, n: usize, gram: bool) -> Vec<Aw<R>> {
         self.matmul_pair_a::<R>(d, xs, ys, m, k, n, gram)
+    }
+
+    /// Append `ys` (per operand, pair-held rows of `width` entries each) to the masked operands `ops`: one fresh mask
+    /// `B` for the new rows (one offline hand-off, [`Party::pcg_mask_r`]), then the opening `F = Y - B` between `a` and
+    /// `b` (`R::BYTES` per new entry, both ways), MAC-checked. Each row is masked exactly once, when it is appended; every
+    /// later [`Party::matmul_masked_a`] reuses `B` and the public `F`, so the traffic of a product no longer grows with
+    /// the number of rows already stored.
+    pub fn mask_append_a<R: AuthRing>(&mut self, d: usize, ys: &[W<R>], ops: &mut [MaskedOperand<R>]) {
+        assert_eq!(ys.len(), ops.len());
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let me = self.id;
+        let c = self.next_call();
+        let lens: Vec<usize> = ys.iter().map(|y| R::wire_len(y)).collect();
+        let total: usize = lens.iter().sum();
+        let mk = self.pcg_mask_r::<R>(c, d, total);
+        let mut at = 0;
+        let mut news: Vec<(usize, usize)> = Vec::with_capacity(ops.len());
+        for (g, op) in ops.iter_mut().enumerate() {
+            let n = lens[g];
+            assert_eq!(n % op.width, 0, "mask_append: partial row");
+            op.own.extend_from_slice(&mk.own[at..at + n]);
+            op.prev.extend_from_slice(&mk.prev[at..at + n]);
+            news.push((op.b.len(), n));
+            if me != d {
+                op.b.extend_from_slice(&mk.b[at..at + n]);
+                op.mb.extend_from_slice(&mk.mb[at..at + n]);
+            }
+            op.rows += n / op.width;
+            at += n;
+        }
+        if me == d {
+            assert!(ys.iter().all(|w| R::wire_is_zero(w)), "mask_append: inputs not pair-held");
+            return;
+        }
+        let other = if me == a { b } else { a };
+        let delta = R::from_i128(TAMPER_DELTA as i128);
+        let mut msg = Vec::with_capacity(total);
+        for (g, op) in ops.iter().enumerate() {
+            let (o, n) = news[g];
+            let yv = R::wire_v(&ys[g]);
+            msg.extend((0..n).map(|i| R::sub(yv[i], op.b[o + i])));
+        }
+        if me == a && self.fire("mask_open") && !msg.is_empty() {
+            msg[0] = R::add(msg[0], delta);
+        }
+        // The opening goes in frames of at most `MAX_FRAME` bytes (a prefill appends `t x AHD` rows per head).
+        let per = (MAX_FRAME / R::BYTES).max(1);
+        let mut th: Vec<E<R>> = Vec::with_capacity(msg.len());
+        for part in msg.chunks(per) {
+            let got = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(part))], &[other], Traffic::Online).pop().unwrap()));
+            assert_eq!(got.len(), part.len(), "mask_append: malformed opening half");
+            th.extend(got);
+        }
+        let mut off = 0;
+        for (g, op) in ops.iter_mut().enumerate() {
+            let (o, n) = news[g];
+            let f: Vec<E<R>> = (0..n).map(|i| R::add(msg[off + i], th[off + i])).collect();
+            self.record_a::<R>(d, &f, &R::mac_vsub(R::wire_m(&ys[g]), &op.mb[o..o + n]));
+            op.f.extend_from_slice(&f);
+            off += n;
+        }
+    }
+
+    /// Batched `X_h (m x k) Y_h` against masked operands `ys` (`Y_h` stored as `k x n`, or `n x k` if `ytrans`), the
+    /// product of [`Party::matmul_pair_a`] with `Y`'s mask reused instead of drawn afresh: fresh `X` masks and the
+    /// products `A Y_mask` come from the PCG against the stored mask components (output-sized hand-off, MAC-checked
+    /// and sacrificed as every PCG product), and only `E = X - A` is opened online (`m k` entries per operand).
+    /// `Z = E B + A F + C + E F` with `F = Y - B` the stored public opening.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_masked_a<R: AuthRing>(&mut self, d: usize, xs: &[W<R>], ys: &[&MaskedOperand<R>], m: usize, k: usize, n: usize, ytrans: bool) -> Vec<W<R>> {
+        let h = xs.len();
+        assert_eq!(ys.len(), h);
+        let (a, b) = ((d + 1) % 3, (d + 2) % 3);
+        let c = self.next_call();
+        let me = self.id;
+        let delta = R::from_i128(TAMPER_DELTA as i128);
+        let yk = k * n;
+        assert!(ys.iter().all(|y| y.own.len() == yk && y.prev.len() == yk), "matmul_masked: operand is not {k} x {n}");
+        let own_cat: Vec<E<R>> = ys.iter().flat_map(|y| y.own.iter().copied()).collect();
+        let prev_cat: Vec<E<R>> = ys.iter().flat_map(|y| y.prev.iter().copied()).collect();
+        let my_cat: Vec<M<R>> = ys.iter().flat_map(|y| y.mb.iter().copied()).collect();
+        let f = |xv: &[E<R>], yv: &[E<R>]| -> Vec<E<R>> {
+            (0..h).flat_map(|hh| R::matmul_fast_w(&xv[hh * m * k..(hh + 1) * m * k], &yv[hh * yk..(hh + 1) * yk], m, k, n, ytrans)).collect()
+        };
+        let specs = [
+            pcgcorr::ProdSpecR { nx: h * m * k, nz: h * m * n, checks: None, f: &f },
+            pcgcorr::ProdSpecR { nx: h * m * k, nz: h * m * n, checks: Some(0), f: &f },
+        ];
+        let pcg = self.pcg_corr_given_r::<R>(c, d, pcgcorr::GivenY { own: &own_cat, prev: &prev_cat, my: &my_cat }, &specs);
+        if me == d {
+            assert!(xs.iter().all(|w| R::wire_is_zero(w)), "matmul_masked: inputs not pair-held");
+            return (0..h).map(|_| R::wire_zeros(m * n)).collect();
+        }
+        let pc = pcg.expect("matmul_masked needs the PCG correlation (ZmExt2 or --dealer-free)");
+        let lead = me == a;
+        let other = if lead { b } else { a };
+        let [p0, p1]: [pcgcorr::PairProdR<R>; 2] = pc.prods.try_into().ok().expect("two products");
+        drop(p1);
+        let split_e = |v: Vec<E<R>>, w: usize| -> Vec<Vec<E<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
+        let split_m = |v: Vec<M<R>>, w: usize| -> Vec<Vec<M<R>>> { v.chunks(w).map(|ch| ch.to_vec()).collect() };
+        let (am, cm, mam, mcm) = (split_e(p0.x, m * k), split_e(p0.z, m * n), split_m(p0.mx, m * k), split_m(p0.mz, m * n));
+        let mut msg = Vec::with_capacity(h * m * k);
+        for hh in 0..h {
+            let xsv = R::wire_v(&xs[hh]);
+            msg.extend((0..m * k).map(|i| R::sub(xsv[i], am[hh][i])));
+        }
+        if lead && self.fire("matmul_open") {
+            msg[0] = R::add(msg[0], delta);
+        }
+        let th = wire_value(R::dec(&self.net.exchange(vec![(other, R::enc(&msg))], &[other], Traffic::Online).pop().unwrap()));
+        assert_eq!(th.len(), msg.len(), "matmul_masked: malformed opening half");
+        let kk = self.kp_a::<R>(d);
+        let mut opened_e = Vec::with_capacity(h);
+        for hh in 0..h {
+            let o = hh * m * k;
+            let e: Vec<E<R>> = (0..m * k).map(|i| R::add(msg[o + i], th[o + i])).collect();
+            self.record_a::<R>(d, &e, &R::mac_vsub(R::wire_m(&xs[hh]), &mam[hh]));
+            opened_e.push(e);
+        }
+        par_map(h, |hh| {
+            let (e, y) = (&opened_e[hh], ys[hh]);
+            assert_eq!(y.f.len(), yk, "matmul_masked: operand not opened");
+            let eb = R::matmul_fast_w(e, &y.b, m, k, n, ytrans);
+            let af = R::matmul_fast_w(&am[hh], &y.f, m, k, n, ytrans);
+            let ef = R::matmul_fast_w(e, &y.f, m, k, n, ytrans);
+            let meb = R::mac_matmul_right(e, &y.mb, m, k, n, ytrans);
+            let maf = R::mac_matmul_left(&mam[hh], &y.f, m, k, n, ytrans);
+            let mut z: Vec<E<R>> = (0..m * n).map(|i| R::add(R::add(eb[i], af[i]), cm[hh][i])).collect();
+            if lead {
+                for i in 0..m * n {
+                    z[i] = R::add(z[i], ef[i]);
+                }
+            }
+            let mz: Vec<M<R>> = (0..m * n).map(|i| R::mac_add(R::mac_add(R::mac_add(meb[i], maf[i]), mcm[hh][i]), R::mac_scale(ef[i], kk))).collect();
+            R::wire_new(z, mz)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

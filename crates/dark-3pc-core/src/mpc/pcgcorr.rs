@@ -48,6 +48,25 @@ pub(super) struct PairCorrR<R: AuthRing> {
     pub prods: Vec<PairProdR<R>>,
 }
 
+/// A persistent mask `Y`'s replicated components `(own, prev)` at this custodian and the pair-held MAC share `my` of
+/// its sum (empty at the helper `d`), borrowed from a [`RepMaskR`].
+pub(super) struct GivenY<'a, R: AuthRing> {
+    pub own: &'a [R::E],
+    pub prev: &'a [R::E],
+    pub my: &'a [R::Mac],
+}
+
+/// A one-time random mask `B` (a sum of three pair-seeded components, unknown to any single custodian) with this
+/// custodian's replicated components `own`, `prev` (all three custodians), its pair-held additive share `b` and MAC share
+/// `mb` (at `a`, `b` of the call's helper `d`; empty at `d`). Created once by [`Party::pcg_mask_r`] and reused by every
+/// product against it.
+pub struct RepMaskR<R: AuthRing> {
+    pub own: Vec<R::E>,
+    pub prev: Vec<R::E>,
+    pub b: Vec<R::E>,
+    pub mb: Vec<R::Mac>,
+}
+
 /// One product of a correlation: masked input `X` (`nx` entries), output `Z = F(X, Y)` (`nz` entries), both MAC'd.
 /// A sacrifice product names the main product it checks (`checks: Some(k)`; same `F`, same sizes).
 pub(super) struct ProdSpec<'a> {
@@ -485,6 +504,18 @@ impl Party {
     /// replicated expansion + cyclic base-ring MAC reshare (0 extra wire bytes for `Ext2` MACs!) + helper hand-off
     /// + post-commitment OS-random coin sacrifice (`dealt_elements == 0`).
     pub(super) fn pcg_corr_r<R: AuthRing>(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpecR<'_, R>]) -> Option<PairCorrR<R>> {
+        self.pcg_corr_r_with::<R>(c, d, ny, None, prods)
+    }
+
+    /// [`Party::pcg_corr_r`] against a persistent mask `Y` ([`RepMaskR`]) instead of a fresh one: the products are
+    /// `F(X, Y)` for fresh `X` components and the stored `Y` components, and `d`'s hand-off carries only the products'
+    /// `X`, `Z` shares (the mask's pair-held shares were handed over once, in [`Party::pcg_mask_r`]). `my` is the pair-held MAC
+    /// share of `Y` the sacrifice needs (empty at `d`).
+    pub(super) fn pcg_corr_given_r<R: AuthRing>(&mut self, c: u64, d: usize, y: GivenY<'_, R>, prods: &[ProdSpecR<'_, R>]) -> Option<PairCorrR<R>> {
+        self.pcg_corr_r_with::<R>(c, d, None, Some(y), prods)
+    }
+
+    fn pcg_corr_r_with<R: AuthRing>(&mut self, c: u64, d: usize, ny: Option<usize>, given: Option<GivenY<'_, R>>, prods: &[ProdSpecR<'_, R>]) -> Option<PairCorrR<R>> {
         let t0 = std::time::Instant::now();
         // An extension challenge times a base-ring operand has two independent
         // coordinates. Each coordinate needs its own blinded sacrifice product.
@@ -494,13 +525,13 @@ impl Party {
                 nx: p.nx, nz: p.nz, checks: p.checks, f: p.f,
             }));
         }
-        let mut r = self.pcg_corr_r_inner(c, d, ny, &specs);
+        let mut r = self.pcg_corr_r_inner(c, d, ny, given, &specs);
         if let Some(corr) = &mut r { corr.prods.truncate(prods.len()); }
         *self.comp_ms.entry("pcg_corr").or_default() += t0.elapsed().as_secs_f64() * 1e3;
         r
     }
 
-    fn pcg_corr_r_inner<R: AuthRing>(&mut self, c: u64, d: usize, ny: Option<usize>, prods: &[ProdSpecR<'_, R>]) -> Option<PairCorrR<R>> {
+    fn pcg_corr_r_inner<R: AuthRing>(&mut self, c: u64, d: usize, ny: Option<usize>, given: Option<GivenY<'_, R>>, prods: &[ProdSpecR<'_, R>]) -> Option<PairCorrR<R>> {
         let me = self.id;
         let (a, b) = ((d + 1) % 3, (d + 2) % 3);
         let desync = self.fire("pcg_desync");
@@ -512,15 +543,22 @@ impl Party {
         let cur = pcg.cursor();
         let xs: Vec<(Vec<R::E>, Vec<R::E>)> = prods.iter().map(|p| R::pcg_take_w(pcg, p.nx)).collect();
         let y_own;
-        let yr: &(Vec<R::E>, Vec<R::E>) = match ny {
-            Some(n) => {
+        let y_given;
+        let yr: &(Vec<R::E>, Vec<R::E>) = match (&given, ny) {
+            (Some(g), _) => {
+                y_given = (g.own.to_vec(), g.prev.to_vec());
+                &y_given
+            }
+            (None, Some(n)) => {
                 y_own = R::pcg_take_w(pcg, n);
                 &y_own
             }
-            None => &xs[0],
+            (None, None) => &xs[0],
         };
-        let mut y = yr.0.clone();
-        let mut my = self.rep_mac_r::<R>(c, cur, "y", &yr.0, &yr.1);
+        let (mut y, mut my) = match &given {
+            Some(g) => (Vec::new(), g.my.to_vec()),
+            None => (yr.0.clone(), self.rep_mac_r::<R>(c, cur, "y", &yr.0, &yr.1)),
+        };
         let mut out: Vec<PairProdR<R>> = Vec::with_capacity(prods.len());
         let mut reshare_to: Vec<R::E> = Vec::new();
         let mut zs = Vec::with_capacity(prods.len());
@@ -573,7 +611,9 @@ impl Party {
                 out[0].z[0] = R::add(out[0].z[0], R::from_i128(TAMPER_DELTA as i128));
             }
             let mut msg = R::enc(&y);
-            msg.extend(R::mac_enc(&my));
+            if given.is_none() {
+                msg.extend(R::mac_enc(&my));
+            }
             for p in &out {
                 msg.extend(R::enc(&p.x));
                 msg.extend(R::mac_enc(&p.mx));
@@ -614,7 +654,9 @@ impl Party {
                 add_into_mac(dst, &dec);
             };
             take_v(&mut bo, &mut y);
-            take_m(&mut bo, &mut my);
+            if given.is_none() {
+                take_m(&mut bo, &mut my);
+            }
             for p in out.iter_mut() {
                 take_v(&mut bo, &mut p.x);
                 take_m(&mut bo, &mut p.mx);
@@ -627,6 +669,46 @@ impl Party {
             self.pcg_sacrifice_r::<R>(c, d, prods, &my, &out);
         }
         Some(PairCorrR { y, my, prods: out })
+    }
+
+    /// A fresh mask `B` of `n` entries from the PCG stream (replicated components, pair-held share and MAC share at the
+    /// evaluators of helper `d`): `d` hands its share and MAC share to `a` (one offline message of `n (BYTES +
+    /// MAC_BYTES)` bytes); nothing else is sent. The mask is only ever used opened against a MAC-checked value
+    /// (`Y - B`), so a wrong hand-off fails that opening's MAC check.
+    pub(super) fn pcg_mask_r<R: AuthRing>(&mut self, c: u64, d: usize, n: usize) -> RepMaskR<R> {
+        let me = self.id;
+        let a = (d + 1) % 3;
+        let pair = self.pair;
+        let pcg = self.pcg.get_or_insert_with(|| Pcg::new(me, &pair));
+        let cur = pcg.cursor();
+        let (own, prev) = R::pcg_take_w(pcg, n);
+        let mut b = own.clone();
+        let mut mb = self.rep_mac_r::<R>(c, cur, "mask", &own, &prev);
+        if me == d {
+            let mut msg = R::enc(&b);
+            msg.extend(R::mac_enc(&mb));
+            for frame in msg.chunks(super::MAX_FRAME) {
+                self.net.send_to(a, frame.to_vec(), Traffic::Offline);
+            }
+            return RepMaskR { own, prev, b: Vec::new(), mb: Vec::new() };
+        }
+        if me == a {
+            let bytes = n * (R::BYTES + R::MAC_BYTES);
+            let mut raw = Vec::with_capacity(bytes);
+            while raw.len() < bytes {
+                let frame = self.net.recv_from(d, Traffic::Offline);
+                if frame.len() != (bytes - raw.len()).min(super::MAX_FRAME) {
+                    wire_value::<()>(Err(super::WireError::InvalidLength));
+                }
+                raw.extend_from_slice(&frame);
+            }
+            let vb = n * R::BYTES;
+            let dv = wire_value(R::dec(&raw[..vb]));
+            let dm = wire_value(R::mac_dec(&raw[vb..]));
+            b = R::vadd(&b, &dv);
+            mb = R::mac_vadd(&mb, &dm);
+        }
+        RepMaskR { own, prev, b, mb }
     }
 
     fn pcg_sacrifice_r<R: AuthRing>(&mut self, c: u64, d: usize, prods: &[ProdSpecR<'_, R>], my: &[R::Mac], out: &[PairProdR<R>]) {

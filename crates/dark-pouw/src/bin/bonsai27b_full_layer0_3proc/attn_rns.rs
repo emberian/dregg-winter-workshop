@@ -92,10 +92,16 @@
 //! ## Cache and matrix products
 //! [`KvCache2`] keeps `kn` (after norm and RoPE) and `v16` per KV head, authenticated in both planes and pair-held by
 //! the evaluators of the fixed dealer [`DA`] (the dealer holds zeros), so a decode step hands over only the new
-//! token's rows; [`Party::matmul_pair_r`] masks the cache afresh in every call. `QK^T` is one batched product per KV
-//! head (`6t x 256` by `256 x Tc`), `E V` one per KV head (`6t x Tc` by `Tc x 256`), the non-causal entries of `E`
-//! authenticated zeros. Every abort is the abort of a gate whose checks are data-independent (MAC checks, sacrifices,
-//! the spline's checks); the mixer adds no comparison or range check of its own.
+//! token's rows. `QK^T` is one batched product per KV head (`6t x 256` by `256 x Tc`), `E V` one per KV head
+//! (`6t x Tc` by `Tc x 256`), the non-causal entries of `E` authenticated zeros. Two ways to hold the cache ([`KvMode`]):
+//! - `Masked` (default): a row is masked once, when appended (`F = Y - B` opened between the evaluators, `B` kept as
+//! pair-held shares with MAC shares and as the PCG's replicated components); a product draws fresh masks only for its
+//! left operand (`6t x 256` for `QK^T`, `6t x Tc` for `E V`) and takes the products `A B` from the PCG against the stored
+//! components ([`Party::mask_append_a`], [`Party::matmul_masked_a`]; same MAC checks, same sacrifice). Per step nothing
+//! grows with `Tc x 256`: the correlated material is sized by the product's own output (`QK^T`) or left operand (`E V`).
+//! - `Legacy`: the cache is re-masked afresh by [`Party::matmul_pair_r`] in every call (`O(Tc 256)` bytes per step).
+//! `BONSAI_KV_LEGACY=1` selects `Legacy` for [`KvCache2::new`]. Every abort is the abort of a gate whose checks are
+//! data-independent (MAC checks, sacrifices, the spline's checks); the mixer adds no comparison or range check of its own.
 
 use super::layer::{RsqrtSite, FX};
 use super::layer_rns::rsqrt_wide_r;
@@ -103,6 +109,7 @@ use super::model::{f32s, sigmoid, PackedTernary, Proj, D, EPS};
 use super::mpc::ring::{Arith, Aw, Fm61, Fp61, Plane, AuthRing, ZmExt2};
 use super::mpc::rnsgates::Au2Ext;
 use super::mpc::ring::linear;
+use super::mpc::ringmpc::MaskedOperand;
 use super::mpc::*;
 use dark_nonlin::vec_spline3pc::VecSplineTable;
 use dark_pouw::bonsai_ternary_pouw::{GROUP, HADAMARD_BLOCK};
@@ -678,11 +685,37 @@ impl AttnPlan {
 // The mixer
 // =====================================================================================================================
 
+/// How the cache is held and read by the two matrix products of a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvMode {
+    /// `K`, `V` kept as authenticated pair-held shares; every `QK^T` and `E V` masks the whole cache afresh
+    /// ([`Party::matmul_pair_r`]), `O(Tc d)` bytes per step.
+    Legacy,
+    /// Each row is masked once, when appended (`F = Y - B` opened then, `B` kept as pair-held shares and PCG
+    /// components); a step opens only its own query / weight masks and takes output-sized correlations
+    /// ([`Party::mask_append_a`], [`Party::matmul_masked_a`]).
+    Masked,
+}
+
+impl KvMode {
+    /// [`KvMode::Masked`], or [`KvMode::Legacy`] when `BONSAI_KV_LEGACY` is set (A/B runs of the unchanged binary).
+    pub fn from_env() -> Self {
+        if std::env::var_os("BONSAI_KV_LEGACY").is_some() {
+            KvMode::Legacy
+        } else {
+            KvMode::Masked
+        }
+    }
+}
+
 /// Per-layer secret KV cache: per KV head, `len x AHD` keys (after norm and RoPE, `2^16`) and values (`2^16`), both planes,
-/// pair-held by [`DA`]'s evaluators.
+/// pair-held by [`DA`]'s evaluators ([`KvMode::Legacy`]), or held as masked rows ([`KvMode::Masked`]: `mo[g]` the keys,
+/// `mo[NKV + g]` the values of KV head `g`).
 pub struct KvCache2 {
     pub k: Vec<W>,
     pub v: Vec<W>,
+    pub mo: Vec<MaskedOperand<ZmExt2>>,
+    mode: KvMode,
     len: usize,
 }
 
@@ -694,13 +727,27 @@ impl Default for KvCache2 {
 
 impl KvCache2 {
     pub fn new() -> Self {
-        Self { k: vec![W::default(); NKV], v: vec![W::default(); NKV], len: 0 }
+        Self::with_mode(KvMode::from_env())
+    }
+    pub fn with_mode(mode: KvMode) -> Self {
+        let mo = if mode == KvMode::Masked { (0..2 * NKV).map(|_| MaskedOperand::new(AHD)).collect() } else { Vec::new() };
+        Self { k: vec![W::default(); NKV], v: vec![W::default(); NKV], mo, mode, len: 0 }
+    }
+    pub fn mode(&self) -> KvMode {
+        self.mode
     }
     pub fn len(&self) -> usize {
         self.len
     }
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+    /// Bytes this custodian stores for the cache (values and MACs).
+    pub fn stored_bytes(&self) -> usize {
+        match self.mode {
+            KvMode::Legacy => self.k.iter().chain(&self.v).map(|w| w.v.len() * 16 + w.m.len() * 32).sum(),
+            KvMode::Masked => self.mo.iter().map(|o| o.stored_bytes()).sum(),
+        }
     }
 }
 
@@ -921,11 +968,20 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     let qn = cat.range(0..nq);
     let kn = cat.range(nq..nq + nk);
     let vn = cat.range(nq + nk..nq + 2 * nk);
-    for r in 0..t {
-        for g in 0..NKV {
-            let o = (r * NKV + g) * AHD;
-            cache.k[g].extend(&kn.range(o..o + AHD));
-            cache.v[g].extend(&vn.range(o..o + AHD));
+    match cache.mode {
+        KvMode::Legacy => {
+            for r in 0..t {
+                for g in 0..NKV {
+                    let o = (r * NKV + g) * AHD;
+                    cache.k[g].extend(&kn.range(o..o + AHD));
+                    cache.v[g].extend(&vn.range(o..o + AHD));
+                }
+            }
+        }
+        KvMode::Masked => {
+            let rows_of = |x: &W, g: usize| x.gather(&(0..t).flat_map(|r| (r * NKV + g) * AHD..(r * NKV + g + 1) * AHD).collect::<Vec<_>>());
+            let news: Vec<W> = (0..NKV).map(|g| rows_of(&kn, g)).chain((0..NKV).map(|g| rows_of(&vn, g))).collect();
+            p.mask_append_a(DA, &news, &mut cache.mo);
         }
     }
     cache.len = tc;
@@ -933,8 +989,16 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     // ---- scores ----
     p.stage("attn_scores");
     let xs: Vec<W> = (0..NKV).map(|g| qn.gather(&(0..t).flat_map(|r| (0..GQA).flat_map(move |hh| (r * NH + g * GQA + hh) * AHD..(r * NH + g * GQA + hh + 1) * AHD)).collect::<Vec<_>>())).collect();
-    let ys: Vec<W> = (0..NKV).map(|g| cache.k[g].gather(&(0..AHD * tc).map(|i| (i % tc) * AHD + i / tc).collect::<Vec<_>>())).collect();
-    let zs = site_tamper(p, "attn_qk_open", "matmul_open", |p| p.matmul_pair_r(DA, &xs, &ys, GQA * t, AHD, tc, false)); // 2^32 = s 2^36
+    let zs = match cache.mode {
+        KvMode::Legacy => {
+            let ys: Vec<W> = (0..NKV).map(|g| cache.k[g].gather(&(0..AHD * tc).map(|i| (i % tc) * AHD + i / tc).collect::<Vec<_>>())).collect();
+            site_tamper(p, "attn_qk_open", "matmul_open", |p| p.matmul_pair_r(DA, &xs, &ys, GQA * t, AHD, tc, false)) // 2^32 = s 2^36
+        }
+        KvMode::Masked => {
+            let ks: Vec<&MaskedOperand<ZmExt2>> = cache.mo[..NKV].iter().collect();
+            site_tamper(p, "attn_qk_open", "matmul_open", |p| p.matmul_masked_a(DA, &xs, &ks, GQA * t, AHD, tc, true))
+        }
+    };
     // Rows rho = r NH + h, keys 0 ..= pos0 + r.
     let lens: Vec<usize> = (0..t * NH).map(|rho| pos0 + rho / NH + 1).collect();
     let mut zflat = W::default();
@@ -1040,7 +1104,13 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
             at += n;
         }
     }
-    let ou = site_tamper(p, "attn_av_triple", "pcg_handoff", |p| p.matmul_pair_r(DA, &es, &cache.v, GQA * t, tc, AHD, false)); // 2^36
+    let ou = match cache.mode {
+        KvMode::Legacy => site_tamper(p, "attn_av_triple", "pcg_handoff", |p| p.matmul_pair_r(DA, &es, &cache.v, GQA * t, tc, AHD, false)), // 2^36
+        KvMode::Masked => {
+            let vs: Vec<&MaskedOperand<ZmExt2>> = cache.mo[NKV..].iter().collect();
+            site_tamper(p, "attn_av_triple", "pcg_handoff", |p| p.matmul_masked_a(DA, &es, &vs, GQA * t, tc, AHD, false))
+        }
+    };
     let mut o_idx = vec![0usize; t * OD];
     let mut oflat = W::default();
     for x in &ou {
@@ -1080,7 +1150,10 @@ pub fn run_attn_mixer_traced(p: &mut Party, w: &AttnLayer, x0: &W, cache: &mut K
     tr(p, "h1", FX, &h1);
     if p.fire("attn_kv_cache") {
         // A cache share changed after this call's last use: only the next call reads it.
-        cache.k[0].v[0] = ZmExt2::add(cache.k[0].v[0], ZmExt2::from_i128(TAMPER_DELTA as i128));
+        match cache.mode {
+            KvMode::Legacy => cache.k[0].v[0] = ZmExt2::add(cache.k[0].v[0], ZmExt2::from_i128(TAMPER_DELTA as i128)),
+            KvMode::Masked => cache.mo[0].shift_mask_share(TAMPER_DELTA as i128),
+        }
     }
     p.stage("attn_done");
     h1
@@ -1671,5 +1744,225 @@ mod tests {
         eprintln!("accuracy: attn cos prefill {cp:.9} (max err {:.3e}), decode {cd:.9} (max err {:.3e})", maxerr(&attn_pre, &rows(&rf.attn, D, 0, t)), maxerr(&attn_dec, &rows(&rf.attn, D, t, 1)));
         eprintln!("ATTN_COST_JSON {{\"layer\":3,{},\"attn_cos_prefill\":{cp},\"attn_cos_decode\":{cd}}}", json.join(","));
         assert!(cp > 0.9999 && cd > 0.9999);
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // KV cache modes: masked-once rows against the whole-cache re-masking, on the mixer's own products
+    // ---------------------------------------------------------------------------------------------------------------
+
+    /// Pair-held authenticated copy of `vals` (custodian 0's input, `auth3`, handed to `DA`'s evaluators).
+    fn pair_input(p: &mut Party, vals: &[(u64, u64)]) -> W {
+        let mine: Vec<(u64, u64)> = if p.id == 0 { vals.to_vec() } else { vec![ZmExt2::zero(); vals.len()] };
+        let w = p.auth3_r::<ZmExt2>(&mine);
+        p.to_pair_r(&w, DA)
+    }
+
+    fn rand_vals(tag: &str, step: usize, n: usize) -> Vec<(u64, u64)> {
+        let mut s = Stream::new(&[9u8; 32], tag, step as u64);
+        (0..n).map(|_| ZmExt2::from_i128(s.below(1 << 16) as i128 - (1 << 15))).collect()
+    }
+
+    fn open_raw(p: &mut Party, x: &W) -> Vec<(u64, u64)> {
+        let (z, mz) = p.open_any_r::<ZmExt2>(2, x, "kv_ab");
+        if p.id != 2 {
+            p.record_r::<ZmExt2>(2, &z, &mz);
+        }
+        z
+    }
+
+    type StageBytes = std::collections::BTreeMap<String, (u64, u64, u64)>;
+
+    struct KvOut {
+        /// Per step: the legacy and masked `QK^T` and `E V` outputs equal the plaintext products (custodian 0).
+        legacy_ok: Vec<bool>,
+        masked_ok: Vec<bool>,
+        stages: StageBytes,
+        stored: (usize, usize),
+    }
+
+    /// Preload `pre` rows (blocks of at most 64, appended to both stores without products), then one step per entry of
+    /// `steps` (rows per step) through the paths on the same random pair-held operands: `QK^T` (`GQA t x AHD` by `AHD x Tc`)
+    /// and `E V` (`GQA t x Tc` by `Tc x AHD`) per KV head, as the mixer calls them. Stages `L{i}` (legacy products), `A{i}`
+    /// (masked append), `M{i}` (masked products); `legacy: false` skips the legacy path.
+    fn kv_scenario(p: &mut Party, pre: usize, steps: &[usize], legacy: bool, who_shift: Option<usize>) -> KvOut {
+        let mut lk: Vec<W> = vec![W::default(); NKV];
+        let mut lv: Vec<W> = vec![W::default(); NKV];
+        let mut mo: Vec<MaskedOperand<ZmExt2>> = (0..2 * NKV).map(|_| MaskedOperand::new(AHD)).collect();
+        let (mut kp, mut vp): (Vec<Vec<(u64, u64)>>, Vec<Vec<(u64, u64)>>) = (vec![Vec::new(); NKV], vec![Vec::new(); NKV]);
+        let mut out = KvOut { legacy_ok: Vec::new(), masked_ok: Vec::new(), stages: StageBytes::new(), stored: (0, 0) };
+        let cat = |v: &[Vec<(u64, u64)>]| v.concat();
+        // New rows `t` of every head under seed index `si`, pair-held and appended to the plaintext copy.
+        #[allow(clippy::type_complexity)]
+        let ingest = |p: &mut Party, si: usize, t: usize, lk: &mut Vec<W>, lv: &mut Vec<W>, kp: &mut Vec<Vec<(u64, u64)>>, vp: &mut Vec<Vec<(u64, u64)>>| -> (Vec<W>, Vec<W>) {
+            let knew: Vec<Vec<(u64, u64)>> = (0..NKV).map(|g| rand_vals(&format!("k{g}"), si, t * AHD)).collect();
+            let vnew: Vec<Vec<(u64, u64)>> = (0..NKV).map(|g| rand_vals(&format!("v{g}"), si, t * AHD)).collect();
+            p.stage("kv_inputs");
+            let kw = pair_input(p, &cat(&knew));
+            let vw = pair_input(p, &cat(&vnew));
+            let ksl: Vec<W> = (0..NKV).map(|g| kw.range(g * t * AHD..(g + 1) * t * AHD)).collect();
+            let vsl: Vec<W> = (0..NKV).map(|g| vw.range(g * t * AHD..(g + 1) * t * AHD)).collect();
+            for g in 0..NKV {
+                kp[g].extend_from_slice(&knew[g]);
+                vp[g].extend_from_slice(&vnew[g]);
+                if legacy {
+                    lk[g].extend(&ksl[g]);
+                    lv[g].extend(&vsl[g]);
+                }
+            }
+            (ksl, vsl)
+        };
+        let mut len = 0;
+        let mut blk = 0;
+        while len < pre {
+            let t = (pre - len).min(64);
+            let (ksl, vsl) = ingest(p, 1000 + blk, t, &mut lk, &mut lv, &mut kp, &mut vp);
+            p.stage("kv_preload");
+            let news: Vec<W> = ksl.iter().chain(&vsl).cloned().collect();
+            p.mask_append_a(DA, &news, &mut mo);
+            len += t;
+            blk += 1;
+        }
+        for (si, &t) in steps.iter().enumerate() {
+            let tc = len + t;
+            let m = GQA * t;
+            let (ksl, vsl) = ingest(p, si, t, &mut lk, &mut lv, &mut kp, &mut vp);
+            let qv: Vec<Vec<(u64, u64)>> = (0..NKV).map(|g| rand_vals(&format!("q{g}"), si, m * AHD)).collect();
+            let ev: Vec<Vec<(u64, u64)>> = (0..NKV).map(|g| rand_vals(&format!("e{g}"), si, m * tc)).collect();
+            let xs: Vec<W> = {
+                let q = pair_input(p, &cat(&qv));
+                (0..NKV).map(|g| q.range(g * m * AHD..(g + 1) * m * AHD)).collect()
+            };
+            let es: Vec<W> = {
+                let e = pair_input(p, &cat(&ev));
+                (0..NKV).map(|g| e.range(g * m * tc..(g + 1) * m * tc)).collect()
+            };
+            let tq: Vec<Vec<(u64, u64)>> = (0..NKV).map(|g| ZmExt2::matmul_fast_w(&qv[g], &kp[g], m, AHD, tc, true)).collect();
+            let tv_: Vec<Vec<(u64, u64)>> = (0..NKV).map(|g| ZmExt2::matmul_fast_w(&ev[g], &vp[g], m, tc, AHD, false)).collect();
+            let flat = |ws: &[W]| -> W {
+                let mut f = W::default();
+                for w in ws {
+                    f.extend(w);
+                }
+                f
+            };
+            let check = |p: &mut Party, zq: &[W], zv: &[W]| -> bool {
+                let (a, b) = (open_raw(p, &flat(zq)), open_raw(p, &flat(zv)));
+                p.id == 2 || (a == tq.concat() && b == tv_.concat())
+            };
+            if legacy {
+                p.stage(&format!("L{si}"));
+                let ys: Vec<W> = (0..NKV).map(|g| lk[g].gather(&(0..AHD * tc).map(|i| (i % tc) * AHD + i / tc).collect::<Vec<_>>())).collect();
+                let zq = p.matmul_pair_r(DA, &xs, &ys, m, AHD, tc, false);
+                let zv = p.matmul_pair_r(DA, &es, &lv, m, tc, AHD, false);
+                p.stage("kv_open");
+                out.legacy_ok.push(check(p, &zq, &zv));
+            }
+            p.stage(&format!("A{si}"));
+            let news: Vec<W> = ksl.iter().chain(&vsl).cloned().collect();
+            p.mask_append_a(DA, &news, &mut mo);
+            if si == 0 {
+                if let Some(who) = who_shift {
+                    if p.id == who && p.fire("attn_kv_cache") {
+                        mo[0].shift_mask_share(TAMPER_DELTA as i128);
+                    }
+                }
+            }
+            p.stage(&format!("M{si}"));
+            let ks: Vec<&MaskedOperand<ZmExt2>> = mo[..NKV].iter().collect();
+            let vs: Vec<&MaskedOperand<ZmExt2>> = mo[NKV..].iter().collect();
+            let zq = p.matmul_masked_a(DA, &xs, &ks, m, AHD, tc, true);
+            let zv = p.matmul_masked_a(DA, &es, &vs, m, tc, AHD, false);
+            p.stage("kv_open");
+            out.masked_ok.push(check(p, &zq, &zv));
+            len = tc;
+        }
+        p.stage("kv_end");
+        out.stages = p.net.stats.iter().map(|(k, s)| (k.clone(), (s.online_sent, s.offline_sent, s.rounds))).collect();
+        out.stored = (lk.iter().chain(&lv).map(|w| w.v.len() * 16 + w.m.len() * 32).sum(), mo.iter().map(|o| o.stored_bytes()).sum());
+        out
+    }
+
+    /// A prefill and three decode steps (one of two tokens) of the cache's two products: the masked-once path returns
+    /// exactly the plaintext products, as the whole-cache re-masking does (bit-exact in the ring: both are exact
+    /// products of the same authenticated operands), at every step and on every custodian.
+    #[test]
+    fn attn_kv_masked_equals_legacy_multistep() {
+        let r = three("kvab", |_| {}, |p| kv_scenario(p, 5, &[1, 2, 1, 1], true, None));
+        for (i, o) in r.iter().enumerate() {
+            let o = o.as_ref().unwrap_or_else(|| panic!("custodian {i} aborted"));
+            assert!(o.legacy_ok.iter().all(|&b| b), "custodian {i}: legacy product differs from the plaintext");
+            assert!(o.masked_ok.iter().all(|&b| b), "custodian {i}: masked product differs from the plaintext");
+            assert_eq!(o.legacy_ok.len(), 4);
+        }
+    }
+
+    /// Deviations at the masked path's own sites abort under the real checks; with the MAC check off the run completes
+    /// with a wrong product: a wrong share in the `Q K^T` opening, a wrong PCG product share (the `E V` hand-off), a
+    /// wrong share in the opening `Y - B` of an appended row, a stored mask share changed after the append.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn attn_kv_masked_rejects_deviations() {
+        let scenario = |class: &'static str, who: usize, mac_off: bool| {
+            three(
+                "kvdev",
+                move |p: &mut Party| {
+                    if p.id == who {
+                        p.tamper = Some(class.into());
+                    }
+                    if mac_off {
+                        p.checks.mac = false;
+                    }
+                },
+                move |p| kv_scenario(p, 3, &[1], false, Some(who)),
+            )
+        };
+        for (class, who) in [("matmul_open", (DA + 1) % 3), ("pcg_handoff", DA), ("mask_open", (DA + 1) % 3), ("attn_kv_cache", (DA + 1) % 3)] {
+            let real = scenario(class, who, false);
+            assert!(real.iter().any(|o| o.is_none()), "{class} by {who}: no custodian aborted");
+            if class == "pcg_handoff" {
+                continue;
+            }
+            let weak = scenario(class, who, true);
+            let weak: Vec<_> = weak.into_iter().map(|o| o.unwrap_or_else(|| panic!("{class}: the MAC-off run aborted"))).collect();
+            assert!(weak.iter().any(|o| o.masked_ok.iter().any(|&b| !b)), "{class}: the MAC-off run returned the honest products");
+            eprintln!("{class} by custodian {who}: real checker aborts; MAC off accepts a wrong product");
+        }
+    }
+
+    /// Bytes per decode step at several context lengths, whole-cache re-masking against masked-once rows (summed over the
+    /// three custodians, online + offline). `KV_AB_CTX` (comma list) sets the contexts, default `64,256,1024`. Where the
+    /// legacy opening (`4 (GQA AHD + AHD Tc) 16` bytes in one frame) exceeds `MAX_FRAME` it cannot run at all; its bytes
+    /// are then extrapolated linearly in `Tc` from the largest context that ran (printed as such).
+    #[test]
+    fn attn_kv_masked_traffic_per_step() {
+        let ctxs: Vec<usize> = std::env::var("KV_AB_CTX").ok().map(|v| v.split(',').map(|x| x.trim().parse().unwrap()).collect()).unwrap_or_else(|| vec![64, 256, 1024]);
+        let mut prev_ratio = 0.0;
+        let mut last_legacy: Option<(usize, u64)> = None;
+        for &ctx in &ctxs {
+            let legacy = 4 * (GQA * AHD + AHD * (ctx + 1)) * 16 <= crate::net::MAX_FRAME;
+            let r = three(&format!("kvbytes{ctx}"), |_| {}, move |p| kv_scenario(p, ctx, &[1], legacy, None));
+            let r: Vec<KvOut> = r.into_iter().map(|o| o.expect("a custodian aborted")).collect();
+            assert!(r.iter().all(|o| o.legacy_ok.iter().chain(&o.masked_ok).all(|&b| b)));
+            let sum = |name: &str| -> (u64, u64) { r.iter().fold((0, 0), |a, o| o.stages.get(name).map_or(a, |s| (a.0 + s.0, a.1 + s.1))) };
+            let (l, a, m) = (sum("L0"), sum("A0"), sum("M0"));
+            let (mut lt, at, mt) = (l.0 + l.1, a.0 + a.1, m.0 + m.1);
+            let mut tag = "measured";
+            if legacy {
+                last_legacy = Some((ctx, lt));
+            } else {
+                let (c0, b0) = last_legacy.expect("no legacy context ran");
+                lt = (b0 as f64 * (ctx + 1) as f64 / (c0 + 1) as f64) as u64;
+                tag = "EXTRAPOLATED (opening exceeds MAX_FRAME)";
+            }
+            eprintln!(
+                "ctx {ctx:>5}: decode step, QK^T + E V of one layer: legacy {:.3} MB [{tag}]; masked {:.3} MB (online {:.3}, offline {:.3}) + append of the new row {:.4} MB; ratio {:.2}x ({:.2}x with the append); stored per custodian: masked {:.1} MB",
+                lt as f64 / 1e6, mt as f64 / 1e6, m.0 as f64 / 1e6, m.1 as f64 / 1e6, at as f64 / 1e6, lt as f64 / mt as f64, lt as f64 / (mt + at) as f64, r[0].stored.1 as f64 / 1e6
+            );
+            eprintln!("KV_AB_JSON {{\"ctx\":{ctx},\"legacy_total\":{lt},\"legacy_measured\":{legacy},\"masked_online\":{},\"masked_offline\":{},\"append_online\":{},\"append_offline\":{}}}", m.0, m.1, a.0, a.1);
+            assert!(mt + at < lt, "the masked path moves more bytes than the whole-cache re-masking at context {ctx}");
+            let ratio = lt as f64 / (mt + at) as f64;
+            assert!(ratio >= prev_ratio * 0.97, "the saving shrinks with the context");
+            prev_ratio = ratio;
+        }
     }
 }
