@@ -145,23 +145,23 @@ fn powp(mut b: u64, mut e: u64) -> u64 {
 }
 
 #[inline(always)]
-fn mulq(a: u64, b: u64) -> u64 {
+pub(crate) fn mulq(a: u64, b: u64) -> u64 {
     (a as u128 * b as u128 % Q_STREAM as u128) as u64
 }
 
 #[inline(always)]
-fn addq(a: u64, b: u64) -> u64 {
+pub(crate) fn addq(a: u64, b: u64) -> u64 {
     let s = a + b;
     if s >= Q_STREAM { s - Q_STREAM } else { s }
 }
 
 #[inline(always)]
-fn subq(a: u64, b: u64) -> u64 {
+pub(crate) fn subq(a: u64, b: u64) -> u64 {
     if a >= b { a - b } else { a + Q_STREAM - b }
 }
 
 #[inline(always)]
-fn negq(a: u64) -> u64 {
+pub(crate) fn negq(a: u64) -> u64 {
     if a == 0 { 0 } else { Q_STREAM - a }
 }
 
@@ -178,12 +178,12 @@ pub(crate) fn powq(mut b: u64, mut e: u64) -> u64 {
 }
 
 #[inline]
-fn center_q(v: u64) -> i64 {
+pub(crate) fn center_q(v: u64) -> i64 {
     if v > Q_STREAM / 2 { v as i64 - Q_STREAM as i64 } else { v as i64 }
 }
 
 #[inline]
-fn res_q(v: i128) -> u64 {
+pub(crate) fn res_q(v: i128) -> u64 {
     v.rem_euclid(Q_STREAM as i128) as u64
 }
 
@@ -316,7 +316,7 @@ pub(crate) fn spec_of(aux: &Aux, p: &[u64]) -> Spec {
     Spec { lo, hi }
 }
 
-fn spec_small(aux: &Aux, d: &[i64]) -> Vec<u64> {
+pub(crate) fn spec_small(aux: &Aux, d: &[i64]) -> Vec<u64> {
     let mut v: Vec<u64> = d.iter().map(|&x| to_aux(x)).collect();
     aux.fwd(&mut v);
     v
@@ -329,11 +329,11 @@ pub(crate) struct Acc {
 }
 
 impl Acc {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         Self { lo: vec![0; n], hi: vec![0; n] }
     }
 
-    fn mul_add(&mut self, s: &Spec, d: &[u64]) {
+    pub(crate) fn mul_add(&mut self, s: &Spec, d: &[u64]) {
         for ((a, &x), &y) in self.lo.iter_mut().zip(&s.lo).zip(d) {
             *a = addp(*a, mulp(x, y));
         }
@@ -342,7 +342,7 @@ impl Acc {
         }
     }
 
-    fn finish(mut self, aux: &Aux) -> Vec<u64> {
+    pub(crate) fn finish(mut self, aux: &Aux) -> Vec<u64> {
         aux.inv(&mut self.lo);
         aux.inv(&mut self.hi);
         self.lo.iter().zip(&self.hi).map(|(&l, &h)| res_q(from_aux(l) + (from_aux(h) << LIMB_BITS))).collect()
@@ -350,7 +350,7 @@ impl Acc {
 }
 
 /// `p * d mod (X^n + 1, q)` for `d` small, exactly.
-fn ring_mul_small(aux: &Aux, p: &[u64], d: &[i64]) -> Vec<u64> {
+pub(crate) fn ring_mul_small(aux: &Aux, p: &[u64], d: &[i64]) -> Vec<u64> {
     let (sp, sd) = (spec_of(aux, p), spec_small(aux, d));
     let mut acc = Acc::new(p.len());
     acc.mul_add(&sp, &sd);
@@ -432,7 +432,7 @@ pub fn decompose(c: u64, z_bits: u32, ell: usize) -> Vec<i64> {
     out
 }
 
-fn decompose_poly(p: &[u64], z_bits: u32, ell: usize) -> Vec<Vec<i64>> {
+pub(crate) fn decompose_poly(p: &[u64], z_bits: u32, ell: usize) -> Vec<Vec<i64>> {
     let mut out = vec![vec![0i64; p.len()]; ell];
     for (c, &v) in p.iter().enumerate() {
         for (l, d) in decompose(v, z_bits, ell).into_iter().enumerate() {
@@ -1028,7 +1028,7 @@ impl KskUpload {
     }
 }
 
-fn cbd(st: &mut FieldStream) -> i64 {
+pub(crate) fn cbd(st: &mut FieldStream) -> i64 {
     let x = st.next_u64();
     let m = (1u64 << STREAM_CBD_ETA) - 1;
     (x & m).count_ones() as i64 - ((x >> STREAM_CBD_ETA) & m).count_ones() as i64
