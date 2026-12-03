@@ -1,0 +1,48 @@
+import DragonsBreath.DropletSwarm
+import DragonsBreath.TwistedPauli
+import DragonsBreath.CohomologyStokes
+import DragonsBreath.PositiveCryptanalysis
+
+#print axioms DragonsBreath.m31_prime
+#print axioms DragonsBreath.fibreCount_uniform
+#print axioms DragonsBreath.esum_comp_surj
+#print axioms DragonsBreath.card_eq_fibre_mul
+#print axioms DragonsBreath.mulVec_surjective
+#print axioms DragonsBreath.DropletSwarm.t_collusion_privacy
+#print axioms DragonsBreath.DropletSwarm.droplet_reconstruction_exact
+#print axioms DragonsBreath.DropletSwarm.codeword_eq_of_close
+#print axioms DragonsBreath.DropletSwarm.slash_cert_sound
+#print axioms DragonsBreath.DropletSwarm.m31_deployed_collusion_privacy
+#print axioms DragonsBreath.DropletSwarm.m31_deployed_reconstruction_exact
+#print axioms DragonsBreath.DropletSwarm.m31_deployed_slash_cert_sound
+#print axioms DragonsBreath.TwistedPauli.symplectic_cocycle
+#print axioms DragonsBreath.TwistedPauli.rho_gauge_rescaling_invariant
+#print axioms DragonsBreath.TwistedPauli.basisMul_assoc
+#print axioms DragonsBreath.TwistedPauli.commutation_nondegenerate
+#print axioms DragonsBreath.TwistedPauli.alpha_regular_center
+#print axioms DragonsBreath.TwistedPauli.alpha_regular_subgroup_obstruction
+#print axioms DragonsBreath.TwistedPauli.int_alpha_regular_center
+#print axioms DragonsBreath.TwistedPauli.int_sign_gauge_ne_zero
+#print axioms DragonsBreath.TwistedPauli.oriented_product_identity
+#print axioms DragonsBreath.TwistedPauli.matrix_triple_reconstruction
+#print axioms DragonsBreath.TwistedPauli.basis_cocycle_additive_shares
+#print axioms DragonsBreath.Cohomology.d1_d0
+#print axioms DragonsBreath.Cohomology.bd1_bd2
+#print axioms DragonsBreath.Cohomology.pair_bd1_d0
+#print axioms DragonsBreath.Cohomology.pair_bd2_d1
+#print axioms DragonsBreath.Cohomology.coboundary_vanishes_on_cycles
+#print axioms DragonsBreath.Cohomology.gauge_invariance
+#print axioms DragonsBreath.Cohomology.Triangulation.incidence
+#print axioms DragonsBreath.Cohomology.triangle_gauge_cancellation
+#print axioms DragonsBreath.Cohomology.triangle_gauge_numeric
+#print axioms DragonsBreath.Cohomology.triangle_bd2_values
+#print axioms DragonsBreath.PositiveCryptanalysis.restrictCode_surjective
+#print axioms DragonsBreath.PositiveCryptanalysis.junta_expectation_eq
+#print axioms DragonsBreath.PositiveCryptanalysis.dual_distance_fools_low_degree
+#print axioms DragonsBreath.PositiveCryptanalysis.dual_distance_fools_low_degree_avg
+#print axioms DragonsBreath.PositiveCryptanalysis.noisy_character_bias
+#print axioms DragonsBreath.PositiveCryptanalysis.noisy_character_bias_le
+#print axioms DragonsBreath.PositiveCryptanalysis.matrix_ring_has_no_proper_two_sided_ideal
+#print axioms DragonsBreath.PositiveCryptanalysis.matrix_hom_injective_of_ne_zero
+#print axioms DragonsBreath.PositiveCryptanalysis.matrix_hom_injective
+#print axioms DragonsBreath.PositiveCryptanalysis.nested_security
