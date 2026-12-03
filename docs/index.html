@@ -11,7 +11,8 @@
 <header class="topbar">
   <a class="brand" href="#">pan<span>zk</span></a>
   <nav class="nav" aria-label="Primary navigation">
-    <a href="#studio">Live Passkey</a>
+    <a href="#studio">Live Passkey &amp; Vault</a>
+    <a href="#devnet">Solana Devnet</a>
     <a href="#passkey">Passkey Explorer</a>
     <a href="#pipeline">Compiler Pipeline</a>
     <a href="#benchmarks">Benchmarks</a>
@@ -93,19 +94,22 @@
   <section id="studio" class="section">
     <div class="section-head">
       <div>
-        <div class="eyebrow">Real WebAuthn &middot; Real WebAssembly</div>
-        <h2>Live WebAuthn Passkey &rarr; Zero-Knowledge Proof</h2>
+        <div class="eyebrow">Real WebAuthn &middot; PRF Snapshot Vault &middot; WebAssembly</div>
+        <h2>Live 1-Tap Passkey Delegation, Encrypted KV/Steering Vault &amp; <code>DRGDEL01</code> Bundle</h2>
       </div>
       <p class="section-note">
-        <code>panzk_passkey.wasm</code> (<code>wasm32-unknown-unknown</code>, <code>+simd128</code>) runs in a Web Worker. Your authenticator signs with
-        <code>navigator.credentials</code>; the proof shows that the committed credential signed this page's challenge without revealing the key or the signature.
+        <code>panzk_passkey.wasm</code> (<code>wasm32-unknown-unknown</code>, <code>+simd128</code>) runs in a Web Worker. One <code>navigator.credentials.get</code> tap signs
+        <code>SHA-256(&quot;DRGCHN/PASSKEY-DELEGATE/v1&quot; || pk_chan || epoch)</code>, derives AES-256-GCM &amp; blinded KV-index keys from <code>WebAuthn prf</code>, seals a versioned
+        <code>DRGSNAP1</code> session snapshot (monotonic <code>DRGCHN01</code> checkpoint + private residual-steering vector + conversation-prefix HMAC index), and exports a verifiable
+        <code>DRGDEL01</code> <code>DelegationBundle</code> for <code>dreggference-node</code> / <code>keygate</code>.
       </p>
     </div>
     <div class="explorer-shell">
       <div class="toggle-row">
         <button class="btn primary" id="studio-create" type="button" disabled>1. Create Passkey (TouchID / Security Key)</button>
         <button class="btn primary" id="studio-prove" type="button" data-needs="credential" disabled>2. Sign Challenge &amp; Prove in ZK</button>
-        <button class="btn primary" id="studio-tap" type="button" data-needs="credential" disabled>3. One-tap login: channel key, vault, ZK delegation</button>
+        <button class="btn primary" id="studio-tap" type="button" data-needs="credential" disabled>3. One-tap login: delegate, seal/recover DRGSNAP1 &amp; export DRGDEL01</button>
+        <button class="btn" id="studio-clear-mem" type="button" data-needs="hasSession" disabled>4. Simulate Browser Close / Device Switch (wipe WASM keys)</button>
         <label class="studio-tier">Security tier
           <select id="studio-tier">
             <option value="Everyday80" selected>Everyday80 (&ge; 80-bit quantum)</option>
@@ -120,11 +124,51 @@
         <div class="m-box"><span>clientDataJSON</span><strong id="studio-cdj">&mdash;</strong></div>
         <div class="m-box"><span>Verdict</span><strong id="studio-verdict">&mdash;</strong></div>
       </div>
-      <div class="metrics-strip">
-        <div class="m-box"><span>Channel voucher</span><strong id="studio-tap-voucher">&mdash;</strong></div>
-        <div class="m-box"><span>Memory vault</span><strong id="studio-tap-vault">&mdash;</strong></div>
-        <div class="m-box"><span>Delegation</span><strong id="studio-tap-delegate">&mdash;</strong></div>
+      <div class="metrics-strip studio-three">
+        <div class="m-box"><span>Channel voucher (<code>DRGCHN01</code>)</span><strong id="studio-tap-voucher">&mdash;</strong></div>
+        <div class="m-box"><span>PRF snapshot vault (<code>DRGSNAP1</code>)</span><strong id="studio-tap-vault">&mdash;</strong></div>
+        <div class="m-box"><span>Delegation bundle (<code>DRGDEL01</code>)</span><strong id="studio-tap-delegate">&mdash;</strong></div>
       </div>
+
+      <div class="studio-grid">
+        <div class="studio-subcard">
+          <h3>Private Residual-Steering &amp; Blinded KV-Prefix Config (Sealed in <code>DRGSNAP1</code>)</h3>
+          <div class="studio-fields">
+            <label>Layer index <input id="studio-steer-layer" type="number" min="0" max="128" value="16"></label>
+            <label>Steering gain &alpha; <input id="studio-steer-gain" type="number" step="0.05" value="1.25"></label>
+            <label>Preset tag <input id="studio-steer-label" type="text" value="concise-technical-v1"></label>
+            <label>Model ID <input id="studio-model-id" type="number" min="1" value="1"></label>
+            <label class="wide">Residual steering vector (<code>Q8.7</code> <code>i16</code> coords)
+              <input id="studio-steer-coords" type="text" value="256,-128,64,512,-384,96,0,-16">
+            </label>
+            <label class="wide">Conversation prefix (indexed via blinded <code>HMAC-SHA256(kv_index_key, &hellip;)</code>)
+              <input id="studio-kv-prefix" type="text" value="system: dark-pouw v1 | model #1\nuser: ">
+            </label>
+            <label>Prefilled tokens <input id="studio-kv-tokens" type="number" min="1" value="1024"></label>
+          </div>
+          <div class="studio-kv-readout">
+            <div><span>Checkpoint recovery:</span> <code id="studio-snap-checkpoint">&mdash;</code></div>
+            <div><span>Recovered steering:</span> <code id="studio-snap-steering">&mdash;</code></div>
+            <div><span>KV prefix HMAC index:</span> <code id="studio-snap-kv">&mdash;</code></div>
+          </div>
+        </div>
+
+        <div class="studio-subcard">
+          <h3>Verifiable <code>DelegationBundle</code> Export (<code>dreggference-node</code> / <code>keygate</code>)</h3>
+          <p class="studio-note">
+            Self-contained <code>DRGDEL01</code> bundle carrying <code>(pk_chan, epoch)</code>, the zero-knowledge passkey proof over
+            <code>delegation_challenge(pk_chan, epoch)</code>, and the latest <code>127 B</code> <code>DRGCHN/STATE/v1</code> voucher — zero <code>credentialId</code> or <code>prf</code> bytes.
+          </p>
+          <div class="toggle-row">
+            <button class="btn" id="studio-verify-bundle" type="button" data-needs="bundleReady" disabled>Re-verify DRGDEL01 in WASM</button>
+            <button class="btn" id="studio-copy-bundle" type="button" data-needs="bundleReady" disabled>Copy JSON Manifest</button>
+            <button class="btn" id="studio-download-bundle" type="button" data-needs="bundleReady" disabled>Download .drgdel</button>
+          </div>
+          <p class="studio-note"><code id="studio-bundle-summary">Run step 3 to generate and verify a DRGDEL01 DelegationBundle.</code></p>
+          <pre id="studio-bundle-json" class="studio-log">&mdash;</pre>
+        </div>
+      </div>
+
       <p>Credential commitment: <code id="studio-commit">&mdash;</code></p>
       <div class="toggle-row">
         <button class="btn" id="studio-tamper-proof" type="button" data-needs="proved" disabled>Tamper: flip 1 proof bit</button>
@@ -134,6 +178,43 @@
       <p id="studio-status" role="status">Loading panzk_passkey.wasm&hellip;</p>
       <pre id="studio-log" class="studio-log"></pre>
       <span id="studio-qx" hidden></span>
+    </div>
+  </section>
+
+  <section id="devnet" class="section">
+    <div class="section-head">
+      <div>
+        <div class="eyebrow">Live Read-Only Solana Devnet State Inspector</div>
+        <h2>Inspect <code>dreggference</code> (<code>DRGCHN01</code> / <code>DRGMODL2</code>) on Public Devnet</h2>
+      </div>
+      <p class="section-note">
+        Read-only JSON-RPC decoder for live <code>dreggference-program</code> (<a href="https://explorer.solana.com/address/Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En?cluster=devnet"><code>Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En</code></a>; sibling <code>qsag</code> PQ treasury: <a href="https://explorer.solana.com/address/9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn?cluster=devnet"><code>9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn</code></a>). Mainnet-Beta endpoints and genesis hash are hard-blocked.
+      </p>
+    </div>
+    <div class="explorer-shell">
+      <div class="studio-fields devnet-bar">
+        <label class="wide">Devnet / Localnet RPC URL
+          <input id="devnet-rpc-url" type="text" value="https://api.devnet.solana.com">
+        </label>
+        <label class="wide">Program ID (<code>dreggference-program</code>)
+          <input id="devnet-program-id" type="text" value="Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En">
+        </label>
+        <label class="wide">Optional <code>DRGCHN01</code> Channel PDA Lookup
+          <input id="devnet-channel-pda" type="text" placeholder="Base58 channel PDA (or click Use Studio PDA)">
+        </label>
+      </div>
+      <div class="toggle-row">
+        <button class="btn primary" id="devnet-sync-btn" type="button">Sync Live Solana Devnet State</button>
+        <button class="btn" id="devnet-use-studio-pda" type="button">Use Studio Channel PDA</button>
+      </div>
+      <div class="metrics-strip studio-four">
+        <div class="m-box"><span>Confirmed Slot</span><strong id="devnet-slot">&mdash;</strong></div>
+        <div class="m-box"><span>Configs / Models</span><strong id="devnet-configs-models">&mdash;</strong></div>
+        <div class="m-box"><span>Operator Bonds</span><strong id="devnet-operators">&mdash;</strong></div>
+        <div class="m-box"><span>Active Channels</span><strong id="devnet-channels">&mdash;</strong></div>
+      </div>
+      <p id="devnet-status" class="studio-note">Ready to query read-only Solana Devnet accounts owned by <code>Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En</code>.</p>
+      <pre id="devnet-log" class="studio-log">Click &ldquo;Sync Live Solana Devnet State&rdquo; to decode live DRGCONF4, DRGMODL2, DRGOPBD4, DRGREG02, DRGCHN01, and DRGCSL01 accounts.</pre>
     </div>
   </section>
 
@@ -363,6 +444,7 @@
         <ul class="plain-list">
           <li><strong><code>pan_sound_strong</code> &amp; <code>CompilerBridge</code> (<code>hol_panSem_*</code>):</strong> Connects any standard HOL model <code>(M, R)</code> satisfying <code>PanEvaluateEquations M R</code> to compiled entries, <code>&theta;</code>-loops, call inlining, <code>O(1)</code> Twist RAM, subword loads/stores, and angelic <code>@witness</code> + typed FFI.</li>
           <li><strong><code>zk_passkey_ring71_tail_rbr_sound</code>:</strong> Kernel-checks <code>p256LinkedRing71TailSchedule_ok</code> (400-bit Merkle WHIR-R0 + <code>Ring71</code> tail, <code>&le; 2^-128</code> QROM at <code>2^64</code> queries) composed with binary VOLE (<code>qromS</code>) and 3&times;128-bit MAC link.</li>
+          <li><strong><code>passkey_channel_delegation_sound</code>:</strong> Binds <code>DRGCHN01</code> <code>(channel, seq, cum_fee, mmr_root, receipt_leaf)</code> state vouchers under <code>pk_chan</code> to the committed P-256 credential behind <code>pk_commit</code> over <code>SHA-256(&quot;DRGCHN/PASSKEY-DELEGATE/v1&quot; || pk_chan || epoch)</code> while proving <code>base64url</code>/<code>clientDataOk</code> challenge uniqueness (cross-epoch assertion reuse needs a 66-byte SHA-256 collision), Solana tx header non-confusion, and that the exported view and the <code>768</code>-bit witness interface never read <code>credentialId</code> or <code>WebAuthn prf</code> vault outputs (<code>519/519</code> <code>lake build</code> jobs green).</li>
           <li><strong><code>AngelicCert</code> &amp; <code>sha256_xorand_sound</code>:</strong> End-to-end soundness for <code>U256</code> arithmetic, overflow-guarded <code>@farkas_cert</code>, <code>@merkle_verify</code>, and 23,296-row <code>GF(2)</code> SHA-256.</li>
         </ul>
       </article>

@@ -53,7 +53,7 @@ Android and cross-origin assertions run to about 450.
 
 ## Proof size and cost
 
-Measurements use the 132-byte `valid` vector on Linux AMD EPYC-Milan (`bb2`, `DSIG_THREADS=32`,
+Measurements use the 132-byte `valid` vector on 32-core Linux AMD EPYC-Milan (`DSIG_THREADS=32`,
 `--release`, `RUSTFLAGS='-C target-cpu=native'`). Each row runs in a fresh process; Peak RSS is
 measured via `/usr/bin/time -v` across setup, proving (2 runs), wire roundtrip, and verification.
 Sizes are exact canonical wire lengths (`to_bytes().len()`).
@@ -99,6 +99,32 @@ addresses). Measured on an Apple-silicon laptop, 3 runs per tier, `RUNS=3`:
 Tampering with one proof bit or one challenge bit is rejected in both tiers, and a proof made in WebAssembly verifies
 under the native verifier. `cargo test --release -p panzk-passkey-wasm --test webauthn` proves real ES256 assertions of
 195, 300, 450 and 512 bytes natively, and refuses 513.
+
+### One-tap `WebAuthn prf` snapshot vault, `DRGDEL01` delegation bundles & Lean mechanization
+
+- **Mechanized delegation & hiding (`lean/PanZk/Passkey/Delegation.lean`, `0 sorry`, `0 native_decide`):**
+  `passkey_channel_delegation_sound` and `passkey_channel_delegation_rbr_sound_qromS` prove that verifying
+  `ZkPasskeySystem` on `challenge = SHA-256("DRGCHN/PASSKEY-DELEGATE/v1" || pk_chan || epoch_le8)` together with a
+  `127 B` `DRGCHN/STATE/v1` Ed25519 voucher under `pk_chan` binds `(channel, seq, cum_fee, mmr_root, receipt_leaf)` to
+  the ES256 credential behind `pk_commit`, proves `base64url` and `clientDataOk` challenge uniqueness (cross-epoch
+  assertion reuse reduces to a 66-byte SHA-256 collision), establishes Solana legacy/`v0` transaction non-confusion,
+  and models the hiding of `credentialId` and `prf` vault outputs: `delegation_hides_credentialId_and_prf` shows the
+  exported view, `verifies` and the `768`-bit witness interface are by construction independent of `credentialId`,
+  `prf` and vault plaintext (the `Assertion` witness carries none of them; this is a property of the model, not a
+  cryptographic argument), while `delegation_cross_epoch_mac_hvzk` composes the HVZK of `zk_passkey_mac_hvzk` with
+  cross-epoch preimage distinctness.
+- **Versioned `DRGSNAP1` encrypted session snapshots (`crates/panzk-passkey-wasm/src/chan.rs`):**
+  `HKDF-SHA256` derives domain-separated `vault_key`, `wrap_key`, and `kv_index_key` from the 32-byte `prf` secret.
+  `DRGSNAP1` seals the latest monotonic `DRGCHN01` checkpoint `(channel_pda, seq, cum_fee, mmr_root, receipt_leaf, user_sig)`
+  (enforcing anti-rollback on restore), private `Q8.7` residual-steering vectors, and blinded
+  `HMAC-SHA256(kv_index_key, "DRGCHN/KV-PREFIX/v1" || prefix)` KV-cache indices.
+- **Verifiable `DRGDEL01` `DelegationBundle` & live Devnet inspector (`crates/panzk-passkey/src/delegation.rs`, `docs/studio.js`):**
+  Exports self-contained `DRGDEL01` bundles (statement, `ZkSpinePasskeyProof`, optional voucher) with no `credentialId`
+  or `prf` bytes; `DelegationBundle::verify_with` recomputes the challenge from `(pk_chan, epoch)`, never trusting a
+  supplied one, and takes the Ed25519 verifier as a parameter (the wasm passes the strict RFC 8032 `verify_strict`
+  that `dreggference-node` also uses, and rejects non-canonical `127 B` messages). The voucher layout is
+  `dreggference_wire::channel::ChannelState::message` and `keygate`'s `TAG_SIGN_CHANNEL_STATE = 4`; `docs/` inspects
+  live `dreggference-program` (`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`) accounts on Solana Devnet read-only.
 
 Porting to a 32-bit `usize` found two bugs the 64-bit targets hid: the Ligero geometry estimate multiplied
 `queries * rows * 8` in `usize`, which wraps and chose a multi-gigabyte matrix, and a 400 KiB lookup table overflowed the

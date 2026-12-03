@@ -3,8 +3,8 @@
 Correctness runs, not timing runs. The box was shared and loaded; times are recorded only to
 show scale. Timing runs belong on an idle box with `-C target-cpu=native`.
 
-**Box.** persvati, 24 cores, load average 37 to 60 during the runs. `cargo test --release`,
-`CARGO_BUILD_JOBS=8`, `RAYON_NUM_THREADS=8`, under `swarm-build` with a 24 GB cap.
+**Host.** 24-core Linux workstation, load average 37 to 60 during the runs. `cargo test --release`,
+`CARGO_BUILD_JOBS=8`, `RAYON_NUM_THREADS=8`, with a 24 GB cgroup memory cap.
 
 **Revisions.** panzk `ebf1dd7`; dsig-v2 `7bcb322`, and `d953e34` for the two spine tests fixed
 after this run.

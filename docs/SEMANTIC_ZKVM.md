@@ -747,7 +747,7 @@ is compiled along two independent backends and verified bit-for-bit on identical
 * **Target B (succinct ZK):** proved and verified via `panzk-zkvm`'s zero-knowledge hiding spine
   (`System::embedded_zk(k)`).
 
-Measured dual-target verification on x86-64 Linux (`bb2`, `DSIG_THREADS=32`, `--release`, `target-cpu=native`), updated onto the unified `GF(2^64)` `ZK-Ligero` + Frigo–shelat Trace Bit-Packing `ZkSpine` (`dsig-v2 @ ba20799`):
+Measured dual-target verification on 32-core x86-64 Linux (`DSIG_THREADS=32`, `--release`, `target-cpu=native`), updated onto the unified `GF(2^64)` `ZK-Ligero` + Frigo–shelat Trace Bit-Packing `ZkSpine` (`dsig-v2 @ ba20799`):
 
 | Payload (`k`) | Profile / Backend | Target B `zk_prove` / `zk_verify` | ZK proof size | Peak RSS |
 | --- | --- | --- | ---: | ---: |
@@ -796,7 +796,7 @@ at `PRICE_SCALE = 1_000_000`.
   `rejects_tampered_price_field`, `rejects_forged_poly1305_tag`, `rejects_leaked_auth_header`, and
   `rejects_wrong_tls13_inner_content_type`.
 
-Measured on Linux AMD EPYC-Milan (`bb2`, `DSIG_THREADS=32`, `--release`, `target-cpu=native`,
+Measured on 32-core Linux AMD EPYC-Milan (`DSIG_THREADS=32`, `--release`, `target-cpu=native`,
 `DSIG_THREADS=32 target/release/examples/zktls_oracle_bench`):
 
 | `panzk-zktls` profile & engine | Rows / Constraints | Warm prove | Warm verify | Proof size | Hiding hits |
