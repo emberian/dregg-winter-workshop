@@ -24,6 +24,13 @@ Block-negacyclic public matrix, linear scan, single-key ring packing with two ma
    (ePrint 2026/3039), an honest linear sketch passes every probe, and for a wrong answer exactly one value of a
    probe coordinate passes when the modulus is a field.
 
+5. **Direct response relation** (`scan_probe_adjoint`, `direct_complete`, `direct_sound`): with a native `Z_q`
+   query the response is `b* = B W + H ksk`, an honest answer passes every probe `(u, c) = (W rho, H^T rho)`, and a
+   wrong coordinate passes at most one value of `rho_i`. `Y5`/`Z` are not sent on the happy path.
+6. **No modulus switch of `b*`** (`wrap_pair_residue`): a small-probe tolerance check is fooled by `(q + 1) / 2` on
+   two coordinates.
+7. **Deployed shapes** (`everyday80`, `standard128`, `sketchBytes`, `responseBytes`): sizes of the happy-path wire.
+
 Outside this file: the Galois trace identity `sum_{g in Z_{2n}^*} tau_g(f) = n f_0` that makes the target
 `Y + n^{-1} sum_g tau_g(s) V_g` equal the message (it enters `two_mask_decrypt` as the hypothesis `htarget`), the
 Bernstein tails behind the noise bounds (they enter as `total < Delta / 2`), and exactness of the auxiliary-prime
@@ -450,5 +457,127 @@ theorem probe_unique (δi r1 r2 rest : R) (hcancel : ∀ x y, δi * x = δi * y 
   grind
 
 end Probe
+
+/-! ## 5. The direct response relation (`DirectStreamSketch`) -/
+
+section Direct
+
+variable {R : Type} [CommRing R]
+
+theorem sumTo_split_at (f : Nat → R) (i : Nat) : ∀ n, i < n →
+    sumTo f n = sumTo (fun j => if j = i then 0 else f j) n + f i
+  | 0, h => absurd h (Nat.not_lt_zero _)
+  | n + 1, h => by
+    simp only [sumTo]
+    by_cases hi : i = n
+    · subst hi
+      have : sumTo f i = sumTo (fun j => if j = i then 0 else f j) i :=
+        sumTo_congr _ _ i (fun r hr => by simp [Nat.ne_of_lt hr])
+      rw [← this]; simp; grind
+    · have ih := sumTo_split_at f i n (by omega)
+      have hn : n ≠ i := fun h => hi h.symm
+      rw [ih]; simp only [hn, ite_false]; grind
+
+/-- **`scan_probe_adjoint`**: `<rho, B W> = <W rho, B>` for the scan `(B W)_j = sum_k B_k W_{k j}`. -/
+theorem scan_probe_adjoint (K N : Nat) (W : Nat → Nat → R) (B rho : Nat → R) :
+    sumTo (fun j => rho j * sumTo (fun k => B k * W k j) K) N =
+      sumTo (fun k => sumTo (fun j => W k j * rho j) N * B k) K := by
+  have h := probe_adjoint N K (fun j k => W k j) B rho
+  have e1 : ∀ j, rho j * sumTo (fun k => B k * W k j) K = rho j * sumTo (fun k => W k j * B k) K := by
+    intro j; congr 1; exact sumTo_congr _ _ K (fun k _ => by grind)
+  rw [sumTo_congr _ _ N (fun j _ => e1 j), h]
+  exact sumTo_congr _ _ K (fun k _ => by
+    have : sumTo (fun j => rho j * W k j) N = sumTo (fun j => W k j * rho j) N :=
+      sumTo_congr _ _ N (fun j _ => by grind)
+    rw [this])
+
+/-- **`direct_complete`**: an honest response `b*_j = (B W)_j + (H ksk)_j` passes every probe of the direct
+sketch `u = W rho`, `c = H^T rho`: `<rho, b*> = <u, B> + <c, ksk>`. -/
+theorem direct_complete (K N L : Nat) (W : Nat → Nat → R) (H : Nat → Nat → R) (B ksk rho bstar : Nat → R)
+    (hb : ∀ j, bstar j = sumTo (fun k => B k * W k j) K + sumTo (fun l => H j l * ksk l) L) :
+    sumTo (fun j => rho j * bstar j) N =
+      sumTo (fun k => sumTo (fun j => W k j * rho j) N * B k) K +
+        sumTo (fun l => sumTo (fun j => rho j * H j l) N * ksk l) L := by
+  have e : ∀ j, rho j * bstar j =
+      rho j * sumTo (fun k => B k * W k j) K + rho j * sumTo (fun l => H j l * ksk l) L := by
+    intro j; rw [hb j]; grind
+  rw [sumTo_congr _ _ N (fun j _ => e j), sumTo_add, scan_probe_adjoint, probe_adjoint]
+
+/-- **`direct_sound`** (extractor form). A response `b'` that differs from the honest `b` at coordinate `i` by a
+cancellable `delta_i` (any nonzero element of the field `Z_q`) passes at most one value of `rho_i`: two probes
+that agree off `i` and both accept `b'` agree at `i`. The extractor is the tampered coordinate itself,
+`extract b b' = i` with `b' i ≠ b i`; the sketch's accept predicate at `extract b b'` is the probe equation. -/
+theorem direct_sound (N i : Nat) (hi : i < N) (b b' : Nat → R) (rho1 rho2 : Nat → R)
+    (hagree : ∀ j, j ≠ i → rho1 j = rho2 j)
+    (hcancel : ∀ x y, (b' i - b i) * x = (b' i - b i) * y → x = y)
+    (hpass1 : sumTo (fun j => rho1 j * b' j) N = sumTo (fun j => rho1 j * b j) N)
+    (hpass2 : sumTo (fun j => rho2 j * b' j) N = sumTo (fun j => rho2 j * b j) N) : rho1 i = rho2 i := by
+  have hd : ∀ rho : Nat → R, sumTo (fun j => rho j * (b' j - b j)) N =
+      sumTo (fun j => rho j * b' j) N - sumTo (fun j => rho j * b j) N := by
+    intro rho
+    have : sumTo (fun j => rho j * b' j) N =
+        sumTo (fun j => rho j * (b' j - b j)) N + sumTo (fun j => rho j * b j) N := by
+      rw [← sumTo_add]; exact sumTo_congr _ _ N (fun j _ => by grind)
+    grind
+  have z1 : sumTo (fun j => rho1 j * (b' j - b j)) N = 0 := by rw [hd]; grind
+  have z2 : sumTo (fun j => rho2 j * (b' j - b j)) N = 0 := by rw [hd]; grind
+  have s1 := sumTo_split_at (fun j => rho1 j * (b' j - b j)) i N hi
+  have s2 := sumTo_split_at (fun j => rho2 j * (b' j - b j)) i N hi
+  have hrest : sumTo (fun j => if j = i then 0 else rho1 j * (b' j - b j)) N =
+      sumTo (fun j => if j = i then 0 else rho2 j * (b' j - b j)) N :=
+    sumTo_congr _ _ N (fun j _ => by by_cases h : j = i <;> simp [h, hagree j])
+  apply hcancel
+  grind
+
+end Direct
+
+/-! ## 6. Why the response is not modulus-switched
+
+A tolerance check with small probes `rho_a, rho_b` is fooled by `delta = (q + 1) / 2` on two coordinates whenever
+`rho_a + rho_b` is even: `(rho_a + rho_b) delta` is then `(rho_a + rho_b) / 2` modulo `q`, far below any
+tolerance that absorbs a switch's rounding. -/
+
+theorem half_double (q : Int) (hq : q % 2 = 1) : 2 * ((q + 1) / 2) = q + 1 := by omega
+
+theorem wrap_pair_is_small (q m : Int) (hq : q % 2 = 1) (ra rb : Int) (hm : ra + rb = 2 * m) :
+    ((ra + rb) * ((q + 1) / 2)) % q = (m * (q + 1)) % q := by
+  rw [hm, show 2 * m * ((q + 1) / 2) = m * (2 * ((q + 1) / 2)) by grind, half_double q hq]
+
+theorem wrap_pair_residue (q m : Int) (hq : q % 2 = 1) (ra rb : Int) (hm : ra + rb = 2 * m) :
+    ((ra + rb) * ((q + 1) / 2)) % q = m % q := by
+  rw [wrap_pair_is_small q m hq ra rb hm]
+  have : m * (q + 1) = m + q * m := by grind
+  rw [this]; simp
+
+/-! ## 7. Deployed shapes and the happy-path wire -/
+
+/-- The ring and gadget shape of a `StreamReinsPIRe-PTQ1` deployment. -/
+structure StreamShape where
+  n : Nat
+  qBits : Nat
+  zBits : Nat
+  ell : Nat
+
+def everyday80 : StreamShape := ⟨2048, 54, 14, 4⟩
+def standard128 : StreamShape := ⟨4096, 54, 14, 4⟩
+
+/-- Bytes of one direct sketch: `tau` packing probes of `ell` ring elements and `tau` scan vectors of `K` residues,
+each residue at `qBits` bits. -/
+def sketchBytes (s : StreamShape) (tau k : Nat) : Nat := (tau * (s.ell * s.n + k) * s.qBits + 7) / 8
+
+/-- Bytes of `rows x nCols` live coefficients of `b*` at `qBits` bits. -/
+def responseBytes (s : StreamShape) (rows nCols : Nat) : Nat := (rows * nCols * s.qBits + 7) / 8
+
+/-- The unpacked response being replaced: `Y5` at 5 bytes, `Z` at 3 bytes and `b*` at 54 bits, per column. -/
+def legacyBitsPerCol (s : StreamShape) : Nat := 8 * (5 + 3) + s.qBits
+
+theorem ev80_response_per_col : responseBytes everyday80 1 8 = 54 := by decide
+theorem std128_response_per_col : responseBytes standard128 1 8 = 54 := by decide
+theorem ev80_legacy_over_direct : legacyBitsPerCol everyday80 = 118 ∧ everyday80.qBits = 54 := by decide
+theorem std128_legacy_over_direct : legacyBitsPerCol standard128 = 118 ∧ standard128.qBits = 54 := by decide
+theorem ev80_sketch_bytes (k : Nat) : sketchBytes everyday80 2 k = (2 * (4 * 2048 + k) * 54 + 7) / 8 := rfl
+theorem ev80_sketch_5120 : sketchBytes everyday80 2 5120 = 179_712 := by decide
+theorem std128_sketch_5120 : sketchBytes standard128 2 5120 = 290_304 := by decide
+
 
 end Hfhss.StreamReinsPire

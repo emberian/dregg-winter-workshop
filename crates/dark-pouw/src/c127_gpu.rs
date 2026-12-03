@@ -69,7 +69,7 @@ const OP_ADD: u32 = 3;
 const OP_MULADD: u32 = 4;
 const OP_COPY: u32 = 5;
 
-fn spv_words(bytes: &[u8]) -> Vec<u32> {
+pub(crate) fn spv_words(bytes: &[u8]) -> Vec<u32> {
     assert_eq!(bytes.len() % 4, 0);
     bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
 }
@@ -95,12 +95,12 @@ impl Push {
     }
 }
 
-fn as_bytes(v: &[u64]) -> &[u8] {
+pub(crate) fn as_bytes(v: &[u64]) -> &[u8] {
     // SAFETY: `u64` has no padding and any alignment suits `u8`; the device is little-endian like the host.
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
-fn as_bytes_mut(v: &mut [u64]) -> &mut [u8] {
+pub(crate) fn as_bytes_mut(v: &mut [u64]) -> &mut [u8] {
     // SAFETY: as above; every bit pattern is a valid `u64`.
     unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, std::mem::size_of_val(v)) }
 }
