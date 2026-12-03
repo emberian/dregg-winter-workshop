@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use dark_pouw::stream_reinspire::StreamPackingSketch;
+use dark_pouw::stream_reinspire::DirectStreamSketch;
 use dark_pouw::xof::SeedSource;
 use dreggference_node::binwire::{DrgBinFrame, QueryBinReq, OP_INFO};
 use dreggference_node::chain::{ChainClient, LiteSvmChainClient};
@@ -197,8 +197,6 @@ fn http_stream_reinspire_everyday80_2tx_dregg_settlement_and_exact_recovery() {
         .unwrap()
         .with_weight_tiles(tiles)
         .unwrap();
-    let verifier =
-        StageSettledVerifier::precompute(0, c.worker_kp.pubkey().to_bytes(), &weights).unwrap();
 
     // Production Everyday80 (n = 2048, q ~ 2^54, z = 2^14, ell = 4, 54.0 KiB upload).
     let srv = WorkerHttpServer::start(
@@ -261,7 +259,7 @@ fn http_stream_reinspire_everyday80_2tx_dregg_settlement_and_exact_recovery() {
     assert_eq!(sp_wire.ring_n, 2048);
     let (lp, mask) = sp_wire.to_layer_and_mask(false).unwrap();
     let iw = weights.to_int_weight("bonsai").unwrap();
-    let sketch = StreamPackingSketch::build(
+    let sketch = DirectStreamSketch::build(
         &lp,
         &iw,
         &SeedSource::FixedForBenchmark(b"e2e-everyday80"),
@@ -288,7 +286,7 @@ fn http_stream_reinspire_everyday80_2tx_dregg_settlement_and_exact_recovery() {
         let x: Vec<i8> = (0..PTJ1_K)
             .map(|k| (((k + prompt_idx as usize * 7) % (2 * amp as usize + 1)) as i8) - amp)
             .collect();
-        let (b_i40, _q, _p) = sc.encrypt(&lp, &x).unwrap();
+        let (query, _q, pending) = sc.encrypt(&lp, &x).unwrap();
         let qresp = client_http
             .query(&QueryRequest {
                 channel_hex: hex_of(keys.address().as_array()),
@@ -297,26 +295,19 @@ fn http_stream_reinspire_everyday80_2tx_dregg_settlement_and_exact_recovery() {
                 seq,
                 fee: 5_000,
                 m_rows: 1,
-                b_i40_b64: BASE64.encode(&b_i40),
+                query_b64: BASE64.encode(&query),
                 session_id: Some(sid),
                 matrix_idx: 0,
-                compact: false,
             })
             .unwrap();
-        let (attested, b_star) = qresp.to_attested().unwrap();
-        let ack = u_ch.accept(&b_i40, &verifier, &attested).unwrap();
-        let clear = sc
-            .verify_and_decrypt_zero_weight(
-                &lp,
-                &mask,
-                &sketch,
-                &verifier,
-                &b_i40,
-                &attested.y_q5,
-                &attested.z_wrap,
-                &b_star.unwrap(),
-            )
+        let (attested, stream) = qresp.to_attested().unwrap();
+        let resp = stream.unwrap();
+        assert!(attested.y_q5.is_empty() && attested.z_wrap.is_empty());
+        let ack = u_ch
+            .accept_stream(&pending, &query, &lp, &mask, &sketch, sc.upload(), &attested, &resp)
             .unwrap();
+        let clear = sc.verify_and_decrypt(pending, &lp, &resp, &mask, &sketch).unwrap();
+        assert_eq!(sc.sk_reads(), 1);
         for col in 0..128 {
             let expected: i64 = (0..PTJ1_K)
                 .map(|k| i64::from(x[k]) * i64::from(w_int[k * 128 + col]))
@@ -469,10 +460,9 @@ fn http_tch1_keygate_unix_socket_and_live_cheat_watcher_slash() {
             seq: 1,
             fee: 2_000,
             m_rows: 1,
-            b_i40_b64: BASE64.encode(&masked.public_b_i40),
+            query_b64: BASE64.encode(&masked.public_b_i40),
             session_id: None,
             matrix_idx: 0,
-            compact: false,
         })
         .unwrap();
     let (attested, _) = qresp.to_attested().unwrap();
@@ -531,7 +521,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
     let weights_mmap = Ptq1MatrixWorker::from_mmap(1, PTJ1_K as u32, 128, &wpath).unwrap();
     assert!(weights_mmap.is_mmap());
 
-    // Build & persist a signed DRGSKT01 zero-weight sketch bundle (Everyday80 production n=2048!).
+    // Build & persist a signed DRGSKT02 zero-weight sketch bundle (Everyday80 production n=2048!).
     let reg_sk = SigningKey::from_bytes(&[0x91; 32]);
     let bundle = ModelSketchBundle::build(
         1,
@@ -546,13 +536,13 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
     .unwrap();
     let sketch_path = dir.path().join("model.sketch");
     let sketch_bytes = bundle.write_file(&sketch_path).unwrap();
-    println!("DRGSKT01 Everyday80 zero-weight bundle: {sketch_bytes} B");
+    println!("DRGSKT02 Everyday80 zero-weight bundle: {sketch_bytes} B");
 
     // Client loads ONLY model.sketch (0 B raw weights on Tier M / Tier P client!).
     let loaded = ModelSketchBundle::load_file(&sketch_path, false).unwrap();
     assert_eq!(loaded.manifest_root, bonsai_column::ROOT);
     let sm = &loaded.matrices[0];
-    assert_eq!(sm.layer_params.params.n, 2048);
+    assert_eq!(sm.sketch.layer.params.n, 2048);
 
     // Start honest worker serving DRGBIN01 + HTTP/1.1 Keep-Alive with wavefront ksk pre-staging!
     let srv = WorkerHttpServer::start(
@@ -607,7 +597,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         10_000,
         LocalSigner(user_sk.clone()),
     );
-    let lp = &sm.layer_params;
+    let lp = &sm.sketch.layer;
     let amp = lp.x_abs_max().min(4).max(1) as i8;
     let w_int = weights_mmap.decode_int_weights().unwrap();
 
@@ -621,9 +611,9 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         let x: Vec<i8> = (0..PTJ1_K)
             .map(|k| (((k + p_idx as usize * 11) % (2 * amp as usize + 1)) as i8) - amp)
             .collect();
-        let (b_i40, _, _) = sc.encrypt(lp, &x).unwrap();
+        let (query, _, pending) = sc.encrypt(lp, &x).unwrap();
 
-        let (attested, b_star, wire_bytes) = client
+        let (attested, resp, wire_bytes) = client
             .query_compact_bin(
                 0,
                 &QueryBinReq {
@@ -634,7 +624,7 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
                     fee: 3_000,
                     m_rows: 1,
                     session_id: Some(sid),
-                    b_i40: b_i40.clone(),
+                    query: query.clone(),
                 },
             )
             .unwrap();
@@ -646,24 +636,19 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
             "b*-only Everyday80 DRGBIN01 downlink should be ~14 KiB, got {wire_bytes}"
         );
         let ack = u_ch
-            .accept_b_star_only(
-                &b_i40,
+            .accept_stream(
+                &pending,
+                &query,
                 lp,
                 &sm.mask_public,
-                &sm.packing_sketch,
+                &sm.sketch.sketch,
                 sc.upload(),
                 &attested,
-                &b_star,
+                &resp,
             )
             .unwrap();
         let clear = sc
-            .verify_b_star_only_and_decrypt(
-                lp,
-                &sm.mask_public,
-                &sm.packing_sketch,
-                &b_i40,
-                &b_star,
-            )
+            .verify_and_decrypt(pending, lp, &resp, &sm.mask_public, &sm.sketch.sketch)
             .unwrap();
         assert_eq!(sc.sk_reads(), 1);
         for col in 0..128 {
@@ -690,8 +675,10 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
     let verified = mobile_runner.verify_spec_batch(1, &hidden);
     assert!(!verified.emitted.is_empty());
 
-    // Tier P (Ultra-Thin Browser/Phone, 0 B raw weights!): cheat worker on b*-only ->
-    // rejects pre-decrypt (0 sk_reads, 0 payment) -> challenges /evidence/row -> Watcher slashes 50/50!
+    // Tier P (Ultra-Thin Browser/Phone, 0 B raw weights!): a worker that corrupts one `b*`
+    // coefficient is rejected pre-decrypt with 0 sk reads and 0 payment signed, and the sketch
+    // retires on that first failure. (On-chain slashing of a flat `Y_q5` cheat is covered by
+    // `http_tch1_keygate_unix_socket_and_live_cheat_watcher_slash`.)
     let cheat_srv = WorkerHttpServer::start(
         "127.0.0.1:0",
         WorkerServerConfig {
@@ -708,24 +695,11 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
         },
     )
     .unwrap();
-    let col_watcher = ColumnWatcher::new(5120, 128, tiles).unwrap();
-    let watcher_srv = WatcherHttpServer::start(
-        "127.0.0.1:0",
-        WatcherServerConfig {
-            program_id: c.program_id,
-            court_id: c.court_id,
-            model_id: 1,
-            watcher_keypair: c.watcher_kp.insecure_clone(),
-            watcher: col_watcher.clone(),
-            extra_watchers: Vec::new(),
-            rpc_url: None,
-            watcher_dregg_ata: Some(c.watcher_dregg),
-            treasury_dregg_ata: Some(c.treasury_dregg),
-        },
-    )
-    .unwrap();
 
     let cheat_client = HttpWorkerClient::new(cheat_srv.base_url());
+    // A fresh load: the sketch used above is private to that run.
+    let tier_p = ModelSketchBundle::load_file(&sketch_path, false).unwrap();
+    let sm_p = &tier_p.matrices[0];
     let mut tier_p_ch = UserChannel::new(
         keys.address().to_bytes(),
         c.worker_kp.pubkey().to_bytes(),
@@ -738,8 +712,8 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
     let x_p: Vec<i8> = (0..PTJ1_K)
         .map(|k| (((k * 5) % (2 * amp as usize + 1)) as i8) - amp)
         .collect();
-    let (b_p, _, _) = sc_p.encrypt(lp, &x_p).unwrap();
-    let (mut cheat_att, cheat_bs, _) = cheat_client
+    let (q_p, _, pending_p) = sc_p.encrypt(lp, &x_p).unwrap();
+    let (cheat_att, cheat_resp, _) = cheat_client
         .query_compact_bin(
             0,
             &QueryBinReq {
@@ -750,64 +724,28 @@ fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3
                 fee: 3_000,
                 m_rows: 1,
                 session_id: Some("tier-p-1".into()),
-                b_i40: b_p.clone(),
+                query: q_p.clone(),
             },
         )
         .unwrap();
     assert!(cheat_att.y_q5.is_empty());
 
-    // 1. b*-only Torus Freivalds catches 1-trit cheat with 0 sk_reads & 0 payment signed!
-    let err = tier_p_ch.accept_b_star_only(
-        &b_p,
-        lp,
-        &sm.mask_public,
-        &sm.packing_sketch,
+    let err = tier_p_ch.accept_stream(
+        &pending_p,
+        &q_p,
+        &sm_p.sketch.layer,
+        &sm_p.mask_public,
+        &sm_p.sketch.sketch,
         sc_p.upload(),
         &cheat_att,
-        &cheat_bs,
+        &cheat_resp,
     );
     assert!(matches!(err, Err(ChannelSessionError::CompactCheckFailed { row: 0 })));
+    assert!(sm_p.sketch.sketch.is_retired(), "the first failure retires the sketch");
     assert_eq!(sc_p.sk_reads(), 0, "Tier P must never touch sk on cheat!");
     assert_eq!(tier_p_ch.last_state().seq, 0, "Tier P must sign 0 payment on cheat!");
-
-    // 2. Challenge `/evidence/row` via DRGBIN01 -> StageSettledVerifier builds zero-leakage Evidence!
-    let ev_row = cheat_client
-        .evidence_row_bin(keys.address().as_array(), 1, 0)
-        .unwrap();
-    cheat_att.y_q5 = ev_row.y_q5;
-    cheat_att.z_wrap = ev_row.z_wrap;
-    let Err(ChannelSessionError::Unsettled(ev)) =
-        tier_p_ch.accept(&b_p, &sm.settled_verifier, &cheat_att)
-    else {
-        panic!("expected StageSettledVerifier to emit Evidence from /evidence/row");
-    };
-
-    // 3. Delegate to HTTP Watcher -> convicts exact col j* = 17 & slashes 50/50 on compiled SBF!
-    let w_http = HttpWatcherClient::new(watcher_srv.base_url());
-    let w_rep = w_http
-        .report_evidence(c.worker_kp.pubkey().as_array(), &ev, false)
-        .unwrap();
-    assert!(w_rep.convicted);
-    assert_eq!((w_rep.row, w_rep.col), (0, 17));
-    let conv = col_watcher
-        .convict(c.worker_kp.pubkey().as_array(), &ev)
-        .unwrap();
-    let onchain = execute_onchain_conviction(
-        &mut c.chain,
-        &c.program_id,
-        &c.court_id,
-        &c.watcher_kp,
-        &keys.address(),
-        &c.worker_kp.pubkey(),
-        5120,
-        128,
-        bonsai_column::ROOT,
-        &conv,
-        Some(c.watcher_dregg),
-        Some(c.treasury_dregg),
-    )
-    .unwrap();
-    assert!(onchain.slash_sig.is_some());
-    assert_eq!(c.chain.get_token_balance(&c.watcher_dregg).unwrap(), 12_500_000_000);
-    assert_eq!(c.chain.get_token_balance(&c.treasury_dregg).unwrap(), 12_500_000_000);
+    assert!(sc_p
+        .verify_and_decrypt(pending_p, &sm_p.sketch.layer, &cheat_resp, &sm_p.mask_public, &sm_p.sketch.sketch)
+        .is_err());
+    assert_eq!(sc_p.sk_reads(), 0);
 }

@@ -21,7 +21,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dark_pouw::stream_reinspire::{
-    KskUpload, StreamLayerParams, StreamMaskPublic, StreamParams, Q_STREAM,
+    KskUpload, PrestagedMask, StreamLayerParams, StreamMaskPublic, StreamParams, StreamResponse,
 };
 use dreggference_sdk::channel::{
     dispute_record_pda, ix_channel_signatures, ix_checkpoint_channel, ix_dispute_channel,
@@ -57,7 +57,9 @@ use crate::channel::{
     Conviction, Evidence, EvidenceWire, WorkerChannel,
 };
 use crate::connections::Permit;
-use crate::inference::{Ptq1MatrixWorker, SecurityTier, StreamReinsPireServer, PTJ1_Q5};
+use crate::inference::{
+    stream_query_from_bytes, Ptq1MatrixWorker, SecurityTier, StreamReinsPireServer, PTJ1_Q5,
+};
 use crate::NodeError;
 
 const MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
@@ -171,6 +173,7 @@ pub struct StreamParamsWire {
     pub col_l1_max: u64,
     pub col_l2sq_max: u64,
     pub max_rows: usize,
+    pub noise_bound: u64,
     pub w_digest_hex: String,
     pub mask_digest_hex: String,
     pub a1_b64: Vec<String>,
@@ -195,6 +198,7 @@ impl StreamParamsWire {
             col_l1_max: lp.col_l1_max,
             col_l2sq_max: lp.col_l2sq_max,
             max_rows: lp.max_rows,
+            noise_bound: lp.noise_bound,
             w_digest_hex: hex_encode(&lp.w_digest),
             mask_digest_hex: hex_encode(&lp.mask_digest),
             a1_b64: srv
@@ -239,6 +243,7 @@ impl StreamParamsWire {
             col_l1_max: self.col_l1_max,
             col_l2sq_max: self.col_l2sq_max,
             max_rows: self.max_rows,
+            noise_bound: self.noise_bound,
             w_digest: hex_decode_fixed::<32>(&self.w_digest_hex)
                 .map_err(NodeError::Serialization)?,
             mask_digest: hex_decode_fixed::<32>(&self.mask_digest_hex)
@@ -274,13 +279,12 @@ pub struct QueryRequest {
     pub seq: u64,
     pub fee: u64,
     pub m_rows: u32,
-    pub b_i40_b64: String,
+    /// With a `session_id`: the 54-bit packed stream query. Without: `PTJ1` signed-`i40` rows.
+    pub query_b64: String,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
     pub matrix_idx: u32,
-    #[serde(default)]
-    pub compact: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -298,12 +302,13 @@ pub struct QueryResponse {
     #[serde(default)]
     pub z_wrap_b64: String,
     pub attestation_hex: String,
+    /// Stream queries: the `StreamResponse` (`b*` at 54 bits and the `y_root`).
     #[serde(default)]
-    pub b_star_b64: Option<String>,
+    pub stream_b64: Option<String>,
 }
 
 impl QueryResponse {
-    pub fn to_attested(&self) -> Result<(AttestedResponse, Option<Vec<u64>>), NodeError> {
+    pub fn to_attested(&self) -> Result<(AttestedResponse, Option<StreamResponse>), NodeError> {
         let y_q5 = if self.y_q5_b64.is_empty() {
             Vec::new()
         } else {
@@ -333,11 +338,17 @@ impl QueryResponse {
             attestation: hex_decode_fixed::<64>(&self.attestation_hex)
                 .map_err(NodeError::Serialization)?,
         };
-        let b_star = match &self.b_star_b64 {
-            Some(s) => Some(decode_u64_slice(s)?),
+        let stream = match &self.stream_b64 {
+            Some(s) => Some(
+                BASE64
+                    .decode(s)
+                    .ok()
+                    .and_then(|b| StreamResponse::from_bytes(&b))
+                    .ok_or_else(|| NodeError::Serialization("malformed StreamResponse".into()))?,
+            ),
             None => None,
         };
-        Ok((resp, b_star))
+        Ok((resp, stream))
     }
 }
 
@@ -607,7 +618,7 @@ struct MatrixSlot {
 
 struct StagedSession {
     uploads: Vec<KskUpload>,
-    prestaged: Arc<(Mutex<BTreeMap<usize, Result<Vec<u64>, String>>>, Condvar)>,
+    prestaged: Arc<(Mutex<BTreeMap<usize, Result<Arc<PrestagedMask>, String>>>, Condvar)>,
     started: Mutex<BTreeSet<usize>>,
 }
 
@@ -641,7 +652,7 @@ impl WorkerState {
             .ok_or_else(|| format!("matrix_idx {idx} out of range (num_layers={})", self.matrices.len()))
     }
 
-    /// Spawn off-critical-path wavefront precomputation of `H' * vec(ksk)` for `matrix_idx`
+    /// Spawn off-critical-path wavefront `prestage_mask` (`H' * vec(ksk)`) for `matrix_idx`
     /// (and next matrix in a multi-matrix manifest!) as soon as `ksk` is staged.
     fn trigger_wavefront_prestage(
         &self,
@@ -667,7 +678,8 @@ impl WorkerState {
         thread::spawn(move || {
             for (m_idx, srv) in to_run {
                 let res = srv
-                    .precompute_h_ksk(&uploads)
+                    .prestage(&uploads)
+                    .map(Arc::new)
                     .map_err(|e| e.to_string());
                 let (lock, cv) = &*prestaged;
                 let mut map = lock.lock().unwrap();
@@ -690,11 +702,11 @@ impl WorkerState {
         self.trigger_wavefront_prestage(&staged, matrix_idx.min(self.matrices.len().saturating_sub(1)));
     }
 
-    fn wait_prestaged_h_ksk(
+    fn wait_prestaged(
         &self,
         session: &Arc<StagedSession>,
         matrix_idx: usize,
-    ) -> Result<Vec<u64>, String> {
+    ) -> Result<Arc<PrestagedMask>, String> {
         self.trigger_wavefront_prestage(session, matrix_idx);
         let (lock, cv) = &*session.prestaged;
         let mut map = lock.lock().unwrap();
@@ -715,68 +727,12 @@ impl WorkerState {
         seq: u64,
         req_fee: u64,
         m_rows: u32,
-        b_i40: &[u8],
+        query: &[u8],
         session_id: Option<&str>,
-    ) -> Result<(AttestedResponse, Option<Vec<u64>>), (&'static str, String)> {
+    ) -> Result<(AttestedResponse, Option<StreamResponse>), (&'static str, String)> {
         let slot = self
             .matrix(matrix_idx)
             .map_err(|e| ("400 Bad Request", e))?;
-        let (mut y_q5, z_wrap, mut b_star, h_ksk_used) = if let Some(sid) = session_id {
-            let Some(ref srv) = slot.stream else {
-                return Err(("400 Bad Request", "StreamReinsPIRe disabled".into()));
-            };
-            let staged = self
-                .sessions
-                .lock()
-                .unwrap()
-                .get(sid)
-                .cloned()
-                .ok_or_else(|| ("404 Not Found", "unknown session_id".into()))?;
-            let h_ksk = self
-                .wait_prestaged_h_ksk(&staged, matrix_idx)
-                .map_err(|e| ("400 Bad Request", e))?;
-            self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
-            let (y, z, bs) = srv
-                .respond_i40_prestaged(b_i40, m_rows as usize, &h_ksk)
-                .map_err(|e| ("400 Bad Request", e.to_string()))?;
-            (y, z, Some(bs), Some(h_ksk))
-        } else {
-            let (y, z) = slot
-                .weights
-                .eval_q5_with_wrap(b_i40, m_rows as usize)
-                .map_err(|e| ("400 Bad Request", e.to_string()))?;
-            (y, z, None, None)
-        };
-
-        if let Some((row, col)) = self.cheat_cell {
-            let n = slot.weights.n_cols as usize;
-            let idx = row * n + col;
-            if idx < y_q5.len() {
-                y_q5[idx] = (y_q5[idx] + 1) % (PTJ1_Q5 as u64);
-                // Keep b* consistent with the forged Y_q5 so b*-only Torus Freivalds catches it directly!
-                if let (Some(ref srv), Some(ref h_ksk)) = (&slot.stream, &h_ksk_used) {
-                    let blocks = srv.layer.public.blocks();
-                    let ring_n = srv.layer.public.params.n;
-                    let width = blocks * ring_n;
-                    let q5_u = PTJ1_Q5 as u128;
-                    let mut bs_forged = Vec::with_capacity(h_ksk.len());
-                    for t in 0..(m_rows as usize) {
-                        for j in 0..width {
-                            let y_q = if j < n {
-                                let y_in = y_q5[t * n + j] as u128;
-                                ((y_in * Q_STREAM as u128 + q5_u / 2) / q5_u) as u64 % Q_STREAM
-                            } else {
-                                0
-                            };
-                            let s = y_q + h_ksk[t * width + j];
-                            bs_forged.push(if s >= Q_STREAM { s - Q_STREAM } else { s });
-                        }
-                    }
-                    b_star = Some(bs_forged);
-                }
-            }
-        }
-
         let fee = req_fee.max(self.fee_per_prompt);
         let aux_tag = if self.matrices.len() > 1 {
             manifest_aux_tag(sha256, matrix_idx as u32)
@@ -793,10 +749,62 @@ impl WorkerState {
                 self.worker_sk.clone(),
             )
         });
+
+        if let Some(sid) = session_id {
+            drop(chans);
+            let Some(ref srv) = slot.stream else {
+                return Err(("400 Bad Request", "StreamReinsPIRe disabled".into()));
+            };
+            let staged = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(sid)
+                .cloned()
+                .ok_or_else(|| ("404 Not Found", "unknown session_id".into()))?;
+            let prestaged = self
+                .wait_prestaged(&staged, matrix_idx)
+                .map_err(|e| ("400 Bad Request", e))?;
+            self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
+            let lp = &srv.layer.public;
+            let stream_query =
+                stream_query_from_bytes(lp.layer, m_rows as usize, lp.k, query).ok_or((
+                    "400 Bad Request",
+                    "malformed stream query".to_string(),
+                ))?;
+            // `Y` stays unopened: the signed receipt commits the worker to its `y_root`.
+            let (mut resp, _scan) = srv
+                .respond(&stream_query, &prestaged)
+                .map_err(|e| ("400 Bad Request", e.to_string()))?;
+            if let Some((row, col)) = self.cheat_cell {
+                let idx = row * resp.n_cols + col;
+                if idx < resp.b_star.len() {
+                    resp.b_star[idx] = (resp.b_star[idx] + 1) % dark_pouw::stream_reinspire::Q_STREAM;
+                }
+            }
+            let mut chans = self.channels.lock().unwrap();
+            let ch = chans.get_mut(&channel).expect("channel inserted above");
+            let attested = ch
+                .attest_stream(seq, query, &resp, fee, aux_tag)
+                .map_err(|e| ("409 Conflict", e.to_string()))?;
+            return Ok((attested, Some(resp)));
+        }
+
+        let (mut y_q5, z_wrap) = slot
+            .weights
+            .eval_q5_with_wrap(query, m_rows as usize)
+            .map_err(|e| ("400 Bad Request", e.to_string()))?;
+        if let Some((row, col)) = self.cheat_cell {
+            let n = slot.weights.n_cols as usize;
+            let idx = row * n + col;
+            if idx < y_q5.len() {
+                y_q5[idx] = (y_q5[idx] + 1) % (PTJ1_Q5 as u64);
+            }
+        }
         let attested = ch
             .attest_with_aux(
                 seq,
-                b_i40,
+                query,
                 y_q5.clone(),
                 z_wrap.clone(),
                 slot.weights.n_cols as usize,
@@ -822,7 +830,7 @@ impl WorkerState {
             },
         );
 
-        Ok((attested, b_star))
+        Ok((attested, None))
     }
 }
 
@@ -1059,20 +1067,18 @@ fn handle_worker_bin_frame(state: &WorkerState, frame: DrgBinFrame) -> DrgBinFra
                 req.seq,
                 req.fee,
                 req.m_rows,
-                &req.b_i40,
+                &req.query,
                 req.session_id.as_deref(),
             ) {
-                Ok((attested, Some(b_star))) => match QueryCompactBinResp::encode(&attested, &b_star) {
-                    Ok(payload) => {
-                        let mut flags = FLAG_COMPACT_BSTAR_ONLY;
-                        if state.matrices.len() > 1 {
-                            flags |= FLAG_MANIFEST_MATRIX;
-                        }
-                        DrgBinFrame::response(sid, OP_QUERY_COMPACT, flags, frame.matrix_idx, payload)
+                Ok((attested, Some(resp))) => {
+                    let payload = QueryCompactBinResp::encode(&attested, &resp);
+                    let mut flags = FLAG_COMPACT_BSTAR_ONLY;
+                    if state.matrices.len() > 1 {
+                        flags |= FLAG_MANIFEST_MATRIX;
                     }
-                    Err(e) => DrgBinFrame::error(sid, e.to_string()),
-                },
-                Ok((_, None)) => DrgBinFrame::error(sid, "compact b*-only query requires session_id"),
+                    DrgBinFrame::response(sid, OP_QUERY_COMPACT, flags, frame.matrix_idx, payload)
+                }
+                Ok((_, None)) => DrgBinFrame::error(sid, "stream query requires session_id"),
                 Err((_, msg)) => DrgBinFrame::error(sid, msg),
             }
         }
@@ -1089,13 +1095,19 @@ fn handle_worker_bin_frame(state: &WorkerState, frame: DrgBinFrame) -> DrgBinFra
                 req.seq,
                 req.fee,
                 req.m_rows,
-                &req.b_i40,
+                &req.query,
                 req.session_id.as_deref(),
             ) {
-                Ok((attested, b_star)) => match QueryFullBinResp::encode(&attested, b_star.as_deref()) {
-                    Ok(payload) => DrgBinFrame::response(sid, OP_QUERY_FULL, 0, frame.matrix_idx, payload),
-                    Err(e) => DrgBinFrame::error(sid, e.to_string()),
-                },
+                Ok((attested, None)) => DrgBinFrame::response(
+                    sid,
+                    OP_QUERY_FULL,
+                    0,
+                    frame.matrix_idx,
+                    QueryFullBinResp::encode(&attested),
+                ),
+                Ok((_, Some(_))) => {
+                    DrgBinFrame::error(sid, "full PTJ1 wire carries no stream session")
+                }
                 Err((_, msg)) => DrgBinFrame::error(sid, msg),
             }
         }
@@ -1318,11 +1330,11 @@ fn handle_worker_json_req(
                 Ok(u) => u,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
-            let b_i40 = match BASE64.decode(&req.b_i40_b64) {
+            let query = match BASE64.decode(&req.query_b64) {
                 Ok(b) => b,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
-            let (attested, b_star) = match state.execute_query(
+            let (attested, stream) = match state.execute_query(
                 req.matrix_idx as usize,
                 channel,
                 user,
@@ -1330,13 +1342,12 @@ fn handle_worker_json_req(
                 req.seq,
                 req.fee,
                 req.m_rows,
-                &b_i40,
+                &query,
                 req.session_id.as_deref(),
             ) {
                 Ok(v) => v,
                 Err((status, msg)) => return (status, err_json(msg)),
             };
-            let compact = req.compact && b_star.is_some();
             let resp = QueryResponse {
                 seq: attested.seq,
                 model_id: attested.projection.model_id,
@@ -1346,18 +1357,10 @@ fn handle_worker_json_req(
                 response_root_hex: hex_encode(&attested.projection.response_root),
                 fee: attested.fee,
                 aux_tag_hex: hex_encode(&attested.aux_tag),
-                y_q5_b64: if compact {
-                    String::new()
-                } else {
-                    encode_u64_slice(&attested.y_q5)
-                },
-                z_wrap_b64: if compact {
-                    String::new()
-                } else {
-                    encode_i64_slice(&attested.z_wrap)
-                },
+                y_q5_b64: encode_u64_slice(&attested.y_q5),
+                z_wrap_b64: encode_i64_slice(&attested.z_wrap),
                 attestation_hex: hex_encode(&attested.attestation),
-                b_star_b64: b_star.map(|bs| encode_u64_slice(&bs)),
+                stream_b64: stream.map(|r| BASE64.encode(r.to_bytes())),
             };
             ("200 OK", serde_json::to_vec(&resp).unwrap())
         }
@@ -2099,13 +2102,13 @@ impl HttpWorkerClient {
         Ok(())
     }
 
-    /// Execute a **`b*`-only compact happy-path query** over persistent `DRGBIN01`
-    /// (**`0 B` of `Y_q5` and `0 B` of `Z_wrap` on the wire!**, zero Base64!).
+    /// Execute a **stream query** over persistent `DRGBIN01`: `b*` and the `y_root` come back, with
+    /// `0 B` of `Y`.
     pub fn query_compact_bin(
         &self,
         matrix_idx: u16,
         req: &QueryBinReq,
-    ) -> Result<(AttestedResponse, Vec<u64>, usize), NodeError> {
+    ) -> Result<(AttestedResponse, StreamResponse, usize), NodeError> {
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let frame = DrgBinFrame {
             stream_id: sid,
@@ -2116,15 +2119,15 @@ impl HttpWorkerClient {
         };
         let (resp, wire_bytes) = self.send_bin_frame(&frame)?;
         let decoded = QueryCompactBinResp::decode(&resp.payload)?;
-        Ok((decoded.attested, decoded.b_star, wire_bytes))
+        Ok((decoded.attested, decoded.resp, wire_bytes))
     }
 
-    /// Execute a full flat-binary query (`Y_q5` at 5 B/elem + `Z_wrap` + optional 54-bit `b*`) over `DRGBIN01`.
+    /// Execute a full flat-binary `PTJ1` query (`Y_q5` at 5 B/elem + `Z_wrap`) over `DRGBIN01`.
     pub fn query_full_bin(
         &self,
         matrix_idx: u16,
         req: &QueryBinReq,
-    ) -> Result<(AttestedResponse, Option<Vec<u64>>, usize), NodeError> {
+    ) -> Result<(AttestedResponse, usize), NodeError> {
         let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let frame = DrgBinFrame {
             stream_id: sid,
@@ -2135,7 +2138,7 @@ impl HttpWorkerClient {
         };
         let (resp, wire_bytes) = self.send_bin_frame(&frame)?;
         let decoded = QueryFullBinResp::decode(&resp.payload)?;
-        Ok((decoded.attested, decoded.b_star, wire_bytes))
+        Ok((decoded.attested, wire_bytes))
     }
 
     /// Send signed channel `Acknowledgement` over persistent `DRGBIN01`.

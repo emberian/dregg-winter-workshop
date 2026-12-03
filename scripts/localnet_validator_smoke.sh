@@ -361,7 +361,7 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     CH_PDA="$(printf '%s' "${OPEN_OUT}" | sed -n 's/.*channel=\([^ ]*\).*/\1/p')"
     CH_NONCE="$(printf '%s' "${OPEN_OUT}" | sed -n 's/.*nonce=\([^ ]*\).*/\1/p')"
 
-    echo "[smoke] Exporting signed Everyday80 DRGSKT01 zero-weight sketch bundle..."
+    echo "[smoke] Exporting signed Everyday80 DRGSKT02 zero-weight sketch bundle..."
     "${NODE_BIN}" export-sketch \
         --weights "${MATRIX_WEIGHTS}" --dim-k 5120 --dim-n 128 \
         --model-id 1 --security 80 --sign-keypair "${AUTH_KP}" \

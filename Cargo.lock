@@ -813,7 +813,7 @@ dependencies = [
 [[package]]
 name = "dark-3pc-core"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss.git?rev=7cec26f322d55233bb522f8cbc5f7a27b69e037c#7cec26f322d55233bb522f8cbc5f7a27b69e037c"
+source = "git+https://github.com/emberian/hfhss.git?rev=bf148c687e91f0376636c583941b0ad4f719e023#bf148c687e91f0376636c583941b0ad4f719e023"
 dependencies = [
  "dark-nonlin",
 ]
@@ -821,7 +821,7 @@ dependencies = [
 [[package]]
 name = "dark-nonlin"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss.git?rev=7cec26f322d55233bb522f8cbc5f7a27b69e037c#7cec26f322d55233bb522f8cbc5f7a27b69e037c"
+source = "git+https://github.com/emberian/hfhss.git?rev=bf148c687e91f0376636c583941b0ad4f719e023#bf148c687e91f0376636c583941b0ad4f719e023"
 dependencies = [
  "hfhss-wire",
 ]
@@ -829,7 +829,7 @@ dependencies = [
 [[package]]
 name = "dark-pcg-custody"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss.git?rev=7cec26f322d55233bb522f8cbc5f7a27b69e037c#7cec26f322d55233bb522f8cbc5f7a27b69e037c"
+source = "git+https://github.com/emberian/hfhss.git?rev=bf148c687e91f0376636c583941b0ad4f719e023#bf148c687e91f0376636c583941b0ad4f719e023"
 dependencies = [
  "ed25519-dalek",
  "hfhss-wire",
@@ -839,7 +839,7 @@ dependencies = [
 [[package]]
 name = "dark-pouw"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss.git?rev=7cec26f322d55233bb522f8cbc5f7a27b69e037c#7cec26f322d55233bb522f8cbc5f7a27b69e037c"
+source = "git+https://github.com/emberian/hfhss.git?rev=bf148c687e91f0376636c583941b0ad4f719e023#bf148c687e91f0376636c583941b0ad4f719e023"
 dependencies = [
  "aes-gcm-siv",
  "curve25519-dalek",
@@ -1478,7 +1478,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 [[package]]
 name = "hfhss-benches"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss.git?rev=7cec26f322d55233bb522f8cbc5f7a27b69e037c#7cec26f322d55233bb522f8cbc5f7a27b69e037c"
+source = "git+https://github.com/emberian/hfhss.git?rev=bf148c687e91f0376636c583941b0ad4f719e023#bf148c687e91f0376636c583941b0ad4f719e023"
 dependencies = [
  "hfhss-wire",
  "rand_chacha 0.3.1",
@@ -1489,7 +1489,7 @@ dependencies = [
 [[package]]
 name = "hfhss-wire"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss.git?rev=7cec26f322d55233bb522f8cbc5f7a27b69e037c#7cec26f322d55233bb522f8cbc5f7a27b69e037c"
+source = "git+https://github.com/emberian/hfhss.git?rev=bf148c687e91f0376636c583941b0ad4f719e023#bf148c687e91f0376636c583941b0ad4f719e023"
 dependencies = [
  "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2.git?rev=2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2)",
  "sha2 0.10.9",
