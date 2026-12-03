@@ -3,49 +3,41 @@
 //! The plain spine ([`crate::spine`]) commits the table with `BinPcs` and lets every coprocessor
 //! reveal its sumcheck messages and its claim values, all functions of the witness. Here:
 //!
-//! * **Commitments.** The table is `data ‖ blinding`: the coprocessors' segments in the low half,
-//!   uniform bits in the high half (the table's top variable), committed with the hiding
-//!   [`dsig_binfield::zk_bitpcs`]. Every sumcheck mask of the whole proof is drawn before the
-//!   first challenge, stored in one [`MaskBank`] and committed with [`dsig_binfield::zk_pcs`].
+//! * **Unified single-tree commitment.** The data half (`layout.words()` packed `u64` words),
+//!   a compact sparse `b = 1` blinding prefix ([`SPARSE_BLIND_WORDS`] = 32 uniform `u64` words =
+//!   2,048 bits at the low end of the `b = 1` half, 0 elsewhere in `b = 1`), the Frigo–shelat
+//!   (`ePrint 2026/2770`) trace masks, one-time pad `p_otp`, and every sumcheck mask of the whole
+//!   proof ([`MaskBank`]) are committed together in ONE single 1-level `ZK-Ligero(GF2^64)` Octopus
+//!   Merkle tree ([`dsig_binfield::zk_ligero`]).
+//! * **Security profiles.** Defaults to [`BinZkProfile::Everyday80`] (`32 B` `TurboSHAKE256`
+//!   Merkle, 20-bit PoW, 192 UDR queries at rate `1/8`), with [`BinZkProfile::Standard128`]
+//!   (`QROM-128`: `50 B` Merkle, 20-bit PoW, 297 UDR queries) available side-by-side via
+//!   [`ZkSpineProver::commit_with_profile`] and [`ZkSpineVerifier::new_with_profile`]. Verifiers
+//!   always enforce their configured profile and reject any downgrade attempt.
 //! * **Coprocessors** ([`ZkCoProver`] / [`ZkCoVerifier`]) run masked sumchecks
 //!   ([`dsig_binfield::zk_sumcheck`]) with the masks the spine hands them, return the mask
 //!   values their verifiers read ([`MaskQueries`]), and return claims at points whose
 //!   **blinding** coordinates hide the claim value: a [`ZkClaim`] names the coordinate that selects
 //!   its blinding bits and the coordinates whose `eq` values must span `GF(2^320)` over `GF(2)`.
 //!   Segment-blinded claims are hidden by their segment's own blinding rows; table-blinded claims
-//!   by the table's high half, jointly with the final opening's lanes.
-//! * **One opening.** All claims are batched by a masked sumcheck of `Σ_x m(x) W(x)`,
-//!   `W = Σ_i η^i eq(z_i, ·)`, to one point `ρ` (uniform, its top coordinate included), opened
-//!   with `zk_bitpcs`; all mask queries are opened with one `zk_pcs` opening.
-//!
-//! **Checks.** Every blinding condition is decided at run time and failure rejects, so the
-//! unproved span bound costs completeness and never hiding: per segment-blinded claim, its
-//! blinding coordinate is nonzero and its span coordinates' `eq` values have `GF(2)`-rank 320, and
-//! segment-blinded claims read pairwise disjoint sub-cubes of blinding bits, whose fixed
-//! coordinates must be bits (a second evaluation of the same blinding bits would reveal a second
-//! linear view of the data under them); for the table-blinded claims
-//! and the lanes jointly, the joint rank condition of [`table_blinding_holds`]. The verifier
-//! accepts only the commitments bound before the first challenge.
-//!
-//! **Lean.** `Dsig.Crypto.ZkSpine.spine_simulator` composes the masked sumchecks' simulators
-//! (`Dsig.Crypto.ZkSumcheckChar2`), a joint flip of the random bits and the two openings'
-//! (`Dsig.Crypto.ZkBaseFold`) into one coin bijection for a whole spine proof. That is honest-verifier
-//! zero knowledge in the interactive model with ideal commitments and fixed coins:
-//! - `Dsig.Crypto.ZkSpine.jointSpans_of_checked_regions` derives `JointSpans` from the run-time
-//!   region and table-blinding checks above;
-//! - `Dsig.Crypto.PadsInterpolation.novelBaseFold_right_inverse` discharges Diamond's Lemma 4.4
-//!   for the Lin–Chung–Han novel basis on the affine domain (`spine_simulator_of_checked_novel`);
-//! - each coprocessor's completeness supplies the round-polynomial consistency hypothesis.
-//!
-//! The salted Merkle layer and Fiat–Shamir are not modelled.
+//!   by the sparse `b = 1` blinding prefix ([`sparse_table_blinding_holds`]).
+//! * **One blinded opening.** All claims are batched by a masked sumcheck of `Σ_x m(x) W(x)`,
+//!   `W = Σ_i η^i eq(z_i, ·)`, to one point `ρ`. Neither `m~(ρ)` nor `batch_mask` evaluations are
+//!   revealed in the clear: the prover sends `mu_blind = m~(ρ) + p_otp` and proves BOTH
+//!   `m~(ρ) + p_otp = mu_blind` (via Frigo–shelat trace bit-packing) AND
+//!   `W_batch(ρ) * p_otp + ρ_batch * mask_batch(ρ) = sc_final + W_batch(ρ) * mu_blind` together
+//!   with all coprocessor mask queries in ONE single `ZkTraceBitPcs` opening.
 
 use dsig_binfield::poly::{StreamingEq, eq_at_index, eq_eval, eq_table, fold};
-use dsig_binfield::zk_bitpcs::{self, LANE_VARS, ZkBitCommitment, ZkBitParams, ZkBitProof, ZkBitState};
-use dsig_binfield::zk_masks::{MaskBank, MaskLayout, SparseQuery, sumcheck_queries};
-use dsig_binfield::zk_pcs::{self, Query, Weight, ZkCommitment, ZkPcsParams, ZkPcsProof, ZkProverState};
-use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
+use dsig_binfield::zk_bitpcs::{self, LANE_VARS};
+use dsig_binfield::zk_ligero::{
+    self, BinZkProfile, LigeroRoot, TraceLinearQuery, ZkLigeroCommitment, ZkLigeroError, ZkTraceCommitment,
+    ZkTraceParams, ZkTraceProof, ZkTraceState,
+};
+use dsig_binfield::zk_masks::{MaskBank, MaskLayout, sumcheck_queries};
+use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
-use dsig_field::keccak::DIGEST_BYTES;
+use dsig_field::keccak::{DIGEST_BYTES, DIGEST32_BYTES};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
 
@@ -57,13 +49,17 @@ const LABEL_RUN: &[u8] = b"dsig-spine/zk/coprocessor";
 const LABEL_BATCH: &[u8] = b"dsig-spine/zk/batch";
 const LABEL_MU: &[u8] = b"dsig-spine/zk/mu";
 
+/// Number of uniform `u64` words (2,048 bits) placed at the start of the `b = 1` blinding half
+/// (capped at `layout.words()` when `bit_vars < 11`).
+pub const SPARSE_BLIND_WORDS: usize = 32;
+
 /// How a claim's value is hidden.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Blinding {
     /// By blinding bits that only this claim reads: `point[coord]` selects them, and the `eq`
     /// values of `point[span]` must span `GF(2^320)`.
     Segment { coord: usize, span: core::ops::Range<usize> },
-    /// By the table's high half, jointly with the final opening's lanes.
+    /// By the table's sparse `b = 1` blinding prefix.
     Table,
 }
 
@@ -75,19 +71,39 @@ pub struct ZkClaim {
     pub blind: Blinding,
 }
 
-/// The prover's view of the table: the data layout and the whole table's words (data half,
-/// then blinding half).
+/// The prover's view of the table: the data layout, packed data words (`b = 0` half), and the
+/// sparse uniform blinding prefix (`b = 1` half, low `blind_prefix.len() * 64` bits; all
+/// remaining `b = 1` positions are identically `false`).
 pub struct ZkBits<'a> {
     pub layout: &'a Layout,
-    pub words: &'a [u64],
+    pub data_words: &'a [u64],
+    pub blind_prefix: &'a [u64],
 }
 
-impl ZkBits<'_> {
-    pub fn bit(&self, position: usize) -> bool {
-        (self.words[position / 64] >> (position % 64)) & 1 == 1
+impl<'a> ZkBits<'a> {
+    pub fn new(layout: &'a Layout, data_words: &'a [u64], blind_prefix: &'a [u64]) -> Self {
+        Self { layout, data_words, blind_prefix }
     }
 
-    /// Variables of the whole table.
+    #[inline]
+    pub fn bit(&self, position: usize) -> bool {
+        let half_bits = 1usize << self.layout.bit_vars();
+        if position < half_bits {
+            (self.data_words[position / 64] >> (position % 64)) & 1 == 1
+        } else {
+            let off = position - half_bits;
+            let w = off / 64;
+            w < self.blind_prefix.len() && ((self.blind_prefix[w] >> (off % 64)) & 1 == 1)
+        }
+    }
+
+    /// Read a packed 64-bit word from the `b = 0` data half.
+    #[inline]
+    pub fn data_word(&self, word_idx: usize) -> u64 {
+        self.data_words[word_idx]
+    }
+
+    /// Variables of the whole table (`layout.bit_vars() + 1`).
     pub fn table_vars(&self) -> usize {
         self.layout.bit_vars() + 1
     }
@@ -128,8 +144,10 @@ pub trait ZkCoVerifier {
 pub enum ZkSpineError<E> {
     TableSize,
     ClaimShape,
-    /// The opening's commitments are not the ones bound before the first challenge.
+    /// The opening's commitment is not the one bound before the first challenge.
     Commitment,
+    /// The opening's security profile does not match the verifier's required profile.
+    ProfileMismatch,
     /// Two segment-blinded claims read the same blinding region.
     BlindingReused,
     /// A claim's blinding condition fails at its point.
@@ -139,6 +157,7 @@ pub enum ZkSpineError<E> {
     Batch,
     Bit(zk_bitpcs::ZkBitError),
     Pcs(dsig_binfield::BinPcsError),
+    Ligero(ZkLigeroError),
     Coprocessor(E),
 }
 
@@ -221,12 +240,7 @@ pub fn segment_blinding_holds(point: &[BinExt], coord: usize, span: &core::ops::
         && zk_bitpcs::eq_spans_gf320(&point[span.clone()])
 }
 
-/// The joint condition for the table-blinded claims at `points` and the lanes of the final
-/// opening at `rho`. The high half's bits for lane `u` sit at `(u, y, 1)`; the lanes are each
-/// hidden by their own bits (`zk_bitpcs::blinding_spans(rho)`), and the table-blinded claims are
-/// absorbed by lane 0's bits jointly with lane 0: the vectors
-/// `(eq(rho', y), eq(z'_1, y), …, eq(z'_t, y))` over lane 0's `y` must have full rank `320 (t+1)`,
-/// and every claim must give lane 0 and the high half nonzero weight.
+/// Legacy joint condition for table-blinded claims with full `b = 1` half and lane openings.
 pub fn table_blinding_holds(points: &[&[BinExt]], rho: &[BinExt]) -> bool {
     let n = rho.len();
     if !zk_bitpcs::blinding_spans(rho) {
@@ -243,6 +257,34 @@ pub fn table_blinding_holds(points: &[&[BinExt]], rho: &[BinExt]) -> bool {
     let mut spans: Vec<&[BinExt]> = Vec::with_capacity(points.len() + 1);
     spans.push(&rho[LANE_VARS..n - 1]);
     spans.extend(points.iter().map(|z| &z[LANE_VARS..n - 1]));
+    eq_joint_spans_gf320(&spans)
+}
+
+/// Sparse `b = 1` blinding prefix rank condition for `Blinding::Table` claims:
+/// when `points` is empty, no table-blinded claim reads `b = 1` (since `mu_blind = m~(rho) + p_otp`
+/// is hidden by `p_otp`), so it holds unconditionally; otherwise every point must give nonzero
+/// weight to the `b = 1` prefix (`0 .. 2^blind_vars`) and the stacked `eq(z[..blind_vars], ·)`
+/// vectors must have full `GF(2)`-rank `320 * points.len()`.
+pub fn sparse_table_blinding_holds(points: &[&[BinExt]], table_vars: usize, blind_words: usize) -> bool {
+    if points.is_empty() {
+        return true;
+    }
+    if !blind_words.is_power_of_two() || blind_words == 0 {
+        return false;
+    }
+    let blind_vars = 6 + blind_words.trailing_zeros() as usize;
+    if blind_vars >= table_vars {
+        return false;
+    }
+    for z in points {
+        if z.len() != table_vars
+            || z[table_vars - 1] == BinExt::ZERO
+            || eq_at_index(&z[blind_vars..table_vars - 1], 0) == BinExt::ZERO
+        {
+            return false;
+        }
+    }
+    let spans: Vec<&[BinExt]> = points.iter().map(|z| &z[..blind_vars]).collect();
     eq_joint_spans_gf320(&spans)
 }
 
@@ -282,33 +324,6 @@ fn overlap(a: &[(usize, bool)], b: &[(usize, bool)]) -> bool {
     a.iter().all(|&(i, x)| b.iter().all(|&(j, y)| i != j || x == y))
 }
 
-/// The segment-blinded claims, among `earlier` and `claims` together:
-///
-/// * each fixes the table's top coordinate to `0`, so it gives the blinding half (the lanes' and
-///   the table-blinded claims' random bits) no weight;
-/// * claims with the same region form a group, and a group's `eq(point[span], .)` vectors, stacked,
-///   have full joint rank `320 t` for `t` claims ([`group_blinding_holds`]): several claims on one
-///   column at different points (Twist's `wa` and `inc`) reveal `t` independent views of the
-///   column's random bits;
-/// * no claim gives weight to another group's region: the sub-cube of positions a claim weighs
-///   (its *support*, every coordinate outside its span and blinding coordinate fixed to the point's
-///   bit there) is disjoint from every other group's region. Disjoint regions alone do not suffice:
-///   claim `i` can weigh claim `j`'s region and so read two linear views of those bits.
-///
-/// The argument below takes as given that every declared region holds uniform bits that the
-/// honest prover drew for it and that no relation reads: a coprocessor's `fill` must make it so
-/// (`tests/zk_regions.rs` checks it for the gate circuit and Twist). A region that held data
-/// would hide nothing, whatever these checks say.
-///
-/// With [`segment_blinding_holds`] for each claim and [`table_blinding_holds`] for the lanes and
-/// the table-blinded claims, the random bits can then be solved in order: each group's region for
-/// its own claims, then the blinding half for the lanes and table-blinded claims (which weigh the
-/// segment regions only through values already fixed). That is the joint condition
-/// `Dsig.Crypto.ZkSpine.JointSpans`, mechanised by `Dsig.Crypto.ZkSpine.jointSpans_of_checked_regions`
-/// (the check here is stricter than needed: an acyclic pattern of one claim weighing another's
-/// region would also suffice).
-/// A coprocessor that reveals further linear views of a region's bits besides its claims (Twist's
-/// `v` reads the increment column's) must check their joint rank itself.
 fn check_regions<E>(earlier: &[ZkClaim], claims: &[ZkClaim]) -> Result<(), ZkSpineError<E>> {
     // (region, support, the claims' points restricted to the span)
     let mut groups: Vec<(Vec<(usize, bool)>, Vec<(usize, bool)>, Vec<Vec<BinExt>>)> = Vec::new();
@@ -359,16 +374,18 @@ fn check_claims<E>(claims: &[ZkClaim], table_vars: usize) -> Result<(), ZkSpineE
     Ok(())
 }
 
-/// The masked batching sumcheck's witness: `m · W` over the table. Round 0 reads packed bit words
-/// directly and streams `W` from factored `StreamingEq` blocks (`<= 80 KiB` per claim), so neither
-/// `m` nor `W` ever allocates a `2^n`-element `Vec<BinExt>`.
+/// The masked batching sumcheck's witness: `m · W` over the table (`data_words` in `b = 0`,
+/// `blind_prefix` at the low end of `b = 1`, zero elsewhere in `b = 1`).
 enum BatchM<'a> {
-    Bits(&'a [u64]),
+    SparseBits {
+        data_words: &'a [u64],
+        blind_prefix: &'a [u64],
+        half_data_pairs: usize,
+    },
     Folded(Vec<BinExt>),
 }
 
 enum BatchW {
-    /// Round 0 streaming form: `(eta^i, z_{i,0}, StreamingEq(z_i[1..]))` per claim, `half = 2^(n-1)`.
     Streaming { half: usize, streams: Vec<(BinExt, BinExt, StreamingEq)> },
     Folded(Vec<BinExt>),
 }
@@ -378,18 +395,41 @@ struct BatchOracle<'a> {
     w: BatchW,
 }
 
+#[inline(always)]
+fn read_sparse_pair(data_words: &[u64], blind_prefix: &[u64], half_data_pairs: usize, j: usize) -> (bool, bool) {
+    if j < half_data_pairs {
+        let w = data_words[j / 32];
+        let sh = 2 * (j % 32);
+        ((w >> sh) & 1 == 1, (w >> (sh + 1)) & 1 == 1)
+    } else {
+        let jb = j - half_data_pairs;
+        let wi = jb / 32;
+        if wi < blind_prefix.len() {
+            let w = blind_prefix[wi];
+            let sh = 2 * (jb % 32);
+            ((w >> sh) & 1 == 1, (w >> (sh + 1)) & 1 == 1)
+        } else {
+            (false, false)
+        }
+    }
+}
+
 impl<'a> BatchOracle<'a> {
-    fn new(words: &'a [u64], claims: &[ZkClaim], eta: BinExt) -> Self {
+    fn new(data_words: &'a [u64], blind_prefix: &'a [u64], claims: &[ZkClaim], eta: BinExt) -> Self {
         let n = claims[0].point.len();
-        assert!(n >= 1);
+        assert!(n >= 7);
         let half = 1usize << (n - 1);
+        let half_data_pairs = 1usize << (n - 2);
         let mut pow = BinExt::ONE;
         let mut streams = Vec::with_capacity(claims.len());
         for c in claims {
             streams.push((pow, c.point[0], StreamingEq::new(&c.point[1..])));
             pow *= eta;
         }
-        Self { m: BatchM::Bits(words), w: BatchW::Streaming { half, streams } }
+        Self {
+            m: BatchM::SparseBits { data_words, blind_prefix, half_data_pairs },
+            w: BatchW::Streaming { half, streams },
+        }
     }
 }
 
@@ -399,14 +439,22 @@ impl RoundOracle for BatchOracle<'_> {
         let x2 = <BinExt as dsig_field::Field>::domain_node(2);
         let one_plus_x2 = BinExt::ONE ^ x2;
         let (e0, e1, e2) = match (&self.m, &self.w) {
-            (BatchM::Bits(words), BatchW::Streaming { half, streams }) => {
+            (
+                BatchM::SparseBits { data_words, blind_prefix, half_data_pairs },
+                BatchW::Streaming { half, streams },
+            ) => {
                 let lo_len = streams[0].2.lo_len();
                 let n_blocks = *half / lo_len;
+                let nonzero_limit = *half_data_pairs + blind_prefix.len() * 32;
                 par::fold_range(
                     n_blocks,
                     1,
                     || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
                     |(mut a0, mut a1, mut a2), blk| {
+                        let base = blk * lo_len;
+                        if base >= nonzero_limit {
+                            return (a0, a1, a2);
+                        }
                         let mut w0 = [BinExt::ZERO; 1024];
                         let mut w1 = [BinExt::ZERO; 1024];
                         for (pow, z0, stream) in streams {
@@ -423,11 +471,9 @@ impl RoundOracle for BatchOracle<'_> {
                                 w1[k] ^= s1 * e;
                             }
                         }
-                        let base = blk * lo_len;
-                        for k in 0..lo_len {
-                            let j = base + k;
-                            let b0 = (words[j / 32] >> (2 * (j % 32))) & 1 == 1;
-                            let b1 = (words[j / 32] >> (2 * (j % 32) + 1)) & 1 == 1;
+                        let active = lo_len.min(nonzero_limit - base);
+                        for k in 0..active {
+                            let (b0, b1) = read_sparse_pair(data_words, blind_prefix, *half_data_pairs, base + k);
                             let (wv0, wv1) = (w0[k], w1[k]);
                             if b0 {
                                 a0 += wv0;
@@ -455,7 +501,11 @@ impl RoundOracle for BatchOracle<'_> {
                 1 << 12,
                 || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
                 |(mut a0, mut a1, mut a2), j| {
-                    let (m0, m1, w0, w1) = (m[2 * j], m[2 * j + 1], w[2 * j], w[2 * j + 1]);
+                    let (m0, m1) = (m[2 * j], m[2 * j + 1]);
+                    if m0 == BinExt::ZERO && m1 == BinExt::ZERO {
+                        return (a0, a1, a2);
+                    }
+                    let (w0, w1) = (w[2 * j], w[2 * j + 1]);
                     a0 += m0 * w0;
                     a1 += m1 * w1;
                     a2 += (m0 + x2 * (m1 + m0)) * (w0 + x2 * (w1 + w0));
@@ -474,11 +524,14 @@ impl RoundOracle for BatchOracle<'_> {
             BatchW::Folded(w) => w.len() / 2,
         };
         match &mut self.m {
-            BatchM::Bits(words) => {
+            BatchM::SparseBits { data_words, blind_prefix, half_data_pairs } => {
                 let one_plus_r = BinExt::ONE ^ r;
+                let nonzero_limit = *half_data_pairs + blind_prefix.len() * 32;
                 let next = par::map_range(half, 1 << 12, |j| {
-                    let b0 = (words[j / 32] >> (2 * (j % 32))) & 1 == 1;
-                    let b1 = (words[j / 32] >> (2 * (j % 32) + 1)) & 1 == 1;
+                    if j >= nonzero_limit {
+                        return BinExt::ZERO;
+                    }
+                    let (b0, b1) = read_sparse_pair(data_words, blind_prefix, *half_data_pairs, j);
                     match (b0, b1) {
                         (false, false) => BinExt::ZERO,
                         (true, false) => one_plus_r,
@@ -496,7 +549,6 @@ impl RoundOracle for BatchOracle<'_> {
             BatchW::Streaming { half, streams } => {
                 let mut next = vec![BinExt::ZERO; *half];
                 for (pow, z0, stream) in streams.iter() {
-                    // In characteristic 2, `eq(z0, r) = 1 ^ z0 ^ r`.
                     let scale = *pow * (BinExt::ONE ^ *z0 ^ r);
                     stream.accumulate_scaled(&mut next, scale);
                 }
@@ -513,103 +565,200 @@ fn batch_value(claims: &[ZkClaim], eta: BinExt) -> BinExt {
     claims.iter().rev().fold(BinExt::ZERO, |acc, claim| acc * eta + claim.value)
 }
 
-fn sparse_mask_queries(queries: &[SparseQuery], bank_vars: usize) -> Option<Vec<Query<'static>>> {
-    let limit = 1usize << bank_vars;
-    queries
-        .iter()
-        .map(|q| {
-            if q.terms.iter().any(|&(slot, _)| slot >= limit) {
-                return None;
-            }
-            Some((Weight::sparse(q.terms.iter().copied()), q.value))
-        })
-        .collect()
+/// Masked degree-2 batching sumcheck proof that keeps `mask_batch(rho)` hidden (never revealing
+/// individual `mask_evals`): the verifier combines `W_batch(rho) * p_otp + rho_batch * mask_batch(rho)
+/// == sc_final + W_batch(rho) * mu_blind` into one linear query on the unified commitment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchSumcheckProof {
+    pub mask_sum: BinExt,
+    pub rounds: Vec<[BinExt; 2]>,
 }
 
-/// The proof's opening part.
+impl BatchSumcheckProof {
+    pub fn byte_len(&self) -> usize {
+        BIN_EXT_BYTES + 4 + self.rounds.len() * (2 * BIN_EXT_BYTES)
+    }
+}
+
+fn prove_batch_sumcheck(
+    claim: BinExt,
+    witness: &mut impl RoundOracle,
+    mask: &Char2Mask,
+    label: &[u8],
+    t: &mut BinTranscript,
+) -> (BatchSumcheckProof, Vec<BinExt>, BinExt, BinExt) {
+    let n = mask.vars();
+    let mask_sum = mask.hypercube_sum();
+    t.absorb_ext(b"zk-sumcheck/claim", &[claim]);
+    t.absorb_ext(b"zk-sumcheck/mask-sum", &[mask_sum]);
+    let rho_batch = t.challenge_ext();
+    let mut running = claim + rho_batch * mask_sum;
+    let mut mp = zk_sumcheck::MaskedProver::new(mask, rho_batch);
+    let mut rounds = Vec::with_capacity(n);
+    let mut point = Vec::with_capacity(n);
+    for _ in 0..n {
+        let w = witness.round_evals(2);
+        let m = mp.round_evals();
+        let full = [w[0] + m[0], w[1] + m[1], w[2] + m[2]];
+        debug_assert_eq!(full[0] + full[1], running);
+        let msg = [full[0], full[2]];
+        t.absorb_ext(label, &msg);
+        let r = t.challenge_ext();
+        running = dsig_field::poly::interpolate_at(&full, r);
+        witness.bind(r);
+        mp.bind(r);
+        rounds.push(msg);
+        point.push(r);
+    }
+    (BatchSumcheckProof { mask_sum, rounds }, point, rho_batch, running)
+}
+
+fn verify_batch_sumcheck(
+    claim: BinExt,
+    proof: &BatchSumcheckProof,
+    n: usize,
+    label: &[u8],
+    t: &mut BinTranscript,
+) -> Option<(Vec<BinExt>, BinExt, BinExt)> {
+    if n == 0 || proof.rounds.len() != n {
+        return None;
+    }
+    t.absorb_ext(b"zk-sumcheck/claim", &[claim]);
+    t.absorb_ext(b"zk-sumcheck/mask-sum", &[proof.mask_sum]);
+    let rho_batch = t.challenge_ext();
+    let mut running = claim + rho_batch * proof.mask_sum;
+    let mut point = Vec::with_capacity(n);
+    for &msg in &proof.rounds {
+        let evals = dsig_field::sumcheck::decode_round_evals(running, &msg, 2)?;
+        t.absorb_ext(label, &msg);
+        let r = t.challenge_ext();
+        running = dsig_field::poly::interpolate_at(&evals, r);
+        point.push(r);
+    }
+    Some((point, rho_batch, running))
+}
+
+/// Build the single linear query `w_rho * p_otp + rho_batch * mask_batch(rho) = sc_final + w_rho * mu_blind`.
+fn batch_otp_mask_query(
+    batch_layout: &MaskLayout,
+    rho: &[BinExt],
+    rho_batch: BinExt,
+    w_rho: BinExt,
+    sc_final: BinExt,
+    mu_blind: BinExt,
+) -> TraceLinearQuery {
+    let n = rho.len();
+    debug_assert_eq!(batch_layout.offsets.len(), n);
+    let mut suffix = vec![BinExt::ONE; n + 1];
+    for k in (0..n).rev() {
+        suffix[k] = suffix[k + 1] * rho[k];
+    }
+    let mut mask_terms = Vec::with_capacity(3 * n);
+    let mut prefix = BinExt::ONE;
+    for k in 0..n {
+        let off = batch_layout.offsets[k];
+        let d = batch_layout.degrees[k];
+        let w = rho_batch * prefix * suffix[k + 1];
+        let mut pow = BinExt::ONE;
+        for c in 0..=d {
+            mask_terms.push((off + c, w * pow));
+            pow *= rho[k];
+        }
+        prefix *= rho[k];
+    }
+    TraceLinearQuery {
+        p_otp_coeff: w_rho,
+        mask_terms,
+        value: sc_final ^ (w_rho * mu_blind),
+    }
+}
+
+/// The proof's unified zero-knowledge opening part.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkOpening {
-    pub table: ZkBitCommitment,
-    pub masks: ZkCommitment,
-    pub batch: ZkSumcheckProof,
-    pub mu: BinExt,
-    pub bit: ZkBitProof,
-    pub mask_opening: ZkPcsProof,
+    pub profile: BinZkProfile,
+    pub commitment: ZkTraceCommitment,
+    pub batch: BatchSumcheckProof,
+    /// `mu_blind = m~(rho) + p_otp` (one-time-pad blinded evaluation at `rho`).
+    pub mu_blind: BinExt,
+    pub trace: ZkTraceProof,
 }
 
 impl ZkOpening {
-    const WIRE_TAG: &'static [u8; 4] = b"ZKO1";
+    const WIRE_TAG: &'static [u8; 4] = b"ZKO2";
+
+    #[inline]
+    pub fn profile(&self) -> BinZkProfile {
+        self.profile
+    }
 
     pub fn byte_len(&self) -> usize {
         Self::WIRE_TAG.len()
-            + 2 * DIGEST_BYTES
-            + BIN_EXT_BYTES
-            + 8
+            + 1
+            + self.commitment.0.root.byte_len()
             + self.batch.byte_len()
-            + 8
-            + self.bit.byte_len()
-            + 8
-            + self.mask_opening.byte_len()
+            + BIN_EXT_BYTES
+            + self.trace.byte_len()
     }
 
     /// Canonical bounded little-endian encoding of a zero-knowledge spine opening.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let batch_bytes = self.batch.to_bytes();
-        let bit_bytes = self.bit.to_bytes();
-        let mask_bytes = self.mask_opening.to_bytes();
-        let mut out = Vec::with_capacity(
-            Self::WIRE_TAG.len()
-                + 2 * DIGEST_BYTES
-                + BIN_EXT_BYTES
-                + 24
-                + batch_bytes.len()
-                + bit_bytes.len()
-                + mask_bytes.len(),
-        );
+        let mut out = Vec::with_capacity(self.byte_len());
         out.extend_from_slice(Self::WIRE_TAG);
-        out.extend_from_slice(&self.table.0.root);
-        out.extend_from_slice(&self.masks.root);
-        out.extend_from_slice(&self.mu.to_bytes());
-        for sub in [&batch_bytes, &bit_bytes, &mask_bytes] {
-            out.extend_from_slice(&(sub.len() as u64).to_le_bytes());
-            out.extend_from_slice(sub);
+        out.push(self.profile.id());
+        out.extend_from_slice(self.commitment.root_bytes());
+        out.extend_from_slice(&self.batch.mask_sum.to_bytes());
+        out.extend_from_slice(&(self.batch.rounds.len() as u32).to_le_bytes());
+        for &[c0, c2] in &self.batch.rounds {
+            out.extend_from_slice(&c0.to_bytes());
+            out.extend_from_slice(&c2.to_bytes());
         }
+        out.extend_from_slice(&self.mu_blind.to_bytes());
+        self.trace.write_into(&mut out);
         out
     }
 
     /// Decode one complete zero-knowledge spine opening, checking every length prefix against
-    /// remaining wire bytes before decoding or allocating.
+    /// remaining wire bytes before allocating.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         fn take<'a>(inp: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             let (head, tail) = inp.split_at_checked(n)?;
             *inp = tail;
             Some(head)
         }
-        fn take_sub<'a>(inp: &mut &'a [u8]) -> Option<&'a [u8]> {
-            let len = usize::try_from(u64::from_le_bytes(take(inp, 8)?.try_into().ok()?)).ok()?;
-            take(inp, len)
+        fn take_ext(inp: &mut &[u8]) -> Option<BinExt> {
+            Some(BinExt::from_bytes(take(inp, BIN_EXT_BYTES)?.try_into().ok()?))
         }
+
         let mut input = bytes.strip_prefix(Self::WIRE_TAG.as_slice())?;
-        let table = ZkBitCommitment(ZkCommitment { root: take(&mut input, DIGEST_BYTES)?.try_into().ok()? });
-        let masks = ZkCommitment { root: take(&mut input, DIGEST_BYTES)?.try_into().ok()? };
-        let mu = BinExt::from_bytes(take(&mut input, BIN_EXT_BYTES)?.try_into().ok()?);
-        let batch = ZkSumcheckProof::from_bytes(take_sub(&mut input)?)?;
-        let bit = ZkBitProof::from_bytes(take_sub(&mut input)?)?;
-        let mask_opening = ZkPcsProof::from_bytes(take_sub(&mut input)?)?;
-        input.is_empty().then_some(Self { table, masks, batch, mu, bit, mask_opening })
+        let profile = BinZkProfile::from_id(take(&mut input, 1)?[0])?;
+        let root = match profile {
+            BinZkProfile::Everyday80 => LigeroRoot::D32(take(&mut input, DIGEST32_BYTES)?.try_into().ok()?),
+            BinZkProfile::Standard128 => LigeroRoot::D50(take(&mut input, DIGEST_BYTES)?.try_into().ok()?),
+        };
+        let commitment = ZkTraceCommitment(ZkLigeroCommitment { profile, root });
+        let mask_sum = take_ext(&mut input)?;
+        let n_rounds = u32::from_le_bytes(take(&mut input, 4)?.try_into().ok()?) as usize;
+        if n_rounds > 64 || n_rounds > input.len() / (2 * BIN_EXT_BYTES) {
+            return None;
+        }
+        let mut rounds = Vec::with_capacity(n_rounds);
+        for _ in 0..n_rounds {
+            rounds.push([take_ext(&mut input)?, take_ext(&mut input)?]);
+        }
+        let mu_blind = take_ext(&mut input)?;
+        let trace = ZkTraceProof::read_from(&mut input)?;
+        if trace.ligero.digest_bytes as usize != profile.digest_bytes() || !input.is_empty() {
+            return None;
+        }
+        Some(Self { profile, commitment, batch: BatchSumcheckProof { mask_sum, rounds }, mu_blind, trace })
     }
 }
 
-/// Mask-bank size for a list of coprocessor mask shapes plus the batching sumcheck.
-fn bank_vars(shapes: &[Vec<Vec<usize>>], table_vars: usize) -> usize {
-    let mut slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
-    slots += 3 * table_vars;
-    // zk_pcs needs room for its pads.
-    let mut v = slots.next_power_of_two().trailing_zeros() as usize;
-    while ZkPcsParams::qrom_128(v).is_err() {
-        v += 1;
-    }
-    v
+/// Total number of `BinExt` mask slots required by all coprocessors plus the batching sumcheck.
+fn total_mask_slots(shapes: &[Vec<Vec<usize>>], table_vars: usize) -> usize {
+    let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
+    cop_slots + 3 * table_vars
 }
 
 fn ext(rng: &mut XofRng) -> BinExt {
@@ -617,13 +766,12 @@ fn ext(rng: &mut XofRng) -> BinExt {
 }
 
 pub struct ZkSpineProver {
+    profile: BinZkProfile,
     layout: Layout,
-    words: Vec<u64>,
-    bit: ZkBitState,
+    data_words: Vec<u64>,
+    blind_prefix: Vec<u64>,
+    trace_state: ZkTraceState,
     bank: MaskBank,
-    bank_state: ZkProverState,
-    bank_commitment: ZkCommitment,
-    bank_vars: usize,
     masks: Vec<Vec<(Char2Mask, MaskLayout)>>,
     batch_mask: (Char2Mask, MaskLayout),
     next: usize,
@@ -632,9 +780,7 @@ pub struct ZkSpineProver {
 }
 
 impl ZkSpineProver {
-    /// Commit the data half `data` (`layout.words()` words), a uniform blinding half, and every
-    /// mask of the coprocessors with mask shapes `shapes` (in the order they will run), then bind
-    /// the statement and both roots.
+    /// Commit with the default [`BinZkProfile::Everyday80`] profile.
     pub fn commit(
         layout: Layout,
         data: &[u64],
@@ -643,14 +789,30 @@ impl ZkSpineProver {
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSpineError<core::convert::Infallible>> {
+        Self::commit_with_profile(layout, data, shapes, statement, BinZkProfile::Everyday80, rng, t)
+    }
+
+    /// Commit the data half `data` (`layout.words()` words), a compact sparse `b = 1` blinding
+    /// prefix, and every mask of the coprocessors with mask shapes `shapes` (in run order) into
+    /// ONE unified `ZK-Ligero(GF2^64)` commitment under `profile`, then bind the statement,
+    /// profile, and root.
+    pub fn commit_with_profile(
+        layout: Layout,
+        data: &[u64],
+        shapes: &[Vec<Vec<usize>>],
+        statement: &[u8],
+        profile: BinZkProfile,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSpineError<core::convert::Infallible>> {
         if data.len() != layout.words() {
             return Err(ZkSpineError::TableSize);
         }
-        let n = layout.bit_vars() + 1;
-        let params = ZkBitParams::qrom_128(n).map_err(ZkSpineError::Pcs)?;
-        let mut words = data.to_vec();
-        words.extend((0..data.len()).map(|_| rng.next_u64()));
-        let bit = zk_bitpcs::commit(&params, &words, || ext(rng));
+        let bit_vars = layout.bit_vars();
+        let n = bit_vars + 1;
+        let blind_words = SPARSE_BLIND_WORDS.min(layout.words());
+        let blind_prefix: Vec<u64> = (0..blind_words).map(|_| rng.next_u64()).collect();
+
         let mut bank = MaskBank::new();
         let masks: Vec<Vec<(Char2Mask, MaskLayout)>> = shapes
             .iter()
@@ -666,20 +828,25 @@ impl ZkSpineProver {
             .collect();
         let bm = Char2Mask::random(&vec![2; n], || ext(rng));
         let bl = bank.push_mask(&bm);
-        let bank_vars = bank_vars(shapes, n);
-        let (bank_c, bank_state) = zk_pcs::commit(&ZkPcsParams::qrom_128(bank_vars).map_err(ZkSpineError::Pcs)?, &bank.message(bank_vars), || ext(rng));
+        debug_assert_eq!(bank.values.len(), total_mask_slots(shapes, n));
+
+        let params = ZkTraceParams::new(bit_vars, blind_words, bank.values.len(), profile)
+            .map_err(ZkSpineError::Ligero)?;
+        let (commitment, trace_state) =
+            zk_ligero::commit_trace(&params, data, &blind_prefix, &bank.values, rng).map_err(ZkSpineError::Ligero)?;
+
         t.absorb(LABEL_STATEMENT, statement);
         t.absorb(LABEL_STATEMENT, &layout.descriptor());
-        t.absorb_digest(LABEL_ROOTS, &bit.commitment().0.root);
-        t.absorb_digest(LABEL_ROOTS, &bank_c.root);
+        t.absorb(LABEL_STATEMENT, &[profile.id()]);
+        t.absorb(LABEL_ROOTS, commitment.root_bytes());
+
         Ok(Self {
+            profile,
             layout,
-            words,
-            bit,
+            data_words: data.to_vec(),
+            blind_prefix,
+            trace_state,
             bank,
-            bank_state,
-            bank_commitment: bank_c.clone(),
-            bank_vars,
             masks,
             batch_mask: (bm, bl),
             next: 0,
@@ -696,7 +863,7 @@ impl ZkSpineProver {
         }
         t.absorb(LABEL_RUN, &(self.next as u64).to_le_bytes());
         let plain: Vec<Char2Mask> = masks.iter().map(|(m, _)| m.clone()).collect();
-        let bits = ZkBits { layout: &self.layout, words: &self.words };
+        let bits = ZkBits::new(&self.layout, &self.data_words, &self.blind_prefix);
         let (proof, claims, queries) = c.prove_zk(&bits, &plain, rng, t).map_err(ZkSpineError::Coprocessor)?;
         if queries.len() != masks.len() {
             return Err(ZkSpineError::Masks);
@@ -709,7 +876,8 @@ impl ZkSpineProver {
         Ok(proof)
     }
 
-    /// Batch every claim to one point, open it, and open every mask value.
+    /// Batch every claim to one point and open the unified bit-table + mask-bank commitment in ONE
+    /// `ZkTraceBitPcs` opening.
     pub fn open(self, t: &mut BinTranscript) -> Result<ZkOpening, ZkSpineError<core::convert::Infallible>> {
         if self.next != self.masks.len() || self.claims.is_empty() {
             return Err(ZkSpineError::Masks);
@@ -717,41 +885,62 @@ impl ZkSpineProver {
         let n = self.layout.bit_vars() + 1;
         let eta = t.challenge_ext();
         let h = batch_value(&self.claims, eta);
-        let mut oracle = BatchOracle::new(&self.words, &self.claims, eta);
-        let (batch, rho) = zk_sumcheck::prove(h, &mut oracle, &vec![2; n], &self.batch_mask.0, LABEL_BATCH, t);
+        let mut oracle = BatchOracle::new(&self.data_words, &self.blind_prefix, &self.claims, eta);
+        let (batch, rho, rho_batch, sc_final) =
+            prove_batch_sumcheck(h, &mut oracle, &self.batch_mask.0, LABEL_BATCH, t);
         let BatchM::Folded(m_final) = oracle.m else {
             unreachable!("batch sumcheck runs at least one round");
         };
         let mu = m_final[0];
-        t.absorb_ext(LABEL_MU, &[mu]);
+        let p_otp = self.trace_state.p_otp();
+        let mu_blind = mu ^ p_otp;
+        t.absorb_ext(LABEL_MU, &[mu_blind]);
+
         let table_points: Vec<&[BinExt]> =
             self.claims.iter().filter(|c| c.blind == Blinding::Table).map(|c| c.point.as_slice()).collect();
-        if !table_blinding_holds(&table_points, &rho) {
+        if !sparse_table_blinding_holds(&table_points, n, self.blind_prefix.len()) {
             return Err(ZkSpineError::Blinding);
         }
-        let table = self.bit.commitment();
-        let bit = zk_bitpcs::open(self.bit, &rho, mu, t).map_err(ZkSpineError::Bit)?;
-        let mut sparse = Vec::new();
-        for (layout, q) in &self.queries {
-            sparse.extend(sumcheck_queries(layout, q));
+
+        let mut w_rho = BinExt::ZERO;
+        let mut pow = BinExt::ONE;
+        for c in &self.claims {
+            w_rho += pow * eq_eval(&c.point, &rho);
+            pow *= eta;
         }
-        let batch_q = MaskQueries { point: rho.clone(), evals: batch.mask_evals.clone() };
-        sparse.extend(sumcheck_queries(&self.batch_mask.1, &batch_q));
-        let structured = sparse_mask_queries(&sparse, self.bank_vars).ok_or(ZkSpineError::Masks)?;
-        debug_assert!(sparse.iter().all(|q| self.bank.evaluate(q) == q.value));
-        let masks = self.bank_commitment.clone();
-        let mask_opening = zk_pcs::open_structured(self.bank_state, &structured, t).map_err(ZkSpineError::Pcs)?;
-        Ok(ZkOpening { table, masks, batch, mu, bit, mask_opening })
+
+        let mut extra: Vec<TraceLinearQuery> = Vec::new();
+        for (layout, q) in &self.queries {
+            for sq in sumcheck_queries(layout, q) {
+                debug_assert_eq!(self.bank.evaluate(&sq), sq.value);
+                extra.push(TraceLinearQuery::from(sq));
+            }
+        }
+        let batch_q = batch_otp_mask_query(&self.batch_mask.1, &rho, rho_batch, w_rho, sc_final, mu_blind);
+        debug_assert_eq!(
+            (batch_q.p_otp_coeff * p_otp)
+                ^ batch_q
+                    .mask_terms
+                    .iter()
+                    .fold(BinExt::ZERO, |a, &(slot, c)| a ^ (c * self.bank.values[slot])),
+            batch_q.value
+        );
+        extra.push(batch_q);
+
+        let commitment = self.trace_state.commitment();
+        let trace = zk_ligero::open_trace(self.trace_state, &rho, mu_blind, &extra, t)
+            .map_err(ZkSpineError::Ligero)?;
+        Ok(ZkOpening { profile: self.profile, commitment, batch, mu_blind, trace })
     }
 }
 
 pub struct ZkSpineVerifier {
+    profile: BinZkProfile,
     layout: Layout,
-    /// The commitments bound before the first challenge; `finish` accepts only these.
-    table: ZkBitCommitment,
-    masks: ZkCommitment,
+    /// The unified commitment bound before the first challenge; `finish` accepts only this.
+    commitment: ZkTraceCommitment,
     shapes: Vec<Vec<Vec<usize>>>,
-    bank_vars: usize,
+    num_masks: usize,
     bank_layouts: Vec<Vec<MaskLayout>>,
     batch_layout: MaskLayout,
     next: usize,
@@ -760,6 +949,7 @@ pub struct ZkSpineVerifier {
 }
 
 impl ZkSpineVerifier {
+    /// Create a verifier enforcing the default [`BinZkProfile::Everyday80`] profile.
     pub fn new(
         layout: Layout,
         shapes: &[Vec<Vec<usize>>],
@@ -767,6 +957,25 @@ impl ZkSpineVerifier {
         statement: &[u8],
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSpineError<core::convert::Infallible>> {
+        Self::new_with_profile(layout, shapes, opening, statement, BinZkProfile::Everyday80, t)
+    }
+
+    /// Create a verifier enforcing `profile` (rejecting any opening with a mismatched or downgraded
+    /// profile before absorbing the commitment).
+    pub fn new_with_profile(
+        layout: Layout,
+        shapes: &[Vec<Vec<usize>>],
+        opening: &ZkOpening,
+        statement: &[u8],
+        profile: BinZkProfile,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSpineError<core::convert::Infallible>> {
+        if opening.profile != profile
+            || opening.commitment.profile() != profile
+            || opening.commitment.0.root.profile() != profile
+        {
+            return Err(ZkSpineError::ProfileMismatch);
+        }
         let n = layout.bit_vars() + 1;
         let mut slot = 0usize;
         let bank_layouts: Vec<Vec<MaskLayout>> = shapes
@@ -781,17 +990,17 @@ impl ZkSpineVerifier {
                     .collect()
             })
             .collect();
-        let (batch_layout, _) = MaskLayout::at(slot, &vec![2; n]);
+        let (batch_layout, num_masks) = MaskLayout::at(slot, &vec![2; n]);
         t.absorb(LABEL_STATEMENT, statement);
         t.absorb(LABEL_STATEMENT, &layout.descriptor());
-        t.absorb_digest(LABEL_ROOTS, &opening.table.0.root);
-        t.absorb_digest(LABEL_ROOTS, &opening.masks.root);
+        t.absorb(LABEL_STATEMENT, &[profile.id()]);
+        t.absorb(LABEL_ROOTS, opening.commitment.root_bytes());
         Ok(Self {
-            bank_vars: bank_vars(shapes, n),
-            table: opening.table.clone(),
-            masks: opening.masks.clone(),
+            profile,
             layout,
+            commitment: opening.commitment,
             shapes: shapes.to_vec(),
+            num_masks,
             bank_layouts,
             batch_layout,
             next: 0,
@@ -818,52 +1027,61 @@ impl ZkSpineVerifier {
         Ok(())
     }
 
-    /// Check the batching, the table opening and the mask opening. Nothing a coprocessor
-    /// accepted is established before this returns `Ok`.
+    /// Check the batching sumcheck and the single unified `ZkTraceBitPcs` opening. Nothing a
+    /// coprocessor accepted is established before this returns `Ok`.
     pub fn finish(self, opening: &ZkOpening, t: &mut BinTranscript) -> Result<(), ZkSpineError<core::convert::Infallible>> {
         if self.next != self.shapes.len() || self.claims.is_empty() {
             return Err(ZkSpineError::Masks);
         }
-        // The masks must have been committed before every challenge the coprocessors drew.
-        if opening.table != self.table || opening.masks != self.masks {
+        if opening.profile != self.profile || opening.commitment.profile() != self.profile {
+            return Err(ZkSpineError::ProfileMismatch);
+        }
+        // The commitment must be the exact one bound before the first challenge.
+        if opening.commitment != self.commitment {
             return Err(ZkSpineError::Commitment);
         }
-        let n = self.layout.bit_vars() + 1;
+        let bit_vars = self.layout.bit_vars();
+        let n = bit_vars + 1;
+        let blind_words = SPARSE_BLIND_WORDS.min(self.layout.words());
+
         let eta = t.challenge_ext();
         let h = batch_value(&self.claims, eta);
-        let (rho, f_final, batch_q) =
-            zk_sumcheck::verify(h, &opening.batch, &vec![2; n], LABEL_BATCH, t).ok_or(ZkSpineError::Batch)?;
+        let (rho, rho_batch, sc_final) =
+            verify_batch_sumcheck(h, &opening.batch, n, LABEL_BATCH, t).ok_or(ZkSpineError::Batch)?;
+        t.absorb_ext(LABEL_MU, &[opening.mu_blind]);
+
+        let table_points: Vec<&[BinExt]> =
+            self.claims.iter().filter(|c| c.blind == Blinding::Table).map(|c| c.point.as_slice()).collect();
+        if !sparse_table_blinding_holds(&table_points, n, blind_words) {
+            return Err(ZkSpineError::Blinding);
+        }
+
         let mut w_rho = BinExt::ZERO;
         let mut pow = BinExt::ONE;
         for c in &self.claims {
             w_rho += pow * eq_eval(&c.point, &rho);
             pow *= eta;
         }
-        if f_final != opening.mu * w_rho {
-            return Err(ZkSpineError::Batch);
-        }
-        t.absorb_ext(LABEL_MU, &[opening.mu]);
-        let table_points: Vec<&[BinExt]> =
-            self.claims.iter().filter(|c| c.blind == Blinding::Table).map(|c| c.point.as_slice()).collect();
-        if !table_blinding_holds(&table_points, &rho) {
-            return Err(ZkSpineError::Blinding);
-        }
-        let params = ZkBitParams::qrom_128(n).map_err(ZkSpineError::Pcs)?;
-        zk_bitpcs::verify(&params, &opening.table, &rho, opening.mu, &opening.bit, t).map_err(ZkSpineError::Bit)?;
-        let mut sparse = Vec::new();
+
+        let mut extra: Vec<TraceLinearQuery> = Vec::new();
         for (layout, q) in &self.queries {
-            sparse.extend(sumcheck_queries(layout, q));
+            for sq in sumcheck_queries(layout, q) {
+                extra.push(TraceLinearQuery::from(sq));
+            }
         }
-        sparse.extend(sumcheck_queries(&self.batch_layout, &batch_q));
-        let structured = sparse_mask_queries(&sparse, self.bank_vars).ok_or(ZkSpineError::Masks)?;
-        zk_pcs::verify_structured(
-            &ZkPcsParams::qrom_128(self.bank_vars).map_err(ZkSpineError::Pcs)?,
-            &opening.masks,
-            &structured,
-            &opening.mask_opening,
-            t,
-        )
-        .map_err(ZkSpineError::Pcs)
+        extra.push(batch_otp_mask_query(
+            &self.batch_layout,
+            &rho,
+            rho_batch,
+            w_rho,
+            sc_final,
+            opening.mu_blind,
+        ));
+
+        let params = ZkTraceParams::new(bit_vars, blind_words, self.num_masks, self.profile)
+            .map_err(ZkSpineError::Ligero)?;
+        zk_ligero::verify_trace(&params, &opening.commitment, &rho, opening.mu_blind, &extra, &opening.trace, t)
+            .map_err(ZkSpineError::Ligero)
     }
 }
 
@@ -914,10 +1132,7 @@ mod tests {
         assert_eq!(check_regions::<()>(&[], &[c]), Err(ZkSpineError::Blinding));
     }
 
-    /// A segment-blinded claim whose blinding coordinate is the table's top coordinate reads the
-    /// lanes' random bits: at `(0, ..., 0) ‖ rho[6..]` with `coord` the top and `span = 6..15` it
-    /// is lane 0 itself. Every check before this one accepted it (its region is a sub-cube with bit
-    /// selectors, its `eq` values have rank 320); the top-coordinate rule refuses it.
+    /// A segment-blinded claim whose blinding coordinate is the table's top coordinate is refused.
     #[test]
     fn a_segment_claim_on_the_blinding_half_is_refused() {
         let mut rng = XofRng::from_seed([7; 32]);
@@ -929,9 +1144,7 @@ mod tests {
         assert_eq!(check_regions::<()>(&[], &[c]), Err(ZkSpineError::Blinding));
     }
 
-    /// Two claims on one region are accepted only with full joint rank: at two random points of a
-    /// 10-variable span (1024 vectors) they reach 640; at the same point twice they reach 320; on
-    /// a 9-variable span (512 vectors) two claims cannot reach 640.
+    /// Two claims on one region are accepted only with full joint rank.
     #[test]
     fn two_claims_on_one_region_need_joint_rank() {
         let mut rng = XofRng::from_seed([8; 32]);
@@ -951,10 +1164,7 @@ mod tests {
         assert_eq!(check_regions::<()>(&[claim(q1, 9, 0..9)], &[claim(q2, 9, 0..9)]), Err(ZkSpineError::BlindingReused));
     }
 
-    /// Two claims with disjoint regions where the second weighs the first's region: claim `a`
-    /// blinds with `x9` (region `x9 = 1, x10 = 0`), claim `b` blinds with `x10` at `x9 = 1`, so
-    /// its support `x9 = 1` contains `a`'s region. The region-overlap check alone accepted the
-    /// pair; the support rule refuses it.
+    /// Two claims with disjoint regions where the second weighs the first's region are refused.
     #[test]
     fn a_claim_that_weighs_another_claims_region_is_refused() {
         let a = claim(pt(&[BinExt::basis(5), BinExt::ZERO]), 9, 0..9);
@@ -964,8 +1174,7 @@ mod tests {
         assert_eq!(check_regions::<()>(&[a], &[b]), Err(ZkSpineError::BlindingReused));
     }
 
-    /// Inverted, empty, out-of-bounds, and `coord`-overlapping spans return `false` / `Err`
-    /// cleanly without panicking or aliasing distinct spans to the same region key.
+    /// Inverted, empty, out-of-bounds, and `coord`-overlapping spans return `false` / `Err`.
     #[test]
     fn malformed_or_overlapping_segment_spans_are_refused() {
         let mut rng = XofRng::from_seed([9; 32]);
@@ -1001,63 +1210,52 @@ mod tests {
 
     #[test]
     fn zk_opening_wire_roundtrip_and_oom_rejection() {
-        let opening = ZkOpening {
-            table: ZkBitCommitment(ZkCommitment { root: [1u8; DIGEST_BYTES] }),
-            masks: ZkCommitment { root: [2u8; DIGEST_BYTES] },
-            batch: ZkSumcheckProof {
-                mask_sum: BinExt::ONE,
-                rounds: vec![vec![BinExt::basis(1), BinExt::basis(2)]],
-                mask_evals: vec![BinExt::basis(3)],
-            },
-            mu: BinExt::basis(4),
-            bit: ZkBitProof {
-                lanes: [BinExt::basis(5); 64],
-                pcs: ZkPcsProof {
-                    mask_claim: BinExt::basis(6),
-                    fold_sumcheck: vec![[BinExt::basis(7), BinExt::basis(8)]],
-                    inner_roots: vec![[3u8; DIGEST_BYTES]],
-                    final_coeffs: vec![BinExt::basis(9); 4],
-                    stage0: zk_pcs::ZkStage0Opening {
-                        fibers1: vec![BinExt::ONE],
-                        fibers2: vec![BinExt::ZERO],
-                        salts: vec![BinExt::basis(10)],
-                        siblings: vec![[4u8; DIGEST_BYTES]],
+        for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
+            let root = match profile {
+                BinZkProfile::Everyday80 => LigeroRoot::D32([1u8; DIGEST32_BYTES]),
+                BinZkProfile::Standard128 => LigeroRoot::D50([2u8; DIGEST_BYTES]),
+            };
+            let opening = ZkOpening {
+                profile,
+                commitment: ZkTraceCommitment(ZkLigeroCommitment { profile, root }),
+                batch: BatchSumcheckProof {
+                    mask_sum: BinExt::ONE,
+                    rounds: vec![[BinExt::basis(1), BinExt::basis(2)], [BinExt::basis(3), BinExt::basis(4)]],
+                },
+                mu_blind: BinExt::basis(5),
+                trace: ZkTraceProof {
+                    u_trace: [GF2_64::ZERO; 320],
+                    a_trace: BinExt::basis(6),
+                    ligero: zk_ligero::ZkLigeroProof {
+                        mask_sum: BinExt::basis(7),
+                        row_sumcheck: vec![[BinExt::basis(8), BinExt::basis(9)]],
+                        s_omega: BinExt::basis(10),
+                        z_blind: vec![BinExt::basis(11); 4],
+                        pow_nonce: 42,
+                        opened_cols: vec![GF2_64(99); 8],
+                        digest_bytes: profile.digest_bytes() as u8,
+                        siblings: vec![0xAB; 2 * profile.digest_bytes()],
                     },
-                    inner: vec![zk_pcs::ZkInnerOpening {
-                        fibers: vec![BinExt::basis(11)],
-                        siblings: vec![[5u8; DIGEST_BYTES]],
-                    }],
                 },
-            },
-            mask_opening: ZkPcsProof {
-                mask_claim: BinExt::basis(12),
-                fold_sumcheck: vec![[BinExt::basis(13), BinExt::basis(14)]],
-                inner_roots: vec![],
-                final_coeffs: vec![BinExt::basis(15); 2],
-                stage0: zk_pcs::ZkStage0Opening {
-                    fibers1: vec![BinExt::ONE],
-                    fibers2: vec![BinExt::ONE],
-                    salts: vec![BinExt::basis(16)],
-                    siblings: vec![],
-                },
-                inner: vec![],
-            },
-        };
-        let bytes = opening.to_bytes();
-        assert_eq!(bytes.len(), opening.byte_len());
-        assert_eq!(ZkOpening::from_bytes(&bytes), Some(opening));
-        assert_eq!(ZkOpening::from_bytes(&bytes[..bytes.len() - 1]), None);
-        let mut with_tail = bytes.clone();
-        with_tail.push(0);
-        assert_eq!(ZkOpening::from_bytes(&with_tail), None);
-        let mut bad_tag = bytes;
-        bad_tag[0] ^= 1;
-        assert_eq!(ZkOpening::from_bytes(&bad_tag), None);
+            };
+            let bytes = opening.to_bytes();
+            assert_eq!(bytes.len(), opening.byte_len());
+            assert_eq!(opening.profile(), profile);
+            assert_eq!(ZkOpening::from_bytes(&bytes), Some(opening));
+            assert_eq!(ZkOpening::from_bytes(&bytes[..bytes.len() - 1]), None);
+            let mut with_tail = bytes.clone();
+            with_tail.push(0);
+            assert_eq!(ZkOpening::from_bytes(&with_tail), None);
+            let mut bad_tag = bytes;
+            bad_tag[0] ^= 1;
+            assert_eq!(ZkOpening::from_bytes(&bad_tag), None);
+        }
 
-        // OOM length header in sub-proof length prefix rejected before allocation.
-        for huge in [u64::MAX, 1u64 << 50, 1_000_000] {
-            let mut bad = b"ZKO1".to_vec();
-            bad.extend_from_slice(&[0u8; 2 * DIGEST_BYTES + BIN_EXT_BYTES]);
+        // OOM length header in batch rounds rejected before allocation.
+        for huge in [u32::MAX, 1u32 << 28, 1_000_000] {
+            let mut bad = b"ZKO2".to_vec();
+            bad.push(BinZkProfile::Everyday80.id());
+            bad.extend_from_slice(&[0u8; DIGEST32_BYTES + BIN_EXT_BYTES]);
             bad.extend_from_slice(&huge.to_le_bytes());
             assert_eq!(ZkOpening::from_bytes(&bad), None);
         }

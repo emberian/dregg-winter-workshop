@@ -20,6 +20,7 @@ members = [
     "crates/dsig-spine",
     "crates/dsig-compress",
     "crates/dsig-catena",
+    "crates/dsig-circle-p256",
 ]
 
 [workspace.package]

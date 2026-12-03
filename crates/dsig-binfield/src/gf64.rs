@@ -5,11 +5,46 @@
 
 use core::fmt;
 use core::ops::{Add, AddAssign, BitXor, BitXorAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+use std::sync::OnceLock;
 
 use crate::clmul::clmul_u64;
 
 /// Low 64 bits of the irreducible pentanomial `X^64 + X^4 + X^3 + X + 1` (`0x1b`).
 pub const MOD_POLY_LOW: u64 = 0x1b;
+
+/// Carryless squaring of a 64-bit polynomial in `GF(2)[X]` via bit-interleaving.
+#[inline(always)]
+const fn square_clmul_const(a: u64) -> u128 {
+    let mut x = a as u128;
+    x = (x | (x << 32)) & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFF;
+    x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFF;
+    x = (x | (x << 8)) & 0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FF;
+    x = (x | (x << 4)) & 0x0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0F_0F0F;
+    x = (x | (x << 2)) & 0x3333_3333_3333_3333_3333_3333_3333_3333;
+    x = (x | (x << 1)) & 0x5555_5555_5555_5555_5555_5555_5555_5555;
+    x
+}
+
+/// Bit `j` equals `Tr_{GF(2^64)/GF(2)}(X^j)` modulo `X^64 + X^4 + X^3 + X + 1`.
+pub const TRACE_MASK: u64 = {
+    let mut mask = 0u64;
+    let mut j = 0u32;
+    while j < 64 {
+        let mut cur = 1u64 << j;
+        let mut acc = cur;
+        let mut step = 1u32;
+        while step < 64 {
+            cur = reduce128(square_clmul_const(cur));
+            acc ^= cur;
+            step += 1;
+        }
+        if (acc & 1) == 1 {
+            mask |= 1u64 << j;
+        }
+        j += 1;
+    }
+    mask
+};
 
 /// Reduce a 128-bit polynomial in `GF(2)[X]` modulo `X^64 + X^4 + X^3 + X + 1`.
 #[inline(always)]
@@ -103,6 +138,12 @@ impl GF2_64 {
             acc ^= cur;
         }
         acc.0 & 1
+    }
+
+    /// Constant-time single-instruction absolute field trace `Tr_{GF(2^64)/GF(2)}(self) in {0, 1}`.
+    #[inline(always)]
+    pub const fn trace_fast(self) -> u64 {
+        (self.0 & TRACE_MASK).count_ones() as u64 & 1
     }
 
     #[inline(always)]
@@ -229,6 +270,52 @@ impl dsig_field::FromXof for GF2_64 {
     }
 }
 
+/// Unique trace-dual basis `alpha[0..64]` of `{1, X, ..., X^63}` in `GF(2^64)` satisfying
+/// `Tr(alpha[j] * X^k) == (j == k)` for all `j, k in 0..64`.
+pub fn dual_basis() -> &'static [GF2_64; 64] {
+    static DUAL: OnceLock<[GF2_64; 64]> = OnceLock::new();
+    DUAL.get_or_init(|| {
+        // Symmetric Gram matrix `M[j]` with bit `k` equal to `Tr(X^j * X^k)`.
+        // Since `Tr(alpha[j] * X^k) = sum_m bit_m(alpha[j]) * M[m, k]`, `alpha` rows are `M^{-1}`.
+        let mut mat = [0u64; 64];
+        let mut inv = [0u64; 64];
+        for j in 0..64 {
+            let xj = GF2_64(1u64 << j);
+            let mut row = 0u64;
+            for k in 0..64 {
+                let prod = xj * GF2_64(1u64 << k);
+                if prod.trace_fast() == 1 {
+                    row |= 1u64 << k;
+                }
+            }
+            mat[j] = row;
+            inv[j] = 1u64 << j;
+        }
+        for col in 0..64 {
+            let pivot = (col..64)
+                .find(|&r| (mat[r] >> col) & 1 == 1)
+                .expect("trace Gram matrix of GF(2^64)/GF(2) is invertible");
+            mat.swap(col, pivot);
+            inv.swap(col, pivot);
+            let prow = mat[col];
+            let pinv = inv[col];
+            for r in 0..64 {
+                if r != col && ((mat[r] >> col) & 1 == 1) {
+                    mat[r] ^= prow;
+                    inv[r] ^= pinv;
+                }
+            }
+        }
+        core::array::from_fn(|j| GF2_64(inv[j]))
+    })
+}
+
+/// Canonical element of `GF(2^64)` with absolute trace 1 (`dual_basis()[0]`).
+#[inline]
+pub fn trace_one_elem() -> GF2_64 {
+    dual_basis()[0]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +368,43 @@ mod tests {
             }
         }
         assert_eq!(GF2_64::ZERO.inverse(), GF2_64::ZERO);
+    }
+
+    #[test]
+    fn trace_fast_matches_trace_and_dual_basis_is_exact() {
+        for j in 0..64 {
+            let xj = GF2_64(1u64 << j);
+            assert_eq!(xj.trace_fast(), xj.trace(), "trace_fast mismatch at X^{j}");
+        }
+        let mut rng = SplitMix64::new(204);
+        for _ in 0..10_000 {
+            let a = GF2_64(rng.next_u64());
+            assert_eq!(a.trace_fast(), a.trace());
+            assert_eq!((a.square() ^ a).trace_fast(), 0);
+        }
+
+        let alpha = dual_basis();
+        for j in 0..64 {
+            for k in 0..64 {
+                let want = u64::from(j == k);
+                assert_eq!(
+                    (alpha[j] * GF2_64(1u64 << k)).trace_fast(),
+                    want,
+                    "dual basis failed at ({j}, {k})"
+                );
+            }
+        }
+        assert_eq!(trace_one_elem().trace_fast(), 1);
+        assert_eq!(trace_one_elem().trace(), 1);
+
+        // Verify bit-extraction reconstruction identity `x == sum_j Tr(alpha[j] * x) * X^j`.
+        for _ in 0..1_000 {
+            let x = GF2_64(rng.next_u64());
+            let mut recon = 0u64;
+            for j in 0..64 {
+                recon |= (alpha[j] * x).trace_fast() << j;
+            }
+            assert_eq!(GF2_64(recon), x);
+        }
     }
 }

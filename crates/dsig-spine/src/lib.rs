@@ -29,12 +29,15 @@
 
 pub mod ext5;
 pub mod circuit;
+pub mod intmul;
 pub mod keccak;
 pub mod layout;
 pub mod piop;
+pub mod shout;
 pub mod spine;
 pub mod twist;
 pub mod wiring;
+pub mod word_ops;
 pub mod zk;
 
 pub use layout::{Layout, LayoutError, SegId, Segment};
