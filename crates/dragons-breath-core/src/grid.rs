@@ -31,6 +31,30 @@ pub trait RowCode {
 /// worker chooses to sign.
 pub trait StripDevice {
     fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse>;
+
+    /// Ask tasks `0..n` for the same query and return every answer that came back. `quorum` is the
+    /// number of answers the caller needs to decode; a networked fleet may stop waiting for
+    /// stragglers once it has that many. The default asks one task after another.
+    fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<SignedResponse> {
+        let _ = quorum;
+        (0..n).filter_map(|task| self.answer(task, context, query)).collect()
+    }
+}
+
+/// Where a [`crate::engine::SprayEngine`] gets its strip devices. `open` is called once per weight
+/// `key` with a closure that produces the `size()` coded strips, one per task; a provider that already
+/// holds that weight's strips need not call it.
+pub trait FleetProvider {
+    /// Number of tasks (devices).
+    fn size(&self) -> usize;
+    /// Verifying key of every task.
+    fn keys(&self) -> BTreeMap<u32, VerifyingKey>;
+    /// A device for the weight `key`, loaded with the strips from `strips`.
+    fn open(&mut self, key: u64, strips: &dyn Fn() -> Vec<Mat>) -> Result<alloc::boxed::Box<dyn StripDevice>, alloc::string::String>;
+    /// Tasks the operator deliberately made faulty (a test or benchmark harness); empty in production.
+    fn known_faulty(&self) -> BTreeSet<u32> {
+        BTreeSet::new()
+    }
 }
 
 impl<F> StripDevice for F
@@ -39,6 +63,15 @@ where
 {
     fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
         self(task, context, query)
+    }
+}
+
+impl StripDevice for alloc::boxed::Box<dyn StripDevice> {
+    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<SignedResponse> {
+        (**self).answer(task, context, query)
+    }
+    fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<SignedResponse> {
+        (**self).answer_all(n, context, query, quorum)
     }
 }
 
@@ -189,15 +222,12 @@ impl Grid2D {
                 return Err(GridError::Shape);
             }
             let context = query_context(id, &query);
-            let mut answers = Vec::new();
-            for task in 0..self.n as u32 {
-                debug_assert_eq!(task_point(task), task + 1);
-                stats.upload_bytes += 4 * query.d.len();
-                if let Some(a) = devices.answer(task, context, &query) {
-                    stats.return_bytes += a.bytes();
-                    stats.return_value_bytes += 4 * a.values.len();
-                    answers.push(a);
-                }
+            debug_assert!((0..self.n as u32).all(|t| task_point(t) == t + 1));
+            stats.upload_bytes += 4 * query.d.len() * self.n;
+            let answers = devices.answer_all(self.n as u32, context, &query, self.fountain.strips + 2 * self.e);
+            for a in &answers {
+                stats.return_bytes += a.bytes();
+                stats.return_value_bytes += 4 * a.values.len();
             }
             stats.clear_response_bytes += 4 * query.r * self.fountain.n_cols;
             match self.decode_droplet(id, &query, answers) {
