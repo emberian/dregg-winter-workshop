@@ -26,6 +26,11 @@ def cdjDfaOf (track : Bool) : FinDfa where
 /-- **The clientDataJSON automaton.** -/
 def cdjDfa : FinDfa := cdjDfaOf true
 
+/-- The longest clientDataJSON the deployed trace holds: `cdj_dfa.dsig.cbor` is `cdjDescriptor 9`, the
+automaton on `2^9` symbols, the clientDataJSON followed by zeros. Real macOS, iOS, Android and
+cross-origin assertions run 260 to 450 bytes. -/
+def cdjMaxLen : Nat := 512
+
 /-- The same automaton without the reserved-key matching: top-level keys after the fourth member
 go straight to the string lexer. Only the teeth use it. -/
 def weakDfa : FinDfa := cdjDfaOf false
@@ -162,13 +167,13 @@ private def idn : List UInt8 := limitedExpected chal idnOrigin ++ ascii "}"
 private def oddOrigin : List Nat := codePoints (ascii "https://a\"b\\c") ++ [0x01]
 private def odd : List UInt8 := limitedExpected chal oddOrigin ++ ascii "}"
 
-#guard firefox.length ≤ 256 && chrome.length ≤ 256
-#guard acceptsPadded cdjDfa firefox (256 - firefox.length)
-#guard acceptsPadded cdjDfa chrome (256 - chrome.length)
-#guard acceptsPadded cdjDfa android (256 - android.length)
-#guard acceptsPadded cdjDfa tokenBinding (256 - tokenBinding.length)
-#guard acceptsPadded cdjDfa idn (256 - idn.length)
-#guard acceptsPadded cdjDfa odd (256 - odd.length)
+#guard firefox.length ≤ cdjMaxLen && chrome.length ≤ cdjMaxLen
+#guard acceptsPadded cdjDfa firefox (cdjMaxLen - firefox.length)
+#guard acceptsPadded cdjDfa chrome (cdjMaxLen - chrome.length)
+#guard acceptsPadded cdjDfa android (cdjMaxLen - android.length)
+#guard acceptsPadded cdjDfa tokenBinding (cdjMaxLen - tokenBinding.length)
+#guard acceptsPadded cdjDfa idn (cdjMaxLen - idn.length)
+#guard acceptsPadded cdjDfa odd (cdjMaxLen - odd.length)
 #guard acceptsPadded cdjDfa firefox 0
 #guard clientDataOk firefox chal exampleOrigin && clientDataOk chrome chal exampleOrigin &&
   clientDataOk android chal exampleOrigin && clientDataOk tokenBinding chal exampleOrigin &&

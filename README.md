@@ -42,6 +42,7 @@ Measured on 32-core AMD EPYC Milan (`--release`, `target-cpu=native`); full tabl
 | --- | --- | ---: | ---: | ---: | ---: |
 | WebAuthn passkey: Binary Spine + `Circle-P256` | `Everyday80` (default) | **`198.9–199.7 KB`** (`117 + 82 KB`) | **`513.6 ms`** | **`129.5 ms`** | `264 MiB` |
 | WebAuthn passkey: Binary Spine + `Circle-P256` | `Standard128` (`QROM-128`) | **`335.0–337.3 KB`** (`166 + 170 KB`) | **`599.0 ms`** | **`191.7–197.7 ms`** | `307 MiB` |
+| WebAuthn passkey: Binary Spine + `Circle-P256`, **in the browser** (`wasm32 +simd128`, one worker thread) | `Everyday80` / `Standard128` | **`193.5 KB`** / **`328 KB`** (`135 B` `clientDataJSON`) | **`3.8–3.9 s`** / **`4.8–4.9 s`** | **`0.68 s`** / **`0.81 s`** | — |
 | WebAuthn passkey: `panzk-voleith` + `Circle-P256` | `everyday-80` / `qrom-s` (`tau=22`) | **`304.6 KB`** / **`478.0 KB`** | **`171.1 ms`** / **`455.3 ms`** | **`122.8–167.2`** / **`222.1–250.5 ms`** | `197` / `285 MiB` |
 | WebAuthn passkey: `panzk-voleith` + `Circle-P256` | `faest-128s` (classical) | **`233.2–233.9 KB`** | **`188.0 ms`** | **`141.5–154.5 ms`** | `191 MiB` |
 | `panzk-zktls` single-record (`176 B`, `ZkSpine`) | `Everyday80` / `Standard128` | **`142.1 KB`** / **`205.7 KB`** | **`564.6 ms`** / **`560.1 ms`** | **`120.8 ms`** / **`121.2 ms`** | — |
@@ -63,6 +64,9 @@ cargo test --release -p panzk-passkey --test hiding
 
 # 3. Run zkTLS, collaborative VOLEitH, zkVM & compiled Pancake descriptor tests
 cargo test --release -p panzk-zktls && cargo test --release -p panzk-voleith --test collab && cargo test --release -p panzk-zkvm && cargo test --release -p panzk-prove --test examples
+
+# 4. Prove a live browser passkey in WebAssembly (headless Chromium + a virtual CTAP2 authenticator, served from 127.0.0.1)
+scripts/build_passkey_wasm.sh && RUNS=3 node validation/passkey_wasm_playwright.mjs both
 ```
 
 To verify Lean-emitted Pancake artifacts byte-for-byte: `(cd lean && lake build panzk-emit && .lake/build/bin/panzk-emit --check ../crates/panzk-prove/artifacts ../vectors/crep.sexp ../programs/*.sexp)`.
@@ -85,7 +89,7 @@ To verify Lean-emitted Pancake artifacts byte-for-byte: `(cd lean && lake build 
 - **HOL4 `panSem` carrier model & upstream `.otd` axioms:** `PanSemArticleBridge` and `CompilerBridge` eliminate `PanEvaluateEquations` from exact AST/type checks on `panSem.ot.art.xz` export `[139]`, parameterized over the structural `PanSemArticleModel` carrier mapping and the `148` distinct residual upstream `.otd` axioms (`INFINITY_AX`, `prog_size`, `shape_size`, `exp_size`, etc.).
 - **Standalone `panzk-zktls` HTTP/JSON wiring:** General `.sexp` `ProgramBundle`/`WiringSpec` emission covers `panzk-zkvm` programs; `panzk-zktls`'s standalone HTTP/JSON wiring (`spine_wiring_for`) and legacy `System::wiring` remain authored and tested in Rust.
 - **Rust verifier extraction boundary:** Mechanized proofs in `PanZk` and `Dsig` cover compiler lowering, `Circle-P256` extraction/schedule bounds, `MacLink`, and protocol RBR/QROM envelopes; end-to-end extraction from byte-level Rust verifiers to `Sat` remains open ([`docs/SEMANTIC_ZKVM.md`](docs/SEMANTIC_ZKVM.md)).
-- **Language & passkey subsets:** Pancake loops unroll statically to a bound and `PanSafe` excludes globals and shared memory. `panzk-passkey` covers ES256 keys, 37-byte authenticator data, and `1 <= prefix_len < cdj_len <= 256` (no WebAuthn extensions or cross-origin assertions).
+- **Language & passkey subsets:** Pancake loops unroll statically to a bound and `PanSafe` excludes globals and shared memory. `panzk-passkey` covers ES256 keys, 37-byte authenticator data, and `1 <= prefix_len < cdj_len <= 512` (real macOS, iOS, Android and Chrome assertions run 135–450 bytes; no WebAuthn extensions or cross-origin assertions).
 
 ## Sibling Repositories
 

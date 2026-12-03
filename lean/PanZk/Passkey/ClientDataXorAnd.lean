@@ -3,7 +3,7 @@ import PanZk.Passkey.DfaXorAndSound
 
 /-! # The clientDataJSON automaton as XOR-AND rows
 
-`cdjCircuit len` is `dfaCircuit cdjDfa` on `len` bytes padded to the 256 symbols the automaton
+`cdjCircuit len` is `dfaCircuit cdjDfa` on `len` bytes padded to the `cdjMaxLen` symbols the automaton
 reads, with the automaton's rejecting state as the sink. `panzk-passkey-dfa-emit cdj-xorand LEN`
 prints it. `cdjCircuit_sound`: an assignment that satisfies it, makes its output `1` and holds a
 clientDataJSON's bits on its input wires gives that clientDataJSON's checks (`clientDataOk`), with
@@ -19,7 +19,7 @@ set_option autoImplicit false
 /-- The rejecting state: absorbing and not accepting. -/
 def sink : Nat := enc .dead
 
-def cdjCircuit (len : Nat) : Circuit := dfaCircuit cdjDfa sink len (256 - len)
+def cdjCircuit (len : Nat) : Circuit := dfaCircuit cdjDfa sink len (cdjMaxLen - len)
 
 theorem sink_absorbs (a : Nat) : cdjDfa.step sink a = sink := by
   show enc (stepS true (dec (enc .dead)) (UInt8.ofNat a)) = enc .dead
@@ -65,7 +65,7 @@ theorem cdjCircuit_sound (cdj challenge : List UInt8) (origin : List Nat)
     (hlast : cdj.getLast? ≠ some 0) (horigin : ∀ c ∈ origin, c ≤ 0x10FFFF)
     (hlim : limitedVerify cdj challenge origin = true) :
     clientDataOk cdj challenge origin = true := by
-  have hacc := dfaCircuit_sound cdjDfa sink cdj.length (256 - cdj.length) cdjDfa_wf rfl sink_absorbs w hsat hout
+  have hacc := dfaCircuit_sound cdjDfa sink cdj.length (cdjMaxLen - cdj.length) cdjDfa_wf rfl sink_absorbs w hsat hout
   rw [byteForms_bytes w cdj hw] at hacc
   exact cdjDfa_sound cdj challenge origin _ hacc hlast horigin hlim
 

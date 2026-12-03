@@ -7,7 +7,7 @@
 //! * **Zero-knowledge composed proof ([`zk_passkey::ZkPasskeySystem`]):** combines the compact
 //!   prefix-folded VOLE-in-the-head binary half ([`vole::VoleSystem`], proving the lowered glue,
 //!   SHA-256 compressions, and reachability-pruned `clientDataJSON` DFA for any valid origin and
-//!   `1 <= prefix_len < cdj_len <= 256`) with the hiding WHIR P-256 ECDSA + 3-repetition
+//!   `1 <= prefix_len < cdj_len <= 512`) with the hiding WHIR P-256 ECDSA + 3-repetition
 //!   `GF(2^128)` Frigo–shelat MAC link (`p256_ecdsa_a_linked`), bridging only the 768 interface
 //!   bits `(qx, qy, e)` under fresh one-time-padded MAC masks.
 #![deny(warnings)]

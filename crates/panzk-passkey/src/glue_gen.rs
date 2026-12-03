@@ -1,10 +1,10 @@
 //! Dynamic passkey glue-program (`Schedule`, binary `CircuitTable`, and lowered XOR-AND `Circuit`)
 //! and clientDataJSON automaton XOR-AND circuit builder for arbitrary valid WebAuthn shapes
-//! (`1 <= prefix_len < cdj_len <= 256`).
+//! (`1 <= prefix_len < cdj_len <= 512`).
 //!
 //! Mirrors `PanZk.Passkey.Program` (`Shape.plan`, `Shape.mismatch`) and `PanZk.Passkey.DfaXorAnd`
 //! (`dfaCircuit`) directly from the Lean-pinned `cdj_dfa.dsig.cbor` transition table so any valid
-//! WebAuthn origin, challenge length, and `clientDataJSON` length up to 256 bytes works without a
+//! WebAuthn origin, challenge length, and `clientDataJSON` length up to 512 bytes works without a
 //! hardcoded length table.
 
 use std::collections::HashMap;
@@ -14,8 +14,8 @@ use dsig_field::Fp;
 use dsig_piop::PiopDescriptor;
 use panzk_xorand::{Circuit, Lin, Row};
 
-/// Maximum `clientDataJSON` length supported by the pinned 256-row `cdj_dfa` automaton.
-pub const MAX_CDJ_LEN: usize = 256;
+/// Maximum `clientDataJSON` length supported by the pinned 512-row `cdj_dfa` automaton.
+pub const MAX_CDJ_LEN: usize = 512;
 
 #[derive(Clone, Copy, Debug)]
 struct Shape {
@@ -881,7 +881,7 @@ pub fn simplify_circuit_with_fixed_and_roots(
     Circuit::from_rows(inputs, rows, outputs).expect("ordered simplified circuit")
 }
 
-/// Build the `PanZk.Passkey.DfaXorAnd.dfaCircuit` XOR-AND circuit for any `1 <= cdj_len <= 256`
+/// Build the `PanZk.Passkey.DfaXorAnd.dfaCircuit` XOR-AND circuit for any `1 <= cdj_len <= 512`
 /// directly from the Lean-pinned `cdj_dfa` descriptor's preprocessed transition table.
 pub fn build_cdj_xorand(desc: &PiopDescriptor, cdj_len: usize) -> Result<Circuit, String> {
     if cdj_len == 0 || cdj_len > MAX_CDJ_LEN {
@@ -993,7 +993,7 @@ pub fn build_cdj_xorand(desc: &PiopDescriptor, cdj_len: usize) -> Result<Circuit
         cur_st = next_st;
     }
 
-    // Acceptance after `256 - cdj_len` zero-byte padding steps.
+    // Acceptance after `512 - cdj_len` zero-byte padding steps.
     let pad = MAX_CDJ_LEN - cdj_len;
     let mut accepting_forms = Vec::new();
     for (qi, &q0) in sts.iter().enumerate() {

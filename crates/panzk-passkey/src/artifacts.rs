@@ -2,8 +2,8 @@
 //!
 //! * `glue_{CDJLEN}_{PREFIXLEN}.schedule` holds the routing schedule from the Lean program.
 //!   Its SHA-256 pin is checked on load. The emitted XOR-AND files are regression fixtures.
-//! * `cdj_dfa.dsig.cbor`: `panzk-passkey-dfa-emit cdj-dfa 8`, the descriptor
-//!   `compileDfaRoutingDescriptor cdjDfa 8 16` (clientDataJSON up to 256 bytes), loaded under the pin
+//! * `cdj_dfa.dsig.cbor`: `panzk-passkey-dfa-emit cdj-dfa 9`, the descriptor
+//!   `compileDfaRoutingDescriptor cdjDfa 9 16` (clientDataJSON up to 512 bytes), loaded under the pin
 //!   in `cdj_dfa.pin` that the emitter printed; `--check` re-emits it byte for byte.
 
 use std::borrow::Cow;

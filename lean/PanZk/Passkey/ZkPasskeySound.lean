@@ -13,7 +13,7 @@ Composes all verified pieces of the zero-knowledge WebAuthn passkey proof system
 1. **Prefix-folded clientDataJSON automaton (`cdjSuffixCircuit_sound`):** folds the public
    §5.8.1.2 prefix `limitedExpected st.challenge st.originCps` into the initial state of `cdjDfa`
    and checks only the suffix bytes `cdj.drop prefixLen` for any valid WebAuthn origin and any
-   shape `1 ≤ prefixLen < cdjLen ≤ 256` (`DfaXorAnd.dfaCircuitPrefixFolded_sound`).
+   shape `1 ≤ prefixLen < cdjLen ≤ cdjMaxLen` (`DfaXorAnd.dfaCircuitPrefixFolded_sound`).
 2. **768-bit interface packing (`interfaceBits`, `blocksOf768`, `blocksOf768_inj`):** exact
    big-endian-byte to LSB-first-bit packing of `(qx, qy, e)` matching `vole.rs`, `mac.rs`, and
    `p256_link.rs`, proved injective from the 6 `GF(2^128)` MAC blocks back to `(beNat qx, beNat qy,
@@ -61,10 +61,10 @@ set_option exponentiation.threshold 512
 starting from the deterministic state reached after reading the public prefix `pfx`. -/
 def cdjSuffixCircuit (pfx : List UInt8) (cdjLen : Nat) : XorAnd.Circuit :=
   dfaCircuitFrom cdjDfa sink (finDfaRunFrom cdjDfa cdjDfa.init (pfx.map UInt8.toNat))
-    (cdjLen - pfx.length) (256 - cdjLen)
+    (cdjLen - pfx.length) (cdjMaxLen - cdjLen)
 
 /-- If the prefix-folded suffix circuit holds on the suffix bytes `cdj.drop pfx.length` and outputs
-`true`, then `dfaAnswer cdj = true` (the full 256-symbol `cdjDfa` accepts `cdj` padded with zeros). -/
+`true`, then `dfaAnswer cdj = true` (the full `cdjMaxLen`-symbol `cdjDfa` accepts `cdj` padded with zeros). -/
 theorem dfaAnswer_of_cdjSuffixCircuit (pfx cdj : List UInt8) (cdjLen : Nat) (w : Nat → Bool)
     (hcdjLen : cdj.length = cdjLen) (htake : cdj.take pfx.length = pfx)
     (hsat : Sat (cdjSuffixCircuit pfx cdjLen) w)
@@ -74,7 +74,7 @@ theorem dfaAnswer_of_cdjSuffixCircuit (pfx cdj : List UInt8) (cdjLen : Nat) (w :
     dfaAnswer cdj = true := by
   subst hcdjLen
   have hacc := dfaCircuitPrefixFolded_sound cdjDfa sink pfx (cdj.length - pfx.length)
-    (256 - cdj.length) cdjDfa_wf rfl sink_absorbs w hsat hout
+    (cdjMaxLen - cdj.length) cdjDfa_wf rfl sink_absorbs w hsat hout
   have hdropLen : (cdj.drop pfx.length).length = cdj.length - pfx.length := by simp
   have hbytes : (byteForms (cdj.length - pfx.length)).map (bitsVal w) =
       (cdj.drop pfx.length).map UInt8.toNat := by
@@ -88,11 +88,11 @@ theorem dfaAnswer_of_cdjSuffixCircuit (pfx cdj : List UInt8) (cdjLen : Nat) (w :
   exact hacc
 
 /-- **Prefix-folded `clientDataJSON` soundness for arbitrary valid origin and shape
-`1 ≤ prefixLen < cdjLen ≤ 256`.** -/
+`1 ≤ prefixLen < cdjLen ≤ cdjMaxLen`.** -/
 theorem cdjSuffixCircuit_sound (st : Statement) (cdj : List UInt8) (w : Nat → Bool)
     (hpre1 : 1 ≤ (limitedExpected st.challenge st.originCps).length)
     (hlt : (limitedExpected st.challenge st.originCps).length < cdj.length)
-    (hle256 : cdj.length ≤ 256)
+    (hleMax : cdj.length ≤ cdjMaxLen)
     (htake : cdj.take (limitedExpected st.challenge st.originCps).length =
       limitedExpected st.challenge st.originCps)
     (hnext : cdj[(limitedExpected st.challenge st.originCps).length]? = some 0x7D ∨
@@ -104,14 +104,14 @@ theorem cdjSuffixCircuit_sound (st : Statement) (cdj : List UInt8) (w : Nat → 
     (hw : ∀ i (hi : i < cdj.length - (limitedExpected st.challenge st.originCps).length), ∀ j < 8,
       w (8 * i + j) = ((cdj.drop (limitedExpected st.challenge st.originCps).length)[i]'(by simp; omega)).toNat.testBit j) :
     clientDataOk cdj st.challenge st.originCps = true := by
-  have _ := hpre1; have _ := hlt; have _ := hle256
+  have _ := hpre1; have _ := hlt; have _ := hleMax
   have hacc := dfaAnswer_of_cdjSuffixCircuit (limitedExpected st.challenge st.originCps) cdj cdj.length w
     rfl htake hsat hout hw
   have hlim : limitedVerify cdj st.challenge st.originCps = true := by
     unfold limitedVerify
     simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq]
     exact ⟨htake, hnext⟩
-  exact cdjDfa_sound cdj st.challenge st.originCps (256 - cdj.length) hacc hlast
+  exact cdjDfa_sound cdj st.challenge st.originCps (cdjMaxLen - cdj.length) hacc hlast
     (Statement.originCps_scalar st) hlim
 
 /-! ## 2. 768-bit interface packing (`(qx, qy, e)` ↔ 6 `GF(2^128)` blocks) -/
@@ -247,7 +247,7 @@ to the exact `clientDataJSON` bytes extracted from `mem`. -/
 def binaryJsonInterface (sh : Shape) (mem : List Pancake.Word) (cdj : List UInt8) : Bool :=
   decide (cdj = GlueSound.cdjBytes sh mem)
 
-/-- **The binary VOLE half holds** for statement `st`, shape `sh` (`1 ≤ prefixLen < cdjLen ≤ 256`),
+/-- **The binary VOLE half holds** for statement `st`, shape `sh` (`1 ≤ prefixLen < cdjLen ≤ cdjMaxLen`),
 lowered Pancake glue witness `wGlue`, prefix-folded suffix DFA witness `wDfa`, and committed
 interface bytes `(qxVole, qyVole, eVole)`:
 - the lowered XOR-AND glue circuit is satisfied (`GatesXorAnd.lower`), with `inputVars sh st base
@@ -261,7 +261,7 @@ structure BinaryHalfHolds (sh : Shape) (st : Statement) (base : Pancake.Word) (m
   hpre : sh.prefixLen = (limitedExpected st.challenge st.originCps).length
   hpre1 : 1 ≤ sh.prefixLen
   hlt : sh.prefixLen < sh.cdjLen
-  hle256 : sh.cdjLen ≤ 256
+  hleMax : sh.cdjLen ≤ cdjMaxLen
   hrpLen : st.rpId.length < 2 ^ 61
   hmem : mem.length = sh.cellsUsed
   hbase : base.toNat % (8 * 2 ^ k) = 0
@@ -391,7 +391,7 @@ private theorem passkey_sound_xorand_for (sh : Shape) (st : Statement) (base : P
 /-- **Composed `ZkPasskeySystem` soundness.**
 Given:
 1. the binary VOLE half (`BinaryHalfHolds`: lowered Pancake glue + 3× SHA-256 + prefix-folded
-   `cdjSuffixCircuit` for arbitrary valid origin and `1 ≤ prefixLen < cdjLen ≤ 256` + ES256
+   `cdjSuffixCircuit` for arbitrary valid origin and `1 ≤ prefixLen < cdjLen ≤ cdjMaxLen` + ES256
    template pinning),
 2. the prime-field P-256 half (`PrimeHalfHolds`: `ecdsaP256Verify (beNat qxFp, beNat qyFp) (beNat eFp) r s = true`),
 3. the 768-bit interface MAC link equality (`blocksOf768 pack128 X_vole = blocksOf768 pack128 X_fp`),
@@ -416,10 +416,9 @@ theorem zk_passkey_sound {Fmac : Type} (pack128 : (Nat → Bool) → Fmac)
     hbin.hqxLen hbin.hqyLen hbin.heLen hfp.hqxLen hfp.hqyLen hfp.heLen hbits
   have hcdjLen : (GlueSound.cdjBytes sh mem).length = sh.cdjLen :=
     GlueSound.length_cdj sh mem hbin.hmem
-  have h256lt : 256 < 2 ^ 61 :=
-    Nat.lt_of_le_of_lt (by decide : 256 ≤ 2 ^ 8) (Nat.pow_lt_pow_right (by decide : 1 < 2) (by decide : 8 < 61))
+  have hMaxLt : cdjMaxLen < 2 ^ 61 := by decide
   have hlens : st.rpId.length < 2 ^ 61 ∧ sh.cdjLen < 2 ^ 61 :=
-    ⟨hbin.hrpLen, Nat.lt_of_le_of_lt hbin.hle256 h256lt⟩
+    ⟨hbin.hrpLen, Nat.lt_of_le_of_lt hbin.hleMax hMaxLt⟩
   refine passkey_sound_xorand_for sh st base mem resp k wGlue
     (binaryP256Interface qxVole qyVole eVole) (binaryJsonInterface sh mem)
     hbin.hpre hbin.hlt hlens hbin.hmem hbin.hbase hbin.hk hbin.hfit hbin.hresp
@@ -444,7 +443,7 @@ theorem zk_passkey_sound {Fmac : Type} (pack128 : (Nat → Bool) → Fmac)
       hbin.hpre ▸ hbin.hdfaWires
     have hacc := dfaAnswer_of_cdjSuffixCircuit (limitedExpected st.challenge st.originCps)
       (GlueSound.cdjBytes sh mem) sh.cdjLen wDfa hcdjLen htake' hbin.hdfaSat hbin.hdfaOut hw'
-    exact cdjDfa_sound _ st.challenge st.originCps (256 - (GlueSound.cdjBytes sh mem).length)
+    exact cdjDfa_sound _ st.challenge st.originCps (cdjMaxLen - (GlueSound.cdjBytes sh mem).length)
       hacc hlast (Statement.originCps_scalar st) hlim
 
 /-! ## 6. Composed round-by-round soundness with deployed `qromS` parameters -/

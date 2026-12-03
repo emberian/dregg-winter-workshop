@@ -13,7 +13,7 @@ call), and that the output state has `result = 0` and `ok = 1` (the wiring's con
 * SHA-256 (`calls` 0, 1, 2);
 * `p256Spec`: whether some signature verifies under the COSE_Key's key, which is what
   `p256Ecdsa_sound` and the template pins (`es256Key_iff`) give for the written `1`;
-* `dfaAnswer`: the automaton `cdjDfa` on the clientDataJSON padded with zeros to 256 symbols,
+* `dfaAnswer`: the automaton `cdjDfa` on the clientDataJSON padded with zeros to `cdjMaxLen` symbols,
   which is what `cdjDescriptor_sound`'s descriptor decides;
 
 and concludes `Relation st`. It composes `run_sound` / `run_ext` (handlers to the source program),
@@ -145,10 +145,10 @@ signature is secret and is never in memory, so "some signature" is the exact sta
 noncomputable def p256Spec (cose e : List UInt8) : Bool :=
   decide (∃ q r sg, es256Key cose = some q ∧ ecdsaP256Verify q (beNat e) r sg = true)
 
-/-- The automaton call's answer: `cdjDfa` on the clientDataJSON padded with zeros to the 256
+/-- The automaton call's answer: `cdjDfa` on the clientDataJSON padded with zeros to the `cdjMaxLen`
 symbols of `cdj_dfa.dsig.cbor`'s trace. -/
 def dfaAnswer (cdj : List UInt8) : Bool :=
-  Dsig.Automata.finDfaAccepts ClientDataDfa.cdjDfa (cdj.map UInt8.toNat ++ List.replicate (256 - cdj.length) 0)
+  Dsig.Automata.finDfaAccepts ClientDataDfa.cdjDfa (cdj.map UInt8.toNat ++ List.replicate (ClientDataDfa.cdjMaxLen - cdj.length) 0)
 
 noncomputable def passkeyCalls (sh : Shape) : Nat → List Word → List Word := calls sh p256Spec dfaAnswer
 
@@ -183,7 +183,7 @@ theorem passkey_sound (sh : Shape) (st : Statement) (base : Word) (mem : List Wo
   · intro cose ee h
     exact @of_decide_eq_true _ (Classical.propDecidable _) h
   · intro cdj hacc hlast hlim
-    exact ClientDataDfa.cdjDfa_sound cdj st.challenge st.originCps (256 - cdj.length) hacc hlast
+    exact ClientDataDfa.cdjDfa_sound cdj st.challenge st.originCps (ClientDataDfa.cdjMaxLen - cdj.length) hacc hlast
       (Statement.originCps_scalar st) hlim
   · simp only [passkeyCalls] at hrun
     rw [hrun, setMem_ok, setMem_vars]

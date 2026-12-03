@@ -35,7 +35,7 @@ def emitDfa (check : Bool) (lt : Nat) (out : System.FilePath) : IO UInt32 := do
     IO.println s!"OK {out}\tstates={cdjDfa.numStates}\talphabet={cdjDfa.alphabetSize}\ttransitions={cdjDfa.numStates * cdjDfa.alphabetSize}\tdelta_rows={1 <<< cdjLogDelta}\ttrace_rows={1 <<< lt}\tcbor_bytes={bytes.size}\tpin={pin}"
     return 0
 
-/-- `cdjCircuit len`, the clientDataJSON automaton on `len` bytes padded to 256 as XOR-AND rows,
+/-- `cdjCircuit len`, the clientDataJSON automaton on `len` bytes padded to `cdjMaxLen` as XOR-AND rows,
 which `cdjCircuit_sound` is about. -/
 def cdjXorAnd (len : Nat) : String :=
   PanZk.Zkvm.XorAnd.renderCircuit (PanZk.Passkey.ClientDataXorAnd.cdjCircuit len)
@@ -43,12 +43,12 @@ def cdjXorAnd (len : Nat) : String :=
 def main (args : List String) : IO UInt32 := do
   if let ["cdj-xorand", len] := args then
     match len.toNat? with
-    | some n => if n ≤ 256 then IO.print (cdjXorAnd n); return 0 else IO.eprintln "LEN must be at most 256"; return 2
+    | some n => if n ≤ cdjMaxLen then IO.print (cdjXorAnd n); return 0 else IO.eprintln "LEN must be at most 512"; return 2
     | none => IO.eprintln "LEN must be a natural number"; return 2
   if let ["cdj-xorand", "--check", len, path] := args then
     match len.toNat? with
     | some n =>
-      if n ≤ 256 && (← IO.FS.readFile path) == cdjXorAnd n then IO.println s!"OK {path}"; return 0
+      if n ≤ cdjMaxLen && (← IO.FS.readFile path) == cdjXorAnd n then IO.println s!"OK {path}"; return 0
       else IO.eprintln s!"DIFFERS {path}"; return 1
     | none => IO.eprintln "LEN must be a natural number"; return 2
   let usage := "usage: panzk-passkey-dfa-emit cdj-dfa [--check] LT OUT | panzk-passkey-dfa-emit cdj-xorand [--check] LEN [FILE]"
