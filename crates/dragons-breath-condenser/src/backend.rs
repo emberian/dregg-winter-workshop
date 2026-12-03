@@ -1,1 +1,81 @@
-//! backend (placeholder, being implemented).
+//! Sprayed backends: the quantized LLM and tensor programs run every outsourced contraction as
+//! `spray -> catalyze -> ignite` through `dragons_breath_core::engine::SprayEngine`.
+//!
+//! A projection `y = x W` is split two ways. The private activation row `x` is turned into masked
+//! row droplets by the [`Sprayer`] (Cauchy ramp plus RAA dual-LPN mask). The public weight is sliced
+//! along its output columns into coded strips, one per device ([`ColumnFountain`]). A device holds
+//! one strip and answers `query * strip`; the client decodes each droplet with Reed-Solomon error
+//! correction, runs the secret-free spark check, and peels the droplets back to `x W`. The integers
+//! that come out are exactly those of [`crate::tiny_llm::ClearBackend`].
+
+use std::collections::HashMap;
+
+use dragons_breath_core::engine::SprayEngine;
+pub use dragons_breath_core::engine::{SprayConfig, SprayStats};
+use dragons_breath_core::field::{centered, lift, Mat};
+
+use crate::program::{ClearOutsourcer, IMat, NodeId, Outsourcer, ProgramError, TensorProgram, WeightRef};
+use crate::tiny_llm::{LinearBackend, LlmError, Proj, QuantMatrix, QuantWeights};
+
+/// [`LinearBackend`] for the quantized LLM: one sprayed projection per call.
+pub struct SprayedBackend<'a> {
+    weights: &'a QuantWeights,
+    pub engine: SprayEngine,
+}
+
+impl<'a> SprayedBackend<'a> {
+    pub fn new(weights: &'a QuantWeights, cfg: SprayConfig) -> Self {
+        SprayedBackend { weights, engine: SprayEngine::new(cfg) }
+    }
+    pub fn stats(&self) -> &SprayStats {
+        &self.engine.stats
+    }
+}
+
+impl LinearBackend for SprayedBackend<'_> {
+    fn linear(&mut self, layer: usize, which: Proj, x: &[i32]) -> Result<Vec<i64>, LlmError> {
+        let m = self.weights.mat(layer, which);
+        if x.len() != m.inp {
+            return Err(LlmError::Backend(format!("input length {} != {}", x.len(), m.inp)));
+        }
+        let xm = Mat::from_vec(1, m.inp, x.iter().map(|&v| lift(v as i64)).collect());
+        let key = (layer * 8 + which.index()) as u64;
+        let y = self.engine.product(key, || field_weight(m), &xm).map_err(LlmError::Backend)?;
+        Ok(y.row(0).iter().map(|&v| centered(v)).collect())
+    }
+}
+
+/// [`Outsourcer`] for tensor programs: every `Contract` runs through the sprayed fleet.
+pub struct SprayOutsourcer {
+    pub engine: SprayEngine,
+    weights: HashMap<NodeId, Mat>,
+}
+
+impl SprayOutsourcer {
+    /// Holds every `Public` leaf of `prog` (taken from `leaves`) as a weight of the fleet.
+    pub fn from_leaves(prog: &TensorProgram, leaves: &HashMap<NodeId, IMat>, cfg: SprayConfig) -> Result<Self, ProgramError> {
+        let clear = ClearOutsourcer::from_leaves(prog, leaves)?;
+        Ok(SprayOutsourcer { engine: SprayEngine::new(cfg), weights: clear.into_weights() })
+    }
+}
+
+impl Outsourcer for SprayOutsourcer {
+    fn contract(&mut self, x: &Mat, w: WeightRef, transpose_w: bool) -> Result<Mat, ProgramError> {
+        let wm = self.weights.get(&w.0).ok_or_else(|| ProgramError::Backend(format!("unknown weight {}", w.0)))?;
+        let key = (w.0 as u64) << 1 | transpose_w as u64;
+        let eff = || if transpose_w { wm.transpose() } else { wm.clone() };
+        self.engine.product(key, eff, x).map_err(ProgramError::Backend)
+    }
+}
+
+fn field_weight(m: &QuantMatrix) -> Mat {
+    let mut w = Mat::zeros(m.inp, m.out);
+    for j in 0..m.out {
+        let col = &m.w[j * m.inp..(j + 1) * m.inp];
+        for (i, &v) in col.iter().enumerate() {
+            w.d[i * m.out + j] = lift(v as i64);
+        }
+    }
+    w
+}
+
