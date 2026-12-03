@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use dragons_breath_core::engine::SprayEngine;
 pub use dragons_breath_core::engine::{SprayConfig, SprayStats};
 use dragons_breath_core::field::{centered, lift, Mat};
+use dragons_breath_core::grid::FleetProvider;
 
 use crate::program::{ClearOutsourcer, IMat, NodeId, Outsourcer, ProgramError, TensorProgram, WeightRef};
 use crate::tiny_llm::{LinearBackend, LlmError, Proj, QuantMatrix, QuantWeights};
@@ -27,6 +28,10 @@ impl<'a> SprayedBackend<'a> {
     pub fn new(weights: &'a QuantWeights, cfg: SprayConfig) -> Self {
         SprayedBackend { weights, engine: SprayEngine::new(cfg) }
     }
+    /// Run the strips on the fleet behind `provider` (for instance a `TcpStripPool`).
+    pub fn with_provider(weights: &'a QuantWeights, cfg: SprayConfig, provider: Box<dyn FleetProvider>) -> Self {
+        SprayedBackend { weights, engine: SprayEngine::with_provider(cfg, provider) }
+    }
     pub fn stats(&self) -> &SprayStats {
         &self.engine.stats
     }
@@ -34,14 +39,20 @@ impl<'a> SprayedBackend<'a> {
 
 impl LinearBackend for SprayedBackend<'_> {
     fn linear(&mut self, layer: usize, which: Proj, x: &[i32]) -> Result<Vec<i64>, LlmError> {
+        let mut rows = self.linear_batch(layer, which, &[x.to_vec()])?;
+        Ok(rows.remove(0))
+    }
+
+    /// One sprayed product for all rows: a `B x inp` activation matrix against the weight.
+    fn linear_batch(&mut self, layer: usize, which: Proj, xs: &[Vec<i32>]) -> Result<Vec<Vec<i64>>, LlmError> {
         let m = self.weights.mat(layer, which);
-        if x.len() != m.inp {
-            return Err(LlmError::Backend(format!("input length {} != {}", x.len(), m.inp)));
+        if xs.iter().any(|x| x.len() != m.inp) {
+            return Err(LlmError::Backend(format!("input length != {}", m.inp)));
         }
-        let xm = Mat::from_vec(1, m.inp, x.iter().map(|&v| lift(v as i64)).collect());
+        let xm = Mat::from_vec(xs.len(), m.inp, xs.iter().flatten().map(|&v| lift(v as i64)).collect());
         let key = (layer * 8 + which.index()) as u64;
         let y = self.engine.product(key, || field_weight(m), &xm).map_err(LlmError::Backend)?;
-        Ok(y.row(0).iter().map(|&v| centered(v)).collect())
+        Ok((0..xs.len()).map(|i| y.row(i).iter().map(|&v| centered(v)).collect()).collect())
     }
 }
 

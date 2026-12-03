@@ -804,6 +804,12 @@ impl QuantWeights {
 /// `(layer, which)`. `x` holds signed activations within `act_bits`.
 pub trait LinearBackend {
     fn linear(&mut self, layer: usize, which: Proj, x: &[i32]) -> Result<Vec<i64>, LlmError>;
+
+    /// The same projection for several activation rows at once. A networked backend answers all rows
+    /// in one round; the default asks row by row.
+    fn linear_batch(&mut self, layer: usize, which: Proj, xs: &[Vec<i32>]) -> Result<Vec<Vec<i64>>, LlmError> {
+        xs.iter().map(|x| self.linear(layer, which, x)).collect()
+    }
 }
 
 /// Exact in-process integer matrix-vector products over the quantized weights.
@@ -844,6 +850,11 @@ impl LinearBackend for ClearBackend<'_> {
 /// Maps an `f32` activation to the `f32` output of a projection.
 pub trait Linear {
     fn apply(&mut self, layer: usize, which: Proj, x: &[f32]) -> Result<Vec<f32>, LlmError>;
+
+    /// [`Self::apply`] on several rows; row `i` of the result depends only on row `i` of the input.
+    fn apply_batch(&mut self, layer: usize, which: Proj, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, LlmError> {
+        xs.iter().map(|x| self.apply(layer, which, x)).collect()
+    }
 }
 
 /// Reference `f32` projections.
@@ -894,13 +905,23 @@ pub struct QuantLinear<'a, B: LinearBackend> {
 
 impl<B: LinearBackend> Linear for QuantLinear<'_, B> {
     fn apply(&mut self, layer: usize, which: Proj, x: &[f32]) -> Result<Vec<f32>, LlmError> {
-        let (q, s) = quantize_activation(x, self.weights.cfg.act_bits);
-        let acc = self.backend.linear(layer, which, &q)?;
+        let mut rows = self.apply_batch(layer, which, &[x.to_vec()])?;
+        Ok(rows.remove(0))
+    }
+
+    fn apply_batch(&mut self, layer: usize, which: Proj, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, LlmError> {
+        let (qs, scales): (Vec<Vec<i32>>, Vec<f32>) =
+            xs.iter().map(|x| quantize_activation(x, self.weights.cfg.act_bits)).unzip();
+        let accs = self.backend.linear_batch(layer, which, &qs)?;
         let m = self.weights.mat(layer, which);
-        if acc.len() != m.out {
-            return Err(LlmError::Backend(format!("backend returned {} outputs, expected {}", acc.len(), m.out)));
+        if accs.len() != xs.len() || accs.iter().any(|a| a.len() != m.out) {
+            return Err(LlmError::Backend(format!("backend returned the wrong shape for {} rows of {} outputs", xs.len(), m.out)));
         }
-        Ok(acc.iter().zip(&m.scale).map(|(&a, &ws)| (a as f64 * (ws as f64 * s as f64)) as f32).collect())
+        Ok(accs
+            .iter()
+            .zip(&scales)
+            .map(|(acc, &s)| acc.iter().zip(&m.scale).map(|(&a, &ws)| (a as f64 * (ws as f64 * s as f64)) as f32).collect())
+            .collect())
     }
 }
 
@@ -1010,6 +1031,16 @@ impl KvCache {
     pub fn new(cfg: &LlamaConfig) -> Self {
         KvCache { k: vec![vec![]; cfg.layers], v: vec![vec![]; cfg.layers], len: 0 }
     }
+
+    /// Forget every position at or after `len`.
+    pub fn truncate(&mut self, cfg: &LlamaConfig, len: usize) {
+        assert!(len <= self.len);
+        for l in 0..self.k.len() {
+            self.k[l].truncate(len * cfg.kv_dim());
+            self.v[l].truncate(len * cfg.kv_dim());
+        }
+        self.len = len;
+    }
 }
 
 /// Everything that is not one of the seven projections.
@@ -1077,76 +1108,108 @@ impl LlamaCore {
         cache: &mut KvCache,
         token: u32,
         want_logits: bool,
-        mut hook: Option<&mut ResidualHook>,
+        hook: Option<&mut ResidualHook>,
     ) -> Result<Option<Vec<f32>>, LlmError> {
+        let mut rows = self.causal_step_batch(lin, cache, &[token], want_logits, hook)?;
+        Ok(rows.pop())
+    }
+
+    /// Advance `tokens.len()` positions in one causal pass: row `i` sits at position `cache.len + i` and
+    /// attends to the cache and to rows `0..=i` only. Every projection is asked for all rows at once
+    /// (one sprayed round per projection, whatever the row count). Returns the logits of every row when
+    /// `want_logits` is set, else nothing. The result equals feeding the tokens one by one.
+    pub fn causal_step_batch<L: Linear>(
+        &self,
+        lin: &mut L,
+        cache: &mut KvCache,
+        tokens: &[u32],
+        want_logits: bool,
+        mut hook: Option<&mut ResidualHook>,
+    ) -> Result<Vec<Vec<f32>>, LlmError> {
         let c = &self.cfg;
         let (hd, h, kvh) = (c.head_dim, c.heads, c.kv_heads);
         let rep = h / kvh;
-        let pos = cache.len;
-        let t = token as usize;
-        if t >= c.vocab {
-            return fmt_err("token id out of range");
+        let pos0 = cache.len;
+        if tokens.is_empty() {
+            return fmt_err("empty batch");
         }
-        let mut x: Vec<f32> = self.embed[t * c.hidden..(t + 1) * c.hidden].to_vec();
+        let mut xs: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            let t = token as usize;
+            if t >= c.vocab {
+                return fmt_err("token id out of range");
+            }
+            xs.push(self.embed[t * c.hidden..(t + 1) * c.hidden].to_vec());
+        }
         let scale = 1.0 / (hd as f32).sqrt();
+        let kd = c.kv_dim();
         for l in 0..c.layers {
-            let xn = rmsnorm(&x, &self.attn_norm[l], c.rms_eps);
-            let mut q = lin.apply(l, Proj::Q, &xn)?;
-            let mut k = lin.apply(l, Proj::K, &xn)?;
-            let v = lin.apply(l, Proj::V, &xn)?;
-            self.rope(&mut q, pos);
-            self.rope(&mut k, pos);
-            cache.k[l].extend_from_slice(&k);
-            cache.v[l].extend_from_slice(&v);
-            let n = pos + 1;
-            let kd = c.kv_dim();
-            let mut att = vec![0f32; c.q_dim()];
-            let mut scores = vec![0f32; n];
-            for head in 0..h {
-                let kv = head / rep;
-                let qh = &q[head * hd..(head + 1) * hd];
-                let mut mx = f32::NEG_INFINITY;
-                for (p, sc) in scores.iter_mut().enumerate() {
-                    let kh = &cache.k[l][p * kd + kv * hd..p * kd + (kv + 1) * hd];
-                    *sc = dot(qh, kh) * scale;
-                    mx = mx.max(*sc);
-                }
-                let mut sum = 0f32;
-                for sc in scores.iter_mut() {
-                    *sc = (*sc - mx).exp();
-                    sum += *sc;
-                }
-                let out = &mut att[head * hd..(head + 1) * hd];
-                for (p, &sc) in scores.iter().enumerate() {
-                    let w = sc / sum;
-                    let vh = &cache.v[l][p * kd + kv * hd..p * kd + (kv + 1) * hd];
-                    for (o, &vv) in out.iter_mut().zip(vh) {
-                        *o += w * vv;
+            let xn: Vec<Vec<f32>> = xs.iter().map(|x| rmsnorm(x, &self.attn_norm[l], c.rms_eps)).collect();
+            let mut q = lin.apply_batch(l, Proj::Q, &xn)?;
+            let mut k = lin.apply_batch(l, Proj::K, &xn)?;
+            let v = lin.apply_batch(l, Proj::V, &xn)?;
+            for i in 0..tokens.len() {
+                self.rope(&mut q[i], pos0 + i);
+                self.rope(&mut k[i], pos0 + i);
+                cache.k[l].extend_from_slice(&k[i]);
+                cache.v[l].extend_from_slice(&v[i]);
+            }
+            let mut att_rows = Vec::with_capacity(tokens.len());
+            for (i, qi) in q.iter().enumerate() {
+                let n = pos0 + i + 1;
+                let mut att = vec![0f32; c.q_dim()];
+                let mut scores = vec![0f32; n];
+                for head in 0..h {
+                    let kv = head / rep;
+                    let qh = &qi[head * hd..(head + 1) * hd];
+                    let mut mx = f32::NEG_INFINITY;
+                    for (p, sc) in scores.iter_mut().enumerate() {
+                        let kh = &cache.k[l][p * kd + kv * hd..p * kd + (kv + 1) * hd];
+                        *sc = dot(qh, kh) * scale;
+                        mx = mx.max(*sc);
+                    }
+                    let mut sum = 0f32;
+                    for sc in scores.iter_mut() {
+                        *sc = (*sc - mx).exp();
+                        sum += *sc;
+                    }
+                    let out = &mut att[head * hd..(head + 1) * hd];
+                    for (p, &sc) in scores.iter().enumerate() {
+                        let w = sc / sum;
+                        let vh = &cache.v[l][p * kd + kv * hd..p * kd + (kv + 1) * hd];
+                        for (o, &vv) in out.iter_mut().zip(vh) {
+                            *o += w * vv;
+                        }
                     }
                 }
+                att_rows.push(att);
             }
-            let o = lin.apply(l, Proj::O, &att)?;
-            for (a, b) in x.iter_mut().zip(&o) {
-                *a += b;
+            let o = lin.apply_batch(l, Proj::O, &att_rows)?;
+            for (x, o) in xs.iter_mut().zip(&o) {
+                for (a, b) in x.iter_mut().zip(o) {
+                    *a += b;
+                }
             }
-            let xn = rmsnorm(&x, &self.mlp_norm[l], c.rms_eps);
-            let gate = lin.apply(l, Proj::Gate, &xn)?;
-            let up = lin.apply(l, Proj::Up, &xn)?;
-            let act: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| silu(g) * u).collect();
-            let down = lin.apply(l, Proj::Down, &act)?;
-            for (a, b) in x.iter_mut().zip(&down) {
-                *a += b;
-            }
-            if let Some(h) = hook.as_deref_mut() {
-                h.apply(l, pos, &mut x)?;
+            let xn: Vec<Vec<f32>> = xs.iter().map(|x| rmsnorm(x, &self.mlp_norm[l], c.rms_eps)).collect();
+            let gate = lin.apply_batch(l, Proj::Gate, &xn)?;
+            let up = lin.apply_batch(l, Proj::Up, &xn)?;
+            let act: Vec<Vec<f32>> =
+                gate.iter().zip(&up).map(|(g, u)| g.iter().zip(u).map(|(&g, &u)| silu(g) * u).collect()).collect();
+            let down = lin.apply_batch(l, Proj::Down, &act)?;
+            for (i, (x, d)) in xs.iter_mut().zip(&down).enumerate() {
+                for (a, b) in x.iter_mut().zip(d) {
+                    *a += b;
+                }
+                if let Some(hk) = hook.as_deref_mut() {
+                    hk.apply(l, pos0 + i, x)?;
+                }
             }
         }
-        cache.len += 1;
+        cache.len += tokens.len();
         if !want_logits {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let xn = rmsnorm(&x, &self.final_norm, c.rms_eps);
-        Ok(Some(matvec(&self.embed, c.hidden, &xn)))
+        Ok(xs.iter().map(|x| matvec(&self.embed, c.hidden, &rmsnorm(x, &self.final_norm, c.rms_eps))).collect())
     }
 
     /// Greedy generation from `prompt_ids`, stopping at an end token or after `max_new` tokens.
@@ -1260,6 +1323,43 @@ impl SmolLm {
     }
 }
 
+/// A small seeded random model (2 layers, hidden 16, vocab 40) with its quantized weights, for tests and demos.
+pub fn synthetic_model() -> (LlamaCore, QuantWeights) {
+    use dragons_breath_core::field::Xof;
+    let cfg = LlamaConfig {
+        hidden: 16,
+        intermediate: 24,
+        layers: 2,
+        heads: 2,
+        kv_heads: 1,
+        head_dim: 8,
+        vocab: 40,
+        rope_theta: 1e4,
+        rms_eps: 1e-5,
+        eos: vec![],
+    };
+    let mut x = Xof::new(&[b"synthetic-llm"]);
+    let mut rnd = |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| (x.unit_f64() as f32 * 2.0 - 1.0) * scale).collect() };
+    let embed = rnd(cfg.vocab * cfg.hidden, 1.0);
+    let mut mats = vec![];
+    for _ in 0..cfg.layers {
+        for p in Proj::ALL {
+            let (out, inp) = p.dims(&cfg);
+            mats.push(QuantMatrix::quantize(&rnd(out * inp, 1.0 / (inp as f32).sqrt()), out, inp, 6));
+        }
+    }
+    let half = cfg.head_dim / 2;
+    let core = LlamaCore {
+        inv_freq: (0..half).map(|i| cfg.rope_theta.powf(-(2.0 * i as f64) / cfg.head_dim as f64)).collect(),
+        final_norm: vec![1.0; cfg.hidden],
+        attn_norm: vec![vec![1.0; cfg.hidden]; cfg.layers],
+        mlp_norm: vec![vec![1.0; cfg.hidden]; cfg.layers],
+        embed,
+        cfg,
+    };
+    (core, QuantWeights { cfg: QuantConfig::default(), mats })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1348,42 +1448,6 @@ mod tests {
 
     // ----- residual hook, on a small synthetic model -----
 
-    fn synthetic() -> (LlamaCore, QuantWeights) {
-        use dragons_breath_core::field::Xof;
-        let cfg = LlamaConfig {
-            hidden: 16,
-            intermediate: 24,
-            layers: 2,
-            heads: 2,
-            kv_heads: 1,
-            head_dim: 8,
-            vocab: 40,
-            rope_theta: 1e4,
-            rms_eps: 1e-5,
-            eos: vec![],
-        };
-        let mut x = Xof::new(&[b"synthetic-llm"]);
-        let mut rnd = |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| (x.unit_f64() as f32 * 2.0 - 1.0) * scale).collect() };
-        let embed = rnd(cfg.vocab * cfg.hidden, 1.0);
-        let mut mats = vec![];
-        for _ in 0..cfg.layers {
-            for p in Proj::ALL {
-                let (out, inp) = p.dims(&cfg);
-                mats.push(QuantMatrix::quantize(&rnd(out * inp, 1.0 / (inp as f32).sqrt()), out, inp, 6));
-            }
-        }
-        let half = cfg.head_dim / 2;
-        let core = LlamaCore {
-            inv_freq: (0..half).map(|i| cfg.rope_theta.powf(-(2.0 * i as f64) / cfg.head_dim as f64)).collect(),
-            final_norm: vec![1.0; cfg.hidden],
-            attn_norm: vec![vec![1.0; cfg.hidden]; cfg.layers],
-            mlp_norm: vec![vec![1.0; cfg.hidden]; cfg.layers],
-            embed,
-            cfg,
-        };
-        (core, QuantWeights { cfg: QuantConfig::default(), mats })
-    }
-
     fn demo_hook(core: &LlamaCore) -> ResidualHook {
         let v: Vec<f32> = core.embedding(7).unwrap().to_vec();
         let r: Vec<f32> = core.embedding(11).unwrap().to_vec();
@@ -1402,7 +1466,7 @@ mod tests {
     #[test]
     fn steered_sprayed_run_matches_steered_clear_run_token_for_token() {
         use crate::backend::SprayedBackend;
-        let (core, qw) = synthetic();
+        let (core, qw) = synthetic_model();
         let prompt = [3u32, 9, 14];
         let mut clear = QuantLinear { weights: &qw, backend: ClearBackend::new(&qw) };
         let mut sprayed = QuantLinear { weights: &qw, backend: SprayedBackend::new(&qw, spray_cfg()) };
@@ -1433,7 +1497,7 @@ mod tests {
         use dragons_breath_core::raa::WeightHint;
         use dragons_breath_core::security::{Params, SecurityTier};
         use dragons_breath_core::spray::Sprayer;
-        let (core, qw) = synthetic();
+        let (core, qw) = synthetic_model();
         let m = qw.mat(0, Proj::Q);
         let mut w = Mat::zeros(m.inp, m.out);
         for j in 0..m.out {

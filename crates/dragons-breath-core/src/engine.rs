@@ -7,6 +7,7 @@
 //! `query * strip`; the client decodes each droplet with Reed-Solomon error correction, runs the
 //! secret-free spark check, and peels the droplets back to `X W`.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -14,7 +15,7 @@ use alloc::vec::Vec;
 
 use crate::column_fountain::ColumnFountain;
 use crate::field::{Mat, Xof};
-use crate::grid::{Grid2D, SimFleet};
+use crate::grid::{FleetProvider, Grid2D, SimFleet, StripDevice};
 use crate::raa::WeightHint;
 use crate::security::{Params, SecurityTier};
 use crate::spray::Sprayer;
@@ -78,11 +79,32 @@ pub struct SprayStats {
     pub droplets_failed: usize,
 }
 
+/// The devices behind one projection: the in-process simulation, or whatever a [`FleetProvider`] opened.
+enum Fleet {
+    Sim(SimFleet),
+    Remote(Box<dyn StripDevice>),
+}
+
+impl StripDevice for Fleet {
+    fn answer(&mut self, task: u32, context: [u8; 32], query: &Mat) -> Option<crate::column_fountain::SignedResponse> {
+        match self {
+            Fleet::Sim(f) => f.answer(task, context, query),
+            Fleet::Remote(f) => f.answer(task, context, query),
+        }
+    }
+    fn answer_all(&mut self, n: u32, context: [u8; 32], query: &Mat, quorum: usize) -> Vec<crate::column_fountain::SignedResponse> {
+        match self {
+            Fleet::Sim(f) => f.answer_all(n, context, query, quorum),
+            Fleet::Remote(f) => f.answer_all(n, context, query, quorum),
+        }
+    }
+}
+
 struct Projection {
     params: Params,
     hint: WeightHint,
     grid: Grid2D,
-    fleet: SimFleet,
+    fleet: Fleet,
 }
 
 /// Largest strip count dividing `n_cols` that still leaves `2e` spare answers when `answering`
@@ -97,7 +119,11 @@ pub fn strip_count(k: usize, n_cols: usize, answering: usize, e: usize, max_byte
 /// Weights are identified by a caller-chosen `key`; a projection is built on first use.
 pub struct SprayEngine {
     cfg: SprayConfig,
+    /// Tasks known to poison answers (simulated fleet, or a provider's `known_faulty`).
     byzantine: BTreeSet<u32>,
+    /// Wrong answers per output position the decoder is provisioned to correct.
+    error_budget: usize,
+    provider: Option<Box<dyn FleetProvider>>,
     keys: Vec<SigningKey>,
     projections: BTreeMap<(u64, usize), Projection>,
     counter: u64,
@@ -121,15 +147,35 @@ impl SprayEngine {
             order.swap(i, rng.below(i as u64 + 1) as usize);
         }
         let n_byz = libm::round(cfg.byzantine * n as f64) as usize;
-        let byzantine = order[..n_byz].iter().copied().collect();
-        SprayEngine { cfg, byzantine, keys, projections: BTreeMap::new(), counter: 0, stats: SprayStats::default() }
+        let byzantine: BTreeSet<u32> = order[..n_byz].iter().copied().collect();
+        let error_budget = byzantine.len();
+        SprayEngine { cfg, byzantine, error_budget, provider: None, keys, projections: BTreeMap::new(), counter: 0, stats: SprayStats::default() }
+    }
+
+    /// An engine whose strips live on the fleet behind `provider`. `cfg.devices` becomes the provider's
+    /// size, `cfg.loss` the fraction of tasks expected to be silent and `cfg.byzantine` the fraction of
+    /// wrong answers per position the decoder is provisioned to correct.
+    pub fn with_provider(mut cfg: SprayConfig, provider: Box<dyn FleetProvider>) -> Self {
+        cfg.devices = provider.size();
+        let error_budget = libm::round(cfg.byzantine * cfg.devices as f64) as usize;
+        let byzantine = provider.known_faulty();
+        SprayEngine {
+            cfg,
+            byzantine,
+            error_budget,
+            provider: Some(provider),
+            keys: Vec::new(),
+            projections: BTreeMap::new(),
+            counter: 0,
+            stats: SprayStats::default(),
+        }
     }
 
     pub fn byzantine_tasks(&self) -> &BTreeSet<u32> {
         &self.byzantine
     }
 
-    fn build(&self, key: u64, w: Mat, k_rows: usize) -> Result<Projection, String> {
+    fn build(&mut self, key: u64, w: Mat, k_rows: usize) -> Result<Projection, String> {
         let params = if self.cfg.weightless_ramp {
             // No noise, so there is no ISD search to satisfy and any inner dimension is feasible.
             let mut p = Params::new(SecurityTier::TestFast, w.r, k_rows, self.cfg.ramp_t).map_err(|e| format!("{e:?}"))?;
@@ -143,21 +189,27 @@ impl SprayEngine {
         seed[..8].copy_from_slice(&key.to_le_bytes());
         seed[8..16].copy_from_slice(&self.cfg.seed.to_le_bytes());
         let answering = self.cfg.devices - libm::round(self.cfg.loss * self.cfg.devices as f64) as usize;
-        let b = strip_count(w.r, w.c, answering, self.byzantine.len(), self.cfg.max_strip_bytes)
+        let b = strip_count(w.r, w.c, answering, self.error_budget, self.cfg.max_strip_bytes)
             .ok_or_else(|| "no strip count fits the fleet".to_string())?;
         let fountain = ColumnFountain::new(w.r, w.c, b).map_err(|e| format!("{e:?}"))?;
         let n = self.cfg.devices;
-        let strips: Vec<Mat> = (0..n as u32).map(|t| fountain.strip_for(&w, t)).collect();
-        let workers: BTreeMap<u32, VerifyingKey> =
-            self.keys.iter().enumerate().map(|(i, k)| (i as u32, k.verifying_key())).collect();
-        let grid = Grid2D::new(fountain, n, self.byzantine.len(), workers).map_err(|e| format!("{e:?}"))?;
-        let fleet = SimFleet::new(
-            strips,
-            self.keys.clone(),
-            self.byzantine.clone(),
-            libm::round(self.cfg.loss * n as f64) as usize,
-            &[b"dragons-breath/silent", &seed],
-        );
+        let strips = || -> Vec<Mat> { (0..n as u32).map(|t| fountain.strip_for(&w, t)).collect() };
+        let (fleet, workers) = match self.provider.as_mut() {
+            Some(p) => (Fleet::Remote(p.open(key, &strips)?), p.keys()),
+            None => {
+                let workers: BTreeMap<u32, VerifyingKey> =
+                    self.keys.iter().enumerate().map(|(i, k)| (i as u32, k.verifying_key())).collect();
+                let sim = SimFleet::new(
+                    strips(),
+                    self.keys.clone(),
+                    self.byzantine.clone(),
+                    libm::round(self.cfg.loss * n as f64) as usize,
+                    &[b"dragons-breath/silent", &seed],
+                );
+                (Fleet::Sim(sim), workers)
+            }
+        };
+        let grid = Grid2D::new(fountain, n, self.error_budget, workers).map_err(|e| format!("{e:?}"))?;
         let hint = WeightHint::new(w, &params, &seed);
         Ok(Projection { params, hint, grid, fleet })
     }
@@ -175,10 +227,10 @@ impl SprayEngine {
     /// Device states after the last product on `key`: 0 honest and answered, 1 silent, 2 poisoner that
     /// answered, 3 poisoner that was silent.
     pub fn device_states(&self, key: u64, rows: usize) -> Vec<u8> {
-        let Some(p) = self.projections.get(&(key, rows)) else { return Vec::new() };
-        let silent = p.fleet.last_silent();
+        let Some(Projection { fleet: Fleet::Sim(fleet), .. }) = self.projections.get(&(key, rows)) else { return Vec::new() };
+        let silent = fleet.last_silent();
         (0..self.cfg.devices as u32)
-            .map(|t| match (p.fleet.is_byzantine(t), silent.contains(&t)) {
+            .map(|t| match (fleet.is_byzantine(t), silent.contains(&t)) {
                 (false, false) => 0,
                 (false, true) => 1,
                 (true, false) => 2,
