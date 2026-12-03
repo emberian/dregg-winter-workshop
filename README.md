@@ -73,7 +73,7 @@ wrong (the answer is 3); the sprayed run reproduces exactly that text. Sprayed g
 | Path | Contents |
 |---|---|
 | `crates/dragons-breath-core` | `#![no_std]` + `alloc`: field, `spray`, `column_fountain`, `grid`, `engine`, RAA hint, security tiers, `twisted_pauli`, `cohomology`, `positive_cryptanalysis` |
-| `crates/dragons-breath-condenser` | `TensorProgram` DAG with VJP and fixed-point rescaling, TEE triad verifier, dead-drop PIR, SmolLM2 runner with `ResidualHook`, `sparse_moe`, `hypergraph_bridge`, PTQ1_0 GGUF loader, `dragon_chat`, `dragon_bench` |
+| `crates/dragons-breath-condenser` | `TensorProgram` DAG with VJP and fixed-point rescaling, TEE triad verifier, 3-process share condenser, dead-drop PIR and daemon, SmolLM2 runner with `ResidualHook`, `sparse_moe`, `hypergraph_bridge`, PTQ1_0 GGUF loader, `dragon_chat`, `dragon_bench` |
 | `crates/dragons-breath-wasm` | WebAssembly exports behind the Studio (`docs/dragons_breath.wasm`) |
 | `lean/` | Lean 4.36 proofs, no external dependencies |
 
@@ -84,6 +84,29 @@ rejects any program whose accumulators could wrap modulo `M31`. The TEE triad ve
 measurements and requires three distinct vendors, so the seed stays private if any two vendors are
 compromised. Vendor certificate chains are not walked; keys are pinned directly. The dead drop is a
 content-addressed epoch board with two-server XOR PIR and a single-server LWE PIR.
+
+**Networked condenser.** `dragon_condenser_shard` is one shard of the triad as its own OS process
+(0 = SNP, 1 = TDX, 2 = Nitro). Every private value is split into three additive shares over `M31`, so no
+shard holds a cleartext activation and any two shards together see uniform values. The shards verify each
+other's evidence, talk over X25519 + ChaCha20-Poly1305 channels bound to the attested keys, and agree on a
+joint seed by commit-reveal. Each contraction is sprayed jointly: the shards' droplets `q_s` add up to a
+`DRGBRTH1` droplet, the pool multiplies the sum once and returns shares, and the shards open only the sum of
+their spark-check residuals. Requantization, `Clip` (ReLU), `ClipVjp` and `SgdUpdate` run as 3-party GMW on
+bit shares with daBits; products of two private operands use matrix Beaver triples. Results equal the
+cleartext run bit for bit, including a whole LoRA training step. The client is the data owner and acts as
+the dealer of the correlations and the relay to the pool.
+
+```sh
+dragon_condenser_shard --vendor snp --attest fixture --listen 127.0.0.1:7101   # and tdx, nitro
+```
+
+`condenser_net::run_session` is the client. `tests/condenser_triad.rs` runs the three processes.
+
+**Networked dead drop.** `dragon_dead_drop serve` is one board replica over HTTP
+(`POST /post`, `GET /epoch-meta`, `POST /pir-xor`, `GET /hint`, `POST /pir-lwe`). `submit` seals results,
+posts them to two replicas and writes a ticket (receipt plus key) per result; `pickup --mode xor|lwe`
+fetches one later. The XOR scheme leaks nothing about the slot while the replicas do not collude; the
+single-server scheme relies on LWE, and the client derives the public matrix seed itself.
 
 **Extensions.** `SprayConfig::weightless_ramp` (noise weight 0) keeps no `W` and no `G^T W` at the client:
 the hint is the `K × probes` probe image, about 4.6 KB for 576×1536. `hypergraph_bridge` runs
@@ -135,7 +158,14 @@ cp target/wasm32-unknown-unknown/release/dragons_breath_wasm.wasm docs/dragons_b
   the `T`-collusion view; a public, succinct slashing proof is future work.
 - Error correction is sound only up to the configured radius. With more poisoners than that, an honest
   device can be blamed, and a test constructs exactly that case.
-- The nonlinear condenser runs in the clear inside a simulated enclave; it is not a malicious-secure MPC.
+- The networked condenser is semi-honest. Shares carry no MACs, so a deviating shard can corrupt a result,
+  and the dealer must not collude with a shard.
+- It has no shared evaluation for `RmsNorm`, `SiLU`, `GelU`, `Softmax` or `RoPE`; programs using them
+  (including the SmolLM2 runner) still run in the in-process condenser, in the clear.
+- Shard evidence is synthetic (`--attest fixture`, published test keys). No hardware evidence source is
+  implemented.
+- The dead drop speaks plain HTTP with no server authentication or posting credential, and assumes one
+  poster per epoch.
 
 ## On-chain anchors (Solana devnet)
 
