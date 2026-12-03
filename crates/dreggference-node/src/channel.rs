@@ -694,6 +694,64 @@ fn verify(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Option<()> {
         .ok()
 }
 
+/// Domain of the fast-path batch commitment a worker signs.
+pub const BATCH_ATTEST_DOMAIN: &[u8; 17] = b"DRGCHN/BATTEST/v1";
+/// `domain || channel (32) || batch_seq (8) || matrix_idx (4) || cohort_b_root (32) || cohort_y_root (32)`.
+pub const BATCH_ATTEST_MESSAGE_LEN: usize = 17 + 32 + 8 + 4 + 32 + 32;
+
+/// What the worker signs for a whole batch on the fast path.
+pub fn batch_attest_message(
+    channel: &[u8; 32],
+    batch_seq: u64,
+    matrix_idx: u32,
+    cohort_b_root: &[u8; 32],
+    cohort_y_root: &[u8; 32],
+) -> [u8; BATCH_ATTEST_MESSAGE_LEN] {
+    let mut out = [0u8; BATCH_ATTEST_MESSAGE_LEN];
+    out[..17].copy_from_slice(BATCH_ATTEST_DOMAIN);
+    out[17..49].copy_from_slice(channel);
+    out[49..57].copy_from_slice(&batch_seq.to_le_bytes());
+    out[57..61].copy_from_slice(&matrix_idx.to_le_bytes());
+    out[61..93].copy_from_slice(cohort_b_root);
+    out[93..].copy_from_slice(cohort_y_root);
+    out
+}
+
+/// A worker's signed commitment to one batch of steps (the rows of one projection): two 32-byte
+/// roots, no opened rows. The roots are the `prompt_root` and `response_root` of the
+/// [`Projection`] the batch is later disputed under, so an opened row that fails to verify
+/// under them convicts the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchAttest {
+    pub channel: [u8; 32],
+    pub batch_seq: u64,
+    pub matrix_idx: u32,
+    pub cohort_b_root: [u8; 32],
+    pub cohort_y_root: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+impl BatchAttest {
+    pub fn message(&self) -> [u8; BATCH_ATTEST_MESSAGE_LEN] {
+        batch_attest_message(
+            &self.channel,
+            self.batch_seq,
+            self.matrix_idx,
+            &self.cohort_b_root,
+            &self.cohort_y_root,
+        )
+    }
+
+    pub fn verify(&self, worker: &[u8; 32]) -> Result<(), ChannelSessionError> {
+        verify(worker, &self.message(), &self.signature).ok_or(ChannelSessionError::BadAttestation)
+    }
+
+    /// Whether `p` is the projection this batch committed to.
+    pub fn binds(&self, p: &Projection) -> bool {
+        p.prompt_root == self.cohort_b_root && p.response_root == self.cohort_y_root
+    }
+}
+
 /// The serving side of a `DRGCHN01` channel.
 pub struct WorkerChannel {
     channel: [u8; 32],
@@ -797,6 +855,42 @@ impl WorkerChannel {
         })
     }
 
+    /// Commit to a batch with two roots. Nothing is opened and the receipt MMR is untouched; the
+    /// full `attest` for the same rows is produced only if the batch is sampled for audit.
+    pub fn batch_attest(
+        &self,
+        batch_seq: u64,
+        matrix_idx: u32,
+        b_i40: &[u8],
+        y_q5: &[u64],
+        n_cols: usize,
+    ) -> Result<BatchAttest, ChannelSessionError> {
+        if n_cols == 0 || y_q5.is_empty() || !y_q5.len().is_multiple_of(n_cols) {
+            return Err(ChannelSessionError::WrongStatement);
+        }
+        let m = y_q5.len() / n_cols;
+        let cohort_b_root = rows_root(b_i40, m).ok_or(ChannelSessionError::WrongStatement)?;
+        let cohort_y_root = compute_output_merkle_root(y_q5, n_cols);
+        let signature = self
+            .key
+            .sign(&batch_attest_message(
+                &self.channel,
+                batch_seq,
+                matrix_idx,
+                &cohort_b_root,
+                &cohort_y_root,
+            ))
+            .to_bytes();
+        Ok(BatchAttest {
+            channel: self.channel,
+            batch_seq,
+            matrix_idx,
+            cohort_b_root,
+            cohort_y_root,
+            signature,
+        })
+    }
+
     pub fn countersign(&mut self, ack: &Acknowledgement) -> Result<CoSigned, ChannelSessionError> {
         let bad = ChannelSessionError::BadAcknowledgement;
         let (seq, fee, leaf) = self.owed.ok_or(bad("nothing is owed"))?;
@@ -886,7 +980,8 @@ impl ColumnWatcher {
         self.tree.last().expect("root")[0]
     }
 
-    fn column(&self, col: usize) -> Vec<u8> {
+    /// The packed `PTQ1_0` column `col` (`K / 128` blocks of `28` bytes plus one scale each).
+    pub fn column(&self, col: usize) -> Vec<u8> {
         let columns = self.n / GROUP;
         let (bj, c) = (col / GROUP, col % GROUP);
         let mut out = Vec::with_capacity(self.k / GROUP * (BLOCK + 1));
