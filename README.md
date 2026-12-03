@@ -16,7 +16,7 @@ An untrusted or prompt-injected AI agent **never possesses raw API keys or Ed255
 
 ---
 
-## What actually ships today
+## Components
 
 ### 1. Process-Isolated Non-Possession Solana Signing & Spending Limits (`keygate-solana-policy`, `keygate-broker::solana_vault`)
 - **Zero key possession & closed typed actions (`DcborTreeAut`)**: the sandboxed agent never sees the Ed25519 signing seed (`SecretBytes`) and submits only canonical, zero-free-text typed actions (`SwapPinned`, `Rebalance`, `EmergencyPause`). Arbitrary instructions, unknown CBOR tags, unpinned pools, and free-text memos are rejected before policy evaluation.
@@ -97,7 +97,7 @@ cargo build --release --locked -p keygate && ./target/release/keygate --help
 
 ---
 
-## Honest Threat Model & Explicit Boundaries
+## Assumptions & Scope
 
 1. **Solana signing boundary:** `keygate-solana-policy` + `SolanaVaultSigner` operate as an **off-chain process-isolated signing & policy boundary** inside `keygate-broker` (enforcing closed typed actions, spending/velocity/drawdown caps, pool allowlists, `policy_version`/`policy_hash` commit locks, and audit-before-effect). Callers supply authenticated balance/price snapshots and handle RPC submission; keygate itself does not submit Solana RPC transactions or replace on-chain program custody.
 2. **OS boundary requirement:** Run `keygate serve` under a dedicated OS user (`deployment = "separated"`, the default). Any process sharing the broker's UID can read the master key; `separated` mode refuses co-UID callers and plain-HTTP upstreams (`deployment = "development"` is for local testing only).
