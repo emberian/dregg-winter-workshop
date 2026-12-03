@@ -3,6 +3,7 @@
 //! client, zero-leakage Bounty Watcher, and Solana RPC / LiteSVM drivers.
 
 pub mod admissibility;
+pub mod binwire;
 pub mod chain;
 pub mod channel;
 mod connections;

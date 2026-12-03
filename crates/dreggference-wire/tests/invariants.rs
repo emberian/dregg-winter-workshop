@@ -146,11 +146,14 @@ fn account_and_registry_in_place_codecs_roundtrip() {
         dim_k: 5120,
         dim_n: 128,
         dim_r: 128,
+        num_layers: 401,
         block_admissible_flag: 1,
         creator_royalty_pubkey: [7; 32],
         royalty_bps: 500,
         bump: 253,
     };
+    assert_eq!(ModelRecord::LEN, 136);
+    assert!(model.is_manifest());
     let mut mbuf = [0u8; ModelRecord::LEN];
     model.pack(&mut mbuf).unwrap();
     assert_eq!(ModelRecord::unpack(&mbuf), Some(model));
@@ -207,6 +210,7 @@ fn account_and_registry_in_place_codecs_roundtrip() {
         dim_k: 5120,
         dim_n: 128,
         dim_r: 128,
+        num_layers: 401,
         block_admissible_flag: 1,
         creator_royalty_pubkey: [8; 32],
         royalty_bps: 250,

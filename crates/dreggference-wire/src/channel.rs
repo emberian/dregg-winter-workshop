@@ -82,11 +82,17 @@ const MMR_LEAF_DOMAIN: &[u8] = b"DRGCHN/MMR/LEAF";
 const MMR_NODE_DOMAIN: &[u8] = b"DRGCHN/MMR/NODE";
 const MMR_BAG_DOMAIN: &[u8] = b"DRGCHN/MMR/BAG";
 const MMR_ROOT_DOMAIN: &[u8] = b"DRGCHN/MMR/ROOT";
+pub const MANIFEST_LEAF_DOMAIN: &[u8] = b"DRGMAN/LEAF/v1";
+pub const MANIFEST_NODE_DOMAIN: &[u8] = b"DRGMAN/NODE/v1";
+pub const MANIFEST_AUX_DOMAIN: &[u8] = b"DRGMAN/AUX/v1";
 
 pub const STATE_MESSAGE_LEN: usize = 15 + 112;
 pub const ATTEST_MESSAGE_LEN: usize = 14 + 32 + 8 + 32;
-/// At most 64 layers per layered receipt.
-pub const MAX_LAYER_DEPTH: usize = 6;
+/// At most 512 matrix projections per layered receipt (depth `<= 9`, covering 64-layer 27B–70B LLMs).
+pub const MAX_LAYER_DEPTH: usize = 9;
+/// At most 512 matrices committed under a single `ModelRecord` `ModelManifest` PDA (`<= 9` siblings, `288 B`).
+pub const MAX_MANIFEST_MATRICES: u32 = crate::protocol::MAX_MANIFEST_MATRICES;
+pub const MAX_MANIFEST_DEPTH: usize = crate::protocol::MAX_MANIFEST_DEPTH;
 /// A proof in an MMR of up to `2^32` leaves.
 pub const MAX_MMR_PATH: usize = 33;
 
@@ -402,6 +408,191 @@ pub fn layer_root_from_path(
     Some(acc)
 }
 
+/// One matrix entry inside a multi-matrix LLM `ModelManifest` committed under a single `ModelRecord` PDA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManifestEntry {
+    pub matrix_idx: u32,
+    pub dim_k: u32,
+    pub dim_n: u32,
+    pub matrix_ptq1_root: [u8; 32],
+}
+
+impl ManifestEntry {
+    pub const LEN: usize = 4 + 4 + 4 + 32;
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0u8; Self::LEN];
+        out[0..4].copy_from_slice(&self.matrix_idx.to_le_bytes());
+        out[4..8].copy_from_slice(&self.dim_k.to_le_bytes());
+        out[8..12].copy_from_slice(&self.dim_n.to_le_bytes());
+        out[12..44].copy_from_slice(&self.matrix_ptq1_root);
+        out
+    }
+
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() < Self::LEN {
+            return None;
+        }
+        Some(Self {
+            matrix_idx: u32::from_le_bytes(src[0..4].try_into().unwrap()),
+            dim_k: u32::from_le_bytes(src[4..8].try_into().unwrap()),
+            dim_n: u32::from_le_bytes(src[8..12].try_into().unwrap()),
+            matrix_ptq1_root: src[12..44].try_into().unwrap(),
+        })
+    }
+
+    fn read(r: &mut Reader) -> Option<Self> {
+        Some(Self {
+            matrix_idx: r.u32()?,
+            dim_k: r.u32()?,
+            dim_n: r.u32()?,
+            matrix_ptq1_root: r.array()?,
+        })
+    }
+}
+
+/// Canonical `aux_tag` binding a `Flat` receipt on a multi-matrix `ModelManifest` to `matrix_idx`.
+pub fn manifest_aux_tag(h: Hashv, matrix_idx: u32) -> [u8; 32] {
+    h(&[MANIFEST_AUX_DOMAIN, &matrix_idx.to_le_bytes()])
+}
+
+/// Exact canonical binary Merkle tree depth for a `ModelManifest` with `num_layers` matrices.
+pub const fn expected_manifest_depth(num_layers: u32) -> usize {
+    if num_layers <= 1 {
+        0
+    } else {
+        num_layers.next_power_of_two().trailing_zeros() as usize
+    }
+}
+
+/// Domain-separated SHA-256 leaf digest for one `ManifestEntry`.
+pub fn manifest_leaf(h: Hashv, entry: &ManifestEntry) -> [u8; 32] {
+    h(&[
+        MANIFEST_LEAF_DOMAIN,
+        &entry.matrix_idx.to_le_bytes(),
+        &entry.dim_k.to_le_bytes(),
+        &entry.dim_n.to_le_bytes(),
+        &entry.matrix_ptq1_root,
+    ])
+}
+
+/// Domain-separated SHA-256 internal node digest for a `ModelManifest` Merkle tree.
+pub fn manifest_node(h: Hashv, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    h(&[MANIFEST_NODE_DOMAIN, left, right])
+}
+
+/// Compute the root and `<= 9`-sibling inclusion proof for matrix `at` inside a `1..=512`-matrix manifest.
+#[cfg(feature = "alloc")]
+pub fn manifest_tree(
+    h: Hashv,
+    entries: &[ManifestEntry],
+    at: usize,
+) -> Option<([u8; 32], Vec<[u8; 32]>)> {
+    if entries.is_empty()
+        || entries.len() > MAX_MANIFEST_MATRICES as usize
+        || at >= entries.len()
+        || entries
+            .iter()
+            .enumerate()
+            .any(|(i, e)| e.matrix_idx != i as u32)
+    {
+        return None;
+    }
+    if entries.len() == 1 {
+        return Some((entries[0].matrix_ptq1_root, Vec::new()));
+    }
+    let mut level: Vec<[u8; 32]> = entries.iter().map(|e| manifest_leaf(h, e)).collect();
+    level.resize(entries.len().next_power_of_two(), [0; 32]);
+    let (mut index, mut path) = (at, Vec::new());
+    while level.len() > 1 {
+        path.push(level[index ^ 1]);
+        level = level
+            .chunks_exact(2)
+            .map(|pair| manifest_node(h, &pair[0], &pair[1]))
+            .collect();
+        index >>= 1;
+    }
+    Some((level[0], path))
+}
+
+/// Compute the `ModelRecord.ptq1_merkle_root` for `1..=512` matrices.
+#[cfg(feature = "alloc")]
+pub fn manifest_root(h: Hashv, entries: &[ManifestEntry]) -> Option<[u8; 32]> {
+    manifest_tree(h, entries, 0).map(|(root, _)| root)
+}
+
+/// Zero-alloc manifest root verification from concatenated 32-byte sibling hashes (`<= 9` siblings, `<= 288 B`).
+pub fn manifest_root_from_path_bytes(
+    h: Hashv,
+    num_layers: u32,
+    entry: &ManifestEntry,
+    path_bytes: &[u8],
+) -> Option<[u8; 32]> {
+    if num_layers <= 1
+        || num_layers > MAX_MANIFEST_MATRICES
+        || entry.matrix_idx >= num_layers
+        || path_bytes.len() % 32 != 0
+    {
+        return None;
+    }
+    let depth = path_bytes.len() / 32;
+    if depth != expected_manifest_depth(num_layers) || depth > MAX_MANIFEST_DEPTH {
+        return None;
+    }
+    let mut acc = manifest_leaf(h, entry);
+    for d in 0..depth {
+        let sibling: &[u8; 32] = path_bytes[d * 32..(d + 1) * 32].try_into().unwrap();
+        acc = if (entry.matrix_idx >> d) & 1 == 0 {
+            manifest_node(h, &acc, sibling)
+        } else {
+            manifest_node(h, sibling, &acc)
+        };
+    }
+    Some(acc)
+}
+
+pub fn manifest_root_from_path(
+    h: Hashv,
+    num_layers: u32,
+    entry: &ManifestEntry,
+    path: &[[u8; 32]],
+) -> Option<[u8; 32]> {
+    if num_layers <= 1
+        || num_layers > MAX_MANIFEST_MATRICES
+        || entry.matrix_idx >= num_layers
+    {
+        return None;
+    }
+    let depth = path.len();
+    if depth != expected_manifest_depth(num_layers) || depth > MAX_MANIFEST_DEPTH {
+        return None;
+    }
+    let mut acc = manifest_leaf(h, entry);
+    for (d, sibling) in path.iter().enumerate() {
+        acc = if (entry.matrix_idx >> d) & 1 == 0 {
+            manifest_node(h, &acc, sibling)
+        } else {
+            manifest_node(h, sibling, &acc)
+        };
+    }
+    Some(acc)
+}
+
+/// Zero-copy borrowed manifest opening attached to `DISPUTE_CHANNEL_PROJECTION` when `model.num_layers > 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManifestProofRef<'a> {
+    pub entry: ManifestEntry,
+    pub path_bytes: &'a [u8],
+}
+
+/// Owned host manifest opening for multi-matrix `ModelManifest` disputes.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestProof {
+    pub entry: ManifestEntry,
+    pub path: Vec<[u8; 32]>,
+}
+
 /// Append-only Merkle mountain range over receipt leaves.
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, Default)]
@@ -666,6 +857,7 @@ impl DisputedReceiptRef<'_> {
 pub struct DisputeArgsRef<'a> {
     pub source: ReceiptSourceRef<'a>,
     pub receipt: DisputedReceiptRef<'a>,
+    pub manifest: Option<ManifestProofRef<'a>>,
 }
 
 impl<'a> DisputeArgsRef<'a> {
@@ -703,7 +895,23 @@ impl<'a> DisputeArgsRef<'a> {
             }
             _ => return None,
         };
-        r.0.is_empty().then_some(Self { source, receipt })
+        let manifest = if r.0.is_empty() {
+            None
+        } else {
+            match r.u8()? {
+                0 => None,
+                1 => Some(ManifestProofRef {
+                    entry: ManifestEntry::read(&mut r)?,
+                    path_bytes: r.path_bytes(MAX_MANIFEST_DEPTH)?,
+                }),
+                _ => return None,
+            }
+        };
+        r.0.is_empty().then_some(Self {
+            source,
+            receipt,
+            manifest,
+        })
     }
 }
 
@@ -789,6 +997,7 @@ impl DisputedReceipt {
 pub struct DisputeArgs {
     pub source: ReceiptSource,
     pub receipt: DisputedReceipt,
+    pub manifest: Option<ManifestProof>,
 }
 
 #[cfg(feature = "alloc")]
@@ -834,6 +1043,11 @@ impl DisputeArgs {
                 out.extend_from_slice(&projection.encode());
                 write_path(&mut out, path);
             }
+        }
+        if let Some(m) = &self.manifest {
+            out.push(1);
+            out.extend_from_slice(&m.entry.encode());
+            write_path(&mut out, &m.path);
         }
         out
     }
@@ -883,7 +1097,15 @@ impl DisputeArgs {
                 path: to_vec(path_bytes),
             },
         };
-        Some(Self { source, receipt })
+        let manifest = borrowed.manifest.map(|m| ManifestProof {
+            entry: m.entry,
+            path: to_vec(m.path_bytes),
+        });
+        Some(Self {
+            source,
+            receipt,
+            manifest,
+        })
     }
 }
 
@@ -1149,5 +1371,70 @@ mod tests {
                 Some(root)
             );
         }
+    }
+
+    #[test]
+    fn model_manifest_401_matrices_verifies_in_9_siblings_and_rejects_tamper() {
+        let entries: Vec<ManifestEntry> = (0..401u32)
+            .map(|i| ManifestEntry {
+                matrix_idx: i,
+                dim_k: COURT_WIDTHS[(i as usize) % COURT_WIDTHS.len()],
+                dim_n: if i % 2 == 0 { 5120 } else { 17408 },
+                matrix_ptq1_root: sha256(&[b"mat", &i.to_le_bytes()]),
+            })
+            .collect();
+        for at in [0usize, 1, 137, 400] {
+            let (root, path) = manifest_tree(sha256, &entries, at).unwrap();
+            assert_eq!(path.len(), 9); // 288 B for 401-matrix 27B LLM!
+            let path_bytes: Vec<u8> = path.iter().flat_map(|s| s.iter().copied()).collect();
+            assert_eq!(
+                manifest_root_from_path_bytes(sha256, 401, &entries[at], &path_bytes),
+                Some(root)
+            );
+            assert_eq!(
+                manifest_root_from_path(sha256, 401, &entries[at], &path),
+                Some(root)
+            );
+            let mut tampered = entries[at];
+            tampered.dim_k = 17408 ^ tampered.dim_k;
+            assert_ne!(
+                manifest_root_from_path_bytes(sha256, 401, &tampered, &path_bytes),
+                Some(root)
+            );
+            // Wrong depth or out-of-bounds matrix_idx rejected.
+            assert_eq!(
+                manifest_root_from_path_bytes(sha256, 401, &entries[at], &path_bytes[..32 * 8]),
+                None
+            );
+            let mut oob = entries[at];
+            oob.matrix_idx = 401;
+            assert_eq!(
+                manifest_root_from_path_bytes(sha256, 401, &oob, &path_bytes),
+                None
+            );
+        }
+
+        // Round-trip DisputeArgs with ManifestProof.
+        let (_, path) = manifest_tree(sha256, &entries, 137).unwrap();
+        let args = DisputeArgs {
+            source: ReceiptSource::Attested { seq: 5 },
+            receipt: DisputedReceipt::Flat {
+                projection: Projection {
+                    model_id: 1,
+                    m: 1,
+                    n: 17408,
+                    prompt_root: [0x11; 32],
+                    response_root: [0x22; 32],
+                },
+                fee: 1_000,
+                aux_tag: manifest_aux_tag(sha256, 137),
+            },
+            manifest: Some(ManifestProof {
+                entry: entries[137],
+                path,
+            }),
+        };
+        let encoded = args.encode();
+        assert_eq!(DisputeArgs::decode(&encoded[1..]), Some(args));
     }
 }

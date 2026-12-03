@@ -23,6 +23,7 @@ dreggference-wire = { path = "../dreggference-wire", features = ["std"] }
 dsig-field = { git = "https://github.com/emberian/dsig-v2.git", rev = "05a72ca22fec8dc8cce0f76767c6d46c85bd5f68" }
 ed25519-dalek = "2.2"
 hfhss-wire = { git = "https://github.com/emberian/hfhss.git", rev = "7cec26f322d55233bb522f8cbc5f7a27b69e037c" }
+libc = "0.2"
 litesvm = "0.18.3"
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1.0", features = ["derive"] }

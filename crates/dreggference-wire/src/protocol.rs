@@ -53,6 +53,8 @@ pub const BPS_DENOM: u64 = 10_000;
 pub const MAX_ROYALTY_BPS: u16 = 2_500;
 pub const MAX_ACTIVE_OPERATORS: usize = 64;
 pub const MAX_CLEAN_EPOCHS: u64 = 15;
+pub const MAX_MANIFEST_MATRICES: u32 = 512;
+pub const MAX_MANIFEST_DEPTH: usize = 9;
 
 pub const COLUMN_BOND_LAMPORTS: u64 = 10_000_000;
 pub const COLUMN_REVIEW_SLOTS: u64 = 1_500;
@@ -422,11 +424,14 @@ impl OperatorRegistry {
 pub struct ModelRecord {
     pub model_id: u64,
     pub registrar: [u8; 32],
+    /// For `num_layers == 1`: single-matrix `PTQ1_0` tile Merkle root.
+    /// For `num_layers > 1`: `ModelManifest` Merkle root over `ManifestEntry` leaves (`1..=512`).
     pub ptq1_merkle_root: [u8; 32],
     pub dim_m: u32,
     pub dim_k: u32,
     pub dim_n: u32,
     pub dim_r: u32,
+    pub num_layers: u32,
     pub block_admissible_flag: u8,
     pub creator_royalty_pubkey: [u8; 32],
     pub royalty_bps: u16,
@@ -434,7 +439,11 @@ pub struct ModelRecord {
 }
 
 impl ModelRecord {
-    pub const LEN: usize = 8 + 8 + 32 * 3 + 4 * 4 + 1 + 2 + 1;
+    pub const LEN: usize = 8 + 8 + 32 * 3 + 4 * 5 + 1 + 2 + 1;
+
+    pub const fn is_manifest(&self) -> bool {
+        self.num_layers > 1
+    }
 
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
         if dst.len() < Self::LEN {
@@ -449,6 +458,7 @@ impl ModelRecord {
         write_u32(dst, &mut o, self.dim_k);
         write_u32(dst, &mut o, self.dim_n);
         write_u32(dst, &mut o, self.dim_r);
+        write_u32(dst, &mut o, self.num_layers);
         dst[o] = self.block_admissible_flag;
         o += 1;
         write_bytes(dst, &mut o, &self.creator_royalty_pubkey);
@@ -469,6 +479,7 @@ impl ModelRecord {
         let dim_k = read_u32(src, &mut o);
         let dim_n = read_u32(src, &mut o);
         let dim_r = read_u32(src, &mut o);
+        let num_layers = read_u32(src, &mut o);
         let block_admissible_flag = src[o];
         o += 1;
         let creator_royalty_pubkey = read_32(src, &mut o);
@@ -482,6 +493,7 @@ impl ModelRecord {
             dim_k,
             dim_n,
             dim_r,
+            num_layers,
             block_admissible_flag,
             creator_royalty_pubkey,
             royalty_bps,
@@ -631,13 +643,14 @@ pub struct RegisterModelArgs {
     pub dim_k: u32,
     pub dim_n: u32,
     pub dim_r: u32,
+    pub num_layers: u32,
     pub block_admissible_flag: u8,
     pub creator_royalty_pubkey: [u8; 32],
     pub royalty_bps: u16,
 }
 
 impl RegisterModelArgs {
-    pub const BODY_LEN: usize = 8 + 32 + 4 * 4 + 1 + 32 + 2;
+    pub const BODY_LEN: usize = 8 + 32 + 4 * 5 + 1 + 32 + 2;
 
     pub fn encode_bytes(&self) -> [u8; 1 + Self::BODY_LEN] {
         let mut out = [0u8; 1 + Self::BODY_LEN];
@@ -649,6 +662,7 @@ impl RegisterModelArgs {
         write_u32(&mut out, &mut o, self.dim_k);
         write_u32(&mut out, &mut o, self.dim_n);
         write_u32(&mut out, &mut o, self.dim_r);
+        write_u32(&mut out, &mut o, self.num_layers);
         out[o] = self.block_admissible_flag;
         o += 1;
         write_bytes(&mut out, &mut o, &self.creator_royalty_pubkey);
@@ -667,6 +681,7 @@ impl RegisterModelArgs {
         let dim_k = read_u32(body, &mut o);
         let dim_n = read_u32(body, &mut o);
         let dim_r = read_u32(body, &mut o);
+        let num_layers = read_u32(body, &mut o);
         let block_admissible_flag = body[o];
         o += 1;
         let creator_royalty_pubkey = read_32(body, &mut o);
@@ -678,6 +693,7 @@ impl RegisterModelArgs {
             dim_k,
             dim_n,
             dim_r,
+            num_layers,
             block_admissible_flag,
             creator_royalty_pubkey,
             royalty_bps,

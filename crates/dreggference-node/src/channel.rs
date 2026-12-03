@@ -22,9 +22,10 @@ use thiserror::Error;
 
 use crate::inference::{
     build_merkle_tree, compute_output_merkle_root, merkle_path_bytes, ptj1_dot_q5,
-    sha256_matrix_node, sha256_parts, InferenceError, StageSettledVerifier, PTJ1_OUTPUT_DOMAIN,
-    PTJ1_ROW_DOMAIN,
+    sha256_matrix_node, sha256_parts, stream_mask_digest, InferenceError,
+    SerializablePackingSketch, StageSettledVerifier, PTJ1_OUTPUT_DOMAIN, PTJ1_ROW_DOMAIN,
 };
+use dark_pouw::stream_reinspire::{KskUpload, StreamLayerParams, StreamMaskPublic};
 
 const GROUP: usize = 128;
 const BLOCK: usize = 28;
@@ -41,6 +42,8 @@ pub enum ChannelSessionError {
     FeeTooHigh { fee: u64, max: u64 },
     #[error("row {} failed the Settled check", .0.row)]
     Unsettled(Box<Evidence>),
+    #[error("compact b*-only pre-decrypt check failed on row {row}; challenge /evidence/row")]
+    CompactCheckFailed { row: u32 },
     #[error("state signer refused: {0}")]
     Signer(String),
     #[error("the previous response has not been paid for")]
@@ -260,6 +263,7 @@ pub struct Evidence {
     pub channel: [u8; 32],
     pub seq: u64,
     pub receipt: DisputedReceipt,
+    pub manifest: Option<dreggference_wire::channel::ManifestProof>,
     pub attestation: [u8; 64],
     pub row: u32,
     pub row_b: Vec<u8>,
@@ -287,6 +291,7 @@ impl Evidence {
         let dispute = DisputeArgs {
             source: ReceiptSource::Attested { seq: self.seq },
             receipt: self.receipt.clone(),
+            manifest: self.manifest.clone(),
         };
         EvidenceWire {
             channel_hex: hex_encode(&self.channel),
@@ -325,6 +330,7 @@ impl Evidence {
             channel,
             seq: w.seq,
             receipt: dispute.receipt,
+            manifest: dispute.manifest,
             attestation,
             row: w.row,
             row_b,
@@ -369,6 +375,7 @@ impl Evidence {
             channel,
             seq,
             receipt,
+            manifest: None,
             attestation,
             row: row as u32,
             row_b: b_i40[row * width..(row + 1) * width].to_vec(),
@@ -593,6 +600,91 @@ impl<S: StateSigner> UserChannel<S> {
             user_signature,
         })
     }
+
+    /// Check worker attestation, `prompt_root`, `mask_digest`, and **`b*`-only** Torus Freivalds
+    /// (`0 B` of `Y_q5`/`Z_wrap` on the wire!) strictly BEFORE decrypting or signing payment.
+    ///
+    /// On failure, returns `Err(ChannelSessionError::CompactCheckFailed { row })` with zero payment
+    /// signed so the caller immediately challenges `/evidence/row` and forwards `Evidence` to a Watcher.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_b_star_only(
+        &mut self,
+        b_i40: &[u8],
+        lp: &StreamLayerParams,
+        mask: &StreamMaskPublic,
+        sketch: &SerializablePackingSketch,
+        ksk: &[KskUpload],
+        response: &AttestedResponse,
+        b_star: &[u64],
+    ) -> Result<Acknowledgement, ChannelSessionError> {
+        let p = &response.projection;
+        let leaf = dreggference_wire::channel::flat_receipt_leaf(
+            sha256,
+            p,
+            response.fee,
+            &response.aux_tag,
+        );
+        let message = attest_message(&self.channel, response.seq, &leaf);
+        verify(&self.worker, &message, &response.attestation)
+            .ok_or(ChannelSessionError::BadAttestation)?;
+        let m = p.m as usize;
+        let n = lp.n_cols;
+        let blocks = lp.blocks();
+        let ring_n = lp.params.n;
+        if response.seq != self.next_seq()
+            || p.model_id != self.model_id
+            || p.n as usize != n
+            || m == 0
+            || ksk.len() != m
+            || b_i40.len() != m * 5 * lp.k
+            || b_star.len() != m * blocks * ring_n
+            || rows_root(b_i40, m) != Some(p.prompt_root)
+            || mask.a1.len() != blocks
+            || mask.a2.len() != blocks
+            || stream_mask_digest(&lp.params, &lp.seed, lp.layer, &lp.w_digest, mask)
+                != lp.mask_digest
+        {
+            return Err(ChannelSessionError::WrongStatement);
+        }
+        if response.fee > self.max_fee {
+            return Err(ChannelSessionError::FeeTooHigh {
+                fee: response.fee,
+                max: self.max_fee,
+            });
+        }
+        for r in 0..m {
+            if !sketch.check_row_b_star_only(
+                lp,
+                &b_i40[r * 5 * lp.k..(r + 1) * 5 * lp.k],
+                &b_star[r * blocks * ring_n..(r + 1) * blocks * ring_n],
+                &ksk[r],
+            ) {
+                return Err(ChannelSessionError::CompactCheckFailed { row: r as u32 });
+            }
+        }
+        let mut mmr = self.mmr.clone();
+        mmr.push(sha256, &leaf);
+        let state = ChannelState {
+            seq: response.seq,
+            cum_fee: self
+                .last
+                .cum_fee
+                .checked_add(response.fee)
+                .ok_or(ChannelSessionError::WrongStatement)?,
+            settled_mmr_root: mmr.root(sha256),
+            receipt_leaf: leaf,
+        };
+        let user_signature = self
+            .signer
+            .sign_state(&self.channel, &state, response.fee)
+            .map_err(ChannelSessionError::Signer)?;
+        self.mmr = mmr;
+        self.last = state;
+        Ok(Acknowledgement {
+            state,
+            user_signature,
+        })
+    }
 }
 
 fn verify(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Option<()> {
@@ -651,6 +743,20 @@ impl WorkerChannel {
         n_cols: usize,
         fee: u64,
     ) -> Result<AttestedResponse, ChannelSessionError> {
+        self.attest_with_aux(seq, b_i40, y_q5, z_wrap, n_cols, fee, [0; 32])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attest_with_aux(
+        &mut self,
+        seq: u64,
+        b_i40: &[u8],
+        y_q5: Vec<u64>,
+        z_wrap: Vec<i64>,
+        n_cols: usize,
+        fee: u64,
+        aux_tag: [u8; 32],
+    ) -> Result<AttestedResponse, ChannelSessionError> {
         if self.owed.is_some() {
             return Err(ChannelSessionError::AwaitingPayment);
         }
@@ -673,7 +779,6 @@ impl WorkerChannel {
             prompt_root: rows_root(b_i40, m).ok_or(ChannelSessionError::WrongStatement)?,
             response_root: compute_output_merkle_root(&y_q5, n_cols),
         };
-        let aux_tag = [0; 32];
         let leaf =
             dreggference_wire::channel::flat_receipt_leaf(sha256, &projection, fee, &aux_tag);
         let attestation = self
@@ -861,6 +966,7 @@ impl ColumnWatcher {
             dispute: DisputeArgs {
                 source: ReceiptSource::Attested { seq: evidence.seq },
                 receipt: evidence.receipt.clone(),
+                manifest: evidence.manifest.clone(),
             },
             attest_message: message.to_vec(),
             attestation: evidence.attestation,
