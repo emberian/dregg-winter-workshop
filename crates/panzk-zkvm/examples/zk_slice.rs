@@ -7,8 +7,10 @@
 
 use std::time::{Duration, Instant};
 
+use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::sha256;
+use dsig_spine::zk::ZkOpening;
 use panzk_zkvm::{Backend, Message, Statement, System};
 
 fn median(mut v: Vec<Duration>) -> Duration {
@@ -38,26 +40,45 @@ fn main() {
     println!("plain XOR-AND: table 2^{} bits, prove {:?}, verify {:?}, proof {size} B", plain.layout().bit_vars(), median(prove), median(verify));
 
     let zk = System::embedded_zk(k).expect("artifacts");
-    let (mut prove, mut verify, mut table, mut parts) = (Vec::new(), Vec::new(), Vec::new(), (0, [0; 5]));
-    for i in 0..runs {
-        let start = Instant::now();
-        let words = zk.zk_table(&stmt, &msg, &mut XofRng::from_seed([i as u8; 32])).expect("table");
-        table.push(start.elapsed());
-        let p = zk.zk_prove_table(&stmt, &words, &mut XofRng::from_seed([100 + i as u8; 32])).expect("prove");
-        prove.push(start.elapsed());
-        let start = Instant::now();
-        zk.zk_verify(&stmt, &p).expect("verify");
-        verify.push(start.elapsed());
-        parts = p.byte_len();
+    for (label, profile) in [
+        ("Everyday80 (default)", BinZkProfile::Everyday80),
+        ("Standard128 (QROM-128)", BinZkProfile::Standard128),
+    ] {
+        let (mut prove, mut verify, mut table, mut parts) = (Vec::new(), Vec::new(), Vec::new(), (0, [0; 5]));
+        for i in 0..runs {
+            let start = Instant::now();
+            let words = zk.zk_table(&stmt, &msg, &mut XofRng::from_seed([i as u8; 32])).expect("table");
+            table.push(start.elapsed());
+            let p = zk
+                .zk_prove_table_with_profile(&stmt, &words, profile, &mut XofRng::from_seed([100 + i as u8; 32]))
+                .expect("prove");
+            prove.push(start.elapsed());
+            let start = Instant::now();
+            zk.zk_verify_with_profile(&stmt, profile, &p).expect("verify");
+            verify.push(start.elapsed());
+            if i == 0 {
+                let encoded = p.opening.to_bytes();
+                assert_eq!(encoded.len(), p.opening.byte_len());
+                let decoded = ZkOpening::from_bytes(&encoded).expect("ZkOpening roundtrip");
+                assert_eq!(decoded, p.opening);
+                let other = match profile {
+                    BinZkProfile::Everyday80 => BinZkProfile::Standard128,
+                    BinZkProfile::Standard128 => BinZkProfile::Everyday80,
+                };
+                assert!(zk.zk_verify_with_profile(&stmt, other, &p).is_err(), "profile mismatch must reject");
+            }
+            parts = p.byte_len();
+        }
+        let (total, [opening, prog, sha, ram, wiring]) = parts;
+        println!(
+            "zero knowledge [{label}]: table 2^{} bits (data half), prove {:?} (table {:?} of it), verify {:?}, proof {total} B ({:.2} KiB) = opening {opening} + prog {prog} + sha {sha} + ram {ram} + wiring {wiring}",
+            zk.layout().bit_vars(),
+            median(prove),
+            median(table),
+            median(verify),
+            total as f64 / 1024.0
+        );
     }
-    let (total, [opening, prog, sha, ram, wiring]) = parts;
-    println!(
-        "zero knowledge: table 2^{} bits (data half), prove {:?} (table {:?} of it), verify {:?}, proof {total} B = opening {opening} + prog {prog} + sha {sha} + ram {ram} + wiring {wiring}",
-        zk.layout().bit_vars(),
-        median(prove),
-        median(table),
-        median(verify)
-    );
     for s in zk.layout().segments() {
         println!("  segment {:<10} 2^{}", s.name, s.vars);
     }

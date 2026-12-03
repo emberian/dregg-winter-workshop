@@ -1,53 +1,513 @@
 //! Zero-knowledge WebAuthn passkey proof system composing:
 //!
-//! 1. **Binary half ([`VoleSystem`]):** VOLE-in-the-head (`panzk-voleith`) over the lowered
-//!    Pancake glue, three SHA-256 compressions, and the `clientDataJSON` automaton for any valid
-//!    WebAuthn origin and `cdj_len` (`1 <= prefix_len < cdj_len <= 256`).
-//! 2. **Prime-field half ([`EcdsaLinkedCircuit`]):** Hiding WHIR PIOP (`p256_ecdsa_a_linked`)
-//!    proving FIPS 186-5 P-256 ECDSA verification over committed `(qx, qy, e)` together with the
-//!    3-repetition `GF(2^128)` Frigo–shelat MAC link in ONE hiding WHIR opening.
-//! 3. **Interface-only MAC link (`768` bits):** Only the interface bits `X = (qx, qy, e)` cross
-//!    between the binary and prime-field proofs (never P-256's `1.88M` internal `F_p` witness
-//!    cells). Both halves commit `X` and the same fresh random 384-bit mask `b = [u128; 3]`, the
-//!    P-256 proof absorbs the VOLE commitment before squeezing its Phase-2 challenge `c`, both
-//!    halves derive the exact same 3×6 `GF(2^128)` challenges `a` via 400-bit `TurboSHAKE256`
-//!    (`panzk-passkey/mac/v2`), and both halves check the exact same revealed one-time-padded
-//!    MACs `m_r = sum_j a_{r,j} X_j + b_r`.
-//!
-//! The interface masks have joint HVZK in `MacLink.lean`. The twin-signature regression
-//! exercises commitment replay against both valid witnesses.
+//! 1. **Native `Circle-P256` half ([`CircleEcdsaLinked`]):** Native Circle-BaseFold + depth-9
+//!    Zero-Knowledge Quad-GKR + multiplicative `GF(2^128)` `MacLink` directly over `C(F_{p_256})`
+//!    (`v_2(p_256 + 1) = 96`, zero `Fp61` limb emulation, zero heuristic-FS `Ring71Tail`, `< 8 MB`
+//!    RSS).
+//! 2. **Binary half (Unified `GF(2^64)` Binary Spine — default — OR `panzk-voleith`):**
+//!    * **Default ([`ZkSpinePasskeyProof`]):** Unified `GF(2^64)` `ZK-Ligero` + Frigo–shelat
+//!      Trace Bit-Packing (`ZkSpineProver`) running `XorAndZkCo` (lowered Pancake glue, three
+//!      SHA-256 compressions, and the `clientDataJSON` DFA) plus one batched linear coprocessor
+//!      checking all fixed statement bits, output claims, and 384 `GF(2^128)` `MacLink` forms.
+//!    * **VOLEitH mode ([`ZkPasskeyProof`]):** `panzk-voleith` (`everyday_80`, `qrom_s` at
+//!      `tau = 22`, or `faest_128s`) linked to `CircleEcdsaLinked`.
+//! 3. **Two security tiers (default: [`PasskeyProfile::Everyday80`]):**
+//!    * [`PasskeyProfile::Everyday80`]: `>= 80`-bit QROM (`t = 2^40`) & `>= 128`-bit classical ROM.
+//!    * [`PasskeyProfile::Standard128`]: `128`-bit `[CDHZ25]` QROM at `t = 2^64` (400-bit Merkle).
 
+use std::collections::BTreeMap;
+
+use dsig_binfield::poly::eq_table;
+use dsig_binfield::zk_sumcheck::{self, Char2Mask, MaskQueries, RoundOracle, ZkSumcheckProof};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, BinZkProfile};
+use dsig_circle_p256::{CircleEcdsaLinked, CircleLinkedProof, CircleP256Profile};
 use dsig_field::rng::XofRng;
-use dsig_piop::ZkPiopProof;
-use dsig_realcrypto::p256_link::{EcdsaLinkedCircuit, link_bytes};
 use dsig_realcrypto::sha256::sha256;
+use dsig_spine::layout::Layout;
+use dsig_spine::zk::{
+    Blinding, ZkBits, ZkClaim, ZkCoProver, ZkCoVerifier, ZkOpening, ZkProved, ZkSpineProver,
+    ZkSpineVerifier,
+};
+use panzk_xorand::zk::{XorAndZkCo, XorAndZkProof};
+use panzk_xorand::{Circuit, Lin};
 use zeroize::Zeroizing;
 
 use crate::mac;
-use crate::statement::{AUTH_DATA_LEN, Assertion, COSE_KEY_LEN, Statement};
-use crate::statement::{COSE_CONSTANTS, COSE_X, COSE_Y};
-use crate::PasskeyError;
+use crate::statement::{AUTH_DATA_LEN, Assertion, COSE_CONSTANTS, COSE_KEY_LEN, COSE_X, COSE_Y, Statement};
 use crate::vole::VoleSystem;
+use crate::PasskeyError;
 
-// Compile-time check that both sides of the MAC link run the exact same repetition count.
-const _: () = assert!(EcdsaLinkedCircuit::REPS == mac::REPS);
+const _: () = assert!(dsig_circle_p256::mac_link::REPS == mac::REPS);
 
-/// Effective link-round RBR security in bits: minimum of the 3-repetition `GF(2^128)` MAC algebraic
-/// bound (`128 * REPS = 384`) and the P-256 Phase-2 `Ext5` challenge domain
-/// (`floor(log2((2^61 - 2^54 + 1)^5)) = 304`). Both exceed the `265`-bit QROM per-round floor.
-pub const LINK_RBR_BITS: usize = if 128 * mac::REPS < 304 { 128 * mac::REPS } else { 304 };
+/// Effective link-round RBR security in bits: `128 * 3 = 384` (exceeding `265`-bit QROM-128 floor)
+/// with 320-bit (`40 B`) joint `link_challenge` entropy (`min(384, 320) = 320`).
+pub const LINK_RBR_BITS: usize = 320;
 
-/// A composed zero-knowledge WebAuthn passkey proof.
+const SPINE_PASSKEY_PROTOCOL: &[u8] = b"panzk-passkey/spine-circle/v1";
+const SPINE_PASSKEY_WIRE_MAGIC: &[u8; 4] = b"ZKP2";
+const VOLE_PASSKEY_WIRE_MAGIC: &[u8; 4] = b"ZKV2";
+const LINEAR_CO_LABEL: &[u8] = b"panzk-passkey/linear-mac/v1";
+const LINEAR_CO_ROUND: &[u8] = b"panzk-passkey/linear-mac/round";
+const LINEAR_CO_VALUE: &[u8] = b"panzk-passkey/linear-mac/value";
+
+/// First-class security tier for WebAuthn passkey proofs (`Everyday80` default + `Standard128` QROM-128).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PasskeyProfile {
+    /// Default shipping profile: `>= 80`-bit QROM (`t = 2^40`) and `>= 128`-bit classical ROM.
+    #[default]
+    Everyday80,
+    /// Reference `128`-bit `[CDHZ25]` QROM at `t = 2^64` (400-bit TurboSHAKE256 Merkle).
+    Standard128,
+}
+
+impl PasskeyProfile {
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Everyday80 => 0,
+            Self::Standard128 => 1,
+        }
+    }
+
+    pub const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Everyday80),
+            1 => Some(Self::Standard128),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Everyday80 => "everyday-80",
+            Self::Standard128 => "standard-128",
+        }
+    }
+
+    pub const fn bin_profile(self) -> BinZkProfile {
+        match self {
+            Self::Everyday80 => BinZkProfile::Everyday80,
+            Self::Standard128 => BinZkProfile::Standard128,
+        }
+    }
+
+    pub const fn circle_profile(self) -> CircleP256Profile {
+        match self {
+            Self::Everyday80 => CircleP256Profile::Everyday80,
+            Self::Standard128 => CircleP256Profile::Standard128,
+        }
+    }
+
+    /// Map a `panzk-voleith` parameter set to the matching native `Circle-P256` profile.
+    pub const fn circle_profile_for_vole(params: &panzk_voleith::Params) -> CircleP256Profile {
+        match params.level {
+            panzk_voleith::Level::Qrom => CircleP256Profile::Standard128,
+            panzk_voleith::Level::Everyday80 | panzk_voleith::Level::Classical => {
+                CircleP256Profile::Everyday80
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Unified Binary-Spine Linear + MacLink Coprocessor (`PasskeyLinearCo`)
+// ------------------------------------------------------------------------------------------------
+
+struct LinearProdOracle {
+    w: Vec<BinExt>,
+    m: Vec<BinExt>,
+}
+
+impl RoundOracle for LinearProdOracle {
+    fn round_evals(&mut self, degree: usize) -> Vec<BinExt> {
+        debug_assert_eq!(degree, 2);
+        let mut c0 = BinExt::ZERO;
+        let mut c1 = BinExt::ZERO;
+        let mut c2 = BinExt::ZERO;
+        for (wp, mp) in self.w.chunks_exact(2).zip(self.m.chunks_exact(2)) {
+            let (w0, w1) = (wp[0], wp[1]);
+            let (m0, m1) = (mp[0], mp[1]);
+            c0 ^= w0 * m0;
+            c1 ^= w1 * m1;
+            let dw = w0 ^ w1;
+            let dm = m0 ^ m1;
+            c2 ^= dw * dm;
+        }
+        let x2 = <BinExt as dsig_field::Field>::domain_node(2);
+        let p2 = c0 ^ ((c0 ^ c1 ^ c2) * x2) ^ (c2 * x2.square());
+        vec![c0, c1, p2]
+    }
+
+    fn bind(&mut self, r: BinExt) {
+        self.w = self.w.chunks_exact(2).map(|p| p[0] ^ r * (p[0] ^ p[1])).collect();
+        self.m = self.m.chunks_exact(2).map(|p| p[0] ^ r * (p[0] ^ p[1])).collect();
+    }
+}
+
+/// Checks arbitrary public `GF(2)` linear equations `L_i(w) = target_i` (combining fixed statement
+/// bits, output claims, and the 384 `GF(2^128)` `MacLink` forms) in ONE masked degree-2 sumcheck.
+struct PasskeyLinearCo {
+    /// Table bit positions of `(wire_pos, bit_value)` constants.
+    fixed: Vec<(usize, bool)>,
+    /// General `GF(2)` linear forms `(table_positions, const_rhs)` where `XOR_{p in pos} m[p] == rhs`.
+    forms: Vec<(Vec<usize>, bool)>,
+    /// Joint 40-byte `link_challenge` absorbed into the transcript before drawing batch weights.
+    link_challenge: [u8; 40],
+    /// Revealed MAC tags absorbed into the transcript before drawing batch weights.
+    macs: [u128; mac::REPS],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasskeyLinearProof {
+    pub sumcheck: ZkSumcheckProof,
+    pub value: BinExt,
+}
+
+impl PasskeyLinearProof {
+    pub fn byte_len(&self) -> usize {
+        self.sumcheck.to_bytes().len() + BIN_EXT_BYTES
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let sc = self.sumcheck.to_bytes();
+        let mut out = Vec::with_capacity(4 + sc.len() + BIN_EXT_BYTES);
+        out.extend_from_slice(&(sc.len() as u32).to_le_bytes());
+        out.extend_from_slice(&sc);
+        out.extend_from_slice(&self.value.to_bytes());
+        out
+    }
+
+    pub fn from_bytes(input: &mut &[u8]) -> Option<Self> {
+        if input.len() < 4 {
+            return None;
+        }
+        let sc_len = u32::from_le_bytes(input[..4].try_into().ok()?) as usize;
+        *input = &input[4..];
+        if input.len() < sc_len + BIN_EXT_BYTES {
+            return None;
+        }
+        let sumcheck = ZkSumcheckProof::from_bytes(&input[..sc_len])?;
+        *input = &input[sc_len..];
+        let val_bytes: [u8; BIN_EXT_BYTES] = input[..BIN_EXT_BYTES].try_into().ok()?;
+        *input = &input[BIN_EXT_BYTES..];
+        Some(Self { sumcheck, value: BinExt::from_bytes(&val_bytes) })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinearCoError {
+    Shape,
+    Final,
+}
+
+impl PasskeyLinearCo {
+    fn vars(layout: &Layout) -> usize {
+        layout.bit_vars() + 1
+    }
+
+    fn mask_shape(layout: &Layout) -> Vec<Vec<usize>> {
+        vec![vec![2; Self::vars(layout)]]
+    }
+
+    /// Accumulate sparse per-position weights `pos -> BinExt` and target scalar from transcript.
+    fn sparse_weights(&self, t: &mut BinTranscript) -> (BTreeMap<usize, BinExt>, BinExt) {
+        t.absorb(LINEAR_CO_LABEL, &self.link_challenge);
+        for &m in &self.macs {
+            t.absorb(LINEAR_CO_LABEL, &m.to_le_bytes());
+        }
+        let total_eqs = self.fixed.len() + self.forms.len();
+        let e = t.challenge_exts(total_eqs);
+        let mut pos_w: BTreeMap<usize, BinExt> = BTreeMap::new();
+        let mut target = BinExt::ZERO;
+        for (i, &(pos, rhs)) in self.fixed.iter().enumerate() {
+            let ei = e[i];
+            *pos_w.entry(pos).or_insert(BinExt::ZERO) ^= ei;
+            if rhs {
+                target ^= ei;
+            }
+        }
+        let off = self.fixed.len();
+        for (j, (positions, rhs)) in self.forms.iter().enumerate() {
+            let ej = e[off + j];
+            for &pos in positions {
+                *pos_w.entry(pos).or_insert(BinExt::ZERO) ^= ej;
+            }
+            if *rhs {
+                target ^= ej;
+            }
+        }
+        (pos_w, target)
+    }
+}
+
+impl ZkCoProver for PasskeyLinearCo {
+    type Proof = PasskeyLinearProof;
+    type Error = LinearCoError;
+
+    fn mask_degrees(&self, layout: &Layout) -> Vec<Vec<usize>> {
+        Self::mask_shape(layout)
+    }
+
+    fn prove_zk(
+        &self,
+        table: &ZkBits<'_>,
+        masks: &[Char2Mask],
+        _rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<ZkProved<Self::Proof>, Self::Error> {
+        let n = Self::vars(table.layout);
+        let [mask] = masks else { return Err(LinearCoError::Shape) };
+        let (pos_w, target) = self.sparse_weights(t);
+
+        let len = 1usize << n;
+        let mut w = vec![BinExt::ZERO; len];
+        for (&pos, &wt) in &pos_w {
+            if pos >= (1usize << table.layout.bit_vars()) {
+                return Err(LinearCoError::Shape);
+            }
+            w[pos] = wt;
+        }
+        let m: Vec<BinExt> = (0..len).map(|x| BinExt::from_bit(table.bit(x))).collect();
+        let mut oracle = LinearProdOracle { w, m };
+        let (sumcheck, rho) = zk_sumcheck::prove(target, &mut oracle, &vec![2; n], mask, LINEAR_CO_ROUND, t);
+        let value = oracle.m[0];
+        t.absorb_ext(LINEAR_CO_VALUE, &[value]);
+        let queries = vec![MaskQueries { point: rho.clone(), evals: sumcheck.mask_evals.clone() }];
+        let claim = ZkClaim { point: rho, value, blind: Blinding::Table };
+        Ok((PasskeyLinearProof { sumcheck, value }, vec![claim], queries))
+    }
+}
+
+impl ZkCoVerifier for PasskeyLinearCo {
+    type Proof = PasskeyLinearProof;
+    type Error = LinearCoError;
+
+    fn mask_degrees(&self, layout: &Layout) -> Vec<Vec<usize>> {
+        Self::mask_shape(layout)
+    }
+
+    fn verify_zk(
+        &self,
+        layout: &Layout,
+        proof: &Self::Proof,
+        t: &mut BinTranscript,
+    ) -> Result<(Vec<ZkClaim>, Vec<MaskQueries>), Self::Error> {
+        let n = Self::vars(layout);
+        let (pos_w, target) = self.sparse_weights(t);
+        let (rho, f_final, q) =
+            zk_sumcheck::verify(target, &proof.sumcheck, &vec![2; n], LINEAR_CO_ROUND, t)
+                .ok_or(LinearCoError::Shape)?;
+        t.absorb_ext(LINEAR_CO_VALUE, &[proof.value]);
+
+        // Evaluate `W~(rho)` in `O(|pos_w|)` using factored `eq_table` (`<= 1,600` distinct positions!).
+        let h = n / 2;
+        let (lo, hi) = (eq_table(&rho[..h]), eq_table(&rho[h..]));
+        let lo_mask = (1usize << h) - 1;
+        let mut w_eval = BinExt::ZERO;
+        for (&pos, &wt) in &pos_w {
+            if pos >= (1usize << layout.bit_vars()) {
+                return Err(LinearCoError::Shape);
+            }
+            w_eval ^= wt * (lo[pos & lo_mask] * hi[pos >> h]);
+        }
+        if f_final != w_eval * proof.value {
+            return Err(LinearCoError::Final);
+        }
+        let claim = ZkClaim { point: rho, value: proof.value, blind: Blinding::Table };
+        Ok((vec![claim], vec![q]))
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Helpers for `XorAndZkProof` wire encoding
+// ------------------------------------------------------------------------------------------------
+
+fn write_xorand_zk_proof(p: &XorAndZkProof, out: &mut Vec<u8>) {
+    let ob = p.outer.to_bytes();
+    let ib = p.inner.to_bytes();
+    out.extend_from_slice(&(ob.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ob);
+    for f in &p.finals {
+        out.extend_from_slice(&f.to_bytes());
+    }
+    out.extend_from_slice(&(ib.len() as u32).to_le_bytes());
+    out.extend_from_slice(&ib);
+    out.extend_from_slice(&p.value.to_bytes());
+}
+
+fn read_xorand_zk_proof(input: &mut &[u8]) -> Option<XorAndZkProof> {
+    if input.len() < 4 {
+        return None;
+    }
+    let ob_len = u32::from_le_bytes(input[..4].try_into().ok()?) as usize;
+    *input = &input[4..];
+    if input.len() < ob_len + 3 * BIN_EXT_BYTES + 4 {
+        return None;
+    }
+    let outer = ZkSumcheckProof::from_bytes(&input[..ob_len])?;
+    *input = &input[ob_len..];
+    let mut finals = [BinExt::ZERO; 3];
+    for slot in &mut finals {
+        let arr: [u8; BIN_EXT_BYTES] = input[..BIN_EXT_BYTES].try_into().ok()?;
+        *slot = BinExt::from_bytes(&arr);
+        *input = &input[BIN_EXT_BYTES..];
+    }
+    let ib_len = u32::from_le_bytes(input[..4].try_into().ok()?) as usize;
+    *input = &input[4..];
+    if input.len() < ib_len + BIN_EXT_BYTES {
+        return None;
+    }
+    let inner = ZkSumcheckProof::from_bytes(&input[..ib_len])?;
+    *input = &input[ib_len..];
+    let arr: [u8; BIN_EXT_BYTES] = input[..BIN_EXT_BYTES].try_into().ok()?;
+    *input = &input[BIN_EXT_BYTES..];
+    let value = BinExt::from_bytes(&arr);
+    Some(XorAndZkProof { outer, finals, inner, value })
+}
+
+fn render_lin(l: &Lin) -> String {
+    let mut s = String::from(if l.c { "1" } else { "0" });
+    for &w in &l.ws {
+        s.push(' ');
+        s.push_str(&w.to_string());
+    }
+    s
+}
+
+/// Canonical length-framed statement bytes absorbed into Round 0 of the binary spine transcript.
+fn passkey_statement_bytes(stmt: &Statement) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128 + stmt.rp_id.len() + stmt.challenge.len() + stmt.origin.len());
+    out.extend_from_slice(b"panzk-passkey/statement/v1");
+    out.extend_from_slice(&stmt.base.to_le_bytes());
+    out.extend_from_slice(&(stmt.rp_id.len() as u64).to_le_bytes());
+    out.extend_from_slice(&stmt.rp_id);
+    out.extend_from_slice(&(stmt.challenge.len() as u64).to_le_bytes());
+    out.extend_from_slice(&stmt.challenge);
+    out.extend_from_slice(&(stmt.origin.len() as u64).to_le_bytes());
+    out.extend_from_slice(stmt.origin.as_bytes());
+    out.extend_from_slice(&stmt.stored_sign_count.to_le_bytes());
+    out.push(u8::from(stmt.require_uv));
+    out.extend_from_slice(&stmt.key_commitment);
+    out.extend_from_slice(&(stmt.cdj_len as u64).to_le_bytes());
+    out
+}
+
+// ------------------------------------------------------------------------------------------------
+// Default Composed Proof: Unified GF(2^64) Binary Spine + Native Circle-P256 (`ZkSpinePasskeyProof`)
+// ------------------------------------------------------------------------------------------------
+
+/// Default zero-knowledge WebAuthn passkey proof composing the unified `GF(2^64)` `ZK-Ligero`
+/// binary spine with native `Circle-P256` ECDSA + 3-rep `GF(2^128)` `MacLink`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZkSpinePasskeyProof {
+    pub profile: PasskeyProfile,
+    pub bin_rows: XorAndZkProof,
+    pub bin_linear: PasskeyLinearProof,
+    pub bin_opening: ZkOpening,
+    pub p256: CircleLinkedProof,
+    pub macs: [u128; mac::REPS],
+}
+
+/// Exact encoded byte breakdown of a [`ZkSpinePasskeyProof`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZkSpinePasskeySize {
+    pub bin_bytes: usize,
+    pub p256_bytes: usize,
+    pub mac_bytes: usize,
+    pub total_bytes: usize,
+}
+
+impl ZkSpinePasskeyProof {
+    pub fn size_breakdown(&self) -> ZkSpinePasskeySize {
+        let mut bin_buf = Vec::new();
+        write_xorand_zk_proof(&self.bin_rows, &mut bin_buf);
+        let lin_b = self.bin_linear.to_bytes();
+        let op_b = self.bin_opening.to_bytes();
+        let bin_bytes = bin_buf.len() + 4 + lin_b.len() + 4 + op_b.len();
+        let p256_bytes = self.p256.byte_len();
+        let mac_bytes = 16 * mac::REPS;
+        let total_bytes = 5 + bin_bytes + mac_bytes + 4 + p256_bytes;
+        ZkSpinePasskeySize { bin_bytes, p256_bytes, mac_bytes, total_bytes }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(SPINE_PASSKEY_WIRE_MAGIC);
+        out.push(self.profile.tag());
+        write_xorand_zk_proof(&self.bin_rows, &mut out);
+        let lin_b = self.bin_linear.to_bytes();
+        out.extend_from_slice(&(lin_b.len() as u32).to_le_bytes());
+        out.extend_from_slice(&lin_b);
+        let op_b = self.bin_opening.to_bytes();
+        out.extend_from_slice(&(op_b.len() as u32).to_le_bytes());
+        out.extend_from_slice(&op_b);
+        for &m in &self.macs {
+            out.extend_from_slice(&m.to_le_bytes());
+        }
+        let p256_b = self.p256.to_bytes();
+        out.extend_from_slice(&(p256_b.len() as u32).to_le_bytes());
+        out.extend_from_slice(&p256_b);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PasskeyError> {
+        let err = |msg: &str| PasskeyError::Rejected { coprocessor: "codec", reason: msg.into() };
+        if bytes.len() < 5 || &bytes[0..4] != SPINE_PASSKEY_WIRE_MAGIC {
+            return Err(err("invalid ZkSpinePasskeyProof magic"));
+        }
+        let profile = PasskeyProfile::from_tag(bytes[4]).ok_or_else(|| err("invalid PasskeyProfile tag"))?;
+        let mut rest = &bytes[5..];
+        let bin_rows = read_xorand_zk_proof(&mut rest).ok_or_else(|| err("invalid XorAndZkProof"))?;
+        if rest.len() < 4 {
+            return Err(err("truncated bin_linear length"));
+        }
+        let lin_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        rest = &rest[4..];
+        if rest.len() < lin_len + 4 {
+            return Err(err("truncated bin_linear"));
+        }
+        let mut lin_sl = &rest[..lin_len];
+        let bin_linear = PasskeyLinearProof::from_bytes(&mut lin_sl).ok_or_else(|| err("invalid bin_linear"))?;
+        if !lin_sl.is_empty() {
+            return Err(err("trailing bytes in bin_linear"));
+        }
+        rest = &rest[lin_len..];
+
+        let op_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        rest = &rest[4..];
+        if rest.len() < op_len + 16 * mac::REPS + 4 {
+            return Err(err("truncated bin_opening"));
+        }
+        let bin_opening = ZkOpening::from_bytes(&rest[..op_len]).ok_or_else(|| err("invalid ZkOpening"))?;
+        rest = &rest[op_len..];
+
+        let mut macs = [0u128; mac::REPS];
+        for slot in &mut macs {
+            *slot = u128::from_le_bytes(rest[..16].try_into().unwrap());
+            rest = &rest[16..];
+        }
+        let p256_len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        rest = &rest[4..];
+        if rest.len() != p256_len {
+            return Err(err("invalid p256 length or trailing bytes"));
+        }
+        let p256 = CircleLinkedProof::from_bytes(rest).ok_or_else(|| err("invalid CircleLinkedProof"))?;
+        Ok(Self { profile, bin_rows, bin_linear, bin_opening, p256, macs })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// VOLEitH + Native Circle-P256 Composed Proof (`ZkPasskeyProof`)
+// ------------------------------------------------------------------------------------------------
+
+/// Composed zero-knowledge WebAuthn passkey proof pairing `panzk-voleith` (binary half) with
+/// native `Circle-P256` (`CircleLinkedProof`).
 #[derive(Clone, Debug)]
 pub struct ZkPasskeyProof {
-    /// Zero-knowledge VOLE-in-the-head proof of the binary half (glue + SHA-256 + `clientDataJSON`
-    /// DFA) plus its 384 late linear MAC claims.
+    /// Zero-knowledge VOLE-in-the-head proof of the binary half plus its 384 late linear MAC claims.
     pub vole: panzk_voleith::Proof,
-    /// Zero-knowledge hiding WHIR proof of P-256 ECDSA verification over committed `(qx, qy, e)`
-    /// composed with the 3-repetition `GF(2^128)` MAC link (`p256_ecdsa_a_linked`).
-    pub p256: ZkPiopProof,
-    /// The three revealed one-time-padded `GF(2^128)` MACs tying the 768 interface bits
-    /// `(qx, qy, e)` across both proofs.
+    /// Native `Circle-P256` ECDSA + 3-rep `GF(2^128)` `MacLink` proof over `C(F_{p_256})`.
+    pub p256: CircleLinkedProof,
+    /// The three revealed one-time-padded `GF(2^128)` MACs tying `(qx, qy, e)` across both halves.
     pub macs: [u128; mac::REPS],
 }
 
@@ -61,7 +521,6 @@ pub struct ZkPasskeySize {
 }
 
 impl ZkPasskeyProof {
-    /// Exact encoded byte breakdown for `stmt` and `params`.
     pub fn size_breakdown(
         &self,
         sys: &ZkPasskeySystem,
@@ -70,12 +529,16 @@ impl ZkPasskeyProof {
     ) -> Result<ZkPasskeySize, PasskeyError> {
         let shape = sys.vole.shape(stmt, params)?;
         let vole_bytes = self.vole.byte_len(&shape, params);
-        let p256_bytes = self.p256.to_bytes().len();
+        let p256_bytes = self.p256.byte_len();
         let mac_bytes = 16 * mac::REPS;
-        Ok(ZkPasskeySize { vole_bytes, p256_bytes, mac_bytes, total_bytes: vole_bytes + p256_bytes + mac_bytes })
+        Ok(ZkPasskeySize {
+            vole_bytes,
+            p256_bytes,
+            mac_bytes,
+            total_bytes: 4 + vole_bytes + p256_bytes + mac_bytes,
+        })
     }
 
-    /// Canonical wire encoding (`vole || macs || p256`) matching [`ZkPasskeyProof::size_breakdown`].
     pub fn to_bytes(
         &self,
         sys: &ZkPasskeySystem,
@@ -87,7 +550,8 @@ impl ZkPasskeyProof {
         let shape = sys.vole.shape(stmt, params)?;
         let vole_bytes = self.vole.to_bytes(&shape, params).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
         let p256_bytes = self.p256.to_bytes();
-        let mut out = Vec::with_capacity(vole_bytes.len() + 16 * mac::REPS + p256_bytes.len());
+        let mut out = Vec::with_capacity(4 + vole_bytes.len() + 16 * mac::REPS + p256_bytes.len());
+        out.extend_from_slice(VOLE_PASSKEY_WIRE_MAGIC);
         out.extend_from_slice(&vole_bytes);
         for &m in &self.macs {
             out.extend_from_slice(&m.to_le_bytes());
@@ -96,8 +560,6 @@ impl ZkPasskeyProof {
         Ok(out)
     }
 
-    /// Strict canonical deserialization inverse to [`ZkPasskeyProof::to_bytes`], rejecting
-    /// truncation, trailing bytes, non-canonical field limbs, and non-zero padding bits.
     pub fn from_bytes(
         bytes: &[u8],
         sys: &ZkPasskeySystem,
@@ -108,6 +570,10 @@ impl ZkPasskeyProof {
         params
             .check_linked(LINK_RBR_BITS)
             .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
+        if bytes.len() < 4 || &bytes[0..4] != VOLE_PASSKEY_WIRE_MAGIC {
+            return Err(PasskeyError::Rejected { coprocessor: "codec", reason: "invalid ZkPasskeyProof magic".into() });
+        }
+        let body = &bytes[4..];
         let shape = sys
             .vole
             .shape(stmt, params)
@@ -127,31 +593,52 @@ impl ZkPasskeyProof {
             + 4
             + open_bytes;
         let mac_len = 16 * mac::REPS;
-        if bytes.len() <= vole_len + mac_len {
+        if body.len() <= vole_len + mac_len {
             return Err(PasskeyError::Rejected { coprocessor: "codec", reason: "truncated ZkPasskeyProof".into() });
         }
-        let vole = panzk_voleith::Proof::from_bytes(&bytes[..vole_len], &shape, params)
+        let vole = panzk_voleith::Proof::from_bytes(&body[..vole_len], &shape, params)
             .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
-        let mac_slice = &bytes[vole_len..vole_len + mac_len];
+        let mac_slice = &body[vole_len..vole_len + mac_len];
         let macs: [u128; mac::REPS] = core::array::from_fn(|r| {
             u128::from_le_bytes(mac_slice[16 * r..16 * (r + 1)].try_into().unwrap())
         });
-        let p256 = ZkPiopProof::from_bytes(&bytes[vole_len + mac_len..])
-            .map_err(|e| PasskeyError::Rejected { coprocessor: "p256-link", reason: format!("{e:?}") })?;
+        let p256 = CircleLinkedProof::from_bytes(&body[vole_len + mac_len..])
+            .ok_or_else(|| PasskeyError::Rejected { coprocessor: "circle-p256", reason: "invalid CircleLinkedProof".into() })?;
         Ok(Self { vole, p256, macs })
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Zero-Knowledge Passkey Proof System (`ZkPasskeySystem`)
+// ------------------------------------------------------------------------------------------------
+
 /// Zero-knowledge passkey proof system for one WebAuthn statement shape (`cdj_len`, `prefix_len`).
 pub struct ZkPasskeySystem {
     vole: VoleSystem,
+    /// Merged circuit for the binary spine path (`vole.circuit()` + linear rows for static claims).
+    spine_circuit: Circuit,
+    spine_layout: Layout,
+    spine_claim_count: usize,
 }
 
 impl ZkPasskeySystem {
     /// Build the zero-knowledge proof system for any valid `(cdj_len, prefix_len)` statement shape.
     pub fn new(stmt: &Statement) -> Result<Self, PasskeyError> {
         let vole = VoleSystem::new(stmt)?;
-        Ok(Self { vole })
+        let (_, claims, _) = vole.instance(stmt);
+        let c = vole.circuit();
+        let mut text = format!("xorand inputs {} rows {} outputs 0\n", c.inputs(), c.rows().len() + claims.len());
+        for r in c.rows() {
+            text.push_str(&format!("{} | {} | {} | {}\n", r.out, render_lin(&r.a), render_lin(&r.b), render_lin(&r.c)));
+        }
+        for (k, (l, _)) in claims.iter().enumerate() {
+            text.push_str(&format!("{} | 1 | {} | 0\n", c.wires() + k, render_lin(l)));
+        }
+        let spine_circuit = Circuit::parse(text.trim_end())
+            .map_err(|e| PasskeyError::Artifact(format!("spine passkey circuit parse: {e:?}")))?;
+        let spine_layout = Layout::new(&[("bin", XorAndZkCo::segment_vars(&spine_circuit))])
+            .map_err(|e| PasskeyError::Artifact(format!("spine passkey layout: {e:?}")))?;
+        Ok(Self { vole, spine_circuit, spine_layout, spine_claim_count: claims.len() })
     }
 
     /// Underlying binary VOLE system.
@@ -177,9 +664,244 @@ impl ZkPasskeySystem {
         Ok((qx, qy, e))
     }
 
-    /// Prove that `assertion` satisfies `stmt` in zero knowledge under `params` (e.g.,
-    /// [`panzk_voleith::Params::qrom_s`]), deriving fresh VOLE, WHIR, and 384-bit MAC mask
-    /// randomness from `seed`.
+    fn build_linear_co(
+        &self,
+        stmt: &Statement,
+        co: &XorAndZkCo<'_>,
+        link_challenge: [u8; 40],
+        macs: [u128; mac::REPS],
+    ) -> Result<PasskeyLinearCo, PasskeyError> {
+        let (fixed_wires, claims, shared) = self.vole.instance(stmt);
+        if claims.len() != self.spine_claim_count {
+            return Err(PasskeyError::Witness("statement claim count changed".into()));
+        }
+        let base_wires = self.vole.circuit().wires();
+        let mut fixed = Vec::with_capacity(fixed_wires.len() + claims.len());
+        for (w, b) in fixed_wires {
+            fixed.push((co.position(&self.spine_layout, w as usize), b));
+        }
+        for (k, (_, b)) in claims.into_iter().enumerate() {
+            fixed.push((co.position(&self.spine_layout, base_wires + k), b));
+        }
+        let a = mac::challenges(&link_challenge);
+        let mask_lin = self.vole.mask();
+        let mac_forms = mac::all_forms(&a, &shared, &mask_lin);
+        let mut forms = Vec::with_capacity(mac_forms.len());
+        for (idx, lin) in mac_forms.into_iter().enumerate() {
+            let mac_bit = ((macs[idx / 128] >> (idx % 128)) & 1) == 1;
+            let rhs = mac_bit ^ lin.c;
+            let positions: Vec<usize> = lin
+                .ws
+                .into_iter()
+                .map(|w| co.position(&self.spine_layout, w as usize))
+                .collect();
+            forms.push((positions, rhs));
+        }
+        Ok(PasskeyLinearCo { fixed, forms, link_challenge, macs })
+    }
+
+    /// Prove using the default shipping profile ([`PasskeyProfile::Everyday80`]) on the unified
+    /// `GF(2^64)` Binary Spine + native `Circle-P256`.
+    pub fn prove_spine(
+        &self,
+        stmt: &Statement,
+        assertion: &Assertion,
+        seed: [u8; 32],
+    ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
+        self.prove_spine_with_profile(stmt, assertion, PasskeyProfile::Everyday80, seed)
+    }
+
+    /// Prove on the unified `GF(2^64)` Binary Spine + native `Circle-P256` at `profile`
+    /// (`Everyday80` default or `Standard128` QROM-128).
+    pub fn prove_spine_with_profile(
+        &self,
+        stmt: &Statement,
+        assertion: &Assertion,
+        profile: PasskeyProfile,
+        seed: [u8; 32],
+    ) -> Result<ZkSpinePasskeyProof, PasskeyError> {
+        self.vole.check_statement(stmt)?;
+        let (qx, qy, e) = Self::interface_inputs(assertion)?;
+
+        let mut master = XofRng::from_seed(seed);
+        let mut bin_seed = Zeroizing::new([0u8; 32]);
+        let mut p256_seed = Zeroizing::new([0u8; 32]);
+        master.fill(&mut *bin_seed);
+        master.fill(&mut *p256_seed);
+        let masks: Zeroizing<[u128; mac::REPS]> = Zeroizing::new(core::array::from_fn(|_| {
+            let mut b = Zeroizing::new([0u8; 16]);
+            master.fill(&mut *b);
+            u128::from_le_bytes(*b)
+        }));
+        let mut bin_rng = XofRng::from_seed(*bin_seed);
+        let mut p256_rng = XofRng::from_seed(*p256_seed);
+
+        let w_base = self.vole.witness_masked(stmt, assertion, *masks)?;
+        let w_spine = self.spine_circuit.eval(&w_base[..self.vole.circuit().inputs()]);
+        let co = XorAndZkCo::new(&self.spine_layout, "bin", &self.spine_circuit)
+            .map_err(|e| PasskeyError::Prove(format!("XorAndZkCo: {e:?}")))?;
+        let shapes = vec![
+            ZkCoProver::mask_degrees(&co, &self.spine_layout),
+            PasskeyLinearCo::mask_shape(&self.spine_layout),
+        ];
+        let mut words = vec![0u64; self.spine_layout.words()];
+        co.fill(&self.spine_layout, &w_spine, &mut words, &mut bin_rng);
+
+        let stmt_bytes = passkey_statement_bytes(stmt);
+        let mut tr = BinTranscript::new(SPINE_PASSKEY_PROTOCOL);
+
+        // Phase 1: Commit binary spine (`GF(2^64)` ZK-Ligero) and Circle-P256 concurrently.
+        let (bin_res, p256_res) = if dsig_field::par::threads() <= 1 {
+            let b = ZkSpineProver::commit_with_profile(
+                self.spine_layout.clone(),
+                &words,
+                &shapes,
+                &stmt_bytes,
+                profile.bin_profile(),
+                &mut bin_rng,
+                &mut tr,
+            );
+            let p = CircleEcdsaLinked::commit_linked(
+                &qx,
+                &qy,
+                &e,
+                &assertion.sig_r,
+                &assertion.sig_s,
+                &*masks,
+                profile.circle_profile(),
+                &mut p256_rng,
+            );
+            (b, p)
+        } else {
+            std::thread::scope(|s| {
+                let bh = s.spawn(|| {
+                    ZkSpineProver::commit_with_profile(
+                        self.spine_layout.clone(),
+                        &words,
+                        &shapes,
+                        &stmt_bytes,
+                        profile.bin_profile(),
+                        &mut bin_rng,
+                        &mut tr,
+                    )
+                });
+                let p = CircleEcdsaLinked::commit_linked(
+                    &qx,
+                    &qy,
+                    &e,
+                    &assertion.sig_r,
+                    &assertion.sig_s,
+                    &*masks,
+                    profile.circle_profile(),
+                    &mut p256_rng,
+                );
+                (bh.join().expect("binary spine commit thread"), p)
+            })
+        };
+        let mut prover = bin_res.map_err(|e| PasskeyError::Prove(format!("ZkSpine commit: {e:?}")))?;
+        let p256_p1 = p256_res.map_err(|e| PasskeyError::Witness(format!("Circle-P256 commit: {e:?}")))?;
+
+        // Phase 2: Bind binary spine root into Circle-P256 -> joint 40-byte `link_challenge` + `macs`.
+        let bin_root = prover.commitment_root();
+        let p256_p2 = p256_p1.draw_phase2(&bin_root);
+        let macs = *p256_p2.macs();
+        let link_challenge = p256_p2.link_challenge();
+        let lin_co = self.build_linear_co(stmt, &co, link_challenge, macs)?;
+
+        // Phase 3: Finish binary spine and Circle-P256 concurrently.
+        let (bin_fin, p256_fin) = if dsig_field::par::threads() <= 1 {
+            let b = (|| -> Result<_, PasskeyError> {
+                let rows = prover.run(&co, &mut bin_rng, &mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+                let lin = prover.run(&lin_co, &mut bin_rng, &mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+                let opening = prover.open(&mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+                Ok((rows, lin, opening))
+            })();
+            let p = p256_p2.finish_linked();
+            (b, p)
+        } else {
+            std::thread::scope(|s| {
+                let bh = s.spawn(|| -> Result<_, PasskeyError> {
+                    let rows = prover.run(&co, &mut bin_rng, &mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+                    let lin = prover.run(&lin_co, &mut bin_rng, &mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+                    let opening = prover.open(&mut tr).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
+                    Ok((rows, lin, opening))
+                });
+                let p = p256_p2.finish_linked();
+                (bh.join().expect("binary spine open thread"), p)
+            })
+        };
+        let (bin_rows, bin_linear, bin_opening) = bin_fin?;
+        let p256 = p256_fin.map_err(|e| PasskeyError::Prove(format!("Circle-P256 open: {e:?}")))?;
+
+        Ok(ZkSpinePasskeyProof { profile, bin_rows, bin_linear, bin_opening, p256, macs })
+    }
+
+    /// Verify a [`ZkSpinePasskeyProof`] under the default [`PasskeyProfile::Everyday80`].
+    pub fn verify_spine(
+        &self,
+        stmt: &Statement,
+        proof: &ZkSpinePasskeyProof,
+    ) -> Result<(), PasskeyError> {
+        self.verify_spine_with_profile(stmt, PasskeyProfile::Everyday80, proof)
+    }
+
+    /// Verify a [`ZkSpinePasskeyProof`], enforcing expected `profile` (never allowing downgrade).
+    pub fn verify_spine_with_profile(
+        &self,
+        stmt: &Statement,
+        profile: PasskeyProfile,
+        proof: &ZkSpinePasskeyProof,
+    ) -> Result<(), PasskeyError> {
+        self.vole.check_statement(stmt)?;
+        if proof.profile != profile || proof.bin_opening.profile() != profile.bin_profile() {
+            return Err(PasskeyError::Rejected {
+                coprocessor: "profile",
+                reason: format!("expected {}, proof carried {}", profile.name(), proof.profile.name()),
+            });
+        }
+        // 1. Verify native Circle-P256 against the binary spine's Merkle root, recovering `link_challenge`.
+        let bin_root = proof.bin_opening.commitment_root();
+        let link_challenge = CircleEcdsaLinked::verify_linked(
+            bin_root,
+            &proof.macs,
+            profile.circle_profile(),
+            &proof.p256,
+        )
+        .map_err(|e| PasskeyError::Rejected { coprocessor: "circle-p256", reason: format!("{e:?}") })?;
+
+        // 2. Verify unified binary spine (`XorAndZkCo` + `PasskeyLinearCo` at `link_challenge`, `proof.macs`).
+        let co = XorAndZkCo::new(&self.spine_layout, "bin", &self.spine_circuit)
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "bin-spine", reason: format!("{e:?}") })?;
+        let lin_co = self.build_linear_co(stmt, &co, link_challenge, proof.macs)?;
+        let shapes = vec![
+            ZkCoProver::mask_degrees(&co, &self.spine_layout),
+            PasskeyLinearCo::mask_shape(&self.spine_layout),
+        ];
+        let stmt_bytes = passkey_statement_bytes(stmt);
+        let mut tr = BinTranscript::new(SPINE_PASSKEY_PROTOCOL);
+        let mut verifier = ZkSpineVerifier::new_with_profile(
+            self.spine_layout.clone(),
+            &shapes,
+            &proof.bin_opening,
+            &stmt_bytes,
+            profile.bin_profile(),
+            &mut tr,
+        )
+        .map_err(|e| PasskeyError::Rejected { coprocessor: "bin-spine", reason: format!("{e:?}") })?;
+        verifier
+            .run(&co, &proof.bin_rows, &mut tr)
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "bin-rows", reason: format!("{e:?}") })?;
+        verifier
+            .run(&lin_co, &proof.bin_linear, &mut tr)
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "bin-mac", reason: format!("{e:?}") })?;
+        verifier
+            .finish(&proof.bin_opening, &mut tr)
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "bin-open", reason: format!("{e:?}") })?;
+        Ok(())
+    }
+
+    /// Prove `(stmt, assertion)` using `panzk-voleith` (binary half, e.g., `Params::everyday_80()`
+    /// or `Params::qrom_s()` at `tau = 22`) linked to native `Circle-P256`.
     pub fn prove(
         &self,
         stmt: &Statement,
@@ -190,79 +912,78 @@ impl ZkPasskeySystem {
         self.vole.check_statement(stmt)?;
         params.check_linked(LINK_RBR_BITS).map_err(|e| PasskeyError::Prove(format!("{e:?}")))?;
         let (qx, qy, e) = Self::interface_inputs(assertion)?;
+        let circle_profile = PasskeyProfile::circle_profile_for_vole(params);
 
         let mut master = XofRng::from_seed(seed);
         let mut vole_seed = Zeroizing::new([0u8; 32]);
-        let mut whir_seed = Zeroizing::new([0u8; 32]);
+        let mut p256_seed = Zeroizing::new([0u8; 32]);
         master.fill(&mut *vole_seed);
-        master.fill(&mut *whir_seed);
+        master.fill(&mut *p256_seed);
         let masks: Zeroizing<[u128; mac::REPS]> = Zeroizing::new(core::array::from_fn(|_| {
             let mut b = Zeroizing::new([0u8; 16]);
             master.fill(&mut *b);
             u128::from_le_bytes(*b)
         }));
-        let mut whir_rng = XofRng::from_seed(*whir_seed);
+        let mut p256_rng = XofRng::from_seed(*p256_seed);
 
-        // 1. Concurrently commit the binary VOLE half and the P-256 hiding WHIR first phase.
-        let p256_circuit = EcdsaLinkedCircuit::get();
-        let (vole_res, p256_opt) = if dsig_field::par::threads() <= 1 {
+        let (vole_res, p256_res) = if dsig_field::par::threads() <= 1 {
             let v = self.vole.commit_linked(stmt, assertion, params, *vole_seed, *masks);
-            let p = p256_circuit.commit_linked(
+            let p = CircleEcdsaLinked::commit_linked(
                 &qx,
                 &qy,
                 &e,
                 &assertion.sig_r,
                 &assertion.sig_s,
                 &*masks,
-                &mut whir_rng,
+                circle_profile,
+                &mut p256_rng,
             );
             (v, p)
         } else {
             std::thread::scope(|s| {
                 let vh = s.spawn(|| self.vole.commit_linked(stmt, assertion, params, *vole_seed, *masks));
-                let p = p256_circuit.commit_linked(
+                let p = CircleEcdsaLinked::commit_linked(
                     &qx,
                     &qy,
                     &e,
                     &assertion.sig_r,
                     &assertion.sig_s,
                     &*masks,
-                    &mut whir_rng,
+                    circle_profile,
+                    &mut p256_rng,
                 );
                 (vh.join().expect("vole commit thread"), p)
             })
         };
         let vole_linked = vole_res?;
-        let p256_committed = p256_opt
-            .ok_or_else(|| PasskeyError::Witness("P-256 signature failed FIPS 186-5 verification".into()))?;
+        let p256_p1 = p256_res.map_err(|e| PasskeyError::Witness(format!("Circle-P256 failed: {e:?}")))?;
 
-        // 2. Bind `vole_com` into the P-256 transcript and squeeze the joint Phase-2 challenge `ch_p256`.
         let vole_com = vole_linked.commitment();
-        let p256_p2 = p256_committed.draw_phase2(&vole_com);
+        let p256_p2 = p256_p1.draw_phase2(&vole_com);
         let p256_macs = *p256_p2.macs();
-        let ch_bytes = link_bytes(p256_p2.challenge());
+        let ch_bytes = p256_p2.link_challenge();
 
-        // 3. Concurrently finish the binary VOLE proof and the P-256 hiding WHIR opening.
-        let (vole_fin, p256_proof) = if dsig_field::par::threads() <= 1 {
+        let (vole_fin, p256_fin) = if dsig_field::par::threads() <= 1 {
             let v = vole_linked.finish_with_mac_link(&ch_bytes);
-            let p = p256_p2.finish_linked(&mut whir_rng);
+            let p = p256_p2.finish_linked();
             (v, p)
         } else {
             std::thread::scope(|s| {
                 let vh = s.spawn(|| vole_linked.finish_with_mac_link(&ch_bytes));
-                let p = p256_p2.finish_linked(&mut whir_rng);
+                let p = p256_p2.finish_linked();
                 (vh.join().expect("vole finish thread"), p)
             })
         };
         let (vole_proof, vole_macs) = vole_fin?;
+        let p256_proof = p256_fin.map_err(|e| PasskeyError::Prove(format!("Circle-P256 finish: {e:?}")))?;
         if vole_macs != p256_macs {
-            return Err(PasskeyError::Prove("MAC link mismatch between binary VOLE and P-256 halves".into()));
+            return Err(PasskeyError::Prove("MAC link mismatch between binary VOLE and Circle-P256".into()));
         }
 
         Ok(ZkPasskeyProof { vole: vole_proof, p256: p256_proof, macs: p256_macs })
     }
 
-    /// Verify a zero-knowledge passkey proof against `stmt` and `params`.
+    /// Verify a VOLE + native `Circle-P256` [`ZkPasskeyProof`] against `stmt` and `params`.
     pub fn verify(
         &self,
         stmt: &Statement,
@@ -273,18 +994,11 @@ impl ZkPasskeySystem {
         params
             .check_linked(LINK_RBR_BITS)
             .map_err(|e| PasskeyError::Rejected { coprocessor: "vole", reason: format!("{e:?}") })?;
+        let circle_profile = PasskeyProfile::circle_profile_for_vole(params);
 
-        // 1. Recompute the binary VOLE commitment directly from the proof.
         let vole_com = self.vole.linked_commitment(stmt, params, &proof.vole)?;
-
-        // 2. Verify P-256 + MAC link against `vole_com` and `proof.macs`, recovering the exact
-        //    joint Phase-2 challenge `ch_p256`.
-        let ch_p256 = EcdsaLinkedCircuit::get()
-            .verify_linked(&vole_com, &proof.macs, &proof.p256)
-            .map_err(|e| PasskeyError::Rejected { coprocessor: "p256-link", reason: format!("{e:?}") })?;
-
-        // 3. Verify the binary VOLE proof and its 384 late linear MAC claims at `ch_p256`.
-        let ch_bytes = link_bytes(ch_p256);
+        let ch_bytes = CircleEcdsaLinked::verify_linked(&vole_com, &proof.macs, circle_profile, &proof.p256)
+            .map_err(|e| PasskeyError::Rejected { coprocessor: "circle-p256", reason: format!("{e:?}") })?;
         self.vole.verify_linked_with_mac_link(stmt, params, &proof.vole, &ch_bytes, &proof.macs)?;
         Ok(())
     }

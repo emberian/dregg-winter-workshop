@@ -747,13 +747,15 @@ is compiled along two independent backends and verified bit-for-bit on identical
 * **Target B (succinct ZK):** proved and verified via `panzk-zkvm`'s zero-knowledge hiding spine
   (`System::embedded_zk(k)`).
 
-Measured dual-target verification on x86-64 Linux (`CAKE_BIN=... cargo run --release -p panzk-zkvm --example dual_target`):
+Measured dual-target verification on x86-64 Linux (`bb2`, `DSIG_THREADS=32`, `--release`, `target-cpu=native`), updated onto the unified `GF(2^64)` `ZK-Ligero` + Frigo–shelat Trace Bit-Packing `ZkSpine` (`dsig-v2 @ ba20799`):
 
-| Payload (`k`) | Target A asm / ELF | `cake` compile | Target A exec | Target B wires | Target B `zk_prove` / `zk_verify` | ZK proof size | Bit-exact match (valid, bad magic, bad payload) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 32 B (`k=4`) | 241 lines / 34,112 B | 9.4 ms | 2.23 ms | 0.13 ms | 1,179 ms / 716 ms | 1,048,690 B | `0x0`, `0x10000000000`, `0xdfbfff7fbffbffff` |
-| 64 B (`k=8`) | 241 lines / 34,096 B | 7.1 ms | 4.53 ms | 0.17 ms | 2,075 ms / 1,456 ms | 1,136,390 B | `0x0`, `0x10000000000`, `0xfffffefffffdffff` |
-| 128 B (`k=16`) | 243 lines / 34,096 B | 11.2 ms | 4.22 ms | 0.14 ms | 2,349 ms / 1,737 ms | 1,145,200 B | `0x0`, `0x10000000000`, `0xffffffdfdffafbff` |
+| Payload (`k`) | Profile / Backend | Target B `zk_prove` / `zk_verify` | ZK proof size | Peak RSS |
+| --- | --- | --- | ---: | ---: |
+| 32 B (`k=4`) | Legacy two-tree `ZkSpine` (`0e813d5`) | 1,179 ms / 716 ms | 1,048,690 B | — |
+| **32 B (`k=4`)** | **Unified `GF(2^64)` `ZkSpine` (`Everyday80`, default)** | **341.3 ms / 81.5 ms** | **130,282 B** (`127.2 KiB`) | **146 MiB** |
+| **32 B (`k=4`)** | **Unified `GF(2^64)` `ZkSpine` (`Standard128`, `QROM-128`)** | **324.4 ms / 78.9 ms** | **214,964 B** (`209.9 KiB`) | **146 MiB** |
+| 64 B (`k=8`) | Legacy two-tree `ZkSpine` (`0e813d5`) | 2,075 ms / 1,456 ms | 1,136,390 B | — |
+| 128 B (`k=16`) | Legacy two-tree `ZkSpine` (`0e813d5`) | 2,349 ms / 1,737 ms | 1,145,200 B | — |
 
 On valid messages both targets return `0` and agree on all 32 digest bytes while Target B's ZK
 proof verifies; on tampered magic or tampered payload both targets compute the identical nonzero
@@ -777,32 +779,47 @@ at `PRICE_SCALE = 1_000_000`.
   `ApplicationData` content-type byte, `\r\n\r\n` header-boundary separation against HTTP header
   smuggling, unaligned sub-word barrel shifting, bijective 64-hex `mint` decoding, and canonical
   delimiter-bounded decimal parsing for `price_e6` and `timestamp`.
-* **Two zero-knowledge proving engines on the exact same compiled circuit:**
-  1. `ZkSpineProver` / `ZkSpineVerifier` (`XorAndZkCo` + `WiringZk`, 128-bit QROM) with canonical
-     binary receipts (`ZkTlsReceipt::to_bytes` / `from_bytes`, magic `PZKTLS01`).
-  2. `panzk-voleith` Quicksilver (`Params::qrom_s()` and `Params::faest_128s()`).
-* **Tests (`crates/panzk-zktls/tests/zktls.rs`, 6/6 passing):** full roundtrip with unaligned HTTP
+* **Three zero-knowledge proving engines (`dsig-v2 @ ba20799`):**
+  1. Unified `GF(2^64)` `ZkSpine` (`XorAndZkCo` + `WiringZk`, `PZKTLS01` receipts) shipping
+     `BinZkProfile::Everyday80` (default) and `BinZkProfile::Standard128` (`QROM-128`, strictly at
+     UDR `rho = 1/8`).
+  2. `Word-Spine` (`dsig_spine::word_ops::WordAndZkCo` 64-bit word ChaCha20 + `dsig_spine::intmul::IntMulZkCo`
+     `GF(2^320)^*` `IntMul130` Poly1305 + `WiringZk`): reduces each 16-byte Poly1305 block from
+     `28,788` bit-AND rows to `1` `IntMul130` slot (`979` word rows + `13` `IntMul130`s for a
+     `176 B` TLS 1.3 record, fitting inside a `2^18`-bit table).
+  3. `panzk-voleith` Quicksilver (`Params::everyday_80()` at `tau = 16`, `Params::qrom_s()` reverted
+     to `tau = 22` with `61,440` GGM leaves, and `Params::faest_128s()`).
+* **Tests (`crates/panzk-zktls/tests/zktls.rs`, 8/8 passing):** full roundtrip with unaligned HTTP
   headers, algebraic hiding distinguisher check (`0` hits on both `ZkSpine` and `panzk-voleith` vs
-  `NoQsMask` positive control `1`), plus adversarial falsifiers `rejects_tampered_price_field`,
-  `rejects_forged_poly1305_tag`, `rejects_leaked_auth_header`, and
+  `NoQsMask` positive control `1`), `Everyday80`/`Standard128` wire codec & profile-downgrade
+  rejection, `Word-Spine` TLS 1.3 `176 B` record roundtrip & falsifiers, plus adversarial falsifiers
+  `rejects_tampered_price_field`, `rejects_forged_poly1305_tag`, `rejects_leaked_auth_header`, and
   `rejects_wrong_tls13_inner_content_type`.
 
-Measured on Linux AMD EPYC-Milan (32 threads, `--release`, `target-cpu=native`,
-`cargo run --release -p panzk-zktls --example zktls_oracle_bench`):
+Measured on Linux AMD EPYC-Milan (`bb2`, `DSIG_THREADS=32`, `--release`, `target-cpu=native`,
+`DSIG_THREADS=32 target/release/examples/zktls_oracle_bench`):
 
-| `panzk-zktls` profile & engine | Total rows (coproc + glue) | Compile | Warm prove | Warm verify | Proof size | Hiding hits |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Single-record `176 B` · `ZkSpine` (128-bit QROM) | 484,509 (430,564 + 53,945) | 173.7 ms | 717.3 ms | 129.3 ms | 1,119,778 B | 0 |
-| Single-record `176 B` · `voleith qrom-s` (128-bit QROM) | 484,509 (430,564 + 53,945) | 173.7 ms | 4,321.9 ms | 4,190.2 ms | 870,696 B | 0 |
-| Single-record `176 B` · `voleith faest-128s` | 484,509 (430,564 + 53,945) | 173.7 ms | 258.2 ms | 241.9 ms | 678,922 B | 0 |
-| Bidirectional `128 B` req + `192 B` resp · `ZkSpine` (QROM) | 852,553 (792,288 + 60,265) | 160.3 ms | 1,086.1 ms | 193.8 ms | 1,203,594 B | 0 |
-| Bidirectional `128 B` req + `192 B` resp · `voleith qrom-s` | 852,553 (792,288 + 60,265) | 160.3 ms | 7,037.7 ms | 6,952.2 ms | 1,524,191 B | 0 |
-| Bidirectional `128 B` req + `192 B` resp · `voleith faest-128s` | 852,553 (792,288 + 60,265) | 160.3 ms | 413.8 ms | 385.8 ms | 1,192,377 B | 0 |
+| `panzk-zktls` profile & engine | Rows / Constraints | Warm prove | Warm verify | Proof size | Hiding hits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Single-record `176 B` · `ZkSpine` `Everyday80` (default) | 485,469 XOR-AND rows | **564.6 ms** | **120.8 ms** | **142,134 B** (`138.8 KiB`) | 0 |
+| Single-record `176 B` · `ZkSpine` `Standard128` (`QROM-128`) | 485,469 XOR-AND rows | **560.1 ms** | **121.2 ms** | **205,746 B** (`200.9 KiB`) | 0 |
+| Single-record `176 B` · `Word-Spine` `Everyday80` (default) | 979 word rows + 13 `IntMul130` | **304.1 ms** | **101.7 ms** | **142,683 B** (`139.3 KiB`) | 0 |
+| Single-record `176 B` · `Word-Spine` `Standard128` (`QROM-128`) | 979 word rows + 13 `IntMul130` | **306.6 ms** | **118.1 ms** | **192,525 B** (`188.0 KiB`) | 0 |
+| Single-record `176 B` · `voleith everyday-80` (`tau=16`) | 484,509 XOR-AND rows | 262.9 ms | 243.4 ms | 990,396 B | 0 |
+| Single-record `176 B` · `voleith qrom-s` (`tau=22`, `QROM-128`) | 484,509 XOR-AND rows | **310.4 ms** | **296.5 ms** | 1,363,576 B | 0 |
+| Single-record `176 B` · `voleith faest-128s` (`tau=11`) | 484,509 XOR-AND rows | 255.0 ms | 247.7 ms | 678,922 B | 0 |
+| Bidirectional `128 B` + `192 B` · `ZkSpine` `Everyday80` (default) | 853,545 XOR-AND rows | **869.6 ms** | **206.1 ms** | **189,994 B** (`185.5 KiB`) | 0 |
+| Bidirectional `128 B` + `192 B` · `ZkSpine` `Standard128` (`QROM-128`) | 853,545 XOR-AND rows | **874.5 ms** | **201.4 ms** | **261,838 B** (`255.7 KiB`) | 0 |
+| Bidirectional resp `192 B` · `Word-Spine` `Everyday80` / `Standard128` | 1,005 word rows + 14 `IntMul130` | **308.1 / 309.6 ms** | **117.2 / 131.7 ms** | **142,939 / 193,275 B** | 0 |
+| Bidirectional `128 B` + `192 B` · `voleith qrom-s` (`tau=22`, `QROM-128`) | 852,553 XOR-AND rows | **498.5 ms** | **498.4 ms** | 2,390,511 B | 0 |
+| Bidirectional `128 B` + `192 B` · `voleith faest-128s` (`tau=11`) | 852,553 XOR-AND rows | 417.8 ms | 435.1 ms | 1,192,377 B | 0 |
 
-**Honest open boundary:** While `panzk-zkvm` now emits general `.sexp` `ProgramBundle` /
+*(Compared with `0e813d5`: `ZkSpine` single-record drops from `1,119,778 B` to `142,134 B` (`Everyday80`) / `205,746 B` (`Standard128`); bidirectional drops from `1,203,594 B` to `189,994 B` / `261,838 B`; `voleith qrom-s` drops from `4,322–7,038 ms` to `310–499 ms` via `tau = 22`.)*
+
+**Scope note:** While `panzk-zkvm` emits general `.sexp` `ProgramBundle` /
 `WiringSpec` artifacts directly from Lean with mechanized soundness (§6.4), the standalone
 `panzk-zktls` HTTP/JSON circuit construction and `spine_wiring_for` remain authored and
-falsifier-tested in Rust.
+tested in Rust.
 
 ### 6.4 General Lean-emitted `ProgramBundle` / `WiringSpec` & Dual-Target Execution
 

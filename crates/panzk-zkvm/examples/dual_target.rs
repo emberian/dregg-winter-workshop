@@ -10,6 +10,9 @@
 //! Usage:
 //!   CAKE_BIN=/path/to/cake cargo run --release -p panzk-zkvm --example dual_target
 
+use std::time::Instant;
+
+use dsig_binfield::BinZkProfile;
 use dsig_realcrypto::sha256::sha256;
 use panzk_zkvm::program::MAGIC;
 use panzk_zkvm::target_a::{TargetACompiler, verify_dual_target};
@@ -46,7 +49,7 @@ fn main() {
         let ok_rep = verify_dual_target(&sys, &bin, &stmt, &msg, [k as u8; 32])
             .unwrap_or_else(|e| panic!("k={k} valid dual-target check failed: {e:?}"));
         println!(
-            "  [VALID]        res A={:#018x} == B={:#018x} | A exec {:.3} ms | B wires {:.3} ms, zk_prove {:.1} ms, zk_verify {:.1} ms, proof {} B",
+            "  [VALID/E80]    res A={:#018x} == B={:#018x} | A exec {:.3} ms | B wires {:.3} ms, zk_prove {:.1} ms, zk_verify {:.1} ms, proof {} B",
             ok_rep.target_a_result,
             ok_rep.target_b_result,
             ok_rep.target_a_exec.as_secs_f64() * 1e3,
@@ -54,6 +57,21 @@ fn main() {
             ok_rep.target_b_prove.unwrap().as_secs_f64() * 1e3,
             ok_rep.target_b_verify.unwrap().as_secs_f64() * 1e3,
             ok_rep.proof_bytes.unwrap(),
+        );
+        let tp128 = Instant::now();
+        let proof128 = sys
+            .zk_prove_with_profile(&stmt, &msg, BinZkProfile::Standard128, [0x80 + k as u8; 32])
+            .unwrap_or_else(|e| panic!("k={k} Standard128 prove failed: {e:?}"));
+        let d_p128 = tp128.elapsed();
+        let tv128 = Instant::now();
+        sys.zk_verify_with_profile(&stmt, BinZkProfile::Standard128, &proof128)
+            .unwrap_or_else(|e| panic!("k={k} Standard128 verify failed: {e:?}"));
+        let d_v128 = tv128.elapsed();
+        println!(
+            "  [VALID/S128]   Standard128 (QROM-128) | zk_prove {:.1} ms, zk_verify {:.1} ms, proof {} B",
+            d_p128.as_secs_f64() * 1e3,
+            d_v128.as_secs_f64() * 1e3,
+            proof128.byte_len().0,
         );
 
         // 2. Tampered magic: both targets return the EXACT SAME nonzero mismatch bitmask.
