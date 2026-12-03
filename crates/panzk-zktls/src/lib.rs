@@ -14,18 +14,26 @@
 #![deny(warnings)]
 
 use core::ops::Range;
+use std::sync::OnceLock;
 
-use dsig_binfield::zk_bitpcs::{ZkBitCommitment, ZkBitProof};
-use dsig_binfield::zk_pcs::{ZkCommitment, ZkInnerOpening, ZkPcsProof, ZkStage0Opening};
-use dsig_binfield::zk_sumcheck::ZkSumcheckProof;
-use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript};
-use dsig_field::keccak::{DIGEST_BYTES, Digest};
+pub use dsig_binfield::BinZkProfile;
+use dsig_binfield::zk_sumcheck::{Char2Mask, ZkSumcheckProof};
+use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::rng::XofRng;
 use dsig_spine::Layout;
+use dsig_spine::intmul::{
+    IntMulInstance, IntMulMode, IntMulZkCo, IntMulZkProof, clamp_poly1305_r, poly1305_steps,
+};
 use dsig_spine::wiring::{Wiring, WiringZk, WiringZkProof};
-use dsig_spine::zk::{ZkCoProver, ZkOpening, ZkSpineProver, ZkSpineVerifier};
+use dsig_spine::word_ops::{
+    BitAndEntry, ShiftOp, WordAndZkCo, WordAndZkProof, WordLin, WordSystem, add32_pair_witness,
+};
+use dsig_spine::zk::{ZkBits, ZkCoProver, ZkOpening, ZkSpineProver, ZkSpineVerifier};
 use panzk_voleith::{Params, Proof as VoleProof, VoleError};
 use panzk_xorand::blake3::blake3_hash;
+use panzk_xorand::chacha20::{
+    aead_poly1305_data, chacha20_poly1305_encrypt, is_poly1305_r_bit_kept,
+};
 use panzk_xorand::zk::{XorAndZkCo, XorAndZkProof};
 use panzk_xorand::{Circuit, Lin, Row};
 use panzk_zkvm::app_glue::{
@@ -57,8 +65,13 @@ pub const MAX_TIMESTAMP: i64 = 999_999_999_999;
 /// Domain tag for `ZkSpineProver` / `ZkSpineVerifier` transcripts in `panzk-zktls`.
 pub const ZKTLS_ZK_DOMAIN: &[u8] = b"panzk-zktls/zk-spine/v1";
 
+/// Domain tag for native word-spine `ChaCha20-Poly1305` transcripts (`WordAndZkCo` + `IntMulZkCo`).
+pub const ZKTLS_WORD_DOMAIN: &[u8] = b"panzk-zktls/word-chacha-poly/v1";
+
 const STATEMENT_MAGIC: &[u8] = b"panzk-zktls/statement/v1";
 const RECEIPT_MAGIC: &[u8; 8] = b"PZKTLS01";
+const WORD_STATEMENT_MAGIC: &[u8] = b"panzk-zktls/word-record/v1";
+const WORD_RECEIPT_MAGIC: &[u8; 8] = b"PWCP0001";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZkTlsError {
@@ -339,8 +352,9 @@ pub struct ZkTlsOffsets {
     pub ts_len: u64,
 }
 
-/// 128-bit QROM post-quantum zero-knowledge `zkTLS` receipt on `ZkSpineProver`
-/// (`XorAndZkCo` + `WiringZk` + `ZkOpening`).
+/// Post-quantum zero-knowledge `zkTLS` receipt on `ZkSpineProver`
+/// (`XorAndZkCo` + `WiringZk` + `ZkOpening`), supporting [`BinZkProfile::Everyday80`] (default)
+/// and [`BinZkProfile::Standard128`] (`QROM-128`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkTlsReceipt {
     pub co_proof: XorAndZkProof,
@@ -349,6 +363,11 @@ pub struct ZkTlsReceipt {
 }
 
 impl ZkTlsReceipt {
+    /// Security profile embedded in this receipt's [`ZkOpening`].
+    pub fn profile(&self) -> BinZkProfile {
+        self.opening.profile()
+    }
+
     pub fn byte_len(&self) -> usize {
         self.co_proof.byte_len() + self.wiring_proof.byte_len() + self.opening.byte_len()
     }
@@ -401,13 +420,6 @@ fn write_ext_slice(buf: &mut Vec<u8>, xs: &[BinExt]) {
     }
 }
 
-fn write_digest_slice(buf: &mut Vec<u8>, ds: &[Digest]) {
-    write_u32(buf, ds.len());
-    for d in ds {
-        buf.extend_from_slice(d);
-    }
-}
-
 fn write_zk_sumcheck(buf: &mut Vec<u8>, p: &ZkSumcheckProof) {
     write_ext(buf, p.mask_sum);
     write_u32(buf, p.rounds.len());
@@ -431,36 +443,10 @@ fn write_wiring_zk_proof(buf: &mut Vec<u8>, p: &WiringZkProof) {
     write_ext(buf, p.value);
 }
 
-fn write_zk_pcs_proof(buf: &mut Vec<u8>, p: &ZkPcsProof) {
-    write_ext(buf, p.mask_claim);
-    write_u32(buf, p.fold_sumcheck.len());
-    for &[c0, c2] in &p.fold_sumcheck {
-        write_ext(buf, c0);
-        write_ext(buf, c2);
-    }
-    write_digest_slice(buf, &p.inner_roots);
-    write_ext_slice(buf, &p.final_coeffs);
-    write_ext_slice(buf, &p.stage0.fibers1);
-    write_ext_slice(buf, &p.stage0.fibers2);
-    write_ext_slice(buf, &p.stage0.salts);
-    write_digest_slice(buf, &p.stage0.siblings);
-    write_u32(buf, p.inner.len());
-    for inn in &p.inner {
-        write_ext_slice(buf, &inn.fibers);
-        write_digest_slice(buf, &inn.siblings);
-    }
-}
-
 fn write_zk_opening(buf: &mut Vec<u8>, o: &ZkOpening) {
-    buf.extend_from_slice(&o.table.0.root);
-    buf.extend_from_slice(&o.masks.root);
-    write_zk_sumcheck(buf, &o.batch);
-    write_ext(buf, o.mu);
-    for &lane in &o.bit.lanes {
-        write_ext(buf, lane);
-    }
-    write_zk_pcs_proof(buf, &o.bit.pcs);
-    write_zk_pcs_proof(buf, &o.mask_opening);
+    let bytes = o.to_bytes();
+    write_u32(buf, bytes.len());
+    buf.extend_from_slice(&bytes);
 }
 
 struct ByteReader<'a> {
@@ -486,6 +472,15 @@ impl<'a> ByteReader<'a> {
         Ok(out)
     }
 
+    fn read_slice(&mut self, n: usize) -> Result<&'a [u8], ZkTlsError> {
+        if self.remaining() < n {
+            return Err(ZkTlsError::Serialization("unexpected EOF in ZkTlsReceipt"));
+        }
+        let out = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
     fn read_len(&mut self, min_elem_bytes: usize) -> Result<usize, ZkTlsError> {
         let n = u32::from_le_bytes(self.read_exact::<4>()?) as usize;
         let needed = n
@@ -506,15 +501,6 @@ impl<'a> ByteReader<'a> {
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             out.push(self.read_ext()?);
-        }
-        Ok(out)
-    }
-
-    fn read_digest_vec(&mut self) -> Result<Vec<Digest>, ZkTlsError> {
-        let n = self.read_len(DIGEST_BYTES)?;
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            out.push(self.read_exact::<DIGEST_BYTES>()?);
         }
         Ok(out)
     }
@@ -545,62 +531,11 @@ fn read_wiring_zk_proof(r: &mut ByteReader<'_>) -> Result<WiringZkProof, ZkTlsEr
     Ok(WiringZkProof { sumcheck, value })
 }
 
-fn read_zk_pcs_proof(r: &mut ByteReader<'_>) -> Result<ZkPcsProof, ZkTlsError> {
-    let mask_claim = r.read_ext()?;
-    let n_fold = r.read_len(2 * BIN_EXT_BYTES)?;
-    let mut fold_sumcheck = Vec::with_capacity(n_fold);
-    for _ in 0..n_fold {
-        fold_sumcheck.push([r.read_ext()?, r.read_ext()?]);
-    }
-    let inner_roots = r.read_digest_vec()?;
-    let final_coeffs = r.read_ext_vec()?;
-    let stage0 = ZkStage0Opening {
-        fibers1: r.read_ext_vec()?,
-        fibers2: r.read_ext_vec()?,
-        salts: r.read_ext_vec()?,
-        siblings: r.read_digest_vec()?,
-    };
-    let n_inner = r.read_len(8)?;
-    let mut inner = Vec::with_capacity(n_inner);
-    for _ in 0..n_inner {
-        inner.push(ZkInnerOpening {
-            fibers: r.read_ext_vec()?,
-            siblings: r.read_digest_vec()?,
-        });
-    }
-    Ok(ZkPcsProof {
-        mask_claim,
-        fold_sumcheck,
-        inner_roots,
-        final_coeffs,
-        stage0,
-        inner,
-    })
-}
-
 fn read_zk_opening(r: &mut ByteReader<'_>) -> Result<ZkOpening, ZkTlsError> {
-    let table = ZkBitCommitment(ZkCommitment {
-        root: r.read_exact::<DIGEST_BYTES>()?,
-    });
-    let masks = ZkCommitment {
-        root: r.read_exact::<DIGEST_BYTES>()?,
-    };
-    let batch = read_zk_sumcheck(r)?;
-    let mu = r.read_ext()?;
-    let mut lanes = [BinExt::ZERO; 64];
-    for slot in &mut lanes {
-        *slot = r.read_ext()?;
-    }
-    let pcs = read_zk_pcs_proof(r)?;
-    let mask_opening = read_zk_pcs_proof(r)?;
-    Ok(ZkOpening {
-        table,
-        masks,
-        batch,
-        mu,
-        bit: ZkBitProof { lanes, pcs },
-        mask_opening,
-    })
+    let len = r.read_len(1)?;
+    let slice = r.read_slice(len)?;
+    ZkOpening::from_bytes(slice)
+        .ok_or(ZkTlsError::Serialization("invalid ZkOpening bytes in ZkTlsReceipt"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,12 +1207,8 @@ impl ZkTlsProver {
         let spine_circuit = Circuit::from_rows(base_inputs, spine_rows, Vec::new())
             .map_err(|e| ZkTlsError::InvalidShape(format!("spine circuit error: {e:?}")))?;
         let seg_vars = XorAndZkCo::segment_vars(&spine_circuit);
-        let spine_layout = if seg_vars >= 17 {
-            Layout::new(&[("zktls", seg_vars)]).map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?
-        } else {
-            Layout::new(&[("zktls", seg_vars), ("zk_pad", 17)])
-                .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?
-        };
+        let spine_layout =
+            Layout::new(&[("zktls", seg_vars)]).map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
         // Pre-warm `DOMAIN_GATE_TABLE` circuit digest once so `prove` / `verify` pay 0 ms for it.
         let _ = XorAndZkCo::new(&spine_layout, "zktls", &spine_circuit);
 
@@ -1556,12 +1487,25 @@ impl ZkTlsProver {
         Ok(w_spine)
     }
 
-    /// Prove `(statement, witness)` in 128-bit QROM zero-knowledge on `ZkSpineProver`
-    /// (`XorAndZkCo` + `WiringZk`), absorbing the canonical length-framed `statement` in Round 0.
+    /// Prove `(statement, witness)` in zero-knowledge on `ZkSpineProver` (`XorAndZkCo` +
+    /// `WiringZk`) under the default [`BinZkProfile::Everyday80`] profile, absorbing the
+    /// canonical length-framed `statement` in Round 0.
     pub fn prove(
         &self,
         statement: &ZkTlsStatement,
         witness: &ZkTlsWitness,
+        rng: &mut XofRng,
+    ) -> Result<ZkTlsReceipt, ZkTlsError> {
+        self.prove_with_profile(statement, witness, BinZkProfile::Everyday80, rng)
+    }
+
+    /// Prove `(statement, witness)` in zero-knowledge on `ZkSpineProver` (`XorAndZkCo` +
+    /// `WiringZk`) under `profile` ([`BinZkProfile::Everyday80`] or [`BinZkProfile::Standard128`]).
+    pub fn prove_with_profile(
+        &self,
+        statement: &ZkTlsStatement,
+        witness: &ZkTlsWitness,
+        profile: BinZkProfile,
         rng: &mut XofRng,
     ) -> Result<ZkTlsReceipt, ZkTlsError> {
         let w_spine = self.spine_witness_wires(statement, witness)?;
@@ -1579,11 +1523,12 @@ impl ZkTlsProver {
 
         let stmt_bytes = statement.statement_bytes(&self.shape);
         let mut t = BinTranscript::new(ZKTLS_ZK_DOMAIN);
-        let mut prover = ZkSpineProver::commit(
+        let mut prover = ZkSpineProver::commit_with_profile(
             self.spine_layout.clone(),
             &data,
             &shapes,
             &stmt_bytes,
+            profile,
             rng,
             &mut t,
         )
@@ -1601,8 +1546,20 @@ impl ZkTlsProver {
         Ok(ZkTlsReceipt { co_proof, wiring_proof, opening })
     }
 
-    /// Verify a 128-bit QROM [`ZkTlsReceipt`] against `statement`.
+    /// Verify a [`ZkTlsReceipt`] against `statement` under the default
+    /// [`BinZkProfile::Everyday80`] profile.
     pub fn verify(&self, statement: &ZkTlsStatement, receipt: &ZkTlsReceipt) -> Result<(), ZkTlsError> {
+        self.verify_with_profile(statement, BinZkProfile::Everyday80, receipt)
+    }
+
+    /// Verify a [`ZkTlsReceipt`] against `statement`, strictly enforcing `profile` (rejecting
+    /// any profile downgrade or mismatch before absorbing the commitment).
+    pub fn verify_with_profile(
+        &self,
+        statement: &ZkTlsStatement,
+        profile: BinZkProfile,
+        receipt: &ZkTlsReceipt,
+    ) -> Result<(), ZkTlsError> {
         let wiring = self.spine_wiring_for(statement)?;
         let co = XorAndZkCo::new(&self.spine_layout, "zktls", &self.spine_circuit)
             .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
@@ -1614,11 +1571,12 @@ impl ZkTlsProver {
 
         let stmt_bytes = statement.statement_bytes(&self.shape);
         let mut t = BinTranscript::new(ZKTLS_ZK_DOMAIN);
-        let mut verifier = ZkSpineVerifier::new(
+        let mut verifier = ZkSpineVerifier::new_with_profile(
             self.spine_layout.clone(),
             &shapes,
             &receipt.opening,
             &stmt_bytes,
+            profile,
             &mut t,
         )
         .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
@@ -1684,8 +1642,6 @@ pub fn build_tls13_oracle_session(
     req_nonce: [u8; 12],
     resp_nonce: [u8; 12],
 ) -> Result<(ZkTlsStatement, ZkTlsWitness), ZkTlsError> {
-    use panzk_xorand::chacha20::chacha20_poly1305_encrypt;
-
     shape.validate()?;
     if endpoint_prefix.len() != shape.endpoint_prefix_len {
         return Err(ZkTlsError::InvalidStatement("endpoint_prefix length mismatch".into()));
@@ -1754,4 +1710,1241 @@ pub fn build_tls13_oracle_session(
         resp_inner_plaintext: resp_pt,
     };
     Ok((statement, witness))
+}
+
+// ---------------------------------------------------------------------------
+// Native Word-Spine ChaCha20-Poly1305 (`WordAndZkCo` + `IntMulZkCo` + `WiringZk`)
+// ---------------------------------------------------------------------------
+
+const CHACHA_CONST_0: u64 = 0x6170_7865u64 | (0x3320_646eu64 << 32);
+const CHACHA_CONST_1: u64 = 0x7962_2d32u64 | (0x6b20_6574u64 << 32);
+const INTMUL_OFF_A: usize = 0;
+const INTMUL_OFF_B: usize = 130;
+const INTMUL_OFF_C: usize = 260;
+const INTMUL_BASE_PROD_VARS: usize = 8;
+const INTMUL_MUL_PROD_VARS: usize = 9;
+
+/// Post-quantum zero-knowledge native word-spine receipt for an RFC 8439 / TLS 1.3
+/// `ChaCha20-Poly1305` record, composing:
+/// * [`WordAndZkCo`]: 64-bit word-level ChaCha20 (176 rows/block) + Poly1305 `mod (2^130 - 5)`
+///   additions, quotient reduction, canonical `< 2^130 - 5` check, and final `(acc + s) mod 2^128`
+///   tag addition;
+/// * [`IntMulZkCo`] (`IntMulMode::FixedBase`): `GF(2^320)^*` 130×130-bit unsigned integer
+///   multiplication (1 `IntMul130` per 16-byte Poly1305 block, sharing one clamped `r`);
+/// * [`WiringZk`]: pinning public `nonce`, `aad`, `ct`, `tag` and wiring ChaCha20 block-0 OTK
+///   `(r, s)` into Poly1305 — ALL inside ONE unified `ZkSpine` ([`BinZkProfile::Everyday80`] or
+///   [`BinZkProfile::Standard128`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordChaChaPolyReceipt {
+    pub word_proof: WordAndZkProof,
+    pub intmul_proof: IntMulZkProof,
+    pub wiring_proof: WiringZkProof,
+    pub opening: ZkOpening,
+}
+
+impl WordChaChaPolyReceipt {
+    /// Security profile embedded in this receipt's [`ZkOpening`].
+    pub fn profile(&self) -> BinZkProfile {
+        self.opening.profile()
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.word_proof.byte_len()
+            + self.intmul_proof.byte_len()
+            + self.wiring_proof.byte_len()
+            + self.opening.byte_len()
+    }
+
+    /// Serialize this word-spine receipt into canonical length-prefixed binary bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.byte_len() + 256);
+        buf.extend_from_slice(WORD_RECEIPT_MAGIC);
+        write_word_and_zk_proof(&mut buf, &self.word_proof);
+        write_intmul_zk_proof(&mut buf, &self.intmul_proof);
+        write_wiring_zk_proof(&mut buf, &self.wiring_proof);
+        write_zk_opening(&mut buf, &self.opening);
+        buf
+    }
+
+    /// Deserialize a [`WordChaChaPolyReceipt`] from canonical bytes, rejecting invalid magic,
+    /// truncation, OOM length prefixes, corrupted [`ZkOpening`] / profile metadata, or trailing
+    /// bytes.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ZkTlsError> {
+        let mut r = ByteReader::new(bytes);
+        let magic = r.read_exact::<8>()?;
+        if &magic != WORD_RECEIPT_MAGIC {
+            return Err(ZkTlsError::Serialization("invalid WordChaChaPolyReceipt magic"));
+        }
+        let word_proof = read_word_and_zk_proof(&mut r)?;
+        let intmul_proof = read_intmul_zk_proof(&mut r)?;
+        let wiring_proof = read_wiring_zk_proof(&mut r)?;
+        let opening = read_zk_opening(&mut r)?;
+        if r.remaining() != 0 {
+            return Err(ZkTlsError::Serialization("trailing bytes after WordChaChaPolyReceipt"));
+        }
+        Ok(Self { word_proof, intmul_proof, wiring_proof, opening })
+    }
+}
+
+fn write_word_and_zk_proof(buf: &mut Vec<u8>, p: &WordAndZkProof) {
+    write_zk_sumcheck(buf, &p.outer);
+    for &f in &p.finals {
+        write_ext(buf, f);
+    }
+    write_zk_sumcheck(buf, &p.inner);
+    write_ext(buf, p.seg_val);
+}
+
+fn read_word_and_zk_proof(r: &mut ByteReader<'_>) -> Result<WordAndZkProof, ZkTlsError> {
+    let outer = read_zk_sumcheck(r)?;
+    let finals = [r.read_ext()?, r.read_ext()?, r.read_ext()?];
+    let inner = read_zk_sumcheck(r)?;
+    let seg_val = r.read_ext()?;
+    Ok(WordAndZkProof { outer, finals, inner, seg_val })
+}
+
+fn intmul_proof_template() -> &'static IntMulZkProof {
+    static TEMPLATE: OnceLock<IntMulZkProof> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let mode = IntMulMode::FixedBase { log_n: 2 };
+        let layout = Layout::new(&[("t", mode.segment_vars())]).expect("template layout");
+        let co = IntMulZkCo::new(&layout, "t", mode).expect("template IntMulZkCo");
+        let insts = vec![IntMulInstance::from_ab([0, 0, 0], [0, 0, 0]); 4];
+        let mut rng = XofRng::from_seed([0x5A; 32]);
+        let mut data = vec![0u64; layout.words()];
+        co.fill(&layout, &insts, &mut data, &mut rng);
+        let degrees = ZkCoProver::mask_degrees(&co, &layout);
+        let masks: Vec<Char2Mask> = degrees
+            .iter()
+            .map(|d| Char2Mask::random(d, || BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))))
+            .collect();
+        let bits = ZkBits::new(&layout, &data, &[]);
+        let mut t = BinTranscript::new(b"panzk-zktls/intmul-codec-template/v1");
+        let (proof, _, _) = co
+            .prove_zk(&bits, &masks, &mut rng, &mut t)
+            .expect("deterministic IntMulZkProof template");
+        proof
+    })
+}
+
+fn write_intmul_zk_proof(buf: &mut Vec<u8>, p: &IntMulZkProof) {
+    let write_gkr = |buf: &mut Vec<u8>, layers_len: usize, mut write_layers: Box<dyn FnMut(&mut Vec<u8>) + '_>| {
+        write_u32(buf, layers_len);
+        write_layers(buf);
+    };
+    write_gkr(
+        buf,
+        p.base_gkr.layers.len(),
+        Box::new(|buf| {
+            for layer in &p.base_gkr.layers {
+                write_zk_sumcheck(buf, &layer.sumcheck);
+                write_ext(buf, layer.children[0]);
+                write_ext(buf, layer.children[1]);
+                match layer.prev_lde {
+                    None => buf.push(0),
+                    Some(v) => {
+                        buf.push(1);
+                        write_ext(buf, v);
+                    }
+                }
+            }
+        }),
+    );
+    for &e in &p.base_lde_splits {
+        write_ext(buf, e);
+    }
+    write_gkr(
+        buf,
+        p.mul_gkr.layers.len(),
+        Box::new(|buf| {
+            for layer in &p.mul_gkr.layers {
+                write_zk_sumcheck(buf, &layer.sumcheck);
+                write_ext(buf, layer.children[0]);
+                write_ext(buf, layer.children[1]);
+                match layer.prev_lde {
+                    None => buf.push(0),
+                    Some(v) => {
+                        buf.push(1);
+                        write_ext(buf, v);
+                    }
+                }
+            }
+        }),
+    );
+    for &e in &p.mul_lde_splits {
+        write_ext(buf, e);
+    }
+    write_ext(buf, p.q_hat);
+    write_zk_sumcheck(buf, &p.bilin);
+    write_ext(buf, p.bilin_finals[0]);
+    write_ext(buf, p.bilin_finals[1]);
+    write_zk_sumcheck(buf, &p.linear);
+    write_ext(buf, p.seg_val);
+    write_ext(buf, p.last_ldes[0]);
+    write_ext(buf, p.last_ldes[1]);
+}
+
+fn read_intmul_zk_proof(r: &mut ByteReader<'_>) -> Result<IntMulZkProof, ZkTlsError> {
+    let tmpl = intmul_proof_template();
+    let mut base_gkr = tmpl.base_gkr.clone();
+    base_gkr.layers.clear();
+    let n_base = r.read_len(4)?;
+    if n_base > 32 {
+        return Err(ZkTlsError::Serialization("base_gkr layer count out of range"));
+    }
+    for _ in 0..n_base {
+        let mut layer = tmpl.base_gkr.layers[0].clone();
+        layer.sumcheck = read_zk_sumcheck(r)?;
+        layer.children = [r.read_ext()?, r.read_ext()?];
+        layer.prev_lde = match r.read_exact::<1>()?[0] {
+            0 => None,
+            1 => Some(r.read_ext()?),
+            _ => return Err(ZkTlsError::Serialization("invalid prev_lde tag in base_gkr")),
+        };
+        base_gkr.layers.push(layer);
+    }
+    let mut base_lde_splits = [BinExt::ZERO; INTMUL_BASE_PROD_VARS];
+    for slot in &mut base_lde_splits {
+        *slot = r.read_ext()?;
+    }
+
+    let mut mul_gkr = tmpl.mul_gkr.clone();
+    mul_gkr.layers.clear();
+    let n_mul = r.read_len(4)?;
+    if n_mul > 32 {
+        return Err(ZkTlsError::Serialization("mul_gkr layer count out of range"));
+    }
+    for _ in 0..n_mul {
+        let mut layer = tmpl.mul_gkr.layers[0].clone();
+        layer.sumcheck = read_zk_sumcheck(r)?;
+        layer.children = [r.read_ext()?, r.read_ext()?];
+        layer.prev_lde = match r.read_exact::<1>()?[0] {
+            0 => None,
+            1 => Some(r.read_ext()?),
+            _ => return Err(ZkTlsError::Serialization("invalid prev_lde tag in mul_gkr")),
+        };
+        mul_gkr.layers.push(layer);
+    }
+    let mut mul_lde_splits = [BinExt::ZERO; INTMUL_MUL_PROD_VARS];
+    for slot in &mut mul_lde_splits {
+        *slot = r.read_ext()?;
+    }
+
+    let q_hat = r.read_ext()?;
+    let bilin = read_zk_sumcheck(r)?;
+    let bilin_finals = [r.read_ext()?, r.read_ext()?];
+    let linear = read_zk_sumcheck(r)?;
+    let seg_val = r.read_ext()?;
+    let last_ldes = [r.read_ext()?, r.read_ext()?];
+
+    Ok(IntMulZkProof {
+        base_gkr,
+        base_lde_splits,
+        mul_gkr,
+        mul_lde_splits,
+        q_hat,
+        bilin,
+        bilin_finals,
+        linear,
+        seg_val,
+        last_ldes,
+    })
+}
+
+fn word_apply_rotr32(l: &WordLin, r: u8) -> WordLin {
+    let r = r & 31;
+    let mut out = WordLin {
+        terms: Vec::with_capacity(l.terms.len()),
+        constant: ShiftOp::Rotr32(r).apply(l.constant),
+    };
+    for &(w, op) in &l.terms {
+        let next = match op {
+            ShiftOp::Id => ShiftOp::Rotr32(r),
+            ShiftOp::Rotr32(k) => ShiftOp::Rotr32((k + r) & 31),
+            ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1: false } => {
+                ShiftOp::LaneRot32 { src_hi, dst_hi, rotr: (rotr + r) & 31, sll1: false }
+            }
+            other => panic!("unsupported Rotr32({r}) composition on {other:?}"),
+        };
+        out.terms.push((w, next));
+    }
+    out.xor_with(&WordLin::zero())
+}
+
+fn word_apply_sll32_one(l: &WordLin) -> WordLin {
+    let mut terms = Vec::with_capacity(l.terms.len() * 2);
+    for &(w, op) in &l.terms {
+        match op {
+            ShiftOp::Id => terms.push((w, ShiftOp::Sll32(1))),
+            ShiftOp::Rotr32(k) => {
+                terms.push((w, ShiftOp::LaneRot32 { src_hi: false, dst_hi: false, rotr: k, sll1: true }));
+                terms.push((w, ShiftOp::LaneRot32 { src_hi: true, dst_hi: true, rotr: k, sll1: true }));
+            }
+            ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1: false } => {
+                terms.push((w, ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1: true }));
+            }
+            other => panic!("unsupported Sll32(1) composition on {other:?}"),
+        }
+    }
+    WordLin { terms, constant: ShiftOp::Sll32(1).apply(l.constant) }.xor_with(&WordLin::zero())
+}
+
+fn word_lane_move(l: &WordLin, from_hi: bool, to_hi: bool) -> WordLin {
+    let lane_const = if from_hi { (l.constant >> 32) as u32 } else { l.constant as u32 };
+    let constant = if to_hi { (lane_const as u64) << 32 } else { lane_const as u64 };
+    let mut terms = Vec::with_capacity(l.terms.len());
+    for &(w, op) in &l.terms {
+        match op {
+            ShiftOp::Id => {
+                terms.push((w, ShiftOp::LaneRot32 { src_hi: from_hi, dst_hi: to_hi, rotr: 0, sll1: false }))
+            }
+            ShiftOp::Rotr32(k) => {
+                terms.push((w, ShiftOp::LaneRot32 { src_hi: from_hi, dst_hi: to_hi, rotr: k, sll1: false }))
+            }
+            ShiftOp::LaneRot32 { src_hi, dst_hi, rotr, sll1: false } => {
+                if dst_hi == from_hi {
+                    terms.push((w, ShiftOp::LaneRot32 { src_hi, dst_hi: to_hi, rotr, sll1: false }));
+                }
+            }
+            other => panic!("unsupported lane_move on {other:?}"),
+        }
+    }
+    WordLin { terms, constant }.xor_with(&WordLin::zero())
+}
+
+fn add32_single_entry_lin(a: &WordLin, b: &WordLin, sum: &WordLin) -> BitAndEntry {
+    let a_xor_s = a.xor_with(sum);
+    let b_xor_s = b.xor_with(sum);
+    let cin = a.xor_with(b).xor_with(sum);
+    BitAndEntry {
+        a: word_apply_sll32_one(&b_xor_s),
+        b: word_apply_sll32_one(&a_xor_s),
+        c: word_apply_sll32_one(&cin).xor_with(&cin),
+    }
+}
+
+fn add64_witness(a: u64, b: u64, cin_bit: bool) -> (u64, u64) {
+    let sum = a.wrapping_add(b).wrapping_add(cin_bit as u64);
+    let cin = a ^ b ^ sum;
+    let carry = ((a ^ cin) & (b ^ cin)) ^ cin;
+    (sum, carry)
+}
+
+fn push_add64_carry(
+    entries: &mut Vec<BitAndEntry>,
+    a: &WordLin,
+    b: &WordLin,
+    cin_bit0: &WordLin,
+    sum: &WordLin,
+    carry_w: usize,
+) {
+    let cin = WordLin::shifted(carry_w, ShiftOp::Sll(1)).xor_with(cin_bit0);
+    entries.push(BitAndEntry {
+        a: a.xor_with(&cin),
+        b: b.xor_with(&cin),
+        c: cin.xor_with(&WordLin::word(carry_w)),
+    });
+    entries.push(BitAndEntry {
+        a: WordLin::zero(),
+        b: WordLin::zero(),
+        c: a.xor_with(b).xor_with(&cin).xor_with(sum),
+    });
+}
+
+fn push_add64_carry_free_no_ovf(
+    entries: &mut Vec<BitAndEntry>,
+    a: &WordLin,
+    b: &WordLin,
+    cin_bit0: &WordLin,
+    sum: &WordLin,
+    k_srl1: &WordLin,
+) {
+    let k = a.xor_with(b).xor_with(sum);
+    entries.push(BitAndEntry {
+        a: b.xor_with(sum),
+        b: a.xor_with(sum),
+        c: k.xor_with(k_srl1),
+    });
+    entries.push(BitAndEntry {
+        a: k.xor_with(cin_bit0),
+        b: WordLin::from_const(1),
+        c: WordLin::zero(),
+    });
+}
+
+fn push_linear_zero(entries: &mut Vec<BitAndEntry>, c: WordLin) {
+    entries.push(BitAndEntry { a: WordLin::zero(), b: WordLin::zero(), c });
+}
+
+struct EncBlockLayout {
+    pt_words: Vec<usize>,
+    ct_words: Vec<usize>,
+    intermediates: Vec<usize>,
+}
+
+struct PolyStepPreAdd {
+    sc_mask: usize,
+    b_eff_words: [Option<usize>; 3],
+    blk: [u64; 3],
+    b_plus_5: [u64; 3],
+    sum: [usize; 3],
+    ac: [usize; 2],
+    sum2_ext: usize,
+}
+
+struct PolyStepLayout {
+    pre: Option<PolyStepPreAdd>,
+    p: [usize; 4],
+    q: [usize; 2],
+    fq: [usize; 2],
+    fqc0: usize,
+    an: [usize; 3],
+    pc: [usize; 3],
+}
+
+struct WordChaChaPolyLayout {
+    key: [usize; 4],
+    nonce_w: [usize; 2],
+    otk_intermediates: Vec<usize>,
+    otk: [usize; 4],
+    enc_blocks: Vec<EncBlockLayout>,
+    mac_data: Vec<u8>,
+    poly_steps: Vec<PolyStepLayout>,
+    canon_u: [usize; 3],
+    canon_uc: [usize; 2],
+    tag_words: [usize; 2],
+    tag_tc: [usize; 2],
+}
+
+fn emit_chacha20_rounds(
+    init: &[WordLin; 8],
+    alloc: &mut dyn FnMut() -> usize,
+    entries: &mut Vec<BitAndEntry>,
+) -> ([WordLin; 8], Vec<usize>) {
+    let mut intermediates = Vec::with_capacity(160);
+    let mut st = init.clone();
+    let qr_pair = |a: &mut WordLin,
+                   b: &mut WordLin,
+                   c: &mut WordLin,
+                   d: &mut WordLin,
+                   alloc: &mut dyn FnMut() -> usize,
+                   intermediates: &mut Vec<usize>,
+                   entries: &mut Vec<BitAndEntry>| {
+        let a1 = alloc();
+        intermediates.push(a1);
+        entries.push(add32_single_entry_lin(a, b, &WordLin::word(a1)));
+        *a = WordLin::word(a1);
+        *d = word_apply_rotr32(&d.xor_with(a), 16);
+
+        let c1 = alloc();
+        intermediates.push(c1);
+        entries.push(add32_single_entry_lin(c, d, &WordLin::word(c1)));
+        *c = WordLin::word(c1);
+        *b = word_apply_rotr32(&b.xor_with(c), 20);
+
+        let a2 = alloc();
+        intermediates.push(a2);
+        entries.push(add32_single_entry_lin(a, b, &WordLin::word(a2)));
+        *a = WordLin::word(a2);
+        *d = word_apply_rotr32(&d.xor_with(a), 24);
+
+        let c2 = alloc();
+        intermediates.push(c2);
+        entries.push(add32_single_entry_lin(c, d, &WordLin::word(c2)));
+        *c = WordLin::word(c2);
+        *b = word_apply_rotr32(&b.xor_with(c), 25);
+    };
+    let rot_row_left1 = |x0: &WordLin, x1: &WordLin| -> (WordLin, WordLin) {
+        (
+            word_lane_move(x0, true, false).xor_with(&word_lane_move(x1, false, true)),
+            word_lane_move(x1, true, false).xor_with(&word_lane_move(x0, false, true)),
+        )
+    };
+    let rot_row_right1 = |x0: &WordLin, x1: &WordLin| -> (WordLin, WordLin) {
+        (
+            word_lane_move(x1, true, false).xor_with(&word_lane_move(x0, false, true)),
+            word_lane_move(x0, true, false).xor_with(&word_lane_move(x1, false, true)),
+        )
+    };
+
+    for _ in 0..10 {
+        let [mut r00, mut r01, mut r10, mut r11, mut r20, mut r21, mut r30, mut r31] = st;
+        qr_pair(&mut r00, &mut r10, &mut r20, &mut r30, alloc, &mut intermediates, entries);
+        qr_pair(&mut r01, &mut r11, &mut r21, &mut r31, alloc, &mut intermediates, entries);
+
+        let (mut d10, mut d11) = rot_row_left1(&r10, &r11);
+        let (mut d20, mut d21) = (r21, r20);
+        let (mut d30, mut d31) = rot_row_right1(&r30, &r31);
+
+        qr_pair(&mut r00, &mut d10, &mut d20, &mut d30, alloc, &mut intermediates, entries);
+        qr_pair(&mut r01, &mut d11, &mut d21, &mut d31, alloc, &mut intermediates, entries);
+
+        let (u10, u11) = rot_row_right1(&d10, &d11);
+        let (u20, u21) = (d21, d20);
+        let (u30, u31) = rot_row_left1(&d30, &d31);
+        st = [r00, r01, u10, u11, u20, u21, u30, u31];
+    }
+    (st, intermediates)
+}
+
+fn eval_chacha20_rounds(init: [u64; 8]) -> ([u64; 8], Vec<u64>) {
+    let mut intermediates = Vec::with_capacity(160);
+    let mut st = init;
+    let qr_eval = |a: &mut u64, b: &mut u64, c: &mut u64, d: &mut u64, out: &mut Vec<u64>| {
+        *a = add32_pair_witness(*a, *b).0;
+        out.push(*a);
+        *d = ShiftOp::Rotr32(16).apply(*d ^ *a);
+
+        *c = add32_pair_witness(*c, *d).0;
+        out.push(*c);
+        *b = ShiftOp::Rotr32(20).apply(*b ^ *c);
+
+        *a = add32_pair_witness(*a, *b).0;
+        out.push(*a);
+        *d = ShiftOp::Rotr32(24).apply(*d ^ *a);
+
+        *c = add32_pair_witness(*c, *d).0;
+        out.push(*c);
+        *b = ShiftOp::Rotr32(25).apply(*b ^ *c);
+    };
+    let rot_left1 = |x0: u64, x1: u64| -> (u64, u64) { ((x0 >> 32) | (x1 << 32), (x1 >> 32) | (x0 << 32)) };
+    let rot_right1 = |x0: u64, x1: u64| -> (u64, u64) { ((x1 >> 32) | (x0 << 32), (x0 >> 32) | (x1 << 32)) };
+
+    for _ in 0..10 {
+        let [mut r00, mut r01, mut r10, mut r11, mut r20, mut r21, mut r30, mut r31] = st;
+        qr_eval(&mut r00, &mut r10, &mut r20, &mut r30, &mut intermediates);
+        qr_eval(&mut r01, &mut r11, &mut r21, &mut r31, &mut intermediates);
+
+        let (mut d10, mut d11) = rot_left1(r10, r11);
+        let (mut d20, mut d21) = (r21, r20);
+        let (mut d30, mut d31) = rot_right1(r30, r31);
+
+        qr_eval(&mut r00, &mut d10, &mut d20, &mut d30, &mut intermediates);
+        qr_eval(&mut r01, &mut d11, &mut d21, &mut d31, &mut intermediates);
+
+        let (u10, u11) = rot_right1(d10, d11);
+        let (u20, u21) = (d21, d20);
+        let (u30, u31) = rot_left1(d30, d31);
+        st = [r00, r01, u10, u11, u20, u21, u30, u31];
+    }
+    (st, intermediates)
+}
+
+fn build_word_chacha_poly_system(aad: &[u8], ct: &[u8]) -> (WordSystem, WordChaChaPolyLayout) {
+    let mut next_word = 0usize;
+    let mut alloc = || {
+        let id = next_word;
+        next_word += 1;
+        id
+    };
+    let mut entries = Vec::new();
+
+    let key = [alloc(), alloc(), alloc(), alloc()];
+    let nonce_w = [alloc(), alloc()];
+
+    // Block 0 (`counter = 0`): generates the 32-byte Poly1305 OTK `r_raw || s` in `otk[0..4]`.
+    let init0: [WordLin; 8] = [
+        WordLin::from_const(CHACHA_CONST_0),
+        WordLin::from_const(CHACHA_CONST_1),
+        WordLin::word(key[0]),
+        WordLin::word(key[1]),
+        WordLin::word(key[2]),
+        WordLin::word(key[3]),
+        WordLin::word(nonce_w[0]),
+        WordLin::word(nonce_w[1]),
+    ];
+    let (st0, otk_intermediates) = emit_chacha20_rounds(&init0, &mut alloc, &mut entries);
+    let otk: [usize; 4] = core::array::from_fn(|i| {
+        let w = alloc();
+        entries.push(add32_single_entry_lin(&st0[i], &init0[i], &WordLin::word(w)));
+        w
+    });
+
+    // Data blocks `1..=n_enc` (`counter = b as u32`): encrypt each 64-byte plaintext chunk.
+    let n_enc = ct.len().div_ceil(64);
+    let mut enc_blocks = Vec::with_capacity(n_enc);
+    for blk_idx in 0..n_enc {
+        let counter = (blk_idx + 1) as u32;
+        let chunk_bytes = (ct.len() - 64 * blk_idx).min(64);
+        let chunk_words = chunk_bytes.div_ceil(8);
+        let pt_words: Vec<usize> = (0..chunk_words).map(|_| alloc()).collect();
+        let ct_words: Vec<usize> = (0..chunk_words).map(|_| alloc()).collect();
+        let init_b: [WordLin; 8] = [
+            WordLin::from_const(CHACHA_CONST_0),
+            WordLin::from_const(CHACHA_CONST_1),
+            WordLin::word(key[0]),
+            WordLin::word(key[1]),
+            WordLin::word(key[2]),
+            WordLin::word(key[3]),
+            WordLin::word(nonce_w[0]).xor_with(&WordLin::from_const(counter as u64)),
+            WordLin::word(nonce_w[1]),
+        ];
+        let (st_b, intermediates) = emit_chacha20_rounds(&init_b, &mut alloc, &mut entries);
+        for i in 0..chunk_words {
+            let ks_lin = WordLin::word(ct_words[i]).xor_with(&WordLin::word(pt_words[i]));
+            entries.push(add32_single_entry_lin(&st_b[i], &init_b[i], &ks_lin));
+        }
+        enc_blocks.push(EncBlockLayout { pt_words, ct_words, intermediates });
+    }
+
+    // Poly1305 steps over `mac_data = pad16(aad) || pad16(ct) || len(aad) || len(ct)`.
+    let (mac_data, _) = aead_poly1305_data(aad, ct);
+    let n_poly = mac_data.len() / 16;
+    let mut poly_steps = Vec::with_capacity(n_poly);
+    let mut prev_an: Option<[usize; 3]> = None;
+
+    for step_idx in 0..n_poly {
+        let chunk = &mac_data[16 * step_idx..16 * step_idx + 16];
+        let blk = [
+            u64::from_le_bytes(chunk[0..8].try_into().unwrap()),
+            u64::from_le_bytes(chunk[8..16].try_into().unwrap()),
+            1u64,
+        ];
+
+        // Equation A (`step_idx >= 1`): `acc + blk + 5 * sc == sum + 2^130 * sc`, `sum < 2^130`.
+        // (For `step_idx == 0`, `acc == 0` so `sum == blk` is pinned directly in `Wiring` on `IntMulZkCo`.)
+        let pre = if let Some(acc) = prev_an {
+            let sc_mask = alloc();
+            push_linear_zero(
+                &mut entries,
+                WordLin::word(sc_mask).xor_with(&WordLin::shifted(sc_mask, ShiftOp::Rotr64(1))),
+            );
+            let (b0_p5, c0) = blk[0].overflowing_add(5);
+            let (b1_p5, c1) = blk[1].overflowing_add(c0 as u64);
+            let b2_p5 = blk[2] + (c1 as u64);
+            let b_plus_5 = [b0_p5, b1_p5, b2_p5];
+            let mut b_eff_words = [None; 3];
+            let mut b_eff_lin = [WordLin::zero(), WordLin::zero(), WordLin::zero()];
+            let mut b_eff_srl1 = [WordLin::zero(), WordLin::zero(), WordLin::zero()];
+            for i in 0..3 {
+                let diff = blk[i] ^ b_plus_5[i];
+                if diff == 0 {
+                    b_eff_lin[i] = WordLin::from_const(blk[i]);
+                    b_eff_srl1[i] = WordLin::from_const(blk[i] >> 1);
+                } else {
+                    let w = alloc();
+                    b_eff_words[i] = Some(w);
+                    entries.push(BitAndEntry {
+                        a: WordLin::word(sc_mask),
+                        b: WordLin::from_const(diff),
+                        c: WordLin::from_const(blk[i]).xor_with(&WordLin::word(w)),
+                    });
+                    b_eff_lin[i] = WordLin::word(w);
+                    b_eff_srl1[i] = WordLin::shifted(w, ShiftOp::Srl(1));
+                }
+            }
+            let sum = [alloc(), alloc(), alloc()];
+            push_linear_zero(&mut entries, WordLin::shifted(sum[2], ShiftOp::Srl(2)));
+            let ac = [alloc(), alloc()];
+            push_add64_carry(
+                &mut entries,
+                &WordLin::word(acc[0]),
+                &b_eff_lin[0],
+                &WordLin::zero(),
+                &WordLin::word(sum[0]),
+                ac[0],
+            );
+            push_add64_carry(
+                &mut entries,
+                &WordLin::word(acc[1]),
+                &b_eff_lin[1],
+                &WordLin::shifted(ac[0], ShiftOp::Srl(63)),
+                &WordLin::word(sum[1]),
+                ac[1],
+            );
+            let sum2_ext = alloc();
+            entries.push(BitAndEntry {
+                a: WordLin::word(sc_mask),
+                b: WordLin::from_const(4),
+                c: WordLin::word(sum[2]).xor_with(&WordLin::word(sum2_ext)),
+            });
+            let k_srl1 = WordLin::shifted(acc[2], ShiftOp::Srl(1))
+                .xor_with(&b_eff_srl1[2])
+                .xor_with(&WordLin::shifted(sum2_ext, ShiftOp::Srl(1)));
+            push_add64_carry_free_no_ovf(
+                &mut entries,
+                &WordLin::word(acc[2]),
+                &b_eff_lin[2],
+                &WordLin::shifted(ac[1], ShiftOp::Srl(63)),
+                &WordLin::word(sum2_ext),
+                &k_srl1,
+            );
+            Some(PolyStepPreAdd { sc_mask, b_eff_words, blk, b_plus_5, sum, ac, sum2_ext })
+        } else {
+            None
+        };
+
+        // Equation B: `prod + 5 * q == acc_next + 2^130 * q` with `q < 2^124`, `acc_next < 2^130`.
+        let p = [alloc(), alloc(), alloc(), alloc()];
+        let q = [alloc(), alloc()];
+        push_linear_zero(&mut entries, WordLin::shifted(q[1], ShiftOp::Srl(60)));
+        let fq = [alloc(), alloc()];
+        let fqc0 = alloc();
+        push_add64_carry(
+            &mut entries,
+            &WordLin::word(q[0]),
+            &WordLin::shifted(q[0], ShiftOp::Sll(2)),
+            &WordLin::zero(),
+            &WordLin::word(fq[0]),
+            fqc0,
+        );
+        let b_fq1 = WordLin::shifted(q[0], ShiftOp::Srl(62)).xor_with(&WordLin::shifted(q[1], ShiftOp::Sll(2)));
+        let k_fq1_srl1 = WordLin::shifted(q[1], ShiftOp::Srl(1))
+            .xor_with(&WordLin::shifted(q[0], ShiftOp::Srl(63)))
+            .xor_with(&WordLin::shifted(q[1], ShiftOp::Sll(1)))
+            .xor_with(&WordLin::shifted(fq[1], ShiftOp::Srl(1)));
+        push_add64_carry_free_no_ovf(
+            &mut entries,
+            &WordLin::word(q[1]),
+            &b_fq1,
+            &WordLin::shifted(fqc0, ShiftOp::Srl(63)),
+            &WordLin::word(fq[1]),
+            &k_fq1_srl1,
+        );
+
+        let an = [alloc(), alloc(), alloc()];
+        push_linear_zero(&mut entries, WordLin::shifted(an[2], ShiftOp::Srl(2)));
+        let pc = [alloc(), alloc(), alloc()];
+        push_add64_carry(
+            &mut entries,
+            &WordLin::word(p[0]),
+            &WordLin::word(fq[0]),
+            &WordLin::zero(),
+            &WordLin::word(an[0]),
+            pc[0],
+        );
+        push_add64_carry(
+            &mut entries,
+            &WordLin::word(p[1]),
+            &WordLin::word(fq[1]),
+            &WordLin::shifted(pc[0], ShiftOp::Srl(63)),
+            &WordLin::word(an[1]),
+            pc[1],
+        );
+        let lhs2 = WordLin::word(an[2]).xor_with(&WordLin::shifted(q[0], ShiftOp::Sll(2)));
+        push_add64_carry(
+            &mut entries,
+            &WordLin::word(p[2]),
+            &WordLin::zero(),
+            &WordLin::shifted(pc[1], ShiftOp::Srl(63)),
+            &lhs2,
+            pc[2],
+        );
+        let lhs3 = WordLin::shifted(q[0], ShiftOp::Srl(62)).xor_with(&WordLin::shifted(q[1], ShiftOp::Sll(2)));
+        let k_p3_srl1 = WordLin::shifted(p[3], ShiftOp::Srl(1))
+            .xor_with(&WordLin::shifted(q[0], ShiftOp::Srl(63)))
+            .xor_with(&WordLin::shifted(q[1], ShiftOp::Sll(1)));
+        push_add64_carry_free_no_ovf(
+            &mut entries,
+            &WordLin::word(p[3]),
+            &WordLin::zero(),
+            &WordLin::shifted(pc[2], ShiftOp::Srl(63)),
+            &lhs3,
+            &k_p3_srl1,
+        );
+
+        prev_an = Some(an);
+        poly_steps.push(PolyStepLayout { pre, p, q, fq, fqc0, an, pc });
+    }
+
+    // Equation C: Canonical final accumulator `acc_final + 5 < 2^130` (`acc_final < 2^130 - 5`).
+    let af = prev_an.expect("at least one Poly1305 step");
+    let canon_u = [alloc(), alloc(), alloc()];
+    let canon_uc = [alloc(), alloc()];
+    push_add64_carry(
+        &mut entries,
+        &WordLin::word(af[0]),
+        &WordLin::from_const(5),
+        &WordLin::zero(),
+        &WordLin::word(canon_u[0]),
+        canon_uc[0],
+    );
+    push_add64_carry(
+        &mut entries,
+        &WordLin::word(af[1]),
+        &WordLin::zero(),
+        &WordLin::shifted(canon_uc[0], ShiftOp::Srl(63)),
+        &WordLin::word(canon_u[1]),
+        canon_uc[1],
+    );
+    let k_u2_srl1 =
+        WordLin::shifted(af[2], ShiftOp::Srl(1)).xor_with(&WordLin::shifted(canon_u[2], ShiftOp::Srl(1)));
+    push_add64_carry_free_no_ovf(
+        &mut entries,
+        &WordLin::word(af[2]),
+        &WordLin::zero(),
+        &WordLin::shifted(canon_uc[1], ShiftOp::Srl(63)),
+        &WordLin::word(canon_u[2]),
+        &k_u2_srl1,
+    );
+    push_linear_zero(&mut entries, WordLin::shifted(canon_u[2], ShiftOp::Srl(2)));
+
+    // Equation D: Final Poly1305 tag `tag == (acc_final[0..128] + s) mod 2^128` (`s = otk[2..4]`).
+    let tag_words = [alloc(), alloc()];
+    let tag_tc = [alloc(), alloc()];
+    push_add64_carry(
+        &mut entries,
+        &WordLin::word(af[0]),
+        &WordLin::word(otk[2]),
+        &WordLin::zero(),
+        &WordLin::word(tag_words[0]),
+        tag_tc[0],
+    );
+    push_add64_carry(
+        &mut entries,
+        &WordLin::word(af[1]),
+        &WordLin::word(otk[3]),
+        &WordLin::shifted(tag_tc[0], ShiftOp::Srl(63)),
+        &WordLin::word(tag_words[1]),
+        tag_tc[1],
+    );
+
+    let sys = WordSystem { word_count: next_word, entries };
+    let layout = WordChaChaPolyLayout {
+        key,
+        nonce_w,
+        otk_intermediates,
+        otk,
+        enc_blocks,
+        mac_data,
+        poly_steps,
+        canon_u,
+        canon_uc,
+        tag_words,
+        tag_tc,
+    };
+    (sys, layout)
+}
+
+fn build_word_chacha_poly_wiring(
+    spine_layout: &Layout,
+    word_co: &WordAndZkCo<'_>,
+    intmul_co: &IntMulZkCo,
+    wlayout: &WordChaChaPolyLayout,
+    nonce: &[u8; 12],
+    ct: &[u8],
+    tag: &[u8; 16],
+) -> Wiring {
+    let mut w = Wiring::default();
+
+    // 1. Public nonce (`nonce_w[0] = (0u32, nonce[0])`, `nonce_w[1] = (nonce[1], nonce[2])`).
+    let n0 = u32::from_le_bytes(nonce[0..4].try_into().unwrap()) as u64;
+    let n1 = u32::from_le_bytes(nonce[4..8].try_into().unwrap()) as u64;
+    let n2 = u32::from_le_bytes(nonce[8..12].try_into().unwrap()) as u64;
+    w.fix_word(word_co.bit_position(spine_layout, wlayout.nonce_w[0], 0), n0 << 32, 64);
+    w.fix_word(word_co.bit_position(spine_layout, wlayout.nonce_w[1], 0), n1 | (n2 << 32), 64);
+
+    // 2. Public ciphertext bytes on ChaCha20 encryption blocks `1..=n_enc`.
+    for (byte_idx, &cb) in ct.iter().enumerate() {
+        let blk_idx = byte_idx / 64;
+        let in_blk = byte_idx % 64;
+        let word_idx = wlayout.enc_blocks[blk_idx].ct_words[in_blk / 8];
+        w.fix_word(word_co.bit_position(spine_layout, word_idx, 8 * (in_blk % 8)), cb as u64, 8);
+    }
+
+    // 3. Wire ChaCha20 block-0 OTK `r_raw` (`otk[0..2]`) into clamped `IntMulZkCo` fixed base `a[0]`.
+    for j in 0..128 {
+        let dst = intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_A, j);
+        if is_poly1305_r_bit_kept(j) {
+            let src = word_co.bit_position(spine_layout, wlayout.otk[j / 64], j % 64);
+            w.equal(src, dst);
+        } else {
+            w.fix(dst, false);
+        }
+    }
+    w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_A, 128), false);
+    w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_A, 129), false);
+
+    // 4. Wire every Poly1305 step's `sum` (`b[k]`) and `prod` (`c[k]`) between `WordAndZkCo` and `IntMulZkCo`.
+    for (step_idx, step) in wlayout.poly_steps.iter().enumerate() {
+        if let Some(pre) = &step.pre {
+            for j in 0..64 {
+                w.equal(
+                    word_co.bit_position(spine_layout, pre.sum[0], j),
+                    intmul_co.bit_position(spine_layout, step_idx, INTMUL_OFF_B, j),
+                );
+                w.equal(
+                    word_co.bit_position(spine_layout, pre.sum[1], j),
+                    intmul_co.bit_position(spine_layout, step_idx, INTMUL_OFF_B, 64 + j),
+                );
+            }
+            for j in 0..2 {
+                w.equal(
+                    word_co.bit_position(spine_layout, pre.sum[2], j),
+                    intmul_co.bit_position(spine_layout, step_idx, INTMUL_OFF_B, 128 + j),
+                );
+            }
+        } else {
+            // Step 0 (`acc_0 = 0`): `b[0]` is directly the public first 16-byte `mac_data` block + `2^128`!
+            let b0 = u64::from_le_bytes(wlayout.mac_data[0..8].try_into().unwrap());
+            let b1 = u64::from_le_bytes(wlayout.mac_data[8..16].try_into().unwrap());
+            for j in 0..64 {
+                w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_B, j), ((b0 >> j) & 1) == 1);
+                w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_B, 64 + j), ((b1 >> j) & 1) == 1);
+            }
+            w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_B, 128), true);
+            w.fix(intmul_co.bit_position(spine_layout, 0, INTMUL_OFF_B, 129), false);
+        }
+        for limb in 0..4 {
+            for j in 0..64 {
+                w.equal(
+                    word_co.bit_position(spine_layout, step.p[limb], j),
+                    intmul_co.bit_position(spine_layout, step_idx, INTMUL_OFF_C, 64 * limb + j),
+                );
+            }
+        }
+        for j in 256..260 {
+            w.fix(intmul_co.bit_position(spine_layout, step_idx, INTMUL_OFF_C, j), false);
+        }
+    }
+
+    // 5. Public 16-byte Poly1305 tag (`tag_words[0..2]`).
+    let t0 = u64::from_le_bytes(tag[0..8].try_into().unwrap());
+    let t1 = u64::from_le_bytes(tag[8..16].try_into().unwrap());
+    w.fix_word(word_co.bit_position(spine_layout, wlayout.tag_words[0], 0), t0, 64);
+    w.fix_word(word_co.bit_position(spine_layout, wlayout.tag_words[1], 0), t1, 64);
+
+    w
+}
+
+fn word_aead_statement_bytes(
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct: &[u8],
+    tag: &[u8; 16],
+    pt_len: usize,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(WORD_STATEMENT_MAGIC.len() + 52 + aad.len() + ct.len());
+    out.extend_from_slice(WORD_STATEMENT_MAGIC);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+    out.extend_from_slice(aad);
+    out.extend_from_slice(&(ct.len() as u64).to_le_bytes());
+    out.extend_from_slice(ct);
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&(pt_len as u64).to_le_bytes());
+    out
+}
+
+/// Prove an RFC 8439 / TLS 1.3 `ChaCha20-Poly1305` record natively on the unified word-spine
+/// (`WordAndZkCo` 64-bit ChaCha20 + Poly1305 reduction + `IntMulZkCo` `FixedBase` `IntMul130`
+/// + `WiringZk`), hiding `(key, otk, pt)` under `profile` ([`BinZkProfile::Everyday80`] or
+/// [`BinZkProfile::Standard128`]).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_tls_record_word_spine(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct: &[u8],
+    tag: &[u8; 16],
+    pt: &[u8],
+    profile: BinZkProfile,
+    rng: &mut XofRng,
+) -> Result<WordChaChaPolyReceipt, ZkTlsError> {
+    if pt.len() != ct.len() {
+        return Err(ZkTlsError::InvalidStatement(format!(
+            "plaintext length {} != ciphertext length {}",
+            pt.len(),
+            ct.len()
+        )));
+    }
+    let (expected_ct, expected_tag) = chacha20_poly1305_encrypt(key, nonce, aad, pt);
+    if expected_ct.as_slice() != ct || &expected_tag != tag {
+        return Err(ZkTlsError::Witness(
+            "witness (key, pt) does not match public (nonce, aad, ct, tag)".into(),
+        ));
+    }
+
+    let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct);
+    let n_poly = wlayout.poly_steps.len();
+    let log_n = n_poly.max(4).next_power_of_two().trailing_zeros() as usize;
+    let intmul_mode = IntMulMode::FixedBase { log_n };
+
+    let spine_layout = Layout::new(&[
+        ("word_aead", word_sys.segment_vars()),
+        ("poly_intmul", intmul_mode.segment_vars()),
+    ])
+    .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+
+    let word_co = WordAndZkCo::new(&spine_layout, "word_aead", &word_sys)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    let intmul_co = IntMulZkCo::new(&spine_layout, "poly_intmul", intmul_mode)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+
+    // Populate the committed 64-bit witness vector for `word_sys`.
+    let read_u32 = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+    let pack2 = |lo: u32, hi: u32| (lo as u64) | ((hi as u64) << 32);
+    let key_w: [u64; 4] = core::array::from_fn(|i| pack2(read_u32(key, 2 * i), read_u32(key, 2 * i + 1)));
+    let nonce_w0 = (read_u32(nonce, 0) as u64) << 32;
+    let nonce_w1 = pack2(read_u32(nonce, 1), read_u32(nonce, 2));
+
+    let mut words = vec![0u64; word_sys.word_count];
+    for i in 0..4 {
+        words[wlayout.key[i]] = key_w[i];
+    }
+    words[wlayout.nonce_w[0]] = nonce_w0;
+    words[wlayout.nonce_w[1]] = nonce_w1;
+
+    // Block 0 (OTK):
+    let init0 = [CHACHA_CONST_0, CHACHA_CONST_1, key_w[0], key_w[1], key_w[2], key_w[3], nonce_w0, nonce_w1];
+    let (st0, inter0) = eval_chacha20_rounds(init0);
+    for (&idx, &val) in wlayout.otk_intermediates.iter().zip(&inter0) {
+        words[idx] = val;
+    }
+    let mut otk_bytes = [0u8; 32];
+    for i in 0..4 {
+        let w = add32_pair_witness(st0[i], init0[i]).0;
+        words[wlayout.otk[i]] = w;
+        otk_bytes[8 * i..8 * i + 8].copy_from_slice(&w.to_le_bytes());
+    }
+
+    // Encryption blocks `1..=n_enc`:
+    for (blk_idx, blk_lay) in wlayout.enc_blocks.iter().enumerate() {
+        let counter = (blk_idx + 1) as u32;
+        let init_b = [
+            CHACHA_CONST_0,
+            CHACHA_CONST_1,
+            key_w[0],
+            key_w[1],
+            key_w[2],
+            key_w[3],
+            nonce_w0 ^ (counter as u64),
+            nonce_w1,
+        ];
+        let (st_b, inter_b) = eval_chacha20_rounds(init_b);
+        for (&idx, &val) in blk_lay.intermediates.iter().zip(&inter_b) {
+            words[idx] = val;
+        }
+        let start = 64 * blk_idx;
+        let chunk_bytes = (pt.len() - start).min(64);
+        let mut pt_buf = [0u8; 64];
+        pt_buf[..chunk_bytes].copy_from_slice(&pt[start..start + chunk_bytes]);
+        for i in 0..blk_lay.pt_words.len() {
+            let pt_w = u64::from_le_bytes(pt_buf[8 * i..8 * i + 8].try_into().unwrap());
+            let ks_w = add32_pair_witness(st_b[i], init_b[i]).0;
+            words[blk_lay.pt_words[i]] = pt_w;
+            words[blk_lay.ct_words[i]] = ks_w ^ pt_w;
+        }
+    }
+
+    // Poly1305 steps & `IntMul130` instances:
+    let (r_clamped, steps, poly_tag) = poly1305_steps(&otk_bytes, &wlayout.mac_data);
+    debug_assert_eq!(r_clamped, clamp_poly1305_r(otk_bytes[..16].try_into().unwrap()));
+    debug_assert_eq!(&poly_tag, tag);
+    debug_assert_eq!(steps.len(), n_poly);
+
+    let mut intmul_insts: Vec<IntMulInstance> = Vec::with_capacity(1 << log_n);
+    for (step_lay, step) in wlayout.poly_steps.iter().zip(&steps) {
+        intmul_insts.push(step.to_intmul_instance(r_clamped));
+        if let Some(pre) = &step_lay.pre {
+            let sc_mask = if step.sum_carry { u64::MAX } else { 0u64 };
+            words[pre.sc_mask] = sc_mask;
+            let mut b_eff = [0u64; 3];
+            for i in 0..3 {
+                b_eff[i] = if step.sum_carry { pre.b_plus_5[i] } else { pre.blk[i] };
+                if let Some(w_idx) = pre.b_eff_words[i] {
+                    words[w_idx] = b_eff[i];
+                }
+            }
+            let (s0, ac0) = add64_witness(step.acc[0], b_eff[0], false);
+            let (s1, ac1) = add64_witness(step.acc[1], b_eff[1], (ac0 >> 63) == 1);
+            let sum2_ext = step.sum_mod_p[2] | ((step.sum_carry as u64) << 2);
+            debug_assert_eq!(s0, step.sum_mod_p[0]);
+            debug_assert_eq!(s1, step.sum_mod_p[1]);
+            words[pre.sum[0]] = step.sum_mod_p[0];
+            words[pre.sum[1]] = step.sum_mod_p[1];
+            words[pre.sum[2]] = step.sum_mod_p[2];
+            words[pre.ac[0]] = ac0;
+            words[pre.ac[1]] = ac1;
+            words[pre.sum2_ext] = sum2_ext;
+        }
+        debug_assert_eq!(step.product[4], 0);
+        debug_assert_eq!(step.quotient[2], 0);
+        for i in 0..4 {
+            words[step_lay.p[i]] = step.product[i];
+        }
+        let (q0, q1) = (step.quotient[0], step.quotient[1]);
+        words[step_lay.q[0]] = q0;
+        words[step_lay.q[1]] = q1;
+        let (fq0, fqc0) = add64_witness(q0, q0 << 2, false);
+        let (fq1, _) = add64_witness(q1, (q0 >> 62) ^ (q1 << 2), (fqc0 >> 63) == 1);
+        words[step_lay.fq[0]] = fq0;
+        words[step_lay.fq[1]] = fq1;
+        words[step_lay.fqc0] = fqc0;
+        for i in 0..3 {
+            words[step_lay.an[i]] = step.acc_next[i];
+        }
+        let (_, pc0) = add64_witness(step.product[0], fq0, false);
+        let (_, pc1) = add64_witness(step.product[1], fq1, (pc0 >> 63) == 1);
+        let (_, pc2) = add64_witness(step.product[2], 0, (pc1 >> 63) == 1);
+        words[step_lay.pc[0]] = pc0;
+        words[step_lay.pc[1]] = pc1;
+        words[step_lay.pc[2]] = pc2;
+    }
+    while intmul_insts.len() < (1 << log_n) {
+        intmul_insts.push(IntMulInstance::from_ab(r_clamped, [0, 0, 0]));
+    }
+
+    // Final canonical check & tag addition witnesses:
+    let af = steps.last().expect("poly steps").acc_next;
+    let (u0, uc0) = add64_witness(af[0], 5, false);
+    let (u1, uc1) = add64_witness(af[1], 0, (uc0 >> 63) == 1);
+    let (u2, _) = add64_witness(af[2], 0, (uc1 >> 63) == 1);
+    words[wlayout.canon_u[0]] = u0;
+    words[wlayout.canon_u[1]] = u1;
+    words[wlayout.canon_u[2]] = u2;
+    words[wlayout.canon_uc[0]] = uc0;
+    words[wlayout.canon_uc[1]] = uc1;
+
+    let s0 = words[wlayout.otk[2]];
+    let s1 = words[wlayout.otk[3]];
+    let (t0, tc0) = add64_witness(af[0], s0, false);
+    let (t1, tc1) = add64_witness(af[1], s1, (tc0 >> 63) == 1);
+    words[wlayout.tag_words[0]] = t0;
+    words[wlayout.tag_words[1]] = t1;
+    words[wlayout.tag_tc[0]] = tc0;
+    words[wlayout.tag_tc[1]] = tc1;
+
+    if !word_sys.eval_check(&words) {
+        return Err(ZkTlsError::Witness("word-spine ChaCha20-Poly1305 constraints failed".into()));
+    }
+
+    let wiring = build_word_chacha_poly_wiring(
+        &spine_layout,
+        &word_co,
+        &intmul_co,
+        &wlayout,
+        nonce,
+        ct,
+        tag,
+    );
+    let wz = WiringZk(&wiring);
+
+    let mut data = vec![0u64; spine_layout.words()];
+    word_co.fill(&spine_layout, &words, &mut data, rng);
+    intmul_co.fill(&spine_layout, &intmul_insts, &mut data, rng);
+    debug_assert!(
+        wiring.holds(&dsig_spine::Bits { layout: &spine_layout, words: &data }),
+        "word-spine ChaCha20-Poly1305 wiring must hold on honest witness"
+    );
+
+    let shapes = vec![
+        ZkCoProver::mask_degrees(&word_co, &spine_layout),
+        ZkCoProver::mask_degrees(&intmul_co, &spine_layout),
+        ZkCoProver::mask_degrees(&wz, &spine_layout),
+    ];
+    let stmt_bytes = word_aead_statement_bytes(nonce, aad, ct, tag, pt.len());
+    let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
+    let mut prover = ZkSpineProver::commit_with_profile(
+        spine_layout,
+        &data,
+        &shapes,
+        &stmt_bytes,
+        profile,
+        rng,
+        &mut t,
+    )
+    .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    let word_proof = prover
+        .run(&word_co, rng, &mut t)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    let intmul_proof = prover
+        .run(&intmul_co, rng, &mut t)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    let wiring_proof = prover
+        .run(&wz, rng, &mut t)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    let opening = prover
+        .open(&mut t)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+
+    Ok(WordChaChaPolyReceipt { word_proof, intmul_proof, wiring_proof, opening })
+}
+
+/// Verify a [`WordChaChaPolyReceipt`] against public `(nonce, aad, ct, tag, pt_len)` under the
+/// strictly enforced `profile` (rejecting any profile downgrade or mismatch).
+pub fn verify_tls_record_word_spine(
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ct: &[u8],
+    tag: &[u8; 16],
+    pt_len: usize,
+    profile: BinZkProfile,
+    receipt: &WordChaChaPolyReceipt,
+) -> Result<(), ZkTlsError> {
+    if pt_len != ct.len() {
+        return Err(ZkTlsError::InvalidStatement(format!(
+            "pt_len {pt_len} != ct.len() {}",
+            ct.len()
+        )));
+    }
+    let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct);
+    let n_poly = wlayout.poly_steps.len();
+    let log_n = n_poly.max(4).next_power_of_two().trailing_zeros() as usize;
+    let intmul_mode = IntMulMode::FixedBase { log_n };
+
+    let spine_layout = Layout::new(&[
+        ("word_aead", word_sys.segment_vars()),
+        ("poly_intmul", intmul_mode.segment_vars()),
+    ])
+    .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+
+    let word_co = WordAndZkCo::new(&spine_layout, "word_aead", &word_sys)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    let intmul_co = IntMulZkCo::new(&spine_layout, "poly_intmul", intmul_mode)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    let wiring = build_word_chacha_poly_wiring(
+        &spine_layout,
+        &word_co,
+        &intmul_co,
+        &wlayout,
+        nonce,
+        ct,
+        tag,
+    );
+    let wz = WiringZk(&wiring);
+
+    let shapes = vec![
+        ZkCoProver::mask_degrees(&word_co, &spine_layout),
+        ZkCoProver::mask_degrees(&intmul_co, &spine_layout),
+        ZkCoProver::mask_degrees(&wz, &spine_layout),
+    ];
+    let stmt_bytes = word_aead_statement_bytes(nonce, aad, ct, tag, pt_len);
+    let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
+    let mut verifier = ZkSpineVerifier::new_with_profile(
+        spine_layout,
+        &shapes,
+        &receipt.opening,
+        &stmt_bytes,
+        profile,
+        &mut t,
+    )
+    .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    verifier
+        .run(&word_co, &receipt.word_proof, &mut t)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    verifier
+        .run(&intmul_co, &receipt.intmul_proof, &mut t)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    verifier
+        .run(&wz, &receipt.wiring_proof, &mut t)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    verifier
+        .finish(&receipt.opening, &mut t)
+        .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))
+}
+
+/// Summary geometry of the native word-spine ChaCha20-Poly1305 circuit for `(aad, ct)`:
+/// `(word_count, word_entries, poly_steps, spine_bit_vars)`.
+pub fn word_chacha_poly_stats(aad: &[u8], ct: &[u8]) -> Result<(usize, usize, usize, usize), ZkTlsError> {
+    let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct);
+    let n_poly = wlayout.poly_steps.len();
+    let log_n = n_poly.max(4).next_power_of_two().trailing_zeros() as usize;
+    let intmul_mode = IntMulMode::FixedBase { log_n };
+    let spine_layout = Layout::new(&[
+        ("word_aead", word_sys.segment_vars()),
+        ("poly_intmul", intmul_mode.segment_vars()),
+    ])
+    .map_err(|e| ZkTlsError::Spine(format!("{e:?}")))?;
+    Ok((word_sys.word_count, word_sys.entries.len(), n_poly, spine_layout.bit_vars()))
 }

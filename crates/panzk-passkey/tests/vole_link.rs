@@ -139,7 +139,7 @@ fn linked_commitment_binds_all_statement_fields_and_rejects_malformed_proof() {
 fn params_check_linked_enforces_qrom_round_budget() {
     use panzk_passkey::zk_passkey::LINK_RBR_BITS;
 
-    assert_eq!(LINK_RBR_BITS, 304);
+    assert_eq!(LINK_RBR_BITS, 320);
     for p in [Params::qrom_s(), Params::qrom_f()] {
         assert_eq!(p.check_linked(128 * REPS), Ok(()));
         assert_eq!(p.check_linked(LINK_RBR_BITS), Ok(()));

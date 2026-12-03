@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 
+pub use dsig_binfield::BinZkProfile;
 use dsig_binfield::{BinTarget, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{H0 as SHA256_H0, hash_trace as sha256_hash_trace, pad as sha256_pad, sha256};
@@ -1246,11 +1247,24 @@ impl CompiledZkvmProgram {
         Ok(words)
     }
 
-    /// Prove on the zero-knowledge hiding spine (`XorAndZkCo` + `TwistZkCo` + `WiringZk`).
+    /// Prove on the zero-knowledge hiding spine (`XorAndZkCo` + `TwistZkCo` + `WiringZk`) under
+    /// the default [`BinZkProfile::Everyday80`] profile.
     pub fn zk_prove(
         &self,
         stmt: &ProgramStatement,
         wit: &ProgramWitness,
+        seed: [u8; 32],
+    ) -> Result<ZkBundleProof, BundleError> {
+        self.zk_prove_with_profile(stmt, wit, BinZkProfile::Everyday80, seed)
+    }
+
+    /// Prove on the zero-knowledge hiding spine (`XorAndZkCo` + `TwistZkCo` + `WiringZk`) under
+    /// `profile` ([`BinZkProfile::Everyday80`] or [`BinZkProfile::Standard128`]).
+    pub fn zk_prove_with_profile(
+        &self,
+        stmt: &ProgramStatement,
+        wit: &ProgramWitness,
+        profile: BinZkProfile,
         seed: [u8; 32],
     ) -> Result<ZkBundleProof, BundleError> {
         let exec = self.evaluate(stmt, wit)?;
@@ -1263,14 +1277,26 @@ impl CompiledZkvmProgram {
                 self.spec.name, exec.result_word, exec.ok_word
             )));
         }
-        self.zk_prove_table(stmt, &words, &mut rng)
+        self.zk_prove_table_with_profile(stmt, &words, profile, &mut rng)
     }
 
-    /// Run hiding-spine ZK provers on an arbitrary data half (for adversarial tamper tests).
+    /// Run hiding-spine ZK provers on an arbitrary data half (for adversarial tamper tests) under
+    /// the default [`BinZkProfile::Everyday80`] profile.
     pub fn zk_prove_table(
         &self,
         stmt: &ProgramStatement,
         words: &[u64],
+        rng: &mut XofRng,
+    ) -> Result<ZkBundleProof, BundleError> {
+        self.zk_prove_table_with_profile(stmt, words, BinZkProfile::Everyday80, rng)
+    }
+
+    /// Run hiding-spine ZK provers on an arbitrary data half under `profile`.
+    pub fn zk_prove_table_with_profile(
+        &self,
+        stmt: &ProgramStatement,
+        words: &[u64],
+        profile: BinZkProfile,
         rng: &mut XofRng,
     ) -> Result<ZkBundleProof, BundleError> {
         self.check_statement(stmt)?;
@@ -1280,8 +1306,16 @@ impl CompiledZkvmProgram {
         let wz = WiringZk(&wiring);
         let shapes = self.zk_shapes()?;
         let mut t = BinTranscript::new(PROTOCOL_ZK);
-        let mut p = ZkSpineProver::commit(self.layout.clone(), words, &shapes, &self.statement_bytes(stmt), rng, &mut t)
-            .map_err(|e| fail(format!("{e:?}")))?;
+        let mut p = ZkSpineProver::commit_with_profile(
+            self.layout.clone(),
+            words,
+            &shapes,
+            &self.statement_bytes(stmt),
+            profile,
+            rng,
+            &mut t,
+        )
+        .map_err(|e| fail(format!("{e:?}")))?;
         let prog_proof = p.run(&prog, rng, &mut t).map_err(|e| fail(format!("prog: {e:?}")))?;
         let hash_proofs = hash_cos
             .iter()
@@ -1300,8 +1334,20 @@ impl CompiledZkvmProgram {
         })
     }
 
-    /// Verify a hiding-spine zero-knowledge [`ZkBundleProof`].
+    /// Verify a hiding-spine zero-knowledge [`ZkBundleProof`] under the default
+    /// [`BinZkProfile::Everyday80`] profile.
     pub fn zk_verify(&self, stmt: &ProgramStatement, proof: &ZkBundleProof) -> Result<(), BundleError> {
+        self.zk_verify_with_profile(stmt, BinZkProfile::Everyday80, proof)
+    }
+
+    /// Verify a hiding-spine zero-knowledge [`ZkBundleProof`] strictly enforcing `profile`
+    /// (rejecting any profile downgrade or mismatch).
+    pub fn zk_verify_with_profile(
+        &self,
+        stmt: &ProgramStatement,
+        profile: BinZkProfile,
+        proof: &ZkBundleProof,
+    ) -> Result<(), BundleError> {
         self.check_statement(stmt)?;
         if proof.hash_blocks.len() != self.hash_segs.len() {
             return Err(BundleError::Rejected {
@@ -1314,11 +1360,12 @@ impl CompiledZkvmProgram {
         let wz = WiringZk(&wiring);
         let shapes = self.zk_shapes()?;
         let mut t = BinTranscript::new(PROTOCOL_ZK);
-        let mut v = ZkSpineVerifier::new(
+        let mut v = ZkSpineVerifier::new_with_profile(
             self.layout.clone(),
             &shapes,
             &proof.opening,
             &self.statement_bytes(stmt),
+            profile,
             &mut t,
         )
         .map_err(|e| BundleError::Opening(format!("{e:?}")))?;
@@ -1341,5 +1388,34 @@ impl CompiledZkvmProgram {
             reason: format!("{e:?}"),
         })?;
         v.finish(&proof.opening, &mut t).map_err(|e| BundleError::Opening(format!("{e:?}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::MAGIC;
+
+    #[test]
+    fn zk_bundle_supports_everyday80_and_standard128_and_rejects_downgrade() {
+        let zk = CompiledZkvmProgram::embedded_slice_k4(true).unwrap();
+        let payload: Vec<u8> = (0..32).map(|i| (11 * i + 5) as u8).collect();
+        let mut init_mem = vec![MAGIC, 32];
+        init_mem.extend(le_words(&payload));
+        let stmt = ProgramStatement { base: 4096, pub_inputs: le_words(&sha256(&payload)), pub_outputs: vec![] };
+        let wit = ProgramWitness { init_mem, sec_inputs: vec![] };
+
+        let p80 = zk.zk_prove(&stmt, &wit, [0x31; 32]).unwrap();
+        assert_eq!(p80.opening.profile(), BinZkProfile::Everyday80);
+        zk.zk_verify(&stmt, &p80).unwrap();
+
+        let p128 = zk
+            .zk_prove_with_profile(&stmt, &wit, BinZkProfile::Standard128, [0x32; 32])
+            .unwrap();
+        assert_eq!(p128.opening.profile(), BinZkProfile::Standard128);
+        zk.zk_verify_with_profile(&stmt, BinZkProfile::Standard128, &p128).unwrap();
+
+        assert!(zk.zk_verify_with_profile(&stmt, BinZkProfile::Standard128, &p80).is_err());
+        assert!(zk.zk_verify_with_profile(&stmt, BinZkProfile::Everyday80, &p128).is_err());
     }
 }
