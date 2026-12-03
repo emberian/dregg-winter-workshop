@@ -427,15 +427,38 @@ echo "${CHEAT_OPEN}"
 CHEAT_CH="$(printf '%s' "${CHEAT_OPEN}" | sed -n 's/.*channel=\([^ ]*\).*/\1/p')"
 CHEAT_NONCE="$(printf '%s' "${CHEAT_OPEN}" | sed -n 's/.*nonce=\([^ ]*\).*/\1/p')"
 
-echo "[devnet] Querying cheating worker on matrix_idx=1 as Tier P browser (--sketch only, 0 B raw weights) -> /evidence/row -> Watcher PTJ1 50/50 slash..."
-"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
+echo "[devnet] Part 2a: Querying cheating worker on matrix_idx=1 as Tier P browser (--sketch only, 0 B raw weights) -> asserts 0 sk reads & 0 payment signed..."
+if "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
     --worker "http://127.0.0.1:${CHEAT_PORT}" \
-    --watcher "http://127.0.0.1:${WATCHER_PORT}" \
     --channel "${CHEAT_CH}" \
     --keypair "${USER_KP}" \
     --client-tier browser --transport bin \
     --mode stream --security 80 \
     --matrix-idx 1 \
+    --sketch "${WORK_DIR}/model.sketch" \
+    --input "${MATRIX_INPUT}" \
+    --prompts 1 --max-fee 100000 >"${WORK_DIR}/logs/stream-reject.log" 2>&1; then
+    echo "[devnet] ERROR: cheating stream response was not rejected!" >&2
+    exit 1
+fi
+grep -q "0 sk reads, 0 payment signed, sketch retired" "${WORK_DIR}/logs/stream-reject.log"
+
+CHEAT_OPEN_TCH1="$("${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" open-channel \
+    --keypair "${USER_KP}" --worker "${CHEAT_PK}" --model-id "${MODEL_ID}" --deposit 1000000)"
+echo "${CHEAT_OPEN_TCH1}"
+CHEAT_CH_TCH1="$(printf '%s' "${CHEAT_OPEN_TCH1}" | sed -n 's/.*channel=\([^ ]*\).*/\1/p')"
+CHEAT_NONCE_TCH1="$(printf '%s' "${CHEAT_OPEN_TCH1}" | sed -n 's/.*nonce=\([^ ]*\).*/\1/p')"
+
+echo "[devnet] Part 2b: Querying cheating worker on matrix_idx=1 in --mode tch1 -> Watcher PTJ1 50/50 slash..."
+"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
+    --worker "http://127.0.0.1:${CHEAT_PORT}" \
+    --watcher "http://127.0.0.1:${WATCHER_PORT}" \
+    --channel "${CHEAT_CH_TCH1}" \
+    --keypair "${USER_KP}" \
+    --transport bin \
+    --mode tch1 --security 80 \
+    --matrix-idx 1 \
+    --weights "${LAYER1_WEIGHTS}" \
     --sketch "${WORK_DIR}/model.sketch" \
     --input "${MATRIX_INPUT}" \
     --prompts 1 --max-fee 100000
@@ -445,9 +468,11 @@ TREAS_POST="$(spl-token -C "${SOLANA_CFG}" --url "${RPC_URL}" --program-id "${TO
 echo "[devnet] Post-slash \$DREGG balances: watcher_bounty=${WATCHER_BAL} (expected 12500), treasury=${TREAS_POST} (expected 12500)"
 python3 -c 'from decimal import Decimal; import sys; assert Decimal(sys.argv[1]) == Decimal("12500") and Decimal(sys.argv[2]) == Decimal("12500")' "${WATCHER_BAL}" "${TREAS_POST}"
 
-echo "[devnet] Force-closing adversarial channel to reclaim 100% of channel rent and deposit..."
+echo "[devnet] Force-closing adversarial channels to reclaim 100% of channel rent and deposits..."
 "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" force-close-channel \
     --keypair "${USER_KP}" --worker "${CHEAT_PK}" --model-id "${MODEL_ID}" --nonce "${CHEAT_NONCE}"
+"${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" force-close-channel \
+    --keypair "${USER_KP}" --worker "${CHEAT_PK}" --model-id "${MODEL_ID}" --nonce "${CHEAT_NONCE_TCH1}"
 
 "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" status
 
