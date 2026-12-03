@@ -904,6 +904,98 @@ impl<B: LinearBackend> Linear for QuantLinear<'_, B> {
     }
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Residual-stream hook
+// ---------------------------------------------------------------------------------------------
+
+/// A linear probe `w . h + bias` read from the residual stream after `layer`.
+#[derive(Clone, Debug)]
+pub struct Probe {
+    pub layer: usize,
+    pub w: Vec<f32>,
+    pub bias: f32,
+}
+
+/// One probe value: the probe's `index` read at token position `pos`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbeReading {
+    pub pos: usize,
+    pub layer: usize,
+    pub probe: usize,
+    pub value: f32,
+}
+
+/// Edits and reads of the residual stream `h_l` between layers.
+///
+/// Between two sprayed layers the residual stream is a clear vector held by the client; only the quantized
+/// normed projections of it ever leave, masked. So steering and probing cost no network bytes and the
+/// workers cannot tell a steered run from an unsteered one: each layer's droplets are masked the same way.
+///
+/// At the end of layer `l`, in this order: probes read `h_l` as the layer produced it, steering adds
+/// `alpha * v` for each steer registered on `l`, then each direction registered on `l` is ablated with
+/// `h -= (h . r_hat) r_hat`. Layer `l + 1` quantizes and sprays the result.
+#[derive(Clone, Debug, Default)]
+pub struct ResidualHook {
+    steers: Vec<(usize, f32, Vec<f32>)>,
+    ablations: Vec<(usize, Vec<f32>)>,
+    probes: Vec<Probe>,
+    /// Probe values in the order recorded.
+    pub readings: Vec<ProbeReading>,
+}
+
+impl ResidualHook {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `h_layer += alpha * v`.
+    pub fn steer(mut self, layer: usize, alpha: f32, v: Vec<f32>) -> Self {
+        self.steers.push((layer, alpha, v));
+        self
+    }
+
+    /// Remove the component of `h_layer` along `r` (normalized here); a zero `r` is ignored.
+    pub fn ablate(mut self, layer: usize, r: &[f32]) -> Self {
+        let n = dot(r, r).sqrt();
+        if n > 0.0 {
+            self.ablations.push((layer, r.iter().map(|v| v / n).collect()));
+        }
+        self
+    }
+
+    /// Record `w . h_layer + bias` for every token.
+    pub fn probe(mut self, layer: usize, w: Vec<f32>, bias: f32) -> Self {
+        self.probes.push(Probe { layer, w, bias });
+        self
+    }
+
+    /// Apply the hook to `h` after layer `layer` at position `pos`.
+    pub fn apply(&mut self, layer: usize, pos: usize, h: &mut [f32]) -> Result<(), LlmError> {
+        let width_ok = self.probes.iter().filter(|p| p.layer == layer).all(|p| p.w.len() == h.len())
+            && self.steers.iter().filter(|s| s.0 == layer).all(|s| s.2.len() == h.len())
+            && self.ablations.iter().filter(|a| a.0 == layer).all(|a| a.1.len() == h.len());
+        if !width_ok {
+            return fmt_err("residual hook vector length differs from the hidden size");
+        }
+        for (i, p) in self.probes.iter().enumerate().filter(|(_, p)| p.layer == layer) {
+            self.readings.push(ProbeReading { pos, layer, probe: i, value: dot(&p.w, h) + p.bias });
+        }
+        for (_, alpha, v) in self.steers.iter().filter(|s| s.0 == layer) {
+            for (a, b) in h.iter_mut().zip(v) {
+                *a += alpha * b;
+            }
+        }
+        for (_, r) in self.ablations.iter().filter(|a| a.0 == layer) {
+            let c = dot(h, r);
+            for (a, b) in h.iter_mut().zip(r) {
+                *a -= c * b;
+            }
+        }
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The model
 // ---------------------------------------------------------------------------------------------
@@ -961,6 +1053,12 @@ impl LlamaCore {
         }
     }
 
+    /// The embedding row of `token`.
+    pub fn embedding(&self, token: u32) -> Option<&[f32]> {
+        let h = self.cfg.hidden;
+        self.embed.get(token as usize * h..(token as usize + 1) * h)
+    }
+
     /// Advance one token. Returns the logits when `want_logits` is set.
     pub fn step<L: Linear>(
         &self,
@@ -968,6 +1066,18 @@ impl LlamaCore {
         cache: &mut KvCache,
         token: u32,
         want_logits: bool,
+    ) -> Result<Option<Vec<f32>>, LlmError> {
+        self.step_with(lin, cache, token, want_logits, None)
+    }
+
+    /// [`Self::step`] with an optional [`ResidualHook`] applied to the residual stream after each layer.
+    pub fn step_with<L: Linear>(
+        &self,
+        lin: &mut L,
+        cache: &mut KvCache,
+        token: u32,
+        want_logits: bool,
+        mut hook: Option<&mut ResidualHook>,
     ) -> Result<Option<Vec<f32>>, LlmError> {
         let c = &self.cfg;
         let (hd, h, kvh) = (c.head_dim, c.heads, c.kv_heads);
@@ -1027,6 +1137,9 @@ impl LlamaCore {
             for (a, b) in x.iter_mut().zip(&down) {
                 *a += b;
             }
+            if let Some(h) = hook.as_deref_mut() {
+                h.apply(l, pos, &mut x)?;
+            }
         }
         cache.len += 1;
         if !want_logits {
@@ -1044,7 +1157,20 @@ impl LlamaCore {
         prompt_ids: &[u32],
         max_new: usize,
         stop: &[u32],
+        on_token: impl FnMut(u32, f64),
+    ) -> Result<Vec<u32>, LlmError> {
+        self.generate_with(lin, prompt_ids, max_new, stop, on_token, None)
+    }
+
+    /// [`Self::generate`] with an optional [`ResidualHook`].
+    pub fn generate_with<L: Linear>(
+        &self,
+        lin: &mut L,
+        prompt_ids: &[u32],
+        max_new: usize,
+        stop: &[u32],
         mut on_token: impl FnMut(u32, f64),
+        mut hook: Option<&mut ResidualHook>,
     ) -> Result<Vec<u32>, LlmError> {
         if prompt_ids.is_empty() {
             return fmt_err("empty prompt");
@@ -1053,7 +1179,7 @@ impl LlamaCore {
         let mut logits = None;
         let t0 = std::time::Instant::now();
         for (i, &t) in prompt_ids.iter().enumerate() {
-            logits = self.step(lin, &mut cache, t, i + 1 == prompt_ids.len())?;
+            logits = self.step_with(lin, &mut cache, t, i + 1 == prompt_ids.len(), hook.as_deref_mut())?;
         }
         let mut lap = t0.elapsed().as_secs_f64();
         let mut out = vec![];
@@ -1075,7 +1201,7 @@ impl LlamaCore {
                 break;
             }
             let t1 = std::time::Instant::now();
-            logits = self.step(lin, &mut cache, id, true)?;
+            logits = self.step_with(lin, &mut cache, id, true, hook.as_deref_mut())?;
             lap = t1.elapsed().as_secs_f64();
         }
         Ok(out)
@@ -1116,8 +1242,20 @@ impl SmolLm {
         max_new: usize,
         on_token: impl FnMut(u32, f64),
     ) -> Result<(String, Vec<u32>), LlmError> {
+        self.chat_with(lin, user, max_new, on_token, None)
+    }
+
+    /// [`Self::chat`] with an optional [`ResidualHook`].
+    pub fn chat_with<L: Linear>(
+        &self,
+        lin: &mut L,
+        user: &str,
+        max_new: usize,
+        on_token: impl FnMut(u32, f64),
+        hook: Option<&mut ResidualHook>,
+    ) -> Result<(String, Vec<u32>), LlmError> {
         let ids = self.tok.encode(&chat_prompt(user));
-        let out = self.core.generate(lin, &ids, max_new, &self.stop_tokens(), on_token)?;
+        let out = self.core.generate_with(lin, &ids, max_new, &self.stop_tokens(), on_token, hook)?;
         Ok((self.tok.decode(&out), out))
     }
 }
@@ -1206,6 +1344,131 @@ mod tests {
         assert!(QuantConfig { weight_bits: 8, act_bits: 8 }.check_bound(&cfg).is_ok());
         assert!(QuantConfig { weight_bits: 8, act_bits: 12 }.check_bound(&cfg).is_ok());
         assert!(QuantConfig { weight_bits: 8, act_bits: 16 }.check_bound(&cfg).is_err());
+    }
+
+    // ----- residual hook, on a small synthetic model -----
+
+    fn synthetic() -> (LlamaCore, QuantWeights) {
+        use dragons_breath_core::field::Xof;
+        let cfg = LlamaConfig {
+            hidden: 16,
+            intermediate: 24,
+            layers: 2,
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 8,
+            vocab: 40,
+            rope_theta: 1e4,
+            rms_eps: 1e-5,
+            eos: vec![],
+        };
+        let mut x = Xof::new(&[b"synthetic-llm"]);
+        let mut rnd = |n: usize, scale: f32| -> Vec<f32> { (0..n).map(|_| (x.unit_f64() as f32 * 2.0 - 1.0) * scale).collect() };
+        let embed = rnd(cfg.vocab * cfg.hidden, 1.0);
+        let mut mats = vec![];
+        for _ in 0..cfg.layers {
+            for p in Proj::ALL {
+                let (out, inp) = p.dims(&cfg);
+                mats.push(QuantMatrix::quantize(&rnd(out * inp, 1.0 / (inp as f32).sqrt()), out, inp, 6));
+            }
+        }
+        let half = cfg.head_dim / 2;
+        let core = LlamaCore {
+            inv_freq: (0..half).map(|i| cfg.rope_theta.powf(-(2.0 * i as f64) / cfg.head_dim as f64)).collect(),
+            final_norm: vec![1.0; cfg.hidden],
+            attn_norm: vec![vec![1.0; cfg.hidden]; cfg.layers],
+            mlp_norm: vec![vec![1.0; cfg.hidden]; cfg.layers],
+            embed,
+            cfg,
+        };
+        (core, QuantWeights { cfg: QuantConfig::default(), mats })
+    }
+
+    fn demo_hook(core: &LlamaCore) -> ResidualHook {
+        let v: Vec<f32> = core.embedding(7).unwrap().to_vec();
+        let r: Vec<f32> = core.embedding(11).unwrap().to_vec();
+        ResidualHook::new()
+            .steer(0, 6.0, v.clone())
+            .ablate(0, &r)
+            .probe(0, v.clone(), 0.5)
+            .probe(1, r, -0.25)
+    }
+
+    fn spray_cfg() -> crate::backend::SprayConfig {
+        use dragons_breath_core::security::SecurityTier;
+        crate::backend::SprayConfig { tier: SecurityTier::TestFast, loss: 0.25, byzantine: 0.10, ..Default::default() }
+    }
+
+    #[test]
+    fn steered_sprayed_run_matches_steered_clear_run_token_for_token() {
+        use crate::backend::SprayedBackend;
+        let (core, qw) = synthetic();
+        let prompt = [3u32, 9, 14];
+        let mut clear = QuantLinear { weights: &qw, backend: ClearBackend::new(&qw) };
+        let mut sprayed = QuantLinear { weights: &qw, backend: SprayedBackend::new(&qw, spray_cfg()) };
+
+        let mut h_clear = demo_hook(&core);
+        let mut h_spray = demo_hook(&core);
+        let t_clear = core.generate_with(&mut clear, &prompt, 6, &[], |_, _| {}, Some(&mut h_clear)).unwrap();
+        let t_spray = core.generate_with(&mut sprayed, &prompt, 6, &[], |_, _| {}, Some(&mut h_spray)).unwrap();
+        assert_eq!(t_clear, t_spray);
+        assert_eq!(h_clear.readings, h_spray.readings);
+        // 2 probes, one per layer, per token (prompt 3 + 5 fed-back generated tokens).
+        assert_eq!(h_clear.readings.len(), 2 * 8);
+        assert!(sprayed.backend.stats().droplets_ok > 0);
+        assert_eq!(sprayed.backend.stats().honest_blamed, 0);
+
+        // The hook has an effect: the next-token logits move.
+        let logits = |lin: &mut QuantLinear<ClearBackend>, hook: Option<&mut ResidualHook>| {
+            let mut cache = KvCache::new(&core.cfg);
+            core.step_with(lin, &mut cache, 3, true, hook).unwrap().unwrap()
+        };
+        let mut hook = demo_hook(&core);
+        assert_ne!(logits(&mut clear, Some(&mut hook)), logits(&mut clear, None));
+    }
+
+    #[test]
+    fn steering_leaves_droplets_uniform_under_t_collusion() {
+        use dragons_breath_core::field::{lift, Mat};
+        use dragons_breath_core::raa::WeightHint;
+        use dragons_breath_core::security::{Params, SecurityTier};
+        use dragons_breath_core::spray::Sprayer;
+        let (core, qw) = synthetic();
+        let m = qw.mat(0, Proj::Q);
+        let mut w = Mat::zeros(m.inp, m.out);
+        for j in 0..m.out {
+            for i in 0..m.inp {
+                w.d[i * m.out + j] = lift(m.w[j * m.inp + i] as i64);
+            }
+        }
+        let t = 2;
+        let params = Params::new(SecurityTier::TestFast, m.inp, 1, t).unwrap();
+        let hint = WeightHint::new(w, &params, &[9u8; 32]);
+        // The stream entering layer 1 with and without steering at layer 0.
+        let raw: Vec<f32> = core.embedding(3).unwrap().to_vec();
+        let mut steered = raw.clone();
+        demo_hook(&core).apply(0, 0, &mut steered).unwrap();
+        assert_ne!(raw, steered);
+        let row = |h: &[f32]| {
+            let (q, _) = quantize_activation(h, 8);
+            Mat::from_vec(1, q.len(), q.iter().map(|&v| lift(v as i64)).collect())
+        };
+        let entropy = [5u8; 32];
+        let (xs, xu) = (row(&steered), row(&raw));
+        let (a, b) = (Sprayer::new(&params, &hint, &entropy, &xs, b"s"), Sprayer::new(&params, &hint, &entropy, &xu, b"s"));
+        let ids: Vec<u64> = (0..10).collect();
+        for i in &ids {
+            // The shape of a droplet is a function of entropy and id alone, never of the activation.
+            assert_eq!(a.coefficients(*i), b.coefficients(*i));
+            for j in &ids {
+                if i < j {
+                    // Any T droplets reveal zero dimensions of X: their queries are the masks' image under an
+                    // invertible map, uniform whatever X is.
+                    assert_eq!(a.collusion_leak_dims(&[*i, *j]), 0);
+                    assert_eq!(b.collusion_leak_dims(&[*i, *j]), 0);
+                }
+            }
+        }
     }
 
     /// Full model run; needs the model files (fetched into the cache dir on first use).
