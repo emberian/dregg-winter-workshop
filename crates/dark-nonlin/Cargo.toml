@@ -6,6 +6,7 @@ description = "Zero-dependency TurboSHAKE128 BGI16 DPF/DCF, 3-custodian verifiab
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+hfhss-wire = { path = "../hfhss-wire" }
 
 [[bin]]
 name = "bench_dark_nonlin"

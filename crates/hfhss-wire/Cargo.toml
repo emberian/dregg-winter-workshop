@@ -1,0 +1,36 @@
+[package]
+name = "hfhss-wire"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Authoritative #![no_std] wire codecs, verifiers, PTQ1_0 admissibility, ErasureReceipt, PTJ1/PTC1 column dispute, Zero-Custodian RLWE core, and wasm32 C-ABI for hfhss and dreggference"
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = ["std"]
+# Zero-alloc core (default-features = false): barrett, keccak, fp61, col_dispute.
+# Adds alloc-based verifiers: ed25519_strict, erasure, pouw, cbor, zc.
+alloc = ["dep:sha2"]
+# Full host standard library support (std::error::Error, std::io::Error conversions).
+std = ["alloc"]
+# WebAssembly C-ABI exports for browser verifiers (hfhss/docs and dreggference/docs).
+wasm = ["alloc", "count-perms"]
+# Track Keccak-p[1600,12] permutation count via `dsig-field/opcount` (zero-cost when disabled).
+count-perms = ["dsig-field/opcount"]
+
+[dependencies]
+dsig-field = { git = "https://github.com/emberian/dsig-v2.git", rev = "2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2", default-features = false }
+sha2 = { version = "0.10", default-features = false, optional = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["fast"], optional = true }
+
+[target.'cfg(target_os = "solana")'.dependencies]
+solana-define-syscall = "5.4.0"
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", features = ["fast"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

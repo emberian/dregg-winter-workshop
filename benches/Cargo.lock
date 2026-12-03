@@ -47,6 +47,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsig-field"
+version = "0.1.0"
+source = "git+https://github.com/emberian/dsig-v2.git?rev=2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2#2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2"
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -71,9 +76,19 @@ dependencies = [
 name = "hfhss-benches"
 version = "0.1.0"
 dependencies = [
+ "hfhss-wire",
  "rand_chacha",
  "rand_core",
  "sha3",
+]
+
+[[package]]
+name = "hfhss-wire"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
+ "sha2",
+ "solana-define-syscall",
 ]
 
 [[package]]
@@ -138,6 +153,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "sha3"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -146,6 +172,12 @@ dependencies = [
  "digest",
  "keccak",
 ]
+
+[[package]]
+name = "solana-define-syscall"
+version = "5.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8506988b0997022c4f2801985d9c4dccfb18c16e6a38f30390a47d54efeca805"
 
 [[package]]
 name = "syn"

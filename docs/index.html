@@ -28,7 +28,7 @@
   <p class="lede">Miners multiply full-width <strong>Ternary Bonsai 2.5 27B</strong> <code>PTQ1_0</code> weights against <code>d = 2560</code> Matrix-LWE ciphertexts inside fused GPU K-loops. Lottery tickets verify directly against the plane-independent <code>PTQ1_0</code> Merkle root with structural rank admissibility, and exact dual-prime integer settlement pays out with zero float drift. Below, a real <code>5120 × 34816</code> proof is verified live in this tab.</p>
   <div class="tiles" id="hero-tiles">
     <div class="tile"><b id="t-proof">—</b><span>full 5120×34816 tile + PTQ1_0 opening<br><i id="t-proof-sub">CBOR v2 + 4.1 KB PTQ1_0 block</i></span></div>
-    <div class="tile"><b id="t-verify">—</b><span>browser full 5120×34816 PTQ1_0 proof<br><i id="t-verify-sub">measured live, zero dependencies</i></span></div>
+    <div class="tile"><b id="t-verify">—</b><span>browser full 5120×34816 PTQ1_0 proof<br><i id="t-verify-sub">measured live, Rust WASM</i></span></div>
     <div class="tile"><b>164.8 b</b><span>quantum Core-SVP (186.0 b classical)<br><i>d = 2560 Q5, 1 corrupt custodian</i></span></div>
     <div class="tile"><b id="t-dec">—</b><span>custodian decryption mismatches<br><i>full 5120×34816, exact U<sub>p</sub> = S<sub>p</sub>W</i></span></div>
   </div>
@@ -73,7 +73,7 @@
 
 <section id="verify" class="verify">
   <h2>Verify a real full-width proof</h2>
-  <p class="sub">Exported by <code>crates/dark-pouw/examples/export_web_proof_vector.rs</code> from the real full-width <code>5120 × 34816</code> layer-0 <code>gate|up</code> projection of <strong>Ternary Bonsai 2.5 27B</strong> in native <code>PTQ1_0</code> format, padded with batch-aware <code>TM = 16</code> short row tiles for a <code>T = 4</code> MTP speculative batch. Every check below executes in <code>verifier.js</code> (zero dependencies) and cross-checks bit-for-bit against the Rust <code>dark-pouw</code> crate.</p>
+  <p class="sub">Exported by <code>crates/dark-pouw/examples/export_web_proof_vector.rs</code> from the real full-width <code>5120 × 34816</code> layer-0 <code>gate|up</code> projection of <strong>Ternary Bonsai 2.5 27B</strong> in native <code>PTQ1_0</code> format, padded with batch-aware <code>TM = 16</code> short row tiles for a <code>T = 4</code> MTP speculative batch. Every cryptographic check below executes in compiled Rust <code>hfhss_wire.wasm</code> (<code>crates/hfhss-wire</code> → <code>wasm32-unknown-unknown</code>) via <code>verifier.js</code> and cross-checks bit-for-bit against the Rust <code>dark-pouw</code> crate.</p>
 
   <div class="prov" id="prov"><div class="loading">loading vector…</div></div>
 

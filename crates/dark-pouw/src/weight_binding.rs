@@ -24,83 +24,13 @@ use crate::field::Prime;
 use crate::pouw::{extract_b_strip, strip_leaf_hash, DigestMode, Dims, Header, SUB_R};
 use crate::proof_freivalds::{verify_winning_tile, WinningTileProof};
 use crate::vulkan_miner::{ptq1_0_trit, Ptq1Weight, PTQ1_BLOCK_BYTES, TILE};
-use crate::xof::{ds, merkle_verify, Digest, Merkle, Ts};
+use crate::xof::{ds, merkle_verify, Merkle, Ts};
 
-/// Registry record of one residue-plane weight.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RegisteredWeight {
-    pub k: usize,
-    pub n: usize,
-    pub r: usize,
-    pub primes: Vec<u32>,
-    pub root: Digest,
-}
-
-/// Plane-independent registry record of one `PTQ1_0` weight (`r = 128`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RegisteredPtq1Weight {
-    pub k: usize,
-    pub n: usize,
-    pub root: Digest,
-}
-
-/// Allowed rank deficit on the full `r x r` winning block (`>= 127` at `r = 128`).
-pub const RANK_SLACK: usize = 1;
-/// Minimum rank for each of the 12 off-diagonal `32 x 32` sub-blocks at `r = 128`.
-pub const OFF_DIAG_SUB_MIN_RANK_128: usize = 24;
-/// Minimum rank of the `16 x 16` Kronecker unfolding matrix `K[4a+b, 4c+d]`.
-pub const KRON_UNFOLD_MIN_RANK: usize = 12;
-
-/// Minimum off-diagonal `(r/4) x (r/4)` sub-block rank threshold: `3 * (r/4) / 4` (`24` at `r = 128`, `6` at `r = 32`).
-#[inline]
-pub fn off_diag_min_rank(r: usize) -> usize {
-    debug_assert!(r >= 16 && r % 4 == 0);
-    (3 * (r / 4)) / 4
-}
-
-/// Rank of an `r x r` matrix (row-major bytes, reduced mod `p` first) over `GF(p)`.
-pub fn rank_mod_p(m: &[u8], r: usize, f: &Prime) -> usize {
-    let mut a: Vec<u32> = m.iter().map(|&v| f.red(v as u32)).collect();
-    let mut rank = 0;
-    for col in 0..r {
-        let Some(piv) = (rank..r).find(|&row| a[row * r + col] != 0) else { continue };
-        for k in 0..r {
-            a.swap(piv * r + k, rank * r + k);
-        }
-        let inv = f.inv(a[rank * r + col]);
-        for row in rank + 1..r {
-            if a[row * r + col] != 0 {
-                let c = f.mul(a[row * r + col], inv);
-                for k in col..r {
-                    a[row * r + k] = f.sub(a[row * r + k], f.mul(c, a[rank * r + k]));
-                }
-            }
-        }
-        rank += 1;
-    }
-    rank
-}
-
-/// Minimum rank over all 12 off-diagonal `(r/4) x (r/4)` sub-blocks of an `r x r` block.
-pub fn min_off_diag_sub_rank(block: &[u8], r: usize, f: &Prime) -> usize {
-    assert!(r >= 16 && r % 4 == 0 && block.len() == r * r);
-    let sub = r / 4;
-    let mut sub_buf = vec![0u8; sub * sub];
-    let mut min_rk = sub;
-    for a in 0..4 {
-        for b in 0..4 {
-            if a == b {
-                continue;
-            }
-            for row in 0..sub {
-                let src = (a * sub + row) * r + b * sub;
-                sub_buf[row * sub..(row + 1) * sub].copy_from_slice(&block[src..src + sub]);
-            }
-            min_rk = min_rk.min(rank_mod_p(&sub_buf, sub, f));
-        }
-    }
-    min_rk
-}
+pub use hfhss_wire::pouw::{
+    block_admissible, decode_ptq1_block_mod_p, kronecker_unfold_rank, min_off_diag_sub_rank,
+    off_diag_min_rank, ptq1_block_leaf_hash, rank_mod_p, Ptq1WeightOpening, RegisteredPtq1Weight,
+    RegisteredWeight, WeightOpening, KRON_UNFOLD_MIN_RANK, OFF_DIAG_SUB_MIN_RANK_128, RANK_SLACK,
+};
 
 /// Sketch the full 16 × (r/4)^2 unfolding. Each inner coordinate gets an
 /// independent row of the right projection, shared across the 16 sub-blocks.
@@ -132,50 +62,6 @@ pub(crate) fn unfolded_ranks<T: Copy>(
     (projected, supported)
 }
 
-fn kronecker_ranks(block: &[u8], r: usize, f: &Prime) -> (usize, usize) {
-    assert!(r >= 16 && r % 4 == 0 && block.len() == r * r);
-    let mut h = Ts::new(ds::LEAF);
-    h.absorb(b"dark-pouw/kron-projection/v1").absorb_u32(r as u32).absorb_u32(f.p).absorb(block);
-    let mut rng = h.reader();
-    unfolded_ranks(block, r, || rng.next_mod(f.p), u32::from, |a,b| f.add(a,b), |a,b| f.mul(a,b),
-        |m| rank_mod_p(&m.iter().map(|&x| x as u8).collect::<Vec<_>>(), 16, f))
-}
-
-pub fn kronecker_unfold_rank(block: &[u8], r: usize, f: &Prime) -> usize {
-    kronecker_ranks(block, r, f).0
-}
-
-/// Structural admissibility predicate on an opened `r x r` weight block over `GF(p)`:
-/// full rank `>= r - RANK_SLACK`, all 12 off-diagonal `(r/4) x (r/4)` sub-blocks `>= 3*(r/4)/4`,
-/// and `16 x 16` Kronecker unfolding rank `>= 12`.
-pub fn block_admissible(block: &[u8], r: usize, f: &Prime) -> bool {
-    if r < 16 || !r.is_multiple_of(4) || block.len() != r * r {
-        return false;
-    }
-    if rank_mod_p(block, r, f) < r - RANK_SLACK {
-        return false;
-    }
-    let off_min = off_diag_min_rank(r);
-    let sub = r / 4;
-    let mut sub_buf = vec![0u8; sub * sub];
-    for a in 0..4 {
-        for b in 0..4 {
-            if a == b {
-                continue;
-            }
-            for row in 0..sub {
-                let src = (a * sub + row) * r + b * sub;
-                sub_buf[row * sub..(row + 1) * sub].copy_from_slice(&block[src..src + sub]);
-            }
-            if rank_mod_p(&sub_buf, sub, f) < off_min {
-                return false;
-            }
-        }
-    }
-    let (full, half) = kronecker_ranks(block, r, f);
-    full.min(half) >= KRON_UNFOLD_MIN_RANK
-}
-
 /// The `r x r` block `W_{l,j}` of a `K x N` plane, row-major.
 pub fn weight_block(plane: &[u8], n: usize, r: usize, bl: usize, bj: usize) -> Vec<u8> {
     let mut block = vec![0u8; r * r];
@@ -189,47 +75,11 @@ pub fn weight_block(plane: &[u8], n: usize, r: usize, bl: usize, bj: usize) -> V
 // PTQ1_0-native weight tree (plane-independent: 3,584 B blocks + 128 B scales per 128 x 128 tile)
 // ---------------------------------------------------------------------------------------------------------
 
-/// Canonical leaf hash for `PTQ1_0` `128 x 128` block `(bl, bj)`.
-/// Matches C++ `ptq1_block_leaf_hash` and JS `ptq1BlockLeafHash` byte-for-byte.
-pub fn ptq1_block_leaf_hash(bl: usize, bj: usize, blocks: &[u8], q: &[i8]) -> Digest {
-    assert_eq!(blocks.len(), TILE * PTQ1_BLOCK_BYTES);
-    assert_eq!(q.len(), TILE);
-    let mut h = Ts::new(ds::LEAF);
-    h.absorb(b"P").absorb_u32(bl as u32).absorb_u32(bj as u32).absorb(blocks);
-    let qb: [u8; TILE] = std::array::from_fn(|c| q[c] as u8);
-    h.absorb(&qb);
-    h.digest()
-}
-
-/// Decode a `128 x 128` `PTQ1_0` block (column-major `128` blocks of 28 B + 128 scales) into row-major residues mod `p`.
-pub fn decode_ptq1_block_mod_p(blocks: &[u8], q: &[i8], f: &Prime) -> Vec<u8> {
-    assert_eq!(blocks.len(), TILE * PTQ1_BLOCK_BYTES);
-    assert_eq!(q.len(), TILE);
-    let mut out = vec![0u8; TILE * TILE];
-    for col in 0..TILE {
-        let blk = &blocks[col * PTQ1_BLOCK_BYTES..(col + 1) * PTQ1_BLOCK_BYTES];
-        let sc = q[col] as i64;
-        for row in 0..TILE {
-            let v = ptq1_0_trit(blk, row) as i64 * sc;
-            out[row * TILE + col] = f.from_i64(v) as u8;
-        }
-    }
-    out
-}
-
 /// Plane-independent Merkle tree over a `PTQ1_0` weight's `128 x 128` blocks (`(K/128) * (N/128)` leaves).
 pub struct Ptq1WeightTree {
     pub record: RegisteredPtq1Weight,
     tree: Merkle,
     w: Ptq1Weight,
-}
-
-/// Opening of one winning `128 x 128` `PTQ1_0` block (`3,584 B` blocks + `128 B` scales + 1 Merkle path).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Ptq1WeightOpening {
-    pub blocks: Vec<u8>,
-    pub q: Vec<i8>,
-    pub path: Vec<Digest>,
 }
 
 impl Ptq1WeightTree {
@@ -367,13 +217,6 @@ pub struct WeightTree {
     pub record: RegisteredWeight,
     tree: Merkle,
     planes: Vec<Vec<u8>>,
-}
-
-/// The winning block `W_{l,j}` of plane `t`: its `r / 16` strips (each `r x 16`, row-major) and their paths.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WeightOpening {
-    pub strips: Vec<Vec<u8>>,
-    pub paths: Vec<Vec<Digest>>,
 }
 
 fn b_leaf_index(k: usize, n: usize, r: usize, t: usize, bl: usize, bj: usize, sv: usize) -> usize {

@@ -26,33 +26,8 @@ use crate::pouw::*;
 use crate::xof::{ds, merkle_verify, Digest, FieldStream, Ts};
 use hfhss_benches::{add_p61, reduce_p61_u128, B61Ext5, P61};
 
-pub const M61: u64 = (1u64 << 61) - 1;
-/// Largest `|w|` of a quantized `INT8` weight; `-128` is rejected by the settlement.
-pub const W_ABS_MAX: u64 = 127;
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct WinningTileProof {
-    pub t: u16,
-    pub i: u16,
-    pub l: u16,
-    pub j: u16,
-    pub su: u8,
-    pub sv: u8,
-    pub m_sub: [u8; 256], // claimed 16 x 16 winning sub-tile in [0, p_t)
-    pub a_strip: Vec<u8>, // 16 x r strip of A^{(t)}
-    pub b_strip: Vec<u8>, // r x 16 strip of B^{(t)}
-    pub a_path: Vec<Digest>,
-    pub b_path: Vec<Digest>,
-}
-
-impl std::fmt::Debug for WinningTileProof {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WinningTileProof")
-            .field("coords", &(self.t, self.i, self.l, self.j, self.su, self.sv))
-            .field("strip_len", &self.a_strip.len())
-            .finish()
-    }
-}
+pub use hfhss_wire::fp61::M61;
+pub use hfhss_wire::pouw::{tile_arith_fits, WinningTileProof, W_ABS_MAX};
 
 fn noise_el_subrows(h: &Header, t: usize, i: usize, su: usize, r: usize, f: &Prime) -> Vec<u32> {
     let mut x = Ts::new(ds::NOISE);
@@ -78,16 +53,6 @@ fn noise_fr_subcols(h: &Header, t: usize, j: usize, sv: usize, r: usize, f: &Pri
         for _ in (c0 + SUB_R)..r { let _ = st.next_mod(f.p); }
     }
     out
-}
-
-/// Exact `u128` sub-tile sums are overflow-free: every noised entry `< 2^64` and `r * max_entry^2 < 2^128`.
-pub fn tile_arith_fits(p: u32, r: usize) -> bool {
-    let pm = (p - 1) as u128;
-    let Some(max_entry) = (r as u128).checked_mul(pm).and_then(|x| x.checked_add(1)).and_then(|x| x.checked_mul(pm)) else {
-        return false;
-    };
-    max_entry <= u64::MAX as u128
-        && max_entry.checked_mul(max_entry).and_then(|x| x.checked_mul(r as u128)).is_some()
 }
 
 /// `16 x 16` integer sub-tile `(A_strip + EL_sub * ER) * (B_strip + FL * FR_sub)`, exactly over `Z`.
@@ -364,13 +329,7 @@ pub fn freivalds_mod_m61_x3(
 const OPERAND_LEAF_ENTRIES: usize = 1 << 16;
 const OPERAND_PACK: usize = 512;
 
-/// Bytes of the little-endian two's-complement encoding that holds every `|v| <= abs_max` exactly:
-/// 6 for centered `Q_PT6` residues, 5 for centered `Q5` residues, 1 for `INT8` weights.
-pub const fn operand_width(abs_max: u64) -> usize {
-    let bits = (64 - abs_max.leading_zeros()) as usize + 1;
-    let w = bits.div_ceil(8);
-    if w > 8 { 8 } else { w }
-}
+pub use hfhss_wire::pouw::settlement::operand_width;
 
 /// Tree digest of a `rows x cols` operand, each entry packed into its low `width` bytes (`word(e)` is its
 /// two's-complement `u64`). Injective for a fixed `(tag, width, rows, cols)` whenever every entry fits.
