@@ -8,8 +8,11 @@
 //! `u`, hence `y`, before the next projection can start: a client round trip per projection stays unless the
 //! server evaluates the product `W_o * (signs, H) * W_next` on the encrypted `a` itself (`DeferredRmsNorm.lean`,
 //! `fuse_residual`). [`fused_weight_range`] computes that product exactly over `Z` and reports whether it still
-//! fits the `int8` weight range of the PTQ1 pipeline; it does not (see the test), so the second hop is not removed
-//! by this identity alone.
+//! fits the `int8` weight range of the PTQ1 pipeline; it does not (see the test). [`byte_planes`] splits it into
+//! balanced radix-255 digit planes `F = sum_p 255^p F_p`, each an `int8` matrix: the server evaluates every
+//! plane as its own `StreamReinsPIRe-PTQ1` layer on the same activation in one hop and the client recombines the
+//! decrypted plane products in the clear (`fused_planes_execute_through_the_encrypted_layer`). The price is `P`
+//! times the server scan and response, and a smaller activation window: the plane columns have a large `l1` norm.
 
 /// `sqrt(mean(u^2) + eps)`.
 pub fn rms(u: &[f64], eps: f64) -> f64 {
@@ -127,6 +130,35 @@ pub fn fused_weight_range(w_o: &[i32], k_o: usize, d: usize, w_next: &[i32], n: 
     (fused, FusedRange { max_rotated, max_fused, fits_i8: max_rotated <= 127 && max_fused <= 127 })
 }
 
+/// Balanced radix-255 digit planes of `f`: `f = sum_p 255^p plane_p` with every digit in `[-127, 127]` (so no
+/// `i8::MIN`, which the layer record refuses). `None` if `max_planes` planes cannot hold some entry.
+pub fn byte_planes(f: &[i64], max_planes: usize) -> Option<Vec<Vec<i8>>> {
+    let mut planes = vec![vec![0i8; f.len()]; max_planes];
+    for (idx, &v) in f.iter().enumerate() {
+        let mut v = v;
+        for plane in planes.iter_mut() {
+            let d = (v + 127).rem_euclid(255) - 127;
+            plane[idx] = d as i8;
+            v = (v - d) / 255;
+        }
+        if v != 0 {
+            return None;
+        }
+    }
+    Some(planes)
+}
+
+/// Smallest plane count that holds every entry of `f`.
+pub fn planes_needed(f: &[i64]) -> usize {
+    let m = f.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+    let (mut p, mut cap) = (1usize, 127u64);
+    while cap < m {
+        p += 1;
+        cap = cap * 255 + 127;
+    }
+    p
+}
+
 /// Client round trips per layer: one per projection, `4` unfused; a fused projection pair removes `2`.
 pub fn hops_per_layer(fused_pairs: usize) -> usize {
     4usize.saturating_sub(2 * fused_pairs)
@@ -210,6 +242,79 @@ mod tests {
         let got: Vec<i64> = (0..n).map(|j| (0..k_o).map(|r| a[r] * fused[r * n + j]).sum()).collect();
         assert_eq!(got, want);
         assert!(!range.fits_i8, "{range:?}");
+    }
+
+    #[test]
+    fn byte_planes_recompose_exactly_within_int8() {
+        let mut rng = SplitMix64::new(17);
+        let f: Vec<i64> = (0..500).map(|_| (rng.next_u64() % 400_001) as i64 - 200_000).chain([0, 127, -127, 128, -128, 32_639, -32_639]).collect();
+        let p = planes_needed(&f);
+        assert_eq!(p, 3);
+        let planes = byte_planes(&f, p).unwrap();
+        assert!(planes.iter().flatten().all(|&d| d != i8::MIN));
+        for (i, &v) in f.iter().enumerate() {
+            let back: i64 = planes.iter().enumerate().map(|(k, pl)| pl[i] as i64 * 255i64.pow(k as u32)).sum();
+            assert_eq!(back, v);
+        }
+        assert!(byte_planes(&f, 2).is_none());
+    }
+
+    /// One hop: the fused `o_proj -> rotation -> next` matrix, as `int8` planes, each through the encrypted
+    /// `StreamReinsPIRe-PTQ1` layer (verify before decrypt), recombined in the clear, equals the two-stage integer
+    /// evaluation.
+    #[test]
+    fn fused_planes_execute_through_the_encrypted_layer() {
+        use crate::bonsai_ternary_pouw::IntWeight;
+        use crate::stream_reinspire::{DirectStreamSketch, StreamParams, StreamServerLayer, StreamSession};
+        use crate::xof::SeedSource;
+        let mut rng = SplitMix64::new(19);
+        let (k_o, d, n, block) = (48usize, 64usize, 6usize, 16usize);
+        let signs = rand_signs(&mut rng, d);
+        let w_o = ternary(&mut rng, k_o * d, 4);
+        let w_n = ternary(&mut rng, d * n, 4);
+        let (fused, range) = fused_weight_range(&w_o, k_o, d, &w_n, n, &signs, block);
+        assert!(!range.fits_i8);
+        let p_count = planes_needed(&fused);
+        assert!(p_count >= 2);
+        let planes = byte_planes(&fused, p_count).unwrap();
+        let params = StreamParams::insecure_test(16);
+        let crs = [3u8; 32];
+        let entropy = SeedSource::FixedForBenchmark(b"fused-planes");
+        let session = StreamSession::new(&params, &crs, 1, &entropy).unwrap();
+        let mut layers = Vec::new();
+        for (pi, plane) in planes.iter().enumerate() {
+            let w = IntWeight::from_integers(k_o, n, plane.clone()).expect("plane weight");
+            let (server, mask) = StreamServerLayer::setup(&params, &crs, 10 + pi as u64, &w, 1).expect("plane layer");
+            let sketch = DirectStreamSketch::build(&server.public, &w, &entropy).expect("plane sketch");
+            layers.push((w, server, mask, sketch));
+        }
+        let amp = layers.iter().map(|(_, s, _, _)| s.public.x_abs_max()).min().unwrap().clamp(1, 20);
+        let a: Vec<i8> = (0..k_o).map(|_| ((rng.next_u64() % (2 * amp as u64 + 1)) as i64 - amp) as i8).collect();
+        let mut combined = vec![0i64; n];
+        for (pi, (w, server, mask, sketch)) in layers.iter().enumerate() {
+            let (query, pending) = session.encrypt(&server.public, &a).expect("encrypt plane");
+            let (resp, _record, _m) = server.respond(w, &query, session.upload()).expect("respond plane");
+            let y = session.verify_and_decrypt(pending, &server.public, &resp, mask, sketch).expect("plane verifies");
+            for j in 0..n {
+                combined[j] += y[j] * 255i64.pow(pi as u32);
+            }
+        }
+        // two-stage integer evaluation
+        let mut y = vec![0i64; d];
+        for (r, &av) in a.iter().enumerate() {
+            for c in 0..d {
+                y[c] += av as i64 * w_o[r * d + c] as i64;
+            }
+        }
+        rotate_int(&mut y, &signs, block);
+        let mut want = vec![0i64; n];
+        for (c, &yv) in y.iter().enumerate() {
+            for j in 0..n {
+                want[j] += yv * w_n[c * n + j] as i64;
+            }
+        }
+        assert_eq!(combined, want);
+        assert_eq!(session.sk_reads(), p_count as u64);
     }
 
     #[test]

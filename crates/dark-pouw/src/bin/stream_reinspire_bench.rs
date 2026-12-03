@@ -98,7 +98,7 @@ fn run(profile: StreamReinsPireProfile, w: &IntWeight, rows_list: &[usize]) -> R
             return Err("direct verification rejected an honest response".into());
         }
         let t = Instant::now();
-        let got = session.verify_and_decrypt(&pending, &lp, &resp, mask_pub, &sketch).map_err(|e| format!("verify: {e:?}"))?;
+        let got = session.verify_and_decrypt(pending, &lp, &resp, mask_pub, &sketch).map_err(|e| format!("verify: {e:?}"))?;
         let verify_decrypt_ms = ms(t);
         let xi: Vec<i64> = x.iter().map(|&v| v as i64).collect();
         let want: Vec<i64> = exact_int_gemm(&xi, &w.w, rows, w.k, w.n).into_iter().map(|v| v as i64).collect();
