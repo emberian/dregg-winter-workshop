@@ -3,6 +3,8 @@ import Dreggference.Tactics
 import Dreggference.VaultInvariants
 import Dreggference.Channel
 import Dreggference.ColDispute
+import Dreggference.AuditIncentives
+import Dreggference.EnclaveQuorum
 
 /-!
 # Formal invariants for `dreggference`
@@ -18,4 +20,10 @@ theorem inputs) covering the two deployed zero-alloc SBF programs:
 - `Dreggference.ColDispute`: multi-width (`K ∈ {5120, 6144, 10240, 17408}`) `PTJ1`/`PTC1`
   exact `i64` inner-product soundness, honest-worker non-slashing, forged-cell conviction,
   and `dark-pouw/kron-projection/v1` rank admissibility soundness.
+- `Dreggference.AuditIncentives`: post-commit probabilistic audit (`audit_bps` of steps opened
+  after a `BatchAttest`): exact sampling rate, detection `>= audit_bps / 10000` for any `k >= 1`
+  falsified steps, and strict deterrence when `audit_bps * slash > 10000 * step_fee * k`
+  (instantiated on the deployed `50%` `$DREGG` slash).
+- `Dreggference.EnclaveQuorum`: multi-vendor attested shard quorum: measurement pinning,
+  `min_distinct_vendors` floor, and additive key-share secrecy unless every shard is corrupt.
 -/
