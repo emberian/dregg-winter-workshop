@@ -61,6 +61,7 @@
 //! Lean: `PanZk.Zkvm.VoleQsRbr.Params.ok` is the same three conditions, and the round theorems
 //! there take a parameter set satisfying it.
 
+pub mod collab;
 pub mod field;
 pub mod ro;
 pub mod vole;
@@ -90,15 +91,21 @@ fn sum_bits(a: f64, b: f64) -> f64 {
     lo - (1.0 + (lo - hi).exp2()).log2()
 }
 
+/// `[CDHZ25]` multi-round QROM soundness in bits at `t = 2^{log_t}` quantum queries for a protocol
+/// whose exact Fiat-Shamir rounds have per-round RBR bits `round_rbr`.
+fn qrom_bits_for_rounds_at(round_rbr: &[usize], log_t: f64) -> f64 {
+    let k = round_rbr.len();
+    let eff_rbr = round_rbr.iter().fold(f64::INFINITY, |acc, &b| sum_bits(acc, b as f64));
+    let pair = 2.0 * log_t + (2.0 * k as f64 + 1.0) * (-log_t).exp2() * std::f64::consts::LOG2_E;
+    let rbr_term = eff_rbr - QROM_RBR_CONST - pair;
+    let collision_term = DIGEST_BITS - QROM_COLLISION_CONST - 3.0 * log_t;
+    sum_bits(rbr_term, collision_term) - QROM_SLACK
+}
+
 /// `[CDHZ25]` multi-round QROM soundness in bits at `t = 2^64` quantum queries for a protocol
 /// whose exact Fiat-Shamir rounds have per-round RBR bits `round_rbr`.
 fn qrom_bits_for_rounds(round_rbr: &[usize]) -> f64 {
-    let k = round_rbr.len();
-    let eff_rbr = round_rbr.iter().fold(f64::INFINITY, |acc, &b| sum_bits(acc, b as f64));
-    let pair = 2.0 * LOG_QUERY_BUDGET + (2.0 * k as f64 + 1.0) * (-LOG_QUERY_BUDGET).exp2() * std::f64::consts::LOG2_E;
-    let rbr_term = eff_rbr - QROM_RBR_CONST - pair;
-    let collision_term = DIGEST_BITS - QROM_COLLISION_CONST - 3.0 * LOG_QUERY_BUDGET;
-    sum_bits(rbr_term, collision_term) - QROM_SLACK
+    qrom_bits_for_rounds_at(round_rbr, LOG_QUERY_BUDGET)
 }
 
 /// The largest grinding parameter [`Params`] accepts.
@@ -113,6 +120,9 @@ pub const MAX_TREES: usize = 256;
 pub enum Level {
     /// FAEST-128's level: `2^-127` per round, 128-bit classical security.
     Classical,
+    /// `2^-169` per round: `>= 80` bits against `2^40` quantum queries under the QROM envelope
+    /// AND `>= 128` bits classical security (fast interactive/passkey profile).
+    Everyday80,
     /// `2^-265` per round: 128 bits against `2^64` quantum queries under the QROM envelope,
     /// which charges `t^2 eps` per round.
     Qrom,
@@ -122,6 +132,7 @@ impl Level {
     pub const fn rbr_bits(self) -> usize {
         match self {
             Level::Classical => 127,
+            Level::Everyday80 => 169,
             Level::Qrom => 265,
         }
     }
@@ -162,10 +173,25 @@ impl Params {
         Self { name: "faest-128f", k: split(120, 17), w_grind: 8, seed: SeedLen::L128, hash_rows: rows_for(120, Level::Classical), level: Level::Classical }
     }
 
-    /// The QROM set with `tau = 14`: `n_Delta = 250` (twelve trees of depth 18, two of 17),
-    /// `w_grind = 16`, so `n_Delta + w_grind = 266`; AES-256; four hash rows.
+    /// The Everyday80 profile: `tau = 16`, `n_Delta = 160` (sixteen trees of depth 10, `16,384`
+    /// GGM leaves), `w_grind = 12` (`n_Delta + w_grind - 1 = 171 >= 169`), AES-256, three hash
+    /// rows (`960 >= 3 * 160 + 169 = 649`): `>= 80` bits QROM at `t = 2^40` and `>= 128` bits
+    /// classical.
+    pub fn everyday_80() -> Self {
+        Self {
+            name: "everyday-80",
+            k: split(160, 16),
+            w_grind: 12,
+            seed: SeedLen::L256,
+            hash_rows: rows_for(160, Level::Everyday80),
+            level: Level::Everyday80,
+        }
+    }
+
+    /// The QROM set with `tau = 22`: `n_Delta = 250` (eight trees of depth 12, fourteen of 11;
+    /// `61,440` GGM leaves), `w_grind = 16`, so `n_Delta + w_grind = 266`; AES-256; four hash rows.
     pub fn qrom_s() -> Self {
-        Self { name: "qrom-s", k: split(250, 14), w_grind: 16, seed: SeedLen::L256, hash_rows: rows_for(250, Level::Qrom), level: Level::Qrom }
+        Self { name: "qrom-s", k: split(250, 22), w_grind: 16, seed: SeedLen::L256, hash_rows: rows_for(250, Level::Qrom), level: Level::Qrom }
     }
 
     /// The QROM set with FAEST-256f's `tau` rounded to 33: `n_Delta = 250` (nineteen trees of
@@ -209,13 +235,32 @@ impl Params {
         qrom_bits_for_rounds(&self.rbr_bits())
     }
 
+    /// QROM soundness in bits of [`prove`] (3 Fiat-Shamir rounds) at `2^{log_t}` quantum queries.
+    pub fn qrom_bits_at_log_t(&self, log_t: f64) -> f64 {
+        qrom_bits_for_rounds_at(&self.rbr_bits(), log_t)
+    }
+
     /// QROM soundness in bits of [`prove_linked`] (4 Fiat-Shamir rounds) at `2^64` quantum queries.
     pub fn qrom_bits_linked(&self, link_rbr_bits: usize) -> f64 {
         qrom_bits_for_rounds(&self.rbr_bits_linked(link_rbr_bits))
     }
 
+    /// QROM soundness in bits of [`prove_linked`] (4 Fiat-Shamir rounds) at `2^{log_t}` quantum queries.
+    pub fn qrom_bits_linked_at_log_t(&self, link_rbr_bits: usize, log_t: f64) -> f64 {
+        qrom_bits_for_rounds_at(&self.rbr_bits_linked(link_rbr_bits), log_t)
+    }
+
     fn check_rounds(&self, round_rbr: &[usize]) -> Result<(), VoleError> {
         let b = self.level.rbr_bits();
+        let level_ok = match self.level {
+            Level::Classical => true,
+            Level::Everyday80 => {
+                self.seed == SeedLen::L256
+                    && qrom_bits_for_rounds_at(round_rbr, 40.0) >= 80.0
+                    && round_rbr.iter().all(|&r| r >= 128)
+            }
+            Level::Qrom => self.seed == SeedLen::L256 && qrom_bits_for_rounds(round_rbr) >= 128.0,
+        };
         let structural = !self.k.is_empty()
             && self.tau() <= MAX_TREES
             && self.k.iter().all(|&k| (1..=18).contains(&k))
@@ -223,7 +268,7 @@ impl Params {
             && self.w_grind <= MAX_GRIND
             && self.hash_rows >= 1
             && round_rbr.iter().all(|&r| r >= b)
-            && (self.level == Level::Classical || (self.seed == SeedLen::L256 && qrom_bits_for_rounds(round_rbr) >= 128.0));
+            && level_ok;
         structural.then_some(()).ok_or(VoleError::Params)
     }
 
@@ -282,7 +327,7 @@ pub struct Instance<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Slot {
+pub(crate) enum Slot {
     Fixed(bool),
     Committed(u32),
     Derived,
@@ -291,16 +336,16 @@ enum Slot {
 /// The wire classification and the VOLE layout of an instance.
 #[derive(Clone, Debug)]
 pub struct Shape {
-    slots: Vec<Slot>,
+    pub(crate) slots: Vec<Slot>,
     /// Rows checked by Quicksilver.
-    nonlinear: Vec<usize>,
+    pub(crate) nonlinear: Vec<usize>,
     /// Committed wires.
     pub ell: usize,
     /// `ell` rounded up to 320: the Quicksilver mask starts here.
-    ell1: usize,
+    pub(crate) ell1: usize,
     /// VOLE length: `ell1 + 320 + 320 hash_rows`.
     pub lhat: usize,
-    digest: Digest,
+    pub(crate) digest: Digest,
 }
 
 impl Shape {
@@ -556,11 +601,11 @@ pub enum Masking {
     NoQsMask,
 }
 
-fn get_bit(x: &[u64], i: usize) -> bool {
+pub(crate) fn get_bit(x: &[u64], i: usize) -> bool {
     (x[i / 64] >> (i % 64)) & 1 == 1
 }
 
-fn chis(chall2: &Digest, n: usize) -> Vec<Gf> {
+pub(crate) fn chis(chall2: &Digest, n: usize) -> Vec<Gf> {
     let mut ro = Ro::new(b"panzk-voleith/chi");
     ro.absorb(chall2);
     let mut buf = vec![0u8; 40 * n];
@@ -785,7 +830,7 @@ pub type Chall3 = [u64; CHALL3_WORDS];
 pub const CHALL3_WORDS: usize = 6;
 
 /// Bits `[o, o + k)` of `x`, `k <= 18`.
-fn bits_at(x: &[u64], o: usize, k: usize) -> usize {
+pub(crate) fn bits_at(x: &[u64], o: usize, k: usize) -> usize {
     let lo = x[o / 64] >> (o % 64);
     let hi = if o % 64 + k > 64 { x[o / 64 + 1] << (64 - o % 64) } else { 0 };
     ((lo | hi) & ((1u64 << k) - 1)) as usize
@@ -801,14 +846,14 @@ pub fn decode_delta(params: &Params, chall3: &Chall3) -> (Vec<usize>, Gf) {
 }
 
 /// What the verifier knows after the openings: the corrected columns and `Delta`.
-struct View {
-    cols: Vec<Vec<u64>>,
-    delta: Gf,
+pub(crate) struct View {
+    pub(crate) cols: Vec<Vec<u64>>,
+    pub(crate) delta: Gf,
     /// Column `col` belongs to a tree whose hidden index has bit `b` set.
-    delta_bits: Vec<bool>,
+    pub(crate) delta_bits: Vec<bool>,
 }
 
-fn check_shapes(shape: &Shape, params: &Params, msg1: &Msg1, msg2: &Msg2, openings: &[Opening]) -> Result<(), VoleError> {
+pub(crate) fn check_shapes(shape: &Shape, params: &Params, msg1: &Msg1, msg2: &Msg2, openings: &[Opening]) -> Result<(), VoleError> {
     let nw = words(shape.lhat);
     let pad_ok = |x: &[u64], bits: usize| {
         let tail = if bits % 64 == 0 { 0 } else { x.get(bits / 64).map_or(0, |w| w >> (bits % 64)) };
@@ -875,7 +920,7 @@ fn view(shape: &Shape, params: &Params, msg1: &Msg1, openings: &[Opening], hidde
 
 impl View {
     /// `h_V` digest over `H(Q_col) + Delta_col u~` for every column: the prover's `H(V_col)` when consistent.
-    fn h_v(&self, h: &VoleHash, u_hash: &[u64]) -> Digest {
+    pub(crate) fn h_v(&self, h: &VoleHash, u_hash: &[u64]) -> Digest {
         let hw = FIELD_WORDS * h.rows();
         let mut flat = vec![0u64; self.cols.len() * hw];
         dsig_field::par::for_each_aligned_chunk_mut(&mut flat, hw, 8, |off, part| {
@@ -899,7 +944,7 @@ impl View {
     }
 
     /// Per wire, the key `q = v + w Delta`.
-    fn wire_keys(&self, inst: &Instance<'_>, shape: &Shape, d: &[u64]) -> (Vec<Gf>, Vec<Gf>) {
+    pub(crate) fn wire_keys(&self, inst: &Instance<'_>, shape: &Shape, d: &[u64]) -> (Vec<Gf>, Vec<Gf>) {
         let raw = vole::transpose(&self.cols.iter().map(Vec::as_slice).collect::<Vec<_>>(), shape.lhat);
         let c = inst.circuit;
         let delta = self.delta;
@@ -925,7 +970,7 @@ impl View {
     }
 
     /// `sum_k chi_k (q_A q_B + Delta q_C')_k`, and `q*`.
-    fn qs_sum(&self, inst: &Instance<'_>, shape: &Shape, key: &[Gf], raw: &[Gf], chall2: &Digest) -> (Gf, Gf) {
+    pub(crate) fn qs_sum(&self, inst: &Instance<'_>, shape: &Shape, key: &[Gf], raw: &[Gf], chall2: &Digest) -> (Gf, Gf) {
         let c = inst.circuit;
         let delta = self.delta;
         let chi = chis(chall2, shape.constraints(inst));
@@ -975,7 +1020,7 @@ pub fn verify_core(
     (lhs == msg3.b_tilde + msg3.a_tilde * delta).then_some(()).ok_or(VoleError::Quicksilver)
 }
 
-fn chall1(shape: &Shape, msg1: &Msg1) -> Digest {
+pub(crate) fn chall1(shape: &Shape, msg1: &Msg1) -> Digest {
     let mut ro = Ro::new(b"panzk-voleith/chall1");
     ro.absorb(&shape.digest).absorb(&msg1.iv).absorb(&msg1.h_com);
     for c in &msg1.corrections {
@@ -984,20 +1029,20 @@ fn chall1(shape: &Shape, msg1: &Msg1) -> Digest {
     ro.digest()
 }
 
-fn chall2(chall1: &Digest, msg2: &Msg2) -> Digest {
+pub(crate) fn chall2(chall1: &Digest, msg2: &Msg2) -> Digest {
     let mut ro = Ro::new(b"panzk-voleith/chall2");
     ro.absorb(chall1).absorb_words(&msg2.u_hash).absorb(&msg2.h_v).absorb_words(&msg2.d);
     ro.digest()
 }
 
 /// The oracle state of `chall3` before the counter: the grinding loop clones it.
-fn chall3_prefix(chall2: &Digest, msg3: &Msg3) -> Ro {
+pub(crate) fn chall3_prefix(chall2: &Digest, msg3: &Msg3) -> Ro {
     let mut ro = Ro::new(b"panzk-voleith/chall3");
     ro.absorb(chall2).absorb(&msg3.a_tilde.to_bytes()).absorb(&msg3.b_tilde.to_bytes());
     ro
 }
 
-fn chall3_at(prefix: &Ro, ctr: u32) -> Chall3 {
+pub(crate) fn chall3_at(prefix: &Ro, ctr: u32) -> Chall3 {
     let mut ro = prefix.clone();
     ro.absorb(&ctr.to_le_bytes());
     let mut out = [0u8; 8 * CHALL3_WORDS];
@@ -1005,12 +1050,12 @@ fn chall3_at(prefix: &Ro, ctr: u32) -> Chall3 {
     core::array::from_fn(|i| u64::from_le_bytes(out[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
-fn chall3(chall2: &Digest, msg3: &Msg3, ctr: u32) -> Chall3 {
+pub(crate) fn chall3(chall2: &Digest, msg3: &Msg3, ctr: u32) -> Chall3 {
     chall3_at(&chall3_prefix(chall2, msg3), ctr)
 }
 
 /// Bits `[n_Delta, n_Delta + w_grind)` of `chall3` are zero.
-fn grinding_ok(params: &Params, c: &Chall3) -> bool {
+pub(crate) fn grinding_ok(params: &Params, c: &Chall3) -> bool {
     let (o, w) = (params.n_delta(), params.w_grind as usize);
     w == 0 || bits_at(c, o, w) == 0
 }

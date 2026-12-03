@@ -80,10 +80,18 @@ and `dsig-whir`'s instance needs `eps <= 2^-264.35` for 128 bits. The three roun
 
 | set | level | `tau` | `w_grind` | `n_Delta` | tree depths | keys, PRG | `r` |
 |---|---|---|---|---|---|---|---|
-| `faest_128s` | classical | 11 | 7 | 121 | 11 × 11 | 128-bit, AES-128 | 2 |
-| `faest_128f` | classical | 17 | 8 | 120 | 1 × 8, 16 × 7 | 128-bit, AES-128 | 2 |
-| `qrom_s` | QROM | 22 | 16 | 250 | 8 × 12, 14 × 11 | 256-bit, AES-256 | 4 |
-| `qrom_f` | QROM | 33 | 16 | 250 | 19 × 8, 14 × 7 | 256-bit, AES-256 | 4 |
+| `everyday_80` | Everyday80 (`>= 80b` QROM@`2^40`, `>= 128b` classical) | 16 | 12 | 160 | 16 × 10 (`16,384` leaves) | 256-bit, AES-256 | 3 |
+| `faest_128s` | classical | 11 | 7 | 121 | 11 × 11 (`22,528` leaves) | 128-bit, AES-128 | 2 |
+| `faest_128f` | classical | 17 | 8 | 120 | 1 × 8, 16 × 7 (`2,304` leaves) | 128-bit, AES-128 | 2 |
+| `qrom_s` | QROM-128 (`t = 2^64`) | 22 | 16 | 250 | 8 × 12, 14 × 11 (`61,440` leaves) | 256-bit, AES-256 | 4 |
+| `qrom_f` | QROM-128 (`t = 2^64`) | 33 | 16 | 250 | 19 × 8, 14 × 7 (`6,656` leaves) | 256-bit, AES-256 | 4 |
+
+* **Pair-seeded 3-custodian collaborative VOLEitH (`crates/panzk-voleith/src/collab.rs`):** assigns
+  one GGM VOLE forest to each pair of custodians `{(0,1), (1,2), (2,0)}`, so every share `(u^(ab), V^(ab))`
+  is held by two custodians (2-of-3 RSS under 1-of-3 active corruption). Duplicate-pair commitment
+  checks and a witness-independent `GF(2^320)` QuickSilver cross-term sacrifice catch any deviating
+  custodian (including `V` shifts in `Msg3`) with identifiable abort before opening `Msg3`, closing
+  selective-failure abort leakage with zero punctures spent.
 
 * **Why the FAEST-128 sets are classical.** `n_Delta + w_grind = 128`. Grover on `chall3` finds
   an accepting `Delta` for a cheating prover in about `2^64` quantum queries. They stay as the
