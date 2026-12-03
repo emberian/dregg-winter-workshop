@@ -26,7 +26,7 @@ use crate::bonsai_ternary_pouw::Q5;
 use crate::field::{Prime, PRIMES18};
 use crate::pouw::{DigestMode, Dims, Header};
 use crate::proof_freivalds::{SettledRelation, SettledStatement, WinningTileProof};
-use crate::vulkan_miner::{ptq1_0_trit, PTQ1_BLOCK_BYTES, TILE};
+use crate::vulkan_miner::{PTQ1_BLOCK_BYTES, TILE};
 use crate::weight_binding::{
     ptq1_block_leaf_hash, verify_winning_tile_ptq1, Ptq1WeightOpening, Ptq1WeightTree,
     RegisteredPtq1Weight,
@@ -35,38 +35,22 @@ use crate::xof::{ds, merkle_verify, Digest, Ts};
 use dark_pcg_custody::verifiable_unlearn::{
     ErasureReceipt, ErasureReject, ErasureScope, ERASURE_RECEIPT_BYTES, ERASURE_RECEIPT_CORE_BYTES,
 };
-use sha2::{Digest as Sha2Digest, Sha256};
 
-/// Magic prefix matching `dreggference-wire::pouw::TILE_BUNDLE_MAGIC`.
-pub const TILE_BUNDLE_MAGIC: [u8; 4] = *b"DPWT";
-/// Account tag matching `dreggference-col-dispute::CACHE`.
-pub const COL_DISPUTE_CACHE_TAG: [u8; 4] = *b"PTC1";
-/// Account tag matching `dreggference-col-dispute::JOB`.
-pub const COL_DISPUTE_JOB_TAG: [u8; 4] = *b"PTJ1";
-/// Exact `PTJ1` job account size in bytes matching `dreggference-col-dispute::JOB_SIZE`.
-pub const COL_DISPUTE_JOB_SIZE: usize = 198;
-/// Exact ix-0 job-init argument length (`root || n || m || row_tree_root || claimant || source_job`).
-pub const COL_DISPUTE_IX0_ARGS_LEN: usize = 136;
-/// Exact ix-1 output-root claim argument length (`output_tree_root`).
-pub const COL_DISPUTE_IX1_ARGS_LEN: usize = 32;
-/// Exact ix-2 column-cache init argument length (`root || n || j`).
-pub const COL_DISPUTE_IX2_ARGS_LEN: usize = 40;
-/// Row leaf domain matching `dreggference-col-dispute::ROW_DOMAIN`.
-pub const COL_DISPUTE_ROW_DOMAIN: &[u8] = b"dreggference/Bc-i40/v1";
-/// Output cell leaf domain matching `dreggference-col-dispute::OUTPUT_DOMAIN`.
-pub const COL_DISPUTE_OUTPUT_DOMAIN: &[u8] = b"dreggference/Yq5/v1";
-/// Matrix Merkle internal node domain matching `dreggference-col-dispute::NODE_DOMAIN`.
-pub const COL_DISPUTE_NODE_DOMAIN: &[u8] = b"dreggference/matrix-node/v1";
-/// Exact `K` dimension fixed by the deployed `dreggference-col-dispute` SBF program (`K = 5120`).
-pub const COL_DISPUTE_SBF_K: usize = 5120;
-/// Exact number of `K = 128` tile groups in the deployed `dreggference-col-dispute` SBF program (`40`).
-pub const COL_DISPUTE_SBF_GROUPS: usize = COL_DISPUTE_SBF_K / TILE;
-/// Bytes per `K = 128` group in a single-column `PTQ1_0` opening (`28 B` trits + `1 B` scale).
-pub const COL_GROUP_BYTES: usize = PTQ1_BLOCK_BYTES + 1;
-/// Exact single-column opening payload for Bonsai `K = 5120` (`40 * 29 = 1,160 B = 1.13 KiB`).
-pub const BONSAI_K5120_COL_BYTES: usize = COL_DISPUTE_SBF_GROUPS * COL_GROUP_BYTES;
-/// Exact `PTC1` column cache account size for Bonsai `K = 5120` (`45 + 1,160 = 1,205 B`).
-pub const BONSAI_K5120_CACHE_SIZE: usize = 45 + BONSAI_K5120_COL_BYTES;
+pub use hfhss_wire::col_dispute::sha256_matrix::{
+    build_col_dispute_matrix_tree, col_dispute_matrix_node, col_dispute_matrix_root,
+    col_dispute_output_leaf, col_dispute_row_leaf, encode_bc_row_i40,
+};
+pub use hfhss_wire::col_dispute::{
+    col_dispute_cache_size, col_dispute_cache_size_ext, col_dispute_tree_depth, decode_signed_i40,
+    dot_ptq1_column_mod_q5, valid_col_dispute_dims, BONSAI_K5120_CACHE_SIZE,
+    BONSAI_K5120_COL_BYTES, COL_DISPUTE_CACHE_HEADER, COL_DISPUTE_CACHE_TAG,
+    COL_DISPUTE_IX0_ARGS_LEN, COL_DISPUTE_IX0_ARGS_LEN_EXT, COL_DISPUTE_IX1_ARGS_LEN,
+    COL_DISPUTE_IX2_ARGS_LEN, COL_DISPUTE_JOB_SIZE, COL_DISPUTE_JOB_SIZE_EXT, COL_DISPUTE_JOB_TAG,
+    COL_DISPUTE_MAX_K, COL_DISPUTE_MAX_N, COL_DISPUTE_NODE_DOMAIN, COL_DISPUTE_OUTPUT_DOMAIN,
+    COL_DISPUTE_ROW_DOMAIN, COL_DISPUTE_SBF_GROUPS, COL_DISPUTE_SBF_K, COL_DISPUTE_WIDTHS,
+    COL_GROUP_BYTES,
+};
+pub use hfhss_wire::pouw::TILE_BUNDLE_MAGIC;
 
 const DS_AUDIT: u8 = 0x31;
 
@@ -199,7 +183,7 @@ pub struct DecodedPtq1TileBundle {
 }
 
 /// Serialize `(Header, Dims, WinningTileProof, Ptq1WeightOpening)` into the exact `DPWT` binary
-/// wire format accepted by `dreggference-wire::pouw::TileDisputeBundle::from_bytes`.
+/// wire format via the single authoritative `hfhss_wire::pouw::TileDisputeBundle`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_tile_dispute_bundle_ptq1(
     header: &Header,
@@ -213,263 +197,57 @@ pub fn encode_tile_dispute_bundle_ptq1(
     if num_primes == 0 || num_primes as usize > PRIMES18.len() {
         return Err(AuditReceiptError::MalformedWire("invalid num_primes"));
     }
-    let dm_byte = match digest_mode {
-        DigestMode::TurboShake256 => 0u8,
-        DigestMode::NhUniversalTurboShake => 2u8,
+    let dm = match digest_mode {
+        DigestMode::TurboShake256 => hfhss_wire::pouw::DigestMode::TurboShake256,
+        DigestMode::NhUniversalTurboShake => hfhss_wire::pouw::DigestMode::NhUniversalTurboShake,
         DigestMode::ArxFold => {
             return Err(AuditReceiptError::MalformedWire("ArxFold not valid on dreggference-wire"));
         }
     };
-    let mut out = Vec::with_capacity(512 + pf.a_strip.len() + pf.b_strip.len() + opening.blocks.len());
-    out.extend_from_slice(&TILE_BUNDLE_MAGIC);
-    out.extend_from_slice(&header.sigma);
-    out.extend_from_slice(&header.eta.to_le_bytes());
-    out.extend_from_slice(&header.root);
-    out.extend_from_slice(&(dims.m as u32).to_le_bytes());
-    out.extend_from_slice(&(dims.k as u32).to_le_bytes());
-    out.extend_from_slice(&(dims.n as u32).to_le_bytes());
-    out.extend_from_slice(&(dims.r as u32).to_le_bytes());
-    out.push(num_primes);
-    out.push(dm_byte);
-    out.extend_from_slice(&target.to_le_bytes());
-    // has_proof = 1
-    out.push(1u8);
-    out.extend_from_slice(&pf.t.to_le_bytes());
-    out.extend_from_slice(&pf.i.to_le_bytes());
-    out.extend_from_slice(&pf.l.to_le_bytes());
-    out.extend_from_slice(&pf.j.to_le_bytes());
-    out.push(pf.su);
-    out.push(pf.sv);
-    out.extend_from_slice(&pf.m_sub);
-    out.extend_from_slice(&(pf.a_strip.len() as u32).to_le_bytes());
-    out.extend_from_slice(&pf.a_strip);
-    out.extend_from_slice(&(pf.b_strip.len() as u32).to_le_bytes());
-    out.extend_from_slice(&pf.b_strip);
-    out.push(u8::try_from(pf.a_path.len()).map_err(|_| AuditReceiptError::MalformedWire("a_path too deep"))?);
-    for d in &pf.a_path {
-        out.extend_from_slice(d);
+    if pf.a_path.len() > u8::MAX as usize
+        || pf.b_path.len() > u8::MAX as usize
+        || opening.path.len() > u8::MAX as usize
+    {
+        return Err(AuditReceiptError::MalformedWire("merkle path too deep"));
     }
-    out.push(u8::try_from(pf.b_path.len()).map_err(|_| AuditReceiptError::MalformedWire("b_path too deep"))?);
-    for d in &pf.b_path {
-        out.extend_from_slice(d);
-    }
-    // TileOpeningKind::Ptq1 = 0
-    out.push(0u8);
-    out.extend_from_slice(&(opening.blocks.len() as u32).to_le_bytes());
-    out.extend_from_slice(&opening.blocks);
-    out.extend_from_slice(&(opening.q.len() as u32).to_le_bytes());
-    for &qv in &opening.q {
-        out.push(qv as u8);
-    }
-    out.push(u8::try_from(opening.path.len()).map_err(|_| AuditReceiptError::MalformedWire("opening path too deep"))?);
-    for d in &opening.path {
-        out.extend_from_slice(d);
-    }
-    Ok(out)
-}
-
-fn take_slice<'a>(cur: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-    if cur.len() < n {
-        return None;
-    }
-    let (h, t) = cur.split_at(n);
-    *cur = t;
-    Some(h)
+    let bundle = hfhss_wire::pouw::TileDisputeBundle {
+        header: *header,
+        dims: *dims,
+        num_primes,
+        digest_mode: dm,
+        target,
+        proof: Some(pf.clone()),
+        opening: hfhss_wire::pouw::TileOpeningKind::Ptq1(opening.clone()),
+    };
+    Ok(bundle.to_bytes())
 }
 
 /// Parse a `DPWT` `PTQ1_0` tile dispute bundle emitted by [`encode_tile_dispute_bundle_ptq1`].
 pub fn decode_tile_dispute_bundle_ptq1(bytes: &[u8]) -> Option<DecodedPtq1TileBundle> {
-    let mut cur = bytes;
-    if take_slice(&mut cur, 4)? != TILE_BUNDLE_MAGIC {
+    let b = hfhss_wire::pouw::TileDisputeBundle::from_bytes(bytes)?;
+    let proof = b.proof?;
+    let hfhss_wire::pouw::TileOpeningKind::Ptq1(opening) = b.opening else {
         return None;
-    }
-    let sigma: Digest = take_slice(&mut cur, 32)?.try_into().ok()?;
-    let eta = u64::from_le_bytes(take_slice(&mut cur, 8)?.try_into().ok()?);
-    let root: Digest = take_slice(&mut cur, 32)?.try_into().ok()?;
-    let m = u32::from_le_bytes(take_slice(&mut cur, 4)?.try_into().ok()?) as usize;
-    let k = u32::from_le_bytes(take_slice(&mut cur, 4)?.try_into().ok()?) as usize;
-    let n = u32::from_le_bytes(take_slice(&mut cur, 4)?.try_into().ok()?) as usize;
-    let r = u32::from_le_bytes(take_slice(&mut cur, 4)?.try_into().ok()?) as usize;
-    let num_primes = take_slice(&mut cur, 1)?[0];
-    if num_primes == 0 || num_primes as usize > PRIMES18.len() {
-        return None;
-    }
-    let digest_mode = match take_slice(&mut cur, 1)?[0] {
-        0 => DigestMode::TurboShake256,
-        2 => DigestMode::NhUniversalTurboShake,
-        _ => return None,
     };
-    let target = u64::from_le_bytes(take_slice(&mut cur, 8)?.try_into().ok()?);
-    if take_slice(&mut cur, 1)?[0] != 1 {
-        return None;
-    }
-    let t = u16::from_le_bytes(take_slice(&mut cur, 2)?.try_into().ok()?);
-    let i = u16::from_le_bytes(take_slice(&mut cur, 2)?.try_into().ok()?);
-    let l = u16::from_le_bytes(take_slice(&mut cur, 2)?.try_into().ok()?);
-    let j = u16::from_le_bytes(take_slice(&mut cur, 2)?.try_into().ok()?);
-    let su = take_slice(&mut cur, 1)?[0];
-    let sv = take_slice(&mut cur, 1)?[0];
-    let m_sub: [u8; 256] = take_slice(&mut cur, 256)?.try_into().ok()?;
-    let al = u32::from_le_bytes(take_slice(&mut cur, 4)?.try_into().ok()?) as usize;
-    let a_strip = take_slice(&mut cur, al)?.to_vec();
-    let bl = u32::from_le_bytes(take_slice(&mut cur, 4)?.try_into().ok()?) as usize;
-    let b_strip = take_slice(&mut cur, bl)?.to_vec();
-    let apn = take_slice(&mut cur, 1)?[0] as usize;
-    let mut a_path = Vec::with_capacity(apn);
-    for _ in 0..apn {
-        a_path.push(take_slice(&mut cur, 32)?.try_into().ok()?);
-    }
-    let bpn = take_slice(&mut cur, 1)?[0] as usize;
-    let mut b_path = Vec::with_capacity(bpn);
-    for _ in 0..bpn {
-        b_path.push(take_slice(&mut cur, 32)?.try_into().ok()?);
-    }
-    if take_slice(&mut cur, 1)?[0] != 0 {
-        return None;
-    }
-    let obl = u32::from_le_bytes(take_slice(&mut cur, 4)?.try_into().ok()?) as usize;
-    let blocks = take_slice(&mut cur, obl)?.to_vec();
-    let oql = u32::from_le_bytes(take_slice(&mut cur, 4)?.try_into().ok()?) as usize;
-    let q: Vec<i8> = take_slice(&mut cur, oql)?.iter().map(|&b| b as i8).collect();
-    let opn = take_slice(&mut cur, 1)?[0] as usize;
-    let mut path = Vec::with_capacity(opn);
-    for _ in 0..opn {
-        path.push(take_slice(&mut cur, 32)?.try_into().ok()?);
-    }
-    if !cur.is_empty() {
-        return None;
-    }
+    let digest_mode = match b.digest_mode {
+        hfhss_wire::pouw::DigestMode::TurboShake256 => DigestMode::TurboShake256,
+        hfhss_wire::pouw::DigestMode::NhUniversalTurboShake => DigestMode::NhUniversalTurboShake,
+    };
     Some(DecodedPtq1TileBundle {
-        header: Header { sigma, eta, root },
-        dims: Dims { m, k, n, r },
-        num_primes,
+        header: b.header,
+        dims: b.dims,
+        num_primes: b.num_primes,
         digest_mode,
-        target,
-        proof: WinningTileProof { t, i, l, j, su, sv, m_sub, a_strip, b_strip, a_path, b_path },
-        opening: Ptq1WeightOpening { blocks, q, path },
+        target: b.target,
+        proof,
+        opening,
     })
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // 2. Exact `dreggference-col-dispute` `PTJ1` / `PTC1` Single-Column `PTQ1_0` Opening
+//    (generalized across all Bonsai-27B shapes: K in {5120, 6144, 10240, 17408}, N <= 248,320)
 // ---------------------------------------------------------------------------------------------------------
-
-/// Encode a centered `Q5` ciphertext row (`|v| < 2^39`) into `dreggference-col-dispute` 5-byte
-/// signed little-endian `i40` format (`5 * K` bytes).
-pub fn encode_bc_row_i40(row: &[i64]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(row.len() * 5);
-    for &v in row {
-        if !(-(1i64 << 39)..(1i64 << 39)).contains(&v) {
-            return None;
-        }
-        let le = v.to_le_bytes();
-        out.extend_from_slice(&le[..5]);
-    }
-    Some(out)
-}
-
-#[inline(always)]
-pub(crate) fn decode_signed_i40(b: &[u8]) -> i64 {
-    (b[0] as i64)
-        | ((b[1] as i64) << 8)
-        | ((b[2] as i64) << 16)
-        | ((b[3] as i64) << 24)
-        | ((b[4] as i8 as i64) << 32)
-}
-
-/// Exact binary Merkle depth matching `dreggference-col-dispute::tree_depth`.
-#[inline]
-pub fn col_dispute_tree_depth(count: u64) -> usize {
-    assert!(count > 0, "matrix tree count must be > 0");
-    (u64::BITS - (count - 1).leading_zeros()) as usize
-}
-
-/// SHA-256 input-row leaf matching `dreggference-col-dispute`:
-/// `SHA-256("dreggference/Bc-i40/v1" || u32_le(row_t) || row_i40)`.
-pub fn col_dispute_row_leaf(row_t: u32, row_i40: &[u8]) -> Digest {
-    let mut hasher = Sha256::new();
-    hasher.update(COL_DISPUTE_ROW_DOMAIN);
-    hasher.update(row_t.to_le_bytes());
-    hasher.update(row_i40);
-    hasher.finalize().into()
-}
-
-/// SHA-256 output-cell leaf matching `dreggference-col-dispute`:
-/// `SHA-256("dreggference/Yq5/v1" || u32_le(row_t) || u32_le(col_j) || u64_le(val_mod_q5))`.
-pub fn col_dispute_output_leaf(row_t: u32, col_j: u32, val_mod_q5: u64) -> Digest {
-    let mut hasher = Sha256::new();
-    hasher.update(COL_DISPUTE_OUTPUT_DOMAIN);
-    hasher.update(row_t.to_le_bytes());
-    hasher.update(col_j.to_le_bytes());
-    hasher.update(val_mod_q5.to_le_bytes());
-    hasher.finalize().into()
-}
-
-/// SHA-256 matrix Merkle internal node matching `dreggference-col-dispute`:
-/// `SHA-256("dreggference/matrix-node/v1" || left || right)`.
-pub fn col_dispute_matrix_node(left: &Digest, right: &Digest) -> Digest {
-    let mut hasher = Sha256::new();
-    hasher.update(COL_DISPUTE_NODE_DOMAIN);
-    hasher.update(left);
-    hasher.update(right);
-    hasher.finalize().into()
-}
-
-/// Fold a leaf and Merkle sibling path to the root, matching `dreggference-col-dispute::matrix_root`.
-pub fn col_dispute_matrix_root(mut leaf: Digest, mut index: u64, path: &[Digest]) -> Digest {
-    for sibling in path {
-        leaf = if index & 1 == 0 {
-            col_dispute_matrix_node(&leaf, sibling)
-        } else {
-            col_dispute_matrix_node(sibling, &leaf)
-        };
-        index >>= 1;
-    }
-    leaf
-}
-
-/// Build a zero-padded power-of-2 SHA-256 matrix Merkle tree and return `(root, path(index))`,
-/// byte-exact with `dreggference-col-dispute/tests/make_fixture.py`.
-pub fn build_col_dispute_matrix_tree(leaves: &[Digest], index: usize) -> Option<(Digest, Vec<Digest>)> {
-    if leaves.is_empty() || index >= leaves.len() {
-        return None;
-    }
-    let width = leaves.len().next_power_of_two();
-    let mut level = Vec::with_capacity(width);
-    level.extend_from_slice(leaves);
-    level.resize(width, [0u8; 32]);
-
-    let depth = col_dispute_tree_depth(leaves.len() as u64);
-    let mut path = Vec::with_capacity(depth);
-    let mut cur_idx = index;
-    while level.len() > 1 {
-        path.push(level[cur_idx ^ 1]);
-        let mut next = Vec::with_capacity(level.len() / 2);
-        for pair in level.chunks_exact(2) {
-            next.push(col_dispute_matrix_node(&pair[0], &pair[1]));
-        }
-        level = next;
-        cur_idx >>= 1;
-    }
-    Some((level[0], path))
-}
-
-/// Exact single-column `PTQ1_0` dot product modulo `Q5` matching `dreggference-col-dispute::dot`.
-pub fn dot_ptq1_column_mod_q5(row_i40: &[u8], column_bytes: &[u8]) -> u64 {
-    let groups = column_bytes.len() / COL_GROUP_BYTES;
-    debug_assert_eq!(column_bytes.len(), groups * COL_GROUP_BYTES);
-    debug_assert_eq!(row_i40.len(), groups * TILE * 5);
-    let mut total = 0i64;
-    for (r, block) in row_i40.chunks_exact(5 * TILE).zip(column_bytes.chunks_exact(COL_GROUP_BYTES)) {
-        let mut acc = 0i64;
-        for (e, value) in r.chunks_exact(5).enumerate() {
-            let trit = ptq1_0_trit(&block[..PTQ1_BLOCK_BYTES], e) as i64;
-            acc += trit * decode_signed_i40(value);
-        }
-        total += acc * i64::from(block[PTQ1_BLOCK_BYTES] as i8);
-    }
-    total.rem_euclid(Q5 as i64) as u64
-}
 
 /// Single-column `PTQ1_0` dispute proof (`1,160 B` column payload at `K = 5120`), authenticated
 /// against a canonical [`Ptq1WeightTree`] root and byte-exact with `dreggference-col-dispute`
@@ -591,17 +369,17 @@ impl SingleColumnPtq1Proof {
         &self.column_bytes
     }
 
-    /// Enforce the deployed `dreggference-col-dispute` SBF geometry (`K = 5120`, `GROUPS = 40`,
-    /// `N > 0`, `N % 128 == 0`, `M > 0`, `col_j < N`, `row_t < M`, `column_bytes == 1,160 B`).
-    pub fn check_sbf_deployed_shape(&self) -> Result<(), AuditReceiptError> {
-        if self.k as usize != COL_DISPUTE_SBF_K
-            || self.n == 0
-            || (self.n as usize) % TILE != 0
+    /// Enforce any valid full-model Bonsai-27B SBF geometry (`K` multiple of `128`, `K <= 32,768`,
+    /// covering `{5120, 6144, 10240, 17408}`, and `N` multiple of `128`, `N <= 248,320`).
+    pub fn check_sbf_general_shape(&self) -> Result<(), AuditReceiptError> {
+        let (k, n) = (self.k as usize, self.n as usize);
+        let groups = k / TILE;
+        if !valid_col_dispute_dims(k, n)
             || self.m == 0
             || self.col_j >= self.n
             || self.row_t >= self.m
-            || self.column_bytes.len() != BONSAI_K5120_COL_BYTES
-            || self.tile_openings.len() != COL_DISPUTE_SBF_GROUPS
+            || self.column_bytes.len() != groups * COL_GROUP_BYTES
+            || self.tile_openings.len() != groups
         {
             return Err(AuditReceiptError::UnsupportedSbfDimensions {
                 k: self.k,
@@ -610,6 +388,141 @@ impl SingleColumnPtq1Proof {
             });
         }
         Ok(())
+    }
+
+    /// Enforce legacy fixed `K = 5120` geometry (`GROUPS = 40`, `198 B` `PTJ1`, `1,205 B` `PTC1`).
+    pub fn check_sbf_deployed_shape(&self) -> Result<(), AuditReceiptError> {
+        self.check_sbf_general_shape()?;
+        if self.k as usize != COL_DISPUTE_SBF_K {
+            return Err(AuditReceiptError::UnsupportedSbfDimensions {
+                k: self.k,
+                n: self.n,
+                m: self.m,
+            });
+        }
+        Ok(())
+    }
+
+    /// Generalized `PTC1` cache account bytes (`45 + (K/128) * 29 B`), byte-exact with
+    /// `dreggference-col-dispute` across all Bonsai-27B shapes (`K in {5120, 6144, 10240, 17408}`, `N <= 248,320`).
+    pub fn to_col_dispute_cache_bytes_ext(&self) -> Result<Vec<u8>, AuditReceiptError> {
+        self.check_sbf_general_shape()?;
+        let groups = (self.k as usize) / TILE;
+        let mut out = Vec::with_capacity(col_dispute_cache_size_ext(self.k as usize));
+        out.extend_from_slice(&COL_DISPUTE_CACHE_TAG);
+        out.extend_from_slice(&self.model_ptq1_root);
+        out.extend_from_slice(&self.n.to_le_bytes());
+        out.extend_from_slice(&self.col_j.to_le_bytes());
+        out.push(groups as u8);
+        out.extend_from_slice(&self.column_bytes);
+        Ok(out)
+    }
+
+    /// Generalized 141-byte ix-0/ix-6 instruction (`0u8 || ix0_args_136 || k: u32 LE`) for wide `K != 5120`.
+    pub fn to_col_dispute_job_ix0_instruction_ext(
+        &self,
+        claimant: &[u8; 32],
+        source_job: &[u8; 32],
+    ) -> Result<[u8; 1 + COL_DISPUTE_IX0_ARGS_LEN_EXT], AuditReceiptError> {
+        self.check_sbf_general_shape()?;
+        let mut out = [0u8; 1 + COL_DISPUTE_IX0_ARGS_LEN_EXT];
+        out[0] = 0u8;
+        out[1..33].copy_from_slice(&self.model_ptq1_root);
+        out[33..37].copy_from_slice(&self.n.to_le_bytes());
+        out[37..41].copy_from_slice(&self.m.to_le_bytes());
+        out[41..73].copy_from_slice(&self.row_tree_root);
+        out[73..105].copy_from_slice(claimant);
+        out[105..137].copy_from_slice(source_job);
+        out[137..141].copy_from_slice(&self.k.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Standard 41-byte ix-2 instruction (`2u8 || root || n || col_j`); account size `45 + (K/128)*29` selects `K`.
+    pub fn to_col_dispute_cache_ix2_instruction_ext(
+        &self,
+    ) -> Result<[u8; 1 + COL_DISPUTE_IX2_ARGS_LEN], AuditReceiptError> {
+        self.check_sbf_general_shape()?;
+        let mut out = [0u8; 1 + COL_DISPUTE_IX2_ARGS_LEN];
+        out[0] = 2u8;
+        out[1..33].copy_from_slice(&self.model_ptq1_root);
+        out[33..37].copy_from_slice(&self.n.to_le_bytes());
+        out[37..41].copy_from_slice(&self.col_j.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Generalized `PTJ1` `202 B` job account bytes (`198 B` prefix || `k: u32 LE`).
+    pub fn to_col_dispute_job_account_bytes_ext(
+        &self,
+        claimant: &[u8; 32],
+        source_job: &[u8; 32],
+        actual_dot: Option<u64>,
+    ) -> Result<[u8; COL_DISPUTE_JOB_SIZE_EXT], AuditReceiptError> {
+        self.check_sbf_general_shape()?;
+        let mut out = [0u8; COL_DISPUTE_JOB_SIZE_EXT];
+        out[0..4].copy_from_slice(&COL_DISPUTE_JOB_TAG);
+        out[4..36].copy_from_slice(&self.model_ptq1_root);
+        out[36..40].copy_from_slice(&self.n.to_le_bytes());
+        out[40..44].copy_from_slice(&self.m.to_le_bytes());
+        out[44..76].copy_from_slice(&self.row_tree_root);
+        out[76..108].copy_from_slice(claimant);
+        out[108..140].copy_from_slice(&self.output_tree_root);
+        out[166..198].copy_from_slice(source_job);
+        out[198..202].copy_from_slice(&self.k.to_le_bytes());
+        match actual_dot {
+            None => {
+                out[140] = 1;
+                out[141] = 0;
+            }
+            Some(actual) => {
+                if actual == self.claimed_dot_mod_q5 {
+                    out[140] = 1;
+                    out[141] = 2;
+                } else {
+                    out[140] = 2;
+                    out[141] = 3;
+                }
+                out[142..146].copy_from_slice(&self.row_t.to_le_bytes());
+                out[146..150].copy_from_slice(&self.col_j.to_le_bytes());
+                out[150..158].copy_from_slice(&self.claimed_dot_mod_q5.to_le_bytes());
+                out[158..166].copy_from_slice(&actual.to_le_bytes());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Concatenated ix-3 tile witness stream across all `K / 128` groups (generalized for arbitrary `K`).
+    pub fn all_tile_witness_bytes_ext(&self) -> Result<Vec<u8>, AuditReceiptError> {
+        self.check_sbf_general_shape()?;
+        let groups = (self.k as usize) / TILE;
+        let mut out = Vec::new();
+        for bl in 0..groups {
+            let w = self
+                .tile_witness_bytes(bl)
+                .ok_or(AuditReceiptError::ColumnTileAuthFailed(bl))?;
+            out.extend_from_slice(&w);
+        }
+        Ok(out)
+    }
+
+    /// Generalized ix-4 resolve witness (`5 * K` B row_i40 || claimed || row_path || output_path).
+    pub fn to_col_dispute_resolve_witness_ext(&self, bc_row: &[i64]) -> Result<Vec<u8>, AuditReceiptError> {
+        self.check_sbf_general_shape()?;
+        if bc_row.len() != self.k as usize {
+            return Err(AuditReceiptError::MalformedWire("bc_row length mismatch"));
+        }
+        let row_i40 = encode_bc_row_i40(bc_row).ok_or(AuditReceiptError::RowOutOfI40Range)?;
+        let mut out = Vec::with_capacity(
+            row_i40.len() + 8 + 32 * (self.row_merkle_path.len() + self.output_merkle_path.len()),
+        );
+        out.extend_from_slice(&row_i40);
+        out.extend_from_slice(&self.claimed_dot_mod_q5.to_le_bytes());
+        for sib in &self.row_merkle_path {
+            out.extend_from_slice(sib);
+        }
+        for sib in &self.output_merkle_path {
+            out.extend_from_slice(sib);
+        }
+        Ok(out)
     }
 
     /// Exact `PTC1` cache account bytes (`45 + 40 * 29 = 1,205 B`) matching
@@ -1480,13 +1393,102 @@ mod tests {
                 .unwrap()
         );
 
-        // Deployed SBF shape guard rejects non-5120 K before emitting PTJ1 wire bytes.
+        // Deployed SBF shape guard rejects non-5120 K on legacy 198 B methods, while generalized
+        // 202 B PTJ1 / 50+groups*29 PTC1 methods accept all Bonsai-27B K in {5120, 6144, 10240, 17408}!
         let mut wrong_k = scp.clone();
         wrong_k.k = 256;
         assert!(matches!(
             wrong_k.to_col_dispute_job_ix0_args(&claimant, &source_job),
             Err(AuditReceiptError::UnsupportedSbfDimensions { k: 256, .. })
         ));
+    }
+
+    #[test]
+    fn generalized_ptj1_ptc1_supports_all_bonsai27b_k_shapes_and_lm_head_n() {
+        // Verify shape validation covers every Bonsai-27B inner dim K and lm_head N = 248,320.
+        for k in [5120usize, 6144, 10240, 17408] {
+            for n in [128usize, 5120, 17408, 34816, 248_320] {
+                assert!(valid_col_dispute_dims(k, n), "K={k}, N={n} must be valid");
+                assert!(hfhss_wire::col_dispute::ptq1_model_tree_depth(k, n).is_some());
+            }
+        }
+        assert!(!valid_col_dispute_dims(5120, 248_320 + 128));
+        assert!(!valid_col_dispute_dims(5000, 128));
+
+        // Execute full end-to-end PTJ1 (202 B) + PTC1 (50 + groups*29 B) dispute verification
+        // through the shared #![no_std] hfhss_wire::col_dispute engine across K in {6144, 10240, 17408}.
+        let mut st = 0x9182_7364_55aa_cc11u64;
+        let mut next = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            st
+        };
+        for k in [6144usize, 10240, 17408] {
+            let n = 128usize;
+            let groups = k / TILE;
+            let mut w_int = vec![0i8; k * n];
+            for col in 0..n {
+                for bl in 0..groups {
+                    let q = ((next() >> 33) % 7 + 1) as i8;
+                    for e in 0..TILE {
+                        let trit = ((next() >> 33) % 3) as i8 - 1;
+                        w_int[(bl * TILE + e) * n + col] = trit * q;
+                    }
+                }
+            }
+            let ptq = Ptq1Weight::from_int_weight(&w_int, k, n).unwrap();
+            let ptree = Ptq1WeightTree::commit(&ptq);
+            let m = 2usize;
+            let bc: Vec<i64> = (0..m * k)
+                .map(|_| {
+                    let raw = (next() % Q5) as i64;
+                    if raw > H5 as i64 { raw - Q5 as i64 } else { raw }
+                })
+                .collect();
+            let mut y5_mod_q5 = vec![0u64; m * n];
+            for row in 0..m {
+                for col in 0..n {
+                    let mut sum = 0i128;
+                    for kk in 0..k {
+                        sum += bc[row * k + kk] as i128 * w_int[kk * n + col] as i128;
+                    }
+                    y5_mod_q5[row * n + col] = sum.rem_euclid(Q5 as i128) as u64;
+                }
+            }
+            let row_t = 1u32;
+            let col_j = 37usize;
+            let scp = SingleColumnPtq1Proof::open(&ptree, &bc, &y5_mod_q5, m, col_j, row_t).unwrap();
+            let bc_row = &bc[row_t as usize * k..(row_t as usize + 1) * k];
+            assert_eq!(scp.verify(&ptree.record.root, bc_row), Ok(()));
+
+            let claimant = [0x22u8; 32];
+            let source_job = [0x33u8; 32];
+            let mut job = scp.to_col_dispute_job_account_bytes_ext(&claimant, &source_job, None).unwrap();
+            assert_eq!(job.len(), COL_DISPUTE_JOB_SIZE_EXT);
+            let mut cache = vec![0u8; col_dispute_cache_size_ext(k)];
+            let ix2 = scp.to_col_dispute_cache_ix2_instruction_ext().unwrap();
+            cache[0..4].copy_from_slice(&COL_DISPUTE_CACHE_TAG);
+            cache[4..44].copy_from_slice(&ix2[1..41]);
+            let tile_stream = scp.all_tile_witness_bytes_ext().unwrap();
+            let depth = hfhss_wire::col_dispute::ptq1_model_tree_depth(k, n).unwrap();
+            let stride = hfhss_wire::col_dispute::TILE_BYTES + 32 * depth;
+            for bl in 0..groups {
+                hfhss_wire::col_dispute::authenticate_ptc1_next(&mut cache, &tile_stream, bl * stride)
+                    .expect("authenticate generalized PTC1 tile");
+            }
+            assert_eq!(cache, scp.to_col_dispute_cache_bytes_ext().unwrap());
+            let witness = scp.to_col_dispute_resolve_witness_ext(bc_row).unwrap();
+            hfhss_wire::col_dispute::resolve_ptj1_with(
+                &mut job,
+                &cache,
+                &witness,
+                row_t,
+                col_dispute_row_leaf,
+                |t, j, c| col_dispute_output_leaf(t, j, u64::from_le_bytes(*c)),
+                col_dispute_matrix_node,
+            )
+            .expect("generalized PTJ1 resolves");
+            assert_eq!((job[140], job[141]), (1, 2), "K={k} honest verdict");
+        }
     }
 
     #[test]

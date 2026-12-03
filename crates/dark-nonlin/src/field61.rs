@@ -4,70 +4,16 @@
 
 use crate::turboshake::turboshake128;
 
-pub const P61: u64 = (1u64 << 61) - (1u64 << 54) + 1;
-
-#[inline]
-pub fn fp61_add(a: u64, b: u64) -> u64 {
-    debug_assert!(a < P61 && b < P61);
-    let s = a + b;
-    if s >= P61 { s - P61 } else { s }
-}
-
-#[inline]
-pub fn fp61_sub(a: u64, b: u64) -> u64 {
-    debug_assert!(a < P61 && b < P61);
-    if a >= b { a - b } else { a + P61 - b }
-}
-
-#[inline]
-pub fn fp61_neg(a: u64) -> u64 {
-    if a == 0 { 0 } else { P61 - a }
-}
-
-const MASK54: u64 = (1u64 << 54) - 1;
-const MASK61: u128 = (1u128 << 61) - 1;
-const TWO_P61: u64 = 2 * P61;
-
-/// Multiplier-free shift-subtract reduction, exact on `x <= 2 p61^2 + (2^54 - 1) p61 - 1`
-/// (`riesel_series_exact_domain`, `lean/Hfhss/DeepSoundness.lean`). The quotient
-/// `q = floor(x / p61)` is the geometric series `u (1 + 2^-7 + 2^-14 + ...)` in `u = x >> 61`, summed with
-/// three shift-adds; every product `a * b` of two reduced elements lies in the domain.
-#[inline(always)]
-pub fn reduce_p61_lt_2p61sq(x: u128) -> u64 {
-    let lo = x as u64;
-    let c0 = lo & MASK54;
-    let c1 = (lo >> 54) & 0x7f;
-    let u = (x >> 61) as u64;
-    let s = u + c1;
-    let t1 = s + (s >> 7);
-    let t2 = t1 + (t1 >> 14);
-    let t3 = t2 + (t2 >> 28);
-    let q_sub = (t3 + (t3 >> 56)) >> 7;
-    let q = u + q_sub;
-    let r = (s + q_sub) - (q_sub << 7);
-    let z = (r << 54) + c0 + TWO_P61 - q;
-    let z1 = if z >= TWO_P61 { z - TWO_P61 } else { z };
-    if z1 >= P61 { z1 - P61 } else { z1 }
-}
-
-/// Exact reduction of any `z: u128`: one `2^61 = 2^54 - 1 (mod p61)` pre-fold brings `z` below
-/// `2^61 + 2^121 < 2 p61^2`, then [`reduce_p61_lt_2p61sq`]. No division, no multiplication.
-#[inline(always)]
-pub fn fp61_reduce128(z: u128) -> u64 {
-    let h = z >> 61;
-    reduce_p61_lt_2p61sq((z & MASK61) + (h << 54) - h)
-}
+pub use hfhss_wire::fp61::{
+    add_p61 as fp61_add, from_i64_p61 as fp61_from_i64, mul_p61 as fp61_mul,
+    neg_p61 as fp61_neg, reduce_p61_lt_2p61sq, reduce_p61_u128 as fp61_reduce128,
+    sub_p61 as fp61_sub, P61,
+};
 
 /// `x mod p61` for a `u64`.
 #[inline(always)]
 pub fn fp61_reduce_u64(x: u64) -> u64 {
     reduce_p61_lt_2p61sq(x as u128)
-}
-
-#[inline(always)]
-pub fn fp61_mul(a: u64, b: u64) -> u64 {
-    debug_assert!(a < P61 && b < P61);
-    reduce_p61_lt_2p61sq((a as u128) * (b as u128))
 }
 
 /// `sum_i a[i] * b[i] mod p61` for reduced inputs: products accumulate lazily in `u128`, one reduction per
@@ -99,11 +45,6 @@ pub fn fp61_dot_rot(v: &[u64], tab: &[u64], rot: usize) -> u64 {
 }
 
 #[inline]
-pub fn fp61_from_i64(v: i64) -> u64 {
-    if v >= 0 { fp61_reduce_u64(v as u64) } else { fp61_neg(fp61_reduce_u64(v.unsigned_abs())) }
-}
-
-/// `b^e mod p61` by square-and-multiply.
 pub fn fp61_pow(mut b: u64, mut e: u64) -> u64 {
     let mut acc = 1u64;
     while e > 0 {

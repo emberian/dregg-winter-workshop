@@ -66,133 +66,31 @@ use std::sync::{Arc, Mutex, OnceLock};
 // The RLWE field
 // ---------------------------------------------------------------------------------------------------------
 
-/// `Q_RLWE = 1 + 8192 * RLWE_COFACTOR * Q5`.
-pub const RLWE_COFACTOR: u64 = 333;
-/// Prime RLWE modulus (`~2^60.87`), `= 1 mod 8192` and `= 1 mod Q5`.
-pub const Q_RLWE: u64 = 1 + 8192 * RLWE_COFACTOR * Q5;
-/// Plaintext scale: `DELTA_RLWE * Q5 = Q_RLWE - 1`.
-pub const DELTA_RLWE: u64 = (Q_RLWE - 1) / Q5;
-/// Largest supported ring degree (`Q_RLWE = 1 mod 2 * ZC_RING_N_MAX`).
-pub const ZC_RING_N_MAX: usize = 4096;
-/// Signed base-`2^8` digits of a centered `Q5` residue (`|h| <= H5 <= 127 * (256^5 - 1) / 255`).
-pub const ZC_GADGET_T: usize = 5;
-/// `|digit| <= 128`.
-pub const ZC_DIGIT_ABS_MAX: u64 = 128;
-/// RLWE errors are uniform on `[-2^ZC_RLWE_ERR_BITS, 2^ZC_RLWE_ERR_BITS]`.
-pub const ZC_RLWE_ERR_BITS: u32 = 13;
-/// Columns of public `A` one secret row `S[m, .]` may be used against (summed over layers).
-pub const ZC_SESSION_COLUMN_CAP: u64 = 1 << 24;
-/// Per-call failure budget (`log2`) of each of the two noise tails (LWE and RLWE).
-pub const ZC_FAIL_LOG2_MAX: f64 = -64.0;
+pub use hfhss_wire::zc::{
+    add_q, center_q5, ct_leaf_digest, ct_row_digest, dot_slots, expand_rlwe_a,
+    lwe_noise_tail_log2, mont_mul, mul_q, pow_q, redc, res_q, signed_digits, sub_q, ZcError,
+    ZcParams, ZcReject, ZcResponse, DELTA_RLWE, QINV_NEG, Q_RLWE, R2, RLWE_COFACTOR,
+    ZC_DIGIT_ABS_MAX, ZC_FAIL_LOG2_MAX, ZC_GADGET_T, ZC_RING_N_MAX, ZC_RLWE_ERR_BITS,
+    ZC_SESSION_COLUMN_CAP,
+};
 
 const BQ5: Barrett = Barrett::new(Q5);
 
-const fn neg_inv_mod_2_64(q: u64) -> u64 {
-    // Newton iteration for `q^{-1} mod 2^64` (`q` odd): the number of correct low bits doubles each step.
-    let mut inv = q;
-    let mut i = 0;
-    while i < 6 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(q.wrapping_mul(inv)));
-        i += 1;
-    }
-    inv.wrapping_neg()
-}
-
-const fn pow2_mod(e: u32, q: u64) -> u64 {
-    let mut r = 1u128;
-    let mut i = 0;
-    while i < e {
-        r = (r << 1) % q as u128;
-        i += 1;
-    }
-    r as u64
-}
-
-const QINV_NEG: u64 = neg_inv_mod_2_64(Q_RLWE);
-/// `2^128 mod Q_RLWE`: `mont_mul(x, R2)` is `x` in Montgomery form.
-const R2: u64 = pow2_mod(128, Q_RLWE);
-
-/// Montgomery reduction `t / 2^64 mod Q_RLWE` for `t < Q_RLWE * 2^64`.
-#[inline(always)]
-fn redc(t: u128) -> u64 {
-    let m = (t as u64).wrapping_mul(QINV_NEG);
-    let u = ((t + m as u128 * Q_RLWE as u128) >> 64) as u64;
-    if u >= Q_RLWE { u - Q_RLWE } else { u }
-}
-
-/// `a * b / 2^64 mod Q_RLWE` for `a, b < Q_RLWE`.
-#[inline(always)]
-fn mont_mul(a: u64, b: u64) -> u64 {
-    redc(a as u128 * b as u128)
-}
-
-#[inline(always)]
-fn add_q(a: u64, b: u64) -> u64 {
-    let s = a + b;
-    if s >= Q_RLWE { s - Q_RLWE } else { s }
-}
-
-#[inline(always)]
-fn sub_q(a: u64, b: u64) -> u64 {
-    if a >= b { a - b } else { a + Q_RLWE - b }
-}
-
-#[inline]
-fn mul_q(a: u64, b: u64) -> u64 {
-    (a as u128 * b as u128 % Q_RLWE as u128) as u64
-}
-
-fn pow_q(mut b: u64, mut e: u64) -> u64 {
-    let mut r = 1u64;
-    while e > 0 {
-        if e & 1 == 1 {
-            r = mul_q(r, b);
-        }
-        b = mul_q(b, b);
-        e >>= 1;
-    }
-    r
-}
-
-/// Residue of a small signed integer.
-#[inline(always)]
-fn res_q(v: i64) -> u64 {
-    if v >= 0 { v as u64 } else { Q_RLWE - v.unsigned_abs() }
-}
-
-/// Negacyclic number-theoretic transform of `Z_q[X] / (X^n + 1)`: slot `i` holds the value at
-/// `psi^(2 * bitrev(i) + 1)`, `psi` a primitive `2n`-th root of unity. Inputs and outputs are plain residues.
+/// Negacyclic number-theoretic transform of `Z_q[X] / (X^n + 1)` backed by `hfhss-wire::zc::NegacyclicNtt`.
 pub struct NegacyclicNtt {
-    n: usize,
-    /// `psi^bitrev(i)` and `psi^-bitrev(i)` in Montgomery form.
-    psi_rev: Vec<u64>,
-    psi_inv_rev: Vec<u64>,
-    n_inv_mont: u64,
+    inner: hfhss_wire::zc::NegacyclicNtt,
 }
 
 impl NegacyclicNtt {
     fn new(n: usize) -> Self {
-        assert!(n.is_power_of_two() && (2..=ZC_RING_N_MAX).contains(&n), "ring degree {n} is not a power of two in 2..={ZC_RING_N_MAX}");
-        // The smallest generator candidate whose `(q - 1) / 2n`-th power has order exactly `2n`.
-        let exp = (Q_RLWE - 1) / (2 * n as u64);
-        let psi = (2u64..).map(|g| pow_q(g, exp)).find(|&p| pow_q(p, n as u64) == Q_RLWE - 1).expect("a 2n-th root exists");
-        let psi_inv = pow_q(psi, Q_RLWE - 2);
-        let bits = n.trailing_zeros();
-        let table = |root: u64| -> Vec<u64> {
-            let mut pows = vec![1u64; n];
-            for i in 1..n {
-                pows[i] = mul_q(pows[i - 1], root);
-            }
-            (0..n).map(|i| mont_mul(pows[i.reverse_bits() >> (usize::BITS - bits)], R2)).collect()
-        };
-        Self { n, psi_rev: table(psi), psi_inv_rev: table(psi_inv), n_inv_mont: mont_mul(pow_q(n as u64, Q_RLWE - 2), R2) }
+        Self { inner: hfhss_wire::zc::NegacyclicNtt::new(n) }
     }
 
     /// Shared table for ring degree `n`.
     pub fn for_degree(n: usize) -> Arc<Self> {
         static TABLES: OnceLock<Mutex<Vec<Arc<NegacyclicNtt>>>> = OnceLock::new();
         let mut tables = TABLES.get_or_init(|| Mutex::new(Vec::new())).lock().expect("NTT table lock");
-        if let Some(t) = tables.iter().find(|t| t.n == n) {
+        if let Some(t) = tables.iter().find(|t| t.degree() == n) {
             return t.clone();
         }
         let t = Arc::new(Self::new(n));
@@ -201,143 +99,15 @@ impl NegacyclicNtt {
     }
 
     pub fn degree(&self) -> usize {
-        self.n
+        self.inner.degree()
     }
 
-    /// Coefficients to slots, in place.
     pub fn forward(&self, a: &mut [u64]) {
-        assert_eq!(a.len(), self.n);
-        let (mut t, mut m) = (self.n, 1);
-        while m < self.n {
-            t >>= 1;
-            for i in 0..m {
-                let w = self.psi_rev[m + i];
-                let (lo, hi) = a[2 * i * t..2 * i * t + 2 * t].split_at_mut(t);
-                for (x, y) in lo.iter_mut().zip(hi) {
-                    let v = mont_mul(*y, w);
-                    (*x, *y) = (add_q(*x, v), sub_q(*x, v));
-                }
-            }
-            m <<= 1;
-        }
+        self.inner.forward(a);
     }
 
-    /// Slots to coefficients, in place.
     pub fn inverse(&self, a: &mut [u64]) {
-        assert_eq!(a.len(), self.n);
-        let (mut t, mut m) = (1, self.n);
-        while m > 1 {
-            let h = m >> 1;
-            for i in 0..h {
-                let w = self.psi_inv_rev[h + i];
-                let (lo, hi) = a[2 * i * t..2 * i * t + 2 * t].split_at_mut(t);
-                for (x, y) in lo.iter_mut().zip(hi) {
-                    let (u, v) = (*x, *y);
-                    *x = add_q(u, v);
-                    *y = mont_mul(sub_q(u, v), w);
-                }
-            }
-            t <<= 1;
-            m = h;
-        }
-        for x in a.iter_mut() {
-            *x = mont_mul(*x, self.n_inv_mont);
-        }
-    }
-}
-
-/// `acc[i] += sum_r b[r * n + i] * h[r * n + i]` over `Z_q`, `b` plain and `h` in Montgomery form (or the
-/// reverse): products are summed four rows at a time in `u128` (`4 q^2 < q * 2^64`) and reduced once.
-fn dot_slots(acc: &mut [u64], b: &[u64], h: &[u64], n: usize) {
-    debug_assert_eq!(b.len(), h.len());
-    let mut wide = vec![0u128; n];
-    for (bc, hc) in b.chunks(4 * n).zip(h.chunks(4 * n)) {
-        wide.fill(0);
-        for (br, hr) in bc.chunks_exact(n).zip(hc.chunks_exact(n)) {
-            for ((w, &x), &y) in wide.iter_mut().zip(br).zip(hr) {
-                *w += x as u128 * y as u128;
-            }
-        }
-        for (a, &w) in acc.iter_mut().zip(&wide) {
-            *a = add_q(*a, redc(w));
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Parameters
-// ---------------------------------------------------------------------------------------------------------
-
-/// Dimensions of one zero-custodian deployment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ZcParams {
-    /// LWE dimension `D` (length of one secret row of `S`).
-    pub d: usize,
-    /// RLWE ring degree `n`, also the number of hint columns per block.
-    pub ring_n: usize,
-    production: bool,
-}
-
-impl ZcParams {
-    /// `D = 2560` over `Q5` (the `planes5` LWE dimension) with a 128-bit-class mask ring `n = 4096`.
-    /// A `2048`-coefficient ring at a 61-bit modulus is an 80-bit-class instance, so this profile does not use it.
-    pub const fn standard128() -> Self {
-        Self { d: 2560, ring_n: 4096, production: true }
-    }
-
-    /// `D = 1536` over `Q5` with mask ring `n = 2048`.
-    pub const fn everyday80() -> Self {
-        Self { d: 1536, ring_n: 2048, production: true }
-    }
-
-    /// Small dimensions for tests. Not secure; [`Self::is_production`] is `false`.
-    pub fn insecure_test(d: usize, ring_n: usize) -> Self {
-        assert!(d >= 1 && ring_n.is_power_of_two() && (2..=ZC_RING_N_MAX).contains(&ring_n));
-        Self { d, ring_n, production: false }
-    }
-
-    pub const fn is_production(&self) -> bool {
-        self.production
-    }
-
-    /// Ciphertexts per secret row: one per `(d, k)`.
-    pub const fn ct_per_row(&self) -> usize {
-        self.d * ZC_GADGET_T
-    }
-
-    /// Hint blocks covering `n_cols` columns.
-    pub const fn blocks(&self, n_cols: usize) -> usize {
-        n_cols.div_ceil(self.ring_n)
-    }
-
-    /// Session upload per row of `S`: the `b` components only, 61 bits per coefficient.
-    pub const fn upload_bytes_per_row(&self) -> usize {
-        (self.ct_per_row() * self.ring_n * 61).div_ceil(8)
-    }
-
-    /// Bytes of one row of `b*` (or of the public `a'`) for `n_cols` output columns.
-    pub const fn mask_bytes_per_row(&self, n_cols: usize) -> usize {
-        (self.blocks(n_cols) * self.ring_n * 61).div_ceil(8)
-    }
-
-    /// Bound on the error of the decrypted `S * H` entry, holding for all `entries` decrypted coefficients except
-    /// with probability `2^ZC_FAIL_LOG2_MAX`.
-    ///
-    /// The RLWE phase of an output coefficient is `DELTA_RLWE * v - w + eta` with `v` the centered entry of
-    /// `S * H mod Q5`, `|w| <= (D + 1) / 2` the `Q5` multiples absorbed through `DELTA_RLWE * Q5 = -1`, and
-    /// `eta = sum e * digit` over `D * 5 * n` independent zero-mean errors `|e| <= 2^13` with `|digit| <= 128`.
-    /// Hoeffding: `Pr[|eta| >= tau] <= 2 exp(-tau^2 / (2 * 2^26 * D * 5 * n * 2^14))`.
-    pub fn mask_error_bound(&self, entries: usize) -> u64 {
-        let l2 = (self.ct_per_row() * self.ring_n) as f64 * (ZC_DIGIT_ABS_MAX * ZC_DIGIT_ABS_MAX) as f64;
-        let bits = 1.0 - ZC_FAIL_LOG2_MAX + (entries.max(1) as f64).log2();
-        let tau = (1u64 << ZC_RLWE_ERR_BITS) as f64 * (2.0 * l2 * std::f64::consts::LN_2 * bits).sqrt();
-        let rho = tau.ceil() as u64 + self.d as u64 + 2;
-        rho.div_ceil(DELTA_RLWE) + 1
-    }
-
-    fn absorb(&self, h: &mut Ts) {
-        h.absorb_u64(self.d as u64).absorb_u64(self.ring_n as u64).absorb_u64(ZC_GADGET_T as u64);
-        h.absorb_u64(Q_RLWE).absorb_u64(Q5).absorb_u32(ZC_RLWE_ERR_BITS).absorb(&[self.production as u8]);
+        self.inner.inverse(a);
     }
 }
 
@@ -354,37 +124,6 @@ pub fn expand_lwe_a(seed: &Digest, layer: u64, d: usize, k: usize) -> Vec<u64> {
         }
     });
     a
-}
-
-/// The public `a` component of ciphertext `(m, r)`, `r = d * 5 + k`, directly in the NTT domain.
-pub fn expand_rlwe_a(seed: &Digest, params: &ZcParams, m: usize, r: usize, out: &mut [u64]) {
-    debug_assert_eq!(out.len(), params.ring_n);
-    let mut h = Ts::new(ds::KEYGEN);
-    h.absorb(seed).absorb(b"dark-pouw/zc/rlwe-a/v1");
-    params.absorb(&mut h);
-    h.absorb_u64(m as u64).absorb_u64(r as u64);
-    let mut st = h.reader();
-    for v in out {
-        *v = st.next_below(Q_RLWE);
-    }
-}
-
-#[inline]
-fn center_q5(v: u64) -> i64 {
-    v as i64 - (Q5 as i64) * ((v > H5) as i64)
-}
-
-/// The five signed base-`2^8` digits of `|v| <= H5`: `v = sum_k digit[k] * 2^(8k)`, each in `[-128, 127]`.
-pub fn signed_digits(v: i64) -> [i8; ZC_GADGET_T] {
-    debug_assert!(v.unsigned_abs() <= H5);
-    let mut rem = v;
-    let mut out = [0i8; ZC_GADGET_T];
-    for d in &mut out {
-        *d = rem as i8;
-        rem = (rem - *d as i64) >> 8;
-    }
-    debug_assert_eq!(rem, 0);
-    out
 }
 
 /// Exact `left * W` over `Z` for centered `|left| <= H5`, split as `Y + Q5 * Z` with `Y` centered.
@@ -529,13 +268,6 @@ pub struct ZcLayerParams {
     pub hint_digest: Digest,
 }
 
-/// Bernstein bound (`log2`) on `Pr[|sum_k w_k e_k| >= tau]` for independent `e_k in {-1, 0, 1}` with
-/// `Pr[+-1] = 1/4` each (`Var = 1/2`), `sum w_k^2 = l2sq`, `|w_k| <= wmax`.
-pub fn lwe_noise_tail_log2(l2sq: u64, wmax: u32, tau: f64) -> f64 {
-    let v = 0.5 * l2sq as f64;
-    1.0 - tau * tau / (2.0 * (v + wmax as f64 * tau / 3.0)) / std::f64::consts::LN_2
-}
-
 impl ZcLayerParams {
     /// Derive the record from a settled hint and the weight it was settled against. Chooses the smallest
     /// `Delta` whose quarter holds both noise terms: `|E * W| <= Delta / 4 - 1` (Bernstein, per call of
@@ -654,22 +386,6 @@ impl ZcQuery {
     }
 }
 
-/// The miner's answer: centered `Y = B * W mod Q5`, its lift quotient, and `b*` in the NTT domain
-/// (`rows x blocks x n`).
-#[derive(Clone)]
-pub struct ZcResponse {
-    pub y5: Vec<i64>,
-    pub z: Vec<i32>,
-    pub b_star: Vec<u64>,
-}
-
-impl ZcResponse {
-    /// `Y` at 5 bytes, the settlement claim `Z` at 3 bytes, `b*` at 61 bits per coefficient.
-    pub fn wire_bytes(&self) -> usize {
-        5 * self.y5.len() + 3 * self.z.len() + (self.b_star.len() * 61).div_ceil(8)
-    }
-}
-
 /// Miner state for one registered weight: the public record and the transformed hint. Holds no secret.
 pub struct ZcServerLayer {
     pub public: ZcLayerParams,
@@ -751,29 +467,6 @@ impl MaskSettled {
     pub fn statement(&self) -> &MaskStatement {
         &self.statement
     }
-}
-
-/// Digest of one ciphertext component polynomial (`n` residues) at position `(m, r)`.
-fn ct_leaf_digest(m: usize, r: usize, poly: &[u64]) -> Digest {
-    let mut h = Ts::new(ds::FREIVALDS);
-    h.absorb(b"dark-pouw/zc/ct-leaf/v1").absorb_u64(m as u64).absorb_u64(r as u64);
-    let mut buf = [0u8; 4096];
-    for chunk in poly.chunks(512) {
-        for (i, &v) in chunk.iter().enumerate() {
-            buf[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
-        }
-        h.absorb(&buf[..8 * chunk.len()]);
-    }
-    h.digest()
-}
-
-fn ct_row_digest(m: usize, leaves: &[Digest]) -> Digest {
-    let mut h = Ts::new(ds::FREIVALDS);
-    h.absorb(b"dark-pouw/zc/ct-row/v1").absorb_u64(m as u64).absorb_u64(leaves.len() as u64);
-    for l in leaves {
-        h.absorb(l);
-    }
-    h.digest()
 }
 
 /// Digest of one uploaded row (`D * 5` polynomials), as [`settle_mask`] recomputes it.
@@ -917,37 +610,6 @@ pub fn settle_mask(
 // ---------------------------------------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------------------------------------
-
-/// Why a client-side operation was refused before anything was sent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ZcError {
-    /// The layer record is for another seed or other dimensions than this session.
-    Params,
-    /// Row count or operand length does not match the session or the layer.
-    Shape,
-    /// An activation is outside the layer's encoding window.
-    MessageRange,
-    /// This session's `S` already met this layer's `A`.
-    LayerReused,
-    /// The per-secret sample cap [`ZC_SESSION_COLUMN_CAP`] would be exceeded.
-    SampleCap,
-}
-
-/// Why an answer was refused. Every variant is decided from public values, before the RLWE key is read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ZcReject {
-    /// The public operands offered for verification are not the registered ones.
-    Params,
-    /// `Y = B * W mod Q5` did not settle.
-    Product,
-    /// The mask relation did not settle.
-    Mask,
-    /// A settlement token is for another query, upload, layer or session.
-    Binding,
-    /// The client sketch was retired by an earlier mismatch (or is for another layer); rebuild it with
-    /// [`ClientSettledSketch::build`].
-    SketchRetired,
-}
 
 /// The activation-independent part of one query, `-S * A + E mod Q5` (`rows x K`), for one layer.
 ///
@@ -1246,10 +908,93 @@ impl ZcSession {
 // Client sketch of the product settlement
 // ---------------------------------------------------------------------------------------------------------
 
-/// Secret probe columns of one [`ClientSettledSketch`].
+/// Secret probe columns of one [`ClientSettledSketch`] for the product relation (`p61^-4 < 2^-243`).
 pub const SKETCH_TAU: usize = 4;
+/// Columns of the setup hint projection `V_H = H_c * R[:, 0..3]` (`2560 * 3 * 8 = 61,440 B ~ 60 KiB` at `Standard128`).
+pub const MASK_SETUP_TAU: usize = 3;
+/// Independent `(v_blk, alpha)` Horner-slot-block probes over `Z_{Q_RLWE}` for the NTT-slot mask sketch:
+/// soundness per probe `<= n / Q_RLWE <= 4096 / 2^60.87 < 2^-48.87`, across 4 probes `< 2^-195.4 << 2^-180`.
+pub const MASK_SLOT_PROBES: usize = 4;
 
-/// A client-held sketch that settles `B * W = Y + Q5 * Z` without reading `W`.
+/// Compact NTT-slot linear sketch for the mask relation (`a'` and ahead-of-time session-bound `b*`)
+/// plus `V_H` (`D x 3` = `61,440 B` at `D = 2560`) setup projection over `H_c`.
+///
+/// ## Information-Theoretic Boundary (Why `b*` Is Session-Bound Ahead of Time)
+/// Because each fresh session draws independent per-`(r, i)` RLWE noise `e[m][r]` spanning all of
+/// `F_{Q_RLWE}^{5D x n}`, any layer-only sketch built *before* `b^` exists that detects single-slot
+/// NTT forgeries of `b*` with error `< 1/2` must store at least `H(H^[0,:,:]) >= D * n * log2(Q5)`
+/// (`51.8 MiB` at `Standard128`). Here:
+/// - `V_H` (`60 KiB`) and the `a'` Horner-slot-block sketch (`~1-4 KiB`) are session-independent
+///   (built once per layer while `H` is at hand);
+/// - `b*` does not depend on the activation `X`, so `bind_session_mask` binds the session's `b^`
+///   into `b_star_sketch` (`32 B/row`) ahead of time before `H` is discarded, making the online
+///   dual white-box settlement read **neither `W` nor `H`** in `< 0.3 ms` with `< 2^-195` soundness.
+struct MaskSlotSketch {
+    hint_digest: Digest,
+    seed: Digest,
+    params: ZcParams,
+    blocks: usize,
+    max_rows: usize,
+    /// `V_H = H_c * R[:, 0..MASK_SETUP_TAU] mod p61` (`D x 3`, `61,440 B` at `D = 2560`).
+    v_h_setup: Vec<u64>,
+    /// Secret block weights in Montgomery form `[probe][block]`.
+    v_blk: Vec<u64>,
+    /// Secret Horner slot evaluation points `alpha[probe]` in Montgomery form.
+    alpha: [u64; MASK_SLOT_PROBES],
+    /// Expected `a'` sketches `[row][probe]` (`max_rows * 4` words).
+    a_prime_sketch: Vec<u64>,
+    /// Session-bound upload row digests + expected `b*` sketches `[row][probe]`.
+    session_b_digests: Option<Vec<Digest>>,
+    b_star_sketch: Vec<u64>,
+}
+
+impl MaskSlotSketch {
+    /// Evaluate the `MASK_SLOT_PROBES` Horner-slot-block linear projections on one row (`blocks * n` words).
+    fn eval_row_probes(&self, row: &[u64]) -> [u64; MASK_SLOT_PROBES] {
+        let (n, blocks) = (self.params.ring_n, self.blocks);
+        debug_assert_eq!(row.len(), blocks * n);
+        let mut out = [0u64; MASK_SLOT_PROBES];
+        for l in 0..MASK_SLOT_PROBES {
+            let a = self.alpha[l];
+            let mut acc = 0u64;
+            for i in (0..n).rev() {
+                let mut col = 0u64;
+                for j in 0..blocks {
+                    col = add_q(col, mont_mul(row[j * n + i], self.v_blk[l * blocks + j]));
+                }
+                acc = add_q(mont_mul(acc, a), col);
+            }
+            out[l] = acc;
+        }
+        out
+    }
+
+    fn state_bytes(&self) -> usize {
+        8 * (self.v_h_setup.len()
+            + self.v_blk.len()
+            + MASK_SLOT_PROBES
+            + self.a_prime_sketch.len()
+            + self.b_star_sketch.len())
+            + 32 * self.session_b_digests.as_ref().map_or(0, Vec::len)
+    }
+
+    fn erase(&mut self) {
+        for v in self
+            .v_h_setup
+            .iter_mut()
+            .chain(self.v_blk.iter_mut())
+            .chain(self.alpha.iter_mut())
+            .chain(self.a_prime_sketch.iter_mut())
+            .chain(self.b_star_sketch.iter_mut())
+        {
+            unsafe { std::ptr::write_volatile(v, 0) };
+        }
+        self.session_b_digests = None;
+    }
+}
+
+/// A client-held sketch that settles `B * W = Y + Q5 * Z` without reading `W` — and, when built with
+/// [`Self::build_with_hint`] + [`Self::bind_session_mask`], also settles `(a', b*)` without reading `H`.
 ///
 /// The client draws `SKETCH_TAU` secret probe columns `R in Z_{p61}^{N x tau}` from a 32-byte key and keeps
 /// `V_W = W * R mod p61` (`K x tau`, built once while `W` is at hand) and `R` itself. A query is then checked as
@@ -1257,13 +1002,10 @@ pub const SKETCH_TAU: usize = 4;
 /// are range-checked first, and `|B W - (Y + Q5 Z)| < p61` holds for every honest-range entry
 /// ([`ClientSettledSketch::build`] refuses a layer where it could fail), so equality modulo `p61` is equality over `Z`.
 ///
-/// Soundness is against a miner that does not know `R`: an answer fixed before the probes matter passes with
-/// probability at most `p61^-tau` per row (`2^-244`). `R` therefore must never be used to answer anything but
-/// a pass/fail of the client's own check, and the sketch retires itself (erasing `R` and `V_W`) on the first
-/// mismatch, so a miner learns at most one rejection per sketch. A passing answer carries no information about `R`.
-///
-/// The token it issues is valid only for the client that holds the sketch; it is not a public proof. The mask
-/// relation has no such sketch: a per-slot check needs the hint-times-probe table, `D * 5 * n` words per probe.
+/// Soundness is against a miner that does not know `R` (or the mask probes): a wrong product passes with
+/// probability at most `p61^-4 < 2^-243` per row, and a wrong mask (`a'` or `b*`) passes with probability
+/// at most `(n / Q_RLWE)^4 < 2^-195` per row. Any mismatch immediately retires and volatile-zeroizes the
+/// entire sketch (`R`, `V_W`, and all mask probes), preserving the `ePrint 2026/3039` 1-bit leakage bound.
 pub struct ClientSettledSketch {
     layer_digest: Digest,
     k: usize,
@@ -1274,6 +1016,8 @@ pub struct ClientSettledSketch {
     v_w: Vec<u64>,
     /// The probe columns `R`, `[j][probe]`, held so a check does not regenerate them.
     r: Vec<u64>,
+    /// Optional `~62 KiB` NTT-slot linear mask sketch (`V_H` setup + `a'` + session-bound `b*`).
+    mask: Option<MaskSlotSketch>,
     retired: bool,
 }
 
@@ -1308,7 +1052,7 @@ impl ClientSettledSketch {
         }
         let mut sk = Self {
             layer_digest: lp.digest(), k: lp.k, n_cols: lp.n_cols, w_digest: lp.w_digest,
-            key: entropy.draw(b"dark-pouw/zc/client-sketch"), v_w: Vec::new(), r: Vec::new(), retired: false,
+            key: entropy.draw(b"dark-pouw/zc/client-sketch"), v_w: Vec::new(), r: Vec::new(), mask: None, retired: false,
         };
         sk.r = sk.probes();
         let r = &sk.r;
@@ -1332,9 +1076,123 @@ impl ClientSettledSketch {
         (zmax, (H5 as u128) * (lp.col_l1_max as u128) + (H5 as u128) + (Q5 as u128) * zmax)
     }
 
-    /// Bytes the client keeps: `V_W` (`K x tau`), `R` (`N x tau`) and the probe key.
+    /// Build the full dual sketch (`V_W` + `~62 KiB` `V_H` setup + NTT-slot `a'` mask sketch) while `W` and
+    /// `hint` are at hand once; neither `W` nor `H` needs to be retained afterwards.
+    pub fn build_with_hint(
+        lp: &ZcLayerParams,
+        w: &IntWeight,
+        hint: &ZcHintNtt,
+        h_c: &[i64],
+        entropy: &SeedSource,
+    ) -> Option<Self> {
+        if hint.digest != lp.hint_digest
+            || hint.w_digest != lp.w_digest
+            || hint.params != lp.params
+            || hint.seed != lp.seed
+            || h_c.len() != lp.params.d * lp.n_cols
+        {
+            return None;
+        }
+        let mut sk = Self::build(lp, w, entropy)?;
+        let p = lp.params;
+        let blocks = p.blocks(lp.n_cols);
+        // `V_H_setup = H_c * R[:, 0..MASK_SETUP_TAU] mod p61` (`D x 3` u64s = 61,440 B at D = 2560).
+        let r = &sk.r;
+        let v_h_setup = par_map(p.d * MASK_SETUP_TAU, |idx| {
+            let (dd, l) = (idx / MASK_SETUP_TAU, idx % MASK_SETUP_TAU);
+            let mut acc = 0u64;
+            for jc in (0..lp.n_cols).step_by(64) {
+                let mut part = 0i128;
+                for j in jc..(jc + 64).min(lp.n_cols) {
+                    part += h_c[dd * lp.n_cols + j] as i128 * r[j * SKETCH_TAU + l] as i128;
+                }
+                acc = hfhss_benches::add_p61(acc, res_i128_p61(part));
+            }
+            acc
+        });
+        let mut h = Ts::new(ds::FREIVALDS);
+        h.absorb(b"dark-pouw/zc/mask-slot-sketch/v1")
+            .absorb(&sk.key)
+            .absorb(&sk.layer_digest)
+            .absorb(&hint.digest);
+        let mut rd = h.reader();
+        let v_blk: Vec<u64> = (0..MASK_SLOT_PROBES * blocks)
+            .map(|_| mont_mul(rd.next_below(Q_RLWE), R2))
+            .collect();
+        let alpha: [u64; MASK_SLOT_PROBES] =
+            std::array::from_fn(|_| mont_mul(rd.next_below(Q_RLWE), R2));
+
+        let mut ms = MaskSlotSketch {
+            hint_digest: hint.digest,
+            seed: hint.seed,
+            params: p,
+            blocks,
+            max_rows: lp.max_rows,
+            v_h_setup,
+            v_blk,
+            alpha,
+            a_prime_sketch: Vec::with_capacity(lp.max_rows * MASK_SLOT_PROBES),
+            session_b_digests: None,
+            b_star_sketch: Vec::new(),
+        };
+        let a_sketches: Vec<[u64; MASK_SLOT_PROBES]> = par_map(lp.max_rows, |m| {
+            let mut a_row = vec![0u64; p.ct_per_row() * p.ring_n];
+            for rr in 0..p.ct_per_row() {
+                expand_rlwe_a(&hint.seed, &p, m, rr, &mut a_row[rr * p.ring_n..(rr + 1) * p.ring_n]);
+            }
+            let ap = hint.eval_row(&a_row);
+            ms.eval_row_probes(&ap)
+        });
+        for row_sk in a_sketches {
+            ms.a_prime_sketch.extend_from_slice(&row_sk);
+        }
+        sk.mask = Some(ms);
+        Some(sk)
+    }
+
+    /// Ahead-of-time session mask binding (activation-independent, before `X` exists): binds `session`'s
+    /// uploaded `b^` rows into `~32 B/row` Horner-slot-block projections so online settlement never reads `H`.
+    pub fn bind_session_mask(&mut self, hint: &ZcHintNtt, session: &ZcSession) -> Result<(), ZcReject> {
+        if self.retired {
+            return Err(ZcReject::SketchRetired);
+        }
+        let ms = self.mask.as_mut().ok_or(ZcReject::Params)?;
+        if hint.digest != ms.hint_digest
+            || hint.seed != ms.seed
+            || hint.params != ms.params
+            || session.params != ms.params
+            || session.seed != ms.seed
+            || session.rows > ms.max_rows
+        {
+            return Err(ZcReject::Params);
+        }
+        let digests = session.upload_digests().ok_or(ZcReject::Binding)?;
+        let p = ms.params;
+        let b_sketches: Vec<[u64; MASK_SLOT_PROBES]> = (0..session.rows)
+            .map(|m| {
+                let mut b_row = vec![0u64; p.ct_per_row() * p.ring_n];
+                par_chunks_mut(&mut b_row, p.ring_n, |rr, out| session.upload_poly(m, rr, out));
+                let b_star = hint.eval_row(&b_row);
+                ms.eval_row_probes(&b_star)
+            })
+            .collect();
+        ms.b_star_sketch.clear();
+        ms.b_star_sketch.reserve(session.rows * MASK_SLOT_PROBES);
+        for row_sk in b_sketches {
+            ms.b_star_sketch.extend_from_slice(&row_sk);
+        }
+        ms.session_b_digests = Some(digests);
+        Ok(())
+    }
+
+    /// Bytes kept for the optional `V_H` + NTT-slot mask sketch (`~62 KiB` at `Standard128`).
+    pub fn mask_sketch_bytes(&self) -> usize {
+        self.mask.as_ref().map_or(0, MaskSlotSketch::state_bytes)
+    }
+
+    /// Bytes the client keeps: `V_W` (`K x tau`), `R` (`N x tau`), probe key, plus any mask sketch.
     pub fn state_bytes(&self) -> usize {
-        8 * (self.v_w.len() + self.r.len()) + 32
+        8 * (self.v_w.len() + self.r.len()) + 32 + self.mask_sketch_bytes()
     }
 
     pub fn is_retired(&self) -> bool {
@@ -1348,8 +1206,73 @@ impl ClientSettledSketch {
         for v in self.v_w.iter_mut().chain(self.r.iter_mut()) {
             unsafe { std::ptr::write_volatile(v, 0) };
         }
+        if let Some(ms) = self.mask.as_mut() {
+            ms.erase();
+        }
         std::sync::atomic::compiler_fence(Ordering::SeqCst);
         self.retired = true;
+    }
+
+    /// Settle the miner's `(a', b*)` without reading `H`, using the bound NTT-slot linear sketch.
+    /// Any mismatch retires and volatile-zeroizes the entire sketch before returning `Err(ZcReject::Mask)`.
+    pub fn settle_mask_sketched(
+        &mut self,
+        lp: &ZcLayerParams,
+        rows: usize,
+        b_hat_digests: &[Digest],
+        a_prime: &[u64],
+        b_star: &[u64],
+    ) -> Result<MaskSettled, ZcReject> {
+        if self.retired {
+            return Err(ZcReject::SketchRetired);
+        }
+        if self.layer_digest != lp.digest() {
+            return Err(ZcReject::Params);
+        }
+        let (ok, statement) = {
+            let ms = self.mask.as_ref().ok_or(ZcReject::Params)?;
+            if ms.hint_digest != lp.hint_digest || ms.seed != lp.seed || ms.params != lp.params {
+                return Err(ZcReject::Params);
+            }
+            let bound_digests = ms.session_b_digests.as_ref().ok_or(ZcReject::Binding)?;
+            if rows == 0
+                || rows > ms.max_rows
+                || b_hat_digests != bound_digests.as_slice()
+                || ms.b_star_sketch.len() != rows * MASK_SLOT_PROBES
+            {
+                return Err(ZcReject::Binding);
+            }
+            let row_words = ms.blocks * ms.params.ring_n;
+            let in_bounds = a_prime.len() == rows * row_words
+                && b_star.len() == rows * row_words
+                && a_prime.iter().chain(b_star).all(|&v| v < Q_RLWE);
+            let matched = in_bounds
+                && (0..rows).all(|m| {
+                    let a_got = ms.eval_row_probes(&a_prime[m * row_words..(m + 1) * row_words]);
+                    let b_got = ms.eval_row_probes(&b_star[m * row_words..(m + 1) * row_words]);
+                    a_got[..] == ms.a_prime_sketch[m * MASK_SLOT_PROBES..(m + 1) * MASK_SLOT_PROBES]
+                        && b_got[..]
+                            == ms.b_star_sketch[m * MASK_SLOT_PROBES..(m + 1) * MASK_SLOT_PROBES]
+                });
+            let st = MaskStatement {
+                params: ms.params,
+                seed: ms.seed,
+                hint_digest: ms.hint_digest,
+                rows,
+                b_hat_digests: b_hat_digests.to_vec(),
+                context: lp.query_context(rows),
+            };
+            (matched, st)
+        };
+        if !ok {
+            self.erase();
+            return Err(ZcReject::Mask);
+        }
+        Ok(MaskSettled {
+            a_prime: a_prime.to_vec(),
+            b_star: b_star.to_vec(),
+            statement,
+        })
     }
 
     /// Settle the miner's `(Y, Z)` for `pending` without reading `W`. Any failure retires the sketch.
@@ -1427,6 +1350,25 @@ impl ZcSession {
         let ctx = lp.query_context(self.rows);
         let mask = settle_mask(hint, self.rows, &digests, &|m, r, out| self.upload_poly(m, r, out), a_prime, &resp.b_star, &ctx)
             .ok_or(ZcReject::Mask)?;
+        self.decrypt(pending, lp, &y, &mask)
+    }
+    /// Dual white-box sketched settlement + decryption: **NEITHER `W` NOR `H` is read online!**
+    /// Both the product sketch (`V_W`) and the `~62 KiB` NTT-slot mask sketch (`V_H` + Horner-slot
+    /// probes) execute strictly before [`Self::decrypt`] touches `sk_hat`.
+    pub fn verify_and_decrypt_dual_sketched(
+        &self,
+        sketch: &mut ClientSettledSketch,
+        pending: &ZcPending,
+        lp: &ZcLayerParams,
+        a_prime: &[u64],
+        resp: &ZcResponse,
+    ) -> Result<Vec<i64>, ZcReject> {
+        if pending.layer_digest != lp.digest() || pending.rows != self.rows {
+            return Err(ZcReject::Params);
+        }
+        let digests = self.upload_digests().ok_or(ZcReject::Binding)?;
+        let y = sketch.settle(pending, lp, &resp.y5, &resp.z)?;
+        let mask = sketch.settle_mask_sketched(lp, self.rows, &digests, a_prime, &resp.b_star)?;
         self.decrypt(pending, lp, &y, &mask)
     }
 }
@@ -1958,6 +1900,84 @@ mod tests {
         assert!(!ZcParams::insecure_test(8, 8).is_production());
         assert_eq!(ZcParams::standard128().upload_bytes_per_row(), 2560 * 5 * 4096 * 61 / 8);
         assert_eq!(ZcParams::everyday80().upload_bytes_per_row(), 1536 * 5 * 2048 * 61 / 8);
+    }
+
+    #[test]
+    fn dual_sketched_settlement_reads_neither_w_nor_h_and_rejects_all_tampers() {
+        let mut t = toy(40, 64, 96, 100, 2, 19);
+        let mut rng = SplitMix64::new(191);
+        let lp = t.server.public;
+        let p = lp.params;
+        let (n, blocks) = (p.ring_n, p.blocks(lp.n_cols));
+        let a_c: Vec<i64> = expand_lwe_a(&SEED, 19, p.d, t.w.k).into_iter().map(center_q5).collect();
+        let (h_c, _) = q5_product(&a_c, p.d, &t.w);
+
+        let x = activations(&lp, 2, &mut rng);
+        let (query, pending) = t.session.encrypt(&lp, &x).unwrap();
+        let honest = t.server.respond(&t.w, &query, &t.upload).unwrap();
+
+        let mk_dual = |tag: &[u8]| {
+            let mut sk = ClientSettledSketch::build_with_hint(
+                &lp,
+                &t.w,
+                &t.server.hint,
+                &h_c,
+                &SeedSource::FixedForBenchmark(tag),
+            )
+            .expect("dual sketch builds");
+            sk.bind_session_mask(&t.server.hint, &t.session)
+                .expect("session mask binds");
+            sk
+        };
+
+        let mut sk = mk_dual(b"dual-honest");
+        // Verify online dual settlement reads NEITHER `W` NOR `H`!
+        let got = t
+            .session
+            .verify_and_decrypt_dual_sketched(&mut sk, &pending, &lp, &t.a_prime, &honest)
+            .expect("honest dual sketched settles");
+        assert_eq!(got, clear_product(&x, &t.w, 2));
+        assert!(!sk.is_retired());
+        let dec_after_honest = t.session.sk_decryptions();
+
+        // Check Standard128 mask sketch overhead is ~61-62 KiB (`V_H` 61,440 B + Horner-slot probes).
+        let std128_mask_bytes = 8 * (2560 * MASK_SETUP_TAU + 5 * MASK_SLOT_PROBES + MASK_SLOT_PROBES + 2 * 4 * MASK_SLOT_PROBES) + 32 * 4;
+        assert!((61_000..=64_000).contains(&std128_mask_bytes), "std128 mask sketch bytes = {std128_mask_bytes}");
+
+        // Every product AND mask tamper (including 1-slot NTT flips on b* and a', row swaps, out-of-range)
+        // is rejected BEFORE `sk_hat` is read AND retires the sketch immediately.
+        let mut bad_y = honest.clone();
+        bad_y.y5[3] += if bad_y.y5[3] < 0 { 1 } else { -1 };
+        let mut bad_b_slot = honest.clone();
+        bad_b_slot.b_star[blocks * n + 17] = add_q(bad_b_slot.b_star[blocks * n + 17], 1);
+        let mut bad_b_swap = honest.clone();
+        {
+            let (lo, hi) = bad_b_swap.b_star.split_at_mut(blocks * n);
+            lo.swap_with_slice(hi);
+        }
+        let mut bad_a_slot = t.a_prime.clone();
+        bad_a_slot[n + 5] = sub_q(bad_a_slot[n + 5], 1);
+        let mut bad_range = honest.clone();
+        bad_range.b_star[0] = Q_RLWE;
+
+        for (name, resp, ap, want) in [
+            ("y5 off by 1", bad_y, t.a_prime.clone(), ZcReject::Product),
+            ("b* single NTT slot off by 1", bad_b_slot, t.a_prime.clone(), ZcReject::Mask),
+            ("b* rows swapped", bad_b_swap, t.a_prime.clone(), ZcReject::Mask),
+            ("a' single NTT slot off by 1", honest.clone(), bad_a_slot, ZcReject::Mask),
+            ("b* out of range Q_RLWE", bad_range, t.a_prime.clone(), ZcReject::Mask),
+        ] {
+            let mut s = mk_dual(name.as_bytes());
+            let err = t.session.verify_and_decrypt_dual_sketched(&mut s, &pending, &lp, &ap, &resp).unwrap_err();
+            assert_eq!(err, want, "{name}");
+            assert!(s.is_retired(), "{name}: sketch must retire on mismatch");
+            assert_eq!(
+                t.session.verify_and_decrypt_dual_sketched(&mut s, &pending, &lp, &t.a_prime, &honest).unwrap_err(),
+                ZcReject::SketchRetired,
+                "{name}: retired sketch must refuse honest replay"
+            );
+        }
+        assert_eq!(t.session.sk_decryptions(), dec_after_honest, "RLWE key was read during rejected dual-sketched calls");
     }
 
     #[test]

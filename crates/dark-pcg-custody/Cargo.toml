@@ -7,6 +7,7 @@ license = "Apache-2.0 OR MIT"
 description = "TurboSHAKE256 stream expansion / GGM 3-custodian PCG and revocable secret-shared template custody"
 
 [dependencies]
+hfhss-wire = { path = "../hfhss-wire" }
 zeroize = "1"
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
 # Real Bonsai tokenizer / safetensors reader for the plastic-memory demo only.

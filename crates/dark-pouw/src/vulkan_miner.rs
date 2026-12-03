@@ -19,9 +19,8 @@ use crate::pouw::*;
 use crate::vulkan_ffi::{GpuBuffer, PipeId, VkCompute};
 use crate::xof::{keccak_p12, RATE};
 
-pub const TILE: usize = 128;
+pub use hfhss_wire::col_dispute::{ptq1_0_encode, ptq1_0_trit, PTQ1_BLOCK_BYTES, TILE};
 pub const TM_VARIANTS: [usize; 4] = [16, 32, 64, 128];
-pub const PTQ1_BLOCK_BYTES: usize = 28;
 const BINDINGS: u32 = 8;
 const PUSH_BYTES: usize = 48;
 
@@ -30,49 +29,6 @@ const F_RUNSUM: u32 = 2;
 const F_Q: u32 = 4;
 const F_NH: u32 = 8;
 const F_WONLY: u32 = 16;
-
-// ---------------------------------------------------------------------------------------------------------
-// PTQ1_0 codec (`qs[24]`: 16 bytes x 5 trits, 8 bytes x 5 trits; `qh[2]`: 2 bytes x 4 trits; fp16 `d`)
-// ---------------------------------------------------------------------------------------------------------
-
-/// Trit `e` (`0..128`) of a PTQ1_0 block, in `{-1, 0, 1}`.
-#[inline]
-pub fn ptq1_0_trit(blk: &[u8], e: usize) -> i8 {
-    let (b, n) = if e < 80 {
-        (blk[e & 15], e >> 4)
-    } else if e < 120 {
-        (blk[16 + ((e - 80) & 7)], (e - 80) >> 3)
-    } else {
-        (blk[24 + ((e - 120) & 1)], (e - 120) >> 1)
-    };
-    const PW: [u32; 5] = [1, 3, 9, 27, 81];
-    let q = (b as u32 * PW[n]) & 255;
-    ((q * 3) >> 8) as i8 - 1
-}
-
-/// `ceil(v * 256 / 243)` for a base-3 number `v < 243` whose first digit is most significant.
-#[inline]
-fn ptq1_pack(digits: impl Iterator<Item = i8>) -> u8 {
-    let v = digits.fold(0u16, |acc, t| acc * 3 + (t + 1) as u16);
-    ((v * 256 + 242) / 243) as u8
-}
-
-/// Encode 128 trits and an fp16 scale `d` into a PTQ1_0 block (the layout of `quantize_row_ptq1_0_ref`).
-pub fn ptq1_0_encode(trits: &[i8; 128], d_f16: u16) -> [u8; PTQ1_BLOCK_BYTES] {
-    assert!(trits.iter().all(|&t| (-1..=1).contains(&t)), "PTQ1_0 encodes trits only");
-    let mut blk = [0u8; PTQ1_BLOCK_BYTES];
-    for m in 0..16 {
-        blk[m] = ptq1_pack((0..5).map(|n| trits[m + 16 * n]));
-    }
-    for m in 0..8 {
-        blk[16 + m] = ptq1_pack((0..5).map(|n| trits[80 + m + 8 * n]));
-    }
-    for h in 0..2 {
-        blk[24 + h] = ptq1_pack((0..4).map(|n| trits[120 + h + 2 * n]).chain(std::iter::once(-1)));
-    }
-    blk[26..28].copy_from_slice(&d_f16.to_le_bytes());
-    blk
-}
 
 /// Exact fp16 encoding of an integer `1 <= q <= 2048`.
 fn f16_of_small_int(q: u32) -> u16 {
