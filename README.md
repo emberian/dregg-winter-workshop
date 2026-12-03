@@ -3,7 +3,7 @@
 [![Overview Page](https://img.shields.io/badge/Overview_Page-emberian.github.io%2Fdsig--v2-f0b429?style=flat-square)](https://emberian.github.io/dsig-v2/)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-38bdf8?style=flat-square)](LICENSE-APACHE)
 
-Lean 4 and Rust zero-knowledge coprocessors, binary and lattice polynomial commitments, compiler IR lowering, and dishonest-majority shielded dark auctions. Constraint systems are authored and proved sound in Lean 4, serialized to canonical RFC 8949 §4.2 dCBOR (`.dsig.cbor`), pinned by digest, and interpreted in Rust. `dsig-v2` serves as the proof backend for [`panzk`](https://github.com/emberian/panzk), the shielded clearing engine compatible with [`dreggference`](https://github.com/emberian/dreggference), and the post-quantum guardrail prover for [`keygate`](https://github.com/emberian/keygate).
+Lean 4 and Rust zero-knowledge coprocessors, binary and lattice polynomial commitments, compiler IR lowering, and dishonest-majority shielded dark auctions. Constraint systems are authored and proved sound in Lean 4, serialized to canonical RFC 8949 §4.2 dCBOR (`.dsig.cbor`), pinned by digest, and interpreted in Rust. `dsig-v2` serves as the proof backend for [`panzk`](https://github.com/emberian/panzk), the post-quantum guardrail prover for [`keygate`](https://github.com/emberian/keygate), and the descriptor prover for [`aikwua`](https://github.com/emberian/aikwua).
 
 - **Overview & Dark FBA explorer:** [emberian.github.io/dsig-v2](https://emberian.github.io/dsig-v2/)
 - **Assurance rules:** [`GROUNDING.md`](GROUNDING.md)
