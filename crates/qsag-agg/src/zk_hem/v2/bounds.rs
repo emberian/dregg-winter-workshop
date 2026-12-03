@@ -1424,6 +1424,111 @@ mod tests {
         );
     }
 
+    /// Stage-0 query count of `profile` at `log_cells` if `grind` bits of proof of work
+    /// gated the Stage-0 root: every Fiat-Shamir round after the root would then carry a
+    /// `2^-grind` factor inside the same exponent as its round-by-round error (a joint
+    /// Grover search over a PoW-valid nonce and a query hit marks density
+    /// `2^-grind * eps`), so the unground compiled bar `qrom_work_bits >= 128_000` becomes
+    /// `>= 128_000 - 500 * grind`. The shift is exact, not halved: the RBR term binds the
+    /// max-`t` solve (`Query(0)` is the binding round at every deployed size, see
+    /// `print_v2_tables`) and the digest term is unaffected by grinding. This is analysis
+    /// only: no deployed profile grinds (SECURITY.md section 1, "Zero grinding").
+    fn ground_min_stage0_queries(profile: Profile, log_cells: usize, grind: u32) -> Option<usize> {
+        min_stage0_queries_for(
+            profile,
+            log_cells,
+            TARGET_LEVEL_MILLIBITS - 500 * i64::from(grind),
+        )
+    }
+
+    /// Proof bytes of `profile` at `log_cells` with the Stage-0 count replaced by `queries`
+    /// (max-byte model, single prover, no lookups; same shape as `print_v2_tables`).
+    fn stage0_proof_bytes(profile: Profile, log_cells: usize, queries: usize) -> Option<usize> {
+        let s = schedule_with_stage0(log_cells, queries).map(|mut s| {
+            if profile.rate_half() {
+                s.stages[0].blowup = 2;
+            }
+            s
+        })?;
+        report_with(
+            profile,
+            size(log_cells, 1 << (log_cells - 1)),
+            log_cells,
+            log_cells - 1,
+            0,
+            &s,
+        )
+        .map(|r| r.proof_bytes)
+    }
+
+    /// Byte-optimal Stage-0 count under `grind` PoW bits: the count in
+    /// `ground_min_stage0_queries(..)..=deployed` minimizing the max-byte model. The scan is
+    /// needed because the sibling bound `q * (log_leaves - floor(log2 q))` jumps when `q`
+    /// crosses a power of two, so the soundness-minimal count is not always the smallest
+    /// proof (dropping just below `2^k` queries adds `~q` siblings).
+    fn ground_optimal_stage0(profile: Profile, log_cells: usize, grind: u32) -> Option<(usize, usize)> {
+        let min_q = ground_min_stage0_queries(profile, log_cells, grind)?;
+        let deployed = profile.schedule(log_cells)?.stages[0].num_queries;
+        (min_q..=deployed)
+            .filter_map(|q| stage0_proof_bytes(profile, log_cells, q).map(|b| (q, b)))
+            .min_by_key(|&(_, b)| b)
+    }
+
+    /// The grinding trade-off of SECURITY.md section 2.3.3: byte-optimal query counts and
+    /// wire savings at 8/16/20/24/28/32 PoW bits, with expected prover work `2^grind`
+    /// hashes. The deployed schedules take no grinding credit, so every row here needs a
+    /// transcript nonce, a wire field, re-run Lean rate-half certificates at the reduced
+    /// target, and a QROM grinding lemma before it can ship.
+    #[test]
+    #[ignore = "prints the PoW-grinding trade-off table"]
+    fn print_grinding_tradeoffs() {
+        for profile in [
+            Profile::TurboShakeJohnson400,
+            Profile::TurboShakeRateHalf400,
+        ] {
+            for lc in [17usize, 20, 24, 28] {
+                let deployed = profile.schedule(lc).unwrap().stages[0].num_queries;
+                let base = stage0_proof_bytes(profile, lc, deployed).unwrap();
+                std::println!("{profile:?} 2^{lc}: deployed q={deployed} bytes={base}");
+                for grind in [8u32, 16, 20, 24, 28, 32] {
+                    let (q, bytes) = ground_optimal_stage0(profile, lc, grind).unwrap();
+                    std::println!(
+                        "  grind={grind:>2} q={q} (-{}) bytes={bytes} (-{} = -{:.1}%) prover=2^{grind} hashes",
+                        deployed - q,
+                        base - bytes,
+                        100.0 * (base - bytes) as f64 / base as f64,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Pins the grinding trade-off rows quoted in SECURITY.md section 2.3.3 so the table
+    /// cannot drift from the calculator: `(log_cells, byte-optimal queries at 16 and 24 PoW
+    /// bits, bytes saved at 24 bits)` for both deployed schedule families.
+    #[test]
+    fn grinding_tradeoff_rows_are_pinned() {
+        let johnson = Profile::TurboShakeJohnson400;
+        let rate_half = Profile::TurboShakeRateHalf400;
+        for &(profile, lc, q16, q24, saved24) in &[
+            (johnson, 17usize, 256usize, 256usize, 6_908usize),
+            (johnson, 24, 256, 242, 16_316),
+            (rate_half, 17, 512, 512, 7_392),
+            (rate_half, 24, 523, 512, 49_864),
+        ] {
+            assert_eq!(
+                ground_optimal_stage0(profile, lc, 16).map(|(q, _)| q),
+                Some(q16),
+                "{profile:?} 2^{lc} at 16 bits"
+            );
+            let (q, bytes) = ground_optimal_stage0(profile, lc, 24).unwrap();
+            assert_eq!(q, q24, "{profile:?} 2^{lc} at 24 bits");
+            let deployed = profile.schedule(lc).unwrap().stages[0].num_queries;
+            let base = stage0_proof_bytes(profile, lc, deployed).unwrap();
+            assert_eq!(base - bytes, saved24, "{profile:?} 2^{lc} bytes");
+        }
+    }
+
     #[test]
     fn every_accepted_size_reaches_128_bits_classical_and_qrom() {
         for log_cells in MIN_LOG_CELLS..=MAX_LOG_CELLS {

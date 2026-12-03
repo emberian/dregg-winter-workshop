@@ -235,6 +235,48 @@ fn bit_reverse_permute<T: Copy>(a: &mut [T]) {
     }
 }
 
+/// Parallel bit-reversal as an out-of-place gather: worker-owned destination ranges read
+/// `src[rev(j)]` from the shared source, so no two workers touch the same cell. The reversed
+/// copy lands back in `a`. Used for moderate domains; huge domains keep the in-place serial
+/// pass to avoid the second buffer.
+#[cfg(feature = "std")]
+fn bit_reverse_permute_parallel(a: &mut [Goldilocks], threads: usize) {
+    let n = a.len();
+    let log_n = n.trailing_zeros() as usize;
+    let shift = usize::BITS as usize - log_n;
+    let mut rev = alloc::vec![Goldilocks::ZERO; n];
+    let claim = n.div_ceil(threads * 8).max(1);
+    let src: &[Goldilocks] = a;
+    let queue = std::sync::Mutex::new((0usize, rev.chunks_mut(claim)));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (queue, src) = (&queue, &src);
+            crate::spawn_bounded(scope, move || loop {
+                let claimed = {
+                    let mut guard = match queue.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard.1.next().map(|part| {
+                        let off = guard.0;
+                        guard.0 += claim;
+                        (off, part)
+                    })
+                };
+                match claimed {
+                    Some((off, part)) => {
+                        for (i, slot) in part.iter_mut().enumerate() {
+                            *slot = src[(off + i).reverse_bits() >> shift];
+                        }
+                    }
+                    None => break,
+                }
+            });
+        }
+    });
+    a.copy_from_slice(&rev);
+}
+
 /// 4-way unrolled Cooley–Tukey butterfly block breaking serial twiddle dependency chains.
 #[inline(always)]
 fn butterfly_block_goldilocks(
@@ -392,7 +434,11 @@ pub(crate) fn ntt_goldilocks_cpu(a: &mut [Goldilocks]) {
     if n >= 16_384 {
         let threads = crate::parallel_pow2_workers(n / 2);
         if threads > 1 {
-            bit_reverse_permute(a);
+            if n <= 1 << 24 {
+                bit_reverse_permute_parallel(a, threads);
+            } else {
+                bit_reverse_permute(a);
+            }
             ntt_goldilocks_parallel_stages(a, threads, false);
             return;
         }
@@ -421,20 +467,29 @@ fn ntt_goldilocks_parallel_stages(a: &mut [Goldilocks], threads: usize, inverse:
         let half = len / 2;
         let g = Goldilocks::two_adic_generator(stage);
         let w_len = if inverse { g.inv() } else { g };
+        let sub_j = (half / threads).max(1);
+        // One scope per stage with at most `threads` spawns: the (block, sub-chunk) butterfly
+        // jobs are collected first, then dealt out in contiguous job ranges. The butterflies
+        // of one stage touch disjoint cells, so any dealing gives the same result.
+        let mut jobs = Vec::new();
         for block in a.chunks_mut(len) {
             let (lo, hi) = block.split_at_mut(half);
-            let sub_j = (half / threads).max(1);
-            std::thread::scope(|scope| {
-                for (t_idx, (lo_c, hi_c)) in
-                    lo.chunks_mut(sub_j).zip(hi.chunks_mut(sub_j)).enumerate()
-                {
-                    let w_init = w_len.pow((t_idx * sub_j) as u64);
-                    crate::spawn_bounded(scope, move || {
-                        butterfly_block_goldilocks(lo_c, hi_c, w_init, w_len);
-                    });
-                }
-            });
+            for (t_idx, (lo_c, hi_c)) in lo.chunks_mut(sub_j).zip(hi.chunks_mut(sub_j)).enumerate()
+            {
+                let w_init = w_len.pow((t_idx * sub_j) as u64);
+                jobs.push((w_init, lo_c, hi_c));
+            }
         }
+        let per_worker = jobs.len().div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            for worker_jobs in jobs.chunks_mut(per_worker) {
+                crate::spawn_bounded(scope, move || {
+                    for (w_init, lo_c, hi_c) in worker_jobs.iter_mut() {
+                        butterfly_block_goldilocks(lo_c, hi_c, *w_init, w_len);
+                    }
+                });
+            }
+        });
     }
 }
 
@@ -445,11 +500,15 @@ pub fn intt_goldilocks(a: &mut [Goldilocks]) {
     if n <= 1 {
         return;
     }
-    bit_reverse_permute(a);
     #[cfg(feature = "std")]
     if n >= 16_384 {
         let threads = crate::parallel_pow2_workers(n / 2);
         if threads > 1 {
+            if n <= 1 << 24 {
+                bit_reverse_permute_parallel(a, threads);
+            } else {
+                bit_reverse_permute(a);
+            }
             ntt_goldilocks_parallel_stages(a, threads, true);
             let n_inv = Goldilocks::from_u64_reduced(n as u64).inv();
             let chunk = (n / threads).max(1);
@@ -465,6 +524,7 @@ pub fn intt_goldilocks(a: &mut [Goldilocks]) {
             return;
         }
     }
+    bit_reverse_permute(a);
     let mut len = 2;
     let mut stage = 1;
     while len <= n {

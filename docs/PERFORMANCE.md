@@ -2,6 +2,34 @@
 
 Run the workloads below from the repository root with the pinned toolchain and the workspace release profile. Cargo sets `opt-level = 3`, `lto = "thin"`, and `codegen-units = 1`. Use these settings without environment overrides so the benchmark keeps the code-generation configuration used for the release constant-time screen. [Cargo profile](../Cargo.toml) · [Constant-time evidence](SECURITY_AND_CT_PROOFS.md#constant-time-screen-of-the-current-release-archives)
 
+## Fine-grained parallel prover (2026-12-02)
+
+The prover's per-signer, per-pair and per-coefficient loops now run on scoped workers with dynamic chunk claiming instead of serially or in one-chunk-per-worker static splits: the HQM2 row sumcheck evaluates and folds its pair table in parallel, per-signer signature verification and trace population fan out over signers, the Goldilocks NTT deals each stage's butterflies as one job pool per stage (previously one OS thread per block per stage), the NTT coefficient fill and bit-reversal are parallel, and the `QSAGIVC2` per-witness assignment/table loop fans out over `(shard, signer)` leaves. Proofs are bit-identical to the sequential prover (field addition is commutative; every pass computes the same values in the same transcript order) — the `hqm2_small_committee_timings` proof digests and `cshake_proof_bytes_kat` are unchanged.
+
+Measured on `2026-12-02` on an idle-ish `AMD Ryzen 9 9950X` (24 hardware threads, `Linux x86_64`, `rustc 1.99.1`, canonical `--release` profile, host load `2.6–6.1`), baseline and parallel binaries interleaved in the same window (min of interleaved rounds; baseline = the same tree with the sequential prover):
+
+| Workload (`TurboShake400`) | Wire (B) | Sequential prove (ms) | Parallel prove (ms) | Speedup | Verify (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `QSAGHQM2`, 1 Jorts signer | 309,131 | 252.5 | **92.2** | **2.7×** | 1.3 → 1.3 |
+| `QSAGHQM2`, 2 Jorts signers | 334,321 | 454.4 | **144.1** | **3.2×** | 1.0 → 1.2 |
+| `QSAGHQM2`, 4 Jorts signers | 359,691 | 866.4 | **259.6** | **3.3×** | 1.3 → 1.5 |
+| `QSAGHQM2`, 8 Jorts signers | 390,821 | 1,698.1 | **454.2** | **3.7×** | 1.9 → 2.1 |
+| Beam 4 × 32 Jorts, subnet-0 prove | 2,072,874 | 6,544.6 | **1,641.0** | **4.0×** | 5.4 → 5.5 (mc) |
+| Beam 4 × 32 Jorts, joint prove | 2,072,874 | 26,272.7 | **6,337.0** | **4.1×** | — |
+| Beam 16 Jorts + 2 Corduroy, subnet-0 | 978,020 | 3,419.1 | **826.7** | **4.1×** | 4.2 → 3.6 (mc) |
+| Beam 16 Jorts + 2 Corduroy, joint | 978,020 | 9,993.1 | **2,542.4** | **3.9×** | — |
+| `QSAGIVC2`, 2 shards | 350,127 | 796.1 | **460.4** | **1.7×** | 47.8 → 34.3 |
+| `QSAGIVC2`, 16 shards | 477,147 | 5,840.0 | **1,275.8** | **4.6×** | 48.5 → 32.2 |
+| `QSAGIVC2`, 256 shards | 761,549 | 82,240.9 | **18,018.3** | **4.6×** | 80.4 → 35.4 |
+
+The subnet-aggregator prove of the 128-signer Beam workload (`1,641 ms`) now fits the `~2.28 s` one-subnet-prove budget of a 4 s Beacon slot with margin. `QSAGIVC2` "sequential" is the parallel-capable binary under `QSAG_WORKERS=1` (the pre-change binary cannot run this benchmark end-to-end: `df51341c` gated the `QSAGIVC2` row-sumcheck verifier at degree 8 while the wire carries the degree-9 round polynomial of SECURITY.md §4, so every honest proof was rejected until the gate was corrected to `params::ROW_DEGREE`; wire bytes are unaffected). Reproduce with:
+
+```sh
+cargo test --locked --release -p qsag-agg --lib hqm2_small_committee_timings -- --ignored --nocapture
+cargo test --locked --release -p qsag-agg --lib high_arity_batch_timings -- --ignored --nocapture
+cargo run --locked --release -p qsag-agg --example mock_ethereum_beam
+```
+
 ## Ethereum Beam Chain verification & regional hierarchy (`QSAGHEM\x04`)
 
 Measured on `2026-12-01` (runtime AVX2/AVX-512/NEON SIMD 12-round TurboSHAKE256 + 24-round cSHAKE256, zero-copy verification) on an idle `Intel Core i9-12900` (16 P-threads + 8 E-threads, 24 hardware threads, `Linux x86_64`, `rustc 1.99.1`, canonical `--release` profile, `24 GiB` memory limit, host load average `3.77 -> 4.27` during `mock_ethereum_beam`, zero competing CPU workloads). Both Beam hierarchy workloads verify well under the `8.0 ms` multi-core target (`4.02 ms` and `3.57 ms`; an earlier quiet-host run at `load 1.89` measured `4.13 ms` and `3.22 ms`; `3-of-4 BftShamirJorts` DVT signing ran in `0.87 ms`, `4,172 B`). Timings exclude key generation and signing.

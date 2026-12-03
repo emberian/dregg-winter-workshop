@@ -77,27 +77,31 @@ fn commit_cpu<const N: usize>(
 ) -> Oracle<N> {
     let mut leaves = vec![[0; N]; d.fibers];
     let width = d.arity() * if stage == 0 { 8 } else { 40 };
-    pcs::par_chunks_mut(&mut leaves, |off, part| {
-        let mut raw_bufs = vec![0u8; 8 * width];
-        let mut pos = 0usize;
-        while pos < part.len() {
-            let take = (part.len() - pos).min(8);
-            for k in 0..take {
-                let dst = &mut raw_bufs[k * width..(k + 1) * width];
-                code.write_symbols_into(d, off + pos + k, dst);
+    {
+        let _p = crate::profile::span("hqm2_leaf_hash");
+        pcs::par_chunks_mut(&mut leaves, |off, part| {
+            let mut raw_bufs = vec![0u8; 8 * width];
+            let mut pos = 0usize;
+            while pos < part.len() {
+                let take = (part.len() - pos).min(8);
+                for k in 0..take {
+                    let dst = &mut raw_bufs[k * width..(k + 1) * width];
+                    code.write_symbols_into(d, off + pos + k, dst);
+                }
+                let mut items = [(0usize, [].as_slice()); 8];
+                for k in 0..take {
+                    items[k] = (off + pos + k, &raw_bufs[k * width..(k + 1) * width]);
+                }
+                hash.leaves_batch(stage, &items[..take], &mut part[pos..pos + take]);
+                pos += take;
             }
-            let mut items = [(0usize, [].as_slice()); 8];
-            for k in 0..take {
-                items[k] = (off + pos + k, &raw_bufs[k * width..(k + 1) * width]);
-            }
-            hash.leaves_batch(stage, &items[..take], &mut part[pos..pos + take]);
-            pos += take;
-        }
-    });
-    Oracle {
-        code,
-        tree: CanopyTree::build(hash, stage as u8, leaves),
+        });
     }
+    let tree = {
+        let _p = crate::profile::span("hqm2_tree_build");
+        CanopyTree::build(hash, stage as u8, leaves)
+    };
+    Oracle { code, tree }
 }
 
 fn decode_fiber_into(stage: usize, mut raw: &[u8], out: &mut [E]) -> Option<()> {
@@ -435,7 +439,10 @@ pub(super) fn prove<const N: usize>(
     rows: Vec<[F; NUM_TRACE_COLS]>,
     #[cfg(feature = "vulkan")] gpu: Option<&qsag_accel::vulkan::PublicVulkanFp5Session<'_>>,
 ) -> Result<Vec<u8>, Error> {
-    let coeffs = crate::pcs::hypercube_to_monomial_coeffs(rows.as_flattened());
+    let coeffs = {
+        let _p = crate::profile::span("hqm2_monomial");
+        crate::pcs::hypercube_to_monomial_coeffs(rows.as_flattened())
+    };
     let d0 = st.dims[0];
     #[cfg(feature = "vulkan")]
     let mut oracle = match gpu {
@@ -463,17 +470,21 @@ pub(super) fn prove<const N: usize>(
         ),
     };
     #[cfg(not(feature = "vulkan"))]
-    let mut oracle = commit_cpu(
-        hash,
-        0,
-        &d0,
-        Codeword::Base(pcs::encode_base(&coeffs, d0.log_domain)),
-    );
+    let mut oracle = {
+        let code = {
+            let _p = crate::profile::span("hqm2_encode0");
+            Codeword::Base(pcs::encode_base(&coeffs, d0.log_domain))
+        };
+        let _p = crate::profile::span("hqm2_commit0");
+        commit_cpu(hash, 0, &d0, code)
+    };
     let root = oracle.tree.root();
     let mut out = root.to_vec();
     st.transcript.absorb(b"ROOT", &root);
-    let (point, mut claim) =
-        rows::prove(&mut st, rows, &mut out).ok_or(Error::InconsistentTrace)?;
+    let (point, mut claim) = {
+        let _p = crate::profile::span("hqm2_rows_prove");
+        rows::prove(&mut st, rows, &mut out).ok_or(Error::InconsistentTrace)?
+    };
     let ch = &mut st.transcript;
     let points = ood_points(ch);
     let values = pcs::eval_poly(&coeffs, points);
@@ -486,7 +497,10 @@ pub(super) fn prove<const N: usize>(
         points: terms,
         claim,
     };
-    let (mut poly, mut challenges) = fold(&coeffs, &mut state, d0.step_vars, ch, &mut out);
+    let (mut poly, mut challenges) = {
+        let _p = crate::profile::span("hqm2_fold0");
+        fold(&coeffs, &mut state, d0.step_vars, ch, &mut out)
+    };
     drop(coeffs);
     for (i, d) in st.dims.iter().enumerate().skip(1) {
         #[cfg(feature = "vulkan")]
@@ -508,20 +522,24 @@ pub(super) fn prove<const N: usize>(
                     tree,
                 }
             }
-            None => commit_cpu(
-                hash,
-                i,
-                d,
-                Codeword::Extension(pcs::encode_ext(&poly, d.log_domain)),
-            ),
+            None => {
+                let code = {
+                    let _p = crate::profile::span("hqm2_encode_stage");
+                    Codeword::Extension(pcs::encode_ext(&poly, d.log_domain))
+                };
+                let _p = crate::profile::span("hqm2_commit_stage");
+                commit_cpu(hash, i, d, code)
+            }
         };
         #[cfg(not(feature = "vulkan"))]
-        let next = commit_cpu(
-            hash,
-            i,
-            d,
-            Codeword::Extension(pcs::encode_ext(&poly, d.log_domain)),
-        );
+        let next = {
+            let code = {
+                let _p = crate::profile::span("hqm2_encode_stage");
+                Codeword::Extension(pcs::encode_ext(&poly, d.log_domain))
+            };
+            let _p = crate::profile::span("hqm2_commit_stage");
+            commit_cpu(hash, i, d, code)
+        };
         let root = next.tree.root();
         out.extend_from_slice(&root);
         ch.absorb(b"ROOT", &root);
@@ -529,18 +547,29 @@ pub(super) fn prove<const N: usize>(
         let values = pcs::eval_poly(&poly, points);
         write_es(&mut out, &values);
         ch.absorb_fp5_slice(b"OOD_EVAL", &values);
-        let shifts = answer(&oracle, i - 1, &st.dims[i - 1], &challenges, ch, &mut out);
+        let shifts = {
+            let _p = crate::profile::span("hqm2_answer");
+            answer(&oracle, i - 1, &st.dims[i - 1], &challenges, ch, &mut out)
+        };
         oracle = next;
         let (terms, delta) = pcs::stage_claims(points, &values, &shifts, ch);
         pcs::add_points(&mut state.kernel, &terms);
         state.points.extend(terms);
         state.claim += delta;
-        (poly, challenges) = fold(&poly, &mut state, d.step_vars, ch, &mut out);
+        let folded = {
+            let _p = crate::profile::span("hqm2_fold_stage");
+            fold(&poly, &mut state, d.step_vars, ch, &mut out)
+        };
+        poly = folded.0;
+        challenges = folded.1;
     }
     let last = st.dims.len() - 1;
     write_es(&mut out, &poly);
     ch.absorb_fp5_slice(b"FINAL_POLY", &poly);
-    answer(&oracle, last, &st.dims[last], &challenges, ch, &mut out);
+    {
+        let _p = crate::profile::span("hqm2_answer_final");
+        answer(&oracle, last, &st.dims[last], &challenges, ch, &mut out);
+    }
     if ch.exhausted() {
         return Err(Error::TranscriptLimit);
     }

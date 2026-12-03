@@ -123,25 +123,57 @@ pub fn mask_len(log_cells: usize, step_vars: usize) -> usize {
 
 const PAR_MIN: usize = 1 << 12;
 
+/// Chunk size for data-parallel passes: about eight claims per worker so a delayed worker
+/// holds only a small share of the pass, floored at `2^10` elements so the per-claim cost
+/// stays negligible.
 pub(super) fn par_chunk(len: usize) -> usize {
     #[cfg(feature = "std")]
     let workers = crate::parallel_workers();
     #[cfg(not(feature = "std"))]
     let workers = 1;
-    len.div_ceil(workers).max(PAR_MIN)
+    len.div_ceil(workers * 8).max(1 << 10)
 }
 
 pub(crate) fn par_chunks_mut<T: Send>(
     data: &mut [T],
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
-    let chunk = par_chunk(data.len());
+    par_chunks_mut_with(data, par_chunk(data.len()), f)
+}
+
+/// [`par_chunks_mut`] at a caller-chosen chunk size.
+pub(crate) fn par_chunks_mut_with<T: Send>(
+    data: &mut [T],
+    chunk: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
     #[cfg(feature = "std")]
-    if data.len() > chunk {
+    if data.len() > chunk && crate::parallel_workers() > 1 {
+        // Workers claim chunks dynamically: a worker descheduled by the OS delays only the
+        // chunk it currently holds, not a fixed 1/worker share of the pass.
+        let workers = crate::parallel_workers().min(data.len().div_ceil(chunk));
+        let queue = std::sync::Mutex::new((0usize, data.chunks_mut(chunk)));
         std::thread::scope(|scope| {
-            for (k, part) in data.chunks_mut(chunk).enumerate() {
+            for _ in 0..workers {
+                let queue = &queue;
                 let f = &f;
-                crate::spawn_bounded(scope, move || f(k * chunk, part));
+                crate::spawn_bounded(scope, move || loop {
+                    let claimed = {
+                        let mut guard = match queue.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard.1.next().map(|part| {
+                            let off = guard.0;
+                            guard.0 += chunk;
+                            (off, part)
+                        })
+                    };
+                    match claimed {
+                        Some((off, part)) => f(off, part),
+                        None => break,
+                    }
+                });
             }
         });
         return;
@@ -158,15 +190,30 @@ pub(super) fn par_sum<const K: usize>(
     #[cfg(feature = "std")]
     if n > PAR_MIN && crate::parallel_workers() > 1 {
         let chunk = par_chunk(n);
+        let next = core::sync::atomic::AtomicUsize::new(0);
+        let workers = crate::parallel_workers().min(n.div_ceil(chunk));
         let mut parts: Vec<[Fp5; K]> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..n)
-                .step_by(chunk)
-                .map(|start| {
-                    let (f, end) = (&f, (start + chunk).min(n));
-                    crate::spawn_bounded(scope, move || f(start..end))
+            let jobs: Vec<_> = (0..workers)
+                .map(|_| {
+                    let (f, next) = (&f, &next);
+                    crate::spawn_bounded(scope, move || {
+                        let mut acc = [Fp5::ZERO; K];
+                        loop {
+                            let start =
+                                next.fetch_add(chunk, core::sync::atomic::Ordering::Relaxed);
+                            if start >= n {
+                                break;
+                            }
+                            let part = f(start..(start + chunk).min(n));
+                            for (t, p) in acc.iter_mut().zip(part.iter()) {
+                                *t += *p;
+                            }
+                        }
+                        acc
+                    })
                 })
                 .collect();
-            workers.into_iter().map(crate::join_worker).collect()
+            jobs.into_iter().map(crate::join_worker).collect()
         });
         let mut total = [Fp5::ZERO; K];
         for part in &mut parts {
@@ -279,14 +326,18 @@ pub(crate) fn verify_at_base_pins(coeffs: &[Fp5], shifts: &[(Goldilocks, Fp5)]) 
 fn shifted_limb_ntt(
     len: usize,
     log_domain: usize,
-    limb: impl Fn(usize) -> Goldilocks,
+    limb: impl Fn(usize) -> Goldilocks + Sync,
 ) -> Vec<Goldilocks> {
     let mut buf = vec![Goldilocks::ZERO; 1 << log_domain];
-    let mut power = Goldilocks::ONE;
-    for (i, slot) in buf[..len].iter_mut().enumerate() {
-        *slot = limb(i).const_mul(power);
-        power = power.const_mul(SHIFT);
-    }
+    // Chunk `k` starts from `SHIFT^(k * chunk)`, one exponentiation per chunk, then steps
+    // locally — the powers are exact, so the fill equals the sequential one.
+    par_chunks_mut(&mut buf[..len], |off, part| {
+        let mut power = SHIFT.pow(off as u64);
+        for (i, slot) in part.iter_mut().enumerate() {
+            *slot = limb(off + i).const_mul(power);
+            power = power.const_mul(SHIFT);
+        }
+    });
     ntt_goldilocks(&mut buf);
     buf
 }
@@ -322,11 +373,13 @@ pub(in crate::zk_hem) fn encode_ext_folded(
     let mut out = vec![Fp5::ZERO; 1 << log_folded];
     for limb in 0..5 {
         let mut buf = vec![Goldilocks::ZERO; 1 << log_folded];
-        let mut power = Goldilocks::ONE;
-        for (slot, c) in buf.iter_mut().zip(coeffs) {
-            *slot = c.0[limb].const_mul(power);
-            power = power.const_mul(shift);
-        }
+        par_chunks_mut(&mut buf[..coeffs.len()], |off, part| {
+            let mut power = shift.pow(off as u64);
+            for (i, slot) in part.iter_mut().enumerate() {
+                *slot = coeffs[off + i].0[limb].const_mul(power);
+                power = power.const_mul(shift);
+            }
+        });
         ntt_goldilocks(&mut buf);
         for (slot, v) in out.iter_mut().zip(&buf) {
             slot.0[limb] = *v;

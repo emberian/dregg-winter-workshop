@@ -148,6 +148,92 @@ fn col_claim(tr: &mut Transcript, cols: &[E; NUM_TRACE_COLS], rx: Vec<E>) -> (Ve
     (point, value)
 }
 
+/// Split `data` into `per`-sized chunks claimed dynamically by scoped workers: a worker
+/// descheduled by the OS delays only the chunk it holds. Falls back to a sequential loop
+/// without `std` or when one chunk covers the data.
+fn par_row_chunks<T: Send>(data: &mut [T], per: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    #[cfg(feature = "std")]
+    if data.len() > per && crate::parallel_workers() > 1 {
+        let workers = crate::parallel_workers().min(data.len().div_ceil(per));
+        let queue = std::sync::Mutex::new((0usize, data.chunks_mut(per)));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let queue = &queue;
+                let f = &f;
+                crate::spawn_bounded(scope, move || loop {
+                    let claimed = {
+                        let mut guard = match queue.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard.1.next().map(|part| {
+                            let off = guard.0;
+                            guard.0 += per;
+                            (off, part)
+                        })
+                    };
+                    match claimed {
+                        Some((off, part)) => f(off, part),
+                        None => break,
+                    }
+                });
+            }
+        });
+        return;
+    }
+    for (k, part) in data.chunks_mut(per).enumerate() {
+        f(k * per, part);
+    }
+}
+
+/// Map contiguous `0..pairs` ranges claimed dynamically over the available workers and reduce
+/// the `[E; 9]` results. Extension-field addition is commutative, so any partitioning sums to
+/// the same total as the sequential pass.
+fn par_pair_evals(pairs: usize, eval_range: impl Fn(usize, usize) -> [E; 9] + Sync) -> [E; 9] {
+    #[cfg(feature = "std")]
+    {
+        let workers = crate::parallel_workers().min(pairs.max(1));
+        if workers > 1 {
+            // Claims of a few pairs each keep the straggler share of a descheduled worker
+            // small relative to the whole round.
+            let claim = pairs.div_ceil(workers * 8).max(1);
+            let next = core::sync::atomic::AtomicUsize::new(0);
+            let f = &eval_range;
+            let parts = std::thread::scope(|scope| {
+                let jobs: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let next = &next;
+                        crate::spawn_bounded(scope, move || {
+                            let mut acc = [E::ZERO; 9];
+                            loop {
+                                let lo =
+                                    next.fetch_add(claim, core::sync::atomic::Ordering::Relaxed);
+                                if lo >= pairs {
+                                    break;
+                                }
+                                let part = f(lo, (lo + claim).min(pairs));
+                                for (t, p) in acc.iter_mut().zip(part.iter()) {
+                                    *t += *p;
+                                }
+                            }
+                            acc
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().map(crate::join_worker).collect::<Vec<_>>()
+            });
+            let mut total = [E::ZERO; 9];
+            for part in &parts {
+                for (t, p) in total.iter_mut().zip(part.iter()) {
+                    *t += *p;
+                }
+            }
+            return total;
+        }
+    }
+    eval_range(0, pairs)
+}
+
 pub(super) fn prove(
     st: &mut Statement,
     rows: Vec<[F; NUM_TRACE_COLS]>,
@@ -162,59 +248,94 @@ pub(super) fn prove(
     }
     let inactive_weights = build_inactive_weights(gamma, weights.count());
     let width = SELECTORS + c.unique_ops.len();
+    let jobs = {
+        #[cfg(feature = "std")]
+        {
+            crate::parallel_workers()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            1usize
+        }
+    };
     let mut table = vec![E::ZERO; rows.len() * width];
-    for (i, (r, cols)) in table.chunks_exact_mut(width).zip(rows).enumerate() {
-        let step = i % c.rows_per_signer();
-        r[..NUM_TRACE_COLS].copy_from_slice(&cols.map(E::from_base));
-        if let Some(s) = st.signers.get(i / c.rows_per_signer()) {
-            r[SEED..ROOT].copy_from_slice(&s.pk.pk_seed.map(E::from_base));
-            r[ROOT..MU].copy_from_slice(&s.pk.pk_root.map(E::from_base));
-            r[MU..STEP].copy_from_slice(&s.mu.map(E::from_base));
-            r[SELECTORS + c.step_to_uid[step]] = E::ONE;
-        } else {
-            r[INACTIVE] = E::ONE;
-        }
-        r[STEP] = E::from_base(c.step_c0_base[step]);
-        r[FIRST] = E::from_u64((step == 0) as u64);
-        r[LAST] = E::from_u64((step + 1 == c.rows_per_signer()) as u64);
-        r[EQ] = eq[i];
-        if i + 1 < eq.len() {
-            r[NOT_LAST] = eq[i];
-        }
-        if i > 0 {
-            r[SHIFT] = eq[i - 1];
-        }
+    {
+        let signers = &st.signers;
+        let per = rows.len().div_ceil(jobs.min(rows.len()).max(1) * 8) * width;
+        par_row_chunks(&mut table, per, |off, part| {
+            for (j, (r, cols)) in part.chunks_exact_mut(width).zip(&rows[off / width..]).enumerate()
+            {
+                let i = off / width + j;
+                let step = i % c.rows_per_signer();
+                r[..NUM_TRACE_COLS].copy_from_slice(&cols.map(E::from_base));
+                if let Some(s) = signers.get(i / c.rows_per_signer()) {
+                    r[SEED..ROOT].copy_from_slice(&s.pk.pk_seed.map(E::from_base));
+                    r[ROOT..MU].copy_from_slice(&s.pk.pk_root.map(E::from_base));
+                    r[MU..STEP].copy_from_slice(&s.mu.map(E::from_base));
+                    r[SELECTORS + c.step_to_uid[step]] = E::ONE;
+                } else {
+                    r[INACTIVE] = E::ONE;
+                }
+                r[STEP] = E::from_base(c.step_c0_base[step]);
+                r[FIRST] = E::from_u64((step == 0) as u64);
+                r[LAST] = E::from_u64((step + 1 == c.rows_per_signer()) as u64);
+                r[EQ] = eq[i];
+                if i + 1 < eq.len() {
+                    r[NOT_LAST] = eq[i];
+                }
+                if i > 0 {
+                    r[SHIFT] = eq[i - 1];
+                }
+            }
+        });
     }
     let mut claim = E::ZERO;
     let mut rx = Vec::with_capacity(tau.len());
-    let mut work = vec![E::ZERO; width];
-    let mut delta = vec![E::ZERO; width];
+    let _rounds = crate::profile::span("hqm2_rows_rounds");
     for _ in tau {
-        let mut values = [E::ZERO; 9];
-        for pair in table.chunks_exact(2 * width) {
-            let (a, b) = pair.split_at(width);
-            work.copy_from_slice(a);
-            for ((d, &lo), &hi) in delta.iter_mut().zip(a).zip(b) {
-                *d = hi - lo;
-            }
-            for v in &mut values {
-                *v += eval(c, &work, gamma, &weights, &inactive_weights);
-                for (x, &d) in work.iter_mut().zip(&delta) {
-                    *x += d;
+        let pairs = table.len() / (2 * width);
+        // Eval pass: workers accumulate the nine round evaluations over contiguous pair
+        // ranges of the immutable table.
+        let table_ref = &table;
+        let values = par_pair_evals(pairs, |lo, hi| {
+            let mut acc = [E::ZERO; 9];
+            let mut work = vec![E::ZERO; width];
+            let mut delta = vec![E::ZERO; width];
+            for i in lo..hi {
+                let a = &table_ref[2 * i * width..(2 * i + 1) * width];
+                let b = &table_ref[(2 * i + 1) * width..(2 * i + 2) * width];
+                work.copy_from_slice(a);
+                for ((d, &lo), &hi) in delta.iter_mut().zip(a).zip(b) {
+                    *d = hi - lo;
+                }
+                for v in &mut acc {
+                    *v += eval(c, &work, gamma, &weights, &inactive_weights);
+                    for (x, &d) in work.iter_mut().zip(&delta) {
+                        *x += d;
+                    }
                 }
             }
-        }
+            acc
+        });
         write_es(out, &values);
         let r = step_round(&mut st.transcript, &values, &mut claim)?;
         rx.push(r);
-        for i in 0..table.len() / (2 * width) {
-            for j in 0..width {
-                let a = table[2 * i * width + j];
-                let b = table[(2 * i + 1) * width + j];
-                table[i * width + j] = a + r * (b - a);
+        // Fold pass: pair `i` of the old table becomes block `i` of a fresh half-size table
+        // (`lo + r * (hi - lo)`), so workers own disjoint output ranges.
+        let mut next = vec![E::ZERO; pairs * width];
+        let table_ref = &table;
+        let per = pairs.div_ceil(jobs.min(pairs).max(1) * 8).max(1) * width;
+        par_row_chunks(&mut next, per, |off, part| {
+            for (j, slot) in part.chunks_exact_mut(width).enumerate() {
+                let i = off / width + j;
+                let a = &table_ref[2 * i * width..(2 * i + 1) * width];
+                let b = &table_ref[(2 * i + 1) * width..(2 * i + 2) * width];
+                for ((o, &lo), &hi) in slot.iter_mut().zip(a).zip(b) {
+                    *o = lo + r * (hi - lo);
+                }
             }
-        }
-        table.truncate(table.len() / 2);
+        });
+        table = next;
     }
     if eval(c, &table, gamma, &weights, &inactive_weights) != claim {
         return None;
