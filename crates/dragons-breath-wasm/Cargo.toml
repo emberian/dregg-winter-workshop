@@ -1,0 +1,13 @@
+[package]
+name = "dragons-breath-wasm"
+description = "Dragon's Breath core compiled to wasm32 for the browser Studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dragons-breath-core = { path = "../dragons-breath-core" }

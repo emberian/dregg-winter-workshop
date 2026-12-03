@@ -1,0 +1,8 @@
+target/
+lean/.lake/
+lean/build/
+.DS_Store
+models/
+*.gguf
+*.safetensors
+.claude/
