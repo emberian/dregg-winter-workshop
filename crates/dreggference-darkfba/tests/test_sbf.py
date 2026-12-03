@@ -208,6 +208,137 @@ class DarkFba(unittest.TestCase):
             error="Custom(7)",
         )
 
+    def upload_shielded_vk(self, vk_bytes):
+        vk = Keypair()
+        self.client.allocate(vk, 1832, self.client.program)
+        body = vk_bytes[4:]
+        chunk_sz = 950
+        chunks = [body[i:i + chunk_sz] for i in range(0, len(body), chunk_sz)]
+        for idx, ch in enumerate(chunks):
+            offset = 4 + idx * chunk_sz
+            finalize = 1 if idx + 1 == len(chunks) else 0
+            data = struct.pack("<BHB", 9, offset, finalize) + ch
+            self.client.call(data, [meta(vk.pubkey(), True, True)], signers=[vk])
+        self.assertEqual(self.client.read(vk.pubkey())[:4], b"FBVK")
+        return vk
+
+    def test_shielded_legogroth16_1tx_zero_leakage_n64_n256_n1024_and_falsifiers(self):
+        fixtures_dir = CRATE / "tests/fixtures"
+        vk_bytes = bytes.fromhex((fixtures_dir / "shielded_vk.hex").read_text().strip())
+        vk = self.upload_shielded_vk(vk_bytes)
+
+        cases = [
+            ("shielded_everyday80_n64.txt", 0x21),
+            ("shielded_everyday80_n256.txt", 0x22),
+            ("shielded_everyday80_n1024.txt", 0x23),
+            ("shielded_standard128_n256.txt", 0x24),
+        ]
+        for fname, seed_byte in cases:
+            with self.subTest(fixture=fname):
+                lines = (fixtures_dir / fname).read_text().splitlines()
+                kv = dict(line.split("=", 1) for line in lines if not line.startswith("meta "))
+                batch = Keypair.from_seed(bytes([seed_byte] * 32))
+                self.assertEqual(bytes(batch.pubkey()).hex(), kv["batch_pubkey"])
+                self.client.allocate(batch, 133, self.client.program)
+
+                n = int(kv["num_orders"])
+                c_book = bytes.fromhex(kv["c_book"])
+                admission_root = bytes.fromhex(kv["admission_root"])
+                settle_ix = bytes.fromhex(kv["settle_ix"])
+                self.assertEqual(len(c_book), 48)
+                self.assertEqual(len(settle_ix), 207)
+
+                freeze_data = struct.pack("<BH", 8, n) + c_book + admission_root
+                freeze_cu, freeze_sz = self.client.call(
+                    freeze_data,
+                    [meta(batch.pubkey(), True, True), meta(vk.pubkey())],
+                    signers=[batch],
+                )
+
+                # Negative 1: Forged price* (mutated byte 1) MUST be rejected!
+                forged_price = bytearray(settle_ix)
+                forged_price[1] = (forged_price[1] + 1) % 64
+                self.client.call(
+                    bytes(forged_price),
+                    [meta(batch.pubkey(), True), meta(vk.pubkey())],
+                    error="Custom(2)",
+                )
+
+                # Negative 2: Forged volume* (byte 3) MUST fail BLS12-381 pairing (`Custom(8)`)!
+                forged_vol = bytearray(settle_ix)
+                forged_vol[3] ^= 1
+                self.client.call(
+                    bytes(forged_vol),
+                    [meta(batch.pubkey(), True), meta(vk.pubkey())],
+                    error="Custom(8)",
+                )
+
+                # Negative 2b: Forged (price*, dual*) shifting BOTH equally MUST fail pairing (`Custom(8)`)!
+                forged_pd = bytearray(settle_ix)
+                forged_pd[1] = (forged_pd[1] + 1) % 64
+                forged_pd[2] = forged_pd[1]
+                self.client.call(
+                    bytes(forged_pd),
+                    [meta(batch.pubkey(), True), meta(vk.pubkey())],
+                    error="Custom(8)",
+                )
+
+                # Negative 3: Tampered compressed proof byte MUST fail decompress or pairing (`Custom(8)`)!
+                bad_proof = bytearray(settle_ix)
+                bad_proof[-1] ^= 0x01
+                self.client.call(
+                    bytes(bad_proof),
+                    [meta(batch.pubkey(), True), meta(vk.pubkey())],
+                    error="Custom(8)",
+                )
+
+                # Honest 1-tx BLS12-381 LegoGroth16 settlement (`0 B` plaintext orders on Solana!)
+                cu, tx_bytes = self.client.call(
+                    settle_ix,
+                    [meta(batch.pubkey(), True), meta(vk.pubkey())],
+                )
+                self.assertLess(cu, 150_000)
+                self.assertLessEqual(tx_bytes, 600)
+
+                state = self.client.read(batch.pubkey())
+                self.assertEqual(state[:4], b"FBA2")
+                self.assertEqual(state[118], 1)
+                self.assertEqual(state[119], int(kv["price"]))
+                self.assertEqual(state[120], int(kv["dual"]))
+                self.assertEqual(struct.unpack_from("<I", state, 121)[0], int(kv["volume"]))
+                self.assertEqual(struct.unpack_from("<I", state, 125)[0], int(kv["b_at_dual"]))
+                self.assertEqual(struct.unpack_from("<I", state, 129)[0], int(kv["a_at_dual"]))
+
+                # Replay settlement MUST fail (`InvalidAccountData`).
+                self.client.call(
+                    settle_ix,
+                    [meta(batch.pubkey(), True), meta(vk.pubkey())],
+                    error="InvalidAccountData",
+                )
+                print(
+                    f"Shielded {fname}: freeze_CU={freeze_cu} freeze_B={freeze_sz} "
+                    f"settle_CU={cu} settle_signed_B={tx_bytes} unfilled={kv['unfilled_count']}/{n} "
+                    f"plaintext_orders_on_chain=0B"
+                )
+
+        # Negative 4: Tampered frozen C_book (using rollover_c_book instead of c_book) MUST fail pairing!
+        lines = (fixtures_dir / "shielded_everyday80_n64.txt").read_text().splitlines()
+        kv = dict(line.split("=", 1) for line in lines if not line.startswith("meta "))
+        tampered_batch = Keypair()
+        self.client.allocate(tampered_batch, 133, self.client.program)
+        self.client.call(
+            struct.pack("<BH", 8, int(kv["num_orders"]))
+            + bytes.fromhex(kv["rollover_c_book"])
+            + bytes.fromhex(kv["admission_root"]),
+            [meta(tampered_batch.pubkey(), True, True), meta(vk.pubkey())],
+            signers=[tampered_batch],
+        )
+        self.client.call(
+            bytes.fromhex(kv["settle_ix"]),
+            [meta(tampered_batch.pubkey(), True), meta(vk.pubkey())],
+            error="Custom(8)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

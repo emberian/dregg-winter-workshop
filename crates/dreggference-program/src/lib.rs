@@ -9,6 +9,7 @@ extern crate alloc;
 pub mod channel;
 pub mod cpi;
 pub mod processor;
+pub mod shielded_fba;
 
 #[cfg(feature = "bpf-entrypoint")]
 mod entrypoint {

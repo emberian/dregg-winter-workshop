@@ -3,6 +3,7 @@
 //! proof chunking helpers, and compute budget wrappers.
 
 pub mod channel;
+pub mod shielded_fba;
 
 use dreggference_wire::erasure::ErasureReceipt;
 use dreggference_wire::protocol::{
