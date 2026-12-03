@@ -788,8 +788,8 @@ impl ZkSpineProver {
     /// The Merkle commitment root bytes (`32 B` for `Everyday80`, `50 B` for `Standard128`),
     /// bound before the first challenge and suitable as an external commitment for cross-engine linking.
     #[inline]
-    pub fn commitment_root(&self) -> &[u8] {
-        self.trace_state.commitment().root_bytes()
+    pub fn commitment_root(&self) -> Vec<u8> {
+        self.trace_state.commitment().root_bytes().to_vec()
     }
 
     /// Commit with the default [`BinZkProfile::Everyday80`] profile.
