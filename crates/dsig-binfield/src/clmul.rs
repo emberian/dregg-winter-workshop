@@ -18,10 +18,48 @@ pub const fn clmul_portable(a: u64, b: u64) -> u128 {
     acc
 }
 
+/// Carryless `32 x 32 -> 64`-bit product by integer multiplication: operands are split into four
+/// bit classes modulo 4, so each partial product sums at most 8 bits per position and never carries
+/// into the next set position, and the carries that land between positions are masked away.
+#[inline(always)]
+const fn clmul32_imul(x: u64, y: u64) -> u64 {
+    const M0: u64 = 0x1111_1111_1111_1111;
+    let (x0, x1, x2, x3) = (x & M0, x & (M0 << 1), x & (M0 << 2), x & (M0 << 3));
+    let (y0, y1, y2, y3) = (y & M0, y & (M0 << 1), y & (M0 << 2), y & (M0 << 3));
+    let z0 = x0.wrapping_mul(y0) ^ x1.wrapping_mul(y3) ^ x2.wrapping_mul(y2) ^ x3.wrapping_mul(y1);
+    let z1 = x0.wrapping_mul(y1) ^ x1.wrapping_mul(y0) ^ x2.wrapping_mul(y3) ^ x3.wrapping_mul(y2);
+    let z2 = x0.wrapping_mul(y2) ^ x1.wrapping_mul(y1) ^ x2.wrapping_mul(y0) ^ x3.wrapping_mul(y3);
+    let z3 = x0.wrapping_mul(y3) ^ x1.wrapping_mul(y2) ^ x2.wrapping_mul(y1) ^ x3.wrapping_mul(y0);
+    (z0 & M0) | (z1 & (M0 << 1)) | (z2 & (M0 << 2)) | (z3 & (M0 << 3))
+}
+
+/// Carryless `64 x 64 -> 128`-bit multiplication from three [`clmul32_imul`] products
+/// (Karatsuba over 32-bit halves). On `wasm32`, which has no carryless multiply instruction but a
+/// native 64-bit integer multiply, this replaces the table method of [`clmul_window`].
+#[inline]
+pub const fn clmul_imul(a: u64, b: u64) -> u128 {
+    const LO: u64 = 0xFFFF_FFFF;
+    let (a0, a1, b0, b1) = (a & LO, a >> 32, b & LO, b >> 32);
+    let lo = clmul32_imul(a0, b0);
+    let hi = clmul32_imul(a1, b1);
+    let mid = clmul32_imul(a0 ^ a1, b0 ^ b1) ^ lo ^ hi;
+    (lo as u128) ^ ((mid as u128) << 32) ^ ((hi as u128) << 64)
+}
+
 /// Portable carryless multiplication with a 4-bit window: a table of `a * u` for the sixteen
 /// polynomials `u` of degree below 4, then one table lookup, shift and XOR per nibble of `b`.
+/// On `wasm32` it is [`clmul_imul`].
 #[inline]
 pub fn clmul_window(a: u64, b: u64) -> u128 {
+    #[cfg(target_arch = "wasm32")]
+    return clmul_imul(a, b);
+    #[allow(unreachable_code)]
+    clmul_window_table(a, b)
+}
+
+/// The table method behind [`clmul_window`].
+#[inline]
+pub fn clmul_window_table(a: u64, b: u64) -> u128 {
     let a = a as u128;
     let mut tab = [0u128; 16];
     tab[1] = a;
@@ -143,6 +181,7 @@ pub fn backend() -> Backend {
     ))]
     return Backend::Inline;
     #[allow(unreachable_code)]
+    #[allow(unreachable_patterns)]
     match simd_level() {
         SimdLevel::Portable => Backend::Portable,
         _ => Backend::Detected,
@@ -373,6 +412,8 @@ mod tests {
             for &b in &edges {
                 assert_eq!(clmul_u64(a, b), clmul_portable(a, b));
                 assert_eq!(clmul_window(a, b), clmul_portable(a, b));
+                assert_eq!(clmul_window_table(a, b), clmul_portable(a, b));
+                assert_eq!(clmul_imul(a, b), clmul_portable(a, b));
             }
         }
         let mut rng = SplitMix64::new(101);
@@ -381,6 +422,8 @@ mod tests {
             assert_eq!(clmul_u64(a, b), clmul_portable(a, b));
             assert_eq!(clmul_u64(a, b), clmul_u64(b, a));
             assert_eq!(clmul_window(a, b), clmul_portable(a, b));
+            assert_eq!(clmul_window_table(a, b), clmul_portable(a, b));
+            assert_eq!(clmul_imul(a, b), clmul_portable(a, b));
         }
     }
 }

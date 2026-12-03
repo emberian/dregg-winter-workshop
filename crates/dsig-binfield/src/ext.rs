@@ -9,7 +9,9 @@ use core::fmt;
 use core::ops::{Add, AddAssign, BitXor, BitXorAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 use std::sync::OnceLock;
 
-use crate::clmul::{SimdLevel, clmul_u64, clmul_window, simd_level};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::clmul::{SimdLevel, simd_level};
+use crate::clmul::{clmul_u64, clmul_window};
 use crate::gf64::{GF2_64, reduce128};
 
 /// Encoded byte width of a [`BinExt`] element (`5 * 8 = 40` bytes).
