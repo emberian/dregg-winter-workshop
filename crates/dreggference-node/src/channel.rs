@@ -90,6 +90,21 @@ impl StateSigner for LocalSigner {
     }
 }
 
+impl<S: StateSigner + ?Sized> StateSigner for Box<S> {
+    fn public_key(&self) -> [u8; 32] {
+        (**self).public_key()
+    }
+
+    fn sign_state(
+        &mut self,
+        channel: &[u8; 32],
+        state: &ChannelState,
+        delta_fee: u64,
+    ) -> Result<[u8; 64], String> {
+        (**self).sign_state(channel, state, delta_fee)
+    }
+}
+
 /// Isolated `keygate` Unix-socket channel state signer (`TAG_SIGN_CHANNEL_STATE = 4`).
 /// Speaks keygate's exact length-prefixed JSON frame protocol (`u32 BE len || UTF-8 JSON`)
 /// and canonical RFC 8949 dCBOR action `[4, channel_id, seq, cum_fee, delta_fee, mmr_root, leaf, 1]`.
