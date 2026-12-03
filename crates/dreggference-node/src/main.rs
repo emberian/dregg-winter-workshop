@@ -54,15 +54,17 @@ GLOBAL OPTIONS:
 
 ON-CHAIN ADMIN & CHANNELS:
   init-config            Initialize ProtocolConfig & OperatorRegistry PDAs
-  register-model         Register a PTQ1_0 model (K in {{5120, 6144, 10240, 17408}})
+  register-model         Register a PTQ1_0 model (court widths K in {{5120, 6144, 10240, 17408}})
   bond                   Bond Token-2022 $DREGG stake into an OperatorBondVault PDA
   open-channel           Open a DRGCHN01 channel (SOL or Token-2022 $DREGG / SPL)
   force-close-channel    Force-close an open DRGCHN01 channel (init + finalize) and refund 100% rent/deposit
   status                 Inspect live ProtocolConfig, OperatorBonds, and DRGCHN01 channels
 
 OFF-CHAIN PREPARATION:
+  import-gguf            Transcode the PTQ1_0 projection tensors of a GGUF v3 file into column-tile .ptq1
+                         files plus import.json (--gguf FILE --out-dir DIR [--layers A..B | A..=B])
   export-sketch          Export compact signed DRGSKT02 zero-weight client verification bundle
-                         (--weights FILE --dim-k K --dim-n N | --matrix K:N:FILE ... --out model.sketch)
+                         (--weights FILE --dim-k K --dim-n N | --matrix K:N:FILE ... | --import-dir DIR --out model.sketch)
   prepare-matrix-hint WEIGHTS N FILE [--dim-k K] [--security 80|128] [--lwe-dim D]
                          Precompute reusable zero-weight TCH1 hint (Everyday80 D=1536 default)
   prepare-settled-verifier WEIGHTS N WORKER_PK FILE [--dim-k K]
@@ -161,6 +163,7 @@ fn run() -> Result<(), String> {
 
     // Offline preparation subcommands do not require RPC or --program-id.
     match sub.as_str() {
+        "import-gguf" => return cmd_import_gguf(&mut p),
         "export-sketch" => return cmd_export_sketch(&mut p),
         "prepare-matrix-hint" => return cmd_prepare_matrix_hint(&mut p),
         "prepare-settled-verifier" => return cmd_prepare_settled_verifier(&mut p),
@@ -215,6 +218,53 @@ fn parse_matrix_spec(spec: &str) -> Result<(u32, u32, PathBuf), String> {
     Ok((k, n, path))
 }
 
+/// `A..B` (half-open) or `A..=B` (inclusive) block range.
+fn parse_layer_range(s: &str) -> Result<std::ops::Range<u32>, String> {
+    let bad = || format!("bad --layers '{s}' (expected A..B or A..=B)");
+    let (a, b, inclusive) = match s.split_once("..=") {
+        Some((a, b)) => (a, b, true),
+        None => {
+            let (a, b) = s.split_once("..").ok_or_else(bad)?;
+            (a, b, false)
+        }
+    };
+    let (a, b): (u32, u32) = (a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?);
+    let end = if inclusive { b.checked_add(1).ok_or_else(bad)? } else { b };
+    if a >= end {
+        return Err(bad());
+    }
+    Ok(a..end)
+}
+
+fn cmd_import_gguf(p: &mut ArgParser) -> Result<(), String> {
+    let (mut gguf, mut out_dir, mut layers) = (None, None, None);
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--gguf" => gguf = Some(PathBuf::from(p.take_val("--gguf")?)),
+            "--out-dir" => out_dir = Some(PathBuf::from(p.take_val("--out-dir")?)),
+            "--layers" => layers = Some(parse_layer_range(&p.take_val("--layers")?)?),
+            other => return Err(format!("unknown option for import-gguf: '{other}'")),
+        }
+    }
+    let gguf = gguf.ok_or("missing --gguf <path>")?;
+    let out_dir = out_dir.ok_or("missing --out-dir <dir>")?;
+    let m = dreggference_node::gguf_import::import_gguf(&gguf, &out_dir, layers).map_err(|e| e.to_string())?;
+    for x in &m.matrices {
+        println!(
+            "  [{}] {} K={} N={} step={:.6e} scale_rel_err max={:.4} mean={:.5} root={}",
+            x.matrix_idx, x.tensor, x.dim_k, x.dim_n, x.scale_step, x.max_scale_rel_err, x.mean_scale_rel_err, x.weight_root
+        );
+    }
+    println!(
+        "import-gguf OK | arch={} matrices={} manifest_root={} out={}",
+        m.architecture.as_deref().unwrap_or("?"),
+        m.matrices.len(),
+        m.manifest_root,
+        out_dir.display()
+    );
+    Ok(())
+}
+
 fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
     let mut weights_path: Option<PathBuf> = None;
     let mut matrix_specs: Vec<(u32, u32, PathBuf)> = Vec::new();
@@ -232,6 +282,11 @@ fn cmd_export_sketch(p: &mut ArgParser) -> Result<(), String> {
         match flag.as_str() {
             "--weights" => weights_path = Some(PathBuf::from(p.take_val("--weights")?)),
             "--matrix" => matrix_specs.push(parse_matrix_spec(&p.take_val("--matrix")?)?),
+            "--import-dir" => {
+                let dir = PathBuf::from(p.take_val("--import-dir")?);
+                let m = dreggference_node::gguf_import::ImportManifest::load(&dir).map_err(|e| e.to_string())?;
+                matrix_specs.extend(m.matrix_specs(&dir));
+            }
             "--out" => out_path = Some(PathBuf::from(p.take_val("--out")?)),
             "--model-id" => model_id = p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?,
             "--dim-k" => dim_k = p.take_val("--dim-k")?.parse().map_err(|_| "bad --dim-k")?,
