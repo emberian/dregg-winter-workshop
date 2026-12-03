@@ -8,3 +8,7 @@ repository.workspace = true
 
 [dependencies]
 dragons-breath-core = { path = "../dragons-breath-core", features = ["std"] }
+sha2 = "0.10"
+p256 = { version = "0.13", features = ["ecdsa"] }
+p384 = { version = "0.13", features = ["ecdsa"] }
+getrandom = "0.2"
