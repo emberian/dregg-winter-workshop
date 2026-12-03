@@ -11,12 +11,14 @@ pub mod chat_pipeline;
 pub mod cli_total;
 mod connections;
 pub mod enclave_quorum;
+pub mod gguf_import;
 pub mod http_node;
 pub mod inference;
 pub mod ntt_q;
 pub mod passkey;
 pub mod quorum_net;
 pub mod smollm;
+pub mod tee_quote;
 
 use thiserror::Error;
 

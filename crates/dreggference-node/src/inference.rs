@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Confidential inference primitives for `dreggference`:
 //! - `SecurityTier`: `Everyday80` (`>= 80-bit` quantum Core-SVP, shipping default) and `Standard128` (`--security 128`).
-//! - `Ptq1MatrixWorker`: multi-width (`K in {5120, 6144, 10240, 17408}`) `PTQ1_0` tiled matmul.
+//! - `Ptq1MatrixWorker`: any-width (`K >= 128`, multiple of 128) `PTQ1_0` tiled matmul.
 //! - `StageSettledVerifier`: `< 0.2 ms` pre-decrypt zero-weight `p61 x M61 + Q5` Freivalds verifier.
 //! - `StreamReinsPireClient` / `StreamReinsPireServer`: Zero-Custodian Hintless mode backed directly
 //!   by `dark_pouw::stream_reinspire` (`Everyday80` default: `n = 2048`, `54.0 KiB` upload; `Standard128`: `n = 4096`).
@@ -27,7 +27,7 @@ use dark_pouw::stream_reinspire::{
 };
 use dark_pouw::xof::{ds as pouw_ds, Digest, SeedSource, Ts};
 use dreggference_wire::channel::{
-    court_width, manifest_root, manifest_tree, sha256, ManifestEntry,
+    manifest_root, manifest_tree, sha256, ManifestEntry,
 };
 use dreggference_wire::col_dispute::{
     decode_signed_i40, dot_ptq1_column_mod_q5, ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE,
@@ -41,6 +41,12 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 pub const PTJ1_K: usize = 5120;
+/// Whether `k` is an input width the node can scan: any multiple of the 128-weight tile, `k >= 128`.
+/// The on-chain `PTJ1` court judges only `dreggference_wire::channel::COURT_WIDTHS`; scanning,
+/// sketching and serving are not bound to them.
+pub fn ptq1_width(k: u32) -> bool {
+    k >= TILE as u32 && k as usize % TILE == 0
+}
 pub const PTJ1_GROUP: usize = TILE; // 128
 pub const PTJ1_Q5: i64 = Q5 as i64; // 771_400_770_593
 pub const PTJ1_TILE_BYTES: usize = PTJ1_GROUP * (PTQ1_BLOCK_BYTES + 1); // 3,712 B
@@ -128,6 +134,8 @@ pub enum InferenceError {
     SubprocessFailed { status: i32, stderr: String },
     #[error("invalid PTQ1_0 matrix dimensions or encoding: {0}")]
     InvalidMatrixDims(String),
+    #[error("GGUF import: {0}")]
+    Gguf(String),
     #[error("StreamReinsPIRe error: {0:?}")]
     Stream(StreamError),
     #[error("StreamReinsPIRe pre-decrypt rejection: {0:?}")]
@@ -141,7 +149,7 @@ impl From<StreamError> for InferenceError {
 }
 
 // -----------------------------------------------------------------------------------------------
-// Multi-Width `PTQ1_0` Tiled Matrix Worker (`K in {5120, 6144, 10240, 17408}`)
+// Any-Width `PTQ1_0` Tiled Matrix Worker (`K >= 128`, multiple of 128)
 // -----------------------------------------------------------------------------------------------
 
 /// Read-only POSIX `mmap` backing for `Tier L` laptop local weight tiles (zero heap copy).
@@ -215,7 +223,7 @@ impl Ptq1WeightStorage {
     }
 }
 
-/// Real `PTQ1_0` tiled matrix worker supporting all 4 Bonsai widths `K in {5120, 6144, 10240, 17408}`
+/// Real `PTQ1_0` tiled matrix worker supporting any width `K >= 128` that is a multiple of 128
 /// backed by either owned memory or zero-copy read-only `mmap` (`Tier L` laptop mode).
 #[derive(Clone, Debug)]
 pub struct Ptq1MatrixWorker {
@@ -231,12 +239,12 @@ impl Ptq1MatrixWorker {
         Self::new_with_k(m_rows, PTJ1_K as u32, n_cols)
     }
 
-    /// Construct a worker for any court-supported Bonsai width `K in {5120, 6144, 10240, 17408}`.
+    /// Construct a worker for any width `K >= 128` that is a multiple of 128.
     pub fn new_with_k(m_rows: u32, k_cols: u32, n_cols: u32) -> Result<Self, InferenceError> {
-        if m_rows == 0 || !court_width(k_cols) || n_cols == 0 || (n_cols as usize) % PTJ1_GROUP != 0
+        if m_rows == 0 || !ptq1_width(k_cols) || n_cols == 0 || (n_cols as usize) % PTJ1_GROUP != 0
         {
             return Err(InferenceError::InvalidMatrixDims(format!(
-                "require m >= 1, k in {{5120,6144,10240,17408}}, n > 0 multiple of 128; got m={m_rows} k={k_cols} n={n_cols}"
+                "require m >= 1, k >= 128 a multiple of 128, n > 0 a multiple of 128; got m={m_rows} k={k_cols} n={n_cols}"
             )));
         }
         Ok(Self {
@@ -654,7 +662,7 @@ impl StageSettledVerifier {
         o += 4;
         let n_cols = u32::from_le_bytes(src[o..o + 4].try_into().unwrap()) as usize;
         o += 4;
-        if !court_width(k_cols as u32) || n_cols == 0 || n_cols % PTJ1_GROUP != 0 {
+        if !ptq1_width(k_cols as u32) || n_cols == 0 || n_cols % PTJ1_GROUP != 0 {
             return Err(bad());
         }
         let mut seed = Zeroizing::new([0u8; 32]);
@@ -759,7 +767,7 @@ impl StageSettledVerifier {
         let weight_root: [u8; 32] = hdr[36..68].try_into().unwrap();
         let k_cols = u32::from_le_bytes(hdr[68..72].try_into().unwrap()) as usize;
         let n_cols = u32::from_le_bytes(hdr[72..76].try_into().unwrap()) as usize;
-        if !court_width(k_cols as u32) || n_cols == 0 || n_cols % PTJ1_GROUP != 0 {
+        if !ptq1_width(k_cols as u32) || n_cols == 0 || n_cols % PTJ1_GROUP != 0 {
             return Err(bad());
         }
         let r_len = n_cols * STAGE_SETTLED_PROBES;

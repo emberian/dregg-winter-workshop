@@ -8,45 +8,52 @@
 //!
 //! # Session
 //!
-//! 1. `HELLO(nonce)` -> [`QuoteEnvelope`] plus the shard's fresh X25519 and ML-KEM-768 keys; the
-//!    quoted `ephemeral_shard_pubkey` is the hash of both keys.
-//! 2. The client verifies every quote against its pinned roots, binary allowlist and vendor floor
+//! 1. `HELLO(nonce)` -> the shard's fresh X25519 and ML-KEM-768 keys followed by its vendor-native
+//!    evidence ([`Evidence`]: a Nitro `COSE_Sign1` document, an SEV-SNP report with its
+//!    `VCEK`/`ASK`/`ARK` chain, or a TDX v4 quote with its PCK chain) over
+//!    `nonce || SHA-256(QUOTE_DOMAIN || hash of both keys)`, so the quoted shard key is the hash of
+//!    both keys.
+//! 2. The client runs every piece of evidence through [`crate::tee_quote`] against its pinned
+//!    [`TrustAnchors`], the measurement allowlist and the vendor floor
 //!    ([`QuorumPolicy::verify_quorum`]) before it sends anything else to any shard.
 //! 3. `KEX(x25519 pk, ML-KEM ciphertext)`. All later frames are ChaCha20-Poly1305 sealed under
-//!    keys derived from both shared secrets and the transcript. The curve, KEM and AEAD are the
-//!    verified `libcrux` implementations. Shares and correction parts never cross the wire in the
-//!    clear: the sum of the parts together with `b*` would decrypt.
+//!    keys derived from both shared secrets and the transcript, which covers the evidence. The
+//!    curve, KEM and AEAD are the verified `libcrux` implementations. Shares and correction parts
+//!    never cross the wire in the clear: the sum of the parts together with `b*` would decrypt.
 //! 4. `PROVISION`, `LOAD_MASK`, `UNMASK`, `DROP_SESSION`.
 //!
-//! The quote is signed by a key given to `shard-serve` (`--attestation-key`), which stands where a
-//! per-vendor adapter over a native SEV-SNP / TDX / Nitro report would stand.
+//! A daemon takes its evidence from an [`EvidenceSource`]. [`PkiEvidenceSource`] signs the vendor's
+//! structure with a certificate chain given to `shard-serve`; on an enclave the platform's
+//! attestation call stands there and returns the same structure.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dark_pouw::stream_reinspire::{
     pack_bits, unpack_bits, DirectStreamSketch, KskUpload, StreamLayerParams, StreamMaskPublic,
     StreamParams, StreamPending, StreamQuery, StreamResponse, StreamSession, Q_STREAM,
 };
 use dark_pouw::xof::Digest;
-use ed25519_dalek::{Signer, SigningKey};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::binwire::DrgBinFrame;
+use crate::binwire::{DrgBinFrame, FRAME_HEADER_LEN};
 use crate::enclave_quorum::{
-    sha384, split_secret, tau_minus_one, QuorumError, QuorumPolicy, QuoteEnvelope, TeeVendor,
+    sha384, shard_report_data, split_secret, tau_minus_one, QuorumError, QuorumPolicy, ShardQuote,
     RING_N,
 };
 use crate::inference::stream_mask_digest;
 use crate::ntt_q;
+use crate::tee_quote::synthetic::{self, Pki};
+use crate::tee_quote::{verify_chain, Evidence, TeeVendor, TrustAnchors, VerifyTime};
 
 pub const QUORUM_MAGIC: [u8; 8] = *b"DRGQRM01";
 const KEM_BIND_DOMAIN: &[u8] = b"DRGQUORUM/KEM/v1";
@@ -68,7 +75,8 @@ const MAX_SESSIONS: usize = 64;
 const MAX_SHARD_CONNS: usize = 64;
 const MLKEM_EK: usize = 1184;
 const MLKEM_CT: usize = 1088;
-const QUOTE_REPLY_LEN: usize = 1 + 48 + 32 + 32 + 64 + 32 + MLKEM_EK;
+/// The largest evidence part accepted on the wire. Real documents and quotes are a few KiB.
+const MAX_EVIDENCE_PART: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum QuorumNetError {
@@ -76,6 +84,8 @@ pub enum QuorumNetError {
     Io(#[from] std::io::Error),
     #[error("quorum policy: {0}")]
     Policy(#[from] QuorumError),
+    #[error("evidence: {0}")]
+    Evidence(String),
     #[error("shard protocol: {0}")]
     Protocol(String),
     #[error("shard refused: {0}")]
@@ -88,6 +98,124 @@ pub enum QuorumNetError {
 
 fn protocol(m: impl Into<String>) -> QuorumNetError {
     QuorumNetError::Protocol(m.into())
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Evidence on the wire
+// ---------------------------------------------------------------------------------------------
+
+/// The vendor tag, then each part with a little-endian `u32` length.
+fn encode_evidence(e: &Evidence, out: &mut Vec<u8>) {
+    let part = |out: &mut Vec<u8>, b: &[u8]| {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    };
+    match e {
+        Evidence::Nitro(doc) => {
+            out.push(TeeVendor::AwsNitro as u8);
+            part(out, doc);
+        }
+        Evidence::SevSnp { report, vcek, ask, ark } => {
+            out.push(TeeVendor::AmdSevSnp as u8);
+            for p in [report, vcek, ask, ark] {
+                part(out, p);
+            }
+        }
+        Evidence::Tdx(q) => {
+            out.push(TeeVendor::IntelTdx as u8);
+            part(out, q);
+        }
+    }
+}
+
+fn take_part(src: &mut &[u8]) -> Result<Vec<u8>, QuorumNetError> {
+    let n = take_u32(src)? as usize;
+    if n > MAX_EVIDENCE_PART {
+        return Err(protocol("evidence part too large"));
+    }
+    Ok(take(src, n)?.to_vec())
+}
+
+fn decode_evidence(src: &mut &[u8]) -> Result<Evidence, QuorumNetError> {
+    Ok(match take(src, 1)?[0] {
+        1 => Evidence::SevSnp { report: take_part(src)?, vcek: take_part(src)?, ask: take_part(src)?, ark: take_part(src)? },
+        2 => Evidence::Tdx(take_part(src)?),
+        3 => Evidence::Nitro(take_part(src)?),
+        _ => return Err(protocol("unknown vendor tag")),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Evidence sources
+// ---------------------------------------------------------------------------------------------
+
+/// Where a shard daemon's evidence comes from: the vendor's native structure over the report data
+/// a client asked for, dated `now_unix`.
+pub trait EvidenceSource: Send + Sync {
+    fn vendor(&self) -> TeeVendor;
+    fn attest(&self, report_data: [u8; 64], now_unix: i64) -> Result<Evidence, String>;
+}
+
+/// Evidence signed by the leaf of a supplied certificate chain ([`Pki`]) and asserting a fixed
+/// measurement. The client's verifier treats it exactly as an enclave's; the trust in it is the
+/// trust in the chain's root, so this is what tests present under roots they pin themselves.
+pub struct PkiEvidenceSource {
+    vendor: TeeVendor,
+    pki: Pki,
+    measurement: [u8; 48],
+}
+
+impl PkiEvidenceSource {
+    /// The chain must link `leaf -> int -> root`, be valid at `now_unix`, and the leaf key must be
+    /// the curve the vendor's evidence format signs with.
+    pub fn new(vendor: TeeVendor, pki: Pki, measurement: [u8; 48], now_unix: i64) -> Result<Self, String> {
+        synthetic::check_key(vendor, &pki.leaf_key)?;
+        verify_chain(&[&pki.leaf, &pki.int, &pki.root], std::slice::from_ref(&pki.root), now_unix)
+            .map_err(|e| format!("PKI is not a chain: {e}"))?;
+        Ok(Self { vendor, pki, measurement })
+    }
+
+    /// Read the chain from the four files [`Pki::write_dir`] writes.
+    pub fn load(vendor: TeeVendor, dir: &Path, measurement: [u8; 48], now_unix: i64) -> Result<Self, String> {
+        Self::new(vendor, Pki::read_dir(dir)?, measurement, now_unix)
+    }
+
+    pub fn vendor(&self) -> TeeVendor {
+        self.vendor
+    }
+
+    pub fn measurement(&self) -> [u8; 48] {
+        self.measurement
+    }
+
+    /// SHA-256 of the chain's root certificate.
+    pub fn root_digest(&self) -> [u8; 32] {
+        self.pki.root_digest()
+    }
+
+    /// Evidence over an explicit report data and measurement rather than the configured ones.
+    pub fn attest_over(&self, report_data: [u8; 64], measurement: [u8; 48], now_unix: i64) -> Result<Evidence, String> {
+        synthetic::evidence(self.vendor, &self.pki, measurement, report_data, now_unix)
+    }
+}
+
+impl EvidenceSource for PkiEvidenceSource {
+    fn vendor(&self) -> TeeVendor {
+        self.vendor
+    }
+
+    fn attest(&self, report_data: [u8; 64], now_unix: i64) -> Result<Evidence, String> {
+        self.attest_over(report_data, self.measurement, now_unix)
+    }
+}
+
+/// SHA-384 of the running executable: the measurement a daemon claims unless told otherwise.
+pub fn own_binary_sha384() -> Result<[u8; 48], QuorumNetError> {
+    Ok(sha384(&std::fs::read(std::env::current_exe()?)?))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -230,17 +358,21 @@ fn unpack_q(bytes: &[u8], count: usize) -> Result<Vec<u64>, QuorumNetError> {
 // Shard daemon
 // ---------------------------------------------------------------------------------------------
 
-/// What one shard daemon needs. It takes no weights.
+/// What one shard daemon needs: its evidence. It takes no weights.
 pub struct ShardConfig {
-    pub vendor: TeeVendor,
-    /// Signs this shard's quotes in the place of the vendor adapter.
-    pub attestation_key: SigningKey,
-    pub binary_sha384: [u8; 48],
+    pub evidence: Box<dyn EvidenceSource>,
 }
 
-/// SHA-384 of the running executable.
-pub fn own_binary_sha384() -> Result<[u8; 48], QuorumNetError> {
-    Ok(sha384(&std::fs::read(std::env::current_exe()?)?))
+/// What a daemon has done. [`ShardStats::bytes_after_hello`] is everything a client sent after
+/// the daemon answered `HELLO`: a client that refuses the evidence sends none of it.
+#[derive(Default)]
+pub struct ShardStats {
+    /// `UNMASK` requests answered.
+    pub unmasks_served: AtomicU64,
+    /// `PROVISION` requests accepted, over every connection.
+    pub sessions_provisioned: AtomicU64,
+    /// Frame bytes read after the `HELLO` reply was written.
+    pub bytes_after_hello: AtomicU64,
 }
 
 struct MaskNtt {
@@ -267,7 +399,7 @@ struct ShardConnState {
 }
 
 impl ShardConnState {
-    fn handle(&mut self, op: u8, mut body: &[u8], served: &AtomicU64) -> Result<Vec<u8>, QuorumNetError> {
+    fn handle(&mut self, op: u8, mut body: &[u8], stats: &ShardStats) -> Result<Vec<u8>, QuorumNetError> {
         match op {
             OP_PROVISION => {
                 let id = take_u32(&mut body)?;
@@ -282,6 +414,7 @@ impl ShardConnState {
                     .collect();
                 flat.zeroize();
                 self.sessions.insert(id, shares);
+                stats.sessions_provisioned.fetch_add(1, Ordering::Relaxed);
                 Ok(Vec::new())
             }
             OP_LOAD_MASK => {
@@ -306,7 +439,7 @@ impl ShardConnState {
                         d.extend(ntt_q::dot2_inverse(a1, &sh.s, a2, &sh.s_conj));
                     }
                 }
-                served.fetch_add(1, Ordering::Relaxed);
+                stats.unmasks_served.fetch_add(1, Ordering::Relaxed);
                 Ok(pack_bits(&d, 54))
             }
             OP_DROP_SESSION => {
@@ -319,7 +452,7 @@ impl ShardConnState {
     }
 }
 
-fn serve_shard_connection(cfg: &ShardConfig, mut stream: TcpStream, served: &AtomicU64) -> Result<(), QuorumNetError> {
+fn serve_shard_connection(cfg: &ShardConfig, mut stream: TcpStream, stats: &ShardStats) -> Result<(), QuorumNetError> {
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(900)))?;
@@ -336,28 +469,29 @@ fn serve_shard_connection(cfg: &ShardConfig, mut stream: TcpStream, served: &Ato
     if hello.op != OP_HELLO || hello.payload.len() != 32 {
         return Err(protocol("expected HELLO"));
     }
+    let nonce: [u8; 32] = hello.payload[..].try_into().expect("32");
     let (x_sk, x_pk) = x25519_keypair();
     let kem = libcrux_ml_kem::mlkem768::generate_key_pair(random::<64>());
-    let mut quote = QuoteEnvelope {
-        vendor: cfg.vendor,
-        verified_binary_sha384: cfg.binary_sha384,
-        ephemeral_shard_pubkey: kem_binding(&x_pk, kem.pk()),
-        nonce: hello.payload[..].try_into().expect("32"),
-        vendor_signature: [0; 64],
-    };
-    quote.vendor_signature = cfg.attestation_key.sign(&quote.message()).to_bytes();
-    let mut reply = Vec::with_capacity(QUOTE_REPLY_LEN);
-    reply.push(quote.vendor as u8);
-    reply.extend_from_slice(&quote.verified_binary_sha384);
-    reply.extend_from_slice(&quote.ephemeral_shard_pubkey);
-    reply.extend_from_slice(&quote.nonce);
-    reply.extend_from_slice(&quote.vendor_signature);
+    let evidence = cfg
+        .evidence
+        .attest(shard_report_data(&nonce, &kem_binding(&x_pk, kem.pk())), unix_now())
+        .map_err(QuorumNetError::Evidence)?;
+    let mut reply = Vec::with_capacity(32 + MLKEM_EK + 1 + 8 + 1184);
     reply.extend_from_slice(&x_pk);
     reply.extend_from_slice(kem.pk());
+    encode_evidence(&evidence, &mut reply);
     DrgBinFrame::response(hello.stream_id, OP_HELLO, 0, 0, reply.clone()).write_to(&mut writer)?;
 
-    let Some(kex) = DrgBinFrame::read_from(&mut reader)? else {
-        return Ok(()); // the client refused the quorum
+    let read_after_hello = |reader: &mut BufReader<TcpStream>| -> Result<Option<DrgBinFrame>, QuorumNetError> {
+        let f = DrgBinFrame::read_from(reader)?;
+        if let Some(f) = &f {
+            stats.bytes_after_hello.fetch_add((FRAME_HEADER_LEN + f.payload.len()) as u64, Ordering::Relaxed);
+        }
+        Ok(f)
+    };
+
+    let Some(kex) = read_after_hello(&mut reader)? else {
+        return Ok(()); // the client refused the evidence
     };
     if kex.op != OP_KEX || kex.payload.len() != 32 + MLKEM_CT {
         return Err(protocol("expected KEX"));
@@ -372,9 +506,9 @@ fn serve_shard_connection(cfg: &ShardConfig, mut stream: TcpStream, served: &Ato
     tx.seal(kex.stream_id, OP_KEX | OP_REPLY, b"ok")?.write_to(&mut writer)?;
 
     let mut state = ShardConnState::default();
-    while let Some(frame) = DrgBinFrame::read_from(&mut reader)? {
+    while let Some(frame) = read_after_hello(&mut reader)? {
         let body = rx.open(&frame)?;
-        let out = match state.handle(frame.op, &body, served) {
+        let out = match state.handle(frame.op, &body, stats) {
             Ok(payload) => tx.seal(frame.stream_id, frame.op | OP_REPLY, &payload)?,
             Err(e) => tx.seal(frame.stream_id, OP_FAIL, e.to_string().as_bytes())?,
         };
@@ -386,7 +520,7 @@ fn serve_shard_connection(cfg: &ShardConfig, mut stream: TcpStream, served: &Ato
 pub struct ShardServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    served: Arc<AtomicU64>,
+    stats: Arc<ShardStats>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -396,8 +530,8 @@ impl ShardServer {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let served = Arc::new(AtomicU64::new(0));
-        let (stop2, served2, cfg) = (stop.clone(), served.clone(), Arc::new(cfg));
+        let stats = Arc::new(ShardStats::default());
+        let (stop2, stats2, cfg) = (stop.clone(), stats.clone(), Arc::new(cfg));
         let active = Arc::new(AtomicUsize::new(0));
         let handle = thread::spawn(move || {
             while !stop2.load(Ordering::Relaxed) {
@@ -407,9 +541,9 @@ impl ShardServer {
                             active.fetch_sub(1, Ordering::SeqCst);
                             continue;
                         }
-                        let (cfg, active, served) = (cfg.clone(), active.clone(), served2.clone());
+                        let (cfg, active, stats) = (cfg.clone(), active.clone(), stats2.clone());
                         thread::spawn(move || {
-                            if let Err(e) = serve_shard_connection(&cfg, stream, &served) {
+                            if let Err(e) = serve_shard_connection(&cfg, stream, &stats) {
                                 eprintln!("shard: connection {peer}: {e}");
                             }
                             active.fetch_sub(1, Ordering::SeqCst);
@@ -422,15 +556,15 @@ impl ShardServer {
                 }
             }
         });
-        Ok(Self { addr, stop, served, handle: Some(handle) })
+        Ok(Self { addr, stop, stats, handle: Some(handle) })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
-    pub fn unmasks_served(&self) -> u64 {
-        self.served.load(Ordering::Relaxed)
+    pub fn stats(&self) -> Arc<ShardStats> {
+        self.stats.clone()
     }
 }
 
@@ -507,12 +641,14 @@ pub struct ShardEndpoint {
     pub addr: String,
 }
 
-/// What the client pins.
+/// What the client pins: vendor roots, approved measurements, the vendor floor, and the clock the
+/// evidence is verified at.
 #[derive(Clone, Debug)]
 pub struct QuorumPins {
-    pub vendor_roots: BTreeMap<TeeVendor, [u8; 32]>,
+    pub anchors: TrustAnchors,
     pub allowed_binaries: BTreeSet<[u8; 48]>,
     pub min_distinct_vendors: usize,
+    pub time: VerifyTime,
 }
 
 pub struct QuorumClient {
@@ -527,13 +663,16 @@ pub struct QuorumClient {
 }
 
 impl QuorumClient {
-    /// Attest every shard, check the quorum, and only then open the sealed channels.
+    /// Collect every shard's keys and evidence, verify all of it against the pins, check the
+    /// quorum, and only then open the sealed channels. Nothing but `HELLO` is sent before every
+    /// shard has passed.
     pub fn connect(endpoints: &[ShardEndpoint], pins: &QuorumPins) -> Result<Self, QuorumNetError> {
         let policy = QuorumPolicy {
-            vendor_roots: pins.vendor_roots.clone(),
+            anchors: pins.anchors.clone(),
             allowed_binaries: pins.allowed_binaries.clone(),
             min_distinct_vendors: pins.min_distinct_vendors,
             session_nonce: random(),
+            time: pins.time,
         };
         let mut pending = Vec::with_capacity(endpoints.len());
         let mut quotes = Vec::with_capacity(endpoints.len());
@@ -548,31 +687,22 @@ impl QuorumClient {
             DrgBinFrame { stream_id: 0, op: OP_HELLO, flags: 0, matrix_idx: 0, payload: policy.session_nonce.to_vec() }
                 .write_to(&mut writer)?;
             let reply = read_frame(&mut reader)?;
-            if reply.op != (OP_HELLO | OP_REPLY) || reply.payload.len() != QUOTE_REPLY_LEN {
+            if reply.op != (OP_HELLO | OP_REPLY) || reply.payload.len() < 32 + MLKEM_EK + 1 {
                 return Err(protocol(format!("{}: malformed quote reply", ep.addr)));
             }
             let mut b = &reply.payload[..];
-            let vendor = match take(&mut b, 1)?[0] {
-                1 => TeeVendor::AmdSevSnp,
-                2 => TeeVendor::IntelTdx,
-                3 => TeeVendor::AwsNitro,
-                _ => return Err(protocol("unknown vendor tag")),
-            };
-            let quote = QuoteEnvelope {
-                vendor,
-                verified_binary_sha384: take(&mut b, 48)?.try_into().expect("48"),
-                ephemeral_shard_pubkey: take(&mut b, 32)?.try_into().expect("32"),
-                nonce: take(&mut b, 32)?.try_into().expect("32"),
-                vendor_signature: take(&mut b, 64)?.try_into().expect("64"),
-            };
             let x_pk: [u8; 32] = take(&mut b, 32)?.try_into().expect("32");
             let ek: [u8; MLKEM_EK] = take(&mut b, MLKEM_EK)?.try_into().expect("ek");
+            let evidence = decode_evidence(&mut b)?;
+            if !b.is_empty() {
+                return Err(protocol(format!("{}: trailing bytes after the evidence", ep.addr)));
+            }
+            let vendor = evidence.vendor();
             if vendor != ep.vendor {
                 return Err(protocol(format!("{}: quoted {vendor:?}, expected {:?}", ep.addr, ep.vendor)));
             }
-            if quote.ephemeral_shard_pubkey != kem_binding(&x_pk, &ek) {
-                return Err(protocol(format!("{}: keys are not the quoted keys", ep.addr)));
-            }
+            // The shard key is the hash of both keys; the policy checks the evidence binds it.
+            let quote = ShardQuote { ephemeral_shard_pubkey: kem_binding(&x_pk, &ek), evidence };
             quotes.push(quote);
             pending.push((vendor, reader, writer, x_pk, ek, reply.payload));
         }
@@ -760,5 +890,214 @@ impl QuorumClient {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enclave_quorum::seeded_words;
+    use crate::http_node::STREAM_CRS;
+    use crate::tee_quote::synthetic::rig::Rig;
+    use crate::tee_quote::verify_evidence;
+    use dark_pouw::stream_reinspire::StreamReinsPireProfile;
+
+    const REAL_NITRO: &[u8] = include_bytes!("../tests/data/nitro_attestation_doc.bin");
+    const REAL_TDX: &[u8] = include_bytes!("../tests/data/tdx_v4_quote.bin");
+    const VENDORS: [TeeVendor; 3] = [TeeVendor::AmdSevSnp, TeeVendor::IntelTdx, TeeVendor::AwsNitro];
+
+    fn sources(rig: &Rig, measurement: [u8; 48]) -> Vec<Box<dyn EvidenceSource>> {
+        VENDORS
+            .iter()
+            .map(|&v| Box::new(PkiEvidenceSource::new(v, rig.pki(v).clone(), measurement, unix_now()).unwrap()) as Box<dyn EvidenceSource>)
+            .collect()
+    }
+
+    fn serve(sources: Vec<Box<dyn EvidenceSource>>) -> Vec<(ShardServer, ShardEndpoint)> {
+        sources
+            .into_iter()
+            .map(|e| {
+                let vendor = e.vendor();
+                let server = ShardServer::start("127.0.0.1:0", ShardConfig { evidence: e }).unwrap();
+                let endpoint = ShardEndpoint { vendor, addr: server.local_addr().to_string() };
+                (server, endpoint)
+            })
+            .collect()
+    }
+
+    fn pins(rig: &Rig, measurement: [u8; 48]) -> QuorumPins {
+        QuorumPins {
+            anchors: rig.anchors(),
+            allowed_binaries: BTreeSet::from([measurement]),
+            min_distinct_vendors: 3,
+            time: VerifyTime::at(unix_now()),
+        }
+    }
+
+    fn poly(seed: u8) -> Vec<u64> {
+        let mut next = seeded_words(&[seed]);
+        (0..RING_N)
+            .map(|_| loop {
+                let v = next() & ((1u64 << 54) - 1);
+                if v < Q_STREAM {
+                    break v;
+                }
+            })
+            .collect()
+    }
+
+    fn policy(e: QuorumNetError) -> QuorumError {
+        match e {
+            QuorumNetError::Policy(q) => q,
+            other => panic!("expected a policy error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evidence_codec_round_trips_every_vendor_and_the_real_fixtures() {
+        let rig = Rig::new();
+        for v in VENDORS {
+            let ev = rig.evidence(v, rig.binary, shard_report_data(&rig.nonce, &[3; 32]));
+            let mut buf = Vec::new();
+            encode_evidence(&ev, &mut buf);
+            let mut b = &buf[..];
+            assert_eq!(decode_evidence(&mut b).unwrap(), ev, "{v:?}");
+            assert!(b.is_empty());
+        }
+        for (ev, vendor) in [(Evidence::Nitro(REAL_NITRO.to_vec()), TeeVendor::AwsNitro), (Evidence::Tdx(REAL_TDX.to_vec()), TeeVendor::IntelTdx)] {
+            let mut buf = Vec::new();
+            encode_evidence(&ev, &mut buf);
+            let mut b = &buf[..];
+            assert_eq!(decode_evidence(&mut b).unwrap().vendor(), vendor);
+            assert!(b.is_empty());
+        }
+        assert!(matches!(decode_evidence(&mut &[][..]), Err(QuorumNetError::Protocol(_))));
+        assert!(matches!(decode_evidence(&mut &[9u8][..]), Err(QuorumNetError::Protocol(_))));
+        assert!(matches!(decode_evidence(&mut &[3u8, 0, 0, 1, 0][..]), Err(QuorumNetError::Protocol(_))), "oversized part length");
+        assert!(matches!(decode_evidence(&mut &[1u8, 4, 0, 0, 0, 0, 0][..]), Err(QuorumNetError::Protocol(_))), "truncated part");
+    }
+
+    #[test]
+    fn pki_evidence_source_refuses_a_broken_chain_and_a_wrong_curve_key() {
+        let rig = Rig::new();
+        let now = unix_now();
+        let err = PkiEvidenceSource::new(TeeVendor::IntelTdx, rig.nitro.clone(), rig.binary, now).err().unwrap();
+        assert!(err.contains("P-256"), "{err}");
+        let mixed = Pki {
+            root: rig.snp.root.clone(),
+            int: rig.snp.int.clone(),
+            leaf: rig.nitro.leaf.clone(),
+            leaf_key: rig.nitro.leaf_key.clone(),
+        };
+        let err = PkiEvidenceSource::new(TeeVendor::AwsNitro, mixed, rig.binary, now).err().unwrap();
+        assert!(err.contains("not a chain"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("snp");
+        let pki = synthetic::vendor_pki(TeeVendor::AmdSevSnp, "dir");
+        pki.write_dir(&at).unwrap();
+        assert_eq!(Pki::read_dir(&at).unwrap(), pki);
+        let src = PkiEvidenceSource::load(TeeVendor::AmdSevSnp, &at, rig.binary, now).unwrap();
+        assert_eq!(src.root_digest(), pki.root_digest());
+        let ev = src.attest(shard_report_data(&rig.nonce, &[1; 32]), now).unwrap();
+        let anchors = TrustAnchors { amd_ark: vec![pki.root.clone()], ..Default::default() };
+        let a = verify_evidence(&ev, &anchors, VerifyTime::at(now)).unwrap();
+        assert_eq!((a.vendor, a.measurement, a.report_data.as_slice()), (TeeVendor::AmdSevSnp, rig.binary, &shard_report_data(&rig.nonce, &[1; 32])[..]));
+    }
+
+    #[test]
+    fn three_in_process_shards_attest_provision_and_unmask() {
+        let rig = Rig::new();
+        let servers = serve(sources(&rig, rig.binary));
+        let endpoints: Vec<ShardEndpoint> = servers.iter().map(|(_, ep)| ep.clone()).collect();
+        let mut client = QuorumClient::connect(&endpoints, &pins(&rig, rig.binary)).unwrap();
+        assert_eq!(client.vendors, VENDORS.into_iter().collect());
+        for (s, _) in &servers {
+            let st = s.stats();
+            assert!(st.bytes_after_hello.load(Ordering::Relaxed) > 0, "the KEX frame is counted");
+            assert_eq!(st.sessions_provisioned.load(Ordering::Relaxed), 0);
+        }
+        let session = client.new_session(&StreamReinsPireProfile::Everyday80.params(), &STREAM_CRS, 2).unwrap();
+        for (s, _) in &servers {
+            assert_eq!(s.stats().sessions_provisioned.load(Ordering::Relaxed), 1, "every shard got its share");
+        }
+        let mask = StreamMaskPublic { a1: vec![poly(1)], a2: vec![poly(2)] };
+        let d = client.unmask(&session, &[7; 32], &mask).unwrap();
+        assert_eq!(d.len(), 2 * RING_N);
+        assert!(d.iter().all(|&x| x < Q_STREAM));
+        assert!(d.iter().any(|&x| x != 0));
+        for (s, _) in &servers {
+            assert_eq!(s.stats().unmasks_served.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(client.unmask_rounds, 1);
+        client.close_session(session).unwrap();
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Fault {
+        UnpinnedRoot,
+        StaleNonce,
+        WrongMeasurement,
+    }
+
+    /// A good source made to present one wrong thing, signed properly so only the targeted check
+    /// can refuse it.
+    struct Faulted {
+        inner: PkiEvidenceSource,
+        fault: Fault,
+    }
+
+    impl EvidenceSource for Faulted {
+        fn vendor(&self) -> TeeVendor {
+            self.inner.vendor()
+        }
+
+        fn attest(&self, report_data: [u8; 64], now_unix: i64) -> Result<Evidence, String> {
+            match self.fault {
+                Fault::UnpinnedRoot => self.inner.attest_over(report_data, self.inner.measurement(), now_unix),
+                Fault::StaleNonce => {
+                    let mut rd = report_data;
+                    rd[..32].fill(0);
+                    self.inner.attest_over(rd, self.inner.measurement(), now_unix)
+                }
+                Fault::WrongMeasurement => self.inner.attest_over(report_data, sha384(b"patched build"), now_unix),
+            }
+        }
+    }
+
+    #[test]
+    fn bad_evidence_is_refused_before_any_byte_reaches_the_shards() {
+        let expected = |fault: Fault, v: TeeVendor| match fault {
+            Fault::UnpinnedRoot => {
+                QuorumError::Evidence { vendor: v, reason: "chain does not end at a pinned root".into() }
+            }
+            Fault::StaleNonce => QuorumError::StaleNonce,
+            Fault::WrongMeasurement => QuorumError::UnpinnedMeasurement,
+        };
+        for bad in VENDORS {
+            for fault in [Fault::UnpinnedRoot, Fault::StaleNonce, Fault::WrongMeasurement] {
+                let rig = Rig::new();
+                let now = unix_now();
+                let mut srcs = sources(&rig, rig.binary);
+                let inner = match fault {
+                    Fault::UnpinnedRoot => {
+                        PkiEvidenceSource::new(bad, synthetic::vendor_pki(bad, "foreign"), rig.binary, now).unwrap()
+                    }
+                    _ => PkiEvidenceSource::new(bad, rig.pki(bad).clone(), rig.binary, now).unwrap(),
+                };
+                let i = VENDORS.iter().position(|&v| v == bad).unwrap();
+                srcs[i] = Box::new(Faulted { inner, fault });
+                let servers = serve(srcs);
+                let endpoints: Vec<ShardEndpoint> = servers.iter().map(|(_, ep)| ep.clone()).collect();
+                let err = QuorumClient::connect(&endpoints, &pins(&rig, rig.binary)).err().expect("the quorum must be refused");
+                assert_eq!(policy(err), expected(fault, bad), "{bad:?} {fault:?}");
+                for (s, ep) in &servers {
+                    let st = s.stats();
+                    assert_eq!(st.bytes_after_hello.load(Ordering::Relaxed), 0, "{bad:?} {fault:?}: a byte reached the {:?} shard after HELLO", ep.vendor);
+                    assert_eq!(st.sessions_provisioned.load(Ordering::Relaxed), 0, "{bad:?} {fault:?}: a session was established with the {:?} shard", ep.vendor);
+                    assert_eq!(st.unmasks_served.load(Ordering::Relaxed), 0);
+                }
+            }
+        }
     }
 }
