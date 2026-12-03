@@ -88,6 +88,7 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
         return Err(ProgramError::InvalidAccountOwner);
     }
     // Initialization requires the state keypair. Its signature also authorizes rent recovery.
+    // A channel-dispute PTJ1 case cannot be closed until its owning DisputeRecord PDA is closed.
     if *tag == 5 {
         let (recipient, source_accounts) = rest.split_first_mut().ok_or(BAD)?;
         {
@@ -99,15 +100,7 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
                 let [source] = source_accounts else {
                     return Err(BAD);
                 };
-                if source.address().as_ref() != &data[166..198] {
-                    return Err(BAD);
-                }
-                let job = source.try_borrow()?;
-                // The case key precedes the opener, deadline and slash mask.
-                if !job.is_empty()
-                    && (!matches!(job.get(..8), Some(b"DRGJOB02" | b"DRGJOB03"))
-                        || job.len() < 1741
-                        || &job[1669..1701] == state.address().as_ref())
+                if source.address().as_ref() != &data[166..198] || !source.try_borrow()?.is_empty()
                 {
                     return Err(BAD);
                 }
@@ -154,8 +147,8 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
             }
             Ok(())
         }
-        // The escrow job PDA authenticates the response already attested on chain.
-        (6, [job]) if matches!(args.len(), 136 | 140) && signer && job.is_signer() => {
+        // The DisputeRecord PDA authenticates the response already committed via DRGCHN01.
+        (6, [source]) if matches!(args.len(), 136 | 140) && signer && source.is_signer() => {
             let n = u32le(&args[32..36]) as usize;
             if n == 0 || n % GROUP != 0 || n > COL_DISPUTE_MAX_N || u32le(&args[36..40]) == 0 {
                 return Err(BAD);
@@ -175,7 +168,7 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
             }
             dst[108..140].copy_from_slice(&args[104..136]);
             dst[140] = 1;
-            dst[166..198].copy_from_slice(job.address().as_ref());
+            dst[166..198].copy_from_slice(source.address().as_ref());
             Ok(())
         }
         (1, [claimant]) if args.len() == 32 => {

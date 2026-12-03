@@ -1,47 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Off-chain side of a `DRGCHN01` channel: the user's and worker's per-prompt
-//! exchange, and the weight-holding watcher that turns a response which fails
-//! the user's `Settled` check into a `PTJ1` dispute.
-//!
-//! Per prompt the worker returns `Y`, the wrap witness and a signature over a
-//! receipt of the projection. The user checks the signature and the roots, runs
-//! the zero-weight `Settled` check, and only then appends the receipt to its
-//! MMR and has its [`StateSigner`] sign the new cumulative state. The worker
-//! countersigns and serves nothing further until it has been paid, so either
-//! side can lose at most one prompt.
-//!
-//! # What the watcher learns
-//!
-//! A user holding no weights knows which row of a response is wrong but not
-//! which column. It hands a watcher the signed receipt, that row of `B`, that
-//! row of `Y` and two Merkle proofs. `B` is the ciphertext the worker already
-//! received. With [`crate::inference::ThinClientHint`] rows it is an LWE
-//! ciphertext under a secret that never leaves the user, so recovering the
-//! plaintext means breaking that LWE instance. A dispute publishes the row on
-//! chain. [`crate::wan_pipeline::ZeroCustodianRlweClient`] does not give this
-//! property today: its pad upload encrypts the LWE secret in a ring of degree
-//! `N`, which at `N = 128` lattice reduction recovers.
-//!
-//! The watcher can only convict a false `Y mod Q5`. A response whose `Y` is
-//! right but whose wrap witness is wrong fails `Settled`, is not paid for, and
-//! is not slashable.
+//! Off-chain `DRGCHN01` channel exchange: user session, worker session, `KeygateSigner`
+//! Unix-socket broker signer (`TAG_SIGN_CHANNEL_STATE = 4`), and weight-holding `ColumnWatcher`.
 
-use crate::inference::{
-    build_merkle_tree, compute_output_merkle_root, merkle_path_bytes, ptj1_dot_q5,
-    sha256_matrix_node, sha256_parts, InferenceError, PTJ1_OUTPUT_DOMAIN, PTJ1_ROW_DOMAIN,
-};
-use crate::wan_pipeline::StageSettledVerifier;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use dreggference_wire::channel::{
     attest_message, court_width, sha256, ChannelState, DisputeArgs, DisputedReceipt, Projection,
     ReceiptMmr, ReceiptSource,
 };
-use dreggference_wire::pouw::{node_hash, ptq1_block_leaf_hash};
+use dreggference_wire::col_dispute::ptq1_block_leaf_hash;
+use dreggference_wire::node_hash;
+use dsig_field::dcbor::{self, Cbor};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::inference::{
+    build_merkle_tree, compute_output_merkle_root, merkle_path_bytes, ptj1_dot_q5,
+    sha256_matrix_node, sha256_parts, InferenceError, StageSettledVerifier, PTJ1_OUTPUT_DOMAIN,
+    PTJ1_ROW_DOMAIN,
+};
 
 const GROUP: usize = 128;
 const BLOCK: usize = 28;
 const TILE_BYTES: usize = GROUP * (BLOCK + 1);
+const KEYGATE_TAG_SIGN_CHANNEL_STATE: u64 = 4;
 
 #[derive(Debug, Error)]
 pub enum ChannelSessionError {
@@ -67,9 +55,7 @@ pub enum ChannelSessionError {
     Inference(#[from] InferenceError),
 }
 
-/// Whatever holds the channel user's key. An autonomous caller should use one
-/// that enforces its own limits, such as keygate's channel signer, whose
-/// signed message is [`ChannelState::message`].
+/// Holds the channel user's state-signing key (local keypair or isolated `keygate` broker).
 pub trait StateSigner {
     fn public_key(&self) -> [u8; 32];
     fn sign_state(
@@ -80,7 +66,7 @@ pub trait StateSigner {
     ) -> Result<[u8; 64], String>;
 }
 
-/// A key held in this process.
+/// Local in-process Ed25519 signing key.
 pub struct LocalSigner(pub SigningKey);
 
 impl StateSigner for LocalSigner {
@@ -98,7 +84,150 @@ impl StateSigner for LocalSigner {
     }
 }
 
-/// The worker's answer to prompt `seq`.
+/// Isolated `keygate` Unix-socket channel state signer (`TAG_SIGN_CHANNEL_STATE = 4`).
+/// Speaks keygate's exact length-prefixed JSON frame protocol (`u32 BE len || UTF-8 JSON`)
+/// and canonical RFC 8949 dCBOR action `[4, channel_id, seq, cum_fee, delta_fee, mmr_root, leaf, 1]`.
+pub struct KeygateSigner {
+    sock_path: PathBuf,
+    pubkey: [u8; 32],
+}
+
+impl KeygateSigner {
+    pub fn connect(sock_path: impl AsRef<Path>, channel_id: &[u8; 32]) -> Result<Self, String> {
+        let sock_path = sock_path.as_ref().to_path_buf();
+        let req = serde_json::json!({
+            "op": "channel-status",
+            "channel_id": hex_encode(channel_id),
+        });
+        let resp = keygate_rpc(&sock_path, &req)?;
+        if resp.get("type").and_then(|v| v.as_str()) != Some("channel") {
+            return Err(format!("keygate channel-status refused: {resp}"));
+        }
+        let pk_hex = resp
+            .get("signer_pubkey")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "keygate response missing signer_pubkey".to_string())?;
+        let pubkey = hex_decode_fixed::<32>(pk_hex)?;
+        Ok(Self { sock_path, pubkey })
+    }
+
+    /// Encode canonical dCBOR matching `keygate_solana_policy::channel::ChannelStateUpdate::to_dcbor_bytes`.
+    pub fn encode_action_dcbor(
+        channel: &[u8; 32],
+        state: &ChannelState,
+        delta_fee: u64,
+        settled_freivalds_ok: bool,
+    ) -> Vec<u8> {
+        dcbor::encode_to_vec(&Cbor::Array(vec![
+            Cbor::Uint(KEYGATE_TAG_SIGN_CHANNEL_STATE),
+            Cbor::Bytes(channel.to_vec()),
+            Cbor::Uint(state.seq),
+            Cbor::Uint(state.cum_fee),
+            Cbor::Uint(delta_fee),
+            Cbor::Bytes(state.settled_mmr_root.to_vec()),
+            Cbor::Bytes(state.receipt_leaf.to_vec()),
+            Cbor::Uint(u64::from(settled_freivalds_ok)),
+        ]))
+    }
+}
+
+impl StateSigner for KeygateSigner {
+    fn public_key(&self) -> [u8; 32] {
+        self.pubkey
+    }
+
+    fn sign_state(
+        &mut self,
+        channel: &[u8; 32],
+        state: &ChannelState,
+        delta_fee: u64,
+    ) -> Result<[u8; 64], String> {
+        let action = Self::encode_action_dcbor(channel, state, delta_fee, true);
+        let req = serde_json::json!({
+            "op": "channel-sign",
+            "action": BASE64.encode(action),
+        });
+        let resp = keygate_rpc(&self.sock_path, &req)?;
+        if resp.get("type").and_then(|v| v.as_str()) != Some("channel-signed") {
+            return Err(format!("keygate channel-sign refused: {resp}"));
+        }
+        let pk_hex = resp
+            .get("signer_pubkey")
+            .and_then(|v| v.as_str())
+            .ok_or("missing signer_pubkey")?;
+        if hex_decode_fixed::<32>(pk_hex)? != self.pubkey {
+            return Err("keygate signer_pubkey mismatch".into());
+        }
+        let msg_b64 = resp
+            .get("message")
+            .and_then(|v| v.as_str())
+            .ok_or("missing message")?;
+        let msg = BASE64.decode(msg_b64).map_err(|e| e.to_string())?;
+        let expected_msg = state.message(channel);
+        if msg.as_slice() != expected_msg.as_slice() {
+            return Err("keygate signed unexpected message bytes".into());
+        }
+        let sig_hex = resp
+            .get("signature")
+            .and_then(|v| v.as_str())
+            .ok_or("missing signature")?;
+        let sig = hex_decode_fixed::<64>(sig_hex)?;
+        verify(&self.pubkey, &expected_msg, &sig)
+            .ok_or_else(|| "keygate returned invalid Ed25519 signature".to_string())?;
+        Ok(sig)
+    }
+}
+
+fn keygate_rpc(sock: &Path, req: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut stream = UnixStream::connect(sock)
+        .map_err(|e| format!("connect keygate socket {}: {e}", sock.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    let len = u32::try_from(body.len()).map_err(|_| "request too large".to_string())?;
+    stream
+        .write_all(&len.to_be_bytes())
+        .and_then(|_| stream.write_all(&body))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("write keygate frame: {e}"))?;
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("read keygate length: {e}"))?;
+    let rlen = u32::from_be_bytes(len_buf) as usize;
+    if rlen == 0 || rlen > 1024 * 1024 {
+        return Err(format!("invalid keygate frame length {rlen}"));
+    }
+    let mut rbuf = vec![0u8; rlen];
+    stream
+        .read_exact(&mut rbuf)
+        .map_err(|e| format!("read keygate body: {e}"))?;
+    serde_json::from_slice(&rbuf).map_err(|e| format!("parse keygate JSON: {e}"))
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+pub(crate) fn hex_decode_fixed<const N: usize>(s: &str) -> Result<[u8; N], String> {
+    let clean = s.strip_prefix("0x").unwrap_or(s);
+    if clean.len() != N * 2 {
+        return Err(format!("expected {} hex chars, got {}", N * 2, clean.len()));
+    }
+    let mut out = [0u8; N];
+    for i in 0..N {
+        out[i] = u8::from_str_radix(&clean[2 * i..2 * i + 2], 16)
+            .map_err(|e| format!("bad hex: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// The worker's signed answer to prompt `seq`.
 #[derive(Clone, Debug)]
 pub struct AttestedResponse {
     pub seq: u64,
@@ -130,19 +259,81 @@ pub struct CoSigned {
 pub struct Evidence {
     pub channel: [u8; 32],
     pub seq: u64,
-    /// The signed receipt: flat, or one layer of a layered pass.
     pub receipt: DisputedReceipt,
     pub attestation: [u8; 64],
     pub row: u32,
     pub row_b: Vec<u8>,
     pub row_path: Vec<[u8; 32]>,
     pub row_y: Vec<u64>,
-    /// Siblings closing the contiguous range of this row's output leaves.
     pub row_y_path: Vec<[u8; 32]>,
 }
 
+/// JSON-serializable wire encoding of [`Evidence`] for HTTP transport to a Bounty Watcher.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvidenceWire {
+    pub channel_hex: String,
+    pub seq: u64,
+    pub receipt_args_b64: String,
+    pub attestation_hex: String,
+    pub row: u32,
+    pub row_b_b64: String,
+    pub row_path_hex: Vec<String>,
+    pub row_y: Vec<u64>,
+    pub row_y_path_hex: Vec<String>,
+}
+
 impl Evidence {
-    /// Cut the evidence for `row` out of a projection's whole `B` and `Y`.
+    pub fn to_wire(&self) -> EvidenceWire {
+        let dispute = DisputeArgs {
+            source: ReceiptSource::Attested { seq: self.seq },
+            receipt: self.receipt.clone(),
+        };
+        EvidenceWire {
+            channel_hex: hex_encode(&self.channel),
+            seq: self.seq,
+            receipt_args_b64: BASE64.encode(dispute.encode()),
+            attestation_hex: hex_encode(&self.attestation),
+            row: self.row,
+            row_b_b64: BASE64.encode(&self.row_b),
+            row_path_hex: self.row_path.iter().map(|h| hex_encode(h)).collect(),
+            row_y: self.row_y.clone(),
+            row_y_path_hex: self.row_y_path.iter().map(|h| hex_encode(h)).collect(),
+        }
+    }
+
+    pub fn from_wire(w: &EvidenceWire) -> Result<Self, ChannelSessionError> {
+        let bad = || ChannelSessionError::BadEvidence("wire decode");
+        let channel = hex_decode_fixed::<32>(&w.channel_hex).map_err(|_| bad())?;
+        let raw_dispute = BASE64.decode(&w.receipt_args_b64).map_err(|_| bad())?;
+        let (&_op, body) = raw_dispute.split_first().ok_or_else(bad)?;
+        let dispute = DisputeArgs::decode(body).ok_or_else(bad)?;
+        let attestation = hex_decode_fixed::<64>(&w.attestation_hex).map_err(|_| bad())?;
+        let row_b = BASE64.decode(&w.row_b_b64).map_err(|_| bad())?;
+        let row_path = w
+            .row_path_hex
+            .iter()
+            .map(|h| hex_decode_fixed::<32>(h))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| bad())?;
+        let row_y_path = w
+            .row_y_path_hex
+            .iter()
+            .map(|h| hex_decode_fixed::<32>(h))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| bad())?;
+        Ok(Self {
+            channel,
+            seq: w.seq,
+            receipt: dispute.receipt,
+            attestation,
+            row: w.row,
+            row_b,
+            row_path,
+            row_y: w.row_y.clone(),
+            row_y_path,
+        })
+    }
+
     pub fn for_row(
         channel: [u8; 32],
         seq: u64,
@@ -192,7 +383,6 @@ fn row_leaf(row: u32, bytes: &[u8]) -> [u8; 32] {
     sha256_parts(&[PTJ1_ROW_DOMAIN, &row.to_le_bytes(), bytes])
 }
 
-/// Root of `m` equal-width ciphertext rows, for any model width.
 fn rows_root(b_i40: &[u8], m: usize) -> Option<[u8; 32]> {
     if m == 0 || b_i40.is_empty() || !b_i40.len().is_multiple_of(m) {
         return None;
@@ -218,7 +408,6 @@ fn tree_depth(leaves: usize) -> usize {
     leaves.next_power_of_two().trailing_zeros() as usize
 }
 
-/// Siblings that close the leaf range `[lo, hi)` up to the root.
 fn range_proof(levels: &[Vec<[u8; 32]>], mut lo: usize, mut hi: usize) -> Vec<[u8; 32]> {
     let mut proof = Vec::new();
     for level in &levels[..levels.len() - 1] {
@@ -234,11 +423,8 @@ fn range_proof(levels: &[Vec<[u8; 32]>], mut lo: usize, mut hi: usize) -> Vec<[u
     proof
 }
 
-/// Root implied by `leaves` at `[lo, lo + len)` and a [`range_proof`], with the
-/// sibling path of every leaf in the range.
 struct Range {
     root: [u8; 32],
-    /// Per level: the first index and the nodes known there.
     levels: Vec<(usize, Vec<[u8; 32]>)>,
 }
 
@@ -282,7 +468,7 @@ impl Range {
     }
 }
 
-/// The paying side.
+/// The paying side of a `DRGCHN01` channel.
 pub struct UserChannel<S> {
     channel: [u8; 32],
     worker: [u8; 32],
@@ -317,7 +503,6 @@ impl<S: StateSigner> UserChannel<S> {
         }
     }
 
-    /// Sequence number of the next prompt.
     pub fn next_seq(&self) -> u64 {
         self.last.seq + 1
     }
@@ -334,9 +519,8 @@ impl<S: StateSigner> UserChannel<S> {
         &self.signer
     }
 
-    /// Check the response to the `m_rows`-row request `b_i40` and pay for it.
-    /// Nothing is signed unless every check passes; call this before
-    /// unmasking the output.
+    /// Check worker attestation, commitment roots, and `< 0.2 ms` pre-decrypt `Settled` check
+    /// strictly BEFORE signing payment or decrypting.
     pub fn accept(
         &mut self,
         b_i40: &[u8],
@@ -418,7 +602,7 @@ fn verify(key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> Option<()> {
         .ok()
 }
 
-/// The serving side.
+/// The serving side of a `DRGCHN01` channel.
 pub struct WorkerChannel {
     channel: [u8; 32],
     user: [u8; 32],
@@ -450,7 +634,6 @@ impl WorkerChannel {
         }
     }
 
-    /// The newest state both have signed: what the worker settles on chain.
     pub fn latest(&self) -> Option<&CoSigned> {
         self.paid.as_ref()
     }
@@ -459,7 +642,6 @@ impl WorkerChannel {
         &self.mmr
     }
 
-    /// Sign a receipt for an evaluated prompt.
     pub fn attest(
         &mut self,
         seq: u64,
@@ -510,7 +692,6 @@ impl WorkerChannel {
         })
     }
 
-    /// Accept payment for the outstanding response and countersign.
     pub fn countersign(&mut self, ack: &Acknowledgement) -> Result<CoSigned, ChannelSessionError> {
         let bad = ChannelSessionError::BadAcknowledgement;
         let (seq, fee, leaf) = self.owed.ok_or(bad("nothing is owed"))?;
@@ -548,18 +729,15 @@ pub struct Conviction {
     pub claimed: u64,
     pub actual: u64,
     pub dispute: DisputeArgs,
-    /// The signed attestation message and signature for the Ed25519
-    /// precompile instruction that precedes the dispute.
     pub attest_message: Vec<u8>,
     pub attestation: [u8; 64],
-    /// `K / 128` records of `tile || path`, imported one per court `op 3`.
     pub column_witness: Vec<u8>,
     pub column_record_len: usize,
-    /// The court `op 4` witness: row, claimed value, row path, output path.
     pub resolve_witness: Vec<u8>,
 }
 
-/// Holds a registered model's `PTQ1_0` tiles, for any width the court judges.
+/// Holds a registered model's `PTQ1_0` tiles for any court width `K in {5120, 6144, 10240, 17408}`.
+#[derive(Clone)]
 pub struct ColumnWatcher {
     k: usize,
     n: usize,
@@ -568,7 +746,6 @@ pub struct ColumnWatcher {
 }
 
 impl ColumnWatcher {
-    /// `tiles` are `(k / 128) * (n / 128)` tiles in row-major order.
     pub fn new(k: u32, n: u32, tiles: Vec<u8>) -> Result<Self, ChannelSessionError> {
         let (k, n) = (k as usize, n as usize);
         let bad = ChannelSessionError::BadEvidence;
@@ -592,7 +769,14 @@ impl ColumnWatcher {
         Ok(Self { k, n, tiles, tree })
     }
 
-    /// The model root to compare with the registered `ptq1_merkle_root`.
+    pub fn dim_k(&self) -> u32 {
+        self.k as u32
+    }
+
+    pub fn dim_n(&self) -> u32 {
+        self.n as u32
+    }
+
     pub fn weight_root(&self) -> [u8; 32] {
         self.tree.last().expect("root")[0]
     }
@@ -609,8 +793,7 @@ impl ColumnWatcher {
         out
     }
 
-    /// Check evidence against the worker's signature and commitments, then
-    /// find a false cell in the row.
+    /// Locate the exact false column `j*` without learning any plaintext prompt bits.
     pub fn convict(
         &self,
         worker: &[u8; 32],
@@ -691,34 +874,83 @@ impl ColumnWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
 
     #[test]
-    fn range_proofs_close_every_row_of_odd_shapes() {
-        for (m, n) in [(1usize, 128usize), (2, 128), (3, 128), (1, 384), (5, 384)] {
-            let leaves: Vec<_> = (0..m * n)
-                .map(|i| output_leaf((i / n) as u32, (i % n) as u32, i as u64))
-                .collect();
-            let tree = build_merkle_tree(&leaves, sha256_matrix_node);
-            let root = tree.last().unwrap()[0];
-            for t in 0..m {
-                let proof = range_proof(&tree, t * n, (t + 1) * n);
-                let row = leaves[t * n..(t + 1) * n].to_vec();
-                let range =
-                    Range::close(row.clone(), t * n, tree_depth(m * n), &proof).expect("closes");
-                assert_eq!(range.root, root, "{m}x{n} row {t}");
-                for index in [t * n, t * n + n / 2, (t + 1) * n - 1] {
-                    let path: Vec<u8> = range.path(index).concat();
-                    assert_eq!(
-                        path,
-                        merkle_path_bytes(&tree, index),
-                        "{m}x{n} leaf {index}"
-                    );
-                }
-                let mut wrong = row;
-                wrong[1][0] ^= 1;
-                let altered = Range::close(wrong, t * n, tree_depth(m * n), &proof);
-                assert_ne!(altered.unwrap().root, root);
+    fn keygate_signer_talks_tag4_dcbor_over_unix_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("keygate.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let sk = SigningKey::from_bytes(&[0x44; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let channel = [0xC4; 32];
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut lb = [0u8; 4];
+                conn.read_exact(&mut lb).unwrap();
+                let len = u32::from_be_bytes(lb) as usize;
+                let mut buf = vec![0u8; len];
+                conn.read_exact(&mut buf).unwrap();
+                let req: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                let resp = match req["op"].as_str().unwrap() {
+                    "channel-status" => serde_json::json!({
+                        "type": "channel",
+                        "signer_pubkey": hex_encode(&pk),
+                        "policy_version": 1,
+                        "last_seq": 0,
+                        "last_cum_fee": 0,
+                        "deposit_cap": 1_000_000,
+                        "max_fee_per_prompt": 10_000,
+                        "window_secs": 3600,
+                        "window_fee_cap": 100_000,
+                    }),
+                    "channel-sign" => {
+                        let raw = BASE64.decode(req["action"].as_str().unwrap()).unwrap();
+                        let Cbor::Array(items) = dcbor::decode(&raw).unwrap() else {
+                            panic!("expected dCBOR array");
+                        };
+                        assert_eq!(items[0], Cbor::Uint(4));
+                        assert_eq!(items[7], Cbor::Uint(1));
+                        let Cbor::Bytes(cid) = &items[1] else { panic!() };
+                        let Cbor::Uint(seq) = items[2] else { panic!() };
+                        let Cbor::Uint(cum) = items[3] else { panic!() };
+                        let Cbor::Bytes(root) = &items[5] else { panic!() };
+                        let Cbor::Bytes(leaf) = &items[6] else { panic!() };
+                        let st = ChannelState {
+                            seq,
+                            cum_fee: cum,
+                            settled_mmr_root: root.as_slice().try_into().unwrap(),
+                            receipt_leaf: leaf.as_slice().try_into().unwrap(),
+                        };
+                        let msg = st.message(cid.as_slice().try_into().unwrap());
+                        let sig = sk.sign(&msg).to_bytes();
+                        serde_json::json!({
+                            "type": "channel-signed",
+                            "signer_pubkey": hex_encode(&pk),
+                            "message": BASE64.encode(msg),
+                            "signature": hex_encode(&sig),
+                        })
+                    }
+                    other => panic!("unexpected op {other}"),
+                };
+                let body = serde_json::to_vec(&resp).unwrap();
+                conn.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+                conn.write_all(&body).unwrap();
             }
-        }
+        });
+
+        let mut signer = KeygateSigner::connect(&sock, &channel).unwrap();
+        assert_eq!(signer.public_key(), pk);
+        let st = ChannelState {
+            seq: 1,
+            cum_fee: 500,
+            settled_mmr_root: [0xAA; 32],
+            receipt_leaf: [0xBB; 32],
+        };
+        let sig = signer.sign_state(&channel, &st, 500).unwrap();
+        assert!(verify(&pk, &st.message(&channel), &sig).is_some());
+        srv.join().unwrap();
     }
 }

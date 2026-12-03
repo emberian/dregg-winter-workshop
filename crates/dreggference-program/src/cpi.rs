@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Zero-bloat CPI helpers for System Program, SPL Token, and Token-2022 (`InitializeAccount3`,
-//! `TransferChecked`) plus PDA creation, rent-exempt resizing, and account closure.
+//! Zero-alloc CPI helpers for System Program, SPL Token, and Token-2022 (`InitializeAccount3`,
+//! `TransferChecked`) plus PDA creation, account closure, and strict Ed25519 point checks.
 
 use core::mem::MaybeUninit;
 use core::slice::from_raw_parts;
 
-use dreggference_wire::protocol::{DreggError, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID};
+use dreggference_wire::protocol::{
+    ed25519_y_is_canonical, DreggError, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID,
+};
 use pinocchio::{
     cpi::{invoke_signed_unchecked, CpiAccount, Seed, Signer},
     error::ProgramError,
     instruction::{InstructionAccount, InstructionView},
-    sysvars::{rent::Rent, Sysvar},
-    AccountView, Address, ProgramResult, Resize,
+    AccountView, Address, ProgramResult,
 };
-use pinocchio_system::instructions::{CreateAccountAllowPrefund, Transfer};
+use pinocchio_system::instructions::CreateAccountAllowPrefund;
 
 pub const SPL_TOKEN_ACCOUNT_LEN: usize = 165;
-pub const MAX_CPI_ALLOC_PER_IX: usize = 10_240;
 
 #[inline]
 pub fn err(e: DreggError) -> ProgramError {
@@ -44,7 +44,11 @@ pub fn writable_data(
 }
 
 /// Verify PDA address and return its canonical bump.
-pub fn verify_pda(expected: &Address, seeds: &[&[u8]], program_id: &Address) -> Result<u8, ProgramError> {
+pub fn verify_pda(
+    expected: &Address,
+    seeds: &[&[u8]],
+    program_id: &Address,
+) -> Result<u8, ProgramError> {
     let (derived, bump) = Address::find_program_address(seeds, program_id);
     if &derived != expected {
         return Err(err(DreggError::InvalidPda));
@@ -71,35 +75,6 @@ pub fn create_pda_account(
     }
     CreateAccountAllowPrefund::with_minimum_balance(payer, pda, space as u64, owner, None)?
         .invoke_signed(&[Signer::from(seeds)])
-}
-
-/// Grow `account` to `new_len` (at most `+10_240` bytes per tx) and top up rent from `payer`.
-pub fn ensure_account_size(
-    payer: &AccountView,
-    account: &mut AccountView,
-    needed_len: usize,
-) -> ProgramResult {
-    let cur_len = account.data_len();
-    if needed_len <= cur_len {
-        return Ok(());
-    }
-    let delta = needed_len - cur_len;
-    if delta > MAX_CPI_ALLOC_PER_IX {
-        return Err(ProgramError::InvalidRealloc);
-    }
-    let rent = Rent::get()?;
-    let min_lamports = rent.try_minimum_balance(needed_len)?;
-    let cur_lamports = account.lamports();
-    if min_lamports > cur_lamports {
-        Transfer {
-            from: payer,
-            to: account,
-            lamports: min_lamports - cur_lamports,
-        }
-        .invoke()?;
-    }
-    account.resize(needed_len)?;
-    Ok(())
 }
 
 /// Transfer lamports from a program-owned PDA directly (no CPI needed).
@@ -163,6 +138,44 @@ pub fn close_pda_account(pda: &mut AccountView, recipient: &mut AccountView) -> 
     pda.close()
 }
 
+/// Canonical, decompressible Edwards point outside the small-order subgroup (`0 B` heap).
+#[cfg(target_os = "solana")]
+#[inline(never)]
+pub fn strict_ed25519_point(bytes: &[u8; 32]) -> bool {
+    extern "C" {
+        fn sol_curve_group_op(
+            curve_id: u64,
+            group_op: u64,
+            left_input_addr: *const u8,
+            right_input_addr: *const u8,
+            result_point_addr: *mut u8,
+        ) -> u64;
+    }
+    if !ed25519_y_is_canonical(bytes) {
+        return false;
+    }
+    let mut cofactor = [0u8; 32];
+    cofactor[0] = 8;
+    let mut product = [0u8; 32];
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let rc = unsafe {
+        sol_curve_group_op(
+            0, // CURVE25519_EDWARDS
+            2, // MUL
+            cofactor.as_ptr(),
+            bytes.as_ptr(),
+            product.as_mut_ptr(),
+        )
+    };
+    rc == 0 && product != identity
+}
+
+#[cfg(not(target_os = "solana"))]
+pub fn strict_ed25519_point(bytes: &[u8; 32]) -> bool {
+    ed25519_y_is_canonical(bytes) && *bytes != [0; 32]
+}
+
 /// Invoke SPL Token or Token-2022 `InitializeAccount3` (opcode `18`).
 pub fn token_initialize_account3(
     token_program: &AccountView,
@@ -203,17 +216,12 @@ const SPL_MINT_LEN: usize = 82;
 const TOKEN_2022_ACCOUNT_TYPE_OFFSET: usize = 165;
 const TOKEN_2022_ACCOUNT_TYPE_MINT: u8 = 1;
 
-/// Escrow and bond balances use raw, exactly transferable units. Metadata-only
-/// extensions do not change these units or grant authority over vault balances.
-/// Parses the 82-byte base SPL Mint and optional Token-2022 TLV extension header directly
-/// without pulling `spl-token-2022-interface` (and its legacy `pinocchio 0.11`) into SBF.
+/// Validate SPL / Token-2022 mint layout: initialized, matching decimals, `freeze_authority == None`,
+/// and only custody-safe metadata/group extensions (`18..=23`).
 pub(crate) fn validate_transfer_mint(data: &[u8], decimals: u8) -> ProgramResult {
     if data.len() < SPL_MINT_LEN {
         return Err(err(DreggError::InvalidAccountData));
     }
-    // Base Mint layout: mint_authority(36) | supply(8) | decimals(1) | is_initialized(1) | freeze_authority(36).
-    // Strictly reject mints with an active freeze_authority (`freeze_auth_tag != 0`) so no third party
-    // can freeze operator bond vaults or job escrows to DoS slashing or refunds.
     let mint_auth_tag = u32::from_le_bytes(data[0..4].try_into().unwrap());
     let freeze_auth_tag = u32::from_le_bytes(data[46..50].try_into().unwrap());
     if mint_auth_tag > 1 || freeze_auth_tag != 0 || data[45] != 1 {
@@ -225,7 +233,6 @@ pub(crate) fn validate_transfer_mint(data: &[u8], decimals: u8) -> ProgramResult
     if data.len() == SPL_MINT_LEN {
         return Ok(());
     }
-    // Token-2022 extended mint: 82-byte Mint + 83-byte padding + 1-byte AccountType::Mint(1) + TLV list.
     if data.len() <= TOKEN_2022_ACCOUNT_TYPE_OFFSET
         || data[TOKEN_2022_ACCOUNT_TYPE_OFFSET] != TOKEN_2022_ACCOUNT_TYPE_MINT
     {
@@ -238,7 +245,6 @@ pub(crate) fn validate_transfer_mint(data: &[u8], decimals: u8) -> ProgramResult
         }
         let ext_type = u16::from_le_bytes(data[off..off + 2].try_into().unwrap());
         if ext_type == 0 {
-            // Uninitialized trailing TLV padding; remaining bytes must all be zero.
             if data[off..].iter().any(|&b| b != 0) {
                 return Err(err(DreggError::InvalidAccountData));
             }
@@ -252,7 +258,6 @@ pub(crate) fn validate_transfer_mint(data: &[u8], decimals: u8) -> ProgramResult
         if off.checked_add(ext_len).is_none_or(|end| end > data.len()) {
             return Err(err(DreggError::InvalidAccountData));
         }
-        // Only metadata/group extensions are permitted (Token-2022 ExtensionType discriminants 18..=23).
         if !matches!(ext_type, 18..=23) {
             return Err(err(DreggError::InvalidAccountData));
         }
@@ -332,25 +337,20 @@ mod tests {
     #[test]
     fn transfer_mints_require_matching_decimals_and_custody_safe_extensions() {
         use spl_token_2022_interface::extension::ExtensionType;
-        // Verify exact discriminant alignment with spl-token-2022-interface metadata allowlist.
         assert_eq!(u16::from(ExtensionType::MetadataPointer), 18);
         assert_eq!(u16::from(ExtensionType::TokenMetadata), 19);
         assert_eq!(u16::from(ExtensionType::GroupPointer), 20);
         assert_eq!(u16::from(ExtensionType::TokenGroup), 21);
         assert_eq!(u16::from(ExtensionType::GroupMemberPointer), 22);
         assert_eq!(u16::from(ExtensionType::TokenGroupMember), 23);
-        // Mint::LEN == 82; multisig padding precedes the account-type byte at 165.
-        let mut data = alloc::vec![0u8; 82];
+        let mut data = vec![0u8; 82];
         data[44] = 6;
         data[45] = 1;
         assert!(validate_transfer_mint(&data, 6).is_ok());
         assert!(validate_transfer_mint(&data, 9).is_err());
         let mut frozen = data.clone();
         frozen[46..50].copy_from_slice(&1u32.to_le_bytes());
-        assert!(
-            validate_transfer_mint(&frozen, 6).is_err(),
-            "mints with a freeze_authority must be rejected"
-        );
+        assert!(validate_transfer_mint(&frozen, 6).is_err());
         for (kind, len, allowed) in [
             (ExtensionType::TransferFeeConfig, 108, false),
             (ExtensionType::PermanentDelegate, 32, false),

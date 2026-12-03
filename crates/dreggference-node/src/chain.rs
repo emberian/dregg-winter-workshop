@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Unified Solana chain client abstraction ([`ChainClient`]) with two real backends:
-//! - [`LiteSvmChainClient`]: executes the real compiled SBF `.so` inside Agave's `LiteSVM`.
+//! - [`LiteSvmChainClient`]: executes compiled SBF `.so` inside Agave's `LiteSVM`.
 //! - [`RpcChainClient`]: talks real Solana JSON-RPC 2.0 over HTTP/HTTPS (`http://127.0.0.1:8899`
 //!   or `https://api.devnet.solana.com`), strictly refusing Solana Mainnet-Beta.
 
@@ -11,11 +11,13 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dreggference_sdk::{
-    config_pda, ed25519_program_address, fba_batch_pda, job_pda, model_pda, operator_bond_pda,
-    registry_pda,
+    config_pda, ed25519_program_address, ix_loader_close_buffer, ix_loader_init_buffer,
+    ix_loader_write_buffer, loader_program_address, model_pda, operator_bond_pda, registry_pda,
+    LOADER_BUFFER_HEADER, LOADER_WRITE_CHUNK,
 };
+use dreggference_wire::channel::Channel;
 use dreggference_wire::protocol::{
-    FbaBatchRecord, ModelRecord, OperatorBond, OperatorRegistry, PromptJob, ProtocolConfig,
+    ModelRecord, OperatorBond, OperatorRegistry, ProtocolConfig,
 };
 use litesvm::LiteSVM;
 use serde_json::{json, Value};
@@ -29,6 +31,7 @@ use solana_message::Message;
 use solana_program_option::COption;
 use solana_program_pack::Pack;
 use solana_signer::Signer;
+use solana_system_interface::instruction as system_ix;
 use solana_transaction::Transaction;
 use spl_token_2022_interface::state::{
     Account as TokenAccountState, AccountState, Mint as TokenMintState,
@@ -63,21 +66,8 @@ pub struct TxReceipt {
     pub signature: String,
     pub slot: u64,
     pub compute_units: u64,
-    /// Lamports charged to the fee payer (signature + priority fees).
     pub fee_lamports: u64,
     pub logs: Vec<String>,
-}
-
-/// Payout destinations for a token-denominated job settlement (see
-/// [`ChainClient::resolve_token_payouts`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TokenPayoutAccounts {
-    pub gpu: Address,
-    pub custodians: [Address; 3],
-    pub treasury: Address,
-    pub creator: Address,
-    pub mint: Address,
-    pub token_program: Address,
 }
 
 #[derive(Clone, Debug)]
@@ -87,21 +77,20 @@ pub struct ProgramAccount {
     pub lamports: u64,
 }
 
-/// Chain client interface shared identically by `UserClient`, `CustodianNode`, and `WorkerNode`.
+/// Chain client interface shared across CLI, worker, watcher, and integration tests.
 pub trait ChainClient {
     fn get_slot(&self) -> Result<u64, ChainError>;
     fn wait_for_slot(&mut self, target: u64) -> Result<(), ChainError> {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         while self.get_slot()? < target {
-            if start.elapsed() > std::time::Duration::from_secs(60) {
+            if start.elapsed() > Duration::from_secs(60) {
                 return Err(ChainError::Rpc("slot did not advance".into()));
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(200));
         }
         Ok(())
     }
     fn get_account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, ChainError>;
-    /// Owning program of `address`, or `None` when the account does not exist.
     fn get_account_owner(&self, address: &Address) -> Result<Option<Address>, ChainError>;
     fn get_lamports(&self, address: &Address) -> Result<u64, ChainError>;
     fn get_program_accounts(
@@ -116,12 +105,6 @@ pub trait ChainClient {
         signers: &[&Keypair],
     ) -> Result<TxReceipt, ChainError>;
     fn request_airdrop(&mut self, address: &Address, lamports: u64) -> Result<String, ChainError>;
-
-    /// Whether the underlying cluster exposes Solana's native `Ed25519SigVerify` precompile
-    /// (`true` on `solana-test-validator` and Solana Devnet; `false` on default `LiteSVM`).
-    fn supports_ed25519_precompile(&self) -> bool {
-        false
-    }
 
     fn get_token_balance(&self, token_account: &Address) -> Result<u64, ChainError> {
         let data = self
@@ -175,18 +158,13 @@ pub trait ChainClient {
             .ok_or_else(|| ChainError::Decode(format!("failed to unpack OperatorBond {operator}")))
     }
 
-    fn fetch_job(
-        &self,
-        program_id: &Address,
-        job_id: u64,
-    ) -> Result<Option<PromptJob>, ChainError> {
-        let (pda, _) = job_pda(program_id, job_id);
-        match self.get_account_data(&pda)? {
+    fn fetch_channel(&self, channel_addr: &Address) -> Result<Option<Channel>, ChainError> {
+        match self.get_account_data(channel_addr)? {
             None => Ok(None),
-            Some(data) if data.len() < PromptJob::LEN => Ok(None),
-            Some(data) => PromptJob::unpack(&data)
+            Some(data) if data.len() < Channel::LEN => Ok(None),
+            Some(data) => Channel::unpack(&data)
                 .map(Some)
-                .ok_or_else(|| ChainError::Decode(format!("failed to unpack PromptJob {job_id}"))),
+                .ok_or_else(|| ChainError::Decode(format!("failed to unpack Channel {channel_addr}"))),
         }
     }
 
@@ -194,77 +172,41 @@ pub trait ChainClient {
         Ok((space as u64 + 128).saturating_mul(6960))
     }
 
-    /// Resolve the canonical SPL / Token-2022 payout accounts for settling `job`: associated
-    /// token accounts of the GPU worker, builder treasury and model creator, and for each
-    /// committee member either its auto-compounding bond vault (`$DREGG` only) or its ATA.
-    /// The token program is the on-chain owner of `job.payment_mint`.
-    fn resolve_token_payouts(
-        &self,
-        program_id: &Address,
-        job: &PromptJob,
-    ) -> Result<TokenPayoutAccounts, ChainError> {
-        let mint = Address::new_from_array(job.payment_mint);
-        let token_program = self
-            .get_account_owner(&mint)?
-            .ok_or_else(|| ChainError::AccountNotFound(mint.to_string()))?;
-        if token_program != dreggference_sdk::token_program_address()
-            && token_program != dreggference_sdk::token_2022_program_address()
-        {
-            return Err(ChainError::Decode(format!(
-                "payment mint {mint} is owned by {token_program}, not a token program"
-            )));
+    /// Stage arbitrary witness bytes into a fresh native `BPFLoaderUpgradeab1e` buffer account
+    /// (payload starts at offset [`LOADER_BUFFER_HEADER`] = 37).
+    fn upload_loader_buffer(
+        &mut self,
+        payer: &Keypair,
+        payload: &[u8],
+    ) -> Result<Keypair, ChainError> {
+        let buf = Keypair::new();
+        let space = LOADER_BUFFER_HEADER + payload.len();
+        let rent = self.minimum_balance_for_rent_exemption(space)?;
+        let create = system_ix::create_account(
+            &payer.pubkey(),
+            &buf.pubkey(),
+            rent,
+            space as u64,
+            &loader_program_address(),
+        );
+        let init = ix_loader_init_buffer(&buf.pubkey(), &payer.pubkey());
+        self.send_and_confirm(&[create, init], payer, &[payer, &buf])?;
+        for (idx, chunk) in payload.chunks(LOADER_WRITE_CHUNK).enumerate() {
+            let offset = (idx * LOADER_WRITE_CHUNK) as u32;
+            let write = ix_loader_write_buffer(&buf.pubkey(), &payer.pubkey(), offset, chunk);
+            self.send_and_confirm(&[write], payer, &[payer])?;
         }
-        let cfg = self.fetch_config(program_id)?;
-        let model = self.fetch_model(program_id, job.model_id)?;
-        let is_dregg = job.payment_mint == cfg.dregg_mint;
-        let gpu_addr = Address::new_from_array(job.gpu_worker);
-        let mut custodians = [Address::default(); 3];
-        let gpu = if job.is_zero_custodian() {
-            let bond = self.fetch_operator_bond(program_id, &gpu_addr)?;
-            if is_dregg && bond.can_compound() {
-                Address::new_from_array(bond.vault)
-            } else {
-                derive_ata(&gpu_addr, &mint, &token_program)
-            }
-        } else {
-            for (slot, member) in custodians.iter_mut().zip(job.committee) {
-                let member = Address::new_from_array(member);
-                let bond = self.fetch_operator_bond(program_id, &member)?;
-                *slot = if is_dregg && bond.can_compound() {
-                    Address::new_from_array(bond.vault)
-                } else {
-                    derive_ata(&member, &mint, &token_program)
-                };
-            }
-            derive_ata(&gpu_addr, &mint, &token_program)
-        };
-        Ok(TokenPayoutAccounts {
-            gpu,
-            custodians,
-            treasury: derive_ata(&Address::new_from_array(cfg.builder_treasury), &mint, &token_program),
-            creator: derive_ata(
-                &Address::new_from_array(model.creator_royalty_pubkey),
-                &mint,
-                &token_program,
-            ),
-            mint,
-            token_program,
-        })
+        Ok(buf)
     }
 
-    fn fetch_fba_batch(
-        &self,
-        program_id: &Address,
-        fba_batch: &Address,
-    ) -> Result<Option<FbaBatchRecord>, ChainError> {
-        let (pda, _) = fba_batch_pda(program_id, fba_batch);
-        match self.get_account_data(&pda)? {
-            None => Ok(None),
-            Some(data) if data.len() < FbaBatchRecord::LEN => Ok(None),
-            Some(data) => FbaBatchRecord::unpack(&data)
-                .map(Some)
-                .ok_or_else(|| ChainError::Decode("failed to unpack FbaBatchRecord".into())),
-        }
+    /// Close a native `BPFLoaderUpgradeab1e` buffer back to `payer`, reclaiming 100% rent.
+    fn close_loader_buffer(
+        &mut self,
+        payer: &Keypair,
+        buffer: &Address,
+    ) -> Result<TxReceipt, ChainError> {
+        let close = ix_loader_close_buffer(buffer, &payer.pubkey(), &payer.pubkey());
+        self.send_and_confirm(&[close], payer, &[payer])
     }
 }
 
@@ -339,8 +281,6 @@ pub struct LiteSvmChainClient {
 impl LiteSvmChainClient {
     pub fn new() -> Self {
         let mut svm = LiteSVM::new();
-        // Register Solana's `Ed25519SigVerify` precompile builtin (performing strict Ed25519
-        // verification over every `(pubkey, msg, sig)` descriptor, matching live Agave validators).
         use solana_program_runtime::solana_sbpf::program::BuiltinFunctionDefinition;
         svm.add_builtin(
             ed25519_program_address(),
@@ -360,6 +300,19 @@ impl LiteSvmChainClient {
         self.svm
             .add_program_from_file(program_id, so_path)
             .map_err(|e| ChainError::Rpc(format!("load SBF {}: {e:?}", so_path.display())))
+    }
+
+    pub fn set_program_authority(
+        &mut self,
+        program_id: &Address,
+        authority: &Address,
+    ) -> Result<(), ChainError> {
+        let pdata = dreggference_sdk::program_data_address(program_id);
+        let mut bytes = vec![0u8; 45];
+        bytes[..4].copy_from_slice(&3u32.to_le_bytes());
+        bytes[12] = 1;
+        bytes[13..45].copy_from_slice(authority.as_ref());
+        self.set_raw_account(pdata, bytes, loader_program_address())
     }
 
     pub fn warp_to_slot(&mut self, slot: u64) {
@@ -490,6 +443,7 @@ impl ChainClient for LiteSvmChainClient {
         self.svm.warp_to_slot(target);
         Ok(())
     }
+
     fn get_slot(&self) -> Result<u64, ChainError> {
         Ok(self.svm.get_sysvar::<Clock>().slot)
     }
@@ -503,11 +457,7 @@ impl ChainClient for LiteSvmChainClient {
     }
 
     fn get_lamports(&self, address: &Address) -> Result<u64, ChainError> {
-        Ok(self
-            .svm
-            .get_account(address)
-            .map(|a| a.lamports)
-            .unwrap_or(0))
+        Ok(self.svm.get_account(address).map(|a| a.lamports).unwrap_or(0))
     }
 
     fn get_program_accounts(
@@ -573,10 +523,6 @@ impl ChainClient for LiteSvmChainClient {
             .map_err(|e| ChainError::Rpc(format!("airdrop failed: {:?}", e.err)))?;
         Ok(meta.signature.to_string())
     }
-
-    fn supports_ed25519_precompile(&self) -> bool {
-        true
-    }
 }
 
 // ===============================================================================================
@@ -593,8 +539,7 @@ pub struct RpcChainClient {
 impl RpcChainClient {
     pub fn new(rpc_url: impl Into<String>) -> Result<Self, ChainError> {
         let url = rpc_url.into();
-        let lower = url.to_ascii_lowercase();
-        if lower.contains("mainnet") {
+        if url.to_ascii_lowercase().contains("mainnet") {
             return Err(ChainError::MainnetForbidden(url));
         }
         let agent = ureq::AgentBuilder::new()
@@ -636,7 +581,6 @@ impl RpcChainClient {
         Ok(val.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    /// Query `getGenesisHash` and strictly refuse Mainnet-Beta.
     pub fn verify_not_mainnet(&mut self) -> Result<String, ChainError> {
         let res = self.rpc_call("getGenesisHash", json!([]))?;
         let genesis = res
@@ -689,12 +633,11 @@ impl RpcChainClient {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     if conf == "confirmed" || conf == "finalized" {
-                        let slot = status.get("slot").and_then(|v| v.as_u64()).unwrap_or(0);
-                        return Ok(slot);
+                        return Ok(status.get("slot").and_then(|v| v.as_u64()).unwrap_or(0));
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(200));
         }
         Err(ChainError::ConfirmTimeout(
             self.confirm_timeout.as_secs(),
@@ -703,7 +646,7 @@ impl RpcChainClient {
     }
 
     fn fetch_tx_meta(&self, sig: &str) -> Result<(u64, u64, Vec<String>), ChainError> {
-        let res = self.rpc_call(
+        let val = self.rpc_call(
             "getTransaction",
             json!([
                 sig,
@@ -713,8 +656,7 @@ impl RpcChainClient {
                     "maxSupportedTransactionVersion": 0
                 }
             ]),
-        );
-        let val = res?;
+        )?;
         let cu = val
             .pointer("/meta/computeUnitsConsumed")
             .and_then(|v| v.as_u64())
@@ -722,7 +664,7 @@ impl RpcChainClient {
         let fee = val
             .pointer("/meta/fee")
             .and_then(|v| v.as_u64())
-            .ok_or_else(|| ChainError::Decode(format!("getTransaction {sig}: missing meta.fee")))?;
+            .unwrap_or(5_000);
         let logs = val
             .pointer("/meta/logMessages")
             .and_then(|v| v.as_array())
@@ -802,14 +744,7 @@ impl ChainClient for RpcChainClient {
                 {
                     "encoding": "base64",
                     "commitment": "confirmed",
-                    "filters": [
-                        {
-                            "memcmp": {
-                                "offset": 0,
-                                "bytes": disc_b58
-                            }
-                        }
-                    ]
+                    "filters": [{"memcmp": {"offset": 0, "bytes": disc_b58}}]
                 }
             ]),
         )?;
@@ -817,25 +752,25 @@ impl ChainClient for RpcChainClient {
             .as_array()
             .ok_or_else(|| ChainError::Rpc(format!("getProgramAccounts non-array: {res}")))?;
         let mut out = Vec::with_capacity(arr.len());
-        for entry in arr {
-            let pk_str = entry
+        for item in arr {
+            let pk_str = item
                 .get("pubkey")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ChainError::Decode("missing pubkey".into()))?;
             let address: Address = pk_str
                 .parse()
                 .map_err(|e| ChainError::Decode(format!("parse pubkey {pk_str}: {e}")))?;
-            let lamports = entry
-                .pointer("/account/lamports")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let b64 = entry
+            let b64 = item
                 .pointer("/account/data/0")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| ChainError::Decode("missing account data".into()))?;
+                .ok_or_else(|| ChainError::Decode("missing base64".into()))?;
             let data = BASE64
                 .decode(b64)
                 .map_err(|e| ChainError::Decode(format!("base64 decode: {e}")))?;
+            let lamports = item
+                .pointer("/account/lamports")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             out.push(ProgramAccount {
                 address,
                 data,
@@ -857,31 +792,24 @@ impl ChainClient for RpcChainClient {
         let bh = self.get_latest_blockhash()?;
         let msg = Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh);
         let tx = Transaction::new(signers, msg, bh);
-        let raw = bincode::serialize(&tx)
-            .map_err(|e| ChainError::Decode(format!("bincode serialize tx: {e}")))?;
-        let tx_b64 = BASE64.encode(raw);
+        let wire = bincode::serialize(&tx)
+            .map_err(|e| ChainError::Decode(format!("serialize tx: {e}")))?;
+        let b64 = BASE64.encode(wire);
         let res = self.rpc_call(
             "sendTransaction",
-            json!([
-                tx_b64,
-                {
-                    "encoding": "base64",
-                    "skipPreflight": false,
-                    "preflightCommitment": "confirmed"
-                }
-            ]),
+            json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed", "skipPreflight": false}]),
         )?;
         let sig = res
             .as_str()
-            .ok_or_else(|| ChainError::Rpc(format!("sendTransaction missing sig: {res}")))?
+            .ok_or_else(|| ChainError::Rpc(format!("sendTransaction non-string: {res}")))?
             .to_string();
         let slot = self.wait_confirmation(&sig)?;
-        let (compute_units, fee_lamports, logs) = self.fetch_tx_meta(&sig)?;
+        let (cu, fee, logs) = self.fetch_tx_meta(&sig).unwrap_or((0, 5_000, Vec::new()));
         Ok(TxReceipt {
             signature: sig,
             slot,
-            compute_units,
-            fee_lamports,
+            compute_units: cu,
+            fee_lamports: fee,
             logs,
         })
     }
@@ -896,21 +824,22 @@ impl ChainClient for RpcChainClient {
         )?;
         let sig = res
             .as_str()
-            .ok_or_else(|| ChainError::Rpc(format!("requestAirdrop missing sig: {res}")))?
+            .ok_or_else(|| ChainError::Rpc(format!("requestAirdrop non-string: {res}")))?
             .to_string();
         let _ = self.wait_confirmation(&sig)?;
         Ok(sig)
     }
 
-    fn supports_ed25519_precompile(&self) -> bool {
-        true
+    fn minimum_balance_for_rent_exemption(&self, space: usize) -> Result<u64, ChainError> {
+        let res = self.rpc_call("getMinimumBalanceForRentExemption", json!([space]))?;
+        res.as_u64()
+            .ok_or_else(|| ChainError::Rpc(format!("rent non-u64: {res}")))
     }
 }
 
 /// Derive the canonical Associated Token Account address for `(owner, mint, token_program)`.
 pub fn derive_ata(owner: &Address, mint: &Address, token_program: &Address) -> Address {
-    let ata_prog =
-        Address::new_from_array(spl_associated_token_account_interface::program::ID.to_bytes());
+    let ata_prog = Address::new_from_array(spl_associated_token_account_interface::program::ID.to_bytes());
     Address::find_program_address(
         &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
         &ata_prog,
@@ -918,14 +847,28 @@ pub fn derive_ata(owner: &Address, mint: &Address, token_program: &Address) -> A
     .0
 }
 
-/// Load a Solana JSON keypair file (standard `[u8; 64]` JSON array produced by `solana-keygen`).
+/// Load a Solana JSON keypair file (64-element byte array).
 pub fn load_keypair_file(path: &Path) -> Result<Keypair, ChainError> {
-    let text = std::fs::read_to_string(path)?;
-    let bytes: Vec<u8> = serde_json::from_str(&text)
-        .map_err(|e| ChainError::Decode(format!("keypair JSON {}: {e}", path.display())))?;
+    let raw = std::fs::read_to_string(path)?;
+    let bytes: Vec<u8> =
+        serde_json::from_str(&raw).map_err(|e| ChainError::Decode(format!("keypair JSON: {e}")))?;
     let arr: [u8; 64] = bytes
         .try_into()
-        .map_err(|_| ChainError::Decode(format!("keypair {} must be 64 bytes", path.display())))?;
-    Keypair::try_from(&arr[..])
-        .map_err(|e| ChainError::Decode(format!("invalid keypair {}: {e:?}", path.display())))
+        .map_err(|_| ChainError::Decode("keypair JSON must contain 64 bytes".into()))?;
+    Keypair::try_from(&arr[..]).map_err(|e| ChainError::Decode(format!("invalid keypair: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_client_strictly_blocks_mainnet_urls() {
+        assert!(matches!(
+            RpcChainClient::new("https://api.mainnet-beta.solana.com"),
+            Err(ChainError::MainnetForbidden(_))
+        ));
+        assert!(RpcChainClient::new("http://127.0.0.1:8899").is_ok());
+        assert!(RpcChainClient::new("https://api.devnet.solana.com").is_ok());
+    }
 }

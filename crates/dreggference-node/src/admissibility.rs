@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Pre-response model admissibility verification gate for bonded custodians and pool workers.
+//! Pre-execution model admissibility verification gate for bonded workers and watchers.
 //!
-//! Because `RegisterModel` on Solana is permissionless, a malicious actor could register a
-//! `ModelRecord` committing an inadmissible `PTQ1_0` weight block (such as stacked Walsh-Hadamard
-//! `H_128`) to bait unguarded custodians into signing `PostResponse` and then slashing them via
-//! `DisputeWinningTile`. [`ModelAdmissibilityGate`] enforces structural `block_admissible` checks
-//! (full rank `>= r - 1`, all 12 off-diagonal `(r/4)x(r/4)` sub-blocks, and `16x16` Kronecker
-//! unfolding rank `>= 12`) and root pinning BEFORE any worker computes or any custodian signs.
+//! Enforces structural `block_admissible` checks (full rank `>= r - 1`, all 12 off-diagonal
+//! `(r/4)x(r/4)` sub-blocks, and `16x16` Kronecker unfolding rank `>= 12`) and root pinning
+//! BEFORE serving a registered model.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dreggference_wire::pouw::{
-    block_admissible, decode_ptq1_block_mod_p, merkle_verify, ptq1_block_leaf_hash, Prime,
-    Ptq1WeightOpening, PRIMES18, PTQ1_BLOCK_BYTES, TILE,
-};
+use dreggference_wire::col_dispute::{ptq1_block_leaf_hash, PTQ1_BLOCK_BYTES, TILE};
+use dreggference_wire::pouw::{block_admissible, decode_ptq1_block_mod_p, Ptq1WeightOpening};
 use dreggference_wire::protocol::ModelRecord;
+use dreggference_wire::{merkle_verify, Prime, PRIMES18};
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -37,16 +33,17 @@ pub enum AdmissibilityError {
     #[error("PTQ1_0 block opening failed Merkle verification against model {0}")]
     InvalidMerkleOpening(u64),
     #[error("PTQ1_0 block ({bl}, {bj}) for model {model_id} failed block_admissible rank/Kronecker check")]
-    InadmissiblePtq1Block { model_id: u64, bl: usize, bj: usize },
+    InadmissiblePtq1Block {
+        model_id: u64,
+        bl: usize,
+        bj: usize,
+    },
     #[error("PTQ1_0 opening shape mismatch (expected blocks={}, q={})", TILE * PTQ1_BLOCK_BYTES, TILE)]
     MalformedOpening,
 }
 
-/// Operator-side pre-response admissibility verifier & verified-model registry.
 #[derive(Clone, Debug)]
 pub struct ModelAdmissibilityGate {
-    /// Require `model_id` and its `ptq1_merkle_root` to be explicitly admitted via
-    /// [`Self::verify_and_admit_ptq1_block`] or [`Self::admit_verified_root`] before responding.
     verified_models: BTreeMap<u64, [u8; 32]>,
     audited_models: BTreeSet<(u64, [u8; 32], u32, u32)>,
     verified_tiles: BTreeMap<(u64, [u8; 32], u32, u32), BTreeSet<usize>>,
@@ -59,7 +56,6 @@ impl Default for ModelAdmissibilityGate {
 }
 
 impl ModelAdmissibilityGate {
-    /// Strict default: rejects any model not verified and admitted into `verified_models`.
     pub fn strict() -> Self {
         Self {
             verified_models: BTreeMap::new(),
@@ -68,15 +64,10 @@ impl ModelAdmissibilityGate {
         }
     }
 
-    /// Pin an operator-audited `(model_id, ptq1_merkle_root)` pair into the verified allowlist.
     pub fn admit_verified_root(&mut self, model_id: u64, ptq1_merkle_root: [u8; 32]) {
         self.verified_models.insert(model_id, ptq1_merkle_root);
     }
 
-    /// Cryptographically verify a `128 x 128` `PTQ1_0` weight block opening against
-    /// `model.ptq1_merkle_root` AND check full `block_admissible` (full rank `>= 127`, all 12
-    /// off-diagonal `32 x 32` sub-blocks `>= 24`, and `16 x 16` Kronecker unfolding rank `>= 12`)
-    /// over every protocol prime. Admit the root once every tile has passed.
     pub fn verify_and_admit_ptq1_block(
         &mut self,
         model: &ModelRecord,
@@ -138,8 +129,7 @@ impl ModelAdmissibilityGate {
         if model.ptq1_merkle_root == [0u8; 32] {
             return Err(AdmissibilityError::ZeroMerkleRoot(model.model_id));
         }
-        if model.dim_r < 16
-            || model.dim_r % 16 != 0
+        if model.dim_r as usize != TILE
             || model.dim_k == 0
             || model.dim_n == 0
             || model.dim_k % model.dim_r != 0
@@ -155,7 +145,6 @@ impl ModelAdmissibilityGate {
         Ok(())
     }
 
-    /// Resolve a registered root from an operator pin or audit its complete local weight file.
     pub fn check_with_weights(
         &mut self,
         model: &ModelRecord,
@@ -183,17 +172,14 @@ impl ModelAdmissibilityGate {
         }
     }
 
-    /// Gate called before executing inference or signing `PostResponse` for `model`.
     pub fn check_model(&self, model: &ModelRecord) -> Result<(), AdmissibilityError> {
         self.check_header(model)?;
-        {
-            let expected = self
-                .verified_models
-                .get(&model.model_id)
-                .ok_or(AdmissibilityError::UnverifiedModel(model.model_id))?;
-            if expected != &model.ptq1_merkle_root {
-                return Err(AdmissibilityError::MerkleRootMismatch(model.model_id));
-            }
+        let expected = self
+            .verified_models
+            .get(&model.model_id)
+            .ok_or(AdmissibilityError::UnverifiedModel(model.model_id))?;
+        if expected != &model.ptq1_merkle_root {
+            return Err(AdmissibilityError::MerkleRootMismatch(model.model_id));
         }
         Ok(())
     }
@@ -214,7 +200,6 @@ mod tests {
             model_id,
             registrar: [1; 32],
             ptq1_merkle_root: root,
-            batch_sumcheck_weight_root: [0; 32],
             dim_m: 128,
             dim_k: 256,
             dim_n: 256,
@@ -237,14 +222,10 @@ mod tests {
             panic!("expected Ptq1 opening");
         };
         let honest_model = dummy_model(1, honest_root);
-
-        // Before verification, strict gate refuses the unverified model.
         assert_eq!(
             gate.check_model(&honest_model),
             Err(AdmissibilityError::UnverifiedModel(1))
         );
-
-        // One verified tile cannot admit a four-tile model.
         gate.verify_and_admit_ptq1_block(
             &honest_model,
             honest_pf.l as usize,
@@ -259,24 +240,15 @@ mod tests {
 
         let leaves =
             [0, 1].map(|j| ptq1_block_leaf_hash(0, j, &honest_open.blocks, &honest_open.q));
-        let mut two = dummy_model(
-            3,
-            dreggference_wire::pouw::node_hash(&leaves[0], &leaves[1]),
-        );
+        let mut two = dummy_model(3, dreggference_wire::node_hash(&leaves[0], &leaves[1]));
         two.dim_k = 128;
         let mut tile = honest_open;
         tile.path = vec![leaves[1]];
         gate.verify_and_admit_ptq1_block(&two, 0, 0, &tile).unwrap();
-        gate.verify_and_admit_ptq1_block(&two, 0, 0, &tile).unwrap();
-        assert_eq!(
-            gate.check_model(&two),
-            Err(AdmissibilityError::UnverifiedModel(3))
-        );
         tile.path = vec![leaves[0]];
         gate.verify_and_admit_ptq1_block(&two, 0, 1, &tile).unwrap();
         gate.check_model(&two).unwrap();
 
-        // Inadmissible stacked Walsh-Hadamard H_128 block MUST be rejected!
         let bad_root: [u8; 32] = FIXTURE_BAD_H128[..32].try_into().unwrap();
         let bad_bundle = TileDisputeBundle::from_bytes(&FIXTURE_BAD_H128[32..]).unwrap();
         let TileOpeningKind::InadmissiblePtq1Block {

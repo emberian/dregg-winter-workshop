@@ -13,8 +13,6 @@ solana-instruction = "~3.5.0"
 solana-system-interface = "3.2.0"
 
 [dev-dependencies]
-dreggference-batch-sumcheck = { path = "../dreggference-batch-sumcheck" }
-serde_json = "1"
 dreggference-node = { path = "../dreggference-node" }
 ed25519-dalek = "2.2"
 litesvm = "0.18.3"

@@ -4,7 +4,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub(crate) static HTTP_REQUESTS: ConnectionSlots = ConnectionSlots(Mutex::new(Vec::new()));
-pub(crate) static NOISE_HANDSHAKES: ConnectionSlots = ConnectionSlots(Mutex::new(Vec::new()));
 
 struct Pending {
     peer: IpAddr,

@@ -1,51 +1,70 @@
 # dreggference
 
-Solana programs for bonded inference jobs, sealed-batch auction clearing, and adjudication of a disputed PTQ1 matrix cell. The Rust node includes an owner client, three-party private custody, and a permissionless masked-matrix worker.
+Post-quantum confidential AI inference on Solana with zero trusted setup, zero custodian committees, and two-transaction payment channels.
 
-## Jobs, zero-custodian mode, and custody
+A client masks each quantized linear projection over `Z_{Q5}` (`Q5 = 251 * 241 * 239 * 233 * 229`), streams queries to an untrusted GPU worker over HTTP/TCP, verifies every reply in `< 0.2 ms` via dual `p61 x M61` Freivalds checks strictly before decrypting or signing payment, and settles thousands of prompts in two Solana transactions. Any forged entry is resolved on-chain in a single `132k CU` column check (`PTJ1`) without revealing plaintext prompts, slashing the worker's `$DREGG` bond `50/50` between the watcher and protocol treasury.
 
-A user escrows SOL or SPL tokens against a registered model in one of three on-chain modes:
-- **Zero-Custodian Sovereign Mode (`--mode zero-custodian`, `JobMode::ZeroCustodian = 2`)**: Skips `ASSIGN_COMMITTEE` completely (`0` slot-beacon wait, `0` custodian collusion surface, `15,838 CU` submit). Any active `$DREGG`-bonded GPU operator executes and posts the settled response directly (`1` tx signer, `23,130 CU`), locking its own `$DREGG` bond for `challenge_window_slots`. Payout sends the custodian share directly to the GPU worker (`85%` GPU / `15%` Treasury in SOL/SPL, or **`100%` GPU / `0%` surcharge in `$DREGG`**), and `PTJ1` (`133k CU`) slashes that worker's bond `50/50` (`40,828 CU`) on a single wrong column dot product.
-- **3-Custodian Optimistic Mode (`--mode optimistic`)**: Freezes the active reputation-weight snapshot, draws three distinct custodians from `SlotHashes` at or after `submit_slot + 2`, requires 3-of-3 Ed25519 attestation over anchored `custody_heads` (`PromptJob`, `1,838 B`), and supports 1,072-byte attested erasure challenges (`848 B` body + `192 B` sigs + headers). Under 3-of-3 additive sharing, snapshot privacy holds whenever at least 1 of 3 custodians honestly deletes and refreshes.
-- **Eager PQ vFHE / Batch Sumcheck Mode (`--mode eager-pq-vfhe`)**: Paid `EagerPqVfhe` jobs (`prompt_is_cid = 1`) settle atomically via `SETTLE_FROM_BATCH_SUMCHECK` (`op = 27`, `60,440 CU`) against verified `BPS2 + ZCLB` accounts (`OFF_TRANSCRIPT_VERSION = 3`, succinct static Ajtai commitment root without plaintext weight uploads, supporting zero-padded `K = 5120 -> 8192` via `ModelRecord.batch_sumcheck_weight_root`). Standalone `r1` (`8,786 B`) / `r2` (`50,020 B`, `n0 = 900`, `CHAL71_OP2_CEIL = 113`) diagnostics (`prompt_is_cid = 0`) bind via `VERIFY_ZCLB_DIAGNOSTIC` (`op = 11`, `7,118 CU`) with zero escrow.
+## Architecture
 
-The PTQ1 worker multiplies masked signed-i40 rows by registered weight tiles — the sole process running the full `M × 5120 × N` matmul. Neither the owner nor the custodians load model weights online. The owner precomputes a reusable `Standard128` (`d = 2560`, rejecting `< 2560` unless `--allow-insecure-test-dim`) thin-client weight hint (`TCH1`, `U = S W mod Q5`, up to 65,536 samples) with split X-independent `precompute_pad()` + `< 20 us` online `encrypt_with_pad()` (and mandatory pre-unmask `SettledOutputCert`), alongside an experimental single-plane `M31` `LPN-PoUW` prototype (`n1 = 1024, t = 437`). Each custodian verifies the worker's output with `0 B` weights online using precomputed `TAU = 17` Freivalds probes (`CPV1`, `< 2^-133` soundness) with durable atomic `fsync` fail-closed retirement on disk before returning error.
+| Component | Path | Footprint | Role |
+|---|---|---|---|
+| `dreggference-program` | `crates/dreggference-program/` | `150,600 B`, `0 B` heap | Pinocchio `0.12.0` SBF program (`14` opcodes): `$DREGG` Token-2022 operator bonds, `PTQ1_0` model registry + admissibility court, and `DRGCHN01` payment channels. |
+| `dreggference-col-dispute` | `crates/dreggference-col-dispute/` | `44,464 B`, `0 B` heap | Multi-width `PTJ1` / `PTC1` single-column fraud court (`K in {5120, 6144, 10240, 17408}`, `N <= 248,320`, `132,095 CU`). |
+| `dreggference-wire` | `crates/dreggference-wire/` | `#![no_std]` | Account layouts, channel state/MMR codecs, payout conservation, and zero-alloc `PTQ1_0` rank checks over `dsig-field` and `hfhss-wire`. |
+| `dreggference-sdk` | `crates/dreggference-sdk/` | Rust | PDA derivation, instruction builders, and LiteSVM E2E suite. |
+| `dreggference-node` | `crates/dreggference-node/` | Rust CLI | HTTP/TCP worker (`serve`), client (`query`), zero-leakage bounty watcher (`watcher`), and `keygate` Unix-socket signer (`TAG_SIGN_CHANNEL_STATE = 4`). |
+| `lean/Dreggference/` | `lean/` | Lean 4 | Formal proofs of fee/slash conservation, advancing-slot challenge locks, Sybil-capped reputation weight, channel monotonicity, and multi-width `PTJ1` bounds. |
 
-To prepare reusable zero-weight online material on a trusted host:
-- Owner thin-client hint: `dreggference-node prepare-matrix-hint WEIGHTS N HINT` (`TCH1`, `Standard128` `d = 2560` default, `U = S W`). Pass `--masked-matrix-hint HINT PUBLIC_DIR OUTPUT` to `user submit` (`0 B` weights online) with `--prompt-file` containing `M * 5120` signed `int8` bytes. Keep the hint private and rotate it before the 65,536-sample cap.
-- Custodian Freivalds probes: `dreggference-node prepare-custodian-probes WEIGHTS M N PROBES` (`CPV1`, `TAU = 17`). Pass `--custodian-probes PROBES` to `dreggference-node custodian` (`0 B` weights online).
-- Delay-tolerant WAN / Tor / mixnet benchmark: `dreggference-node wan-bench WEIGHTS 128 --rtt-ms 50` (multi-tenant `CohortBatcher` + weight-free `LookaheadNgramDrafter`, `arXiv:2602.16760`), or `--delay-tolerant --rtt-ms 2000` (4-tier work-conserving `DelayTolerantEngine` with non-blocking `ContinuationCapsule`s, X-independent RLWE client/server `ct_mask = CT_S ⊙ H_hat` pre-evaluation, background proof folding, and single-tile preemptible batching sustaining `> 99.6%` worker utilization at `2,000 ms` RTT!).
-- The `--masked-matrix WEIGHTS PUBLIC_DIR OUTPUT` option remains available for one-shot local testing on a host that already holds the weight file.
+## Cryptographic Modes & Security Tiers
 
-Post-Committee Shielded Dark FBA (`DRGFBA02` `938 B` + `FBA2` `198 B` bonded / `133 B` unbonded + `FBVK` `1,832 B`) eliminates both 2-of-3 custodian read collusion and plaintext on-chain order leakage: traders submit additively homomorphic BLS12-381 `G1` Pedersen commitments (`48 B`, perfectly PQ-hiding) with client-side `GK-Admit` `1`-of-`128` + `16`-bit range proofs, aggregated publicly to one `48 B` `C_book` independent of `N`. A dishonest-majority `N_c`-of-`N_c` SPDZ committee drawn from `OperatorRegistry` (`Everyday80` default: `N_c = 7`, `1`-of-`7` privacy; `Standard128` reference: `N_c = 11`, `1`-of-`11` privacy) proves the exact `K = 64` Farkas crossing relation via `co-LegoGroth16` (`4,676` R1CS constraints, `2^13` domain) and settles on Solana via `dreggference-darkfba` opcode 7 using native Agave 4.3.2 `sol_curve_*` BLS12-381 syscalls (`98,786–103,605 CU` in `443 B` unbonded; `99,452–104,559 CU` in `543 B` bonded, constant across `N = 64, 256, 1,024`, `0 B` plaintext orders on-chain so unfilled resting orders stay hidden forever and roll into `epoch + 1`). `dreggference-program` `op = 38..42` manages `N_c`-custodian consent, single-tx fee distribution (`764 B` for `N_c = 7`, `1,028 B` for `N_c = 11`), and Ferreira identifiable abort (`op = 41..42`, slashing only silent non-broadcasters `50%` while releasing all honest committing custodians unslashed). The legacy 3-custodian plaintext `FBA1` path (`op = 28..30`, `opcode 5` `31,091 CU`) remains supported alongside `FBA2`.
+Both modes default to **`Everyday80`** (`--security 80`, `>= 80`-bit post-quantum Core-SVP) with **`Standard128`** opt-in (`--security 128`):
 
-## Inference channels
+- **Zero-Custodian Hintless (`--mode stream`, default):** `StreamReinsPIRe-PTQ1` (`Everyday80`: `n = 2048`, `q ~ 2^54`, `z = 2^14`, `ell = 4`, `54.0 KiB` KSK upload, `20 MB` worker RAM; `Standard128`: `n = 4096`, `108 KiB` upload).
+- **Reusable Thin-Client Hint (`--mode tch1`):** `TCH1` split-pad masking (`Everyday80`: `D = 1536` for `Q5` / `D = 1216` for `Q4`; `Standard128`: `D = 2560`).
 
-For many prompts with one worker, a [`DRGCHN01` channel](docs/CHANNELS.md) replaces per-prompt jobs: open once, exchange receipts and co-signed cumulative states off chain, settle in one closing transaction. In the compiled-SBF test, 10,000 prompts take 2 transactions and 20,000 lamports of base fees, where zero-custodian jobs take 4 transactions each. A response that fails the user's zero-weight check is not paid; a weight-holding watcher locates the false column from one ciphertext row and slashes the worker through `PTJ1`.
+Channels settling in `$DREGG` (`XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`) charge `0%` protocol fee (`100%` GPU worker payout, auto-compounding into the operator's bond vault when enabled); channels settling in SOL or other SPL tokens split `85%` worker / `15%` treasury.
 
-## Programs
-
-All four SBF programs build on `pinocchio 0.12.0` and share `#![no_std]` zero-alloc wire schemas (`dreggference-wire`, `default-features = false`).
-
-| Crate | Responsibilities |
-| --- | --- |
-| `dreggference-program` | Deployment-authority configuration (`DRGCONF3`, `262 B`, pinning all companion programs), `$DREGG` bond vaults (rejecting `freeze_authority`), weighted assignment, escrow, `ZeroCustodian` direct mode (`85/15` SOL/SPL, `100/0` `$DREGG`), optimistic & `BPS2 + ZCLB` batch settlement (`op = 27`), erasure court (`848 B` liveness body), column dispute consumption, legacy bonded Dark FBA (`op = 28..30`), inference channels (`op = 31..37`), and Post-Committee Shielded Dark FBA (`DRGFBA02`, `op = 38..42`, `N_c = 7`/`11` + Ferreira identifiable abort) |
-| `dreggference-darkfba` | Shielded `FBA2` (`133 B` unbonded / `198 B` bonded, `FBVK` `1,832 B`) 1-tx BLS12-381 `LegoGroth16` verifier via Agave 4.3.2 `sol_curve_*` syscalls (`98.8k–104.6k CU`, `443–543 B`, `0 B` plaintext orders, `0 B` heap) plus legacy `FBA1` plaintext Farkas settlement (`opcode 5`, `31,091 CU`) and rent recovery |
-| `dreggference-col-dispute` | PTJ1 matrix statements for `K` in {5120, 6144, 10240, 17408}, reusable PTC1 column caches, signed-i40 versus packed-ternary adjudication (`133,576 CU`) and rent recovery |
-| `dreggference-batch-sumcheck` | Canonical zero-alloc (`0 B` heap) SBF verifier for dense batched PTQ1 sumcheck (`BPS2`, supporting zero-padded `K = 5120 -> 8192`) and streaming Ring71/OuterLab (`ZCLB`, `CHAL71_OP2_CEIL = 113`, succinct `WOPN` v3, `r1` `8,786 B` and `r2` `50,020 B` `n0 = 900`). Consumed directly by `dreggference-program`. [Verified dimensions](docs/BATCHED_VFHE_SUMCHECK.md) |
-| `dreggference-wire` and `dreggference-sdk` | Shared `#![no_std]` zero-alloc Ring71/Keccak/OuterLab/account wire schemas, PDAs and transaction builders |
-| `dreggference-node` | Zero-weight `Standard128` owner (`TCH1` + split pads), zero-weight Freivalds custodian (`CPV1` durable retirement), permissionless PTQ1 + `op = 27` batch-sumcheck worker, `ZeroCustodian` direct mode, `wan_pipeline` (`DelayTolerantEngine`, `CohortBatcher`, `LayerShardPipeline`, `LookaheadNgramDrafter`), private Noise custody transport and chain clients |
-
-## Run locally
+## Quickstart
 
 ```bash
+# 1. Build both zero-alloc Solana SBF programs
+cargo-build-sbf --manifest-path crates/dreggference-program/Cargo.toml --sbf-out-dir target/deploy
+cargo-build-sbf --manifest-path crates/dreggference-col-dispute/Cargo.toml --sbf-out-dir target/deploy
+
+# 2. Run wire invariants, LiteSVM SBF E2E, and real HTTP worker/watcher/keygate tests
+cargo test --release -p dreggference-wire --features std
+cargo test --release -p dreggference-sdk --test svm_e2e
+cargo test --release -p dreggference-node --test http_channel_e2e
+
+# 3. Boot a local solana-test-validator, settle a 2-tx $DREGG channel, and slash a 1-trit cheat
 ./scripts/localnet_validator_smoke.sh
-cargo test -p dreggference-wire --features std
-cargo test -p dreggference-sdk -p dreggference-node
-cargo test --manifest-path crates/dreggference-batch-sumcheck/Cargo.toml
-(cd lean && lake build)
 ```
 
-The validator script builds all four programs, runs real custody and settlement, and stops its own processes. The standalone auction and column suites exercise the compiled binaries with Python and LiteSVM. [Validator smoke](docs/VALIDATOR_SMOKE.md) · [CU benchmarks](docs/CU_BENCHMARKS.md) · [Auction and column test commands](docs/DARKFBA_AND_DISPUTE_CU.md)
+## HTTP/TCP Node Commands
 
-GitHub Pages serves `docs/`. The explorer includes a recorded LiteSVM SBF trace, an auction checker, and a byte-level TurboSHAKE256 and Ed25519 verifier for the 1,072-byte erasure fixture. [Browser explorer](https://emberian.github.io/dreggference/) · [Lean coverage](docs/FORMAL_VERIFICATION.md) · [License](LICENSE-APACHE)
+```bash
+# Start a bonded GPU worker (Everyday80 StreamReinsPIRe default)
+dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> serve \
+  --listen 127.0.0.1:8080 --weights weights.ptq1 --keypair worker.json --security 80
+
+# Start a zero-leakage HTTP bounty watcher
+dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> watcher \
+  --listen 127.0.0.1:8081 --weights weights.ptq1 --keypair watcher.json \
+  --col-dispute-program <COURT_PROGRAM>
+
+# Stream confidential queries over a DRGCHN01 channel (local keypair or --keygate-sock)
+dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> query \
+  --worker http://127.0.0.1:8080 --watcher http://127.0.0.1:8081 \
+  --channel <CHANNEL_PDA> --keypair user.json --weights weights.ptq1 --input activations.i8
+```
+
+## Documentation
+
+- [docs/CHANNELS.md](docs/CHANNELS.md) — `DRGCHN01` state machine, `keygate` `TAG_SIGN_CHANNEL_STATE = 4` wire format, MMR/64-layer disputes, and rent recycling.
+- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Post-quantum masking, verify-before-decrypt (`ePrint 2026/3039`), zero-leakage watching, and `PTQ1_0` admissibility.
+- [docs/CU_BENCHMARKS.md](docs/CU_BENCHMARKS.md) — Compiled SBF sizes, SHA-256 digests, and measured LiteSVM / localnet compute units.
+- [docs/VALIDATOR_SMOKE.md](docs/VALIDATOR_SMOKE.md) — Localnet validator deployment and live HTTP cheat-slashing walkthrough.
+- [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md) — Lean 4 module inventory and verified invariants.
+- [docs/index.html](docs/index.html) — Static browser explorer backed by compiled Rust `hfhss_wire.wasm`.
+
+Licensed under Apache-2.0 OR MIT.

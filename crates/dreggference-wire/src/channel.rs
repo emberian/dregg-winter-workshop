@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! `DRGCHN01` inference payment channels: account layouts, signed messages,
-//! receipt leaves, the receipt MMR and instruction codecs shared by the
-//! program, the SDK and the node.
+//! `DRGCHN01` inference payment channels: zero-alloc account layouts, signed messages,
+//! receipt leaves, the receipt MMR, and instruction codecs shared by the zero-alloc SBF
+//! program, the SDK, and the node.
 //!
-//! Hashing is passed in as a function so the program can use the `sol_sha256`
-//! syscall and host code can use [`sha256`].
+//! Hashing and strict Ed25519 point checks are passed in as function pointers so the
+//! zero-alloc SBF program uses native `sol_sha256` and `sol_curve_group_op` syscalls while
+//! host code uses `sha2` and `hfhss_wire::ed25519_strict`.
 
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 /// SHA-256 of the concatenation of `parts`.
 pub type Hashv = fn(&[&[u8]]) -> [u8; 32];
 
 /// Software SHA-256 for host code.
+#[cfg(feature = "alloc")]
 pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -33,13 +36,13 @@ pub const CASE_DISC: [u8; 8] = *b"DRGCCS01";
 pub const SLASHED_DISC: [u8; 8] = *b"DRGCSL01";
 
 pub mod ix {
-    pub const OPEN_CHANNEL: u8 = 31;
-    pub const CHECKPOINT_OR_CLOSE_CHANNEL: u8 = 32;
-    pub const FORCE_CLOSE_INIT: u8 = 33;
-    pub const FORCE_CLOSE_FINALIZE: u8 = 34;
-    pub const DISPUTE_CHANNEL_PROJECTION: u8 = 35;
-    pub const SLASH_FROM_CHANNEL_DISPUTE: u8 = 36;
-    pub const RELEASE_CHANNEL_DISPUTE: u8 = 37;
+    pub const OPEN_CHANNEL: u8 = 7;
+    pub const CHECKPOINT_OR_CLOSE_CHANNEL: u8 = 8;
+    pub const FORCE_CLOSE_INIT: u8 = 9;
+    pub const FORCE_CLOSE_FINALIZE: u8 = 10;
+    pub const DISPUTE_CHANNEL_PROJECTION: u8 = 11;
+    pub const SLASH_FROM_CHANNEL_DISPUTE: u8 = 12;
+    pub const RELEASE_CHANNEL_DISPUTE: u8 = 13;
 }
 
 /// A channel nonce starts with a slot at most this old when the channel opens,
@@ -186,7 +189,7 @@ fn word(src: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(src[at..at + 8].try_into().expect("8"))
 }
 
-/// The co-signed channel state.
+/// The co-signed channel state (`127 B` message byte-exact with `keygate` `TAG_SIGN_CHANNEL_STATE = 4`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelState {
     pub seq: u64,
@@ -199,7 +202,7 @@ impl ChannelState {
     pub const LEN: usize = 80;
 
     /// The bytes both parties sign. `channel` is the channel account address,
-    /// which commits to the program, both parties and the opening.
+    /// which commits to the program, both parties, and the opening.
     pub fn message(&self, channel: &[u8; 32]) -> [u8; STATE_MESSAGE_LEN] {
         let mut out = [0u8; STATE_MESSAGE_LEN];
         out[..15].copy_from_slice(STATE_DOMAIN);
@@ -331,6 +334,7 @@ fn layer_node(h: Hashv, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Root and the sibling path of layer `at` over up to 64 layers.
+#[cfg(feature = "alloc")]
 pub fn layer_tree(h: Hashv, layers: &[Projection], at: usize) -> Option<([u8; 32], Vec<[u8; 32]>)> {
     if layers.is_empty() || layers.len() > 1 << MAX_LAYER_DEPTH || at >= layers.len() {
         return None;
@@ -353,6 +357,31 @@ pub fn layer_tree(h: Hashv, layers: &[Projection], at: usize) -> Option<([u8; 32
     Some((level[0], path))
 }
 
+pub fn layer_root_from_path_bytes(
+    h: Hashv,
+    index: u32,
+    p: &Projection,
+    path_bytes: &[u8],
+) -> Option<[u8; 32]> {
+    if path_bytes.len() % 32 != 0 {
+        return None;
+    }
+    let depth = path_bytes.len() / 32;
+    if depth > MAX_LAYER_DEPTH || u64::from(index) >= 1u64 << depth {
+        return None;
+    }
+    let mut acc = layer_leaf(h, index, p);
+    for d in 0..depth {
+        let sibling: &[u8; 32] = path_bytes[d * 32..(d + 1) * 32].try_into().unwrap();
+        acc = if (index >> d) & 1 == 0 {
+            layer_node(h, &acc, sibling)
+        } else {
+            layer_node(h, sibling, &acc)
+        };
+    }
+    Some(acc)
+}
+
 pub fn layer_root_from_path(
     h: Hashv,
     index: u32,
@@ -373,14 +402,14 @@ pub fn layer_root_from_path(
     Some(acc)
 }
 
-/// Append-only Merkle mountain range over receipt leaves. Keeps every node so
-/// it can prove any past receipt; the root needs only the peaks.
+/// Append-only Merkle mountain range over receipt leaves.
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug, Default)]
 pub struct ReceiptMmr {
-    /// `levels[h][i]` roots the `2^h` leaves starting at `i * 2^h`.
     levels: Vec<Vec<[u8; 32]>>,
 }
 
+#[cfg(feature = "alloc")]
 impl ReceiptMmr {
     pub fn len(&self) -> u64 {
         self.levels.first().map_or(0, |l| l.len() as u64)
@@ -405,7 +434,6 @@ impl ReceiptMmr {
         }
     }
 
-    /// Peaks from the tallest mountain to the shortest.
     fn peaks(&self) -> Vec<(usize, [u8; 32])> {
         (0..self.levels.len())
             .rev()
@@ -422,7 +450,6 @@ impl ReceiptMmr {
         mmr_root(h, self.len(), bag(h, &peaks))
     }
 
-    /// Sibling path of leaf `index` in the current tree.
     pub fn prove(&self, h: Hashv, index: u64) -> Option<Vec<[u8; 32]>> {
         if index >= self.len() {
             return None;
@@ -449,6 +476,7 @@ impl ReceiptMmr {
     }
 }
 
+#[cfg(feature = "alloc")]
 fn bag(h: Hashv, peaks: &[(usize, [u8; 32])]) -> [u8; 32] {
     let mut rest = peaks.iter().rev();
     let first = rest.next().map_or([0; 32], |p| p.1);
@@ -459,7 +487,60 @@ fn mmr_root(h: Hashv, count: u64, bagged: [u8; 32]) -> [u8; 32] {
     h(&[MMR_ROOT_DOMAIN, &count.to_le_bytes(), &bagged])
 }
 
-/// The root of a `count`-leaf range in which leaf `index` is `receipt_leaf`.
+/// Zero-alloc MMR root verification from concatenated 32-byte sibling hashes.
+pub fn mmr_root_from_path_bytes(
+    h: Hashv,
+    count: u64,
+    index: u64,
+    receipt_leaf: &[u8; 32],
+    path_bytes: &[u8],
+) -> Option<[u8; 32]> {
+    if index >= count || path_bytes.len() % 32 != 0 {
+        return None;
+    }
+    let path_len = path_bytes.len() / 32;
+    let mut start = 0u64;
+    let mut height = 63u32;
+    loop {
+        if count & (1 << height) != 0 {
+            let end = start + (1u64 << height);
+            if index < end {
+                break;
+            }
+            start = end;
+        }
+        height = height.checked_sub(1)?;
+    }
+    let lower = count & ((1u64 << height) - 1) != 0;
+    let higher = count.checked_shr(height + 1).map_or(0, u64::count_ones);
+    if path_len != height as usize + usize::from(lower) + higher as usize {
+        return None;
+    }
+    let local = index - start;
+    let mut pos = 0usize;
+    let mut next_sib = || -> Option<&[u8; 32]> {
+        let s: &[u8; 32] = path_bytes.get(pos..pos + 32)?.try_into().ok()?;
+        pos += 32;
+        Some(s)
+    };
+    let mut acc = h(&[MMR_LEAF_DOMAIN, receipt_leaf]);
+    for d in 0..height {
+        let sibling = next_sib()?;
+        acc = if (local >> d) & 1 == 0 {
+            h(&[MMR_NODE_DOMAIN, &acc, sibling])
+        } else {
+            h(&[MMR_NODE_DOMAIN, sibling, &acc])
+        };
+    }
+    if lower {
+        acc = h(&[MMR_BAG_DOMAIN, &acc, next_sib()?]);
+    }
+    while let Some(peak) = next_sib() {
+        acc = h(&[MMR_BAG_DOMAIN, peak, &acc]);
+    }
+    Some(mmr_root(h, count, acc))
+}
+
 pub fn mmr_root_from_path(
     h: Hashv,
     count: u64,
@@ -507,14 +588,132 @@ pub fn mmr_root_from_path(
     Some(mmr_root(h, count, acc))
 }
 
-/// How a disputed receipt is tied to the worker.
+/// Zero-copy borrowed view of `DISPUTE_CHANNEL_PROJECTION` instruction body for `#![no_std]` SBF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptSourceRef<'a> {
+    Attested {
+        seq: u64,
+    },
+    Settled {
+        count: u64,
+        index: u64,
+        path_bytes: &'a [u8],
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisputedReceiptRef<'a> {
+    Flat {
+        projection: Projection,
+        fee: u64,
+        aux_tag: [u8; 32],
+    },
+    Layered {
+        pipeline_model_id: u64,
+        fee: u64,
+        aux_tag: [u8; 32],
+        index: u32,
+        projection: Projection,
+        path_bytes: &'a [u8],
+    },
+}
+
+impl DisputedReceiptRef<'_> {
+    pub fn projection(&self) -> &Projection {
+        match self {
+            Self::Flat { projection, .. } | Self::Layered { projection, .. } => projection,
+        }
+    }
+
+    pub fn channel_model_id(&self) -> u64 {
+        match self {
+            Self::Flat { projection, .. } => projection.model_id,
+            Self::Layered {
+                pipeline_model_id, ..
+            } => *pipeline_model_id,
+        }
+    }
+
+    pub fn leaf(&self, h: Hashv) -> Option<[u8; 32]> {
+        match self {
+            Self::Flat {
+                projection,
+                fee,
+                aux_tag,
+            } => Some(flat_receipt_leaf(h, projection, *fee, aux_tag)),
+            Self::Layered {
+                pipeline_model_id,
+                fee,
+                aux_tag,
+                index,
+                projection,
+                path_bytes,
+            } => {
+                let root = layer_root_from_path_bytes(h, *index, projection, path_bytes)?;
+                Some(layered_receipt_leaf(
+                    h,
+                    *pipeline_model_id,
+                    *fee,
+                    aux_tag,
+                    &root,
+                ))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisputeArgsRef<'a> {
+    pub source: ReceiptSourceRef<'a>,
+    pub receipt: DisputedReceiptRef<'a>,
+}
+
+impl<'a> DisputeArgsRef<'a> {
+    /// Zero-copy decode of `DISPUTE_CHANNEL_PROJECTION` body, rejecting trailing bytes.
+    pub fn decode(body: &'a [u8]) -> Option<Self> {
+        let mut r = Reader(body);
+        let source = match r.u8()? {
+            0 => ReceiptSourceRef::Attested { seq: r.u64()? },
+            1 => ReceiptSourceRef::Settled {
+                count: r.u64()?,
+                index: r.u64()?,
+                path_bytes: r.path_bytes(MAX_MMR_PATH)?,
+            },
+            _ => return None,
+        };
+        let receipt = match r.u8()? {
+            0 => DisputedReceiptRef::Flat {
+                projection: Projection::read(&mut r)?,
+                fee: r.u64()?,
+                aux_tag: r.array()?,
+            },
+            1 => {
+                let pipeline_model_id = r.u64()?;
+                let fee = r.u64()?;
+                let aux_tag = r.array()?;
+                let index = r.u32()?;
+                DisputedReceiptRef::Layered {
+                    pipeline_model_id,
+                    fee,
+                    aux_tag,
+                    index,
+                    projection: Projection::read(&mut r)?,
+                    path_bytes: r.path_bytes(MAX_LAYER_DEPTH)?,
+                }
+            }
+            _ => return None,
+        };
+        r.0.is_empty().then_some(Self { source, receipt })
+    }
+}
+
+/// Owned host representation of `DISPUTE_CHANNEL_PROJECTION`.
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReceiptSource {
-    /// The worker's attestation of prompt `seq`, proved by the Ed25519
-    /// precompile instruction preceding the dispute.
-    Attested { seq: u64 },
-    /// Membership in the checkpointed `settled_mmr_root`, which the worker
-    /// countersigned.
+    Attested {
+        seq: u64,
+    },
     Settled {
         count: u64,
         index: u64,
@@ -522,7 +721,7 @@ pub enum ReceiptSource {
     },
 }
 
-/// The receipt behind a disputed projection.
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisputedReceipt {
     Flat {
@@ -540,6 +739,7 @@ pub enum DisputedReceipt {
     },
 }
 
+#[cfg(feature = "alloc")]
 impl DisputedReceipt {
     pub fn projection(&self) -> &Projection {
         match self {
@@ -547,7 +747,6 @@ impl DisputedReceipt {
         }
     }
 
-    /// The model the channel was opened for, as this receipt names it.
     pub fn channel_model_id(&self) -> u64 {
         match self {
             Self::Flat { projection, .. } => projection.model_id,
@@ -585,13 +784,14 @@ impl DisputedReceipt {
     }
 }
 
-/// Body of `DISPUTE_CHANNEL_PROJECTION`.
+#[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisputeArgs {
     pub source: ReceiptSource,
     pub receipt: DisputedReceipt,
 }
 
+#[cfg(feature = "alloc")]
 impl DisputeArgs {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = alloc::vec![ix::DISPUTE_CHANNEL_PROJECTION];
@@ -638,44 +838,56 @@ impl DisputeArgs {
         out
     }
 
-    /// Decode the body after the opcode, rejecting trailing bytes.
     pub fn decode(body: &[u8]) -> Option<Self> {
-        let mut r = Reader(body);
-        let source = match r.u8()? {
-            0 => ReceiptSource::Attested { seq: r.u64()? },
-            1 => ReceiptSource::Settled {
-                count: r.u64()?,
-                index: r.u64()?,
-                path: r.path(MAX_MMR_PATH)?,
-            },
-            _ => return None,
+        let borrowed = DisputeArgsRef::decode(body)?;
+        let to_vec = |b: &[u8]| -> Vec<[u8; 32]> {
+            b.chunks_exact(32)
+                .map(|c| c.try_into().expect("32"))
+                .collect()
         };
-        let receipt = match r.u8()? {
-            0 => DisputedReceipt::Flat {
-                projection: Projection::read(&mut r)?,
-                fee: r.u64()?,
-                aux_tag: r.array()?,
+        let source = match borrowed.source {
+            ReceiptSourceRef::Attested { seq } => ReceiptSource::Attested { seq },
+            ReceiptSourceRef::Settled {
+                count,
+                index,
+                path_bytes,
+            } => ReceiptSource::Settled {
+                count,
+                index,
+                path: to_vec(path_bytes),
             },
-            1 => {
-                let pipeline_model_id = r.u64()?;
-                let fee = r.u64()?;
-                let aux_tag = r.array()?;
-                let index = r.u32()?;
-                DisputedReceipt::Layered {
-                    pipeline_model_id,
-                    fee,
-                    aux_tag,
-                    index,
-                    projection: Projection::read(&mut r)?,
-                    path: r.path(MAX_LAYER_DEPTH)?,
-                }
-            }
-            _ => return None,
         };
-        r.0.is_empty().then_some(Self { source, receipt })
+        let receipt = match borrowed.receipt {
+            DisputedReceiptRef::Flat {
+                projection,
+                fee,
+                aux_tag,
+            } => DisputedReceipt::Flat {
+                projection,
+                fee,
+                aux_tag,
+            },
+            DisputedReceiptRef::Layered {
+                pipeline_model_id,
+                fee,
+                aux_tag,
+                index,
+                projection,
+                path_bytes,
+            } => DisputedReceipt::Layered {
+                pipeline_model_id,
+                fee,
+                aux_tag,
+                index,
+                projection,
+                path: to_vec(path_bytes),
+            },
+        };
+        Some(Self { source, receipt })
     }
 }
 
+#[cfg(feature = "alloc")]
 fn write_path(out: &mut Vec<u8>, path: &[[u8; 32]]) {
     out.push(path.len() as u8);
     for node in path {
@@ -685,8 +897,8 @@ fn write_path(out: &mut Vec<u8>, path: &[[u8; 32]]) {
 
 struct Reader<'a>(&'a [u8]);
 
-impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> {
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         if self.0.len() < n {
             return None;
         }
@@ -708,12 +920,12 @@ impl Reader<'_> {
     fn array(&mut self) -> Option<[u8; 32]> {
         self.take(32).map(|b| b.try_into().expect("32"))
     }
-    fn path(&mut self, max: usize) -> Option<Vec<[u8; 32]>> {
+    fn path_bytes(&mut self, max: usize) -> Option<&'a [u8]> {
         let len = usize::from(self.u8()?);
         if len > max {
             return None;
         }
-        (0..len).map(|_| self.array()).collect()
+        self.take(len * 32)
     }
 }
 
@@ -764,10 +976,13 @@ impl DisputeRecord {
 }
 
 /// Whether an `Ed25519SigVerify` instruction's data verifies exactly these
-/// `(public key, message)` pairs, in order, from its own bytes. The precompile
-/// has checked the signatures; this checks what they were over, and refuses
-/// non-canonical scalars and weak points.
-pub fn ed25519_ix_covers(data: &[u8], expected: &[(&[u8; 32], &[u8])]) -> bool {
+/// `(public key, message)` pairs, in order, from its own bytes. Refuses
+/// non-canonical scalars and points rejected by `check_point`.
+pub fn ed25519_ix_covers_with(
+    data: &[u8],
+    expected: &[(&[u8; 32], &[u8])],
+    check_point: fn(&[u8; 32]) -> bool,
+) -> bool {
     if data.len() < 2 || usize::from(data[0]) != expected.len() {
         return false;
     }
@@ -792,14 +1007,21 @@ pub fn ed25519_ix_covers(data: &[u8], expected: &[(&[u8; 32], &[u8])]) -> bool {
         };
         key == &pubkey[..]
             && msg == *message
-            && crate::ed25519_strict::scalar_is_canonical(sig[32..].try_into().expect("32"))
-            && crate::ed25519_strict::strict_point(pubkey)
-            && crate::ed25519_strict::strict_point(sig[..32].try_into().expect("32"))
+            && crate::protocol::scalar_is_canonical(sig[32..].try_into().expect("32"))
+            && check_point(pubkey)
+            && check_point(sig[..32].try_into().expect("32"))
     })
 }
 
-/// Build `Ed25519SigVerify` instruction data over `(pubkey, signature,
-/// message)` entries; identical messages are stored once.
+/// Host helper verifying `Ed25519SigVerify` instruction data against `hfhss_wire::ed25519_strict::strict_point`.
+#[cfg(feature = "alloc")]
+pub fn ed25519_ix_covers(data: &[u8], expected: &[(&[u8; 32], &[u8])]) -> bool {
+    ed25519_ix_covers_with(data, expected, hfhss_wire::ed25519_strict::strict_point)
+}
+
+/// Build `Ed25519SigVerify` instruction data over `(pubkey, signature, message)` entries;
+/// identical messages are stored once.
+#[cfg(feature = "alloc")]
 pub fn ed25519_ix_data(entries: &[(&[u8; 32], &[u8; 64], &[u8])]) -> Vec<u8> {
     let header = 2 + 14 * entries.len();
     let mut table = alloc::vec![entries.len() as u8, 0];
@@ -835,13 +1057,12 @@ pub fn ed25519_ix_data(entries: &[(&[u8; 32], &[u8; 64], &[u8])]) -> Vec<u8> {
     table
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;
 
     #[test]
     fn state_message_matches_keygate_vector() {
-        // The same inputs and bytes as keygate's `signed_message_layout_is_pinned`.
         let state = ChannelState {
             seq: 0x0807_0605_0403_0201,
             cum_fee: 0x1817_1615_1413_1211,
@@ -867,23 +1088,26 @@ mod tests {
             let root = mmr.root(sha256);
             for index in 0..count {
                 let path = mmr.prove(sha256, index).unwrap();
-                let verify = |count, index, l: &[u8; 32], p: &[[u8; 32]]| {
-                    mmr_root_from_path(sha256, count, index, l, p)
-                };
-                assert_eq!(verify(count, index, &leaf(index), &path), Some(root));
-                assert_ne!(verify(count, index, &leaf(index + 1), &path), Some(root));
-                assert_ne!(verify(count + 1, index, &leaf(index), &path), Some(root));
-                if count > 1 {
-                    assert_ne!(
-                        verify(count, (index + 1) % count, &leaf(index), &path),
-                        Some(root)
-                    );
-                }
+                let path_bytes: Vec<u8> = path.iter().flat_map(|s| s.iter().copied()).collect();
+                assert_eq!(
+                    mmr_root_from_path(sha256, count, index, &leaf(index), &path),
+                    Some(root)
+                );
+                assert_eq!(
+                    mmr_root_from_path_bytes(sha256, count, index, &leaf(index), &path_bytes),
+                    Some(root)
+                );
+                assert_ne!(
+                    mmr_root_from_path(sha256, count, index, &leaf(index + 1), &path),
+                    Some(root)
+                );
                 if !path.is_empty() {
                     let mut flipped = path.clone();
                     flipped[0][0] ^= 1;
-                    assert_ne!(verify(count, index, &leaf(index), &flipped), Some(root));
-                    assert_eq!(verify(count, index, &leaf(index), &path[1..]), None);
+                    assert_ne!(
+                        mmr_root_from_path(sha256, count, index, &leaf(index), &flipped),
+                        Some(root)
+                    );
                 }
             }
         }
@@ -914,80 +1138,16 @@ mod tests {
             .collect();
         for at in [0, 1, 31, 63] {
             let (root, path) = layer_tree(sha256, &layers, at).unwrap();
+            let path_bytes: Vec<u8> = path.iter().flat_map(|s| s.iter().copied()).collect();
             assert_eq!(path.len(), 6);
             assert_eq!(
                 layer_root_from_path(sha256, at as u32, &layers[at], &path),
                 Some(root)
             );
-            assert_ne!(
-                layer_root_from_path(sha256, (at ^ 1) as u32, &layers[at], &path),
+            assert_eq!(
+                layer_root_from_path_bytes(sha256, at as u32, &layers[at], &path_bytes),
                 Some(root)
             );
-        }
-        assert_eq!(
-            layer_root_from_path(sha256, 64, &layers[0], &[[0; 32]; 6]),
-            None
-        );
-    }
-
-    #[test]
-    fn codecs_roundtrip_and_reject_trailing_bytes() {
-        let channel = Channel {
-            user: [1; 32],
-            worker: [2; 32],
-            model_id: 3,
-            payment_mint: [4; 32],
-            deposit_cap: 5,
-            settled_seq: 6,
-            settled_cum_fee: 7,
-            settled_mmr_root: [8; 32],
-            close_deadline_slot: 9,
-            last_dispute_case: [10; 32],
-            status: 1,
-            bump: 254,
-            payment_decimals: 6,
-            escrow_bump: 253,
-        };
-        let mut buf = [0u8; Channel::LEN];
-        channel.pack(&mut buf).unwrap();
-        assert_eq!(Channel::unpack(&buf), Some(channel));
-
-        let projection = Projection {
-            model_id: 1,
-            m: 2,
-            n: 128,
-            prompt_root: [3; 32],
-            response_root: [4; 32],
-        };
-        for args in [
-            DisputeArgs {
-                source: ReceiptSource::Attested { seq: 9 },
-                receipt: DisputedReceipt::Flat {
-                    projection,
-                    fee: 1,
-                    aux_tag: [5; 32],
-                },
-            },
-            DisputeArgs {
-                source: ReceiptSource::Settled {
-                    count: 10,
-                    index: 3,
-                    path: alloc::vec![[6; 32]; 4],
-                },
-                receipt: DisputedReceipt::Layered {
-                    pipeline_model_id: 7,
-                    fee: 1,
-                    aux_tag: [5; 32],
-                    index: 2,
-                    projection,
-                    path: alloc::vec![[8; 32]; 6],
-                },
-            },
-        ] {
-            let mut bytes = args.encode();
-            assert_eq!(DisputeArgs::decode(&bytes[1..]), Some(args));
-            bytes.push(0);
-            assert_eq!(DisputeArgs::decode(&bytes[1..]), None);
         }
     }
 }

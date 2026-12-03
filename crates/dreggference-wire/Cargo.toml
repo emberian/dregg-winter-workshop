@@ -3,13 +3,11 @@ name = "dreggference-wire"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pure #![no_std] + alloc deterministic codecs and verifiers for dreggference backed by dsig-field, dsig-lattice-pcs, and hfhss-wire."
+description = "Zero-alloc #![no_std] protocol layouts, DRGCHN01 inference channels, and PTQ1_0 admissibility helpers backed by dsig-field and hfhss-wire."
 
 [dependencies]
-dsig-field = { git = "https://github.com/emberian/dsig-v2.git", rev = "2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2", default-features = false }
-dsig-lattice-pcs = { git = "https://github.com/emberian/dsig-v2.git", rev = "2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2", default-features = false }
-hfhss-wire = { git = "https://github.com/emberian/hfhss.git", rev = "fd764cf8bdc7e849bdeb20b3d72e932ba228135d", default-features = false }
-ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc", "std"], optional = true }
+dsig-field = { git = "https://github.com/emberian/dsig-v2.git", rev = "05a72ca22fec8dc8cce0f76767c6d46c85bd5f68", default-features = false }
+hfhss-wire = { git = "https://github.com/emberian/hfhss.git", rev = "7cec26f322d55233bb522f8cbc5f7a27b69e037c", default-features = false }
 sha2 = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]
@@ -20,5 +18,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"
 
 [features]
 default = ["alloc"]
-alloc = ["dsig-field/alloc", "dsig-lattice-pcs/alloc", "hfhss-wire/alloc", "dep:sha2"]
-std = ["alloc", "dsig-field/std", "dsig-lattice-pcs/std", "hfhss-wire/std", "dep:ed25519-dalek"]
+alloc = ["dsig-field/alloc", "hfhss-wire/alloc", "dep:sha2"]
+std = ["alloc", "dsig-field/std", "hfhss-wire/std"]

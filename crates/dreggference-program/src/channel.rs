@@ -1,23 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! `DRGCHN01` inference payment channels (instructions `31..=37`).
-//!
-//! A channel escrows a deposit for one bonded worker. The two parties co-sign
-//! cumulative states off chain; any such state with a higher sequence number
-//! pays the worker the increase at once. The channel's `user` key only signs
-//! states. Funding and refunds belong to the `owner` committed in the channel
-//! nonce, so the user key may live in a signer that cannot sign transactions.
-//!
-//! Disputes are separate accounts, one per `PTJ1` case, so neither side can
-//! block the other by occupying the channel.
+//! Zero-alloc `DRGCHN01` inference payment channels (instructions `7..=13`, `0 B` heap).
 
 use dreggference_wire::channel::{
-    attest_message, case_len, channel_nonce, court_width, ed25519_ix_covers, mmr_root_from_path,
-    nonce_open_slot, statement_digest, Channel, ChannelState, ChannelStatus, DisputeArgs,
-    DisputeRecord, DisputedReceipt, ReceiptSource, CASE_LEN_K5120, CASE_LEN_WIDE,
-    OPEN_WINDOW_SLOTS, SEED_CASE, SEED_CHANNEL, SEED_CHANNEL_ESCROW, SEED_SLASHED, SLASHED_DISC,
+    attest_message, case_len, channel_nonce, court_width, ed25519_ix_covers_with,
+    mmr_root_from_path_bytes, nonce_open_slot, statement_digest, Channel, ChannelState,
+    ChannelStatus, DisputeArgsRef, DisputeRecord, DisputedReceiptRef, ReceiptSourceRef,
+    CASE_LEN_K5120, CASE_LEN_WIDE, OPEN_WINDOW_SLOTS, SEED_CASE, SEED_CHANNEL,
+    SEED_CHANNEL_ESCROW, SEED_SLASHED, SLASHED_DISC,
 };
 use dreggference_wire::protocol::{
-    compute_reputation_weight, compute_zero_custodian_split, DreggError, ProtocolConfig,
+    compute_channel_split, compute_reputation_weight, DreggError, ProtocolConfig,
     COLUMN_BOND_LAMPORTS, COLUMN_REVIEW_SLOTS, ED25519_PROGRAM_ID, NATIVE_SOL_MINT,
 };
 use pinocchio::{
@@ -32,11 +24,11 @@ use solana_sha256_hasher::hashv;
 
 use crate::cpi::{
     close_pda_account, create_pda_account, err, is_token_2022_program, is_valid_token_program,
-    token_initialize_account3, token_transfer_checked, transfer_pda_lamports_indexed, verify_pda,
-    writable_data, SPL_TOKEN_ACCOUNT_LEN,
+    strict_ed25519_point, token_initialize_account3, token_transfer_checked,
+    transfer_pda_lamports_indexed, verify_pda, writable_data, SPL_TOKEN_ACCOUNT_LEN,
 };
 use crate::processor::{
-    committee_bond, load_config, load_model, release_challenge, require_program_owned,
+    load_config, load_model, operator_bond_for, release_challenge, require_program_owned,
     slash_operator_bond_indexed, store_bond, update_registry_weight, verify_token_account,
 };
 
@@ -55,8 +47,6 @@ fn store_channel(account: &mut AccountView, channel: &Channel) -> ProgramResult 
         .ok_or(err(DreggError::InvalidAccountData))
 }
 
-/// Check `nonce` against the channel's address, which makes it usable as a
-/// signer seed and as the owner commitment.
 fn check_nonce(
     account: &AccountView,
     program: &Address,
@@ -81,8 +71,8 @@ fn check_owner(owner: &AccountView, nonce: &[u8; 32]) -> ProgramResult {
     Ok(())
 }
 
-/// The instruction before this one must be an Ed25519 verification of exactly
-/// `expected`.
+/// The instruction immediately before this one must be an `Ed25519SigVerify` precompile
+/// proving exactly `expected`.
 fn require_signed(sysvar: &AccountView, expected: &[(&[u8; 32], &[u8])]) -> ProgramResult {
     let instructions = Instructions::try_from(sysvar)?;
     let previous = instructions
@@ -91,14 +81,17 @@ fn require_signed(sysvar: &AccountView, expected: &[(&[u8; 32], &[u8])]) -> Prog
         .ok_or(err(DreggError::Unauthorized))?;
     let precompile = instructions.load_instruction_at(usize::from(previous))?;
     if precompile.get_program_id().as_array() != &ED25519_PROGRAM_ID
-        || !ed25519_ix_covers(precompile.get_instruction_data(), expected)
+        || !ed25519_ix_covers_with(
+            precompile.get_instruction_data(),
+            expected,
+            strict_ed25519_point,
+        )
     {
         return Err(err(DreggError::Unauthorized));
     }
     Ok(())
 }
 
-/// Account count of the settlement block starting at `model`.
 const fn settle_len(spl: bool) -> usize {
     if spl {
         10
@@ -107,11 +100,9 @@ const fn settle_len(spl: bool) -> usize {
     }
 }
 
-/// Verify a co-signed state and pay the worker the increase in cumulative fee.
-///
-/// Settlement block at `at`: model, instructions sysvar, worker bond,
-/// registry, worker payee, treasury payee, royalty payee, and for token
-/// channels escrow, mint, token program.
+/// Verify a co-signed state and pay the worker the increase in cumulative fee:
+/// `100%` GPU worker / `0%` treasury in `$DREGG` (net of royalty, auto-compounding into vault),
+/// `85/15` in SOL/SPL.
 #[inline(never)]
 fn apply_state(
     program: &Address,
@@ -146,13 +137,13 @@ fn apply_state(
         return Err(err(DreggError::InvalidAccountData));
     }
     let is_dregg = channel.payment_mint == cfg.dregg_mint;
-    let split = compute_zero_custodian_split(delta, is_dregg, cfg.treasury_bps, model.royalty_bps)
+    let split = compute_channel_split(delta, is_dregg, cfg.treasury_bps, model.royalty_bps)
         .ok_or(err(DreggError::ArithmeticOverflow))?;
     let (worker_pay, treasury_pay, royalty_pay) = (at + 4, at + 5, at + 6);
 
     if channel.payment_mint == NATIVE_SOL_MINT {
         let payees = [
-            (worker_pay, channel.worker, split.gpu_payout),
+            (worker_pay, channel.worker, split.worker_payout),
             (treasury_pay, cfg.builder_treasury, split.treasury_payout),
             (
                 royalty_pay,
@@ -179,9 +170,9 @@ fn apply_state(
         return Err(err(DreggError::MintMismatch));
     }
     check_escrow(program, accounts, channel, escrow, token)?;
-    let mut bond = committee_bond(&accounts[at + 2], program, &channel.worker)?;
+    let mut bond = operator_bond_for(&accounts[at + 2], program, &channel.worker)?;
     let compound = is_dregg && bond.can_compound();
-    let token_program = *accounts[token].address();
+    let token_program = accounts[token].address().clone();
     if compound {
         if accounts[worker_pay].address().as_array() != &bond.vault {
             return Err(err(DreggError::Unauthorized));
@@ -204,7 +195,7 @@ fn apply_state(
     ];
     let signer = [Signer::from(&seeds)];
     for (index, key, amount) in [
-        (worker_pay, None, split.gpu_payout),
+        (worker_pay, None, split.worker_payout),
         (
             treasury_pay,
             Some(cfg.builder_treasury),
@@ -241,7 +232,7 @@ fn apply_state(
     if compound {
         bond.bonded_amount = bond
             .bonded_amount
-            .checked_add(split.gpu_payout)
+            .checked_add(split.worker_payout)
             .ok_or(err(DreggError::ArithmeticOverflow))?;
         bond.reputation_weight =
             compute_reputation_weight(bond.bonded_amount, cfg.max_bond_cap, bond.epochs_clean);
@@ -274,10 +265,6 @@ fn check_escrow(
     )
 }
 
-/// Refund everything that remains to the owner and delete the channel.
-///
-/// `owner` is the owner's wallet; token channels also name escrow, mint,
-/// token program and the owner's token account.
 #[inline(never)]
 fn close_channel(
     program: &Address,
@@ -373,8 +360,7 @@ pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8])
     }
     let cfg = load_config(&accounts[2], program)?;
     let model = load_model(&accounts[3], program)?;
-    // A channel for a model the court cannot judge could never be disputed.
-    if !court_width(model.dim_k) || model.dim_r != 128 {
+    if model.block_admissible_flag != 1 || !court_width(model.dim_k) || model.dim_r != 128 {
         return Err(err(DreggError::ChannelDisputeInvalid));
     }
     require_program_owned(&accounts[4], program)?;
@@ -384,7 +370,7 @@ pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8])
         .ok_or(err(DreggError::InvalidAccountData))?
         .try_into()
         .expect("32");
-    let bond = committee_bond(&accounts[4], program, &worker)?;
+    let bond = operator_bond_for(&accounts[4], program, &worker)?;
     if bond.active == 0 || bond.bonded_amount < cfg.min_operator_bond {
         return Err(err(DreggError::OperatorNotActive));
     }
@@ -420,7 +406,7 @@ pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8])
         if mint == NATIVE_SOL_MINT {
             return Err(err(DreggError::MintMismatch));
         }
-        let channel_key = *accounts[1].address();
+        let channel_key = accounts[1].address().clone();
         let escrow_bump = verify_pda(
             accounts[8].address(),
             &[SEED_CHANNEL_ESCROW, channel_key.as_ref()],
@@ -481,9 +467,6 @@ pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8])
     )
 }
 
-/// Accounts: channel, config, settlement block; to close also the owner
-/// wallet, the worker as signer, and for token channels the owner's token
-/// account. Body: nonce, state, close flag.
 #[inline(never)]
 pub(crate) fn checkpoint_or_close(
     program: &Address,
@@ -509,7 +492,6 @@ pub(crate) fn checkpoint_or_close(
         return Err(ProgramError::NotEnoughAccountKeys);
     }
     let cfg = load_config(&accounts[1], program)?;
-    // Closing at the state already settled needs no new signatures.
     let settled = close
         && state.seq == channel.settled_seq
         && state.cum_fee == channel.settled_cum_fee
@@ -519,8 +501,6 @@ pub(crate) fn checkpoint_or_close(
     }
     store_channel(&mut accounts[0], &channel)?;
     if close {
-        // Ending the channel early forfeits any newer state the worker holds,
-        // so only the worker may do it.
         let worker = &accounts[closing_at + 1];
         if !worker.is_signer() || worker.address().as_array() != &channel.worker {
             return Err(ProgramError::MissingRequiredSignature);
@@ -531,8 +511,6 @@ pub(crate) fn checkpoint_or_close(
     Ok(())
 }
 
-/// Accounts: channel, config, actor (signer), owner; with a state also the
-/// settlement block. Body: nonce, flag, optional state.
 #[inline(never)]
 pub(crate) fn force_close_init(
     program: &Address,
@@ -578,8 +556,6 @@ pub(crate) fn force_close_init(
     store_channel(&mut accounts[0], &channel)
 }
 
-/// Permissionless after the deadline. Accounts: channel, owner; for token
-/// channels escrow, mint, token program, owner token account. Body: nonce.
 #[inline(never)]
 pub(crate) fn force_close_finalize(
     program: &Address,
@@ -613,19 +589,14 @@ pub(crate) fn force_close_finalize(
     )
 }
 
-/// Open a `PTJ1` case on one projection the worker committed to.
-///
-/// Accounts: opener, config, channel, model, case (signer, court-owned),
-/// court, dispute record, worker bond, system; for an attested receipt also
-/// the instructions sysvar.
 #[inline(never)]
 pub(crate) fn dispute(
     program: &Address,
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    let args = DisputeArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
-    let attested = matches!(args.source, ReceiptSource::Attested { .. });
+    let args = DisputeArgsRef::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let attested = matches!(args.source, ReceiptSourceRef::Attested { .. });
     if accounts.len() != 9 + usize::from(attested) || !accounts[0].is_signer() {
         return Err(ProgramError::NotEnoughAccountKeys);
     }
@@ -638,7 +609,7 @@ pub(crate) fn dispute(
         || projection.n != model.dim_n
         || !court_width(model.dim_k)
         || model.dim_r != 128
-        || (matches!(args.receipt, DisputedReceipt::Flat { .. })
+        || (matches!(args.receipt, DisputedReceiptRef::Flat { .. })
             && model.model_id != channel.model_id)
     {
         return Err(err(DreggError::ChannelDisputeInvalid));
@@ -647,14 +618,18 @@ pub(crate) fn dispute(
         .receipt
         .leaf(sha)
         .ok_or(err(DreggError::ChannelDisputeInvalid))?;
-    match &args.source {
-        ReceiptSource::Attested { seq } => {
-            let message = attest_message(accounts[2].address().as_array(), *seq, &leaf);
+    match args.source {
+        ReceiptSourceRef::Attested { seq } => {
+            let message = attest_message(accounts[2].address().as_array(), seq, &leaf);
             require_signed(&accounts[9], &[(&channel.worker, &message)])?;
         }
-        ReceiptSource::Settled { count, index, path } => {
+        ReceiptSourceRef::Settled {
+            count,
+            index,
+            path_bytes,
+        } => {
             if channel.settled_mmr_root == [0; 32]
-                || mmr_root_from_path(sha, *count, *index, &leaf, path)
+                || mmr_root_from_path_bytes(sha, count, index, &leaf, path_bytes)
                     != Some(channel.settled_mmr_root)
             {
                 return Err(err(DreggError::ChannelDisputeInvalid));
@@ -684,7 +659,7 @@ pub(crate) fn dispute(
         &projection.response_root,
         model.dim_k,
     );
-    let case_key = *accounts[4].address();
+    let case_key = accounts[4].address().clone();
     let bump = verify_pda(
         accounts[6].address(),
         &[SEED_CASE, case_key.as_ref()],
@@ -753,7 +728,7 @@ pub(crate) fn dispute(
     record
         .pack(&mut writable_data(&mut accounts[6])?)
         .ok_or(err(DreggError::InvalidAccountData))?;
-    let mut bond = committee_bond(&accounts[7], program, &channel.worker)?;
+    let mut bond = operator_bond_for(&accounts[7], program, &channel.worker)?;
     bond.withdraw_locked_until_slot = bond.withdraw_locked_until_slot.max(deadline_slot);
     bond.active_challenges = bond
         .active_challenges
@@ -769,8 +744,6 @@ fn load_record(account: &AccountView, program: &Address) -> Result<DisputeRecord
     DisputeRecord::unpack(&account.try_borrow()?).ok_or(err(DreggError::InvalidAccountData))
 }
 
-/// Whether `case` is a court-owned `PTJ1` account that has found the claimed
-/// cell false.
 fn proven(case: &AccountView, court: &[u8; 32]) -> Result<bool, ProgramError> {
     if !case.owned_by(&Address::new_from_array(*court)) {
         return Ok(false);
@@ -781,11 +754,6 @@ fn proven(case: &AccountView, court: &[u8; 32]) -> Result<bool, ProgramError> {
         && v[140..142] == [2, 3])
 }
 
-/// Claim a proven case: slash the worker once for this statement.
-///
-/// Accounts: payer, config, registry, record, worker bond, worker vault,
-/// opener `$DREGG`, treasury `$DREGG`, `$DREGG` mint, Token-2022, case,
-/// slashed marker, opener wallet, system.
 #[inline(never)]
 pub(crate) fn slash(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     if !body.is_empty() || accounts.len() != 14 || !accounts[0].is_signer() {
@@ -832,7 +800,6 @@ pub(crate) fn slash(program: &Address, accounts: &mut [AccountView], body: &[u8]
         program,
     )?;
     let bump_s = [bump];
-    // Creation fails if this statement was already slashed.
     create_pda_account(
         &accounts[0],
         &accounts[11],
@@ -865,11 +832,6 @@ pub(crate) fn slash(program: &Address, accounts: &mut [AccountView], body: &[u8]
     close_pda_account(&mut head[3], &mut tail[0])
 }
 
-/// Release a case that did not lead to a slash: after its deadline, unproven;
-/// or at once if another case already slashed the same statement.
-///
-/// Accounts: config, record, case, worker bond, worker wallet, opener wallet,
-/// slashed marker.
 #[inline(never)]
 pub(crate) fn release(
     program: &Address,
@@ -899,7 +861,6 @@ pub(crate) fn release(
         {
             return Err(err(DreggError::ChallengeWindowActive));
         }
-        // An unproven case compensates the worker for the locked bond.
         transfer_pda_lamports_indexed(accounts, 1, 4, COLUMN_BOND_LAMPORTS)?;
     }
     release_challenge(&mut accounts[3], program, &record.worker)?;
