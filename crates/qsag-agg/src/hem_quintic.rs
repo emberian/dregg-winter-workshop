@@ -340,24 +340,77 @@ fn prove_inner(
     #[cfg(feature = "vulkan")] gpu: Option<&qsag_accel::vulkan::PublicVulkanFp5Session<'_>>,
 ) -> Result<HemQuinticProof, Error> {
     let st = statement(profile, pks, bitmap, mode)?;
-    if sigs.len() != st.signers.len()
-        || !st
-            .signers
-            .iter()
-            .zip(sigs)
-            .all(|(s, sig)| verify_individual_signature_with_mu(&s.pk, s.mu, sig))
-    {
+    let verified = {
+        let _p = crate::profile::span("hqm2_sig_verify");
+        let signers = &st.signers;
+        let verify_range = |lo: usize, hi: usize| {
+            (lo..hi)
+                .all(|i| verify_individual_signature_with_mu(&signers[i].pk, signers[i].mu, &sigs[i]))
+        };
+        #[cfg(feature = "std")]
+        {
+            let n = sigs.len().min(signers.len());
+            let workers = crate::parallel_workers().min(n.max(1));
+            if workers > 1 {
+                let per = n.div_ceil(workers);
+                let parts = std::thread::scope(|scope| {
+                    let jobs: Vec<_> = (0..n)
+                        .step_by(per)
+                        .map(|lo| {
+                            let hi = (lo + per).min(n);
+                            let f = &verify_range;
+                            crate::spawn_bounded(scope, move || f(lo, hi))
+                        })
+                        .collect();
+                    jobs.into_iter().map(crate::join_worker).collect::<Vec<bool>>()
+                });
+                parts.into_iter().all(|ok| ok)
+            } else {
+                verify_range(0, n)
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        verify_range(0, sigs.len().min(signers.len()))
+    };
+    if sigs.len() != st.signers.len() || !verified {
         return Err(Error::Signature);
     }
     #[cfg(feature = "std")]
     let _permit = crate::prover_admission::acquire();
     let mut rows = vec![[F::ZERO; NUM_TRACE_COLS]; 1 << st.circuit.log_rows()];
-    for (i, slot) in rows.chunks_mut(st.circuit.rows_per_signer()).enumerate() {
-        if let Some(s) = st.signers.get(i) {
-            populate_active_signer_rows(&st.circuit.program, &s.pk, s.mu, &sigs[i], slot);
-        } else {
-            populate_inactive_signer_rows(slot, &[]);
+    {
+        let _p = crate::profile::span("hqm2_trace_populate");
+        let per_signer = st.circuit.rows_per_signer();
+        let program = &st.circuit.program;
+        let signers = &st.signers;
+        let populate_range = |part: &mut [[F; NUM_TRACE_COLS]], first: usize| {
+            for (j, slot) in part.chunks_mut(per_signer).enumerate() {
+                let i = first + j;
+                if let Some(s) = signers.get(i) {
+                    populate_active_signer_rows(program, &s.pk, s.mu, &sigs[i], slot);
+                } else {
+                    populate_inactive_signer_rows(slot, &[]);
+                }
+            }
+        };
+        #[cfg(feature = "std")]
+        {
+            let slots = rows.len() / per_signer;
+            let workers = crate::parallel_workers().min(slots.max(1));
+            if workers > 1 {
+                let per = slots.div_ceil(workers) * per_signer;
+                std::thread::scope(|scope| {
+                    for (k, part) in rows.chunks_mut(per).enumerate() {
+                        let f = &populate_range;
+                        crate::spawn_bounded(scope, move || f(part, k * (per / per_signer)));
+                    }
+                });
+            } else {
+                populate_range(&mut rows, 0);
+            }
         }
+        #[cfg(not(feature = "std"))]
+        populate_range(&mut rows, 0);
     }
     let payload = match profile {
         HemQuinticProfile::TurboShake400 => whir::prove(

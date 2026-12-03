@@ -130,19 +130,28 @@ where
         });
         for bit in chunk_bits..ell {
             let stride = 1usize << bit;
+            let sub_len = (stride / threads).max(1);
+            // One scope per bit with at most `threads` spawns: the (block, sub-chunk)
+            // subtraction jobs are disjoint, collected first, then dealt out in ranges.
+            let mut jobs = Vec::new();
             for block in coeffs.chunks_mut(stride * 2) {
                 let (lo, hi) = block.split_at_mut(stride);
-                let sub_len = (stride / threads).max(1);
-                std::thread::scope(|scope| {
-                    for (lo_c, hi_c) in lo.chunks(sub_len).zip(hi.chunks_mut(sub_len)) {
-                        crate::spawn_bounded(scope, move || {
+                for (lo_c, hi_c) in lo.chunks(sub_len).zip(hi.chunks_mut(sub_len)) {
+                    jobs.push((lo_c, hi_c));
+                }
+            }
+            let per_worker = jobs.len().div_ceil(threads).max(1);
+            std::thread::scope(|scope| {
+                for worker_jobs in jobs.chunks_mut(per_worker) {
+                    crate::spawn_bounded(scope, move || {
+                        for (lo_c, hi_c) in worker_jobs.iter_mut() {
                             for (h, &l) in hi_c.iter_mut().zip(lo_c.iter()) {
                                 *h -= l;
                             }
-                        });
-                    }
-                });
-            }
+                        }
+                    });
+                }
+            });
         }
         return;
     }
@@ -164,25 +173,11 @@ where
     T: Send,
     F: Fn(usize) -> T + Sync,
 {
-    #[cfg(feature = "std")]
-    if out.len() >= 8_192 {
-        let threads = crate::parallel_workers().min(out.len());
-        let chunk = out.len().div_ceil(threads);
-        let f_ref = &f;
-        std::thread::scope(|scope| {
-            for (t_idx, sub) in out.chunks_mut(chunk).enumerate() {
-                crate::spawn_bounded(scope, move || {
-                    for (off, dst) in sub.iter_mut().enumerate() {
-                        *dst = f_ref(t_idx * chunk + off);
-                    }
-                });
-            }
-        });
-        return;
-    }
-    for (i, dst) in out.iter_mut().enumerate() {
-        *dst = f(i);
-    }
+    crate::zk_hem::v2::pcs::par_chunks_mut(out, |off, part| {
+        for (i, dst) in part.iter_mut().enumerate() {
+            *dst = f(off + i);
+        }
+    });
 }
 
 #[cfg(test)]

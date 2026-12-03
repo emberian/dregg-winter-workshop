@@ -587,3 +587,49 @@ fn vulkan_wire_parity_hqm2() {
     }
     assert_eq!(backend.cpu_fallback_count(), 0);
 }
+
+/// Small-committee prover benchmark (`1, 2, 4, 8` Jorts signers, `TurboShake400`): prints prove
+/// and verify wall time, wire bytes and a proof-bytes digest per committee size. The digest is
+/// the bit-identity control for prover-only changes: it must not move when the proof format is
+/// unchanged.
+#[test]
+#[ignore = "small-committee prover benchmark"]
+fn hqm2_small_committee_timings() {
+    for n in [1usize, 2, 4, 8] {
+        let mut keys: Vec<_> = (0..n)
+            .map(|i| ValidatorKeypair::keygen_deterministic(AggSigProfile::JortsPoseidon2, &[7; 32], i as u32))
+            .collect();
+        let pks: Vec<_> = keys.iter().map(|k| k.pk).collect();
+        let msg = b"small-committee-bench";
+        let mode = SigningMode::SharedMessage(msg);
+        let sigs: Vec<_> = keys
+            .iter_mut()
+            .map(|k| k.sign_stateful_for_unit_test(msg, 0).unwrap())
+            .collect();
+        let bitmap =
+            SignerBitmap::from_active_indices(n as u32, &(0..n).collect::<Vec<_>>()).unwrap();
+        let start = std::time::Instant::now();
+        let proof =
+            prove_hem_quintic_128(HemQuinticProfile::TurboShake400, &pks, &bitmap, &mode, &sigs)
+                .unwrap();
+        let prove = start.elapsed();
+        let bytes = proof.to_bytes();
+        let start = std::time::Instant::now();
+        assert!(verify_hem_quintic_128(
+            HemQuinticProfile::TurboShake400,
+            &pks,
+            &mode,
+            &proof
+        ));
+        let verify = start.elapsed();
+        let digest = crate::sponge::cshake256_32(b"QSAG.TEST.HQM2_SMALL_COMMITTEE", &bytes);
+        let digest_hex: alloc::string::String =
+            digest.iter().map(|b| std::format!("{b:02x}")).collect();
+        std::println!(
+            "signers={n} prove_ms={:.3} verify_ms={:.3} bytes={} digest={digest_hex}",
+            prove.as_secs_f64() * 1000.0,
+            verify.as_secs_f64() * 1000.0,
+            bytes.len(),
+        );
+    }
+}

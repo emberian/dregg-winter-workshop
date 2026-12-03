@@ -374,6 +374,23 @@ Verification time is dominated by work outside the Stage-0 queries.
 
 **What is open.** The composition of the fold levels with the sumcheck, the batching of the DEEP claims and the code switch (BEEP Theorems 4.3 and 4.6) is not formalized. The certificate uses the virtual-domain convention of `stage_lists_v2`, one level per binary fold on $n\,2^j$ points. The v2 fold is the CWYZ affine bridge fold, not the linear fold of Theorem 3.4; BEEP Theorem 5.3 (affine folding) is not formalized. The DeepList transcript is not implemented. Its $2m$ evaluations per fold would be revealed values, so the zero-knowledge mask budget of Lemma V2.3 would have to cover them. The rate-half profile now runs at the Johnson radius with no transcript change (§2.3.1).
 
+#### 2.3.3 Proof-of-work grinding (quantified, not deployed)
+
+No profile grinds (§1): the schedules of tags 16–19 are minimal at their certified bars with zero PoW credit (`bounds::tests::stage0_queries_are_minimal`, `rate_half_budget_matches_lean_certificate`). This section prices the alternative. If a nonce gated the Stage-0 root, every Fiat–Shamir round after the root would carry a $2^{-g}$ factor inside the same exponent as its round-by-round error: a joint Grover search over a PoW-valid nonce and a query hit marks density $2^{-g}\varepsilon$, so the compiled bar on the unground report drops from $128$ to $128 - g/2$ bits of `qrom_work_bits` (the RBR term binds — `Query(0)` is the binding round at every deployed size, `bounds::tests::print_v2_tables` — and the digest term is unaffected). The shift is exact, not halved, because the $g$ sits inside the $Q^2\varepsilon$ exponent.
+
+`bounds::tests::print_grinding_tradeoffs` computes the byte-optimal Stage-0 count per grinding level (byte-optimal, not soundness-minimal: the sibling bound $q(\log L - \lfloor\log_2 q\rfloor)$ jumps when $q$ crosses a power of two, so counts just above $2^k$ are locally optimal). Expected prover work is $2^g$ hashes, parallel; the verifier checks one.
+
+| profile, size | deployed $Q$ / bytes | $g=8$ | $g=16$ | $g=24$ | $g=32$ |
+| --- | --- | --- | --- | --- | --- |
+| Johnson, $2^{17}$ | 267 / 347,160 | 259 (−1.4%) | 256 (−2.0%) | 256 (−2.0%) | 235 (−2.4%) |
+| Johnson, $2^{24}$ | 266 / 641,042 | 258 (−1.5%) | 256 (−1.8%) | 242 (−2.5%) | 234 (−4.1%) |
+| Rate-half, $2^{17}$ | 526 / 457,212 | 512 (−1.6%) | 512 (−1.6%) | 512 (−1.6%) | 464 (−2.1%) |
+| Rate-half, $2^{24}$ | 558 / 930,970 | 540 (−2.1%) | 523 (−4.1%) | 512 (−5.4%) | 489 (−5.4%) |
+
+`bounds::tests::grinding_tradeoff_rows_are_pinned` pins the quoted rows against the calculator.
+
+The savings saturate at the sibling-count discontinuities: between $g \approx 10$ and $g \approx 24$ the byte-optimal Johnson count sits at $2^8$ queries and the rate-half count at $2^9$, so extra prover work buys nothing until the next cliff. Shipping any row requires a transcript nonce absorbed with the Stage-0 root, a wire nonce field and verifier check, a re-run of the Lean rate-half certificates at the reduced target (the `decide +kernel` checks of §2.3.1 with $T = 266 - g$), and a QROM grinding lemma for the compilation of §2.7, which is not mechanized today. Against that: 1.5–5% of the wire. The verdict is to keep zero grinding and revisit only with the next wire-format version.
+
 ### 2.4 Jointly Masked LogUp (`LookupV2Proof`) and Split-Share Opening (`QSAGZKS2`)
 
 - **Jointly masked LogUp (`v2/protocol.rs`, `[cited: [Hab22] Lemma 5]`, `[lean: ZkHemV2ComposedZkAndCerts.lean]`).**
