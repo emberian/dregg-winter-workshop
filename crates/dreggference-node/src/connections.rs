@@ -5,6 +5,11 @@ use std::time::{Duration, Instant};
 
 pub(crate) static HTTP_REQUESTS: ConnectionSlots = ConnectionSlots(Mutex::new(Vec::new()));
 
+const MAX_ACTIVE_CONNS: usize = 64;
+const MAX_PER_PEER: usize = 16;
+/// Idle/lifetime guard for persistent `Keep-Alive` and `DRGBIN01` pooled sessions.
+const MAX_CONN_LIFETIME: Duration = Duration::from_secs(600);
+
 struct Pending {
     peer: IpAddr,
     socket: TcpStream,
@@ -24,13 +29,15 @@ impl ConnectionSlots {
     pub fn acquire(&'static self, peer: IpAddr, stream: &TcpStream) -> Option<Permit> {
         let mut pending = self.0.lock().ok()?;
         pending.retain(|entry| {
-            if entry.started.elapsed() < Duration::from_secs(10) {
+            if entry.started.elapsed() < MAX_CONN_LIFETIME {
                 return true;
             }
             let _ = entry.socket.shutdown(Shutdown::Both);
             false
         });
-        if pending.len() >= 16 || pending.iter().filter(|entry| entry.peer == peer).count() >= 4 {
+        if pending.len() >= MAX_ACTIVE_CONNS
+            || pending.iter().filter(|entry| entry.peer == peer).count() >= MAX_PER_PEER
+        {
             return None;
         }
         let ticket = std::sync::Arc::new(());

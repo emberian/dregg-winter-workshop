@@ -92,13 +92,15 @@
       const count = C.readU32LE(raw, 8);
       return { kind: "OperatorRegistry", summary: `${pubkey.slice(0, 10)}… | DRGREG02 operators=${count}` };
     }
-    if (tag8 === "DRGMODL2" && raw.length >= 132) {
+    if (tag8 === "DRGMODL2" && raw.length >= 136) {
       const modelId = C.readU64LE(raw, 8);
       const k = C.readU32LE(raw, 84);
       const n = C.readU32LE(raw, 88);
-      const adm = raw[96];
-      const royalty = C.readU16LE(raw, 129);
-      return { kind: "ModelRecord", summary: `model #${modelId} | ${k}x${n} admissible=${adm} royalty=${royalty}bps` };
+      const numLayers = C.readU32LE(raw, 96);
+      const adm = raw[100];
+      const royalty = C.readU16LE(raw, 133);
+      const shape = numLayers > 1 ? `manifest(${numLayers} matrices)` : `${k}x${n}`;
+      return { kind: "ModelRecord", summary: `model #${modelId} | ${shape} admissible=${adm} royalty=${royalty}bps` };
     }
     if (tag8 === "DRGOPBD4" && raw.length >= 148) {
       const op = C.bytesToBase58(raw.slice(8, 40));

@@ -16,6 +16,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dark_pouw::stream_reinspire::StreamPackingSketch;
 use dark_pouw::xof::SeedSource;
+use dreggference_node::binwire::{DrgBinFrame, QueryBinReq, OP_INFO};
 use dreggference_node::chain::{ChainClient, LiteSvmChainClient};
 use dreggference_node::channel::{
     ChannelSessionError, ColumnWatcher, KeygateSigner, LocalSigner, StateSigner, UserChannel,
@@ -23,11 +24,11 @@ use dreggference_node::channel::{
 use dreggference_node::http_node::{
     execute_onchain_conviction, submit_worker_checkpoint_or_close, HttpWatcherClient,
     HttpWorkerClient, QueryRequest, WatcherHttpServer, WatcherServerConfig, WorkerHttpServer,
-    WorkerServerConfig,
+    WorkerServerConfig, STREAM_CRS,
 };
 use dreggference_node::inference::{
-    Ptq1MatrixWorker, SecurityTier, StageSettledVerifier, StreamReinsPireClient, ThinClientHint,
-    PTJ1_K,
+    MobileEdgeSpecRunner, ModelSketchBundle, Ptq1MatrixWorker, SecurityTier, StageSettledVerifier,
+    StreamReinsPireClient, ThinClientHint, PTJ1_K,
 };
 use dreggference_sdk::channel::{ix_open_channel, ChannelKeys, ChannelToken};
 use dreggference_sdk::{
@@ -135,6 +136,7 @@ fn boot_cluster() -> Cluster {
                     dim_k: 5120,
                     dim_n: 128,
                     dim_r: 128,
+                    num_layers: 1,
                     block_admissible_flag: 1,
                     creator_royalty_pubkey: treasury_pk.to_bytes(),
                     royalty_bps: 0,
@@ -206,6 +208,7 @@ fn http_stream_reinspire_everyday80_2tx_dregg_settlement_and_exact_recovery() {
             model_id: 1,
             worker_keypair: c.worker_kp.insecure_clone(),
             weights: weights.clone(),
+            extra_matrices: Vec::new(),
             security: SecurityTier::Everyday80,
             stream_params_override: None,
             fee_per_prompt: 5_000,
@@ -296,6 +299,8 @@ fn http_stream_reinspire_everyday80_2tx_dregg_settlement_and_exact_recovery() {
                 m_rows: 1,
                 b_i40_b64: BASE64.encode(&b_i40),
                 session_id: Some(sid),
+                matrix_idx: 0,
+                compact: false,
             })
             .unwrap();
         let (attested, b_star) = qresp.to_attested().unwrap();
@@ -364,6 +369,7 @@ fn http_tch1_keygate_unix_socket_and_live_cheat_watcher_slash() {
             model_id: 1,
             worker_keypair: c.worker_kp.insecure_clone(),
             weights: weights.clone(),
+            extra_matrices: Vec::new(),
             security: SecurityTier::Everyday80,
             stream_params_override: Some(dark_pouw::stream_reinspire::StreamParams::insecure_test(16)),
             fee_per_prompt: 2_000,
@@ -380,6 +386,7 @@ fn http_tch1_keygate_unix_socket_and_live_cheat_watcher_slash() {
             model_id: 1,
             watcher_keypair: c.watcher_kp.insecure_clone(),
             watcher: col_watcher.clone(),
+            extra_watchers: Vec::new(),
             rpc_url: None,
             watcher_dregg_ata: Some(c.watcher_dregg),
             treasury_dregg_ata: Some(c.treasury_dregg),
@@ -464,6 +471,8 @@ fn http_tch1_keygate_unix_socket_and_live_cheat_watcher_slash() {
             m_rows: 1,
             b_i40_b64: BASE64.encode(&masked.public_b_i40),
             session_id: None,
+            matrix_idx: 0,
+            compact: false,
         })
         .unwrap();
     let (attested, _) = qresp.to_attested().unwrap();
@@ -508,4 +517,297 @@ fn http_tch1_keygate_unix_socket_and_live_cheat_watcher_slash() {
     assert_eq!(c.chain.get_token_balance(&c.watcher_dregg).unwrap(), 12_500_000_000);
     assert_eq!(c.chain.get_token_balance(&c.treasury_dregg).unwrap(), 12_500_000_000);
     let _ = c.treasury_pk;
+}
+
+#[test]
+fn drgbin01_persistent_stream_wavefront_ksk_b_star_only_zero_weight_sketch_and_3_tiers() {
+    let mut c = boot_cluster();
+    let tiles = bonsai_column::packed_weights();
+    let dir = tempfile::tempdir().unwrap();
+    let wpath = dir.path().join("weights.ptq1");
+    std::fs::write(&wpath, &tiles).unwrap();
+
+    // Tier L (Laptop) POSIX mmap zero-copy weights.
+    let weights_mmap = Ptq1MatrixWorker::from_mmap(1, PTJ1_K as u32, 128, &wpath).unwrap();
+    assert!(weights_mmap.is_mmap());
+
+    // Build & persist a signed DRGSKT01 zero-weight sketch bundle (Everyday80 production n=2048!).
+    let reg_sk = SigningKey::from_bytes(&[0x91; 32]);
+    let bundle = ModelSketchBundle::build(
+        1,
+        SecurityTier::Everyday80,
+        None,
+        &STREAM_CRS,
+        1,
+        c.worker_kp.pubkey().to_bytes(),
+        &[weights_mmap.clone()],
+        Some(&reg_sk),
+    )
+    .unwrap();
+    let sketch_path = dir.path().join("model.sketch");
+    let sketch_bytes = bundle.write_file(&sketch_path).unwrap();
+    println!("DRGSKT01 Everyday80 zero-weight bundle: {sketch_bytes} B");
+
+    // Client loads ONLY model.sketch (0 B raw weights on Tier M / Tier P client!).
+    let loaded = ModelSketchBundle::load_file(&sketch_path, false).unwrap();
+    assert_eq!(loaded.manifest_root, bonsai_column::ROOT);
+    let sm = &loaded.matrices[0];
+    assert_eq!(sm.layer_params.params.n, 2048);
+
+    // Start honest worker serving DRGBIN01 + HTTP/1.1 Keep-Alive with wavefront ksk pre-staging!
+    let srv = WorkerHttpServer::start(
+        "127.0.0.1:0",
+        WorkerServerConfig {
+            program_id: c.program_id,
+            model_id: 1,
+            worker_keypair: c.worker_kp.insecure_clone(),
+            weights: weights_mmap.clone(),
+            extra_matrices: Vec::new(),
+            security: SecurityTier::Everyday80,
+            stream_params_override: None,
+            fee_per_prompt: 3_000,
+            rpc_url: None,
+            cheat_cell: None,
+        },
+    )
+    .unwrap();
+
+    let owner = Keypair::new();
+    c.chain.request_airdrop(&owner.pubkey(), 5_000_000_000).unwrap();
+    let user_sk = SigningKey::from_bytes(&[0x42; 32]);
+    let keys = ChannelKeys::new(
+        c.program_id,
+        Address::new_from_array(user_sk.verifying_key().to_bytes()),
+        c.worker_kp.pubkey(),
+        owner.pubkey(),
+        1,
+        c.chain.get_slot().unwrap(),
+    );
+    c.chain
+        .send_and_confirm(&[ix_open_channel(&keys, 100_000, None)], &owner, &[&owner])
+        .unwrap();
+
+    let client = HttpWorkerClient::new(srv.base_url());
+    // Verify HTTP/1.1 Keep-Alive POST /bin (`application/octet-stream` DRGBIN01) works cleanly!
+    let (info_frame, _) = client
+        .post_http_bin(&DrgBinFrame {
+            stream_id: 99,
+            op: OP_INFO,
+            flags: 0,
+            matrix_idx: 0,
+            payload: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(info_frame.stream_id, 99);
+
+    let mut u_ch = UserChannel::new(
+        keys.address().to_bytes(),
+        c.worker_kp.pubkey().to_bytes(),
+        1,
+        10_000,
+        LocalSigner(user_sk.clone()),
+    );
+    let lp = &sm.layer_params;
+    let amp = lp.x_abs_max().min(4).max(1) as i8;
+    let w_int = weights_mmap.decode_int_weights().unwrap();
+
+    // Stream 3 prompts over ONE single persistent DRGBIN01 TCP connection (`b*`-only happy path!).
+    let mut last_clear = Vec::new();
+    for p_idx in 0..3u64 {
+        let seq = u_ch.next_seq();
+        let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
+        let sid = format!("bin-ev80-{seq}");
+        client.stage_ksk_bin(0, &sid, sc.upload()).unwrap();
+        let x: Vec<i8> = (0..PTJ1_K)
+            .map(|k| (((k + p_idx as usize * 11) % (2 * amp as usize + 1)) as i8) - amp)
+            .collect();
+        let (b_i40, _, _) = sc.encrypt(lp, &x).unwrap();
+
+        let (attested, b_star, wire_bytes) = client
+            .query_compact_bin(
+                0,
+                &QueryBinReq {
+                    channel: keys.address().to_bytes(),
+                    user: keys.user.to_bytes(),
+                    deposit_cap: 100_000,
+                    seq,
+                    fee: 3_000,
+                    m_rows: 1,
+                    session_id: Some(sid),
+                    b_i40: b_i40.clone(),
+                },
+            )
+            .unwrap();
+        // Verify 0 B of Y_q5 / Z_wrap transmitted on the happy path!
+        assert!(attested.y_q5.is_empty());
+        assert!(attested.z_wrap.is_empty());
+        assert!(
+            wire_bytes < 15_000,
+            "b*-only Everyday80 DRGBIN01 downlink should be ~14 KiB, got {wire_bytes}"
+        );
+        let ack = u_ch
+            .accept_b_star_only(
+                &b_i40,
+                lp,
+                &sm.mask_public,
+                &sm.packing_sketch,
+                sc.upload(),
+                &attested,
+                &b_star,
+            )
+            .unwrap();
+        let clear = sc
+            .verify_b_star_only_and_decrypt(
+                lp,
+                &sm.mask_public,
+                &sm.packing_sketch,
+                &b_i40,
+                &b_star,
+            )
+            .unwrap();
+        assert_eq!(sc.sk_reads(), 1);
+        for col in 0..128 {
+            let expected: i64 = (0..PTJ1_K)
+                .map(|k| i64::from(x[k]) * i64::from(w_int[k * 128 + col]))
+                .sum();
+            assert_eq!(clear[col], expected, "b*-only prompt {p_idx} col {col}");
+        }
+        client.ack_bin(keys.address().as_array(), &ack).unwrap();
+        last_clear = clear;
+    }
+    assert_eq!(
+        client.tcp_connections_opened(),
+        1,
+        "all 9 DRGBIN01 frames (3x ksk + 3x query + 3x ack) MUST reuse ONE persistent TCP socket!"
+    );
+    assert_eq!(srv.prestaged_hits(), 3, "every query MUST hit wavefront-prestaged H'*vec(ksk)");
+
+    // Tier M (Mobile): EdgeSovereignHead + constant-shape SpecBatcher (T = 8) on decrypted outputs!
+    let mobile_runner = MobileEdgeSpecRunner::deterministic_for_dim(64, 1024).unwrap();
+    let hidden: Vec<f32> = (0..mobile_runner.batch_rows() * 1024)
+        .map(|i| (last_clear[i % last_clear.len()] as f32) * 1e-3)
+        .collect();
+    let verified = mobile_runner.verify_spec_batch(1, &hidden);
+    assert!(!verified.emitted.is_empty());
+
+    // Tier P (Ultra-Thin Browser/Phone, 0 B raw weights!): cheat worker on b*-only ->
+    // rejects pre-decrypt (0 sk_reads, 0 payment) -> challenges /evidence/row -> Watcher slashes 50/50!
+    let cheat_srv = WorkerHttpServer::start(
+        "127.0.0.1:0",
+        WorkerServerConfig {
+            program_id: c.program_id,
+            model_id: 1,
+            worker_keypair: c.worker_kp.insecure_clone(),
+            weights: weights_mmap.clone(),
+            extra_matrices: Vec::new(),
+            security: SecurityTier::Everyday80,
+            stream_params_override: None,
+            fee_per_prompt: 3_000,
+            rpc_url: None,
+            cheat_cell: Some((0, 17)),
+        },
+    )
+    .unwrap();
+    let col_watcher = ColumnWatcher::new(5120, 128, tiles).unwrap();
+    let watcher_srv = WatcherHttpServer::start(
+        "127.0.0.1:0",
+        WatcherServerConfig {
+            program_id: c.program_id,
+            court_id: c.court_id,
+            model_id: 1,
+            watcher_keypair: c.watcher_kp.insecure_clone(),
+            watcher: col_watcher.clone(),
+            extra_watchers: Vec::new(),
+            rpc_url: None,
+            watcher_dregg_ata: Some(c.watcher_dregg),
+            treasury_dregg_ata: Some(c.treasury_dregg),
+        },
+    )
+    .unwrap();
+
+    let cheat_client = HttpWorkerClient::new(cheat_srv.base_url());
+    let mut tier_p_ch = UserChannel::new(
+        keys.address().to_bytes(),
+        c.worker_kp.pubkey().to_bytes(),
+        1,
+        10_000,
+        LocalSigner(user_sk),
+    );
+    let sc_p = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
+    cheat_client.stage_ksk_bin(0, "tier-p-1", sc_p.upload()).unwrap();
+    let x_p: Vec<i8> = (0..PTJ1_K)
+        .map(|k| (((k * 5) % (2 * amp as usize + 1)) as i8) - amp)
+        .collect();
+    let (b_p, _, _) = sc_p.encrypt(lp, &x_p).unwrap();
+    let (mut cheat_att, cheat_bs, _) = cheat_client
+        .query_compact_bin(
+            0,
+            &QueryBinReq {
+                channel: keys.address().to_bytes(),
+                user: keys.user.to_bytes(),
+                deposit_cap: 100_000,
+                seq: 1,
+                fee: 3_000,
+                m_rows: 1,
+                session_id: Some("tier-p-1".into()),
+                b_i40: b_p.clone(),
+            },
+        )
+        .unwrap();
+    assert!(cheat_att.y_q5.is_empty());
+
+    // 1. b*-only Torus Freivalds catches 1-trit cheat with 0 sk_reads & 0 payment signed!
+    let err = tier_p_ch.accept_b_star_only(
+        &b_p,
+        lp,
+        &sm.mask_public,
+        &sm.packing_sketch,
+        sc_p.upload(),
+        &cheat_att,
+        &cheat_bs,
+    );
+    assert!(matches!(err, Err(ChannelSessionError::CompactCheckFailed { row: 0 })));
+    assert_eq!(sc_p.sk_reads(), 0, "Tier P must never touch sk on cheat!");
+    assert_eq!(tier_p_ch.last_state().seq, 0, "Tier P must sign 0 payment on cheat!");
+
+    // 2. Challenge `/evidence/row` via DRGBIN01 -> StageSettledVerifier builds zero-leakage Evidence!
+    let ev_row = cheat_client
+        .evidence_row_bin(keys.address().as_array(), 1, 0)
+        .unwrap();
+    cheat_att.y_q5 = ev_row.y_q5;
+    cheat_att.z_wrap = ev_row.z_wrap;
+    let Err(ChannelSessionError::Unsettled(ev)) =
+        tier_p_ch.accept(&b_p, &sm.settled_verifier, &cheat_att)
+    else {
+        panic!("expected StageSettledVerifier to emit Evidence from /evidence/row");
+    };
+
+    // 3. Delegate to HTTP Watcher -> convicts exact col j* = 17 & slashes 50/50 on compiled SBF!
+    let w_http = HttpWatcherClient::new(watcher_srv.base_url());
+    let w_rep = w_http
+        .report_evidence(c.worker_kp.pubkey().as_array(), &ev, false)
+        .unwrap();
+    assert!(w_rep.convicted);
+    assert_eq!((w_rep.row, w_rep.col), (0, 17));
+    let conv = col_watcher
+        .convict(c.worker_kp.pubkey().as_array(), &ev)
+        .unwrap();
+    let onchain = execute_onchain_conviction(
+        &mut c.chain,
+        &c.program_id,
+        &c.court_id,
+        &c.watcher_kp,
+        &keys.address(),
+        &c.worker_kp.pubkey(),
+        5120,
+        128,
+        bonsai_column::ROOT,
+        &conv,
+        Some(c.watcher_dregg),
+        Some(c.treasury_dregg),
+    )
+    .unwrap();
+    assert!(onchain.slash_sig.is_some());
+    assert_eq!(c.chain.get_token_balance(&c.watcher_dregg).unwrap(), 12_500_000_000);
+    assert_eq!(c.chain.get_token_balance(&c.treasury_dregg).unwrap(), 12_500_000_000);
 }

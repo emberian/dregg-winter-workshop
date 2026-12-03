@@ -23,8 +23,9 @@ use dreggference_sdk::{
     operator_vault_pda, program_data_address, registry_pda, token_2022_program_address,
 };
 use dreggference_wire::channel::{
-    case_len, layer_tree, layered_receipt_leaf, sha256, statement_digest, Channel, ChannelState,
-    DisputeArgs, DisputedReceipt, Projection, ReceiptMmr, ReceiptSource, OPEN_WINDOW_SLOTS,
+    case_len, layer_tree, layered_receipt_leaf, manifest_aux_tag, manifest_tree, sha256,
+    statement_digest, Channel, ChannelState, DisputeArgs, DisputedReceipt, ManifestEntry,
+    ManifestProof, Projection, ReceiptMmr, ReceiptSource, OPEN_WINDOW_SLOTS,
 };
 use dreggference_wire::col_dispute::{col_dispute_cache_size, ptq1_block_leaf_hash, TILE};
 use dreggference_wire::pouw::{TileDisputeBundle, TileOpeningKind};
@@ -304,6 +305,7 @@ fn register_model(env: &mut TestEnv, model_id: u64, k: u32, n: u32, root: [u8; 3
                 dim_k: k,
                 dim_n: n,
                 dim_r: 128,
+                num_layers: 1,
                 block_admissible_flag: 1,
                 creator_royalty_pubkey: env.treasury_pk.to_bytes(),
                 royalty_bps: 0,
@@ -1116,6 +1118,7 @@ fn channel_dispute_ptj1_multi_width_mmr_and_50_50_single_slash() {
             projection: layers[7],
             path: lpath,
         },
+        manifest: None,
     };
     let mmr_cu = send_tx(
         &mut env.svm,
@@ -1169,4 +1172,616 @@ fn channel_dispute_ptj1_multi_width_mmr_and_50_50_single_slash() {
         &opener,
         &[&opener],
     );
+}
+
+#[test]
+fn single_pda_model_manifest_401_matrices_ptj1_slash_k5120_and_k17408_and_negative_checks() {
+    let mut env = setup_env();
+    let base_tiles = bonsai_column::packed_weights(); // 40 tiles = K=5120, N=128
+    // Build a real K=17408, N=128 weight matrix (136 tiles = 3*40 + 16 tiles).
+    let mut tiles_17408 = Vec::with_capacity(136 * 3712);
+    for _ in 0..3 {
+        tiles_17408.extend_from_slice(&base_tiles);
+    }
+    tiles_17408.extend_from_slice(&base_tiles[..16 * 3712]);
+
+    let worker_5120 = Ptq1MatrixWorker::new_with_k(1, 5120, 128)
+        .unwrap()
+        .with_weight_tiles(base_tiles.clone())
+        .unwrap();
+    let worker_17408 = Ptq1MatrixWorker::new_with_k(1, 17408, 128)
+        .unwrap()
+        .with_weight_tiles(tiles_17408.clone())
+        .unwrap();
+    let root_5120 = worker_5120.weight_root().unwrap();
+    let root_17408 = worker_17408.weight_root().unwrap();
+
+    // Build a full 401-matrix 27B LLM ModelManifest committed under ONE ModelRecord PDA!
+    let mut entries: Vec<ManifestEntry> = (0..401u32)
+        .map(|i| ManifestEntry {
+            matrix_idx: i,
+            dim_k: [5120, 6144, 10240, 17408][(i as usize) % 4],
+            dim_n: 128,
+            matrix_ptq1_root: sha256(&[b"llm-matrix", &i.to_le_bytes()]),
+        })
+        .collect();
+    entries[0] = ManifestEntry {
+        matrix_idx: 0,
+        dim_k: 5120,
+        dim_n: 128,
+        matrix_ptq1_root: root_5120,
+    };
+    entries[337] = ManifestEntry {
+        matrix_idx: 337,
+        dim_k: 17408,
+        dim_n: 128,
+        matrix_ptq1_root: root_17408,
+    };
+    let (manifest_root, path_0) = manifest_tree(sha256, &entries, 0).unwrap();
+    let (manifest_root_check, path_337) = manifest_tree(sha256, &entries, 337).unwrap();
+    assert_eq!(manifest_root, manifest_root_check);
+    assert_eq!(path_0.len(), 9);
+    assert_eq!(path_337.len(), 9);
+
+    // Register ONE ModelRecord PDA (model_id = 42, num_layers = 401, dim_k = 0, dim_n = 0).
+    let reg_cu = send_tx(
+        &mut env.svm,
+        &[ix_register_model(
+            &env.program_id,
+            &env.authority.pubkey(),
+            &RegisterModelArgs {
+                model_id: 42,
+                ptq1_merkle_root: manifest_root,
+                dim_m: 1,
+                dim_k: 0,
+                dim_n: 0,
+                dim_r: 128,
+                num_layers: 401,
+                block_admissible_flag: 1,
+                creator_royalty_pubkey: env.treasury_pk.to_bytes(),
+                royalty_bps: 0,
+            },
+        )],
+        &env.authority,
+        &[&env.authority],
+    );
+    println!("CU[register_model ModelManifest 401 matrices (1 PDA)]: {reg_cu}");
+    let rec = ModelRecord::unpack(
+        &env.svm
+            .get_account(&model_pda(&env.program_id, 42).0)
+            .unwrap()
+            .data,
+    )
+    .unwrap();
+    assert_eq!(rec.num_layers, 401);
+    assert!(rec.is_manifest());
+
+    // Helper: open channel, inject 1-trit forgery on matrix `idx`, verify cross-matrix substitution
+    // rejection, then resolve PTJ1 and slash 50/50!
+    let owner = Keypair::new();
+    env.svm.airdrop(&owner.pubkey(), 10_000_000_000).unwrap();
+    let opener = Keypair::new();
+    env.svm.airdrop(&opener.pubkey(), 20_000_000_000).unwrap();
+    let opener_dregg = create_token_account(&mut env.svm, dregg_mint_address(), opener.pubkey(), 0);
+    let user_sk = SigningKey::from_bytes(&[0x99; 32]);
+
+    // --- Part A: K=5120 (matrix_idx = 0) under single 401-matrix manifest PDA ---
+    {
+        let worker_kp = env.operators[0].0.insecure_clone();
+        let worker_sk = kp_signing_key(&worker_kp);
+        let keys = ChannelKeys::new(
+            env.program_id,
+            Address::new_from_array(user_sk.verifying_key().to_bytes()),
+            worker_kp.pubkey(),
+            owner.pubkey(),
+            42,
+            env.svm.get_sysvar::<Clock>().slot,
+        );
+        send_tx(
+            &mut env.svm,
+            &[ix_open_channel(&keys, 1_000_000, None)],
+            &owner,
+            &[&owner],
+        );
+
+        let verifier =
+            StageSettledVerifier::precompute(0, worker_kp.pubkey().to_bytes(), &worker_5120).unwrap();
+        let watcher = ColumnWatcher::new(5120, 128, base_tiles.clone()).unwrap();
+        let row_b: Vec<u8> = (0..5120)
+            .flat_map(|i| (((i as i64 * 1237) % 1000) - 500).to_le_bytes()[..5].to_vec())
+            .collect();
+        let (mut y_q5, z_wrap) = worker_5120.eval_q5_with_wrap(&row_b, 1).unwrap();
+        y_q5[11] = (y_q5[11] + 1) % (PTJ1_Q5 as u64);
+
+        let proj = Projection {
+            model_id: 42,
+            m: 1,
+            n: 128,
+            prompt_root: dreggference_wire::channel::sha256(&[
+                b"dreggference/Bc-i40/v1",
+                &0u32.to_le_bytes(),
+                &row_b,
+            ]),
+            response_root: {
+                let mut w_ch = WorkerChannel::new(
+                    keys.address().to_bytes(),
+                    user_sk.verifying_key().to_bytes(),
+                    42,
+                    1_000_000,
+                    worker_sk.clone(),
+                );
+                w_ch.attest(1, &row_b, y_q5.clone(), z_wrap.clone(), 128, 1_000)
+                    .unwrap()
+                    .projection
+                    .response_root
+            },
+        };
+        let aux_0 = manifest_aux_tag(sha256, 0);
+        let leaf = dreggference_wire::channel::flat_receipt_leaf(sha256, &proj, 1_000, &aux_0);
+        let att_msg = dreggference_wire::channel::attest_message(keys.address().as_array(), 1, &leaf);
+        let att_sig = worker_sk.sign(&att_msg).to_bytes();
+        assert!(verifier.verify_handoff(&row_b, &y_q5, &z_wrap, 1).is_err());
+
+        let mut ev = dreggference_node::channel::Evidence::for_row(
+            keys.address().to_bytes(),
+            1,
+            DisputedReceipt::Flat {
+                projection: proj,
+                fee: 1_000,
+                aux_tag: aux_0,
+            },
+            att_sig,
+            &row_b,
+            &y_q5,
+            0,
+        )
+        .unwrap();
+        ev.manifest = Some(ManifestProof {
+            entry: entries[0],
+            path: path_0.clone(),
+        });
+        let conv = watcher.convict(worker_kp.pubkey().as_array(), &ev).unwrap();
+        assert_eq!((conv.row, conv.col), (0, 11));
+
+        // Negative check 1: cross-matrix substitution (matrix 0 receipt + matrix 337 proof) MUST fail!
+        let bad_case = Keypair::new();
+        let bad_args = DisputeArgs {
+            source: conv.dispute.source.clone(),
+            receipt: conv.dispute.receipt.clone(),
+            manifest: Some(ManifestProof {
+                entry: entries[337],
+                path: path_337.clone(),
+            }),
+        };
+        let bad_rent = env.svm.minimum_balance_for_rent_exemption(case_len(17408));
+        let bad_err = send_tx_err(
+            &mut env.svm,
+            &[
+                system_ix::create_account(
+                    &opener.pubkey(),
+                    &bad_case.pubkey(),
+                    bad_rent,
+                    case_len(17408) as u64,
+                    &env.court_id,
+                ),
+                ix_ed25519(&[(worker_kp.pubkey().as_array(), &conv.attestation, &conv.attest_message)]),
+                ix_dispute_channel(
+                    &env.program_id,
+                    &opener.pubkey(),
+                    &keys.address(),
+                    &worker_kp.pubkey(),
+                    &env.court_id,
+                    &bad_case.pubkey(),
+                    &bad_args,
+                ),
+            ],
+            &opener,
+            &[&opener, &bad_case],
+        );
+        expect_custom(&bad_err, DreggError::ChannelDisputeInvalid);
+
+        // Negative check 2: missing manifest proof on num_layers > 1 MUST fail!
+        let missing_case = Keypair::new();
+        let missing_args = DisputeArgs {
+            source: conv.dispute.source.clone(),
+            receipt: conv.dispute.receipt.clone(),
+            manifest: None,
+        };
+        let miss_rent = env.svm.minimum_balance_for_rent_exemption(case_len(5120));
+        let miss_err = send_tx_err(
+            &mut env.svm,
+            &[
+                system_ix::create_account(
+                    &opener.pubkey(),
+                    &missing_case.pubkey(),
+                    miss_rent,
+                    case_len(5120) as u64,
+                    &env.court_id,
+                ),
+                ix_ed25519(&[(worker_kp.pubkey().as_array(), &conv.attestation, &conv.attest_message)]),
+                ix_dispute_channel(
+                    &env.program_id,
+                    &opener.pubkey(),
+                    &keys.address(),
+                    &worker_kp.pubkey(),
+                    &env.court_id,
+                    &missing_case.pubkey(),
+                    &missing_args,
+                ),
+            ],
+            &opener,
+            &[&opener, &missing_case],
+        );
+        expect_custom(&miss_err, DreggError::ChannelDisputeInvalid);
+
+        // Honest dispute on matrix #0 (K = 5120) -> PTC1 -> PTJ1 -> 50/50 slash!
+        let case_kp = Keypair::new();
+        let case_rent_5120 = env.svm.minimum_balance_for_rent_exemption(case_len(5120));
+        let disp_cu = send_tx(
+            &mut env.svm,
+            &[
+                system_ix::create_account(
+                    &opener.pubkey(),
+                    &case_kp.pubkey(),
+                    case_rent_5120,
+                    case_len(5120) as u64,
+                    &env.court_id,
+                ),
+                ix_ed25519(&[(worker_kp.pubkey().as_array(), &conv.attestation, &conv.attest_message)]),
+                ix_dispute_channel(
+                    &env.program_id,
+                    &opener.pubkey(),
+                    &keys.address(),
+                    &worker_kp.pubkey(),
+                    &env.court_id,
+                    &case_kp.pubkey(),
+                    &conv.dispute,
+                ),
+            ],
+            &opener,
+            &[&opener, &case_kp],
+        );
+        println!("CU[dispute_channel_projection ModelManifest 401-mat K=5120 (9-sib proof)]: {disp_cu}");
+
+        let col_wit = install_witness_account(&mut env.svm, &conv.column_witness);
+        let cache_kp = Keypair::new();
+        let cache_len = col_dispute_cache_size(5120);
+        let cache_rent_5120 = env.svm.minimum_balance_for_rent_exemption(cache_len);
+        send_tx(
+            &mut env.svm,
+            &[
+                system_ix::create_account(
+                    &opener.pubkey(),
+                    &cache_kp.pubkey(),
+                    cache_rent_5120,
+                    cache_len as u64,
+                    &env.court_id,
+                ),
+                ix_col_init_cache(&env.court_id, &cache_kp.pubkey(), &root_5120, 128, 11),
+            ],
+            &opener,
+            &[&opener, &cache_kp],
+        );
+        for g in 0..40 {
+            let off = (37 + g * conv.column_record_len) as u32;
+            send_tx(
+                &mut env.svm,
+                &[
+                    ix_compute_unit_limit(400_000),
+                    ix_col_import_tile(&env.court_id, &cache_kp.pubkey(), &col_wit, off),
+                ],
+                &opener,
+                &[&opener],
+            );
+        }
+        let res_wit = install_witness_account(&mut env.svm, &conv.resolve_witness);
+        let res_cu = send_tx(
+            &mut env.svm,
+            &[
+                ix_compute_unit_limit(400_000),
+                ix_col_resolve_cell(&env.court_id, &case_kp.pubkey(), &cache_kp.pubkey(), &res_wit, 37, 0),
+            ],
+            &opener,
+            &[&opener],
+        );
+        println!("CU[ptj1_resolve ModelManifest K=5120]: {res_cu}");
+        let stmt = statement_digest(sha256, &root_5120, 128, 1, &proj.prompt_root, &proj.response_root, 5120);
+        send_tx(
+            &mut env.svm,
+            &[ix_slash_channel_dispute(
+                &env.program_id,
+                &opener.pubkey(),
+                &keys.address(),
+                &worker_kp.pubkey(),
+                &case_kp.pubkey(),
+                &stmt,
+                &opener.pubkey(),
+                &opener_dregg,
+                &env.treasury_dregg,
+            )],
+            &opener,
+            &[&opener],
+        );
+        assert_eq!(token_balance(&env.svm, &opener_dregg), 12_500_000_000);
+    }
+
+    // --- Part B: K=17408 (matrix_idx = 337, Layered 401-matrix receipt) under THE EXACT SAME PDA! ---
+    {
+        let worker_kp = env.operators[1].0.insecure_clone();
+        let worker_sk = kp_signing_key(&worker_kp);
+        let keys = ChannelKeys::new(
+            env.program_id,
+            Address::new_from_array(user_sk.verifying_key().to_bytes()),
+            worker_kp.pubkey(),
+            owner.pubkey(),
+            42,
+            env.svm.get_sysvar::<Clock>().slot,
+        );
+        send_tx(
+            &mut env.svm,
+            &[ix_open_channel(&keys, 1_000_000, None)],
+            &owner,
+            &[&owner],
+        );
+
+        let watcher = ColumnWatcher::new(17408, 128, tiles_17408.clone()).unwrap();
+        let row_b: Vec<u8> = (0..17408)
+            .flat_map(|i| (((i as i64 * 3571) % 1000) - 500).to_le_bytes()[..5].to_vec())
+            .collect();
+        let (mut y_q5, _z_wrap) = worker_17408.eval_q5_with_wrap(&row_b, 1).unwrap();
+        y_q5[73] = (y_q5[73] + 1) % (PTJ1_Q5 as u64);
+
+        let mut w_ch = WorkerChannel::new(
+            keys.address().to_bytes(),
+            user_sk.verifying_key().to_bytes(),
+            42,
+            1_000_000,
+            worker_sk.clone(),
+        );
+        let dummy_att = w_ch.attest(1, &row_b, y_q5.clone(), vec![0; 128], 128, 1_000).unwrap();
+        let proj_337 = dummy_att.projection;
+
+        // Build a full 401-projection Layered receipt tree (depth = 9) with matrix 337 at index 337!
+        let mut projs: Vec<Projection> = (0..401u32)
+            .map(|i| Projection {
+                model_id: 42,
+                m: 1,
+                n: 128,
+                prompt_root: [i as u8; 32],
+                response_root: [(i.wrapping_add(1)) as u8; 32],
+            })
+            .collect();
+        projs[337] = proj_337;
+        let (layer_root, layer_path) = layer_tree(sha256, &projs, 337).unwrap();
+        assert_eq!(layer_path.len(), 9);
+        let receipt_leaf = layered_receipt_leaf(sha256, 42, 1_000, &[0; 32], &layer_root);
+        let att_msg =
+            dreggference_wire::channel::attest_message(keys.address().as_array(), 1, &receipt_leaf);
+        let att_sig = worker_sk.sign(&att_msg).to_bytes();
+
+        let mut ev = dreggference_node::channel::Evidence::for_row(
+            keys.address().to_bytes(),
+            1,
+            DisputedReceipt::Layered {
+                pipeline_model_id: 42,
+                fee: 1_000,
+                aux_tag: [0; 32],
+                index: 337,
+                projection: proj_337,
+                path: layer_path,
+            },
+            att_sig,
+            &row_b,
+            &y_q5,
+            0,
+        )
+        .unwrap();
+        ev.manifest = Some(ManifestProof {
+            entry: entries[337],
+            path: path_337.clone(),
+        });
+        let conv = watcher.convict(worker_kp.pubkey().as_array(), &ev).unwrap();
+        assert_eq!((conv.row, conv.col), (0, 73));
+
+        let case_kp = Keypair::new();
+        let case_rent_17408 = env.svm.minimum_balance_for_rent_exemption(case_len(17408));
+        let disp_cu = send_tx(
+            &mut env.svm,
+            &[
+                system_ix::create_account(
+                    &opener.pubkey(),
+                    &case_kp.pubkey(),
+                    case_rent_17408,
+                    case_len(17408) as u64,
+                    &env.court_id,
+                ),
+                ix_ed25519(&[(worker_kp.pubkey().as_array(), &conv.attestation, &conv.attest_message)]),
+                ix_dispute_channel(
+                    &env.program_id,
+                    &opener.pubkey(),
+                    &keys.address(),
+                    &worker_kp.pubkey(),
+                    &env.court_id,
+                    &case_kp.pubkey(),
+                    &conv.dispute,
+                ),
+            ],
+            &opener,
+            &[&opener, &case_kp],
+        );
+        println!("CU[dispute_channel_projection ModelManifest 401-mat Layered K=17408 (9-sib+9-sib)]: {disp_cu}");
+
+        let col_wit = install_witness_account(&mut env.svm, &conv.column_witness);
+        let cache_kp = Keypair::new();
+        let cache_len = col_dispute_cache_size(17408);
+        let cache_rent_17408 = env.svm.minimum_balance_for_rent_exemption(cache_len);
+        send_tx(
+            &mut env.svm,
+            &[
+                system_ix::create_account(
+                    &opener.pubkey(),
+                    &cache_kp.pubkey(),
+                    cache_rent_17408,
+                    cache_len as u64,
+                    &env.court_id,
+                ),
+                ix_col_init_cache(&env.court_id, &cache_kp.pubkey(), &root_17408, 128, 73),
+            ],
+            &opener,
+            &[&opener, &cache_kp],
+        );
+        for g in 0..136 {
+            let off = (37 + g * conv.column_record_len) as u32;
+            send_tx(
+                &mut env.svm,
+                &[
+                    ix_compute_unit_limit(400_000),
+                    ix_col_import_tile(&env.court_id, &cache_kp.pubkey(), &col_wit, off),
+                ],
+                &opener,
+                &[&opener],
+            );
+        }
+        let res_wit = install_witness_account(&mut env.svm, &conv.resolve_witness);
+        let res_cu = send_tx(
+            &mut env.svm,
+            &[
+                ix_compute_unit_limit(1_000_000),
+                ix_col_resolve_cell(&env.court_id, &case_kp.pubkey(), &cache_kp.pubkey(), &res_wit, 37, 0),
+            ],
+            &opener,
+            &[&opener],
+        );
+        println!("CU[ptj1_resolve ModelManifest K=17408]: {res_cu}");
+        assert_eq!(&env.svm.get_account(&case_kp.pubkey()).unwrap().data[140..142], &[2, 3]);
+        let stmt = statement_digest(
+            sha256,
+            &root_17408,
+            128,
+            1,
+            &proj_337.prompt_root,
+            &proj_337.response_root,
+            17408,
+        );
+        send_tx(
+            &mut env.svm,
+            &[ix_slash_channel_dispute(
+                &env.program_id,
+                &opener.pubkey(),
+                &keys.address(),
+                &worker_kp.pubkey(),
+                &case_kp.pubkey(),
+                &stmt,
+                &opener.pubkey(),
+                &opener_dregg,
+                &env.treasury_dregg,
+            )],
+            &opener,
+            &[&opener],
+        );
+        assert_eq!(token_balance(&env.svm, &opener_dregg), 25_000_000_000);
+    }
+
+    // --- Part C: DISPUTE_WINNING_TILE deactivates a multi-matrix ModelManifest PDA ---
+    {
+        let bad_bundle = TileDisputeBundle::from_bytes(&FIXTURE_BAD_H128[32..]).unwrap();
+        let TileOpeningKind::InadmissiblePtq1Block {
+            prime_idx,
+            opening,
+            ..
+        } = bad_bundle.opening
+        else {
+            panic!("expected InadmissiblePtq1Block");
+        };
+        let leaf0 = ptq1_block_leaf_hash(0, 0, &opening.blocks, &opening.q);
+        let mut level = vec![[0x33u8; 32]; 40];
+        level[0] = leaf0;
+        level.resize(64, [0; 32]);
+        let mut tile_path = Vec::new();
+        let mut idx = 0usize;
+        while level.len() > 1 {
+            tile_path.push(level[idx ^ 1]);
+            level = level
+                .chunks_exact(2)
+                .map(|p| dreggference_wire::node_hash(&p[0], &p[1]))
+                .collect();
+            idx >>= 1;
+        }
+        let bad_matrix_root = level[0];
+        let mut bad_entries = entries.clone();
+        bad_entries[7] = ManifestEntry {
+            matrix_idx: 7,
+            dim_k: 5120,
+            dim_n: 128,
+            matrix_ptq1_root: bad_matrix_root,
+        };
+        let (bad_manifest_root, bad_manifest_path) =
+            manifest_tree(sha256, &bad_entries, 7).unwrap();
+        send_tx(
+            &mut env.svm,
+            &[ix_register_model(
+                &env.program_id,
+                &env.authority.pubkey(),
+                &RegisterModelArgs {
+                    model_id: 43,
+                    ptq1_merkle_root: bad_manifest_root,
+                    dim_m: 1,
+                    dim_k: 0,
+                    dim_n: 0,
+                    dim_r: 128,
+                    num_layers: 401,
+                    block_admissible_flag: 1,
+                    creator_royalty_pubkey: env.treasury_pk.to_bytes(),
+                    royalty_bps: 0,
+                },
+            )],
+            &env.authority,
+            &[&env.authority],
+        );
+        let mut wit = Vec::new();
+        wit.extend_from_slice(&opening.blocks);
+        for &qv in &opening.q {
+            wit.push(qv as u8);
+        }
+        for sib in &tile_path {
+            wit.extend_from_slice(sib);
+        }
+        wit.extend_from_slice(&7u32.to_le_bytes());
+        wit.extend_from_slice(&5120u32.to_le_bytes());
+        wit.extend_from_slice(&128u32.to_le_bytes());
+        for sib in &bad_manifest_path {
+            wit.extend_from_slice(sib);
+        }
+        let wit_addr = install_witness_account(&mut env.svm, &wit);
+        let tile_cu = send_tx(
+            &mut env.svm,
+            &[
+                ix_compute_unit_limit(1_400_000),
+                ix_dispute_winning_tile(
+                    &env.program_id,
+                    43,
+                    &wit_addr,
+                    &DisputeWinningTileArgs {
+                        witness_offset: 37,
+                        prime_idx,
+                        bl: 0,
+                        bj: 0,
+                        off_diag_idx: 12,
+                        path_len: tile_path.len() as u8,
+                    },
+                ),
+            ],
+            &env.authority,
+            &[&env.authority],
+        );
+        println!("CU[dispute_winning_tile ModelManifest 401-mat H_128]: {tile_cu}");
+        let rec43 = ModelRecord::unpack(
+            &env.svm
+                .get_account(&model_pda(&env.program_id, 43).0)
+                .unwrap()
+                .data,
+        )
+        .unwrap();
+        assert_eq!(rec43.block_admissible_flag, 0);
+    }
 }

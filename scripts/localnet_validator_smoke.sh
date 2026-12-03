@@ -361,15 +361,22 @@ if [[ "${RUN_NODE_E2E}" -eq 1 ]]; then
     CH_PDA="$(printf '%s' "${OPEN_OUT}" | sed -n 's/.*channel=\([^ ]*\).*/\1/p')"
     CH_NONCE="$(printf '%s' "${OPEN_OUT}" | sed -n 's/.*nonce=\([^ ]*\).*/\1/p')"
 
-    echo "[smoke] Streaming 3 Everyday80 StreamReinsPIRe-PTQ1 HTTP queries & closing channel (tx #2 of 2)..."
+    echo "[smoke] Exporting signed Everyday80 DRGSKT01 zero-weight sketch bundle..."
+    "${NODE_BIN}" export-sketch \
+        --weights "${MATRIX_WEIGHTS}" --dim-k 5120 --dim-n 128 \
+        --model-id 1 --security 80 --sign-keypair "${AUTH_KP}" \
+        --out "${WORK_DIR}/model.sketch"
+
+    echo "[smoke] Streaming 3 Everyday80 DRGBIN01 b*-only queries (Tier M mobile, --sketch, 0 B weights on client!) & closing channel (tx #2 of 2)..."
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
         --worker "http://127.0.0.1:${WORKER_PORT}" \
         --watcher "http://127.0.0.1:${WATCHER_PORT}" \
         --channel "${CH_PDA}" \
         --owner "${USER_PK}" \
         --keypair "${USER_KP}" \
+        --client-tier mobile --transport bin --spec-batch \
         --mode stream --security 80 \
-        --weights "${MATRIX_WEIGHTS}" \
+        --sketch "${WORK_DIR}/model.sketch" \
         --input "${MATRIX_INPUT}" \
         --prompts 3 --max-fee 100000 \
         --out "${WORK_DIR}/output.i64" \
@@ -425,18 +432,15 @@ PYTHON
     echo "${CHEAT_OPEN}"
     CHEAT_CH="$(printf '%s' "${CHEAT_OPEN}" | sed -n 's/.*channel=\([^ ]*\).*/\1/p')"
 
-    "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" prepare-settled-verifier \
-        "${MATRIX_WEIGHTS}" 128 "${CHEAT_PK}" "${WORK_DIR}/cheat.ssv1"
-
-    echo "[smoke] Querying cheating worker -> pre-decrypt Settled rejects -> HTTP Watcher slashes 50/50 via PTJ1..."
+    echo "[smoke] Querying cheating worker as Tier P browser (--sketch only, 0 B weights, DRGBIN01 b*-only) -> pre-decrypt rejects -> /evidence/row -> HTTP Watcher slashes 50/50 via PTJ1..."
     "${NODE_BIN}" --rpc-url "${RPC_URL}" --program-id "${CORE_PROGRAM_ID}" query \
         --worker "http://127.0.0.1:${CHEAT_PORT}" \
         --watcher "http://127.0.0.1:${WATCHER_PORT}" \
         --channel "${CHEAT_CH}" \
         --keypair "${USER_KP}" \
+        --client-tier browser --transport bin \
         --mode stream --security 80 \
-        --settled-verifier "${WORK_DIR}/cheat.ssv1" \
-        --weights "${MATRIX_WEIGHTS}" \
+        --sketch "${WORK_DIR}/model.sketch" \
         --input "${MATRIX_INPUT}" \
         --prompts 1 --max-fee 100000
 

@@ -204,6 +204,7 @@ mod tests {
             dim_k: 256,
             dim_n: 256,
             dim_r: 128,
+            num_layers: 1,
             block_admissible_flag: 1,
             creator_royalty_pubkey: [0; 32],
             royalty_bps: 0,

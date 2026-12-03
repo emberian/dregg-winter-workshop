@@ -1017,6 +1017,7 @@ dependencies = [
  "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2.git?rev=05a72ca22fec8dc8cce0f76767c6d46c85bd5f68)",
  "ed25519-dalek",
  "hfhss-wire",
+ "libc",
  "litesvm",
  "rand_core 0.6.4",
  "serde",

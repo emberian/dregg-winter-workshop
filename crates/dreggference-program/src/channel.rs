@@ -3,11 +3,12 @@
 
 use dreggference_wire::channel::{
     attest_message, case_len, channel_nonce, court_width, ed25519_ix_covers_with,
-    mmr_root_from_path_bytes, nonce_open_slot, statement_digest, Channel, ChannelState,
-    ChannelStatus, DisputeArgsRef, DisputeRecord, DisputedReceiptRef, ReceiptSourceRef,
-    CASE_LEN_K5120, CASE_LEN_WIDE, OPEN_WINDOW_SLOTS, SEED_CASE, SEED_CHANNEL,
-    SEED_CHANNEL_ESCROW, SEED_SLASHED, SLASHED_DISC,
+    manifest_aux_tag, manifest_root_from_path_bytes, mmr_root_from_path_bytes, nonce_open_slot,
+    statement_digest, Channel, ChannelState, ChannelStatus, DisputeArgsRef, DisputeRecord,
+    DisputedReceiptRef, ReceiptSourceRef, CASE_LEN_K5120, CASE_LEN_WIDE, MAX_MANIFEST_MATRICES,
+    OPEN_WINDOW_SLOTS, SEED_CASE, SEED_CHANNEL, SEED_CHANNEL_ESCROW, SEED_SLASHED, SLASHED_DISC,
 };
+use dreggference_wire::col_dispute::{COL_DISPUTE_MAX_N, TILE};
 use dreggference_wire::protocol::{
     compute_channel_split, compute_reputation_weight, DreggError, ProtocolConfig,
     COLUMN_BOND_LAMPORTS, COLUMN_REVIEW_SLOTS, ED25519_PROGRAM_ID, NATIVE_SOL_MINT,
@@ -360,7 +361,12 @@ pub(crate) fn open(program: &Address, accounts: &mut [AccountView], body: &[u8])
     }
     let cfg = load_config(&accounts[2], program)?;
     let model = load_model(&accounts[3], program)?;
-    if model.block_admissible_flag != 1 || !court_width(model.dim_k) || model.dim_r != 128 {
+    if model.block_admissible_flag != 1
+        || model.dim_r != 128
+        || model.num_layers == 0
+        || model.num_layers > MAX_MANIFEST_MATRICES
+        || (model.num_layers == 1 && !court_width(model.dim_k))
+    {
         return Err(err(DreggError::ChannelDisputeInvalid));
     }
     require_program_owned(&accounts[4], program)?;
@@ -606,14 +612,50 @@ pub(crate) fn dispute(
     let projection = *args.receipt.projection();
     if args.receipt.channel_model_id() != channel.model_id
         || projection.model_id != model.model_id
-        || projection.n != model.dim_n
-        || !court_width(model.dim_k)
         || model.dim_r != 128
-        || (matches!(args.receipt, DisputedReceiptRef::Flat { .. })
-            && model.model_id != channel.model_id)
+        || model.num_layers == 0
+        || model.num_layers > MAX_MANIFEST_MATRICES
     {
         return Err(err(DreggError::ChannelDisputeInvalid));
     }
+    let (target_root, target_k) = if model.num_layers == 1 {
+        if args.manifest.is_some()
+            || projection.n != model.dim_n
+            || !court_width(model.dim_k)
+            || (matches!(args.receipt, DisputedReceiptRef::Flat { .. })
+                && model.model_id != channel.model_id)
+        {
+            return Err(err(DreggError::ChannelDisputeInvalid));
+        }
+        (model.ptq1_merkle_root, model.dim_k)
+    } else {
+        let Some(mp) = args.manifest else {
+            return Err(err(DreggError::ChannelDisputeInvalid));
+        };
+        if model.model_id != channel.model_id
+            || !court_width(mp.entry.dim_k)
+            || mp.entry.dim_n == 0
+            || mp.entry.dim_n % (TILE as u32) != 0
+            || (mp.entry.dim_n as usize) > COL_DISPUTE_MAX_N
+            || mp.entry.matrix_ptq1_root == [0; 32]
+            || projection.n != mp.entry.dim_n
+        {
+            return Err(err(DreggError::ChannelDisputeInvalid));
+        }
+        let receipt_binds_matrix = match args.receipt {
+            DisputedReceiptRef::Flat { aux_tag, .. } => {
+                aux_tag == manifest_aux_tag(sha, mp.entry.matrix_idx)
+            }
+            DisputedReceiptRef::Layered { index, .. } => index == mp.entry.matrix_idx,
+        };
+        if !receipt_binds_matrix
+            || manifest_root_from_path_bytes(sha, model.num_layers, &mp.entry, mp.path_bytes)
+                != Some(model.ptq1_merkle_root)
+        {
+            return Err(err(DreggError::ChannelDisputeInvalid));
+        }
+        (mp.entry.matrix_ptq1_root, mp.entry.dim_k)
+    };
     let leaf = args
         .receipt
         .leaf(sha)
@@ -637,7 +679,7 @@ pub(crate) fn dispute(
         }
     }
 
-    let case_size = case_len(model.dim_k);
+    let case_size = case_len(target_k);
     {
         let (case, court) = (&accounts[4], &accounts[5]);
         if cfg.col_dispute_program_id != *court.address().as_array()
@@ -652,12 +694,12 @@ pub(crate) fn dispute(
     }
     let statement = statement_digest(
         sha,
-        &model.ptq1_merkle_root,
+        &target_root,
         projection.n,
         projection.m,
         &projection.prompt_root,
         &projection.response_root,
-        model.dim_k,
+        target_k,
     );
     let case_key = accounts[4].address().clone();
     let bump = verify_pda(
@@ -681,13 +723,13 @@ pub(crate) fn dispute(
 
     let mut data = [0u8; 141];
     data[0] = 6;
-    data[1..33].copy_from_slice(&model.ptq1_merkle_root);
+    data[1..33].copy_from_slice(&target_root);
     data[33..37].copy_from_slice(&projection.n.to_le_bytes());
     data[37..41].copy_from_slice(&projection.m.to_le_bytes());
     data[41..73].copy_from_slice(&projection.prompt_root);
     data[73..105].copy_from_slice(&channel.worker);
     data[105..137].copy_from_slice(&projection.response_root);
-    data[137..141].copy_from_slice(&model.dim_k.to_le_bytes());
+    data[137..141].copy_from_slice(&target_k.to_le_bytes());
     let data_len = if case_size == CASE_LEN_K5120 {
         137
     } else {
