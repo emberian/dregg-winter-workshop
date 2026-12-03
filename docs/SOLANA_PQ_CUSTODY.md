@@ -8,6 +8,26 @@ The Agave SBF treasury pays native SOL from a reusable program-derived address (
 - **`Standard128` (high-security Cat-5 dual-auth profile):** `JortsKeccak256(n=32, w=16, v=64, T=560, h=10)` (`2,408 B`) paired with an independent one-use `WOTS+C-Guard(n=32, w=16, v=64, T=560, h=0)` (`2,084 B`) delivers `> 254.9`-bit classical / `>= 128`-bit quantum Cat-5 dual authorization. The `4,564`-byte payload stages across 5 chunk transactions into a simple `WRITING -> FROZEN` buffer (zero cursor), then verifies both signatures, burns the leaf, transfers SOL, and refunds staging rent in **1 single atomic settlement transaction (`164,016–164,158 CU < 200k` default budget; `167,789–167,931 CU` and `35,000` lamports across all 7 transactions)**.
 - **`Cat1-1TX` (ultra-compact Cat-1 profile):** `JortsKeccak256(n=16, w=16, v=32, T=240, h=10)` (`696 B` signature, `941 B` signed transaction) settles atomically in **1 transaction (`66,568–66,708 CU`, `5,000` lamports, `0` staging rent)** at `127`-bit classical / `64`-bit quantum security.
 
+## Live Solana Devnet Deployment (`BPFLoaderUpgradeab1e`, SBPFv3)
+
+Because Solana Devnet (`4.5.0-rc.1`) enforces SBPFv3 (`SIMD-0178 / 0189 / 0377`) for new deployments, the zero-heap treasury was compiled with `cargo-build-sbf --arch v3 -- --locked --ignore-rust-version` (`51,944 B`, SHA-256 `4a264d231467c65552169dd08cbd61700f655bf53cccfb8951a57209b43ffbc7`, `0 B` heap) and deployed as a standard upgradeable program (`0.134201275 SOL` reclaimable rent):
+
+| Artifact / Step | Live Devnet Address / Finalized Signature | Slot | Measured CU | Size / Notes |
+| --- | --- | ---: | ---: | --- |
+| **Program (`qsag-solana-sbf`)** | [`9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn`](https://explorer.solana.com/address/9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn?cluster=devnet) | `528954032` | — | `51,944 B` SBPFv3 · upgradeable (`zXUVSB9r...2QTdqffY57d`) |
+| **Live Demo Vault (`PQVAULT2`)** | [`Aedd8NTk19mZTtcdC1rH558fa8ym5h9VoP72rgi8MYj7`](https://explorer.solana.com/address/Aedd8NTk19mZTtcdC1rH558fa8ym5h9VoP72rgi8MYj7?cluster=devnet) | `528954263` | — | `360 B` PDA · `Ev80-1TX` · `next_leaf = 1` (`1,023` left) |
+| **1. `INIT_PQ_TREASURY` (`op 0`)** | [`386yZiYwcb2UjPu1hmfr2UD5Gu7ditV8M2ocgXgrT241VqVYMxFxKAoAyfeMMy9duR3kVHyU1wzJ9wqgTfimSnT5`](https://explorer.solana.com/tx/386yZiYwcb2UjPu1hmfr2UD5Gu7ditV8M2ocgXgrT241VqVYMxFxKAoAyfeMMy9duR3kVHyU1wzJ9wqgTfimSnT5?cluster=devnet) | `528954263` | **`17,051`** | `310 B` tx · `5,000` lamports · 2-of-3 RSS Mode 3B root |
+| **2. Deposit `0.01 SOL`** | [`4qLcGARi6kAxPShPEi3rbaCPiA5BiQk9aDiSj85g7PvMN6NRBboYFSaq2Fe21f8UzwsrHHTRJFdtJBL1a2wvXd7S`](https://explorer.solana.com/tx/4qLcGARi6kAxPShPEi3rbaCPiA5BiQk9aDiSj85g7PvMN6NRBboYFSaq2Fe21f8UzwsrHHTRJFdtJBL1a2wvXd7S?cluster=devnet) | `528954283` | `150` | `215 B` tx · `10,000,000` lamports deposited into vault |
+| **3. `SPEND_ATOMIC_1TX` (`op 1`)** | [`4FcmaTZqRKBZEYTKV5msBrb4xXZWLTPUTMCdjZmyxrhq1uVz6RM6Pjw2ccjWd8mVU7iy6sePGAewsnvxQyk5EcLj`](https://explorer.solana.com/tx/4FcmaTZqRKBZEYTKV5msBrb4xXZWLTPUTMCdjZmyxrhq1uVz6RM6Pjw2ccjWd8mVU7iy6sePGAewsnvxQyk5EcLj?cluster=devnet) | `528954372` | **`84,957`** | **`1,081 B` tx** (`868 B` sig, `1,113 B` w/ distinct relayer) · `5,000` lamports · `0` staging PDAs · `0.01 SOL` returned |
+
+Reproduce against Devnet (never Mainnet-Beta):
+
+```sh
+DEPLOYER_KEYPAIR=/path/to/devnet-keypair.json \
+QSAG_PROGRAM_ID=9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn \
+cargo run --manifest-path crates/qsag-solana-sbf/Cargo.toml --locked --release --example devnet_ev80_1tx
+```
+
 ## Measured LiteSVM (Agave 4.3.2) SBF performance
 
 Each fixture initializes a 360-byte vault PDA (`17,069–17,072 CU`, `5,000` lamports, `2,479,040` lamports rent reserve), funds it with `100,000,000` spendable lamports above rent, and executes two consecutive reusable spends (`12,000,000` and `23,000,000` lamports, leaving `65,000,000` spendable lamports) using real threshold committees (2-of-3 `Rss256Engine` Cut-the-Hash Mode 3B rolling window and 3-of-4 rotating Shamir subsets `[0,1,2]` / `[1,2,3]`).
