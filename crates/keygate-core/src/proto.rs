@@ -98,6 +98,44 @@ pub enum Request {
         #[serde(with = "crate::b64")]
         signed_policy: Vec<u8>,
     },
+    /// Operator: pin an owner passkey (WebAuthn P-256 credential) and the ceilings channels
+    /// enrolled under it stay inside. Answers with its id.
+    ChannelPasskeyPin {
+        /// Uncompressed SEC1 P-256 point, base64.
+        #[serde(with = "crate::b64")]
+        credential_pubkey: Vec<u8>,
+        /// `SHA-256(rp_id)`.
+        #[serde(with = "crate::hexser")]
+        rp_id_hash: [u8; 32],
+        origin: String,
+        deposit_cap: u64,
+        max_fee_per_prompt: u64,
+        max_window_secs: u64,
+        window_fee_cap: u64,
+    },
+    /// Operator: enroll a channel under a pinned passkey, or move it to a later epoch, on the
+    /// owner's WebAuthn assertion over `(broker channel key, epoch)`.
+    ChannelPasskeyEnroll {
+        #[serde(with = "crate::hexser")]
+        passkey_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        channel_id: [u8; 32],
+        #[serde(with = "crate::hexser")]
+        key_id: [u8; 32],
+        agent_uid: u32,
+        epoch: u64,
+        deposit_cap: u64,
+        max_fee_per_prompt: u64,
+        window_secs: u64,
+        window_fee_cap: u64,
+        #[serde(with = "crate::b64")]
+        authenticator_data: Vec<u8>,
+        #[serde(with = "crate::b64")]
+        client_data_json: Vec<u8>,
+        /// ASN.1 DER ECDSA signature, base64.
+        #[serde(with = "crate::b64")]
+        signature: Vec<u8>,
+    },
     /// The channel's agent: sign the next channel state. The peer uid is the
     /// credential; no token is involved.
     ChannelSign {
@@ -258,6 +296,10 @@ pub enum Response {
     ChannelKey {
         #[serde(with = "crate::hexser")]
         pubkey: [u8; 32],
+    },
+    ChannelPasskey {
+        #[serde(with = "crate::hexser")]
+        passkey_id: [u8; 32],
     },
     ChannelSigned {
         #[serde(with = "crate::hexser")]

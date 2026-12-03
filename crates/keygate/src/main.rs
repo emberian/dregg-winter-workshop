@@ -152,6 +152,57 @@ enum ChannelCommand {
         #[arg(long)]
         policy_file: PathBuf,
     },
+    /// Operator: pin an owner passkey (WebAuthn P-256 credential) and the ceilings channels
+    /// enrolled under it stay inside. Prints the passkey id.
+    PasskeyPin {
+        /// Uncompressed SEC1 point, `04 || x || y`, as 130 hex digits.
+        #[arg(long, value_name = "HEX130")]
+        credential_pubkey: String,
+        /// SHA-256 of the relying party id.
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        rp_id_hash: [u8; 32],
+        #[arg(long)]
+        origin: String,
+        #[arg(long)]
+        deposit_cap: u64,
+        #[arg(long)]
+        max_fee_per_prompt: u64,
+        #[arg(long)]
+        max_window_secs: u64,
+        #[arg(long)]
+        window_fee_cap: u64,
+    },
+    /// Operator: enroll a channel under a pinned passkey, or move it to a later epoch, on the
+    /// owner's WebAuthn assertion over the broker's channel key and the epoch.
+    PasskeyEnroll {
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        passkey_id: [u8; 32],
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        channel_id: [u8; 32],
+        #[arg(long, value_name = "HEX64", value_parser = hex32)]
+        key_id: [u8; 32],
+        #[arg(long)]
+        agent_uid: u32,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long)]
+        deposit_cap: u64,
+        #[arg(long)]
+        max_fee_per_prompt: u64,
+        #[arg(long)]
+        window_secs: u64,
+        #[arg(long)]
+        window_fee_cap: u64,
+        /// `authenticatorData` as hex.
+        #[arg(long)]
+        authenticator_data: String,
+        /// `clientDataJSON` as hex.
+        #[arg(long)]
+        client_data_json: String,
+        /// ASN.1 DER signature as hex.
+        #[arg(long)]
+        signature: String,
+    },
     /// Agent: sign the next channel state.
     Sign {
         #[arg(long, value_name = "HEX64", value_parser = hex32)]
@@ -238,6 +289,50 @@ async fn channel(target: &Target, command: ChannelCommand) -> Fallible<()> {
         ChannelCommand::Key { key_id } => Request::ChannelKey { key_id },
         ChannelCommand::SetPolicy { policy_file } => Request::ChannelSetPolicy {
             signed_policy: hex::decode(read_source(&policy_file)?.trim_ascii())?,
+        },
+        ChannelCommand::PasskeyPin {
+            credential_pubkey,
+            rp_id_hash,
+            origin,
+            deposit_cap,
+            max_fee_per_prompt,
+            max_window_secs,
+            window_fee_cap,
+        } => Request::ChannelPasskeyPin {
+            credential_pubkey: hex::decode(credential_pubkey.trim())?,
+            rp_id_hash,
+            origin,
+            deposit_cap,
+            max_fee_per_prompt,
+            max_window_secs,
+            window_fee_cap,
+        },
+        ChannelCommand::PasskeyEnroll {
+            passkey_id,
+            channel_id,
+            key_id,
+            agent_uid,
+            epoch,
+            deposit_cap,
+            max_fee_per_prompt,
+            window_secs,
+            window_fee_cap,
+            authenticator_data,
+            client_data_json,
+            signature,
+        } => Request::ChannelPasskeyEnroll {
+            passkey_id,
+            channel_id,
+            key_id,
+            agent_uid,
+            epoch,
+            deposit_cap,
+            max_fee_per_prompt,
+            window_secs,
+            window_fee_cap,
+            authenticator_data: hex::decode(authenticator_data.trim())?,
+            client_data_json: hex::decode(client_data_json.trim())?,
+            signature: hex::decode(signature.trim())?,
         },
         ChannelCommand::Sign {
             channel_id,

@@ -31,6 +31,12 @@ Each signature waits for an `fdatasync`ed audit entry and durable ledger replace
 keygate channel key --key-id "$KEY_ID"                      # operator: channel user pubkey
 keygate channel sign-policy ... < owner-seed.hex            # owner, offline
 keygate channel set-policy --policy-file policy.hex         # operator
+# Or authorize with a WebAuthn passkey instead of an Ed25519 owner seed (SPEC 1.7):
+keygate channel passkey-pin --credential-pubkey "$P256_HEX" --rp-id-hash "$RP_HASH" --origin "$ORIGIN" \
+  --deposit-cap 1000000 --max-fee-per-prompt 100 --max-window-secs 3600 --window-fee-cap 500   # operator, once
+keygate channel passkey-enroll --passkey-id "$PID" --channel-id "$ID" --key-id "$KEY_ID" --agent-uid "$UID" \
+  --epoch 1 --deposit-cap 800000 --max-fee-per-prompt 100 --window-secs 3600 --window-fee-cap 500 \
+  --authenticator-data "$AUTH_HEX" --client-data-json "$CDJ_HEX" --signature "$SIG_HEX"          # operator, per tap
 keygate channel sign --channel-id "$ID" --seq 1 --cum-fee 7 --delta-fee 7 \
   --mmr-root "$ROOT" --receipt-leaf "$LEAF" --settled-freivalds-ok  # agent
 ```
@@ -58,7 +64,7 @@ keygate channel sign --channel-id "$ID" --seq 1 --cum-fee 7 --delta-fee 7 \
 
 ```sh
 # 1. Closed-action Solana vault and DRGCHN01 channel signing tests
-cargo test --release -p keygate-solana-policy && cargo test --release -p keygate-broker --test solana_vault --test channel_vault
+cargo test --release -p keygate-solana-policy && cargo test --release -p keygate-broker --test solana_vault --test channel_vault --test passkey_channel
 
 # 2. Post-quantum AKIA NFA-absence + XMSS guardrail admission tests
 cargo test --release -p keygate-broker --test pq_guardrail
