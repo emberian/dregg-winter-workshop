@@ -20,6 +20,8 @@ pub mod glue_gen;
 pub mod mac;
 pub mod vole;
 pub mod zk_passkey;
+pub mod delegation;
+pub use zeroize::Zeroizing;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PasskeyError {

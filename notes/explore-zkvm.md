@@ -146,7 +146,7 @@ names.
 
 ## 6. Measurements
 
-hbox (i9-12900, shared, load average 22–24), `RUSTFLAGS='-C target-cpu=native'`, median of 5.
+Linux i9-12900 (24 threads, shared, load average 22–24), `RUSTFLAGS='-C target-cpu=native'`, median of 5.
 
 One compression, digest pinned by wiring (`crates/panzk-xorand/examples/sha256.rs`, `8e28f45`):
 
@@ -169,7 +169,7 @@ the gate rows), prove / verify / proof bytes:
 | 128 B | 3 | 1 | 9.25 s / 186 ms / 1,176,388 | 201 ms / 52 ms / 214,256 |
 | 128 B | 3 | 4 | 5.50 s / 151 ms | 171 ms / 53 ms |
 
-With the program's gates lowered too (`fb614d0`, hbox, same conditions), XOR-AND only:
+With the program's gates lowered too (`fb614d0`, i9-12900, same conditions), XOR-AND only:
 
 | payload | threads | prove | verify | proof (opening) | table | wiring copies |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -189,7 +189,7 @@ opening (131,090 bytes): the next thing to cut is the opening, not a coprocessor
 the XOR-AND prover does not speed up on this shared box (load 20 to 44): its sumchecks are 2^15
 rows, too small to amortize the thread pool.
 
-The passkey (`examples/passkey.rs valid 3`, bb2, EPYC-Milan, 32 threads, load 5 to 15, `76c9961`,
+The passkey (`examples/passkey.rs valid 3`, EPYC-Milan, 32 threads, load 5 to 15, `76c9961`,
 median of 3):
 
 | SHA-256 backend | prove | of which SHA-256 (7 blocks) | P-256 | verify | proof | of which SHA-256 |

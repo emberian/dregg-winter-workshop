@@ -1,10 +1,10 @@
-// Live check: a real Chromium CTAP2 virtual authenticator (with the hmac-secret / `prf`
-// extension) signs, and panzk_passkey.wasm proves and verifies in a worker. One tap yields the
-// DRGCHN01 channel voucher, the sealed memory vault and the zero-knowledge delegation proof.
-// Serves docs/ from 127.0.0.1 only. Run:
-//   PLAYWRIGHT_PATH=<dir with node_modules/playwright, or playwright's index.mjs> \
-//     node validation/passkey_wasm_playwright.mjs [Everyday80|Standard128|both]
-// Without PLAYWRIGHT_PATH the bare module name `playwright` is resolved by Node.
+// Live end-to-end check: a real Chromium CTAP2 virtual authenticator (`hasPrf: true`) signs, and
+// panzk_passkey.wasm proves, verifies, seals/recovers structured DRGSNAP1 session snapshots, and
+// packs/verifies DRGDEL01 DelegationBundles inside a Web Worker, plus inspects live Solana Devnet
+// accounts on Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En.
+//
+// Run:
+//   PLAYWRIGHT_PATH=/path/to/playwright node validation/passkey_wasm_playwright.mjs [Everyday80|Standard128|both]
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -77,36 +77,103 @@ for (const tier of tiers) {
   check(r.tamperedProof === false, `${tier} proof with one flipped bit is rejected`);
   check(r.tamperedChallenge === false, `${tier} proof against a flipped challenge is rejected`);
   check(r.errors.length === 0, `${tier} studio reported no errors`);
-  if (tier === "Everyday80") check(r.proofBytes > 150_000 && r.proofBytes < 260_000, `Everyday80 proof is ~200 KB (${(r.proofBytes / 1024).toFixed(1)} KB)`);
+  if (tier === "Everyday80") check(r.proofBytes > 150_000 && r.proofBytes < 260_000, `Everyday80 proof is ~194 KB (${(r.proofBytes / 1024).toFixed(1)} KB)`);
+  if (tier === "Standard128") check(r.proofBytes > 280_000 && r.proofBytes < 400_000, `Standard128 proof is ~328 KB (${(r.proofBytes / 1024).toFixed(1)} KB)`);
 }
-// One tap: PRF-derived vault and channel key, a 127 B DRGCHN/STATE/v1 voucher, and the ZK delegation proof.
-const tapTier = tiers[0];
-await page.selectOption("#studio-tier", tapTier);
-const tapOnce = async (n) => {
+
+// Configure custom residual-steering vector + conversation prefix before Tap #1:
+await page.fill("#studio-steer-layer", "20");
+await page.fill("#studio-steer-gain", "1.50");
+await page.fill("#studio-steer-label", "aurora-proof-steer-v1");
+await page.fill("#studio-steer-coords", "320,-192,128,-64,512,-256,48,-16");
+await page.fill("#studio-kv-prefix", "system: dreggference devnet session\nuser: explain circle-p256");
+await page.fill("#studio-kv-tokens", "2048");
+
+const tapOnce = async (n, tierName) => {
+  await page.selectOption("#studio-tier", tierName);
   await page.evaluate(() => { window.passkeyStudio.tap = null; });
   await page.click("#studio-tap");
   await page.waitForFunction(() => window.passkeyStudio.tap || window.passkeyStudio.errors.length, null, { timeout: 600000 });
   const errs = await page.evaluate(() => window.passkeyStudio.errors);
   if (errs.length) { console.error("FAIL: studio errors:", errs, await page.textContent("#studio-log")); process.exit(1); }
   const t = await page.evaluate(() => window.passkeyStudio.tap);
-  console.log(`one tap #${n}:`, JSON.stringify(t));
+  console.log(`one tap #${n} (${tierName}):`, JSON.stringify(t));
   return t;
 };
-const first = await tapOnce(1);
-check(first.returning === false, "first tap opens a new epoch");
-check(first.prfBytes === 32, "the authenticator returned a 32-byte prf output");
-check(first.voucherMessageBytes === 127 && first.voucherVerified === true, "DRGCHN/STATE/v1 voucher is 127 B and verifies under the delegated key");
-check(first.voucherWrongKeyAccepted === false, "the voucher does not verify under another key");
-check(first.signUsEach < 1000, `10,000 vouchers signed in-module at ${first.signUsEach.toFixed(1)} µs each`);
-check(first.vaultRoundtrip === true && first.vaultTamperRejected === true, "vault episode seals, reopens, and a flipped bit is rejected");
-check(first.delegationVerified === true, `ZK delegation of pk_chan verifies (${(first.proofBytes / 1024).toFixed(1)} KB, prove ${Math.round(first.proveMs)} ms)`);
-if (tapTier === "Everyday80") check(first.proofBytes > 150_000 && first.proofBytes < 260_000, "delegation proof is about 194 KB");
-const second = await tapOnce(2);
-check(second.returning === true && second.pk === first.pk && second.epoch === first.epoch, "second tap restores the same channel key from the wrapped blob");
-check(second.vaultRecovered && JSON.parse(second.vaultRecovered).n === 1, "second tap reads the episode sealed by the first");
-check(second.delegationVerified === true && second.voucherVerified === true, "second tap proves delegation and signs again");
-const stored = await page.evaluate(() => localStorage.getItem("panzk.session.v1"));
-check(!/prf/i.test(stored), "stored session holds no prf output");
+
+const tap1Tier = tiers[0];
+const tap2Tier = tiers[tiers.length - 1];
+
+// Tap #1: delegate pk_chan, sign monotonic DRGCHN01 states (seq 1..3, cum_fee 7500), seal DRGSNAP1, export DRGDEL01.
+const first = await tapOnce(1, tap1Tier);
+check(first.returning === false, "Tap #1 opens a fresh delegation epoch");
+check(first.prfBytes === 32, "CTAP2 virtual authenticator returned a 32-byte prf output");
+check(first.seq === 3 && first.cumFee === 7500 && first.rollbackRejected === true, "Tap #1 signed monotonic DRGCHN01 seq=1..3 (cum_fee=7500) and refused seq replay");
+check(first.voucherMessageBytes === 127 && first.voucherVerified === true && first.voucherWrongKeyAccepted === false, "127 B DRGCHN/STATE/v1 voucher verifies strictly under pk_chan");
+check(first.signUsEach < 1000, `10,000 DRGCHN01 vouchers signed in WASM at ${first.signUsEach.toFixed(1)} µs/sign`);
+check(first.vaultRoundtrip === true && first.vaultTamperRejected === true && first.snapshotRevision === 1, "DRGSNAP1 v1 snapshot seals, reopens, and rejects bit-flip tampering");
+check(first.delegationVerified === true && first.bundleVerified === true, `Tap #1 ${tap1Tier} DRGDEL01 DelegationBundle (${(first.bundleBytes / 1024).toFixed(1)} KB) verifies`);
+check(first.bundleEpochTamperRejected === true && first.bundleVoucherTamperRejected === true, "DRGDEL01 rejects epoch splicing and voucher signature tampering");
+
+// Simulate browser close / device switch: wipe WASM linear memory AND overwrite UI steering fields
+// so Tap #2 must genuinely recover steering + channel checkpoint from the PRF-sealed ciphertext!
+await page.click("#studio-clear-mem");
+await page.waitForFunction(() => window.passkeyStudio.memoryCleared === true, null, { timeout: 30000 });
+const cleared = await page.evaluate(() => ({
+  memoryCleared: window.passkeyStudio.memoryCleared,
+  lockedWhileCleared: window.passkeyStudio.lockedWhileCleared,
+  storedRaw: localStorage.getItem("panzk.session.v2"),
+}));
+check(cleared.memoryCleared === true && cleared.lockedWhileCleared === true, "chan_clear zeroized WASM session and locked snapshot vault");
+check(!/prf|aurora-proof-steer|explain circle-p256/i.test(cleared.storedRaw), "persisted ciphertext envelope leaks zero prf, steering, or prompt bytes");
+
+await page.fill("#studio-steer-layer", "1");
+await page.fill("#studio-steer-gain", "0.10");
+await page.fill("#studio-steer-label", "overwritten-dom-value");
+await page.fill("#studio-steer-coords", "1,2");
+
+// Tap #2: recover exact (channel_pda, seq=3, cum_fee=7500) + steering vector + KV prefix HMAC hit, advance to seq=4, prove ZK!
+const second = await tapOnce(2, tap2Tier);
+check(second.returning === true && second.pk === first.pk && second.epoch === first.epoch, "Tap #2 restores the exact delegated channel key from wrapped ciphertext");
+check(second.recoveredChannelPdaHex === first.channelPdaHex && second.recoveredSeq === 3 && second.recoveredCumFee === 7500, "Tap #2 recovers exact unpaid/open DRGCHN01 (channel_pda, seq=3, cum_fee=7500)");
+check(second.rollbackRejected === true && second.seq === 4 && second.cumFee === 10000, "Tap #2 enforces monotonic anti-rollback and advances channel to seq=4, cum_fee=10000");
+check(
+  second.recoveredSteering &&
+    second.recoveredSteering.layerIdx === 20 &&
+    second.recoveredSteering.scaleMilli === 1500 &&
+    second.recoveredSteering.label === "aurora-proof-steer-v1" &&
+    JSON.stringify(second.recoveredSteering.coordsQ7) === JSON.stringify([320, -192, 128, -64, 512, -256, 48, -16]),
+  "Tap #2 recovers exact private Q8.7 residual-steering vector from DRGSNAP1 ciphertext"
+);
+check(second.kvPrefixHit === true && second.kvPrefixHmacHex === first.kvPrefixHmacHex && second.recoveredTokenCount === 2048, "Tap #2 matches blinded conversation-prefix HMAC (2,048 cached tokens, 0 re-prefill)");
+check(second.delegationVerified === true && second.bundleVerified === true && second.snapshotRevision === 2, `Tap #2 proves ${tap2Tier} delegation (${(second.proofBytes / 1024).toFixed(1)} KB) and advances DRGSNAP1 to rev 2`);
+
+await page.click("#studio-verify-bundle");
+const reVerified = await page.evaluate(() => window.passkeyStudio.bundle && window.passkeyStudio.bundle.verified);
+check(reVerified === true, "Exported DRGDEL01 DelegationBundle re-verifies in WASM");
+
+// Read-only Solana Devnet inspector checks (Mainnet-Beta block + live Devnet Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En sync):
+await page.fill("#devnet-rpc-url", "https://api.mainnet-beta.solana.com");
+await page.click("#devnet-sync-btn");
+const mainnetBlocked = await page.evaluate(() => window.passkeyStudio.devnet);
+check(mainnetBlocked.synced === false && /Mainnet-Beta/i.test(mainnetBlocked.error), "Mainnet-Beta RPC URL is strictly blocked");
+
+await page.fill("#devnet-rpc-url", "https://api.devnet.solana.com");
+await page.click("#devnet-use-studio-pda");
+await page.click("#devnet-sync-btn");
+await page.waitForFunction(() => window.passkeyStudio.devnet.synced || window.passkeyStudio.devnet.error, null, { timeout: 30000 });
+const devnet = await page.evaluate(() => window.passkeyStudio.devnet);
+console.log("solana devnet inspector:", JSON.stringify({
+  synced: devnet.synced,
+  slot: devnet.slot,
+  genesis: devnet.genesis,
+  counts: devnet.counts,
+  channelLookup: devnet.channelLookup,
+  error: devnet.error,
+}));
+check(devnet.synced === true && devnet.slot > 0, `Live Solana Devnet synced at slot ${devnet.slot}`);
+check(devnet.counts && devnet.counts.ProtocolConfig >= 1 && devnet.counts.ModelRecord >= 1 && devnet.counts.OperatorBond >= 1, "Decoded live DRGCONF4, DRGMODL2 ModelManifest, and DRGOPBD4 accounts on Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En");
+check(devnet.channelLookup && devnet.channelLookup.pubkey === second.channelPdaBase58, "Studio channel PDA inspected against live Solana Devnet");
 
 check(consoleErrors.length === 0, `0 console errors${consoleErrors.length ? ": " + consoleErrors.join(" | ") : ""}`);
 await browser.close();

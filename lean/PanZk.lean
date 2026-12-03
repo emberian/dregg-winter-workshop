@@ -96,4 +96,5 @@ import PanZk.Zkvm.CodecGlue
 import PanZk.Passkey.MacLink
 import PanZk.Passkey.DfaXorAndSound
 import PanZk.Passkey.ZkPasskeySound
+import PanZk.Passkey.Delegation
 import PanZk.Zkvm.ZeroCopyParser

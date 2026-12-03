@@ -374,8 +374,25 @@ pre code { background: none; padding: 0; }
   .wrap { padding: 1.5rem 0.95rem 3rem; }
 }
 
-/* Live passkey studio */
+/* Live passkey studio & Devnet inspector */
 .studio-tier { display: inline-flex; gap: .5rem; align-items: center; color: var(--muted); font-size: .9rem; }
 .studio-tier select { background: var(--surface-2); color: var(--ink); border: 1px solid var(--border-hi); border-radius: 6px; padding: .35rem .5rem; }
-.studio-log { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: .75rem; min-height: 4rem; max-height: 12rem; overflow: auto; font-family: var(--mono); font-size: .8rem; color: var(--muted); white-space: pre-wrap; }
-#studio button:disabled { opacity: .45; cursor: not-allowed; }
+.studio-log { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: .75rem; min-height: 4rem; max-height: 13rem; overflow: auto; font-family: var(--mono); font-size: .8rem; color: var(--muted); white-space: pre-wrap; word-break: break-all; }
+.studio-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.studio-four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.studio-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-bottom: 1.1rem; }
+.studio-subcard { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.1rem; }
+.studio-subcard h3 { color: var(--accent); font-size: .95rem; margin-bottom: .65rem; }
+.studio-note { color: var(--muted); font-size: .84rem; margin: 0 0 .7rem; }
+.studio-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6rem; margin-bottom: .8rem; }
+.studio-fields label { display: flex; flex-direction: column; gap: .25rem; font-size: .78rem; font-family: var(--mono); color: var(--muted); }
+.studio-fields label.wide { grid-column: 1 / -1; }
+.studio-fields input { background: var(--surface); color: var(--ink); border: 1px solid var(--border-hi); border-radius: 6px; padding: .42rem .55rem; font-family: var(--mono); font-size: .82rem; }
+.devnet-bar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.devnet-bar label.wide { grid-column: auto; }
+.studio-kv-readout { display: flex; flex-direction: column; gap: .38rem; font-size: .8rem; color: #c7cde0; border-top: 1px solid var(--border); padding-top: .65rem; }
+.studio-kv-readout span { color: var(--muted); font-family: var(--mono); }
+#studio button:disabled, #devnet button:disabled { opacity: .45; cursor: not-allowed; }
+@media (max-width: 900px) {
+  .studio-grid, .studio-three, .studio-four, .devnet-bar { grid-template-columns: minmax(0, 1fr); }
+}
