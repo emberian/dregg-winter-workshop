@@ -267,8 +267,12 @@ pub const DOMAIN_SALTED_LEAF: u8 = 0x23;
 pub const DOMAIN_SALTED_NODE: u8 = 0x24;
 /// Reserved domain of the retired compiled descriptor image format.
 pub const DOMAIN_DESCRIPTOR_IR_CACHE: u8 = 0x25;
+/// Digest of a committed optimistic condenser transition.
+pub const DOMAIN_CONDENSER_RECEIPT: u8 = 0x26;
+/// Deterministic seeded one-hot garbled-table labels and canary commitments.
+pub const DOMAIN_SEEDED_GARBLE: u8 = 0x27;
 /// The registry, for the distinctness test.
-pub const DOMAINS: [u8; 12] = [
+pub const DOMAINS: [u8; 14] = [
     DOMAIN_LEAF,
     DOMAIN_NODE,
     DOMAIN_TRANSCRIPT,
@@ -281,6 +285,8 @@ pub const DOMAINS: [u8; 12] = [
     DOMAIN_SALTED_LEAF,
     DOMAIN_SALTED_NODE,
     DOMAIN_DESCRIPTOR_IR_CACHE,
+    DOMAIN_CONDENSER_RECEIPT,
+    DOMAIN_SEEDED_GARBLE,
 ];
 
 /// A Merkle leaf: `TurboSHAKE256(data, DOMAIN_LEAF, 50)`.

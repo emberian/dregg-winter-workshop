@@ -643,9 +643,68 @@ pub fn verify_optic_with_shout(
     .map_err(OpticShoutError::Whir)
 }
 
+/// A public six-bit lookup and the canonical one-hot witness used by masked quadratic proofs.
+///
+/// `spec` remains an ordinary `Op::Lookup` hypergraph and performs happy-path evaluation. A
+/// zero-knowledge condenser proof lowers that same table to `sum_i selector_i = 1`, boolean
+/// selectors, `sum_i i selector_i = address`, and `sum_i table_i selector_i = value`; it therefore
+/// does not inherit the unmasked sumchecks of the public-input Shout prover above.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OneHotLookup {
+    spec: OpenHypergraph,
+    table: [Fp; 64],
+}
+
+impl OneHotLookup {
+    pub fn new(table: [Fp; 64]) -> Self {
+        let spec = OpenHypergraph::singleton(Op::Lookup { len: 64, at: 0 }, &table);
+        Self { spec, table }
+    }
+
+    pub fn spec(&self) -> &OpenHypergraph {
+        &self.spec
+    }
+
+    pub fn table(&self) -> &[Fp; 64] {
+        &self.table
+    }
+
+    /// Evaluate the actual `Lookup` and return its address, value and canonical one-hot witness.
+    pub fn eval(&self, address: Fp) -> Result<(usize, Fp, [Fp; 64]), OpticShoutError> {
+        let value = self.spec.eval(&[address])?[0];
+        let at = address.value() as usize;
+        if at >= 64 {
+            return Err(OpticShoutError::Graph(HgError::Index { edge: 0 }));
+        }
+        let mut one_hot = [Fp::ZERO; 64];
+        one_hot[at] = Fp::ONE;
+        Ok((at, value, one_hot))
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_hot_lookup_matches_the_lookup_spec_at_every_address() {
+        let table: [Fp; 64] = core::array::from_fn(|i| Fp::new((i * i + 7) as u64));
+        let lookup = OneHotLookup::new(table);
+        for i in 0..64 {
+            let (at, value, one_hot) = lookup.eval(Fp::new(i as u64)).unwrap();
+            assert_eq!(at, i);
+            assert_eq!(value, table[i]);
+            assert_eq!(one_hot.iter().copied().sum::<Fp>(), Fp::ONE);
+            assert_eq!(one_hot[i], Fp::ONE);
+            assert_eq!(one_hot.iter().filter(|&&x| x != Fp::ZERO).count(), 1);
+            let address: Fp = one_hot.iter().enumerate().map(|(j, x)| Fp::new(j as u64) * *x).sum();
+            let read: Fp = one_hot.iter().zip(table).map(|(s, v)| *s * v).sum();
+            assert_eq!(address, Fp::new(i as u64));
+            assert_eq!(read, value);
+        }
+        assert!(lookup.eval(Fp::new(64)).is_err());
+    }
 
     /// Every table size from 2 to 2^16 and every lookup count up to 2^10 gets parameters whose
     /// stacked commitment WHIR has a plan for. Before, a table of 2 or 8 entries (one column)
