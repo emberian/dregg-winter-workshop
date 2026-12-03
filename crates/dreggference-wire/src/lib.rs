@@ -21,6 +21,8 @@ pub mod outer_lab;
 pub mod ring71;
 
 #[cfg(feature = "alloc")]
+pub mod channel;
+#[cfg(feature = "alloc")]
 pub mod codec;
 #[cfg(feature = "alloc")]
 pub mod ed25519_strict;

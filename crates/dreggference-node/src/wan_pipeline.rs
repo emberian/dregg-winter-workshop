@@ -108,6 +108,8 @@ pub struct TenantResponse {
     pub token_rows: usize,
     /// Masked `Y = B * W mod Q5` slice (`token_rows * N` canonical `u64`s).
     pub masked_y_q5: Vec<u64>,
+    /// `Z` with `B * W = Y + Q5 * Z` over the integers, for the `Settled` check.
+    pub z_wrap: Vec<i64>,
 }
 
 /// Telemetry collected by [`CohortBatcher`] over real simulated WAN flights.
@@ -195,6 +197,7 @@ impl CohortBatcher {
 
         let t0 = Instant::now();
         let mut y_q5 = vec![0u64; total_rows * n];
+        let mut z_wrap = vec![0i64; total_rows * n];
         for r in 0..total_rows {
             let row_b = &concat_b[r * 5 * PTJ1_K..(r + 1) * 5 * PTJ1_K];
             let mut acc = vec![0i128; n];
@@ -209,7 +212,9 @@ impl CohortBatcher {
                 }
             }
             for c in 0..n {
-                y_q5[r * n + c] = acc[c].rem_euclid(q5_i) as u64;
+                let y = acc[c].rem_euclid(q5_i);
+                y_q5[r * n + c] = y as u64;
+                z_wrap[r * n + c] = ((acc[c] - y) / q5_i) as i64;
             }
         }
         let compute_dur = t0.elapsed();
@@ -222,6 +227,7 @@ impl CohortBatcher {
                 tenant_id: req.tenant_id,
                 token_rows: req.token_rows,
                 masked_y_q5: y_q5[row_off * n..row_off * n + cells].to_vec(),
+                z_wrap: z_wrap[row_off * n..row_off * n + cells].to_vec(),
             });
             row_off += req.token_rows;
         }
@@ -1268,6 +1274,9 @@ pub struct ServerPrecomputedMask {
     pub settled_mask_digest: [u8; 32],
 }
 
+/// Not private at small `N`: the pad upload's ring key has degree `n_cols`, and
+/// at `n_cols = 128` lattice reduction recovers it. See `docs/SECURITY_MODEL.md`.
+///
 /// Zero-custodian RLWE client enforcing verify-before-decrypt (`sk_decryptions == 0` on any tamper)
 /// with split `precompute_pad()` + `< 20 us` online `encrypt_with_pad()`.
 pub struct ZeroCustodianRlweClient {
@@ -1678,6 +1687,18 @@ pub struct ContinuationCapsule {
     pub context_tokens: Vec<u32>,
 }
 
+/// One evaluated continuation round, ready to be returned (and, on a payment
+/// channel, attested with [`crate::channel::WorkerChannel::attest`]).
+#[derive(Clone, Debug)]
+pub struct CompletedContinuation {
+    pub job_id: u64,
+    pub tenant_id: u32,
+    pub round: usize,
+    pub public_b_i40: Vec<u8>,
+    pub masked_y_q5: Vec<u64>,
+    pub z_wrap: Vec<i64>,
+}
+
 /// Incremental Tier-2 background `BPS2` / `Ring71` proof-folding state (`0 ms` critical-path proof!).
 /// Folds already-computed `PTQ1_0` outputs into a running `p61` Fiat-Shamir random linear combination
 /// one small incremental slice per quantum so proof generation NEVER blocks interactive latency.
@@ -1788,6 +1809,7 @@ pub struct DelayTolerantEngine {
     speculative_drafter: LookaheadNgramDrafter,
     next_batch_id: u64,
     pub completed_interactive_tokens: usize,
+    completed: Vec<CompletedContinuation>,
 }
 
 impl DelayTolerantEngine {
@@ -1813,7 +1835,13 @@ impl DelayTolerantEngine {
             speculative_drafter: drafter,
             next_batch_id: 1,
             completed_interactive_tokens: 0,
+            completed: Vec::new(),
         })
+    }
+
+    /// Take the continuation rounds evaluated since the last call.
+    pub fn take_completed(&mut self) -> Vec<CompletedContinuation> {
+        std::mem::take(&mut self.completed)
     }
 
     pub fn submit_continuation(&mut self, capsule: ContinuationCapsule) {
@@ -1930,6 +1958,14 @@ impl DelayTolerantEngine {
                 let (resps, _dt) = self.batcher.execute_coalesced_batch(&reqs)?;
                 for (mut cap, resp) in ready.into_iter().zip(resps.into_iter()) {
                     // Hand computed layer immediately to Tier 2 background proof folder (0ms critical path!).
+                    self.completed.push(CompletedContinuation {
+                        job_id: cap.job_id,
+                        tenant_id: cap.tenant_id,
+                        round: cap.round,
+                        public_b_i40: cap.public_b_i40.clone(),
+                        masked_y_q5: resp.masked_y_q5.clone(),
+                        z_wrap: resp.z_wrap,
+                    });
                     self.proof_folder
                         .enqueue_layer(cap.job_id * 1000 + cap.round as u64, resp.masked_y_q5);
                     tier0_interactive_tokens += cap.token_rows;

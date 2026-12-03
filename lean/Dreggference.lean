@@ -6,11 +6,12 @@ import Dreggference.DarkFbaFarkas
 import Dreggference.VaultInvariants
 import Dreggference.BatchSumcheckSound
 import Dreggference.Ext5Sumcheck
+import Dreggference.Channel
 
 /-!
 # Protocol models
 
-The five modules cover accounting, wire encodings, conditional matrix arithmetic,
+The modules cover accounting, wire encodings, conditional matrix arithmetic,
 column adjudication, auction optimality, bonded Dark FBA security, batched mod-Q5
 sumcheck settlement, and the unified zero-copy `ZCLB` verifier control flow.
 The canonical zero-copy `ZCLB` verifier (`dreggference-batch-sumcheck`, 0 B heap)
