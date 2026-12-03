@@ -692,6 +692,11 @@ impl ZkOpening {
         self.profile
     }
 
+    #[inline]
+    pub fn commitment_root(&self) -> &[u8] {
+        self.commitment.root_bytes()
+    }
+
     pub fn byte_len(&self) -> usize {
         Self::WIRE_TAG.len()
             + 1
@@ -780,6 +785,13 @@ pub struct ZkSpineProver {
 }
 
 impl ZkSpineProver {
+    /// The Merkle commitment root bytes (`32 B` for `Everyday80`, `50 B` for `Standard128`),
+    /// bound before the first challenge and suitable as an external commitment for cross-engine linking.
+    #[inline]
+    pub fn commitment_root(&self) -> &[u8] {
+        self.trace_state.commitment().root_bytes()
+    }
+
     /// Commit with the default [`BinZkProfile::Everyday80`] profile.
     pub fn commit(
         layout: Layout,

@@ -560,7 +560,6 @@ fn gemm16_scalar(a: &[i16], m_rows: usize, kp: usize, b: &[i16], n_cols: usize, 
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use alloc::vec::Vec;
     use core::arch::x86_64::*;
 
     use super::{PAIR_FLUSH, QUAD_FLUSH};
