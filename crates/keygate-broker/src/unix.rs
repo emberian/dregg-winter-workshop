@@ -412,6 +412,66 @@ async fn watch_hangup<R: AsyncBufRead + Unpin>(
 /// Handle one request. Strong `broker` ownership is released before writing
 /// any response frame so a peer that stalls reading its socket cannot pin
 /// secrets or `broker.lock`. `Ok(false)` means the connection should close.
+/// The inference-channel operations. Every authorization that needs no disk
+/// happens before a disk slot is taken.
+async fn channel_request(
+    broker: &Broker,
+    caller: Caller,
+    is_op: bool,
+    operator: Result<(), Refusal>,
+    request: Request,
+) -> Result<Response, Refusal> {
+    match request {
+        Request::ChannelKey { key_id } => {
+            operator?;
+            let pubkey = broker.channel_public_key(&key_id)?;
+            Ok(Response::ChannelKey { pubkey })
+        }
+        Request::ChannelSetPolicy { signed_policy } => {
+            operator?;
+            let signed = keygate_solana_policy::SignedChannelPolicy::from_bytes(&signed_policy)
+                .map_err(crate::channel_vault::ChannelVaultError::from)?;
+            broker
+                .disk(move |b| b.set_channel_policy(signed, caller))
+                .await?;
+            Ok(Response::Ok)
+        }
+        Request::ChannelSign { action } => {
+            broker.admit_channel_caller(caller, &action)?;
+            let signed = broker
+                .disk(move |b| b.sign_channel_state(caller, &action))
+                .await?;
+            Ok(Response::ChannelSigned {
+                signer_pubkey: signed.signer_pubkey,
+                message: signed.message.to_vec(),
+                signature: signed.signature,
+            })
+        }
+        Request::ChannelStatus { channel_id } => {
+            if !is_op
+                && !caller
+                    .uid
+                    .is_some_and(|uid| broker.is_channel_agent(&channel_id, uid))
+            {
+                return Err(crate::channel_vault::ChannelVaultError::NotYourChannel.into());
+            }
+            // Takes the channel's lock, which a signature holds across disk.
+            let status = broker.disk(move |b| b.channel_status(&channel_id)).await?;
+            Ok(Response::Channel {
+                signer_pubkey: status.policy.broker_pubkey,
+                policy_version: status.policy.policy_version,
+                last_seq: status.last_seq,
+                last_cum_fee: status.last_cum_fee,
+                deposit_cap: status.policy.deposit_cap,
+                max_fee_per_prompt: status.policy.max_fee_per_prompt,
+                window_secs: status.policy.window_secs,
+                window_fee_cap: status.policy.window_fee_cap,
+            })
+        }
+        _ => Err(Refusal::new(Code::Internal, "not a channel request")),
+    }
+}
+
 async fn dispatch<R, W>(
     broker: Broker,
     conn: &mut Conn,
@@ -660,6 +720,21 @@ where
             return send_frame(
                 writer,
                 &resp,
+                deadline,
+                &mut conn.stop_rx,
+                &mut conn.shutdown_rx,
+            )
+            .await;
+        }
+        request @ (Request::ChannelKey { .. }
+        | Request::ChannelSetPolicy { .. }
+        | Request::ChannelSign { .. }
+        | Request::ChannelStatus { .. }) => {
+            let result = channel_request(&broker, caller, is_op, operator(), request).await;
+            drop(broker);
+            return send_frame(
+                writer,
+                &answer(result),
                 deadline,
                 &mut conn.stop_rx,
                 &mut conn.shutdown_rx,

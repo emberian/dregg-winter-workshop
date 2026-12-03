@@ -844,3 +844,113 @@ fn tooth_real_multi_uid_separation() {
     }
     assert!(stdout.matches("PASS:").count() >= 5, "{stdout}");
 }
+
+/// `#tooth`: an owner signs a channel policy offline, the operator installs
+/// it in a running daemon, and the agent gets a signature without ever being
+/// handed a key; a rollback is refused.
+#[test]
+fn tooth_cli_channel_sign_without_the_key() {
+    let (origin, _heads) = upstream();
+    let dir = private_tempdir();
+    let state = dir.path().join("state");
+    ok(keygate(&state).arg("init"), "");
+    std::fs::write(
+        state.join("keygate.toml"),
+        format!("[broker]\ndeployment = \"development\"\n[services.gh]\norigin = \"{origin}\"\nbuffered_paths = [\"/repos\"]\n"),
+    )
+    .unwrap();
+    let _daemon = Daemon::new(
+        keygate(&state)
+            .arg("serve")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let socket = state.join("keygate.sock");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the broker never bound its socket"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&state).unwrap()).to_string();
+    let channel = "c4".repeat(32);
+    let key_id = "1d".repeat(32);
+    let json = |text: String| -> serde_json::Value { serde_json::from_str(&text).unwrap() };
+
+    let key = json(ok(
+        keygate(&state).args(["channel", "key", "--key-id", &key_id]),
+        "",
+    ));
+    let pubkey = key["pubkey"].as_str().unwrap().to_owned();
+    let signed_policy = ok(
+        keygate(&state).args([
+            "channel",
+            "sign-policy",
+            "--channel-id",
+            &channel,
+            "--key-id",
+            &key_id,
+            "--broker-pubkey",
+            &pubkey,
+            "--policy-version",
+            "1",
+            "--deposit-cap",
+            "1000",
+            "--max-fee-per-prompt",
+            "10",
+            "--window-secs",
+            "60",
+            "--window-fee-cap",
+            "100",
+            "--agent-uid",
+            &uid,
+        ]),
+        &"31".repeat(32),
+    );
+    assert_eq!(
+        json(ok(
+            keygate(&state).args(["channel", "set-policy", "--policy-file", "-"]),
+            &signed_policy,
+        ))["type"],
+        "ok"
+    );
+    let digest = "ab".repeat(32);
+    let sign = [
+        "channel",
+        "sign",
+        "--channel-id",
+        &channel,
+        "--seq",
+        "1",
+        "--cum-fee",
+        "7",
+        "--delta-fee",
+        "7",
+        "--mmr-root",
+        &digest,
+        "--receipt-leaf",
+        &digest,
+    ];
+    let unsettled = run(keygate(&state).args(sign), "");
+    assert!(!unsettled.status.success());
+    assert!(String::from_utf8_lossy(&unsettled.stderr).contains("not settled"));
+    let signed = json(ok(
+        keygate(&state).args(sign).arg("--settled-freivalds-ok"),
+        "",
+    ));
+    assert_eq!(signed["signer_pubkey"], pubkey.as_str());
+    assert_eq!(signed["signature"].as_str().unwrap().len(), 128);
+    let replay = run(keygate(&state).args(sign).arg("--settled-freivalds-ok"), "");
+    assert!(!replay.status.success());
+    assert!(String::from_utf8_lossy(&replay.stderr).contains("sequence must advance"));
+    let status = json(ok(
+        keygate(&state).args(["channel", "status", "--channel-id", &channel]),
+        "",
+    ));
+    assert_eq!(status["last_cum_fee"], 7);
+}

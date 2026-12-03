@@ -86,6 +86,30 @@ pub enum Request {
     },
     Ls,
     Status,
+    /// Operator: the public key of the broker-held channel signing key for
+    /// `key_id`.
+    ChannelKey {
+        #[serde(with = "crate::hexser")]
+        key_id: [u8; 32],
+    },
+    /// Operator: install or replace an owner-signed channel policy.
+    ChannelSetPolicy {
+        /// The canonical signed policy bytes, base64.
+        #[serde(with = "crate::b64")]
+        signed_policy: Vec<u8>,
+    },
+    /// The channel's agent: sign the next channel state. The peer uid is the
+    /// credential; no token is involved.
+    ChannelSign {
+        /// Canonical dCBOR of a `TAG_SIGN_CHANNEL_STATE` action, base64.
+        #[serde(with = "crate::b64")]
+        action: Vec<u8>,
+    },
+    /// The channel's agent or an operator: read a channel's position.
+    ChannelStatus {
+        #[serde(with = "crate::hexser")]
+        channel_id: [u8; 32],
+    },
 }
 
 /// One upstream call, as the caller describes it.
@@ -231,6 +255,30 @@ pub enum Response {
         rows: Vec<RowInfo>,
     },
     Status(StatusInfo),
+    ChannelKey {
+        #[serde(with = "crate::hexser")]
+        pubkey: [u8; 32],
+    },
+    ChannelSigned {
+        #[serde(with = "crate::hexser")]
+        signer_pubkey: [u8; 32],
+        /// The signed 127-byte channel state message.
+        #[serde(with = "crate::b64")]
+        message: Vec<u8>,
+        #[serde(with = "crate::hexser")]
+        signature: [u8; 64],
+    },
+    Channel {
+        #[serde(with = "crate::hexser")]
+        signer_pubkey: [u8; 32],
+        policy_version: u64,
+        last_seq: u64,
+        last_cum_fee: u64,
+        deposit_cap: u64,
+        max_fee_per_prompt: u64,
+        window_secs: u64,
+        window_fee_cap: u64,
+    },
     Ok,
     Error(Refusal),
 }
