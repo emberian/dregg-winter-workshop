@@ -9,9 +9,9 @@ delta table has `2^16` rows: the automaton's `253 × 256 = 64768` transitions an
 `cdjDfa_sound`. The prover defers the public column `step.sym` to the committed bytes of the
 clientDataJSON, followed by zeros.
 
-`crates/panzk-passkey/artifacts/cdj_dfa.dsig.cbor` is `cdjDescriptor 8` (clientDataJSON up to
-256 bytes) and `cdj_dfa_lt9.dsig.cbor` is `cdjDescriptor 9` (up to 512), both written by
-`lake exe panzk-passkey-dfa-emit cdj-dfa LT OUT`; `--check` compares instead of writing. -/
+`crates/panzk-passkey/artifacts/cdj_dfa.dsig.cbor` is `cdjDescriptor 9` (clientDataJSON up to
+`cdjMaxLen = 512` bytes), written by `lake exe panzk-passkey-dfa-emit cdj-dfa 9 OUT`; `--check`
+compares instead of writing. -/
 
 namespace PanZk.Passkey.ClientDataDfa
 

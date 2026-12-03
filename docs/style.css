@@ -373,3 +373,9 @@ pre code { background: none; padding: 0; }
   .stat-grid, .metrics-strip, .stage-row { grid-template-columns: minmax(0, 1fr); }
   .wrap { padding: 1.5rem 0.95rem 3rem; }
 }
+
+/* Live passkey studio */
+.studio-tier { display: inline-flex; gap: .5rem; align-items: center; color: var(--muted); font-size: .9rem; }
+.studio-tier select { background: var(--surface-2); color: var(--ink); border: 1px solid var(--border-hi); border-radius: 6px; padding: .35rem .5rem; }
+.studio-log { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: .75rem; min-height: 4rem; max-height: 12rem; overflow: auto; font-family: var(--mono); font-size: .8rem; color: var(--muted); white-space: pre-wrap; }
+#studio button:disabled { opacity: .45; cursor: not-allowed; }

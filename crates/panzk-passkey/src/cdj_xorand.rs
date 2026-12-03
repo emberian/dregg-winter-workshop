@@ -1,6 +1,6 @@
 //! The clientDataJSON automaton as XOR-AND rows over `GF(2)`, for proof systems that check such
 //! rows directly (VOLE-in-the-head): `PanZk.Passkey.DfaXorAnd.dfaCircuit cdjDfa sink LEN
-//! (256 - LEN)`, the automaton on `LEN` bytes followed by the zero padding the descriptor reads.
+//! (512 - LEN)`, the automaton on `LEN` bytes followed by the zero padding the descriptor reads.
 //! Bit `j` of byte `i` is input wire `8 i + j`, and the one output form is `1` exactly when the
 //! automaton accepts.
 //!
@@ -21,7 +21,7 @@ fn load(gz: &[u8], pin: &str) -> Circuit {
     Circuit::parse(&text).expect("an XOR-AND circuit")
 }
 
-/// The automaton XOR-AND circuit for any valid `clientDataJSON` length `1 <= len <= 256`.
+/// The automaton XOR-AND circuit for any valid `clientDataJSON` length `1 <= len <= 512`.
 /// Uses the pre-emitted pinned artifacts for 132 and 241 bytes and derives any other length
 /// directly from the Lean-pinned `cdj_dfa.dsig.cbor` transition table.
 pub fn circuit(len: usize) -> Option<&'static Circuit> {
