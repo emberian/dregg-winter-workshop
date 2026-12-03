@@ -10,11 +10,9 @@ globs = ["Aikwua.+"]
 name = "aikwua-emit"
 root = "Emit"
 
-# The dsig-v2 Lean revision panzk pins. The Rust side loads the descriptor with the dsig-v2 crates
-# at a7c2f01, the revision panzk-passkey pins, an ancestor of this one; scripts/dsig_pin_drift.py
-# checks that no file in the import closure used here differs between the two.
+# Pinned to the exact same dsig-v2 revision as `crates/aikwua-telemetry/Cargo.toml` (zero pin drift).
 [[require]]
 name = "dsig"
 git = "https://github.com/emberian/dsig-v2"
-rev = "70d27e9e229d8dc2fa126c7dd3123ad2ccbdfde9"
+rev = "0150c033540a8cd608c6ae23384a50ebcf25622d"
 subDir = "lean"

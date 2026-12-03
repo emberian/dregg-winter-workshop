@@ -1,30 +1,28 @@
-//! A proof that a meter-signed telemetry batch satisfied an envelope.
+//! Hiding zero-knowledge cumulative state-chain proofs of anti-kleptographic post-quantum
+//! datacenter telemetry.
 //!
-//! The relation, for a public meter key `Q`, header `h` and sample count `N`: the prover knows
-//! samples `s_0 .. s_{N-1}` and a signature `(r, s)` such that
+//! Each epoch transition `S_{e-1} -> S_e` proves in zero knowledge (`dsig-piop` hiding mode:
+//! `Libra` sumcheck masking, hypercube column blinding, and hiding WHIR at `Everyday80` default
+//! or `Standard128` reference) that a meter enrolled under a static ML-DSA-65 registry leaf
+//! `(tr, Com(A), t_1)` produced 128 private `(power_i, link_i)` samples satisfying:
 //!
-//! 1. `ecdsaP256Verify(Q, SHA-256(h ‖ encode(samples)), (r, s))` holds, and
-//! 2. `Aikwua.Envelope.Within demoParams samples` holds.
+//! 1. `Aikwua.Envelope.Within demoParams samples` (every power `<= 200`, no run of `> 4`
+//!    consecutive intervals with `link > 64`),
+//! 2. monotonic epoch advance `epoch = prev_epoch + 1` with unique anti-rollback `nullifier`,
+//! 3. exact cumulative energy and high-link totals within public budgets `max_total_energy` and
+//!    `max_total_high_links`, and
+//! 4. 2-of-2 anti-kleptographic deterministic attestation binding the private batch commitment to
+//!    the host boundary diode's `host_nonce_commit` (`0` subliminal bits).
 //!
-//! The construction ([`system`]) puts one SHA-256 call (panzk's XOR-AND circuit), dsig's P-256
-//! ECDSA descriptor and the envelope automaton's descriptor (`lean/Aikwua/EnvelopeDescriptor.lean`)
-//! on one committed bit table of panzk's spine, and connects them by wiring.
-//!
-//! **Not zero-knowledge.** The spine's commitment and these coprocessors' provers are not hiding
-//! (`dsig_spine`: "Zero knowledge. None."), so a proof must be assumed to reveal the samples. What
-//! the construction aims at today is soundness: a verifier that accepts has been shown that a batch
-//! the key signed is inside the envelope, given the links of the chain that are still open or only
-//! tested (README §4.3: the verifier-accepts-implies-`Sat` links upstream, and this crate's wiring).
-//! The verifier's API does not take the samples, but the proof leaks them; until the spine's
-//! zero-knowledge mode lands, the construction hides nothing.
-//!
-//! **What is proved and what is tested.** Each coprocessor's descriptor carries a Lean soundness
-//! theorem (SHA-256: `sha256_xorand_sound` in panzk; P-256: `p256Ecdsa_sound` in dsig-v2; the
-//! envelope: `envDescriptor_sound` here). The wiring between them is written in [`system`] and is
-//! tested, not proved, as in panzk-passkey.
+//! No raw sample byte, batch subtotal, blinding salt, or key preimage appears in public inputs.
+//! The descriptor is authored and proved sound in Lean (`lean/Aikwua/StateChainDescriptor.lean`,
+//! `stateChainDescriptor_sound`).
 
 #![deny(warnings)]
 
 pub mod artifacts;
 pub mod batch;
-pub mod system;
+pub mod pq_meter;
+pub mod state_chain;
+
+pub use dsig_piop::SecurityTier;

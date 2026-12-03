@@ -1,25 +1,25 @@
 import Aikwua.EnvelopeDescriptor
+import Aikwua.StateChainDescriptor
 
 open Dsig.Ir
 open Dsig.Emit
 open Aikwua.Envelope
+open Aikwua.StateChain
 
 /-! `aikwua-emit`
 
-* `aikwua-emit envelope [--check] LT OUT`: write `OUT`, the canonical dCBOR of `envDescriptor LT`,
-  whose step table has `2^LT` rows: one per byte of the encoded batch and of its zero padding.
-  With `--check` nothing is written and the file must already hold exactly those bytes. Prints
-  the automaton's state count, the delta table's rows, the byte count and the pin
-  (`descriptorCborBytesAndPin`: a domain-separated TurboSHAKE256 of the bytes, which dsig-piop's
-  loader recomputes and compares).
+* `aikwua-emit state-chain [--check] OUT`: write `OUT`, the canonical dCBOR of
+  `stateChainDescriptor` (hiding cumulative state-chain transition over 128 private samples,
+  `envDfa demoParams`, and 13 width-16 Poseidon2 permutations). With `--check` nothing is written
+  and `OUT` must already match byte for byte.
+* `aikwua-emit envelope [--check] LT OUT`: write `OUT`, the canonical dCBOR of `envDescriptor LT`.
+-/
 
-`envDescriptor_sound` says what a satisfying assignment of the descriptor proves. -/
-
-def emitEnvelope (check : Bool) (lt : Nat) (out : System.FilePath) : IO UInt32 := do
-  let d := envDescriptor lt
+def emitDescriptor (label : String) (d : CanonicalDescriptor) (check : Bool) (out : System.FilePath) :
+    IO UInt32 := do
   match validateDescriptor d with
   | .error e =>
-    IO.eprintln s!"descriptor invalid: {e}"
+    IO.eprintln s!"descriptor invalid ({label}): {e}"
     return 1
   | .ok () =>
     let (bytes, pin) := descriptorCborBytesAndPin d
@@ -32,21 +32,24 @@ def emitEnvelope (check : Bool) (lt : Nat) (out : System.FilePath) : IO UInt32 :
         return 1
     else
       IO.FS.writeBinFile out bytes
-    let A := envDfa demoParams
-    IO.println s!"OK {out}\tstates={A.numStates}\talphabet={A.alphabetSize}\tdelta_rows={1 <<< envLogDelta}\ttrace_rows={1 <<< lt}\tcbor_bytes={bytes.size}\tpin={pin}"
+    IO.println s!"OK {out}\tkind={label}\ttables={d.tables.length}\tcbor_bytes={bytes.size}\tpin={pin}"
     return 0
 
 def main (args : List String) : IO UInt32 := do
-  let usage := "usage: aikwua-emit envelope [--check] LT OUT"
-  let (check, rest) := match args with
-    | "envelope" :: "--check" :: r => (true, r)
-    | "envelope" :: r => (false, r)
-    | r => (false, "?" :: r)
-  match rest with
-  | [lt, out] =>
+  let usage := "usage: aikwua-emit (state-chain [--check] OUT | envelope [--check] LT OUT)"
+  match args with
+  | ["state-chain", "--check", out] => emitDescriptor "state-chain" stateChainDescriptor true out
+  | ["state-chain", out] => emitDescriptor "state-chain" stateChainDescriptor false out
+  | ["envelope", "--check", lt, out] =>
     match lt.toNat? with
     | some lt =>
-      if lt ≤ 20 then emitEnvelope check lt out
+      if lt ≤ 20 then emitDescriptor s!"envelope-{lt}" (envDescriptor lt) true out
+      else IO.eprintln "LT must be at most 20"; return 2
+    | none => IO.eprintln usage; return 2
+  | ["envelope", lt, out] =>
+    match lt.toNat? with
+    | some lt =>
+      if lt ≤ 20 then emitDescriptor s!"envelope-{lt}" (envDescriptor lt) false out
       else IO.eprintln "LT must be at most 20"; return 2
     | none => IO.eprintln usage; return 2
   | _ => IO.eprintln usage; return 2

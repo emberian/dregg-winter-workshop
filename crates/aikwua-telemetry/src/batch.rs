@@ -1,25 +1,24 @@
-//! The telemetry batch: what a meter signs, and the envelope it is checked against.
+//! The telemetry batch: samples, envelope checks, and packed batch limbs.
 //!
-//! A meter reports one [`Sample`] per interval and, once per batch, signs the message
+//! A meter reports one [`Sample`] per interval (`power` and `link`, one byte each, in units of
+//! full scale / 255). Each epoch covers [`MAX_SAMPLES`] = 128 intervals (256 bytes, packed into
+//! 64 little-endian 32-bit limbs for the 8-block Poseidon2 sponge inside the hiding state-chain
+//! proof).
 //!
-//! ```text
-//! header (16 bytes) = "AKW1" ‖ meter id (u32, LE) ‖ epoch (u64, LE)
-//! body (2 N bytes)  = power_0 ‖ link_0 ‖ power_1 ‖ link_1 ‖ ...
-//! ```
-//!
-//! with ECDSA P-256 over SHA-256 (ES256). The body is `Aikwua.Envelope.encode` of the samples
-//! (`lean/Aikwua/Envelope.lean`). The header is public; the body is the prover's.
-//!
-//! [`within`] is the envelope as `Aikwua.Envelope.Within` states it, over windows of samples. The
-//! proof system does not call it: it checks the Lean-emitted automaton instead, and the tests
-//! compare the two on many batches.
+//! [`within`] mirrors `Aikwua.Envelope.Within`, [`batch_energy`] mirrors `Aikwua.StateChain.batchEnergy`,
+//! [`batch_high_links`] mirrors `Aikwua.StateChain.batchHighLinks`, and [`pack_batch_limbs`] mirrors
+//! `Aikwua.StateChain.packBatchLimbs`.
 
-/// Bytes of the header.
+/// Bytes of the legacy batch header.
 pub const HEADER_LEN: usize = 16;
 /// The header's first four bytes.
 pub const MAGIC: [u8; 4] = *b"AKW1";
-/// Most samples one batch can hold: the automaton reads 256 bytes.
+/// Samples per epoch batch: 128 samples = 256 bytes = 64 packed 32-bit limbs.
 pub const MAX_SAMPLES: usize = 128;
+/// Byte length of an encoded 128-sample batch.
+pub const BATCH_BYTES: usize = 2 * MAX_SAMPLES;
+/// Number of 32-bit packed limbs per 128-sample batch.
+pub const BATCH_LIMBS: usize = BATCH_BYTES / 4;
 
 /// One metering interval: board power and interconnect utilisation, in units of full scale / 255.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +27,7 @@ pub struct Sample {
     pub link: u8,
 }
 
-/// The public part of a signed batch.
+/// The public header identifying a meter and epoch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub meter_id: u32,
@@ -53,19 +52,45 @@ pub struct Params {
     pub max_run: usize,
 }
 
-/// `Aikwua.Envelope.demoParams`, the parameters the emitted automaton is compiled for.
+/// `Aikwua.Envelope.demoParams`, the parameters compiled into the Lean-emitted automaton.
 pub const DEMO_PARAMS: Params = Params { power_cap: 200, link_high: 64, max_run: 4 };
 
-/// `Aikwua.Envelope.encode`.
+/// `Aikwua.Envelope.encode`: interleave `[power_0, link_0, power_1, link_1, ...]`.
 pub fn encode(samples: &[Sample]) -> Vec<u8> {
     samples.iter().flat_map(|s| [s.power, s.link]).collect()
 }
 
-/// What the meter signs.
-pub fn message(header: &Header, samples: &[Sample]) -> Vec<u8> {
-    let mut m = header.bytes().to_vec();
-    m.extend(encode(samples));
-    m
+/// Encode up to 128 samples into a fixed 256-byte zero-padded buffer.
+pub fn encode_padded_256(samples: &[Sample]) -> [u8; BATCH_BYTES] {
+    assert!(samples.len() <= MAX_SAMPLES, "at most {MAX_SAMPLES} samples per epoch");
+    let mut out = [0u8; BATCH_BYTES];
+    for (i, s) in samples.iter().enumerate() {
+        out[2 * i] = s.power;
+        out[2 * i + 1] = s.link;
+    }
+    out
+}
+
+/// Pack 256 encoded sample bytes into 64 little-endian 32-bit limbs (`Aikwua.StateChain.packBatchLimbs`).
+pub fn pack_batch_limbs(bytes: &[u8; BATCH_BYTES]) -> [u64; BATCH_LIMBS] {
+    core::array::from_fn(|c| {
+        u32::from_le_bytes([
+            bytes[4 * c],
+            bytes[4 * c + 1],
+            bytes[4 * c + 2],
+            bytes[4 * c + 3],
+        ]) as u64
+    })
+}
+
+/// Cumulative power sum of a batch (`Aikwua.StateChain.batchEnergy`).
+pub fn batch_energy(samples: &[Sample]) -> u64 {
+    samples.iter().map(|s| s.power as u64).sum()
+}
+
+/// Count of intervals with `link > DEMO_PARAMS.link_high` (`Aikwua.StateChain.batchHighLinks`).
+pub fn batch_high_links(samples: &[Sample]) -> u64 {
+    samples.iter().filter(|s| s.link > DEMO_PARAMS.link_high).count() as u64
 }
 
 /// `Aikwua.Envelope.Within`: every power at most the cap, and every window of `max_run + 1`

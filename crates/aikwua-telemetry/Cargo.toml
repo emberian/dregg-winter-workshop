@@ -1,22 +1,14 @@
 [package]
 name = "aikwua-telemetry"
-description = "A proof that a meter-signed telemetry batch satisfied an envelope, on panzk's spine: SHA-256, P-256 ECDSA and a Lean-compiled automaton over one committed table (not zero-knowledge)"
+description = "Hiding zero-knowledge cumulative state-chain proofs of anti-kleptographic post-quantum meter telemetry over dsig-v2"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The revision of dsig-v2 that panzk-passkey pins; the two must agree. The Lean package pins a
-# descendant (lean/lakefile.toml); scripts/dsig_pin_drift.py checks that no file the Lean side
-# imports differs between the two.
-dsig-binfield = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
-dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
-dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
-dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
-dsig-spine = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
-panzk-passkey = { git = "https://github.com/emberian/panzk", rev = "6df960eee510ea8377e9aa188df967b9e60450c9" }
-
-[dev-dependencies]
-# An independent ECDSA signer (RFC 6979, SHA-256 prehash) for the meter.
-p256 = { version = "0.13", features = ["ecdsa"] }
+# Pinned to the exact same dsig-v2 revision as `lean/lakefile.toml` (zero pin drift).
+dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "0150c033540a8cd608c6ae23384a50ebcf25622d" }
+dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "0150c033540a8cd608c6ae23384a50ebcf25622d" }
+dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "0150c033540a8cd608c6ae23384a50ebcf25622d" }
+dsig-whir = { git = "https://github.com/emberian/dsig-v2", rev = "0150c033540a8cd608c6ae23384a50ebcf25622d" }

@@ -15,12 +15,15 @@ import re
 import subprocess
 import sys
 
-LEAN_REV = "70d27e9e229d8dc2fa126c7dd3123ad2ccbdfde9"
-RUST_REV = "a7c2f0193b74c582668703c8964d32032b329e91"
-# The envelope descriptor's compiler and theorem, and the definition of the P-256 ECDSA descriptor
-# whose soundness theorem (`p256Ecdsa_sound`, restated at LEAN_REV to conclude that the witness's
-# own signature verifies) the README relies on.
-LEAN_ROOTS = ["Dsig.Emit.Relations", "Dsig.Automata.Compositional", "Dsig.Emit.P256EcdsaDescriptor"]
+LEAN_REV = "0150c033540a8cd608c6ae23384a50ebcf25622d"
+RUST_REV = "0150c033540a8cd608c6ae23384a50ebcf25622d"
+LEAN_ROOTS = [
+    "Dsig.Emit.Relations",
+    "Dsig.Automata.Compositional",
+    "Dsig.Emit.GuardrailDescriptor",
+    "Dsig.Emit.GuardrailTurnSound",
+    "Dsig.ConcreteSecurity.SecurityTier",
+]
 
 
 def git(repo, *args):

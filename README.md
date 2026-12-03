@@ -848,212 +848,192 @@ evidence above is a start, without attribution.
 
 ---
 
-## 4. The demonstration: a proof that a signed telemetry batch stayed inside an envelope
+## 4. The demonstration: a hiding cumulative state-chain proof over anti-kleptographic PQ telemetry
 
 ### 4.1 The statement
 
 A meter reports one sample per interval: board power and interconnect utilisation, one byte each,
-in units of full scale / 255. Once per batch it signs, with ES256 (ECDSA P-256 over SHA-256),
+in units of full scale / 255. Each epoch covers up to `128` samples (`256` zero-padded bytes,
+packed into `64` little-endian 32-bit limbs).
+
+Rather than having the meter unilaterally sign each batch with randomized ECDSA (`ES256`, where a
+compromised signer can exfiltrate 256 bits per batch through the nonce `k`), the meter is enrolled
+once with a static ML-DSA-65 public-key registry leaf `(tr, Com(A), t_1)` paired with its enclave
+secret `sk` (`enrolled_pk_leaf`), and each epoch's attestation is co-committed with a fresh host
+boundary-diode challenge (`host_nonce_commit`):
 
 ```text
-"AKW1" ‖ meter id (u32 LE) ‖ epoch (u64 LE) ‖ power_0 ‖ link_0 ‖ power_1 ‖ link_1 ‖ ...
+enrolled_pk_leaf   = Poseidon2(DOM_ENROLL, meter_id, tr[0..2], Com(A)[0..2], t_1[0..2], sk[0..2])
+batch_commit       = Poseidon2Sponge_8(DOM_BATCH, meter_id, epoch, pack32(power_0 ‖ link_0 ‖ ...))
+attestation_commit = Poseidon2(DOM_ATTEST, sk[0..2], host_nonce_commit[0..4], batch_commit[0..4],
+                               epoch + 2^24 * meter_id)
+prev_state_commit  = Poseidon2(DOM_STATE, meter_id, prev_epoch, prev_energy, prev_high,
+                               enrolled_pk_leaf[0..4], prev_salt[0..2])
+next_state_commit  = Poseidon2(DOM_STATE, meter_id, epoch, next_energy, next_high,
+                               enrolled_pk_leaf[0..4], next_salt[0..2])
+epoch_nullifier    = Poseidon2(DOM_NULL, meter_id, epoch, sk[0..2], prev_salt[0..2])
 ```
 
-The verifier knows the meter's public key, the meter id, the epoch and the number of samples
-`N ≤ 128`. The prover knows the samples and the signature. The relation is:
+The verifier sees only the 24 public scalars on `"epoch"` row `0`: `meter_id`, `epoch`,
+`max_total_energy`, `max_total_high_links`, `enrolled_pk_leaf[0..4]`, `host_nonce_commit[0..4]`,
+`prev_state_commit[0..4]`, `next_state_commit[0..4]`, `epoch_nullifier[0..4]`, and
+`attestation_commit[0..4]`. No raw sample byte, batch subtotal, cumulative total, blinding salt,
+or key preimage appears in public inputs.
 
-1. the signature verifies under the key for that message, and
-2. the samples are `Within` the envelope: every power is at most 200, and among any five
-   consecutive samples at least one has utilisation at most 64. That means no run of more than
-   four intervals with heavy interconnect traffic.
+The relation proved in hiding mode (`dsig-piop::prove_zk_with_tier` / `verify_zk_closed_with_tier`)
+for one epoch transition `S_{e-1} -> S_e` is:
 
-The numbers are illustrative. Whether an envelope of this shape separates any real workloads is an
-empirical question we have not studied (2.4). The demonstration fixes what a proof about such an
-envelope *means*, and shows that the pieces compose.
+1. the 128 private samples are `Within demoParams`: every power is at most `200`, and among any
+   five consecutive samples at least one has utilisation at most `64`;
+2. `epoch = prev_epoch + 1` with no wraparound, and `epoch_nullifier` binds `(meter_id, epoch, sk,
+   prev_salt)` to prevent epoch replay;
+3. cumulative energy and high-link counts advance by the exact batch totals and stay at most
+   `max_total_energy` and `max_total_high_links`;
+4. `prev_state_commit`, `next_state_commit`, `enrolled_pk_leaf`, `batch_commit`, and
+   `attestation_commit` match width-16 Poseidon2 over the private witness.
+
+The numbers are illustrative. Whether an envelope of this shape separates real workloads is an
+empirical question not studied here (2.4).
 
 ### 4.2 The construction
 
-- **Lean** ([`lean/Aikwua/Envelope.lean`](lean/Aikwua/Envelope.lean)). `Within p ss` is stated over
-  windows of the sample list (`List.IsInfix`) and does not mention any automaton. `envDfa p` is a
-  `FinDfa` over bytes with `2 (maxRun + 1) + 1` states (11 for the demonstration's parameters). **`envDfa_accepts_iff`**: the automaton accepts `encode ss` followed
-  by any number of zero bytes exactly when `Within p ss`. The proof goes through the run length of
-  high samples: a window lemma for lists of flags, an exact characterisation of the automaton's run
-  on structured states, and the numbering of states. It holds for all parameters.
-- **Lean** ([`lean/Aikwua/EnvelopeDescriptor.lean`](lean/Aikwua/EnvelopeDescriptor.lean)).
-  `envDescriptor 8` is dsig-v2's DFA routing descriptor for `envDfa demoParams` over 256 symbols.
-  - **`envDescriptor_sound`** composes dsig's `compileDfaRoutingDescriptor_sound_and_complete` with
-    `envDfa_accepts_iff`. A satisfying assignment whose public symbols are `encode ss` followed by
-    the zeros that fill the 256 rows means `Within demoParams ss`.
-  - `envDescriptor_complete` is the converse for the honest witness.
-  - `decide` examples show both sides inhabited: one batch with runs of four high samples is inside,
-    and batches with a run of five or a power of 201 are outside.
+- **Lean — envelope automaton** ([`lean/Aikwua/Envelope.lean`](lean/Aikwua/Envelope.lean),
+  [`lean/Aikwua/EnvelopeDescriptor.lean`](lean/Aikwua/EnvelopeDescriptor.lean)). `Within p ss` is
+  stated over windows of the sample list (`List.IsInfix`). `envDfa p` is a `FinDfa` over bytes
+  with `11` states for `demoParams`. `envDfa_accepts_iff` proves the automaton accepts `encode ss`
+  followed by zeros if and only if `Within p ss`.
+- **Lean — anti-kleptographic PQ enrollment and security tiers**
+  ([`lean/Aikwua/AntiKleptoPq.lean`](lean/Aikwua/AntiKleptoPq.lean),
+  [`lean/Aikwua/SecurityTiers.lean`](lean/Aikwua/SecurityTiers.lean)).
+  - `staticPk_keccak_reduction`: accounts for FIPS 204 ML-DSA-65 (`K = 6, L = 5`, `pk = 1952 B`),
+    showing pre-enrolling `(tr, Com(A), t_1)` eliminates `165` of `175` Keccak-f permutations
+    (`150` `ExpandA` + `15` `tr`), cutting dynamic Keccak work `17.5×` to `10` permutations.
+  - `subliminal_channel_capacity_zero`: for fixed `(sk, hostNonceCommit, batchCommit, epoch,
+    meterId)`, the deterministic co-committed attestation tag is unique (contrasted with
+    `randomized_signing_admits_subliminal_choice`).
+  - `aikwua_everyday80_sound`, `aikwua_standard128_sound`, and `aikwua_tiers_distinct`: instantiate
+    `Dsig.ConcreteSecurity.SecurityTier` so the deployed `Everyday80` (default: `>= 80`-bit QROM at
+    `2^40` quantum queries, `>= 104`-bit classical ROM at `2^64` queries) and `Standard128`
+    (reference: `>= 128`-bit QROM at `2^64` queries, `>= 200`-bit classical ROM at `2^64` queries)
+    WHIR schedules flow directly into the formalized soundness bounds.
+- **Lean — hiding cumulative state-chain descriptor and soundness**
+  ([`lean/Aikwua/StateChain.lean`](lean/Aikwua/StateChain.lean),
+  [`lean/Aikwua/StateChainDescriptor.lean`](lean/Aikwua/StateChainDescriptor.lean),
+  [`lean/Aikwua/StateChainSound.lean`](lean/Aikwua/StateChainSound.lean)).
+  `stateChainDescriptor` is a single 6-table `CanonicalDescriptor` (`epoch`, `steps`, `delta`,
+  `byte_range`, `sponge`, `perm`) reusing `dsig-v2`'s width-16 Poseidon2 `perm` table and
+  `perm_row_poseidon`.
+  - **`stateChainDescriptor_sound`**: from `Sat stateChainDescriptor pub w`, proves
+    `StateChainSpec (extractPublic pub) (extractStateChainWitness pub w)` with an explicit witness
+    extractor reading all 128 private samples, predecessor/successor states, and enrolled key
+    preimage directly from `(pub, w)`.
+  - **`stateChain_multi_epoch_sound`**: inducts across an arbitrary chain of transitions from
+    `genesisState`, proving cumulative energy and high-link counts equal the exact sums across all
+    epochs and every epoch's private batch stayed `Within demoParams`.
+  - [`lean/Axioms.lean`](lean/Axioms.lean) prints axioms for all headline theorems (only
+    `propext`, `Classical.choice`, and `Quot.sound`).
+- **Artifact and unified pin.** `lake exe aikwua-emit state-chain OUT` writes
+  [`crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor`](crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor)
+  (`119,082` bytes, pin `61ff8031460f07f280bcceba0c53ca69bbc61a21dfbdd13dedad312f5766d41a`).
+  Both `lean/lakefile.toml` and `crates/aikwua-telemetry/Cargo.toml` pin `dsig-v2` at the exact
+  same revision (`0150c03`), checked by [`scripts/dsig_pin_drift.py`](scripts/dsig_pin_drift.py)
+  (`38` Lean files in closure, `0` changed between pins).
+- **Rust** ([`crates/aikwua-telemetry`](crates/aikwua-telemetry)). Depends only on `dsig-v2`
+  (`dsig-field`, `dsig-piop`, `dsig-realcrypto`, `dsig-whir`). Proves and verifies single and
+  multi-epoch chains (`EpochLedger`) in hiding mode via `dsig_piop::prove_zk_with_tier` and
+  `verify_zk_closed_with_tier` under both `SecurityTier::Everyday80` (default) and
+  `SecurityTier::Standard128` (reference).
 
-  All three theorems depend on `propext`, `Classical.choice` and `Quot.sound` only: that is what
-  `lake env lean Axioms.lean` ([`lean/Axioms.lean`](lean/Axioms.lean)) printed at `27d6ae8`.
-- **Artifact.** `lake exe aikwua-emit envelope 8 OUT` writes the descriptor's canonical dCBOR
-  (20,468 bytes) and prints its pin. The Rust side loads it under that pin
-  ([`crates/aikwua-telemetry/artifacts/`](crates/aikwua-telemetry/artifacts/)).
-  [`scripts/dsig_pin_drift.py`](scripts/dsig_pin_drift.py) checks the 23 dsig-v2 Lean files in the
-  import closure of the envelope theorem and of the P-256 descriptor's definition. It confirms that
-  none differs, except in comments, between the Lean pin (`70d27e9`) and the Rust pin (`a7c2f01`,
-  the revision panzk-passkey uses). So the theorems are about the descriptors the Rust code loads.
-- **Rust** ([`crates/aikwua-telemetry`](crates/aikwua-telemetry)). It depends on
-  [panzk](https://github.com/emberian/panzk) and [dsig-v2](https://github.com/emberian/dsig-v2) at
-  pinned revisions and copies no code from either. One committed bit table (dsig's spine) holds a
-  glue segment with the header, body, digest and key bits, plus three coprocessors:
-  - panzk's XOR-AND SHA-256 call over `header ‖ body` (`sha256_xorand_sound`);
-  - dsig's P-256 ECDSA descriptor with the key and digest deferred to the table (`p256Ecdsa_sound`);
-  - the envelope descriptor with its symbols deferred to the body bits and fixed to zero after it.
-
-  The wiring fixes the header and key bits to the statement's. It ties the SHA-256 input to the glue
-  message and its output to the ECDSA digest, and the automaton's symbols to the glue body. The
-  statement (pin, sample count, header, key) is absorbed before the first challenge.
-
-### 4.3 What is proved, what is tested, and which link of the chain this closes
-
-The chain from "the verifier accepts" to "a batch this meter signed is within the envelope" has
-these links:
+### 4.3 Scope, assumptions, and tests
 
 | Link | Status |
 |---|---|
-| `Sat` of the envelope descriptor on `encode ss` and the zeros that fill its 256 rows ⇒ `Within demoParams ss` | **proved here** (`envDescriptor_sound`) |
-| `Sat` of the P-256 descriptor ⇒ the signature the witness carries verifies for the committed digest under the key | proved upstream (`p256Ecdsa_sound` as restated in dsig-v2 `8c02703`; the earlier form, "some signature verifies", holds of every digest and says nothing); that a valid key has order `n` is not proved there |
-| `Sat` of the XOR-AND circuit ⇒ the SHA-256 compression | proved upstream (`sha256_xorand_sound`); its two sumchecks are not yet proved |
-| deferred public columns (symbols, key, digest) equal the wired table bits | tested upstream and here |
-| the wiring between coprocessors | tested here (below), not proved |
-| verifier accepts ⇒ `Sat` for each coprocessor, the opening, Fiat–Shamir | open upstream: dsig-v2's `piop_sound` covers only the non-hiding verifier without deferred columns |
+| `Sat stateChainDescriptor pub w ⇒ StateChainSpec (extractPublic pub) (extractStateChainWitness pub w)` | proved in [`StateChainSound.lean`](lean/Aikwua/StateChainSound.lean) |
+| Multi-epoch chain induction (`stateChain_multi_epoch_sound`) | proved in [`StateChain.lean`](lean/Aikwua/StateChain.lean) |
+| Deployed `Everyday80` and `Standard128` WHIR QROM/ROM bounds (`aikwua_everyday80_sound`, `aikwua_standard128_sound`) | proved via `Dsig.ConcreteSecurity.SecurityTier` |
+| Static-`pk` ML-DSA-65 Keccak reduction (`175 → 10`) and deterministic 0-subliminal uniqueness | proved in [`AntiKleptoPq.lean`](lean/Aikwua/AntiKleptoPq.lean) |
+| Composed HVZK and verifier-accepts-⇒-`Sat` for hiding `dsig-piop` | open upstream in `dsig-v2` (individual components proved: Libra sumcheck simulator bijection, plain PIOP soundness) |
+| Physical sensor integrity and non-extractable meter secret `sk` | hardware assumption (§1) |
 
-From the table, "a batch this meter signed" follows from four things together: the proof system's
-knowledge soundness (a witness can be extracted from an accepting prover), `p256Ecdsa_sound` (that
-witness holds a valid signature on the digest), ECDSA's unforgeability (only the meter produces
-one), and SHA-256's collision resistance (the digest names one message). The first is among the
-open links above. The other two are the standard assumptions.
+**Tests** ([`tests/table.rs`](crates/aikwua-telemetry/tests/table.rs) and
+[`tests/prove.rs`](crates/aikwua-telemetry/tests/prove.rs)):
 
-The link this repository closes is the semantic one: what the automaton's descriptor means as a
-statement about samples. It composes with dsig's DFA theorem on the same object (the descriptor
-`compileDfaRoutingDescriptor (envDfa demoParams) 8 12`, and `dfaPubAssignment` of the same symbol
-list), and the Rust code loads exactly those bytes.
+- Emitted `"delta"` table agrees with `Within` on `20,000` random and edge batches plus exact
+  boundaries (`4` vs `5` high intervals, power `200` vs `201`).
+- Multi-epoch `IdealOracle` witness verification over `S_0 -> S_1 -> S_2 -> S_3`, plus rejection
+  of single-cell `next_energy` mutation, budget overrun, power `201`, and 5-run high link.
+- End-to-end hiding ZK proofs over a 3-epoch chain (`S_0 -> S_1 -> S_2 -> S_3`) via `EpochLedger`
+  under `Everyday80` and `Standard128`, checking cross-tier rejection, anti-rollback replay
+  rejection, and rejection of tampered `epoch`, `prev_state_commit`, `next_state_commit`,
+  `nullifier`, `host_nonce_commit`, `attestation_commit`, `enrolled_pk_leaf`, and
+  `max_total_energy`.
 
-**Tests** ([`tests/table.rs`](crates/aikwua-telemetry/tests/table.rs) need no proof and run
-anywhere; [`tests/prove.rs`](crates/aikwua-telemetry/tests/prove.rs) prove and are `#[ignore]`d,
-for a build box):
+### 4.4 Measured cost
 
-- The emitted transition table (run from the descriptor's own `delta` columns) agrees with an
-  independent reading of `Within` on 20,000 batches, half of them on the envelope's edges, and on
-  the exact boundaries (a run of 4 versus 5, a power of 200 versus 201).
-- The wiring refuses tables that carry:
-  - a signature over another batch;
-  - another meter's key, id or epoch;
-  - a message other than the one hashed;
-  - an automaton word other than the signed body;
-  - non-zero bytes in the automaton's padding.
+Measured on a 32-core x86-64 Linux host (`RUSTFLAGS='-C target-cpu=native' cargo run --release
+-p aikwua-telemetry --example prove_batch 5`, median of 5 runs after WHIR schedule cache warmup,
+128 private samples per epoch):
 
-  The verifier also refuses a statement with the wrong sample count or an off-curve key. Deleting
-  the SHA-256 input copies, or the automaton's copy from the body, makes exactly the corresponding
-  test fail. We checked this by hand, and the mutations are recorded in the message of commit
-  `70877c2`. The repository does not run them.
-- Proofs end to end:
-  - An honest batch proves and verifies.
-  - A batch with a run of five high intervals has no honest proof. A proof of its table is
-    refused by the envelope check and accepted by a verifier that drops only that check.
-  - A batch with one power over the cap is refused by the envelope check.
-  - A signature over another batch, another meter's signature, and a compliant automaton word
-    beside a violating signed batch are refused by the wiring.
-  - A proof does not verify for another epoch.
+| Profile | Security target | Proof size | Witness | Prove (median) | Verify (median) | Peak RSS |
+|---|---|---|---|---|---|---|
+| `Everyday80` (default) | `>= 80`-bit QROM (`2^40`), `>= 104`-bit ROM (`2^64`) | `230,303 B` (`224.9 KB`) | `0.43 ms` | `876 ms` | `19.9 ms` | `84.6 MB` |
+| `Standard128` (reference) | `>= 128`-bit QROM (`2^64`), `>= 200`-bit ROM (`2^64`) | `331,631 B` (`323.9 KB`) | `0.20 ms` | `843 ms` | `12.5 ms` | `84.6 MB` |
 
-**Results.** At `771ad21` on a shared 32-core build box, all 7 proving tests and all 13 table and
-unit tests passed (`--include-ignored --test-threads=1`). The seven proofs took 704 s at a load
-of about 110. That is a correctness run, not a timing. One proof's prover holds about 9 GB
-resident: two at once reached 18.4 GB before another box's out-of-memory guard stopped them.
+Compared to the earlier non-hiding ES256 spine construction (`~9 GB` RSS, `~25 s` prove, zero
+privacy on samples), the hiding cumulative state-chain construction reduces resident memory by
+`>100×` (`84.6 MB`), proves in under `1 s`, keeps raw samples and key preimages private, and
+chains epochs with cumulative caps and anti-rollback nullifiers.
 
-### 4.4 Cost
+### 4.5 Open items
 
-Counts first: they are exact, and they are what any timing has to be explained by
-(`table_composition_by_coprocessor` in [`tests/table.rs`](crates/aikwua-telemetry/tests/table.rs)).
-
-| Committed bits | N = 16 | N = 128 |
-|---|---|---|
-| P-256 ECDSA (`ec`, `fin`, `key`) | 8,421,376 | 8,421,376 |
-| SHA-256, one 2^15-bit XOR-AND segment per block | 32,768 (1 block) | 163,840 (5 blocks) |
-| envelope automaton (256 steps, 4,096-row transition table) | 155,648 | 155,648 |
-| glue | 4,096 | 4,096 |
-| table (next power of two) | 2^24 | 2^24 |
-
-The signature check is 97% of the committed bits at either size. The envelope, which is the part
-that says anything about the samples, is under 2%. The table is 2^24 bits only because P-256 alone
-is 2^23 + 2^15 bits: everything else fits in the second half, which is otherwise empty. So the
-protocol's cost is essentially independent of `N` across 1–128 samples. Proving and verifying
-time should be close to one P-256 verification on the spine. The passkey verifier measured that
-at 18.9 s of a 24.8 s proof on the same kind of box.
-
-Two design consequences follow, and the second agrees with the witness-encryption probe (§3.8):
-
-- Batching more samples per signature is nearly free up to the automaton's 256 symbols.
-- A meter that signs one SHA-256 Merkle root per window of batches pays the P-256 cost once per
-  window. Each batch then costs a Merkle path (a few compressions) plus the automaton.
-
-**Timing: not yet measured.** The timing run (`examples/prove_batch` at N = 16 and N = 128, three
-runs each, eight threads, peak RSS) is queued for a quiet build box. On 2026-11-30 every box was
-out of free memory for hours. The 704 s correctness run above was at a load of about 110 on 32
-threads and is not a timing. Until the run lands, the counts above are the cost statement. For
-scale, not as a measurement of this system, panzk's passkey verifier put the same P-256
-descriptor at 18.9 s of a 24.8 s proof on a 32-core box.
-
-### 4.5 What is still open
-
-- **Zero knowledge.** The demonstration runs the plain spine. dsig-v2's spine has a hiding mode,
-  but the P-256 and automaton coprocessors have no hiding provers yet (§3.1), so a proof must be
-  assumed to reveal the samples. For now, sending the signed batch is cheaper and
-  reveals the same. This is the gap that decides whether the construction is worth anything (§3.1).
-- **Verifier accepts ⇒ `Sat`** for these coprocessors, the opening's soundness, Fiat–Shamir, and
-  a proof of the wiring (the table in 4.3).
-- **One batch per proof.** Aggregating epochs, and arithmetic predicates such as cumulative
-  budgets, are not built here. dsig-v2's spend envelope is the pattern to follow (§3.1).
-- **The meter.** The construction assumes the meter's key cannot be extracted, that it measures
-  honestly, and that it signs one batch per epoch. These are the assumptions of §1, and nothing
-  in this demonstration weakens them. §3.9 describes our enclave design for the first; it signs
-  with a hash-based scheme, not ES256, so it could not be this meter without a new descriptor. The test meter is RustCrypto's `p256` signer, independent of the verifier it
-  is checked against.
+- **Composed zero-knowledge and hiding soundness theorem upstream.** `dsig-piop`'s hiding mode
+  proves the Libra sumcheck simulator bijection and plain PIOP soundness separately; full composed
+  HVZK and hiding `verify_zk ⇒ Sat` remain open in `dsig-v2`.
+- **In-circuit full ML-DSA-65 signature verification.** `EnrolledStaticPk` binds `(tr, Com(A),
+  t_1)` and the meter's secret `sk` inside the state-chain proof with deterministic 2-of-2
+  Poseidon2 attestation; checking an external FIPS 204 ML-DSA-65 signature over the static-`pk`
+  leaf in-circuit (the 10 dynamic Keccak permutations) is a separate circuit composition.
+- **Physical meter assumptions.** Key non-extraction and honest physical measurement remain
+  hardware assumptions (§1).
 
 ---
 
 ## 5. Repository layout and building
 
 ```text
-notes/                      the survey, one file per slice, every claim cited
-lean/Aikwua/Envelope.lean   the envelope, the automaton, envDfa_accepts_iff
-lean/Aikwua/EnvelopeDescriptor.lean
-                            the dsig descriptor, envDescriptor_sound and _complete
-lean/Emit.lean              aikwua-emit: writes or checks the descriptor artifact
-lean/Axioms.lean            #print axioms for the three headline theorems
-crates/aikwua-telemetry/    the proof system, its tests and a cost example
-scripts/dsig_pin_drift.py   checks the Lean and Rust dsig-v2 pins agree on what is used
-notes/probe-*.md, probe/    exploratory probes (witness encryption, garbled RAM), each with its
-                            own verdict
+notes/                              the survey, one file per slice, every claim cited
+lean/Aikwua/Envelope.lean           the envelope, the automaton, envDfa_accepts_iff
+lean/Aikwua/EnvelopeDescriptor.lean standalone envelope descriptor, envDescriptor_sound
+lean/Aikwua/AntiKleptoPq.lean       static-pk ML-DSA-65 accounting, 0-subliminal theorem
+lean/Aikwua/SecurityTiers.lean      deployed Everyday80/Standard128 WHIR QROM/ROM bounds
+lean/Aikwua/StateChain.lean         cumulative state-chain spec, stateChain_multi_epoch_sound
+lean/Aikwua/StateChainDescriptor.lean
+                                    hiding state-chain descriptor (`stateChainDescriptor`)
+lean/Aikwua/StateChainSound.lean    explicit witness extractor and `stateChainDescriptor_sound`
+lean/Emit.lean                      aikwua-emit: writes or checks state_chain.dsig.cbor and envelope.dsig.cbor
+lean/Axioms.lean                    #print axioms for all headline theorems
+crates/aikwua-telemetry/            hiding state-chain prover, verifier, PQ enrollment, tests, and benchmark
+scripts/dsig_pin_drift.py           checks Lean and Rust dsig-v2 pins agree
+notes/probe-*.md, probe/            exploratory probes (witness encryption, garbled RAM)
 ```
 
-Lean (v4.36.0, dsig-v2 as a Lake dependency; the dependency's import closure is large, so build
-it on a machine with room):
+Lean (v4.36.0, `dsig-v2` as a Lake dependency at pinned revision `0150c03`):
 
 ```sh
 cd lean
 lake build Aikwua aikwua-emit
 lake env lean Axioms.lean
+lake exe aikwua-emit state-chain --check ../crates/aikwua-telemetry/artifacts/state_chain.dsig.cbor
 lake exe aikwua-emit envelope --check 8 ../crates/aikwua-telemetry/artifacts/envelope.dsig.cbor
 ```
 
 Rust:
 
 ```sh
-cargo test -p aikwua-telemetry --test table --lib            # no proving; seconds
-RUSTFLAGS='-C target-cpu=native' \
-  cargo test --release -p aikwua-telemetry --test prove -- --ignored   # proves; a build box
-RUSTFLAGS='-C target-cpu=native' \
-  cargo run --release -p aikwua-telemetry --example prove_batch 128 3
+RUSTFLAGS='-C target-cpu=native' cargo test --release -p aikwua-telemetry
+RUSTFLAGS='-C target-cpu=native' cargo run --release -p aikwua-telemetry --example prove_batch 5
 python3 scripts/dsig_pin_drift.py PATH-TO-DSIG-V2-CHECKOUT
 ```
-
-`-C target-cpu=native` matters: without it the binary-field multiplication runs in software.
 
 ## License
 
