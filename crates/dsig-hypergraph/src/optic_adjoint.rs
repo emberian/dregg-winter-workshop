@@ -411,9 +411,10 @@ impl ZkLayout {
 }
 
 /// Variables of the hiding table of `len` cells: the cells, zero padding, and an equally large
-/// uniformly random upper half (so every opened value carries a uniform `rz R(rho)` term).
+/// uniformly random upper half (so every opened value carries a uniform `rz R(rho)` term). The
+/// minimum of eight variables is the smallest shipped zero-knowledge WHIR plan.
 pub fn hiding_vars(len: usize) -> usize {
-    (len.max(1).next_power_of_two().trailing_zeros() as usize + 1).max(7)
+    (len.max(1).next_power_of_two().trailing_zeros() as usize + 1).max(8)
 }
 
 /// `values || 0 || R`, `R` uniform, `2^hiding_vars(len)` cells.
@@ -429,7 +430,12 @@ pub fn hiding_table(values: &[Fp], rng: &mut XofRng) -> Vec<Fp> {
 
 /// WHIR parameters (zero-knowledge mode) for the hiding table of `len` cells.
 pub fn hiding_params(len: usize) -> WhirParams {
-    WhirParams::new(hiding_vars(len), true).expect("WHIR schedule for a hiding table")
+    hiding_params_for_tier(len, dsig_whir::SecurityTier::Standard128)
+}
+
+/// Tiered zero-knowledge WHIR parameters for a hiding table.
+pub fn hiding_params_for_tier(len: usize, tier: dsig_whir::SecurityTier) -> WhirParams {
+    WhirParams::for_tier(hiding_vars(len), true, tier).expect("WHIR schedule for a hiding table")
 }
 
 /// The public shape of a masked proof: which layers carry a bilinear sumcheck (and how many

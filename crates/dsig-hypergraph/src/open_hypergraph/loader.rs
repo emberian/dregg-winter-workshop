@@ -13,7 +13,8 @@ use dsig_field::keccak::turboshake256;
 
 use super::{HgError, Op, OpenHypergraph, Sort, WireId};
 use crate::dsigc::{
-    CMD_CHAIN_LINK, CMD_COMPILE_MODEL, CMD_TO_OPTIC, CMD_TRAINING_STEP, CborBuf, DsigcError, call,
+    CMD_CHAIN_LINK, CMD_COMPILE_MODEL, CMD_CONDENSER_STEP, CMD_TO_OPTIC, CMD_TRAINING_STEP, CborBuf,
+    DsigcError, call,
 };
 use crate::optic_adjoint::OpticHypergraph;
 
@@ -569,6 +570,44 @@ pub fn link_of(f: &OpenHypergraph, n_params: usize, eta: Fp) -> Result<OpenHyper
         return Err(LoadError::Step);
     }
     Ok(link)
+}
+
+/// Dynamically compile the masked condenser transition in Lean via `dsigc condenser-step`.
+pub(crate) fn condenser_step_of(
+    kind: u8,
+    width: usize,
+    table: &[Fp; 64],
+    rescale: Fp,
+    bias: Fp,
+    output_scale: Fp,
+) -> Result<OpenHypergraph, LoadError> {
+    if kind > 1 || width == 0 {
+        return Err(LoadError::Step);
+    }
+    let mut buf = CborBuf::with_capacity(96 + 8 * table.len());
+    buf.array_head(6);
+    buf.uint(kind as u64);
+    buf.uint(width as u64);
+    buf.array_head(table.len());
+    for value in table {
+        buf.uint(value.value());
+    }
+    for value in [rescale, bias, output_scale] {
+        buf.uint(value.value());
+    }
+    let resp = call(CMD_CONDENSER_STEP, &buf.into_bytes()).map_err(|_| LoadError::Step)?;
+    let item = canonical_cbor(&resp)?;
+    let hg = hypergraph_of(&item)?;
+    let expected_inputs = 3 * width + if kind == 0 { 64 * width } else { 64 };
+    let expected_outputs = if kind == 0 { 67 * width } else { width + 66 };
+    if hg.inputs.len() != expected_inputs
+        || hg.outputs.len() != expected_outputs
+        || hg.input_sorts().iter().chain(&hg.output_sorts()).any(|s| *s != Sort::Field)
+        || hg.ops.iter().any(|op| !op.is_quadratic())
+    {
+        return Err(LoadError::Step);
+    }
+    Ok(hg)
 }
 
 /// Dynamically compile the reverse-mode AD optic (`Dsig.Hypergraph.toOptic`) of ANY hypergraph

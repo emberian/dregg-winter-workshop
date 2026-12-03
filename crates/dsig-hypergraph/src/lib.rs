@@ -39,6 +39,7 @@
 
 pub mod chained_training;
 pub mod coeffects;
+pub mod condenser_slash;
 pub mod dsigc;
 pub mod open_hypergraph;
 pub mod optic_adjoint;
@@ -46,6 +47,7 @@ pub mod optic_shout;
 pub mod pancake_catena_weld;
 pub mod reverse_ad_grad;
 pub mod scalar;
+pub mod seeded_garble_lut;
 pub mod shout_lookup;
 pub mod slotted_egraph;
 pub mod ternary_bonsai;
@@ -55,9 +57,15 @@ pub use coeffects::{
     Coeffect, CoeffectError, Usage, WidthGrade, check_hg_coeffects, check_hg_coeffects_default,
     check_region_coeffects, fanout,
 };
+pub use condenser_slash::{
+    CondenserError, CondenserFunction, CondenserProver, CondenserSpec, CondenserStep,
+    CondenserStepProof, CondenserStepReceipt, CondenserStepStatement, Conviction,
+    prove_condenser_step, verify_condenser_step,
+};
 pub use dsigc::{DsigcError, compile_cert};
 pub use optic_shout::{
-    OpticShoutError, OpticShoutProof, prove_optic_with_shout, verify_optic_with_shout,
+    OneHotLookup, OpticShoutError, OpticShoutProof, prove_optic_with_shout,
+    verify_optic_with_shout,
 };
 pub use open_hypergraph::loader::{
     LoadError, PinnedStep, bench_circuit, link_of, load_pinned_bundle, load_pinned_optics,
