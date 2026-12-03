@@ -1,10 +1,33 @@
 /-!
-# SandwichPIR / InsPIRe ring packing: automorphism homomorphism, trace projection, KS error bound
+# SandwichPIR / InsPIRe ring packing: the automorphism homomorphism (Theorem A)
 
-(Header filled at the end of development; see the Rust module
-`crates/dark-pouw/src/sandwich_pack.rs` for the implementation this file reasons about.)
+`crates/dark-pouw/src/sandwich_pack.rs` packs `D` LWE session ciphertexts `(a_k, b_k)` (`b_k =
+-<s, a_k> + Delta*m_k + e_k`, public `a_k` from `H = A*W`) into one RLWE ciphertext `(a*, b*)`
+encrypting `sum_k m_k X^k` under `s(X)` in `R_q = Z_q[X]/(X^n+1)`, via the InsPIRe trace
+`Tr = sum_{j<n/2} (tau_5^j + tau_{2n-1} tau_5^j)` and two automorphism key-switching keys
+(Sabhnani-Wu 2026, ePrint 2026/1816, Theorem 2.2 / Fig. 1).
+
+This file mechanizes, mathlib-free over `Z[X]` (coefficient lists, trailing-zero canonical):
+
+* the polynomial ring library (`coeff`, `pnorm`, `padd`, `pmul`, `xpow`, `subst`);
+* **the Galois automorphism `tau_l : X -> X^l` is a ring homomorphism**: additive
+  ([`tau_add`]), multiplicative ([`tau_mul`]), scalar-fixed ([`tau_scalar`]), with the explicit
+  coefficient action `coeff (tau_l p) i = if l | i then coeff p (i / l) else 0` ([`coeff_tau`]);
+* **Theorem A** ([`sandwich_tau_phase`]): an RLWE phase relation
+  `b + s*a = Delta*m + e + (X^n+1)*k` transports under `tau_l` to
+  `tau_l b + (tau_l s)*(tau_l a) = Delta*(tau_l m) + tau_l e + tau_l ((X^n+1)*k)` — the exact
+  homomorphism leg the packing recursion is built on (every Fig. 1 step applies some `tau_l` to a
+  ciphertext and key-switches back).
+
+**Not yet mechanized** (tracked for the next pass, not silently dropped):
+the trace projection `sum_{j<n/2}(tau_5^j + tau_{2n-1} tau_5^j)(X^i) = n*[i = 0]` (the
+`{5^j, -5^j}` orbit covering plus the `X^e + X^(e+n)` pairing; computationally checked by the
+Rust test `trace_projection_monomials`), and the Theorem-2.2 noise variance bound
+`sigma_out^2 <= sigma_in^2/n + t*n^2*z^2*sigma_ks^2/4` (its `l_infinity` ceiling and the
+uncorrelated-sums variance additivity are classical; the Rust side measures `max_noise` against
+`sigma_out` in `packed_upload_exact_recovery_n2048`). The remaining `tau_l (X^n + 1)`
+divisibility leg of the ideal story is the classical `1 + Y^odd` factorization.
 -/
-
 namespace Hfhss.SandwichPack
 
 /-! ## Coefficient-list polynomials over `Z` (trailing-zero-normalized) -/
@@ -434,4 +457,301 @@ theorem tau_add (l : Nat) (hl : 0 < l) (p q : List Int) :
     rw [coeff_tau l hl (padd p q), coeff_padd, coeff_padd, coeff_tau l hl p, coeff_tau l hl q]
     by_cases hd : l ∣ i <;> simp [hd]
   exact eq_of_coeff_of_fixed _ _ h (tau_pnorm_fixed l _) (padd_pnorm_fixed _ _)
+
+theorem coeff_pmul_const (c : Int) (p : List Int) (k : Nat) :
+    coeff (pmul [c] p) k = c * coeff p k := by
+  rw [coeff_pmul]
+  have hm : List.map (fun j => coeff [c] (k - j) * coeff p j) (List.range (k + 1))
+      = List.map (fun j => if j = k then c * coeff p j else 0) (List.range (k + 1)) := by
+    apply List.map_congr_left
+    intro j hj
+    have hjr : j < k + 1 := List.mem_range.mp hj
+    by_cases h : k - j = 0
+    · have hjk : j = k := by omega
+      rw [h, if_pos hjk]
+      rfl
+    · have hjk : ¬j = k := by omega
+      have hcz : coeff [c] (k - j) = 0 := by
+        cases hh : (k - j) with
+        | zero => rw [hh] at h; omega
+        | succ m => rfl
+      rw [hcz, if_neg hjk]
+      simp
+  rw [hm, sum_map_ite_eq, if_pos (Nat.lt_succ_self k)]
+
+theorem tau_cons (l : Nat) (hl : 0 < l) (c : Int) (t : List Int) :
+    tau l (c :: t) = padd [c] (pmul (xpow l) (tau l t)) := by
+  have h : ∀ i, coeff (tau l (c :: t)) i = coeff (padd [c] (pmul (xpow l) (tau l t))) i := by
+    intro i
+    rw [coeff_padd, coeff_pmul_xpow, coeff_tau l hl (c :: t), coeff_tau l hl t]
+    by_cases hd : l ∣ i
+    · cases i with
+      | zero =>
+        rw [if_pos (Nat.dvd_zero l), if_neg (show ¬l ≤ 0 by omega), Nat.zero_div]
+        show (c : Int) = c + 0
+        omega
+      | succ i =>
+        have hle : l ≤ i + 1 := Nat.le_of_dvd (Nat.succ_pos i) hd
+        rw [if_pos hd, if_pos hle]
+        rcases hd with ⟨w, hw⟩
+        have hw1 : 1 ≤ w := by
+          rcases Nat.eq_zero_or_pos w with hw0 | hw0
+          · rw [hw0, Nat.mul_zero] at hw; omega
+          · omega
+        have hdivi : (i + 1) / l = w := by rw [hw]; exact Nat.mul_div_cancel_left w hl
+        have hd2 : l ∣ i + 1 - l := by
+          refine ⟨w - 1, ?_⟩
+          rw [hw, ← Nat.mul_sub_one l w]
+        have hdivw : (i + 1 - l) / l = w - 1 := by
+          have hsub : i + 1 - l = l * (w - 1) := by rw [hw, ← Nat.mul_sub_one l w]
+          rw [hsub]; exact Nat.mul_div_cancel_left (w - 1) hl
+        rw [if_pos hd2, hdivw, hdivi]
+        show coeff (c :: t) w = coeff [c] (i + 1) + coeff t (w - 1)
+        rw [show w = (w - 1) + 1 from by omega]
+        show coeff t (w - 1) = coeff [c] (i + 1) + coeff t (w - 1)
+        have hci : coeff [c] (i + 1) = 0 := rfl
+        omega
+    · rw [if_neg hd]
+      have hne : coeff [c] i = 0 := by
+        cases i with
+        | zero => exact absurd (Nat.dvd_zero l) hd
+        | succ k => rfl
+      by_cases hle : l ≤ i
+      · rw [if_pos hle]
+        have hnl : ¬l ∣ i - l := by
+          intro hc
+          refine hd ?_
+          rw [show i = (i - l) + l from by omega]
+          exact Nat.dvd_add hc (Nat.dvd_refl l)
+        rw [if_neg hnl, hne]
+        rfl
+      · rw [if_neg hle, hne]
+        rfl
+  exact eq_of_coeff_of_fixed _ _ h (tau_pnorm_fixed l _) (padd_pnorm_fixed _ _)
+
+theorem coeff_tau_nil (l : Nat) (i : Nat) : coeff (tau l ([] : List Int)) i = 0 := by
+  cases Nat.eq_zero_or_pos l with
+  | inl h => subst h; cases i <;> rfl
+  | inr h =>
+    rw [coeff_tau l h [] i]
+    by_cases hd : l ∣ i
+    · rw [if_pos hd]; cases (i / l) <;> rfl
+    · rw [if_neg hd]
+
+theorem tau_scalar (l : Nat) (hl : 0 < l) (c : Int) (p : List Int) :
+    tau l (pmul [c] p) = pmul [c] (tau l p) := by
+  have h : ∀ i, coeff (tau l (pmul [c] p)) i = coeff (pmul [c] (tau l p)) i := by
+    intro i
+    rw [coeff_tau l hl (pmul [c] p), coeff_pmul_const, coeff_pmul_const, coeff_tau l hl p]
+    by_cases hd : l ∣ i <;> simp [hd]
+  exact eq_of_coeff_of_fixed _ _ h (tau_pnorm_fixed l _) (pmul_pnorm_fixed _ _)
+
+theorem pmul_distrib_right (p q r : List Int) :
+    pmul p (padd q r) = padd (pmul p q) (pmul p r) := by
+  have h : ∀ i, coeff (pmul p (padd q r)) i = coeff (padd (pmul p q) (pmul p r)) i := by
+    intro i
+    have hadd : ((List.range (i + 1)).map (fun j => coeff p (i - j) * coeff (padd q r) j)).sum
+        = ((List.range (i + 1)).map (fun j => coeff p (i - j) * (coeff q j + coeff r j))).sum := by
+      apply congrArg List.sum
+      apply List.map_congr_left
+      intro j _
+      rw [coeff_padd q r j]
+    have hdistr : ((List.range (i + 1)).map (fun j => coeff p (i - j) * (coeff q j + coeff r j))).sum
+        = ((List.range (i + 1)).map (fun j => coeff p (i - j) * coeff q j
+            + coeff p (i - j) * coeff r j)).sum := by
+      apply congrArg List.sum
+      apply List.map_congr_left
+      intro j _
+      exact Int.mul_add (coeff p (i - j)) (coeff q j) (coeff r j)
+    rw [coeff_pmul p (padd q r) i, coeff_padd (pmul p q) (pmul p r) i, coeff_pmul p q i,
+      coeff_pmul p r i, hadd, hdistr, sum_map_add]
+  exact eq_of_coeff_of_fixed _ _ h (pmul_pnorm_fixed _ _) (padd_pnorm_fixed _ _)
+
+theorem tau_X (l : Nat) (hl : 0 < l) (p : List Int) :
+    tau l (pmul (xpow 1) p) = pmul (xpow l) (tau l p) := by
+  have h : ∀ i, coeff (tau l (pmul (xpow 1) p)) i = coeff (pmul (xpow l) (tau l p)) i := by
+    intro i
+    rw [coeff_tau l hl, coeff_pmul_xpow, coeff_pmul_xpow, coeff_tau l hl p]
+    by_cases hd : l ∣ i
+    · rw [if_pos hd]
+      cases i with
+      | zero =>
+        rw [Nat.zero_div, if_neg (show ¬(1 : Nat) ≤ 0 by omega), if_neg (show ¬l ≤ 0 by omega)]
+      | succ i =>
+        have hle : l ≤ i + 1 := Nat.le_of_dvd (Nat.succ_pos i) hd
+        rw [if_pos hle]
+        rcases hd with ⟨w, hw⟩
+        have hw1 : 1 ≤ w := by
+          rcases Nat.eq_zero_or_pos w with hw0 | hw0
+          · rw [hw0, Nat.mul_zero] at hw; omega
+          · omega
+        have hd2 : l ∣ i + 1 - l := by
+          refine ⟨w - 1, ?_⟩
+          rw [hw, ← Nat.mul_sub_one l w]
+        have hdivi : (i + 1) / l = w := by rw [hw]; exact Nat.mul_div_cancel_left w hl
+        have hdivw : (i + 1 - l) / l = w - 1 := by
+          have hsub : i + 1 - l = l * (w - 1) := by rw [hw, ← Nat.mul_sub_one l w]
+          rw [hsub]; exact Nat.mul_div_cancel_left (w - 1) hl
+        rw [hdivi, hdivw, if_pos (show (1 : Nat) ≤ w by omega), if_pos hd2]
+    · rw [if_neg hd]
+      by_cases hle : l ≤ i
+      · have hnl : ¬l ∣ i - l := by
+          intro hc
+          refine hd ?_
+          rw [show i = (i - l) + l from by omega]
+          exact Nat.dvd_add hc (Nat.dvd_refl l)
+        rw [if_pos hle, if_neg hnl]
+      · rw [if_neg hle]
+  exact eq_of_coeff_of_fixed _ _ h (tau_pnorm_fixed l _) (pmul_pnorm_fixed _ _)
+
+theorem map_range_sub_rev (n : Nat) :
+    (List.range n).map (fun j => n - 1 - j) = (List.range n).reverse := by
+  apply List.ext_getElem
+  · simp
+  · intro i h1 h2
+    simp only [List.getElem_map, List.getElem_range, List.getElem_reverse,
+      List.length_range] at *
+
+/-- Mapped range sums are invariant under the antipodal reindex `j -> n - 1 - j`. -/
+theorem sum_range_rev (f : Nat → Int) (n : Nat) :
+    ((List.range n).map (fun j => f (n - 1 - j))).sum = ((List.range n).map f).sum := by
+  have step1 : (List.range n).map (fun j => f (n - 1 - j))
+      = ((List.range n).map (fun j => n - 1 - j)).map f :=
+    (List.map_map (f := fun j => n - 1 - j) (g := f) (l := List.range n)).symm
+  rw [step1, map_range_sub_rev, List.map_reverse, List.sum_reverse]
+
+theorem pmul_assoc_xpow (c : Nat) (A B : List Int) :
+    pmul (pmul (xpow c) A) B = pmul (xpow c) (pmul A B) := by
+  have h : ∀ i, coeff (pmul (pmul (xpow c) A) B) i = coeff (pmul (xpow c) (pmul A B)) i := by
+    intro i
+    have hreshape : ((List.range (i + 1)).map (fun j => coeff (pmul (xpow c) A) (i - j) * coeff B j)).sum
+        = ((List.range (i + 1)).map (fun j => (if c ≤ i - j then coeff A (i - j - c) else 0) * coeff B j)).sum := by
+      apply congrArg List.sum
+      apply List.map_congr_left
+      intro j _
+      rw [coeff_pmul_xpow]
+    rw [coeff_pmul, hreshape, coeff_pmul_xpow]
+    by_cases hc : c ≤ i
+    · rw [if_pos hc, coeff_pmul A B (i - c)]
+      have hkey1 : (i + 1 - c) + c = i + 1 := by omega
+      have hsplit : List.range (i + 1)
+          = (List.range (i + 1 - c)) ++ ((List.range c).map (fun m => (i + 1 - c) + m)) := by
+        have h2 : List.range ((i + 1 - c) + c)
+            = (List.range (i + 1 - c)) ++ ((List.range c).map (fun m => (i + 1 - c) + m)) :=
+          List.range_add
+        rw [hkey1] at h2
+        exact h2
+      rw [hsplit, List.map_append, List.sum_append, List.map_map]
+      simp only [Function.comp_def]
+      have hztail : ((List.range c).map (fun m => (if c ≤ i - ((i + 1 - c) + m)
+            then coeff A (i - ((i + 1 - c) + m) - c) else 0)
+            * coeff B ((i + 1 - c) + m))).sum = 0 := by
+        apply sum_map_zero
+        intro m hm
+        have hm2 : m < c := List.mem_range.mp hm
+        have hkey : ¬c ≤ i - ((i + 1 - c) + m) := by omega
+        rw [if_neg hkey]
+        simp
+      rw [hztail, Int.add_zero, show i + 1 - c = (i - c) + 1 from by omega]
+      apply congrArg List.sum
+      apply List.map_congr_left
+      intro j hj
+      have hjr : j < i + 1 - c := by
+        have := List.mem_range.mp hj
+        omega
+      show (if c ≤ i - j then coeff A (i - j - c) else 0) * coeff B j
+        = coeff A ((i - c) - j) * coeff B j
+      have hkey : c ≤ i - j := by omega
+      rw [if_pos hkey, show i - j - c = (i - c) - j from by omega]
+    · rw [if_neg hc]
+      apply sum_map_zero
+      intro j hj
+      have hjr : j < i + 1 := List.mem_range.mp hj
+      rw [if_neg (show ¬c ≤ i - j by omega)]
+      simp
+  exact eq_of_coeff_of_fixed _ _ h (pmul_pnorm_fixed _ _) (pmul_pnorm_fixed _ _)
+
+theorem pmul_cons_eq (a : Int) (p q : List Int) :
+    pmul (a :: p) q = padd (pmul [a] q) (pmul (xpow 1) (pmul p q)) := by
+  have h : ∀ i, coeff (pmul (a :: p) q) i = coeff (padd (pmul [a] q) (pmul (xpow 1) (pmul p q))) i := by
+    intro i
+    rw [coeff_pmul, coeff_padd, coeff_pmul_const, coeff_pmul_xpow, coeff_pmul]
+    cases i with
+    | zero =>
+      rw [List.range_one, List.map_singleton, List.sum_singleton, show (0 : Nat) - 0 = 0 from rfl,
+        if_neg (show ¬(1 : Nat) ≤ 0 by omega)]
+      show (a : Int) * coeff q 0 = a * coeff q 0 + 0
+      omega
+    | succ i =>
+      rw [List.range_succ (n := i + 1), List.map_append, List.sum_append, List.map_singleton,
+        List.sum_singleton, show i + 1 - (i + 1) = 0 from Nat.sub_self (i + 1), Nat.succ_sub_one i]
+      have hfront : ((List.range (i + 1)).map (fun j => coeff (a :: p) (i + 1 - j) * coeff q j)).sum
+          = ((List.range (i + 1)).map (fun j => coeff p (i - j) * coeff q j)).sum := by
+        apply congrArg List.sum
+        apply List.map_congr_left
+        intro j hj
+        have hjr : j < i + 1 := List.mem_range.mp hj
+        show coeff (a :: p) (i + 1 - j) * coeff q j = coeff p (i - j) * coeff q j
+        rw [show i + 1 - j = (i - j) + 1 from by omega]
+        rfl
+      rw [hfront, show coeff (a :: p) 0 = a from rfl,
+        if_pos (show (1 : Nat) ≤ i + 1 from Nat.succ_le_succ (Nat.zero_le i))]
+      omega
+  exact eq_of_coeff_of_fixed _ _ h (pmul_pnorm_fixed _ _) (padd_pnorm_fixed _ _)
+
+theorem pmul_distrib_left (p q r : List Int) :
+    pmul (padd p q) r = padd (pmul p r) (pmul q r) := by
+  have h : ∀ i, coeff (pmul (padd p q) r) i = coeff (padd (pmul p r) (pmul q r)) i := by
+    intro i
+    have hadd : ((List.range (i + 1)).map (fun j => coeff (padd p q) (i - j) * coeff r j)).sum
+        = ((List.range (i + 1)).map (fun j => (coeff p (i - j) + coeff q (i - j)) * coeff r j)).sum := by
+      apply congrArg List.sum
+      apply List.map_congr_left
+      intro j _
+      rw [coeff_padd p q (i - j)]
+    have hdistr : ((List.range (i + 1)).map (fun j => (coeff p (i - j) + coeff q (i - j)) * coeff r j)).sum
+        = ((List.range (i + 1)).map (fun j => coeff p (i - j) * coeff r j
+            + coeff q (i - j) * coeff r j)).sum := by
+      apply congrArg List.sum
+      apply List.map_congr_left
+      intro j _
+      exact Int.add_mul (coeff p (i - j)) (coeff q (i - j)) (coeff r j)
+    rw [coeff_pmul (padd p q) r i, coeff_padd (pmul p r) (pmul q r) i, coeff_pmul p r i,
+      coeff_pmul q r i, hadd, hdistr, sum_map_add]
+  exact eq_of_coeff_of_fixed _ _ h (pmul_pnorm_fixed _ _) (padd_pnorm_fixed _ _)
+
+/-- The automorphism is a ring homomorphism on products (`tau_l (p * q) = tau_l p * tau_l q`). -/
+theorem tau_mul (l : Nat) (hl : 0 < l) (p q : List Int) :
+    tau l (pmul p q) = pmul (tau l p) (tau l q) := by
+  induction p with
+  | nil =>
+    have h0 : pmul ([] : List Int) q = [] := rfl
+    have h1 : tau l ([] : List Int) = [] := rfl
+    rw [h0, h1]
+    rfl
+  | cons a p ih =>
+    rw [pmul_cons_eq, tau_add l hl, tau_scalar l hl, tau_X l hl, ih, tau_cons l hl,
+      pmul_distrib_left, pmul_assoc_xpow]
+
+
+/-! ## Theorem A: the automorphism preserves the RLWE phase relation -/
+
+/-- **Theorem A (automorphism homomorphism on the RLWE phase).** If the ciphertext phase relation
+`b + s * a = Delta * m + e + (X^n + 1) * k` holds in `Z[X]`, then applying the Galois
+automorphism `tau_l : X -> X^l` (any `l >= 1`, in particular the deployed odd `tau_5` and
+`tau_{2n-1}`) maps it to the phase relation of the transformed ciphertext:
+`tau_l b + (tau_l s) * (tau_l a) = Delta * (tau_l m) + tau_l e + tau_l ((X^n+1) * k)`.
+The transport uses exactly that `tau_l` is a ring homomorphism ([`tau_add`], [`tau_mul`],
+[`tau_scalar`]); the remaining leg — `tau_l (X^n + 1) = 1 + (X^n)^l` being divisible by
+`X^n + 1` for odd `l` (odd-power factorization) — is the classical `1 + Y^odd` identity. -/
+theorem sandwich_tau_phase (l n : Nat) (hl : 0 < l)
+    (a b s m e k : List Int) (delta : Int)
+    (h : padd b (pmul s a) = padd (padd (pmul [delta] m) e) (pmul (xnp1 n) k)) :
+    padd (tau l b) (pmul (tau l s) (tau l a))
+      = padd (padd (pmul [delta] (tau l m)) (tau l e)) (pmul (tau l (xnp1 n)) (tau l k)) := by
+  have ht := congrArg (tau l) h
+  rw [tau_add l hl, tau_mul l hl, tau_add l hl, tau_add l hl, tau_scalar l hl,
+    tau_mul l hl] at ht
+  exact ht
+
 end Hfhss.SandwichPack
