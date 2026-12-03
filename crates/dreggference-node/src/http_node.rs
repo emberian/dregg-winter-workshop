@@ -1,26 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Real HTTP/TCP transport for `dreggference-node`:
-//! - [`WorkerHttpServer`] (`dreggference-node serve`): serves `DRGCHN01` inference over HTTP/1.1
-//!   supporting both Zero-Custodian Hintless `StreamReinsPIRe-PTQ1` (`Everyday80` default) and
-//!   reusable `TCH1` masked `B_i40` rows, signs `AttestedResponse`, verifies `Acknowledgement`s,
-//!   and checkpoints/closes channels on Solana.
-//! - [`WatcherHttpServer`] (`dreggference-node watcher`): receives zero-leakage [`EvidenceWire`],
-//!   locates the forged column `j*` via [`ColumnWatcher::convict`], and submits
-//!   `DISPUTE_CHANNEL_PROJECTION -> PTC1 -> PTJ1 -> SLASH_FROM_CHANNEL_DISPUTE` on Solana.
-//! - [`HttpWorkerClient`] & [`HttpWatcherClient`]: client drivers used by `dreggference-node query`.
+//! Real HTTP/1.1 `Keep-Alive` + Persistent Multiplexed Binary (`DRGBIN01`) transport for `dreggference-node`:
+//! - [`WorkerHttpServer`] (`dreggference-node serve`): bounded thread pool (`0` per-request thread spawns),
+//!   persistent HTTP/1.1 `Keep-Alive` (`application/json` & `application/octet-stream` `DRGBIN01`) AND raw
+//!   multiplexed `DRGBIN01` TCP framing, wavefront background `ksk` pre-staging (`H' * vec(ksk)` off the
+//!   critical path), `b*`-only compact happy-path downlink (`0 B` of `Y_q5`/`Z_wrap`), `/evidence/row`
+//!   challenge fallback, multi-matrix `ModelManifest` serving, and Solana channel settlement.
+//! - [`WatcherHttpServer`] (`dreggference-node watcher`): receives zero-leakage [`EvidenceWire`]
+//!   (single-matrix or multi-matrix `ModelManifest`), locates forged column `j*` via [`ColumnWatcher::convict`],
+//!   and submits `DISPUTE_CHANNEL_PROJECTION -> PTC1 -> PTJ1 -> SLASH_FROM_CHANNEL_DISPUTE` on Solana.
+//! - [`HttpWorkerClient`] & [`HttpWatcherClient`]: pooled `TCP_NODELAY` `DRGBIN01` + HTTP/1.1 Keep-Alive drivers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dark_pouw::stream_reinspire::{
-    KskUpload, StreamLayerParams, StreamMaskPublic, StreamParams,
+    KskUpload, StreamLayerParams, StreamMaskPublic, StreamParams, Q_STREAM,
 };
 use dreggference_sdk::channel::{
     dispute_record_pda, ix_channel_signatures, ix_checkpoint_channel, ix_dispute_channel,
@@ -31,7 +32,8 @@ use dreggference_sdk::{
     ix_compute_unit_limit, LOADER_BUFFER_HEADER,
 };
 use dreggference_wire::channel::{
-    case_len, nonce_open_slot, statement_digest, ChannelState, Projection, OPEN_WINDOW_SLOTS,
+    case_len, manifest_aux_tag, manifest_root, nonce_open_slot, sha256, statement_digest,
+    ChannelState, ManifestEntry, Projection, OPEN_WINDOW_SLOTS,
 };
 use dreggference_wire::col_dispute::col_dispute_cache_size;
 use dreggference_wire::protocol::NATIVE_SOL_MINT;
@@ -42,19 +44,91 @@ use solana_keypair::Keypair;
 use solana_signer::Signer;
 use solana_system_interface::instruction as system_ix;
 
+use crate::binwire::{
+    decode_ack_bin_req, decode_cosigned_bin, decode_evidence_row_req, encode_ack_bin_req,
+    encode_cosigned_bin, encode_evidence_row_req, DrgBinFrame, EvidenceRowBinResp, QueryBinReq,
+    QueryCompactBinResp, QueryFullBinResp, StageKskBin, DRGBIN_MAGIC, FLAG_COMPACT_BSTAR_ONLY,
+    FLAG_MANIFEST_MATRIX, OP_ACK, OP_ERROR, OP_EVIDENCE_ROW, OP_INFO, OP_QUERY_COMPACT,
+    OP_QUERY_FULL, OP_RESP_BIT, OP_SETTLE, OP_STAGE_KSK, OP_STREAM_PARAMS,
+};
 use crate::chain::{derive_ata, ChainClient, RpcChainClient};
 use crate::channel::{
     hex_decode_fixed, hex_encode, Acknowledgement, AttestedResponse, CoSigned, ColumnWatcher,
     Conviction, Evidence, EvidenceWire, WorkerChannel,
 };
+use crate::connections::Permit;
 use crate::inference::{Ptq1MatrixWorker, SecurityTier, StreamReinsPireServer, PTJ1_Q5};
 use crate::NodeError;
 
-const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
-const STREAM_CRS: [u8; 32] = *b"dreggference/stream-reinspire/v1";
+const MAX_HTTP_BODY: usize = 32 * 1024 * 1024;
+const WORKER_POOL_THREADS: usize = 16;
+const MAX_EVIDENCE_CACHE_PER_CHANNEL: usize = 32;
+pub const STREAM_CRS: [u8; 32] = *b"dreggference/stream-reinspire/v1";
 
 // -----------------------------------------------------------------------------------------------
-// JSON/Base64 HTTP Wire Payloads
+// Bounded Connection Worker Pool (`0` per-request thread spawns)
+// -----------------------------------------------------------------------------------------------
+
+struct ConnPool<T: Send + 'static> {
+    queue: Arc<(Mutex<VecDeque<T>>, Condvar)>,
+    closed: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> ConnPool<T> {
+    fn new<F>(threads: usize, handler: F) -> Self
+    where
+        F: Fn(T) + Send + Sync + 'static,
+    {
+        let queue = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let handler = Arc::new(handler);
+        let mut workers = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let q = Arc::clone(&queue);
+            let cl = Arc::clone(&closed);
+            let h = Arc::clone(&handler);
+            workers.push(thread::spawn(move || loop {
+                let item = {
+                    let (lock, cv) = &*q;
+                    let mut guard = lock.lock().unwrap();
+                    while guard.is_empty() && !cl.load(Ordering::Relaxed) {
+                        guard = cv.wait(guard).unwrap();
+                    }
+                    guard.pop_front()
+                };
+                match item {
+                    Some(job) => h(job),
+                    None if cl.load(Ordering::Relaxed) => break,
+                    None => {}
+                }
+            }));
+        }
+        Self {
+            queue,
+            closed,
+            workers,
+        }
+    }
+
+    fn submit(&self, item: T) {
+        let (lock, cv) = &*self.queue;
+        let mut guard = lock.lock().unwrap();
+        guard.push_back(item);
+        cv.notify_one();
+    }
+
+    fn shutdown(mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.queue.1.notify_all();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// JSON/Base64 HTTP Wire Payloads (preserved for HTTP/1.1 Keep-Alive & browser callers)
 // -----------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,10 +139,20 @@ pub struct WorkerInfoResponse {
     pub model_id: u64,
     pub dim_k: u32,
     pub dim_n: u32,
+    #[serde(default = "default_one_u32")]
+    pub num_layers: u32,
     pub weight_root_hex: String,
     pub security_tier: String,
     pub fee_per_prompt: u64,
     pub stream_enabled: bool,
+    #[serde(default = "default_true")]
+    pub drgbin_enabled: bool,
+    #[serde(default)]
+    pub prestaged_hits: u64,
+}
+
+fn default_one_u32() -> u32 {
+    1
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,6 +262,8 @@ impl StreamParamsWire {
 pub struct KskUploadRequest {
     pub session_id: String,
     pub rows_b_b64: Vec<Vec<String>>,
+    #[serde(default)]
+    pub matrix_idx: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -191,6 +277,10 @@ pub struct QueryRequest {
     pub b_i40_b64: String,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub matrix_idx: u32,
+    #[serde(default)]
+    pub compact: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -203,7 +293,9 @@ pub struct QueryResponse {
     pub response_root_hex: String,
     pub fee: u64,
     pub aux_tag_hex: String,
+    #[serde(default)]
     pub y_q5_b64: String,
+    #[serde(default)]
     pub z_wrap_b64: String,
     pub attestation_hex: String,
     #[serde(default)]
@@ -212,6 +304,16 @@ pub struct QueryResponse {
 
 impl QueryResponse {
     pub fn to_attested(&self) -> Result<(AttestedResponse, Option<Vec<u64>>), NodeError> {
+        let y_q5 = if self.y_q5_b64.is_empty() {
+            Vec::new()
+        } else {
+            decode_u64_slice(&self.y_q5_b64)?
+        };
+        let z_wrap = if self.z_wrap_b64.is_empty() {
+            Vec::new()
+        } else {
+            decode_i64_slice(&self.z_wrap_b64)?
+        };
         let resp = AttestedResponse {
             seq: self.seq,
             projection: Projection {
@@ -226,8 +328,8 @@ impl QueryResponse {
             fee: self.fee,
             aux_tag: hex_decode_fixed::<32>(&self.aux_tag_hex)
                 .map_err(NodeError::Serialization)?,
-            y_q5: decode_u64_slice(&self.y_q5_b64)?,
-            z_wrap: decode_i64_slice(&self.z_wrap_b64)?,
+            y_q5,
+            z_wrap,
             attestation: hex_decode_fixed::<64>(&self.attestation_hex)
                 .map_err(NodeError::Serialization)?,
         };
@@ -236,6 +338,31 @@ impl QueryResponse {
             None => None,
         };
         Ok((resp, b_star))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvidenceRowRequest {
+    pub channel_hex: String,
+    pub seq: u64,
+    #[serde(default)]
+    pub row: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EvidenceRowResponse {
+    pub seq: u64,
+    pub n_cols: u32,
+    pub y_q5_b64: String,
+    pub z_wrap_b64: String,
+}
+
+impl EvidenceRowResponse {
+    pub fn decode_vecs(&self) -> Result<(Vec<u64>, Vec<i64>), NodeError> {
+        Ok((
+            decode_u64_slice(&self.y_q5_b64)?,
+            decode_i64_slice(&self.z_wrap_b64)?,
+        ))
     }
 }
 
@@ -316,7 +443,9 @@ fn decode_u64_slice(s: &str) -> Result<Vec<u64>, NodeError> {
         .decode(s)
         .map_err(|e| NodeError::Serialization(e.to_string()))?;
     if raw.len() % 8 != 0 {
-        return Err(NodeError::Serialization("u64 slice length not multiple of 8".into()));
+        return Err(NodeError::Serialization(
+            "u64 slice length not multiple of 8".into(),
+        ));
     }
     Ok(raw
         .chunks_exact(8)
@@ -337,7 +466,9 @@ fn decode_i64_slice(s: &str) -> Result<Vec<i64>, NodeError> {
         .decode(s)
         .map_err(|e| NodeError::Serialization(e.to_string()))?;
     if raw.len() % 8 != 0 {
-        return Err(NodeError::Serialization("i64 slice length not multiple of 8".into()));
+        return Err(NodeError::Serialization(
+            "i64 slice length not multiple of 8".into(),
+        ));
     }
     Ok(raw
         .chunks_exact(8)
@@ -346,12 +477,27 @@ fn decode_i64_slice(s: &str) -> Result<Vec<i64>, NodeError> {
 }
 
 // -----------------------------------------------------------------------------------------------
-// Shared Minimal HTTP/1.1 Server Loop
+// Persistent HTTP/1.1 `Keep-Alive` Framing (`application/json` & `application/octet-stream`)
 // -----------------------------------------------------------------------------------------------
 
-fn write_http_json(stream: &mut TcpStream, status: &str, body: &[u8]) -> std::io::Result<()> {
+struct HttpReq {
+    method: String,
+    path: String,
+    content_type: String,
+    keep_alive: bool,
+    body: Vec<u8>,
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let conn = if keep_alive { "keep-alive" } else { "close" };
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -359,49 +505,80 @@ fn write_http_json(stream: &mut TcpStream, status: &str, body: &[u8]) -> std::io
     stream.flush()
 }
 
-fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, String, Vec<u8>)>> {
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut header = (&mut reader).take(8192);
+fn read_http_request_keepalive(
+    reader: &mut BufReader<TcpStream>,
+) -> std::io::Result<Option<HttpReq>> {
     let mut req_line = String::new();
-    if header.read_line(&mut req_line)? == 0 {
+    let n = {
+        let mut limited = reader.take(8192);
+        limited.read_line(&mut req_line)?
+    };
+    if n == 0 {
         return Ok(None);
     }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
-    let mut content_len = None;
+    let version = parts.next().unwrap_or("HTTP/1.1");
+    let mut keep_alive = !version.eq_ignore_ascii_case("HTTP/1.0");
+    let mut content_len = 0usize;
+    let mut content_type = String::new();
+    let mut header_bytes = n;
     loop {
         let mut line = String::new();
-        let n = header.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let ln = {
+            let mut limited = reader.take(8192);
+            limited.read_line(&mut line)?
+        };
+        if ln == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        header_bytes += ln;
+        if header_bytes > 32 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP headers too large",
+            ));
+        }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                if let Ok(len) = v.trim().parse::<usize>() {
-                    content_len = Some(len);
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = v.parse::<usize>() {
+                    content_len = len;
+                }
+            } else if k.eq_ignore_ascii_case("content-type") {
+                content_type = v.to_ascii_lowercase();
+            } else if k.eq_ignore_ascii_case("connection") {
+                if v.eq_ignore_ascii_case("close") {
+                    keep_alive = false;
+                } else if v.eq_ignore_ascii_case("keep-alive") {
+                    keep_alive = true;
                 }
             }
         }
     }
-    let len = content_len.unwrap_or(0);
-    if len > MAX_HTTP_BODY {
+    if content_len > MAX_HTTP_BODY {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "body exceeds 16 MiB limit",
+            "body exceeds 32 MiB limit",
         ));
     }
-    let mut body = vec![0u8; len];
-    if len > 0 {
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
         reader.read_exact(&mut body)?;
     }
-    Ok(Some((method, path, body)))
+    Ok(Some(HttpReq {
+        method,
+        path,
+        content_type,
+        keep_alive,
+        body,
+    }))
 }
 
 // -----------------------------------------------------------------------------------------------
-// Real HTTP/TCP Worker Server (`dreggference-node serve`)
+// Real Worker Server (`dreggference-node serve`): Persistent `DRGBIN01` + HTTP/1.1 `Keep-Alive`
 // -----------------------------------------------------------------------------------------------
 
 pub struct WorkerServerConfig {
@@ -409,6 +586,8 @@ pub struct WorkerServerConfig {
     pub model_id: u64,
     pub worker_keypair: Keypair,
     pub weights: Ptq1MatrixWorker,
+    /// Optional additional matrices for multi-matrix `ModelManifest` serving (index `1..num_layers`).
+    pub extra_matrices: Vec<Ptq1MatrixWorker>,
     pub security: SecurityTier,
     pub stream_params_override: Option<StreamParams>,
     pub fee_per_prompt: u64,
@@ -417,20 +596,230 @@ pub struct WorkerServerConfig {
     pub cheat_cell: Option<(usize, usize)>,
 }
 
+struct MatrixSlot {
+    weights: Ptq1MatrixWorker,
+    stream: Option<Arc<StreamReinsPireServer>>,
+}
+
+struct StagedSession {
+    uploads: Vec<KskUpload>,
+    prestaged: Arc<(Mutex<BTreeMap<usize, Result<Vec<u64>, String>>>, Condvar)>,
+    started: Mutex<BTreeSet<usize>>,
+}
+
+struct CachedEvidence {
+    n_cols: u32,
+    y_q5: Vec<u64>,
+    z_wrap: Vec<i64>,
+}
+
 struct WorkerState {
     program_id: Address,
     model_id: u64,
     worker_kp: Keypair,
     worker_sk: SigningKey,
-    weights: Ptq1MatrixWorker,
-    weight_root: [u8; 32],
+    matrices: Vec<MatrixSlot>,
+    manifest_root: [u8; 32],
     security: SecurityTier,
     fee_per_prompt: u64,
     rpc_url: Option<String>,
     cheat_cell: Option<(usize, usize)>,
-    stream: Option<StreamReinsPireServer>,
-    sessions: Mutex<BTreeMap<String, Vec<KskUpload>>>,
+    sessions: Mutex<BTreeMap<String, Arc<StagedSession>>>,
     channels: Mutex<BTreeMap<[u8; 32], WorkerChannel>>,
+    evidence_cache: Mutex<BTreeMap<([u8; 32], u64), CachedEvidence>>,
+    prestaged_hits: AtomicU64,
+}
+
+impl WorkerState {
+    fn matrix(&self, idx: usize) -> Result<&MatrixSlot, String> {
+        self.matrices
+            .get(idx)
+            .ok_or_else(|| format!("matrix_idx {idx} out of range (num_layers={})", self.matrices.len()))
+    }
+
+    /// Spawn off-critical-path wavefront precomputation of `H' * vec(ksk)` for `matrix_idx`
+    /// (and next matrix in a multi-matrix manifest!) as soon as `ksk` is staged.
+    fn trigger_wavefront_prestage(
+        &self,
+        session: &Arc<StagedSession>,
+        start_matrix: usize,
+    ) {
+        let mut to_run = Vec::new();
+        {
+            let mut started = session.started.lock().unwrap();
+            for m_idx in start_matrix..self.matrices.len() {
+                if started.insert(m_idx) {
+                    if let Some(ref srv) = self.matrices[m_idx].stream {
+                        to_run.push((m_idx, Arc::clone(srv)));
+                    }
+                }
+            }
+        }
+        if to_run.is_empty() {
+            return;
+        }
+        let uploads = session.uploads.clone();
+        let prestaged = Arc::clone(&session.prestaged);
+        thread::spawn(move || {
+            for (m_idx, srv) in to_run {
+                let res = srv
+                    .precompute_h_ksk(&uploads)
+                    .map_err(|e| e.to_string());
+                let (lock, cv) = &*prestaged;
+                let mut map = lock.lock().unwrap();
+                map.insert(m_idx, res);
+                cv.notify_all();
+            }
+        });
+    }
+
+    fn stage_session_ksk(&self, session_id: String, uploads: Vec<KskUpload>, matrix_idx: usize) {
+        let staged = Arc::new(StagedSession {
+            uploads,
+            prestaged: Arc::new((Mutex::new(BTreeMap::new()), Condvar::new())),
+            started: Mutex::new(BTreeSet::new()),
+        });
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(session_id, Arc::clone(&staged));
+        self.trigger_wavefront_prestage(&staged, matrix_idx.min(self.matrices.len().saturating_sub(1)));
+    }
+
+    fn wait_prestaged_h_ksk(
+        &self,
+        session: &Arc<StagedSession>,
+        matrix_idx: usize,
+    ) -> Result<Vec<u64>, String> {
+        self.trigger_wavefront_prestage(session, matrix_idx);
+        let (lock, cv) = &*session.prestaged;
+        let mut map = lock.lock().unwrap();
+        loop {
+            if let Some(res) = map.get(&matrix_idx) {
+                return res.clone();
+            }
+            map = cv.wait(map).unwrap();
+        }
+    }
+
+    fn execute_query(
+        &self,
+        matrix_idx: usize,
+        channel: [u8; 32],
+        user: [u8; 32],
+        deposit_cap: u64,
+        seq: u64,
+        req_fee: u64,
+        m_rows: u32,
+        b_i40: &[u8],
+        session_id: Option<&str>,
+    ) -> Result<(AttestedResponse, Option<Vec<u64>>), (&'static str, String)> {
+        let slot = self
+            .matrix(matrix_idx)
+            .map_err(|e| ("400 Bad Request", e))?;
+        let (mut y_q5, z_wrap, mut b_star, h_ksk_used) = if let Some(sid) = session_id {
+            let Some(ref srv) = slot.stream else {
+                return Err(("400 Bad Request", "StreamReinsPIRe disabled".into()));
+            };
+            let staged = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(sid)
+                .cloned()
+                .ok_or_else(|| ("404 Not Found", "unknown session_id".into()))?;
+            let h_ksk = self
+                .wait_prestaged_h_ksk(&staged, matrix_idx)
+                .map_err(|e| ("400 Bad Request", e))?;
+            self.prestaged_hits.fetch_add(1, Ordering::Relaxed);
+            let (y, z, bs) = srv
+                .respond_i40_prestaged(b_i40, m_rows as usize, &h_ksk)
+                .map_err(|e| ("400 Bad Request", e.to_string()))?;
+            (y, z, Some(bs), Some(h_ksk))
+        } else {
+            let (y, z) = slot
+                .weights
+                .eval_q5_with_wrap(b_i40, m_rows as usize)
+                .map_err(|e| ("400 Bad Request", e.to_string()))?;
+            (y, z, None, None)
+        };
+
+        if let Some((row, col)) = self.cheat_cell {
+            let n = slot.weights.n_cols as usize;
+            let idx = row * n + col;
+            if idx < y_q5.len() {
+                y_q5[idx] = (y_q5[idx] + 1) % (PTJ1_Q5 as u64);
+                // Keep b* consistent with the forged Y_q5 so b*-only Torus Freivalds catches it directly!
+                if let (Some(ref srv), Some(ref h_ksk)) = (&slot.stream, &h_ksk_used) {
+                    let blocks = srv.layer.public.blocks();
+                    let ring_n = srv.layer.public.params.n;
+                    let width = blocks * ring_n;
+                    let q5_u = PTJ1_Q5 as u128;
+                    let mut bs_forged = Vec::with_capacity(h_ksk.len());
+                    for t in 0..(m_rows as usize) {
+                        for j in 0..width {
+                            let y_q = if j < n {
+                                let y_in = y_q5[t * n + j] as u128;
+                                ((y_in * Q_STREAM as u128 + q5_u / 2) / q5_u) as u64 % Q_STREAM
+                            } else {
+                                0
+                            };
+                            let s = y_q + h_ksk[t * width + j];
+                            bs_forged.push(if s >= Q_STREAM { s - Q_STREAM } else { s });
+                        }
+                    }
+                    b_star = Some(bs_forged);
+                }
+            }
+        }
+
+        let fee = req_fee.max(self.fee_per_prompt);
+        let aux_tag = if self.matrices.len() > 1 {
+            manifest_aux_tag(sha256, matrix_idx as u32)
+        } else {
+            [0u8; 32]
+        };
+        let mut chans = self.channels.lock().unwrap();
+        let ch = chans.entry(channel).or_insert_with(|| {
+            WorkerChannel::new(
+                channel,
+                user,
+                self.model_id,
+                deposit_cap,
+                self.worker_sk.clone(),
+            )
+        });
+        let attested = ch
+            .attest_with_aux(
+                seq,
+                b_i40,
+                y_q5.clone(),
+                z_wrap.clone(),
+                slot.weights.n_cols as usize,
+                fee,
+                aux_tag,
+            )
+            .map_err(|e| ("409 Conflict", e.to_string()))?;
+        drop(chans);
+
+        // Retain recent (y_q5, z_wrap) for `/evidence/row` challenge fallback.
+        let mut cache = self.evidence_cache.lock().unwrap();
+        if cache.len() >= MAX_EVIDENCE_CACHE_PER_CHANNEL * 8 {
+            if let Some(first_key) = cache.keys().next().copied() {
+                cache.remove(&first_key);
+            }
+        }
+        cache.insert(
+            (channel, seq),
+            CachedEvidence {
+                n_cols: slot.weights.n_cols,
+                y_q5,
+                z_wrap,
+            },
+        );
+
+        Ok((attested, b_star))
+    }
 }
 
 pub struct WorkerHttpServer {
@@ -442,34 +831,58 @@ pub struct WorkerHttpServer {
 
 impl WorkerHttpServer {
     pub fn start(bind_addr: &str, cfg: WorkerServerConfig) -> Result<Self, NodeError> {
-        let weight_root = cfg.weights.weight_root()?;
         let seed: [u8; 32] = cfg.worker_keypair.to_bytes()[..32].try_into().unwrap();
         let worker_sk = SigningKey::from_bytes(&seed);
         let stream_params = cfg
             .stream_params_override
             .unwrap_or_else(|| cfg.security.stream_profile().params());
-        let stream = StreamReinsPireServer::setup(
-            &stream_params,
-            &STREAM_CRS,
-            0,
-            &cfg.weights,
-            cfg.weights.m_rows.max(1) as usize,
-        )
-        .ok();
+
+        let mut all_workers = Vec::with_capacity(1 + cfg.extra_matrices.len());
+        all_workers.push(cfg.weights);
+        all_workers.extend(cfg.extra_matrices);
+
+        let mut matrices = Vec::with_capacity(all_workers.len());
+        let mut manifest_entries = Vec::with_capacity(all_workers.len());
+        for (idx, w) in all_workers.into_iter().enumerate() {
+            let weight_root = w.weight_root()?;
+            manifest_entries.push(ManifestEntry {
+                matrix_idx: idx as u32,
+                dim_k: w.k_cols,
+                dim_n: w.n_cols,
+                matrix_ptq1_root: weight_root,
+            });
+            let stream = StreamReinsPireServer::setup(
+                &stream_params,
+                &STREAM_CRS,
+                idx as u64,
+                &w,
+                w.m_rows.max(1) as usize,
+            )
+            .ok()
+            .map(Arc::new);
+            matrices.push(MatrixSlot {
+                weights: w,
+                stream,
+            });
+        }
+        let mroot = manifest_root(sha256, &manifest_entries)
+            .ok_or_else(|| NodeError::Serialization("invalid ModelManifest entries".into()))?;
+
         let state = Arc::new(WorkerState {
             program_id: cfg.program_id,
             model_id: cfg.model_id,
             worker_kp: cfg.worker_keypair,
             worker_sk,
-            weights: cfg.weights,
-            weight_root,
+            matrices,
+            manifest_root: mroot,
             security: cfg.security,
             fee_per_prompt: cfg.fee_per_prompt,
             rpc_url: cfg.rpc_url,
             cheat_cell: cfg.cheat_cell,
-            stream,
             sessions: Mutex::new(BTreeMap::new()),
             channels: Mutex::new(BTreeMap::new()),
+            evidence_cache: Mutex::new(BTreeMap::new()),
+            prestaged_hits: AtomicU64::new(0),
         });
         let listener = TcpListener::bind(bind_addr)?;
         listener.set_nonblocking(true)?;
@@ -479,29 +892,27 @@ impl WorkerHttpServer {
         let st = Arc::clone(&state);
 
         let handle = thread::spawn(move || {
+            let pool_state = Arc::clone(&st);
+            let pool: ConnPool<(TcpStream, Permit)> =
+                ConnPool::new(WORKER_POOL_THREADS, move |(stream, _permit)| {
+                    serve_worker_connection(&pool_state, stream);
+                });
             let slots = &crate::connections::HTTP_REQUESTS;
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream, peer)) => {
+                    Ok((stream, peer)) => {
                         let Some(permit) = slots.acquire(peer.ip(), &stream) else {
                             continue;
                         };
-                        let state = Arc::clone(&st);
-                        thread::spawn(move || {
-                            let _permit = permit;
-                            let _ = stream.set_nonblocking(false);
-                            if let Ok(Some((method, path, body))) = read_http_request(&mut stream) {
-                                let (status, resp) = handle_worker_req(&state, &method, &path, &body);
-                                let _ = write_http_json(&mut stream, status, &resp);
-                            }
-                        });
+                        pool.submit((stream, permit));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
             }
+            pool.shutdown();
         });
 
         Ok(Self {
@@ -520,6 +931,14 @@ impl WorkerHttpServer {
         format!("http://{}", self.addr)
     }
 
+    pub fn manifest_root(&self) -> [u8; 32] {
+        self.state.manifest_root
+    }
+
+    pub fn prestaged_hits(&self) -> u64 {
+        self.state.prestaged_hits.load(Ordering::Relaxed)
+    }
+
     pub fn latest_cosigned(&self, channel: &[u8; 32]) -> Option<CoSigned> {
         self.state
             .channels
@@ -530,7 +949,7 @@ impl WorkerHttpServer {
     }
 
     pub fn stream_server(&self) -> Option<&StreamReinsPireServer> {
-        self.state.stream.as_ref()
+        self.state.matrices[0].stream.as_deref()
     }
 
     pub fn shutdown(&mut self) {
@@ -547,35 +966,301 @@ impl Drop for WorkerHttpServer {
     }
 }
 
+fn serve_worker_connection(state: &WorkerState, mut stream: TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+
+    // Peek first 8 bytes: raw persistent DRGBIN01 binary stream vs HTTP/1.1 Keep-Alive.
+    let mut magic = [0u8; 8];
+    let n = match stream.peek(&mut magic) {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    if n >= 8 && magic == DRGBIN_MAGIC {
+        let mut discard = [0u8; 8];
+        if stream.read_exact(&mut discard).is_err() {
+            return;
+        }
+        let Ok(writer_stream) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(stream);
+        let mut writer = writer_stream;
+        while let Ok(Some(frame)) = DrgBinFrame::read_from(&mut reader) {
+            let resp = handle_worker_bin_frame(state, frame);
+            if resp.write_to(&mut writer).is_err() {
+                break;
+            }
+        }
+        return;
+    }
+
+    // Persistent HTTP/1.1 Keep-Alive loop over one single BufReader.
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    while let Ok(Some(req)) = read_http_request_keepalive(&mut reader) {
+        let (status, ctype, resp_bytes) =
+            handle_worker_http_req(state, &req.method, &req.path, &req.content_type, &req.body);
+        if write_http_response(&mut writer, status, ctype, &resp_bytes, req.keep_alive).is_err() {
+            break;
+        }
+        if !req.keep_alive {
+            break;
+        }
+    }
+}
+
+fn handle_worker_bin_frame(state: &WorkerState, frame: DrgBinFrame) -> DrgBinFrame {
+    let sid = frame.stream_id;
+    let m_idx = usize::from(frame.matrix_idx);
+    match frame.op {
+        OP_INFO => {
+            let info = build_worker_info(state);
+            DrgBinFrame::response(sid, OP_INFO, 0, frame.matrix_idx, serde_json::to_vec(&info).unwrap())
+        }
+        OP_STREAM_PARAMS => match state.matrix(m_idx).ok().and_then(|s| s.stream.as_ref()) {
+            Some(srv) => {
+                let wire = StreamParamsWire::from_server(state.security, srv);
+                DrgBinFrame::response(
+                    sid,
+                    OP_STREAM_PARAMS,
+                    0,
+                    frame.matrix_idx,
+                    serde_json::to_vec(&wire).unwrap(),
+                )
+            }
+            None => DrgBinFrame::error(sid, "StreamReinsPIRe not enabled for matrix_idx"),
+        },
+        OP_STAGE_KSK => match StageKskBin::decode(&frame.payload) {
+            Ok(staged) => {
+                state.stage_session_ksk(staged.session_id, staged.uploads, m_idx);
+                DrgBinFrame::response(sid, OP_STAGE_KSK, 0, frame.matrix_idx, vec![1])
+            }
+            Err(e) => DrgBinFrame::error(sid, e.to_string()),
+        },
+        OP_QUERY_COMPACT => {
+            let req = match QueryBinReq::decode(&frame.payload) {
+                Ok(r) => r,
+                Err(e) => return DrgBinFrame::error(sid, e.to_string()),
+            };
+            match state.execute_query(
+                m_idx,
+                req.channel,
+                req.user,
+                req.deposit_cap,
+                req.seq,
+                req.fee,
+                req.m_rows,
+                &req.b_i40,
+                req.session_id.as_deref(),
+            ) {
+                Ok((attested, Some(b_star))) => match QueryCompactBinResp::encode(&attested, &b_star) {
+                    Ok(payload) => {
+                        let mut flags = FLAG_COMPACT_BSTAR_ONLY;
+                        if state.matrices.len() > 1 {
+                            flags |= FLAG_MANIFEST_MATRIX;
+                        }
+                        DrgBinFrame::response(sid, OP_QUERY_COMPACT, flags, frame.matrix_idx, payload)
+                    }
+                    Err(e) => DrgBinFrame::error(sid, e.to_string()),
+                },
+                Ok((_, None)) => DrgBinFrame::error(sid, "compact b*-only query requires session_id"),
+                Err((_, msg)) => DrgBinFrame::error(sid, msg),
+            }
+        }
+        OP_QUERY_FULL => {
+            let req = match QueryBinReq::decode(&frame.payload) {
+                Ok(r) => r,
+                Err(e) => return DrgBinFrame::error(sid, e.to_string()),
+            };
+            match state.execute_query(
+                m_idx,
+                req.channel,
+                req.user,
+                req.deposit_cap,
+                req.seq,
+                req.fee,
+                req.m_rows,
+                &req.b_i40,
+                req.session_id.as_deref(),
+            ) {
+                Ok((attested, b_star)) => match QueryFullBinResp::encode(&attested, b_star.as_deref()) {
+                    Ok(payload) => DrgBinFrame::response(sid, OP_QUERY_FULL, 0, frame.matrix_idx, payload),
+                    Err(e) => DrgBinFrame::error(sid, e.to_string()),
+                },
+                Err((_, msg)) => DrgBinFrame::error(sid, msg),
+            }
+        }
+        OP_ACK => {
+            let (channel, ack) = match decode_ack_bin_req(&frame.payload) {
+                Ok(v) => v,
+                Err(e) => return DrgBinFrame::error(sid, e.to_string()),
+            };
+            let mut chans = state.channels.lock().unwrap();
+            let Some(ch) = chans.get_mut(&channel) else {
+                return DrgBinFrame::error(sid, "unknown channel");
+            };
+            match ch.countersign(&ack) {
+                Ok(cs) => DrgBinFrame::response(sid, OP_ACK, 0, frame.matrix_idx, encode_cosigned_bin(&cs)),
+                Err(e) => DrgBinFrame::error(sid, e.to_string()),
+            }
+        }
+        OP_EVIDENCE_ROW => {
+            let (channel, seq, _row) = match decode_evidence_row_req(&frame.payload) {
+                Ok(v) => v,
+                Err(e) => return DrgBinFrame::error(sid, e.to_string()),
+            };
+            let cache = state.evidence_cache.lock().unwrap();
+            let Some(entry) = cache.get(&(channel, seq)) else {
+                return DrgBinFrame::error(sid, "no cached evidence for (channel, seq)");
+            };
+            let resp = EvidenceRowBinResp {
+                seq,
+                n_cols: entry.n_cols,
+                y_q5: entry.y_q5.clone(),
+                z_wrap: entry.z_wrap.clone(),
+            };
+            DrgBinFrame::response(sid, OP_EVIDENCE_ROW, 0, frame.matrix_idx, resp.encode())
+        }
+        OP_SETTLE => {
+            let req: SettleChannelRequest = match serde_json::from_slice(&frame.payload) {
+                Ok(r) => r,
+                Err(e) => return DrgBinFrame::error(sid, e.to_string()),
+            };
+            match handle_settle(state, req) {
+                Ok(rep) => DrgBinFrame::response(
+                    sid,
+                    OP_SETTLE,
+                    0,
+                    frame.matrix_idx,
+                    serde_json::to_vec(&rep).unwrap(),
+                ),
+                Err((_, msg)) => DrgBinFrame::error(sid, msg),
+            }
+        }
+        other => DrgBinFrame::error(sid, format!("unknown DRGBIN01 opcode {other}")),
+    }
+}
+
+fn build_worker_info(state: &WorkerState) -> WorkerInfoResponse {
+    let m0 = &state.matrices[0];
+    WorkerInfoResponse {
+        status: "ok".into(),
+        worker_pubkey: state.worker_kp.pubkey().to_string(),
+        program_id: state.program_id.to_string(),
+        model_id: state.model_id,
+        dim_k: m0.weights.k_cols,
+        dim_n: m0.weights.n_cols,
+        num_layers: state.matrices.len() as u32,
+        weight_root_hex: hex_encode(&state.manifest_root),
+        security_tier: state.security.name().into(),
+        fee_per_prompt: state.fee_per_prompt,
+        stream_enabled: m0.stream.is_some(),
+        drgbin_enabled: true,
+        prestaged_hits: state.prestaged_hits.load(Ordering::Relaxed),
+    }
+}
+
+fn handle_settle(
+    state: &WorkerState,
+    req: SettleChannelRequest,
+) -> Result<SettleChannelResponse, (&'static str, String)> {
+    let Some(ref rpc_url) = state.rpc_url else {
+        return Err(("400 Bad Request", "worker has no Solana RPC configured".into()));
+    };
+    let channel = hex_decode_fixed::<32>(&req.channel_hex).map_err(|e| ("400 Bad Request", e))?;
+    let user = hex_decode_fixed::<32>(&req.user_hex).map_err(|e| ("400 Bad Request", e))?;
+    let owner = hex_decode_fixed::<32>(&req.owner_hex).map_err(|e| ("400 Bad Request", e))?;
+    let nonce = hex_decode_fixed::<32>(&req.nonce_hex).map_err(|e| ("400 Bad Request", e))?;
+    let latest = state
+        .channels
+        .lock()
+        .unwrap()
+        .get(&channel)
+        .and_then(|c| c.latest().copied())
+        .ok_or_else(|| ("404 Not Found", "no co-signed state for channel".into()))?;
+    let mut rpc = RpcChainClient::new(rpc_url).map_err(|e| ("500 Internal Server Error", e.to_string()))?;
+    submit_worker_checkpoint_or_close(
+        &mut rpc,
+        &state.program_id,
+        &state.worker_kp,
+        state.model_id,
+        &Address::new_from_array(user),
+        &Address::new_from_array(owner),
+        nonce,
+        &latest,
+        req.close,
+    )
+    .map_err(|e| ("500 Internal Server Error", e.to_string()))
+}
+
 fn err_json(msg: impl std::fmt::Display) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({ "error": msg.to_string() }))
         .unwrap_or_else(|_| b"{}".to_vec())
 }
 
-fn handle_worker_req(state: &WorkerState, method: &str, path: &str, body: &[u8]) -> (&'static str, Vec<u8>) {
-    match (method, path) {
+fn handle_worker_http_req(
+    state: &WorkerState,
+    method: &str,
+    path: &str,
+    _content_type: &str,
+    body: &[u8],
+) -> (&'static str, &'static str, Vec<u8>) {
+    if method == "POST" && path == "/bin" {
+        return match DrgBinFrame::decode_http_body(body) {
+            Ok(frame) => {
+                let resp = handle_worker_bin_frame(state, frame);
+                let status = if resp.op == OP_ERROR {
+                    "400 Bad Request"
+                } else {
+                    "200 OK"
+                };
+                (status, "application/octet-stream", resp.encode_http_body())
+            }
+            Err(e) => (
+                "400 Bad Request",
+                "application/octet-stream",
+                DrgBinFrame::error(0, e.to_string()).encode_http_body(),
+            ),
+        };
+    }
+    let (status, resp) = handle_worker_json_req(state, method, path, body);
+    (status, "application/json", resp)
+}
+
+fn handle_worker_json_req(
+    state: &WorkerState,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (&'static str, Vec<u8>) {
+    let (base_path, query_str) = path.split_once('?').unwrap_or((path, ""));
+    let query_matrix_idx: usize = query_str
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("matrix_idx="))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    match (method, base_path) {
         ("GET", "/health") | ("GET", "/info") => {
-            let info = WorkerInfoResponse {
-                status: "ok".into(),
-                worker_pubkey: state.worker_kp.pubkey().to_string(),
-                program_id: state.program_id.to_string(),
-                model_id: state.model_id,
-                dim_k: state.weights.k_cols,
-                dim_n: state.weights.n_cols,
-                weight_root_hex: hex_encode(&state.weight_root),
-                security_tier: state.security.name().into(),
-                fee_per_prompt: state.fee_per_prompt,
-                stream_enabled: state.stream.is_some(),
-            };
+            let info = build_worker_info(state);
             ("200 OK", serde_json::to_vec(&info).unwrap())
         }
-        ("GET", "/stream/params") => match &state.stream {
-            Some(srv) => {
-                let wire = StreamParamsWire::from_server(state.security, srv);
-                ("200 OK", serde_json::to_vec(&wire).unwrap())
+        ("GET", "/stream/params") => {
+            match state.matrix(query_matrix_idx).ok().and_then(|s| s.stream.as_ref()) {
+                Some(srv) => {
+                    let wire = StreamParamsWire::from_server(state.security, srv);
+                    ("200 OK", serde_json::to_vec(&wire).unwrap())
+                }
+                None => (
+                    "404 Not Found",
+                    err_json("StreamReinsPIRe not enabled on this worker"),
+                ),
             }
-            None => ("404 Not Found", err_json("StreamReinsPIRe not enabled on this worker")),
-        },
+        }
         ("POST", "/session/ksk") => {
             let req: KskUploadRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
@@ -592,16 +1277,13 @@ fn handle_worker_req(state: &WorkerState, method: &str, path: &str, body: &[u8])
                 }
                 uploads.push(KskUpload { b });
             }
-            state
-                .sessions
-                .lock()
-                .unwrap()
-                .insert(req.session_id.clone(), uploads);
+            state.stage_session_ksk(req.session_id.clone(), uploads, req.matrix_idx as usize);
             (
                 "200 OK",
                 serde_json::to_vec(&serde_json::json!({
                     "ok": true,
                     "session_id": req.session_id,
+                    "wavefront_prestaged": true,
                 }))
                 .unwrap(),
             )
@@ -623,53 +1305,21 @@ fn handle_worker_req(state: &WorkerState, method: &str, path: &str, body: &[u8])
                 Ok(b) => b,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
-            let (mut y_q5, z_wrap, b_star) = if let Some(ref sid) = req.session_id {
-                let Some(ref srv) = state.stream else {
-                    return ("400 Bad Request", err_json("StreamReinsPIRe disabled"));
-                };
-                let upload = match state.sessions.lock().unwrap().get(sid).cloned() {
-                    Some(u) => u,
-                    None => return ("404 Not Found", err_json("unknown session_id")),
-                };
-                match srv.respond_i40(&b_i40, req.m_rows as usize, &upload) {
-                    Ok((y, z, bs)) => (y, z, Some(bs)),
-                    Err(e) => return ("400 Bad Request", err_json(e)),
-                }
-            } else {
-                match state.weights.eval_q5_with_wrap(&b_i40, req.m_rows as usize) {
-                    Ok((y, z)) => (y, z, None),
-                    Err(e) => return ("400 Bad Request", err_json(e)),
-                }
-            };
-            if let Some((row, col)) = state.cheat_cell {
-                let n = state.weights.n_cols as usize;
-                let idx = row * n + col;
-                if idx < y_q5.len() {
-                    y_q5[idx] = (y_q5[idx] + 1) % (PTJ1_Q5 as u64);
-                }
-            }
-            let fee = req.fee.max(state.fee_per_prompt);
-            let mut chans = state.channels.lock().unwrap();
-            let ch = chans.entry(channel).or_insert_with(|| {
-                WorkerChannel::new(
-                    channel,
-                    user,
-                    state.model_id,
-                    req.deposit_cap,
-                    state.worker_sk.clone(),
-                )
-            });
-            let attested = match ch.attest(
+            let (attested, b_star) = match state.execute_query(
+                req.matrix_idx as usize,
+                channel,
+                user,
+                req.deposit_cap,
                 req.seq,
+                req.fee,
+                req.m_rows,
                 &b_i40,
-                y_q5,
-                z_wrap,
-                state.weights.n_cols as usize,
-                fee,
+                req.session_id.as_deref(),
             ) {
-                Ok(a) => a,
-                Err(e) => return ("409 Conflict", err_json(e)),
+                Ok(v) => v,
+                Err((status, msg)) => return (status, err_json(msg)),
             };
+            let compact = req.compact && b_star.is_some();
             let resp = QueryResponse {
                 seq: attested.seq,
                 model_id: attested.projection.model_id,
@@ -679,10 +1329,39 @@ fn handle_worker_req(state: &WorkerState, method: &str, path: &str, body: &[u8])
                 response_root_hex: hex_encode(&attested.projection.response_root),
                 fee: attested.fee,
                 aux_tag_hex: hex_encode(&attested.aux_tag),
-                y_q5_b64: encode_u64_slice(&attested.y_q5),
-                z_wrap_b64: encode_i64_slice(&attested.z_wrap),
+                y_q5_b64: if compact {
+                    String::new()
+                } else {
+                    encode_u64_slice(&attested.y_q5)
+                },
+                z_wrap_b64: if compact {
+                    String::new()
+                } else {
+                    encode_i64_slice(&attested.z_wrap)
+                },
                 attestation_hex: hex_encode(&attested.attestation),
                 b_star_b64: b_star.map(|bs| encode_u64_slice(&bs)),
+            };
+            ("200 OK", serde_json::to_vec(&resp).unwrap())
+        }
+        ("POST", "/evidence/row") => {
+            let req: EvidenceRowRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => return ("400 Bad Request", err_json(e)),
+            };
+            let channel = match hex_decode_fixed::<32>(&req.channel_hex) {
+                Ok(c) => c,
+                Err(e) => return ("400 Bad Request", err_json(e)),
+            };
+            let cache = state.evidence_cache.lock().unwrap();
+            let Some(entry) = cache.get(&(channel, req.seq)) else {
+                return ("404 Not Found", err_json("no cached evidence for (channel, seq)"));
+            };
+            let resp = EvidenceRowResponse {
+                seq: req.seq,
+                n_cols: entry.n_cols,
+                y_q5_b64: encode_u64_slice(&entry.y_q5),
+                z_wrap_b64: encode_i64_slice(&entry.z_wrap),
             };
             ("200 OK", serde_json::to_vec(&resp).unwrap())
         }
@@ -737,52 +1416,9 @@ fn handle_worker_req(state: &WorkerState, method: &str, path: &str, body: &[u8])
                 Ok(r) => r,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
-            let Some(ref rpc_url) = state.rpc_url else {
-                return ("400 Bad Request", err_json("worker has no Solana RPC configured"));
-            };
-            let channel = match hex_decode_fixed::<32>(&req.channel_hex) {
-                Ok(c) => c,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let user = match hex_decode_fixed::<32>(&req.user_hex) {
-                Ok(u) => u,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let owner = match hex_decode_fixed::<32>(&req.owner_hex) {
-                Ok(o) => o,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let nonce = match hex_decode_fixed::<32>(&req.nonce_hex) {
-                Ok(n) => n,
-                Err(e) => return ("400 Bad Request", err_json(e)),
-            };
-            let latest = match state
-                .channels
-                .lock()
-                .unwrap()
-                .get(&channel)
-                .and_then(|c| c.latest().copied())
-            {
-                Some(cs) => cs,
-                None => return ("404 Not Found", err_json("no co-signed state for channel")),
-            };
-            let mut rpc = match RpcChainClient::new(rpc_url) {
-                Ok(r) => r,
-                Err(e) => return ("500 Internal Server Error", err_json(e)),
-            };
-            match submit_worker_checkpoint_or_close(
-                &mut rpc,
-                &state.program_id,
-                &state.worker_kp,
-                state.model_id,
-                &Address::new_from_array(user),
-                &Address::new_from_array(owner),
-                nonce,
-                &latest,
-                req.close,
-            ) {
+            match handle_settle(state, req) {
                 Ok(rep) => ("200 OK", serde_json::to_vec(&rep).unwrap()),
-                Err(e) => ("500 Internal Server Error", err_json(e)),
+                Err((status, msg)) => (status, err_json(msg)),
             }
         }
         _ => ("404 Not Found", err_json("not found")),
@@ -885,7 +1521,7 @@ pub fn submit_worker_checkpoint_or_close<C: ChainClient>(
 }
 
 // -----------------------------------------------------------------------------------------------
-// Real HTTP/TCP Bounty Watcher (`dreggference-node watcher`)
+// Real HTTP/1.1 Keep-Alive Bounty Watcher (`dreggference-node watcher`)
 // -----------------------------------------------------------------------------------------------
 
 pub struct WatcherServerConfig {
@@ -894,6 +1530,8 @@ pub struct WatcherServerConfig {
     pub model_id: u64,
     pub watcher_keypair: Keypair,
     pub watcher: ColumnWatcher,
+    /// Optional additional matrix watchers for multi-matrix `ModelManifest` models (`1..num_layers`).
+    pub extra_watchers: Vec<ColumnWatcher>,
     pub rpc_url: Option<String>,
     pub watcher_dregg_ata: Option<Address>,
     pub treasury_dregg_ata: Option<Address>,
@@ -904,7 +1542,7 @@ struct WatcherState {
     court_id: Address,
     model_id: u64,
     watcher_kp: Keypair,
-    watcher: ColumnWatcher,
+    watchers: Vec<ColumnWatcher>,
     rpc_url: Option<String>,
     watcher_dregg_ata: Option<Address>,
     treasury_dregg_ata: Option<Address>,
@@ -918,12 +1556,15 @@ pub struct WatcherHttpServer {
 
 impl WatcherHttpServer {
     pub fn start(bind_addr: &str, cfg: WatcherServerConfig) -> Result<Self, NodeError> {
+        let mut watchers = Vec::with_capacity(1 + cfg.extra_watchers.len());
+        watchers.push(cfg.watcher);
+        watchers.extend(cfg.extra_watchers);
         let state = Arc::new(WatcherState {
             program_id: cfg.program_id,
             court_id: cfg.court_id,
             model_id: cfg.model_id,
             watcher_kp: cfg.watcher_keypair,
-            watcher: cfg.watcher,
+            watchers,
             rpc_url: cfg.rpc_url,
             watcher_dregg_ata: cfg.watcher_dregg_ata,
             treasury_dregg_ata: cfg.treasury_dregg_ata,
@@ -935,29 +1576,52 @@ impl WatcherHttpServer {
         let stop_flag = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
+            let pool_state = Arc::clone(&state);
+            let pool: ConnPool<(TcpStream, Permit)> =
+                ConnPool::new(8, move |(stream, _permit): (TcpStream, Permit)| {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+                    let Ok(mut writer) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(stream);
+                    while let Ok(Some(req)) = read_http_request_keepalive(&mut reader) {
+                        let (status, resp) =
+                            handle_watcher_req(&pool_state, &req.method, &req.path, &req.body);
+                        if write_http_response(
+                            &mut writer,
+                            status,
+                            "application/json",
+                            &resp,
+                            req.keep_alive,
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                        if !req.keep_alive {
+                            break;
+                        }
+                    }
+                });
             let slots = &crate::connections::HTTP_REQUESTS;
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((mut stream, peer)) => {
+                    Ok((stream, peer)) => {
                         let Some(permit) = slots.acquire(peer.ip(), &stream) else {
                             continue;
                         };
-                        let st = Arc::clone(&state);
-                        thread::spawn(move || {
-                            let _permit = permit;
-                            let _ = stream.set_nonblocking(false);
-                            if let Ok(Some((method, path, body))) = read_http_request(&mut stream) {
-                                let (status, resp) = handle_watcher_req(&st, &method, &path, &body);
-                                let _ = write_http_json(&mut stream, status, &resp);
-                            }
-                        });
+                        pool.submit((stream, permit));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
             }
+            pool.shutdown();
         });
 
         Ok(Self {
@@ -989,7 +1653,12 @@ impl Drop for WatcherHttpServer {
     }
 }
 
-fn handle_watcher_req(state: &WatcherState, method: &str, path: &str, body: &[u8]) -> (&'static str, Vec<u8>) {
+fn handle_watcher_req(
+    state: &WatcherState,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (&'static str, Vec<u8>) {
     match (method, path) {
         ("GET", "/health") => (
             "200 OK",
@@ -997,9 +1666,10 @@ fn handle_watcher_req(state: &WatcherState, method: &str, path: &str, body: &[u8
                 "status": "ok",
                 "watcher": state.watcher_kp.pubkey().to_string(),
                 "model_id": state.model_id,
-                "dim_k": state.watcher.dim_k(),
-                "dim_n": state.watcher.dim_n(),
-                "weight_root_hex": hex_encode(&state.watcher.weight_root()),
+                "num_layers": state.watchers.len(),
+                "dim_k": state.watchers[0].dim_k(),
+                "dim_n": state.watchers[0].dim_n(),
+                "weight_root_hex": hex_encode(&state.watchers[0].weight_root()),
             }))
             .unwrap(),
         ),
@@ -1016,7 +1686,14 @@ fn handle_watcher_req(state: &WatcherState, method: &str, path: &str, body: &[u8
                 Ok(ev) => ev,
                 Err(e) => return ("400 Bad Request", err_json(e)),
             };
-            let conv = match state.watcher.convict(&worker, &evidence) {
+            let m_idx = evidence
+                .manifest
+                .as_ref()
+                .map_or(0usize, |m| m.entry.matrix_idx as usize);
+            let Some(col_watcher) = state.watchers.get(m_idx) else {
+                return ("400 Bad Request", err_json(format!("unknown matrix_idx {m_idx}")));
+            };
+            let conv = match col_watcher.convict(&worker, &evidence) {
                 Ok(c) => c,
                 Err(e) => return ("422 Unprocessable Entity", err_json(e)),
             };
@@ -1033,9 +1710,9 @@ fn handle_watcher_req(state: &WatcherState, method: &str, path: &str, body: &[u8
                         &state.watcher_kp,
                         &Address::new_from_array(evidence.channel),
                         &Address::new_from_array(worker),
-                        state.watcher.dim_k(),
-                        state.watcher.dim_n(),
-                        state.watcher.weight_root(),
+                        col_watcher.dim_k(),
+                        col_watcher.dim_n(),
+                        col_watcher.weight_root(),
                         &conv,
                         state.watcher_dregg_ata,
                         state.treasury_dregg_ata,
@@ -1164,8 +1841,9 @@ pub fn execute_onchain_conviction<C: ChainClient>(
         LOADER_BUFFER_HEADER as u32,
         conv.row,
     );
+    let resolve_cu_budget = if dim_k > 10_240 { 1_000_000 } else { 400_000 };
     let resolve_tx = chain.send_and_confirm(
-        &[ix_compute_unit_limit(400_000), resolve_ix],
+        &[ix_compute_unit_limit(resolve_cu_budget), resolve_ix],
         watcher_kp,
         &[watcher_kp],
     )?;
@@ -1228,23 +1906,234 @@ pub fn execute_onchain_conviction<C: ChainClient>(
 }
 
 // -----------------------------------------------------------------------------------------------
-// HTTP Clients (`HttpWorkerClient`, `HttpWatcherClient`)
+// Persistent Pooled Binary (`DRGBIN01`) + HTTP/1.1 Keep-Alive Clients
 // -----------------------------------------------------------------------------------------------
+
+struct PooledDrgBin {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+}
 
 pub struct HttpWorkerClient {
     base_url: String,
+    tcp_addr: String,
     agent: ureq::Agent,
+    bin_pool: Mutex<Option<PooledDrgBin>>,
+    next_stream_id: AtomicU32,
+    tcp_conns_opened: AtomicU64,
+    bin_uplink_bytes: AtomicU64,
+    bin_downlink_bytes: AtomicU64,
+}
+
+fn extract_host_port(base_url: &str) -> String {
+    let trimmed = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))
+        .unwrap_or(base_url);
+    trimmed.split('/').next().unwrap_or(trimmed).to_string()
 }
 
 impl HttpWorkerClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
+        let tcp_addr = extract_host_port(&base_url);
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(120))
             .timeout_write(Duration::from_secs(60))
             .build();
-        Self { base_url, agent }
+        Self {
+            base_url,
+            tcp_addr,
+            agent,
+            bin_pool: Mutex::new(None),
+            next_stream_id: AtomicU32::new(1),
+            tcp_conns_opened: AtomicU64::new(0),
+            bin_uplink_bytes: AtomicU64::new(0),
+            bin_downlink_bytes: AtomicU64::new(0),
+        }
+    }
+
+    pub fn tcp_connections_opened(&self) -> u64 {
+        self.tcp_conns_opened.load(Ordering::Relaxed)
+    }
+
+    pub fn bin_uplink_bytes(&self) -> u64 {
+        self.bin_uplink_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn bin_downlink_bytes(&self) -> u64 {
+        self.bin_downlink_bytes.load(Ordering::Relaxed)
+    }
+
+    fn send_bin_frame(&self, frame: &DrgBinFrame) -> Result<(DrgBinFrame, usize), NodeError> {
+        let mut guard = self.bin_pool.lock().unwrap();
+        for attempt in 0..2 {
+            if guard.is_none() {
+                let mut stream = TcpStream::connect(&self.tcp_addr)
+                    .map_err(|e| NodeError::Http(format!("DRGBIN01 connect {}: {e}", self.tcp_addr)))?;
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+                stream.write_all(&DRGBIN_MAGIC)?;
+                stream.flush()?;
+                let writer = stream.try_clone()?;
+                *guard = Some(PooledDrgBin {
+                    reader: BufReader::new(stream),
+                    writer,
+                });
+                self.tcp_conns_opened.fetch_add(1, Ordering::Relaxed);
+            }
+            let conn = guard.as_mut().unwrap();
+            let sent = match frame.write_to(&mut conn.writer) {
+                Ok(n) => n,
+                Err(_) if attempt == 0 => {
+                    *guard = None;
+                    continue;
+                }
+                Err(e) => return Err(NodeError::Io(e)),
+            };
+            self.bin_uplink_bytes
+                .fetch_add(sent as u64, Ordering::Relaxed);
+            match DrgBinFrame::read_from(&mut conn.reader) {
+                Ok(Some(resp)) => {
+                    let recvd = crate::binwire::FRAME_HEADER_LEN + resp.payload.len();
+                    self.bin_downlink_bytes
+                        .fetch_add(recvd as u64, Ordering::Relaxed);
+                    if resp.op == OP_ERROR {
+                        let msg = String::from_utf8_lossy(&resp.payload).into_owned();
+                        return Err(NodeError::Http(format!("DRGBIN01 server error: {msg}")));
+                    }
+                    if resp.stream_id != frame.stream_id || resp.op != (frame.op | OP_RESP_BIT) {
+                        return Err(NodeError::Serialization("DRGBIN01 frame mismatch".into()));
+                    }
+                    return Ok((resp, recvd));
+                }
+                Ok(None) | Err(_) if attempt == 0 => {
+                    *guard = None;
+                    continue;
+                }
+                Ok(None) => return Err(NodeError::Http("DRGBIN01 connection closed by peer".into())),
+                Err(e) => return Err(NodeError::Io(e)),
+            }
+        }
+        Err(NodeError::Http("DRGBIN01 retry exhausted".into()))
+    }
+
+    /// Send a `DRGBIN01` frame over HTTP/1.1 `Keep-Alive` (`POST /bin`, `application/octet-stream`).
+    pub fn post_http_bin(&self, frame: &DrgBinFrame) -> Result<(DrgBinFrame, usize), NodeError> {
+        let raw = frame.encode_http_body();
+        let resp = self
+            .agent
+            .post(&format!("{}/bin", self.base_url))
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(&raw)
+            .map_err(|e| NodeError::Http(e.to_string()))?;
+        let mut out = Vec::new();
+        resp.into_reader()
+            .read_to_end(&mut out)
+            .map_err(NodeError::Io)?;
+        let len = out.len();
+        let decoded = DrgBinFrame::decode_http_body(&out)?;
+        if decoded.op == OP_ERROR {
+            return Err(NodeError::Http(
+                String::from_utf8_lossy(&decoded.payload).into_owned(),
+            ));
+        }
+        Ok((decoded, len))
+    }
+
+    /// Pre-stage session `ksk` over persistent `DRGBIN01` (`54.0 KiB` `Everyday80` / `108.0 KiB` `Standard128`,
+    /// exact 54-bit packing, triggers immediate background wavefront `H' * vec(ksk)` on the worker!).
+    pub fn stage_ksk_bin(
+        &self,
+        matrix_idx: u16,
+        session_id: &str,
+        uploads: &[KskUpload],
+    ) -> Result<(), NodeError> {
+        let payload = StageKskBin::encode(session_id, uploads)?;
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let frame = DrgBinFrame {
+            stream_id: sid,
+            op: OP_STAGE_KSK,
+            flags: 0,
+            matrix_idx,
+            payload,
+        };
+        let _ = self.send_bin_frame(&frame)?;
+        Ok(())
+    }
+
+    /// Execute a **`b*`-only compact happy-path query** over persistent `DRGBIN01`
+    /// (**`0 B` of `Y_q5` and `0 B` of `Z_wrap` on the wire!**, zero Base64!).
+    pub fn query_compact_bin(
+        &self,
+        matrix_idx: u16,
+        req: &QueryBinReq,
+    ) -> Result<(AttestedResponse, Vec<u64>, usize), NodeError> {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let frame = DrgBinFrame {
+            stream_id: sid,
+            op: OP_QUERY_COMPACT,
+            flags: FLAG_COMPACT_BSTAR_ONLY,
+            matrix_idx,
+            payload: req.encode(),
+        };
+        let (resp, wire_bytes) = self.send_bin_frame(&frame)?;
+        let decoded = QueryCompactBinResp::decode(&resp.payload)?;
+        Ok((decoded.attested, decoded.b_star, wire_bytes))
+    }
+
+    /// Execute a full flat-binary query (`Y_q5` at 5 B/elem + `Z_wrap` + optional 54-bit `b*`) over `DRGBIN01`.
+    pub fn query_full_bin(
+        &self,
+        matrix_idx: u16,
+        req: &QueryBinReq,
+    ) -> Result<(AttestedResponse, Option<Vec<u64>>, usize), NodeError> {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let frame = DrgBinFrame {
+            stream_id: sid,
+            op: OP_QUERY_FULL,
+            flags: 0,
+            matrix_idx,
+            payload: req.encode(),
+        };
+        let (resp, wire_bytes) = self.send_bin_frame(&frame)?;
+        let decoded = QueryFullBinResp::decode(&resp.payload)?;
+        Ok((decoded.attested, decoded.b_star, wire_bytes))
+    }
+
+    /// Send signed channel `Acknowledgement` over persistent `DRGBIN01`.
+    pub fn ack_bin(&self, channel: &[u8; 32], ack: &Acknowledgement) -> Result<CoSigned, NodeError> {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let frame = DrgBinFrame {
+            stream_id: sid,
+            op: OP_ACK,
+            flags: 0,
+            matrix_idx: 0,
+            payload: encode_ack_bin_req(channel, ack),
+        };
+        let (resp, _) = self.send_bin_frame(&frame)?;
+        decode_cosigned_bin(&resp.payload)
+    }
+
+    /// Challenge fallback: fetch `(y_q5, z_wrap)` for a rejected `b*`-only prompt over `DRGBIN01`.
+    pub fn evidence_row_bin(
+        &self,
+        channel: &[u8; 32],
+        seq: u64,
+        row: u32,
+    ) -> Result<EvidenceRowBinResp, NodeError> {
+        let sid = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let frame = DrgBinFrame {
+            stream_id: sid,
+            op: OP_EVIDENCE_ROW,
+            flags: 0,
+            matrix_idx: 0,
+            payload: encode_evidence_row_req(channel, seq, row),
+        };
+        let (resp, _) = self.send_bin_frame(&frame)?;
+        EvidenceRowBinResp::decode(&resp.payload)
     }
 
     pub fn info(&self) -> Result<WorkerInfoResponse, NodeError> {
@@ -1257,8 +2146,15 @@ impl HttpWorkerClient {
     }
 
     pub fn stream_params(&self) -> Result<StreamParamsWire, NodeError> {
+        self.stream_params_for_matrix(0)
+    }
+
+    pub fn stream_params_for_matrix(&self, matrix_idx: u32) -> Result<StreamParamsWire, NodeError> {
         self.agent
-            .get(&format!("{}/stream/params", self.base_url))
+            .get(&format!(
+                "{}/stream/params?matrix_idx={matrix_idx}",
+                self.base_url
+            ))
             .call()
             .map_err(|e| NodeError::Http(e.to_string()))?
             .into_json()
@@ -1272,6 +2168,7 @@ impl HttpWorkerClient {
                 .iter()
                 .map(|u| u.b.iter().map(|p| encode_u64_slice(p)).collect())
                 .collect(),
+            matrix_idx: 0,
         };
         self.agent
             .post(&format!("{}/session/ksk", self.base_url))
@@ -1283,6 +2180,25 @@ impl HttpWorkerClient {
     pub fn query(&self, req: &QueryRequest) -> Result<QueryResponse, NodeError> {
         self.agent
             .post(&format!("{}/query", self.base_url))
+            .send_json(req)
+            .map_err(|e| NodeError::Http(e.to_string()))?
+            .into_json()
+            .map_err(|e| NodeError::Serialization(e.to_string()))
+    }
+
+    pub fn evidence_row_http(
+        &self,
+        channel: &[u8; 32],
+        seq: u64,
+        row: u32,
+    ) -> Result<EvidenceRowResponse, NodeError> {
+        let req = EvidenceRowRequest {
+            channel_hex: hex_encode(channel),
+            seq,
+            row,
+        };
+        self.agent
+            .post(&format!("{}/evidence/row", self.base_url))
             .send_json(req)
             .map_err(|e| NodeError::Http(e.to_string()))?
             .into_json()

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Zero-alloc instruction processor for `dreggference-program` (`14` opcodes: `0..=13`, `0 B` heap).
 
-use dreggference_wire::channel::{court_width, ix as chan};
+use dreggference_wire::channel::{
+    court_width, expected_manifest_depth, ix as chan, manifest_root_from_path_bytes, ManifestEntry,
+};
 use dreggference_wire::col_dispute::{
     ptq1_block_leaf_hash, COL_DISPUTE_MAX_N, PTQ1_BLOCK_BYTES, TILE,
 };
@@ -9,7 +11,7 @@ use dreggference_wire::protocol::{
     compute_reputation_weight, compute_slash_split, ix, ptq1_check_defect_noalloc, registry,
     seeds, BondOperatorArgs, DisputeWinningTileArgs, DreggError, InitConfigArgs, ModelRecord,
     OperatorBond, ProtocolConfig, RegisterModelArgs, BPS_DENOM, LOADER_ID, MAX_CLEAN_EPOCHS,
-    MAX_ROYALTY_BPS, NATIVE_SOL_MINT, TOKEN_2022_PROGRAM_ID,
+    MAX_MANIFEST_MATRICES, MAX_ROYALTY_BPS, NATIVE_SOL_MINT, TOKEN_2022_PROGRAM_ID,
 };
 use dreggference_wire::{node_hash, Prime, PRIMES18};
 use pinocchio::{
@@ -18,6 +20,7 @@ use pinocchio::{
     sysvars::{clock::Clock, Sysvar},
     AccountView, Address, ProgramResult,
 };
+use solana_sha256_hasher::hashv;
 
 use crate::channel;
 use crate::cpi::{
@@ -332,12 +335,21 @@ fn handle_register_model(
     if accounts[0].address().as_array() != &cfg.authority {
         return Err(err(DreggError::Unauthorized));
     }
+    let dims_valid = if args.num_layers == 1 {
+        court_width(args.dim_k)
+            && args.dim_n > 0
+            && args.dim_n % (TILE as u32) == 0
+            && (args.dim_n as usize) <= COL_DISPUTE_MAX_N
+    } else if args.num_layers > 1 && args.num_layers <= MAX_MANIFEST_MATRICES {
+        (args.dim_k == 0 || court_width(args.dim_k))
+            && (args.dim_n == 0
+                || (args.dim_n % (TILE as u32) == 0 && (args.dim_n as usize) <= COL_DISPUTE_MAX_N))
+    } else {
+        false
+    };
     if args.block_admissible_flag > 1
         || args.dim_m == 0
-        || !court_width(args.dim_k)
-        || args.dim_n == 0
-        || args.dim_n % (TILE as u32) != 0
-        || (args.dim_n as usize) > COL_DISPUTE_MAX_N
+        || !dims_valid
         || args.ptq1_merkle_root == [0; 32]
     {
         return Err(err(DreggError::InvalidInstruction));
@@ -374,6 +386,7 @@ fn handle_register_model(
         dim_k: args.dim_k,
         dim_n: args.dim_n,
         dim_r: args.dim_r,
+        num_layers: args.num_layers,
         block_admissible_flag: args.block_admissible_flag,
         creator_royalty_pubkey: args.creator_royalty_pubkey,
         royalty_bps: args.royalty_bps,
@@ -403,27 +416,22 @@ fn handle_dispute_winning_tile(
     let mut model = load_model(model_acc, program_id)?;
     if model.block_admissible_flag != 1
         || model.dim_r as usize != TILE
+        || model.num_layers == 0
+        || model.num_layers > MAX_MANIFEST_MATRICES
         || usize::from(args.prime_idx) >= PRIMES18.len()
         || usize::from(args.path_len) > DisputeWinningTileArgs::MAX_PATH_LEN
     {
         return Err(err(DreggError::TileDisputeFailed));
     }
-    let k_tiles = (model.dim_k as usize) / TILE;
-    let n_tiles = (model.dim_n as usize) / TILE;
-    let bl = args.bl as usize;
-    let bj = args.bj as usize;
-    if bl >= k_tiles || bj >= n_tiles {
-        return Err(err(DreggError::TileDisputeFailed));
-    }
-    let total_tiles = k_tiles
-        .checked_mul(n_tiles)
-        .ok_or(err(DreggError::ArithmeticOverflow))?;
-    let expected_depth = total_tiles.next_power_of_two().trailing_zeros() as usize;
-    if usize::from(args.path_len) != expected_depth {
-        return Err(err(DreggError::TileDisputeFailed));
-    }
+    let tile_depth = usize::from(args.path_len);
+    let manifest_depth = expected_manifest_depth(model.num_layers);
+    let manifest_extra = if model.num_layers > 1 {
+        12 + manifest_depth * 32
+    } else {
+        0
+    };
     let off = args.witness_offset as usize;
-    let total_len = DisputeWinningTileArgs::TILE_WITNESS_PREFIX + expected_depth * 32;
+    let total_len = DisputeWinningTileArgs::TILE_WITNESS_PREFIX + tile_depth * 32 + manifest_extra;
     let verified_inadmissible = {
         let data = witness_acc.try_borrow()?;
         let slice = data
@@ -435,7 +443,36 @@ fn handle_dispute_winning_tile(
         for i in 0..TILE {
             q[i] = q_bytes[i] as i8;
         }
-        let path_bytes = &slice[DisputeWinningTileArgs::TILE_WITNESS_PREFIX..];
+        let tile_path_end = DisputeWinningTileArgs::TILE_WITNESS_PREFIX + tile_depth * 32;
+        let path_bytes = &slice[DisputeWinningTileArgs::TILE_WITNESS_PREFIX..tile_path_end];
+
+        let (matrix_idx, dim_k, dim_n, manifest_path) = if model.num_layers > 1 {
+            let tail = &slice[tile_path_end..];
+            let m_idx = u32::from_le_bytes(tail[0..4].try_into().unwrap());
+            let dk = u32::from_le_bytes(tail[4..8].try_into().unwrap());
+            let dn = u32::from_le_bytes(tail[8..12].try_into().unwrap());
+            if !court_width(dk) || dn == 0 || dn % (TILE as u32) != 0 || (dn as usize) > COL_DISPUTE_MAX_N {
+                return Err(err(DreggError::TileDisputeFailed));
+            }
+            (m_idx, dk, dn, &tail[12..])
+        } else {
+            (0u32, model.dim_k, model.dim_n, &[][..])
+        };
+
+        let k_tiles = (dim_k as usize) / TILE;
+        let n_tiles = (dim_n as usize) / TILE;
+        let bl = args.bl as usize;
+        let bj = args.bj as usize;
+        if bl >= k_tiles || bj >= n_tiles {
+            return Err(err(DreggError::TileDisputeFailed));
+        }
+        let total_tiles = k_tiles
+            .checked_mul(n_tiles)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        let expected_depth = total_tiles.next_power_of_two().trailing_zeros() as usize;
+        if tile_depth != expected_depth {
+            return Err(err(DreggError::TileDisputeFailed));
+        }
         let mut acc = ptq1_block_leaf_hash(bl, bj, blocks, &q);
         let mut idx = bl * n_tiles + bj;
         for d in 0..expected_depth {
@@ -447,8 +484,26 @@ fn handle_dispute_winning_tile(
             };
             idx >>= 1;
         }
-        if idx != 0 || acc != model.ptq1_merkle_root {
+        if idx != 0 {
             return Err(err(DreggError::TileDisputeFailed));
+        }
+        if model.num_layers == 1 {
+            if acc != model.ptq1_merkle_root {
+                return Err(err(DreggError::TileDisputeFailed));
+            }
+        } else {
+            let entry = ManifestEntry {
+                matrix_idx,
+                dim_k,
+                dim_n,
+                matrix_ptq1_root: acc,
+            };
+            let sha_fn = |parts: &[&[u8]]| hashv(parts).to_bytes();
+            if manifest_root_from_path_bytes(sha_fn, model.num_layers, &entry, manifest_path)
+                != Some(model.ptq1_merkle_root)
+            {
+                return Err(err(DreggError::TileDisputeFailed));
+            }
         }
         let prime = Prime::new(PRIMES18[usize::from(args.prime_idx)]);
         ptq1_check_defect_noalloc(blocks, &q, &prime, args.off_diag_idx)

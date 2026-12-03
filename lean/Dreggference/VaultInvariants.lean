@@ -82,6 +82,34 @@ theorem operatorBond_encoded_length (disc : Vector UInt8 8) (b : OperatorBond) :
     (encodeOperatorBond disc b).length = 148 := by
   simp [encodeOperatorBond, leBytes_length]
 
+/-- On-chain `DRGMODL2` `ModelRecord` supporting both 1-layer (`numLayers = 1`) and
+    multi-matrix LLM `ModelManifest` (`numLayers in 2..=512`) under a single PDA (`136 B`). -/
+structure ModelRecord where
+  modelId : UInt64
+  registrar : Digest32
+  ptq1MerkleRoot : Digest32
+  dimM : UInt32
+  dimK : UInt32
+  dimN : UInt32
+  dimR : UInt32
+  numLayers : UInt32
+  blockAdmissibleFlag : UInt8
+  creatorRoyaltyPubkey : Digest32
+  royaltyBps : UInt16
+  bump : UInt8
+  deriving DecidableEq
+
+def encodeModelRecord (disc : Vector UInt8 8) (m : ModelRecord) : List UInt8 :=
+  disc.toList ++ leBytes m.modelId.toNat 8 ++ m.registrar.toList ++
+  m.ptq1MerkleRoot.toList ++ leBytes m.dimM.toNat 4 ++ leBytes m.dimK.toNat 4 ++
+  leBytes m.dimN.toNat 4 ++ leBytes m.dimR.toNat 4 ++ leBytes m.numLayers.toNat 4 ++
+  [m.blockAdmissibleFlag] ++ m.creatorRoyaltyPubkey.toList ++
+  leBytes m.royaltyBps.toNat 2 ++ [m.bump]
+
+theorem modelRecord_encoded_length (disc : Vector UInt8 8) (m : ModelRecord) :
+    (encodeModelRecord disc m).length = 136 := by
+  simp [encodeModelRecord, leBytes_length]
+
 /-! ## 2. Exact Channel Fee & `50/50` Slash Conservation -/
 
 structure ChannelSplit where
