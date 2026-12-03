@@ -26,7 +26,8 @@ fn ms(t: Instant) -> f64 {
 }
 
 fn load_real(name: &str, rows: usize, cols: usize, keep: usize) -> Result<IntWeight, String> {
-    let dir = std::env::var("BONSAI27B_DIR").unwrap_or_else(|_| "/Users/ember/hfhss/models/Ternary-Bonsai-2.5-27B".into());
+    let dir = std::env::var("BONSAI27B_DIR")
+        .map_err(|_| "set BONSAI27B_DIR to a directory containing layer0_real.safetensors (or pass --synthetic)".to_string())?;
     let sh = SafetensorsShard::open(&PathBuf::from(dir).join("layer0_real.safetensors"))?;
     let rd = |s: &str| sh.read_raw(&format!("{LAYER}{name}.{s}"));
     let u32s = |b: Vec<u8>| b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>();

@@ -54,7 +54,7 @@ test lpn_mask::tests::rejects_settle_forgery_by_miner_plus_corrupt_custodian ...
 test lpn_mask::tests::every_profile_and_generator_recovers_exactly ... ok
 test result: ok. 52 passed; 0 failed; 1 ignored; 0 measured; 218 filtered out; finished in 0.83s
 == lpn expand-convolute setup speedup (ignored bench test)
-swarm-build: swarm-claude3-hfhss-2923739 cap=48G :: cargo test --release -p dark-pouw --lib ec_setup_speedup -- --ignored --nocapture
+cargo test --release -p dark-pouw --lib ec_setup_speedup -- --ignored --nocapture
     --> crates/dark-pouw/src/stream_reinspire.rs:1222:24
 1222 |     pub fn settle_scan(lp: &StreamLayerParams, w: &IntWeight, pending: &StreamPending, y5: &[i64], z: &[i32]) -> Option<Settled<Ve...
     --> crates/dark-pouw/src/stream_reinspire.rs:1062:5
@@ -66,7 +66,7 @@ swarm-build: swarm-claude3-hfhss-2923739 cap=48G :: cargo test --release -p dark
 ...
 1595 |         mask: StreamMaskPublic,
     Finished `release` profile [optimized] target(s) in 0.06s
-     Running unittests src/lib.rs (/srv/cargo-target/hfhss-claude3/release/deps/dark_pouw-ff5d92fbdd09adb2)
+     Running unittests src/lib.rs (target/release/deps/dark_pouw)
 running 1 test
 Legacy1024  n1=1024  K=5120 N=2048: L^T W dense    107.9 ms ec    17.2 ms (  6.3x) | mask T=8 dense     1.9 ms ec    0.5 ms (  4.2x) | ec generate 3.6 ms
 Standard128 n1=512   K=5120 N=2048: L^T W dense     47.4 ms ec    13.3 ms (  3.6x) | mask T=8 dense     1.5 ms ec    0.5 ms (  2.8x) | ec generate 2.8 ms
@@ -74,7 +74,7 @@ Everyday80  n1=256   K=5120 N=2048: L^T W dense     22.9 ms ec    13.2 ms (  1.7
 test lpn_mask::tests::ec_setup_speedup ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 270 filtered out; finished in 0.83s
 == plane choice / stack report tables
-swarm-build: swarm-claude3-hfhss-2923808 cap=48G :: cargo test --release -p dark-pouw --lib -- plane_choice stack_report --nocapture --test-threads=1
+cargo test --release -p dark-pouw --lib -- plane_choice stack_report --nocapture --test-threads=1
     --> crates/dark-pouw/src/stream_reinspire.rs:1222:24
 1222 |     pub fn settle_scan(lp: &StreamLayerParams, w: &IntWeight, pending: &StreamPending, y5: &[i64], z: &[i32]) -> Option<Settled<Ve...
     --> crates/dark-pouw/src/stream_reinspire.rs:1062:5
@@ -86,7 +86,7 @@ swarm-build: swarm-claude3-hfhss-2923808 cap=48G :: cargo test --release -p dark
 ...
 1595 |         mask: StreamMaskPublic,
     Finished `release` profile [optimized] target(s) in 0.05s
-     Running unittests src/lib.rs (/srv/cargo-target/hfhss-claude3/release/deps/dark_pouw-ff5d92fbdd09adb2)
+     Running unittests src/lib.rs (target/release/deps/dark_pouw)
 running 3 tests
 test bonsai_ternary_pouw::tests::plane_choice_cs_bound_is_what_buys_the_drop ... ok
 test bonsai_ternary_pouw::tests::plane_choice_int8_matches_existing_q5_plan_and_narrow_acts_never_need_more_planes ... K=17408 lq=12 l1=141535 l2sq=1715515 planes int8/6/5 = [6, 5, 5] bits 47.3/39.5/39.5 bound 17974945/1875000/907258 (CauchySchwarz)
@@ -102,7 +102,7 @@ test bonsai_ternary_pouw::tests::stack_report_counts_calls_and_query_bytes_of_th
 ok
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 268 filtered out; finished in 0.05s
 == masked KV traffic
-swarm-build: swarm-claude3-hfhss-2923866 cap=48G :: cargo test --release -p dark-pouw --bin bonsai27b_full_layer0_3proc -- attn_kv_masked --nocapture --test-threads=1
+cargo test --release -p dark-pouw --bin bonsai27b_full_layer0_3proc -- attn_kv_masked --nocapture --test-threads=1
     --> crates/dark-pouw/src/stream_reinspire.rs:1222:24
 1222 |     pub fn settle_scan(lp: &StreamLayerParams, w: &IntWeight, pending: &StreamPending, y5: &[i64], z: &[i32]) -> Option<Settled<Ve...
    --> crates/dark-pouw/src/bonsai_ternary_pouw.rs:673:4
@@ -111,9 +111,9 @@ swarm-build: swarm-claude3-hfhss-2923866 cap=48G :: cargo test --release -p dark
 1060 | pub struct StreamSession {
 1061 |     params: StreamParams,
 1062 |     crs: Digest,
-   Compiling dark-pouw v0.1.0 (/home/build/claude3-hfhss/crates/dark-pouw)
+   Compiling dark-pouw v0.1.0 (crates/dark-pouw)
     Finished `release` profile [optimized] target(s) in 15.16s
-     Running unittests src/bin/bonsai27b_full_layer0_3proc.rs (/srv/cargo-target/hfhss-claude3/release/deps/bonsai27b_full_layer0_3proc-985f6516f15007b2)
+     Running unittests src/bin/bonsai27b_full_layer0_3proc.rs (target/release/deps/bonsai27b_full_layer0_3proc)
 running 2 tests
 test attn_rns::tests::attn_kv_masked_equals_legacy_multistep ... ok
 test attn_rns::tests::attn_kv_masked_traffic_per_step ... ctx    64: decode step, QK^T + E V of one layer: legacy 14.718 MB [measured]; masked 4.068 MB (online 0.247, offline 3.822) + append of the new row 0.1639 MB; ratio 3.62x (3.48x with the append); stored per custodian: masked 4.3 MB
