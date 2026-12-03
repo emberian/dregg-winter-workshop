@@ -113,6 +113,13 @@ pub enum DreggError {
     ChallengeWindowExpired = 30,
     FbaSettlementInvalid = 31,
     BatchSumcheckInvalid = 32,
+    /// A channel state is stale, over the deposit, or the channel is in the
+    /// wrong status for it.
+    ChannelStateInvalid = 33,
+    /// Outside the slot window a channel may be opened or deleted in.
+    ChannelWindow = 34,
+    /// The disputed receipt, model or case does not match the channel.
+    ChannelDisputeInvalid = 35,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

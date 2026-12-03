@@ -5382,3 +5382,5 @@ fn e2e_p1_4_eager_expiry_and_p2_freeze_mint_rejection() {
     let late_attach = ix_attach_prompt(&env.program_id, &user.pubkey(), 1, &[0x44; 32]);
     let _ = send_tx_err(&mut env.svm, &[late_attach], &user, &[&user]);
 }
+
+mod channel_cases;

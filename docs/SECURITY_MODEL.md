@@ -23,6 +23,12 @@ Matrix jobs use registered PTQ1 weights (`dim_k == 5120, dim_r == 128`, `block_a
 
 The native llama frontend reads the prompt through stdin on the owner's host. It requires the Dark-PoUW hook, requests settlement on every call and checks the hook's counters before returning a completion. In the full 27B local integration run, the native hook rejected a layer-0 attention-gate tile and the frontend returned an error before releasing a completion. The permissionless worker accepts masked-matrix jobs and explicitly configured diagnostics.
 
+## Inference channels
+
+[Channels](CHANNELS.md) pay a bonded worker per prompt off chain. The chain enforces both signatures, an advancing sequence, a non-decreasing cumulative fee within the deposit, and a once-per-statement `PTJ1` slash. Whether a paid response was correct is the user's own `Settled` check.
+
+**`ZeroCustodianRlweClient` does not currently hide the prompt from the worker.** Its pad upload encrypts the LWE secret `S` with a ternary ring key of degree `N` (the model's output width) modulo a 61-bit `Q_RLWE`. At `N = 128` plain LLL recovers that key from one upload's ciphertext coefficients (reproduced on freshly sampled instances with the same parameters), which yields `S` and then the plaintext from `B`. The ring degree has to be decoupled from the output width before this path is used for private prompts. The `TCH1` thin client does not upload `S` and is unaffected.
+
 ## Challenges and refunds
 
 Only the job owner may open an erasure challenge during the response window. Opening extends all three bond locks and increments all three outstanding-challenge counters. A member supplies the 688-byte transition core, its three authentic 32-byte ingestion heads, and a signature binding the deployment and job. The transcript tags cover the previous heads, new heads and proof limbs. The program checks the hash against the previously attested response, verifies the algebra and signature, records the candidate head, and releases that member’s erasure liability.

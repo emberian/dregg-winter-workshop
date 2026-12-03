@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Objective verdict for one registered PTQ1_0 column and one committed Q5 ciphertext row.
+//!
+//! The input width `K` is 5120 unless an attested case records one of the
+//! other [`WIDTHS`]. The width a verdict is about is the case's: a column
+//! cache of another width cannot resolve it.
 #![no_std]
 
 use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
@@ -14,13 +18,43 @@ pinocchio::nostd_panic_handler!();
 pinocchio::no_allocator!();
 
 pub const K: usize = 5120;
+/// Input widths the court judges.
+pub const WIDTHS: [usize; 4] = [5120, 6144, 10240, 17408];
 pub const Q5: i64 = 771_400_770_593;
 const GROUP: usize = 128;
-const GROUPS: usize = K / GROUP;
 const BLOCK: usize = 28;
 const TILE_BYTES: usize = GROUP * (BLOCK + 1);
-pub const CACHE_SIZE: usize = 45 + GROUPS * (BLOCK + 1);
+pub const CACHE_SIZE: usize = cache_size(K);
 pub const JOB_SIZE: usize = 198;
+/// An attested case that records its width at `[198..202]`.
+pub const WIDE_JOB_SIZE: usize = 202;
+
+pub const fn cache_size(k: usize) -> usize {
+    45 + k / GROUP * (BLOCK + 1)
+}
+
+fn cache_groups(cache: &[u8]) -> Result<usize, ProgramError> {
+    WIDTHS
+        .iter()
+        .find(|&&k| cache.len() == cache_size(k))
+        .map(|&k| k / GROUP)
+        .ok_or(ProgramError::InvalidAccountData)
+}
+
+fn job_width(job: &[u8]) -> Result<usize, ProgramError> {
+    match job.len() {
+        JOB_SIZE => Ok(K),
+        WIDE_JOB_SIZE => {
+            let k = u32le(&job[198..202]) as usize;
+            if k != K && WIDTHS.contains(&k) {
+                Ok(k)
+            } else {
+                Err(ProgramError::InvalidAccountData)
+            }
+        }
+        _ => Err(ProgramError::InvalidAccountData),
+    }
+}
 pub const ROW_DOMAIN: &[u8] = b"dreggference/Bc-i40/v1";
 const CACHE: &[u8] = b"PTC1";
 const JOB: &[u8] = b"PTJ1";
@@ -42,7 +76,7 @@ fn digest(domain: u8, parts: &[&[u8]]) -> [u8; 32] {
     result
 }
 
-// model = canonical Ptq1WeightTree root || n || j. K is fixed by this version.
+// model = canonical Ptq1WeightTree root || n || j.
 fn dimensions(model: &[u8]) -> Result<(usize, usize), ProgramError> {
     let n = u32le(&model[32..36]) as usize;
     let j = u32le(&model[36..40]) as usize;
@@ -62,7 +96,8 @@ fn initialize(dst: &mut [u8], tag: &[u8], size: usize, statement: &[u8]) -> Prog
 }
 
 fn authenticate_next(cache: &mut [u8], witness: &[u8], offset: usize) -> ProgramResult {
-    if cache.len() != CACHE_SIZE || &cache[..4] != CACHE || cache[44] as usize >= GROUPS {
+    let groups = cache_groups(cache)?;
+    if &cache[..4] != CACHE || cache[44] as usize >= groups {
         return Err(ProgramError::InvalidAccountData);
     }
     let (n, j) = dimensions(&cache[4..44])?;
@@ -70,7 +105,7 @@ fn authenticate_next(cache: &mut [u8], witness: &[u8], offset: usize) -> Program
     let bj = j / GROUP;
     let tile_cols = n / GROUP;
     let mut idx = bl * tile_cols + bj;
-    let depth = (GROUPS * tile_cols)
+    let depth = (groups * tile_cols)
         .checked_next_power_of_two()
         .ok_or(BAD)?
         .trailing_zeros() as usize;
@@ -130,7 +165,7 @@ fn strip_dot<const WIDTH: usize>(rows: &[u8], packed: &[u8]) -> i64 {
 }
 
 fn dot(row: &[u8], column: &[u8]) -> u64 {
-    // Even arbitrary i40 values and signed i8 scales give |sum| <= 5120 * 2^46 < 2^63.
+    // Even arbitrary i40 values and signed i8 scales give |sum| <= 17408 * 2^46 < 2^63.
     let mut total = 0i64;
     for (r, block) in row
         .chunks_exact(5 * GROUP)
@@ -161,12 +196,12 @@ fn matrix_root(mut leaf: [u8; 32], mut index: u64, path: &[u8]) -> [u8; 32] {
 }
 
 fn resolve(job: &mut [u8], cache: &[u8], witness: &[u8], t: u32) -> ProgramResult {
-    if job.len() != JOB_SIZE
-        || &job[..4] != JOB
+    let k = job_width(job)?;
+    if &job[..4] != JOB
         || job[140] != 1
-        || cache.len() != CACHE_SIZE
+        || cache.len() != cache_size(k)
         || &cache[..4] != CACHE
-        || cache[44] as usize != GROUPS
+        || cache[44] as usize != k / GROUP
         || cache[4..40] != job[4..40]
     {
         return Err(ProgramError::InvalidAccountData);
@@ -180,9 +215,9 @@ fn resolve(job: &mut [u8], cache: &[u8], witness: &[u8], t: u32) -> ProgramResul
     let row_depth = tree_depth(u64::from(m));
     let output_depth = tree_depth(u64::from(m) * n);
     let proof = witness
-        .get(..5 * K + 8 + 32 * (row_depth + output_depth))
+        .get(..5 * k + 8 + 32 * (row_depth + output_depth))
         .ok_or(BAD)?;
-    let (row, tail) = proof.split_at(5 * K);
+    let (row, tail) = proof.split_at(5 * k);
     let (claimed, paths) = tail.split_at(8);
     let (row_path, output_path) = paths.split_at(32 * row_depth);
     let row_leaf = hashv(&[ROW_DOMAIN, &t.to_le_bytes(), row]).to_bytes();
@@ -222,7 +257,10 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
         let (recipient, source_accounts) = rest.split_first_mut().ok_or(BAD)?;
         {
             let data = state.try_borrow()?;
-            if data.len() == JOB_SIZE && &data[..4] == JOB && data[166..198] != [0; 32] {
+            if matches!(data.len(), JOB_SIZE | WIDE_JOB_SIZE)
+                && &data[..4] == JOB
+                && data[166..198] != [0; 32]
+            {
                 let [source] = source_accounts else {
                     return Err(BAD);
                 };
@@ -271,15 +309,27 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
         }
         // The escrow job PDA authenticates the response already attested on chain.
         // Consumers must match the source job address as well as both roots.
-        (6, [job]) if args.len() == 136 && signer && job.is_signer() => {
+        (6, [job]) if matches!(args.len(), 136 | 140) && signer && job.is_signer() => {
             if u32le(&args[32..36]) == 0
                 || u32le(&args[32..36]) % 128 != 0
                 || u32le(&args[36..40]) == 0
             {
                 return Err(BAD);
             }
-            initialize(&mut dst, JOB, JOB_SIZE, &args[..104])?;
-            dst[108..140].copy_from_slice(&args[104..]);
+            let size = if args.len() == 136 {
+                JOB_SIZE
+            } else {
+                let k = u32le(&args[136..]) as usize;
+                if k == K || !WIDTHS.contains(&k) {
+                    return Err(BAD);
+                }
+                WIDE_JOB_SIZE
+            };
+            initialize(&mut dst, JOB, size, &args[..104])?;
+            if size == WIDE_JOB_SIZE {
+                dst[198..202].copy_from_slice(&args[136..]);
+            }
+            dst[108..140].copy_from_slice(&args[104..136]);
             dst[140] = 1;
             dst[166..198].copy_from_slice(job.address().as_ref());
             Ok(())
@@ -297,7 +347,8 @@ fn process(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramRe
         }
         (2, []) if args.len() == 40 && signer => {
             dimensions(args)?;
-            initialize(&mut dst, CACHE, CACHE_SIZE, args)
+            let size = cache_size(cache_groups(&dst)? * GROUP);
+            initialize(&mut dst, CACHE, size, args)
         }
         (3, [witness]) if args.len() == 4 => {
             authenticate_next(&mut dst, &witness.try_borrow()?, u32le(args) as usize)
