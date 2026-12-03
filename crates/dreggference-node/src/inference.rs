@@ -886,7 +886,7 @@ impl InferenceBackend for MockEchoWorker {
     }
 }
 
-fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
+pub(crate) fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
     for p in parts {
         h.update(p);
@@ -894,11 +894,11 @@ fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn sha256_matrix_node(l: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn sha256_matrix_node(l: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
     sha256_parts(&[PTJ1_NODE_DOMAIN, l, r])
 }
 
-fn build_merkle_tree<F>(leaves: &[[u8; 32]], node_fn: F) -> Vec<Vec<[u8; 32]>>
+pub(crate) fn build_merkle_tree<F>(leaves: &[[u8; 32]], node_fn: F) -> Vec<Vec<[u8; 32]>>
 where
     F: Fn(&[u8; 32], &[u8; 32]) -> [u8; 32],
 {
@@ -918,7 +918,7 @@ where
     levels
 }
 
-fn merkle_path_bytes(levels: &[Vec<[u8; 32]>], index: usize) -> Vec<u8> {
+pub(crate) fn merkle_path_bytes(levels: &[Vec<[u8; 32]>], index: usize) -> Vec<u8> {
     let depth = levels.len().saturating_sub(1);
     let mut out = Vec::with_capacity(depth * 32);
     for (d, level) in levels.iter().take(depth).enumerate() {
@@ -1375,7 +1375,7 @@ fn compute_rows_merkle_root(public_b_i40: &[u8]) -> [u8; 32] {
         .unwrap()[0]
 }
 
-fn compute_output_merkle_root(vals: &[u64], n: usize) -> [u8; 32] {
+pub(crate) fn compute_output_merkle_root(vals: &[u64], n: usize) -> [u8; 32] {
     let leaves: Vec<_> = vals
         .iter()
         .enumerate()

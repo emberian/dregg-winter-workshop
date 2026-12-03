@@ -19,15 +19,19 @@ To prepare reusable zero-weight online material on a trusted host:
 
 Bonded Dark FBA batches link `dreggference-darkfba` (`142 B` bonded `FBA1` created via PDA-signed `opcode 6` CPI, pinning `require_bonded = 1`, `bond_program`, and `source_record`) directly to the same active `$DREGG` `OperatorRegistry`: `FREEZE_BONDED_FBA_BATCH` (`op = 28`, `75,693 CU`) requires 3-of-3 Ed25519 committee consent over `(program_id, fba_batch, num_orders, book_root, clearing_fee, deadline_slot)` and `clearing_fee > 0`, opcodes `1`/`2` strictly reject bonded batches, `opcode 5` (`31,091 CU`) pins `bond_program`, and tags `3`/`4` block closing while `FbaBatchRecord.status == Frozen`.
 
+## Inference channels
+
+For many prompts with one worker, a [`DRGCHN01` channel](docs/CHANNELS.md) replaces per-prompt jobs: open once, exchange receipts and co-signed cumulative states off chain, settle in one closing transaction. In the compiled-SBF test, 10,000 prompts take 2 transactions and 20,000 lamports of base fees, where zero-custodian jobs take 4 transactions each. A response that fails the user's zero-weight check is not paid; a weight-holding watcher locates the false column from one ciphertext row and slashes the worker through `PTJ1`.
+
 ## Programs
 
 All four SBF programs build on `pinocchio 0.12.0` and share `#![no_std]` zero-alloc wire schemas (`dreggference-wire`, `default-features = false`).
 
 | Crate | Responsibilities |
 | --- | --- |
-| `dreggference-program` | Deployment-authority configuration (`DRGCONF3`, `262 B`, pinning all companion programs), `$DREGG` bond vaults (rejecting `freeze_authority`), weighted assignment, escrow, `ZeroCustodian` direct mode (`85/15` SOL/SPL, `100/0` `$DREGG`), optimistic & `BPS2 + ZCLB` batch settlement (`op = 27`), erasure court (`848 B` liveness body), column dispute consumption, and committee-consented bonded Dark FBA hooks (`op = 28..30`) |
+| `dreggference-program` | Deployment-authority configuration (`DRGCONF3`, `262 B`, pinning all companion programs), `$DREGG` bond vaults (rejecting `freeze_authority`), weighted assignment, escrow, `ZeroCustodian` direct mode (`85/15` SOL/SPL, `100/0` `$DREGG`), optimistic & `BPS2 + ZCLB` batch settlement (`op = 27`), erasure court (`848 B` liveness body), column dispute consumption, committee-consented bonded Dark FBA hooks (`op = 28..30`), and inference channels (`op = 31..37`) |
 | `dreggference-darkfba` | Unbonded (`77 B`) & bonded (`142 B`, `opcode 6` CPI) `FBA1` order book, maximum volume, uniform payment at the first crossing tick, FIFO marginal fills, pinned `$DREGG` operator settlement (`opcode 5`, `31,091 CU`, `0 B` heap), non-closable `Frozen` guard, and rent recovery |
-| `dreggference-col-dispute` | PTJ1 matrix statements, reusable PTC1 column caches, signed-i40 versus packed-ternary adjudication (`133,576 CU`) and rent recovery |
+| `dreggference-col-dispute` | PTJ1 matrix statements for `K` in {5120, 6144, 10240, 17408}, reusable PTC1 column caches, signed-i40 versus packed-ternary adjudication (`133,576 CU`) and rent recovery |
 | `dreggference-batch-sumcheck` | Canonical zero-alloc (`0 B` heap) SBF verifier for dense batched PTQ1 sumcheck (`BPS2`, supporting zero-padded `K = 5120 -> 8192`) and streaming Ring71/OuterLab (`ZCLB`, `CHAL71_OP2_CEIL = 113`, succinct `WOPN` v3, `r1` `8,786 B` and `r2` `50,020 B` `n0 = 900`). Consumed directly by `dreggference-program`. [Verified dimensions](docs/BATCHED_VFHE_SUMCHECK.md) |
 | `dreggference-wire` and `dreggference-sdk` | Shared `#![no_std]` zero-alloc Ring71/Keccak/OuterLab/account wire schemas, PDAs and transaction builders |
 | `dreggference-node` | Zero-weight `Standard128` owner (`TCH1` + split pads), zero-weight Freivalds custodian (`CPV1` durable retirement), permissionless PTQ1 + `op = 27` batch-sumcheck worker, `ZeroCustodian` direct mode, `wan_pipeline` (`DelayTolerantEngine`, `CohortBatcher`, `LayerShardPipeline`, `LookaheadNgramDrafter`), private Noise custody transport and chain clients |

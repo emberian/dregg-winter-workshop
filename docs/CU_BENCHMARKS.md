@@ -27,7 +27,14 @@ All four SBF programs build on `pinocchio 0.12.0` sharing zero-alloc `dreggferen
 | Verify full erasure receipt, in-SBF signature path | LiteSVM | 398,693 |
 | Rank-128 inadmissible PTQ1 block (`H_128`) and model deactivation | LiteSVM | 985,835 |
 | Single-column PTJ1 cell dispute (honest / forged) | LiteSVM | 133,573 / 133,576 |
+| `OPEN_CHANNEL` (`op = 31`) | LiteSVM | 19,263–29,763 |
+| Settle 10,000 channel prompts and close (`op = 32`, SOL, 2 precompile signatures) | LiteSVM | 23,146–35,146 |
+| `DISPUTE_CHANNEL_PROJECTION` (`op = 35`, `PTJ1` CPI) | LiteSVM | 18,622–32,063 |
+| `SLASH_FROM_CHANNEL_DISPUTE` (`op = 36`) | LiteSVM | 33,708–36,708 |
+| PTJ1 resolve, `K = 6144` | LiteSVM | 157,541 |
 
-Eliminating the legacy heap `OuterLabVerifyState` (`OLVS`) twin and `spl-token-2022-interface` keeps `dreggference_program.so` compact (`339,728 B` including Zero-Custodian direct mode and hardened committee-consented FBA hooks), while moving R1 verification onto the canonical zero-copy `ZCLB` verifier (`CHAL71_OP2_CEIL = 113`) runs in `30` steps (`726,646 CU` peak / `14,454,485 CU` total, `0 B` heap).
+[Channel measurements](CHANNELS.md#measured-litesvm-compiled-sbf) cover the other channel instructions.
+
+Eliminating the legacy heap `OuterLabVerifyState` (`OLVS`) twin and `spl-token-2022-interface` keeps `dreggference_program.so` compact (`390,712 B` including inference channels, Zero-Custodian direct mode and hardened committee-consented FBA hooks), while moving R1 verification onto the canonical zero-copy `ZCLB` verifier (`CHAL71_OP2_CEIL = 113`) runs in `30` steps (`726,646 CU` peak / `14,454,485 CU` total, `0 B` heap).
 
 Reproduce the core measurements after building the programs with `cargo test -p dreggference-sdk --test svm_e2e -- --nocapture`. The local validator and standalone auction and court instructions have their own measurement guides. [Validator smoke](VALIDATOR_SMOKE.md) · [Auction and court benchmarks](DARKFBA_AND_DISPUTE_CU.md)

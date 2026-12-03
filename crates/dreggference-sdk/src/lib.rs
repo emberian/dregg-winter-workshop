@@ -2,6 +2,8 @@
 //! Client SDK for `dreggference-program`: PDA derivation, deterministic instruction builders,
 //! proof chunking helpers, and compute budget wrappers.
 
+pub mod channel;
+
 use dreggference_wire::erasure::ErasureReceipt;
 use dreggference_wire::protocol::{
     build_ed25519_batch3_ix_data, fba_freeze_digest, ix, seeds, BondOperatorArgs,

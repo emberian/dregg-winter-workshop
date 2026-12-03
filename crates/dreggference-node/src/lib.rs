@@ -4,6 +4,7 @@
 
 pub mod admissibility;
 pub mod chain;
+pub mod channel;
 mod connections;
 pub mod crypto;
 pub mod custodian;

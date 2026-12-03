@@ -40,6 +40,9 @@ use pinocchio::{
 };
 use pinocchio_system::instructions::Transfer;
 
+use crate::channel;
+use dreggference_wire::channel::ix as chan;
+
 use crate::cpi::{
     close_pda_account, create_pda_account, ensure_account_size, err, is_token_2022_program,
     is_valid_token_program, token_initialize_account3, token_transfer_checked,
@@ -62,6 +65,9 @@ pub fn process_instruction(
         ix::SUBMIT_PROMPT => Some(5),
         ix::APPEND_PROOF_CHUNK | ix::MIGRATE_ACCOUNT => Some(2),
         ix::FREEZE_BONDED_FBA_BATCH => Some(10),
+        chan::OPEN_CHANNEL => Some(5),
+        chan::DISPUTE_CHANNEL_PROJECTION => Some(8),
+        chan::SLASH_FROM_CHANNEL_DISPUTE => Some(13),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -108,6 +114,15 @@ pub fn process_instruction(
         ix::FREEZE_BONDED_FBA_BATCH => handle_freeze_bonded_fba_batch(program_id, accounts, body),
         ix::SETTLE_BONDED_FBA_BATCH => handle_settle_bonded_fba_batch(program_id, accounts, body),
         ix::SLASH_BONDED_FBA_TIMEOUT => handle_slash_bonded_fba_timeout(program_id, accounts, body),
+        chan::OPEN_CHANNEL => channel::open(program_id, accounts, body),
+        chan::CHECKPOINT_OR_CLOSE_CHANNEL => {
+            channel::checkpoint_or_close(program_id, accounts, body)
+        }
+        chan::FORCE_CLOSE_INIT => channel::force_close_init(program_id, accounts, body),
+        chan::FORCE_CLOSE_FINALIZE => channel::force_close_finalize(program_id, accounts, body),
+        chan::DISPUTE_CHANNEL_PROJECTION => channel::dispute(program_id, accounts, body),
+        chan::SLASH_FROM_CHANNEL_DISPUTE => channel::slash(program_id, accounts, body),
+        chan::RELEASE_CHANNEL_DISPUTE => channel::release(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }
@@ -175,7 +190,7 @@ fn migrate_account(program: &Address, accounts: &mut [AccountView], body: &[u8])
     Ok(())
 }
 
-fn require_program_owned(acc: &AccountView, program_id: &Address) -> ProgramResult {
+pub(crate) fn require_program_owned(acc: &AccountView, program_id: &Address) -> ProgramResult {
     if !acc.owned_by(program_id) {
         return Err(ProgramError::IncorrectProgramId);
     }
@@ -194,7 +209,7 @@ fn check_bump(
     Ok(())
 }
 
-fn load_config(
+pub(crate) fn load_config(
     account: &AccountView,
     program_id: &Address,
 ) -> Result<ProtocolConfig, ProgramError> {
@@ -216,7 +231,7 @@ fn load_registry(
     Ok(state)
 }
 
-fn load_model(account: &AccountView, program_id: &Address) -> Result<ModelRecord, ProgramError> {
+pub(crate) fn load_model(account: &AccountView, program_id: &Address) -> Result<ModelRecord, ProgramError> {
     require_program_owned(account, program_id)?;
     let state =
         ModelRecord::unpack(&account.try_borrow()?).ok_or(err(DreggError::InvalidAccountData))?;
@@ -264,7 +279,7 @@ fn load_job(
 }
 
 /// Verify SPL Token / Token-2022 account's `(mint, owner)` fields (bytes `0..32` and `32..64`).
-fn verify_token_account(
+pub(crate) fn verify_token_account(
     acc: &AccountView,
     expected_token_program: &Address,
     expected_mint: &[u8; 32],
@@ -985,7 +1000,7 @@ fn handle_submit_prompt(
     Ok(())
 }
 
-fn update_registry_weight(
+pub(crate) fn update_registry_weight(
     account: &mut AccountView,
     program: &Address,
     bond: &OperatorBond,
@@ -1090,7 +1105,7 @@ fn handle_attach_prompt(
         .ok_or(ProgramError::InvalidAccountData)
 }
 
-fn committee_bond(
+pub(crate) fn committee_bond(
     account: &AccountView,
     program: &Address,
     expected: &[u8; 32],
@@ -1102,7 +1117,7 @@ fn committee_bond(
     Ok(bond)
 }
 
-fn store_bond(account: &mut AccountView, bond: &OperatorBond) -> ProgramResult {
+pub(crate) fn store_bond(account: &mut AccountView, bond: &OperatorBond) -> ProgramResult {
     bond.pack(&mut crate::cpi::writable_data(account)?)
         .ok_or(ProgramError::InvalidAccountData)
 }
@@ -2205,7 +2220,7 @@ fn custody_heads(
     Ok(heads)
 }
 
-fn release_challenge(
+pub(crate) fn release_challenge(
     account: &mut AccountView,
     program: &Address,
     member: &[u8; 32],
@@ -2360,7 +2375,7 @@ fn handle_submit_erasure_receipt(
 /// Shared slashing routine operating directly on indexed accounts slice so borrows stay disjoint.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn slash_operator_bond_indexed(
+pub(crate) fn slash_operator_bond_indexed(
     program_id: &Address,
     accounts: &mut [AccountView],
     challenger_idx: usize,
