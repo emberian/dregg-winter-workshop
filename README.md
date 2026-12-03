@@ -100,15 +100,15 @@ Additional entry points: `cargo run --release -p qsag-cli -- kat`, `cargo run --
 
 | Repository | Role | Live Page |
 | --- | --- | --- |
-| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF bonded inference jobs, inference channels, Shielded Dark FBA (`FBA2`), and `PTJ1` column court | [Explorer](https://emberian.github.io/dreggference/) |
+| [**`dreggference`**](https://github.com/emberian/dreggference) | Solana SBF confidential AI inference channels (`DRGCHN01`) & `PTJ1` single-column fraud court | [Explorer](https://emberian.github.io/dreggference/) |
 | [**`hfhss`**](https://github.com/emberian/hfhss) | `StreamReinsPIRe-PTQ1`, `Dark-PoUW` / `LPN-PoUW`, `Ext2` 3PC, VDPF splines, `C127` GLU, and `ErasureReceipt`s | [Live Verifier](https://emberian.github.io/hfhss/) |
-| [**`llama-dark-pouw`**](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw) | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE and `LPN-PoUW` over 27B ternary models | — |
-| [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Lean-emitted ZK coprocessors, `#![no_std]` `dsig-field`, shared bit-table spine, and `Ext5` Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |
-| [**`panzk`**](https://github.com/emberian/panzk) | Pancake semantic zkVM and zero-knowledge WebAuthn ES256 passkey verifier | [Overview](https://emberian.github.io/panzk/) |
+| [**`llama-dark-pouw`**](https://github.com/emberian/llama-dark-pouw/tree/dark-pouw) | Metal & Vulkan GPU miner/runtime for `PTQ1_0` Matrix-LWE, `LPN-PoUW`, and zero-custodian RLWE over 27B ternary models | — |
+| [**`dsig-v2`**](https://github.com/emberian/dsig-v2) | Native `Circle-P256`, `GF(2^64)` binary spine, `WRegion`/Law #1 coprocessors, `Radix8-Ajtai`/`TTRP-PikkuFold`, and Shielded Dark FBA | [Overview](https://emberian.github.io/dsig-v2/) |
+| [**`panzk`**](https://github.com/emberian/panzk) | Pancake semantic zkVM, `Circle-P256` + `GF(2^64)` passkeys, `zkTLS` receipts, and zero-copy parsers | [Overview](https://emberian.github.io/panzk/) |
 | **`qsag`** *(this repo)* | Native `sol_keccak256` Solana PQ treasury, `Cut-the-Hash` signing, Beam `Hem` / `QSAGIVC2`, and 19-chain migration | [Overview](https://emberian.github.io/qsag/) |
 | [**`keygate`**](https://github.com/emberian/keygate) | Non-possession credential broker, policy-gated Solana & channel signing, and PQ output guardrails | — |
 | [**`zkml-research`**](https://github.com/emberian/zkml-research) | Open research notes, measurements, and verdicts on verifiable ML and encrypted inference | [Index](https://emberian.github.io/zkml-research/) |
-| [**`aikwua`**](https://github.com/emberian/aikwua) | Survey and telemetry-envelope proof demo for verifying AI datacenter compute | — |
+| [**`aikwua`**](https://github.com/emberian/aikwua) | Survey and hiding PQ telemetry-chain proof demo for verifying AI datacenter compute | — |
 
 Standalone silicon/FPGA verifier designs live in [`qsag-chip`](https://github.com/emberian/qsag-chip).
 
