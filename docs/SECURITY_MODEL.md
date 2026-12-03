@@ -15,19 +15,19 @@ Every inference request uses a fresh ephemeral secret `S` / one-time mask pad, s
 
 Selective-failure attacks on RLWE-based private inference exploit clients that decrypt untrusted server outputs before checking algebraic correctness, turning acceptance/rejection into a secret-key oracle.
 
-`dreggference-node` enforces strict **verify-before-decrypt** and **verify-before-sign** even on the **`b*`-only compact happy path (`0 B` of `Y_q5` and `0 B` of `Z_wrap` on the wire)**:
+`dreggference-node` enforces strict **verify-before-decrypt** and **verify-before-sign** even on the **`b*` stream happy path (`0 B` of `Y` on the wire)**:
 
-1. Ahead of layer execution, the client pre-stages its `54.0 KiB` (`Everyday80`) / `108.0 KiB` (`Standard128`) session `ksk` over persistent `DRGBIN01`; the worker computes `H' * vec(ksk)` off the critical path.
-2. On the happy path, the worker returns only `b*` (54-bit packed), `response_root`, and `WorkerAttest` (`0 B` of `Y_q5`/`Z_wrap`).
-3. Before touching `sk` or signing payment, the client verifies `WorkerAttest`, `prompt_root`, `mask_digest`, and **`SerializablePackingSketch::check_row_b_star_only`** (Torus Freivalds over `Z_{Q_STREAM}` combining scan `B_in * (W * rho)` and packing `<c, ksk_b>` against a deterministic zero-false-positive bound, plus uniform field probes on padding columns).
+1. Ahead of layer execution, the client pre-stages its `54.0 KiB` (`Everyday80`) / `108.0 KiB` (`Standard128`) session `ksk` over persistent `DRGBIN01`; the worker runs `prestage_mask` (`H' * vec(ksk)`) off the critical path.
+2. On the happy path, the worker scans `Y = B_in * W mod q` and returns only `b*` (54-bit packed), the Merkle `y_root` of `Y`, and `WorkerAttest`; `response_root` of the signed receipt is that `y_root`.
+3. Before touching `sk` or signing payment, the client verifies `WorkerAttest`, `prompt_root`, `y_root`, `mask_digest`, and **`DirectStreamSketch::verify_row`**: `tau` secret field probes `rho_t` check `<rho_t, b*> = <u_t, B_in> + <c_t, ksk_b>` over `Z_{Q_STREAM}` (a wrong `b*` passes a probe with probability `1/q`). The sketch retires on its first failure, so a miner gets one blind shot and no oracle. The pending query is move-consumed, so it decrypts at most once.
 4. Only after every public check passes does the client read `sk` to recover `X * W` and sign the updated 127-byte `DRGCHN/STATE/v1` acknowledgement (locally or via `keygate`).
-5. On any failure, `sk_reads` stays strictly `0`, zero payment is signed, and the client immediately challenges `/evidence/row` (`OP_EVIDENCE_ROW`) to fetch `(Y_q5, Z_wrap)`, confirms `StageSettledVerifier` failure against `response_root`, and forwards zero-leakage `Evidence` (`WorkerAttest`, `B[t]`, `Y[t]`, + `ManifestProof` if multi-matrix) to a Bounty Watcher.
+5. On any failure, `sk_reads` stays strictly `0`, zero payment is signed, and the sketch retires. The worker-signed receipt commits to `y_root`, so an auditor holding the weights can recompute it (`StreamSession::audit_y_root`). A stream query carries no `Y_q5`, so it produces no on-chain `PTJ1` evidence; flat `PTJ1` queries (`--mode tch1`) keep the `/evidence/row` challenge and Bounty Watcher slashing.
 
-## 3-Tier Thin-Client Trust Model & Signed `DRGSKT01` Sketch Bundles
+## 3-Tier Thin-Client Trust Model & Signed `DRGSKT02` Sketch Bundles
 
 - **Tier L (`--client-tier laptop`):** Maps `--weights` read-only via POSIX `mmap` (zero heap copy) and derives verification sketches locally.
-- **Tier M (`--client-tier mobile`):** Holds `0 B` of raw trunk weights; loads a signed `DRGSKT01` bundle (`export-sketch`, verified against Ed25519 publisher key, `manifest_root`, and `mask_digest`), optionally runs open-weight `EdgeSovereignHead` + constant-shape `SpecBatcher` (`T = 8`) locally.
-- **Tier P (`--client-tier browser`):** Holds `0 B` of raw weights (`DRGSKT01` bundle only); runs `b*`-only pre-decrypt verification and automatically delegates fraud evidence to an untrusted Bounty Watcher.
+- **Tier M (`--client-tier mobile`):** Holds `0 B` of raw trunk weights; loads a signed `DRGSKT02` bundle (`export-sketch`, verified against Ed25519 publisher key, `manifest_root`, and `mask_digest`), optionally runs open-weight `EdgeSovereignHead` + constant-shape `SpecBatcher` (`T = 8`) locally.
+- **Tier P (`--client-tier browser`):** Holds `0 B` of raw weights (`DRGSKT02` bundle only); runs direct-sketch pre-decrypt verification. A bundle sketch is private to its client and retires on its first failed check.
 
 ## Zero-Leakage Slashing & Single-PDA `ModelManifest` Binding via `PTJ1`
 

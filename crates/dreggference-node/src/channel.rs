@@ -23,9 +23,12 @@ use thiserror::Error;
 use crate::inference::{
     build_merkle_tree, compute_output_merkle_root, merkle_path_bytes, ptj1_dot_q5,
     sha256_matrix_node, sha256_parts, stream_mask_digest, InferenceError,
-    SerializablePackingSketch, StageSettledVerifier, PTJ1_OUTPUT_DOMAIN, PTJ1_ROW_DOMAIN,
+    StageSettledVerifier, PTJ1_OUTPUT_DOMAIN, PTJ1_ROW_DOMAIN,
 };
-use dark_pouw::stream_reinspire::{KskUpload, StreamLayerParams, StreamMaskPublic};
+use dark_pouw::stream_reinspire::{
+    DirectStreamSketch, KskUpload, StreamLayerParams, StreamMaskPublic, StreamPending,
+    StreamResponse,
+};
 
 const GROUP: usize = 128;
 const BLOCK: usize = 28;
@@ -601,21 +604,24 @@ impl<S: StateSigner> UserChannel<S> {
         })
     }
 
-    /// Check worker attestation, `prompt_root`, `mask_digest`, and **`b*`-only** Torus Freivalds
-    /// (`0 B` of `Y_q5`/`Z_wrap` on the wire!) strictly BEFORE decrypting or signing payment.
+    /// Check worker attestation, `prompt_root`, `y_root`, `mask_digest` and the direct relation
+    /// `b* = B_in W + H' ksk_b` strictly BEFORE decrypting or signing payment.
     ///
-    /// On failure, returns `Err(ChannelSessionError::CompactCheckFailed { row })` with zero payment
-    /// signed so the caller immediately challenges `/evidence/row` and forwards `Evidence` to a Watcher.
+    /// `response.projection.response_root` must be the `y_root` of `resp`, so the signed receipt
+    /// commits the worker to `Y = B_in W mod q`. On a failed relation the sketch retires (one
+    /// blind shot for a cheater) and this returns
+    /// `Err(ChannelSessionError::CompactCheckFailed { row })` with zero payment signed.
     #[allow(clippy::too_many_arguments)]
-    pub fn accept_b_star_only(
+    pub fn accept_stream(
         &mut self,
-        b_i40: &[u8],
+        pending: &StreamPending,
+        query: &[u8],
         lp: &StreamLayerParams,
         mask: &StreamMaskPublic,
-        sketch: &SerializablePackingSketch,
+        sketch: &DirectStreamSketch,
         ksk: &[KskUpload],
         response: &AttestedResponse,
-        b_star: &[u64],
+        resp: &StreamResponse,
     ) -> Result<Acknowledgement, ChannelSessionError> {
         let p = &response.projection;
         let leaf = dreggference_wire::channel::flat_receipt_leaf(
@@ -628,17 +634,18 @@ impl<S: StateSigner> UserChannel<S> {
         verify(&self.worker, &message, &response.attestation)
             .ok_or(ChannelSessionError::BadAttestation)?;
         let m = p.m as usize;
-        let n = lp.n_cols;
+        let (n, k) = (lp.n_cols, lp.k);
         let blocks = lp.blocks();
-        let ring_n = lp.params.n;
         if response.seq != self.next_seq()
             || p.model_id != self.model_id
             || p.n as usize != n
             || m == 0
             || ksk.len() != m
-            || b_i40.len() != m * 5 * lp.k
-            || b_star.len() != m * blocks * ring_n
-            || rows_root(b_i40, m) != Some(p.prompt_root)
+            || (resp.rows, resp.n_cols) != (m, n)
+            || resp.b_star.len() != m * n
+            || pending.centered().len() != m * k
+            || rows_root(query, m) != Some(p.prompt_root)
+            || p.response_root != resp.y_root
             || mask.a1.len() != blocks
             || mask.a2.len() != blocks
             || stream_mask_digest(&lp.params, &lp.seed, lp.layer, &lp.w_digest, mask)
@@ -653,10 +660,10 @@ impl<S: StateSigner> UserChannel<S> {
             });
         }
         for r in 0..m {
-            if !sketch.check_row_b_star_only(
+            if !sketch.verify_row(
                 lp,
-                &b_i40[r * 5 * lp.k..(r + 1) * 5 * lp.k],
-                &b_star[r * blocks * ring_n..(r + 1) * blocks * ring_n],
+                &pending.centered()[r * k..(r + 1) * k],
+                &resp.b_star[r * n..(r + 1) * n],
                 &ksk[r],
             ) {
                 return Err(ChannelSessionError::CompactCheckFailed { row: r as u32 });
@@ -837,6 +844,52 @@ impl WorkerChannel {
             prompt_root: rows_root(b_i40, m).ok_or(ChannelSessionError::WrongStatement)?,
             response_root: compute_output_merkle_root(&y_q5, n_cols),
         };
+        Ok(self.sign_projection(seq, projection, fee, aux_tag, y_q5, z_wrap))
+    }
+
+    /// Attest a stream response: the receipt binds the packed query rows to the `y_root` the
+    /// worker committed for `Y = B_in W mod q`. No `Y_q5` or `Z_wrap` is carried.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attest_stream(
+        &mut self,
+        seq: u64,
+        query: &[u8],
+        resp: &StreamResponse,
+        fee: u64,
+        aux_tag: [u8; 32],
+    ) -> Result<AttestedResponse, ChannelSessionError> {
+        if self.owed.is_some() {
+            return Err(ChannelSessionError::AwaitingPayment);
+        }
+        let (paid_seq, paid_fee) = self.paid.map_or((0, 0), |p| (p.state.seq, p.state.cum_fee));
+        if seq <= paid_seq
+            || paid_fee
+                .checked_add(fee)
+                .is_none_or(|total| total > self.deposit_cap)
+            || resp.rows == 0
+            || resp.n_cols == 0
+        {
+            return Err(ChannelSessionError::WrongStatement);
+        }
+        let projection = Projection {
+            model_id: self.model_id,
+            m: resp.rows as u32,
+            n: resp.n_cols as u32,
+            prompt_root: rows_root(query, resp.rows).ok_or(ChannelSessionError::WrongStatement)?,
+            response_root: resp.y_root,
+        };
+        Ok(self.sign_projection(seq, projection, fee, aux_tag, Vec::new(), Vec::new()))
+    }
+
+    fn sign_projection(
+        &mut self,
+        seq: u64,
+        projection: Projection,
+        fee: u64,
+        aux_tag: [u8; 32],
+        y_q5: Vec<u64>,
+        z_wrap: Vec<i64>,
+    ) -> AttestedResponse {
         let leaf =
             dreggference_wire::channel::flat_receipt_leaf(sha256, &projection, fee, &aux_tag);
         let attestation = self
@@ -844,7 +897,7 @@ impl WorkerChannel {
             .sign(&attest_message(&self.channel, seq, &leaf))
             .to_bytes();
         self.owed = Some((seq, fee, leaf));
-        Ok(AttestedResponse {
+        AttestedResponse {
             seq,
             projection,
             fee,
@@ -852,7 +905,7 @@ impl WorkerChannel {
             y_q5,
             z_wrap,
             attestation,
-        })
+        }
     }
 
     /// Commit to a batch with two roots. Nothing is opened and the receipt MMR is untouched; the

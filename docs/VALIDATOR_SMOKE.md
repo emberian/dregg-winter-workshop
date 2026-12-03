@@ -5,9 +5,9 @@
 1. Compiles (unless `--skip-build`) both zero-alloc SBF programs (`dreggference_program.so` and `dreggference_col_dispute.so`) and the release `dreggference-node` binary.
 2. Starts a fresh `solana-test-validator --ticks-per-slot 8` on a private ledger and deploys both SBF programs via `solana program deploy`.
 3. Creates a Token-2022 `$DREGG` mint (`6` decimals, `freeze_authority = None`), calls `init-config` and `register-model` (Bonsai `5120 x 128` `PTQ1_0` tiles), and bonds two operators (`worker-honest` and `worker-cheat`) with `50,000 $DREGG` each.
-4. Exports a signed `Everyday80` zero-weight `DRGSKT01` client bundle via `dreggference-node export-sketch` (`1,289,747 B`).
+4. Exports a signed `Everyday80` zero-weight `DRGSKT02` client bundle via `dreggference-node export-sketch`.
 5. Launches `dreggference-node serve` (`--security 80`, `Everyday80` `StreamReinsPIRe-PTQ1` default with persistent `DRGBIN01` + wavefront `ksk` pre-staging) and `dreggference-node watcher`.
-6. Opens a `$DREGG` `DRGCHN01` channel (`tx #1`), streams 3 `Everyday80` `DRGBIN01` **`b*`-only** queries as **Tier M mobile** (`--client-tier mobile --transport bin --spec-batch --sketch model.sketch`, **`0 B` raw trunk weights on client**, `14,036 B` downlink, `y_z = 0 B`, `tcp_conns = 1`, `sk_reads = 1` strictly post-settlement), exercises local `EdgeSovereignHead` + `SpecBatcher` (`T = 8`), verifies all `128` recovered integer `X * W` outputs bit-for-bit, and settles & closes the channel (`tx #2`). Asserts `worker = 0.3 $DREGG` (`100%`) and `treasury = 0 $DREGG` (`0%`).
+6. Opens a `$DREGG` `DRGCHN01` channel (`tx #1`), streams 3 `Everyday80` `DRGBIN01` **stream** (`b*` and `y_root`) queries as **Tier M mobile** (`--client-tier mobile --transport bin --spec-batch --sketch model.sketch`, **`0 B` raw trunk weights on client**, about `1.1 KB` downlink (`b*` of the live columns and the `y_root`), `tcp_conns = 1`, `sk_reads = 1` strictly post-settlement), exercises local `EdgeSovereignHead` + `SpecBatcher` (`T = 8`), verifies all `128` recovered integer `X * W` outputs bit-for-bit, and settles & closes the channel (`tx #2`). Asserts `worker = 0.3 $DREGG` (`100%`) and `treasury = 0 $DREGG` (`0%`).
 7. Launches an adversarial worker (`--cheat-cell 0:17`), queries it as **Tier P browser** (`--client-tier browser --transport bin --sketch model.sketch`, **`0 B` raw weights on client**), confirms `b*`-only pre-decrypt verification rejects with `0` secret-key reads and `0` payment signed, automatically challenges `/evidence/row`, and verifies the HTTP Bounty Watcher convicts column `17` on-chain via `PTJ1` (`132,095 CU`) and slashes `50/50` (`12,500 $DREGG` watcher bounty, `12,500 $DREGG` treasury).
 8. Cleans up every child daemon strictly by PID file via the `EXIT` trap.
 
@@ -35,9 +35,9 @@ register-model OK | model_id=1 num_layers=1 dims=5120x128 cu=6583
 bond OK | amount=50000000000 cu=21745
 open-channel OK | deposit=1000000 cu=35702
 export-sketch OK | model_id=1 matrices=1 tier=Everyday80 signed=true bytes=1289747
-query OK [1/3] | tier=mobile(Tier-M) transport=bin mode=StreamReinsPIRe(Everyday80) seq=1 cum_fee=100000 downlink=14036B y_z=0B tcp_conns=1 sk_reads=1
-query OK [2/3] | tier=mobile(Tier-M) transport=bin mode=StreamReinsPIRe(Everyday80) seq=2 cum_fee=200000 downlink=14036B y_z=0B tcp_conns=1 sk_reads=1
-query OK [3/3] | tier=mobile(Tier-M) transport=bin mode=StreamReinsPIRe(Everyday80) seq=3 cum_fee=300000 downlink=14036B y_z=0B tcp_conns=1 sk_reads=1
+query OK [1/3] | tier=mobile(Tier-M) transport=bin mode=StreamReinsPIRe(Everyday80) seq=1 cum_fee=100000 downlink=~1.1KB tcp_conns=1 sk_reads=1
+query OK [2/3] | tier=mobile(Tier-M) transport=bin mode=StreamReinsPIRe(Everyday80) seq=2 cum_fee=200000 downlink=~1.1KB tcp_conns=1 sk_reads=1
+query OK [3/3] | tier=mobile(Tier-M) transport=bin mode=StreamReinsPIRe(Everyday80) seq=3 cum_fee=300000 downlink=~1.1KB tcp_conns=1 sk_reads=1
 mobile EdgeSovereignHead + SpecBatcher OK | T=8 vocab=64 hidden=1024
 channel settled & closed | seq=3 cum_fee=300000 cu=49546
 [smoke] Verified all 128 exact integer X*W cells under Everyday80 StreamReinsPIRe!

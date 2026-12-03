@@ -310,7 +310,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 [[package]]
 name = "hfhss-wire"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss.git?rev=7cec26f322d55233bb522f8cbc5f7a27b69e037c#7cec26f322d55233bb522f8cbc5f7a27b69e037c"
+source = "git+https://github.com/emberian/hfhss.git?rev=bf148c687e91f0376636c583941b0ad4f719e023#bf148c687e91f0376636c583941b0ad4f719e023"
 dependencies = [
  "dsig-field 0.1.0 (git+https://github.com/emberian/dsig-v2.git?rev=2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2)",
  "solana-define-syscall 5.4.0",

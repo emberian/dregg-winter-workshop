@@ -12,7 +12,7 @@ A client masks each quantized linear projection over `Z_{Q5}` (`Q5 = 251 * 241 *
 | `dreggference-col-dispute` | `crates/dreggference-col-dispute/` | `41,824 B` (SBPFv3), `0 B` heap | Multi-width `PTJ1` / `PTC1` single-column fraud court (`K in {5120, 6144, 10240, 17408}`, `N <= 248,320`, `132,110 CU` live on Devnet at `K = 5120`, `443,275 CU` at `K = 17408`). |
 | `dreggference-wire` | `crates/dreggference-wire/` | `#![no_std]` | Account layouts (`136 B` `DRGMODL2`), `ModelManifest` Merkle codecs, channel state/MMR/512-layer codecs, payout conservation, and zero-alloc `PTQ1_0` rank checks over `dsig-field` and `hfhss-wire`. |
 | `dreggference-sdk` | `crates/dreggference-sdk/` | Rust | PDA derivation, instruction builders, and LiteSVM SBF E2E suite (including single-PDA 401-matrix `ModelManifest` slashing at `K = 5120` & `K = 17408`). |
-| `dreggference-node` | `crates/dreggference-node/` | Rust CLI | Persistent `DRGBIN01` + HTTP/1.1 `Keep-Alive` GPU worker (`serve`), `export-sketch` (`DRGSKT01`), 3-tier thin client (`query --client-tier laptop\|mobile\|browser`), zero-leakage bounty watcher (`watcher`), `keygate` Unix-socket signer (`TAG_SIGN_CHANNEL_STATE = 4`), `BatchAttest` sampled audits, and the multi-vendor shard quorum. |
+| `dreggference-node` | `crates/dreggference-node/` | Rust CLI | Persistent `DRGBIN01` + HTTP/1.1 `Keep-Alive` GPU worker (`serve`), `export-sketch` (`DRGSKT02`), 3-tier thin client (`query --client-tier laptop\|mobile\|browser`), zero-leakage bounty watcher (`watcher`), `keygate` Unix-socket signer (`TAG_SIGN_CHANNEL_STATE = 4`), `BatchAttest` sampled audits, and the multi-vendor shard quorum. |
 | `lean/Dreggference/` | `lean/` | Lean 4 | Formal proofs of fee/slash conservation, advancing-slot challenge locks, Sybil-capped reputation weight, channel monotonicity, single-PDA `ModelManifest` binding via explicit constructive collision extractors (`Everyday80` & `Standard128`), multi-width `PTJ1` bounds, the post-commit audit incentive theorem, and multi-vendor shard-quorum secrecy. |
 
 ## Audit and Shard Quorum
@@ -27,7 +27,7 @@ Both modes default to **`Everyday80`** (`--security 80`, `>= 80`-bit post-quantu
 
 - **Zero-Custodian Hintless (`--mode stream`, default):** `StreamReinsPIRe-PTQ1` (`Everyday80`: `n = 2048`, `q ~ 2^54`, `z = 2^14`, `ell = 4`, `54.0 KiB` 54-bit packed KSK upload; `Standard128`: `n = 4096`, `108.0 KiB` upload).
   - **Persistent `DRGBIN01` Binary Framing (`--transport bin`, default):** Pooled `TCP_NODELAY` connection reused across all 256–401 layer calls of a session (`0` Base64 bloat, bounded worker pool; HTTP/1.1 `Keep-Alive` JSON and `POST /bin` `application/octet-stream` remain supported).
-  - **Wavefront `ksk` Pre-Staging & `b*`-Only Happy Path:** Pre-staging `ksk` starts background `H' * vec(ksk)` off the critical path; online queries execute plain integer GEMM + vector add and return **only `b*` + `response_root` + `WorkerAttest` (`0 B` of `Y_q5`/`Z_wrap`)**, verified pre-decrypt via `SerializablePackingSketch` Torus Freivalds with automatic `/evidence/row` challenge fallback.
+  - **Wavefront `ksk` Pre-Staging & `b*`-Only Happy Path:** Pre-staging `ksk` starts background `H' * vec(ksk)` off the critical path; online queries execute the plain integer GEMM `Y = B_in * W mod q` plus a vector add and return **only `b*` + `y_root` + `WorkerAttest` (`0 B` of `Y`)**, verified pre-decrypt by the one-shot `DirectStreamSketch` (`b* = B_in W + H' ksk_b`, retired on its first failure). The signed receipt commits the worker to `y_root`; flat `PTJ1` (`Y_q5`) queries keep their `/evidence/row` and on-chain slashing path.
 - **Reusable Thin-Client Hint (`--mode tch1`):** `TCH1` split-pad masking (`Everyday80`: `D = 1536` for `Q5` / `D = 1216` for `Q4`; `Standard128`: `D = 2560`).
 
 ### 3-Tier Thin-Client Spectrum (`--client-tier`)
@@ -35,8 +35,8 @@ Both modes default to **`Everyday80`** (`--security 80`, `>= 80`-bit post-quantu
 | Tier | Flag | Client Weight Storage | Capabilities |
 |---|---|---|---|
 | **Tier L (Laptop)** | `--client-tier laptop --weights weights.ptq1` | Local read-only POSIX `mmap` | Derives verification sketches locally (`0` external bundle required) + local `ColumnWatcher` fallback. |
-| **Tier M (Mobile)** | `--client-tier mobile --sketch model.sketch [--spec-batch]` | **`0 B` raw trunk weights** (`DRGSKT01` bundle) | Persistent `DRGBIN01` `b*`-only streaming + optional local `EdgeSovereignHead` & constant-shape `SpecBatcher` (`T = 8`). |
-| **Tier P (Browser / Phone)** | `--client-tier browser --sketch model.sketch --watcher <URL>` | **`0 B` raw weights** (`DRGSKT01` bundle) | `b*`-only pre-decrypt verification; auto-challenges `/evidence/row` and delegates `(WorkerAttest, B[t], Y[t], ManifestProof)` to Bounty Watcher for on-chain `PTJ1` slashing. |
+| **Tier M (Mobile)** | `--client-tier mobile --sketch model.sketch [--spec-batch]` | **`0 B` raw trunk weights** (`DRGSKT02` bundle) | Persistent `DRGBIN01` `b*`-only streaming + optional local `EdgeSovereignHead` & constant-shape `SpecBatcher` (`T = 8`). |
+| **Tier P (Browser / Phone)** | `--client-tier browser --sketch model.sketch --watcher <URL>` | **`0 B` raw weights** (`DRGSKT02` bundle) | Direct-sketch pre-decrypt verification; a failed check signs no payment, reads no `sk`, and retires the sketch (the worker-signed `y_root` is the audit commitment). |
 
 Channels settling in `$DREGG` (`XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`) charge `0%` protocol fee (`100%` GPU worker payout, auto-compounding into the operator's bond vault when enabled); channels settling in SOL or other SPL tokens split `85%` worker / `15%` treasury.
 
@@ -82,7 +82,7 @@ CORE_PROGRAM_ID=<DEVNET_CORE_ID> COURT_PROGRAM_ID=<DEVNET_COURT_ID> \
 ## Node CLI Commands
 
 ```bash
-# Export a signed zero-weight DRGSKT01 verification bundle (single matrix or multi-matrix manifest)
+# Export a signed zero-weight DRGSKT02 verification bundle (single matrix or multi-matrix manifest)
 dreggference-node export-sketch --weights weights.ptq1 --dim-k 5120 --dim-n 128 \
   --model-id 1 --security 80 --sign-keypair registrar.json --out model.sketch
 
@@ -106,7 +106,7 @@ dreggference-node --rpc-url http://127.0.0.1:8899 --program-id <PROGRAM> query \
 ## Documentation
 
 - [docs/CHANNELS.md](docs/CHANNELS.md) — `DRGCHN01` state machine, single-PDA `ModelManifest` (`1..=512` matrices), `keygate` `TAG_SIGN_CHANNEL_STATE = 4` wire format, MMR/512-layer disputes, and rent recycling.
-- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Post-quantum masking, `b*`-only Torus Freivalds verify-before-decrypt (`ePrint 2026/3039`), zero-weight `DRGSKT01` bundles, zero-leakage watching, and `PTQ1_0` admissibility.
+- [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) — Post-quantum masking, direct-sketch verify-before-decrypt (`ePrint 2026/3039`), zero-weight `DRGSKT02` bundles, zero-leakage watching, and `PTQ1_0` admissibility.
 - [docs/CU_BENCHMARKS.md](docs/CU_BENCHMARKS.md) — Compiled SBF sizes, SHA-256 digests, and measured LiteSVM / localnet compute units (including single-PDA 401-matrix `ModelManifest` disputes at `K = 5120` & `K = 17408`).
 - [docs/VALIDATOR_SMOKE.md](docs/VALIDATOR_SMOKE.md) — Localnet validator deployment and live `DRGBIN01` + `--sketch` cheat-slashing walkthrough.
 - [docs/FORMAL_VERIFICATION.md](docs/FORMAL_VERIFICATION.md) — Lean 4 module inventory and verified invariants.

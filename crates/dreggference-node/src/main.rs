@@ -9,7 +9,8 @@ use std::process::ExitCode;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use dark_pouw::stream_reinspire::StreamParams;
+use dark_pouw::stream_reinspire::{DirectStreamSketch, StreamParams};
+use dark_pouw::xof::SeedSource;
 use dreggference_node::binwire::QueryBinReq;
 use dreggference_node::chain::{derive_ata, load_keypair_file, ChainClient, RpcChainClient};
 use dreggference_node::channel::{
@@ -22,8 +23,7 @@ use dreggference_node::http_node::{
 };
 use dreggference_node::inference::{
     ClientTier, MobileEdgeSpecRunner, ModelSketchBundle, Ptq1MatrixWorker, SecurityTier,
-    SerializablePackingSketch, StageSettledVerifier, StreamReinsPireClient, ThinClientHint,
-    PTJ1_K,
+    StageSettledVerifier, StreamReinsPireClient, ThinClientHint, PTJ1_K,
 };
 use dreggference_sdk::channel::{
     ix_force_close_finalize, ix_force_close_init, ix_open_channel, ChannelKeys, ChannelToken,
@@ -32,7 +32,7 @@ use dreggference_sdk::{
     dregg_mint_address, ix_bond_operator, ix_init_config, ix_register_model,
     token_2022_program_address,
 };
-use dreggference_wire::channel::{Channel, DisputedReceipt, ManifestProof, CHANNEL_DISC};
+use dreggference_wire::channel::{Channel, DisputedReceipt, CHANNEL_DISC};
 use dreggference_wire::protocol::{
     disc, InitConfigArgs, ModelRecord, OperatorBond, RegisterModelArgs, DEFAULT_SLASH_BPS,
     DEFAULT_TREASURY_BPS, NATIVE_SOL_MINT,
@@ -61,7 +61,7 @@ ON-CHAIN ADMIN & CHANNELS:
   status                 Inspect live ProtocolConfig, OperatorBonds, and DRGCHN01 channels
 
 OFF-CHAIN PREPARATION:
-  export-sketch          Export compact signed DRGSKT01 zero-weight client verification bundle
+  export-sketch          Export compact signed DRGSKT02 zero-weight client verification bundle
                          (--weights FILE --dim-k K --dim-n N | --matrix K:N:FILE ... --out model.sketch)
   prepare-matrix-hint WEIGHTS N FILE [--dim-k K] [--security 80|128] [--lwe-dim D]
                          Precompute reusable zero-weight TCH1 hint (Everyday80 D=1536 default)
@@ -885,7 +885,6 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
     let mut max_fee: u64 = 100_000;
     let mut close_nonce_hex: Option<String> = None;
     let mut allow_insecure = false;
-    let mut full_wire = false;
     let mut edge_head_vocab: Option<usize> = None;
     let mut spec_batch_enabled = false;
 
@@ -930,7 +929,6 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
             "--max-fee" => max_fee = p.take_val("--max-fee")?.parse().map_err(|e| format!("{e}"))?,
             "--close-nonce" => close_nonce_hex = Some(p.take_val("--close-nonce")?),
             "--allow-insecure-test-dim" => allow_insecure = true,
-            "--full-wire" => full_wire = true,
             "--spec-batch" => spec_batch_enabled = true,
             "--edge-head-vocab" => {
                 edge_head_vocab = Some(
@@ -1041,7 +1039,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
         StageSettledVerifier::precompute(matrix_idx as usize, worker_pk.to_bytes(), lw)
             .map_err(|e| e.to_string())?
     } else {
-        return Err("provide --sketch <DRGSKT01>, --settled-verifier <SSV1>, or --weights <PTQ1>".into());
+        return Err("provide --sketch <DRGSKT02>, --settled-verifier <SSV1>, or --weights <PTQ1>".into());
     };
 
     let input_bytes = match &input_path {
@@ -1070,25 +1068,11 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
 
     let mut final_output: Vec<i64> = Vec::new();
     let use_bin = transport == "bin";
-    let use_compact_b_star = !full_wire && mode == "stream";
 
     match mode.as_str() {
         "stream" => {
-            let (lp, mask, packing_sketch, manifest_proof) = if let Some(sm) = sketch_matrix {
-                let mp = if sketch_bundle.as_ref().is_some_and(|b| b.matrices.len() > 1) {
-                    Some(ManifestProof {
-                        entry: sm.entry,
-                        path: sm.manifest_path.clone(),
-                    })
-                } else {
-                    None
-                };
-                (
-                    sm.layer_params,
-                    sm.mask_public.clone(),
-                    sm.packing_sketch.clone(),
-                    mp,
-                )
+            let (lp, mask, local_sketch) = if let Some(sm) = sketch_matrix {
+                (sm.sketch.layer, sm.mask_public.clone(), None)
             } else {
                 let sp_wire = worker_client
                     .stream_params_for_matrix(matrix_idx)
@@ -1098,10 +1082,17 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                     .map_err(|e| e.to_string())?;
                 let lw = local_worker
                     .as_ref()
-                    .ok_or("provide --sketch <DRGSKT01> (0 B weights) or --weights <PTQ1> (Tier L)")?;
+                    .ok_or("provide --sketch <DRGSKT02> (0 B weights) or --weights <PTQ1> (Tier L)")?;
                 let iw = lw.to_int_weight("stream-layer").map_err(|e| e.to_string())?;
-                let ps = SerializablePackingSketch::build(&lp, &iw).map_err(|e| e.to_string())?;
-                (lp, mask, ps, None)
+                let sketch = DirectStreamSketch::build(&lp, &iw, &SeedSource::OsEntropy)
+                    .map_err(|e| format!("{e:?}"))?;
+                (lp, mask, Some(sketch))
+            };
+            // One sketch serves every prompt of this run and retires on its first failed check.
+            let sketch: &DirectStreamSketch = match (&local_sketch, sketch_matrix) {
+                (Some(s), _) => s,
+                (None, Some(sm)) => &sm.sketch.sketch,
+                (None, None) => unreachable!("a sketch is built or loaded above"),
             };
 
             let amp = lp.x_abs_max().min(127) as i8;
@@ -1123,11 +1114,11 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                         .upload_ksk(&sid, client.upload())
                         .map_err(|e| e.to_string())?;
                 }
-                let (b_i40, _q, _pending) =
+                let (query, _q, pending) =
                     client.encrypt(&lp, &clamped_x).map_err(|e| e.to_string())?;
 
-                let (attested, b_star, wire_bytes, y_z_wire_bytes) = if use_bin && use_compact_b_star {
-                    let (att, bs, wb) = worker_client
+                let (attested, resp, wire_bytes) = if use_bin {
+                    worker_client
                         .query_compact_bin(
                             matrix_idx as u16,
                             &QueryBinReq {
@@ -1138,30 +1129,10 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                                 fee: info.fee_per_prompt,
                                 m_rows: m_rows as u32,
                                 session_id: Some(sid),
-                                b_i40: b_i40.clone(),
+                                query: query.clone(),
                             },
                         )
-                        .map_err(|e| e.to_string())?;
-                    (att, bs, wb, 0usize)
-                } else if use_bin {
-                    let (att, bs_opt, wb) = worker_client
-                        .query_full_bin(
-                            matrix_idx as u16,
-                            &QueryBinReq {
-                                channel: channel_pk.to_bytes(),
-                                user: user_pk,
-                                deposit_cap: cap,
-                                seq,
-                                fee: info.fee_per_prompt,
-                                m_rows: m_rows as u32,
-                                session_id: Some(sid),
-                                b_i40: b_i40.clone(),
-                            },
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let bs = bs_opt.ok_or("worker did not return b_star")?;
-                    let yz = att.y_q5.len() * 5 + att.z_wrap.len() * 8;
-                    (att, bs, wb, yz)
+                        .map_err(|e| e.to_string())?
                 } else {
                     let qresp = worker_client
                         .query(&QueryRequest {
@@ -1171,106 +1142,42 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                             seq,
                             fee: info.fee_per_prompt,
                             m_rows: m_rows as u32,
-                            b_i40_b64: BASE64.encode(&b_i40),
+                            query_b64: BASE64.encode(&query),
                             session_id: Some(sid),
                             matrix_idx,
-                            compact: use_compact_b_star,
                         })
                         .map_err(|e| e.to_string())?;
-                    let yz = qresp.y_q5_b64.len() + qresp.z_wrap_b64.len();
                     let wb = serde_json::to_vec(&qresp).map(|v| v.len()).unwrap_or(0);
-                    let (att, bs_opt) = qresp.to_attested().map_err(|e| e.to_string())?;
-                    let bs = bs_opt.ok_or("worker did not return StreamReinsPIRe b_star")?;
-                    (att, bs, wb, yz)
+                    let (att, stream) = qresp.to_attested().map_err(|e| e.to_string())?;
+                    let resp = stream.ok_or("worker did not return a StreamReinsPIRe response")?;
+                    (att, resp, wb)
                 };
 
                 // 1. Pre-decrypt check + channel accounting strictly BEFORE decrypting & BEFORE signing!
-                let (ack, clear) = if use_compact_b_star {
-                    let ack = match user_ch.accept_b_star_only(
-                        &b_i40,
-                        &lp,
-                        &mask,
-                        &packing_sketch,
-                        client.upload(),
-                        &attested,
-                        &b_star,
-                    ) {
-                        Ok(a) => a,
-                        Err(ChannelSessionError::CompactCheckFailed { row }) => {
-                            // 0 sk reads, 0 payment signed! Pull (Y_q5, Z_wrap) via /evidence/row & delegate to Watcher!
-                            eprintln!(
-                                "ALERT: b*-only pre-decrypt check REJECTED row={row} seq={seq} (0 sk reads, 0 payment signed!) -> challenging /evidence/row..."
-                            );
-                            let (ev_y, ev_z) = if use_bin {
-                                let er = worker_client
-                                    .evidence_row_bin(channel_pk.as_array(), seq, row)
-                                    .map_err(|e| format!("challenge /evidence/row failed: {e}"))?;
-                                (er.y_q5, er.z_wrap)
-                            } else {
-                                let er = worker_client
-                                    .evidence_row_http(channel_pk.as_array(), seq, row)
-                                    .map_err(|e| format!("challenge /evidence/row failed: {e}"))?;
-                                er.decode_vecs().map_err(|e| e.to_string())?
-                            };
-                            let mut full_att = attested.clone();
-                            full_att.y_q5 = ev_y;
-                            full_att.z_wrap = ev_z;
-                            match user_ch.accept(&b_i40, &verifier, &full_att) {
-                                Err(ChannelSessionError::Unsettled(mut ev)) => {
-                                    ev.manifest = manifest_proof.clone();
-                                    return handle_unsettled_evidence(
-                                        watcher_url.as_deref(),
-                                        &worker_pk,
-                                        &ev,
-                                        local_worker.as_ref(),
-                                    );
-                                }
-                                Ok(_) => {
-                                    return Err(format!(
-                                        "worker forged b* packing on seq={seq} (0 sk reads, 0 payment signed)"
-                                    ));
-                                }
-                                Err(e) => {
-                                    return Err(format!(
-                                        "worker returned inconsistent /evidence/row on seq={seq}: {e} (0 sk reads, 0 payment)"
-                                    ));
-                                }
-                            }
-                        }
-                        Err(e) => return Err(format!("prompt {seq} rejected before decrypt: {e}")),
-                    };
-                    let clear = client
-                        .verify_b_star_only_and_decrypt(&lp, &mask, &packing_sketch, &b_i40, &b_star)
-                        .map_err(|e| format!("StreamReinsPIRe b*-only reject: {e}"))?;
-                    (ack, clear)
-                } else {
-                    let ack = match user_ch.accept(&b_i40, &verifier, &attested) {
-                        Ok(a) => a,
-                        Err(ChannelSessionError::Unsettled(mut ev)) => {
-                            ev.manifest = manifest_proof.clone();
-                            return handle_unsettled_evidence(
-                                watcher_url.as_deref(),
-                                &worker_pk,
-                                &ev,
-                                local_worker.as_ref(),
-                            );
-                        }
-                        Err(e) => return Err(format!("prompt {seq} rejected before decrypt: {e}")),
-                    };
-                    let clear = client
-                        .verify_and_decrypt_with_sketch(
-                            &lp,
-                            &mask,
-                            &packing_sketch,
-                            &verifier,
-                            &b_i40,
-                            &attested.y_q5,
-                            &attested.z_wrap,
-                            &b_star,
-                        )
-                        .map_err(|e| format!("StreamReinsPIRe pre-decrypt rejection: {e}"))?;
-                    (ack, clear)
+                let ack = match user_ch.accept_stream(
+                    &pending,
+                    &query,
+                    &lp,
+                    &mask,
+                    sketch,
+                    client.upload(),
+                    &attested,
+                    &resp,
+                ) {
+                    Ok(a) => a,
+                    Err(ChannelSessionError::CompactCheckFailed { row }) => {
+                        return Err(format!(
+                            "ALERT: direct check REJECTED row={row} seq={seq} (0 sk reads, 0 payment signed, sketch retired); \
+                             the worker-signed receipt commits to y_root={}",
+                            hex_of(&resp.y_root)
+                        ));
+                    }
+                    Err(e) => return Err(format!("prompt {seq} rejected before decrypt: {e}")),
                 };
+                // 2. Both public relations hold: decrypt (consumes `pending`).
+                let clear = client
+                    .verify_and_decrypt(pending, &lp, &resp, &mask, sketch)
+                    .map_err(|e| format!("StreamReinsPIRe reject: {e}"))?;
 
                 // 3. Deliver signed ChannelState Acknowledgement to worker over persistent connection.
                 let cosigned = if use_bin {
@@ -1283,7 +1190,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                         .map_err(|e| e.to_string())?
                 };
                 println!(
-                    "query OK [{}/{}] | tier={} transport={} mode=StreamReinsPIRe({}) seq={} cum_fee={} downlink={}B y_z={}B tcp_conns={} sk_reads={}",
+                    "query OK [{}/{}] | tier={} transport={} mode=StreamReinsPIRe({}) seq={} cum_fee={} downlink={}B tcp_conns={} sk_reads={}",
                     p_idx + 1,
                     prompts,
                     client_tier.name(),
@@ -1292,7 +1199,6 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                     cosigned.state.seq,
                     cosigned.state.cum_fee,
                     wire_bytes,
-                    y_z_wire_bytes,
                     worker_client.tcp_connections_opened(),
                     client.sk_reads(),
                 );
@@ -1361,7 +1267,7 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                                 fee: info.fee_per_prompt,
                                 m_rows: m_rows as u32,
                                 session_id: None,
-                                b_i40: masked.public_b_i40.clone(),
+                                query: masked.public_b_i40.clone(),
                             },
                         )
                         .map_err(|e| e.to_string())?
@@ -1375,10 +1281,9 @@ fn cmd_query(rpc_url: String, _program_id: Address, p: &mut ArgParser) -> Result
                             seq,
                             fee: info.fee_per_prompt,
                             m_rows: m_rows as u32,
-                            b_i40_b64: BASE64.encode(&masked.public_b_i40),
+                            query_b64: BASE64.encode(&masked.public_b_i40),
                             session_id: None,
                             matrix_idx,
-                            compact: false,
                         })
                         .map_err(|e| e.to_string())?
                         .to_attested()

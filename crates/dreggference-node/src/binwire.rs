@@ -4,18 +4,17 @@
 //! Eliminates Base64/JSON serialization overhead across 256–401 layer calls per session and
 //! powers:
 //! - Exact 54-bit packed `KskUpload` pre-staging (`54.0 KiB` `Everyday80`, `108.0 KiB` `Standard128`),
-//! - `b*`-only compact happy-path downlink (`OP_QUERY_COMPACT`: `0 B` of `Y_q5` and `0 B` of `Z_wrap`!),
-//! - Zero-overhead `/evidence/row` challenge fallback (`OP_EVIDENCE_ROW`) if pre-decrypt check rejects,
+//! - `b*` + `y_root` stream downlink (`OP_QUERY_COMPACT`: `0 B` of `Y`),
+//! - `/evidence/row` for `PTJ1` (`Y_q5`) challenges (`OP_EVIDENCE_ROW`),
 //! - Works identically over raw persistent `TCP_NODELAY` `DRGBIN01` sockets AND HTTP/1.1 `Keep-Alive`
 //!   `POST /bin` (`Content-Type: application/octet-stream`).
 
 use std::io::{Read, Write};
 
-use dark_pouw::stream_reinspire::KskUpload;
+use dark_pouw::stream_reinspire::{pack_bits, unpack_bits, KskUpload, StreamResponse, Q_STREAM};
 use dreggference_wire::channel::{ChannelState, Projection};
 
 use crate::channel::{Acknowledgement, AttestedResponse, BatchAttest, CoSigned};
-use crate::inference::{pack_u54, unpack_u54};
 use crate::NodeError;
 
 pub const DRGBIN_MAGIC: [u8; 8] = *b"DRGBIN01";
@@ -183,6 +182,13 @@ fn read_u64(s: &mut &[u8]) -> Result<u64, NodeError> {
 fn read_i64(s: &mut &[u8]) -> Result<i64, NodeError> {
     Ok(i64::from_le_bytes(take(s, 8)?.try_into().unwrap()))
 }
+/// `count` canonical residues mod `Q_STREAM` from their exact 54-bit packing.
+fn unpack_q54(src: &[u8], count: usize) -> Result<Vec<u64>, NodeError> {
+    unpack_bits(src, 54, count)
+        .filter(|v| v.iter().all(|&x| x < Q_STREAM))
+        .ok_or_else(|| NodeError::Serialization("non-canonical 54-bit residues".into()))
+}
+
 fn read_arr<const N: usize>(s: &mut &[u8]) -> Result<[u8; N], NodeError> {
     Ok(take(s, N)?.try_into().unwrap())
 }
@@ -212,7 +218,7 @@ impl StageKskBin {
                 flat.extend_from_slice(poly);
             }
         }
-        let packed = pack_u54(&flat)?;
+        let packed = pack_bits(&flat, 54);
         let mut out = Vec::with_capacity(2 + sid.len() + 2 + 1 + 4 + packed.len());
         out.extend_from_slice(&(sid.len() as u16).to_le_bytes());
         out.extend_from_slice(sid);
@@ -238,7 +244,7 @@ impl StageKskBin {
             .checked_mul(ell)
             .and_then(|v| v.checked_mul(ring_n))
             .ok_or_else(|| NodeError::Serialization("KSK count overflow".into()))?;
-        let flat = unpack_u54(src, count)?;
+        let flat = unpack_q54(src, count)?;
         let mut uploads = Vec::with_capacity(rows);
         let mut idx = 0usize;
         for _ in 0..rows {
@@ -264,13 +270,14 @@ pub struct QueryBinReq {
     pub fee: u64,
     pub m_rows: u32,
     pub session_id: Option<String>,
-    pub b_i40: Vec<u8>,
+    /// With a `session_id`: the 54-bit packed stream query. Without: `PTJ1` signed-`i40` rows.
+    pub query: Vec<u8>,
 }
 
 impl QueryBinReq {
     pub fn encode(&self) -> Vec<u8> {
         let sid = self.session_id.as_deref().unwrap_or("").as_bytes();
-        let mut out = Vec::with_capacity(32 + 32 + 8 * 3 + 4 + 2 + sid.len() + 4 + self.b_i40.len());
+        let mut out = Vec::with_capacity(32 + 32 + 8 * 3 + 4 + 2 + sid.len() + 4 + self.query.len());
         out.extend_from_slice(&self.channel);
         out.extend_from_slice(&self.user);
         out.extend_from_slice(&self.deposit_cap.to_le_bytes());
@@ -279,8 +286,8 @@ impl QueryBinReq {
         out.extend_from_slice(&self.m_rows.to_le_bytes());
         out.extend_from_slice(&(sid.len() as u16).to_le_bytes());
         out.extend_from_slice(sid);
-        out.extend_from_slice(&(self.b_i40.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.b_i40);
+        out.extend_from_slice(&(self.query.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.query);
         out
     }
 
@@ -302,7 +309,7 @@ impl QueryBinReq {
             )
         };
         let b_len = read_u32(&mut src)? as usize;
-        let b_i40 = take(&mut src, b_len)?.to_vec();
+        let query = take(&mut src, b_len)?.to_vec();
         if !src.is_empty() {
             return Err(NodeError::Serialization("trailing bytes in QueryBinReq".into()));
         }
@@ -314,46 +321,41 @@ impl QueryBinReq {
             fee,
             m_rows,
             session_id,
-            b_i40,
+            query,
         })
     }
 }
 
-/// **`b*`-Only Compact Query Response (`0 B` of `Y_q5`, `0 B` of `Z_wrap`, exact 54-bit `b*`!)**.
+/// **Stream query response**: the attested receipt, then `b*` at 54 bits per coefficient and the
+/// `32`-byte `y_root` (`0 B` of `Y`).
 pub struct QueryCompactBinResp {
     pub attested: AttestedResponse,
-    pub b_star: Vec<u64>,
+    pub resp: StreamResponse,
 }
 
 impl QueryCompactBinResp {
-    pub fn encode(attested: &AttestedResponse, b_star: &[u64]) -> Result<Vec<u8>, NodeError> {
-        let packed = pack_u54(b_star)?;
-        let mut out = Vec::with_capacity(196 + 4 + packed.len());
+    pub fn encode(attested: &AttestedResponse, resp: &StreamResponse) -> Vec<u8> {
+        let mut out = Vec::with_capacity(196 + resp.wire_bytes());
         write_attested_header(&mut out, attested);
-        out.extend_from_slice(&(b_star.len() as u32).to_le_bytes());
-        out.extend_from_slice(&packed);
-        Ok(out)
+        out.extend_from_slice(&resp.to_bytes());
+        out
     }
 
     pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
         let attested = read_attested_header(&mut src)?;
-        let count = read_u32(&mut src)? as usize;
-        let b_star = unpack_u54(src, count)?;
-        Ok(Self { attested, b_star })
+        let resp = StreamResponse::from_bytes(src)
+            .ok_or_else(|| NodeError::Serialization("malformed StreamResponse".into()))?;
+        Ok(Self { attested, resp })
     }
 }
 
-/// Full binary query response (`Y_q5` at 5 B/elem + `Z_wrap` at 8 B/elem + optional 54-bit `b*`).
+/// Full binary `PTJ1` query response (`Y_q5` at 5 B/elem + `Z_wrap` at 8 B/elem).
 pub struct QueryFullBinResp {
     pub attested: AttestedResponse,
-    pub b_star: Option<Vec<u64>>,
 }
 
 impl QueryFullBinResp {
-    pub fn encode(
-        attested: &AttestedResponse,
-        b_star: Option<&[u64]>,
-    ) -> Result<Vec<u8>, NodeError> {
+    pub fn encode(attested: &AttestedResponse) -> Vec<u8> {
         let mut out = Vec::with_capacity(196 + 8 + attested.y_q5.len() * 13);
         write_attested_header(&mut out, attested);
         out.extend_from_slice(&(attested.y_q5.len() as u32).to_le_bytes());
@@ -364,14 +366,7 @@ impl QueryFullBinResp {
         for &z in &attested.z_wrap {
             out.extend_from_slice(&z.to_le_bytes());
         }
-        if let Some(bs) = b_star {
-            out.push(1);
-            out.extend_from_slice(&(bs.len() as u32).to_le_bytes());
-            out.extend_from_slice(&pack_u54(bs)?);
-        } else {
-            out.push(0);
-        }
-        Ok(out)
+        out
     }
 
     pub fn decode(mut src: &[u8]) -> Result<Self, NodeError> {
@@ -389,22 +384,12 @@ impl QueryFullBinResp {
         for _ in 0..z_len {
             z_wrap.push(read_i64(&mut src)?);
         }
+        if !src.is_empty() {
+            return Err(NodeError::Serialization("trailing bytes in QueryFullBinResp".into()));
+        }
         attested.y_q5 = y_q5;
         attested.z_wrap = z_wrap;
-        let b_star = match read_u8(&mut src)? {
-            0 => {
-                if !src.is_empty() {
-                    return Err(NodeError::Serialization("trailing bytes in QueryFullBinResp".into()));
-                }
-                None
-            }
-            1 => {
-                let count = read_u32(&mut src)? as usize;
-                Some(unpack_u54(src, count)?)
-            }
-            _ => return Err(NodeError::Serialization("invalid b_star flag".into())),
-        };
-        Ok(Self { attested, b_star })
+        Ok(Self { attested })
     }
 }
 

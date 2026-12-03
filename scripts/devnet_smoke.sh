@@ -269,7 +269,7 @@ echo "[devnet] Initializing ProtocolConfig & OperatorRegistry PDAs..."
     --min-bond 1000000000 \
     --max-bond-cap 100000000000
 
-echo "[devnet] Preparing 2-layer Bonsai-27B PTQ1_0 ModelManifest (2 x 5120x128) & exporting signed DRGSKT01 sketch..."
+echo "[devnet] Preparing 2-layer Bonsai-27B PTQ1_0 ModelManifest (2 x 5120x128) & exporting signed DRGSKT02 sketch..."
 source "${ROOT_DIR}/scripts/bonsai-demo.sh"
 prepare_demo_matrix
 LAYER0_WEIGHTS="${MATRIX_WEIGHTS}"

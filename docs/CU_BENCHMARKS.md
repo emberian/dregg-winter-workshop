@@ -37,8 +37,8 @@ Both programs are deployed as standard `BPFLoaderUpgradeab1e` programs (`100%` r
 | Artifact / Flow | Measured Size | Notes |
 |---|---:|---|
 | `DRGBIN01` `StageKsk` (`Everyday80` / `Standard128`) | `54.0 KiB` / `108.0 KiB` | Exact 54-bit packed `KskUpload`, triggers background wavefront `H' * vec(ksk)` |
-| `DRGBIN01` `QueryCompact` (`b*`-only happy path, `N = 128`, `n = 2048`) | `14,036 B` | `0 B` of `Y_q5` and `0 B` of `Z_wrap`; `1` persistent TCP socket across all session frames |
-| `DRGSKT01` signed zero-weight sketch bundle (`5120 x 128`, `Everyday80`) | `1,289,747 B` | Contains `ModelManifest`, `StreamMaskPublic`, `SerializablePackingSketch`, and compact `StageSettledVerifier` (`0 B` raw weights on Tier M / Tier P clients) |
+| `DRGBIN01` `QueryCompact` (stream happy path, `N = 128`, `n = 2048`) | `14,036 B` measured on `hfhss` `7cec26f` (padded `b*`); about `1.1 KB` since `bf148c6` sends only the live columns and the `y_root` | `0 B` of `Y`; `1` persistent TCP socket across all session frames |
+| `DRGSKT02` signed zero-weight sketch bundle (`5120 x 128`, `Everyday80`) | size printed by `export-sketch` | Contains `ModelManifest`, `StreamMaskPublic`, a `SketchBundle` (layer record and `DirectStreamSketch`), and compact `StageSettledVerifier` (`0 B` raw weights on Tier M / Tier P clients) |
 
 ## Reproducing Benchmarks
 
