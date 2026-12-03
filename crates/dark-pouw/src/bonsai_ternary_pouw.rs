@@ -307,7 +307,7 @@ impl IntWeight {
     }
 
     /// A registered integer matrix with unit column scales.
-    pub(crate) fn from_integers(k: usize, n: usize, w: Vec<i8>) -> Option<Self> {
+    pub fn from_integers(k: usize, n: usize, w: Vec<i8>) -> Option<Self> {
         if n == 0 || k == 0 || k.checked_mul(n) != Some(w.len()) { return None; }
         let mut out = Self {
             name: "registered".into(), k, n, w, col_scale: vec![1.0; n], lq: 1,
