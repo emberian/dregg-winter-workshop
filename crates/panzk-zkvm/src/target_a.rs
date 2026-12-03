@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::bundle::{BundleError, CompiledZkvmProgram, HashKind, ProgramStatement, ProgramWitness};
 use crate::program::{MAGIC, VAR_RESULT};
 use crate::{Message, SliceError, Statement, System};
 
@@ -23,7 +24,14 @@ pub enum TargetAError {
     RunFailed { status: Option<i32>, stderr: String },
     ParseOutput(String),
     TargetB(SliceError),
+    Bundle(BundleError),
     Mismatch(String),
+}
+
+impl From<BundleError> for TargetAError {
+    fn from(e: BundleError) -> Self {
+        Self::Bundle(e)
+    }
 }
 
 impl From<std::io::Error> for TargetAError {
@@ -964,6 +972,379 @@ impl TargetACompiler {
         let src = merkle_verify_pancake_source(depth);
         self.compile_generic(&format!("merkle_d{depth}"), &src, cells, cells, 0, 4, true, work_dir)
     }
+
+    /// Compile any Lean-emitted `ProgramBundle` (`.pnk` + `WiringSpec`) via `cake --pancake` + C99
+    /// harness with automatic `ffisha256` and/or `ffiblake3` shims, exposing all `cells_used` final
+    /// RAM words for bit-exact Target A <-> Target B memory parity checks.
+    pub fn compile_bundle(
+        &self,
+        prog: &CompiledZkvmProgram,
+        pnk_src: &str,
+        work_dir: &Path,
+    ) -> Result<GenericTargetABinary, TargetAError> {
+        let sp = prog.spec();
+        let with_sha256 = sp.hash_calls.iter().any(|hc| matches!(hc.kind, HashKind::Sha256 { .. }));
+        let with_blake3 = sp.hash_calls.iter().any(|hc| matches!(hc.kind, HashKind::Blake3 { .. }));
+        let arg_words = sp.pub_inputs.len() + sp.sec_inputs.len();
+        let res_cell = sp.cells_used + arg_words;
+        let cli_args = sp.input_cells + arg_words;
+
+        fs::create_dir_all(work_dir)?;
+        let name = &sp.name;
+        let pnk_path = work_dir.join(format!("{name}.pnk"));
+        let asm_path = work_dir.join(format!("{name}.S"));
+        let c_path = work_dir.join(format!("{name}_harness.c"));
+        let bin_path = work_dir.join(name);
+
+        let c_src = c_bundle_heap_harness(
+            sp.input_cells,
+            sp.cells_used,
+            arg_words,
+            res_cell,
+            with_sha256,
+            with_blake3,
+        );
+        fs::write(&pnk_path, pnk_src)?;
+        fs::write(&c_path, &c_src)?;
+
+        let t0 = Instant::now();
+        let pnk_file = fs::File::open(&pnk_path)?;
+        let cake_out = Command::new(&self.cake_bin)
+            .arg("--pancake")
+            .arg(format!("--target={}", self.target))
+            .stdin(pnk_file)
+            .output()?;
+        if !cake_out.status.success() {
+            return Err(TargetAError::CakeFailed {
+                status: cake_out.status.code(),
+                stderr: String::from_utf8_lossy(&cake_out.stderr).into_owned(),
+            });
+        }
+        let cake_time = t0.elapsed();
+        let asm_lines = cake_out.stdout.iter().filter(|&&b| b == b'\n').count();
+        fs::write(&asm_path, &cake_out.stdout)?;
+
+        let t1 = Instant::now();
+        let cc_out = Command::new(&self.cc_bin)
+            .args(["-O2", "-no-pie", "-o"])
+            .arg(&bin_path)
+            .arg(&asm_path)
+            .arg(&c_path)
+            .output()?;
+        if !cc_out.status.success() {
+            return Err(TargetAError::CcFailed {
+                status: cc_out.status.code(),
+                stderr: String::from_utf8_lossy(&cc_out.stderr).into_owned(),
+            });
+        }
+        let link_time = t1.elapsed();
+        let binary_bytes = fs::metadata(&bin_path)?.len();
+        Ok(GenericTargetABinary {
+            name: name.to_owned(),
+            bin_path,
+            asm_path,
+            asm_lines,
+            binary_bytes,
+            cake_time,
+            link_time,
+            in_cells: cli_args,
+            out_words: sp.cells_used,
+        })
+    }
+}
+
+fn c_bundle_heap_harness(
+    input_cells: usize,
+    cells_used: usize,
+    arg_words: usize,
+    res_cell: usize,
+    with_sha256: bool,
+    with_blake3: bool,
+) -> String {
+    let sha_block = if with_sha256 {
+        r#"static const uint32_t SHA_K[64] = {
+  0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+  0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+  0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+  0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+  0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+  0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+  0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+  0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+static inline uint32_t rotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+static void sha256_compute(const uint8_t *msg, size_t len, uint8_t out[32]) {
+  uint32_t h[8] = {
+    0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+    0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+  };
+  size_t padded_len = ((len + 9 + 63) / 64) * 64;
+  uint8_t *buf = (uint8_t *)calloc(padded_len, 1);
+  if (!buf) exit(97);
+  memcpy(buf, msg, len);
+  buf[len] = 0x80;
+  uint64_t bit_len = (uint64_t)len * 8;
+  for (int i = 0; i < 8; i++) buf[padded_len - 1 - i] = (uint8_t)(bit_len >> (8 * i));
+  for (size_t off = 0; off < padded_len; off += 64) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+      w[i] = ((uint32_t)buf[off + 4*i] << 24) | ((uint32_t)buf[off + 4*i + 1] << 16) |
+             ((uint32_t)buf[off + 4*i + 2] << 8) | (uint32_t)buf[off + 4*i + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+      uint32_t s0 = rotr32(w[i-15], 7) ^ rotr32(w[i-15], 18) ^ (w[i-15] >> 3);
+      uint32_t s1 = rotr32(w[i-2], 17) ^ rotr32(w[i-2], 19) ^ (w[i-2] >> 10);
+      w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+    for (int i = 0; i < 64; i++) {
+      uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+      uint32_t ch = (e & f) ^ ((~e) & g);
+      uint32_t t1 = hh + S1 + ch + SHA_K[i] + w[i];
+      uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = S0 + maj;
+      hh = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+  }
+  free(buf);
+  for (int i = 0; i < 8; i++) {
+    out[4*i]   = (uint8_t)(h[i] >> 24);
+    out[4*i+1] = (uint8_t)(h[i] >> 16);
+    out[4*i+2] = (uint8_t)(h[i] >> 8);
+    out[4*i+3] = (uint8_t)(h[i]);
+  }
+}
+void ffisha256(unsigned char *c, long clen, unsigned char *a, long alen) {
+  if (clen < 0 || alen < 32) exit(99);
+  sha256_compute(c, (size_t)clen, a);
+}
+"#
+    } else {
+        ""
+    };
+    let blake3_block = if with_blake3 {
+        r#"static const uint32_t B3_IV[8] = {
+  0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+  0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u
+};
+static const uint8_t B3_PERM[16] = {2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8};
+static inline uint32_t b3_rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+static void b3_g(uint32_t s[16], int a, int b, int c, int d, uint32_t mx, uint32_t my) {
+  s[a] = s[a] + s[b] + mx;
+  s[d] = b3_rotr(s[d] ^ s[a], 16);
+  s[c] = s[c] + s[d];
+  s[b] = b3_rotr(s[b] ^ s[c], 12);
+  s[a] = s[a] + s[b] + my;
+  s[d] = b3_rotr(s[d] ^ s[a], 8);
+  s[c] = s[c] + s[d];
+  s[b] = b3_rotr(s[b] ^ s[c], 7);
+}
+static void b3_round(uint32_t s[16], const uint32_t m[16]) {
+  b3_g(s,0,4,8,12,m[0],m[1]);   b3_g(s,1,5,9,13,m[2],m[3]);
+  b3_g(s,2,6,10,14,m[4],m[5]);  b3_g(s,3,7,11,15,m[6],m[7]);
+  b3_g(s,0,5,10,15,m[8],m[9]);  b3_g(s,1,6,11,12,m[10],m[11]);
+  b3_g(s,2,7,8,13,m[12],m[13]); b3_g(s,3,4,9,14,m[14],m[15]);
+}
+static void blake3_compute(const uint8_t *msg, size_t len, uint8_t out[32]) {
+  if (len > 1024) exit(98);
+  uint32_t cv[8];
+  memcpy(cv, B3_IV, sizeof(cv));
+  size_t nblocks = (len == 0) ? 1 : (len + 63) / 64;
+  for (size_t b = 0; b < nblocks; b++) {
+    uint8_t blk[64];
+    memset(blk, 0, 64);
+    size_t start = b * 64;
+    size_t blen = (len > start) ? ((len - start > 64) ? 64 : (len - start)) : 0;
+    if (blen > 0) memcpy(blk, msg + start, blen);
+    uint32_t m[16];
+    for (int i = 0; i < 16; i++) {
+      m[i] = ((uint32_t)blk[4*i]) | ((uint32_t)blk[4*i+1] << 8) |
+             ((uint32_t)blk[4*i+2] << 16) | ((uint32_t)blk[4*i+3] << 24);
+    }
+    uint32_t flags = 0;
+    if (b == 0) flags |= 1u;
+    if (b + 1 == nblocks) flags |= 2u | 8u;
+    uint32_t s[16] = {
+      cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+      B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3], 0u, 0u, (uint32_t)blen, flags
+    };
+    for (int r = 0; r < 7; r++) {
+      b3_round(s, m);
+      if (r < 6) {
+        uint32_t nm[16];
+        for (int i = 0; i < 16; i++) nm[i] = m[B3_PERM[i]];
+        memcpy(m, nm, sizeof(m));
+      }
+    }
+    for (int i = 0; i < 8; i++) cv[i] = s[i] ^ s[i + 8];
+  }
+  for (int i = 0; i < 8; i++) {
+    out[4*i]   = (uint8_t)(cv[i]);
+    out[4*i+1] = (uint8_t)(cv[i] >> 8);
+    out[4*i+2] = (uint8_t)(cv[i] >> 16);
+    out[4*i+3] = (uint8_t)(cv[i] >> 24);
+  }
+}
+void ffiblake3(unsigned char *c, long clen, unsigned char *a, long alen) {
+  if (clen < 0 || alen < 32) exit(99);
+  blake3_compute(c, (size_t)clen, a);
+}
+"#
+    } else {
+        ""
+    };
+    let cli_args = input_cells + arg_words;
+    format!(
+        r#"#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void cml_main(void);
+extern void *cml_heap;
+extern void *cml_stack;
+extern void *cml_stackend;
+
+{sha_block}
+{blake3_block}
+
+static uint64_t *g_heap = NULL;
+void cml_clear(void) {{}}
+void cml_exit(int arg) {{
+  printf("result=0x%016lx", (unsigned long)g_heap[{res_cell}]);
+  for (size_t i = 0; i < {cells_used}; i++) {{
+    printf(" out%zu=0x%016lx", i, (unsigned long)g_heap[i]);
+  }}
+  printf("\n");
+  fflush(stdout);
+  exit(arg);
+}}
+
+int main(int argc, char **argv) {{
+  if (argc != 1 + {cli_args}) {{
+    fprintf(stderr, "expected {cli_args} hex u64 args, got %d\n", argc - 1);
+    return 2;
+  }}
+  size_t heap_sz = 1024 * 1024;
+  size_t stack_sz = 1024 * 1024;
+  uint8_t *mem = (uint8_t *)aligned_alloc(4096, heap_sz + stack_sz);
+  if (!mem) return 3;
+  memset(mem, 0, heap_sz + stack_sz);
+  g_heap = (uint64_t *)mem;
+  for (size_t i = 0; i < {input_cells}; i++) {{
+    g_heap[i] = strtoull(argv[1 + i], NULL, 16);
+  }}
+  for (size_t i = 0; i < {arg_words}; i++) {{
+    g_heap[{cells_used} + i] = strtoull(argv[1 + {input_cells} + i], NULL, 16);
+  }}
+  g_heap[{res_cell}] = 0xffffffffffffffffULL;
+  cml_heap = mem;
+  cml_stack = mem + heap_sz;
+  cml_stackend = mem + heap_sz + stack_sz;
+  cml_main();
+  return 0;
+}}
+"#
+    )
+}
+
+/// Report from bit-exact dual-target verification (`Target A` CakeML ELF ↔ `Target B` general
+/// Lean-emitted `CompiledZkvmProgram` hiding ZK spine).
+#[derive(Clone, Debug)]
+pub struct BundleDualTargetReport {
+    pub name: String,
+    pub target_a_result: u64,
+    pub target_b_result: u64,
+    pub final_mem_words: Vec<u64>,
+    pub proof_bytes: Option<usize>,
+    pub target_a_exec: Duration,
+    pub target_b_eval: Duration,
+    pub target_b_prove: Option<Duration>,
+    pub target_b_verify: Option<Duration>,
+}
+
+/// Run BOTH native CakeML Target A (`bin`) AND general Target B (`prog`) on `(stmt, wit)`:
+/// verifies bit-exact `result_word` AND bit-exact final RAM words `0..cells_used`, then proves +
+/// verifies Target B whenever accepted (or confirms `BundleError::WitnessMismatch` whenever rejected).
+pub fn verify_bundle_dual_target(
+    prog: &CompiledZkvmProgram,
+    bin: &GenericTargetABinary,
+    stmt: &ProgramStatement,
+    wit: &ProgramWitness,
+    seed: [u8; 32],
+) -> Result<BundleDualTargetReport, TargetAError> {
+    let sp = prog.spec();
+    let mut cli_words = Vec::with_capacity(sp.input_cells + sp.pub_inputs.len() + sp.sec_inputs.len());
+    cli_words.extend_from_slice(&wit.init_mem);
+    cli_words.extend_from_slice(&stmt.pub_inputs);
+    cli_words.extend_from_slice(&wit.sec_inputs);
+    let a = bin.run(&cli_words)?;
+
+    let t_eval = Instant::now();
+    let exec = prog.evaluate(stmt, wit)?;
+    let target_b_eval = t_eval.elapsed();
+
+    if a.result_word != exec.result_word {
+        return Err(TargetAError::Mismatch(format!(
+            "{}: result mismatch: Target A = {:#018x}, Target B = {:#018x}",
+            sp.name, a.result_word, exec.result_word
+        )));
+    }
+    let b_mem = &exec.final_mem[..sp.cells_used];
+    if a.out_words != b_mem {
+        return Err(TargetAError::Mismatch(format!(
+            "{}: final memory mismatch across {} cells: A={:x?}, B={:x?}",
+            sp.name, sp.cells_used, a.out_words, b_mem
+        )));
+    }
+
+    let (proof_bytes, target_b_prove, target_b_verify) = if a.result_word == 0 {
+        if prog.is_zero_knowledge() {
+            let tp = Instant::now();
+            let proof = prog.zk_prove(stmt, wit, seed)?;
+            let prove_d = tp.elapsed();
+            let tv = Instant::now();
+            prog.zk_verify(stmt, &proof)?;
+            let verify_d = tv.elapsed();
+            (Some(proof.byte_len().0), Some(prove_d), Some(verify_d))
+        } else {
+            let tp = Instant::now();
+            let proof = prog.prove(stmt, wit, seed)?;
+            let prove_d = tp.elapsed();
+            let tv = Instant::now();
+            prog.verify(stmt, &proof)?;
+            let verify_d = tv.elapsed();
+            (Some(proof.byte_len()), Some(prove_d), Some(verify_d))
+        }
+    } else {
+        let refused = if prog.is_zero_knowledge() {
+            matches!(prog.zk_prove(stmt, wit, seed), Err(BundleError::WitnessMismatch(_)))
+        } else {
+            matches!(prog.prove(stmt, wit, seed), Err(BundleError::WitnessMismatch(_)))
+        };
+        if !refused {
+            return Err(TargetAError::Mismatch(format!(
+                "{}: Target A rejected (result={:#x}) but Target B did not return WitnessMismatch",
+                sp.name, a.result_word
+            )));
+        }
+        (None, None, None)
+    };
+
+    Ok(BundleDualTargetReport {
+        name: sp.name.clone(),
+        target_a_result: a.result_word,
+        target_b_result: exec.result_word,
+        final_mem_words: a.out_words,
+        proof_bytes,
+        target_a_exec: a.wall_time,
+        target_b_eval,
+        target_b_prove,
+        target_b_verify,
+    })
 }
 
 #[cfg(test)]
