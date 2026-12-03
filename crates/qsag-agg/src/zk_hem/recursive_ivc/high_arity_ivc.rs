@@ -289,6 +289,7 @@ pub fn prove_high_arity_tree(
     if registry.committee.depth != COMMITTEE.depth {
         return Err(InvalidBatch);
     }
+    let _derive = crate::profile::span("ivc2_witness_derive");
     for run in shards.chunk_by(|a, b| a.shard_id == b.shard_id) {
         let first = &run[0];
         let id = first.shard_id;
@@ -327,6 +328,7 @@ pub fn prove_high_arity_tree(
         witnesses.extend(members.into_values());
         roster.push(rec);
     }
+    drop(_derive);
     let stmt = aggregate(&roster, policy_root, message_digest).ok_or(InvalidBatch)?;
     let shape = shape();
     let g = Geometry::new(profile, &shape, witnesses.len())?;
@@ -338,12 +340,59 @@ pub fn prove_high_arity_tree(
         .ok_or(InvalidBatch)?;
     let mut table = SecretBuffer::new(vec![F::ZERO; cells]);
     let mut bases = SecretBuffer::new(Vec::with_capacity(witnesses.len()));
-    for (block, (s, w)) in table.chunks_exact_mut(width).zip(witnesses) {
-        let mut cs = ConstraintSystem::witness_only();
-        populate(&mut cs, &s, &w);
-        let z = SecretBuffer::new(cs.finish_assignment(&shape).ok_or(InvalidBatch)?);
-        bases.push(protocol::row_tables(&shape, &z, true).ok_or(InvalidBatch)?);
-        block[..z.len()].copy_from_slice(&z);
+    {
+        let _p = crate::profile::span("ivc2_witness_tables");
+        let n = witnesses.len();
+        // Each witness fills its own `width`-cell block and produces its own row tables, so
+        // contiguous witness ranges run on scoped workers; results concatenate in witness
+        // order and the table bytes are identical to the sequential pass.
+        let build = |range: core::ops::Range<usize>,
+                     blocks: &mut [&mut [F]]|
+         -> Result<Vec<[Vec<F>; 3]>, HighArityError> {
+            let mut out = Vec::with_capacity(range.len());
+            for (block, (s, w)) in blocks.iter_mut().zip(&witnesses[range]) {
+                let mut cs = ConstraintSystem::witness_only();
+                populate(&mut cs, s, w);
+                let z = SecretBuffer::new(cs.finish_assignment(&shape).ok_or(InvalidBatch)?);
+                out.push(protocol::row_tables(&shape, &z, true).ok_or(InvalidBatch)?);
+                block[..z.len()].copy_from_slice(&z);
+            }
+            Ok(out)
+        };
+        #[cfg(feature = "std")]
+        {
+            let workers = crate::parallel_workers().min(n.max(1));
+            if workers > 1 {
+                let per = n.div_ceil(workers);
+                let mut blocks: Vec<&mut [F]> =
+                    table.chunks_exact_mut(width).take(n).collect();
+                let parts =
+                    std::thread::scope(|scope| -> Result<Vec<Vec<[Vec<F>; 3]>>, HighArityError> {
+                        let jobs: Vec<_> = blocks
+                            .chunks_mut(per)
+                            .enumerate()
+                            .map(|(k, chunk)| {
+                                let range = k * per..((k + 1) * per).min(n);
+                                let f = &build;
+                                crate::spawn_bounded(scope, move || f(range, chunk))
+                            })
+                            .collect();
+                        jobs.into_iter().map(crate::join_worker).collect()
+                    })?;
+                for part in parts {
+                    bases.extend(part);
+                }
+            } else {
+                let mut blocks: Vec<&mut [F]> =
+                    table.chunks_exact_mut(width).take(n).collect();
+                bases.extend(build(0..n, &mut blocks)?);
+            }
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            let mut blocks: Vec<&mut [F]> = table.chunks_exact_mut(width).take(n).collect();
+            bases.extend(build(0..n, &mut blocks)?);
+        }
     }
     let mut coins = SeedStream::new(b"QSAG.IVC2.PCS/v1", seed);
     let nonce = coins.next_bytes32();
@@ -353,51 +402,60 @@ pub fn prove_high_arity_tree(
     for v in &mut mask {
         *v = coins.next_fp5();
     }
-    let (committed, root) = if g.stripes == 1 {
-        let c = pcs::commit(
-            profile,
-            g.log,
-            &g.schedule,
-            crate::pcs::hypercube_to_monomial_coeffs(&table),
-            mask,
-            &salt,
-            &nonce,
-        );
-        let root = c.root();
-        (Commitment::Scalar(c), root)
-    } else {
-        let c = pcs::interleave::Interleaved::commit(
-            profile,
-            g.log,
-            &g.schedule,
-            &table,
-            mask,
-            nonce,
-            *salt,
-        )
-        .ok_or(InvalidBatch)?;
-        let root = c.root();
-        (Commitment::Vector(c), root)
+    let (committed, root) = {
+        let _p = crate::profile::span("ivc2_commit");
+        if g.stripes == 1 {
+            let c = pcs::commit(
+                profile,
+                g.log,
+                &g.schedule,
+                crate::pcs::hypercube_to_monomial_coeffs(&table),
+                mask,
+                &salt,
+                &nonce,
+            );
+            let root = c.root();
+            (Commitment::Scalar(c), root)
+        } else {
+            let c = pcs::interleave::Interleaved::commit(
+                profile,
+                g.log,
+                &g.schedule,
+                &table,
+                mask,
+                nonce,
+                *salt,
+            )
+            .ok_or(InvalidBatch)?;
+            let root = c.root();
+            (Commitment::Vector(c), root)
+        }
     };
     let mut ch = start(profile, &shape, &stmt, &roster, &nonce, &root);
     let t = ch.point(b"INSTANCE_POINT", g.instances);
     let tau = ch.point(b"ROW_POINT", shape.log_rows);
-    let (row, rx, abc) = protocol::batched_row_sumcheck(
-        &tau,
-        &protocol::eq_table(&t),
-        shape.num_sbox,
-        bases.into_inner(),
-        |co| ch.round(b"ROW", co),
-    );
+    let (row, rx, abc) = {
+        let _p = crate::profile::span("ivc2_row_sumcheck");
+        protocol::batched_row_sumcheck(
+            &tau,
+            &protocol::eq_table(&t),
+            shape.num_sbox,
+            bases.into_inner(),
+            |co| ch.round(b"ROW", co),
+        )
+    };
     if protocol::eq_eval(&tau, &rx).is_zero() {
         return Err(ChallengeRejected);
     }
-    let (fold, u) = fold::prove(
-        &mut ch,
-        &t,
-        protocol::prefix_indicator(&rx, shape.num_sbox),
-        abc,
-    );
+    let (fold, u) = {
+        let _p = crate::profile::span("ivc2_fold");
+        fold::prove(
+            &mut ch,
+            &t,
+            protocol::prefix_indicator(&rx, shape.num_sbox),
+            abc,
+        )
+    };
     let eq_u = protocol::eq_table(&u);
     let mut folded = vec![E::ZERO; width];
     pcs::par_chunks_mut(&mut folded, |off, part| {
@@ -409,22 +467,30 @@ pub fn prove_high_arity_tree(
     });
     drop(table);
     let prefix = public_prefix(&stmt, &roster, &eq_u);
-    let col = column(&mut ch, &shape, &g, &rx, prefix, fold.abc);
-    let (col, y, [_, z]) =
-        fold::sumcheck(&mut ch, b"COLUMN", 2, [col.matrix, folded], |[m, z]| m * z);
+    let col = {
+        let _p = crate::profile::span("ivc2_column");
+        column(&mut ch, &shape, &g, &rx, prefix, fold.abc)
+    };
+    let (col, y, [_, z]) = {
+        let _p = crate::profile::span("ivc2_col_sumcheck");
+        fold::sumcheck(&mut ch, b"COLUMN", 2, [col.matrix, folded], |[m, z]| m * z)
+    };
     ch.bind(b"OPEN_VALUE", &[z]);
     let k = kernel(&evaluation_point(&g, y, &u));
-    let opening = match committed {
-        Commitment::Scalar(c) => pcs::open(&c, k, z, &mut ch.tr).ok(),
-        Commitment::Vector(c) => c.open(
-            &protocol::eq_table(&u[u.len() - g.stripes.ilog2() as usize..]),
-            k,
-            z,
-            &mut ch.tr,
-        ),
-    }
-    .filter(|_| !ch.tr.exhausted())
-    .ok_or(ChallengeRejected)?;
+    let opening = {
+        let _p = crate::profile::span("ivc2_open");
+        match committed {
+            Commitment::Scalar(c) => pcs::open(&c, k, z, &mut ch.tr).ok(),
+            Commitment::Vector(c) => c.open(
+                &protocol::eq_table(&u[u.len() - g.stripes.ilog2() as usize..]),
+                k,
+                z,
+                &mut ch.tr,
+            ),
+        }
+        .filter(|_| !ch.tr.exhausted())
+        .ok_or(ChallengeRejected)?
+    };
     Ok((
         stmt,
         HighArityProof {

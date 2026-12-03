@@ -456,19 +456,7 @@ pub fn eq_table(point: &[E]) -> Vec<E> {
 }
 
 fn par_chunks_of(data: &mut [E], chunk: usize, f: impl Fn(usize, &mut [E]) + Sync) {
-    #[cfg(feature = "std")]
-    {
-        std::thread::scope(|scope| {
-            for (k, part) in data.chunks_mut(chunk).enumerate() {
-                let f = &f;
-                crate::spawn_bounded(scope, move || f(k * chunk, part));
-            }
-        });
-    }
-    #[cfg(not(feature = "std"))]
-    for (k, part) in data.chunks_mut(chunk).enumerate() {
-        f(k * chunk, part);
-    }
+    super::pcs::par_chunks_mut_with(data, chunk, f);
 }
 
 fn eq_index(point: &[E], index: usize) -> E {
@@ -1007,24 +995,30 @@ pub fn cell_weights_to_kernel(mut weights: Vec<E>, cells: usize) -> Vec<E> {
     };
     #[cfg(feature = "std")]
     {
-        let per_job = (par_chunk(weights.len()) >> low).max(1) << low;
-        std::thread::scope(|scope| {
-            for part in weights.chunks_mut(per_job) {
-                let within = &within;
-                crate::spawn_bounded(scope, move || part.chunks_mut(1 << low).for_each(within));
-            }
+        super::pcs::par_chunks_mut_with(&mut weights, 1 << low, |_, part| {
+            part.chunks_mut(1 << low).for_each(&within);
         });
         for b in low..bits {
+            let stride = 1usize << b;
+            let step = par_chunk(stride);
+            let mut jobs = Vec::new();
             for chunk in weights.chunks_mut(2 << b) {
-                let (lo, hi) = chunk.split_at_mut(1 << b);
-                let step = par_chunk(lo.len());
-                std::thread::scope(|scope| {
-                    for (l, h) in lo.chunks_mut(step).zip(hi.chunks(step)) {
-                        let add = &add;
-                        crate::spawn_bounded(scope, move || add(l, h));
-                    }
-                });
+                let (lo, hi) = chunk.split_at_mut(stride);
+                for (l, h) in lo.chunks_mut(step).zip(hi.chunks(step)) {
+                    jobs.push((l, h));
+                }
             }
+            let per_worker = jobs.len().div_ceil(crate::parallel_workers()).max(1);
+            std::thread::scope(|scope| {
+                for worker_jobs in jobs.chunks_mut(per_worker) {
+                    let add = &add;
+                    crate::spawn_bounded(scope, move || {
+                        for (l, h) in worker_jobs.iter_mut() {
+                            add(l, h);
+                        }
+                    });
+                }
+            });
         }
     }
     #[cfg(not(feature = "std"))]
@@ -1896,52 +1890,59 @@ pub fn column_table(shape: &Shape, eq_rx: &[E], combine: &[E], cells: usize) -> 
         }
     };
     #[cfg(feature = "std")]
-    if eq_rx.len() > par_chunk(eq_rx.len()) {
-        let newest = |rows: core::ops::Range<usize>| {
-            rows.take(64)
-                .flat_map(|i| matrices.into_iter().flat_map(move |m| m.row(i)))
-                .map(|(col, _)| col)
-                .max()
+    {
+        // One run per worker: the home-window scheme merges per-run overflow maps, so runs
+        // stay coarse even though `par_chunk` itself is fine-grained.
+        let run_chunk = |len: usize| {
+            len.div_ceil(crate::parallel_workers()).max(1 << 12)
         };
-        for block in [0..shape.num_sbox, shape.num_sbox..eq_rx.len()] {
-            let chunk = par_chunk(block.len());
-            let runs: Vec<_> = block
-                .clone()
-                .step_by(chunk)
-                .map(|start| start..(start + chunk).min(block.end))
-                .collect();
-            let mut homes = vec![0; runs.len() + 1];
-            for (k, run) in runs.iter().enumerate().skip(1) {
-                homes[k] = newest(run.clone()).unwrap_or(0).clamp(homes[k - 1], cells);
-            }
-            homes[runs.len()] = cells;
-            let deferred = std::thread::scope(|scope| {
-                let mut rest = table.as_mut_slice();
-                let workers: Vec<_> = runs
-                    .iter()
-                    .zip(homes.windows(2))
-                    .map(|(run, home)| {
-                        let (window, tail) =
-                            core::mem::take(&mut rest).split_at_mut(home[1] - home[0]);
-                        rest = tail;
-                        let (scatter, run, home) = (&scatter, run.clone(), home[0]);
-                        crate::spawn_bounded(scope, move || {
-                            let mut far = BTreeMap::new();
-                            scatter(run, home, window, &mut far);
-                            far
-                        })
-                    })
+        if eq_rx.len() > run_chunk(eq_rx.len()) {
+            let newest = |rows: core::ops::Range<usize>| {
+                rows.take(64)
+                    .flat_map(|i| matrices.into_iter().flat_map(move |m| m.row(i)))
+                    .map(|(col, _)| col)
+                    .max()
+            };
+            for block in [0..shape.num_sbox, shape.num_sbox..eq_rx.len()] {
+                let chunk = run_chunk(block.len());
+                let runs: Vec<_> = block
+                    .clone()
+                    .step_by(chunk)
+                    .map(|start| start..(start + chunk).min(block.end))
                     .collect();
-                workers
-                    .into_iter()
-                    .map(crate::join_worker)
-                    .collect::<Vec<_>>()
-            });
-            for (col, term) in deferred.into_iter().flatten() {
-                table[col] += term;
+                let mut homes = vec![0; runs.len() + 1];
+                for (k, run) in runs.iter().enumerate().skip(1) {
+                    homes[k] = newest(run.clone()).unwrap_or(0).clamp(homes[k - 1], cells);
+                }
+                homes[runs.len()] = cells;
+                let deferred = std::thread::scope(|scope| {
+                    let mut rest = table.as_mut_slice();
+                    let workers: Vec<_> = runs
+                        .iter()
+                        .zip(homes.windows(2))
+                        .map(|(run, home)| {
+                            let (window, tail) =
+                                core::mem::take(&mut rest).split_at_mut(home[1] - home[0]);
+                            rest = tail;
+                            let (scatter, run, home) = (&scatter, run.clone(), home[0]);
+                            crate::spawn_bounded(scope, move || {
+                                let mut far = BTreeMap::new();
+                                scatter(run, home, window, &mut far);
+                                far
+                            })
+                        })
+                        .collect();
+                    workers
+                        .into_iter()
+                        .map(crate::join_worker)
+                        .collect::<Vec<_>>()
+                });
+                for (col, term) in deferred.into_iter().flatten() {
+                    table[col] += term;
+                }
             }
+            return table;
         }
-        return table;
     }
     let mut far = BTreeMap::new();
     scatter(0..eq_rx.len(), 0, &mut table, &mut far);
