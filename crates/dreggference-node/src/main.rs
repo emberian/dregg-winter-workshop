@@ -25,7 +25,9 @@ use dreggference_node::inference::{
     SerializablePackingSketch, StageSettledVerifier, StreamReinsPireClient, ThinClientHint,
     PTJ1_K,
 };
-use dreggference_sdk::channel::{ix_open_channel, ChannelKeys, ChannelToken};
+use dreggference_sdk::channel::{
+    ix_force_close_finalize, ix_force_close_init, ix_open_channel, ChannelKeys, ChannelToken,
+};
 use dreggference_sdk::{
     dregg_mint_address, ix_bond_operator, ix_init_config, ix_register_model,
     token_2022_program_address,
@@ -55,6 +57,7 @@ ON-CHAIN ADMIN & CHANNELS:
   register-model         Register a PTQ1_0 model (K in {{5120, 6144, 10240, 17408}})
   bond                   Bond Token-2022 $DREGG stake into an OperatorBondVault PDA
   open-channel           Open a DRGCHN01 channel (SOL or Token-2022 $DREGG / SPL)
+  force-close-channel    Force-close an open DRGCHN01 channel (init + finalize) and refund 100% rent/deposit
   status                 Inspect live ProtocolConfig, OperatorBonds, and DRGCHN01 channels
 
 OFF-CHAIN PREPARATION:
@@ -186,6 +189,7 @@ fn run() -> Result<(), String> {
         "register-model" => cmd_register_model(&mut rpc, program_id, &mut p),
         "bond" => cmd_bond(&mut rpc, program_id, &mut p),
         "open-channel" => cmd_open_channel(&mut rpc, program_id, &mut p),
+        "force-close-channel" => cmd_force_close_channel(&mut rpc, program_id, &mut p),
         "status" => cmd_status(&rpc, program_id, &genesis),
         other => Err(format!("unknown subcommand '{other}' (run with --help)")),
     }
@@ -636,6 +640,99 @@ fn cmd_open_channel(
         deposit,
         tx.signature,
         tx.compute_units
+    );
+    Ok(())
+}
+
+fn cmd_force_close_channel(
+    rpc: &mut RpcChainClient,
+    program_id: Address,
+    p: &mut ArgParser,
+) -> Result<(), String> {
+    let mut owner_kp_path: Option<PathBuf> = None;
+    let mut user_pk: Option<Address> = None;
+    let mut worker_pk: Option<Address> = None;
+    let mut model_id: u64 = 1;
+    let mut nonce_hex: Option<String> = None;
+
+    while let Some(flag) = p.next() {
+        match flag.as_str() {
+            "--keypair" => owner_kp_path = Some(PathBuf::from(p.take_val("--keypair")?)),
+            "--user" => user_pk = Some(parse_addr(&p.take_val("--user")?, "user")?),
+            "--worker" => worker_pk = Some(parse_addr(&p.take_val("--worker")?, "worker")?),
+            "--model-id" => model_id = p.take_val("--model-id")?.parse().map_err(|e| format!("{e}"))?,
+            "--nonce" => nonce_hex = Some(p.take_val("--nonce")?),
+            other => return Err(format!("unknown flag for force-close-channel: {other}")),
+        }
+    }
+
+    let owner_kp = load_keypair_file(owner_kp_path.as_deref().ok_or("missing --keypair")?)
+        .map_err(|e| e.to_string())?;
+    let user = user_pk.unwrap_or_else(|| owner_kp.pubkey());
+    let worker = worker_pk.ok_or("missing --worker")?;
+    let nonce = parse_hex_fixed::<32>(nonce_hex.as_deref().ok_or("missing --nonce")?, "nonce")?;
+    let keys = ChannelKeys {
+        program: program_id,
+        user,
+        worker,
+        owner: owner_kp.pubkey(),
+        model_id,
+        nonce,
+    };
+    let onchain = rpc
+        .fetch_channel(&keys.address())
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("channel {} not found on chain", keys.address()))?;
+    let init_tx = if onchain.status == 0 {
+        let init_ix = ix_force_close_init(&keys, &owner_kp.pubkey(), None);
+        Some(
+            rpc.send_and_confirm(&[init_ix], &owner_kp, &[&owner_kp])
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let updated = rpc
+        .fetch_channel(&keys.address())
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("channel {} disappeared before finalize", keys.address()))?;
+    let min_open_close = dreggference_wire::channel::nonce_open_slot(&nonce)
+        .saturating_add(dreggference_wire::channel::OPEN_WINDOW_SLOTS + 1);
+    let target_slot = updated.close_deadline_slot.max(min_open_close);
+    if rpc.get_slot().map_err(|e| e.to_string())? < target_slot {
+        rpc.wait_for_slot(target_slot).map_err(|e| e.to_string())?;
+    }
+    let token = if updated.payment_mint == NATIVE_SOL_MINT {
+        None
+    } else {
+        let mint = Address::new_from_array(updated.payment_mint);
+        let tp = rpc
+            .get_account_owner(&mint)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("mint {mint} missing"))?;
+        let owner_ta = derive_ata(&owner_kp.pubkey(), &mint, &tp);
+        Some((
+            ChannelToken {
+                mint,
+                token_program: tp,
+            },
+            owner_ta,
+        ))
+    };
+    let fin_ix = ix_force_close_finalize(&keys, token);
+    let fin_tx = rpc
+        .send_and_confirm(&[fin_ix], &owner_kp, &[&owner_kp])
+        .map_err(|e| e.to_string())?;
+    println!(
+        "force-close-channel OK | channel={} init_sig={} init_cu={} finalize_sig={} finalize_cu={}",
+        keys.address(),
+        init_tx
+            .as_ref()
+            .map(|t| t.signature.as_str())
+            .unwrap_or("already-closing"),
+        init_tx.as_ref().map(|t| t.compute_units).unwrap_or(0),
+        fin_tx.signature,
+        fin_tx.compute_units,
     );
     Ok(())
 }
@@ -1384,8 +1481,18 @@ fn handle_unsettled_evidence(
             .report_evidence(worker_pk.as_array(), ev, true)
             .map_err(|e| format!("watcher report failed: {e}"))?;
         println!(
-            "watcher CONVICTED & SLASHED | row={} col={} claimed={} actual={} resolve_cu={:?} slash_cu={:?} slash_sig={:?}",
-            rep.row, rep.col, rep.claimed, rep.actual, rep.resolve_cu, rep.slash_cu, rep.slash_sig
+            "watcher CONVICTED & SLASHED | row={} col={} claimed={} actual={} dispute_cu={:?} resolve_cu={:?} slash_cu={:?} dispute_sig={:?} resolve_sig={:?} slash_sig={:?} close_sig={:?}",
+            rep.row,
+            rep.col,
+            rep.claimed,
+            rep.actual,
+            rep.dispute_cu,
+            rep.resolve_cu,
+            rep.slash_cu,
+            rep.dispute_sig,
+            rep.resolve_sig,
+            rep.slash_sig,
+            rep.close_sig
         );
         return Ok(());
     }

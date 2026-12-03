@@ -543,14 +543,14 @@ impl RpcChainClient {
             return Err(ChainError::MainnetForbidden(url));
         }
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(15))
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(45))
+            .timeout_write(Duration::from_secs(20))
             .build();
         Ok(Self {
             rpc_url: url,
             agent,
-            confirm_timeout: Duration::from_secs(45),
+            confirm_timeout: Duration::from_secs(75),
             verified_non_mainnet: false,
         })
     }
@@ -566,19 +566,49 @@ impl RpcChainClient {
             "method": method,
             "params": params,
         });
-        let resp = self
-            .agent
-            .post(&self.rpc_url)
-            .set("Content-Type", "application/json")
-            .send_json(body)
-            .map_err(|e| ChainError::Http(format!("{method}: {e}")))?;
-        let val: Value = resp
-            .into_json()
-            .map_err(|e| ChainError::Http(format!("{method} json parse: {e}")))?;
-        if let Some(err) = val.get("error") {
-            return Err(ChainError::Rpc(format!("{method}: {err}")));
+        let mut backoff_ms = 500u64;
+        for attempt in 0..7 {
+            let resp = match self
+                .agent
+                .post(&self.rpc_url)
+                .set("Content-Type", "application/json")
+                .send_json(body.clone())
+            {
+                Ok(r) => r,
+                Err(ureq::Error::Status(code, r))
+                    if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < 6 =>
+                {
+                    let _ = r.into_string();
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(8_000);
+                    continue;
+                }
+                Err(ureq::Error::Transport(_)) if attempt < 6 => {
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(8_000);
+                    continue;
+                }
+                Err(e) => return Err(ChainError::Http(format!("{method}: {e}"))),
+            };
+            let val: Value = resp
+                .into_json()
+                .map_err(|e| ChainError::Http(format!("{method} json parse: {e}")))?;
+            if let Some(err) = val.get("error") {
+                let err_str = err.to_string();
+                if (err_str.contains("429")
+                    || err_str.contains("Too Many Requests")
+                    || err_str.contains("Node is behind"))
+                    && attempt < 6
+                {
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff_ms = (backoff_ms * 2).min(8_000);
+                    continue;
+                }
+                return Err(ChainError::Rpc(format!("{method}: {err}")));
+            }
+            return Ok(val.get("result").cloned().unwrap_or(Value::Null));
         }
-        Ok(val.get("result").cloned().unwrap_or(Value::Null))
+        Err(ChainError::Rpc(format!("{method}: retry budget exhausted")))
     }
 
     pub fn verify_not_mainnet(&mut self) -> Result<String, ChainError> {
@@ -637,7 +667,7 @@ impl RpcChainClient {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(500));
         }
         Err(ChainError::ConfirmTimeout(
             self.confirm_timeout.as_secs(),
@@ -646,39 +676,166 @@ impl RpcChainClient {
     }
 
     fn fetch_tx_meta(&self, sig: &str) -> Result<(u64, u64, Vec<String>), ChainError> {
-        let val = self.rpc_call(
-            "getTransaction",
-            json!([
-                sig,
-                {
-                    "encoding": "json",
-                    "commitment": "confirmed",
-                    "maxSupportedTransactionVersion": 0
+        for attempt in 0..12 {
+            let val = self.rpc_call(
+                "getTransaction",
+                json!([
+                    sig,
+                    {
+                        "encoding": "json",
+                        "commitment": "confirmed",
+                        "maxSupportedTransactionVersion": 0
+                    }
+                ]),
+            )?;
+            if val.is_null() {
+                if attempt < 11 {
+                    std::thread::sleep(Duration::from_millis(400));
+                    continue;
                 }
-            ]),
-        )?;
-        let cu = val
-            .pointer("/meta/computeUnitsConsumed")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let fee = val
-            .pointer("/meta/fee")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5_000);
-        let logs = val
-            .pointer("/meta/logMessages")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok((cu, fee, logs))
+                return Err(ChainError::Rpc(format!("getTransaction null for {sig}")));
+            }
+            let cu = val
+                .pointer("/meta/computeUnitsConsumed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let fee = val
+                .pointer("/meta/fee")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5_000);
+            let logs = val
+                .pointer("/meta/logMessages")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok((cu, fee, logs));
+        }
+        Err(ChainError::Rpc(format!("getTransaction timeout for {sig}")))
     }
 }
 
 impl ChainClient for RpcChainClient {
+    fn wait_for_slot(&mut self, target: u64) -> Result<(), ChainError> {
+        let start = Instant::now();
+        while self.get_slot()? < target {
+            if start.elapsed() > Duration::from_secs(180) {
+                return Err(ChainError::Rpc("slot did not advance".into()));
+            }
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        Ok(())
+    }
+
+    fn upload_loader_buffer(
+        &mut self,
+        payer: &Keypair,
+        payload: &[u8],
+    ) -> Result<Keypair, ChainError> {
+        if !self.verified_non_mainnet {
+            self.verify_not_mainnet()?;
+        }
+        let buf = Keypair::new();
+        let space = LOADER_BUFFER_HEADER + payload.len();
+        let rent = self.minimum_balance_for_rent_exemption(space)?;
+        let create = system_ix::create_account(
+            &payer.pubkey(),
+            &buf.pubkey(),
+            rent,
+            space as u64,
+            &loader_program_address(),
+        );
+        let init = ix_loader_init_buffer(&buf.pubkey(), &payer.pubkey());
+        self.send_and_confirm(&[create, init], payer, &[payer, &buf])?;
+
+        let chunks: Vec<(u32, &[u8])> = payload
+            .chunks(LOADER_WRITE_CHUNK)
+            .enumerate()
+            .map(|(idx, c)| ((idx * LOADER_WRITE_CHUNK) as u32, c))
+            .collect();
+
+        // Pipeline write chunks in modest batches so Devnet confirms ~170 writes in ~25s
+        // without hitting public RPC rate limits.
+        const BATCH_SIZE: usize = 8;
+        let is_local = self.rpc_url.contains("127.0.0.1") || self.rpc_url.contains("localhost");
+        let send_gap_ms = if is_local { 5 } else { 110 };
+
+        for batch in chunks.chunks(BATCH_SIZE) {
+            let mut remaining: Vec<(u32, &[u8])> = batch.to_vec();
+            for round in 0..4 {
+                if remaining.is_empty() {
+                    break;
+                }
+                let bh = self.get_latest_blockhash()?;
+                let mut pending: Vec<(String, (u32, &[u8]))> = Vec::with_capacity(remaining.len());
+                for &(offset, chunk) in &remaining {
+                    let ix = ix_loader_write_buffer(&buf.pubkey(), &payer.pubkey(), offset, chunk);
+                    let msg = Message::new_with_blockhash(&[ix], Some(&payer.pubkey()), &bh);
+                    let tx = Transaction::new(&[payer], msg, bh);
+                    let wire = bincode::serialize(&tx)
+                        .map_err(|e| ChainError::Decode(format!("serialize tx: {e}")))?;
+                    let b64 = BASE64.encode(wire);
+                    let res = self.rpc_call(
+                        "sendTransaction",
+                        json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed", "skipPreflight": true}]),
+                    )?;
+                    let sig = res
+                        .as_str()
+                        .ok_or_else(|| ChainError::Rpc(format!("sendTransaction non-string: {res}")))?
+                        .to_string();
+                    pending.push((sig, (offset, chunk)));
+                    std::thread::sleep(Duration::from_millis(send_gap_ms));
+                }
+
+                let start = Instant::now();
+                let mut still_waiting = pending;
+                while !still_waiting.is_empty() && start.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(if is_local { 150 } else { 550 }));
+                    let sigs: Vec<&str> = still_waiting.iter().map(|(s, _)| s.as_str()).collect();
+                    let res = self.rpc_call(
+                        "getSignatureStatuses",
+                        json!([sigs, {"searchTransactionHistory": false}]),
+                    )?;
+                    let Some(vals) = res.get("value").and_then(|v| v.as_array()) else {
+                        continue;
+                    };
+                    let mut next_waiting = Vec::new();
+                    for (entry, st) in still_waiting.into_iter().zip(vals.iter()) {
+                        if !st.is_null() {
+                            if let Some(err) = st.get("err") {
+                                if !err.is_null() {
+                                    return Err(ChainError::TransactionFailed {
+                                        message: format!("buffer write offset {}: {err}", entry.1 .0),
+                                        logs: String::new(),
+                                    });
+                                }
+                            }
+                            let conf = st
+                                .get("confirmationStatus")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if conf == "confirmed" || conf == "finalized" {
+                                continue;
+                            }
+                        }
+                        next_waiting.push(entry);
+                    }
+                    still_waiting = next_waiting;
+                }
+                remaining = still_waiting.into_iter().map(|(_, item)| item).collect();
+                if !remaining.is_empty() && round == 3 {
+                    return Err(ChainError::Rpc(format!(
+                        "loader buffer write timed out with {} unconfirmed chunk(s)",
+                        remaining.len()
+                    )));
+                }
+            }
+        }
+        Ok(buf)
+    }
     fn get_slot(&self) -> Result<u64, ChainError> {
         let res = self.rpc_call("getSlot", json!([{"commitment": "confirmed"}]))?;
         res.as_u64()
@@ -789,29 +946,57 @@ impl ChainClient for RpcChainClient {
         if !self.verified_non_mainnet {
             self.verify_not_mainnet()?;
         }
-        let bh = self.get_latest_blockhash()?;
-        let msg = Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh);
-        let tx = Transaction::new(signers, msg, bh);
-        let wire = bincode::serialize(&tx)
-            .map_err(|e| ChainError::Decode(format!("serialize tx: {e}")))?;
-        let b64 = BASE64.encode(wire);
-        let res = self.rpc_call(
-            "sendTransaction",
-            json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed", "skipPreflight": false}]),
-        )?;
-        let sig = res
-            .as_str()
-            .ok_or_else(|| ChainError::Rpc(format!("sendTransaction non-string: {res}")))?
-            .to_string();
-        let slot = self.wait_confirmation(&sig)?;
-        let (cu, fee, logs) = self.fetch_tx_meta(&sig).unwrap_or((0, 5_000, Vec::new()));
-        Ok(TxReceipt {
-            signature: sig,
-            slot,
-            compute_units: cu,
-            fee_lamports: fee,
-            logs,
-        })
+        let mut last_err = None;
+        for attempt in 0..3 {
+            let bh = self.get_latest_blockhash()?;
+            let msg = Message::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh);
+            let tx = Transaction::new(signers, msg, bh);
+            let wire = bincode::serialize(&tx)
+                .map_err(|e| ChainError::Decode(format!("serialize tx: {e}")))?;
+            let b64 = BASE64.encode(wire);
+            let res = match self.rpc_call(
+                "sendTransaction",
+                json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed", "skipPreflight": false}]),
+            ) {
+                Ok(r) => r,
+                Err(ChainError::Rpc(msg))
+                    if (msg.contains("Blockhash not found")
+                        || msg.contains("block height exceeded"))
+                        && attempt < 2 =>
+                {
+                    last_err = Some(ChainError::Rpc(msg));
+                    std::thread::sleep(Duration::from_millis(600));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let sig = res
+                .as_str()
+                .ok_or_else(|| ChainError::Rpc(format!("sendTransaction non-string: {res}")))?
+                .to_string();
+            match self.wait_confirmation(&sig) {
+                Ok(slot) => {
+                    let (cu, fee, logs) =
+                        self.fetch_tx_meta(&sig).unwrap_or((0, 5_000, Vec::new()));
+                    return Ok(TxReceipt {
+                        signature: sig,
+                        slot,
+                        compute_units: cu,
+                        fee_lamports: fee,
+                        logs,
+                    });
+                }
+                Err(ChainError::ConfirmTimeout(_, _)) if attempt < 2 => {
+                    last_err = Some(ChainError::ConfirmTimeout(
+                        self.confirm_timeout.as_secs(),
+                        sig,
+                    ));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ChainError::Rpc("send_and_confirm exhausted".into())))
     }
 
     fn request_airdrop(&mut self, address: &Address, lamports: u64) -> Result<String, ChainError> {

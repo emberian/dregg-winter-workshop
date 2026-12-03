@@ -8,8 +8,8 @@ A client masks each quantized linear projection over `Z_{Q5}` (`Q5 = 251 * 241 *
 
 | Component | Path | Footprint | Role |
 |---|---|---|---|
-| `dreggference-program` | `crates/dreggference-program/` | `158,568 B`, `0 B` heap | Pinocchio `0.12.0` SBF program (`14` opcodes): `$DREGG` Token-2022 operator bonds, single-PDA `ModelRecord` / `ModelManifest` (`1..=512` matrices, `<= 9`-sibling `288 B` SHA-256 proofs) + admissibility court, and `DRGCHN01` payment channels. |
-| `dreggference-col-dispute` | `crates/dreggference-col-dispute/` | `45,136 B`, `0 B` heap | Multi-width `PTJ1` / `PTC1` single-column fraud court (`K in {5120, 6144, 10240, 17408}`, `N <= 248,320`, `132,095 CU` at `K = 5120`, `443,281 CU` at `K = 17408`). |
+| `dreggference-program` | `crates/dreggference-program/` | `149,624 B` (SBPFv3), `0 B` heap | Pinocchio `0.12.0` SBF program (`14` opcodes): `$DREGG` Token-2022 operator bonds, single-PDA `ModelRecord` / `ModelManifest` (`1..=512` matrices, `<= 9`-sibling `288 B` SHA-256 proofs) + admissibility court, and `DRGCHN01` payment channels. |
+| `dreggference-col-dispute` | `crates/dreggference-col-dispute/` | `41,824 B` (SBPFv3), `0 B` heap | Multi-width `PTJ1` / `PTC1` single-column fraud court (`K in {5120, 6144, 10240, 17408}`, `N <= 248,320`, `132,110 CU` live on Devnet at `K = 5120`, `443,275 CU` at `K = 17408`). |
 | `dreggference-wire` | `crates/dreggference-wire/` | `#![no_std]` | Account layouts (`136 B` `DRGMODL2`), `ModelManifest` Merkle codecs, channel state/MMR/512-layer codecs, payout conservation, and zero-alloc `PTQ1_0` rank checks over `dsig-field` and `hfhss-wire`. |
 | `dreggference-sdk` | `crates/dreggference-sdk/` | Rust | PDA derivation, instruction builders, and LiteSVM SBF E2E suite (including single-PDA 401-matrix `ModelManifest` slashing at `K = 5120` & `K = 17408`). |
 | `dreggference-node` | `crates/dreggference-node/` | Rust CLI | Persistent `DRGBIN01` + HTTP/1.1 `Keep-Alive` GPU worker (`serve`), `export-sketch` (`DRGSKT01`), 3-tier thin client (`query --client-tier laptop\|mobile\|browser`), zero-leakage bounty watcher (`watcher`), `keygate` Unix-socket signer (`TAG_SIGN_CHANNEL_STATE = 4`), `BatchAttest` sampled audits, and the multi-vendor shard quorum. |
@@ -40,12 +40,29 @@ Both modes default to **`Everyday80`** (`--security 80`, `>= 80`-bit post-quantu
 
 Channels settling in `$DREGG` (`XkeTXo1125vz5H9svJpGiw4JvLbN8VmMu9cmMvspump`) charge `0%` protocol fee (`100%` GPU worker payout, auto-compounding into the operator's bond vault when enabled); channels settling in SOL or other SPL tokens split `85%` worker / `15%` treasury.
 
+## Live Solana Devnet Deployment (`BPFLoaderUpgradeab1e`, SBPFv3)
+
+Both zero-alloc programs are deployed live on Solana Devnet (`4.5.0-rc.1`, `cargo-build-sbf --arch v3`) as standard upgradeable programs and verified end-to-end with a 2-layer `ModelManifest` (`num_layers = 2`), a 2-tx `$DREGG` `DRGCHN01` channel (`100%` worker payout / `0%` treasury cut, `100%` channel + escrow rent refunded), and a live `PTJ1` 1-trit cheat slash (`50/50` `12,500 / 12,500 $DREGG`, all temporary buffers/caches/cases/channels closed):
+
+| Component / Finalized Devnet Tx | Address / Signature | Slot | Live CU | Notes |
+|---|---|---:|---:|---|
+| **`dreggference-program`** | [`Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En`](https://explorer.solana.com/address/Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En?cluster=devnet) | `528957379` | — | `149,624 B` SBPFv3 · `0 B` heap · `0.3857 SOL` reclaimable rent |
+| **`dreggference-col-dispute`** | [`CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4`](https://explorer.solana.com/address/CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4?cluster=devnet) | `528953984` | — | `41,824 B` SBPFv3 · `0 B` heap · `0.1081 SOL` reclaimable rent |
+| `INIT_CONFIG` (`op 0`) | [`V28ikbsM...47v2MDJLHD`](https://explorer.solana.com/tx/V28ikbsMgR3DXr2UeSq9vqnFB3YEtFukonQHUPYznTbJLU6hF4rmK5uL3uqkvfmdFkv3HB3wpoJgx47v2MDJLHD?cluster=devnet) | `528954967` | `11,069` | Devnet Token-2022 `$DREGG` mint `79fnZC4k...3UQxb2RD` |
+| `REGISTER_MODEL` 2-layer Manifest (`op 1`) | [`4ySFtULD...ada3BCUWyU`](https://explorer.solana.com/tx/4ySFtULDSaKW2ZypmjzMzmWoNMUV182QPmir68DvcgRMAcPTgLabB2w4pAGZzen7qxskTXUm5rMBrSada3BCUWyU?cluster=devnet) | `528955044` | `11,083` | `136 B` `DRGMODL2` (`num_layers=2`, `5120x128`) |
+| `OPEN_CHANNEL` `$DREGG` (tx #1 of 2) | [`2P2pprxY...hiDZC6GsBy`](https://explorer.solana.com/tx/2P2pprxYRaevsZw9t4WtFVrwobTx1rdsF4QEcjmmMgb3CcTyUAJEk8Pfpkqw6hGEKsqZRGAYnaSocXhiDZC6GsBy?cluster=devnet) | `528955106` | `28,284` | Channel `8CHCyrqC...jeUHp1x` |
+| `CHECKPOINT_OR_CLOSE` `$DREGG` (tx #2 of 2) | [`4zvLeyp8...kwGydSfqGwu`](https://explorer.solana.com/tx/4zvLeyp8tBNQCyGfmG9JkHN8m4vs5vzYJUBkqPxtjXwH1uxX6QSerY7E99fWNCBMR2p4pXPaTw1fWkwGydSfqGwu?cluster=devnet) | `528957891` | `42,264` | 3 `DRGBIN01` `b*`-only queries (`14,036 B`), `0%` cut, `100%` rent refunded |
+| `DISPUTE_CHANNEL_PROJECTION` (`op 11`) | [`2bKMsdko...ZN1yT94BV6if`](https://explorer.solana.com/tx/2bKMsdkoeAE4AEEzwcss8ezuCGCpWT7bAYn3ptWvHJPck4JtKLS7LvfsfR2HX1RGmsfTGShDcDDsZN1yT94BV6if?cluster=devnet) | `528958002` | `28,789` | 2-layer `ModelManifest` proof + `WorkerAttest` + `PTJ1` CPI |
+| `RESOLVE_CELL` `K=5120` (`PTJ1 op 4`) | [`3q8asgwv...UmfMnWUrcWDH`](https://explorer.solana.com/tx/3q8asgwvxPxsTRLQvbkkJLbBXZX1sdveDnHiMPfFez8A5KCprhzfsqNQTUn5eNMdCFNyzrcRAUJvUmfMnWUrcWDH?cluster=devnet) | `528958579` | **`132,110`** | Convicted 1-trit cheat (`col=17`, `336214635512 != 336214635511`) |
+| `SLASH_FROM_CHANNEL_DISPUTE` (`op 12`) | [`5dsMRtDN...vAzwYQUY3u`](https://explorer.solana.com/tx/5dsMRtDNh9C7jvihCdpBY85tr9x9H262iWpqmDYRRgKhWWfYYccct7wqM6as3SZfpoDMmG5YQzJ6YYvAzwYQUY3u?cluster=devnet) | `528958588` | `32,145` | `50/50` slash (`12,500` watcher / `12,500` treasury `$DREGG`) |
+| `CLOSE` (`PTC1` + `PTJ1`) & `FORCE_CLOSE` | [`5PRSd7pC...ngqFWXDpWq4`](https://explorer.solana.com/tx/5PRSd7pC29VLECsuhjGPucU7bwJXVzTjY6PaYK2QMz8cLiuF9p9yitNu9QLHdoMU3bUyENXtbG1KkngqFWXDpWq4?cluster=devnet) / [`3dZgLSyV...b4W5B2guf5Y`](https://explorer.solana.com/tx/3dZgLSyVztGHSaGT5LcgELjoWPDXfKGg7ik4Wxs6aag1KCX1ZiHfHwaEa7ek5v5sAfgwvw6rPqLbFb4W5B2guf5Y?cluster=devnet) | `528958614` / `528958652` | `12,882` | `100%` court, buffer, and adversarial channel rent reclaimed |
+
 ## Quickstart
 
 ```bash
-# 1. Build both zero-alloc Solana SBF programs
-cargo-build-sbf --manifest-path crates/dreggference-program/Cargo.toml --sbf-out-dir target/deploy
-cargo-build-sbf --manifest-path crates/dreggference-col-dispute/Cargo.toml --sbf-out-dir target/deploy
+# 1. Build both zero-alloc Solana SBF programs (SBPFv3 for Devnet 4.5+ / LiteSVM)
+cargo-build-sbf --arch v3 --manifest-path crates/dreggference-program/Cargo.toml --sbf-out-dir target/deploy
+cargo-build-sbf --arch v3 --manifest-path crates/dreggference-col-dispute/Cargo.toml --sbf-out-dir target/deploy
 
 # 2. Run wire invariants, LiteSVM SBF E2E (incl. 401-matrix ModelManifest), and DRGBIN01/3-tier E2E
 cargo test --release -p dreggference-wire --features std
@@ -55,6 +72,11 @@ cargo test --release -p dreggference-node --test http_channel_e2e
 # 3. Boot a local solana-test-validator, export model.sketch, settle a 2-tx $DREGG channel (Tier M),
 #    and slash a live 1-trit cheat from a zero-weight Tier P client via /evidence/row + PTJ1
 ./scripts/localnet_validator_smoke.sh
+
+# 4. Run the full live Solana Devnet E2E smoke (against freshly deployed Devnet programs; Mainnet blocked)
+DEPLOYER_KEYPAIR=/path/to/devnet-keypair.json \
+CORE_PROGRAM_ID=<DEVNET_CORE_ID> COURT_PROGRAM_ID=<DEVNET_COURT_ID> \
+./scripts/devnet_smoke.sh
 ```
 
 ## Node CLI Commands

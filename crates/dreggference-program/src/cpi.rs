@@ -142,15 +142,6 @@ pub fn close_pda_account(pda: &mut AccountView, recipient: &mut AccountView) -> 
 #[cfg(target_os = "solana")]
 #[inline(never)]
 pub fn strict_ed25519_point(bytes: &[u8; 32]) -> bool {
-    extern "C" {
-        fn sol_curve_group_op(
-            curve_id: u64,
-            group_op: u64,
-            left_input_addr: *const u8,
-            right_input_addr: *const u8,
-            result_point_addr: *mut u8,
-        ) -> u64;
-    }
     if !ed25519_y_is_canonical(bytes) {
         return false;
     }
@@ -160,7 +151,7 @@ pub fn strict_ed25519_point(bytes: &[u8; 32]) -> bool {
     let mut identity = [0u8; 32];
     identity[0] = 1;
     let rc = unsafe {
-        sol_curve_group_op(
+        pinocchio::syscalls::sol_curve_group_op(
             0, // CURVE25519_EDWARDS
             2, // MUL
             cofactor.as_ptr(),
