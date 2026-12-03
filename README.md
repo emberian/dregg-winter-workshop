@@ -15,10 +15,11 @@ Post-quantum threshold custody, hash-based signature aggregation, and classical-
 ## Constructions
 
 ### Native `sol_keccak256` Solana PQ Treasury (`qsag-solana-sbf`, `qsag-core`)
-A `55,080 B` zero-heap SBF program (`2,624 B` max stack frame, `1,024`-leaf `h = 10` reusable vault PDAs with `BeltLatchFixedState`) verifies tweakable Keccak-256 `WOTS+C` threshold signatures using Solana's native `sol_keccak256` syscall, staying inside Solana's default `200,000 CU` limit with zero verification cursors ([compiled program](crates/qsag-solana-sbf/artifacts/qsag_solana_sbf.so)):
-- **`Everyday80-1TX` (default, `>= 159`-bit classical / `>= 80`-bit quantum):** `868 B` `JortsKeccak256(n=20, w=32, v=32, T=640, h=10)` signature in **1 atomic `1,113 B` Solana transaction**, `85,054–85,195 CU`, `5,000` lamports base fee, `0` staging PDAs, `0` staging rent.
-- **`Standard128` Dual-Auth Cat-5 (`> 254.9`-bit classical / `>= 128`-bit quantum):** `JortsKeccak256` (`2,408 B`) + one-use `WOTS+C-Guard` (`2,084 B`) staged in 5 chunks into a `WRITING -> FROZEN` buffer and settled in 1 atomic verify + pay + close transaction (`164,016–164,158 CU` `< 200k` default budget; `167,789–167,931 CU` and `35,000` lamports across 7 transactions, full `24.38M`-lamport stage rent refunded).
-- **`Cat1-1TX` (`127`-bit classical / `64`-bit quantum):** `696 B` signature in 1 atomic `941 B` transaction (`66,568–66,708 CU`).
+A `51,944 B` SBPFv3 (`55,080 B` SBPFv0) zero-heap SBF program (`1,024`-leaf `h = 10` reusable vault PDAs with `BeltLatchFixedState`) verifies tweakable Keccak-256 `WOTS+C` threshold signatures using Solana's native `sol_keccak256` syscall, staying inside Solana's default `200,000 CU` limit with zero verification cursors ([compiled program](crates/qsag-solana-sbf/artifacts/qsag_solana_sbf.so)):
+- **Live on Solana Devnet (`BPFLoaderUpgradeab1e`):** Program [`9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn`](https://explorer.solana.com/address/9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn?cluster=devnet) · Live `Everyday80-1TX` Vault PDA [`Aedd8NTk19mZTtcdC1rH558fa8ym5h9VoP72rgi8MYj7`](https://explorer.solana.com/address/Aedd8NTk19mZTtcdC1rH558fa8ym5h9VoP72rgi8MYj7?cluster=devnet) · Finalized 1-TX PQ spend [`4FcmaTZqRKBZEYTKV5msBrb4xXZWLTPUTMCdjZmyxrhq1uVz6RM6Pjw2ccjWd8mVU7iy6sePGAewsnvxQyk5EcLj`](https://explorer.solana.com/tx/4FcmaTZqRKBZEYTKV5msBrb4xXZWLTPUTMCdjZmyxrhq1uVz6RM6Pjw2ccjWd8mVU7iy6sePGAewsnvxQyk5EcLj?cluster=devnet) (**`84,957 CU`**, `5,000` lamports fee, `868 B` `JortsKeccak256` sig in 1 atomic `1,081 B` tx, slot `528954372`).
+- **`Everyday80-1TX` (default, `>= 159`-bit classical / `>= 80`-bit quantum):** `868 B` `JortsKeccak256(n=20, w=32, v=32, T=640, h=10)` signature in **1 atomic `1,081–1,113 B` Solana transaction**, `84,957–85,195 CU`, `5,000` lamports base fee, `0` staging PDAs, `0` staging rent.
+- **`Standard128` Dual-Auth Cat-5 (`> 254.9`-bit classical / `>= 128`-bit quantum):** `JortsKeccak256` (`2,408 B`) + one-use `WOTS+C-Guard` (`2,084 B`) staged in 5 chunks into a `WRITING -> FROZEN` buffer and settled in 1 atomic verify + pay + close transaction (`163,992–164,158 CU` `< 200k` default budget; `167,762–167,931 CU` and `35,000` lamports across 7 transactions, full stage rent refunded).
+- **`Cat1-1TX` (`127`-bit classical / `64`-bit quantum):** `696 B` signature in 1 atomic `941 B` transaction (`66,467–66,708 CU`).
 
 ### Cut-the-Hash Threshold Signing & Quorum Switching (`qsag-core`, `qsag-quorum`, `qsag-fts`)
 Cut-the-Hash evaluates only the secret hash-oracle layer inside MPC (depth 16 for FIPS 205 SLH-DSA, 4 for Jorts/Baggy/Corduroy), opens the boundary digests, and constructs the public Merkle layers in the clear: `0.87 ms` for 3-of-4 BFT Shamir Jorts (`4,172 B`, i9-12900) and `1.0 ms` for 2-of-3 prepared signing in memory (`81 ms` simulated WAN).
@@ -50,7 +51,7 @@ The Lean 4 protocol library (`lean/`, 367 modules, including `JortsKeccakProfile
 
 | Workload | Hardware & Config | Measured Result | Wire / Notes |
 | --- | --- | ---: | ---: |
-| Solana SBF treasury (`Everyday80-1TX`, default) | LiteSVM / Agave 4.3.2 (2-of-3 RSS / 3-of-4) | **1 atomic tx · `85,054–85,195 CU`** | `1,113 B` tx · `5,000` lamports · `0` staging rent |
+| Solana SBF treasury (`Everyday80-1TX`, default) | Solana Devnet (`4.5.0-rc.1`, SBPFv3) & LiteSVM | **1 atomic tx · `84,957 CU` live Devnet** | `1,081–1,113 B` tx · `5,000` lamports · `0` staging rent |
 | Solana SBF treasury (`Standard128` dual-auth) | LiteSVM / Agave 4.3.2 (3-of-4 + Guard) | **7 txs · `167,789–167,931 CU`** (`164k` settle) | `4,564 B` staged · `35,000` lamports (rent refunded) |
 | `QSAGHQM2`, 1 / 2 / 4 / 8 Jorts signers | Ryzen 9 9950X (24T, `TurboShake400`) | **`92 / 144 / 260 / 454 ms`** prove (`2.7×–3.7×`) | `309–391 KB` · `1.2–2.1 ms` verify |
 | Beam `4 × 32` Jorts (`QSAGHEM\x04`) | 9950X prove / i9-12900 verify | **`1.64 s`** subnet-0 (`6.34 s` joint) · **`4.02 ms`** verify | `2,072,874 B` (`0.15×` ML-DSA-44) |
