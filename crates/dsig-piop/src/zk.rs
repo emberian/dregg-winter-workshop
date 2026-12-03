@@ -61,7 +61,7 @@ use dsig_field::rng::XofRng;
 use dsig_field::sumcheck::{encode_round_evals, line_round_evals_by};
 use dsig_field::{Ext5, Fp, Transcript, memstat, poly};
 use dsig_whir::pair::{PairParams, PairProof};
-use dsig_whir::{Commitment as WhirCommitment, WhirError, WhirParams, WhirProof, column_vars};
+use dsig_whir::{Commitment as WhirCommitment, SecurityTier, WhirError, WhirParams, WhirProof, column_vars};
 
 use crate::ir::ColumnKind;
 use crate::oracle::KeccakObligation;
@@ -202,7 +202,19 @@ impl Drop for KeccakPending {
 /// [`verify_zk`] for descriptors whose proofs must leave no Keccak obligation: any remaining
 /// obligation is an error.
 pub fn verify_zk_closed(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<(), ZkVerifyError> {
-    let pending = verify_zk_open(public, proof, t)?;
+    verify_zk_closed_with_tier(public, proof, SecurityTier::Standard128, t)
+}
+
+/// [`verify_zk_closed`] at an explicit [`SecurityTier`] (`Everyday80` default or `Standard128`
+/// reference). Because the WHIR schedule descriptor is absorbed into the Fiat–Shamir transcript,
+/// proofs produced under one tier are rejected under the other.
+pub fn verify_zk_closed_with_tier(
+    public: &PublicInputs,
+    proof: &ZkPiopProof,
+    tier: SecurityTier,
+    t: &mut Transcript,
+) -> Result<(), ZkVerifyError> {
+    let pending = verify_zk_open_with_tier(public, proof, tier, t)?;
     match pending.into_obligations().len() {
         0 => Ok(()),
         count => Err(ZkVerifyError::UndischargedKeccak { count }),
@@ -268,14 +280,24 @@ pub fn verify_zk2_open_with_target<'d>(
 ) -> Result<KeccakPending, ZkVerifyError> {
     let mut once = Some(phase2_public);
     let mut values = |c: Ext5, p: &mut Phase2Public<'d>| once.take().expect("the challenge is drawn once")(c, p);
-    verify_zk(public, proof, psi_group_size(public.descriptor()), target, Some((external, &mut values)), t)
+    verify_zk(public, proof, psi_group_size(public.descriptor()), target, SecurityTier::Standard128, Some((external, &mut values)), t)
         .map(|obligations| KeccakPending { obligations })
 }
 
 /// [`verify_zk`] returning the Keccak obligations as a [`KeccakPending`] the caller must
 /// discharge.
 pub fn verify_zk_open(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<KeccakPending, ZkVerifyError> {
-    verify_zk(public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, None, t)
+    verify_zk_open_with_tier(public, proof, SecurityTier::Standard128, t)
+}
+
+/// [`verify_zk_open`] at an explicit [`SecurityTier`] (`Everyday80` default or `Standard128` reference).
+pub fn verify_zk_open_with_tier(
+    public: &PublicInputs,
+    proof: &ZkPiopProof,
+    tier: SecurityTier,
+    t: &mut Transcript,
+) -> Result<KeccakPending, ZkVerifyError> {
+    verify_zk(public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, tier, None, t)
         .map(|obligations| KeccakPending { obligations })
 }
 
@@ -283,7 +305,9 @@ pub fn verify_zk_open(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transc
 /// inverse. For measuring the grouping. Panics unless `1 <= k <= PSI_GROUP_MAX`.
 #[doc(hidden)]
 pub fn verify_zk_closed_grouped(public: &PublicInputs, proof: &ZkPiopProof, k: usize, t: &mut Transcript) -> Result<(), ZkVerifyError> {
-    let pending = KeccakPending { obligations: verify_zk(public, proof, k, LinkedTailTarget::Qrom128, None, t)? };
+    let pending = KeccakPending {
+        obligations: verify_zk(public, proof, k, LinkedTailTarget::Qrom128, SecurityTier::Standard128, None, t)?,
+    };
     match pending.into_obligations().len() {
         0 => Ok(()),
         count => Err(ZkVerifyError::UndischargedKeccak { count }),
@@ -394,8 +418,20 @@ enum WhirPlan {
     Ring71Tail(&'static ring71_tail::Ring71TailPlan),
 }
 
+#[cfg(test)]
 fn whir_plan(batch_hi_vars: usize, batch_rem_vars: Option<usize>, psi_vars: Option<usize>) -> Result<WhirPlan, usize> {
-    whir_plan_with(batch_hi_vars, batch_rem_vars, psi_vars, PairParams::staggered)
+    whir_plan_for_tier(batch_hi_vars, batch_rem_vars, psi_vars, SecurityTier::Standard128)
+}
+
+fn whir_plan_for_tier(
+    batch_hi_vars: usize,
+    batch_rem_vars: Option<usize>,
+    psi_vars: Option<usize>,
+    tier: SecurityTier,
+) -> Result<WhirPlan, usize> {
+    whir_plan_with_tier(batch_hi_vars, batch_rem_vars, psi_vars, tier, |na, nb, rem| {
+        PairParams::staggered_for_tier(na, nb, rem, tier)
+    })
 }
 
 /// [`whir_plan`] with the staggered pair lookup as a parameter.
@@ -403,6 +439,16 @@ fn whir_plan_with<E>(
     batch_hi_vars: usize,
     batch_rem_vars: Option<usize>,
     psi_vars: Option<usize>,
+    pair: impl Fn(usize, usize, Option<usize>) -> Result<PairParams, E>,
+) -> Result<WhirPlan, usize> {
+    whir_plan_with_tier(batch_hi_vars, batch_rem_vars, psi_vars, SecurityTier::Standard128, pair)
+}
+
+fn whir_plan_with_tier<E>(
+    batch_hi_vars: usize,
+    batch_rem_vars: Option<usize>,
+    psi_vars: Option<usize>,
+    tier: SecurityTier,
     pair: impl Fn(usize, usize, Option<usize>) -> Result<PairParams, E>,
 ) -> Result<WhirPlan, usize> {
     if let Some(pv) = psi_vars {
@@ -419,7 +465,7 @@ fn whir_plan_with<E>(
         return Err(rv);
     }
     Ok(WhirPlan::Separate {
-        batch: WhirParams::new(batch_hi_vars, true).map_err(|_| batch_hi_vars)?,
+        batch: WhirParams::for_tier(batch_hi_vars, true, tier).map_err(|_| batch_hi_vars)?,
         psi: None,
     })
 }
@@ -920,24 +966,25 @@ impl SplitBatchLayout {
         total_sc_rounds: usize,
         psi_vars: Option<usize>,
         joint_late: bool,
+        tier: SecurityTier,
     ) -> Result<(Self, Vec<Vec<Option<usize>>>, WhirPlan), usize> {
         let (widths, col_block) = first_phase_block_widths(desc, total_sc_rounds);
         if joint_late {
             let layout = Self::new(&widths, false);
             let late = late_layout(desc).expect("linked descriptor has a second phase");
-            let plan = whir_plan(layout.hi.vars, Some(late.vars), psi_vars)?;
+            let plan = whir_plan_for_tier(layout.hi.vars, Some(late.vars), psi_vars, tier)?;
             return Ok((layout, col_block, plan));
         }
         let split = Self::new(&widths, psi_vars.is_some());
         if let Some(ref rem) = split.rem {
-            if let Ok(wp) = whir_plan(split.hi.vars, Some(rem.vars), psi_vars) {
+            if let Ok(wp) = whir_plan_for_tier(split.hi.vars, Some(rem.vars), psi_vars, tier) {
                 return Ok((split, col_block, wp));
             }
             let unsplit = Self::new(&widths, false);
-            let wp = whir_plan(unsplit.hi.vars, None, psi_vars)?;
+            let wp = whir_plan_for_tier(unsplit.hi.vars, None, psi_vars, tier)?;
             return Ok((unsplit, col_block, wp));
         }
-        let wp = whir_plan(split.hi.vars, None, psi_vars)?;
+        let wp = whir_plan_for_tier(split.hi.vars, None, psi_vars, tier)?;
         Ok((split, col_block, wp))
     }
 
@@ -1590,8 +1637,18 @@ pub fn prove_zk_os(
     witness: &Witness,
     t: &mut Transcript,
 ) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
+    prove_zk_os_with_tier(witness, SecurityTier::Standard128, t)
+}
+
+/// Produce a hiding-mode proof at an explicit [`SecurityTier`] (`Everyday80` default or
+/// `Standard128` reference) using fresh OS entropy.
+pub fn prove_zk_os_with_tier(
+    witness: &Witness,
+    tier: SecurityTier,
+    t: &mut Transcript,
+) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
     let mut rng = XofRng::from_os().expect("OS CSPRNG entropy");
-    prove_zk(witness, &mut rng, t)
+    prove_zk_with_tier(witness, tier, &mut rng, t)
 }
 
 /// Produce a hiding-mode proof (`Libra` + column blinding + hiding `dsig-whir`) for `witness`.
@@ -1602,7 +1659,18 @@ pub fn prove_zk(
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
-    prove_zk_grouped(witness, psi_group_size(witness.descriptor()), rng, t)
+    prove_zk_with_tier(witness, SecurityTier::Standard128, rng, t)
+}
+
+/// Produce a hiding-mode proof at an explicit [`SecurityTier`] (`Everyday80` default or
+/// `Standard128` reference).
+pub fn prove_zk_with_tier(
+    witness: &Witness,
+    tier: SecurityTier,
+    rng: &mut XofRng,
+    t: &mut Transcript,
+) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
+    prove_zk_grouped_with_tier(witness, psi_group_size(witness.descriptor()), tier, rng, t)
 }
 
 /// [`prove_zk`] with `k` bus terms per committed inverse ([`PsiGroups`]) instead of
@@ -1615,11 +1683,21 @@ pub fn prove_zk_grouped(
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
+    prove_zk_grouped_with_tier(witness, k, SecurityTier::Standard128, rng, t)
+}
+
+fn prove_zk_grouped_with_tier(
+    witness: &Witness,
+    k: usize,
+    tier: SecurityTier,
+    rng: &mut XofRng,
+    t: &mut Transcript,
+) -> Result<(ZkPiopProof, Vec<KeccakObligation>), WitnessError> {
     witness.check()?;
     if witness.descriptor().second_phase().is_some() {
         return Err(WitnessError::SecondPhase);
     }
-    let committed = zk_commit(witness, k, LinkedTailTarget::Qrom128, rng, t)?;
+    let committed = zk_commit(witness, k, LinkedTailTarget::Qrom128, tier, rng, t)?;
     zk_finish(committed, None, witness.columns(), rng, t)
 }
 
@@ -1645,13 +1723,14 @@ pub fn commit_zk_with_target<'d>(
     if witness.descriptor().second_phase().is_none() {
         return Err(WitnessError::SecondPhase);
     }
-    zk_commit(witness, psi_group_size(witness.descriptor()), target, rng, t)
+    zk_commit(witness, psi_group_size(witness.descriptor()), target, SecurityTier::Standard128, rng, t)
 }
 
 /// A hiding-mode proof whose first-phase commitment is made and absorbed ([`commit_zk`]).
 pub struct ZkCommitted<'d> {
     desc: &'d crate::ir::PiopDescriptor,
     plan: Schedule,
+    tier: SecurityTier,
     layout: SplitBatchLayout,
     blocks: Blocks,
     batch: Vec<Fp>,
@@ -1754,13 +1833,13 @@ impl<'d> ZkPhase2<'d> {
         if let Some((before, external)) = self.rewind {
             // The weakened order: the second-phase commitment is absorbed before the challenge.
             *t = before;
-            let late = commit_late(desc, &c.blocks, &c.whir_plan, raw_cols, rng, t)?;
+            let late = commit_late(desc, &c.blocks, &c.whir_plan, c.tier, raw_cols, rng, t)?;
             draw_phase2_challenge(&external, t);
             protocol::absorb_second_public(desc, raw_cols, t);
             return zk_finish(c, late, raw_cols, rng, t);
         }
         protocol::absorb_second_public(desc, raw_cols, t);
-        let late = commit_late(desc, &c.blocks, &c.whir_plan, raw_cols, rng, t)?;
+        let late = commit_late(desc, &c.blocks, &c.whir_plan, c.tier, raw_cols, rng, t)?;
         zk_finish(c, late, raw_cols, rng, t)
     }
 }
@@ -1817,6 +1896,7 @@ fn commit_late(
     desc: &crate::ir::PiopDescriptor,
     blocks: &Blocks,
     plan: &WhirPlan,
+    tier: SecurityTier,
     raw_cols: &[Vec<Vec<Fp>>],
     rng: &mut XofRng,
     t: &mut Transcript,
@@ -1843,7 +1923,7 @@ fn commit_late(
     let params = if desc.supports_joint_phase2_opening() {
         plan.third().expect("joint phase-two commitment parameters")
     } else {
-        WhirParams::new(layout.vars, true).map_err(|_| WitnessError::NoSchedule { vars: layout.vars })?
+        WhirParams::for_tier(layout.vars, true, tier).map_err(|_| WitnessError::NoSchedule { vars: layout.vars })?
     };
     #[cfg(test)]
     let tampered = fault_hooks::TAMPER_LATE_BLOCK.get().map(|b| {
@@ -1866,6 +1946,7 @@ fn zk_commit<'d>(
     witness: &Witness<'d>,
     k: usize,
     linked_target: LinkedTailTarget,
+    tier: SecurityTier,
     rng: &mut XofRng,
     t: &mut Transcript,
 ) -> Result<ZkCommitted<'d>, WitnessError> {
@@ -1901,6 +1982,7 @@ fn zk_commit<'d>(
             total_sc_rounds,
             pl.as_ref().map(|l| l.vars),
             desc.supports_joint_phase2_opening(),
+            tier,
         )
         .map_err(|vars| WitnessError::NoSchedule { vars })?;
         (g, pl, lay, cb, wp)
@@ -1972,6 +2054,7 @@ fn zk_commit<'d>(
     Ok(ZkCommitted {
         desc,
         plan,
+        tier,
         layout,
         blocks,
         batch,
@@ -2009,6 +2092,7 @@ fn zk_finish(
     let ZkCommitted {
         desc,
         plan,
+        tier: _,
         layout,
         blocks,
         batch,
@@ -2563,13 +2647,13 @@ pub struct ZkClaims {
 /// (`Dsig.Piop.PiopZkVerifier`). Short tables have the wider blinding faces described above.
 #[doc(hidden)]
 pub fn verify_zk_unopened(public: &PublicInputs, proof: &ZkPiopProof, t: &mut Transcript) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, None, t).map(|half| half.claims)
+    verify_zk_piop(public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, SecurityTier::Standard128, None, t).map(|half| half.claims)
 }
 
 /// [`verify_zk_unopened`] with `k` bus terms per committed inverse ([`prove_zk_grouped`]).
 #[doc(hidden)]
 pub fn verify_zk_unopened_grouped(public: &PublicInputs, proof: &ZkPiopProof, k: usize, t: &mut Transcript) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, k, LinkedTailTarget::Qrom128, None, t).map(|half| half.claims)
+    verify_zk_piop(public, proof, k, LinkedTailTarget::Qrom128, SecurityTier::Standard128, None, t).map(|half| half.claims)
 }
 
 /// [`verify_zk_unopened`] for a descriptor with a second phase ([`verify_zk2_closed`]).
@@ -2581,7 +2665,7 @@ pub fn verify_zk2_unopened<'d>(
     phase2_public: Phase2Values<'_, 'd>,
     t: &mut Transcript,
 ) -> Result<ZkClaims, ZkVerifyError> {
-    verify_zk_piop(public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, Some((external, phase2_public)), t)
+    verify_zk_piop(public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, SecurityTier::Standard128, Some((external, phase2_public)), t)
         .map(|half| half.claims)
 }
 
@@ -2603,11 +2687,12 @@ fn verify_zk<'d>(
     proof: &ZkPiopProof,
     k: usize,
     target: LinkedTailTarget,
+    tier: SecurityTier,
     phase2: Option<(&[u8], Phase2Values<'_, 'd>)>,
     t: &mut Transcript,
 ) -> Result<Vec<KeccakObligation>, ZkVerifyError> {
     let PiopHalf { claims: _, layout, whir_plan, psi_params, col_claims, libra_whir_claims, extra_batch_claims, psi_whir_claims, late_layout } =
-        verify_zk_piop(public, proof, k, target, phase2, t)?;
+        verify_zk_piop(public, proof, k, target, tier, phase2, t)?;
     let batch_params = whir_plan.batch();
     let ColClaims { batch: per_column_claims, late: late_per_block } = col_claims;
 
@@ -2706,7 +2791,7 @@ fn verify_zk<'d>(
     }
     if let Some((vars, p2, claims)) = late && !public.descriptor().supports_joint_phase2_opening() {
         let opening = p2.proof.as_ref().ok_or(ZkVerifyError::Shape)?;
-        let params = WhirParams::new(vars, true).map_err(|_| ZkVerifyError::Shape)?;
+        let params = WhirParams::for_tier(vars, true, tier).map_err(|_| ZkVerifyError::Shape)?;
         let mut branch = t.clone();
         branch.absorb(LABEL_OPEN_PHASE2, &[]);
         dsig_whir::verify(&params, &p2.commit, &claims, opening, &mut branch).map_err(ZkVerifyError::Whir)?;
@@ -2746,6 +2831,7 @@ fn verify_zk_piop<'d>(
     proof: &ZkPiopProof,
     k: usize,
     target: LinkedTailTarget,
+    tier: SecurityTier,
     phase2: Option<(&[u8], Phase2Values<'_, 'd>)>,
     t: &mut Transcript,
 ) -> Result<PiopHalf, ZkVerifyError> {
@@ -2783,7 +2869,7 @@ fn verify_zk_piop<'d>(
     let total_sc_rounds = total_sc_rounds(desc, &plan);
     let slot_vars = total_sc_rounds.max(1).next_power_of_two().trailing_zeros() as usize;
     let (layout, col_block, whir_plan) =
-        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars), joint_late)
+        SplitBatchLayout::for_descriptor_with_plan(desc, total_sc_rounds, psi_lay.as_ref().map(|l| l.vars), joint_late, tier)
             .map_err(|_| ZkVerifyError::Shape)?;
     if proof.batch_rem_commit.is_some() != layout.rem.is_some() {
         return Err(ZkVerifyError::Shape);
@@ -3230,7 +3316,7 @@ mod tests {
             fault_hooks::TAMPER_PSI_BLOCK.set(tamper);
             fault_hooks::DROP_PSI_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([4; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            verify_zk(&w.public_inputs(), &proof, psi_group_size(w.descriptor()), LinkedTailTarget::Qrom128, None, &mut Transcript::new(common::PROTOCOL))
+            verify_zk(&w.public_inputs(), &proof, psi_group_size(w.descriptor()), LinkedTailTarget::Qrom128, SecurityTier::Standard128, None, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in [small, large] {
@@ -3255,7 +3341,7 @@ mod tests {
             fault_hooks::TAMPER_BLOCK.set(tamper);
             fault_hooks::DROP_BLOCK.set(drop);
             let (proof, _) = prove_zk(&w, &mut XofRng::from_seed([3; 32]), &mut Transcript::new(common::PROTOCOL)).unwrap();
-            verify_zk(&w.public_inputs(), &proof, psi_group_size(w.descriptor()), LinkedTailTarget::Qrom128, None, &mut Transcript::new(common::PROTOCOL))
+            verify_zk(&w.public_inputs(), &proof, psi_group_size(w.descriptor()), LinkedTailTarget::Qrom128, SecurityTier::Standard128, None, &mut Transcript::new(common::PROTOCOL))
         };
         run(None, None).expect("honest proof verifies");
         for b in 0..blocks {
@@ -3337,7 +3423,7 @@ mod tests {
                 }
                 Ok(())
             };
-            verify_zk(&public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, Some((external, &mut set)), &mut Transcript::new(common::PROTOCOL)).map(|_| ())
+            verify_zk(&public, proof, psi_group_size(public.descriptor()), LinkedTailTarget::Qrom128, SecurityTier::Standard128, Some((external, &mut set)), &mut Transcript::new(common::PROTOCOL)).map(|_| ())
         }
 
         /// A rejection by a check of the protocol, not by the proof's shape.
@@ -3502,7 +3588,7 @@ mod tests {
         set();
         let (proof, _) = prove_zk_grouped(w, k, &mut XofRng::from_seed([21; 32]), &mut Transcript::new(common::PROTOCOL))?;
         let _reset = fault_hooks::Reset;
-        Ok(verify_zk(&w.public_inputs(), &proof, k_verify, LinkedTailTarget::Qrom128, None, &mut Transcript::new(common::PROTOCOL)).map(|_| ()))
+        Ok(verify_zk(&w.public_inputs(), &proof, k_verify, LinkedTailTarget::Qrom128, SecurityTier::Standard128, None, &mut Transcript::new(common::PROTOCOL)).map(|_| ()))
     }
 
     /// The largest group of `k` on `desc`: the negative tests below need a group of several terms.
@@ -3722,5 +3808,38 @@ mod tests {
             assert_eq!(v_claims, p_claims);
             assert_eq!(slot, 2 * m);
         }
+    }
+
+    #[test]
+    fn everyday80_and_standard128_zk_piop_cross_tier_rejection() {
+        let desc = common::load(common::DETVPA_CBOR, common::DETVPA_PIN);
+        let w = common::detvpa_witness(&desc, r#"{"a":"secret"}"#, 6..12);
+        let pub_in = w.public_inputs();
+        let mut rng80 = XofRng::from_seed([0x80; 32]);
+        let (proof80, _) = prove_zk_with_tier(&w, SecurityTier::Everyday80, &mut rng80, &mut Transcript::new(common::PROTOCOL))
+            .expect("Everyday80 prove");
+        let mut rng128 = XofRng::from_seed([0x28; 32]);
+        let (proof128, _) = prove_zk_with_tier(&w, SecurityTier::Standard128, &mut rng128, &mut Transcript::new(common::PROTOCOL))
+            .expect("Standard128 prove");
+
+        verify_zk_closed_with_tier(&pub_in, &proof80, SecurityTier::Everyday80, &mut Transcript::new(common::PROTOCOL))
+            .expect("Everyday80 verify");
+        verify_zk_closed_with_tier(&pub_in, &proof128, SecurityTier::Standard128, &mut Transcript::new(common::PROTOCOL))
+            .expect("Standard128 verify");
+
+        // Everyday80 cuts proof size strictly vs Standard128.
+        let bytes80 = proof80.to_bytes().len();
+        let bytes128 = proof128.to_bytes().len();
+        assert!(bytes80 < bytes128, "Everyday80 ({bytes80} B) must be smaller than Standard128 ({bytes128} B)");
+
+        // Cross-tier proofs must be rejected by transcript-bound WHIR schedule descriptors.
+        assert!(
+            verify_zk_closed_with_tier(&pub_in, &proof80, SecurityTier::Standard128, &mut Transcript::new(common::PROTOCOL)).is_err(),
+            "Everyday80 proof must fail Standard128 verifier"
+        );
+        assert!(
+            verify_zk_closed_with_tier(&pub_in, &proof128, SecurityTier::Everyday80, &mut Transcript::new(common::PROTOCOL)).is_err(),
+            "Standard128 proof must fail Everyday80 verifier"
+        );
     }
 }

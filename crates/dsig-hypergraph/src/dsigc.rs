@@ -18,6 +18,11 @@ pub const CMD_COMPILE_CERT: u8 = 5;
 pub const CMD_COMPILE_MODEL: u8 = 6;
 pub const CMD_CHECK_COEFFECTS: u8 = 7;
 pub const CMD_EVAL_PAN: u8 = 8;
+pub const CMD_LOAD_CATENA_PROG: u8 = 9;
+pub const CMD_LOWER_CATENA_REGION: u8 = 10;
+pub const CMD_LOWER_CATENA_WREGION: u8 = 11;
+pub const CMD_EVAL_CATENA: u8 = 12;
+pub const CMD_EVAL_WREGION: u8 = 13;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DsigcError {
@@ -119,9 +124,16 @@ pub fn resolve_dsigc_bin() -> PathBuf {
 }
 
 struct DsigcProcess {
+    generation: u64,
     _child: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+}
+
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GEN: AtomicU64 = AtomicU64::new(1);
+    GEN.fetch_add(1, Ordering::Relaxed)
 }
 
 impl DsigcProcess {
@@ -143,6 +155,7 @@ impl DsigcProcess {
             .take()
             .ok_or_else(|| DsigcError::Spawn("missing child stdout".into()))?;
         Ok(Self {
+            generation: next_generation(),
             _child: child,
             stdin: BufWriter::new(stdin),
             stdout: BufReader::new(stdout),
@@ -193,8 +206,9 @@ fn cache_slot() -> &'static Mutex<HashMap<(u8, Vec<u8>), Vec<u8>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Execute one command against the persistent `dsigc serve` worker without consulting the cache.
-pub fn call_uncached(cmd_tag: u8, payload: &[u8]) -> Result<Vec<u8>, DsigcError> {
+/// Execute one command against the persistent `dsigc serve` worker without consulting the cache,
+/// returning `(response_bytes, worker_generation)`.
+pub fn call_uncached_with_gen(cmd_tag: u8, payload: &[u8]) -> Result<(Vec<u8>, u64), DsigcError> {
     let mut guard = proc_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -202,9 +216,11 @@ pub fn call_uncached(cmd_tag: u8, payload: &[u8]) -> Result<Vec<u8>, DsigcError>
         if guard.is_none() {
             *guard = Some(DsigcProcess::spawn()?);
         }
-        let res = guard.as_mut().unwrap().exchange(cmd_tag, payload);
+        let proc = guard.as_mut().unwrap();
+        let generation = proc.generation;
+        let res = proc.exchange(cmd_tag, payload);
         match res {
-            Ok(bytes) => return Ok(bytes),
+            Ok(bytes) => return Ok((bytes, generation)),
             Err(e @ DsigcError::Compiler(_)) => return Err(e),
             Err(e) => {
                 *guard = None;
@@ -215,6 +231,20 @@ pub fn call_uncached(cmd_tag: u8, payload: &[u8]) -> Result<Vec<u8>, DsigcError>
         }
     }
     unreachable!()
+}
+
+/// Current generation ID of the active `dsigc serve` worker (`0` if not yet spawned).
+pub fn current_generation() -> u64 {
+    proc_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |p| p.generation)
+}
+
+/// Execute one command against the persistent `dsigc serve` worker without consulting the cache.
+pub fn call_uncached(cmd_tag: u8, payload: &[u8]) -> Result<Vec<u8>, DsigcError> {
+    call_uncached_with_gen(cmd_tag, payload).map(|(b, _)| b)
 }
 
 /// Execute one deterministic `dsigc` command, caching successful responses in memory.

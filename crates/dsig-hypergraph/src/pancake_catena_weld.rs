@@ -1870,11 +1870,6 @@ pub fn prove_region(
     let p = pinned_entry(region, spec)?;
     check_public(&p.circuit, inputs)?;
     let reference = region.eval_honest(inputs)?;
-    if crate::optic_shout::collect_lookup_info(&p.circuit.hg).is_err() {
-        return Err(WeldError::Unsupported(
-            "the circuit reads two lookup tables; the Optic + Shout prover proves one shared table".into(),
-        ));
-    }
     let all_in = fill_witness(p, inputs)?;
     let circ = p.circuit.clone();
     let (full, inner) = prove_optic_with_shout(&circ.hg, &all_in, circ.n_public, t, rng)?;

@@ -32,7 +32,7 @@ pub mod sumcheck;
 pub mod verifier;
 pub mod zk;
 
-pub use params::WhirParams;
+pub use params::{SecurityTier, WhirParams};
 pub use proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 pub use prover::{ProverState, commit, commit_os, open};
 pub use schedule::{Config, Regime, Schedule, ScheduleError};

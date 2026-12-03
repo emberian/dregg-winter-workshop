@@ -151,12 +151,13 @@ fn bind_statement(p: &ShoutParams, table: &[Fp], values: &[Fp], commitment: &Com
 }
 
 fn bind_joint_statement(
-    p: &ShoutParams, table: &[Fp], commitment: &Commitment, r: &[Ext5],
-    beta: Ext5, value: Ext5, t: &mut Transcript,
+    p: &ShoutParams, table: &[Fp], tags: &[Fp], commitment: &Commitment, r: &[Ext5],
+    beta_addr: Ext5, beta_tag: Ext5, value: Ext5, t: &mut Transcript,
 ) {
     bind_statement(p, table, &[], commitment, t);
-    t.absorb_ext(b"shout/joint-query/v2", r);
-    t.absorb_ext(b"shout/joint-claim", &[beta, value]);
+    t.absorb_fp(b"shout/tags", tags);
+    t.absorb_ext(b"shout/joint-query/v3", r);
+    t.absorb_ext(b"shout/joint-claim", &[beta_addr, beta_tag, value]);
 }
 
 /// The `3d` WHIR claims, in a fixed order.
@@ -459,21 +460,29 @@ pub fn commit_indicators(
     Ok((commitment, state, columns))
 }
 
-/// Prove the joint Shout read relation `<eq(r_query, .), T_beta[a]> = claim_beta` for
-/// `T_beta(k) = table[k] + beta_addr * Fp(k)` without revealing individual read values or addresses.
+/// Prove the joint multi-table Shout read relation
+/// `<eq(r_query, .), T_joint[a]> = claim_joint` for
+/// `T_joint(k) = table[k] + beta_addr * Fp(k) + beta_tag * tags[k]`
+/// without revealing individual read values or addresses.
+///
+/// The per-entry `tags[k]` column binds each concatenated table slice to its table ID
+/// (`Dsig.Compiler.WRegion.concatMultiTableFp_sound`), preventing cross-table spillover.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_joint_eval(
     p: &ShoutParams,
     table: &[Fp],
+    tags: &[Fp],
     commitment: Commitment,
     state: dsig_whir::ProverState,
     columns: &[Column],
     r_query: &[Ext5],
     beta_addr: Ext5,
+    beta_tag: Ext5,
     t: &mut Transcript,
 ) -> Result<ShoutProof, ShoutError> {
     p.check()?;
     let (b, n, k) = (1usize << p.log_b, 1usize << p.log_n, 1usize << p.log_k());
-    if table.len() != k || columns.len() != p.d || r_query.len() != p.log_n {
+    if table.len() != k || tags.len() != k || columns.len() != p.d || r_query.len() != p.log_n {
         return Err(ShoutError::Shape);
     }
     let params = p.whir()?;
@@ -512,11 +521,14 @@ pub(crate) fn prove_joint_eval(
     }
     let t_ext: Vec<Ext5> = table
         .iter()
+        .zip(tags)
         .enumerate()
-        .map(|(addr, &tv)| Ext5::from_base(tv) + beta_addr.mul_base(Fp::new(addr as u64)))
+        .map(|(addr, (&tv, &tg))| {
+            Ext5::from_base(tv) + beta_addr.mul_base(Fp::new(addr as u64)) + beta_tag.mul_base(tg)
+        })
         .collect();
     let value = f_table.iter().zip(&t_ext).map(|(&a, &b)| a * b).sum();
-    bind_joint_statement(p, table, &commitment, r_query, beta_addr, value, t);
+    bind_joint_statement(p, table, tags, &commitment, r_query, beta_addr, beta_tag, value, t);
     let (address_rounds, rho, finals) = prove_product(t, DEFAULT_ROUND_LABEL, vec![f_table, t_ext], None);
     let f = finals[0];
     t.absorb_ext(b"shout/f", &[f]);
@@ -545,37 +557,38 @@ pub(crate) fn prove_joint_eval(
     Ok(ShoutProof { commitment, address_rounds, f, cycle_rounds, read_evals, bool_rounds, bool_evals, whir })
 }
 
-/// Verify the joint Shout read relation `<eq(r_query, .), T_beta[a]> = claim_beta` where
-/// `T_beta(k) = table[k] + beta_addr * Fp(k)`.
-///
-/// Note that the multilinear extension of `k = sum_{bit=0}^{log_k - 1} 2^bit * k_bit` at `rho`
-/// evaluates in `O(log K)` time to `sum_{bit} 2^bit * rho[bit]`!
+/// Verify the joint multi-table Shout read relation
+/// `<eq(r_query, .), T_joint[a]> = claim_joint` where
+/// `T_joint(k) = table[k] + beta_addr * Fp(k) + beta_tag * tags[k]`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_joint_eval(
     p: &ShoutParams,
     table: &[Fp],
+    tags: &[Fp],
     r_query: &[Ext5],
     beta_addr: Ext5,
-    claim_beta: Ext5,
+    beta_tag: Ext5,
+    claim_joint: Ext5,
     proof: &ShoutProof,
     t: &mut Transcript,
 ) -> Result<(), ShoutError> {
     p.check()?;
-    if table.len() != 1 << p.log_k() || r_query.len() != p.log_n {
+    if table.len() != 1 << p.log_k() || tags.len() != 1 << p.log_k() || r_query.len() != p.log_n {
         return Err(ShoutError::Shape);
     }
     if proof.read_evals.len() != p.d || proof.bool_evals.len() != p.d {
         return Err(ShoutError::Shape);
     }
     let params = p.whir()?;
-    bind_joint_statement(p, table, &proof.commitment, r_query, beta_addr, claim_beta, t);
-    let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, claim_beta, &proof.address_rounds, p.log_k(), 2).ok_or(ShoutError::Shape)?;
+    bind_joint_statement(p, table, tags, &proof.commitment, r_query, beta_addr, beta_tag, claim_joint, t);
+    let (rho, fin) = verify_rounds(t, DEFAULT_ROUND_LABEL, claim_joint, &proof.address_rounds, p.log_k(), 2).ok_or(ShoutError::Shape)?;
     let id_mle: Ext5 = rho
         .iter()
         .enumerate()
         .map(|(bit, &rb)| rb.mul_base(Fp::new(1u64 << bit)))
         .sum();
-    let t_beta_rho = mle_eval_base(table, &rho) + beta_addr * id_mle;
-    if fin != proof.f * t_beta_rho {
+    let t_joint_rho = mle_eval_base(table, &rho) + beta_addr * id_mle + beta_tag * mle_eval_base(tags, &rho);
+    if fin != proof.f * t_joint_rho {
         return Err(ShoutError::Address);
     }
     t.absorb_ext(b"shout/f", &[proof.f]);
@@ -608,32 +621,40 @@ mod tests {
     use dsig_field::rng::SplitMix64;
 
     #[test]
-    fn joint_read_binds_table_query_weight_and_claim() {
+    fn joint_read_binds_table_tags_query_weight_and_claim() {
         let p = ShoutParams { d: 2, log_b: 2, log_n: 5 };
         let mut rng = SplitMix64::new(19);
         let table: Vec<_> = (0..16).map(|_| rng.fp()).collect();
+        let tags: Vec<_> = (0..16).map(|i| Fp::new((i / 4) as u64)).collect();
         let addresses: Vec<_> = (0..32).map(|_| (rng.next_u64() % 16) as u32).collect();
         let query: Vec<_> = (0..p.log_n).map(|_| rng.ext5()).collect();
         let beta = rng.ext5();
+        let beta_tag = rng.ext5();
         let reads: Vec<_> = addresses.iter().map(|&a| {
-            Ext5::from_base(table[a as usize]) + beta.mul_base(Fp::new(u64::from(a)))
+            Ext5::from_base(table[a as usize])
+                + beta.mul_base(Fp::new(u64::from(a)))
+                + beta_tag.mul_base(tags[a as usize])
         }).collect();
         let claim = dsig_field::poly::mle_eval(&reads, &query);
         let transcript = || Transcript::new(b"joint-read-test");
         let (commitment, state, columns) = commit_indicators(&p, &addresses, &mut XofRng::from_seed([5; 32])).unwrap();
-        let proof = prove_joint_eval(&p, &table, commitment, state, &columns, &query, beta, &mut transcript()).unwrap();
-        let check = |table: &[Fp], query: &[Ext5], beta, claim| {
-            verify_joint_eval(&p, table, query, beta, claim, &proof, &mut transcript())
+        let proof = prove_joint_eval(&p, &table, &tags, commitment, state, &columns, &query, beta, beta_tag, &mut transcript()).unwrap();
+        let check = |table: &[Fp], tags: &[Fp], query: &[Ext5], beta, beta_tag, claim| {
+            verify_joint_eval(&p, table, tags, query, beta, beta_tag, claim, &proof, &mut transcript())
         };
-        assert_eq!(check(&table, &query, beta, claim), Ok(()));
-        assert!(check(&table, &query, beta, claim + Ext5::ONE).is_err());
-        assert!(check(&table, &query, beta + Ext5::ONE, claim).is_err());
+        assert_eq!(check(&table, &tags, &query, beta, beta_tag, claim), Ok(()));
+        assert!(check(&table, &tags, &query, beta, beta_tag, claim + Ext5::ONE).is_err());
+        assert!(check(&table, &tags, &query, beta + Ext5::ONE, beta_tag, claim).is_err());
+        assert!(check(&table, &tags, &query, beta, beta_tag + Ext5::ONE, claim).is_err());
         let mut changed_query = query.clone();
         changed_query[0] += Ext5::ONE;
-        assert!(check(&table, &changed_query, beta, claim).is_err());
+        assert!(check(&table, &tags, &changed_query, beta, beta_tag, claim).is_err());
         let mut changed_table = table.clone();
         changed_table[0] += Fp::ONE;
-        assert!(check(&changed_table, &query, beta, claim).is_err());
+        assert!(check(&changed_table, &tags, &query, beta, beta_tag, claim).is_err());
+        let mut changed_tags = tags.clone();
+        changed_tags[0] += Fp::ONE;
+        assert!(check(&table, &changed_tags, &query, beta, beta_tag, claim).is_err());
     }
 
     #[test]

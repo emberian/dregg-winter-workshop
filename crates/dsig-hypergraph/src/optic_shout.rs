@@ -138,6 +138,8 @@ fn choose_shout_params(
     let log_k = table_len.trailing_zeros() as usize;
     let (d, log_b) = if log_k.is_multiple_of(4) && log_k >= 4 {
         (4, log_k / 4)
+    } else if log_k.is_multiple_of(3) && log_k >= 3 {
+        (3, log_k / 3)
     } else if log_k.is_multiple_of(2) && log_k >= 2 {
         (2, log_k / 2)
     } else {
@@ -151,22 +153,65 @@ fn choose_shout_params(
     Ok(ShoutParams { d, log_b, log_n })
 }
 
-/// The `Lookup` edges and the one table they share; two tables are `Shape`.
-pub(crate) fn collect_lookup_info(hg: &OpenHypergraph) -> Result<(Vec<usize>, Vec<Fp>), OpticShoutError> {
-    let mut lookup_edges = Vec::new();
-    let mut shared_table: Option<Vec<Fp>> = None;
+/// Concatenated multi-table layout matching `Dsig.Compiler.WRegion.concatPublicTablesFp`.
+pub(crate) struct ShoutTableLayout {
+    /// `(edge_idx, table_id, table_offset, table_len)` per `Op::Lookup` edge.
+    pub edges: Vec<(usize, usize, usize, usize)>,
+    /// Power-of-two concatenated values (`flat_vals.len() >= 2` when `!edges.is_empty()`).
+    pub flat_vals: Vec<Fp>,
+    /// Per-entry table-ID tag (`Fp::new(table_id)` inside each slice, `Fp::new(num_tables)` on padding).
+    pub flat_tags: Vec<Fp>,
+}
+
+/// Collect every `Op::Lookup` edge and concatenate all distinct public lookup tables into one
+/// power-of-two Shout table with constant prefix offsets and a table-ID tag column
+/// (`Dsig.Compiler.WRegion.concatMultiTableFp_sound`).
+pub(crate) fn collect_lookup_info(hg: &OpenHypergraph) -> Result<ShoutTableLayout, OpticShoutError> {
+    let mut distinct: Vec<(Vec<Fp>, usize)> = Vec::new();
+    let mut total_len = 0usize;
+    let mut edges = Vec::new();
     for (e, op) in hg.ops().iter().enumerate() {
         if is_lookup(op) {
             let pay = hg.payload(e);
-            match &shared_table {
-                None => shared_table = Some(pay.to_vec()),
-                Some(prev) if prev.as_slice() != pay => return Err(OpticShoutError::Shape),
-                _ => {}
+            if pay.is_empty() {
+                return Err(OpticShoutError::Shape);
             }
-            lookup_edges.push(e);
+            let (tid, offset) = if let Some((idx, (_, off))) =
+                distinct.iter().enumerate().find(|(_, (t, _))| t.as_slice() == pay)
+            {
+                (idx, *off)
+            } else {
+                let idx = distinct.len();
+                let off = total_len;
+                total_len = total_len.checked_add(pay.len()).ok_or(OpticShoutError::Shape)?;
+                distinct.push((pay.to_vec(), off));
+                (idx, off)
+            };
+            edges.push((e, tid, offset, pay.len()));
         }
     }
-    Ok((lookup_edges, shared_table.unwrap_or_default()))
+    if edges.is_empty() {
+        return Ok(ShoutTableLayout {
+            edges,
+            flat_vals: Vec::new(),
+            flat_tags: Vec::new(),
+        });
+    }
+    let padded_len = total_len.max(2).next_power_of_two();
+    let mut flat_vals = Vec::with_capacity(padded_len);
+    let mut flat_tags = Vec::with_capacity(padded_len);
+    for (tid, (tbl, _)) in distinct.iter().enumerate() {
+        flat_vals.extend_from_slice(tbl);
+        flat_tags.extend(core::iter::repeat_n(Fp::new(tid as u64), tbl.len()));
+    }
+    let pad_tag = Fp::new(distinct.len() as u64);
+    flat_vals.resize(padded_len, Fp::ZERO);
+    flat_tags.resize(padded_len, pad_tag);
+    Ok(ShoutTableLayout {
+        edges,
+        flat_vals,
+        flat_tags,
+    })
 }
 
 fn bind_optic_shout_statement(
@@ -228,22 +273,22 @@ pub fn prove_optic_with_shout_from_wires(
         return Err(OpticShoutError::Shape);
     }
     let layers = hg.stratify_cut(is_lookup)?;
-    let (lookup_edges, table) = collect_lookup_info(hg)?;
+    let info = collect_lookup_info(hg)?;
     let n_in = hg.inputs().len();
 
-    let (shout_params, shout_bundle, n_sh) = if lookup_edges.is_empty() {
+    let (shout_params, shout_bundle, n_sh) = if info.edges.is_empty() {
         (None, None, 0usize)
     } else {
-        let sp = choose_shout_params(table.len(), lookup_edges.len())?;
+        let sp = choose_shout_params(info.flat_vals.len(), info.edges.len())?;
         let n_sh = 1usize << sp.log_n;
         let mut addrs = vec![0u32; n_sh];
-        for (m, &e) in lookup_edges.iter().enumerate() {
+        for (m, &(e, _tid, offset, tbl_len)) in info.edges.iter().enumerate() {
             let src_w = hg.sources(e)[0] as usize;
-            let a = wires[src_w].value();
-            if a >= table.len() as u64 {
+            let local = wires[src_w].value();
+            if local >= tbl_len as u64 {
                 return Err(OpticShoutError::Graph(HgError::Index { edge: e }));
             }
-            addrs[m] = a as u32;
+            addrs[m] = (offset as u64 + local) as u32;
         }
         let bundle = commit_indicators(&sp, &addrs, rng).map_err(OpticShoutError::Shout)?;
         (Some(sp), Some((bundle, addrs)), n_sh)
@@ -255,13 +300,13 @@ pub fn prove_optic_with_shout_from_wires(
     for (i, &w) in hg.inputs().iter().enumerate() {
         cut_table[i] = wires[w as usize];
     }
-    if !lookup_edges.is_empty() {
-        for (m, &e) in lookup_edges.iter().enumerate() {
+    if !info.edges.is_empty() {
+        for (m, &(e, _, _, _)) in info.edges.iter().enumerate() {
             let tgt_w = hg.targets(e)[0] as usize;
             cut_table[n_in + m] = wires[tgt_w];
         }
-        for m in lookup_edges.len()..n_sh {
-            cut_table[n_in + m] = table[0];
+        for m in info.edges.len()..n_sh {
+            cut_table[n_in + m] = info.flat_vals[0];
         }
     }
     let (cut_commitment, cut_state) = commit(&w_params, &cut_table, rng);
@@ -301,12 +346,24 @@ pub fn prove_optic_with_shout_from_wires(
         let alpha_addr = mle_eval_base(&addr_fp, &r_sh);
         t.absorb_ext(b"optic-shout/seam", &[alpha_val, alpha_addr]);
         let beta_addr = t.challenge_ext();
-        let s_proof = prove_joint_eval(&sp, &table, s_comm, s_state, &s_cols, &r_sh, beta_addr, t)
-            .map_err(OpticShoutError::Shout)?;
+        let beta_tag = t.challenge_ext();
+        let s_proof = prove_joint_eval(
+            &sp,
+            &info.flat_vals,
+            &info.flat_tags,
+            s_comm,
+            s_state,
+            &s_cols,
+            &r_sh,
+            beta_addr,
+            beta_tag,
+            t,
+        )
+        .map_err(OpticShoutError::Shout)?;
         let eta_val = t.challenge_ext();
         let eta_addr = t.challenge_ext();
         let eq_sh = eq_table(&r_sh);
-        for (m, &e) in lookup_edges.iter().enumerate() {
+        for (m, &(e, _, _, _)) in info.edges.iter().enumerate() {
             let src_w = hg.sources(e)[0] as usize;
             c[src_w] += eta_addr * eq_sh[m];
         }
@@ -372,11 +429,11 @@ pub fn prove_optic_with_shout_from_wires(
         }
     }
     if let Some((eta_val, eq_sh)) = &seam_terms {
-        for (m, &e) in lookup_edges.iter().enumerate() {
+        for (m, &(e, _, _, _)) in info.edges.iter().enumerate() {
             let tgt_w = hg.targets(e)[0] as usize;
             ct[n_in + m] += c[tgt_w] + *eta_val * eq_sh[m];
         }
-        for m in lookup_edges.len()..n_sh {
+        for m in info.edges.len()..n_sh {
             ct[n_in + m] += *eta_val * eq_sh[m];
         }
     }
@@ -419,17 +476,17 @@ pub fn verify_optic_with_shout(
         }
     }
     let layers = hg.stratify_cut(is_lookup)?;
-    let (lookup_edges, table) = collect_lookup_info(hg)?;
+    let info = collect_lookup_info(hg)?;
     let n_in = hg.inputs().len();
 
-    let n_sh = if lookup_edges.is_empty() {
+    let n_sh = if info.edges.is_empty() {
         if proof.shout_params.is_some() || proof.seam_evals.is_some() || proof.shout_proof.is_some()
         {
             return Err(OpticShoutError::Shape);
         }
         0usize
     } else {
-        let expected_sp = choose_shout_params(table.len(), lookup_edges.len())?;
+        let expected_sp = choose_shout_params(info.flat_vals.len(), info.edges.len())?;
         if proof.shout_params != Some(expected_sp)
             || proof.seam_evals.is_none()
             || proof.shout_proof.is_none()
@@ -468,18 +525,40 @@ pub fn verify_optic_with_shout(
         let r_sh = t.challenge_exts(sp.log_n);
         t.absorb_ext(b"optic-shout/seam", &[alpha_val, alpha_addr]);
         let beta_addr = t.challenge_ext();
-        let claim_beta = alpha_val + beta_addr * alpha_addr;
-        verify_joint_eval(&sp, &table, &r_sh, beta_addr, claim_beta, s_proof, t)
-            .map_err(OpticShoutError::Shout)?;
+        let beta_tag = t.challenge_ext();
+        let eq_sh = eq_table(&r_sh);
+        // Public expected tag & offset MLEs across the `n_sh` slots (padded slots have tag 0, offset 0):
+        let mut expected_tag = Ext5::ZERO;
+        let mut expected_offset = Ext5::ZERO;
+        for (m, &(_, tid, offset, _)) in info.edges.iter().enumerate() {
+            if tid != 0 {
+                expected_tag += eq_sh[m].mul_base(Fp::new(tid as u64));
+            }
+            if offset != 0 {
+                expected_offset += eq_sh[m].mul_base(Fp::new(offset as u64));
+            }
+        }
+        let claim_joint = alpha_val + beta_addr * alpha_addr + beta_tag * expected_tag;
+        verify_joint_eval(
+            &sp,
+            &info.flat_vals,
+            &info.flat_tags,
+            &r_sh,
+            beta_addr,
+            beta_tag,
+            claim_joint,
+            s_proof,
+            t,
+        )
+        .map_err(OpticShoutError::Shout)?;
         let eta_val = t.challenge_ext();
         let eta_addr = t.challenge_ext();
-        let eq_sh = eq_table(&r_sh);
-        for (m, &e) in lookup_edges.iter().enumerate() {
+        for (m, &(e, _, _, _)) in info.edges.iter().enumerate() {
             let src_w = hg.sources(e)[0] as usize;
             c[src_w] += eta_addr * eq_sh[m];
         }
-        // Note: padded lookup slots `m in lookup_edges.len()..n_sh` have `addr = 0`, contributing `0` to `alpha_addr`.
-        sigma += eta_val * alpha_val + eta_addr * alpha_addr;
+        // Each lookup wire carries `local_idx_m = global_addr_m - offset_m` (and padded slots have `0`).
+        sigma += eta_val * alpha_val + eta_addr * (alpha_addr - expected_offset);
         Some((eta_val, eq_sh))
     } else {
         None
@@ -539,11 +618,11 @@ pub fn verify_optic_with_shout(
         }
     }
     if let Some((eta_val, eq_sh)) = &seam_terms {
-        for (m, &e) in lookup_edges.iter().enumerate() {
+        for (m, &(e, _, _, _)) in info.edges.iter().enumerate() {
             let tgt_w = hg.targets(e)[0] as usize;
             ct[n_in + m] += c[tgt_w] + *eta_val * eq_sh[m];
         }
-        for m in lookup_edges.len()..n_sh {
+        for m in info.edges.len()..n_sh {
             ct[n_in + m] += *eta_val * eq_sh[m];
         }
     }
