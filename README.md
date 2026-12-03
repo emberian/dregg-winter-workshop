@@ -19,11 +19,9 @@
 
 ## What actually ships today
 
-### 1. Distributed Dark FBA and the Ext5 reference simulator (`dsig-dark-coord`)
-- **Distributed clearing.** `evaluate_role` runs one `Checked<Role<UnixRing>>` per process. Three custodians exchange shares over Unix sockets and check multiplication batches by statistical cut-and-choose (error at most 2⁻¹⁶⁰ per chunk and 2⁻¹²⁸ across at most 2³² chunks per session).
-- **Single-process active-MAC reference.** `clear_ext5_fba` holds all three views, MAC key shares and random tapes in one process. It checks replicated overlaps, Beaver sacrifice and batched Ext5 MACs for 1–2,000 orders on 64 ticks. Integrity failures report the phase. The simulator produces no evidence assigning fault to an individual custodian.
-- **Solana SBF wire parity (`FBA1`)**: `DarkFbaClearingCert` emits byte-exact instructions for [`dreggference-darkfba`](https://github.com/emberian/dreggference) (opcode 0 init, opcode 1 staged/inline settle, opcode 2 single-packet reveal+clear for `N ≤ 256`, and 77-byte settled account state) plus explicit integer Farkas UNSAT refutation locks via `dsig-certs`.
-- **Collaborative Spartan + Libra + WHIR prover** (`src/proof.rs`, `src/committee.rs`): replicated additive witness sharing with `verified_dot_ext5_batch` (`|Ext5| > 2^304`) and view-chain comparison across isolated Unix-socket custodian processes.
+### 1. Post-Committee Shielded Dark FBA & Legacy Reference Simulators (`dsig-dark-coord`)
+- **Post-Committee Shielded Dark FBA (`src/shielded_fba.rs`, `lean/Dsig/DarkCoord/ShieldedFbaSound.lean`):** Replaces both 2-of-3 read collusion and plaintext Solana order opening with Pedersen-folded `O(K = 64)` `co-LegoGroth16` over dishonest-majority `N_c`-of-`N_c` SPDZ (`Everyday80` default: `N_c = 7`, `1`-of-`7` privacy, `80`-bit `edaBit` masking; `Standard128` reference: `N_c = 11`, `1`-of-`11` privacy, `128`-bit `edaBit` masking; `254`-bit BLS12-381 `Fr` active SPDZ MAC; Ferreira simultaneous-opening identifiable abort). Traders submit `48 B` information-theoretically hiding BLS12-381 `G1` Pedersen order commitments `C_i = q_i * G_{side,t} + r_i * H` with client-side `GK-Admit` `1`-of-`128` + `16`-bit strictly positive range proofs (`0` MPC admission gates; batch-verifies `1,024` orders in `52 ms`). Public aggregation yields a single `48 B` `C_book = sum C_i`, proven against the exact `4,676`-constraint (`2^13` QAP domain) Farkas crossing circuit independent of `N`. Emits byte-exact `1,832 B` `FBVK` + `207 B` `dreggference-darkfba` opcode 7 instructions verified on Solana via Agave 4.3.2 `sol_curve_*` BLS12-381 syscalls (`98.8k–104.6k CU` in `443–543 B`, `0 B` plaintext orders on-chain; unfilled resting orders remain hidden forever and roll into `epoch + 1`).
+- **Legacy 3-custodian distributed clearing & Ext5 simulator (`src/dark_fba.rs`, `src/proof.rs`):** `evaluate_role` runs three `Checked<Role<UnixRing>>` processes over Unix sockets with cut-and-choose multiplication verification, collaborative Spartan+Libra+WHIR proofs, and plaintext `FBA1` wire parity (`30.3k–31.1k CU`).
 - **Dark Dispatch & Dark CCE Mediator** (`src/dark_dispatch.rs`, `src/cce.rs`): private 3-period unit commitment with Bellman lower-bound certificates, and 3-custodian `Checked` Coarse Correlated Equilibrium sampling with integer Farkas optimality locks.
 
 ### 2. Law #1 Coprocessors and Standalone Proof Components (`dsig-realcrypto`, `dsig-certs`, `dsig-piop`, `dsig-spine`)
@@ -46,7 +44,18 @@
 
 On AMD EPYC Milan, the two-order release test took 2.08 s including process startup, order admission, distributed clearing, collaborative proving and public verification. Run it with `cargo test --release -p dsig-dark-coord --lib -- --exact dark_fba::isolated_roles::public_proof_from_three_independent_socket_roles`.
 
-### Single-process Ext5 clearing and Solana SBF settlement
+### Post-Committee Shielded Dark FBA (`Everyday80` `N_c = 7` & `Standard128` `N_c = 11`, `0 B` Plaintext Orders on Solana)
+
+Measured via `cargo run --release -p dsig-dark-coord --example emit_shielded_fba` and verified byte-for-byte in Agave 4.3.2 LiteSVM (`dreggference-darkfba` opcode 7 `FBA2` + `dreggference-program` `DRGFBA02` `op = 38..42`):
+
+| Tier (`N_c`) | Orders (`N`) | R1CS / QAP Domain | Online SPDZ Comm / Party | `GK-Admit` Batch Verify | SPDZ Witness + `co-LegoGroth16` (All `N_c` Parties Seq. / Per-Party) | Solana `FBA2` `op7` CU (Unbonded / Bonded) | Signed Tx (`op7`) | Unfilled Resting Orders Hidden (`0 B` On-Chain) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`Everyday80` (`N_c = 7`)** *(Default)* | `64` | `4,676` / `8,192` | `5.75 MiB` | `8 ms` | `1,498 ms` (`~214 ms`/party) | **`98,786` / `99,452 CU`** | **`443 B` / `543 B`** | `31 / 64` |
+| **`Everyday80` (`N_c = 7`)** *(Default)* | `256` | `4,676` / `8,192` | `5.75 MiB` | `18 ms` | `1,320 ms` (`~189 ms`/party) | **`103,605` / `104,559 CU`** | **`443 B` / `543 B`** | `121 / 256` |
+| **`Everyday80` (`N_c = 7`)** *(Default)* | `1,024` | `4,676` / `8,192` | `5.75 MiB` | `52 ms` | `1,395 ms` (`~199 ms`/party) | **`103,605` / `104,523 CU`** | **`443 B` / `543 B`** | `523 / 1,024` |
+| **`Standard128` (`N_c = 11`)** *(Ref)* | `256` | `4,676` / `8,192` | `9.74 MiB` | `19 ms` | `3,163 ms` (`~288 ms`/party) | **`103,605` / `104,379 CU`** | **`443 B` / `543 B`** | `120 / 256` |
+
+### Legacy Single-process Ext5 clearing and Solana SBF settlement (`FBA1`)
 Simulator timings on AMD EPYC (`--release`, commit `b559cd2`) and cross-verified 9/9 byte-exact against the compiled `dreggference_darkfba.so` SBF binary in LiteSVM (`N = 16, 64, 256` across opcodes 1 & 2, 77/77 B state match):
 
 | Batch Size (`N`) | Single-process clear | Cert Size | Single-Packet `op2` Ix | Solana SBF `op1` / `op2` CU | Solana Signed Tx (`op2`) |
@@ -62,7 +71,7 @@ Simulator timings on AMD EPYC (`--release`, commit `b559cd2`) and cross-verified
 
 ### Lean 4 Formal Assurance (`0 sorry`)
 - The Lean library covers descriptor semantics, proximity bounds and cryptographic arithmetic. The scope of a result depends on its public statement and assumptions.
-- **Dark FBA.** `Dsig/DarkCoord/DarkFbaSound.lean` covers strong duality, the integer Farkas refutation, batched MAC residuals, Beaver sacrifice and canonical bit decomposition. A failed MAC check establishes detection.
+- **Dark FBA.** `Dsig/DarkCoord/ShieldedFbaSound.lean` mechanizes (`0 sorry`, 13/13 `#audit_iacr_theorem` pass) the deployed `Everyday80` (`N_c = 7`) and `Standard128` (`N_c = 11`) parameters directly inside the theorems: homomorphic Pedersen book aggregation and `B[t], A[t] < 2^32 < r` no-wrap, exact `GK-Admit` `[1, 65535]` bit weights, `K = 64` Farkas crossing optimality with an explicit witness extractor (`clearSpec (extractHistogram pub w) = pub`) and inhabited honest-witness check, `1`-of-`N_c` additive share privacy bijection, perfect post-quantum Pedersen commitment hiding, invariance of public clearing under unfilled resting-order mutations, `< 2^-254` SPDZ MAC forgery uniqueness, and Ferreira identifiable-abort non-griefing. `Dsig/DarkCoord/DarkFbaSound.lean` covers the legacy 3-party Ext5 Farkas certificate and sacrifice bounds.
 - **`lean-arklib/` & `lean-real/`**: `lean-arklib` checks the WHIR Johnson-linear bound (DKT26 Thm 5.12) and `lean-real` checks unique-decoding & Johnson list bounds over 400-bit (`50 B`) Merkle QROM/ROM envelopes; `lake exe dsig-emit --check` enforces byte-exact agreement between Lean-emitted `.dsig.cbor` artifacts and checked-in pins.
 - **`dsig-satkat`**: cross-language fixtures compare Lean's `checkSatBool` with the Rust interpreter on honest and mutated witnesses. The Ext5 guardrail fixtures include an altered fifth slash-tag coordinate.
 
@@ -89,8 +98,8 @@ cargo test --release -p dsig-piop --test law1_ast_gate && cargo test --release -
 
 Read [`notes/theorem-chain.md`](notes/theorem-chain.md) and [`GROUNDING.md`](GROUNDING.md) before citing any theorem as covering an end-to-end Rust binary:
 
-1. **Settlement visibility.** Solana settlement (opcodes 1 and 2) reveals the plaintext book, including unfilled orders, so SBF can check optimality. The Ext5 simulator can inspect the whole book throughout the run.
-2. **Custodian model.** The distributed clearing and collaborative proving engines assume at most one corrupt custodian and authenticated pairwise setup. Order count, epoch and timing are public. The Ext5 simulator exercises protocol arithmetic on one host.
+1. **Settlement visibility.** The primary Post-Committee Shielded Dark FBA path (`FBA2`, `dreggference-darkfba` opcode 7) publishes `0 B` of plaintext orders on Solana; unfilled resting limit orders remain hidden behind information-theoretically hiding BLS12-381 Pedersen commitments. The legacy `FBA1` path (opcodes 1, 2, 5) publishes plaintext orders so SBF can re-execute `verify()` directly.
+2. **Custodian model.** Shielded Dark FBA (`src/shielded_fba.rs`) uses dishonest-majority `N_c`-of-`N_c` SPDZ (`N_c = 7` `Everyday80` / `N_c = 11` `Standard128`), requiring only `1` honest custodian out of `N_c` for privacy, paired with `DRGFBA02` Ferreira identifiable abort. The legacy `evaluate_role` engine assumes at most `1` of `3` corrupt custodians. Order count, epoch, and timing remain public.
 3. **PIOP verifier refinement.** The ideal-oracle hiding theorems in `PiopZkSoundMain.lean` cover validated eval checks through `SatEval`. Rust decoding and verification still need an end-to-end refinement argument. A composed zero-knowledge simulator remains open.
 4. **Remaining Rust-authored relations:** Only `dsig-catena/src/lower.rs` (30 of 2,495 corpus definitions, soundness open) remains in `OPEN_MOVES` under `notes/law1-inventory.md`; the dark-coord R1CS batch/dispatch circuits now load Lean-emitted templates under `TAPE_HOME` and hypergraph/Region IRs live under typed `SCOPED_HOMES`.
 5. **Cryptographic caveats:** `P-256` proofs do not re-prove that the NIST P-256 curve order `n` has cofactor 1; `ML-DSA-65` `verifyDecoded 2` covers 2-block `SampleInBall` challenges; `dsig-lattice-pcs` is binding (not hiding); `BitZ` `bridge_hvzk` holds in an interactive model with ideal commitments (excluding Merkle trees and Fiat–Shamir).

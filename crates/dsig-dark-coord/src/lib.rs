@@ -17,6 +17,7 @@ pub mod dark_dispatch;
 pub mod dark_fba;
 mod poseidon2;
 mod proof;
+pub mod shielded_fba;
 pub mod tape_loader;
 mod witness;
 
