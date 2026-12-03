@@ -63,6 +63,7 @@ pub extern "C" fn spray_run(k: u32, n_cols: u32, rows: u32, devices: u32, loss_p
         loss: loss_pm as f64 / 1000.0,
         byzantine: byz_pm as f64 / 1000.0,
         droplets: rows + 4,
+        max_strip_bytes: usize::MAX,
         seed: seed as u64,
         ..SprayConfig::default()
     };
