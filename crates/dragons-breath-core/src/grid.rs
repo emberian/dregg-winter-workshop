@@ -20,11 +20,11 @@ use ed25519_dalek::VerifyingKey;
 pub trait RowCode {
     type Error: Debug;
     /// The masked query for droplet `id`.
-    fn droplet(&self, id: u64) -> Mat;
+    fn droplet(&mut self, id: u64) -> Mat;
     /// Public-weight, secret-free check that `response` is `query(id) * W`.
     fn spark_check(&self, id: u64, response: &Mat) -> bool;
     /// Recover the clear product from verified droplet responses.
-    fn ignite(&self, responses: &[(u64, Mat)]) -> Result<Mat, Self::Error>;
+    fn ignite(&mut self, responses: &[(u64, Mat)]) -> Result<Mat, Self::Error>;
 }
 
 /// A strip worker as seen by the client. `None` is a straggler; a wrong answer is whatever the
@@ -172,7 +172,7 @@ impl Grid2D {
     /// Run the whole pipeline for the given droplet ids against a fleet of devices.
     pub fn run<R: RowCode, D: StripDevice>(
         &self,
-        code: &R,
+        code: &mut R,
         ids: &[u64],
         devices: &mut D,
     ) -> Result<GridOutcome, GridError<R::Error>> {
@@ -219,3 +219,16 @@ impl Grid2D {
 
 #[cfg(test)]
 mod tests;
+
+impl RowCode for crate::spray::Sprayer<'_> {
+    type Error = crate::spray::SprayError;
+    fn droplet(&mut self, id: u64) -> Mat {
+        crate::spray::Sprayer::droplet(self, id).query
+    }
+    fn spark_check(&self, id: u64, response: &Mat) -> bool {
+        crate::spray::Sprayer::spark_check(self, id, response)
+    }
+    fn ignite(&mut self, responses: &[(u64, Mat)]) -> Result<Mat, Self::Error> {
+        crate::spray::Sprayer::ignite(self, responses)
+    }
+}

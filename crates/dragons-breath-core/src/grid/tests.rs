@@ -27,14 +27,14 @@ impl ClearRows {
 
 impl RowCode for ClearRows {
     type Error = &'static str;
-    fn droplet(&self, id: u64) -> Mat {
+    fn droplet(&mut self, id: u64) -> Mat {
         let i = id as usize;
         self.x.rows(i * self.rows_per, (i + 1) * self.rows_per)
     }
     fn spark_check(&self, id: u64, response: &Mat) -> bool {
-        matmul(response, &self.secret) == matmul(&self.droplet(id), &self.w_secret)
+        matmul(response, &self.secret) == matmul(&self.x.rows(id as usize * self.rows_per, (id as usize + 1) * self.rows_per), &self.w_secret)
     }
-    fn ignite(&self, responses: &[(u64, Mat)]) -> Result<Mat, &'static str> {
+    fn ignite(&mut self, responses: &[(u64, Mat)]) -> Result<Mat, &'static str> {
         let mut sorted: Vec<&(u64, Mat)> = responses.iter().collect();
         sorted.sort_by_key(|r| r.0);
         if sorted.len() * self.rows_per != self.x.r {
@@ -131,10 +131,10 @@ fn run_grid(k: usize, n_cols: usize, strips: usize, n: usize, e: usize, droplets
     let (mut fleet, workers) = Fleet::new(&w, &fountain, n, 250, byz);
     let encode = t0.elapsed();
     let grid = Grid2D::new(fountain, n, e, workers.clone()).unwrap();
-    let code = ClearRows::new(xin.clone(), rows_per, &w);
+    let mut code = ClearRows::new(xin.clone(), rows_per, &w);
     let ids: Vec<u64> = (0..droplets as u64).collect();
     let t1 = Instant::now();
-    let out = grid.run(&code, &ids, &mut fleet).expect("grid run");
+    let out = grid.run(&mut code, &ids, &mut fleet).expect("grid run");
     let total = t1.elapsed();
     Run { out, clear: matmul(&xin, &w), encode, total, device: fleet.busy, workers }
 }
@@ -199,8 +199,8 @@ fn grid_below_threshold_reports_decode_failure() {
     let fountain = ColumnFountain::new(24, 48, 6).unwrap();
     let (mut fleet, workers) = Fleet::new(&w, &fountain, 12, 600, &[]);
     let grid = Grid2D::new(fountain, 12, 2, workers).unwrap();
-    let code = ClearRows::new(xin, 2, &w);
-    assert!(matches!(grid.run(&code, &[0, 1], &mut fleet), Err(GridError::Ignite(_))));
+    let mut code = ClearRows::new(xin, 2, &w);
+    assert!(matches!(grid.run(&mut code, &[0, 1], &mut fleet), Err(GridError::Ignite(_))));
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn grid_drops_unsigned_and_forged_answers() {
     let fountain = ColumnFountain::new(24, 48, 6).unwrap();
     let (mut fleet, workers) = Fleet::new(&w, &fountain, 12, 0, &[]);
     let grid = Grid2D::new(fountain, 12, 2, workers).unwrap();
-    let code = ClearRows::new(xin.clone(), 2, &w);
+    let mut code = ClearRows::new(xin.clone(), 2, &w);
     let mut tamper = |task: u32, ctx: [u8; 32], q: &Mat| {
         let mut a = fleet.answer(task, ctx, q)?;
         match task {
@@ -221,7 +221,7 @@ fn grid_drops_unsigned_and_forged_answers() {
         }
         Some(a)
     };
-    let out = grid.run(&code, &[0], &mut tamper).unwrap();
+    let out = grid.run(&mut code, &[0], &mut tamper).unwrap();
     assert_eq!(out.output, matmul(&xin, &w));
     assert_eq!(out.droplets[0].answered, 10);
     assert!(out.droplets[0].bad.is_empty());
@@ -243,4 +243,26 @@ fn grid_rejects_bad_geometry() {
     let f = ColumnFountain::new(8, 16, 4).unwrap();
     assert!(Grid2D::new(f, 5, 1, BTreeMap::new()).is_err());
     assert!(ColumnFountain::new(8, 15, 4).is_err());
+}
+
+#[test]
+fn grid_with_real_sprayer_everyday80() {
+    use crate::raa::WeightHint;
+    use crate::security::{Params, SecurityTier};
+    use crate::spray::Sprayer;
+    // 576 x 1536 weight, 12 strips of 128 columns, 24 tasks (25% silent, 2 poisoners).
+    let byz = [3u32, 20];
+    let mut x = Xof::new(&[b"grid-test", b"sprayer"]);
+    let w = Mat::rand(576, 1536, &mut x);
+    let xin = Mat::rand(4, 576, &mut x);
+    let p = Params::new(SecurityTier::Everyday80, 576, 4, 2).unwrap();
+    let hint = WeightHint::new(w.clone(), &p, &[1u8; 32]);
+    let mut sp = Sprayer::new(&p, &hint, &[2u8; 32], &xin, b"grid");
+    let fountain = ColumnFountain::new(576, 1536, 12).unwrap();
+    let (mut fleet, workers) = Fleet::new(&w, &fountain, 24, 250, &byz);
+    let grid = Grid2D::new(fountain, 24, 2, workers).unwrap();
+    let ids: Vec<u64> = (0..9).collect();
+    let out = grid.run(&mut sp, &ids, &mut fleet).expect("grid run");
+    assert_eq!(out.output, matmul(&xin, &w));
+    assert!(out.failed.is_empty());
 }
