@@ -12,6 +12,7 @@ use base64::Engine;
 use dark_pouw::stream_reinspire::{DirectStreamSketch, StreamParams};
 use dark_pouw::xof::SeedSource;
 use dreggference_node::binwire::QueryBinReq;
+use dreggference_node::cli_total;
 use dreggference_node::chain::{derive_ata, load_keypair_file, ChainClient, RpcChainClient};
 use dreggference_node::channel::{
     ChannelSessionError, ColumnWatcher, Evidence, KeygateSigner, LocalSigner, StateSigner,
@@ -78,6 +79,7 @@ NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
   watcher                Run zero-leakage Bounty Watcher (--listen HOST:PORT --weights FILE [--matrix K:N:FILE ...])
 "#
     );
+    eprintln!("{}", cli_total::USAGE);
 }
 
 struct ArgParser {
@@ -158,6 +160,11 @@ fn run() -> Result<(), String> {
     let sub = p
         .next()
         .ok_or_else(|| "missing subcommand (run with --help)".to_string())?;
+
+    if cli_total::handles(&sub) {
+        let rest = std::iter::from_fn(|| p.next()).collect();
+        return cli_total::run(&sub, &rpc_url, program_id_opt.as_deref(), rest);
+    }
 
     // Offline preparation subcommands do not require RPC or --program-id.
     match sub.as_str() {
