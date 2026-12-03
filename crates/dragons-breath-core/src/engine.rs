@@ -37,6 +37,9 @@ pub struct SprayConfig {
     /// Upper bound on the bytes of one coded strip (`4 * K * width`).
     pub max_strip_bytes: usize,
     pub seed: u64,
+    /// Pure `Cauchy-Ramp x Output-Column` mode: no dual-LPN noise, so the client keeps no `G^T W` and the
+    /// per-weight hint shrinks to the `K x probes` probe image. Default `false`.
+    pub weightless_ramp: bool,
 }
 
 impl Default for SprayConfig {
@@ -50,6 +53,7 @@ impl Default for SprayConfig {
             droplets: 4,
             max_strip_bytes: 180_000,
             seed: 1,
+            weightless_ramp: false,
         }
     }
 }
@@ -126,7 +130,15 @@ impl SprayEngine {
     }
 
     fn build(&self, key: u64, w: Mat, k_rows: usize) -> Result<Projection, String> {
-        let params = Params::new(self.cfg.tier, w.r, k_rows, self.cfg.ramp_t).map_err(|e| format!("{e:?}"))?;
+        let params = if self.cfg.weightless_ramp {
+            // No noise, so there is no ISD search to satisfy and any inner dimension is feasible.
+            let mut p = Params::new(SecurityTier::TestFast, w.r, k_rows, self.cfg.ramp_t).map_err(|e| format!("{e:?}"))?;
+            p.tier = self.cfg.tier;
+            p.noise_weight = 0;
+            p
+        } else {
+            Params::new(self.cfg.tier, w.r, k_rows, self.cfg.ramp_t).map_err(|e| format!("{e:?}"))?
+        };
         let mut seed = [0u8; 32];
         seed[..8].copy_from_slice(&key.to_le_bytes());
         seed[8..16].copy_from_slice(&self.cfg.seed.to_le_bytes());
@@ -148,6 +160,11 @@ impl SprayEngine {
         );
         let hint = WeightHint::new(w, &params, &seed);
         Ok(Projection { params, hint, grid, fleet })
+    }
+
+    /// Bytes of client-side hint held for the projection behind `key` and `rows`.
+    pub fn hint_bytes(&self, key: u64, rows: usize) -> Option<usize> {
+        self.projections.get(&(key, rows)).map(|p| p.hint.bytes())
     }
 
     /// Strip count of the projection behind `key` for `rows`-row inputs.

@@ -5,3 +5,5 @@ pub mod dead_drop;
 pub mod tiny_llm;
 pub mod gguf;
 pub mod backend;
+pub mod hypergraph_bridge;
+pub mod sparse_moe;
