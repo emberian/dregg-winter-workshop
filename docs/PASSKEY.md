@@ -44,7 +44,11 @@ one-time-padded MACs:
      `CircleEcdsaLinked`.
 
 The implemented subset supports ES256 keys, 37-byte authenticator data, and
-`1 <= prefix_len < cdj_len <= 256` (no WebAuthn extensions or cross-origin assertions).
+`1 <= prefix_len < cdj_len <= 512` (no WebAuthn extensions or cross-origin assertions). The bound is
+`cdjMaxLen` in `lean/PanZk/Passkey/ClientDataDfa.lean` and `MAX_CDJ_LEN` in `glue_gen.rs`: the pinned
+`cdj_dfa.dsig.cbor` is `cdjDescriptor 9`, the automaton on 512 symbols. Real assertions need it: Chrome adds a
+random `other_keys_can_be_added_here` member that takes a localhost assertion from 135 to 244 bytes, and
+Android and cross-origin assertions run to about 450.
 [Binary circuit](../crates/panzk-passkey/src/vole.rs) · [Circle-P256 Lean](https://github.com/emberian/dsig-v2/blob/ba207995769ed9b02e5e55936a1765b323d8b224/lean/Dsig/Crypto/CircleP256.lean) · [Regression tests](../crates/panzk-passkey/tests/hiding.rs)
 
 ## Proof size and cost
@@ -72,6 +76,36 @@ Standalone `dsig-circle-p256` ECDSA (without `MacLink`) on the same 32-core EPYC
 (`bench_circle_p256`, `DSIG_THREADS=32`, Peak RSS `124 MiB` across all four runs):
 - `Everyday80`: `69,843 B` (`68.2 KiB`), prove `123.3 ms` (`289.5 ms` 1-thread), verify `25.7 ms` (`21.4 ms` 1-thread).
 - `Standard128` (`QROM-128`): `130,929 B` (`127.9 KiB`), prove `193.9 ms` (`292.8 ms` 1-thread), verify `47.5 ms` (`43.8 ms` 1-thread).
+
+## In the browser (`wasm32`, `+simd128`)
+
+[`crates/panzk-passkey-wasm`](../crates/panzk-passkey-wasm) compiles the same prover and verifier to
+`docs/panzk_passkey.wasm` (`scripts/build_passkey_wasm.sh`, 4.7 MB, no imports, no JavaScript cryptography).
+[`docs/studio.js`](studio.js) calls `navigator.credentials.create()` and `.get()`, and a Web Worker
+([`docs/passkey_worker.js`](passkey_worker.js)) feeds the authenticator's DER ES256 signature, `authenticatorData` and
+`clientDataJSON` to `prove_webauthn_assertion`, then to `verify_webauthn_proof`. The 32-byte seed is
+`crypto.getRandomValues`; there is one thread, so every `par` call site runs sequentially.
+
+[`validation/passkey_wasm_playwright.mjs`](../validation/passkey_wasm_playwright.mjs) drives it in headless Chromium
+with a CDP virtual CTAP2 authenticator, served from `127.0.0.1` (`localhost` mapped to it, since RP IDs cannot be IP
+addresses). Measured on an Apple-silicon laptop, 3 runs per tier, `RUNS=3`:
+
+| Tier | `clientDataJSON` | Prove | Verify | Proof |
+|---|---|---|---|---|
+| `Everyday80` | 135 B | `3.80–3.94 s` | `0.68 s` | `193.5–193.9 KB` |
+| `Everyday80` | 244 B (Chrome's extra member; first run, cold) | `7.20 s` | `1.19 s` | `219.5 KB` |
+| `Standard128` | 135 B | `4.75–4.93 s` | `0.81 s` | `328.1–328.9 KB` |
+
+Tampering with one proof bit or one challenge bit is rejected in both tiers, and a proof made in WebAssembly verifies
+under the native verifier. `cargo test --release -p panzk-passkey-wasm --test webauthn` proves real ES256 assertions of
+195, 300, 450 and 512 bytes natively, and refuses 513.
+
+Porting to a 32-bit `usize` found two bugs the 64-bit targets hid: the Ligero geometry estimate multiplied
+`queries * rows * 8` in `usize`, which wraps and chose a multi-gigabyte matrix, and a 400 KiB lookup table overflowed the
+1 MiB wasm stack. WebAssembly has no carryless multiply, so `dsig-binfield` builds a `64 x 64` product from three
+integer-multiply `32 x 32` products (`clmul_imul`), and `dsig-field` has a two-state `i64x2` Keccak kernel. Together they
+took the prove from `5.9–7.1 s` to `4.0 s` in V8. A `i8x16_swizzle` nibble-table multiply was designed but not built:
+it costs about as many operations as the table method it would replace, and the integer-multiply route measured faster.
 
 ## Reproducing
 

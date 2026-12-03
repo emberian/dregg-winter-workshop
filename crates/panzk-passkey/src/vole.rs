@@ -43,7 +43,7 @@ pub const SHARED_NUMBER_BITS: usize = 256;
 pub const MASK_BITS: usize = crate::mac::MASK_BITS;
 
 /// The compact lowered XOR-AND glue circuit for any valid `(cdj_len, prefix_len)` with
-/// `1 <= prefix_len < cdj_len <= 256`.
+/// `1 <= prefix_len < cdj_len <= 512`.
 pub fn lowered_glue(cdj_len: usize, prefix_len: usize) -> Option<&'static Circuit> {
     static CACHE: OnceLock<Mutex<HashMap<(usize, usize), &'static Circuit>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
