@@ -38,9 +38,23 @@ async function main() {
       if (msg.type() === "error") errors.push(msg.text());
     });
 
-    // 1. Live HTTP check of all 4 tabs + compiled Rust hfhss_wire.wasm interactions
+    // 1. Live HTTP check of all 4 tabs + compiled Rust hfhss_wire.wasm interactions + live Devnet state fetch
     await page.goto("http://127.0.0.1:" + server.address().port);
     await page.waitForFunction(() => document.querySelector("#ch-verdict-title").textContent.startsWith("VERIFIED"));
+
+    // Verify pre-filled live Devnet Program IDs & finalized tx links + live read-only Devnet RPC fetch
+    assert.equal(await page.locator("#prog-core").inputValue(), "Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En");
+    assert.equal(await page.locator("#prog-col").inputValue(), "CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4");
+    assert.match(await page.locator("#devnet-tx-links").innerText(), /PTJ1 RESOLVE_CELL/);
+    await page.locator("#btn-query-rpc").click();
+    await page.waitForFunction(
+      () => document.querySelector("#rpc-status-text").textContent.includes("Live RPC sync complete"),
+      { timeout: 20000 }
+    );
+    const liveLog = await page.locator("#rpc-account-log").innerText();
+    assert.match(liveLog, /ProtocolConfig:.*DRGCONF4/);
+    assert.match(liveLog, /ModelRecord:.*manifest\(2 matrices\)/);
+    assert.match(liveLog, /SlashedMarker:.*DRGCSL01/);
 
     // Tab 1: DRGCHN01 channel split, tamper rejection, and signed OPEN_CHANNEL tx preview
     await page.locator("#btn-pay-sol").click();

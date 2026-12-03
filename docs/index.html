@@ -34,7 +34,7 @@
           <strong class="mono" style="font-size:12.5px;">SOLANA RPC</strong>
           <button type="button" class="btn btn-sm btn-active" id="btn-preset-devnet">Devnet (api.devnet.solana.com)</button>
           <button type="button" class="btn btn-sm" id="btn-preset-localnet">Localnet (127.0.0.1:8899)</button>
-          <button type="button" class="btn btn-sm btn-primary" id="btn-query-rpc">Query Live Accounts</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-query-rpc">Fetch Live Devnet State (api.devnet.solana.com)</button>
         </div>
         <span class="pill pill-amber">Mainnet-Beta Hard-Blocked</span>
       </div>
@@ -45,19 +45,21 @@
           <input id="rpc-url" type="text" value="https://api.devnet.solana.com" spellcheck="false">
         </div>
         <div class="field">
-          <label for="prog-core">dreggference-program ID</label>
-          <input id="prog-core" type="text" placeholder="Optional deployed base58 program ID" spellcheck="false">
+          <label for="prog-core">dreggference-program ID (<a href="https://explorer.solana.com/address/Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En?cluster=devnet">Devnet Explorer</a>)</label>
+          <input id="prog-core" type="text" value="Dn9oFTTPeNFbHBmgBUZPr97NPVv3XkcfAFrKPUN9u3En" spellcheck="false">
         </div>
         <div class="field">
-          <label for="prog-col">dreggference-col-dispute ID</label>
-          <input id="prog-col" type="text" placeholder="Optional deployed PTJ1/PTC1 program ID" spellcheck="false">
+          <label for="prog-col">dreggference-col-dispute ID (<a href="https://explorer.solana.com/address/CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4?cluster=devnet">Devnet Explorer</a>)</label>
+          <input id="prog-col" type="text" value="CRAoVPesiaS7TdLJFNLLfaUFXh4mgnhfcyLiNzYFRuP4" spellcheck="false">
         </div>
       </div>
 
       <div class="rpc-status-row">
-        <span id="rpc-status-text">Compiled Rust hfhss_wire.wasm active offline. Select Devnet or Localnet and click Query Live Accounts to decode DRGCONF4, DRGREG02, DRGMODL2, DRGOPBD4, DRGCHN01, DRGDISP1, DRGSLSH1, PTJ1, and PTC1 accounts.</span>
+        <span id="rpc-status-text">Compiled Rust hfhss_wire.wasm active offline. Click Fetch Live Devnet State to decode live DRGCONF4, DRGREG02, DRGMODL2 (2-layer ModelManifest), DRGOPBD4, DRGCHN01, DRGCCS01, DRGCSL01, PTJ1, and PTC1 accounts from api.devnet.solana.com.</span>
         <span class="mono" id="rpc-slot-text">slot: &mdash;</span>
       </div>
+
+      <div id="devnet-tx-links" style="margin-top: 10px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;"></div>
 
       <div class="wallet-bar" aria-label="Solana wallet connection">
         <div class="wallet-list">
@@ -101,14 +103,14 @@
     <section id="tab-channels" class="tab-panel active" role="tabpanel">
       <div class="grid-4">
         <div class="kpi">
-          <div class="kpi-label">Zero-Alloc SBF Programs</div>
-          <div class="kpi-val">150.6 KB + 44.5 KB</div>
-          <div class="kpi-sub">Pinocchio 0.12.0 &middot; 0 B heap &middot; 14 + 7 opcodes</div>
+          <div class="kpi-label">Zero-Alloc SBF Programs (Live Devnet)</div>
+          <div class="kpi-val">149.6 KB + 41.8 KB</div>
+          <div class="kpi-sub">Pinocchio 0.12.0 &middot; SBPFv3 &middot; 0 B heap &middot; 14 + 7 opcodes</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">DRGCHN01 Channel Settlement</div>
-          <div class="kpi-val">2 txs / 10,000 prompts</div>
-          <div class="kpi-sub">25.2k CU open + 43.1k CU close &middot; 100% rent recycled</div>
+          <div class="kpi-val">2 txs / session</div>
+          <div class="kpi-sub">28.3k CU open + 42.3k CU close (live Devnet) &middot; 100% rent refunded</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">$DREGG Treasury Fee</div>
@@ -338,10 +340,10 @@
         <div class="card">
           <h2>
             <span>PTJ1 Multi-Width Fraud Court (Bonsai 27B)</span>
-            <span class="pill pill-devnet">132,095 CU</span>
+            <span class="pill pill-devnet">132,110 CU Live Devnet</span>
           </h2>
           <p class="subtitle">
-            <span class="mono">dreggference-col-dispute</span> (<span class="mono">44,464 B</span>, <span class="mono">0 B</span> heap)
+            <span class="mono">dreggference-col-dispute</span> (<span class="mono">41,824 B</span> SBPFv3, <span class="mono">0 B</span> heap)
             judges any single forged column <span class="mono">j*</span> across all four Bonsai input widths
             <span class="mono">K &isin; {5120, 6144, 10240, 17408}</span> and <span class="mono">N &le; 248,320</span>
             without revealing the user's plaintext prompt (masked row <span class="mono">B</span> only).
@@ -426,7 +428,7 @@
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>Instruction</th><th class="num">LiteSVM CU</th><th class="num">Localnet CU</th><th>Notes</th></tr>
+                <tr><th>Instruction</th><th class="num">LiteSVM CU</th><th class="num">Live Devnet CU</th><th>Notes</th></tr>
               </thead>
               <tbody id="cu-bench-tbody"></tbody>
             </table>
