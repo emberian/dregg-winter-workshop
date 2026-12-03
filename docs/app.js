@@ -668,10 +668,14 @@
     `;
   }
 
-  // Precompute baseline honest curves for SVG even when a tamper errors early
-  const fbaBaseline = verifyDarkFba(fbaBookBase, decodeFbaFills(fbaFillsBase), fbaFix.price, fbaFix.dual);
+  // Lazily precompute baseline honest curves once hfhss_wire.wasm is ready
+  let fbaBaseline = null;
 
-  function runFbaScenario(bookBytes, fills, price, dual) {
+  async function runFbaScenario(bookBytes, fills, price, dual) {
+    await window.dreggCrypto.ready;
+    if (!fbaBaseline) {
+      fbaBaseline = verifyDarkFba(fbaBookBase, decodeFbaFills(fbaFillsBase), fbaFix.price, fbaFix.dual);
+    }
     const res = verifyDarkFba(bookBytes, fills, price, dual);
     const pill = document.getElementById("fba-status-pill");
     const verdict = document.getElementById("fba-verdict");
@@ -799,10 +803,20 @@
     const title = document.getElementById("er-verdict-title");
     let checks;
     try {
+      await window.dreggCrypto.ready;
       const bytes = new Uint8Array((await receiptBytes).slice(0));
       if (mode === "forge") bytes[880] ^= 1;
       if (mode === "lazy") bytes[48+2*224+120] ^= 1;
       checks = receiptChecks(bytes);
+      const wasmRes = window.dreggCrypto.verifyErasureReceipt(
+        bytes,
+        hexToBytes(erFix.program),
+        erFix.job_id,
+        erFix.committee.map(hexToBytes),
+        erFix.previous_heads.map(hexToBytes),
+        true
+      );
+      checks.push(["Compiled Rust WASM verifier", "hfhss_wire.wasm ErasureReceipt::verify_settlement", wasmRes.ok]);
     } catch (error) {
       checks = [["Receipt", error.message, false]];
     }
@@ -876,16 +890,27 @@
   const C = window.dreggCrypto;
   const W = window.dreggWallets;
 
-  // Public example keys for the offline DFCT envelope workbench.
-  const previewCustodians = [
-    C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x31)),
-    C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x32)),
-    C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x33)),
-  ];
-  const defaultPreviewProgramId = C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x7d)).publicKey;
+  // Public example keys for the offline DFCT envelope workbench (initialized once hfhss_wire.wasm is ready).
+  let previewCustodians = null;
+  let defaultPreviewProgramId = null;
 
   let activeWallet = null;
-  let sessionDecryptKp = C.ed25519KeypairFromSeed(C.randomBytes(32));
+  let sessionDecryptKp = null;
+
+  async function ensureWorkbenchKeys() {
+    await C.ready;
+    if (!previewCustodians) {
+      previewCustodians = [
+        C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x31)),
+        C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x32)),
+        C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x33)),
+      ];
+      defaultPreviewProgramId = C.ed25519KeypairFromSeed(new Uint8Array(32).fill(0x7d)).publicKey;
+    }
+    if (!sessionDecryptKp) {
+      sessionDecryptKp = C.ed25519KeypairFromSeed(C.randomBytes(32));
+    }
+  }
   let wbState = {
     jobId: 1,
     modelId: 1,
@@ -947,6 +972,7 @@
         b.textContent = `Connect ${wallet.name} (${wallet.kind})`;
         b.addEventListener("click", async () => {
           try {
+            await ensureWorkbenchKeys();
             const conn = await wallet.connect();
             activeWallet = wallet;
             sessionDecryptKp = C.ed25519KeypairFromSeed(C.randomBytes(32));
@@ -965,7 +991,8 @@
   }
 
   document.getElementById("btn-scan-wallets").addEventListener("click", scanAndRenderWallets);
-  document.getElementById("btn-burner-wallet").addEventListener("click", () => {
+  document.getElementById("btn-burner-wallet").addEventListener("click", async () => {
+    await ensureWorkbenchKeys();
     activeWallet = W.createBurnerWallet();
     sessionDecryptKp = activeWallet.keypair;
     walletPill.textContent = `Burner (solana:devnet) · ${activeWallet.publicKeyBase58.slice(0, 6)}…${activeWallet.publicKeyBase58.slice(-4)}`;
@@ -1013,30 +1040,35 @@
   wbOutBucketEl.addEventListener("change", renderPaddingBreakdown);
   wbJitterEl.addEventListener("change", renderPaddingBreakdown);
 
-  document.getElementById("btn-wb-encrypt").addEventListener("click", () => {
-    try {
-      const bucket = Number(wbPromptBucketEl.value);
-      const outTok = Number(wbOutBucketEl.value);
-      const jitter = Number(wbJitterEl.value);
-      const padded = C.padToFixedBucket(wbPromptEl.value, bucket, outTok, jitter);
-      const ephemSecret = C.randomBytes(32);
-      const committee = previewCustodians.map((k) => k.publicKey);
-      const enc = C.encryptPromptForCommittee(committee, wbState.modelId, padded.inner, ephemSecret);
-      wbState.padded = padded;
-      wbState.encryptedPrompt = enc;
-      wbState.signedSubmitTx = null;
-      wbState.responseEnvelope = null;
+  async function encryptWorkbenchPrompt() {
+    await ensureWorkbenchKeys();
+    const bucket = Number(wbPromptBucketEl.value);
+    const outTok = Number(wbOutBucketEl.value);
+    const jitter = Number(wbJitterEl.value);
+    const padded = C.padToFixedBucket(wbPromptEl.value, bucket, outTok, jitter);
+    const ephemSecret = C.randomBytes(32);
+    const committee = previewCustodians.map((k) => k.publicKey);
+    const enc = C.encryptPromptForCommittee(committee, wbState.modelId, padded.inner, ephemSecret);
+    wbState.padded = padded;
+    wbState.encryptedPrompt = enc;
+    wbState.signedSubmitTx = null;
+    wbState.responseEnvelope = null;
 
-      document.getElementById("wb-ephem-hex").textContent =
-        `ephem_pk=${C.bytesToHex(enc.ephemPk)} | tag=${C.bytesToHex(enc.tag)} | wire=${enc.wire.length} B (DFCT v1)`;
-      document.getElementById("wb-decrypted-out").textContent = "— (awaiting Step 2 sign & Step 3 response)";
-      setWbVerdict(
-        "pass",
-        `ENCRYPTED · ${enc.wire.length} B Fixed-Bucket DFCT Envelope Ready`,
-        `Fresh per-prompt ephemeral X25519 secret generated; 3-of-3 additive keystream + TurboSHAKE256 AEAD tag computed (${padded.msgLen} B plaintext + ${padded.padLen} B random padding = exact ${bucket} B on-chain payload).`,
-        `${enc.wire.length} B DFCT`
-      );
-      wbLog("log-ok", `Step 1: Encrypted DFCT v1 envelope (${enc.wire.length} B fixed bucket, out=${outTok}t, jitter=${jitter}ms, tag=${C.bytesToHex(enc.tag).slice(0, 16)}…)`);
+    document.getElementById("wb-ephem-hex").textContent =
+      `ephem_pk=${C.bytesToHex(enc.ephemPk)} | tag=${C.bytesToHex(enc.tag)} | wire=${enc.wire.length} B (DFCT v1)`;
+    document.getElementById("wb-decrypted-out").textContent = "— (awaiting Step 2 sign & Step 3 response)";
+    setWbVerdict(
+      "pass",
+      `ENCRYPTED · ${enc.wire.length} B Fixed-Bucket DFCT Envelope Ready`,
+      `Fresh per-prompt ephemeral X25519 secret generated; 3-of-3 additive keystream + TurboSHAKE256 AEAD tag computed (${padded.msgLen} B plaintext + ${padded.padLen} B random padding = exact ${bucket} B on-chain payload).`,
+      `${enc.wire.length} B DFCT`
+    );
+    wbLog("log-ok", `Step 1: Encrypted DFCT v1 envelope (${enc.wire.length} B fixed bucket, out=${outTok}t, jitter=${jitter}ms, tag=${C.bytesToHex(enc.tag).slice(0, 16)}…)`);
+  }
+
+  document.getElementById("btn-wb-encrypt").addEventListener("click", async () => {
+    try {
+      await encryptWorkbenchPrompt();
     } catch (err) {
       setWbVerdict("fail", "PADDING / ENCRYPT ERROR", err.message, "ERROR");
       wbLog("log-err", `Step 1 failed: ${err.message}`);
@@ -1045,8 +1077,9 @@
 
   document.getElementById("btn-wb-sign").addEventListener("click", async () => {
     try {
+      await ensureWorkbenchKeys();
       if (!wbState.encryptedPrompt) {
-        document.getElementById("btn-wb-encrypt").click();
+        await encryptWorkbenchPrompt();
         if (!wbState.encryptedPrompt) return;
       }
       if (!activeWallet || !activeWallet.isConnected) {
@@ -1095,8 +1128,9 @@
     }
   });
 
-  document.getElementById("btn-wb-decrypt").addEventListener("click", () => {
+  document.getElementById("btn-wb-decrypt").addEventListener("click", async () => {
     try {
+      await ensureWorkbenchKeys();
       if (!wbState.encryptedPrompt || !wbState.signedSubmitTx) {
         setWbVerdict("warn", "SIGN FIRST", "Run Step 1 (Pad & Encrypt) and Step 2 (Sign SubmitPrompt) before decrypting.", "NEED PROMPT");
         return;
@@ -1135,6 +1169,7 @@
 
   document.getElementById("btn-wb-erasure").addEventListener("click", async () => {
     try {
+      await ensureWorkbenchKeys();
       if (!activeWallet || !activeWallet.isConnected) {
         setWbVerdict("warn", "WALLET REQUIRED", "Connect a wallet or click 1-Click Devnet Burner Keypair first to sign ChallengeErasure.", "NO WALLET");
         return;
@@ -1231,8 +1266,9 @@
   document.getElementById("zc-kpi-ring").innerHTML =
     `q = ${ZCC.Q_RLWE.toString().slice(0, 6)}…&middot;2^55 (61-bit, 1 mod 8192) &middot; &Delta;_RLWE&middot;Q5 = q&minus;1 &middot; demo d=${ZC_DEMO.d}, n=${ZC_DEMO.ringN}, T=5`;
 
-  document.getElementById("btn-zc-setup").addEventListener("click", () => {
+  document.getElementById("btn-zc-setup").addEventListener("click", async () => {
     try {
+      await C.ready;
       const g = zcSiblingCount();
       const nCols = ZC_DEMO.nColsPerSibling * g;
       const params = ZCC.params(ZC_DEMO.d, ZC_DEMO.ringN, false);
@@ -1278,8 +1314,9 @@
     }
   });
 
-  document.getElementById("btn-zc-honest").addEventListener("click", () => {
+  document.getElementById("btn-zc-honest").addEventListener("click", async () => {
     try {
+      await C.ready;
       if (!zcState.hint || !zcState.lp || !zcState.w) {
         setZcNeedSetup();
         return;
@@ -1345,8 +1382,9 @@
     zcLog("log-err", "Run step 1 (Setup Hint + Session) before this step.");
   }
 
-  document.getElementById("btn-zc-tamper").addEventListener("click", () => {
+  document.getElementById("btn-zc-tamper").addEventListener("click", async () => {
     try {
+      await C.ready;
       const st = zcState;
       if (!st.resp || !st.pending || !st.lpUse) {
         setZcNeedSetup();

@@ -5,7 +5,8 @@
 
 use dreggference_wire::codec::{pack_l2_witness, pack_wide, unpack_l2_witness, unpack_wide};
 use dreggference_wire::erasure::{
-    erasure_attestation_digest, settled_commits_root, ErasureReceipt, ErasureReject,
+    attest_erasure_receipt, erasure_attestation_digest, settled_commits_root,
+    verify_algebraic_core_with_prev, ErasureReceipt, ErasureReject, ErasureScope,
     ERASURE_RECEIPT_BYTES, ERASURE_RECEIPT_CORE_BYTES,
 };
 use dreggference_wire::outer_lab::outer_lab_statement_digest;
@@ -58,7 +59,7 @@ fn verifies_real_erasure_receipt_and_rejects_any_byte_flip() {
             36, 189, 152, 186, 171, 172, 225, 90, 8, 155, 160, 149, 42,
         ],
     ];
-    let mut core = *ErasureReceipt::verify_algebraic_core_bytes(FIXTURE_ERASURE, engine_heads)
+    let mut core = *verify_algebraic_core_with_prev(FIXTURE_ERASURE, engine_heads)
         .expect("valid real erasure receipt core");
     assert_eq!((core.realm, core.target), (10, 5));
     let prev_commits = [[0x11; 32], [0x22; 32], [0x33; 32]];
@@ -68,6 +69,7 @@ fn verifies_real_erasure_receipt_and_rejects_any_byte_flip() {
         dreggference_wire::erasure::erasure_transcript_tag(i, 42, 42, &prev_commits, &core.commits, &core.pi)
     });
     let program = [0x43; 32];
+    let scope = ErasureScope { program, job_id: 42 };
     let sk0 = SigningKey::from_bytes(&[0xA1u8; 32]);
     let sk1 = SigningKey::from_bytes(&[0xA2u8; 32]);
     let sk2 = SigningKey::from_bytes(&[0xA3u8; 32]);
@@ -76,16 +78,14 @@ fn verifies_real_erasure_receipt_and_rejects_any_byte_flip() {
         sk1.verifying_key().to_bytes(),
         sk2.verifying_key().to_bytes(),
     ];
-    let attested = core
-        .clone()
-        .attest_with_signing_keys(&program, 42, prev_commits, &[&sk0, &sk1, &sk2]);
+    let attested = attest_erasure_receipt(core.clone(), &program, 42, prev_commits, &[&sk0, &sk1, &sk2]);
     let attested_bytes = attested.to_bytes();
     assert_eq!(attested_bytes.len(), ERASURE_RECEIPT_BYTES);
 
-    let verified = ErasureReceipt::verify_bytes(&attested_bytes, &program, 42, &committee, &prev_commits)
+    let verified = ErasureReceipt::verify_bytes(&attested_bytes, &scope, &committee, &prev_commits)
         .expect("valid 1,072 B custodian-attested erasure receipt");
     assert_eq!(
-        verified.attestation_digest(&program, 42),
+        verified.attestation_digest(&scope),
         erasure_attestation_digest(
             &program,
             42,
@@ -128,28 +128,28 @@ fn verifies_real_erasure_receipt_and_rejects_any_byte_flip() {
         let mut bad = attested_bytes.clone();
         bad[idx] ^= 0x01;
         assert!(
-            ErasureReceipt::verify_bytes(&bad, &program, 42, &committee, &prev_commits).is_err(),
+            ErasureReceipt::verify_bytes(&bad, &scope, &committee, &prev_commits).is_err(),
             "erasure verifier accepted bit flip at byte {idx}"
         );
     }
     // Stale replay where prev_commits[0] == commits[0] must fail with PrevCommitMismatch!
     let mut stale_prev = prev_commits;
     stale_prev[0] = core.commits[0];
-    let stale = core.attest_with_signing_keys(&program, 42, stale_prev, &[&sk0, &sk1, &sk2]);
+    let stale = attest_erasure_receipt(core, &program, 42, stale_prev, &[&sk0, &sk1, &sk2]);
     assert_eq!(
-        stale.verify(&program, 42, &committee, &stale_prev),
+        stale.verify_settlement(&scope, &committee, &stale_prev),
         Err(ErasureReject::TranscriptBinding)
     );
     // Wrong committee must fail with CustodianMismatch!
     let mut wrong_committee = committee;
     wrong_committee[2] = [0x99u8; 32];
     assert_eq!(
-        attested.verify(&program, 42, &wrong_committee, &prev_commits),
+        attested.verify_settlement(&scope, &wrong_committee, &prev_commits),
         Err(ErasureReject::CustodianMismatch)
     );
     // All-zero receipt must fail.
     assert_eq!(
-        ErasureReceipt::verify_bytes(&[0u8; ERASURE_RECEIPT_BYTES], &program, 42, &committee, &prev_commits),
+        ErasureReceipt::verify_bytes(&[0u8; ERASURE_RECEIPT_BYTES], &scope, &committee, &prev_commits),
         Err(ErasureReject::TranscriptBinding)
     );
 

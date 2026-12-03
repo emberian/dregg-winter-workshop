@@ -929,39 +929,12 @@ pub(crate) fn merkle_path_bytes(levels: &[Vec<[u8; 32]>], index: usize) -> Vec<u
 
 #[inline(always)]
 fn signed_i40(b: &[u8]) -> i64 {
-    (b[0] as i64)
-        | ((b[1] as i64) << 8)
-        | ((b[2] as i64) << 16)
-        | ((b[3] as i64) << 24)
-        | ((b[4] as i8 as i64) << 32)
+    dreggference_wire::col_dispute::decode_signed_i40(b)
 }
 
-#[inline(always)]
-fn strip_dot<const WIDTH: usize>(rows: &[u8], packed: &[u8]) -> i64 {
-    let mut sum = 0i64;
-    for (values, power) in rows.chunks_exact(5 * WIDTH).zip([1u8, 3, 9, 27, 81]) {
-        for (b, word) in packed.iter().zip(values.chunks_exact(5)) {
-            let digit = b.wrapping_mul(power);
-            let trit = ((u16::from(digit) * 3) >> 8) as i64 - 1;
-            sum = sum.wrapping_add(trit * signed_i40(word));
-        }
-    }
-    sum
-}
-
-/// Exact `PTQ1_0` column inner product modulo `Q5`, matching `dreggference-col-dispute::dot`.
+/// Exact `PTQ1_0` column inner product modulo `Q5`, delegated to `hfhss-wire::col_dispute`.
 pub fn ptj1_dot_q5(row_i40: &[u8], column_packed: &[u8]) -> u64 {
-    let mut total = 0i64;
-    for (r, block) in row_i40
-        .chunks_exact(5 * PTJ1_GROUP)
-        .zip(column_packed.chunks_exact(PTQ1_BLOCK_BYTES + 1))
-    {
-        let acc = strip_dot::<16>(&r[..400], &block[..16])
-            + strip_dot::<8>(&r[400..600], &block[16..24])
-            + strip_dot::<2>(&r[600..], &block[24..26]);
-        total += acc * i64::from(block[PTQ1_BLOCK_BYTES] as i8);
-    }
-    total.rem_euclid(PTJ1_Q5) as u64
+    dreggference_wire::col_dispute::dot_ptq1_column_mod_q5(row_i40, column_packed)
 }
 
 #[cfg(test)]

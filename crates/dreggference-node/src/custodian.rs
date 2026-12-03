@@ -12,7 +12,7 @@ use dreggference_sdk::{
     ix_close_proof_buffer, ix_dispute_winning_tile, ix_post_response, ix_slash_erasure_timeout,
     ix_submit_erasure_receipt,
 };
-use dreggference_wire::erasure::{settled_commits_root, ErasureReceipt};
+use dreggference_wire::erasure::{settled_commits_root, ErasureReceipt, ErasureScope};
 use dreggference_wire::keccak::TurboShake256;
 use dreggference_wire::pouw::{
     check_block_inadmissible_fast, decode_ptq1_block_mod_p, merkle_verify, ptq1_block_leaf_hash,
@@ -934,11 +934,11 @@ impl<B: PeerShareBus> CustodianNode<B> {
                     else {
                         continue;
                     };
-                    if receipt.realm != job.job_id
-                        || receipt.target != job.job_id
-                        || !dark_pcg_custody::verifiable_unlearn::ErasureReceipt::from_bytes(&receipt.to_bytes())
-                            .is_some_and(|engine| engine.verify(&job.committee, &heads).is_ok())
-                    {
+                    let scope = ErasureScope {
+                        program: *self.program_id.as_array(),
+                        job_id: job.job_id,
+                    };
+                    if receipt.verify_settlement(&scope, &job.committee, &heads).is_err() {
                         continue;
                     }
                     let mut checkpoints = [[0; 32]; 3];
@@ -947,7 +947,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                             &self.program_id, &Address::new_from_array(*pk),
                         )?.last_custody_commit;
                     }
-                    let digest = receipt.attestation_digest(self.program_id.as_array(), job.job_id);
+                    let digest = receipt.attestation_digest(&scope);
                     let mut vote = ErasureAttestationShare {
                         program: self.program_id.to_bytes(), job_id: job.job_id, realm: receipt.realm,
                         target_episode: receipt.target, committee_idx: my_committee_idx as u8,
@@ -990,9 +990,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         response_is_cid: job.prompt_is_cid,
                         response_payload: pkt.response_payload,
                         settled_root: match mode {
-                            JobMode::Optimistic => {
-                                receipt.attestation_digest(self.program_id.as_array(), job.job_id)
-                            }
+                            JobMode::Optimistic => receipt.attestation_digest(&scope),
                             JobMode::EagerPqVfhe | JobMode::ZeroCustodian => pkt.settled_root,
                         },
                         custody_heads: match mode {
@@ -1079,10 +1077,15 @@ impl<B: PeerShareBus> CustodianNode<B> {
                         && job.erasure_resolved == 0
                         && job.liveness_commitments[my_committee_idx] == [0; 32] =>
                 {
+                    let scope = ErasureScope {
+                        program: *self.program_id.as_array(),
+                        job_id: job.job_id,
+                    };
                     let mut receipt = self
                         .sessions
                         .get(&job.job_id)
-                        .and_then(|s| s.certificate.clone()).filter(|r| r.attestation_digest(self.program_id.as_array(), job.job_id) == job.settled_root);
+                        .and_then(|s| s.certificate.clone())
+                        .filter(|r| r.attestation_digest(&scope) == job.settled_root);
                     if receipt.is_none() {
                         if let Some(dir) = &self.state_dir {
                             let path = dir.join(journal_name(
@@ -1099,7 +1102,7 @@ impl<B: PeerShareBus> CustodianNode<B> {
                             }
                         }
                     }
-                    if let Some(r) = receipt.filter(|r| r.attestation_digest(self.program_id.as_array(), job.job_id) == job.settled_root)
+                    if let Some(r) = receipt.filter(|r| r.attestation_digest(&scope) == job.settled_root)
                     {
                         let ix = dreggference_sdk::build_post_liveness(
                             &self.program_id,

@@ -15,7 +15,9 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
-dark-pcg-custody = { git = "https://github.com/emberian/hfhss", rev = "13e7199e879d31f9fc43e1afc3b07540ddf7d04b" }
+dark-pcg-custody = { git = "https://github.com/emberian/hfhss.git", rev = "fd764cf8bdc7e849bdeb20b3d72e932ba228135d" }
+dark-pouw = { git = "https://github.com/emberian/hfhss.git", rev = "fd764cf8bdc7e849bdeb20b3d72e932ba228135d" }
+hfhss-wire = { git = "https://github.com/emberian/hfhss.git", rev = "fd764cf8bdc7e849bdeb20b3d72e932ba228135d" }
 rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile = "3"
 snow = "0.9"

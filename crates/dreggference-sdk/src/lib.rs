@@ -5,7 +5,7 @@
 pub mod channel;
 pub mod shielded_fba;
 
-use dreggference_wire::erasure::ErasureReceipt;
+use dreggference_wire::erasure::{ErasureReceipt, ErasureScope};
 use dreggference_wire::protocol::{
     build_ed25519_batch3_ix_data, fba_freeze_digest, ix, seeds, BondOperatorArgs,
     FreezeBondedFbaArgs, InitConfigArgs, PostResponseArgs, ProofKind, RegisterModelArgs,
@@ -839,7 +839,11 @@ pub fn ix_ed25519_erasure_attestation(
     job_id: u64,
     receipt: &ErasureReceipt,
 ) -> Instruction {
-    let msg = receipt.attestation_digest(program.as_array(), job_id);
+    let scope = ErasureScope {
+        program: *program.as_array(),
+        job_id,
+    };
+    let msg = receipt.attestation_digest(&scope);
     Instruction {
         program_id: ed25519_program_address(),
         accounts: Vec::new(),

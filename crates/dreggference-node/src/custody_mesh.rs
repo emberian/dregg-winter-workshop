@@ -20,7 +20,7 @@ use crate::crypto::{ed25519_pk_to_montgomery, keypair_to_signing_key, keypair_to
 use dark_pcg_custody::verifiable_unlearn::{
     Fault, IngestPayload, PlasticCustodian, PlasticCustodianState, PlasticOwner, DK,
 };
-use dreggference_wire::erasure::{settled_commits_root, ErasureReceipt};
+use dreggference_wire::erasure::{settled_commits_root, ErasureReceipt, ErasureScope};
 use snow::{Builder, StatelessTransportState};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
@@ -540,14 +540,17 @@ impl OwnerSession {
             .owner
             .realm_state_commits(self.job.job_id)
             .ok_or_else(|| invalid("missing custody state"))?;
+        let scope = ErasureScope {
+            program: self.job.program,
+            job_id: self.job.job_id,
+        };
         let result = self
             .owner
-            .revoke_episode(self.job.job_id, self.job.job_id)?;
+            .revoke_episode(self.job.job_id, self.job.job_id, &scope)?;
         let receipt = ErasureReceipt::from_bytes(&result.receipt.to_bytes())
             .map_err(|e| invalid(format!("{e:?}")))?;
-        result
-            .receipt
-            .verify(&self.job.committee, &heads)
+        receipt
+            .verify_settlement(&scope, &self.job.committee, &heads)
             .map_err(|e| invalid(format!("{e:?}")))?;
         self.prepared = Some(receipt.clone());
         Ok(receipt)
@@ -559,12 +562,16 @@ impl OwnerSession {
     ) -> io::Result<ErasureReceipt> {
         use crate::custodian::PublicShare;
         let core = self.prepare_retirement()?.to_core_bytes();
+        let scope = ErasureScope {
+            program: self.job.program,
+            job_id: self.job.job_id,
+        };
         for notice in bus.load_shares(self.job.job_id).map_err(invalid)? {
             if let PublicShare::SettlementCertificate(bytes) = notice.value {
                 if let Ok(r) = ErasureReceipt::from_bytes(&bytes) {
                     if r.to_core_bytes() == core
                         && r.custodian_pks == self.job.committee
-                        && r.attestation_digest(&self.job.program, self.job.job_id) == expected
+                        && r.attestation_digest(&scope) == expected
                         && r.signatures.iter().zip(&r.custodian_pks).all(|(sig, pk)| {
                             dreggference_wire::ed25519_strict::verify_ed25519_strict(
                                 pk, &expected, sig,
@@ -583,7 +590,11 @@ impl OwnerSession {
     }
     pub fn revoke(&mut self, expected: [u8; 32]) -> io::Result<ErasureReceipt> {
         let r = self.prepare_retirement()?;
-        if r.attestation_digest(&self.job.program, self.job.job_id) != expected
+        let scope = ErasureScope {
+            program: self.job.program,
+            job_id: self.job.job_id,
+        };
+        if r.attestation_digest(&scope) != expected
             && settled_commits_root(&r.prev_commits) != expected
         {
             return Err(invalid("retirement certificate differs from commitment"));

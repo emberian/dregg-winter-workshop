@@ -3,11 +3,12 @@
 //! (`Y_c^(l) + Q_5 Z_wrap^(l) = B_c^(l) W^(l) mod p61`) and static-weight `Ring71 + OuterLab`
 //! multilinear openings (`WOPN || raw OuterLabProof`).
 
-use crate::fp::{Ext5, Fp, Q5};
+use crate::fp::{Ext5, Fp, FpWireExt as _, Q5};
 use crate::keccak::{keccak_p12, State, Transcript, XofRng, DOMAIN_RNG};
 use crate::ring71::{
     add_mul_deg2_acc, decompose_balanced71_into, mul_deg2_71, sample_chal71_28_9, sample_deg2_71,
-    sample_uniform71, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
+    sample_uniform71, Ring71Acc, Ring71Coeff, Ring71CoeffSbfExt as _, Ring71Ntt, DEG71, NTT71_LEN,
+    RING71_WIRE_BYTES,
 };
 use crate::sumcheck::{
     hash_batch_matrix, BatchSumcheckStatement, Sha256Transcript, DOMAIN_BATCH_B, DOMAIN_BATCH_Y,
@@ -15,134 +16,10 @@ use crate::sumcheck::{
 };
 use crate::zero_copy_olab::{
     static_weight_commit_root, OuterLabPlan, OuterRoundPlan, JL_BLOCK_COEFFS, JL_COPIES, JL_QUADS,
-    JL_ROWS, WIDE_MAX_BITS, WOPEN_STMT_MAGIC,
+    JL_ROWS, WOPEN_STMT_MAGIC,
 };
 
-// ---------------------------------------------------------------------------------------------
-// Canonical `pack_wide` & `pack_l2_witness` matching `dsig-v2` / `zero_copy_olab` bit-for-bit.
-
-const fn final_width(max_abs: u64) -> u32 {
-    let len = 64 - max_abs.leading_zeros();
-    (if len == 0 { 1 } else { len }) + 1
-}
-
-fn zigzag_encode(v: i64) -> Option<u64> {
-    if v.unsigned_abs() >= (1u64 << 62) {
-        return None;
-    }
-    Some(((v << 1) ^ (v >> 63)) as u64)
-}
-
-pub fn pack_wide(z: &[i64]) -> Option<Vec<u8>> {
-    let max_abs = z.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
-    let width = final_width(max_abs);
-    if width > WIDE_MAX_BITS {
-        return None;
-    }
-    let mask = if width == 64 {
-        u128::from(u64::MAX)
-    } else {
-        (1u128 << width) - 1
-    };
-    let mut out = Vec::with_capacity(1 + (z.len() * width as usize).div_ceil(8));
-    out.push(width as u8);
-    let (mut acc, mut n) = (0u128, 0u32);
-    for &v in z {
-        acc |= ((v as i128 as u128) & mask) << n;
-        n += width;
-        while n >= 8 {
-            out.push(acc as u8);
-            acc >>= 8;
-            n -= 8;
-        }
-    }
-    if n > 0 {
-        out.push(acc as u8);
-    }
-    Some(out)
-}
-
-fn best_gr_k(us: &[u64]) -> (u8, usize) {
-    let max_u = us.iter().copied().max().unwrap_or(0);
-    let k_max = (64 - max_u.leading_zeros()).min(61) as u8;
-    let mut best_k = 0u8;
-    let mut best_bits = usize::MAX;
-    for k in 0u8..=k_max {
-        let mut total_bits = 0usize;
-        let mut overflow = false;
-        let base_add = k as usize + 1;
-        for &u in us {
-            let q = u >> k;
-            let add = usize::try_from(q)
-                .ok()
-                .and_then(|qv| qv.checked_add(base_add));
-            match add.and_then(|a| total_bits.checked_add(a)) {
-                Some(v) if v < best_bits => total_bits = v,
-                _ => {
-                    overflow = true;
-                    break;
-                }
-            }
-        }
-        if !overflow && total_bits < best_bits {
-            best_bits = total_bits;
-            best_k = k;
-        }
-    }
-    (best_k, 1 + best_bits.div_ceil(8))
-}
-
-fn encode_gr_with_k(us: &[u64], k: u8) -> Vec<u8> {
-    let mask = if k == 0 { 0 } else { (1u64 << k) - 1 };
-    let mut out = vec![k];
-    let (mut acc, mut n) = (0u128, 0u32);
-    let flush = |out: &mut Vec<u8>, acc: &mut u128, n: &mut u32| {
-        while *n >= 8 {
-            out.push(*acc as u8);
-            *acc >>= 8;
-            *n -= 8;
-        }
-    };
-    for &u in us {
-        if k > 0 {
-            acc |= ((u & mask) as u128) << n;
-            n += k as u32;
-            flush(&mut out, &mut acc, &mut n);
-        }
-        let mut q = u >> k;
-        while q >= 64 {
-            n += 64;
-            flush(&mut out, &mut acc, &mut n);
-            q -= 64;
-        }
-        n += q as u32;
-        flush(&mut out, &mut acc, &mut n);
-        acc |= 1u128 << n;
-        n += 1;
-        flush(&mut out, &mut acc, &mut n);
-    }
-    if n > 0 {
-        out.push(acc as u8);
-    }
-    out
-}
-
-pub fn pack_l2_witness(z: &[i64]) -> Option<Vec<u8>> {
-    let mut us = Vec::with_capacity(z.len());
-    for &v in z {
-        us.push(zigzag_encode(v)?);
-    }
-    let (k, gr_len) = best_gr_k(&us);
-    let flat = pack_wide(z)?;
-    if flat.len() + 1 < gr_len {
-        let mut out = Vec::with_capacity(1 + flat.len());
-        out.push(0x80);
-        out.extend_from_slice(&flat);
-        Some(out)
-    } else {
-        Some(encode_gr_with_k(&us, k))
-    }
-}
+pub use dreggference_wire::codec::{pack_l2_witness, pack_wide};
 
 pub fn write_plan_to(plan: &OuterLabPlan, out: &mut Vec<u8>) {
     out.extend_from_slice(&(plan.n0 as u32).to_le_bytes());
