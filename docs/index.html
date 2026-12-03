@@ -11,7 +11,7 @@
 <header class="topbar">
   <a class="brand" href="#">q<span>sag</span></a>
   <nav class="nav" aria-label="Primary navigation">
-    <a href="#solana">Solana Stager</a>
+    <a href="#solana">Live Devnet 1-TX PQ</a>
     <a href="#benchmarks">Benchmarks</a>
     <a href="#assurance">6/6 Lean Kernels</a>
     <a href="#quickstart">Quickstart</a>
@@ -85,36 +85,49 @@
   <section id="solana" class="section">
     <div class="section-head">
       <div>
-        <div class="eyebrow">Interactive Solana Packet Anatomy</div>
-        <h2>Six uploads stage one treasury payment</h2>
+        <div class="eyebrow">Live Solana Devnet · Native sol_keccak256</div>
+        <h2>1 atomic transaction settles post-quantum custody</h2>
       </div>
       <p class="section-note">
-        The vault accepts a payment after verifying both signatures in Agave SBF. Select an upload to inspect how the <code>5,522 B</code> authorization fits into signed Solana transactions.
+        The <code>51,944 B</code> SBPFv3 zero-heap program (<a href="https://explorer.solana.com/address/9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn?cluster=devnet"><code>9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn</code></a>) verifies <code>Everyday80-1TX</code> in <strong>1 single transaction (<code>84,957 CU</code>)</strong> inside Solana's default 200k CU limit, and <code>Standard128</code> Cat-5 dual-auth in 7 transactions.
       </p>
     </div>
 
     <div class="stager-shell">
       <div class="stager-compare">
-        <div class="compare-card bad">
-          <div class="c-head"><span>Naive Single-Tx Inline (Even Compact1122 Alone)</span><strong>1,391 B &gt; 1,232 B LIMIT</strong></div>
-          <div class="cap-bar">
-            <div class="cap-fill overflow" style="width:100%">1,391 B (65 B sig + 196 B hdr/5 keys + 8 B ix + 1,122 B sig) — REJECTED BY SOLANA MTU</div>
+        <div class="compare-card ok">
+          <div class="c-head"><span>Default Everyday80-1TX (868 B JortsKeccak256 · 2-of-3 RSS / 3-of-4)</span><strong>1 ATOMIC TX · 1,081–1,113 B &le; 1,232 B MTU · 84,957 CU</strong></div>
+          <div class="cap-bar" style="background:rgba(52,211,153,0.14);border-color:rgba(52,211,153,0.4);color:#bbf7d0;">
+            1,081 B live Devnet tx (65 B sig + 137 B hdr/keys + 11 B ix hdr + 868 B JortsKeccak256 sig) — 0 staging PDAs · 0 staging rent · 5,000 lamports fee
           </div>
         </div>
         <div class="compare-card ok">
-          <div class="c-head"><span>qsag Staged 6-Tx Layout (Full 5,522 B Dual-Auth Bundle)</span><strong>5 × 1,207 B + 1 × 969 B</strong></div>
-          <div class="tx-grid" id="tx-grid" role="group" aria-label="Solana staged transactions"></div>
+          <div class="c-head"><span>High-Security Standard128 Dual-Auth Cat-5 (4,564 B Jorts + WOTS+C-Guard)</span><strong>5 Chunks (4×1,167 B + 931 B) + 1 Atomic Settle (164k CU)</strong></div>
+          <div class="tx-grid" id="tx-grid" role="group" aria-label="Solana PQ custody transactions"></div>
         </div>
       </div>
 
       <div class="tx-detail" id="tx-detail"></div>
 
+      <div class="callout" style="background:rgba(96,165,250,0.08);border:1px solid rgba(96,165,250,0.35);margin-bottom:0.85rem;">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.6rem;margin-bottom:0.5rem;">
+          <strong>Live Solana Devnet Deployment (Finalized &middot; BPFLoaderUpgradeab1e)</strong>
+          <button class="chip" id="btn-qsag-devnet-fetch" type="button">Fetch Live Devnet Vault (api.devnet.solana.com)</button>
+        </div>
+        <div style="font-family:var(--mono);font-size:0.8rem;line-height:1.7;word-break:break-all;">
+          Program: <a href="https://explorer.solana.com/address/9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn?cluster=devnet"><code>9heTwnYuQgmCTGm8oaEavYUBZRMtVqRvYPefrerJkThn</code></a> (<code>51,944 B</code> SBPFv3 &middot; <code>0 B</code> heap &middot; <code>2,624 B</code> max stack)<br>
+          Vault PDA: <a href="https://explorer.solana.com/address/Aedd8NTk19mZTtcdC1rH558fa8ym5h9VoP72rgi8MYj7?cluster=devnet"><code>Aedd8NTk19mZTtcdC1rH558fa8ym5h9VoP72rgi8MYj7</code></a> (<code>360 B</code> <code>PQVAULT2</code> &middot; <code>1,024</code> <code>h=10</code> leaves)<br>
+          1-TX Spend: <a href="https://explorer.solana.com/tx/4FcmaTZqRKBZEYTKV5msBrb4xXZWLTPUTMCdjZmyxrhq1uVz6RM6Pjw2ccjWd8mVU7iy6sePGAewsnvxQyk5EcLj?cluster=devnet"><code>4FcmaTZqRKBZEYTKV5msBrb4xXZWLTPUTMCdjZmyxrhq1uVz6RM6Pjw2ccjWd8mVU7iy6sePGAewsnvxQyk5EcLj</code></a> (<strong><code>84,957 CU</code></strong> &middot; <code>1,081 B</code> tx &middot; <code>5,000</code> lamports &middot; slot <code>528954372</code>)
+        </div>
+        <div id="qsag-devnet-status" style="margin-top:0.5rem;font-family:var(--mono);font-size:0.78rem;color:var(--muted);">
+          Click &ldquo;Fetch Live Devnet Vault&rdquo; to read live <code>PQVAULT2</code> account bytes directly from Solana Devnet JSON-RPC (read-only; Mainnet-Beta hard-blocked).
+        </div>
+      </div>
+
       <div class="callout">
-        <strong>Two payments from one SBF treasury.</strong>
-        LiteSVM executed the <strong>137,696-byte</strong> program with zero heap and a largest stack frame of 1,344 bytes.
-        The payments took 198 and 197 transactions, peaked at 1,297,130 and 1,356,194 CU per transaction, and cost 990,000 and 985,000 lamports in fees.
-        Each returned the full 32,598,360-lamport staging deposit.
-        <a href="https://github.com/emberian/qsag/blob/main/docs/SOLANA_PQ_CUSTODY.md">Per-phase measurements and build instructions</a>
+        <strong>1,509&times; fewer CUs and 198&times; fewer transactions than the prior Poseidon2 baseline.</strong>
+        <code>Everyday80-1TX</code> runs live on Devnet at <strong>84,957 CU</strong> in <strong>1 atomic transaction</strong> (5,000 lamports fee, 0 staging rent), while <code>Standard128</code> Cat-5 dual-auth settles in 7 transactions (163,992–164,158 CU settle, 35,000 lamports total, full staging rent refunded) across <code>1,024</code> reusable leaves.
+        <a href="https://github.com/emberian/qsag/blob/main/docs/SOLANA_PQ_CUSTODY.md">Live Devnet transcript, CU tables &amp; build instructions</a>
       </div>
     </div>
   </section>
@@ -194,7 +207,7 @@
     <div class="code-stack">
       <div class="code-card">
         <div class="code-head">
-          <span>1. Run Solana Ed25519 → 2-of-3 / 3-of-4 PQ custody &amp; 6-tx staging demo (requires OpenSSL 3+)</span>
+          <span>1. Run Solana Ed25519 → 2-of-3 / 3-of-4 Everyday80-1TX &amp; Standard128 PQ custody demo (requires OpenSSL 3+)</span>
           <button class="copy-btn" data-copy="cargo run --release -p qsag-cli --no-default-features --example solana_pq_treasury" type="button">Copy</button>
         </div>
         <pre><code>cargo run --release -p qsag-cli --no-default-features --example solana_pq_treasury</code></pre>
@@ -238,7 +251,7 @@
         <ul class="plain-list">
           <li><strong>No external audit yet:</strong> Applications supply their own on-chain settlement and consensus rules.</li>
           <li><strong>Rust-authored AIRs:</strong> <code>hem_quintic/rows.rs</code> and <code>recursive_ivc/leaf.rs</code> are written in Rust and modeled in Lean (not yet emitted from Lean descriptors); <code>QSAGIVC2</code> has QROM error checks without a Lean extractor.</li>
-          <li><strong>Solana treasury capacity.</strong> The fixed quorum root supports up to 64 leaves. Each settled leaf permanently advances the replay cursor.</li>
+          <li><strong>Solana treasury capacity.</strong> Each fixed quorum root supports up to <code>1,024</code> one-time leaves (<code>h = 10</code>). Each settled leaf permanently advances the <code>BeltLatch</code> replay cursor.</li>
           <li><strong>Portable Vulkan scope:</strong> <code>try_new_portability()</code> is for public aggregation only; physical NVIDIA/Intel/Wave64 runs remain open.</li>
         </ul>
       </article>
