@@ -8,8 +8,14 @@ The tests load both compiled ELFs in LiteSVM via `solders==0.29.0`, submit signe
 
 | Operation | CU | Signed bytes | Data already on-chain |
 |---|---:|---:|---|
-| Ext5, 256 orders, complete book and compact certificate inline (`opcode 2`, unbonded `77 B`) | 30,322 | 1,014 | Frozen 77-byte batch account |
-| Ext5, 256 orders, pinned `$DREGG` operator + registry check (`opcode 5`, bonded `142 B`) | 31,091 | 1,142 | Frozen 142-byte bonded batch + `OperatorBond` + `OperatorRegistry` |
+| **Shielded `FBA2` (`Everyday80` `N_c=7`, `N=64`, unbonded `op7`, `0 B` plaintext orders)** | **98,786** | **443** | Frozen `133 B` `FBA2` + `1,832 B` `FBVK` |
+| **Shielded `FBA2` (`Everyday80` `N_c=7`, `N=256` & `N=1,024`, unbonded `op7`, `0 B` plaintext)** | **103,605** | **443** | Frozen `133 B` `FBA2` + `1,832 B` `FBVK` |
+| **Shielded `FBA2` (`Standard128` `N_c=11`, `N=256`, unbonded `op7`, `0 B` plaintext)** | **103,605** | **443** | Frozen `133 B` `FBA2` + `1,832 B` `FBVK` |
+| **Shielded bonded `FBA2` (`Everyday80` `N_c=7`, `N=64..1,024`, `op7` + `OperatorBond` + `Registry`)** | **99,452–104,559** | **543** | Frozen `198 B` bonded `FBA2` + `FBVK` + `DRGFBA02` |
+| **Shielded bonded `FBA2` (`Standard128` `N_c=11`, `N=256`, `op7` + `OperatorBond` + `Registry`)** | **104,379** | **543** | Frozen `198 B` bonded `FBA2` + `FBVK` + `DRGFBA02` |
+| **Bonded `DRGFBA02` settle (`op40`, `Everyday80` `N_c=7` / `Standard128` `N_c=11`)** | **41,935–53,935 / 69,806** | **764 / 1,028** | Settled `FBA2` + `DRGFBA02` (`938 B`) + `N_c` bonds |
+| Legacy Ext5, 256 orders, complete plaintext book inline (`opcode 2`, unbonded `77 B`) | 30,322 | 1,014 | Frozen 77-byte batch account |
+| Legacy Ext5, 256 orders, pinned `$DREGG` operator + registry check (`opcode 5`, bonded `142 B`) | 31,091 | 1,142 | Frozen 142-byte bonded batch + `OperatorBond` + `OperatorRegistry` |
 | Same batch, explicit fills inline (`opcode 1`) | 24,359 | 755 | Frozen batch and opened book |
 | Same batch, explicit fills staged (`opcode 1`) | 24,359 | 242 | Frozen batch, opened book and fills |
 | 2,000 orders, 32,767,500 lots, fills staged (`opcode 1`) | 167,429 | 242 | Frozen batch, opened book and fills |
@@ -36,7 +42,19 @@ The SHA-256 commitment seals the book until the opening is published. This settl
 | 3, close | Writable signing batch, writable rent recipient, writable close ticket | Empty |
 | 4, request close | Writable signing batch, writable signing 44-byte ticket | Empty |
 | 5, bonded open and clear | Writable `142 B` bonded batch (`require_bonded = 1`), signing operator, read-only `OperatorBond` (`DRGOPBD3`), read-only `OperatorRegistry` (`DRGREG02`), pinned executable `dreggference-program` (`batch[78..110]`) | Same payload as opcode 2 (`42 + 3*n` bytes) |
-| 6, freeze bonded (CPI) | Writable signing `142 B` batch, read-only signing `FbaBatchRecord` (`DRGFBA01`) owned by `bond_program` | Count u16, book digest [32] |
+| 6, freeze bonded (CPI) | Writable signing `142 B` batch, read-only signing `FbaBatchRecord` (`DRGFBA01`) owned by `bond_program` | Count u16, book digest [32], bond_program [32] |
+| 7, settle shielded `LegoGroth16` (`FBA2`) | Unbonded (`133 B`): writable `FBA2` batch, read-only `FBVK` (`1,832 B`). Bonded (`198 B`): adds signing operator, `OperatorBond`, `OperatorRegistry`, pinned `bond_program` | `price` u8, `dual` u8, `volume` u32, `b_at_dual` u32, `a_at_dual` u32, compressed BLS12-381 `LegoGroth16` proof (`A` 48 B, `B` 96 B, `C` 48 B) — `207 B` total, `0 B` plaintext orders |
+| 8, freeze shielded (`FBA2`) | Unbonded (`133 B`): writable signing batch, read-only `FBVK`. Bonded (`198 B`, CPI): adds signing `ShieldedFbaBatchRecord` (`DRGFBA02`) | `num_orders` u16, `c_book` compressed BLS12-381 `G1` [48], `admission_root` [32] (+ `bond_program` [32] for bonded CPI) |
+| 9, init shielded VK (`FBVK`) | Writable signing `1,832 B` `FBVK` account | `offset` u16, `finalize` u8, chunk bytes (2 txs; `finalize=1` validates all 3 `G2` and 7 `G1` VK points on-chain via `sol_curve_validate_point`) |
+
+### Post-Committee Shielded Dark FBA (`FBA2` + `DRGFBA02`)
+
+The shielded path replaces both 2-of-3 honest-majority custody and plaintext on-chain order opening with a Pedersen-folded `O(K = 64)` `co-LegoGroth16` proof produced by a dishonest-majority `N_c`-of-`N_c` SPDZ committee (`Everyday80` default: `N_c = 7`, `1`-of-`7` privacy; `Standard128` reference: `N_c = 11`, `1`-of-`11` privacy):
+
+- **Zero resting-order leakage on Solana (`0 B` plaintext orders):** Traders commit `C_i = q_i * G_{side,t} + r_i * H` in BLS12-381 `G1` (`48 B`, information-theoretically hiding) with a client-side `GK-Admit` `1`-of-`128` + `16`-bit strictly positive range proof (`q_i in [1, 65535]`). Public aggregation computes a single `48 B` `C_book = sum C_i` independent of `N`. Unfilled resting orders (`buy && tick < dual*`, `sell && tick > dual*`) never open on-chain and roll directly into `epoch + 1`.
+- **Single-transaction Agave 4.3.2 BLS12-381 verification (`~99k–105k CU`, `443 B` unbonded / `543 B` bonded):** Opcode 7 derives `batch_tag` via `sol_sha256`, decompresses & subgroup-validates `(C_book, A, B, C)` via `sol_curve_decompress`, evaluates the 6-public-input MSM `(batch_tag, price*, dual*, volume*, B[dual*], A[dual*])` via `sol_curve_group_op`, and verifies the 4-pairing `LegoGroth16` check `e(A, B) * e(IC_pub, -gamma) * e(C_book, -eta) * e(C, -delta) == e(alpha, beta)` via `sol_curve_pairing_map` (against `e(alpha, beta)` precomputed in `FBVK`) with `0 B` heap.
+- **Bonded `N_c`-committee hooks & Ferreira identifiable abort (`dreggference-program` `op = 38..42`, `DRGFBA02` `938 B`):** `FREEZE_SHIELDED_FBA_BATCH` (`op = 38`) draws `N_c` active `$DREGG`-bonded operators from `OperatorRegistry` (`7` for `Everyday80`, `11` for `Standard128`), `CONSENT_SHIELDED_FBA_BATCH` (`op = 39`) locks all `N_c` bonds, `SETTLE_SHIELDED_FBA_BATCH` (`op = 40`) unlocks all `N_c` bonds and pays `85% / N_c` + `15%` treasury in 1 tx (`764 B` for `N_c=7`, `1,028 B` for `N_c=11`), and on timeout `POST_SHIELDED_ABORT_COMMIT` (`op = 41`) + `SLASH_SHIELDED_FBA_ABORT` (`op = 42`) slash only silent non-broadcasters `50%` while returning `100%` of every honest committing custodian's `$DREGG` bond intact.
+- **Reproduce:** `cargo test -p dreggference-sdk --test shielded_fba_e2e -- --nocapture` and `uv run --no-project --python 3.12 --with solders==0.29.0 python -B crates/dreggference-darkfba/tests/test_sbf.py`.
 
 All integers are little endian. Opcode 1 accepts 1–2,000 orders. Without inline fills it reads them immediately after the book in the witness account. Opcode 2 fits a complete 256-order book. It expands the two marginal totals into fills before running the same verifier. Settlement fixes the result in the batch account. To reclaim it, the batch signer records the digest and slot in a separate 44-byte program-owned ticket with opcode 4. Opcode 3 closes the unchanged batch and ticket together after 1,500 slots. Signing a superseded ticket can recover its rent separately. Bytes 38–44 contain the settled flag, payment tick, dual and volume u32. Bytes 45–76 contain SHA-256 of `dreggference/fba/fills/v1`, batch address, book digest, bytes 39–44 and the ordered u16 fills.
 
