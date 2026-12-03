@@ -82,6 +82,9 @@ pub mod spdz_sweep;
 pub mod jorts;
 
 #[forbid(unsafe_code)]
+pub mod jorts_keccak;
+
+#[forbid(unsafe_code)]
 pub mod corduroy;
 
 #[cfg(feature = "std")]

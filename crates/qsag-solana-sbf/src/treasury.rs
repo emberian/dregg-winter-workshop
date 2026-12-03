@@ -8,18 +8,46 @@ use pinocchio::{
 use pinocchio_system::instructions::CreateAccountAllowPrefund;
 use qsag_core::{
     belt_latch::BeltLatchFixedState,
-    poseidon2_mpc::{
-        HEM_JORTS_CURSOR_BYTES, HEM_JORTS_MAX_LEAVES, HEM_JORTS_PK_BYTES, HemJortsPublicKey,
-        HemJortsVerifyCursor,
+    jorts_keccak::{
+        CAT1_N, CAT1_SIG_BYTES, EV80_N, EV80_SIG_BYTES, Keccak256Oracle, STD128_GUARD_SIG_BYTES,
+        STD128_JORTS_SIG_BYTES, STD128_N, verify_guard_std128_wire, verify_jorts_cat1_wire,
+        verify_jorts_ev80_wire, verify_jorts_std128_wire,
     },
 };
-use qsag_fts::Compact1122VerifyCursor;
 
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 const STATE: ProgramError = ProgramError::InvalidAccountData;
 
+/// Single-slice descriptor matching Agave `VmSlice<u8>` (`k = 1` contiguous buffer -> minimum CU).
+#[repr(C)]
+struct SolSlice {
+    ptr: *const u8,
+    len: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SolKeccak256;
+
+impl Keccak256Oracle for SolKeccak256 {
+    #[inline(always)]
+    fn keccak256(&self, data: &[u8]) -> [u8; 32] {
+        let slice = SolSlice {
+            ptr: data.as_ptr(),
+            len: data.len() as u64,
+        };
+        let mut out = [0u8; 32];
+        unsafe {
+            pinocchio::syscalls::sol_keccak256(
+                (&slice as *const SolSlice).cast::<u8>(),
+                1,
+                out.as_mut_ptr(),
+            );
+        }
+        out
+    }
+}
+
 fn field<const N: usize>(data: &[u8], offset: usize) -> &[u8; N] {
-    // Account sizes and instruction lengths are checked before any fixed-layout access.
     data[offset..offset + N].try_into().unwrap()
 }
 
@@ -69,16 +97,43 @@ fn load_latch(data: &[u8]) -> Result<BeltLatchFixedState, ProgramError> {
     BeltLatchFixedState::decode_exact(data.get(LATCH..LATCH + n).ok_or(STATE)?).ok_or(STATE)
 }
 
+fn check_writer(id: &Address, stage: &AccountView, writer: &AccountView) -> ProgramResult {
+    account(stage, id, STAGE_BYTES, STAGE_MAGIC)?;
+    if !writer.is_signer()
+        || &stage.try_borrow()?[STAGE_WRITER..STAGE_RECIPIENT] != writer.address().as_ref()
+    {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    Ok(())
+}
+
+fn credit(to: &mut AccountView, amount: u64) -> ProgramResult {
+    to.set_lamports(
+        to.lamports()
+            .checked_add(amount)
+            .ok_or(ProgramError::ArithmeticOverflow)?,
+    );
+    Ok(())
+}
+
+fn close(stage: &mut AccountView, refund: &mut AccountView) -> ProgramResult {
+    credit(refund, stage.lamports())?;
+    stage.close()
+}
+
 pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
     let (&op, data) = ix.split_first().ok_or(BAD)?;
     match (op, accounts) {
         (INIT_PQ_TREASURY, [payer, vault, system])
-            if data.len() == 32 + HEM_JORTS_PK_BYTES
-                && system.address() == &pinocchio_system::ID =>
+            if data.len() > 33 && system.address() == &pinocchio_system::ID =>
         {
-            let genesis = field(data, 0);
-            let pk = field(data, 32);
-            HemJortsPublicKey::from_bytes_canonical(pk).ok_or(BAD)?;
+            let genesis = field::<32>(data, 0);
+            let profile = data[32];
+            let pk_len = vault_pk_bytes(profile).ok_or(BAD)?;
+            if data.len() != 33 + pk_len {
+                return Err(BAD);
+            }
+            let n = pk_len / 2;
             create(
                 id,
                 payer,
@@ -86,17 +141,28 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 [VAULT_SEED, payer.address().as_ref(), genesis],
                 VAULT_BYTES,
             )?;
-            let domain = migration_domain(genesis, id.as_array(), vault.address().as_array());
+            let domain = migration_domain_with(
+                &SolKeccak256,
+                genesis,
+                id.as_array(),
+                vault.address().as_array(),
+            );
             let mut v = vault.try_borrow_mut()?;
-            v[..DOMAIN].copy_from_slice(VAULT_MAGIC);
-            v[DOMAIN..COMMITTEE].copy_from_slice(&domain);
-            v[COMMITTEE..LATCH_LEN].copy_from_slice(pk);
+            v[..VAULT_PROFILE].copy_from_slice(VAULT_MAGIC);
+            v[VAULT_PROFILE] = profile;
+            v[DOMAIN..COMMITTEE_SEED].copy_from_slice(&domain);
+            v[COMMITTEE_SEED..COMMITTEE_SEED + n].copy_from_slice(&data[33..33 + n]);
+            v[COMMITTEE_ROOT..COMMITTEE_ROOT + n].copy_from_slice(&data[33 + n..33 + pk_len]);
             save_latch(&mut v, &BeltLatchFixedState::new_empty())
         }
+        (SPEND_ATOMIC_1TX, [vault, recipient]) => spend_atomic_1tx(id, vault, recipient, data),
         (OPEN_PQ_STAGE, [writer, vault, stage, system])
             if data.len() == 32 && system.address() == &pinocchio_system::ID =>
         {
             account(vault, id, VAULT_BYTES, VAULT_MAGIC)?;
+            if vault.try_borrow()?[VAULT_PROFILE] != VAULT_PROFILE_STD128 {
+                return Err(BAD);
+            }
             if data == vault.address().as_ref() || data == stage.address().as_ref() {
                 return Err(BAD);
             }
@@ -112,10 +178,11 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 STAGE_BYTES,
             )?;
             let mut s = stage.try_borrow_mut()?;
-            s[..VAULT].copy_from_slice(STAGE_MAGIC);
-            s[VAULT..WRITER].copy_from_slice(vault.address().as_ref());
-            s[WRITER..RECIPIENT].copy_from_slice(writer.address().as_ref());
-            s[RECIPIENT..PHASE].copy_from_slice(data);
+            s[..STAGE_VAULT].copy_from_slice(STAGE_MAGIC);
+            s[STAGE_VAULT..STAGE_WRITER].copy_from_slice(vault.address().as_ref());
+            s[STAGE_WRITER..STAGE_RECIPIENT].copy_from_slice(writer.address().as_ref());
+            s[STAGE_RECIPIENT..STAGE_PHASE].copy_from_slice(data);
+            s[STAGE_PHASE] = WRITING;
             Ok(())
         }
         (STAGE_PQ_PAYLOAD_CHUNK, [writer, stage])
@@ -123,45 +190,23 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         {
             check_writer(id, stage, writer)?;
             let mut s = stage.try_borrow_mut()?;
-            if s[PHASE] != WRITING {
+            if s[STAGE_PHASE] != WRITING {
                 return Err(ProgramError::Custom(ERR_FROZEN));
             }
             let offset = usize::from(u16::from_le_bytes(*field(data, 0)));
             let end = offset + data.len() - 2;
-            if end > PAYLOAD_BYTES || field::<2>(&s, WRITTEN) != &data[..2] {
+            if end > PAYLOAD_BYTES || field::<2>(&s, STAGE_WRITTEN) != &data[..2] {
                 return Err(BAD);
             }
-            s[PAYLOAD + offset..PAYLOAD + end].copy_from_slice(&data[2..]);
-            s[WRITTEN..DIGEST].copy_from_slice(&(end as u16).to_le_bytes());
+            s[STAGE_PAYLOAD + offset..STAGE_PAYLOAD + end].copy_from_slice(&data[2..]);
+            s[STAGE_WRITTEN..STAGE_PAYLOAD].copy_from_slice(&(end as u16).to_le_bytes());
             if end == PAYLOAD_BYTES {
-                s[PHASE] = JORTS_INIT;
+                s[STAGE_PHASE] = FROZEN;
             }
             Ok(())
         }
-        (VERIFY_AND_AUTHORIZE_SPEND, [vault, stage, recipient, refund])
-            if data.len() == 1 && (1..=32).contains(&data[0]) =>
-        {
-            account(vault, id, VAULT_BYTES, VAULT_MAGIC)?;
-            account(stage, id, STAGE_BYTES, STAGE_MAGIC)?;
-            let mut s = stage.try_borrow_mut()?;
-            if &s[VAULT..WRITER] != vault.address().as_ref()
-                || &s[WRITER..RECIPIENT] != refund.address().as_ref()
-                || &s[RECIPIENT..PHASE] != recipient.address().as_ref()
-            {
-                return Err(STATE);
-            }
-            if s[PHASE] == SETTLE {
-                settle(vault, recipient, &s)?;
-                drop(s);
-                close(stage, refund)
-            } else {
-                advance(
-                    vault.address(),
-                    &vault.try_borrow()?,
-                    &mut s,
-                    usize::from(data[0]),
-                )
-            }
+        (VERIFY_AND_SETTLE_STD128, [vault, stage, recipient, refund]) if data.is_empty() => {
+            verify_and_settle_std128(id, vault, stage, recipient, refund)
         }
         (CLOSE_PQ_STAGE, [writer, stage]) if data.is_empty() => {
             check_writer(id, stage, writer)?;
@@ -171,120 +216,24 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
     }
 }
 
-fn check_writer(id: &Address, stage: &AccountView, writer: &AccountView) -> ProgramResult {
-    account(stage, id, STAGE_BYTES, STAGE_MAGIC)?;
-    if !writer.is_signer() || &stage.try_borrow()?[WRITER..RECIPIENT] != writer.address().as_ref() {
-        return Err(ProgramError::MissingRequiredSignature);
-    }
-    Ok(())
-}
-
-fn close(stage: &mut AccountView, refund: &mut AccountView) -> ProgramResult {
-    credit(refund, stage.lamports())?;
-    stage.close()
-}
-
-fn credit(to: &mut AccountView, amount: u64) -> ProgramResult {
-    to.set_lamports(
-        to.lamports()
-            .checked_add(amount)
-            .ok_or(ProgramError::ArithmeticOverflow)?,
-    );
-    Ok(())
-}
-
-fn leaf(payload: &[u8]) -> u32 {
-    u32::from_le_bytes(*field(payload, JORTS + 32))
-}
-
-// The only externally writable region is the payload, and only before JORTS_INIT.
-// Both signatures cover the same digest; the account stores exactly one live cursor.
 #[inline(never)]
-fn advance(vault: &Address, v: &[u8], s: &mut [u8], budget: usize) -> ProgramResult {
-    let (state, payload) = s.split_at_mut(PAYLOAD);
-    let pk = field(v, COMMITTEE);
-    let (header, cursor) = state.split_at_mut(CURSOR);
-    match header[PHASE] {
-        JORTS_INIT => {
-            let index = leaf(payload);
-            if index as usize >= HEM_JORTS_MAX_LEAVES
-                || u64::from(index) < load_latch(v)?.next_epoch
-            {
-                return Err(ProgramError::Custom(ERR_LEAF));
-            }
-            let digest = spend_digest(
-                field(v, DOMAIN),
-                vault.as_array(),
-                pk,
-                field(header, RECIPIENT),
-                index,
-                field(payload, 0),
-            );
-            let c = HemJortsVerifyCursor::init(pk, &digest, field(payload, JORTS))
-                .ok_or(ProgramError::Custom(ERR_JORTS))?;
-            header[DIGEST..CURSOR].copy_from_slice(&digest);
-            cursor[..HEM_JORTS_CURSOR_BYTES].copy_from_slice(&c.to_bytes());
-            header[PHASE] = JORTS_STEP;
-        }
-        JORTS_STEP => {
-            let mut c = HemJortsVerifyCursor::from_bytes(field(cursor, 0)).ok_or(STATE)?;
-            match c
-                .step(
-                    pk,
-                    field::<32>(header, DIGEST),
-                    field(payload, JORTS),
-                    budget.min(2),
-                )
-                .ok_or(ProgramError::Custom(ERR_JORTS))?
-            {
-                Some(index) if index == leaf(payload) => header[PHASE] = COMPACT_INIT,
-                Some(_) => return Err(STATE),
-                None => cursor[..HEM_JORTS_CURSOR_BYTES].copy_from_slice(&c.to_bytes()),
-            }
-        }
-        COMPACT_INIT | COMPACT_STEP => {
-            let done = compact(
-                header[PHASE],
-                cursor,
-                field(header, DIGEST),
-                payload,
-                budget,
-            )?;
-            header[PHASE] = if done { SETTLE } else { COMPACT_STEP };
-        }
-        _ => return Err(STATE),
+fn spend_atomic_1tx(
+    id: &Address,
+    vault: &mut AccountView,
+    recipient: &mut AccountView,
+    data: &[u8],
+) -> ProgramResult {
+    account(vault, id, VAULT_BYTES, VAULT_MAGIC)?;
+    if recipient.address() == vault.address() {
+        return Err(BAD);
     }
-    Ok(())
-}
-
-#[inline(never)]
-fn compact(
-    phase: u8,
-    state: &mut [u8],
-    msg: &[u8; 32],
-    payload: &[u8],
-    budget: usize,
-) -> Result<bool, ProgramError> {
-    let seed = field(payload, 8);
-    let root = field(payload, 40);
-    let sig = field(payload, COMPACT);
-    const BAD_SIG: ProgramError = ProgramError::Custom(ERR_COMPACT);
-    let mut c = if phase == COMPACT_INIT {
-        Compact1122VerifyCursor::init(seed, root, msg, sig).map_err(|_| BAD_SIG)?
-    } else {
-        Compact1122VerifyCursor::from_bytes(field(state, 0)).ok_or(STATE)?
-    };
-    if phase == COMPACT_STEP && c.step(seed, root, msg, sig, budget).map_err(|_| BAD_SIG)? {
-        return Ok(true);
+    let profile = vault.try_borrow()?[VAULT_PROFILE];
+    let sig_len = atomic_sig_bytes(profile).ok_or(BAD)?;
+    if data.len() != 8 + sig_len {
+        return Err(BAD);
     }
-    c.encode_into(state.try_into().map_err(|_| STATE)?);
-    Ok(false)
-}
 
-#[inline(never)]
-fn settle(vault: &mut AccountView, recipient: &mut AccountView, stage: &[u8]) -> ProgramResult {
-    let payload = &stage[PAYLOAD..];
-    let amount = u64::from_le_bytes(*field(payload, 0));
+    let amount = u64::from_le_bytes(*field(data, 0));
     let remaining = vault
         .lamports()
         .checked_sub(amount)
@@ -292,20 +241,168 @@ fn settle(vault: &mut AccountView, recipient: &mut AccountView, stage: &[u8]) ->
     if remaining < Rent::get()?.try_minimum_balance(VAULT_BYTES)? {
         return Err(ProgramError::InsufficientFunds);
     }
-    // Reload in the settlement transaction: another stage may have consumed this leaf.
+
+    let sig = &data[8..];
+    let leaf = u32::from_le_bytes(*field(sig, 0));
+    if (leaf as usize) >= MAX_LEAVES {
+        return Err(ProgramError::Custom(ERR_LEAF));
+    }
+
+    let vault_addr = *vault.address().as_array();
+    let recipient_addr = *recipient.address().as_array();
     let mut v = vault.try_borrow_mut()?;
     let mut latch = load_latch(&v)?;
+    if u64::from(leaf) < latch.next_epoch {
+        return Err(ProgramError::Custom(ERR_LEAF));
+    }
+
+    let domain = *field::<32>(&v, DOMAIN);
+    let mut salt32 = [0u8; 32];
+    let digest = match profile {
+        VAULT_PROFILE_EV80_1TX => {
+            let pk_seed = field::<EV80_N>(&v, COMMITTEE_SEED);
+            let pk_root = field::<EV80_N>(&v, COMMITTEE_ROOT);
+            let digest = spend_digest_1tx_with(
+                &SolKeccak256,
+                &domain,
+                &vault_addr,
+                profile,
+                pk_seed,
+                pk_root,
+                &recipient_addr,
+                amount,
+                leaf,
+            );
+            let sig_arr: &[u8; EV80_SIG_BYTES] = sig.try_into().map_err(|_| BAD)?;
+            let verified = verify_jorts_ev80_wire(&SolKeccak256, pk_seed, pk_root, &digest, sig_arr)
+                .ok_or(ProgramError::Custom(ERR_JORTS))?;
+            if verified != leaf {
+                return Err(ProgramError::Custom(ERR_JORTS));
+            }
+            salt32[..EV80_N].copy_from_slice(&sig[8..8 + EV80_N]);
+            digest
+        }
+        VAULT_PROFILE_CAT1_1TX => {
+            let pk_seed = field::<CAT1_N>(&v, COMMITTEE_SEED);
+            let pk_root = field::<CAT1_N>(&v, COMMITTEE_ROOT);
+            let digest = spend_digest_1tx_with(
+                &SolKeccak256,
+                &domain,
+                &vault_addr,
+                profile,
+                pk_seed,
+                pk_root,
+                &recipient_addr,
+                amount,
+                leaf,
+            );
+            let sig_arr: &[u8; CAT1_SIG_BYTES] = sig.try_into().map_err(|_| BAD)?;
+            let verified = verify_jorts_cat1_wire(&SolKeccak256, pk_seed, pk_root, &digest, sig_arr)
+                .ok_or(ProgramError::Custom(ERR_JORTS))?;
+            if verified != leaf {
+                return Err(ProgramError::Custom(ERR_JORTS));
+            }
+            salt32[..CAT1_N].copy_from_slice(&sig[8..8 + CAT1_N]);
+            digest
+        }
+        _ => return Err(BAD),
+    };
+
     latch
-        .bind_consensus_slot(
-            6,
-            leaf(payload).into(),
-            field(stage, DIGEST),
-            field(payload, JORTS),
-            &[],
-        )
+        .bind_consensus_slot(TREE_HEIGHT, leaf.into(), &digest, &salt32, &[])
         .map_err(|_| ProgramError::Custom(ERR_LEAF))?;
     save_latch(&mut v, &latch)?;
     drop(v);
     vault.set_lamports(remaining);
     credit(recipient, amount)
+}
+
+#[inline(never)]
+fn verify_and_settle_std128(
+    id: &Address,
+    vault: &mut AccountView,
+    stage: &mut AccountView,
+    recipient: &mut AccountView,
+    refund: &mut AccountView,
+) -> ProgramResult {
+    account(vault, id, VAULT_BYTES, VAULT_MAGIC)?;
+    account(stage, id, STAGE_BYTES, STAGE_MAGIC)?;
+
+    let s = stage.try_borrow()?;
+    if &s[STAGE_VAULT..STAGE_WRITER] != vault.address().as_ref()
+        || &s[STAGE_WRITER..STAGE_RECIPIENT] != refund.address().as_ref()
+        || &s[STAGE_RECIPIENT..STAGE_PHASE] != recipient.address().as_ref()
+    {
+        return Err(STATE);
+    }
+    if s[STAGE_PHASE] != FROZEN {
+        return Err(ProgramError::Custom(ERR_NOT_FROZEN));
+    }
+
+    let payload = &s[STAGE_PAYLOAD..];
+    let amount = u64::from_le_bytes(*field(payload, STD128_AMOUNT));
+    let remaining = vault
+        .lamports()
+        .checked_sub(amount)
+        .ok_or(ProgramError::InsufficientFunds)?;
+    if remaining < Rent::get()?.try_minimum_balance(VAULT_BYTES)? {
+        return Err(ProgramError::InsufficientFunds);
+    }
+
+    let guard_seed = field::<STD128_N>(payload, STD128_GUARD_SEED);
+    let guard_root = field::<STD128_N>(payload, STD128_GUARD_ROOT);
+    let jorts_sig = field::<STD128_JORTS_SIG_BYTES>(payload, STD128_JORTS_OFF);
+    let guard_sig = field::<STD128_GUARD_SIG_BYTES>(payload, STD128_GUARD_OFF);
+    let leaf = u32::from_le_bytes(*field(jorts_sig, 0));
+    if (leaf as usize) >= MAX_LEAVES {
+        return Err(ProgramError::Custom(ERR_LEAF));
+    }
+
+    let vault_addr = *vault.address().as_array();
+    let recipient_addr = *recipient.address().as_array();
+    let mut v = vault.try_borrow_mut()?;
+    if v[VAULT_PROFILE] != VAULT_PROFILE_STD128 {
+        return Err(STATE);
+    }
+    let mut latch = load_latch(&v)?;
+    if u64::from(leaf) < latch.next_epoch {
+        return Err(ProgramError::Custom(ERR_LEAF));
+    }
+
+    let domain = field::<32>(&v, DOMAIN);
+    let pk_seed = field::<STD128_N>(&v, COMMITTEE_SEED);
+    let pk_root = field::<STD128_N>(&v, COMMITTEE_ROOT);
+    let digest = spend_digest_std128_with(
+        &SolKeccak256,
+        domain,
+        &vault_addr,
+        pk_seed,
+        pk_root,
+        &recipient_addr,
+        amount,
+        leaf,
+        guard_seed,
+        guard_root,
+    );
+
+    let verified = verify_jorts_std128_wire(&SolKeccak256, pk_seed, pk_root, &digest, jorts_sig)
+        .ok_or(ProgramError::Custom(ERR_JORTS))?;
+    if verified != leaf {
+        return Err(ProgramError::Custom(ERR_JORTS));
+    }
+    if !verify_guard_std128_wire(&SolKeccak256, guard_seed, guard_root, &digest, guard_sig) {
+        return Err(ProgramError::Custom(ERR_GUARD));
+    }
+
+    let jorts_salt = field::<STD128_N>(jorts_sig, 8);
+    latch
+        .bind_consensus_slot(TREE_HEIGHT, leaf.into(), &digest, jorts_salt, &[])
+        .map_err(|_| ProgramError::Custom(ERR_LEAF))?;
+    save_latch(&mut v, &latch)?;
+    drop(v);
+    drop(s);
+
+    vault.set_lamports(remaining);
+    credit(recipient, amount)?;
+    close(stage, refund)
 }
