@@ -14,10 +14,12 @@
 //!    arithmetic.
 //!
 //! [`channel`] is a second closed grammar and stateful policy, for signing
-//! `DRGCHN01` inference-channel states.
+//! `DRGCHN01` inference-channel states. [`passkey`] verifies the WebAuthn P-256 assertion
+//! an owner's passkey makes to delegate such a channel key.
 
 pub mod channel;
 pub mod limits;
+pub mod passkey;
 pub mod policy;
 pub mod schema;
 
@@ -27,6 +29,11 @@ pub use channel::{
     CHANNEL_POLICY_SIGN_DOMAIN, CHANNEL_STATE_DOMAIN, CHANNEL_STATE_LEN, CHANNEL_STATE_MESSAGE_LEN,
     MAX_CHANNEL_ACTION_DCBOR_BYTES, MAX_SEQ_STEP, MAX_WINDOW_ENTRIES, MAX_WINDOW_SECS,
     SIGNED_CHANNEL_POLICY_LEN, TAG_SIGN_CHANNEL_STATE,
+};
+
+pub use passkey::{
+    delegation_challenge, verify_passkey_delegation, PasskeyAssertion, PasskeyCeilings, PasskeyError,
+    PasskeyOwnerPin, DELEGATE_DOMAIN,
 };
 
 pub use limits::{

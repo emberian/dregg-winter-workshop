@@ -655,6 +655,28 @@ impl Broker {
             .set_policy(signed, &self.inner.audit, by.uid)
     }
 
+    /// Pin an owner passkey and the ceilings its channels stay inside. Operator surface.
+    pub fn pin_channel_passkey(
+        &self,
+        pin: keygate_solana_policy::PasskeyOwnerPin,
+        by: Caller,
+    ) -> Result<[u8; 32], crate::channel_vault::ChannelVaultError> {
+        self.inner.channels.pin_passkey(pin, &self.inner.audit, by.uid)
+    }
+
+    /// Enroll a channel, or move it to a later epoch, under a pinned passkey's WebAuthn
+    /// assertion over `(broker channel key, epoch)`. Operator surface: the assertion
+    /// authenticates the owner, but not the agent uid or the limits, which the operator relays.
+    pub fn enroll_passkey_channel(
+        &self,
+        enrollment: crate::channel_vault::PasskeyEnrollment,
+        by: Caller,
+    ) -> Result<(), crate::channel_vault::ChannelVaultError> {
+        self.inner
+            .channels
+            .enroll_passkey_channel(enrollment, &self.inner.audit, by.uid)
+    }
+
     pub fn channel_status(
         &self,
         channel_id: &[u8; 32],

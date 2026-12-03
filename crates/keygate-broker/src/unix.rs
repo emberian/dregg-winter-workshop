@@ -436,6 +436,69 @@ async fn channel_request(
                 .await?;
             Ok(Response::Ok)
         }
+        Request::ChannelPasskeyPin {
+            credential_pubkey,
+            rp_id_hash,
+            origin,
+            deposit_cap,
+            max_fee_per_prompt,
+            max_window_secs,
+            window_fee_cap,
+        } => {
+            operator?;
+            let credential_pubkey: [u8; 65] = credential_pubkey.try_into().map_err(|_| {
+                crate::channel_vault::ChannelVaultError::InvalidPasskeyPin(
+                    "credential_pubkey must be 65 bytes",
+                )
+            })?;
+            let pin = keygate_solana_policy::PasskeyOwnerPin {
+                credential_pubkey,
+                rp_id_hash,
+                origin,
+                ceilings: keygate_solana_policy::PasskeyCeilings {
+                    deposit_cap,
+                    max_fee_per_prompt,
+                    max_window_secs,
+                    window_fee_cap,
+                },
+            };
+            let passkey_id = broker.disk(move |b| b.pin_channel_passkey(pin, caller)).await?;
+            Ok(Response::ChannelPasskey { passkey_id })
+        }
+        Request::ChannelPasskeyEnroll {
+            passkey_id,
+            channel_id,
+            key_id,
+            agent_uid,
+            epoch,
+            deposit_cap,
+            max_fee_per_prompt,
+            window_secs,
+            window_fee_cap,
+            authenticator_data,
+            client_data_json,
+            signature,
+        } => {
+            operator?;
+            let enrollment = crate::channel_vault::PasskeyEnrollment {
+                passkey_id,
+                channel_id,
+                key_id,
+                agent_uid,
+                epoch,
+                deposit_cap,
+                max_fee_per_prompt,
+                window_secs,
+                window_fee_cap,
+                assertion: keygate_solana_policy::PasskeyAssertion {
+                    authenticator_data,
+                    client_data_json,
+                    signature,
+                },
+            };
+            broker.disk(move |b| b.enroll_passkey_channel(enrollment, caller)).await?;
+            Ok(Response::Ok)
+        }
         Request::ChannelSign { action } => {
             broker.admit_channel_caller(caller, &action)?;
             let signed = broker
@@ -728,6 +791,8 @@ where
         }
         request @ (Request::ChannelKey { .. }
         | Request::ChannelSetPolicy { .. }
+        | Request::ChannelPasskeyPin { .. }
+        | Request::ChannelPasskeyEnroll { .. }
         | Request::ChannelSign { .. }
         | Request::ChannelStatus { .. }) => {
             let result = channel_request(&broker, caller, is_op, operator(), request).await;

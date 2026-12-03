@@ -871,10 +871,12 @@ dependencies = [
 name = "keygate-solana-policy"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "dsig-field",
  "ring",
  "serde",
+ "serde_json",
  "thiserror",
  "zeroize",
 ]

@@ -17,7 +17,7 @@ pub mod unix;
 pub mod vault;
 pub mod wire;
 
-pub use channel_vault::{ChannelStatus, ChannelVaultError, SignedChannelState};
+pub use channel_vault::{ChannelStatus, ChannelVaultError, PasskeyEnrollment, SignedChannelState};
 pub use engine::{
     Authorized, Broker, BrokerOptions, BufferedReply, Caller, HeaderMode, LiveStream, StreamItem,
     StreamOutcome,
