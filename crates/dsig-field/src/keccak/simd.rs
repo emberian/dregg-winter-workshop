@@ -21,6 +21,8 @@ pub enum KeccakBackend {
     Avx2x4,
     ArmSha3x2,
     ArmNeonx2,
+    /// `wasm32` `simd128`: two states per `v128`.
+    WasmSimdx2,
     Scalar,
 }
 
@@ -46,6 +48,8 @@ pub fn backend() -> KeccakBackend {
             }
             return KeccakBackend::ArmNeonx2;
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        return KeccakBackend::WasmSimdx2;
         #[allow(unreachable_code)]
         KeccakBackend::Scalar
     })
@@ -63,6 +67,8 @@ pub const fn backend() -> KeccakBackend {
     return KeccakBackend::ArmSha3x2;
     #[cfg(all(target_arch = "aarch64", not(target_feature = "sha3")))]
     return KeccakBackend::ArmNeonx2;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    return KeccakBackend::WasmSimdx2;
     #[allow(unreachable_code)]
     KeccakBackend::Scalar
 }
@@ -88,7 +94,7 @@ pub fn width() -> usize {
     match backend() {
         KeccakBackend::Avx512x8 => 8,
         KeccakBackend::Avx2x4 => 4,
-        KeccakBackend::ArmSha3x2 | KeccakBackend::ArmNeonx2 => 2,
+        KeccakBackend::ArmSha3x2 | KeccakBackend::ArmNeonx2 | KeccakBackend::WasmSimdx2 => 2,
         KeccakBackend::Scalar => 1,
     }
 }
@@ -101,7 +107,7 @@ pub fn keccak_p12_batch(states: &mut [State]) {
     crate::opcount::count(crate::opcount::Op::Permutation12, states.len() as u64);
     // `n` feeds only the SIMD dispatch blocks; `i` is mutated only there (the scalar tail just
     // reads it), so bare-metal targets see neither.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
     let n = states.len();
     #[allow(unused_mut)]
     let mut i = 0;
@@ -147,6 +153,11 @@ pub fn keccak_p12_batch(states: &mut [State]) {
             }
         }
         _ => {}
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    while i + 2 <= n {
+        keccak_p12_x2_wasm(&mut states[i..i + 2]);
+        i += 2;
     }
     for s in &mut states[i..] {
         for &rc in &RC[12..] {
@@ -702,6 +713,108 @@ unsafe fn keccak_p12_x2_neon(states: &mut [State]) {
         unsafe { vst1q_u64(tmp.as_mut_ptr(), a[lane]) };
         states[0][lane] = tmp[0];
         states[1][lane] = tmp[1];
+    }
+}
+
+/// Two `Keccak-p[1600, 12]` states per `v128` (`i64x2`), the `wasm32` `simd128` counterpart of the NEON kernel.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn keccak_p12_x2_wasm(states: &mut [State]) {
+    use core::arch::wasm32::*;
+    debug_assert_eq!(states.len(), 2);
+
+    #[inline(always)]
+    fn rol<const R: u32, const NR: u32>(v: v128) -> v128 {
+        v128_or(i64x2_shl(v, R), u64x2_shr(v, NR))
+    }
+    #[inline(always)]
+    fn chi(a: v128, b: v128, c: v128) -> v128 {
+        v128_xor(a, v128_andnot(c, b))
+    }
+
+    let mut a = [u64x2_splat(0); 25];
+    for lane in 0..25 {
+        a[lane] = u64x2(states[0][lane], states[1][lane]);
+    }
+
+    for &rc in &RC[12..] {
+        {
+            let c0 = v128_xor(v128_xor(v128_xor(a[0], a[5]), v128_xor(a[10], a[15])), a[20]);
+            let c1 = v128_xor(v128_xor(v128_xor(a[1], a[6]), v128_xor(a[11], a[16])), a[21]);
+            let c2 = v128_xor(v128_xor(v128_xor(a[2], a[7]), v128_xor(a[12], a[17])), a[22]);
+            let c3 = v128_xor(v128_xor(v128_xor(a[3], a[8]), v128_xor(a[13], a[18])), a[23]);
+            let c4 = v128_xor(v128_xor(v128_xor(a[4], a[9]), v128_xor(a[14], a[19])), a[24]);
+
+            let d0 = v128_xor(c4, rol::<1, 63>(c1));
+            let d1 = v128_xor(c0, rol::<1, 63>(c2));
+            let d2 = v128_xor(c1, rol::<1, 63>(c3));
+            let d3 = v128_xor(c2, rol::<1, 63>(c4));
+            let d4 = v128_xor(c3, rol::<1, 63>(c0));
+
+            let b00 = v128_xor(a[0], d0);
+            let b01 = rol::<44, 20>(v128_xor(a[6], d1));
+            let b02 = rol::<43, 21>(v128_xor(a[12], d2));
+            let b03 = rol::<21, 43>(v128_xor(a[18], d3));
+            let b04 = rol::<14, 50>(v128_xor(a[24], d4));
+
+            let b05 = rol::<28, 36>(v128_xor(a[3], d3));
+            let b06 = rol::<20, 44>(v128_xor(a[9], d4));
+            let b07 = rol::<3, 61>(v128_xor(a[10], d0));
+            let b08 = rol::<45, 19>(v128_xor(a[16], d1));
+            let b09 = rol::<61, 3>(v128_xor(a[22], d2));
+
+            let b10 = rol::<1, 63>(v128_xor(a[1], d1));
+            let b11 = rol::<6, 58>(v128_xor(a[7], d2));
+            let b12 = rol::<25, 39>(v128_xor(a[13], d3));
+            let b13 = rol::<8, 56>(v128_xor(a[19], d4));
+            let b14 = rol::<18, 46>(v128_xor(a[20], d0));
+
+            let b15 = rol::<27, 37>(v128_xor(a[4], d4));
+            let b16 = rol::<36, 28>(v128_xor(a[5], d0));
+            let b17 = rol::<10, 54>(v128_xor(a[11], d1));
+            let b18 = rol::<15, 49>(v128_xor(a[17], d2));
+            let b19 = rol::<56, 8>(v128_xor(a[23], d3));
+
+            let b20 = rol::<62, 2>(v128_xor(a[2], d2));
+            let b21 = rol::<55, 9>(v128_xor(a[8], d3));
+            let b22 = rol::<39, 25>(v128_xor(a[14], d4));
+            let b23 = rol::<41, 23>(v128_xor(a[15], d0));
+            let b24 = rol::<2, 62>(v128_xor(a[21], d1));
+
+            a[0] = v128_xor(chi(b00, b01, b02), u64x2_splat(rc));
+            a[1] = chi(b01, b02, b03);
+            a[2] = chi(b02, b03, b04);
+            a[3] = chi(b03, b04, b00);
+            a[4] = chi(b04, b00, b01);
+
+            a[5] = chi(b05, b06, b07);
+            a[6] = chi(b06, b07, b08);
+            a[7] = chi(b07, b08, b09);
+            a[8] = chi(b08, b09, b05);
+            a[9] = chi(b09, b05, b06);
+
+            a[10] = chi(b10, b11, b12);
+            a[11] = chi(b11, b12, b13);
+            a[12] = chi(b12, b13, b14);
+            a[13] = chi(b13, b14, b10);
+            a[14] = chi(b14, b10, b11);
+
+            a[15] = chi(b15, b16, b17);
+            a[16] = chi(b16, b17, b18);
+            a[17] = chi(b17, b18, b19);
+            a[18] = chi(b18, b19, b15);
+            a[19] = chi(b19, b15, b16);
+
+            a[20] = chi(b20, b21, b22);
+            a[21] = chi(b21, b22, b23);
+            a[22] = chi(b22, b23, b24);
+            a[23] = chi(b23, b24, b20);
+            a[24] = chi(b24, b20, b21);
+        }
+    }
+
+    for lane in 0..25 {
+        states[0][lane] = u64x2_extract_lane::<0>(a[lane]);
+        states[1][lane] = u64x2_extract_lane::<1>(a[lane]);
     }
 }
 

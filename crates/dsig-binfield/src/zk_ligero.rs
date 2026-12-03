@@ -746,8 +746,10 @@ impl ZkLigeroParams {
                     continue;
                 }
                 let code_cols = row_cols << LIGERO_LOG_INV_RATE;
+                // In `f64`: `queries * num_rows * 8` overflows a 32-bit `usize` (`wasm32`) at the
+                // top of the `log_r` range, which silently picked a geometry of gigabytes.
                 let est = (row_cols * BIN_EXT_BYTES) as f64
-                    + (queries * (num_rows + 1 + 5) * GF2_64::BYTES) as f64
+                    + queries as f64 * (num_rows + 1 + 5) as f64 * GF2_64::BYTES as f64
                     + octopus_est_bytes(code_cols, queries, digest_bytes);
                 let cand = Self {
                     profile,
