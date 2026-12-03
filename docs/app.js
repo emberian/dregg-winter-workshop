@@ -107,24 +107,25 @@
       const bonded = C.readU64LE(raw, 72);
       const unbonding = C.readU64LE(raw, 80);
       const clean = C.readU64LE(raw, 104);
+      const slashed = C.readU32LE(raw, 128);
       const active = raw[137];
-      return { kind: "OperatorBond", summary: `op=${op.slice(0, 10)}… | bonded=${bonded} unbonding=${unbonding} clean=${clean} active=${active}` };
+      return { kind: "OperatorBond", summary: `op=${op.slice(0, 10)}… | bonded=${bonded} unbonding=${unbonding} clean=${clean} slashed=${slashed} active=${active}` };
     }
-    if (tag8 === "DRGCHN01" && raw.length >= 244) {
+    if (tag8 === "DRGCHN01" && raw.length >= 216) {
       const worker = C.bytesToBase58(raw.slice(40, 72));
       const modelId = C.readU64LE(raw, 72);
       const cap = C.readU64LE(raw, 112);
       const seq = C.readU64LE(raw, 120);
       const fee = C.readU64LE(raw, 128);
-      const status = raw[240] === 0 ? "Open" : "Closing";
+      const status = raw[208] === 0 ? "Open" : "Closing";
       return { kind: "Channel", summary: `${pubkey.slice(0, 10)}… | DRGCHN01 model=#${modelId} worker=${worker.slice(0, 8)}… seq=${seq} fee=${fee}/${cap} ${status}` };
     }
-    if (tag8 === "DRGDISP1" && raw.length >= 177) {
+    if ((tag8 === "DRGCCS01" || tag8 === "DRGDISP1") && raw.length >= 177) {
       const deadline = C.readU64LE(raw, 168);
-      return { kind: "DisputeRecord", summary: `${pubkey.slice(0, 10)}… | DRGDISP1 deadline_slot=${deadline}` };
+      return { kind: "DisputeRecord", summary: `${pubkey.slice(0, 10)}… | ${tag8} deadline_slot=${deadline}` };
     }
-    if (tag8 === "DRGSLSH1") {
-      return { kind: "SlashedMarker", summary: `${pubkey.slice(0, 10)}… | DRGSLSH1 single-slash marker` };
+    if (tag8 === "DRGCSL01" || tag8 === "DRGSLSH1") {
+      return { kind: "SlashedMarker", summary: `${pubkey.slice(0, 10)}… | ${tag8} single-slash marker` };
     }
     if (tag4 === "PTJ1" && raw.length >= 198) {
       const status = raw[140];
@@ -171,7 +172,7 @@
         return;
       }
 
-      const counts = { ProtocolConfig: 0, ModelRecord: 0, OperatorBond: 0, Channel: 0, DisputeRecord: 0, ColDispute: 0 };
+      const counts = { ProtocolConfig: 0, ModelRecord: 0, OperatorBond: 0, Channel: 0, DisputeRecord: 0, SlashedMarker: 0, ColDispute: 0 };
       const lines = [];
       for (const [label, pid] of programs) {
         const accounts = await rpcCall(url, "getProgramAccounts", [pid, { encoding: "base64", commitment: "confirmed" }]);
@@ -186,8 +187,8 @@
       rpcKpis.innerHTML = [
         ["Configs / Models", `${counts.ProtocolConfig} / ${counts.ModelRecord}`],
         ["Bonded Operators", `${counts.OperatorBond}`],
-        ["DRGCHN01 Channels", `${counts.Channel}`],
-        ["Disputes (DRGDISP1 / PTJ1)", `${counts.DisputeRecord} / ${counts.ColDispute}`],
+        ["Active Channels", `${counts.Channel}`],
+        ["Slashes / Open Disputes", `${counts.SlashedMarker} / ${counts.DisputeRecord + counts.ColDispute}`],
       ].map(([k, v]) => `<div class="kpi"><div class="kpi-label">${k}</div><div class="kpi-val">${v}</div></div>`).join("");
       rpcAccountLog.replaceChildren(...lines.map(logLine));
       rpcLiveResults.style.display = "block";
@@ -658,11 +659,24 @@
   document.getElementById("ptj1-widths-tbody").innerHTML = FIXTURES.courtWidths.map((w) =>
     `<tr><td class="mono" style="font-weight:700;">${fmtNum(w.k)}</td><td class="num">${w.tiles}</td><td class="num">${w.caseBytes} B</td><td class="num">${fmtNum(w.cacheBytes)} B</td><td class="num">${w.maxAbsAcc}</td><td class="num">${w.ratioOfI64}</td></tr>`
   ).join("");
-  document.getElementById("sbf-programs-tbody").innerHTML = FIXTURES.programs.map((p) =>
-    `<tr><td class="mono" style="font-weight:700;">${p.name}</td><td class="num">${fmtNum(p.bytes)} B</td><td>${p.rentSol}</td><td class="mono">${p.sha256.slice(0, 16)}…</td></tr>`
-  ).join("");
+  const devnetTxLinksEl = document.getElementById("devnet-tx-links");
+  if (devnetTxLinksEl && FIXTURES.devnet && FIXTURES.devnet.txs) {
+    devnetTxLinksEl.innerHTML =
+      `<strong class="mono" style="font-size:11.5px; color:var(--text-dim);">FINALIZED DEVNET TXS:</strong>` +
+      FIXTURES.devnet.txs.map((t) => {
+        const cuTag = t.cu !== null ? ` · ${fmtNum(t.cu)} CU` : "";
+        return `<a class="pill" style="text-decoration:none; font-size:11px;" target="_blank" rel="noopener" title="${t.note} (${t.sig})" href="https://explorer.solana.com/tx/${t.sig}?cluster=devnet">${t.label}${cuTag} ↗</a>`;
+      }).join("");
+  }
+
+  document.getElementById("sbf-programs-tbody").innerHTML = FIXTURES.programs.map((p) => {
+    const idLink = p.programId
+      ? `<br><a class="mono" style="font-size:11px;" target="_blank" rel="noopener" href="https://explorer.solana.com/address/${p.programId}?cluster=devnet">${p.programId.slice(0, 12)}… ↗</a>`
+      : "";
+    return `<tr><td class="mono" style="font-weight:700;">${p.name}${idLink}</td><td class="num">${fmtNum(p.bytes)} B</td><td>${p.rentSol}</td><td class="mono">${p.sha256.slice(0, 16)}…</td></tr>`;
+  }).join("");
   document.getElementById("cu-bench-tbody").innerHTML = FIXTURES.cu.map((c) =>
-    `<tr><td class="mono">${c.op}</td><td class="num">${fmtNum(c.litesvm)}</td><td class="num">${c.localnet !== null ? fmtNum(c.localnet) : "—"}</td><td style="color:var(--text-dim);">${c.note}</td></tr>`
+    `<tr><td class="mono">${c.op}</td><td class="num">${fmtNum(c.litesvm)}</td><td class="num">${c.devnet !== null ? fmtNum(c.devnet) : "—"}</td><td style="color:var(--text-dim);">${c.note}</td></tr>`
   ).join("");
   document.getElementById("lean-modules-tbody").innerHTML = FIXTURES.leanModules.map((m) =>
     `<tr><td class="mono">${m.file}</td><td style="color:var(--text-dim);">${m.proves}</td></tr>`

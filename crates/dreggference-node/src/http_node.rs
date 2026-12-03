@@ -426,6 +426,10 @@ pub struct WatcherEvidenceResponse {
     pub dispute_sig: Option<String>,
     pub resolve_sig: Option<String>,
     pub slash_sig: Option<String>,
+    #[serde(default)]
+    pub close_sig: Option<String>,
+    #[serde(default)]
+    pub dispute_cu: Option<u64>,
     pub resolve_cu: Option<u64>,
     pub slash_cu: Option<u64>,
 }
@@ -969,8 +973,8 @@ impl Drop for WorkerHttpServer {
 fn serve_worker_connection(state: &WorkerState, mut stream: TcpStream) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(240)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(240)));
 
     // Peek first 8 bytes: raw persistent DRGBIN01 binary stream vs HTTP/1.1 Keep-Alive.
     let mut magic = [0u8; 8];
@@ -1195,7 +1199,20 @@ fn handle_settle(
         &latest,
         req.close,
     )
-    .map_err(|e| ("500 Internal Server Error", e.to_string()))
+    .map_err(|e| {
+        eprintln!("[worker] /settle error: {e}");
+        ("500 Internal Server Error", e.to_string())
+    })
+}
+
+fn ureq_err_msg(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            format!("HTTP {code}: {body}")
+        }
+        other => other.to_string(),
+    }
 }
 
 fn err_json(msg: impl std::fmt::Display) -> Vec<u8> {
@@ -1452,7 +1469,8 @@ pub fn submit_worker_checkpoint_or_close<C: ChainClient>(
     let cfg = chain.fetch_config(program_id)?;
     let model = chain.fetch_model(program_id, model_id)?;
     if close {
-        let min_close_slot = nonce_open_slot(&nonce).saturating_add(OPEN_WINDOW_SLOTS + 1);
+        // Add small slot safety margin so preflight simulation clock is strictly past OPEN_WINDOW_SLOTS.
+        let min_close_slot = nonce_open_slot(&nonce).saturating_add(OPEN_WINDOW_SLOTS + 5);
         if chain.get_slot()? < min_close_slot {
             chain.wait_for_slot(min_close_slot)?;
         }
@@ -1581,8 +1599,8 @@ impl WatcherHttpServer {
                 ConnPool::new(8, move |(stream, _permit): (TcpStream, Permit)| {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_nodelay(true);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
                     let Ok(mut writer) = stream.try_clone() else {
                         return;
                     };
@@ -1718,7 +1736,10 @@ fn handle_watcher_req(
                         state.treasury_dregg_ata,
                     ) {
                         Ok(out) => return ("200 OK", serde_json::to_vec(&out).unwrap()),
-                        Err(e) => return ("500 Internal Server Error", err_json(e)),
+                        Err(e) => {
+                            eprintln!("[watcher] /evidence on-chain error: {e}");
+                            return ("500 Internal Server Error", err_json(e));
+                        }
                     }
                 }
             }
@@ -1731,6 +1752,8 @@ fn handle_watcher_req(
                 dispute_sig: None,
                 resolve_sig: None,
                 slash_sig: None,
+                close_sig: None,
+                dispute_cu: None,
                 resolve_cu: None,
                 slash_cu: None,
             };
@@ -1821,14 +1844,24 @@ pub fn execute_onchain_conviction<C: ChainClient>(
         &[watcher_kp, &cache_kp],
     )?;
     let groups = (dim_k as usize) / 128;
-    for g in 0..groups {
-        let off = (LOADER_BUFFER_HEADER + g * conv.column_record_len) as u32;
-        let import_ix = ix_col_import_tile(court_id, &cache_kp.pubkey(), &col_buf.pubkey(), off);
-        chain.send_and_confirm(
-            &[ix_compute_unit_limit(400_000), import_ix],
-            watcher_kp,
-            &[watcher_kp],
-        )?;
+    // Batch up to 5 sequential PTC1 tile imports per Solana tx (~201k CU/tile -> ~1.005M CU <= 1.2M CU limit).
+    const TILES_PER_TX: usize = 5;
+    let mut g = 0;
+    while g < groups {
+        let end = (g + TILES_PER_TX).min(groups);
+        let mut ixs = Vec::with_capacity(1 + (end - g));
+        ixs.push(ix_compute_unit_limit(1_200_000));
+        for tile_idx in g..end {
+            let off = (LOADER_BUFFER_HEADER + tile_idx * conv.column_record_len) as u32;
+            ixs.push(ix_col_import_tile(
+                court_id,
+                &cache_kp.pubkey(),
+                &col_buf.pubkey(),
+                off,
+            ));
+        }
+        chain.send_and_confirm(&ixs, watcher_kp, &[watcher_kp])?;
+        g = end;
     }
 
     // 3. Upload resolve witness and judge the forged cell via PTJ1 op 4.
@@ -1876,8 +1909,8 @@ pub fn execute_onchain_conviction<C: ChainClient>(
 
     // 5. Reclaim 100% rent from buffers, PTC1 cache, and PTJ1 case (DisputeRecord is now closed).
     let record_pda = dispute_record_pda(program_id, &case_kp.pubkey());
-    let _ = chain.close_loader_buffer(watcher_kp, &col_buf.pubkey());
-    let _ = chain.close_loader_buffer(watcher_kp, &res_buf.pubkey());
+    chain.close_loader_buffer(watcher_kp, &col_buf.pubkey())?;
+    chain.close_loader_buffer(watcher_kp, &res_buf.pubkey())?;
     let close_cache = ix_col_close(court_id, &cache_kp.pubkey(), &watcher_kp.pubkey(), None);
     let close_case = ix_col_close(
         court_id,
@@ -1885,11 +1918,11 @@ pub fn execute_onchain_conviction<C: ChainClient>(
         &watcher_kp.pubkey(),
         Some(&record_pda),
     );
-    let _ = chain.send_and_confirm(
+    let close_tx = chain.send_and_confirm(
         &[close_cache, close_case],
         watcher_kp,
         &[watcher_kp, &cache_kp, &case_kp],
-    );
+    )?;
 
     Ok(WatcherEvidenceResponse {
         convicted: true,
@@ -1900,6 +1933,8 @@ pub fn execute_onchain_conviction<C: ChainClient>(
         dispute_sig: Some(dispute_tx.signature),
         resolve_sig: Some(resolve_tx.signature),
         slash_sig: Some(slash_tx.signature),
+        close_sig: Some(close_tx.signature),
+        dispute_cu: Some(dispute_tx.compute_units),
         resolve_cu: Some(resolve_tx.compute_units),
         slash_cu: Some(slash_tx.compute_units),
     })
@@ -1938,8 +1973,8 @@ impl HttpWorkerClient {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let tcp_addr = extract_host_port(&base_url);
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(120))
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(240))
             .timeout_write(Duration::from_secs(60))
             .build();
         Self {
@@ -2241,7 +2276,7 @@ impl HttpWorkerClient {
         self.agent
             .post(&format!("{}/settle", self.base_url))
             .send_json(req)
-            .map_err(|e| NodeError::Http(e.to_string()))?
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
@@ -2256,8 +2291,8 @@ impl HttpWatcherClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_string();
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(180))
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(300))
             .timeout_write(Duration::from_secs(30))
             .build();
         Self { base_url, agent }
@@ -2277,7 +2312,7 @@ impl HttpWatcherClient {
         self.agent
             .post(&format!("{}/evidence", self.base_url))
             .send_json(req)
-            .map_err(|e| NodeError::Http(e.to_string()))?
+            .map_err(|e| NodeError::Http(ureq_err_msg(e)))?
             .into_json()
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
