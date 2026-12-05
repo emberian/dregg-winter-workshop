@@ -8,10 +8,10 @@ description = "Prove one DDLGN drafter inference (exported by ddlgn_export.py) w
 [workspace]
 
 [dependencies]
-panzk-xorand = { git = "https://github.com/emberian/panzk", rev = "110835d" }
-dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
-dsig-binfield = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
-dsig-spine = { git = "https://github.com/emberian/dsig-v2", rev = "a7c2f0193b74c582668703c8964d32032b329e91" }
+panzk-xorand = { path = "../../../../panzk/crates/panzk-xorand" }
+dsig-field = { path = "../../../../dsig-v2/crates/dsig-field" }
+dsig-binfield = { path = "../../../../dsig-v2/crates/dsig-binfield" }
+dsig-spine = { path = "../../../../dsig-v2/crates/dsig-spine" }
 serde_json = "1"
 
 [profile.release]

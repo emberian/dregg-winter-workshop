@@ -2,7 +2,7 @@
 name = "dragons-breath-wasm"
 description = "Dragon's Breath core compiled to wasm32 for the browser Studio"
 version.workspace = true
-edition.workspace = true
+edition = "2021"
 license.workspace = true
 repository.workspace = true
 

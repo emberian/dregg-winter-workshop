@@ -8,12 +8,12 @@ publish.workspace = true
 
 [dependencies]
 aes = "0.8"
-dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "08775e7003c0dede0801ba725b7eb0659945837d" }
-dsig-binfield = { git = "https://github.com/emberian/dsig-v2", rev = "08775e7003c0dede0801ba725b7eb0659945837d" }
+dsig-field = { workspace = true, features = ["std"] }
+dsig-binfield = { workspace = true }
 panzk-xorand = { path = "../panzk-xorand" }
 zeroize = "1"
 
 [dev-dependencies]
-dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "08775e7003c0dede0801ba725b7eb0659945837d" }
-dsig-spine = { git = "https://github.com/emberian/dsig-v2", rev = "08775e7003c0dede0801ba725b7eb0659945837d" }
+dsig-realcrypto = { workspace = true }
+dsig-spine = { workspace = true }
 panzk-zkvm = { path = "../panzk-zkvm" }
