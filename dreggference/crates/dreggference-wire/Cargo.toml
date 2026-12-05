@@ -1,13 +1,13 @@
 [package]
 name = "dreggference-wire"
 version.workspace = true
-edition.workspace = true
+edition = "2021"
 license.workspace = true
 description = "Zero-alloc #![no_std] protocol layouts, DRGCHN01 inference channels, and PTQ1_0 admissibility helpers backed by dsig-field and hfhss-wire."
 
 [dependencies]
-dsig-field = { git = "https://github.com/emberian/dsig-v2.git", rev = "05a72ca22fec8dc8cce0f76767c6d46c85bd5f68", default-features = false }
-hfhss-wire = { git = "https://github.com/emberian/hfhss.git", rev = "bf148c687e91f0376636c583941b0ad4f719e023", default-features = false }
+dsig-field = { workspace = true, default-features = false }
+hfhss-wire = { workspace = true, default-features = false }
 sha2 = { version = "0.10", default-features = false, optional = true }
 
 [dev-dependencies]

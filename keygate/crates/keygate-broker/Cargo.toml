@@ -2,12 +2,12 @@
 name = "keygate-broker"
 description = "keygate broker engine: async upstream relay, Unix-socket protocol, loopback HTTP gateway"
 version.workspace = true
-edition.workspace = true
+edition = "2021"
 license.workspace = true
-rust-version.workspace = true
+rust-version = "1.85"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
 
 [dependencies]
 keygate-core.workspace = true
@@ -17,7 +17,7 @@ blake3.workspace = true
 bytes.workspace = true
 dsig-agg.workspace = true
 dsig-certs.workspace = true
-dsig-field.workspace = true
+dsig-field = { workspace = true, features = ["std"] }
 dsig-piop.workspace = true
 hex.workspace = true
 http-body-util.workspace = true

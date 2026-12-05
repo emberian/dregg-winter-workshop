@@ -58,7 +58,6 @@ dependencies = [
 [[package]]
 name = "dsig-field"
 version = "0.1.0"
-source = "git+https://github.com/emberian/dsig-v2.git?rev=2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2#2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2"
 
 [[package]]
 name = "generic-array"
@@ -73,7 +72,6 @@ dependencies = [
 [[package]]
 name = "hfhss-wire"
 version = "0.1.0"
-source = "git+https://github.com/emberian/hfhss.git?rev=bf148c687e91f0376636c583941b0ad4f719e023#bf148c687e91f0376636c583941b0ad4f719e023"
 dependencies = [
  "dsig-field",
  "solana-define-syscall 5.4.0",

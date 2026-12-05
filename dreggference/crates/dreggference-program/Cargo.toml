@@ -20,8 +20,10 @@ pinocchio = { version = "0.12.0", default-features = false, features = ["cpi"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
 solana-sha256-hasher = { version = "3.1", features = ["sha2"] }
 
-[dev-dependencies]
+[target.'cfg(not(target_os = "solana"))'.dependencies]
 solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
+
+[dev-dependencies]
 spl-token-2022-interface = "4.0.0"
 
 [profile.release]

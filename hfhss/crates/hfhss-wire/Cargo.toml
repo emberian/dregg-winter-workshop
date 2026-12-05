@@ -22,7 +22,7 @@ wasm = ["alloc", "count-perms"]
 count-perms = ["dsig-field/opcount"]
 
 [dependencies]
-dsig-field = { git = "https://github.com/emberian/dsig-v2.git", rev = "2dd0a2fa4d243ad15a5c5ba57b7317c7019cb1f2", default-features = false }
+dsig-field = { workspace = true, default-features = false }
 sha2 = { version = "0.10", default-features = false, optional = true }
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"], optional = true }
 

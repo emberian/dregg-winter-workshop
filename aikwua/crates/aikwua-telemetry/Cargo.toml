@@ -7,8 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# Pinned to the exact same dsig-v2 revision as `lean/lakefile.toml` (zero pin drift).
-dsig-field = { git = "https://github.com/emberian/dsig-v2", rev = "0150c033540a8cd608c6ae23384a50ebcf25622d" }
-dsig-piop = { git = "https://github.com/emberian/dsig-v2", rev = "0150c033540a8cd608c6ae23384a50ebcf25622d" }
-dsig-realcrypto = { git = "https://github.com/emberian/dsig-v2", rev = "0150c033540a8cd608c6ae23384a50ebcf25622d" }
-dsig-whir = { git = "https://github.com/emberian/dsig-v2", rev = "0150c033540a8cd608c6ae23384a50ebcf25622d" }
+# Linked against the unified workshop dsig-v2 crates.
+dsig-field = { workspace = true, features = ["std"] }
+dsig-piop = { workspace = true }
+dsig-realcrypto = { workspace = true }
+dsig-whir = { workspace = true }
