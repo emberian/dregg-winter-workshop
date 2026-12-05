@@ -1,0 +1,95 @@
+# Rust / Cargo build outputs
+/target/
+**/target/
+**/target-*/
+
+# Lean 4 / Lake build outputs
+/.lake/
+**/.lake/
+*.olean
+*.olean.server
+*.olean.private
+*.ilean
+*.ilean.private
+*.trace
+*.ltar
+
+# HOL4 / CakeML build outputs
+**/.hol/
+**/.HOLMK/
+*Theory.sig
+*Theory.sml
+*Theory.dat
+*.ui
+*.uo
+
+# C/C++ / GPU / native scratch outputs
+build/
+**/cmake-build-*/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+core
+core.*
+
+# Model weights and large checkpoints
+*.safetensors
+*.gguf
+*.part
+*.onnx
+*.pt
+*.pth
+
+# Solana / test ledgers
+test-ledger/
+**/test-ledger/
+*.keypair.json
+
+# Process bookkeeping, logs, and scratch files
+*.pid
+**/*.pid
+*.log
+**/*.log
+!hfhss/validation/results/*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+nohup.out
+**/nohup.out
+scratch/
+**/scratch/
+_scratch*
+Scratch*
+*.profraw
+*.profdata
+perf.data*
+flamegraph*.svg
+
+# Python
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.venv/
+**/.venv/
+
+# Agent / editor / OS metadata
+.claude/
+**/.claude/
+.gemini/
+**/.gemini/
+.agy/
+**/.agy/
+.cursor/
+**/.cursor/
+.aider*
+.worktrees/
+.vscode/
+.idea/
+.DS_Store
+._*
+*.swp
+*.swo
+*~
