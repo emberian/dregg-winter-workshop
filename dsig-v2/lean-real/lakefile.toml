@@ -1,0 +1,17 @@
+name = "dsig_real"
+version = "0.1.0"
+defaultTargets = ["DsigReal"]
+
+# Results that need Mathlib live in this package, so that `lake build Dsig` in `../lean` stays
+# Mathlib-free.
+[[require]]
+name = "dsig"
+path = "../lean"
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "v4.36.0"
+
+[[lean_lib]]
+name = "DsigReal"

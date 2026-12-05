@@ -1,0 +1,220 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Batched WHIR Reed-Solomon low-degree extension (`dsig_whir::domain::{encode, into_fibers}`)
+// over F_p = 2^61 - 2^54 + 1:
+//   mode 0 (coset spread + canonical check):
+//     p0 = log_domain, p1 = log_block, p2 = n_coeffs, mode = 0
+//     Validates `src[0..n_coeffs] < FP_P` (recording first offending index in `err`), and spreads
+//     into `2^(log_domain - log_block)` coset blocks `dst[b * block + m] = src[m] * shift_b^m`.
+//   mode 1 (global radix-8 / radix-4 / radix-2 DIF stages in `dst`):
+//     p0 = log_domain, p1 = log_len, p2 = stages (1, 2, or 3), mode = 1
+//   mode 2 (fused up-to-9-stage shared-memory DIF tail in `dst`):
+//     p0 = log_domain, p1 = log_tail (1..=9), p2 = 0, mode = 2
+//   mode 3 (`to_fibers` permutation from `src` = code_br into `dst` = fibers):
+//     p0 = log_domain, p1 = fold_k, p2 = 0, mode = 3
+
+#include "include/fp61.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint64_t src[]; };
+layout(std430, set = 0, binding = 1) buffer Dst { uint64_t dst[]; };
+layout(std430, set = 0, binding = 2) buffer Err { uint err[]; };
+
+layout(push_constant) uniform Push {
+    uint p0;
+    uint p1;
+    uint p2;
+    uint mode;
+} pc;
+
+shared uint64_t sh[512];
+shared uint64_t sh_tw[256];
+
+uint bitrev(uint x, uint bits) {
+    return bits == 0u ? 0u : (bitfieldReverse(x) >> (32u - bits));
+}
+
+void run_spread() {
+    uint log_domain = pc.p0;
+    uint log_block = pc.p1;
+    uint n_coeffs = pc.p2;
+    uint total = 1u << log_domain;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) {
+        return;
+    }
+    uint block = 1u << log_block;
+    uint s = log_domain - log_block;
+    uint b = idx >> log_block;
+    uint m = idx & (block - 1u);
+    if (m >= n_coeffs) {
+        dst[idx] = 0ul;
+        return;
+    }
+    uint64_t c = src[m];
+    if (b == 0u && c >= FP_P) {
+        atomicAdd(err[0], 1u);
+        atomicMin(err[1], m);
+        c = 0ul;
+    } else if (c >= FP_P) {
+        c = 0ul;
+    }
+    if (s == 0u || b == 0u || m == 0u) {
+        dst[idx] = c;
+        return;
+    }
+    uint br_b = bitrev(b, s);
+    uint64_t shift = fp_pow(FP_TWO_ADIC_GEN[log_domain], br_b);
+    uint64_t g = fp_pow(shift, m);
+    dst[idx] = fp_mul(c, g);
+}
+
+void run_global_dif() {
+    uint n = 1u << pc.p0;
+    uint log_len = pc.p1;
+    uint stages = pc.p2;
+    uint tid = gl_GlobalInvocationID.x;
+    uint groups = n >> stages;
+    if (tid >= groups) {
+        return;
+    }
+    uint len0 = 1u << log_len;
+    if (stages == 3u) {
+        uint eighth = len0 >> 3;
+        uint b = tid >> (log_len - 3u);
+        uint j = tid & (eighth - 1u);
+        uint base = (b << log_len) + j;
+        uint64_t u[8];
+        [[unroll]] for (uint m = 0u; m < 8u; ++m) {
+            u[m] = dst[base + m * eighth];
+        }
+        uint64_t z1 = fp_pow(FP_TWO_ADIC_GEN[log_len], j);
+        uint64_t z2 = fp_mul(z1, z1);
+        uint64_t z3 = fp_mul(z2, z2);
+        uint64_t zeta8 = FP_TWO_ADIC_GEN[3];
+        uint64_t zeta4 = FP_TWO_ADIC_GEN[2];
+        uint64_t zeta8_3 = fp_mul(zeta8, zeta4);
+        uint64_t tw0[4] = uint64_t[4](z1, fp_mul(z1, zeta8), fp_mul(z1, zeta4), fp_mul(z1, zeta8_3));
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            uint64_t x = u[k], y = u[k + 4u];
+            u[k] = fp_add(x, y);
+            u[k + 4u] = fp_mul(fp_sub(x, y), tw0[k]);
+        }
+        uint64_t tw1[2] = uint64_t[2](z2, fp_mul(z2, zeta4));
+        [[unroll]] for (uint blk = 0u; blk < 8u; blk += 4u) {
+            [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+                uint64_t x = u[blk + k], y = u[blk + k + 2u];
+                u[blk + k] = fp_add(x, y);
+                u[blk + k + 2u] = fp_mul(fp_sub(x, y), tw1[k]);
+            }
+        }
+        [[unroll]] for (uint blk = 0u; blk < 8u; blk += 2u) {
+            uint64_t x = u[blk], y = u[blk + 1u];
+            u[blk] = fp_add(x, y);
+            u[blk + 1u] = fp_mul(fp_sub(x, y), z3);
+        }
+        [[unroll]] for (uint m = 0u; m < 8u; ++m) {
+            dst[base + m * eighth] = u[m];
+        }
+    } else if (stages == 2u) {
+        uint quarter = len0 >> 2;
+        uint b = tid >> (log_len - 2u);
+        uint j = tid & (quarter - 1u);
+        uint base = (b << log_len) + j;
+        uint64_t u0 = dst[base];
+        uint64_t u1 = dst[base + quarter];
+        uint64_t u2 = dst[base + 2u * quarter];
+        uint64_t u3 = dst[base + 3u * quarter];
+        uint64_t z1 = fp_pow(FP_TWO_ADIC_GEN[log_len], j);
+        uint64_t z2 = fp_mul(z1, z1);
+        uint64_t z1_i = fp_mul(z1, FP_TWO_ADIC_GEN[2]);
+        uint64_t a0 = fp_add(u0, u2);
+        uint64_t a2 = fp_mul(fp_sub(u0, u2), z1);
+        uint64_t a1 = fp_add(u1, u3);
+        uint64_t a3 = fp_mul(fp_sub(u1, u3), z1_i);
+        dst[base] = fp_add(a0, a1);
+        dst[base + quarter] = fp_mul(fp_sub(a0, a1), z2);
+        dst[base + 2u * quarter] = fp_add(a2, a3);
+        dst[base + 3u * quarter] = fp_mul(fp_sub(a2, a3), z2);
+    } else {
+        uint half_len = len0 >> 1;
+        uint b = tid >> (log_len - 1u);
+        uint j = tid & (half_len - 1u);
+        uint base = (b << log_len) + j;
+        uint64_t x = dst[base];
+        uint64_t y = dst[base + half_len];
+        uint64_t w = fp_pow(FP_TWO_ADIC_GEN[log_len], j);
+        dst[base] = fp_add(x, y);
+        dst[base + half_len] = fp_mul(fp_sub(x, y), w);
+    }
+}
+
+void run_shared_tail() {
+    uint n = 1u << pc.p0;
+    uint log_tail = pc.p1; // 1..=9
+    uint tail_len = 1u << log_tail;
+    uint half_max = tail_len >> 1;
+    uint t = gl_LocalInvocationID.x;
+    uint wg_base = gl_WorkGroupID.x * tail_len;
+    if (wg_base >= n) {
+        return;
+    }
+    uint64_t w_top = FP_TWO_ADIC_GEN[log_tail];
+    for (uint j = t; j < half_max; j += 64u) {
+        sh_tw[j] = fp_pow(w_top, j);
+    }
+    for (uint i = t; i < tail_len; i += 64u) {
+        sh[i] = dst[wg_base + i];
+    }
+    barrier();
+    for (uint s = log_tail; s >= 1u; --s) {
+        uint len = 1u << s;
+        uint half_len = len >> 1;
+        uint stride_shift = log_tail - s;
+        uint total_bf = tail_len >> 1;
+        for (uint bf = t; bf < total_bf; bf += 64u) {
+            uint blk = bf >> (s - 1u);
+            uint j = bf & (half_len - 1u);
+            uint pos = (blk << s) + j;
+            uint64_t x = sh[pos];
+            uint64_t y = sh[pos + half_len];
+            uint64_t w = sh_tw[j << stride_shift];
+            sh[pos] = fp_add(x, y);
+            sh[pos + half_len] = fp_mul(fp_sub(x, y), w);
+        }
+        barrier();
+    }
+    for (uint i = t; i < tail_len; i += 64u) {
+        dst[wg_base + i] = sh[i];
+    }
+}
+
+void run_to_fibers() {
+    uint log_domain = pc.p0;
+    uint k = pc.p1;
+    uint n = 1u << log_domain;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= n) {
+        return;
+    }
+    uint j = idx >> k;
+    uint s = k == 0u ? 0u : (idx & ((1u << k) - 1u));
+    uint src_idx = (bitrev(j, log_domain - k) << k) | bitrev(s, k);
+    dst[idx] = src[src_idx];
+}
+
+void main() {
+    if (pc.mode == 0u) {
+        run_spread();
+    } else if (pc.mode == 1u) {
+        run_global_dif();
+    } else if (pc.mode == 2u) {
+        run_shared_tail();
+    } else {
+        run_to_fibers();
+    }
+}

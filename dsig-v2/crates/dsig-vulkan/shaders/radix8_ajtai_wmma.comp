@@ -1,0 +1,216 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Hardware-native Radix8-Ajtai-Dot4 over Z_q[X]/(X^256 + 1) using KHR_cooperative_matrix
+// 16x16x16 INT8 x INT8 -> INT32 WMMA (requiredSubgroupSize = 32 on RDNA3.5 / Tensor Cores).
+//
+// Zero-spill 32 x 64 workgroup tile / 256 threads (8 wave32 subgroups arranged 2 x 4, each
+// subgroup owning one 16 x 16 WMMA output tile -> 100 VGPRs, 0 spills, 8 subgroups/SIMD on
+// Strix Halo RDNA3.5!) fusing all L balanced INT8 planes over ONE HBM read of W:
+//   * 32-row M-strip of all 6 planes of A is 0.98 MB -> 100% L2-resident across all N tiles!
+//   * 64-byte coalesced W loads (128-bit/thread) shared across 2 M-subgroups; 4x shA reuse.
+//   * Double-buffered shA0/shA1 overlaps plane prefetch with WMMA execution (1 barrier/plane).
+//   * Separate coopmat declarations required so glslang 14.3.0 preserves layout qualifiers.
+//   * Measured on RADV STRIX1 (5120 x 17408 Bonsai layer, n_sis = 1024):
+//       q_45 (L = 6, 1095.2 GOPS): 109.7 ms (9.98 TOPS, 18.5x vs Ring71 GPU 2026 ms/layer)
+//       q_49 (L = 7, 1277.8 GOPS): 130.0 ms (9.83 TOPS, 15.6x vs Ring71 GPU 2026 ms/layer)
+//
+// Dimensions: M = n_sis (multiple of 32), K (multiple of 64), N = n_cols (multiple of 64).
+// Grid: 1D `(M / 32) * (N / 64)` workgroups of 256 threads.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufA { uint a_u32[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufW { uint w_u32[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer BufOut { uint64_t out_q[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint K;
+    uint N;
+    uint mode; // 0 = q_45 (L = 6), 1 = q_49 (L = 7)
+} pc;
+
+const uint64_t Q45 = 35184372088241ul;
+const uint64_t Q45_C = 591ul;
+const uint64_t Q45_MASK = 35184372088831ul;
+
+const uint64_t Q49 = 562949953418401ul;
+const uint64_t Q49_C = 2911ul;
+const uint64_t Q49_MASK = 562949953421311ul;
+
+// 16-byte aligned LDS strides (20 uints = 80 bytes):
+//   shW:    64 rows x 20 uints = 5.0 KB
+//   shA0/1: 2 x 32 rows x 20 uints = 5.0 KB
+//   shC:    32 x 64 int32 = 8.0 KB (epilogue staging)
+const uint SW_STRIDE = 20u;
+const uint SA_STRIDE = 20u;
+shared uint shW[64u * SW_STRIDE];
+shared uint shA0[32u * SA_STRIDE];
+shared uint shA1[32u * SA_STRIDE];
+shared int  shC[32u * 64u];
+
+uint64_t reduce_q45(uint64_t x) {
+    uint64_t r = (x & Q45_MASK) + (x >> 45u) * Q45_C;
+    r = (r & Q45_MASK) + (r >> 45u) * Q45_C;
+    if (r >= Q45) r -= Q45;
+    if (r >= Q45) r -= Q45;
+    return r;
+}
+
+uint64_t reduce_q49(uint64_t x) {
+    uint64_t r = (x & Q49_MASK) + (x >> 49u) * Q49_C;
+    r = (r & Q49_MASK) + (r >> 49u) * Q49_C;
+    if (r >= Q49) r -= Q49;
+    if (r >= Q49) r -= Q49;
+    return r;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5u;      // 0..7 (8 wave32 subgroups, 2 x 4)
+    uint sg_m = sg >> 2u;     // 0..1
+    uint sg_n = sg & 3u;      // 0..3
+
+    uint tiles_n = pc.N >> 6u;
+    uint wg = gl_WorkGroupID.x;
+    uint m0 = (wg / tiles_n) << 5u;
+    uint n0 = (wg % tiles_n) << 6u;
+    if (m0 >= pc.M || n0 >= pc.N) {
+        return;
+    }
+
+    uint k_words = pc.K >> 2u;
+    uint n_words = pc.N >> 2u;
+    uint plane_words = pc.M * k_words;
+
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c2 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c3 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c4 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c5 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c6 = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+
+    // shW: 64 rows x 16 uints = 1024 uints -> 256 threads x 4 uints (128-bit coalesced).
+    uint w_row = tid >> 2u;
+    uint w_col = (tid & 3u) << 2u;
+    uint ws_off = w_row * SW_STRIDE + w_col;
+    uint w_g_col = (n0 >> 2u) + w_col;
+
+    // shA: 32 rows x 16 uints = 512 uints -> 256 threads x 2 uints (64-bit coalesced).
+    uint a_row = tid >> 3u;
+    uint a_col = (tid & 7u) << 1u;
+    uint as_off = a_row * SA_STRIDE + a_col;
+    uint a_g_row = (m0 + a_row) * k_words + a_col;
+
+    uint a_sg_off = (sg_m << 4u) * SA_STRIDE;
+    uint b_col_u = sg_n << 2u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 64u) {
+        uint k_u = k0 >> 2u;
+        uint wg_idx = (k0 + w_row) * n_words + w_g_col;
+        shW[ws_off]      = w_u32[wg_idx];
+        shW[ws_off + 1u] = w_u32[wg_idx + 1u];
+        shW[ws_off + 2u] = w_u32[wg_idx + 2u];
+        shW[ws_off + 3u] = w_u32[wg_idx + 3u];
+
+        uint ag0 = a_g_row + k_u;
+        shA0[as_off]      = a_u32[ag0];
+        shA0[as_off + 1u] = a_u32[ag0 + 1u];
+        barrier();
+
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b2;
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b3;
+        coopMatLoad(b0, shW, 0u  * SW_STRIDE + b_col_u, SW_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b1, shW, 16u * SW_STRIDE + b_col_u, SW_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b2, shW, 32u * SW_STRIDE + b_col_u, SW_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b3, shW, 48u * SW_STRIDE + b_col_u, SW_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a2;
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a3;
+
+        #define PLANE_STEP(SRC, DST, NEXT_AG, C) \
+            DST[as_off]      = a_u32[NEXT_AG]; \
+            DST[as_off + 1u] = a_u32[NEXT_AG + 1u]; \
+            coopMatLoad(a0, SRC, a_sg_off + 0u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+            coopMatLoad(a1, SRC, a_sg_off + 4u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+            coopMatLoad(a2, SRC, a_sg_off + 8u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+            coopMatLoad(a3, SRC, a_sg_off + 12u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor); \
+            C = coopMatMulAdd(a0, b0, C); \
+            C = coopMatMulAdd(a1, b1, C); \
+            C = coopMatMulAdd(a2, b2, C); \
+            C = coopMatMulAdd(a3, b3, C); \
+            barrier();
+
+        uint ag1 = ag0 + plane_words; PLANE_STEP(shA0, shA1, ag1, c0)
+        uint ag2 = ag1 + plane_words; PLANE_STEP(shA1, shA0, ag2, c1)
+        uint ag3 = ag2 + plane_words; PLANE_STEP(shA0, shA1, ag3, c2)
+        uint ag4 = ag3 + plane_words; PLANE_STEP(shA1, shA0, ag4, c3)
+        uint ag5 = ag4 + plane_words; PLANE_STEP(shA0, shA1, ag5, c4)
+
+        if (pc.mode != 0u) {
+            uint ag6 = ag5 + plane_words;
+            shA0[as_off]      = a_u32[ag6];
+            shA0[as_off + 1u] = a_u32[ag6 + 1u];
+        }
+        coopMatLoad(a0, shA1, a_sg_off + 0u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, shA1, a_sg_off + 4u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a2, shA1, a_sg_off + 8u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a3, shA1, a_sg_off + 12u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        c5 = coopMatMulAdd(a0, b0, c5);
+        c5 = coopMatMulAdd(a1, b1, c5);
+        c5 = coopMatMulAdd(a2, b2, c5);
+        c5 = coopMatMulAdd(a3, b3, c5);
+        barrier();
+
+        if (pc.mode != 0u) {
+            coopMatLoad(a0, shA0, a_sg_off + 0u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, shA0, a_sg_off + 4u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a2, shA0, a_sg_off + 8u,  SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a3, shA0, a_sg_off + 12u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            c6 = coopMatMulAdd(a0, b0, c6);
+            c6 = coopMatMulAdd(a1, b1, c6);
+            c6 = coopMatMulAdd(a2, b2, c6);
+            c6 = coopMatMulAdd(a3, b3, c6);
+            barrier();
+        }
+    }
+
+    // Exact Horner shift-add-mod-q epilogue in LDS (8 output pixels/thread, 0 extra HBM).
+    uint64_t out_acc[8] = uint64_t[8](0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
+    uint c_sg_off = (sg_m << 4u) * 64u + (sg_n << 4u);
+    uint64_t Q = (pc.mode == 0u) ? Q45 : Q49;
+
+    #define EPILOGUE_PLANE(C) \
+        coopMatStore(C, shC, c_sg_off, 64u, gl_CooperativeMatrixLayoutRowMajor); \
+        barrier(); \
+        [[unroll]] for (uint p = 0u; p < 8u; ++p) { \
+            int64_t tb = int64_t(shC[p * 256u + tid]); \
+            uint64_t s = (out_acc[p] << 8u) + ((tb >= 0l) ? uint64_t(tb) : (Q - uint64_t(-tb))); \
+            out_acc[p] = (pc.mode == 0u) ? reduce_q45(s) : reduce_q49(s); \
+        } \
+        barrier();
+
+    if (pc.mode != 0u) { EPILOGUE_PLANE(c6) }
+    EPILOGUE_PLANE(c5)
+    EPILOGUE_PLANE(c4)
+    EPILOGUE_PLANE(c3)
+    EPILOGUE_PLANE(c2)
+    EPILOGUE_PLANE(c1)
+    EPILOGUE_PLANE(c0)
+
+    [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+        uint cell = p * 256u + tid;
+        out_q[(m0 + (cell >> 6u)) * pc.N + (n0 + (cell & 63u))] = out_acc[p];
+    }
+}

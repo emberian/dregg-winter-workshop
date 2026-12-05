@@ -1,0 +1,406 @@
+//! `dsig-vulkan`: a zero-external-dependency Vulkan compute runtime (raw `dlopen` FFI of
+//! `libvulkan.so.1`) with a persistent VRAM buffer pool, cached device CRS/tables, zero-copy
+//! little-endian host transfers, and GPU kernels that reproduce dsig-v2 prover work bit for bit:
+//!
+//! * [`keccak`]: batched `Keccak-p[1600]` traces (natural per-round states and VRAM-resident
+//!   bitsliced 64-instance block layout for the binary-field Keccak GKR prover);
+//! * [`gkr`]: the first instance-variable round of the GKR main (`chi`) sumcheck over a full
+//!   bitsliced layer table, with `GF(2^320)` arithmetic on the device;
+//! * [`merkle`]: `TurboSHAKE256` 400-bit and 256-bit tree-salted/index-tweaked Merkle trees,
+//!   including VRAM-resident [`merkle::GpuMerkleTree`] and [`merkle::GpuSaltedMerkleTree`] that
+//!   download only the root/cap on commit and gather only deduplicated Octopus siblings on open;
+//! * [`ring`]: batched `Ring71` (`Z_{p61}[X]/Phi_71(X)`) 144-slot CRT forward transforms and
+//!   Akita tier-1 commitments backed by VRAM-cached [`ring::GpuCrs`];
+//! * [`whir`]: batched GPU WHIR Reed–Solomon LDE, 50-byte non-ZK and ZK fiber Merkle commitments,
+//!   and `Ext5` fiber folding.
+//!
+//! There is no silent CPU fallback: [`Device::open`] returns a typed [`VulkanError`] when no
+//! loader or no suitable GPU exists, and the CPU reference implementations live in [`cpu`] as a
+//! separate, explicit API.
+
+#![deny(warnings)]
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::fmt;
+use std::rc::Rc;
+
+pub mod cpu;
+mod ffi;
+pub mod gkr;
+pub mod keccak;
+pub mod merkle;
+pub mod radix8;
+pub mod ring;
+pub mod whir;
+
+pub use ffi::DeviceInfo;
+use ffi::{Engine, KernelSpec, Op, RawBuffer};
+
+/// Why the Vulkan runtime could not be used or a submission failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VulkanError {
+    /// This platform has no supported Vulkan loader.
+    UnsupportedPlatform(&'static str),
+    /// No candidate loader library could be `dlopen`ed.
+    LoaderUnavailable { tried: Vec<String> },
+    /// A required entry point is missing.
+    SymbolMissing(&'static str),
+    /// No hardware GPU with `shaderInt64` and a compute queue (the reasons per device).
+    NoSuitableDevice(String),
+    /// A Vulkan call returned a non-success `VkResult`.
+    Vk { op: &'static str, code: i32 },
+    /// No memory type satisfies the request.
+    NoMemoryType,
+    /// A buffer or dispatch exceeds a device limit.
+    TooLarge { bytes: u64, limit: u64 },
+    /// A job records more dispatches than the descriptor pool holds.
+    TooManyDispatches(usize),
+    /// A transfer or fill falls outside its buffer.
+    OutOfBounds,
+    /// A dispatch was given the wrong number of buffers.
+    BindingMismatch { expected: usize, got: usize },
+}
+
+impl fmt::Display for VulkanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedPlatform(why) => write!(f, "unsupported platform: {why}"),
+            Self::LoaderUnavailable { tried } => write!(f, "no Vulkan loader could be loaded (tried {})", tried.join(", ")),
+            Self::SymbolMissing(s) => write!(f, "Vulkan entry point {s} is missing"),
+            Self::NoSuitableDevice(why) => write!(f, "no suitable Vulkan GPU: {why}"),
+            Self::Vk { op, code } => write!(f, "{op} failed with VkResult {code}"),
+            Self::NoMemoryType => write!(f, "no suitable Vulkan memory type"),
+            Self::TooLarge { bytes, limit } => write!(f, "request of {bytes} exceeds device limit {limit}"),
+            Self::TooManyDispatches(n) => write!(f, "job records {n} dispatches, more than the descriptor pool holds"),
+            Self::OutOfBounds => write!(f, "transfer outside buffer bounds"),
+            Self::BindingMismatch { expected, got } => write!(f, "kernel expects {expected} buffers, got {got}"),
+        }
+    }
+}
+
+impl std::error::Error for VulkanError {}
+
+/// Errors of the kernel APIs (GPU and CPU paths alike).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Vulkan(VulkanError),
+    /// An input word is not a canonical field element (`>= p`): `count` offending words, the
+    /// lowest at word `index`.
+    NonCanonical { index: usize, count: usize },
+    /// An input has the wrong shape (length, power of two, variable count).
+    Shape(String),
+    /// The request is outside what the kernels implement.
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Vulkan(e) => write!(f, "{e}"),
+            Self::NonCanonical { index, count } => write!(f, "{count} non-canonical field element(s), first at word {index}"),
+            Self::Shape(s) => write!(f, "bad input shape: {s}"),
+            Self::Unsupported(s) => write!(f, "unsupported: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<VulkanError> for Error {
+    fn from(e: VulkanError) -> Self {
+        Self::Vulkan(e)
+    }
+}
+
+/// The compute kernels, in pipeline order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kernel {
+    KeccakTrace = 0,
+    MerkleLeaf = 1,
+    MerkleNode = 2,
+    GkrChiRound = 3,
+    RingNtt = 4,
+    AkitaDecomposeNtt = 5,
+    AkitaAjtai = 6,
+    WhirLde = 7,
+    WhirFold = 8,
+    SaltedMerkleLeaf = 9,
+    SaltedMerkleNode = 10,
+    Radix8AjtaiPacked = 11,
+    Radix8AjtaiWmma = 12,
+}
+
+/// `(SPIR-V, storage-buffer bindings, required subgroup size, requires KHR_coopmat int8)` per
+/// [`Kernel`], compiled by `tools/regenerate_spirv.sh`.
+const KERNELS: [(&[u8], usize, Option<u32>, bool); 13] = [
+    (include_bytes!("../shaders/keccak_trace.spv"), 3, None, false),
+    (include_bytes!("../shaders/merkle_leaf.spv"), 2, None, false),
+    (include_bytes!("../shaders/merkle_node.spv"), 1, None, false),
+    (include_bytes!("../shaders/gkr_chi_round.spv"), 3, None, false),
+    (include_bytes!("../shaders/ring_ntt.spv"), 4, None, false),
+    (include_bytes!("../shaders/akita_decompose_ntt.spv"), 4, None, false),
+    (include_bytes!("../shaders/akita_ajtai.spv"), 3, None, false),
+    (include_bytes!("../shaders/whir_lde.spv"), 3, None, false),
+    (include_bytes!("../shaders/whir_fold.spv"), 4, None, false),
+    (include_bytes!("../shaders/salted_merkle_leaf.spv"), 2, None, false),
+    (include_bytes!("../shaders/salted_merkle_node.spv"), 1, None, false),
+    (include_bytes!("../shaders/radix8_ajtai_packed.spv"), 3, None, false),
+    (include_bytes!("../shaders/radix8_ajtai_wmma.spv"), 3, Some(32), true),
+];
+
+pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
+    assert!(bytes.len().is_multiple_of(4) && bytes.len().ge(&20), "SPIR-V module is word-aligned");
+    let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(words[0], 0x0723_0203, "SPIR-V magic");
+    words
+}
+
+/// An open GPU with every kernel pipeline built and a persistent VRAM buffer pool.
+/// Single-threaded: jobs are synchronous.
+pub struct Device {
+    eng: Rc<Engine>,
+    last_kernel_ns: Cell<Option<f64>>,
+    ntt_tables_buf: OnceCell<Buffer>,
+    scratch_words: RefCell<Vec<u64>>,
+}
+
+/// A device-local storage buffer backed by [`Device`]'s persistent VRAM pool; returned to the
+/// pool on drop.
+pub struct Buffer {
+    eng: Rc<Engine>,
+    raw: RawBuffer,
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.eng.release_buffer(self.raw);
+    }
+}
+
+impl Buffer {
+    pub fn size(&self) -> u64 {
+        self.raw.logical_size
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.raw.size
+    }
+}
+
+/// One step of a [`Device::run`] job.
+pub(crate) enum Step<'a> {
+    Upload(&'a Buffer, &'a [u8]),
+    Zero(&'a Buffer, u64),
+    Dispatch(Kernel, Vec<&'a Buffer>, [u32; 4], u32),
+    Download(&'a Buffer, u64, u64),
+    DownloadGather(&'a Buffer, &'a [u64], u64),
+    TimerStart,
+    TimerStop,
+}
+
+impl Device {
+    /// Load the Vulkan loader and open the best hardware GPU with `shaderInt64`.
+    pub fn open() -> Result<Self, VulkanError> {
+        let words: Vec<(Vec<u32>, usize, Option<u32>, bool)> = KERNELS
+            .iter()
+            .map(|&(b, n, sg, cm)| (spirv_words(b), n, sg, cm))
+            .collect();
+        let refs: Vec<KernelSpec<'_>> = words
+            .iter()
+            .map(|(w, n, sg, cm)| KernelSpec {
+                words: w.as_slice(),
+                bindings: *n,
+                required_subgroup_size: *sg,
+                requires_coopmat_int8: *cm,
+            })
+            .collect();
+        let eng = Engine::open(&refs)?;
+        Ok(Self {
+            eng: Rc::new(eng),
+            last_kernel_ns: Cell::new(None),
+            ntt_tables_buf: OnceCell::new(),
+            scratch_words: RefCell::new(Vec::new()),
+        })
+    }
+
+    pub fn info(&self) -> &DeviceInfo {
+        &self.eng.info
+    }
+
+    /// `(count, total_bytes)` of free device-local buffers currently cached in the VRAM pool.
+    pub fn pool_stats(&self) -> (usize, u64) {
+        self.eng.pool_stats()
+    }
+
+    /// Device time between the timer markers of the last kernel job (GPU timestamps), if the
+    /// queue supports timestamps.
+    pub fn last_kernel_ms(&self) -> Option<f64> {
+        self.last_kernel_ns.get().map(|ns| ns / 1e6)
+    }
+
+    pub(crate) fn buffer(&self, bytes: u64) -> Result<Buffer, Error> {
+        let raw = self.eng.acquire_buffer(bytes)?;
+        Ok(Buffer { eng: self.eng.clone(), raw })
+    }
+
+    pub(crate) fn ntt_tables_buffer(&self) -> Result<&Buffer, Error> {
+        if let Some(b) = self.ntt_tables_buf.get() {
+            return Ok(b);
+        }
+        let tab = ring::ntt_tables();
+        let bytes = words_as_bytes(&tab);
+        let buf = self.buffer(bytes.len() as u64)?;
+        self.run_with(&[Step::Upload(&buf, bytes)], |_| ())?;
+        let _ = self.ntt_tables_buf.set(buf);
+        Ok(self.ntt_tables_buf.get().expect("just initialized"))
+    }
+
+    /// Run `steps` as one submission and pass borrowed `HOST_CACHED` staging slices directly to `f`.
+    pub(crate) fn run_with<R>(&self, steps: &[Step<'_>], f: impl FnOnce(&[&[u8]]) -> R) -> Result<R, Error> {
+        let ops: Vec<Op<'_>> = steps
+            .iter()
+            .map(|s| match s {
+                Step::Upload(b, data) => Op::Upload { dst: &b.raw, offset: 0, data },
+                Step::Zero(b, size) => Op::Fill { dst: &b.raw, offset: 0, size: *size, value: 0 },
+                Step::Dispatch(k, bufs, push, groups) => {
+                    let mut p = [0u8; ffi::PUSH_BYTES];
+                    for (i, w) in push.iter().enumerate() {
+                        p[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                    Op::Dispatch { kernel: *k as usize, buffers: bufs.iter().map(|b| &b.raw).collect(), push: p, groups: *groups }
+                }
+                Step::Download(b, offset, len) => Op::Download { src: &b.raw, offset: *offset, len: *len },
+                Step::DownloadGather(b, offsets, elem_len) => Op::DownloadGather { src: &b.raw, offsets, elem_len: *elem_len },
+                Step::TimerStart => Op::TimestampBegin,
+                Step::TimerStop => Op::TimestampEnd,
+            })
+            .collect();
+        let mut ts = None;
+        let out = self.eng.run_with(&ops, |slices, kernel_ns| {
+            ts = kernel_ns;
+            f(slices)
+        })?;
+        if ts.is_some() {
+            self.last_kernel_ns.set(ts);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn with_fp_words<R>(&self, fps: &[dsig_field::fp::Fp], f: impl FnOnce(&[u64]) -> R) -> R {
+        let mut scratch = self.scratch_words.borrow_mut();
+        scratch.clear();
+        scratch.extend(fps.iter().map(|x| x.value()));
+        f(&scratch)
+    }
+}
+
+/// Zero-copy view of `u64` words as little-endian bytes on little-endian targets.
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn words_as_bytes(words: &[u64]) -> &[u8] {
+    // SAFETY: `u64` has no padding, alignment >= 1, and target is little-endian.
+    unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), core::mem::size_of_val(words)) }
+}
+
+/// Zero-copy view of `Keccak` states (`[u64; 25]`) as little-endian bytes on little-endian targets.
+#[cfg(target_endian = "little")]
+#[inline(always)]
+pub(crate) fn states_as_bytes(states: &[dsig_field::keccak::State]) -> &[u8] {
+    // SAFETY: `[u64; 25]` is contiguous `u64`s with no padding and target is little-endian.
+    unsafe { core::slice::from_raw_parts(states.as_ptr().cast::<u8>(), core::mem::size_of_val(states)) }
+}
+
+/// Fast readback of little-endian bytes into `Vec<u64>`, parallelizing page faults and copies
+/// across the persistent worker pool when the payload is multi-megabyte.
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn copy_bytes_to_words(bytes: &[u8]) -> Vec<u64> {
+    assert!(bytes.len().is_multiple_of(8));
+    let n = bytes.len() / 8;
+    let mut out: Vec<u64> = Vec::with_capacity(n);
+    if n == 0 {
+        return out;
+    }
+    if n <= (1 << 20) {
+        // SAFETY: `bytes` has `8 * n` valid initialized bytes and `out` has capacity `n`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+            out.set_len(n);
+        }
+    } else {
+        dsig_field::par::for_each_chunk_mut(&mut out.spare_capacity_mut()[..n], 1 << 18, |off, chunk| {
+            let byte_off = off * 8;
+            let byte_len = chunk.len() * 8;
+            // SAFETY: disjoint non-overlapping slices of `bytes` and `out`'s spare capacity.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr().add(byte_off), chunk.as_mut_ptr().cast::<u8>(), byte_len);
+            }
+        });
+        // SAFETY: `for_each_chunk_mut` initialized every slot in `0..n`.
+        unsafe { out.set_len(n) };
+    }
+    out
+}
+
+/// Single-`memcpy` readback of little-endian bytes into `Vec<State>` (`[u64; 25]`).
+#[cfg(target_endian = "little")]
+#[inline]
+pub(crate) fn copy_bytes_to_states(bytes: &[u8]) -> Vec<dsig_field::keccak::State> {
+    assert!(bytes.len().is_multiple_of(200));
+    let n = bytes.len() / 200;
+    let mut out: Vec<dsig_field::keccak::State> = Vec::with_capacity(n);
+    if n > 0 {
+        // SAFETY: `State = [u64; 25]` is 200 contiguous initialized bytes on little-endian.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), bytes.len());
+            out.set_len(n);
+        }
+    }
+    out
+}
+
+/// Read the `[count, first_index]` device validation flag of an Fp kernel.
+pub(crate) fn check_err_flag(bytes: &[u8]) -> Result<(), Error> {
+    let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+    let index = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    if count == 0 { Ok(()) } else { Err(Error::NonCanonical { index, count }) }
+}
+
+/// Initial contents of the device validation flag.
+pub(crate) const ERR_FLAG_INIT: [u8; 8] = [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+
+/// `ceil(n / 64)` workgroups.
+pub(crate) fn groups64(n: usize) -> Result<u32, Error> {
+    u32::try_from(n.div_ceil(64)).map_err(|_| Error::Shape(format!("{n} items exceed the dispatch range")))
+}
+
+pub(crate) fn to_u32(n: usize, what: &str) -> Result<u32, Error> {
+    u32::try_from(n).map_err(|_| Error::Shape(format!("{what} = {n} exceeds u32")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_spirv_modules_are_well_formed() {
+        for (bytes, bindings, _, _) in KERNELS {
+            let w = spirv_words(bytes);
+            assert!(w.len() > 100);
+            assert!((1..=4).contains(&bindings));
+        }
+    }
+
+    #[test]
+    fn open_reports_a_typed_error_or_a_device() {
+        match Device::open() {
+            Ok(d) => eprintln!("Vulkan device: {} ({})", d.info().name, d.info().device_type),
+            Err(e) => {
+                eprintln!("skipped: no Vulkan device ({e})");
+                if cfg!(target_os = "macos") {
+                    assert!(matches!(e, VulkanError::UnsupportedPlatform(_) | VulkanError::LoaderUnavailable { .. }));
+                }
+            }
+        }
+    }
+}

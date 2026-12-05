@@ -1,0 +1,61 @@
+# Written for dsig (not a catena-models file): a u64 fixed-point model of the group-projection
+# selector (qwen35_group_projection.hex) and the register Gated-DeltaNet step
+# (qwen35_register_delta.hex). It is compiled and type-checked by upstream catena-lang like any
+# other Catena source.
+# Quantized Qwen3.5 group-projection selector + 2-channel register GDN delta step (Q8 scale = 256).
+(def program stdlib.qwen35.quantized.dot2 : {({(u64 val) (u64 val)} *) ({(u64 val) (u64 val)} *)} -> (u64 val) =
+ ([a b.]
+  ([.a] *.elim [a0 a1.])
+  ([.b] *.elim [b0 b1.])
+  ({[.a0] [.b0]} stdlib.models.memory.u64.mul [p0.])
+  ({[.a1] [.b1]} stdlib.models.memory.u64.mul [p1.])
+  ({[.p0] [.p1]} stdlib.models.memory.u64.add [sum.])
+  [.sum]
+ ))
+
+(def program stdlib.qwen35.quantized.group-project-delta : {(u64 val) (u64 val) (u64 val) (u64 val) ({(u64 val) (u64 val)} *) ({(u64 val) (u64 val)} *) ({(u64 val) (u64 val)} *) ({(u64 val) (u64 val)} *) ({(u64 val) (u64 val)} *) ({(u64 val) (u64 val)} *) (u64 val) (u64 val)} -> {({(u64 val) (u64 val)} *) (u64 val) (u64 val)} =
+ ([row n0 n1 tid x w0 w1 old_s k_vec q_vec decay rate.]
+  # 1. Group-projection row clamping & group0/group1 routing (`qwen35_group_projection.hex:5-32`)
+  ({[.n0] [.n1]} stdlib.models.memory.u64.add [total_rows.])
+  ({[.row] [.total_rows]} stdlib.models.memory.u64.less [in_bounds.])
+  ({[.total_rows] (const.u64.0x0000000000000001)} stdlib.models.memory.u64.sub [last_row.])
+  ({[.in_bounds] [.row] [.last_row]} stdlib.models.memory.select-u64 [safe_row.])
+  ({[.safe_row] [.n0]} stdlib.models.memory.u64.less [is_group0.])
+  ([.w0] *.elim [w0_0 w0_1.])
+  ([.w1] *.elim [w1_0 w1_1.])
+  ({[.is_group0] [.w0_0] [.w1_0]} stdlib.models.memory.select-u64 [wsel_0.])
+  ({[.is_group0] [.w0_1] [.w1_1]} stdlib.models.memory.select-u64 [wsel_1.])
+  ({[.wsel_0] [.wsel_1]} *.intro [w_selected.])
+  ({[.x] [.w_selected]} stdlib.qwen35.quantized.dot2 [proj_raw.])
+  ({[.proj_raw] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [value_q8.])
+
+  # 2. Wave32 column/lane decomposition (`qwen35_register_delta.hex:10-12`)
+  ({[.tid] (const.u64.0x0000000000000020)} stdlib.models.memory.u64.div [local_col.])
+  ({[.tid] (const.u64.0x0000000000000020)} stdlib.models.memory.u64.rem [lane.])
+  ({[.local_col] [.lane]} stdlib.models.memory.u64.add [thread_tag.])
+
+  # 3. Fused Gated-DeltaNet prediction, error, state update & query readout (`qwen35_register_delta.hex:38-108`)
+  ({[.old_s] [.k_vec]} stdlib.qwen35.quantized.dot2 [sk_dot.])
+  ({[.sk_dot] [.decay]} stdlib.models.memory.u64.mul [pred_num.])
+  ({[.pred_num] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [predicted.])
+  ({[.value_q8] [.predicted]} stdlib.models.memory.u64.sub [error.])
+  ({[.error] [.rate]} stdlib.models.memory.u64.mul [delta_num.])
+  ({[.delta_num] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [delta.])
+
+  ([.old_s] *.elim [s0 s1.])
+  ([.k_vec] *.elim [k0 k1.])
+  ({[.s0] [.decay]} stdlib.models.memory.u64.mul [sd0.])
+  ({[.k0] [.delta]} stdlib.models.memory.u64.mul [kd0.])
+  ({[.sd0] [.kd0]} stdlib.models.memory.u64.add [ns0_num.])
+  ({[.ns0_num] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [next_s0.])
+
+  ({[.s1] [.decay]} stdlib.models.memory.u64.mul [sd1.])
+  ({[.k1] [.delta]} stdlib.models.memory.u64.mul [kd1.])
+  ({[.sd1] [.kd1]} stdlib.models.memory.u64.add [ns1_num.])
+  ({[.ns1_num] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [next_s1.])
+
+  ({[.next_s0] [.next_s1]} *.intro [next_s.])
+  ({[.next_s] [.q_vec]} stdlib.qwen35.quantized.dot2 [out_num.])
+  ({[.out_num] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div [out_q8.])
+  {[.next_s] [.out_q8] [.thread_tag]}
+ ))
