@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-dark-nonlin = { git = "https://github.com/emberian/hfhss", rev = "d0af4f4289ae843a2373de7a1b8285b6123b33bc" }
+dark-nonlin = { path = "../../../../hfhss/crates/dark-nonlin" }
 
 [profile.release]
 debug = false

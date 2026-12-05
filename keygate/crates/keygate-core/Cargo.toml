@@ -2,12 +2,12 @@
 name = "keygate-core"
 description = "keygate custody primitives: sealing, macaroons, EchoGuard, ticket journal, audit log"
 version.workspace = true
-edition.workspace = true
+edition = "2021"
 license.workspace = true
-rust-version.workspace = true
+rust-version = "1.85"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
 
 [dependencies]
 base64.workspace = true

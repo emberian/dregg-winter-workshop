@@ -11,7 +11,7 @@ rust-version = "1.89"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-hfhss-wire = { git = "https://github.com/emberian/hfhss.git", rev = "bf148c687e91f0376636c583941b0ad4f719e023", default-features = false }
+hfhss-wire = { path = "../../../hfhss/crates/hfhss-wire", default-features = false }
 pinocchio = { version = "0.12.0", default-features = false }
 solana-sha256-hasher = { version = "3.1", features = ["sha2"] }
 

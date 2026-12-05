@@ -1,0 +1,244 @@
+[workspace]
+resolver = "3"
+members = [
+    # dsig-v2 (edition 2024)
+    "dsig-v2/crates/dsig-field",
+    "dsig-v2/crates/dsig-binfield",
+    "dsig-v2/crates/dsig-piop",
+    "dsig-v2/crates/dsig-keccak-gkr",
+    "dsig-v2/crates/dsig-whir",
+    "dsig-v2/crates/dsig-agg",
+    "dsig-v2/crates/dsig-dark-coord",
+    "dsig-v2/crates/dsig-hypergraph",
+    "dsig-v2/crates/dsig-lattice-pcs",
+    "dsig-v2/crates/dsig-ring-switch",
+    "dsig-v2/crates/dsig-vulkan",
+    "dsig-v2/crates/dsig-zkstripe",
+    "dsig-v2/crates/dsig-certs",
+    "dsig-v2/crates/dsig-realcrypto",
+    "dsig-v2/crates/dsig-satkat",
+    "dsig-v2/crates/dsig-twist",
+    "dsig-v2/crates/dsig-spine",
+    "dsig-v2/crates/dsig-compress",
+    "dsig-v2/crates/dsig-catena",
+    "dsig-v2/crates/dsig-circle-p256",
+
+    # qsag (edition 2024)
+    "qsag/crates/qsag-core",
+    "qsag/crates/qsag-asm",
+    "qsag/crates/qsag-agg",
+    "qsag/crates/qsag-cli",
+    "qsag/crates/qsag-accel",
+    "qsag/crates/qsag-fts",
+    "qsag/crates/qsag-hd",
+    "qsag/crates/qsag-addr",
+    "qsag/crates/qsag-migrate",
+    "qsag/crates/qsag-cred",
+    "qsag/crates/qsag-policy",
+    "qsag/crates/qsag-quorum",
+
+    # panzk (edition 2024)
+    "panzk/crates/panzk-passkey-wasm",
+    "panzk/crates/panzk-passkey",
+    "panzk/crates/panzk-passkey-vectors",
+    "panzk/crates/panzk-prove",
+    "panzk/crates/panzk-voleith",
+    "panzk/crates/panzk-xorand",
+    "panzk/crates/panzk-zktls",
+    "panzk/crates/panzk-zkvm",
+
+    # aikwua (edition 2024)
+    "aikwua/crates/aikwua-telemetry",
+
+    # hfhss (edition 2021)
+    "hfhss/crates/dark-3pc-core",
+    "hfhss/crates/dark-fhe-active",
+    "hfhss/crates/dark-nonlin",
+    "hfhss/crates/dark-pcg-custody",
+    "hfhss/crates/dark-pouw",
+    "hfhss/crates/dark-ram",
+    "hfhss/crates/hfhss-wire",
+    "hfhss/crates/hfhss-wire-wasm",
+    "hfhss/crates/witness-enc",
+
+    # dreggference (edition 2021)
+    "dreggference/crates/dreggference-wire",
+    "dreggference/crates/dreggference-sdk",
+    "dreggference/crates/dreggference-node",
+
+    # dragons-breath (edition 2021)
+    "dragons-breath/crates/dragons-breath-core",
+    "dragons-breath/crates/dragons-breath-condenser",
+    "dragons-breath/crates/dragons-breath-wasm",
+
+    # keygate (edition 2021)
+    "keygate/crates/keygate-core",
+    "keygate/crates/keygate-solana-policy",
+    "keygate/crates/keygate-broker",
+    "keygate/crates/keygate",
+]
+
+# Standalone #![no_std] Solana SBF programs, Charon/Aeneas extraction roots,
+# and external differential validation / benchmark / fuzz harnesses.
+exclude = [
+    "qsag/crates/qsag-solana-sbf",
+    "qsag/aeneas/qsag-verified",
+    "qsag/aeneas/qsag-whir-verified",
+    "qsag/fuzz",
+    "qsag/validation",
+    "qsag/validation/zcash",
+    "dreggference/crates/dreggference-program",
+    "dreggference/crates/dreggference-col-dispute",
+    "hfhss/benches",
+    "hfhss/validation",
+    "hfhss/spikes",
+    "hfhss/spikes/fhe_native/xorand_ddlgn",
+    "aikwua/probe/we/pir-scan",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+authors = ["ember arlynx <ember@lunar.town>"]
+repository = "https://github.com/emberian/dregg-winter-workshop"
+rust-version = "1.99.1"
+publish = false
+
+[workspace.lints.rust]
+unknown_lints = "allow"
+
+[workspace.lints.clippy]
+chunks_exact_to_as_chunks = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+
+[workspace.dependencies]
+# ---- Internal workshop crates ----
+# Note: `dsig-field` and `hfhss-wire` specify `default-features = false` here so
+# `#![no_std]` wire and SBF crates stay zero-allocator; host crates enable `features = ["std"]`.
+dsig-field = { path = "dsig-v2/crates/dsig-field", default-features = false }
+dsig-binfield = { path = "dsig-v2/crates/dsig-binfield" }
+dsig-piop = { path = "dsig-v2/crates/dsig-piop" }
+dsig-keccak-gkr = { path = "dsig-v2/crates/dsig-keccak-gkr" }
+dsig-whir = { path = "dsig-v2/crates/dsig-whir" }
+dsig-agg = { path = "dsig-v2/crates/dsig-agg" }
+dsig-dark-coord = { path = "dsig-v2/crates/dsig-dark-coord" }
+dsig-hypergraph = { path = "dsig-v2/crates/dsig-hypergraph" }
+dsig-lattice-pcs = { path = "dsig-v2/crates/dsig-lattice-pcs" }
+dsig-ring-switch = { path = "dsig-v2/crates/dsig-ring-switch" }
+dsig-vulkan = { path = "dsig-v2/crates/dsig-vulkan" }
+dsig-zkstripe = { path = "dsig-v2/crates/dsig-zkstripe" }
+dsig-certs = { path = "dsig-v2/crates/dsig-certs" }
+dsig-realcrypto = { path = "dsig-v2/crates/dsig-realcrypto" }
+dsig-satkat = { path = "dsig-v2/crates/dsig-satkat" }
+dsig-twist = { path = "dsig-v2/crates/dsig-twist" }
+dsig-spine = { path = "dsig-v2/crates/dsig-spine" }
+dsig-compress = { path = "dsig-v2/crates/dsig-compress" }
+dsig-catena = { path = "dsig-v2/crates/dsig-catena" }
+dsig-circle-p256 = { path = "dsig-v2/crates/dsig-circle-p256" }
+
+qsag-core = { path = "qsag/crates/qsag-core", default-features = false }
+qsag-asm = { path = "qsag/crates/qsag-asm", default-features = false }
+qsag-agg = { path = "qsag/crates/qsag-agg", default-features = false }
+qsag-cli = { path = "qsag/crates/qsag-cli" }
+qsag-accel = { path = "qsag/crates/qsag-accel", default-features = false }
+qsag-fts = { path = "qsag/crates/qsag-fts", default-features = false }
+qsag-hd = { path = "qsag/crates/qsag-hd", default-features = false }
+qsag-addr = { path = "qsag/crates/qsag-addr", default-features = false }
+qsag-migrate = { path = "qsag/crates/qsag-migrate", default-features = false }
+qsag-cred = { path = "qsag/crates/qsag-cred", default-features = false }
+qsag-policy = { path = "qsag/crates/qsag-policy", default-features = false }
+qsag-quorum = { path = "qsag/crates/qsag-quorum", default-features = false }
+
+panzk-passkey-wasm = { path = "panzk/crates/panzk-passkey-wasm" }
+panzk-passkey = { path = "panzk/crates/panzk-passkey" }
+panzk-passkey-vectors = { path = "panzk/crates/panzk-passkey-vectors" }
+panzk-prove = { path = "panzk/crates/panzk-prove" }
+panzk-voleith = { path = "panzk/crates/panzk-voleith" }
+panzk-xorand = { path = "panzk/crates/panzk-xorand" }
+panzk-zktls = { path = "panzk/crates/panzk-zktls" }
+panzk-zkvm = { path = "panzk/crates/panzk-zkvm" }
+
+aikwua-telemetry = { path = "aikwua/crates/aikwua-telemetry" }
+
+dark-3pc-core = { path = "hfhss/crates/dark-3pc-core" }
+dark-fhe-active = { path = "hfhss/crates/dark-fhe-active" }
+dark-nonlin = { path = "hfhss/crates/dark-nonlin" }
+dark-pcg-custody = { path = "hfhss/crates/dark-pcg-custody" }
+dark-pouw = { path = "hfhss/crates/dark-pouw" }
+dark-ram = { path = "hfhss/crates/dark-ram" }
+hfhss-wire = { path = "hfhss/crates/hfhss-wire", default-features = false }
+hfhss-wire-wasm = { path = "hfhss/crates/hfhss-wire-wasm" }
+witness-enc = { path = "hfhss/crates/witness-enc" }
+
+dreggference-wire = { path = "dreggference/crates/dreggference-wire", default-features = false }
+dreggference-sdk = { path = "dreggference/crates/dreggference-sdk" }
+dreggference-node = { path = "dreggference/crates/dreggference-node" }
+
+dragons-breath-core = { path = "dragons-breath/crates/dragons-breath-core", default-features = false }
+dragons-breath-condenser = { path = "dragons-breath/crates/dragons-breath-condenser" }
+dragons-breath-wasm = { path = "dragons-breath/crates/dragons-breath-wasm" }
+
+keygate-core = { path = "keygate/crates/keygate-core" }
+keygate-solana-policy = { path = "keygate/crates/keygate-solana-policy" }
+keygate-broker = { path = "keygate/crates/keygate-broker" }
+keygate = { path = "keygate/crates/keygate" }
+
+# ---- Shared external crates ----
+aes = "0.8"
+aes-gcm = "0.10"
+aes-gcm-siv = "0.11"
+anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
+bytes = "1"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.2"
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+rand = "0.8"
+rand_chacha = "0.3"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rayon = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+ring = "0.17"
+rustix = { version = "1", features = ["process", "fs", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sha3 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+toml = "0.8"
+url = "2"
+zeroize = "1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+overflow-checks = true
+
+[profile.release.package.dragons-breath-wasm]
+opt-level = "s"
+
+[profile.wasm]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.test]
+opt-level = 3
+
+[profile.test.package.witness-enc]
+opt-level = 2
